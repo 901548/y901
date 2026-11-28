@@ -176,6 +176,28 @@ impl TreeView {
         }
     }
 
+    /// 把**选中行**滚进视口。
+    ///
+    /// 为什么必须有：`↑/↓` 只改 `selected` 不动滚动偏移 —— 选中行一旦移出视口，
+    /// 用户就**看不见自己选的是哪一行**（键盘操作完全失去反馈）。表格那边早就有
+    /// 同名逻辑，树视图这边漏了。
+    fn scroll_selected_into_view(&mut self) {
+        let Some(i) = self.selected_index() else {
+            return;
+        };
+        if self.row_h <= 0.0 {
+            return;
+        }
+        let top = i as f32 * self.row_h;
+        let bottom = top + self.row_h;
+        let max = (self.visible.len() as f32 * self.row_h - self.rect.h).max(0.0);
+        if top < self.scroll_offset {
+            self.scroll_offset = top.max(0.0);
+        } else if bottom > self.scroll_offset + self.rect.h {
+            self.scroll_offset = (bottom - self.rect.h).clamp(0.0, max);
+        }
+    }
+
     /// 视口内应绘制的行范围（虚拟化的核心）。
     pub fn visible_range(&self) -> std::ops::Range<usize> {
         if self.row_h <= 0.0 || self.visible.is_empty() {
@@ -372,6 +394,7 @@ impl Widget for TreeView {
                             None => return EventResult::Ignored,
                         };
                         self.selected = Some(self.visible[next].0.clone());
+                        self.scroll_selected_into_view();
                         EventResult::Redraw
                     }
                     Key::Up => {
@@ -382,6 +405,7 @@ impl Widget for TreeView {
                             None => return EventResult::Ignored,
                         };
                         self.selected = Some(self.visible[next].0.clone());
+                        self.scroll_selected_into_view();
                         EventResult::Redraw
                     }
                     Key::Right => {
@@ -397,6 +421,7 @@ impl Widget for TreeView {
                             if item.expanded && i + 1 < self.visible.len() {
                                 // 进入首个子项
                                 self.selected = Some(self.visible[i + 1].0.clone());
+                                self.scroll_selected_into_view();
                                 return EventResult::Redraw;
                             }
                         }
@@ -415,9 +440,28 @@ impl Widget for TreeView {
                         }
                         if path.len() > 1 {
                             self.selected = Some(path[..path.len() - 1].to_vec());
+                            self.scroll_selected_into_view();
                             return EventResult::Redraw;
                         }
                         EventResult::Ignored
+                    }
+                    // `Home` / `End`：跳到首/末行（并滚进视口）。
+                    Key::Home | Key::End => {
+                        if self.visible.is_empty() {
+                            return EventResult::Ignored;
+                        }
+                        let idx = if *key == Key::Home {
+                            0
+                        } else {
+                            self.visible.len() - 1
+                        };
+                        let path = self.visible[idx].0.clone();
+                        if self.selected.as_deref() == Some(path.as_slice()) {
+                            return EventResult::Handled;
+                        }
+                        self.selected = Some(path);
+                        self.scroll_selected_into_view();
+                        EventResult::Redraw
                     }
                     _ => EventResult::Ignored,
                 }
