@@ -52,6 +52,11 @@ struct VisLine {
 /// let area = TextArea::new("editor").with_text("第一行\n第二行");
 /// ```
 pub struct TextArea {
+    /// **无障碍名称**（读屏器念的名字；空 = 未提供）。
+    ///
+    /// 与 `value` 分开：`value` 是**内容**（整段文本），名字是"这个框是干什么的"。
+    /// 旧实现拿内容当名字 —— 读屏器只会把整段文本念一遍，用户仍不知道字段用途。
+    a11y_label: String,
     id: String,
     /// 预算好的 FNV-1a key（避免每次布局重算字符串哈希）。
     key: u64,
@@ -122,6 +127,7 @@ impl TextArea {
         let id = id.into();
         let key = y901_ui::layout::id_key(&id);
         Self {
+            a11y_label: String::new(),
             id,
             key,
             buffer: TextBuffer::new(),
@@ -270,6 +276,15 @@ impl TextArea {
     /// 禁用：不参与焦点、不接收事件、渲染成 `State::Disabled`。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// 无障碍名称（读屏器念的名字；空 = 不提供）。
+    ///
+    /// 见 `TextInput::label`：名字与内容必须是两件事 —— 拿内容当名字时，
+    /// 读屏器只会把整段文本念一遍，用户仍然不知道这个框是干什么的。
+    pub fn label(mut self, text: impl Into<String>) -> Self {
+        self.a11y_label = text.into();
         self
     }
 
@@ -1220,14 +1235,11 @@ impl Widget for TextArea {
 
     fn semantics(&self) -> Semantics {
         let text = self.buffer.text().to_string();
-        let label = if text.is_empty() {
-            "TextArea".to_string()
-        } else {
-            text.clone()
-        };
+        let logical_lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        // **名字与内容分离**：名字来自 `.label(..)`；没设就留空（不再拿内容顶替）。
         Semantics::default()
             .exposed(true)
-            .label(label)
+            .label(self.a11y_label.clone())
             .value(text.clone())
             .action_spec("set_text", y901_ui::InputKind::Text)
             .action("focus")
@@ -1235,7 +1247,10 @@ impl Widget for TextArea {
             .prop("cursor", self.buffer.cursor().to_string())
             .prop("anchor", self.buffer.anchor().to_string())
             .prop("len", self.buffer.len_bytes().to_string())
-            .prop("lines", self.lines.len().to_string())
+            // **逻辑行数**（按 `\n` 数），不是软换行后的可视行数：
+            // 可视行只在 `render` 里算得出来（需要 `TextMetrics`），在没渲染过时
+            // 恒为 1 —— 那会让读屏器对一段两行文本报"1 行"。逻辑行数不依赖排版，稳定可读。
+            .prop("lines", logical_lines.to_string())
             .prop("focused", self.focused.to_string())
             .state("text", text)
             .state("multiline", true)

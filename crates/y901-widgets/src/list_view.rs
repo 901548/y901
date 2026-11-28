@@ -537,6 +537,36 @@ impl Widget for ListView {
         }
     }
 
+    /// 可见行作为**列表项**进无障碍树（虚拟化行不是真实 widget）。
+    ///
+    /// 为什么有用：`ListView` 自己不存数据（只有 `len`），所以项名字是空的；
+    /// 但读屏器**必须**知道"这是个列表、有多少项、当前选的是第几项"，
+    /// 否则键盘用户在列表里按方向键时没有任何播报反馈。
+    fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        use y901_ui::{Role, Semantics};
+        let mut out = Vec::new();
+        for i in self.visible_range() {
+            let Some(r) = self.row_rect(i) else {
+                continue;
+            };
+            let mut sem = Semantics::default()
+                .exposed(true)
+                .prop("index", i.to_string());
+            if self.selected == Some(i) {
+                sem = sem.state("selected", i as u32);
+            }
+            out.push(y901_ui::NodeInfo {
+                id: format!("{}#item{}", self.id, i),
+                role: Role::LIST_ITEM,
+                rect: r,
+                focused: false,
+                semantics: sem,
+                children: Vec::new(),
+            });
+        }
+        out
+    }
+
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let bg = ctx.theme().style(Role::LIST, State::Normal).bg;
         ctx.fill_rect(self.viewport, bg);

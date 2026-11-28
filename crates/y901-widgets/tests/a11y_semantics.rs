@@ -514,3 +514,69 @@ fn tree_view_items_reach_the_accessibility_tree_with_levels() {
         .expect("src 节点");
     assert_eq!(src.is_expanded(), Some(true), "src 应报告已展开");
 }
+/// **`TextArea` 的名字与内容分离**（与 `TextInput` 同一规矩）。
+///
+/// 旧实现拿整段文本当名字：读屏器进入多行编辑框时会**先把整篇念一遍**，
+/// 而且用户仍然不知道这个框是干什么的。
+#[test]
+fn text_area_separates_its_name_from_its_content() {
+    use y901_widgets::TextArea;
+
+    let plain = TextArea::new("ta").with_text("第一行\n第二行");
+    let sem = y901_ui::Widget::semantics(&plain);
+    assert!(
+        sem.label.is_empty(),
+        "未设 label 时名字应为空，实得 {:?}",
+        sem.label
+    );
+    assert_eq!(sem.value, "第一行\n第二行", "内容应留在 value");
+    assert_eq!(
+        sem.props
+            .iter()
+            .find(|(k, _)| k == "multiline")
+            .map(|(_, v)| v.as_str()),
+        Some("true"),
+        "多行必须自报 multiline"
+    );
+    assert_eq!(
+        sem.props
+            .iter()
+            .find(|(k, _)| k == "lines")
+            .map(|(_, v)| v.as_str()),
+        Some("2"),
+        "行数应可读（读屏器用它播报上下文）"
+    );
+    assert!(!sem.label.contains("ta"), "名字里不得出现内部 id");
+
+    let named = TextArea::new("ta").label("代码").with_text("x");
+    assert_eq!(y901_ui::Widget::semantics(&named).label, "代码");
+}
+
+/// **`ListView` 的可见行作为列表项进无障碍树**：读屏器要能播报"列表、N 项、第几项被选中"。
+#[test]
+fn list_view_items_reach_the_accessibility_tree() {
+    use y901_widgets::ListView;
+
+    let mut list = ListView::new("lv", 20.0).label("搜索结果");
+    list.set_len(50);
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(list))));
+    tree.layout(Size::new(300.0, 120.0), &Mono);
+    let (update, _map) = to_tree_update_with_map(tree.snapshot());
+
+    let items: Vec<_> = update
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::ListItem)
+        .collect();
+    let visible = 120.0f32.div_euclid(20.0) as usize; // 视口 120 / 行高 20
+    assert!(
+        !items.is_empty() && items.len() <= visible + 2,
+        "只应导出可见行，实得 {} 项（视口装得下约 {visible} 项）",
+        items.len()
+    );
+    assert!(
+        items.len() < 50,
+        "50 行的列表不该把全部行都导出（实得 {}）",
+        items.len()
+    );
+}

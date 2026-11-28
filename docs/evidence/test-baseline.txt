@@ -337,4 +337,8 @@
 #   default cargo test --workspace --no-fail-fast   passed 1389, failed 0, ignored 71 / 209 个测试目标
 #   (新增 a11y_semantics 3 条：表格行/单元格进树 + 大表只导出可见行 + 树项带层级/展开。
 #    变异验证：Table 不导出虚拟行 → 2 条红；Table 角色退回 LIST → 红。像素哈希不变。)
-1389
+# Measured at 2026-11-29 (TextArea 名字/内容分离 + 逻辑行数；ListView 可见项进无障碍树):
+#   default cargo test --workspace --no-fail-fast   passed 1391, failed 0, ignored 71 / 209 个测试目标
+#   (新增 a11y_semantics 2 条。变异验证：TextArea 名字退回内容 → 红；
+#    ListView 不导出可见项 → 红。像素哈希不变。)
+1391
