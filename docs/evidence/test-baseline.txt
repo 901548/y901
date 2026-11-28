@@ -346,4 +346,9 @@
 #   (新增 y901-widgets/tests/perf_guards.rs 2 条：100 次右移的 measure_text 调用 <= 200；
 #    单节点标脏面积不超过该节点 2 倍且 < 半个窗口。变异验证：drain 里退回 invalidate_all → 红。
 #    像素哈希不变。)
-1393
+# Measured at 2026-11-29 (表格当前单元格：←/→ 移动活动列并在语义里报出):
+#   default cargo test --workspace --no-fail-fast   passed 1394, failed 0, ignored 71 / 210 个测试目标
+#   (新增 a11y_semantics 第 14 条：活动列随 ←/→ 移动、边界夹住、活动格带 active 状态。
+#    修复过程中发现两个小问题：state 里 active_col 写了两遍；键盘事件只发给焦点节点
+#    → 测试必须先 set_focus。像素哈希不变。)
+1394

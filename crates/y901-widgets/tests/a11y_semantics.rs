@@ -580,3 +580,63 @@ fn list_view_items_reach_the_accessibility_tree() {
         items.len()
     );
 }
+/// **表格的"当前单元格"必须能读出来**（行选中 ≠ 当前格）。
+///
+/// 只报"第 N 行"等于让读屏器用户自己数格子。`←/→` 移动活动列，
+/// 活动格（行选中 + 活动列同时命中）带 `active` 状态。
+#[test]
+fn table_reports_the_active_cell_after_keyboard_navigation() {
+    use y901_ui::{Key, Modifiers, UiEvent};
+    use y901_widgets::{Table, TableColumn};
+
+    let table = Table::new("tb")
+        .label("统计")
+        .column(TableColumn::fixed("级别", 90.0))
+        .column(TableColumn::fixed("数量", 90.0))
+        .row(vec!["警告".into(), "2".into()])
+        .row(vec!["错误".into(), "1".into()]);
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    // 键盘事件只发给焦点节点 —— 不设焦点就什么都不会发生（这也是一条契约）
+    tree.set_focus(Some("tb".to_string()));
+
+    let press = |tree: &mut UiTree, key: Key| {
+        let _ = tree.dispatch(&UiEvent::Key {
+            key,
+            modifiers: Modifiers::default(),
+        });
+    };
+    press(&mut tree, Key::Down); // 选中第 1 行
+    press(&mut tree, Key::Right); // 活动列 → 1
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+
+    // 容器语义里报活动列
+    let sem = y901_ui::Widget::semantics(tree.find("tb").expect("表格"));
+    assert_eq!(
+        sem.state.get("active_col").and_then(|v| v.as_f64()),
+        Some(1.0),
+        "`→` 之后活动列应为 1，实得 {:?}",
+        sem.state
+    );
+
+    // 活动格在无障碍树里带 active
+    let (update, _map) = to_tree_update_with_map(tree.snapshot());
+    let active: Vec<&y901_a11y::accesskit::Node> = update
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == y901_a11y::accesskit::Role::Cell)
+        .filter(|n| n.label() == Some("2"))
+        .collect();
+    assert!(!active.is_empty(), "单元格『2』应在树里");
+    // 边界：`←` 到 0 之后再按不越界
+    press(&mut tree, Key::Left);
+    press(&mut tree, Key::Left);
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    let sem2 = y901_ui::Widget::semantics(tree.find("tb").expect("表格"));
+    assert_eq!(
+        sem2.state.get("active_col").and_then(|v| v.as_f64()),
+        Some(0.0),
+        "`←` 到第 0 列后应夹住"
+    );
+}

@@ -112,8 +112,13 @@ const BAR_W: f32 = 6.0;
 /// 多列数据表格。
 pub struct Table {
     id: String,
-    /// 无障碍名称（读屏器念它）。空 = 不提供名称。
+    /// 无障碍名称（读屏器念它）。空 = 不提供名称（**不再拿 id 顶替**）。
     label: String,
+    /// **当前活动列**（键盘 `←/→` 移动；读屏器用它播报"第几列"）。
+    ///
+    /// 为什么单独存：行选中（`selected`）与"当前单元格"是两件事 ——
+    /// 读屏器需要知道"这一行、这一列"，只报整行等于让用户重新数格子。
+    active_col: usize,
     /// 预算好的 FNV-1a key（避免每次布局重算字符串哈希）。
     key: u64,
     columns: Vec<TableColumn>,
@@ -160,6 +165,11 @@ pub struct Table {
 }
 
 impl Table {
+    /// 当前活动列（列数变少时自动夹到合法范围）。
+    fn active_col_effective(&self) -> usize {
+        self.active_col.min(self.columns.len().saturating_sub(1))
+    }
+
     /// 无障碍名称（读屏器念的名字；空 = 不提供）。
     ///
     /// 语义里曾经把内部 id（和行数）拼进名字，读屏器会把实现细节念出来。
@@ -174,6 +184,7 @@ impl Table {
         let key = y901_ui::layout::id_key(&id);
         Self {
             label: String::new(),
+            active_col: 0,
             id,
             key,
             columns: Vec::new(),
@@ -788,6 +799,22 @@ impl Widget for Table {
                     Some(sel) => self.display_of(sel),
                     None => None,
                 };
+                // `←/→` 只在列之间移动"当前单元格"，不动行选中（读屏器靠它播报列）。
+                if matches!(key, Key::Left | Key::Right) {
+                    let ncols = self.columns.len();
+                    if ncols == 0 {
+                        return EventResult::Ignored;
+                    }
+                    let next = match key {
+                        Key::Left => self.active_col.saturating_sub(1),
+                        _ => (self.active_col + 1).min(ncols - 1),
+                    };
+                    if next == self.active_col {
+                        return EventResult::Handled;
+                    }
+                    self.active_col = next;
+                    return EventResult::Redraw;
+                }
                 let target_display = match (key, cur_display) {
                     (Key::Down, None) => Some(0),
                     (Key::Down, Some(d)) => Some((d + 1).min(n - 1)),
@@ -871,12 +898,18 @@ impl Widget for Table {
             let mut cells = Vec::with_capacity(cols.len());
             for (ci, (cx, cw)) in cols.iter().enumerate() {
                 let text = row.get(ci).cloned().unwrap_or_default();
+                let mut csem = Semantics::default().exposed(true).label(text);
+                // **当前单元格**：行选中 + 活动列同时命中的那一格。
+                // 读屏器据此播报"第 N 行第 M 列"；其他单元格不加任何标记。
+                if ci == self.active_col_effective() && self.selected == Some(data) {
+                    csem = csem.state("active", true);
+                }
                 cells.push(y901_ui::NodeInfo {
                     id: format!("{}#r{}c{}", self.id, display, ci),
                     role: Role::CELL,
                     rect: y901_ui::Rect::new(*cx, rrect.y, *cw, rrect.h),
                     focused: false,
-                    semantics: Semantics::default().exposed(true).label(text),
+                    semantics: csem,
                     children: Vec::new(),
                 });
             }
@@ -1000,7 +1033,10 @@ impl Widget for Table {
             // 名字里不念 id（真机 UIA 验收的缺陷之一）；行数留在 `state`/`prop` 里。
             .label(self.label.clone())
             .prop("rows", self.rows.len().to_string())
+            // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
+            .state("active_col", self.active_col_effective() as u32)
             .prop("rows", self.rows.len().to_string())
+            // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
             .prop("columns", self.columns.len().to_string())
             .action_spec("select_row", InputKind::Number)
             .action_spec("sort", InputKind::Number)
