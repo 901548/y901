@@ -1,0 +1,52 @@
+# Windows UIA 无障碍树取证（2026-11-29：表格列标题进无障碍树）
+#
+# 列标题此前缺席：读屏器读单元格只能说"3"，说不出"数量，3"。
+# 现在 Table 导出一个表头行（Row）+ 每列一个 ColumnHeader（name = 列标题）。
+#
+# 实测：Table name=[告警统计] 下先出现 DataItem [级别] / [数量]（表头），
+#       再出现数据行 [警告]/[2]、[错误]/[1]。
+
+
+WINDOW name=[Y901 无障碍验收] type=Group
+DESCENDANTS=37
+------
+  1. Text         name=[Y901 无障碍验收]
+  2. Text         name=[本页用于读屏器手工验收；每个控件都有明确标签与状态。]
+  3. Text         name=[按钮]
+  4. Button       name=[保存（Ctrl+S）] invoke
+  5. Text         name=[复选框]
+  6. CheckBox     name=[启用同步] value=[false] toggle=Off
+  7. Text         name=[开关]
+  8. Button       name=[启用同步] value=[on] toggle=On
+  9. Text         name=[滑杆]
+ 10. Slider       name=[音量] value=[0.50] value=0.5 min=0 max=1
+ 11. Text         name=[数值输入]
+ 12. Edit         name=[重试次数] value=[42] value=42 min=0 max=100
+ 13. Text         name=[文本框]
+ 14. Edit         name=[备注] value=[可编辑文本]
+ 15. Text         name=[列表]
+ 16. List         name=[待办事项]
+ 17. Text         name=[列表项 1]
+ 18. Text         name=[列表项 2]
+ 19. Text         name=[列表项 3]
+ 20. Text         name=[表格]
+ 21. Table        name=[告警统计] invoke
+ 22. DataItem     name=[]
+ 23. DataItem     name=[级别]
+ 24. DataItem     name=[数量]
+ 25. DataItem     name=[]
+ 26. DataItem     name=[警告]
+ 27. DataItem     name=[2]
+ 28. DataItem     name=[]
+ 29. DataItem     name=[错误]
+ 30. DataItem     name=[1]
+ 31. Text         name=[树]
+ 32. Tree         name=[设置]
+ 33. TreeItem     name=[配置]
+ 34. TreeItem     name=[网络]
+ 35. TreeItem     name=[存储]
+ 36. Text         name=[这是一个告警] invoke
+ 37. Text         name=[尚未保存]
+------
+END tries=1
+

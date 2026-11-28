@@ -887,6 +887,36 @@ impl Widget for Table {
         }
         let cols = self.column_layout();
         let mut out = Vec::new();
+        // **列标题**：读屏器读单元格时要能说"数量，3" —— 没有表头节点就只剩"3"。
+        // 结构上按 ARIA 惯例给一行 `row`，里面每列一个 `column_header`。
+        if self.inner.h > 0.0 {
+            let hh = HEADER_H * self.scale;
+            let hy = self.viewport.y;
+            let mut heads = Vec::with_capacity(cols.len());
+            for (ci, (cx, cw)) in cols.iter().enumerate() {
+                let title = self
+                    .columns
+                    .get(ci)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default();
+                heads.push(y901_ui::NodeInfo {
+                    id: format!("{}#hc{}", self.id, ci),
+                    role: Role::COLUMN_HEADER,
+                    rect: y901_ui::Rect::new(*cx, hy, *cw, hh),
+                    focused: false,
+                    semantics: Semantics::default().exposed(true).label(title),
+                    children: Vec::new(),
+                });
+            }
+            out.push(y901_ui::NodeInfo {
+                id: format!("{}#hdr", self.id),
+                role: Role::ROW,
+                rect: y901_ui::Rect::new(self.inner.x, hy, self.inner.w, hh),
+                focused: false,
+                semantics: Semantics::default().exposed(true).prop("header", "true"),
+                children: heads,
+            });
+        }
         for display in self.visible_range() {
             let Some(&data) = self.order.get(display) else {
                 continue;

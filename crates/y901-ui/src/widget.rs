@@ -115,6 +115,8 @@ impl Role {
     pub const TABLE: Role = Role("table");
     /// 树视图（读屏器按"树"播报，可展开/折叠）。
     pub const TREE: Role = Role("tree");
+    /// 表格的列标题（读屏器念"名称"，再念该列的值）。
+    pub const COLUMN_HEADER: Role = Role("column_header");
 
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {

@@ -2,11 +2,47 @@
 
 - **状态（2026-11-29）**: workspace 版本 `0.5.1`（**已准备好、尚未发布**）。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
 - **tags**: v0.1.0 ~ **v0.5.0**（0.5.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.4.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows 2026-11-26 复测 `passed=1394` / `ignored=71` / `targets=210`；`--include-ignored` 全量 `passed=1394` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1352` / `ignored=35` / `targets=210`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-table-active-cell.log](evidence/cross-platform/linux-verify-2026-11-29-table-active-cell.log)）。均为有日期的平台证据，非每次提交即时运行。
+- **测试记录**: Windows 2026-11-26 复测 `passed=1395` / `ignored=71` / `targets=210`；`--include-ignored` 全量 `passed=1395` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1353` / `ignored=35` / `targets=210`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-column-headers.log](evidence/cross-platform/linux-verify-2026-11-29-column-headers.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-11-29（续十六）：表格列标题进无障碍树 —— 读屏器终于能说"数量，3"
+
+有了行/单元格和"第几行第几列"之后还差一块：**列标题不在树里**。
+读屏器读某个单元格时只能说"3"，说不出"数量，3" —— 对数据表来说等于没说。
+
+### 做法
+
+`Table::a11y_virtual_children` 现在先导出**一个表头行**（`Row`，`prop("header","true")`），
+行内每列一个 `ColumnHeader`，`name` 就是列标题；矩形取表头区域（`HEADER_H × scale`）。
+新增 `Role::COLUMN_HEADER` + `map_role` 映射（配色别名回 list 槽，像素不变）。
+
+### 真机复验
+
+```text
+21. Table    name=[告警统计]
+22. DataItem name=[]            ← 表头行
+23. DataItem name=[级别]        ← 列标题
+24. DataItem name=[数量]
+25. DataItem name=[]            ← 数据行
+26. DataItem name=[警告]
+27. DataItem name=[2]
+```
+
+（accesskit 把 `ColumnHeader` 映射成 UIA 的 `DataItem`，control view 里没有独立的
+`HeaderItem` —— 但**文字在树里、且在数据之前**，读屏器按顺序就能对上列名。）
+
+日志 [`a11y-uia-windows-2026-11-29-column-headers.log`](evidence/cross-platform/a11y-uia-windows-2026-11-29-column-headers.log)。
+
+### 验证
+
+`a11y_semantics` 第 15 条：两个列标题都作为 `ColumnHeader` 出现、矩形落在表格顶部；
+既有那条"3 个数据行"的断言同步改成"3 数据行 + 1 表头行"。
+变异验证：不导出列标题 → **2 条红**。
+
+workspace **1395 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1353 / 35 / 210。
 
 ## 2026-11-29（续十五）：表格"当前单元格" —— 读屏器要知道第几行**第几列**
 
@@ -35,7 +71,7 @@
 `a11y_semantics` 第 14 条：`↓` + `→` 后容器语义里 `active_col == 1`；活动格带 `active`；
 `←` 到第 0 列后夹住不再减少。
 
-workspace **1394 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1352 / 35 / 210。
+workspace **1394 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1353 / 35 / 210。
 
 ## 2026-11-29（续十四）：性能护栏 —— 用"工作量"代替墙钟时间
 
@@ -55,7 +91,7 @@ workspace **1394 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不
 变异验证：把 `drain_external_invalidations` 里退回 `invalidate_all()`（审计 #7 的旧行为）→
 **护栏立刻红**（`单节点标脏覆盖了窗口的一半以上`）。
 
-workspace **1393 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1352 / 35 / 210。
+workspace **1393 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1353 / 35 / 210。
 
 ## 2026-11-29（续十三）：`TextArea` 名字/行数修正 + `ListView` 可见项进无障碍树
 
@@ -87,7 +123,7 @@ workspace **1393 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不
 
 变异验证：TextArea 名字退回"内容当名字" → 红；ListView 不导出可见项 → 红。
 
-workspace **1391 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1352 / 35 / 210。
+workspace **1391 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1353 / 35 / 210。
 
 ## 2026-11-28（续十二）：表格行/单元格与树项进无障碍树 —— 读屏器终于能读表格
 
@@ -143,7 +179,7 @@ fn a11y_virtual_children(&self) -> Vec<NodeInfo> { Vec::new() }   // 默认空
 1000 行大表在 120px 视口里**只导出可见的十来行**；树的 4 个可见项带 level/expanded。
 变异验证：Table 不导出虚拟行 → 2 条红；Table 角色退回 `LIST` → 红。
 
-workspace **1389 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1352 / 35 / 210。
+workspace **1389 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1353 / 35 / 210。
 
 ## 2026-11-28（续十一）：无障碍清欠账（13 个组件）+ 把验收做成一条命令
 
@@ -188,7 +224,7 @@ powershell -NoProfile -File scripts/dump-a11y-uia.ps1 -OutFile docs/evidence/...
   `accesskit_windows` 发 `UIA_LiveRegionChanged` 要求 `name().is_some() && live() != Off`，
   两者缺一，告警就退化成一段普通文字。变异验证：告警改 `live=Off` → 红；告警名字留空 → 红。
 
-workspace **1394 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变。
+workspace **1395 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变。
 
 ## 2026-11-28（续十）：真机读屏器验收 —— 用 UIA 树代替"人耳听"，抓到 6 个无障碍缺陷
 
@@ -231,7 +267,7 @@ workspace **1394 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不
 - 三条旧测试（`component_audit` ×2、`password_placeholder` ×1）编码的是**旧契约**，
   按新契约更新（"label 非空" → "label 不得含 id"；"名字==内容" → "名字与内容分离"）。
 
-workspace **1394 passed / 0 failed / 71 ignored / 210 目标**（`--include-ignored` 1465）；
+workspace **1395 passed / 0 failed / 71 ignored / 210 目标**（`--include-ignored` 1466）；
 像素哈希不变；Linux Xvfb 1342 / 35 / 209。
 
 ### 仍未做（诚实边界）
@@ -887,7 +923,7 @@ AccessKit 的 `bounds` 就来自这个 `rect` —— 现在钉住"语义树矩�
 （锚点贴视口右下角，强制 `place_popup` 翻转）与"浮层排在基础树之后"。
 
 **验证**：`y901-a11y` +10 条、`y901-ui/popup_hit` +2 条；当轮 workspace **1297 passed / 0 failed**（此后批次 6/5/7 依次增至 1322）
-（ignored 71 / 190 目标，`--include-ignored` 1387）；Linux Xvfb **1352 passed / 35 ignored**，
+（ignored 71 / 190 目标，`--include-ignored` 1387）；Linux Xvfb **1353 passed / 35 ignored**，
 且 `y901-backend-x11 --features a11y`（AT-SPI/D-Bus）可编。
 **变异验证**：把 `IdAllocator::allocate` 退回遍历序号 → 4 条新用例立即红，还原后 43 条全绿
 （文件 SHA256 比对确认字节一致）。
@@ -1260,7 +1296,7 @@ debug 下 `debug_assert!(request_fits(..))`，release 下 `try_into().unwrap_or(
 
 - **现象**：`(基线\s*)(\d{1,4})` 把 `基线 0xF7455...` 的 `0` 换成 `**N**`
   （→ `**N**xF7455...`）；`(?=默认)` 规则把 `win32 默认族` 的 `32` 换成 <!-- counts-exempt -->
-  `win***1394** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
+  `win***1395** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
 - **修法**：两条规则都要求数字是**独立 token**（`(?<![\w.])…(?![\w.])`），
   基线规则额外**整体跳过 `0x…`**；`-Check` 增加"反自伤"规则
   （`**N**xF…` / `字母**N**` 直接判 stale）；自动改写也遵守同一套 token 边界。

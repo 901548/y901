@@ -351,4 +351,8 @@
 #   (新增 a11y_semantics 第 14 条：活动列随 ←/→ 移动、边界夹住、活动格带 active 状态。
 #    修复过程中发现两个小问题：state 里 active_col 写了两遍；键盘事件只发给焦点节点
 #    → 测试必须先 set_focus。像素哈希不变。)
-1394
+# Measured at 2026-11-29 (表格列标题进无障碍树):
+#   default cargo test --workspace --no-fail-fast   passed 1395, failed 0, ignored 71 / 210 个测试目标
+#   (新增 a11y_semantics 第 15 条：两个列标题都作为 ColumnHeader 出现且矩形在表格顶部。
+#    变异验证：不导出列标题 → 2 条红。像素哈希不变。)
+1395

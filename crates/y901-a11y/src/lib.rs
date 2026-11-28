@@ -75,6 +75,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "table" => Role::Table,
         "row" => Role::Row,
         "cell" => Role::Cell,
+        "column_header" => Role::ColumnHeader,
         "tree" => Role::Tree,
         "tree_item" => Role::TreeItem,
         "tab" => Role::Tab,

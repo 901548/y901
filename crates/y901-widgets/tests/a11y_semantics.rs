@@ -400,16 +400,19 @@ fn table_rows_and_cells_reach_the_accessibility_tree() {
             .any(|(_, n)| n.role() == y901_a11y::accesskit::Role::Table),
         "表格容器必须映射成 AccessKit Table"
     );
-    let roles: Vec<_> = update.nodes.iter().map(|(_, n)| n.role()).collect();
-    let rows = roles
+    // 行 = 3 个数据行 + 1 个表头行；表头行的子节点是 ColumnHeader，不是 Cell。
+    // 行 = 3 个数据行 + 1 个表头行（表头行的子节点是 ColumnHeader，不是 Cell）。
+    let data_rows = update
+        .nodes
         .iter()
-        .filter(|r| **r == y901_a11y::accesskit::Role::Row)
+        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::Row)
         .count();
-    let cells = roles
+    let cells = update
+        .nodes
         .iter()
-        .filter(|r| **r == y901_a11y::accesskit::Role::Cell)
+        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::Cell)
         .count();
-    assert_eq!(rows, 3, "三行数据应导出三个 Row 节点");
+    assert_eq!(data_rows, 4, "应导出 3 个数据行 + 1 个表头行");
     assert_eq!(cells, 6, "3 行 × 2 列应导出六个 Cell 节点");
 
     // 单元格文字必须是真实内容，且矩形落在表格内
@@ -639,4 +642,43 @@ fn table_reports_the_active_cell_after_keyboard_navigation() {
         Some(0.0),
         "`←` 到第 0 列后应夹住"
     );
+}
+/// **列标题必须进无障碍树**：否则读屏器念单元格时只能说"3"，说不出"数量，3"。
+#[test]
+fn table_exposes_column_headers() {
+    use y901_widgets::{Table, TableColumn};
+
+    let table = Table::new("tb")
+        .label("统计")
+        .column(TableColumn::fixed("级别", 90.0))
+        .column(TableColumn::flex("数量"))
+        .row(vec!["警告".into(), "2".into()]);
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    let (update, _map) = to_tree_update_with_map(tree.snapshot());
+
+    let heads: Vec<String> = update
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::ColumnHeader)
+        .filter_map(|(_, n)| n.label().map(|s| s.to_string()))
+        .collect();
+    assert_eq!(
+        heads,
+        vec!["级别".to_string(), "数量".to_string()],
+        "两列的标题都应作为 ColumnHeader 出现"
+    );
+    // 表头节点在视觉区之上（表格顶部），且在表格矩形内
+    let table_rect = tree.find("tb").expect("表格").rect();
+    for (_, n) in update
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::ColumnHeader)
+    {
+        let b = n.bounds().expect("表头要有矩形");
+        assert!(
+            b.y0 >= (table_rect.y as f64) - 0.5 && b.y1 <= (table_rect.y as f64) + 40.0,
+            "表头应在表格顶部：{b:?}"
+        );
+    }
 }
