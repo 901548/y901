@@ -341,4 +341,9 @@
 #   default cargo test --workspace --no-fail-fast   passed 1391, failed 0, ignored 71 / 209 个测试目标
 #   (新增 a11y_semantics 2 条。变异验证：TextArea 名字退回内容 → 红；
 #    ListView 不导出可见项 → 红。像素哈希不变。)
-1391
+# Measured at 2026-11-29 (性能护栏：光标移动工作量 + 单节点标脏范围):
+#   default cargo test --workspace --no-fail-fast   passed 1393, failed 0, ignored 71 / 210 个测试目标
+#   (新增 y901-widgets/tests/perf_guards.rs 2 条：100 次右移的 measure_text 调用 <= 200；
+#    单节点标脏面积不超过该节点 2 倍且 < 半个窗口。变异验证：drain 里退回 invalidate_all → 红。
+#    像素哈希不变。)
+1393
