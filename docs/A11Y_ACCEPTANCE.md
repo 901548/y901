@@ -178,3 +178,71 @@ run CHECK_X11_A11Y   cargo check -p y901-backend-x11 --features a11y --all-targe
 这两步证明的是：**树能构造、能推、映射正确、unix 分支能编译**。
 它们**不能**证明 Orca 真的念得对 —— 那需要真实 D-Bus 会话 + 读屏器，仍是人工项
 （第 3 节清单里的 Linux 一列）。
+## 8. Linux Orca 手工验收：可照着敲的步骤（2026-11-29 补）
+
+`linux-verify.sh` 的 `A11Y_ATSPI` / `CHECK_X11_A11Y` 两步只能证明"能编译、树能构造、映射对"。
+**Orca 真的念出来**必须由人在真实桌面会话里做。下面这份清单刻意写成**可直接复制的命令 + 期望输出**，
+避免"打开读屏器随便点点"这种无法交接的验收方式。
+
+### 前置（一次性）
+
+```bash
+# Ubuntu 22.04+：读屏器 + AT-SPI 查询工具 + D-Bus 会话
+sudo apt install -y orca python3-pyatspi at-spi2-core dbus-x11
+```
+
+### 步骤 1：确认桥被启用
+
+```bash
+cd /path/to/Y901
+dbus-run-session -- bash -c '
+  # AT-SPI 需要真实会话总线；dbus-run-session 会起一个
+  cargo run -p y901-shell --example a11y_demo --features a11y &
+  sleep 6
+  # 用 pyatspi 把整棵 AT-SPI 树导出来（等价于"读屏器读到什么"）
+  python3 - <<PY
+import pyatspi, time
+d = pyatspi.Registry.getDesktop(0)
+for app in d:
+    if "y901" not in (app.name or "").lower():
+        continue
+    def walk(node, depth=0):
+        print("  " * depth, node.getRoleName(), repr(node.name),
+              "| actions:", [a.name for a in node.queryAction()] if node.queryAction() else [])
+        for c in node:
+            walk(c, depth + 1)
+    walk(app)
+PY
+'
+```
+
+**期望**：控制台出现 `[y901] AT-SPI 桥已启用`；上面的脚本打印出 `list`/`push button`/`text`
+等角色，且**名字不是内部 id**（例如 `push button '保存'`，而不是 `push button 'save-btn'`）。
+
+### 步骤 2：真念一遍（人工判断）
+
+```bash
+dbus-run-session -- bash -c 'orca --replace & cargo run -p y901-shell --example a11y_demo --features a11y'
+```
+
+逐项确认（与第 3 节清单同源，这里只列 Linux 专属的差异）：
+
+| # | 操作 | 期望 Orca 播报 |
+|---|---|---|
+| 1 | 焦点进入搜索框 | "搜索，可编辑文本" |
+| 2 | 输入 `网` | 逐字回显，且状态行播报"筛选：网"（polite 实时区域） |
+| 3 | `Tab` 到保存按钮 → `Space` | "保存，按钮" → 状态行播报"已保存 N 次" |
+| 4 | `Tab` 到表格 → `↓` | 播报**当前单元格**（`active_descendant` 生效；Windows UIA 侧尚未映射，见第 5 节） |
+| 5 | 打开下拉 → `↓/↑` | 播报选项文本，且能念出"第 N 项，共 M 项" |
+
+### 记录方式
+
+把步骤 1 的输出**整段**存成 `docs/evidence/cross-platform/a11y-atspi-linux-<日期>.log`，
+并在下表登记（不登记视为未验）：
+
+| 日期 | 机器 | Orca 版本 | 步骤 1（树） | 步骤 2（播报） | 记录人 |
+|---|---|---|---|---|---|
+| （待填） | | | ☐ | ☐ | |
+
+> 如实记录：机器能验的部分（树内容、角色、名字）已由脚本与矩阵覆盖；
+> **"念得对不对"只有人能判断** —— 这一节存在的意义就是不让它被"测试全绿"掩盖。

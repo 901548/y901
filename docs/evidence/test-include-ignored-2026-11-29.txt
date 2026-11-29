@@ -1,0 +1,7 @@
+# --include-ignored 全量复跑（含 ignored / GPU 用例）
+# 时间：2026-11-29；机器：Windows 10；命令：cargo test --workspace --offline -- --include-ignored
+#
+# 为什么记这一条：numbers.txt 里的 include_ignored=1501 是文档对外声称的数字，
+# 而它**不参与**默认门禁（默认跑跳过 ignored）。本轮实测核对：
+#   binaries=221  passed=1501  failed=0
+# 与 numbers.txt 一致 —— 声称的数字是可复现的，不是历史残留。

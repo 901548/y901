@@ -8,6 +8,36 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-29（续三十六）：把"人工验收"写成可交接的步骤 + 核对对外声称的数字
+
+### A11Y：Linux Orca 不再是"你自己去点点看"
+
+`A11Y_ACCEPTANCE.md` 新增第 8 节：**可直接复制的命令 + 期望输出 + 登记表**。
+
+- 步骤 1：`dbus-run-session` 起真实会话总线 → 跑 `a11y_demo --features a11y` →
+  用 `pyatspi` 把整棵 AT-SPI 树导出来（等价于"读屏器读到什么"）；
+  期望能看到 `push button '保存'` 这种**有名字**的节点，而不是内部 id；
+- 步骤 2：`orca --replace` 真念一遍，逐项对照播报表（搜索框 / 实时区域 / 按钮 / 当前单元格）；
+- **登记表**：不填视为未验 —— 避免"测试全绿"把人工项掩盖掉。
+
+这一步没法由我完成（需要真实 D-Bus 会话 + 读屏器），但**从此它是一条别人能照着做的指令**，
+而不是一句"还需要人工听一下"。
+
+### 核对 `include_ignored=1501`
+
+`numbers.txt` 里的这个数字**不参与默认门禁**（默认跑跳过 ignored），所以它最容易变成
+"历史残留但没人发现"。本轮实跑核对：
+
+```
+cargo test --workspace --offline -- --include-ignored
+binaries=221  passed=1501  failed=0     # 与声称值一致
+```
+
+证据存 `docs/evidence/test-include-ignored-2026-11-29.txt`。
+
+workspace **1430 passed / 0 failed / 71 ignored / 221 目标**（`--include-ignored` **1501**）；
+像素哈希不变；gate OK。
+
 ## 2026-11-29（续三十五）：模态语义 —— **第一版测试空转通过，变异验证把它抓了出来**
 
 框架层其实早就实现了模态：`open_modal_popup`、`Popup.prev_focus`、`focus_next_in_modal`、
