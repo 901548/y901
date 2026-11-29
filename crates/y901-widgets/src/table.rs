@@ -808,7 +808,11 @@ impl Widget for Table {
                 if self.set_offset(self.offset - step) {
                     EventResult::Relayout
                 } else {
-                    EventResult::Handled
+                    // **滚不动就放行**（滚动链 / scroll chaining）：返回 `Ignored` 让事件冒泡给
+                    // 外层容器。之前返回 `Handled` 是**滚动陷阱** —— 表格里滚到底之后，
+                    // 鼠标停在表格上再也滚不动外层页面，用户被卡住。
+                    // `TreeView` 一直是对的（滚不动就 `Ignored`），表格与列表漏了。
+                    EventResult::Ignored
                 }
             }
             UiEvent::Key { key, .. } => {

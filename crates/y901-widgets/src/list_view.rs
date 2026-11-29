@@ -522,7 +522,9 @@ impl Widget for ListView {
                 if self.set_offset(self.offset - step) {
                     EventResult::Relayout
                 } else {
-                    EventResult::Handled
+                    // **滚不动就放行**（滚动链）：与 `TreeView` 一致，避免"滚到边界后
+                    // 外层容器再也滚不动"的滚动陷阱。
+                    EventResult::Ignored
                 }
             }
             UiEvent::Action { name, args } if name == "scroll_to_ratio" => {

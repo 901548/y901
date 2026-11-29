@@ -163,9 +163,10 @@ fn wheel_over_the_table_does_not_scroll_both_levels() {
 
     let d_outer = (outer_after - outer_before).abs();
     let d_inner = (inner_after - inner_before).abs();
+    // **内层能滚时只滚内层**（不能一次滚两层 = 滚一格走两格）
     assert!(
         (d_outer > 0.01) ^ (d_inner > 0.01),
-        "一次滚轮只应移动一层：外层 Δ={d_outer}、内层 Δ={d_inner}（都非零 = 滚了两倍）"
+        "一次滚轮只应移动一层：外层 Δ={d_outer}、内层 Δ={d_inner}"
     );
 }
 /// 嵌套裁剪下的命中测试：滚出视口的行**不能**还点得到；视口内的行必须点得到。
@@ -203,5 +204,74 @@ fn hit_testing_respects_the_nested_clip() {
             hit.as_deref() == Some("tb"),
             "视口内、表格可见区域的点应命中表格，实得 {hit:?}"
         );
+    }
+}
+/// **滚动链**：内层还能滚时只滚内层；内层到底后，滚轮交给外层。
+///
+/// 这条抓到过真 bug（2026-11-29）：`Table` / `ListView` 在"滚不动"时返回 `Handled`，
+/// 把事件**吞掉**了 —— 表格里滚到底后，鼠标停在表格上再也滚不动外层页面（滚动陷阱）。
+/// `TreeView` 一直是 `Ignored`（对的），另外两个漏了。
+///
+/// 断言分两段，逐格推进：
+/// 1. 内层尚未到底时 → **外层必须纹丝不动**（否则一次滚轮滚两层）；
+/// 2. 内层到底之后 → 再来一格，**外层必须开始动**。
+#[test]
+fn inner_scroller_hands_off_to_the_outer_one_at_its_boundary() {
+    let content = Flex::column("content").gap(0.0).push(Box::new(table(40)));
+    let sv = ScrollView::new("sv", Box::new(content));
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(sv))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    tree.invalidate_all();
+    tree.render(&mut NullCtx);
+
+    let outer_now = |tree: &mut UiTree| {
+        tree.node_as_mut::<ScrollView>("sv")
+            .map(|s| s.offset())
+            .unwrap_or(0.0)
+    };
+    let inner_now = |tree: &mut UiTree| {
+        tree.find("tb")
+            .map(|n| {
+                n.semantics()
+                    .state
+                    .get("offset")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+            })
+            .unwrap_or(0.0)
+    };
+    let notch = |tree: &mut UiTree, delta: f32| {
+        let _ = tree.dispatch(&UiEvent::Wheel {
+            delta,
+            pos: Pos::new(200.0, 150.0),
+            mods: Modifiers::default(),
+        });
+        tree.layout(Size::new(400.0, 300.0), &Mono);
+    };
+
+    // 阶段 1：一格一格往下滚，直到内层不再移动
+    let mut last_inner = inner_now(&mut tree);
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        assert!(guard < 60, "内层 60 格还没到底，测试前提有问题");
+        let outer_before = outer_now(&mut tree);
+        notch(&mut tree, -120.0);
+        let inner_after = inner_now(&mut tree);
+        let outer_after = outer_now(&mut tree);
+        if (inner_after - last_inner).abs() < 0.5 {
+            // 内层到底了：这一格应该已经交给外层
+            assert!(
+                outer_after > outer_before + 0.5,
+                "内层到底后滚轮必须交给外层（否则用户被卡住）：外层 {outer_before} → {outer_after}"
+            );
+            return;
+        }
+        // 内层还能滚：外层必须不动（不能一次滚两层）
+        assert!(
+            (outer_after - outer_before).abs() < 0.5,
+            "内层还能滚时外层不该动：{outer_before} → {outer_after}"
+        );
+        last_inner = inner_after;
     }
 }
