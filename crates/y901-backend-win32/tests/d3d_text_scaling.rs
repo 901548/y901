@@ -87,15 +87,7 @@ impl Widget for GlyphScene {
 
 /// 渲染一帧并回读 BGRA 像素。
 fn render_d3d(scale: Option<f32>) -> Option<(Vec<u8>, u32, u32)> {
-    let options = Options {
-        title: "d3d text scaling probe".to_string(),
-        width: W,
-        height: H,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("d3d text scaling probe".to_string(), W, H);
     let mut window = Window::create(&options).ok()?;
     let mut tree = UiTree::new(Box::new(GlyphScene::new(scale)));
     window.resize(&mut tree);

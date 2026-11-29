@@ -188,15 +188,7 @@ fn bench_instance_submission_10k() {
     );
 
     // (b) 含 GPU：真实窗口渲染（Map + DrawInstanced + Present）
-    let options = Options {
-        title: "y901 perf".to_string(),
-        width: 800,
-        height: 600,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 perf".to_string(), 800, 600);
     let mut window = Window::create(&options).expect("需要 D3D11");
     window.resize(&mut tree);
     tree.invalidate_all();
@@ -234,15 +226,7 @@ fn bench_empty_frame_baseline() {
         rect: Rect::ZERO,
         count: 0,
     }));
-    let options = Options {
-        title: "y901 perf baseline".to_string(),
-        width: 800,
-        height: 600,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 perf baseline".to_string(), 800, 600);
     let mut window = Window::create(&options).expect("需要 D3D11");
     window.resize(&mut tree);
     tree.invalidate_all();

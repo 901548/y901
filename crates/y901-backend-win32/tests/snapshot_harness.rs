@@ -110,15 +110,7 @@ impl Widget for Scene {
 #[test]
 #[ignore = "需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture"]
 fn snapshot_harness_is_deterministic() {
-    let options = Options {
-        title: "y901 snapshot harness".to_string(),
-        width: 640,
-        height: 240,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 snapshot harness".to_string(), 640, 240);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let mut tree = UiTree::new(Box::new(Scene {
         rect: Rect::ZERO,
@@ -146,15 +138,7 @@ fn snapshot_harness_is_deterministic() {
 #[test]
 #[ignore = "需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture"]
 fn gradient_matches_math_at_45_degrees() {
-    let options = Options {
-        title: "y901 gradient harness".to_string(),
-        width: 640,
-        height: 240,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 gradient harness".to_string(), 640, 240);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let mut tree = UiTree::new(Box::new(Scene {
         rect: Rect::ZERO,
@@ -241,15 +225,7 @@ fn gradient_matches_math_at_45_degrees() {
 #[test]
 #[ignore = "需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture"]
 fn round_rect_sdf_matches_math() {
-    let options = Options {
-        title: "y901 round harness".to_string(),
-        width: 640,
-        height: 240,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 round harness".to_string(), 640, 240);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let mut tree = UiTree::new(Box::new(Scene {
         rect: Rect::ZERO,
@@ -308,15 +284,7 @@ fn round_rect_sdf_matches_math() {
 #[test]
 #[ignore = "需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture"]
 fn round_stroke_draws_ring_only() {
-    let options = Options {
-        title: "y901 stroke harness".to_string(),
-        width: 640,
-        height: 240,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 stroke harness".to_string(), 640, 240);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let mut tree = UiTree::new(Box::new(Scene {
         rect: Rect::ZERO,
@@ -403,15 +371,7 @@ fn round_stroke_draws_ring_only() {
 #[test]
 #[ignore = "需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture"]
 fn gradient_round_rect_matches_math() {
-    let options = Options {
-        title: "y901 gradient-round harness".to_string(),
-        width: 640,
-        height: 240,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 gradient-round harness".to_string(), 640, 240);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let mut tree = UiTree::new(Box::new(Scene {
         rect: Rect::ZERO,
@@ -575,15 +535,7 @@ fn invalidate_rect_partial_equals_full() {
     };
 
     // ---- A/B：同一个窗口里先短后长，用 invalidate_rect 做局部刷新 ----
-    let options = Options {
-        title: "y901 invalidate_rect harness".to_string(),
-        width: 480,
-        height: 200,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 invalidate_rect harness".to_string(), 480, 200);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let (mut tree, cell, line_h) = make(4);
     window.resize(&mut tree);
@@ -772,15 +724,7 @@ fn two_disjoint_dirty_rects_match_full_redraw() {
         )
     };
 
-    let options = Options {
-        title: "y901 disjoint dirty harness".to_string(),
-        width: 520,
-        height: 220,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 disjoint dirty harness".to_string(), 520, 220);
 
     // A：整窗画（c2 宽 40）
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
@@ -863,15 +807,7 @@ impl TextMetrics for HarnessMetrics {
 fn text_label_paints_visible_non_background_pixels() {
     use y901_widgets::TextLabel;
 
-    let options = Options {
-        title: "y901 text harness".to_string(),
-        width: 320,
-        height: 120,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 text harness".to_string(), 320, 120);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let mut tree = UiTree::new(Box::new(
         y901_ui::Flex::column("root").push(Box::new(
@@ -923,15 +859,7 @@ fn text_label_paints_visible_non_background_pixels() {
 fn text_inside_scrollview_is_not_clipped_away() {
     use y901_widgets::{ScrollView, TextLabel};
 
-    let options = Options {
-        title: "y901 text-in-scroll harness".to_string(),
-        width: 320,
-        height: 160,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 text-in-scroll harness".to_string(), 320, 160);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let sv = ScrollView::new(
         "sv",
@@ -982,15 +910,7 @@ fn text_inside_scrollview_is_not_clipped_away() {
 #[test]
 #[ignore = "需要真实 GPU"]
 fn rebuild_of_cached_target_does_not_leave_black_areas() {
-    let options = Options {
-        title: "y901 resize harness".to_string(),
-        width: 320,
-        height: 160,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 resize harness".to_string(), 320, 160);
     let mut window = Window::create(&options).expect("需要可用的 D3D11 设备");
     let mut tree = UiTree::new(Box::new(
         y901_ui::Flex::column("root")

@@ -50,18 +50,8 @@ fn main() -> Result<(), String> {
     }
 
     let options_list = vec![
-        Options {
-            title: "Y901 窗口 1".to_string(),
-            width: 640,
-            height: 480,
-            ..Default::default()
-        },
-        Options {
-            title: "Y901 窗口 2".to_string(),
-            width: 640,
-            height: 480,
-            ..Default::default()
-        },
+        Options::new("Y901 窗口 1".to_string(), 640, 480),
+        Options::new("Y901 窗口 2".to_string(), 640, 480),
     ];
 
     // 工厂：`Host` 与 `UiTree` 都不是 `Send`，必须在各自线程内创建。

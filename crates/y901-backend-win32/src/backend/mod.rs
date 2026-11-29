@@ -40,8 +40,8 @@ const FONT_FAMILY: &str = "NSimSun";
 /// 用 `debug_assert` 固化，避免两处各改一半。
 fn default_font_config() -> y901_runtime::FontConfig {
     let cfg = y901_runtime::FontConfig::default();
-    debug_assert_eq!(cfg.family, FONT_FAMILY, "默认族名不一致");
-    debug_assert_eq!(cfg.size, FONT_SIZE, "默认字号不一致");
+    debug_assert_eq!(cfg.family(), FONT_FAMILY, "默认族名不一致");
+    debug_assert_eq!(cfg.size(), FONT_SIZE, "默认字号不一致");
     cfg
 }
 
@@ -196,7 +196,7 @@ impl D3dBackend {
         let gfx = Gfx::new(hwnd, width, height)?;
         let image_marks: Vec<(usize, usize, u64)> = Vec::new();
         // 字号是全局的（不支持富文本）：cell 尺寸由字号推出，见 cell_metrics_for。
-        let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size);
+        let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size());
         // 字形引擎选择：`Y901_FONT=self` 用自研，否则 DirectWrite（默认）。
         // 失败就**自动回退**到 DirectWrite，绝不让应用起不来。
         let want_self = std::env::var("Y901_FONT")
@@ -204,9 +204,11 @@ impl D3dBackend {
             .unwrap_or(false);
         let (text, engine_name): (Box<dyn crate::backend::font::FontEngine>, &str) = if want_self {
             match crate::font_engine::MyFontEngine::new(
-                crate::font_engine::load_font(&crate::font_engine::resolve_font_path(&font.family))
-                    .unwrap_or_default(),
-                font.size,
+                crate::font_engine::load_font(&crate::font_engine::resolve_font_path(
+                    font.family(),
+                ))
+                .unwrap_or_default(),
+                font.size(),
                 Size::new(cell_w, cell_h),
             ) {
                 Ok(e) => {
@@ -216,14 +218,14 @@ impl D3dBackend {
                 Err(err) => {
                     eprintln!("[y901] 自研引擎初始化失败（{err}），回退 DirectWrite");
                     (
-                        Box::new(TextEngine::new(&font.family, font.size, cell_w, cell_h)?),
+                        Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
                         "legacy",
                     )
                 }
             }
         } else {
             (
-                Box::new(TextEngine::new(&font.family, font.size, cell_w, cell_h)?),
+                Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
                 "legacy",
             )
         };
@@ -301,9 +303,9 @@ impl D3dBackend {
     /// **失败时保持旧引擎，不破坏当前渲染状态**——顺序是"先建新的，成功后才换"，
     /// 绝不出现"新引擎建失败但图集已清空"的中间态（那会整屏缺字）。
     pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
-        let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size);
+        let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size());
         // 1) 先创建新引擎：这一步失败就直接返回，旧引擎与旧 cell 尺寸原封不动
-        let text = TextEngine::new(&font.family, font.size, cell_w, cell_h)?;
+        let text = TextEngine::new(font.family(), font.size(), cell_w, cell_h)?;
         // 2) 成功后才替换（新引擎的 reset_pending = true → 图集整张重传）
         self.text = Box::new(text);
         self.cell = Size::new(cell_w, cell_h);

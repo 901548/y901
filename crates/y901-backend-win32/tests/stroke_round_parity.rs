@@ -86,15 +86,7 @@ fn compare(scale: Option<f32>) -> f64 {
     use y901_backend_win32::window::Window;
     use y901_runtime::Options;
 
-    let options = Options {
-        title: "stroke parity".to_string(),
-        width: 320,
-        height: 200,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("stroke parity".to_string(), 320, 200);
 
     // ---- A：D3D11 ----
     let mut win = Window::create(&options).expect("需要 D3D11 设备");

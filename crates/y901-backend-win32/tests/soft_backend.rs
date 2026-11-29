@@ -346,15 +346,7 @@ fn soft_matches_d3d_within_antialiasing_tolerance() {
         }
     }
 
-    let options = Options {
-        title: "soft vs d3d".to_string(),
-        width: 320,
-        height: 200,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("soft vs d3d".to_string(), 320, 200);
 
     // **两个场景都跑**：不半透明（回归基线）+ 半透明（预乘回归）。
     // 历史教训：旧版只跑 translucent=false，于是 D3D 预乘 bug（半透明偏亮）

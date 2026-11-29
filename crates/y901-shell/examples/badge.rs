@@ -55,11 +55,6 @@ fn main() -> Result<(), String> {
     create_runtime().run(
         Box::new(H),
         Box::new(build),
-        Options {
-            theme: Some(example_theme()),
-            width: 560,
-            height: 120,
-            ..Default::default()
-        },
+        Options::sized(560, 120).theme(Some(example_theme())),
     )
 }

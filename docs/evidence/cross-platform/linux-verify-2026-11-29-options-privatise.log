@@ -1,0 +1,21 @@
+# Linux 验收日志（2026-11-29 第三十四轮）：0.7.0 字段私有化（49 处迁移）后复验
+# 环境：Ubuntu 22.04 (WSL2) + Xvfb；CARGO_TARGET_DIR=$HOME/y901-target
+# 命令：CARGO_FLAGS=--offline SKIP_SLOW=1 bash scripts/linux-verify.sh
+#
+# 本轮修到两个**只在 Linux 编译**的破绽（Windows 上根本不编译 x11 后端）：
+#   1) y901-backend-x11/src/runtime.rs 里 11 处 Options 字段读取（E0616）；
+#   2) 两处 needless_borrow（clippy -D warnings 在 Linux 才报）。
+# 这正是"Windows 绿灯 ≠ 代码能编译"的实例，也是 linux-verify 存在的理由。
+
+EXIT_CHECK_X11=0
+EXIT_GOLDEN=0
+EXIT_REAL_WINDOW=0
+EXIT_CLIPPY_X11=0
+EXIT_STROKE=0
+EXIT_SGR_REVERSE=0
+EXIT_A11Y_ATSPI=0
+EXIT_CHECK_X11_A11Y=0
+EXIT_FULL_WORKSPACE=0
+LINUX VERIFY: OK
+
+LINUX VERIFY: OK (9/9 EXIT_0)

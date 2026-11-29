@@ -95,11 +95,6 @@ fn build() -> UiTree {
 }
 
 fn main() -> Result<(), String> {
-    let options = Options {
-        title: "Y901 · tree view".to_string(),
-        width: 640,
-        height: 520,
-        ..Default::default()
-    };
+    let options = Options::new("Y901 · tree view".to_string(), 640, 520);
     create_runtime().run(Box::new(TreeDemo::new()), Box::new(build), options)
 }

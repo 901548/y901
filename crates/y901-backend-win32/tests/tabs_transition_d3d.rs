@@ -29,14 +29,7 @@ const H: u32 = 160;
 const BAR_H: u32 = 32;
 
 fn options() -> Options {
-    Options {
-        title: "y901 tabs transition d3d".to_string(),
-        width: W,
-        height: H,
-        theme: None,
-        font: None,
-        fullscreen: false,
-    }
+    Options::new("y901 tabs transition d3d".to_string(), W, H)
 }
 
 /// Tabs + 句柄（选中索引）。

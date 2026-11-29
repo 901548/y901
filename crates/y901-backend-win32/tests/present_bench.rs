@@ -84,15 +84,7 @@ fn report(tag: &str, mut s: Vec<f64>) -> f64 {
 #[test]
 #[ignore = "基准：--ignored --nocapture"]
 fn present_bench_sync0_vs_sync1() {
-    let options = Options {
-        title: "present bench".to_string(),
-        width: 800,
-        height: 600,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("present bench".to_string(), 800, 600);
     let mut window = Window::create(&options).expect("需要 D3D11");
     let mut tree = UiTree::new(Box::new(Scene { rect: Rect::ZERO }));
     window.resize(&mut tree);

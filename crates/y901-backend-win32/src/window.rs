@@ -891,7 +891,7 @@ pub struct Window {
     fullscreen: bool,
     /// **用户配置的逻辑字号**（未乘 `dpi_scale`）。
     ///
-    /// 为何要存：`WM_DPICHANGED` 时需重建引擎，若从当前 `font.size` 反推，
+    /// 为何要存：`WM_DPICHANGED` 时需重建引擎，若从当前 `font.size()` 反推，
     /// 会因陷入"已乘过 scale 再乘一次"的双重缩放。
     base_font_size: f32,
     /// 字体族名（重建引擎时需要）。
@@ -960,8 +960,8 @@ impl Window {
         // 现在用 AdjustWindowRectExForDpi 反算：**客户区恒为调用者说的大小 × scale**。
         let dpi = GetDpiForSystem();
         let scale = create_time_dpi_scale();
-        let client_w = ((options.width as f32) * scale).round().max(1.0) as i32;
-        let client_h = ((options.height as f32) * scale).round().max(1.0) as i32;
+        let client_w = ((options.width() as f32) * scale).round().max(1.0) as i32;
+        let client_h = ((options.height() as f32) * scale).round().max(1.0) as i32;
         let mut frame = RECT {
             left: 0,
             top: 0,
@@ -1000,11 +1000,12 @@ impl Window {
             return Err("RegisterClassExW failed".into());
         }
 
-        let title = wide(&options.title);
+        let title = wide(options.title());
         // SPIKE：`Y901_FULLSCREEN=1` 时用 borderless 样式。
         // 为何用环境变量：不想在 SPIKE 阶段动 `Options` 公开字段（会破十几处构造点）。
         // 正式 API：`options.fullscreen`；环境变量保留作为**测试覆盖**（OR）。
-        let fullscreen = options.fullscreen || std::env::var_os("Y901_FULLSCREEN").is_some();
+        let fullscreen =
+            options.fullscreen_enabled() || std::env::var_os("Y901_FULLSCREEN").is_some();
         // **先创建普通窗口，需要全屏再切换**：
         // 这样 `set_fullscreen(true)` 能保存到**真实的"进全屏前"样式与 rect**。
         // 若直接用 `WS_POPUP` 创建，退出全屏时就只能重建一个几何。
@@ -1046,7 +1047,10 @@ impl Window {
                 (rect.bottom - rect.top).max(1) as u32,
             );
 
-            let theme = options.theme.unwrap_or(y901_ui::theme::Theme::DARK);
+            let theme = options
+                .theme_ref()
+                .cloned()
+                .unwrap_or(y901_ui::theme::Theme::DARK);
             // **DPI 缩放（唯一注入点）**：`FontConfig.size` 是**逻辑像素**（用户在配置里填 16），
             // 而布局/绘制/字形引擎**全程物理像素**。因此在这里把它乘上设备缩放比。
             //
@@ -1078,15 +1082,15 @@ impl Window {
                 }
             };
             // **保留逻辑字号与族名**：`WM_DPICHANGED` 重建引擎时要用它们。
-            let font_cfg = options.font.clone().unwrap_or_default();
-            let base_font_size = font_cfg.size;
-            let font_family = font_cfg.family.clone();
+            let font_cfg = options.font_ref().cloned().unwrap_or_default();
+            let base_font_size = font_cfg.size();
+            let font_family = font_cfg.family().to_string();
             let font = {
                 // 字体族不变，只把逻辑字号换成物理字号。
-                y901_runtime::FontConfig {
-                    family: font_cfg.family,
-                    size: (font_cfg.size * dpi_scale).max(1.0),
-                }
+                y901_runtime::FontConfig::new(
+                    font_cfg.family(),
+                    (font_cfg.size() * dpi_scale).max(1.0),
+                )
             };
 
             // 纯 CPU 模式：不创建 D3D11 设备。
@@ -1097,7 +1101,7 @@ impl Window {
             let soft = if force_soft {
                 Some({
                     // 字形引擎：自研（Y901_FONT=self）或 DirectWrite（默认）
-                    let (cw, ch) = crate::backend::font::cell_metrics_for(font.size);
+                    let (cw, ch) = crate::backend::font::cell_metrics_for(font.size());
                     let cell = y901_ui::Size::new(cw, ch);
                     let engine: Box<dyn crate::backend::font::FontEngine> =
                         if std::env::var("Y901_FONT")
@@ -1107,18 +1111,18 @@ impl Window {
                             Box::new(
                                 y901_render::MyFontEngine::new(
                                     y901_render::load_font(&y901_render::resolve_font_path(
-                                        &font.family,
+                                        font.family(),
                                     ))
                                     .unwrap_or_default(),
-                                    font.size,
+                                    font.size(),
                                     cell,
                                 )
                                 .map_err(|e| format!("MyFontEngine init failed: {e}"))?,
                             )
                         } else {
                             Box::new(crate::backend::font::TextEngine::new(
-                                &font.family,
-                                font.size,
+                                font.family(),
+                                font.size(),
                                 cw,
                                 ch,
                             )?)
@@ -1183,7 +1187,7 @@ impl Window {
                 #[cfg(feature = "a11y")]
                 a11y_node_ids: y901_a11y::platform::NodeIdMap::default(),
                 #[cfg(feature = "a11y")]
-                a11y_window_name: options.title.clone(),
+                a11y_window_name: options.title().to_string(),
             };
             // 此时窗口已以普通样式存在，`set_fullscreen` 能保存到真实原状态。
             if fullscreen {
@@ -1366,15 +1370,15 @@ impl Window {
     /// 返回：`Ok(())` 已切换；`Err` = 后端未就绪或字体加载失败（此时旧字体保持不变）。
     /// 副作用：图集将在下一帧整张重传；**重排需要调用方做**
     /// （cell 尺寸变了 → `mark_layout_dirty` + 重新 `layout`）。
-    /// **`font.size` 是逻辑字号**；本函数内部乘 `dpi_scale` 得物理字号后再交给后端。
+    /// **`font.size()` 是逻辑字号**；本函数内部乘 `dpi_scale` 得物理字号后再交给后端。
     ///
     /// 为何放在这里而不是调用方：这是**唯一的字体切换入口**，
     /// 放在这里才能保证“所有路径都乘一次、且只乘一次”。
     pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
-        let physical = y901_runtime::FontConfig {
-            family: font.family.clone(),
-            size: physical_font_size(font.size, self.dpi_scale),
-        };
+        let physical = y901_runtime::FontConfig::new(
+            font.family(),
+            physical_font_size(font.size(), self.dpi_scale),
+        );
         match self.backend.as_mut() {
             Some(b) => b.set_font(&physical),
             // **软后端（`Y901_FORCE_SOFT=1`）也必须走这条路径**：两个后端互斥，
@@ -1382,7 +1386,8 @@ impl Window {
             // 都直接返回 `Err("渲染后端尚未就绪")`，DPI 变化后字号不再更新。
             None => match self.soft.as_mut() {
                 Some(soft) => {
-                    let (engine, cell) = build_soft_font_engine(&physical.family, physical.size)?;
+                    let (engine, cell) =
+                        build_soft_font_engine(physical.family(), physical.size())?;
                     soft.set_font(engine, cell);
                     Ok(())
                 }
@@ -1399,10 +1404,7 @@ impl Window {
     fn apply_dpi(&mut self, scale: f32) -> Result<(), String> {
         self.dpi_scale = scale;
         // `set_font` 收**逻辑字号**并内部乘 `dpi_scale`。
-        let font = y901_runtime::FontConfig {
-            family: self.font_family.clone(),
-            size: self.base_font_size,
-        };
+        let font = y901_runtime::FontConfig::new(self.font_family.clone(), self.base_font_size);
         Window::set_font(self, &font)?;
         if let Some(b) = self.backend.as_mut() {
             b.set_dpi_scale(scale);
@@ -2236,15 +2238,7 @@ mod present_sync_tests {
     }
 
     fn setup() -> Option<(Window, UiTree)> {
-        let opts = y901_runtime::Options {
-            title: "sync assertions".to_string(),
-            width: 320,
-            height: 200,
-            theme: None,
-            font: None,
-
-            fullscreen: false,
-        };
+        let opts = y901_runtime::Options::new("sync assertions".to_string(), 320, 200);
         let mut window = match Window::create(&opts) {
             Ok(w) => w,
             Err(e) => {

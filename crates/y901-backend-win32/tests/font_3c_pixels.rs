@@ -274,15 +274,7 @@ fn pixel_statistics_and_png_baseline() {
     // 强制自研引擎（需在创建窗口前设）
     let _env = EnvGuard::set("Y901_FONT", "self");
 
-    let options = Options {
-        title: "y901 3c evidence".to_string(),
-        width: 400,
-        height: 220,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("y901 3c evidence".to_string(), 400, 220);
     let t0 = Instant::now();
     // 注意：`Options.width/height` 是**窗口尺寸**（含边框与标题栏），
     // 而下面回读的 `w`/`h` 是 `GetClientRect` 的**客户区**尺寸。
@@ -397,15 +389,7 @@ fn pixel_statistics_and_png_baseline() {
 #[ignore = "调试"]
 fn probe_orientation_and_channels() {
     let _env = EnvGuard::set("Y901_FONT", "self");
-    let options = Options {
-        title: "probe".to_string(),
-        width: 400,
-        height: 220,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("probe".to_string(), 400, 220);
     let mut window = match Window::create(&options) {
         Ok(w) => w,
         Err(e) => {

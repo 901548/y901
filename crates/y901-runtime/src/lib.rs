@@ -243,26 +243,26 @@ pub trait Presenter {
 /// 现在改用 builder，将来升级就不用改代码。
 pub struct Options {
     /// 窗口标题。
-    pub title: String,
+    title: String,
     /// **客户区**宽度，单位 **DIP**（逻辑像素，96 DPI = 1:1）。
     ///
     /// 实际物理像素 = `round(DIP × dpi_scale)`：125% 缩放下 `640` 会得到 800 像素客户区，
     /// 与 Windows 其它应用一致（见 `docs/design/dpi-policy.md`）。
-    pub width: u32,
+    width: u32,
     /// **客户区**高度，单位 **DIP**。缩放规则同 [`Options::width`]。
-    pub height: u32,
+    height: u32,
     /// 主题（`None` = [`y901_ui::theme::DARK_THEME`]）。
     ///
     /// 主题是**渲染属性**，由后端持有；`UiTree` 不保存主题（树不关心颜色）。
     /// 若将来需要"运行时切主题"，再引入 `set_theme`——当前只支持启动时注入。
-    pub theme: Option<y901_ui::theme::Theme>,
+    theme: Option<y901_ui::theme::Theme>,
     /// 字体（`None` = NSimSun / 16px）。
-    pub font: Option<FontConfig>,
+    font: Option<FontConfig>,
     /// borderless fullscreen（无边框全屏）。
     ///
     /// 与环境变量 `Y901_FULLSCREEN` 取 **OR**：
     /// 环境变量保留为测试覆盖手段（无需改代码即可跑全屏场景）。
-    pub fullscreen: bool,
+    fullscreen: bool,
 }
 
 /// 字体配置：族名 + 逻辑像素字号。
@@ -273,9 +273,31 @@ pub struct Options {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontConfig {
     /// 字体族名（DirectWrite family name），例如 `"NSimSun"` / `"JetBrains Mono"`。
-    pub family: String,
+    family: String,
     /// 字号（逻辑像素）。
-    pub size: f32,
+    size: f32,
+}
+
+impl FontConfig {
+    /// 新建字体配置：族名 + **逻辑像素**字号（96 DPI 下 1:1；125% 缩放下会被乘）。
+    ///
+    /// 为什么改成构造器：与 [`Options`] 同一个原因 —— 公开字段结构体每加字段都破坏一次。
+    pub fn new(family: impl Into<String>, size: f32) -> Self {
+        Self {
+            family: family.into(),
+            size,
+        }
+    }
+
+    /// 字体族名。
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
+    /// 字号（逻辑像素）。
+    pub fn size(&self) -> f32 {
+        self.size
+    }
 }
 
 impl Default for FontConfig {
@@ -315,6 +337,19 @@ impl Options {
     pub fn new(title: impl Into<String>, width: u32, height: u32) -> Self {
         Self {
             title: title.into(),
+            width,
+            height,
+            ..Default::default()
+        }
+    }
+
+    /// 只改尺寸、标题与其余项全用默认（示例里"420x240 的小演示"很常见）。
+    ///
+    /// 为什么需要它：`Options::new` 要求显式给标题；而既有代码里有一批
+    /// `Options { width, height, theme, ..Default::default() }` 的写法**根本没设标题**，
+    /// 迁移时不该被迫复制默认标题字符串（那是把内部默认值泄漏到调用方）。
+    pub fn sized(width: u32, height: u32) -> Self {
+        Self {
             width,
             height,
             ..Default::default()

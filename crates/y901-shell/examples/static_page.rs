@@ -197,11 +197,6 @@ fn main() -> Result<(), String> {
     create_runtime().run(
         Box::new(Shell),
         Box::new(build),
-        Options {
-            title: "Y901 · static page".to_string(),
-            width: 800,
-            height: 600,
-            ..Default::default()
-        },
+        Options::new("Y901 · static page".to_string(), 800, 600),
     )
 }

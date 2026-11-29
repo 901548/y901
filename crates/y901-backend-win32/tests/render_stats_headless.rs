@@ -40,14 +40,7 @@ fn headless_frame_does_not_measure_present() {
         .lock()
         .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
 
-    let options = Options {
-        title: "y901-render-stats-headless".to_string(),
-        width: 320,
-        height: 200,
-        theme: None,
-        font: None,
-        fullscreen: false,
-    };
+    let options = Options::new("y901-render-stats-headless".to_string(), 320, 200);
     let Some(mut win) = Window::create(&options).ok() else {
         skip("无 D3D11 设备（Window::create 失败）");
         return;

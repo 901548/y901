@@ -255,11 +255,6 @@ fn main() -> Result<(), String> {
     create_runtime().run(
         Box::new(A11yHost { saves: 0 }),
         Box::new(build),
-        Options {
-            title: "Y901 无障碍验收".to_string(),
-            width: 560,
-            height: 640,
-            ..Default::default()
-        },
+        Options::new("Y901 无障碍验收".to_string(), 560, 640),
     )
 }

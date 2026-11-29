@@ -67,13 +67,5 @@ fn build() -> UiTree {
 }
 
 fn main() -> Result<(), String> {
-    create_runtime().run(
-        Box::new(H),
-        Box::new(build),
-        Options {
-            width: 640,
-            height: 420,
-            ..Default::default()
-        },
-    )
+    create_runtime().run(Box::new(H), Box::new(build), Options::sized(640, 420))
 }

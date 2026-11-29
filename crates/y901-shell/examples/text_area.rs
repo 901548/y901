@@ -65,11 +65,6 @@ fn main() -> Result<(), String> {
     create_runtime().run(
         Box::new(Shell),
         Box::new(build_shell),
-        Options {
-            title: "Y901 · TextArea".to_string(),
-            width: 760,
-            height: 520,
-            ..Default::default()
-        },
+        Options::new("Y901 · TextArea".to_string(), 760, 520),
     )
 }

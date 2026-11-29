@@ -108,11 +108,6 @@ fn build() -> UiTree {
 }
 
 fn main() -> Result<(), String> {
-    let options = Options {
-        title: "Y901 · image gallery".to_string(),
-        width: 780,
-        height: 420,
-        ..Default::default()
-    };
+    let options = Options::new("Y901 · image gallery".to_string(), 780, 420);
     create_runtime().run(Box::new(GalleryDemo), Box::new(build), options)
 }

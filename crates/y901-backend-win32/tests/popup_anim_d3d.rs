@@ -103,14 +103,7 @@ impl Widget for WhitePanel {
 }
 
 fn options() -> Options {
-    Options {
-        title: "y901 popup anim d3d".to_string(),
-        width: W,
-        height: H,
-        theme: None,
-        font: None,
-        fullscreen: false,
-    }
+    Options::new("y901 popup anim d3d".to_string(), W, H)
 }
 
 /// 亮像素（弹层面板）的包围盒；`None` = 画面上没有面板。

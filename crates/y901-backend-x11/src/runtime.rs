@@ -44,18 +44,18 @@ fn build_soft(
     font: &y901_runtime::FontConfig,
     theme: Option<y901_ui::theme::Theme>,
 ) -> Result<SoftBackend, String> {
-    let physical_font = (font.size * dpi_scale).max(1.0);
+    let physical_font = (font.size() * dpi_scale).max(1.0);
     let (cw, ch) = y901_render::cell_metrics_for(physical_font);
     let cell = Size::new(cw, ch);
     // **注册平台默认回退面**：主字体常常缺阿拉伯/印度语系字形，
     // 由 `GlyphKey.face` 指向的第二个字体出图（见渲染层的回退链说明）。
     // 找不到任何回退字体不算错误：只是复杂文本会退化成 .notdef。
     let mut engine = MyFontEngine::new(
-        y901_render::load_font(&y901_render::resolve_font_path(&font.family))?,
+        y901_render::load_font(&y901_render::resolve_font_path(font.family()))?,
         physical_font,
         cell,
     )?;
-    let primary = y901_render::resolve_font_path(&font.family);
+    let primary = y901_render::resolve_font_path(font.family());
     let mut registered = 0usize;
     for path in y901_render::platform_fallback_paths() {
         if path == primary {
@@ -123,29 +123,36 @@ impl PlatformRuntime for X11Runtime {
                 1.0
             }
         };
-        let width = ((options.width as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
-        let height = ((options.height as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
+        let width = ((options.width() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
+        let height =
+            ((options.height() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
 
         // 字形引擎：Linux 上只有自研引擎（没有 DirectWrite）。
         // 字号同样要乘 `dpi_scale`：引擎按**物理像素**光栅化，逻辑字号由 UI 层消费。
-        let font = options.font.clone().unwrap_or_default();
-        let soft = build_soft(width, height, dpi_scale, &font, options.theme)?;
+        let font = options.font_ref().cloned().unwrap_or_default();
+        let soft = build_soft(
+            width,
+            height,
+            dpi_scale,
+            &font,
+            options.theme_ref().cloned(),
+        )?;
 
         let mut window = X11Window::create(crate::window::CreateArgs {
             display: &display,
             width: width as u16,
             height: height as u16,
-            title: &options.title,
+            title: options.title(),
             soft,
-            fullscreen: options.fullscreen,
+            fullscreen: options.fullscreen_enabled(),
         })?;
 
         // **运行期跟随桌面缩放**：把"按新缩放建一份软后端"的配方交给窗口。
         // 不注入时窗口根本不查设置（默认零开销）；注入后每秒最多查一次。
         {
-            let logical = (options.width as f32, options.height as f32);
+            let logical = (options.width() as f32, options.height() as f32);
             let font = font.clone();
-            let theme = options.theme;
+            let theme = options.theme_ref().cloned();
             window.set_rescale_factory(
                 dpi_scale,
                 Box::new(move |scale: f32| {
@@ -157,7 +164,7 @@ impl PlatformRuntime for X11Runtime {
         }
         eprintln!(
             "[y901] X11 后端就绪：display={display} 逻辑 {}x{}（物理 {width}x{height}，scale={dpi_scale:.2}），字形引擎=自研 TTF",
-            options.width, options.height
+            options.width(), options.height()
         );
 
         // **IBus 输入法（M1）**：连接失败就降级为 `NoIme`——

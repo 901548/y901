@@ -79,15 +79,7 @@ fn solid_rgba(w: u32, h: u32, c: (u8, u8, u8)) -> Vec<u8> {
 static D3D_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn window(title: &str, w: u32, h: u32) -> Option<Window> {
-    let options = Options {
-        title: title.to_string(),
-        width: w,
-        height: h,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new(title.to_string(), w, h);
     Window::create(&options).ok()
 }
 

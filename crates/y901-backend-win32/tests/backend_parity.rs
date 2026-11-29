@@ -88,15 +88,7 @@ fn force_same_engine() {
 /// D3D11 渲染一帧并回读（BGRA）。
 fn render_d3d() -> Option<(Vec<u8>, u32, u32)> {
     force_same_engine();
-    let options = Options {
-        title: "backend parity".to_string(),
-        width: W,
-        height: H,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("backend parity".to_string(), W, H);
     let mut window = Window::create(&options).ok()?;
     let mut tree = UiTree::new(Box::new(MixedText { rect: Rect::ZERO }));
     window.resize(&mut tree);
@@ -116,7 +108,7 @@ fn render_soft() -> Option<y901_render::soft::SoftBackend> {
     // **必须用 D3D 侧同一个字体文件**：`default_test_font_path()` 指向的是随仓库的测试字体，
     // 与 win32 默认族（NSimSun → simsun.ttc）不是同一个 —— 两者的 hhea ascent 不同，
     // 直接比会得到 3px 的整行偏移，把"字体不同"误判成"后端错行"（踩过一次）。
-    let family = y901_runtime::FontConfig::default().family;
+    let family = y901_runtime::FontConfig::default().family().to_string();
     let path = y901_render::resolve_font_path(&family);
     let engine = MyFontEngine::new(
         y901_render::load_font(&path).expect("font"),

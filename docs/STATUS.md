@@ -1,12 +1,41 @@
 # 项目状态
 
-- **状态（2026-11-29）**: workspace 版本 `0.6.0`（**已发布**）。12 个 crate 全部上传且未 yank，tag `v0.6.0` 已推送，下游从 registry 拉包编译通过。`0.5.1` 已发布（12 个 crate 均未 yank，tag `v0.5.1` 已推送）；0.6.0 是计划中的**破坏窗口**：`NodeInfo` 新增 `active_descendant`（读屏器跟随当前项），见 [RELEASE_NOTES_v0.6.0.md](RELEASE_NOTES_v0.6.0.md) 与 [PLAN_0.6.0.md](PLAN_0.6.0.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.1` 已推送，下游从 registry 拉包编译通过。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
+- **状态（2026-11-29）**: workspace 版本 `0.7.0`（**已准备好、尚未发布**）。`0.6.0` 已发布（12 个 crate 均未 yank，tag `v0.6.0` 已推送）；0.7.0 是计划中的**第二个破坏窗口**：`Options` / `FontConfig` 字段私有化 + 构建器，见 [RELEASE_NOTES_v0.7.0.md](RELEASE_NOTES_v0.7.0.md)。12 个 crate 全部上传且未 yank，tag `v0.6.0` 已推送，下游从 registry 拉包编译通过。`0.5.1` 已发布（12 个 crate 均未 yank，tag `v0.5.1` 已推送）；0.6.0 是计划中的**破坏窗口**：`NodeInfo` 新增 `active_descendant`（读屏器跟随当前项），见 [RELEASE_NOTES_v0.6.0.md](RELEASE_NOTES_v0.6.0.md) 与 [PLAN_0.6.0.md](PLAN_0.6.0.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.1` 已推送，下游从 registry 拉包编译通过。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
 - **tags**: v0.1.0 ~ **v0.6.0**（0.6.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.4.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录**: Windows 2026-11-26 复测 `passed=1428` / `ignored=71` / `targets=220`；`--include-ignored` 全量 `passed=1428` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1386` / `ignored=35` / `targets=220`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-second-wave.log](evidence/cross-platform/linux-verify-2026-11-29-second-wave.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-11-29（续三十三）：0.7.0 破坏窗口 #2 —— `Options`/`FontConfig` 字段私有化
+
+`PLAN_0.7.0` 的 B1+B2 完成。**49 处调用点全部迁移**，行为零变化（像素哈希 `0xF7455CCE7781A864` 不变）。
+
+### 怎么成功的（前两次都失败过）
+
+1. 大括号配对切块 → 被 `if let ... { Options { ... } }` 带偏，切掉半段代码；
+2. 收紧成正则 → 全仓 59 处只有 8 处格式规整；
+3. **第三版：词法扫描**（识别字符串/字符字面量/行块注释，只在代码区计数大括号）→
+   干跑 49 处可转换、0 处跳过 → `--apply` → 编译器逐条报剩余字段读取（`E0616`/`E0451`）→ 逐条改。
+
+### 只有在 Linux 才暴露的两个破绽
+
+Windows 上 `y901-backend-x11` **根本不编译**，所以：
+
+1. `x11/src/runtime.rs` 里 **11 处** `Options` 字段读取没被迁移（`E0616`）；
+2. 两处 `needless_borrow` 只在 Linux 的 clippy `-D warnings` 下报出来。
+
+Linux 验收第一轮直接红（`EXIT_CHECK_X11=101` 等 5 项）—— 修完 9/9 全过。
+**这是"Windows 绿灯 ≠ 代码能编译"的又一实例**，也是 `linux-verify.sh` 存在的理由。
+
+### 兼容性
+
+`cargo semver-checks` 对 `v0.6.0` 只报 `struct_pub_field_missing` / `struct_pub_field_now_doc_hidden`
+两条 —— 同一改动（字段私有化），没有其它意外破坏。版本已 bump 到 `0.7.0`（**未发布**）。
+
+workspace **1428 passed / 0 failed / 71 ignored / 220 目标**；像素哈希不变；
+Linux Xvfb **9/9 EXIT_0**，1386 / 35 / 220。
 
 ## 2026-11-29（续三十二）：矩阵扫尾第二波 —— 7 个控件，5 个语义缺陷
 

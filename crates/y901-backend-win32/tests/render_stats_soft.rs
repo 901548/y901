@@ -36,14 +36,7 @@ const H: u32 = 200;
 static WIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn window(title: &str) -> Option<Window> {
-    let options = Options {
-        title: title.to_string(),
-        width: W,
-        height: H,
-        theme: None,
-        font: None,
-        fullscreen: false,
-    };
+    let options = Options::new(title.to_string(), W, H);
     match Window::create(&options) {
         Ok(w) => Some(w),
         Err(e) => {

@@ -41,14 +41,7 @@ fn skip(reason: &str) {
 }
 
 fn window(title: &str) -> Option<Window> {
-    let options = Options {
-        title: title.to_string(),
-        width: W,
-        height: H,
-        theme: None,
-        font: None,
-        fullscreen: false,
-    };
+    let options = Options::new(title.to_string(), W, H);
     Window::create(&options).ok()
 }
 

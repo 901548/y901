@@ -127,17 +127,12 @@ fn host_theme_requests_default_to_none() {
 #[test]
 fn options_carry_theme_and_font_for_startup() {
     let o = Options::default();
-    assert!(o.theme.is_none());
-    assert!(o.font.is_none());
+    assert!(o.theme_ref().is_none());
+    assert!(o.font_ref().is_none());
 
-    let custom = Options {
-        theme: Some(y901_ui::theme::LIGHT),
-        font: Some(FontConfig {
-            family: "JetBrains Mono".to_string(),
-            size: 20.0,
-        }),
-        ..Options::default()
-    };
-    assert_eq!(custom.theme, Some(y901_ui::theme::LIGHT));
-    assert_eq!(custom.font.as_ref().map(|f| f.size), Some(20.0));
+    let custom = Options::default()
+        .theme(Some(y901_ui::theme::LIGHT))
+        .font(Some(FontConfig::new("JetBrains Mono", 20.0)));
+    assert_eq!(custom.theme_ref(), Some(&y901_ui::theme::LIGHT));
+    assert_eq!(custom.font_ref().map(|f| f.size()), Some(20.0));
 }

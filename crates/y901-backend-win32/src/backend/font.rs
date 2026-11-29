@@ -1129,29 +1129,26 @@ mod options_tests {
     #[test]
     fn defaults_are_none() {
         let o = Options::default();
-        assert!(o.theme.is_none(), "默认不注入主题");
-        assert!(o.font.is_none(), "默认不注入字体");
+        assert!(o.theme_ref().is_none(), "默认不注入主题");
+        assert!(o.font_ref().is_none(), "默认不注入字体");
     }
 
     /// 默认字体：NSimSun / 16px（与历史常量一致）。
     #[test]
     fn default_font_is_nsimsun_16() {
         let f = FontConfig::default();
-        assert_eq!(f.family, "NSimSun");
-        assert_eq!(f.size, 16.0);
+        assert_eq!(f.family(), "NSimSun");
+        assert_eq!(f.size(), 16.0);
     }
 
     /// 显式指定字体后，cell 尺寸随之变化（P0-1 的核心断言）。
     #[test]
     fn font_config_changes_cell_size() {
-        let f = FontConfig {
-            family: "JetBrains Mono".to_string(),
-            size: 20.0,
-        };
-        let (w, h) = super::cell_metrics_for(f.size);
+        let f = FontConfig::new("JetBrains Mono", 20.0);
+        let (w, h) = super::cell_metrics_for(f.size());
         assert_ne!(w, 8.0, "20px 字体的单元格宽度不应还是 8");
         assert_eq!((w, h), (10.0, 20.0));
-        assert_eq!(f.family, "JetBrains Mono");
+        assert_eq!(f.family(), "JetBrains Mono");
     }
 }
 

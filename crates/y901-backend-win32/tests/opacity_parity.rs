@@ -83,15 +83,7 @@ fn compare(depth: usize) -> (i32, i32) {
     use y901_backend_win32::window::Window;
     use y901_runtime::Options;
 
-    let options = Options {
-        title: "opacity parity".to_string(),
-        width: 200,
-        height: 160,
-        theme: None,
-        font: None,
-
-        fullscreen: false,
-    };
+    let options = Options::new("opacity parity".to_string(), 200, 160);
 
     // ---- A：D3D11 ----
     let mut win = Window::create(&options).expect("需要 D3D11 设备");

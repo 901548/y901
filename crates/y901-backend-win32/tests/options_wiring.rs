@@ -45,8 +45,12 @@ fn options_theme_reaches_backend() {
     let body = body_of(src, "unsafe fn create_inner");
 
     assert!(
-        body.contains("options.theme"),
-        "Window::create 必须读取 options.theme（否则主题注入断链）"
+        // 0.7.0 起 `Options` 字段私有，读取改走访问器 —— 断言跟着改成访问器名。
+        //
+        // 只匹配 `.theme_ref()` 而不是整串 `options.theme_ref()`：`cargo fmt` 会把长链拆成多行，
+        // 断言整串等于把自己绑死在格式化结果上（第一次这么写就因此变红过一次）。
+        body.contains(".theme_ref()"),
+        "Window::create 必须经 Options::theme_ref() 读主题（否则主题注入断链）"
     );
     assert!(
         body.contains("D3dBackend::new"),
@@ -78,13 +82,13 @@ fn options_font_reaches_text_engine() {
     );
     assert!(body.contains("TextEngine::new"), "必须构造 TextEngine");
     assert!(
-        body.contains("font.family") && body.contains("font.size"),
+        body.contains("font.family()") && body.contains("font.size()"),
         "TextEngine::new 必须拿到 family 与 size（不能退回硬编码常量）"
     );
     // 断言**调用形式**而不是标识符：注释里出现 `cell_metrics_for` 不算接线
     assert!(
-        body.contains("cell_metrics_for(font.size)"),
-        "cell 尺寸必须由字号推出（调用 cell_metrics_for(font.size)），而不是写死 8×16"
+        body.contains("cell_metrics_for(font.size())"),
+        "cell 尺寸必须由字号推出（调用 cell_metrics_for(font.size())），而不是写死 8×16"
     );
     // 切片守卫：函数体不能溢出到后面的方法（`rebuild` 在 `new` 之后）
     assert!(
