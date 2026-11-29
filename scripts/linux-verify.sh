@@ -67,6 +67,15 @@ run STROKE cargo test -p y901-render --test stroke_round_aa $CARGO_FLAGS
 # 5) SGR 反色：按"格内背景众数"断言，不依赖具体字体的字形覆盖范围
 run SGR_REVERSE cargo test -p y901-extras --test sgr_reverse $CARGO_FLAGS
 
+# 5b) **AT-SPI 无障碍桥**：`--features a11y` 才会编译 `accesskit_unix` + D-Bus 代码。
+#
+# 为什么必须单独一步：这条路径此前**从未在验收脚本里构建过** —— 它只在 feature 后，
+# 而 Windows 的 `cargo test` 连 `#[cfg(unix)]` 都不看。于是"接好了但没人编译"，
+# 属于最容易烂掉的一类（2026-11-29 补上）。Xvfb 不需要 D-Bus 会话即可编译与跑单测；
+# **真实 Orca 播报**仍需人工（见 docs/A11Y_ACCEPTANCE.md）。
+run A11Y_ATSPI cargo test -p y901-a11y --features unix-atspi $CARGO_FLAGS
+run CHECK_X11_A11Y cargo check -p y901-backend-x11 --features a11y --all-targets $CARGO_FLAGS
+
 # 6) 跨平台 crate 全量（可选；覆盖本次改动涉及的 ui/widgets 逻辑）
 if [ "$SLOW" != "1" ]; then
     run UI_WIDGETS cargo test -p y901-ui -p y901-widgets $CARGO_FLAGS

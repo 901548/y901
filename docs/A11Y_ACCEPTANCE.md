@@ -159,3 +159,22 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 3. **树没推出去**：Windows 上 UIA 桥必须在 `ShowWindow` **之前**挂载
    （`crates/y901-backend-win32/src/window.rs` 的 `create_inner`），
    Linux 上由 `X11Window::render_tree` 每帧推。
+## 7. Linux / AT-SPI 的现状（2026-11-29 更新）
+
+桥的**实现是完整的**：`crates/y901-a11y/src/platform/unix_atspi.rs` 用
+`accesskit_unix::Adapter` 起 D-Bus 线程，`X11Window` 在 `pump_a11y()` 里每帧推树。
+
+之前的问题在**验收侧**：`scripts/linux-verify.sh` 从来没有用 `--features a11y` 构建过 ——
+于是"只在 feature 后 + 只在 unix + 验收脚本又不带"三条路都不经过它，
+属于最典型的"代码在、但没人编译"。
+
+现在有两步（`linux-verify.sh` 共 9 步）：
+
+```bash
+run A11Y_ATSPI       cargo test  -p y901-a11y --features unix-atspi   # 46 个单测
+run CHECK_X11_A11Y   cargo check -p y901-backend-x11 --features a11y --all-targets
+```
+
+这两步证明的是：**树能构造、能推、映射正确、unix 分支能编译**。
+它们**不能**证明 Orca 真的念得对 —— 那需要真实 D-Bus 会话 + 读屏器，仍是人工项
+（第 3 节清单里的 Linux 一列）。

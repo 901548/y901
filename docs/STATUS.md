@@ -2,11 +2,46 @@
 
 - **状态（2026-11-29）**: workspace 版本 `0.6.0`（**已准备好、尚未发布**）。`0.5.1` 已发布（12 个 crate 均未 yank，tag `v0.5.1` 已推送）；0.6.0 是计划中的**破坏窗口**：`NodeInfo` 新增 `active_descendant`（读屏器跟随当前项），见 [RELEASE_NOTES_v0.6.0.md](RELEASE_NOTES_v0.6.0.md) 与 [PLAN_0.6.0.md](PLAN_0.6.0.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.1` 已推送，下游从 registry 拉包编译通过。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
 - **tags**: v0.1.0 ~ **v0.5.1**（0.5.1 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.4.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows 2026-11-26 复测 `passed=1423` / `ignored=71` / `targets=218`；`--include-ignored` 全量 `passed=1423` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1381` / `ignored=35` / `targets=218`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-geometry-matrix.log](evidence/cross-platform/linux-verify-2026-11-29-geometry-matrix.log)）。均为有日期的平台证据，非每次提交即时运行。
+- **测试记录**: Windows 2026-11-26 复测 `passed=1423` / `ignored=71` / `targets=218`；`--include-ignored` 全量 `passed=1423` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1381` / `ignored=35` / `targets=218`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-atspi.log](evidence/cross-platform/linux-verify-2026-11-29-atspi.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-11-29（续二十九）：AT-SPI 桥"接好了但没人编译" —— 补进 Linux 验收
+
+原以为 X11 侧的 AT-SPI 是"没实现"。查下来**实现是完整的**：
+`y901-a11y/src/platform/unix_atspi.rs` 用 `accesskit_unix::Adapter` 起 D-Bus 线程，
+X11 后端在 `pump_a11y()` 里推树，feature `a11y` 打开即可。
+
+**真正的问题在验收侧**：`scripts/linux-verify.sh` **从来没有用 `--features a11y` 构建过**。
+也就是说这条路径：
+
+- 只在 feature 后（默认不编译）；
+- Windows 的 `cargo test` 连 `#[cfg(unix)]` 都不看；
+- Linux 验收脚本又不带 feature。
+
+**三条路都不经过它** —— 属于最容易烂掉的一类："代码在，但没人编译"。
+
+### 修法
+
+`linux-verify.sh` 新增两步（共 9 步）：
+
+```bash
+run A11Y_ATSPI       cargo test  -p y901-a11y --features unix-atspi
+run CHECK_X11_A11Y   cargo check -p y901-backend-x11 --features a11y --all-targets
+```
+
+实测：**两步都 EXIT_0**，`y901-a11y` 在 feature 下 **46 个单测全过**（含"删兄弟节点后
+`NodeId` 不漂移"、"未暴露子树整棵跳过"、"零尺寸节点无 bounds"等）。
+
+### 诚实边界（写进文档）
+
+Xvfb + 编译 + 单测只能证明"树能构造、能推、映射正确"。**Orca 真的念出来**
+需要真实 D-Bus 会话 + 读屏器，仍是人工项（`A11Y_ACCEPTANCE.md` 里那条）。
+
+workspace 数字不变（feature 测试不计入默认口径）：**1423 passed / 71 ignored / 218 目标**；
+Linux Xvfb **9/9 EXIT_0**，1381 / 35 / 218。
 
 ## 2026-11-29（续二十八）：几何一致性矩阵 —— **这次没有 bug**
 
