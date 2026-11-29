@@ -23,8 +23,8 @@ use y901_ui::{
 use y901_widgets::{
     Alert, AlertKind, Badge, Button, Checkbox, ComboBox, ContextMenu, EmptyState, ErrorState,
     Image, ListView, MenuBar, MenuEntry, NumberInput, Popover, ProgressBar, RadioGroup, ScrollView,
-    Slider, Spinner, Switch, Table, TableColumn, TextArea, TextInput, TextLabel, TreeItem,
-    TreeView, VerticalList,
+    Slider, Spinner, SplitView, Switch, Table, TableColumn, TextArea, TextInput, TextLabel,
+    TreeItem, TreeView, VerticalList,
 };
 
 struct Mono;
@@ -65,6 +65,7 @@ const MATRIX: &[(&str, bool, bool, bool, usize)] = &[
     ("TreeView", true, true, false, 1),
     ("ListView", true, true, true, 3),
     ("MenuBar", true, true, false, 0),
+    ("SplitView", true, true, true, 0),
     // 文本输入类：可聚焦 + 有 a11y 动作，但键盘走 `UiEvent::Text`（下面单独验）
     ("NumberInput", true, false, true, 0),
     ("TextInput", true, false, true, 0),
@@ -147,6 +148,12 @@ fn build(name: &str) -> Box<dyn Widget> {
         }
         "ScrollView" => Box::new(ScrollView::new("w", Box::new(TextLabel::new("k", "内容")))),
         "ContextMenu" => Box::new(ContextMenu::new("w", vec!["x".into()])),
+        "SplitView" => Box::new(SplitView::new(
+            "w",
+            y901_ui::Axis::Horizontal,
+            Box::new(TextLabel::new("a", "左")),
+            Box::new(TextLabel::new("b", "右")),
+        )),
         "MenuBar" => {
             Box::new(MenuBar::new("w").menu(MenuEntry::new("文件", vec!["x".into()], "a")))
         }

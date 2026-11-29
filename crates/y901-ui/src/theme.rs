@@ -225,7 +225,7 @@ impl Theme {
         if str_eq(name, "combobox") {
             return 2; // text_input 槽（下拉框一直按输入框配色）
         }
-        if str_eq(name, "progress") || str_eq(name, "menu") {
+        if str_eq(name, "progress") || str_eq(name, "menu") || str_eq(name, "splitter") {
             return 0; // panel 槽
         }
         if str_eq(name, "radio_group") {
@@ -293,7 +293,7 @@ impl Theme {
         if name == "combobox" {
             return 2; // text_input 槽
         }
-        if name == "progress" || name == "menu" {
+        if name == "progress" || name == "menu" || name == "splitter" {
             return 0; // panel 槽
         }
         if name == "radio_group" {

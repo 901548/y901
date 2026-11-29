@@ -71,6 +71,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "scrollbar" => Role::ScrollBar,
         "menu" => Role::Menu,
         "menu_bar" => Role::MenuBar,
+        "splitter" => Role::Splitter,
         "menu_item" => Role::MenuItem,
         "table" => Role::Table,
         "row" => Role::Row,

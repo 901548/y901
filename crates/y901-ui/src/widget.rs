@@ -127,6 +127,8 @@ impl Role {
     pub const MENU: Role = Role("menu");
     /// 菜单栏。
     pub const MENU_BAR: Role = Role("menu_bar");
+    /// 分隔条（读屏器念"分隔条" + 当前比例，可键盘调整）。
+    pub const SPLITTER: Role = Role("splitter");
 
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {

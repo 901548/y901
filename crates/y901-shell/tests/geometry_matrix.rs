@@ -19,7 +19,7 @@ use y901_ui::layout::LayoutCache;
 use y901_ui::{Constraints, Flex, Pos, Rect, Size, TextMetrics, TextStyle, UiTree, Widget};
 use y901_widgets::{
     Badge, Button, Checkbox, ComboBox, ListView, NumberInput, ProgressBar, ScrollView, Slider,
-    Switch, Table, TableColumn, TextArea, TextInput, TextLabel, TreeItem, TreeView,
+    SplitView, Switch, Table, TableColumn, TextArea, TextInput, TextLabel, TreeItem, TreeView,
 };
 
 struct Mono;
@@ -36,6 +36,15 @@ impl TextMetrics for Mono {
 }
 
 fn probe(name: &str, w: Box<dyn Widget>, failures: &mut Vec<String>) {
+    probe_inner(name, w, false, failures)
+}
+
+/// `container = true`：**子节点铺满**的容器（例如 `SplitView`）。
+///
+/// 这类控件的中心点本来就该命中**子节点**（分割面板的两栏占满整块），
+/// 所以跳过"中心命中自己"这一条 —— 这不是放宽标准，而是那个断言对容器**本来就不成立**。
+/// （写成注释是因为第一版矩阵就在这里误报过：把 `SplitView` 当叶子控件，结果报"命中 b"。）
+fn probe_inner(name: &str, w: Box<dyn Widget>, container: bool, failures: &mut Vec<String>) {
     let mut tree = UiTree::new(Box::new(Flex::column("root").gap(6.0).push(w)));
     tree.layout(Size::new(400.0, 400.0), &Mono);
 
@@ -57,9 +66,9 @@ fn probe(name: &str, w: Box<dyn Widget>, failures: &mut Vec<String>) {
         None => failures.push(format!("{name}: 树里找不到 {}", id)),
     }
 
-    // 2) 中心点命中自己
+    // 2) 中心点命中自己（容器跳过：它的中心在子节点上，见 `probe_inner` 的说明）
     let center = Pos::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
-    if tree.hit_test(center).as_deref() != Some(id.as_str()) {
+    if !container && tree.hit_test(center).as_deref() != Some(id.as_str()) {
         failures.push(format!(
             "{name}: 中心点 {:?} 命中 {:?}，期望自己",
             center,
@@ -162,6 +171,18 @@ fn widget_geometry_is_consistent_across_layout_hit_testing_and_a11y() {
         &mut failures,
     );
     probe("Badge", Box::new(Badge::new("w", "新")), &mut failures);
+    // 分割面板：两栏铺满整块 → 中心点命中子节点是正确的，用容器模式
+    probe_inner(
+        "SplitView",
+        Box::new(SplitView::new(
+            "w",
+            y901_ui::Axis::Horizontal,
+            Box::new(TextLabel::new("a", "左")),
+            Box::new(TextLabel::new("b", "右")),
+        )),
+        true,
+        &mut failures,
+    );
     probe(
         "ProgressBar",
         Box::new(ProgressBar::new("w", 0.3)),

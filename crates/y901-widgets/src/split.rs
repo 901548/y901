@@ -17,6 +17,8 @@ const HIT_SLOP: f32 = 4.0;
 /// 两栏分隔容器：可拖动分隔条，两侧各有最小尺寸。
 pub struct SplitView {
     id: String,
+    /// 无障碍名称（读屏器念它）。空 = 不提供名称。
+    label: String,
     /// 两栏，顺序固定：first 在左/上。
     kids: Vec<Box<dyn Widget>>,
     axis: Axis,
@@ -46,6 +48,7 @@ impl SplitView {
     ) -> Self {
         Self {
             id: id.into(),
+            label: String::new(),
             kids: vec![first, second],
             axis,
             ratio: 0.28,
@@ -78,6 +81,12 @@ impl SplitView {
         second: Box<dyn Widget>,
     ) -> Self {
         Self::new(id, Axis::Vertical, first, second)
+    }
+
+    /// 无障碍名称（读屏器念的名字；空 = 不提供）。
+    pub fn label(mut self, text: impl Into<String>) -> Self {
+        self.label = text.into();
+        self
     }
 
     /// 设置第一栏占比（0..1）。
@@ -165,6 +174,21 @@ impl SplitView {
     }
 
     /// 依据拖拽位置更新比例（受最小尺寸约束）。
+    /// 按**比例**设置（键盘路径用；夹紧规则与拖拽完全一致）。
+    ///
+    /// 为什么复用同一套夹紧：`Home/End` 要能到两端但不能低于 `min_sizes` ——
+    /// 两套夹紧逻辑分叉，就会出现"键盘能拖到鼠标拖不到的位置"。
+    fn set_ratio(&mut self, ratio: f32) {
+        let total = self.along();
+        if total <= 0.0 {
+            self.ratio = ratio.clamp(0.05, 0.95);
+            return;
+        }
+        let min = (self.min_first / total).clamp(0.0, 0.95);
+        let max = (1.0 - self.min_second / total).clamp(0.05, 1.0);
+        self.ratio = ratio.clamp(min.min(max), max.max(min));
+    }
+
     fn update_ratio(&mut self, pos: Pos) {
         let total = self.along();
         if total <= 0.0 {
@@ -186,8 +210,14 @@ impl Widget for SplitView {
         &self.id
     }
 
+    /// **可聚焦**：分隔条是交互控件（键盘要能调比例）。
+    fn focusable(&self) -> bool {
+        true
+    }
+
     fn role(&self) -> Role {
-        Role("split_view")
+        // 语义角色：读屏器念“分隔条”；配色仍走 panel 槽（见 `Theme::slot`）。
+        Role::SPLITTER
     }
 
     fn flex(&self) -> FlexItem {
@@ -306,6 +336,34 @@ impl Widget for SplitView {
                     }
                 }
             }
+            // **键盘调整**：焦点在分隔条上时，方向键改比例。
+            //
+            // 缺口：`SplitView` 之前**只能鼠标拖** —— 键盘用户完全无法调整两栏大小，
+            // 而且 `focusable()` 是默认 `false`，连焦点都拿不到。
+            // 按 `axis` 取对应方向：水平分栏（左右）用 `←/→`，垂直分栏（上下）用 `↑/↓`；
+            // `Home/End` 跳到两端。夹到 `min_sizes` 之后若比例没变，返回 `Ignored` 让外层处理。
+            UiEvent::Key { key, modifiers } if *modifiers == y901_ui::Modifiers::default() => {
+                use y901_ui::Key;
+                let step = 0.02;
+                let target = match (self.axis, key) {
+                    (Axis::Horizontal, Key::Right) => Some(self.ratio + step),
+                    (Axis::Horizontal, Key::Left) => Some(self.ratio - step),
+                    (Axis::Vertical, Key::Down) => Some(self.ratio + step),
+                    (Axis::Vertical, Key::Up) => Some(self.ratio - step),
+                    (_, Key::End) => Some(1.0),
+                    (_, Key::Home) => Some(0.0),
+                    _ => None,
+                };
+                let Some(target) = target else {
+                    return EventResult::Ignored;
+                };
+                let before = self.ratio;
+                self.set_ratio(target);
+                if (self.ratio - before).abs() < 1e-6 {
+                    return EventResult::Ignored;
+                }
+                EventResult::Relayout
+            }
             UiEvent::MouseUp { .. } if self.dragging => {
                 self.dragging = false;
                 ctx.release_pointer_capture();
@@ -335,7 +393,12 @@ impl Widget for SplitView {
     fn semantics(&self) -> Semantics {
         Semantics::default()
             .exposed(true)
-            .label("split")
+            // 名字不再硬编码英文 “split”：没设就留空（与其它组件同规矩）。
+            .label(self.label.clone())
+            .value(format!("{:.2}", self.ratio))
+            .value_range(0.0, 1.0)
+            .value_step(0.02)
+            .action_spec("set_ratio", y901_ui::InputKind::Number)
             .state("ratio", self.ratio)
             .state("dragging", self.dragging)
     }
