@@ -1,0 +1,19 @@
+# Tier 3（Web/WASM）构建实测（2026-11-29）
+# 机器：Windows 10；target: wasm32-unknown-unknown（rustup 已安装）
+
+# 1) 产出真实 .wasm（不只是 check）
+#    cargo build -p y901-backend-web --target wasm32-unknown-unknown
+#    产物：target/wasm32-unknown-unknown/debug/y901_backend_web.wasm（14,860,833 B，debug 未优化）
+
+# 2) 用户真正会走的两条路径
+#    cargo check -p y901       --target wasm32-unknown-unknown   -> EXIT 0
+#    cargo check -p y901-shell --target wasm32-unknown-unknown   -> EXIT 0
+
+# 3) cargo check --workspace --target wasm32-unknown-unknown     -> EXIT 101
+#    原因：y901-backend-win32 / y901-backend-x11 是**平台独占成员**，
+#    它们被要求为 wasm 编译本来就没有意义（不是缺陷）。
+#    所以门禁只查第 2 条 —— 并把这条理由写进 gate.ps1 的注释，避免后人误改成 --workspace。
+
+# 4) 变异验证：往 y901-backend-web 里塞一段 `#[cfg(target_arch = "wasm32")]` 的坏代码
+#    （先 cargo fmt 让格式检查通过），gate 必须在 **wasm32 那一步**红：
+#      [gate] FAIL: wasm32 check failed (exit 101): the Web tier no longer builds   ← 实测命中

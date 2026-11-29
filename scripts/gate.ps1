@@ -230,6 +230,22 @@ if ($hashCode -ne 0) {
 }
 Write-Host "[gate] ok: hash matches committed baseline"
 
+
+# ------------------------------------------------- 4c. wasm32 (Tier 3: Web/WASM)
+#
+# 为什么单独一步：Web 是三级平台之一，但**从来没有被任何门禁构建过** ——
+# 默认 `cargo check --workspace` 只编译宿主 target，wasm 代码一行都不参与。
+# 2026-11-29 实测：`-p y901`（伞 crate）与 `-p y901-shell` 在 wasm32 下都能过，
+# 所以检查这两条**用户真正会走的路径**；不查 `--workspace`：
+# `y901-backend-win32` / `y901-backend-x11` 是平台独占成员，要求它们为 wasm 编译没有意义。
+Step "wasm32 target check (umbrella + shell must build for the browser)"
+$wasmOut = & cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
+$wasmCode = $LASTEXITCODE
+if ($wasmCode -ne 0) {
+    Write-Host $wasmOut
+    Fail "wasm32 check failed (exit $wasmCode): the Web tier no longer builds"
+}
+Write-Host "[gate] ok: wasm32 (y901 + y901-shell)"
 # ---------------------------------------------------------------- 5. docs
 Step "missing_docs (must be 0)"
 $env:RUSTFLAGS = '-W missing_docs'

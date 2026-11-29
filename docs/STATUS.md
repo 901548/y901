@@ -8,6 +8,43 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-29（续三十七）：Tier 3（Web/WASM）从未被门禁构建过 —— 补进 gate
+
+三级平台里，Windows/Linux 各有门禁，**Web/WASM 一条都没有**。默认 `cargo check --workspace`
+只编译宿主 target，wasm 代码一行都不参与编译 —— 也就是说 Web 走"只在 feature/目标后 + 没人编译"
+那条最容易烂掉的路（和 AT-SPI 桥当初一样）。
+
+### 实测结论
+
+| 路径 | 结果 |
+|---|---|
+| `cargo build -p y901-backend-web --target wasm32-unknown-unknown` | **EXIT 0**，产出 14.8 MB debug `.wasm` |
+| `cargo check -p y901 --target wasm32-unknown-unknown`（伞 crate） | **EXIT 0** |
+| `cargo check -p y901-shell --target wasm32-unknown-unknown` | **EXIT 0** |
+| `cargo check --workspace --target wasm32-unknown-unknown` | EXIT 101 |
+
+最后一条**不是缺陷**：`y901-backend-win32` / `y901-backend-x11` 是平台独占成员，要求它们为 wasm
+编译没有意义（它们内部用了 win32 类型）。所以门禁只查前三条里**用户真正会走的两条**，
+并把"为什么不用 `--workspace`"写进 `gate.ps1` 注释，免得后人"顺手改严"然后被误伤。
+
+### 新门禁步骤
+
+```text
+Step "wasm32 target check (umbrella + shell must build for the browser)"
+cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown
+```
+
+**变异验证**：往 `y901-backend-web` 塞一段 `#[cfg(target_arch = "wasm32")]` 的类型错误
+（先 `cargo fmt` 让格式检查通过），gate 在 **wasm32 那一步**红：
+
+```
+[gate] FAIL: wasm32 check failed (exit 101): the Web tier no longer builds
+```
+
+证据：`docs/evidence/cross-platform/wasm-tier3-2026-11-29.log`。
+
+workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（新增一步）。
+
 ## 2026-11-29（续三十六）：把"人工验收"写成可交接的步骤 + 核对对外声称的数字
 
 ### A11Y：Linux Orca 不再是"你自己去点点看"
