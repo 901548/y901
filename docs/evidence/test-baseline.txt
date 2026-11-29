@@ -429,4 +429,11 @@
 #    Tooltip 默认 panel、RichText 默认 panel 且正文塞进 label（value 空）、
 #    Menu label 硬编码 "menu"、Skeleton 注释说"不该念"却 exposed=true。
 #    均已修；新增 Role::TAB_LIST / TAB / TOOLTIP（主题别名保持配色不变），像素哈希不变。)
-1428
+# Measured at 2026-11-29 (模态浮层语义：Tab 陷在模态内 / 关闭还原焦点 / 非模态不劫持):
+#   default cargo test --workspace --no-fail-fast   passed 1430, failed 0, ignored 71 / 221 个测试目标
+#   (新增 y901-ui/tests/modal_semantics.rs 2 条。框架已有 open_modal_popup / prev_focus /
+#    focus_next_in_modal / enforce_modal_focus，但**从未有测试把它们连起来验**。
+#    第一版测试**空转通过**：模态内容没有可聚焦控件 → 焦点从未进入模态 → "关闭后回到 bg1" 是假的，
+#    变异验证（删掉 restore_focus）依然绿。加了"Tab 必须真的进入模态"前置断言后变异才红。
+#    第二次变异（popup_focus_ids 返回空）→ 前置断言红「轨迹：[]」，证明断言有牙。)
+1430
