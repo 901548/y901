@@ -66,7 +66,8 @@ impl Widget for ContextMenu {
     }
 
     fn role(&self) -> Role {
-        Role::PANEL
+        // **语义角色**：读屏器念"菜单"（配色仍走 panel 槽）。
+        Role::MENU
     }
 
     fn measure(

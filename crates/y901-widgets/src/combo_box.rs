@@ -159,7 +159,8 @@ impl Widget for ComboBox {
     }
 
     fn role(&self) -> Role {
-        Role::BUTTON
+        // **语义角色**：读屏器念"下拉框"（配色仍走 text_input 槽，见 `Theme::slot`）。
+        Role::COMBOBOX
     }
 
     fn focusable(&self) -> bool {
@@ -479,6 +480,35 @@ impl Widget for ComboList {
             .exposed(true)
             .label(String::new())
             .prop("items", self.items.len().to_string())
+    }
+
+    /// 弹层里的**每个选项**都要作为列表项进无障碍树。
+    ///
+    /// 为什么：浮层里的选项此前只是"画出来的文字"，无障碍树里只有容器的
+    /// `items=N` —— 读屏器用户打开下拉框后**念不出任何选项**，
+    /// 而键盘 `↑↓` 高亮的变化更是完全无反馈。
+    fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        use y901_ui::{Role, Semantics};
+        let mut out = Vec::with_capacity(self.items.len());
+        for (i, text) in self.items.iter().enumerate() {
+            let mut sem = Semantics::default().exposed(true).label(text.clone());
+            // `highlight` 是键盘焦点在弹层里的位置；`selected` 是已经确认的选中项。
+            if i == self.highlight {
+                sem = sem.state("highlighted", true);
+            }
+            if self.selected == Some(i) {
+                sem = sem.state("selected", i as u32);
+            }
+            out.push(y901_ui::NodeInfo {
+                id: format!("{}#opt{}", self.id, i),
+                role: Role::LIST_ITEM,
+                rect: self.item_rect(i),
+                focused: false,
+                semantics: sem,
+                children: Vec::new(),
+            });
+        }
+        out
     }
 }
 

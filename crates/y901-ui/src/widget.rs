@@ -117,6 +117,16 @@ impl Role {
     pub const TREE: Role = Role("tree");
     /// 表格的列标题（读屏器念"名称"，再念该列的值）。
     pub const COLUMN_HEADER: Role = Role("column_header");
+    /// 下拉框（读屏器念"下拉框/组合框"，带展开/折叠）。
+    pub const COMBOBOX: Role = Role("combobox");
+    /// 进度条（读屏器念"进度条" + 百分比）。
+    pub const PROGRESS: Role = Role("progress");
+    /// 单选组（读屏器念"单选组"，组内各项是 radio）。
+    pub const RADIO_GROUP: Role = Role("radio_group");
+    /// 菜单（右键菜单/下拉菜单容器）。
+    pub const MENU: Role = Role("menu");
+    /// 菜单栏。
+    pub const MENU_BAR: Role = Role("menu_bar");
 
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {

@@ -90,7 +90,8 @@ impl Widget for ProgressBar {
     }
 
     fn role(&self) -> Role {
-        Role::PANEL
+        // **语义角色**：读屏器念"进度条"（配色仍走 panel 槽）。
+        Role::PROGRESS
     }
 
     fn measure(

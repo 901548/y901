@@ -209,7 +209,8 @@ impl Widget for MenuBar {
     }
 
     fn role(&self) -> Role {
-        Role::LIST
+        // **语义角色**：读屏器念"菜单栏"（配色仍走 list 槽）。
+        Role::MENU_BAR
     }
 
     fn flex(&self) -> FlexItem {

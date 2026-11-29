@@ -219,6 +219,21 @@ impl Theme {
         {
             return 4; // list 槽（表格/树一直用这个槽取色）
         }
+        if str_eq(name, "column_header") {
+            return 4; // list 槽
+        }
+        if str_eq(name, "combobox") {
+            return 2; // text_input 槽（下拉框一直按输入框配色）
+        }
+        if str_eq(name, "progress") || str_eq(name, "menu") {
+            return 0; // panel 槽
+        }
+        if str_eq(name, "radio_group") {
+            return 1; // button 槽
+        }
+        if str_eq(name, "menu_bar") {
+            return 4; // list 槽
+        }
         // Role 是开放字符串，只能线性比对（8 次 str 比较，可忽略）
         let mut i = 0;
         while i < Theme::SLOTS {
@@ -271,7 +286,20 @@ impl Theme {
             || name == "tree_item"
             || name == "row"
             || name == "cell"
+            || name == "column_header"
         {
+            return 4; // list 槽
+        }
+        if name == "combobox" {
+            return 2; // text_input 槽
+        }
+        if name == "progress" || name == "menu" {
+            return 0; // panel 槽
+        }
+        if name == "radio_group" {
+            return 1; // button 槽
+        }
+        if name == "menu_bar" {
             return 4; // list 槽
         }
         let mut i = 0;

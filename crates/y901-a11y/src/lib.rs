@@ -83,6 +83,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "checkbox" => Role::CheckBox,
         "switch" => Role::Switch,
         "radio" => Role::RadioButton,
+        "radio_group" => Role::RadioGroup,
         "slider" => Role::Slider,
         "progress" => Role::ProgressIndicator,
         "combobox" => Role::ComboBox,

@@ -682,3 +682,115 @@ fn table_exposes_column_headers() {
         );
     }
 }
+/// **下拉框弹层里的每个选项都要进无障碍树**。
+///
+/// 此前弹层只有容器（`items=N`），选项只是画出来的文字 —— 读屏器用户打开下拉框后
+/// **念不出任何选项**，键盘 `↑↓` 高亮变化也完全无反馈。
+#[test]
+fn combo_box_popup_options_reach_the_tree() {
+    use y901_ui::UiEvent;
+    use y901_widgets::ComboBox;
+
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(
+        ComboBox::new("cb", vec!["甲", "乙", "丙"]).label("城市"),
+    ))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    tree.set_focus(Some("cb".to_string()));
+    // 打开弹层：ComboBox 是在**框内 MouseUp** 时 request_popup 的（不是 Enter）
+    let box_rect = tree.find("cb").expect("下拉框").rect();
+    let pos = y901_ui::Pos::new(box_rect.x + 4.0, box_rect.y + 4.0);
+    let _ = tree.dispatch(&UiEvent::MouseDown {
+        pos,
+        button: y901_ui::MouseButton::Left,
+    });
+    let _ = tree.dispatch(&UiEvent::MouseUp {
+        pos,
+        button: y901_ui::MouseButton::Left,
+    });
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+
+    let (update, _map) = to_tree_update_with_map(tree.snapshot());
+    let labels: Vec<String> = update
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::ListItem)
+        .filter_map(|(_, n)| n.label().map(|s| s.to_string()))
+        .collect();
+    assert!(
+        labels.contains(&"甲".to_string()) && labels.contains(&"丙".to_string()),
+        "弹层选项应在无障碍树里，实得 {labels:?}"
+    );
+}
+/// **第二波角色修正**：下拉框/进度条/单选组/菜单/菜单栏 都要报真实语义角色。
+///
+/// 与 0.5.0 修的那批同源：`Role` 同时当"主题色槽"用，于是这些组件只能报
+/// `BUTTON` / `PANEL` / `LIST` —— 读屏器把它们念成按钮/分组/列表。
+/// 现在报真实角色，配色由 `Theme::slot` 别名映射回原槽位（像素零变化）。
+#[test]
+fn second_wave_of_semantic_roles_reaches_accesskit() {
+    use y901_a11y::accesskit::Role as Ak;
+    use y901_widgets::{
+        ComboBox, ContextMenu, MenuBar, MenuEntry, ProgressBar, RadioGroup, Slider,
+    };
+
+    let mut tree = UiTree::new(Box::new(
+        Flex::column("root")
+            .push(Box::new(ComboBox::new("cb", vec!["甲"]).label("城市")))
+            .push(Box::new(ProgressBar::new("pb", 0.3).label("进度")))
+            .push(Box::new(
+                RadioGroup::new("rg", vec!["小".into(), "大".into()], None).label("字号"),
+            ))
+            .push(Box::new(
+                ContextMenu::new("cm", vec!["复制".into()]).label("菜单"),
+            ))
+            .push(Box::new(
+                MenuBar::new("mb").label("主菜单").menu(MenuEntry::new(
+                    "文件",
+                    vec!["新建".into()],
+                    "app.new",
+                )),
+            ))
+            .push(Box::new(Slider::new("sl", 0.5).label("音量"))),
+    ));
+    tree.layout(Size::new(600.0, 400.0), &Mono);
+    let (update, _map) = to_tree_update_with_map(tree.snapshot());
+    let roles: Vec<Ak> = update.nodes.iter().map(|(_, n)| n.role()).collect();
+
+    for (want, what) in [
+        (Ak::ComboBox, "下拉框"),
+        (Ak::ProgressIndicator, "进度条"),
+        (Ak::RadioGroup, "单选组"),
+        (Ak::Menu, "菜单"),
+        (Ak::MenuBar, "菜单栏"),
+        (Ak::Slider, "滑杆"),
+    ] {
+        assert!(
+            roles.contains(&want),
+            "{what} 应映射成 {want:?}，实得 {roles:?}"
+        );
+    }
+
+    // 配色必须不变：语义角色都映射回原槽位
+    use y901_ui::{Role, State, Theme};
+    let t = Theme::DARK;
+    assert_eq!(
+        t.style(Role::COMBOBOX, State::Normal),
+        t.style(Role::TEXT_INPUT, State::Normal),
+        "下拉框应仍取 text_input 槽"
+    );
+    assert_eq!(
+        t.style(Role::PROGRESS, State::Normal),
+        t.style(Role::PANEL, State::Normal),
+        "进度条应仍取 panel 槽"
+    );
+    assert_eq!(
+        t.style(Role::RADIO_GROUP, State::Normal),
+        t.style(Role::BUTTON, State::Normal),
+        "单选组应仍取 button 槽"
+    );
+    assert_eq!(
+        t.style(Role::MENU_BAR, State::Normal),
+        t.style(Role::LIST, State::Normal),
+        "菜单栏应仍取 list 槽"
+    );
+}

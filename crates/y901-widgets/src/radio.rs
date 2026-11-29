@@ -141,7 +141,8 @@ impl Widget for RadioGroup {
     }
 
     fn role(&self) -> Role {
-        Role::BUTTON
+        // **语义角色**：读屏器念"单选组"（配色仍走 button 槽）。
+        Role::RADIO_GROUP
     }
 
     fn focusable(&self) -> bool {

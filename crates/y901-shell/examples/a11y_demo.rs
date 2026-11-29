@@ -32,8 +32,8 @@ use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;
 use y901_ui::{Align, Command, Edges, Flex, FlexItem, Json, Role, State, Theme, UiTree};
 use y901_widgets::{
-    Alert, AlertKind, Button, Checkbox, NumberInput, Slider, Switch, Table, TableColumn, TextInput,
-    TextLabel, TreeItem, TreeView, VerticalList,
+    Alert, AlertKind, Button, Checkbox, ComboBox, NumberInput, Slider, Switch, Table, TableColumn,
+    TextInput, TextLabel, TreeItem, TreeView, VerticalList,
 };
 
 /// 演示用的 Host：只处理"保存"按钮，把次数写回状态行。
@@ -177,6 +177,16 @@ fn build() -> UiTree {
             "list",
             "列表",
             Box::new(list.flex_item(FlexItem::height(96.0))),
+            fg,
+        )))
+        .push(Box::new(field(
+            "combo",
+            "下拉框",
+            Box::new(
+                ComboBox::new("a11y-combo", vec!["低", "中", "高"])
+                    .label("优先级")
+                    .flex_item(FlexItem::height(32.0)),
+            ),
             fg,
         )))
         .push(Box::new(field(
