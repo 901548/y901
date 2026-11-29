@@ -411,4 +411,9 @@
 #    另修：TextInput/TextArea 只写 prop("focused")、不写顶层 Semantics::focused（同一件事两个来源），
 #    并给 Semantics 补了 .focused() 构建器。变异验证：退回 exposed(!disabled) → 红；
 #    Checkbox 不更新 value → 红。)
-1421
+# Measured at 2026-11-29 (几何一致性矩阵：视觉矩形 / 命中 / 无障碍矩形三者一致):
+#   default cargo test --workspace --no-fail-fast   passed 1423, failed 0, ignored 71 / 218 个测试目标
+#   (新增 y901-shell/tests/geometry_matrix.rs 2 条。15 个控件 × 四项几何不变量全过 ——
+#    本轮**没有发现新 bug**；变异验证：表格虚拟行不减滚动偏移 → 立即红
+#    （"导出的行 w#r36 矩形 y=1040 与容器 0..120 不相交"）。像素哈希不变。)
+1423
