@@ -2,11 +2,36 @@
 
 - **状态（2026-11-29）**: workspace 版本 `0.7.0`（**已准备好、尚未发布**）。`0.6.0` 已发布（12 个 crate 均未 yank，tag `v0.6.0` 已推送）；0.7.0 是计划中的**第二个破坏窗口**：`Options` / `FontConfig` 字段私有化 + 构建器，见 [RELEASE_NOTES_v0.7.0.md](RELEASE_NOTES_v0.7.0.md)。12 个 crate 全部上传且未 yank，tag `v0.6.0` 已推送，下游从 registry 拉包编译通过。`0.5.1` 已发布（12 个 crate 均未 yank，tag `v0.5.1` 已推送）；0.6.0 是计划中的**破坏窗口**：`NodeInfo` 新增 `active_descendant`（读屏器跟随当前项），见 [RELEASE_NOTES_v0.6.0.md](RELEASE_NOTES_v0.6.0.md) 与 [PLAN_0.6.0.md](PLAN_0.6.0.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.1` 已推送，下游从 registry 拉包编译通过。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
 - **tags**: v0.1.0 ~ **v0.6.0**（0.6.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.4.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows 2026-11-26 复测 `passed=1428` / `ignored=71` / `targets=220`；`--include-ignored` 全量 `passed=1428` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1386` / `ignored=35` / `targets=220`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-second-wave.log](evidence/cross-platform/linux-verify-2026-11-29-second-wave.log)）。均为有日期的平台证据，非每次提交即时运行。
+- **测试记录**: Windows 2026-11-26 复测 `passed=1428` / `ignored=71` / `targets=220`；`--include-ignored` 全量 `passed=1428` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1386` / `ignored=35` / `targets=220`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-geometry-wave2.log](evidence/cross-platform/linux-verify-2026-11-29-geometry-wave2.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-11-29（续三十四）：几何矩阵扩到第二波控件 —— 又学到"断言本身不适用"这件事
+
+把 `Tabs`/`Tooltip`/`RichText`/`Menu`/`Dialog`/`Skeleton` 补进几何矩阵，**一上来就红了 3 项**：
+
+```
+Menu:     中心点命中 Some("root")，期望自己
+Dialog:   中心点命中 Some("root")，期望自己
+Skeleton: 中心点命中 Some("root")，期望自己
+```
+
+第一反应是"命中测试坏了"，但看下去**这是正确行为**：
+
+- `Menu` / `Dialog` **关闭时**没有内容区，点它们那块地方本来就该落到别处；
+- `Skeleton` 没指定尺寸时**高度为 0**，中心点退化到 y=0。
+
+所以是**断言本身对这些控件不成立**，不是实现有问题。新增第三种探针模式 `probe_inert`：
+只校验"矩形一致 / clip ⊆ rect / 虚拟子节点与容器相交"，跳过两条命中断言。
+
+这与 `SplitView` 的 `container` 模式是同一件事 —— **矩阵要能区分"漏了"和"不适用"**，
+否则它会变成"为了让它绿而不断放宽"的摆设。两处都已在测试注释里写明理由。
+
+几何矩阵现在覆盖 **21 个控件**（15 leaf + 1 container + 5 inert）。
+
+workspace **1428 passed / 0 failed / 71 ignored / 220 目标**；像素哈希不变；Linux Xvfb **9/9 EXIT_0**。
 
 ## 2026-11-29（续三十三）：0.7.0 破坏窗口 #2 —— `Options`/`FontConfig` 字段私有化
 

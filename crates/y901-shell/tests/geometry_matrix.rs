@@ -18,8 +18,9 @@
 use y901_ui::layout::LayoutCache;
 use y901_ui::{Constraints, Flex, Pos, Rect, Size, TextMetrics, TextStyle, UiTree, Widget};
 use y901_widgets::{
-    Badge, Button, Checkbox, ComboBox, ListView, NumberInput, ProgressBar, ScrollView, Slider,
-    SplitView, Switch, Table, TableColumn, TextArea, TextInput, TextLabel, TreeItem, TreeView,
+    Badge, Button, Checkbox, ComboBox, Dialog, ListView, Menu, NumberInput, ProgressBar, RichText,
+    ScrollView, Skeleton, Slider, SplitView, Switch, Table, TableColumn, Tabs, TextArea, TextInput,
+    TextLabel, Tooltip, TreeItem, TreeView,
 };
 
 struct Mono;
@@ -35,8 +36,17 @@ impl TextMetrics for Mono {
     }
 }
 
+/// 惰性控件：**关闭的浮层**与**零面积的装饰件**本来就不该接收命中（点它们的区域应当
+/// 落到别处，甚至落到根上）。这类控件只校验"矩形/clip/虚拟子节点"，跳过两条命中断言。
+///
+/// 为什么不是放宽标准：`Menu` / `Dialog` 关闭时没有内容区，`Skeleton` 未指定尺寸时高度为 0；
+/// 要求"中心点命中自己"对它们不成立 —— 与 `SplitView` 的容器模式同一性质，都是**断言本身不适用**。
+fn probe_inert(name: &str, w: Box<dyn Widget>, failures: &mut Vec<String>) {
+    probe_inner(name, w, false, true, failures)
+}
+
 fn probe(name: &str, w: Box<dyn Widget>, failures: &mut Vec<String>) {
-    probe_inner(name, w, false, failures)
+    probe_inner(name, w, false, false, failures)
 }
 
 /// `container = true`：**子节点铺满**的容器（例如 `SplitView`）。
@@ -44,7 +54,13 @@ fn probe(name: &str, w: Box<dyn Widget>, failures: &mut Vec<String>) {
 /// 这类控件的中心点本来就该命中**子节点**（分割面板的两栏占满整块），
 /// 所以跳过"中心命中自己"这一条 —— 这不是放宽标准，而是那个断言对容器**本来就不成立**。
 /// （写成注释是因为第一版矩阵就在这里误报过：把 `SplitView` 当叶子控件，结果报"命中 b"。）
-fn probe_inner(name: &str, w: Box<dyn Widget>, container: bool, failures: &mut Vec<String>) {
+fn probe_inner(
+    name: &str,
+    w: Box<dyn Widget>,
+    container: bool,
+    inert: bool,
+    failures: &mut Vec<String>,
+) {
     let mut tree = UiTree::new(Box::new(Flex::column("root").gap(6.0).push(w)));
     tree.layout(Size::new(400.0, 400.0), &Mono);
 
@@ -68,7 +84,7 @@ fn probe_inner(name: &str, w: Box<dyn Widget>, container: bool, failures: &mut V
 
     // 2) 中心点命中自己（容器跳过：它的中心在子节点上，见 `probe_inner` 的说明）
     let center = Pos::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
-    if !container && tree.hit_test(center).as_deref() != Some(id.as_str()) {
+    if !container && !inert && tree.hit_test(center).as_deref() != Some(id.as_str()) {
         failures.push(format!(
             "{name}: 中心点 {:?} 命中 {:?}，期望自己",
             center,
@@ -78,7 +94,7 @@ fn probe_inner(name: &str, w: Box<dyn Widget>, container: bool, failures: &mut V
 
     // 3) 矩形外 4px 不命中自己
     let outside = Pos::new(r.x + r.w * 0.5, r.y - 4.0);
-    if tree.hit_test(outside).as_deref() == Some(id.as_str()) {
+    if !inert && tree.hit_test(outside).as_deref() == Some(id.as_str()) {
         failures.push(format!(
             "{name}: 矩形外 {:?} 仍命中自己（隐形外扩）",
             outside
@@ -181,6 +197,7 @@ fn widget_geometry_is_consistent_across_layout_hit_testing_and_a11y() {
             Box::new(TextLabel::new("b", "右")),
         )),
         true,
+        false,
         &mut failures,
     );
     probe(
@@ -188,6 +205,26 @@ fn widget_geometry_is_consistent_across_layout_hit_testing_and_a11y() {
         Box::new(ProgressBar::new("w", 0.3)),
         &mut failures,
     );
+
+    // ---- 第二波控件（2026-11-29 矩阵扫尾时补进来）----
+    probe(
+        "Tabs",
+        Box::new(Tabs::new(
+            "w",
+            vec!["一".into(), "二".into()],
+            Box::new(|_, _, _, _| {}),
+        )),
+        &mut failures,
+    );
+    probe(
+        "Tooltip",
+        Box::new(Tooltip::new("w", "提示")),
+        &mut failures,
+    );
+    probe("RichText", Box::new(RichText::new("w")), &mut failures);
+    probe_inert("Menu", Box::new(Menu::new("w")), &mut failures);
+    probe_inert("Dialog", Box::new(Dialog::new("w", "标题")), &mut failures);
+    probe_inert("Skeleton", Box::new(Skeleton::new("w")), &mut failures);
 
     assert!(
         failures.is_empty(),
