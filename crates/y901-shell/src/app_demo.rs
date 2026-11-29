@@ -177,12 +177,9 @@ pub fn sync_query(tree: &mut UiTree, state: &mut AppState) {
 
 /// 示例窗口选项。
 pub fn options() -> y901_runtime::Options {
-    y901_runtime::Options {
-        title: "Y901 工单面板".to_string(),
-        width: 820,
-        height: 460,
-        ..Default::default()
-    }
+    // 用 builder 而不是结构体字面量：0.7.0 会把 `Options` 字段私有化，
+    // 届时字面量构造会失效；示例先行示范，将来不用改。
+    y901_runtime::Options::new("Y901 工单面板", 820, 460)
 }
 
 /// 供示例用的 `Host` 包装（把命令转给 [`handle_command`]）。

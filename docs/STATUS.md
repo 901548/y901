@@ -8,6 +8,36 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-29（续三十一）：0.6.0 发布 + 0.7.0 规划（含两次失败的迁移实录）
+
+### 发布
+
+`0.6.0` 已发布：12 个 crate 全部上传、均未 yank，tag `v0.6.0` 已推送，
+`check-consumer.ps1 -Version 0.6.0` 从 registry 拉包编译通过。
+
+### 0.7.0 规划
+
+计划文档 [`PLAN_0.7.0.md`](PLAN_0.7.0.md)。核心是 **B1**：`Options` / `FontConfig`
+字段私有化 + builder —— 它们和 `NodeInfo` 是同一个坑（公开字段结构体，**每加一个字段都破坏一次**）。
+
+这一轮先落了 **非破坏的前置**：`Options::new(title, w, h)` + `.theme(..)` / `.font(..)` /
+`.fullscreen(true)` + 只读访问器；4 个示例与 `app_demo` 已改用 builder。字段**暂时仍 `pub`**，
+所以零调用点受影响，像素基线不变。
+
+### 私有化为什么没在同一轮做（记录两次失败）
+
+1. **按大括号配对切块改写**：遇到 `if let ... { Options { ... } }` 这类嵌套就错位，
+   切掉了半段代码 → `unclosed delimiter`（`window.rs:4935`）。
+2. **收紧成"字段恰好那几行"的正则**：全仓 59 处 `Options {`，只有 **8 处**格式规整。
+
+结论写进计划文档：**Rust 源码不适合正则/行级批量结构改写**，私有化要 `syn` 级工具或
+逐文件 + 编译器驱动迭代。中间态安全：老字面量仍可用，新代码用 builder。
+
+> 两次翻车都发生在**我已 commit 的干净树上**，都靠 `git checkout -- crates` 整体回滚复原，
+> 回滚后 `cargo check --workspace --all-targets` = 0 —— 这一步现在也是我的操作纪律。
+
+workspace **1426 passed / 0 failed / 71 ignored / 219 目标**；像素哈希不变；gate OK。
+
 ## 2026-11-29（续三十）：`SplitView` 只能鼠标拖 —— 键盘调不了分栏
 
 矩阵方法又找到一个：`SplitView`（分割面板）之前是

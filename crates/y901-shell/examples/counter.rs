@@ -96,11 +96,6 @@ fn build() -> UiTree {
 }
 
 fn main() -> Result<(), String> {
-    let options = Options {
-        title: "Y901 · counter".to_string(),
-        width: 520,
-        height: 260,
-        ..Default::default()
-    };
+    let options = Options::new("Y901 · counter", 520, 260);
     create_runtime().run(Box::new(CounterApp { value: 0 }), Box::new(build), options)
 }

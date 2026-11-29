@@ -60,11 +60,6 @@ fn build() -> UiTree {
 }
 
 fn main() -> Result<(), String> {
-    let options = Options {
-        title: "Y901 · hello".to_string(),
-        width: 520,
-        height: 220,
-        ..Default::default()
-    };
+    let options = Options::new("Y901 · hello", 520, 220);
     create_runtime().run(Box::new(DemoHost { clicks: 0 }), Box::new(build), options)
 }

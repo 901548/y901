@@ -238,6 +238,9 @@ pub trait Presenter {
 
 /// 窗口参数。
 #[derive(Clone, Debug)]
+/// **推荐用 `Options::new(..)` + 链式构建器**，不要用字面量构造：
+/// 字段目前仍是 `pub`（历史原因），但 0.7.0 会私有化，届时字面量构造会失效。
+/// 现在改用 builder，将来升级就不用改代码。
 pub struct Options {
     /// 窗口标题。
     pub title: String,
@@ -298,6 +301,75 @@ impl FontConfig {
             family: "Microsoft YaHei UI".to_string(),
             size: 16.0,
         }
+    }
+}
+
+impl Options {
+    /// 新建窗口参数：**只要三个必需项**（标题 + 客户区宽高，单位 DIP）。
+    ///
+    /// 其余字段用链式构建器补：`.theme(..)` / `.font(..)` / `.fullscreen(true)`。
+    ///
+    /// 为什么改成构造器：字段原本全是 `pub`，外部用字面量构造 ——
+    /// **每加一个字段都是一次破坏性变更**（0.6.0 就因为 `NodeInfo` 加字段破坏过一次）。
+    /// 收成"私有字段 + 构建器"后，以后加字段不再破坏兼容。
+    pub fn new(title: impl Into<String>, width: u32, height: u32) -> Self {
+        Self {
+            title: title.into(),
+            width,
+            height,
+            ..Default::default()
+        }
+    }
+
+    /// 主题（`None` = 深色主题）。
+    pub fn theme(mut self, theme: Option<y901_ui::theme::Theme>) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// 字体（`None` = NSimSun / 16px）。
+    pub fn font(mut self, font: Option<FontConfig>) -> Self {
+        self.font = font;
+        self
+    }
+
+    /// borderless fullscreen（无边框全屏）。与环境变量 `Y901_FULLSCREEN` 取 OR。
+    pub fn fullscreen(mut self, fullscreen: bool) -> Self {
+        self.fullscreen = fullscreen;
+        self
+    }
+
+    // ------------------------------------------------------------ 只读访问器
+    // 字段私有后，后端与测试经访问器读取；刻意不提供 set_*（构建期之后改窗口参数没有定义好的语义）。
+
+    /// 窗口标题。
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// 客户区宽度（DIP）。
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// 客户区高度（DIP）。
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// 主题（`None` = 深色主题）。
+    pub fn theme_ref(&self) -> Option<&y901_ui::theme::Theme> {
+        self.theme.as_ref()
+    }
+
+    /// 字体（`None` = 默认字体）。
+    pub fn font_ref(&self) -> Option<&FontConfig> {
+        self.font.as_ref()
+    }
+
+    /// 是否无边框全屏。
+    pub fn fullscreen_enabled(&self) -> bool {
+        self.fullscreen
     }
 }
 
