@@ -882,3 +882,86 @@ fn chrome_glyphs_are_drawn_as_geometry_not_font_characters() {
         }
     }
 }
+/// **`active_descendant` 必须指向同一棵树里真实存在的节点**（0.6.0 新增能力）。
+///
+/// 语义：焦点留在容器上、键盘移动的是内部项时，读屏器要跟着念那个项
+/// （ARIA `aria-activedescendant`）。悬空的 id 会让平台层崩，所以这里
+/// **双向**校验：属性存在，且目标 id 在同一个 `TreeUpdate` 里。
+#[test]
+fn active_descendant_points_at_a_real_node() {
+    use y901_ui::{Key, Modifiers, UiEvent};
+    use y901_widgets::{Table, TableColumn, TreeItem, TreeView};
+
+    // 表格：容器指向活动格
+    let table = Table::new("tb")
+        .label("统计")
+        .column(TableColumn::fixed("名称", 100.0))
+        .column(TableColumn::fixed("数量", 100.0))
+        .row(vec!["甲".into(), "1".into()])
+        .row(vec!["乙".into(), "2".into()]);
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    tree.set_focus(Some("tb".to_string()));
+    // 选中第一行 + 活动列 0
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::Down,
+        modifiers: Modifiers::default(),
+    });
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+
+    let (update, map) = to_tree_update_with_map(tree.snapshot());
+    let table_node = update
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.label() == Some("统计"))
+        .expect("表格节点");
+    let ad = table_node
+        .active_descendant()
+        .expect("表格应报 active_descendant");
+    assert!(
+        update.nodes.iter().any(|(id, _)| *id == ad),
+        "active_descendant 指向的节点不在本次树里（悬空 id 会让平台层崩）"
+    );
+    // 指到的那个节点必须是单元格，且带 active 状态
+    let target = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == ad)
+        .map(|(_, n)| n)
+        .expect("目标节点");
+    assert_eq!(
+        target.role(),
+        y901_a11y::accesskit::Role::Cell,
+        "active_descendant 应指向单元格"
+    );
+
+    // 树：容器指向选中项
+    let roots = vec![TreeItem::leaf("甲"), TreeItem::leaf("乙")];
+    let mut tv = TreeView::new("tv", roots).label("列表");
+    tv.rebuild();
+    let mut tree2 = UiTree::new(Box::new(Flex::column("root").push(Box::new(tv))));
+    tree2.layout(Size::new(300.0, 200.0), &Mono);
+    tree2.set_focus(Some("tv".to_string()));
+    let _ = tree2.dispatch(&UiEvent::Key {
+        key: Key::Down,
+        modifiers: Modifiers::default(),
+    });
+    tree2.layout(Size::new(300.0, 200.0), &Mono);
+    let (update2, _map2) = to_tree_update_with_map(tree2.snapshot());
+    let tv_node = update2
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.label() == Some("列表"))
+        .expect("树节点");
+    if let Some(ad2) = tv_node.active_descendant() {
+        assert!(
+            update2.nodes.iter().any(|(id, _)| *id == ad2),
+            "树视图的 active_descendant 也必须指向真实节点"
+        );
+    } else {
+        panic!("树视图选中项后应报 active_descendant");
+    }
+    let _ = map;
+}

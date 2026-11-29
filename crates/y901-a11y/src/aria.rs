@@ -203,6 +203,7 @@ mod tests {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             focused: false,
             semantics: Semantics::default().exposed(true),
+            active_descendant: None,
             children: Vec::new(),
         }
     }

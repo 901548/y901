@@ -516,6 +516,7 @@ impl Widget for TreeView {
                 rect: r,
                 focused: false,
                 semantics: sem,
+                active_descendant: None,
                 children: Vec::new(),
             });
         }
@@ -594,6 +595,11 @@ impl Widget for TreeView {
         Semantics::default()
             .exposed(true)
             .label(self.label.clone())
+            // 活动后代 = 选中项（与 `a11y_virtual_children` 合成的树项 id 同构）
+            .active_descendant(match self.selected_index() {
+                Some(i) => format!("{}#i{}", self.id, i),
+                None => format!("{}#no-selection", self.id),
+            })
             .value(
                 self.selected
                     .as_ref()

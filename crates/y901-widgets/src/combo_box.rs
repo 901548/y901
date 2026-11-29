@@ -512,6 +512,7 @@ impl Widget for ComboList {
                 rect: self.item_rect(i),
                 focused: false,
                 semantics: sem,
+                active_descendant: None,
                 children: Vec::new(),
             });
         }

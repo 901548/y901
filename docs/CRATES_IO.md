@@ -158,6 +158,7 @@ foreach ($c in $order) {
 
 | 版本 | 日期 | 结果 | 证据 |
 |---|---|---|---|
+| `0.6.0` | （待发布） | 已准备好：破坏窗口（`NodeInfo` 加 `active_descendant`），semver-checks 报且仅报该条 | 待 `cargo login` 后执行 `publish-crates.ps1` |
 | `0.5.1` | 2026-11-29 | 12 个 crate 全部上传，均未 yank，tag `v0.5.1` 已推送 | `crates.io/api/v1/crates/<name>` 返回 `0.5.1`；`scripts/check-consumer.ps1 -Version 0.5.1` 通过 |
 | `0.5.0` | 2026-11-28 | 12 个 crate 全部上传，均未 yank，tag `v0.5.0` 已推送 | `crates.io/api/v1/crates/<name>` 返回 `0.5.0`；`scripts/check-consumer.ps1 -Version 0.5.0` 通过（下游从 registry 拉包编译成功） |
 | `0.4.0` | 2026-11-23 | 12 个 crate 全部上传，均未 yank，tag `v0.4.0` 已推送 | `crates.io/api/v1/crates/<name>` 返回 `0.4.0`；`scripts/check-consumer.ps1 -Version 0.4.0` 通过（下游从 registry 拉包编译成功） |

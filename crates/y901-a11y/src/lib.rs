@@ -210,6 +210,20 @@ impl IdAllocator {
     }
 }
 
+/// 预分配：给每个**已暴露**节点分配稳定的 `NodeId`（前序遍历，顺序确定）。
+///
+/// 跳过规则与 [`convert`] 一致（`exposed_to_ai == false` 整棵子树跳过）。
+fn collect_ids(info: &NodeInfo, alloc: &mut IdAllocator, out: &mut HashMap<String, NodeId>) {
+    if !info.semantics.exposed_to_ai {
+        return;
+    }
+    let id = alloc.allocate(&info.id);
+    out.insert(info.id.clone(), id);
+    for child in &info.children {
+        collect_ids(child, alloc, out);
+    }
+}
+
 /// 递归把一个节点（含子树）转成 AccessKit 的 `(NodeId, Node)` 列表。
 ///
 /// 返回：本节点的 id 与"已展开的扁平列表"。
@@ -218,15 +232,20 @@ impl IdAllocator {
 fn convert(
     info: &NodeInfo,
     parent: Option<NodeId>,
-    alloc: &mut IdAllocator,
+    ids: &HashMap<String, NodeId>,
     out: &mut Vec<(NodeId, Node)>,
-    id_map: &mut HashMap<String, NodeId>,
 ) -> Option<NodeId> {
     if !info.semantics.exposed_to_ai {
         return None;
     }
-    let self_id = alloc.allocate(&info.id);
-    id_map.insert(info.id.clone(), self_id);
+    // id 已在**预分配**阶段算好（见 `collect_ids`）：这一步只查表，不再分配。
+    //
+    // 为什么必须预分配：`active_descendant` 可能指向**后面才会遍历到**的节点
+    // （表格容器 → 它自己的单元格）。一遍遍历时那个 id 还没进表，
+    // 只能被当成"悬空"丢弃 —— 实测就是这么失败的。
+    let self_id = *ids
+        .get(&info.id)
+        .expect("预分配阶段应为每个已暴露节点分配 id");
 
     let mut node = Node::new(map_role(info.role));
     let sem = &info.semantics;
@@ -238,6 +257,19 @@ fn convert(
     }
     apply_state(sem, &mut node);
     map_actions(sem, &mut node);
+
+    // **活动后代**：ARIA `aria-activedescendant` 的等价物。
+    //
+    // 只在"容器持焦点、键盘移动的是内部项"时才需要（虚拟化表格/列表）。
+    // 目标是节点 id，必须在同一棵 `TreeUpdate` 里存在 —— 这里按 `NodeIdMap` 反查，
+    // 查不到就**丢弃并告警**（宁可少一个属性，也不要让平台层拿到悬空 id）。
+    if let Some(target) = sem.active_descendant.as_deref() {
+        if let Some(id) = ids.get(target) {
+            node.set_active_descendant(*id);
+        } else {
+            eprintln!("[y901] 忽略悬空的 active_descendant={target}（不在本次树里）");
+        }
+    }
 
     // 几何：AccessKit 的 bounds 用 f64，坐标系与平台约定一致（逻辑像素）。
     let r = info.rect;
@@ -253,7 +285,7 @@ fn convert(
     // 子节点：先递归收集（`out` 的写入顺序不影响 TreeUpdate 的正确性）。
     let mut child_ids = Vec::new();
     for child in &info.children {
-        if let Some(child_id) = convert(child, Some(self_id), alloc, out, id_map) {
+        if let Some(child_id) = convert(child, Some(self_id), ids, out) {
             child_ids.push(child_id);
         }
     }
@@ -288,7 +320,16 @@ pub fn to_tree_update_with_map(root: NodeInfo) -> (TreeUpdate, NodeIdMap) {
     let mut out = Vec::new();
     let mut id_map = HashMap::new();
     let mut alloc = IdAllocator::default();
-    let root_id = convert(&root, None, &mut alloc, &mut out, &mut id_map);
+
+    // **第一遍：预分配所有已暴露节点的 `NodeId`**（前序，顺序确定）。
+    //
+    // 为什么要两遍：`active_descendant`（ARIA 等价物）可以指向**后序**才遍历到的节点
+    // （表格容器 → 自己的单元格）。一遍遍历时那个 id 还没分配，只能当"悬空"丢弃 ——
+    // 实测就是这么失败的（`忽略悬空的 active_descendant=tb#r0c0`）。
+    collect_ids(&root, &mut alloc, &mut id_map);
+
+    // **第二遍：构造节点**，id 全部查表。
+    let root_id = convert(&root, None, &id_map, &mut out);
 
     // 找焦点：优先语义树里 focused 的节点。
     let focused = find_focused(&root, &id_map);
@@ -352,6 +393,7 @@ mod tests {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             focused: false,
             semantics: Semantics::default().exposed(true),
+            active_descendant: None,
             children: Vec::new(),
         }
     }

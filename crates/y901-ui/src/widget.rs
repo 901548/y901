@@ -1330,6 +1330,10 @@ pub struct Semantics {
     // ---------------------------------------------------------------- 无障碍字段
     /// 展开状态（`Some(false)` 才有意义；折叠/展开控件必须报）。
     pub expanded: Option<bool>,
+    /// **活动后代**的节点 id（ARIA `aria-activedescendant` 等价物）。
+    ///
+    /// `None` = 没有"活动后代"概念。设置后必须指向同一棵树里真实存在的节点。
+    pub active_descendant: Option<String>,
     /// 勾选状态（三态控件用 `Some(false)` + `props["mixed"]="true"`）。
     pub checked: Option<bool>,
     /// 选中状态（列表/表格行/标签页）。
@@ -1387,6 +1391,7 @@ impl Default for Semantics {
             focused: false,
             state: crate::json::Json::Null,
             expanded: None,
+            active_descendant: None,
             checked: None,
             selected: None,
             level: None,
@@ -1421,6 +1426,16 @@ impl Semantics {
     /// 报展开状态（折叠面板 / 下拉框 / 树节点）。
     pub fn expanded(mut self, expanded: bool) -> Self {
         self.expanded = Some(expanded);
+        self
+    }
+
+    /// 报**活动后代**（ARIA `aria-activedescendant` 等价物）。
+    ///
+    /// 什么时候用：焦点留在容器上（例如虚拟化表格），键盘移动的是"当前项"，
+    /// 而读屏器应当跟着念那个项。传入的 id 必须**在同一棵树里真实存在** ——
+    /// 悬空的 id 会让平台层崩。
+    pub fn active_descendant(mut self, id: impl Into<String>) -> Self {
+        self.active_descendant = Some(id.into());
         self
     }
 

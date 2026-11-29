@@ -166,6 +166,28 @@ pub struct Table {
 
 impl Table {
     /// 当前活动列（列数变少时自动夹到合法范围）。
+    /// 活动格的节点 id（与 `a11y_virtual_children` 合成的单元格 id 同构）。
+    ///
+    /// 没有选中行时返回一个**必然不存在**的占位 id —— a11y 侧会丢弃并告警，
+    /// 好过指错格子。
+    fn active_cell_id(&self) -> String {
+        let col = self.active_col_effective();
+        // **只读**算显示序号：`display_of` 会触发 `ensure_order`（需要 &mut），
+        // 而 `semantics()` 只有 `&self`。`order` 在 `arrange` 里已经维护好，
+        // 这里直接查它 —— 若临时失效（`order_dirty`），退回按数据下标，宁可少一次换算。
+        let display = self.selected.and_then(|data| {
+            if self.order_dirty {
+                Some(data)
+            } else {
+                self.order.iter().position(|i| *i == data)
+            }
+        });
+        match display {
+            Some(display) => format!("{}#r{}c{}", self.id, display, col),
+            None => format!("{}#no-active-cell", self.id),
+        }
+    }
+
     fn active_col_effective(&self) -> usize {
         self.active_col.min(self.columns.len().saturating_sub(1))
     }
@@ -925,6 +947,7 @@ impl Widget for Table {
                     rect: y901_ui::Rect::new(*cx, hy, *cw, hh),
                     focused: false,
                     semantics: Semantics::default().exposed(true).label(title),
+                    active_descendant: None,
                     children: Vec::new(),
                 });
             }
@@ -934,6 +957,7 @@ impl Widget for Table {
                 rect: y901_ui::Rect::new(self.inner.x, hy, self.inner.w, hh),
                 focused: false,
                 semantics: Semantics::default().exposed(true).prop("header", "true"),
+                active_descendant: None,
                 children: heads,
             });
         }
@@ -960,6 +984,7 @@ impl Widget for Table {
                     rect: y901_ui::Rect::new(*cx, rrect.y, *cw, rrect.h),
                     focused: false,
                     semantics: csem,
+                    active_descendant: None,
                     children: Vec::new(),
                 });
             }
@@ -977,6 +1002,7 @@ impl Widget for Table {
                 rect: rrect,
                 focused: false,
                 semantics: sem,
+                active_descendant: None,
                 children: cells,
             });
         }
@@ -1097,6 +1123,10 @@ impl Widget for Table {
             .prop("rows", self.rows.len().to_string())
             // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
             .state("active_col", self.active_col_effective() as u32)
+            // **活动后代**：焦点留在表格容器上，但键盘移动的是"当前单元格" ——
+            // 读屏器要跟着念那个格子（ARIA `aria-activedescendant`）。
+            // id 格式与 `a11y_virtual_children` 里合成的单元格 id 一致。
+            .active_descendant(self.active_cell_id())
             .prop("rows", self.rows.len().to_string())
             // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
             .prop("columns", self.columns.len().to_string())

@@ -26,6 +26,14 @@ pub struct NodeInfo {
     pub focused: bool,
     /// 语义信息（标签、值、动作）；这就是外部工具看到的内容。
     pub semantics: Semantics,
+    /// **活动后代**的 id（ARIA `aria-activedescendant` 等价物）。
+    ///
+    /// 语义：这个节点里"当前被操作的是哪一个后代" —— 焦点留在容器上（键盘还没移动），
+    /// 但**读屏器应当跟着念哪一个**。典型用例是虚拟化表格：容器持焦点，
+    /// `←/→/↑/↓` 移动的是"当前单元格"，读屏器要跟着念那个单元格。
+    ///
+    /// 约定：**必须指向同一棵快照里真实存在的节点**（悬空的 id 会让平台层崩）。
+    pub active_descendant: Option<String>,
     /// 子节点。
     pub children: Vec<NodeInfo>,
 }
@@ -3173,6 +3181,7 @@ impl UiTree {
                 rect: node.rect(),
                 focused: focus == Some(node.id()),
                 semantics: node.semantics(),
+                active_descendant: node.semantics().active_descendant,
                 children: node
                     .children()
                     .iter()

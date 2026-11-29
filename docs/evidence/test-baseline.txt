@@ -383,4 +383,10 @@
 #   (新增 y901-shell/tests/nested_scroll.rs 3 条：矩形有限、一次滚轮只滚一层、
 #    嵌套裁剪下的命中测试。结论：Table 消费 Wheel 不再冒泡；ScrollView 用 Widget::clip()
 #    声明裁剪；命中用 rect∩clip —— 三条都对。这份测试留作回归，不是为修 bug 写的。)
-1410
+# Measured at 2026-11-29 (0.6.0 破坏窗口：NodeInfo 加 active_descendant，读屏器跟随当前项):
+#   default cargo test --workspace --no-fail-fast   passed 1411, failed 0, ignored 71 / 215 个测试目标
+#   (新增 a11y_semantics 第 19 条：active_descendant 指向真实节点且角色为 Cell。
+#    实施中发现真问题：NodeId 单遍分配导致容器指向"后遍历到的子节点"时被当成悬空丢弃
+#    → 改成两遍（collect_ids 预分配 + convert 查表）。变异验证：去掉预分配 → 多条红。
+#    semver-checks 对 v0.5.1 仅报 constructible_struct_adds_field（即本次破坏），其余全 PASS。)
+1411
