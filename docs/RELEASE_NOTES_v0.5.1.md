@@ -2,7 +2,7 @@
 
 > 版本：`0.5.1` · 上一版：[`RELEASE_NOTES_v0.5.0.md`](RELEASE_NOTES_v0.5.0.md)（已发布）
 >
-> **状态：已准备好，尚未发布。** 等待 crates.io 凭据与发布窗口。
+> **已于 2026-11-29 发布**：12 个 crate 全部上传到 crates.io（`0.5.1`，均未 yank），tag `v0.5.1` 已推送，下游用 registry 上的 `y901 = "0.5.1"` 编译通过。
 > 这是一次**补丁版**：`cargo semver-checks` 对 `v0.5.0` 基线跑出
 > `no semver update required`（12 个 crate 全部），所有改动都是**新增**或**行为修正**。
 
