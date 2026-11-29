@@ -799,6 +799,26 @@ impl Widget for Table {
                     Some(sel) => self.display_of(sel),
                     None => None,
                 };
+                // **键盘等价物：`Enter` 在当前活动列上切换排序**（无 → 升 → 降 → 无）。
+                // 为什么需要：鼠标点表头能排序，键盘却不能 —— 只用键盘的用户
+                // 对着一个"可排序表格"完全无计可施。三态与鼠标点击共用 `cycle_sort`，
+                // 命令上报也走同一条路径（`sort_command`）。
+                if *key == Key::Enter {
+                    let col = self.active_col_effective();
+                    if col >= self.columns.len() || !self.columns[col].sortable {
+                        return EventResult::Ignored;
+                    }
+                    // 行还没选中时先选中第一行，让"当前列 + 当前行"成立（读屏器才有位置感）
+                    if self.selected.is_none() && !self.rows.is_empty() {
+                        let first = self.order.first().copied().unwrap_or(0);
+                        self.selected = Some(first);
+                    }
+                    self.cycle_sort(col);
+                    if let Some(cmd) = self.sort_command.as_ref().cloned() {
+                        ctx.emit_command(cmd);
+                    }
+                    return EventResult::Relayout;
+                }
                 // `←/→` 只在列之间移动"当前单元格"，不动行选中（读屏器靠它播报列）。
                 if matches!(key, Key::Left | Key::Right) {
                     let ncols = self.columns.len();
