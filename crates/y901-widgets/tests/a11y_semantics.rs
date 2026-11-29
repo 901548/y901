@@ -794,3 +794,91 @@ fn second_wave_of_semantic_roles_reaches_accesskit() {
         "菜单栏应仍取 list 槽"
     );
 }
+/// **控件自绘的字形不得依赖字体里有它**（缺字会静默画不出东西）。
+///
+/// 真机跑 `app_demo` 时发现：下拉框的 `▾` 与表格排序的 `▼` 在缺字字体上**整块消失**，
+/// 而界面"看起来正常" —— 没人会想到是缺字。现在两处都改成几何三角，这条测试
+/// 用记录型 `RenderCtx` 断言"控件自己画的字符串里没有这些装饰字形"。
+#[test]
+fn chrome_glyphs_are_drawn_as_geometry_not_font_characters() {
+    use y901_ui::{Color, Constraints, Pos, RenderCtx, Size, TextMetrics, TextStyle, Widget};
+    use y901_widgets::{ComboBox, SortOrder, Table, TableColumn};
+
+    #[derive(Default)]
+    struct Rec {
+        texts: Vec<String>,
+    }
+    impl TextMetrics for Rec {
+        fn measure_text(&self, t: &str, _s: &TextStyle) -> Size {
+            Size::new(t.chars().count() as f32 * 8.0, 16.0)
+        }
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            16.0
+        }
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+    impl RenderCtx for Rec {
+        fn size(&self) -> Size {
+            Size::new(400.0, 200.0)
+        }
+        fn fill_rect(&mut self, _r: y901_ui::Rect, _c: Color) {}
+        fn stroke_rect(&mut self, _r: y901_ui::Rect, _c: Color, _w: f32) {}
+        fn draw_text(&mut self, _o: Pos, t: &str, _s: &TextStyle) -> f32 {
+            self.texts.push(t.to_string());
+            0.0
+        }
+        fn push_clip(&mut self, _r: y901_ui::Rect) {}
+        fn pop_clip(&mut self) {}
+    }
+
+    let chrome = ['▾', '▼', '▲', '▶', '◀', '✓', '✕'];
+    let mut cache = y901_ui::layout::LayoutCache::new();
+
+    // 下拉框（有箭头）
+    let mut cb = ComboBox::new("cb", vec!["甲", "乙"]).label("城市");
+    let _ = cb.measure(
+        &Rec::default(),
+        Constraints::loose(Size::new(200.0, 40.0)),
+        &mut cache,
+    );
+    cb.arrange(
+        y901_ui::Rect::new(0.0, 0.0, 200.0, 40.0),
+        &Rec::default(),
+        &mut cache,
+    );
+    let mut rec = Rec::default();
+    cb.render(&mut rec);
+    for t in &rec.texts {
+        for g in chrome {
+            assert!(
+                !t.contains(g),
+                "下拉框把装饰字形 {g:?} 当成文字画了（字体缺字时会静默消失）：{t:?}"
+            );
+        }
+    }
+
+    // 表格（排序指示）
+    let mut tb = Table::new("tb")
+        .column(TableColumn::fixed("名称", 100.0))
+        .row(vec!["甲".into()]);
+    let _ = tb.sort_by(0, SortOrder::Descending);
+    let _ = tb.measure(
+        &Rec::default(),
+        Constraints::loose(Size::new(300.0, 200.0)),
+        &mut cache,
+    );
+    tb.arrange(
+        y901_ui::Rect::new(0.0, 0.0, 300.0, 200.0),
+        &Rec::default(),
+        &mut cache,
+    );
+    let mut rec2 = Rec::default();
+    tb.render(&mut rec2);
+    for t in &rec2.texts {
+        for g in chrome {
+            assert!(!t.contains(g), "表头把排序字形 {g:?} 当成文字画了：{t:?}");
+        }
+    }
+}

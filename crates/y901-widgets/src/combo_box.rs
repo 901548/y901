@@ -318,10 +318,17 @@ impl Widget for ComboBox {
             &style,
         );
 
-        let arrow = "▾";
-        let astyle = TextStyle::fg(muted);
-        let aw = ctx.measure_text(arrow, &astyle).w;
-        ctx.draw_text(Pos::new(b.right() - 10.0 - aw, ty), arrow, &astyle);
+        // **几何画箭头**，不用 `▾`：字体缺这个字形时 draw_text 会静默什么都不画
+        // （示例应用真机跑时箭头消失过）。几何绘制不依赖字体、任何 DPI 都清晰。
+        let tri = 8.0 * self.scale;
+        crate::triangle::draw_triangle(
+            ctx,
+            b.right() - 10.0 - tri * 0.5,
+            b.y + (b.h - tri) * 0.5,
+            tri,
+            true,
+            muted,
+        );
     }
 
     fn semantics(&self) -> Semantics {

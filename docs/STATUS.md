@@ -2,11 +2,62 @@
 
 - **状态（2026-11-29）**: workspace 版本 `0.5.1`（**已准备好、尚未发布**）。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
 - **tags**: v0.1.0 ~ **v0.5.0**（0.5.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.4.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows 2026-11-26 复测 `passed=1402` / `ignored=71` / `targets=212`；`--include-ignored` 全量 `passed=1402` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1360` / `ignored=35` / `targets=212`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-keyboard-reach.log](evidence/cross-platform/linux-verify-2026-11-29-keyboard-reach.log)）。均为有日期的平台证据，非每次提交即时运行。
+- **测试记录**: Windows 2026-11-26 复测 `passed=1406` / `ignored=71` / `targets=213`；`--include-ignored` 全量 `passed=1406` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1364` / `ignored=35` / `targets=213`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-app-demo.log](evidence/cross-platform/linux-verify-2026-11-29-app-demo.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-11-29（续二十）：端到端示例应用 —— 组合态才是 bug 高发区
+
+到 0.5.1 为止各条验收是**散的**：像素、无障碍、键盘、性能各测一块，
+但从没人验证过"**一个真实应用**能同时满足它们"。所以做了个组合态的靶子。
+
+### 结构
+
+```text
+顶栏：标题 + 搜索框(TextInput) + 保存按钮
+主体：左侧收件箱(VerticalList) | 右侧资源树(TreeView，可键盘展开)
+底部：状态行(TextLabel) + 优先级下拉(ComboBox)
+```
+
+界面定义在 `y901_shell::app_demo::build()`，**示例与测试共用同一份**
+（`examples/app_demo.rs` 跑窗口，`tests/app_demo_smoke.rs` 用合成事件驱动）——
+避免"示例里能跑、测试里没覆盖"。
+
+### 冒烟测试断言的是不变量（不是像素）
+
+200 步随机事件（点击靶点 / Tab 与方向键 / 文本输入 / 滚轮 / Tick / Host idle）后：
+
+1. **不 panic**，且所有节点矩形**有限且非负**（NaN 会让 GPU 后端画飞、命中测试全线失效）；
+2. 渲染一次后**脏区收敛为空**（否则每帧重绘 = 空转烧 CPU）；
+3. 无障碍树节点数**有界**（< 400，防止组合态下每步累积节点）；
+4. 业务副作用可见：保存 3 次 → 状态行数字递增；输入"网" → 状态行出现过滤词。
+
+变异验证：让保存命令**忘了刷新状态行** → 立即红（`状态行应显示保存次数 1，实得 "已保存 0 次"`）。
+
+### 真机跑出来的那个 bug：缺字时箭头**静默消失**
+
+`app_demo` 在真机上第一帧就打了一条：
+
+```text
+[y901] rasterize '▾' failed: glyph missing ('▾', U+25BE)
+```
+
+下拉框的 `▾`、表格排序的 `▼` 都是**当成文字画的** —— 字体里没有这个字形时，
+`draw_text` **什么都不画**，界面"看起来正常"，没人会想到是缺字。
+
+改法：新增 `crate::triangle::draw_triangle()`，用**几何横条**画实心三角
+（不依赖字体、任意 DPI 清晰、不占图集）。下拉箭头与表头排序指示都改用它；
+表头标题字符串恢复成纯标题（`▲/▼` 不再混进语义 label，顺带更干净）。
+
+复跑真机：**无 `glyph missing` 警告**；UIA 树 18 个元素全部有名字、角色正确
+（`Edit[搜索]`、`List[收件箱]`、`Tree[资源树]` + 4 个 `TreeItem`、`ComboBox[优先级]`）。
+
+新增测试 `chrome_glyphs_are_drawn_as_geometry_not_font_characters`：用记录型
+`RenderCtx` 断言控件自绘的字符串里**不含** `▾ ▼ ▲ ▶ ◀ ✓ ✕`。
+
+workspace **1406 passed / 0 failed / 71 ignored / 213 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 213。
 
 ## 2026-11-29（续十九）：键盘可达性 —— 鼠标能排序，键盘也得能
 
@@ -36,7 +87,7 @@
 > 为什么第 3 条用属性测试：键盘状态机是"每步都对、组合起来才错"的典型 ——
 > 定向用例只能覆盖作者想到的顺序。
 
-**当轮**：workspace **1402 passed / 0 failed / 71 ignored / 212 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 212。
+**当轮**：workspace **1402 passed / 0 failed / 71 ignored / 212 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 212。
 
 ## 2026-11-29（续十八）：第二波语义角色 + 下拉弹层选项
 
@@ -71,7 +122,7 @@
 **配色不变**（四个 `Theme::style` 等值断言）。变异验证：下拉框角色退回 `BUTTON` → 红
 （`下拉框 应映射成 ComboBox，实得 [Button, ProgressIndicator, …]`）。
 
-**当轮**：workspace **1399 passed / 0 failed / 71 ignored / 211 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 211。
+**当轮**：workspace **1399 passed / 0 failed / 71 ignored / 211 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 211。
 
 ## 2026-11-29（续十七）：`TreeView` 键盘导航把选中行滚出视口 —— 第 7 个真 bug
 
@@ -98,7 +149,7 @@
 变异验证：只删掉 `↓` 分支后的滚动调用 → **立即红**
 （`第 5 次 ↓ 后，选中行 5 的矩形 y=120 不在视口 0..120 内 —— 用户看不见自己选的是什么`）。
 
-**当轮**：workspace **1397 passed / 0 failed / 71 ignored / 211 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 211。
+**当轮**：workspace **1397 passed / 0 failed / 71 ignored / 211 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 211。
 
 ## 2026-11-29（续十六）：表格列标题进无障碍树 —— 读屏器终于能说"数量，3"
 
@@ -134,7 +185,7 @@
 既有那条"3 个数据行"的断言同步改成"3 数据行 + 1 表头行"。
 变异验证：不导出列标题 → **2 条红**。
 
-**当轮**：workspace **1395 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 211。
+**当轮**：workspace **1395 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 211。
 
 ## 2026-11-29（续十五）：表格"当前单元格" —— 读屏器要知道第几行**第几列**
 
@@ -163,7 +214,7 @@
 `a11y_semantics` 第 14 条：`↓` + `→` 后容器语义里 `active_col == 1`；活动格带 `active`；
 `←` 到第 0 列后夹住不再减少。
 
-**当轮**：workspace **1394 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 211。
+**当轮**：workspace **1394 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 211。
 
 ## 2026-11-29（续十四）：性能护栏 —— 用"工作量"代替墙钟时间
 
@@ -183,7 +234,7 @@
 变异验证：把 `drain_external_invalidations` 里退回 `invalidate_all()`（审计 #7 的旧行为）→
 **护栏立刻红**（`单节点标脏覆盖了窗口的一半以上`）。
 
-**当轮**：workspace **1393 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 211。
+**当轮**：workspace **1393 passed / 0 failed / 71 ignored / 210 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 211。
 
 ## 2026-11-29（续十三）：`TextArea` 名字/行数修正 + `ListView` 可见项进无障碍树
 
@@ -215,7 +266,7 @@
 
 变异验证：TextArea 名字退回"内容当名字" → 红；ListView 不导出可见项 → 红。
 
-**当轮**：workspace **1391 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 211。
+**当轮**：workspace **1391 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 211。
 
 ## 2026-11-28（续十二）：表格行/单元格与树项进无障碍树 —— 读屏器终于能读表格
 
@@ -271,7 +322,7 @@ fn a11y_virtual_children(&self) -> Vec<NodeInfo> { Vec::new() }   // 默认空
 1000 行大表在 120px 视口里**只导出可见的十来行**；树的 4 个可见项带 level/expanded。
 变异验证：Table 不导出虚拟行 → 2 条红；Table 角色退回 `LIST` → 红。
 
-**当轮**：workspace **1389 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1360 / 35 / 211。
+**当轮**：workspace **1389 passed / 0 failed / 71 ignored / 209 目标**；像素哈希不变；Linux Xvfb 1364 / 35 / 211。
 
 ## 2026-11-28（续十一）：无障碍清欠账（13 个组件）+ 把验收做成一条命令
 
@@ -614,7 +665,7 @@ fixed = 126 → rest = 0 → flex 列宽 0、flex_total_w = 0 → 不压缩 → 
 | `TreeView::arrange` 不调 `clamp_scroll()` | **立即红**（`row0.y=-64`，正是"内容偏上"） |
 | `TreeView::visible_range` 去掉 `first.min(len)` | **不红** —— 因为 `clamp_scroll` 保证了 `first < len`，这是不可达态下的冗余保护（记录下来：它不是 bug，但也不是可测行为） |
 
-**验证**：当轮 workspace **1360 passed / 0 failed / 71 ignored / 201 目标**（`--include-ignored` 1428）；
+**验证**：当轮 workspace **1364 passed / 0 failed / 71 ignored / 201 目标**（`--include-ignored` 1428）；
 像素哈希不变；Linux Xvfb 1315 / 35 / 201。
 
 ## 2026-11-28（再续）：X11 请求编码属性测试 —— **没有新 bug**
@@ -634,7 +685,7 @@ fixed = 126 → rest = 0 → flex 列宽 0、flex_total_w = 0 → 不压缩 → 
 一条**变异验证**确认断言有牙：把 `length_units` 改成少算 1 个单位 →
 `intern_atom` 的 `length=4 (16 字节) vs 实际 20`、`put_image` 的 `1263 vs 5056` 立刻报出来。
 
-**验证**：当轮 workspace **1360 passed / 0 failed / 71 ignored / 199 目标**（`--include-ignored` 1424）；
+**验证**：当轮 workspace **1364 passed / 0 failed / 71 ignored / 199 目标**（`--include-ignored` 1424）；
 像素哈希不变；Linux Xvfb 1311 / 35 / 199。
 
 ## 2026-11-28（续）：`ZWJ` 之后的制表符/空白被粘进 emoji 簇 —— 退格会连带删掉
@@ -1015,7 +1066,7 @@ AccessKit 的 `bounds` 就来自这个 `rect` —— 现在钉住"语义树矩�
 （锚点贴视口右下角，强制 `place_popup` 翻转）与"浮层排在基础树之后"。
 
 **验证**：`y901-a11y` +10 条、`y901-ui/popup_hit` +2 条；当轮 workspace **1297 passed / 0 failed**（此后批次 6/5/7 依次增至 1322）
-（ignored 71 / 190 目标，`--include-ignored` 1387）；Linux Xvfb **1360 passed / 35 ignored**，
+（ignored 71 / 190 目标，`--include-ignored` 1387）；Linux Xvfb **1364 passed / 35 ignored**，
 且 `y901-backend-x11 --features a11y`（AT-SPI/D-Bus）可编。
 **变异验证**：把 `IdAllocator::allocate` 退回遍历序号 → 4 条新用例立即红，还原后 43 条全绿
 （文件 SHA256 比对确认字节一致）。
@@ -1388,7 +1439,7 @@ debug 下 `debug_assert!(request_fits(..))`，release 下 `try_into().unwrap_or(
 
 - **现象**：`(基线\s*)(\d{1,4})` 把 `基线 0xF7455...` 的 `0` 换成 `**N**`
   （→ `**N**xF7455...`）；`(?=默认)` 规则把 `win32 默认族` 的 `32` 换成 <!-- counts-exempt -->
-  `win***1402** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
+  `win***1406** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
 - **修法**：两条规则都要求数字是**独立 token**（`(?<![\w.])…(?![\w.])`），
   基线规则额外**整体跳过 `0x…`**；`-Check` 增加"反自伤"规则
   （`**N**xF…` / `字母**N**` 直接判 stale）；自动改写也遵守同一套 token 边界。

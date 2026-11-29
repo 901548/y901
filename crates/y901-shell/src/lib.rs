@@ -19,6 +19,7 @@
 //! `cargo build` 通过（做类型检查），只是真正跑的时候会得到一个清楚的错误。
 
 #![deny(missing_docs)]
+pub mod app_demo;
 pub mod demo;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_entry;

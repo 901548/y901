@@ -1061,14 +1061,26 @@ impl Widget for Table {
             } else {
                 &header_style
             };
-            let label = match sorted {
-                Some((_, SortOrder::Ascending)) => format!("{} ▲", col.title),
-                Some((_, SortOrder::Descending)) => format!("{} ▼", col.title),
-                None => col.title.clone(),
-            };
+            // 标题只画文字；**排序指示用几何三角**画在文字右侧。
+            // （以前是把 `▲/▼` 拼进标题字符串 —— 字体缺字时标记静默消失，排序状态就看不出来了。）
+            let label = col.title.clone();
             draw_cell(
                 ctx, col, &label, x, header.y, w, header.h, style, self.scale,
             );
+            if let Some((_, order)) = sorted {
+                let tw = ctx.measure_text(&label, style).w;
+                let tri = 6.0 * self.scale;
+                let tx = x + CELL_PAD * self.scale + tw + 6.0 * self.scale + tri * 0.5;
+                let ty = header.y + (header.h - tri) * 0.5;
+                crate::triangle::draw_triangle(
+                    ctx,
+                    tx,
+                    ty,
+                    tri,
+                    matches!(order, SortOrder::Descending),
+                    style.fg,
+                );
+            }
             // 表头底部分隔线（1px，固定 DPI 缩放后仍为 1 物理像素附近）
             ctx.fill_rect(Rect::new(x, header.bottom() - 1.0, w, 1.0), sep);
         }

@@ -55,6 +55,7 @@ pub mod text_area;
 pub mod text_input;
 pub mod tooltip;
 pub mod tree_view;
+mod triangle;
 
 pub use badge::{Badge, BadgeKind};
 pub use button::Button;
