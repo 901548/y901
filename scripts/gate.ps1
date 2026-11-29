@@ -252,7 +252,16 @@ if (-not $wasmTargetInstalled) {
         Write-Host $wasmOut
         Fail "wasm32 check failed (exit $wasmCode): the Web tier no longer builds"
     }
-    Write-Host "[gate] ok: wasm32 (y901 + y901-shell)"
+    # 测试代码也要能在 wasm 下编译（`--no-run`：只编不跑）。
+    # 为什么单独一条：`cargo check` 覆盖的是 lib，**测试代码在 `--tests` 里**，
+    # 一个只在测试里用的 API 变化不会让 check 红，却会让 wasm 侧的测试编译失败。
+    $wasmTestOut = & cargo test -p y901-backend-web --target wasm32-unknown-unknown --no-run @script:cargoOffline 2>&1 | Out-String
+    $wasmTestCode = $LASTEXITCODE
+    if ($wasmTestCode -ne 0) {
+        Write-Host $wasmTestOut
+        Fail "wasm32 test-compile failed (exit $wasmTestCode): the Web tier test code no longer builds"
+    }
+    Write-Host "[gate] ok: wasm32 test code compiles (backend-web --tests --no-run)"
 }
 # ---------------------------------------------------------------- 5. docs
 Step "missing_docs (must be 0)"

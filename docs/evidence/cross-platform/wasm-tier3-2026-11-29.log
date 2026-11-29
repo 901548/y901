@@ -26,3 +26,18 @@
 #         `targets: wasm32-unknown-unknown`；
 #      b) gate.ps1 里目标没装时**明确 SKIP 并写标记文件**（仓库的 SKIP 约定），
 #         本地开发机不该因为没装 target 被卡死，但 CI 会真的跑到它。
+# 6) wasm 下的**测试代码**能编译，但**跑不了**（如实记录边界）：
+#      cargo test -p y901-backend-web --target wasm32-unknown-unknown --no-run
+#        -> EXIT 0，产出两个 .wasm 测试二进制（lib 单测 + tests/bindings_golden.rs）
+#      cargo test -p y901-backend-web --target wasm32-unknown-unknown        （真跑）
+#        -> EXIT 101：`could not execute process ...wasm (os error 193)
+#           %1 不是有效的 Win32 应用程序`
+#    原因：wasm32-unknown-unknown 没有原生执行器，需要 wasm-bindgen-test + Node/浏览器 runner。
+#    本机有 Node v24（现成条件），但**尚未接 wasm-bindgen-test** —— 记为欠账，
+#    不写成"wasm 测试已跑"。
+#
+#    门禁因此只做"测试代码编译"这一半：
+#      cargo test -p y901-backend-web --target wasm32 --no-run
+#    变异验证：在 tests/bindings_golden.rs 里塞一段 `#[cfg(target_arch = "wasm32")]` 的类型错误
+#    （lib 的 check 仍然通过），门禁必须在**这一步**红：
+#      [gate] FAIL: wasm32 test-compile failed (exit 101): the Web tier test code no longer builds  ← 实测命中

@@ -8,6 +8,44 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-29（续三十八）：wasm 的测试代码也要编译 —— 但**跑不了**，如实记为欠账
+
+上一节把 wasm 编译接进了门禁，但那只覆盖 `lib`。**测试代码在 `--tests` 里** ——
+一个只在测试里用到的 API 变化不会让 `cargo check` 红，却会让 wasm 侧测试编译失败。
+
+### 实测
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p y901-backend-web --target wasm32 --no-run` | **EXIT 0**，产出两个 `.wasm` 测试二进制 |
+| `cargo test -p y901-backend-web --target wasm32`（真跑） | **EXIT 101**：`os error 193`，`%1 不是有效的 Win32 应用程序` |
+
+原因：`wasm32-unknown-unknown` **没有原生执行器**，要跑得接 `wasm-bindgen-test` + Node/浏览器 runner。
+
+本机有 Node v24（现成条件），但 `wasm-bindgen-test` 还没接 —— **这是欠账，不是已完成项**。
+不写进"wasm 测试已通过"，因为那会是假的。
+
+### 门禁只做能做的那一半
+
+```text
+cargo test -p y901-backend-web --target wasm32-unknown-unknown --no-run
+```
+
+变异验证：在 `tests/bindings_golden.rs` 里塞一段 `#[cfg(target_arch = "wasm32")]` 的类型错误
+（lib 的 `check` 依然通过），门禁在**这一步**红：
+
+```
+[gate] FAIL: wasm32 test-compile failed (exit 101): the Web tier test code no longer builds
+```
+
+### 欠账登记（明确写下"没做"）
+
+| 项 | 缺什么 | 触发条件 |
+|---|---|---|
+| wasm 下**真跑**测试 | `wasm-bindgen-test` + Node runner | 有人要动 Web 后端逻辑时优先补 |
+
+workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（wasm 步骤现在查两件事）。
+
 ## 2026-11-29（续三十七）：Tier 3（Web/WASM）从未被门禁构建过 —— 补进 gate
 
 三级平台里，Windows/Linux 各有门禁，**Web/WASM 一条都没有**。默认 `cargo check --workspace`
