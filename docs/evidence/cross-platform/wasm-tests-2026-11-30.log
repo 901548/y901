@@ -39,3 +39,25 @@
 # 选项 C（维持现状）：把 DOM/浏览器行为交给真机验收，Node 冒烟不做。
 #
 # 我的建议：B > C > A —— 保住"零 C"承诺，同时还能有 wasm 冒烟测试。
+## 4) 追加实测：选项 B（自建最小 JS/Node harness）**也被挡住**
+
+# 做法：给 y901-backend-web 临时加 `wasm-probe` feature，导出 4 个
+# `#[no_mangle] extern "C"` 探针（布局约束、id 哈希、版本编码），
+# cargo build 出 cdylib 后用 Node 原生 `WebAssembly.instantiate(bytes, {})` 调用。
+# 编译与导出全部成功（wasm 里能看到 y901_probe_* 四个 function 导出），
+# 但**实例化失败**：
+#     TypeError: WebAssembly.instantiate(): Import #0 "__wbindgen_placeholder__":
+#                module is not an object or function
+#
+# 原因：本 crate 的 DOM 绑定（canvas / rAF / 事件）由 wasm-bindgen 生成，
+# wasm 制品带一串 `__wbindgen_placeholder__` import。要么提供那套 import 对象
+# （等价于重写 wasm-bindgen 的 glue，不可维护），要么用 wasm-bindgen 的 JS glue
+# （它初始化就要 `window`/DOM）——Node 里都不成立。
+#
+# 结论（三选一已收窄到二选一）：
+#   A 放松"零 C"守卫 + 接受 wasm-bindgen-test（能跑，但承诺变质）；
+#   C 维持现状：wasm 编译 + 测试代码编译进门禁，DOM 行为交真机浏览器验收。
+#   B 已证伪（不是"懒得写"，是 import 对象绕不过去）。
+#
+# 我的建议：C。理由：wasm 侧真正有价值的验证（canvas 输出、rAF 节奏、pointer 事件）
+# 本来就必须有 DOM；为"在 Node 里跑两个纯逻辑断言"付出 guard 变质或重写 glue 的代价不划算。

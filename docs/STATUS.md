@@ -40,8 +40,16 @@ test result: ok. 2 passed; 0 failed
 - 回滚依赖与测试，守卫保持原样（`no_c_deps` 绿）；
 - 把"技术可行 + 为何不做 + 三个选项"写进 `docs/evidence/cross-platform/wasm-tests-2026-11-30.log`。
 
-**留下的选项**（等决策）：A 放松守卫（窄例外 + 证明）；**B 自建最小 JS/Node harness（我建议这个）**；
-C 维持现状。现状仍是"wasm 编译 + 测试代码编译"进门禁，DOM 行为交真机验收。
+**留下的选项**原本有三个，本轮把 B 也证伪了：
+
+| 选项 | 结论 |
+|---|---|
+| A 放松"零 C"守卫 + 用 `wasm-bindgen-test` | 能跑，但守卫承诺变质 |
+| B 自建最小 JS/Node harness | **证伪**：wasm 制品带 wasm-bindgen 的 `__wbindgen_placeholder__` import，原生 `WebAssembly.instantiate` 直接报错；要提供这套 import 等于重写 glue，不可维护 |
+| C 维持现状 | **推荐**：wasm 编译 + 测试代码编译已进门禁；DOM 行为交真机浏览器验收 |
+
+理由：wasm 侧真正有价值的验证（canvas 输出、rAF 节奏、pointer 事件）**本来就必须有 DOM**，
+为"在 Node 里跑两条纯逻辑断言"付出守卫变质或重写 glue 的代价不划算。
 
 workspace 保持 **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
 
