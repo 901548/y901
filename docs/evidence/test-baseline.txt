@@ -373,4 +373,9 @@
 #    a11y_semantics 第 18 条（控件自绘字形不含 ▾▼▲ 等装饰符）。
 #    真机跑 app_demo 发现 `▾`/`▼` 缺字时静默消失 → 改成几何三角绘制，复跑无 glyph missing 警告。
 #    像素哈希不变。)
-1406
+# Measured at 2026-11-29 (整页像素基线：app_demo 820x460 软光栅器 FNV 哈希进 gate):
+#   default cargo test --workspace --no-fail-fast   passed 1407, failed 0, ignored 71 / 214 个测试目标
+#   (新增 y901-shell/tests/app_demo_pixels.rs 1 条：整页渲染哈希 = 基线
+#    docs/evidence/app-hash-baseline.txt（hash=0x4889136F3F29870C size=820x460），确定性
+#    连跑两次一致。变异验证：根内边距 16→18 → 立即红。已接入 gate.ps1，不需要 GPU。)
+1407

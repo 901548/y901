@@ -214,6 +214,17 @@ $hashGateArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'hash-gate.ps1
 if ($SkipGpu) { $hashGateArgs += '-AllowNoGpu' }
 & powershell @hashGateArgs | Out-Host
 $hashCode = $LASTEXITCODE
+# 整页像素基线（软光栅器，**不需要 GPU**）：示例应用 app_demo 的端到端视觉回归。
+# 与上面的 font_3c_pixels 互补：那个守字形光栅化，这个守"整页布局 + 主题 + 控件绘制"。
+Step "end-to-end app pixel baseline (soft rasteriser; no GPU needed)"
+$appPixOut = & cargo test -p y901-shell --test app_demo_pixels @script:cargoOffline 2>&1 | Out-String
+$appPixCode = $LASTEXITCODE
+if ($appPixCode -ne 0) {
+    Write-Host $appPixOut
+    Fail "end-to-end app pixel baseline failed (docs/evidence/app-hash-baseline.txt)"
+} else {
+    Write-Host "[gate] ok: end-to-end app pixel baseline"
+}
 if ($hashCode -ne 0) {
     Fail "hash gate exit $hashCode (1 = render regression, 2 = client area changed, 3 = baseline missing)"
 }

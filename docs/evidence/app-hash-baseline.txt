@@ -1,0 +1,2 @@
+linux hash=0xFC49C88EE2EA9945 size=820x460
+windows hash=0x4889136F3F29870C size=820x460
