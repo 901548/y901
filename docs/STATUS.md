@@ -8,6 +8,43 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-30（续三十九）：wasm 测试**技术上能跑**，但与"零 C 依赖"承诺冲突 —— 决定不放松
+
+上一节把 wasm 的"测试代码编译"接进了门禁，欠账是"跑不了"。这一轮把"跑不了"实际解决了：
+
+```bash
+# 临时加 wasm-only dev-dependency + #[wasm_bindgen_test] 测试后
+cd crates/y901-backend-web && wasm-pack test --node
+test layout_constraints_work_under_wasm ... ok
+test id_hashing_is_stable_under_wasm ... ok
+test result: ok. 2 passed; 0 failed
+```
+
+**顺带学到的坑**：普通 `#[test]` 在 wasm 目标下**一个都不会被收集** ——
+第一次跑得到 `running 0 tests` 就是这个原因，必须标 `#[wasm_bindgen_test]`。
+
+### 但最终**回滚**了：它会让"零 C/C++ 依赖"守卫失败
+
+依赖链：`wasm-bindgen-test` → `minicov`（build-dep）→ **`cc`**。于是 `no_c_deps.rs` 红两条：
+
+- 【黑名单】`cc`
+- 【build.rs 调用 C 工具链】`minicov-0.3.8/build.rs` 含 `cc::Build`
+
+`cc` 那条可以"用命令证明只走 wasm-only dev 依赖"（`--target wasm32 -i cc` 为空），
+但 `minicov` 的 `build.rs` 是**源码扫描**规则 —— 要放行就得给整棵子树开例外，
+那已经不是"窄例外"，而是让守卫失去意义。
+
+**取舍**：守卫的承诺是"用户构建本项目不需要 C/C++ 工具链"。为一批 Node 冒烟测试放松这条承诺
+不划算；而且这是**策略决定**，不该由我在会话末尾顺手改掉。于是：
+
+- 回滚依赖与测试，守卫保持原样（`no_c_deps` 绿）；
+- 把"技术可行 + 为何不做 + 三个选项"写进 `docs/evidence/cross-platform/wasm-tests-2026-11-30.log`。
+
+**留下的选项**（等决策）：A 放松守卫（窄例外 + 证明）；**B 自建最小 JS/Node harness（我建议这个）**；
+C 维持现状。现状仍是"wasm 编译 + 测试代码编译"进门禁，DOM 行为交真机验收。
+
+workspace 保持 **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+
 ## 2026-11-29（续三十八）：wasm 的测试代码也要编译 —— 但**跑不了**，如实记为欠账
 
 上一节把 wasm 编译接进了门禁，但那只覆盖 `lib`。**测试代码在 `--tests` 里** ——

@@ -1,0 +1,41 @@
+# wasm 测试可行性结论（2026-11-30）—— **可行，但被"零 C 依赖守卫"挡住；决定不放松守卫**
+# 机器：Windows 10；Node v24；wasm-pack 0.15.1；target wasm32-unknown-unknown
+
+## 1) 技术上确实跑起来了（实测，随后已回滚）
+
+# 临时给 crates/y901-backend-web 加 wasm-only dev-dependency：
+#   [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+#   wasm-bindgen-test = "0.3"
+# 并写 tests/wasm_runner.rs（标 #[wasm_bindgen_test]），然后：
+#   cd crates/y901-backend-web && wasm-pack test --node
+#     test layout_constraints_work_under_wasm ... ok
+#     test id_hashing_is_stable_under_wasm ... ok
+#     test result: ok. 2 passed; 0 failed
+#
+# 教训（值得记）：普通 #[test] 在 wasm 目标下**一个都不会被收集** ——
+# 第一次跑得到 "running 0 tests" 就是这个原因，必须用 #[wasm_bindgen_test]。
+
+## 2) 为什么最终回滚：它会让"零 C/C++ 依赖"守卫失败
+
+# 依赖链：wasm-bindgen-test -> minicov（build-dep）-> cc
+# 于是 no_c_deps.rs 报两条违规：
+#   【黑名单】cc
+#   【build.rs 调用 C 工具链】minicov-0.3.8/build.rs 含 `cc::Build`
+#
+# 其中 cc 这一条可以"用命令证明只走 wasm-only dev 依赖"（--target wasm32 -i cc 为空），
+# 但 minicov 的 build.rs 是**源码扫描**规则，要放行就得给整棵子树开例外 ——
+# 那已经不再是"窄例外"，而是让守卫失去意义。
+#
+# 取舍：守卫的承诺是"用户构建本项目不需要 C/C++ 工具链"。为了一批 Node 里跑的冒烟测试
+# 而放松这条承诺，不划算；这属于**策略决定**，应由项目所有者拍板，不该由我在长会话末尾顺手改。
+
+## 3) 现状与后续选项（留给决策）
+
+# 现状：wasm 侧仍只做"编译 + 测试代码编译"（已进 gate，见 wasm-tier3 日志）。
+#       "wasm 测试真跑"= 未完成，原因是策略冲突而非技术不可行。
+#
+# 选项 A（放松守卫）：给"仅 wasm dev-dependency 子树"开例外，需同时证明 wasm 目标下不需要 cc。
+# 选项 B（不放松）：自建最小 JS/Node harness 驱动 wasm 导出函数，不引入 wasm-bindgen-test。
+# 选项 C（维持现状）：把 DOM/浏览器行为交给真机验收，Node 冒烟不做。
+#
+# 我的建议：B > C > A —— 保住"零 C"承诺，同时还能有 wasm 冒烟测试。
