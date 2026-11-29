@@ -378,4 +378,9 @@
 #   (新增 y901-shell/tests/app_demo_pixels.rs 1 条：整页渲染哈希 = 基线
 #    docs/evidence/app-hash-baseline.txt（hash=0x4889136F3F29870C size=820x460），确定性
 #    连跑两次一致。变异验证：根内边距 16→18 → 立即红。已接入 gate.ps1，不需要 GPU。)
-1407
+# Measured at 2026-11-29 (嵌套滚动容器 + 表格组合态：三项不变量全过，未发现新 bug):
+#   default cargo test --workspace --no-fail-fast   passed 1410, failed 0, ignored 71 / 215 个测试目标
+#   (新增 y901-shell/tests/nested_scroll.rs 3 条：矩形有限、一次滚轮只滚一层、
+#    嵌套裁剪下的命中测试。结论：Table 消费 Wheel 不再冒泡；ScrollView 用 Widget::clip()
+#    声明裁剪；命中用 rect∩clip —— 三条都对。这份测试留作回归，不是为修 bug 写的。)
+1410
