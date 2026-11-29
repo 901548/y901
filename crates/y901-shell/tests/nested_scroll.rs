@@ -275,3 +275,64 @@ fn inner_scroller_hands_off_to_the_outer_one_at_its_boundary() {
         last_inner = inner_after;
     }
 }
+/// **滚动容器必须能用键盘滚**（此前完全不行）。
+///
+/// 缺口：`ScrollView` 只处理鼠标与滚轮。纯静态内容的页面（只有 `TextLabel`/`Image`）
+/// 没有任何可聚焦子控件 —— 键盘用户把焦点无处可放，**根本滚不动**这块界面。
+///
+/// 现在：`PageDown/PageUp` 一屏、`Home/End` 到顶/到底、`↑/↓` 一行；
+/// 且内容溢出时容器本身进入 Tab 序（`focusable()`，浏览器同款规则），
+/// 内容装得下时不占 Tab 停靠点。
+#[test]
+fn scroll_view_responds_to_the_keyboard() {
+    use y901_ui::{Key, UiEvent};
+
+    let content = Flex::column("content")
+        .push(Box::new(
+            TextLabel::new("a", "一").flex_item(FlexItem::height(400.0)),
+        ))
+        .push(Box::new(
+            TextLabel::new("b", "二").flex_item(FlexItem::height(400.0)),
+        ));
+    let sv = ScrollView::new("sv", Box::new(content)).label("正文");
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(sv))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    tree.invalidate_all();
+    tree.render(&mut NullCtx);
+
+    let offset = |tree: &mut UiTree| {
+        tree.node_as_mut::<ScrollView>("sv")
+            .map(|s| s.offset())
+            .unwrap_or(-1.0)
+    };
+    let press = |tree: &mut UiTree, key: Key| {
+        let _ = tree.dispatch(&UiEvent::Key {
+            key,
+            modifiers: Modifiers::default(),
+        });
+        tree.layout(Size::new(400.0, 300.0), &Mono);
+    };
+
+    // 焦点给容器（纯静态内容时它是唯一的落点）
+    tree.set_focus(Some("sv".to_string()));
+    let _ = tree.dispatch(&UiEvent::Focus(true));
+
+    assert_eq!(offset(&mut tree), 0.0, "前置：初始在顶部");
+    press(&mut tree, Key::PageDown);
+    let after_page = offset(&mut tree);
+    assert!(after_page > 0.0, "PageDown 必须真的滚动，实得 {after_page}");
+
+    press(&mut tree, Key::End);
+    let at_end = offset(&mut tree);
+    assert!(at_end > after_page, "End 应到最底，实得 {at_end}");
+
+    press(&mut tree, Key::Home);
+    assert_eq!(offset(&mut tree), 0.0, "Home 应回到顶部");
+
+    press(&mut tree, Key::Down);
+    let after_down = offset(&mut tree);
+    assert!(
+        after_down > 0.0 && after_down < 100.0,
+        "↓ 应只滚一行，实得 {after_down}"
+    );
+}

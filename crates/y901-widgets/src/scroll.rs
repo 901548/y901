@@ -17,6 +17,8 @@ pub const BAR_WIDTH: f32 = 10.0;
 /// 竖向滚动容器：**主轴无界测量**子节点，超出部分靠视口裁剪。
 pub struct ScrollView {
     id: String,
+    /// 无障碍名称（读屏器念它）。空 = 不提供名称。
+    label: String,
     /// 预算好的 FNV-1a key（避免每次布局重算字符串哈希）。
     key: u64,
     kids: Vec<Box<dyn Widget>>,
@@ -48,6 +50,7 @@ impl ScrollView {
         let key = y901_ui::layout::id_key(&id);
         Self {
             bar: Scrollbar::new(format!("{id}.bar"), id.clone()),
+            label: String::new(),
             id,
             key,
             kids: vec![child],
@@ -93,6 +96,12 @@ impl ScrollView {
         self.stick_armed = true;
         let end = self.max_offset();
         self.set_offset(end)
+    }
+
+    /// 无障碍名称（读屏器念的名字；空 = 不提供）。
+    pub fn label(mut self, text: impl Into<String>) -> Self {
+        self.label = text.into();
+        self
     }
 
     /// 设置 flex 伸缩参数（滚动容器常用 `FlexItem::fill()`）。
@@ -145,6 +154,15 @@ impl Widget for ScrollView {
 
     fn role(&self) -> Role {
         Role("scroll_view")
+    }
+
+    /// **内容溢出时才可聚焦**（浏览器同款规则）。
+    ///
+    /// 为什么需要：纯静态内容的滚动容器里没有任何可聚焦子控件 —— 不把自己放进 Tab 序，
+    /// 键盘用户连"把焦点给这个滚动区"都做不到，进而用不了刚加的键盘滚动。
+    /// 内容装得下时**不占** Tab 停靠点，免得 Tab 序列里多出一堆没用的落点。
+    fn focusable(&self) -> bool {
+        self.show_bar
     }
 
     fn flex(&self) -> FlexItem {
@@ -358,6 +376,31 @@ impl Widget for ScrollView {
                     EventResult::Handled
                 }
             }
+            // **键盘滚动**：`PageUp/PageDown`（一屏）、`Home/End`（到顶/到底）、`↑/↓`（一行）。
+            //
+            // 为什么必须有：这是一个"内容比视口高"的容器，而在此之前它**完全不响应键盘** ——
+            // 纯静态内容的页面（只有 TextLabel/Image）没有任何可聚焦子控件，
+            // 键盘用户**根本滚不动**，等于用不了这块界面。
+            //
+            // 与滚轮同一套放行规则：滚不动就 `Ignored`（滚动链），让外层容器接管。
+            UiEvent::Key { key, modifiers } if *modifiers == y901_ui::Modifiers::default() => {
+                use y901_ui::Key;
+                let page = (self.inner.h * 0.9).max(48.0);
+                let target = match key {
+                    Key::PageDown => self.offset + page,
+                    Key::PageUp => self.offset - page,
+                    Key::Home => 0.0,
+                    Key::End => self.max_offset(),
+                    Key::Down => self.offset + 48.0,
+                    Key::Up => self.offset - 48.0,
+                    _ => return EventResult::Ignored,
+                };
+                if self.set_offset(target) {
+                    EventResult::Relayout
+                } else {
+                    EventResult::Ignored
+                }
+            }
             _ => EventResult::Ignored,
         }
     }
@@ -371,7 +414,8 @@ impl Widget for ScrollView {
     fn semantics(&self) -> Semantics {
         Semantics::default()
             .exposed(true)
-            .label("scroll")
+            // 名字不再硬编码英文 "scroll"：没设名字就留空（与其它组件同一规矩）。
+            .label(self.label.clone())
             .action_spec("scroll_to", y901_ui::InputKind::Number)
             .action_spec("scroll_to_ratio", y901_ui::InputKind::Number)
             .state("offset", self.offset)
