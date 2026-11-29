@@ -136,9 +136,11 @@ impl Widget for ContextMenu {
             .exposed(true)
             .label(self.label.clone())
             .prop("items", self.items.len().to_string())
+            // 与 `Menu` 一致：右键菜单也是"选中一项"的控件。
+            // 之前只有 `Menu` 报 `select` 动作，`ContextMenu` 什么都不报 —— 外部工具无法操作它。
+            .action_spec("select", y901_ui::InputKind::Number)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

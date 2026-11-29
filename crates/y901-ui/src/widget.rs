@@ -129,6 +129,12 @@ impl Role {
     pub const MENU_BAR: Role = Role("menu_bar");
     /// 分隔条（读屏器念"分隔条" + 当前比例，可键盘调整）。
     pub const SPLITTER: Role = Role("splitter");
+    /// 标签栏（容纳多个标签，读屏器念"标签列表"）。
+    pub const TAB_LIST: Role = Role("tab_list");
+    /// 单个标签页签。
+    pub const TAB: Role = Role("tab");
+    /// 工具提示（随鼠标出现的说明文字）。
+    pub const TOOLTIP: Role = Role("tooltip");
 
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {

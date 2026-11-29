@@ -422,4 +422,11 @@
 #    缺口：SplitView 只能鼠标拖、focusable=false、语义 label 硬编码 "split" 且无值域/动作。
 #    变异验证：撤掉键盘分支 → 红。附：几何矩阵第一版把 SplitView 当叶子控件误报（中心命中子节点是正确行为），
 #    已拆出 probe_inner(container=true)。像素哈希不变。)
-1426
+# Measured at 2026-11-29 (矩阵扫尾第二波：Tabs/Menu/ContextMenu/Tooltip/RichText/Dialog/Skeleton):
+#   default cargo test --workspace --no-fail-fast   passed 1428, failed 0, ignored 71 / 220 个测试目标
+#   (新增 y901-shell/tests/a11y_second_wave.rs 2 条，一次抓到 5 个语义缺陷：
+#    Tabs 无 role（默认 panel）且一个页签都不导出、Tabs 容器名借用首个标签标题、
+#    Tooltip 默认 panel、RichText 默认 panel 且正文塞进 label（value 空）、
+#    Menu label 硬编码 "menu"、Skeleton 注释说"不该念"却 exposed=true。
+#    均已修；新增 Role::TAB_LIST / TAB / TOOLTIP（主题别名保持配色不变），像素哈希不变。)
+1428

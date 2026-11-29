@@ -80,6 +80,8 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "tree" => Role::Tree,
         "tree_item" => Role::TreeItem,
         "tab" => Role::Tab,
+        "tab_list" => Role::TabList,
+        "tooltip" => Role::Tooltip,
         "tab_panel" => Role::TabPanel,
         "checkbox" => Role::CheckBox,
         "switch" => Role::Switch,

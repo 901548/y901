@@ -79,7 +79,8 @@ const MATRIX: &[(&str, bool, bool, bool, usize)] = &[
     ("Spinner", false, false, false, 0),
     ("Popover", false, false, false, 0),
     ("VerticalList", false, false, false, 0),
-    ("ContextMenu", false, false, false, 0),
+    // 右键菜单暴露 `select` 动作（与 `Menu` 一致），但自身不可聚焦 —— 键盘走菜单栏那条路径。
+    ("ContextMenu", false, false, true, 0),
     ("Alert", false, false, true, 0),
     ("EmptyState", false, false, true, 0),
     ("ErrorState", false, false, true, 0),

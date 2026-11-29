@@ -2,6 +2,7 @@
 # format: <binary> <count> <sha256 of sorted test names>
 # Regenerate: pwsh -File scripts/check-test-inventory.ps1 -Update
 
+a11y_second_wave 2 c8aebaf279e1fabec6f971361d9b0bba546a0dd72ed4f5c3e006fcc34616f646
 a11y_semantics 19 c12c4fb4477dbfa333eb85d75d44eee8ca9f83f60599b228405f90bb2105acc5
 animation_tick 3 f9a65d622b9153f5218c12057d9b5c1cc28a4817ed68af15cec3b8459106ca98
 animation_tree 5 c24a03b2b2391cbca7b977453d7d116cba4c294d542988f49df221d6ea678817

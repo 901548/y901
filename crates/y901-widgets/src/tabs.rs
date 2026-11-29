@@ -21,8 +21,8 @@ use web_time::Instant;
 
 use y901_ui::{
     animation::{Animate, Easing},
-    Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect, RenderCtx, Semantics,
-    Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect, RenderCtx, Role,
+    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 标签栏高度（逻辑像素 × DPI 缩放）。
@@ -260,6 +260,11 @@ impl Widget for Tabs {
 
     /// 可获得键盘焦点：树的焦点序列只收录 `focusable() == true` 的节点，
     /// 不声明就永远拿不到焦点（实测：不声明时 ArrowLeft/Right 完全不生效）。
+    /// 语义角色：标签栏（旧实现没有覆盖 `role()`，默认落到 `panel` —— 读屏器念"面板"）。
+    fn role(&self) -> Role {
+        Role::TAB_LIST
+    }
+
     fn focusable(&self) -> bool {
         true
     }
@@ -404,12 +409,43 @@ impl Widget for Tabs {
     fn semantics(&self) -> Semantics {
         Semantics::default()
             .exposed(true)
-            .label(self.items[self.selected.get().min(self.items.len() - 1)].clone())
+            // **名字不再借用第一个标签的标题**：旧实现把 `items[selected]` 当容器名，
+            // 于是读屏器把"标签栏"念成某一个标签的名字（如"一"），
+            // 用户听到的是一个标签而不是一组标签。
+            .label(String::new())
             .value(self.selected().to_string())
             .action("select")
             .prop("count", self.items.len().to_string())
             .prop("selected", self.selected.get().to_string())
-            // 无障碍：单片标签页的"选中"状态（1 = 选中）
-            .selected(true)
+            // 活动后代 = 当前选中的标签（键盘移动时读屏器跟着念）
+            .active_descendant(format!("{}#tab{}", self.id, self.selected.get()))
+    }
+
+    /// 每个标签导出成一个 `tab` 节点（读屏器要能逐个数出来、并知道哪个选中）。
+    ///
+    /// 缺口：此前 `Tabs` **一个标签都不导出**，语义里只有一个容器 ——
+    /// 读屏器无法列出"有几个页签、当前在第几个"，而这正是标签栏的全部意义。
+    fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        let scale = 1.0;
+        (0..self.items.len())
+            .map(|i| {
+                let r = self.tab_rect(i, scale);
+                let sel = i == self.selected.get();
+                y901_ui::NodeInfo {
+                    id: format!("{}#tab{i}", self.id),
+                    rect: r,
+                    role: y901_ui::Role::TAB,
+                    focused: false,
+                    // 标签本身不是 input：`Role::TAB` 已经由角色常量的主题别名管理配色。
+                    children: Vec::new(),
+                    active_descendant: None,
+                    semantics: y901_ui::Semantics::default()
+                        .exposed(true)
+                        .label(self.items[i].clone())
+                        .selected(sel)
+                        .prop("index", i.to_string()),
+                }
+            })
+            .collect()
     }
 }

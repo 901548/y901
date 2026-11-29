@@ -248,9 +248,10 @@ impl Widget for Skeleton {
 
     fn semantics(&self) -> Semantics {
         Semantics::default()
-            .exposed(true)
-            // 骨架屏是**装饰**：读屏器不该念它，也不念 id。
-            .label(String::new())
+            // 骨架屏是**装饰**：读屏器不该念它。
+            // 注释早就写着"不该念"，但 `exposed` 一直是 `true` —— 于是读屏器里
+            // 真的会出现一个没有名字的 panel（用户听到"面板"却什么也没有）。
+            .exposed(false)
             .prop("shapes", self.shapes.len().to_string())
     }
 }

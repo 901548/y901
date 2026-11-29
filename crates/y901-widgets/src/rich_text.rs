@@ -8,8 +8,8 @@
 //!   限制在最后一块。
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Pos, Rect, RenderCtx, Semantics, Size, TextMetrics,
-    TextStyle, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventResult, Pos, Rect, RenderCtx, Role, Semantics, Size,
+    TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 行内样式（缺省 = 继承主题正文色、常规字重）。
@@ -521,6 +521,11 @@ impl Widget for StyledText {
         ctx.pop_clip();
     }
 
+    /// 语义角色：文本（旧实现默认 `panel` —— 读屏器把一段富文本念成"面板"）。
+    fn role(&self) -> Role {
+        Role::TEXT
+    }
+
     fn semantics(&self) -> Semantics {
         let plain: String = self
             .blocks
@@ -533,7 +538,10 @@ impl Widget for StyledText {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Semantics::default().exposed(true).label(plain)
+        // **名字与内容分开**（与 TextInput 同一规矩）：`value` 才是"里面写了什么"。
+        // 旧实现把正文塞进 `label`，于是读屏器把整段文章念成控件名字，
+        // 且 `value` 是空的 —— 外部工具读内容时什么都拿不到。
+        Semantics::default().exposed(true).value(plain)
     }
 }
 

@@ -52,7 +52,8 @@ impl Widget for Tooltip {
     }
 
     fn role(&self) -> Role {
-        Role::PANEL
+        // 语义角色：工具提示（旧实现落到 `panel`，读屏器念"面板"）。主题别名回 panel 槽。
+        Role::TOOLTIP
     }
 
     fn measure(

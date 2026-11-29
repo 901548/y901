@@ -205,7 +205,11 @@ impl Theme {
     pub const fn slot(role: Role) -> usize {
         let name = role.0;
         // 语义别名先查（"读屏器念对"与"配色不变"两件事都要成立）。
-        if str_eq(name, "switch") || str_eq(name, "slider") || str_eq(name, "checkbox") {
+        if str_eq(name, "switch")
+            || str_eq(name, "slider")
+            || str_eq(name, "checkbox")
+            || str_eq(name, "tab")
+        {
             return 1; // button 槽
         }
         if str_eq(name, "alert") {
@@ -225,7 +229,12 @@ impl Theme {
         if str_eq(name, "combobox") {
             return 2; // text_input 槽（下拉框一直按输入框配色）
         }
-        if str_eq(name, "progress") || str_eq(name, "menu") || str_eq(name, "splitter") {
+        if str_eq(name, "progress")
+            || str_eq(name, "menu")
+            || str_eq(name, "splitter")
+            || str_eq(name, "tab_list")
+            || str_eq(name, "tooltip")
+        {
             return 0; // panel 槽
         }
         if str_eq(name, "radio_group") {

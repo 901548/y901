@@ -88,6 +88,8 @@ type SelectCallback = Box<dyn Fn(usize, &str)>;
 
 /// 下拉/右键菜单。作为浮层内容时需先调 `open()`——`render`/`event` 都以它为门。
 pub struct Menu {
+    /// 无障碍名称（读屏器念它）。空 = 不提供名称。
+    a11y_label: String,
     id: String,
     items: Vec<String>,
     /// 触发时发给应用层的命令名。
@@ -117,9 +119,19 @@ impl Menu {
     ///
     /// 输入：`id`（树内唯一）。返回：空菜单（无选项）。
     /// 副作用：无。
+    /// 无障碍名称（读屏器念的名字；空 = 不提供）。旧实现硬编码英文 `"menu"`。
+    ///
+    pub fn label(mut self, text: impl Into<String>) -> Self {
+        self.a11y_label = text.into();
+        self
+    }
+
+    /// 新建菜单。
+    ///
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
+            a11y_label: String::new(),
             items: Vec::new(),
             action: "menu.select".to_string(),
             open: false,
@@ -404,7 +416,7 @@ impl Widget for Menu {
     fn semantics(&self) -> Semantics {
         Semantics::default()
             .exposed(true)
-            .label("menu")
+            .label(self.a11y_label.clone())
             .action_spec("select", y901_ui::InputKind::Number)
             .state("open", self.open)
             .state("items", self.items.len() as u32)
