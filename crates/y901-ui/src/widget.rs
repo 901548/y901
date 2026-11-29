@@ -1429,6 +1429,16 @@ impl Semantics {
         self
     }
 
+    /// 报焦点状态（顶层字段）。
+    ///
+    /// 为什么需要构建器：`focused` 一直是 `pub` 字段，但**没有链式设置入口**，
+    /// 于是组件只能写成 `.prop("focused", ...)` —— 同一件事两个来源，
+    /// 读屏器读顶层字段时拿到 `false`，props 里却是 `"true"`。
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
     /// 报**活动后代**（ARIA `aria-activedescendant` 等价物）。
     ///
     /// 什么时候用：焦点留在容器上（例如虚拟化表格），键盘移动的是"当前项"，

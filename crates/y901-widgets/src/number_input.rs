@@ -451,7 +451,12 @@ impl Widget for NumberInput {
 
     fn semantics(&self) -> Semantics {
         let mut s = Semantics::default()
-            .exposed(!self.disabled)
+            // **禁用 ≠ 不可见**：读屏器要能念到"这个数值框不可用"。
+            // 旧实现用 `exposed(!self.disabled)`，于是禁用后整个节点**从无障碍树里消失** ——
+            // 屏幕阅读器用户看到的是一个"什么都没有"的界面，而真实原因是控件被禁用了。
+            // 正确做法是 `exposed(true)` + `disabled(true)`（与 `Button` 一致）。
+            .exposed(true)
+            .disabled(self.disabled)
             // 不再把内部 id 拼进名字（见 `Switch::label` 的说明）。
             .label(self.label.clone())
             .value(self.display_text())
@@ -645,7 +650,12 @@ mod tests {
         focus(&mut w, &mut ctx);
         key(&mut w, &mut ctx, Key::Up);
         assert_eq!(w.value(), 1.0, "禁用时按键无效");
-        assert!(!w.semantics().exposed_to_ai, "禁用时不对外部暴露");
+        // **禁用 ≠ 不可见**（2026-11-29 更正）：旧断言要求禁用时"不对外部暴露"，
+        // 那会让节点从无障碍树里整个消失 —— 读屏器用户看到的是"这里什么都没有"，
+        // 而真实原因是控件被禁用了。正确做法是仍然暴露、但标 `disabled`。
+        let sem = w.semantics();
+        assert!(sem.exposed_to_ai, "禁用后仍应暴露（读屏器要念不可用）");
+        assert!(sem.disabled, "禁用后语义必须标 disabled");
     }
 
     #[test]

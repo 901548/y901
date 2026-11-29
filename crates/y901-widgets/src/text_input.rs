@@ -1071,6 +1071,10 @@ impl Widget for TextInput {
         };
         let sem = Semantics::default()
             .exposed(true)
+            // **焦点是顶层语义字段**：外部工具/读屏器直接读 `sem.focused`，
+            // 而不是去 `props` 里翻字符串。此前只写了 `prop("focused")`，
+            // 于是"语义说没焦点、props 说有焦点"—— 同一件事两个来源。
+            .focused(self.focused)
             .label(label)
             .value(masked.clone())
             .action_spec("set_text", y901_ui::InputKind::Text)
