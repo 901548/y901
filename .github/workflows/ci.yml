@@ -39,6 +39,9 @@ jobs:
         with:
           toolchain: "1.92.0"
           components: rustfmt, clippy
+          # 门禁里的 wasm32 检查需要这个 target。CI runner 默认**没有**它，
+          # 少了这行 gate 会在 wasm 那一步红（2026-11-29 实测踩过）。
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2

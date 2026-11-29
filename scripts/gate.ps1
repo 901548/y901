@@ -239,13 +239,21 @@ Write-Host "[gate] ok: hash matches committed baseline"
 # 所以检查这两条**用户真正会走的路径**；不查 `--workspace`：
 # `y901-backend-win32` / `y901-backend-x11` 是平台独占成员，要求它们为 wasm 编译没有意义。
 Step "wasm32 target check (umbrella + shell must build for the browser)"
-$wasmOut = & cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
-$wasmCode = $LASTEXITCODE
-if ($wasmCode -ne 0) {
-    Write-Host $wasmOut
-    Fail "wasm32 check failed (exit $wasmCode): the Web tier no longer builds"
+# 目标没装时**明确跳过并写标记文件**（仓库的 SKIP 约定）：本地开发机不该被"没装 target"卡死，
+# 但 CI 必须真的跑到它 —— `.github/workflows/ci.yml` 的 Windows gate job 已装 wasm32 target。
+$wasmTargetInstalled = ((& rustup target list --installed 2>$null | Out-String) -match 'wasm32-unknown-unknown')
+if (-not $wasmTargetInstalled) {
+    "SKIP: wasm32 target not installed (rustup target add wasm32-unknown-unknown)" |
+        Tee-Object -FilePath (Join-Path $env:TEMP 'y901-gate-skips.txt') -Append | Out-Host
+} else {
+    $wasmOut = & cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
+    $wasmCode = $LASTEXITCODE
+    if ($wasmCode -ne 0) {
+        Write-Host $wasmOut
+        Fail "wasm32 check failed (exit $wasmCode): the Web tier no longer builds"
+    }
+    Write-Host "[gate] ok: wasm32 (y901 + y901-shell)"
 }
-Write-Host "[gate] ok: wasm32 (y901 + y901-shell)"
 # ---------------------------------------------------------------- 5. docs
 Step "missing_docs (must be 0)"
 $env:RUSTFLAGS = '-W missing_docs'

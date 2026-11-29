@@ -43,6 +43,11 @@ cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown
 
 证据：`docs/evidence/cross-platform/wasm-tier3-2026-11-29.log`。
 
+**CI 侧第一个坑（实测踩到）**：门禁在 CI runner 上跑时**没有 wasm32 target**，提交 `abd77d4` 的 CI
+直接红（`the wasm32-unknown-unknown target may not be installed`）。修法：`ci.yml` 的 Windows
+gate job 装 target + `gate.ps1` 在目标缺失时**明确 SKIP 并写标记文件**（本地没装 target 不该被卡死，
+CI 会真的跑到它）。
+
 workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（新增一步）。
 
 ## 2026-11-29（续三十六）：把"人工验收"写成可交接的步骤 + 核对对外声称的数字

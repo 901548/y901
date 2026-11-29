@@ -17,3 +17,12 @@
 # 4) 变异验证：往 y901-backend-web 里塞一段 `#[cfg(target_arch = "wasm32")]` 的坏代码
 #    （先 cargo fmt 让格式检查通过），gate 必须在 **wasm32 那一步**红：
 #      [gate] FAIL: wasm32 check failed (exit 101): the Web tier no longer builds   ← 实测命中
+# 5) CI 侧第一个坑（实测）：门禁脚本跑在 CI runner 上时**没有 wasm32 target** ——
+#    提交 abd77d4 的 CI 直接红：
+#      = note: the `wasm32-unknown-unknown` target may not be installed
+#      [gate] FAIL: wasm32 check failed (exit 101): the Web tier no longer builds
+#    修法两步：
+#      a) .github/workflows/ci.yml 的 Windows gate job 的 rust-toolchain 加
+#         `targets: wasm32-unknown-unknown`；
+#      b) gate.ps1 里目标没装时**明确 SKIP 并写标记文件**（仓库的 SKIP 约定），
+#         本地开发机不该因为没装 target 被卡死，但 CI 会真的跑到它。
