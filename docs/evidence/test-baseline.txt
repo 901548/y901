@@ -398,4 +398,10 @@
 #   (nested_scroll 增至 5 条：新增"滚动容器响应键盘"。缺口：此前 ScrollView 完全不处理 Key，
 #    纯静态内容的页面键盘用户根本滚不动 —— 且它 focusable() 为 false，焦点无处可放。
 #    变异验证：关掉 Key 分支 → 立即红（PageDown 实得 0）。像素哈希不变。)
-1413
+# Measured at 2026-11-29 (输入通道矩阵：Button 键盘激活 / NumberInput、ListView 可聚焦 / ListView 键盘):
+#   default cargo test --workspace --no-fail-fast   passed 1416, failed 0, ignored 71 / 216 个测试目标
+#   (新增 y901-shell/tests/input_matrix.rs 3 条：24 个控件 × focusable/键盘/a11y动作/虚拟子节点 期望表；
+#    文本类走 UiEvent::Text；ScrollView 仅溢出时可聚焦且能键盘滚动。
+#    修到的真缺口：Button 无键盘激活、NumberInput 不可聚焦、ListView 不可聚焦且无键盘。
+#    变异验证：去掉 Button 键盘分支 → 矩阵立即红（"Button: 键盘响应=false，期望 true"）。)
+1416

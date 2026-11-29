@@ -197,6 +197,20 @@ impl Widget for Button {
                     EventResult::Ignored
                 }
             }
+            // **键盘激活**：`Enter` / `Space`。
+            //
+            // 缺口是"能力只挂在一条输入路径上"的又一例：按钮有 `focusable()`、有
+            // `role=button`、有 `action("click")`，但**键盘按不动** —— 只用键盘的用户
+            // 能 Tab 到按钮上，然后什么都做不了。事件循环只把 `Key` 发给焦点节点，
+            // 所以这里不需要再判断焦点。
+            UiEvent::Key {
+                key: y901_ui::Key::Enter | y901_ui::Key::Char(' '),
+                ..
+            } => {
+                // 与鼠标路径同一条副作用：发应用命令
+                ctx.emit_app(self.command.clone(), self.args.clone());
+                EventResult::Redraw
+            }
             UiEvent::MouseDown { pos, .. } if self.inside(*pos) => {
                 self.pressed = true;
                 ctx.request_focus(self.id.clone());

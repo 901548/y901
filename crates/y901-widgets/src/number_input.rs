@@ -266,6 +266,14 @@ impl Widget for NumberInput {
         &self.id
     }
 
+    /// **必须可聚焦**：它是一个可编辑的数值输入框。
+    ///
+    /// 之前没实现 `focusable()`（默认 `false`）—— 键盘用户 Tab 不到它，
+    /// 于是这个控件**只能靠鼠标点**才能编辑。`TextInput` 一直是对的，这里漏了。
+    fn focusable(&self) -> bool {
+        !self.disabled
+    }
+
     fn role(&self) -> Role {
         Role::TEXT_INPUT
     }

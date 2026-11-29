@@ -406,6 +406,13 @@ impl Widget for ListView {
         &self.id
     }
 
+    /// **有行时可聚焦**：列表要能用键盘选。
+    ///
+    /// 之前是默认 `false` —— 键盘用户 Tab 不到列表，也就选不了任何一行。
+    fn focusable(&self) -> bool {
+        self.len > 0
+    }
+
     fn role(&self) -> Role {
         Role::LIST
     }
@@ -513,6 +520,66 @@ impl Widget for ListView {
                 } else {
                     EventResult::Ignored
                 }
+            }
+            // **键盘选择**：`↑/↓` 移动、`Home/End` 到首/末、`PageUp/PageDown` 翻页；
+            // `Enter` 确认（与点击同一条副作用）。
+            //
+            // 之前 `ListView` **完全不处理键盘**：能点击选中，键盘却毫无反应，
+            // 且 `focusable()` 为 false —— 连焦点都拿不到。
+            UiEvent::Key { key, modifiers } if *modifiers == y901_ui::Modifiers::default() => {
+                use y901_ui::Key;
+                if self.len == 0 {
+                    return EventResult::Ignored;
+                }
+                let last = self.len - 1;
+                let page = ((self.inner.h / self.row_height).floor() as usize).max(1);
+                let target = match key {
+                    Key::Down => Some(match self.selected {
+                        Some(i) => (i + 1).min(last),
+                        None => 0,
+                    }),
+                    Key::Up => Some(match self.selected {
+                        Some(i) => i.saturating_sub(1),
+                        None => 0,
+                    }),
+                    Key::Home => Some(0),
+                    Key::End => Some(last),
+                    Key::PageDown => Some(match self.selected {
+                        Some(i) => (i + page).min(last),
+                        None => 0,
+                    }),
+                    Key::PageUp => Some(match self.selected {
+                        Some(i) => i.saturating_sub(page),
+                        None => 0,
+                    }),
+                    Key::Enter => {
+                        // 回车 = 确认当前选中项（与鼠标点击同一条副作用：`on_select` 回调）
+                        if let Some(i) = self.selected {
+                            if let Some(cb) = self.on_select.as_mut() {
+                                cb(i);
+                            }
+                            return EventResult::Redraw;
+                        }
+                        return EventResult::Ignored;
+                    }
+                    _ => None,
+                };
+                let Some(next) = target else {
+                    return EventResult::Ignored;
+                };
+                if self.selected == Some(next) {
+                    return EventResult::Handled;
+                }
+                self.selected = Some(next);
+                // 键盘操作必须看得见结果：把选中行滚进视口
+                let top = next as f32 * self.row_height;
+                let bottom = top + self.row_height;
+                if top < self.offset {
+                    self.set_offset(top);
+                } else if bottom > self.offset + self.inner.h {
+                    self.set_offset(bottom - self.inner.h);
+                }
+                EventResult::Relayout
             }
             UiEvent::Wheel { pos, delta, .. } => {
                 if !self.inner.contains(*pos) {
