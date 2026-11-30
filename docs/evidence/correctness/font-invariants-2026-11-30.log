@@ -1,0 +1,193 @@
+# 字形不变量复跑（2026-11-30，0.7.0 发布前）
+# 机器：Windows 10.0.26200，rustc 1.92.0，HEAD 564ac0f
+#
+# 为什么记这一条：correctness/ 下那几份证据（area-identity / cjk-hollow）是 2026-11-02 的
+# 数字快照。**性质本身**一直由默认套件守着（font_m1 的 area_identity_holds_for_typical_glyphs、
+# font_m3_cjk 的 cjk_frames_are_hollow_where_expected 都是普通 #[test]，每轮 1430 都在跑），
+# 但"具体数字"没有刷新过。本轮把两份 --nocapture 诊断输出重跑一遍作为数字锚点。
+#
+# 命令：
+#   cargo test -p y901-backend-win32 --test font_m1     --offline debug_print_glyphs      -- --ignored --nocapture
+#   cargo test -p y901-backend-win32 --test font_m3_cjk --offline debug_print_cjk_frames  -- --ignored --nocapture
+# 结果：两条均 EXIT 0（诊断用例，断言在对应的普通用例里）
+cargo :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+所在位置 行:5 字符: 1
++ cargo test -p y901-backend-win32 --test font_m3_cjk --offline debug_p ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.18s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running tests\font_m3_cjk.rs (target\debug\deps\font_m3_cjk-a827034b7bac9356.exe)
+
+running 1 test
+=== '口' 12x13 ink=21.8 holes=1 ===
+            
+..       .. 
+.#+++++++#+ 
+.#       +. 
+.#       +. 
+.#       +. 
+.#       +. 
+.#       +. 
+.#       ++ 
+.#       ++ 
+.#.......++ 
+.+       +. 
+            
+
+=== '日' 11x15 ink=28.7 holes=2 ===
+           
++.......+  
+#.......#. 
+#.      #  
+#.      #  
+#.      #  
+#+++++++#  
+#.      #  
+#.      #  
+#.      #  
+#.      #  
+#.      #  
+#+++++++#  
++       +  
+           
+
+=== '田' 13x14 ink=33.2 holes=4 ===
+             
+             
+++++++++++#  
++.   #   .+  
++.   #   .+  
++.   #   .+  
++.   #   .+  
+++...#...++  
++.   #   .+  
++.   #   .+  
++.   #   .+  
++.   #   .+  
+++.......++  
+..       ..  
+
+=== '回' 13x15 ink=38.5 holes=2 ===
+             
+.         +  
+#+++++++++#. 
+#         #  
+#  .   .  #  
+# .#+++#. #  
+# .#   #  #  
+#  #   #. #  
+# .#...#. #  
+# .#...#. #  
+#  .   .  #  
+#         #  
+#+++++++++#  
+#         +  
+.            
+
+=== '国' 13x16 ink=46.6 holes=5 ===
+             
+             
+#+++++++++#. 
+#       . #  
+#.+++++++.#  
+#    #    #  
+#    #  . #  
+# +++#+++ #  
+#    #..  #  
+#    # #+ #  
+#    # .+ #  
+#.+++#++#+#  
+# .       #  
+#+++++++++#  
+#         #  
+.            
+
+test debug_print_cjk_frames ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.01s
+
+
+
+# ===== font_m1 debug_print_glyphs =====
+cargo :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+所在位置 行:3 字符: 1
++ cargo test -p y901-backend-win32 --test font_m1 --offline debug_print ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.18s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running tests\font_m1.rs (target\debug\deps\font_m1-62292db16704b5f9.exe)
+
+running 1 test
+=== 'A' 11x12 bearing=(0,0) advance=9.68 ink=30.55 ===
+           
+    +.     
+   .##     
+   ++#.    
+   #.++    
+  +# .#.   
+  #+  #+   
+ .#.  +#   
+ +######.  
+ #+....#+  
+.#.    +#  
++#     .#. 
+
+=== 'o' 10x10 bearing=(0,-1) advance=8.79 ink=22.97 ===
+          
+  .+++.   
+ .#+++#.  
+ #+   +#  
+.#.   .#  
+.#    .#. 
+.#.   +#  
+ +#. .#+  
+ .+###+   
+   ..     
+
+=== 'e' 9x10 bearing=(0,-1) advance=7.84 ink=23.41 ===
+         
+  .+++   
+ .#++#+  
+ #+  .#. 
+.#++++#. 
+.#+++++. 
+.#.      
+ #+. .+  
+ .####+  
+   ..    
+
+=== 'B' 8x12 bearing=(1,0) advance=8.60 ink=35.64 ===
+        
+.+++.   
++#++##  
+++  .#. 
+++  .#. 
+++ .+#  
++####.  
+++..+#+ 
+++   +# 
+++   +# 
+++..+#+ 
++####+  
+
+=== '8' 9x13 bearing=(0,-1) advance=8.09 ink=32.15 ===
+         
+  .++.   
+ +#++#+  
+ #+  +#  
+ #+  .#  
+ .#..#+  
+ .####.  
+ #+  +#. 
+.#.   #+ 
+.#.   #+ 
+.#+  +#. 
+ .####.  
+   ..    
+
+test debug_print_glyphs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+

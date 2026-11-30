@@ -37,6 +37,7 @@
 | `performance/id-length-before-f1bda2a.log` | 同上**优化前**两轮：1 543/1 861/2 299 与 1 634/1 791/2 286 µs → 随长度上升约 40% | 11-02 21:04 | f1bda2a | 是（需 worktree） |
 | `performance/font-cold-start-3cfcd49.log` | 500 CJK 光栅化 **debug**：总计 51 510 µs、**103.0 µs/字**、读字体 6 436 µs | 11-02 20:48 | 3cfcd49 | 是（debug 口径） |
 | `performance/font-cold-start-3cfcd49-release.log` | 500 CJK **release（论文口径）**：总计 8 040 µs、**16.1 µs/字**、读字体 6 243 µs | 11-02 20:49 | 3cfcd49 | 是 |
+| `correctness/font-invariants-2026-11-30.log` | **字形不变量数字锚点（0.7.0 发布前复跑）**：口/日/田/回/国 的 ASCII 预览与 holes 计数、ASCII advance 告警、与 DirectWrite 的 ink 对比（`ink_ratio` ≤3.4%）。性质本身由默认套件守（`font_m1`/`font_m3_cjk` 的普通用例） | 11-30 08:52 | 564ac0f | 是（两条 `--ignored --nocapture`） |
 | `correctness/area-identity-3cfcd49.log` | 面积恒等式 **debug**：A 0.395%、o 0.034%、e 0.440%、B 0.188%、8 0.017%，全部 <0.5% | 11-02 20:47 | 3cfcd49 | 是 |
 | `correctness/area-identity-3cfcd49-release.log` | 同上 **release**：数值与 debug 逐位相同（纯定点运算） | 11-02 21:05 | 3cfcd49 | 是 |
 | `correctness/cjk-hollow-3cfcd49.log` | 镂空断言通过：口/日/田/回/国 内孔数与几何推导一致（无数字输出） | 11-02 20:45 | 3cfcd49 | 是 |
