@@ -440,4 +440,7 @@
 #   default cargo test --workspace --no-fail-fast   passed 1450, failed 0, ignored 71 / 221 targets
 #   (新增 17 条：y901-backend-web present.rs damage_rects 6 / plan_upload 5 / physical_size 3 /
 #    copy_rect_into 1，keys.rs pointer_pos 3。全部是宿主机可跑的纯函数用例，不需要浏览器。)
-1450
+# Measured at 2026-11-30 (Web 剪贴板接通：paste 事件 -> 同步缓存；execCommand 同步写):
+#   default cargo test --workspace --no-fail-fast   passed 1455, failed 0, ignored 71 / 221 targets
+#   (新增 5 条宿主机单测：web_clipboard 往返 / 空串与从没读过 / paste 覆盖 / 来源标记 / reset)
+1455

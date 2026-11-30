@@ -33,7 +33,7 @@
 ### 3.1 事件
 
 **canvas 上**绑定：`pointerdown` / `pointermove` / `pointerup` / `pointercancel` / `contextmenu` / `wheel`。
-**window 上**绑定：`keydown` / `composition*` / `input` / `blur` / `focus`；canvas 上另挂 `resize`。
+**window 上**绑定：`keydown` / `composition*` / `input` / `paste` / `blur` / `focus`；canvas 上另挂 `resize`。
 
 **指针用 Pointer Events 而不是 Mouse Events**（2026-11-30 改）：`pointerdown` 时调
 `canvas.setPointerCapture(pointerId)`，之后**拖出画布也能继续收到 move/up** ——
@@ -150,12 +150,33 @@ canvas 上设了 `tabindex="0"` 与 `outline: none`。`window` 的 `focus`/`blur
 就绪前先出一帧**零字形占位**（`WasmFontEngine`），不阻塞首帧。解析失败会打印
 `[y901] 字体解析失败（N 字节）：<reason>`，而不是静默失败。
 
+### 3.6 剪贴板（2026-11-30 接通）
+
+**难点**：桌面剪贴板是同步 API，浏览器的是 Promise + 权限 + 用户手势；而框架的
+`Clipboard` trait（`y901-shell/src/clipboard.rs`）是同步的。
+
+| 方向 | 机制 | 时序 |
+|---|---|---|
+| 读（Ctrl+V） | `window` 上 `paste` → `event.clipboardData.getData("text/plain")` → thread-local 缓存 | 事件在 `keydown` **默认动作**里触发，早于框架把 `KeyDown` 派发给控件（要排队到下一帧）⇒ 控件读缓存时内容已就位 |
+| 写（Ctrl+C） | 控件 `set_text` → 临时 `input` + `select()` + `document.execCommand("copy")`；失败回退 `navigator.clipboard.writeText` | **必须同步**：`copy` 事件早于控件执行，此刻控件还没有选区文本可交 |
+
+实现：`y901-backend-web::web_clipboard`（缓存 + 同步写 + 5 条宿主机单测），
+`y901-shell::clipboard` 的 wasm 分支（`WasmClipboard`）把它接成 `Clipboard` trait。
+
+**可观测限制（如实记）**：
+1. 用户没按过 Ctrl+V 之前，`get_text()` 返回 `Err`（浏览器不允许无手势读剪贴板）；
+2. `execCommand` 已标记废弃（Chrome/Firefox/Safari 目前仍支持），失败时静默；
+3. 非安全上下文（`file://` 或非 localhost 的 http）没有 `navigator.clipboard`，只剩 `execCommand`。
+
+**验收**：`www/smoke.html` 合成 `paste` 事件后调 `y901_clipboard_probe()` 回读缓存，
+`scripts/web-smoke.ps1` 断言其等于 `PASTED-8731` —— 无头 Chrome 里端到端跑通了整条链路。
+
 ## 4. 已知限制与债务
 
 | 能力 | 状态 |
 |---|---|
 | `FileDrop` | **不支持**（不接 DOM `drop`） |
-| 剪贴板 | 仅框架内的 `TextInput` 剪贴板抽象，未接 `navigator.clipboard` |
+| 剪贴板 | ✅ 2026-11-30 接通：读走 `paste` 事件 → 缓存（同步可读）；写走 `execCommand("copy")` 同步路径，失败回退 `navigator.clipboard.writeText`。**限制**：没人按 Ctrl+V 之前读不到系统里已有的内容。详见 §3.6 |
 | 多窗口 | 不支持（一个页面一个 canvas / 一个 runtime） |
 | `Focus` 事件 | `EventCtx` 的焦点路径生效；`window` 的 `focus`/`blur` 已接线（`should_refocus` 两条件闸门） |
 | `keyup` | **无** `RawEvent::KeyUp`，无法表达"按住/释放" |
@@ -229,6 +250,8 @@ input。
    构建 wasm → 起本地静态服务 → Chrome `--headless=new` 截图 → `scripts/png-stats.py`
    统计非背景像素（< 1% 判 BLANK）。另有一条 **HiDPI 断言**：`www/smoke.html` 用固定
    CSS 400×300，`--force-device-scale-factor=2` 下背存储必须是 800×600。
+   同一次运行还断言 **HiDPI 背存储**（CSS 400×300 + dpr=2 → 800×600）与**剪贴板链路**
+   （合成 `paste` → 探针回读 `PASTED-8731`）。
    这补上了此前"只有编译、没有浏览器"的空白；**真伪已做反证**（把页面换成没有 canvas 的
    空白页 → `VERDICT: BLANK` + EXIT 1）。
    仍然覆盖不到：点击/输入/IME 等交互序列（那需要 CDP 或 `wasm-bindgen-test`，

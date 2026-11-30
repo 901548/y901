@@ -19,21 +19,40 @@
 <body>
   <canvas id="y901-canvas" width="400" height="300"></canvas>
   <script type="module">
-    import init, { y901_start } from './pkg/y901_shell.js';
+    import init, { y901_start, y901_clipboard_probe } from './pkg/y901_shell.js';
 
-    // 把实测到的背存储尺寸与 dpr 写进 `document.title`：
+    // 把实测到的背存储尺寸、dpr 与剪贴板缓存写进 `document.title`：
     // 无头浏览器用 `--dump-dom` 就能读到，不需要 CDP / puppeteer。
-    function report(tag) {
+    function report(tag, clip) {
       const c = document.getElementById('y901-canvas');
-      document.title = `SMOKE ${tag} W=${c.width} H=${c.height} DPR=${window.devicePixelRatio}`;
+      document.title =
+        `SMOKE ${tag} W=${c.width} H=${c.height} DPR=${window.devicePixelRatio} CLIP=${clip ?? 'none'}`;
     }
 
     try {
       await init({ module_or_path: './pkg/y901_shell_bg.wasm' });
       y901_start();
+
+      // ---- 剪贴板链路验收：合成一个 paste 事件，再回读 Rust 侧缓存 ----
+      //
+      // 为什么能这么测：`paste` 是同步事件，`event.clipboardData.getData()` 当场可读；
+      // Rust 侧把它写进 thread-local 缓存，探针再把缓存读回来。
+      // 真正的 Ctrl+V 走的是同一条路径（区别只在事件是浏览器发的还是我们合成的）。
+      let clip = 'none';
+      try {
+        const canvas = document.getElementById('y901-canvas');
+        canvas.focus(); // `focus_is_ours()` 要求焦点在 canvas 或隐藏 input 上
+        const dt = new DataTransfer();
+        dt.setData('text/plain', 'PASTED-8731');
+        window.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true }));
+        clip = y901_clipboard_probe() ?? 'none';
+      } catch (e) {
+        clip = 'error:' + (e && (e.message || e));
+      }
+
       // `apply_pending()` 在**第一帧**里才同步尺寸，所以等两帧再报。
-      requestAnimationFrame(() => requestAnimationFrame(() => report('OK')));
-      setTimeout(() => report('LATE'), 3000);
+      requestAnimationFrame(() => requestAnimationFrame(() => report('OK', clip)));
+      setTimeout(() => report('LATE', clip), 3000);
     } catch (e) {
       document.title = `SMOKE FAIL ${e && (e.message || e)}`;
     }

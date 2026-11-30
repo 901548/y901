@@ -18,6 +18,8 @@
 #    document.title 实测：SMOKE OK/LATE W=800 H=600 DPR=2
 #    断言：canvas.width == 400 × dpr == 800，height == 600  -> PASS
 #    这一条直接检验本轮新加的 DPI 代码路径（此前 dpi_scale 恒 1.0）。
+#    同一页面还断言剪贴板链路：合成 paste 事件后 y901_clipboard_probe() 回读
+#    -> 实测 PASTED-8731（见 web-clipboard-2026-11-30.log）。
 
 # 3) 反证（真伪验证，防止"脚本永远绿"）
 #    把 www/index.html 换成一个没有 canvas 的空白页后重跑：
@@ -31,3 +33,5 @@
 #      或 wasm-bindgen-test；后者已于 2026-11-29 证伪（minicov -> cc 破坏"零 C 依赖"守卫），
 #      故本轮只在**渲染与尺寸**两层做端到端，交互仍靠人工手验。
 #    - 触摸拖拽：需要真实触摸设备或 CDP 合成触摸事件，本轮未做。
+#    - 真实键盘事件（Ctrl+C/V 的实际按键序列）：只验证了事件处理链路，
+#      按键序列仍需人工手验（合成 keydown 不会触发浏览器默认的 copy/paste）。

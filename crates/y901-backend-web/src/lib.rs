@@ -26,6 +26,7 @@ pub mod frame;
 pub mod input;
 pub mod keys;
 pub mod present;
+pub mod web_clipboard;
 
 pub use bindings::HtmlCanvasElement;
 pub use font_engine::WasmFontEngine;
@@ -35,6 +36,7 @@ pub use keys::{
     button_from_dom, char_from_dom, key_from_dom, mods_from_event, wheel_delta_from_dom,
 };
 pub use present::Present;
+pub use web_clipboard::{get_text as clipboard_get_text, set_text as clipboard_set_text};
 
 /// 光标 CSS 是否需要重写：值相同、且优先级已经是 `important` 时跳过。
 ///
@@ -77,6 +79,8 @@ impl WasmState {
         self.tree = None;
         self.host = None;
         self.events.borrow_mut().clear();
+        // 5) 清掉剪贴板缓存：热重启不能把上一实例复制的内容带进新实例。
+        crate::web_clipboard::reset();
     }
 
     /// **处理回调里只能标记、不能直接做的两件事**：窗口尺寸变化、鼠标光标形状。
@@ -621,6 +625,61 @@ fn active_is(id: &str) -> bool {
     active_element_id().as_deref() == Some(id)
 }
 
+/// **焦点是不是在我们自己的元素上**（canvas 或隐藏 input）。
+///
+/// 剪贴板事件要按这个判定"归不归我们"：页面里可能有别家的 `<input>`，
+/// 在那里按 Ctrl+C 不该走框架的剪贴板路径。
+fn focus_is_ours() -> bool {
+    if active_is(IME_ID) {
+        return true;
+    }
+    let Some(window) = bindings::global_window() else {
+        return false;
+    };
+    let Some(doc) = window.document() else {
+        return false;
+    };
+    let Some(el) = doc.active_element() else {
+        return false;
+    };
+    el.tag_name().eq_ignore_ascii_case("CANVAS")
+}
+
+/// **同步**把文本写进系统剪贴板：临时 `input` + `select()` + `execCommand("copy")`。
+///
+/// 返回 `true` = 浏览器执行了复制。为何不用 `navigator.clipboard.writeText`：
+/// 它返回 Promise，而调用点在 `set_text`（同步 trait）里；而且非安全上下文下
+/// `navigator.clipboard` 根本不存在。`execCommand` 虽被标记废弃，但**同步**、
+/// 不需要权限，Chrome / Firefox / Safari 目前都还支持 —— 失败时返回 `false`，
+/// 由调用方回退到异步 API。
+#[cfg(target_arch = "wasm32")]
+fn clipboard_to_system(text: &str) -> bool {
+    let Some(window) = bindings::global_window() else {
+        return false;
+    };
+    let Some(doc) = window.document() else {
+        return false;
+    };
+    let Some(body) = doc.body() else {
+        return false;
+    };
+    // 建一个**屏幕外**的 input：`display:none` 无法 select，必须留在布局里。
+    let element = doc.create_element("input");
+    element.set_attribute(
+        "style",
+        "position:fixed;opacity:0;left:0;top:0;width:1px;height:1px;border:0;padding:0;z-index:-1;",
+    );
+    element.set_attribute("value", text);
+    let input: &bindings::HtmlInputElement = element.unchecked_ref();
+    input.set_value(text);
+    let _ = body.append_child(&element);
+    input.focus();
+    input.select();
+    let ok = doc.exec_command("copy");
+    element.remove();
+    ok
+}
+
 /// `window` 的 `EventTarget` 视图（回调里首选它挂监听）。
 fn global_window_target() -> bindings::EventTarget {
     let win_js: JsValue = bindings::global_window()
@@ -980,6 +1039,41 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         listeners.push(Listener {
             target,
             kind: "wheel".to_string(),
+            handler,
+        });
+    }
+
+    // ---- 剪贴板：paste（窗口级，只在焦点属于我们时接管）----
+    //
+    // 为什么只监听 `paste`、不监听 `copy`：
+    // 浏览器的 `copy` 事件在 `keydown` 的**默认动作**里触发，**早于**框架把
+    // `RawEvent::KeyDown` 派发给控件（事件要排队到下一帧）——也就是说 `copy`
+    // 到达时控件还没来得及把选区写进剪贴板，此刻缓存里只有**上一次**的内容。
+    // 因此"写系统剪贴板"走同步路径：控件在帧内 `set_text` 时用临时 input +
+    // `execCommand("copy")` 立刻写（见 `clipboard_to_system`）。
+    //
+    // `paste` 正好相反：它写入缓存**早于**控件读缓存（同一帧稍后），所以 Ctrl+V
+    // 能拿到浏览器刚给的外部内容 —— 这是浏览器里唯一**同步**读到剪贴板的入口。
+    if bindings::global_window().is_some() {
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            if !focus_is_ours() {
+                return; // 页面里别家的输入框：不归我们
+            }
+            let ce: &bindings::ClipboardEvent = val.unchecked_ref();
+            let Some(dt) = ce.clipboard_data() else {
+                return; // 合成事件可能没有 clipboardData
+            };
+            crate::web_clipboard::store_pasted(dt.get_data(crate::web_clipboard::MIME_TEXT));
+            // **阻止默认插入**：焦点在隐藏 input 上，不拦的话它自己也会吃一份文本，
+            // 与框架的文本缓冲重复。
+            let ev: &bindings::Event = val.unchecked_ref();
+            ev.prevent_default();
+        });
+        let target: bindings::EventTarget = global_window_target();
+        target.add_event_listener("paste", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "paste(window)".to_string(),
             handler,
         });
     }

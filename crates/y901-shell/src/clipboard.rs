@@ -49,9 +49,44 @@ pub fn system_clipboard() -> Arc<dyn Clipboard> {
             }
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_arch = "wasm32")]
+    {
+        Arc::new(wasm::WasmClipboard)
+    }
+    #[cfg(all(
+        not(any(target_os = "windows", target_os = "linux")),
+        not(target_arch = "wasm32")
+    ))]
     {
         Arc::new(NullClipboard("当前平台剪贴板待实现".to_string()))
+    }
+}
+
+/// **浏览器剪贴板**：读走 DOM `paste` 事件缓存，写走同步 `execCommand("copy")`。
+///
+/// 为什么不是一个真正的系统级实现：浏览器的剪贴板 API 是异步 + 需权限 + 需用户手势，
+/// 而 [`Clipboard`] trait 是同步的。桥接细节与**可观测差异**见
+/// `y901_backend_web::web_clipboard` 的模块文档（含时序图：为什么 Ctrl+V 拿得到、
+/// Ctrl+C 必须同步写）。
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    use super::Clipboard;
+
+    /// 浏览器剪贴板（无内部状态，内容存在 `web_clipboard` 的 thread-local 缓存里）。
+    pub struct WasmClipboard;
+
+    impl Clipboard for WasmClipboard {
+        fn get_text(&self) -> Result<String, String> {
+            y901_backend_web::web_clipboard::get_text().ok_or_else(|| {
+                "浏览器剪贴板只在用户按 Ctrl+V 时可见（读不到系统里已有的内容）".to_string()
+            })
+        }
+
+        fn set_text(&self, text: &str) -> Result<(), String> {
+            // 缓存 + 尽力写系统剪贴板（execCommand 同步路径，失败静默）。
+            y901_backend_web::web_clipboard::set_text(text);
+            Ok(())
+        }
     }
 }
 
@@ -65,6 +100,10 @@ pub fn system_clipboard() -> Arc<dyn Clipboard> {
 pub(crate) static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 不可用时的兆底：每次调用都报同一个错误。
+///
+/// wasm32 有真实实现（wasm::WasmClipboard），这里就没人构造它 —— 显式 allow，
+/// 免得 cargo check --target wasm32 出现 dead_code 警告污染门禁。
+#[allow(dead_code)]
 struct NullClipboard(String);
 
 impl Clipboard for NullClipboard {

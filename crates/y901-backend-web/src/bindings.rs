@@ -419,6 +419,16 @@ extern "C" {
     /// `document.activeElement`——**调试用**：确认焦点到底在谁身上。
     #[wasm_bindgen(method, getter, js_name = "activeElement")]
     pub fn active_element(this: &Document) -> Option<Element>;
+
+    /// `document.execCommand(command)`：**同步**的旧式命令入口。
+    ///
+    /// 为什么还需要这个已废弃的 API：它是浏览器里**唯一**能在"没有用户手势、
+    /// 也没有 Promise 权限"时写系统剪贴板的同步路径（`navigator.clipboard.writeText`
+    /// 返回 Promise，而框架的 `Clipboard` trait 是同步的）。
+    /// 目前 Chrome / Firefox / Safari 都还支持 `"copy"`；返回 `false` 表示没执行成功，
+    /// 调用方应回退到 `writeText`。
+    #[wasm_bindgen(method, js_name = "execCommand")]
+    pub fn exec_command(this: &Document, command: &str) -> bool;
 }
 
 /// DOM `Element`（取到后用 `unchecked_into` 转成 `HtmlCanvasElement`）。
@@ -484,6 +494,13 @@ extern "C" {
     /// `input.focus()`——**唤醒输入法的关键一步**。
     #[wasm_bindgen(method)]
     pub fn focus(this: &HtmlInputElement);
+
+    /// `input.select()`：选中全部内容。
+    ///
+    /// 用途：`execCommand("copy")` 复制的是**当前选区**，所以写系统剪贴板的同步路径
+    /// 必须是"建临时 input → 填值 → select() → execCommand("copy") → 移除"。
+    #[wasm_bindgen(method)]
+    pub fn select(this: &HtmlInputElement);
 }
 
 /// `CompositionEvent`：输入法组字事件。
@@ -505,6 +522,70 @@ pub fn global_window() -> Option<Window> {
         let js: wasm_bindgen::JsValue = wasm_bindgen::JsValue::from(w);
         Some(<Window as wasm_bindgen::JsCast>::unchecked_from_js(js))
     })
+}
+
+/// 剪贴板事件（`copy` / `cut` / `paste`）。
+///
+/// **为什么走事件而不是 `navigator.clipboard.readText()`**：读写 Promise 都需要
+/// 安全上下文与用户手势，而框架的 `Clipboard` trait 是同步的。`paste` 事件
+/// 自带 `clipboardData`，是**同步**拿到外部内容的唯一可靠入口。
+#[wasm_bindgen]
+extern "C" {
+    /// 剪贴板事件。
+    #[wasm_bindgen(js_name = "ClipboardEvent")]
+    pub type ClipboardEvent;
+
+    /// `event.clipboardData`（某些浏览器在合成事件里给 `undefined`）。
+    #[wasm_bindgen(method, getter, js_name = "clipboardData")]
+    pub fn clipboard_data(this: &ClipboardEvent) -> Option<DataTransfer>;
+}
+
+/// `DataTransfer`：剪贴板与拖放的载荷容器。
+#[wasm_bindgen]
+extern "C" {
+    /// `DataTransfer`。
+    #[wasm_bindgen(js_name = "DataTransfer")]
+    pub type DataTransfer;
+
+    /// `dataTransfer.getData("text/plain")`：读纯文本。
+    #[wasm_bindgen(method, js_name = "getData")]
+    pub fn get_data(this: &DataTransfer, format: &str) -> String;
+
+    /// `dataTransfer.setData("text/plain", value)`：写纯文本（同步路径用）。
+    #[wasm_bindgen(method, js_name = "setData")]
+    pub fn set_data(this: &DataTransfer, format: &str, value: &str);
+}
+
+/// `navigator` / `navigator.clipboard`（异步标准 API，仅安全上下文存在）。
+#[wasm_bindgen]
+extern "C" {
+    /// `navigator` 对象。
+    #[wasm_bindgen(js_name = "Navigator")]
+    pub type Navigator;
+
+    /// `navigator.clipboard`（非安全上下文下是 `undefined`，因此是 `Option`）。
+    #[wasm_bindgen(method, getter, structural)]
+    pub fn clipboard(this: &Navigator) -> Option<AsyncClipboard>;
+
+    /// `Clipboard`（异步剪贴板）。
+    #[wasm_bindgen(js_name = "Clipboard")]
+    pub type AsyncClipboard;
+
+    /// `clipboard.writeText(text)`：返回 Promise。
+    ///
+    /// 用 `catch`：非安全上下文 / 无权限时 JS 会抛 `NotAllowedError`，
+    /// 不 catch 会变成 wasm panic（上屏线程一崩，整个画布就死了）。
+    #[wasm_bindgen(method, catch, js_name = "writeText")]
+    pub fn write_text(this: &AsyncClipboard, text: &str) -> Result<JsValue, JsValue>;
+
+    /// 全局 `navigator` 对象（`thread_local_v2`，与 `GLOBAL_WINDOW` 同一写法）。
+    #[wasm_bindgen(thread_local_v2, js_name = "navigator")]
+    static NAVIGATOR: Navigator;
+}
+
+/// 取 `navigator.clipboard`（不可用时返回 `None`，不 panic）。
+pub fn navigator_clipboard() -> Option<AsyncClipboard> {
+    NAVIGATOR.with(|n| n.clipboard())
 }
 
 /// `console.log`。

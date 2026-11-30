@@ -1,0 +1,50 @@
+# Tier 3（Web/WASM）剪贴板接通实测 —— 2026-11-30
+# 机器：Windows 10；Chrome --headless=new；python 静态服务；target: wasm32-unknown-unknown
+
+# 0) 改动前的状态（如实记基线）
+#    y901-shell/src/clipboard.rs 的 web 分支是 cfg(not(any(windows, linux))) 的 no-op 占位：
+#    get_text/set_text 恒失败，浏览器里 Ctrl+C / Ctrl+V 什么都不发生。
+
+# 1) 宿主机单测（缓存语义，纯函数，不需要浏览器）
+#    cargo test -p y901-backend-web --offline   -> EXIT 0
+#      lib 单测 64 passed（本轮 59 -> 64，新增 web_clipboard 5 条）
+#      golden   5 passed（js_name 66 个 / getter 37 个 / structural 6 个）
+#    5 条新增用例：
+#      - set_then_get_roundtrips                    （往返）
+#      - empty_paste_is_not_the_same_as_never_read  （空串 ≠ 从没读过）
+#      - paste_overwrites_previous_text             （连续粘贴）
+#      - set_clears_the_paste_flag                  （来源标记）
+#      - reset_clears_the_cache                     （热重启不继承）
+
+# 2) 全仓口径
+#    cargo test --workspace --offline --no-fail-fast -> EXIT 0
+#      1455 passed / 0 failed / 71 ignored / 221 targets
+#      --include-ignored -> 1526 passed
+
+# 3) wasm32 编译
+#    cargo check -p y901-backend-web --target wasm32-unknown-unknown -> EXIT 0
+#    cargo check -p y901-shell       --target wasm32-unknown-unknown -> EXIT 0
+
+# 4) 浏览器端到端（关键：剪贴板在这条链路上真的通了）
+#    scripts/web-smoke.ps1：
+#      合成 ClipboardEvent('paste', { clipboardData: DataTransfer("PASTED-8731") })
+#      -> y901-backend-web::web_clipboard 缓存
+#      -> shell 的 y901_clipboard_probe() 回读
+#    实测输出：
+#      [web-smoke] 实测 canvas=800x600 dpr=2（CSS 400x300）
+#      [web-smoke] 剪贴板探针 = PASTED-8731（期望 PASTED-8731）
+#      [web-smoke] PASS
+#    真实 Ctrl+V 走同一条路径，区别只在事件由浏览器发出而不是页面合成。
+
+# 5) 门禁
+#    pwsh scripts/gate.ps1 -> EXIT 0
+#      [gate] ok: 1455 tests (>= baseline 1455), 0 failed
+#      [gate] ok: wasm release artefact 493,138 B (budget 1,048,576 B)
+#      [sync] ok: doc numbers match numbers.txt (passed=1455 ignored=71)
+
+# 6) 已知限制（不写成"完全支持"）
+#    - 用户没按过 Ctrl+V 之前，get_text() 返回 Err（浏览器不允许无手势读剪贴板）；
+#    - 写走 document.execCommand("copy")（已废弃，但 Chrome/Firefox/Safari 仍支持），
+#      失败回退 navigator.clipboard.writeText（要求安全上下文 + 可能要求用户手势）；
+#    - 非安全上下文（file:// 或非 localhost 的 http）没有 navigator.clipboard；
+#    - 富文本 / 图片剪贴板未做（只支持 text/plain）。

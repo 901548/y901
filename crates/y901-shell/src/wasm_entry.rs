@@ -108,6 +108,18 @@ pub fn y901_start() -> Result<(), JsValue> {
         .map_err(|e| JsValue::from_str(&format!("Y901: {e}")))
 }
 
+/// **验收用探针**：返回浏览器剪贴板缓存里的文本（`None` = 还没有内容）。
+///
+/// 为什么需要它：浏览器剪贴板只能通过 DOM `paste` 事件同步读到，自动化测试没法
+/// "真的按 Ctrl+V"。有了这个探针，页面可以合成一个 `paste` 事件再回读缓存，
+/// 从而在**无头浏览器**里验证整条链路（见 `scripts/web-smoke.ps1` 的 CLIP 断言）。
+///
+/// 不是给业务用的 API：业务应当走 `y901_shell::system_clipboard()`（同一份缓存）。
+#[wasm_bindgen]
+pub fn y901_clipboard_probe() -> Option<String> {
+    y901_backend_web::web_clipboard::get_text()
+}
+
 /// 字体就绪回调：**JS 侧 `fetch` 完成后把字节交过来**。
 ///
 /// 为何这么分工：`fetch` 是 Promise，而 `wasm-bindgen-futures` 与本仓 `wasm-bindgen`

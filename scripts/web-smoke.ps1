@@ -101,7 +101,7 @@ try {
     Remove-Item $prof2 -Recurse -Force -ErrorAction SilentlyContinue
     Write-Output '==> smoke.html dpr=2（断言 canvas.width == 800）'
     $dom = Invoke-Chrome -Url "http://127.0.0.1:$port/smoke.html" -Scale '2' -DumpDom -Profile $prof2
-    $m = [regex]::Match($dom, 'SMOKE (?:OK|LATE) W=(\d+) H=(\d+) DPR=([\d.]+)')
+    $m = [regex]::Match($dom, 'SMOKE (?:OK|LATE) W=(\d+) H=(\d+) DPR=([\d.]+) CLIP=([^<\s]+)')
     if (-not $m.Success) {
         $bad = [regex]::Match($dom, 'SMOKE FAIL ([^<]*)')
         $why = if ($bad.Success) { $bad.Groups[1].Value } else { '未找到 SMOKE 标记（wasm 未启动？）' }
@@ -115,6 +115,14 @@ try {
         if ($dpr -lt 1.5) { Write-Output "[web-smoke] FAIL: --force-device-scale-factor=2 未生效（dpr=$dpr）"; $fail++ }
         elseif ($cw -ne 800 -or $chh -ne 600) {
             Write-Output "[web-smoke] FAIL: 背存储应为 800x600（= CSS × dpr），实际 ${cw}x${chh}"
+            $fail++
+        }
+        # 剪贴板链路：页面合成 paste 事件 -> Rust thread-local 缓存 -> 探针回读。
+        # 真正的 Ctrl+V 走同一条路径，区别只在事件由谁发出。
+        $clip = $m.Groups[4].Value
+        Write-Output "[web-smoke] 剪贴板探针 = $clip（期望 PASTED-8731）"
+        if ($clip -ne 'PASTED-8731') {
+            Write-Output "[web-smoke] FAIL: paste 链路没打通（探针=$clip）"
             $fail++
         }
     }
