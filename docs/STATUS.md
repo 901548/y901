@@ -8,6 +8,44 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-30（续四十）：发布就绪检查自己有个漏洞 —— 任何新日志都能冒充"Linux 验收证据"
+
+给 0.7.0 跑发布前检查时发现：
+
+```text
+[PASS] Linux 验收证据（7 天内） — wasm-tests-2026-11-30.log（0.0 天前）
+```
+
+`wasm-tests-*.log` **不是** Linux 验收日志，却被当成"最近在 Linux 上真跑过验收"的依据。
+根因：`check-release-readiness.ps1` 用的是 `cross-platform/*.log` 通配，取最新那个。
+
+后果很实际：**在没有 Linux 复验的情况下能放行发布**。本仓库最看重的承诺之一就是
+"Windows 绿灯 ≠ Linux 能编译"（0.7.0 的私有化就是在 Linux 上才暴露 11 处 x11 字段读取），
+这条检查形同虚设。
+
+修法：只认 `linux-verify-*.log`。
+
+### 变异验证
+
+把 62 个 `linux-verify-*.log` 临时移走（其余日志留着）→ 检查立刻变 **BLOCKED**：
+
+```
+[BLOCKED] Linux 验收证据（7 天内） — 没有 …/linux-verify-*.log：必须在 Linux 上跑一次 linux-verify.sh
+```
+
+还原后恢复 PASS，且指向真实日志 `linux-verify-2026-11-29-modal-semantics.log`。
+
+### 顺带确认 0.7.0 的发布前状态
+
+| 检查 | 结果 |
+|---|---|
+| 打包（12 个 crate 全部 `cargo package` 可过） | **通过** |
+| 版本一致性 / semver 纪律 / deny / semver-checks（对 v0.6.0） | **全部 PASS** |
+| 工作区干净 | PASS |
+| tag `v0.7.0` / 上传 / crates.io 凭据 / 人工播报 | **BLOCKED**（需授权或真人） |
+
+workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；gate OK。
+
 ## 2026-11-30（续三十九）：wasm 测试**技术上能跑**，但与"零 C 依赖"承诺冲突 —— 决定不放松
 
 上一节把 wasm 的"测试代码编译"接进了门禁，欠账是"跑不了"。这一轮把"跑不了"实际解决了：

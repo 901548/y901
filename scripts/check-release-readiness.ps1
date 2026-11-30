@@ -164,7 +164,10 @@ if ($a11yLogs.Count -gt 0) {
     Record '无障碍树取证（机器，UIA/AT-SPI）' 'BLOCKED' '没有 a11y-*.log 取证：按 A11Y_ACCEPTANCE.md 跑一遍 UIA 树 dump'
 }
 Record '讲述人/NVDA 实际播报（人工）' 'BLOCKED' '机器只能证明"要念的内容"正确；语音引擎念得对不对要真人听'# Linux 验收：Windows 跑不了，但可以查**证据文件是否新鲜**（7 天内 = 可接受）。
-$linuxLogs = @(Get-ChildItem (Join-Path $root 'docs\evidence\cross-platform') -Filter '*.log' -File -ErrorAction SilentlyContinue |
+# **只认 `linux-verify-*.log`**：这个检查的语义是"最近在 Linux 上真跑过验收"。
+# 之前写成 `*.log` → 任何新日志（例如本轮新增的 `wasm-tests-2026-11-30.log`）
+# 都会被当成"Linux 验收证据"，从而**在没有 Linux 复验的情况下放行发布**（2026-11-30 实测抓到）。
+$linuxLogs = @(Get-ChildItem (Join-Path $root 'docs\evidence\cross-platform') -Filter 'linux-verify-*.log' -File -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending)
 if ($linuxLogs.Count -gt 0) {
     $newest = $linuxLogs[0]
@@ -175,7 +178,7 @@ if ($linuxLogs.Count -gt 0) {
         Record 'Linux 验收证据（7 天内）' 'BLOCKED' ("最新是 {0}（{1:N1} 天前）：发布前在 Linux 上重跑 scripts/linux-verify.sh" -f $newest.Name, $ageDays)
     }
 } else {
-    Record 'Linux 验收证据（7 天内）' 'BLOCKED' '没有 docs/evidence/cross-platform/*.log：必须在 Linux 上跑一次 linux-verify.sh'
+    Record 'Linux 验收证据（7 天内）' 'BLOCKED' '没有 docs/evidence/cross-platform/linux-verify-*.log：必须在 Linux 上跑一次 linux-verify.sh'
 }
 
 # ---------------------------------------------------------------- 汇总
