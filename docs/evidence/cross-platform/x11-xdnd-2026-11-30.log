@@ -1,0 +1,47 @@
+# Tier 2（Linux/X11）拖放接收端（XDND）实测 —— 2026-11-30
+# 两套环境：Windows 宿主机（纯协议层单测）+ WSL Ubuntu 22.04 真 X 服务器（Xvfb）
+
+# 0) 改前的状态（基线，如实记）
+#    X11 后端**完全没有拖放**：既没有 XdndAware 属性，也没有 ClientMessage 里的 XDND 分支。
+#    更糟的是 map_event 里"任何 ClientMessage 都当关窗"——拖一个文件进来会把窗口关掉。
+
+# 1) Windows 宿主机（协议层，纯函数，不需要 X 服务器）
+#    cargo test -p y901-backend-x11 --lib
+#      -> 21 passed（其中 xdnd::tests 16 条）
+#    覆盖：URI 列表解析（CRLF/LF/注释/localhost/远程主机拒绝/垃圾输入不 panic）、
+#          百分号解码（UTF-8/非法序列保留）、XdndEnter 解析（版本低 8 位/type list 标志/
+#          内联格式去 0 槽）、XdndStatus 字节布局（flags/矩形/负坐标）、XdndFinished（成功位/动作原子）。
+
+# 2) WSL + Xvfb（真 X 服务器，整个 crate）
+#    命令（PowerShell 单引号包住，避免 wsl.exe 吃引号）：
+#      wsl -e bash -lc 'cd /mnt/f/Y901 && xvfb-run -a cargo test -p y901-backend-x11 --offline'
+#    实测：EXIT 0，**166 passed / 0 failed / 3 ignored**，各二进制：
+#      lib 96 / encode_invariants 3 / golden 36 / multi_window 1(+1 ignored) /
+#      protocol_and_resize 10 / real_window 17(+2 ignored) / render_stats_x11 2 /
+#      render_stats_x11_disabled 1
+#    其中 real_window 的 17 条是**真窗口**用例（CreateWindow/MapWindow/PutImage/selection 往返），
+#    以前只能在 CI 里跑。`--offline` 全通，无需联网。
+
+# 3) 环境事实（踩坑记录）
+#    - 必须 `xvfb-run -a`；直接用 WSLg 的 DISPLAY=:0 会得到**假失败**
+#      （CreateWindow BadValue，两次分别 15/2 与 16/1，不稳定）。
+#    - 不给 DISPLAY 时用例回退到 :99，而 `xvfb-run -a` 默认 SERVERNUM=99 正好命中 ——
+#      所以"没 DISPLAY 也能跑一部分"是巧合，不是设计。
+#    - WSL 与 Windows **共用 F:\Y901\target**：两侧同时 cargo 会抢锁；/mnt/f 是 9p，编译偏慢
+#      （本 crate 增量 3–7s，干净 target 约 9s）。
+#    - WSL 发行版空闲重启会清 /tmp：日志必须当场读走。
+
+# 4) 本轮实现（每条都有对应测试或协议依据）
+#    - 新增 crates/y901-backend-x11/src/xdnd.rs：原子名、URI 列表解析、XdndStatus/XdndFinished
+#      32 字节事件构造、XdndEnter 解析（纯函数，宿主机可测）。
+#    - window.rs：启动时 intern 11 个原子并写 `XdndAware = 5`；
+#      ClientMessage 先按 XDND 原子排除（修掉"拖文件=关窗"的误判）；
+#      Enter/Position/Drop/SelectionNotify 四步状态机；`RawEvent::FileDrop` 用最后一次 Motion
+#      的客户区坐标（根坐标换算要一次往返，且 WM 重父化后 ConfigureNotify 不是根坐标）。
+#    - XdndFinished 只对协议版本 ≥ 5 的源发送（v4 之前没有这个回执）。
+
+# 5) 仍未做（如实记，不写成"已完成"）
+#    - **集成测试**：用"假拖放源"完整走一遍 Enter→Position→Drop→SelectionNotify
+#      （需要测试里扮演 selection owner，规模与 clipboard 的 owner 循环相当）。
+#    - **真机手验**：从文件管理器（Nautilus/Thunar）真实拖入。
+#    这两条都写进 STATUS 的"仍然缺的"，等有真机桌面时补。

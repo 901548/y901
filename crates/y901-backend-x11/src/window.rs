@@ -60,6 +60,17 @@ pub struct X11Window {
     ime: Box<dyn crate::ime::ImeClient>,
     /// 是否已经向 IME 声明过焦点（避免每个按键都发 `FocusIn`）。
     ime_focused: bool,
+    /// **XDND（拖放）原子**（`None` = 服务器不肯 intern，拖放整体关闭）。
+    xdnd_atoms: Option<XdndAtoms>,
+    /// 当前这次拖放的中间状态（`None` = 没有拖放在进行）。
+    xdnd_drag: Option<XdndDrag>,
+    /// 最后一次**客户区**指针位置（`FileDrop` 的落点用它）。
+    ///
+    /// 为什么不从 `XdndPosition` 的根坐标换算：那需要一次 `TranslateCoordinates`
+    /// 往返，而 WM 重父化后 `ConfigureNotify` 的 x/y 也不是根坐标。拖放开始前指针
+    /// 一定在我们窗口里（`XdndEnter` 的前提），用最后一次 Motion 的客户区坐标
+    /// 既准确又零成本。
+    last_motion: (f32, f32),
     /// **AT-SPI 无障碍桥**（feature `a11y`）。
     ///
     /// X11 下没有 HWND 这类句柄，AT-SPI 也不绑窗口，所以直接在 `create` 里建，
@@ -107,6 +118,93 @@ pub struct X11Window {
 /// MIT-SHM 段可用的 XID 偏移区间（见 [`X11Window::shm_slot`]）。
 const SHM_SLOT_FIRST: u32 = 0x10;
 const SHM_SLOT_COUNT: u32 = 8;
+
+/// XDND 用到的全部原子（启动时 intern 一次）。
+///
+/// 为什么一次全 intern：拖放事件在**热路径**上（每次拖入/移动都会来），
+/// 事件处理里再 intern 会引入同步往返，把拖放做成卡顿源。
+#[derive(Clone, Copy, Debug)]
+struct XdndAtoms {
+    /// 属性名：声明本窗口接受拖放（值 = 协议版本）。
+    aware: u32,
+    /// `XdndEnter`
+    enter: u32,
+    /// `XdndPosition`
+    position: u32,
+    /// `XdndStatus`
+    status: u32,
+    /// `XdndDrop`
+    drop: u32,
+    /// `XdndFinished`
+    finished: u32,
+    /// `XdndSelection`
+    selection: u32,
+    /// `XdndTypeList`
+    type_list: u32,
+    /// `text/uri-list`
+    uri_list: u32,
+    /// `XdndActionCopy`
+    action_copy: u32,
+    /// 我们读数据用的**自有属性名**（`Y901_XDND_DATA`），避免和别家撞车。
+    data_prop: u32,
+}
+
+impl XdndAtoms {
+    /// 逐个 intern；任何一个失败就整体放弃（返回 `None`）。
+    ///
+    /// 为什么"全有或全无"：半套原子里，事件类型比对会漏掉一些消息，
+    /// 于是 `XdndEnter` 会被当成未知 `ClientMessage` 误判成关窗。
+    fn intern(conn: &mut Connection) -> Option<Self> {
+        use crate::xdnd::atom_name as n;
+        Some(Self {
+            aware: intern(conn, n::AWARE).ok()?,
+            enter: intern(conn, n::ENTER).ok()?,
+            position: intern(conn, n::POSITION).ok()?,
+            status: intern(conn, n::STATUS).ok()?,
+            drop: intern(conn, n::DROP).ok()?,
+            finished: intern(conn, n::FINISHED).ok()?,
+            selection: intern(conn, n::SELECTION).ok()?,
+            type_list: intern(conn, n::TYPE_LIST).ok()?,
+            uri_list: intern(conn, n::URI_LIST).ok()?,
+            action_copy: intern(conn, n::ACTION_COPY).ok()?,
+            data_prop: intern(conn, b"Y901_XDND_DATA").ok()?,
+        })
+    }
+
+    /// 这个 `message_type` 是不是 XDND 消息（用来把拖放事件和 `WM_DELETE_WINDOW` 分开）。
+    fn is_xdnd(self, message_type: u32) -> bool {
+        [
+            self.enter,
+            self.position,
+            self.status,
+            self.drop,
+            self.finished,
+        ]
+        .contains(&message_type)
+            && message_type != 0
+    }
+}
+
+/// `handle_xdnd` 的处理结果。
+enum XdndStep {
+    /// 不是 XDND 事件：交回原来的 `map_event` 路径。
+    NotMine,
+    /// 是 XDND 事件且已经处理完毕（可能要发回执），不必再走 `map_event`。
+    Consumed,
+    /// 处理完并产生了一个框架事件（`FileDrop`）。
+    Emit(RawEvent),
+}
+
+/// 一次进行中的拖放。
+#[derive(Clone, Copy, Debug)]
+struct XdndDrag {
+    /// 拖放源窗口（`XdndStatus` / `XdndFinished` 都发给它）。
+    source: u32,
+    /// 源使用的协议版本。
+    version: u32,
+    /// 源是否提供了我们支持的格式（`text/uri-list`）。
+    accept: bool,
+}
 
 /// 对外可用的光标形状（与 `y901_ui::Cursor` 一一对应）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -611,6 +709,25 @@ impl X11Window {
             }
         };
 
+        // **XDND 声明放在构造前**：`XdndAware` 是窗口属性，越早设越好 ——
+        // 文件管理器在窗口刚映射时就会探测它，晚一拍会让第一次拖放被拒。
+        let xdnd_atoms = XdndAtoms::intern(&mut conn);
+        if let Some(atoms) = xdnd_atoms {
+            let version = crate::xdnd::XDND_VERSION;
+            // 属性类型是 ATOM(4)、format 32，值 = 协议版本（规范 §XdndAware）。
+            let bytes = version.to_le_bytes();
+            if let Err(e) = conn.send(&crate::encode::encode_change_property(
+                wid,
+                atoms.aware,
+                4, // ATOM
+                32,
+                crate::encode::PropMode::Replace,
+                &bytes,
+            )) {
+                eprintln!("[y901] X11 拖放声明失败（XdndAware 写不进去）：{e}");
+            }
+        }
+
         Ok(Self {
             conn,
             wid,
@@ -636,6 +753,9 @@ impl X11Window {
             shm_slot: SHM_SLOT_FIRST + 1,
             ime: Box::new(crate::ime::NoIme),
             ime_focused: false,
+            xdnd_atoms,
+            xdnd_drag: None,
+            last_motion: (0.0, 0.0),
             #[cfg(feature = "a11y")]
             a11y: Some(y901_a11y::platform::unix_atspi::UnixAtspi::new()),
             #[cfg(feature = "a11y")]
@@ -934,6 +1054,179 @@ impl X11Window {
         }
         (false, Some(incoming))
     }
+    /// **处理 XDND 拖放事件**（见 [`crate::xdnd`] 的模块文档：四步握手）。
+    ///
+    /// 什么时候返回 `Consumed`：只回执、不产生框架事件（Enter/Position/Drop）；
+    /// 什么时候 `Emit`：数据到手（`SelectionNotify` → 属性 → `FileDrop`）。
+    ///
+    /// **失败不当错误**：协议里任何一步失败都只意味着"这次拖放没成"，
+    /// 记一条回执给源（`XdndFinished(success=false)`），窗口继续正常工作。
+    fn handle_xdnd(&mut self, ev: &X11Event) -> XdndStep {
+        let Some(atoms) = self.xdnd_atoms else {
+            return XdndStep::NotMine;
+        };
+        match ev {
+            // ---- ① 拖入：记下来源与格式 ----
+            X11Event::ClientMessage {
+                message_type, data, ..
+            } if *message_type == atoms.enter => {
+                let info = crate::xdnd::parse_enter(*data);
+                // 格式列表：多于 3 种时在源的 `XdndTypeList` 属性里（规范 §XdndEnter）。
+                let types: Vec<u32> = if info.has_type_list {
+                    match self.conn.get_property_all(
+                        info.source,
+                        atoms.type_list,
+                        4, // ATOM
+                        false,
+                        256 * 4,
+                    ) {
+                        Ok((_, bytes)) => bytes
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect(),
+                        // 读不到格式列表 = 我们无法判断，只能拒绝（不做猜测）。
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    crate::xdnd::inline_types(*data)
+                };
+                let accept = crate::xdnd::supports_uri_list(&types, atoms.uri_list);
+                self.xdnd_drag = Some(XdndDrag {
+                    source: info.source,
+                    version: info.version,
+                    accept,
+                });
+                XdndStep::Consumed
+            }
+
+            // ---- ② 指针位置：回执"接受/拒绝"，源据此决定是否显示可放下光标 ----
+            X11Event::ClientMessage {
+                message_type, data, ..
+            } if *message_type == atoms.position => {
+                let Some(drag) = self.xdnd_drag else {
+                    return XdndStep::Consumed;
+                };
+                // 不提供占位矩形（`None`）：矩形只影响源的视觉，不影响正确性。
+                let ev_bytes = crate::xdnd::encode_status(
+                    atoms.status,
+                    drag.source,
+                    self.wid,
+                    drag.accept,
+                    None,
+                );
+                // 发回给源；失败只记日志 —— 拖放本就没成，不该打断事件循环。
+                let _ =
+                    self.conn
+                        .send(&crate::encode::encode_send_event(drag.source, 0, &ev_bytes));
+                let _ = self.conn.flush();
+                XdndStep::Consumed
+            }
+
+            // ---- ③ 放下：向源请求数据（ConvertSelection）----
+            X11Event::ClientMessage {
+                message_type, data, ..
+            } if *message_type == atoms.drop => {
+                let Some(drag) = self.xdnd_drag else {
+                    return XdndStep::Consumed;
+                };
+                if !drag.accept {
+                    // 格式不支持：明确回执失败，让源自己收拾。
+                    // **版本 < 5 不发**：`XdndFinished` 是 v5 才有的回执，
+                    // 给老源发未知消息只会让它困惑（规范 §版本兼容）。
+                    if drag.version >= 5 {
+                        let ev_bytes = crate::xdnd::encode_finished(
+                            atoms.finished,
+                            drag.source,
+                            self.wid,
+                            false,
+                            atoms.action_copy,
+                        );
+                        let _ = self.conn.send(&crate::encode::encode_send_event(
+                            drag.source,
+                            0,
+                            &ev_bytes,
+                        ));
+                        let _ = self.conn.flush();
+                    }
+                    self.xdnd_drag = None;
+                    return XdndStep::Consumed;
+                }
+                let time = data[2];
+                let _ = self.conn.send(&crate::encode::encode_convert_selection(
+                    self.wid,        // requestor = 我们自己
+                    atoms.selection, // XdndSelection
+                    atoms.uri_list,  // 我们要 text/uri-list
+                    atoms.data_prop, // 数据写进我们的自有属性
+                    time,
+                ));
+                let _ = self.conn.flush();
+                XdndStep::Consumed
+            }
+
+            // ---- ④ 数据已就绪：读属性 → 解析 → 产生 FileDrop ----
+            X11Event::SelectionNotify {
+                requestor,
+                selection,
+                target,
+                property,
+                ..
+            } if *requestor == self.wid
+                && *selection == atoms.selection
+                && *target == atoms.uri_list =>
+            {
+                let Some(drag) = self.xdnd_drag.take() else {
+                    return XdndStep::Consumed;
+                };
+                // `property == 0` = 源拒绝或转换失败（规范允许）。
+                let paths = if *property == 0 {
+                    Vec::new()
+                } else {
+                    match self.conn.get_property_all(
+                        self.wid,
+                        atoms.data_prop,
+                        atoms.uri_list,
+                        true, // 读完即删：避免下次拖放的旧数据混进来
+                        64 * 1024,
+                    ) {
+                        Ok((_, bytes)) => crate::xdnd::parse_uri_list(&bytes),
+                        Err(e) => {
+                            eprintln!("[y901] X11 拖放读属性失败：{e}");
+                            Vec::new()
+                        }
+                    }
+                };
+                let ok = !paths.is_empty();
+                // 同上：`XdndFinished` 只对协议版本 ≥ 5 的源有意义。
+                if drag.version >= 5 {
+                    let ev_bytes = crate::xdnd::encode_finished(
+                        atoms.finished,
+                        drag.source,
+                        self.wid,
+                        ok,
+                        atoms.action_copy,
+                    );
+                    let _ = self.conn.send(&crate::encode::encode_send_event(
+                        drag.source,
+                        0,
+                        &ev_bytes,
+                    ));
+                    let _ = self.conn.flush();
+                }
+                if !ok {
+                    return XdndStep::Consumed;
+                }
+                let (x, y) = self.last_motion;
+                XdndStep::Emit(RawEvent::FileDrop {
+                    paths: paths.into_iter().map(std::path::PathBuf::from).collect(),
+                    x,
+                    y,
+                })
+            }
+
+            _ => XdndStep::NotMine,
+        }
+    }
+
     fn map_event(&mut self, ev: &X11Event) -> Option<RawEvent> {
         Some(match ev {
             // Expose 只告诉你"哪块需要重绘"，不是尺寸变化。
@@ -1035,16 +1328,28 @@ impl X11Window {
             }
             X11Event::Motion {
                 event_x, event_y, ..
-            } => RawEvent::MouseMove {
-                x: *event_x as f32,
-                y: *event_y as f32,
-            },
+            } => {
+                // 拖放落点要用"最后一次客户区位置"（见 `last_motion` 的字段注释）。
+                self.last_motion = (*event_x as f32, *event_y as f32);
+                RawEvent::MouseMove {
+                    x: *event_x as f32,
+                    y: *event_y as f32,
+                }
+            }
             X11Event::Destroy { .. } => RawEvent::Close,
             X11Event::ClientMessage {
                 message_type, data, ..
             } => {
+                // **XDND 消息必须先排除**：拖放的 `XdndEnter` 也是 ClientMessage，
+                // 若沿用"任何 ClientMessage 都当关窗"的旧判据，拖一个文件进来
+                // 就会把窗口关掉。XDND 的后续处理在 `poll` 的 `handle_xdnd` 里。
+                if let Some(atoms) = self.xdnd_atoms {
+                    if atoms.is_xdnd(*message_type) {
+                        return None;
+                    }
+                }
                 // WM_DELETE_WINDOW 的第一个 data 项是那个原子名，
-                // 本轮只要收到 ClientMessage 就当关窗处理（WM_PROTOCOLS 协商已完成）
+                // 其余 ClientMessage 仍然按"关窗"处理（WM_PROTOCOLS 协商已完成）
                 if *message_type != 0 && data[0] != 0 {
                     RawEvent::Close
                 } else {
@@ -1105,6 +1410,17 @@ impl EventSource for X11Window {
             match self.conn.poll_events(slice) {
                 Ok((events, _errors)) => {
                     for e in &events {
+                        // **拖放先于通用映射**：XDND 的 Enter/Position/Drop 都是
+                        // `ClientMessage`，交给 `map_event` 会被误判（历史上
+                        // "任何 ClientMessage 都当关窗"就是这么写的）。
+                        match self.handle_xdnd(e) {
+                            XdndStep::NotMine => {}
+                            XdndStep::Consumed => continue,
+                            XdndStep::Emit(raw) => {
+                                out.push(raw);
+                                continue;
+                            }
+                        }
                         // **输入法优先**：组字中的字母、空格选词都应被 IBus 吃掉，
                         // 不能变成 `KeyDown` 去触发快捷键或插入英文。
                         if let X11Event::Key {

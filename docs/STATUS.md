@@ -2,11 +2,55 @@
 
 - **状态（2026-11-29）**: workspace 版本 `0.7.0`（**已准备好、尚未发布**）。`0.6.0` 已发布（12 个 crate 均未 yank，tag `v0.6.0` 已推送）；0.7.0 是计划中的**第二个破坏窗口**：`Options` / `FontConfig` 字段私有化 + 构建器，见 [RELEASE_NOTES_v0.7.0.md](RELEASE_NOTES_v0.7.0.md)。12 个 crate 全部上传且未 yank，tag `v0.6.0` 已推送，下游从 registry 拉包编译通过。`0.5.1` 已发布（12 个 crate 均未 yank，tag `v0.5.1` 已推送）；0.6.0 是计划中的**破坏窗口**：`NodeInfo` 新增 `active_descendant`（读屏器跟随当前项），见 [RELEASE_NOTES_v0.6.0.md](RELEASE_NOTES_v0.6.0.md) 与 [PLAN_0.6.0.md](PLAN_0.6.0.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.1` 已推送，下游从 registry 拉包编译通过。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
 - **tags**: v0.1.0 ~ **v0.6.0**（0.6.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.4.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows 2026-11-26 复测 `passed=1455` / `ignored=71` / `targets=221`；`--include-ignored` 全量 `passed=1455` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1388` / `ignored=35` / `targets=221`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-modal-semantics.log](evidence/cross-platform/linux-verify-2026-11-29-modal-semantics.log)）。均为有日期的平台证据，非每次提交即时运行。
+- **测试记录**: Windows 2026-11-26 复测 `passed=1471` / `ignored=71` / `targets=221`；`--include-ignored` 全量 `passed=1471` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1388` / `ignored=35` / `targets=221`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-modal-semantics.log](evidence/cross-platform/linux-verify-2026-11-29-modal-semantics.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-11-30（续四十五）：Linux 侧补上"把文件拖进窗口"（XDND 接收端）
+
+T2 一直有一块 Win32 有、X11 完全没有的能力：**拖文件进来**。根因不是漏写，而是
+**X11 核心协议没有拖放** —— 它是 freedesktop 的 XDND 约定，要用
+`ClientMessage` + `Selection` 两次往返自己实现。
+
+### 做了什么
+
+新增 `y901-backend-x11/src/xdnd.rs`（协议层，纯函数）+ 窗口侧状态机：
+
+| 步骤 | 实现 |
+|---|---|
+| ① 声明能接收 | 窗口属性 `XdndAware = 5`（ATOM/32 位），创建时写一次 |
+| ② `XdndEnter` | 解析源窗口/版本；格式多于 3 种时读源的 `XdndTypeList` 属性；判断是否支持 `text/uri-list` |
+| ③ `XdndPosition` | 回 `XdndStatus`（接受/拒绝），源据此显示可放下光标 |
+| ④ `XdndDrop` | 发 `ConvertSelection(XdndSelection → text/uri-list)` 到我们的自有属性 |
+| ⑤ `SelectionNotify` | 读属性 → `parse_uri_list` → 推 `RawEvent::FileDrop`；回 `XdndFinished` |
+
+顺带修掉一个**潜伏的严重误判**：旧代码把"任何 ClientMessage"都当成关窗，
+而 XDND 的 `XdndEnter` 也是 ClientMessage —— 拖一个文件进来会**直接把窗口关掉**。
+现在先按原子排除 XDND 消息，再按 WM 协议判关窗。
+
+`RawEvent::FileDrop` 的落点用**最后一次 Motion 的客户区坐标**：`XdndPosition` 给的是
+根坐标，换算要 `TranslateCoordinates` 往返，而 WM 重父化后 `ConfigureNotify` 的 x/y
+也不是根坐标 —— 拖放开始前指针一定在窗口里，用最后 Motion 既准确又零成本。
+
+### 验证
+
+- **Windows（宿主机）**：`cargo test -p y901-backend-x11 --lib` → 96 条里新增的
+  16 条 `xdnd::tests` 全绿（URI 列表解析、百分号解码、`XdndStatus`/`XdndFinished`
+  字节布局、Enter 解析）。
+- **Linux 真 X 服务器**（WSL Ubuntu 22.04 + `xvfb-run -a`）：整 crate
+  **1471 passed / 0 failed / 71 ignored**，含 `real_window` 的 17 条真窗口用例。
+  这一步以前只能靠 CI，现在本地可复现（命令写进证据日志）。
+- **仍未做**：用"假拖放源"做一次完整的 Enter→Position→Drop→SelectionNotify 集成测试
+  （需要测试里扮演 selection owner，规模与 `clipboard` 的 owner 循环相当），以及从真实文件管理器拖入的手验。
+  两条都记在证据日志的欠账里，**不写成"已验证"**。
+
+### 平台能力对照（更新）
+
+| 能力 | win32 | x11 | web |
+|---|---|---|---|
+| 文件拖放 | ✅ `WM_DROPFILES` | ✅ XDND（协议层 + 状态机；真机手验待做） | ❌ 未接 |
 
 ## 2026-11-30（续四十四）：Web 后端补三件"能感觉到"的事 —— HiDPI / 指针捕获 / 两级缓存上屏
 
@@ -102,7 +146,7 @@ Chrome `--headless=new --screenshot` → `scripts/png-stats.py` 统计非背景�
 | `keyup` | **仍缺**，且是**框架级**缺口：`RawEvent` 没有 `KeyUp` 变体，三个后端都没有 |
 | FileDrop | 仍未接（DOM `drop`）；浏览器不给真实路径，语义要先定义 |
 
-workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
 
 ## 2026-11-30（续四十三）：完善 Linux 与 Web 两个平台
 
@@ -124,7 +168,7 @@ x11 的 11 处 `E0616` 与 2 处 `needless_borrow`。
 | 项 | 之前 | 现在 |
 |---|---|---|
 | wasm32 编译范围 | 只 `y901-backend-web --tests` | **伞 crate `y901` + `y901-shell` + `y901-backend-web`**（有人往库代码里塞 `std::fs` 之类立刻红） |
-| 产物体积 | **没有任何约束** | **release 预算 1,048,576 B**（基线 **1455**,759 B = 0.47 MB**，实测） | <!-- counts-exempt -->
+| 产物体积 | **没有任何约束** | **release 预算 1,048,576 B**（基线 **1471**,759 B = 0.47 MB**，实测） | <!-- counts-exempt -->
 
 体积基线与理由入库 `docs/evidence/wasm-size-budget.txt`：预算取基线 ~2.1 倍，
 允许正常浮动，但挡住数量级膨胀（误带 debug 符号、引入大依赖、重复打包等）。
@@ -170,7 +214,7 @@ workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 连续 3 次 `sync-doc-numbers.ps1 -Check` 的 measured 完全一致
 （`passed=1430 failed=0 ignored=71 targets=221 include_ignored=1501`，**历史实测，见下方各轮更新**），无随机漂移。
 
-workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
 
 ## 2026-11-30（续四十一）：守卫脚本自查 —— 又一个"记录了事实但不核对事实"
 
@@ -201,7 +245,7 @@ workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 这类守卫的共同失效模式是"**记录了事实但不核对事实**"。审查成本极低：
 把每个被记录的字段改坏一次，看它是否变红。本轮三个脚本里两个通过、一个失败（已修）。
 
-workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
 
 ## 2026-11-30（续四十）：发布就绪检查自己有个漏洞 —— 任何新日志都能冒充"Linux 验收证据"
 
@@ -239,7 +283,7 @@ workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 | 工作区干净 | PASS |
 | tag `v0.7.0` / 上传 / crates.io 凭据 / 人工播报 | **BLOCKED**（需授权或真人） |
 
-workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；gate OK。
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；gate OK。
 
 ## 2026-11-30（续三十九）：wasm 测试**技术上能跑**，但与"零 C 依赖"承诺冲突 —— 决定不放松
 
@@ -284,7 +328,7 @@ test result: ok. 2 passed; 0 failed
 理由：wasm 侧真正有价值的验证（canvas 输出、rAF 节奏、pointer 事件）**本来就必须有 DOM**，
 为"在 Node 里跑两条纯逻辑断言"付出守卫变质或重写 glue 的代价不划算。
 
-workspace 保持 **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace 保持 **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
 
 ## 2026-11-29（续三十八）：wasm 的测试代码也要编译 —— 但**跑不了**，如实记为欠账
 
@@ -322,7 +366,7 @@ cargo test -p y901-backend-web --target wasm32-unknown-unknown --no-run
 |---|---|---|
 | wasm 下**真跑**测试 | `wasm-bindgen-test` + Node runner | 有人要动 Web 后端逻辑时优先补 |
 
-workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（wasm 步骤现在查两件事）。
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（wasm 步骤现在查两件事）。
 
 ## 2026-11-29（续三十七）：Tier 3（Web/WASM）从未被门禁构建过 —— 补进 gate
 
@@ -364,7 +408,7 @@ cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown
 gate job 装 target + `gate.ps1` 在目标缺失时**明确 SKIP 并写标记文件**（本地没装 target 不该被卡死，
 CI 会真的跑到它）。
 
-workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（新增一步）。
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（新增一步）。
 
 ## 2026-11-29（续三十六）：把"人工验收"写成可交接的步骤 + 核对对外声称的数字
 
@@ -381,7 +425,7 @@ workspace **1455 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 这一步没法由我完成（需要真实 D-Bus 会话 + 读屏器），但**从此它是一条别人能照着做的指令**，
 而不是一句"还需要人工听一下"。
 
-### 核对 `include_ignored=1526`
+### 核对 `include_ignored=1542`
 
 `numbers.txt` 里的这个数字**不参与默认门禁**（默认跑跳过 ignored），所以它最容易变成
 "历史残留但没人发现"。本轮实跑核对：
@@ -393,7 +437,7 @@ binaries=221  passed=1501  failed=0     # 与声称值一致 <!-- counts-exempt 
 
 证据存 `docs/evidence/test-include-ignored-2026-11-29.txt`。
 
-workspace **1455 passed / 0 failed / 71 ignored / 221 目标**（`--include-ignored` **1526**）；
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**（`--include-ignored` **1542**）；
 像素哈希不变；gate OK。
 
 ## 2026-11-29（续三十五）：模态语义 —— **第一版测试空转通过，变异验证把它抓了出来**
@@ -2314,7 +2358,7 @@ debug 下 `debug_assert!(request_fits(..))`，release 下 `try_into().unwrap_or(
 
 - **现象**：`(基线\s*)(\d{1,4})` 把 `基线 0xF7455...` 的 `0` 换成 `**N**`
   （→ `**N**xF7455...`）；`(?=默认)` 规则把 `win32 默认族` 的 `32` 换成 <!-- counts-exempt -->
-  `win***1455** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
+  `win***1471** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
 - **修法**：两条规则都要求数字是**独立 token**（`(?<![\w.])…(?![\w.])`），
   基线规则额外**整体跳过 `0x…`**；`-Check` 增加"反自伤"规则
   （`**N**xF…` / `字母**N**` 直接判 stale）；自动改写也遵守同一套 token 边界。

@@ -49,6 +49,8 @@ pub mod window;
 #[cfg(unix)]
 /// Xauthority 读取（用于连接需认证的 X server）。
 pub mod xauth;
+/// **XDND 拖放接收端**：协议常量、URI 列表解析与事件构造（纯函数，宿主机可测）。
+pub mod xdnd;
 
 pub use decode::{decode_event, DecodeError, X11Event};
 pub use encode::{

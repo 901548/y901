@@ -92,6 +92,23 @@ pub enum X11Event {
         /// 被销毁的窗口
         window: u32,
     },
+    /// **SelectionNotify（事件码 31）**：一次 `ConvertSelection` 的结果。
+    ///
+    /// 谁需要它：XDND 拖放要先把 `XdndSelection` 转成 `text/uri-list`
+    ///（两次往返的第二步），转换完成后服务器发这个事件，然后才去读属性。
+    /// 剪贴板那条路走的是自己的连接（`clipboard.rs`），不经过这里。
+    SelectionNotify {
+        /// 请求方窗口（通常是我们的窗口自己）。
+        requestor: u32,
+        /// 被转换的 selection（XDND 下是 `XdndSelection`）。
+        selection: u32,
+        /// 目标格式（XDND 下是 `text/uri-list`）。
+        target: u32,
+        /// 数据被写进了哪个属性（**0 = 转换失败**，此时不要读属性）。
+        property: u32,
+        /// 转换时用的时间戳。
+        time: u32,
+    },
     /// 客户端消息（窗口管理器通知，如 `WM_DELETE_WINDOW`）
     ClientMessage {
         /// 事件窗口
@@ -192,6 +209,15 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
         event_code::DESTROY_NOTIFY => X11Event::Destroy {
             event: ev(4),
             window: ev(8),
+        },
+        event_code::SELECTION_NOTIFY => X11Event::SelectionNotify {
+            // 布局（X11 规范 "SelectionNotify"）：
+            //   4-7 requestor / 8-11 selection / 12-15 target / 16-19 property / 20-23 time
+            requestor: ev(4),
+            selection: ev(8),
+            target: ev(12),
+            property: ev(16),
+            time: ev(20),
         },
         event_code::CLIENT_MESSAGE => X11Event::ClientMessage {
             window: ev(4),
