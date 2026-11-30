@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WASM smoke</title>
+  <style>
+    html, body { margin: 0; background: #111; }
+    /* **固定 CSS 尺寸**：这个页面就是用来验证"设备像素 = CSS × dpr"的，不能用 vw/vh。 */
+    #y901-canvas {
+      display: block;
+      width: 400px;
+      height: 300px;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="400" height="300"></canvas>
+  <script type="module">
+    import init, { y901_start } from './pkg/y901_shell.js';
+
+    // 把实测到的背存储尺寸与 dpr 写进 `document.title`：
+    // 无头浏览器用 `--dump-dom` 就能读到，不需要 CDP / puppeteer。
+    function report(tag) {
+      const c = document.getElementById('y901-canvas');
+      document.title = `SMOKE ${tag} W=${c.width} H=${c.height} DPR=${window.devicePixelRatio}`;
+    }
+
+    try {
+      await init({ module_or_path: './pkg/y901_shell_bg.wasm' });
+      y901_start();
+      // `apply_pending()` 在**第一帧**里才同步尺寸，所以等两帧再报。
+      requestAnimationFrame(() => requestAnimationFrame(() => report('OK')));
+      setTimeout(() => report('LATE'), 3000);
+    } catch (e) {
+      document.title = `SMOKE FAIL ${e && (e.message || e)}`;
+    }
+  </script>
+</body>
+</html>

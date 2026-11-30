@@ -1,0 +1,33 @@
+# Tier 3（Web/WASM）端到端冒烟 —— 2026-11-30（首次在真浏览器里跑通）
+# 机器：Windows 10 + Chrome（--headless=new）；python 3 起本地静态服务
+# 脚本：scripts/web-smoke.ps1（构建 → 服务 → 截图 → 像素判据 + DPI 断言）
+
+# 1) 主页面渲染（www/index.html）
+#    cargo build -p y901-shell --release --target wasm32-unknown-unknown  -> EXIT 0
+#    wasm-bindgen target/wasm32-unknown-unknown/release/y901_shell.wasm -> www/pkg  -> EXIT 0
+#      www/pkg/y901_shell_bg.wasm = 625,037 B（release）
+#    Chrome --headless=new --window-size=800,600 --virtual-time-budget=20000 --screenshot
+#    像素统计（scripts/png-stats.py）：
+#      size=800x600 pixels=480000 non_background=480000 (100.00%)
+#      top colors: 12141a 212232 / 1a1f26 168767 / 1c1f29 38987 / 293042 21416 / 33425c 18948
+#      VERDICT: PAINTED
+#    结论：wasm 载入、runtime 建立、布局、渲染、上屏**全链路在浏览器里真的跑通了**。
+
+# 2) HiDPI 断言（www/smoke.html，CSS 固定 400x300）
+#    Chrome --headless=new --force-device-scale-factor=2 --dump-dom
+#    document.title 实测：SMOKE OK/LATE W=800 H=600 DPR=2
+#    断言：canvas.width == 400 × dpr == 800，height == 600  -> PASS
+#    这一条直接检验本轮新加的 DPI 代码路径（此前 dpi_scale 恒 1.0）。
+
+# 3) 反证（真伪验证，防止"脚本永远绿"）
+#    把 www/index.html 换成一个没有 canvas 的空白页后重跑：
+#      VERDICT: BLANK (canvas 没画出来)
+#      [web-smoke] FAIL: 画面是空白的
+#      EXIT 1
+#    恢复原页面后重新 PASS。**判据有牙**，不是只打印了一行好话。
+
+# 4) 仍然覆盖不到（如实记）
+#    - 交互序列：点击 / 输入 / IME 组字 / 滚轮方向。需要 CDP（puppeteer/playwright）
+#      或 wasm-bindgen-test；后者已于 2026-11-29 证伪（minicov -> cc 破坏"零 C 依赖"守卫），
+#      故本轮只在**渲染与尺寸**两层做端到端，交互仍靠人工手验。
+#    - 触摸拖拽：需要真实触摸设备或 CDP 合成触摸事件，本轮未做。

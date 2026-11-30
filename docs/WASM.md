@@ -225,6 +225,15 @@ input。
    `plan_upload` / `physical_size` / `copy_rect_into`）、以及脏区裁剪重绘逻辑
    （`tree.rs`，用记录型 `RenderCtx`，不需要 GPU）。
 4. **native 不受影响**：`cargo check --workspace --all-targets` 与 `cargo test --workspace` 必须绿。
+6. **浏览器端到端冒烟（2026-11-30 首次跑通）**：`scripts/web-smoke.ps1`
+   构建 wasm → 起本地静态服务 → Chrome `--headless=new` 截图 → `scripts/png-stats.py`
+   统计非背景像素（< 1% 判 BLANK）。另有一条 **HiDPI 断言**：`www/smoke.html` 用固定
+   CSS 400×300，`--force-device-scale-factor=2` 下背存储必须是 800×600。
+   这补上了此前"只有编译、没有浏览器"的空白；**真伪已做反证**（把页面换成没有 canvas 的
+   空白页 → `VERDICT: BLANK` + EXIT 1）。
+   仍然覆盖不到：点击/输入/IME 等交互序列（那需要 CDP 或 `wasm-bindgen-test`，
+   后者会经 `minicov → cc` 破坏"零 C 依赖"守卫，已实测并回滚）。
+
 5. **绑定 golden test**：已实现（`crates/y901-backend-web/tests/bindings_golden.rs`）。
    native 下把 `bindings.rs` 当**源码快照**断言：56 个 `js_name` 值（含大小写）、
    `Date.now` 命名空间形态、各属性计数（getter/setter/constructor/indexing_setter/structural）、

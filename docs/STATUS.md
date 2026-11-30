@@ -57,11 +57,25 @@
   `releasePointerCapture` / `devicePixelRatio`（getter 35 个、`js_name` 56 个）。
 - wasm32：`y901-backend-web` 与 `y901-shell` 均 `cargo check --target wasm32-unknown-unknown` 通过。
 
+### 5 浏览器端到端：T3 第一次"真的在浏览器里跑通"
+
+新增 `scripts/web-smoke.ps1`：`cargo build` → `wasm-bindgen` → `python -m http.server` →
+Chrome `--headless=new --screenshot` → `scripts/png-stats.py` 统计非背景像素。
+
+| 断言 | 实测 |
+|---|---|
+| 主页面真的画了东西 | 800×600 非背景像素 **100%**，前五色全是主题色（`#12141a` / `#1a1f26` / …） |
+| HiDPI 背存储 | CSS 400×300 + `--force-device-scale-factor=2` → `canvas.width=800 height=600`，`dpr=2` |
+| 反证（页面换成无 canvas 的空白页） | `VERDICT: BLANK` + **EXIT 1** |
+
+这是 T3 第一次有"浏览器里跑过"的证据。**仍然覆盖不到交互序列**（点击/输入/IME），
+那需要 CDP 或 `wasm-bindgen-test`（后者已经证伪：`minicov → cc` 破坏"零 C 依赖"守卫）。
+
 ### 5 仍然缺的（如实记）
 
 | 项 | 状态 |
 |---|---|
-| 浏览器端到端验证 | **仍缺**。`wasm-bindgen-test` 会经 `minicov → cc` 破坏"零 C 依赖"守卫，已试过并回滚；DOM 行为只能靠真机浏览器手验 |
+| 浏览器端到端验证 | **冒烟已做**（`scripts/web-smoke.ps1`：渲染 + HiDPI + 反证）；**交互序列（点击/输入/IME）仍缺** |
 | `keyup` | **仍缺**，且是**框架级**缺口：`RawEvent` 没有 `KeyUp` 变体，三个后端都没有 |
 | 剪贴板 / FileDrop | 仍未接（`navigator.clipboard` / DOM `drop`） |
 
