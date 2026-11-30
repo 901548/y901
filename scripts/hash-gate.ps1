@@ -96,6 +96,15 @@ $storedHash = ($stored -split ' ' | Where-Object { $_ -like 'hash=*' }) -replace
 $storedSize = ($stored -split ' ' | Where-Object { $_ -like 'size=*' }) -replace '^size=', ''
 
 if ($storedHash -eq $hash) {
+    # **基线里记录尺寸也必须核对**（2026-11-30 实测抓到的漏洞）：
+    # 旧实现只看哈希就 exit 0，于是把基线改成 `size=999x999`（哈希不动）依然 PASS ——
+    # 文件里那句 `size=` 变成了"写了但没人验"的装饰。
+    # 现在尺寸不一致就报 2（"可解释的差异"），提示用 -Update 刷新，保持基线与事实一致。
+    if ($storedSize -ne $size) {
+        Write-Host "[hash-gate] 不通过：哈希一致，但基线记录的客户区尺寸（$storedSize）与当前（$size）不符。"
+        Write-Host '              说明基线文件过期（或被人只改了哈希没改尺寸）。用 -Update 刷新基线。'
+        exit 2
+    }
     Write-Host "[hash-gate] 通过：哈希与基线一致（$hash，客户区 $size）"
     exit 0
 }
