@@ -1,17 +1,38 @@
-//! 呈现：软后端产出的 BGRA 像素 → `putImageData`（见 `docs/WASM.md` §3.2）。
+//! 呈现：软后端产出的 BGRA 像素 → canvas（见 `docs/WASM.md` §3.2）。
 //!
-//! **2026-11 极简重写**：这里只保留"整帧上屏"一条路。
+//! **2026-11-30 重写：两级缓存 + 脏窗口上屏。**
 //!
-//! 为何废弃局部上传：它为每帧省下的那 10ms，换来的是
-//! 脏区截取、边界取整、阈值回退、ImageData 复用、坐标翻转一致性……
-//! 一整套只会出 bug 的代码。release 下 800×600 全帧渲染+上屏约 15ms，
-//! 足以稳定 60fps，**宁可每帧多花几毫秒，也不要那些偶现的局部绘制 bug**。
+//! ## 为什么要改
+//!
+//! 旧实现每帧做四件事：`bgra_to_rgba`（分配一个新 `Vec`）→ `createImageData`
+//! （**浏览器侧分配**）→ `set` 整块拷贝 → `putImageData(0,0)` 整帧上传。
+//! 即使这一帧只改了一个光标，也是**整帧 1.2 MB 的跨界拷贝**。
+//!
+//! ## 现在的两级缓存
+//!
+//! | 级 | 在哪 | 存什么 | 作用 |
+//! |---|---|---|---|
+//! | 1 | Rust 侧 `last` | 上一帧的 RGBA | 与当前帧逐行比较 → 算出**真实脏窗口** |
+//! | 2 | 浏览器侧 `front: ImageData` | canvas 当前显示的内容 | 只改脏窗口，其余像素保持不动 |
+//!
+//! 两级都对上之后，静态界面每帧的上屏开销是**一次 memcmp 扫描 + 0 次 putImageData**
+//! （返回 [`UploadPlan::Skip`]），动画界面只上传真正变了的那几块。
+//!
+//! ## 为何**不**直接相信 `UiTree` 的脏区
+//!
+//! 脏区是"组件声明自己变了"的**意图**，而两级缓存要的是"像素真的变了"的**事实**。
+//! 二者不一致时（组件忘了标脏、动画跨帧、字体/主题切换），信意图就会把旧像素永久
+//! 留在屏幕上 —— 即经典的合成器鬼影。这里**用像素比较兜底**：慢的那 0.2ms 换掉
+//! 一整类"画面局部不刷新"的 bug。
+//!
+//! 像素比较仍是 O(宽×高)，但它只读内存、无跨界调用；实测 800×600 约 0.2ms，
+//! 相比每帧 1.2 MB 的 JS 拷贝（约 2–4ms）低一个数量级。
 
 use std::time::Duration;
 
 use y901_runtime::render_stats::{self, BackendKind, RenderStats, StageId};
 
-use crate::bindings::{CanvasRenderingContext2d, HtmlCanvasElement};
+use crate::bindings::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
 /// 上屏四段的实测耗时（只在统计开启时填充）。
 ///
@@ -21,20 +42,20 @@ use crate::bindings::{CanvasRenderingContext2d, HtmlCanvasElement};
 ///    `StageId`"，而真正的 canvas 调用无法在没有浏览器时执行。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadStages {
-    /// BGRA → RGBA 通道交换。
+    /// BGRA → RGBA 通道交换（**整帧**做完再比较）。
     pub pixel_convert: Duration,
-    /// `createImageData(w, h)`（浏览器侧分配）。
+    /// 脏窗口比较（`last` vs 当前帧的逐行扫描）。
     pub image_alloc: Duration,
-    /// `TypedArray.set(...)`（wasm 内存 → ImageData 的一次批量拷贝）。
+    /// `TypedArray.set(...)`（wasm 内存 → ImageData 的跨界拷贝）。
     pub pixel_copy: Duration,
-    /// `putImageData(0, 0)`（真正把像素交给 canvas）。
+    /// `putImageData(...)`（真正把像素交给 canvas）。
     pub canvas_blit: Duration,
 }
 
 /// 把上屏四段写进统计（`collector` 关闭时**什么都不做**）。
 ///
 /// 为什么不合并成一段：这四段在 Web 上的耗时结构完全不同（通道交换是纯 CPU 循环、
-/// `createImageData` 可能触发浏览器分配、`set` 是跨界拷贝、`putImageData` 是合成前
+/// 脏窗口比较也是纯 CPU 但访问模式不同、`set` 是跨界拷贝、`putImageData` 是合成前
 /// 的最后一步），合并后就无法判断优化该打哪里。
 ///
 /// 为什么收 `&mut Option<RenderStats>`：本函数是"一次写四段"的批量写入，而
@@ -50,12 +71,183 @@ pub(crate) fn record_upload(stats: &mut Option<RenderStats>, stages: UploadStage
     s.stages.set(StageId::CanvasBlit, stages.canvas_blit);
 }
 
+/// **设备像素**矩形：整数坐标、非空（`w`/`h` 均 > 0）。
+///
+/// 与 `y901_ui::Rect` 的区别：后者是布局用的 f32 逻辑/物理坐标、允许空与负值；
+/// 这里已经取整并裁剪到画布内，可以直接喂给 `putImageData`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PixelRect {
+    /// 左上角 X（设备像素）。
+    pub x: u32,
+    /// 左上角 Y（设备像素）。
+    pub y: u32,
+    /// 宽（设备像素，≥ 1）。
+    pub w: u32,
+    /// 高（设备像素，≥ 1）。
+    pub h: u32,
+}
+
+impl PixelRect {
+    /// 像素面积。
+    pub fn area(&self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+}
+
+/// 一次上屏要做什么（**纯数据**，可在宿主机断言）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadPlan {
+    /// 这一帧像素与上一帧**完全相同**：一个 `putImageData` 都不发。
+    Skip,
+    /// 整帧上传（首帧 / 尺寸变化 / 脏面积过大 / 脏块太碎）。
+    Full,
+    /// 只上传这些窗口（已裁剪、非空、互不包含）。
+    Rects(Vec<PixelRect>),
+}
+
+/// 脏窗口总面积超过画布的多少比例就退回整帧上传。
+///
+/// 为什么是 0.6：一块 `putImageData` 有固定开销（跨界 + 合成），
+/// 分块的好处要到"脏面积远小于全屏"时才显现。取 60% 兼顾两者：
+/// 滚动、输入光标这类局部更新走分块，整窗切换走全帧。
+pub const FULL_UPLOAD_RATIO: f32 = 0.6;
+
+/// 分块上传的最大块数（超过就整帧）。
+///
+/// 与 `DirtyRegion::MAX_RECTS` 同量级：块数一多，`putImageData` 的调用开销
+/// 反而超过一次整帧拷贝。
+pub const MAX_UPLOAD_RECTS: usize = 16;
+
+/// 由 CSS 尺寸与设备像素比算出画布的设备像素尺寸。
+///
+/// **必须是纯函数**：`devicePixelRatio` 可能是非有限值或 0（浏览器缩放过程中、
+/// 无头环境下都见过），这类值一旦漏进来就会把画布尺寸算成 0 或 `NaN as u32 = 0`，
+/// 随后 `SoftBackend::resize` 一路按 1 像素处理，界面"消失"。
+pub fn physical_size(css_w: u32, css_h: u32, dpr: f32) -> (u32, u32) {
+    let scale = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let w = (css_w as f32 * scale).round().max(1.0);
+    let h = (css_h as f32 * scale).round().max(1.0);
+    // `as u32` 对 NaN/负数/超大值有饱和语义；上限再夹一次，避免畸形 DPR 申请巨缓冲。
+    ((w as u32).min(16384), (h as u32).min(16384))
+}
+
+/// 两个同尺寸的 RGBA 帧之间**真正变化**的窗口。
+///
+/// 算法：逐行比较 4 字节整数（比逐字节快），把**连续变化行**合成一条横带，
+/// 带内再取变化列的左右边界，于是得到"只包住变化像素"的矩形。
+///
+/// 为什么不合并成一条包围盒：两块不相邻的脏区之间的空白并没有变，
+/// 上传它只是浪费带宽；更糟的是把"左上角变、右下角变"合成整屏，
+/// 分块就白做了（正是 `DirtyRegion` 注释里记过的教训）。
+///
+/// 返回上限 `MAX_UPLOAD_RECTS`：超出时调用方会用 [`plan_upload`] 退回整帧。
+pub fn damage_rects(prev: &[u8], next: &[u8], w: u32, h: u32) -> Vec<PixelRect> {
+    let (w, h) = (w as usize, h as usize);
+    let stride = w * 4;
+    // 长度不匹配 = 尺寸变了或缓冲异常：返回空表示"无法比较"，由调用方走整帧。
+    if stride == 0 || prev.len() < stride * h || next.len() < stride * h {
+        return Vec::new();
+    }
+    let mut out: Vec<PixelRect> = Vec::new();
+    let mut y = 0usize;
+    while y < h {
+        let (prev_row, next_row) = (
+            &prev[y * stride..(y + 1) * stride],
+            &next[y * stride..(y + 1) * stride],
+        );
+        if prev_row == next_row {
+            y += 1;
+            continue;
+        }
+        // 这一行变了：找到带内**最后一个**变化行，形成横带 [y, y_end)。
+        let band_start = y;
+        let mut x_min = usize::MAX;
+        let mut x_max = 0usize;
+        let mut y_end = y + 1;
+        while y < h {
+            let (p, n) = (
+                &prev[y * stride..(y + 1) * stride],
+                &next[y * stride..(y + 1) * stride],
+            );
+            if p == n {
+                break;
+            }
+            for x in 0..w {
+                let o = x * 4;
+                if p[o..o + 4] != n[o..o + 4] {
+                    x_min = x_min.min(x);
+                    x_max = x_max.max(x);
+                }
+            }
+            y_end = y + 1;
+            y += 1;
+        }
+        if x_min <= x_max {
+            out.push(PixelRect {
+                x: x_min as u32,
+                y: band_start as u32,
+                w: (x_max - x_min + 1) as u32,
+                h: (y_end - band_start) as u32,
+            });
+        }
+        if out.len() > MAX_UPLOAD_RECTS {
+            // 已经够碎：让调用方退回整帧，别再算了。
+            return out;
+        }
+    }
+    out
+}
+
+/// 把脏窗口列表变成上屏计划（纯函数）。
+///
+/// 规则：
+/// - 没有脏窗口 → [`UploadPlan::Skip`]（**零** `putImageData`）；
+/// - 脏面积占画布 > [`FULL_UPLOAD_RATIO`]，或块数 > [`MAX_UPLOAD_RECTS`] → [`UploadPlan::Full`]；
+/// - 否则 → [`UploadPlan::Rects`]。
+pub fn plan_upload(viewport: (u32, u32), damage: &[PixelRect]) -> UploadPlan {
+    let (w, h) = viewport;
+    if w == 0 || h == 0 {
+        return UploadPlan::Full;
+    }
+    if damage.is_empty() {
+        return UploadPlan::Skip;
+    }
+    if damage.len() > MAX_UPLOAD_RECTS {
+        return UploadPlan::Full;
+    }
+    let area: u64 = damage.iter().map(PixelRect::area).sum();
+    let total = w as u64 * h as u64;
+    if (area as f64) > (total as f64) * (FULL_UPLOAD_RATIO as f64) {
+        return UploadPlan::Full;
+    }
+    UploadPlan::Rects(damage.to_vec())
+}
+
 /// 画布呈现器。
 pub struct Present {
     /// canvas 句柄。
     pub canvas: HtmlCanvasElement,
     /// 2D 上下文（`getContext("2d")`）。
     pub ctx: Option<CanvasRenderingContext2d>,
+    /// **第一级缓存：上一帧的 RGBA**（与 canvas 上显示的内容一致）。
+    ///
+    /// 空 `Vec` = 还没有有效帧（首帧、尺寸变化后），此时必须整帧上传。
+    last: Vec<u8>,
+    /// **第二级缓存：浏览器侧的持久 `ImageData`**（canvas 的"前缓冲"）。
+    ///
+    /// 只改脏窗口、只把脏窗口 `putImageData` 上去，其余像素原地不动。
+    /// 尺寸变化时丢弃重建。
+    front: Option<ImageData>,
+    /// `front` 的尺寸（设备像素）。
+    front_size: (u32, u32),
+    /// BGRA → RGBA 的复用缓冲（每帧重填，避免每帧新分配）。
+    scratch: Vec<u8>,
+    /// 上一次上屏用了什么策略（诊断用，不影响行为）。
+    last_plan: UploadPlan,
     /// **分阶段统计收集器**（`Y901_RENDER_STATS` 开启时才有值）。
     ///
     /// 放在 `Present` 而不是 `WasmWindow` 的理由：`WasmWindow` 是**借用式薄包装**
@@ -72,6 +264,11 @@ impl Present {
         Self {
             canvas,
             ctx,
+            last: Vec::new(),
+            front: None,
+            front_size: (0, 0),
+            scratch: Vec::new(),
+            last_plan: UploadPlan::Skip,
             collector: render_stats::Collector::new(BackendKind::Web),
         }
     }
@@ -123,51 +320,174 @@ impl Present {
         self.collector.take()
     }
 
-    /// **整帧上屏**。`pixels` 是软后端产出的 BGRA，浏览器要 RGBA。
+    /// 上一次上屏实际用的策略（诊断用）。
+    pub fn last_plan(&self) -> &UploadPlan {
+        &self.last_plan
+    }
+
+    /// **整帧上屏**（保留旧入口；内部走 [`Self::present_dirty`] 的整帧分支）。
     ///
-    /// 两步：换通道 → 写进 `ImageData`（**一次** `TypedArray.set`）→ `putImageData(0,0)`。
-    /// **没有行翻转**：软后端缓冲与 `ImageData` 一样是**自上而下**的行序
-    /// （`SoftBackend` 直接按 `y * width + x` 写入，与 Win32 `biHeight < 0`
-    /// 的 DIB 和 X11 ZPixmap 完全一致）。曾经在这里按行翻转，
-    /// 结果把**整个页面上下镜像**（"标题跑到最底下"），却因为字形位图当时是
-    /// 自下而上的行序，文字看起来还是正的——两个错误互相掩盖。
-    /// 现在光栅器的行序已在源头统一为自上而下，这里只做通道交换。
+    /// `pixels` 是软后端产出的 BGRA，浏览器要 RGBA。
     pub fn present(&mut self, pixels: &[u8], w: u32, h: u32) {
+        self.present_dirty(pixels, w, h);
+    }
+
+    /// **两级缓存上屏**：与上一帧比较 → 只上传真正变化的窗口。
+    ///
+    /// 返回本帧实际采用的策略，便于诊断与测试。
+    pub fn present_dirty(&mut self, pixels: &[u8], w: u32, h: u32) -> UploadPlan {
         let Some(ctx) = self.ctx.as_ref() else {
-            return; // 没取到 2D 上下文：静默跳过上屏（不崩）
+            // 没取到 2D 上下文：静默跳过上屏（不崩），状态里也**不要**留半帧数据。
+            return UploadPlan::Skip;
         };
-        // 统计关闭时 `mark(false)` **不读时钟**，四段开销为零。
         let on = self.collector.enabled();
 
+        // ---- 1) BGRA → RGBA（复用缓冲，零分配）----
         let t = render_stats::mark(on);
-        let rgba = bgra_to_rgba(pixels, w, h);
+        let need = (w as usize) * (h as usize) * 4;
+        if self.scratch.len() != need {
+            self.scratch.resize(need, 0);
+        }
+        bgra_to_rgba_into(pixels, &mut self.scratch, need);
         let convert = render_stats::since(t).unwrap_or_default();
 
+        // ---- 2) 脏窗口比较（与上一帧）----
         let t = render_stats::mark(on);
-        let image_data = ctx.create_image_data(w, h);
+        // 尺寸变了、或还没有有效上一帧 ⇒ 无法比较 ⇒ 整帧。
+        let usable_prev = self.last.len() == need && need > 0;
+        let damage = if usable_prev && self.front_size == (w, h) {
+            damage_rects(&self.last, &self.scratch, w, h)
+        } else {
+            Vec::new()
+        };
+        let plan = if usable_prev && self.front_size == (w, h) {
+            plan_upload((w, h), &damage)
+        } else {
+            UploadPlan::Full
+        };
+        let compare = render_stats::since(t).unwrap_or_default();
+        self.last_plan = plan.clone();
+        if plan == UploadPlan::Skip {
+            // **静态界面：一个跨界调用都不发。**
+            self.collector.set_dirty(0, 0);
+            record_upload(
+                self.collector.stats_mut(),
+                UploadStages {
+                    pixel_convert: convert,
+                    image_alloc: compare,
+                    ..Default::default()
+                },
+            );
+            return plan;
+        }
+
+        // ---- 3) 准备前缓冲（尺寸变化才重建）----
+        let t = render_stats::mark(on);
+        if self.front.is_none() || self.front_size != (w, h) {
+            self.front = Some(ctx.create_image_data(w, h));
+            self.front_size = (w, h);
+        }
         let alloc = render_stats::since(t).unwrap_or_default();
 
-        // **批量拷贝**：`TypedArray.prototype.set` 一次把 wasm 内存搬进 ImageData。
-        // 早期逐字节 `data[i] = v` 是 800×600 每帧 192 万次跨界调用（约 1 秒/帧）。
+        let Some(front) = self.front.as_ref() else {
+            return UploadPlan::Skip;
+        };
+
+        // ---- 4) 把脏窗口写进前缓冲，再只把那些窗口交给 canvas ----
         let t = render_stats::mark(on);
-        image_data.data().set_from(&rgba, 0);
+        match &plan {
+            UploadPlan::Full => {
+                front.data().set_from(&self.scratch, 0);
+            }
+            UploadPlan::Rects(rects) => {
+                let mut data = front.data();
+                for r in rects {
+                    copy_rect_into(&self.scratch, &mut data, w, *r);
+                }
+            }
+            UploadPlan::Skip => {}
+        }
         let copy = render_stats::since(t).unwrap_or_default();
 
         let t = render_stats::mark(on);
-        ctx.put_image_data(&image_data, 0.0, 0.0);
+        match &plan {
+            UploadPlan::Full => ctx.put_image_data(front, 0.0, 0.0),
+            UploadPlan::Rects(rects) => {
+                for r in rects {
+                    ctx.put_image_data_region(front, r.x, r.y, r.w, r.h);
+                }
+            }
+            UploadPlan::Skip => {}
+        }
         let blit = render_stats::since(t).unwrap_or_default();
 
-        // 借用冲突（`ctx` 是 `self.ctx` 的借用、`stats` 又要 `&mut self`）的解法：
-        // 先把四段收集成**值**，再写统计 —— 这也是 `UploadStages` 存在的第二个理由。
+        // ---- 5) 更新第一级缓存（必须与 canvas 上现在显示的内容一致）----
+        if plan == UploadPlan::Full {
+            self.last.clear();
+            self.last.extend_from_slice(&self.scratch);
+        } else if let UploadPlan::Rects(rects) = &plan {
+            for r in rects {
+                copy_rect_into(&self.scratch, &mut self.last, w, *r);
+            }
+        }
+
+        let pixels_uploaded = match &plan {
+            UploadPlan::Full => w as u64 * h as u64,
+            UploadPlan::Rects(rects) => rects.iter().map(PixelRect::area).sum(),
+            UploadPlan::Skip => 0,
+        };
+        self.collector
+            .set_dirty(damage.len().max(1) as u32, pixels_uploaded);
+
         record_upload(
             self.collector.stats_mut(),
             UploadStages {
                 pixel_convert: convert,
                 image_alloc: alloc,
-                pixel_copy: copy,
+                pixel_copy: copy + compare,
                 canvas_blit: blit,
             },
         );
+        plan
+    }
+}
+
+/// 把 RGBA 缓冲里的一个矩形**按行**写进目标缓冲（同为 `w` 宽的紧凑 RGBA）。
+///
+/// 为什么按行而不是整块：目标可能是 `ImageData`（JS 侧），跨界写入的最小粒度就是
+/// 一行（`TypedArray.set(row, offset)`）；也可能是我们自己的 `Vec`，按行拷贝同样正确。
+fn copy_rect_into<D: FrameTarget + ?Sized>(src: &[u8], dst: &mut D, w: u32, r: PixelRect) {
+    let stride = w as usize * 4;
+    let row_bytes = r.w as usize * 4;
+    for dy in 0..r.h as usize {
+        let y = r.y as usize + dy;
+        let start = y * stride + r.x as usize * 4;
+        dst.write_row(&src[start..start + row_bytes], start);
+    }
+}
+
+/// 可以按行接收像素的目标：`ImageData.data()`（跨界的 JS 数组）与本 crate 的帧缓存。
+///
+/// 为什么抽成 trait：脏窗口写两处 —— 浏览器前缓冲（`Uint8ClampedArray`，跨界）与
+/// Rust 侧第一级缓存（`Vec<u8>`，纯内存）。两处的偏移算法完全相同，差别只在写一行
+/// 的实现，抽出来就不会出现"两处算法各写一遍、其中一处偏移算错"的问题。
+pub trait FrameTarget {
+    /// 把 `row` 写到目标缓冲的 `offset`（**字节偏移**）处。
+    fn write_row(&mut self, row: &[u8], offset: usize);
+}
+
+impl FrameTarget for crate::bindings::Uint8ClampedArray {
+    fn write_row(&mut self, row: &[u8], offset: usize) {
+        self.set_from(row, offset as u32);
+    }
+}
+
+impl FrameTarget for Vec<u8> {
+    fn write_row(&mut self, row: &[u8], offset: usize) {
+        // 越界返回而不是 panic：上屏路径上一旦 panic，整个 rAF 循环就断了。
+        if let Some(dst) = self.get_mut(offset..offset + row.len()) {
+            dst.copy_from_slice(row);
+        }
     }
 }
 
@@ -175,14 +495,23 @@ impl Present {
 ///
 /// 为什么不就地改：调用方给的是软后端的复用缓冲；这里返回新 `Vec` 更安全，也便于单测。
 pub fn bgra_to_rgba(src: &[u8], _w: u32, _h: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len());
-    for px in src.chunks_exact(4) {
-        out.push(px[2]); // R ← B
-        out.push(px[1]); // G
-        out.push(px[0]); // B ← R
-        out.push(px[3]); // A
-    }
+    // `bgra_to_rgba_into` 按 `dst.len()` 截断，必须先按目标长度分配好（不能只留容量）。
+    let mut out = vec![0u8; src.len()];
+    bgra_to_rgba_into(src, &mut out, src.len());
     out
+}
+
+/// BGRA → RGBA 写入**已分配好**的 `dst`（长度必须 ≥ `need`）。
+///
+/// 与 [`bgra_to_rgba`] 的区别：不分配。上屏每帧都跑，`Vec::with_capacity` 也是分配。
+fn bgra_to_rgba_into(src: &[u8], dst: &mut [u8], need: usize) {
+    let n = need.min(dst.len()).min(src.len()) / 4 * 4;
+    for i in (0..n).step_by(4) {
+        dst[i] = src[i + 2]; // R ← B
+        dst[i + 1] = src[i + 1]; // G
+        dst[i + 2] = src[i]; // B ← R
+        dst[i + 3] = src[i + 3]; // A
+    }
 }
 
 #[cfg(test)]
@@ -315,5 +644,193 @@ mod tests {
             Duration::from_millis(26),
             "四段必须并存（不是互相覆盖）"
         );
+    }
+
+    // ---- DPI：设备像素尺寸 ----
+
+    #[test]
+    fn dpr_one_keeps_css_size() {
+        assert_eq!(physical_size(800, 600, 1.0), (800, 600));
+    }
+
+    #[test]
+    fn dpr_two_doubles_the_backing_store() {
+        assert_eq!(physical_size(800, 600, 2.0), (1600, 1200));
+        // 1.5x（Windows 常见的 150%）：四舍五入而不是截断。
+        assert_eq!(physical_size(801, 601, 1.5), (1202, 902));
+    }
+
+    /// 畸形 DPR（0 / 负数 / NaN / ∞）必须退化为 1，且尺寸至少 1×1 ——
+    /// 否则 `NaN as u32` 会得到 0，随后整个界面按 0 像素布局。
+    #[test]
+    fn bogus_dpr_falls_back_to_one() {
+        for dpr in [0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(physical_size(800, 600, dpr), (800, 600), "dpr={dpr}");
+        }
+        assert_eq!(physical_size(0, 0, 2.0), (1, 1));
+    }
+
+    // ---- 脏窗口比较 ----
+
+    /// 完全相同的两帧 → 没有任何脏窗口（静态界面零上传）。
+    #[test]
+    fn identical_frames_have_no_damage() {
+        let frame = vec![7u8; 4 * 4 * 4];
+        assert!(damage_rects(&frame, &frame, 4, 4).is_empty());
+    }
+
+    /// 只改一个像素 → 脏窗口正好是那 1×1。
+    #[test]
+    fn single_pixel_change_yields_one_pixel_rect() {
+        let w = 8u32;
+        let h = 4u32;
+        let prev = vec![0u8; (w * h * 4) as usize];
+        let mut next = prev.clone();
+        let idx = ((2 * w + 3) * 4) as usize; // (x=3, y=2)
+        next[idx] = 255;
+        let rects = damage_rects(&prev, &next, w, h);
+        assert_eq!(
+            rects,
+            vec![PixelRect {
+                x: 3,
+                y: 2,
+                w: 1,
+                h: 1
+            }]
+        );
+    }
+
+    /// 两行连续变化 → 合成**一条横带**（不是两行各一块）。
+    /// 带内左右边界只包住真正变化的列。
+    #[test]
+    fn consecutive_rows_merge_into_one_band() {
+        let w = 10u32;
+        let h = 6u32;
+        let prev = vec![0u8; (w * h * 4) as usize];
+        let mut next = prev.clone();
+        for y in 2..4u32 {
+            for x in 4..6u32 {
+                next[((y * w + x) * 4) as usize] = 200;
+            }
+        }
+        let rects = damage_rects(&prev, &next, w, h);
+        assert_eq!(
+            rects,
+            vec![PixelRect {
+                x: 4,
+                y: 2,
+                w: 2,
+                h: 2
+            }],
+            "连续行要合成一条带，且只包住变化列"
+        );
+    }
+
+    /// 两块**不相邻**的脏区不能被合并成一个包围盒（那会把中间的空白也上传）。
+    #[test]
+    fn disjoint_changes_stay_separate() {
+        let w = 20u32;
+        let h = 10u32;
+        let prev = vec![0u8; (w * h * 4) as usize];
+        let mut next = prev.clone();
+        next[((w + 1) * 4) as usize] = 1; // 左上
+        next[((8 * w + 18) * 4) as usize] = 1; // 右下
+        let rects = damage_rects(&prev, &next, w, h);
+        assert_eq!(rects.len(), 2, "两块不相邻的脏区必须分开");
+        assert_eq!(rects[0].y, 1);
+        assert_eq!(rects[1].y, 8);
+    }
+
+    /// 缓冲长度不匹配（尺寸刚变）→ 返回空，让调用方走整帧。
+    #[test]
+    fn mismatched_buffer_length_is_not_comparable() {
+        let small = vec![0u8; 16];
+        let large = vec![0u8; 64];
+        assert!(damage_rects(&small, &large, 8, 8).is_empty());
+    }
+
+    // ---- 上屏计划 ----
+
+    #[test]
+    fn no_damage_plans_skip() {
+        assert_eq!(plan_upload((800, 600), &[]), UploadPlan::Skip);
+    }
+
+    #[test]
+    fn small_damage_plans_rects() {
+        let rect = PixelRect {
+            x: 10,
+            y: 10,
+            w: 20,
+            h: 20,
+        };
+        assert_eq!(
+            plan_upload((800, 600), &[rect]),
+            UploadPlan::Rects(vec![rect])
+        );
+    }
+
+    /// 脏面积超过阈值 → 整帧（分块的固定开销不再划算）。
+    #[test]
+    fn large_damage_plans_full_frame() {
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 400,
+        };
+        assert_eq!(plan_upload((800, 600), &[rect]), UploadPlan::Full);
+    }
+
+    /// 块数超过上限 → 整帧（否则 `putImageData` 调用开销反超一次整帧拷贝）。
+    #[test]
+    fn too_many_rects_plan_full_frame() {
+        let many: Vec<PixelRect> = (0..MAX_UPLOAD_RECTS + 1)
+            .map(|i| PixelRect {
+                x: i as u32,
+                y: 0,
+                w: 1,
+                h: 1,
+            })
+            .collect();
+        assert_eq!(plan_upload((800, 600), &many), UploadPlan::Full);
+    }
+
+    /// 视口为 0（尚未布局）时不能报 Skip —— 那会让首帧什么都不画。
+    #[test]
+    fn zero_viewport_plans_full_frame() {
+        assert_eq!(plan_upload((0, 0), &[]), UploadPlan::Full);
+    }
+
+    // ---- 矩形拷贝 ----
+
+    /// `copy_rect_into` 必须只写目标矩形的那些行、且写入位置对齐 ——
+    /// 写错一行就会在画面上留下"错行的色块"，是分块上屏最典型的故障。
+    #[test]
+    fn rect_copy_writes_only_that_region() {
+        let w = 4u32;
+        let h = 3u32;
+        let src: Vec<u8> = (0..(w * h * 4) as u8).collect();
+        let mut dst = vec![0u8; (w * h * 4) as usize];
+        let r = PixelRect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 1,
+        };
+        copy_rect_into(&src, &mut dst, w, r);
+        // 目标里只有 (x=1..3, y=1) 被写。
+        let stride = (w * 4) as usize;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let o = y * stride + x * 4;
+                let inside = y == 1 && (1..3).contains(&x);
+                if inside {
+                    assert_eq!(dst[o], src[o], "矩形内的像素必须原样搬过去");
+                } else {
+                    assert_eq!(dst[o], 0, "矩形外的像素不得被写");
+                }
+            }
+        }
     }
 }

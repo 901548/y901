@@ -126,6 +126,41 @@ pub fn to_ui_y(height: f32, y_dom: f32) -> f32 {
     y_dom.clamp(0.0, (height - 1.0).max(0.0))
 }
 
+/// **把一次指针事件换算成框架坐标**（设备像素，已钳制到画布内）。
+///
+/// 三个输入各有来历，缺一不可：
+/// - `dpr`：DOM 给的是 **CSS 像素**，而布局/命中测试全程是**设备像素**
+///   （与 win32 / X11 一致：布局在物理像素上，字号乘 `dpi_scale`）；
+/// - `canvas_h_phys`：画布高度（设备像素），用于 y 方向越界钳制；
+/// - `css_x/css_y`：`PointerEvent.offsetX/offsetY`。
+///
+/// 为什么钳制 x：指针捕获（`setPointerCapture`）期间事件会被路由回 canvas，
+/// 此时 `offsetX` 可以是负值或超过画布宽 —— 不钳制的话，拖动滑块移出右边界会把
+/// 命中测试带到"不存在的列"，控件按负数算进度，表现就是"拖到头后数值乱跳"。
+pub fn pointer_pos(
+    dpr: f32,
+    canvas_w_phys: f32,
+    canvas_h_phys: f32,
+    css_x: f32,
+    css_y: f32,
+) -> (f32, f32) {
+    let scale = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let (x, y) = (css_x * scale, css_y * scale);
+    if !x.is_finite() || !y.is_finite() {
+        return (0.0, 0.0);
+    }
+    let w_max = (canvas_w_phys - 1.0).max(0.0);
+    let h_max = (canvas_h_phys - 1.0).max(0.0);
+    (
+        x.clamp(0.0, w_max),
+        to_ui_y(canvas_h_phys, y).clamp(0.0, h_max),
+    )
+}
+
 /// **统一键盘闸门**：一个 `keydown` 事件到底该不该变成 `RawEvent::KeyDown`。
 ///
 /// 设计变更（重构的核心）：旧实现把 `keydown` 同时挂在 canvas 与隐藏 input 上，
@@ -491,5 +526,41 @@ mod tests {
     fn backspace_works_again_as_soon_as_the_event_says_composition_ended() {
         // "删不掉"回归的直接守卫：compositionend 之后的事件 isComposing=false
         assert!(should_send_keydown(false, "Backspace", false, false, false));
+    }
+
+    // ---- pointer_pos：CSS 像素 → 设备像素 ----
+
+    #[test]
+    fn pointer_pos_scales_css_pixels_by_dpr() {
+        // dpr=2、画布 800×600 设备像素：CSS 坐标 (100, 50) → 设备像素 (200, 100)。
+        assert_eq!(pointer_pos(2.0, 800.0, 600.0, 100.0, 50.0), (200.0, 100.0));
+        // dpr=1：恒等。
+        assert_eq!(pointer_pos(1.0, 800.0, 600.0, 100.0, 50.0), (100.0, 50.0));
+    }
+
+    /// 指针捕获期间 `offsetX/offsetY` 可能落在画布外（负值或越界）：
+    /// 必须钳制到 `[0, 尺寸-1]`，否则命中测试会算到不存在的格子。
+    #[test]
+    fn pointer_pos_clamps_out_of_canvas_coordinates() {
+        // 捕获状态下把指针拖到画布左上方（负值）。
+        assert_eq!(pointer_pos(1.0, 800.0, 600.0, -40.0, -10.0), (0.0, 0.0));
+        // 拖到右下方（越界）。
+        assert_eq!(
+            pointer_pos(1.0, 800.0, 600.0, 5000.0, 5000.0),
+            (799.0, 599.0)
+        );
+    }
+
+    /// 畸形 dpr / 非有限坐标必须退化成安全值，不能把 NaN 带进命中测试。
+    #[test]
+    fn pointer_pos_survives_bogus_inputs() {
+        assert_eq!(pointer_pos(0.0, 800.0, 600.0, 10.0, 20.0), (10.0, 20.0));
+        assert_eq!(
+            pointer_pos(f32::NAN, 800.0, 600.0, 10.0, 20.0),
+            (10.0, 20.0)
+        );
+        assert_eq!(pointer_pos(2.0, 800.0, 600.0, f32::NAN, 20.0), (0.0, 0.0));
+        // 画布尺寸还是 0（首帧还没同步尺寸）时也不能 panic。
+        assert_eq!(pointer_pos(2.0, 0.0, 0.0, 10.0, 20.0), (0.0, 0.0));
     }
 }

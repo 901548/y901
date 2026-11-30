@@ -23,8 +23,8 @@
 |---|---|---|
 | **D1** | 复用 `y901-runtime` 的 `frame_step`，不另写循环 | ✅ 已实现（含 `dt`，见 §8.1） |
 | **D2** | `run()` 立即返回，帧由 rAF 推进 | ✅ 已实现 |
-| **D3** | 呈现用 `putImageData` | ✅ 已实现；每次呈现都转换并上传整帧（见 §3.2） |
-| **D4** | DPI 强制 1.0 | ✅ 已实现（`SoftBackend` 以 `dpi_scale = 1.0` 构造） |
+| **D3** | 呈现用 `putImageData` | ✅ 已实现；**2026-11-30 起两级缓存 + 只上传脏窗口**（见 §3.2） |
+| **D4** | DPI 强制 1.0 → **改为读真实 `devicePixelRatio`** | ✅ 2026-11-30：`canvas.width = CSS × dpr`、`soft.set_dpi_scale(dpr)`、指针坐标 × dpr（见 §3.3） |
 | **D5** | IME 走隐藏 `<input>`，不做候选窗钉位 | ✅ 已实现；候选窗由浏览器绘制，我们不钉位 |
 | **D6** | 只依赖 `wasm-bindgen`，绑定手写 | ✅ 已实现（`bindings.rs` 约 400 行）；绑定 golden test 已实现（见 §5） |
 
@@ -32,8 +32,14 @@
 
 ### 3.1 事件
 
-**canvas 上**绑定：`mousemove` / `mousedown` / `mouseup` / `wheel` / `keydown`。
-**window 上**绑定：`resize`。
+**canvas 上**绑定：`pointerdown` / `pointermove` / `pointerup` / `pointercancel` / `contextmenu` / `wheel`。
+**window 上**绑定：`keydown` / `composition*` / `input` / `blur` / `focus`；canvas 上另挂 `resize`。
+
+**指针用 Pointer Events 而不是 Mouse Events**（2026-11-30 改）：`pointerdown` 时调
+`canvas.setPointerCapture(pointerId)`，之后**拖出画布也能继续收到 move/up** ——
+这正是 Win32 侧 `SetCapture` 解决的同一个坑（审计项 #29：拖出客户区松手 ⇒ 控件永久
+`dragging`）。`pointercancel`（触摸被系统手势抢走）会补一个 `MouseUp`，否则同样
+留下永久拖拽态。事件坐标是 CSS 像素，经 `keys::pointer_pos` 乘 dpr 并钳制到画布内。
 **隐藏 `<input>` 上**绑定：`keydown` / `compositionstart` / `compositionupdate` / `compositionend` / `input`。
 
 **没有 `keyup`**：框架的 `RawEvent` **没有 `KeyUp` 变体**（只有 `KeyDown` / `SystemKeyDown` /
@@ -89,19 +95,36 @@ canvas 上设了 `tabindex="0"` 与 `outline: none`。`window` 的 `focus`/`blur
 
 1. `SoftBackend` 的缓冲是 **BGRA、自上而下**，与 `ImageData` 的行序一致，
    **不翻行**（只换通道 BGRA→RGBA）。
-2. 每次呈现均走**整帧路径**：`bgra_to_rgba(全帧)` → `createImageData(w,h)` →
-   `data.set(bytes)`（一次批量拷贝）→ `putImageData(0,0)`。没有局部矩形上传实现。
+2. **两级缓存**（2026-11-30）：
+   - 一级（Rust 侧 `Present::last`）：上一帧的 RGBA，用来和当前帧逐行比较；
+   - 二级（浏览器侧 `Present::front: ImageData`）：canvas 当前显示的内容，作前缓冲。
+   每帧：`bgra_to_rgba` 进复用缓冲 → `damage_rects` 算出**真实脏窗口** →
+   只把脏窗口写进前缓冲并 `putImageData(img, 0, 0, x, y, w, h)`。
+   像素完全没变（静态界面）返回 `UploadPlan::Skip`：**一个跨界调用都不发**。
+   脏面积 > 60% 或块数 > 16 退回整帧（分块开销不划算）。
+   为何用像素比较而不是信 `UiTree` 的脏区：脏区是"组件声明自己变了"的意图，
+   漏标一次就把旧像素永久留在屏幕上（合成器鬼影）；比较 800×600 约 0.2ms，
+   比每帧 1.2MB 跨界拷贝低一个数量级。
 
 **性能要点**：像素拷贝使用 `TypedArray.prototype.set`（**一次跨界调用**）。
 旧实现逐字节写 `data[i] = v`，800×600×4 = **192 万次跨界调用**。
 
-**重绘策略**：每次需要呈现时先清空软缓冲，再令整棵 UI 树失效并完整重绘，最后上传整帧。
-这避免了“清屏后只绘制脏区”造成的画面丢失；Web 后端没有脏区裁剪绘制或局部上传路径。
+**重绘策略**：渲染仍是"清屏 + 整树重绘"（软光栅器只有整帧缓冲），**局部化只发生在上屏层**。
+这样既避开了"清屏后只绘制脏区"造成的画面丢失，又拿到了"只上传变动窗口"的收益。
 
 ### 3.3 DPI
 
-**`devicePixelRatio` 一律按 1.0 处理，不读真实值。** 画布尺寸 = CSS 尺寸 × 1.0，
-这样 `Y901_TEST_DPI_SCALE=1.0` 的桌面帧与 wasm 帧可逐字节对拍（`hash-gate`）。
+**2026-11-30 起读真实 `window.devicePixelRatio`**（此前恒 1.0，HiDPI 屏上文字发虚）：
+
+| 量 | 单位 | 说明 |
+|---|---|---|
+| `clientWidth/Height` | CSS 像素 | 只用于算设备像素尺寸 |
+| `canvas.width/height` | 设备像素 = CSS × dpr | 像素缓冲与 `tree.layout()` 的尺寸 |
+| `soft.set_dpi_scale(dpr)` | — | 字号 × dpr ⇒ 物理像素栅格化（与 win32 / X11 同语义） |
+| 指针 / 滚轮 | CSS 像素 × dpr | 与布局同一坐标系（`keys::pointer_pos`） |
+
+异常值（0 / 负数 / NaN / ∞）统一退化为 1.0，尺寸至少 1×1
+（`present::physical_size`，带单测）。DPI 或尺寸变化会 `clear_layout_cache()` + 重排 + 全窗标脏。
 
 ### 3.4 节拍
 
@@ -137,7 +160,8 @@ canvas 上设了 `tabindex="0"` 与 `outline: none`。`window` 的 `focus`/`blur
 | `Focus` 事件 | `EventCtx` 的焦点路径生效；`window` 的 `focus`/`blur` 已接线（`should_refocus` 两条件闸门） |
 | `keyup` | **无** `RawEvent::KeyUp`，无法表达"按住/释放" |
 | 字体格式 | 支持 TTF/OTF；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF" |
-| 绑定 golden test | ✅ 已实现（`tests/bindings_golden.rs`，5 条断言锁住 js_name 集合与属性计数） |
+| 绑定 golden test | ✅ 已实现（`tests/bindings_golden.rs`，5 条断言锁住 56 个 `js_name` 值与属性计数） |
+| 拖拽移出画布 | ✅ 2026-11-30 修好（Pointer Capture + `pointercancel` 补 `MouseUp`） |
 | js_sys | 离线环境解析不到，因此 `Object` / `Reflect` 等均未使用，相关能力用手写绑定替代 |
 
 **热重启**：单页单 runtime。要重启必须先调用 `y901_dispose()`（取消 rAF、摘监听器、移除隐藏
@@ -196,11 +220,13 @@ input。
    （含 `--features a11y` 与"PTY 仍在宿主机依赖树里"的反向守卫）。
    wasm32 上 `TerminalWidget` 依然可用，只是 `attach_shell` 返回明确错误、`pump` 恒 false、
    `write` 空操作；宿主用 `feed_vt_for_test` 注入 VT 字节。
-3. **纯函数单测**：事件映射（`keys.rs`）、坐标映射（`to_ui_y`）、通道交换
-   （`present.rs`）与脏区裁剪重绘逻辑（`tree.rs`，用记录型 `RenderCtx`，不需要 GPU）。
+3. **纯函数单测**：事件映射与坐标映射（`keys.rs`：`to_ui_y` / `pointer_pos`）、
+   通道交换与脏窗口比较/上屏计划（`present.rs`：`bgra_to_rgba` / `damage_rects` /
+   `plan_upload` / `physical_size` / `copy_rect_into`）、以及脏区裁剪重绘逻辑
+   （`tree.rs`，用记录型 `RenderCtx`，不需要 GPU）。
 4. **native 不受影响**：`cargo check --workspace --all-targets` 与 `cargo test --workspace` 必须绿。
 5. **绑定 golden test**：已实现（`crates/y901-backend-web/tests/bindings_golden.rs`）。
-   native 下把 `bindings.rs` 当**源码快照**断言：50 个 `js_name` 值（含大小写）、
+   native 下把 `bindings.rs` 当**源码快照**断言：56 个 `js_name` 值（含大小写）、
    `Date.now` 命名空间形态、各属性计数（getter/setter/constructor/indexing_setter/structural）、
    `GLOBAL_WINDOW` 必须是 `thread_local_v2` 静态。改名/删除会直接红。
 

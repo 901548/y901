@@ -1,0 +1,45 @@
+# Tier 3（Web/WASM）能力补强实测（2026-11-30）
+# 机器：Windows 10；target: wasm32-unknown-unknown（rustup 已装）；无浏览器自动化（见末尾欠账）
+
+# 执行（全部在本机跑过，结果照抄）
+# 1) 宿主机单测（纯函数：脏窗口比较 / 上屏计划 / DPI 尺寸 / 指针坐标换算）
+#    cargo test -p y901-backend-web          -> EXIT 0
+#      lib 单测  59 passed / 0 failed        （本轮 42 -> 59，新增 17 条）
+#      golden    5 passed / 0 failed        （js_name 56 个 / getter 35 个）
+# 2) 全仓默认口径
+#    cargo test --workspace --offline --no-fail-fast -> EXIT 0
+#      1450 passed / 0 failed / 71 ignored / 221 targets
+#      --include-ignored -> 1521 passed / 0 failed
+# 3) wasm32 编译（用户真正会走的路径）
+#    cargo check -p y901-backend-web --target wasm32-unknown-unknown -> EXIT 0
+#    cargo check -p y901-shell       --target wasm32-unknown-unknown -> EXIT 0
+# 4) 门禁
+#    pwsh scripts/gate.ps1                            -> EXIT 0
+#      [gate] ok: 1450 tests (>= baseline 1450), 0 failed
+#      [gate] ok: wasm32 test code compiles (backend-web --tests --no-run)
+#      [gate] ok: wasm release artefact 491,254 B (budget 1,048,576 B, baseline 489,759 B)
+#      [gate] ok: end-to-end app pixel baseline （像素哈希不变）
+#      [sync] ok: doc numbers match numbers.txt (passed=1450 ignored=71)
+
+# 本轮具体改动（每条都有对应单测，不需要浏览器）
+# a) 指针捕获：mouse* -> pointerdown/move/up/cancel + setPointerCapture/releasePointerCapture
+#    - 拖出画布松手仍能收到 MouseUp（Win32 SetCapture 的浏览器解法，审计项 #29 同源）
+#    - pointercancel -> 补一个 MouseUp（触摸被系统手势抢走时浏览器不发 pointerup）
+# b) HiDPI：读真实 devicePixelRatio
+#    - canvas.width/height = CSS 尺寸 × dpr；soft.set_dpi_scale(dpr)；tree.layout 用设备像素
+#    - 指针 / 滚轮坐标 × dpr（keys::pointer_pos，含越界钳制）
+#    - 畸形 dpr（0 / 负数 / NaN / ∞）退化为 1.0（present::physical_size）
+# c) 两级缓存上屏（合成器感知）
+#    - 一级：Present::last（上一帧 RGBA）→ damage_rects 逐行比较出真实脏窗口
+#    - 二级：Present::front（持久 ImageData 前缓冲）→ 只改脏窗口 + putImageData(dirty*)
+#    - 静态界面返回 UploadPlan::Skip：零跨界调用
+#    - 脏面积 > 60% 或块数 > 16 退回整帧
+#    - 之所以按像素比较而不信 UiTree 的脏区：脏区是"组件声明自己变了"的意图，
+#      漏标一次就会留下旧像素（合成器鬼影）；比较 800x600 约 0.2ms，比整帧 1.2MB 拷贝便宜一个量级
+# d) 页面侧：canvas 加 touch-action:none（否则触摸拖拽被浏览器当滚动手势，直接 pointercancel）
+
+# 仍未做（如实记录，不写成"已通过"）
+# - 浏览器端到端验证：wasm-bindgen-test 经 minicov -> cc 破坏"零 C 依赖"守卫，已实测并回滚；
+#   DOM 行为只能由真机浏览器手验。本轮所有断言都在宿主机纯函数层面，**没有**声称"浏览器里跑过"。
+# - keyup：框架级缺口（RawEvent 无 KeyUp 变体），三个后端都没有，不是 Web 单独缺。
+# - 剪贴板（navigator.clipboard）与 FileDrop（DOM drop）：仍未接。

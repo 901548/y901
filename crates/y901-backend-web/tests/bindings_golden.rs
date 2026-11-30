@@ -67,6 +67,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "ImageData",
     "KeyboardEvent",
     "MouseEvent",
+    "PointerEvent",
     "Uint8ClampedArray",
     "WheelEvent",
     "activeElement",
@@ -84,6 +85,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "ctrlKey",
     "deltaMode",
     "deltaY",
+    "devicePixelRatio",
     "getAttribute",
     "getContext",
     "getElementById",
@@ -94,12 +96,15 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "metaKey",
     "offsetX",
     "offsetY",
+    "pointerId",
     "preventDefault",
     "putImageData",
+    "releasePointerCapture",
     "remove",
     "requestAnimationFrame",
     "set",
     "setAttribute",
+    "setPointerCapture",
     "setProperty",
     "shiftKey",
     "style",
@@ -154,7 +159,7 @@ fn binding_attribute_counts_are_stable() {
             .filter(|l| l.contains(pat))
             .count()
     }
-    assert_eq!(count("method, getter"), 33, "getter 数量变了");
+    assert_eq!(count("method, getter"), 35, "getter 数量变了");
     assert_eq!(count("method, setter"), 3, "setter 数量变了");
     assert_eq!(count("constructor"), 2, "constructor 数量变了");
     // 注意：`JsObject::set_prop` 与 `Uint8ClampedArray::set_index` 已删除，

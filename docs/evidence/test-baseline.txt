@@ -436,4 +436,8 @@
 #    第一版测试**空转通过**：模态内容没有可聚焦控件 → 焦点从未进入模态 → "关闭后回到 bg1" 是假的，
 #    变异验证（删掉 restore_focus）依然绿。加了"Tab 必须真的进入模态"前置断言后变异才红。
 #    第二次变异（popup_focus_ids 返回空）→ 前置断言红「轨迹：[]」，证明断言有牙。)
-1430
+# Measured at 2026-11-30 (Web 后端：指针捕获 + HiDPI + 两级缓存上屏):
+#   default cargo test --workspace --no-fail-fast   passed 1450, failed 0, ignored 71 / 221 targets
+#   (新增 17 条：y901-backend-web present.rs damage_rects 6 / plan_upload 5 / physical_size 3 /
+#    copy_rect_into 1，keys.rs pointer_pos 3。全部是宿主机可跑的纯函数用例，不需要浏览器。)
+1450

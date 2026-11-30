@@ -36,6 +36,17 @@ extern "C" {
     /// `window.document`。
     #[wasm_bindgen(method, getter)]
     pub fn document(this: &Window) -> Option<Document>;
+
+    /// `window.devicePixelRatio`：**物理像素 / CSS 像素**。
+    ///
+    /// 为什么必须有它：canvas 的 CSS 尺寸（`clientWidth`）是**逻辑像素**，
+    /// 而 `canvas.width` 是**设备像素**。两者不成 `devicePixelRatio` 的关系时，
+    /// HiDPI 屏上整块画面会被浏览器拉伸 —— 文字发虚、1px 分隔线糊成 2px。
+    ///
+    /// 取值可能不是有限数（无头浏览器、页面缩放到极限时见过 `0` / `NaN`），
+    /// 使用方必须经 [`crate::present::physical_size`] 过滤，不要直接乘。
+    #[wasm_bindgen(method, getter, js_name = "devicePixelRatio")]
+    pub fn device_pixel_ratio(this: &Window) -> f64;
 }
 
 /// `HtmlCanvasElement`。
@@ -91,6 +102,29 @@ extern "C" {
     /// 失效的原因）；`setProperty` 只改单个属性。
     #[wasm_bindgen(method, getter, structural, js_name = "style")]
     pub fn style(this: &HtmlCanvasElement) -> CssStyleDeclaration;
+
+    /// `canvas.setPointerCapture(pointerId)`。
+    ///
+    /// **为什么必须有它**：DOM 的 `pointerup` 只发给"松手处下面的元素"，拖拽一旦拖出
+    /// 画布就再也收不到抬起事件 —— 控件会永久停在 `dragging = true`（滑块/分隔条/
+    /// 文本选区全中招，表现为鼠标一动就继续拖）。这与 Win32 侧 `SetCapture` 的坑
+    /// **完全同源**（见 `crates/y901-backend-win32/src/window.rs` 的 `WM_*BUTTONUP` 分支，
+    /// 审计项 #29）。浏览器端的对应机制就是它。
+    ///
+    /// 用 `catch`：指针已失效（触摸被系统手势取消、元素被移除）时 JS 会抛
+    /// `NotFoundError`，不 catch 会变成 wasm panic，把整个画布带崩。
+    #[wasm_bindgen(method, catch, js_name = "setPointerCapture")]
+    pub fn set_pointer_capture(this: &HtmlCanvasElement, pointer_id: i32) -> Result<(), JsValue>;
+
+    /// `canvas.releasePointerCapture(pointerId)`。
+    ///
+    /// 抬起/取消时成对释放：不释放的话画布会一直持有该指针，
+    /// 下一次在页面别处按下可能仍被路由到画布。
+    #[wasm_bindgen(method, catch, js_name = "releasePointerCapture")]
+    pub fn release_pointer_capture(
+        this: &HtmlCanvasElement,
+        pointer_id: i32,
+    ) -> Result<(), JsValue>;
 }
 
 /// 元素的内联样式表。
@@ -139,6 +173,24 @@ extern "C" {
     /// 整幅上屏（见 `docs/WASM.md` §3.2）。
     #[wasm_bindgen(method, js_name = "putImageData")]
     pub fn put_image_data(this: &CanvasRenderingContext2d, data: &ImageData, dx: f64, dy: f64);
+
+    /// `putImageData(imageData, 0, 0, dirtyX, dirtyY, dirtyW, dirtyH)`——**只把一块**交上去。
+    ///
+    /// 为什么必须用它：分块上屏时，`ImageData` 是**持久的前缓冲**（保存着 canvas
+    /// 当前显示的整帧内容），每帧只把变了的窗口写进去；如果不给 `dirty*` 参数，
+    /// `putImageData` 会把整张 `ImageData` 重新贴一遍 —— 分块就白做了。
+    ///
+    /// 注意：前四个参数是 `(img, dx, dy, ...)`，这里 `dx/dy` 恒为 0（前缓冲与
+    /// canvas 像素一一对应），窗口位置由 `dirtyX/dirtyY` 表达。
+    #[wasm_bindgen(method, js_name = "putImageData")]
+    pub fn put_image_data_region(
+        this: &CanvasRenderingContext2d,
+        data: &ImageData,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    );
 
     /// `createImageData(w, h)`：建一张空图像（可直接写入像素）。
     #[wasm_bindgen(method, js_name = "createImageData")]
@@ -243,6 +295,24 @@ extern "C" {
     /// `MouseEvent.metaKey`。
     #[wasm_bindgen(method, getter, js_name = "metaKey")]
     pub fn meta_key(this: &MouseEvent) -> bool;
+}
+
+/// 指针事件。
+///
+/// **`PointerEvent` 继承 `MouseEvent`**：坐标（`offsetX/offsetY`）与按键（`button`）
+/// 直接从同一个 JS 对象取——`unchecked_ref` 成 `MouseEvent` 是**按结构取属性**，
+/// 不需要在 JS 侧做 `instanceof` 转换。
+#[wasm_bindgen]
+extern "C" {
+    /// 指针事件（`pointerdown` / `pointermove` / `pointerup` / `pointercancel`）。
+    #[wasm_bindgen(js_name = "PointerEvent")]
+    pub type PointerEvent;
+
+    /// `PointerEvent.pointerId`：同一根手指/同一支笔在同一次按下到抬起之间保持不变。
+    ///
+    /// `setPointerCapture` / `releasePointerCapture` 要用它配对。
+    #[wasm_bindgen(method, getter, js_name = "pointerId")]
+    pub fn pointer_id(this: &PointerEvent) -> i32;
 }
 
 /// 滚轮事件。

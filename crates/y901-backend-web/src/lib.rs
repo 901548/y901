@@ -84,27 +84,49 @@ impl WasmState {
     /// 两者都需要 `tree`（命中测试 / 重排），而 DOM 回调拿不到 `WasmState`。
     /// 因此回调只置标志，真正的动作在每帧开头做。
     fn apply_pending(&mut self) {
-        // ---- 窗口尺寸（P4）----
+        // ---- 窗口尺寸 + DPI（P4）----
+        //
+        // **2026-11-30：补上 HiDPI。** 此前 `canvas.width/height` 直接取 CSS 尺寸，
+        // 于是 `devicePixelRatio > 1` 的屏上整块画面被浏览器拉伸（文字发虚）。
+        // 现在按 win32 / X11 同一套语义处理：
+        //
+        // | 量 | 单位 | 谁用 |
+        // |---|---|---|
+        // | `clientWidth/Height` | CSS 像素 | 只在这里读一次 |
+        // | `canvas.width/height` | **设备像素** = CSS × dpr | 分配像素缓冲 |
+        // | `tree.layout()` 的尺寸 | 设备像素 | 与 win32 一致（布局全程物理像素） |
+        // | `SoftBackend::dpi_scale` | dpr | 字号 × dpr ⇒ 物理像素栅格化 |
+        // | 指针/滚轮坐标 | CSS 像素 × dpr | 与布局同一坐标系 |
         if self.pending_resize.replace(false) {
-            let (w, h) = (
-                self.canvas.client_width().max(1),
-                self.canvas.client_height().max(1),
+            let dpr = bindings::global_window()
+                .map(|w| w.device_pixel_ratio() as f32)
+                .unwrap_or(1.0);
+            let (w, h) = crate::present::physical_size(
+                self.canvas.client_width(),
+                self.canvas.client_height(),
+                dpr,
             );
-            if w != self.canvas.width() || h != self.canvas.height() {
+            let scale_changed = (self.dpr.get() - dpr).abs() > 1e-4;
+            let size_changed = w != self.canvas.width() || h != self.canvas.height();
+            if size_changed || scale_changed {
                 self.canvas.set_width(w);
                 self.canvas.set_height(h);
-                self.soft.resize(w, h);
-                // **尺寸变了 ⇒ 布局缓存必须作废**（与换字体同理）。
+                let rebuilt = self.soft.resize(w, h);
+                // **DPI 变化会影响字号 ⇒ 布局缓存必须作废**（与换字体同理）。
+                self.soft.set_dpi_scale(dpr);
                 {
                     let WasmState { soft, tree, .. } = self;
                     if let Some(tree) = tree.as_mut() {
-                        tree.clear_layout_cache();
+                        if rebuilt || scale_changed || size_changed {
+                            tree.clear_layout_cache();
+                        }
                         tree.layout(Size::new(w as f32, h as f32), soft);
                         tree.invalidate_all();
                     }
                 }
                 // **同步坐标钳制用的画布高度**（拉伸后必须更新，否则边缘处会钳错）。
                 self.canvas_h.set(h as f32);
+                self.dpr.set(dpr);
                 self.events
                     .borrow_mut()
                     .push_back(RawEvent::Resize { w, h });
@@ -187,6 +209,13 @@ pub struct WasmState {
     /// 而这个值**必须随 resize 变化** —— 旧代码用安装时的快照，
     /// 窗口拉伸后坐标钳制的上界就过期了（"只有端口偶尔生效"就是这个原因）。
     pub canvas_h: Rc<std::cell::Cell<f32>>,
+    /// **当前画布宽度**（设备像素）。与 [`Self::canvas_h`] 同理，用于 x 方向钳制。
+    pub canvas_w: Rc<std::cell::Cell<f32>>,
+    /// **当前设备像素比**（`window.devicePixelRatio`，已规整到 `> 0` 的有限值）。
+    ///
+    /// 用途：DOM 回调里的坐标是 **CSS 像素**，而布局与命中测试全程是**设备像素**，
+    /// 两者差一个 dpr。回调拿不到 `WasmState`，所以把 dpr 放进 `Cell` 由回调读取。
+    pub dpr: Rc<std::cell::Cell<f32>>,
     /// **待处理的光标位置**（UI 坐标），同理：命中测试需要 `tree`。
     pub pending_cursor: Rc<std::cell::Cell<Option<(f32, f32)>>>,
     /// **隐藏的 IME 承接 `input`**（为 `None` 时表示页面没有 `document.body`）。
@@ -259,7 +288,6 @@ impl WindowBackend for WasmWindow<'_> {
     fn render(&mut self, tree: &mut UiTree) -> Result<RenderOutcome, String> {
         // 帧边界先建立（统计关闭时这里只有一次 `Option` 赋值）。
         self.present.stats_begin_frame();
-        // 脏区形状要在 `invalidate_all()` 之前取：之后只剩"全窗"。
         // `is_full()` 时 `rects()` 是空的（full 是标志），按"隐式一个整窗矩形"计 1。
         let dirty_rects = if tree.dirty().is_full() {
             1
@@ -271,12 +299,12 @@ impl WindowBackend for WasmWindow<'_> {
             return Ok(RenderOutcome::Skipped);
         }
 
-        // **极简重写：只有一条路——清屏 → 整树重绘 → 整帧上屏**。
+        // **渲染：整树重绘**（清屏 + `invalidate_all` + `tree.render`）。
         //
-        // 为何废弃局部重绘 + 局部上传：为每帧省下大约 10ms，
-        // 却引入了脏区截取/边界取整/阈值回退/ImageData 复用/
-        // 两条路径坐标一致性……整套只会出 bug 的代码。
-        // release 下 800×600 全帧渲染+上屏约 15ms，完全能稳定 60fps。
+        // 为什么渲染仍是整帧：软光栅器只有"整帧缓冲"一条路，局部重绘要先有
+        // "哪些像素没变"的权威信息，而那正是**上屏层**在做的事（见 `present.rs`）。
+        // 把脏区判定放在上屏层有个额外好处：它比较的是**真实像素**，
+        // 不依赖组件是否老实标脏，所以不会出现"组件忘了 invalidate ⇒ 屏幕留旧像素"。
         let (vw, vh) = self.viewport();
         let on = self.present.stats_enabled();
         let t_prepare = y901_runtime::render_stats::mark(on);
@@ -300,11 +328,12 @@ impl WindowBackend for WasmWindow<'_> {
             y901_runtime::render_stats::since(t_raster),
         );
 
-        // Web 每帧整窗重绘：脏矩形是输入信息，真正重绘的像素是整块画布。
-        self.present.stats_dirty(dirty_rects, vw as u64 * vh as u64);
+        // 树声明的脏块数先记下（上屏层会在比较像素后覆盖成**真实**的脏窗口数）。
+        self.present.stats_dirty(dirty_rects, 0);
 
-        // `present()` 内部记 pixel_convert / image_alloc / pixel_copy / canvas_blit。
-        self.present.present(self.soft.pixels(), vw, vh);
+        // **两级缓存上屏**：与上一帧逐像素比较 → 只把变了的窗口 `putImageData`。
+        // 返回 Skip 表示这一帧画面完全没变（静态界面：一个跨界调用都不发）。
+        self.present.present_dirty(self.soft.pixels(), vw, vh);
         self.present.stats_finish();
         Ok(RenderOutcome::Presented)
     }
@@ -354,6 +383,8 @@ impl WasmState {
             host: None,
             events: Rc::new(RefCell::new(VecDeque::new())),
             canvas_h: Rc::new(std::cell::Cell::new(0.0)),
+            canvas_w: Rc::new(std::cell::Cell::new(0.0)),
+            dpr: Rc::new(std::cell::Cell::new(1.0)),
             pending_resize: Rc::new(std::cell::Cell::new(false)),
             pending_cursor: Rc::new(std::cell::Cell::new(None)),
             ime_input: None,
@@ -641,10 +672,14 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // **上一次 `compositionend` 提交的串**（ASCII 与中文的交叉去重用）。
     let last_committed: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     // **坐标换算所需：UI 树的 y 与 DOM 的 `offsetY` 同为"从顶部往下"。**
-    // 公式在 `keys::to_ui_y`（带单测），这里只把画布高度抓一份。
-    // **实时高度**：回调读它做坐标钳制，resize 后由 `apply_pending` 更新。
+    // 换算公式在 `keys::pointer_pos`（带单测），这里只把画布的**设备像素**尺寸与
+    // dpr 抓成共享句柄：回调读它们做"CSS 像素 → 设备像素 + 越界钳制"。
+    // **实时值**：resize / DPI 变化后由 `apply_pending` 更新。
     let canvas_h = Rc::clone(&state.canvas_h);
+    let canvas_w = Rc::clone(&state.canvas_w);
+    let dpr_cell = Rc::clone(&state.dpr);
     canvas_h.set(state.canvas.height() as f32);
+    canvas_w.set(state.canvas.width() as f32);
 
     // **P3：建一个隐藏 `input` 做输入法承接元素**。
     // 它是拼音组字事件的**唯一**来源；不建它，中文永远输不进去。
@@ -670,16 +705,50 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     })();
     let mut listeners: Vec<Listener> = Vec::with_capacity(4);
 
-    // ---- mousemove ----
+    // ---- 指针事件：pointerdown / pointermove / pointerup / pointercancel ----
+    //
+    // **为什么从 mouse* 换成 pointer\***（2026-11-30）：
+    //
+    // 1. **拖拽移出画布会卡死**。浏览器只把 `mouseup` 发给"松手处下面的元素"，
+    //    拖动滑块移出 canvas 再松手，画布永远收不到抬起事件 —— 控件永久停在
+    //    `dragging = true`（鼠标一动就继续拖）。这与 Win32 侧 `SetCapture` 的坑
+    //    **完全同源**（审计项 #29）；浏览器端的解法是 `setPointerCapture`，
+    //    而它只对 Pointer Events 生效。
+    // 2. **触摸屏**：`pointerdown/move/up` 同时覆盖鼠标、触摸、手写笔；
+    //    `mouse*` 在触摸上只有兼容事件，且拖拽会被浏览器当成滚动手势吞掉
+    //    （配合 canvas 的 CSS `touch-action: none`）。
+    // 3. **`pointercancel`**：触摸时系统手势介入（下拉刷新、侧滑返回）会发它而不是
+    //    `pointerup`。不处理就会留下永久拖拽态 —— 收到即补一个 `MouseUp`。
+    //
+    // 兼容性：所有现代浏览器（Chrome 55+ / Safari 13+ / Firefox 59+）都支持；
+    // T3 的定位是"demo/reach"，不背 IE 的包袱。
+
+    // **当前按住的指针 id**（`None` = 没按住）。三处共用：down 设、move/up/cancel 读。
+    let pointer_id: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
+    // **指针捕获的 canvas 句柄**。
+    //
+    // 陷阱：wasm-bindgen 的外部类型（`HtmlCanvasElement` 等）**不实现 `Clone`**，
+    // `state.canvas.clone()` 会沿 `Deref` 落到 `JsValue`，类型静默退化成 `JsValue`
+    // （编译期报 E0599 "no method named `set_pointer_capture`" 就是这么来的）。
+    // 因此捕获端统一持有 `JsValue`，用时再 `unchecked_ref::<HtmlCanvasElement>()` 转回。
+    let canvas_for_capture: JsValue = canvas_js.clone();
+
+    // ---- pointermove ----
     {
         let evs = Rc::clone(&events);
         let cursor_for = Rc::clone(&state.pending_cursor);
         let canvas_h = Rc::clone(&canvas_h);
+        let canvas_w = Rc::clone(&canvas_w);
+        let dpr_cell = Rc::clone(&dpr_cell);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            // `PointerEvent` 继承 `MouseEvent`：坐标按结构取，不做 `instanceof`。
             let me: &bindings::MouseEvent = val.unchecked_ref();
-            let (mx, my) = (
+            let (mx, my) = keys::pointer_pos(
+                dpr_cell.get(),
+                canvas_w.get(),
+                canvas_h.get(),
                 me.offset_x() as f32,
-                keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
+                me.offset_y() as f32,
             );
             // **记下待处理的光标位置**：命中测试需要 `tree`，回调里拿不到。
             cursor_for.set(Some((mx, my)));
@@ -687,18 +756,20 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 .push_back(RawEvent::MouseMove { x: mx, y: my });
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
-        target.add_event_listener("mousemove", &handler);
+        target.add_event_listener("pointermove", &handler);
         listeners.push(Listener {
             target,
-            kind: "mousemove".to_string(),
+            kind: "pointermove".to_string(),
             handler,
         });
     }
 
-    // ---- mousedown（顺手把焦点抢到 canvas）----
+    // ---- pointerdown（捕获指针 + 顺手把焦点抢到 canvas）----
     {
         let evs = Rc::clone(&events);
         let canvas_h = Rc::clone(&canvas_h);
+        let canvas_w = Rc::clone(&canvas_w);
+        let dpr_cell = Rc::clone(&dpr_cell);
         let ime_input_for_focus = ime_input.clone();
         let interacted_for = Rc::clone(&interacted_cell);
         let input_focus_for = Rc::clone(&input_had_focus_cell);
@@ -707,18 +778,37 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 .clone()
                 .unchecked_into::<bindings::HtmlCanvasElement>(),
         );
+        let capture_for = canvas_for_capture.clone();
+        let pointer_cell = Rc::clone(&pointer_id);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let me: &bindings::MouseEvent = val.unchecked_ref();
             let Some(button) = keys::button_from_dom(me.button()) else {
                 return; // 侧键（后退/前进）框架没有语义，丢弃
             };
+            // **先捕获指针**：之后 move/up 即使发生在画布外也会路由回画布。
+            // `catch` 过（返回 `Result`）：指针已失效时 JS 会抛，不能让它变成 panic。
+            let pe: &bindings::PointerEvent = val.unchecked_ref();
+            let id = pe.pointer_id();
+            // `capture_for` 是 `JsValue`（外部类型不实现 `Clone`，见上面的说明），
+            // 用时再转回 `HtmlCanvasElement`。
+            let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
+            let _ = canvas.set_pointer_capture(id);
+            pointer_cell.set(Some(id));
+
+            let (px, py) = keys::pointer_pos(
+                dpr_cell.get(),
+                canvas_w.get(),
+                canvas_h.get(),
+                me.offset_x() as f32,
+                me.offset_y() as f32,
+            );
             evs.borrow_mut().push_back(RawEvent::MouseDown {
-                x: me.offset_x() as f32,
-                y: keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
+                x: px,
+                y: py,
                 button,
             });
             // **关键：先 `preventDefault()` 再抢焦点**。
-            // canvas 上有 `tabindex="0"`，浏览器在 `mousedown` 的**默认动作**里会把焦点移到
+            // canvas 上有 `tabindex="0"`，浏览器在按下事件的**默认动作**里会把焦点移到
             // canvas；不阻止默认动作的话，我们 `input.focus()` 的结果在事件结束后被抢走。
             {
                 let ev: &bindings::Event = val.unchecked_ref();
@@ -736,34 +826,84 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             }
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
-        target.add_event_listener("mousedown", &handler);
+        target.add_event_listener("pointerdown", &handler);
         listeners.push(Listener {
             target,
-            kind: "mousedown".to_string(),
+            kind: "pointerdown".to_string(),
             handler,
         });
     }
 
-    // ---- mouseup ----
+    // ---- pointerup ----
     {
         let evs = Rc::clone(&events);
         let canvas_h = Rc::clone(&canvas_h);
+        let canvas_w = Rc::clone(&canvas_w);
+        let dpr_cell = Rc::clone(&dpr_cell);
+        let capture_for = canvas_for_capture.clone();
+        let pointer_cell = Rc::clone(&pointer_id);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let me: &bindings::MouseEvent = val.unchecked_ref();
             let Some(button) = keys::button_from_dom(me.button()) else {
                 return;
             };
+            let pe: &bindings::PointerEvent = val.unchecked_ref();
+            let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
+            let _ = canvas.release_pointer_capture(pe.pointer_id());
+            pointer_cell.set(None);
+            let (px, py) = keys::pointer_pos(
+                dpr_cell.get(),
+                canvas_w.get(),
+                canvas_h.get(),
+                me.offset_x() as f32,
+                me.offset_y() as f32,
+            );
             evs.borrow_mut().push_back(RawEvent::MouseUp {
-                x: me.offset_x() as f32,
-                y: keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
+                x: px,
+                y: py,
                 button,
             });
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
-        target.add_event_listener("mouseup", &handler);
+        target.add_event_listener("pointerup", &handler);
         listeners.push(Listener {
             target,
-            kind: "mouseup".to_string(),
+            kind: "pointerup".to_string(),
+            handler,
+        });
+    }
+
+    // ---- pointercancel：系统手势抢走了这次触摸 ----
+    //
+    // **必须补一个 `MouseUp`**：这条路径上浏览器**不会**再发 `pointerup`，
+    // 框架若收不到抬起事件，控件会永久停在拖拽态（与 Win32 丢 `WM_*BUTTONUP`
+    // 是同一类故障）。位置取最后一次已知的光标位置，按钮一律按左键收尾 ——
+    // 触摸没有"按键"语义，能用左键把状态清干净就够了。
+    {
+        let evs = Rc::clone(&events);
+        let cursor_for = Rc::clone(&state.pending_cursor);
+        let capture_for = canvas_for_capture.clone();
+        let pointer_cell = Rc::clone(&pointer_id);
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let pe: &bindings::PointerEvent = val.unchecked_ref();
+            let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
+            let _ = canvas.release_pointer_capture(pe.pointer_id());
+            if pointer_cell.take().is_none() {
+                return; // 本来就没按住：别凭空造抬起事件
+            }
+            if let Some((x, y)) = cursor_for.get() {
+                evs.borrow_mut().push_back(RawEvent::MouseUp {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                });
+            }
+        });
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        target.add_event_listener("pointercancel", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "pointercancel".to_string(),
             handler,
         });
     }
@@ -776,11 +916,16 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     {
         let evs = Rc::clone(&events);
         let canvas_h = Rc::clone(&canvas_h);
+        let canvas_w = Rc::clone(&canvas_w);
+        let dpr_cell = Rc::clone(&dpr_cell);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let me: &bindings::MouseEvent = val.unchecked_ref();
-            let (x, y) = (
+            let (x, y) = keys::pointer_pos(
+                dpr_cell.get(),
+                canvas_w.get(),
+                canvas_h.get(),
                 me.offset_x() as f32,
-                keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
+                me.offset_y() as f32,
             );
             evs.borrow_mut().push_back(RawEvent::MouseDown {
                 x,
@@ -816,7 +961,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             evs.borrow_mut().push_back(RawEvent::Wheel {
                 x: me.offset_x() as f32,
                 y: keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
-                delta: keys::wheel_delta_from_dom(we.delta_y(), we.delta_mode(), canvas_h.get()),
+                // **delta 也乘 dpr**：滚动量最终作用在设备像素坐标系里，
+                // 不乘的话 HiDPI 屏上一格滚轮只走一半距离。
+                delta: keys::wheel_delta_from_dom(we.delta_y(), we.delta_mode(), canvas_h.get())
+                    * dpr_cell.get(),
                 mods,
             });
             // 阻止页面跟着滚（需配合下面的 passive: false）。

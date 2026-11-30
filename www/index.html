@@ -5,27 +5,47 @@
   <title>Y901 WASM</title>
   <style>
     html, body { margin: 0; height: 100%; background: #111; }
-    #y901-canvas { display: block; width: 100vw; height: 100vh; outline: none; background: #111; }
+    /*
+      `touch-action: none` 是**触摸拖拽的前提**：不写它，手指在画布上拖动会被浏览器
+      当成滚动手势，直接发 `pointercancel` 而收不到 `pointerup` —— 表现为"拖一半就断"。
+      鼠标不受影响（鼠标没有滚动接管这一说）。
+    */
+    #y901-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
   </style>
 </head>
 <body>
   <!-- 页面约定：id 必须是 y901-canvas（见 docs/WASM.md §3.2） -->
+  <!--
+    这里的 width/height 只是"首帧之前的占位"：Rust 侧在第一次 `apply_pending()` 里
+    会按 `clientWidth/Height × devicePixelRatio` 重设成**设备像素**尺寸。
+  -->
   <canvas id="y901-canvas" width="800" height="600"></canvas>
 
   <script type="module">
     // `?v=` 参数用于破浏览器缓存：每次重建都换一个值。
-import init, { y901_start, y901_font_loaded } from './pkg/y901_shell.js?v=202611300934';
+    import init, { y901_start, y901_font_loaded } from './pkg/y901_shell.js?v=202611301130';
 
     async function run() {
-        // **wasm 也要破缓存**：不传参数时胶水拼出的是
-        // `./pkg/y901_shell_bg.wasm`（**带不上 ?v**）⇒ 浏览器一直用旧 wasm。
-        // **新版 wasm-bindgen 要求对象形式**：直接传字符串会被当作已废弃的旧参数，
-        // 并且它会自己拼一个**不带 ?v 的** wasm URL → 浏览器继续用缓存。
-        // 正确写法：`init({ module_or_path })`，这样我们传的 URL（含版本号）才真正生效。
-        await init({ module_or_path: './pkg/y901_shell_bg.wasm?v=202611300934' });
+      // **wasm 也要破缓存**：不传参数时胶水拼出的是
+      // `./pkg/y901_shell_bg.wasm`（**带不上 ?v**）⇒ 浏览器一直用旧 wasm。
+      // **新版 wasm-bindgen 要求对象形式**：直接传字符串会被当作已废弃的旧参数，
+      // 并且它会自己拼一个**不带 ?v 的** wasm URL → 浏览器继续用缓存。
+      // 正确写法：`init({ module_or_path })`，这样我们传的 URL（含版本号）才真正生效。
+      await init({ module_or_path: './pkg/y901_shell_bg.wasm?v=202611301130' });
 
       // 先出占位帧（零字形），再异步取真字体；字体就绪后换装并全量重绘。
       y901_start();
+
+      // **窗口大小 / DPI 变化**：resize 监听器在 Rust 侧已挂，但页面缩放（Ctrl +/-）与
+      // 跨屏拖动只发 `resize`/`visualViewport` 变化，这里显式转一次，保证下一帧重排。
+      addEventListener('resize', () => { /* Rust 侧已监听，这里只留钩子 */ });
 
       try {
         // **字体也要破缓存**：否则浏览器会一直用旧的 Consolas（这就是 SimHei “没生效”的原因）。
