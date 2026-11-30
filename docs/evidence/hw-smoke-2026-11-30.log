@@ -1,0 +1,1436 @@
+# 硬件冒烟证据 — 2026-11-30
+
+## 环境
+- HEAD: 085cbaf
+- rustc: rustc 1.92.0 (ded5c06cf 2025-12-08)
+- OS: Microsoft Windows NT 10.0.26200.0
+- GPU: GameViewer Virtual Display Adapter
+- 显示缩放: 125% (LogPixels=120)
+
+## 命令
+`cargo test --workspace --offline --no-fail-fast -- --ignored`
+
+## 结果
+| 项 | 值 |
+|---|---|
+| 结论 | **PASS** |
+| passed | 71 |
+| failed | 0 |
+| SKIP（无设备等） | 0 |
+| 耗时 | 203s |
+
+> SKIP 表示用例**主动**判定当前环境不具备条件（例如没有可用 D3D 设备），
+> 它会写 `SKIP:` 到临时日志。SKIP 不等于通过，但也不等于失败——
+> 这条区分正是这个脚本存在的理由。
+
+## 原始输出
+```
+cargo.exe :    Compiling y901-shell v0.7.0 (F:\Y901\crates\y901-shell)
+At F:\Y901\scripts\hw-smoke.ps1:67 char:8
++ $out = & cargo @ignoredArgs 2>&1 | Out-String
++        ~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling y9...tes\y901-shell):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+   Compiling y901-backend-web v0.7.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901 v0.7.0 (F:\Y901\crates\y901)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.20s
+     Running unittests src\lib.rs (target\debug\deps\y901-5218bee39581fa8f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_a11y-8119b38df7aaadfe.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_web-4d8f6315c5b6f46b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 39 filtered out; finished in 0.00s
+
+     Running tests\bindings_golden.rs (target\debug\deps\bindings_golden-f812718dfbb3956f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_win32-d3ef403bf4300ebf.exe)
+
+running 2 tests
+test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ok
+test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached has been running for over 60 seconds
+test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 76 filtered out; finished in 75.04s
+
+     Running tests\backend_parity.rs (target\debug\deps\backend_parity-92f35bf21cd9e9ac.exe)
+
+running 1 test
+test d3d_and_soft_agree_on_ink_rows ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+     Running tests\black_screen_regression.rs (target\debug\deps\black_screen_regression-62dc4b77c8f18f31.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\d3d_image.rs (target\debug\deps\d3d_image-b02d940172d667d3.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\d3d_text_scaling.rs (target\debug\deps\d3d_text_scaling-bdd49f2171e4222f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\font_3c_pixels.rs (target\debug\deps\font_3c_pixels-164d91d058b90795.exe)
+
+running 2 tests
+test probe_orientation_and_channels ... ok
+test pixel_statistics_and_png_baseline ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+
+     Running tests\font_m1.rs (target\debug\deps\font_m1-0ccdbe522e6f9f75.exe)
+
+running 3 tests
+test debug_print_glyphs ... ok
+test debug_crossings_for_a ... ok
+test compare_with_directwrite_l1_l2 ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s
+
+     Running tests\font_m2.rs (target\debug\deps\font_m2-2477b8314792176d.exe)
+
+running 1 test
+test l2_best_shift_diagnostic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.01s
+
+     Running tests\font_m3_atlas.rs (target\debug\deps\font_m3_atlas-595c3a9ad47dc763.exe)
+
+running 3 tests
+test occupancy_matches_glyph_count_sanity ... ok
+test breakdown_rasterize_vs_atlas_insert ... ok
+test forced_eviction_thrash_measurement ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.04s
+
+     Running tests\font_m3_cjk.rs (target\debug\deps\font_m3_cjk-ea5172c64f54e57b.exe)
+
+running 2 tests
+test debug_print_cjk_frames ... ok
+test cold_start_500_cjk_glyphs ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.06s
+
+     Running tests\font_m3_prefetch.rs (target\debug\deps\font_m3_prefetch-691c6bc2586b5a48.exe)
+
+running 1 test
+test all_phases_reference_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.81s
+
+     Running tests\grid_image_gpu.rs (target\debug\deps\grid_image_gpu-107a79efb2caa8fc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\input_events.rs (target\debug\deps\input_events-f80610025931e533.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+     Running tests\instance_overflow.rs (target\debug\deps\instance_overflow-4b54837506e74003.exe)
+
+running 1 test
+test instance_overflow_draws_everything_and_paints_the_tail ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.44s
+
+     Running tests\opacity_parity.rs (target\debug\deps\opacity_parity-c96f8ab31c679c04.exe)
+
+running 3 tests
+test opacity_halves_matches_between_d3d_and_soft ... ok
+test opacity_one_matches_baseline ... ok
+test nested_opacity_matches_between_d3d_and_soft ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running tests\options_wiring.rs (target\debug\deps\options_wiring-d463f12bdcfd465e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\perf_and_clip.rs (target\debug\deps\perf_and_clip-ac55d21d3b4094aa.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\perf_bench.rs (target\debug\deps\perf_bench-a80e50f467e2a40c.exe)
+
+running 3 tests
+test bench_atlas_5000_glyphs ... ok
+test bench_empty_frame_baseline ... ok
+test bench_instance_submission_10k ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+     Running tests\popup_anim_d3d.rs (target\debug\deps\popup_anim_d3d-1230c84854a136ad.exe)
+
+running 1 test
+test popup_animation_progresses_on_d3d ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests\present_bench.rs (target\debug\deps\present_bench-ad1bda49f55bf97f.exe)
+
+running 1 test
+test present_bench_sync0_vs_sync1 ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s
+
+     Running tests\render_ctx_parity.rs (target\debug\deps\render_ctx_parity-e3c23c61f1ec9b5a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\render_stats_disabled.rs (target\debug\deps\render_stats_disabled-5c3682b8666d44c5.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\render_stats_enabled.rs (target\debug\deps\render_stats_enabled-4a6dc13ef712feb4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\render_stats_headless.rs (target\debug\deps\render_stats_headless-98e45f1ec3725ba3.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\render_stats_soft.rs (target\debug\deps\render_stats_soft-6c35f3007e82acf9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\runtime_theme_font.rs (target\debug\deps\runtime_theme_font-d8ca79fbb02a9519.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\snapshot_harness.rs (target\debug\deps\snapshot_harness-b52eb319a2c32779.exe)
+
+running 10 tests
+test gradient_round_rect_matches_math ... ok
+test gradient_matches_math_at_45_degrees ... ok
+test rebuild_of_cached_target_does_not_leave_black_areas ... ok
+test text_label_paints_visible_non_background_pixels ... ok
+test text_inside_scrollview_is_not_clipped_away ... ok
+test round_rect_sdf_matches_math ... ok
+test snapshot_harness_is_deterministic ... ok
+test round_stroke_draws_ring_only ... ok
+test two_disjoint_dirty_rects_match_full_redraw ... ok
+test invalidate_rect_partial_equals_full ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+
+     Running tests\soft_backend.rs (target\debug\deps\soft_backend-879023cb1c0f6230.exe)
+
+running 2 tests
+test soft_matches_d3d_within_antialiasing_tolerance ... ok
+test soft_fill_rate_1280x800 ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.94s
+
+     Running tests\stroke_round_parity.rs (target\debug\deps\stroke_round_parity-1c7ca3b8ce2f6921.exe)
+
+running 2 tests
+test stroke_round_rect_matches_without_transform ... ok
+test stroke_round_rect_matches_under_transform ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+     Running tests\tabs_transition_d3d.rs (target\debug\deps\tabs_transition_d3d-6e8da597267a3f42.exe)
+
+running 1 test
+test tabs_transition_uses_panel_color_on_d3d ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+
+     Running tests\wm_close.rs (target\debug\deps\wm_close-290d494adf433d5f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_x11-e3e5b3032832f207.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\encode_invariants.rs (target\debug\deps\encode_invariants-84016a5b5688fa12.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\golden.rs (target\debug\deps\golden-f9d1c9e5dded17e8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 0.00s
+
+     Running tests\multi_window.rs (target\debug\deps\multi_window-58e3a15d7d59cfc8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\protocol_and_resize.rs (target\debug\deps\protocol_and_resize-8bc83f54503da980.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\real_window.rs (target\debug\deps\real_window-9b7469aed2b2c8f7.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\render_stats_x11.rs (target\debug\deps\render_stats_x11-be95d19282fe1436.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\render_stats_x11_disabled.rs (target\debug\deps\render_stats_x11_disabled-f265aec65b67a116.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_core-bc999000bf73374b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.00s
+
+     Running tests\grid_invariants.rs (target\debug\deps\grid_invariants-b9d251c8476faafe.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_extras-143afd8479a63b7f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.00s
+
+     Running tests\selection_paste_invariants.rs (target\debug\deps\selection_paste_invariants-ed8c311521440ddb.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\selection_reverse.rs (target\debug\deps\selection_reverse-9fbf02aa079d4306.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\sgr_reverse.rs (target\debug\deps\sgr_reverse-371477ad44af759e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\sgr_reverse_indexed.rs (target\debug\deps\sgr_reverse_indexed-48c1ce649836f041.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests\terminal_render_alloc.rs (target\debug\deps\terminal_render_alloc-c2990e84fa5df339.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\terminal_widget.rs (target\debug\deps\terminal_widget-a27b794161c428c8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_render-d6f27be7d7e9832c.exe)
+
+running 1 test
+test supersample::tests::which_method_is_closer_to_supersampled_truth ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 121 filtered out; finished in 0.04s
+
+     Running tests\atlas_packing_invariants.rs (target\debug\deps\atlas_packing_invariants-b5333351c60d2188.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\bidi_invariants.rs (target\debug\deps\bidi_invariants-f3b970a81de30bcb.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\cell_span_semantics.rs (target\debug\deps\cell_span_semantics-851290abedec0760.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\cjk_cold_start.rs (target\debug\deps\cjk_cold_start-d2a4142d61c4b47d.exe)
+
+running 3 tests
+test no_scaling_means_zero_mip_generation ... ok
+test cjk_500_cold_start_first_frame ... ok
+test cjk_500_glyph_and_mip_generation_time ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests\dirty_strategy_bench.rs (target\debug\deps\dirty_strategy_bench-8d7a28d48e027fa1.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\fill_rect_opaque.rs (target\debug\deps\fill_rect_opaque-8893cabc533fa171.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\font_fallback.rs (target\debug\deps\font_fallback-f0be1766ba00519f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\gradient_golden.rs (target\debug\deps\gradient_golden-ba174e6811960cc9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\grid_clip.rs (target\debug\deps\grid_clip-2dab02a9dc561eb0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\image.rs (target\debug\deps\image-78ed18b54f0f51f9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\image_mip_alloc.rs (target\debug\deps\image_mip_alloc-0ddc7a3ade04e0d4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\image_mip_quality.rs (target\debug\deps\image_mip_quality-f84c6d6c10622176.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+     Running tests\ink_bounds.rs (target\debug\deps\ink_bounds-fe78ebf71f97e0c8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\measure_with.rs (target\debug\deps\measure_with-04d4d948fc7b34fc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\mip_latin.rs (target\debug\deps\mip_latin-b2962514d976a3f3.exe)
+
+running 3 tests
+test latin_l2_rasterize_vs_box ... ok
+test latin_l1_rasterize_vs_box ... ok
+test latin_l1_which_method_is_closer_to_ideal ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\mip_storage.rs (target\debug\deps\mip_storage-e16e621cd934f4ab.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\mip_target_size.rs (target\debug\deps\mip_target_size-5b063a1085fddee3.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\opacity_soft.rs (target\debug\deps\opacity_soft-755bf2cf310f7f45.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\per_text_size_width.rs (target\debug\deps\per_text_size_width-ac942f48d5513db0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\perf_texture_alloc.rs (target\debug\deps\perf_texture_alloc-d242b5ed8d191b8b.exe)
+
+running 3 tests
+test per_frame_clear_only_allocs ... ok
+test first_upload_allocs ... ok
+test per_frame_draw_image_allocs ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 6.98s
+
+     Running tests\popup_anim.rs (target\debug\deps\popup_anim-b36154265c8cc741.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\round_rect_golden.rs (target\debug\deps\round_rect_golden-3c1450714aaab9f6.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\shaped_bidi_placement.rs (target\debug\deps\shaped_bidi_placement-c7b9db2c72446424.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\shaped_measure_matches_draw.rs (target\debug\deps\shaped_measure_matches_draw-fc645c426f8b74b0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\shaped_no_font_copy.rs (target\debug\deps\shaped_no_font_copy-dc19d7eb68959845.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\shaped_transform_consistency.rs (target\debug\deps\shaped_transform_consistency-463bcf2aaa0a973f.exe
+)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\soft_atlas_lifecycle.rs (target\debug\deps\soft_atlas_lifecycle-c09fb513c0a977bc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\soft_clip_transform.rs (target\debug\deps\soft_clip_transform-3a5da2484434c1aa.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\soft_glyphs.rs (target\debug\deps\soft_glyphs-172cc1823219f419.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests\stroke_round_aa.rs (target\debug\deps\stroke_round_aa-ae427f6d5583fd73.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\text_scale_pixels.rs (target\debug\deps\text_scale_pixels-8f48907d2a1a194a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\transform.rs (target\debug\deps\transform-65c9359198982fbe.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\ui_grid_span.rs (target\debug\deps\ui_grid_span-57dde30fc427511c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\ui_hover_snapshot.rs (target\debug\deps\ui_hover_snapshot-fe5cf8a2aeec8142.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\ui_partial_vs_full.rs (target\debug\deps\ui_partial_vs_full-d0d6b6621d732cc0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_runtime-8a88a895b4fc45e1.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+
+     Running tests\frame_step_invariants.rs (target\debug\deps\frame_step_invariants-f52d20e901f2c4f4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\render_stats_lifecycle.rs (target\debug\deps\render_stats_lifecycle-2d9706686c24f75b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+     Running tests\run_many_contract.rs (target\debug\deps\run_many_contract-ba573ca984249bd6.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_shell-b0ae65d8165aaacb.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+     Running tests\a11y_second_wave.rs (target\debug\deps\a11y_second_wave-eecf50bf015031dc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\app_demo_pixels.rs (target\debug\deps\app_demo_pixels-7047354865c54971.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\app_demo_smoke.rs (target\debug\deps\app_demo_smoke-87952f9a08493d4e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\audit_fixes.rs (target\debug\deps\audit_fixes-b31efe332f69b8bc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\geometry_matrix.rs (target\debug\deps\geometry_matrix-4017b70222f5e7d9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\input_matrix.rs (target\debug\deps\input_matrix-add519247d675b19.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\nested_scroll.rs (target\debug\deps\nested_scroll-3beda2f86b38b2b6.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\no_c_deps.rs (target\debug\deps\no_c_deps-969d7a91c9c693d9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\render_cost.rs (target\debug\deps\render_cost-43e2621570b99d4d.exe)
+
+running 2 tests
+test full_screen_fill_cost ... ok
+test demo_page_full_render_cost ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+     Running tests\split_keyboard.rs (target\debug\deps\split_keyboard-cc06eb274bbb49bb.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\state_matrix.rs (target\debug\deps\state_matrix-938eefec0948273b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\typing_frames.rs (target\debug\deps\typing_frames-4aeb4e56143e6bb4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_ui-314b2c91500641d2.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 153 filtered out; finished in 0.00s
+
+     Running tests\animation_tick.rs (target\debug\deps\animation_tick-cbb129bb763f3a4a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\animation_tree.rs (target\debug\deps\animation_tree-af1a3c37a0782c07.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\broadcast_redraw.rs (target\debug\deps\broadcast_redraw-1cd5a2e2d072e1aa.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\cluster_perf.rs (target\debug\deps\cluster_perf-0c3c4166999a1d5f.exe)
+
+running 1 test
+test profile_cluster_walk_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 41.08s
+
+     Running tests\cursor_layers.rs (target\debug\deps\cursor_layers-5328500cf832ad37.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\dirty_and_popup.rs (target\debug\deps\dirty_and_popup-73e2d23354fbaeb3.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+     Running tests\dirty_ink_margin.rs (target\debug\deps\dirty_ink_margin-2711fb7128902624.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\dirty_region_invariants.rs (target\debug\deps\dirty_region_invariants-084b326733285753.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\dirty_union_shrink.rs (target\debug\deps\dirty_union_shrink-8b926aa3e4afba8d.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\dpi_layout.rs (target\debug\deps\dpi_layout-4d8007f2d4daee18.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\dpi_minmax.rs (target\debug\deps\dpi_minmax-48e18f6f725dd762.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\draw_char.rs (target\debug\deps\draw_char-651efc915cb0e932.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\focus_path_stability.rs (target\debug\deps\focus_path_stability-95bbe02d3a5b3d49.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\framework.rs (target\debug\deps\framework-42dc0798824e6b7b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.00s
+
+     Running tests\gap_scaled_precedence.rs (target\debug\deps\gap_scaled_precedence-abb5779fefa02ec0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\grid_perf.rs (target\debug\deps\grid_perf-44bf2d7250c338c1.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\grid_read_only_traversal.rs (target\debug\deps\grid_read_only_traversal-a02b22ac1f0e37ef.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\hash_collision.rs (target\debug\deps\hash_collision-fc327d68ede95e84.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\hover.rs (target\debug\deps\hover-65c932afc28e7948.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\invalidation_handle.rs (target\debug\deps\invalidation_handle-698c8372b5d498fa.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+
+     Running tests\json_robustness.rs (target\debug\deps\json_robustness-890f74b378448adc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\layout_bench.rs (target\debug\deps\layout_bench-b8867c570fb6ba02.exe)
+
+running 1 test
+test layout_10k_full_relayout ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+
+     Running tests\layout_cache_identity.rs (target\debug\deps\layout_cache_identity-0f0380d31b517db6.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\layout_invariants.rs (target\debug\deps\layout_invariants-f637241b0b0d41e0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\layout_percent.rs (target\debug\deps\layout_percent-b5e77962e567b27c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\layout_profile.rs (target\debug\deps\layout_profile-5652918963cb1393.exe)
+
+running 7 tests
+test profile_grid_in_tree ... ok
+test profile_skip_by_size ... ok
+test profile_render_cost_model ... ok
+test profile_render_walk ... ok
+test profile_10k_layout ... ok
+test profile_shape_costs ... ok
+test profile_hash_share ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.75s
+
+     Running tests\layout_robustness.rs (target\debug\deps\layout_robustness-741b91f81ef00785.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\modal_semantics.rs (target\debug\deps\modal_semantics-d2bf71ea1bf010a0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\overlay.rs (target\debug\deps\overlay-0d6323b300e907b9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\perf_alloc.rs (target\debug\deps\perf_alloc-3847d6499e8bd34b.exe)
+
+running 1 test
+test bench_layout_allocations_10k ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.89s
+
+     Running tests\perf_bench.rs (target\debug\deps\perf_bench-780bab9a21d940fd.exe)
+
+running 6 tests
+test bench_dirty_region_streaming ... ok
+test bench_layout_10k_flat ... ok
+test bench_layout_10k_deep ... ok
+test bench_layout_id_length_sensitivity ... ok
+test bench_layout_50k_plain_leaf ... ok
+test bench_layout_50k_flat ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.28s
+
+     Running tests\perf_dispatch_alloc.rs (target\debug\deps\perf_dispatch_alloc-cadf0bcec1c25564.exe)
+
+running 3 tests
+test dispatch_allocs_per_event ... ok
+test hover_blank_area_allocs_per_event ... ok
+test hover_allocs_per_event ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\popup_and_hover.rs (target\debug\deps\popup_and_hover-536dbf3c73b59ffa.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\popup_hit.rs (target\debug\deps\popup_hit-1b9c563f67de2f7c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\popup_index.rs (target\debug\deps\popup_index-3e054b986eb8f3e4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\popup_requests.rs (target\debug\deps\popup_requests-389011b8fc35ad06.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+     Running tests\primitives.rs (target\debug\deps\primitives-1f5aab36a43c4fec.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+
+     Running tests\relayout.rs (target\debug\deps\relayout-1c9f86ce7053f95d.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\request_layout.rs (target\debug\deps\request_layout-372947287042dd15.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\rev_snapshot.rs (target\debug\deps\rev_snapshot-ec081b2c1b095585.exe)
+
+running 1 test
+test rev_snapshot_is_linear_on_10k_nodes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.21s
+
+     Running tests\revision.rs (target\debug\deps\revision-c0288404b7502a4a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\state.rs (target\debug\deps\state-5567fd4a89d54671.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\subscriptions.rs (target\debug\deps\subscriptions-1a6ec512b50483ab.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\text_caret_invariants.rs (target\debug\deps\text_caret_invariants-1af39ab2d51a3c81.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\wrap_invariants.rs (target\debug\deps\wrap_invariants-b8525d640644cc30.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\y901_widgets-31016ea6e0e59623.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 147 filtered out; finished in 0.00s
+
+     Running tests\a11y_semantics.rs (target\debug\deps\a11y_semantics-63bbff82e68047fd.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.00s
+
+     Running tests\audit.rs (target\debug\deps\audit-59bb467b662d708a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\button_selected.rs (target\debug\deps\button_selected-fd11fee434426354.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests\clip_leak.rs (target\debug\deps\clip_leak-f8576c5294a06d90.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\component_audit.rs (target\debug\deps\component_audit-40173392a44fb82f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.00s
+
+     Running tests\container_child_invariants.rs (target\debug\deps\container_child_invariants-412f9e046541bc55.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\contract.rs (target\debug\deps\contract-441f3ba1379fda0a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\cursor.rs (target\debug\deps\cursor-1517d5551fda3ec7.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\dialog_dynamic.rs (target\debug\deps\dialog_dynamic-a9fa02ae91f3a24b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s
+
+     Running tests\dialog_residual.rs (target\debug\deps\dialog_residual-27771b3492b8a883.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\downcast_audit.rs (target\debug\deps\downcast_audit-c0b3f324d1fcf4cf.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\dpi_components.rs (target\debug\deps\dpi_components-3a70ced2cd979e91.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\edge_cases.rs (target\debug\deps\edge_cases-3170341548adc2ef.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\file_drop.rs (target\debug\deps\file_drop-09423b58ba7b1dd7.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\finale.rs (target\debug\deps\finale-a2dc2aed494c076b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\focus.rs (target\debug\deps\focus-8c44bb4d4af23d64.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests\focus_closed_subtree.rs (target\debug\deps\focus_closed_subtree-63abf1c231098419.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\focus_tab.rs (target\debug\deps\focus_tab-062bd42c44affa2d.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\image_widget.rs (target\debug\deps\image_widget-ec6b0ec740ad8d11.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\keyboard_reach.rs (target\debug\deps\keyboard_reach-e51acc732ffbd227.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\keyboard_sequences.rs (target\debug\deps\keyboard_sequences-4e38e2b709ebf319.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+     Running tests\label_measure_with.rs (target\debug\deps\label_measure_with-9821ee6deec0916f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\listview_invariants.rs (target\debug\deps\listview_invariants-a8b88e0ed5331f15.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\node_invalidate_ink_margin.rs (target\debug\deps\node_invalidate_ink_margin-bcb725902d73692a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\overlay_render.rs (target\debug\deps\overlay_render-b5eac1c15bbad50c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\p0.rs (target\debug\deps\p0-60a3151705d60115.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\p1.rs (target\debug\deps\p1-c6e0dd767de1d971.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\password_placeholder.rs (target\debug\deps\password_placeholder-f3e4f5c3b44c005f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s
+
+     Running tests\perf_guards.rs (target\debug\deps\perf_guards-744597bdc68e94a0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\reactive.rs (target\debug\deps\reactive-90099158d48bac08.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests\rich_text.rs (target\debug\deps\rich_text-ecb75ca2a61a698d.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\scroll_dirty.rs (target\debug\deps\scroll_dirty-6ee5890543322165.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\scroll_partial_redraw.rs (target\debug\deps\scroll_partial_redraw-4f81c6670964e781.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests\scroll_split.rs (target\debug\deps\scroll_split-362c4a4e0ad4374c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests\scrollview_invariants.rs (target\debug\deps\scrollview_invariants-87d2607e2798d9c9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\set_focus_semantics.rs (target\debug\deps\set_focus_semantics-1a2d0b0a6800b9ff.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\shared_texture.rs (target\debug\deps\shared_texture-1609b558dba2f916.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\streaming_sticky_rows.rs (target\debug\deps\streaming_sticky_rows-6489ccb59ddceb07.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests\style_injection.rs (target\debug\deps\style_injection-4988c07190be9885.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+
+     Running tests\tab_focus.rs (target\debug\deps\tab_focus-9e0ae97b9f3d5ee1.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\tab_indent.rs (target\debug\deps\tab_indent-744ec6c6895a993c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\table_invariants.rs (target\debug\deps\table_invariants-03bcb8c41870c103.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\tabs.rs (target\debug\deps\tabs-4a79b9b65fee192a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\tabs_layout.rs (target\debug\deps\tabs_layout-107fe29c945697be.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\text_editing.rs (target\debug\deps\text_editing-2921d41cbc7f8a1b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+
+     Running tests\textinput_state_invariants.rs (target\debug\deps\textinput_state_invariants-10c010748ae2f8c9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\texture_release.rs (target\debug\deps\texture_release-e875bd002c270158.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\theme_injection.rs (target\debug\deps\theme_injection-65247a80079f91d8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\tick_consumers.rs (target\debug\deps\tick_consumers-c097f25eee1e16cb.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\tick_pruning.rs (target\debug\deps\tick_pruning-cf39b265c136df9a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests\tree_nav.rs (target\debug\deps\tree_nav-2e0a094a6e578bcf.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\tree_view_keys.rs (target\debug\deps\tree_view_keys-bdaa8b4bf1907dd0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests\treeview_invariants.rs (target\debug\deps\treeview_invariants-47995d84c075db51.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests\typing_dirty_scope.rs (target\debug\deps\typing_dirty_scope-4f0f5e07d830f87a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\vertical_list_dpi.rs (target\debug\deps\vertical_list_dpi-ecdb47baa42979dc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests\widget_geometry.rs (target\debug\deps\widget_geometry-fbfd0b311af76192.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests\widget_reachability.rs (target\debug\deps\widget_reachability-302a5a989d1af733.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+   Doc-tests y901
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+   Doc-tests y901_a11y
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+   Doc-tests y901_backend_web
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_backend_win32
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_backend_x11
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_extras
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_runtime
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_shell
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_ui
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+   Doc-tests y901_widgets
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+```

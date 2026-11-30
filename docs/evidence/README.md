@@ -45,7 +45,8 @@
 | `correctness/dual-backend-diff-3cfcd49.log` | 纯 CPU 与 D3D11 逐像素对比：**max_diff=2**、\|d\|≤24 覆盖 100%、完全相等 72.8% | 11-02 20:50 | 3cfcd49 | 是（需 D3D11） |
 | `cross-platform/wsl-x11-tests-2026-11-02.log` | WSL Ubuntu-22.04 + Xvfb `:99` 上 `y901-backend-x11` 全量：**45 passed / 0 failed**（2 单测 + 32 golden + 11 真窗），exit 0 | 11-02 17:46 | 781e5de | 是（`scripts/wsl-x11-count.sh`） |
 | `cross-platform/xvfb-server-2026-11-02.log` | Xvfb `:99` 启动时的 unix socket 告警（该环境只有抽象命名空间，不影响 `DISPLAY=:99`），用于交代显示服务器环境 | 11-02 15:42 | 781e5de | 是 |
-| `hw-smoke-2026-11-18.log` | **60 条 `#[ignore]` 硬件/窗口用例全跑**：PASS 60 / 0 failed / 0 SKIP，62s。环境与原始输出都在文件里 | 11-18 17:28 | 9a8060d | 是（`scripts/hw-smoke.ps1`） |
+| `hw-smoke-2026-11-30.log` | **71 条 `#[ignore]` 硬件/窗口用例全跑**（0.7.0 发布前复跑）：PASS 71 / 0 failed / 0 SKIP，203s。GPU=GameViewer 虚拟适配器、125% 缩放、HEAD `085cbaf` | 11-30 08:31 | 085cbaf | 是（`scripts/hw-smoke.ps1`） |
+| `hw-smoke-2026-11-18.log` | 历史：**60 条 `#[ignore]` 用例全跑**：PASS 60 / 0 failed / 0 SKIP，62s（当时用例总数 60，现为 71） | 11-18 17:28 | 9a8060d | 是（`scripts/hw-smoke.ps1`） |
 | `README.md` | 本索引自身（元数据，不是实验数据） | 11-03 07:40 | 3cfcd49 | — |
 
 > 为什么 WSL 三份的 commit 是 `781e5de`：它们跑于 11-02 17:42–17:46，`96f6c5f`（17:52）之前，当时工作区对应的最后一次提交就是 `781e5de`。
@@ -53,7 +54,7 @@
 
 ## 硬件冒烟（`scripts/hw-smoke.ps1`，2026-11-18 起）
 
-默认的 `cargo test --workspace` **不跑** `#[ignore]` 那 60 条用例（GPU 回读、真实窗口、
+默认的 `cargo test --workspace` **不跑** `#[ignore]` 那批用例（当前 71 条：GPU 回读、真实窗口、
 DPI 探针）。"没跑"和"通过"必须分开记录，所以有了这个脚本：它把那一批真跑一遍，
 把环境、命令、结果表与**原始输出**一起写进 `docs/evidence/hw-smoke-<日期>.log`。
 
