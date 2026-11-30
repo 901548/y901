@@ -12,6 +12,8 @@
 > **公开入口文档用英文**（`README.md`、`docs/QUICKSTART.md`、`docs/PLATFORMS.md`）；
 > 内部设计文档保持中文（`docs/FRAMEWORK.md`、`docs/STATUS.md` 等）。
 
+> **刚接手本仓库？先读 [docs/HANDOFF.md](docs/HANDOFF.md)**（当前状态 / 如何验证 / 欠账 / 雷区）。
+
 ## 开发环境
 
 | 需要 | 说明 |
