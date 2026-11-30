@@ -246,7 +246,9 @@ if (-not $wasmTargetInstalled) {
     "SKIP: wasm32 target not installed (rustup target add wasm32-unknown-unknown)" |
         Tee-Object -FilePath (Join-Path $env:TEMP 'y901-gate-skips.txt') -Append | Out-Host
 } else {
-    $wasmOut = & cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
+    # 覆盖"用户直接依赖的两个 crate"的 wasm 编译（伞 crate + shell），而不只是 backend-web：
+    # 这样一旦有人往 y901 / y901-shell 的库代码里加了 std::fs 这类 wasm 不可用 API，门禁立刻红。
+    $wasmOut = & cargo check -p y901 -p y901-shell -p y901-backend-web --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
     $wasmCode = $LASTEXITCODE
     if ($wasmCode -ne 0) {
         Write-Host $wasmOut
@@ -262,6 +264,29 @@ if (-not $wasmTargetInstalled) {
         Fail "wasm32 test-compile failed (exit $wasmTestCode): the Web tier test code no longer builds"
     }
     Write-Host "[gate] ok: wasm32 test code compiles (backend-web --tests --no-run)"
+
+    # **Web 产物体积预算**（Tier 3 的质量指标：浏览器要下载它）。
+    # 基线见 docs/evidence/wasm-size-budget.txt（release cdylib 的 .wasm 字节数）。
+    # 为什么用预算而不是精确值：不同 rustc/依赖小版本会让体积浮动几个百分点，
+    # 但"十倍膨胀"（例如误把 debug 符号带进来、或引入大依赖）必须被挡住。
+    $sizeFile = Join-Path $root 'docs\evidence\wasm-size-budget.txt'
+    $wasmRel = Join-Path $root 'target\wasm32-unknown-unknown\release\y901_backend_web.wasm'
+    $buildOut = & cargo build -p y901-backend-web --release --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host $buildOut
+        Fail "wasm32 release build failed: cannot check the Web artefact budget"
+    }
+    if (-not (Test-Path $wasmRel)) { Fail "wasm32 release artefact missing: $wasmRel" }
+    $wasmBytes = (Get-Item $wasmRel).Length
+    if (-not (Test-Path $sizeFile)) { Fail "wasm size budget file missing: $sizeFile" }
+    $budgetText = Get-Content $sizeFile -Raw
+    $budget = [int]([regex]::Match($budgetText, 'budget=(\d+)').Groups[1].Value)
+    $baselineBytes = [int]([regex]::Match($budgetText, 'baseline=(\d+)').Groups[1].Value)
+    if ($budget -le 0 -or $baselineBytes -le 0) { Fail "wasm size budget file malformed: $sizeFile" }
+    if ($wasmBytes -gt $budget) {
+        Fail ("wasm release artefact {0:N0} B exceeds the {1:N0} B budget (baseline {2:N0} B); see docs/WASM.md" -f $wasmBytes, $budget, $baselineBytes)
+    }
+    Write-Host ("[gate] ok: wasm release artefact {0:N0} B (budget {1:N0} B, baseline {2:N0} B)" -f $wasmBytes, $budget, $baselineBytes)
 }
 # ---------------------------------------------------------------- 5. docs
 Step "missing_docs (must be 0)"

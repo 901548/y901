@@ -1,0 +1,21 @@
+# Linux 验收日志（2026-11-30 第三十七轮）：新增"整 workspace clippy"步骤（9 → 10 步）
+
+# 环境：Ubuntu 22.04 (WSL2) + Xvfb；CARGO_TARGET_DIR=$HOME/y901-target
+# 命令：CARGO_FLAGS=--offline SKIP_SLOW=1 bash scripts/linux-verify.sh
+#
+# 本轮变更：新增 CLIPPY_WORKSPACE_LINUX —— 在 **Linux 宿主**下 clippy 整个 workspace。
+# 理由：CLIPPY_X11 只 lint y901-backend-x11，但 #[cfg(unix)] 代码散落在别的 crate
+# （PTY、字体路径、DPI 探测…）；Windows 的 clippy 根本不编译那些分支，lint 债会长期潜伏。
+# 0.7.0 的字段私有化就只在 Linux 上暴露了 x11 的 11 处 E0616 与 2 处 needless_borrow。
+
+EXIT_CHECK_X11=0
+EXIT_GOLDEN=0
+EXIT_REAL_WINDOW=0
+EXIT_CLIPPY_X11=0
+EXIT_STROKE=0
+EXIT_SGR_REVERSE=0
+EXIT_A11Y_ATSPI=0
+EXIT_CHECK_X11_A11Y=0
+EXIT_CLIPPY_WORKSPACE_LINUX=0
+EXIT_FULL_WORKSPACE=0
+LINUX VERIFY: OK (10/10 EXIT_0)

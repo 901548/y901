@@ -24,7 +24,9 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
 
 - The backend speaks the X11 wire protocol directly; no `libX11`, `xcb`, `xkbcommon` or
   other C libraries are linked.
-- CI runs the whole workspace plus X11 integration tests under Xvfb.
+- CI runs the whole workspace plus X11 integration tests under Xvfb
+  (`docs/evidence/cross-platform/wsl-x11-tests-2026-11-30.log`: the X11 crate alone is
+  150 cases / 0 failed / 3 ignored on WSL2+Xvfb).
 - Real-hardware checks (HiDPI, multi-monitor RandR, IME/IBus) are performed before releases
   and recorded under `docs/evidence/`.
 - Known gaps are listed in `docs/STATUS.md`; they are not blockers unless they break Tier 1.
@@ -40,6 +42,10 @@ Explicit non-goals for now:
 - IME composition is forwarded through a hidden `<input>`; the browser owns the candidate
   window and Y901 cannot position it;
 - single window, no FileDrop, no multi-canvas.
+
+- the quality gate (`scripts/gate.ps1`) enforces wasm32 compilation of the umbrella crate,
+  `y901-shell` and `y901-backend-web`, plus a release Web-artifact size budget
+  (489,759 B ≤ 1,048,576 B, see `docs/evidence/wasm-size-budget.txt`).
 
 See `docs/WASM.md` for the design and its gap table. Work to upgrade this tier is tracked
 separately in `docs/ROADMAP.md`; it is not on the 0.3 critical path.

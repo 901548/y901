@@ -76,6 +76,15 @@ run SGR_REVERSE cargo test -p y901-extras --test sgr_reverse $CARGO_FLAGS
 run A11Y_ATSPI cargo test -p y901-a11y --features unix-atspi $CARGO_FLAGS
 run CHECK_X11_A11Y cargo check -p y901-backend-x11 --features a11y --all-targets $CARGO_FLAGS
 
+# 5c) **Linux 宿主下 clippy 整个 workspace**（不只是 x11 crate）。
+#
+# 为什么加这一步：`CLIPPY_X11` 只 lint `y901-backend-x11`，但 `#[cfg(unix)]` 代码
+# 散落在别的 crate 里（PTY、字体路径、DPI 探测…）。Windows 的 clippy 根本不编译那些分支，
+# 所以它们的 lint 债可以长期潜伏 —— 0.7.0 的字段私有化就是在 Linux 上才暴露了
+# x11 的 11 处 `E0616` 和 2 处 `needless_borrow`。
+# 实测（2026-11-30）：整 workspace 在 Linux 宿主下 clippy 干净，成本约 20s。
+run CLIPPY_WORKSPACE_LINUX cargo clippy --workspace --all-targets $CARGO_FLAGS -- -D warnings
+
 # 6) 跨平台 crate 全量（可选；覆盖本次改动涉及的 ui/widgets 逻辑）
 if [ "$SLOW" != "1" ]; then
     run UI_WIDGETS cargo test -p y901-ui -p y901-widgets $CARGO_FLAGS

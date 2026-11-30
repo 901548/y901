@@ -44,6 +44,7 @@
 | `correctness/cjk-hollow-preview-3cfcd49.log` | 同组字形的**孔数明细**：口1 日2 田4 回2 国5，附 ink 面积与 ASCII 预览 | 11-02 20:46 | 3cfcd49 | 是 |
 | `correctness/cjk-hollow-3cfcd49-release.log` | **release** 下同一组：口1 日2 田4 回2 国5（与 debug 相同） | 11-02 21:05 | 3cfcd49 | 是 |
 | `correctness/dual-backend-diff-3cfcd49.log` | 纯 CPU 与 D3D11 逐像素对比：**max_diff=2**、\|d\|≤24 覆盖 100%、完全相等 72.8% | 11-02 20:50 | 3cfcd49 | 是（需 D3D11） |
+| `cross-platform/wsl-x11-tests-2026-11-30.log` | **X11 crate 全量（0.7.0 复跑）**：`xvfb-run` 下 9 个二进制合计 **150 passed / 0 failed / 3 ignored**（含 17 条真窗口）。附说明：预起 `DISPLAY=:99` 会让 real_window 的 12 条假失败 | 11-30 09:14 | bb8875a | 是（`xvfb-run -a … cargo test -p y901-backend-x11`） |
 | `cross-platform/wsl-x11-tests-2026-11-02.log` | WSL Ubuntu-22.04 + Xvfb `:99` 上 `y901-backend-x11` 全量：**45 passed / 0 failed**（2 单测 + 32 golden + 11 真窗），exit 0 | 11-02 17:46 | 781e5de | 是（`scripts/wsl-x11-count.sh`） |
 | `cross-platform/xvfb-server-2026-11-02.log` | Xvfb `:99` 启动时的 unix socket 告警（该环境只有抽象命名空间，不影响 `DISPLAY=:99`），用于交代显示服务器环境 | 11-02 15:42 | 781e5de | 是 |
 | `hw-smoke-2026-11-30.log` | **71 条 `#[ignore]` 硬件/窗口用例全跑**（0.7.0 发布前复跑）：PASS 71 / 0 failed / 0 SKIP，203s。GPU=GameViewer 虚拟适配器、125% 缩放、HEAD `085cbaf` | 11-30 08:31 | 085cbaf | 是（`scripts/hw-smoke.ps1`） |

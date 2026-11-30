@@ -1,0 +1,9 @@
+# Web（Tier 3）产物体积预算 —— release cdylib 的 .wasm 字节数
+# 生成：cargo build -p y901-backend-web --release --target wasm32-unknown-unknown
+# 实测（2026-11-30，HEAD bb8875a，rustc 1.92.0）：baseline=489759（0.47 MB）
+#
+# 为什么设预算而不是精确比对：不同 rustc / 依赖小版本会让体积浮动几个百分点；
+# 要挡的是**数量级膨胀**（误带 debug 符号、引入大依赖、wasm-bindgen 重复打包等）。
+# 预算 = 基线的 ~2.1 倍：允许正常增长，但一超标就说明有东西明显不对。
+budget=1048576
+baseline=489759

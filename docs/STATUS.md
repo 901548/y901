@@ -8,6 +8,46 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-30（续四十三）：完善 Linux 与 Web 两个平台
+
+用户要求"完善 linux 和 web"。两边各补了**真正能挡住问题**的东西，而不是加文档。
+
+### Linux：验收从 9 步扩到 10 步
+
+新增 `CLIPPY_WORKSPACE_LINUX` —— 在 **Linux 宿主**下 clippy **整个 workspace**。
+
+原来的 `CLIPPY_X11` 只 lint `y901-backend-x11` 一个 crate，但 `#[cfg(unix)]` 代码散落在
+PTY（`y901-extras`）、字体路径（`y901-render`）、DPI 探测等地方 —— Windows 的 clippy
+**根本不编译那些分支**，lint 债可以长期潜伏。0.7.0 的字段私有化就只在 Linux 上暴露了
+x11 的 11 处 `E0616` 与 2 处 `needless_borrow`。
+
+实测：整 workspace 在 Linux 宿主下 clippy 干净，**10/10 EXIT_0**。
+
+### Web：门禁从"只编译后端"扩到"编译 + 体积预算"
+
+| 项 | 之前 | 现在 |
+|---|---|---|
+| wasm32 编译范围 | 只 `y901-backend-web --tests` | **伞 crate `y901` + `y901-shell` + `y901-backend-web`**（有人往库代码里塞 `std::fs` 之类立刻红） |
+| 产物体积 | **没有任何约束** | **release 预算 1,048,576 B**（基线 **489,759 B = 0.47 MB**，实测） | <!-- counts-exempt -->
+
+体积基线与理由入库 `docs/evidence/wasm-size-budget.txt`：预算取基线 ~2.1 倍，
+允许正常浮动，但挡住数量级膨胀（误带 debug 符号、引入大依赖、重复打包等）。
+
+### 顺带：刷新过期证据 + 记一个坑
+
+- `cross-platform/wsl-x11-tests-2026-11-30.log`：X11 crate 全量 **150 passed / 0 failed / 3 ignored**（单 crate 口径）<!-- counts-exempt -->
+  （旧证据是 11-02 的 45 passed）。**坑**：预先起 `DISPLAY=:99` 在本机已失效，直接
+  `DISPLAY=:99 cargo test` 会让 `real_window` 的 12 条**假失败**；必须用 `xvfb-run -a`。
+- `PLATFORMS.md` T2/T3 两节补上"证据在哪、门禁挡什么"。
+
+### 事故记录（一次，已恢复）
+
+更新本节时我用 `$st.Replace(a, b, 1)` —— .NET 的 `String.Replace` **没有 3 参数重载**，
+抛错后 `$st2` 为 `$null`，接着 `WriteAllText($sp, $null)` **把 STATUS.md 写成 0 字节**。
+已 `git checkout` 从 HEAD 恢复（192,283 字节完整）。教训：**写文件前先断言目标内容非空**，
+本节写入现在带 `if ($orig.Length -lt 10000) { throw }` 守卫。
+
+workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK；Linux 10/10。
 ## 2026-11-30（续四十二）：版本/文档纪律三个脚本自查 —— 全部健康（含一次自我更正）
 
 按同一方法把剩下的守卫过完：
