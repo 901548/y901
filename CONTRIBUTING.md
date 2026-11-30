@@ -29,8 +29,18 @@
 powershell -File scripts/gate.ps1            # 期望 GATE OK（无 GPU 时用 -SkipGpu，结论会写 SKIP）
 
 # Linux（WSL / VM / CI）
-bash scripts/linux-verify.sh                 # 期望 LINUX VERIFY: OK（八步）
+bash scripts/linux-verify.sh                 # 期望 LINUX VERIFY: OK（10 步，见脚本里的 EXIT_* 汇总）
+
+# 在 Windows 上、靠本机 WSL 跑 Linux 验收（并自动写出可归档的证据日志）
+powershell -File scripts/wsl-linux-verify.ps1        # 快：X11 + clippy 等 9 步
+powershell -File scripts/wsl-linux-verify.ps1 -Full  # 再跑 ui/widgets + 全量 workspace（会重写 linux-numbers.txt）
 ```
+
+> **为什么 WSL 这条路要单独一个脚本**：`cargo test` 在 Windows 上**不编译** `#[cfg(unix)]` 分支，
+> 所以 X11 的真窗口/协议代码本机根本不会被执行。而 WSL + `xvfb-run -a` 能跑整套（实测整 crate
+> 166 passed / 0 failed / 3 ignored）。两个坑：**必须** `xvfb-run -a`（用 WSLg 的 `DISPLAY=:0`
+> 会得到不稳定的假失败）；WSL 与 Windows **共用** `F:\Y901\target`，两边同时 cargo 会抢锁
+> （脚本会先检查并直接拒绝）。
 
 两条都过了再推。**不要**只跑 `cargo test` —— 门禁还包含像素哈希、测试计数基线、
 test-inventory 指纹、doc 数字一致性、版本一致性。

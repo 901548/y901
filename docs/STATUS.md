@@ -8,6 +8,54 @@
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 
+## 2026-11-30（续四十六）：Linux 验收在 Windows 上一条命令跑完（WSL + Xvfb）
+
+### 问题
+
+`cargo test` 在 Windows 上**不编译** `#[cfg(unix)]` 分支 —— X11 的真窗口、协议、选择属主
+那些代码在本机从来没被执行过。以前只有 CI 与"手动进 WSL 敲一串命令"两条路，
+而 WSL 里怎么跑、日志放哪、哪些坑要避开，全靠记。
+
+### 做了什么
+
+新增 `scripts/wsl-linux-verify.ps1`：在 **WSL 里**跑 `scripts/linux-verify.sh`，
+并把输出写成 `docs/evidence/cross-platform/linux-verify-<日期>.log` ——
+**正是 `check-release-readiness.ps1` 认的那个命名**。于是"发布就绪检查"的
+Linux 证据项可以在本机真正满足，而不是靠手抄日志。
+
+同时删掉 `scripts/wsl-x11-count.sh`（3 行的旧助手，写的是 `DISPLAY=:99` —— 本机已失效，
+正是它让"12 条 real_window 假失败"发生过）。
+
+### 三个坑（写进脚本注释与 CONTRIBUTING）
+
+1. **必须 `xvfb-run -a`**：直接用 WSLg 的 `DISPLAY=:0` 会得到**不稳定的假失败**
+   （`CreateWindow` BadValue；两次分别 15/2、16/1）；
+2. **WSL 与 Windows 共用 `F:\Y901\target`**：两侧同时 cargo 会抢锁 —— 脚本开跑前
+   检查 Windows 侧有没有 `cargo/rustc` 在跑，有就直接拒绝；
+3. **`/mnt/f` 是 9p**：增量 3–7s 可以接受；`-IsolatedTarget` 可改用 WSL 本地 target（干净重建更慢）。
+
+### 实测
+
+`pwsh scripts/wsl-linux-verify.ps1`（默认只跑 X11 相关 + clippy，共 9 步）：
+
+```text
+CHECK_X11=0  GOLDEN=0  REAL_WINDOW=0  CLIPPY_X11=0  STROKE=0
+SGR_REVERSE=0  A11Y_ATSPI=0  CHECK_X11_A11Y=0  CLIPPY_WORKSPACE_LINUX=0
+LINUX VERIFY: OK
+```
+
+`check-release-readiness.ps1` 现在这一项是 **PASS**：
+`[PASS] Linux 验收证据（7 天内） — linux-verify-2026-11-30.log（0.0 天前）`。
+其余 BLOCKED 项仍是**人或凭据**才能决定的（crates.io token、tag、工作区干净、真人听读屏器）。
+
+### 一个自己造成的坑（记下来）
+
+第一次写这个脚本时用了 UTF-8 **不带 BOM** → PowerShell 5.1 按 ANSI 解码，中文全部乱码，
+解析器报出一堆"`&&` 不是语句分隔符"之类的**误导性**错误（`web-build.ps1` 已踩过同一个坑）。
+现在脚本写死为 **UTF-8 with BOM + CRLF**。
+
+workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+
 ## 2026-11-30（续四十五）：Linux 侧补上"把文件拖进窗口"（XDND 接收端）
 
 T2 一直有一块 Win32 有、X11 完全没有的能力：**拖文件进来**。根因不是漏写，而是

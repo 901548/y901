@@ -1,0 +1,185 @@
+
+=== CHECK_X11 ===
+$ cargo check -p y901-backend-x11 --all-targets --offline
+    Checking y901-backend-x11 v0.7.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.73s
+EXIT_CHECK_X11=0
+
+=== GOLDEN ===
+$ cargo test -p y901-backend-x11 --test golden --offline
+test keymap_lookup_respects_first_keycode_and_columns ... ok
+test keysym_ascii_maps_to_char ... ok
+test map_window_is_exactly_8_bytes ... ok
+test modifier_keysyms_are_not_characters ... ok
+test open_font_pads_name ... ok
+test no_operation_packet ... ok
+test pad4_aligns_upward ... ok
+test put_image_data_is_padded_to_4_bytes ... ok
+test put_image_length_field_caps_single_request_at_256kb ... ok
+test put_image_zpixmap_stride_and_length ... ok
+test randr_output_geometry_selects_the_containing_monitor ... ok
+test randr_reply_parsers_decode_physical_output_data ... ok
+test randr_request_encoders_match_wire_layout ... ok
+test setup_request_layout ... ok
+test setup_request_without_auth_has_no_padding ... ok
+test special_keysyms_map_to_function_keys ... ok
+test x11_state_bits_map_to_modifiers ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT_GOLDEN=0
+
+=== REAL_WINDOW ===
+$ xvfb-run -a -s -screen 0 1280x800x24 cargo test -p y901-backend-x11 --test real_window --offline
+test put_image_requires_chunking_for_hd_sizes ... ok
+test clipboard_timeout_is_within_600ms ... ok
+test send_event_packet_layout ... ok
+test clipboard_roundtrip_through_selection_protocol ... ok
+test dpi_scale_prefers_explicit_env_over_xft ... ok
+test create_map_and_paint_a_solid_red_window ... ok
+test benchmark_shm_vs_putimage_1080p ... ok
+test cursor_shapes_are_created_and_applied ... ok
+test handshake_reports_screen_and_visual ... ok
+test keyboard_input_reaches_the_ui_layer ... ok
+test keyboard_mapping_covers_ascii ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test window_implements_event_source_and_presenter ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+
+test result: ok. 17 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.50s
+
+EXIT_REAL_WINDOW=0
+
+=== CLIPPY_X11 ===
+$ cargo clippy -p y901-backend-x11 --all-targets --offline -- -D warnings
+    Checking y901-core v0.7.0 (/mnt/f/Y901/crates/y901-core)
+    Checking y901-ui v0.7.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-runtime v0.7.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-render v0.7.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-x11 v0.7.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.45s
+EXIT_CLIPPY_X11=0
+
+=== STROKE ===
+$ cargo test -p y901-render --test stroke_round_aa --offline
+   Compiling y901-render v0.7.0 (/mnt/f/Y901/crates/y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.93s
+     Running tests/stroke_round_aa.rs (target/debug/deps/stroke_round_aa-394ebbef3fd93853)
+
+running 1 test
+test rounded_stroke_is_antialiased_and_bounded ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT_STROKE=0
+
+=== SGR_REVERSE ===
+$ cargo test -p y901-extras --test sgr_reverse --offline
+   Compiling miniz_oxide v0.9.1
+   Compiling fdeflate v0.3.7
+   Compiling miniz_oxide v0.8.9
+   Compiling nix v0.28.0
+   Compiling flate2 v1.1.10
+   Compiling crossbeam-channel v0.5.17
+   Compiling png v0.18.1
+   Compiling y901-widgets v0.7.0 (/mnt/f/Y901/crates/y901-widgets)
+   Compiling portable-pty v0.9.0
+   Compiling y901-extras v0.7.0 (/mnt/f/Y901/crates/y901-extras)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.13s
+     Running tests/sgr_reverse.rs (target/debug/deps/sgr_reverse-888b449c4b674104)
+
+running 3 tests
+test selection_on_top_of_sgr7_cancels_out ... ok
+test sgr27_restores_default_colours ... ok
+test sgr7_swaps_default_colours_with_exact_rgb ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+EXIT_SGR_REVERSE=0
+
+=== A11Y_ATSPI ===
+$ cargo test -p y901-a11y --features unix-atspi --offline
+test tests::node_id_does_not_shift_when_a_sibling_is_deleted ... ok
+test tests::numeric_value_range_and_step_are_exported ... ok
+test tests::popup_item_ids_are_stable_when_the_menu_is_rebuilt ... ok
+test tests::popup_subtree_is_reachable_and_actionable ... ok
+test tests::position_is_not_used_as_a_fake_label ... ok
+test tests::tree_update_contains_every_exposed_node ... ok
+test tests::unexposed_nodes_neither_get_an_id_nor_appear_in_the_map ... ok
+test tests::unexposed_subtree_is_skipped_entirely ... ok
+test tests::unknown_and_theme_only_roles_are_not_guessed ... ok
+test tests::zero_sized_nodes_have_no_bounds ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_a11y
+
+running 1 test
+test crates/y901-a11y/src/lib.rs - (line 23) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+EXIT_A11Y_ATSPI=0
+
+=== CHECK_X11_A11Y ===
+$ cargo check -p y901-backend-x11 --features a11y --all-targets --offline
+    Checking rustbus v0.19.3
+   Compiling zvariant_utils v4.2.0
+   Compiling enumflags2 v0.7.12
+   Compiling zcheapstr v1.4.0
+   Compiling zvariant_derive v5.15.1
+   Compiling zvariant v5.15.1
+    Checking zbus_names v4.3.5
+    Checking zbus_xml v5.2.1
+   Compiling zbus_macros v5.19.0
+    Checking zbus-lockstep v0.5.2
+   Compiling zbus-lockstep-macros v0.5.2
+    Checking zbus v5.19.0
+    Checking atspi-common v0.13.0
+    Checking atspi-proxies v0.13.0
+    Checking accesskit_atspi_common v0.21.1
+    Checking atspi v0.29.0
+    Checking accesskit_unix v0.24.1
+    Checking y901-a11y v0.7.0 (/mnt/f/Y901/crates/y901-a11y)
+    Checking y901-backend-x11 v0.7.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 30.04s
+EXIT_CHECK_X11_A11Y=0
+
+=== CLIPPY_WORKSPACE_LINUX ===
+$ cargo clippy --workspace --all-targets --offline -- -D warnings
+    Checking crossbeam-channel v0.5.17
+    Checking flate2 v1.1.10
+    Checking y901-a11y v0.7.0 (/mnt/f/Y901/crates/y901-a11y)
+    Checking portable-pty v0.9.0
+    Checking png v0.18.1
+    Checking windows-targets v0.52.6
+    Checking y901-ui v0.7.0 (/mnt/f/Y901/crates/y901-ui)
+   Compiling wasm-bindgen-macro-support v0.2.129
+    Checking y901-extras v0.7.0 (/mnt/f/Y901/crates/y901-extras)
+    Checking windows-sys v0.59.0
+    Checking y901-widgets v0.7.0 (/mnt/f/Y901/crates/y901-widgets)
+    Checking y901-backend-win32 v0.7.0 (/mnt/f/Y901/crates/y901-backend-win32)
+    Checking y901-core v0.7.0 (/mnt/f/Y901/crates/y901-core)
+   Compiling wasm-bindgen v0.2.129
+    Checking y901-shell v0.7.0 (/mnt/f/Y901/crates/y901-shell)
+    Checking y901-runtime v0.7.0 (/mnt/f/Y901/crates/y901-runtime)
+   Compiling wasm-bindgen-macro v0.2.129
+    Checking y901 v0.7.0 (/mnt/f/Y901/crates/y901)
+    Checking y901-backend-web v0.7.0 (/mnt/f/Y901/crates/y901-backend-web)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 18.87s
+EXIT_CLIPPY_WORKSPACE_LINUX=0
+
+=== 汇总 ===
+CHECK_X11=0
+GOLDEN=0
+REAL_WINDOW=0
+CLIPPY_X11=0
+STROKE=0
+SGR_REVERSE=0
+A11Y_ATSPI=0
+CHECK_X11_A11Y=0
+CLIPPY_WORKSPACE_LINUX=0
+LINUX VERIFY: OK
