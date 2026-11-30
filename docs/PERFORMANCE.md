@@ -312,6 +312,34 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -Only stats   # 打印两条 J
 
 ---
 
+## 6.2 2026-11-30 复测：`perf-gate.ps1` 全 6 项通过（0.7.0 发布前）
+
+发布前把性能门禁重跑一遍，确认"0.7.0 这批改动（字段私有化 / 无障碍 / 输入通道修复）
+没有带来性能退化"。命令与输出都可复现：
+
+```text
+powershell -NoProfile -File scripts/perf-gate.ps1       # 15.4s，6/6 PASS
+```
+
+| 基准 | 实测（本机，rustc 1.92.0，`Y901_PERF_GATE=1`） | 判定 |
+|---|---|---|
+| `grid_perf`（10k 网格，含 50 个 spanning） | placements=10 000 **1.843 ms**；nodes=10 000 avg **0.810 ms** / worst 0.919 ms | PASS（release 预算 6 ms） |
+| `layout_bench`（11 111 节点） | avg **838.5 µs** / worst 1 236 µs | PASS |
+| `dirty_strategy_bench` | 校准：scissor 1.9 ns/次、满屏 fill_rect 194.4 µs | PASS |
+| `soft_fill_rate_1280x800` | fill_rect 0.09 ms、gradient 0.09 ms、round_rect 0.09 ms、text(40×55 字) 1.16 ms | PASS |
+| `render_stats`（D3D11 / `--force-soft`） | 分阶段 JSON 形状合法 | PASS |
+
+**口径说明（重要）**：
+
+- 本节数字来自 **`perf-gate.ps1` 的 harness**，与第 2 节"优化前后对比"用的是不同基准
+  （那两张表记录的是**同一次会话里的前后对比**，用于归因，不用于跨机器比较）；
+- 单次运行波动可达 ±20%（共享机器/降频），所以这里只声称"**预算内、量级一致**"，
+  不与历史值做逐位比较；
+- 机器信息由脚本自己打印（`rustc`/`enforce` 两行），换机器复跑请连机器信息一起贴。
+
+> 为什么记这一条：`docs/PERFORMANCE.md` 里的数字都是**某次会话**的快照。
+> 没有"最近一次复测"记录时，读者无法判断这些数字还有效 —— 本节就是一个带日期的锚点。
+
 ## 7. 优化优先级（本轮结束后）
 
 | 优先级 | 项 | 状态 |
