@@ -80,14 +80,34 @@ pub fn mods_from_event(ctrl: bool, shift: bool, alt: bool, meta: bool) -> Modifi
 /// `WheelEvent.deltaY` → 框架的 `RawEvent::Wheel.delta`。
 ///
 /// **符号相反**：DOM 里 `deltaY > 0` 表示向下滚，框架约定 `delta` 正数表示向上。
-pub fn wheel_delta_from_dom(delta_y: f64) -> f32 {
+pub fn wheel_delta_from_dom(delta_y: f64, delta_mode: u32, page_px: f32) -> f32 {
     // 非有限值（部分浏览器在合成事件里给 NaN）按 0 处理，避免污染滚动累加。
-    if delta_y.is_finite() {
-        -delta_y as f32
-    } else {
-        0.0
+    if !delta_y.is_finite() {
+        return 0.0;
     }
+    // **按 `deltaMode` 归一化到像素，再折算成框架 delta**：
+    //
+    // | deltaMode | 浏览器给的值 | 换算 |
+    // |---|---|---|
+    // | 0 | 像素（Chrome/Edge 默认） | 直接用 |
+    // | 1 | 行（**Firefox 默认**） | × 40 px/行 |
+    // | 2 | 页 | × 视口高度 |
+    //
+    // 最后乘 1.2：浏览器一格约 100 px，框架一格约 120（与 win32 `WHEEL_DELTA` 同量级）。
+    // 不做这步的话，Firefox（3 行）会比 Chrome（100 px）慢一个数量级以上。
+    let px = match delta_mode {
+        1 => delta_y * LINE_PX,
+        2 => delta_y * page_px.max(1.0) as f64,
+        _ => delta_y,
+    };
+    -(px as f32) * PX_PER_DELTA_UNIT
 }
+
+/// 一行滚动的像素当量（浏览器行模式换算用；Chrome 行模式约 40 px/行）。
+pub const LINE_PX: f64 = 40.0;
+
+/// 像素 → 框架 delta 的系数：浏览器一格约 100 px，框架一格 120。
+pub const PX_PER_DELTA_UNIT: f32 = 1.2;
 
 /// **DOM 像素坐标 → UI 树坐标**的 Y 转换（仅 Y）。
 ///
@@ -348,18 +368,45 @@ mod tests {
     }
 
     // ---- wheel_delta_from_dom ----
+    // `deltaMode` 按 W3C DOM WheelEvent 规范解释：
+    // 0 = DOM_DELTA_PIXEL（直接取数）、1 = DOM_DELTA_LINE（×每行像素）、
+    // 2 = DOM_DELTA_PAGE（×可视高度）；最后统一 ×`PX_PER_DELTA_UNIT`（浏览器一格
+    // ≈100px，框架一格 ≈120）。之前一律按像素取数，Firefox 的行模式滚轮会慢 ~40 倍。
+    const VIEWPORT_PX: f32 = 900.0;
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
 
     #[test]
-    fn wheel_delta_is_negated() {
-        // DOM 向下为正；框架向上为正
-        assert!((wheel_delta_from_dom(100.0) + 100.0).abs() < f32::EPSILON);
-        assert!((wheel_delta_from_dom(-100.0) - 100.0).abs() < f32::EPSILON);
+    fn wheel_delta_is_negated_per_pixel() {
+        // DOM 向下为正；框架向上为正；像素模式只差符号与 1.2 的格子换算。
+        assert!(approx(wheel_delta_from_dom(100.0, 0, VIEWPORT_PX), -120.0));
+        assert!(approx(wheel_delta_from_dom(-100.0, 0, VIEWPORT_PX), 120.0));
     }
 
     #[test]
     fn wheel_delta_of_non_finite_values_is_zero() {
-        assert_eq!(wheel_delta_from_dom(f64::NAN), 0.0);
-        assert_eq!(wheel_delta_from_dom(f64::INFINITY), 0.0);
+        assert_eq!(wheel_delta_from_dom(f64::NAN, 0, VIEWPORT_PX), 0.0);
+        assert_eq!(wheel_delta_from_dom(f64::INFINITY, 0, VIEWPORT_PX), 0.0);
+    }
+
+    #[test]
+    fn line_mode_delta_is_scaled_to_pixels() {
+        // 3 行 × 40px/行 = 120px → 120 × 1.2 = 144
+        let expect = -((3.0 * LINE_PX) as f32) * PX_PER_DELTA_UNIT;
+        assert!(approx(wheel_delta_from_dom(3.0, 1, VIEWPORT_PX), expect));
+    }
+
+    #[test]
+    fn page_mode_delta_is_scaled_to_viewport() {
+        // 向上翻一页（deltaY=-1）→ 正值，等于 --视口高 × 1.2
+        let expect = VIEWPORT_PX * PX_PER_DELTA_UNIT;
+        assert!(approx(wheel_delta_from_dom(-1.0, 2, VIEWPORT_PX), expect));
+    }
+
+    #[test]
+    fn unknown_delta_mode_falls_back_to_pixels() {
+        assert!(approx(wheel_delta_from_dom(100.0, 7, VIEWPORT_PX), -120.0));
     }
 
     // ---- to_ui_y ----

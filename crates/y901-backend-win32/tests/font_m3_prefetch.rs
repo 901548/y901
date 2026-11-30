@@ -94,38 +94,48 @@ fn prefetch_removes_on_demand_rasterization() {
     let chars = cjk(1200);
     let window: Vec<char> = chars[240..480].to_vec();
 
-    // A) 不预取：直接请求（会现场光栅化）
+    // A) 不预取：直接请求 **phase 0**（这一步会现场光栅化）。
+    //
+    // 为什么只测 phase 0：`prefetch` 的契约就是「只热 phase 0」（见 `engine.rs`
+    // 的 `prefetch` 文档：亚像素相位依赖真实 pen 位置，预取时不可知）。
+    // 早先这里连 phase 1..3 一起请求，于是**两侧都在现场光栅化 3/4 的字形**，
+    // 断言 `warm < cold` 实际在比较两次约 150ms 的抖动 —— 2026-11-30 的 gate
+    // 就因此红过一次（149.43ms vs 150.57ms）。现在的判据不靠计时。
     let mut a = engine(2048);
     let t = Instant::now();
     for ch in &window {
-        for phase in 0u8..4 {
-            a.begin_frame();
-            let _ = a.glyph_phased(*ch, phase);
-        }
+        a.begin_frame();
+        let _ = a.glyph_phased(*ch, 0);
     }
     let cold = t.elapsed().as_secs_f64() * 1e3;
 
-    // B) 预取后再请求（应几乎全命中；phase 0 已热，其余 3 个相位仍需生成）
+    // B) 预取后再请求 phase 0（应全部命中）。
     let mut b = engine(2048);
     let t = Instant::now();
     let added = b.prefetch(&window);
     let prefetch_ms = t.elapsed().as_secs_f64() * 1e3;
     let t2 = Instant::now();
     for ch in &window {
-        for phase in 0u8..4 {
-            b.begin_frame();
-            let _ = b.glyph_phased(*ch, phase);
-        }
+        b.begin_frame();
+        let _ = b.glyph_phased(*ch, 0);
     }
     let warm = t2.elapsed().as_secs_f64() * 1e3;
+
+    // C) **确定性判据**：再预取一次不应有新增 —— 说明 window 的 phase 0 已全在缓存里。
+    let again = b.prefetch(&window);
 
     eprintln!(
         "[3b3] 预取效果：不预取 {cold:.1}ms；预取 {added} 字 {prefetch_ms:.1}ms + 随后请求 {warm:.1}ms",
     );
-    // 预取 + 随后请求 应比"直接请求"快（phase 0 那一块已经完成了）
+    assert_eq!(added, window.len(), "预取应把 window 的全部字形放进缓存");
+    assert_eq!(
+        again, 0,
+        "预取后再预取不应有新增：phase 0 已全命中（若不为 0，说明预取没有真正落缓存）"
+    );
+    // 计时只做**粗判**（命中路径是纯查表，应快一个量级以上），避免抖动导致假红。
     assert!(
-        warm < cold,
-        "预取后的请求应更快：{cold:.2}ms vs {warm:.2}ms"
+        warm * 2.0 < cold,
+        "预取后的 phase-0 请求应明显更快（纯命中）：{cold:.2}ms vs {warm:.2}ms"
     );
 }
 

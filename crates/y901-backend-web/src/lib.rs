@@ -15,7 +15,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use y901_render::soft::SoftBackend;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, RawEvent};
-use y901_ui::{Size, UiTree};
+use y901_ui::{MouseButton, Size, UiTree};
 
 #[cfg(feature = "a11y")]
 /// 隐藏 DOM 的 ARIA 镜像（feature `a11y`）。
@@ -768,6 +768,42 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         });
     }
 
+    // ---- contextmenu（右键）：**阻止浏览器菜单**并把右键事件补给框架 ----
+    //
+    // 为什么必须有：canvas 上不拦 `contextmenu` 时，右键会弹出浏览器菜单，
+    // 盖住画布；更糟的是菜单关闭后 `mouseup` 可能收不到，拖拽态就卡住了。
+    // 补一对 Right 的 MouseDown/MouseUp，右键菜单类控件在 web 上才有输入。
+    {
+        let evs = Rc::clone(&events);
+        let canvas_h = Rc::clone(&canvas_h);
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let me: &bindings::MouseEvent = val.unchecked_ref();
+            let (x, y) = (
+                me.offset_x() as f32,
+                keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
+            );
+            evs.borrow_mut().push_back(RawEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Right,
+            });
+            evs.borrow_mut().push_back(RawEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Right,
+            });
+            let ev: &bindings::Event = val.unchecked_ref();
+            ev.prevent_default();
+        });
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        target.add_event_listener("contextmenu", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "contextmenu".to_string(),
+            handler,
+        });
+    }
+
     // ---- wheel（必须非被动）----
     {
         let evs = Rc::clone(&events);
@@ -780,7 +816,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             evs.borrow_mut().push_back(RawEvent::Wheel {
                 x: me.offset_x() as f32,
                 y: keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
-                delta: keys::wheel_delta_from_dom(we.delta_y()),
+                delta: keys::wheel_delta_from_dom(we.delta_y(), we.delta_mode(), canvas_h.get()),
                 mods,
             });
             // 阻止页面跟着滚（需配合下面的 passive: false）。

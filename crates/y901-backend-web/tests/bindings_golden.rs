@@ -82,6 +82,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "createElement",
     "createImageData",
     "ctrlKey",
+    "deltaMode",
     "deltaY",
     "getAttribute",
     "getContext",
@@ -153,7 +154,7 @@ fn binding_attribute_counts_are_stable() {
             .filter(|l| l.contains(pat))
             .count()
     }
-    assert_eq!(count("method, getter"), 32, "getter 数量变了");
+    assert_eq!(count("method, getter"), 33, "getter 数量变了");
     assert_eq!(count("method, setter"), 3, "setter 数量变了");
     assert_eq!(count("constructor"), 2, "constructor 数量变了");
     // 注意：`JsObject::set_prop` 与 `Uint8ClampedArray::set_index` 已删除，

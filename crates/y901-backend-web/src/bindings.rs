@@ -255,6 +255,12 @@ extern "C" {
     /// `WheelEvent.deltaY`（正 = 向下滚）。
     #[wasm_bindgen(method, getter, js_name = "deltaY")]
     pub fn delta_y(this: &WheelEvent) -> f64;
+    /// `WheelEvent.deltaMode`：0 = 像素、1 = 行、2 = 页。
+    ///
+    /// **必须有它**：Firefox 的滚轮默认是**行模式**（`deltaY = ±3`、`deltaMode = 1`），
+    /// 直接当像素用会让滚动慢约 40 倍（一格 3px，而 win32 一格是 120）。
+    #[wasm_bindgen(method, getter, js_name = "deltaMode")]
+    pub fn delta_mode(this: &WheelEvent) -> u32;
 }
 
 /// 事件监听。S2 接线用。
