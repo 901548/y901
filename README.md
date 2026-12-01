@@ -9,20 +9,24 @@ A pure-Rust cross-platform GUI framework with its own Win32/D3D11, X11 and Web (
 backends. Text uses a **monospace cell model** (`0.5em × 1em`), which makes it a good fit
 for terminal-style desktop tools, log viewers and file managers.
 
-> [中文说明](README.zh-CN.md) · [Roadmap](docs/ROADMAP.md) · [Platform support](docs/PLATFORMS.md) · [v0.7.0 notes (ready)](docs/RELEASE_NOTES_v0.7.0.md) · [v0.6.0 (released)](docs/RELEASE_NOTES_v0.6.0.md)
+> [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
+> [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
+> [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
+> [v0.7.1 notes (latest)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md) ·
+> [v0.7.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.0.md)
 
 ## Status
 
 **Experimental (0.x).** Windows/D3D11 is the reference platform (Tier 1). Linux/X11 is
 supported on a best-effort basis (Tier 2). The browser backend is a **demo/reach** tier
 (Tier 3), not production-ready. macOS and Wayland have no backend. See
-[docs/PLATFORMS.md](docs/PLATFORMS.md) for the exact support matrix and what is out of scope.
+[docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) for the exact support matrix and what is out of scope.
 
 ## Install
 
 ```toml
 [dependencies]
-y901 = "0.5.1"
+y901 = "0.7.1"
 ```
 
 `y901` is the **single entry point**: it re-exports the ten `y901-*` implementation crates.
@@ -41,7 +45,7 @@ fn main() -> Result<(), String> {
 ## Quick start
 
 The five-minute path (new project → running window) is in
-[docs/QUICKSTART.md](docs/QUICKSTART.md).
+[docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md).
 
 ```bash
 # Minimal facade example (depends on `y901` only)
@@ -124,14 +128,14 @@ y901-shell           app shell: create_runtime() + clipboard + secrets + screens
 
 ## Documentation
 
-- [docs/QUICKSTART.md](docs/QUICKSTART.md) — install, first window, next steps
-- [docs/PLATFORMS.md](docs/PLATFORMS.md) — support tiers and out-of-scope platforms
-- [docs/ROADMAP.md](docs/ROADMAP.md) — plan for shaping, accessibility, API stability, components
-- [docs/A11Y_ACCEPTANCE.md](docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)
-- [docs/STATUS.md](docs/STATUS.md) — current state, gates and evidence (Chinese)
-- [docs/FRAMEWORK.md](docs/FRAMEWORK.md) — architecture, component model, rendering contract (Chinese)
-- [docs/CRATES_IO.md](docs/CRATES_IO.md) — release process and pitfalls (Chinese)
-- [docs/WASM.md](docs/WASM.md) — browser backend design and gaps (Chinese)
+- [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) — install, first window, next steps
+- [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) — support tiers and out-of-scope platforms
+- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) — plan for shaping, accessibility, API stability, components
+- [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)
+- [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md) — current state, gates and evidence (Chinese)
+- [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md) — architecture, component model, rendering contract (Chinese)
+- [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md) — release process and pitfalls (Chinese)
+- [docs/WASM.md](https://github.com/901548/y901/blob/main/docs/WASM.md) — browser backend design and gaps (Chinese)
 
 Internal design documents are written in Chinese; public entry points (README, quick start,
 platform matrix) are in English.
@@ -144,18 +148,19 @@ This is a 0.x project with no support SLA, but reports are welcome and read:
   <https://github.com/901548/y901/issues>. Templates are provided; please include the
   `y901` version, OS/backend (Win32 / X11 / Web) and a minimal reproduction.
 - **Security issues** — do **not** open a public issue. Use the repository's
-  **Security → Report a vulnerability** tab (see [SECURITY.md](SECURITY.md)). If that tab
+  **Security → Report a vulnerability** tab (see [SECURITY.md](https://github.com/901548/y901/blob/main/SECURITY.md)). If that tab
   is not available to you, open an issue titled `[SECURITY]` with no details and you will
   be contacted privately.
 - **Usage questions** — same issue tracker, `question` label.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) (Chinese). CI enforces the full gate; PRs must also
+See [CONTRIBUTING.md](https://github.com/901548/y901/blob/main/CONTRIBUTING.md) (Chinese). CI enforces the full gate; PRs must also
 keep `cargo deny check` green. The repository favours pure-Rust implementations: the
 zero-C-dependency guard in `crates/y901-shell/tests/no_c_deps.rs` rejects `-sys` crates and
 C/C++ build scripts.
 
 ## License
 
-Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Dual-licensed under either [MIT](https://github.com/901548/y901/blob/main/LICENSE-MIT) or
+[Apache-2.0](https://github.com/901548/y901/blob/main/LICENSE-APACHE), at your option.

@@ -1,6 +1,6 @@
 # Y901（中文说明）
 
-[English README](README.md)
+[English README](https://github.com/901548/y901/blob/main/README.md)
 
 Rust 跨平台 GUI 框架，自带 Win32/D3D11、X11 与 Web（wasm）后端。文本模型是**等宽 cell**
 （`0.5em × 1em`），适合终端、日志、文件管理等桌面工具类应用。
@@ -9,7 +9,7 @@ Rust 跨平台 GUI 框架，自带 Win32/D3D11、X11 与 Web（wasm）后端。�
 
 ```toml
 [dependencies]
-y901 = "0.6.0"
+y901 = "0.7.1"
 ```
 
 `y901` 是**单一入口**，内部把下面 10 个子 crate 全部 re-export 好：
@@ -37,7 +37,7 @@ fn main() -> Result<(), String> {
 
 ## 状态与平台支持
 
-**实验性（experimental）**。平台分层见 [docs/PLATFORMS.md](docs/PLATFORMS.md)，简要版：
+**实验性（experimental）**。平台分层见 [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)，简要版：
 
 | Tier | 平台 | 承诺 |
 |---|---|---|
@@ -58,7 +58,7 @@ fn main() -> Result<(), String> {
 
 ## 快速开始
 
-5 分钟上手路径见 [docs/QUICKSTART.md](docs/QUICKSTART.md)（英文；公开入口统一英文）。
+5 分钟上手路径见 [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)（英文；公开入口统一英文）。
 
 ```bash
 # 只看单一入口怎么写（只依赖 y901 一个 crate）
@@ -130,13 +130,14 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 - **Bug / 功能请求** —— 在 <https://github.com/901548/y901/issues> 开 issue（有模板）；
   请附上 `y901` 版本、系统与后端（Win32 / X11 / Web）、最小复现。
 - **安全问题** —— **不要开公开 issue**。走仓库的 **Security → Report a vulnerability**
-  （见 [SECURITY.md](SECURITY.md)）；若你看不到该入口，请开一个标题为 `[SECURITY]`
+  （见 [SECURITY.md](https://github.com/901548/y901/blob/main/SECURITY.md)）；若你看不到该入口，请开一个标题为 `[SECURITY]`
   且不含细节的 issue，我会私下联系你。
 - **使用问题** —— 同上 issue 区，打 `question` 标签。
 
 ## 构建与测试
 
-数字与证据以 [`docs/STATUS.md`](docs/STATUS.md) 和 [`docs/evidence/`](docs/evidence/) 为准（由脚本生成，不手写）。
+数字与证据以 [`docs/STATUS.md`](https://github.com/901548/y901/blob/main/docs/STATUS.md) 和
+[`docs/evidence/`](https://github.com/901548/y901/tree/main/docs/evidence/) 为准（由脚本生成，不手写）。
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
@@ -150,17 +151,18 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 
 ## 文档
 
-- [docs/QUICKSTART.md](docs/QUICKSTART.md)：5 分钟上手（英文）
-- [docs/PLATFORMS.md](docs/PLATFORMS.md)：平台分层与出范围声明（英文）
-- [docs/ROADMAP.md](docs/ROADMAP.md)：复杂文本/无障碍/API/组件的整改路线图
-- [docs/RELEASE_NOTES_v0.5.0.md](docs/RELEASE_NOTES_v0.5.0.md)：0.5.0 发布说明（已准备好，待发布）
-- [docs/RELEASE_NOTES_v0.3.0.md](docs/RELEASE_NOTES_v0.3.0.md)：0.3.0 发布说明（已发布）
-- [docs/MIGRATION_0.3.md](docs/MIGRATION_0.3.md)：0.2.x → 0.3.0 迁移说明
-- [docs/CRATES_IO.md](docs/CRATES_IO.md)：发布流程与踩过的坑
-- [docs/FRAMEWORK.md](docs/FRAMEWORK.md)：架构、组件模型、坐标系与裁剪、已知限制
-- [docs/CROSS_PLATFORM_PLAN.md](docs/CROSS_PLATFORM_PLAN.md)：X11 / macOS 路线
-- [docs/evidence/hash-baseline.txt](docs/evidence/hash-baseline.txt)：像素门禁基线
+- [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
+- [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
+- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：复杂文本/无障碍/API/组件的整改路线图
+- [docs/RELEASE_NOTES_v0.7.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md)：0.7.1 发布说明（已发布）
+- [docs/RELEASE_NOTES_v0.7.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.0.md)：0.7.0 发布说明（已发布）
+- [docs/MIGRATION_0.3.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.3.md)：0.2.x → 0.3.0 迁移说明
+- [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md)：发布流程与踩过的坑
+- [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md)：架构、组件模型、坐标系与裁剪、已知限制
+- [docs/CROSS_PLATFORM_PLAN.md](https://github.com/901548/y901/blob/main/docs/CROSS_PLATFORM_PLAN.md)：X11 / macOS 路线
+- [docs/evidence/hash-baseline.txt](https://github.com/901548/y901/blob/main/docs/evidence/hash-baseline.txt)：像素门禁基线
 
 ## 许可
 
-双许可，任选其一：[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。
+双许可，任选其一：[MIT](https://github.com/901548/y901/blob/main/LICENSE-MIT) 或
+[Apache-2.0](https://github.com/901548/y901/blob/main/LICENSE-APACHE)。

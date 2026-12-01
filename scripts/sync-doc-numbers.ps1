@@ -187,6 +187,10 @@ foreach ($f in $docFiles) {
     $t = $orig
     # 只替换“数字 + 明确语义”的组合，不做全文数字替换
     if ($Check) {
+        # URL 里的仓库 id（901548）和版本号不是测试计数；计数扫描前先屏蔽 URL，
+        # 否则绝对 GitHub 链接会被通用兜底误报为 stale。
+        $checkText = [regex]::Replace($t, 'https?://[^\s)>\]]+', '<URL>')
+        $checkLines = $checkText -split "`n"
         # **按行语义**校验：每个数字只在它的语言环境里被比对。
         # 为何不能“整行所有数字”：一句话里可能同时有基线/默认/ignore 三个数，
         # 也可能有无关数字（如工具版本 13）。因此用**紧贴关键词的模式**。
@@ -220,7 +224,7 @@ foreach ($f in $docFiles) {
         # 语义规则也要遵守豁免：否则 "Linux 默认测试 881" 会被 `默认测试…passed` 规则
         # 当成 Windows 口径报 stale（而它本来就是另一台机器的数）。
         $ruleExempt = 'Linux|历史|旧口径|当轮|<!--\s*counts-exempt\s*-->'
-        foreach ($line in ($t -split "`n")) {
+        foreach ($line in $checkLines) {
             if ($line -match $ruleExempt) { continue }
             foreach ($rule in $rules) {
                 foreach ($m in [regex]::Matches($line, $rule.pattern)) {
@@ -243,7 +247,7 @@ foreach ($f in $docFiles) {
         # 与通用兜底同一套豁免：文档里**举例说明**旧 bug 时会写出 scar 形态本身，
         # 那种行必须显式标记（`<!-- counts-exempt -->` 或 历史/当轮），否则无法描述问题。
         $scarExempt = 'Linux|历史|旧口径|当轮|<!--\s*counts-exempt\s*-->'
-        foreach ($line in ($t -split "`n")) {
+        foreach ($line in $checkLines) {
             if ($line -match $scarExempt) { continue }
             foreach ($scar in $scarRules) {
                 foreach ($m in [regex]::Matches($line, $scar.pattern)) {
@@ -271,7 +275,7 @@ foreach ($f in $docFiles) {
         $linuxLineExempt = '历史|旧口径|当轮|<!--\s*counts-exempt\s*-->'
         $winAllowed = @($passed, $ignored, $baseline, $targets, $includePassed) | Where-Object { $_ -ge 0 }
         if ($linuxAllowed.Count -gt 0) {
-            foreach ($line in ($t -split "`n")) {
+            foreach ($line in $checkLines) {
                 if ($line -notmatch 'Linux') { continue }
                 if ($line -notmatch $countKeywords) { continue }
                 if ($line -match $linuxLineExempt) { continue }
@@ -322,7 +326,7 @@ foreach ($f in $docFiles) {
         # 豁免规则本身也要可审计，不能藏在脚本里。
         $exemptMarkers = 'Linux|历史|旧口径|当轮|<!--\s*counts-exempt\s*-->'
         $allowed = @($passed, $ignored, $baseline, $targets, $includePassed) | Where-Object { $_ -ge 0 }
-        foreach ($line in ($t -split "`n")) {
+        foreach ($line in $checkLines) {
             if ($line -notmatch $countKeywords) { continue }
             if ($line -match $exemptMarkers) { continue }
             foreach ($m in [regex]::Matches($line, '(?<![\w.])(\d{3,})(?![\w.])')) {

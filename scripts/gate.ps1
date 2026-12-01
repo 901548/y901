@@ -193,6 +193,29 @@ if ($mdBad.Count -gt 0) {
     Fail "$($mdBad.Count) markdown link(s) point at files that do not exist"
 }
 Write-Host "[gate] ok: markdown links resolve"
+
+# ---------------------------------------------------------------- 3c. crate README 外链
+# crates.io 会按 crate 包根目录重写 README 里的相对链接。本仓库 12 个 crate 共用根
+# README，但发布后 `README.zh-CN.md` 会变成
+# `github.com/901548/y901/blob/HEAD/crates/<crate>/README.zh-CN.md` —— 404。
+# 因此 crate README 中指向仓库文件的链接必须写绝对 GitHub URL。
+Step "crate README links are absolute (crates.io rebases relative links)"
+$readmeBad = @()
+foreach ($name in @('README.md', 'README.zh-CN.md')) {
+    $path = Join-Path $root $name
+    $txt = [System.IO.File]::ReadAllText($path)
+    foreach ($m in [regex]::Matches($txt, '\]\(([^)]+?)\)')) {
+        $link = $m.Groups[1].Value
+        if ($link -match '^(https?:|mailto:|#)') { continue }
+        $readmeBad += ("{0} -> {1}" -f $name, $link)
+    }
+}
+if ($readmeBad.Count -gt 0) {
+    ($readmeBad | Select-Object -First 15) | ForEach-Object { Write-Host "  relative: $_" }
+    Fail "crate README contains relative links; crates.io will rebase them under crates/<crate>/ and return 404"
+}
+Write-Host "[gate] ok: crate README links are absolute"
+
 Step "cargo clippy (exit code must be 0 AND warnings must be 0)"
 $clippyArgs = @('clippy', '--workspace', '--all-targets', '--message-format=json') + $cargoOffline
 $clippyJson = & cargo @clippyArgs 2>&1 | Out-String
