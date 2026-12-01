@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-01（Asia/Shanghai）** · `v0.7.0`（**已发布**）
+> 最后更新：**2026-12-01（Asia/Shanghai）** · `v0.7.1`（**已发布**）
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的四条命令，你就掌握了全部当前情况。
 
@@ -10,7 +10,7 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | `0.7.0`（12 个 crate 已发布且未 yank；tag `v0.7.0`） | crates.io API、`docs/evidence/numbers.txt` |
+| 版本 | `0.7.1`（12 个 crate 已发布且未 yank；tag `v0.7.1`） | crates.io API、`docs/evidence/numbers.txt` |
 | Windows 测试 | **1548 passed / 0 failed / 71 ignored / 225 targets** | `pwsh -File scripts/test-count.ps1` |
 | `--include-ignored` 全量 | **1619 passed / 0 failed** | `numbers.txt` 的 `include_ignored=` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **23+2 ignored** / AT-SPI **59+1 doctest**；全量 **1507 passed / 35 ignored / 225 targets**） | `docs/evidence/cross-platform/linux-verify-2026-12-01.log` |
@@ -18,7 +18,7 @@
 | wasm release 体积 | **498,774 B**（预算 1,048,576 B；基线 489,759 B） | gate 的 wasm 步骤 |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
 | 发布就绪检查 | crates.io 凭据 / tag / 上传均为 **PASS**；人耳主观听感仍为 SKIP | `pwsh -File scripts/check-release-readiness.ps1` |
-| 工作区 / 远端 | **工作区干净**；发布提交 `89f2729` 已推送；tag `v0.7.0` 指向该提交 | `git status`、GitHub API |
+| 工作区 / 远端 | **工作区干净**；发布提交 `1da66ac` 已推送；tag `v0.7.1` 指向该提交 | `git status`、GitHub API |
 
 **一句话结论**：Web 现在已有真实鼠标点击、可打印字符、Backspace、焦点隔离、CDP
 单/双指触摸指针、真实 Ctrl+C/V 双向剪贴板回环、IME 组字/提交、
@@ -423,27 +423,29 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 1. `git status` + `git log --oneline -8`：确认工作树状态、看清最近 8 个提交。
 2. `powershell -File scripts/gate.ps1`：确认你拿到的基线是绿的（~8 分钟，先跑起来）。
-3. 读 `docs/STATUS.md` 最新四节（续六十八~七十一）+ 本文档 §3 能力表。
+3. 读 `docs/STATUS.md` 最新四节（续六十九~七十二）+ 本文档 §3 能力表。
 4. `powershell -File scripts/wsl-linux-verify.ps1`：确认 Linux 侧也能跑（默认 11 步）。
-5. 挑 §5 里一项开工；`0.7.0` 已发布，下一轮修复按新版本号推进。
+5. 挑 §5 里一项开工；`0.7.1` 已发布，下一轮修复按新版本号推进。
 
 ---
 
-## 9. 发布状态（`0.7.0`）
+## 9. 发布状态（`0.7.1`）
 
-`0.7.0` 已于 **2026-12-01** 发布；发布提交 `89f2729` 已推送，GitHub CI run
-`46645268940` 全部成功。12 个 crate 均未 yank，tag `v0.7.0` 已推送，
-GitHub Release 已创建，`check-consumer.ps1 -Version 0.7.0` 从 registry 拉包编译通过。
+`0.7.1` 已于 **2026-12-01** 发布；这是修复 crates.io README 相对链接 404 的
+文档补丁版，无 Rust API 变更。发布提交 `1da66ac` 已推送，GitHub CI run
+`46656271236` 全部成功。12 个 crate 均未 yank，tag `v0.7.1` 已推送，
+GitHub Release 已创建，`check-consumer.ps1 -Version 0.7.1` 从 registry 拉包编译通过。
 `人耳主观听感` 仍明确记为 SKIP，不冒充 PASS：
 
 | 项 | 状态 | 需要什么 / 证据 |
 |---|---|---|
 | crates.io 凭据 | **PASS** | `cargo login` 已保存 |
-| tag `v0.7.0` | **PASS** | annotated tag 已推送，指向 `89f2729` |
-| crates.io 上的 `0.7.0` | **PASS** | 12 个 crate 均返回 `0.7.0` 且 `yanked=false` |
-| 下游 consumer | **PASS** | `check-consumer.ps1 -Version 0.7.0` 编译通过 |
+| tag `v0.7.1` | **PASS** | annotated tag 已推送，指向 `1da66ac` |
+| crates.io 上的 `0.7.1` | **PASS** | 12 个 crate 均返回 `0.7.1` 且 `yanked=false` |
+| 下游 consumer | **PASS** | `check-consumer.ps1 -Version 0.7.1` 编译通过 |
+| crates.io README 链接 | **PASS** | 中文说明指向 `blob/main/README.zh-CN.md`，不再落到 `crates/` 下 |
 | 实机 NVDA 播报 | **PASS** | 真实进程 + 默认扬声器回环 + ASR，见 `a11y-nvda-audio-windows-2026-12-01.log` |
 | 人耳主观听感 | **SKIP** | ASR 不能替代人耳对重音、停顿、自然度的判断 |
 
-发布记录见 `docs/CRATES_IO.md`；`0.7.0` 的破坏性变更说明见 `docs/RELEASE_NOTES_v0.7.0.md`；
-GitHub Release：<https://github.com/901548/y901/releases/tag/v0.7.0>。
+发布记录见 `docs/CRATES_IO.md`；`0.7.1` 修复说明见 `docs/RELEASE_NOTES_v0.7.1.md`；
+GitHub Release：<https://github.com/901548/y901/releases/tag/v0.7.1>。

@@ -2,13 +2,30 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-01）**: `0.7.0` 已发布（12 个 crate 均未 yank，tag `v0.7.0` 已推送，GitHub Release 已创建，`check-consumer.ps1 -Version 0.7.0` 从 registry 拉包编译通过）。0.7.0 是**第二个破坏窗口**：`Options` / `FontConfig` 字段私有化 + 构建器，见 [RELEASE_NOTES_v0.7.0.md](RELEASE_NOTES_v0.7.0.md)。`0.6.0` 已发布（12 个 crate 均未 yank，tag `v0.6.0` 已推送）。
-- **tags**: v0.1.0 ~ **v0.7.0**（0.7.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.6.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
+- **状态（2026-12-01）**: `0.7.1` 已发布（12 个 crate 均未 yank，tag `v0.7.1` 已推送，GitHub Release 已创建，`check-consumer.ps1 -Version 0.7.1` 从 registry 拉包编译通过）。0.7.1 是修复 crates.io README 相对链接 404 的文档补丁版，无 Rust API 变更，见 [RELEASE_NOTES_v0.7.1.md](RELEASE_NOTES_v0.7.1.md)。`0.7.0` 仍可安装（12 个 crate 均未 yank，tag `v0.7.0` 已推送）。
+- **tags**: v0.1.0 ~ **v0.7.1**（0.7.1 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.7.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录**: Windows **2026-12-01** 复测 `passed=1548` / `ignored=71` / `targets=225`；`--include-ignored` 全量 `include_ignored=1619` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-01** 全量复测 `passed=1507` / `ignored=35` / `targets=225`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-01.log](evidence/cross-platform/linux-verify-2026-12-01.log)）；同一轮 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-12-01（续七十二）：0.7.1 修复 crates.io README 链接 404
+
+crates.io 会按 crate 包根目录重写 README 中的相对链接。12 个 crate 共用根
+`README.md`，因此发布后 `README.zh-CN.md` 被解析成
+`github.com/901548/y901/blob/HEAD/crates/<crate>/README.zh-CN.md`，从 crates.io
+跳转中文说明与文档入口时返回 404。
+
+0.7.0 的 README 已发布，无法原地修改，因此发布文档补丁版 `0.7.1`：
+
+- README 中所有仓库内链接改为明确的 GitHub `blob/main/...` 绝对地址；
+- 安装版本更新为 `0.7.1`，并补齐最新发布说明入口；
+- `scripts/gate.ps1` 新增 crate README 绝对链接门禁，防止 crates.io 路径重写回归；
+- `scripts/sync-doc-numbers.ps1` 在计数扫描前屏蔽 URL，避免仓库 id `901548` 被误报；
+- 12 个 crate 已上传且未 yank，tag `v0.7.1` 与 GitHub Release 已创建；
+- crates.io README API 已确认中文说明链接指向 `blob/main/README.zh-CN.md`；
+- `check-consumer.ps1 -Version 0.7.1` 从 registry 拉包编译通过。
 
 ## 2026-12-01（续七十一）：0.7.0 发布
 
