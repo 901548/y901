@@ -63,8 +63,8 @@
   拒绝通道。Firefox、权限策略拒绝、非安全上下文仍未手验。
 - 真人 Windows 读屏器是否主动播报 FullDescription 变化仍需人耳确认；
   本轮只证明 UIA 属性存在且会随活动格更新。
-- 修复已提交并推送到 `origin/main`（`07d96bf`），GitHub CI run `46642842218`
-  全部成功；发布仍缺 crates.io 凭据、tag 与上传授权。
+- 修复已提交并推送到 `origin/main`；发布准备提交 `07d96bf` 的 GitHub CI
+  run `46642842218` 全部成功。发布仍缺 crates.io 凭据、tag 与上传授权。
   不能把本轮验收写成“已发布”。
 
 ## 2026-12-01（续六十九）：真实 NVDA 音频回环验收
