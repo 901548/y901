@@ -18,7 +18,7 @@
 | wasm release 体积 | **498,774 B**（预算 1,048,576 B；基线 489,759 B） | gate 的 wasm 步骤 |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
 | 发布就绪检查 | **11 PASS / 0 可机器判定项失败**；剩 3 项 BLOCKED（crates.io 凭据 / tag / 尚未上传）；人耳主观听感为 SKIP | `pwsh -File scripts/check-release-readiness.ps1` |
-| 工作区 / 远端 | **工作区干净**；`main` 比 `origin/main` 多 1 个发布准备提交（尚未 push） | `git status`、`git rev-list` |
+| 工作区 / 远端 | **工作区干净**；`main` = `origin/main` = `07d96bf`；GitHub CI run `46642842218` 全部成功 | `git status`、`gh run view` |
 
 **一句话结论**：Web 现在已有真实鼠标点击、可打印字符、Backspace、焦点隔离、CDP
 单/双指触摸指针、真实 Ctrl+C/V 双向剪贴板回环、IME 组字/提交、
@@ -30,7 +30,7 @@
 方向键 / Enter / Esc 路径也已验证活动项、焦点代理、状态行与 AX 关系同步。
 完整 workspace 与全量真实 Chrome smoke 均绿（含 Fullscreen API、可选 WebGL2 与
 2D 逐像素对拍），
-本轮修复**已提交，尚未推送或发布**。
+本轮修复**已提交并推送到 `origin/main`，GitHub CI 已通过，尚未发布**。
 实机 NVDA 播报已从 `speech.speak` 日志推进到“默认扬声器回环 + ASR”；
 发布还差 crates.io 凭据、tag 与上传授权。人耳主观听感（重音/停顿/自然度）
 不在本轮机器证据范围内，也没有被冒充为 PASS。
@@ -430,7 +430,8 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 ## 9. 发布状态（`0.7.0`）
 
-**自动项 11 PASS / 0 FAIL**；发布准备提交已落在本地 `main`，工作区干净、尚未 push。
+**自动项 11 PASS / 0 FAIL**；发布准备提交已推送到 `origin/main`（`07d96bf`），
+工作区干净，GitHub CI run `46642842218` 全部成功。
 剩余 3 个 BLOCKED 都需要凭据或显式授权；`人耳主观听感` 明确记为 SKIP，不冒充 PASS：
 
 | 项 | 状态 | 需要什么 / 证据 |
