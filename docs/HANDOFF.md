@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-01（Asia/Shanghai）** · 工作区 `v0.7.0`（**修复与验收已完成，尚未发布**）
+> 最后更新：**2026-12-01（Asia/Shanghai）** · `v0.7.0`（**已发布**）
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的四条命令，你就掌握了全部当前情况。
 
@@ -10,15 +10,15 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | `0.7.0`（12 个 crate 同步；已发布的最新是 `0.6.0`） | `Cargo.toml`、`docs/evidence/numbers.txt` |
+| 版本 | `0.7.0`（12 个 crate 已发布且未 yank；tag `v0.7.0`） | crates.io API、`docs/evidence/numbers.txt` |
 | Windows 测试 | **1548 passed / 0 failed / 71 ignored / 225 targets** | `pwsh -File scripts/test-count.ps1` |
 | `--include-ignored` 全量 | **1619 passed / 0 failed** | `numbers.txt` 的 `include_ignored=` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **23+2 ignored** / AT-SPI **59+1 doctest**；全量 **1507 passed / 35 ignored / 225 targets**） | `docs/evidence/cross-platform/linux-verify-2026-12-01.log` |
 | 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / doc 数字 / audit；0 漏洞） | 2026-12-01 最终实跑 |
 | wasm release 体积 | **498,774 B**（预算 1,048,576 B；基线 489,759 B） | gate 的 wasm 步骤 |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
-| 发布就绪检查 | **11 PASS / 0 可机器判定项失败**；剩 3 项 BLOCKED（crates.io 凭据 / tag / 尚未上传）；人耳主观听感为 SKIP | `pwsh -File scripts/check-release-readiness.ps1` |
-| 工作区 / 远端 | **工作区干净**；`main` = `origin/main`；发布准备提交 `07d96bf` 已推送，GitHub CI run `46642842218` 成功 | `git status`、`gh run view` |
+| 发布就绪检查 | crates.io 凭据 / tag / 上传均为 **PASS**；人耳主观听感仍为 SKIP | `pwsh -File scripts/check-release-readiness.ps1` |
+| 工作区 / 远端 | **工作区干净**；发布提交 `89f2729` 已推送；tag `v0.7.0` 指向该提交 | `git status`、GitHub API |
 
 **一句话结论**：Web 现在已有真实鼠标点击、可打印字符、Backspace、焦点隔离、CDP
 单/双指触摸指针、真实 Ctrl+C/V 双向剪贴板回环、IME 组字/提交、
@@ -30,9 +30,10 @@
 方向键 / Enter / Esc 路径也已验证活动项、焦点代理、状态行与 AX 关系同步。
 完整 workspace 与全量真实 Chrome smoke 均绿（含 Fullscreen API、可选 WebGL2 与
 2D 逐像素对拍），
-本轮修复**已提交并推送到 `origin/main`，发布准备提交的 GitHub CI 已通过，尚未发布**。
+本轮修复**已提交并推送到 `origin/main`；`0.7.0` 的 12 个 crate 已上传，tag `v0.7.0`
+与 GitHub Release 已创建，下游从 crates.io 拉包编译通过**。
 实机 NVDA 播报已从 `speech.speak` 日志推进到“默认扬声器回环 + ASR”；
-发布还差 crates.io 凭据、tag 与上传授权。人耳主观听感（重音/停顿/自然度）
+人耳主观听感（重音/停顿/自然度）
 不在本轮机器证据范围内，也没有被冒充为 PASS。
 
 ### 交接重点：本轮发布准备提交包含的改动
@@ -422,24 +423,27 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 1. `git status` + `git log --oneline -8`：确认工作树状态、看清最近 8 个提交。
 2. `powershell -File scripts/gate.ps1`：确认你拿到的基线是绿的（~8 分钟，先跑起来）。
-3. 读 `docs/STATUS.md` 最新四节（续六十七~七十）+ 本文档 §3 能力表。
+3. 读 `docs/STATUS.md` 最新四节（续六十八~七十一）+ 本文档 §3 能力表。
 4. `powershell -File scripts/wsl-linux-verify.ps1`：确认 Linux 侧也能跑（默认 11 步）。
-5. 挑 §5 里一项开工；`0.7.0` 发布**必须**等用户给 crates.io token 与打 tag 的授权。
+5. 挑 §5 里一项开工；`0.7.0` 已发布，下一轮修复按新版本号推进。
 
 ---
 
 ## 9. 发布状态（`0.7.0`）
 
-**自动项 11 PASS / 0 FAIL**；发布准备提交 `07d96bf` 已推送到 `origin/main`，
-工作区干净，GitHub CI run `46642842218` 全部成功。
-剩余 3 个 BLOCKED 都需要凭据或显式授权；`人耳主观听感` 明确记为 SKIP，不冒充 PASS：
+`0.7.0` 已于 **2026-12-01** 发布；发布提交 `89f2729` 已推送，GitHub CI run
+`46645268940` 全部成功。12 个 crate 均未 yank，tag `v0.7.0` 已推送，
+GitHub Release 已创建，`check-consumer.ps1 -Version 0.7.0` 从 registry 拉包编译通过。
+`人耳主观听感` 仍明确记为 SKIP，不冒充 PASS：
 
 | 项 | 状态 | 需要什么 / 证据 |
 |---|---|---|
-| crates.io 凭据 | **BLOCKED** | `cargo login` 或 `CARGO_REGISTRY_TOKEN` |
-| tag `v0.7.0` | **BLOCKED** | 上传成功后创建并推送（当前最新 tag 仍为 `v0.6.0`） |
-| crates.io 上的 `0.7.0` | **BLOCKED** | 当前 registry 最新为 `0.6.0`；确认后运行 `scripts/publish-crates.ps1` |
+| crates.io 凭据 | **PASS** | `cargo login` 已保存 |
+| tag `v0.7.0` | **PASS** | annotated tag 已推送，指向 `89f2729` |
+| crates.io 上的 `0.7.0` | **PASS** | 12 个 crate 均返回 `0.7.0` 且 `yanked=false` |
+| 下游 consumer | **PASS** | `check-consumer.ps1 -Version 0.7.0` 编译通过 |
 | 实机 NVDA 播报 | **PASS** | 真实进程 + 默认扬声器回环 + ASR，见 `a11y-nvda-audio-windows-2026-12-01.log` |
 | 人耳主观听感 | **SKIP** | ASR 不能替代人耳对重音、停顿、自然度的判断 |
 
-发布顺序与回滚约定见 `docs/CRATES_IO.md`；`0.7.0` 的破坏性变更说明见 `docs/RELEASE_NOTES_v0.7.0.md`。
+发布记录见 `docs/CRATES_IO.md`；`0.7.0` 的破坏性变更说明见 `docs/RELEASE_NOTES_v0.7.0.md`；
+GitHub Release：<https://github.com/901548/y901/releases/tag/v0.7.0>。

@@ -2,7 +2,8 @@
 
 > 版本：`0.7.0` · 上一版：[`RELEASE_NOTES_v0.6.0.md`](RELEASE_NOTES_v0.6.0.md)（2026-11-29 已发布）
 >
-> **状态：已准备好，尚未发布。** 破坏窗口见 [`PLAN_0.7.0.md`](PLAN_0.7.0.md)。
+> **状态：已于 2026-12-01 发布。** crates.io 上 12 个 crate 均为 `0.7.0`；
+> 破坏窗口见 [`PLAN_0.7.0.md`](PLAN_0.7.0.md)。
 
 ## 为什么是 0.7.0
 
@@ -162,9 +163,9 @@ let options = y901_runtime::Options::new("窗口", 800, 600)
 
 ## 兼容性检查
 
-- `cargo semver-checks`（对 `v0.6.0`，在追加事件 API / `AriaNode.text` 之前跑过）：
-  仅上述字段私有化两条；**发布前必须重跑**，覆盖 `KeyDown.repeat` / `KeyUp` /
-  `FileDrop.files` / `UiEvent` 新变体 / `AriaNode.text` / `dom_id`；
+- `cargo semver-checks`（对 `v0.6.0`）：仅上述字段私有化两条；发布前已在包含
+  `KeyDown.repeat` / `KeyUp` / `FileDrop.files` / `UiEvent` 新变体 /
+  `AriaNode.text` / `dom_id` 的提交上重跑并通过；
 - 像素哈希不变：本次没有任何绘制改动；
 - Linux Xvfb 验收 11 步全过（golden 37、real_window 23+2 ignored、AT-SPI 59+1
   doctest、全量 workspace 1507 passed / 35 ignored / 225 targets）。

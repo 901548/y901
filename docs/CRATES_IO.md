@@ -159,6 +159,7 @@ foreach ($c in $order) {
 
 | 版本 | 日期 | 结果 | 证据 |
 |---|---|---|---|
+| `0.7.0` | 2026-12-01 | 12 个 crate 全部上传，均未 yank，tag `v0.7.0` 已推送，GitHub Release 已创建 | registry API 均返回 `0.7.0`；`check-consumer.ps1 -Version 0.7.0` 通过 |
 | `0.6.0` | 2026-11-29 | 12 个 crate 全部上传，均未 yank，tag `v0.6.0` 已推送 | registry API 返回 `0.6.0`；`check-consumer.ps1 -Version 0.6.0` 通过 |
 | `0.5.1` | 2026-11-29 | 12 个 crate 全部上传，均未 yank，tag `v0.5.1` 已推送 | `crates.io/api/v1/crates/<name>` 返回 `0.5.1`；`scripts/check-consumer.ps1 -Version 0.5.1` 通过 |
 | `0.5.0` | 2026-11-28 | 12 个 crate 全部上传，均未 yank，tag `v0.5.0` 已推送 | `crates.io/api/v1/crates/<name>` 返回 `0.5.0`；`scripts/check-consumer.ps1 -Version 0.5.0` 通过（下游从 registry 拉包编译成功） |
