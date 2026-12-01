@@ -13,10 +13,23 @@
 //!
 //! - 只输出**静态**属性，不处理焦点移动、事件转发、live region 的播报调度（DOM 属性
 //!   `aria-live` 交给浏览器）；
-//! - canvas 缺少"文本光标位置"的语义，输入框只能暴露 `aria-valuetext` 而不是真实光标；
-//! - 不做 `aria-owns` 等跨树引用（我们的语义树本身就是一棵树）。
+//! - canvas 缺少"文本光标位置"的语义，输入框只能暴露当前值而不是真实光标；
+//! - `textbox` 的当前值走**文本内容**（WAI-ARIA / Core-AAM 的可编辑文本约定），
+//!   `aria-valuetext` 只用于 slider / progressbar 等范围型角色；
+//! - 节点 id 会编码成 HTML 安全、稳定的 `id`，供 `aria-activedescendant` /
+//!   `aria-labelledby` / `aria-describedby` 引用；不做 `aria-owns`
+//!   （我们的语义树本身就是一棵树）。
+
+use std::collections::HashSet;
 
 use y901_ui::{LiveRegion, NodeInfo, Semantics};
+
+/// 敏感值的固定占位文本。
+///
+/// **一次都不能把原文写进 DOM**：即使控件自己的 `Semantics` 已经打码，
+/// 通用语义层仍可能被别的控件/宿主填入明文。ARIA 映射是最后一道出口，
+/// 对 `sensitive` 节点只输出固定占位，不转发 `Semantics::value`。
+pub const SENSITIVE_VALUE_PLACEHOLDER: &str = "敏感内容已隐藏";
 
 /// 一个镜像到 DOM 的节点。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +40,12 @@ pub struct AriaNode {
     pub role: &'static str,
     /// 要写到该元素上的属性（名, 值）。已按固定顺序排列，便于快照比对。
     pub attrs: Vec<(String, String)>,
+    /// 元素的**文本内容**。
+    ///
+    /// 目前只有 `textbox` 使用：ARIA 没有给普通 textbox 提供 `aria-valuetext`，
+    /// Chrome / Core-AAM 从元素的文本子树计算可访问值。范围型角色仍通过
+    /// `aria-valuetext` / `aria-valuenow` 表达，不写文本内容。
+    pub text: String,
     /// 子节点（顺序即 DOM 顺序）。
     pub children: Vec<AriaNode>,
 }
@@ -39,6 +58,31 @@ impl AriaNode {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
+}
+
+/// 把 Y901 节点 id 编码成稳定、HTML 安全的 `id`。
+///
+/// HTML 的 `id` 不能含空白，ARIA 的引用属性又要求目标是一个**无歧义的 id token**。
+/// Y901 的 id 可以包含 `#`、空格或中文（例如表格单元格 `tbl#r0c0`），因此不能直接
+/// 写进 DOM。这里只保留 ASCII 字母数字与 `-`，其余字符（包括 `_`）一律编码为
+/// `_u<十六进制码点>_`，保证映射是单射。
+pub fn dom_id(id: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from("y901-a11y-");
+    if id.is_empty() {
+        out.push_str("_none_");
+        return out;
+    }
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch);
+        } else {
+            // `write!` 到 String 不会失败；忽略返回值即可，避免为一个不可能的分支引入 unwrap。
+            let _ = write!(out, "_u{:x}_", ch as u32);
+        }
+    }
+    out
 }
 
 /// Y901 角色 → WAI-ARIA 角色。
@@ -57,6 +101,8 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "text_input" => "textbox",
         "list" => "list",
         "list_item" => "listitem",
+        "listbox" => "listbox",
+        "option" => "option",
         "scrollbar" => "scrollbar",
         "menu" => "menu",
         "menu_bar" => "menubar",
@@ -66,6 +112,7 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "cell" => "cell",
         "tree" => "tree",
         "tree_item" => "treeitem",
+        "tab_list" => "tablist",
         "tab" => "tab",
         "tab_panel" => "tabpanel",
         "checkbox" => "checkbox",
@@ -82,7 +129,7 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
 }
 
 /// 把语义状态翻译成 `aria-*` 属性。
-fn aria_attrs(sem: &Semantics) -> Vec<(String, String)> {
+fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     if !sem.label.is_empty() {
         out.push(("aria-label".into(), sem.label.clone()));
@@ -90,8 +137,34 @@ fn aria_attrs(sem: &Semantics) -> Vec<(String, String)> {
     if !sem.description.is_empty() {
         out.push(("aria-description".into(), sem.description.clone()));
     }
-    if !sem.value.is_empty() {
-        out.push(("aria-valuetext".into(), sem.value.clone()));
+    // `aria-valuetext` 只允许用在范围型角色上。普通 textbox 的值来自文本内容；
+    // 其它角色（button / tabpanel …）的 value 不是 ARIA 值，硬塞会被浏览器忽略。
+    if matches!(role, "slider" | "spinbutton" | "progressbar" | "scrollbar")
+        && !sem.value.is_empty()
+    {
+        if sem.sensitive {
+            // `aria-valuenow` 会暴露原数值；敏感节点只留一个可理解的占位。
+            out.push(("aria-valuetext".into(), SENSITIVE_VALUE_PLACEHOLDER.into()));
+        } else {
+            if let Ok(now) = sem.value.parse::<f64>() {
+                if now.is_finite() {
+                    out.push(("aria-valuenow".into(), sem.value.clone()));
+                }
+            }
+            out.push(("aria-valuetext".into(), sem.value.clone()));
+        }
+    }
+    // combobox 的值不是范围值，不能塞 `aria-valuetext`；但读屏仍需拿到
+    // 当前选中文本。用私有 data 属性承载，Web 焦点代理据此播报。
+    if role == "combobox" && !sem.value.is_empty() {
+        out.push((
+            "data-y901-value".into(),
+            if sem.sensitive {
+                SENSITIVE_VALUE_PLACEHOLDER.into()
+            } else {
+                sem.value.clone()
+            },
+        ));
     }
     if sem.disabled {
         out.push(("aria-disabled".into(), "true".into()));
@@ -107,6 +180,11 @@ fn aria_attrs(sem: &Semantics) -> Vec<(String, String)> {
     }
     if let Some(level) = sem.level {
         out.push(("aria-level".into(), level.to_string()));
+    }
+    if role == "dialog" {
+        if let Some(modal) = sem.modal {
+            out.push(("aria-modal".into(), modal.to_string()));
+        }
     }
     if let Some((min, max)) = sem.value_range {
         out.push(("aria-valuemin".into(), min.to_string()));
@@ -131,16 +209,78 @@ pub fn to_aria_tree(root: &NodeInfo) -> Option<AriaNode> {
     if !root.semantics.exposed_to_ai {
         return None;
     }
-    let mut attrs = aria_attrs(&root.semantics);
+    let mut ids = HashSet::new();
+    collect_ids(root, &mut ids);
+    to_aria_tree_with_ids(root, &ids)
+}
+
+fn collect_ids(node: &NodeInfo, ids: &mut HashSet<String>) {
+    if !node.semantics.exposed_to_ai {
+        return;
+    }
+    ids.insert(node.id.clone());
+    for child in &node.children {
+        collect_ids(child, ids);
+    }
+}
+
+fn resolve_refs(raw_ids: &[String], ids: &HashSet<String>) -> Option<String> {
+    let out = raw_ids
+        .iter()
+        .filter(|id| ids.contains(*id))
+        .map(|id| dom_id(id))
+        .collect::<Vec<_>>();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(" "))
+    }
+}
+
+fn to_aria_tree_with_ids(root: &NodeInfo, ids: &HashSet<String>) -> Option<AriaNode> {
+    if !root.semantics.exposed_to_ai {
+        return None;
+    }
+    let role = aria_role(root.role);
+    let mut attrs = aria_attrs(&root.semantics, role);
+    let active_descendant = root
+        .active_descendant
+        .as_ref()
+        .or(root.semantics.active_descendant.as_ref());
+    if let Some(target) = active_descendant {
+        if ids.contains(target) {
+            attrs.push(("aria-activedescendant".into(), dom_id(target)));
+        }
+    }
+    if let Some(value) = resolve_refs(&root.semantics.labelled_by, ids) {
+        attrs.push(("aria-labelledby".into(), value));
+    }
+    if let Some(value) = resolve_refs(&root.semantics.described_by, ids) {
+        attrs.push(("aria-describedby".into(), value));
+    }
     if root.focused {
         // DOM 的焦点用属性标记；真正的 element.focus() 由后端决定（见平台说明）。
         attrs.push(("data-y901-focused".into(), "true".into()));
     }
+    let text = if role == "textbox" && !root.semantics.value.is_empty() {
+        if root.semantics.sensitive {
+            SENSITIVE_VALUE_PLACEHOLDER.to_string()
+        } else {
+            root.semantics.value.clone()
+        }
+    } else {
+        String::new()
+    };
     Some(AriaNode {
         id: root.id.clone(),
-        role: aria_role(root.role),
+        role,
         attrs,
-        children: root.children.iter().filter_map(to_aria_tree).collect(),
+        text,
+        children: root
+            .children
+            .iter()
+            .filter_map(|child| to_aria_tree_with_ids(child, ids))
+            .collect(),
     })
 }
 
@@ -176,6 +316,7 @@ pub fn tree_fingerprint(node: &AriaNode) -> u64 {
     fn walk(node: &AriaNode, h: &mut u64) {
         feed(h, node.role.as_bytes());
         feed(h, node.id.as_bytes());
+        feed(h, node.text.as_bytes());
         for (name, value) in &node.attrs {
             feed(h, name.as_bytes());
             feed(h, value.as_bytes());
@@ -194,7 +335,7 @@ pub fn tree_fingerprint(node: &AriaNode) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_ui::{Pos, Rect, Role, Semantics};
+    use y901_ui::{Rect, Role, Semantics};
 
     fn node(id: &str, role: &'static str) -> NodeInfo {
         NodeInfo {
@@ -215,6 +356,22 @@ mod tests {
         assert_eq!(aria_role(Role("window")), "application");
         assert_eq!(aria_role(Role("dialog")), "dialog");
         assert_eq!(aria_role(Role("alert")), "alert");
+        assert_eq!(aria_role(Role("tab_list")), "tablist");
+        assert_eq!(aria_role(Role("tab")), "tab");
+        assert_eq!(aria_role(Role("listbox")), "listbox");
+        assert_eq!(aria_role(Role("option")), "option");
+    }
+
+    #[test]
+    fn dom_ids_are_stable_and_html_safe() {
+        assert_eq!(dom_id("user-in"), "y901-a11y-user-in");
+        assert_eq!(dom_id("tbl#r0c0"), "y901-a11y-tbl_u23_r0c0");
+        assert_eq!(dom_id("a b"), "y901-a11y-a_u20_b");
+        assert_eq!(dom_id("名称"), "y901-a11y-_u540d__u79f0_");
+        assert_eq!(dom_id(""), "y901-a11y-_none_");
+        assert_ne!(dom_id("_u20_"), dom_id(" "), "编码必须是单射");
+        let encoded = dom_id("a b#c");
+        assert!(!encoded.contains(' ') && !encoded.contains('#'));
     }
 
     #[test]
@@ -262,6 +419,24 @@ mod tests {
         assert_eq!(a.attr("aria-checked"), None);
         assert_eq!(a.attr("aria-expanded"), None);
         assert_eq!(a.attr("aria-live"), None);
+        assert_eq!(a.attr("aria-modal"), None);
+    }
+
+    #[test]
+    fn modal_dialog_exports_aria_modal() {
+        let mut dialog = node("dlg", "dialog");
+        dialog.semantics = dialog.semantics.modal(true);
+        let a = to_aria_tree(&dialog).expect("tree");
+        assert_eq!(a.attr("aria-modal"), Some("true"));
+
+        let mut button = node("btn", "button");
+        button.semantics = button.semantics.modal(true);
+        let a = to_aria_tree(&button).expect("tree");
+        assert_eq!(
+            a.attr("aria-modal"),
+            None,
+            "aria-modal 只对 dialog 角色输出"
+        );
     }
 
     #[test]
@@ -271,7 +446,30 @@ mod tests {
         let a = to_aria_tree(&n).expect("tree");
         assert_eq!(a.attr("aria-valuemin"), Some("0"));
         assert_eq!(a.attr("aria-valuemax"), Some("1"));
+        assert_eq!(a.attr("aria-valuenow"), Some("0.5"));
         assert_eq!(a.attr("aria-valuetext"), Some("0.5"));
+        assert_eq!(a.text, "");
+    }
+
+    #[test]
+    fn textbox_value_is_text_content_not_aria_valuetext() {
+        let mut n = node("name", "text_input");
+        n.semantics = n.semantics.label("用户名").value("admin");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.role, "textbox");
+        assert_eq!(a.attr("aria-label"), Some("用户名"));
+        assert_eq!(a.attr("aria-valuetext"), None);
+        assert_eq!(a.text, "admin");
+    }
+
+    #[test]
+    fn non_range_value_does_not_emit_invalid_aria_valuetext() {
+        let mut n = node("tabpanel", "tab_panel");
+        n.semantics = n.semantics.value("2");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-valuetext"), None);
+        assert_eq!(a.attr("aria-valuenow"), None);
+        assert_eq!(a.text, "");
     }
 
     #[test]
@@ -282,6 +480,48 @@ mod tests {
         let a = to_aria_tree(&n).expect("tree");
         assert_eq!(a.attr("aria-disabled"), Some("true"));
         assert_eq!(a.attr("data-y901-focused"), Some("true"));
+    }
+
+    #[test]
+    fn active_descendant_is_mapped_to_an_existing_dom_id() {
+        let mut root = node("table", "table");
+        root.active_descendant = Some("cell 0".into());
+        root.children.push(node("cell 0", "cell"));
+        let a = to_aria_tree(&root).expect("tree");
+        assert_eq!(
+            a.attr("aria-activedescendant"),
+            Some("y901-a11y-cell_u20_0")
+        );
+        assert_eq!(a.children[0].id, "cell 0");
+    }
+
+    #[test]
+    fn dangling_references_are_omitted() {
+        let mut root = node("root", "table");
+        root.active_descendant = Some("missing".into());
+        root.semantics = root
+            .semantics
+            .labelled_by("missing-label")
+            .described_by("missing-description");
+        let a = to_aria_tree(&root).expect("tree");
+        assert_eq!(a.attr("aria-activedescendant"), None);
+        assert_eq!(a.attr("aria-labelledby"), None);
+        assert_eq!(a.attr("aria-describedby"), None);
+    }
+
+    #[test]
+    fn label_and_description_refs_use_dom_ids() {
+        let mut root = node("dialog", "dialog");
+        root.semantics = root
+            .semantics
+            .labelled_by("title")
+            .described_by("hint")
+            .described_by("missing");
+        root.children.push(node("title", "text"));
+        root.children.push(node("hint", "text"));
+        let a = to_aria_tree(&root).expect("tree");
+        assert_eq!(a.attr("aria-labelledby"), Some("y901-a11y-title"));
+        assert_eq!(a.attr("aria-describedby"), Some("y901-a11y-hint"));
     }
 
     #[test]
@@ -318,10 +558,33 @@ mod tests {
     #[test]
     fn sensitive_nodes_are_marked_for_masking() {
         let mut n = node("pw", "text_input");
-        n.semantics = n.semantics.sensitive(true);
+        n.semantics = n.semantics.value("hunter2").sensitive(true);
         let a = to_aria_tree(&n).expect("tree");
         assert_eq!(a.attr("data-y901-sensitive"), Some("true"));
-        let _ = Pos::new(0.0, 0.0);
+        assert_eq!(a.text, SENSITIVE_VALUE_PLACEHOLDER);
+        assert!(
+            !format!("{a:?}").contains("hunter2"),
+            "敏感 textbox 的原文不能出现在 ARIA 节点里"
+        );
+    }
+
+    #[test]
+    fn sensitive_range_values_are_not_exported() {
+        let mut n = node("token-slider", "slider");
+        n.semantics = n
+            .semantics
+            .value("0.75")
+            .value_range(0.0, 1.0)
+            .sensitive(true);
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-valuenow"), None, "原数值不能进 aria-valuenow");
+        assert_eq!(a.attr("aria-valuetext"), Some(SENSITIVE_VALUE_PLACEHOLDER));
+        assert_eq!(a.attr("aria-valuemin"), Some("0"));
+        assert_eq!(a.attr("aria-valuemax"), Some("1"));
+        assert!(
+            !format!("{a:?}").contains("0.75"),
+            "敏感范围值不能出现在 ARIA 节点里"
+        );
     }
 
     #[test]

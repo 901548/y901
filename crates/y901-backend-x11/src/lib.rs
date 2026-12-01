@@ -61,8 +61,8 @@ pub use encode::{
     encode_intern_atom, encode_map_window, encode_no_operation, encode_open_font, encode_put_image,
     encode_query_extension, encode_send_event, encode_set_input_focus, encode_set_selection_owner,
     encode_setup_request, encode_shm_attach, encode_shm_detach, encode_shm_put_image,
-    encode_shm_query_version, synth_key_event, ConfigureMask, GcMask, PropMode, PutImageArgs,
-    ShmPutImageArgs, ValueMask, WindowClass,
+    encode_shm_query_version, encode_translate_coordinates, synth_key_event, ConfigureMask, GcMask,
+    PropMode, PutImageArgs, ShmPutImageArgs, ValueMask, WindowClass,
 };
 
 /// X11 协议主版本号。
@@ -84,6 +84,8 @@ pub mod opcode {
     pub const CONFIGURE_WINDOW: u8 = 12;
     /// `SetInputFocus`
     pub const SET_INPUT_FOCUS: u8 = 42;
+    /// `TranslateCoordinates`
+    pub const TRANSLATE_COORDINATES: u8 = 40;
     /// `CreateGC`
     pub const CREATE_GC: u8 = 55;
     /// `ChangeGC`
@@ -140,6 +142,10 @@ pub mod event_code {
     pub const BUTTON_RELEASE: u8 = 5;
     /// `MotionNotify`
     pub const MOTION_NOTIFY: u8 = 6;
+    /// `FocusIn`
+    pub const FOCUS_IN: u8 = 9;
+    /// `FocusOut`
+    pub const FOCUS_OUT: u8 = 10;
     /// `Expose`
     pub const EXPOSE: u8 = 12;
     /// `DestroyNotify`

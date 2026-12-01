@@ -9,7 +9,7 @@ Rust 跨平台 GUI 框架，自带 Win32/D3D11、X11 与 Web（wasm）后端。�
 
 ```toml
 [dependencies]
-y901 = "0.5.1"
+y901 = "0.6.0"
 ```
 
 `y901` 是**单一入口**，内部把下面 10 个子 crate 全部 re-export 好：
@@ -80,7 +80,7 @@ cargo run -p y901-shell --example alert           # 四种 Alert
 y901                 单一入口：re-export 全部子 crate + prelude + create_runtime()
 y901-core            纯逻辑：终端 Grid / 格宽 / 区间
 y901-ui              框架：Widget / UiTree / 布局 / 事件 / 主题 / 动画 / 语义树
-y901-a11y            语义树 → AccessKit 桥（Windows UIA / Linux AT-SPI，feature 后）
+y901-a11y            语义树 → AccessKit 桥（Windows UIA / Linux AT-SPI）+ Web ARIA 映射
 y901-widgets         组件：Button / Table / Alert / Switch / ...
 y901-extras          扩展：TerminalWidget（Grid + VT + PTY）
 y901-render          软光栅器 + 自研 TTF 字形引擎 + 图集 + 文本 shaping
@@ -100,11 +100,18 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
   避头尾标点、emoji ZWJ 序列、按 run 切多字体面，以及任何真实语料上的复杂文种验证。
   CJK 能正常显示，是因为汉字/假名/谚文大多能落进“整字 2 格、宽 1 em”的等宽格契约，
   **不代表已支持完整复杂排版**。
-- **无障碍：语义树 + AccessKit 桥**。`Widget::semantics` 已是完整语义模型，另有可选的 `y901-a11y` crate（facade 的 `a11y` feature）把它映射成 AccessKit，平台适配器 Windows UIA / Linux AT-SPI 都在 feature 后。**尚未做**：后端自动接线与读屏器验收。
+- **无障碍：语义树 + AccessKit / ARIA 桥**。`Widget::semantics` 已是完整语义模型，另有可选的 `y901-a11y` crate（facade 的 `a11y` feature）把它映射成 AccessKit；Windows UIA / Linux AT-SPI 已接到原生后端，Web 则用隐藏 ARIA 镜像。Windows 原生侧已用真实 NVDA 2026.2 做过“UIA 动作 + 默认扬声器回环 + Whisper ASR”验收（标题、按钮、状态行、复选框、开关、滑杆方向键、数值框、文本框、组合框、表格、树与 Tab 顺序）；静态列表的浏览模式逐项朗读、初始 assertive 告警时序与人耳主观听感仍未声称。Web 已在真实 Chrome AXTree 中验证镜像节点、稳定 DOM id、`aria-activedescendant`、IME 焦点代理、Tab/Shift+Tab 遍历，以及表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 的方向键、Enter 提交与活动项摘要。**尚未做**：Web 真人读屏器验收；Web 的完整角色替换与可编辑镜像。
 - **macOS 与 Wayland 后端未实现**；Wayland 用户走 XWayland。
-- **Web 后端是 Tier 3**：单 canvas、整帧 `putImageData`、隐藏 `<input>` 承接 IME（候选窗不可钉位）、
-  无多窗口/FileDrop。DOM 语义只在可选的 `a11y` feature 下提供（隐藏 ARIA 镜像，已接入帧循环），
-  且**未在真实浏览器与读屏器上验证过**。单入口 `y901` 现在可以构建 `wasm32`；
+- **Web 后端是 Tier 3**：单 canvas、两级缓存 + 脏窗口 `putImageData`（整屏动画仍受 CPU 软光栅限制）、
+  隐藏 `<input>` 承接 IME（候选窗不可钉位）、单 canvas 无多窗口。文件拖放提供
+  `name/size/MIME` 元数据；浏览器安全模型不提供绝对路径。运行时全屏走标准
+  Fullscreen API，必须由用户手势触发；无头 Chrome smoke 已验证进入与退出。
+  DOM 语义只在可选的 `a11y` feature 下提供（隐藏 ARIA 镜像，已接入帧循环）；
+  真实无头 Chrome 的 AXTree 已验证 application / textbox / button、可访问名字、动态值、
+  `aria-activedescendant`、IME 桥上的只读焦点代理（不复制原生 `value`，也不改 `role`），
+  Tab/Shift+Tab 焦点遍历，以及表格 / TreeView / ListView / Tabs / ComboBox / MenuBar
+  方向键、Enter 提交与活动项摘要；
+  但**仍未做真人浏览器读屏器验收、完整角色替换与可编辑镜像**。单入口 `y901` 现在可以构建 `wasm32`；
   `TerminalWidget` 也能用，但 `attach_shell` 会返回错误 —— 浏览器里没有进程可 fork。
 - **文本模型要求等宽字体**：`cell_metrics_for` 固定按 `0.5em × 1em` 出 cell。
   默认字体 `NSimSun`（等宽、中英文齐全）。`FontConfig::modern()` 可切到
@@ -133,7 +140,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 1471 passed / 0 failed / 71 ignored（221 个测试目标）
+cargo test --workspace                     # 1548 passed / 0 failed / 71 ignored（225 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```

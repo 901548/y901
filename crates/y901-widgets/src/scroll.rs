@@ -383,7 +383,9 @@ impl Widget for ScrollView {
             // 键盘用户**根本滚不动**，等于用不了这块界面。
             //
             // 与滚轮同一套放行规则：滚不动就 `Ignored`（滚动链），让外层容器接管。
-            UiEvent::Key { key, modifiers } if *modifiers == y901_ui::Modifiers::default() => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers }
+                if *modifiers == y901_ui::Modifiers::default() =>
+            {
                 use y901_ui::Key;
                 let page = (self.inner.h * 0.9).max(48.0);
                 let target = match key {

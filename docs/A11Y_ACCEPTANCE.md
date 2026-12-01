@@ -1,5 +1,34 @@
 # Y901 无障碍验收清单
 
+> **2026-12-01 更新：UIA 动作与 NVDA 语音事件已机器取证。**
+>
+> - UIA 动作 smoke 在 `a11y_demo` 上验证：焦点进入按钮后树仍为 39 个后代；
+>   按钮 Invoke 后状态行变为「已保存 1 次」；Checkbox Toggle 后为 `On`；
+>   Slider SetValue 后为 `0.75`；最终 `focus-check=OK`。
+>   证据：[`evidence/cross-platform/a11y-uia-windows-2026-12-01-action-smoke.log`](evidence/cross-platform/a11y-uia-windows-2026-12-01-action-smoke.log)。
+> - NVDA 2026.2 的 `speech.speak` 事件日志出现了标题、保存按钮、状态行「已保存 1 次」、
+>   复选框、滑杆、编辑框与树，脚本标记 `NVDA_SPEECH_OK`。
+>   证据：[`evidence/cross-platform/a11y-nvda-windows-2026-12-01.log`](evidence/cross-platform/a11y-nvda-windows-2026-12-01.log)。
+> - **2026-12-01 18:19 实机 NVDA 音频回环**：启动真实 NVDA 2026.2 +
+>   OneCore `MSTTS_V110_zhCN_HuihuiM`，驱动 45 个 UIA 后代，并同时录制
+>   默认 Realtek 扬声器的 WASAPI 回环（118 s，peak≈0.973，RMS≈0.047，
+>   `non_silent=True`）。Whisper `large-v3-turbo` 从真实音频中识别出
+>   标题、保存按钮、`已保存 1 次`、复选框选中态、开关、滑杆 `0.50→0.75→0.80`、
+>   数值框 `42→43→44`、备注、组合框、表格、树视图与树节点「配置→网络」。
+>   复跑：`powershell -NoProfile -File scripts/nvda-a11y-audio-smoke.ps1 -Asr`。
+>   证据：[`evidence/cross-platform/a11y-nvda-audio-windows-2026-12-01.log`](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-01.log)。
+> - 本轮同时修复：根 `panel` 仅对 UIA 根导出为 `window`（焦点后树不再消失）、
+>   可聚焦节点补 `focus` 动作、Checkbox/Switch 响应读屏器 `Click`、
+>   RadioGroup 导出可逐项选择的虚拟 `radio`、`TextLabel` 支持 `LiveRegion`
+>   （演示状态行使用 `Polite`）。
+>
+> **局限必须写清**：扬声器回环 + ASR 证明“机器确实从音频里听到了这些词”，
+> **仍不等于人耳对重音、停顿、语音自然度的主观判断**。本轮不声称人耳主观通过。
+> 另有两处浏览模式边界：静态列表容器 `待办事项` 不是键盘焦点目标，UIA 树有
+> `List` + 3 个项名，但本轮音频不声称完成浏览模式逐项朗读；初始告警
+> `这是一个告警` 在窗口首次出现时 NVDA 未自动播报，UIA 树中有名字与 assertive
+> 语义，状态行的 polite live region（`已保存 1 次`）已被真实音频确认。
+>
 > **2026-11-28 更新：清单里"机器可核对"的部分已用 UIAutomationClient 自动跑过一遍。**
 > 读屏器读的就是 UIA 树，所以"它要念什么"不必靠人耳 —— 取证见
 > [`evidence/cross-platform/a11y-uia-windows-2026-11-28.log`](evidence/cross-platform/a11y-uia-windows-2026-11-28.log)。
@@ -7,8 +36,9 @@
 > 列表与告警不在树里、输入框只有内容没名字、窗口无名字），以及第 7 个"空闲后读屏器读到空树"
 > —— 全部已修，见 [STATUS.md](STATUS.md)「续十」。
 >
-> **仍然需要真人**的只剩一件：讲述人/NVDA 的**实际播报**
-> （语音引擎念得对不对、重音与停顿是否合理）。
+> **实机播报已补测**：2026-12-01 18:19 已用真实 NVDA + 默认扬声器回环 +
+> Whisper ASR 验证交互控件的实际音频（详见下方「实机 NVDA 音频回环验收」）。
+> 仍不声称人耳对重音、停顿与语音自然度的主观判断。
 >
 > 告警的 **assertive 主动播报**已经能在代码层钉住了：`accesskit_windows` 发
 > `UIA_LiveRegionChanged` 的条件是 `name().is_some() && live() != Live::Off`，
@@ -40,7 +70,7 @@
 > | 数值输入 | Edit + 名字 + 值 + 范围 | `Edit name=[重试次数] value=42 min=0 max=100` | PASS |
 > | 文本框 | Edit + 名字 + 内容 | `Edit name=[备注] value=[可编辑文本]` | PASS |
 > | 列表 | List + 项数 + 逐项 | `List name=[list(3)]` + 列表项 1/2/3 | PASS |
-> | 告警 | 名字 = 标题 | `Text name=[这是一个告警]` | PASS（assertive 待人工） |
+> | 告警 | 名字 = 标题 | `Text name=[这是一个告警]` | PASS（树；初始自动播报时序见实机音频节） |
 > | 状态行 | 文本 | `Text name=[尚未保存]` | PASS |
 > | 无未命名控件 | — | 21 个元素全部有名字 | PASS |
 > | 不念内部 id | — | `switch switch-ctl` 这类已消除 | PASS |
@@ -56,11 +86,59 @@
 >
 > 约定：装饰性组件（`Skeleton`、`Popover` 锚点）**刻意不提供** `.label()` ——
 > 给它们名字只会让读屏器念一堆没有信息的节点。
+
+## 实机 NVDA 音频回环验收（2026-12-01）
+
+这不是“看 `speech.speak` 日志猜”，而是同时满足三件事：
+
+1. 真实 `nvda.exe` 进程在运行；
+2. 通过 UIA 对它消费的同一棵树执行焦点、Invoke、Toggle、RangeValue、
+   方向键与 Tab；
+3. 默认扬声器端点录到非静音音频，并由本地 Whisper 转成可搜索文本。
+
+复跑命令：
+
+```powershell
+python -m pip install soundcard faster-whisper
+powershell -NoProfile -File scripts/nvda-a11y-audio-smoke.ps1 -Asr
+```
+
+脚本会把证据写到
+`docs/evidence/cross-platform/a11y-nvda-audio-<日期>.log`，WAV 留在
+`target/nvda-a11y-audio-smoke.wav`（不提交，避免把十几 MB 音频塞进仓库）。
+
+| # | 实测（NVDA 的真实 speech/音频） | 结论 |
+|---|---|---|
+| 1 | 标题「Y901 无障碍验收」，角色「窗口」 | PASS |
+| 2 | 「保存（Ctrl+S）」「按钮」 | PASS |
+| 3 | 「启用同步」「复选框」「未选中」→「已选中」 | PASS |
+| 4 | 「启用同步」「切换按钮」「on/已按下」→「off/未按下」 | PASS |
+| 5 | 「音量」「滑块」「0.50」→「0.75」→方向键「0.80」 | PASS |
+| 6 | 「重试次数」「编辑框」「42」→「43」→上键「44」 | PASS |
+| 7 | 「备注」「编辑框」「可编辑文本」，键入 `A` 有回显 | PASS |
+| 8 | UIA 有「待办事项」List + 列表项 1/2/3；容器不可键盘聚焦 | PARTIAL（机器树 PASS，浏览模式音频未纳入） |
+| 9 | UIA 有「这是一个告警」；窗口首次出现未自动播报 | PARTIAL（树 PASS，初始 assertive 播报时序未纳入） |
+| 10 | 保存后状态行「已保存 1 次」（polite live region） | PASS |
+| 11–13 | 保存、复选框、开关的真实 UIA 动作均产生状态变化 | PASS |
+| 14–15 | 滑杆 `→`、数值框 `↑` 都由真实窗口消息驱动并播报新值 | PASS |
+| 16 | 文本框键入 `A` 后 NVDA 有输入回显 | PASS |
+| 17 | Tab 顺序：复选框 → 开关 → 滑杆 → 数值框 → 备注 → 组合框 → 表格 → 树 → 保存 | PASS |
+| 18–19 | 未听到「未命名按钮」「未知」或内部 id | PASS |
+| 20 | 原生 Windows 窗口无 canvas 焦点场景 | 不适用 |
+
+`PARTIAL` 不是“假装 PASS”：第 8 项需要读屏器浏览模式逐项朗读，第 9 项需要
+观察后续 live region 更新；当前证据只覆盖 UIA 树存在性与同轮其他 live region
+（状态行）。真人主观听感（重音、停顿、自然度）仍不在机器证据范围内。
+
+音频与转写的本轮数字：48 kHz / 双声道 / 118 s / peak≈0.973 / RMS≈0.047；
+Whisper `large-v3-turbo` 在 CUDA/float16 下识别为中文（probability=1）。
+WAV 的 SHA-256 与完整 speech 过滤行见证据日志。
+
 # 无障碍手工验收清单（10 分钟）
 
 > 目的：验证 **读屏器真的能读到并操作** Y901 的界面。
-> 自动测试能证明"语义树里有这个字段"，**不能**证明"讲述人/Orca 会把它念对" ——
-> 后者只能人来做。本清单把这件事压缩到 10 分钟。
+> Windows 已补“真实 NVDA + 默认扬声器回环 + ASR”的自动验收（见上一节）；
+> 这里保留手工清单，用于 Linux Orca、第 8/9 项浏览模式边界和人耳主观听感。
 
 ## 0. 前置
 
@@ -75,7 +153,7 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 |---|---|---|
 | Windows 10/11 | `accesskit_windows`（UIA） | 讲述人：`Win + Ctrl + Enter` |
 | Linux / X11 | `accesskit_unix`（AT-SPI over D-Bus） | Orca：`orca` 或桌面设置里开启 |
-| 浏览器（wasm） | 隐藏 DOM 的 ARIA 镜像 | 任意浏览器读屏器（**未纳入本清单**，见 §5） |
+| 浏览器（wasm） | 隐藏 DOM 的 ARIA 镜像 | 任意浏览器读屏器（**自动 AXTree 已验；真人未纳入本清单**，见 §5） |
 
 启动后应看到标题「Y901 无障碍验收」与若干带标签的控件。
 **控制台会打印一行**说明桥是否启用：没看到 `UIA 桥已启用` / `AT-SPI 桥已启用`
@@ -130,24 +208,73 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 
 | 字段 | 内容 |
 |---|---|
-| 日期 | |
-| 平台 / 发行版 | |
-| 读屏器与版本 | |
-| Y901 版本 / commit | |
-| 通过项 / 总数 | / 20 |
-| 失败项与现象 | |
-| 备注（字体/缩放/多显示器） | |
+| 日期 | 2026-12-01 18:19 |
+| 平台 / 发行版 | Windows 11 25H2 AMD64 |
+| 读屏器与版本 | NVDA 2026.2 + OneCore `MSTTS_V110_zhCN_HuihuiM` |
+| Y901 版本 / commit | `0.7.0` 工作区（未提交） |
+| 通过项 / 总数 | 17 PASS / 2 PARTIAL / 1 不适用（共 20） |
+| 失败项与现象 | #8 静态列表容器不可聚焦：UIA 树有 List+3 项，本轮未录浏览模式逐项朗读；#9 初始告警未自动播报：树有名字，后续 assertive 更新时序未纳入；#20 原生窗口无 canvas，不适用 |
+| 备注（字体/缩放/多显示器） | 默认 Realtek 扬声器；WAV/ASR 见 `a11y-nvda-audio-windows-2026-12-01.log` |
 
 失败项请按「控件 → 期望 → 实际」写成 issue，并附上 `--features a11y` 的启动日志。
 
 ## 5. 明确不在本清单内（已知边界）
 
-- **浏览器 ARIA 镜像**：代码在 `y901-backend-web/src/aria.rs`，但 Web 属 Tier 3（演示级），
-  且需要真实读屏器 + 真实浏览器组合，未纳入本轮验收；
-- **焦点代理**：目前 `data-y901-focused` 只是标记，**不调用 `element.focus()`**
-  （canvas 自己管焦点，两边抢焦点会让输入法错乱）；
-- **文本光标位置**：canvas 无此语义，输入框只暴露 `aria-valuetext`，不暴露真实光标；
+- **浏览器 ARIA 镜像**：`scripts/web-smoke.ps1` 已在真实无头 Chrome 中验证隐藏 DOM 与
+  `Accessibility.getFullAXTree` 的角色/名字/值、稳定 DOM id、
+  `aria-activedescendant` 和 IME 桥上的只读焦点代理（`www/a11y.html`）。
+  实测表格活动后代是 `idref` 关系，目标 `y901-a11y-history_u23_r0c0` 为 `cell`；
+  真实点击“保存”后 AX 焦点为 `button/保存`，描述含“按钮”。
+  第十步还验证 `Tab` / `Shift+Tab` 在框架内遍历
+  `user-in → pass-in → port-in → secret-note → port-in`：每步真实
+  `activeElement` 都是 `y901-ime`，ARIA 镜像只有唯一焦点，IME 代理与 Chrome AX
+  焦点同步；单/多行敏感值的泄漏计数为 0。它证明机器可读的键盘路径，**不能替代**
+  真人读屏器对播报内容与顺序的判断。
+  第十一步把 Tab 延伸到表格，验证 `ArrowRight / ArrowDown / Home / End` 的活动格
+  序列 `r0c0 → r0c1 → r1c1 → r0c1 → r2c1`：IME 代理报告
+  “表格；当前单元格：…”，Chrome AX `activedescendant` 指向对应 `cell`，
+  浏览器真实焦点仍留在 `y901-ime`。
+  第十二步在 `collections.html` 验证 TreeView / ListView：树的方向键、展开/折叠、
+  `Home/End` 与列表的 `↑/↓/Home/End` 都移动真实活动项；可访问项名、
+  `posinset/setsize`、IME 代理摘要与 Chrome AX `activedescendant` 同步，
+  目标角色分别为 `treeitem` / `listitem`。
+  第十三步在 `tabs.html` 验证标签栏：隐藏镜像为 `tablist` + 3 个 `tab`，
+  `→/←` 循环、`Home/End` 跳转后活动页签 id、文本、IME 代理
+  “标签栏；当前标签页：…”与 Chrome AX `activedescendant` 同步；标签栏还有
+  显式可访问名称“工作区视图”。
+  第十四步在 `composites.html` 验证 ComboBox / MenuBar：ComboBox 的
+  `combobox` / `listbox` / `option` 角色、方向键高亮与 Enter 确认后值回写；
+  MenuBar 的 `menubar` / `menu` / `menuitem` 角色、左右移动、Enter 打开与提交。
+  每步断言真实焦点（弹层打开时进入浮层，关闭后回到触发器）、IME 代理摘要、
+  隐藏 ARIA 镜像活动后代与 Chrome AX `activedescendant` 目标存在且角色正确。
+  第十五步在 `overlays.html` 验证 ContextMenu / Dialog：右键菜单打开后可
+  `↑/↓` 移动、`Enter` 提交、`Esc` 关闭；Dialog 打开时焦点进入对话框，
+  `aria-modal=true`，隐藏镜像把主按钮暴露为虚拟 `button` 并以
+  `aria-activedescendant` 指向“确定”，方向键切换“取消/确定”，
+  Tab 不能逃出模态框，外部点击不误关，`Esc` 关闭后焦点回到触发按钮，
+  Enter 提交后 Host 收到 `overlays.dialog.ok`。每步核对 IME 代理描述与
+  Chrome AX 的 modal / activedescendant 目标角色和名字。
+  这补上了 Web 集合、标签、复合控件与浮层的机器证据；
+  完整角色替换、可编辑镜像与真实 OS 窗口外浮层仍未做。
+  Web 仍属 Tier 3，真人浏览器读屏器组合未纳入本清单；
+- **焦点代理边界**：真实焦点始终是隐藏 IME `<input>`。代理只同步当前 Y901 控件的
+  `aria-label` / `aria-description`，**不写原生 value、不改原生 role、不额外
+  `element.focus()`**；canvas 与隐藏镜像仍不抢焦点。完整角色替换与可编辑镜像未做；
+- **敏感值出口**：`sensitive=true` 的 textbox 在 ARIA 镜像里只写“敏感内容已隐藏”，
+  范围型角色不输出 `aria-valuenow`；焦点代理不读取敏感节点的 text / 数值属性。
+  `www/a11y.html` 用真实单行密码 `hunter2` 与多行
+  `TextArea::password(true)` 的已知明文验证隐藏 DOM 泄漏计数 0，AX 镜像值、
+  AX 焦点值与焦点描述均只出现占位文本；`TextArea` 的像素、IME 预编辑、
+  `value` / `state("text")` 与命中排版由 6 条控件测试覆盖；
+- **文本光标位置**：canvas 无此语义，输入框只暴露当前值（textbox 用文本内容，
+  范围型角色才用 `aria-valuenow` / `aria-valuetext`），不暴露真实光标；
 - **live region 播报调度**：交给读屏器读 `aria-live`，我们不主动控制播报时机；
+- **Windows `active_descendant`**：`accesskit_windows 0.35` 尚未映射该属性。
+  Y901 在表格容器的 `description` 中追加“当前单元格：第 N 行，第 M 列”，
+  AccessKit Windows 会把它映射成 `UIA_FullDescription` 并在变化时发
+  `PropertyChanged`。这只是位置摘要兜底，不等于真正的 UIA active-descendant；
+  单元格内容仍由读屏器按表格子节点读取。NVDA 是否主动播报该属性的变化
+  仍需人耳确认；
 - **复杂文本**：读屏器念的是**逻辑字符**（正确），但屏幕上是 shaping 后的字形，
   两者对不上属正常（与其它 GUI 框架一致）。
 
@@ -159,7 +286,7 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 3. **树没推出去**：Windows 上 UIA 桥必须在 `ShowWindow` **之前**挂载
    （`crates/y901-backend-win32/src/window.rs` 的 `create_inner`），
    Linux 上由 `X11Window::render_tree` 每帧推。
-## 7. Linux / AT-SPI 的现状（2026-11-29 更新）
+## 7. Linux / AT-SPI 的现状（2026-12-01 更新）
 
 桥的**实现是完整的**：`crates/y901-a11y/src/platform/unix_atspi.rs` 用
 `accesskit_unix::Adapter` 起 D-Bus 线程，`X11Window` 在 `pump_a11y()` 里每帧推树。
@@ -168,14 +295,15 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 于是"只在 feature 后 + 只在 unix + 验收脚本又不带"三条路都不经过它，
 属于最典型的"代码在、但没人编译"。
 
-现在有两步（`linux-verify.sh` 共 9 步）：
+现在有两步（`linux-verify.sh` 共 11 步）：
 
 ```bash
-run A11Y_ATSPI       cargo test  -p y901-a11y --features unix-atspi   # 46 个单测
+run A11Y_ATSPI       cargo test  -p y901-a11y --features unix-atspi   # 59 个单测 + 1 doctest
 run CHECK_X11_A11Y   cargo check -p y901-backend-x11 --features a11y --all-targets
 ```
 
 这两步证明的是：**树能构造、能推、映射正确、unix 分支能编译**。
+2026-12-01 的 Linux 11 步复验中，`A11Y_ATSPI` 为 59 passed / 0 failed + 1 doctest。
 它们**不能**证明 Orca 真的念得对 —— 那需要真实 D-Bus 会话 + 读屏器，仍是人工项
 （第 3 节清单里的 Linux 一列）。
 ## 8. Linux Orca 手工验收：可照着敲的步骤（2026-11-29 补）
@@ -232,7 +360,7 @@ dbus-run-session -- bash -c 'orca --replace & cargo run -p y901-shell --example 
 | 1 | 焦点进入搜索框 | "搜索，可编辑文本" |
 | 2 | 输入 `网` | 逐字回显，且状态行播报"筛选：网"（polite 实时区域） |
 | 3 | `Tab` 到保存按钮 → `Space` | "保存，按钮" → 状态行播报"已保存 N 次" |
-| 4 | `Tab` 到表格 → `↓` | 播报**当前单元格**（`active_descendant` 生效；Windows UIA 侧尚未映射，见第 5 节） |
+| 4 | `Tab` 到表格 → `↓` | 播报**当前单元格**（Linux/Web 用 `active_descendant`；Windows UIA 0.35 尚未映射，表格容器的 FullDescription 会报“当前单元格：第 N 行，第 M 列”作为兜底） |
 | 5 | 打开下拉 → `↓/↑` | 播报选项文本，且能念出"第 N 项，共 M 项" |
 
 ### 记录方式

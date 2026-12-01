@@ -6,7 +6,8 @@
 //!
 //! 已知代价（框架 popup 的固有限制，已接受）：popup 内容与父组件**不共享状态**，
 //! 所以选中结果通过 `Rc<Cell<Option<usize>>>` 回传，ComboBox 在**下一次事件**
-//! （`Tick` / `MouseUp`）里读取并落库、再触发回调。
+//! （焦点恢复 / `Tick` / `MouseUp`）里读取并落库、再触发回调。焦点恢复这条
+//! 最关键：Web 的 rAF 帧步不广播 `Tick`，关浮层时必须当场吸收。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -39,6 +40,8 @@ pub struct ComboBox {
     pending_command: Option<y901_ui::Command>,
     /// popup 侧写入的选中项（由 `ComboList` 设置）。
     shared: Rc<Cell<Option<usize>>>,
+    /// 弹层是否打开。`ComboList` 在关闭/析构时回写，供 `aria-expanded` 使用。
+    open: Rc<Cell<bool>>,
     rect: Rect,
     item: FlexItem,
     /// 可选样式覆盖（仅容器型表面）。
@@ -58,6 +61,7 @@ impl ComboBox {
             command: None,
             pending_command: None,
             shared: Rc::new(Cell::new(None)),
+            open: Rc::new(Cell::new(false)),
             rect: Rect::ZERO,
             item: FlexItem::default(),
             style: None,
@@ -130,6 +134,27 @@ impl ComboBox {
             .unwrap_or("请选择")
     }
 
+    /// 请求打开下拉列表。
+    fn open_list(&mut self, ctx: &mut EventCtx) {
+        if self.items.is_empty() || self.open.get() {
+            return;
+        }
+        self.open.set(true);
+        let list = ComboList {
+            id: self.popup_id(),
+            label: self.label.clone(),
+            items: self.items.clone(),
+            selected: self.selected,
+            shared: self.shared.clone(),
+            open: self.open.clone(),
+            // 初始高亮 = 当前选中项（没有则 0）
+            highlight: self.selected.unwrap_or(0),
+            width: self.box_rect().w.max(LIST_MIN_W),
+            rect: Rect::ZERO,
+        };
+        ctx.request_popup(Box::new(move || Box::new(list)), self.box_rect());
+    }
+
     /// 把 popup 回传的选中项落库；返回 true = 有变化（需要重绘）。
     fn absorb_shared(&mut self) -> bool {
         let Some(i) = self.shared.take() else {
@@ -154,6 +179,10 @@ impl ComboBox {
 }
 
 impl Widget for ComboBox {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -201,8 +230,13 @@ impl Widget for ComboBox {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        // 先吸收 popup 的选中结果（上次点击写入的）
-        if matches!(event, UiEvent::Tick | UiEvent::MouseUp { .. }) {
+        // 先吸收 popup 的选中结果。**焦点恢复必须包含在内**：浮层关闭时
+        // `close_popup` 会把焦点还给 ComboBox，这是最常见、也最及时的时机；
+        // Web 端没有 Tick 广播，只靠 Tick 会让选中值永远停在弹层里。
+        if matches!(
+            event,
+            UiEvent::Focus(true) | UiEvent::MouseUp { .. } | UiEvent::Tick
+        ) {
             let changed = self.absorb_shared();
             if let Some(cmd) = self.pending_command.take() {
                 ctx.emit_command(cmd);
@@ -213,9 +247,17 @@ impl Widget for ComboBox {
         }
         match event {
             // **闭合态键盘**：↑↓ 直接改选中（不打开列表），Enter 打开列表。
-            UiEvent::Key { key, .. } => {
+            UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => {
+                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
                 let n = self.items.len();
+                if repeat && !key.is_repeatable() {
+                    return EventResult::Handled;
+                }
                 let changed = match key {
+                    y901_ui::Key::Enter if n > 0 => {
+                        self.open_list(ctx);
+                        return EventResult::Redraw;
+                    }
                     y901_ui::Key::Down if n > 0 => {
                         let cur = self.selected.unwrap_or(0);
                         let next = (cur + 1).min(n - 1);
@@ -260,21 +302,12 @@ impl Widget for ComboBox {
             }
             UiEvent::MouseUp { pos, .. } if self.box_rect().contains(*pos) => {
                 ctx.request_focus(self.id.clone());
-                let popup_id = self.popup_id();
-                let items = self.items.clone();
-                let selected = self.selected;
-                let shared = self.shared.clone();
-                let list = ComboList {
-                    id: popup_id,
-                    items,
-                    selected,
-                    shared,
-                    // 初始高亮 = 当前选中项（没有则 0）
-                    highlight: selected.unwrap_or(0),
-                    width: self.box_rect().w.max(LIST_MIN_W),
-                    rect: Rect::ZERO,
-                };
-                ctx.request_popup(Box::new(move || Box::new(list)), self.box_rect());
+                self.open_list(ctx);
+                EventResult::Redraw
+            }
+            UiEvent::Action { name, .. } if name == "select" => {
+                ctx.request_focus(self.id.clone());
+                self.open_list(ctx);
                 EventResult::Redraw
             }
             _ => EventResult::Ignored,
@@ -336,6 +369,7 @@ impl Widget for ComboBox {
             .exposed(true)
             .label(self.label.clone())
             .value(self.display_text().to_string())
+            .expanded(self.open.get())
             .prop("items", self.items.len().to_string())
             .action("select")
     }
@@ -344,9 +378,11 @@ impl Widget for ComboBox {
 /// **私有**：ComboBox 弹出的列表（由 popup 层承载，因此不受父容器裁剪）。
 struct ComboList {
     id: String,
+    label: String,
     items: Vec<String>,
     selected: Option<usize>,
     shared: Rc<Cell<Option<usize>>>,
+    open: Rc<Cell<bool>>,
     /// 高亮项（键盘 ↑↓ 移动，**到边界停住**）。
     highlight: usize,
     width: f32,
@@ -371,7 +407,11 @@ impl Widget for ComboList {
     }
 
     fn role(&self) -> Role {
-        Role::LIST
+        Role::LISTBOX
+    }
+
+    fn focusable(&self) -> bool {
+        true
     }
 
     fn measure(
@@ -400,10 +440,27 @@ impl Widget for ComboList {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if let UiEvent::Action { name, args } = event {
+            if name == "select" {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.items.len() {
+                    return EventResult::Ignored;
+                }
+                self.shared.set(Some(index as usize));
+                self.open.set(false);
+                ctx.request_close_popup(self.id.clone());
+                return EventResult::Redraw;
+            }
+        }
         // **键盘：** Esc 关闭（不改选中）、↑↓ 移动高亮（到边界**停住**）、Enter 确认。
-        if let UiEvent::Key { key, .. } = event {
+        if let UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } = event {
+            let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+            if repeat && !key.is_repeatable() {
+                return EventResult::Handled;
+            }
             match key {
                 y901_ui::Key::Escape => {
+                    self.open.set(false);
                     ctx.request_close_popup(self.id.clone());
                     return EventResult::Redraw;
                 }
@@ -428,6 +485,7 @@ impl Widget for ComboList {
                     if self.highlight < self.items.len() {
                         self.shared.set(Some(self.highlight));
                     }
+                    self.open.set(false);
                     ctx.request_close_popup(self.id.clone());
                     return EventResult::Redraw;
                 }
@@ -440,6 +498,7 @@ impl Widget for ComboList {
         for i in 0..self.items.len() {
             if self.item_rect(i).contains(*pos) {
                 self.shared.set(Some(i));
+                self.open.set(false);
                 ctx.request_close_popup(self.id.clone());
                 return EventResult::Redraw;
             }
@@ -485,8 +544,9 @@ impl Widget for ComboList {
     fn semantics(&self) -> Semantics {
         Semantics::default()
             .exposed(true)
-            .label(String::new())
+            .label(self.label.clone())
             .prop("items", self.items.len().to_string())
+            .active_descendant(format!("{}#opt{}", self.id, self.highlight))
     }
 
     /// 弹层里的**每个选项**都要作为列表项进无障碍树。
@@ -498,17 +558,18 @@ impl Widget for ComboList {
         use y901_ui::{Role, Semantics};
         let mut out = Vec::with_capacity(self.items.len());
         for (i, text) in self.items.iter().enumerate() {
-            let mut sem = Semantics::default().exposed(true).label(text.clone());
+            let mut sem = Semantics::default()
+                .exposed(true)
+                .label(text.clone())
+                .action("select")
+                .selected(self.selected == Some(i));
             // `highlight` 是键盘焦点在弹层里的位置；`selected` 是已经确认的选中项。
             if i == self.highlight {
                 sem = sem.state("highlighted", true);
             }
-            if self.selected == Some(i) {
-                sem = sem.state("selected", i as u32);
-            }
             out.push(y901_ui::NodeInfo {
                 id: format!("{}#opt{}", self.id, i),
-                role: Role::LIST_ITEM,
+                role: Role::OPTION,
                 rect: self.item_rect(i),
                 focused: false,
                 semantics: sem,
@@ -517,6 +578,38 @@ impl Widget for ComboList {
             });
         }
         out
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_option(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_option(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for ComboList {
+    fn drop(&mut self) {
+        self.open.set(false);
+    }
+}
+
+impl ComboList {
+    /// 解析合成选项 id（`<id>#opt<index>`）。
+    fn virtual_option(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#opt")?
+            .parse()
+            .ok()
     }
 }
 
@@ -581,9 +674,11 @@ mod tests {
         let items: Vec<String> = (0..n).map(|i| format!("item{i}")).collect();
         let mut list = ComboList {
             id: "c-list".to_string(),
+            label: "城市".to_string(),
             items,
             selected,
             shared: Rc::new(Cell::new(None)),
+            open: Rc::new(Cell::new(true)),
             highlight: selected.unwrap_or(0),
             width: 200.0,
             rect: Rect::ZERO,
@@ -750,6 +845,91 @@ mod tests {
         assert!(
             acts.iter().any(|a| a.name == "select"),
             "combo_box 应暴露 select"
+        );
+    }
+
+    #[test]
+    fn enter_opens_popup_and_keyboard_selection_works_through_ui_tree() {
+        use y901_ui::{Command, Flex, UiTree};
+
+        let mut tree = UiTree::new(Box::new(
+            Flex::column("root").push(Box::new(
+                ComboBox::new("c", vec!["低", "中", "高"])
+                    .label("优先级")
+                    .command(Command::app("priority", y901_ui::json::Json::Null)),
+            )),
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert!(tree.set_focus(Some("c".to_string())));
+
+        assert_eq!(
+            tree.dispatch(&key(y901_ui::Key::Enter)),
+            EventResult::Redraw
+        );
+        assert!(tree.has_popup(), "Enter 应打开下拉列表");
+        assert_eq!(tree.focus(), Some("c-list"), "弹层打开后焦点应进入 listbox");
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+
+        assert_eq!(tree.dispatch(&key(y901_ui::Key::Down)), EventResult::Redraw);
+        assert_eq!(tree.dispatch(&key(y901_ui::Key::Down)), EventResult::Redraw);
+        assert_eq!(
+            tree.dispatch(&key(y901_ui::Key::Enter)),
+            EventResult::Redraw
+        );
+        assert!(!tree.has_popup(), "Enter 确认后列表应关闭");
+        assert_eq!(tree.focus(), Some("c"), "关闭后焦点应还给 ComboBox");
+
+        let combo = tree
+            .node_as_mut::<ComboBox>("c")
+            .expect("ComboBox 应仍在树里");
+        assert_eq!(
+            combo.selected_index(),
+            Some(2),
+            "焦点恢复时就应吸收弹层回传的第三项（不能等 Tick）"
+        );
+        assert_eq!(combo.semantics().value, "高");
+        assert_eq!(combo.semantics().expanded, Some(false));
+
+        let commands = tree.drain_commands();
+        assert_eq!(commands.len(), 1, "选中变化应只发一条命令");
+        assert!(
+            matches!(&commands[0], Command::App { name, args }
+                if name == "priority" && args.to_string().contains("\"index\":2")),
+            "命令应携带最终选中项：{commands:?}"
+        );
+    }
+
+    #[test]
+    fn mouse_selection_closes_popup_through_the_tree() {
+        use y901_ui::{Flex, MouseButton, UiTree};
+
+        let mut tree = UiTree::new(Box::new(
+            Flex::column("root").push(Box::new(ComboBox::new("c", vec!["低", "中", "高"]))),
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let box_rect = tree.rect_of("c").expect("ComboBox 已布局");
+        let _ = tree.dispatch(&UiEvent::MouseUp {
+            pos: Pos::new(box_rect.x + 4.0, box_rect.y + 4.0),
+            button: MouseButton::Left,
+        });
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let popup = tree.popup_rect("c-list").expect("列表应已布局");
+
+        let _ = tree.dispatch(&UiEvent::MouseDown {
+            pos: Pos::new(popup.x + 8.0, popup.y + LIST_PAD + ITEM_H + 2.0),
+            button: MouseButton::Left,
+        });
+        let _ = tree.dispatch(&UiEvent::MouseUp {
+            pos: Pos::new(popup.x + 8.0, popup.y + LIST_PAD + ITEM_H + 2.0),
+            button: MouseButton::Left,
+        });
+        assert!(!tree.has_popup(), "鼠标选中后浮层应关闭");
+        assert_eq!(tree.focus(), Some("c"), "关闭后焦点应还给 ComboBox");
+
+        assert_eq!(
+            tree.node_as_mut::<ComboBox>("c").unwrap().selected_index(),
+            Some(1),
+            "鼠标选中也应在焦点恢复时立即吸收"
         );
     }
 }

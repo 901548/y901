@@ -30,7 +30,9 @@
 
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;
-use y901_ui::{Align, Command, Edges, Flex, FlexItem, Json, Role, State, Theme, UiTree};
+use y901_ui::{
+    Align, Command, Edges, Flex, FlexItem, Json, LiveRegion, Role, State, Theme, UiTree,
+};
 use y901_widgets::{
     Alert, AlertKind, Button, Checkbox, ComboBox, NumberInput, Slider, Switch, Table, TableColumn,
     TextInput, TextLabel, TreeItem, TreeView, VerticalList,
@@ -231,6 +233,7 @@ fn build() -> UiTree {
         .push(Box::new(
             TextLabel::new("status", "尚未保存")
                 .color(theme.muted_text_color())
+                .live(LiveRegion::Polite)
                 .flex_item(FlexItem::height(24.0)),
         ));
 

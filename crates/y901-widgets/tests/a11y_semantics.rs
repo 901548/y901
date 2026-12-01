@@ -14,7 +14,7 @@
 //!
 //! 本文件把这些**逐条钉住**，防止改回去。它们全部是纯 CPU 断言。
 
-use y901_a11y::accesskit::Role as AkRole;
+use y901_a11y::accesskit::{Action as AkAction, Role as AkRole};
 use y901_a11y::to_tree_update_with_map;
 use y901_ui::{Flex, Role, Size, TextMetrics, TextStyle, Theme, UiTree};
 use y901_widgets::{
@@ -103,6 +103,80 @@ fn semantic_roles_reach_accesskit_instead_of_button_or_panel() {
     assert!(
         node_by_role(&update, AkRole::Alert).is_some(),
         "告警必须映射成 Alert（不是 GenericContainer）"
+    );
+}
+
+/// **布局根必须导出为 `window`，不能是 `GenericContainer`**。
+///
+/// `UiTree` 的根就是窗口/应用表面；`Flex`/`Stack` 默认角色是 `panel`，
+/// 若直接映射成 AccessKit `GenericContainer`，UIA 在焦点从根移到后代后
+/// 会丢失整棵子树（实测：第一次 `Invoke`/`SetFocus` 后 `Descendants=0`）。
+#[test]
+fn layout_root_is_exported_as_a_window() {
+    use y901_widgets::TextLabel;
+
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(
+        Flex::column("inner").push(Box::new(TextLabel::new("text", "内容"))),
+    ))));
+    tree.layout(Size::new(200.0, 100.0), &Mono);
+
+    let snapshot = tree.snapshot();
+    assert_eq!(snapshot.role, Role::WINDOW, "根节点应报 window");
+    assert_eq!(
+        snapshot.children[0].role,
+        y901_ui::Role::PANEL,
+        "普通布局子容器仍应保持 panel，不能被递归改写"
+    );
+
+    let (update, _) = to_tree_update_with_map(snapshot);
+    let root = update
+        .nodes
+        .iter()
+        .find(|(id, _)| Some(*id) == update.tree.as_ref().map(|t| t.root))
+        .map(|(_, node)| node)
+        .expect("根节点");
+    assert_eq!(
+        root.role(),
+        AkRole::Window,
+        "AccessKit 根角色必须是 Window，否则 UIA 焦点更新会丢树"
+    );
+}
+
+/// **可聚焦控件必须声明 AccessKit 的 `Focus` 动作**。
+///
+/// AccessKit 的 `is_focusable()` 实现是 `supports_action(Action::Focus) || focused`，
+/// 不认 `Widget::focusable()` 本身。若快照不补这个动作，UIA 会把按钮/复选框/
+/// 滑杆/树容器报成 `IsKeyboardFocusable=False`，读屏器无法用 UIA 把焦点送进去。
+#[test]
+fn focusable_widgets_expose_the_accesskit_focus_action() {
+    let tree = demo_tree();
+    let (update, map) = to_tree_update_with_map(tree.snapshot());
+    let node = |id: &str| {
+        let ak_id = map.accesskit_of(id).expect("节点应已导出");
+        update
+            .nodes
+            .iter()
+            .find(|(candidate, _)| *candidate == ak_id)
+            .map(|(_, node)| node)
+            .expect("AccessKit 节点应存在")
+    };
+
+    for id in [
+        "save-btn",
+        "check-box",
+        "switch-ctl",
+        "slider-ctl",
+        "number-ctl",
+        "text-ctl",
+    ] {
+        assert!(
+            node(id).supports_action(AkAction::Focus),
+            "{id} 必须暴露 Focus 动作，否则 UIA 的 IsKeyboardFocusable=false"
+        );
+    }
+    assert!(
+        !node("title").supports_action(AkAction::Focus),
+        "纯文本标签不该被读屏器当作可聚焦控件"
     );
 }
 
@@ -621,6 +695,11 @@ fn table_reports_the_active_cell_after_keyboard_navigation() {
         "`→` 之后活动列应为 1，实得 {:?}",
         sem.state
     );
+    assert_eq!(
+        sem.description, "当前单元格：第 1 行，第 2 列",
+        "表格容器的 description 应报告当前行列；Windows UIA 0.35 不映射 active_descendant，\
+         这是读屏器仍能获得位置反馈的兜底路径"
+    );
 
     // 活动格在无障碍树里带 active
     let (update, _map) = to_tree_update_with_map(tree.snapshot());
@@ -642,7 +721,49 @@ fn table_reports_the_active_cell_after_keyboard_navigation() {
         Some(0.0),
         "`←` 到第 0 列后应夹住"
     );
+    assert_eq!(
+        sem2.description, "当前单元格：第 1 行，第 1 列",
+        "活动列变化后 description 必须同步更新，才能触发 UIA FullDescription PropertyChanged"
+    );
 }
+
+/// **没有可见活动格时不得生成悬空 `active_descendant`**。
+///
+/// 表格容器只有在选中行、活动列与可见区同时命中时才拥有活动格。
+/// 旧实现会写一个 `#no-active-cell` 占位 id，导致每帧 AccessKit 出口
+/// 都打印悬空警告；ARIA 镜像也会反复解析不存在的 DOM id。
+#[test]
+fn table_without_a_visible_active_cell_omits_active_descendant() {
+    use y901_widgets::{Table, TableColumn};
+
+    let table = Table::new("tb")
+        .label("统计")
+        .column(TableColumn::fixed("级别", 90.0))
+        .column(TableColumn::fixed("数量", 90.0))
+        .row(vec!["警告".into(), "2".into()]);
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+
+    let semantics = y901_ui::Widget::semantics(tree.find("tb").expect("表格"));
+    assert!(
+        semantics.active_descendant.is_none(),
+        "无选中行时不应报活动格，实得 {:?}",
+        semantics.active_descendant
+    );
+    assert!(
+        semantics.description.is_empty(),
+        "无可见活动格时不应报告不存在的行列，实得 {:?}",
+        semantics.description
+    );
+
+    let snapshot = tree.snapshot();
+    let table = snapshot.find("tb").expect("快照里的表格");
+    assert!(
+        table.active_descendant.is_none() && table.semantics.active_descendant.is_none(),
+        "快照不得把占位活动格传给平台层"
+    );
+}
+
 /// **列标题必须进无障碍树**：否则读屏器念单元格时只能说"3"，说不出"数量，3"。
 #[test]
 fn table_exposes_column_headers() {
@@ -696,7 +817,7 @@ fn combo_box_popup_options_reach_the_tree() {
     ))));
     tree.layout(Size::new(400.0, 300.0), &Mono);
     tree.set_focus(Some("cb".to_string()));
-    // 打开弹层：ComboBox 是在**框内 MouseUp** 时 request_popup 的（不是 Enter）
+    // 打开弹层：框内 MouseUp 与 Enter 都会 request_popup。
     let box_rect = tree.find("cb").expect("下拉框").rect();
     let pos = y901_ui::Pos::new(box_rect.x + 4.0, box_rect.y + 4.0);
     let _ = tree.dispatch(&UiEvent::MouseDown {
@@ -713,12 +834,125 @@ fn combo_box_popup_options_reach_the_tree() {
     let labels: Vec<String> = update
         .nodes
         .iter()
-        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::ListItem)
+        .filter(|(_, n)| n.role() == y901_a11y::accesskit::Role::ListBoxOption)
         .filter_map(|(_, n)| n.label().map(|s| s.to_string()))
         .collect();
     assert!(
         labels.contains(&"甲".to_string()) && labels.contains(&"丙".to_string()),
         "弹层选项应在无障碍树里，实得 {labels:?}"
+    );
+}
+
+/// 下拉框弹层必须报 `listbox` / `option`，容器指向当前高亮选项。
+///
+/// 这条走真实键盘路径：Enter 打开、↓ 移动、快照转无障碍树。仅测
+/// `ComboList` 的字段不够 —— 焦点能否进入弹层、活动后代是否真实存在，
+/// 都只有整棵树能验证。
+#[test]
+fn combo_box_keyboard_exposes_listbox_option_and_active_descendant() {
+    use y901_a11y::accesskit::Role as Ak;
+    use y901_ui::{Key, Modifiers, UiEvent};
+    use y901_widgets::ComboBox;
+
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(
+        ComboBox::new("priority", vec!["低", "中", "高"]).label("优先级"),
+    ))));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    assert!(tree.set_focus(Some("priority".to_string())));
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::Enter,
+        modifiers: Modifiers::default(),
+    });
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::Down,
+        modifiers: Modifiers::default(),
+    });
+
+    let (update, _map) = to_tree_update_with_map(tree.snapshot());
+    let (_, listbox) = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Ak::ListBox)
+        .expect("弹层应报 listbox");
+    assert_eq!(listbox.label(), Some("优先级"));
+    let active = listbox.active_descendant().expect("listbox 应报活动选项");
+    assert!(
+        update.nodes.iter().any(|(id, _)| *id == active),
+        "活动后代必须指向本次无障碍树里的真实 option"
+    );
+    let (_, option) = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == active)
+        .expect("活动选项");
+    assert_eq!(option.role(), Ak::ListBoxOption);
+    assert_eq!(option.label(), Some("中"), "↓ 后应高亮第二项");
+}
+
+/// 菜单栏标题与下拉菜单项都要进入无障碍树，并报 `menuitem` / `menu`。
+#[test]
+fn menu_bar_and_popup_menu_expose_items_and_active_descendant() {
+    use y901_a11y::accesskit::Role as Ak;
+    use y901_ui::{Key, Modifiers, UiEvent};
+    use y901_widgets::{MenuBar, MenuEntry};
+
+    let mut tree = UiTree::new(Box::new(
+        Flex::column("root").push(Box::new(MenuBar::new("app-menu").label("应用菜单").menu(
+            MenuEntry::new("文件", vec!["新建".into(), "打开".into()], "app.file"),
+        ))),
+    ));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    assert!(tree.set_focus(Some("app-menu".to_string())));
+
+    let (closed, _) = to_tree_update_with_map(tree.snapshot());
+    let menubar = closed
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Ak::MenuBar)
+        .map(|(_, n)| n)
+        .expect("菜单栏");
+    assert_eq!(menubar.label(), Some("应用菜单"));
+    assert!(
+        closed
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Ak::MenuItem && n.label() == Some("文件")),
+        "菜单栏标题应以 menuitem 暴露"
+    );
+    assert!(
+        menubar.active_descendant().is_some(),
+        "闭合态也应把活动标题报给读屏器"
+    );
+
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::Enter,
+        modifiers: Modifiers::default(),
+    });
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+    let (open, _) = to_tree_update_with_map(tree.snapshot());
+    assert!(
+        open.nodes.iter().any(|(_, n)| n.role() == Ak::Menu),
+        "浮层应报 menu"
+    );
+    let menu_item_count = open
+        .nodes
+        .iter()
+        .filter(|(_, n)| {
+            n.role() == Ak::MenuItem && ["新建", "打开"].contains(&n.label().unwrap_or(""))
+        })
+        .count();
+    assert_eq!(menu_item_count, 2, "两个菜单项都应进入无障碍树");
+    let menu = open
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Ak::Menu)
+        .map(|(_, n)| n)
+        .expect("菜单");
+    let active = menu.active_descendant().expect("菜单应报活动项");
+    assert!(
+        open.nodes.iter().any(|(id, _)| *id == active),
+        "活动菜单项必须存在于本次树里"
     );
 }
 /// **第二波角色修正**：下拉框/进度条/单选组/菜单/菜单栏 都要报真实语义角色。

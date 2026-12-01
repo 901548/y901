@@ -156,15 +156,25 @@ impl Widget for Checkbox {
                 self.focused = *focused;
                 EventResult::Redraw
             }
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if *modifiers != Modifiers::default() {
                     return EventResult::Ignored;
                 }
                 if matches!(key, Key::Char(' ')) {
+                    // 长按空格不能反复切换勾选状态。
+                    if matches!(event, UiEvent::KeyRepeat { .. }) {
+                        return EventResult::Handled;
+                    }
                     self.toggle();
                     return EventResult::Handled;
                 }
                 EventResult::Ignored
+            }
+            // 读屏器（AccessKit/UIA 的 Toggle）没有"切换"动作，统一发 Click；
+            // 复选框必须把 Click 当成一次点击，而不是只认鼠标坐标。
+            UiEvent::Action { name, .. } if name == "click" => {
+                self.toggle();
+                EventResult::Handled
             }
             _ => EventResult::Ignored,
         }
@@ -317,5 +327,28 @@ mod tests {
         assert!(cb.checked());
         cb.toggle();
         assert!(!cb.checked());
+    }
+
+    #[test]
+    fn accessibility_click_toggles() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let hits = Rc::new(Cell::new(0));
+        let h = hits.clone();
+        let mut cb = Checkbox::new("c", "x", false).on_change(move |_| h.set(h.get() + 1));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let event = UiEvent::Action {
+            name: "click".to_string(),
+            args: y901_ui::json::Json::obj(),
+        };
+
+        assert_eq!(cb.event(&mut ctx, &event), EventResult::Handled);
+        assert!(cb.checked(), "读屏器 Click 应勾选复选框");
+        assert_eq!(hits.get(), 1, "读屏器 Click 应触发一次状态回调");
+
+        assert_eq!(cb.event(&mut ctx, &event), EventResult::Handled);
+        assert!(!cb.checked(), "再次 Click 应取消勾选");
+        assert_eq!(hits.get(), 2);
     }
 }

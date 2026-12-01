@@ -392,7 +392,11 @@ foreach ($f in $docFiles) {
                 param($m)
                 $lineStart = $t.LastIndexOf("`n", [Math]::Min($m.Index, $t.Length - 1))
                 if ($lineStart -lt 0) { $lineStart = 0 }
+                $lineEnd = $t.IndexOf("`n", [Math]::Min($m.Index, $t.Length - 1))
+                if ($lineEnd -lt 0) { $lineEnd = $t.Length }
+                $lineText = $t.Substring($lineStart, $lineEnd - $lineStart)
                 $linePrefix = $t.Substring($lineStart, $m.Index - $lineStart)
+                if ($lineText -match '历史|当轮|旧口径|<!--\s*counts-exempt\s*-->') { return $m.Value }
                 if ($linePrefix -match 'Linux') { return $m.Value }
                 return $rep
             })

@@ -15,7 +15,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use y901_render::soft::SoftBackend;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, RawEvent};
-use y901_ui::{MouseButton, Size, UiTree};
+use y901_ui::{DroppedFile, MouseButton, Size, UiTree};
 
 #[cfg(feature = "a11y")]
 /// 隐藏 DOM 的 ARIA 镜像（feature `a11y`）。
@@ -27,6 +27,8 @@ pub mod input;
 pub mod keys;
 pub mod present;
 pub mod web_clipboard;
+#[cfg(feature = "webgl")]
+pub mod webgl;
 
 pub use bindings::HtmlCanvasElement;
 pub use font_engine::WasmFontEngine;
@@ -45,6 +47,124 @@ pub use web_clipboard::{get_text as clipboard_get_text, set_text as clipboard_se
 /// 这里只做判断，真正的读取/写入留在调用点（纯函数便于单测）。
 fn cursor_needs_write(current: &str, priority: &str, target: &str) -> bool {
     current != target || priority != "important"
+}
+
+thread_local! {
+    /// 最近一次 Fullscreen API 的**异步**拒绝原因。
+    ///
+    /// `requestFullscreen()` / `exitFullscreen()` 返回 Promise，而
+    /// `WindowBackend::set_fullscreen` 是同步接口，不能在这里阻塞。拒绝
+    /// 通过 `Promise.catch` 写进这个槽，验收探针可以读到；下一次请求前清空，
+    /// 避免旧错误伪装成当前状态。
+    static FULLSCREEN_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn record_fullscreen_error(message: String) {
+    FULLSCREEN_ERROR.with(|slot| *slot.borrow_mut() = Some(message));
+}
+
+fn clear_fullscreen_error() {
+    FULLSCREEN_ERROR.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn fullscreen_error() -> Option<String> {
+    FULLSCREEN_ERROR.with(|slot| slot.borrow().clone())
+}
+
+fn js_rejection_text(error: JsValue) -> String {
+    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+}
+
+/// Fullscreen API 的可观察状态。
+///
+/// 这不是 `WindowBackend` 的正式契约，只供浏览器验收探针区分：
+/// - 浏览器不支持（`supported=false`）；
+/// - 已进入 canvas 全屏（`active=true`）；
+/// - 请求已发出但异步失败（`error=Some(...)`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FullscreenStatus {
+    /// 当前文档是否允许 Fullscreen API。
+    pub supported: bool,
+    /// 当前全屏元素是否就是 Y901 canvas。
+    pub active: bool,
+    /// 最近一次异步拒绝原因；`None` = 没有失败。
+    pub error: Option<String>,
+}
+
+/// 读取 Fullscreen API 状态（只读，不触发浏览器行为）。
+pub fn fullscreen_status(canvas: &HtmlCanvasElement) -> FullscreenStatus {
+    let document = canvas.owner_document();
+    let canvas_element: &bindings::Element = canvas.unchecked_ref();
+    let active = document
+        .fullscreen_element()
+        .is_some_and(|element| element.is_same_node(canvas_element));
+    FullscreenStatus {
+        supported: document.fullscreen_enabled(),
+        active,
+        error: fullscreen_error(),
+    }
+}
+
+/// 请求进入/退出 canvas 全屏。
+///
+/// **同步边界**：浏览器 API 返回 Promise，本函数只负责：
+/// 1. 在调用前拦截“浏览器不支持”和“没有用户手势”这两种确定失败；
+/// 2. 发起请求；
+/// 3. 给 Promise 挂一次性的 `catch`，把异步拒绝写入 [`FullscreenStatus::error`]。
+///
+/// 因此返回 `Ok(())` 表示**请求已发出**，不表示 Promise 已经 resolve。
+/// 需要确认最终状态时读 [`fullscreen_status`]。
+pub fn set_fullscreen(canvas: &HtmlCanvasElement, on: bool) -> Result<(), String> {
+    let document = canvas.owner_document();
+    if !document.fullscreen_enabled() {
+        return Err(
+            "当前浏览器/权限策略不允许 Fullscreen API（document.fullscreenEnabled=false）"
+                .to_string(),
+        );
+    }
+
+    let canvas_element: &bindings::Element = canvas.unchecked_ref();
+    let already_active = document
+        .fullscreen_element()
+        .is_some_and(|element| element.is_same_node(canvas_element));
+    if already_active == on {
+        clear_fullscreen_error();
+        return Ok(());
+    }
+
+    if on && bindings::user_activation_is_active() == Some(false) {
+        return Err(
+            "进入全屏必须由用户手势触发（navigator.userActivation.isActive=false）".to_string(),
+        );
+    }
+
+    clear_fullscreen_error();
+    let promise = if on {
+        canvas.request_fullscreen()
+    } else {
+        document.exit_fullscreen()
+    }
+    .map_err(|error| {
+        format!(
+            "{} Fullscreen 调用同步失败：{}",
+            if on { "进入" } else { "退出" },
+            js_rejection_text(error)
+        )
+    })?;
+
+    let action = if on {
+        "requestFullscreen"
+    } else {
+        "exitFullscreen"
+    };
+    let on_rejected = Closure::<dyn FnMut(JsValue)>::once_into_js(move |error: JsValue| {
+        record_fullscreen_error(format!(
+            "{action} 被浏览器拒绝：{}",
+            js_rejection_text(error)
+        ));
+    });
+    let _ = promise.catch(&on_rejected);
+    Ok(())
 }
 
 impl WasmState {
@@ -68,19 +188,31 @@ impl WasmState {
         if let Ok(mut slot) = self.raf.try_borrow_mut() {
             *slot = None;
         }
-        // 2) 卸掉所有 DOM 监听器（Closure 被 drop 时 wasm-bindgen 会摘除 JS 监听）。
+        // 2) 停止观察 canvas 尺寸，再释放回调闭包。
+        self.resize_observer = None;
+        // 3) 卸掉所有 DOM 监听器（Closure 被 drop 时 wasm-bindgen 会摘除 JS 监听）。
         self.listeners.clear();
-        // 3) 把隐藏 input 从 DOM 移除，避免页面上积累。
+        // 4) 把隐藏 input 从 DOM 移除，避免页面上积累。
         if let Some(input_js) = self.ime_input.take() {
             let el: &bindings::Element = input_js.unchecked_ref();
             el.remove();
         }
-        // 4) 释放树与 host（业务层资源随之释放），清空事件队列。
+        // 5) 释放树与 host（业务层资源随之释放），清空事件队列。
         self.tree = None;
         self.host = None;
         self.events.borrow_mut().clear();
-        // 5) 清掉剪贴板缓存：热重启不能把上一实例复制的内容带进新实例。
+        // 6) 清掉剪贴板缓存：热重启不能把上一实例复制的内容带进新实例。
         crate::web_clipboard::reset();
+    }
+
+    /// 请求进入/退出当前 canvas 的全屏。
+    pub fn set_fullscreen(&self, on: bool) -> Result<(), String> {
+        set_fullscreen(&self.canvas, on)
+    }
+
+    /// 读取当前 canvas 的 Fullscreen API 状态。
+    pub fn fullscreen_status(&self) -> FullscreenStatus {
+        fullscreen_status(&self.canvas)
     }
 
     /// **处理回调里只能标记、不能直接做的两件事**：窗口尺寸变化、鼠标光标形状。
@@ -178,6 +310,25 @@ pub struct Listener {
     pub handler: Closure<dyn FnMut(wasm_bindgen::JsValue)>,
 }
 
+/// `ResizeObserver` 的生命周期句柄。
+///
+/// **为什么 observer 与 `Closure` 必须放在一起**：JS 侧的 observer 持有回调引用；
+/// 若 Rust 先释放闭包而 observer 还活着，下一次尺寸变化就会触发
+/// `closure invoked after dropped`。`Drop` 先调用 `disconnect()` 停止通知，
+/// 随后字段再正常释放，因此 `dispose()` 之后不会再有回调进入旧 runtime。
+pub struct ResizeObserverHandle {
+    /// DOM 观察器；`Drop` 时用它断开目标。
+    observer: bindings::ResizeObserver,
+    /// 实际回调闭包。字段本身不被读取，但必须与 observer 同寿命。
+    _callback: Closure<dyn FnMut(JsValue)>,
+}
+
+impl Drop for ResizeObserverHandle {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
+}
+
 /// 浏览器端的全部可变状态。
 ///
 /// 为什么要 `Rc<RefCell<…>>`：`requestAnimationFrame` 的回调必须 `'static`，
@@ -226,10 +377,22 @@ pub struct WasmState {
     ///
     /// 存在理由：点击时要把焦点给它（而不是 canvas），输入法才会启动。
     pub ime_input: Option<wasm_bindgen::JsValue>,
+    /// 当前框架焦点是否落在敏感控件上（决定 IME 桥用 `password` 还是 `text`）。
+    ///
+    /// 浏览器只在 `type=password` 的原生输入框上把 value 从无障碍树中隐去；
+    /// 普通 `type=text` 会在 AXTree 暴露 IME 预编辑串。帧末同步一次即可覆盖
+    /// 点击/Tab 造成的焦点变化。
+    pub focus_sensitive: Rc<std::cell::Cell<bool>>,
     /// 已注册的 DOM 监听器（**持有它们就是保证它们生效**）。
     ///
     /// P0 阶段为空；P1 起向这里压入。
     pub listeners: Vec<Listener>,
+    /// **canvas 自身 CSS 尺寸的观察器**。
+    ///
+    /// `window.resize` 只在窗口变化时触发；侧栏宽度、分栏拖动、折叠面板等
+    /// 改变 canvas 的 CSS 尺寸时并不一定会改变窗口尺寸。没有这层观察，
+    /// Rust 会继续按旧尺寸布局和分配像素，浏览器则把旧位图拉伸到新尺寸。
+    pub resize_observer: Option<ResizeObserverHandle>,
     /// 上一帧的时间戳（毫秒）。
     pub last_frame_ms: f64,
     /// **ARIA 镜像**（feature `a11y`）：canvas 里画的东西对读屏器不存在，
@@ -346,6 +509,12 @@ impl WindowBackend for WasmWindow<'_> {
         self.soft.set_theme(theme)
     }
 
+    /// 浏览器必须走真正的 Fullscreen API；默认 trait 实现的 `Ok(())` 是
+    /// 给 mock / 旧后端的占位，不能让 Web 调用方误以为已经全屏。
+    fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
+        set_fullscreen(self.canvas, on)
+    }
+
     /// 本后端的分阶段统计种类（Web = 纯 CPU + canvas 上屏四段）。
     fn render_stats_backend(&self) -> Option<y901_runtime::render_stats::BackendKind> {
         Some(y901_runtime::render_stats::BackendKind::Web)
@@ -392,7 +561,9 @@ impl WasmState {
             pending_resize: Rc::new(std::cell::Cell::new(false)),
             pending_cursor: Rc::new(std::cell::Cell::new(None)),
             ime_input: None,
+            focus_sensitive: Rc::new(std::cell::Cell::new(false)),
             listeners: Vec::new(),
+            resize_observer: None,
             last_frame_ms: 0.0,
             #[cfg(feature = "a11y")]
             aria,
@@ -427,6 +598,33 @@ fn publish_aria(
     let snapshot = tree.snapshot();
     // 返回 0 是合法结果（整棵树不可见 → 容器被清空），不是错误。
     let _ = mirror.publish(doc, &snapshot);
+}
+
+/// 让 IME 承接 input 的 `type` 跟随框架焦点。
+///
+/// **安全边界**：`type=password` 只保证浏览器无障碍树不暴露 value；
+/// 同源页面脚本仍可通过 `.value` 读到密码框内容，这与原生密码输入框一致。
+/// 非敏感焦点恢复 `text`，否则部分移动端输入法不会正常弹出候选窗。
+fn sync_ime_sensitivity(
+    tree: &UiTree,
+    ime_input: Option<&JsValue>,
+    focus_sensitive: &std::cell::Cell<bool>,
+) {
+    let sensitive = tree
+        .focus()
+        .and_then(|id| tree.find(id))
+        .map(|widget| widget.semantics().sensitive)
+        .unwrap_or(false);
+    if focus_sensitive.replace(sensitive) == sensitive {
+        return;
+    }
+    let Some(input_js) = ime_input else {
+        return;
+    };
+    let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
+    input.set_type(if sensitive { "password" } else { "text" });
+    // 切换 type 时清掉可能残留的预编辑/value；程序化赋值不会触发 input 事件。
+    input.set_value("");
 }
 
 /// 浏览器端运行时。`run` 与 rAF 循环在 S1-b 实现。
@@ -546,8 +744,7 @@ impl WasmRuntime {
 
 /// **keydown 处理器。**
 ///
-/// 抽成函数的理由：P3 起 keydown 要挂在**两个**目标上（canvas 与隐藏 input），
-/// 而 `Closure` 不能 clone，所以必须能生成份本。
+/// 抽成函数的理由：需要一个 `Closure`，而回调里不能借用 `WasmState`。
 ///
 /// **一次按键只发一个事件**：可打印字符（无 ctrl/alt）只发 `Char`；否则发 `KeyDown`。
 /// 两条都发会让 `TextInput` 插两次（`aaddmmiinn`）。
@@ -570,30 +767,49 @@ impl WasmRuntime {
 /// ① `document.activeElement` 是不是我们自己的元素（canvas 或隐藏 input）；
 /// ② 这次事件本身是不是组字产生的（`event.isComposing`）。
 /// 判断逻辑在纯函数 `keys::should_send_keydown` 里（带单测），这里只做取值与投递。
-fn keydown_handler(events: Rc<RefCell<VecDeque<RawEvent>>>) -> Closure<dyn FnMut(JsValue)> {
+fn keydown_handler(
+    events: Rc<RefCell<VecDeque<RawEvent>>>,
+    canvas: JsValue,
+    last_committed: Rc<RefCell<String>>,
+) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+        let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
+        let focus_ours = focus_is_ours(canvas);
+        if focus_ours {
+            // 新的按键意味着用户开始下一次输入；上一次 compositionend 的去重标记
+            // 不能继续吞掉一个碰巧相同的普通字符。
+            last_committed.borrow_mut().clear();
+        }
         let ke: &bindings::KeyboardEvent = val.unchecked_ref();
-        // **极简接线**：不看焦点在哪个元素上，只看两件事——
-        // ① 这次事件是不是输入法组字产生的（`isComposing`）；
-        // ② 它是不是可打印字符（那些由 `input` 事件提交）。
+        // **极简接线**：只看三件事实——
+        // ① 焦点是否在 Y901 自己的 canvas / 隐藏 input；
+        // ② 这次事件是不是输入法组字产生的（`isComposing`）；
+        // ③ 它是不是可打印字符（那些由 `input` 事件提交）。
         let code = ke.code();
         let key = ke.key();
         // **只看事实**：这次事件是不是组字产生的。不看任何自己维护的标志。
         if !keys::should_send_keydown(
+            focus_ours,
             ke.is_composing(),
             &code,
             keys::char_from_dom(&key).is_some(),
-            ke.ctrl_key(),
-            ke.alt_key(),
+            keys::KeydownModifiers {
+                ctrl: ke.ctrl_key(),
+                alt: ke.alt_key(),
+                meta: ke.meta_key(),
+                alt_graph: ke.get_modifier_state("AltGraph"),
+            },
         ) {
             return;
         }
         let mods =
             keys::mods_from_event(ke.ctrl_key(), ke.shift_key(), ke.alt_key(), ke.meta_key());
         if let Some(k) = keys::key_from_dom(&code, &key) {
-            events
-                .borrow_mut()
-                .push_back(RawEvent::KeyDown { key: k, mods });
+            events.borrow_mut().push_back(RawEvent::KeyDown {
+                key: k,
+                mods,
+                repeat: ke.repeat(),
+            });
         }
         // 阻止浏览器默认：Tab 跳焦点、空格滚动、Backspace 返回上一页、
         // 方向键/翻页键滚动页面。**Backspace 尤其重要**：不阻止就会跳转。
@@ -617,6 +833,97 @@ fn keydown_handler(events: Rc<RefCell<VecDeque<RawEvent>>>) -> Closure<dyn FnMut
     })
 }
 
+/// **keyup 处理器**：释放事件独立上报，包含可打印字符。
+fn keyup_handler(
+    events: Rc<RefCell<VecDeque<RawEvent>>>,
+    canvas: JsValue,
+) -> Closure<dyn FnMut(JsValue)> {
+    Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+        let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
+        let focus_ours = focus_is_ours(canvas);
+        let ke: &bindings::KeyboardEvent = val.unchecked_ref();
+        if !keys::should_send_keyup(focus_ours, ke.is_composing()) {
+            return;
+        }
+        let code = ke.code();
+        let key = ke.key();
+        let Some(k) = keys::key_from_dom(&code, &key) else {
+            return;
+        };
+        let mods =
+            keys::mods_from_event(ke.ctrl_key(), ke.shift_key(), ke.alt_key(), ke.meta_key());
+        events
+            .borrow_mut()
+            .push_back(RawEvent::KeyUp { key: k, mods });
+    })
+}
+
+/// **文件拖放处理器**：把浏览器 `File` 元数据变成平台无关的文件列表。
+///
+/// 浏览器安全模型不提供绝对路径，因此这里只填 `files`，`paths` 保持空。
+/// 文本拖放的 `files.length == 0`，直接忽略，避免把普通文字拖动误报成文件。
+fn file_drop_handler(
+    events: Rc<RefCell<VecDeque<RawEvent>>>,
+    canvas_w: Rc<std::cell::Cell<f32>>,
+    canvas_h: Rc<std::cell::Cell<f32>>,
+    dpr: Rc<std::cell::Cell<f32>>,
+) -> Closure<dyn FnMut(JsValue)> {
+    Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+        let ev: &bindings::Event = val.unchecked_ref();
+        // 必须阻止默认行为：否则浏览器会把文件当作“导航到本地文件”。
+        ev.prevent_default();
+
+        let de: &bindings::DragEvent = val.unchecked_ref();
+        let Some(dt) = de.data_transfer() else {
+            return;
+        };
+        let Some(list) = dt.files() else {
+            return;
+        };
+        let count = list.length();
+        if count == 0 {
+            return;
+        }
+        let mut files = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Some(file) = list.item(i) else {
+                continue;
+            };
+            files.push(DroppedFile {
+                name: file.name(),
+                size: file.size().max(0.0) as u64,
+                mime: file.mime_type(),
+            });
+        }
+        if files.is_empty() {
+            return;
+        }
+
+        let me: &bindings::MouseEvent = val.unchecked_ref();
+        let (x, y) = keys::pointer_pos(
+            dpr.get(),
+            canvas_w.get(),
+            canvas_h.get(),
+            me.offset_x() as f32,
+            me.offset_y() as f32,
+        );
+        events.borrow_mut().push_back(RawEvent::FileDrop {
+            paths: Vec::new(),
+            files,
+            x,
+            y,
+        });
+    })
+}
+
+/// `dragenter` / `dragover` 只负责把 canvas 标成合法落点，不产业务事件。
+fn drag_guard_handler() -> Closure<dyn FnMut(JsValue)> {
+    Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+        let ev: &bindings::Event = val.unchecked_ref();
+        ev.prevent_default();
+    })
+}
+
 /// 隐藏 IME `<input>` 的固定 id（统一监听靠它判断焦点）。
 pub const IME_ID: &str = "y901-ime";
 
@@ -625,11 +932,11 @@ fn active_is(id: &str) -> bool {
     active_element_id().as_deref() == Some(id)
 }
 
-/// **焦点是不是在我们自己的元素上**（canvas 或隐藏 input）。
+/// **焦点是不是在我们自己的元素上**（Y901 canvas 或隐藏 input）。
 ///
 /// 剪贴板事件要按这个判定"归不归我们"：页面里可能有别家的 `<input>`，
-/// 在那里按 Ctrl+C 不该走框架的剪贴板路径。
-fn focus_is_ours() -> bool {
+/// 也可能有别的 `<canvas>`，在那里按 Ctrl+C 不该走框架的剪贴板路径。
+fn focus_is_ours(canvas: &bindings::HtmlCanvasElement) -> bool {
     if active_is(IME_ID) {
         return true;
     }
@@ -639,13 +946,14 @@ fn focus_is_ours() -> bool {
     let Some(doc) = window.document() else {
         return false;
     };
-    let Some(el) = doc.active_element() else {
+    let Some(active) = doc.active_element() else {
         return false;
     };
-    el.tag_name().eq_ignore_ascii_case("CANVAS")
+    let canvas: &bindings::Element = canvas.unchecked_ref();
+    active.is_same_node(canvas)
 }
 
-/// **同步**把文本写进系统剪贴板：临时 `input` + `select()` + `execCommand("copy")`。
+/// **同步**把文本写进系统剪贴板：临时 `textarea` + `select()` + `execCommand("copy")`。
 ///
 /// 返回 `true` = 浏览器执行了复制。为何不用 `navigator.clipboard.writeText`：
 /// 它返回 Promise，而调用点在 `set_text`（同步 trait）里；而且非安全上下文下
@@ -663,20 +971,26 @@ fn clipboard_to_system(text: &str) -> bool {
     let Some(body) = doc.body() else {
         return false;
     };
-    // 建一个**屏幕外**的 input：`display:none` 无法 select，必须留在布局里。
-    let element = doc.create_element("input");
+    // 记住复制前焦点：临时元素被移除后浏览器通常把 activeElement 退回 body，
+    // 隐藏 IME input 会因此失焦，后续字符输入和 Ctrl+V 都会失效。
+    let previous = doc.active_element();
+    // 用 textarea 而非 input：input 的 value 清洗会去掉换行，多行 TextArea
+    // 复制出来会变成一行。`display:none` 无法 select，必须留在布局里。
+    let element = doc.create_element("textarea");
     element.set_attribute(
         "style",
         "position:fixed;opacity:0;left:0;top:0;width:1px;height:1px;border:0;padding:0;z-index:-1;",
     );
-    element.set_attribute("value", text);
-    let input: &bindings::HtmlInputElement = element.unchecked_ref();
-    input.set_value(text);
+    let textarea: &bindings::HtmlTextAreaElement = element.unchecked_ref();
+    textarea.set_value(text);
     let _ = body.append_child(&element);
-    input.focus();
-    input.select();
+    textarea.focus();
+    textarea.select();
     let ok = doc.exec_command("copy");
     element.remove();
+    if let Some(previous) = previous.as_ref() {
+        previous.focus();
+    }
     ok
 }
 
@@ -784,6 +1098,19 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
 
     // **当前按住的指针 id**（`None` = 没按住）。三处共用：down 设、move/up/cancel 读。
     let pointer_id: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
+    // **按下时的坐标与按钮**。`pointercancel` 不保证带最后一次 move，
+    // 必须用它补 MouseUp；否则按下后系统手势直接取消会留下永久拖拽态。
+    let press_origin: Rc<std::cell::Cell<Option<(f32, f32, MouseButton)>>> =
+        Rc::new(std::cell::Cell::new(None));
+    // **非主指针**（第二根及以后的手指 / 笔）。
+    //
+    // 框架的输入模型仍只有一套鼠标事件，不能同时表达两个独立指针。以前第二根手指
+    // 按下会覆盖 `pointer_id`，并再发一次 `MouseDown`；任意一根手指抬起又会清掉主指针，
+    // 把单指拖拽变成“第二根手指一碰就断”。这里明确选择：只让第一根手指驱动框架，
+    // 其余指针在 DOM 层被忽略，直到它们自己抬起/取消。
+    //
+    // 这不是完整的多指手势（缩放/旋转仍不提供），但能保证**多指触摸不会破坏单指交互**。
+    let ignored_pointers: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
     // **指针捕获的 canvas 句柄**。
     //
     // 陷阱：wasm-bindgen 的外部类型（`HtmlCanvasElement` 等）**不实现 `Clone`**，
@@ -796,12 +1123,25 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     {
         let evs = Rc::clone(&events);
         let cursor_for = Rc::clone(&state.pending_cursor);
+        let pointer_cell = Rc::clone(&pointer_id);
+        let ignored_for = Rc::clone(&ignored_pointers);
         let canvas_h = Rc::clone(&canvas_h);
         let canvas_w = Rc::clone(&canvas_w);
         let dpr_cell = Rc::clone(&dpr_cell);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             // `PointerEvent` 继承 `MouseEvent`：坐标按结构取，不做 `instanceof`。
             let me: &bindings::MouseEvent = val.unchecked_ref();
+            let pe: &bindings::PointerEvent = val.unchecked_ref();
+            let id = pe.pointer_id();
+            // 主指针按住时，别的手指的 move 不得移动主指针；主指针没按住时，
+            // 仍允许鼠标 hover 更新光标，但已被标记为“非主”的触摸要忽略。
+            if let Some(active) = pointer_cell.get() {
+                if active != id {
+                    return;
+                }
+            } else if ignored_for.borrow().contains(&id) {
+                return;
+            }
             let (mx, my) = keys::pointer_pos(
                 dpr_cell.get(),
                 canvas_w.get(),
@@ -831,7 +1171,6 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let dpr_cell = Rc::clone(&dpr_cell);
         let ime_input_for_focus = ime_input.clone();
         let interacted_for = Rc::clone(&interacted_cell);
-        let input_focus_for = Rc::clone(&input_had_focus_cell);
         let canvas_for_focus = Some(
             canvas_js
                 .clone()
@@ -839,15 +1178,36 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         );
         let capture_for = canvas_for_capture.clone();
         let pointer_cell = Rc::clone(&pointer_id);
+        let press_origin_for = Rc::clone(&press_origin);
+        let ignored_for = Rc::clone(&ignored_pointers);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let me: &bindings::MouseEvent = val.unchecked_ref();
             let Some(button) = keys::button_from_dom(me.button()) else {
                 return; // 侧键（后退/前进）框架没有语义，丢弃
             };
-            // **先捕获指针**：之后 move/up 即使发生在画布外也会路由回画布。
-            // `catch` 过（返回 `Result`）：指针已失效时 JS 会抛，不能让它变成 panic。
             let pe: &bindings::PointerEvent = val.unchecked_ref();
             let id = pe.pointer_id();
+            // 已有一根主指针按住：后续手指只登记、不派发、不抢焦点。
+            // 主指针自己重复 down（少见）也直接丢弃，避免重复 MouseDown。
+            if let Some(active) = pointer_cell.get() {
+                if active != id {
+                    // 第二根手指也必须捕获：否则它在画布外抬起时收不到
+                    // `pointerup`/`pointercancel`，`ignored_pointers` 会永久残留，
+                    // 之后同一 pointerId 复用（部分浏览器会复用）就被误判为忽略。
+                    let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
+                    let _ = canvas.set_pointer_capture(id);
+                    let mut ignored = ignored_for.borrow_mut();
+                    if !ignored.contains(&id) {
+                        ignored.push(id);
+                    }
+                }
+                return;
+            }
+            if ignored_for.borrow().contains(&id) {
+                return;
+            }
+            // **先捕获指针**：之后 move/up 即使发生在画布外也会路由回画布。
+            // `catch` 过（返回 `Result`）：指针已失效时 JS 会抛，不能让它变成 panic。
             // `capture_for` 是 `JsValue`（外部类型不实现 `Clone`，见上面的说明），
             // 用时再转回 `HtmlCanvasElement`。
             let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
@@ -861,6 +1221,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 me.offset_x() as f32,
                 me.offset_y() as f32,
             );
+            press_origin_for.set(Some((px, py, button)));
             evs.borrow_mut().push_back(RawEvent::MouseDown {
                 x: px,
                 y: py,
@@ -879,7 +1240,6 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             if let Some(input_js) = ime_input_for_focus.as_ref() {
                 let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
                 input.focus();
-                input_focus_for.set(true);
             } else if let Some(canvas) = canvas_for_focus.as_ref() {
                 canvas.focus();
             }
@@ -901,15 +1261,27 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let dpr_cell = Rc::clone(&dpr_cell);
         let capture_for = canvas_for_capture.clone();
         let pointer_cell = Rc::clone(&pointer_id);
+        let press_origin_for = Rc::clone(&press_origin);
+        let ignored_for = Rc::clone(&ignored_pointers);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let me: &bindings::MouseEvent = val.unchecked_ref();
             let Some(button) = keys::button_from_dom(me.button()) else {
                 return;
             };
             let pe: &bindings::PointerEvent = val.unchecked_ref();
+            let id = pe.pointer_id();
+            // 只认主指针。第二根手指的 up 只把登记项删掉，不能清空主指针状态。
+            if pointer_cell.get() != Some(id) {
+                let mut ignored = ignored_for.borrow_mut();
+                if let Some(pos) = ignored.iter().position(|p| *p == id) {
+                    ignored.remove(pos);
+                }
+                return;
+            }
             let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
-            let _ = canvas.release_pointer_capture(pe.pointer_id());
+            let _ = canvas.release_pointer_capture(id);
             pointer_cell.set(None);
+            press_origin_for.set(None);
             let (px, py) = keys::pointer_pos(
                 dpr_cell.get(),
                 canvas_w.get(),
@@ -940,22 +1312,26 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 触摸没有"按键"语义，能用左键把状态清干净就够了。
     {
         let evs = Rc::clone(&events);
-        let cursor_for = Rc::clone(&state.pending_cursor);
+        let press_origin_for = Rc::clone(&press_origin);
         let capture_for = canvas_for_capture.clone();
         let pointer_cell = Rc::clone(&pointer_id);
+        let ignored_for = Rc::clone(&ignored_pointers);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let pe: &bindings::PointerEvent = val.unchecked_ref();
-            let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
-            let _ = canvas.release_pointer_capture(pe.pointer_id());
-            if pointer_cell.take().is_none() {
-                return; // 本来就没按住：别凭空造抬起事件
+            let id = pe.pointer_id();
+            if pointer_cell.get() != Some(id) {
+                let mut ignored = ignored_for.borrow_mut();
+                if let Some(pos) = ignored.iter().position(|p| *p == id) {
+                    ignored.remove(pos);
+                }
+                return;
             }
-            if let Some((x, y)) = cursor_for.get() {
-                evs.borrow_mut().push_back(RawEvent::MouseUp {
-                    x,
-                    y,
-                    button: MouseButton::Left,
-                });
+            let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
+            let _ = canvas.release_pointer_capture(id);
+            pointer_cell.set(None);
+            if let Some((x, y, button)) = press_origin_for.take() {
+                evs.borrow_mut()
+                    .push_back(RawEvent::MouseUp { x, y, button });
             }
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
@@ -967,35 +1343,19 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         });
     }
 
-    // ---- contextmenu（右键）：**阻止浏览器菜单**并把右键事件补给框架 ----
+    // ---- contextmenu（右键）：只阻止浏览器菜单 ----
     //
     // 为什么必须有：canvas 上不拦 `contextmenu` 时，右键会弹出浏览器菜单，
-    // 盖住画布；更糟的是菜单关闭后 `mouseup` 可能收不到，拖拽态就卡住了。
-    // 补一对 Right 的 MouseDown/MouseUp，右键菜单类控件在 web 上才有输入。
+    // 盖住画布。
+    //
+    // **不要在这里再合成一对 Right MouseDown/MouseUp**：`pointerdown` /
+    // `pointerup` 已经把它们投递进框架。旧实现补这一对之后，一次右键会得到
+    // 两个 `MouseDown`：
+    //   1. 第一个打开 `ContextMenu` 的浮层；
+    //   2. 第二个命中刚挂上的 `Menu`，按菜单“点击任意处关闭”的规则立刻关掉它。
+    // 真实浏览器表现为“右键闪一下，菜单永远留不住”。阻止默认动作就够了。
     {
-        let evs = Rc::clone(&events);
-        let canvas_h = Rc::clone(&canvas_h);
-        let canvas_w = Rc::clone(&canvas_w);
-        let dpr_cell = Rc::clone(&dpr_cell);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-            let me: &bindings::MouseEvent = val.unchecked_ref();
-            let (x, y) = keys::pointer_pos(
-                dpr_cell.get(),
-                canvas_w.get(),
-                canvas_h.get(),
-                me.offset_x() as f32,
-                me.offset_y() as f32,
-            );
-            evs.borrow_mut().push_back(RawEvent::MouseDown {
-                x,
-                y,
-                button: MouseButton::Right,
-            });
-            evs.borrow_mut().push_back(RawEvent::MouseUp {
-                x,
-                y,
-                button: MouseButton::Right,
-            });
             let ev: &bindings::Event = val.unchecked_ref();
             ev.prevent_default();
         });
@@ -1011,19 +1371,33 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // ---- wheel（必须非被动）----
     {
         let evs = Rc::clone(&events);
+        let wheel_canvas_h = Rc::clone(&canvas_h);
+        let wheel_canvas_w = Rc::clone(&canvas_w);
+        let wheel_dpr = Rc::clone(&dpr_cell);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let we: &bindings::WheelEvent = val.unchecked_ref();
             // WheelEvent 继承 MouseEvent：坐标与修饰键都能从同一个 JS 对象取。
             let me: &bindings::MouseEvent = val.unchecked_ref();
+            let dpr = wheel_dpr.get();
+            let (x, y) = keys::pointer_pos(
+                dpr,
+                wheel_canvas_w.get(),
+                wheel_canvas_h.get(),
+                me.offset_x() as f32,
+                me.offset_y() as f32,
+            );
             let mods =
                 keys::mods_from_event(me.ctrl_key(), me.shift_key(), me.alt_key(), me.meta_key());
             evs.borrow_mut().push_back(RawEvent::Wheel {
-                x: me.offset_x() as f32,
-                y: keys::to_ui_y(canvas_h.get(), me.offset_y() as f32),
-                // **delta 也乘 dpr**：滚动量最终作用在设备像素坐标系里，
-                // 不乘的话 HiDPI 屏上一格滚轮只走一半距离。
-                delta: keys::wheel_delta_from_dom(we.delta_y(), we.delta_mode(), canvas_h.get())
-                    * dpr_cell.get(),
+                x,
+                y,
+                // 坐标与 delta 都统一到设备像素；页模式按 CSS 页高换算后只乘一次 dpr。
+                delta: keys::wheel_delta_from_dom_device(
+                    we.delta_y(),
+                    we.delta_mode(),
+                    wheel_canvas_h.get(),
+                    dpr,
+                ),
                 mods,
             });
             // 阻止页面跟着滚（需配合下面的 passive: false）。
@@ -1055,8 +1429,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // `paste` 正好相反：它写入缓存**早于**控件读缓存（同一帧稍后），所以 Ctrl+V
     // 能拿到浏览器刚给的外部内容 —— 这是浏览器里唯一**同步**读到剪贴板的入口。
     if bindings::global_window().is_some() {
+        let canvas_for_paste = canvas_js.clone();
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-            if !focus_is_ours() {
+            let canvas: &bindings::HtmlCanvasElement = canvas_for_paste.unchecked_ref();
+            if !focus_is_ours(canvas) {
                 return; // 页面里别家的输入框：不归我们
             }
             let ce: &bindings::ClipboardEvent = val.unchecked_ref();
@@ -1087,12 +1463,68 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
 
     // ---- keydown：只发控制键（字符由 `input` 提交）----
     if bindings::global_window().is_some() {
-        let handler = keydown_handler(Rc::clone(&events));
+        let handler = keydown_handler(
+            Rc::clone(&events),
+            canvas_js.clone(),
+            Rc::clone(&last_committed),
+        );
         let target: bindings::EventTarget = global_window_target();
         target.add_event_listener("keydown", &handler);
         listeners.push(Listener {
             target,
             kind: "keydown(window)".to_string(),
+            handler,
+        });
+    }
+
+    // ---- keyup：释放语义（长按手势靠它收尾）----
+    if bindings::global_window().is_some() {
+        let handler = keyup_handler(Rc::clone(&events), canvas_js.clone());
+        let target: bindings::EventTarget = global_window_target();
+        target.add_event_listener("keyup", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "keyup(window)".to_string(),
+            handler,
+        });
+    }
+
+    // ---- 文件拖放：dragenter/dragover 只负责允许 drop，drop 才产事件 ----
+    //
+    // 监听挂在 canvas 上而不是 window：页面里其它区域的文件拖放不归我们。
+    // `dragover` 必须 `preventDefault()`，否则浏览器不会把 canvas 当成合法落点。
+    {
+        let handler = drag_guard_handler();
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        target.add_event_listener("dragenter", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "dragenter".to_string(),
+            handler,
+        });
+    }
+    {
+        let handler = drag_guard_handler();
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        target.add_event_listener("dragover", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "dragover".to_string(),
+            handler,
+        });
+    }
+    {
+        let handler = file_drop_handler(
+            Rc::clone(&events),
+            Rc::clone(&canvas_w),
+            Rc::clone(&canvas_h),
+            Rc::clone(&dpr_cell),
+        );
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        target.add_event_listener("drop", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "drop".to_string(),
             handler,
         });
     }
@@ -1149,6 +1581,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let last_for = Rc::clone(&last_committed);
             let input_for_clear = input_js.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+                if !active_is(IME_ID) {
+                    return; // 组字发在别的输入框上：不归我们
+                }
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
                 let text = ce.data();
                 let el: &bindings::HtmlInputElement = input_for_clear.unchecked_ref();
@@ -1159,6 +1594,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                         text,
                         composition: false,
                     });
+                } else {
+                    last_for.borrow_mut().clear();
                 }
             });
             let target: bindings::EventTarget = global_window_target();
@@ -1177,8 +1614,12 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         // `compositionend` 提交；非组字的 `input` 就是真实输入。
         {
             let evs = Rc::clone(&events);
+            let last_for = Rc::clone(&last_committed);
             let input_for_read = input_js.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+                if !active_is(IME_ID) {
+                    return; // 页面其它元素的 input 事件：不归我们
+                }
                 let ev: &bindings::Event = val.unchecked_ref();
                 if ev.is_composing() {
                     return;
@@ -1186,9 +1627,16 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 let el: &bindings::HtmlInputElement = input_for_read.unchecked_ref();
                 let text = el.value();
                 if text.is_empty() {
+                    last_for.borrow_mut().clear();
                     return;
                 }
                 el.set_value("");
+                // compositionend 已经提交过同一个串：浏览器随后补发的 input
+                // 只是同一笔提交的回声，必须丢弃；标记只消费一次。
+                let committed = std::mem::take(&mut *last_for.borrow_mut());
+                if keys::is_duplicate_commit(&committed, &text) {
+                    return;
+                }
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text,
                     composition: false,
@@ -1219,10 +1667,34 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         }
     }
 
+    // ---- canvas 自身 CSS 尺寸：ResizeObserver ----
+    //
+    // 只监听 `window.resize` 会漏掉"窗口没变、canvas 容器变了"的情况：
+    // 侧栏宽度、分栏拖动、折叠面板都会改变 `clientWidth/clientHeight`，
+    // 但不派发 window resize。这里只置待处理标志，真正的读取尺寸、重建缓冲、
+    // 重排都在帧首 `apply_pending()` 里做，避免在 DOM 回调中借用 `WasmState`。
+    {
+        let pending = Rc::clone(&state.pending_resize);
+        let callback = Closure::<dyn FnMut(JsValue)>::new(move |_entries: JsValue| {
+            pending.set(true);
+        });
+        // 老浏览器没有 `ResizeObserver` 时 `new` 会抛异常；`catch` 绑定把它变成
+        // `Err`，保留下面的 window resize 回退，不让应用起不来。
+        if let Ok(observer) = bindings::ResizeObserver::new(&callback) {
+            let canvas: &bindings::Element = state.canvas.unchecked_ref();
+            observer.observe(canvas);
+            state.resize_observer = Some(ResizeObserverHandle {
+                observer,
+                _callback: callback,
+            });
+        }
+    }
+
     // ---- window resize（P4）----
     //
-    // 挂在 **window** 上而不是 canvas：画布自身尺寸不变时，是窗口变化才会引起
-    // `clientWidth/Height` 变化（页面 CSS 里 canvas 是 100%。）
+    // 保留这条路径有两个作用：① 旧浏览器没有 ResizeObserver 时回退；
+    // ② DPR 变化（跨屏拖动、浏览器缩放）不一定改变元素 CSS 尺寸，但会改变
+    // 设备像素尺寸，需要重新读取 `devicePixelRatio`。
     if let Some(win) = bindings::global_window() {
         let pending = Rc::clone(&state.pending_resize);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
@@ -1245,11 +1717,13 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 判定用纯函数 `keys::should_refocus`（带单测）。
     if let Some(win) = bindings::global_window() {
         let input_js = ime_input.clone();
-        let interacted_for = Rc::clone(&interacted_cell);
         let had_focus_for = Rc::clone(&input_had_focus_cell);
+        let canvas_for_blur = canvas_js.clone();
         let on_blur = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
-            // blur 时记下"刚刚焦点还在我们这里吗"，供随后的 focus 判定用。
-            had_focus_for.set(interacted_for.get());
+            // **看真实焦点，不看"是否交互过"**：用户点了页面外部 input 再切标签，
+            // interacted 仍为 true，但焦点早已不属于 Y901，回来时不能抢。
+            let canvas: &bindings::HtmlCanvasElement = canvas_for_blur.unchecked_ref();
+            had_focus_for.set(focus_is_ours(canvas));
         });
         let win_js: JsValue = win.clone();
         let win_target: bindings::EventTarget = win_js.unchecked_into();
@@ -1335,6 +1809,8 @@ pub fn schedule_frame(state: Rc<RefCell<WasmState>>) {
                 host,
                 events,
                 last_frame_ms,
+                ime_input,
+                focus_sensitive,
                 aria,
                 aria_doc,
                 ..
@@ -1348,6 +1824,8 @@ pub fn schedule_frame(state: Rc<RefCell<WasmState>>) {
                 host,
                 events,
                 last_frame_ms,
+                ime_input,
+                focus_sensitive,
                 ..
             } = &mut *s;
             // dt 来自 rAF 时间戳（毫秒）；首帧默认 16ms。
@@ -1373,6 +1851,7 @@ pub fn schedule_frame(state: Rc<RefCell<WasmState>>) {
                     &evs,
                     std::time::Duration::from_millis(dt_ms as u64),
                 );
+                sync_ime_sensitivity(tree, ime_input.as_ref(), focus_sensitive.as_ref());
                 // 推 ARIA 与推帧同步：上屏后立刻让隐藏 DOM 与画面一致。
                 #[cfg(feature = "a11y")]
                 if let Ok(stats) = stats.as_ref() {

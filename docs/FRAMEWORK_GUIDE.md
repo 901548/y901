@@ -851,13 +851,21 @@ if need_layout || external > 0 || structural {
 **已知语义耦合**：`focusable()` 同时决定"能否进 Tab 序列"和"能否被 `set_focus` 接受"。
 如果将来出现"代码聚焦但不进 Tab"的需求（比如模态内自动聚焦一个不可 Tab 的节点），
 需要引入 `programmatically_focusable()` 之类的第二开关。当前没有这种需求，所以不拆。
+
+**焦点变化必须标脏**：`set_focus` 在接受旧/新焦点变化后，会同时 `invalidate`
+旧焦点节点与新焦点节点。不要假设调用方还会补一次标脏：框架内的 Tab / Shift+Tab
+遍历不会命中某个控件，因而没有其它脏区来源。Web 端一旦整帧无脏区就会跳过 Present，
+不但焦点高亮不更新，隐藏 ARIA 镜像也不会发布。回归测试在
+`crates/y901-widgets/tests/focus_tab.rs`。
+
 ## §30 密码输入的安全契约
 
-`TextInput::password(true)` 时，`semantics()` 的**所有文本字段必须 mask**，
-且 `sensitive = true`：
+`TextInput::password(true)` 与 `TextArea::password(true)` 都适用同一条安全契约：
+`semantics()` 的**所有文本字段必须 mask**，且 `sensitive = true`：
 
-- `label`：`"password"`（不显示原文）；
+- `label`：显式 `.label(..)` 原样保留；未命名时回退为 `"password"`（不显示原文）；
 - `value`：`"*".repeat(chars().count())`（按**字符数**，不是字节数——"中"是 1 个 `*`）；
+  `TextArea` 保留结构换行，因此多行值形如 `"****\n**"`；
 - `state("text")`：同 `value`；
 - `sensitive`：`true`；
 - `cursor` / `anchor` / `len`：**保留**（长度已通过 `*` 的数暴露，这是有意接受的）；
@@ -870,7 +878,10 @@ if need_layout || external > 0 || structural {
 
 - 正文每个字符（**含空格**）画 `*`——空格也要画，否则长度不可见；
 - IME 预编辑串同样 mask（否则中文输入法会把明文画在光标处）；
-- 光标 / 选区 / 点击位置仍按**原文本坐标**计算，交互完全不变。
+- 软换行、光标、选区与点击命中都按**实际画出的 `*` 宽度**计算；
+  用明文宽度会让星号换行位置与点击落点分叉（CJK 尤其明显）；
+- 运行时切换用 `set_password(bool)`；它会把控件标脏并触发重新软换行，
+  宿主仍需按常规做 `invalidate(id)`。
 
 **复制粘贴**：密码框的 `Ctrl+C` / `Ctrl+V` **保持正常**——用户从密码管理器
 粘贴密码是常见操作，禁止粘贴会让密码管理器不可用。密码框的语义是"隐藏显示"，

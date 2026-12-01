@@ -211,6 +211,11 @@ impl Widget for Button {
                 ctx.emit_app(self.command.clone(), self.args.clone());
                 EventResult::Redraw
             }
+            // 长按不能重复发命令：自动重复只对导航键有意义。
+            UiEvent::KeyRepeat {
+                key: y901_ui::Key::Enter | y901_ui::Key::Char(' '),
+                ..
+            } => EventResult::Handled,
             UiEvent::MouseDown { pos, .. } if self.inside(*pos) => {
                 self.pressed = true;
                 ctx.request_focus(self.id.clone());

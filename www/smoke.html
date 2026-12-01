@@ -21,17 +21,38 @@
   <script type="module">
     import init, { y901_start, y901_clipboard_probe } from './pkg/y901_shell.js';
 
-    // 把实测到的背存储尺寸、dpr 与剪贴板缓存写进 `document.title`：
-    // 无头浏览器用 `--dump-dom` 就能读到，不需要 CDP / puppeteer。
-    function report(tag, clip) {
-      const c = document.getElementById('y901-canvas');
+    // 把实测到的背存储尺寸、dpr 与剪贴板缓存写进 `document.title`。
+    // 动态 resize 必须靠真实渲染帧，所以由 CDP 探针按真实时间读取；
+    // `--dump-dom` 不推进 rAF / ResizeObserver，不能用于这一项。
+    function report(tag, clip, initialW, initialH, resizedW, resizedH, resize) {
       document.title =
-        `SMOKE ${tag} W=${c.width} H=${c.height} DPR=${window.devicePixelRatio} CLIP=${clip ?? 'none'}`;
+        `SMOKE ${tag} W=${initialW} H=${initialH} DPR=${window.devicePixelRatio} ` +
+        `CLIP=${clip ?? 'none'} RW=${resizedW} RH=${resizedH} RESIZE=${resize}`;
+    }
+
+    // 轮询到目标背存储尺寸，供 ResizeObserver 验收使用。
+    // 用定时器轮询，不依赖测试页自己的 rAF 续体；CDP 探针按真实时间等待。
+    function waitForCanvasSize(canvas, width, height, maxTicks, done) {
+      let ticks = 0;
+      function check() {
+        if (canvas.width === width && canvas.height === height) {
+          done(true);
+          return;
+        }
+        ticks += 1;
+        if (ticks >= maxTicks) {
+          done(false);
+          return;
+        }
+        setTimeout(check, 16);
+      }
+      setTimeout(check, 16);
     }
 
     try {
       await init({ module_or_path: './pkg/y901_shell_bg.wasm' });
       y901_start();
+      const canvas = document.getElementById('y901-canvas');
 
       // ---- 剪贴板链路验收：合成一个 paste 事件，再回读 Rust 侧缓存 ----
       //
@@ -40,7 +61,6 @@
       // 真正的 Ctrl+V 走的是同一条路径（区别只在事件是浏览器发的还是我们合成的）。
       let clip = 'none';
       try {
-        const canvas = document.getElementById('y901-canvas');
         canvas.focus(); // `focus_is_ours()` 要求焦点在 canvas 或隐藏 input 上
         const dt = new DataTransfer();
         dt.setData('text/plain', 'PASTED-8731');
@@ -50,9 +70,31 @@
         clip = 'error:' + (e && (e.message || e));
       }
 
-      // `apply_pending()` 在**第一帧**里才同步尺寸，所以等两帧再报。
-      requestAnimationFrame(() => requestAnimationFrame(() => report('OK', clip)));
-      setTimeout(() => report('LATE', clip), 3000);
+      // `apply_pending()` 在**第一帧**里才同步尺寸，所以先等首帧到 800x600，
+      // 再改 CSS；否则会把 HTML 上的 400x300 当成初值。
+      setTimeout(() => {
+        waitForCanvasSize(canvas, 800, 600, 180, () => {
+          const initialW = canvas.width;
+          const initialH = canvas.height;
+
+          // 只改 CSS 尺寸，window 尺寸不变：这条路径专门验证 ResizeObserver。
+          // dpr=2 时 CSS 320x200 应对应背存储 640x400。
+          canvas.style.width = '320px';
+          canvas.style.height = '200px';
+          waitForCanvasSize(canvas, 640, 400, 180, (resized) => {
+            const resize = resized ? 'OK' : 'TIMEOUT';
+            const resizedW = canvas.width;
+            const resizedH = canvas.height;
+            const reportAll = (tag) => report(
+              tag, clip, initialW, initialH, resizedW, resizedH, resize
+            );
+
+            // LATE 只是兜底；CDP 探针通常在 OK 出现后立即返回。
+            reportAll('OK');
+            setTimeout(() => reportAll('LATE'), 3000);
+          });
+        });
+      }, 0);
     } catch (e) {
       document.title = `SMOKE FAIL ${e && (e.message || e)}`;
     }

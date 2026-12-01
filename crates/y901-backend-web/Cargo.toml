@@ -30,3 +30,5 @@ default-target = "wasm32-unknown-unknown"
 [features]
 # 给 canvas 挂一份隐藏的 ARIA 镜像 DOM（读屏器可见）。
 a11y = ["dep:y901-a11y"]
+# 可选 WebGL2 纹理上屏。默认关；启用后若 WebGL2 不可用自动回退 2D。
+webgl = []

@@ -82,6 +82,27 @@ impl Switch {
     fn toggle(&mut self) {
         self.checked = !self.checked;
     }
+
+    /// 鼠标、键盘与读屏器共用的切换路径：切状态 + 启动滑块动画 + 发命令。
+    ///
+    /// 三条输入路径必须走同一段逻辑，否则读屏器操作会出现"状态变了但没动画 /
+    /// 没通知应用"的不一致。
+    fn toggle_with_animation(&mut self, ctx: &mut EventCtx) {
+        self.toggle();
+        let to = if self.checked { 1.0 } else { 0.0 };
+        self.anim_from = 1.0 - to; // 从对立端开始
+        let anim = y901_ui::animation::Animate::new(
+            self.anim_from,
+            to,
+            std::time::Duration::from_millis(SLIDE_MS),
+            y901_ui::animation::Easing::EaseOutCubic,
+        );
+        ctx.start_animation(
+            y901_ui::animation::key_of(&format!("{}-slide", self.id)),
+            anim,
+        );
+        self.emit(ctx);
+    }
 }
 
 impl Switch {
@@ -140,44 +161,26 @@ impl Widget for Switch {
         match event {
             UiEvent::MouseUp { pos, .. } if self.rect.contains(*pos) => {
                 ctx.request_focus(self.id.clone());
-                self.toggle();
-                // 滑块过渡：开 → from 0 到 1；关 → from 1 到 0。
-                // 走框架动画系统（EventCtx::start_animation → UiTree::animate →
-                // 每帧快照 → render 里 ctx.animation(key) 读进度）。
-                let to = if self.checked { 1.0 } else { 0.0 };
-                self.anim_from = 1.0 - to; // 从对立端开始
-                let anim = y901_ui::animation::Animate::new(
-                    1.0 - to,
-                    to,
-                    std::time::Duration::from_millis(SLIDE_MS),
-                    y901_ui::animation::Easing::EaseOutCubic,
-                );
-                ctx.start_animation(
-                    y901_ui::animation::key_of(&format!("{}-slide", self.id)),
-                    anim,
-                );
-                self.emit(ctx);
+                // 滑块过渡：走框架动画系统（EventCtx::start_animation →
+                // UiTree::animate → 每帧快照 → render 里 ctx.animation(key)）。
+                self.toggle_with_animation(ctx);
                 EventResult::Redraw
             }
-            UiEvent::Key { key, .. }
+            UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. }
                 if matches!(key, y901_ui::Key::Enter) || matches!(key, y901_ui::Key::Char(' ')) =>
             {
-                self.toggle();
+                // 长按开关不能反复切换。
+                if matches!(event, UiEvent::KeyRepeat { .. }) {
+                    return EventResult::Handled;
+                }
                 // **键盘切换也要发动画**：否则 Enter/Space 是硬跳，鼠标却是平滑过渡，
                 // 同一控件两种行为不一致（component_audit 的测试就是抓这个）。
-                let to = if self.checked { 1.0 } else { 0.0 };
-                self.anim_from = 1.0 - to;
-                let anim = y901_ui::animation::Animate::new(
-                    1.0 - to,
-                    to,
-                    std::time::Duration::from_millis(SLIDE_MS),
-                    y901_ui::animation::Easing::EaseOutCubic,
-                );
-                ctx.start_animation(
-                    y901_ui::animation::key_of(&format!("{}-slide", self.id)),
-                    anim,
-                );
-                self.emit(ctx);
+                self.toggle_with_animation(ctx);
+                EventResult::Redraw
+            }
+            // 读屏器把"切换"映射成 Click（AccessKit 没有 Toggle 动作）。
+            UiEvent::Action { name, .. } if name == "click" => {
+                self.toggle_with_animation(ctx);
                 EventResult::Redraw
             }
             _ => EventResult::Ignored,
@@ -315,5 +318,27 @@ mod tests {
             "switch 应暴露 toggle，实测 {:?}",
             acts.iter().map(|a| a.name.clone()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn accessibility_click_toggles_starts_animation_and_emits_command() {
+        let mut sw = Switch::new("s", false).command(y901_ui::Command::app(
+            "switch:toggle",
+            y901_ui::json::Json::Null,
+        ));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let event = UiEvent::Action {
+            name: "click".to_string(),
+            args: y901_ui::json::Json::obj(),
+        };
+
+        assert_eq!(sw.event(&mut ctx, &event), EventResult::Redraw);
+        assert!(sw.checked(), "读屏器 Click 应打开开关");
+        assert_eq!(ctx.anim_requests.len(), 1, "读屏器切换也应启动滑块动画");
+        assert_eq!(ctx.commands.len(), 1, "读屏器切换应通知应用");
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(sw.event(&mut ctx, &event), EventResult::Redraw);
+        assert!(!sw.checked(), "再次 Click 应关闭开关");
     }
 }

@@ -72,7 +72,12 @@ foreach ($exe in $exes) {
 }
 
 function Hash-Names($names) {
-    $joined = (($names | Sort-Object) -join "`n")
+    # **必须用 ordinal 排序**：`Sort-Object` 受当前 shell / 区域文化影响，
+    # 同一组纯 ASCII 测试名在 Windows PowerShell 5.1 与 PowerShell 7 下可能顺序不同，
+    # 哈希随之外壳而异（实测 y901_render 在 gate 里稳定假红）。
+    $sorted = [string[]]@($names)
+    [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    $joined = ($sorted -join "`n")
     $sha = [System.Security.Cryptography.SHA256]::Create()
     (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($joined)) | ForEach-Object { $_.ToString('x2') }) -join '')
 }
@@ -89,7 +94,9 @@ if ($Update) {
                '# format: <binary> <count> <sha256 of sorted test names>',
                '# Regenerate: pwsh -File scripts/check-test-inventory.ps1 -Update',
                '')
-    foreach ($b in ($groups.Keys | Sort-Object)) {
+    $sortedBins = [string[]]@($groups.Keys)
+    [Array]::Sort($sortedBins, [System.StringComparer]::Ordinal)
+    foreach ($b in $sortedBins) {
         $lines += ("{0} {1} {2}" -f $b, $groups[$b].Count, (Hash-Names $groups[$b]))
     }
     [System.IO.File]::WriteAllText($inv, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))

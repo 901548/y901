@@ -30,8 +30,8 @@ y901-shell ──> y901-backend-win32 ──> y901-runtime ──> y901-ui
 
 - `y901-ui` **零外部依赖**：它只依赖内部 crate `y901-core`（用于布局原语 `IntervalSet`）。
   这不是洁癖，而是测试策略的地基：
-  Windows 工作区测试运行记录（2026-11-22 复测）为 1471 项通过、71 项忽略（221 个测试目标）。
-  Linux 2026-11-29 记录为 1388 项通过、35 项忽略（221 个测试目标，见 `docs/evidence/linux-numbers.txt`）。
+  Windows 工作区测试运行记录（2026-12-01 复测）为 1548 项通过、71 项忽略（225 个测试目标）。
+  Linux 2026-12-01 记录为 1507 项通过、35 项忽略（225 个测试目标，见 `docs/evidence/linux-numbers.txt`）。
   这些是带日期的平台证据，不代表每次提交均重新执行；绝大多数测试无需窗口、GPU、PTY。
 - **`y901-backend-win32` 与 `y901-shell` 都直接依赖 `windows-sys`**（grep 可验证；前者用于窗口/渲染，后者用于命令行与磁盘操作）。
 - `y901-runtime` 单独存在的原因：`Host::policy()` 需要 `y901_agent::Policy`，
@@ -240,7 +240,9 @@ tree.has_popup();
 2. **摆放不越界**：用 `place_popup(anchor, size, viewport)`，
    下方放不下向上翻转、右侧放不下向左平移；
 3. **事件最高优先级**：命中浮层 → 直接派给它；`MouseDown` 在外部 → 关闭全部浮层并消耗；
-4. **关闭必标脏**：`close_popup` / `close_all_popups` 会把浮层原位置加进脏区。
+4. **关闭必标脏**：`close_popup` / `close_all_popups` 会把浮层原位置加进脏区；
+5. **焦点进入可操作内容**：打开后若浮层里有可聚焦控件，焦点交给第一个；
+   键盘 / 文本 / 动作事件路由到该控件，关闭时还给触发前的焦点。
 
 ### 12.1 在事件里弹出（推荐）
 
@@ -284,12 +286,19 @@ impl Widget for FileTable {
 | 内容自关 | 浮层内容 `is_open() == false` → 浮层层自动撞掉 |
 | 命中/绘制一致 | 同一个 `rect`（`place_popup` 结果） |
 | 语义树 | 已合并进 `snapshot()` |
-| 焦点作用域 | 模态时 Tab 只在浮层内循环，关闭后恢复原焦点 |
+| 焦点作用域 | 打开时有可聚焦内容即取得焦点；模态时 Tab 只在浮层内循环；关闭后恢复原焦点 |
 
 `Layer` 与 `deferred` 回放已删除：绘制顺序就是**树序**（父先子后、兄弟按序），
 “画在所有东西之上”由 `UiTree::popups`（树外、最后画）提供。
 
-### 12.3 模态浮层的焦点作用域（已实现）
+### 12.3 浮层焦点契约（已实现）
+
+所有浮层打开后都会把焦点交给内部第一个可聚焦控件（没有可聚焦内容则保持原焦点）。
+这是键盘可达性的硬前提：`UiTree` 的键盘路由只认焦点节点，焦点不进去，菜单与下拉框
+就永远收不到 `↑/↓/Enter`。关闭时统一通过 `Popup::prev_focus` 还给触发控件。
+
+**非模态**浮层同样取得焦点，但**不限制 Tab**；只有模态浮层才把 Tab 循环锁在内部。
+“取得焦点”与“限制焦点”是两件事，不能混成一个条件。
 
 `open_modal_popup` / `request_modal_popup` 打开后：
 
@@ -303,6 +312,13 @@ impl Widget for FileTable {
 
 实现要点：`set_focus` 对浮层内的 id 走独立路径（它们不在树里，
 没有 `find_path`），且不受 `modal_root` 限制。
+
+`Dialog` 自己是焦点停靠点：只含文本/按钮的对话框打开后也能直接接收键盘。
+按钮条以 `dlg#buttonN` 虚拟 `button` 子节点进入语义树，当前按钮通过
+`active_descendant` 标记；`←/→` 循环选择，`Enter`/Space 提交当前按钮，
+`Escape` 关闭但**不误发按钮命令**。`Semantics::modal` 的 `Some(true)` 会同步到
+ARIA `aria-modal` 与 AccessKit 的 modal 状态；没有可恢复目标时关闭浮层会显式
+清空焦点，避免留下悬空 id。
 
 ### 12.4 层与模态彻底解耦（已完成）
 
@@ -435,23 +451,16 @@ let list = ListView::new("chat", 24.0)
 
 ## 已支持：`TextStyle.size` 的 per-text 字号（soft 与 D3D 两后端均已实现）
 
-- **并非未实现**：
-  - `TextMetrics::measure_text`（`soft.rs:316` / `backend/mod.rs:654`）**读 `style.size`**；
-  - `TextMetrics::line_height`（`soft.rs:323` / `backend/mod.rs:659`）**读 `style.size`**；
-  - **但 `RenderCtx::draw_text`（`soft.rs:646` / `backend/mod.rs:962`）不读** ——
-    两处直接用 `self.cell`（引擎的唯一字号 cell）。
-- **后果**：`TextStyle::size(px)`、`TextLabel::size(px)`、`InlineStyle::size(px)`
-  **只会改变布局占位**；字仍然按引擎默认字号绘制。
-- **原因**：引擎只光栅化一套字号的字形（`MyFontEngine::new(data, size_px, cell)`）。
-  按任意 `size` 绘制需要"多字号光栅化"（每个字号都有真实字形，而非把默认字号拉伸）。
-- **影响（下游应用）**：此前设置的分组标题 18px / 表头 13px 在**视觉上未生效** ——
-  分组标题仍按 16px 画（只是布局预留了 18px 高）；
-  更麻烦的是**表头预留了 13px 高却按 16px 画 → 文字可能被上下裁掉**。
-  （`bold` 是**真的**：`draw_text` 读 `style.bold`，所以加粗那部分视觉生效。）
-- **修复方向**：多字号光栅化（`draw_text` 按 `style.size` 取/生成字形）。
-  已有前提：自研光栅化器 `rasterize_glyph_phased(data, ch, size, phase)`
-  **本就接受字号参数**，图集缓存 key 已是 `(char, phase)` 元组 ——
-  **加一个尺寸维度即可**，不需要新的字体轮廓访问路径。
+- **已完成**：`TextStyle.size(px)` / `TextLabel::size(px)` / `InlineStyle::size(px)`
+  会同时影响布局和字形。`measure_text`、`line_height` 与 `draw_text` 都读取
+  `style.size`；默认 `None` 仍走原来的 cell 路径，像素基线不变。
+- **soft**：`style.size = Some(px)` 时走 `draw_text_sized`，按 `px * map_scale()`
+  调 `glyph_at_size(ch, px)` 重新光栅化并 1:1 绘制。
+- **D3D**：`backend/mod.rs::draw_text` 在同一条件下走对应的 `draw_text_sized`，
+  `TextEngine` 图集缓存 key 已包含字号；两个后端不再存在“布局用 13px、字形用 16px”
+  的分裂。
+- **图集细节**：`MyFontEngine::glyph_at_size` 对非基准字号**不生成 mip**
+  （mip 的级尺寸按基准字号算，不适用于其他字号），避免双重缩放。
 
 ### 为何选方案①（引擎内多字号）而不是方案②（后端多引擎）
 
@@ -468,20 +477,6 @@ let list = ListView::new("chat", 24.0)
   新增 `MyFontEngine::glyph_at_size(ch, px)`；`FontEngine` trait 加默认实现（委托 `glyph`，
   所以默认字号路径**逐像素不变**）。
   `glyph_at_size` 对非基准字号**不生成 mip**（mip 的级尺寸按基准字号算，不适用于其他字号）。
-- **待做**：两后端 `draw_text` 改用 `glyph_at_size` + `cell_metrics_for(px)`（尚未生效）。
-
-#### 当前状态（中间态，待 D3D 补齐）
-
-- **soft 后端：已支持 per-text 字号。**
-  `draw_text` 在 `style.size` 为 `Some(px)` 时走 `draw_text_sized`：
-  `px_final = px * map_scale()`，按该字号**重新光栅化**（`glyph_at_size`）并 1:1 绘制。
-  `size: None` 仍走**原路径**（106 行逐字未动）。
-- **D3D 后端：已支持。** `draw_text` 在 `style.size = Some(px)` 时转 `draw_text_sized`
- （`px_final = px * map_scale()`，按该字号重新光栅化 `glyph_at_size` 后 1:1 绘制）。
-- **临时分裂**：**软渲染下** 18/13 字号生效；**D3D 下**仍按默认字号画。D3D 完成后分裂消失。
-- **重要：多数下游应用主路径是 D3D** —— 用户当前看到的行为**与改动前一致**（D3D 不支持字号），
-  **这不是回归**，而是"能力先落软渲染侧"。
-- **待做**：D3D 中改 `TextEngine`（缓存 key 加字号 + `glyph_run_analysis` 接受 size + 覆写 `glyph_at_size`）+ `backend/mod.rs::draw_text` 同源分支。
 
 #### 技术债：`push_glyph_sized` 的 `#[allow(clippy::too_many_arguments)]`
 
@@ -609,9 +604,10 @@ let list = ListView::new("chat", 24.0)
 - **现象**：用 PostMessage(WM_LBUTTONDOWN/WM_LBUTTONUP) 向**未激活**窗口合成点击时，
   事件经常根本到不了控件（实测 ComboBox：312 条 Tick 日志，**0 条 MouseUp** 日志），
   于是"点开下拉 → 选中某项"的视觉验证无法完成。
-- **影响范围**：只影响**依赖鼠标交互的视觉验证**（目前是 ComboBox 的选中回填）。
-  **不影响组件代码正确性** —— combo_box::tests::popup_writes_selection_back_to_combo
-  已覆盖完整链路（popup 写 shared → Tick 吸收 → selected 更新 → 回调恰好触发一次）。
+- **影响范围**：只影响**依赖合成鼠标事件的桌面视觉验证**。不影响组件契约；
+  Web 已有真实 Chrome 的 ComboBox 键盘 e2e，桌面组件测试也覆盖完整链路：
+  popup 写 shared → **焦点恢复 / Tick / MouseUp** 吸收 → selected 更新 →
+  回调恰好触发一次。焦点恢复这条最关键：Web 的 rAF 帧步不广播 `Tick`。
 - **正确做法（待实施）**：合入前先 SetForegroundWindow(hwnd) 并处理 WM_ACTIVATE，
   或改用 SendInput（走真实输入队列）而不是 PostMessage（投递到窗口消息队列）。
 - **记录时间**：2026-11-14，提交 adcaab / df0331 时记录。

@@ -7,7 +7,7 @@
 # 用法：
 #   powershell -NoProfile -File scripts/check-release-readiness.ps1
 #   powershell -NoProfile -File scripts/check-release-readiness.ps1 -SkipGate   # 快速跑（跳过全量门禁）
-#   powershell -NoProfile -File scripts/check-release-readiness.ps1 -Online     # CI/无本地缓存
+#   powershell -NoProfile -File scripts/check-release-readiness.ps1 -Online     # CI/无本地缓存；发布前建议显式使用
 #
 # 退出码：0 = 自动项全绿（人工项仍会列出）；1 = 有自动项失败。
 # **它不会发布任何东西**，也不打 tag、不推送。
@@ -80,9 +80,21 @@ if ($SkipPackaging) {
 }
 
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
-    & cargo deny check 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { Record 'cargo deny check' 'PASS' }
-    else { Record 'cargo deny check' 'FAIL' '见 cargo deny 输出' }
+    $denyArgs = @('deny')
+    if (-not $Online) { $denyArgs += '--offline' }
+    $denyArgs += 'check'
+    $denyOut = & cargo @denyArgs 2>&1
+    $denyCode = $LASTEXITCODE
+    if ($denyCode -eq 0) {
+        $denyNote = if ($Online) {
+            ''
+        } else {
+            '本地 advisory DB（--offline，可能过期；发布前建议加 -Online）'
+        }
+        Record 'cargo deny check' 'PASS' $denyNote
+    } else {
+        Record 'cargo deny check' 'FAIL' (($denyOut | Select-Object -Last 6) -join ' ')
+    }
 } else {
     Record 'cargo deny check' 'SKIP' 'cargo-deny 未安装：cargo install cargo-deny --version 0.21.0'
 }
@@ -145,12 +157,13 @@ if ($null -ne $published) {
     Record 'crates.io 上是否已有该版本' 'SKIP' '查不到（无网络或被限流）'
 }
 
-# 无障碍验收：拆成"机器能验的"与"只能人做的"两半。
+# 无障碍验收：拆成"语义树"、"实机播报"与"人耳主观听感"三层。
 #
 # 读屏器读的就是 UIA/AT-SPI 树，那棵树可以用 UIAutomationClient（或 AT-SPI 客户端）
 # 程序化读出来 —— 所以"它要念什么"不必靠人耳。2026-11-28 就是这么做的一遍，
 # 抓到 7 个真实缺陷（见 STATUS「续十」）。取证文件存在且新鲜 = 机器半过了。
 $a11yLogs = @(Get-ChildItem (Join-Path $root 'docs\evidence\cross-platform') -Filter 'a11y-*.log' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notlike 'a11y-nvda-*' } |
     Sort-Object LastWriteTime -Descending)
 if ($a11yLogs.Count -gt 0) {
     $a11yNewest = $a11yLogs[0]
@@ -163,7 +176,29 @@ if ($a11yLogs.Count -gt 0) {
 } else {
     Record '无障碍树取证（机器，UIA/AT-SPI）' 'BLOCKED' '没有 a11y-*.log 取证：按 A11Y_ACCEPTANCE.md 跑一遍 UIA 树 dump'
 }
-Record '讲述人/NVDA 实际播报（人工）' 'BLOCKED' '机器只能证明"要念的内容"正确；语音引擎念得对不对要真人听'# Linux 验收：Windows 跑不了，但可以查**证据文件是否新鲜**（7 天内 = 可接受）。
+
+# 实机播报：真实 NVDA + UIA 动作 + 默认扬声器 WASAPI 回环 + 可选 ASR。
+# 只认带 OK、非静音和 WAV hash 的专用证据；普通 speech.speak 日志不算。
+$nvdaAudioLogs = @(Get-ChildItem (Join-Path $root 'docs\evidence\cross-platform') -Filter 'a11y-nvda-audio-*.log' -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending)
+if ($nvdaAudioLogs.Count -gt 0) {
+    $audioEvidence = $nvdaAudioLogs[0]
+    $audioAge = ((Get-Date) - $audioEvidence.LastWriteTime).TotalDays
+    $audioText = Get-Content -LiteralPath $audioEvidence.FullName -Raw -Encoding UTF8
+    if ($audioAge -le 7 -and
+        $audioText -match 'NVDA_AUDIO_SMOKE_OK' -and
+        $audioText -match 'non_silent=True' -and
+        $audioText -match 'sha256=[0-9A-Fa-f]{64}') {
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'PASS' ("{0}（{1:N1} 天前）" -f $audioEvidence.Name, $audioAge)
+    } else {
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'BLOCKED' '音频证据不完整或超过 7 天：跑 scripts/nvda-a11y-audio-smoke.ps1 -Asr'
+    }
+} else {
+    Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'BLOCKED' '没有 a11y-nvda-audio-*.log：跑 scripts/nvda-a11y-audio-smoke.ps1 -Asr'
+}
+Record '人耳主观听感（重音/停顿/自然度）' 'SKIP' 'ASR + 回环不冒充人耳；需要时由人复听同一段 WAV'
+
+# Linux 验收：Windows 跑不了，但可以查**证据文件是否新鲜**（7 天内 = 可接受）。
 # **只认 `linux-verify-*.log`**：这个检查的语义是"最近在 Linux 上真跑过验收"。
 # 之前写成 `*.log` → 任何新日志（例如本轮新增的 `wasm-tests-2026-11-30.log`）
 # 都会被当成"Linux 验收证据"，从而**在没有 Linux 复验的情况下放行发布**（2026-11-30 实测抓到）。

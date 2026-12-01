@@ -47,6 +47,8 @@ pub mod atom_name {
     pub const STATUS: &[u8] = b"XdndStatus";
     /// 源 → 目标：放下。
     pub const DROP: &[u8] = b"XdndDrop";
+    /// 源 → 目标：拖出窗口 / 取消本次拖放。
+    pub const LEAVE: &[u8] = b"XdndLeave";
     /// 目标 → 源：完成回执。
     pub const FINISHED: &[u8] = b"XdndFinished";
     /// 源拥有的 selection：目标通过它取数据。

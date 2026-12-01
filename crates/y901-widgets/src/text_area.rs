@@ -82,6 +82,11 @@ pub struct TextArea {
     cell_w: f32,
     /// 全角字符宽度（物理像素），同上。
     wide_w: f32,
+    /// 密码模式下掩码字符 `*` 的宽度（物理像素），`relayout` 时实测。
+    ///
+    /// 光标、点击命中与软换行必须都按**实际画出来的字符**算宽度。
+    /// 如果仍用明文（尤其 CJK / emoji）的宽度，星号会换行、点击却按汉字宽度落点。
+    mask_w: f32,
     /// 可视区尺寸（已扣掉内边距）。
     inner_w: f32,
     inner_h: f32,
@@ -119,6 +124,8 @@ pub struct TextArea {
     /// 为什么插空格而不是插 `\t`：`TextBuffer` 的宽度是逐字符量的，
     /// `\t` 没有"跨到下一个制表位"的概念 —— 插进去会画出错误的对齐。
     tab_width: usize,
+    /// 密码模式：渲染、IME 预编辑与语义全部打码，`text()` 仍返回原文。
+    password: bool,
 }
 
 impl TextArea {
@@ -142,6 +149,7 @@ impl TextArea {
             line_h: 16.0,
             cell_w: 8.0,
             wide_w: 16.0,
+            mask_w: 8.0,
             inner_w: 0.0,
             inner_h: 0.0,
             scroll_y: 0.0,
@@ -161,6 +169,7 @@ impl TextArea {
             inner_w_last: 0.0,
             tab_indents: false,
             tab_width: 4,
+            password: false,
         }
     }
 
@@ -198,6 +207,10 @@ impl TextArea {
     fn caret_column(&self) -> usize {
         let cursor = self.buffer.cursor();
         let start = self.buffer.line_start(cursor);
+        if self.password {
+            // 每个码点都显示成一个 `*`，显示列也按这个口径走。
+            return self.buffer.text()[start..cursor].chars().count();
+        }
         let mut cols = 0usize;
         for ch in self.buffer.text()[start..cursor].chars() {
             if is_zero_width_mark(ch) {
@@ -286,6 +299,33 @@ impl TextArea {
     pub fn label(mut self, text: impl Into<String>) -> Self {
         self.a11y_label = text.into();
         self
+    }
+
+    /// 密码模式（构建器）：渲染、IME 预编辑与 `semantics()` 全部打码，
+    /// `text()` 仍返回原文。
+    ///
+    /// 打码范围与 `TextInput::password(true)` 同级：
+    /// - 正文每个字符画 `*`（空格也画，否则长度不可见），换行仍产生可视行；
+    /// - IME 预编辑串同样逐字画 `*`；
+    /// - `Semantics::value` / `state("text")` 只含掩码；
+    /// - 软换行、点击命中、光标和选区都按 `*` 的宽度计算；
+    /// - 设置 `sensitive = true`，交给平台无障碍层二次脱敏。
+    pub fn password(mut self, on: bool) -> Self {
+        self.password = on;
+        self.touch();
+        self
+    }
+
+    /// 运行时切换密码模式。
+    ///
+    /// 这会立即 bump revision 并标记重新软换行；调用方仍需 `invalidate(id)`，
+    /// 因为控件自身不能替宿主决定脏区。
+    pub fn set_password(&mut self, on: bool) {
+        if self.password == on {
+            return;
+        }
+        self.password = on;
+        self.touch();
     }
 
     /// 占位提示（不进缓冲区、不进语义，只在完全空时画）。
@@ -389,6 +429,7 @@ impl TextArea {
         self.line_h = metrics.line_height(&self.style).max(1.0);
         self.cell_w = metrics.measure_text("M", &self.style).w.max(1.0);
         self.wide_w = metrics.measure_text("中", &self.style).w.max(self.cell_w);
+        self.mask_w = metrics.measure_text("*", &self.style).w.max(1.0);
         let width = self.inner_w.max(1.0);
         let text = self.buffer.text().to_string();
         let mut lines: Vec<VisLine> = Vec::new();
@@ -405,7 +446,13 @@ impl TextArea {
             let mut last_break: Option<usize> = None;
             for (off, ch) in text[logical_start..logical_end].char_indices() {
                 let abs = logical_start + off;
-                let cw = TextBuffer::char_width(ch, metrics, &self.style);
+                // 密码模式画的是等宽 `*`，软换行必须按掩码宽度算；
+                // 否则 CJK 明文会被过早折断，而屏幕上的星号其实放得下。
+                let cw = if self.password {
+                    self.mask_w
+                } else {
+                    TextBuffer::char_width(ch, metrics, &self.style)
+                };
                 if w + cw > width && abs > seg_start {
                     let cut = match last_break {
                         Some(b) if b > seg_start && b <= abs => b,
@@ -419,10 +466,16 @@ impl TextArea {
                     // 重新累计 cut..abs 的宽度（跨行后从 0 开始）
                     w = 0.0;
                     for c in text[cut..abs].chars() {
-                        w += TextBuffer::char_width(c, metrics, &self.style);
+                        w += if self.password {
+                            self.mask_w
+                        } else {
+                            TextBuffer::char_width(c, metrics, &self.style)
+                        };
                     }
                 }
-                if ch == ' ' {
+                // 密码模式下空格也画成 `*`，不存在可见词边界；
+                // 继续按空格断行会让「看不见的字符」决定换行位置。
+                if ch == ' ' && !self.password {
                     last_break = Some(abs + ch.len_utf8());
                 }
                 w += cw;
@@ -502,6 +555,10 @@ impl TextArea {
     /// （CJK/全角 = 2 倍宽，其它 = 1 倍宽）。它只影响点击落点与光标 x，
     /// 真实绘制仍走 `RenderCtx::draw_text` 的度量 —— 两者误差被限制在半个字符内。
     fn char_w(&self, ch: char) -> f32 {
+        // 密码模式每个码点画一个 `*`（组合记号也不例外），命中用同一宽度。
+        if self.password {
+            return self.mask_w;
+        }
         // **零宽组合记号不占格**：`TextBuffer::char_width` 对组合记号返回 0
         // （`Grid::width_of_char`），排版按 0 走；若这里仍按一格算，
         // 光标与点击在 NFD/天城文这类文本上会逐字累计偏移。
@@ -626,7 +683,11 @@ impl TextArea {
 
     // ---------- 键盘 ----------
 
-    fn handle_key(&mut self, key: Key, mods: Modifiers) -> EventResult {
+    fn handle_key(&mut self, key: Key, mods: Modifiers, repeat: bool) -> EventResult {
+        // 与 `TextInput` 同一规则：重复事件只允许导航/删字，字符走 `Text`。
+        if repeat && !key.is_repeatable() {
+            return EventResult::Handled;
+        }
         // **Tab 缩进**（仅 `tab_indents(true)` 时走到这里：框架会先问 `wants_tab()`，
         // 未开启时 Tab 早在 `UiTree::dispatch` 里被焦点遍历消费掉了）。
         // `Ctrl+Tab` 永远不会到这里 —— 框架把它固定为"切焦点"的逃生口。
@@ -1002,11 +1063,12 @@ impl Widget for TextArea {
                 EventResult::Redraw
             }
 
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if !self.focused {
                     return EventResult::Ignored;
                 }
-                self.handle_key(*key, *modifiers)
+                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                self.handle_key(*key, *modifiers, repeat)
             }
 
             UiEvent::Compose(text) => {
@@ -1151,7 +1213,15 @@ impl Widget for TextArea {
                 let mut style = self.style;
                 style.bg = Color::TRANSPARENT;
                 style.underline = false;
-                ctx.draw_text(Pos::new(inner.x, y), &text[line.start..line.end], &style);
+                let segment = &text[line.start..line.end];
+                let masked;
+                let display = if self.password {
+                    masked = "*".repeat(segment.chars().count());
+                    masked.as_str()
+                } else {
+                    segment
+                };
+                ctx.draw_text(Pos::new(inner.x, y), display, &style);
             }
         }
 
@@ -1195,7 +1265,12 @@ impl Widget for TextArea {
             let mut pen = caret_x;
             for ch in self.preedit.chars() {
                 let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
+                // 密码模式下 IME 组字串也不得画出明文（中文输入法尤其明显）。
+                let s = if self.password {
+                    "*"
+                } else {
+                    ch.encode_utf8(&mut buf)
+                };
                 let w = ctx.measure_text(s, &preedit_style).w;
                 if pen + w >= inner.x && pen <= inner.right() {
                     ctx.draw_text(Pos::new(pen, caret_y), s, &preedit_style);
@@ -1234,12 +1309,26 @@ impl Widget for TextArea {
     }
 
     fn semantics(&self) -> Semantics {
-        let text = self.buffer.text().to_string();
-        let logical_lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let raw = self.buffer.text();
+        let logical_lines = raw.bytes().filter(|b| *b == b'\n').count() + 1;
+        // 密码模式：保留换行结构（多行语义仍正确），但每个可见字符都只暴露为 `*`。
+        // 绝不能只把 `value` 打码而漏掉 `state("text")` —— 两条出口都会被外部工具读取。
+        let text: String = if self.password {
+            raw.chars()
+                .map(|ch| if ch == '\n' { '\n' } else { '*' })
+                .collect()
+        } else {
+            raw.to_string()
+        };
+        let label = if self.password && self.a11y_label.is_empty() {
+            "password".to_string()
+        } else {
+            self.a11y_label.clone()
+        };
         // **名字与内容分离**：名字来自 `.label(..)`；没设就留空（不再拿内容顶替）。
         Semantics::default()
             .exposed(true)
-            .label(self.a11y_label.clone())
+            .label(label)
             .value(text.clone())
             .action_spec("set_text", y901_ui::InputKind::Text)
             .action("focus")
@@ -1257,6 +1346,7 @@ impl Widget for TextArea {
             .state("caret", self.buffer.cursor())
             .state("anchor", self.buffer.anchor())
             .disabled(self.disabled)
+            .sensitive(self.password)
     }
 }
 

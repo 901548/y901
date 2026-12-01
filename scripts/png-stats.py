@@ -60,7 +60,50 @@ def load_png(path):
     return w, h, bpp, bytes(out)
 
 
-def main(path):
+def compare(path, baseline, max_diff_percent):
+    w, h, bpp, px = load_png(path)
+    bw, bh, bbpp, bpx = load_png(baseline)
+    if (w, h) != (bw, bh):
+        print(f'baseline size mismatch: {bw}x{bh} vs {w}x{h}')
+        print('VERDICT: DIFFERENT')
+        return 2
+    if bpp != bbpp:
+        print(f'baseline channel count mismatch: {bbpp} vs {bpp}')
+        print('VERDICT: DIFFERENT')
+        return 2
+    diff_pixels = 0
+    max_channel = 0
+    total_abs = 0
+    for i in range(0, len(px), bpp):
+        a = px[i:i + bpp]
+        b = bpx[i:i + bpp]
+        if a != b:
+            diff_pixels += 1
+            for x, y in zip(a, b):
+                d = abs(x - y)
+                total_abs += d
+                if d > max_channel:
+                    max_channel = d
+    total = w * h
+    diff_percent = diff_pixels * 100.0 / total
+    mean_abs = total_abs / (total * bpp)
+    print(
+        f'compare size={w}x{h} diff_pixels={diff_pixels} '
+        f'({diff_percent:.4f}%) max_channel={max_channel} '
+        f'mean_abs={mean_abs:.6f}'
+    )
+    if diff_percent <= max_diff_percent:
+        print(f'VERDICT: MATCHES (允许 <= {max_diff_percent:.4f}% 像素差)')
+        return 0
+    print(f'VERDICT: DIFFERENT (> {max_diff_percent:.4f}% 像素差)')
+    return 3
+
+
+def main(argv):
+    if len(argv) >= 2:
+        allowed = float(argv[2]) if len(argv) >= 3 else 0.0
+        return compare(argv[0], argv[1], allowed)
+    path = argv[0]
     w, h, bpp, px = load_png(path)
     counts = {}
     non_bg = 0
@@ -81,4 +124,7 @@ def main(path):
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1]))
+    if len(sys.argv) < 2:
+        print('usage: png-stats.py <png> [baseline.png] [max_diff_percent]')
+        sys.exit(2)
+    sys.exit(main(sys.argv[1:]))

@@ -333,9 +333,12 @@ impl Widget for NumberInput {
                     EventResult::Ignored
                 }
             }
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if !self.focused {
                     return EventResult::Ignored;
+                }
+                if matches!(event, UiEvent::KeyRepeat { .. }) && !key.is_repeatable() {
+                    return EventResult::Handled;
                 }
                 match key {
                     Key::Backspace => {

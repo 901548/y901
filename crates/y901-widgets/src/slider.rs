@@ -235,7 +235,7 @@ impl Widget for Slider {
                 self.focused = *focused;
                 EventResult::Redraw
             }
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if *modifiers != Modifiers::default() {
                     return EventResult::Ignored;
                 }
@@ -259,6 +259,18 @@ impl Widget for Slider {
                         }
                     }
                     _ => EventResult::Ignored,
+                }
+            }
+            UiEvent::Action { name, args } if name == "set_value" => {
+                let Some(value) = args.get("value").and_then(|v| v.as_f64()) else {
+                    return EventResult::Ignored;
+                };
+                let before = self.value;
+                self.set_value(value as f32);
+                if self.value != before {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
                 }
             }
             _ => EventResult::Ignored,
@@ -419,6 +431,52 @@ mod tests {
         sl.set_value(-1.0);
         assert_eq!(sl.value(), 0.0);
         assert_eq!(hits.get(), 3);
+    }
+
+    #[test]
+    fn a11y_set_value_updates_the_slider() {
+        let mut sl = Slider::new("s", 0.2);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        let event = UiEvent::Action {
+            name: "set_value".to_string(),
+            args: y901_ui::json::Json::obj().set("value", 0.75),
+        };
+
+        assert_eq!(sl.event(&mut ctx, &event), EventResult::Redraw);
+        assert!((sl.value() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a11y_set_value_clamps_out_of_range_input() {
+        let mut sl = Slider::new("s", 0.2);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+
+        for (value, expected) in [(1.75, 1.0), (-0.5, 0.0)] {
+            let event = UiEvent::Action {
+                name: "set_value".to_string(),
+                args: y901_ui::json::Json::obj().set("value", value),
+            };
+            assert_eq!(sl.event(&mut ctx, &event), EventResult::Redraw);
+            assert!((sl.value() - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a11y_set_value_without_number_is_ignored() {
+        let mut sl = Slider::new("s", 0.4);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        let missing = UiEvent::Action {
+            name: "set_value".to_string(),
+            args: y901_ui::json::Json::obj(),
+        };
+        let wrong_type = UiEvent::Action {
+            name: "set_value".to_string(),
+            args: y901_ui::json::Json::obj().set("value", "0.9"),
+        };
+
+        assert_eq!(sl.event(&mut ctx, &missing), EventResult::Ignored);
+        assert_eq!(sl.event(&mut ctx, &wrong_type), EventResult::Ignored);
+        assert!((sl.value() - 0.4).abs() < 1e-6);
     }
 
     #[test]

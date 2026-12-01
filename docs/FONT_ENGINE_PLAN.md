@@ -1,6 +1,8 @@
 # 自研 TTF 字体引擎：全景架构与避坑指南
 
-> 状态：**设计定稿，尚未编码**
+> 状态：**M1–M3 已编码并接入**（X11 与 Web 直接使用自研引擎；Windows soft/D3D
+> 在 `Y901_FONT=self` 时启用，初始化失败回退 DirectWrite）。实现进展与证据见
+> §9–§10；本文前八节保留为设计与算法记录。
 > 前置条件：Step 1 已完成（纯 CPU 软光栅化，与 D3D11 逐像素比对 `max_diff = 2`）
 > 目标：用 `ttf-parser` + 自研光栅化，替换 `TextEngine`（DirectWrite），**`y901-widgets` 一行不改**。
 

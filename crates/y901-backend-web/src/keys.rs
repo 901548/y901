@@ -15,8 +15,8 @@
 //!    `code` 也对不上时才看 `key`。
 //! 2. **可打印字符取自 `KeyboardEvent.key`**（已过布局/IME 归一），
 //!    且必须是**单个 char**；控制字符与多字符（如 `"Dead"`、`"Unidentified"`）一律不算字符。
-//! 3. **`Meta`（⌘/Win）不进 [`Modifiers`]**：框架的修饰键只有
-//!    shift / ctrl / alt，映射层不擅自把 Meta 折叠成 Ctrl。
+//! 3. **`Meta`（⌘/Win）在 DOM 层折叠成 ctrl**：框架没有 meta 位，
+//!    而 macOS 的 Cmd+A/C/V/Z 必须走与 Ctrl 相同的组件协议。
 
 use y901_ui::{Key, Modifiers, MouseButton};
 
@@ -70,11 +70,16 @@ pub fn button_from_dom(button: i16) -> Option<MouseButton> {
 
 /// 四个 DOM 修饰键布尔 → [`Modifiers`]。
 ///
-/// `meta` 被显式忽略：框架的 `Modifiers` 没有 meta 字段，
-/// 把 ⌘ 当成 Ctrl 会让 macOS 上的普通复制变成别的语义。
+/// 框架的 `Modifiers` 没有 meta 字段；macOS 上的 Cmd 是**命令修饰键**，
+/// 与 Ctrl 在框架快捷键语义中同义。DOM 层在这里折叠，组件仍然只读 `ctrl`。
+/// 这不会影响普通输入：是否允许 `keydown` 进入框架由
+/// [`should_send_keydown`] 单独判断。
 pub fn mods_from_event(ctrl: bool, shift: bool, alt: bool, meta: bool) -> Modifiers {
-    let _ = meta;
-    Modifiers { ctrl, shift, alt }
+    Modifiers {
+        ctrl: ctrl || meta,
+        shift,
+        alt,
+    }
 }
 
 /// `WheelEvent.deltaY` → 框架的 `RawEvent::Wheel.delta`。
@@ -108,6 +113,30 @@ pub const LINE_PX: f64 = 40.0;
 
 /// 像素 → 框架 delta 的系数：浏览器一格约 100 px，框架一格 120。
 pub const PX_PER_DELTA_UNIT: f32 = 1.2;
+
+/// HiDPI 安全版滚轮换算：画布高度是**设备像素**，视口页高是 **CSS 像素**。
+///
+/// 只乘一次 `dpr`：先按 CSS 页高把 `deltaMode=2` 换成一页的 CSS 像素，
+/// 再统一转成框架的设备像素 delta。旧实现把设备像素页高传给换算函数、
+/// 之后又乘 `dpr`，在 Retina 屏上一页滚成两页。
+pub fn wheel_delta_from_dom_device(
+    delta_y: f64,
+    delta_mode: u32,
+    canvas_h_phys: f32,
+    dpr: f32,
+) -> f32 {
+    let scale = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let page_px = if canvas_h_phys.is_finite() {
+        canvas_h_phys.max(1.0) / scale
+    } else {
+        1.0
+    };
+    wheel_delta_from_dom(delta_y, delta_mode, page_px) * scale
+}
 
 /// **DOM 像素坐标 → UI 树坐标**的 Y 转换（仅 Y）。
 ///
@@ -161,41 +190,84 @@ pub fn pointer_pos(
     )
 }
 
-/// **统一键盘闸门**：一个 `keydown` 事件到底该不该变成 `RawEvent::KeyDown`。
+/// 一次 DOM `keydown` 的修饰键快照。
 ///
-/// 设计变更（重构的核心）：旧实现把 `keydown` 同时挂在 canvas 与隐藏 input 上，
-/// 并用自己的 `Cell<bool> composing` 挡住组字期的按键。问题是：
-/// ① 焦点在两个元素之间流转时，事件只到其中一个；
-/// ② 浏览器不保证发 `compositionend`，标志卡死 ⇒ **所有按键永久丢失**。
+/// 打包成结构体，避免多参数调用点漏填或错位；判定语义见
+/// [`should_send_keydown`]。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeydownModifiers {
+    /// Ctrl 或已折叠的 Meta/⌘。
+    pub ctrl: bool,
+    /// DOM Alt 修饰键。
+    pub alt: bool,
+    /// 原始 DOM Meta/⌘；[`mods_from_event`] 同时把它折叠进 [`Self::ctrl`]。
+    pub meta: bool,
+    /// DOM `getModifierState("AltGraph")`，用于识别 AltGr 字符输入。
+    pub alt_graph: bool,
+}
+
+/// **统一键盘闸门**：决定一次 DOM `keydown` 是否变成 `RawEvent::KeyDown`。
 ///
-/// 新判据只看两件事，且都是事实而非记忆：
-/// 1. **焦点是不是在我们自己的元素上**（`document.activeElement` 是 canvas 或隐藏 input）；
-/// 2. **这次事件本身是不是组字产生的**（`event.isComposing`）。
+/// 判据只看事实而非内部“组字标志”：
+/// - 焦点不在 canvas / 隐藏 input → 不接，避免抢页面其它输入框的键；
+/// - `isComposing` → 不接，键归输入法；
+/// - Space → 接，并 `preventDefault()`，用于按钮/复选框键盘激活；
+/// - 带 Alt / AltGr 的可打印字符 → 不接，只由 `input` 提交，避免 AltGr 双写；
+/// - 无 Ctrl / Meta 的可打印字符 → 不接，只由 `input` 提交；
+/// - 其余（Backspace、方向键、Tab、Enter、Cmd/Ctrl+字母等）→ 接。
 ///
-/// 归则：
-/// - 焦点不在我们这里（地址栏 / devtools / 页面其他输入框）→ **不接**；
-/// - 组字中（`isComposing`）→ **不接**（键归输入法，否则拼音会被当成删字）；
-/// - 可打印字符且无 Ctrl/Alt → **不接**（它们由 `input` 事件提交，避免双字）；
-/// - 其余（Backspace / Delete / 方向键 / Home / End / Tab / Enter / Ctrl+字母 等）→ **接**。
-///
-/// 注意最后一条：**不看自己的任何标志**，所以"组字状态卡死"这类间歇性问题在结构上不可能发生。
+/// `code` 是 DOM `KeyboardEvent.code`；`printable` 表示该键已有可打印字符，
+/// 字符正文由后续 `input` 事件提交。返回 `true` 时调用方应发送
+/// [`RawEvent::KeyDown`](y901_runtime::RawEvent::KeyDown) 并按需
+/// `preventDefault()`。
 pub fn should_send_keydown(
+    focus_ours: bool,
     is_composing: bool,
     code: &str,
     printable: bool,
-    ctrl: bool,
-    alt: bool,
+    mods: KeydownModifiers,
 ) -> bool {
+    // 焦点不在 Y901（页面其它输入框 / body）时，连 Tab/Backspace 的默认行为
+    // 也不能拦：否则嵌入页面后键盘用户无法正常离开或编辑其它控件。
+    if !focus_ours {
+        return false;
+    }
     // 组字中：键归输入法（否则拼音会被当成删字）
     if is_composing {
         return false;
     }
-    // 可打印字符：由 `input` 事件提交（避免双字）；Ctrl/Alt 组合除外
-    if printable && !ctrl && !alt {
+    // Space 是"可打印字符"，但框架把它当作按钮/复选框的键盘激活键。
+    // keydown 已 preventDefault，隐藏 input 不会再插入空格，因此这里必须放行。
+    if code == "Space" {
+        return true;
+    }
+    // AltGr / macOS Option 产生的是可打印字符（@、€、é…），字符由 input 提交。
+    // 若再发 KeyDown，TextInput 会把同一个字符插两次。
+    if printable && (mods.alt || mods.alt_graph) {
         return false;
     }
-    let _ = code;
+    // 无命令修饰键的可打印字符：由 `input` 事件提交（避免双字）。
+    // Meta 与 Ctrl 一样是命令修饰键（macOS Cmd+A/C/V/Z）。
+    if printable && !mods.ctrl && !mods.meta {
+        return false;
+    }
     true
+}
+
+/// `compositionend` 已经提交过 `committed` 时，紧随的 `input` 是否应丢弃。
+///
+/// 浏览器可能先发 compositionend、再为同一个值发 input。只吞"非空且完全相等"
+/// 的那一次，避免 `你` 被提交两遍；下一次真正输入相同字符时，keydown 会清标记。
+pub fn is_duplicate_commit(committed: &str, text: &str) -> bool {
+    !committed.is_empty() && committed == text
+}
+
+/// `keyup` 的闸门：焦点属于我们且不在输入法组字中。
+///
+/// 与 `keydown` 不同，**可打印字符的释放也要上报**：组件可能用它结束
+/// “按住说话/按住加速/按键手势”等状态。字符正文仍只由 `input` 提交。
+pub fn should_send_keyup(focus_ours: bool, is_composing: bool) -> bool {
+    focus_ours && !is_composing
 }
 
 /// **窗口重新获得焦点时，是否要把焦点还给隐藏 input**。
@@ -260,6 +332,15 @@ fn single_printable_char(key: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mods(ctrl: bool, alt: bool, meta: bool, alt_graph: bool) -> KeydownModifiers {
+        KeydownModifiers {
+            ctrl,
+            alt,
+            meta,
+            alt_graph,
+        }
+    }
 
     // ---- key_from_dom：特殊键 ----
 
@@ -396,10 +477,10 @@ mod tests {
     }
 
     #[test]
-    fn meta_is_deliberately_not_folded_into_ctrl() {
-        // ⌘ 不应变成 Ctrl：macOS 上 Cmd+C 与 Ctrl+C 语义不同
+    fn meta_is_folded_into_ctrl_for_macos_shortcuts() {
+        // 框架没有 meta 位；Cmd+A/C/V/Z 必须与 Ctrl 走同一条组件协议。
         let m = mods_from_event(false, false, false, true);
-        assert!(!m.ctrl && !m.shift && !m.alt);
+        assert!(m.ctrl && !m.shift && !m.alt);
     }
 
     // ---- wheel_delta_from_dom ----
@@ -442,6 +523,31 @@ mod tests {
     #[test]
     fn unknown_delta_mode_falls_back_to_pixels() {
         assert!(approx(wheel_delta_from_dom(100.0, 7, VIEWPORT_PX), -120.0));
+    }
+
+    #[test]
+    fn page_mode_converts_css_page_height_before_applying_dpr() {
+        // 设备像素高 1800 / dpr 2 = CSS 页高 900；向上翻一页应是 900×1.2×2。
+        let expect = VIEWPORT_PX * PX_PER_DELTA_UNIT * 2.0;
+        assert!(approx(
+            wheel_delta_from_dom_device(-1.0, 2, 1800.0, 2.0),
+            expect
+        ));
+        // 像素模式只乘一次 dpr。
+        assert!(approx(
+            wheel_delta_from_dom_device(-100.0, 0, 1800.0, 2.0),
+            240.0
+        ));
+    }
+
+    // ---- compositionend → input 去重 ----
+
+    #[test]
+    fn duplicate_composition_commit_is_matched_exactly_once() {
+        assert!(is_duplicate_commit("你", "你"));
+        assert!(!is_duplicate_commit("你", "你你"));
+        assert!(!is_duplicate_commit("", "你"));
+        assert!(!is_duplicate_commit("你", ""));
     }
 
     // ---- to_ui_y ----
@@ -501,31 +607,165 @@ mod tests {
 
     #[test]
     fn control_keys_pass() {
-        assert!(should_send_keydown(false, "Backspace", false, false, false));
-        assert!(should_send_keydown(false, "Delete", false, false, false));
-        assert!(should_send_keydown(false, "ArrowLeft", false, false, false));
-        assert!(should_send_keydown(false, "Tab", false, false, false));
+        assert!(should_send_keydown(
+            true,
+            false,
+            "Backspace",
+            false,
+            mods(false, false, false, false)
+        ));
+        assert!(should_send_keydown(
+            true,
+            false,
+            "Delete",
+            false,
+            mods(false, false, false, false)
+        ));
+        assert!(should_send_keydown(
+            true,
+            false,
+            "ArrowLeft",
+            false,
+            mods(false, false, false, false)
+        ));
+        assert!(should_send_keydown(
+            true,
+            false,
+            "Tab",
+            false,
+            mods(false, false, false, false)
+        ));
+        // Space 虽是单字符，但必须作为键盘激活键进入框架。
+        assert!(should_send_keydown(
+            true,
+            false,
+            "Space",
+            true,
+            mods(false, false, false, false)
+        ));
     }
 
     #[test]
     fn printable_keys_are_left_to_the_input_event() {
-        assert!(!should_send_keydown(false, "KeyA", true, false, false));
+        assert!(!should_send_keydown(
+            true,
+            false,
+            "KeyA",
+            true,
+            mods(false, false, false, false)
+        ));
         // 但 Ctrl+字母要接（Ctrl+A / Ctrl+C / Ctrl+V）
-        assert!(should_send_keydown(false, "KeyA", true, true, false));
-        assert!(should_send_keydown(false, "KeyV", true, true, false));
+        assert!(should_send_keydown(
+            true,
+            false,
+            "KeyA",
+            true,
+            mods(true, false, false, false)
+        ));
+        assert!(should_send_keydown(
+            true,
+            false,
+            "KeyV",
+            true,
+            mods(true, false, false, false)
+        ));
+        // Cmd+A/C/V 在 DOM 层折叠为 ctrl，也必须接。
+        assert!(should_send_keydown(
+            true,
+            false,
+            "KeyA",
+            true,
+            mods(false, false, true, false)
+        ));
+    }
+
+    #[test]
+    fn altgr_and_option_are_left_to_the_input_event() {
+        // AltGr 同时报 ctrl+alt；若发 KeyDown，TextInput 会和 input 各插一次。
+        assert!(!should_send_keydown(
+            true,
+            false,
+            "KeyE",
+            true,
+            mods(true, true, false, true)
+        ));
+        // macOS Option+E 产生带重音的字符，同样只由 input 提交。
+        assert!(!should_send_keydown(
+            true,
+            false,
+            "KeyE",
+            true,
+            mods(false, true, false, false)
+        ));
     }
 
     #[test]
     fn nothing_passes_while_composing() {
         // 真正组字中：Backspace 归输入法（删拼音），不能变成删正文
-        assert!(!should_send_keydown(true, "Backspace", false, false, false));
-        assert!(!should_send_keydown(true, "ArrowLeft", false, false, false));
+        assert!(!should_send_keydown(
+            true,
+            true,
+            "Backspace",
+            false,
+            mods(false, false, false, false)
+        ));
+        assert!(!should_send_keydown(
+            true,
+            true,
+            "ArrowLeft",
+            false,
+            mods(false, false, false, false)
+        ));
     }
 
     #[test]
     fn backspace_works_again_as_soon_as_the_event_says_composition_ended() {
         // "删不掉"回归的直接守卫：compositionend 之后的事件 isComposing=false
-        assert!(should_send_keydown(false, "Backspace", false, false, false));
+        assert!(should_send_keydown(
+            true,
+            false,
+            "Backspace",
+            false,
+            mods(false, false, false, false)
+        ));
+    }
+
+    #[test]
+    fn keys_from_other_focus_do_not_pass() {
+        assert!(!should_send_keydown(
+            false,
+            false,
+            "Tab",
+            false,
+            mods(false, false, false, false)
+        ));
+        assert!(!should_send_keydown(
+            false,
+            false,
+            "Backspace",
+            false,
+            mods(false, false, false, false)
+        ));
+        assert!(!should_send_keydown(
+            false,
+            false,
+            "KeyV",
+            true,
+            mods(true, false, false, false)
+        ));
+    }
+
+    // ---- should_send_keyup（释放语义）----
+
+    #[test]
+    fn keyup_is_delivered_for_printable_and_control_keys() {
+        assert!(should_send_keyup(true, false));
+    }
+
+    #[test]
+    fn keyup_is_isolated_by_focus_and_composition() {
+        assert!(!should_send_keyup(false, false), "页面别处的释放不归我们");
+        assert!(!should_send_keyup(true, true), "组字期间的释放归输入法");
     }
 
     // ---- pointer_pos：CSS 像素 → 设备像素 ----

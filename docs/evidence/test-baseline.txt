@@ -447,4 +447,77 @@
 #   default cargo test --workspace --no-fail-fast   passed 1471, failed 0, ignored 71 / 221 targets
 #   (新增 16 条 xdnd 单测，Windows 宿主机也跑：URI 列表解析 / 百分号解码 /
 #    XdndStatus 与 XdndFinished 字节布局 / XdndEnter 解析。Linux 侧另有 166 passed 的真 X 服务器验证。)
-1471
+# Measured at 2026-11-30 (无障碍动作路由 + Web 焦点隔离 + Slider SetValue):
+#   default cargo test --workspace --no-fail-fast   passed 1478, failed 0, ignored 71 / 221 targets
+#   (新增 7 条：a11y 动作路由 3、Web 焦点隔离 1、Slider set_value 3。)
+# Measured at 2026-11-30 (Web 真实点击/键盘输入 e2e：语义树探针 + CDP 交互):
+#   default cargo test --workspace --no-fail-fast   passed 1479, failed 0, ignored 71 / 221 targets
+#   (新增 1 条 putImageData 七参数 golden；真实交互由 scripts/web-smoke.ps1 在 Chrome 中验证。)
+# Measured at 2026-11-30 (Web keyup/repeat + 浏览器 FileDrop 元数据):
+#   default cargo test --workspace --no-fail-fast   passed 1487, failed 0, ignored 71 / 221 targets
+#   (新增 8 条：事件翻译、Web 释放闸门、Win32 repeat/KeyUp、
+#    浏览器元数据拖放路由等。)
+# Measured at 2026-11-30 (Web ARIA 镜像真实 Chrome AXTree):
+#   default cargo test --workspace --no-fail-fast   passed 1489, failed 0, ignored 71 / 221 targets
+#   (新增 2 条：textbox 值走文本内容、非范围角色不写 aria-valuetext。)
+# Measured at 2026-11-30 (Web 焦点代理 + 稳定镜像 id + ARIA 关系属性):
+#   default cargo test --workspace --no-fail-fast   passed 1493, failed 0, ignored 71 / 221 targets
+#   (新增 4 条 y901-a11y 纯映射：HTML 安全 id、active-descendant 映射、悬空引用裁剪、
+#    labelledby/describedby 映射。Web 后端另有 6 条 a11y-feature 单测在
+#    `cargo test -p y901-backend-web --features a11y` 中跑，不进入默认 workspace 计数。)
+# Measured at 2026-11-30 (Web 敏感值出口脱敏 + 真实密码 ARIA 验收):
+#   default cargo test --workspace --no-fail-fast   passed 1494, failed 0, ignored 71 / 221 targets
+#   (新增 y901-a11y 1 条：敏感范围值不导出原数值，textbox 只写固定占位。
+#    Web 后端 a11y-feature 另新增 1 条：焦点代理在摘要值为空时仍标记“敏感内容已隐藏”。)
+# Measured at 2026-11-30 (TextArea 密码模式：像素 / 语义 / IME / 命中排版同源):
+#   default cargo test --workspace --no-fail-fast   passed 1500, failed 0, ignored 71 / 222 targets
+#   (新增 6 条 text_area_password：正文掩码、IME 预编辑掩码、value/state 脱敏、
+#    无名字回退、掩码宽度排版与命中、运行时 set_password。)
+# Measured at 2026-11-30 (Web Tab/Shift+Tab 焦点遍历 + 焦点变更脏区修复):
+#   default cargo test --workspace --no-fail-fast   passed 1501, failed 0, ignored 71 / 222 targets
+#   (新增 1 条 focus_tab：Tab 改变焦点后旧/新节点都必须进入脏区。真实 Chrome 第十步
+#    验证 user-in -> pass-in -> port-in -> secret-note -> Shift+Tab -> port-in，且
+#    真实焦点始终在 y901-ime，ARIA 镜像焦点与 IME 代理同步。)
+# Measured at 2026-11-30 (Web TreeView / ListView 键盘导航 + 可访问项名):
+#   default cargo test --workspace --no-fail-fast   passed 1503, failed 0, ignored 71 / 222 targets
+#   (新增 2 条默认测试：ListView 行标签/posinset/setsize/真实活动项；
+#    TreeView 选中项 aria-selected 与真实活动树项。Web 后端 a11y feature 另新增 2 条
+#    焦点代理摘要测试，在 `cargo test -p y901-backend-web --features a11y` 中跑，
+#    不进入默认 workspace 计数。真实 Chrome 第十二步验证 TreeView 折叠前后与
+#    ListView 的 Tab、方向键、Home/End、IME 代理和 AX activedescendant。)
+# Measured at 2026-11-30 (Web Tabs 键盘导航 + 选区变更脏区修复):
+#   default cargo test --workspace --no-fail-fast   passed 1505, failed 0, ignored 71 / 222 targets
+#   (新增 2 条 tabs：Home/End 跳转；聚焦后的方向键切换必须返回 Redraw 并产生脏区，
+#    不能只改内部 Cell 而不推帧。Web 后端 a11y feature 另新增 1 条标签栏焦点代理测试，
+#    不进入默认 workspace 计数。真实 Chrome 第十三步验证 tablist/tab、左右循环、
+#    Home/End、IME 代理与 AX activedescendant。)
+# Measured at 2026-12-01 (Web ComboBox / MenuBar 键盘与 ARIA 验收 + 弹层焦点吸收):
+#   default cargo test --workspace --no-fail-fast   passed 1510, failed 0, ignored 71 / 222 targets
+#   (新增 5 条默认测试：ComboBox 键盘选中经浮层焦点恢复立即落库、
+#    MenuBar 键盘提交、listbox/option 与 menubar/menuitem 语义、
+#    浮层打开后的焦点进入与关闭还原契约。Web 后端 a11y feature 另新增 1 条
+#    ComboBox 焦点代理测试，不进入默认 workspace 计数。真实 Chrome 第十四步验证
+#    ComboBox Enter 打开 / 方向键 / Enter 确认与 MenuBar 左右移动 / Enter 打开 /
+#    Enter 提交，隐藏 ARIA 镜像与 Chrome AX activedescendant 同步。)
+# Measured at 2026-12-01 (Web ContextMenu / Dialog 键盘与模态验收 + 浮层缺陷修复):
+#   default cargo test --workspace --no-fail-fast   passed 1515, failed 0, ignored 71 / 223 targets
+#   (新增 dialog_keyboard 4 条默认测试：Dialog 焦点/模态语义、方向键+Enter 提交并恢复
+#    背景焦点、Escape 关闭且不发命令、外部点击被吞与 Tab 焦点陷阱。)
+# Measured at 2026-12-01 (审查 P1 修复：按键重复 / 无障碍脱敏 / 虚拟节点动作):
+#   default cargo test --workspace                     passed 1531, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1602, failed 0
+#   (新增 key_repeat 4 条、a11y_virtual_actions 10 条、AccessKit 敏感值 2 条；
+#    默认计数原为 1515，新增 16 条、新增 2 个测试二进制。)
+# Measured at 2026-12-01 (UIA 焦点树/读屏器动作/实时区域/单选组虚拟项):
+#   default cargo test --workspace                     passed 1538, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1609, failed 0
+#   (新增：根 role=window 1、Checkbox/Switch 读屏器 Click 2、TextLabel live region 1、
+#    RadioGroup 虚拟 radio 子项 1。)
+# Measured at 2026-12-01 (Web/X11/Win32 16 项审计修复 + 平台 e2e):
+#   default cargo test --workspace --no-fail-fast   passed 1546, failed 0, ignored 71 / 225 targets
+#   --include-ignored                               passed 1617, failed 0
+# Measured at 2026-12-01 (Web 可选 WebGL2 上屏 + 真实 Chrome 逐像素对拍):
+#   default cargo test --workspace                     passed 1548, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1619, failed 0
+#   (新增 webgl.rs 3 条纯函数单测、bindings golden 2 条 WebGL 绑定断言。)
+1548

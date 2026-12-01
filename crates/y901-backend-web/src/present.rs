@@ -33,6 +33,8 @@ use std::time::Duration;
 use y901_runtime::render_stats::{self, BackendKind, RenderStats, StageId};
 
 use crate::bindings::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
+#[cfg(feature = "webgl")]
+use crate::webgl::WebGlRenderer;
 
 /// 上屏四段的实测耗时（只在统计开启时填充）。
 ///
@@ -233,6 +235,12 @@ pub struct Present {
     pub canvas: HtmlCanvasElement,
     /// 2D 上下文（`getContext("2d")`）。
     pub ctx: Option<CanvasRenderingContext2d>,
+    /// 可选 WebGL2 呈现器（feature `webgl`；为 `Some` 时优先于 2D）。
+    #[cfg(feature = "webgl")]
+    webgl: Option<WebGlRenderer>,
+    /// WebGL2 初始化失败原因（仅诊断；失败时已回退 2D）。
+    #[cfg(feature = "webgl")]
+    webgl_error: Option<String>,
     /// **第一级缓存：上一帧的 RGBA**（与 canvas 上显示的内容一致）。
     ///
     /// 空 `Vec` = 还没有有效帧（首帧、尺寸变化后），此时必须整帧上传。
@@ -248,6 +256,16 @@ pub struct Present {
     scratch: Vec<u8>,
     /// 上一次上屏用了什么策略（诊断用，不影响行为）。
     last_plan: UploadPlan,
+    /// 最近一次**真正上传并绘制**的策略（诊断用；静态帧不会覆盖它）。
+    ///
+    /// 与 `last_plan` 分开的理由：一次输入变化后，下一帧会立即恢复成
+    /// [`UploadPlan::Skip`]；只看 `last_plan` 的验收探针可能永远看不到
+    /// `Rects` / `Full`。这个字段保留"最后一次有像素跨界"的事实。
+    last_upload: UploadPlan,
+    /// 成功上屏的帧数（诊断用）。WebGL2 与 2D 都计数。
+    uploaded_frames: u64,
+    /// 进入上屏函数的帧数（诊断用；含静态跳过帧）。
+    present_calls: u64,
     /// **分阶段统计收集器**（`Y901_RENDER_STATS` 开启时才有值）。
     ///
     /// 放在 `Present` 而不是 `WasmWindow` 的理由：`WasmWindow` 是**借用式薄包装**
@@ -259,16 +277,35 @@ pub struct Present {
 impl Present {
     /// 用 canvas 构造；上下文在这里取一次，后续每帧复用。
     pub fn new(canvas: HtmlCanvasElement) -> Self {
+        #[cfg(feature = "webgl")]
+        let (webgl, webgl_error) = match WebGlRenderer::new(&canvas) {
+            Ok(renderer) => (Some(renderer), None),
+            Err(error) => (None, Some(error)),
+        };
+        #[cfg(feature = "webgl")]
+        let ctx = if webgl.is_some() {
+            None
+        } else {
+            canvas.get_context("2d")
+        };
+        #[cfg(not(feature = "webgl"))]
         let ctx = canvas.get_context("2d");
 
         Self {
             canvas,
             ctx,
+            #[cfg(feature = "webgl")]
+            webgl,
+            #[cfg(feature = "webgl")]
+            webgl_error,
             last: Vec::new(),
             front: None,
             front_size: (0, 0),
             scratch: Vec::new(),
             last_plan: UploadPlan::Skip,
+            last_upload: UploadPlan::Skip,
+            uploaded_frames: 0,
+            present_calls: 0,
             collector: render_stats::Collector::new(BackendKind::Web),
         }
     }
@@ -325,6 +362,40 @@ impl Present {
         &self.last_plan
     }
 
+    /// 最近一次真正上传并绘制的策略（诊断用）。
+    pub fn last_upload(&self) -> &UploadPlan {
+        &self.last_upload
+    }
+
+    /// 成功上屏的帧数（诊断用）。
+    pub fn uploaded_frames(&self) -> u64 {
+        self.uploaded_frames
+    }
+
+    /// 进入上屏函数的帧数（诊断用）。
+    pub fn present_calls(&self) -> u64 {
+        self.present_calls
+    }
+
+    /// 当前实际使用的呈现器：`webgl2` / `2d` / `none`。
+    pub fn renderer_name(&self) -> &'static str {
+        #[cfg(feature = "webgl")]
+        if self.webgl.is_some() {
+            return "webgl2";
+        }
+        if self.ctx.is_some() {
+            "2d"
+        } else {
+            "none"
+        }
+    }
+
+    /// WebGL2 初始化失败原因（成功或未启用 feature 时为 `None`）。
+    #[cfg(feature = "webgl")]
+    pub fn webgl_error(&self) -> Option<&str> {
+        self.webgl_error.as_deref()
+    }
+
     /// **整帧上屏**（保留旧入口；内部走 [`Self::present_dirty`] 的整帧分支）。
     ///
     /// `pixels` 是软后端产出的 BGRA，浏览器要 RGBA。
@@ -336,10 +407,15 @@ impl Present {
     ///
     /// 返回本帧实际采用的策略，便于诊断与测试。
     pub fn present_dirty(&mut self, pixels: &[u8], w: u32, h: u32) -> UploadPlan {
-        let Some(ctx) = self.ctx.as_ref() else {
-            // 没取到 2D 上下文：静默跳过上屏（不崩），状态里也**不要**留半帧数据。
+        #[cfg(feature = "webgl")]
+        let has_renderer = self.ctx.is_some() || self.webgl.is_some();
+        #[cfg(not(feature = "webgl"))]
+        let has_renderer = self.ctx.is_some();
+        if !has_renderer {
+            // 没有可用上下文：静默跳过上屏（不崩），状态里也**不要**留半帧数据。
             return UploadPlan::Skip;
-        };
+        }
+        self.present_calls = self.present_calls.saturating_add(1);
         let on = self.collector.enabled();
 
         // ---- 1) BGRA → RGBA（复用缓冲，零分配）----
@@ -381,6 +457,51 @@ impl Present {
             return plan;
         }
 
+        #[cfg(feature = "webgl")]
+        if let Some(webgl) = self.webgl.as_mut() {
+            let t = render_stats::mark(on);
+            let uploaded = webgl.upload(&self.scratch, w, h, &plan);
+            let upload = render_stats::since(t).unwrap_or_default();
+            let t = render_stats::mark(on);
+            if uploaded {
+                webgl.draw();
+            }
+            let draw = render_stats::since(t).unwrap_or_default();
+
+            if uploaded {
+                // WebGL 的第一帧也要记住尺寸，后续帧才能用真实脏窗口。
+                self.front_size = (w, h);
+                commit_last(&mut self.last, &self.scratch, w, &plan);
+                self.last_upload = plan.clone();
+                self.uploaded_frames = self.uploaded_frames.saturating_add(1);
+            } else {
+                // 上下文丢失 / 上传失败：下一帧强制整帧重建。
+                self.last.clear();
+            }
+
+            let pixels_uploaded = if uploaded {
+                uploaded_pixels(&plan, w, h)
+            } else {
+                0
+            };
+            self.collector
+                .set_dirty(damage.len().max(1) as u32, pixels_uploaded);
+            record_upload(
+                self.collector.stats_mut(),
+                UploadStages {
+                    pixel_convert: convert,
+                    image_alloc: Duration::ZERO,
+                    pixel_copy: upload + compare,
+                    canvas_blit: draw,
+                },
+            );
+            return plan;
+        }
+
+        let Some(ctx) = self.ctx.as_ref() else {
+            return UploadPlan::Skip;
+        };
+
         // ---- 3) 准备前缓冲（尺寸变化才重建）----
         let t = render_stats::mark(on);
         if self.front.is_none() || self.front_size != (w, h) {
@@ -414,7 +535,7 @@ impl Present {
             UploadPlan::Full => ctx.put_image_data(front, 0.0, 0.0),
             UploadPlan::Rects(rects) => {
                 for r in rects {
-                    ctx.put_image_data_region(front, r.x, r.y, r.w, r.h);
+                    ctx.put_image_data_region(front, 0.0, 0.0, r.x, r.y, r.w, r.h);
                 }
             }
             UploadPlan::Skip => {}
@@ -422,20 +543,11 @@ impl Present {
         let blit = render_stats::since(t).unwrap_or_default();
 
         // ---- 5) 更新第一级缓存（必须与 canvas 上现在显示的内容一致）----
-        if plan == UploadPlan::Full {
-            self.last.clear();
-            self.last.extend_from_slice(&self.scratch);
-        } else if let UploadPlan::Rects(rects) = &plan {
-            for r in rects {
-                copy_rect_into(&self.scratch, &mut self.last, w, *r);
-            }
-        }
+        commit_last(&mut self.last, &self.scratch, w, &plan);
+        self.last_upload = plan.clone();
+        self.uploaded_frames = self.uploaded_frames.saturating_add(1);
 
-        let pixels_uploaded = match &plan {
-            UploadPlan::Full => w as u64 * h as u64,
-            UploadPlan::Rects(rects) => rects.iter().map(PixelRect::area).sum(),
-            UploadPlan::Skip => 0,
-        };
+        let pixels_uploaded = uploaded_pixels(&plan, w, h);
         self.collector
             .set_dirty(damage.len().max(1) as u32, pixels_uploaded);
 
@@ -449,6 +561,29 @@ impl Present {
             },
         );
         plan
+    }
+}
+
+fn commit_last(last: &mut Vec<u8>, scratch: &[u8], w: u32, plan: &UploadPlan) {
+    match plan {
+        UploadPlan::Full => {
+            last.clear();
+            last.extend_from_slice(scratch);
+        }
+        UploadPlan::Rects(rects) => {
+            for r in rects {
+                copy_rect_into(scratch, last, w, *r);
+            }
+        }
+        UploadPlan::Skip => {}
+    }
+}
+
+fn uploaded_pixels(plan: &UploadPlan, w: u32, h: u32) -> u64 {
+    match plan {
+        UploadPlan::Full => w as u64 * h as u64,
+        UploadPlan::Rects(rects) => rects.iter().map(PixelRect::area).sum(),
+        UploadPlan::Skip => 0,
     }
 }
 

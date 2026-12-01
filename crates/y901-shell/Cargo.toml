@@ -60,3 +60,5 @@ default = []
 # 目标条件依赖 —— 少了它，浏览器用户开 `y901/a11y` 时镜像代码根本不参与编译，
 # 现象是"开了 feature 但读屏器仍然什么都读不到"。
 a11y = ["y901-backend-win32/a11y", "y901-backend-x11/a11y", "y901-backend-web/a11y"]
+# 可选 WebGL2 上屏（仅 wasm32 后端的 feature；桌面构建忽略）。
+webgl = ["y901-backend-web/webgl"]

@@ -1,0 +1,176 @@
+# NVDA 2026.2 真实语音事件取证（target/nvda-a11y-smoke.ps1）
+# 目标：target/debug/examples/a11y_demo.exe（--features a11y）
+# 说明：这是 NVDA 的 speech.speak 事件日志，不是扬声器录音；只能证明 NVDA 产生了对应播报事件。
+# 结果：NVDA_SPEECH_OK（标题/按钮/状态行/复选框/滑杆/编辑框/树均出现）
+# 时间：
+2026-12-01 13:21:25
+
+INFO - __main__ (13:21:05.553) - MainThread (61444):
+Starting NVDA version 2026.2 AMD64
+INFO - core.main (13:21:05.936) - MainThread (61444):
+Config dir: C:\Users\Lenovo\AppData\Local\Temp\nvda-a11y-config
+INFO - config.ConfigManager._loadConfig (13:21:05.939) - MainThread (61444):
+Loading config: C:\Users\Lenovo\AppData\Local\Temp\nvda-a11y-config\nvda.ini
+INFO - core.main (13:21:07.110) - MainThread (61444):
+Windows version: Windows 11 25H2 (10.0.26200.9711) workstation AMD64
+INFO - core.main (13:21:07.110) - MainThread (61444):
+Using Python version 3.13.13 (tags/v3.13.13:01104ce, Apr  7 2026, 19:25:48) [MSC v.1944 64 bit (AMD64)]
+INFO - core.main (13:21:07.110) - MainThread (61444):
+Using comtypes version 1.4.13
+INFO - core.main (13:21:07.113) - MainThread (61444):
+Using configobj version 5.1.0 with validate version 1.0.1
+INFO - _asyncioEventLoop.initialize (13:21:07.269) - MainThread (61444):
+Initializing asyncio event loop
+INFO - NVDAHelperLocal (13:21:07.720) - MainThread (61444):
+Thread 61444, build\x86_64\localWin10\oneCoreSpeech.cpp, ocSpeech_initialize, 215:
+ocSpeech_initialize
+
+INFO - NVDAHelperLocal (13:21:07.720) - MainThread (61444):
+Thread 61444, build\x86_64\localWin10\oneCoreSpeech.cpp, OcSpeechState::activate, 89:
+Activating
+
+INFO - NVDAHelperLocal (13:21:07.829) - MainThread (61444):
+Thread 61444, build\x86_64\localWin10\oneCoreSpeech.cpp, preventEndUtteranceSilence_, 447:
+AppendedSilence supported
+
+INFO - synthDriverHandler.setSynth (13:21:07.836) - MainThread (61444):
+Loaded synthDriver oneCore
+INFO - mathPres.MathCAT.MathCAT.MathCAT.__init__ (13:21:07.853) - MainThread (61444):
+MathCAT 0.7.2 installed. Using rules dir: C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\include\nvda-mathcat\assets\Rules
+INFO - core._setUpWxApp (13:21:07.870) - MainThread (61444):
+Using wx version 4.2.4 msw (phoenix) wxWidgets 3.2.8
+INFO - brailleInput.initialize (13:21:07.882) - MainThread (61444):
+Braille input initialized
+INFO - braille.initialize (13:21:07.882) - MainThread (61444):
+Using liblouis version 3.37.0
+INFO - braille.initialize (13:21:07.882) - MainThread (61444):
+Using pySerial version 3.5
+INFO - braille.BrailleHandler._setDisplay (13:21:07.885) - MainThread (61444):
+Loaded braille display driver 'noBraille', current display has 0 cells.
+DEBUGWARNING - hwPortUtils.listUsbDevices (13:21:07.887) - ThreadPoolExecutor-0_0 (68288):
+Couldn't get DEVPKEY_Device_BusReportedDeviceDesc for {'hardwareID': 'USB\\VID_8087&PID_0026&REV_0002', 'usbID': 'VID_8087&PID_0026', 'devicePath': '\\\\?\\usb#vid_8087&pid_0026#5&96c427&0&14#{a5dcbf10-6530-11d2-901f-00c04fb951ed}'}: [WinError 1168] 找不到元素。
+DEBUGWARNING - appModuleHandler.getProcessHandleFromProcessId (13:21:08.107) - MainThread (61444):
+Unable to open process for processId 1384
+Traceback (most recent call last):
+  File "appModuleHandler.pyc", line 207, in getProcessHandleFromProcessId
+PermissionError: [WinError 5] 拒绝访问。
+DEBUGWARNING - appModuleHandler.getProcessHandleFromProcessId (13:21:08.109) - MainThread (61444):
+Unable to get process handle for process 1384 using window enumeration and subsequently getting process handle from that window
+Traceback (most recent call last):
+  File "appModuleHandler.pyc", line 220, in getProcessHandleFromProcessId
+RuntimeError: No window handle found for process 1384 to create process handle
+INFO - core.main (13:21:08.190) - MainThread (61444):
+Java Access Bridge support initialized
+INFO - UIAHandler.UIAHandler.MTAThreadFunc (13:21:08.356) - UIAHandler.UIAHandler.MTAThread (44148):
+UIAutomation: IUIAutomation6
+DEBUGWARNING - inputCore.InputManager.loadUserGestureMap (13:21:09.224) - MainThread (61444):
+No user gesture map
+DEBUGWARNING - touchHandler.touchSupported (13:21:09.250) - MainThread (61444):
+Touch only supported on installed copies
+INFO - core.main (13:21:09.253) - MainThread (61444):
+NVDA initialized
+IO - speech.speech.speak (13:21:09.292) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'ChatGPT', '窗口', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:09.351) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'ChatGPT', '区域', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:09.367) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '框架开发', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:09.456) - MainThread (61444):
+Speaking [CallbackCommand(name=say-all:lineReached), LangChangeCommand ('zh_CN'), '可点击', '￼\n', CallbackCommand(name=say-all:lineReached), '跳转到内容\n', CallbackCommand(name=say-all:lineReached), '显示侧边栏\n', CallbackCommand(name=say-all:lineReached), '按钮', '返', '回\n', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:09.591) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '前进\n', CallbackCommand(name=say-all:lineReached), '应用程序菜单', '菜单栏', '菜单项目', '已折叠', '文', '件\n', CallbackCommand(name=say-all:lineReached), '菜单项目', '已折叠', '编', '辑\n', CallbackCommand(name=say-all:lineReached), '菜单项目', '已折叠', '视', '图\n', CallbackCommand(name=say-all:lineReached), '帮', '菜单栏 离开', '助\n', CallbackCommand(name=say-all:lineReached), '其他内容区 路标', '应用导航', '导航区 路标', '按钮', '已折叠', '首页']
+DEBUGWARNING - RPC process 73200 (WindowsTerminal.exe) (13:21:09.614) - Dummy-4 (65584):
+Thread 61744, build\x86_64\remote\ia2Support.cpp, IA2Support_inProcess_initialize, 177:
+Not installing IA2 support as  process is suspendable
+
+IO - speech.speech.speak (13:21:09.746) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'F:\\Y901\\target\\debug\\examples\\a11y_demo.exe', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:09.879) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '搜狗拼音输入法']
+IO - speech.speech.speak (13:21:09.966) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'F:\\Y901\\target\\debug\\examples\\a11y_demo.exe', '终端', CancellableSpeech (still valid)]
+DEBUGWARNING - NVDAObjects.UIA.winConsoleUIA._DiffBasedWinTerminalUIA.event_UIA_notification (13:21:09.973) - MainThread (61444):
+Notification event blocked to avoid double-report: {'notificationKind': 2, 'notificationProcessing': 2, 'displayString': '[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80\n', 'activityId': 'TerminalTextOutput'}
+DEBUGWARNING - NVDAObjects.UIA.winConsoleUIA._DiffBasedWinTerminalUIA.event_UIA_notification (13:21:10.111) - MainThread (61444):
+Notification event blocked to avoid double-report: {'notificationKind': 2, 'notificationProcessing': 2, 'displayString': '[y901] backend ready: engine=\n', 'activityId': 'TerminalTextOutput'}
+DEBUGWARNING - NVDAObjects.UIA.winConsoleUIA._DiffBasedWinTerminalUIA.event_UIA_notification (13:21:10.115) - MainThread (61444):
+Notification event blocked to avoid double-report: {'notificationKind': 2, 'notificationProcessing': 2, 'displayString': 'legacy\n ascent=\n17\n.\n19\n atlas=\n1024\n', 'activityId': 'TerminalTextOutput'}
+IO - speech.speech.speak (13:21:10.156) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'Y901 无障碍验收', '窗口', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:10.282) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '保存（Ctrl+S）', '按钮', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:11.179) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '已保存 1 次']
+IO - speech.speech.speak (13:21:13.285) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '启用同步', '复选框', '未选中', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:14.266) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '已选中']
+IO - speech.speech.speak (13:21:15.116) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '音量', '滑块', '0.50', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:16.028) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '0.75']
+IO - speech.speech.speak (13:21:16.956) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '备注', '编辑框', '可编辑文本', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:17.871) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '设置', '树视图', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:18.716) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'F:\\Y901\\target\\debug\\examples\\a11y_demo.exe', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:18.748) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'F:\\Y901\\target\\debug\\examples\\a11y_demo.exe', '终端', CancellableSpeech (still valid)]
+DEBUGWARNING - UIAHandler.UIAHandler.getNearestWindowHandle (13:21:18.936) - Dummy-26 (71096):
+error walking up to an element with a valid windowHandle
+Traceback (most recent call last):
+  File "UIAHandler\__init__.pyc", line 1383, in getNearestWindowHandle
+_ctypes.COMError: (-2147467259, '未指定的错误', (None, None, None, 0, None))
+DEBUGWARNING - appModuleHandler.getProcessHandleFromProcessId (13:21:18.957) - MainThread (61444):
+Unable to open process for processId 0
+Traceback (most recent call last):
+  File "appModuleHandler.pyc", line 207, in getProcessHandleFromProcessId
+OSError: [WinError 87] 参数错误。
+DEBUGWARNING - appModuleHandler.getProcessHandleFromProcessId (13:21:18.958) - MainThread (61444):
+Unable to get process handle for process 0 using window enumeration and subsequently getting process handle from that window
+Traceback (most recent call last):
+  File "appModuleHandler.pyc", line 220, in getProcessHandleFromProcessId
+RuntimeError: No window handle found for process 0 to create process handle
+DEBUGWARNING - appModuleHandler.AppModule._get_isAlive (13:21:18.998) - MainThread (61444):
+Process handle 0 for AppModule(appModuleHandler, appName='[system process]', processID=0) is invalid, assuming process is dead.
+IO - speech.speech.speak (13:21:19.057) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), 'ChatGPT', '窗口', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:19.059) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '框架开发', CancellableSpeech (still valid)]
+IO - speech.speech.speak (13:21:19.066) - MainThread (61444):
+Speaking [CallbackCommand(name=say-all:lineReached), LangChangeCommand ('zh_CN'), '可点击', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.067) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '可点击', '链接', '跳转到内容', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.086) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '按钮', '已折叠', '显示侧边栏', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.088) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '按钮', '返回', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.118) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '按钮', '不可用', '前进', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.119) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '应用程序菜单', '菜单栏', '菜单项目', '子菜单', '文件', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.148) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '菜单项目', '子菜单', '编辑', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.150) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '菜单项目', '子菜单', '视图', CallbackCommand(name=say-all:lineReached)]
+IO - speech.speech.speak (13:21:19.180) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '菜单项目', '子菜单', '帮助', CallbackCommand(name=say-all:lineReached), '菜单栏 离开']
+IO - speech.speech.speak (13:21:19.180) - MainThread (61444):
+Speaking [LangChangeCommand ('zh_CN'), '其他内容区 路标', '应用导航', '导航区 路标', '按钮', '已折叠', '当前页', '首页']
+INFO - core.main (13:21:19.541) - MainThread (61444):
+Exiting
+INFO - config.ConfigManager.save (13:21:19.545) - MainThread (61444):
+Base configuration saved
+INFO - NVDAHelperLocal (13:21:19.615) - MainThread (61444):
+Thread 61444, build\x86_64\localWin10\oneCoreSpeech.cpp, ocSpeech_terminate, 236:
+ocSpeech_terminate, token: 0000022C00E1E410
+
+INFO - NVDAHelperLocal (13:21:19.615) - MainThread (61444):
+Thread 61444, build\x86_64\localWin10\oneCoreSpeech.cpp, OcSpeechState::terminate, 106:
+Terminating
+
+INFO - _asyncioEventLoop.terminate (13:21:19.619) - MainThread (61444):
+Terminating asyncio event loop
+INFO - __main__ (13:21:19.961) - MainThread (61444):
+NVDA exit

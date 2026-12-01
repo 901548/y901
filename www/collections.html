@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WASM collections</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; background: #111; overflow: hidden; }
+    #y901-canvas {
+      display: block;
+      width: 800px;
+      height: 600px;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="800" height="600"></canvas>
+  <script type="module">
+    import init, {
+      y901_event_probe,
+      y901_start_collections,
+      y901_tree_probe,
+    } from './pkg-a11y/y901_shell.js';
+
+    try {
+      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm' });
+      y901_start_collections();
+      window.y901TreeProbe = y901_tree_probe;
+      window.y901EventProbe = y901_event_probe;
+      document.title = 'Y901 collections ready';
+    } catch (e) {
+      document.title = `Y901 collections FAIL ${e && (e.message || e)}`;
+    }
+  </script>
+</body>
+</html>

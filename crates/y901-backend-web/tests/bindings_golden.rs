@@ -13,6 +13,7 @@
 //! 都不会链接 JS。源码快照是唯一能在 CI（native）里跑的形式。
 
 const SRC: &str = include_str!("../src/bindings.rs");
+const WEBGL_SRC: &str = include_str!("../src/webgl.rs");
 
 /// 收集源码里所有 `js_name = "…"` 的值（引号形式）。
 fn quoted_js_names() -> Vec<String> {
@@ -62,23 +63,31 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "CompositionEvent",
     "DataTransfer",
     "Document",
+    "DragEvent",
     "Element",
     "Event",
     "EventTarget",
+    "File",
+    "FileList",
     "HTMLInputElement",
+    "HTMLTextAreaElement",
     "HtmlCanvasElement",
     "ImageData",
     "KeyboardEvent",
     "MouseEvent",
     "Navigator",
     "PointerEvent",
+    "Promise",
+    "ResizeObserver",
     "Uint8ClampedArray",
+    "UserActivation",
     "WheelEvent",
     "activeElement",
     "addEventListener",
     "altKey",
     "appendChild",
     "cancelAnimationFrame",
+    "catch",
     "clientHeight",
     "clientWidth",
     "clientX",
@@ -88,37 +97,56 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "createElement",
     "createImageData",
     "ctrlKey",
+    "dataTransfer",
     "deltaMode",
     "deltaY",
     "devicePixelRatio",
+    "disconnect",
     "execCommand",
+    "exitFullscreen",
+    "files",
+    "fullscreenElement",
+    "fullscreenEnabled",
     "getAttribute",
     "getContext",
     "getData",
     "getElementById",
+    "getModifierState",
     "getPropertyPriority",
     "getPropertyValue",
+    "isActive",
     "isComposing",
+    "isSameNode",
+    "item",
     "keyCode",
     "metaKey",
+    "name",
     "navigator",
+    "observe",
     "offsetX",
     "offsetY",
+    "ownerDocument",
     "pointerId",
     "preventDefault",
     "putImageData",
     "releasePointerCapture",
     "remove",
+    "removeAttribute",
+    "repeat",
     "requestAnimationFrame",
+    "requestFullscreen",
     "set",
     "setAttribute",
     "setData",
     "setPointerCapture",
     "setProperty",
     "shiftKey",
+    "size",
     "style",
     "tagName",
     "textContent",
+    "type",
+    "userActivation",
     "window",
     "writeText",
 ];
@@ -169,15 +197,16 @@ fn binding_attribute_counts_are_stable() {
             .filter(|l| l.contains(pat))
             .count()
     }
-    assert_eq!(count("method, getter"), 37, "getter 数量变了");
-    assert_eq!(count("method, setter"), 3, "setter 数量变了");
-    assert_eq!(count("constructor"), 2, "constructor 数量变了");
+    assert_eq!(count("method, getter"), 49, "getter 数量变了");
+    assert_eq!(count("method, setter"), 5, "setter 数量变了");
+    assert_eq!(count("constructor"), 3, "constructor 数量变了");
     // 注意：`JsObject::set_prop` 与 `Uint8ClampedArray::set_index` 已删除，
     // 所以 indexing_setter 现在为 0（若未来重新引入，这里会提醒你更新）。
     assert_eq!(count("indexing_setter"), 0, "indexing_setter 数量变了");
-    // 6 = appendChild / remove / textContent(setter) + 2 个 window 级监听目标
-    //     + `navigator.clipboard`（原型上的 getter，非 own property）。
-    assert_eq!(count("structural"), 6, "structural 数量变了");
+    // 8 = appendChild / remove / textContent(setter) / isSameNode
+    //     + 2 个 window 级监听目标
+    //     + `navigator.clipboard` / `navigator.userActivation`（原型上的 getter）。
+    assert_eq!(count("structural"), 8, "structural 数量变了");
     // setProperty 有两个重载（带 priority / 不带），都要保留。
     assert_eq!(
         count("js_name = \"setProperty\""),
@@ -205,12 +234,54 @@ fn dom_type_names_are_pinned() {
         "EventTarget",
         "Element",
         "Document",
+        "ResizeObserver",
+        "DragEvent",
+        "File",
+        "FileList",
+        "UserActivation",
     ] {
         assert!(
             SRC.contains(&format!("js_name = \"{name}\"")),
             "类型 {name} 的 js_name 不见了或被改名"
         );
     }
+}
+
+/// `putImageData` 的脏区重载必须是 **7 个实参**：
+/// `(imageData, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH)`。
+///
+/// 历史上这里漏了 `dx/dy`，只传 6 个参数。native 编译完全看不出问题，
+/// 浏览器只在第一次局部刷新时报 `Overload resolution failed`。
+#[test]
+fn put_image_data_region_keeps_all_seven_arguments() {
+    let start = SRC
+        .find("pub fn put_image_data_region(")
+        .expect("putImageData 脏区绑定不见了");
+    let tail = &SRC[start..];
+    let end = tail.find(");").expect("putImageData 脏区签名没有结束");
+    let signature = &tail[..end];
+    let parameters: Vec<_> = signature
+        .split_once('(')
+        .expect("putImageData 脏区签名缺少参数表")
+        .1
+        .split(',')
+        .map(str::trim)
+        .filter(|parameter| !parameter.is_empty())
+        .collect();
+    assert_eq!(
+        parameters,
+        [
+            "this: &CanvasRenderingContext2d",
+            "data: &ImageData",
+            "dx: f64",
+            "dy: f64",
+            "dirty_x: u32",
+            "dirty_y: u32",
+            "dirty_w: u32",
+            "dirty_h: u32",
+        ],
+        "putImageData 脏区绑定必须保持七参数顺序（另含 this）：\n{signature}"
+    );
 }
 
 /// `global_window` 必须是 **thread_local_v2 静态**（不是函数）：
@@ -224,5 +295,96 @@ fn global_window_stays_a_thread_local_static() {
     assert!(
         SRC.contains("static GLOBAL_WINDOW: Window;"),
         "GLOBAL_WINDOW 静态不见了"
+    );
+}
+
+/// WebGL2 绑定同样只在 wasm32 生成胶水；`texSubImage2D` 的参数个数或顺序写错，
+/// native 测试照样全绿，浏览器只在第一次脏窗口上传时报
+/// `Overload resolution failed`。这里把声明表面和关键 API 名钉住。
+#[test]
+fn webgl2_bindings_are_pinned() {
+    for name in [
+        "WebGL2RenderingContext",
+        "WebGLShader",
+        "WebGLProgram",
+        "WebGLBuffer",
+        "WebGLTexture",
+        "WebGLVertexArrayObject",
+        "WebGLUniformLocation",
+        "getContext",
+        "createShader",
+        "shaderSource",
+        "compileShader",
+        "getShaderParameter",
+        "getShaderInfoLog",
+        "deleteShader",
+        "createProgram",
+        "attachShader",
+        "linkProgram",
+        "getProgramParameter",
+        "getProgramInfoLog",
+        "useProgram",
+        "getAttribLocation",
+        "getUniformLocation",
+        "uniform1i",
+        "createBuffer",
+        "bindBuffer",
+        "bufferData",
+        "createVertexArray",
+        "bindVertexArray",
+        "enableVertexAttribArray",
+        "vertexAttribPointer",
+        "createTexture",
+        "bindTexture",
+        "activeTexture",
+        "texParameteri",
+        "pixelStorei",
+        "texImage2D",
+        "texSubImage2D",
+        "viewport",
+        "disable",
+        "drawArrays",
+        "isContextLost",
+    ] {
+        assert!(
+            WEBGL_SRC.contains(&format!("js_name = \"{name}\"")),
+            "WebGL2 绑定 {name} 不见了或被改名"
+        );
+    }
+}
+
+/// `texSubImage2D` 必须是 WebGL2 的九实参重载（另含 this）：
+/// `(target, level, xoffset, yoffset, width, height, format, type, pixels)`。
+#[test]
+fn tex_sub_image_2d_keeps_all_nine_arguments() {
+    let start = WEBGL_SRC
+        .find("fn tex_sub_image_2d_rgba8(")
+        .expect("texSubImage2D 绑定不见了");
+    let tail = &WEBGL_SRC[start..];
+    let end = tail.find(");").expect("texSubImage2D 签名没有结束");
+    let signature = &tail[..end];
+    let parameters: Vec<_> = signature
+        .split_once('(')
+        .expect("texSubImage2D 签名缺少参数表")
+        .1
+        .split(',')
+        .map(str::trim)
+        .filter(|parameter| !parameter.is_empty())
+        .collect();
+    assert_eq!(
+        parameters,
+        [
+            "this: &WebGl2RenderingContext",
+            "target: u32",
+            "level: i32",
+            "x_offset: i32",
+            "y_offset: i32",
+            "width: i32",
+            "height: i32",
+            "format: u32",
+            "kind: u32",
+            "pixels: &[u8]",
+        ],
+        "texSubImage2D 必须保持九实参顺序（另含 this）：\n{signature}"
     );
 }

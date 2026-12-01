@@ -151,8 +151,20 @@ labelled-by/described-by 关系、live region、屏幕坐标。
 
 - **0.2.7**：README + `docs/WASM.md` 明确 Tier 3：单 canvas、整帧 `putImageData`、
   无 a11y 树、IME 候选窗不可控、无多窗口/FileDrop；不建议做产品。
-- **若要升级（另立 4–6 周项目）**：WebGL2/WebGPU 纹理上传替代 `putImageData`（1–2 周）；
-  脏矩形 `texSubImage2D`（1 周）；DOM a11y 镜像（与 S3 共用，2–3 周）；IME 候选窗仍无解。
+- **2026-12-01 更新**：Web 已补两级缓存 + 脏窗口上屏、HiDPI、Pointer Capture、
+  `keyup/repeat`、文件拖放**元数据**、隐藏 ARIA 镜像的真实 Chrome AXTree 验收、
+  稳定镜像 id / ARIA 引用、IME 只读焦点代理、Tab/Shift+Tab 焦点遍历，以及表格 /
+  TreeView / ListView / Tabs / ComboBox / MenuBar 的活动项方向键与 Enter 提交流程，
+  ContextMenu / Dialog 的方向键、Enter、Esc、模态焦点陷阱与焦点恢复，
+  全量真实 Chrome smoke。另有一个**默认关闭**的 `webgl` feature：复用同一份
+  `UploadPlan`，首帧 / 尺寸变化走 `texImage2D`，脏区走 `texSubImage2D`，空帧零 GL 调用；
+  真实 Chrome + SwiftShader 实测 `renderer=webgl2`，且 WebGL2 截图与同页 2D 基线
+  逐像素一致。初始化失败会回退 2D；运行期上下文丢失不能热切 2D，只停上传、清空上一帧
+  缓存，不宣称热切换。
+  默认路径仍是 2D，产品级 WebGL/WebGPU 默认路径、硬件光栅与移动端仍未承诺，
+  多窗口与绝对路径仍不支持，Tier 3 定位不变。
+- **若要升级（另立项目）**：WebGPU / 硬件光栅与真实 GPU 驱动矩阵；ARIA 镜像的真人
+  读屏器验收、完整角色替换与可编辑镜像；IME 候选窗仍无解。
 - **不做**：把 Web 追到与桌面同能力——维护税与收益不成比例。
 
 ### 4.7 Bus factor：把“一个人的知识”变成“仓库里的约束”
@@ -395,9 +407,11 @@ Web 不能走 AccessKit（读屏器只认 DOM），所以另开一条路：
 
 - `y901-a11y::aria`（**跨平台纯映射，可单测**）：`aria_role` 把 Y901 角色翻成 WAI-ARIA
   角色（`text_input` → `textbox`、`window` → `application`、未知 → `generic`），
-  `to_aria_tree` 把 `Semantics` 翻成 `aria-label` / `aria-description` / `aria-valuetext` /
-  `aria-valuemin`+`aria-valuemax` / `aria-checked`+`aria-expanded`+`aria-selected` /
-  `aria-level` / `aria-live`；**不设的状态不写属性**（"没设"与 `false` 是两种语义）。
+  `to_aria_tree` 把 `Semantics` 翻成 `aria-label` / `aria-description` /
+  `aria-checked`+`aria-expanded`+`aria-selected` / `aria-level` / `aria-live`；
+  textbox 的值走文本内容，slider / spinbutton / progressbar / scrollbar 才用
+  `aria-valuenow` + `aria-valuetext`，并输出 `aria-valuemin`+`aria-valuemax`；
+  **不设的状态不写属性**（"没设"与 `false` 是两种语义）。
   未暴露节点连同子树跳过，与 AccessKit 路径同规则。
 - `y901-backend-web::aria`（feature `a11y`，wasm-only）：把映射结果写入
   `<div id="y901-a11y" role="application">` 隐藏 DOM 树，使用 `clip:rect` + 1px
@@ -407,17 +421,28 @@ Web 不能走 AccessKit（读屏器只认 DOM），所以另开一条路：
   `tick()` 与 rAF 回调在 `frame_step` 之后、**仅当该帧真正上屏**时推树。
   推之前先比对 `tree_fingerprint`（`y901-a11y` 里，带单测）：语义没变就一个 DOM 操作都不做 ——
   动画帧每 16ms 重建一次整棵树会让读屏器看到全新的无障碍树，轻则白做功、重则冲掉当前朗读节点。
-- 测试：ARIA 映射 + 指纹共 15 条纯逻辑单测（角色、属性、缺省不写、范围、隐藏子树、
-  深度统计、敏感标记、指纹稳定性/变更/结构区分/字段边界）；
-  DOM 侧 2 条仅检查容器 id / 样式常量，**不在真实浏览器 DOM 中执行**。
+- 测试：ARIA 映射 + 指纹纯逻辑单测（角色、属性、缺省不写、范围、textbox 文本值、
+  隐藏子树、深度统计、敏感标记、指纹稳定性/变更/结构区分/字段边界）；
+  DOM 侧 2 条检查容器 id / 样式常量，真实浏览器行为由下面的 Chrome e2e 覆盖。
 - CI `web-aria` job：对 wasm32 + `a11y` feature 编译（含默认无 feature 的对照），
-  并跑 `y901-a11y` 单测；**仍不等同于浏览器、DOM 或读屏器测试**。
+  并跑 `y901-a11y` 单测；`scripts/web-smoke.ps1` 另起真实无头 Chrome，
+  核对隐藏 DOM 与 `Accessibility.getFullAXTree` 的角色/名字/值，**真人读屏器仍另算**。
 - **踩坑记录**：wasm-bindgen 的 `extern` 函数带 `this` 参数时**只能以方法调用**
   （`doc.create_element(..)`），写成 `bindings::create_element(doc, ..)` 会报
   "not found in module"——类型（`Document`/`Element`）能解析、函数不能，很容易误判成
   模块不可见。新增绑定后必须同步 `bindings_golden` 的 `EXPECTED_JS_NAMES` 与
   `structural` 计数。
-- **仍未做**：Web ARIA helper 的 runtime 接线、浏览器 DOM 行为测试、真机读屏器验收（讲述人 / Orca / NVDA+浏览器）及焦点代理。
+- **2026-11-30 / 2026-12-01 已完成**：runtime 接线、真实 Chrome DOM/AXTree 行为测试、动态值同步；
+  实测 42 个节点、application/textbox/button 与 `adminZ`，真实焦点保持在 `y901-ime`；
+  镜像节点具备稳定 DOM id，`aria-activedescendant` 指向镜像内目标；IME 桥增加只读
+  焦点代理，同步名字与值摘要但不复制 `value`、不改 `role`；Tab/Shift+Tab 在框架内
+  遍历并阻止浏览器把焦点带离 IME 桥；表格方向键 / Home / End 已让 IME 代理与
+  Chrome AX `activedescendant` 同步报告当前单元格；Tabs 的 `tablist` / `tab`、
+  `Home/End` 与活动页签也已通过同一条 Chrome AX 验收；ComboBox 的
+  `combobox` / `listbox` / `option` 与 MenuBar 的 `menubar` / `menu` / `menuitem`
+  已覆盖 Enter 打开、方向键移动、Enter 提交、焦点进入与关闭还原。
+- **仍未做**：真人浏览器读屏器验收（讲述人 / Orca / NVDA+浏览器）、
+  完整角色替换、可编辑镜像与窗口外独立 OS 浮层。
   验收材料已备好：[`docs/A11Y_ACCEPTANCE.md`](A11Y_ACCEPTANCE.md)（20 项清单 + 记录表）
   与演示页 `crates/y901-shell/examples/a11y_demo.rs`（`--features a11y` 运行）；
   `y901-shell` 与 facade 都已转发 `a11y` feature，用户不必直接依赖后端 crate。
@@ -467,7 +492,12 @@ Windows `gate.ps1` **GATE OK**。所以之前的红是磁盘，不是代码。
 3. **发布（2026-11-22 已完成）**：12 个 crate 已上传 crates.io，`v0.3.0` tag 与 `origin/main` 均已推送；
    下游 `check-consumer.ps1 -Version 0.3.0` 通过，docs.rs 构建亦已确认成功
    （`docs.rs/y901/0.3.0/y901/` 为真实 rustdoc 页面）。详见 [`RELEASE_NOTES_v0.3.0.md`](RELEASE_NOTES_v0.3.0.md) §6。
-4. Web ARIA 镜像的 runtime 接线、浏览器及读屏器验证 —— helper 已存在但尚未集成，属 Tier 3 后续工作，不在 0.3 自动门禁范围。
+4. Web ARIA 镜像的 runtime 接线与 Chrome AXTree 验证已完成（2026-11-30，见“续五十三”）；
+   只读焦点代理、稳定 DOM id 与 ARIA 引用已完成（见“续五十四”）；
+   Tab/Shift+Tab 与表格方向键已完成浏览器 e2e（见“续五十七 / 续五十八”）；
+   ComboBox / MenuBar 也已通过真实浏览器键盘 e2e（见“续六十一”）；
+   真人浏览器读屏器、完整角色替换与可编辑镜像仍未做，
+   属 Tier 3 后续工作。
 
 - 新增 `crates/y901-render/src/text/`：
   - `GlyphKey { face, glyph }` —— 图集键的正确形状（`char` 作键会让不同上下文的

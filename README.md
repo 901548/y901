@@ -9,7 +9,7 @@ A pure-Rust cross-platform GUI framework with its own Win32/D3D11, X11 and Web (
 backends. Text uses a **monospace cell model** (`0.5em × 1em`), which makes it a good fit
 for terminal-style desktop tools, log viewers and file managers.
 
-> [中文说明](README.zh-CN.md) · [Roadmap](docs/ROADMAP.md) · [Platform support](docs/PLATFORMS.md) · [v0.5.0 notes (ready)](docs/RELEASE_NOTES_v0.5.0.md) · [v0.4.0 (released)](docs/RELEASE_NOTES_v0.4.0.md)
+> [中文说明](README.zh-CN.md) · [Roadmap](docs/ROADMAP.md) · [Platform support](docs/PLATFORMS.md) · [v0.7.0 notes (ready)](docs/RELEASE_NOTES_v0.7.0.md) · [v0.6.0 (released)](docs/RELEASE_NOTES_v0.6.0.md)
 
 ## Status
 
@@ -77,17 +77,31 @@ cargo run -p y901-shell --example alert         # four alert variants
 - **Accessibility: semantics tree + AccessKit bridge.** `Widget::semantics` exposes roles,
   labels, values, actions and state; the optional `y901-a11y` crate (facade feature `a11y`)
   maps that to AccessKit, with Windows UIA and Linux AT-SPI adapters behind features.
-  Backend auto-wiring and screen-reader acceptance runs are **not** done yet.
+  Windows native UIA has been exercised with real NVDA and captured speech; Linux AT-SPI
+  and the Web ARIA mirror have automated tree/keyboard coverage, but real screen-reader
+  acceptance on Linux and Web is still pending.
 - **Monospace-only text model.** `cell_metrics_for` always derives cells at
   `0.5em × 1em`; the default font is `NSimSun`. `FontConfig::modern()` switches to
   `Microsoft YaHei UI`, but proportional fonts are visual experiments only.
 - **macOS and Wayland are out of scope.** Wayland users run through XWayland.
-- **Browser backend (Tier 3).** Single canvas, full-frame `putImageData`, hidden-input IME
-  with no candidate-window positioning, no multi-window/FileDrop. DOM semantics exist only
-  behind the opt-in `a11y` feature (a hidden ARIA mirror wired into the frame loop); it has
-  **not** been validated in a real browser or with a screen reader. The `y901` facade does
-  build for `wasm32`; `TerminalWidget` works there too, but `attach_shell` returns an error
-  because a browser cannot spawn a process.
+- **Browser backend (Tier 3).** Single canvas, dirty-rectangle `putImageData` (full-frame
+  fallback), hidden-input IME with no candidate-window positioning, no multi-window/multi-canvas.
+  FileDrop exposes browser-provided name/size/MIME metadata, not absolute paths. DOM semantics
+  exist only behind the opt-in `a11y` feature (a hidden ARIA mirror wired into the frame loop).
+  Runtime fullscreen uses the standard Fullscreen API (user gesture required; the headless
+  Chrome smoke verifies both enter and exit).
+  Real headless Chrome AXTree tests cover roles, names, values, stable DOM ids,
+  `aria-activedescendant`, a read-only IME focus proxy, Tab/Shift+Tab traversal, and table /
+  TreeView / ListView / Tabs / ComboBox / MenuBar keyboard navigation with Enter commit and
+  current-cell/tree-item/list-item/tab/option/menu-item summaries;
+  **real screen-reader users are still untested for Web**. On Windows native windows, NVDA
+  2026.2 has been driven through real UIA actions while its speech was captured from the
+  default speaker and transcribed with Whisper (title, button, live status, checkbox, switch,
+  slider/number arrow keys, textbox, combobox, table, tree and Tab order); browse-mode reading
+  of the static list, initial assertive-alert timing, and human subjective listening remain
+  outside that evidence. The `y901` facade does build for `wasm32`;
+  `TerminalWidget` works there too, but `attach_shell` returns an error because a browser
+  cannot spawn a process.
 - **0.x API.** Breaking changes bump the minor version (0.3.0, 0.4.0 …) and ship migration
   notes in `docs/RELEASE_NOTES_v*.md`; published version numbers are never reused.
 

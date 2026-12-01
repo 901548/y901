@@ -125,6 +125,45 @@ extern "C" {
         this: &HtmlCanvasElement,
         pointer_id: i32,
     ) -> Result<(), JsValue>;
+
+    /// `canvas.ownerDocument`：取 canvas 所属文档。
+    #[wasm_bindgen(method, getter, js_name = "ownerDocument")]
+    pub fn owner_document(this: &HtmlCanvasElement) -> Document;
+
+    /// `canvas.requestFullscreen()`：请求把 canvas 放进全屏。
+    ///
+    /// 浏览器要求调用发生在用户手势（click/keydown 等）的有效期内；
+    /// 调用方必须先检查 `navigator.userActivation.isActive`。
+    #[wasm_bindgen(method, catch, js_name = "requestFullscreen")]
+    pub fn request_fullscreen(this: &HtmlCanvasElement) -> Result<Promise, JsValue>;
+}
+
+/// `ResizeObserver`——监听**元素自身**的 CSS 尺寸变化。
+///
+/// 为什么不能只监听 `window.resize`：画布常放在侧栏/分栏/折叠面板里，
+/// 容器布局一变，canvas 的 `clientWidth/clientHeight` 就变了，但 window 尺寸
+/// 完全没变，不会触发 `resize`。不补这一层时，Rust 仍按旧尺寸布局和分配像素，
+/// 浏览器却把旧位图拉伸到新 CSS 尺寸 —— 表现为文字发虚、命中坐标错位。
+#[wasm_bindgen]
+extern "C" {
+    /// `ResizeObserver`。
+    #[wasm_bindgen(js_name = "ResizeObserver")]
+    pub type ResizeObserver;
+
+    /// `new ResizeObserver(callback)`。
+    ///
+    /// 用 `catch`：极旧浏览器没有该全局构造器时会抛异常。这里把"不支持"
+    /// 降级为 `Err`，调用方仍可退回 `window.resize`，而不是让应用起不来。
+    #[wasm_bindgen(constructor, catch)]
+    pub fn new(callback: &Closure<dyn FnMut(JsValue)>) -> Result<ResizeObserver, JsValue>;
+
+    /// `observer.observe(target)`。
+    #[wasm_bindgen(method, js_name = "observe")]
+    pub fn observe(this: &ResizeObserver, target: &Element);
+
+    /// `observer.disconnect()`：runtime 销毁时停止回调，避免闭包被调用到已释放状态。
+    #[wasm_bindgen(method, js_name = "disconnect")]
+    pub fn disconnect(this: &ResizeObserver);
 }
 
 /// 元素的内联样式表。
@@ -186,10 +225,12 @@ extern "C" {
     pub fn put_image_data_region(
         this: &CanvasRenderingContext2d,
         data: &ImageData,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
+        dx: f64,
+        dy: f64,
+        dirty_x: u32,
+        dirty_y: u32,
+        dirty_w: u32,
+        dirty_h: u32,
     );
 
     /// `createImageData(w, h)`：建一张空图像（可直接写入像素）。
@@ -240,12 +281,24 @@ extern "C" {
     #[wasm_bindgen(method, getter, js_name = "metaKey")]
     pub fn meta_key(this: &KeyboardEvent) -> bool;
 
+    /// `KeyboardEvent.getModifierState("AltGraph")`。
+    ///
+    /// **为什么不能只看 ctrl/alt 布尔**：德语等布局的 AltGr 同时报
+    /// `ctrlKey=true, altKey=true`，但它产生的是可打印字符（`@` / `€`），
+    /// 不是 Ctrl 快捷键。必须用这一位把它和真正的 Ctrl+Alt 区分开。
+    #[wasm_bindgen(method, js_name = "getModifierState")]
+    pub fn get_modifier_state(this: &KeyboardEvent, key: &str) -> bool;
+
     /// `KeyboardEvent.isComposing`：输入法正在组字。
     ///
     /// 组字期间的 `keydown` **不能**当普通按键处理，否则拼音字母会被当成
     /// "要输入的字符"插进输入框。
     #[wasm_bindgen(method, getter, js_name = "isComposing")]
     pub fn is_composing(this: &KeyboardEvent) -> bool;
+
+    /// `KeyboardEvent.repeat`：这是长按产生的自动重复，而不是第一次按下。
+    #[wasm_bindgen(method, getter, js_name = "repeat")]
+    pub fn repeat(this: &KeyboardEvent) -> bool;
 
     /// `KeyboardEvent.keyCode`（已废弃但仍普遍可用）。
     ///
@@ -404,6 +457,17 @@ extern "C" {
     #[wasm_bindgen(js_name = "Document")]
     pub type Document;
 
+    /// `document.fullscreenEnabled`：当前文档是否允许使用 Fullscreen API。
+    ///
+    /// 该值在 iframe / 权限策略下可能为 `false`；此时 `requestFullscreen`
+    /// 必然失败，调用方应在发起请求前给出明确错误。
+    #[wasm_bindgen(method, getter, js_name = "fullscreenEnabled")]
+    pub fn fullscreen_enabled(this: &Document) -> bool;
+
+    /// `document.fullscreenElement`：当前进入全屏的元素（没有则为 `null`/`undefined`）。
+    #[wasm_bindgen(method, getter, js_name = "fullscreenElement")]
+    pub fn fullscreen_element(this: &Document) -> Option<Element>;
+
     /// `document.getElementById(id)`。
     #[wasm_bindgen(method, js_name = "getElementById")]
     pub fn get_element_by_id(this: &Document, id: &str) -> Option<Element>;
@@ -429,6 +493,31 @@ extern "C" {
     /// 调用方应回退到 `writeText`。
     #[wasm_bindgen(method, js_name = "execCommand")]
     pub fn exec_command(this: &Document, command: &str) -> bool;
+
+    /// `document.exitFullscreen()`：退出当前元素的全屏。
+    ///
+    /// 返回 Promise；浏览器拒绝时由调用方附加的 `catch` 处理，不能留下
+    /// unhandled rejection。
+    #[wasm_bindgen(method, catch, js_name = "exitFullscreen")]
+    pub fn exit_fullscreen(this: &Document) -> Result<Promise, JsValue>;
+}
+
+/// 浏览器原生 `Promise`。
+///
+/// 只用来给 Fullscreen API 的异步拒绝挂 `catch`；框架的同步
+/// `WindowBackend::set_fullscreen` 不能阻塞等待 Promise。
+#[wasm_bindgen]
+extern "C" {
+    /// 原生 `Promise` 类型。
+    #[wasm_bindgen(js_name = "Promise")]
+    pub type Promise;
+
+    /// `promise.catch(onRejected)`。
+    ///
+    /// 回调用 `Closure::once_into_js` 创建，所有权交给 JS，避免每帧泄漏
+    /// Rust `Closure`，也避免浏览器把拒绝报告成未处理 Promise。
+    #[wasm_bindgen(method, js_name = "catch")]
+    pub fn catch(this: &Promise, on_rejected: &JsValue) -> Promise;
 }
 
 /// DOM `Element`（取到后用 `unchecked_into` 转成 `HtmlCanvasElement`）。
@@ -441,6 +530,13 @@ extern "C" {
     /// `element.setAttribute(name, value)`。
     #[wasm_bindgen(method, js_name = "setAttribute")]
     pub fn set_attribute(this: &Element, name: &str, value: &str);
+
+    /// `element.removeAttribute(name)`。
+    ///
+    /// 焦点代理在“没有聚焦控件”时必须**删掉**旧属性，而不是写成空串：
+    /// 空的 `aria-label` 仍可能占用属性位并触发无谓的无障碍树更新。
+    #[wasm_bindgen(method, js_name = "removeAttribute")]
+    pub fn remove_attribute(this: &Element, name: &str);
 
     /// `parent.appendChild(child)`。
     ///
@@ -470,6 +566,20 @@ extern "C" {
     /// `element.id`。
     #[wasm_bindgen(method, getter)]
     pub fn id(this: &Element) -> String;
+
+    /// `element.focus()`：把键盘焦点还给这个元素。
+    ///
+    /// 剪贴板复制会临时把焦点移到屏幕外元素；结束后必须把焦点还给复制前的
+    /// `activeElement`，否则隐藏 IME input 会失焦，后续字符输入与粘贴都会失效。
+    #[wasm_bindgen(method)]
+    pub fn focus(this: &Element);
+
+    /// `a.isSameNode(b)`：判断两个 DOM 节点是否是同一个对象。
+    ///
+    /// 不能只比较 `tagName`：页面里可能有多个 `<canvas>`，焦点归属判断必须
+    /// 精确到 Y901 自己的画布。
+    #[wasm_bindgen(method, structural, js_name = "isSameNode")]
+    pub fn is_same_node(this: &Element, other: &Element) -> bool;
 }
 
 /// `HTMLInputElement`——**隐藏的 IME 承接元素**。
@@ -491,6 +601,14 @@ extern "C" {
     #[wasm_bindgen(method, setter)]
     pub fn set_value(this: &HtmlInputElement, v: &str);
 
+    /// `input.type = v`。
+    ///
+    /// 敏感控件聚焦时把 IME 桥切成 `password`：组字串仍由浏览器放在 value 里
+    /// （页面脚本可读，这是密码输入框的既有语义），但**无障碍树不再暴露原文**。
+    /// 非敏感焦点恢复 `text`，否则部分输入法不会启动候选窗。
+    #[wasm_bindgen(method, setter, js_name = "type")]
+    pub fn set_type(this: &HtmlInputElement, v: &str);
+
     /// `input.focus()`——**唤醒输入法的关键一步**。
     #[wasm_bindgen(method)]
     pub fn focus(this: &HtmlInputElement);
@@ -501,6 +619,29 @@ extern "C" {
     /// 必须是"建临时 input → 填值 → select() → execCommand("copy") → 移除"。
     #[wasm_bindgen(method)]
     pub fn select(this: &HtmlInputElement);
+}
+
+/// `HTMLTextAreaElement`——同步写系统剪贴板时的临时多行容器。
+///
+/// 为什么不用 `<input>`：`input` 的 value 清洗会去掉换行，复制 `TextArea`
+/// 的多行文本时会变成一行。`textarea` 保留换行，同时仍支持 `focus/select`。
+#[wasm_bindgen]
+extern "C" {
+    /// `HTMLTextAreaElement`：临时承接待复制文本。
+    #[wasm_bindgen(js_name = "HTMLTextAreaElement")]
+    pub type HtmlTextAreaElement;
+
+    /// `textarea.value = v`。
+    #[wasm_bindgen(method, setter)]
+    pub fn set_value(this: &HtmlTextAreaElement, v: &str);
+
+    /// `textarea.focus()`。
+    #[wasm_bindgen(method)]
+    pub fn focus(this: &HtmlTextAreaElement);
+
+    /// `textarea.select()`：选中全部内容供 `execCommand("copy")` 复制。
+    #[wasm_bindgen(method)]
+    pub fn select(this: &HtmlTextAreaElement);
 }
 
 /// `CompositionEvent`：输入法组字事件。
@@ -554,6 +695,61 @@ extern "C" {
     /// `dataTransfer.setData("text/plain", value)`：写纯文本（同步路径用）。
     #[wasm_bindgen(method, js_name = "setData")]
     pub fn set_data(this: &DataTransfer, format: &str, value: &str);
+
+    /// `dataTransfer.files`：拖入的文件列表（文本拖放时为空）。
+    #[wasm_bindgen(method, getter, js_name = "files")]
+    pub fn files(this: &DataTransfer) -> Option<FileList>;
+}
+
+/// `DragEvent`：DOM 拖放事件。
+///
+/// 它继承 `MouseEvent`，坐标仍从 `offsetX/offsetY` 取；这里只补
+/// `dataTransfer`。
+#[wasm_bindgen]
+extern "C" {
+    /// `DragEvent`。
+    #[wasm_bindgen(js_name = "DragEvent")]
+    pub type DragEvent;
+
+    /// `event.dataTransfer`。
+    #[wasm_bindgen(method, getter, js_name = "dataTransfer")]
+    pub fn data_transfer(this: &DragEvent) -> Option<DataTransfer>;
+}
+
+/// `FileList`：`DataTransfer.files` 的只读列表。
+#[wasm_bindgen]
+extern "C" {
+    /// `FileList`。
+    #[wasm_bindgen(js_name = "FileList")]
+    pub type FileList;
+
+    /// 文件数量。
+    #[wasm_bindgen(method, getter)]
+    pub fn length(this: &FileList) -> u32;
+
+    /// `list.item(index)`。
+    #[wasm_bindgen(method, js_name = "item")]
+    pub fn item(this: &FileList, index: u32) -> Option<File>;
+}
+
+/// `File`：浏览器提供的文件元数据（**没有路径**）。
+#[wasm_bindgen]
+extern "C" {
+    /// `File`。
+    #[wasm_bindgen(js_name = "File")]
+    pub type File;
+
+    /// 文件名。
+    #[wasm_bindgen(method, getter, js_name = "name")]
+    pub fn name(this: &File) -> String;
+
+    /// 字节数。
+    #[wasm_bindgen(method, getter, js_name = "size")]
+    pub fn size(this: &File) -> f64;
+
+    /// MIME 类型（未知时通常是空串）。
+    #[wasm_bindgen(method, getter, js_name = "type")]
+    pub fn mime_type(this: &File) -> String;
 }
 
 /// `navigator` / `navigator.clipboard`（异步标准 API，仅安全上下文存在）。
@@ -566,6 +762,18 @@ extern "C" {
     /// `navigator.clipboard`（非安全上下文下是 `undefined`，因此是 `Option`）。
     #[wasm_bindgen(method, getter, structural)]
     pub fn clipboard(this: &Navigator) -> Option<AsyncClipboard>;
+
+    /// `navigator.userActivation`（现代浏览器提供；旧浏览器为 `undefined`）。
+    #[wasm_bindgen(method, getter, structural, js_name = "userActivation")]
+    pub fn user_activation(this: &Navigator) -> Option<UserActivation>;
+
+    /// `UserActivation`：浏览器用户激活状态。
+    #[wasm_bindgen(js_name = "UserActivation")]
+    pub type UserActivation;
+
+    /// `navigator.userActivation.isActive`：当前是否仍处于瞬时用户激活窗口。
+    #[wasm_bindgen(method, getter, js_name = "isActive")]
+    pub fn is_active(this: &UserActivation) -> bool;
 
     /// `Clipboard`（异步剪贴板）。
     #[wasm_bindgen(js_name = "Clipboard")]
@@ -586,6 +794,14 @@ extern "C" {
 /// 取 `navigator.clipboard`（不可用时返回 `None`，不 panic）。
 pub fn navigator_clipboard() -> Option<AsyncClipboard> {
     NAVIGATOR.with(|n| n.clipboard())
+}
+
+/// 当前浏览器是否仍有用户手势激活。
+///
+/// `None` = 浏览器没有 `navigator.userActivation`（旧浏览器）。调用方应
+/// 继续尝试 Fullscreen API，而不是把“无法判断”误判成“没有手势”。
+pub fn user_activation_is_active() -> Option<bool> {
+    NAVIGATOR.with(|n| n.user_activation().map(|activation| activation.is_active()))
 }
 
 /// `console.log`。

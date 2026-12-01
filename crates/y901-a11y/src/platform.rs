@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | Windows | `accesskit_windows::Adapter`（UIA） | feature `windows-uia` |
 //! | Linux | `accesskit_unix::Adapter`（AT-SPI over D-Bus） | feature `unix-atspi` |
-//! | Web | 隐藏 DOM 镜像（ARIA 属性） | 未实现，见 `docs/ROADMAP.md` |
+//! | Web | 隐藏 DOM 镜像（ARIA 属性） | 只读镜像已实现（`a11y` feature）；可编辑镜像未做 |
 //!
 //! ## 为什么用 trait 包一层
 //!

@@ -85,6 +85,13 @@ pub enum X11Event {
         /// 窗口内 y
         event_y: i16,
     },
+    /// 键盘焦点进入/离开窗口（`FocusIn` / `FocusOut`）。
+    Focus {
+        /// `true` = FocusIn，`false` = FocusOut。
+        focused: bool,
+        /// 事件窗口
+        event: u32,
+    },
     /// 窗口关闭（可能来自 `WM_DELETE_WINDOW` 的 ClientMessage 或 DestroyNotify）
     Destroy {
         /// 事件窗口
@@ -206,18 +213,26 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
             event_x: ev16(24) as i16,
             event_y: ev16(26) as i16,
         },
+        event_code::FOCUS_IN | event_code::FOCUS_OUT => X11Event::Focus {
+            focused: code == event_code::FOCUS_IN,
+            event: ev(4),
+        },
         event_code::DESTROY_NOTIFY => X11Event::Destroy {
             event: ev(4),
             window: ev(8),
         },
         event_code::SELECTION_NOTIFY => X11Event::SelectionNotify {
             // 布局（X11 规范 "SelectionNotify"）：
-            //   4-7 requestor / 8-11 selection / 12-15 target / 16-19 property / 20-23 time
-            requestor: ev(4),
-            selection: ev(8),
-            target: ev(12),
-            property: ev(16),
-            time: ev(20),
+            //   4-7 time / 8-11 requestor / 12-15 selection / 16-19 target /
+            //   20-23 property
+            //
+            // 注意：**不要**把 time 当 requestor。这里曾整体错位一格，纯函数测试
+            // 抓不到，只有真实 `ConvertSelection` 往返（XDND）才会暴露。
+            requestor: ev(8),
+            selection: ev(12),
+            target: ev(16),
+            property: ev(20),
+            time: ev(4),
         },
         event_code::CLIENT_MESSAGE => X11Event::ClientMessage {
             window: ev(4),
@@ -227,4 +242,53 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
         },
         _ => X11Event::Unknown { code },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_notify_fields_match_the_x11_layout() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = event_code::SELECTION_NOTIFY;
+        bytes[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes()); // time
+        bytes[8..12].copy_from_slice(&0x5566_7788u32.to_le_bytes()); // requestor
+        bytes[12..16].copy_from_slice(&0x99AA_BBCCu32.to_le_bytes()); // selection
+        bytes[16..20].copy_from_slice(&0xDDEE_FF00u32.to_le_bytes()); // target
+        bytes[20..24].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // property
+
+        assert_eq!(
+            decode_event(&bytes).expect("32 字节事件"),
+            X11Event::SelectionNotify {
+                requestor: 0x5566_7788,
+                selection: 0x99AA_BBCC,
+                target: 0xDDEE_FF00,
+                property: 0x1234_5678,
+                time: 0x1122_3344,
+            }
+        );
+    }
+
+    #[test]
+    fn focus_events_preserve_direction_and_window() {
+        let mut bytes = [0u8; 32];
+        bytes[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        bytes[0] = event_code::FOCUS_IN;
+        assert_eq!(
+            decode_event(&bytes).expect("FocusIn"),
+            X11Event::Focus {
+                focused: true,
+                event: 0x1234_5678,
+            }
+        );
+        bytes[0] = event_code::FOCUS_OUT;
+        assert_eq!(
+            decode_event(&bytes).expect("FocusOut"),
+            X11Event::Focus {
+                focused: false,
+                event: 0x1234_5678,
+            }
+        );
+    }
 }

@@ -60,11 +60,13 @@ const MATRIX: &[(&str, bool, bool, bool, usize)] = &[
     ("Switch", true, true, true, 0),
     ("Slider", true, true, true, 0),
     ("ComboBox", true, true, true, 0),
-    ("RadioGroup", true, true, true, 0),
+    // 单选组的动作在**虚拟 radio 子节点**上（每个选项可单独 Click 选中），
+    // 组本身只提供名字与分组语义。
+    ("RadioGroup", true, true, false, 2),
     ("Table", true, true, true, 2),
     ("TreeView", true, true, false, 1),
     ("ListView", true, true, true, 3),
-    ("MenuBar", true, true, false, 0),
+    ("MenuBar", true, true, false, 1),
     ("SplitView", true, true, true, 0),
     // 文本输入类：可聚焦 + 有 a11y 动作，但键盘走 `UiEvent::Text`（下面单独验）
     ("NumberInput", true, false, true, 0),
@@ -199,6 +201,7 @@ fn every_interactive_widget_covers_the_input_channels_it_promises() {
         let mut w = build(name);
         let _ = arrange(w.as_mut());
         let sem = w.semantics();
+        let virtuals = w.a11y_virtual_children();
 
         let got_focus = w.focusable();
         if got_focus != want_focus {
@@ -215,10 +218,15 @@ fn every_interactive_widget_covers_the_input_channels_it_promises() {
                 "{name}: a11y 动作={got_action}，期望 {want_action}"
             ));
         }
-        let got_virtual = w.a11y_virtual_children().len();
+        let got_virtual = virtuals.len();
         if got_virtual != want_virtual {
             failures.push(format!(
                 "{name}: 虚拟子节点={got_virtual}，期望 {want_virtual}（虚拟化行的无障碍导出）"
+            ));
+        }
+        if want_virtual > 0 && !virtuals.iter().any(|n| !n.semantics.actions.is_empty()) {
+            failures.push(format!(
+                "{name}: 导出了 {want_virtual} 个虚拟子节点，但没有任何一个暴露 a11y 动作"
             ));
         }
         if !sem.exposed_to_ai {

@@ -245,7 +245,7 @@ fn serve_request(
         if let Err(e) = conn.send(&crate::encode_change_property(
             requestor,
             property,
-            33, // ATOM
+            4, // ATOM（X11 预定义原子）
             32,
             crate::encode::PropMode::Replace,
             &data,

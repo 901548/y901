@@ -28,12 +28,18 @@ pub struct X11Window {
     conn: Connection,
     /// 窗口 ID
     pub wid: u32,
+    /// 根窗口 ID（XDND 根坐标 → 客户区坐标换算用）。
+    root: u32,
     /// GC ID
     gc: u32,
     width: u16,
     height: u16,
     depth: u8,
     keymap: Keymap,
+    /// `WM_PROTOCOLS` 原子：只有它承载的 ClientMessage 才允许触发关窗。
+    wm_protocols: u32,
+    /// `WM_DELETE_WINDOW` 原子。
+    wm_delete_window: u32,
     /// 被 `wake()` 置位的标志（`poll` 的短轮询会检查它）
     woken: Arc<AtomicBool>,
     /// MIT-SHM：有则走共享内存，没有则回退到分块 PutImage
@@ -60,17 +66,14 @@ pub struct X11Window {
     ime: Box<dyn crate::ime::ImeClient>,
     /// 是否已经向 IME 声明过焦点（避免每个按键都发 `FocusIn`）。
     ime_focused: bool,
+    /// X11 核心协议不提供"这是自动重复"标志；用按下位图与最近释放时间识别。
+    pressed_keys: [bool; 256],
+    /// 最近一次**真实** KeyRelease（用于识别 X11 的 release+press 自动重复）。
+    last_release: Option<(u8, std::time::Instant)>,
     /// **XDND（拖放）原子**（`None` = 服务器不肯 intern，拖放整体关闭）。
     xdnd_atoms: Option<XdndAtoms>,
     /// 当前这次拖放的中间状态（`None` = 没有拖放在进行）。
     xdnd_drag: Option<XdndDrag>,
-    /// 最后一次**客户区**指针位置（`FileDrop` 的落点用它）。
-    ///
-    /// 为什么不从 `XdndPosition` 的根坐标换算：那需要一次 `TranslateCoordinates`
-    /// 往返，而 WM 重父化后 `ConfigureNotify` 的 x/y 也不是根坐标。拖放开始前指针
-    /// 一定在我们窗口里（`XdndEnter` 的前提），用最后一次 Motion 的客户区坐标
-    /// 既准确又零成本。
-    last_motion: (f32, f32),
     /// **AT-SPI 无障碍桥**（feature `a11y`）。
     ///
     /// X11 下没有 HWND 这类句柄，AT-SPI 也不绑窗口，所以直接在 `create` 里建，
@@ -135,6 +138,8 @@ struct XdndAtoms {
     status: u32,
     /// `XdndDrop`
     drop: u32,
+    /// `XdndLeave`
+    leave: u32,
     /// `XdndFinished`
     finished: u32,
     /// `XdndSelection`
@@ -162,6 +167,7 @@ impl XdndAtoms {
             position: intern(conn, n::POSITION).ok()?,
             status: intern(conn, n::STATUS).ok()?,
             drop: intern(conn, n::DROP).ok()?,
+            leave: intern(conn, n::LEAVE).ok()?,
             finished: intern(conn, n::FINISHED).ok()?,
             selection: intern(conn, n::SELECTION).ok()?,
             type_list: intern(conn, n::TYPE_LIST).ok()?,
@@ -178,6 +184,7 @@ impl XdndAtoms {
             self.position,
             self.status,
             self.drop,
+            self.leave,
             self.finished,
         ]
         .contains(&message_type)
@@ -204,6 +211,8 @@ struct XdndDrag {
     version: u32,
     /// 源是否提供了我们支持的格式（`text/uri-list`）。
     accept: bool,
+    /// 最近一次 `XdndPosition` 换算出的客户区落点。
+    drop_pos: (f32, f32),
 }
 
 /// 对外可用的光标形状（与 `y901_ui::Cursor` 一一对应）。
@@ -598,7 +607,10 @@ impl X11Window {
             (ValueMask::BackPixel, 0x0000_0000),
             // ExposureMask(1<<15=0x8000) | KeyPress(1) | KeyRelease(2) | ButtonPress(4)
             // | ButtonRelease(8) | PointerMotion(64) | StructureNotify(1<<17=0x20000)
-            (ValueMask::EventMask, 0x0002_804F),
+            // | FocusChangeMask(1<<21=0x200000)
+            // 没有 FocusChangeMask 时 `FocusIn/Out` 永远不会到达，IME 上下文
+            // 与 AT-SPI 的窗口焦点状态只能靠第一个按键猜测。
+            (ValueMask::EventMask, 0x0022_804F),
         ];
         conn.send(&encode_create_window(&CreateWindowArgs {
             wid,
@@ -622,7 +634,7 @@ impl X11Window {
         //
         // **必须在 `MapWindow` 之前设置**：WM 在管理（reparent）窗口时就会读取 `WM_PROTOCOLS`，
         // 映射后才设就晚了 —— 那时 WM 仍会走 `XKillClient`。
-        {
+        let (wm_protocols, wm_delete_window) = {
             let wm_protocols = intern(&mut conn, b"WM_PROTOCOLS")?;
             let wm_delete_window = intern(&mut conn, b"WM_DELETE_WINDOW")?;
             // 预定义原子 `ATOM = 4`（X11 协议附录 B）：`WM_PROTOCOLS` 的类型就是 ATOM 数组。
@@ -636,7 +648,8 @@ impl X11Window {
                 &wm_delete_window.to_le_bytes(),
             ))?;
             conn.flush()?;
-        }
+            (wm_protocols, wm_delete_window)
+        };
 
         conn.send(&encode_map_window(wid))?;
 
@@ -731,11 +744,14 @@ impl X11Window {
         Ok(Self {
             conn,
             wid,
+            root: info.root,
             gc,
             width,
             height,
             depth: info.root_depth,
             keymap,
+            wm_protocols,
+            wm_delete_window,
             woken: Arc::new(AtomicBool::new(false)),
             shm,
             cursors,
@@ -753,9 +769,10 @@ impl X11Window {
             shm_slot: SHM_SLOT_FIRST + 1,
             ime: Box::new(crate::ime::NoIme),
             ime_focused: false,
+            pressed_keys: [false; 256],
+            last_release: None,
             xdnd_atoms,
             xdnd_drag: None,
-            last_motion: (0.0, 0.0),
             #[cfg(feature = "a11y")]
             a11y: Some(y901_a11y::platform::unix_atspi::UnixAtspi::new()),
             #[cfg(feature = "a11y")]
@@ -898,6 +915,11 @@ impl X11Window {
         self.ime.available()
     }
 
+    /// 当前窗口是否已向 IME 声明键盘焦点（诊断/测试用）。
+    pub fn ime_focused(&self) -> bool {
+        self.ime_focused
+    }
+
     /// 只读光栅器（命令行工具 / 测试用）。
     pub fn soft(&self) -> &SoftBackend {
         &self.soft
@@ -989,31 +1011,39 @@ impl X11Window {
         // 用"最近一次推送"的映射反查，才是用户实际看到的那棵树。
         self.a11y_node_ids = node_ids;
         while let Some(req) = bridge.poll_action() {
-            if !matches!(req.action, y901_a11y::accesskit::Action::Click) {
-                continue;
-            }
-            match self.a11y_node_ids.y901_of(req.target_node) {
-                Some(id) => {
-                    let id = id.to_string();
-                    tree.dispatch_to(
-                        &id,
-                        &y901_ui::UiEvent::Action {
-                            name: "click".to_string(),
-                            args: y901_ui::json::Json::obj(),
-                        },
+            let Some(id) = self
+                .a11y_node_ids
+                .y901_of(req.target_node)
+                .map(|id| id.to_string())
+            else {
+                // 节点已经不在树里：丢弃，并且**每个进程只告警一次**。
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "[y901] 无障碍动作指向已不存在的节点（AccessKit id {:?}），已丢弃",
+                        req.target_node
                     );
                 }
-                None => {
-                    // 节点已经不在树里：丢弃，并且**每个进程只告警一次**。
-                    static WARNED: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        eprintln!(
-                            "[y901] 无障碍动作指向已不存在的节点（AccessKit id {:?}），已丢弃",
-                            req.target_node
-                        );
+                continue;
+            };
+            match y901_a11y::route_action(req.action, req.data.as_ref()) {
+                Some(y901_a11y::A11yDispatch::Focus) => {
+                    if let Some(target) = tree.a11y_focus_target(&id) {
+                        tree.set_focus(Some(target));
                     }
                 }
+                Some(y901_a11y::A11yDispatch::Blur) => {
+                    if let Some(target) = tree.a11y_focus_target(&id) {
+                        if tree.focus() == Some(target.as_str()) {
+                            tree.set_focus(None);
+                        }
+                    }
+                }
+                Some(y901_a11y::A11yDispatch::Event(event)) => {
+                    tree.dispatch_to(&id, &event);
+                }
+                None => {}
             }
         }
     }
@@ -1095,6 +1125,7 @@ impl X11Window {
                     source: info.source,
                     version: info.version,
                     accept,
+                    drop_pos: (0.0, 0.0),
                 });
                 XdndStep::Consumed
             }
@@ -1103,9 +1134,26 @@ impl X11Window {
             X11Event::ClientMessage {
                 message_type, data, ..
             } if *message_type == atoms.position => {
-                let Some(drag) = self.xdnd_drag else {
+                let Some(mut drag) = self.xdnd_drag else {
                     return XdndStep::Consumed;
                 };
+                // `data[2]` 低 16 位 = 根窗口 x，高 16 位 = 根窗口 y。
+                // 拖放源抓着指针，目标收不到 MotionNotify；必须用协议往返换算，
+                // 不能继续依赖 `last_motion`（它通常停在拖入前的旧位置）。
+                let root_x = (data[2] & 0xFFFF) as u16 as i16;
+                let root_y = (data[2] >> 16) as u16 as i16;
+                if let Ok((x, y)) = self
+                    .conn
+                    .translate_coordinates(self.root, self.wid, root_x, root_y)
+                {
+                    drag.drop_pos = (
+                        (x as f32).clamp(0.0, (self.width.saturating_sub(1)) as f32),
+                        (y as f32).clamp(0.0, (self.height.saturating_sub(1)) as f32),
+                    );
+                    if let Some(current) = self.xdnd_drag.as_mut() {
+                        current.drop_pos = drag.drop_pos;
+                    }
+                }
                 // 不提供占位矩形（`None`）：矩形只影响源的视觉，不影响正确性。
                 let ev_bytes = crate::xdnd::encode_status(
                     atoms.status,
@@ -1119,6 +1167,12 @@ impl X11Window {
                     self.conn
                         .send(&crate::encode::encode_send_event(drag.source, 0, &ev_bytes));
                 let _ = self.conn.flush();
+                XdndStep::Consumed
+            }
+
+            // ---- 拖出窗口 / 取消：清掉状态，绝不当作关窗 ----
+            X11Event::ClientMessage { message_type, .. } if *message_type == atoms.leave => {
+                self.xdnd_drag = None;
                 XdndStep::Consumed
             }
 
@@ -1215,9 +1269,10 @@ impl X11Window {
                 if !ok {
                     return XdndStep::Consumed;
                 }
-                let (x, y) = self.last_motion;
+                let (x, y) = drag.drop_pos;
                 XdndStep::Emit(RawEvent::FileDrop {
                     paths: paths.into_iter().map(std::path::PathBuf::from).collect(),
+                    files: Vec::new(),
                     x,
                     y,
                 })
@@ -1225,6 +1280,33 @@ impl X11Window {
 
             _ => XdndStep::NotMine,
         }
+    }
+
+    /// 记录 KeyPress，并判定它是否是自动重复。
+    ///
+    /// X11 的两种重复模型都要覆盖：服务器持续发 KeyPress（按下位仍为 true），
+    /// 或合成 KeyRelease+KeyPress（同一键 10ms 内重新按下）。
+    fn note_key_press(&mut self, keycode: u8) -> bool {
+        const REPEAT_GAP_MS: u64 = 10;
+        let now = std::time::Instant::now();
+        let was_down = self.pressed_keys[keycode as usize];
+        let quick_repress = self.last_release.take().is_some_and(|(released, at)| {
+            released == keycode
+                && now.duration_since(at) <= std::time::Duration::from_millis(REPEAT_GAP_MS)
+        });
+        self.pressed_keys[keycode as usize] = true;
+        was_down || quick_repress
+    }
+
+    /// 记录 KeyRelease。只有此前真的按下过才留下"快速重按"时间戳，
+    /// 避免 IME 吞掉 KeyPress 后把下一次真实按下误判为重复。
+    fn note_key_release(&mut self, keycode: u8) {
+        let was_down = std::mem::replace(&mut self.pressed_keys[keycode as usize], false);
+        self.last_release = if was_down {
+            Some((keycode, std::time::Instant::now()))
+        } else {
+            None
+        };
     }
 
     fn map_event(&mut self, ev: &X11Event) -> Option<RawEvent> {
@@ -1271,6 +1353,7 @@ impl X11Window {
                 let ks = if shift { shifted.or(plain) } else { plain }?;
                 let key = keysym_to_key(ks)?;
                 if *pressed {
+                    let repeat = self.note_key_press(*keycode);
                     // borderless fullscreen 没有标题栏与关闭按钮，必须给用户一条出路。
                     // 与 Win32 一致：**只在全屏下**生效；普通窗口的 Esc 仍作为普通按键上报。
                     if self.fullscreen && key == Key::Escape {
@@ -1282,10 +1365,14 @@ impl X11Window {
                     RawEvent::KeyDown {
                         key,
                         mods: modifiers_from_state(*state),
+                        repeat,
                     }
                 } else {
-                    // 对外只需 KeyDown；释放事件目前不用
-                    return None;
+                    self.note_key_release(*keycode);
+                    RawEvent::KeyUp {
+                        key,
+                        mods: modifiers_from_state(*state),
+                    }
                 }
             }
             X11Event::Button {
@@ -1297,45 +1384,47 @@ impl X11Window {
                 ..
             } => {
                 let (x, y) = (*event_x as f32, *event_y as f32);
-                match (*button, *pressed) {
-                    (4, true) | (5, true) => RawEvent::Wheel {
+                let mouse_button = match *button {
+                    1 => MouseButton::Left,
+                    2 => MouseButton::Middle,
+                    3 => MouseButton::Right,
+                    _ => {
+                        // 4/5 是滚轮，6/7 横向滚轮，8/9 侧键：
+                        // 只有 4/5 的 press 产生 Wheel，release 与其它按钮都丢弃。
+                        // 旧实现把 4/5 release 当 Left MouseUp、把 8/9 当 Left，
+                        // 一次滚轮会顺带结束拖拽。
+                        if *pressed && (*button == 4 || *button == 5) {
+                            return Some(RawEvent::Wheel {
+                                x,
+                                y,
+                                delta: if *button == 4 { 120.0 } else { -120.0 },
+                                mods: modifiers_from_state(*state),
+                            });
+                        }
+                        return None;
+                    }
+                };
+                if *pressed {
+                    RawEvent::MouseDown {
                         x,
                         y,
-                        delta: if *button == 4 { 1.0 } else { -1.0 },
-                        mods: modifiers_from_state(*state),
-                    },
-                    (b, true) => RawEvent::MouseDown {
+                        button: mouse_button,
+                    }
+                } else {
+                    RawEvent::MouseUp {
                         x,
                         y,
-                        button: match b {
-                            1 => MouseButton::Left,
-                            2 => MouseButton::Middle,
-                            3 => MouseButton::Right,
-                            _ => MouseButton::Left,
-                        },
-                    },
-                    (b, false) => RawEvent::MouseUp {
-                        x,
-                        y,
-                        button: match b {
-                            1 => MouseButton::Left,
-                            2 => MouseButton::Middle,
-                            3 => MouseButton::Right,
-                            _ => MouseButton::Left,
-                        },
-                    },
+                        button: mouse_button,
+                    }
                 }
             }
             X11Event::Motion {
                 event_x, event_y, ..
-            } => {
-                // 拖放落点要用"最后一次客户区位置"（见 `last_motion` 的字段注释）。
-                self.last_motion = (*event_x as f32, *event_y as f32);
-                RawEvent::MouseMove {
-                    x: *event_x as f32,
-                    y: *event_y as f32,
-                }
-            }
+            } => RawEvent::MouseMove {
+                x: *event_x as f32,
+                y: *event_y as f32,
+            },
+            X11Event::Focus { .. } => return None,
             X11Event::Destroy { .. } => RawEvent::Close,
             X11Event::ClientMessage {
                 message_type, data, ..
@@ -1348,9 +1437,9 @@ impl X11Window {
                         return None;
                     }
                 }
-                // WM_DELETE_WINDOW 的第一个 data 项是那个原子名，
-                // 其余 ClientMessage 仍然按"关窗"处理（WM_PROTOCOLS 协商已完成）
-                if *message_type != 0 && data[0] != 0 {
+                // **只有 WM_PROTOCOLS + WM_DELETE_WINDOW 才是关窗**。
+                // 其它 ClientMessage（XdndLeave、托盘/桌面通知等）一律忽略。
+                if *message_type == self.wm_protocols && data[0] == self.wm_delete_window {
                     RawEvent::Close
                 } else {
                     return None;
@@ -1410,6 +1499,21 @@ impl EventSource for X11Window {
             match self.conn.poll_events(slice) {
                 Ok((events, _errors)) => {
                     for e in &events {
+                        // 窗口焦点变化不映射成框架事件，但必须驱动 IME 与 AT-SPI：
+                        // FocusOut 让 IBus 结束/放弃未完成组字；`ime_focused` 同时
+                        // 是 `pump_a11y` 的窗口焦点状态。
+                        if let X11Event::Focus { focused, .. } = e {
+                            if *focused {
+                                if !self.ime_focused {
+                                    self.ime.focus_in();
+                                    self.ime_focused = true;
+                                }
+                            } else if self.ime_focused {
+                                self.ime.focus_out();
+                                self.ime_focused = false;
+                            }
+                            continue;
+                        }
                         // **拖放先于通用映射**：XDND 的 Enter/Position/Drop 都是
                         // `ClientMessage`，交给 `map_event` 会被误判（历史上
                         // "任何 ClientMessage 都当关窗"就是这么写的）。

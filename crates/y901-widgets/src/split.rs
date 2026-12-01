@@ -342,7 +342,9 @@ impl Widget for SplitView {
             // 而且 `focusable()` 是默认 `false`，连焦点都拿不到。
             // 按 `axis` 取对应方向：水平分栏（左右）用 `←/→`，垂直分栏（上下）用 `↑/↓`；
             // `Home/End` 跳到两端。夹到 `min_sizes` 之后若比例没变，返回 `Ignored` 让外层处理。
-            UiEvent::Key { key, modifiers } if *modifiers == y901_ui::Modifiers::default() => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers }
+                if *modifiers == y901_ui::Modifiers::default() =>
+            {
                 use y901_ui::Key;
                 let step = 0.02;
                 let target = match (self.axis, key) {

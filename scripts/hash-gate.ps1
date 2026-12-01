@@ -53,8 +53,12 @@ $env:Y901_TEST_DPI_SCALE = '1.0'
 $hashArgs = @('test', '-p', 'y901-backend-win32', '--test', 'font_3c_pixels') + $cargoOffline + @('--', '--ignored', '--nocapture')
 $out = & cargo @hashArgs 2>&1 | Out-String
 
-$hashLine = ($out -split "`n" | Where-Object { $_ -match 'FNV 哈希 = (0x[0-9A-Fa-f]+)' } | Select-Object -First 1)
-$sceneLine = ($out -split "`n" | Where-Object { $_ -match '场景 (\d+)x(\d+)' } | Select-Object -First 1)
+# **只匹配 ASCII 锚点**：Rust 测试输出是 UTF-8，而 Windows PowerShell 5.1 在
+# 中文系统上会按 GBK 解码原生进程输出。此前用 "FNV 哈希 = …" / "场景 …" 解析，
+# 中文被解码坏后门禁误报"未找到哈希/尺寸"（实际哈希完全一致）。
+# `FNV` 与 `[3c]` 都是稳定的 ASCII 前缀，跨代码页不会变形。
+$hashLine = ($out -split "`n" | Where-Object { $_ -match 'FNV[^\r\n]*?(0x[0-9A-Fa-f]+)' } | Select-Object -First 1)
+$sceneLine = ($out -split "`n" | Where-Object { $_ -match '\[3c\][^\r\n]*?(\d+)x(\d+)' } | Select-Object -First 1)
 
 if (-not $hashLine -or -not $sceneLine) {
     # 没有 GPU 时 font_3c_pixels 会打 `SKIP: …` 并返回（而不是 panic）。
@@ -71,9 +75,9 @@ if (-not $hashLine -or -not $sceneLine) {
     exit 1
 }
 
-$null = $hashLine -match 'FNV 哈希 = (0x[0-9A-Fa-f]+)'
+$null = $hashLine -match 'FNV[^\r\n]*?(0x[0-9A-Fa-f]+)'
 $hash = $Matches[1]
-$null = $sceneLine -match '场景 (\d+)x(\d+)'
+$null = $sceneLine -match '\[3c\][^\r\n]*?(\d+)x(\d+)'
 $size = "$($Matches[1])x$($Matches[2])"
 $current = "hash=$hash size=$size"
 

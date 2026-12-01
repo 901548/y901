@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WEBGL booting</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #111; }
+    #y901-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="800" height="600"></canvas>
+  <script type="module">
+    // 同一个页面既做 WebGL2 验收，也做 2D 基线：`?renderer=2d` 时换包。
+    // 两份包来自同一份源码，只是 `webgl` feature 开关不同，页面 DOM/CSS 完全一致，
+    // 因此 CDP 可以逐像素比较两条上屏路径。
+    const params = new URLSearchParams(location.search);
+    const pkgDir = params.get('renderer') === '2d' ? './pkg' : './pkg-webgl';
+
+    async function waitForFirstUpload(probe) {
+      for (let i = 0; i < 300; i += 1) {
+        const state = JSON.parse(probe());
+        if (state.uploadedFrames > 0) return state;
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      return JSON.parse(probe());
+    }
+
+    async function run() {
+      const mod = await import(`${pkgDir}/y901_shell.js`);
+      await mod.default({ module_or_path: `${pkgDir}/y901_shell_bg.wasm` });
+      mod.y901_start();
+
+      window.y901RendererProbe = mod.y901_renderer_probe;
+      window.y901TreeProbe = mod.y901_tree_probe;
+      window.y901TextInputProbe = mod.y901_text_input_probe;
+
+      const first = await waitForFirstUpload(mod.y901_renderer_probe);
+      // 注意：这个标题**不是 READY**。首帧可能仍是零字形占位，CDP 若把它当
+      // 就绪信号，就会在字体换装那一帧误判"无变化帧"。READY 只在字体换装后设置。
+      document.title = `Y901 WEBGL FIRSTFRAME renderer=${first.renderer}`;
+
+      try {
+        const resp = await fetch('./fonts/default.ttf');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        mod.y901_font_loaded(new Uint8Array(buf));
+        // 换字体后必须等至少一帧，截图才会包含真字形。
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      } catch (e) {
+        console.warn('[y901] 字体加载失败（保持零字形占位）：', e && (e.message || e));
+      }
+      document.title = `Y901 WEBGL READY renderer=${JSON.parse(mod.y901_renderer_probe()).renderer}`;
+    }
+
+    run().catch((error) => {
+      document.title = `Y901 WEBGL FAIL ${error && (error.message || error)}`;
+      console.error('[y901] webgl 页面初始化失败：', error);
+    });
+  </script>
+</body>
+</html>

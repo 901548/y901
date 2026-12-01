@@ -11,8 +11,10 @@ use y901_ui::{Key, Modifiers, MouseButton};
 
 // Windows 消息号（与 windows-sys 常量一致）
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 // 测试 API：测试内的类型见证/未用常量，仅测试代码引用
 #[allow(dead_code)] // 完整消息集的一部分（用例不覆盖松开左键）
@@ -124,6 +126,48 @@ fn alt_key_produces_system_key_down() {
 }
 
 #[test]
+fn keydown_repeat_flag_comes_from_lparam_bit_30() {
+    let mut f = CharFilter::default();
+    let first = handle_wm_msg(WM_KEYDOWN, 0x28, 0, Modifiers::default(), &mut f);
+    assert!(matches!(
+        first,
+        Some(RawEvent::KeyDown { repeat: false, .. })
+    ));
+
+    let repeated = handle_wm_msg(WM_KEYDOWN, 0x28, 1i64 << 30, Modifiers::default(), &mut f);
+    assert!(matches!(
+        repeated,
+        Some(RawEvent::KeyDown { repeat: true, .. })
+    ));
+}
+
+#[test]
+fn key_release_produces_key_up_without_char() {
+    let mut f = CharFilter::default();
+    let ev = handle_wm_msg(WM_KEYUP, 0x28, 0, Modifiers::default(), &mut f);
+    assert_eq!(
+        ev,
+        Some(RawEvent::KeyUp {
+            key: Key::Down,
+            mods: Modifiers::default(),
+        })
+    );
+}
+
+#[test]
+fn system_key_release_produces_key_up() {
+    let mut f = CharFilter::default();
+    let ev = handle_wm_msg(WM_SYSKEYUP, 0x49, 0, Modifiers::default(), &mut f);
+    assert_eq!(
+        ev,
+        Some(RawEvent::KeyUp {
+            key: Key::Char('i'),
+            mods: Modifiers::default(),
+        })
+    );
+}
+
+#[test]
 fn ctrl_wheel_produces_wheel_with_mods() {
     let mods = Modifiers {
         ctrl: true,
@@ -168,6 +212,50 @@ fn char_after_keydown_is_still_deduplicated() {
     assert!(handle_wm_msg(WM_CHAR, 0x0D, 0, Modifiers::default(), &mut f).is_none());
 }
 
+#[test]
+fn numpad_keydown_is_unknown_and_wm_char_inserts_once() {
+    let mut f = CharFilter::default();
+    // VK_NUMPAD1 = 0x61。WM_KEYDOWN 不得再携带 '1'，否则 WM_CHAR 会双写。
+    let down = handle_wm_msg(WM_KEYDOWN, 0x61, 0, Modifiers::default(), &mut f);
+    assert_eq!(
+        down,
+        Some(RawEvent::KeyDown {
+            key: Key::Unknown,
+            mods: Modifiers::default(),
+            repeat: false,
+        })
+    );
+    assert_eq!(
+        handle_wm_msg(
+            WM_CHAR,
+            u64::from('1' as u32),
+            0,
+            Modifiers::default(),
+            &mut f
+        ),
+        Some(RawEvent::Char { c: '1' })
+    );
+}
+
+#[test]
+fn control_wm_char_never_becomes_text() {
+    let mut f = CharFilter::default();
+    // Ctrl+A 的 WM_CHAR = 0x01；快捷键由 KeyDown 处理，正文通路必须丢弃。
+    assert!(handle_wm_msg(WM_KEYDOWN, 0x41, 0, Modifiers::default(), &mut f).is_some());
+    assert!(handle_wm_msg(WM_CHAR, 0x01, 0, Modifiers::default(), &mut f).is_none());
+    // 去重状态只消费一次，后续正常字符照常提交。
+    assert_eq!(
+        handle_wm_msg(
+            WM_CHAR,
+            u64::from('a' as u32),
+            0,
+            Modifiers::default(),
+            &mut f
+        ),
+        Some(RawEvent::Char { c: 'a' })
+    );
+}
+
 /// WM_DROPFILES → RawEvent::FileDrop → UiEvent::FileDrop 的翻译与路由。
 ///
 /// 无法在测试里构造真实 HDROP（需要 OLE 拖放源），所以这里验证两段可测的链路：
@@ -184,12 +272,13 @@ fn file_drop_translates_and_routes_to_hit_target() {
             PathBuf::from(r"C:\\tmp\\a.txt"),
             PathBuf::from(r"C:\\tmp\\b.bin"),
         ],
+        files: Vec::new(),
         x: 42.0,
         y: 24.0,
     };
     let ev = translate(&raw, Size::new(400.0, 300.0)).expect("FileDrop 必须被翻译");
     match &ev {
-        UiEvent::FileDrop { paths, pos } => {
+        UiEvent::FileDrop { paths, pos, .. } => {
             assert_eq!(paths.len(), 2, "两个路径都要保留");
             assert!(paths[0].ends_with("a.txt"));
             assert_eq!(*pos, Pos::new(42.0, 24.0), "坐标必须保留");

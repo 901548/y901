@@ -20,7 +20,7 @@ use y901_backend_x11::encode::{
 };
 use y901_backend_x11::window::{CreateArgs, X11Window};
 use y901_backend_x11::X11Event;
-use y901_runtime::{EventSource, Presenter};
+use y901_runtime::{EventSource, Presenter, RawEvent};
 use y901_ui::Size;
 
 const W: u16 = 320;
@@ -601,13 +601,242 @@ fn keyboard_input_reaches_the_ui_layer() {
     }
     eprintln!("[x11] poll 拿到：{got:?}");
     let hit = got.iter().find_map(|e| match e {
-        y901_runtime::RawEvent::KeyDown { key, mods } => Some((*key, *mods)),
+        y901_runtime::RawEvent::KeyDown { key, mods, .. } => Some((*key, *mods)),
         _ => None,
     });
     let (key, mods) = hit.expect("应拿到 KeyDown");
     assert_eq!(key, y901_ui::Key::Char('a'), "应是字符 'a'");
     assert!(!mods.shift && !mods.ctrl && !mods.alt, "不带修饰键");
     eprintln!("[x11] ✅ 键盘链路通：SendEvent(KeyPress keycode={kc}) → KeyDown(Char('a'))");
+}
+
+/// 构造一个合法字段布局的 ButtonPress/ButtonRelease 事件（测试专用）。
+fn synth_button_event(
+    window: u32,
+    button: u8,
+    pressed: bool,
+    event_x: i16,
+    event_y: i16,
+    state: u16,
+) -> [u8; 32] {
+    let mut ev = [0u8; 32];
+    ev[0] = if pressed {
+        y901_backend_x11::event_code::BUTTON_PRESS
+    } else {
+        y901_backend_x11::event_code::BUTTON_RELEASE
+    };
+    ev[1] = button;
+    ev[4..8].copy_from_slice(&0u32.to_le_bytes());
+    ev[12..16].copy_from_slice(&window.to_le_bytes());
+    ev[20..22].copy_from_slice(&(event_x as u16).to_le_bytes());
+    ev[22..24].copy_from_slice(&(event_y as u16).to_le_bytes());
+    ev[24..26].copy_from_slice(&(event_x as u16).to_le_bytes());
+    ev[26..28].copy_from_slice(&(event_y as u16).to_le_bytes());
+    ev[28..30].copy_from_slice(&state.to_le_bytes());
+    ev[30] = 1; // same-screen
+    ev
+}
+
+/// 回归：滚轮只产生 Wheel(±120)，4/5 的 release 与 8/9 侧键不产生鼠标事件。
+#[test]
+fn wheel_and_side_buttons_map_without_spurious_mouse_events() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut w = create_window_retry(&d, 240, 160, "button mapping");
+    for _ in 0..20 {
+        if w.poll(10).is_empty() {
+            break;
+        }
+    }
+
+    const BUTTON_MASK: u32 = (1 << 2) | (1 << 3);
+    let mut sender = Connection::connect(&d).expect("发送端连接");
+    for (button, pressed) in [
+        (4u8, true),
+        (4, false),
+        (5, true),
+        (5, false),
+        (8, true),
+        (8, false),
+        (9, true),
+        (9, false),
+        (1, true),
+        (1, false),
+    ] {
+        let ev = synth_button_event(w.wid, button, pressed, 12, 34, 0);
+        sender
+            .send(&y901_backend_x11::encode::encode_send_event(
+                w.wid,
+                BUTTON_MASK,
+                &ev,
+            ))
+            .expect("发 Button 事件");
+    }
+    sender.flush().expect("flush");
+
+    let mut events = Vec::new();
+    for _ in 0..20 {
+        events.extend(w.poll(20));
+        if events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    RawEvent::Wheel { .. } | RawEvent::MouseDown { .. } | RawEvent::MouseUp { .. }
+                )
+            })
+            .count()
+            >= 4
+        {
+            break;
+        }
+    }
+    let relevant: Vec<_> = events
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                RawEvent::Wheel { .. } | RawEvent::MouseDown { .. } | RawEvent::MouseUp { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        relevant,
+        vec![
+            RawEvent::Wheel {
+                x: 12.0,
+                y: 34.0,
+                delta: 120.0,
+                mods: y901_ui::Modifiers::default(),
+            },
+            RawEvent::Wheel {
+                x: 12.0,
+                y: 34.0,
+                delta: -120.0,
+                mods: y901_ui::Modifiers::default(),
+            },
+            RawEvent::MouseDown {
+                x: 12.0,
+                y: 34.0,
+                button: y901_ui::MouseButton::Left,
+            },
+            RawEvent::MouseUp {
+                x: 12.0,
+                y: 34.0,
+                button: y901_ui::MouseButton::Left,
+            },
+        ],
+        "4/5 release 与 8/9 侧键不得产生 MouseUp/MouseDown；滚轮步长应为 120"
+    );
+    eprintln!("[x11] 滚轮/侧键映射通过：仅 Wheel ±120 + 左右键事件");
+}
+
+/// 回归：第二次（及以后）同键 KeyPress 必须标成 `repeat=true`。
+#[test]
+fn held_key_marks_auto_repeat() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut w = create_window_retry(&d, 240, 160, "key repeat");
+    for _ in 0..20 {
+        if w.poll(10).is_empty() {
+            break;
+        }
+    }
+
+    let km = w.keymap().clone();
+    let kc = (km.first_keycode..=km.first_keycode.saturating_add(200))
+        .find(|kc| km.keysym(*kc, 0) == Some(0x20))
+        .expect("键盘表里应有空格键");
+
+    let mut sender = Connection::connect(&d).expect("发送端连接");
+    for _ in 0..2 {
+        let ev = y901_backend_x11::encode::synth_key_event(w.wid, kc, 0, 0, 0, true);
+        sender
+            .send(&y901_backend_x11::encode::encode_send_event(
+                w.wid, 1, // KeyPressMask
+                &ev,
+            ))
+            .expect("发 KeyPress");
+    }
+    sender.flush().expect("flush");
+
+    let mut downs = Vec::new();
+    for _ in 0..20 {
+        for ev in w.poll(20) {
+            if let RawEvent::KeyDown { repeat, .. } = ev {
+                downs.push(repeat);
+            }
+        }
+        if downs.len() >= 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        downs,
+        vec![false, true],
+        "同一键持续按下时，第二次 KeyPress 必须是 repeat=true"
+    );
+    eprintln!("[x11] 自动重复标记通过：首次 false，后续 true");
+}
+
+/// 回归：FocusIn / FocusOut 必须更新 IME 焦点状态，但不能被当成普通 RawEvent。
+#[test]
+fn focus_in_and_out_update_ime_state_without_raw_events() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut w = create_window_retry(&d, 240, 160, "focus");
+    for _ in 0..20 {
+        let _ = w.poll(10);
+    }
+    assert!(!w.ime_focused(), "新窗口在收到 FocusIn 前不应声明 IME 焦点");
+
+    let mut sender = Connection::connect(&d).expect("发送端连接");
+    let root = sender.info().root;
+    let mut focus = |wid: u32| {
+        sender
+            .send(&encode_set_input_focus(wid, 2, 0))
+            .expect("发 SetInputFocus");
+        sender.flush().expect("flush");
+        let errors = sender.sync().expect("sync");
+        assert!(errors.is_empty(), "SetInputFocus 报错：{errors:?}");
+    };
+
+    focus(w.wid);
+    let mut unexpected = Vec::new();
+    for _ in 0..50 {
+        for event in w.poll(20) {
+            if !matches!(event, RawEvent::Resize { .. }) {
+                unexpected.push(event);
+            }
+        }
+        if w.ime_focused() {
+            break;
+        }
+    }
+    assert!(w.ime_focused(), "收到 FocusIn 后应声明 IME 焦点");
+    assert!(
+        unexpected.is_empty(),
+        "FocusIn 不应变成 RawEvent：{unexpected:?}"
+    );
+
+    focus(root);
+    let mut unexpected = Vec::new();
+    for _ in 0..50 {
+        for event in w.poll(20) {
+            if !matches!(event, RawEvent::Resize { .. }) {
+                unexpected.push(event);
+            }
+        }
+        if !w.ime_focused() {
+            break;
+        }
+    }
+    assert!(!w.ime_focused(), "收到 FocusOut 后应释放 IME 焦点");
+    assert!(
+        unexpected.is_empty(),
+        "FocusOut 不应变成 RawEvent：{unexpected:?}"
+    );
+    eprintln!("[x11] FocusIn/FocusOut → IME 焦点状态切换通过（未泄漏 RawEvent）");
 }
 
 /// `SendEvent` 的字节布局（纯逻辑，不连服务器）。
@@ -860,6 +1089,83 @@ fn clipboard_roundtrip_through_selection_protocol() {
         eprintln!("[cb] {which:?}：写 {:?} → 读 {:?}", text, got);
         assert_eq!(got, text, "{which:?} 往返应一致");
     }
+}
+
+/// 回归：TARGETS 应答的属性类型必须是预定义原子 `ATOM=4`，不能写成 WINDOW=33。
+///
+/// 类型写错时 `SelectionNotify` 仍会到，但请求方按 AnyPropertyType 读会拿到
+/// 一个类型不对的列表；按 ATOM 类型过滤则直接读空。这里走真实协议断言 12 字节。
+#[test]
+fn clipboard_targets_property_uses_atom_type() {
+    let (_g, mut c) = connect();
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let cb = y901_backend_x11::clipboard::X11Clipboard::start(&d).expect("启动剪贴板线程");
+    cb.set(y901_backend_x11::clipboard::Selection::Clipboard, "targets")
+        .expect("写入剪贴板");
+
+    let info = c.info().clone();
+    let clipboard = intern_atom(&mut c, b"CLIPBOARD");
+    let targets = intern_atom(&mut c, b"TARGETS");
+    let owner = c
+        .get_selection_owner(clipboard)
+        .expect("查 CLIPBOARD owner");
+    assert_ne!(owner, 0, "剪贴板线程必须先持有 CLIPBOARD");
+
+    let requestor = info.resource_id_base | 0x50;
+    c.send(&encode_create_window(&CreateWindowArgs {
+        wid: requestor,
+        parent: info.root,
+        x: -10,
+        y: -10,
+        width: 1,
+        height: 1,
+        border_width: 0,
+        class: WindowClass::InputOnly,
+        visual: 0,
+        values: &[],
+    }))
+    .expect("建请求方窗口");
+    let property = intern_atom(&mut c, b"Y901_TEST_TARGETS");
+
+    let mut req = [0u8; 32];
+    req[0] = y901_backend_x11::event_code::SELECTION_REQUEST;
+    req[8..12].copy_from_slice(&owner.to_le_bytes());
+    req[12..16].copy_from_slice(&requestor.to_le_bytes());
+    req[16..20].copy_from_slice(&clipboard.to_le_bytes());
+    req[20..24].copy_from_slice(&targets.to_le_bytes());
+    req[24..28].copy_from_slice(&property.to_le_bytes());
+    c.send(&y901_backend_x11::encode::encode_send_event(owner, 0, &req))
+        .expect("发 SelectionRequest");
+    c.flush().expect("flush SelectionRequest");
+
+    let mut notified = false;
+    for _ in 0..20 {
+        let Ok(pkt) = c.next_packet(100) else {
+            continue;
+        };
+        if pkt[0] & 0x7F == y901_backend_x11::event_code::SELECTION_NOTIFY {
+            let requestor_in_reply = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            let target = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+            let prop = u32::from_le_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]);
+            assert_eq!(requestor_in_reply, requestor);
+            assert_eq!(target, targets);
+            assert_eq!(prop, property, "应答必须写回请求方指定属性");
+            notified = true;
+            break;
+        }
+    }
+    assert!(notified, "没有收到 TARGETS 的 SelectionNotify");
+
+    let (format, data) = c
+        .get_property_all(requestor, property, 4, true, 64)
+        .expect("按 ATOM 类型读取 TARGETS");
+    assert_eq!(format, 32, "TARGETS 必须是 32 位原子数组");
+    assert_eq!(
+        data.len(),
+        16,
+        "TARGETS 应包含 TARGETS/UTF8_STRING/TEXT/STRING 四个原子；若属性类型写成 33 会读空"
+    );
+    eprintln!("[x11] TARGETS 属性类型通过：ATOM / format=32 / 4 项");
 }
 
 /// 内部化一个原子并读到它的 id。
@@ -1190,4 +1496,321 @@ fn clipboard_timeout_is_within_600ms() {
         !src.contains("Duration::from_secs(3)"),
         "不得退回 3s：那会让 TextInput 的 Ctrl+V 卡住 3 秒"
     );
+}
+
+/// 验收：XDND 四步链路真的能把 `text/uri-list` 变成 `RawEvent::FileDrop`。
+///
+/// 这不是纯函数测试：测试自己扮演**拖放源**，持有 `XdndSelection`，依次向
+/// `X11Window` 发送 `XdndEnter` / `XdndPosition` / `XdndDrop`，再在源连接上
+/// 应答 `SelectionRequest`（ChangeProperty + SelectionNotify）。目标窗必须：
+///
+/// 1. 回 `XdndStatus`（接受 `text/uri-list`）；
+/// 2. 在 `XdndDrop` 后发 `ConvertSelection`；
+/// 3. 收到 `SelectionNotify` 后读属性、解析 URI、产生 `RawEvent::FileDrop`；
+/// 4. 回 `XdndFinished(success=true)`。
+///
+/// 为什么值得写：协议字段只要错一个字节，Xvfb 会回 BadAtom/BadValue，
+/// 或者 selection 永远等不到；纯函数单测发现不了这种跨连接时序问题。
+#[test]
+fn xdnd_four_step_chain_yields_file_drop() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut target = create_window_retry(&d, 240, 160, "xdnd target");
+
+    // 清掉建窗/映射产生的 Expose/Resize，避免它们混进后面的 poll。
+    for _ in 0..20 {
+        if target.poll(10).is_empty() {
+            break;
+        }
+    }
+
+    let mut source = Connection::connect(&d).expect("连接拖放源");
+    let info = source.info().clone();
+    let source_wid = info.resource_id_base | 0x40;
+    source
+        .send(&encode_create_window(&CreateWindowArgs {
+            wid: source_wid,
+            parent: info.root,
+            x: -10,
+            y: -10,
+            width: 1,
+            height: 1,
+            border_width: 0,
+            class: WindowClass::InputOnly,
+            visual: 0,
+            values: &[],
+        }))
+        .expect("发 CreateWindow(源)");
+    source.flush().expect("flush CreateWindow");
+    assert!(
+        source.sync().expect("sync CreateWindow").is_empty(),
+        "拖放源窗口创建失败"
+    );
+
+    let xdnd_selection = intern_atom(&mut source, b"XdndSelection");
+    let uri_list = intern_atom(&mut source, b"text/uri-list");
+    let enter = intern_atom(&mut source, b"XdndEnter");
+    let position = intern_atom(&mut source, b"XdndPosition");
+    let drop = intern_atom(&mut source, b"XdndDrop");
+    let status = intern_atom(&mut source, b"XdndStatus");
+    let finished = intern_atom(&mut source, b"XdndFinished");
+
+    source
+        .send(&encode_set_selection_owner(source_wid, xdnd_selection, 0))
+        .expect("发 SetSelectionOwner");
+    source.flush().expect("flush SetSelectionOwner");
+    assert!(
+        source.sync().expect("sync SetSelectionOwner").is_empty(),
+        "设置 XdndSelection owner 失败"
+    );
+    assert_eq!(
+        source
+            .get_selection_owner(xdnd_selection)
+            .expect("查 XdndSelection owner"),
+        source_wid,
+        "XdndSelection 必须先由假源持有"
+    );
+
+    // ①/②/③ 一次发完，让目标窗在同一个 poll 里按顺序处理。
+    let enter_ev = y901_backend_x11::encode::client_message_event(
+        target.wid,
+        enter,
+        [source_wid, 5, uri_list, 0, 0],
+    );
+    source
+        .send(&y901_backend_x11::encode::encode_send_event(
+            target.wid, 0, &enter_ev,
+        ))
+        .expect("发 XdndEnter");
+    let position_ev = y901_backend_x11::encode::client_message_event(
+        target.wid,
+        position,
+        // data[2] 低 16 位 = 根坐标 x，高 16 位 = 根坐标 y。
+        // 这里故意用 (10,20) 而非只有 x=10，确保实现真的解析了两个半字。
+        [source_wid, 0, 10 | (20 << 16), 0, 0],
+    );
+    source
+        .send(&y901_backend_x11::encode::encode_send_event(
+            target.wid,
+            0,
+            &position_ev,
+        ))
+        .expect("发 XdndPosition");
+    let drop_ev =
+        y901_backend_x11::encode::client_message_event(target.wid, drop, [source_wid, 0, 0, 0, 0]);
+    source
+        .send(&y901_backend_x11::encode::encode_send_event(
+            target.wid, 0, &drop_ev,
+        ))
+        .expect("发 XdndDrop");
+    source.flush().expect("flush XDND 源事件");
+
+    // 目标窗要处理 Enter/Position/Drop，才会回 XdndStatus 并发 ConvertSelection。
+    let target_events = target.poll(150);
+    assert!(
+        !target_events
+            .iter()
+            .any(|e| matches!(e, RawEvent::FileDrop { .. })),
+        "数据还没到，这时不该产生 FileDrop"
+    );
+
+    // 源连接上会有 XdndStatus 和 SelectionRequest；顺序不保证，逐个收。
+    let mut saw_status = false;
+    let mut request: Option<[u8; 32]> = None;
+    for _ in 0..40 {
+        let Ok(pkt) = source.next_packet(50) else {
+            continue;
+        };
+        if pkt[0] & 0x7F == y901_backend_x11::event_code::CLIENT_MESSAGE {
+            let message_type = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            if message_type == status {
+                let flags = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+                assert_ne!(flags & 1, 0, "目标窗应接受 text/uri-list");
+                saw_status = true;
+            }
+        } else if pkt[0] & 0x7F == y901_backend_x11::event_code::SELECTION_REQUEST {
+            request = Some(pkt);
+            break;
+        }
+    }
+    assert!(saw_status, "目标窗没有回 XdndStatus");
+    let request = request.expect("目标窗没有发 ConvertSelection/SelectionRequest");
+
+    let requestor = u32::from_le_bytes([request[12], request[13], request[14], request[15]]);
+    let selection = u32::from_le_bytes([request[16], request[17], request[18], request[19]]);
+    let target_atom = u32::from_le_bytes([request[20], request[21], request[22], request[23]]);
+    let property = u32::from_le_bytes([request[24], request[25], request[26], request[27]]);
+    let time = u32::from_le_bytes([request[4], request[5], request[6], request[7]]);
+    assert_eq!(requestor, target.wid, "SelectionRequest 应指向目标窗");
+    assert_eq!(
+        selection, xdnd_selection,
+        "请求的 selection 应是 XdndSelection"
+    );
+    assert_eq!(target_atom, uri_list, "请求的格式应是 text/uri-list");
+    assert_ne!(property, 0, "转换成功时 property 不能是 0");
+
+    let payload = b"file:///tmp/y901-xdnd-alpha.txt\r\n\
+file://localhost/tmp/%E4%B8%AD%E6%96%87.txt\r\n\
+# comment line must be ignored\r\n";
+    source
+        .send(&encode_change_property(
+            requestor,
+            property,
+            uri_list,
+            8,
+            PropMode::Replace,
+            payload,
+        ))
+        .expect("写 XDND 数据属性");
+    source.flush().expect("flush ChangeProperty");
+
+    let mut notify = [0u8; 32];
+    notify[0] = y901_backend_x11::event_code::SELECTION_NOTIFY;
+    notify[4..8].copy_from_slice(&time.to_le_bytes());
+    notify[8..12].copy_from_slice(&requestor.to_le_bytes());
+    notify[12..16].copy_from_slice(&selection.to_le_bytes());
+    notify[16..20].copy_from_slice(&target_atom.to_le_bytes());
+    notify[20..24].copy_from_slice(&property.to_le_bytes());
+    source
+        .send(&y901_backend_x11::encode::encode_send_event(
+            requestor, 0, &notify,
+        ))
+        .expect("发 SelectionNotify");
+    source.flush().expect("flush SelectionNotify");
+
+    // ④ 目标窗读属性并产生 FileDrop。
+    let mut dropped: Option<(Vec<std::path::PathBuf>, f32, f32)> = None;
+    for _ in 0..40 {
+        for ev in target.poll(50) {
+            if let RawEvent::FileDrop { paths, x, y, .. } = ev {
+                dropped = Some((paths, x, y));
+            }
+        }
+        if dropped.is_some() {
+            break;
+        }
+    }
+    let (paths, x, y) = dropped.expect("四步链路完成后必须产生 FileDrop");
+    assert_eq!(
+        paths,
+        vec![
+            std::path::PathBuf::from("/tmp/y901-xdnd-alpha.txt"),
+            std::path::PathBuf::from("/tmp/中文.txt"),
+        ],
+        "URI 列表应被解析成精确的文件路径（含百分号解码）"
+    );
+    assert_eq!(
+        (x, y),
+        (10.0, 20.0),
+        "FileDrop 落点必须来自 XdndPosition 的根坐标，经 TranslateCoordinates 换算"
+    );
+
+    // 目标窗必须回 XdndFinished(success=true)，源才算真正完成这次拖放。
+    let mut saw_finished = false;
+    for _ in 0..40 {
+        let Ok(pkt) = source.next_packet(50) else {
+            continue;
+        };
+        if pkt[0] & 0x7F != y901_backend_x11::event_code::CLIENT_MESSAGE {
+            continue;
+        }
+        let message_type = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        if message_type == finished {
+            let success = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+            assert_ne!(success, 0, "XdndFinished 必须报告成功");
+            saw_finished = true;
+            break;
+        }
+    }
+    assert!(saw_finished, "目标窗没有回 XdndFinished");
+
+    // 释放 selection，避免污染共享 Xvfb 上的其它用例。
+    source
+        .send(&encode_set_selection_owner(0, xdnd_selection, 0))
+        .expect("释放 XdndSelection");
+    source.flush().expect("flush 释放 selection");
+    let _ = source.sync();
+    eprintln!("[x11] XDND 四步链路通过：URI → FileDrop → XdndFinished");
+}
+
+/// 回归：`XdndLeave` 与任意 ClientMessage 都不能被当成关窗。
+///
+/// 旧实现把"message_type != 0 且 data[0] != 0"都映射成 `Close`，
+/// 文件拖出窗口（XdndLeave）或桌面托盘通知一到达，窗口就自己关了。
+#[test]
+fn xdnd_leave_and_unrelated_client_messages_do_not_close_window() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut target = create_window_retry(&d, 240, 160, "xdnd leave target");
+    for _ in 0..20 {
+        if target.poll(10).is_empty() {
+            break;
+        }
+    }
+
+    let mut source = Connection::connect(&d).expect("连接拖放源");
+    let info = source.info().clone();
+    let source_wid = info.resource_id_base | 0x41;
+    source
+        .send(&encode_create_window(&CreateWindowArgs {
+            wid: source_wid,
+            parent: info.root,
+            x: -10,
+            y: -10,
+            width: 1,
+            height: 1,
+            border_width: 0,
+            class: WindowClass::InputOnly,
+            visual: 0,
+            values: &[],
+        }))
+        .expect("发 CreateWindow(源)");
+    source.flush().expect("flush CreateWindow");
+    assert!(
+        source.sync().expect("sync CreateWindow").is_empty(),
+        "拖放源窗口创建失败"
+    );
+
+    let enter = intern_atom(&mut source, b"XdndEnter");
+    let leave = intern_atom(&mut source, b"XdndLeave");
+    let uri_list = intern_atom(&mut source, b"text/uri-list");
+    let unrelated = intern_atom(&mut source, b"Y901_TEST_UNRELATED");
+    let wm_protocols = intern_atom(&mut source, b"WM_PROTOCOLS");
+    let wm_delete = intern_atom(&mut source, b"WM_DELETE_WINDOW");
+    let target_wid = target.wid;
+
+    let send_client = |source: &mut Connection, kind: u32, data: [u32; 5]| {
+        let ev = y901_backend_x11::encode::client_message_event(target_wid, kind, data);
+        source
+            .send(&y901_backend_x11::encode::encode_send_event(
+                target_wid, 0, &ev,
+            ))
+            .expect("发 ClientMessage");
+        source.flush().expect("flush ClientMessage");
+    };
+
+    send_client(&mut source, enter, [source_wid, 5, uri_list, 0, 0]);
+    send_client(&mut source, leave, [source_wid, 0, 0, 0, 0]);
+    let after_leave = target.poll(80);
+    assert!(
+        !after_leave
+            .iter()
+            .any(|e| matches!(e, RawEvent::Close | RawEvent::FileDrop { .. })),
+        "XdndLeave 不得关闭窗口或伪造文件落下：{after_leave:?}"
+    );
+
+    send_client(&mut source, unrelated, [wm_delete, 0, 0, 0, 0]);
+    let after_unrelated = target.poll(80);
+    assert!(
+        !after_unrelated.iter().any(|e| matches!(e, RawEvent::Close)),
+        "非 WM_PROTOCOLS 的 ClientMessage 不得关窗：{after_unrelated:?}"
+    );
+
+    send_client(&mut source, wm_protocols, [wm_delete, 0, 0, 0, 0]);
+    let after_delete = target.poll(80);
+    assert!(
+        after_delete.iter().any(|e| matches!(e, RawEvent::Close)),
+        "真正的 WM_DELETE_WINDOW 仍必须关窗：{after_delete:?}"
+    );
+    eprintln!("[x11] XdndLeave/未知 ClientMessage 忽略，WM_DELETE_WINDOW 仍有效");
 }

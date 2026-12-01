@@ -743,6 +743,33 @@ impl Connection {
         self.read_reply_u32()
     }
 
+    /// 把源窗口坐标转换到目标窗口坐标（`TranslateCoordinates`，opcode 40）。
+    ///
+    /// 返回 `(dst_x, dst_y)`。`same-screen = false` 或错误包都显式失败，
+    /// 避免把 0 坐标当成"左上角"静默使用。
+    ///
+    /// XDND 拖放期间源抓指针，目标收不到 `MotionNotify`；`XdndPosition` 里的
+    /// 根坐标必须通过这次往返换算成客户区坐标，`FileDrop` 才能命中正确控件。
+    pub fn translate_coordinates(
+        &mut self,
+        src_window: u32,
+        dst_window: u32,
+        src_x: i16,
+        src_y: i16,
+    ) -> Result<(i16, i16), String> {
+        self.send(&crate::encode::encode_translate_coordinates(
+            src_window, dst_window, src_x, src_y,
+        ))?;
+        self.flush()?;
+        let (head, _extra) = self.read_reply_packet()?;
+        if head[1] == 0 {
+            return Err("TranslateCoordinates 报告两个窗口不在同一 screen".to_string());
+        }
+        let x = u16::from_le_bytes([head[12], head[13]]) as i16;
+        let y = u16::from_le_bytes([head[14], head[15]]) as i16;
+        Ok((x, y))
+    }
+
     /// 探测扩展：返回它的**主 opcode**（不支持则 `None`）。
     ///
     /// 为什么要问而不是硬编码：X11 扩展的 opcode 是**服务器分配的**，

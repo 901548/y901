@@ -78,7 +78,7 @@ let options = options.fullscreen(true).theme(None);      // 其余链式，可�
 
 1. B1 `Options`（先加 builder + `Default`，再迁移调用点，最后私有化字段）；
 2. B2 `FontConfig`（同批提交，避免中间态）；
-3. 全量验证：`gate.ps1`、Linux verify（9 步）、`semver-checks`；
+3. 全量验证：`gate.ps1`、Linux verify（11 步）、`semver-checks`；
 4. 写 `RELEASE_NOTES_v0.7.0.md`、升版本到 `0.7.0`；
 5. B3 矩阵扫尾（可与发布解耦，先做完再发也合适）。
 

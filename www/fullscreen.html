@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 fullscreen smoke</title>
+  <style>
+    html, body { margin: 0; background: #111; color: #eee; font: 14px sans-serif; }
+    #y901-canvas {
+      display: block;
+      width: 320px;
+      height: 200px;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+    #controls { padding: 8px; }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="320" height="200"></canvas>
+  <div id="controls">
+    <button id="fs-enter">进入全屏</button>
+  </div>
+  <script type="module">
+    import init, {
+      y901_start,
+      y901_set_fullscreen,
+      y901_fullscreen_probe,
+    } from './pkg/y901_shell.js';
+
+    try {
+      await init({ module_or_path: './pkg/y901_shell_bg.wasm' });
+      y901_start();
+      window.y901SetFullscreen = y901_set_fullscreen;
+      window.y901FullscreenProbe = y901_fullscreen_probe;
+
+      document.getElementById('fs-enter').addEventListener('click', () => {
+        try {
+          y901_set_fullscreen(true);
+        } catch (error) {
+          console.error('[y901] fullscreen enter failed:', error);
+        }
+      });
+    } catch (error) {
+      document.title = `FULLSCREEN FAIL ${error && (error.message || error)}`;
+    }
+  </script>
+</body>
+</html>

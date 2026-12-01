@@ -31,7 +31,8 @@ powershell -NoProfile -File scripts/check-release-readiness.ps1 -SkipGate -SkipP
 ```
 
 它**不发布任何东西**、不打 tag、不推送；退出码 0 = 自动项全绿，
-`BLOCKED` 项会原样列出（凭据 / tag / 工作区 / 真机验收），不会假装通过。
+`BLOCKED` 项会原样列出（crates.io 凭据 / 待推送 tag / 工作区未提交 / 人耳主观听感），
+不会假装通过。
 
 手工等价步骤：
 

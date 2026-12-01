@@ -243,6 +243,12 @@ impl Theme {
         if str_eq(name, "menu_bar") {
             return 4; // list 槽
         }
+        if str_eq(name, "listbox") {
+            return 4; // list 槽
+        }
+        if str_eq(name, "option") {
+            return 6; // list_item 槽
+        }
         // Role 是开放字符串，只能线性比对（8 次 str 比较，可忽略）
         let mut i = 0;
         while i < Theme::SLOTS {

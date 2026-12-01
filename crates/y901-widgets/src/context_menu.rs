@@ -109,10 +109,11 @@ impl Widget for ContextMenu {
         let anchor = Rect::new(pos.x, pos.y, 0.0, 0.0);
         let id = self.menu_id();
         let items = self.items.clone();
+        let label = self.label.clone();
         let cb = self.on_select.clone();
         ctx.request_popup(
             Box::new(move || {
-                let mut menu = Menu::new(id).items(items);
+                let mut menu = Menu::new(id).items(items).label(label);
                 if let Some(cb) = cb {
                     menu = menu.on_select(move |i, label| cb(i, label));
                 }

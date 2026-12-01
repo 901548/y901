@@ -49,6 +49,11 @@ pub struct ListView {
     stick_to_bottom: bool,
     stick_armed: bool,
     painter: Option<RowPainter>,
+    /// 行可访问名称提供者（可选）。
+    ///
+    /// `ListView` 自己不存数据，无法从 painter 回调反推文本；但虚拟行进入
+    /// 无障碍树时必须有一个名字，否则读屏器只能报“列表项”，说不出是哪一项。
+    row_labeler: Option<Box<dyn Fn(usize) -> String>>,
     /// 动态行高（可选）；未设置时用 `row_height`。
     row_height_provider: Option<Box<dyn Fn(usize) -> f32>>,
     /// 行顶部累加高度（长度 `len + 1`）；用于 O(log n) 查行。
@@ -92,6 +97,7 @@ impl ListView {
             stick_to_bottom: false,
             stick_armed: false,
             painter: None,
+            row_labeler: None,
             row_height_provider: None,
             prefix: vec![0.0],
             prefix_dirty: true,
@@ -206,6 +212,18 @@ impl ListView {
     /// 设置行绘制回调（构建器版）。
     pub fn painter(mut self, f: impl FnMut(usize, Rect, &mut dyn RenderCtx) + 'static) -> Self {
         self.painter = Some(Box::new(f));
+        self
+    }
+
+    /// 设置**行可访问名称**提供者（构建器版）。
+    ///
+    /// 输入：`labeler(index) -> 文本`。`ListView` 仍不拥有业务数据；这个回调只用于
+    /// 把当前可见虚拟行映射成读屏器可播报的名字。为空时回退为“第 N 项”。
+    ///
+    /// 为什么需要：画出来的行不是真实 widget，若没有名字，
+    /// `aria-activedescendant` 虽能移动，用户却只听到“列表项”而不知道内容。
+    pub fn row_labeler(mut self, labeler: impl Fn(usize) -> String + 'static) -> Self {
+        self.row_labeler = Some(Box::new(labeler));
         self
     }
 
@@ -333,6 +351,15 @@ impl ListView {
     /// 当前选中行。
     pub fn selected_index(&self) -> Option<usize> {
         self.selected
+    }
+
+    /// 解析合成行 id（`<id>#item<index>`）。
+    fn virtual_row(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#item")?
+            .parse()
+            .ok()
     }
 
     /// 当前滚动偏移（像素）。
@@ -526,8 +553,11 @@ impl Widget for ListView {
             //
             // 之前 `ListView` **完全不处理键盘**：能点击选中，键盘却毫无反应，
             // 且 `focusable()` 为 false —— 连焦点都拿不到。
-            UiEvent::Key { key, modifiers } if *modifiers == y901_ui::Modifiers::default() => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers }
+                if *modifiers == y901_ui::Modifiers::default() =>
+            {
                 use y901_ui::Key;
+                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
                 if self.len == 0 {
                     return EventResult::Ignored;
                 }
@@ -553,6 +583,10 @@ impl Widget for ListView {
                         None => 0,
                     }),
                     Key::Enter => {
+                        // 长按回车不能反复触发确认回调。
+                        if repeat {
+                            return EventResult::Handled;
+                        }
                         // 回车 = 确认当前选中项（与鼠标点击同一条副作用：`on_select` 回调）
                         if let Some(i) = self.selected {
                             if let Some(cb) = self.on_select.as_mut() {
@@ -602,15 +636,34 @@ impl Widget for ListView {
                     EventResult::Handled
                 }
             }
+            UiEvent::Action { name, args } if name == "select_row" => {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.len {
+                    return EventResult::Ignored;
+                }
+                let index = index as usize;
+                self.selected = Some(index);
+                if let Some(cb) = self.on_select.as_mut() {
+                    cb(index);
+                }
+                let top = index as f32 * self.row_height;
+                let bottom = top + self.row_height;
+                if top < self.offset {
+                    self.set_offset(top);
+                } else if bottom > self.offset + self.inner.h {
+                    self.set_offset(bottom - self.inner.h);
+                }
+                EventResult::Relayout
+            }
             _ => EventResult::Ignored,
         }
     }
 
     /// 可见行作为**列表项**进无障碍树（虚拟化行不是真实 widget）。
     ///
-    /// 为什么有用：`ListView` 自己不存数据（只有 `len`），所以项名字是空的；
-    /// 但读屏器**必须**知道"这是个列表、有多少项、当前选的是第几项"，
-    /// 否则键盘用户在列表里按方向键时没有任何播报反馈。
+    /// 为什么有用：`ListView` 自己不存数据（只有 `len`），但读屏器**必须**知道
+    /// "这是个列表、有多少项、当前选的是哪一项"，否则键盘用户在列表里按方向键时
+    /// 没有任何播报反馈。名字优先取 `row_labeler`，未提供时退化为“第 N 项”。
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
         use y901_ui::{Role, Semantics};
         let mut out = Vec::new();
@@ -618,9 +671,19 @@ impl Widget for ListView {
             let Some(r) = self.row_rect(i) else {
                 continue;
             };
+            let label = self
+                .row_labeler
+                .as_ref()
+                .map(|labeler| labeler(i))
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| format!("第 {} 项", i + 1));
             let mut sem = Semantics::default()
                 .exposed(true)
-                .prop("index", i.to_string());
+                .label(label)
+                .action("select_row")
+                .prop("index", i.to_string())
+                .prop("posinset", (i + 1).to_string())
+                .prop("setsize", self.len.to_string());
             if self.selected == Some(i) {
                 sem = sem.state("selected", i as u32);
             }
@@ -635,6 +698,21 @@ impl Widget for ListView {
             });
         }
         out
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_row(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_row(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "select_row".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            _ => None,
+        }
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -666,15 +744,10 @@ impl Widget for ListView {
 
     fn semantics(&self) -> Semantics {
         let visible = self.visible_range();
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             // 名字里不念行数（读屏器改成播报"列表，N 项"由 state 里的 rows 驱动）。
             .label(self.label.clone())
-            // 活动后代 = 选中行（与 `a11y_virtual_children` 合成的项 id 同构）
-            .active_descendant(match self.selected {
-                Some(i) => format!("{}#item{}", self.id, i),
-                None => format!("{}#no-selection", self.id),
-            })
             .action_spec("scroll_to_ratio", InputKind::Number)
             .state("rows", self.len as u32)
             .state("offset", self.offset)
@@ -683,7 +756,13 @@ impl Widget for ListView {
             .state(
                 "selected",
                 self.selected.map(|i| i as u32).unwrap_or(u32::MAX),
-            )
+            );
+        // 活动后代 = 选中行（与 `a11y_virtual_children` 合成的项 id 同构）。
+        // 无选中时不写悬空 id：ARIA 映射会丢弃它，但语义层仍会留下一个不存在的引用。
+        if let Some(i) = self.selected {
+            sem = sem.active_descendant(format!("{}#item{}", self.id, i));
+        }
+        sem
     }
 }
 
@@ -930,6 +1009,55 @@ mod tests {
             &mut cache,
         );
         assert_eq!(list.content_height(), 80.0);
+    }
+
+    #[test]
+    fn a11y_rows_get_labels_positions_and_a_real_active_descendant() {
+        let labels = ["构建成功", "运行测试", "生成报告", "清理缓存"];
+        let mut list = ListView::new("tasks", 20.0)
+            .label("最近任务")
+            .len(labels.len())
+            .row_labeler(move |i| labels.get(i).copied().unwrap_or("").to_string())
+            .flex_item(FlexItem::fill());
+        let mut cache = LayoutCache::new();
+        list.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 80.0)),
+            &mut cache,
+        );
+        list.arrange(Rect::new(0.0, 0.0, 300.0, 80.0), &Mono, &mut cache);
+
+        assert!(
+            list.semantics().active_descendant.is_none(),
+            "无选中时不应报悬空的活动项"
+        );
+        list.selected = Some(2);
+        let sem = list.semantics();
+        assert_eq!(
+            sem.active_descendant.as_deref(),
+            Some("tasks#item2"),
+            "活动项必须指向当前可见的虚拟行"
+        );
+
+        let rows = list.a11y_virtual_children();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[2].semantics.label, "生成报告");
+        assert!(
+            rows[2]
+                .semantics
+                .props
+                .iter()
+                .any(|(k, v)| k == "posinset" && v == "3"),
+            "读屏器需要 posinset 才知道当前是第几项"
+        );
+        assert!(
+            rows[2]
+                .semantics
+                .props
+                .iter()
+                .any(|(k, v)| k == "setsize" && v == "4"),
+            "读屏器需要 setsize 才知道列表总项数"
+        );
     }
 
     #[test]

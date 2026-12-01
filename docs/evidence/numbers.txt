@@ -1,8 +1,8 @@
 # DO NOT EDIT - regenerate with: pwsh -File scripts/sync-doc-numbers.ps1
-passed=1471
+passed=1548
 ignored=71
 # targets = number of test binaries ('test result:' lines in the default run)
-targets=221
+targets=225
 # include_ignored = observed passed count from a full --include-ignored run
-include_ignored=1542
-baseline=1471
+include_ignored=1619
+baseline=1548

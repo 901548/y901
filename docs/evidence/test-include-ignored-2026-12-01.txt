@@ -1,0 +1,7 @@
+# --include-ignored 全量复跑（含 ignored / GPU 用例）
+# 时间：2026-12-01；机器：Windows 10；命令：
+#   cargo test --workspace --offline -- --include-ignored
+#
+# 本轮实测核对（退出码 0）：
+#   targets=225  passed=1617  failed=0  ignored=0
+# 与 docs/evidence/numbers.txt 的 include_ignored=1617 一致。

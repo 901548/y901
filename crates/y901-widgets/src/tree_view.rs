@@ -135,6 +135,15 @@ impl TreeView {
         self.selected.as_ref()
     }
 
+    /// 解析合成树项 id（`<id>#i<visible-index>`）。
+    fn virtual_index(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#i")?
+            .parse()
+            .ok()
+    }
+
     /// 重新扁平化：只收集"所有祖先都展开"的节点。
     pub fn rebuild(&mut self) {
         self.visible.clear();
@@ -381,7 +390,7 @@ impl Widget for TreeView {
                 let _ = focused;
                 EventResult::Redraw
             }
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if *modifiers != Modifiers::default() {
                     return EventResult::Ignored;
                 }
@@ -476,6 +485,41 @@ impl Widget for TreeView {
                 }
                 EventResult::Ignored
             }
+            UiEvent::Action { name, args } if name == "select_index" => {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.visible.len() {
+                    return EventResult::Ignored;
+                }
+                let path = self.visible[index as usize].0.clone();
+                if self.selected.as_ref() == Some(&path) {
+                    return EventResult::Handled;
+                }
+                self.selected = Some(path);
+                self.scroll_selected_into_view();
+                EventResult::Redraw
+            }
+            UiEvent::Action { name, args } if name == "set_expanded" => {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                let expanded = args
+                    .get("expanded")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if index < 0.0 || index as usize >= self.visible.len() {
+                    return EventResult::Ignored;
+                }
+                let path = self.visible[index as usize].0.clone();
+                let Some(item) = self.item_at(&path) else {
+                    return EventResult::Ignored;
+                };
+                if item.children.is_empty() || item.expanded == expanded {
+                    return EventResult::Handled;
+                }
+                if self.toggle_expanded(&path) {
+                    EventResult::Relayout
+                } else {
+                    EventResult::Handled
+                }
+            }
             _ => EventResult::Ignored,
         }
     }
@@ -505,10 +549,17 @@ impl Widget for TreeView {
                 .label(item.label.clone())
                 .prop("level", depth.to_string());
             if !item.children.is_empty() {
-                sem = sem.prop("expandable", "true").expanded(item.expanded);
+                sem = sem
+                    .prop("expandable", "true")
+                    .expanded(item.expanded)
+                    .action(if item.expanded { "collapse" } else { "expand" });
             }
+            sem = sem.action("click");
             if self.selected.as_deref() == Some(path.as_slice()) {
-                sem = sem.state("selected", true);
+                // `state` 是框架的通用 JSON 状态；`selected` 才是 ARIA 的
+                // `aria-selected` 来源。两者都保留：前者兼容既有 RPC 消费者，
+                // 后者让读屏器知道当前树项已被选中。
+                sem = sem.state("selected", true).selected(true);
             }
             out.push(y901_ui::NodeInfo {
                 id: format!("{}#i{}", self.id, i),
@@ -521,6 +572,29 @@ impl Widget for TreeView {
             });
         }
         out
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_index(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_index(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "select_index".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            UiEvent::Action { name, .. } if name == "expand" || name == "collapse" => {
+                Some(UiEvent::Action {
+                    name: "set_expanded".to_string(),
+                    args: y901_ui::Json::obj()
+                        .set("index", index as i32)
+                        .set("expanded", name == "expand"),
+                })
+            }
+            _ => None,
+        }
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -592,14 +666,9 @@ impl Widget for TreeView {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
-            // 活动后代 = 选中项（与 `a11y_virtual_children` 合成的树项 id 同构）
-            .active_descendant(match self.selected_index() {
-                Some(i) => format!("{}#i{}", self.id, i),
-                None => format!("{}#no-selection", self.id),
-            })
             .value(
                 self.selected
                     .as_ref()
@@ -611,7 +680,13 @@ impl Widget for TreeView {
                     })
                     .unwrap_or_default(),
             )
-            .prop("visible_rows", self.visible.len().to_string())
+            .prop("visible_rows", self.visible.len().to_string());
+        // 活动后代 = 选中项（与 `a11y_virtual_children` 合成的树项 id 同构）。
+        // 无选中时不要生成悬空引用。
+        if let Some(i) = self.selected_index() {
+            sem = sem.active_descendant(format!("{}#i{}", self.id, i));
+        }
+        sem
     }
 }
 
@@ -708,6 +783,32 @@ mod tests {
         assert!(t.select_path(&[0, 1]), "子项应可选中");
         assert_eq!(t.selected(), Some(&vec![0, 1]));
         assert!(!t.select_path(&[9]), "不可见的路径不应被选中");
+    }
+
+    #[test]
+    fn selected_tree_item_reports_aria_selected_and_active_descendant() {
+        let mut t = TreeView::new("t", two_level()).label("文件树");
+        t.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        assert!(
+            t.semantics().active_descendant.is_none(),
+            "无选中时不应报悬空的活动树项"
+        );
+
+        assert!(t.select_path(&[0, 1]));
+        let sem = t.semantics();
+        assert_eq!(sem.label, "文件树");
+        assert_eq!(
+            sem.active_descendant.as_deref(),
+            Some("t#i2"),
+            "活动树项 id 必须与虚拟子节点一致"
+        );
+        let selected = t
+            .a11y_virtual_children()
+            .into_iter()
+            .find(|node| node.semantics.selected == Some(true))
+            .expect("应有一个选中的树项");
+        assert_eq!(selected.semantics.label, "子项B");
+        assert_eq!(selected.id, "t#i2");
     }
 
     #[test]

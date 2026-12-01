@@ -11,7 +11,9 @@
 //! y901-app      -> y901-shell / y901-backend-win32
 //! ```
 #![deny(missing_docs)]
-use y901_ui::{Command, EventResult, Key, Modifiers, MouseButton, Size, UiEvent, UiTree};
+use y901_ui::{
+    Command, DroppedFile, EventResult, Key, Modifiers, MouseButton, Size, UiEvent, UiTree,
+};
 
 /// 渲染后端抽象（跨平台 v3 阶段 1）。
 pub mod gfx;
@@ -460,10 +462,12 @@ pub enum RawEvent {
         /// `Wheel` 的当时的修饰键状态。
         mods: Modifiers,
     },
-    /// 系统文件拖放（WM_DROPFILES）。
+    /// 文件拖放（桌面的 WM_DROPFILES / XDND，浏览器的 DOM drop）。
     FileDrop {
-        /// 拖入的文件绝对路径；框架只负责路由，不解释内容。
+        /// 桌面平台能提供的绝对路径；浏览器为空。
         paths: Vec<std::path::PathBuf>,
+        /// 浏览器平台能提供的文件元数据；桌面可为空。
+        files: Vec<DroppedFile>,
         /// 松手位置的 X（客户区坐标）。
         x: f32,
         /// 松手位置的 Y。
@@ -474,6 +478,15 @@ pub enum RawEvent {
         /// 按下的键。
         key: Key,
         /// 当时的修饰键状态。
+        mods: Modifiers,
+        /// 是否由长按自动重复产生（第一次按下为 `false`）。
+        repeat: bool,
+    },
+    /// 按键释放。
+    KeyUp {
+        /// 松开的键。
+        key: Key,
+        /// 松开时的修饰键状态。
         mods: Modifiers,
     },
     /// Alt+键（WM_SYSKEYDOWN）：系统键，不与普通 KeyDown 混用。
@@ -527,8 +540,9 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
             pos: y901_ui::Pos::new(*x, *y),
             button: *button,
         }),
-        RawEvent::FileDrop { paths, x, y } => Some(UiEvent::FileDrop {
+        RawEvent::FileDrop { paths, files, x, y } => Some(UiEvent::FileDrop {
             paths: paths.clone(),
+            files: files.clone(),
             pos: y901_ui::Pos::new(*x, *y),
         }),
         RawEvent::Wheel { x, y, delta, mods } => Some(UiEvent::Wheel {
@@ -537,13 +551,24 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
             mods: *mods,
         }),
         // Alt+键 折叠成 `UiEvent::Key`：组件不需要区分来源。
-        // 修饰键状态由平台层用 `GetKeyState` 实时查询，不靠"松开事件"维护，
-        // 因此本层**没有**松开事件（将来若需要松开检测，再单独加并明确语义）。
+        // 修饰键状态由平台层实时查询；按键释放单独上报 `UiEvent::KeyUp`，
+        // 供需要"按住/松开"语义的组件使用。
         RawEvent::SystemKeyDown { key, mods } => Some(UiEvent::Key {
             key: *key,
             modifiers: *mods,
         }),
-        RawEvent::KeyDown { key, mods } => Some(UiEvent::Key {
+        RawEvent::KeyDown { key, mods, repeat } => Some(if *repeat {
+            UiEvent::KeyRepeat {
+                key: *key,
+                modifiers: *mods,
+            }
+        } else {
+            UiEvent::Key {
+                key: *key,
+                modifiers: *mods,
+            }
+        }),
+        RawEvent::KeyUp { key, mods } => Some(UiEvent::KeyUp {
             key: *key,
             modifiers: *mods,
         }),
@@ -600,6 +625,72 @@ mod tests {
     fn set_cursor_and_close_emit_nothing() {
         assert!(translate(&RawEvent::SetCursor { x: 1.0, y: 2.0 }, Size::new(1.0, 1.0)).is_none());
         assert!(translate(&RawEvent::Close, Size::new(1.0, 1.0)).is_none());
+    }
+
+    #[test]
+    fn key_repeat_and_release_stay_distinct() {
+        let first = translate(
+            &RawEvent::KeyDown {
+                key: Key::Down,
+                mods: Modifiers::default(),
+                repeat: false,
+            },
+            Size::new(1.0, 1.0),
+        )
+        .unwrap();
+        assert!(matches!(first, UiEvent::Key { key: Key::Down, .. }));
+
+        let repeated = translate(
+            &RawEvent::KeyDown {
+                key: Key::Down,
+                mods: Modifiers::default(),
+                repeat: true,
+            },
+            Size::new(1.0, 1.0),
+        )
+        .unwrap();
+        assert!(matches!(
+            repeated,
+            UiEvent::KeyRepeat { key: Key::Down, .. }
+        ));
+
+        let released = translate(
+            &RawEvent::KeyUp {
+                key: Key::Down,
+                mods: Modifiers::default(),
+            },
+            Size::new(1.0, 1.0),
+        )
+        .unwrap();
+        assert!(matches!(released, UiEvent::KeyUp { key: Key::Down, .. }));
+    }
+
+    #[test]
+    fn browser_file_metadata_survives_translation() {
+        let ev = translate(
+            &RawEvent::FileDrop {
+                paths: Vec::new(),
+                files: vec![DroppedFile {
+                    name: "报表.csv".to_string(),
+                    size: 4096,
+                    mime: "text/csv".to_string(),
+                }],
+                x: 12.0,
+                y: 34.0,
+            },
+            Size::new(100.0, 100.0),
+        )
+        .expect("FileDrop 必须被翻译");
+        match ev {
+            UiEvent::FileDrop { paths, files, pos } => {
+                assert!(paths.is_empty(), "浏览器不提供路径");
+                assert_eq!(files[0].name, "报表.csv");
+                assert_eq!(files[0].size, 4096);
+                assert_eq!(files[0].mime, "text/csv");
+                assert_eq!((pos.x, pos.y), (12.0, 34.0));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     struct SnapshotHost {

@@ -3,8 +3,8 @@
 //! 只做一件事：把一段文字画出来。它是"如何写一个 Widget"的最小样本。
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, FlexItem, MountCtx, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventResult, FlexItem, LiveRegion, MountCtx, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 静态文本；挂上 `Signal` 后由数据源驱动更新。
@@ -35,6 +35,11 @@ pub struct TextLabel {
     /// 默认关闭：原有行为是「一行画到底，溢出由父容器裁」。开启后 `measure` 的高度
     /// 变为「行数 × 行高」，`render` 用与 `measure` 相同的公式逐行绘制。
     wrap: bool,
+    /// 无障碍实时区域级别。`Off` = 普通静态文本（默认）。
+    ///
+    /// 状态行这类"内容会变、但不该抢焦点"的文本应设为 `Polite`：
+    /// 文本变化后由平台发 live region 事件，读屏器才会主动播报。
+    live: LiveRegion,
 }
 
 impl TextLabel {
@@ -57,6 +62,7 @@ impl TextLabel {
             item: FlexItem::default(),
             rect: Rect::ZERO,
             wrap: false,
+            live: LiveRegion::Off,
         }
     }
 
@@ -109,6 +115,15 @@ impl TextLabel {
     /// 关闭时保持「一行画到底，溢出由父容器裁」的老行为。
     pub fn wrap(mut self, on: bool) -> Self {
         self.wrap = on;
+        self
+    }
+
+    /// 标记为无障碍实时区域（默认 `Off`）。
+    ///
+    /// 只影响无障碍树；视觉不变。`Polite` 让读屏器在空闲时播报变化，
+    /// `Assertive` 会打断当前朗读 —— 状态行通常用 `Polite`。
+    pub fn live(mut self, live: LiveRegion) -> Self {
+        self.live = live;
         self
     }
 
@@ -284,6 +299,7 @@ impl Widget for TextLabel {
             .exposed(true)
             .label(self.current_text())
             .value(self.current_text())
+            .live(self.live)
             // 历史 bug：这里原本是 `.action("set_text")`（InputKind::None），
             // 但 event 里读的是 `args.text` —— 声明与实现不符，
             // 网关会以 "expects None argument" 拒绝任何带参数的 set_text。
@@ -415,5 +431,22 @@ mod wrap_tests {
         let mut l = TextLabel::new("a", "ab\ncd\nef").wrap(true);
         let s = measure(&mut l, 200.0);
         assert_eq!(s.h, 48.0, "3 个显式行");
+    }
+
+    #[test]
+    fn live_region_is_off_by_default_and_can_be_enabled() {
+        let plain = TextLabel::new("plain", "状态");
+        assert_eq!(
+            plain.semantics().live,
+            LiveRegion::Off,
+            "普通文本不应主动播报"
+        );
+
+        let status = TextLabel::new("status", "已保存").live(LiveRegion::Polite);
+        assert_eq!(
+            status.semantics().live,
+            LiveRegion::Polite,
+            "状态行应能显式标记为 polite live region"
+        );
     }
 }

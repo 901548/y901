@@ -168,9 +168,14 @@ impl Table {
     /// 当前活动列（列数变少时自动夹到合法范围）。
     /// 活动格的节点 id（与 `a11y_virtual_children` 合成的单元格 id 同构）。
     ///
-    /// 没有选中行时返回一个**必然不存在**的占位 id —— a11y 侧会丢弃并告警，
-    /// 好过指错格子。
-    fn active_cell_id(&self) -> String {
+    /// 只有目标单元格**确实出现在本次快照里**时才返回 `Some`：
+    /// 没有选中行、没有列，或选中行已滚出可见区时都必须返回 `None`。
+    /// `aria-activedescendant` / AccessKit 只接受同一棵树里的节点；给一个
+    /// 占位 id 会被平台层丢弃，还会在每帧打印悬空引用警告。
+    fn active_cell_position(&self) -> Option<(usize, usize)> {
+        if self.columns.is_empty() || self.rows.is_empty() || self.inner.h <= 0.0 {
+            return None;
+        }
         let col = self.active_col_effective();
         // **只读**算显示序号：`display_of` 会触发 `ensure_order`（需要 &mut），
         // 而 `semantics()` 只有 `&self`。`order` 在 `arrange` 里已经维护好，
@@ -182,10 +187,15 @@ impl Table {
                 self.order.iter().position(|i| *i == data)
             }
         });
-        match display {
-            Some(display) => format!("{}#r{}c{}", self.id, display, col),
-            None => format!("{}#no-active-cell", self.id),
-        }
+        let display = display?;
+        self.visible_range()
+            .contains(&display)
+            .then_some((display, col))
+    }
+
+    fn active_cell_id(&self) -> Option<String> {
+        self.active_cell_position()
+            .map(|(display, col)| format!("{}#r{}c{}", self.id, display, col))
     }
 
     fn active_col_effective(&self) -> usize {
@@ -464,6 +474,36 @@ impl Table {
             self.inner.w,
             self.row_h(),
         )
+    }
+
+    /// 解析合成单元格 id（`<id>#r<display>c<column>`）。
+    fn virtual_cell(&self, target: &str) -> Option<(usize, usize)> {
+        let rest = target.strip_prefix(self.id.as_str())?.strip_prefix("#r")?;
+        let (row, column) = rest.split_once('c')?;
+        Some((row.parse().ok()?, column.parse().ok()?))
+    }
+
+    /// 解析合成行 id（`<id>#r<display>`）。
+    fn virtual_row(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#r")?
+            .parse()
+            .ok()
+    }
+
+    /// 解析合成列标题 id（`<id>#hc<column>`）。
+    fn virtual_header(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#hc")?
+            .parse()
+            .ok()
+    }
+
+    /// 合成表头行（`<id>#hdr`）。
+    fn virtual_header_row(&self, target: &str) -> bool {
+        target == format!("{}#hdr", self.id)
     }
 
     /// 可见的显示行范围（半开区间）。
@@ -815,8 +855,9 @@ impl Widget for Table {
                     EventResult::Ignored
                 }
             }
-            UiEvent::Key { key, .. } => {
+            UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => {
                 use y901_ui::Key;
+                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
                 let n = self.rows.len();
                 if n == 0 {
                     return EventResult::Ignored;
@@ -830,6 +871,10 @@ impl Widget for Table {
                 // 对着一个"可排序表格"完全无计可施。三态与鼠标点击共用 `cycle_sort`，
                 // 命令上报也走同一条路径（`sort_command`）。
                 if *key == Key::Enter {
+                    // 长按回车不能连续翻转排序。
+                    if repeat {
+                        return EventResult::Handled;
+                    }
                     let col = self.active_col_effective();
                     if col >= self.columns.len() || !self.columns[col].sortable {
                         return EventResult::Ignored;
@@ -918,6 +963,41 @@ impl Widget for Table {
                 self.select(Some(row as usize));
                 EventResult::Relayout
             }
+            UiEvent::Action { name, args } if name == "sort_column" => {
+                let col = args.get("column").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if col < 0.0
+                    || col as usize >= self.columns.len()
+                    || !self.columns[col as usize].sortable
+                {
+                    return EventResult::Ignored;
+                }
+                if self.selected.is_none() && !self.rows.is_empty() {
+                    self.selected = Some(self.order.first().copied().unwrap_or(0));
+                }
+                self.active_col = col as usize;
+                self.cycle_sort(col as usize);
+                if let Some(cmd) = self.sort_command.as_ref().cloned() {
+                    ctx.emit_command(cmd);
+                }
+                EventResult::Relayout
+            }
+            UiEvent::Action { name, args } if name == "select_cell" => {
+                let row = args.get("row").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                let col = args.get("column").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if row < 0.0
+                    || row as usize >= self.rows.len()
+                    || col < 0.0
+                    || col as usize >= self.columns.len()
+                {
+                    return EventResult::Ignored;
+                }
+                let row = row as usize;
+                self.selected = Some(row);
+                self.active_col = col as usize;
+                self.scroll_selected_into_view();
+                self.emit_select(ctx, row);
+                EventResult::Relayout
+            }
             _ => EventResult::Ignored,
         }
     }
@@ -950,7 +1030,10 @@ impl Widget for Table {
                     role: Role::COLUMN_HEADER,
                     rect: y901_ui::Rect::new(*cx, hy, *cw, hh),
                     focused: false,
-                    semantics: Semantics::default().exposed(true).label(title),
+                    semantics: Semantics::default()
+                        .exposed(true)
+                        .label(title)
+                        .action("sort_column"),
                     active_descendant: None,
                     children: Vec::new(),
                 });
@@ -976,7 +1059,10 @@ impl Widget for Table {
             let mut cells = Vec::with_capacity(cols.len());
             for (ci, (cx, cw)) in cols.iter().enumerate() {
                 let text = row.get(ci).cloned().unwrap_or_default();
-                let mut csem = Semantics::default().exposed(true).label(text);
+                let mut csem = Semantics::default()
+                    .exposed(true)
+                    .label(text)
+                    .action("select_cell");
                 // **当前单元格**：行选中 + 活动列同时命中的那一格。
                 // 读屏器据此播报"第 N 行第 M 列"；其他单元格不加任何标记。
                 if ci == self.active_col_effective() && self.selected == Some(data) {
@@ -995,6 +1081,7 @@ impl Widget for Table {
             let selected = self.selected == Some(data);
             let mut sem = Semantics::default()
                 .exposed(true)
+                .action("select_row")
                 .prop("index", data.to_string())
                 .prop("row", display.to_string());
             if selected {
@@ -1011,6 +1098,43 @@ impl Widget for Table {
             });
         }
         out
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        let known = self.virtual_cell(target).is_some()
+            || self.virtual_row(target).is_some()
+            || self.virtual_header(target).is_some()
+            || self.virtual_header_row(target);
+        known.then(|| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if !matches!(event, UiEvent::Action { name, .. } if name == "click") {
+            return None;
+        }
+        if let Some((display, column)) = self.virtual_cell(target) {
+            let row = self.order.get(display).copied().unwrap_or(display);
+            return Some(UiEvent::Action {
+                name: "select_cell".to_string(),
+                args: y901_ui::Json::obj()
+                    .set("row", row as i32)
+                    .set("column", column as i32),
+            });
+        }
+        if let Some(display) = self.virtual_row(target) {
+            let row = self.order.get(display).copied().unwrap_or(display);
+            return Some(UiEvent::Action {
+                name: "select_row".to_string(),
+                args: y901_ui::Json::obj().set("row", row as i32),
+            });
+        }
+        if let Some(column) = self.virtual_header(target) {
+            return Some(UiEvent::Action {
+                name: "sort_column".to_string(),
+                args: y901_ui::Json::obj().set("column", column as i32),
+            });
+        }
+        None
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -1127,17 +1251,24 @@ impl Widget for Table {
             .prop("rows", self.rows.len().to_string())
             // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
             .state("active_col", self.active_col_effective() as u32)
-            // **活动后代**：焦点留在表格容器上，但键盘移动的是"当前单元格" ——
-            // 读屏器要跟着念那个格子（ARIA `aria-activedescendant`）。
-            // id 格式与 `a11y_virtual_children` 里合成的单元格 id 一致。
-            .active_descendant(self.active_cell_id())
-            .prop("rows", self.rows.len().to_string())
-            // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
             .prop("columns", self.columns.len().to_string())
             .action_spec("select_row", InputKind::Number)
             .action_spec("sort", InputKind::Number)
             .state("offset", self.offset)
             .state("first_visible", self.visible_range().start as u32);
+        // **活动后代**：焦点留在表格容器上，但键盘移动的是"当前单元格" ——
+        // 读屏器要跟着念那个格子（ARIA `aria-activedescendant`）。
+        // id 格式与 `a11y_virtual_children` 里合成的单元格 id 一致。
+        if let Some((row, col)) = self.active_cell_position() {
+            // Windows `accesskit_windows 0.35` 还没有映射 AccessKit 的
+            // `active_descendant`，但会把 `description` 映射为 UIA 的
+            // FullDescription，并在值变化时发 PropertyChanged。这里只报
+            // 行列位置，不复制单元格内容，避免把敏感数据带进 UIA。
+            s = s.description(format!("当前单元格：第 {} 行，第 {} 列", row + 1, col + 1));
+        }
+        if let Some(active) = self.active_cell_id() {
+            s = s.active_descendant(active);
+        }
         if let Some(i) = self.selected {
             s = s.value(format!("row {i}")).state("selected", i as u32);
         }

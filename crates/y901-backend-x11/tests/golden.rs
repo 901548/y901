@@ -18,7 +18,8 @@ use y901_backend_x11::randr::{
 use y901_backend_x11::{
     decode_event, encode_change_property, encode_create_window, encode_get_input_focus,
     encode_get_selection_owner, encode_intern_atom, encode_map_window, encode_no_operation,
-    encode_put_image, encode_setup_request, pad4, DecodeError, X11Event,
+    encode_put_image, encode_setup_request, encode_translate_coordinates, pad4, DecodeError,
+    X11Event,
 };
 use y901_ui::Key;
 
@@ -493,6 +494,19 @@ fn change_property_format32_divides_bytes_to_items() {
 fn get_input_focus_forces_a_round_trip() {
     let got = encode_get_input_focus();
     assert_bytes(&got, &[0x2B, 0x00, 0x01, 0x00], "GetInputFocus");
+}
+
+#[test]
+fn translate_coordinates_request_matches_the_protocol_layout() {
+    let got = encode_translate_coordinates(0x1122_3344, 0x5566_7788, -2, 300);
+    let want = [
+        40u8, 0, 4, 0, // opcode / pad / length=4 / pad
+        0x44, 0x33, 0x22, 0x11, // src-window
+        0x88, 0x77, 0x66, 0x55, // dst-window
+        0xFE, 0xFF, // src-x = -2
+        0x2C, 0x01, // src-y = 300
+    ];
+    assert_bytes(&got, &want, "TranslateCoordinates");
 }
 
 #[test]

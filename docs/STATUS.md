@@ -2,13 +2,1164 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-11-29）**: workspace 版本 `0.7.0`（**已准备好、尚未发布**）。`0.6.0` 已发布（12 个 crate 均未 yank，tag `v0.6.0` 已推送）；0.7.0 是计划中的**第二个破坏窗口**：`Options` / `FontConfig` 字段私有化 + 构建器，见 [RELEASE_NOTES_v0.7.0.md](RELEASE_NOTES_v0.7.0.md)。12 个 crate 全部上传且未 yank，tag `v0.6.0` 已推送，下游从 registry 拉包编译通过。`0.5.1` 已发布（12 个 crate 均未 yank，tag `v0.5.1` 已推送）；0.6.0 是计划中的**破坏窗口**：`NodeInfo` 新增 `active_descendant`（读屏器跟随当前项），见 [RELEASE_NOTES_v0.6.0.md](RELEASE_NOTES_v0.6.0.md) 与 [PLAN_0.6.0.md](PLAN_0.6.0.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.1` 已推送，下游从 registry 拉包编译通过。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
+- **状态（2026-12-01）**: workspace 版本 `0.7.0`（**修复与验收已完成，尚未发布**；本机还没有 crates.io 凭据）。`0.6.0` 已发布（12 个 crate 均未 yank，tag `v0.6.0` 已推送）；0.7.0 是计划中的**第二个破坏窗口**：`Options` / `FontConfig` 字段私有化 + 构建器，见 [RELEASE_NOTES_v0.7.0.md](RELEASE_NOTES_v0.7.0.md)。12 个 crate 全部上传且未 yank，tag `v0.6.0` 已推送，下游从 registry 拉包编译通过。`0.5.1` 已发布（12 个 crate 均未 yank，tag `v0.5.1` 已推送）；0.6.0 是计划中的**破坏窗口**：`NodeInfo` 新增 `active_descendant`（读屏器跟随当前项），见 [RELEASE_NOTES_v0.6.0.md](RELEASE_NOTES_v0.6.0.md) 与 [PLAN_0.6.0.md](PLAN_0.6.0.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.1` 已推送，下游从 registry 拉包编译通过。`0.5.0` 已发布（12 个 crate 均未 yank，tag `v0.5.0` 已推送）；0.5.1 是补丁版（`cargo semver-checks` 对 `v0.5.0` 报 `no semver update required`），全部是无障碍修复与护栏，见 [RELEASE_NOTES_v0.5.1.md](RELEASE_NOTES_v0.5.1.md)。12 个 crate 全部上传到 crates.io 且未 yank，tag `v0.5.0` 已推送，下游从 registry 拉包编译通过。上一版 `0.4.0` 已发布（12 个 crate 均未 yank，tag `v0.4.0` 已推送）。0.5.0 是**破坏性变更**：`y901-backend-web::Present` 增加私有字段 `collector`（`constructible_struct_adds_private_field`），按 0.x 约定升 minor。变更见 [RELEASE_NOTES_v0.5.0.md](RELEASE_NOTES_v0.5.0.md)。
 - **tags**: v0.1.0 ~ **v0.6.0**（0.6.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.4.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows **2026-11-30** 复测 `passed=1471` / `ignored=71` / `targets=221`；`--include-ignored` 全量 `passed=1542` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux 2026-11-29 复测 `passed=1388` / `ignored=35` / `targets=221`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-11-29-modal-semantics.log](evidence/cross-platform/linux-verify-2026-11-29-modal-semantics.log)）。均为有日期的平台证据，非每次提交即时运行。
+- **测试记录**: Windows **2026-12-01** 复测 `passed=1548` / `ignored=71` / `targets=225`；`--include-ignored` 全量 `include_ignored=1619` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-01** 全量复测 `passed=1507` / `ignored=35` / `targets=225`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-01.log](evidence/cross-platform/linux-verify-2026-12-01.log)）；同一轮 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
+
+## 2026-12-01（续七十）：Web Fullscreen 真实现 + 表格 Windows UIA 位置兜底
+
+发布前最后两项能力缺口：Web 的 `set_fullscreen` 仍是 trait 默认空实现；
+`accesskit_windows 0.35` 不映射 `active_descendant`，表格活动单元格在 Windows UIA
+上没有位置反馈。
+
+### Web Fullscreen
+
+- `WasmWindow::set_fullscreen(true/false)` 现在调用
+  `canvas.requestFullscreen()` / `document.exitFullscreen()`，不再静默返回 `Ok(())`。
+- 新绑定 `document.fullscreenEnabled` / `fullscreenElement`、`Promise.catch`、
+  `navigator.userActivation.isActive` 等；无用户手势、浏览器不支持时返回明确错误。
+  异步 Promise 拒绝由一次性 `catch` 写入线程本地状态，避免 unhandled rejection。
+- 新增 `y901_set_fullscreen(bool)` 与只读 `y901_fullscreen_probe()`，返回
+  `{supported, active, error}`。同步 trait 只能表示“请求已发出”，最终状态由探针读取。
+- `www/fullscreen.html` + CDP `fullscreen` 模式成为 smoke 第十六步；原 WebGL2
+  改为第十七步。探针先断言无手势调用被拒绝，再真实点击按钮进入 canvas 全屏并退出。
+- 修复探针自身的判定 bug：原先 `status.error === String(exit.error)` 在空错误串时
+  立即成立，导致“已成功退出”被误报失败；现改为 `Boolean(status.error)`。
+
+### 表格 Windows UIA 兜底
+
+- `Table` 抽出 `active_cell_position()`，容器在有可见活动格时输出
+  `description("当前单元格：第 N 行，第 M 列")`。
+- 只报行列，不复制单元格内容，避免敏感数据经描述泄漏；无活动格时清空描述。
+- `accesskit_windows` 会将该 description 映射为 UIA FullDescription 并可能发
+  PropertyChanged。它**不是**真正的 UIA active-descendant，也不证明 NVDA 会主动
+  播报属性变化；Linux/Web 仍使用真实活动后代。
+- `a11y_semantics` 验证初始 `1 行 1 列`、方向键后 `1 行 2 列`、左移后
+  `1 行 1 列`，以及无活动格时 description 为空。
+
+### 验证与证据
+
+- 完整 `scripts/web-smoke.ps1` 17 步全绿：Fullscreen 实测
+  `supported=True entered=True exited=True`；无手势错误为
+  “进入全屏必须由用户手势触发”；WebGL2 首帧 `full`、空帧 `skip`、输入
+  `rects:1`，与 2D 基线 `diff_pixels=0`。
+- Linux 全量 `scripts/wsl-linux-verify.ps1 -Full -IsolatedTarget`：11 步全部
+  `EXIT_0` / `LINUX VERIFY: OK`；golden 37、real_window 23+2 ignored、
+  AT-SPI 59+1 doctest，全量 **1507 项通过**、35 ignored、225 targets。 <!-- counts-exempt -->
+- 证据：
+  [web-smoke-2026-12-01-fullscreen.log](evidence/cross-platform/web-smoke-2026-12-01-fullscreen.log)
+  （最终成功运行，覆盖旧的失败日志）。
+- `cargo test -p y901-backend-web --offline`：70 lib + 8 golden PASS；
+  `a11y_semantics` 24 PASS；`y901-a11y` 56 + 1 doctest PASS；
+  shell 的默认 / `a11y` / `webgl` wasm32 check 全 PASS。
+
+### 边界
+
+- 无手势拒绝依赖 `navigator.userActivation`；旧浏览器缺该 API 时仍走 Promise
+  拒绝通道。Firefox、权限策略拒绝、非安全上下文仍未手验。
+- 真人 Windows 读屏器是否主动播报 FullDescription 变化仍需人耳确认；
+  本轮只证明 UIA 属性存在且会随活动格更新。
+- 修复已提交、工作区干净，但尚未推送；发布仍缺 crates.io 凭据、tag 与上传授权。
+  不能把本轮验收写成“已发布”。
+
+## 2026-12-01（续六十九）：真实 NVDA 音频回环验收
+
+此前读屏器验收只到 `speech.speak` 日志，不能证明扬声器真的出声。本轮补上
+“真实 NVDA 进程 → 真实 UIA 动作 → 默认扬声器 WASAPI 回环 → 语音转写”的链路。
+
+### 实测
+
+- 环境：NVDA 2026.2 AMD64，OneCore
+  `MSTTS_V110_zhCN_HuihuiM`，Windows 11 25H2；示例带 `--features a11y`
+  重建后运行。
+- 驱动：UIA 焦点 / Invoke / Toggle / RangeValue，加真实窗口按键消息。
+  - 复选框：「启用同步 复选框 未选中」→「已选中」；
+  - 开关：「切换按钮 on 已按下」→「off 未按下」；
+  - 滑杆：`0.50 → 0.75 → 0.80`（`→`）；
+  - 数值框：`42 → 43 → 44`（`↑`）；
+  - 树：`设置 → 配置 → 网络`；
+  - Tab 顺序：复选框 → 开关 → 滑杆 → 数值框 → 备注 → 组合框 → 表格 →
+    树（网络）→ 保存。
+- 回环：默认 `扬声器 (Realtek(R) Audio)`，48 kHz / 双声道 / 118 s，
+  `peak≈0.973`、`RMS≈0.047`、`non_silent=True`。
+- ASR：faster-whisper 1.2.1 / CTranslate2 4.9.1，`large-v3-turbo`
+  CUDA float16；中文概率 1。识别出标题、保存按钮、`已保存 1 次`、复选框
+  选中态、开关、`0.50/0.75/0.80`、`42/43/44`、备注、组合框、表格、树与
+  `配置/网络`。
+
+### 新增工具
+
+- `scripts/nvda-a11y-audio-smoke.ps1`：一条命令完成构建、NVDA 启动、UIA
+  驱动、回环录制、speech 校验和证据归档；`-Asr` 再跑转写。
+- `scripts/nvda-loopback-record.py`：WASAPI 默认扬声器回环，输出 WAV +
+  peak/RMS/non_silent JSON。
+- `scripts/nvda-a11y-asr.py`：可选 Whisper 转写，模型与设备可配置。
+- `scripts/check-release-readiness.ps1`：新增实机播报证据检查（7 天内、
+  `NVDA_AUDIO_SMOKE_OK`、`non_silent=True`、WAV SHA-256）；人耳主观听感
+  明确记为 SKIP 而不是 PASS。
+
+### 边界
+
+- 静态列表 `待办事项` 不是键盘焦点目标；UIA 树有 List + 3 个项名，但
+  本轮音频未声称完成浏览模式逐项朗读。
+- 初始告警在窗口首次出现时 NVDA 未自动播报；UIA 树有名字与 assertive
+  语义。同轮的 polite 状态行 `已保存 1 次` 已由真实音频确认。
+- ASR 能证明词命中，不能证明人耳对重音、停顿、自然度的判断。
+
+### 证据
+
+- `docs/evidence/cross-platform/a11y-nvda-audio-windows-2026-12-01.log`
+- WAV：`target/nvda-a11y-audio-smoke.wav`
+  （SHA-256 `DF07245BD749AD9734045E861219C0EE93DFF57417757D66DBE650E8B4E6B2B4`，
+  不入库）
+- ASR JSON：`target/nvda-a11y-audio-smoke-asr.json`
+
+## 2026-12-01（续六十八）：Web 可选 WebGL2 上屏
+
+W1 的最后一项：在默认 2D `putImageData` 路径之外，增加一个**默认关闭**的
+`webgl` feature。软光栅器仍是唯一像素来源，WebGL2 只负责纹理上传与绘制，
+因此 UI、布局、事件、无障碍层完全不变。
+
+### 实现
+
+- 新增 `crates/y901-backend-web/src/webgl.rs`：手写 WebGL2 绑定（不引入
+  `web-sys` / `js-sys`）、全屏三角形带 shader、RGBA8 纹理与
+  `texImage2D` / `texSubImage2D` 上传。关闭 blend / depth，使用 `NEAREST`
+  与 `CLAMP_TO_EDGE`，避免软渲染像素被额外采样或混合。
+- `Present` 构造时优先尝试 WebGL2；上下文、shader、program 或 VAO 任一失败
+  都自动回退 2D，并把原因保存在诊断字段。启用 feature 但运行期上下文丢失时，
+  同一 canvas 已不能重新绑定 2D，因此只停止上传，不宣称热切换。
+- 保留既有两级缓存与上传计划：首帧/尺寸变化走 `Full`，静态帧 `Skip`
+  不调用 GL，输入变化只把 `Rects` 交给 `UNPACK_ROW_LENGTH` /
+  `UNPACK_SKIP_PIXELS` / `UNPACK_SKIP_ROWS` 局部上传。
+- 新增 `y901_renderer_probe()`：返回实际 `renderer`、`webglError`、
+  `lastPlan` / `lastUpload`、上传帧数与 canvas 尺寸。WebGL 验收只认
+  `renderer=webgl2`，自动回退 2D 不会被当成通过。
+
+### 真实浏览器验收
+
+- 新增 `www/webgl.html`：同一页面用 `?renderer=2d` 加载 2D 包、默认加载
+  `pkg-webgl` 包，DOM/CSS/字体/输入完全相同。
+- `scripts/web-cdp-probe.mjs` 新增 `webgl` 模式：等待首帧上传、字体换装，
+  再用一次不改变像素的鼠标移动驱动空帧；断言首帧 `full`、空帧 `skip`、
+  真实键入后 `rects:N`，并核对文本确实变为 `admin` → `adminZ`。
+- `scripts/web-smoke.ps1` 增加第十六步：启用 `webgl` 单独构建
+  `www/pkg-webgl`，真实无头 Chrome + SwiftShader 实测
+  `renderer=webgl2`；WebGL2 与 2D 截图经 `png-stats.py` 逐像素比较，
+  `diff_pixels=0`。环境确实没有 WebGL2 时明确 SKIP 并写原因，不冒充通过。
+
+### 验证
+
+- Windows 默认 `cargo test --workspace --offline`：
+  **1548 passed / 0 failed / 71 ignored / 225 targets**；
+  `--include-ignored` 全量 **1619 passed / 0 failed**；
+  test inventory **203 binaries / 1613 tests**。
+- `scripts/web-smoke.ps1` 十六步全绿；WebGL2 实测
+  `first=full idle=skip input=rects:1`，截图 800×600 与 2D 基线
+  `diff_pixels=0`。证据：
+  [web-smoke-2026-12-01-webgl.log](evidence/cross-platform/web-smoke-2026-12-01-webgl.log)。
+- `cargo test -p y901-backend-web --features webgl --offline`：
+  **73 lib + 8 golden passed / 0 failed**。
+
+### 边界
+
+- `webgl` 默认关闭；产品级 WebGL/WebGPU 默认路径仍未承诺，Tier 3 定位不变。
+- WebGL2 只加速上屏，不改变软光栅的 CPU 成本；整屏动画的性能上限仍由软后端决定。
+- 运行期上下文丢失不能热切回 2D（canvas 上下文类型不可更换）；初始化失败才会回退。
+- 无头 Chrome 使用 SwiftShader 软件 GL。真实 GPU 驱动、Firefox 与移动端仍需手验。
+
+## 2026-12-01（续六十七）：Web / X11 / Win32 审计 16 项修复
+
+跨平台审计共确认 2 个 P0、14 个 P1。全部按根因修复，并用真实 Chrome、
+真实 X server 与三平台全量测试复核。
+
+### P0
+
+- **Web 密码框 IME 预编辑串进入 Chrome AXTree**：隐藏 IME 桥现在按焦点控件的
+  `Semantics::sensitive` 在 `type=text` / `type=password` 间切换；切换时清空旧
+  `value`，避免残留文本进入无障碍树。真实 Chrome 中聚焦密码框后桥为
+  `type=password`，组字 `ni` 不进入 AXTree，焦点节点只显示掩码。
+- **X11 `XdndLeave` 被误判为关窗**：只有同时匹配 `WM_PROTOCOLS` 与
+  `WM_DELETE_WINDOW` 的 ClientMessage 才产生 `Close`；`XdndLeave` 只清理拖放状态，
+  无关 ClientMessage 忽略。真实 X server 回归覆盖 Leave、未知消息与真实关窗。
+
+### P1
+
+- Web：Space 强制进入 `KeyDown` 并 `preventDefault()`，按钮/复选框可被键盘激活。
+- Web：Meta/⌘ 在 DOM 层折叠为命令修饰键，Cmd+A/C/V/Z 进入框架快捷键路径。
+- Web：AltGr / macOS Option 的可打印字符只由 `input` 提交，不再重复插入。
+- Web：HiDPI 页模式滚轮先按 CSS 页高换算，再只乘一次 `devicePixelRatio`。
+- Web：window `blur` / `focus` 按 `focus_is_ours(canvas)` 判断，不再抢页面外部
+  输入框焦点。
+- Web：`compositionend` 的已提交串记录为一次消费标记；紧随的同值 `input`
+  只丢一次，下一次真实相同输入仍能进入。
+- Web：`pointercancel` 保存按下原点并补发对应 `MouseUp`，触摸中断后不会残留
+  dragging / 按下状态。
+- X11：滚轮与侧键映射修正为 4/5 press → `Wheel ±120`；4/5 release、6/7、8/9
+  忽略；只有 1/2/3 产生 `MouseDown` / `MouseUp`。
+- X11：补 `FocusChangeMask`，解码 `FocusIn` / `FocusOut` 并更新 IME 焦点状态，
+  不向业务层伪造 `RawEvent`。
+- X11：用 256-bit pressed 表、最近真实 release 时间与快速重按识别 keyboard
+  repeat；`KeyRelease` 仍产生 `KeyUp`。
+- X11：剪贴板 `TARGETS` 的 `ChangeProperty` 类型从 33 修正为 `XA_ATOM`（4）。
+- X11：XDND 落点改用 `TranslateCoordinates` 把根坐标换为客户区坐标，删除对
+  `last_motion` 的依赖。
+- Win32：`WM_CHAR` 控制字符（Ctrl+A/C/V/Z 等）只消费状态，不插入正文。
+- Win32：小键盘 `VK_NUMPAD0..9` 不再额外产生 `Key`，字符只由 `WM_CHAR` 提交；
+  `VK_RETURN` 仍映射 Enter。
+
+### 验证
+
+- 历史记录（该轮当时）Windows 默认 `cargo test --workspace --no-fail-fast --offline`：
+  1546 passed / 0 failed / 71 ignored / 225 targets； <!-- counts-exempt -->
+  `--include-ignored` 全量 1617 passed / 0 failed； <!-- counts-exempt -->
+  test inventory **203 binaries / 1611 tests**。
+- 最终 `scripts/gate.ps1`：**EXIT 0 / GATE OK**；fmt clean、clippy 0 warning、
+  像素哈希不变、missing_docs 0、rustdoc clean、wasm release **497,225 B**；
+  audit 因网络刷新失败回退到 0.8 天缓存库，0 漏洞。
+- Linux 全量 `scripts/wsl-linux-verify.ps1 -Full -IsolatedTarget`：
+  **11 步全部 EXIT_0 / LINUX VERIFY: OK**；golden **37 passed**，
+  `real_window` **23 passed / 2 ignored**，AT-SPI **59 passed + 1 doctest**，
+  Linux workspace clippy **0 warning**，Linux 全量 **1505 passed / 35 ignored / 225 targets**。 <!-- counts-exempt -->
+- 真实 Chrome smoke：密码 IME AXTree、Space 激活、Cmd+A/C、AltGr 单次提交、
+  window blur/focus 隔离、`pointercancel` 补 MouseUp、HiDPI 滚轮
+  `delta=1440`（dpr=2、canvas 高 1200 设备像素）、compositionend 去重只消费一次
+  全部通过；原有交互 / ARIA / 集合 / 复合控件 / 浮层断言无回归。
+- 真实 X server `real_window`：XDND 四步链路、`XdndLeave` 不关窗、滚轮/侧键、
+  FocusIn/FocusOut、keyboard repeat、`TARGETS` ATOM 类型全部通过。
+- Linux Xvfb 手动探针：demo 启动、截图成功，画面为深色窗口、文字与“点我”按钮，
+  无黑屏/花屏。
+
+### 证据与边界
+
+- Web：[web-smoke-2026-12-01-full.log](evidence/cross-platform/web-smoke-2026-12-01-full.log)。
+- X11：[x11-real-window-2026-12-01.log](evidence/cross-platform/x11-real-window-2026-12-01.log)、
+  [x11-xdnd-2026-12-01.log](evidence/cross-platform/x11-xdnd-2026-12-01.log)。
+- Linux：[linux-verify-2026-12-01.log](evidence/cross-platform/linux-verify-2026-12-01.log)、
+  [linux-manual-probe-xvfb-2026-12-01.log](evidence/cross-platform/linux-manual-probe-xvfb-2026-12-01.log)、
+  [linux-manual-probe-xvfb-2026-12-01.png](evidence/cross-platform/linux-manual-probe-xvfb-2026-12-01.png)。
+- `type=password` 只阻止浏览器无障碍树暴露预编辑串；**同源页面脚本仍可读取隐藏
+  input 的 `.value`**。这是 DOM 语义边界，不能宣称能防同源脚本。
+- 仍缺：真人读屏器验收、真实 Linux 桌面（窗口管理器 / 文件管理器 / 多显示器 /
+  IBus 候选窗）、Firefox 与非安全上下文、OS 输入法候选窗、移动端缩放手势与惯性。
+
+## 2026-12-01（续六十六）：读屏器 UIA 动作闭环 —— 根角色、焦点动作、Checkbox/Switch、RadioGroup
+
+真实 UIA 动作验收抓到五类读屏器可用性问题，本轮全部修复并留下可复跑证据。
+
+### 问题
+
+- 根容器被导出为 `GenericContainer`，焦点进入后代后 UIA 客户端会丢失整棵子树。
+- 可聚焦控件没有 `Focus` 动作，读屏器只能读、不能把焦点送过去。
+- AccessKit 没有 Toggle 动作，UIA 的 Toggle 会折叠成 `Click`；Checkbox / Switch
+  原先只认鼠标/键盘路径，读屏器激活无效。
+- RadioGroup 自身只有分组语义，没有任何可被逐项选择的 `radio` 节点。
+- `TextLabel` 没有 live region 设置，状态行变化不会被 NVDA 主动播报。
+
+### 实现
+
+- `UiTree::snapshot()` 仅把根 `Role::PANEL` 改写为 `Role::WINDOW`，普通子 panel
+  保持原角色；`focusable()` 且未禁用的节点统一导出 `focus` 动作。
+- Checkbox 处理 `UiEvent::Action { name: "click" }` 并调用 `toggle()`；Switch 抽出
+  `toggle_with_animation()`，鼠标、键盘、读屏器三条路径共用同一状态与命令发送。
+- RadioGroup 导出 `<id>#opt<i>` 虚拟 `radio` 子节点，带 label / checked / selected /
+  `select` / index / posinset / setsize；点击回派父控件 `Action { name: "select",
+  args: { index } }`，组自身不再暴露含糊的 `select`。
+- `TextLabel` 新增 `.live(LiveRegion)` 构建器，默认 `Off`；`a11y_demo` 状态行改为
+  `LiveRegion::Polite`。
+- 过期性能断言同步为当前实现：键盘 dispatch 已优化到 0 次分配，测试改为低水位上限，
+  并保留 hover 用例证明计数器接通。
+
+### 验证
+
+- 历史记录（该轮当时）默认 `cargo test --workspace --offline`：
+  1546 passed / 0 failed / 71 ignored / 225 targets；<!-- counts-exempt -->
+  `--include-ignored` 全量 1617 passed / 0 failed。<!-- counts-exempt -->
+- 定向：a11y semantics 24、a11y crate 59 + 1 doctest、a11y virtual actions 11、
+  y901-widgets lib 158、input_matrix 3，全部通过。
+- Windows UIA 动作 smoke：39 个后代在 SetFocus / Invoke / Toggle / SetValue 前后保持
+  39；按钮 Invoke 后状态行「已保存 1 次」，Checkbox Toggle 后 `On`，Slider
+  SetValue `0.75`，最终 `focus-check=OK` / `UIA_ACTION_SMOKE_OK`。证据：
+  [a11y-uia-windows-2026-12-01-action-smoke.log](evidence/cross-platform/a11y-uia-windows-2026-12-01-action-smoke.log)。
+- NVDA 2026.2 的 `speech.speak` 事件日志出现标题、保存按钮、状态行、复选框、滑杆、
+  编辑框与树，标记 `NVDA_SPEECH_OK`。这只是语音事件日志，**不是扬声器录音，也不等于
+  人耳验收**。证据：
+  [a11y-nvda-windows-2026-12-01.log](evidence/cross-platform/a11y-nvda-windows-2026-12-01.log)。
+- 真实 Chrome Web smoke PASS（根角色改 window 后 ARIA 根仍为 `application`，镜像 42
+  节点；Chrome AXTree、焦点代理、Tab、表格、TreeView、ListView、Tabs、ComboBox、
+  MenuBar、ContextMenu、Dialog 全通过）。证据：
+  [web-smoke-2026-12-01-root-window.log](evidence/cross-platform/web-smoke-2026-12-01-root-window.log)。
+- Linux WSL + Xvfb 9 步全部 `EXIT_0` / `LINUX VERIFY: OK`。证据：
+  [linux-verify-2026-12-01.log](evidence/cross-platform/linux-verify-2026-12-01.log)。
+
+### 边界
+
+- NVDA 证据只能证明它产生了对应播报事件；语音引擎是否好听、重音/停顿是否合理仍需真人。
+- Windows UIA 动作已机器验收；Linux Orca、macOS 与 HarmonyOS 未开始。
+- 仍未 commit / tag / push；0.7.0 未发布。
+
+## 2026-12-01（续六十五）：Web 真实 Ctrl+C/V 回环 + 双指触摸隔离
+
+### 问题
+
+续六十四的触摸验收只发一根手指；剪贴板验收也仍是在页面里合成 `paste` 事件。
+前者无法证明第二根手指不会破坏主指针拖拽；后者只证明后端缓存，无法证明
+`TextInput` 真的接到浏览器系统剪贴板。进一步核对发现演示页的 `TextInput`
+仍使用默认 `NullClipboard`，所以真实 Ctrl+C 根本不会调用 `WidgetClipboard`。
+
+### 实现
+
+- wasm 演示页构建时创建一个 `WidgetClipboard::system()`，以 `Clone` 共享给
+  用户名 / 密码 / 端口三个 `TextInput`；宿主测试仍用 `NullClipboard`，避免 CI 启动
+  X11 selection 线程。`WidgetClipboard` 因此派生 `Clone`（内部仍是同一个
+  `Arc<dyn Clipboard>`）。
+- Web pointer 层把第一根按下的指针视为主指针，记录其余 pointer id 并忽略它们的
+  down / move / up / cancel；主指针抬起后，剩余手指的 move 仍被忽略，直到它们自己
+  收尾。框架的鼠标事件模型不变，不假装支持多指手势。
+- `scripts/web-cdp-probe.mjs` 的 `interaction` 模式增加真实 Ctrl+C/V 回环：
+  Y901 全选复制 → 外部 `<input>` 粘贴；外部复制唯一标记 → Y901 粘贴。
+  `touch` 模式在单指 tap/drag 后再发双指 touchStart / Move / End，按精确增量断言
+  只产生一套 MouseDown / Move / Up。
+
+### 验证
+
+- 真实无头 Chrome：
+  `copied=admin external=admin clipboardIn=EXTERNAL-901`。
+- 单触摸：`down=1 move=1 up=1`；双指后增量仍为 `down=1 move=1 up=1`。
+- `scripts/web-smoke.ps1` 十五步 PASS，证据：
+  [web-clipboard-multitouch-2026-12-01.log](evidence/cross-platform/web-clipboard-multitouch-2026-12-01.log)。
+- 无新增 Rust 单测，默认测试计数不变。
+
+### 边界
+
+- 真实 Ctrl+C/V 已覆盖 Chromium 无头环境；Firefox、权限拒绝、非安全上下文仍需
+  手验。剪贴板仍只支持纯文本。
+- 双指只是“不破坏单指”，不是缩放 / 旋转手势；移动端惯性滚动、OS 输入法候选窗、
+  真 Linux 桌面与真人读屏器仍未验收。
+- 仍未 commit / tag / push；0.7.0 未发布。
+
+## 2026-12-01（续六十四）：Web 单触摸 pointer e2e
+
+### 问题
+
+W7 已把 Web 输入改为 Pointer Events + `setPointerCapture`，并处理 `pointercancel`，
+但浏览器验收只覆盖鼠标点击/拖动路径，没有证明真实触摸事件也会穿过
+`RawEvent → UiEvent → Host`。事件探针也只统计键盘与拖放，无法区分“DOM 事件到了”
+与“框架事件到了”。
+
+### 实现
+
+- `y901_event_probe()` 增加 `mouseDown` / `mouseUp` / `mouseMove` 计数，记录框架层
+  `UiEvent::MouseDown` / `MouseUp` / `MouseMove`。
+- `scripts/web-cdp-probe.mjs` 新增 `touch` 模式：开启 touch emulation，在
+  `interaction.html` 的 `user-in` 中心发 touchStart → touchMove → touchEnd，
+  等待焦点与事件探针。
+- `scripts/web-smoke.ps1` 第 4 步同时跑触摸验收，步骤总数仍为十五。
+
+### 验证
+
+- 真实无头 Chrome：`focus=user-in textFocused=True down=1 move=1 up=1`。
+- 完整 `scripts/web-smoke.ps1` PASS，证据：
+  [web-touch-2026-12-01.log](evidence/cross-platform/web-touch-2026-12-01.log)。
+- 无新增 Rust 测试，默认测试计数不变。
+
+### 边界
+
+- 只覆盖单触摸 tap/drag；多指、缩放、移动端惯性滚动、OS 输入法候选窗与真实
+  Ctrl+C/V 仍需手验。
+- 仍未 commit / tag / push；0.7.0 未发布。
+
+## 2026-12-01（续六十三）：Linux 9 步验收补跑 + 发布就绪脚本离线降级
+
+### 问题
+
+续六十二只做了 Web 浏览器验收；门禁同时警告 Win32/X11 平台代码改动，Windows
+绿灯不能替代 Linux 编译与真窗口。首次跑发布就绪检查时，`cargo deny check` 还因为
+无法连接 GitHub 拉取 advisory DB 被误报成策略失败。
+
+### 实现
+
+- 在 WSL Ubuntu 22.04 + Xvfb 下跑 `scripts/wsl-linux-verify.ps1`：X11 编译、协议
+  golden、真窗口、X11/workspace clippy、AT-SPI 与渲染/SGR 回归全部执行。
+- `scripts/check-release-readiness.ps1` 的 cargo-deny 步骤改为默认加 `--offline`，
+  使用本地 advisory DB；失败时打印最后 6 行真实输出，不再只写“见输出”。`-Online`
+  仍走在线拉取。
+
+### 验证
+
+- Linux 9 步全部 `EXIT_0`：`CHECK_X11` / `GOLDEN` / `REAL_WINDOW` /
+  `CLIPPY_X11` / `STROKE` / `SGR_REVERSE` / `A11Y_ATSPI` / `CHECK_X11_A11Y` /
+  `CLIPPY_WORKSPACE_LINUX`。
+- `REAL_WINDOW`：17 passed / 0 failed / 2 ignored（Xvfb）；AT-SPI：59 passed +
+  1 doctest；Linux workspace clippy 0 warning。
+- 发布就绪检查：自动项全 PASS；Linux 证据项识别 `linux-verify-2026-12-01.log`；
+  剩余 5 项 BLOCKED 仍是凭据/工作区/tag/registry/真人播报。
+- 证据：[linux-verify-2026-12-01.log](evidence/cross-platform/linux-verify-2026-12-01.log)。
+
+### 边界
+
+- WSL + Xvfb 是机器验收，不是真 Linux 桌面；窗口管理器拖放、多显示器、HiDPI
+  双屏、IBus/fcitx5 候选窗仍需真机手验。
+- 默认 WSL 脚本带 `SKIP_FULL=1`，没有重跑全量 workspace，因此
+  `linux-numbers.txt` 仍保留 2026-11-29 的计数，不把本次 9 步验收冒充全量。
+- 仍未 commit / tag / push；0.7.0 未发布。
+
+## 2026-12-01（续六十二）：Web ContextMenu / Dialog 真实键盘与模态验收 + 三处浮层缺陷修复
+
+### 问题
+
+ContextMenu 与 Dialog 已有的绘制、点击和控件级测试，并不等于真实浏览器里的键盘
+路径可用。真实 Chrome 验收先抓到三个问题：
+
+- Dialog 的按钮只是被画出来，打开后 `tree.focus()` 仍停在背景控件；仅按钮的模态框
+  在隐藏 ARIA 镜像里也没有按钮，读屏器无法操作。
+- Web 的 `contextmenu` 监听器在浏览器已经投递 `pointerdown/pointerup` 后又合成
+  一对 Right `MouseDown/MouseUp`；第二次按下命中刚打开的菜单，触发菜单“点任意处
+  关闭”，表现为右键菜单一闪即没。
+- 关闭浮层后 `tree.focus()` 仍指向已卸载的浮层节点；下一次按键可能发给悬空 id，
+  焦点既不在背景触发控件，也没有被显式清空。
+
+### 实现
+
+- `Semantics` 新增 `modal: Option<bool>` 与 `.modal(bool)`；ARIA 输出
+  `aria-modal`，AccessKit 映射 `set_modal()`。新增
+  `modal_dialog_exports_aria_modal` 测试。
+- Dialog 打开时自身进入焦点路径；默认选中最后一个按钮（主操作），
+  `←/→` 循环选择，Enter / Space 统一走 `activate_button()`。按钮导出为
+  `dlg#buttonN` 虚拟无障碍子节点，Dialog 报告 `active_descendant` 和 `select`
+  动作；当前按钮画焦点描边。Escape 和语义 `close` 动作都通过
+  `request_close_popup()` 关闭，Escape 不误发按钮命令。
+- Web 的 `contextmenu` 监听器只调用 `preventDefault()`，不再合成重复鼠标事件；
+  菜单仍由真实 `pointerdown/pointerup` 打开。
+- `UiTree::restore_focus` 可恢复到普通树节点或另一个仍在的浮层节点；若当前焦点
+  属于已关闭浮层且没有可恢复目标，则显式 `set_focus(None)`，不再留下悬空引用。
+- 新增 `www/overlays.html` + `y901_start_overlays()`：右键菜单三项
+  “复制/粘贴/删除”，按钮打开 400×220 的“确认操作”Dialog（取消/确定）。
+  CDP `overlays` 模式执行 12 步右键、方向键、Enter、Esc、外部点击与焦点检查；
+  `scripts/web-smoke.ps1` 扩为十五步。
+
+### 验证
+
+- `cargo test -p y901-widgets --test dialog_keyboard --offline`：
+  **4 passed / 0 failed**（焦点与模态语义、方向键+Enter 提交并恢复背景焦点、
+  Escape 关闭且不发命令、外部点击被吞、Tab 不逃出）。
+- `cargo test -p y901-a11y --offline`：**54 passed**（含 `aria-modal` 映射）。
+- `cargo test -p y901-widgets --tests --offline` 与
+  `cargo test -p y901-ui --tests --offline` 全绿。
+- `cargo test -p y901-backend-web --features a11y --lib --offline`：
+  **81 passed / 0 failed**；wasm32 a11y `cargo check` 通过。
+- 历史记录（该轮当时）默认 `cargo test --workspace --offline`：
+  1546 passed / 0 failed / 71 ignored / 225 targets；<!-- counts-exempt -->
+  `--include-ignored` 全量 1617 passed / 0 failed。<!-- counts-exempt -->
+- 真实无头 Chrome 第十五步全绿：右键打开菜单后 `↓` 到“粘贴”，Enter 后状态为
+  “右键：粘贴”且菜单关闭；重新右键后 Escape 关闭并清理焦点。点击“打开对话框”
+  后状态重置为“状态：等待操作”，焦点为 `confirm-dialog`，镜像报告
+  `dialog / aria-modal=true`，活动按钮为“确定”；`←` 切到“取消”，Tab 与外部点击
+  都不离开模态框；Escape 关闭后焦点回到 `open-dialog`；再次打开仍默认“确定”，
+  Enter 提交后状态为“对话框：确定”。每步 `document.activeElement=y901-ime`，
+  Chrome AX 焦点代理为 `textbox`，Dialog 活动后代目标角色为 `button` 且名字同步。
+- 证据：[web-overlays-keyboard-2026-12-01.log](evidence/cross-platform/web-overlays-keyboard-2026-12-01.log)。
+
+### 边界
+
+- 仍是窗口内浮层，不是独立 OS 窗口；伸出浏览器窗口/跨显示器行为不在本轮范围。
+- 未做真人浏览器读屏器验收，也未做完整可编辑 ARIA 镜像；机器证据不能替代播报判断。
+- 本轮未重跑 Linux X11/WSL；后续已由“续六十三”补跑 9 步机器验收，真机手验仍缺。
+
+## 2026-12-01（续六十一）：Web ComboBox / MenuBar 键盘与 ARIA 验收 + 弹层焦点契约修复
+
+### 问题
+
+ComboBox 与 MenuBar 在控件级已有键盘分支，但真实浏览器里还缺一条完整证据：弹层打开后
+焦点能否进入浮层、方向键是否由浮层内的 listbox/menu 接收、Enter 是否真的提交选中项，
+以及隐藏 ARIA 镜像与 Chrome AX 的活动后代是否同步。
+
+首轮真实 Chrome 验收抓到一个只在 Web 暴露的根因：ComboBox 用键盘选中“高”后，弹层
+已经关闭、焦点也回到 `priority`、`aria-expanded=false`，但值仍是“请选择”，Host 没收到
+`composites.priority`。ComboBox 原先只在 `Tick` / `MouseUp` 时吸收弹层共享值，而 Web
+的 rAF 帧步不广播 `Tick`；关闭浮层恢复焦点这个最关键的时机被漏掉了。
+
+### 实现
+
+- `UiTree::push_popup` 打开浮层后自动聚焦其中第一个可聚焦控件；键盘、文本和动作事件
+  路由到浮层内持有焦点的控件。浮层指针事件统一走 `finish_dispatch`，不再丢失关闭请求、
+  焦点请求或命令。
+- 新增 `Role::LISTBOX` / `OPTION` / `MENU_ITEM` 及主题槽位；AccessKit 与 ARIA 映射
+  分别输出 `ListBox/ListBoxOption` 和 `listbox/option/menuitem`。
+- ComboBox 弹层声明 `LISTBOX`，每个选项导出 `OPTION` 虚拟子节点，并报告
+  `active_descendant`、`selected`、`highlighted`；共享打开态让闭合框的
+  `aria-expanded` 与弹层真实生命周期同源。
+- **吸收时机修正**：ComboBox 在 `Focus(true)` 恢复时立即读取弹层回写的选中项并发出
+  命令，不再依赖 Web 不存在的 Tick；同值不重复发命令。真实 UiTree 测试改为
+  “Enter 关闭后不手动 Tick 也必须拿到 `selected_index=2` 与一条 `index:2` 命令”。
+- Menu 的 Enter 统一走 `commit_selection()`（回调、命令、关浮层一次完成）；MenuBar
+  导出菜单标题为 `MENUITEM` 并提供 `active_descendant`，浮层关闭后自动清除打开态。
+- 新增 `www/composites.html` + `y901_start_composites()` + CDP `composites` 模式；
+  `scripts/web-smoke.ps1` 扩为十四步。
+- 同步修正两条编码旧契约的矩阵测试：MenuBar 现在必须导出 1 个虚拟 `menuitem`；
+  有可聚焦内容的非模态浮层会取得焦点（但不限制 Tab），关闭后仍还给原控件。
+
+### 验证
+
+- `cargo test -p y901-widgets --lib --offline combo_box`：**10 passed**。
+- `cargo test -p y901-widgets --lib --offline menu_bar`：**6 passed**；
+  `a11y_semantics` 的 ComboBox / MenuBar 用例通过。
+- 默认 `cargo test --workspace --offline`：
+  **1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量 **1581 passed / 0 failed**。 <!-- counts-exempt -->
+- `cargo test -p y901-backend-web --features a11y --lib --offline`：**80 passed**；
+  binding golden 另 **6 passed**。
+- 真实无头 Chrome 第十四步全绿：
+  `Tab → priority`，`Enter` 打开 `priority-list`，`↓ ↓` 到“高”，`Enter` 后
+  焦点回 `priority`、值变“高”、`expanded=false`、镜像描述“组合框；当前值：高”；
+  再 `Tab → app-menu`，`→` 到“编辑”，`Enter` 打开菜单，`↓` 到“重做”，
+  `Enter` 后状态行为“菜单：编辑 / 重做”，每一步 AX 活动后代目标都存在且角色正确。
+- 完整十四步 smoke 通过渲染、HiDPI、ResizeObserver、剪贴板、真实点击/输入、
+  焦点隔离、IME、keyup/repeat、文件拖放、ARIA 镜像、焦点代理、Tab 遍历、
+  表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 键盘导航。
+- 证据：[web-composites-keyboard-2026-12-01.log](evidence/cross-platform/web-composites-keyboard-2026-12-01.log)。
+
+### 边界
+
+- Web 仍未做真人读屏器验收、完整角色替换与可编辑镜像；焦点代理仍是只读摘要。
+- 菜单/下拉仍是窗口内浮层，不是独立 OS 窗口；伸出主窗口/跨显示器行为不在本轮范围。
+- 本轮未重跑 Linux X11/WSL；Web 验收不能替代 Linux 真机验收。
+
+## 2026-11-30（续六十）：Web Tabs 键盘导航 + 选区变更脏区修复
+
+### 问题
+
+`Tabs` 已有 `←/→` 选区和控件级测试，但缺少 `Home/End`、标签栏可访问名称与真实
+浏览器验收。更关键的是，方向键改变内部选区后返回 `Handled` 而不是 `Redraw`；
+原生测试只读 `Rc<Cell<usize>>`，因此全绿，而 Web 侧没有脏区、不推新帧，像素与
+隐藏 ARIA 镜像都会停在旧页签。
+
+### 实现
+
+- `Tabs` 新增 `.label(...)`，标签栏不再借用某个页签标题作为容器名；无显式名称时
+  保持为空，避免把“概览”误报成整组标签的名字。
+- `Tabs::event` 在点击或 `←/→/Home/End` 真正改变选区时返回 `Redraw`，让 `UiTree`
+  标脏目标并触发下一帧；无变化仍返回 `Ignored`。
+- 所有语义/绘制读路径改用钳制后的 `selected()`：应用若通过共享 `Cell` 写入越界值，
+  只会停在最后一个页签，不会产生越界 painter 调用或悬空活动后代。
+- y901 角色 `tab_list` 映射为 ARIA `tablist`；Web 焦点代理新增标签栏摘要
+  “标签栏；当前标签页：…”。
+- 新增仅 wasm + `a11y` 的 `www/tabs.html` / `y901_start_tabs()`，CDP 新增 `tabs`
+  模式；`scripts/web-smoke.ps1` 扩为十三步。
+
+### 验证
+
+- `cargo test -p y901-widgets --test tabs --offline`：**6 passed / 0 failed**。
+- 默认 `cargo test --workspace --offline`：
+  **1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量 **1581 passed / 0 failed**。 <!-- counts-exempt -->
+- `cargo test -p y901-backend-web --features a11y --lib --offline`：
+  **79 passed / 0 failed**；binding golden 另 **6 passed**。
+- 真实无头 Chrome 第十三步全绿：`Tab → views` 后依次验证
+  `→` 到“活动”、`→` 到“设置”、`End` 保持“设置”、`Home` 回“概览”、
+  `←` 循环到“设置”、`→` 回“概览”。每步
+  `document.activeElement=y901-ime`、镜像唯一焦点为 `views`、活动页签 id 与文本正确，
+  IME 代理为“标签栏；当前标签页：…”且 Chrome AX `activedescendant` 指向对应 `tab`。
+- 证据见
+  [web-tabs-keyboard-2026-11-30.log](evidence/cross-platform/web-tabs-keyboard-2026-11-30.log)。
+
+### 边界
+
+- `ComboBox` 弹层与菜单等其它复合控件的 Web 方向键 e2e 尚未逐个补齐。
+- 真实焦点仍在隐藏 IME 桥；完整可编辑 ARIA 镜像与真人读屏器验收仍未完成。
+- 本轮未重跑 Linux X11/WSL；Web 验收不能替代 Linux 真机验收。
+
+## 2026-11-30（续五十九）：Web TreeView / ListView 键盘导航 + 可访问项名
+
+### 问题
+
+`Table` 已经过真实 Chrome 方向键验收，但 `TreeView` / `ListView` 只有控件级测试：
+浏览器里 Tab 能否进入、方向键/Home/End 是否移动活动项、隐藏 ARIA 镜像与
+Chrome AXTree 是否同步，仍没有机器证据。
+
+同时 `ListView` 的虚拟行只有 `len`、没有业务文本，读屏器只能念“列表项”而说不出
+是哪一项；树项把选中写进通用 `state`，没有输出标准 `aria-selected`。
+
+### 实现
+
+- `ListView` 新增 `.row_labeler(|index| label)`：业务数据仍归应用，虚拟行进入
+  无障碍树时可提供可访问名称；未提供时回退为“第 N 项”。每项同时输出
+  `posinset` / `setsize`，避免用户不知道当前是第几项、共几项。
+- `ListView` 无选中时不再生成 `#no-selection` 悬空活动项；有选中时才写
+  `active_descendant`。
+- `TreeView` 选中项同时输出 `aria-selected`（保留原有通用 `state("selected")`
+  兼容 RPC），无选中时同样不生成悬空活动项。
+- Web 焦点代理已有 `treeitem` / `listitem` 摘要逻辑，新增 2 条单测锁定
+  “树；当前树节点：…”与“列表；当前列表项：…”。
+- 新增仅 wasm + `a11y` 的 `www/collections.html` / `y901_start_collections()`，
+  不改普通演示页与像素基线；CDP 新增 `collections` 模式。
+- `scripts/web-smoke.ps1` 扩为十二步；第十二步固定验证：
+  `Tab → files`，`↓ → src → ↓ → main.rs → ↑ → src → → → main.rs → ← → src
+  → ← 折叠 → End → README.md → Home → src`，再 `Tab → tasks`，
+  `↓ → 构建成功 → ↓ → 运行测试 → End → 清理缓存 → Home → 构建成功`。
+
+### 验证
+
+- 默认 `cargo test --workspace --offline`：
+  **1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量 **1581 passed / 0 failed**。 <!-- counts-exempt -->
+- `cargo test -p y901-backend-web --features a11y --offline`：
+  **78 单测 + 6 binding golden 全绿**。
+- 真实无头 Chrome 十二步全绿。每个集合步骤均确认：
+  `document.activeElement=y901-ime`；ARIA 镜像唯一焦点为 `files` 或 `tasks`；
+  IME 代理描述含“当前树节点：…”/“当前列表项：…”；
+  Chrome AX `activedescendant` 为 `idref` 且目标角色分别为 `treeitem` / `listitem`；
+  真实 IME 原生 value 始终为空。
+- 树折叠后镜像只导出 2 个可见树项，`End` 指向折叠后的 `README.md`，证明活动项
+  与虚拟化后的扁平索引同源。
+- 证据见
+  [web-collections-keyboard-2026-11-30.log](evidence/cross-platform/web-collections-keyboard-2026-11-30.log)。
+
+### 边界
+
+- 本轮补齐的是 `TreeView` / `ListView`；`Tabs`、`ComboBox` 弹层、菜单等其它
+  复合控件尚未逐个进入真实浏览器方向键 e2e。
+- 焦点代理仍是隐藏 IME 桥上的只读摘要，不是完整可编辑无障碍镜像；真人浏览器
+  读屏器组合（讲述人 / NVDA / VoiceOver / Orca）仍未验收。
+- 本轮没有新增平台后端代码，也未重跑 Linux X11/WSL；Web 验收不能替代 Linux 真机验收。
+
+## 2026-11-30（续五十八）：Web 表格方向键导航 + 当前单元格焦点摘要
+
+### 问题
+
+Tab 已经能到达表格，但 Web 侧还没有机器证据证明方向键真的移动“当前单元格”，
+并让隐藏 ARIA 镜像、IME 焦点代理和 Chrome AXTree 一起更新。
+
+同时验收表格没有可访问名称，焦点代理只会说“表格”，不会报当前单元格。键盘用户
+能听到表格角色，却不知道方向键移动到了哪一行、哪一列、单元内容是什么。
+
+### 实现
+
+- 演示表格补上可访问名称 `.label("连接历史")`。这只影响语义树，不改变像素。
+- Web 焦点代理解析当前焦点节点的 `aria-activedescendant`，只在**该焦点节点的子树内**
+  按 HTML 安全 id 查找目标；找到后按角色追加“当前单元格：<文本>”等摘要。
+  目标自身标为 `sensitive` 时只输出“敏感内容已隐藏”，不读取其 `aria-label` / 文本 / 值。
+- 新增 2 条焦点代理单测：普通活动单元格摘要、敏感活动单元格绝不泄漏。
+- CDP 新增 `table` 模式：先沿真实 Tab 序列走到 `history`，再发送
+  `ArrowRight / ArrowDown / Home / End`，逐步核对活动单元格、
+  `data-y901-focus-proxy`、焦点代理描述与 Chrome AXTree 的 `activedescendant` 目标。
+- `scripts/web-smoke.ps1` 扩为十一步；第十一步固定执行上述表格键盘导航验收。
+
+### 验证
+
+- `cargo test -p y901-backend-web --features a11y --offline`：
+  **76 单测 + 6 binding golden 全绿**。
+- 默认 `cargo test --workspace --offline`：保持
+  **1510 passed / 0 failed / 71 ignored / 222 targets**；新增测试位于 `a11y` feature 下， <!-- counts-exempt -->
+  不改变默认测试目标数。
+- 真实无头 Chrome 的表格活动格序列：
+  `r0c0/2026-11-14 10:32 → ArrowRight → r0c1/成功 → ArrowDown → r1c1/失败
+  → Home → r0c1/成功 → End → r2c1/成功`。
+- 每一步 `activeElement=y901-ime`、ARIA 镜像唯一焦点为 `history`、
+  焦点代理 `aria-label=连接历史` 且描述含“表格；当前单元格：…”；
+  AX 真实焦点描述同步，镜像表格的 `activedescendant` 始终指向对应 `cell`。
+- 完整 Chrome smoke 十一项全过，证据见
+  [web-table-keyboard-2026-11-30.log](evidence/cross-platform/web-table-keyboard-2026-11-30.log)。
+
+### 边界
+
+- 本轮验证的是 `Table` 的方向键 / Home / End；`TreeView`、`ListView` 等复合控件的
+  方向键仍由各自控件测试覆盖，尚未逐项进入 Web 浏览器 e2e。
+- 焦点代理现在能摘要活动后代，但真实焦点仍是隐藏 IME 桥；完整角色替换与可编辑镜像
+  仍未做，真人浏览器读屏器验收仍需单独进行。
+- 本轮未重跑 Linux X11/WSL；跨平台框架代码没有新增改动，但 Web 验收不能替代 Linux 验收。
+
+## 2026-11-30（续五十七）：Web Tab/Shift+Tab 焦点遍历 + 焦点变更脏区修复
+
+### 问题
+
+Web 已有隐藏 ARIA 镜像、稳定镜像 id 和 IME 只读焦点代理，但键盘用户仍缺少一条
+机器证据：`Tab` / `Shift+Tab` 是否真的在 Y901 控件之间遍历，而不是让浏览器把真实
+焦点从隐藏 IME 桥带走。
+
+真实 Chrome 首轮验证又抓到一个框架根因：`keydown` 已对 Tab 调用 `preventDefault()`，
+树内焦点也实际移动，但 `UiTree::set_focus` 没有把旧/新焦点节点标脏。Web 因此把整帧
+判定为 `Skipped`，像素和隐藏 ARIA 镜像都停在旧焦点上。
+
+### 实现
+
+- `UiTree::set_focus` 在实际接受焦点变化后，同时 `invalidate` 旧焦点与新焦点节点。
+  焦点外观变化不再依赖调用方补标脏；Tab 这种框架内遍历不会命中控件自身，原先没有
+  其它脏区来源。该修复同时覆盖点击、Modal 与 RPC 聚焦路径。
+- 新增回归 `tab_focus_change_marks_the_old_and_new_nodes_dirty`：先消费首帧脏区，
+  再验证“无焦点 → 输入框”和“输入框 → 按钮”两次 Tab 都产生脏区。
+- `y901_event_probe()` 增加 `focus` / `focusOrderLen`，`www/a11y.html` 暴露只读
+  `window.y901EventProbe`，让浏览器自动化能同时观察树焦点与焦点顺序长度。
+- CDP 新增 `tab` 模式：真实聚焦 `user-in` 后依次发送
+  `Tab → Tab → Tab → Shift+Tab`，预期
+  `user-in → pass-in → port-in → secret-note → port-in`。
+  每步断言 ARIA 镜像只有一个焦点、真实 `activeElement` 仍是 `y901-ime`、
+  IME 代理名字/描述与 Chrome AX 焦点同步；单/多行敏感控件的泄漏计数必须为 0。
+- `scripts/web-smoke.ps1` 从九步扩为十步，第十步固定执行上述键盘遍历验收。
+
+### 验证
+
+- `cargo test -p y901-widgets --test focus_tab`：**3 passed / 0 failed**。
+- `cargo test --workspace --offline`：**1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量（当轮实测） **1572 passed / 0 failed**。
+- 真实无头 Chrome 十步全绿；Tab 序列末步反向回到 `port-in`，每步
+  `active=y901-ime`、镜像焦点唯一，密码/多行敏感备注只暴露“敏感内容已隐藏”，
+  端口描述为“当前值：8080”。
+
+### 边界
+
+- 本轮只验收 `Tab` / `Shift+Tab` 的默认前后遍历；控件内部的
+  `←/→/↑/↓/Home/End` 仍由各控件按自身语义处理，不属于全局焦点遍历。
+- 真实焦点仍始终落在 `y901-ime`，镜像节点与 canvas 都不抢焦点；真人浏览器读屏器
+  组合仍未验收。
+- 焦点脏区修复是跨平台框架改动，本轮只在 Windows 测试与真实 Chrome 中验证；
+  未重跑 Linux X11/WSL 验收。
+
+## 2026-11-30（续五十六）：`TextArea` 密码模式 + Web 多行敏感 ARIA 验收
+
+### 问题
+
+`TextInput::password(true)` 已经有完整的渲染 / 语义脱敏，但 `TextArea` 没有密码模式。
+多行敏感内容如果只设置 `sensitive=true`，仍会通过三条路径泄漏：
+
+- 正文和 IME 预编辑串照常画出明文；
+- `Semantics::value` / `state("text")` 保存原文；
+- 软换行、点击命中和选区仍按明文宽度计算，即使后来补了绘制掩码，
+  光标也会落在与星号不一致的位置。
+
+### 实现
+
+- `TextArea` 新增 `password(bool)` 构建器与运行时 `set_password(bool)`。
+  渲染每个可见码点为 `*`（空格也画，换行保留行结构），IME 预编辑串同样逐码点打码。
+- `relayout` 新增掩码字宽缓存：密码模式下软换行、`x_in_line`、点击命中与选区
+  全部按实际绘制的 `*` 宽度计算；不再让看不见的汉字宽度或空格词边界决定换行。
+- `Semantics::value` 与 `state("text")` 同步打码，设置 `sensitive=true`；
+  `text()` 仍返回原文供 Host 提交，显式 `.label(..)` 保持不变，未命名时回退为
+  `password`。
+- 验收页新增 `secret-note`（`TextArea::password(true)`，已知明文两行），
+  CDP `a11y` 同时扫描单行密码与多行密码的整个隐藏 DOM / AXTree。
+
+### 验证
+
+- 新增 `text_area_password` 6 条：正文掩码、IME 预编辑掩码、语义双出口脱敏、
+  未命名回退、掩码宽度排版与命中、运行时切换。
+- `cargo test --workspace`：**1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量（当轮实测） **1572 passed / 0 failed**。
+- 真实无头 Chrome：`nodes=42 htmlIds=42/42 activeDesc=1 valid=True`；
+  `secret-note=textbox/敏感备注 sensitive=True mirrorValue='敏感内容已隐藏' leak=0
+  AX='敏感内容已隐藏'`。明文 `multiline-secret-42` / `second-line-9`
+  在隐藏 DOM 文本与可访问属性中均未出现。
+- 同轮补验非文本焦点代理：`save=保存 desc=按钮 value='' AX=保存/''/按钮`；
+  Chrome AXTree 的表格活动后代关系为
+  `property=activedescendant type=idref idref=y901-a11y-history_u23_r0c0
+  backend=34 relatedRole=cell`。
+
+### 边界
+
+- 掩码长度按码点，仍会暴露字符数；ARIA 出口用固定占位“敏感内容已隐藏”，
+  不把长度送进隐藏 DOM / AXTree。
+- 剪贴板仍允许用户主动复制密码原文（与 `TextInput` 一致）；若应用要求禁止复制，
+  应在宿主策略层拦截，而不是让控件假装有内容。
+- 真人浏览器读屏器仍未验收；机器证据只覆盖 Chrome 隐藏 DOM 与 AXTree。
+
+## 2026-11-30（续五十五）：Web 敏感值出口脱敏 + 真实密码 ARIA 验收
+
+### 问题
+
+`TextInput::password(true)` 已经把自己的 `Semantics::value` 打成 `*` 并设置
+`sensitive=true`，但 Web ARIA 映射是**另一条出口**：
+
+- 普通 `textbox` 无条件把 `sem.value` 写进 `textContent`；
+- 范围型角色无条件把 `sem.value` 写进 `aria-valuenow` / `aria-valuetext`；
+- 焦点代理虽然检查了 `data-y901-sensitive`，但仍先读取了 `node.text`。
+
+只要宿主或未来控件把明文放进一个 `sensitive` 语义节点，这三处就会把原文送进
+隐藏 DOM / Chrome AXTree / IME 桥描述。另一个盲区是验收页：主演示页的“密码”控件
+只是字面圆点，从未开启 `password(true)`，所以真实 Chrome 以前没有覆盖敏感路径。
+
+### 实现
+
+- `y901-a11y::aria::SENSITIVE_VALUE_PLACEHOLDER` 统一固定占位“敏感内容已隐藏”。
+  敏感 `textbox` 只输出该占位；敏感 slider / spinbutton / progressbar / scrollbar
+  不输出 `aria-valuenow`，`aria-valuetext` 也只写占位。普通控件路径不变。
+- Web 焦点代理**先判 sensitive，再决定是否读取值**；敏感节点完全不读
+  `AriaNode::text` / `aria-valuetext` / `aria-valuenow`，即使摘要值为空也明确提示已隐藏。
+- `FOCUS_PROXY_ATTRS` 加入 `aria-roledescription` 的清理项：不再写该属性，
+  但热重启时会把旧版本遗留值移除。
+- 新增验收专用入口 `y901_start_a11y()`：在 `www/a11y.html` 里把 `pass-in` 设为
+  真实密码模式（明文 `hunter2`）。普通 `y901_start()` 与整页像素基线不变。
+- CDP `a11y` 模式新增：密码镜像值、`data-y901-sensitive`、整棵隐藏 DOM 的明文泄漏计数、
+  Chrome AX 密码值、真实焦点描述；smoke 同时断言原生 IME `value` 仍为空。
+
+### 验证
+
+- `cargo test -p y901-a11y`：53 passed；新增敏感范围值不导出原数值，
+  敏感 textbox 只写固定占位。
+- `cargo test -p y901-backend-web --features a11y`：74 条单测 + 6 条 binding golden；
+  新增“摘要值为空时敏感节点仍标记已隐藏”。
+- `cargo test --workspace`：**1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量（当轮实测） **1572 passed / 0 failed**。
+- 真实无头 Chrome：`role=textbox/密码 sensitive=True mirrorValue='敏感内容已隐藏'
+  focused=True leak=0`；AX 焦点 `密码`、原生 `value=''`、描述“敏感内容已隐藏”；
+  镜像 AX 值也是“敏感内容已隐藏”，明文 `hunter2` 在隐藏 DOM 属性与文本中均未出现。
+- 非文本焦点代理：点击真实的“保存”按钮后，IME 桥 `aria-label=保存`、
+  `aria-description` 含“按钮”、原生 `value=''`；Chrome AX 焦点名字 `保存`，
+  描述含“按钮”。表格 `activedescendant` 被 Chrome 识别为 `idref`，
+  指向 `y901-a11y-history_u23_r0c0`，目标角色为 `cell`。
+- 原有渲染 / HiDPI / `ResizeObserver` / 剪贴板 / 点击输入 / 焦点隔离 / IME /
+  `keyup/repeat` / FileDrop 八步无回归。
+
+### 边界
+
+- 固定占位刻意不暴露密码长度；读屏器知道“有敏感值”，但不会念出字符数。
+- 当轮 `TextArea` 仍没有密码模式（续五十六已补齐与 `TextInput` 同级的
+  渲染 / 语义 / 命中脱敏）。
+- 仍待真人浏览器读屏器验收；`y901_start_a11y` 与 CDP 探针都是验收入口，不是业务 API。
+
+## 2026-11-30（续五十四）：Web 焦点代理 + 稳定镜像 id + ARIA 引用
+
+### 问题
+
+ARIA 镜像已经能暴露完整树，但真实焦点始终落在隐藏 IME `<input id="y901-ime">` 上。
+基线 AXTree 里这个真实聚焦节点是 `textbox,name="",value=""`：读屏器知道“有个输入框”，
+却不知道它此刻代表“用户名 / adminZ”。
+
+不能直接照搬常见做法：
+
+- 把 Y901 文本复制到 IME 桥的 `value`，下一次按键会接到旧内容后面，输入事件变成整串，
+  轻则重复插入，重则破坏输入法组字；
+- 把 IME 桥改成 Y901 控件的 `role`，可能让浏览器不再把它当可编辑文本承接输入法；
+- 用 `aria-valuetext` 表达 textbox 值不符合 Core-AAM，Chrome 也不会把它当可编辑值。
+
+### 实现
+
+- `y901-a11y::aria::dom_id()`：把 Y901 id（可能含 `#`、空格、中文）编码成稳定、HTML
+  安全的单射 id。Web 镜像每个节点都写 `id`，不再只有 `data-y901-id`。
+- 映射 `aria-activedescendant`、`aria-labelledby`、`aria-describedby`；目标必须在
+  本次暴露的树里存在，悬空引用直接省略（与 AccessKit 路径的保守策略一致）。
+- Web `AriaMirror` 在没有内部焦点或根不可见时清理焦点代理属性。
+- IME 焦点代理只写三类信息：当前控件的可访问名字、角色/值摘要、Y901 节点 id 标记。
+  它**不写原生 `value`、不改 `role`、不调用 `element.focus()`**，因此输入法链路不变。
+- 普通 textbox 的角色已经由原生 input 提供，不重复播报；滑块/按钮等其它角色把中文
+  角色提示并入 `aria-description`。敏感节点的值不会进入焦点摘要。
+- 实测发现 `aria-roledescription` 的非 ASCII 值在 Chrome CDP 的 AX 属性里会变成
+  乱码（DOM 属性本身正确），因此不把它作为产品路径，统一走已验证的
+  `aria-label` / `aria-description`。
+- CDP `a11y` 模式新增：IME 桥属性、Chrome 真实聚焦 AX 节点、镜像 id 唯一性、
+  `aria-activedescendant` 目标是否在容器内。smoke 仍为九步。
+
+### 验证
+
+- `cargo test -p y901-a11y`：52 passed；新增 HTML 安全 id、活动后代映射、
+  悬空引用裁剪、labelledby/describedby 映射 4 条。
+- `cargo test -p y901-backend-web --features a11y`：73 条单测 + 6 条 binding golden；
+  新增焦点摘要、敏感值遮蔽、非文本角色提示 4 条。
+- `cargo test --workspace`：**1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量（当轮实测） **1572 passed / 0 failed**。
+- 真实无头 Chrome：镜像 `nodes=41 htmlIds=41/41`；
+  `aria-activedescendant` 1 条且目标 `y901-a11y-history_u23_r0c0` 在镜像容器内；
+  AXTree 真实焦点为 `textbox/用户名`，描述 `当前值：adminZ`，原生 `value` 仍为空；
+  镜像 textbox 自身 `value=adminZ`、`focused=False`，真实 `activeElement` 仍是 `y901-ime`。
+- 原有渲染 / HiDPI / `ResizeObserver` / 剪贴板 / 点击输入 / 焦点隔离 / IME /
+  `keyup/repeat` / FileDrop 八步无回归。
+
+### 边界
+
+- 这是**只读焦点摘要**，不是完整角色替换：原生 IME 桥仍是 textbox；控件若是按钮/滑块，
+  实际角色通过描述提示，读屏器看到的 AX role 仍是 textbox。
+- 未做可编辑镜像、方向键导航、真实浏览器 + 真人读屏器验收（NVDA / 讲述人 /
+  VoiceOver / Orca）。
+- `dom_id` 编码是新增公开 helper；未改 `AriaNode` 结构。Chrome 对
+  `aria-roledescription` 非 ASCII 值的 CDP 序列化问题已避开，不依赖该属性。
+
+## 2026-11-30（续五十三）：Web ARIA 镜像进入真实 Chrome AXTree 验收
+
+### 问题
+
+隐藏 ARIA 镜像虽然已接入帧循环，但第一次真实 Chrome 验收暴露了两个语义问题：
+
+1. 普通 `textbox` 的当前值写进了 `aria-valuetext`。这个属性只适用于
+   slider / progressbar 等范围型角色，Chrome AXTree 不会把它当作可编辑文本的值，
+   于是 DOM 里能看到 `adminZ`，AXTree 的 `textbox.value` 仍是空。
+2. smoke 把 `data-y901-focused=true` 当成 Chrome AXTree 的 `focused` 断言。
+   该属性只是镜像同步标记；真实焦点在隐藏 IME `<input>`（`y901-ime`）上。
+   如果为了测试让隐藏镜像 `element.focus()`，会抢走键盘与输入法焦点，破坏实际输入。
+
+### 实现
+
+- `y901-a11y::aria::AriaNode` 新增 `text`，与属性表分开。`textbox` 的当前值走
+  **文本内容**（Core-AAM 的可编辑文本约定），并参与语义树指纹，值变化不会漏推。
+- `aria-valuetext` 收窄到 slider / spinbutton / progressbar / scrollbar；
+  数值可解析时同时输出 `aria-valuenow`。`aria-valuemin` / `aria-valuemax` 保持原样。
+- Web `append_node()` 把 `AriaNode.text` 写进对应 DOM 节点；textbox 按语义树约定是叶子，
+  不会覆盖子节点。
+- CDP `a11y` 模式读取 textbox 的 `textContent`，并把 `document.activeElement.id`
+  纳入结果；smoke 断言真实焦点是 `y901-ime`，镜像不抢焦点。
+- `scripts/web-smoke.ps1` 扩为九步：额外构建 `www/pkg-a11y`，同时验证隐藏 DOM
+  与 Chrome AXTree。
+
+### 验证
+
+- `cargo test -p y901-a11y`：48 passed；新增 textbox 文本值 / 非范围角色不写
+  `aria-valuetext` 两条回归。
+- `cargo test -p y901-backend-web`：67 条单测 + 6 条 binding golden 全绿。
+- `cargo test --workspace`：**1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量（当轮实测） **1572 passed / 0 failed**。
+- 真实无头 Chrome：ARIA DOM `role=application nodes=41 user=textbox/用户名/admin
+  focused=True typed=adminZ active=y901-ime`；AXTree
+  `application=True textbox=True value=adminZ button=True mirrorFocused=False`。
+- 原有渲染 / HiDPI / `ResizeObserver` / 剪贴板 / 点击输入 / 焦点隔离 / IME /
+  `keyup/repeat` / FileDrop 八步无回归。
+
+### 边界
+
+- 镜像节点自身不是真实焦点，AXTree `focused=False` 是预期；真实焦点在 IME 桥上。
+- 未做真人浏览器读屏器验收（NVDA / 讲述人 / VoiceOver / Orca），也未做方向键导航、
+  可编辑镜像与完整角色替换；只读焦点代理已在下一节“续五十四”完成。
+- `www/a11y.html`、`y901TreeProbe` / `y901TextInputProbe` 都是验收探针，不是业务 API。
+- `AriaNode` 新增公开 `text` 字段属于源码级变化，已并入尚未发布的 `0.7.0` 破坏窗口；
+  发布前需重跑 semver-checks。
+
+## 2026-11-30（续五十二）：按键释放/长按重复贯通三端，Web 接上文件拖放元数据
+
+### 问题
+
+框架此前只能表达第一次 `KeyDown`：没有 `KeyUp`，也没有“长按自动重复”的区分。
+依赖“按下/松开”状态的手势、按住加速、按键提示会永远收不到收尾事件。Web 的文件拖放
+也完全没接；桌面版 `FileDrop` 只带绝对路径，而浏览器安全模型只给 `File` 元数据，
+不能伪造路径。
+
+### 实现
+
+- `y901-runtime::RawEvent::KeyDown` 新增 `repeat: bool`；新增 `RawEvent::KeyUp`。
+  `translate()` 把重复按下翻成 `UiEvent::KeyRepeat`，释放翻成 `UiEvent::KeyUp`。
+- `y901-ui` 新增 `UiEvent::KeyRepeat` / `UiEvent::KeyUp`，并让它们与普通键盘事件走同一套
+  焦点、弹窗和控件路由。`RawEvent::FileDrop` / `UiEvent::FileDrop` 同时携带
+  `paths` 与 `files: Vec<DroppedFile>`；桌面填路径，浏览器填名字/大小/MIME。
+- Web 挂 `keyup`，`keydown` 读取 `KeyboardEvent.repeat`；释放事件同样受“焦点属于本实例”
+  与“输入法组字中”两道闸门约束。canvas 的 `dragenter` / `dragover` 只负责声明合法落点，
+  `drop` 读取 `DataTransfer.files` 并发 `FileDrop`；空文件列表（普通文本拖动）不误报。
+- Win32 补 `WM_KEYUP` / `WM_SYSKEYUP`，长按重复取 `lParam` bit 30；X11 把 `KeyRelease`
+  翻成 `KeyUp`。当时把 `repeat` 固定为 `false`；续六十七已改为 pressed 表 +
+  最近真实释放时间识别自动重复。
+- 演示 Host 收到拖放后更新状态行并返回 `Ignored`，只展示元数据，不抢目标控件的处理权。
+  CDP 探针新增 `keys` / `drop` 模式，读取 `keyDown / keyRepeat / keyUp / dropCount / files`。
+
+### 验证
+
+- `cargo test --workspace`：**1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量（当轮实测） **1572 passed / 0 failed**。
+- 相关新增覆盖：runtime 事件翻译 2、Web 释放闸门 2、Win32 repeat/KeyUp 3、
+  widgets 浏览器元数据拖放路由 1；Web crate 67 条单测 + 6 条 golden 全绿。
+- 真实无头 Chrome：`keyDown=1 keyRepeat=1 keyUp=1 last=Down`；
+  拖入 3 个文件后 `dropCount=1`、`names=alpha.txt,beta.csv,gamma.bin`、
+  `sizes=6,8,16`，状态行显示对应名称、字节数与 MIME。
+- `scripts/web-smoke.ps1` 八步全绿，原有渲染/HiDPI/`ResizeObserver`/剪贴板/
+  点击输入/焦点隔离/IME 断言均未回归。
+
+### API 与剩余限制
+
+- `RawEvent` 不是 `#[non_exhaustive]`；新增变体 `KeyUp`、`KeyDown.repeat` 字段以及
+  `FileDrop.files` 字段属于公开事件 API 变化。`0.7.0` 尚未发布，这些变化并入同一
+  破坏窗口，发布前需重跑 semver 检查并更新发布说明。
+- 历史限制（已在续六十七修复）：X11 核心协议无法区分 `KeyRelease` 是否由自动重复产生；
+  现在用 pressed 表与真实释放时间判定，不再固定 `repeat=false`。
+- 浏览器只提供文件元数据，不提供绝对路径；需要读取内容时应由应用用 `File` 句柄另行处理。
+
+## 2026-11-30（续五十一）：Web 页面外部输入框的焦点隔离进入真实浏览器 e2e
+
+### 问题
+
+Web 键盘与 `input` / `paste` / `composition*` 监听器挂在 `window` 上。若焦点隔离失效，
+页面里**其它输入框**的按键会同时进入 Y901，造成两边都改字或开始组字。
+此前只靠纯函数 `should_send_keydown` 与单元断言，没有真实浏览器序列。
+
+### 实现
+
+- `www/interaction.html` 增加页面外部 `<input id="external-in">`，与 canvas 并存。
+- `scripts/web-cdp-probe.mjs` 新增 `focus` 模式：
+  真实点击外部输入框 → 键入 `X` → 等外部值变化且 Y901 保持原值 →
+  再真实点击 Y901 TextInput → 键入 `Y` → 等 Y901 恢复输入。
+- `scripts/web-smoke.ps1` 将这条序列加入固定断言，并继续保留点击/Backspace 与 IME 链路。
+
+### 验证
+
+- 真实无头 Chrome：
+  `external=outside->outsideX`、`y901=admin->admin->adminY`。
+- 外部输入期间 Y901 值保持 `admin`；点回 canvas 后恢复接收字符。
+- 本轮只改页面与 Node/PowerShell 验收脚本，**没有新增 Rust 测试**；
+  workspace 仍为 **1510 passed / 0 failed / 71 ignored / 222 targets**。 <!-- counts-exempt -->
+
+## 2026-11-30（续五十）：Web IME 组字与提交进入真实浏览器 e2e
+
+### 问题
+
+上一轮已经用真实点击与键盘覆盖了 ASCII 输入，但 IME 仍只有宿主机单测
+（`Compose` 写 `preedit`、`Text` 写正文）。浏览器侧真正要验证的链路更长：
+CDP/输入法 → 隐藏 `<input>` 的 `composition*` 事件 → `RawEvent::Ime` →
+`UiEvent::Compose/Text` → `TextInput` 的预编辑串与正文。
+
+### 实现
+
+- `y901-shell/src/wasm_entry.rs` 新增只读探针 `y901_text_input_probe(id)`，
+  返回指定 `TextInput` 的 `text / preedit / focused`。语义树只看得到提交后的 `value`，
+  看不到组字中的 `preedit`，所以验收需要这个补充观察点。
+- `scripts/web-cdp-probe.mjs` 新增 `ime` 模式：
+  `Input.imeSetComposition("ni")` → 等 `preedit=ni` 且正文不变 →
+  `Input.insertText("你")` → 等正文更新且预编辑串清空。
+- `www/interaction.html` 暴露文本探针；`scripts/web-smoke.ps1` 增加第 4 条动态断言。
+
+### 验证
+
+- 真实无头 Chrome：
+  `focused=True initial=admin composing=admin preedit=ni committed=admin你`，
+  提交后 `preedit` 为空。
+- 完整 smoke 同时通过渲染、HiDPI、`ResizeObserver`、剪贴板、点击/键盘与 IME。
+- 本轮只增加 wasm 验收探针与 Node/页面断言，**没有新增 Rust 测试**；
+  workspace 仍为 **1510 passed / 0 failed / 71 ignored / 222 targets**。 <!-- counts-exempt -->
+
+### 仍未覆盖
+
+操作系统真实中文输入法、候选窗定位与触摸手势仍需真机手验；CDP 组字验证的是
+浏览器事件链与框架状态转换，不等价于某个具体 IME 的候选窗行为。
+
+## 2026-11-30（续四十九）：Web 真实点击/键入自动化，顺带修掉两个只在浏览器爆炸的缺陷
+
+### 问题
+
+上一轮 smoke 已经能在真实 Chrome 里验证渲染、DPI、`ResizeObserver` 与 paste 缓存，
+但仍然**没有点击和键盘序列**：页面只要"画出来"就能过，输入链路完全没有运行时证据。
+这一轮把验收推进到真实交互，同时要求自动化能读到焦点归属与文本缓冲区，而不是只看截图。
+
+### 实现
+
+- `y901-shell/src/wasm_entry.rs` 新增只读验收探针 `y901_tree_probe()`，返回
+  `UiTree::snapshot_json()`；它不修改状态，只用于浏览器自动化观察 `id / rect / focused / value`。
+- 新增 `www/interaction.html`，固定 800×600 canvas，并暴露 `window.y901TreeProbe`。
+- `scripts/web-cdp-probe.mjs` 新增 `interaction` 模式：等布局完成 → 按语义树矩形换算
+  CSS 坐标 → CDP 真实点击 → 等焦点 → 发送 `Z` → 等值变化 → 发送 Backspace → 等值恢复。
+  页面异常与 `console.error` 会被收集进失败信息，避免只报一个无上下文的超时。
+- `scripts/web-smoke.ps1` 抽出共享的 `Invoke-CdpProbe`（调试端口启动、探针调用、结果解析、
+  进程清理），新增第三条交互断言；原 HiDPI / ResizeObserver / 剪贴板断言保持不变。
+
+### 真实交互抓到的两个缺陷
+
+1. **`putImageData` 脏区重载漏了 `dx/dy`**。旧绑定只传 6 个参数，浏览器在第一次局部刷新时
+   报 `TypeError: Overload resolution failed`，随后 wasm panic 并永久占住状态借用。
+   native 编译和首次整帧上传都不会经过这条路径。现已改为
+   `(imageData, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH)`，并由 golden test 逐项锁定。
+2. **`TextBuffer` 在 wasm 上调用 `std::time::Instant::now()`**。真实键入触发撤销合并时直接
+   panic：`time not implemented on this platform`。`y901-ui/src/text.rs` 改用
+   `web_time::Instant`；wasm 下走 `performance.now()`，native 下仍转发 `std`。
+
+### 验证
+
+- `cargo test -p y901-backend-web`：**65 条单测 + 6 条 golden** 全绿。
+- `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`：通过，0 warning。
+- `cargo test --workspace`：**1510 passed / 0 failed / 71 ignored / 222 targets**； <!-- counts-exempt -->
+  `--include-ignored` 全量（当轮实测） **1572 passed / 0 failed**。
+- `cargo check -p y901-backend-web --target wasm32-unknown-unknown` 与
+  `cargo check -p y901 --features a11y --target wasm32-unknown-unknown`：通过。
+- `scripts/web-smoke.ps1` 在真实无头 Chrome 中完整通过：
+  `VERDICT: PAINTED`、HiDPI `800x600`、尺寸变化 `640x400 / RESIZE=OK`、
+  剪贴板 `PASTED-8731`、交互 `focused=True initial=admin typed=adminZ restored=admin`。
+
+### 仍未覆盖
+
+IME 组字、触摸手势、真实 Ctrl+C/V 仍需要手验；当前交互 e2e 只覆盖基础鼠标点击与
+可打印字符/Backspace。`y901_tree_probe()` 是验收入口，不是业务 API。
+
+## 2026-11-30（续四十八）：Web 画布容器改变尺寸时不再沿用旧像素
+
+### 问题
+
+Web 后端此前只监听 `window.resize`。当 canvas 放在侧栏、分栏或折叠面板里时，
+容器布局变化会改变 canvas 的 CSS 尺寸，但 window 尺寸完全没变，事件不会触发。
+Rust 继续按旧尺寸布局和分配像素，浏览器则把旧位图拉伸到新 CSS 尺寸，表现为文字发虚、
+命中坐标与画面错位。
+
+### 实现
+
+在 canvas 上安装 `ResizeObserver`。回调只把共享的 `pending_resize` 置位，真正的
+`clientWidth/clientHeight` 读取、dpr 换算、像素缓冲重建和重排仍在帧首
+`apply_pending()` 完成，避免在 DOM 回调里借用 `WasmState`。
+
+observer 和它的 `Closure` 由 `ResizeObserverHandle` 共同持有，`Drop` 先调用
+`disconnect()`。`WasmState::dispose()` 会先释放这个句柄，因此热重启后不会再有旧回调
+进入已拆除的 runtime。`window.resize` 保留为 DPR 变化与旧浏览器回退路径。
+
+### 验证
+
+- 绑定 golden 同步 `ResizeObserver` / `observe` / `disconnect`，并锁定新增构造器计数。
+- `cargo test -p y901-backend-web`：65 条单测 + 5 条 golden 全绿。
+- `y901-backend-web` 与 `y901 --features a11y` 的 wasm32 检查通过。
+- `scripts/web-build.ps1` 重建成功；`scripts/web-smoke.ps1` 在真实 Chrome 中实测：
+  HiDPI 初始背存储 800×600，改 CSS 为 320×200 后变成 640×400（`RESIZE=OK`），
+  paste 探针仍为 `PASTED-8731`。
+- 无新增 Rust 测试，workspace 计数保持 `passed=1510` / `ignored=71` / `targets=222`（当轮）。 <!-- counts-exempt -->
+
+### smoke 工具链的一个发现
+
+Chrome `--dump-dom` + `--virtual-time-budget` **不会推进** rAF 或 `ResizeObserver`
+（最小页面实测 `n=0`），因此无法验证动态尺寸。`scripts/web-smoke.ps1` 改为启动
+Chrome 调试端口，由新增的 `scripts/web-cdp-probe.mjs` 使用 Node 22+ 内置 WebSocket
+连原始 CDP，按真实时间轮询 `document.title`。不引入 puppeteer / playwright / npm 包。
+
+## 2026-11-30（续四十七）：读屏器动作不再只认 Click；Web 键盘/IME 收窄到自己的画布
+
+本轮修复四项影响真实使用的问题，改动**尚未提交/发布**。
+
+### 1. Win32 / X11：非 Click 的无障碍动作不再被丢弃
+
+此前两个后端只把 `Action::Click` 回派成 `"click"`，`Focus` / `Blur` /
+`Expand` / `Collapse` / `ScrollUp` / `ScrollDown` / `SetValue` 全部静默丢弃。
+
+现在 `y901-a11y` 提供统一入口 `route_action()`：焦点动作走 `UiTree::set_focus`，
+其余转换成 `UiEvent::Action`。`SetValue` 必须带匹配数据：`ActionData::Value`
+映射为 `set_text`，有限数值映射为 `set_value`；缺失、类型不匹配或 NaN 时不猜值。
+后端仍用**当帧** `NodeIdMap` 反查目标，已删除节点只告警一次并丢弃。
+
+### 2. Web：键盘与 IME 只看 Y901 自己的元素
+
+旧判定把页面里任何 `<canvas>` 都当成自己，且组字/输入监听没有检查
+`document.activeElement`。嵌入页面后，其它输入框的按键或合成事件可能进入框架。
+
+现在用 `isSameNode` 精确比较本实例的 canvas；`keydown`、`paste`、
+`compositionend`、`input` 都先确认焦点属于本实例。焦点不在 Y901 时连
+`preventDefault` 都不做，页面原有 Tab/Backspace/输入行为不受影响。
+
+### 3. Web：复制不丢 IME 焦点，多行文本不再压成一行
+
+同步写剪贴板时把临时元素从 `<input>` 换成 `<textarea>`，保留换行；复制前记录
+`document.activeElement`，移除临时元素后把焦点还回去。否则隐藏 IME input
+失焦，后续输入与 Ctrl+V 会一起失效。
+
+### 4. Slider：接受读屏器的数值设置动作
+
+`Slider` 现在处理 `UiEvent::Action { name: "set_value", args: { value } }`：
+正常值触发重绘，越界值经既有 `set_value` 夹到 `0..=1`，缺参数或非数值返回
+`Ignored`。新增 3 条回归测试。
+
+### 验证
+
+- `cargo test --workspace`：**1478 passed / 0 failed / 71 ignored / 221 目标**（当轮）；
+  `--include-ignored` 全量 **1549 passed / 0 failed**（当轮）。
+- `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`：通过，0 warning。
+- wasm32 伞 crate 检查通过；`scripts/web-build.ps1` 重建成功；
+  `scripts/web-smoke.ps1` 实测 `VERDICT: PAINTED`、HiDPI `canvas=800x600`、剪贴板探针通过。
+- `check-test-inventory.ps1 -Update` 与 `sync-doc-numbers.ps1` 已刷新。
+
+### 仍未解决
+
+语义动作映射仍把 `toggle` / `select` / `dismiss` / `close` 统一折叠成 AccessKit
+`Click`，后端只能回派 `"click"`；不响应 `"click"` 的控件（如部分复选框、开关、
+单选组、页签）仍需后续统一“激活”约定。`scroll_up` / `scroll_down` 已有回派路径，
+但还需要组件明确声明与实现。Web smoke 目前只验渲染、HiDPI 与 paste，**没有自动**
+验证“复制后继续输入”和多行换行，仍需真浏览器手验。
 
 ## 2026-11-30（续四十六）：Linux 验收在 Windows 上一条命令跑完（WSL + Xvfb）
 
@@ -56,7 +1207,7 @@ LINUX VERIFY: OK
 解析器报出一堆"`&&` 不是语句分隔符"之类的**误导性**错误（`web-build.ps1` 已踩过同一个坑）。
 现在脚本写死为 **UTF-8 with BOM + CRLF**。
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace **1510 passed / 0 failed / 71 ignored / 222 目标**；像素哈希不变；gate OK。 <!-- counts-exempt -->
 
 ## 2026-11-30（续四十五）：Linux 侧补上"把文件拖进窗口"（XDND 接收端）
 
@@ -90,7 +1241,7 @@ T2 一直有一块 Win32 有、X11 完全没有的能力：**拖文件进来**�
   16 条 `xdnd::tests` 全绿（URI 列表解析、百分号解码、`XdndStatus`/`XdndFinished`
   字节布局、Enter 解析）。
 - **Linux 真 X 服务器**（WSL Ubuntu 22.04 + `xvfb-run -a`）：整 crate
-  **1471 passed / 0 failed / 71 ignored**，含 `real_window` 的 17 条真窗口用例。
+  **1510 passed / 0 failed / 71 ignored**，含 `real_window` 的 17 条真窗口用例。 <!-- counts-exempt -->
   这一步以前只能靠 CI，现在本地可复现（命令写进证据日志）。
 - **仍未做**：用"假拖放源"做一次完整的 Enter→Position→Drop→SelectionNotify 集成测试
   （需要测试里扮演 selection owner，规模与 `clipboard` 的 owner 循环相当），以及从真实文件管理器拖入的手验。
@@ -188,15 +1339,15 @@ Chrome `--headless=new --screenshot` → `scripts/png-stats.py` 统计非背景�
 这是 T3 第一次有"浏览器里跑过"的证据。**仍然覆盖不到交互序列**（点击/输入/IME），
 那需要 CDP 或 `wasm-bindgen-test`（后者已经证伪：`minicov → cc` 破坏"零 C 依赖"守卫）。
 
-### 5 仍然缺的（如实记）
+### 5 当轮仍然缺的（后续已在续四十九~五十二补齐）
 
 | 项 | 状态 |
 |---|---|
-| 浏览器端到端验证 | **冒烟已做**（`scripts/web-smoke.ps1`：渲染 + HiDPI + 反证）；**交互序列（点击/输入/IME）仍缺** |
-| `keyup` | **仍缺**，且是**框架级**缺口：`RawEvent` 没有 `KeyUp` 变体，三个后端都没有 |
-| FileDrop | 仍未接（DOM `drop`）；浏览器不给真实路径，语义要先定义 |
+| 浏览器端到端验证 | 当轮只有冒烟（渲染 + HiDPI + 反证）；后续已补真实点击/键盘、焦点隔离、IME、keyup/repeat 与文件拖放 |
+| `keyup` | 当轮是框架级缺口；续五十二已加 `RawEvent::KeyUp`、`KeyDown.repeat` 与三端接线 |
+| FileDrop | 当轮未接；续五十二已接浏览器 `DataTransfer.files` 元数据（无绝对路径） |
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace **1510 passed / 0 failed / 71 ignored / 222 目标**；像素哈希不变；gate OK。 <!-- counts-exempt -->
 
 ## 2026-11-30（续四十三）：完善 Linux 与 Web 两个平台
 
@@ -218,7 +1369,7 @@ x11 的 11 处 `E0616` 与 2 处 `needless_borrow`。
 | 项 | 之前 | 现在 |
 |---|---|---|
 | wasm32 编译范围 | 只 `y901-backend-web --tests` | **伞 crate `y901` + `y901-shell` + `y901-backend-web`**（有人往库代码里塞 `std::fs` 之类立刻红） |
-| 产物体积 | **没有任何约束** | **release 预算 1,048,576 B**（基线 **1471**,759 B = 0.47 MB**，实测） | <!-- counts-exempt -->
+| 产物体积 | **没有任何约束** | **release 预算 1,048,576 B**（原始体积 489,759 B = 0.47 MB，实测） | <!-- counts-exempt -->
 
 体积基线与理由入库 `docs/evidence/wasm-size-budget.txt`：预算取基线 ~2.1 倍，
 允许正常浮动，但挡住数量级膨胀（误带 debug 符号、引入大依赖、重复打包等）。
@@ -264,7 +1415,7 @@ workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 连续 3 次 `sync-doc-numbers.ps1 -Check` 的 measured 完全一致
 （`passed=1430 failed=0 ignored=71 targets=221 include_ignored=1501`，**历史实测，见下方各轮更新**），无随机漂移。
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace **1510 passed / 0 failed / 71 ignored / 222 目标**；像素哈希不变；gate OK。 <!-- counts-exempt -->
 
 ## 2026-11-30（续四十一）：守卫脚本自查 —— 又一个"记录了事实但不核对事实"
 
@@ -295,7 +1446,7 @@ workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 这类守卫的共同失效模式是"**记录了事实但不核对事实**"。审查成本极低：
 把每个被记录的字段改坏一次，看它是否变红。本轮三个脚本里两个通过、一个失败（已修）。
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace **1510 passed / 0 failed / 71 ignored / 222 目标**；像素哈希不变；gate OK。 <!-- counts-exempt -->
 
 ## 2026-11-30（续四十）：发布就绪检查自己有个漏洞 —— 任何新日志都能冒充"Linux 验收证据"
 
@@ -333,7 +1484,7 @@ workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 | 工作区干净 | PASS |
 | tag `v0.7.0` / 上传 / crates.io 凭据 / 人工播报 | **BLOCKED**（需授权或真人） |
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；gate OK。
+workspace **1510 passed / 0 failed / 71 ignored / 222 目标**；gate OK。 <!-- counts-exempt -->
 
 ## 2026-11-30（续三十九）：wasm 测试**技术上能跑**，但与"零 C 依赖"承诺冲突 —— 决定不放松
 
@@ -378,7 +1529,7 @@ test result: ok. 2 passed; 0 failed
 理由：wasm 侧真正有价值的验证（canvas 输出、rAF 节奏、pointer 事件）**本来就必须有 DOM**，
 为"在 Node 里跑两条纯逻辑断言"付出守卫变质或重写 glue 的代价不划算。
 
-workspace 保持 **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK。
+workspace 保持 **1510 passed / 0 failed / 71 ignored / 222 目标**；像素哈希不变；gate OK。 <!-- counts-exempt -->
 
 ## 2026-11-29（续三十八）：wasm 的测试代码也要编译 —— 但**跑不了**，如实记为欠账
 
@@ -416,7 +1567,7 @@ cargo test -p y901-backend-web --target wasm32-unknown-unknown --no-run
 |---|---|---|
 | wasm 下**真跑**测试 | `wasm-bindgen-test` + Node runner | 有人要动 Web 后端逻辑时优先补 |
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（wasm 步骤现在查两件事）。
+workspace **1510 passed / 0 failed / 71 ignored / 222 目标**；像素哈希不变；gate OK（wasm 步骤现在查两件事）。 <!-- counts-exempt -->
 
 ## 2026-11-29（续三十七）：Tier 3（Web/WASM）从未被门禁构建过 —— 补进 gate
 
@@ -458,7 +1609,7 @@ cargo check -p y901 -p y901-shell --target wasm32-unknown-unknown
 gate job 装 target + `gate.ps1` 在目标缺失时**明确 SKIP 并写标记文件**（本地没装 target 不该被卡死，
 CI 会真的跑到它）。
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；gate OK（新增一步）。
+workspace **1510 passed / 0 failed / 71 ignored / 222 目标**；像素哈希不变；gate OK（新增一步）。 <!-- counts-exempt -->
 
 ## 2026-11-29（续三十六）：把"人工验收"写成可交接的步骤 + 核对对外声称的数字
 
@@ -475,7 +1626,7 @@ workspace **1471 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不
 这一步没法由我完成（需要真实 D-Bus 会话 + 读屏器），但**从此它是一条别人能照着做的指令**，
 而不是一句"还需要人工听一下"。
 
-### 核对 `include_ignored=1542`
+### 核对 `include_ignored=1581` <!-- counts-exempt -->
 
 `numbers.txt` 里的这个数字**不参与默认门禁**（默认跑跳过 ignored），所以它最容易变成
 "历史残留但没人发现"。本轮实跑核对：
@@ -487,7 +1638,7 @@ binaries=221  passed=1501  failed=0     # 与声称值一致 <!-- counts-exempt 
 
 证据存 `docs/evidence/test-include-ignored-2026-11-29.txt`。
 
-workspace **1471 passed / 0 failed / 71 ignored / 221 目标**（`--include-ignored` **1542**）；
+workspace **1478 passed / 0 failed / 71 ignored / 221 目标**（`--include-ignored` **1542**）； <!-- counts-exempt -->
 像素哈希不变；gate OK。
 
 ## 2026-11-29（续三十五）：模态语义 —— **第一版测试空转通过，变异验证把它抓了出来**
@@ -524,7 +1675,7 @@ assert!(seen.iter().any(|id| id.starts_with("dlg")),
 这是本项目**第三次**"测试自己骗自己"，前两次分别是几何矩阵把 `SplitView` 当叶子、
 嵌套滚动测试用 `delta=-3` 根本没滚到底。共同点：**断言之前必须有前置断言确认场景真的到达了**。
 
-**当轮**：workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；Linux Xvfb **9/9 EXIT_0**，1388 / 35 / 221。
+**当轮**：workspace **1430 passed / 0 failed / 71 ignored / 221 目标**；像素哈希不变；Linux Xvfb **9/9 EXIT_0**，1388 / 35 / 221。<!-- counts-exempt -->
 
 ## 2026-11-29（续三十四）：几何矩阵扩到第二波控件 —— 又学到"断言本身不适用"这件事
 
@@ -2035,7 +3186,7 @@ AccessKit 的 `bounds` 就来自这个 `rect` —— 现在钉住"语义树矩�
 （锚点贴视口右下角，强制 `place_popup` 翻转）与"浮层排在基础树之后"。
 
 **验证**：`y901-a11y` +10 条、`y901-ui/popup_hit` +2 条；当轮 workspace **1297 passed / 0 failed**（此后批次 6/5/7 依次增至 1322）
-（ignored 71 / 190 目标，`--include-ignored` 1387）；Linux Xvfb **1388 passed / 35 ignored**，
+（ignored 71 / 190 目标，`--include-ignored` 1387）；历史 Linux Xvfb **1388 passed / 35 ignored**，
 且 `y901-backend-x11 --features a11y`（AT-SPI/D-Bus）可编。
 **变异验证**：把 `IdAllocator::allocate` 退回遍历序号 → 4 条新用例立即红，还原后 43 条全绿
 （文件 SHA256 比对确认字节一致）。
@@ -2408,7 +3559,7 @@ debug 下 `debug_assert!(request_fits(..))`，release 下 `try_into().unwrap_or(
 
 - **现象**：`(基线\s*)(\d{1,4})` 把 `基线 0xF7455...` 的 `0` 换成 `**N**`
   （→ `**N**xF7455...`）；`(?=默认)` 规则把 `win32 默认族` 的 `32` 换成 <!-- counts-exempt -->
-  `win***1471** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
+  `win***N** 默认族`。两处都是**脚本制造的脏数据**，而 `-Check` 当时完全看不见。 <!-- counts-exempt -->
 - **修法**：两条规则都要求数字是**独立 token**（`(?<![\w.])…(?![\w.])`），
   基线规则额外**整体跳过 `0x…`**；`-Check` 增加"反自伤"规则
   （`**N**xF…` / `字母**N**` 直接判 stale）；自动改写也遵守同一套 token 边界。

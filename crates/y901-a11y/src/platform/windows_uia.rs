@@ -112,7 +112,7 @@ impl WindowsUia {
         // `update_if_active` 要求 factory 返回一个**新的** update（FnOnce 只能消费一次），
         // 所以这里克隆一份：TreeUpdate 是纯数据，克隆成本远低于重建整棵树。
         let cloned = update.clone();
-        let _had_client = self.adapter.update_if_active(move || cloned).is_some();
+        let events = self.adapter.update_if_active(move || cloned);
         // **无条件把最新树存进 slot**（`move`，不额外克隆）。
         //
         // 为什么不能"只在没有客户端时才存"：`request_initial_tree` 会**取走** slot 里的树，
@@ -121,6 +121,15 @@ impl WindowsUia {
         // "读屏器说这个窗口是空的"。存一份最新树同时解决了"空闲后才启动读屏器"和这个问题。
         if let Ok(mut slot) = self.tree_slot.lock() {
             *slot = Some(update);
+        }
+        // **必须提升更新事件**：`update_if_active` 返回的 `QueuedEvents` 不是可丢弃的
+        // 副产品。它是焦点、属性、结构变化通知；不调用 `raise()` 时 UIA 客户端
+        // 收不到变化，实测在第一次 Invoke/Toggle 后就退回系统原生树（只剩标题栏）。
+        //
+        // 这里已经释放了 tree_slot 锁：`raise()` 可能同步触发 `WM_GETOBJECT`，
+        // 窗口过程会再次读取该槽位，持锁调用会死锁。
+        if let Some(events) = events {
+            events.raise();
         }
     }
 

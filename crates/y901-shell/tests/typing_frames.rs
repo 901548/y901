@@ -178,6 +178,7 @@ fn demo_page_keystroke_never_dirties_whole_window() {
         window.push(RawEvent::KeyDown {
             key: Key::Char(ch),
             mods: Modifiers::default(),
+            repeat: false,
         });
         window.push(RawEvent::Char { c: ch });
         run_frames(&mut window, &mut tree, &mut host, 1);
@@ -210,6 +211,7 @@ fn demo_page_typing_stays_partial_over_many_frames() {
         window.push(RawEvent::KeyDown {
             key: Key::Char(ch),
             mods: Modifiers::default(),
+            repeat: false,
         });
         window.push(RawEvent::Char { c: ch });
         run_frames(&mut window, &mut tree, &mut host, 1);
@@ -244,6 +246,7 @@ fn focus_frame_may_be_wide_but_keystrokes_are_local() {
         window.push(RawEvent::KeyDown {
             key: Key::Char(ch),
             mods: Modifiers::default(),
+            repeat: false,
         });
         window.push(RawEvent::Char { c: ch });
         run_frames(&mut window, &mut tree, &mut host, 1);

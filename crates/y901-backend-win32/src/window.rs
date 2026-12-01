@@ -89,10 +89,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
     IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MSG, PM_REMOVE, QS_ALLINPUT, SW_SHOW, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT,
     WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -293,18 +293,10 @@ fn vk_to_key(vk: u32) -> Key {
         0x23 => Key::End,
         0x21 => Key::PageUp,
         0x22 => Key::PageDown,
-        // **小键盘（NumPad）**：0x60..=0x69 = Num0..Num9，对应字符 '0'..'9'。
-        // 之前这些键全部落到 `Key::Unknown`，小键盘数字根本输不进输入框。
-        0x60..=0x69 => char::from_u32(0x30 + (vk - 0x60))
-            .map(Key::Char)
-            .unwrap_or(Key::Unknown),
-        // 0x6A..=0x6F = * + , - . / 。
-        0x6A => Key::Char('*'),
-        0x6B => Key::Char('+'),
-        0x6C => Key::Char(','),
-        0x6D => Key::Char('-'),
-        0x6E => Key::Char('.'),
-        0x6F => Key::Char('/'),
+        // **小键盘（NumPad）只产出一个字符**：字符统一由紧随的 `WM_CHAR` 投递。
+        // 若这里也映射成 `Key::Char`，TextInput 会先插一次 KeyDown 字符、
+        // 再由 WM_CHAR 插一次（0x60..=0x6F 全段，含运算符）。
+        0x60..=0x6F => Key::Unknown,
         0x70..=0x87 => Key::Function((vk - 0x70 + 1) as u8),
         // SAFETY：同上（`GetKeyState` 无指针参数）；这里额外用它判断 CapsLock 是否开启，
         // 只有在 GUI 线程才有意义。违反后果：大写锁定判断恒错 —— 字母大小写翻转。
@@ -438,6 +430,8 @@ pub fn handle_wm_msg(
             Some(RawEvent::KeyDown {
                 key: vk_to_key(wparam as u32),
                 mods,
+                // WM_KEYDOWN 的 lParam bit 30 = 之前已经按下（长按重复）。
+                repeat: ((lparam as u64) & (1 << 30)) != 0,
             })
         }
         // Alt+键：系统键单独成事件，避免与普通按键混淆
@@ -445,9 +439,23 @@ pub fn handle_wm_msg(
             key: vk_to_key_for_system(wparam as u32),
             mods,
         }),
+        WM_KEYUP => Some(RawEvent::KeyUp {
+            key: vk_to_key(wparam as u32),
+            mods,
+        }),
+        WM_SYSKEYUP => Some(RawEvent::KeyUp {
+            key: vk_to_key_for_system(wparam as u32),
+            mods,
+        }),
 
         WM_CHAR => {
             let c = char::from_u32(wparam as u32)?;
+            // Ctrl+A/C/V/Z 等会伴随 WM_CHAR(0x01..=0x1A)。它们是控制字符，
+            // 不能沿 ASCII 文本通路插入正文；KeyDown 已把快捷键交给组件。
+            if c.is_control() {
+                filter.on_char(c);
+                return None;
+            }
             filter.on_char(c).map(|c| RawEvent::Char { c })
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => Some(RawEvent::MouseDown {
@@ -712,6 +720,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     hwnd,
                     RawEvent::FileDrop {
                         paths,
+                        files: Vec::new(),
                         x: pt.x as f32,
                         y: pt.y as f32,
                     },
@@ -721,7 +730,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR => {
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR => {
             // 临时诊断：确认 wndproc 到底收到了什么键。
             // borderless fullscreen 没有标题栏与关闭按钮，必须给用户一条出路。
             // 只在全屏下生效：普通窗口的 Esc 仍作为普通按键上报（用户可能用它取消输入）。
@@ -2511,8 +2520,9 @@ impl y901_runtime::window::WindowBackend for Window {
 impl Window {
     /// 推无障碍树 + 回派读屏器动作。
     ///
-    /// 动作回派只处理 `Click`：用**本帧的** [`y901_a11y::NodeIdMap`] 把 AccessKit
-    /// 的 `NodeId` 反查成 Y901 节点 id，再投一条 `Action{name:"click"}`。
+    /// 动作回派用**本帧的** [`y901_a11y::NodeIdMap`] 把 AccessKit 的 `NodeId`
+    /// 反查成 Y901 节点 id；焦点动作走 `UiTree::set_focus`，其余动作交给
+    /// [`y901_a11y::route_action`] 转换成控件动作。
     ///
     /// 为什么必须用映射表而不是"前序遍历序号"：`NodeId` 现在是 Y901 节点 id 的
     /// **稳定哈希**（跨帧不变），而序号会随"删掉一行"整体前移 —— 读屏器的动作是
@@ -2540,32 +2550,40 @@ impl Window {
         // 用**最近一次推送**的映射才是"用户看到的那棵树"。
         self.a11y_node_ids = node_ids;
         while let Some(req) = bridge.poll_action() {
-            if !matches!(req.action, y901_a11y::accesskit::Action::Click) {
-                continue;
-            }
-            match self.a11y_node_ids.y901_of(req.target_node) {
-                Some(id) => {
-                    let id = id.to_string();
-                    tree.dispatch_to(
-                        &id,
-                        &y901_ui::UiEvent::Action {
-                            name: "click".to_string(),
-                            args: y901_ui::json::Json::obj(),
-                        },
+            let Some(id) = self
+                .a11y_node_ids
+                .y901_of(req.target_node)
+                .map(|id| id.to_string())
+            else {
+                // 节点已不在树里：**丢弃并按进程只告警一次**。
+                // 静默丢弃会让人以为"读屏器不工作"；每次都打会刷屏。
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "[y901] 无障碍动作指向已不存在的节点（AccessKit id {:?}），已丢弃",
+                        req.target_node
                     );
                 }
-                None => {
-                    // 节点已不在树里：**丢弃并按进程只告警一次**。
-                    // 静默丢弃会让人以为"读屏器不工作"；每次都打会刷屏。
-                    static WARNED: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        eprintln!(
-                            "[y901] 无障碍动作指向已不存在的节点（AccessKit id {:?}），已丢弃",
-                            req.target_node
-                        );
+                continue;
+            };
+            match y901_a11y::route_action(req.action, req.data.as_ref()) {
+                Some(y901_a11y::A11yDispatch::Focus) => {
+                    if let Some(target) = tree.a11y_focus_target(&id) {
+                        tree.set_focus(Some(target));
                     }
                 }
+                Some(y901_a11y::A11yDispatch::Blur) => {
+                    if let Some(target) = tree.a11y_focus_target(&id) {
+                        if tree.focus() == Some(target.as_str()) {
+                            tree.set_focus(None);
+                        }
+                    }
+                }
+                Some(y901_a11y::A11yDispatch::Event(event)) => {
+                    tree.dispatch_to(&id, &event);
+                }
+                None => {}
             }
         }
     }

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
-use y901_ui::{Color, Modifiers, MouseButton, Pos, Size, UiEvent, UiTree};
+use y901_ui::{Color, EventResult, Modifiers, MouseButton, Pos, Size, UiEvent, UiTree};
 use y901_widgets::tabs::Tabs;
 
 const W: u32 = 240;
@@ -84,6 +84,50 @@ fn arrow_keys_cycle_selection_when_focused() {
     assert_eq!(handle.get(), 0, "左键应后退一页");
     tree.dispatch(&key(y901_ui::Key::Left));
     assert_eq!(handle.get(), 2, "索引 0 再左移应回绕到最后一页");
+}
+
+#[test]
+fn home_and_end_jump_to_the_first_and_last_tab() {
+    let (tabs, handle, _calls) = build();
+    let mut tree = UiTree::new(Box::new(tabs));
+    let soft = soft();
+    tree.layout(Size::new(W as f32, H as f32), &soft);
+
+    // 先点一下标签栏拿到焦点。
+    tree.dispatch(&UiEvent::MouseDown {
+        pos: Pos::new(10.0, 16.0),
+        button: MouseButton::Left,
+    });
+    tree.dispatch(&key(y901_ui::Key::End));
+    assert_eq!(handle.get(), 2, "End 应跳到最后一个标签");
+    tree.dispatch(&key(y901_ui::Key::Home));
+    assert_eq!(handle.get(), 0, "Home 应回到第一个标签");
+}
+
+#[test]
+fn keyboard_selection_change_marks_the_tree_for_redraw() {
+    let (tabs, handle, _calls) = build();
+    let mut tree = UiTree::new(Box::new(tabs));
+    let mut soft = soft();
+    tree.layout(Size::new(W as f32, H as f32), &soft);
+
+    // 先渲染一帧并清空初始脏区，再把焦点交给标签栏。
+    tree.render(&mut soft);
+    tree.dispatch(&UiEvent::MouseDown {
+        pos: Pos::new(10.0, 16.0),
+        button: MouseButton::Left,
+    });
+    tree.render(&mut soft);
+    assert!(tree.dirty().is_empty(), "前置：焦点帧的脏区应已消费");
+
+    let result = tree.dispatch(&key(y901_ui::Key::Right));
+    assert_eq!(handle.get(), 1, "右键应前进一页");
+    assert_eq!(
+        result,
+        EventResult::Redraw,
+        "只有选区变化标脏，Web 后端才会推新帧并发布 ARIA 镜像"
+    );
+    assert!(!tree.dirty().is_empty(), "方向键切换后应产生可重绘的脏区");
 }
 
 #[test]

@@ -11,7 +11,9 @@ use web_time::Instant;
 use crate::event::{EventPhase, PointerCapture};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Pos, Rect, Size};
-use crate::widget::{EventCtx, RenderCtx, Role, Semantics, TextMetrics, Widget};
+use crate::widget::{
+    ActionSpec, EventCtx, InputKind, RenderCtx, Role, Semantics, TextMetrics, Widget,
+};
 
 /// 对外暴露的节点快照。RPC 的 `get_tree` 直接序列化它。
 #[derive(Clone, Debug)]
@@ -842,6 +844,18 @@ impl UiTree {
             ),
             None,
         );
+        // **浮层打开后把焦点交给它内部第一个可聚焦控件**。
+        //
+        // 否则键盘用户打开菜单/下拉框后，焦点仍停在下层触发控件：
+        // `UiTree` 的键盘路由只认焦点节点，浮层里的 ↑↓/Enter 永远收不到。
+        // Tooltip 等没有可聚焦内容的浮层不受影响（列表为空时保持原焦点）。
+        let focus_target = self
+            .popups
+            .last()
+            .and_then(|popup| Self::popup_focus_ids(popup).into_iter().next());
+        if let Some(id) = focus_target {
+            let _ = self.set_focus(Some(id));
+        }
         true
     }
 
@@ -913,15 +927,24 @@ impl UiTree {
 
     /// 关闭浮层后把焦点还给弹出前的控件（已不存在则不动）。
     fn restore_focus(&mut self, prev: Option<String>) {
-        let Some(id) = prev else {
-            return;
-        };
-        if self.focus.as_deref() == Some(id.as_str()) {
-            return;
+        if let Some(id) = prev {
+            if self.focus.as_deref() == Some(id.as_str()) {
+                return;
+            }
+            // 目标可能仍在普通树里，也可能属于另一个尚未关闭的浮层。
+            if self.find_path(&id).is_some() || self.popup_index_of(&id).is_some() {
+                self.set_focus(Some(id));
+                return;
+            }
         }
-        // 目标还在树里且仍可聚焦才恢复
-        if self.find_path(&id).is_some() {
-            self.set_focus(Some(id));
+
+        // 没有可恢复目标时，别把焦点永久留在已经卸载的浮层节点上。
+        // ContextMenu 是典型路径：打开前没有框架焦点，关闭后 `prev_focus` 为 None，
+        // 旧实现直接返回，`tree.focus()` 会一直报一个已经不存在的菜单 id。
+        if let Some(current) = self.focus.clone() {
+            if self.find_path(&current).is_none() && self.popup_index_of(&current).is_none() {
+                let _ = self.set_focus(None);
+            }
         }
     }
 
@@ -1112,6 +1135,7 @@ impl UiTree {
             return true;
         }
 
+        let previous = self.focus.clone();
         self.in_focus_change = true;
         let mut allowed = true;
 
@@ -1132,6 +1156,17 @@ impl UiTree {
 
         self.focus = id;
         self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
+        // 焦点变化会改变旧节点的 `State::Focused` 外观与新节点的外观/光标；
+        // 两者都必须进入脏区。只把 `Redraw` 返回给上层是不够的：像 Tab 遍历
+        // 这样的框架内焦点移动不会再命中某个控件，也就没有别的标脏来源；
+        // Web 端还会因为整帧 `Skipped` 而连 ARIA 镜像都不发布。
+        if let Some(old) = previous.as_deref() {
+            self.invalidate(old);
+        }
+        let current = self.focus.clone();
+        if let Some(new) = current.as_deref() {
+            self.invalidate(new);
+        }
         true
     }
 
@@ -2640,7 +2675,11 @@ impl UiTree {
                     self.close_all_popups();
                     return EventResult::Handled;
                 }
-                UiEvent::Key { .. } | UiEvent::Text(_) | UiEvent::Compose(_) => {
+                UiEvent::Key { .. }
+                | UiEvent::KeyRepeat { .. }
+                | UiEvent::KeyUp { .. }
+                | UiEvent::Text(_)
+                | UiEvent::Compose(_) => {
                     let in_popup = self
                         .focus
                         .as_deref()
@@ -2684,18 +2723,18 @@ impl UiTree {
                             Some(p) => p.widget.event(&mut ctx, event),
                             None => EventResult::Ignored,
                         };
-                        let merged = ctx.finish(result);
-                        self.pending.append(&mut ctx.commands);
+                        // 必须走统一的 `finish_dispatch`：浮层控件的
+                        // `request_close_popup` / `request_focus` / 命令都不能在这里被丢掉。
+                        let merged = self.finish_dispatch(ctx, result);
                         // 浯层内容自己"关闭"了（`is_open() == false`）就跟着撞掉：
                         // 这是通用机制——Menu 处理"点外部"时会自己 close，
                         // 浯层层不需要认识 Menu，只需要看 `is_open`。
-                        if !self
+                        let should_close = self
                             .popups
                             .iter()
                             .find(|p| p.id == id)
-                            .map(|p| p.widget.is_open())
-                            .unwrap_or(false)
-                        {
+                            .is_some_and(|p| !p.widget.is_open());
+                        if should_close {
                             self.close_popup(&id);
                         }
 
@@ -2843,7 +2882,12 @@ impl UiTree {
             }
         } else if matches!(
             event,
-            UiEvent::Key { .. } | UiEvent::Text(_) | UiEvent::Compose(_) | UiEvent::Action { .. }
+            UiEvent::Key { .. }
+                | UiEvent::KeyRepeat { .. }
+                | UiEvent::KeyUp { .. }
+                | UiEvent::Text(_)
+                | UiEvent::Compose(_)
+                | UiEvent::Action { .. }
         ) {
             if let Some(fp) = self.focus_path.clone() {
                 path.extend_from_slice(&fp);
@@ -2855,7 +2899,43 @@ impl UiTree {
             target_id = self.node_at_ref(&path).map(|n| n.id().to_string());
         }
 
-        let result = if has_target {
+        // **浮层里的焦点不在主树路径上**（`focus_path` 为 `None`）。
+        // 键盘/文本/动作事件必须直接路由到浮层内持有焦点的控件，否则
+        // 菜单与下拉列表打开后完全收不到键盘。位置事件已在上面单独处理。
+        let popup_focus = if !has_target
+            && matches!(
+                event,
+                UiEvent::Key { .. }
+                    | UiEvent::KeyRepeat { .. }
+                    | UiEvent::KeyUp { .. }
+                    | UiEvent::Text(_)
+                    | UiEvent::Compose(_)
+                    | UiEvent::Action { .. }
+            ) {
+            self.focus
+                .as_deref()
+                .and_then(|id| self.popup_index_of(id).map(|index| (index, id.to_string())))
+        } else {
+            None
+        };
+        if let Some((_, id)) = popup_focus.as_ref() {
+            target_id = Some(id.clone());
+        }
+
+        let result = if let Some((index, id)) = popup_focus {
+            let viewport = self.viewport;
+            let mut ctx = EventCtx::new(self.focus.clone(), viewport);
+            ctx.scale = self.scale;
+            ctx.phase = EventPhase::Target;
+            ctx.target = id.clone();
+            let result = self
+                .popups
+                .get_mut(index)
+                .and_then(|popup| find_in_mut(popup.widget.as_mut(), &id))
+                .map(|node| node.event(&mut ctx, event))
+                .unwrap_or(EventResult::Ignored);
+            self.finish_dispatch(ctx, result)
+        } else if has_target {
             if positional {
                 self.dispatch_path(&path, event)
             } else {
@@ -2952,10 +3032,79 @@ impl UiTree {
     ///
     /// RPC、命令路由、测试都走这里。
     pub fn dispatch_to(&mut self, id: &str, event: &UiEvent) -> EventResult {
-        match self.find_path(id) {
-            Some(path) => self.dispatch_target_only(&path, event),
-            None => EventResult::Ignored,
+        if let Some(path) = self.find_path(id) {
+            return self.dispatch_target_only(&path, event);
         }
+        // 浮层里的真实控件不在根树路径里，但仍是可收事件的控件。
+        if let Some(index) = self.popup_index_of(id) {
+            return self.dispatch_popup_target(index, id, event);
+        }
+        // 合成节点（表格行、列表项、菜单项…）没有真实 widget；让合成它的
+        // 容器把动作翻译成自己的 Action，再投给真实父控件。
+        if let Some((parent, translated)) = self.a11y_virtual_route(id, event) {
+            if parent != id
+                && (self.find_path(&parent).is_some() || self.popup_index_of(&parent).is_some())
+            {
+                return self.dispatch_to(&parent, &translated);
+            }
+        }
+        EventResult::Ignored
+    }
+
+    /// 把无障碍虚拟节点解析成真正可聚焦的控件 id。
+    ///
+    /// 真实节点与浮层节点原样返回；合成节点返回其父容器。平台后端收到
+    /// AccessKit 的 Focus/Blur 时必须先经过这里，否则 `set_focus` 会因
+    /// `find_path` 找不到虚拟 id 而直接拒绝。
+    pub fn a11y_focus_target(&self, id: &str) -> Option<String> {
+        if self.find_path(id).is_some() || self.popup_index_of(id).is_some() {
+            return Some(id.to_string());
+        }
+        find_virtual_parent(self.root.as_ref(), id).or_else(|| {
+            self.popups
+                .iter()
+                .rev()
+                .find_map(|p| find_virtual_parent(p.widget.as_ref(), id))
+        })
+    }
+
+    /// 一次性解析虚拟节点的父控件与翻译后的事件。
+    fn a11y_virtual_route(&self, id: &str, event: &UiEvent) -> Option<(String, UiEvent)> {
+        translate_virtual(self.root.as_ref(), id, event).or_else(|| {
+            self.popups
+                .iter()
+                .rev()
+                .find_map(|p| translate_virtual(p.widget.as_ref(), id, event))
+        })
+    }
+
+    /// 把事件投给浮层内部的真实控件（只走 Target 阶段，与 `dispatch_to` 同语义）。
+    fn dispatch_popup_target(&mut self, index: usize, id: &str, event: &UiEvent) -> EventResult {
+        let Some(popup_id) = self.popups.get(index).map(|p| p.id().to_string()) else {
+            return EventResult::Ignored;
+        };
+        let viewport = self.viewport;
+        let mut ctx = EventCtx::new(self.focus.clone(), viewport);
+        ctx.scale = self.scale;
+        ctx.phase = EventPhase::Target;
+        ctx.target = id.to_string();
+        let result = self
+            .popups
+            .get_mut(index)
+            .and_then(|popup| find_in_mut(popup.widget.as_mut(), id))
+            .map(|node| node.event(&mut ctx, event))
+            .unwrap_or(EventResult::Ignored);
+        let merged = self.finish_dispatch(ctx, result);
+        // 与 `dispatch` 的浮层分支一致：控件自己关闭后，浮层要跟着摘掉。
+        let should_close = self
+            .popups
+            .iter()
+            .find(|p| p.id() == popup_id)
+            .is_some_and(|p| !p.widget.is_open());
+        if should_close {
+            self.close_popup(&popup_id);
+        }
+        merged
     }
 
     /// 统一收尾：合并标志、搬运命令、落实焦点与指针捕获。
@@ -3174,29 +3323,68 @@ impl UiTree {
     }
     /// 导出语义树快照。
     pub fn snapshot(&self) -> NodeInfo {
-        fn walk(node: &dyn Widget, focus: Option<&str>) -> NodeInfo {
-            NodeInfo {
+        fn walk(node: &dyn Widget, focus: Option<&str>, is_root: bool) -> NodeInfo {
+            let mut semantics = node.semantics();
+            // AccessKit 的 `is_focusable` 以 `Action::Focus` 为准；仅设置
+            // `focused` 不会让 UIA 把控件标记为可聚焦。框架的 Tab 顺序已经
+            // 用 `Widget::focusable()`，这里把同一个事实补进无障碍动作，
+            // 否则讲述人/NVDA 看到的按钮、复选框、滑杆、树容器全是
+            // `IsKeyboardFocusable=False`，无法用 UIA 的 SetFocus 进入。
+            if node.focusable()
+                && !semantics.disabled
+                && !semantics.actions.iter().any(|a| a.name == "focus")
+            {
+                semantics
+                    .actions
+                    .push(ActionSpec::new("focus", InputKind::None));
+            }
+            let active_descendant = semantics.active_descendant.clone();
+            let mut role = node.role();
+            // 树的根就是当前窗口/应用表面。`Flex`/`Stack` 这类容器默认报
+            // `panel`，映射到 AccessKit 是 `GenericContainer`；UIA 把它当根时
+            // 初始查询能工作，但焦点移到后代后根容器的子节点会整片丢失。
+            // 根节点显式报 `window`，与平台对根 provider 的期望一致。
+            if is_root && role == Role::PANEL {
+                role = Role::WINDOW;
+            }
+            let mut info = NodeInfo {
                 id: node.id().to_string(),
-                role: node.role(),
+                role,
                 rect: node.rect(),
                 focused: focus == Some(node.id()),
-                semantics: node.semantics(),
-                active_descendant: node.semantics().active_descendant,
+                semantics,
+                active_descendant,
                 children: node
                     .children()
                     .iter()
-                    .map(|c| walk(c.as_ref(), focus))
+                    .map(|c| walk(c.as_ref(), focus, false))
                     // **虚拟化行/项**（表格行、树项…）不是真实 widget，但必须进无障碍树：
                     // 否则读屏器进表格念不到任何单元格。它们只在这里出现，不进 `snapshot_json`。
                     .chain(node.a11y_virtual_children())
                     .collect(),
+            };
+            // **快照层兜底**：`active_descendant` 只能指向本次快照里真实存在、
+            // 且会暴露给无障碍树的节点。控件可能因为虚拟化、滚动或数据刷新
+            // 暂时没有目标节点；这类引用必须在进入平台层前清掉，否则 AccessKit
+            // 会丢弃属性并打印悬空警告，ARIA 侧也会反复尝试解析一个不存在的 id。
+            if let Some(target) = info.active_descendant.clone() {
+                let exists = info.children.iter().any(|child| {
+                    child
+                        .find(&target)
+                        .is_some_and(|n| n.semantics.exposed_to_ai)
+                });
+                if !exists {
+                    info.active_descendant = None;
+                    info.semantics.active_descendant = None;
+                }
             }
+            info
         }
-        let mut root = walk(self.root.as_ref(), self.focus.as_deref());
+        let mut root = walk(self.root.as_ref(), self.focus.as_deref(), true);
         // 浮层也要进语义树：否则外部工具/无障碍看不见菜单里的项。
         // 挂在根节点的 `children` 末尾（与绘制顺序一致：浮层最后画）。
         for popup in &self.popups {
-            let mut info = walk(popup.widget.as_ref(), self.focus.as_deref());
+            let mut info = walk(popup.widget.as_ref(), self.focus.as_deref(), false);
             // 浮层的布局矩形由 `place_popup` 决定，与 `node.rect()` 可能不一致：
             // 语义树里必须报**真正绘制/命中**的矩形，否则外部工具点不中。
             info.rect = popup.rect;
@@ -3204,6 +3392,32 @@ impl UiTree {
         }
         root
     }
+}
+
+/// 在真实控件树里找出某个虚拟无障碍节点的父控件 id。
+fn find_virtual_parent(node: &dyn Widget, target: &str) -> Option<String> {
+    if let Some(parent) = node.a11y_virtual_parent(target) {
+        return Some(parent);
+    }
+    node.children()
+        .iter()
+        .find_map(|c| find_virtual_parent(c.as_ref(), target))
+}
+
+/// 找出合成 `target` 的容器，并把它的事件翻译成父控件可处理的形式。
+fn translate_virtual(
+    node: &dyn Widget,
+    target: &str,
+    event: &UiEvent,
+) -> Option<(String, UiEvent)> {
+    if let Some(parent) = node.a11y_virtual_parent(target) {
+        return node
+            .a11y_virtual_event(target, event)
+            .map(|translated| (parent, translated));
+    }
+    node.children()
+        .iter()
+        .find_map(|c| translate_virtual(c.as_ref(), target, event))
 }
 
 fn find_in<'a>(node: &'a dyn Widget, id: &str) -> Option<&'a dyn Widget> {

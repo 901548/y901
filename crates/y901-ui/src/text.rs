@@ -17,7 +17,7 @@
 use crate::color::TextStyle;
 use crate::widget::TextMetrics;
 use std::collections::VecDeque;
-use std::time::Instant;
+use web_time::Instant;
 
 /// 撤销历史里最多保留多少步。
 ///

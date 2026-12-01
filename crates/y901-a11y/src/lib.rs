@@ -44,10 +44,59 @@ pub use accesskit;
 
 use std::collections::HashMap;
 
-use accesskit::{Action, Node, NodeId, Role, Toggled, TreeInfo, TreeUpdate};
+use accesskit::{Action, ActionData, Node, NodeId, Role, Toggled, TreeInfo, TreeUpdate};
+use aria::SENSITIVE_VALUE_PLACEHOLDER;
 pub use aria::{aria_role, to_aria_tree, AriaNode};
 pub use platform::{NodeIdMap, PlatformBridge};
-use y901_ui::{LiveRegion, NodeInfo, Semantics};
+use y901_ui::{LiveRegion, NodeInfo, Semantics, UiEvent};
+
+/// AccessKit 动作回派给 Y901 后的处理方式。
+///
+/// `Focus` / `Blur` 必须由 `UiTree::set_focus` 处理，才能完整走焦点守卫；
+/// 其余动作转换成普通的 [`UiEvent::Action`]。
+#[derive(Clone, Debug, PartialEq)]
+pub enum A11yDispatch {
+    /// 把框架焦点移动到目标节点。
+    Focus,
+    /// 清除目标节点持有的框架焦点。
+    Blur,
+    /// 作为普通控件动作投递给目标节点。
+    Event(UiEvent),
+}
+
+/// 把 AccessKit 动作转换成 Y901 可执行的焦点变更或控件动作。
+///
+/// `SetValue` 必须同时看 [`ActionData`]：文本控件收到 `Value`，数值控件
+/// 收到 `NumericValue`。没有数据或数据类型不匹配时返回 `None`，不猜测值。
+pub fn route_action(action: Action, data: Option<&ActionData>) -> Option<A11yDispatch> {
+    fn action_event(name: &str, args: y901_ui::json::Json) -> Option<A11yDispatch> {
+        Some(A11yDispatch::Event(UiEvent::Action {
+            name: name.to_string(),
+            args,
+        }))
+    }
+
+    match action {
+        Action::Click => action_event("click", y901_ui::json::Json::obj()),
+        Action::Focus => Some(A11yDispatch::Focus),
+        Action::Blur => Some(A11yDispatch::Blur),
+        Action::Collapse => action_event("collapse", y901_ui::json::Json::obj()),
+        Action::Expand => action_event("expand", y901_ui::json::Json::obj()),
+        Action::ScrollUp => action_event("scroll_up", y901_ui::json::Json::obj()),
+        Action::ScrollDown => action_event("scroll_down", y901_ui::json::Json::obj()),
+        Action::SetValue => match data {
+            Some(ActionData::Value(value)) => action_event(
+                "set_text",
+                y901_ui::json::Json::obj().set("text", value.to_string()),
+            ),
+            Some(ActionData::NumericValue(value)) if value.is_finite() => {
+                action_event("set_value", y901_ui::json::Json::obj().set("value", *value))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 /// 把 Y901 的角色名翻译成 AccessKit 的角色。
 ///
@@ -68,6 +117,8 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "text_input" => Role::TextInput,
         "list" => Role::List,
         "list_item" => Role::ListItem,
+        "listbox" => Role::ListBox,
+        "option" => Role::ListBoxOption,
         "scrollbar" => Role::ScrollBar,
         "menu" => Role::Menu,
         "menu_bar" => Role::MenuBar,
@@ -110,7 +161,9 @@ fn map_actions(sem: &Semantics, node: &mut Node) {
             "focus" => Some(Action::Focus),
             "dismiss" | "close" => Some(Action::Click),
             "set_text" | "set_value" | "set" => Some(Action::SetValue),
-            "select" | "select_row" | "select_item" => Some(Action::Click),
+            "select" | "select_row" | "select_item" | "select_cell" | "sort_column" | "open" => {
+                Some(Action::Click)
+            }
             "scroll_up" | "scroll_up_by_page" => Some(Action::ScrollUp),
             "scroll_down" | "scroll_down_by_page" => Some(Action::ScrollDown),
             "expand" => Some(Action::Expand),
@@ -144,12 +197,24 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     if let Some(step) = sem.value_step {
         node.set_numeric_value_step(step);
     }
+    if sem.modal == Some(true) {
+        node.set_modal();
+    }
     // 值：有 value 才设，避免把空串当成"值就是空"（读屏器会念"空"）。
+    //
+    // `sensitive` 是**所有无障碍出口共用的最后一道脱敏**：控件自己可能已经
+    // 打码，但自定义控件未必。AccessKit 是 Windows/Linux 的默认通道，若这里
+    // 直接写原文，UIA / AT-SPI 仍会把密码/令牌读出去。范围值只保留 min/max/step
+    // （结构与可操作性需要），当前值一律不给数字，改给固定占位文本。
     if !sem.value.is_empty() {
-        if let Ok(numeric) = sem.value.trim().parse::<f64>() {
-            node.set_numeric_value(numeric);
+        if sem.sensitive {
+            node.set_value(SENSITIVE_VALUE_PLACEHOLDER.to_string());
+        } else {
+            if let Ok(numeric) = sem.value.trim().parse::<f64>() {
+                node.set_numeric_value(numeric);
+            }
+            node.set_value(sem.value.clone());
         }
-        node.set_value(sem.value.clone());
     }
     match sem.live {
         LiveRegion::Off => {}
@@ -408,6 +473,8 @@ mod tests {
         assert_eq!(map_role(UiRole("list")), Role::List);
         assert_eq!(map_role(UiRole("dialog")), Role::Dialog);
         assert_eq!(map_role(UiRole("alert")), Role::Alert);
+        assert_eq!(map_role(UiRole("listbox")), Role::ListBox);
+        assert_eq!(map_role(UiRole("option")), Role::ListBoxOption);
     }
 
     #[test]
@@ -557,6 +624,68 @@ mod tests {
         assert!(
             !n.supports_action(Action::Focus) && !n.supports_action(Action::Expand),
             "未映射的业务动作不应凭空变成 Focus/Expand"
+        );
+    }
+
+    #[test]
+    fn accesskit_actions_route_to_focus_and_ui_events() {
+        assert_eq!(route_action(Action::Focus, None), Some(A11yDispatch::Focus));
+        assert_eq!(route_action(Action::Blur, None), Some(A11yDispatch::Blur));
+        assert_eq!(
+            route_action(Action::Click, None),
+            Some(A11yDispatch::Event(UiEvent::Action {
+                name: "click".to_string(),
+                args: y901_ui::json::Json::obj(),
+            }))
+        );
+        assert_eq!(
+            route_action(Action::Expand, None),
+            Some(A11yDispatch::Event(UiEvent::Action {
+                name: "expand".to_string(),
+                args: y901_ui::json::Json::obj(),
+            }))
+        );
+        assert_eq!(
+            route_action(Action::ScrollDown, None),
+            Some(A11yDispatch::Event(UiEvent::Action {
+                name: "scroll_down".to_string(),
+                args: y901_ui::json::Json::obj(),
+            }))
+        );
+    }
+
+    #[test]
+    fn set_value_routes_text_and_numeric_data_separately() {
+        let text = ActionData::Value("hello".into());
+        assert_eq!(
+            route_action(Action::SetValue, Some(&text)),
+            Some(A11yDispatch::Event(UiEvent::Action {
+                name: "set_text".to_string(),
+                args: y901_ui::json::Json::obj().set("text", "hello"),
+            }))
+        );
+
+        let number = ActionData::NumericValue(0.25);
+        assert_eq!(
+            route_action(Action::SetValue, Some(&number)),
+            Some(A11yDispatch::Event(UiEvent::Action {
+                name: "set_value".to_string(),
+                args: y901_ui::json::Json::obj().set("value", 0.25),
+            }))
+        );
+    }
+
+    #[test]
+    fn set_value_without_matching_data_is_ignored() {
+        assert_eq!(route_action(Action::SetValue, None), None);
+        assert_eq!(
+            route_action(Action::SetValue, Some(&ActionData::NumericValue(f64::NAN))),
+            None
+        );
+        assert_eq!(
+            route_action(Action::HideTooltip, None),
+            None,
+            "未支持的动作应显式丢弃"
         );
     }
 
@@ -794,5 +923,71 @@ mod tests {
         assert_eq!(fnv1a64(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64("a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn sensitive_values_are_masked_in_accesskit() {
+        // AccessKit 是 Windows(Linux) 的默认无障碍出口：`sensitive` 节点
+        // 不能把明文或原数值交给 UIA / AT-SPI，否则控件层打码形同虚设。
+        let mut root = node("root", "window");
+        let mut password = node("pw", "text_input");
+        password.semantics = password.semantics.value("hunter2").sensitive(true);
+        let mut token_slider = node("token-slider", "slider");
+        token_slider.semantics = token_slider
+            .semantics
+            .value("0.75")
+            .value_range(0.0, 1.0)
+            .value_step(0.05)
+            .sensitive(true);
+        root.children.push(password);
+        root.children.push(token_slider);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let password = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("pw"))
+            .map(|(_, n)| n)
+            .expect("密码节点");
+        assert_eq!(password.value(), Some(SENSITIVE_VALUE_PLACEHOLDER));
+        assert_eq!(password.numeric_value(), None);
+
+        let slider = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("token-slider"))
+            .map(|(_, n)| n)
+            .expect("敏感滑杆");
+        assert_eq!(slider.value(), Some(SENSITIVE_VALUE_PLACEHOLDER));
+        assert_eq!(
+            slider.numeric_value(),
+            None,
+            "原始数值绝不能经 numeric_value 泄漏"
+        );
+        assert_eq!(slider.min_numeric_value(), Some(0.0));
+        assert_eq!(slider.max_numeric_value(), Some(1.0));
+        assert_eq!(slider.numeric_value_step(), Some(0.05));
+
+        let dump = format!("{update:?}");
+        assert!(!dump.contains("hunter2"), "明文进了 AccessKit：{dump}");
+        assert!(!dump.contains("0.75"), "敏感数值进了 AccessKit：{dump}");
+    }
+
+    #[test]
+    fn non_sensitive_values_keep_numeric_and_text_forms() {
+        let mut root = node("root", "window");
+        let mut slider = node("volume", "slider");
+        slider.semantics = slider.semantics.value("0.5").value_range(0.0, 1.0);
+        root.children.push(slider);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let slider = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("volume"))
+            .map(|(_, n)| n)
+            .expect("滑杆");
+        assert_eq!(slider.value(), Some("0.5"));
+        assert_eq!(slider.numeric_value(), Some(0.5));
     }
 }

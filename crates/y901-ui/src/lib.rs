@@ -58,7 +58,9 @@ pub mod wrap;
 pub use cluster::{cluster_boundaries, is_combining_mark, next_boundary, prev_boundary, snap};
 pub use color::{Color, TextStyle};
 pub use command::Command;
-pub use event::{EventPhase, EventResult, Key, Modifiers, MouseButton, PointerCapture, UiEvent};
+pub use event::{
+    DroppedFile, EventPhase, EventResult, Key, Modifiers, MouseButton, PointerCapture, UiEvent,
+};
 pub use geometry::{place_popup, Edges, Pos, Rect, Size};
 pub use invalidate::{InvalidationHandle, PendingInvalidation};
 pub use json::Json;

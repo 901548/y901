@@ -1,0 +1,16 @@
+# Windows UIA 动作验收（target/uia-action-smoke.ps1）
+# 工具：PowerShell UIAutomationClient（Invoke / Toggle / RangeValue / SetFocus）
+# 目标：cargo build -p y901-shell --features a11y --example a11y_demo
+# 时间：
+2026-12-01 13:21:01
+
+initial-descendants=39
+after-button-focus-descendants=39
+after-invoke-poll=0 descendants=39
+after-invoke-descendants=39
+after-invoke-status=ControlType.Button:保存（Ctrl+S） | ControlType.Text:已保存 1 次
+after-toggle-poll=0 descendants=39 check=On
+after-toggle-descendants=39 check=On
+after-slider-descendants=39 value=0.75
+final-descendants=39 focus-check=OK
+UIA_ACTION_SMOKE_OK

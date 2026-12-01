@@ -1,0 +1,10 @@
+[x11] FocusIn/FocusOut → IME 焦点状态切换通过（未泄漏 RawEvent）
+[x11] 自动重复标记通过：首次 false，后续 true
+[x11] TARGETS 属性类型通过：ATOM / format=32 / 4 项
+test clipboard_targets_property_uses_atom_type ... ok
+[x11] 滚轮/侧键映射通过：仅 Wheel ±120 + 左右键事件
+[x11] XDND 四步链路通过：URI → FileDrop → XdndFinished
+test xdnd_four_step_chain_yields_file_drop ... ok
+[x11] XdndLeave/未知 ClientMessage 忽略，WM_DELETE_WINDOW 仍有效
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+test result: ok. 23 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.82s

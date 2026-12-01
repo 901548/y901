@@ -44,6 +44,30 @@ pub enum Key {
     Unknown,
 }
 
+impl Key {
+    /// 按住不放时是否应连续生效。
+    ///
+    /// 只有"导航 / 增量编辑"键允许重复：方向键、翻页、Home/End、退格与删除。
+    /// 字符输入由独立的 [`UiEvent::Text`] 驱动；Enter、Tab、Escape、功能键
+    /// 都是一次性动作，组件的重复事件处理必须显式忽略，否则长按会重复提交
+    /// 命令或反复开关浮层。
+    pub const fn is_repeatable(self) -> bool {
+        matches!(
+            self,
+            Key::Backspace
+                | Key::Delete
+                | Key::Up
+                | Key::Down
+                | Key::Left
+                | Key::Right
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// 修饰键状态。用结构体而不是位标志：组件读 `mods.ctrl` 比读掩码直观。
 pub struct Modifiers {
@@ -66,6 +90,21 @@ pub enum MouseButton {
     Middle,
 }
 
+/// 浏览器文件拖放能提供的文件元数据。
+///
+/// 桌面后端能给出真实绝对路径，浏览器出于安全模型**只给 `File` 元数据**，
+/// 不给路径。因此 [`UiEvent::FileDrop`] 同时携带 `paths` 与 `files`：
+/// 桌面通常填 `paths`，浏览器填 `files`，消费方按自己关心的字段读取。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedFile {
+    /// 文件名（不含目录）。
+    pub name: String,
+    /// 字节数。
+    pub size: u64,
+    /// MIME 类型；浏览器可能给空串（未知类型）。
+    pub mime: String,
+}
+
 /// 框架事件。
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
@@ -81,15 +120,35 @@ pub enum UiEvent {
         /// 当时的修饰键。
         modifiers: Modifiers,
     },
+    /// 按键长按产生的自动重复。
+    ///
+    /// 与第一次 [`UiEvent::Key`] 分开，让组件能区分“按一下”和“按住不放”。
+    /// 文本输入仍只消费 `Text`，不会因为重复事件重复插入字符。
+    KeyRepeat {
+        /// 自动重复的键值。
+        key: Key,
+        /// 当时的修饰键。
+        modifiers: Modifiers,
+    },
+    /// 按键释放。
+    KeyUp {
+        /// 松开的键值。
+        key: Key,
+        /// 松开时的修饰键。
+        modifiers: Modifiers,
+    },
     /// 文本输入（IME 提交、粘贴、RPC 注入都走这里）。
     Text(String),
-    /// OS 级文件拖放（从资源管理器拖进来）。
+    /// 文件拖放（桌面从资源管理器拖入，浏览器从系统拖入）。
     ///
-    /// `paths` 是绝对路径；`pos` 是松手时的客户区坐标（用于命中目标控件）。
-    /// 框架只负责路由，不解释路径含义。
+    /// 桌面通常填 `paths`；浏览器只填 `files`，因为浏览器安全模型不提供绝对路径。
+    /// `pos` 是松手时的客户区坐标（用于命中目标控件）。框架只负责路由，
+    /// 不解释路径或文件内容。
     FileDrop {
-        /// 拖入的文件绝对路径；框架只路由，不解释内容。
+        /// 桌面平台能提供的绝对路径；浏览器为空。
         paths: Vec<std::path::PathBuf>,
+        /// 浏览器平台能提供的文件元数据；桌面可为空。
+        files: Vec<DroppedFile>,
         /// 松手位置（客户区坐标），用于命中目标控件。
         pos: Pos,
     },

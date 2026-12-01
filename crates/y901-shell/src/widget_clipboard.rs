@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::clipboard::{system_clipboard, Clipboard};
 
 /// 系统剪贴板 → `TextInput` 剪贴板 的适配器。
+#[derive(Clone)]
 pub struct WidgetClipboard {
     /// 底层系统剪贴板（可在多个输入框之间共享）
     inner: Arc<dyn Clipboard>,

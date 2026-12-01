@@ -63,6 +63,8 @@ pub struct Tabs {
     flex: FlexItem,
     /// 内容区高度；`None` = 使用最小高度 `BAR_H + 1.0`。
     content_height: Option<f32>,
+    /// 标签栏可访问名称；空字符串表示不设名字。
+    label: String,
 }
 
 impl Tabs {
@@ -87,6 +89,7 @@ impl Tabs {
             focused: false,
             flex: FlexItem::default(),
             content_height: None,
+            label: String::new(),
         }
     }
 
@@ -219,6 +222,14 @@ impl Tabs {
         self.content_height = Some(height);
         self
     }
+
+    /// 设置标签栏的可访问名称（例如“工作区视图”）。
+    ///
+    /// 默认仍为空，避免旧调用方把某个页签标题误当成整个标签栏的名字。
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
 }
 
 impl Widget for Tabs {
@@ -285,7 +296,7 @@ impl Widget for Tabs {
                 for i in 0..self.items.len() {
                     if self.tab_rect(i, ctx.scale()).contains(*pos) {
                         return if self.select(i) {
-                            EventResult::Handled
+                            EventResult::Redraw
                         } else {
                             EventResult::Ignored
                         };
@@ -297,7 +308,7 @@ impl Widget for Tabs {
                 self.focused = *focused;
                 EventResult::Redraw
             }
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 // 不靠 `self.focused` 判断：树只会把 Key 发给**焦点节点**，
                 // 而 `request_focus` 是在事件里发生的，本控件的 `focused` 字段
                 // 要等广播的 `Focus(true)` 才会更新 —— 两者时机不同。
@@ -310,7 +321,7 @@ impl Widget for Tabs {
                         let next = (self.selected.get() + self.items.len().max(1) - 1)
                             % self.items.len().max(1);
                         if self.select(next) {
-                            EventResult::Handled
+                            EventResult::Redraw
                         } else {
                             EventResult::Ignored
                         }
@@ -318,7 +329,21 @@ impl Widget for Tabs {
                     Key::Right => {
                         let next = (self.selected.get() + 1) % self.items.len().max(1);
                         if self.select(next) {
-                            EventResult::Handled
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        }
+                    }
+                    Key::Home => {
+                        if self.select(0) {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        }
+                    }
+                    Key::End => {
+                        if self.select(self.items.len().saturating_sub(1)) {
+                            EventResult::Redraw
                         } else {
                             EventResult::Ignored
                         }
@@ -331,6 +356,17 @@ impl Widget for Tabs {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
+                }
+            }
+            UiEvent::Action { name, args } if name == "select" => {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.items.len() {
+                    return EventResult::Ignored;
+                }
+                if self.select(index as usize) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
                 }
             }
             _ => EventResult::Ignored,
@@ -412,13 +448,13 @@ impl Widget for Tabs {
             // **名字不再借用第一个标签的标题**：旧实现把 `items[selected]` 当容器名，
             // 于是读屏器把"标签栏"念成某一个标签的名字（如"一"），
             // 用户听到的是一个标签而不是一组标签。
-            .label(String::new())
+            .label(self.label.clone())
             .value(self.selected().to_string())
             .action("select")
             .prop("count", self.items.len().to_string())
-            .prop("selected", self.selected.get().to_string())
+            .prop("selected", self.selected().to_string())
             // 活动后代 = 当前选中的标签（键盘移动时读屏器跟着念）
-            .active_descendant(format!("{}#tab{}", self.id, self.selected.get()))
+            .active_descendant(format!("{}#tab{}", self.id, self.selected()))
     }
 
     /// 每个标签导出成一个 `tab` 节点（读屏器要能逐个数出来、并知道哪个选中）。
@@ -443,9 +479,36 @@ impl Widget for Tabs {
                         .exposed(true)
                         .label(self.items[i].clone())
                         .selected(sel)
+                        .action("select")
                         .prop("index", i.to_string()),
                 }
             })
             .collect()
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_tab(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_tab(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Tabs {
+    /// 解析合成标签 id（`<id>#tab<index>`）。
+    fn virtual_tab(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#tab")?
+            .parse()
+            .ok()
     }
 }

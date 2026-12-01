@@ -134,9 +134,12 @@ fn dispatch_allocs_per_event() {
         "[dispatch] 100 节点树，键盘事件：每帧 {:.2} 次分配（{N} 次共 {total} 次）",
         total as f64 / N as f64
     );
+    // 键盘 dispatch 已优化到接近零分配：不能再用 `total > 0` 证明计数器接通
+    // （0 是期望值，不是故障）。改为钉住"每事件少于 4 次"的量级上限；
+    // 计数器本身由同文件的 hover 两个用例覆盖。
     assert!(
-        total > 0,
-        "dispatch 至少应有若干次分配，否则说明计数器没接上"
+        total < N * 4,
+        "键盘 dispatch 分配次数应保持低水位，实测 {total} 次 / {N} 事件"
     );
 }
 

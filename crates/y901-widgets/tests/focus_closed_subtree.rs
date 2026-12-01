@@ -79,22 +79,26 @@ fn open_dialog_children_are_focusable() {
 
     assert_eq!(
         tree.focus_order_len(),
-        2,
-        "打开 Dialog 后焦点被限制在 Modal 子树内（两个 TextInput）"
+        3,
+        "打开 Dialog 后焦点被限制在 Modal 子树内（Dialog 自己 + 两个 TextInput）"
     );
     let mut cycle = focus_cycle(&mut tree);
     cycle.sort();
     assert_eq!(
         cycle,
-        vec!["i1".to_string(), "i2".to_string()],
-        "Tab 应只在对话框内的两个输入框之间循环"
+        vec!["dlg".to_string(), "i1".to_string(), "i2".to_string()],
+        "Tab 应只在对话框自身与两个输入框之间循环"
     );
 }
 
 #[test]
 fn open_close_dialog_updates_focus_order() {
     let mut tree = tree_with_dialog(true);
-    assert_eq!(tree.focus_order_len(), 2, "打开时两个输入框可聚焦");
+    assert_eq!(
+        tree.focus_order_len(),
+        3,
+        "打开时 Dialog 自身与两个输入框可聚焦"
+    );
 
     // 关闭对话框（走真实路径：Action{"close"} 返回 Relayout）
     let r = tree.dispatch_to(

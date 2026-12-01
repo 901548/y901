@@ -3,6 +3,9 @@
 //! 都设计成**全屏宿主**：应用把它们放进 `Stack`（所有子节点同尺寸），
 //! 于是它们的 rect 就是整个视口 —— 这样"点外部关闭/吞掉"才有几何依据。
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use y901_ui::{
     Command, Constraints, Edges, EventCtx, EventResult, FlexItem, Json, Pos, Rect, RenderCtx, Role,
     Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
@@ -112,6 +115,8 @@ pub struct Menu {
     item: FlexItem,
     /// 选中回调（与 `action` 并存：前者给应用层，后者给构造者）。
     on_select: Option<SelectCallback>,
+    /// 打开态共享单元：宿主（如 MenuBar）据此在浮层关闭后清理视觉状态。
+    open_state: Option<Rc<Cell<bool>>>,
 }
 
 impl Menu {
@@ -142,7 +147,14 @@ impl Menu {
             cached_scale: 1.0,
             item: FlexItem::default(),
             on_select: None,
+            open_state: None,
         }
+    }
+
+    /// 观察打开/关闭状态。`open()` / `close()` / 析构都会同步这个单元。
+    pub fn watch_open(mut self, state: Rc<Cell<bool>>) -> Self {
+        self.open_state = Some(state);
+        self
     }
 
     /// 设置菜单项（顺序即显示顺序）。
@@ -208,6 +220,9 @@ impl Menu {
     pub fn open(&mut self) {
         self.open = true;
         self.highlighted = 0;
+        if let Some(state) = self.open_state.as_ref() {
+            state.set(true);
+        }
     }
 
     /// 当前高亮的项下标（键盘 Up/Down 或悬停会改它）。
@@ -224,6 +239,9 @@ impl Menu {
     pub fn close(&mut self) {
         self.open = false;
         self.hover = None;
+        if let Some(state) = self.open_state.as_ref() {
+            state.set(false);
+        }
     }
 
     /// 菜单是否已打开（关闭时不绘制、不命中、不进索引）。
@@ -270,6 +288,10 @@ impl Widget for Menu {
 
     fn is_open(&self) -> bool {
         self.open
+    }
+
+    fn focusable(&self) -> bool {
+        true
     }
 
     fn flex(&self) -> FlexItem {
@@ -357,36 +379,39 @@ impl Widget for Menu {
             UiEvent::Key {
                 key: y901_ui::Key::Escape,
                 ..
+            }
+            | UiEvent::KeyRepeat {
+                key: y901_ui::Key::Escape,
+                ..
             } => {
+                ctx.request_close_popup(self.id.clone());
                 self.close();
                 EventResult::Relayout
             }
-            UiEvent::Key { key, .. } if !self.items.is_empty() => match key {
-                y901_ui::Key::Down => {
-                    self.highlighted = (self.highlighted + 1) % self.items.len();
-                    EventResult::Redraw
+            UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } if !self.items.is_empty() => {
+                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                match key {
+                    y901_ui::Key::Down => {
+                        self.highlighted = (self.highlighted + 1) % self.items.len();
+                        EventResult::Redraw
+                    }
+                    y901_ui::Key::Up => {
+                        self.highlighted =
+                            (self.highlighted + self.items.len() - 1) % self.items.len();
+                        EventResult::Redraw
+                    }
+                    y901_ui::Key::Enter => {
+                        // 长按回车不能重复提交菜单命令。
+                        if repeat {
+                            return EventResult::Handled;
+                        }
+                        let i = self.highlighted.min(self.items.len() - 1);
+                        self.commit_selection(ctx, i);
+                        EventResult::Relayout
+                    }
+                    _ => EventResult::Ignored,
                 }
-                y901_ui::Key::Up => {
-                    self.highlighted = (self.highlighted + self.items.len() - 1) % self.items.len();
-                    EventResult::Redraw
-                }
-                y901_ui::Key::Enter => {
-                    let i = self.highlighted.min(self.items.len() - 1);
-                    ctx.emit_app(
-                        self.action.clone(),
-                        Json::obj()
-                            .set("index", i as u32)
-                            .set("label", self.items[i].clone()),
-                    );
-                    self.close();
-                    EventResult::Relayout
-                }
-                y901_ui::Key::Escape => {
-                    self.close();
-                    EventResult::Relayout
-                }
-                _ => EventResult::Ignored,
-            },
+            }
             _ => EventResult::Ignored,
         }
     }
@@ -414,12 +439,74 @@ impl Widget for Menu {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             .label(self.a11y_label.clone())
             .action_spec("select", y901_ui::InputKind::Number)
             .state("open", self.open)
-            .state("items", self.items.len() as u32)
+            .state("items", self.items.len() as u32);
+        if !self.items.is_empty() {
+            sem = sem.active_descendant(format!("{}#item{}", self.id, self.highlighted));
+        }
+        sem
+    }
+
+    fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        (0..self.items.len())
+            .map(|i| {
+                let mut sem = y901_ui::Semantics::default()
+                    .exposed(true)
+                    .label(self.items[i].clone())
+                    .action("select")
+                    .prop("index", i.to_string());
+                if i == self.highlighted {
+                    sem = sem.state("highlighted", true);
+                }
+                y901_ui::NodeInfo {
+                    id: format!("{}#item{i}", self.id),
+                    role: y901_ui::Role::MENU_ITEM,
+                    rect: self.item_rect(i, self.cached_scale),
+                    focused: false,
+                    semantics: sem,
+                    active_descendant: None,
+                    children: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_item(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_item(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Menu {
+    fn drop(&mut self) {
+        if let Some(state) = self.open_state.as_ref() {
+            state.set(false);
+        }
+    }
+}
+
+impl Menu {
+    /// 解析合成菜单项 id（`<id>#item<index>`）。
+    fn virtual_item(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#item")?
+            .parse()
+            .ok()
     }
 }
 
@@ -433,6 +520,12 @@ pub struct Dialog {
     open: bool,
     /// 底部按钮条：(文案, 动作名)。
     buttons: Vec<(String, String)>,
+    /// 当前由键盘选中的按钮；`None` = 没有按钮。
+    ///
+    /// Dialog 自身是可聚焦的复合控件：焦点停在 Dialog 上时，方向键移动这个
+    /// 下标、Enter/Space 激活。按钮的虚拟无障碍子节点由 `active_button` 通过
+    /// `aria-activedescendant` 报出。
+    active_button: Option<usize>,
     /// arrange 时算出的按钮矩形，与 buttons 一一对应。
     button_rects: Vec<Rect>,
     item: FlexItem,
@@ -461,6 +554,7 @@ impl Dialog {
             panel: Rect::ZERO,
             open: false,
             buttons: Vec::new(),
+            active_button: None,
             button_rects: Vec::new(),
             item: FlexItem::default(),
             panel_size: Size::new(420.0, 220.0),
@@ -484,6 +578,7 @@ impl Dialog {
     /// 自动把焦点移到第一个可聚焦子节点）。
     pub fn open(&mut self) {
         self.open = true;
+        self.reset_active_button();
     }
 
     /// 运行时修改标题。
@@ -504,6 +599,43 @@ impl Dialog {
     pub fn set_buttons(&mut self, buttons: Vec<(String, String)>) {
         self.buttons = buttons;
         self.button_rects.clear();
+        self.reset_active_button();
+    }
+
+    /// 当前键盘选中的按钮下标（诊断/测试用）。
+    pub fn active_button(&self) -> Option<usize> {
+        self.active_button
+    }
+
+    /// 按钮为空时清空选中项；否则选中最后一项（常见的默认/主操作）。
+    fn reset_active_button(&mut self) {
+        self.active_button = self.buttons.len().checked_sub(1);
+    }
+
+    fn move_active_button(&mut self, delta: i32) -> bool {
+        let len = self.buttons.len();
+        if len == 0 {
+            return false;
+        }
+        let current = self.active_button.unwrap_or(len - 1) as i32;
+        let next = (current + delta).rem_euclid(len as i32) as usize;
+        if self.active_button == Some(next) {
+            return false;
+        }
+        self.active_button = Some(next);
+        true
+    }
+
+    /// 激活按钮：发命令、请求关闭浮层、关闭自身。三条副作用在一个地方发生，
+    /// 避免鼠标与键盘路径再次分叉。
+    fn activate_button(&mut self, ctx: &mut EventCtx, index: usize) {
+        let Some((_, action)) = self.buttons.get(index) else {
+            return;
+        };
+        let action = action.clone();
+        ctx.emit_app(action, Json::obj());
+        ctx.request_close_popup(self.id.clone());
+        self.close();
     }
 
     /// 运行时清空全部子节点（并 `on_unmount` 它们）。
@@ -601,6 +733,9 @@ impl Dialog {
 
     /// 直接设置开启状态（不重置高亮）；用于由宿主控制弹层生命周期。
     pub fn set_open(&mut self, open: bool) {
+        if open && !self.open {
+            self.reset_active_button();
+        }
         self.open = open;
     }
 
@@ -615,6 +750,7 @@ impl Dialog {
             .into_iter()
             .map(|(label, action)| (label.into(), action.into()))
             .collect();
+        self.reset_active_button();
         self
     }
 
@@ -641,6 +777,12 @@ impl Widget for Dialog {
 
     fn role(&self) -> Role {
         Role("dialog")
+    }
+
+    /// Dialog 自己是焦点停靠点：只含文本/按钮的对话框也必须能进入键盘路径。
+    /// 焦点在 Dialog 上时用方向键选择按钮、Enter/Space 激活。
+    fn focusable(&self) -> bool {
+        self.open
     }
 
     /// 模态语义由 `is_modal` 表达（开着就阻塞底层）。
@@ -760,9 +902,19 @@ impl Widget for Dialog {
         match event {
             // 语义动作：外部工具直接关闭对话框
             UiEvent::Action { name, .. } if name == "close" => {
+                ctx.request_close_popup(self.id.clone());
                 self.close();
                 // is_open 变化必须触发重建：索引/脏区都基于"打开时"的快照，
                 // 只 Redraw 会让关闭的节点继续留在 paint_order 里。
+                EventResult::Relayout
+            }
+            // 语义动作：外部工具按索引激活按钮
+            UiEvent::Action { name, args } if name == "select" => {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.buttons.len() {
+                    return EventResult::Ignored;
+                }
+                self.activate_button(ctx, index as usize);
                 EventResult::Relayout
             }
             // 按钮命中优先于"吞掉外部点击"
@@ -771,14 +923,8 @@ impl Widget for Dialog {
                 if ctx.phase == y901_ui::EventPhase::Capture {
                     return EventResult::Ignored;
                 }
-                let hit = self
-                    .button_rects
-                    .iter()
-                    .position(|r| r.contains(*pos))
-                    .map(|i| (i, self.buttons[i].1.clone()));
-                if let Some((_, action)) = hit {
-                    ctx.emit_app(action, Json::obj());
-                    self.close();
+                if let Some(index) = self.button_rects.iter().position(|r| r.contains(*pos)) {
+                    self.activate_button(ctx, index);
                     return EventResult::Relayout;
                 }
                 // 面板内的点击放行给子节点；只吞面板外的
@@ -798,13 +944,39 @@ impl Widget for Dialog {
                 ctx.stop_propagation();
                 EventResult::Handled
             }
-            UiEvent::Key {
-                key: y901_ui::Key::Escape,
-                ..
-            } => {
-                self.close();
-                EventResult::Relayout
-            }
+            UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => match key {
+                y901_ui::Key::Escape => {
+                    ctx.request_close_popup(self.id.clone());
+                    self.close();
+                    EventResult::Relayout
+                }
+                y901_ui::Key::Left | y901_ui::Key::Up => {
+                    if self.move_active_button(-1) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
+                y901_ui::Key::Right | y901_ui::Key::Down => {
+                    if self.move_active_button(1) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
+                y901_ui::Key::Enter | y901_ui::Key::Char(' ') => {
+                    // 长按确认键不能反复激活按钮（会重复发命令）。
+                    if matches!(event, UiEvent::KeyRepeat { .. }) {
+                        return EventResult::Handled;
+                    }
+                    let Some(index) = self.active_button else {
+                        return EventResult::Ignored;
+                    };
+                    self.activate_button(ctx, index);
+                    EventResult::Relayout
+                }
+                _ => EventResult::Ignored,
+            },
             _ => EventResult::Ignored,
         }
     }
@@ -838,7 +1010,13 @@ impl Widget for Dialog {
             let Some(r) = self.button_rects.get(i) else {
                 break;
             };
-            let style = ctx.theme().style(Role::BUTTON, State::Normal);
+            let active = self.active_button == Some(i);
+            let state = if active {
+                State::Focused
+            } else {
+                State::Normal
+            };
+            let style = ctx.theme().style(Role::BUTTON, state);
             if let Some(button_style) = self.button_style {
                 if button_style.has_bg() {
                     button_style.paint_bg(ctx, *r);
@@ -848,6 +1026,9 @@ impl Widget for Dialog {
                 }
             } else {
                 ctx.fill_rect(*r, style.bg);
+            }
+            if active {
+                ctx.stroke_rect(*r, style.fg, 2.0);
             }
             let w = ctx.measure_text(label, &TextStyle::fg(style.fg)).w;
             ctx.draw_text(
@@ -859,11 +1040,71 @@ impl Widget for Dialog {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             .label(self.title.clone())
             .action("close")
             .state("open", self.open)
+            .modal(self.open)
+            .prop("buttons", self.buttons.len().to_string());
+        if let Some(index) = self.active_button {
+            sem = sem
+                .active_descendant(format!("{}#button{index}", self.id))
+                .action_spec("select", y901_ui::InputKind::Number);
+        }
+        sem
+    }
+
+    fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        self.buttons
+            .iter()
+            .enumerate()
+            .map(|(index, (label, action))| {
+                let mut sem = y901_ui::Semantics::default()
+                    .exposed(true)
+                    .label(label.clone())
+                    .action("select")
+                    .prop("action", action.clone());
+                if self.active_button == Some(index) {
+                    sem = sem.state("active", true);
+                }
+                y901_ui::NodeInfo {
+                    id: format!("{}#button{index}", self.id),
+                    role: y901_ui::Role::BUTTON,
+                    rect: self.button_rects.get(index).copied().unwrap_or(Rect::ZERO),
+                    focused: false,
+                    semantics: sem,
+                    active_descendant: None,
+                    children: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_button(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_button(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Dialog {
+    /// 解析合成按钮 id（`<id>#button<index>`）。
+    fn virtual_button(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#button")?
+            .parse()
+            .ok()
     }
 }
 

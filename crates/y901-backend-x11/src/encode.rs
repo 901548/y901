@@ -363,6 +363,30 @@ pub fn encode_get_input_focus() -> Vec<u8> {
     vec![opcode::GET_INPUT_FOCUS, 0, 1, 0]
 }
 
+/// 编码 `TranslateCoordinates`（opcode 40）。
+///
+/// 输入坐标是**源窗口**坐标系；应答里的 `dst_x/dst_y` 是同一个点相对
+/// **目标窗口**的坐标。XDND 的 `XdndPosition` 带根窗口坐标，而拖放源抓着
+/// 指针，目标窗口收不到 `MotionNotify`，所以只能靠这次协议往返求客户区落点。
+///
+/// 布局：`src_window` 4-7、`dst_window` 8-11、`src_x` 12-13、`src_y` 14-15。
+pub fn encode_translate_coordinates(
+    src_window: u32,
+    dst_window: u32,
+    src_x: i16,
+    src_y: i16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.push(opcode::TRANSLATE_COORDINATES);
+    out.push(0);
+    put_u16(&mut out, 4);
+    put_u32(&mut out, src_window);
+    put_u32(&mut out, dst_window);
+    put_u16(&mut out, src_x as u16);
+    put_u16(&mut out, src_y as u16);
+    out
+}
+
 /// 编码 `NoOperation`（opcode 127）。服务端什么也不做，也不回应。
 pub fn encode_no_operation() -> Vec<u8> {
     vec![opcode::NO_OPERATION, 0, 1, 0]

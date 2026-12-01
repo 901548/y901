@@ -494,7 +494,12 @@ impl TextInput {
         self.byte_at_x(local)
     }
 
-    fn handle_key(&mut self, key: Key, mods: Modifiers) -> EventResult {
+    fn handle_key(&mut self, key: Key, mods: Modifiers, repeat: bool) -> EventResult {
+        // 自动重复只驱动导航/删字。字符由 `Text` 事件插入；Enter/Tab/Escape/
+        // 剪贴板/撤销等一次性动作在长按时必须被吞掉，不能重复执行。
+        if repeat && !key.is_repeatable() {
+            return EventResult::Handled;
+        }
         // Ctrl 组合优先
         if mods.ctrl {
             match key {
@@ -816,11 +821,12 @@ impl Widget for TextInput {
                 EventResult::Redraw
             }
 
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if !self.focused {
                     return EventResult::Ignored;
                 }
-                self.handle_key(*key, *modifiers)
+                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                self.handle_key(*key, *modifiers, repeat)
             }
 
             // ---- IME 预编辑 ----

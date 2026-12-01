@@ -17,6 +17,9 @@
 //! Alt 助记键（`Alt+F`）需要后端把 `Alt` 组合键作为独立事件送来，当前
 //! `UiEvent::Key` 只带修饰键、不区分"被 Alt 吞掉的系统按键"，因此**明确不做**。
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use y901_ui::widget::FlexItem;
 use y901_ui::{
     Constraints, EventCtx, EventPhase, EventResult, Key, Pos, Rect, RenderCtx, Role, Semantics,
@@ -66,6 +69,8 @@ pub struct MenuBar {
     active: Option<usize>,
     /// 当前是否有本组菜单的浮层打开（用于绘制"按下"态；由 `Menu` 的关闭命令回写）。
     opened: Option<usize>,
+    /// `opened` 对应 `Menu` 的打开态共享单元；析构也会写成 `false`。
+    opened_state: Option<Rc<Cell<bool>>>,
     scale: f32,
 }
 
@@ -81,6 +86,7 @@ impl MenuBar {
             hovered: None,
             active: None,
             opened: None,
+            opened_state: None,
             scale: 1.0,
         }
     }
@@ -131,6 +137,7 @@ impl MenuBar {
         }
         self.opened = None;
         self.active = None;
+        self.opened_state = None;
         true
     }
 
@@ -183,22 +190,34 @@ impl MenuBar {
         let menu_id = format!("{}.menu{index}", self.id);
         let items = entry.items.clone();
         let action = entry.action.clone();
+        let title = entry.title.clone();
         let anchor = self.title_rects().get(index).copied().unwrap_or(self.rect);
+        let opened_state = Rc::new(Cell::new(true));
+        let watch = opened_state.clone();
         ctx.request_popup(
             Box::new(move || {
                 // 作为浮层内容时必须先 open()，否则 render/event 都以它为门直接忽略。
-                let mut menu = Menu::new(menu_id).items(items).action(action);
+                let mut menu = Menu::new(menu_id)
+                    .items(items)
+                    .action(action)
+                    .label(title)
+                    .watch_open(watch);
                 menu.open();
                 Box::new(menu)
             }),
             anchor,
         );
         self.opened = Some(index);
+        self.opened_state = Some(opened_state);
         self.active = Some(index);
     }
 }
 
 impl Widget for MenuBar {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     /// **键盘可达**：菜单栏在 `event` 里实现 ←/→/Enter 与 `Focus(true)` 初始化，
     /// 但 `set_focus` 只接受 `focusable` 节点 —— 不声明就整段逻辑不可达。
     fn focusable(&self) -> bool {
@@ -267,6 +286,21 @@ impl Widget for MenuBar {
                 EventResult::Ignored
             }
             UiEvent::Focus(true) => {
+                if self.opened.is_some() {
+                    let still_open = self
+                        .opened_state
+                        .as_ref()
+                        .map(|state| state.get())
+                        .unwrap_or(false);
+                    if !still_open {
+                        // 浮层已关闭，焦点被框架还给菜单栏：清"按下"态，
+                        // 但保留 active，让键盘用户继续从原标题左右移动。
+                        self.opened = None;
+                        self.opened_state = None;
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Ignored;
+                }
                 if self.active.is_none() {
                     self.active = Some(0);
                     return EventResult::Redraw;
@@ -274,11 +308,16 @@ impl Widget for MenuBar {
                 EventResult::Ignored
             }
             UiEvent::Focus(false) => {
-                self.active = None;
-                self.opened = None;
-                EventResult::Redraw
+                // 打开菜单时焦点会移入浮层。此时不能清 `active`/`opened`，
+                // 否则菜单栏的按下态与当前标题会立即丢失。
+                if self.opened.is_none() {
+                    self.active = None;
+                    return EventResult::Redraw;
+                }
+                EventResult::Ignored
             }
-            UiEvent::Key { key, .. } => {
+            UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => {
+                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
                 let n = self.entries.len();
                 if n == 0 {
                     return EventResult::Ignored;
@@ -294,6 +333,10 @@ impl Widget for MenuBar {
                         EventResult::Redraw
                     }
                     Key::Enter | Key::Down => {
+                        // 长按回车/下键不能反复打开菜单。
+                        if repeat {
+                            return EventResult::Handled;
+                        }
                         self.open_menu(ctx, cur);
                         EventResult::Redraw
                     }
@@ -304,6 +347,15 @@ impl Widget for MenuBar {
                     }
                     _ => EventResult::Ignored,
                 }
+            }
+            UiEvent::Action { name, args } if name == "open" => {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.entries.len() {
+                    return EventResult::Ignored;
+                }
+                ctx.request_focus(self.id.clone());
+                self.open_menu(ctx, index as usize);
+                EventResult::Redraw
             }
             _ => EventResult::Ignored,
         }
@@ -355,10 +407,69 @@ impl Widget for MenuBar {
             .label(self.label.clone())
             .prop("menus", self.entries.len().to_string())
             .state("active", self.active.map(|i| i as u32).unwrap_or(u32::MAX));
+        if let Some(i) = self.active_index() {
+            s = s.active_descendant(format!("{}#item{i}", self.id));
+        }
         for (i, e) in self.entries.iter().enumerate() {
             s = s.prop(format!("menu{i}"), &e.title);
         }
         s
+    }
+
+    fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        let active = self.active_index();
+        self.title_rects()
+            .into_iter()
+            .enumerate()
+            .map(|(i, rect)| {
+                let mut sem = y901_ui::Semantics::default()
+                    .exposed(true)
+                    .label(self.entries[i].title.clone())
+                    .action("open")
+                    .prop("index", i.to_string());
+                if active == Some(i) {
+                    sem = sem.state("active", true);
+                }
+                if self.opened == Some(i) {
+                    sem = sem.expanded(true);
+                }
+                y901_ui::NodeInfo {
+                    id: format!("{}#item{i}", self.id),
+                    role: y901_ui::Role::MENU_ITEM,
+                    rect,
+                    focused: false,
+                    semantics: sem,
+                    active_descendant: None,
+                    children: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_title(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_title(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "open".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl MenuBar {
+    /// 解析合成标题 id（`<id>#item<index>`）。
+    fn virtual_title(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#item")?
+            .parse()
+            .ok()
     }
 }
 
@@ -502,6 +613,70 @@ mod tests {
         assert_eq!(
             s.state.get("active").and_then(|v| v.as_f64()),
             Some(u32::MAX as f64)
+        );
+    }
+
+    #[test]
+    fn keyboard_opens_focuses_and_commits_a_menu_through_ui_tree() {
+        use y901_ui::{Command, Modifiers};
+
+        let mut tree = UiTree::new(Box::new(bar()));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert!(tree.set_focus(Some("bar".to_string())));
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: Key::Enter,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Redraw
+        );
+        assert!(tree.has_popup(), "Enter 应打开菜单浮层");
+        assert_eq!(tree.focus(), Some("bar.menu0"), "菜单打开后焦点应进入 Menu");
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: Key::Down,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            tree.popup_as_mut::<Menu>("bar.menu0")
+                .expect("菜单应存在")
+                .highlighted(),
+            1
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: Key::Enter,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Relayout
+        );
+        assert!(!tree.has_popup(), "选择菜单项后浮层应关闭");
+        assert_eq!(tree.focus(), Some("bar"), "关闭后焦点应还给菜单栏");
+
+        let commands = tree.drain_commands();
+        assert_eq!(commands.len(), 1, "应产生一条菜单命令");
+        match &commands[0] {
+            Command::App { name, args } => {
+                assert_eq!(name, "file");
+                assert_eq!(
+                    args.get("label").and_then(|v| v.as_str()),
+                    Some("Open"),
+                    "Enter 应提交当前高亮项"
+                );
+            }
+            other => panic!("菜单动作应是 App 命令，实际 {other:?}"),
+        }
+        assert_eq!(
+            tree.node_as_mut::<MenuBar>("bar")
+                .expect("菜单栏应仍在树里")
+                .active_index(),
+            Some(0),
+            "关闭后应保留 active，清掉 opened"
         );
     }
 }

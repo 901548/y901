@@ -1,0 +1,53 @@
+== Y901 Linux manual probe ==
+label=post-fix-2026-12-01
+out=/mnt/f/Y901/artifacts/linux/post-fix-2026-12-01-20261201-145346
+time=2026-12-01T14:53:46+08:00
+display=:99
+session=unknown
+desktop=unknown
+wm=unknown
+== xdpyinfo ==
+exit=0 -> xdpyinfo.txt
+== xrandr_verbose ==
+[missing] xrandr
+== xrandr_monitors ==
+[missing] xrandr
+== glxinfo ==
+[missing] glxinfo
+== vulkaninfo ==
+[missing] vulkaninfo
+== build demo ==
+   Compiling y901-shell v0.7.0 (/mnt/f/Y901/crates/y901-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.89s
+== launch demo ==
+[OK] 截图：/mnt/f/Y901/artifacts/linux/post-fix-2026-12-01-20261201-145346/screenshot.png（imagemagick-import）
+
+人工检查：
+[ ] 窗口能打开，标题/控件清晰，没有整块黑屏或花屏
+[ ] 拖拽窗口跨显示器，焦点/点击坐标不漂移
+[ ] HiDPI 2x 下文字不发虚，1px 分隔线不是 2px
+[ ] 从 Nautilus/Thunar 拖一个文件进窗口，状态行/列表出现该文件名
+[ ] Ctrl+C/V 与 xclip/终端双向互拷（含中文）
+[ ] 中文输入法（IBus/fcitx5）组字、候选窗位置、提交与 Backspace 正常
+[ ] 开 Orca 走 A11Y_ACCEPTANCE.md 的 Linux 手工清单
+
+失败项请把现象 + summary.log + 截图一起归档。
+
+=== demo-status.txt ===
+demo_pid=28550
+screenshot=imagemagick-import
+screenshot_file=/mnt/f/Y901/artifacts/linux/post-fix-2026-12-01-20261201-145346/screenshot.png
+duration_s=3
+
+=== checklist.txt ===
+
+人工检查：
+[ ] 窗口能打开，标题/控件清晰，没有整块黑屏或花屏
+[ ] 拖拽窗口跨显示器，焦点/点击坐标不漂移
+[ ] HiDPI 2x 下文字不发虚，1px 分隔线不是 2px
+[ ] 从 Nautilus/Thunar 拖一个文件进窗口，状态行/列表出现该文件名
+[ ] Ctrl+C/V 与 xclip/终端双向互拷（含中文）
+[ ] 中文输入法（IBus/fcitx5）组字、候选窗位置、提交与 Backspace 正常
+[ ] 开 Orca 走 A11Y_ACCEPTANCE.md 的 Linux 手工清单
+
+失败项请把现象 + summary.log + 截图一起归档。

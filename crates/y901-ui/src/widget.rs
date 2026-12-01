@@ -119,14 +119,22 @@ impl Role {
     pub const COLUMN_HEADER: Role = Role("column_header");
     /// 下拉框（读屏器念"下拉框/组合框"，带展开/折叠）。
     pub const COMBOBOX: Role = Role("combobox");
+    /// 列表框（下拉框弹出的选项容器）。
+    pub const LISTBOX: Role = Role("listbox");
+    /// 列表框中的一个选项。
+    pub const OPTION: Role = Role("option");
     /// 进度条（读屏器念"进度条" + 百分比）。
     pub const PROGRESS: Role = Role("progress");
     /// 单选组（读屏器念"单选组"，组内各项是 radio）。
     pub const RADIO_GROUP: Role = Role("radio_group");
+    /// 单选组中的一个选项（虚拟节点，由组容器合成）。
+    pub const RADIO: Role = Role("radio");
     /// 菜单（右键菜单/下拉菜单容器）。
     pub const MENU: Role = Role("menu");
     /// 菜单栏。
     pub const MENU_BAR: Role = Role("menu_bar");
+    /// 菜单项（菜单栏标题或下拉菜单中的一项）。
+    pub const MENU_ITEM: Role = Role("menu_item");
     /// 分隔条（读屏器念"分隔条" + 当前比例，可键盘调整）。
     pub const SPLITTER: Role = Role("splitter");
     /// 标签栏（容纳多个标签，读屏器念"标签列表"）。
@@ -1358,6 +1366,11 @@ pub struct Semantics {
     pub described_by: Vec<String>,
     /// 实时区域：内容变化时是否要主动播报（错误提示/进度/日志）。
     pub live: LiveRegion,
+    /// 模态状态（对应 ARIA `aria-modal`）。
+    ///
+    /// 只对 `dialog` / `alertdialog` 角色有意义。`None` = 不声明；
+    /// `Some(true)` = 该对话框打开时阻塞其后的交互。
+    pub modal: Option<bool>,
 }
 
 /// 无障碍"实时区域"级别（对应 ARIA `aria-live`）。
@@ -1408,6 +1421,7 @@ impl Default for Semantics {
             labelled_by: Vec::new(),
             described_by: Vec::new(),
             live: LiveRegion::Off,
+            modal: None,
         }
     }
 }
@@ -1454,6 +1468,12 @@ impl Semantics {
     /// 悬空的 id 会让平台层崩。
     pub fn active_descendant(mut self, id: impl Into<String>) -> Self {
         self.active_descendant = Some(id.into());
+        self
+    }
+
+    /// 声明模态对话框状态（ARIA `aria-modal`）。
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.modal = Some(modal);
         self
     }
 
@@ -1675,6 +1695,33 @@ pub trait Widget {
     ///   （后者按真实 widget 遍历，合成节点的 id 不存在于注入/命中体系）。
     fn a11y_virtual_children(&self) -> Vec<crate::tree::NodeInfo> {
         Vec::new()
+    }
+
+    /// 把本控件合成的**虚拟无障碍子节点** id 映射回真实控件 id（默认 `None`）。
+    ///
+    /// 为什么需要：`a11y_virtual_children` 产生的行/项/单元格不是真实
+    /// `Box<dyn Widget>`，不在 `children()` 里，因此 `find_path` / `dispatch_to`
+    /// 都找不到它们。读屏器对这些节点发出 Click / Focus 时，框架必须先问
+    /// 合成它们的容器"这是你的哪个真实控件"，再把动作交给该控件处理。
+    ///
+    /// 实现约定：
+    /// - 只认自己 `id()` 前缀下的虚拟 id（例如 `list#item3`）；
+    /// - 返回的 id 必须是**当前树里真实存在**的控件（通常是 `self.id()`）；
+    /// - 不要在这里做状态变更（会被高频调用，只做解析）。
+    fn a11y_virtual_parent(&self, _target: &str) -> Option<String> {
+        None
+    }
+
+    /// 把发往虚拟子节点的通用事件翻译成父控件能处理的 [`UiEvent`]。
+    ///
+    /// 默认 `None` = 该虚拟节点不接受动作。典型实现是把 AccessKit 的
+    /// `UiEvent::Action { name: "click" }` 翻译成父控件自己的
+    /// `Action { name: "select_row", args: { index } }`，避免平台后端认识
+    /// 每种控件的内部 id 结构。
+    ///
+    /// 只有 [`Widget::a11y_virtual_parent`] 返回 `Some` 的 id 才会走到这里。
+    fn a11y_virtual_event(&self, _target: &str, _event: &UiEvent) -> Option<UiEvent> {
+        None
     }
 
     /// 布局缓存键（可选）。返回 `Some` 时框架直接用它，避免对 `id()` 做字符串哈希。

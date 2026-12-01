@@ -85,6 +85,29 @@ fn focused_button_redraws_and_uses_focused_style() {
     );
 }
 
+#[test]
+fn tab_focus_change_marks_the_old_and_new_nodes_dirty() {
+    let mut tree = build();
+    // 清掉布局产生的首帧脏区，确保下面的断言只来自焦点变化。
+    tree.render(&mut Null);
+    assert!(tree.dirty().is_empty(), "测试前置：首帧脏区应已消费");
+
+    // 无焦点 -> input：新焦点节点必须标脏。
+    let _ = tree.dispatch(&tab());
+    assert!(
+        !tree.dirty().is_empty(),
+        "Tab 让输入框获得焦点后必须请求重绘，否则焦点高亮与 ARIA 镜像都会停旧状态"
+    );
+    tree.render(&mut Null);
+
+    // input -> button：旧节点的失焦样式与新节点的获焦样式都要重画。
+    let _ = tree.dispatch(&tab());
+    assert!(
+        !tree.dirty().is_empty(),
+        "Tab 在控件间移动焦点时必须重绘（旧节点去焦点、新节点获焦点）"
+    );
+}
+
 struct Null;
 
 impl y901_ui::TextMetrics for Null {

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use y901_ui::{
-    Constraints, EventCtx, EventResult, FlexItem, Pos, Rect, RenderCtx, Semantics, Size,
-    TextMetrics, TextStyle, UiEvent, UiTree, Widget,
+    Constraints, DroppedFile, EventCtx, EventResult, FlexItem, Pos, Rect, RenderCtx, Semantics,
+    Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
 };
 
 struct Mono;
@@ -108,6 +108,7 @@ fn file_drop_routes_to_control_under_cursor() {
             Path::new("a").join("one.txt"),
             Path::new("a").join("two.png"),
         ],
+        files: Vec::new(),
         pos: Pos::new(r.x + 10.0, r.y + 10.0),
     };
     let result = tree.dispatch(&ev);
@@ -121,10 +122,28 @@ fn file_drop_outside_control_is_ignored() {
     let (mut tree, hits, _) = tree();
     let ev = UiEvent::FileDrop {
         paths: vec![Path::new("x").join("y.txt")],
+        files: Vec::new(),
         pos: Pos::new(390.0, 290.0), // 控件之外
     };
     let _ = tree.dispatch(&ev);
     assert_eq!(hits.get(), 0, "坐标落在控件外时不应派发");
+}
+
+#[test]
+fn metadata_only_browser_drop_still_routes() {
+    let (mut tree, hits, _) = tree();
+    let r = tree.rect_of("drop").expect("drop");
+    let result = tree.dispatch(&UiEvent::FileDrop {
+        paths: Vec::new(),
+        files: vec![DroppedFile {
+            name: "报表.csv".to_string(),
+            size: 4096,
+            mime: "text/csv".to_string(),
+        }],
+        pos: Pos::new(r.x + 10.0, r.y + 10.0),
+    });
+    assert!(result.is_handled(), "浏览器元数据拖放也要按坐标路由");
+    assert_eq!(hits.get(), 1);
 }
 
 #[test]
@@ -137,6 +156,7 @@ fn file_drop_marks_redraw_when_target_requests_it() {
     let r = tree.rect_of("drop").expect("drop");
     let _ = tree.dispatch(&UiEvent::FileDrop {
         paths: vec![PathBuf::from("x")],
+        files: Vec::new(),
         pos: Pos::new(r.x + 1.0, r.y + 1.0),
     });
     assert!(

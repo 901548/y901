@@ -3,8 +3,8 @@
 //! 视觉：每项左侧 16×16 圆框（边框 2px，用四段近似圆），选中时内部画直径 8 的实心圆点。
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Key, Modifiers, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventResult, Key, Modifiers, NodeInfo, Pos, Rect, RenderCtx,
+    Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 圆框直径。
@@ -42,6 +42,8 @@ pub struct RadioGroup {
     on_change: Option<Box<dyn Fn(usize)>>,
     rect: Rect,
     focused: bool,
+    /// 最近一次布局的 DPI 缩放；虚拟单选项的几何必须与真实行一致。
+    scale: f32,
 }
 
 impl RadioGroup {
@@ -56,6 +58,7 @@ impl RadioGroup {
             on_change: None,
             rect: Rect::ZERO,
             focused: false,
+            scale: 1.0,
         }
     }
 
@@ -167,10 +170,11 @@ impl Widget for RadioGroup {
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = m.scale();
     }
 
     fn rect(&self) -> Rect {
@@ -197,7 +201,7 @@ impl Widget for RadioGroup {
                 self.focused = *focused;
                 EventResult::Redraw
             }
-            UiEvent::Key { key, modifiers } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if *modifiers != Modifiers::default() {
                     return EventResult::Ignored;
                 }
@@ -224,6 +228,19 @@ impl Widget for RadioGroup {
                         }
                     }
                     _ => EventResult::Ignored,
+                }
+            }
+            // 读屏器把虚拟单选项的 Click 翻译成带 index 的 `select`。
+            // 直接给组本身发 `click` 时没有目标项，不猜用户想选哪个。
+            UiEvent::Action { name, args } if name == "select" => {
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.options.len() {
+                    return EventResult::Ignored;
+                }
+                if self.select(index as usize) {
+                    EventResult::Handled
+                } else {
+                    EventResult::Ignored
                 }
             }
             _ => EventResult::Ignored,
@@ -260,8 +277,58 @@ impl Widget for RadioGroup {
             .exposed(true)
             .label(self.label.clone())
             .value(self.selected.map(|i| i.to_string()).unwrap_or_default())
-            .action("select")
             .prop("count", self.options.len().to_string())
+    }
+
+    fn a11y_virtual_children(&self) -> Vec<NodeInfo> {
+        (0..self.options.len())
+            .map(|i| {
+                let selected = self.selected == Some(i);
+                NodeInfo {
+                    id: format!("{}#opt{i}", self.id),
+                    role: Role::RADIO,
+                    rect: self.row_rect(i, self.scale),
+                    focused: false,
+                    children: Vec::new(),
+                    active_descendant: None,
+                    semantics: Semantics::default()
+                        .exposed(true)
+                        .label(self.options[i].clone())
+                        .checked(selected)
+                        .selected(selected)
+                        .action("select")
+                        .prop("index", i.to_string())
+                        .prop("posinset", (i + 1).to_string())
+                        .prop("setsize", self.options.len().to_string()),
+                }
+            })
+            .collect()
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        self.virtual_option(target).map(|_| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let index = self.virtual_option(target)?;
+        match event {
+            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", index as i32),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl RadioGroup {
+    /// 解析虚拟单选项 id（`<id>#opt<index>`）。
+    fn virtual_option(&self, target: &str) -> Option<usize> {
+        target
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix("#opt")?
+            .parse()
+            .ok()
     }
 }
 
