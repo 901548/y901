@@ -113,18 +113,20 @@ powershell -NoProfile -File scripts/publish-crates.ps1 -Proxy http://127.0.0.1:7
 手工等价流程（脚本挂了时照这个来）：
 
 ```powershell
-# 顺序固定：core → ui → render → widgets → runtime → extras → 三个后端 → shell
+# 顺序固定：core → ui → render → a11y → widgets → runtime → extras → 三个后端 → shell → y901
 $order = @(
     'y901-core',          # 无内部依赖
     'y901-ui',            # -> core
     'y901-render',        # -> ui, core
+    'y901-a11y',          # -> core, ui
     'y901-widgets',       # -> core, ui, render
     'y901-runtime',       # -> ui, widgets
     'y901-extras',        # -> core, ui, render, widgets
     'y901-backend-win32', # -> core, ui, render, runtime, widgets
     'y901-backend-x11',   # -> ui, render, runtime
     'y901-backend-web',   # -> core, ui, render, runtime
-    'y901-shell'          # -> 全部
+    'y901-shell',         # -> 全部
+    'y901'                # 单一入口，最后发
 )
 foreach ($c in $order) {
     Write-Host "=== $c ==="
@@ -159,6 +161,7 @@ foreach ($c in $order) {
 
 | 版本 | 日期 | 结果 | 证据 |
 |---|---|---|---|
+| `0.8.0` | 2026-12-02 | 12 个 crate 全部上传，均未 yank，tag `v0.8.0` 与 GitHub Release 已创建；包含 Web 多实例、增量光栅、开发者调试面与参数化 action | registry API 均返回 `0.8.0` 且 `yanked=false`；`check-consumer.ps1 -Version 0.8.0` 通过；docs.rs 200 |
 | `0.7.1` | 2026-12-01 | 12 个 crate 全部上传，均未 yank，tag `v0.7.1` 已推送，GitHub Release 已创建；修复 crates.io README 相对链接 404 | registry API 均返回 `0.7.1`；README API 的中文说明链接为 `blob/main/README.zh-CN.md`；`check-consumer.ps1 -Version 0.7.1` 通过 |
 | `0.7.0` | 2026-12-01 | 12 个 crate 全部上传，均未 yank，tag `v0.7.0` 已推送，GitHub Release 已创建 | registry API 均返回 `0.7.0`；`check-consumer.ps1 -Version 0.7.0` 通过 |
 | `0.6.0` | 2026-11-29 | 12 个 crate 全部上传，均未 yank，tag `v0.6.0` 已推送 | registry API 返回 `0.6.0`；`check-consumer.ps1 -Version 0.6.0` 通过 |

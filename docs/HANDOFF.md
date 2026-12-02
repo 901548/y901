@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-02（Asia/Shanghai）** · 工作树 `0.8.0`（**发布候选，未提交**）；crates.io 最新 `0.7.1`
+> 最后更新：**2026-12-02（Asia/Shanghai）** · `0.8.0` 已发布；crates.io 12 个 crate 与 GitHub Release 均已就绪
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
 > 你就掌握了全部当前情况。
@@ -11,7 +11,7 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | 工作树 `0.8.0`（发布候选）；crates.io 最新 `0.7.1`（12 个 crate 已发布且未 yank；tag `v0.7.1`） | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| 版本 | `0.8.0`（2026-12-02 已发布）；12 个 crate 均未 yank；tag `v0.8.0` 与 GitHub Release 已创建 | `Cargo.toml`、`Cargo.lock`、crates.io API |
 | Windows 测试 | **1578 passed / 0 failed / 71 ignored / 225 targets** | `pwsh -File scripts/test-count.ps1` |
 | `--include-ignored` 全量 | **1649 passed / 0 failed** | `numbers.txt` 的 `include_ignored=` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **23+2 ignored** / AT-SPI **59+1 doctest**；全量 **1537 passed / 35 ignored / 225 targets**） | `docs/evidence/cross-platform/linux-verify-2026-12-02.log` |
@@ -20,8 +20,8 @@
 | 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK (CACHED DB 0.6d; offline audit)**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / doc 数字 / audit；0 漏洞，6 条允许的 unmaintained 警告） | `target/gate-final-2026-12-02-v0.8.0-rc.log`（5,678 B） |
 | wasm release 体积 | **499,390 B**（`y901-backend-web` 门禁产物；预算 1,048,576 B，基线 489,759 B。`www/pkg` 的 `y901-shell` bundle 为 790,054 B，`pkg-a11y` 为 983,730 B，`pkg-webgl` 为 813,368 B，均不是同一预算口径） | gate 的 wasm 步骤 / `scripts/web-build.ps1` |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
-| 发布就绪检查 | 自动项全 PASS（semver / packaging / Linux 证据等）；仅剩工作区未提交、`v0.8.0` tag、crates.io 上传 3 个授权阻塞；人耳主观听感仍为 SKIP | `docs/evidence/release-readiness-v0.8.0-rc.log`（2,061 B） |
-| 工作区 / 远端 | **工作树有未提交的 v0.8 发布候选**（Web 多实例、增量光栅、开发者调试面、版本 0.8.0）；HEAD `a123762`，`v0.7.1` 发布提交已推送 | `git status`、GitHub API |
+| 发布就绪检查 | 自动项全 PASS（semver / packaging / Linux 证据等）；发布已完成；人耳主观听感仍为 SKIP | `docs/evidence/release-readiness-v0.8.0-rc.log`（2,061 B） |
+| 工作区 / 远端 | release commit `3bb4ff4` 已推送 `main`；annotated tag `v0.8.0`（object `b5c908b4`）与 GitHub Release 已创建；发布后文档更新另行提交 | `git status`、GitHub API |
 
 **一句话结论**：Web 现在已有真实鼠标点击、可打印字符、Backspace、焦点隔离、CDP
 单/双指触摸指针、真实 Ctrl+C/V 双向剪贴板回环、IME 组字/提交、
@@ -41,13 +41,13 @@ WebGL2 恢复；WebKit 唯一明确 SKIP 是框架写系统剪贴板（Windows M
 Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，上屏前在 BGRA 上比较、
 只转换并上传真实变化矩形（静态帧零绘制、零通道转换），
 真实 Chrome 21 步 smoke 与 WebGL2/2D 对拍无回归；
-**当前工作树的 v0.8 Web 改动尚未提交；已发布的 `0.7.1` 的 12 个 crate
-均未 yank，tag 与 GitHub Release 已推送，下游可从 crates.io 拉包编译**。
+**v0.8 Web 改动已随 `0.8.0` 发布；12 个 crate 均未 yank，tag 与 GitHub Release
+已推送，下游可从 crates.io 拉包编译**。
 实机 NVDA 播报已从 `speech.speak` 日志推进到“默认扬声器回环 + ASR”；
 人耳主观听感（重音/停顿/自然度）
 不在本轮机器证据范围内，也没有被冒充为 PASS。
 
-**当前进行中（未提交）**：Web 同页多 canvas / 多 runtime 已实现并完成真实 Chrome
+**已交付（`0.8.0`）**：Web 同页多 canvas / 多 runtime 已实现并完成真实 Chrome
 验收；DOM 层已加入高频 `pointermove` 队尾合并（连续 move 只保留最新坐标，按钮 /
 键盘事件顺序不变），以及同帧 `wheel` 队尾合并（同坐标、同修饰键累加 delta，
 不跨按钮或键盘事件），真实 Chrome 分别验证 48→1 与 32→1。旧单实例入口与 DOM id
@@ -630,7 +630,7 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 | Web 后端设计与限制 | `docs/WASM.md`（D1–D6 决策、§3.3 尺寸监听、§3.6 剪贴板、§3.7 开发者调试、§4 已知限制） |
 | 五平台角色与约束 | `docs/PLATFORMS.md`、`docs/CROSS_PLATFORM_PLAN.md` |
 | 数字权威 | `docs/evidence/numbers.txt`（Windows）、`linux-numbers.txt`（Linux 计数） |
-| 本轮所有新增证据 | `docs/evidence/cross-platform/` 下按 `2026-12-02` 检索；发布候选核心证据：`web-smoke-2026-12-02-v0.8.0-rc.log`、`web-cross-browser-2026-12-02-v0.8.0-rc.log`、`linux-verify-2026-12-02.log`，其余按功能专项日志追溯 |
+| 本轮所有新增证据 | `docs/evidence/cross-platform/` 下按 `2026-12-02` 检索；`0.8.0` 发布核心证据：`web-smoke-2026-12-02-v0.8.0-rc.log`、`web-cross-browser-2026-12-02-v0.8.0-rc.log`、`linux-verify-2026-12-02.log`，其余按功能专项日志追溯 |
 | NVDA 实机音频验收 | `scripts/nvda-a11y-audio-smoke.ps1`（UIA + NVDA + 回环 + 可选 Whisper）；WAV/ASR JSON 在 `target/`，不提交 |
 | Web smoke 的 CDP 探针 | `scripts/web-cdp-probe.mjs`（Node 22+ 内置 WebSocket；`title` / `interaction` / `webgl` / `fullscreen` / `multi` / `debug` / `clipboardnonsecure` / `clipboarddenied` / `focus` / `touch` / `ime` / `keys` / `drop` / `a11y` / `tab` / `table` / `collections` / `tabs` / `composites` / `overlays` 模式） |
 | X11 拖放 | `crates/y901-backend-x11/src/xdnd.rs` + `window.rs` 的 `handle_xdnd` |
@@ -648,27 +648,28 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 2. `powershell -File scripts/gate.ps1`：确认你拿到的基线是绿的（~8 分钟，先跑起来）。
 3. 读 `docs/STATUS.md` 最新四节（续八十八~九十一）+ 本文档 §3 能力表。
 4. `powershell -File scripts/wsl-linux-verify.ps1`：确认 Linux 侧也能跑（默认 11 步）。
-5. 挑 §5 里一项开工；工作树正在准备 `0.8.0`，已发布基线是 `0.7.1`。
+5. 挑 §5 里一项开工；当前已发布基线是 `0.8.0`。
 
 ---
 
-## 9. 发布状态（`0.7.1`）
+## 9. 发布状态（`0.8.0`）
 
-`0.7.1` 已于 **2026-12-01** 发布；这是修复 crates.io README 相对链接 404 的
-文档补丁版，无 Rust API 变更。发布提交 `1da66ac` 已推送，GitHub CI run
-`46656271236` 全部成功。12 个 crate 均未 yank，tag `v0.7.1` 已推送，
-GitHub Release 已创建，`check-consumer.ps1 -Version 0.7.1` 从 registry 拉包编译通过。
+`0.8.0` 已于 **2026-12-02** 发布。发布提交 `3bb4ff4` 已推送 `main`；
+由于本机 `github.com:443` 直连在 tag 推送时被重置，tag 改用 GitHub Git Data API
+创建。本地与远端的 annotated tag object 均为
+`b5c908b45ad13d6495270007e8beb5b43811225a`，指向同一发布提交。
 `人耳主观听感` 仍明确记为 SKIP，不冒充 PASS：
 
 | 项 | 状态 | 需要什么 / 证据 |
 |---|---|---|
 | crates.io 凭据 | **PASS** | `cargo login` 已保存 |
-| tag `v0.7.1` | **PASS** | annotated tag 已推送，指向 `1da66ac` |
-| crates.io 上的 `0.7.1` | **PASS** | 12 个 crate 均返回 `0.7.1` 且 `yanked=false` |
-| 下游 consumer | **PASS** | `check-consumer.ps1 -Version 0.7.1` 编译通过 |
-| crates.io README 链接 | **PASS** | 中文说明指向 `blob/main/README.zh-CN.md`，不再落到 `crates/` 下 |
+| tag `v0.8.0` | **PASS** | annotated tag object `b5c908b4`，指向 `3bb4ff4` |
+| crates.io 上的 `0.8.0` | **PASS** | 12 个 crate 均返回 `0.8.0` 且 `yanked=false` |
+| 下游 consumer | **PASS** | `check-consumer.ps1 -Version 0.8.0` 编译通过 |
+| docs.rs | **PASS** | `https://docs.rs/y901/0.8.0/y901/` 返回 200 |
+| GitHub Release | **PASS** | <https://github.com/901548/y901/releases/tag/v0.8.0> |
 | 实机 NVDA 播报 | **PASS** | 真实进程 + 默认扬声器回环 + ASR，见 `a11y-nvda-audio-windows-2026-12-01.log` |
 | 人耳主观听感 | **SKIP** | ASR 不能替代人耳对重音、停顿、自然度的判断 |
 
-发布记录见 `docs/CRATES_IO.md`；`0.7.1` 修复说明见 `docs/RELEASE_NOTES_v0.7.1.md`；
-GitHub Release：<https://github.com/901548/y901/releases/tag/v0.7.1>。
+发布记录见 `docs/CRATES_IO.md`；本版说明见 `docs/RELEASE_NOTES_v0.8.0.md`；
+GitHub Release：<https://github.com/901548/y901/releases/tag/v0.8.0>。

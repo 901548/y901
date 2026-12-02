@@ -2,6 +2,9 @@
 
 > 版本：`0.8.0`（2026-12-02） · 上一版：[`RELEASE_NOTES_v0.7.1.md`](RELEASE_NOTES_v0.7.1.md)（2026-12-01）
 >
+> **状态：已发布（2026-12-02）。** 12 个 crate 已上传 crates.io 且未 yank，
+> tag `v0.8.0` 与 GitHub Release 已创建，下游 consumer 验证通过。
+>
 > 本文记录本版的 Web 多实例、交互契约与开发者调试面。
 
 ## 为什么是 0.8.0
@@ -172,6 +175,9 @@ let (mut left, left_doc) =
 | semver | `v0.7.1 -> v0.8.0`，11 个可比较 crate 全部 PASS | `cargo semver-checks ... --baseline-rev v0.7.1` |
 | crate 打包 | **12/12 均可打包**；widgets 101 files / 1.1 MiB source / 296.4 KiB compressed | `scripts/check-packaging.ps1` |
 | 发布前检查 | 完整门禁、版本一致性、semver 与 12/12 crate 打包全部通过 | [`release-readiness-v0.8.0-rc.log`](evidence/release-readiness-v0.8.0-rc.log) |
+| crates.io | **12/12 个 crate 均为 `0.8.0`，`yanked=false`** | registry API |
+| 下游 consumer | `check-consumer.ps1 -Version 0.8.0` 从 registry 拉包编译通过 | `scripts/check-consumer.ps1` |
+| GitHub Release | tag `v0.8.0` 与 Release 已创建；docs.rs `0.8.0` 返回 200 | <https://github.com/901548/y901/releases/tag/v0.8.0> |
 | Firefox / WebKit 矩阵 | Firefox 159.0 全 PASS；WebKit 27.2 除框架写系统剪贴板 SKIP 外 PASS | [`web-cross-browser-2026-12-02-v0.8.0-rc.log`](evidence/cross-platform/web-cross-browser-2026-12-02-v0.8.0-rc.log) |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`，未变 | `docs/evidence/hash-baseline.txt` |
 | wasm release 体积 | 门禁产物 **499,390 B** / 预算 1,048,576 B | gate 的 wasm 步骤 |

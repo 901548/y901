@@ -2,16 +2,28 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-01）**: `0.7.1` 已发布（12 个 crate 均未 yank，tag `v0.7.1` 已推送，GitHub Release 已创建，`check-consumer.ps1 -Version 0.7.1` 从 registry 拉包编译通过）。0.7.1 是修复 crates.io README 相对链接 404 的文档补丁版，无 Rust API 变更，见 [RELEASE_NOTES_v0.7.1.md](RELEASE_NOTES_v0.7.1.md)。`0.7.0` 仍可安装（12 个 crate 均未 yank，tag `v0.7.0` 已推送）。
-- **tags**: v0.1.0 ~ **v0.7.1**（0.7.1 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.7.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
+- **状态（2026-12-02）**: `0.8.0` 已发布（12 个 crate 均未 yank，tag `v0.8.0` 已推送，GitHub Release 已创建，`check-consumer.ps1 -Version 0.8.0` 从 registry 拉包编译通过）。本版包含 Web 多实例、增量光栅、开发者调试面与 Tabs / ContextMenu 参数化 action，见 [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md)。`0.7.1` 仍可安装（12 个 crate 均未 yank，tag `v0.7.1` 已推送）。
+- **tags**: v0.1.0 ~ **v0.8.0**（0.8.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.7.1`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录**: Windows **2026-12-02** 复测 `passed=1578` / `ignored=71` / `targets=225`；`--include-ignored` 全量 `include_ignored=1649` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-02** 全量复测 `passed=1537` / `ignored=35` / `targets=225`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)）；同一轮 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
-- **当前工作树（2026-12-02）**: `0.8.0` 发布候选（未提交）；crates.io 最新已发布仍为 `0.7.1`。完整门禁、semver、12 crate 打包和 21 步 Web smoke 已通过，自动就绪检查只剩提交 / tag / 上传三个授权项。
+- **当前发布（2026-12-02）**: `0.8.0` 已发布，release commit `3bb4ff4`，annotated tag object `b5c908b4`，GitHub Release 已创建；12 个 crate 均返回 `0.8.0` 且 `yanked=false`，下游 consumer 与 docs.rs 验证通过。
 
-## 2026-12-02（续九十一）：0.8.0 发布候选准备（工作树）
+## 2026-12-02（续九十二）：0.8.0 发布
+
+- 发布提交 `3bb4ff4`（`release: prepare Y901 v0.8.0`）已推送 `main`；
+  `v0.8.0` 为 annotated tag，指向该提交。
+- 本机 `github.com:443` 直连在 tag 推送时被重置，因此 tag 通过 GitHub
+  Git Data API 创建；本地与远端的 annotated tag object 均为
+  `b5c908b45ad13d6495270007e8beb5b43811225a`。
+- 12/12 个 crate 已上传 crates.io；API 逐个确认 `0.8.0` 均未 yank。
+- `check-consumer.ps1 -Version 0.8.0` 从 registry 拉包编译通过；
+  `https://docs.rs/y901/0.8.0/y901/` 返回 200。
+- GitHub Release：<https://github.com/901548/y901/releases/tag/v0.8.0>。
+
+## 2026-12-02（续九十一）：0.8.0 发布准备（提交前）
 
 - workspace、12 个内部依赖约束与 `Cargo.lock` 全部升到 `0.8.0`；
   `cargo check --workspace --offline` 与 `check-version-consistency` 通过。
