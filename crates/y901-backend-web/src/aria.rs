@@ -30,6 +30,10 @@
 //!
 //! - 不接管焦点：`data-y901-focused` 只是标记，不做 `element.focus()`
 //!   （canvas 自己管焦点，两边抢焦点会让输入法错乱）；
+//! - **ARIA 节点可激活**：容器上挂一个不随语义树重建而替换的委托 `click`，
+//!   从命中节点向上找 `[data-y901-id]`，把目标 id 入队；帧首再转成
+//!   `UiEvent::Action { name: "click" }` 投给真实控件。当前只映射 `click`，
+//!   不模拟文本编辑，也不把 DOM 焦点搬到镜像节点；
 //! - **焦点代理只写名字/描述**：真实焦点属于隐藏的 IME `<input>`。我们同步当前
 //!   Y901 控件的可访问名字、角色提示和值摘要，但**不写 `value`、不改 `role`** ——
 //!   写 `value` 会让下一次按键接到旧内容后面，改 `role` 可能破坏输入法。
@@ -38,19 +42,44 @@
 //! - 不做 live region 的播报调度（交给浏览器读 `aria-live`）；
 //! - 不映射文本光标位置（canvas 无此语义）。
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use wasm_bindgen::prelude::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use y901_a11y::aria::{
     dom_id, to_aria_tree, tree_fingerprint, AriaNode, SENSITIVE_VALUE_PLACEHOLDER,
 };
 use y901_ui::NodeInfo;
 
-use crate::bindings::{Document, Element};
+use crate::bindings::{Document, Element, Event, EventTarget};
 
-/// 镜像容器的 DOM id。
+/// 单实例（兼容旧页面）的镜像容器 DOM id。
 pub const CONTAINER_ID: &str = "y901-a11y";
+
+/// `y901_a11y::aria::dom_id` 固定生成的节点 id 前缀。
+const NODE_ID_PREFIX: &str = "y901-a11y-";
+
+/// 按运行时实例生成镜像容器 DOM id。
+///
+/// 空实例 id 保持旧页面契约 `y901-a11y`；多实例页面分别得到
+/// `y901-a11y-left` / `y901-a11y-right`。镜像内节点继续以容器 id 为前缀，
+/// 因此默认实例的 DOM id 与历史验收脚本完全一致。
+pub fn container_id_for(instance_id: &str) -> String {
+    if instance_id.is_empty() {
+        CONTAINER_ID.to_string()
+    } else {
+        format!("{CONTAINER_ID}-{instance_id}")
+    }
+}
 
 /// 容器的内联样式：对视觉隐藏、对无障碍可见。
 const CONTAINER_STYLE: &str = "position:absolute;width:1px;height:1px;overflow:hidden;\
 clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0;padding:0;margin:0";
+
+/// 委托 click 从命中节点向上寻找的 Y901 镜像节点标记。
+const ACTIVATABLE_NODE_SELECTOR: &str = "[data-y901-id]";
 
 const FOCUS_PROXY_ID_ATTR: &str = "data-y901-focus-proxy";
 const FOCUS_PROXY_ATTRS: [&str; 4] = [
@@ -82,9 +111,84 @@ fn set_or_remove(element: &Element, name: &str, value: Option<&str>) {
     }
 }
 
+/// 一次从隐藏 ARIA DOM 进入框架的动作。
+///
+/// 当前只有 `click`：读屏器/辅助技术对按钮、选项、树节点等执行默认动作时，
+/// 浏览器通常派发一个 `click`。动作在 DOM 回调里只入队，不能直接碰 `UiTree`
+/// （帧循环可能正持有可变借用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct A11yAction {
+    /// 语义树里的真实/虚拟节点 id。
+    pub target: String,
+    /// 动作名；由控件自己解释。当前固定为 `click`。
+    pub name: String,
+}
+
+impl A11yAction {
+    fn click(target: String) -> Self {
+        Self {
+            target,
+            name: "click".to_string(),
+        }
+    }
+}
+
+type ActionQueue = Rc<RefCell<VecDeque<A11yAction>>>;
+
+fn enqueue_click(queue: &ActionQueue, target: String) {
+    if target.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = queue.try_borrow_mut() {
+        queue.push_back(A11yAction::click(target));
+    }
+}
+
+/// ARIA 容器的委托 click 监听器。
+///
+/// 容器本身不会在 `publish()` 清空 `textContent` 时被替换，因此监听器可以
+/// 长期存活；节点重建不会丢激活能力。
+struct AriaClickListener {
+    target: EventTarget,
+    handler: Closure<dyn FnMut(JsValue)>,
+}
+
+impl Drop for AriaClickListener {
+    fn drop(&mut self) {
+        // 先摘监听器，再让闭包随字段释放。只移除 DOM 容器不会立即释放 JS
+        // 对闭包的引用；显式 remove 是 runtime 拆除后的确定性清理点。
+        self.target.remove_event_listener("click", &self.handler);
+    }
+}
+
+fn install_click_listener(container: &Element, actions: ActionQueue) -> AriaClickListener {
+    let target_js: JsValue = <Element as AsRef<JsValue>>::as_ref(container).clone();
+    let target: EventTarget = target_js.unchecked_into();
+    let handler = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+        let event: &Event = value.unchecked_ref();
+        let target = event.target();
+        let Some(element) = target.dyn_ref::<Element>() else {
+            return;
+        };
+        let Some(node) = element.closest(ACTIVATABLE_NODE_SELECTOR) else {
+            return;
+        };
+        let Some(id) = node.get_attribute("data-y901-id") else {
+            return;
+        };
+        enqueue_click(&actions, id);
+    });
+    target.add_event_listener("click", &handler);
+    AriaClickListener { target, handler }
+}
+
 /// ARIA 镜像：持有容器元素，每次推树时重建内容。
 pub struct AriaMirror {
     container: Option<Element>,
+    /// 本实例的容器 DOM id，同时作为镜像节点 id 的命名空间前缀。
+    container_id: String,
+    /// 本实例的 IME 承接元素 id。焦点代理只写自己的 input。
+    ime_id: String,
     /// 最近一次成功推入镜像的节点数（0 = 空树或尚未推过）。
     published: usize,
     /// 最近一次推入的语义树指纹（0 = 还没推过）。
@@ -93,16 +197,20 @@ pub struct AriaMirror {
     /// 而每帧整棵重建 DOM 会让读屏器看到一个全新的无障碍树 —— 轻则白做功，重则
     /// 把读屏器的当前节点冲掉。指纹相同就**一个 DOM 操作都不做**。
     last_fingerprint: u64,
+    /// DOM click 回调只往这里入队，帧首由后端投给 `UiTree`。
+    actions: ActionQueue,
+    /// 委托监听器必须与实例同寿命；销毁时 Drop 会显式 removeEventListener。
+    click_listener: Option<AriaClickListener>,
 }
 
 impl AriaMirror {
     /// 在文档里确保容器存在（不存在就建一个并挂到 `body`）。
-    pub fn new(doc: &Document, body: &Element) -> Self {
-        let container = match doc.get_element_by_id(CONTAINER_ID) {
+    pub fn new(doc: &Document, body: &Element, container_id: &str, ime_id: &str) -> Self {
+        let container = match doc.get_element_by_id(container_id) {
             Some(el) => el,
             None => {
                 let el = doc.create_element("div");
-                el.set_attribute("id", CONTAINER_ID);
+                el.set_attribute("id", container_id);
                 // `aria-label` 给容器一个名字，否则读屏器只念"application"。
                 el.set_attribute("aria-label", "Y901 application");
                 body.append_child(&el);
@@ -112,16 +220,33 @@ impl AriaMirror {
         // 容器已在文档里时也要确保角色与样式正确（热重启/重复初始化）。
         container.set_attribute("role", "application");
         container.set_attribute("style", CONTAINER_STYLE);
+        let actions = Rc::new(RefCell::new(VecDeque::new()));
+        let click_listener = Some(install_click_listener(&container, Rc::clone(&actions)));
         Self {
             container: Some(container),
+            container_id: container_id.to_string(),
+            ime_id: ime_id.to_string(),
             published: 0,
             last_fingerprint: 0,
+            actions,
+            click_listener,
         }
     }
 
     /// 最近一次推入的节点数。
     pub fn published_nodes(&self) -> usize {
         self.published
+    }
+
+    /// 取走 DOM 回调在上一帧之后排队的动作。
+    ///
+    /// 取走语义保证同一个 click 不会被重复派发；即使调用方因重入拿不到队列，
+    /// 也返回空表而不是 panic。
+    pub fn take_actions(&mut self) -> Vec<A11yAction> {
+        self.actions
+            .try_borrow_mut()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// 把语义树镜像进 DOM（语义未变时**不碰 DOM**）。
@@ -135,7 +260,7 @@ impl AriaMirror {
             // 根不可见：容器里不该留任何东西。只在"之前推过"时才写 DOM。
             if self.published != 0 || self.last_fingerprint != 0 {
                 container.set_text_content("");
-                clear_focus_proxy(doc);
+                clear_focus_proxy(doc, &self.ime_id);
                 self.published = 0;
                 self.last_fingerprint = 0;
             }
@@ -148,11 +273,27 @@ impl AriaMirror {
         }
         // 清空：清空 `textContent` 会把所有子元素一起移除（比重建容器省事且可靠）。
         container.set_text_content("");
-        let count = append_node(doc, container, &tree);
-        apply_focus_proxy(doc, &tree);
+        let count = append_node(doc, container, &tree, &self.container_id);
+        apply_focus_proxy(doc, &tree, &self.ime_id);
         self.published = count;
         self.last_fingerprint = fingerprint;
         count
+    }
+
+    /// 移除本实例的隐藏镜像容器。
+    ///
+    /// 多实例页面里，一个实例销毁不能只把容器留在 DOM；但也不能删别的实例。
+    pub fn dispose(&mut self) {
+        // 先摘掉委托监听器，避免容器移除后闭包仍被旧 DOM 引用。
+        self.click_listener = None;
+        if let Some(container) = self.container.take() {
+            container.remove();
+        }
+        if let Ok(mut queue) = self.actions.try_borrow_mut() {
+            queue.clear();
+        }
+        self.published = 0;
+        self.last_fingerprint = 0;
     }
 }
 
@@ -160,24 +301,56 @@ impl AriaMirror {
 ///
 /// 返回 `None` = 当前环境没有 `window` / `document` / `body`（例如脚本在 `<head>` 里跑、
 /// 页面还没有 body）。**不 panic、不报错**：无障碍是增强能力，不该让应用起不来。
-pub fn init() -> Option<(AriaMirror, Document)> {
+pub fn init(container_id: &str, ime_id: &str) -> Option<(AriaMirror, Document)> {
     let window = crate::bindings::global_window()?;
     let doc = window.document()?;
     let body = doc.body()?;
-    let mirror = AriaMirror::new(&doc, &body);
+    let mirror = AriaMirror::new(&doc, &body, container_id, ime_id);
     Some((mirror, doc))
 }
 
 /// 递归建元素：容器下的每个节点都是一个带 `role` 的 `div`。
 ///
 /// 用 `div` 承载所有角色：**语义由 `role` 属性决定**，元素标签不影响读屏器。
-fn append_node(doc: &Document, parent: &Element, node: &AriaNode) -> usize {
+const IDREF_ATTRS: [&str; 3] = [
+    "aria-activedescendant",
+    "aria-labelledby",
+    "aria-describedby",
+];
+
+/// 把公共 ARIA 映射生成的 `y901-a11y-*` 节点 id 改成实例命名空间。
+///
+/// `dom_id` 已经带 `y901-a11y-`；这里替换而不是再前置一次，否则会得到
+/// `y901-a11y-left-y901-a11y-history…`。默认实例保持历史 id 完全不变。
+fn scoped_dom_id(container_id: &str, y901_dom_id: &str) -> String {
+    if container_id == CONTAINER_ID {
+        return y901_dom_id.to_string();
+    }
+    let suffix = y901_dom_id
+        .strip_prefix(NODE_ID_PREFIX)
+        .unwrap_or(y901_dom_id);
+    format!("{container_id}-{suffix}")
+}
+
+fn scope_idrefs(value: &str, container_id: &str) -> String {
+    value
+        .split_whitespace()
+        .map(|id| scoped_dom_id(container_id, id))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn append_node(doc: &Document, parent: &Element, node: &AriaNode, container_id: &str) -> usize {
     let el = doc.create_element("div");
-    el.set_attribute("id", &dom_id(&node.id));
+    el.set_attribute("id", &scoped_dom_id(container_id, &dom_id(&node.id)));
     el.set_attribute("role", node.role);
     el.set_attribute("data-y901-id", &node.id);
     for (name, value) in &node.attrs {
-        el.set_attribute(name, value);
+        if IDREF_ATTRS.contains(&name.as_str()) {
+            el.set_attribute(name, &scope_idrefs(value, container_id));
+        } else {
+            el.set_attribute(name, value);
+        }
     }
     // textbox 的可访问值来自文本内容（`aria-valuetext` 对 textbox 无效）。
     // 这些节点按语义树约定是叶子，先写文本再挂子节点不会丢内容。
@@ -187,7 +360,7 @@ fn append_node(doc: &Document, parent: &Element, node: &AriaNode) -> usize {
     parent.append_child(&el);
     let mut count = 1;
     for child in &node.children {
-        count += append_node(doc, &el, child);
+        count += append_node(doc, &el, child, container_id);
     }
     count
 }
@@ -347,8 +520,8 @@ fn focus_proxy_for_tree(root: &AriaNode) -> Option<FocusProxy> {
     })
 }
 
-fn apply_focus_proxy(doc: &Document, tree: &AriaNode) {
-    let Some(input) = doc.get_element_by_id(crate::IME_ID) else {
+fn apply_focus_proxy(doc: &Document, tree: &AriaNode, ime_id: &str) {
+    let Some(input) = doc.get_element_by_id(ime_id) else {
         return;
     };
     match focus_proxy_for_tree(tree) {
@@ -357,8 +530,8 @@ fn apply_focus_proxy(doc: &Document, tree: &AriaNode) {
     }
 }
 
-fn clear_focus_proxy(doc: &Document) {
-    if let Some(input) = doc.get_element_by_id(crate::IME_ID) {
+fn clear_focus_proxy(doc: &Document, ime_id: &str) {
+    if let Some(input) = doc.get_element_by_id(ime_id) {
         clear_focus_proxy_element(&input);
     }
 }
@@ -381,6 +554,34 @@ mod tests {
     }
 
     #[test]
+    fn instance_container_ids_are_unique_and_keep_the_legacy_default() {
+        assert_eq!(super::container_id_for(""), "y901-a11y");
+        assert_eq!(super::container_id_for("left"), "y901-a11y-left");
+        assert_eq!(super::container_id_for("right"), "y901-a11y-right");
+        assert_ne!(
+            super::container_id_for("left"),
+            super::container_id_for("right")
+        );
+    }
+
+    #[test]
+    fn scoped_dom_ids_and_idrefs_are_namespaced_once() {
+        assert_eq!(
+            super::scoped_dom_id("y901-a11y", "y901-a11y-history_u23_r0c0"),
+            "y901-a11y-history_u23_r0c0",
+            "默认实例必须保持历史 DOM id"
+        );
+        assert_eq!(
+            super::scoped_dom_id("y901-a11y-left", "y901-a11y-history_u23_r0c0"),
+            "y901-a11y-left-history_u23_r0c0"
+        );
+        assert_eq!(
+            super::scope_idrefs("y901-a11y-a y901-a11y-b", "y901-a11y-right"),
+            "y901-a11y-right-a y901-a11y-right-b"
+        );
+    }
+
+    #[test]
     fn container_style_hides_visually_but_keeps_it_in_the_a11y_tree() {
         let style = super::CONTAINER_STYLE;
         assert!(style.contains("clip:rect"), "必须用 clip 隐藏：{style}");
@@ -389,6 +590,35 @@ mod tests {
             "display:none / visibility:hidden 会把节点移出无障碍树，等于没做"
         );
         assert!(style.contains("position:absolute"));
+    }
+
+    #[test]
+    fn aria_clicks_keep_order_and_map_to_the_click_action() {
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        enqueue_click(&queue, "save".to_string());
+        enqueue_click(&queue, "history#r0c0".to_string());
+
+        let actions: Vec<_> = queue.borrow_mut().drain(..).collect();
+        assert_eq!(
+            actions,
+            vec![
+                A11yAction {
+                    target: "save".to_string(),
+                    name: "click".to_string(),
+                },
+                A11yAction {
+                    target: "history#r0c0".to_string(),
+                    name: "click".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn aria_clicks_ignore_a_missing_target_id() {
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        enqueue_click(&queue, String::new());
+        assert!(queue.borrow().is_empty());
     }
 
     fn aria_node(id: &str, role: &'static str, attrs: &[(&str, &str)], text: &str) -> AriaNode {

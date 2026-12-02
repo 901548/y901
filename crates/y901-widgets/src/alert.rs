@@ -169,16 +169,11 @@ impl Widget for Alert {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        if let UiEvent::MouseUp { pos, .. } = event {
-            if self.dismiss_rect.contains(*pos) {
-                if let Some(cmd) = self.command.as_ref() {
-                    let c = crate::command_with_args(cmd, y901_ui::json::Json::Null);
-                    ctx.emit_command(c);
-                }
-                return EventResult::Redraw;
-            }
+        match event {
+            UiEvent::MouseUp { pos, .. } if self.dismiss_rect.contains(*pos) => self.dismiss(ctx),
+            UiEvent::Action { name, .. } if name == "dismiss" => self.dismiss(ctx),
+            _ => EventResult::Ignored,
         }
-        EventResult::Ignored
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -246,12 +241,25 @@ impl Widget for Alert {
             .label(self.title.clone())
             .prop("kind", self.kind.as_str())
             // 告警是"打断式"内容：屏幕阅读器应立即播报（ARIA assertive）。
-            .live(y901_ui::LiveRegion::Assertive)
-            .action("dismiss");
+            .live(y901_ui::LiveRegion::Assertive);
+        if self.command.is_some() {
+            s = s.action("dismiss");
+        }
         if let Some(d) = self.description.as_ref() {
             s = s.description(d.clone());
         }
         s
+    }
+}
+
+impl Alert {
+    fn dismiss(&mut self, ctx: &mut EventCtx) -> EventResult {
+        let Some(cmd) = self.command.as_ref() else {
+            return EventResult::Ignored;
+        };
+        let command = crate::command_with_args(cmd, y901_ui::json::Json::Null);
+        ctx.emit_command(command);
+        EventResult::Redraw
     }
 }
 
@@ -319,5 +327,23 @@ mod tests {
             .radius(3.0);
         let a = Alert::new("a", AlertKind::Info, "t").style(st);
         assert_eq!(a.style, Some(st), "style 应被保存（render 里用它覆盖底色）");
+    }
+
+    #[test]
+    fn dismiss_action_uses_the_same_command_path_as_the_button() {
+        let mut a = Alert::new("a", AlertKind::Error, "boom").on_dismiss(y901_ui::Command::app(
+            "alert:dismiss",
+            y901_ui::json::Json::Null,
+        ));
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 48.0));
+        let result = a.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "dismiss".to_string(),
+                args: y901_ui::json::Json::Null,
+            },
+        );
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(ctx.commands.len(), 1);
     }
 }

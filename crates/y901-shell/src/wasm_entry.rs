@@ -13,7 +13,7 @@ use y901_backend_web::WasmRuntime;
 use y901_backend_web::WasmState;
 use y901_render::font_engine::MyFontEngine;
 use y901_runtime::Host;
-use y901_ui::{Command, DroppedFile, EventResult, Size, UiEvent};
+use y901_ui::{Command, DroppedFile, EventResult, Json, Size, UiEvent};
 
 /// 把 Rust panic 转成 `console.error`（**仅诊断用**）。
 ///
@@ -42,18 +42,116 @@ extern "C" {
 }
 
 thread_local! {
-    /// 当前页面的分享状态。
+    /// 当前页面启动的全部 runtime。
     ///
     /// 为何 `thread_local!` 而不是 `static Mutex`：wasm 单线程，`Rc` 不是 `Send`；
     /// `thread_local!` 既能存 `Rc`，也不需要锁。
-    /// 局限：**一个页面一个实例**，与 `www/index.html` 的单 canvas 约定一致。
-    static STATE: RefCell<Option<Rc<RefCell<WasmState>>>> = const { RefCell::new(None) };
+    /// 列表顺序同时定义"默认实例"：旧版无参探针读取第一个启动的 runtime。
+    static RUNTIMES: RefCell<Vec<Rc<RuntimeEntry>>> = const { RefCell::new(Vec::new()) };
+}
 
-    /// 浏览器验收用的事件探针状态。
-    ///
-    /// 只记录已经经过 `Host::event` 的**框架事件**，用来证明 DOM 事件 →
-    /// `RawEvent` → `UiEvent` → Host 的整条链路，而不是只观察 DOM。
-    static EVENT_PROBE: RefCell<EventProbeState> = const { RefCell::new(EventProbeState::new()) };
+/// 一个已启动的浏览器 runtime。
+struct RuntimeEntry {
+    /// 调用方指定的实例 id；同一页面唯一。
+    id: String,
+    /// 取得 canvas 时使用的 DOM id；用于阻止把同一 canvas 挂两次。
+    canvas_id: String,
+    state: Rc<RefCell<WasmState>>,
+    /// 只记录经过 Host 的框架事件。每个实例独立，避免多 canvas 串计数。
+    probe: Rc<RefCell<EventProbeState>>,
+}
+
+fn find_runtime(id: &str) -> Option<Rc<RuntimeEntry>> {
+    RUNTIMES.with(|slot| {
+        slot.borrow()
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(Rc::clone)
+    })
+}
+
+fn primary_runtime() -> Result<Rc<RuntimeEntry>, JsValue> {
+    RUNTIMES
+        .with(|slot| slot.borrow().first().map(Rc::clone))
+        .ok_or_else(|| JsValue::from_str("Y901: 尚未启动任何 runtime"))
+}
+
+fn runtime_by_id(id: &str) -> Result<Rc<RuntimeEntry>, JsValue> {
+    find_runtime(id).ok_or_else(|| JsValue::from_str(&format!("Y901: 找不到 runtime {id:?}")))
+}
+
+fn selected_runtime(instance_id: Option<&str>) -> Result<Rc<RuntimeEntry>, JsValue> {
+    match instance_id {
+        Some(id) => runtime_by_id(id),
+        None => primary_runtime(),
+    }
+}
+
+fn runtime_slot_is_taken(runtime_id: &str, canvas_id: &str) -> Result<(), JsValue> {
+    RUNTIMES.with(|slot| {
+        let runtimes = slot.borrow();
+        if runtimes.iter().any(|entry| entry.id == runtime_id) {
+            return Err(JsValue::from_str(&format!(
+                "Y901: runtime id 已存在：{runtime_id:?}"
+            )));
+        }
+        if runtimes.iter().any(|entry| entry.canvas_id == canvas_id) {
+            return Err(JsValue::from_str(&format!(
+                "Y901: canvas 已挂载 runtime：{canvas_id:?}"
+            )));
+        }
+        Ok(())
+    })
+}
+
+fn js_error_message(error: JsValue) -> String {
+    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+}
+
+/// 在创建任何 DOM 资源之前检查槽位，避免失败清理误删既有实例的 ARIA 容器。
+pub(crate) fn ensure_runtime_slot_free(runtime_id: &str, canvas_id: &str) -> Result<(), String> {
+    runtime_slot_is_taken(runtime_id, canvas_id).map_err(js_error_message)
+}
+
+fn register_runtime(entry: Rc<RuntimeEntry>) -> Result<(), JsValue> {
+    RUNTIMES.with(|slot| {
+        let mut runtimes = slot.borrow_mut();
+        if runtimes.iter().any(|existing| existing.id == entry.id) {
+            return Err(JsValue::from_str(&format!(
+                "Y901: runtime id 已存在：{:?}",
+                entry.id
+            )));
+        }
+        if runtimes
+            .iter()
+            .any(|existing| existing.canvas_id == entry.canvas_id)
+        {
+            return Err(JsValue::from_str(&format!(
+                "Y901: canvas 已挂载 runtime：{:?}",
+                entry.canvas_id
+            )));
+        }
+        runtimes.push(entry);
+        Ok(())
+    })
+}
+
+/// 把业务入口创建的 runtime 登记到同一注册表。
+///
+/// `create_runtime_on` 与演示入口 `y901_start_on` 共用这张表，因此重复
+/// runtime id / canvas、按实例探针和 `y901_dispose_instance` 都遵循同一套语义。
+pub(crate) fn register_external_runtime(
+    runtime_id: &str,
+    canvas_id: &str,
+    state: Rc<RefCell<WasmState>>,
+) -> Result<(), String> {
+    register_runtime(Rc::new(RuntimeEntry {
+        id: runtime_id.to_string(),
+        canvas_id: canvas_id.to_string(),
+        state,
+        probe: Rc::new(RefCell::new(EventProbeState::new())),
+    }))
+    .map_err(js_error_message)
 }
 
 #[derive(Debug)]
@@ -127,8 +225,26 @@ impl EventProbeState {
     }
 }
 
+fn command_name(cmd: &Command) -> &str {
+    match cmd {
+        Command::App { name, .. } => name.as_str(),
+        Command::Node { action, .. } => action.as_str(),
+    }
+}
+
+fn event_result_name(result: EventResult) -> &'static str {
+    match result {
+        EventResult::Ignored => "ignored",
+        EventResult::Handled => "handled",
+        EventResult::Redraw => "redraw",
+        EventResult::Relayout => "relayout",
+    }
+}
+
 /// 最小 host：只把命令吃掉，不做事（S1-b 只验证管线）。
-struct MinimalHost;
+struct MinimalHost {
+    probe: Rc<RefCell<EventProbeState>>,
+}
 
 impl Host for MinimalHost {
     fn idle(&mut self, _tree: &mut y901_ui::UiTree) {}
@@ -136,12 +252,9 @@ impl Host for MinimalHost {
     fn command(&mut self, tree: &mut y901_ui::UiTree, cmd: Command) -> bool {
         // **让命令可见**：之前这里无条件 `false`，点“保存”什么都不会发生，
         // 也看不出到底有没有命令到达。现在先打印，再按名字回应。
-        let name = match &cmd {
-            Command::App { name, .. } => name.as_str(),
-            Command::Node { action, .. } => action.as_str(),
-        };
+        let name = command_name(&cmd);
         console_log(&format!("[y901] command: {name} ({cmd:?})"));
-        EVENT_PROBE.with(|slot| slot.borrow_mut().record_command(name));
+        self.probe.borrow_mut().record_command(name);
         if let Command::App { name, args } = &cmd {
             if name == "composites.priority" {
                 let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
@@ -231,7 +344,7 @@ impl Host for MinimalHost {
     }
 
     fn event(&mut self, tree: &mut y901_ui::UiTree, ev: &UiEvent) -> EventResult {
-        EVENT_PROBE.with(|slot| slot.borrow_mut().record(ev));
+        self.probe.borrow_mut().record(ev);
 
         // 演示页把文件拖放结果写到状态行，浏览器 e2e 通过语义树回读。
         // 返回 `Ignored` 让事件继续按命中目标路由：这里只展示，不抢业务处理权。
@@ -271,7 +384,48 @@ impl Host for MinimalHost {
 /// 页面在 `www/index.html`（见 `docs/WASM.md` §3.2）。
 #[wasm_bindgen]
 pub fn y901_start() -> Result<(), JsValue> {
-    start_with(Box::new(|| crate::build_demo_page()))
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::build_demo_page),
+    )
+}
+
+/// **多 canvas 入口**：把默认演示页挂到指定 canvas / runtime 实例。
+///
+/// 这是演示与验收入口，不改变业务应用的扩展方式：生产应用仍可在自己的
+/// wasm 入口里创建多个 `WasmRuntime::new_with_id`。`instance_id` 必须唯一，
+/// 且只允许 ASCII 字母、数字、`_`、`-`。
+///
+/// 旧入口 `y901_start()` 保持完全兼容：它固定使用 `y901-canvas` 与历史 DOM id
+/// （`y901-ime` / `#y901-a11y`）。
+#[wasm_bindgen]
+pub fn y901_start_on(canvas_id: &str, instance_id: &str) -> Result<(), JsValue> {
+    if instance_id.is_empty() {
+        return Err(JsValue::from_str("Y901: y901_start_on 需要非空实例 id"));
+    }
+    start_with(
+        instance_id,
+        canvas_id,
+        instance_id,
+        Box::new(crate::build_demo_page),
+    )
+}
+
+/// **Web Tick 心跳验收入口**：挂载 Spinner / Skeleton 专用页。
+///
+/// Web 的 rAF 循环曾经只推进 `frame_step`、从不广播 `UiEvent::Tick`，
+/// 于是所有 `wants_tick()` 组件都停在首帧。本入口供 `www/ticks.html`
+/// 与 CDP `tick` 模式验证统一节拍、心跳计数和真实像素变化。
+#[wasm_bindgen]
+pub fn y901_start_ticks() -> Result<(), JsValue> {
+    start_with(
+        "ticks",
+        "y901-canvas",
+        "ticks",
+        Box::new(crate::demo::build_ticks_demo_page),
+    )
 }
 
 /// **无障碍验收专用入口**：与 `y901_start` 相同，但密码输入框是真正的密码模式。
@@ -281,7 +435,12 @@ pub fn y901_start() -> Result<(), JsValue> {
 #[cfg(feature = "a11y")]
 #[wasm_bindgen]
 pub fn y901_start_a11y() -> Result<(), JsValue> {
-    start_with(Box::new(|| crate::demo::build_a11y_demo_page()))
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_demo_page),
+    )
 }
 
 /// **复合集合控件验收入口**：TreeView + ListView 的真实浏览器键盘导航页面。
@@ -291,33 +450,58 @@ pub fn y901_start_a11y() -> Result<(), JsValue> {
 #[cfg(feature = "a11y")]
 #[wasm_bindgen]
 pub fn y901_start_collections() -> Result<(), JsValue> {
-    start_with(Box::new(|| crate::demo::build_collections_demo_page()))
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_collections_demo_page),
+    )
 }
 
 /// **Tabs 验收入口**：真实浏览器里的标签栏键盘与无障碍活动页签。
 #[cfg(feature = "a11y")]
 #[wasm_bindgen]
 pub fn y901_start_tabs() -> Result<(), JsValue> {
-    start_with(Box::new(|| crate::demo::build_tabs_demo_page()))
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_tabs_demo_page),
+    )
 }
 
 /// **组合控件验收入口**：ComboBox 下拉列表与 MenuBar 菜单。
 #[cfg(feature = "a11y")]
 #[wasm_bindgen]
 pub fn y901_start_composites() -> Result<(), JsValue> {
-    start_with(Box::new(|| crate::demo::build_composites_demo_page()))
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_composites_demo_page),
+    )
 }
 
 /// **浮层验收入口**：ContextMenu 与模态 Dialog 的真实浏览器键盘路径。
 #[cfg(feature = "a11y")]
 #[wasm_bindgen]
 pub fn y901_start_overlays() -> Result<(), JsValue> {
-    start_with(Box::new(|| crate::demo::build_overlays_demo_page()))
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_overlays_demo_page),
+    )
 }
 
-fn start_with(build: Box<dyn FnOnce() -> y901_ui::UiTree>) -> Result<(), JsValue> {
+fn start_with(
+    runtime_id: &str,
+    canvas_id: &str,
+    dom_instance_id: &str,
+    build: Box<dyn FnOnce() -> y901_ui::UiTree>,
+) -> Result<(), JsValue> {
     set_panic_hook();
-    EVENT_PROBE.with(|slot| *slot.borrow_mut() = EventProbeState::new());
+    runtime_slot_is_taken(runtime_id, canvas_id)?;
 
     let window = y901_backend_web::bindings::global_window()
         .ok_or_else(|| JsValue::from_str("Y901: 没有 window（不在浏览器里？）"))?;
@@ -325,20 +509,34 @@ fn start_with(build: Box<dyn FnOnce() -> y901_ui::UiTree>) -> Result<(), JsValue
         .document()
         .ok_or_else(|| JsValue::from_str("Y901: 没有 document"))?;
     let canvas = document
-        .get_element_by_id("y901-canvas")
-        .ok_or_else(|| JsValue::from_str("Y901: 页面需要 <canvas id=\"y901-canvas\">"))?
+        .get_element_by_id(canvas_id)
+        .ok_or_else(|| {
+            if canvas_id == "y901-canvas" {
+                JsValue::from_str("Y901: 页面需要 <canvas id=\"y901-canvas\">")
+            } else {
+                JsValue::from_str(&format!("Y901: 页面需要 <canvas id={canvas_id:?}>"))
+            }
+        })?
         .unchecked_into::<HtmlCanvasElement>();
 
-    let mut runtime =
-        WasmRuntime::new(canvas).map_err(|e| JsValue::from_str(&format!("Y901: {e}")))?;
-    // 先存下分享状态，供 `y901_font_loaded` 等入口使用。
+    let mut runtime = WasmRuntime::new_with_id(canvas, dom_instance_id)
+        .map_err(|e| JsValue::from_str(&format!("Y901: {e}")))?;
     let state = Rc::clone(&runtime.state);
-    STATE.with(|slot| *slot.borrow_mut() = Some(state));
+    let probe = Rc::new(RefCell::new(EventProbeState::new()));
 
-    let host = Box::new(MinimalHost);
+    let host = Box::new(MinimalHost {
+        probe: Rc::clone(&probe),
+    });
     runtime
         .run(host, build)
-        .map_err(|e| JsValue::from_str(&format!("Y901: {e}")))
+        .map_err(|e| JsValue::from_str(&format!("Y901: {e}")))?;
+
+    register_runtime(Rc::new(RuntimeEntry {
+        id: runtime_id.to_string(),
+        canvas_id: canvas_id.to_string(),
+        state,
+        probe,
+    }))
 }
 
 /// **验收用探针**：返回浏览器剪贴板缓存里的文本（`None` = 还没有内容）。
@@ -362,17 +560,192 @@ pub fn y901_clipboard_probe() -> Option<String> {
 /// 不是业务 API；页面自动化用完后不应依赖它。
 #[wasm_bindgen]
 pub fn y901_tree_probe() -> Result<String, JsValue> {
-    let state = STATE
-        .with(|slot| slot.borrow().clone())
-        .ok_or_else(|| JsValue::from_str("Y901: y901_start 尚未调用"))?;
-    let s = state
+    tree_probe(None)
+}
+
+/// 按实例读取语义树。多 canvas 验收必须用这个入口，避免读到"第一个实例"。
+#[wasm_bindgen]
+pub fn y901_tree_probe_for(instance_id: &str) -> Result<String, JsValue> {
+    tree_probe(Some(instance_id))
+}
+
+/// **开发者调试入口**：把语义树 action 安全投递给指定实例中的节点。
+///
+/// 只接受目标节点通过 [`y901_ui::Semantics::action`] 显式声明的动作；节点不存在、
+/// 动作未声明或参数不是合法 JSON 时返回 `ok=false` 的诊断对象，不抛异常、不 panic。
+/// 合法动作复用正常事件路径：`dispatch_to` → `drain_commands` → `Host::command`，
+/// 因此不会复制第二套命令路由语义。
+///
+/// 返回 JSON 形状：`{ ok, nodeId, action, result, handled, commands,
+/// commandCountBefore, commandCountAfter, lastCommand, error }`。
+/// 这是诊断 API，不是业务稳定契约。
+#[wasm_bindgen]
+pub fn y901_tree_action_for(
+    instance_id: &str,
+    node_id: &str,
+    action_name: &str,
+    args_json: &str,
+) -> Result<String, JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    let command_count_before = entry.probe.borrow().command_count;
+    let args = match parse_action_args(args_json) {
+        Ok(args) => args,
+        Err(error) => {
+            return Ok(tree_action_report(
+                node_id,
+                action_name,
+                false,
+                EventResult::Ignored,
+                &[],
+                command_count_before,
+                command_count_before,
+                "",
+                &error,
+            )
+            .dump());
+        }
+    };
+    let mut state = entry
+        .state
+        .try_borrow_mut()
+        .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    let mut commands = Vec::new();
+    let mut result = EventResult::Ignored;
+    let mut error = String::new();
+
+    {
+        let WasmState { tree, host, .. } = &mut *state;
+        let Some(tree) = tree.as_mut() else {
+            return Ok(tree_action_report(
+                node_id,
+                action_name,
+                false,
+                result,
+                &commands,
+                command_count_before,
+                command_count_before,
+                "",
+                "UI 树尚未安装",
+            )
+            .dump());
+        };
+        let Some(host) = host.as_mut() else {
+            return Ok(tree_action_report(
+                node_id,
+                action_name,
+                false,
+                result,
+                &commands,
+                command_count_before,
+                command_count_before,
+                "",
+                "Host 尚未安装",
+            )
+            .dump());
+        };
+        let host: &mut dyn Host = host.as_mut();
+        let semantics = tree.node_semantics(node_id);
+        if let Some(semantics) = semantics.as_ref() {
+            if let Some(spec) = semantics
+                .actions
+                .iter()
+                .find(|spec| spec.name == action_name)
+            {
+                if let Err(message) = spec.validate_args(&args) {
+                    error = message;
+                } else {
+                    result = tree.dispatch_to(
+                        node_id,
+                        &UiEvent::Action {
+                            name: action_name.to_string(),
+                            args,
+                        },
+                    );
+                    for command in tree.drain_commands() {
+                        commands.push(command_name(&command).to_string());
+                        let _ = host.command(tree, command);
+                    }
+                }
+            } else {
+                error = format!("节点 {node_id:?} 不声明 action {action_name:?}");
+            }
+        } else {
+            error = format!("找不到节点 {node_id:?}");
+        }
+    }
+    drop(state);
+
+    let probe = entry.probe.borrow();
+    Ok(tree_action_report(
+        node_id,
+        action_name,
+        error.is_empty(),
+        result,
+        &commands,
+        command_count_before,
+        probe.command_count,
+        probe.last_command.as_deref().unwrap_or(""),
+        &error,
+    )
+    .dump())
+}
+
+fn parse_action_args(args_json: &str) -> Result<Json, String> {
+    let text = args_json.trim();
+    if text.is_empty() {
+        return Ok(Json::Null);
+    }
+    Json::parse(text).map_err(|error| format!("action 参数不是合法 JSON：{error}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_action_report(
+    node_id: &str,
+    action_name: &str,
+    ok: bool,
+    result: EventResult,
+    commands: &[String],
+    command_count_before: u32,
+    command_count_after: u32,
+    last_command: &str,
+    error: &str,
+) -> Json {
+    Json::obj()
+        .set("ok", ok)
+        .set("nodeId", node_id)
+        .set("action", action_name)
+        .set("result", event_result_name(result))
+        .set("handled", result.is_handled())
+        .set(
+            "commands",
+            Json::Arr(
+                commands
+                    .iter()
+                    .map(|name| Json::from(name.as_str()))
+                    .collect(),
+            ),
+        )
+        .set("commandCountBefore", command_count_before)
+        .set("commandCountAfter", command_count_after)
+        .set("lastCommand", last_command)
+        .set("error", error)
+}
+
+fn tree_probe(instance_id: Option<&str>) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    Ok(tree_probe_json(&entry)?.dump())
+}
+
+fn tree_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
+    let s = entry
+        .state
         .try_borrow()
         .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
     let tree = s
         .tree
         .as_ref()
         .ok_or_else(|| JsValue::from_str("Y901: UI 树尚未安装"))?;
-    Ok(tree.snapshot_json().dump())
+    Ok(tree.snapshot_json())
 }
 
 /// **验收用探针**：返回当前上屏后端与最近一次上传策略。
@@ -382,16 +755,30 @@ pub fn y901_tree_probe() -> Result<String, JsValue> {
 /// 所以真实浏览器验收必须直接读这个探针。
 ///
 /// `renderer` 只会是 `webgl2` / `2d` / `none`；`lastPlan` 是 `skip` / `full` /
-/// `rects:N`。启用 `webgl` feature 时额外返回 `webglError`（空串 = 初始化成功）。
+/// `rects:N`。启用 `webgl` feature 时额外返回 `webglError`（空串 = 初始化成功）
+/// 与上下文状态：`webglContextLost` / `webglLostEvents` / `webglRestoredEvents` /
+/// `webglRebuilds`。
 #[wasm_bindgen]
 pub fn y901_renderer_probe() -> Result<String, JsValue> {
-    use y901_backend_web::present::UploadPlan;
-    use y901_ui::Json;
+    renderer_probe(None)
+}
 
-    let state = STATE
-        .with(|slot| slot.borrow().clone())
-        .ok_or_else(|| JsValue::from_str("Y901: y901_start 尚未调用"))?;
-    let s = state
+/// 按实例读取渲染器/上传状态。
+#[wasm_bindgen]
+pub fn y901_renderer_probe_for(instance_id: &str) -> Result<String, JsValue> {
+    renderer_probe(Some(instance_id))
+}
+
+fn renderer_probe(instance_id: Option<&str>) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    Ok(renderer_probe_json(&entry)?.dump())
+}
+
+fn renderer_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
+    use y901_backend_web::present::UploadPlan;
+
+    let s = entry
+        .state
         .try_borrow()
         .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
 
@@ -419,9 +806,15 @@ pub fn y901_renderer_probe() -> Result<String, JsValue> {
         .set("webglFeature", cfg!(feature = "webgl"));
     #[cfg(feature = "webgl")]
     {
-        probe = probe.set("webglError", s.present.webgl_error().unwrap_or(""));
+        let status = s.present.webgl_context_status().unwrap_or_default();
+        probe = probe
+            .set("webglError", s.present.webgl_error().unwrap_or(""))
+            .set("webglContextLost", status.lost)
+            .set("webglLostEvents", status.lost_events)
+            .set("webglRestoredEvents", status.restored_events)
+            .set("webglRebuilds", status.rebuilds);
     }
-    Ok(probe.dump())
+    Ok(probe)
 }
 
 /// **验收/宿主入口**：请求进入或退出 Y901 canvas 的浏览器全屏。
@@ -431,10 +824,19 @@ pub fn y901_renderer_probe() -> Result<String, JsValue> {
 /// 通过 [`y901_fullscreen_probe`] 读取。
 #[wasm_bindgen]
 pub fn y901_set_fullscreen(on: bool) -> Result<(), JsValue> {
-    let state = STATE
-        .with(|slot| slot.borrow().clone())
-        .ok_or_else(|| JsValue::from_str("Y901: y901_start 尚未调用"))?;
-    let s = state
+    set_fullscreen_for(None, on)
+}
+
+/// 按实例请求全屏。Fullscreen 本身是 document 级资源，但错误/状态读取仍按实例入口。
+#[wasm_bindgen]
+pub fn y901_set_fullscreen_for(instance_id: &str, on: bool) -> Result<(), JsValue> {
+    set_fullscreen_for(Some(instance_id), on)
+}
+
+fn set_fullscreen_for(instance_id: Option<&str>, on: bool) -> Result<(), JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let s = entry
+        .state
         .try_borrow()
         .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
     s.set_fullscreen(on)
@@ -444,20 +846,30 @@ pub fn y901_set_fullscreen(on: bool) -> Result<(), JsValue> {
 /// **验收用探针**：读取 Fullscreen API 的支持、当前状态与最近异步错误。
 #[wasm_bindgen]
 pub fn y901_fullscreen_probe() -> Result<String, JsValue> {
-    use y901_ui::Json;
+    fullscreen_probe(None)
+}
 
-    let state = STATE
-        .with(|slot| slot.borrow().clone())
-        .ok_or_else(|| JsValue::from_str("Y901: y901_start 尚未调用"))?;
-    let s = state
+/// 按实例读取 Fullscreen API 状态。
+#[wasm_bindgen]
+pub fn y901_fullscreen_probe_for(instance_id: &str) -> Result<String, JsValue> {
+    fullscreen_probe(Some(instance_id))
+}
+
+fn fullscreen_probe(instance_id: Option<&str>) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    Ok(fullscreen_probe_json(&entry)?.dump())
+}
+
+fn fullscreen_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
+    let s = entry
+        .state
         .try_borrow()
         .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
     let status = s.fullscreen_status();
     Ok(Json::obj()
         .set("supported", status.supported)
         .set("active", status.active)
-        .set("error", status.error.unwrap_or_default())
-        .dump())
+        .set("error", status.error.unwrap_or_default()))
 }
 
 /// **验收用探针**：返回经 Host 处理的键盘/指针/拖放事件摘要。
@@ -467,53 +879,208 @@ pub fn y901_fullscreen_probe() -> Result<String, JsValue> {
 /// 而不是仅停留在 DOM 监听器里。
 #[wasm_bindgen]
 pub fn y901_event_probe() -> Result<String, JsValue> {
-    use y901_ui::Json;
+    event_probe(None)
+}
 
-    let (focus, focus_order_len) = STATE.with(|slot| {
-        let Some(state) = slot.borrow().clone() else {
-            return (String::new(), 0);
-        };
-        let Ok(state) = state.try_borrow() else {
-            return (String::new(), 0);
-        };
+/// 按实例读取经过 Host 的事件计数。
+#[wasm_bindgen]
+pub fn y901_event_probe_for(instance_id: &str) -> Result<String, JsValue> {
+    event_probe(Some(instance_id))
+}
+
+fn event_probe(instance_id: Option<&str>) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    Ok(event_probe_json(&entry)?.dump())
+}
+
+fn event_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
+    let (focus, focus_order_len) = {
+        let state = entry
+            .state
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
         let Some(tree) = state.tree.as_ref() else {
-            return (String::new(), 0);
+            return Err(JsValue::from_str("Y901: UI 树尚未安装"));
         };
         (
             tree.focus().unwrap_or_default().to_string(),
             tree.focus_order_len(),
         )
-    });
+    };
 
-    EVENT_PROBE.with(|slot| {
-        let p = slot.borrow();
-        let files = p
-            .last_files
-            .iter()
-            .map(|f| {
-                Json::obj()
-                    .set("name", f.name.clone())
-                    .set("size", f.size)
-                    .set("mime", f.mime.clone())
-            })
-            .collect::<Vec<_>>();
-        Ok(Json::obj()
-            .set("keyDown", p.key_down)
-            .set("keyRepeat", p.key_repeat)
-            .set("keyUp", p.key_up)
-            .set("lastKey", p.last_key.clone().unwrap_or_default())
-            .set("mouseDown", p.mouse_down)
-            .set("mouseUp", p.mouse_up)
-            .set("mouseMove", p.mouse_move)
-            .set("wheel", p.wheel)
-            .set("wheelDelta", p.last_wheel_delta)
-            .set("commandCount", p.command_count)
-            .set("lastCommand", p.last_command.clone().unwrap_or_default())
-            .set("focus", focus)
-            .set("focusOrderLen", focus_order_len)
-            .set("dropCount", p.drop_count)
-            .set("files", files)
-            .dump())
+    let p = entry
+        .probe
+        .try_borrow()
+        .map_err(|_| JsValue::from_str("Y901: 事件探针被重入借用"))?;
+    let files = p
+        .last_files
+        .iter()
+        .map(|f| {
+            Json::obj()
+                .set("name", f.name.clone())
+                .set("size", f.size)
+                .set("mime", f.mime.clone())
+        })
+        .collect::<Vec<_>>();
+    Ok(Json::obj()
+        .set("keyDown", p.key_down)
+        .set("keyRepeat", p.key_repeat)
+        .set("keyUp", p.key_up)
+        .set("lastKey", p.last_key.clone().unwrap_or_default())
+        .set("mouseDown", p.mouse_down)
+        .set("mouseUp", p.mouse_up)
+        .set("mouseMove", p.mouse_move)
+        .set("wheel", p.wheel)
+        .set("wheelDelta", p.last_wheel_delta)
+        .set("commandCount", p.command_count)
+        .set("lastCommand", p.last_command.clone().unwrap_or_default())
+        .set("focus", focus)
+        .set("focusOrderLen", focus_order_len)
+        .set("dropCount", p.drop_count)
+        .set("files", files))
+}
+
+/// **开发者调试入口**：开关指定实例的分阶段采样。
+///
+/// 关闭状态只保留轻量的帧观测与原始输入累计；打开后才每帧采集
+/// `RenderStats`。该 API 面向框架开发调试，schema 与字段名可能随版本调整，
+/// 不是业务稳定接口。
+#[wasm_bindgen]
+pub fn y901_debug_set_enabled(on: bool) -> Result<(), JsValue> {
+    set_debug_enabled(None, on)
+}
+
+/// 按实例开关开发者分阶段采样。
+#[wasm_bindgen]
+pub fn y901_debug_set_enabled_for(instance_id: &str, on: bool) -> Result<(), JsValue> {
+    set_debug_enabled(Some(instance_id), on)
+}
+
+fn set_debug_enabled(instance_id: Option<&str>, on: bool) -> Result<(), JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let mut s = entry
+        .state
+        .try_borrow_mut()
+        .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    s.set_debug_stats_enabled(on);
+    Ok(())
+}
+
+/// **开发者调试入口**：返回当前实例的统一诊断快照（JSON）。
+///
+/// 聚合实例信息、语义树摘要、渲染器 / 上传策略、原始输入计数、演示 Host
+/// 事件探针、Fullscreen 状态，以及按需开启的最近一帧分阶段统计。
+/// 这是诊断 API，不承诺业务兼容性。
+#[wasm_bindgen]
+pub fn y901_debug_snapshot() -> Result<String, JsValue> {
+    debug_snapshot(None)
+}
+
+/// 按实例返回统一诊断快照。
+#[wasm_bindgen]
+pub fn y901_debug_snapshot_for(instance_id: &str) -> Result<String, JsValue> {
+    debug_snapshot(Some(instance_id))
+}
+
+fn debug_snapshot(instance_id: Option<&str>) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    Ok(debug_snapshot_json(&entry)?.dump())
+}
+
+fn debug_snapshot_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
+    let instance = instance_summary_json(entry)?;
+    let tree = tree_summary_json(entry)?;
+    let renderer = renderer_probe_json(entry)?;
+    let fullscreen = fullscreen_probe_json(entry)?;
+    let host_events = event_probe_json(entry)?;
+    let debug = {
+        let s = entry
+            .state
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+        s.debug
+            .to_json()
+            .set("ticks", s.tick_count)
+            .set("tickPeriodMs", s.last_tick_period_ms)
+            .set("tickElapsedMs", s.tick_elapsed_ms)
+    };
+    Ok(Json::obj()
+        .set("schemaVersion", 1u16)
+        .set("instance", instance)
+        .set("tree", tree)
+        .set("renderer", renderer)
+        .set("fullscreen", fullscreen)
+        .set("hostEvents", host_events)
+        .set("debug", debug)
+        .set("runtimes", runtimes_json()))
+}
+
+fn instance_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
+    let s = entry
+        .state
+        .try_borrow()
+        .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    #[cfg(feature = "a11y")]
+    let aria_enabled = s.aria.is_some();
+    #[cfg(not(feature = "a11y"))]
+    let aria_enabled = false;
+    Ok(Json::obj()
+        .set("runtimeId", entry.id.clone())
+        .set("canvasId", entry.canvas_id.clone())
+        .set("instanceId", s.instance_id.clone())
+        .set("imeId", s.ime_id.clone())
+        .set("treeInstalled", s.tree.is_some())
+        .set("hostInstalled", s.host.is_some())
+        .set("ariaEnabled", aria_enabled))
+}
+
+fn tree_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
+    let s = entry
+        .state
+        .try_borrow()
+        .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    let tree = s
+        .tree
+        .as_ref()
+        .ok_or_else(|| JsValue::from_str("Y901: UI 树尚未安装"))?;
+    let viewport = tree.viewport();
+    let dirty = tree.dirty();
+    Ok(Json::obj()
+        .set("nodeCount", tree.node_count())
+        .set("focus", tree.focus().unwrap_or_default())
+        .set("focusOrderLen", tree.focus_order_len())
+        .set("tickSubscribers", tree.tick_subscribers())
+        .set(
+            "viewport",
+            Json::obj()
+                .set("width", viewport.w as f64)
+                .set("height", viewport.h as f64),
+        )
+        .set("dirtyFull", dirty.is_full())
+        .set("dirtyRects", dirty.len()))
+}
+
+/// **开发者调试入口**：列出当前页面已注册的 runtime。
+///
+/// 只返回稳定的 id / canvas 映射，便于调试页切换实例；不读取 UI 树，
+/// 因此不会与正在执行的帧争用 `RefCell`。
+#[wasm_bindgen]
+pub fn y901_debug_runtimes() -> String {
+    runtimes_json().dump()
+}
+
+fn runtimes_json() -> Json {
+    RUNTIMES.with(|slot| {
+        Json::Arr(
+            slot.borrow()
+                .iter()
+                .map(|entry| {
+                    Json::obj()
+                        .set("runtimeId", entry.id.clone())
+                        .set("canvasId", entry.canvas_id.clone())
+                })
+                .collect(),
+        )
     })
 }
 
@@ -524,12 +1091,19 @@ pub fn y901_event_probe() -> Result<String, JsValue> {
 /// 预编辑串清空。这个函数只读，不派发事件，也不修改控件。
 #[wasm_bindgen]
 pub fn y901_text_input_probe(id: &str) -> Result<String, JsValue> {
-    use y901_ui::Json;
+    text_input_probe(None, id)
+}
 
-    let state = STATE
-        .with(|slot| slot.borrow().clone())
-        .ok_or_else(|| JsValue::from_str("Y901: y901_start 尚未调用"))?;
-    let mut s = state
+/// 按实例读取 `TextInput` 的正文、预编辑串和焦点状态。
+#[wasm_bindgen]
+pub fn y901_text_input_probe_for(instance_id: &str, id: &str) -> Result<String, JsValue> {
+    text_input_probe(Some(instance_id), id)
+}
+
+fn text_input_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let mut s = entry
+        .state
         .try_borrow_mut()
         .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
     let tree = s
@@ -552,27 +1126,60 @@ pub fn y901_text_input_probe(id: &str) -> Result<String, JsValue> {
 /// 为何这么分工：`fetch` 是 Promise，而 `wasm-bindgen-futures` 与本仓 `wasm-bindgen`
 /// 版本不配对（`JsFuture::from(JsValue)` 不满足 trait bound）。把异步留在
 /// JS（浏览器最擅长的地方），Rust 只同步接字节，**零异步依赖**。
-/// **拆除当前页面的 runtime**（热重启 / 测试重载前调用）。
+/// **拆除指定 runtime**。
 ///
-/// 做三件事：取消排队的 rAF、卸掉所有 DOM 监听器与隐藏 input、
-/// 把全局 `STATE` 置回 `None`。之后可以安全地再调一次 `y901_start()`。
-///
-/// **不调它会怎样**：旧 runtime 的帧循环仍在跑，监听器也还挂着，
-/// 两把帧循环会同时向同一个 canvas 推像素（并且每次重启都多一个隐藏 input）。
+/// 只取消该实例的 rAF、DOM 监听器、IME 元素和 ARIA 容器；其他 canvas 继续运行。
+/// 返回 `false` = 指定实例不存在。
 #[wasm_bindgen]
-pub fn y901_dispose() {
-    EVENT_PROBE.with(|slot| *slot.borrow_mut() = EventProbeState::new());
-    let state = STATE.with(|s| s.borrow_mut().take());
-    if let Some(rc) = state {
-        if let Ok(mut st) = rc.try_borrow_mut() {
-            st.dispose();
-        }
+pub fn y901_dispose_instance(instance_id: &str) -> bool {
+    let entry = RUNTIMES.with(|slot| {
+        let mut runtimes = slot.borrow_mut();
+        let position = runtimes.iter().position(|entry| entry.id == instance_id);
+        position.map(|index| runtimes.remove(index))
+    });
+    let Some(entry) = entry else {
+        return false;
+    };
+    if let Ok(mut state) = entry.state.try_borrow_mut() {
+        state.dispose();
     }
+    let empty = RUNTIMES.with(|slot| slot.borrow().is_empty());
+    if empty {
+        y901_backend_web::web_clipboard::reset();
+    }
+    true
 }
 
+/// **拆除当前页面的全部 runtime**（热重启 / 测试重载前调用）。
+///
+/// 做三件事：取消每个实例排队的 rAF、卸掉其 DOM 监听器 / 隐藏 input / ARIA 容器，
+/// 清空运行时注册表。全部拆除后才重置浏览器全局剪贴板缓存，避免误伤仍存活的实例。
 #[wasm_bindgen]
-/// 真字体就绪回调（由页面的 `fetch` 完成后调用）。
+pub fn y901_dispose() {
+    let entries = RUNTIMES.with(|slot| slot.borrow_mut().drain(..).collect::<Vec<_>>());
+    for entry in entries {
+        if let Ok(mut state) = entry.state.try_borrow_mut() {
+            state.dispose();
+        }
+    }
+    y901_backend_web::web_clipboard::reset();
+}
+
+/// 真字体就绪回调（旧单实例入口；作用于默认实例）。
+#[wasm_bindgen]
 pub fn y901_font_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    install_font(&entry, bytes)
+}
+
+/// 按实例安装真字体。多 canvas 页面应分别调用，避免只更新其中一个。
+#[wasm_bindgen]
+pub fn y901_font_loaded_for(instance_id: &str, bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    install_font(&entry, bytes)
+}
+
+fn install_font(entry: &RuntimeEntry, bytes: Vec<u8>) -> Result<(), JsValue> {
     // 与 `WasmFontEngine` 的格子保持一致：字号 16，cell 8x16。
     let cell = Size::new(8.0, 16.0);
     let bytes_len = bytes.len();
@@ -584,9 +1191,6 @@ pub fn y901_font_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
         }
     };
 
-    let state = STATE
-        .with(|slot| slot.borrow().clone())
-        .ok_or_else(|| JsValue::from_str("Y901: y901_start 尚未调用"))?;
     // 先把真字体的度量打出来（诊断用，之后可删）。
     let real_cell = Size::new(engine.cell_width(), engine.cell_height());
     console_log(&format!(
@@ -594,7 +1198,8 @@ pub fn y901_font_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
         real_cell.w, real_cell.h, cell.w, cell.h
     ));
 
-    let mut s = state
+    let mut s = entry
+        .state
         .try_borrow_mut()
         .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
 

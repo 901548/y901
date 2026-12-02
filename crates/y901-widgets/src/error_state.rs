@@ -107,15 +107,11 @@ impl Widget for ErrorState {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        if let UiEvent::MouseUp { pos, .. } = event {
-            if self.action.is_some() && self.action_rect.contains(*pos) {
-                if let Some((_, cmd)) = self.action.as_ref() {
-                    ctx.emit_command(crate::command_with_args(cmd, y901_ui::json::Json::Null));
-                }
-                return EventResult::Redraw;
-            }
+        match event {
+            UiEvent::MouseUp { pos, .. } if self.action_rect.contains(*pos) => self.retry(ctx),
+            UiEvent::Action { name, .. } if name == "retry" => self.retry(ctx),
+            _ => EventResult::Ignored,
         }
-        EventResult::Ignored
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -193,12 +189,25 @@ impl Widget for ErrorState {
             .label(self.title.clone())
             .prop("kind", "error")
             // 错误提示属于"打断式"播报。
-            .live(y901_ui::LiveRegion::Assertive)
-            .action("retry");
+            .live(y901_ui::LiveRegion::Assertive);
+        if self.action.is_some() {
+            s = s.action("retry");
+        }
         if let Some(d) = self.description.as_ref() {
             s = s.description(d.clone());
         }
         s
+    }
+}
+
+impl ErrorState {
+    fn retry(&mut self, ctx: &mut EventCtx) -> EventResult {
+        let Some((_, cmd)) = self.action.as_ref() else {
+            return EventResult::Ignored;
+        };
+        let command = crate::command_with_args(cmd, y901_ui::json::Json::Null);
+        ctx.emit_command(command);
+        EventResult::Redraw
     }
 }
 
@@ -259,6 +268,24 @@ mod tests {
                 button: y901_ui::MouseButton::Left,
             },
         );
+        assert_eq!(ctx.commands.len(), 1);
+    }
+
+    #[test]
+    fn retry_action_uses_the_same_command_path_as_the_button() {
+        let mut e = ErrorState::new("e", "t").action(
+            "重试",
+            y901_ui::Command::app("error_state:activate", y901_ui::json::Json::Null),
+        );
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        let result = e.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "retry".to_string(),
+                args: y901_ui::json::Json::Null,
+            },
+        );
+        assert_eq!(result, EventResult::Redraw);
         assert_eq!(ctx.commands.len(), 1);
     }
 }

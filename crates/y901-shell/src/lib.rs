@@ -62,15 +62,7 @@ pub fn create_runtime() -> Box<dyn PlatformRuntime> {
     // **wasm32**：从页面约定 id 取 canvas（见 `docs/WASM.md` §3.2），再建浏览器运行时。
     #[cfg(target_arch = "wasm32")]
     {
-        use wasm_bindgen::JsCast;
-        let window = y901_backend_web::bindings::global_window()
-            .expect("Y901: 没有 window（不在浏览器里？）");
-        let document = window.document().expect("Y901: 没有 document");
-        let canvas = document
-            .get_element_by_id("y901-canvas")
-            .expect("Y901: 页面需要 <canvas id=\"y901-canvas\">")
-            .unchecked_into::<y901_backend_web::bindings::HtmlCanvasElement>();
-        Box::new(y901_backend_web::WasmRuntime::new(canvas).expect("Y901: 创建浏览器运行时失败"))
+        Box::new(web_runtime("y901-canvas", "").expect("Y901: 创建默认浏览器运行时失败"))
     }
 
     #[cfg(all(
@@ -80,6 +72,54 @@ pub fn create_runtime() -> Box<dyn PlatformRuntime> {
     {
         Box::new(UnsupportedRuntime)
     }
+}
+
+/// 在浏览器里把一个指定 canvas 挂成新的 runtime 实例。
+///
+/// 这是业务层的多实例入口：调用方按自己的布局取 `canvas_id`，并给每个实例一个
+/// 唯一的 `instance_id`（只允许 ASCII 字母、数字、`_`、`-`）。不同实例拥有独立的
+/// IME 元素、事件缓冲、ARIA 容器、Fullscreen 错误槽和 rAF 生命周期，剪贴板仍按
+/// 浏览器文档共享。
+///
+/// 旧单实例入口 [`create_runtime`] 保持原约定：`y901-canvas` + 历史 DOM id。
+#[cfg(target_arch = "wasm32")]
+pub fn create_runtime_on(
+    canvas_id: &str,
+    instance_id: &str,
+) -> Result<Box<dyn PlatformRuntime>, String> {
+    if canvas_id.is_empty() {
+        return Err("canvas id 不能为空".to_string());
+    }
+    if instance_id.is_empty() {
+        return Err("多实例入口需要非空 instance id".to_string());
+    }
+    crate::wasm_entry::ensure_runtime_slot_free(instance_id, canvas_id)?;
+    let runtime = web_runtime(canvas_id, instance_id)?;
+    crate::wasm_entry::register_external_runtime(
+        instance_id,
+        canvas_id,
+        std::rc::Rc::clone(&runtime.state),
+    )?;
+    Ok(Box::new(runtime))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_runtime(
+    canvas_id: &str,
+    instance_id: &str,
+) -> Result<y901_backend_web::WasmRuntime, String> {
+    use wasm_bindgen::JsCast;
+
+    let window = y901_backend_web::bindings::global_window()
+        .ok_or_else(|| "没有 window（不在浏览器里？）".to_string())?;
+    let document = window
+        .document()
+        .ok_or_else(|| "没有 document".to_string())?;
+    let canvas = document
+        .get_element_by_id(canvas_id)
+        .ok_or_else(|| format!("页面需要 <canvas id={canvas_id:?}>"))?
+        .unchecked_into::<y901_backend_web::bindings::HtmlCanvasElement>();
+    y901_backend_web::WasmRuntime::new_with_id(canvas, instance_id)
 }
 
 /// 未实现平台的运行时：不 panic，只报错。

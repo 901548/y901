@@ -1,0 +1,218 @@
+<#
+.SYNOPSIS
+  Optional Firefox/WebKit Web smoke using Playwright.
+
+.DESCRIPTION
+  Builds the default, a11y and webgl wasm packages, starts a local static
+  server, then runs scripts/web-playwright-smoke.mjs.
+
+  This is separate from scripts/web-smoke.ps1, which remains the Chrome/CDP
+  release evidence path. Playwright is intentionally not a Rust gate
+  dependency and is not installed by this script.
+
+  Prerequisites:
+    npm exec --yes --package=playwright -- playwright install firefox webkit
+
+  On Windows, Playwright WebKit is a MiniBrowser build. It is useful for
+  engine-level compatibility, but it is not Safari/macOS acceptance.
+
+.EXAMPLE
+  pwsh -File scripts/web-cross-browser.ps1
+  pwsh -File scripts/web-cross-browser.ps1 -Browsers firefox
+  pwsh -File scripts/web-cross-browser.ps1 -SkipBuild -KeepServer
+#>
+[CmdletBinding()]
+param(
+    [string]$Browsers = 'firefox,webkit',
+    [switch]$SkipBuild,
+    [switch]$KeepServer
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+function Write-Step([string]$Message) {
+    Write-Output "[web-cross-browser] $Message"
+}
+
+function Find-WasmBindgen {
+    $candidate = $env:WASM_BINDGEN
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+        return $candidate
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA '.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe'),
+        (Join-Path $env:LOCALAPPDATA '.wasm-pack\wasm-bindgen-cargo-install-0.2.129\wasm-bindgen.exe'),
+        (Join-Path $env:USERPROFILE '.wasm-pack\wasm-bindgen-cargo-install-0.2.129\wasm-bindgen.exe')
+    )
+    $candidate = $candidates | Where-Object { Test-Path -LiteralPath $_ } |
+        Select-Object -First 1
+    if ($candidate) {
+        return $candidate
+    }
+    return (Get-Command wasm-bindgen -ErrorAction SilentlyContinue).Source
+}
+
+function Find-PlaywrightModule {
+    if ($env:PLAYWRIGHT_MODULE -and
+        (Test-Path -LiteralPath $env:PLAYWRIGHT_MODULE)) {
+        return [IO.Path]::GetFullPath($env:PLAYWRIGHT_MODULE)
+    }
+
+    $candidates = @(
+        (Join-Path $root 'node_modules\playwright\index.mjs')
+    )
+    $npm = (Get-Command npm -ErrorAction SilentlyContinue).Source
+    if ($npm) {
+        $globalRoot = & npm root -g 2>$null | Select-Object -Last 1
+        if ($globalRoot) {
+            $candidates += Join-Path $globalRoot.Trim() 'playwright\index.mjs'
+        }
+        $cacheRoot = & npm config get cache 2>$null | Select-Object -Last 1
+        if ($cacheRoot) {
+            $npxRoot = Join-Path $cacheRoot.Trim() '_npx'
+            if (Test-Path -LiteralPath $npxRoot) {
+                foreach ($entry in (Get-ChildItem -LiteralPath $npxRoot -Directory)) {
+                    $candidates += Join-Path $entry.FullName 'node_modules\playwright\index.mjs'
+                }
+            }
+        }
+    }
+
+    return $candidates |
+        Where-Object { Test-Path -LiteralPath $_ } |
+        Select-Object -First 1
+}
+
+function Test-PlaywrightBrowser([string]$Name) {
+    $rootDir = Join-Path $env:LOCALAPPDATA 'ms-playwright'
+    if (-not (Test-Path -LiteralPath $rootDir)) {
+        return $false
+    }
+    return [bool](Get-ChildItem -LiteralPath $rootDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "$Name-*" } |
+        Select-Object -First 1)
+}
+
+function Build-Package([string]$Feature, [string]$OutputDir) {
+    $cargoArgs = @(
+        'build', '-p', 'y901-shell', '--release',
+        '--target', 'wasm32-unknown-unknown', '--offline'
+    )
+    if ($Feature) {
+        $cargoArgs += @('--features', $Feature)
+    }
+    Write-Step "cargo $($cargoArgs -join ' ')"
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & cargo @cargoArgs 2>&1 | Select-Object -Last 4
+    $cargoExit = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    if ($cargoExit -ne 0) {
+        throw "cargo build failed (exit $cargoExit)"
+    }
+
+    Write-Step "wasm-bindgen -> $OutputDir"
+    $ErrorActionPreference = 'Continue'
+    & $script:Bindgen 'target\wasm32-unknown-unknown\release\y901_shell.wasm' `
+        '--target' 'web' '--out-dir' $OutputDir 2>&1 | Select-Object -Last 2
+    $bindgenExit = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    if ($bindgenExit -ne 0) {
+        throw "wasm-bindgen failed for $OutputDir (exit $bindgenExit)"
+    }
+}
+
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $node) {
+    throw 'Node.js >= 22 is required'
+}
+
+$script:Bindgen = Find-WasmBindgen
+if (-not $script:Bindgen) {
+    throw 'wasm-bindgen CLI not found; set WASM_BINDGEN or install wasm-bindgen-cli 0.2.129'
+}
+
+$module = Find-PlaywrightModule
+if (-not $module) {
+    Write-Step 'SKIP: Playwright module not found (not a pass)'
+    Write-Step 'Install with: npm exec --yes --package=playwright -- playwright install firefox webkit'
+    exit 0
+}
+$env:PLAYWRIGHT_MODULE = $module
+Write-Step "Playwright module: $module"
+
+$requested = $Browsers.Split(',') | ForEach-Object { $_.Trim().ToLowerInvariant() } |
+    Where-Object { $_ }
+$missing = @($requested | Where-Object { -not (Test-PlaywrightBrowser $_) })
+if ($missing.Count -gt 0) {
+    Write-Step "SKIP: missing Playwright browser builds: $($missing -join ', ') (not a pass)"
+    Write-Step 'Install with: npm exec --yes --package=playwright -- playwright install firefox webkit'
+    exit 0
+}
+
+if (-not $SkipBuild) {
+    Build-Package '' 'www\pkg'
+    Build-Package 'a11y' 'www\pkg-a11y'
+    Build-Package 'webgl' 'www\pkg-webgl'
+} else {
+    foreach ($dir in @('www\pkg', 'www\pkg-a11y', 'www\pkg-webgl')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $dir 'y901_shell.js'))) {
+            throw "missing $dir/y901_shell.js; rerun without -SkipBuild"
+        }
+    }
+}
+
+$python = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $python) {
+    throw 'Python is required to serve www/'
+}
+$port = 8900 + (Get-Random -Maximum 200)
+$server = Start-Process -FilePath $python `
+    -ArgumentList '-m', 'http.server', "$port", '--bind', '127.0.0.1' `
+    -WorkingDirectory (Join-Path $root 'www') -PassThru -WindowStyle Hidden
+
+try {
+    $deadline = (Get-Date).AddSeconds(10)
+    $ready = $false
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing `
+                -Uri "http://127.0.0.1:$port/interaction.html" -TimeoutSec 1
+            if ($response.StatusCode -eq 200) {
+                $ready = $true
+                break
+            }
+        } catch {
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    if (-not $ready) {
+        throw "static server did not start on port $port"
+    }
+
+    $outputDir = Join-Path $root 'target\web-cross-browser'
+    Write-Step "Run browsers=$($requested -join ',') base=http://127.0.0.1:$port"
+    $nodeArgs = @(
+        'scripts\web-playwright-smoke.mjs',
+        "--base-url=http://127.0.0.1:$port",
+        "--browsers=$($requested -join ',')",
+        "--output-dir=$outputDir"
+    )
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $node @nodeArgs 2>&1
+    $nodeExit = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    if ($nodeExit -ne 0) {
+        throw "Playwright smoke failed (exit $nodeExit)"
+    }
+    Write-Step 'PASS'
+} finally {
+    if (-not $KeepServer) {
+        Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Step "server kept at http://127.0.0.1:$port (PID $($server.Id))"
+    }
+}

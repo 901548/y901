@@ -1,8 +1,9 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-01（Asia/Shanghai）** · `v0.7.1`（**已发布**）
+> 最后更新：**2026-12-02（Asia/Shanghai）** · 工作树 `0.8.0`（**发布候选，未提交**）；crates.io 最新 `0.7.1`
 > 交接人：上一轮 agent · 交接对象：接手的你
-> **这份文档是唯一入口**：读完它 + 跑完 §4 的四条命令，你就掌握了全部当前情况。
+> **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
+> 你就掌握了全部当前情况。
 
 ---
 
@@ -10,34 +11,245 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | `0.7.1`（12 个 crate 已发布且未 yank；tag `v0.7.1`） | crates.io API、`docs/evidence/numbers.txt` |
-| Windows 测试 | **1548 passed / 0 failed / 71 ignored / 225 targets** | `pwsh -File scripts/test-count.ps1` |
-| `--include-ignored` 全量 | **1619 passed / 0 failed** | `numbers.txt` 的 `include_ignored=` |
-| Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **23+2 ignored** / AT-SPI **59+1 doctest**；全量 **1507 passed / 35 ignored / 225 targets**） | `docs/evidence/cross-platform/linux-verify-2026-12-01.log` |
-| 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / doc 数字 / audit；0 漏洞） | 2026-12-01 最终实跑 |
-| wasm release 体积 | **498,774 B**（预算 1,048,576 B；基线 489,759 B） | gate 的 wasm 步骤 |
+| 版本 | 工作树 `0.8.0`（发布候选）；crates.io 最新 `0.7.1`（12 个 crate 已发布且未 yank；tag `v0.7.1`） | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| Windows 测试 | **1578 passed / 0 failed / 71 ignored / 225 targets** | `pwsh -File scripts/test-count.ps1` |
+| `--include-ignored` 全量 | **1649 passed / 0 failed** | `numbers.txt` 的 `include_ignored=` |
+| Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **23+2 ignored** / AT-SPI **59+1 doctest**；全量 **1537 passed / 35 ignored / 225 targets**） | `docs/evidence/cross-platform/linux-verify-2026-12-02.log` |
+| Web 跨浏览器 | **Firefox 159.0 全 PASS（含 Fullscreen 进入/退出与 ARIA 节点激活）；WebKit 27.2 除“框架写系统剪贴板”SKIP 外 PASS（含 Fullscreen 进入/退出与 ARIA 节点激活）**（MiniBrowser，不是 Safari；无手势拒绝仅 Chrome/CDP 覆盖） | `docs/evidence/cross-platform/web-cross-browser-2026-12-02-v0.8.0-rc.log`（6,599 B） |
+| Web 完整 Chrome smoke | **21 步 PASS**（含高频 pointermove 48→1、同帧 wheel 32→1、脏区增量 BGRA→RGBA 转换、Web 局部光栅化、Web Tick 心跳 / Spinner-Skeleton 像素变化、ARIA 节点委托 click 激活真实控件、开发者统一调试快照 / 按需帧统计 / 语义树标签与查询 API / 显式 action 派发与非法拒绝、Tabs `select(index)` 与 ContextMenu / Overlay 带参 action、非安全上下文剪贴板降级、CDP 权限拒绝、多实例、Fullscreen、WebGL2 恢复） | `web-smoke-2026-12-02-v0.8.0-rc.log`（19,770 B，`0.8.0-rc1` 缓存戳；历史专项日志见同目录） |
+| 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK (CACHED DB 0.6d; offline audit)**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / doc 数字 / audit；0 漏洞，6 条允许的 unmaintained 警告） | `target/gate-final-2026-12-02-v0.8.0-rc.log`（5,678 B） |
+| wasm release 体积 | **499,390 B**（`y901-backend-web` 门禁产物；预算 1,048,576 B，基线 489,759 B。`www/pkg` 的 `y901-shell` bundle 为 790,054 B，`pkg-a11y` 为 983,730 B，`pkg-webgl` 为 813,368 B，均不是同一预算口径） | gate 的 wasm 步骤 / `scripts/web-build.ps1` |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
-| 发布就绪检查 | crates.io 凭据 / tag / 上传均为 **PASS**；人耳主观听感仍为 SKIP | `pwsh -File scripts/check-release-readiness.ps1` |
-| 工作区 / 远端 | **工作区干净**；发布提交 `1da66ac` 已推送；tag `v0.7.1` 指向该提交 | `git status`、GitHub API |
+| 发布就绪检查 | 自动项全 PASS（semver / packaging / Linux 证据等）；仅剩工作区未提交、`v0.8.0` tag、crates.io 上传 3 个授权阻塞；人耳主观听感仍为 SKIP | `docs/evidence/release-readiness-v0.8.0-rc.log`（2,061 B） |
+| 工作区 / 远端 | **工作树有未提交的 v0.8 发布候选**（Web 多实例、增量光栅、开发者调试面、版本 0.8.0）；HEAD `a123762`，`v0.7.1` 发布提交已推送 | `git status`、GitHub API |
 
 **一句话结论**：Web 现在已有真实鼠标点击、可打印字符、Backspace、焦点隔离、CDP
 单/双指触摸指针、真实 Ctrl+C/V 双向剪贴板回环、IME 组字/提交、
 `keydown/repeat/keyup`、文件拖放元数据、隐藏 ARIA 镜像的 Chrome AXTree
-验收，以及不碰原生 value/role 的 IME 焦点代理；桌面三端的按键释放/长按语义也已贯通。
+验收，以及不碰原生 value/role 的 IME 焦点代理；镜像节点还支持由容器委托
+`click` 激活对应的真实控件（当前仅 `click`），三浏览器均验证命令只发一次且
+焦点仍留在 IME 桥；语义树 action 在派发前按 `ActionSpec` 校验参数，缺参或错类型
+不会产生命令。桌面三端的按键释放/长按语义也已贯通。
 `TextInput` 与 `TextArea` 都有真实的密码模式，隐藏 DOM / AXTree 验收覆盖单行与
 多行敏感值；Tab / Shift+Tab 已在真实 Chrome 中完成框架内焦点遍历验收。
 表格、TreeView、ListView、Tabs、ComboBox、MenuBar 与 ContextMenu / Dialog 的
 方向键 / Enter / Esc 路径也已验证活动项、焦点代理、状态行与 AX 关系同步。
 完整 workspace 与全量真实 Chrome smoke 均绿（含 Fullscreen API、可选 WebGL2 与
-2D 逐像素对拍），
-本轮修复**已提交并推送到 `origin/main`；`0.7.0` 的 12 个 crate 已上传，tag `v0.7.0`
-与 GitHub Release 已创建，下游从 crates.io 拉包编译通过**。
+2D 逐像素对拍、`WEBGL_lose_context` 丢失/恢复），
+Firefox / WebKit 的可选 Playwright 矩阵也已跑通真实输入、Tab/ARIA、多实例与
+WebGL2 恢复；WebKit 唯一明确 SKIP 是框架写系统剪贴板（Windows MiniBrowser 限制），
+Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，上屏前在 BGRA 上比较、
+只转换并上传真实变化矩形（静态帧零绘制、零通道转换），
+真实 Chrome 21 步 smoke 与 WebGL2/2D 对拍无回归；
+**当前工作树的 v0.8 Web 改动尚未提交；已发布的 `0.7.1` 的 12 个 crate
+均未 yank，tag 与 GitHub Release 已推送，下游可从 crates.io 拉包编译**。
 实机 NVDA 播报已从 `speech.speak` 日志推进到“默认扬声器回环 + ASR”；
 人耳主观听感（重音/停顿/自然度）
 不在本轮机器证据范围内，也没有被冒充为 PASS。
 
+**当前进行中（未提交）**：Web 同页多 canvas / 多 runtime 已实现并完成真实 Chrome
+验收；DOM 层已加入高频 `pointermove` 队尾合并（连续 move 只保留最新坐标，按钮 /
+键盘事件顺序不变），以及同帧 `wheel` 队尾合并（同坐标、同修饰键累加 delta，
+不跨按钮或键盘事件），真实 Chrome 分别验证 48→1 与 32→1。旧单实例入口与 DOM id
+不变；新增 `y901_start_on` /
+`y901_shell::create_runtime_on`、实例级探针与 `y901_dispose_instance`。
+`www/multi.html` + CDP `multi` 覆盖双实例输入、ARIA 命名空间、事件探针、
+重复挂载拒绝、单实例销毁与 canvas 重挂载。完整 smoke 已扩为二十一步并全绿，
+其中 WebGL2 步骤还覆盖运行期上下文丢失/恢复：资源重建、恢复帧整帧上传、
+恢复前后截图逐像素一致。证据见
+`docs/evidence/cross-platform/web-smoke-2026-12-01-webgl-context-recovery.log`；
+跨浏览器矩阵新增 `scripts/web-cross-browser.ps1` /
+`scripts/web-playwright-smoke.mjs`；pointermove 合并后复跑 Firefox / WebKit，证据见
+`docs/evidence/cross-platform/web-cross-browser-2026-12-02-pointer-fix.log`；
+wheel 合并后再次复跑，证据见
+`docs/evidence/cross-platform/web-cross-browser-2026-12-02-wheel-fix.log`；
+Firefox / WebKit MiniBrowser 的 Fullscreen 真实点击进入/退出已纳入矩阵；
+Playwright `page.evaluate` 自带瞬时激活，因此“无手势拒绝”子项明确为 SKIP，
+仍由 Chrome/CDP 覆盖；
+`multi` 事件探针的迟到 `keyup` 竞态已修复（先等本实例 `keyUp` 落账再抓
+ArrowDown 基线，严格增量断言不变），定向 5/5 与最终完整 smoke 均通过，证据见
+`docs/evidence/cross-platform/web-smoke-2026-12-01-multi.log`；
+第十九步新增非安全上下文与剪贴板权限拒绝降级验收：`y901.test` 主机映射下
+`navigator.clipboard` 缺失时 `execCommand` 双向回环通过；CDP 拒绝
+`clipboard-read/write` 并等到用户激活过期后，`writeText` 的
+`NotAllowedError` 被 Promise `catch` 接住，`unhandledrejection=0`。证据见
+`docs/evidence/cross-platform/web-clipboard-degrade-2026-12-02.log`；
+Promise 修复后 Firefox 159.0 / WebKit 27.2 跨浏览器矩阵复跑无回归，证据见
+`docs/evidence/cross-platform/web-cross-browser-2026-12-02-clipboard-fix.log`；
+最新一轮把 ARIA 镜像节点接到容器委托 `click`：动作在 DOM 回调只入队，帧首转成
+`UiEvent::Action` 后投给真实控件；Chrome 19 步 smoke 与 Firefox/WebKit
+`ariaActivate=save/1` 均通过，证据见
+`docs/evidence/cross-platform/web-aria-activation-2026-12-02.log` 与
+`docs/evidence/cross-platform/web-cross-browser-2026-12-02-aria-activation.log`；
+随后新增开发者调试面：`www/debug.html`、`y901_debug_snapshot_for(id)`、
+`y901_debug_set_enabled_for(id, on)` 与 `y901_debug_runtimes()`。统一快照聚合
+实例 / 树摘要 / 渲染器 / 原始输入 / Host 事件 / Fullscreen / 最近帧阶段统计；
+帧统计默认关闭，按需采样且关闭即清空旧样本。调试页又补上懒加载、可过滤的语义树
+检查器：`y901_tree_probe_for(id)` 只在展开或手动刷新时序列化完整树，并为节点生成
+`id:` / `role:` / `action:` / `state:` / `prop:` / `flag:` 标签；过滤支持空格 AND、
+`#id`、`@focused`、`role:`、`action:`、`state:`、`prop:`、`tag:` 与引号值，
+同时保留纯文本兜底。Console 提供 `queryTree`（字符串 / 对象 / 谓词）、
+`filterTree`、`treeTags` 与 `treeHelp`；过滤器不匹配时 0 行、清空后恢复
+25/25 行。进一步补上可操作语义树：点击节点后列出其显式 action，参数用 JSON 编辑，
+页面按钮与 `y901Dev.dispatchTree` 都走
+`dispatch_to → drain_commands → Host::command`；底层诊断导出
+`y901_tree_action_for(id, node, action, args_json)` 对未知节点 / 未声明动作 / 非法
+参数返回 `ok=false`，不产生副作用。真实 Chrome 实测 action 的 Host 命令恰增 1，
+非法请求被拒绝且计数不变。完整 smoke 扩为二十步，证据见
+`docs/evidence/cross-platform/web-debug-devtools-2026-12-02.log`；
+随后补上 `ActionSpec::validate_args` 与控件声明/处理器对齐：Tabs 的 `select`
+声明并消费 `index`，ContextMenu 的 `select` 真正回调菜单项动作，Alert /
+EmptyState / ErrorState 的动作走与按钮相同的命令路径。真实 Chrome 新增 Tabs
+缺参/错类型拒绝、合法 `index=1` 切页，以及 Overlays 带参 action 断言；证据见
+`docs/evidence/cross-platform/web-param-action-2026-12-02.log`（19,555 B，
+`EXIT=0`、`ESC=0`、`U+FFFD=0`）。
+随后补上 Web Tick 心跳：rAF 按 `dt` 累加并广播 `UiEvent::Tick`，节拍与桌面共用
+`tick_period_ms`；Spinner / Skeleton 不再停在首帧。`www/ticks.html` + CDP `tick`
+验证 250ms 内 Tick / 帧 / 上传持续增长且 canvas 像素摘要变化，完整 smoke
+扩为二十一步，证据见
+`docs/evidence/cross-platform/web-smoke-2026-12-02-web-tick.log`（19,646 B，
+`EXIT=0`、`ESC=0`、`U+FFFD=0`）。
+Windows 默认测试 **1578**、`--include-ignored` **1649**；Linux 全量 **1537**；
+Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已写入
+[`RELEASE_NOTES_v0.8.0.md`](RELEASE_NOTES_v0.8.0.md)，明确标注“尚未发布”；
+版本升级、提交、打 tag 与 crates.io 上传仍未执行。
+
 ### 交接重点：本轮发布准备提交包含的改动
 
+- **2026-12-02 Web Tick 心跳**：
+  - `y901-runtime::runtime::tick_period_ms()` 成为桌面与 Web 共用的 Tick 节拍：
+    有工作 / 刚上屏 / 有订阅者 16ms，完全空闲用 `Y901_IDLE_WAIT_MS`；
+    桌面等待逻辑也把订阅者算忙，避免 Tick 标脏后白等 100ms。
+  - Web rAF 循环按 `dt` 累加并广播 `UiEvent::Tick`；Spinner、Skeleton、Tooltip、
+    `TextInput` 光标与 Tabs 过渡不再停在首帧。
+  - 调试快照新增 `debug.ticks` / `tickPeriodMs` / `tickElapsedMs` 与
+    `tree.tickSubscribers`；新增 `www/ticks.html`、`y901_start_ticks()` 与
+    CDP `tick` 模式。
+  - 默认 workspace **1578 passed / 0 failed / 71 ignored / 225 targets**；
+    `--include-ignored` **1649 passed / 0 failed**；inventory **203 binaries /
+    1643 tests**。
+  - 真实 Chrome 二十一步 smoke **PASS**（19,646 B），Tick 步骤实测
+    `subscribers=2 ticks=+16 frames=+16 uploads=+16 period=16ms` 且像素摘要变化；
+    证据 `docs/evidence/cross-platform/web-smoke-2026-12-02-web-tick.log`。
+- **2026-12-02 Web 局部光栅化**：
+  - `SoftBackend::clear_rects()` 只清脏矩形到清屏色，并重置逐帧状态栈；
+  - `WasmWindow::render` 局部帧不再 `invalidate_all()` + 整屏 `clear()`，
+    改为“清脏区 + `tree.render` 局部重绘”；full 帧语义不变；
+  - 新增 3 条测试，其中 1 条锁定“局部清屏 + 局部重绘 == 全量清屏 + 整树重绘”，
+    覆盖块塌缩后暴露背景的场景；
+  - 完整 workspace **1573 passed / 0 failed / 71 ignored / 225 targets**；
+    `--include-ignored` **1644 passed / 0 failed**；inventory **203 binaries / 1638 tests**；
+  - 真实 Chrome 二十步 smoke **PASS**，WebGL2 与 2D 仍 `diff_pixels=0`；证据
+    `docs/evidence/cross-platform/web-smoke-2026-12-02-partial-raster.log`；
+  - 完整门禁 **GATE OK**，像素哈希不变，wasm release **499,390 B**，在线审计 0 漏洞
+    （6 条允许的 unmaintained 警告）。
+- **2026-12-02 Web 脏区增量 BGRA→RGBA 转换**：
+  - `Present::last` 改为 `last_bgra`；先比较 BGRA 脏区，再按 `UploadPlan`
+    转换。`Skip` 零转换，`Rects` 只转换脏矩形，`Full` 才整帧转换。
+  - 2D 与 WebGL2 共用同一份转换缓冲和上传计划；新增 4 条宿主机单测。
+  - 完整 workspace **1570 passed / 0 failed / 71 ignored / 225 targets**；
+    `--include-ignored` **1641 passed / 0 failed**；inventory **203 binaries / 1635 tests**。
+    真实 Chrome 二十步 smoke
+    **PASS**，WebGL2 与 2D 仍 `diff_pixels=0`；证据
+    `docs/evidence/cross-platform/web-smoke-2026-12-02-dirty-convert.log`。
+    完整门禁 **GATE OK**，像素哈希不变，wasm release **499,390 B**，在线审计 0 漏洞。
+- **2026-12-02 Action 参数契约与控件声明对齐**：
+  - `ActionSpec::validate_args(&args)` 区分无参 / 带参动作：无参保持兼容；带参要求
+    `args` 是对象、含 `arg_name()` 键且类型匹配 `InputKind`，额外键允许存在。
+    `y901_tree_action_for` 在 `dispatch_to` 前调用它，缺参 / 错类型 / 非法 JSON
+    返回 `ok=false` 且不产生命令。
+  - Tabs `select` 声明并消费 `index`；ContextMenu 只有配置 `on_select` 时才暴露
+    `select`，并与菜单项共用回调；Alert / EmptyState / ErrorState 的动作改走与
+    按钮相同的命令路径；Checkbox / Switch 同时接受 `click` / `toggle`。
+  - 定向新增 8 条测试；默认 **1566 passed / 0 failed / 71 ignored / 225 targets**，
+    `--include-ignored` **1637 passed / 0 failed**，inventory **203 binaries /
+    1631 tests**。真实 Chrome 20 步 smoke 覆盖 Tabs 带参切页与 Overlay 带参
+    action，证据 `docs/evidence/cross-platform/web-param-action-2026-12-02.log`
+    （19,555 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）。
+- **2026-12-02 Linux 全量复验**：
+  - WSL2 + Xvfb 跑 `scripts/wsl-linux-verify.ps1 -Full`，11/11 步 `EXIT_0`；
+    全量 **1532 passed / 0 failed / 35 ignored / 225 targets**；golden **37**、
+    real_window **23+2 ignored**、AT-SPI **59+1 doctest**。
+  - 证据 `docs/evidence/cross-platform/linux-verify-2026-12-02.log`
+    （7,683 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）；`docs/evidence/linux-numbers.txt`
+    已由脚本写回 Linux 计数 1532。
+- **2026-12-02 Web 开发者统一调试面**：
+  - `www/debug.html` 提供实例 / 树摘要 / 渲染器 / Fullscreen / 原始输入 /
+    演示 Host 事件 / 最近帧阶段统计的统一快照；控制台 API 为
+    `y901_debug_snapshot_for(id)`、`y901_debug_set_enabled_for(id, on)` 与
+    `y901_debug_runtimes()`。快照 `schemaVersion=1`，明确是开发诊断面，
+    不承诺业务稳定 API。
+  - 语义树检查器懒加载 `y901_tree_probe_for(id)` → `UiTree::snapshot_json()`，
+    为节点生成 `id:/role:/action:/state:/prop:/flag:` 与 `@focused/@disabled`
+    标签；过滤支持空格 AND、`role:button`、`state:checked`、`prop:key=value`、
+    `tag:...` 与引号值。action / state / prop 标签可点击过滤，保留原始 JSON。
+  - Console 提供 `y901Dev.queryTree()`（字符串 / 对象 / 谓词）、
+    `filterTree(string)`、`treeTags()`、`treeHelp()`；`treeView()` 也返回标签。
+    自动刷新不重复序列化完整树，销毁并重挂载会清空旧视图。
+  - 选中节点后面板显示 role / label / value / action 按钮与 JSON 参数框；
+    `y901Dev.selectTree(id)` / `selectedTree()` / `dispatchTree(node, action, args)`
+    / `lastAction()` 可驱动同一路径。`UiTree::node_semantics(id)` 搜索根树与浮层，
+    `y901_tree_action_for` 只放行节点显式声明的动作，并复用正常命令与 Host 路由。
+  - 帧统计默认关闭；开启后通过 `Collector::begin_frame_with(true)` 逐帧采样，
+    关闭立即丢弃旧样本。`debug.input` 统计的是已经进入 `RawEvent` 队列的
+    DOM 原始事件；`hostEvents` 只对 `y901_start*` 自带的演示 Host 有效。
+  - 定向测试：`y901-backend-web` **79 lib + 8 golden**；
+    `--features a11y` **97 + 8**；`--features webgl` **82 + 8**，均 0 failed。
+    完整 Chrome smoke 扩为 **20 步 PASS**，第二十步验证 schema、runtime 列表、
+    滚轮原始输入计数、统计关闭清空与重开采样，以及节点树标签、`queryTree`
+    三种查询、`filterTree`、`role:` 过滤、过滤 0 行与清空恢复；再选中 `save`，
+    验证 action 按钮存在、API / 页面按钮各只让 Host 命令 +1、非法节点 / 动作
+    被拒绝且命令计数不变。实测 `panel:root`、25 节点 / 25 行、84 标签、
+    `tree-query=12/12`、`tree-action=save:click/redraw`、`tree-ui-action=+1`。
+  - 证据：`docs/evidence/cross-platform/web-debug-devtools-2026-12-02.log`
+    （19,124 B）。
+    这不是业务稳定契约，也不是 NVDA / 讲述人 / VoiceOver / Orca 真人读屏验收。
+- **2026-12-02 Web ARIA 镜像可操作化**：
+  - `AriaMirror` 在容器上挂长期存活的委托 `click`，从 `event.target` 向上
+    `closest("[data-y901-id]")` 后只入队；`WasmRuntime::tick()` / rAF 在
+    `frame_step` 前把动作转成 `UiEvent::Action { name: "click" }` 投给真实控件。
+  - 手写绑定新增 `removeEventListener` / `Event.target` / `Element.getAttribute` /
+    `Element.closest`；`dispose()` 先摘监听器再移除容器。当前只映射 `click`，
+    不搬 DOM 焦点、不做文本编辑。
+  - 定向测试 79 lib + 8 golden；`--features a11y` 97 + 8；`--features webgl`
+    82 + 8，均全绿。
+  - Chrome 程序化点击 `#y901-a11y-save` 后命令恰好 +1、`lastCommand=save`，
+    `activeElement` 前后都是 `y901-ime`，镜像焦点唯一为 `save`；完整 smoke
+    仍为 19 步 PASS。Firefox 159.0 / WebKit 27.2 均为 `ariaActivate=save/1`。
+  - 证据：`docs/evidence/cross-platform/web-aria-activation-2026-12-02.log`、
+    `docs/evidence/cross-platform/web-cross-browser-2026-12-02-aria-activation.log`。
+    这不是真人读屏器验收，也未实现可编辑镜像或完整角色替换。
+- **2026-12-02 Web 同帧 wheel 合并**：
+  - `push_wheel` 只合并队尾连续、坐标与修饰键完全相同的 `Wheel`，delta 直接累加；
+    换坐标、换修饰键或遇到按钮 / 键盘事件即停止合并，队列顺序不变。
+  - 新增 2 条宿主测试；`y901-backend-web` 定向测试 78 lib + 8 golden 全绿，
+    `--features a11y` 94 + 8、`--features webgl` 81 + 8 全绿。
+  - 真实 Chrome 同一 task 同步派发 32 个 `wheel`，Host 恰好收到 1 个，
+    合并 delta 为 `76.8000259399414`（≈ `1.2 × 32 × dpr`）；完整 smoke 仍为
+    19 步 PASS，证据
+    `docs/evidence/cross-platform/web-wheel-coalesce-2026-12-02.log`。
+  - 合并后 Firefox 159.0 / WebKit 27.2 跨浏览器矩阵复跑无回归，证据
+    `docs/evidence/cross-platform/web-cross-browser-2026-12-02-wheel-fix.log`。
+- **2026-12-02 Web 高频 pointermove 合并**：
+  - `push_pointer_move` 只合并队尾连续的 `RawEvent::MouseMove`，并更新为最新坐标；
+    遇到 `MouseDown` / `MouseUp` / 键盘事件即停止合并，按钮操作顺序不变。
+  - 新增 2 条宿主测试；`y901-backend-web` 定向测试 76 lib + 8 golden 全绿。
+  - 真实 Chrome 同一 task 同步派发 48 个 `pointermove`，Host 恰好收到 1 个
+    `MouseMove`；完整 smoke 仍为 19 步 PASS，证据
+    `docs/evidence/cross-platform/web-pointer-coalesce-2026-12-02.log`。
+  - 合并后 Firefox 159.0 / WebKit 27.2 跨浏览器矩阵复跑无回归，证据
+    `docs/evidence/cross-platform/web-cross-browser-2026-12-02-pointer-fix.log`。
+  - 仅合并 DOM 队列，不做跨帧采样；`cursor_at` 仍按实际派发移动做 O(n) 命中。
+- **2026-12-02 Web 剪贴板降级收口**：
+  - `navigator.clipboard.writeText` 现在返回 `Promise` 并挂一次性 `catch`；
+    权限拒绝不会再留下 unhandled rejection。内部缓存仍先于系统写更新。
+  - `clipboardnonsecure` 模式用 `http://y901.test` 验证无 `navigator.clipboard`
+    时只剩 `execCommand`，强制同步失败不影响缓存，恢复后双向回环通过。
+  - `clipboarddenied` 模式用 CDP 将 read/write 权限设为 denied，等待瞬时用户
+    激活过期后验证真实 `NotAllowedError`；随后恢复 `execCommand` 完成真实回环。
+  - 完整 smoke 十九步 PASS，证据
+    `docs/evidence/cross-platform/web-clipboard-degrade-2026-12-02.log`。
+    真实 Safari/macOS 与 OS 权限弹窗仍未验收。
 - **2026-12-01 Web Fullscreen 真实现**：
   - `WasmWindow::set_fullscreen` 不再是默认空实现：进入调用
     `canvas.requestFullscreen()`，退出调用 `document.exitFullscreen()`；
@@ -46,7 +258,8 @@
     rejection；新增只读 `y901_fullscreen_probe()` 与 `y901_set_fullscreen(bool)`。
   - `www/fullscreen.html` + CDP `fullscreen` 模式成为 smoke 第十六步：先证明
     无手势调用被拒绝，再由真实按钮点击进入 canvas 全屏并退出。
-    当前 smoke 共 17 步，原 WebGL2 改为第十七步。
+    发布时 smoke 共 17 步，原 WebGL2 为第十七步；当前工作树已有第十八步多实例
+    与第十九步剪贴板降级验收、第二十步开发者调试验收，完整 smoke 共 20 步。
   - 实测 `supported=True entered=True exited=True`，证据：
     `docs/evidence/cross-platform/web-smoke-2026-12-01-fullscreen.log`。
 - **2026-12-01 表格当前单元格 Windows UIA 兜底**：
@@ -60,11 +273,15 @@
   - 新增 `y901-backend-web/webgl` feature（默认 off）与 `src/webgl.rs`：
     手写 WebGL2 绑定、全屏 shader、RGBA8 纹理，`Full` / `Rects` 分别走
     `texImage2D` / `texSubImage2D`；`Skip` 不调用 GL。
-  - 初始化失败自动回退 2D；运行期上下文丢失只停上传，不伪装成热切换。
+  - 初始化失败自动回退 2D；运行期上下文丢失后不热切 2D，而是监听
+    `webglcontextrestored`，重建 shader / program / VAO / buffer / texture，
+    强制整帧上传并让静态界面重新出帧。
   - `y901_renderer_probe()` 暴露实际渲染器与上传计划；真实 Chrome 实测
     `webgl2`、首帧 `full`、空帧 `skip`、输入帧 `rects:1`。
   - 新增 `www/webgl.html`、CDP `webgl` 模式与 `web-smoke.ps1` 第十七步；
-    WebGL2 截图与同页 2D 基线逐像素一致（`diff_pixels=0`）。
+    WebGL2 截图与同页 2D 基线逐像素一致（`diff_pixels=0`）；2026-12-01
+    追加 `WEBGL_lose_context` 实测 `lost=1 restored=1 rebuilds=1`，
+    恢复帧 `full`，恢复前后截图 `diff_pixels=0`。
 - **2026-12-01 审计 16 项修复（Web 8 / X11 6 / Win32 2）**：
   - Web：密码框聚焦时隐藏 IME 桥切成 `type=password`，切换时清空旧值；Space
     强制进入 `KeyDown` 以激活按钮/复选框；Meta/⌘ 折叠为命令修饰键；AltGr/Option
@@ -279,9 +496,9 @@
   `pointercancel` 补一个 `MouseUp`（触摸被系统手势抢走时浏览器不发 `pointerup`）。
 - **HiDPI**：读真实 `devicePixelRatio`；`canvas.width = CSS × dpr`，布局用设备像素，
   `soft.set_dpi_scale(dpr)`，指针/滚轮坐标 × dpr（`keys::pointer_pos`，含越界钳制）。
-- **两级缓存上屏**（`present.rs` 重写）：Rust 侧 `Present::last` 逐像素比较出**真实脏窗口**；
-  浏览器侧持久 `ImageData` 前缓冲只改脏窗口；静态界面 `UploadPlan::Skip`（零跨界调用）；
-  脏面积 > 60% 或块数 > 16 退回整帧。
+- **两级缓存上屏**（`present.rs` 重写）：Rust 侧 `Present::last_bgra` 逐像素比较出**真实脏窗口**；
+  只在脏区做 BGRA→RGBA 转换，浏览器侧持久 `ImageData` 前缓冲只改脏窗口；静态界面
+  `UploadPlan::Skip`（零通道转换、零跨界调用）；脏面积 > 60% 或块数 > 16 退回整帧。
   **为什么用像素比较而不信 `UiTree` 脏区**：脏区是「组件声明自己变了」的意图，漏标一次就把旧像素永久留在屏幕上。
 
 ### `93cf8c9` / `b959ca6` / `286e663`（更早）
@@ -297,14 +514,14 @@
 
 | 能力 | T0 Windows | T1 macOS | T2 Linux/X11 | T3 Web | T4 HarmonyOS |
 |---|---|---|---|---|---|
-| 窗口 / 事件 / 渲染 | ✅ | ❌ 未开始 | ✅（Xvfb + 真窗口用例） | ✅（真 Chrome；可选 WebGL2 纹理上屏，默认 2D） | ❌ 未开始 |
+| 窗口 / 事件 / 渲染 | ✅ | ❌ 未开始 | ✅（Xvfb + 真窗口用例） | ✅（真 Chrome；可选 WebGL2 纹理上屏与上下文恢复，默认 2D） | ❌ 未开始 |
 | IME（中文） | ✅ | ❌ | ✅（IBus，非真机手验） | 🟡（CDP 组字 e2e 已过；OS 输入法与候选窗待手验） | ❌ |
 | DPI / HiDPI | ✅ | — | ✅（XSettings/XRandR） | ✅（本机 dpr=2 实测） | — |
-| 剪贴板 | ✅ | ❌ | ✅ | ✅（paste 事件 + execCommand；真实 Ctrl+C/V 双向回环已验，Firefox/权限场景待手验） | ❌ |
+| 剪贴板 | ✅ | ❌ | ✅ | ✅ Chrome / Firefox 真实双向回环；WebKit MiniBrowser 外写 **SKIP**、外部粘贴通过；权限 / 真实 Safari 未验 | ❌ |
 | 文件拖放 | ✅ `WM_DROPFILES` | ❌ | ✅ XDND 四步链路（Enter/Position/Drop/SelectionNotify）+ `XdndLeave` 真窗口集成测试 | ✅ 元数据 e2e（name/size/MIME；浏览器不提供绝对路径） | ❌ |
 | 按键释放 / 长按重复 | ✅ `WM_KEYUP` + bit 30 | ❌ | ✅ `KeyRelease` + pressed bitmap / 真实释放时间识别 repeat | ✅ `keyup` + `KeyboardEvent.repeat` | ❌ |
-| 多窗口 | ✅ `run_many` | ❌ | ✅ `run_many` | ❌ 单 canvas | ❌ |
-| 无障碍 | ✅ UIA + 实机 NVDA 回环/ASR | ❌ | 🟡 AT-SPI（机器可验，**真人听读屏器仍缺**） | 🟡 ARIA 镜像 + 只读焦点代理 + Tab/Shift+Tab 与表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 键盘遍历 + 单/多行敏感值脱敏已过 AXTree；真人读屏器 / 可编辑镜像 / 完整角色替换未做 | ❌ |
+| 多窗口 | ✅ `run_many` | ❌ | ✅ `run_many` | ✅ 同页多 canvas / runtime；独立 OS 弹窗仍 ❌ | ❌ |
+| 无障碍 | ✅ UIA + 实机 NVDA 回环/ASR | ❌ | 🟡 AT-SPI（机器可验，**真人听读屏器仍缺**） | 🟡 ARIA 镜像 + 容器委托 click 激活真实控件 + 只读焦点代理 + Tab/Shift+Tab 与表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 键盘遍历 + 单/多行敏感值脱敏已过 AXTree；真人读屏器 / 可编辑镜像 / 完整角色替换未做 | ❌ |
 | 弹窗（独立 OS 窗口） | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 > **重要更正**（本轮发现并写进 PLAN）：弹窗被裁**不是 X11 单独缺** —— `y901-backend-win32`
@@ -313,7 +530,7 @@
 
 ---
 
-## 4. 怎么验证（四条命令，全部可本机跑）
+## 4. 怎么验证（前四条必跑，第⑤条可选）
 
 ```powershell
 # ① Windows 门禁（~8 分钟；无 GPU 时加 -SkipGpu）
@@ -323,11 +540,14 @@ powershell -File scripts/gate.ps1                       # 期望 GATE EXIT=0
 powershell -File scripts/wsl-linux-verify.ps1           # 期望 11 步全 EXIT_0 + LINUX VERIFY: OK
 powershell -File scripts/wsl-linux-verify.ps1 -Full -IsolatedTarget  # 全量含 ui/widgets/workspace，重写 linux-numbers.txt
 
-# ③ Web 端到端（真 Chrome 无头；需要 www/pkg 与 Node >= 22；当前 17 步）
-powershell -File scripts/web-smoke.ps1                  # 期望全量 PASS：Fullscreen + WebGL2/2D 对拍 + 原有交互/ARIA/集合/浮层
+# ③ Web 端到端（真 Chrome 无头；需要 www/pkg 与 Node >= 22；当前 21 步）
+powershell -File scripts/web-smoke.ps1                  # 期望全量 PASS：非安全上下文/权限拒绝降级 + 多实例 + Fullscreen + WebGL2/2D 对拍 + 上下文恢复 + 原有交互/ARIA/集合/浮层 + 开发者调试
 
 # ④ 发布就绪
 powershell -File scripts/check-release-readiness.ps1    # 期望自动项全 PASS；BLOCKED 只剩人/凭据/工作树项
+
+# ⑤ 可选跨浏览器（Playwright；不进入 Rust gate）
+powershell -File scripts/web-cross-browser.ps1          # Firefox 全 PASS；WebKit 除外写剪贴板 SKIP 外 PASS
 ```
 
 重出 `www/pkg`（改动 wasm 侧代码之后必须跑，否则画布还是旧逻辑）：
@@ -352,13 +572,15 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 ### 5.2 真机手验清单（需要一台真 Linux 桌面）
 - X11 真机：窗口管理器下的拖放（从 Nautilus/Thunar 拖入）、多显示器、HiDPI 双屏、IBus/fcitx5 候选窗。
-- Web 真机：缩放手势与移动端触摸惯性、操作系统中文输入法与候选窗，以及 Firefox /
-  权限拒绝 / 非安全上下文。真实 Ctrl+C/V 已由 `scripts/web-smoke.ps1` 的 CDP 键盘
+- Web 真机：缩放手势与移动端触摸惯性、操作系统中文输入法与候选窗，以及真实
+  Safari/macOS 与 OS 权限弹窗。真实 Ctrl+C/V 已由 `scripts/web-smoke.ps1` 的 CDP 键盘
   序列覆盖（Y901 ↔ 外部输入框双向回环），双指同时按下也不会产生第二套主指针事件；
   基础单触摸 tap/drag、基础点击、可打印字符/Backspace、焦点隔离、IME 组字/提交
   已有机器验收；Tab/Shift+Tab、表格 / TreeView / ListView / Tabs / ComboBox /
-  MenuBar 键盘路径也已有机器验收；Fullscreen API 的进入/退出已在无头 Chrome
-  验证，但 Firefox、权限策略拒绝与非安全上下文仍待手验。
+  MenuBar 键盘路径也已有机器验收；Fullscreen API 的进入/退出已在无头 Chrome、
+  Firefox 与 WebKit MiniBrowser 验证；“无手势进入必须拒绝”仅在 Chrome/CDP
+  覆盖，Playwright 因自动激活记为 SKIP。非安全上下文与 CDP 剪贴板权限拒绝已由
+  `web-clipboard-degrade-2026-12-02.log` 自动覆盖；OS 权限 UI 与真实 Safari 仍待手验。
 - 无障碍：真实 NVDA + 回环 + ASR 已覆盖交互控件；静态列表浏览模式、
   初始告警播报时序、人耳主观自然度仍未覆盖。
 
@@ -389,8 +611,8 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 | wasm-bindgen 外部类型**不实现 `Clone`** | `state.canvas.clone()` 会沿 `Deref` 退化成 `JsValue`（运行时找不到方法）。持有 `JsValue`，用时 `unchecked_ref::<T>()` |
 | **`--dump-dom` 不推进渲染帧** | Chrome 的 dump-dom + virtual-time 下 rAF 与 `ResizeObserver` 都不投递（最小页面实测 `n=0`）。动态尺寸验收必须用真实时间 CDP 探针 |
 | `www/pkg` 是**构建产物**（gitignore） | 改 wasm 侧任何代码后跑 `scripts/web-build.ps1`，否则页面还是旧逻辑 |
-| 页面 `?v=` 缓存参数 | `www/index.html` 里两处（js + wasm）都要改，否则浏览器用缓存 |
-| Web 渲染策略是「整树重绘 + 局部上屏」 | 不要以为 `present` 的局部上传等于「局部渲染」；`render()` 仍 `soft.clear()` + `invalidate_all()` |
+| 页面 `?v=` 缓存参数 | `www/*.html` 的**每个** `y901_shell.js` / `y901_shell_bg.wasm` 引用都要带同一版 `?v=`；`webgl.html` 用 `cacheTag` 同时拼动态 JS import 与 wasm |
+| Web 渲染策略是「局部清屏 + 局部重绘 + 局部上屏」 | 静态帧零绘制 / 零转换 / 零上传；局部帧 `clear_rects()` 后直接 `tree.render()`，full 帧才整屏清屏 + 整树重绘；不要退回无条件 `invalidate_all()` |
 | 剪贴板/指针的**时序假设** | 两处都依赖「DOM 事件早于下一帧派发」，改事件循环/改成同步派发会破坏它们（模块文档有完整时序说明） |
 | **`putImageData` 脏区重载是 7 个实参** | `(imageData, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH)`。漏掉 `dx/dy` 时 native 编译与首次整帧上传都正常，浏览器第一次局部刷新才报 `Overload resolution failed`；golden 已锁定 |
 | **wasm 可达代码禁用 `std::time::Instant::now()`** | `wasm32-unknown-unknown` 会 panic `time not implemented on this platform`；统一用 `web_time::Instant`。宿主单测发现不了，必须靠 wasm/浏览器 e2e |
@@ -403,18 +625,19 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 | 关心的事 | 去哪里看 |
 |---|---|
-| 全部状态与历史决策 | `docs/STATUS.md`（**倒序**，最新在最上；本轮是「续六十七~七十」） |
+| 全部状态与历史决策 | `docs/STATUS.md`（**倒序**，最新在最上；本轮是「续八十八~九十一」） |
 | 双平台路线图 | `docs/PLAN_T2_T3_2026-11-30.md` |
-| Web 后端设计与限制 | `docs/WASM.md`（D1–D6 决策、§3.3 尺寸监听、§3.6 剪贴板、§4 已知限制） |
+| Web 后端设计与限制 | `docs/WASM.md`（D1–D6 决策、§3.3 尺寸监听、§3.6 剪贴板、§3.7 开发者调试、§4 已知限制） |
 | 五平台角色与约束 | `docs/PLATFORMS.md`、`docs/CROSS_PLATFORM_PLAN.md` |
 | 数字权威 | `docs/evidence/numbers.txt`（Windows）、`linux-numbers.txt`（Linux 计数） |
-| 本轮所有新增证据 | `docs/evidence/cross-platform/`：`web-smoke-2026-12-01-fullscreen.log`、`web-smoke-2026-12-01-full.log`、`x11-real-window-2026-12-01.log`、`x11-xdnd-2026-12-01.log`、`linux-verify-2026-12-01.log`、`linux-manual-probe-xvfb-2026-12-01.log/.png`、`a11y-uia-windows-2026-12-01-action-smoke.log`、`a11y-nvda-windows-2026-12-01.log`、`a11y-nvda-audio-windows-2026-12-01.log` |
+| 本轮所有新增证据 | `docs/evidence/cross-platform/` 下按 `2026-12-02` 检索；发布候选核心证据：`web-smoke-2026-12-02-v0.8.0-rc.log`、`web-cross-browser-2026-12-02-v0.8.0-rc.log`、`linux-verify-2026-12-02.log`，其余按功能专项日志追溯 |
 | NVDA 实机音频验收 | `scripts/nvda-a11y-audio-smoke.ps1`（UIA + NVDA + 回环 + 可选 Whisper）；WAV/ASR JSON 在 `target/`，不提交 |
-| Web smoke 的 CDP 探针 | `scripts/web-cdp-probe.mjs`（Node 22+ 内置 WebSocket；`title` / `interaction` / `webgl` / `fullscreen` / `focus` / `touch` / `ime` / `keys` / `drop` / `a11y` / `tab` / `table` / `collections` / `tabs` / `composites` / `overlays` 模式） |
+| Web smoke 的 CDP 探针 | `scripts/web-cdp-probe.mjs`（Node 22+ 内置 WebSocket；`title` / `interaction` / `webgl` / `fullscreen` / `multi` / `debug` / `clipboardnonsecure` / `clipboarddenied` / `focus` / `touch` / `ime` / `keys` / `drop` / `a11y` / `tab` / `table` / `collections` / `tabs` / `composites` / `overlays` 模式） |
 | X11 拖放 | `crates/y901-backend-x11/src/xdnd.rs` + `window.rs` 的 `handle_xdnd` |
 | Web 上屏 | `crates/y901-backend-web/src/present.rs`（两级缓存 + `damage_rects`）；`src/webgl.rs`（可选 WebGL2 纹理路径） |
 | Web 剪贴板 | `crates/y901-backend-web/src/web_clipboard.rs` + `y901-shell/src/clipboard.rs` 的 wasm 分支；wasm 演示页通过 `WidgetClipboard::system()` 注入 |
-| Web 真实交互 e2e | `www/interaction.html` + `y901_tree_probe()` / `y901_text_input_probe()` / `y901_event_probe()` / `y901_clipboard_probe()` + CDP `interaction` / `focus` / `touch` / `ime` / `keys` / `drop` 模式；`www/webgl.html` + `y901_renderer_probe()` + CDP `webgl` 模式 |
+| Web 真实交互 e2e | `www/interaction.html` + `y901_tree_probe()` / `y901_text_input_probe()` / `y901_event_probe()` / `y901_clipboard_probe()` + CDP `interaction` / `focus` / `touch` / `ime` / `keys` / `drop` 模式；`www/webgl.html` + `y901_renderer_probe()` + CDP `webgl` 模式；`www/multi.html` + 实例级探针 + CDP `multi` 模式；`www/debug.html` + `y901_debug_snapshot_for()` / `y901_debug_set_enabled_for()` / `y901_debug_runtimes()` / `y901_tree_probe_for()` / `y901_tree_action_for()` + CDP `debug` 模式 |
+| Web 跨浏览器 | `scripts/web-cross-browser.ps1` + `scripts/web-playwright-smoke.mjs`（Playwright Firefox/WebKit；可选依赖，不进 Rust gate） |
 | 门禁各步 | `scripts/gate.ps1`（每步都有「为什么加这一步」的注释） |
 
 ---
@@ -423,9 +646,9 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 1. `git status` + `git log --oneline -8`：确认工作树状态、看清最近 8 个提交。
 2. `powershell -File scripts/gate.ps1`：确认你拿到的基线是绿的（~8 分钟，先跑起来）。
-3. 读 `docs/STATUS.md` 最新四节（续六十九~七十二）+ 本文档 §3 能力表。
+3. 读 `docs/STATUS.md` 最新四节（续八十八~九十一）+ 本文档 §3 能力表。
 4. `powershell -File scripts/wsl-linux-verify.ps1`：确认 Linux 侧也能跑（默认 11 步）。
-5. 挑 §5 里一项开工；`0.7.1` 已发布，下一轮修复按新版本号推进。
+5. 挑 §5 里一项开工；工作树正在准备 `0.8.0`，已发布基线是 `0.7.1`。
 
 ---
 

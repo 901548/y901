@@ -172,7 +172,7 @@ impl Widget for Checkbox {
             }
             // 读屏器（AccessKit/UIA 的 Toggle）没有"切换"动作，统一发 Click；
             // 复选框必须把 Click 当成一次点击，而不是只认鼠标坐标。
-            UiEvent::Action { name, .. } if name == "click" => {
+            UiEvent::Action { name, .. } if name == "click" || name == "toggle" => {
                 self.toggle();
                 EventResult::Handled
             }

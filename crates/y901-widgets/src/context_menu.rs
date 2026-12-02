@@ -93,6 +93,22 @@ impl Widget for ContextMenu {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        // 外部工具/读屏器不需要坐标：按索引直接执行菜单项回调。
+        // 声明了 `select` 就必须有真实处理器，不能只让调试网关看到一条空契约。
+        if let UiEvent::Action { name, args } = event {
+            if name == "select" {
+                let Some(cb) = self.on_select.as_ref() else {
+                    return EventResult::Ignored;
+                };
+                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if index < 0.0 || index as usize >= self.items.len() {
+                    return EventResult::Ignored;
+                }
+                let index = index as usize;
+                cb(index, &self.items[index]);
+                return EventResult::Handled;
+            }
+        }
         // 只处理右键：左键交给下层（选择、拖拽等）
         let UiEvent::MouseDown { pos, button } = event else {
             return EventResult::Ignored;
@@ -133,13 +149,16 @@ impl Widget for ContextMenu {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
-            .prop("items", self.items.len().to_string())
-            // 与 `Menu` 一致：右键菜单也是"选中一项"的控件。
-            // 之前只有 `Menu` 报 `select` 动作，`ContextMenu` 什么都不报 —— 外部工具无法操作它。
-            .action_spec("select", y901_ui::InputKind::Number)
+            .prop("items", self.items.len().to_string());
+        // 只有配置了回调，`select` 才有可观察效果；否则不要把空契约暴露给外部工具。
+        // 右键菜单弹出后的选项仍由 `Menu` 自己提供 select 动作。
+        if self.on_select.is_some() {
+            sem = sem.action_spec_named("select", y901_ui::InputKind::Number, "index");
+        }
+        sem
     }
 }
 #[cfg(test)]
@@ -295,5 +314,43 @@ mod tests {
         t.layout(Size::new(W as f32, H as f32), &soft());
         t.dispatch(&right_click(Pos::new(20.0, 20.0)));
         assert!(t.popups().is_empty(), "没有菜单项时不应弹出空菜单");
+    }
+
+    #[test]
+    fn select_action_invokes_the_same_callback_as_a_menu_item() {
+        let bare = ContextMenu::new("bare", vec!["复制".into()]);
+        assert!(
+            bare.semantics().actions.is_empty(),
+            "没有回调时不应暴露一个必然空转的 select"
+        );
+
+        let picked = StdRc::new(Cell::new(None::<usize>));
+        let seen = picked.clone();
+        let menu = ContextMenu::new("ctx", vec!["复制".into(), "粘贴".into()])
+            .on_select(move |index, _label| seen.set(Some(index)));
+        let mut tree = UiTree::new(Box::new(menu));
+        tree.layout(Size::new(W as f32, H as f32), &soft());
+
+        let action = UiEvent::Action {
+            name: "select".to_string(),
+            args: y901_ui::Json::obj().set("index", 1),
+        };
+        assert_eq!(
+            tree.dispatch_to("ctx", &action),
+            EventResult::Handled,
+            "声明的 select 动作必须被执行"
+        );
+        assert_eq!(picked.get(), Some(1), "回调应收到被选中的索引");
+
+        let invalid = UiEvent::Action {
+            name: "select".to_string(),
+            args: y901_ui::Json::obj().set("index", 9),
+        };
+        assert_eq!(
+            tree.dispatch_to("ctx", &invalid),
+            EventResult::Ignored,
+            "越界索引不能被静默接受"
+        );
+        assert_eq!(picked.get(), Some(1), "越界索引不应再次触发回调");
     }
 }

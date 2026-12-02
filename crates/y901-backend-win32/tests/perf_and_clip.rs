@@ -34,9 +34,11 @@ fn runtime_idles_when_nothing_to_do() {
     // 为何不直接匹配整行 `if was_busy { 0 } else { idle_wait_ms() }`：
     // rustfmt 会把它折成多行，那样断言会因为“没有独立一行”而假红。
     // 只要这两个 token 还在同一段赋值里，语义就没变。
-    // 从计算起点开始取：`tick_due_ms`（含 idle_wait_ms）在 `let wait_ms` 之前。
+    // 从计算起点开始取：`busy`（由 `was_busy` 与 Tick 订阅者共同决定）在
+    // `let wait_ms` 之前。2026-12-02 起订阅者也必须算忙，否则 Tick 标脏后
+    // 会白等一个空闲周期，Spinner 掉到约 10fps。
     let wait_start = common
-        .find("let tick_due_ms")
+        .find("let busy =")
         .or_else(|| common.find("let wait_ms"))
         .expect("run_loop 必须计算 wait_ms");
     // 取足够长的片段：如今 wait_ms 由 tick_due_ms（帧预算与
@@ -83,17 +85,19 @@ fn runtime_idles_when_nothing_to_do() {
         "busy_wait_ms 必须从 16ms 预算里减去已耗时，实测：{budget}"
     );
 
-    // Tick 节拍必须参考 `wants_tick` 订阅者，否则闲置动画只能 10fps。
-    // 从 `has_tick_consumers` 起取：那一行才是读 `tick_subscribers()` 的地方，
-    // 而 `tick_period` 的 if 里用的是本地变量名。
+    // Tick 节拍必须参考 `wants_tick` 订阅者，否则闲置动画只能 10fps；
+    // 节拍本身必须走桌面 / Web 共用的 `tick_period_ms`，避免两套实现漂移。
     let tick_start = common
-        .find("let has_tick_consumers")
-        .or_else(|| common.find("let tick_period"))
+        .find("let tick_period")
         .expect("run_loop 必须计算 tick_period");
-    let tick_expr = &common[tick_start..(tick_start + 320).min(common.len())];
+    let tick_expr = &common[tick_start..(tick_start + 400).min(common.len())];
     assert!(
         tick_expr.contains("tick_subscribers"),
         "tick_period 的忙档必须包含 tick_subscribers，实测：{tick_expr}"
+    );
+    assert!(
+        tick_expr.contains("tick_period_ms"),
+        "tick_period 必须走共享节拍函数 tick_period_ms，实测：{tick_expr}"
     );
 }
 

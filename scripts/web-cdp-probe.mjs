@@ -23,6 +23,18 @@
 //   键盘选择与 MenuBar 的 menubar / menu / menuitem、命令回写。
 // - `fullscreen`：在 fullscreen.html 验证无手势调用被拒绝，真实按钮点击进入/
 //   退出 Fullscreen API，并读取 document.fullscreenElement 与异步拒绝错误。
+// - `multi`：在 multi.html 验证两个 canvas 的输入、IME、事件探针、ARIA 镜像、
+//   重复挂载拒绝、单实例销毁与左 canvas 重挂载互不串台。
+// - `debug`：在 debug.html 验证统一诊断快照、按需帧统计、原始输入计数与
+//   统计开关；同时检查 runtime 列表、渲染器/树/宿主探针聚合，以及可筛选节点树。
+// - `tick`：在 ticks.html 验证 rAF 循环按统一节拍广播 `UiEvent::Tick`：
+//   心跳 / 帧 / 上传计数持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。
+// - `clipboardnonsecure`：在不安全上下文里验证 navigator.clipboard 缺失时，
+//   execCommand 回退与框架缓存仍完成真实 Ctrl+C/V 双向回环；再强制 execCommand
+//   失败，确认内部缓存仍更新且没有未处理异常。
+// - `clipboarddenied`：通过 CDP 拒绝 clipboard-read/write 权限，强制同步写失败，
+//   验证 navigator.clipboard.writeText 的异步拒绝被接住，随后恢复 execCommand
+//   并完成真实双向回环。
 //
 // 为什么不用 `--dump-dom`：Chrome 的 dump-dom + virtual-time-budget 不会推进
 // requestAnimationFrame，也不会投递 ResizeObserver 回调（最小页面反证 rAF=0）。
@@ -259,6 +271,235 @@ async function waitForEventProbe(send, predicate, description) {
   );
 }
 
+async function probeMultiValue(send, expression) {
+  const result = await evaluate(
+    send,
+    `(() => {
+      const api = window.y901Multi;
+      if (!api || !api.ready) {
+        return { phase: 'waiting', ok: false, error: 'multi 页面尚未就绪' };
+      }
+      try {
+        return { phase: 'ready', ok: true, value: (${expression}) };
+      } catch (error) {
+        return {
+          phase: 'ready',
+          ok: false,
+          error: String(error && (error.message || error)),
+        };
+      }
+    })()`
+  );
+  return result ?? {
+    phase: 'waiting',
+    ok: false,
+    error: 'Runtime.evaluate 没有返回值',
+  };
+}
+
+async function probeMultiTree(send, instanceId) {
+  const probe = await probeMultiValue(
+    send,
+    `api.treeProbeFor(${JSON.stringify(instanceId)})`
+  );
+  if (!probe.ok) return probe;
+  try {
+    return { ...probe, tree: JSON.parse(probe.value) };
+  } catch (error) {
+    return {
+      ...probe,
+      ok: false,
+      error: `语义树 JSON 无效：${error.message}`,
+    };
+  }
+}
+
+async function probeMultiTextInput(send, instanceId, nodeId) {
+  const probe = await probeMultiValue(
+    send,
+    `api.textInputProbeFor(${JSON.stringify(instanceId)}, ${JSON.stringify(nodeId)})`
+  );
+  if (!probe.ok) return probe;
+  try {
+    return { ...probe, input: JSON.parse(probe.value) };
+  } catch (error) {
+    return {
+      ...probe,
+      ok: false,
+      error: `TextInput JSON 无效：${error.message}`,
+    };
+  }
+}
+
+async function probeMultiEvents(send, instanceId) {
+  const probe = await probeMultiValue(
+    send,
+    `api.eventProbeFor(${JSON.stringify(instanceId)})`
+  );
+  if (!probe.ok) return probe;
+  try {
+    return { ...probe, events: JSON.parse(probe.value) };
+  } catch (error) {
+    return {
+      ...probe,
+      ok: false,
+      error: `事件探针 JSON 无效：${error.message}`,
+    };
+  }
+}
+
+async function waitForMultiTree(send, instanceId, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await probeMultiTree(send, instanceId);
+    if (last?.ok && last.tree && predicate(last.tree)) return last.tree;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；instance=${instanceId}；最后一次语义树=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function waitForMultiTextInput(
+  send,
+  instanceId,
+  nodeId,
+  predicate,
+  description
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await probeMultiTextInput(send, instanceId, nodeId);
+    if (last?.ok && last.input && predicate(last.input)) return last.input;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；instance=${instanceId} node=${nodeId}；` +
+      `最后一次 TextInput=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function waitForMultiEvents(
+  send,
+  instanceId,
+  predicate,
+  description
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await probeMultiEvents(send, instanceId);
+    if (last?.ok && last.events && predicate(last.events)) return last.events;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；instance=${instanceId}；` +
+      `最后一次事件探针=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function waitForActiveElement(send, expectedId, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = '';
+  while (Date.now() < deadline) {
+    last = String(
+      await evaluate(
+        send,
+        `(() => {
+          const el = document.activeElement;
+          return el && el.id ? el.id : '';
+        })()`
+      )
+    );
+    if (last === expectedId) return last;
+    await sleep(50);
+  }
+  throw new Error(`${description} 超时；activeElement=${JSON.stringify(last)}`);
+}
+
+async function focusMultiNode(send, instanceId, canvasId, nodeId) {
+  const tree = await waitForMultiTree(
+    send,
+    instanceId,
+    (candidate) => {
+      const node = findNode(candidate, nodeId);
+      return node && node.rect && node.rect.w > 0 && node.rect.h > 0;
+    },
+    `等待 ${instanceId}.${nodeId} 完成布局`
+  );
+  const node = findNode(tree, nodeId);
+  const canvas = await evaluate(
+    send,
+    `(() => {
+      const r = document.getElementById(${JSON.stringify(canvasId)}).getBoundingClientRect();
+      return { left: r.left, top: r.top, dpr: window.devicePixelRatio };
+    })()`
+  );
+  const x = canvas.left + (node.rect.x + node.rect.w - 4) / canvas.dpr;
+  const y = canvas.top + (node.rect.y + node.rect.h / 2) / canvas.dpr;
+  await dispatchClick(send, x, y);
+  await waitForActiveElement(
+    send,
+    `y901-ime-${instanceId}`,
+    `点击 ${instanceId}.${nodeId} 后等待本实例 IME 聚焦`
+  );
+  const focused = await waitForMultiTree(
+    send,
+    instanceId,
+    (candidate) => findNode(candidate, nodeId)?.focused === true,
+    `等待 ${instanceId}.${nodeId} 获得框架焦点`
+  );
+  return { node, tree: focused, click: { x, y } };
+}
+
+async function waitForMultiA11y(
+  send,
+  instanceId,
+  predicate,
+  description
+) {
+  return waitForA11ySurface(
+    send,
+    predicate,
+    description,
+    `y901-a11y-${instanceId}`,
+    `y901-ime-${instanceId}`
+  );
+}
+
+async function readMultiDomState(send, ids) {
+  return evaluate(
+    send,
+    `(() => {
+      const ids = ${JSON.stringify(ids)};
+      const elements = {};
+      for (const id of ids) elements[id] = Boolean(document.getElementById(id));
+      return {
+        activeId: document.activeElement?.id || '',
+        elements,
+      };
+    })()`
+  );
+}
+
+async function waitForMultiDomState(send, ids, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await readMultiDomState(send, ids);
+    if (last && predicate(last)) return last;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；最后一次 DOM 状态=${JSON.stringify(last)}`
+  );
+}
+
 async function readRendererProbe(send) {
   const raw = await evaluate(
     send,
@@ -285,6 +526,17 @@ async function waitForRendererProbe(send, predicate, description) {
       `最后一次渲染器探针=${JSON.stringify(last)}；` +
       `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
   );
+}
+
+async function capturePng(send, name) {
+  const result = await send('Page.captureScreenshot', {
+    format: 'png',
+    fromSurface: true,
+    captureBeyondViewport: false,
+  });
+  const path = join(process.cwd(), 'target', name);
+  await writeFile(path, Buffer.from(result.data, 'base64'));
+  return name;
 }
 
 async function waitForTitle(send, prefix, description) {
@@ -500,6 +752,440 @@ async function waitForExternalInput(send, predicate, description) {
     `${description} 超时；最后一次外部输入框=${JSON.stringify(last)}；` +
       `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
   );
+}
+
+async function readClipboardEnvironment(send) {
+  return evaluate(
+    send,
+    `(async () => {
+      const queryPermission = async (name) => {
+        try {
+          if (!navigator.permissions ||
+              typeof navigator.permissions.query !== 'function') {
+            return { supported: false, state: 'unavailable', error: '' };
+          }
+          const status = await navigator.permissions.query({ name });
+          return { supported: true, state: status.state, error: '' };
+        } catch (error) {
+          return { supported: false, state: 'error', error: String(error) };
+        }
+      };
+      return {
+        href: location.href,
+        origin: location.origin,
+        secureContext: window.isSecureContext === true,
+        navigatorClipboard: Boolean(navigator.clipboard),
+        execCommand: typeof document.execCommand === 'function',
+        permissions: {
+          read: await queryPermission('clipboard-read'),
+          write: await queryPermission('clipboard-write')
+        }
+      };
+    })()`
+  );
+}
+
+async function waitForInteractionApplication(send, fragment) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await evaluate(
+      send,
+      `({
+        href: location.href,
+        readyState: document.readyState,
+        hasTreeProbe: typeof window.y901TreeProbe === 'function',
+        hasClipboardProbe: typeof window.y901ClipboardProbe === 'function'
+      })`
+    );
+    if (
+      last?.href?.includes(fragment) &&
+      last.hasTreeProbe &&
+      last.hasClipboardProbe
+    ) {
+      return last;
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `等待 interaction 页面完成 wasm 初始化超时；最后状态=${JSON.stringify(last)}`
+  );
+}
+
+async function denyClipboardPermissions(send) {
+  const origin = await evaluate(send, 'location.origin');
+  const result = {
+    origin,
+    read: '',
+    write: '',
+    errors: [],
+  };
+  for (const [key, name] of [
+    ['read', 'clipboard-read'],
+    ['write', 'clipboard-write'],
+  ]) {
+    try {
+      await send('Browser.setPermission', {
+        permission: { name },
+        setting: 'denied',
+        origin,
+      });
+      result[key] = 'denied';
+    } catch (error) {
+      result[key] = 'error';
+      result.errors.push(`${name}: ${error?.message ?? String(error)}`);
+    }
+  }
+  return result;
+}
+
+async function installClipboardFailureProbe(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const state = {
+        writeTextCalls: 0,
+        writeTextResolved: 0,
+        writeTextRejections: 0,
+        writeTextSyncErrors: 0,
+        writeTextErrors: [],
+        unhandledRejections: [],
+        wrapperError: ''
+      };
+      window.__y901ClipboardAsyncProbe = state;
+      window.addEventListener('unhandledrejection', (event) => {
+        state.unhandledRejections.push(String(event.reason));
+      });
+
+      window.__y901ExecCommandOriginal = document.execCommand;
+      document.execCommand = () => false;
+
+      try {
+        const clipboard = navigator.clipboard;
+        if (clipboard && typeof clipboard.writeText === 'function') {
+          const original = clipboard.writeText.bind(clipboard);
+          clipboard.writeText = (...args) => {
+            state.writeTextCalls += 1;
+            try {
+              return original(...args).then(
+                (value) => {
+                  state.writeTextResolved += 1;
+                  return value;
+                },
+                (error) => {
+                  state.writeTextRejections += 1;
+                  state.writeTextErrors.push(String(error));
+                  throw error;
+                }
+              );
+            } catch (error) {
+              state.writeTextSyncErrors += 1;
+              state.writeTextErrors.push(String(error));
+              throw error;
+            }
+          };
+        }
+      } catch (error) {
+        state.wrapperError = String(error);
+      }
+
+      return {
+        execPatched: document.execCommand !== window.__y901ExecCommandOriginal,
+        hasAsyncClipboard: Boolean(navigator.clipboard),
+        wrapperError: state.wrapperError
+      };
+    })()`
+  );
+}
+
+async function readClipboardAsyncProbe(send) {
+  return evaluate(
+    send,
+    `window.__y901ClipboardAsyncProbe ? {
+      writeTextCalls: window.__y901ClipboardAsyncProbe.writeTextCalls,
+      writeTextResolved: window.__y901ClipboardAsyncProbe.writeTextResolved,
+      writeTextRejections: window.__y901ClipboardAsyncProbe.writeTextRejections,
+      writeTextSyncErrors: window.__y901ClipboardAsyncProbe.writeTextSyncErrors,
+      writeTextErrors: window.__y901ClipboardAsyncProbe.writeTextErrors.slice(-3),
+      unhandledRejections:
+        window.__y901ClipboardAsyncProbe.unhandledRejections.slice(-3),
+      wrapperError: window.__y901ClipboardAsyncProbe.wrapperError
+    } : null`
+  );
+}
+
+async function waitForClipboardAsyncProbe(send, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await readClipboardAsyncProbe(send);
+    if (last && predicate(last)) return last;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；最后一次异步剪贴板探针=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function restoreExecCommand(send) {
+  return evaluate(
+    send,
+    `(() => {
+      if (typeof window.__y901ExecCommandOriginal === 'function') {
+        document.execCommand = window.__y901ExecCommandOriginal;
+      }
+      delete window.__y901ExecCommandOriginal;
+      return typeof document.execCommand === 'function';
+    })()`
+  );
+}
+
+async function waitForUserActivationInactive(send) {
+  const deadline = Date.now() + Math.max(timeoutMs, 8000);
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await evaluate(
+      send,
+      `({
+        supported: Boolean(navigator.userActivation),
+        active: navigator.userActivation
+          ? navigator.userActivation.isActive === true
+          : null
+      })`
+    );
+    if (!last?.supported || last.active === false) return last;
+    await sleep(100);
+  }
+  throw new Error(
+    `等待瞬时用户激活过期超时；最后状态=${JSON.stringify(last)}`
+  );
+}
+
+async function runClipboardRoundTrip(send, label) {
+  const { input } = await focusTextInput(send, 'user-in');
+  const initialValue = String(input.value ?? '');
+
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await dispatchCtrlKey(send, 'c', 'KeyC', 67);
+  const copied = await waitForClipboard(
+    send,
+    (value) => value === initialValue,
+    `等待 ${label} Ctrl+C 写入框架剪贴板缓存`
+  );
+
+  const externalBefore = await readExternalInput(send);
+  await dispatchClick(
+    send,
+    externalBefore.rect.left + externalBefore.rect.width / 2,
+    externalBefore.rect.top + externalBefore.rect.height / 2
+  );
+  await waitForExternalInput(
+    send,
+    (state) => state.focused === true,
+    `等待 ${label} 外部输入框获得焦点`
+  );
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await dispatchCtrlKey(send, 'v', 'KeyV', 86);
+  const externalPasted = await waitForExternalInput(
+    send,
+    (state) => state.value === initialValue,
+    `等待 ${label} Y901 复制内容经真实 Ctrl+V 进入外部输入框`
+  );
+
+  const marker = `EXTERNAL-${label}-901`;
+  await evaluate(
+    send,
+    `(() => {
+      const el = document.getElementById('external-in');
+      el.value = ${JSON.stringify(marker)};
+      el.focus();
+      el.select();
+      return { value: el.value, focused: document.activeElement === el };
+    })()`
+  );
+  await dispatchCtrlKey(send, 'c', 'KeyC', 67);
+  await sleep(80);
+
+  await focusTextInput(send, 'user-in');
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await dispatchCtrlKey(send, 'v', 'KeyV', 86);
+  const pastedTree = await waitForTree(
+    send,
+    (tree) => String(findNode(tree, 'user-in')?.value ?? '') === marker,
+    `等待 ${label} 外部内容经真实 Ctrl+V 进入 Y901`
+  );
+
+  return {
+    initialValue,
+    clipboardOut: copied,
+    externalPasted: externalPasted.value,
+    clipboardIn: String(findNode(pastedTree, 'user-in').value ?? ''),
+    marker,
+  };
+}
+
+async function dispatchSyntheticCtrlCopy(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const dispatch = (key, code) => {
+        const init = {
+          key,
+          code,
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true
+        };
+        const down = new KeyboardEvent('keydown', init);
+        window.dispatchEvent(down);
+        const up = new KeyboardEvent('keyup', init);
+        window.dispatchEvent(up);
+        return { downPrevented: down.defaultPrevented };
+      };
+      return {
+        selectAll: dispatch('a', 'KeyA'),
+        copy: dispatch('c', 'KeyC')
+      };
+    })()`
+  );
+}
+
+async function forceClipboardWriteFailure(
+  send,
+  { syntheticKeyboard = false } = {}
+) {
+  const { input } = await focusTextInput(send, 'user-in');
+  const initialValue = String(input.value ?? '');
+  const setup = await installClipboardFailureProbe(send);
+  if (!setup.execPatched) {
+    throw new Error('无法覆盖 document.execCommand，不能验证同步写失败');
+  }
+
+  const activation = syntheticKeyboard
+    ? await waitForUserActivationInactive(send)
+    : null;
+  const keyboard = syntheticKeyboard
+    ? await dispatchSyntheticCtrlCopy(send)
+    : null;
+  if (!syntheticKeyboard) {
+    await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+    await dispatchCtrlKey(send, 'c', 'KeyC', 67);
+  }
+  const cached = await waitForClipboard(
+    send,
+    (value) => value === initialValue,
+    '等待强制系统剪贴板写失败后框架缓存仍更新'
+  );
+  if (setup.hasAsyncClipboard) {
+    await waitForClipboardAsyncProbe(
+      send,
+      (probe) =>
+        probe.writeTextCalls > 0 &&
+        probe.writeTextResolved +
+          probe.writeTextRejections +
+          probe.writeTextSyncErrors >
+          0,
+      '等待 writeText Promise 结束'
+    );
+  }
+  // 给 unhandledrejection 事件一个独立的事件循环窗口；Promise 已观测到失败时
+  // 浏览器仍可能延后一轮投递未处理拒绝通知。
+  await sleep(150);
+  const asyncProbe = await readClipboardAsyncProbe(send);
+  if (!asyncProbe) {
+    throw new Error('异步剪贴板探针没有安装');
+  }
+  const restored = await restoreExecCommand(send);
+  if (!restored) {
+    throw new Error('无法恢复 document.execCommand');
+  }
+  return {
+    initialValue,
+    cached,
+    setup,
+    activation,
+    keyboard,
+    asyncProbe,
+    restored,
+  };
+}
+
+async function runClipboardNonSecureMode(send) {
+  await waitForInteractionApplication(send, 'interaction.html');
+  const environment = await readClipboardEnvironment(send);
+  if (environment.secureContext) {
+    throw new Error(`非安全上下文验收跑在了安全上下文：${environment.href}`);
+  }
+  if (environment.navigatorClipboard) {
+    throw new Error('非安全上下文下 navigator.clipboard 仍存在，不能证明回退路径');
+  }
+  if (!environment.execCommand) {
+    throw new Error('浏览器既没有 navigator.clipboard 也没有 execCommand');
+  }
+
+  const forced = await forceClipboardWriteFailure(send);
+  if (forced.asyncProbe.unhandledRejections.length > 0) {
+    throw new Error(
+      `强制写失败泄漏未处理拒绝：${JSON.stringify(
+        forced.asyncProbe.unhandledRejections
+      )}`
+    );
+  }
+  const roundTrip = await runClipboardRoundTrip(send, 'INSECURE');
+  return {
+    ...environment,
+    forcedFailure: forced,
+    roundTrip,
+  };
+}
+
+async function runClipboardDeniedMode(send) {
+  await waitForInteractionApplication(send, 'interaction.html');
+  const permissionSetup = await denyClipboardPermissions(send);
+  const environment = await readClipboardEnvironment(send);
+  const permissionDenied =
+    environment.permissions.read.state === 'denied' &&
+    environment.permissions.write.state === 'denied';
+
+  if (!permissionDenied) {
+    return {
+      ...environment,
+      permissionSetup,
+      permissionDenied: false,
+      forcedFailure: null,
+      roundTrip: null,
+    };
+  }
+
+  // 合成 keydown 不携带用户激活；权限被拒绝时 writeText 会真实 reject，
+  // 而不是因为 Ctrl+C 的瞬时激活得到放行。
+  const forced = await forceClipboardWriteFailure(send, {
+    syntheticKeyboard: true,
+  });
+  const attempts =
+    forced.asyncProbe.writeTextRejections +
+    forced.asyncProbe.writeTextSyncErrors;
+  if (forced.asyncProbe.writeTextCalls < 1 || attempts < 1) {
+    throw new Error(
+      `权限拒绝后没有观测到 writeText 失败：${JSON.stringify(forced.asyncProbe)}`
+    );
+  }
+  if (forced.asyncProbe.unhandledRejections.length > 0) {
+    throw new Error(
+      `权限拒绝泄漏未处理拒绝：${JSON.stringify(
+        forced.asyncProbe.unhandledRejections
+      )}`
+    );
+  }
+  const roundTrip = await runClipboardRoundTrip(send, 'DENIED');
+  return {
+    ...environment,
+    permissionSetup,
+    permissionDenied: true,
+    forcedFailure: forced,
+    roundTrip,
+  };
 }
 
 async function focusNode(send, id) {
@@ -723,7 +1409,51 @@ async function runWebglMode(send) {
     );
   }
 
-  // 3) 真实输入必须只触发脏窗口上传，而不是整帧 `putImageData` / `texImage2D`。
+  // 3) 运行期上下文丢失/恢复：用 WEBGL_lose_context 扩展真实丢上下文。
+  //    恢复后必须重建 shader/program/VAO/texture，并强制整帧重传；
+  //    前后截图逐像素比较，证明不是只把探针状态改绿、画布仍空白。
+  const beforeLossShot = await capturePng(send, 'webgl-before-loss.png');
+  const beforeLoss = await readRendererProbe(send);
+  const lostRequest = await evaluate(
+    send,
+    `(window.y901WebglTest && window.y901WebglTest.lose()) || ` +
+      `{ ok: false, error: 'y901WebglTest 未安装' }`
+  );
+  if (!lostRequest?.ok) {
+    throw new Error(`无法触发 WebGL 上下文丢失：${lostRequest?.error ?? 'unknown'}`);
+  }
+  const lost = await waitForRendererProbe(
+    send,
+    (state) =>
+      state.webglContextLost === true &&
+      state.webglLostEvents > (beforeLoss.webglLostEvents ?? 0),
+    '等待 WebGL 上下文丢失事件'
+  );
+  await sleep(150);
+
+  const restoreRequest = await evaluate(
+    send,
+    `(window.y901WebglTest && window.y901WebglTest.restore()) || ` +
+      `{ ok: false, error: 'y901WebglTest 未安装' }`
+  );
+  if (!restoreRequest?.ok) {
+    throw new Error(`无法恢复 WebGL 上下文：${restoreRequest?.error ?? 'unknown'}`);
+  }
+  const recovered = await waitForRendererProbe(
+    send,
+    (state) =>
+      state.webglContextLost === false &&
+      state.webglRestoredEvents > (lost.webglRestoredEvents ?? 0) &&
+      state.webglRebuilds > (beforeLoss.webglRebuilds ?? 0) &&
+      state.uploadedFrames > lost.uploadedFrames &&
+      state.lastUpload === 'full' &&
+      !state.webglError,
+    '等待 WebGL 资源重建并整帧恢复'
+  );
+  await sleep(200);
+  const afterRestoreShot = await capturePng(send, 'webgl-after-restore.png');
+
+  // 4) 真实输入必须只触发脏窗口上传，而不是整帧 `putImageData` / `texImage2D`。
   const { input } = await focusTextInput(send, 'user-in');
   const initialValue = String(input.value ?? '');
   const beforeUploads = (await readRendererProbe(send)).uploadedFrames;
@@ -757,6 +1487,13 @@ async function runWebglMode(send) {
     firstUpload: first.lastUpload,
     idlePlan: idle.lastPlan,
     idleUploads: idle.uploadedFrames,
+    beforeLossShot,
+    afterRestoreShot,
+    lostEvents: recovered.webglLostEvents,
+    restoredEvents: recovered.webglRestoredEvents,
+    webglRebuilds: recovered.webglRebuilds,
+    recoveredPlan: recovered.lastUpload,
+    recoveredUploadedFrames: recovered.uploadedFrames,
     initialValue,
     typedValue,
     lastUpload: changed.lastUpload,
@@ -1084,6 +1821,45 @@ async function runTouchMode(send) {
   );
   await sleep(100);
   const afterMulti = await readEventProbe(send);
+
+  // DOM 层高频 pointermove 合并：同一个 JS task 内连续派发 48 个移动，
+  // 队列里只应留下一个 MouseMove（最后位置）。旧实现会把 48 个事件
+  // 全部排到下一帧，Host 计数会明显大于 1。
+  await sleep(100);
+  const beforeBurst = await readEventProbe(send);
+  const burstCount = 48;
+  await evaluate(
+    send,
+    `(() => {
+      const canvas = document.getElementById('y901-canvas');
+      const rect = canvas.getBoundingClientRect();
+      for (let i = 0; i < ${burstCount}; i += 1) {
+        canvas.dispatchEvent(new PointerEvent('pointermove', {
+          clientX: rect.left + 20 + i,
+          clientY: rect.top + 20 + (i % 7),
+          pointerId: 7,
+          pointerType: 'mouse',
+          bubbles: true,
+          cancelable: true
+        }));
+      }
+      return ${burstCount};
+    })()`
+  );
+  await waitForEventProbe(
+    send,
+    (p) => p.mouseMove >= beforeBurst.mouseMove + 1,
+    '等待合并后的 pointermove 进入 Host'
+  );
+  await sleep(100);
+  const afterBurst = await readEventProbe(send);
+  const burstMove = afterBurst.mouseMove - beforeBurst.mouseMove;
+  if (burstMove !== 1) {
+    throw new Error(
+      `pointermove 合并不正确：派发 ${burstCount} 个，Host 收到 ${burstMove} 个`
+    );
+  }
+
   const textRaw = await evaluate(
     send,
     `typeof window.y901TextInputProbe === 'function' ? window.y901TextInputProbe('user-in') : null`
@@ -1104,6 +1880,8 @@ async function runTouchMode(send) {
     multiDown: afterMulti.mouseDown - beforeMulti.mouseDown,
     multiMove: afterMulti.mouseMove - beforeMulti.mouseMove,
     multiUp: afterMulti.mouseUp - beforeMulti.mouseUp,
+    burstCount,
+    burstMove,
     start: { x: startX, y: startY },
     end: { x: endX, y: endY },
   };
@@ -1116,6 +1894,49 @@ async function runWheelMode(send) {
     '等待演示页完成布局以验证滚轮'
   );
   if (!findNode(tree, 'user-in')) throw new Error('缺少 user-in');
+  // 树已安装不等于 DPR 背存储已更新：ResizeObserver 是异步的，
+  // 过早读 `canvas.height` 会拿到 CSS 尺寸（dpr=2 时正好差一倍）。
+  // 这里等到 width/height == clientWidth/clientHeight × dpr 再发事件。
+  const canvasDeadline = Date.now() + timeoutMs;
+  let canvasSize = null;
+  while (Date.now() < canvasDeadline) {
+    canvasSize = await evaluate(
+      send,
+      `(() => {
+        const canvas = document.getElementById('y901-canvas');
+        return {
+          width: canvas.width,
+          height: canvas.height,
+          cssWidth: canvas.clientWidth,
+          cssHeight: canvas.clientHeight,
+          dpr: window.devicePixelRatio
+        };
+      })()`
+    );
+    const dpr = Number(canvasSize?.dpr);
+    const expectedW = Math.round(Number(canvasSize?.cssWidth) * dpr);
+    const expectedH = Math.round(Number(canvasSize?.cssHeight) * dpr);
+    if (
+      expectedW > 0 &&
+      expectedH > 0 &&
+      canvasSize.width === expectedW &&
+      canvasSize.height === expectedH
+    ) {
+      break;
+    }
+    await sleep(50);
+  }
+  if (
+    !canvasSize ||
+    canvasSize.width !==
+      Math.round(Number(canvasSize.cssWidth) * Number(canvasSize.dpr)) ||
+    canvasSize.height !==
+      Math.round(Number(canvasSize.cssHeight) * Number(canvasSize.dpr))
+  ) {
+    throw new Error(
+      `canvas 背存储没有跟上 DPR：${JSON.stringify(canvasSize ?? null)}`
+    );
+  }
 
   const dispatched = await evaluate(
     send,
@@ -1146,9 +1967,52 @@ async function runWheelMode(send) {
     (value) => value.wheel >= 1,
     '等待页模式滚轮进入 Host'
   );
+
+  const beforeBurst = await readEventProbe(send);
+  const burstCount = 32;
+  await evaluate(
+    send,
+    `(() => {
+      const canvas = document.getElementById('y901-canvas');
+      const rect = canvas.getBoundingClientRect();
+      for (let i = 0; i < ${burstCount}; i += 1) {
+        canvas.dispatchEvent(new WheelEvent('wheel', {
+          deltaY: -1,
+          deltaMode: 0,
+          clientX: rect.left + 100,
+          clientY: rect.top + 100,
+          bubbles: true,
+          cancelable: true
+        }));
+      }
+      return ${burstCount};
+    })()`
+  );
+  await waitForEventProbe(
+    send,
+    (value) => value.wheel >= beforeBurst.wheel + 1,
+    '等待合并后的滚轮进入 Host'
+  );
+  await sleep(100);
+  const afterBurst = await readEventProbe(send);
+  const burstWheel = afterBurst.wheel - beforeBurst.wheel;
+  if (burstWheel !== 1) {
+    throw new Error(
+      `wheel 合并不正确：派发 ${burstCount} 个，Host 收到 ${burstWheel} 个`
+    );
+  }
+  const expectedBurstDelta = 1.2 * burstCount * Number(dispatched.dpr);
+  if (Math.abs(afterBurst.wheelDelta - expectedBurstDelta) > 0.5) {
+    throw new Error(
+      `wheel 合并 delta 不正确：期望≈${expectedBurstDelta}，实际=${afterBurst.wheelDelta}`
+    );
+  }
   return {
     wheel: probe.wheel,
     delta: probe.wheelDelta,
+    burstCount,
+    burstWheel,
+    burstDelta: afterBurst.wheelDelta,
     focused: String(probe.focus ?? '') === 'user-in',
     ...dispatched,
   };
@@ -1253,11 +2117,15 @@ async function runDropMode(send) {
   }
 }
 
-async function readA11ySurface(send) {
+async function readA11ySurface(
+  send,
+  containerId = 'y901-a11y',
+  imeId = 'y901-ime'
+) {
   const dom = await evaluate(
     send,
     `(() => {
-      const container = document.getElementById('y901-a11y');
+      const container = document.getElementById(${JSON.stringify(containerId)});
       if (!container) return null;
       const nodes = Array.from(container.querySelectorAll('[data-y901-id]'));
       const htmlIds = nodes.map((node) => node.id).filter(Boolean);
@@ -1283,6 +2151,7 @@ async function readA11ySurface(send) {
               el.getAttribute('data-y901-value') ||
               '';
         return {
+          domId: el.id || '',
           role,
           label: el.getAttribute('aria-label') || '',
           value,
@@ -1371,7 +2240,7 @@ async function readA11ySurface(send) {
         documentHasFocus: document.hasFocus(),
         visibilityState: document.visibilityState,
         ime: (() => {
-          const el = document.getElementById('y901-ime');
+          const el = document.getElementById(${JSON.stringify(imeId)});
           if (!el) return null;
           return {
             type: el.type || '',
@@ -1523,13 +2392,19 @@ async function readA11ySurface(send) {
   };
 }
 
-async function waitForA11ySurface(send, predicate, description) {
+async function waitForA11ySurface(
+  send,
+  predicate,
+  description,
+  containerId = 'y901-a11y',
+  imeId = 'y901-ime'
+) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   let lastError = '';
   while (Date.now() < deadline) {
     try {
-      last = await readA11ySurface(send);
+      last = await readA11ySurface(send, containerId, imeId);
       if (last?.dom && predicate(last)) return last;
     } catch (error) {
       lastError = error?.message ?? String(error);
@@ -1622,6 +2497,67 @@ async function runA11yMode(send) {
     '等待保存按钮的焦点代理'
   );
 
+  // **ARIA 节点可激活**：这里不是冒充 NVDA / 真实 AT，而是验证浏览器把
+  // AX 节点默认动作映射成 DOM `click` 后，容器上的委托监听器能把
+  // `data-y901-id` 穿过框架事件层送达真实按钮。页面脚本对隐藏节点调用
+  // `.click()`，与 Chrome AX 默认动作走同一条 click 路径。
+  const beforeAriaClick = await waitForEventProbe(
+    send,
+    (probe) => probe.commandCount >= 1 && probe.lastCommand === 'save',
+    '等待画布点击保存按钮的命令落账'
+  );
+  const ariaClickTarget = await evaluate(
+    send,
+    `(() => {
+      const root = document.getElementById('y901-a11y');
+      const node = root?.querySelector('[data-y901-id="save"]');
+      if (!node) return { found: false };
+      const target = {
+        found: true,
+        id: node.getAttribute('data-y901-id') || '',
+        domId: node.id || '',
+        role: node.getAttribute('role') || '',
+        label: node.getAttribute('aria-label') || '',
+        activeIdBefore: document.activeElement?.id || ''
+      };
+      node.click();
+      return target;
+    })()`
+  );
+  if (!ariaClickTarget?.found) {
+    throw new Error('隐藏 ARIA 镜像里找不到保存按钮节点');
+  }
+  await waitForEventProbe(
+    send,
+    (probe) =>
+      probe.commandCount > (beforeAriaClick?.commandCount ?? 0) &&
+      probe.lastCommand === 'save',
+    '等待 ARIA 委托 click 激活保存按钮'
+  );
+  await sleep(120);
+  const afterAriaClickProbe = await readEventProbe(send);
+  const afterAriaClickFocus = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.save?.focused === true && surface.dom.focusedCount === 1,
+    '等待 ARIA 激活后焦点镜像保持稳定'
+  );
+  const ariaActivation = {
+    id: ariaClickTarget.id,
+    domId: ariaClickTarget.domId,
+    role: ariaClickTarget.role,
+    label: ariaClickTarget.label,
+    beforeCommandCount: beforeAriaClick?.commandCount ?? 0,
+    afterCommandCount: afterAriaClickProbe?.commandCount ?? 0,
+    commandDelta:
+      (afterAriaClickProbe?.commandCount ?? 0) -
+      (beforeAriaClick?.commandCount ?? 0),
+    lastCommand: String(afterAriaClickProbe?.lastCommand ?? ''),
+    activeIdBefore: String(ariaClickTarget.activeIdBefore ?? ''),
+    activeIdAfter: String(afterAriaClickFocus.dom.activeId ?? ''),
+    focusedAfter: afterAriaClickFocus.dom.focusedIds,
+  };
+
   const findAx = (surface, role, name) =>
     surface.ax.find((node) => node.role === role && node.name === name) ?? null;
   const application = ready.ax.find(
@@ -1699,6 +2635,7 @@ async function runA11yMode(send) {
         axValue: saveAxFocus?.value ?? '',
         axDescription: saveAxFocus?.description ?? '',
       },
+      ariaActivation,
       password: {
         role: ready.dom.password.role,
         label: ready.dom.password.label,
@@ -2458,7 +3395,71 @@ async function runTabsMode(send) {
     '等待 ArrowRight 从最后一个标签回绕到第一个'
   );
 
-  return { steps };
+  const treeAction = await evaluate(
+    send,
+    `(() => {
+      const report = (args) =>
+        JSON.parse(window.y901TreeAction('views', 'select', args));
+      const read = () => {
+        const tree = JSON.parse(window.y901TreeProbe());
+        const find = (node, id) => {
+          if (!node || typeof node !== 'object') return null;
+          if (node.id === id) return node;
+          for (const child of Array.isArray(node.children) ? node.children : []) {
+            const hit = find(child, id);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        const node = find(tree, 'views');
+        return {
+          selected: String(node?.props?.selected ?? ''),
+          value: String(node?.value ?? ''),
+          hasIndex: Array.isArray(node?.actions) &&
+            node.actions.some(
+              (action) => action.name === 'select' && action.arg === 'index'
+            ),
+        };
+      };
+      const before = read();
+      const missing = report('null');
+      const afterMissing = read();
+      const invalid = report('{"index":"1"}');
+      const afterInvalid = read();
+      const valid = report('{"index":1}');
+      const afterValid = read();
+      return {
+        before,
+        missing,
+        afterMissing,
+        invalid,
+        afterInvalid,
+        valid,
+        afterValid,
+      };
+    })()`
+  );
+  const selectedSurface = await waitForA11ySurface(
+    send,
+    (state) =>
+      state.dom.activeId === 'y901-ime' &&
+      state.dom.focusedIds[0] === 'views' &&
+      state.dom.viewsActive?.targetId === 'y901-a11y-views_u23_tab1' &&
+      state.dom.viewsActive?.label === '活动' &&
+      String(state.dom.ime?.description ?? '').includes(
+        '标签栏；当前标签页：活动'
+      ) &&
+      state.axViewsActiveDescendant?.relatedNodes?.[0]?.idref ===
+        'y901-a11y-views_u23_tab1',
+    '等待树动作 select(index=1) 切换页签并同步 ARIA'
+  );
+  treeAction.targetId = selectedSurface.dom.viewsActive?.targetId ?? '';
+  treeAction.label = selectedSurface.dom.viewsActive?.label ?? '';
+  treeAction.imeDescription = selectedSurface.dom.ime?.description ?? '';
+  treeAction.axTargetId =
+    selectedSurface.axViewsActiveDescendant?.relatedNodes?.[0]?.idref ?? '';
+
+  return { steps, treeAction };
 }
 
 async function runCompositesMode(send) {
@@ -3073,7 +4074,60 @@ async function runOverlaysMode(send) {
   );
   steps.push(snapshot(surface, 'Enter -> 确定'));
 
-  return { steps };
+  const treeAction = await evaluate(
+    send,
+    `(() => {
+      const find = (node, id) => {
+        if (!node || typeof node !== 'object') return null;
+        if (node.id === id) return node;
+        for (const child of Array.isArray(node.children) ? node.children : []) {
+          const hit = find(child, id);
+          if (hit) return hit;
+        }
+        for (const popup of Array.isArray(node.popups) ? node.popups : []) {
+          const hit = find(popup, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const probe = () => JSON.parse(window.y901EventProbe());
+      const tree = () => JSON.parse(window.y901TreeProbe());
+      const beforeOpen = probe().commandCount;
+      const open = JSON.parse(window.y901TreeAction('open-dialog', 'click', 'null'));
+      const openedProbe = probe();
+      const openedTree = tree();
+      const beforeInvalid = openedProbe.commandCount;
+      const invalid = JSON.parse(
+        window.y901TreeAction('confirm-dialog', 'select', '{"index":"1"}')
+      );
+      const invalidProbe = probe();
+      const invalidStillOpen = Boolean(find(tree(), 'confirm-dialog'));
+      const select = JSON.parse(
+        window.y901TreeAction('confirm-dialog', 'select', '{"index":1}')
+      );
+      const closedProbe = probe();
+      const closedTree = tree();
+      const status = find(closedTree, 'overlay-status');
+      return {
+        beforeOpen,
+        open,
+        openedCommandCount: openedProbe.commandCount,
+        openedLastCommand: openedProbe.lastCommand,
+        openedPopup: Boolean(find(openedTree, 'confirm-dialog')),
+        beforeInvalid,
+        invalid,
+        invalidCommandCount: invalidProbe.commandCount,
+        invalidStillOpen,
+        select,
+        closedCommandCount: closedProbe.commandCount,
+        closedLastCommand: closedProbe.lastCommand,
+        closedPopup: Boolean(find(closedTree, 'confirm-dialog')),
+        status: String(status?.label ?? ''),
+      };
+    })()`
+  );
+
+  return { steps, treeAction };
 }
 
 async function runFullscreenMode(send) {
@@ -3150,6 +4204,1066 @@ async function runFullscreenMode(send) {
   };
 }
 
+async function runMultiMode(send) {
+  await Promise.all([
+    waitForMultiTree(
+      send,
+      'left',
+      (tree) => Boolean(findNode(tree, 'user-in')),
+      '等待 left 实例安装演示树'
+    ),
+    waitForMultiTree(
+      send,
+      'right',
+      (tree) => Boolean(findNode(tree, 'user-in')),
+      '等待 right 实例安装演示树'
+    ),
+  ]);
+
+  const initialLeft = await waitForMultiTextInput(
+    send,
+    'left',
+    'user-in',
+    () => true,
+    '读取 left 初始文本'
+  );
+  const initialRight = await waitForMultiTextInput(
+    send,
+    'right',
+    'user-in',
+    () => true,
+    '读取 right 初始文本'
+  );
+
+  // 同一个 canvas / runtime id 不能注册两次；错误必须可观察，而不是静默复用旧实例。
+  const duplicateRuntimeProbe = await probeMultiValue(
+    send,
+    `api.startOn('canvas-spare', 'left')`
+  );
+  const duplicateCanvasProbe = await probeMultiValue(
+    send,
+    `api.startOn('canvas-left', 'spare')`
+  );
+  if (!duplicateRuntimeProbe.ok || !duplicateCanvasProbe.ok) {
+    throw new Error(
+      `重复挂载探针失败：runtime=${JSON.stringify(duplicateRuntimeProbe)} ` +
+        `canvas=${JSON.stringify(duplicateCanvasProbe)}`
+    );
+  }
+
+  const leftA11yBefore = await waitForMultiA11y(
+    send,
+    'left',
+    (surface) =>
+      surface.dom.count > 0 &&
+      Boolean(surface.dom.user) &&
+      Boolean(surface.dom.historyActive),
+    '等待 left ARIA 镜像发布'
+  );
+  const rightA11yBefore = await waitForMultiA11y(
+    send,
+    'right',
+    (surface) =>
+      surface.dom.count > 0 &&
+      Boolean(surface.dom.user) &&
+      Boolean(surface.dom.historyActive),
+    '等待 right ARIA 镜像发布'
+  );
+
+  await focusMultiNode(send, 'left', 'canvas-left', 'user-in');
+  const activeAfterLeftFocus = await waitForActiveElement(
+    send,
+    'y901-ime-left',
+    'left 点击后焦点应属于 left IME 桥'
+  );
+  const leftEventsBeforeZ = await probeMultiEvents(send, 'left');
+  if (!leftEventsBeforeZ.ok) {
+    throw new Error('读取 left Z 输入前事件探针失败');
+  }
+  await dispatchKey(send, {
+    key: 'Z',
+    code: 'KeyZ',
+    virtualKeyCode: 90,
+    text: 'Z',
+  });
+  const leftTyped = await waitForMultiTextInput(
+    send,
+    'left',
+    'user-in',
+    (input) => input.text === `${initialLeft.text}Z`,
+    '等待 left 文本更新'
+  );
+  // 可打印字符只产生 Char，不产生 KeyDown；char 事件可能先更新文本，
+  // keyup 仍在下一次宿主轮询中。先等 Z 的 keyup 落账，避免迟到的
+  // keyup 被计入 ArrowDown 增量。
+  await waitForMultiEvents(
+    send,
+    'left',
+    (events) => events.keyUp > leftEventsBeforeZ.events.keyUp,
+    '等待 left Z 的 keyup 进入 Host'
+  );
+  const rightWhileLeftFocused = await probeMultiTextInput(
+    send,
+    'right',
+    'user-in'
+  );
+  if (!rightWhileLeftFocused.ok) {
+    throw new Error(
+      `left 输入时读取 right 文本失败：${rightWhileLeftFocused.error}`
+    );
+  }
+
+  const leftEventsBeforeArrow = await probeMultiEvents(send, 'left');
+  const rightEventsBeforeLeftArrow = await probeMultiEvents(send, 'right');
+  if (!leftEventsBeforeArrow.ok || !rightEventsBeforeLeftArrow.ok) {
+    throw new Error('读取输入前事件探针失败');
+  }
+  await dispatchKey(send, {
+    key: 'ArrowDown',
+    code: 'ArrowDown',
+    virtualKeyCode: 40,
+    text: '',
+  });
+  const leftEventsAfterArrow = await waitForMultiEvents(
+    send,
+    'left',
+    (events) =>
+      events.keyDown > leftEventsBeforeArrow.events.keyDown &&
+      events.keyUp > leftEventsBeforeArrow.events.keyUp,
+    '等待 left ArrowDown 进入 Host'
+  );
+  const rightEventsAfterLeftArrow = await probeMultiEvents(send, 'right');
+  if (!rightEventsAfterLeftArrow.ok) {
+    throw new Error('left 输入后读取 right 事件探针失败');
+  }
+
+  const leftA11yFocused = await waitForMultiA11y(
+    send,
+    'left',
+    (surface) =>
+      surface.dom.user?.focused === true &&
+      String(surface.dom.user?.value ?? '') === leftTyped.text &&
+      surface.dom.focusedCount === 1,
+    '等待 left ARIA 焦点与文本同步'
+  );
+  const rightA11yIdle = await waitForMultiA11y(
+    send,
+    'right',
+    (surface) => surface.dom.focusedCount === 0,
+    '等待 right ARIA 保持未聚焦'
+  );
+
+  await focusMultiNode(send, 'right', 'canvas-right', 'user-in');
+  const activeAfterRightFocus = await waitForActiveElement(
+    send,
+    'y901-ime-right',
+    'right 点击后焦点应属于 right IME 桥'
+  );
+  const rightEventsBeforeY = await probeMultiEvents(send, 'right');
+  if (!rightEventsBeforeY.ok) {
+    throw new Error('读取 right Y 输入前事件探针失败');
+  }
+  await dispatchKey(send, {
+    key: 'Y',
+    code: 'KeyY',
+    virtualKeyCode: 89,
+    text: 'Y',
+  });
+  const rightTyped = await waitForMultiTextInput(
+    send,
+    'right',
+    'user-in',
+    (input) => input.text === `${initialRight.text}Y`,
+    '等待 right 文本更新'
+  );
+  await waitForMultiEvents(
+    send,
+    'right',
+    (events) => events.keyUp > rightEventsBeforeY.events.keyUp,
+    '等待 right Y 的 keyup 进入 Host'
+  );
+  const leftWhileRightFocused = await probeMultiTextInput(
+    send,
+    'left',
+    'user-in'
+  );
+  if (!leftWhileRightFocused.ok) {
+    throw new Error(
+      `right 输入时读取 left 文本失败：${leftWhileRightFocused.error}`
+    );
+  }
+  const rightEventsBeforeArrow = await probeMultiEvents(send, 'right');
+  const leftEventsBeforeRightArrow = await probeMultiEvents(send, 'left');
+  if (!rightEventsBeforeArrow.ok || !leftEventsBeforeRightArrow.ok) {
+    throw new Error('读取 right ArrowUp 前事件探针失败');
+  }
+  await dispatchKey(send, {
+    key: 'ArrowUp',
+    code: 'ArrowUp',
+    virtualKeyCode: 38,
+    text: '',
+  });
+  const rightEventsAfterArrow = await waitForMultiEvents(
+    send,
+    'right',
+    (events) =>
+      events.keyDown > rightEventsBeforeArrow.events.keyDown &&
+      events.keyUp > rightEventsBeforeArrow.events.keyUp,
+    '等待 right ArrowUp 进入 Host'
+  );
+  const leftEventsAfterRightArrow = await probeMultiEvents(send, 'left');
+  if (!leftEventsAfterRightArrow.ok) {
+    throw new Error('right 输入后读取 left 事件探针失败');
+  }
+
+  const rightA11yFocused = await waitForMultiA11y(
+    send,
+    'right',
+    (surface) =>
+      surface.dom.user?.focused === true &&
+      String(surface.dom.user?.value ?? '') === rightTyped.text &&
+      surface.dom.focusedCount === 1,
+    '等待 right ARIA 焦点与文本同步'
+  );
+  const leftA11yAfterRightFocus = await waitForMultiA11y(
+    send,
+    'left',
+    (surface) =>
+      surface.dom.focusedCount === 1 &&
+      String(surface.dom.user?.value ?? '') === leftTyped.text,
+    '等待 left ARIA 保持本实例焦点与文本'
+  );
+
+  const summarizeA11y = (surface) => ({
+    count: surface.dom.count,
+    htmlIdCount: surface.dom.htmlIdCount,
+    uniqueHtmlIdCount: surface.dom.uniqueHtmlIdCount,
+    activeDescendantCount: surface.dom.activeDescendantCount,
+    activeDescendantValid: surface.dom.activeDescendantValid,
+    focusedCount: surface.dom.focusedCount,
+    userDomId: surface.dom.user?.domId ?? '',
+    userValue: surface.dom.user?.value ?? '',
+    userFocused: surface.dom.user?.focused ?? false,
+    historyTarget: surface.dom.historyActive?.targetId ?? '',
+    historyValid: surface.dom.historyActive?.valid ?? false,
+    imeLabel: surface.dom.ime?.label ?? '',
+    imeDescription: surface.dom.ime?.description ?? '',
+    imeActiveDescendant: surface.dom.ime?.activeDescendant ?? '',
+  });
+
+  const disposeProbe = await probeMultiValue(
+    send,
+    `api.disposeInstance('left')`
+  );
+  if (!disposeProbe.ok) {
+    throw new Error(`销毁 left 实例失败：${disposeProbe.error}`);
+  }
+  const disposeResult = disposeProbe.value;
+  const domAfterDispose = await waitForMultiDomState(
+    send,
+    ['canvas-left', 'y901-ime-left', 'y901-a11y-left'],
+    (state) =>
+      state.elements['canvas-left'] === true &&
+      state.elements['y901-ime-left'] === false &&
+      state.elements['y901-a11y-left'] === false,
+    '等待 left 的 IME / ARIA 从 DOM 移除'
+  );
+  const leftAfterDispose = await probeMultiTree(send, 'left');
+
+  await waitForActiveElement(
+    send,
+    'y901-ime-right',
+    '销毁 left 后 right 仍应保持焦点'
+  );
+  await dispatchKey(send, {
+    key: 'Q',
+    code: 'KeyQ',
+    virtualKeyCode: 81,
+    text: 'Q',
+  });
+  const rightAfterDispose = await waitForMultiTextInput(
+    send,
+    'right',
+    'user-in',
+    (input) => input.text === `${rightTyped.text}Q`,
+    '销毁 left 后 right 仍可独立输入'
+  );
+
+  const remountProbe = await probeMultiValue(
+    send,
+    `api.startOn('canvas-left', 'left2')`
+  );
+  if (!remountProbe.ok) {
+    throw new Error(`重挂 left canvas 失败：${remountProbe.error}`);
+  }
+  const remountResult = remountProbe.value;
+  await waitForMultiTree(
+    send,
+    'left2',
+    (tree) => Boolean(findNode(tree, 'user-in')),
+    '等待 left2 实例安装演示树'
+  );
+  const initialLeft2 = await waitForMultiTextInput(
+    send,
+    'left2',
+    'user-in',
+    () => true,
+    '读取 left2 初始文本'
+  );
+  await focusMultiNode(send, 'left2', 'canvas-left', 'user-in');
+  await dispatchKey(send, {
+    key: 'X',
+    code: 'KeyX',
+    virtualKeyCode: 88,
+    text: 'X',
+  });
+  const left2Typed = await waitForMultiTextInput(
+    send,
+    'left2',
+    'user-in',
+    (input) => input.text === `${initialLeft2.text}X`,
+    '等待 left2 文本更新'
+  );
+  const rightAfterRemount = await probeMultiTextInput(
+    send,
+    'right',
+    'user-in'
+  );
+  if (!rightAfterRemount.ok) {
+    throw new Error(
+      `left2 输入时读取 right 文本失败：${rightAfterRemount.error}`
+    );
+  }
+  const left2A11y = await waitForMultiA11y(
+    send,
+    'left2',
+    (surface) =>
+      surface.dom.count > 0 &&
+      surface.dom.user?.focused === true &&
+      String(surface.dom.user?.value ?? '') === left2Typed.text,
+    '等待 left2 ARIA 镜像发布'
+  );
+  const domAfterRemount = await readMultiDomState(send, [
+    'y901-ime-left',
+    'y901-a11y-left',
+    'y901-ime-left2',
+    'y901-a11y-left2',
+  ]);
+
+  return {
+    duplicateRuntime: duplicateRuntimeProbe.value,
+    duplicateCanvas: duplicateCanvasProbe.value,
+    leftInput: {
+      initial: initialLeft.text,
+      typed: leftTyped.text,
+      rightUnchanged: rightWhileLeftFocused.input.text,
+      activeId: activeAfterLeftFocus,
+      eventDelta: {
+        keyDown:
+          leftEventsAfterArrow.keyDown - leftEventsBeforeArrow.events.keyDown,
+        keyUp: leftEventsAfterArrow.keyUp - leftEventsBeforeArrow.events.keyUp,
+        rightKeyDown:
+          rightEventsAfterLeftArrow.events.keyDown -
+          rightEventsBeforeLeftArrow.events.keyDown,
+        rightKeyUp:
+          rightEventsAfterLeftArrow.events.keyUp -
+          rightEventsBeforeLeftArrow.events.keyUp,
+      },
+    },
+    rightInput: {
+      initial: initialRight.text,
+      typed: rightTyped.text,
+      leftUnchanged: leftWhileRightFocused.input.text,
+      activeId: activeAfterRightFocus,
+      eventDelta: {
+        keyDown:
+          rightEventsAfterArrow.keyDown - rightEventsBeforeArrow.events.keyDown,
+        keyUp: rightEventsAfterArrow.keyUp - rightEventsBeforeArrow.events.keyUp,
+        leftKeyDown:
+          leftEventsAfterRightArrow.events.keyDown -
+          leftEventsBeforeRightArrow.events.keyDown,
+        leftKeyUp:
+          leftEventsAfterRightArrow.events.keyUp -
+          leftEventsBeforeRightArrow.events.keyUp,
+      },
+    },
+    aria: {
+      leftBefore: summarizeA11y(leftA11yBefore),
+      rightBefore: summarizeA11y(rightA11yBefore),
+      leftFocused: summarizeA11y(leftA11yFocused),
+      rightIdle: summarizeA11y(rightA11yIdle),
+      rightFocused: summarizeA11y(rightA11yFocused),
+      leftAfterRightFocus: summarizeA11y(leftA11yAfterRightFocus),
+      left2: summarizeA11y(left2A11y),
+    },
+    dispose: {
+      ok: Boolean(disposeResult?.ok && disposeResult?.value === true),
+      error: disposeResult?.error ?? '',
+      leftProbeGone: !leftAfterDispose.ok,
+      leftProbeError: leftAfterDispose.error ?? '',
+      canvasStayed: domAfterDispose.elements['canvas-left'] === true,
+      imeGone: domAfterDispose.elements['y901-ime-left'] === false,
+      ariaGone: domAfterDispose.elements['y901-a11y-left'] === false,
+      rightValue: rightAfterDispose.text,
+    },
+    remount: {
+      ok: remountResult?.ok === true,
+      error: remountResult?.error ?? '',
+      initial: initialLeft2.text,
+      typed: left2Typed.text,
+      rightUnchanged: rightAfterRemount.input.text,
+      ime2: domAfterRemount.elements['y901-ime-left2'] === true,
+      aria2: domAfterRemount.elements['y901-a11y-left2'] === true,
+      oldImeGone: domAfterRemount.elements['y901-ime-left'] === false,
+      oldAriaGone: domAfterRemount.elements['y901-a11y-left'] === false,
+    },
+  };
+}
+
+async function readDebugState(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const api = window.y901Dev;
+      if (!api) {
+        return { ready: false, error: 'window.y901Dev 不存在', title: document.title };
+      }
+      let snapshot = null;
+      let runtimes = null;
+      let error = '';
+      try {
+        snapshot = api.snapshot();
+        runtimes = api.runtimes();
+      } catch (caught) {
+        error = String(caught && (caught.message || caught));
+      }
+      return {
+        ready: Boolean(api.ready),
+        title: document.title,
+        snapshot,
+        runtimes,
+        error,
+      };
+    })()`
+  );
+}
+
+async function runDebugMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  let lastIssue = '';
+  while (Date.now() < deadline) {
+    state = await readDebugState(send);
+    if (state?.ready && state?.snapshot?.debug?.statsAvailable) break;
+    lastIssue = state?.error || state?.snapshot?.debug?.lastFrame?.error || '';
+    await sleep(100);
+  }
+  if (!state?.ready) {
+    throw new Error(
+      `debug 页面未就绪：${lastIssue || state?.title || 'unknown'}`
+    );
+  }
+  const snapshot = state.snapshot;
+  if (!snapshot) {
+    throw new Error(`无法读取统一调试快照：${state.error || lastIssue}`);
+  }
+  if (snapshot.schemaVersion !== 1) {
+    throw new Error(`调试快照 schema 错误：${snapshot.schemaVersion}`);
+  }
+  if (snapshot.instance?.runtimeId !== 'dev') {
+    throw new Error(
+      `实例信息错误：${JSON.stringify(snapshot.instance ?? null)}`
+    );
+  }
+  if (snapshot.instance?.canvasId !== 'dev-canvas') {
+    throw new Error(`canvas 映射错误：${snapshot.instance?.canvasId}`);
+  }
+  if (!(Number(snapshot.tree?.nodeCount) > 0)) {
+    throw new Error(`语义树节点数无效：${snapshot.tree?.nodeCount}`);
+  }
+  if (snapshot.renderer?.renderer !== '2d') {
+    throw new Error(`默认 pkg 的渲染器应为 2d，实际 ${snapshot.renderer?.renderer}`);
+  }
+  if (!(Number(snapshot.renderer?.canvasWidth) > 0)) {
+    throw new Error(`canvas 宽度无效：${snapshot.renderer?.canvasWidth}`);
+  }
+  if (snapshot.debug?.statsEnabled !== true) {
+    throw new Error('调试页没有开启帧统计');
+  }
+  if (snapshot.debug?.statsAvailable !== true) {
+    throw new Error('帧统计尚未交付');
+  }
+  const stages = snapshot.debug?.renderStats?.stages ?? {};
+  if (typeof stages.total_frame !== 'number') {
+    throw new Error(`缺少 total_frame 阶段：${JSON.stringify(stages)}`);
+  }
+  const counters = snapshot.debug?.renderStats?.counters;
+  if (!counters || typeof counters.dirty_rects !== 'number') {
+    throw new Error(`缺少渲染计数器：${JSON.stringify(counters ?? null)}`);
+  }
+  if (!Array.isArray(snapshot.runtimes)) {
+    throw new Error('快照里缺少 runtime 列表');
+  }
+  if (!snapshot.runtimes.some((entry) => entry.runtimeId === 'dev')) {
+    throw new Error(`runtime 列表缺少 dev：${JSON.stringify(snapshot.runtimes)}`);
+  }
+
+  const treeInspector = await evaluate(
+    send,
+    `(() => {
+      const button = document.getElementById('btn-tree');
+      const filter = document.getElementById('tree-filter');
+      const details = document.getElementById('tree-details');
+      if (!button || !filter || !details) return { error: '节点树控件缺失' };
+      button.click();
+      const rows = () => document.querySelectorAll('#tree-nodes .node-row').length;
+      const tree = window.y901Dev.tree();
+      const treeTags = window.y901Dev.treeTags();
+      const roleQuery = window.y901Dev.queryTree('role:' + (tree?.role || ''));
+      const objectQuery = window.y901Dev.queryTree({ id: tree?.id || '' });
+      const predicateQuery = window.y901Dev.queryTree((node) => node.id === tree?.id);
+      const apiFilterHits = window.y901Dev.filterTree('#' + (tree?.id || ''));
+      const apiFilterRows = rows();
+      window.y901Dev.filterTree('');
+      const before = rows();
+      const scopedQuery = 'role:' + (tree?.role || '');
+      filter.value = scopedQuery;
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+      const scoped = rows();
+      filter.value = 'role:__y901_no_such_role__';
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+      const hidden = rows();
+      filter.value = '';
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+      const restored = rows();
+      const saveRow = document.querySelector('#tree-nodes .node-row[data-node-id="save"]');
+      if (saveRow) saveRow.click();
+      const selectedId = document.querySelector('#tree-selection .selection-title')?.textContent ?? '';
+      const actionButtons = Array.from(
+        document.querySelectorAll('#tree-selection .node-action')
+      );
+      let flat = 0;
+      const walk = (node) => {
+        if (!node || typeof node !== 'object') return;
+        flat += 1;
+        for (const child of Array.isArray(node.children) ? node.children : []) walk(child);
+      };
+      walk(tree);
+      for (const popup of Array.isArray(tree?.popups) ? tree.popups : []) walk(popup);
+      return {
+        rootId: tree?.id || '',
+        rootRole: tree?.role || '',
+        treeTagCount: treeTags.length,
+        treeRoleHits: roleQuery.length,
+        treeObjectHits: objectQuery.length,
+        treePredicateHits: predicateQuery.length,
+        treeApiFilterHits: apiFilterHits,
+        treeApiFilterRows: apiFilterRows,
+        scopedQuery,
+        scopedRows: scoped,
+        treeHelp: window.y901Dev.treeHelp(),
+        treeNodes: flat,
+        uiRows: before,
+        hiddenRows: hidden,
+        restoredRows: restored,
+        detailsOpen: details.open,
+        selectedId,
+        actionLabels: actionButtons.map((node) => node.dataset.action || node.textContent),
+        hasActionArgs: Boolean(document.getElementById('tree-action-args')),
+      };
+    })()`
+  );
+  if (treeInspector?.error) throw new Error(treeInspector.error);
+  if (!treeInspector.rootId || !treeInspector.rootRole) {
+    throw new Error(`节点树根信息无效：${JSON.stringify(treeInspector)}`);
+  }
+  if (!(Number(treeInspector.treeTagCount) > 0)) {
+    throw new Error(`节点树没有生成标签：${JSON.stringify(treeInspector)}`);
+  }
+  if (!(Number(treeInspector.treeRoleHits) > 0)) {
+    throw new Error(`role: 查询没有命中：${JSON.stringify(treeInspector)}`);
+  }
+  if (treeInspector.treeObjectHits !== 1) {
+    throw new Error(`对象查询没有精确命中根节点：${JSON.stringify(treeInspector)}`);
+  }
+  if (treeInspector.treePredicateHits !== 1) {
+    throw new Error(`谓词查询没有精确命中根节点：${JSON.stringify(treeInspector)}`);
+  }
+  if (treeInspector.treeApiFilterHits !== 1 || treeInspector.treeApiFilterRows !== 1) {
+    throw new Error(`filterTree 没有过滤到根节点：${JSON.stringify(treeInspector)}`);
+  }
+  if (!(Number(treeInspector.scopedRows) > 0)) {
+    throw new Error(`role: 面板过滤没有命中：${JSON.stringify(treeInspector)}`);
+  }
+  if (!treeInspector.treeHelp) {
+    throw new Error('treeHelp() 为空');
+  }
+  if (!(Number(treeInspector.treeNodes) > 0)) {
+    throw new Error(`节点树 API 为空：${JSON.stringify(treeInspector)}`);
+  }
+  if (!(Number(treeInspector.uiRows) > 0)) {
+    throw new Error(`节点树面板没有渲染节点：${JSON.stringify(treeInspector)}`);
+  }
+  if (treeInspector.hiddenRows !== 0) {
+    throw new Error(`节点树过滤没有隐藏不匹配项：${JSON.stringify(treeInspector)}`);
+  }
+  if (treeInspector.restoredRows !== treeInspector.uiRows) {
+    throw new Error(`节点树过滤恢复后行数不一致：${JSON.stringify(treeInspector)}`);
+  }
+  if (treeInspector.detailsOpen !== true) {
+    throw new Error('节点树按钮没有展开检查器');
+  }
+  if (treeInspector.selectedId !== 'save') {
+    throw new Error(`节点树没有选中 save：${JSON.stringify(treeInspector)}`);
+  }
+  if (!treeInspector.actionLabels.includes('click')) {
+    throw new Error(`选中节点没有列出 click action：${JSON.stringify(treeInspector)}`);
+  }
+  if (treeInspector.hasActionArgs !== true) {
+    throw new Error('选中节点没有 action 参数输入框');
+  }
+
+  const beforeWheel = Number(snapshot.debug?.input?.wheel ?? 0);
+  const injected = await evaluate(
+    send,
+    `(() => {
+      const canvas = document.getElementById('dev-canvas');
+      if (!canvas) return false;
+      const rect = canvas.getBoundingClientRect();
+      canvas.dispatchEvent(new WheelEvent('wheel', {
+        deltaY: 24,
+        deltaMode: 0,
+        clientX: rect.left + rect.width * 0.25,
+        clientY: rect.top + rect.height * 0.25,
+        bubbles: true,
+        cancelable: true
+      }));
+      return true;
+    })()`
+  );
+  if (!injected) throw new Error('无法向 debug canvas 注入滚轮事件');
+
+  let afterWheel = snapshot;
+  const wheelDeadline = Date.now() + 5000;
+  while (Date.now() < wheelDeadline) {
+    afterWheel = (await readDebugState(send)).snapshot;
+    if (Number(afterWheel?.debug?.input?.wheel ?? 0) > beforeWheel) break;
+    await sleep(100);
+  }
+  const wheelDelta =
+    Number(afterWheel?.debug?.input?.wheel ?? 0) - beforeWheel;
+  if (wheelDelta < 1) {
+    throw new Error(
+      `原始输入计数没有记录滚轮：${JSON.stringify(afterWheel?.debug?.input ?? null)}`
+    );
+  }
+
+  await evaluate(send, `window.y901Dev.setStatsEnabled(false)`);
+  await sleep(100);
+  const disabled = (await readDebugState(send)).snapshot;
+  if (disabled?.debug?.statsEnabled !== false) {
+    throw new Error('关闭帧统计后 statsEnabled 仍为 true');
+  }
+  if (disabled?.debug?.renderStats !== null) {
+    throw new Error('关闭帧统计后仍返回旧 renderStats');
+  }
+
+  await evaluate(send, `window.y901Dev.setStatsEnabled(true)`);
+  let reenabled = disabled;
+  const reenableDeadline = Date.now() + 5000;
+  while (Date.now() < reenableDeadline) {
+    reenabled = (await readDebugState(send)).snapshot;
+    if (reenabled?.debug?.statsAvailable === true) break;
+    await sleep(100);
+  }
+  if (reenabled?.debug?.statsAvailable !== true) {
+    throw new Error('重新开启帧统计后没有新样本');
+  }
+
+  const apiAction = await evaluate(
+    send,
+    `(() => {
+      const before = window.y901Dev.snapshot().hostEvents.commandCount;
+      const report = window.y901Dev.dispatchTree('save', 'click', null);
+      const after = window.y901Dev.snapshot().hostEvents.commandCount;
+      return { before, after, report };
+    })()`
+  );
+  if (!apiAction?.report?.ok || !apiAction.report.handled) {
+    throw new Error(`API action 派发失败：${JSON.stringify(apiAction)}`);
+  }
+  if (!Array.isArray(apiAction.report.commands) ||
+      !apiAction.report.commands.includes('save')) {
+    throw new Error(`API action 没有产生 save 命令：${JSON.stringify(apiAction)}`);
+  }
+  if (apiAction.report.lastCommand !== 'save' ||
+      apiAction.after !== apiAction.before + 1 ||
+      apiAction.report.commandCountAfter !== apiAction.report.commandCountBefore + 1) {
+    throw new Error(`API action 的 Host 命令计数不对：${JSON.stringify(apiAction)}`);
+  }
+
+  const uiActionStart = await evaluate(
+    send,
+    `(() => {
+      const before = window.y901Dev.snapshot().hostEvents.commandCount;
+      const button = document.querySelector(
+        '#tree-selection button.node-action[data-action="click"]'
+      );
+      if (!button) return { before, clicked: false };
+      button.click();
+      return { before, clicked: true };
+    })()`
+  );
+  if (!uiActionStart?.clicked) {
+    throw new Error('无法点击节点树里的 action 按钮');
+  }
+  let uiActionState = reenabled;
+  const uiActionDeadline = Date.now() + 5000;
+  while (Date.now() < uiActionDeadline) {
+    uiActionState = (await readDebugState(send)).snapshot;
+    if (Number(uiActionState?.hostEvents?.commandCount ?? 0) > uiActionStart.before) break;
+    await sleep(50);
+  }
+  const uiActionDelta =
+    Number(uiActionState?.hostEvents?.commandCount ?? 0) - uiActionStart.before;
+  if (uiActionDelta !== 1 || uiActionState?.hostEvents?.lastCommand !== 'save') {
+    throw new Error(
+      `页面 action 按钮没有只派发一次 save：${JSON.stringify(uiActionState?.hostEvents ?? null)}`
+    );
+  }
+
+  const invalidAction = await evaluate(
+    send,
+    `(() => {
+      const before = window.y901Dev.snapshot().hostEvents.commandCount;
+      const missingNode = window.y901Dev.dispatchTree('__y901_missing_node__', 'click');
+      const missingAction = window.y901Dev.dispatchTree('save', '__y901_missing_action__');
+      const after = window.y901Dev.snapshot().hostEvents.commandCount;
+      return { before, after, missingNode, missingAction };
+    })()`
+  );
+  if (invalidAction?.missingNode?.ok !== false ||
+      invalidAction?.missingAction?.ok !== false ||
+      !invalidAction.missingNode.error ||
+      !invalidAction.missingAction.error ||
+      invalidAction.after !== invalidAction.before) {
+    throw new Error(`非法 action 没有被安全拒绝：${JSON.stringify(invalidAction)}`);
+  }
+
+  const parameterizedAction = await evaluate(
+    send,
+    `(() => {
+      const find = (node, id) => {
+        if (!node || typeof node !== 'object') return null;
+        if (node.id === id) return node;
+        for (const child of Array.isArray(node.children) ? node.children : []) {
+          const hit = find(child, id);
+          if (hit) return hit;
+        }
+        for (const popup of Array.isArray(node.popups) ? node.popups : []) {
+          const hit = find(popup, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const beforeTree = window.y901Dev.tree();
+      const beforeText = String(find(beforeTree, 'user-in')?.value ?? '');
+      const text = 'admin-web-param';
+      const textReport = window.y901Dev.dispatchTree('user-in', 'set_text', { text });
+      const textTree = window.y901Dev.tree();
+      const afterText = String(find(textTree, 'user-in')?.value ?? '');
+      const tableReport = window.y901Dev.dispatchTree('history', 'select_row', { row: 2 });
+      const tableTree = window.y901Dev.tree();
+      const tableNode = find(tableTree, 'history');
+      const beforeInvalid = window.y901Dev.snapshot().hostEvents.commandCount;
+      const missingArgs = window.y901Dev.dispatchTree('user-in', 'set_text', {});
+      const wrongArgs = window.y901Dev.dispatchTree('user-in', 'set_text', { text: 42 });
+      const invalidJson = window.y901Dev.dispatchTree('user-in', 'set_text', '{');
+      const invalidTree = window.y901Dev.tree();
+      const afterInvalid = window.y901Dev.snapshot().hostEvents.commandCount;
+      return {
+        beforeText,
+        text,
+        textReport,
+        afterText,
+        tableReport,
+        tableValue: String(tableNode?.value ?? ''),
+        tableSelected: Number(tableNode?.state?.selected ?? -1),
+        beforeInvalid,
+        afterInvalid,
+        invalidTextUnchanged: String(find(invalidTree, 'user-in')?.value ?? '') === text,
+        missingArgs,
+        wrongArgs,
+        invalidJson
+      };
+    })()`
+  );
+  if (!parameterizedAction?.textReport?.ok ||
+      !parameterizedAction.textReport.handled ||
+      parameterizedAction.afterText !== parameterizedAction.text) {
+    throw new Error(`文本 set_text 带参派发失败：${JSON.stringify(parameterizedAction)}`);
+  }
+  if (!parameterizedAction?.tableReport?.ok ||
+      !parameterizedAction.tableReport.handled ||
+      parameterizedAction.tableValue !== 'row 2' ||
+      parameterizedAction.tableSelected !== 2) {
+    throw new Error(`表格 select_row 带参派发失败：${JSON.stringify(parameterizedAction)}`);
+  }
+  if (parameterizedAction.missingArgs?.ok !== false ||
+      parameterizedAction.wrongArgs?.ok !== false ||
+      parameterizedAction.invalidJson?.ok !== false ||
+      !parameterizedAction.missingArgs.error ||
+      !parameterizedAction.wrongArgs.error ||
+      !parameterizedAction.invalidJson.error ||
+      parameterizedAction.beforeInvalid !== parameterizedAction.afterInvalid ||
+      !parameterizedAction.invalidTextUnchanged) {
+    throw new Error(`带参 action 的非法参数没有被拒绝：${JSON.stringify(parameterizedAction)}`);
+  }
+
+  const uiParameterized = await evaluate(
+    send,
+    `(() => {
+      const tree = window.y901Dev.selectTree('user-in');
+      const args = document.getElementById('tree-action-args');
+      const button = document.querySelector(
+        '#tree-selection button.node-action[data-action="set_text"]'
+      );
+      if (!tree || !args || !button) {
+        return { selected: Boolean(tree), hasArgs: Boolean(args), hasButton: Boolean(button) };
+      }
+      const text = 'admin-ui-param';
+      args.value = JSON.stringify({ text });
+      args.dispatchEvent(new Event('input', { bubbles: true }));
+      button.click();
+      return { selected: true, hasArgs: true, hasButton: true, text };
+    })()`
+  );
+  if (!uiParameterized?.selected ||
+      !uiParameterized.hasArgs ||
+      !uiParameterized.hasButton) {
+    throw new Error(`无法准备页面带参 action：${JSON.stringify(uiParameterized)}`);
+  }
+  await sleep(150);
+  const uiParameterizedState = await evaluate(
+    send,
+    `(() => {
+      const find = (node, id) => {
+        if (!node || typeof node !== 'object') return null;
+        if (node.id === id) return node;
+        for (const child of Array.isArray(node.children) ? node.children : []) {
+          const hit = find(child, id);
+          if (hit) return hit;
+        }
+        for (const popup of Array.isArray(node.popups) ? node.popups : []) {
+          const hit = find(popup, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const node = find(window.y901Dev.tree(), 'user-in');
+      return {
+        value: String(node?.value ?? ''),
+        report: window.y901Dev.lastAction(),
+        selectedRow: document.querySelector(
+          '#tree-nodes .node-row.selected[data-node-id="user-in"]'
+        )?.getAttribute('data-node-id') ?? ''
+      };
+    })()`
+  );
+  if (uiParameterizedState?.value !== uiParameterized.text ||
+      uiParameterizedState.report?.ok !== true ||
+      uiParameterizedState.report?.action !== 'set_text' ||
+      uiParameterizedState.selectedRow !== 'user-in') {
+    throw new Error(
+      `页面带参 action 没有改写文本或同步高亮：${JSON.stringify(uiParameterizedState)}`
+    );
+  }
+
+  return {
+    schemaVersion: snapshot.schemaVersion,
+    runtimeId: snapshot.instance.runtimeId,
+    renderer: snapshot.renderer.renderer,
+    nodeCount: snapshot.tree.nodeCount,
+    frameSequence: snapshot.debug.lastFrame.sequence,
+    statsEnabled: snapshot.debug.statsEnabled,
+    statsAvailable: snapshot.debug.statsAvailable,
+    totalFrameUs: stages.total_frame,
+    dirtyRects: counters.dirty_rects,
+    wheelDelta,
+    disabledCleared: disabled.debug.renderStats === null,
+    reenabled: reenabled.debug.statsAvailable === true,
+    runtimeCount: snapshot.runtimes.length,
+    treeRoot: `${treeInspector.rootRole}:${treeInspector.rootId}`,
+    treeTagCount: treeInspector.treeTagCount,
+    treeRoleHits: treeInspector.treeRoleHits,
+    treeObjectHits: treeInspector.treeObjectHits,
+    treePredicateHits: treeInspector.treePredicateHits,
+    treeApiFilterHits: treeInspector.treeApiFilterHits,
+    treeApiFilterRows: treeInspector.treeApiFilterRows,
+    treeScopedRows: treeInspector.scopedRows,
+    treeNodes: treeInspector.treeNodes,
+    treeUiRows: treeInspector.uiRows,
+    treeFilteredHidden: treeInspector.hiddenRows === 0,
+    treeFilteredRestored: treeInspector.restoredRows === treeInspector.uiRows,
+    treeSelectedId: treeInspector.selectedId,
+    treeActionLabels: treeInspector.actionLabels,
+    treeApiAction: apiAction.report.result,
+    treeApiCommand: apiAction.report.lastCommand,
+    treeUiActionDelta: uiActionDelta,
+    treeInvalidRejected: invalidAction.missingNode.ok === false &&
+      invalidAction.missingAction.ok === false &&
+      invalidAction.after === invalidAction.before,
+    treeTextAction: parameterizedAction.textReport.result,
+    treeTextValue: parameterizedAction.afterText,
+    treeTableAction: parameterizedAction.tableReport.result,
+    treeTableValue: parameterizedAction.tableValue,
+    treeTableSelected: parameterizedAction.tableSelected,
+    treeArgsRejected: parameterizedAction.missingArgs.ok === false &&
+      parameterizedAction.wrongArgs.ok === false &&
+      parameterizedAction.invalidJson.ok === false,
+    treeArgsNoSideEffect:
+      parameterizedAction.beforeInvalid === parameterizedAction.afterInvalid &&
+      parameterizedAction.invalidTextUnchanged,
+    treeUiTextValue: uiParameterizedState.value,
+    treeUiTextSelected: uiParameterizedState.selectedRow,
+  };
+}
+
+async function readTicksState(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const snapshot = window.y901TicksSnapshot;
+      if (typeof snapshot !== 'function') {
+        return {
+          ready: false,
+          title: document.title,
+          error: window.y901TicksError || 'window.y901TicksSnapshot 不存在'
+        };
+      }
+      try {
+        return {
+          ready: true,
+          title: document.title,
+          snapshot: snapshot(),
+          digest: typeof window.y901TickDigest === 'function'
+            ? window.y901TickDigest()
+            : ''
+        };
+      } catch (caught) {
+        return {
+          ready: false,
+          title: document.title,
+          error: String(caught && (caught.message || caught))
+        };
+      }
+    })()`
+  );
+}
+
+async function runTickMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  let lastIssue = '';
+  while (Date.now() < deadline) {
+    state = await readTicksState(send);
+    if (state?.ready && Number(state.snapshot?.debug?.ticks ?? 0) >= 3) break;
+    lastIssue =
+      state?.error ||
+      state?.snapshot?.debug?.lastFrame?.error ||
+      '';
+    await sleep(50);
+  }
+  if (!state?.ready) {
+    throw new Error(
+      `ticks 页面未就绪：${lastIssue || state?.title || 'unknown'}`
+    );
+  }
+  if (Number(state.snapshot?.debug?.ticks ?? 0) < 3) {
+    throw new Error(
+      `等待 Tick 心跳超时：${JSON.stringify(state.snapshot?.debug ?? null)}`
+    );
+  }
+
+  const before = state.snapshot;
+  const firstDigest = state.digest;
+  await sleep(250);
+  const afterState = await readTicksState(send);
+  if (!afterState?.ready) {
+    throw new Error(`读取 Tick 后状态失败：${afterState?.error || 'unknown'}`);
+  }
+  const after = afterState.snapshot;
+  let secondDigest = afterState.digest;
+  if (!secondDigest || secondDigest === firstDigest) {
+    // Spinner（8 相位）与 Skeleton（12 相位）在 24 个 Tick 后会同时回到原相位；
+    // 若采样恰好撞上整周期，再隔 100ms 取一次，避免把“刚好回到同一相位”误判成静止。
+    await sleep(100);
+    const retry = await readTicksState(send);
+    if (!retry?.ready) {
+      throw new Error(`读取 Tick 重试状态失败：${retry?.error || 'unknown'}`);
+    }
+    secondDigest = retry.digest;
+  }
+
+  if (after?.schemaVersion !== 1) {
+    throw new Error(`Tick 快照 schema 错误：${after?.schemaVersion}`);
+  }
+  if (after?.instance?.runtimeId !== 'ticks') {
+    throw new Error(`Tick 实例 id 错误：${after?.instance?.runtimeId}`);
+  }
+  if (after?.renderer?.renderer !== '2d') {
+    throw new Error(`ticks 页面默认渲染器应为 2d：${after?.renderer?.renderer}`);
+  }
+  const tickSubscribers = Number(after?.tree?.tickSubscribers ?? 0);
+  if (tickSubscribers < 2) {
+    throw new Error(`wants_tick 订阅者不足：${tickSubscribers}`);
+  }
+  const tickDelta =
+    Number(after?.debug?.ticks ?? 0) - Number(before?.debug?.ticks ?? 0);
+  const frameDelta =
+    Number(after?.debug?.frames ?? 0) - Number(before?.debug?.frames ?? 0);
+  const uploadDelta =
+    Number(after?.renderer?.uploadedFrames ?? 0) -
+    Number(before?.renderer?.uploadedFrames ?? 0);
+  if (tickDelta < 5) {
+    throw new Error(
+      `250ms 内 Tick 增长过少：${tickDelta}（${JSON.stringify(before?.debug)} -> ${JSON.stringify(after?.debug)}）`
+    );
+  }
+  if (frameDelta < 5) {
+    throw new Error(`250ms 内帧数增长过少：${frameDelta}`);
+  }
+  if (uploadDelta < 5) {
+    throw new Error(
+      `动画帧没有持续上屏：uploadedFrames +${uploadDelta}（tick +${tickDelta}）`
+    );
+  }
+  if (Number(after?.debug?.tickPeriodMs ?? 0) !== 16) {
+    throw new Error(
+      `有订阅者时 Tick 节拍应为 16ms：${after?.debug?.tickPeriodMs}`
+    );
+  }
+  if (!firstDigest || !secondDigest || firstDigest === secondDigest) {
+    throw new Error(
+      `Tick 后 canvas 像素没有变化：digest=${firstDigest}/${secondDigest}`
+    );
+  }
+
+  return {
+    runtimeId: after.instance.runtimeId,
+    tickSubscribers,
+    ticks: after.debug.ticks,
+    tickDelta,
+    frames: after.debug.frames,
+    frameDelta,
+    uploadedFrames: after.renderer.uploadedFrames,
+    uploadDelta,
+    tickPeriodMs: after.debug.tickPeriodMs,
+    digestChanged: true,
+    digests: `${firstDigest}->${secondDigest}`,
+  };
+}
+
 async function main() {
   const target = await findPageTarget();
   const { ws, send } = await connect(target.webSocketDebuggerUrl);
@@ -3174,6 +5288,13 @@ async function main() {
   else if (mode === 'composites') result = await runCompositesMode(send);
   else if (mode === 'overlays') result = await runOverlaysMode(send);
   else if (mode === 'fullscreen') result = await runFullscreenMode(send);
+  else if (mode === 'multi') result = await runMultiMode(send);
+  else if (mode === 'debug') result = await runDebugMode(send);
+  else if (mode === 'tick') result = await runTickMode(send);
+  else if (mode === 'clipboardnonsecure')
+    result = await runClipboardNonSecureMode(send);
+  else if (mode === 'clipboarddenied')
+    result = await runClipboardDeniedMode(send);
   else throw new Error(`未知模式：${mode}`);
 
   console.log(`CDP_RESULT=${JSON.stringify(result)}`);

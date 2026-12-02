@@ -62,8 +62,15 @@ try {
         $cargoArgs = @('package', '-p', $crate, '--allow-dirty', '--no-verify', '--config', $cfg) + $pkgFlags
         $out = & cargo @cargoArgs 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0) {
-            $m = [regex]::Match($out, 'Packaged (\d+) files, ([\d.]+)KiB \(([\d.]+)KiB compressed\)')
-            Write-Host ("[pkg] ok   {0,-20} files={1,-4} {2}KiB" -f $crate, $m.Groups[1].Value, $m.Groups[3].Value)
+            # 包体可能以 KiB/MiB 为单位；只匹配 KiB 会让大包统计列静默变成空白。
+            $m = [regex]::Match($out, 'Packaged (\d+) files, ([\d.]+)(KiB|MiB|GiB) \(([\d.]+)(KiB|MiB|GiB) compressed\)')
+            if ($m.Success) {
+                Write-Host ("[pkg] ok   {0,-20} files={1,-4} {2}{3} (compressed {4}{5})" -f `
+                    $crate, $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value,
+                    $m.Groups[4].Value, $m.Groups[5].Value)
+            } else {
+                Write-Host ("[pkg] ok   {0,-20} stats unavailable（cargo 输出格式未识别）" -f $crate)
+            }
         }
         else {
             Write-Host "[pkg] FAIL $crate"

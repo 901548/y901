@@ -3,24 +3,24 @@
 $ cargo check -p y901-backend-x11 --all-targets --offline
     Checking web-time v1.1.0
    Compiling thiserror v1.0.69
-    Checking bitflags v1.3.2
     Checking cfg-if v1.0.5
     Checking pin-utils v0.1.1
-    Checking unicode-script v0.5.9
-    Checking ttf-parser v0.25.1
+    Checking bitflags v1.3.2
     Checking unicode-bidi v0.3.18
-    Checking y901-core v0.7.0 (/mnt/f/Y901/crates/y901-core)
+    Checking ttf-parser v0.25.1
+    Checking unicode-script v0.5.9
+    Checking y901-core v0.7.1 (/mnt/f/Y901/crates/y901-core)
    Compiling memoffset v0.7.1
-    Checking y901-ui v0.7.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-ui v0.7.1 (/mnt/f/Y901/crates/y901-ui)
    Compiling syn v2.0.119
-    Checking y901-render v0.7.0 (/mnt/f/Y901/crates/y901-render)
-    Checking y901-runtime v0.7.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-runtime v0.7.1 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-render v0.7.1 (/mnt/f/Y901/crates/y901-render)
     Checking nix v0.26.4
    Compiling rustbus_derive v0.5.0
    Compiling thiserror-impl v1.0.69
     Checking rustbus v0.19.3
-    Checking y901-backend-x11 v0.7.0 (/mnt/f/Y901/crates/y901-backend-x11)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.97s
+    Checking y901-backend-x11 v0.7.1 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.77s
 EXIT_CHECK_X11=0
 
 === GOLDEN ===
@@ -49,43 +49,43 @@ EXIT_GOLDEN=0
 
 === REAL_WINDOW ===
 $ xvfb-run -a -s -screen 0 1280x800x24 cargo test -p y901-backend-x11 --test real_window --offline
-test clipboard_targets_property_uses_atom_type ... ok
-test dpi_scale_prefers_explicit_env_over_xft ... ok
 test cursor_shapes_are_created_and_applied ... ok
-test focus_in_and_out_update_ime_state_without_raw_events ... ok
-test handshake_reports_screen_and_visual ... ok
+test dpi_scale_prefers_explicit_env_over_xft ... ok
 test held_key_marks_auto_repeat ... ok
 test keyboard_input_reaches_the_ui_layer ... ok
+test focus_in_and_out_update_ime_state_without_raw_events ... ok
+test handshake_reports_screen_and_visual ... ok
+test create_map_and_paint_a_solid_red_window ... ok
 test keyboard_mapping_covers_ascii ... ok
 test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
 test reads_xft_dpi_from_root_resource_manager ... ok
-test reads_xsettings_through_selection_protocol ... ok
 test runtime_scale_change_rebuilds_soft_backend ... ok
+test reads_xsettings_through_selection_protocol ... ok
 test shm_and_fallback_produce_identical_pixels ... ok
 test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
 test window_implements_event_source_and_presenter ... ok
 test xdnd_four_step_chain_yields_file_drop ... ok
 test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
 
-test result: ok. 23 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.93s
+test result: ok. 23 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.81s
 
 EXIT_REAL_WINDOW=0
 
 === CLIPPY_X11 ===
 $ cargo clippy -p y901-backend-x11 --all-targets --offline -- -D warnings
-    Checking y901-core v0.7.0 (/mnt/f/Y901/crates/y901-core)
-    Checking y901-ui v0.7.0 (/mnt/f/Y901/crates/y901-ui)
-    Checking y901-runtime v0.7.0 (/mnt/f/Y901/crates/y901-runtime)
-    Checking y901-render v0.7.0 (/mnt/f/Y901/crates/y901-render)
-    Checking y901-backend-x11 v0.7.0 (/mnt/f/Y901/crates/y901-backend-x11)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.27s
+    Checking y901-core v0.7.1 (/mnt/f/Y901/crates/y901-core)
+    Checking y901-ui v0.7.1 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-runtime v0.7.1 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-render v0.7.1 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-x11 v0.7.1 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.26s
 EXIT_CLIPPY_X11=0
 
 === STROKE ===
 $ cargo test -p y901-render --test stroke_round_aa --offline
-   Compiling y901-render v0.7.0 (/mnt/f/Y901/crates/y901-render)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.51s
-     Running tests/stroke_round_aa.rs (/tmp/y901-target/debug/deps/stroke_round_aa-394ebbef3fd93853)
+   Compiling y901-render v0.7.1 (/mnt/f/Y901/crates/y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.62s
+     Running tests/stroke_round_aa.rs (/tmp/y901-target/debug/deps/stroke_round_aa-3b082c2e133b60e8)
 
 running 1 test
 test rounded_stroke_is_antialiased_and_bounded ... ok
@@ -103,16 +103,16 @@ $ cargo test -p y901-extras --test sgr_reverse --offline
    Compiling flate2 v1.1.10
    Compiling crossbeam-channel v0.5.17
    Compiling png v0.18.1
-   Compiling y901-widgets v0.7.0 (/mnt/f/Y901/crates/y901-widgets)
+   Compiling y901-widgets v0.7.1 (/mnt/f/Y901/crates/y901-widgets)
    Compiling portable-pty v0.9.0
-   Compiling y901-extras v0.7.0 (/mnt/f/Y901/crates/y901-extras)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.95s
-     Running tests/sgr_reverse.rs (/tmp/y901-target/debug/deps/sgr_reverse-888b449c4b674104)
+   Compiling y901-extras v0.7.1 (/mnt/f/Y901/crates/y901-extras)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.94s
+     Running tests/sgr_reverse.rs (/tmp/y901-target/debug/deps/sgr_reverse-5a342ca7b6d4b78a)
 
 running 3 tests
 test selection_on_top_of_sgr7_cancels_out ... ok
-test sgr27_restores_default_colours ... ok
 test sgr7_swaps_default_colours_with_exact_rgb ... ok
+test sgr27_restores_default_colours ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -120,16 +120,16 @@ EXIT_SGR_REVERSE=0
 
 === A11Y_ATSPI ===
 $ cargo test -p y901-a11y --features unix-atspi --offline
-test tests::popup_subtree_is_reachable_and_actionable ... ok
-test tests::position_is_not_used_as_a_fake_label ... ok
-test tests::sensitive_values_are_masked_in_accesskit ... ok
-test tests::set_value_routes_text_and_numeric_data_separately ... ok
-test tests::set_value_without_matching_data_is_ignored ... ok
-test tests::tree_update_contains_every_exposed_node ... ok
+test tests::allocating_the_same_id_twice_reuses_the_same_node_id ... ok
 test tests::unexposed_nodes_neither_get_an_id_nor_appear_in_the_map ... ok
 test tests::unexposed_subtree_is_skipped_entirely ... ok
 test tests::unknown_and_theme_only_roles_are_not_guessed ... ok
+test tests::set_value_routes_text_and_numeric_data_separately ... ok
 test tests::zero_sized_nodes_have_no_bounds ... ok
+test tests::sensitive_values_are_masked_in_accesskit ... ok
+test tests::id_depends_only_on_the_y901_id_not_on_position_or_order ... ok
+test tests::known_roles_map_to_accesskit_roles ... ok
+test tests::numeric_value_range_and_step_are_exported ... ok
 
 test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -138,16 +138,16 @@ test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 running 1 test
 test crates/y901-a11y/src/lib.rs - (line 23) - compile ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
 EXIT_A11Y_ATSPI=0
 
 === CHECK_X11_A11Y ===
 $ cargo check -p y901-backend-x11 --features a11y --all-targets --offline
    Compiling serde v1.0.229
-    Checking enumflags2 v0.7.12
     Checking zcheapstr v1.4.0
     Checking zvariant_utils v4.2.0
+    Checking enumflags2 v0.7.12
    Compiling zvariant_derive v5.15.1
    Compiling zvariant v5.15.1
     Checking zbus_names v4.3.5
@@ -161,64 +161,40 @@ $ cargo check -p y901-backend-x11 --features a11y --all-targets --offline
     Checking accesskit_atspi_common v0.21.1
     Checking atspi v0.29.0
     Checking accesskit_unix v0.24.1
-    Checking y901-a11y v0.7.0 (/mnt/f/Y901/crates/y901-a11y)
-    Checking y901-backend-x11 v0.7.0 (/mnt/f/Y901/crates/y901-backend-x11)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 16.21s
+    Checking y901-a11y v0.7.1 (/mnt/f/Y901/crates/y901-a11y)
+    Checking y901-backend-x11 v0.7.1 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 16.61s
 EXIT_CHECK_X11_A11Y=0
 
 === CLIPPY_WORKSPACE_LINUX ===
 $ cargo clippy --workspace --all-targets --offline -- -D warnings
     Checking crossbeam-channel v0.5.17
-    Checking y901-ui v0.7.0 (/mnt/f/Y901/crates/y901-ui)
-    Checking y901-a11y v0.7.0 (/mnt/f/Y901/crates/y901-a11y)
     Checking flate2 v1.1.10
+    Checking y901-ui v0.7.1 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-a11y v0.7.1 (/mnt/f/Y901/crates/y901-a11y)
     Checking png v0.18.1
-    Checking y901-core v0.7.0 (/mnt/f/Y901/crates/y901-core)
+    Checking y901-core v0.7.1 (/mnt/f/Y901/crates/y901-core)
+    Checking portable-pty v0.9.0
     Checking windows-targets v0.52.6
     Checking windows-sys v0.59.0
-    Checking portable-pty v0.9.0
-    Checking y901-widgets v0.7.0 (/mnt/f/Y901/crates/y901-widgets)
-    Checking y901-extras v0.7.0 (/mnt/f/Y901/crates/y901-extras)
+    Checking y901-widgets v0.7.1 (/mnt/f/Y901/crates/y901-widgets)
+    Checking y901-extras v0.7.1 (/mnt/f/Y901/crates/y901-extras)
    Compiling wasm-bindgen v0.2.129
-    Checking y901-backend-win32 v0.7.0 (/mnt/f/Y901/crates/y901-backend-win32)
+    Checking y901-backend-win32 v0.7.1 (/mnt/f/Y901/crates/y901-backend-win32)
    Compiling wasm-bindgen-macro-support v0.2.129
-    Checking y901-shell v0.7.0 (/mnt/f/Y901/crates/y901-shell)
-    Checking y901-runtime v0.7.0 (/mnt/f/Y901/crates/y901-runtime)
-    Checking y901 v0.7.0 (/mnt/f/Y901/crates/y901)
+    Checking y901-shell v0.7.1 (/mnt/f/Y901/crates/y901-shell)
+    Checking y901-runtime v0.7.1 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901 v0.7.1 (/mnt/f/Y901/crates/y901)
    Compiling wasm-bindgen-macro v0.2.129
-    Checking y901-backend-web v0.7.0 (/mnt/f/Y901/crates/y901-backend-web)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.23s
+    Checking y901-backend-web v0.7.1 (/mnt/f/Y901/crates/y901-backend-web)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.67s
 EXIT_CLIPPY_WORKSPACE_LINUX=0
 
 === UI_WIDGETS ===
 $ cargo test -p y901-ui -p y901-widgets --offline
-test tab_reaches_a_table ... ok
+test table_is_focusable_so_its_keyboard_navigation_can_run ... ok
 
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-   Doc-tests y901_ui
-
-running 2 tests
-test crates/y901-ui/src/lib.rs - (line 22) - compile ... ok
-test crates/y901-ui/src/widget.rs - widget::Role (line 66) ... ok
-
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
-
-   Doc-tests y901_widgets
-
-running 2 tests
-test crates/y901-widgets/src/text_area.rs - text_area::TextArea (line 50) - compile ... ok
-test crates/y901-widgets/src/style.rs - style::WidgetStyle (line 15) ... ok
-
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
-
-EXIT_UI_WIDGETS=0
-
-=== FULL_WORKSPACE ===
-$ xvfb-run -a cargo test --workspace --no-fail-fast --offline
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
    Doc-tests y901_ui
 
@@ -234,10 +210,34 @@ running 2 tests
 test crates/y901-widgets/src/text_area.rs - text_area::TextArea (line 50) - compile ... ok
 test crates/y901-widgets/src/style.rs - style::WidgetStyle (line 15) ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.87s
+
+EXIT_UI_WIDGETS=0
+
+=== FULL_WORKSPACE ===
+$ xvfb-run -a cargo test --workspace --no-fail-fast --offline
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_ui
+
+running 2 tests
+test crates/y901-ui/src/lib.rs - (line 22) - compile ... ok
+test crates/y901-ui/src/widget.rs - widget::Role (line 66) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.86s
+
+   Doc-tests y901_widgets
+
+running 2 tests
+test crates/y901-widgets/src/text_area.rs - text_area::TextArea (line 50) - compile ... ok
+test crates/y901-widgets/src/style.rs - style::WidgetStyle (line 15) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.87s
 
 EXIT_FULL_WORKSPACE=0
-[linux-verify] wrote docs/evidence/linux-numbers.txt (passed=1507 ignored=35 targets=225)
+[linux-verify] wrote docs/evidence/linux-numbers.txt (passed=1511 ignored=35 targets=225)
 [linux-verify] REMINDER: copy this file back to the Windows checkout and commit it.
 
 === 汇总 ===

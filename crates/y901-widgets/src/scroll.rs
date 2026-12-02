@@ -418,8 +418,8 @@ impl Widget for ScrollView {
             .exposed(true)
             // 名字不再硬编码英文 "scroll"：没设名字就留空（与其它组件同一规矩）。
             .label(self.label.clone())
-            .action_spec("scroll_to", y901_ui::InputKind::Number)
-            .action_spec("scroll_to_ratio", y901_ui::InputKind::Number)
+            .action_spec_named("scroll_to", y901_ui::InputKind::Number, "y")
+            .action_spec_named("scroll_to_ratio", y901_ui::InputKind::Number, "ratio")
             .state("offset", self.offset)
             .state("content_height", self.content_h)
             .state("viewport_height", self.inner.h)

@@ -318,7 +318,7 @@ impl Widget for Slider {
             // 不再把内部 id 拼进名字（见 `Switch::label` 的说明）。
             .label(self.label.clone())
             .value(format!("{:.2}", self.value))
-            .action("set")
+            .action_spec("set_value", y901_ui::InputKind::Number)
             .prop("value", format!("{:.2}", self.value))
             // 滑杆的 value 是 0..=1 的比例，因此范围固定，步进取 0.01。
             .value_range(0.0, 1.0)

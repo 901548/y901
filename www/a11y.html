@@ -23,10 +23,10 @@
       y901_start_a11y,
       y901_text_input_probe,
       y901_tree_probe,
-    } from './pkg-a11y/y901_shell.js';
+    } from './pkg-a11y/y901_shell.js?v=0.8.0-rc1';
 
     try {
-      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm' });
+      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=0.8.0-rc1' });
       y901_start_a11y();
       window.y901TreeProbe = y901_tree_probe;
       window.y901TextInputProbe = y901_text_input_probe;

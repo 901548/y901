@@ -327,3 +327,47 @@ fn shrink_to_zero_then_grow_back() {
         .count();
     assert_eq!(diff, 0, "塌缩再恢复后局部重绘不一致：{diff} 字节");
 }
+
+/// **Web 软后端策略**：保留帧缓冲，先把本帧脏区洗成清屏色，再只重绘脏区。
+///
+/// 与上面的用例不同，这里显式从"清屏色"开始，并让中间块塌缩，露出**没有任何控件
+/// 覆盖的背景**。如果只重绘而不清脏区，旧块的颜色会留在这块背景上；全量参照则
+/// 是清屏色 —— 这正是局部清屏必须存在的理由。
+#[test]
+fn web_style_dirty_clear_partial_equals_full() {
+    let scene = Scene::new(&[30.0, 30.0, 30.0]);
+    let mut tree = scene.tree();
+    tree.layout(Size::new(W as f32, H as f32), &Mono);
+
+    let mut backend = soft();
+    backend.clear();
+    tree.invalidate_all();
+    tree.render(&mut backend);
+
+    // 中间块塌成 0：它原来的位置不再被任何子块覆盖。
+    scene.set_height(&mut tree, 1, 0.0);
+    tree.layout(Size::new(W as f32, H as f32), &Mono);
+    let dirty = tree.dirty().clone();
+    assert!(!dirty.is_full(), "单块塌缩不应退化为整窗脏区");
+    backend.clear_rects(dirty.rects());
+    tree.render(&mut backend);
+    let partial = snapshot(&backend);
+
+    // 同一状态的全量参照：清屏 + 整树重绘。
+    let mut fresh_tree = scene.tree();
+    fresh_tree.layout(Size::new(W as f32, H as f32), &Mono);
+    let mut fresh = soft();
+    fresh.clear();
+    fresh_tree.invalidate_all();
+    fresh_tree.render(&mut fresh);
+
+    let diff = partial
+        .iter()
+        .zip(snapshot(&fresh).iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        diff, 0,
+        "Web 式局部清屏 + 局部重绘与全量重绘有 {diff} 字节不同（背景残留/漏画）"
+    );
+}

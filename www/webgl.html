@@ -23,6 +23,7 @@
     // 因此 CDP 可以逐像素比较两条上屏路径。
     const params = new URLSearchParams(location.search);
     const pkgDir = params.get('renderer') === '2d' ? './pkg' : './pkg-webgl';
+    const cacheTag = '0.8.0-rc1';
 
     async function waitForFirstUpload(probe) {
       for (let i = 0; i < 300; i += 1) {
@@ -34,13 +35,35 @@
     }
 
     async function run() {
-      const mod = await import(`${pkgDir}/y901_shell.js`);
-      await mod.default({ module_or_path: `${pkgDir}/y901_shell_bg.wasm` });
+      const mod = await import(`${pkgDir}/y901_shell.js?v=${cacheTag}`);
+      await mod.default({ module_or_path: `${pkgDir}/y901_shell_bg.wasm?v=${cacheTag}` });
       mod.y901_start();
 
       window.y901RendererProbe = mod.y901_renderer_probe;
       window.y901TreeProbe = mod.y901_tree_probe;
       window.y901TextInputProbe = mod.y901_text_input_probe;
+      let loseContextExt = null;
+      window.y901WebglTest = {
+        lose() {
+          const canvas = document.getElementById('y901-canvas');
+          const gl = canvas && canvas.getContext('webgl2');
+          if (!gl) return { ok: false, error: 'canvas 没有 WebGL2 上下文' };
+          loseContextExt =
+            loseContextExt || gl.getExtension('WEBGL_lose_context');
+          if (!loseContextExt) {
+            return { ok: false, error: 'WEBGL_lose_context 扩展不可用' };
+          }
+          loseContextExt.loseContext();
+          return { ok: true };
+        },
+        restore() {
+          if (!loseContextExt) {
+            return { ok: false, error: '尚未调用 lose()' };
+          }
+          loseContextExt.restoreContext();
+          return { ok: true };
+        },
+      };
 
       const first = await waitForFirstUpload(mod.y901_renderer_probe);
       // 注意：这个标题**不是 READY**。首帧可能仍是零字形占位，CDP 若把它当

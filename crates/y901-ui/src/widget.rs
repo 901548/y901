@@ -1248,6 +1248,15 @@ impl InputKind {
             InputKind::Bool => matches!(value, Json::Bool(_)),
         }
     }
+
+    fn json_type_name(self) -> &'static str {
+        match self {
+            InputKind::None => "none",
+            InputKind::Text => "text",
+            InputKind::Number => "number",
+            InputKind::Bool => "bool",
+        }
+    }
 }
 
 /// 一个可被外部工具调用的动作。
@@ -1289,6 +1298,37 @@ impl ActionSpec {
         self.arg_name.unwrap_or_else(|| self.input.arg_name())
     }
 
+    /// 校验外部传入的 `args` 是否满足本动作声明的参数契约。
+    ///
+    /// 无参数动作不限制 `args`，保持与既有调用方兼容；带参数动作要求
+    /// `args` 是对象且包含 [`Self::arg_name`] 键，值的 JSON 类型由
+    /// [`InputKind::accepts`] 判定。额外键允许存在，供需要多个可选参数的
+    /// 复合动作使用。
+    pub fn validate_args(&self, args: &crate::json::Json) -> Result<(), String> {
+        if self.input == InputKind::None {
+            return Ok(());
+        }
+        let arg_name = self.arg_name();
+        let Some(value) = args.get(arg_name) else {
+            return Err(format!(
+                "action {:?} 缺少 {} 参数 {:?}",
+                self.name,
+                self.input.json_type_name(),
+                arg_name
+            ));
+        };
+        if !self.input.accepts(value) {
+            return Err(format!(
+                "action {:?} 的参数 {:?} 必须是 {}，实际是 {}",
+                self.name,
+                arg_name,
+                self.input.json_type_name(),
+                json_type_name(value)
+            ));
+        }
+        Ok(())
+    }
+
     /// 语义树里的紧凑表示：`{"name":"click","input":"none"}`。
     ///
     /// `arg_name` 为 `Some` 时额外输出 `"arg"` 字段（外部工具据此知道参数名）；
@@ -1309,6 +1349,19 @@ impl ActionSpec {
         }
     }
 }
+
+fn json_type_name(value: &crate::json::Json) -> &'static str {
+    use crate::json::Json;
+    match value {
+        Json::Null => "null",
+        Json::Bool(_) => "bool",
+        Json::Num(_) => "number",
+        Json::Str(_) => "字符串",
+        Json::Arr(_) => "数组",
+        Json::Obj(_) => "对象",
+    }
+}
+
 /// 语义描述：给外部工具与**无障碍桥**读的节点信息。
 ///
 /// `#[non_exhaustive]`：语义字段只会增加（a11y 需求会陆续补），
@@ -1954,6 +2007,50 @@ pub trait Widget {
     /// 这是"未布局不绘制"的机制保证。
     fn needs_paint(&self, dirty: &crate::tree::DirtyRegion) -> bool {
         self.always_paints() || dirty.intersects(self.rect())
+    }
+}
+
+#[cfg(test)]
+mod action_spec_tests {
+    use super::*;
+
+    #[test]
+    fn parameterless_action_keeps_backward_compatible_args() {
+        let spec = ActionSpec::new("click", InputKind::None);
+        assert!(spec.validate_args(&crate::json::Json::Null).is_ok());
+        assert!(spec
+            .validate_args(&crate::json::Json::obj().set("ignored", 1))
+            .is_ok());
+    }
+
+    #[test]
+    fn named_text_action_requires_matching_value() {
+        let spec = ActionSpec::named("set_color", InputKind::Text, "color");
+        assert!(spec
+            .validate_args(&crate::json::Json::obj().set("color", "red"))
+            .is_ok());
+        assert!(spec
+            .validate_args(&crate::json::Json::obj().set("text", "red"))
+            .is_err());
+        assert!(spec
+            .validate_args(&crate::json::Json::obj().set("color", 1))
+            .is_err());
+    }
+
+    #[test]
+    fn number_action_validates_type_and_keeps_optional_extra_args() {
+        let spec = ActionSpec::new("select_row", InputKind::Number);
+        assert!(spec
+            .validate_args(
+                &crate::json::Json::obj()
+                    .set("value", 2)
+                    .set("descending", true)
+            )
+            .is_ok());
+        assert!(spec
+            .validate_args(&crate::json::Json::obj().set("value", "2"))
+            .is_err());
+        assert!(spec.validate_args(&crate::json::Json::Null).is_err());
     }
 }
 

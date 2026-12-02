@@ -35,7 +35,7 @@
 |---|---|---|---|
 | **T1** | Windows / D3D11 | 完整验证、发布阻断、a11y 优先 | `gate.ps1` 全量 |
 | **T2** | Linux / X11（Xvfb + 真机抽检） | 尽力支持，回归可见 | `linux-verify.sh` |
-| **T3** | Web / wasm32 | **演示与触达**：单 canvas、整帧、IME 尽力 | 编译 + 冒烟 |
+| **T3** | Web / wasm32 | **演示与触达**：同页多 canvas、整帧、IME 尽力 | 编译 + 冒烟 |
 | 出范围 | macOS、Wayland | 不承诺；保留 XWayland 兜底 | 无 |
 
 收益：把“写完即腐烂”的维护面从 5 个平台压到 2.5 个；README/CI 与代码承诺一致。
@@ -159,8 +159,15 @@ labelled-by/described-by 关系、live region、屏幕坐标。
   全量真实 Chrome smoke。另有一个**默认关闭**的 `webgl` feature：复用同一份
   `UploadPlan`，首帧 / 尺寸变化走 `texImage2D`，脏区走 `texSubImage2D`，空帧零 GL 调用；
   真实 Chrome + SwiftShader 实测 `renderer=webgl2`，且 WebGL2 截图与同页 2D 基线
-  逐像素一致。初始化失败会回退 2D；运行期上下文丢失不能热切 2D，只停上传、清空上一帧
-  缓存，不宣称热切换。
+  逐像素一致。初始化失败会回退 2D；运行期上下文丢失不能热切 2D，但会在
+  `webglcontextrestored` 后重建 shader / buffer / texture、强制整帧上传并重绘静态界面。
+  真实 Chrome 用 `WEBGL_lose_context` 验证丢失/恢复，恢复前后截图逐像素一致。
+  可选 Playwright 矩阵已在 Firefox 159 与 WebKit 27.2（Windows MiniBrowser）上跑通
+  真实输入、Tab/ARIA、密码 IME 桥、双实例与 WebGL2 恢复；WebKit 的“框架写系统
+  剪贴板”限制明确记为 SKIP，不能据此宣称 Safari/macOS 通过。
+  2026-12-02 又在 DOM 队列边界加入高频 `pointermove` 合并（48→1）和同坐标、
+  同修饰键 `wheel` 的 delta 累加（32→1），按钮 / 键盘事件顺序保持不变；两项
+  均经真实 Chrome 断言并复跑 Firefox / WebKit 矩阵。
   默认路径仍是 2D，产品级 WebGL/WebGPU 默认路径、硬件光栅与移动端仍未承诺，
   多窗口与绝对路径仍不支持，Tier 3 定位不变。
 - **若要升级（另立项目）**：WebGPU / 硬件光栅与真实 GPU 驱动矩阵；ARIA 镜像的真人

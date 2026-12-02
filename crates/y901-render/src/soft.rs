@@ -306,6 +306,38 @@ impl SoftBackend {
         self.state.clear_frame_stacks();
     }
 
+    /// **局部清屏**：只把给定矩形洗成清屏色，保留缓冲其余像素。
+    ///
+    /// 这条路径给"保留帧缓冲 + 只重绘脏区"的后端用（Web、D3D 自持 RT 的 CPU 对位）。
+    /// 与 [`Self::clear`] 一样，调用即视为**一帧的起点**：裁剪/变换/透明度栈全部清空，
+    /// 避免上一帧的泄漏污染本帧。
+    ///
+    /// 矩形是**设备像素**（与 `UiTree` 脏区同单位）；边界向外取整到完整像素，
+    /// 并裁剪到视口。空切片只重置状态栈，不改任何像素。
+    pub fn clear_rects(&mut self, rects: &[Rect]) {
+        self.state.clear_frame_stacks();
+        let viewport = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
+        let px = pack(self.clear_color, 1.0, 1.0);
+        for rect in rects {
+            let r = rect.intersect(viewport);
+            if r.w <= 0.0 || r.h <= 0.0 {
+                continue;
+            }
+            let x0 = r.x.floor() as i32;
+            let x1 = r.right().ceil() as i32;
+            let y0 = r.y.floor() as i32;
+            let y1 = r.bottom().ceil() as i32;
+            for y in y0..y1 {
+                let row = (y as u32 * self.width) as usize;
+                let start = row + x0 as usize;
+                let end = row + x1 as usize;
+                if let Some(dst) = self.buf.get_mut(start..end) {
+                    dst.fill(px);
+                }
+            }
+        }
+    }
+
     /// 当前帧缓冲尺寸。
     pub fn width(&self) -> u32 {
         self.width
@@ -1939,4 +1971,93 @@ mod glyph_top_tests {
         );
     }
     // 同一行内，所有“|bearing|≤1”的字底边必须**完全相等**
+}
+
+#[cfg(test)]
+mod clear_rects_tests {
+    use y901_ui::{Color, Rect, RenderCtx, Size};
+
+    fn soft() -> super::SoftBackend {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let engine = crate::MyFontEngine::new(
+            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            15.0,
+            Size::new(cw, ch),
+        )
+        .expect("engine");
+        super::SoftBackend::new_headless(64, 64, Box::new(engine), Size::new(cw, ch)).expect("soft")
+    }
+
+    /// 局部清屏只改给定矩形，且把裁剪/透明度栈当作新帧起点清空。
+    ///
+    /// 若不清栈，旧裁剪区会把 `clear_rects` 本身限制在一个 8×8 小方块里；
+    /// 若保留旧透明度，随后画的全屏不透明色会被整体淡化。
+    #[test]
+    fn clears_requested_pixels_and_resets_frame_stacks() {
+        let mut backend = soft();
+        backend.clear();
+        let clear_px = backend.pixel(0, 0).expect("clear pixel");
+        let magenta = 0x00FF_00FF;
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Color::rgba(1.0, 0.0, 1.0, 1.0),
+        );
+
+        backend.push_clip(Rect::new(4.0, 4.0, 8.0, 8.0));
+        backend.push_opacity(0.25);
+        backend.clear_rects(&[Rect::new(0.0, 0.0, 32.0, 64.0)]);
+
+        assert_eq!(
+            backend.pixel(0, 0),
+            Some(clear_px),
+            "左半屏必须被清屏色覆盖（旧裁剪栈没有重置）"
+        );
+        assert_eq!(
+            backend.pixel(20, 20),
+            Some(clear_px),
+            "清屏矩形内部必须是清屏色"
+        );
+        assert_eq!(
+            backend.pixel(40, 0).map(|px| px & 0x00FF_FFFF),
+            Some(magenta),
+            "清屏矩形之外必须保持原像素"
+        );
+
+        // 旧透明度栈若还在，这一笔会变成 25% 绿色，而不是纯绿。
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Color::rgba(0.0, 1.0, 0.0, 1.0),
+        );
+        assert_eq!(
+            backend.pixel(40, 40).map(|px| px & 0x00FF_FFFF),
+            Some(0x0000_FF00),
+            "清屏必须重置透明度栈"
+        );
+    }
+
+    /// 越界矩形按视口裁剪，边界向外取整，不触碰视口外（也不越界写缓冲）。
+    #[test]
+    fn clips_out_of_bounds_rect_to_viewport() {
+        let mut backend = soft();
+        backend.clear();
+        let clear_px = backend.pixel(0, 0).expect("clear pixel");
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Color::rgba(1.0, 0.0, 1.0, 1.0),
+        );
+
+        backend.clear_rects(&[Rect::new(-10.0, -10.0, 20.0, 20.0)]);
+        assert_eq!(backend.pixel(0, 0), Some(clear_px));
+        assert_eq!(backend.pixel(9, 9), Some(clear_px));
+        assert_eq!(
+            backend.pixel(10, 5).map(|px| px & 0x00FF_FFFF),
+            Some(0x00FF_00FF),
+            "矩形右边界外不应被清"
+        );
+        assert_eq!(
+            backend.pixel(5, 10).map(|px| px & 0x00FF_FFFF),
+            Some(0x00FF_00FF),
+            "矩形下边界外不应被清"
+        );
+    }
 }

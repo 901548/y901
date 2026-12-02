@@ -400,7 +400,7 @@ impl Widget for SplitView {
             .value(format!("{:.2}", self.ratio))
             .value_range(0.0, 1.0)
             .value_step(0.02)
-            .action_spec("set_ratio", y901_ui::InputKind::Number)
+            .action_spec_named("set_ratio", y901_ui::InputKind::Number, "ratio")
             .state("ratio", self.ratio)
             .state("dragging", self.dragging)
     }

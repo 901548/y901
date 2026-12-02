@@ -30,8 +30,8 @@ y901-shell ──> y901-backend-win32 ──> y901-runtime ──> y901-ui
 
 - `y901-ui` **零外部依赖**：它只依赖内部 crate `y901-core`（用于布局原语 `IntervalSet`）。
   这不是洁癖，而是测试策略的地基：
-  Windows 工作区测试运行记录（2026-12-01 复测）为 1548 项通过、71 项忽略（225 个测试目标）。
-  Linux 2026-12-01 记录为 1507 项通过、35 项忽略（225 个测试目标，见 `docs/evidence/linux-numbers.txt`）。
+  Windows 工作区测试运行记录（2026-12-02 复测）为 1578 项通过、71 项忽略（225 个测试目标）。
+  Linux 2026-12-02 记录为 1537 项通过、35 项忽略（225 个测试目标，见 `docs/evidence/linux-numbers.txt`）。
   这些是带日期的平台证据，不代表每次提交均重新执行；绝大多数测试无需窗口、GPU、PTY。
 - **`y901-backend-win32` 与 `y901-shell` 都直接依赖 `windows-sys`**（grep 可验证；前者用于窗口/渲染，后者用于命令行与磁盘操作）。
 - `y901-runtime` 单独存在的原因：`Host::policy()` 需要 `y901_agent::Policy`，
@@ -198,6 +198,8 @@ dlg.open();
 保留在 `y901-ui` 内的是**语义树**本身——`Semantics`（label / value / state / actions / role）、
 `query` 选择器、有效 revision 与语义面哈希。它们服务的是"外部工具/自动化读界面"，
 默认 `exposed_to_ai = false`，组件必须显式 `.exposed(true)` 才会出现在语义输出里。
+`UiTree::node_semantics(id)` 可读取真实节点（含浮层）的当前语义；自动化或调试工具
+应先核对 `actions` 白名单，再通过 `dispatch_to` 投递，不应把任意动作名直接交给控件。
 
 ## 10. 测试
 
@@ -607,7 +609,7 @@ let list = ListView::new("chat", 24.0)
 - **影响范围**：只影响**依赖合成鼠标事件的桌面视觉验证**。不影响组件契约；
   Web 已有真实 Chrome 的 ComboBox 键盘 e2e，桌面组件测试也覆盖完整链路：
   popup 写 shared → **焦点恢复 / Tick / MouseUp** 吸收 → selected 更新 →
-  回调恰好触发一次。焦点恢复这条最关键：Web 的 rAF 帧步不广播 `Tick`。
+  回调恰好触发一次。焦点恢复这条最关键：它不依赖 Tick 心跳，关浮层时立即吸收。
 - **正确做法（待实施）**：合入前先 SetForegroundWindow(hwnd) 并处理 WM_ACTIVATE，
   或改用 SendInput（走真实输入队列）而不是 PostMessage（投递到窗口消息队列）。
 - **记录时间**：2026-11-14，提交 adcaab / df0331 时记录。

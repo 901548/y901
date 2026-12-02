@@ -1252,8 +1252,8 @@ impl Widget for Table {
             // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
             .state("active_col", self.active_col_effective() as u32)
             .prop("columns", self.columns.len().to_string())
-            .action_spec("select_row", InputKind::Number)
-            .action_spec("sort", InputKind::Number)
+            .action_spec_named("select_row", InputKind::Number, "row")
+            .action_spec_named("sort", InputKind::Number, "column")
             .state("offset", self.offset)
             .state("first_visible", self.visible_range().start as u32);
         // **活动后代**：焦点留在表格容器上，但键盘移动的是"当前单元格" ——

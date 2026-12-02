@@ -409,6 +409,13 @@ extern "C" {
         cb: &Closure<dyn FnMut(JsValue)>,
         options: &JsValue,
     );
+
+    /// `removeEventListener(type, listener)`。
+    ///
+    /// ARIA 镜像容器在 runtime 销毁时必须显式摘掉委托 click 监听器：
+    /// 只移除 DOM 节点并不会立即让 JS 侧释放回调闭包，旧闭包会继续持有动作队列。
+    #[wasm_bindgen(method, js_name = "removeEventListener")]
+    pub fn remove_event_listener(this: &EventTarget, kind: &str, cb: &Closure<dyn FnMut(JsValue)>);
 }
 
 /// DOM 事件基类（用来调 `preventDefault`）。
@@ -430,6 +437,13 @@ extern "C" {
     /// `event.preventDefault()`。
     #[wasm_bindgen(method, js_name = "preventDefault")]
     pub fn prevent_default(this: &Event);
+
+    /// `event.target`：委托 click 从真实命中的子节点向上找最近的 Y901 镜像节点。
+    ///
+    /// 返回 `JsValue` 而不是 `Element`：DOM 事件的 target 类型更宽，
+    /// 调用方必须先用 `JsCast::dyn_ref` 确认它确实是元素，不能盲目当元素用。
+    #[wasm_bindgen(method, getter, structural, js_name = "target")]
+    pub fn target(this: &Event) -> JsValue;
 }
 
 /// `Uint8ClampedArray`——`ImageData` 的像素入参。
@@ -530,6 +544,20 @@ extern "C" {
     /// `element.setAttribute(name, value)`。
     #[wasm_bindgen(method, js_name = "setAttribute")]
     pub fn set_attribute(this: &Element, name: &str, value: &str);
+
+    /// `element.getAttribute(name)`。
+    ///
+    /// ARIA 委托 click 用它读取 `data-y901-id`；缺失时浏览器返回 `null`，
+    /// 这里映射成 `None`。
+    #[wasm_bindgen(method, js_name = "getAttribute")]
+    pub fn get_attribute(this: &Element, name: &str) -> Option<String>;
+
+    /// `element.closest(selector)`：从命中节点向上找最近的匹配祖先。
+    ///
+    /// 监听器挂在不会随语义树重建而替换的 ARIA 容器上，`event.target`
+    /// 可能是某个镜像节点内部的文本节点/子元素，因此不能只看 target 本身。
+    #[wasm_bindgen(method, js_name = "closest")]
+    pub fn closest(this: &Element, selector: &str) -> Option<Element>;
 
     /// `element.removeAttribute(name)`。
     ///
@@ -781,10 +809,10 @@ extern "C" {
 
     /// `clipboard.writeText(text)`：返回 Promise。
     ///
-    /// 用 `catch`：非安全上下文 / 无权限时 JS 会抛 `NotAllowedError`，
-    /// 不 catch 会变成 wasm panic（上屏线程一崩，整个画布就死了）。
+    /// 返回 Promise 而不是 `JsValue`，这样调用方可以复用 [`Promise::catch`]
+    /// 接住权限拒绝；只 catch 同步抛错会留下一个未处理的 Promise 拒绝。
     #[wasm_bindgen(method, catch, js_name = "writeText")]
-    pub fn write_text(this: &AsyncClipboard, text: &str) -> Result<JsValue, JsValue>;
+    pub fn write_text(this: &AsyncClipboard, text: &str) -> Result<Promise, JsValue>;
 
     /// 全局 `navigator` 对象（`thread_local_v2`，与 `GLOBAL_WINDOW` 同一写法）。
     #[wasm_bindgen(thread_local_v2, js_name = "navigator")]

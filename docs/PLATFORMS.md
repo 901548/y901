@@ -7,7 +7,7 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
 |---|---|---|---|---|
 | **T1** | Windows 10/11 (x86_64) | Win32 + D3D11 + DirectWrite | Fully supported. Regressions are release blockers. | `gate.ps1` (MSRV / fmt / tests / inventory / clippy / pixel hash / docs / audit) |
 | **T2** | Linux with X11 (x86_64) | raw X11 protocol | Best effort. Regressions are tracked and fixed, but a release may ship with known X11 gaps when clearly documented. | `scripts/linux-verify.sh` under Xvfb + real-server spot checks |
-| **T3** | Browsers (wasm32) | single canvas + DOM events | **Demo/reach only.** Not production-ready. No compatibility promise; may break between 0.x releases. | compile + smoke tests |
+| **T3** | Browsers (wasm32) | multiple canvases/runtimes per page + DOM events | **Demo/reach only.** Not production-ready. No compatibility promise; may break between 0.x releases. | compile + smoke tests |
 | **Out of scope** | macOS, Wayland | none | No backend. Do not expect builds. Wayland users run the X11 backend through XWayland. | — |
 
 ## What each tier means in practice
@@ -25,8 +25,8 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
 - The backend speaks the X11 wire protocol directly; no `libX11`, `xcb`, `xkbcommon` or
   other C libraries are linked.
 - CI runs the whole workspace plus X11 integration tests under Xvfb
-  (`docs/evidence/cross-platform/linux-verify-2026-12-01.log`: 11/11 steps exit 0,
-  golden 37 passed, real-window 23 passed / 2 ignored, full workspace 1507 passed /
+  (`docs/evidence/cross-platform/linux-verify-2026-12-02.log`: 11/11 steps exit 0,
+  golden 37 passed, real-window 23 passed / 2 ignored, full workspace 1537 passed /
   35 ignored / 225 targets on WSL2+Xvfb).
 - Real-X-server coverage now includes the XDND four-step chain and `XdndLeave`
   (must not close the window), `FocusIn`/`FocusOut`, wheel/side-button mapping,
@@ -43,18 +43,27 @@ Explicit non-goals for now:
   when damage is large. An optional `webgl` feature (off by default) uploads the same
   soft-backend RGBA buffer as a WebGL2 texture and draws it with a full-screen triangle;
   initialization failure falls back to 2D. Runtime context loss cannot rebind a canvas to
-  2D, so it stops uploads, clears the previous-frame cache, and does not claim a hot switch.
+  2D, so recovery stays on WebGL2: the `webglcontextrestored` path rebuilds shaders,
+  buffers, and textures, forces a full-frame upload, and invalidates the UI once so a
+  static scene actually re-renders. Real Chrome simulates loss/restore with
+  `WEBGL_lose_context` and compares pre-loss/recovery screenshots pixel-for-pixel.
   Product-grade WebGL/WebGPU defaults, hardware rasterization, and full-screen animation
   performance remain non-goals;
 - runtime fullscreen uses the standard Fullscreen API: entering requires a real user
   gesture, unsupported/no-gesture calls return an explicit error, and asynchronous
   Promise rejection is exposed through a read-only probe. Headless Chrome verifies
-  enter and exit (or marks the check SKIP when the environment disables it);
+  no-gesture rejection plus enter/exit; Firefox and WebKit MiniBrowser additionally
+  verify real-click enter/exit, while their no-gesture sub-check is marked SKIP
+  because Playwright's evaluation context carries transient activation;
 - a single canvas alone exposes no semantics to the DOM. The optional `a11y` feature wires an
   ARIA mirror into the frame loop (it publishes on presented frames and skips unchanged
   semantics). Real headless Chrome AXTree tests cover roles, names, values, stable DOM ids,
-  `aria-activedescendant`, and a read-only IME focus proxy; **real screen-reader users are
-  still untested**;
+  `aria-activedescendant`, and a read-only IME focus proxy. A container-delegated `click`
+  maps a `[data-y901-id]` target back to the real widget: activating the hidden `save`
+  button emits exactly one `save` command while `document.activeElement` stays on
+  `y901-ime`, and Firefox/WebKit repeat the check as `ariaActivate=save/1`. This is only
+  the `click` action; **real screen-reader users, editable mirrors, and full role
+  replacement are still untested**;
 - IME composition is forwarded through a hidden `<input>`; the browser owns the candidate
   window and Y901 cannot position it. When a sensitive control has focus, that bridge
   switches to `type=password` and clears its old value, so Chrome's AXTree does not expose
@@ -63,16 +72,50 @@ Explicit non-goals for now:
   boundary against malicious same-origin JavaScript;
 - the real-Chrome smoke covers Meta/Cmd shortcuts, Space activation, AltGr/Option
   single-commit, blur/focus isolation, HiDPI page-mode wheel, `pointercancel`
-  MouseUp recovery, `compositionend` de-duplication, and password IME AXTree behavior;
+  MouseUp recovery, high-frequency `pointermove` coalescing (48 events → 1
+  `MouseMove`, button order preserved), same-position/same-modifier wheel
+  coalescing (32 events → 1, deltas accumulated), `compositionend`
+  de-duplication, password IME AXTree behavior, and delegated ARIA-node click
+  activation without stealing focus from the IME bridge;
   when WebGL2 is available it also verifies `renderer=webgl2`, first-frame `full`,
-  idle `skip`, input `rects:1`, and a pixel-identical comparison against the 2D baseline;
-- single window and no multi-canvas. FileDrop exposes browser-provided name/size/MIME metadata,
-  not absolute paths.
+  idle `skip`, input `rects:1`, a pixel-identical comparison against the 2D baseline,
+  and a real context-loss/restore cycle that rebuilds GPU resources and restores pixels;
+- an optional Playwright matrix (`scripts/web-cross-browser.ps1`) runs Firefox 159 and
+  WebKit 27.2 with real pointer/keyboard input, Tab/ARIA traversal, delegated ARIA-node
+  activation (`ariaActivate=save/1`), the password IME bridge, two runtimes on one page,
+  and WebGL2 context loss/restore. On Windows the
+  Playwright WebKit build is a MiniBrowser, **not Safari/macOS**, and its framework-to-
+  system clipboard direction is an explicit SKIP (`execCommand("copy")` returns false
+  from the rAF callback); inbound paste and all other checked paths pass;
+- Chrome smoke also opens `http://y901.test` (mapped to loopback) to prove the
+  non-secure-context fallback: `navigator.clipboard` is absent, `execCommand` still
+  completes Y901 ↔ external-input round trips, and a forced synchronous write failure
+  leaves the framework cache usable with no unhandled rejection. A second probe denies
+  `clipboard-read` / `clipboard-write` through CDP and waits for transient activation
+  to expire; `writeText` rejects with `NotAllowedError`, which the framework catches.
+  This does not represent a real OS permission prompt or Safari/macOS acceptance;
+- multiple canvases/runtimes per page are supported with instance-scoped IME, ARIA, event,
+  rAF and Fullscreen-error state; clipboard remains document-scoped. Independent OS popups
+  are still unsupported. FileDrop exposes browser-provided name/size/MIME metadata, not
+  absolute paths;
+- developer diagnostics are available through `www/debug.html` and the
+  `y901_debug_snapshot_for(id)` / `y901_debug_set_enabled_for(id, on)` /
+  `y901_debug_runtimes()` wasm exports. The snapshot aggregates instance, tree,
+  renderer, raw input, demo-host events, Fullscreen and the latest frame's optional
+  `RenderStats`; stage sampling is off by default and can be enabled per instance without
+  `Y901_RENDER_STATS`. The page can also lazily load the complete semantic tree through
+  `y901_tree_probe_for(id)`, generate queryable tags, and filter it with string, object or
+  predicate queries (`queryTree` / `filterTree`). Selected nodes expose their declared
+  action specs; `y901_tree_action_for(id)` validates the declared argument name/type,
+  dispatches only those actions through the normal command/Host path, and rejects
+  unknown nodes, undeclared actions, or missing/wrong-typed arguments. This schema is
+  a development diagnostic, not a stable application contract.
 
 - the quality gate (`scripts/gate.ps1`) enforces wasm32 compilation of the umbrella crate,
   `y901-shell` and `y901-backend-web`, plus a release Web-artifact size budget
-  (baseline 489,759 B, current shell artifact 498,774 B, budget 1,048,576 B; see
-  `docs/evidence/wasm-size-budget.txt`).
+  (baseline 489,759 B, current `y901-backend-web` artifact 499,390 B, budget
+  1,048,576 B; the `www/pkg` browser shell bundle is 790,054 B and uses a different
+  build/link path; see `docs/evidence/wasm-size-budget.txt`).
 
 See `docs/WASM.md` for the design and its gap table. Work to upgrade this tier is tracked
 separately in `docs/ROADMAP.md`; it is not on the 0.3 critical path.

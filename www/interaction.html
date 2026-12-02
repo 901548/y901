@@ -37,10 +37,10 @@
       y901_start,
       y901_text_input_probe,
       y901_tree_probe,
-    } from './pkg/y901_shell.js';
+    } from './pkg/y901_shell.js?v=0.8.0-rc1';
 
     try {
-      await init({ module_or_path: './pkg/y901_shell_bg.wasm' });
+      await init({ module_or_path: './pkg/y901_shell_bg.wasm?v=0.8.0-rc1' });
       y901_start();
       // CDP 探针通过这个只读入口观察焦点与文本缓冲区。
       window.y901TreeProbe = y901_tree_probe;

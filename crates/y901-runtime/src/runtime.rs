@@ -54,6 +54,25 @@ fn idle_wait_ms() -> u32 {
     })
 }
 
+/// Tick 心跳的统一节拍（毫秒）。
+///
+/// 桌面事件循环和 Web 的 rAF 循环必须用同一套节拍，否则同一组件
+/// （Spinner / Skeleton / Tooltip / 输入光标等）在不同平台的动画速度会分叉。
+///
+/// - 有事件 / 动画工作，或本帧真正上屏：16ms（约 60fps）；
+/// - 有 `wants_tick()` 订阅者：同样按 16ms，避免闲置动画掉到 10fps；
+/// - 完全空闲：`Y901_IDLE_WAIT_MS`（默认 100ms）。
+///
+/// 订阅者本身不产生脏区，但它们是"下一帧仍有人要心跳"的证据；
+/// 调用方在等待下一次唤醒时也必须把它算作忙，否则 Tick 标脏后要白等一个空闲周期。
+pub fn tick_period_ms(had_work: bool, presented: bool, tick_subscribers: usize) -> u32 {
+    if had_work || presented || tick_subscribers > 0 {
+        16
+    } else {
+        idle_wait_ms()
+    }
+}
+
 /// Remaining portion of a 16 ms busy-frame budget, rounded down to wait granularity.
 fn busy_wait_ms(frame_elapsed: std::time::Duration) -> u32 {
     std::time::Duration::from_millis(16)
@@ -305,20 +324,23 @@ pub fn run_loop<W: WindowBackend>(
         // ---- 1. 事件 ----
         // **帧预算**：忙档不再 `wait=0`（那会让软后端空转烧 CPU），而是 16ms ≈ 60fps；
         // 闲档取 `min(idle_wait, 距下次 Tick 到期)`，让空闲动画也能按节拍出帧。
+        //
+        // **订阅者也必须算忙**：Tick 刚标脏时 `was_busy` 仍是上一次帧的结果（false），
+        // 若这里按空闲 100ms 等待，Spinner 会被拖到约 10fps。
+        let tick_subscribers = tree.tick_subscribers();
+        let busy = was_busy || tick_subscribers > 0;
         let tick_due_ms = {
-            let busy = was_busy;
-            let period = if busy {
-                std::time::Duration::from_millis(16)
-            } else {
-                std::time::Duration::from_millis(idle_wait_ms() as u64)
-            };
+            let period =
+                std::time::Duration::from_millis(
+                    tick_period_ms(busy, false, tick_subscribers) as u64
+                );
             period
                 .checked_sub(last_tick_at.elapsed())
                 .map(|d| d.as_millis() as u32)
                 .unwrap_or(0)
         };
         let idle_ms = idle_wait_ms();
-        let wait_ms = if was_busy {
+        let wait_ms = if busy {
             // **帧预算补偿**：16ms 是"帧周期上限"，不是"固定睡眠" ——
             // 若本帧已经花了该花的时间（布局 + 绘制 + 呈现），就只补足差额。
             // 否则"固定 16ms 睡 + 5~8ms 工作"会把帧周期拉到 21~24ms（≈40fps）。
@@ -415,12 +437,11 @@ pub fn run_loop<W: WindowBackend>(
         //
         // 现在按时间节拍发：有工作（16ms ≈ 60fps）；空闲（`idle_wait_ms`）。
         // **`wants_tick` 订阅者也算忙**：否则闲置的 Spinner/Skeleton 只能 10fps。
-        let has_tick_consumers = tree.tick_subscribers() > 0;
-        let tick_period = if had_work || was_busy || has_tick_consumers {
-            std::time::Duration::from_millis(16)
-        } else {
-            std::time::Duration::from_millis(idle_wait_ms() as u64)
-        };
+        let tick_period = std::time::Duration::from_millis(tick_period_ms(
+            had_work,
+            presented,
+            tree.tick_subscribers(),
+        ) as u64);
         if last_tick_at.elapsed() >= tick_period {
             let _ = tree.dispatch(&UiEvent::Tick);
             last_tick_at = Instant::now();
@@ -482,5 +503,22 @@ mod guard_tests {
 
         assert_eq!(elapsed_ms(Duration::from_millis(23)), 23);
         assert_eq!(elapsed_ms(Duration::from_micros(999)), 0);
+    }
+
+    #[test]
+    fn tick_period_prefers_16ms_when_work_or_subscribers_exist() {
+        use super::tick_period_ms;
+
+        assert_eq!(tick_period_ms(true, false, 0), 16);
+        assert_eq!(tick_period_ms(false, true, 0), 16);
+        assert_eq!(tick_period_ms(false, false, 1), 16);
+        assert_eq!(tick_period_ms(true, true, 9), 16);
+    }
+
+    #[test]
+    fn tick_period_falls_back_to_idle_wait_only_when_fully_idle() {
+        use super::{idle_wait_ms, tick_period_ms};
+
+        assert_eq!(tick_period_ms(false, false, 0), idle_wait_ms());
     }
 }

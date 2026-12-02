@@ -12,7 +12,8 @@ for terminal-style desktop tools, log viewers and file managers.
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
-> [v0.7.1 notes (latest)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md) ·
+> [v0.8.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md) ·
+> [v0.7.1 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md) ·
 > [v0.7.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.0.md)
 
 ## Status
@@ -26,10 +27,10 @@ supported on a best-effort basis (Tier 2). The browser backend is a **demo/reach
 
 ```toml
 [dependencies]
-y901 = "0.7.1"
+y901 = "0.8.0"
 ```
 
-`y901` is the **single entry point**: it re-exports the ten `y901-*` implementation crates.
+`y901` is the **single entry point**: it re-exports the eleven `y901-*` implementation crates.
 
 ```rust
 use y901::prelude::*;
@@ -88,12 +89,35 @@ cargo run -p y901-shell --example alert         # four alert variants
   `0.5em × 1em`; the default font is `NSimSun`. `FontConfig::modern()` switches to
   `Microsoft YaHei UI`, but proportional fonts are visual experiments only.
 - **macOS and Wayland are out of scope.** Wayland users run through XWayland.
-- **Browser backend (Tier 3).** Single canvas, dirty-rectangle `putImageData` (full-frame
-  fallback), hidden-input IME with no candidate-window positioning, no multi-window/multi-canvas.
+- **Browser backend (Tier 3).** Multiple canvases/runtimes per page (`create_runtime_on`),
+  persistent framebuffer with dirty-rectangle clear/repaint and `putImageData`
+  (static frames do no work; full-frame fallback), hidden-input IME with no
+  candidate-window positioning; independent OS popups remain unsupported.
+  Pointer Events keep drags alive outside the canvas, and high-frequency
+  `pointermove` is coalesced to the latest position at the DOM boundary while
+  button and keyboard events retain queue order. Consecutive same-position,
+  same-modifier wheel events also accumulate their deltas without crossing
+  button or keyboard events.
+  For framework and application debugging, `www/debug.html` exposes a unified
+  snapshot through `y901_debug_snapshot_for(id)` (tree, renderer, raw input,
+  host events, fullscreen and opt-in frame stages), plus
+  `y901_debug_set_enabled_for(id, on)`, `y901_debug_runtimes()` and a lazy,
+  tagged semantic-tree inspector with `queryTree` / `filterTree`, backed by
+  `y901_tree_probe_for(id)`. Selected nodes expose their declared action specs;
+  `y901_tree_action_for(id)` validates the declared argument name/type and
+  rejects unknown nodes, undeclared actions, or missing/wrong-typed arguments
+  before touching the widget.
   FileDrop exposes browser-provided name/size/MIME metadata, not absolute paths. DOM semantics
   exist only behind the opt-in `a11y` feature (a hidden ARIA mirror wired into the frame loop).
   Runtime fullscreen uses the standard Fullscreen API (user gesture required; the headless
   Chrome smoke verifies both enter and exit).
+  An optional Playwright matrix also runs Firefox 159 and WebKit 27.2 through real input,
+  Tab/ARIA traversal, two runtimes on one page, and WebGL2 context recovery. On Windows,
+  Playwright WebKit is a MiniBrowser (not Safari), and its framework-to-system clipboard
+  direction is an explicit SKIP.
+  The Chrome smoke also covers non-secure-context clipboard fallback and CDP-denied
+  clipboard permissions (including a caught `NotAllowedError` with no unhandled
+  rejection); real Safari/macOS and OS permission prompts remain untested.
   Real headless Chrome AXTree tests cover roles, names, values, stable DOM ids,
   `aria-activedescendant`, a read-only IME focus proxy, Tab/Shift+Tab traversal, and table /
   TreeView / ListView / Tabs / ComboBox / MenuBar keyboard navigation with Enter commit and
@@ -122,7 +146,7 @@ y901-render          software rasterizer + in-house TTF engine + atlas + text sh
 y901-runtime         platform-agnostic contracts: Host / PlatformRuntime / frames / fonts
 y901-backend-win32   Win32 + D3D11 + DirectWrite + IME + DPI
 y901-backend-x11     X11 backend (Xvfb + real-server spot checks)
-y901-backend-web     browser backend (wasm32, single canvas)
+y901-backend-web     browser backend (wasm32, multiple canvases/runtimes per page)
 y901-shell           app shell: create_runtime() + clipboard + secrets + screenshots
 ```
 

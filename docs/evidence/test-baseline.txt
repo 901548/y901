@@ -520,4 +520,37 @@
 #   default cargo test --workspace                     passed 1548, failed 0, ignored 71 / 225 targets
 #   --include-ignored                                  passed 1619, failed 0
 #   (新增 webgl.rs 3 条纯函数单测、bindings golden 2 条 WebGL 绑定断言。)
-1548
+# Measured at 2026-12-01 (Web 多 canvas/runtime 实例隔离):
+#   default cargo test --workspace                     passed 1552, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1623, failed 0
+#   (新增 4 条默认单测：IME/ARIA 容器命名、非法实例 id 拒绝、Fullscreen 错误槽按实例隔离。)
+# Measured at 2026-12-02 (Web DOM 高频 pointermove 合并):
+#   default cargo test --workspace                     passed 1554, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1625, failed 0
+#   (新增 2 条默认单测：连续 move 合并为最新坐标；按钮事件保持队列顺序。)
+# Measured at 2026-12-02 (Web 同帧 wheel 合并):
+#   default cargo test --workspace                     passed 1556, failed 0, ignored 71 / 225 targets
+#   (新增 2 条默认单测：同点同修饰键 wheel 累加 delta；换坐标/修饰键/按钮事件保持顺序。)
+# Measured at 2026-12-02 (Web 开发者统一调试快照 + 按需帧统计):
+#   default cargo test --workspace                     passed 1558, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1629, failed 0
+#   (新增 2 条默认单测：Collector 强制采样；Web 原始事件分类累计。)
+# Measured at 2026-12-02 (ActionSpec 参数契约 + 控件声明/处理器接线):
+#   default cargo test --workspace --no-fail-fast      passed 1566, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1637, failed 0
+#   (新增 8 条：ActionSpec 参数校验 3、Alert/EmptyState/ErrorState 动作 3、
+#    ContextMenu select 1、Tabs 带参 select 1；不新增测试目标。)
+# Measured at 2026-12-02 (Web 脏区增量 BGRA→RGBA 转换):
+#   default cargo test --workspace --no-fail-fast      passed 1570, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1641, failed 0
+#   (新增 4 条默认单测：脏矩形转换边界、Skip 零转换、Full 等价旧路径、BGRA 一级缓存增量更新。)
+# Measured at 2026-12-02 (Web 局部光栅化：脏区清屏 + 只重绘脏区):
+#   default cargo test --workspace --no-fail-fast      passed 1573, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1644, failed 0
+#   (新增 3 条：软件后端局部清屏单测 2、Web 式局部清屏与全量逐像素等价 1；
+#    test inventory 203 binaries / 1638 tests。)
+# Measured at 2026-12-02 (Web Tick 心跳：rAF 按共享节拍广播 UiEvent::Tick):
+#   default cargo test --workspace --no-fail-fast      passed 1578, failed 0, ignored 71 / 225 targets
+#   --include-ignored                                  passed 1649, failed 0
+#   (新增 5 条：runtime 共享 Tick 节拍 2、Web Tick 到期判定 3；不新增测试目标。)
+1578

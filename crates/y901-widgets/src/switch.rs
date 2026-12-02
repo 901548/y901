@@ -179,7 +179,7 @@ impl Widget for Switch {
                 EventResult::Redraw
             }
             // 读屏器把"切换"映射成 Click（AccessKit 没有 Toggle 动作）。
-            UiEvent::Action { name, .. } if name == "click" => {
+            UiEvent::Action { name, .. } if name == "click" || name == "toggle" => {
                 self.toggle_with_animation(ctx);
                 EventResult::Redraw
             }

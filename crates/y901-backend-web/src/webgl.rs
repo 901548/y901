@@ -4,10 +4,14 @@
 //! WebGL 纹理，再用一个覆盖全屏的三角形带绘制。它不替代软光栅，只是把
 //! `putImageData` 的全帧跨界拷贝换成 `texSubImage2D` + 一次 draw。
 //!
-//! **默认关闭**：WebGL2 上下文创建、shader 编译或运行时上下文丢失失败时，
-//! [`crate::present::Present`] 会回退 2D。启用该 feature 的站点应把
+//! **默认关闭**：WebGL2 上下文创建或 shader 编译失败时，
+//! [`crate::present::Present`] 会回退 2D。运行时上下文丢失后不会改绑 2D
+//!（同一个 canvas 的上下文类型不可更换）；恢复事件到达时会重建 shader /
+//! program / VAO / texture，并让下一帧强制整帧上传。启用该 feature 的站点应把
 //! `y901_renderer_probe()` 作为诊断，而不是假定 WebGL 一定成功。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 use crate::bindings::HtmlCanvasElement;
@@ -214,13 +218,73 @@ extern "C" {
     fn is_context_lost(this: &WebGl2RenderingContext) -> bool;
 }
 
+/// 浏览器 WebGL 上下文事件与 GPU 资源重建状态。
+///
+/// 事件监听器由 `WasmState::install_listeners` 持有；渲染器自己也保留一份
+/// `Rc` 句柄，用来判断恢复事件是否已经到达。监听器不能直接借用
+/// `WasmState`（事件可能在一帧中途投递），所以这里只用 `Cell` 记录计数。
+#[derive(Clone, Default)]
+pub struct WebGlContextSignals {
+    lost_events: Rc<Cell<u32>>,
+    restored_events: Rc<Cell<u32>>,
+}
+
+impl WebGlContextSignals {
+    /// 记录一次 `webglcontextlost`。
+    pub fn record_lost(&self) {
+        self.lost_events
+            .set(self.lost_events.get().saturating_add(1));
+    }
+
+    /// 记录一次 `webglcontextrestored`。
+    pub fn record_restored(&self) {
+        self.restored_events
+            .set(self.restored_events.get().saturating_add(1));
+    }
+
+    /// 累计丢失事件数。
+    pub fn lost_events(&self) -> u32 {
+        self.lost_events.get()
+    }
+
+    /// 累计恢复事件数。
+    pub fn restored_events(&self) -> u32 {
+        self.restored_events.get()
+    }
+}
+
+/// 上下文状态快照（供只读验收探针使用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebGlContextStatus {
+    /// 当前上下文不可用（丢失后尚未成功重建）。
+    pub lost: bool,
+    /// 累计 `webglcontextlost` 事件数。
+    pub lost_events: u32,
+    /// 累计 `webglcontextrestored` 事件数。
+    pub restored_events: u32,
+    /// shader / program / VAO / texture 成功重建次数（不含首次初始化）。
+    pub rebuilds: u32,
+}
+
+struct GlResources {
+    program: WebGlProgram,
+    vertex_array: WebGlVertexArrayObject,
+    // VAO 只保存 attribute 绑定；显式持有 buffer，避免 JS 侧对象被回收后
+    // 恢复路径之外的驱动实现出现悬空绑定。
+    _buffer: WebGlBuffer,
+    texture: WebGlTexture,
+}
+
 /// WebGL2 呈现器。字段只在真实浏览器里可用；native 构建仅做编译与纯函数测试。
 pub struct WebGlRenderer {
     gl: WebGl2RenderingContext,
-    program: WebGlProgram,
-    vertex_array: WebGlVertexArrayObject,
-    texture: WebGlTexture,
+    signals: WebGlContextSignals,
+    resources: Option<GlResources>,
     size: (u32, u32),
+    last_restore: u32,
+    rebuilds: u32,
+    saw_loss: bool,
+    error: Option<String>,
 }
 
 impl WebGlRenderer {
@@ -231,9 +295,66 @@ impl WebGlRenderer {
         let gl = canvas
             .get_context_webgl2("webgl2")
             .ok_or_else(|| "WebGL2 上下文不可用".to_string())?;
+        if gl.is_context_lost() {
+            return Err("WebGL2 上下文创建后立即丢失".to_string());
+        }
 
-        let vertex = compile_shader(&gl, VERTEX_SHADER_KIND, VERTEX_SHADER)?;
-        let fragment = compile_shader(&gl, FRAGMENT_SHADER_KIND, FRAGMENT_SHADER)?;
+        let signals = WebGlContextSignals::default();
+        let mut renderer = Self {
+            gl,
+            signals,
+            resources: None,
+            size: (0, 0),
+            last_restore: 0,
+            rebuilds: 0,
+            saw_loss: false,
+            error: None,
+        };
+        renderer.create_resources()?;
+        Ok(renderer)
+    }
+
+    /// 上下文信号句柄：由事件监听器写入，渲染器只读。
+    pub fn signals(&self) -> WebGlContextSignals {
+        self.signals.clone()
+    }
+
+    /// 当前上下文状态快照。
+    pub fn context_status(&self) -> WebGlContextStatus {
+        WebGlContextStatus {
+            lost: self.needs_rebuild() || self.gl.is_context_lost(),
+            lost_events: self.signals.lost_events(),
+            restored_events: self.signals.restored_events(),
+            rebuilds: self.rebuilds,
+        }
+    }
+
+    /// 下一帧是否必须整帧重传（丢失、等待恢复或恢复后资源尚未重建）。
+    pub fn needs_full_upload(&self) -> bool {
+        self.needs_rebuild() || self.gl.is_context_lost()
+    }
+
+    /// 最近一次重建失败原因。
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn needs_rebuild(&self) -> bool {
+        self.saw_loss
+            || self.resources.is_none()
+            || self.last_restore != self.signals.restored_events()
+    }
+
+    /// 在同一个 WebGL2 上下文对象上重建全部 GPU 资源。
+    ///
+    /// 上下文丢失后 shader / program / VAO / buffer / texture 都会失效，不能复用；
+    /// 恢复后必须重新创建。上下文对象本身保持不变，因此不需要（也不能）重新
+    /// `getContext`。
+    fn create_resources(&mut self) -> Result<(), String> {
+        let gl = &self.gl;
+
+        let vertex = compile_shader(gl, VERTEX_SHADER_KIND, VERTEX_SHADER)?;
+        let fragment = compile_shader(gl, FRAGMENT_SHADER_KIND, FRAGMENT_SHADER)?;
         let program = gl
             .create_program()
             .ok_or_else(|| "createProgram 返回 null".to_string())?;
@@ -288,13 +409,29 @@ impl WebGlRenderer {
         gl.disable(DEPTH_TEST);
         gl.pixel_storei(UNPACK_ALIGNMENT, 1);
 
-        Ok(Self {
-            gl,
+        self.resources = Some(GlResources {
             program,
             vertex_array,
+            _buffer: buffer,
             texture,
-            size: (0, 0),
-        })
+        });
+        self.size = (0, 0);
+        self.saw_loss = false;
+        self.last_restore = self.signals.restored_events();
+        self.error = None;
+        Ok(())
+    }
+
+    fn rebuild_after_loss(&mut self) -> Result<(), String> {
+        self.create_resources()?;
+        self.rebuilds = self.rebuilds.saturating_add(1);
+        Ok(())
+    }
+
+    fn mark_lost(&mut self) {
+        self.saw_loss = true;
+        self.resources = None;
+        self.size = (0, 0);
     }
 
     /// 上传本帧像素；返回 `true` 表示需要再调用 [`Self::draw`]。
@@ -302,13 +439,23 @@ impl WebGlRenderer {
     /// `Skip` 或上下文丢失时不发任何 GL 调用。
     pub fn upload(&mut self, pixels: &[u8], w: u32, h: u32, plan: &UploadPlan) -> bool {
         if self.gl.is_context_lost() {
+            self.mark_lost();
             return false;
         }
+        if self.needs_rebuild() {
+            if let Err(error) = self.rebuild_after_loss() {
+                self.error = Some(error);
+                return false;
+            }
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return false;
+        };
         let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         if w == 0 || h == 0 || pixels.len() < need {
             return false;
         }
-        self.gl.bind_texture(TEXTURE_2D, &self.texture);
+        self.gl.bind_texture(TEXTURE_2D, &resources.texture);
 
         let size_changed = self.size != (w, h);
         if size_changed {
@@ -358,13 +505,16 @@ impl WebGlRenderer {
 
     /// 绘制覆盖全屏的纹理。
     pub fn draw(&self) {
+        let Some(resources) = self.resources.as_ref() else {
+            return;
+        };
         if self.gl.is_context_lost() {
             return;
         }
-        self.gl.use_program(&self.program);
-        self.gl.bind_vertex_array(&self.vertex_array);
+        self.gl.use_program(&resources.program);
+        self.gl.bind_vertex_array(&resources.vertex_array);
         self.gl.active_texture(TEXTURE0);
-        self.gl.bind_texture(TEXTURE_2D, &self.texture);
+        self.gl.bind_texture(TEXTURE_2D, &resources.texture);
         self.gl.draw_arrays(TRIANGLE_STRIP, 0, 4);
     }
 
@@ -446,7 +596,7 @@ mod tests {
     #[test]
     fn vertices_cover_the_full_ndc_square() {
         assert_eq!(VERTICES.len(), 8);
-        assert!(VERTICES.iter().any(|v| *v == -1.0));
-        assert!(VERTICES.iter().any(|v| *v == 1.0));
+        assert!(VERTICES.contains(&-1.0));
+        assert!(VERTICES.contains(&1.0));
     }
 }

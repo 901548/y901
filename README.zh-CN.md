@@ -9,10 +9,10 @@ Rust 跨平台 GUI 框架，自带 Win32/D3D11、X11 与 Web（wasm）后端。�
 
 ```toml
 [dependencies]
-y901 = "0.7.1"
+y901 = "0.8.0"
 ```
 
-`y901` 是**单一入口**，内部把下面 10 个子 crate 全部 re-export 好：
+`y901` 是**单一入口**，内部把下面 11 个子 crate 全部 re-export 好：
 
 ```rust
 use y901::prelude::*;          // 启动应用与画界面必用的类型与基础控件
@@ -87,7 +87,7 @@ y901-render          软光栅器 + 自研 TTF 字形引擎 + 图集 + 文本 sh
 y901-runtime         平台无关契约：Host / PlatformRuntime / 帧 / 字体配置
 y901-backend-win32   Win32 + D3D11 + DirectWrite + IME + DPI
 y901-backend-x11     X11 后端（Xvfb 下验证）
-y901-backend-web     浏览器后端（wasm32，单 canvas）
+y901-backend-web     浏览器后端（wasm32，同页多 canvas/runtime）
 y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 ```
 
@@ -102,10 +102,27 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
   **不代表已支持完整复杂排版**。
 - **无障碍：语义树 + AccessKit / ARIA 桥**。`Widget::semantics` 已是完整语义模型，另有可选的 `y901-a11y` crate（facade 的 `a11y` feature）把它映射成 AccessKit；Windows UIA / Linux AT-SPI 已接到原生后端，Web 则用隐藏 ARIA 镜像。Windows 原生侧已用真实 NVDA 2026.2 做过“UIA 动作 + 默认扬声器回环 + Whisper ASR”验收（标题、按钮、状态行、复选框、开关、滑杆方向键、数值框、文本框、组合框、表格、树与 Tab 顺序）；静态列表的浏览模式逐项朗读、初始 assertive 告警时序与人耳主观听感仍未声称。Web 已在真实 Chrome AXTree 中验证镜像节点、稳定 DOM id、`aria-activedescendant`、IME 焦点代理、Tab/Shift+Tab 遍历，以及表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 的方向键、Enter 提交与活动项摘要。**尚未做**：Web 真人读屏器验收；Web 的完整角色替换与可编辑镜像。
 - **macOS 与 Wayland 后端未实现**；Wayland 用户走 XWayland。
-- **Web 后端是 Tier 3**：单 canvas、两级缓存 + 脏窗口 `putImageData`（整屏动画仍受 CPU 软光栅限制）、
-  隐藏 `<input>` 承接 IME（候选窗不可钉位）、单 canvas 无多窗口。文件拖放提供
+- **Web 后端是 Tier 3**：同页可挂多个 canvas/runtime（`create_runtime_on`），两级缓存 +
+  局部脏区清屏/重绘 + 脏窗口 `putImageData`（保留帧缓冲，静止帧零绘制；只转换并上传真实脏矩形；整屏动画仍受 CPU 软光栅限制）、隐藏 `<input>` 承接 IME
+  （候选窗不可钉位）、独立 OS 弹窗仍不支持。文件拖放提供
   `name/size/MIME` 元数据；浏览器安全模型不提供绝对路径。运行时全屏走标准
   Fullscreen API，必须由用户手势触发；无头 Chrome smoke 已验证进入与退出。
+  Pointer Events 保证拖出画布仍可继续拖拽；高频 `pointermove` 在 DOM 边界合并为
+  最新坐标，按钮与键盘事件仍保持队列顺序。同坐标、同修饰键的连续 `wheel` 事件
+  也会累加 delta，不跨按钮或键盘事件合并。
+  框架与应用开发者可直接打开 `www/debug.html`，通过
+  `y901_debug_snapshot_for(id)` 读取树、渲染器、原始输入、Host 事件、Fullscreen
+  与按需帧统计的统一快照；另有 `y901_debug_set_enabled_for(id, on)` 和
+  `y901_debug_runtimes()`，以及按需加载、标签化、可用 `queryTree` / `filterTree`
+  精确查询的语义树检查器（底层为 `y901_tree_probe_for(id)`）。选中节点后可查看、
+  按 `ActionSpec` 校验参数并派发它显式声明的 action；`y901_tree_action_for(id)`
+  会在进入控件前拒绝未知节点、未声明动作或缺参 / 错类型参数。
+  可选的 Playwright 矩阵还会用 Firefox 159 与 WebKit 27.2 跑真实输入、Tab/ARIA 遍历、
+  同页双实例与 WebGL2 上下文恢复；Windows 上的 Playwright WebKit 是 MiniBrowser，
+  不是 Safari，且“框架写系统剪贴板”方向明确 SKIP。
+  Chrome smoke 另覆盖非安全上下文剪贴板回退与 CDP 拒绝剪贴板权限：
+  `writeText` 的真实 `NotAllowedError` 会被接住且不产生未处理拒绝；
+  真实 Safari/macOS 与 OS 权限弹窗仍未验收。
   DOM 语义只在可选的 `a11y` feature 下提供（隐藏 ARIA 镜像，已接入帧循环）；
   真实无头 Chrome 的 AXTree 已验证 application / textbox / button、可访问名字、动态值、
   `aria-activedescendant`、IME 桥上的只读焦点代理（不复制原生 `value`，也不改 `role`），
@@ -141,7 +158,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 1548 passed / 0 failed / 71 ignored（225 个测试目标）
+cargo test --workspace                     # 1578 passed / 0 failed / 71 ignored（225 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
@@ -154,6 +171,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：复杂文本/无障碍/API/组件的整改路线图
+- [docs/RELEASE_NOTES_v0.8.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md)：0.8.0 发布说明
 - [docs/RELEASE_NOTES_v0.7.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md)：0.7.1 发布说明（已发布）
 - [docs/RELEASE_NOTES_v0.7.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.0.md)：0.7.0 发布说明（已发布）
 - [docs/MIGRATION_0.3.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.3.md)：0.2.x → 0.3.0 迁移说明

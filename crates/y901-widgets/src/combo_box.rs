@@ -7,7 +7,7 @@
 //! 已知代价（框架 popup 的固有限制，已接受）：popup 内容与父组件**不共享状态**，
 //! 所以选中结果通过 `Rc<Cell<Option<usize>>>` 回传，ComboBox 在**下一次事件**
 //! （焦点恢复 / `Tick` / `MouseUp`）里读取并落库、再触发回调。焦点恢复这条
-//! 最关键：Web 的 rAF 帧步不广播 `Tick`，关浮层时必须当场吸收。
+//! 最关键：它不依赖心跳，关浮层时当场吸收；否则菜单已关、值却要再等一帧。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -232,7 +232,7 @@ impl Widget for ComboBox {
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         // 先吸收 popup 的选中结果。**焦点恢复必须包含在内**：浮层关闭时
         // `close_popup` 会把焦点还给 ComboBox，这是最常见、也最及时的时机；
-        // Web 端没有 Tick 广播，只靠 Tick 会让选中值永远停在弹层里。
+        // 只靠 Tick 会让选中值多等一帧，键盘用户会先看到旧值。
         if matches!(
             event,
             UiEvent::Focus(true) | UiEvent::MouseUp { .. } | UiEvent::Tick
@@ -546,6 +546,7 @@ impl Widget for ComboList {
             .exposed(true)
             .label(self.label.clone())
             .prop("items", self.items.len().to_string())
+            .action_spec_named("select", y901_ui::InputKind::Number, "index")
             .active_descendant(format!("{}#opt{}", self.id, self.highlight))
     }
 

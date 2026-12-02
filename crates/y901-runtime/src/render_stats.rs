@@ -764,9 +764,12 @@ impl Collector {
         }
     }
 
-    /// 每帧开始：统计开启时复用/新建，关闭时清空（**不分配**）。
-    pub fn begin_frame(&mut self) {
-        if enabled() {
+    /// 每帧开始，并允许调用方**按帧强制开启**采样。
+    ///
+    /// 与 [`begin_frame`](Self::begin_frame) 的区别只有 `force`：Web 开发者调试面板
+    /// 需要在不设置环境变量的情况下按需采样，普通运行路径仍走后者。
+    pub fn begin_frame_with(&mut self, force: bool) {
+        if force || enabled() {
             self.frame = self.frame.wrapping_add(1);
             match self.stats.as_mut() {
                 Some(s) => s.reset_for_next_frame(self.frame),
@@ -775,6 +778,11 @@ impl Collector {
         } else {
             self.stats = None;
         }
+    }
+
+    /// 每帧开始：统计开启时复用/新建，关闭时清空（**不分配**）。
+    pub fn begin_frame(&mut self) {
+        self.begin_frame_with(false);
     }
 
     /// 本帧是否要打点（关闭时调用方据此跳过一切计时）。
@@ -1161,6 +1169,25 @@ mod tests {
         assert_eq!(stats.is_some(), enabled());
         // 取走语义：第二次必为 None。
         assert!(c.take().is_none());
+    }
+
+    /// 调试面板可以在不设置环境变量的情况下按需开启采样。
+    ///
+    /// 强制开关只作用于当前收集器；普通 `begin_frame()` 仍以进程级开关为准。
+    #[test]
+    fn collector_can_force_sampling_for_debug_tools() {
+        let mut c = Collector::new(BackendKind::Web);
+        c.begin_frame_with(true);
+        assert!(c.enabled(), "强制开启后本帧必须可采样");
+        c.set_dirty(3, 42);
+        c.mark_skipped();
+
+        let s = c.take().expect("强制采样应交付本帧统计");
+        assert_eq!(s.backend, BackendKind::Web);
+        assert_eq!(s.counters.dirty_rect_count, 3);
+        assert_eq!(s.counters.damaged_pixels, 42);
+        assert!(s.counters.frame_skipped);
+        assert!(c.take().is_none(), "take 必须保持取走语义");
     }
 
     /// 开启时每帧推进帧号、复用同一对象（零分配）、`finish` 把 CPU 后端没有的量写 0。

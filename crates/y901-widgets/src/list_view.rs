@@ -748,7 +748,8 @@ impl Widget for ListView {
             .exposed(true)
             // 名字里不念行数（读屏器改成播报"列表，N 项"由 state 里的 rows 驱动）。
             .label(self.label.clone())
-            .action_spec("scroll_to_ratio", InputKind::Number)
+            .action_spec_named("scroll_to_ratio", InputKind::Number, "ratio")
+            .action_spec_named("select_row", InputKind::Number, "index")
             .state("rows", self.len as u32)
             .state("offset", self.offset)
             .state("arranged", self.arranged_rows as u32)

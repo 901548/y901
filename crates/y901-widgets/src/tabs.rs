@@ -450,7 +450,9 @@ impl Widget for Tabs {
             // 用户听到的是一个标签而不是一组标签。
             .label(self.label.clone())
             .value(self.selected().to_string())
-            .action("select")
+            // 处理器读取 `args.index`；声明必须与真实契约一致，否则 Web 调试入口会
+            // 先放行一个无参 select，最后只得到 Ignored。
+            .action_spec_named("select", y901_ui::InputKind::Number, "index")
             .prop("count", self.items.len().to_string())
             .prop("selected", self.selected().to_string())
             // 活动后代 = 当前选中的标签（键盘移动时读屏器跟着念）

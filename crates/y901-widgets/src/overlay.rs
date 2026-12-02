@@ -442,7 +442,7 @@ impl Widget for Menu {
         let mut sem = Semantics::default()
             .exposed(true)
             .label(self.a11y_label.clone())
-            .action_spec("select", y901_ui::InputKind::Number)
+            .action_spec_named("select", y901_ui::InputKind::Number, "index")
             .state("open", self.open)
             .state("items", self.items.len() as u32);
         if !self.items.is_empty() {
@@ -1050,7 +1050,7 @@ impl Widget for Dialog {
         if let Some(index) = self.active_button {
             sem = sem
                 .active_descendant(format!("{}#button{index}", self.id))
-                .action_spec("select", y901_ui::InputKind::Number);
+                .action_spec_named("select", y901_ui::InputKind::Number, "index");
         }
         sem
     }

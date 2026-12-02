@@ -13,9 +13,11 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use y901_render::soft::SoftBackend;
+use y901_runtime::render_stats::{self, BackendKind, RenderStats, StageId};
+use y901_runtime::runtime::frame_step_with_stats;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, RawEvent};
-use y901_ui::{DroppedFile, MouseButton, Size, UiTree};
+use y901_ui::{DroppedFile, Json, Modifiers, MouseButton, Size, UiEvent, UiTree};
 
 #[cfg(feature = "a11y")]
 /// 隐藏 DOM 的 ARIA 镜像（feature `a11y`）。
@@ -49,26 +51,83 @@ fn cursor_needs_write(current: &str, priority: &str, target: &str) -> bool {
     current != target || priority != "important"
 }
 
+/// 把一次指针移动放进事件队列；连续移动只保留最新位置。
+///
+/// 浏览器可能在一帧内派发几十个 `pointermove`。框架每个事件都要做布局无关的
+/// 光标命中与 `Host::on_event` 派发，排队全部移动只会让输入延迟落后于真实指针。
+/// 只合并**队尾连续**的 `MouseMove`：若队列尾部已有按下/抬起/键盘事件，就保留
+/// 新事件在它后面，绝不改变与按钮操作的相对顺序。
+fn push_pointer_move(events: &Rc<RefCell<VecDeque<RawEvent>>>, x: f32, y: f32) {
+    let mut queue = events.borrow_mut();
+    if let Some(RawEvent::MouseMove {
+        x: last_x,
+        y: last_y,
+    }) = queue.back_mut()
+    {
+        *last_x = x;
+        *last_y = y;
+        return;
+    }
+    queue.push_back(RawEvent::MouseMove { x, y });
+}
+
+/// 把一次滚轮事件放进队列；同一位置、同一修饰键的连续滚轮累加 delta。
+///
+/// 浏览器可以把一次物理滚动拆成多个 `wheel` 事件。排队全部事件会让每个
+/// 组件都处理一遍相同的滚动布局；只合并**队尾连续**且位置/修饰键完全相同的
+/// `Wheel`，不会跨按钮、键盘或换坐标的事件改变顺序。
+fn push_wheel(
+    events: &Rc<RefCell<VecDeque<RawEvent>>>,
+    x: f32,
+    y: f32,
+    delta: f32,
+    mods: Modifiers,
+) {
+    let mut queue = events.borrow_mut();
+    if let Some(RawEvent::Wheel {
+        x: last_x,
+        y: last_y,
+        delta: last_delta,
+        mods: last_mods,
+    }) = queue.back_mut()
+    {
+        if *last_x == x && *last_y == y && *last_mods == mods {
+            *last_delta += delta;
+            return;
+        }
+    }
+    queue.push_back(RawEvent::Wheel { x, y, delta, mods });
+}
+
+/// 一个 Fullscreen 异步错误槽。
+///
+/// 多 canvas 页面里每个 `WasmState` 必须各持一个：浏览器 Promise 的拒绝回调
+/// 是异步的，不能把错误写进全局槽，否则左实例的失败会出现在右实例的探针里。
+type FullscreenErrorSlot = Rc<RefCell<Option<String>>>;
+
 thread_local! {
-    /// 最近一次 Fullscreen API 的**异步**拒绝原因。
+    /// 兼容旧的无状态公开函数 [`set_fullscreen`] / [`fullscreen_status`]。
     ///
-    /// `requestFullscreen()` / `exitFullscreen()` 返回 Promise，而
-    /// `WindowBackend::set_fullscreen` 是同步接口，不能在这里阻塞。拒绝
-    /// 通过 `Promise.catch` 写进这个槽，验收探针可以读到；下一次请求前清空，
-    /// 避免旧错误伪装成当前状态。
-    static FULLSCREEN_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// 通过 `WasmState` / `WasmWindow` 调用时一律使用实例自己的槽；这个槽只服务
+    /// 直接拿 canvas 调后端自由函数的旧调用方。
+    static LEGACY_FULLSCREEN_ERROR: FullscreenErrorSlot =
+        Rc::new(RefCell::new(None));
 }
 
-fn record_fullscreen_error(message: String) {
-    FULLSCREEN_ERROR.with(|slot| *slot.borrow_mut() = Some(message));
+fn legacy_fullscreen_error_slot() -> FullscreenErrorSlot {
+    LEGACY_FULLSCREEN_ERROR.with(Rc::clone)
 }
 
-fn clear_fullscreen_error() {
-    FULLSCREEN_ERROR.with(|slot| *slot.borrow_mut() = None);
+fn record_fullscreen_error(slot: &FullscreenErrorSlot, message: String) {
+    *slot.borrow_mut() = Some(message);
 }
 
-fn fullscreen_error() -> Option<String> {
-    FULLSCREEN_ERROR.with(|slot| slot.borrow().clone())
+fn clear_fullscreen_error(slot: &FullscreenErrorSlot) {
+    *slot.borrow_mut() = None;
+}
+
+fn fullscreen_error(slot: &FullscreenErrorSlot) -> Option<String> {
+    slot.borrow().clone()
 }
 
 fn js_rejection_text(error: JsValue) -> String {
@@ -93,6 +152,13 @@ pub struct FullscreenStatus {
 
 /// 读取 Fullscreen API 状态（只读，不触发浏览器行为）。
 pub fn fullscreen_status(canvas: &HtmlCanvasElement) -> FullscreenStatus {
+    fullscreen_status_with_slot(canvas, &legacy_fullscreen_error_slot())
+}
+
+fn fullscreen_status_with_slot(
+    canvas: &HtmlCanvasElement,
+    error_slot: &FullscreenErrorSlot,
+) -> FullscreenStatus {
     let document = canvas.owner_document();
     let canvas_element: &bindings::Element = canvas.unchecked_ref();
     let active = document
@@ -101,7 +167,7 @@ pub fn fullscreen_status(canvas: &HtmlCanvasElement) -> FullscreenStatus {
     FullscreenStatus {
         supported: document.fullscreen_enabled(),
         active,
-        error: fullscreen_error(),
+        error: fullscreen_error(error_slot),
     }
 }
 
@@ -115,6 +181,16 @@ pub fn fullscreen_status(canvas: &HtmlCanvasElement) -> FullscreenStatus {
 /// 因此返回 `Ok(())` 表示**请求已发出**，不表示 Promise 已经 resolve。
 /// 需要确认最终状态时读 [`fullscreen_status`]。
 pub fn set_fullscreen(canvas: &HtmlCanvasElement, on: bool) -> Result<(), String> {
+    set_fullscreen_with_slot(canvas, on, &legacy_fullscreen_error_slot())
+}
+
+fn set_fullscreen_with_slot(
+    canvas: &HtmlCanvasElement,
+    on: bool,
+    error_slot: &FullscreenErrorSlot,
+) -> Result<(), String> {
+    // 每次请求先清空旧拒绝；同步失败只通过 `Err` 返回，不混入旧的异步错误。
+    clear_fullscreen_error(error_slot);
     let document = canvas.owner_document();
     if !document.fullscreen_enabled() {
         return Err(
@@ -128,7 +204,6 @@ pub fn set_fullscreen(canvas: &HtmlCanvasElement, on: bool) -> Result<(), String
         .fullscreen_element()
         .is_some_and(|element| element.is_same_node(canvas_element));
     if already_active == on {
-        clear_fullscreen_error();
         return Ok(());
     }
 
@@ -138,7 +213,6 @@ pub fn set_fullscreen(canvas: &HtmlCanvasElement, on: bool) -> Result<(), String
         );
     }
 
-    clear_fullscreen_error();
     let promise = if on {
         canvas.request_fullscreen()
     } else {
@@ -157,11 +231,12 @@ pub fn set_fullscreen(canvas: &HtmlCanvasElement, on: bool) -> Result<(), String
     } else {
         "exitFullscreen"
     };
+    let error_slot = Rc::clone(error_slot);
     let on_rejected = Closure::<dyn FnMut(JsValue)>::once_into_js(move |error: JsValue| {
-        record_fullscreen_error(format!(
-            "{action} 被浏览器拒绝：{}",
-            js_rejection_text(error)
-        ));
+        record_fullscreen_error(
+            &error_slot,
+            format!("{action} 被浏览器拒绝：{}", js_rejection_text(error)),
+        );
     });
     let _ = promise.catch(&on_rejected);
     Ok(())
@@ -201,18 +276,31 @@ impl WasmState {
         self.tree = None;
         self.host = None;
         self.events.borrow_mut().clear();
-        // 6) 清掉剪贴板缓存：热重启不能把上一实例复制的内容带进新实例。
-        crate::web_clipboard::reset();
+        // 6) 移除本实例的 ARIA 镜像容器。剪贴板是浏览器全局资源，
+        //    不能在这里 reset：同一页面还有别的 runtime 时，会把它刚复制的内容清掉。
+        #[cfg(feature = "a11y")]
+        if let Some(mut mirror) = self.aria.take() {
+            mirror.dispose();
+        }
     }
 
     /// 请求进入/退出当前 canvas 的全屏。
     pub fn set_fullscreen(&self, on: bool) -> Result<(), String> {
-        set_fullscreen(&self.canvas, on)
+        set_fullscreen_with_slot(&self.canvas, on, &self.fullscreen_error)
     }
 
     /// 读取当前 canvas 的 Fullscreen API 状态。
     pub fn fullscreen_status(&self) -> FullscreenStatus {
-        fullscreen_status(&self.canvas)
+        fullscreen_status_with_slot(&self.canvas, &self.fullscreen_error)
+    }
+
+    /// 开关当前实例的开发者统计采样。
+    ///
+    /// 关闭时同时清掉旧的分阶段数据；下一帧仍会更新布尔观测与原始输入计数，
+    /// 这些字段不读时钟、不做堆分配。
+    pub fn set_debug_stats_enabled(&mut self, on: bool) {
+        self.debug.set_stats_enabled(on);
+        self.present.set_debug_stats(on);
     }
 
     /// **处理回调里只能标记、不能直接做的两件事**：窗口尺寸变化、鼠标光标形状。
@@ -266,6 +354,13 @@ impl WasmState {
                 self.events
                     .borrow_mut()
                     .push_back(RawEvent::Resize { w, h });
+            }
+        }
+
+        // ---- 上下文恢复后的强制重绘 ----
+        if self.pending_redraw.replace(false) {
+            if let Some(tree) = self.tree.as_mut() {
+                tree.invalidate_all();
             }
         }
 
@@ -329,6 +424,247 @@ impl Drop for ResizeObserverHandle {
     }
 }
 
+/// 浏览器输入队列里的**原始事件**计数。
+///
+/// 与 shell 演示探针的“Host 已收到”计数不同：这里统计的是 DOM 监听器成功
+/// 排入 `RawEvent` 队列、准备交给 `frame_step` 的事件。开发者可以先确认
+/// 浏览器事件已经进入框架，再区分是控件 / Host 没处理，还是 DOM 层根本没收到。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RawEventCounters {
+    /// 事件总数。
+    pub total: u64,
+    /// 普通 keydown。
+    pub key_down: u64,
+    /// 长按重复 keydown。
+    pub key_repeat: u64,
+    /// keyup。
+    pub key_up: u64,
+    /// 系统键（Alt 组合等）。
+    pub system_key_down: u64,
+    /// 字符输入。
+    pub chars: u64,
+    /// IME 组字 / 提交事件。
+    pub ime: u64,
+    /// 指针移动。
+    pub mouse_move: u64,
+    /// 指针按下。
+    pub mouse_down: u64,
+    /// 指针抬起。
+    pub mouse_up: u64,
+    /// 滚轮。
+    pub wheel: u64,
+    /// 文件拖放。
+    pub drop: u64,
+    /// 尺寸变化。
+    pub resize: u64,
+    /// 光标形状更新。
+    pub cursor: u64,
+    /// 关窗请求。
+    pub close: u64,
+    /// 最近一个事件的稳定英文名（尚无事件时为 `None`）。
+    pub last_kind: Option<&'static str>,
+}
+
+impl RawEventCounters {
+    /// 清点一批刚出队的事件，写入本帧计数。
+    fn record_frame(&mut self, events: &[RawEvent]) {
+        for event in events {
+            self.total = self.total.saturating_add(1);
+            let kind = match event {
+                RawEvent::MouseMove { .. } => {
+                    self.mouse_move = self.mouse_move.saturating_add(1);
+                    "mouse_move"
+                }
+                RawEvent::MouseDown { .. } => {
+                    self.mouse_down = self.mouse_down.saturating_add(1);
+                    "mouse_down"
+                }
+                RawEvent::MouseUp { .. } => {
+                    self.mouse_up = self.mouse_up.saturating_add(1);
+                    "mouse_up"
+                }
+                RawEvent::Wheel { .. } => {
+                    self.wheel = self.wheel.saturating_add(1);
+                    "wheel"
+                }
+                RawEvent::FileDrop { .. } => {
+                    self.drop = self.drop.saturating_add(1);
+                    "drop"
+                }
+                RawEvent::KeyDown { repeat, .. } => {
+                    if *repeat {
+                        self.key_repeat = self.key_repeat.saturating_add(1);
+                        "key_repeat"
+                    } else {
+                        self.key_down = self.key_down.saturating_add(1);
+                        "key_down"
+                    }
+                }
+                RawEvent::KeyUp { .. } => {
+                    self.key_up = self.key_up.saturating_add(1);
+                    "key_up"
+                }
+                RawEvent::SystemKeyDown { .. } => {
+                    self.system_key_down = self.system_key_down.saturating_add(1);
+                    "system_key_down"
+                }
+                RawEvent::Char { .. } => {
+                    self.chars = self.chars.saturating_add(1);
+                    "char"
+                }
+                RawEvent::Ime { .. } => {
+                    self.ime = self.ime.saturating_add(1);
+                    "ime"
+                }
+                RawEvent::Resize { .. } => {
+                    self.resize = self.resize.saturating_add(1);
+                    "resize"
+                }
+                RawEvent::SetCursor { .. } => {
+                    self.cursor = self.cursor.saturating_add(1);
+                    "cursor"
+                }
+                RawEvent::Close => {
+                    self.close = self.close.saturating_add(1);
+                    "close"
+                }
+            };
+            self.last_kind = Some(kind);
+        }
+    }
+
+    /// 把一帧计数累加到累计值。
+    fn accumulate(&mut self, frame: Self) {
+        self.total = self.total.saturating_add(frame.total);
+        self.key_down = self.key_down.saturating_add(frame.key_down);
+        self.key_repeat = self.key_repeat.saturating_add(frame.key_repeat);
+        self.key_up = self.key_up.saturating_add(frame.key_up);
+        self.system_key_down = self.system_key_down.saturating_add(frame.system_key_down);
+        self.chars = self.chars.saturating_add(frame.chars);
+        self.ime = self.ime.saturating_add(frame.ime);
+        self.mouse_move = self.mouse_move.saturating_add(frame.mouse_move);
+        self.mouse_down = self.mouse_down.saturating_add(frame.mouse_down);
+        self.mouse_up = self.mouse_up.saturating_add(frame.mouse_up);
+        self.wheel = self.wheel.saturating_add(frame.wheel);
+        self.drop = self.drop.saturating_add(frame.drop);
+        self.resize = self.resize.saturating_add(frame.resize);
+        self.cursor = self.cursor.saturating_add(frame.cursor);
+        self.close = self.close.saturating_add(frame.close);
+        if frame.last_kind.is_some() {
+            self.last_kind = frame.last_kind;
+        }
+    }
+
+    /// 转换为稳定的 camelCase JSON（调试 schema，不是业务协议）。
+    pub fn to_json(self) -> Json {
+        Json::obj()
+            .set("total", self.total)
+            .set("keyDown", self.key_down)
+            .set("keyRepeat", self.key_repeat)
+            .set("keyUp", self.key_up)
+            .set("systemKeyDown", self.system_key_down)
+            .set("chars", self.chars)
+            .set("ime", self.ime)
+            .set("mouseMove", self.mouse_move)
+            .set("mouseDown", self.mouse_down)
+            .set("mouseUp", self.mouse_up)
+            .set("wheel", self.wheel)
+            .set("drop", self.drop)
+            .set("resize", self.resize)
+            .set("cursor", self.cursor)
+            .set("close", self.close)
+            .set("lastKind", self.last_kind.unwrap_or(""))
+    }
+}
+
+/// 最近一帧的运行时观测。
+#[derive(Clone, Debug, Default)]
+pub struct WasmDebugFrame {
+    /// 调试帧序号（从 1 开始，每 tick 递增）。
+    pub sequence: u64,
+    /// 调用方交给 `frame_step` 的时间步（毫秒）。
+    pub dt_ms: f64,
+    /// 本帧是否有事件、命令、动画或布局工作。
+    pub had_work: bool,
+    /// 本帧是否重新布局。
+    pub need_layout: bool,
+    /// 本帧是否真正上屏。
+    pub presented: bool,
+    /// 是否收到关窗请求。
+    pub close_requested: bool,
+    /// 本帧从原始队列取出的事件计数。
+    pub input: RawEventCounters,
+    /// `frame_step` / `apply_pending` 的错误。空帧为 `None`。
+    pub error: Option<String>,
+}
+
+impl WasmDebugFrame {
+    fn to_json(&self) -> Json {
+        Json::obj()
+            .set("sequence", self.sequence)
+            .set("dtMs", self.dt_ms)
+            .set("hadWork", self.had_work)
+            .set("needLayout", self.need_layout)
+            .set("presented", self.presented)
+            .set("closeRequested", self.close_requested)
+            .set("input", self.input.to_json())
+            .set(
+                "error",
+                self.error
+                    .as_ref()
+                    .map(|error| Json::from(error.as_str()))
+                    .unwrap_or(Json::Null),
+            )
+    }
+}
+
+/// Web 开发者调试采样状态。
+///
+/// 默认关闭。关闭时只保留最近帧的布尔观测，不读时钟、不保留阶段统计；
+/// 打开后每帧复用固定大小的 `RenderStats`，并在面板取快照时序列化。
+#[derive(Clone, Debug, Default)]
+pub struct WasmDebugState {
+    /// 是否逐帧采集分阶段统计。
+    pub stats_enabled: bool,
+    /// 已运行的帧数（与 `last_frame.sequence` 一致）。
+    pub frames: u64,
+    /// 自 runtime 启动以来的原始输入累计。
+    pub input: RawEventCounters,
+    /// 最近一帧观测。
+    pub last_frame: WasmDebugFrame,
+    /// 最近一帧的分阶段统计（仅在 `stats_enabled` 时存在）。
+    pub last_render_stats: Option<RenderStats>,
+}
+
+impl WasmDebugState {
+    /// 开关采样；关闭时立即丢弃旧统计，防止面板显示过期数据。
+    pub fn set_stats_enabled(&mut self, on: bool) {
+        self.stats_enabled = on;
+        if !on {
+            self.last_render_stats = None;
+        }
+    }
+
+    /// 导出调试状态 JSON。
+    pub fn to_json(&self) -> Json {
+        let render_stats = self
+            .last_render_stats
+            .map(|stats| {
+                let mut text = String::with_capacity(640);
+                stats.write_json(&mut text);
+                Json::parse(&text).unwrap_or(Json::Null)
+            })
+            .unwrap_or(Json::Null);
+        Json::obj()
+            .set("statsEnabled", self.stats_enabled)
+            .set("statsAvailable", self.last_render_stats.is_some())
+            .set("frames", self.frames)
+            .set("input", self.input.to_json())
+            .set("lastFrame", self.last_frame.to_json())
+            .set("renderStats", render_stats)
+    }
+}
+
 /// 浏览器端的全部可变状态。
 ///
 /// 为什么要 `Rc<RefCell<…>>`：`requestAnimationFrame` 的回调必须 `'static`，
@@ -339,6 +675,17 @@ impl Drop for ResizeObserverHandle {
 pub struct WasmState {
     /// canvas 句柄。
     pub canvas: HtmlCanvasElement,
+    /// 运行时实例 id。空串 = 兼容旧页面的默认实例。
+    pub instance_id: String,
+    /// 本实例隐藏 IME `<input>` 的 DOM id。
+    ///
+    /// 多实例页面必须各自唯一；所有 window 级键盘/IME 监听器都靠它判断
+    /// `document.activeElement` 是否属于自己的 runtime。
+    pub ime_id: String,
+    /// 本实例最近一次 Fullscreen API 异步拒绝原因。
+    ///
+    /// 必须是实例字段：多 canvas 页面共享同一个 document，但错误不能串台。
+    pub fullscreen_error: FullscreenErrorSlot,
     /// 软渲染器（产像素）。
     pub soft: SoftBackend,
     /// 上屏器。
@@ -358,6 +705,12 @@ pub struct WasmState {
     /// 为何不在 `resize` 回调里直接改：回调拿不到 `WasmState`（只捕获共享句柄），
     /// 而改尺寸要同时动 `canvas` / `soft` / `tree`，只能在帧循环里做。
     pub pending_resize: Rc<std::cell::Cell<bool>>,
+    /// **待处理的强制重绘标志**。
+    ///
+    /// WebGL 上下文恢复后 canvas 上的内容已经丢失，但 UI 树可能没有任何脏区；
+    /// 若不在下一帧强制标脏，`frame_step` 会直接跳过渲染，恢复后的画布会一直空白。
+    /// DOM 事件回调拿不到 `WasmState`，因此同样只置标志，由 `apply_pending` 消费。
+    pub pending_redraw: Rc<std::cell::Cell<bool>>,
     /// **当前画布高度**（用于 DOM 坐标→UI 坐标的越界钳制）。
     ///
     /// **为何不在回调里直接读 `canvas.height()`**：回调拿不到 `WasmState`；
@@ -395,6 +748,14 @@ pub struct WasmState {
     pub resize_observer: Option<ResizeObserverHandle>,
     /// 上一帧的时间戳（毫秒）。
     pub last_frame_ms: f64,
+    /// 距下一次 `UiEvent::Tick` 已累计的毫秒数（rAF `dt` 累加）。
+    pub tick_elapsed_ms: f64,
+    /// 已广播的 Tick 次数。
+    pub tick_count: u64,
+    /// 最近一次 Tick 使用的节拍（毫秒），供调试面板核对忙 / 闲档。
+    pub last_tick_period_ms: u32,
+    /// 开发者调试采样与最近帧观测（默认关闭）。
+    pub debug: WasmDebugState,
     /// **ARIA 镜像**（feature `a11y`）：canvas 里画的东西对读屏器不存在，
     /// 语义树必须镜像进隐藏 DOM（见 `crate::aria`）。
     ///
@@ -430,6 +791,8 @@ pub struct WasmWindow<'a> {
     pub canvas: &'a HtmlCanvasElement,
     /// 事件缓冲（DOM 回调往里写，`wait_events` 从里取）。
     pub events: &'a Rc<RefCell<VecDeque<RawEvent>>>,
+    /// 本实例的 Fullscreen 异步错误槽。
+    pub fullscreen_error: &'a FullscreenErrorSlot,
 }
 
 impl WindowBackend for WasmWindow<'_> {
@@ -466,23 +829,29 @@ impl WindowBackend for WasmWindow<'_> {
             return Ok(RenderOutcome::Skipped);
         }
 
-        // **渲染：整树重绘**（清屏 + `invalidate_all` + `tree.render`）。
+        // **保留帧缓冲 + 只重绘脏区**。
         //
-        // 为什么渲染仍是整帧：软光栅器只有"整帧缓冲"一条路，局部重绘要先有
-        // "哪些像素没变"的权威信息，而那正是**上屏层**在做的事（见 `present.rs`）。
-        // 把脏区判定放在上屏层有个额外好处：它比较的是**真实像素**，
-        // 不依赖组件是否老实标脏，所以不会出现"组件忘了 invalidate ⇒ 屏幕留旧像素"。
+        // 为什么现在能局部重绘：`SoftBackend` 的帧缓冲本来就跨帧保留，缺的只是
+        // "清哪里"与"画哪里"的对应关系。`clear_rects()` 只把本帧脏矩形洗成清屏色，
+        // 再把同一份脏区交给 `UiTree::render` —— 后者会在每个脏矩形内按完整绘制顺序
+        // 重画相交节点。这与 D3D 自持 RT 的"逐脏区 clear + scissor + draw"是同一语义。
+        //
+        // 为什么必须清：局部重绘从上一帧像素出发，半透明控件（弹层遮罩、淡入膜）
+        // 若直接叠在旧像素上会二次混合，颜色比整帧渲染更深。先清成清屏色，
+        // 每个脏区内的初始状态就与整帧渲染完全一致。
+        //
+        // 上屏层仍逐像素比较真实画面：只重绘脏区降低了 CPU 光栅化成本，
+        // 但**上传依据**仍是实际像素变化，组件漏标脏不会变成"屏幕留旧像素"。
         let (vw, vh) = self.viewport();
         let on = self.present.stats_enabled();
+        let full = tree.dirty().is_full();
+        let dirty = tree.dirty().clone();
         let t_prepare = y901_runtime::render_stats::mark(on);
-        self.soft.clear();
-        // **必须整树重绘**：上一行已把整张缓冲洗成清屏色，
-        // 而 `UiTree::render` 在脏区不是 `full` 时**只画脏区**。
-        // 两者相乘的结果就是那个著名的故障：
-        // **"整屏变黑，只剩下刚点击的那个输入框"**——
-        // 因为那一帧的脏区恰好就是输入框的矩形。
-        // 这不是 clip 泄漏（裁剪区已在渲染末尾恢复），而是"清了却没画"。
-        tree.invalidate_all();
+        if full {
+            self.soft.clear();
+        } else {
+            self.soft.clear_rects(dirty.rects());
+        }
         self.present.stats_record(
             y901_runtime::render_stats::StageId::RenderPrepare,
             y901_runtime::render_stats::since(t_prepare),
@@ -512,7 +881,7 @@ impl WindowBackend for WasmWindow<'_> {
     /// 浏览器必须走真正的 Fullscreen API；默认 trait 实现的 `Ok(())` 是
     /// 给 mock / 旧后端的占位，不能让 Web 调用方误以为已经全屏。
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
-        set_fullscreen(self.canvas, on)
+        set_fullscreen_with_slot(self.canvas, on, self.fullscreen_error)
     }
 
     /// 本后端的分阶段统计种类（Web = 纯 CPU + canvas 上屏四段）。
@@ -529,6 +898,16 @@ impl WindowBackend for WasmWindow<'_> {
 impl WasmState {
     /// 从一个 canvas 构造：软后端按 canvas 尺寸分配像素缓冲，`Present` 取一次 2D 上下文。
     pub fn new(canvas: HtmlCanvasElement) -> Result<Self, String> {
+        Self::new_with_id(canvas, "")
+    }
+
+    /// 用显式实例 id 构造。
+    ///
+    /// 空 id 保持历史 DOM 契约（`y901-ime` / `#y901-a11y`）；非空 id 会生成
+    /// 唯一命名空间（如 `y901-ime-left` / `#y901-a11y-left`）。id 只允许
+    /// ASCII 字母、数字、`_`、`-`，避免把非法字符写进 DOM id。
+    pub fn new_with_id(canvas: HtmlCanvasElement, instance_id: &str) -> Result<Self, String> {
+        let ime_id = ime_id_for(instance_id)?;
         let (w, h) = (canvas.width(), canvas.height());
         let mut soft = SoftBackend::new(
             w,
@@ -544,12 +923,16 @@ impl WasmState {
         let present = Present::new(cloned);
         // **ARIA 镜像在这里建一次**：容器要复用（见字段注释）；没有 body 就整体关掉。
         #[cfg(feature = "a11y")]
-        let (aria, aria_doc) = match crate::aria::init() {
-            Some((mirror, doc)) => (Some(mirror), Some(doc)),
-            None => (None, None),
-        };
+        let (aria, aria_doc) =
+            match crate::aria::init(&crate::aria::container_id_for(instance_id), &ime_id) {
+                Some((mirror, doc)) => (Some(mirror), Some(doc)),
+                None => (None, None),
+            };
         Ok(Self {
             canvas,
+            instance_id: instance_id.to_string(),
+            ime_id,
+            fullscreen_error: Rc::new(RefCell::new(None)),
             soft,
             present,
             tree: None,
@@ -559,12 +942,17 @@ impl WasmState {
             canvas_w: Rc::new(std::cell::Cell::new(0.0)),
             dpr: Rc::new(std::cell::Cell::new(1.0)),
             pending_resize: Rc::new(std::cell::Cell::new(false)),
+            pending_redraw: Rc::new(std::cell::Cell::new(false)),
             pending_cursor: Rc::new(std::cell::Cell::new(None)),
             ime_input: None,
             focus_sensitive: Rc::new(std::cell::Cell::new(false)),
             listeners: Vec::new(),
             resize_observer: None,
             last_frame_ms: 0.0,
+            tick_elapsed_ms: 0.0,
+            tick_count: 0,
+            last_tick_period_ms: 0,
+            debug: WasmDebugState::default(),
             #[cfg(feature = "a11y")]
             aria,
             #[cfg(feature = "a11y")]
@@ -598,6 +986,26 @@ fn publish_aria(
     let snapshot = tree.snapshot();
     // 返回 0 是合法结果（整棵树不可见 → 容器被清空），不是错误。
     let _ = mirror.publish(doc, &snapshot);
+}
+
+/// 把隐藏 ARIA DOM 排队的激活动作投给真实控件。
+///
+/// DOM 回调不能碰 `UiTree`，因此只入队；这里在每帧开始、`frame_step` 之前
+/// 统一派发。动作产生的命令由紧随其后的 `frame_step` 正常 drain 给 Host。
+#[cfg(feature = "a11y")]
+fn dispatch_aria_actions(mirror: Option<&mut crate::aria::AriaMirror>, tree: &mut UiTree) {
+    let Some(mirror) = mirror else {
+        return;
+    };
+    for action in mirror.take_actions() {
+        let _ = tree.dispatch_to(
+            &action.target,
+            &y901_ui::UiEvent::Action {
+                name: action.name,
+                args: y901_ui::Json::obj(),
+            },
+        );
+    }
 }
 
 /// 让 IME 承接 input 的 `type` 跟随框架焦点。
@@ -636,8 +1044,16 @@ pub struct WasmRuntime {
 impl WasmRuntime {
     /// 从一个 canvas 构造运行时。
     pub fn new(canvas: HtmlCanvasElement) -> Result<Self, String> {
+        Self::new_with_id(canvas, "")
+    }
+
+    /// 用显式实例 id 构造运行时。
+    ///
+    /// 同一页面挂多个 canvas 时必须使用不同 id；每个实例拥有独立的
+    /// IME 元素、事件缓冲、焦点路由、ARIA 容器与 rAF 生命周期。
+    pub fn new_with_id(canvas: HtmlCanvasElement, instance_id: &str) -> Result<Self, String> {
         Ok(Self {
-            state: Rc::new(RefCell::new(WasmState::new(canvas)?)),
+            state: Rc::new(RefCell::new(WasmState::new_with_id(canvas, instance_id)?)),
         })
     }
 
@@ -695,51 +1111,158 @@ impl WasmRuntime {
             .state
             .try_borrow_mut()
             .map_err(|_| "WasmRuntime 状态被重入借用".to_string())?;
-        state.apply_pending();
-        // 解构出 `aria` / `aria_doc` 才能与 `tree` 同时借用（两个 cfg 分支只在字段上不同）。
-        #[cfg(feature = "a11y")]
-        let WasmState {
-            soft,
-            present,
-            canvas,
-            tree,
-            host,
-            events,
-            aria,
-            aria_doc,
-            ..
-        } = &mut *state;
-        #[cfg(not(feature = "a11y"))]
-        let WasmState {
-            soft,
-            present,
-            canvas,
-            tree,
-            host,
-            events,
-            ..
-        } = &mut *state;
-        let tree = tree.as_mut().ok_or("tree 尚未安装")?;
-        let host = host.as_mut().ok_or("host 尚未安装")?;
-        let host: &mut dyn Host = host.as_mut();
-        let mut window = WasmWindow {
-            soft,
-            present,
-            canvas,
-            events: &*events,
-        };
-        let evs = window.wait_events(0).unwrap_or_default();
-        let stats = frame_step(
-            &mut window,
-            tree,
-            host,
-            &evs,
-            std::time::Duration::from_millis(16),
-        )?;
-        #[cfg(feature = "a11y")]
-        publish_aria(aria.as_mut(), aria_doc.as_ref(), tree, stats.presented);
-        Ok(stats)
+        run_frame(&mut state, 16.0)
     }
+}
+
+/// 执行一帧，并在失败或成功后都保持调试观测一致。
+///
+/// rAF 与手动 `tick()` 共用这一入口，避免两条路径的统计/错误记录逐渐分叉。
+fn run_frame(state: &mut WasmState, dt_ms: f64) -> Result<FrameStats, String> {
+    let stats_enabled = state.debug.stats_enabled;
+    state.present.set_debug_stats(stats_enabled);
+    let sequence = state.debug.frames.wrapping_add(1);
+    state.debug.frames = sequence;
+
+    // 让“整帧”包含尺寸/光标等帧前收尾；分阶段计时仍由各自路径负责。
+    let total_start = render_stats::mark(stats_enabled);
+    state.apply_pending();
+    let mut stats = stats_enabled.then(|| RenderStats::new(sequence, BackendKind::Web));
+    let outcome = frame_once(state, dt_ms, stats.as_mut());
+    let total = render_stats::since(total_start);
+
+    match outcome {
+        Ok((frame, input, backend_stats)) => {
+            // Tick 在渲染之后派发：与桌面 `run_loop` 的顺序一致。组件因此产生的脏区
+            // 会在下一帧被局部光栅化 + 上屏；rAF 本身每帧都在跑，不需要额外调度。
+            advance_tick(state, dt_ms, &frame);
+            state.debug.input.accumulate(input);
+            if let Some(stats) = stats.as_mut() {
+                stats.merge_backend(backend_stats);
+                stats.presented = frame.presented;
+                if let Some(total) = total {
+                    stats.stages.set(StageId::TotalFrame, total);
+                }
+                state.debug.last_render_stats = Some(*stats);
+            } else {
+                state.debug.last_render_stats = None;
+            }
+            state.debug.last_frame = WasmDebugFrame {
+                sequence,
+                dt_ms,
+                had_work: frame.had_work,
+                need_layout: frame.need_layout,
+                presented: frame.presented,
+                close_requested: frame.close_requested,
+                input,
+                error: None,
+            };
+            Ok(frame)
+        }
+        Err(error) => {
+            state.debug.last_render_stats = None;
+            state.debug.last_frame = WasmDebugFrame {
+                sequence,
+                dt_ms,
+                error: Some(error.clone()),
+                ..WasmDebugFrame::default()
+            };
+            Err(error)
+        }
+    }
+}
+
+/// Tick 累加是否到期。抽成纯函数便于在宿主机单测，不依赖 DOM / wasm。
+fn tick_due(elapsed_ms: f64, period_ms: u32) -> bool {
+    elapsed_ms.is_finite() && elapsed_ms >= period_ms as f64
+}
+
+/// 推进 Web 侧 Tick 心跳；到期时广播 `UiEvent::Tick`。
+///
+/// 节拍与桌面共用 [`y901_runtime::runtime::tick_period_ms`]：
+/// 有工作 / 刚上屏 / 有 `wants_tick()` 订阅者 → 16ms，否则空闲等待上限。
+/// 这里**只负责按时间累计**；组件是否要 Tick 由 `UiTree` 的广播门控决定。
+fn advance_tick(state: &mut WasmState, dt_ms: f64, frame: &FrameStats) {
+    let Some(tree) = state.tree.as_mut() else {
+        return;
+    };
+    let period_ms = y901_runtime::runtime::tick_period_ms(
+        frame.had_work,
+        frame.presented,
+        tree.tick_subscribers(),
+    );
+    state.last_tick_period_ms = period_ms;
+    state.tick_elapsed_ms += dt_ms.max(0.0);
+    if !tick_due(state.tick_elapsed_ms, period_ms) {
+        return;
+    }
+    let _ = tree.dispatch(&UiEvent::Tick);
+    state.tick_elapsed_ms = 0.0;
+    state.tick_count = state.tick_count.wrapping_add(1);
+}
+
+/// 借出树/宿主与后端窗口，真正推进一次 `frame_step_with_stats`。
+///
+/// 返回值把“本帧原始输入摘要”和“后端阶段统计”一起带出借用块；
+/// 调用方在借用结束后再写回 `WasmDebugState`。
+fn frame_once(
+    state: &mut WasmState,
+    dt_ms: f64,
+    stats: Option<&mut RenderStats>,
+) -> Result<(FrameStats, RawEventCounters, Option<RenderStats>), String> {
+    // 解构出 `aria` / `aria_doc` 才能与 `tree` 同时借用（两个 cfg 分支只在字段上不同）。
+    #[cfg(feature = "a11y")]
+    let WasmState {
+        soft,
+        present,
+        canvas,
+        tree,
+        host,
+        events,
+        fullscreen_error,
+        ime_input,
+        focus_sensitive,
+        aria,
+        aria_doc,
+        ..
+    } = state;
+    #[cfg(not(feature = "a11y"))]
+    let WasmState {
+        soft,
+        present,
+        canvas,
+        tree,
+        host,
+        events,
+        fullscreen_error,
+        ime_input,
+        focus_sensitive,
+        ..
+    } = state;
+    let tree = tree.as_mut().ok_or("tree 尚未安装")?;
+    let host = host.as_mut().ok_or("host 尚未安装")?;
+    let host: &mut dyn Host = host.as_mut();
+    #[cfg(feature = "a11y")]
+    dispatch_aria_actions(aria.as_mut(), tree);
+    let mut window = WasmWindow {
+        soft,
+        present,
+        canvas,
+        events: &*events,
+        fullscreen_error,
+    };
+    let evs = window.wait_events(0).unwrap_or_default();
+    let mut input = RawEventCounters::default();
+    input.record_frame(&evs);
+    let dt = std::time::Duration::from_millis(dt_ms.max(0.0) as u64);
+    let result = frame_step_with_stats(&mut window, tree, host, &evs, dt, stats);
+    sync_ime_sensitivity(tree, ime_input.as_ref(), focus_sensitive.as_ref());
+    #[cfg(feature = "a11y")]
+    if let Ok(frame) = result.as_ref() {
+        publish_aria(aria.as_mut(), aria_doc.as_ref(), tree, frame.presented);
+    }
+    let backend_stats = window.present.take_render_stats();
+    result.map(|frame| (frame, input, backend_stats))
 }
 
 /// **keydown 处理器。**
@@ -770,11 +1293,12 @@ impl WasmRuntime {
 fn keydown_handler(
     events: Rc<RefCell<VecDeque<RawEvent>>>,
     canvas: JsValue,
+    ime_id: String,
     last_committed: Rc<RefCell<String>>,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
         let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
-        let focus_ours = focus_is_ours(canvas);
+        let focus_ours = focus_is_ours(canvas, &ime_id);
         if focus_ours {
             // 新的按键意味着用户开始下一次输入；上一次 compositionend 的去重标记
             // 不能继续吞掉一个碰巧相同的普通字符。
@@ -837,10 +1361,11 @@ fn keydown_handler(
 fn keyup_handler(
     events: Rc<RefCell<VecDeque<RawEvent>>>,
     canvas: JsValue,
+    ime_id: String,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
         let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
-        let focus_ours = focus_is_ours(canvas);
+        let focus_ours = focus_is_ours(canvas, &ime_id);
         let ke: &bindings::KeyboardEvent = val.unchecked_ref();
         if !keys::should_send_keyup(focus_ours, ke.is_composing()) {
             return;
@@ -927,6 +1452,24 @@ fn drag_guard_handler() -> Closure<dyn FnMut(JsValue)> {
 /// 隐藏 IME `<input>` 的固定 id（统一监听靠它判断焦点）。
 pub const IME_ID: &str = "y901-ime";
 
+/// 按实例生成 IME 元素 id。空 id 保持旧契约。
+pub fn ime_id_for(instance_id: &str) -> Result<String, String> {
+    if !instance_id.is_empty()
+        && !instance_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err(format!(
+            "实例 id 只允许 ASCII 字母、数字、'_'、'-'：{instance_id:?}"
+        ));
+    }
+    Ok(if instance_id.is_empty() {
+        IME_ID.to_string()
+    } else {
+        format!("{IME_ID}-{instance_id}")
+    })
+}
+
 /// 焦点是否在指定 id 的元素上。
 fn active_is(id: &str) -> bool {
     active_element_id().as_deref() == Some(id)
@@ -936,8 +1479,8 @@ fn active_is(id: &str) -> bool {
 ///
 /// 剪贴板事件要按这个判定"归不归我们"：页面里可能有别家的 `<input>`，
 /// 也可能有别的 `<canvas>`，在那里按 Ctrl+C 不该走框架的剪贴板路径。
-fn focus_is_ours(canvas: &bindings::HtmlCanvasElement) -> bool {
-    if active_is(IME_ID) {
+fn focus_is_ours(canvas: &bindings::HtmlCanvasElement, ime_id: &str) -> bool {
+    if active_is(ime_id) {
         return true;
     }
     let Some(window) = bindings::global_window() else {
@@ -1024,6 +1567,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     if !state.listeners.is_empty() {
         return Ok(());
     }
+    let ime_id = state.ime_id.clone();
 
     // canvas 默认不可聚焦；不设 `tabindex` 就永远收不到键盘事件。
     state.canvas.set_attribute("tabindex", "0");
@@ -1068,7 +1612,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             "position:fixed;opacity:0;width:1px;height:1px;left:0;top:0;z-index:-1;border:0;padding:0;",
         );
         // **一个固定 id**：统一监听时用 `document.activeElement.id` 判断焦点在谁身上。
-        element.set_attribute("id", IME_ID);
+        element.set_attribute("id", &ime_id);
         element.set_attribute("type", "text");
         element.set_attribute("autocomplete", "off");
         element.set_attribute("autocapitalize", "off");
@@ -1151,8 +1695,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             );
             // **记下待处理的光标位置**：命中测试需要 `tree`，回调里拿不到。
             cursor_for.set(Some((mx, my)));
-            evs.borrow_mut()
-                .push_back(RawEvent::MouseMove { x: mx, y: my });
+            push_pointer_move(&evs, mx, my);
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
         target.add_event_listener("pointermove", &handler);
@@ -1388,18 +1931,19 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             );
             let mods =
                 keys::mods_from_event(me.ctrl_key(), me.shift_key(), me.alt_key(), me.meta_key());
-            evs.borrow_mut().push_back(RawEvent::Wheel {
+            push_wheel(
+                &evs,
                 x,
                 y,
                 // 坐标与 delta 都统一到设备像素；页模式按 CSS 页高换算后只乘一次 dpr。
-                delta: keys::wheel_delta_from_dom_device(
+                keys::wheel_delta_from_dom_device(
                     we.delta_y(),
                     we.delta_mode(),
                     wheel_canvas_h.get(),
                     dpr,
                 ),
                 mods,
-            });
+            );
             // 阻止页面跟着滚（需配合下面的 passive: false）。
             let ev: &bindings::Event = val.unchecked_ref();
             ev.prevent_default();
@@ -1430,9 +1974,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 能拿到浏览器刚给的外部内容 —— 这是浏览器里唯一**同步**读到剪贴板的入口。
     if bindings::global_window().is_some() {
         let canvas_for_paste = canvas_js.clone();
+        let ime_for_paste = ime_id.clone();
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let canvas: &bindings::HtmlCanvasElement = canvas_for_paste.unchecked_ref();
-            if !focus_is_ours(canvas) {
+            if !focus_is_ours(canvas, &ime_for_paste) {
                 return; // 页面里别家的输入框：不归我们
             }
             let ce: &bindings::ClipboardEvent = val.unchecked_ref();
@@ -1466,6 +2011,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let handler = keydown_handler(
             Rc::clone(&events),
             canvas_js.clone(),
+            ime_id.clone(),
             Rc::clone(&last_committed),
         );
         let target: bindings::EventTarget = global_window_target();
@@ -1479,7 +2025,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
 
     // ---- keyup：释放语义（长按手势靠它收尾）----
     if bindings::global_window().is_some() {
-        let handler = keyup_handler(Rc::clone(&events), canvas_js.clone());
+        let handler = keyup_handler(Rc::clone(&events), canvas_js.clone(), ime_id.clone());
         let target: bindings::EventTarget = global_window_target();
         target.add_event_listener("keyup", &handler);
         listeners.push(Listener {
@@ -1535,8 +2081,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         {
             let evs = Rc::clone(&events);
             let input_for_clear = input_js.clone();
+            let ime_for = ime_id.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
-                if !active_is(IME_ID) {
+                if !active_is(&ime_for) {
                     return; // 组字发在别的输入框上：不归我们
                 }
                 let el: &bindings::HtmlInputElement = input_for_clear.unchecked_ref();
@@ -1557,8 +2104,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         // compositionupdate：只画不提交
         {
             let evs = Rc::clone(&events);
+            let ime_for = ime_id.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if !active_is(IME_ID) {
+                if !active_is(&ime_for) {
                     return;
                 }
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
@@ -1580,8 +2128,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let evs = Rc::clone(&events);
             let last_for = Rc::clone(&last_committed);
             let input_for_clear = input_js.clone();
+            let ime_for = ime_id.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if !active_is(IME_ID) {
+                if !active_is(&ime_for) {
                     return; // 组字发在别的输入框上：不归我们
                 }
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
@@ -1616,8 +2165,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let evs = Rc::clone(&events);
             let last_for = Rc::clone(&last_committed);
             let input_for_read = input_js.clone();
+            let ime_for = ime_id.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if !active_is(IME_ID) {
+                if !active_is(&ime_for) {
                     return; // 页面其它元素的 input 事件：不归我们
                 }
                 let ev: &bindings::Event = val.unchecked_ref();
@@ -1719,11 +2269,12 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let input_js = ime_input.clone();
         let had_focus_for = Rc::clone(&input_had_focus_cell);
         let canvas_for_blur = canvas_js.clone();
+        let ime_for_blur = ime_id.clone();
         let on_blur = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
             // **看真实焦点，不看"是否交互过"**：用户点了页面外部 input 再切标签，
             // interacted 仍为 true，但焦点早已不属于 Y901，回来时不能抢。
             let canvas: &bindings::HtmlCanvasElement = canvas_for_blur.unchecked_ref();
-            had_focus_for.set(focus_is_ours(canvas));
+            had_focus_for.set(focus_is_ours(canvas, &ime_for_blur));
         });
         let win_js: JsValue = win.clone();
         let win_target: bindings::EventTarget = win_js.unchecked_into();
@@ -1751,6 +2302,45 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             target: win_target,
             kind: "focus".to_string(),
             handler: on_focus,
+        });
+    }
+
+    // ---- WebGL 上下文丢失 / 恢复 ----
+    //
+    // 上下文丢失事件必须 `preventDefault()` 才允许浏览器后续恢复。
+    // 事件回调不能借用 `WasmState`，所以只写共享计数并把 `pending_redraw` 置位：
+    // UI 树通常没有脏区，若不在恢复后强制标脏，帧循环会完全跳过渲染，
+    // 即使 GPU 资源已经重建，canvas 也会停在丢失后的空白状态。
+    #[cfg(feature = "webgl")]
+    if let Some(signals) = state.present.webgl_context_signals() {
+        let lost_signals = signals.clone();
+        let redraw_after_loss = Rc::clone(&state.pending_redraw);
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let event: &bindings::Event = val.unchecked_ref();
+            event.prevent_default();
+            lost_signals.record_lost();
+            redraw_after_loss.set(true);
+        });
+        target.add_event_listener("webglcontextlost", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "webglcontextlost".to_string(),
+            handler,
+        });
+
+        let restored_signals = signals.clone();
+        let redraw_after_restore = Rc::clone(&state.pending_redraw);
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
+            restored_signals.record_restored();
+            redraw_after_restore.set(true);
+        });
+        target.add_event_listener("webglcontextrestored", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "webglcontextrestored".to_string(),
+            handler,
         });
     }
 
@@ -1798,67 +2388,16 @@ pub fn schedule_frame(state: Rc<RefCell<WasmState>>) {
             let Ok(mut s) = frame_state.try_borrow_mut() else {
                 return; // 重入保护：不 panic，丢掉这一帧
             };
-            // 先处理"回调里只能标记"的两件事：窗口尺寸变化与鼠标光标形状。
-            s.apply_pending();
-            #[cfg(feature = "a11y")]
-            let WasmState {
-                soft,
-                present,
-                canvas,
-                tree,
-                host,
-                events,
-                last_frame_ms,
-                ime_input,
-                focus_sensitive,
-                aria,
-                aria_doc,
-                ..
-            } = &mut *s;
-            #[cfg(not(feature = "a11y"))]
-            let WasmState {
-                soft,
-                present,
-                canvas,
-                tree,
-                host,
-                events,
-                last_frame_ms,
-                ime_input,
-                focus_sensitive,
-                ..
-            } = &mut *s;
             // dt 来自 rAF 时间戳（毫秒）；首帧默认 16ms。
-            let dt_ms = if *last_frame_ms > 0.0 && ts > *last_frame_ms {
-                (ts - *last_frame_ms).clamp(1.0, 100.0)
+            let dt_ms = if s.last_frame_ms > 0.0 && ts > s.last_frame_ms {
+                (ts - s.last_frame_ms).clamp(1.0, 100.0)
             } else {
                 16.0
             };
-            *last_frame_ms = ts;
-            if let (Some(tree), Some(host)) = (tree.as_mut(), host.as_mut()) {
-                let host: &mut dyn Host = host.as_mut();
-                let mut window = WasmWindow {
-                    soft,
-                    present,
-                    canvas,
-                    events: &*events,
-                };
-                let evs = window.wait_events(0).unwrap_or_default();
-                let stats = frame_step(
-                    &mut window,
-                    tree,
-                    host,
-                    &evs,
-                    std::time::Duration::from_millis(dt_ms as u64),
-                );
-                sync_ime_sensitivity(tree, ime_input.as_ref(), focus_sensitive.as_ref());
-                // 推 ARIA 与推帧同步：上屏后立刻让隐藏 DOM 与画面一致。
-                #[cfg(feature = "a11y")]
-                if let Ok(stats) = stats.as_ref() {
-                    publish_aria(aria.as_mut(), aria_doc.as_ref(), tree, stats.presented);
-                }
-                let _ = stats;
-            }
+            s.last_frame_ms = ts;
+            // 失败会写入 `WasmDebugState.last_frame.error`；rAF 继续排下一帧，
+            // 不因一次帧错误打断浏览器循环（开发者可从统一快照回读原因）。
+            let _ = run_frame(&mut s, dt_ms);
         }
         // ---- 排下一帧（必须在上面的借用结束之后）----
         if let Some(next_state) = for_next.upgrade() {
@@ -1889,7 +2428,7 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
 
 #[cfg(test)]
 mod cursor_write_tests {
-    use super::cursor_needs_write;
+    use super::{cursor_needs_write, ime_id_for};
 
     /// 值没变、优先级已是 `important`：**不写**（这就是冗余写入的消除点）。
     #[test]
@@ -1911,5 +2450,306 @@ mod cursor_write_tests {
     fn missing_important_priority_is_restored() {
         assert!(cursor_needs_write("text", "", "text"));
         assert!(cursor_needs_write("text", "user", "text"));
+    }
+
+    #[test]
+    fn empty_instance_keeps_the_legacy_ime_id() {
+        assert_eq!(ime_id_for("").as_deref(), Ok("y901-ime"));
+    }
+
+    #[test]
+    fn instance_ime_ids_are_unique() {
+        assert_eq!(ime_id_for("left").as_deref(), Ok("y901-ime-left"));
+        assert_eq!(ime_id_for("right").as_deref(), Ok("y901-ime-right"));
+    }
+
+    #[test]
+    fn invalid_instance_ids_are_rejected_before_touching_dom() {
+        for id in ["a b", "a#b", "中文", "a.b"] {
+            assert!(
+                ime_id_for(id).is_err(),
+                "非法 DOM id 片段必须被拒绝：{id:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod pointer_move_coalescing_tests {
+    use super::push_pointer_move;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use y901_runtime::RawEvent;
+    use y901_ui::MouseButton;
+
+    #[test]
+    fn consecutive_moves_collapse_to_the_latest_position() {
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        push_pointer_move(&queue, 1.0, 2.0);
+        push_pointer_move(&queue, 3.0, 4.0);
+        push_pointer_move(&queue, 5.0, 6.0);
+
+        let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
+        assert_eq!(drained, vec![RawEvent::MouseMove { x: 5.0, y: 6.0 }]);
+    }
+
+    #[test]
+    fn button_events_keep_moves_in_order() {
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        push_pointer_move(&queue, 1.0, 2.0);
+        queue.borrow_mut().push_back(RawEvent::MouseDown {
+            x: 1.0,
+            y: 2.0,
+            button: MouseButton::Left,
+        });
+        push_pointer_move(&queue, 3.0, 4.0);
+        push_pointer_move(&queue, 5.0, 6.0);
+
+        let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
+        assert_eq!(
+            drained,
+            vec![
+                RawEvent::MouseMove { x: 1.0, y: 2.0 },
+                RawEvent::MouseDown {
+                    x: 1.0,
+                    y: 2.0,
+                    button: MouseButton::Left,
+                },
+                RawEvent::MouseMove { x: 5.0, y: 6.0 },
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod wheel_coalescing_tests {
+    use super::push_wheel;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use y901_runtime::RawEvent;
+    use y901_ui::{Modifiers, MouseButton};
+
+    #[test]
+    fn consecutive_wheels_at_the_same_point_accumulate() {
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        push_wheel(&queue, 10.0, 20.0, 1.0, Modifiers::default());
+        push_wheel(&queue, 10.0, 20.0, 2.0, Modifiers::default());
+        push_wheel(&queue, 10.0, 20.0, 3.0, Modifiers::default());
+
+        let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
+        assert_eq!(
+            drained,
+            vec![RawEvent::Wheel {
+                x: 10.0,
+                y: 20.0,
+                delta: 6.0,
+                mods: Modifiers::default(),
+            }]
+        );
+    }
+
+    #[test]
+    fn wheel_position_modifiers_and_button_events_keep_order() {
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        push_wheel(&queue, 10.0, 20.0, 1.0, Modifiers::default());
+        push_wheel(&queue, 10.0, 20.0, 2.0, Modifiers::default());
+        push_wheel(&queue, 30.0, 40.0, 3.0, Modifiers::default());
+        queue.borrow_mut().push_back(RawEvent::MouseDown {
+            x: 30.0,
+            y: 40.0,
+            button: MouseButton::Left,
+        });
+        push_wheel(&queue, 30.0, 40.0, 4.0, Modifiers::default());
+        push_wheel(
+            &queue,
+            30.0,
+            40.0,
+            5.0,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
+        assert_eq!(
+            drained,
+            vec![
+                RawEvent::Wheel {
+                    x: 10.0,
+                    y: 20.0,
+                    delta: 3.0,
+                    mods: Modifiers::default(),
+                },
+                RawEvent::Wheel {
+                    x: 30.0,
+                    y: 40.0,
+                    delta: 3.0,
+                    mods: Modifiers::default(),
+                },
+                RawEvent::MouseDown {
+                    x: 30.0,
+                    y: 40.0,
+                    button: MouseButton::Left,
+                },
+                RawEvent::Wheel {
+                    x: 30.0,
+                    y: 40.0,
+                    delta: 4.0,
+                    mods: Modifiers::default(),
+                },
+                RawEvent::Wheel {
+                    x: 30.0,
+                    y: 40.0,
+                    delta: 5.0,
+                    mods: Modifiers {
+                        ctrl: true,
+                        ..Modifiers::default()
+                    },
+                },
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_error_tests {
+    use super::{clear_fullscreen_error, fullscreen_error, record_fullscreen_error};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn async_errors_are_isolated_per_instance_slot() {
+        let left = Rc::new(RefCell::new(None));
+        let right = Rc::new(RefCell::new(None));
+
+        record_fullscreen_error(&left, "left rejected".to_string());
+        assert_eq!(fullscreen_error(&left).as_deref(), Some("left rejected"));
+        assert_eq!(fullscreen_error(&right), None);
+
+        record_fullscreen_error(&right, "right rejected".to_string());
+        clear_fullscreen_error(&left);
+        assert_eq!(fullscreen_error(&left), None);
+        assert_eq!(fullscreen_error(&right).as_deref(), Some("right rejected"));
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{Json, RawEvent, RawEventCounters};
+    use y901_ui::{Key, Modifiers, MouseButton};
+
+    /// 原始事件摘要按类型计数；累计值与最近帧值互不覆盖。
+    #[test]
+    fn raw_event_counters_classify_and_accumulate() {
+        let events = vec![
+            RawEvent::KeyDown {
+                key: Key::Enter,
+                mods: Modifiers::default(),
+                repeat: false,
+            },
+            RawEvent::KeyDown {
+                key: Key::Enter,
+                mods: Modifiers::default(),
+                repeat: true,
+            },
+            RawEvent::KeyUp {
+                key: Key::Enter,
+                mods: Modifiers::default(),
+            },
+            RawEvent::SystemKeyDown {
+                key: Key::Function(10),
+                mods: Modifiers::default(),
+            },
+            RawEvent::Char { c: 'x' },
+            RawEvent::Ime {
+                text: "ni".to_string(),
+                composition: true,
+            },
+            RawEvent::MouseMove { x: 1.0, y: 2.0 },
+            RawEvent::MouseDown {
+                x: 1.0,
+                y: 2.0,
+                button: MouseButton::Left,
+            },
+            RawEvent::MouseUp {
+                x: 1.0,
+                y: 2.0,
+                button: MouseButton::Left,
+            },
+            RawEvent::Wheel {
+                x: 1.0,
+                y: 2.0,
+                delta: 3.0,
+                mods: Modifiers::default(),
+            },
+            RawEvent::Resize { w: 800, h: 600 },
+            RawEvent::SetCursor { x: 3.0, y: 4.0 },
+            RawEvent::FileDrop {
+                paths: Vec::new(),
+                files: Vec::new(),
+                x: 1.0,
+                y: 2.0,
+            },
+            RawEvent::Close,
+        ];
+
+        let mut frame = RawEventCounters::default();
+        frame.record_frame(&events);
+        assert_eq!(frame.total, 14);
+        assert_eq!(frame.key_down, 1);
+        assert_eq!(frame.key_repeat, 1);
+        assert_eq!(frame.key_up, 1);
+        assert_eq!(frame.system_key_down, 1);
+        assert_eq!(frame.chars, 1);
+        assert_eq!(frame.ime, 1);
+        assert_eq!(frame.mouse_move, 1);
+        assert_eq!(frame.mouse_down, 1);
+        assert_eq!(frame.mouse_up, 1);
+        assert_eq!(frame.wheel, 1);
+        assert_eq!(frame.resize, 1);
+        assert_eq!(frame.cursor, 1);
+        assert_eq!(frame.drop, 1);
+        assert_eq!(frame.close, 1);
+        assert_eq!(frame.last_kind, Some("close"));
+
+        let mut total = RawEventCounters::default();
+        total.accumulate(frame);
+        total.accumulate(frame);
+        assert_eq!(total.total, 28);
+        assert_eq!(total.key_repeat, 2);
+        assert_eq!(total.last_kind, Some("close"));
+
+        let json = total.to_json();
+        assert_eq!(json.get("lastKind").and_then(Json::as_str), Some("close"));
+        assert_eq!(json.get("wheel").and_then(Json::as_f64), Some(2.0));
+    }
+}
+
+#[cfg(test)]
+mod tick_timing_tests {
+    use super::tick_due;
+
+    #[test]
+    fn tick_is_due_at_or_after_the_period() {
+        assert!(!tick_due(0.0, 16));
+        assert!(!tick_due(15.999, 16));
+        assert!(tick_due(16.0, 16));
+        assert!(tick_due(83.5, 16));
+    }
+
+    #[test]
+    fn idle_period_still_fires_on_accumulated_dt() {
+        assert!(!tick_due(99.9, 100));
+        assert!(tick_due(100.0, 100));
+    }
+
+    #[test]
+    fn non_finite_elapsed_never_fires() {
+        assert!(!tick_due(f64::NAN, 16));
+        assert!(!tick_due(f64::INFINITY, 16));
+        assert!(!tick_due(f64::NEG_INFINITY, 16));
     }
 }

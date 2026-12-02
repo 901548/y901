@@ -89,6 +89,12 @@ pub use y901_backend_x11 as backend;
 /// 未实现的平台不会 panic，而是返回一个"运行即报错"的实现在 `run` 时给出明确提示。
 pub use y901_shell::create_runtime;
 
+/// 浏览器多实例入口：把指定 canvas 挂成独立 runtime。
+///
+/// 仅 wasm32 可用。桌面多窗口仍用 [`PlatformRuntime::run_many`]。
+#[cfg(target_arch = "wasm32")]
+pub use y901_shell::create_runtime_on;
+
 /// 启动应用与画界面**必用**的类型。
 ///
 /// 只放"每个应用都会用到"的东西；控件请 `use y901::widgets::*`，

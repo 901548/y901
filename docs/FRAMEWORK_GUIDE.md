@@ -182,6 +182,18 @@ fn semantics(&self) -> Semantics {
 **版本锁**：`revision()` 变化代表语义状态变了。外部工具带 `if_rev` 调用时会比对它，
 不一致返回 409。文本类组件应在内容/光标变化时 bump。
 
+**动作白名单**：外部工具先用 `UiTree::node_semantics(id)` 读取真实节点（也覆盖浮层）
+声明的 `actions`，再决定是否派发；不要把任意动作名直接投给控件。Web 调试面的
+`y901_tree_action_for` 就是按这条规则实现：未声明动作在进入控件前即被拒绝。
+
+**声明必须可执行，且与处理器的参数契约一致**：动作声明不是给外部工具看的装饰。
+如果处理器读取 `args.index`，就声明 `action_spec_named("select", InputKind::Number,
+"index")`，不要声明无参 `select`；如果动作只有配置了回调 / 命令才有意义，就只在
+回调存在时把它放进 `Semantics::actions`。网关在派发前调用
+`ActionSpec::validate_args(&args)`：无参动作不限制参数以保持兼容；带参动作要求
+`args` 是对象、包含 `arg_name()` 键，且值的 JSON 类型匹配 `InputKind`，缺参或错类型
+直接拒绝，不产生命令。
+
 ### 6.1 顶层语义字段 vs `state` 字段
 
 边界只有一条：**外部工具需要独立判断的东西放顶层，组件自有的结构化数据放 `state`**。
@@ -484,6 +496,12 @@ pub enum FocusError { NotFound, NotFocusable, Vetoed }
 每次 `MouseMove` 遍历全树。10k 节点树约 1ms/次，高频移动可能有感知延迟。
 （旧实现也是 O(n)，本轮修复未变差。）
 
+Web 后端已在 DOM 队列边界合并队尾连续的高频 `pointermove`（只保留最新坐标，
+按钮 / 键盘事件顺序不变），但每一条实际派发的 `MouseMove` 仍走这里的 O(n)
+命中；合并不是跨帧采样，也不改变 `cursor_at` 的复杂度。
+同帧内同坐标、同修饰键的连续 `wheel` 也已在该队列累加 delta；这减少了重复滚动
+布局，但不改变命中测试的 O(n) 语义。
+
 优化方向：复用 `hit_index` 的命中路径——先取命中节点，再只沿它的祖先链问 cursor
 （`hit_index` 是 O(命中数)）。注意祖先链上的 cursor 继承语义要一并保留。
 
@@ -502,7 +520,10 @@ Semantics::default()
 - 网关按 `ActionSpec::arg_name()` 从 `args` 取键（自定义名优先，否则回退默认名）；
 - `to_json` 只在**自定义**参数名时额外输出 `"arg"` 字段，
   默认名的动作 JSON 形状不变（既有外部解析不受影响）；
-- 参数类型校验（`accepts`）不变，仍然按 `InputKind`。
+- 参数类型校验（`accepts`）不变，仍然按 `InputKind`；
+- 外部网关应在派发前调用 `spec.validate_args(&args)`。它对 `InputKind::None`
+  保持宽松（不限制 `args`），对带参动作要求对象里存在 `arg_name()` 键且类型正确；
+  额外键允许存在，供需要多个可选参数的复合动作使用。
 
 **不要**为了换个参数名而改 `InputKind`——那会同时改变类型校验。
 ## §27 真机验证清单（需要 GPU）

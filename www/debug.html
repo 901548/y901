@@ -1,0 +1,1595 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 Developer Debug</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a0f14;
+      --stage: #0d131a;
+      --panel: #111922;
+      --card: #162230;
+      --line: #25384a;
+      --text: #dce7f3;
+      --muted: #8fa2b6;
+      --ok: #5fd39b;
+      --warn: #f0bc63;
+      --bad: #ff7b72;
+      --accent: #63b3ff;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei", monospace;
+    }
+
+    body {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(390px, 470px);
+    }
+
+    .stage {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--stage);
+      border-right: 1px solid var(--line);
+    }
+
+    .stage-head, .panel-head {
+      min-height: 54px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    h1, h2 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+    }
+
+    .sub {
+      margin-top: 2px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .canvas-wrap {
+      flex: 1;
+      min-height: 0;
+      padding: 10px;
+    }
+
+    #dev-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      min-height: 240px;
+      outline: none;
+      background: #111;
+      border: 1px solid #1d2b38;
+      border-radius: 6px;
+      touch-action: none;
+    }
+
+    .stage-foot {
+      padding: 8px 14px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .panel {
+      min-width: 0;
+      overflow: auto;
+      background: var(--panel);
+      padding-bottom: 24px;
+    }
+
+    .panel-head {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: color-mix(in srgb, var(--panel) 94%, transparent);
+      backdrop-filter: blur(8px);
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--line);
+      border-radius: 5px;
+      background: #1a2938;
+      color: var(--text);
+      padding: 5px 9px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    button:hover { border-color: var(--accent); }
+    button:active { transform: translateY(1px); }
+    button.primary { border-color: #386c9a; background: #183752; }
+    button.danger { border-color: #703b3b; color: #ffb4ae; }
+
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+      user-select: none;
+    }
+
+    .status {
+      margin: 10px 14px 0;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: #0d151e;
+      min-height: 34px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .pill.ok { color: var(--ok); border-color: #2c6d50; }
+    .pill.warn { color: var(--warn); border-color: #735a28; }
+    .pill.bad { color: var(--bad); border-color: #743c3c; }
+
+    .cards {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 10px 14px 0;
+    }
+
+    .card {
+      margin: 8px 14px 0;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--card);
+      min-width: 0;
+    }
+
+    .cards .card { margin: 0; }
+
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 7px;
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+
+    .kv {
+      display: grid;
+      grid-template-columns: minmax(84px, auto) minmax(0, 1fr);
+      gap: 3px 8px;
+      font-size: 12px;
+    }
+
+    .kv .k { color: var(--muted); }
+    .kv .v { overflow-wrap: anywhere; }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      display: inline-block;
+      margin-right: 5px;
+      background: var(--muted);
+    }
+
+    .dot.ok { background: var(--ok); }
+    .dot.bad { background: var(--bad); }
+
+    .stage-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .stage-row {
+      display: grid;
+      grid-template-columns: 118px minmax(0, 1fr) 72px;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+    }
+
+    .stage-row .name {
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bar {
+      height: 6px;
+      overflow: hidden;
+      border-radius: 999px;
+      background: #0b1219;
+      border: 1px solid #1b2a37;
+    }
+
+    .bar > span {
+      display: block;
+      height: 100%;
+      width: 0;
+      background: linear-gradient(90deg, #3f8fd2, #75d4ff);
+    }
+
+    .stage-row .value {
+      color: var(--text);
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .stage-row.muted .value, .stage-row.muted .name { color: #64778b; }
+    .stage-row.muted .bar { opacity: 0.35; }
+
+    .empty {
+      padding: 6px 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .tree-tools {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .tree-tools input {
+      flex: 1;
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-radius: 5px;
+      background: #0a1118;
+      color: var(--text);
+      padding: 5px 8px;
+      font: inherit;
+      font-size: 11px;
+    }
+
+    .node-list {
+      max-height: 460px;
+      overflow: auto;
+      border: 1px solid #203040;
+      border-radius: 5px;
+      background: #0a1118;
+    }
+
+    .node-row {
+      display: grid;
+      grid-template-columns: minmax(150px, 1.1fr) 76px 118px minmax(120px, 1.4fr);
+      gap: 6px;
+      padding: 4px 7px;
+      border-bottom: 1px solid #172432;
+      font-size: 11px;
+      align-items: baseline;
+      cursor: pointer;
+    }
+
+    .node-row:last-child { border-bottom: 0; }
+    .node-row:hover { background: #101c27; }
+    .node-row.selected {
+      background: #13283a;
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+
+    .node-id {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--accent);
+    }
+
+    .node-role { color: var(--warn); }
+    .node-rect { color: var(--muted); white-space: nowrap; }
+    .node-detail {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text);
+    }
+
+    .node-tags {
+      display: inline-flex;
+      gap: 4px;
+      margin-left: 6px;
+      vertical-align: baseline;
+    }
+
+    .node-tag {
+      border: 1px solid #28465e;
+      border-radius: 999px;
+      background: #0e1a26;
+      color: #8fb6cf;
+      padding: 0 5px;
+      font: inherit;
+      font-size: 10px;
+      line-height: 16px;
+      cursor: pointer;
+    }
+
+    .node-tag:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .node-selection {
+      margin-bottom: 8px;
+      padding: 8px;
+      border: 1px solid #203040;
+      border-radius: 5px;
+      background: #0d1721;
+    }
+
+    .selection-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+
+    .selection-title {
+      color: var(--accent);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .selection-role { color: var(--warn); font-size: 10px; }
+    .selection-meta {
+      margin-bottom: 7px;
+      color: var(--muted);
+      font-size: 11px;
+      overflow-wrap: anywhere;
+    }
+
+    .tree-action-args {
+      width: 100%;
+      min-height: 44px;
+      resize: vertical;
+      border: 1px solid var(--line);
+      border-radius: 5px;
+      background: #0a1118;
+      color: var(--text);
+      padding: 5px 7px;
+      font: inherit;
+      font-size: 10px;
+      line-height: 1.4;
+    }
+
+    .selection-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+
+    .node-action {
+      border-color: #386c9a;
+      background: #132c40;
+      color: #bfe0ff;
+      font-size: 10px;
+      padding: 3px 7px;
+    }
+
+    .node-action.requires-args {
+      border-color: #735a28;
+      background: #2b2517;
+      color: var(--warn);
+    }
+
+    .action-result {
+      margin-top: 7px;
+      padding-top: 6px;
+      border-top: 1px solid #1b2a37;
+      color: var(--muted);
+      font-size: 10px;
+      overflow-wrap: anywhere;
+    }
+
+    .action-result.ok { color: var(--ok); }
+    .action-result.bad { color: var(--bad); }
+
+    .node-raw { margin: 8px 0 0; }
+    .node-raw pre { max-height: 220px; }
+
+    pre {
+      margin: 0;
+      padding: 8px;
+      max-height: 360px;
+      overflow: auto;
+      border: 1px solid #203040;
+      border-radius: 5px;
+      background: #0a1118;
+      color: #b9cbe0;
+      font: 11px/1.5 "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    details {
+      margin: 8px 14px 0;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--card);
+      padding: 8px 10px;
+    }
+
+    summary {
+      cursor: pointer;
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+
+    details[open] summary { margin-bottom: 8px; }
+
+    @media (max-width: 860px) {
+      body {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(260px, 48%) minmax(0, 52%);
+        overflow: auto;
+      }
+
+      .stage { border-right: 0; border-bottom: 1px solid var(--line); }
+      .panel { overflow: visible; }
+      .panel-head { position: static; }
+      .cards { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="stage">
+    <header class="stage-head">
+      <div>
+        <h1>Y901 Developer Debug</h1>
+        <div class="sub">真实 canvas + 框架内部诊断快照；不是业务 API</div>
+      </div>
+      <span id="mount-state" class="pill">booting</span>
+    </header>
+    <div class="canvas-wrap">
+      <canvas id="dev-canvas" width="900" height="700"></canvas>
+    </div>
+    <footer class="stage-foot">
+      runtime <code>dev</code> · canvas <code>dev-canvas</code> ·
+      Console: <code>y901Dev.queryTree('action:click')</code> /
+      <code>y901Dev.dispatchTree('save', 'click')</code>
+    </footer>
+  </main>
+
+  <aside class="panel">
+    <header class="panel-head">
+      <div>
+        <h2>Diagnostics</h2>
+        <div class="sub">每帧只保留最近一帧；阶段采样按需开启</div>
+      </div>
+      <span id="live-state" class="pill">live</span>
+    </header>
+
+    <div class="toolbar">
+      <button id="btn-refresh" class="primary" type="button">刷新快照</button>
+      <button id="btn-stats" type="button">关闭帧统计</button>
+      <button id="btn-copy" type="button">复制 JSON</button>
+      <button id="btn-download" type="button">下载 JSON</button>
+      <button id="btn-tree" type="button">节点树</button>
+      <button id="btn-remount" type="button">销毁并重挂载</button>
+      <label class="toggle" for="chk-live">
+        <input id="chk-live" type="checkbox" checked>
+        自动刷新
+      </label>
+    </div>
+
+    <div id="status" class="status">正在初始化 wasm 与演示界面…</div>
+
+    <div class="cards">
+      <article class="card">
+        <div class="card-title"><span>Instance</span><span id="instance-pill" class="pill">—</span></div>
+        <div class="kv">
+          <span class="k">runtime</span><span id="v-runtime" class="v">—</span>
+          <span class="k">canvas</span><span id="v-canvas" class="v">—</span>
+          <span class="k">IME</span><span id="v-ime" class="v">—</span>
+          <span class="k">ARIA</span><span id="v-aria" class="v">—</span>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-title"><span>Frame</span><span id="frame-pill" class="pill">—</span></div>
+        <div class="kv">
+          <span class="k">sequence</span><span id="v-frame-seq" class="v">—</span>
+          <span class="k">dt</span><span id="v-frame-dt" class="v">—</span>
+          <span class="k">work</span><span id="v-frame-work" class="v">—</span>
+          <span class="k">presented</span><span id="v-frame-presented" class="v">—</span>
+          <span class="k">error</span><span id="v-frame-error" class="v">—</span>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-title"><span>Renderer</span><span id="renderer-pill" class="pill">—</span></div>
+        <div class="kv">
+          <span class="k">backend</span><span id="v-renderer" class="v">—</span>
+          <span class="k">last plan</span><span id="v-plan" class="v">—</span>
+          <span class="k">last upload</span><span id="v-upload" class="v">—</span>
+          <span class="k">uploads</span><span id="v-uploads" class="v">—</span>
+          <span class="k">canvas</span><span id="v-canvas-size" class="v">—</span>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-title"><span>Tree / Fullscreen</span><span id="tree-pill" class="pill">—</span></div>
+        <div class="kv">
+          <span class="k">nodes</span><span id="v-nodes" class="v">—</span>
+          <span class="k">focus</span><span id="v-focus" class="v">—</span>
+          <span class="k">tab order</span><span id="v-tab-order" class="v">—</span>
+          <span class="k">viewport</span><span id="v-viewport" class="v">—</span>
+          <span class="k">fullscreen</span><span id="v-fullscreen" class="v">—</span>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-title"><span>Raw input</span><span id="input-pill" class="pill">—</span></div>
+        <div class="kv">
+          <span class="k">total</span><span id="v-input-total" class="v">—</span>
+          <span class="k">last kind</span><span id="v-input-last" class="v">—</span>
+          <span class="k">keys</span><span id="v-input-keys" class="v">—</span>
+          <span class="k">pointer</span><span id="v-input-pointer" class="v">—</span>
+          <span class="k">wheel / IME</span><span id="v-input-more" class="v">—</span>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-title"><span>Host events</span><span id="host-pill" class="pill">—</span></div>
+        <div class="kv">
+          <span class="k">commands</span><span id="v-host-commands" class="v">—</span>
+          <span class="k">last</span><span id="v-host-last" class="v">—</span>
+          <span class="k">key / pointer</span><span id="v-host-input" class="v">—</span>
+          <span class="k">drops</span><span id="v-host-drops" class="v">—</span>
+        </div>
+      </article>
+    </div>
+
+    <article class="card">
+      <div class="card-title">
+        <span>Stage times · µs</span>
+        <span id="stats-pill" class="pill">off</span>
+      </div>
+      <div id="stages" class="stage-list">
+        <div class="empty">开启“帧统计”后显示最近一帧的分阶段耗时。</div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-title"><span>Render counters</span><span id="counter-pill" class="pill">—</span></div>
+      <div class="kv">
+        <span class="k">dirty rects</span><span id="v-dirty" class="v">—</span>
+        <span class="k">damaged px</span><span id="v-damaged" class="v">—</span>
+        <span class="k">instances</span><span id="v-instances" class="v">—</span>
+        <span class="k">batches</span><span id="v-batches" class="v">—</span>
+        <span class="k">skipped</span><span id="v-skipped" class="v">—</span>
+      </div>
+    </article>
+
+    <details id="tree-details">
+      <summary>
+        <span>语义树节点</span>
+        <span id="tree-count" class="pill">lazy</span>
+      </summary>
+      <div class="tree-tools">
+        <button id="btn-tree-refresh" type="button">刷新节点树</button>
+        <input id="tree-filter" type="search"
+          placeholder="文本 / role:button / state:checked / @focused"
+          title="空格分隔多个标签且全部匹配；支持 #id、@focused、@disabled、role:、action:、state:、prop:、tag:，带空格的值可用引号包裹">
+        <span id="tree-state" class="pill">idle</span>
+      </div>
+      <div id="tree-selection" class="node-selection">
+        <div class="empty">点击节点行查看并执行其 action。</div>
+      </div>
+      <div id="tree-nodes" class="node-list">
+        <div class="empty">展开后加载语义树。</div>
+      </div>
+      <details class="node-raw">
+        <summary>原始树 JSON</summary>
+        <pre id="tree-raw">尚未加载</pre>
+      </details>
+    </details>
+
+    <details>
+      <summary>完整 JSON 快照</summary>
+      <pre id="raw">尚未采样</pre>
+    </details>
+  </aside>
+
+  <script type="module">
+    import init, {
+      y901_debug_runtimes,
+      y901_debug_set_enabled_for,
+      y901_debug_snapshot_for,
+      y901_dispose_instance,
+      y901_font_loaded_for,
+      y901_start_on,
+      y901_tree_action_for,
+      y901_tree_probe_for,
+    } from './pkg/y901_shell.js?v=0.8.0-rc1';
+
+    const RUNTIME_ID = 'dev';
+    const CANVAS_ID = 'dev-canvas';
+    const WASM_URL = './pkg/y901_shell_bg.wasm?v=0.8.0-rc1';
+    const FONT_URL = './fonts/default.ttf?v=0.8.0-rc1';
+
+    const $ = (id) => document.getElementById(id);
+    let lastSnapshot = null;
+    let liveTimer = null;
+    let lastTree = null;
+    let treeFlat = [];
+    let selectedTreeNodeId = '';
+    let treeActionArgsText = 'null';
+    let lastActionReport = null;
+
+    const stageOrder = [
+      'event_dispatch',
+      'layout',
+      'after_frame',
+      'render_prepare',
+      'command_gen',
+      'cpu_raster',
+      'upload',
+      'backend_submit',
+      'pixel_convert',
+      'image_alloc',
+      'pixel_copy',
+      'canvas_blit',
+      'present_blocking',
+      'after_present',
+      'gpu_execute',
+      'compositor',
+      'total_frame',
+    ];
+    const stageLabels = {
+      event_dispatch: '事件 / 命令',
+      layout: '布局',
+      after_frame: '帧后钩子',
+      render_prepare: '渲染准备',
+      command_gen: '命令生成',
+      cpu_raster: 'CPU 光栅化',
+      upload: '上传',
+      backend_submit: '后端提交',
+      pixel_convert: 'BGRA→RGBA',
+      image_alloc: 'ImageData 分配',
+      pixel_copy: '像素拷贝',
+      canvas_blit: 'Canvas 绘制',
+      present_blocking: '阻塞上屏',
+      after_present: '上屏后钩子',
+      gpu_execute: 'GPU 执行',
+      compositor: '浏览器合成',
+      total_frame: '整帧',
+    };
+
+    function text(id, value) {
+      $(id).textContent = value === undefined || value === null ? '—' : String(value);
+    }
+
+    function pill(id, label, tone = '') {
+      const el = $(id);
+      el.textContent = label;
+      el.className = `pill${tone ? ` ${tone}` : ''}`;
+    }
+
+    function number(value, digits = 0) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+      return digits > 0 ? value.toFixed(digits) : String(Math.round(value));
+    }
+
+    function bool(value) {
+      return value === true ? 'yes' : value === false ? 'no' : '—';
+    }
+
+    function setStatus(message, tone = '') {
+      const el = $('status');
+      el.textContent = message;
+      el.style.color = tone === 'bad'
+        ? 'var(--bad)'
+        : tone === 'warn'
+          ? 'var(--warn)'
+          : 'var(--muted)';
+    }
+
+    function renderStages(snapshot) {
+      const list = $('stages');
+      list.replaceChildren();
+      const stats = snapshot.debug?.renderStats;
+      if (!stats || !stats.stages) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '开启“帧统计”后显示最近一帧的分阶段耗时。';
+        list.append(empty);
+        return;
+      }
+      const stages = stats.stages;
+      const total = Number(stages.total_frame);
+      const scale = total > 0 ? total : 16000;
+      let measured = 0;
+      for (const key of stageOrder) {
+        const raw = stages[key];
+        const row = document.createElement('div');
+        row.className = 'stage-row';
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = stageLabels[key] || key;
+        name.title = key;
+        const track = document.createElement('span');
+        track.className = 'bar';
+        const bar = document.createElement('span');
+        const value = document.createElement('span');
+        value.className = 'value';
+        if (typeof raw === 'number' && Number.isFinite(raw)) {
+          measured += 1;
+          bar.style.width = `${Math.min(100, Math.max(0, raw / scale * 100))}%`;
+          value.textContent = `${(raw / 1000).toFixed(3)} ms`;
+        } else {
+          row.classList.add('muted');
+          value.textContent = stages[`${key}.not_applicable`] ? 'N/A' : '未测';
+        }
+        track.append(bar);
+        row.append(name, track, value);
+        list.append(row);
+      }
+      pill('stats-pill', `${measured} measured`, measured > 0 ? 'ok' : 'warn');
+    }
+
+    function flattenTree(root) {
+      const out = [];
+      const walk = (node, depth) => {
+        if (!node || typeof node !== 'object') return;
+        out.push({ node, depth });
+        const children = Array.isArray(node.children) ? node.children : [];
+        for (const child of children) walk(child, depth + 1);
+      };
+      walk(root, 0);
+      const popups = Array.isArray(root?.popups) ? root.popups : [];
+      for (const popup of popups) walk(popup, 1);
+      return out;
+    }
+
+    function treeSearchText(node) {
+      const parts = [node.id, node.role, node.label, node.value];
+      if (node.state && typeof node.state === 'object') {
+        for (const [key, value] of Object.entries(node.state)) parts.push(key, value);
+      }
+      if (node.props && typeof node.props === 'object') {
+        for (const [key, value] of Object.entries(node.props)) parts.push(key, value);
+      }
+      if (node.focused) parts.push('focused');
+      if (node.disabled) parts.push('disabled');
+      return parts
+        .map((part) => (part === undefined || part === null ? '' : String(part)))
+        .join(' ')
+        .toLowerCase();
+    }
+
+    function scalarTag(value) {
+      if (value === null || value === undefined) return 'null';
+      if (typeof value === 'string') return value;
+      return JSON.stringify(value);
+    }
+
+    function addObjectTags(out, prefix, object) {
+      if (!object || typeof object !== 'object' || Array.isArray(object)) return;
+      for (const [key, value] of Object.entries(object)) {
+        out.push(`${prefix}:${key}`);
+        if (value !== null && value !== undefined) {
+          out.push(`${prefix}:${key}=${scalarTag(value)}`);
+        }
+      }
+    }
+
+    function treeTagsFor(node) {
+      const tags = [];
+      if (node.id) tags.push(`id:${node.id}`);
+      if (node.role) tags.push(`role:${node.role}`);
+      for (const action of Array.isArray(node.actions) ? node.actions : []) {
+        if (action?.name) tags.push(`action:${action.name}`);
+      }
+      addObjectTags(tags, 'state', node.state);
+      addObjectTags(tags, 'prop', node.props);
+      if (node.focused) tags.push('flag:focused', '@focused');
+      if (node.disabled) tags.push('flag:disabled', '@disabled');
+      return [...new Set(tags)];
+    }
+
+    function treeEntry(node, depth) {
+      const tags = treeTagsFor(node);
+      return {
+        node,
+        depth,
+        tags,
+        tagSet: new Set(tags.map((tag) => tag.toLowerCase())),
+        search: treeSearchText(node),
+      };
+    }
+
+    function tokenizeTreeQuery(query) {
+      const tokens = [];
+      let current = '';
+      let quote = '';
+      let escaped = false;
+      for (const ch of String(query ?? '')) {
+        if (escaped) {
+          current += ch;
+          escaped = false;
+          continue;
+        }
+        if (quote && ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (quote) {
+          if (ch === quote) quote = '';
+          else current += ch;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          if (current) {
+            tokens.push(current);
+            current = '';
+          }
+          continue;
+        }
+        current += ch;
+      }
+      if (current) tokens.push(current);
+      return tokens;
+    }
+
+    function quoteTreeToken(token) {
+      if (!/[\s"'\\]/.test(token)) return token;
+      return `"${token.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    }
+
+    function treeTagMatches(entry, token) {
+      const needle = String(token ?? '').toLowerCase();
+      if (!needle) return true;
+      if (needle.startsWith('@')) return entry.tagSet.has(needle);
+      if (needle.startsWith('#')) return entry.tagSet.has(`id:${needle.slice(1)}`);
+      if (needle.startsWith('tag:')) return entry.tagSet.has(needle.slice(4));
+      const colon = needle.indexOf(':');
+      if (colon > 0) {
+        const prefix = needle.slice(0, colon);
+        if (['id', 'role', 'action', 'state', 'prop', 'flag'].includes(prefix)) {
+          if (needle.includes('=')) return entry.tagSet.has(needle);
+          return entry.tags.some((tag) => {
+            const lower = tag.toLowerCase();
+            return lower === needle || lower.startsWith(`${needle}=`);
+          });
+        }
+      }
+      return entry.search.includes(needle);
+    }
+
+    function treeValueEquals(actual, expected) {
+      if (expected === null || expected === undefined) return actual === expected;
+      if (typeof expected === 'object') return JSON.stringify(actual) === JSON.stringify(expected);
+      return String(actual ?? '').toLowerCase() === String(expected).toLowerCase();
+    }
+
+    function treeFieldMatches(entry, field, value) {
+      const node = entry.node;
+      if (field === 'id' || field === 'role') return treeValueEquals(node[field], value);
+      if (field === 'label' || field === 'value') {
+        return String(node[field] ?? '').toLowerCase().includes(String(value ?? '').toLowerCase());
+      }
+      if (field === 'focused' || field === 'disabled') {
+        return Boolean(node[field]) === Boolean(value);
+      }
+      if (field === 'action' || field === 'tag' || field === 'tags') {
+        const values = Array.isArray(value) ? value : [value];
+        return values.every((item) => {
+          let needle = String(item ?? '');
+          if (field === 'action' && !needle.startsWith('action:')) needle = `action:${needle}`;
+          return entry.tagSet.has(needle.toLowerCase());
+        });
+      }
+      if (field === 'state' || field === 'prop') {
+        if (typeof value === 'string') return treeTagMatches(entry, `${field}:${value}`);
+        if (value && typeof value === 'object') {
+          return Object.entries(value).every(([key, expected]) => (
+            treeValueEquals(node[field]?.[key], expected)
+          ));
+        }
+        return false;
+      }
+      return false;
+    }
+
+    function treeMatchesCriteria(entry, criteria) {
+      if (!criteria || typeof criteria !== 'object') return true;
+      return Object.entries(criteria).every(([field, value]) => treeFieldMatches(entry, field, value));
+    }
+
+    function treeEntryView(entry) {
+      const node = entry.node;
+      return {
+        id: node.id || '',
+        role: node.role || '',
+        depth: entry.depth,
+        rect: node.rect || null,
+        label: node.label || '',
+        value: node.value || '',
+        focused: Boolean(node.focused),
+        disabled: Boolean(node.disabled),
+        actions: Array.isArray(node.actions) ? node.actions : [],
+        tags: [...entry.tags],
+      };
+    }
+
+    function treeActionName(action) {
+      if (typeof action === 'string') return action;
+      return String(action?.name || '');
+    }
+
+    function treeActionNeedsArgs(action) {
+      return Boolean(action && typeof action === 'object' &&
+        action.input && action.input !== 'none');
+    }
+
+    function treeActionArgsTemplate(action) {
+      const input = String(action?.input || 'text');
+      const fallback = input === 'number' ? 'value' : input === 'bool' ? 'flag' : 'text';
+      const arg = String(action?.arg || fallback);
+      const value = input === 'number' ? 0 : input === 'bool' ? false : '';
+      return JSON.stringify({ [arg]: value }, null, 2);
+    }
+
+    function actionReportText(report) {
+      if (!report) return '';
+      const commands = Array.isArray(report.commands) ? report.commands : [];
+      const suffix = commands.length ? `commands=${commands.join(',')}` : 'commands=none';
+      const error = report.error ? ` error=${report.error}` : '';
+      return `${report.nodeId}.${report.action} → ${report.result} · ${suffix}${error}`;
+    }
+
+    function renderTreeSelection() {
+      const box = $('tree-selection');
+      box.replaceChildren();
+      const entry = selectedTreeNodeId
+        ? treeFlat.find((item) => (item.node.id || '') === selectedTreeNodeId)
+        : null;
+      if (!entry) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = selectedTreeNodeId
+          ? `节点 ${selectedTreeNodeId} 已不在当前树中。`
+          : '点击节点行查看并执行其 action。';
+        box.append(empty);
+        return;
+      }
+
+      const node = entry.node;
+      const head = document.createElement('div');
+      head.className = 'selection-head';
+      const title = document.createElement('span');
+      title.className = 'selection-title';
+      title.textContent = node.id || '(no id)';
+      title.title = node.id || '';
+      const role = document.createElement('span');
+      role.className = 'selection-role';
+      role.textContent = node.role || '—';
+      head.append(title, role);
+
+      const meta = document.createElement('div');
+      meta.className = 'selection-meta';
+      const extras = [];
+      if (node.label) extras.push(`label=${node.label}`);
+      if (node.value) extras.push(`value=${node.value}`);
+      if (node.focused) extras.push('focused');
+      if (node.disabled) extras.push('disabled');
+      meta.textContent = extras.join(' · ') || '没有附加语义';
+
+      const args = document.createElement('textarea');
+      args.id = 'tree-action-args';
+      args.className = 'tree-action-args';
+      args.rows = 3;
+      args.spellcheck = false;
+      args.value = treeActionArgsText;
+      args.placeholder = 'action 参数 JSON；无参数动作使用 null';
+      args.title = '带参数动作会把这段 JSON 原样交给诊断派发入口';
+      args.addEventListener('input', () => {
+        treeActionArgsText = args.value;
+      });
+
+      const actions = Array.isArray(node.actions) ? node.actions : [];
+      const actionRow = document.createElement('div');
+      actionRow.className = 'selection-actions';
+      if (!actions.length) {
+        const empty = document.createElement('span');
+        empty.className = 'empty';
+        empty.textContent = '该节点没有声明 action。';
+        actionRow.append(empty);
+      }
+      for (const action of actions) {
+        const name = treeActionName(action);
+        if (!name) continue;
+        const needsArgs = treeActionNeedsArgs(action);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `node-action${needsArgs ? ' requires-args' : ''}`;
+        button.dataset.action = name;
+        button.textContent = needsArgs ? `${name} · ${action.input}` : name;
+        button.title = needsArgs
+          ? `${name} 需要参数；先编辑上方 JSON，再点击派发`
+          : `派发 ${name}（无参数）`;
+        button.addEventListener('click', () => {
+          void dispatchTreeAction(node.id, action);
+        });
+        actionRow.append(button);
+      }
+
+      box.append(head, meta, args, actionRow);
+      if (lastActionReport) {
+        const result = document.createElement('div');
+        result.className = `action-result ${lastActionReport.ok ? 'ok' : 'bad'}`;
+        result.textContent = actionReportText(lastActionReport);
+        box.append(result);
+      }
+    }
+
+    function selectTreeNode(id) {
+      selectedTreeNodeId = String(id || '');
+      renderTreeRows();
+    }
+
+    function dispatchTreeRaw(nodeId, actionName, args = null) {
+      const payload = typeof args === 'string' ? args : JSON.stringify(args ?? null);
+      const report = JSON.parse(
+        y901_tree_action_for(RUNTIME_ID, nodeId, actionName, payload),
+      );
+      selectedTreeNodeId = String(nodeId || '');
+      lastActionReport = report;
+      return report;
+    }
+
+    async function dispatchTreeAction(nodeId, action) {
+      const name = treeActionName(action);
+      const needsArgs = treeActionNeedsArgs(action);
+      if (needsArgs && ['', 'null', '{}'].includes(treeActionArgsText.trim())) {
+        treeActionArgsText = treeActionArgsTemplate(action);
+        renderTreeSelection();
+        const field = $('tree-action-args');
+        if (field) field.focus();
+        setStatus(`action ${name} 需要参数；已填入模板，请修改后再次点击。`, 'warn');
+        return null;
+      }
+      try {
+        const report = dispatchTreeRaw(nodeId, name, needsArgs ? treeActionArgsText : null);
+        if (report.ok) {
+          const commands = Array.isArray(report.commands) ? report.commands : [];
+          const suffix = commands.length
+            ? ` · Host 命令 ${commands.join(', ')}`
+            : ' · 未产生 Host 命令';
+          if (report.handled) {
+            setStatus(`action ${name} → ${report.result}${suffix}`);
+          } else {
+            setStatus(`action ${name} 已校验但控件未处理（${report.result}）${suffix}`, 'warn');
+          }
+        } else {
+          setStatus(`action ${name} 被拒绝：${report.error}`, 'bad');
+        }
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        if (lastTree) loadTree(true);
+        else renderTreeSelection();
+        return report;
+      } catch (error) {
+        setStatus(`action ${name} 失败：${String(error && (error.message || error))}`, 'bad');
+        return null;
+      }
+    }
+
+    function treeMatchesQuery(entry, query) {
+      if (query === undefined || query === null || query === '') return true;
+      if (typeof query === 'function') return Boolean(query(entry.node, treeEntryView(entry)));
+      if (typeof query === 'object') return treeMatchesCriteria(entry, query);
+      return tokenizeTreeQuery(query).every((token) => treeTagMatches(entry, token));
+    }
+
+    function renderTreeRows() {
+      const list = $('tree-nodes');
+      list.replaceChildren();
+      const filter = $('tree-filter').value.trim();
+      const rows = treeFlat.filter((entry) => treeMatchesQuery(entry, filter));
+      const maxRows = 400;
+      for (const { node, depth, tags } of rows.slice(0, maxRows)) {
+        const row = document.createElement('div');
+        row.className = 'node-row';
+        row.dataset.nodeId = node.id || '';
+        if ((node.id || '') === selectedTreeNodeId) row.classList.add('selected');
+        row.title = '点击选择该节点';
+        row.addEventListener('click', (event) => {
+          if (event.target.closest('button')) return;
+          if (node.id) selectTreeNode(node.id);
+        });
+
+        const id = document.createElement('span');
+        id.className = 'node-id';
+        id.style.paddingLeft = `${depth * 12}px`;
+        id.textContent = node.id || '(no id)';
+        id.title = node.id || '';
+
+        const role = document.createElement('span');
+        role.className = 'node-role';
+        role.textContent = node.role || '—';
+
+        const rect = document.createElement('span');
+        rect.className = 'node-rect';
+        const r = node.rect || {};
+        rect.textContent = `${number(r.x)},${number(r.y)} ${number(r.w)}×${number(r.h)}`;
+
+        const detail = document.createElement('span');
+        detail.className = 'node-detail';
+        const extras = [];
+        if (node.label) extras.push(node.label);
+        if (node.value) extras.push(`= ${node.value}`);
+        if (node.focused) extras.push('[focused]');
+        if (node.disabled) extras.push('[disabled]');
+        detail.textContent = extras.join(' ') || '—';
+        detail.title = tags.join(' ');
+        const tagValues = tags
+          .filter((tag) => !tag.startsWith('id:') && !tag.startsWith('role:') &&
+            !tag.startsWith('flag:') && !tag.startsWith('@'))
+          .slice(0, 4);
+        if (tagValues.length) {
+          const tagList = document.createElement('span');
+          tagList.className = 'node-tags';
+          for (const tag of tagValues) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'node-tag';
+            chip.textContent = tag;
+            chip.title = `只显示 ${tag}`;
+            chip.addEventListener('click', () => {
+              $('tree-filter').value = `tag:${quoteTreeToken(tag)}`;
+              renderTreeRows();
+            });
+            tagList.append(chip);
+          }
+          detail.append(tagList);
+        }
+
+        row.append(id, role, rect, detail);
+        list.append(row);
+      }
+
+      if (!rows.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = treeFlat.length ? '没有匹配的节点。' : '语义树为空。';
+        list.append(empty);
+      } else if (rows.length > maxRows) {
+        const more = document.createElement('div');
+        more.className = 'empty';
+        more.textContent = `仅显示前 ${maxRows} / ${rows.length} 个匹配节点。`;
+        list.append(more);
+      }
+
+      const label = filter ? `${rows.length}/${treeFlat.length}` : `${treeFlat.length} nodes`;
+      pill('tree-count', label, rows.length ? 'ok' : 'warn');
+      text('tree-state', filter ? 'filtered' : 'loaded');
+      renderTreeSelection();
+    }
+
+    function resetTreeView(message = '展开后加载语义树。') {
+      lastTree = null;
+      treeFlat = [];
+      selectedTreeNodeId = '';
+      treeActionArgsText = 'null';
+      lastActionReport = null;
+      $('tree-nodes').replaceChildren();
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = message;
+      $('tree-nodes').append(empty);
+      $('tree-selection').replaceChildren();
+      const selectionEmpty = document.createElement('div');
+      selectionEmpty.className = 'empty';
+      selectionEmpty.textContent = '点击节点行查看并执行其 action。';
+      $('tree-selection').append(selectionEmpty);
+      $('tree-filter').value = '';
+      $('tree-raw').textContent = '尚未加载';
+      pill('tree-count', 'lazy');
+      text('tree-state', 'idle');
+    }
+
+    function loadTree(force = false) {
+      if (!lastTree || force) {
+        const tree = JSON.parse(y901_tree_probe_for(RUNTIME_ID));
+        lastTree = tree;
+        treeFlat = flattenTree(tree).map(({ node, depth }) => treeEntry(node, depth));
+        $('tree-raw').textContent = JSON.stringify(tree, null, 2);
+        $('tree-details').open = true;
+      }
+      renderTreeRows();
+      setStatus(`节点树已加载 · ${treeFlat.length} 个节点 · root ${lastTree.role || '—'}`);
+      return lastTree;
+    }
+
+    function openTree() {
+      try {
+        loadTree();
+      } catch (error) {
+        showFailure(error);
+      }
+    }
+
+    function renderSnapshot(snapshot) {
+      lastSnapshot = snapshot;
+      const instance = snapshot.instance || {};
+      const frame = snapshot.debug?.lastFrame || {};
+      const debug = snapshot.debug || {};
+      const renderer = snapshot.renderer || {};
+      const tree = snapshot.tree || {};
+      const input = debug.input || {};
+      const host = snapshot.hostEvents || {};
+      const fullscreen = snapshot.fullscreen || {};
+      const stats = debug.renderStats || null;
+      const counters = stats?.counters || {};
+      const viewport = tree.viewport || {};
+
+      text('v-runtime', instance.runtimeId);
+      text('v-canvas', instance.canvasId);
+      text('v-ime', instance.imeId);
+      text('v-aria', bool(instance.ariaEnabled));
+      pill(
+        'instance-pill',
+        instance.treeInstalled ? 'mounted' : 'no tree',
+        instance.treeInstalled ? 'ok' : 'bad',
+      );
+
+      text('v-frame-seq', frame.sequence);
+      text('v-frame-dt', `${number(frame.dtMs, 2)} ms`);
+      text(
+        'v-frame-work',
+        `${bool(frame.hadWork)} work / ${bool(frame.needLayout)} layout`,
+      );
+      text('v-frame-presented', bool(frame.presented));
+      text('v-frame-error', frame.error || 'none');
+      if (frame.error) {
+        pill('frame-pill', 'ERROR', 'bad');
+        setStatus(`最近一帧失败：${frame.error}`, 'bad');
+      } else {
+        pill('frame-pill', debug.statsAvailable ? 'sampled' : 'flags only', debug.statsEnabled ? 'ok' : '');
+      }
+
+      text('v-renderer', renderer.renderer);
+      text('v-plan', renderer.lastPlan);
+      text('v-upload', renderer.lastUpload);
+      text('v-uploads', `${renderer.uploadedFrames ?? '—'} / ${renderer.presentCalls ?? '—'} calls`);
+      text(
+        'v-canvas-size',
+        `${number(renderer.canvasWidth)}×${number(renderer.canvasHeight)} @ ${number(renderer.dpr, 2)}x`,
+      );
+      pill(
+        'renderer-pill',
+        renderer.renderer || 'none',
+        renderer.renderer === 'none' ? 'bad' : 'ok',
+      );
+
+      text('v-nodes', tree.nodeCount);
+      text('v-focus', tree.focus || 'none');
+      text('v-tab-order', tree.focusOrderLen);
+      text(
+        'v-viewport',
+        `${number(viewport.width)}×${number(viewport.height)} dirty=${tree.dirtyRects ?? '—'}`,
+      );
+      text(
+        'v-fullscreen',
+        `${fullscreen.supported ? 'supported' : 'unsupported'} / ${fullscreen.active ? 'active' : 'inactive'}`,
+      );
+      pill('tree-pill', tree.dirtyFull ? 'full dirty' : 'tree ok', tree.dirtyFull ? 'warn' : 'ok');
+
+      text('v-input-total', input.total);
+      text('v-input-last', input.lastKind || 'none');
+      text(
+        'v-input-keys',
+        `down=${input.keyDown ?? 0} repeat=${input.keyRepeat ?? 0} up=${input.keyUp ?? 0}`,
+      );
+      text(
+        'v-input-pointer',
+        `move=${input.mouseMove ?? 0} down=${input.mouseDown ?? 0} up=${input.mouseUp ?? 0}`,
+      );
+      text(
+        'v-input-more',
+        `wheel=${input.wheel ?? 0} ime=${input.ime ?? 0} drop=${input.drop ?? 0}`,
+      );
+      pill('input-pill', input.total ? 'received' : 'idle', input.total ? 'ok' : '');
+
+      text('v-host-commands', host.commandCount);
+      text('v-host-last', host.lastCommand || 'none');
+      text(
+        'v-host-input',
+        `key=${host.keyDown ?? 0}/${host.keyRepeat ?? 0}/${host.keyUp ?? 0} ` +
+        `mouse=${host.mouseDown ?? 0}/${host.mouseMove ?? 0}/${host.mouseUp ?? 0}`,
+      );
+      text('v-host-drops', `${host.dropCount ?? 0} (${host.files?.length ?? 0} files)`);
+      pill('host-pill', host.commandCount ? 'host active' : 'host idle', '');
+
+      text('v-dirty', counters.dirty_rects);
+      text('v-damaged', counters.damaged_pixels);
+      text(
+        'v-instances',
+        `pushed=${counters.instance_pushed ?? '—'} drawn=${counters.instance_drawn ?? '—'}`,
+      );
+      text('v-batches', counters.batches);
+      text('v-skipped', bool(counters.skipped));
+      pill(
+        'counter-pill',
+        stats ? `${stats.frame} presented=${bool(stats.presented)}` : 'no sample',
+        stats ? 'ok' : '',
+      );
+
+      renderStages(snapshot);
+      const runtimeCount = Array.isArray(snapshot.runtimes) ? snapshot.runtimes.length : 0;
+      text('live-state', 'live');
+      $('raw').textContent = JSON.stringify(snapshot, null, 2);
+      setStatus(
+        `快照已更新 · schema ${snapshot.schemaVersion} · ${runtimeCount} runtime · ` +
+        `frame ${frame.sequence ?? '—'} · ${debug.statsAvailable ? '含阶段统计' : '仅帧观测'}`,
+      );
+    }
+
+    function showFailure(error) {
+      const message = String(error && (error.message || error));
+      pill('mount-state', 'ERROR', 'bad');
+      setStatus(message, 'bad');
+      $('raw').textContent = message;
+      document.title = `Y901 debug FAIL ${message}`;
+    }
+
+    async function refresh() {
+      try {
+        const snapshot = JSON.parse(y901_debug_snapshot_for(RUNTIME_ID));
+        renderSnapshot(snapshot);
+        pill('mount-state', 'mounted', 'ok');
+        return snapshot;
+      } catch (error) {
+        showFailure(error);
+        return null;
+      }
+    }
+
+    function stopLive() {
+      if (liveTimer !== null) {
+        clearInterval(liveTimer);
+        liveTimer = null;
+      }
+    }
+
+    function startLive() {
+      stopLive();
+      if (!$('chk-live').checked) {
+        text('live-state', 'paused');
+        return;
+      }
+      text('live-state', 'live');
+      liveTimer = setInterval(() => {
+        if (!document.hidden) refresh();
+      }, 500);
+    }
+
+    async function loadFont() {
+      try {
+        const response = await fetch(FONT_URL);
+        if (!response.ok) throw new Error(`字体 HTTP ${response.status}`);
+        y901_font_loaded_for(RUNTIME_ID, new Uint8Array(await response.arrayBuffer()));
+      } catch (error) {
+        console.warn('[y901] debug 页面字体加载失败：', error);
+      }
+    }
+
+    async function mount() {
+      y901_start_on(CANVAS_ID, RUNTIME_ID);
+      y901_debug_set_enabled_for(RUNTIME_ID, true);
+      await loadFont();
+      await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+      const snapshot = await refresh();
+      if (!snapshot) return false;
+      pill('mount-state', 'mounted', 'ok');
+      text('btn-stats', '关闭帧统计');
+      document.title = 'Y901 debug ready';
+      startLive();
+      return true;
+    }
+
+    async function remount() {
+      stopLive();
+      try {
+        y901_dispose_instance(RUNTIME_ID);
+        resetTreeView('实例已销毁，等待重新挂载。');
+        pill('mount-state', 'remounting', 'warn');
+        setStatus('已销毁旧实例，正在重新挂载…', 'warn');
+        await mount();
+      } catch (error) {
+        showFailure(error);
+      }
+    }
+
+    async function toggleStats() {
+      const enabled = lastSnapshot?.debug?.statsEnabled === true;
+      try {
+        y901_debug_set_enabled_for(RUNTIME_ID, !enabled);
+        text('btn-stats', enabled ? '开启帧统计' : '关闭帧统计');
+        await refresh();
+      } catch (error) {
+        showFailure(error);
+      }
+    }
+
+    async function copySnapshot() {
+      const textValue = JSON.stringify(lastSnapshot ?? {}, null, 2);
+      try {
+        await navigator.clipboard.writeText(textValue);
+        setStatus('完整 JSON 已复制到剪贴板。');
+      } catch {
+        const area = document.createElement('textarea');
+        area.value = textValue;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.append(area);
+        area.select();
+        document.execCommand('copy');
+        area.remove();
+        setStatus('完整 JSON 已通过 execCommand 复制。');
+      }
+    }
+
+    function downloadSnapshot() {
+      const blob = new Blob(
+        [JSON.stringify(lastSnapshot ?? {}, null, 2)],
+        { type: 'application/json' },
+      );
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `y901-debug-${lastSnapshot?.debug?.frames ?? 'snapshot'}.json`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setStatus('快照 JSON 已触发下载。');
+    }
+
+    window.y901Dev = {
+      ready: false,
+      snapshot: () => JSON.parse(y901_debug_snapshot_for(RUNTIME_ID)),
+      runtimes: () => JSON.parse(y901_debug_runtimes()),
+      tree: () => JSON.parse(y901_tree_probe_for(RUNTIME_ID)),
+      treeView: () => {
+        if (!lastTree) loadTree();
+        return treeFlat.map(treeEntryView);
+      },
+      selectedTree: () => {
+        if (!selectedTreeNodeId) return null;
+        if (!lastTree) loadTree();
+        const entry = treeFlat.find((item) => (item.node.id || '') === selectedTreeNodeId);
+        return entry ? treeEntryView(entry) : null;
+      },
+      selectTree: (id) => {
+        if (!lastTree) loadTree();
+        selectTreeNode(id);
+        return window.y901Dev.selectedTree();
+      },
+      dispatchTree: (nodeId, actionName, args = null) => {
+        const report = dispatchTreeRaw(nodeId, actionName, args);
+        if (lastTree) renderTreeRows();
+        else renderTreeSelection();
+        return report;
+      },
+      lastAction: () => lastActionReport,
+      treeTags: () => {
+        if (!lastTree) loadTree();
+        return [...new Set(treeFlat.flatMap((entry) => entry.tags))].sort();
+      },
+      queryTree: (query = '') => {
+        if (!lastTree) loadTree();
+        return treeFlat
+          .filter((entry) => treeMatchesQuery(entry, query))
+          .map(treeEntryView);
+      },
+      filterTree: (query = '') => {
+        if (!lastTree) loadTree();
+        if (typeof query !== 'string') {
+          throw new Error('filterTree 只接受字符串；对象或谓词请用 queryTree');
+        }
+        $('tree-filter').value = query;
+        renderTreeRows();
+        return treeFlat.filter((entry) => treeMatchesQuery(entry, query)).length;
+      },
+      treeHelp: () => '空格分隔为 AND；支持 #id、@focused、@disabled、role:button、action:click、state:checked[=true]、prop:key[=value]、tag:...；queryTree 还接受对象或谓词；dispatchTree 只派发节点显式声明的 action',
+      refreshTree: () => loadTree(true),
+      setStatsEnabled: (on) => {
+        y901_debug_set_enabled_for(RUNTIME_ID, Boolean(on));
+      },
+      refresh,
+      dispose: () => y901_dispose_instance(RUNTIME_ID),
+      remount,
+      last: () => lastSnapshot,
+    };
+
+    $('btn-refresh').addEventListener('click', refresh);
+    $('btn-stats').addEventListener('click', toggleStats);
+    $('btn-copy').addEventListener('click', copySnapshot);
+    $('btn-download').addEventListener('click', downloadSnapshot);
+    $('btn-tree').addEventListener('click', openTree);
+    $('btn-tree-refresh').addEventListener('click', () => {
+      try {
+        loadTree(true);
+      } catch (error) {
+        showFailure(error);
+      }
+    });
+    $('tree-filter').addEventListener('input', () => {
+      if (lastTree) renderTreeRows();
+    });
+    $('tree-details').addEventListener('toggle', () => {
+      if ($('tree-details').open && !lastTree) openTree();
+    });
+    $('btn-remount').addEventListener('click', remount);
+    $('chk-live').addEventListener('change', () => {
+      if ($('chk-live').checked) startLive();
+      else {
+        stopLive();
+        text('live-state', 'paused');
+      }
+    });
+
+    (async () => {
+      try {
+        await init({ module_or_path: WASM_URL });
+        const mounted = await mount();
+        window.y901Dev.ready = mounted;
+        if (!mounted) throw new Error('首次诊断快照失败');
+      } catch (error) {
+        window.y901Dev.ready = false;
+        showFailure(error);
+      }
+    })();
+  </script>
+</body>
+</html>

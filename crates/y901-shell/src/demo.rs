@@ -513,6 +513,95 @@ pub(crate) fn build_overlays_demo_page() -> UiTree {
     UiTree::new(Box::new(root))
 }
 
+/// **Web Tick 心跳验收页**：Spinner 与 Skeleton 都只靠 `UiEvent::Tick` 推进。
+///
+/// 桌面事件循环本来就会按节拍广播 Tick；Web 的 rAF 循环曾漏掉这一步，
+/// 表现是动画永远停在首帧。该页不参与已有页面的 Tab 顺序或像素基线，
+/// 供 `www/ticks.html` + CDP `tick` 模式验证心跳、脏区重绘与真实像素变化。
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn build_ticks_demo_page() -> UiTree {
+    use y901_widgets::{Skeleton, Spinner};
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let spinner = Spinner::new("tick-spinner").label("加载中").size(56.0);
+    let skeleton = Skeleton::new("tick-skeleton")
+        .circle(48.0)
+        .text(Dimension::Px(240.0), 14.0)
+        .text(Dimension::Px(180.0), 14.0)
+        .gap(10.0)
+        .flex_item(FlexItem::width(300.0));
+
+    let info = Flex::column("tick-info")
+        .gap(12.0)
+        .flex_item(FlexItem::fill())
+        .push(Box::new(
+            TextLabel::new("tick-title", "正在加载")
+                .size(18.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new(
+                "tick-hint",
+                "Spinner / Skeleton 每收到一次 UiEvent::Tick 才推进一步",
+            )
+            .size(13.0)
+            .color(muted),
+        ))
+        .push(Box::new(skeleton));
+
+    let card = Flex::row("tick-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(24.0))
+        .gap(24.0)
+        .align(Align::Center)
+        .push(Box::new(spinner))
+        .push(Box::new(info));
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("page-title", "Web Tick 心跳验收")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new(
+                "page-hint",
+                "rAF 按统一节拍广播 Tick，组件产生局部脏区并上屏",
+            )
+            .size(13.0)
+            .color(muted),
+        ))
+        .push(Box::new(
+            Flex::row("divider")
+                .background(theme.divider_color())
+                .flex_item(FlexItem::height(1.0)),
+        ))
+        .push(Box::new(card))
+        .push(Box::new(Flex::row("spacer").flex_item(FlexItem::fill())))
+        .push(Box::new(
+            TextLabel::new(
+                "tick-foot",
+                "调试快照：debug.ticks / tickPeriodMs / tree.tickSubscribers",
+            )
+            .size(12.0)
+            .color(muted),
+        ));
+
+    UiTree::new(Box::new(root))
+}
+
 /// 表单一行（标签 + 控件）。
 pub(crate) fn form_row(
     id: &'static str,

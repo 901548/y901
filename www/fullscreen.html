@@ -26,10 +26,10 @@
       y901_start,
       y901_set_fullscreen,
       y901_fullscreen_probe,
-    } from './pkg/y901_shell.js';
+    } from './pkg/y901_shell.js?v=0.8.0-rc1';
 
     try {
-      await init({ module_or_path: './pkg/y901_shell_bg.wasm' });
+      await init({ module_or_path: './pkg/y901_shell_bg.wasm?v=0.8.0-rc1' });
       y901_start();
       window.y901SetFullscreen = y901_set_fullscreen;
       window.y901FullscreenProbe = y901_fullscreen_probe;

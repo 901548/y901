@@ -109,7 +109,7 @@ fn second_wave_roles_and_visibility_are_semantic() {
     );
 
     // 右键菜单与菜单一致
-    let mut cm = ContextMenu::new("cm", vec!["复制".into()]);
+    let mut cm = ContextMenu::new("cm", vec!["复制".into()]).on_select(|_, _| {});
     arrange(&mut cm);
     assert!(
         cm.semantics().actions.iter().any(|a| a.name == "select"),

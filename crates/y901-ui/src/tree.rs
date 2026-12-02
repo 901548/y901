@@ -625,6 +625,14 @@ impl UiTree {
         self.hovered.as_deref()
     }
 
+    /// 当前索引里的节点数量。
+    ///
+    /// 只读、无副作用。给开发者调试面板 / 诊断工具做体量概览；语义树快照
+    /// 会遍历并序列化每个节点，不适合高频轮询，这个计数只读索引长度。
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// 当前帧的脏区快照。
     ///
     /// 只读；`DirtyRegion::is_full()` 为真表示整窗都需要重绘。
@@ -2639,6 +2647,23 @@ impl UiTree {
         find_in(self.root.as_ref(), id)
     }
 
+    /// 按 id 读取节点语义（只读）。
+    ///
+    /// 与 [`Self::find`] 不同，这里也会搜索浮层内的真实控件；无障碍合成节点
+    ///（表格虚拟行、列表虚拟项等）不是真实 widget，因此不在此列。
+    ///
+    /// 调试工具用它确认 action 是否由节点显式声明，避免把任意动作名直接投给控件。
+    pub fn node_semantics(&self, id: &str) -> Option<Semantics> {
+        self.find(id)
+            .or_else(|| {
+                self.popups
+                    .iter()
+                    .rev()
+                    .find_map(|popup| find_in(popup.widget.as_ref(), id))
+            })
+            .map(|node| node.semantics())
+    }
+
     /// 按 id 查节点（可变）。
     ///
     /// 复杂度与 `find` 相同（O(n)）。**绕过框架的字段修改不会触发重绘/重排**，
@@ -3512,7 +3537,7 @@ struct PaintEntry {
     ink: f32,
 }
 
-/// 沿路径递归派发：进入时 Capture、末端 Target、���回时 Bubble。
+/// 沿路径递归派发：进入时 Capture、末端 Target、返回时 Bubble。
 ///
 /// 访问的节点数恰好等于路径长度，与树的规模无关。
 fn dispatch_rec(

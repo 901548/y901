@@ -93,6 +93,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "clientX",
     "clientY",
     "clipboardData",
+    "closest",
     "console.log",
     "createElement",
     "createImageData",
@@ -132,6 +133,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "releasePointerCapture",
     "remove",
     "removeAttribute",
+    "removeEventListener",
     "repeat",
     "requestAnimationFrame",
     "requestFullscreen",
@@ -144,6 +146,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "size",
     "style",
     "tagName",
+    "target",
     "textContent",
     "type",
     "userActivation",
@@ -197,21 +200,34 @@ fn binding_attribute_counts_are_stable() {
             .filter(|l| l.contains(pat))
             .count()
     }
-    assert_eq!(count("method, getter"), 49, "getter 数量变了");
+    assert_eq!(count("method, getter"), 50, "getter 数量变了");
     assert_eq!(count("method, setter"), 5, "setter 数量变了");
     assert_eq!(count("constructor"), 3, "constructor 数量变了");
     // 注意：`JsObject::set_prop` 与 `Uint8ClampedArray::set_index` 已删除，
     // 所以 indexing_setter 现在为 0（若未来重新引入，这里会提醒你更新）。
     assert_eq!(count("indexing_setter"), 0, "indexing_setter 数量变了");
-    // 8 = appendChild / remove / textContent(setter) / isSameNode
+    // 9 = appendChild / remove / textContent(setter) / isSameNode
     //     + 2 个 window 级监听目标
-    //     + `navigator.clipboard` / `navigator.userActivation`（原型上的 getter）。
-    assert_eq!(count("structural"), 8, "structural 数量变了");
+    //     + `navigator.clipboard` / `navigator.userActivation`（原型上的 getter）
+    //     + `Event.target`（委托 click 先按 JsValue 取，再显式确认元素类型）。
+    assert_eq!(count("structural"), 9, "structural 数量变了");
     // setProperty 有两个重载（带 priority / 不带），都要保留。
     assert_eq!(
         count("js_name = \"setProperty\""),
         2,
         "setProperty 重载少了"
+    );
+    // `writeText` 必须声明为 Promise：只 catch 同步抛错会漏掉权限拒绝的异步
+    // reject，浏览器里表现为未处理 Promise。对应修复处还必须真的挂 `catch`。
+    assert!(
+        SRC.contains(
+            "pub fn write_text(this: &AsyncClipboard, text: &str) -> Result<Promise, JsValue>"
+        ),
+        "clipboard.writeText 的返回类型必须保持 Promise"
+    );
+    assert!(
+        include_str!("../src/web_clipboard.rs").contains("promise.catch(&on_rejected)"),
+        "web_clipboard 必须接住 writeText 的异步拒绝"
     );
 }
 

@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WASM multi-instance</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #111;
+      color: #d8dee9;
+      font: 13px/1.4 sans-serif;
+      overflow: hidden;
+    }
+    body {
+      display: flex;
+      gap: 8px;
+      padding: 8px;
+      box-sizing: border-box;
+    }
+    .stage {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .stage h2 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .stage canvas {
+      display: block;
+      width: 100%;
+      height: calc(100vh - 56px);
+      min-height: 240px;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <section class="stage">
+    <h2>left · canvas-left</h2>
+    <canvas id="canvas-left" width="800" height="600"></canvas>
+  </section>
+  <section class="stage">
+    <h2>right · canvas-right</h2>
+    <canvas id="canvas-right" width="800" height="600"></canvas>
+  </section>
+  <canvas id="canvas-spare" hidden></canvas>
+
+  <script type="module">
+    import init, {
+      y901_dispose_instance,
+      y901_event_probe_for,
+      y901_font_loaded_for,
+      y901_renderer_probe_for,
+      y901_start_on,
+      y901_text_input_probe_for,
+      y901_tree_probe_for,
+    } from './pkg-a11y/y901_shell.js?v=0.8.0-rc1';
+
+    function capture(action) {
+      try {
+        return { ok: true, error: '', value: action() };
+      } catch (error) {
+        return {
+          ok: false,
+          error: String(error && (error.message || error)),
+          value: null,
+        };
+      }
+    }
+
+    window.y901Multi = {
+      ready: false,
+      treeProbeFor: (id) => y901_tree_probe_for(id),
+      textInputProbeFor: (id, nodeId) => y901_text_input_probe_for(id, nodeId),
+      eventProbeFor: (id) => y901_event_probe_for(id),
+      rendererProbeFor: (id) => y901_renderer_probe_for(id),
+      startOn: (canvasId, instanceId) =>
+        capture(() => y901_start_on(canvasId, instanceId)),
+      disposeInstance: (id) =>
+        capture(() => y901_dispose_instance(id)),
+      fontLoadedFor: (id, bytes) =>
+        capture(() => y901_font_loaded_for(id, new Uint8Array(bytes))),
+    };
+
+    try {
+      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=0.8.0-rc1' });
+      y901_start_on('canvas-left', 'left');
+      y901_start_on('canvas-right', 'right');
+      window.y901Multi.ready = true;
+      document.title = 'Y901 multi ready';
+
+      try {
+        const response = await fetch('./fonts/default.ttf?v=multi-20261201');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const bytes = await response.arrayBuffer();
+        const left = capture(() =>
+          y901_font_loaded_for('left', new Uint8Array(bytes.slice(0)))
+        );
+        const right = capture(() =>
+          y901_font_loaded_for('right', new Uint8Array(bytes.slice(0)))
+        );
+        if (!left.ok) console.warn('[y901] left font failed:', left.error);
+        if (!right.ok) console.warn('[y901] right font failed:', right.error);
+      } catch (error) {
+        console.warn('[y901] multi font loading skipped:', error);
+      }
+    } catch (error) {
+      window.y901Multi.startupError = String(
+        error && (error.message || error)
+      );
+      document.title = `Y901 multi FAIL ${window.y901Multi.startupError}`;
+    }
+  </script>
+</body>
+</html>

@@ -6,7 +6,7 @@
   这是 Web 端**第一个真正的端到端验证**。此前只有"wasm32 能编译"与"宿主机纯函数单测"，
   DOM / canvas / rAF 的行为从来没在浏览器里被检查过。
 
-  十七步，每步都在本脚本里，失败即 EXIT 1：
+  二十一步，每步都在本脚本里，失败即 EXIT 1：
     1. `cargo build -p y901-shell --target wasm32-unknown-unknown --release` + `wasm-bindgen`；
     2. `python -m http.server` 起在 www/，Chrome `--headless=new --screenshot` 抓图，
        用 `target/pngstats.py` 统计非背景像素（< 1% 判为 BLANK）；
@@ -15,7 +15,8 @@
        再把 CSS 改成 320×200，验证 `ResizeObserver` 把背存储更新到 640×400。
     4. 打开 `www/interaction.html`，通过 CDP 真实点击 TextInput、键入 `Z`、
        按 Backspace，再读取只读语义树确认焦点和文本缓冲区都按预期变化；
-       同页发送 touchStart / touchMove / touchEnd，确认触摸指针同样进入 Host。
+       同页发送 touchStart / touchMove / touchEnd，确认触摸指针同样进入 Host；
+       再同步派发 48 个 pointermove，确认 DOM 层只把一个最新移动送入 Host。
     5. 点击页面外部 `<input>` 输入 `X`，确认 Y901 的文本不变；再点回 canvas 输入 `Y`，
        验证焦点隔离与恢复。
     6. 同页通过 CDP `Input.imeSetComposition` 输入拼音 `ni`，确认预编辑串进入控件；
@@ -26,7 +27,9 @@
     9. 用 `a11y` feature 单独构建 `www/pkg-a11y`，读取 Chrome 无障碍树，确认隐藏
        ARIA 镜像暴露 application / textbox / button、可访问名字与值，镜像节点有稳定
        DOM id 且 `aria-activedescendant` 指向镜像内目标；同时确认真实焦点仍在
-       Y901 的 IME 桥上，焦点代理只同步名字/描述、不复制原生 value、不抢焦点。
+       Y901 的 IME 桥上，焦点代理只同步名字/描述、不复制原生 value、不抢焦点；
+       并在 AX 目标节点上触发 DOM 委托 click，确认 `save` 命令恰好增加一次，
+       且镜像焦点 / IME 桥焦点不被点击抢走。
    10. 同页用真实 Tab / Shift+Tab 遍历 Y901 控件，确认浏览器默认动作不把焦点带离
        `y901-ime`，ARIA 镜像的 `data-y901-focused` 与焦点代理名字/敏感描述同步更新。
    11. 继续 Tab 到表格，用 ArrowRight / ArrowDown / Home / End 验证活动单元格、
@@ -48,7 +51,29 @@
     17. 启用 `webgl` feature 单独构建 `www/pkg-webgl`，打开 webgl.html：
         用 `y901_renderer_probe()` 确认真的有 WebGL2（自动回退 2D 不算通过），
         验证首帧 full、无变化帧 skip、输入帧 rects:N，并把截图与同页 2D 基线
-        逐像素比较——上下翻转、采样错位或空白都会直接失败。
+        逐像素比较——上下翻转、采样错位或空白都会直接失败。再用
+        `WEBGL_lose_context` 真实丢失/恢复上下文，断言恢复事件、GPU 资源重建、
+        恢复帧 full，并把丢失前与恢复后截图逐像素比较。
+    18. 打开 multi.html，同页挂载 left/right 两个 runtime：分别点击输入并核对
+        实例级语义树/TextInput/事件探针；确认两份 ARIA 镜像各 41 个节点且
+        ID/IDREF 命名空间正确；重复 runtime id/canvas 必须报错；销毁 left 后
+        right 继续输入，最后把 left canvas 以 left2 重挂载并再次输入。
+    19. 剪贴板降级：用 y901.test 主机映射打开 http（非安全上下文），确认
+        navigator.clipboard 缺失、execCommand 存在；强制同步写失败后框架缓存仍
+        更新且无未处理异常，再完成真实 Ctrl+C/V 双向回环。随后用 CDP 拒绝
+        clipboard-read/write 权限，确认异步 writeText 拒绝被捕获，最后恢复
+        execCommand 并再次完成双向回环。
+    20. 打开 debug.html，验证开发者统一诊断快照：实例 / 语义树摘要 / 渲染器 /
+        runtime 列表聚合正确；按需开启分阶段统计后可读到最近一帧阶段耗时与
+        渲染计数器；原始滚轮事件计数增加；关闭统计立即清空旧样本，再开启
+        后能重新采样；语义树生成显式标签，queryTree 的字符串 / 对象 / 谓词
+        查询与 filterTree / role: 过滤均命中，过滤清空后恢复；选中 save 节点
+        后能列出并点击 click action，API 与页面按钮都只让 Host 收到一次 save
+        命令，非法节点 / 未声明 action 被安全拒绝且不产生命令。该 API 是
+        开发诊断面，不作为业务稳定契约。
+    21. 打开 ticks.html，验证 Web rAF 循环会按统一节拍广播 `UiEvent::Tick`：
+        debug.ticks / frames / uploadedFrames 在 250ms 内持续增长，有订阅者时
+        tickPeriodMs=16；Spinner 与 Skeleton 的 canvas 像素 FNV 摘要必须变化。
 
   动态尺寸验收不能再用 `--dump-dom`：该模式不推进 rAF / ResizeObserver。
   这里通过 Chrome 调试端口 + `scripts/web-cdp-probe.mjs`（Node 22+ 内置 WebSocket）
@@ -65,6 +90,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+# 证据日志统一 UTF-8：Windows 默认代码页会让 png-stats.py 的中文 VERDICT 行
+# 在 Tee-Object 里变成 U+FFFD。这里同时约束 PowerShell 解码与 Python 自身输出。
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
 
 $chrome = @(
     "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
@@ -219,6 +252,7 @@ function Invoke-CdpProbe {
 $fail = 0
 $webglSkipReason = ''
 $fullscreenSkipReason = ''
+$clipboardPermissionSkipReason = ''
 $dom = $null
 $m = $null
 try {
@@ -409,6 +443,8 @@ try {
         $multiDown = [int]$probe.multiDown
         $multiMove = [int]$probe.multiMove
         $multiUp = [int]$probe.multiUp
+        $burstCount = [int]$probe.burstCount
+        $burstMove = [int]$probe.burstMove
         $cancelDown = [int]$probe.cancelDown
         $cancelMove = [int]$probe.cancelMove
         $cancelUp = [int]$probe.cancelUp
@@ -421,6 +457,8 @@ try {
             "move=$cancelMove up=$cancelUp；恢复触摸=$resumeDown/$resumeMove/$resumeUp")
         Write-Output ("[web-smoke] 双指触摸实测 delta down=$multiDown " +
             "move=$multiMove up=$multiUp（第二根手指应被忽略）")
+        Write-Output ("[web-smoke] pointermove 合并实测 burst=$burstCount " +
+            "hostMoves=$burstMove")
         if ($touchFocus -ne 'user-in') {
             Write-Output "[web-smoke] FAIL: 触摸后焦点应为 user-in，实际 $touchFocus"
             $fail++
@@ -442,6 +480,10 @@ try {
             Write-Output ("[web-smoke] FAIL: 双指触摸应只产生一套主指针事件" +
                 "（delta=$multiDown/$multiMove/$multiUp）")
             $fail++
+        } elseif ($burstCount -lt 1 -or $burstMove -ne 1) {
+            Write-Output ("[web-smoke] FAIL: 高频 pointermove 未合并为 1 个" +
+                "（burst=$burstCount hostMoves=$burstMove）")
+            $fail++
         }
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
@@ -457,8 +499,13 @@ try {
         $canvasHeight = [int]$probe.canvasHeight
         $dpr = [double]$probe.dpr
         $expectedWheel = [double]$canvasHeight * 1.2
+        $burstCount = [int]$probe.burstCount
+        $burstWheel = [int]$probe.burstWheel
+        $burstDelta = [double]$probe.burstDelta
+        $expectedBurst = 1.2 * $burstCount * $dpr
         Write-Output ("[web-smoke] 滚轮实测 delta=$wheelDelta canvasH=$canvasHeight " +
-            "dpr=$dpr prevented=$([bool]$probe.defaultPrevented)")
+            "dpr=$dpr burst=$burstCount hostWheels=$burstWheel " +
+            "burstDelta=$burstDelta prevented=$([bool]$probe.defaultPrevented)")
         if ($dpr -lt 1.5 -or $canvasHeight -ne 1200) {
             Write-Output "[web-smoke] FAIL: HiDPI 画布应为 1200 设备像素高，dpr=$dpr 实际=$canvasHeight"
             $fail++
@@ -468,6 +515,15 @@ try {
             $fail++
         } elseif (-not [bool]$probe.defaultPrevented) {
             Write-Output '[web-smoke] FAIL: 画布滚轮没有 preventDefault'
+            $fail++
+        }
+        if ($burstCount -ne 32 -or $burstWheel -ne 1) {
+            Write-Output ("[web-smoke] FAIL: 高频滚轮未合并为 1 个" +
+                "（burst=$burstCount hostWheels=$burstWheel）")
+            $fail++
+        } elseif ([math]::Abs($burstDelta - $expectedBurst) -gt 0.5) {
+            Write-Output ("[web-smoke] FAIL: 合并后的滚轮 delta 应累加" +
+                "（期望≈$expectedBurst 实际=$burstDelta）")
             $fail++
         }
     } catch {
@@ -629,6 +685,18 @@ try {
         $saveFocusAxName = [string]$probe.dom.saveFocus.axName
         $saveFocusAxValue = [string]$probe.dom.saveFocus.axValue
         $saveFocusAxDescription = [string]$probe.dom.saveFocus.axDescription
+        $ariaActivationId = [string]$probe.dom.ariaActivation.id
+        $ariaActivationDomId = [string]$probe.dom.ariaActivation.domId
+        $ariaActivationRole = [string]$probe.dom.ariaActivation.role
+        $ariaActivationLabel = [string]$probe.dom.ariaActivation.label
+        $ariaActivationBefore = [int]$probe.dom.ariaActivation.beforeCommandCount
+        $ariaActivationAfter = [int]$probe.dom.ariaActivation.afterCommandCount
+        $ariaActivationDelta = [int]$probe.dom.ariaActivation.commandDelta
+        $ariaActivationLastCommand = [string]$probe.dom.ariaActivation.lastCommand
+        $ariaActivationActiveBefore = [string]$probe.dom.ariaActivation.activeIdBefore
+        $ariaActivationActiveAfter = [string]$probe.dom.ariaActivation.activeIdAfter
+        $ariaActivationFocusedAfter = @($probe.dom.ariaActivation.focusedAfter |
+            ForEach-Object { [string]$_ })
         $axActiveDescProperty = [string]$probe.dom.activeDescendant.property
         $axActiveDescType = [string]$probe.dom.activeDescendant.type
         $axActiveDescIdref = [string]$probe.dom.activeDescendant.relatedNodes[0].idref
@@ -664,6 +732,11 @@ try {
         Write-Output ("[web-smoke] 非文本焦点代理 save=$saveFocusImeLabel " +
             "desc=$saveFocusImeDescription value='$saveFocusImeValue' " +
             "AX=$saveFocusAxName/'$saveFocusAxValue'/$saveFocusAxDescription")
+        Write-Output ("[web-smoke] ARIA 委托激活 id=$ariaActivationId " +
+            "dom=$ariaActivationDomId role=$ariaActivationRole label=$ariaActivationLabel " +
+            "command=$ariaActivationLastCommand delta=$ariaActivationDelta " +
+            "active=$ariaActivationActiveBefore->$ariaActivationActiveAfter " +
+            "focused=$($ariaActivationFocusedAfter -join ',')")
         Write-Output ("[web-smoke] AX activeDescendant property=$axActiveDescProperty " +
             "type=$axActiveDescType idref=$axActiveDescIdref " +
             "backend=$axActiveDescBackendId relatedRole=$axActiveDescRelatedRole")
@@ -752,6 +825,23 @@ try {
                 "focused=$saveFocusFocused ime=$saveFocusImeLabel/$saveFocusImeDescription " +
                 "value='$saveFocusImeValue' AX=$saveFocusAxName/" +
                 "'$saveFocusAxValue'/$saveFocusAxDescription")
+            $fail++
+        } elseif ($ariaActivationId -ne 'save' -or
+            $ariaActivationDomId -ne 'y901-a11y-save' -or
+            $ariaActivationRole -ne 'button' -or
+            $ariaActivationLabel -ne '保存' -or
+            $ariaActivationDelta -ne 1 -or
+            $ariaActivationLastCommand -ne 'save' -or
+            $ariaActivationActiveBefore -ne 'y901-ime' -or
+            $ariaActivationActiveAfter -ne 'y901-ime' -or
+            $ariaActivationFocusedAfter.Count -ne 1 -or
+            $ariaActivationFocusedAfter[0] -ne 'save') {
+            Write-Output ("[web-smoke] FAIL: ARIA 委托 click 没有正确激活真实控件：" +
+                "id=$ariaActivationId dom=$ariaActivationDomId role=$ariaActivationRole " +
+                "label=$ariaActivationLabel command=$ariaActivationLastCommand " +
+                "before=$ariaActivationBefore after=$ariaActivationAfter " +
+                "delta=$ariaActivationDelta active=$ariaActivationActiveBefore->" +
+                "$ariaActivationActiveAfter focused=$($ariaActivationFocusedAfter -join ',')")
             $fail++
         } elseif ($axActiveDescProperty -ne 'activedescendant' -or
             $axActiveDescType -ne 'idref' -or
@@ -1156,6 +1246,40 @@ try {
         if ($tabsProblem) {
             Write-Output "[web-smoke] FAIL: $tabsProblem"
             $fail++
+        } else {
+            $treeAction = $probe.treeAction
+            if (-not $treeAction) {
+                Write-Output '[web-smoke] FAIL: 缺少 Tabs tree-action 验收结果'
+                $fail++
+            } elseif (-not [bool]$treeAction.before.hasIndex -or
+                [string]$treeAction.before.selected -ne '0' -or
+                [bool]$treeAction.missing.ok -or
+                [string]$treeAction.missing.error -eq '' -or
+                [bool]$treeAction.invalid.ok -or
+                [string]$treeAction.invalid.error -eq '' -or
+                [string]$treeAction.afterMissing.selected -ne '0' -or
+                [string]$treeAction.afterInvalid.selected -ne '0') {
+                Write-Output ("[web-smoke] FAIL: Tabs action 参数契约不对：" +
+                    "$($treeAction | ConvertTo-Json -Depth 6 -Compress)")
+                $fail++
+            } elseif (-not [bool]$treeAction.valid.ok -or
+                -not [bool]$treeAction.valid.handled -or
+                [string]$treeAction.valid.result -ne 'redraw' -or
+                [string]$treeAction.afterValid.selected -ne '1' -or
+                [string]$treeAction.afterValid.value -ne '1' -or
+                [string]$treeAction.targetId -ne 'y901-a11y-views_u23_tab1' -or
+                [string]$treeAction.label -ne '活动' -or
+                [string]$treeAction.imeDescription -notmatch
+                    [regex]::Escape('当前标签页：活动') -or
+                [string]$treeAction.axTargetId -ne 'y901-a11y-views_u23_tab1') {
+                Write-Output ("[web-smoke] FAIL: Tabs 合法 select(index=1) 未生效：" +
+                    "$($treeAction | ConvertTo-Json -Depth 6 -Compress)")
+                $fail++
+            } else {
+                Write-Output ("[web-smoke] Tabs tree-action=missing/invalid rejected " +
+                    "select=index:1/$($treeAction.valid.result) " +
+                    "target=$($treeAction.targetId) label=$($treeAction.label)")
+            }
         }
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
@@ -1505,6 +1629,30 @@ try {
                 $overlaysProblem = "Dialog Enter 提交后命令/关闭/焦点恢复不对"
             }
         }
+        if (-not $overlaysProblem) {
+            $treeAction = $probe.treeAction
+            if (-not $treeAction) {
+                $overlaysProblem = '缺少浮层 tree-action 验收结果'
+            } elseif (-not [bool]$treeAction.open.ok -or
+                @($treeAction.open.commands) -notcontains 'overlays.open-dialog' -or
+                [int]$treeAction.openedCommandCount -ne ([int]$treeAction.beforeOpen + 1) -or
+                [string]$treeAction.openedLastCommand -ne 'overlays.open-dialog' -or
+                -not [bool]$treeAction.openedPopup) {
+                $overlaysProblem = "浮层 action 打开对话框失败：$($treeAction | ConvertTo-Json -Compress)"
+            } elseif ([bool]$treeAction.invalid.ok -or
+                [string]$treeAction.invalid.error -eq '' -or
+                [int]$treeAction.invalidCommandCount -ne [int]$treeAction.beforeInvalid -or
+                -not [bool]$treeAction.invalidStillOpen) {
+                $overlaysProblem = "浮层 action 非法参数没有被拒绝：$($treeAction | ConvertTo-Json -Compress)"
+            } elseif (-not [bool]$treeAction.select.ok -or
+                @($treeAction.select.commands) -notcontains 'overlays.dialog.ok' -or
+                [int]$treeAction.closedCommandCount -ne ([int]$treeAction.beforeInvalid + 1) -or
+                [string]$treeAction.closedLastCommand -ne 'overlays.dialog.ok' -or
+                [bool]$treeAction.closedPopup -or
+                [string]$treeAction.status -ne '对话框：确定') {
+                $overlaysProblem = "浮层 action 确认按钮失败：$($treeAction | ConvertTo-Json -Compress)"
+            }
+        }
         foreach ($step in $steps) {
             if ([string]$step.axFocusRole -ne 'textbox') {
                 $overlaysProblem = "Overlays 某步 Chrome AX 焦点代理不是 textbox"
@@ -1514,6 +1662,10 @@ try {
         if ($overlaysProblem) {
             Write-Output "[web-smoke] FAIL: $overlaysProblem"
             $fail++
+        } else {
+            Write-Output ("[web-smoke] Overlays tree-action=open-dialog:click/" +
+                "overlays.open-dialog invalid=rejected select=index:1/" +
+                "overlays.dialog.ok status='$($probe.treeAction.status)'")
         }
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
@@ -1568,6 +1720,10 @@ try {
         $firstPlan = [string]$probe.firstPlan
         $idlePlan = [string]$probe.idlePlan
         $lastUpload = [string]$probe.lastUpload
+        $lostEvents = [int]$probe.lostEvents
+        $restoredEvents = [int]$probe.restoredEvents
+        $webglRebuilds = [int]$probe.webglRebuilds
+        $recoveredPlan = [string]$probe.recoveredPlan
 
         if (-not $webglFeature) {
             Write-Output '[web-smoke] FAIL: webgl 包没有启用 webgl feature'
@@ -1600,11 +1756,37 @@ try {
             Write-Output ("[web-smoke] FAIL: WebGL canvas 尺寸非法：" +
                 "$($probe.canvasWidth)x$($probe.canvasHeight)")
             $fail++
+        } elseif ($lostEvents -lt 1 -or $restoredEvents -lt 1) {
+            Write-Output ("[web-smoke] FAIL: WebGL 上下文丢失/恢复事件未完整触发：" +
+                "lost=$lostEvents restored=$restoredEvents")
+            $fail++
+        } elseif ($webglRebuilds -lt 1 -or $recoveredPlan -ne 'full') {
+            Write-Output ("[web-smoke] FAIL: WebGL 恢复后未重建资源并整帧重传：" +
+                "rebuilds=$webglRebuilds plan=$recoveredPlan")
+            $fail++
         } else {
             Write-Output ("[web-smoke] WebGL2 实测 renderer=$renderer dpr=$($probe.dpr) " +
                 "canvas=$($probe.canvasWidth)x$($probe.canvasHeight) " +
                 "first=$firstPlan idle=$idlePlan input=$lastUpload " +
+                "lost=$lostEvents restored=$restoredEvents rebuilds=$webglRebuilds " +
+                "recovered=$recoveredPlan " +
                 "text='$initialValue'->'$typedValue'")
+
+            # 上下文丢失前 / 恢复后截图逐像素一致：探针绿不代表画布真的恢复。
+            $beforeLossShot = Join-Path $root ("target\" + [string]$probe.beforeLossShot)
+            $afterRestoreShot = Join-Path $root ("target\" + [string]$probe.afterRestoreShot)
+            if (-not (Test-Path $beforeLossShot) -or -not (Test-Path $afterRestoreShot)) {
+                Write-Output '[web-smoke] FAIL: WebGL 上下文恢复前后截图没有产出'
+                $fail++
+            } else {
+                & $py 'scripts\png-stats.py' $afterRestoreShot $beforeLossShot 0.0
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Output '[web-smoke] FAIL: WebGL 上下文恢复后画面与丢失前不一致'
+                    $fail++
+                } else {
+                    Write-Output '[web-smoke] WebGL2 上下文恢复前后截图逐像素一致'
+                }
+            }
 
             # 同页 2D 基线 vs WebGL2：同 DOM、同 CSS、同字体、同输入。
             # 逐像素比较能直接抓住上下翻转、UV 错位、空白纹理与色彩通道错误。
@@ -1642,6 +1824,338 @@ try {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
         $fail++
     }
+
+    # ---- 18) 多 canvas / 多 runtime：输入、探针、ARIA 与生命周期隔离 ----
+    Write-Output '==> multi.html（双 canvas 实例隔离 / 销毁 / 重挂载）'
+    try {
+        $multiUrl = "http://127.0.0.1:$port/multi.html"
+        $probe = Invoke-CdpProbe -Name 'multi' -Url $multiUrl `
+            -UrlFragment 'multi.html' -Scale '1' -Mode 'multi' -TimeoutMs 30000
+
+        $leftInput = $probe.leftInput
+        $rightInput = $probe.rightInput
+        $leftBefore = $probe.aria.leftBefore
+        $rightBefore = $probe.aria.rightBefore
+        $leftFocused = $probe.aria.leftFocused
+        $rightIdle = $probe.aria.rightIdle
+        $rightFocused = $probe.aria.rightFocused
+        $leftAfterRightFocus = $probe.aria.leftAfterRightFocus
+        $left2 = $probe.aria.left2
+        $dispose = $probe.dispose
+        $remount = $probe.remount
+        $multiProblem = ''
+
+        if ([bool]$probe.duplicateRuntime.ok) {
+            $multiProblem = '重复 runtime id 必须被拒绝'
+        } elseif ([string]$probe.duplicateRuntime.error -notmatch 'runtime id') {
+            $multiProblem = "重复 runtime id 错误不明确：$($probe.duplicateRuntime.error)"
+        } elseif ([bool]$probe.duplicateCanvas.ok) {
+            $multiProblem = '同一 canvas 重复挂载必须被拒绝'
+        } elseif ([string]$probe.duplicateCanvas.error -notmatch 'canvas') {
+            $multiProblem = "重复 canvas 错误不明确：$($probe.duplicateCanvas.error)"
+        } elseif ([string]$leftInput.typed -ne "$([string]$leftInput.initial)Z") {
+            $multiProblem = "left 输入未生效：'$($leftInput.initial)' -> '$($leftInput.typed)'"
+        } elseif ([string]$leftInput.rightUnchanged -ne [string]$rightInput.initial) {
+            $multiProblem = "left 输入污染了 right：'$($leftInput.rightUnchanged)'"
+        } elseif ([string]$leftInput.activeId -ne 'y901-ime-left') {
+            $multiProblem = "left 焦点应属于 y901-ime-left，实际 '$($leftInput.activeId)'"
+        } elseif ([int]$leftInput.eventDelta.keyDown -ne 1 -or
+            [int]$leftInput.eventDelta.keyUp -ne 1 -or
+            [int]$leftInput.eventDelta.rightKeyDown -ne 0 -or
+            [int]$leftInput.eventDelta.rightKeyUp -ne 0) {
+            $multiProblem = "left 事件探针串台：$($leftInput.eventDelta | ConvertTo-Json -Compress)"
+        } elseif ([string]$rightInput.typed -ne "$([string]$rightInput.initial)Y") {
+            $multiProblem = "right 输入未生效：'$($rightInput.initial)' -> '$($rightInput.typed)'"
+        } elseif ([string]$rightInput.leftUnchanged -ne [string]$leftInput.typed) {
+            $multiProblem = "right 输入污染了 left：'$($rightInput.leftUnchanged)'"
+        } elseif ([string]$rightInput.activeId -ne 'y901-ime-right') {
+            $multiProblem = "right 焦点应属于 y901-ime-right，实际 '$($rightInput.activeId)'"
+        } elseif ([int]$rightInput.eventDelta.keyDown -ne 1 -or
+            [int]$rightInput.eventDelta.keyUp -ne 1 -or
+            [int]$rightInput.eventDelta.leftKeyDown -ne 0 -or
+            [int]$rightInput.eventDelta.leftKeyUp -ne 0) {
+            $multiProblem = "right 事件探针串台：$($rightInput.eventDelta | ConvertTo-Json -Compress)"
+        } elseif ([string]$leftBefore.userDomId -ne 'y901-a11y-left-user-in') {
+            $multiProblem = "left ARIA 节点被双重前缀：$($leftBefore.userDomId)"
+        } elseif ([string]$rightBefore.userDomId -ne 'y901-a11y-right-user-in') {
+            $multiProblem = "right ARIA 节点被双重前缀：$($rightBefore.userDomId)"
+        } elseif ([string]$leftBefore.historyTarget -ne 'y901-a11y-left-history_u23_r0c0') {
+            $multiProblem = "left aria-activedescendant 命名空间错误：$($leftBefore.historyTarget)"
+        } elseif ([string]$rightBefore.historyTarget -ne 'y901-a11y-right-history_u23_r0c0') {
+            $multiProblem = "right aria-activedescendant 命名空间错误：$($rightBefore.historyTarget)"
+        } elseif (-not [bool]$leftBefore.activeDescendantValid -or
+            -not [bool]$rightBefore.activeDescendantValid) {
+            $multiProblem = 'ARIA IDREF 指向了本实例容器之外'
+        } elseif ([int]$leftBefore.htmlIdCount -ne [int]$leftBefore.count -or
+            [int]$leftBefore.uniqueHtmlIdCount -ne [int]$leftBefore.count) {
+            $multiProblem = 'left ARIA 节点 HTML id 缺失或重复'
+        } elseif ([int]$rightBefore.htmlIdCount -ne [int]$rightBefore.count -or
+            [int]$rightBefore.uniqueHtmlIdCount -ne [int]$rightBefore.count) {
+            $multiProblem = 'right ARIA 节点 HTML id 缺失或重复'
+        } elseif (-not [bool]$leftFocused.userFocused -or
+            [int]$leftFocused.focusedCount -ne 1 -or
+            [string]$leftFocused.userValue -ne [string]$leftInput.typed) {
+            $multiProblem = "left ARIA 焦点/文本未同步：$($leftFocused | ConvertTo-Json -Compress)"
+        } elseif ([int]$rightIdle.focusedCount -ne 0) {
+            $multiProblem = 'left 聚焦时 right ARIA 不应有焦点'
+        } elseif (-not [bool]$rightFocused.userFocused -or
+            [int]$rightFocused.focusedCount -ne 1 -or
+            [string]$rightFocused.userValue -ne [string]$rightInput.typed) {
+            $multiProblem = "right ARIA 焦点/文本未同步：$($rightFocused | ConvertTo-Json -Compress)"
+        } elseif ([int]$leftAfterRightFocus.focusedCount -ne 1 -or
+            [string]$leftAfterRightFocus.userValue -ne [string]$leftInput.typed) {
+            $multiProblem = "right 聚焦后 left ARIA 独立状态错误：$($leftAfterRightFocus | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$dispose.ok -or -not [bool]$dispose.leftProbeGone) {
+            $multiProblem = "销毁 left 后探针仍可访问：$($dispose.leftProbeError)"
+        } elseif (-not [bool]$dispose.canvasStayed -or -not [bool]$dispose.imeGone -or
+            -not [bool]$dispose.ariaGone) {
+            $multiProblem = '销毁 left 应保留 canvas，但移除本实例 IME/ARIA'
+        } elseif ([string]$dispose.rightValue -ne "$([string]$rightInput.typed)Q") {
+            $multiProblem = "销毁 left 后 right 输入失败：$($dispose.rightValue)"
+        } elseif (-not [bool]$remount.ok) {
+            $multiProblem = "left canvas 重挂载失败：$($remount.error)"
+        } elseif ([string]$remount.typed -ne "$([string]$remount.initial)X") {
+            $multiProblem = "left2 输入未生效：'$($remount.initial)' -> '$($remount.typed)'"
+        } elseif ([string]$remount.rightUnchanged -ne [string]$dispose.rightValue) {
+            $multiProblem = "left2 输入污染了 right：'$($remount.rightUnchanged)'"
+        } elseif (-not [bool]$remount.ime2 -or -not [bool]$remount.aria2 -or
+            -not [bool]$remount.oldImeGone -or -not [bool]$remount.oldAriaGone) {
+            $multiProblem = '重挂载后的 IME/ARIA 生命周期不正确'
+        } elseif ([string]$left2.userDomId -ne 'y901-a11y-left2-user-in' -or
+            [string]$left2.historyTarget -ne 'y901-a11y-left2-history_u23_r0c0' -or
+            [int]$left2.focusedCount -ne 1) {
+            $multiProblem = "left2 ARIA 命名空间/焦点错误：$($left2 | ConvertTo-Json -Compress)"
+        }
+
+        if ($multiProblem) {
+            Write-Output "[web-smoke] FAIL: $multiProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] 多实例实测 left='$($leftInput.initial)'->'$($leftInput.typed)' " +
+                "right='$($rightInput.initial)'->'$($rightInput.typed)' " +
+                "aria=$($leftBefore.count)/$($rightBefore.count) 节点 " +
+                "dispose=OK remount='$($remount.initial)'->'$($remount.typed)' " +
+                "left2-aria=$($left2.count) 节点")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 19) 非安全上下文 / 剪贴板权限拒绝：降级必须安静且可用 ----
+    Write-Output '==> 剪贴板降级（非安全上下文 + 权限拒绝）'
+    try {
+        $insecureUrl = "http://y901.test:$port/interaction.html"
+        $insecure = Invoke-CdpProbe -Name 'clipboard-insecure' -Url $insecureUrl `
+            -UrlFragment 'interaction.html' -Scale '1' -Mode 'clipboardnonsecure' `
+            -TimeoutMs 30000 -ExtraArgs @(
+                '--host-resolver-rules="MAP y901.test 127.0.0.1"',
+                '--no-proxy-server'
+            )
+        $insecureProblem = ''
+        if ([bool]$insecure.secureContext) {
+            $insecureProblem = 'y901.test 被误判为安全上下文'
+        } elseif ([bool]$insecure.navigatorClipboard) {
+            $insecureProblem = '非安全上下文仍暴露 navigator.clipboard'
+        } elseif (-not [bool]$insecure.execCommand) {
+            $insecureProblem = '非安全上下文缺少 execCommand 回退'
+        } elseif ([string]$insecure.forcedFailure.cached -ne 'admin') {
+            $insecureProblem = "强制写失败后缓存未更新：$($insecure.forcedFailure.cached)"
+        } elseif (@($insecure.forcedFailure.asyncProbe.unhandledRejections).Count -gt 0) {
+            $insecureProblem = "强制写失败泄漏未处理拒绝：$($insecure.forcedFailure.asyncProbe.unhandledRejections | ConvertTo-Json -Compress)"
+        } elseif ([string]$insecure.roundTrip.clipboardOut -ne 'admin' -or
+            [string]$insecure.roundTrip.externalPasted -ne 'admin' -or
+            [string]$insecure.roundTrip.clipboardIn -ne 'EXTERNAL-INSECURE-901') {
+            $insecureProblem = "非安全上下文双向回环失败：$($insecure.roundTrip | ConvertTo-Json -Compress)"
+        }
+        if ($insecureProblem) {
+            Write-Output "[web-smoke] FAIL: $insecureProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] 非安全上下文实测 secure=false clipboard=缺失 " +
+                "execCommand=可用 forced-cache=admin roundtrip=admin/EXTERNAL-INSECURE-901")
+        }
+
+        $denied = Invoke-CdpProbe -Name 'clipboard-denied' `
+            -Url "http://127.0.0.1:$port/interaction.html" `
+            -UrlFragment 'interaction.html' -Scale '1' -Mode 'clipboarddenied' `
+            -TimeoutMs 30000
+        if (-not [bool]$denied.permissionDenied) {
+            $clipboardPermissionSkipReason =
+                "Chrome 无法通过 CDP 拒绝 clipboard-read/write（$($denied.permissionSetup.errors -join '; ')），未冒充通过"
+            Write-Output "[web-smoke] SKIP: $clipboardPermissionSkipReason"
+        } else {
+            $deniedProblem = ''
+            if (-not [bool]$denied.secureContext -or -not [bool]$denied.navigatorClipboard) {
+                $deniedProblem = '权限拒绝探针没有运行在带 clipboard API 的安全上下文'
+            } elseif ([int]$denied.forcedFailure.asyncProbe.writeTextCalls -lt 1) {
+                $deniedProblem = '权限拒绝后没有调用 navigator.clipboard.writeText'
+            } elseif (([int]$denied.forcedFailure.asyncProbe.writeTextRejections +
+                [int]$denied.forcedFailure.asyncProbe.writeTextSyncErrors) -lt 1) {
+                $deniedProblem = '权限拒绝后 writeText 没有明确失败'
+            } elseif (@($denied.forcedFailure.asyncProbe.unhandledRejections).Count -gt 0) {
+                $deniedProblem = "权限拒绝泄漏未处理拒绝：$($denied.forcedFailure.asyncProbe.unhandledRejections | ConvertTo-Json -Compress)"
+            } elseif ([string]$denied.forcedFailure.cached -ne 'admin') {
+                $deniedProblem = "权限拒绝后框架缓存未更新：$($denied.forcedFailure.cached)"
+            } elseif ([string]$denied.roundTrip.clipboardOut -ne 'admin' -or
+                [string]$denied.roundTrip.externalPasted -ne 'admin' -or
+                [string]$denied.roundTrip.clipboardIn -ne 'EXTERNAL-DENIED-901') {
+                $deniedProblem = "权限拒绝后 execCommand 回环失败：$($denied.roundTrip | ConvertTo-Json -Compress)"
+            }
+            if ($deniedProblem) {
+                Write-Output "[web-smoke] FAIL: $deniedProblem"
+                $fail++
+            } else {
+                Write-Output ("[web-smoke] 权限拒绝实测 read/write=denied " +
+                    "writeText=$($denied.forcedFailure.asyncProbe.writeTextCalls)次 " +
+                    "sync-fail=$($denied.forcedFailure.asyncProbe.writeTextSyncErrors) " +
+                    "async-reject=$($denied.forcedFailure.asyncProbe.writeTextRejections) " +
+                    "unhandled=0 roundtrip=admin/EXTERNAL-DENIED-901")
+            }
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 20) 开发者统一调试快照：聚合诊断 + 按需阶段统计 ----
+    Write-Output '==> debug.html（开发者统一诊断快照 + 按需帧统计）'
+    try {
+        $debugSnap = Invoke-CdpProbe -Name 'debug' `
+            -Url "http://127.0.0.1:$port/debug.html" `
+            -UrlFragment 'debug.html' -Scale '1' -Mode 'debug' -TimeoutMs 20000
+        $debugProblem = ''
+        if ([int]$debugSnap.schemaVersion -ne 1) {
+            $debugProblem = "调试快照 schema 错误：$($debugSnap.schemaVersion)"
+        } elseif ([string]$debugSnap.runtimeId -ne 'dev') {
+            $debugProblem = "调试实例 id 错误：$($debugSnap.runtimeId)"
+        } elseif ([string]$debugSnap.renderer -ne '2d') {
+            $debugProblem = "默认 pkg 渲染器应为 2d，实际：$($debugSnap.renderer)"
+        } elseif ([int]$debugSnap.nodeCount -le 0) {
+            $debugProblem = "调试快照没有语义树节点：$($debugSnap.nodeCount)"
+        } elseif (-not [bool]$debugSnap.statsEnabled -or -not [bool]$debugSnap.statsAvailable) {
+            $debugProblem = '调试页没有交付按需帧统计'
+        } elseif (-not ($debugSnap.totalFrameUs -is [double] -or $debugSnap.totalFrameUs -is [int] -or
+            $debugSnap.totalFrameUs -is [long])) {
+            $debugProblem = "缺少 total_frame 阶段：$($debugSnap.totalFrameUs)"
+        } elseif ([int]$debugSnap.frameSequence -le 0) {
+            $debugProblem = "帧序号没有推进：$($debugSnap.frameSequence)"
+        } elseif ([int]$debugSnap.wheelDelta -lt 1) {
+            $debugProblem = "原始输入没有记录滚轮：delta=$($debugSnap.wheelDelta)"
+        } elseif (-not [bool]$debugSnap.disabledCleared) {
+            $debugProblem = '关闭帧统计后旧样本没有被清空'
+        } elseif (-not [bool]$debugSnap.reenabled) {
+            $debugProblem = '重新开启帧统计后没有新样本'
+        } elseif ([int]$debugSnap.runtimeCount -lt 1) {
+            $debugProblem = '调试快照的 runtime 列表为空'
+        } elseif ([int]$debugSnap.treeNodes -le 0) {
+            $debugProblem = "节点树 API 为空：$($debugSnap.treeNodes)"
+        } elseif ([int]$debugSnap.treeUiRows -le 0) {
+            $debugProblem = "节点树面板没有渲染节点：$($debugSnap.treeUiRows)"
+        } elseif ([int]$debugSnap.treeTagCount -le 0) {
+            $debugProblem = "节点树没有生成标签：$($debugSnap.treeTagCount)"
+        } elseif ([int]$debugSnap.treeRoleHits -le 0) {
+            $debugProblem = "role: 查询没有命中：$($debugSnap.treeRoleHits)"
+        } elseif ([int]$debugSnap.treeObjectHits -ne 1) {
+            $debugProblem = "对象查询没有精确命中根节点：$($debugSnap.treeObjectHits)"
+        } elseif ([int]$debugSnap.treePredicateHits -ne 1) {
+            $debugProblem = "谓词查询没有精确命中根节点：$($debugSnap.treePredicateHits)"
+        } elseif ([int]$debugSnap.treeApiFilterHits -ne 1 -or
+            [int]$debugSnap.treeApiFilterRows -ne 1) {
+            $debugProblem = "filterTree 没有过滤到根节点：hits=$($debugSnap.treeApiFilterHits) rows=$($debugSnap.treeApiFilterRows)"
+        } elseif ([int]$debugSnap.treeScopedRows -le 0) {
+            $debugProblem = "role: 面板过滤没有命中：$($debugSnap.treeScopedRows)"
+        } elseif (-not [bool]$debugSnap.treeFilteredHidden) {
+            $debugProblem = '节点树过滤没有隐藏不匹配项'
+        } elseif (-not [bool]$debugSnap.treeFilteredRestored) {
+            $debugProblem = '节点树过滤恢复后行数不一致'
+        } elseif ([string]$debugSnap.treeSelectedId -ne 'save') {
+            $debugProblem = "节点树没有选中 save：$($debugSnap.treeSelectedId)"
+        } elseif (@($debugSnap.treeActionLabels) -notcontains 'click') {
+            $debugProblem = "save 节点没有列出 click action：$($debugSnap.treeActionLabels -join ',')"
+        } elseif ([string]$debugSnap.treeApiAction -ne 'redraw' -or
+            [string]$debugSnap.treeApiCommand -ne 'save') {
+            $debugProblem = ("API action 结果不对：" +
+                "$($debugSnap.treeApiAction)/$($debugSnap.treeApiCommand)")
+        } elseif ([int]$debugSnap.treeUiActionDelta -ne 1) {
+            $debugProblem = "页面 action 按钮命令增量应为 1，实际：$($debugSnap.treeUiActionDelta)"
+        } elseif (-not [bool]$debugSnap.treeInvalidRejected) {
+            $debugProblem = '非法节点 / action 没有被安全拒绝'
+        } elseif ([string]$debugSnap.treeTextAction -ne 'redraw' -or
+            [string]$debugSnap.treeTextValue -ne 'admin-web-param') {
+            $debugProblem = ("文本 set_text 带参派发不对：" +
+                "$($debugSnap.treeTextAction)/$($debugSnap.treeTextValue)")
+        } elseif ([string]$debugSnap.treeTableAction -ne 'relayout' -or
+            [string]$debugSnap.treeTableValue -ne 'row 2' -or
+            [int]$debugSnap.treeTableSelected -ne 2) {
+            $debugProblem = ("表格 select_row 带参派发不对：" +
+                "$($debugSnap.treeTableAction)/$($debugSnap.treeTableValue)/" +
+                "$($debugSnap.treeTableSelected)")
+        } elseif (-not [bool]$debugSnap.treeArgsRejected -or
+            -not [bool]$debugSnap.treeArgsNoSideEffect) {
+            $debugProblem = '缺参 / 错类型 / 非法 JSON 没有被无副作用拒绝'
+        } elseif ([string]$debugSnap.treeUiTextValue -ne 'admin-ui-param' -or
+            [string]$debugSnap.treeUiTextSelected -ne 'user-in') {
+            $debugProblem = ("页面带参 action 结果不对：" +
+                "$($debugSnap.treeUiTextValue)/$($debugSnap.treeUiTextSelected)")
+        }
+        if ($debugProblem) {
+            Write-Output "[web-smoke] FAIL: $debugProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] 开发者调试实测 schema=1 runtime=dev renderer=2d " +
+                "nodes=$($debugSnap.nodeCount) frame=$($debugSnap.frameSequence) " +
+                "total_frame=$($debugSnap.totalFrameUs)us wheel+=$($debugSnap.wheelDelta) " +
+                "stats-off-clear=OK stats-on-again=OK runtimes=$($debugSnap.runtimeCount) " +
+                "tree=$($debugSnap.treeRoot) tree-nodes=$($debugSnap.treeNodes) " +
+                "tree-rows=$($debugSnap.treeUiRows) tree-tags=$($debugSnap.treeTagCount) " +
+                "tree-query=$($debugSnap.treeRoleHits)/$($debugSnap.treeScopedRows) tree-filter=OK " +
+                "tree-action=$($debugSnap.treeSelectedId):click/$($debugSnap.treeApiAction) " +
+                "tree-ui-action=+$($debugSnap.treeUiActionDelta) tree-invalid=rejected " +
+                "tree-param=$($debugSnap.treeTextAction),$($debugSnap.treeTableAction) " +
+                "tree-row=$($debugSnap.treeTableSelected) tree-args-invalid=rejected " +
+                "tree-ui-param=$($debugSnap.treeUiTextValue)")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 21) Web Tick 心跳：Spinner / Skeleton 持续动画与上屏 ----
+    Write-Output '==> ticks.html（Web Tick 心跳与动画像素变化）'
+    try {
+        $tickSnap = Invoke-CdpProbe -Name 'ticks' `
+            -Url "http://127.0.0.1:$port/ticks.html" `
+            -UrlFragment 'ticks.html' -Scale '1' -Mode 'tick' -TimeoutMs 20000
+        $tickProblem = ''
+        if ([string]$tickSnap.runtimeId -ne 'ticks') {
+            $tickProblem = "Tick 实例 id 错误：$($tickSnap.runtimeId)"
+        } elseif ([int]$tickSnap.tickSubscribers -lt 2) {
+            $tickProblem = "wants_tick 订阅者不足：$($tickSnap.tickSubscribers)"
+        } elseif ([int]$tickSnap.tickDelta -lt 5) {
+            $tickProblem = "250ms 内 Tick 增长过少：+$($tickSnap.tickDelta)"
+        } elseif ([int]$tickSnap.frameDelta -lt 5) {
+            $tickProblem = "250ms 内帧数增长过少：+$($tickSnap.frameDelta)"
+        } elseif ([int]$tickSnap.uploadDelta -lt 5) {
+            $tickProblem = "动画帧没有持续上屏：uploadedFrames +$($tickSnap.uploadDelta)"
+        } elseif ([int]$tickSnap.tickPeriodMs -ne 16) {
+            $tickProblem = "有订阅者时 Tick 节拍应为 16ms：$($tickSnap.tickPeriodMs)"
+        } elseif (-not [bool]$tickSnap.digestChanged) {
+            $tickProblem = "Tick 后 canvas 像素没有变化：$($tickSnap.digests)"
+        }
+        if ($tickProblem) {
+            Write-Output "[web-smoke] FAIL: $tickProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] Tick 心跳实测 subscribers=$($tickSnap.tickSubscribers) " +
+                "ticks=$($tickSnap.ticks)(+$($tickSnap.tickDelta)) " +
+                "frames=+$($tickSnap.frameDelta) uploads=+$($tickSnap.uploadDelta) " +
+                "period=$($tickSnap.tickPeriodMs)ms digest=$($tickSnap.digests)")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
 } finally {
     if (-not $KeepServer) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
     $ErrorActionPreference = $prevEap
@@ -1651,12 +2165,16 @@ if ($fail -gt 0) { Write-Output "[web-smoke] FAIL: $fail 项"; exit 1 }
 $skipText = @()
 if ($fullscreenSkipReason) { $skipText += "Fullscreen SKIP（$fullscreenSkipReason，未冒充通过）" }
 if ($webglSkipReason) { $skipText += "WebGL2 SKIP（$webglSkipReason，未冒充通过）" }
+if ($clipboardPermissionSkipReason) {
+    $skipText += "剪贴板权限拒绝 SKIP（$clipboardPermissionSkipReason）"
+}
 $capabilities = @("渲染、HiDPI、ResizeObserver、剪贴板、真实 Ctrl+C/V、点击输入、" +
-    "焦点隔离、单/双指触摸 pointer、IME、keyup/repeat、文件拖放、ARIA 镜像、" +
+    "焦点隔离、单/双指触摸 pointer、IME、keyup/repeat、文件拖放、ARIA 镜像、ARIA 节点激活、" +
     "焦点代理、Tab 遍历、表格 / TreeView / ListView / Tabs / ComboBox / MenuBar / " +
-    "ContextMenu / Dialog 键盘导航")
+    "ContextMenu / Dialog 键盘导航、多 canvas/runtime 隔离、非安全上下文剪贴板降级、" +
+    "开发者统一调试快照 / 按需帧统计 / 语义树标签查询、Web Tick 心跳与 Spinner/Skeleton 动画")
 if (-not $fullscreenSkipReason) { $capabilities += "Fullscreen API" }
-if (-not $webglSkipReason) { $capabilities += "可选 WebGL2 上屏" }
+  if (-not $webglSkipReason) { $capabilities += "可选 WebGL2 上屏与上下文恢复" }
 $capabilityText = $capabilities -join "、"
 if ($skipText.Count -gt 0) {
     Write-Output "[web-smoke] PASS: $capabilityText；$($skipText -join '；')"

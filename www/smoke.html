@@ -19,7 +19,7 @@
 <body>
   <canvas id="y901-canvas" width="400" height="300"></canvas>
   <script type="module">
-    import init, { y901_start, y901_clipboard_probe } from './pkg/y901_shell.js';
+    import init, { y901_start, y901_clipboard_probe } from './pkg/y901_shell.js?v=0.8.0-rc1';
 
     // 把实测到的背存储尺寸、dpr 与剪贴板缓存写进 `document.title`。
     // 动态 resize 必须靠真实渲染帧，所以由 CDP 探针按真实时间读取；
@@ -50,7 +50,7 @@
     }
 
     try {
-      await init({ module_or_path: './pkg/y901_shell_bg.wasm' });
+      await init({ module_or_path: './pkg/y901_shell_bg.wasm?v=0.8.0-rc1' });
       y901_start();
       const canvas = document.getElementById('y901-canvas');
 

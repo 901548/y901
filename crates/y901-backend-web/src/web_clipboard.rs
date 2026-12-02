@@ -112,8 +112,16 @@ fn write_out(text: &str) {
         return;
     }
     if let Some(cb) = crate::bindings::navigator_clipboard() {
-        // 返回的是 Promise；我们不等它（同步 trait），失败也只是控制台一条警告。
-        let _ = cb.write_text(text);
+        // 返回的是 Promise；我们不等它（同步 trait）。但必须挂一次性的 `catch`：
+        // 权限拒绝时 Promise 会异步 reject，忽略返回值会留下 unhandled rejection，
+        // 在严格策略下污染控制台，也会让降级验收无法区分“安静失败”和“泄漏异常”。
+        if let Ok(promise) = cb.write_text(text) {
+            let on_rejected =
+                wasm_bindgen::closure::Closure::<dyn FnMut(wasm_bindgen::JsValue)>::once_into_js(
+                    |_| {},
+                );
+            let _ = promise.catch(&on_rejected);
+        }
     }
 }
 

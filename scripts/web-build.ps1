@@ -70,7 +70,26 @@ if ($bindgenCode -ne 0) { throw "wasm-bindgen 失败（exit $bindgenCode）" }
 
 # ---- 3) 校验入口确实导出 ----
 $dts = Get-Content www\pkg\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
-foreach ($fn in 'y901_start', 'y901_font_loaded', 'y901_dispose') {
+$requiredExports = @(
+    'y901_start',
+    'y901_start_on',
+    'y901_start_ticks',
+    'y901_font_loaded',
+    'y901_font_loaded_for',
+    'y901_dispose',
+    'y901_dispose_instance',
+    'y901_tree_probe_for',
+    'y901_tree_action_for',
+    'y901_text_input_probe_for',
+    'y901_event_probe_for',
+    'y901_renderer_probe_for',
+    'y901_set_fullscreen_for',
+    'y901_fullscreen_probe_for',
+    'y901_debug_runtimes',
+    'y901_debug_set_enabled_for',
+    'y901_debug_snapshot_for'
+)
+foreach ($fn in $requiredExports) {
     if ($dts -notmatch [regex]::Escape("export function $fn")) {
         throw "pkg 缺少入口导出：$fn（见 www\pkg\y901_shell.d.ts）"
     }

@@ -21,13 +21,16 @@
     import init, {
       y901_event_probe,
       y901_start_overlays,
+      y901_tree_action_for,
       y901_tree_probe,
-    } from './pkg-a11y/y901_shell.js';
+    } from './pkg-a11y/y901_shell.js?v=0.8.0-rc1';
 
     try {
-      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm' });
+      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=0.8.0-rc1' });
       y901_start_overlays();
       window.y901TreeProbe = y901_tree_probe;
+      window.y901TreeAction = (node, action, args = 'null') =>
+        y901_tree_action_for('default', node, action, args);
       window.y901EventProbe = y901_event_probe;
       document.title = 'Y901 overlays ready';
     } catch (e) {

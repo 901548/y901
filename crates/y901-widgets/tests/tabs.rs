@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
-use y901_ui::{Color, EventResult, Modifiers, MouseButton, Pos, Size, UiEvent, UiTree};
+use y901_ui::{
+    Color, EventResult, Json, Modifiers, MouseButton, Pos, Size, UiEvent, UiTree, Widget,
+};
 use y901_widgets::tabs::Tabs;
 
 const W: u32 = 240;
@@ -128,6 +130,45 @@ fn keyboard_selection_change_marks_the_tree_for_redraw() {
         "只有选区变化标脏，Web 后端才会推新帧并发布 ARIA 镜像"
     );
     assert!(!tree.dirty().is_empty(), "方向键切换后应产生可重绘的脏区");
+}
+
+#[test]
+fn select_action_declares_and_enforces_index_argument() {
+    let (tabs, handle, _calls) = build();
+    let semantics = tabs.semantics();
+    let select = semantics
+        .actions
+        .iter()
+        .find(|action| action.name == "select")
+        .expect("Tabs 应声明 select");
+    assert_eq!(select.arg_name(), "index", "声明与处理器读取的键一致");
+    assert!(
+        select.validate_args(&Json::obj().set("index", 2)).is_ok(),
+        "合法索引应通过参数校验"
+    );
+    assert!(
+        select.validate_args(&Json::obj()).is_err(),
+        "缺少 index 必须在派发前被拒绝"
+    );
+    assert!(
+        select
+            .validate_args(&Json::obj().set("index", "2"))
+            .is_err(),
+        "字符串索引必须在派发前被拒绝"
+    );
+
+    let mut tree = UiTree::new(Box::new(tabs));
+    let soft = soft();
+    tree.layout(Size::new(W as f32, H as f32), &soft);
+    let result = tree.dispatch_to(
+        "tabs",
+        &UiEvent::Action {
+            name: "select".to_string(),
+            args: Json::obj().set("index", 2),
+        },
+    );
+    assert_eq!(result, EventResult::Redraw, "合法 select 应切换页签");
+    assert_eq!(handle.get(), 2, "处理器必须真正消费 index");
 }
 
 #[test]

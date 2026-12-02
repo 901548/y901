@@ -104,15 +104,11 @@ impl Widget for EmptyState {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        if let UiEvent::MouseUp { pos, .. } = event {
-            if self.action.is_some() && self.action_rect.contains(*pos) {
-                if let Some((_, cmd)) = self.action.as_ref() {
-                    ctx.emit_command(crate::command_with_args(cmd, y901_ui::json::Json::Null));
-                }
-                return EventResult::Redraw;
-            }
+        match event {
+            UiEvent::MouseUp { pos, .. } if self.action_rect.contains(*pos) => self.activate(ctx),
+            UiEvent::Action { name, .. } if name == "action" => self.activate(ctx),
+            _ => EventResult::Ignored,
         }
-        EventResult::Ignored
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -191,12 +187,25 @@ impl Widget for EmptyState {
         let mut s = Semantics::default()
             .exposed(true)
             // 标题人话就是名字（不再拼 id）。
-            .label(self.title.clone())
-            .action("action");
+            .label(self.title.clone());
+        if self.action.is_some() {
+            s = s.action("action");
+        }
         if let Some(d) = self.description.as_ref() {
             s = s.prop("description", d.clone());
         }
         s
+    }
+}
+
+impl EmptyState {
+    fn activate(&mut self, ctx: &mut EventCtx) -> EventResult {
+        let Some((_, cmd)) = self.action.as_ref() else {
+            return EventResult::Ignored;
+        };
+        let command = crate::command_with_args(cmd, y901_ui::json::Json::Null);
+        ctx.emit_command(command);
+        EventResult::Redraw
     }
 }
 
@@ -261,6 +270,24 @@ mod tests {
                 button: y901_ui::MouseButton::Left,
             },
         );
+        assert_eq!(ctx.commands.len(), 1);
+    }
+
+    #[test]
+    fn action_event_uses_the_same_command_path_as_the_button() {
+        let mut e = EmptyState::new("e", "t").action(
+            "创建",
+            y901_ui::Command::app("empty_state:activate", y901_ui::json::Json::Null),
+        );
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        let result = e.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "action".to_string(),
+                args: y901_ui::json::Json::Null,
+            },
+        );
+        assert_eq!(result, EventResult::Redraw);
         assert_eq!(ctx.commands.len(), 1);
     }
 }

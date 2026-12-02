@@ -464,7 +464,7 @@ impl Widget for NumberInput {
             .label(self.label.clone())
             .value(self.display_text())
             .action_spec("set_value", InputKind::Number)
-            .action_spec("step", InputKind::Number)
+            .action_spec_named("step", InputKind::Number, "delta")
             .state("value", self.value)
             .state("focused", self.focused as u32)
             // 无障碍：范围与步进是一等字段（屏幕阅读器要念 "3 / 100"）。

@@ -12,11 +12,17 @@
 //!
 //! | 级 | 在哪 | 存什么 | 作用 |
 //! |---|---|---|---|
-//! | 1 | Rust 侧 `last` | 上一帧的 RGBA | 与当前帧逐行比较 → 算出**真实脏窗口** |
+//! | 1 | Rust 侧 `last_bgra` | 上一帧的 BGRA | 与当前帧逐行比较 → 算出**真实脏窗口** |
 //! | 2 | 浏览器侧 `front: ImageData` | canvas 当前显示的内容 | 只改脏窗口，其余像素保持不动 |
 //!
-//! 两级都对上之后，静态界面每帧的上屏开销是**一次 memcmp 扫描 + 0 次 putImageData**
-//! （返回 [`UploadPlan::Skip`]），动画界面只上传真正变了的那几块。
+//! 两级都对上之后，静态界面每帧的开销是**一次 memcmp 扫描 + 零通道转换 +
+//! 0 次 putImageData**（返回 [`UploadPlan::Skip`]），动画界面只转换并上传真正
+//! 变了的那几块。
+//!
+//! **2026-12-02：增量通道转换。** 上一帧缓存改为保存软件后端原始的 BGRA，
+//! 因此可以先比较、再决定转换哪些像素：静态帧一次通道交换都不做，局部更新只转换
+//! [`UploadPlan::Rects`] 覆盖的矩形，只有首帧 / 大范围变化才整帧转换。脏区比较与
+//! 上屏计划不变，2D 与 WebGL2 共用同一份脏区结果。
 //!
 //! ## 为何**不**直接相信 `UiTree` 的脏区
 //!
@@ -44,9 +50,9 @@ use crate::webgl::WebGlRenderer;
 ///    `StageId`"，而真正的 canvas 调用无法在没有浏览器时执行。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadStages {
-    /// BGRA → RGBA 通道交换（**整帧**做完再比较）。
+    /// 本帧实际转换的 BGRA → RGBA 区域；静态跳过帧为 0。
     pub pixel_convert: Duration,
-    /// 脏窗口比较（`last` vs 当前帧的逐行扫描）。
+    /// 脏窗口比较（`last_bgra` vs 当前帧的逐行扫描）。
     pub image_alloc: Duration,
     /// `TypedArray.set(...)`（wasm 内存 → ImageData 的跨界拷贝）。
     pub pixel_copy: Duration,
@@ -241,10 +247,12 @@ pub struct Present {
     /// WebGL2 初始化失败原因（仅诊断；失败时已回退 2D）。
     #[cfg(feature = "webgl")]
     webgl_error: Option<String>,
-    /// **第一级缓存：上一帧的 RGBA**（与 canvas 上显示的内容一致）。
+    /// **第一级缓存：上一帧的 BGRA**（软件后端原始通道序）。
     ///
-    /// 空 `Vec` = 还没有有效帧（首帧、尺寸变化后），此时必须整帧上传。
-    last: Vec<u8>,
+    /// 保存 BGRA 而不是 RGBA 的目的：可以直接与软后端的当前帧比较，
+    /// 先算出真实脏区，再只把脏区做通道转换。空 `Vec` = 还没有有效帧
+    /// （首帧、尺寸变化后），此时必须整帧转换并上传。
+    last_bgra: Vec<u8>,
     /// **第二级缓存：浏览器侧的持久 `ImageData`**（canvas 的"前缓冲"）。
     ///
     /// 只改脏窗口、只把脏窗口 `putImageData` 上去，其余像素原地不动。
@@ -272,6 +280,11 @@ pub struct Present {
     ///（`&mut SoftBackend` / `&mut Present`），给它加字段会改变公开结构体的字面量
     /// 构造方式；而 `Present` 是 `WasmState` 长期持有的所有者，天然适合放统计。
     collector: render_stats::Collector,
+    /// Web 开发者调试面板是否要求**逐帧强制采样**。
+    ///
+    /// 与 `Y901_RENDER_STATS` 相互独立：浏览器里通常拿不到进程环境变量，
+    /// 调试 API 通过这个开关按需采集，关闭后恢复为零开销路径。
+    debug_stats: bool,
 }
 
 impl Present {
@@ -298,7 +311,7 @@ impl Present {
             webgl,
             #[cfg(feature = "webgl")]
             webgl_error,
-            last: Vec::new(),
+            last_bgra: Vec::new(),
             front: None,
             front_size: (0, 0),
             scratch: Vec::new(),
@@ -307,6 +320,7 @@ impl Present {
             uploaded_frames: 0,
             present_calls: 0,
             collector: render_stats::Collector::new(BackendKind::Web),
+            debug_stats: false,
         }
     }
 
@@ -318,7 +332,17 @@ impl Present {
 
     /// 每帧开始（统计关闭时不分配、不读时钟）。
     pub fn stats_begin_frame(&mut self) {
-        self.collector.begin_frame();
+        self.collector.begin_frame_with(self.debug_stats);
+    }
+
+    /// 开关开发者调试采样。
+    ///
+    /// 关闭时丢弃尚未取走的半帧数据，避免调试面板把上一轮采样当成当前值。
+    pub fn set_debug_stats(&mut self, on: bool) {
+        self.debug_stats = on;
+        if !on {
+            self.collector.discard();
+        }
     }
 
     /// 统计是否开启（**本帧**是否要打点）。
@@ -393,7 +417,25 @@ impl Present {
     /// WebGL2 初始化失败原因（成功或未启用 feature 时为 `None`）。
     #[cfg(feature = "webgl")]
     pub fn webgl_error(&self) -> Option<&str> {
-        self.webgl_error.as_deref()
+        self.webgl
+            .as_ref()
+            .and_then(WebGlRenderer::error)
+            .or(self.webgl_error.as_deref())
+    }
+
+    /// WebGL2 上下文事件信号句柄（初始化失败或未启用 feature 时为 `None`）。
+    ///
+    /// 监听器只记录丢失/恢复计数；真正的资源重建发生在上屏路径，
+    /// 避免 DOM 回调借用 `WasmState`。
+    #[cfg(feature = "webgl")]
+    pub fn webgl_context_signals(&self) -> Option<crate::webgl::WebGlContextSignals> {
+        self.webgl.as_ref().map(WebGlRenderer::signals)
+    }
+
+    /// WebGL2 上下文状态快照（初始化失败或未启用 feature 时为 `None`）。
+    #[cfg(feature = "webgl")]
+    pub fn webgl_context_status(&self) -> Option<crate::webgl::WebGlContextStatus> {
+        self.webgl.as_ref().map(WebGlRenderer::context_status)
     }
 
     /// **整帧上屏**（保留旧入口；内部走 [`Self::present_dirty`] 的整帧分支）。
@@ -418,21 +460,26 @@ impl Present {
         self.present_calls = self.present_calls.saturating_add(1);
         let on = self.collector.enabled();
 
-        // ---- 1) BGRA → RGBA（复用缓冲，零分配）----
-        let t = render_stats::mark(on);
+        // ---- 1) 先在 BGRA 上比较脏窗口（不做任何通道转换）----
         let need = (w as usize) * (h as usize) * 4;
         if self.scratch.len() != need {
             self.scratch.resize(need, 0);
         }
-        bgra_to_rgba_into(pixels, &mut self.scratch, need);
-        let convert = render_stats::since(t).unwrap_or_default();
-
-        // ---- 2) 脏窗口比较（与上一帧）----
         let t = render_stats::mark(on);
         // 尺寸变了、或还没有有效上一帧 ⇒ 无法比较 ⇒ 整帧。
-        let usable_prev = self.last.len() == need && need > 0;
+        //
+        // WebGL 上下文丢失/恢复后，canvas 上的纹理和 GPU 资源都不可信：
+        // 即使 CPU 像素没变，也必须丢弃上一帧缓存并整帧重传。
+        #[cfg(feature = "webgl")]
+        let webgl_recovering = self
+            .webgl
+            .as_ref()
+            .is_some_and(WebGlRenderer::needs_full_upload);
+        #[cfg(not(feature = "webgl"))]
+        let webgl_recovering = false;
+        let usable_prev = self.last_bgra.len() == need && need > 0 && !webgl_recovering;
         let damage = if usable_prev && self.front_size == (w, h) {
-            damage_rects(&self.last, &self.scratch, w, h)
+            damage_rects(&self.last_bgra, pixels, w, h)
         } else {
             Vec::new()
         };
@@ -449,13 +496,18 @@ impl Present {
             record_upload(
                 self.collector.stats_mut(),
                 UploadStages {
-                    pixel_convert: convert,
+                    pixel_convert: Duration::ZERO,
                     image_alloc: compare,
                     ..Default::default()
                 },
             );
             return plan;
         }
+
+        // ---- 2) 只转换本帧真正要上传的像素 ----
+        let t = render_stats::mark(on);
+        convert_upload_into(pixels, &mut self.scratch, w, &plan);
+        let convert = render_stats::since(t).unwrap_or_default();
 
         #[cfg(feature = "webgl")]
         if let Some(webgl) = self.webgl.as_mut() {
@@ -471,12 +523,12 @@ impl Present {
             if uploaded {
                 // WebGL 的第一帧也要记住尺寸，后续帧才能用真实脏窗口。
                 self.front_size = (w, h);
-                commit_last(&mut self.last, &self.scratch, w, &plan);
+                commit_last_bgra(&mut self.last_bgra, pixels, w, &plan);
                 self.last_upload = plan.clone();
                 self.uploaded_frames = self.uploaded_frames.saturating_add(1);
             } else {
                 // 上下文丢失 / 上传失败：下一帧强制整帧重建。
-                self.last.clear();
+                self.last_bgra.clear();
             }
 
             let pixels_uploaded = if uploaded {
@@ -543,7 +595,7 @@ impl Present {
         let blit = render_stats::since(t).unwrap_or_default();
 
         // ---- 5) 更新第一级缓存（必须与 canvas 上现在显示的内容一致）----
-        commit_last(&mut self.last, &self.scratch, w, &plan);
+        commit_last_bgra(&mut self.last_bgra, pixels, w, &plan);
         self.last_upload = plan.clone();
         self.uploaded_frames = self.uploaded_frames.saturating_add(1);
 
@@ -564,15 +616,30 @@ impl Present {
     }
 }
 
-fn commit_last(last: &mut Vec<u8>, scratch: &[u8], w: u32, plan: &UploadPlan) {
+fn commit_last_bgra(last: &mut Vec<u8>, pixels: &[u8], w: u32, plan: &UploadPlan) {
     match plan {
         UploadPlan::Full => {
             last.clear();
-            last.extend_from_slice(scratch);
+            last.extend_from_slice(pixels);
         }
         UploadPlan::Rects(rects) => {
             for r in rects {
-                copy_rect_into(scratch, last, w, *r);
+                copy_rect_into(pixels, last, w, *r);
+            }
+        }
+        UploadPlan::Skip => {}
+    }
+}
+
+/// 按上屏计划做最小范围的 BGRA → RGBA 转换。
+///
+/// `Skip` 必须保持目标缓冲一字节都不动：静态帧的 CPU 成本应只剩脏区比较。
+fn convert_upload_into(src: &[u8], dst: &mut [u8], w: u32, plan: &UploadPlan) {
+    match plan {
+        UploadPlan::Full => bgra_to_rgba_into(src, dst, dst.len()),
+        UploadPlan::Rects(rects) => {
+            for r in rects {
+                bgra_rect_to_rgba_into(src, dst, w, *r);
             }
         }
         UploadPlan::Skip => {}
@@ -641,11 +708,35 @@ pub fn bgra_to_rgba(src: &[u8], _w: u32, _h: u32) -> Vec<u8> {
 /// 与 [`bgra_to_rgba`] 的区别：不分配。上屏每帧都跑，`Vec::with_capacity` 也是分配。
 fn bgra_to_rgba_into(src: &[u8], dst: &mut [u8], need: usize) {
     let n = need.min(dst.len()).min(src.len()) / 4 * 4;
+    bgra_row_to_rgba_into(&src[..n], &mut dst[..n]);
+}
+
+/// 把一块**同一行内**的 BGRA 字节串转换成 RGBA。
+///
+/// 抽出来的原因：整帧转换与脏矩形转换共用同一条通道交换逻辑，
+/// 避免"整帧是对的、局部却把 B/R 写反"这种只会在浏览器里暴露的问题。
+#[inline]
+fn bgra_row_to_rgba_into(src: &[u8], dst: &mut [u8]) {
+    let n = src.len().min(dst.len()) / 4 * 4;
     for i in (0..n).step_by(4) {
         dst[i] = src[i + 2]; // R ← B
         dst[i + 1] = src[i + 1]; // G
         dst[i + 2] = src[i]; // B ← R
         dst[i + 3] = src[i + 3]; // A
+    }
+}
+
+/// 只转换一个脏矩形；矩形外的目标字节保持原样。
+fn bgra_rect_to_rgba_into(src: &[u8], dst: &mut [u8], w: u32, r: PixelRect) {
+    let stride = w as usize * 4;
+    let row_bytes = r.w as usize * 4;
+    for dy in 0..r.h as usize {
+        let y = r.y as usize + dy;
+        let start = y * stride + r.x as usize * 4;
+        bgra_row_to_rgba_into(
+            &src[start..start + row_bytes],
+            &mut dst[start..start + row_bytes],
+        );
     }
 }
 
@@ -686,6 +777,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 增量转换只能改脏矩形；矩形外的目标字节必须保持原样。
+    ///
+    /// 这条测试保护的是本轮优化的核心收益：局部更新不应退化成整帧通道交换。
+    #[test]
+    fn dirty_rect_conversion_only_touches_the_rect() {
+        let w = 4u32;
+        let h = 3u32;
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for (i, byte) in src.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let mut dst = vec![0xAAu8; src.len()];
+        let rect = PixelRect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 1,
+        };
+        convert_upload_into(&src, &mut dst, w, &UploadPlan::Rects(vec![rect]));
+
+        let stride = w as usize * 4;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let offset = y * stride + x * 4;
+                let inside = y == 1 && (1..3).contains(&x);
+                if inside {
+                    assert_eq!(
+                        &dst[offset..offset + 4],
+                        &[
+                            src[offset + 2],
+                            src[offset + 1],
+                            src[offset],
+                            src[offset + 3]
+                        ],
+                        "脏矩形内必须完成 BGRA→RGBA"
+                    );
+                } else {
+                    assert_eq!(&dst[offset..offset + 4], &[0xAA; 4], "脏矩形外不得被转换");
+                }
+            }
+        }
+    }
+
+    /// 跳过帧连通道交换都不能做。
+    #[test]
+    fn skip_plan_does_not_convert_any_pixel() {
+        let src = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut dst = vec![0xAAu8; src.len()];
+        convert_upload_into(&src, &mut dst, 2, &UploadPlan::Skip);
+        assert_eq!(dst, vec![0xAA; src.len()]);
+    }
+
+    /// 整帧计划与旧的整帧转换结果完全一致。
+    #[test]
+    fn full_plan_matches_the_existing_full_conversion() {
+        let src: Vec<u8> = (0..48).map(|i| (i * 7 % 251) as u8).collect();
+        let mut dst = vec![0xAAu8; src.len()];
+        convert_upload_into(&src, &mut dst, 4, &UploadPlan::Full);
+        assert_eq!(dst, bgra_to_rgba(&src, 4, 3));
+    }
+
+    /// 第一级缓存保留 BGRA，并且增量更新只覆盖脏矩形。
+    #[test]
+    fn bgra_cache_updates_only_damaged_rects() {
+        let w = 4u32;
+        let mut previous = vec![0u8; 48];
+        let mut current = previous.clone();
+        current[w as usize * 4 + 4] = 77; // (x=1, y=1) 的 B 通道
+        let rect = PixelRect {
+            x: 1,
+            y: 1,
+            w: 1,
+            h: 1,
+        };
+        commit_last_bgra(&mut previous, &current, w, &UploadPlan::Rects(vec![rect]));
+        assert_eq!(&previous[20..24], &[77, 0, 0, 0]);
+        assert!(previous[..20].iter().all(|b| *b == 0));
+        assert!(previous[24..].iter().all(|b| *b == 0));
     }
 
     // ---- 上屏四段的统计映射（RenderStats A 阶段第 5 步）----

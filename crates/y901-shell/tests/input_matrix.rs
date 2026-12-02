@@ -150,7 +150,7 @@ fn build(name: &str) -> Box<dyn Widget> {
             Box::new(l)
         }
         "ScrollView" => Box::new(ScrollView::new("w", Box::new(TextLabel::new("k", "内容")))),
-        "ContextMenu" => Box::new(ContextMenu::new("w", vec!["x".into()])),
+        "ContextMenu" => Box::new(ContextMenu::new("w", vec!["x".into()]).on_select(|_, _| {})),
         "SplitView" => Box::new(SplitView::new(
             "w",
             y901_ui::Axis::Horizontal,
@@ -166,9 +166,17 @@ fn build(name: &str) -> Box<dyn Widget> {
         "TextLabel" => Box::new(TextLabel::new("w", "文字")),
         "Badge" => Box::new(Badge::new("w", "新")),
         "ProgressBar" => Box::new(ProgressBar::new("w", 0.3)),
-        "Alert" => Box::new(Alert::new("w", AlertKind::Warning, "注意")),
-        "EmptyState" => Box::new(EmptyState::new("w", "空")),
-        "ErrorState" => Box::new(ErrorState::new("w", "错")),
+        "Alert" => Box::new(Alert::new("w", AlertKind::Warning, "注意").on_dismiss(
+            y901_ui::Command::app("alert:dismiss", y901_ui::json::Json::Null),
+        )),
+        "EmptyState" => Box::new(EmptyState::new("w", "空").action(
+            "创建",
+            y901_ui::Command::app("empty_state:create", y901_ui::json::Json::Null),
+        )),
+        "ErrorState" => Box::new(ErrorState::new("w", "错").action(
+            "重试",
+            y901_ui::Command::app("error_state:retry", y901_ui::json::Json::Null),
+        )),
         "Image" => Box::new(Image::from_rgba("w", 2, 2, &[0u8; 16])),
         "Spinner" => Box::new(Spinner::new("w")),
         "Popover" => Box::new(Popover::new("w", Rect::ZERO, || {
