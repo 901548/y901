@@ -87,12 +87,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetCursor, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MSG, PM_REMOVE, QS_ALLINPUT, SW_SHOW, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MSG, PM_REMOVE, QS_ALLINPUT, SW_SHOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -100,7 +100,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use y901_runtime::{Options, RawEvent};
-use y901_ui::{Cursor, Key, Modifiers, MouseButton, Pos, Size, UiTree};
+use y901_ui::{Cursor, Key, Modifiers, MouseButton, PopupHosting, Pos, Size, UiTree};
 
 use crate::backend::D3dBackend;
 use crate::ime::{handle_ime_message, ImeAction, ImeState};
@@ -160,6 +160,8 @@ struct WindowShared {
     fullscreen: bool,
     /// 全屏下按 Esc：wndproc 置位，`wait_events`（`&mut self`）消费。
     want_exit_fs: bool,
+    /// 主窗口失焦：只关闭由原生表面托管的非模态浮层。
+    dismiss_native_popups: bool,
     /// **DPI 变化待处理标记**：`wndproc` 在 `WM_DPICHANGED` 时写入新 DPI，
     /// `after_frame`（拿得到 `&mut self` + `tree`）用 `take()` 消费 —— **只触发一次**。
     ///
@@ -183,6 +185,7 @@ impl WindowShared {
             char_filter: None,
             fullscreen: false,
             want_exit_fs: false,
+            dismiss_native_popups: false,
             ime: ImeState::default(),
         }
     }
@@ -246,7 +249,7 @@ fn with_shared<R>(hwnd: HWND, default: R, f: impl FnOnce(&mut WindowShared) -> R
     })
 }
 
-fn push(hwnd: HWND, ev: RawEvent) {
+pub(crate) fn push(hwnd: HWND, ev: RawEvent) {
     with_table(|map| {
         if let Some(shared) = map.get_mut(&(hwnd as isize)) {
             shared.queue.push(ev);
@@ -258,7 +261,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn modifiers() -> Modifiers {
+pub(crate) fn modifiers() -> Modifiers {
     // SAFETY：`GetKeyState` 是 user32 的查询函数，无指针参数、无可失败前置条件；
     // 它读的是**调用线程**的键盘状态队列，所以必须在本 GUI 线程调用（跨线程读到的是别的队列）。
     // 违反后果：跨线程读到错误/恒为 0 的状态 —— 修饰键永远不放映，界面表现为按键行为异常。
@@ -567,7 +570,7 @@ fn create_time_dpi_scale() -> f32 {
 /// 与 `create_inner` 里的内联分支保持一致：`Y901_FONT=self` 用自研引擎，否则用 DirectWrite。
 /// 抽成函数是为了让 **运行期 `set_font`（DPI 变化）** 也能重建软后端的引擎 ——
 /// 旧实现只重建 D3D 的，软后端在 DPI 变化后仍用旧字号（且 `set_font` 会直接返回 Err）。
-fn build_soft_font_engine(
+pub(crate) fn build_soft_font_engine(
     family: &str,
     size: f32,
 ) -> Result<(Box<dyn crate::backend::font::FontEngine>, y901_ui::Size), String> {
@@ -624,6 +627,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let h = ((lparam as u32) >> 16) & 0xFFFF;
             with_shared(hwnd, (), |shared| shared.size = (w, h));
             push(hwnd, RawEvent::Resize { w, h });
+            0
+        }
+        WM_ACTIVATE => {
+            if (wparam as u32 & 0xFFFF) == WA_INACTIVE {
+                with_shared(hwnd, (), |shared| shared.dismiss_native_popups = true);
+            }
             0
         }
         // **DPI 变化**（拖窗口到另一个显示器）。
@@ -911,6 +920,12 @@ pub struct Window {
     /// 否则“启动时乘、运行期改字号不乘”会让 125% 下的字号突然变小。
     /// 由 `create_inner` 初始化，**仅 `WM_DPICHANGED` 处理中更新**。
     dpi_scale: f32,
+    /// 原生弹层表面；没有浮层越出客户区时保持 `None`。
+    popup_surface: Option<crate::popup_surface::NativePopupSurface>,
+    /// 当前主题副本，供新建原生弹层时的离屏渲染器使用。
+    popup_theme: y901_ui::theme::Theme,
+    /// 当前**物理字号**字体副本，供新建原生弹层时的离屏渲染器使用。
+    popup_font: y901_runtime::FontConfig,
     /// **UIA 无障碍桥**（feature `a11y`）。
     ///
     /// 必须在 `ShowWindow` **之前**建立（`accesskit_windows` 的硬约束），
@@ -1191,6 +1206,9 @@ impl Window {
                 base_font_size,
                 font_family,
                 dpi_scale,
+                popup_surface: None,
+                popup_theme: theme,
+                popup_font: font.clone(),
                 #[cfg(feature = "a11y")]
                 a11y,
                 #[cfg(feature = "a11y")]
@@ -1365,13 +1383,19 @@ impl Window {
     /// 副作用：主题字段更新。**全量重绘需要调用方做**
     /// （`UiTree::invalidate_all`）——窗口不认识 UI 树。
     pub fn set_theme(&mut self, theme: y901_ui::theme::Theme) -> Result<(), String> {
-        if let Some(soft) = self.soft.as_mut() {
-            return soft.set_theme(theme);
+        let result = if let Some(soft) = self.soft.as_mut() {
+            soft.set_theme(theme)
+        } else {
+            match self.backend.as_mut() {
+                Some(b) => b.set_theme(theme),
+                None => Err("渲染后端尚未就绪".to_string()),
+            }
+        };
+        if result.is_ok() {
+            self.popup_theme = theme;
+            self.popup_surface = None;
         }
-        match self.backend.as_mut() {
-            Some(b) => b.set_theme(theme),
-            None => Err("渲染后端尚未就绪".to_string()),
-        }
+        result
     }
 
     /// 运行时切换字体（转发到后端）。
@@ -1388,7 +1412,7 @@ impl Window {
             font.family(),
             physical_font_size(font.size(), self.dpi_scale),
         );
-        match self.backend.as_mut() {
+        let result = match self.backend.as_mut() {
             Some(b) => b.set_font(&physical),
             // **软后端（`Y901_FORCE_SOFT=1`）也必须走这条路径**：两个后端互斥，
             // 旧实现只处理 `backend`，导致纯 CPU 模式下任何 `set_font`（含 DPI 校准）
@@ -1402,7 +1426,12 @@ impl Window {
                 }
                 None => Err("渲染后端尚未就绪".to_string()),
             },
+        };
+        if result.is_ok() {
+            self.popup_font = physical;
+            self.popup_surface = None;
         }
+        result
     }
 
     /// **应用一个新的 DPI 缩放比**：重建字体引擎 + 同步两个后端的 scale。
@@ -1431,6 +1460,12 @@ impl Window {
     #[doc(hidden)]
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// 当前原生弹层表面的 HWND（集成测试/诊断用）。
+    #[doc(hidden)]
+    pub fn native_popup_hwnd_for_test(&self) -> Option<HWND> {
+        self.popup_surface.as_ref().map(|surface| surface.hwnd())
     }
 
     /// 窗口句柄的**平台无关包装**（业务与组件只能拿到这个）。
@@ -1577,6 +1612,8 @@ impl Window {
                 self.soft_stats.begin_frame();
                 self.soft_stats.mark_skipped();
             }
+            // 主窗口没有像素变化，但窗口可能被拖动/DPI 变化：弹层表面仍需跟位。
+            self.sync_native_popup(tree, false);
             return Ok(());
         }
         if self.soft.is_some() {
@@ -1615,52 +1652,114 @@ impl Window {
                 .record(rs::StageId::PresentBlocking, t_present);
             // 软路径没有 GPU 图集上传、没有实例化绘制（`finish` 统一写 0）。
             self.soft_stats.finish();
+            self.sync_native_popup(tree, true);
             return Ok(());
         }
-        let Some(backend) = self.backend.as_mut() else {
-            return Ok(());
-        };
-        // ---- 分阶段统计：每帧开头重置（失败帧的残留不会带到下一帧）----
-        backend.stats_begin_frame();
-        // `render_prepare` 起点：脏区规划之前（含 `begin()` 的清实例/清裁剪栈）。
-        let t_prepare = backend.stats_mark();
+        {
+            let Some(backend) = self.backend.as_mut() else {
+                return Ok(());
+            };
+            // ---- 分阶段统计：每帧开头重置（失败帧的残留不会带到下一帧）----
+            backend.stats_begin_frame();
+            // `render_prepare` 起点：脏区规划之前（含 `begin()` 的清实例/清裁剪栈）。
+            let t_prepare = backend.stats_mark();
 
-        // 必须在 tree.render 之前取脏区（render 会清空它）
-        let dirty = tree.dirty();
-        // 按**列表**传给后端：不相邻的脏区不能合并成包围盒
-        // （包围盒会把中间空隙也清掉，而 CPU 侧剪枝已经跳过了那些节点）。
-        let rects = plan_dirty_rects(dirty);
-        let was_full = dirty.is_full();
-        if rects.is_none() && !was_full {
-            // 脏区碎片化（> MAX_DIRTY_RECTS）：升级为整窗重绘，
-            // 并重新标脏以保证所有节点都被画。
-            tree.invalidate_all();
-        }
-        let (rect_count, damaged_px) =
-            dirty_stats(rects.as_deref(), rects.is_none(), self.viewport);
-        backend.set_dirty_bounds(rects);
-        backend.begin();
-        backend.stats_record(
-            y901_runtime::render_stats::StageId::RenderPrepare,
-            t_prepare,
-        );
-        backend.stats_dirty(rect_count, damaged_px);
+            // 必须在 tree.render 之前取脏区（render 会清空它）
+            let dirty = tree.dirty();
+            // 按**列表**传给后端：不相邻的脏区不能合并成包围盒
+            // （包围盒会把中间空隙也清掉，而 CPU 侧剪枝已经跳过了那些节点）。
+            let rects = plan_dirty_rects(dirty);
+            let was_full = dirty.is_full();
+            if rects.is_none() && !was_full {
+                // 脏区碎片化（> MAX_DIRTY_RECTS）：升级为整窗重绘，
+                // 并重新标脏以保证所有节点都被画。
+                tree.invalidate_all();
+            }
+            let (rect_count, damaged_px) =
+                dirty_stats(rects.as_deref(), rects.is_none(), self.viewport);
+            backend.set_dirty_bounds(rects);
+            backend.begin();
+            backend.stats_record(
+                y901_runtime::render_stats::StageId::RenderPrepare,
+                t_prepare,
+            );
+            backend.stats_dirty(rect_count, damaged_px);
 
-        // `command_gen` 起点：`tree.render()` 之前。
-        // **语义是混合的**：含实例生成 + 图片纹理上传 + 字形按需光栅化 + 纹理引用计数。
-        let t_command = backend.stats_mark();
-        tree.render(backend);
-        backend.stats_record(y901_runtime::render_stats::StageId::CommandGen, t_command);
-        let (w, h) = self.viewport;
-        // SAFETY：`backend` 与 `self.hwnd` 都来自同一个 `Window`，`w`/`h` 取自当前客户区；
-        // `present` 内部会重新校验设备状态，失败时返回 HRESULT 而不是 UB。
-        // 违反后果：若在窗口已销毁后 present，交换链仍持有失效的 HWND —— 表现为黑屏或 Present 失败。
-        unsafe {
-            // **上屏失败要传上去**（设备丢失且重建失败 = 这个窗口已无法正常渲染）。
-            // `Ok(visible)` 的 `false` 只表示"被遮挡"，**不是失败**，不应影响控制流。
-            let _visible = backend.present(self.hwnd, w, h, sync_interval)?;
+            // `command_gen` 起点：`tree.render()` 之前。
+            // **语义是混合的**：含实例生成 + 图片纹理上传 + 字形按需光栅化 + 纹理引用计数。
+            let t_command = backend.stats_mark();
+            tree.render(backend);
+            backend.stats_record(y901_runtime::render_stats::StageId::CommandGen, t_command);
+            let (w, h) = self.viewport;
+            // SAFETY：`backend` 与 `self.hwnd` 都来自同一个 `Window`，`w`/`h` 取自当前客户区；
+            // `present` 内部会重新校验设备状态，失败时返回 HRESULT 而不是 UB。
+            // 违反后果：若在窗口已销毁后 present，交换链仍持有失效的 HWND —— 表现为黑屏或 Present 失败。
+            unsafe {
+                // **上屏失败要传上去**（设备丢失且重建失败 = 这个窗口已无法正常渲染）。
+                // `Ok(visible)` 的 `false` 只表示"被遮挡"，**不是失败**，不应影响控制流。
+                let _visible = backend.present(self.hwnd, w, h, sync_interval)?;
+            }
         }
+        self.sync_native_popup(tree, true);
         Ok(())
+    }
+
+    /// 同步原生弹层表面与 `UiTree` 的当前状态。
+    ///
+    /// 无原生弹层 → 销毁旧表面；id 变化 → 重建；同一浮层 → 跟位并按需重绘。
+    /// 创建或渲染失败时回退到窗口内 Overlay，而不是让整个应用退出。
+    fn sync_native_popup(&mut self, tree: &mut UiTree, repaint: bool) {
+        let Some(desired) = tree.native_popup_surface() else {
+            self.popup_surface = None;
+            return;
+        };
+
+        let recreate = match self.popup_surface.as_ref() {
+            Some(surface) => surface.id() != desired.id,
+            None => true,
+        };
+        if recreate {
+            self.popup_surface = None;
+            let opened = crate::popup_surface::NativePopupSurface::open(
+                self.hwnd,
+                desired.id.clone(),
+                desired.rect,
+                self.soft.is_some(),
+                self.popup_font.clone(),
+                self.dpi_scale,
+                self.popup_theme,
+            );
+            match opened {
+                Ok(surface) => self.popup_surface = Some(surface),
+                Err(err) => {
+                    self.fallback_native_popups(tree, err);
+                    return;
+                }
+            }
+        }
+
+        let Some(surface) = self.popup_surface.as_mut() else {
+            return;
+        };
+        if let Err(err) = surface.set_rect(self.hwnd, desired.rect) {
+            self.popup_surface = None;
+            self.fallback_native_popups(tree, err);
+            return;
+        }
+        if repaint {
+            if let Err(err) = surface.render(tree) {
+                self.popup_surface = None;
+                self.fallback_native_popups(tree, err);
+            }
+        }
+    }
+
+    /// 原生表面不可用时退回窗口内 Overlay，保证 UI 仍可见、可交互。
+    fn fallback_native_popups(&mut self, tree: &mut UiTree, err: String) {
+        eprintln!("[y901] 原生弹层表面不可用，回退窗口内 Overlay：{err}");
+        self.popup_surface = None;
+        tree.set_popup_hosting(PopupHosting::InWindow);
+        tree.invalidate_all();
     }
 
     /// 回读当前后备缓冲（BGRA），供像素数学验证使用。
@@ -1808,6 +1907,8 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // 弹层表面依赖主窗口句柄，必须先于主后端与 HWND 释放。
+        self.popup_surface = None;
         // 先释放后端（D3D11 设备 / 交换链 / COM 引用）。
         self.backend = None;
         // **兜底：异常路径下 HWND 可能还在**。
@@ -2153,7 +2254,7 @@ impl y901_runtime::Presenter for Window {
 ///
 /// 为什么留在这里而不在 `y901-render`：这是 **Windows 的上屏手段**，
 /// 渲染层只负责画像素（`SoftBackend::pixels()`），上屏归各平台。
-fn gdi_present(hwnd: HWND, pixels: &[u8], width: u32, height: u32) {
+pub(crate) fn gdi_present(hwnd: HWND, pixels: &[u8], width: u32, height: u32) {
     use windows_sys::Win32::Graphics::Gdi::{
         GetDC, ReleaseDC, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         SRCCOPY,
@@ -2328,6 +2429,181 @@ mod present_sync_tests {
     }
 }
 
+#[cfg(test)]
+mod device_rebuild_image_tests {
+    use super::*;
+    use y901_widgets::image::Image;
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct Scene {
+        rect: y901_ui::Rect,
+        child: Option<Image>,
+    }
+
+    impl y901_ui::Widget for Scene {
+        fn id(&self) -> &str {
+            "scene"
+        }
+        fn measure(
+            &mut self,
+            _m: &dyn y901_ui::TextMetrics,
+            c: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            c.constrain(y901_ui::Size::new(c.max.w, c.max.h))
+        }
+        fn arrange(
+            &mut self,
+            r: y901_ui::Rect,
+            m: &dyn y901_ui::TextMetrics,
+            cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = r;
+            if let Some(child) = self.child.as_mut() {
+                child.arrange(r, m, cache);
+            }
+        }
+        fn rect(&self) -> y901_ui::Rect {
+            self.rect
+        }
+        fn event(
+            &mut self,
+            _c: &mut y901_ui::EventCtx,
+            _e: &y901_ui::UiEvent,
+        ) -> y901_ui::EventResult {
+            y901_ui::EventResult::Ignored
+        }
+        fn render(&mut self, ctx: &mut dyn y901_ui::RenderCtx) {
+            if let Some(child) = self.child.as_mut() {
+                child.render(ctx);
+            }
+        }
+        fn semantics(&self) -> y901_ui::Semantics {
+            y901_ui::Semantics::default()
+        }
+    }
+
+    fn skip_no_d3d(reason: &str) {
+        let path = std::env::temp_dir().join("y901-test-skips.txt");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "SKIP: device rebuild image: {reason}");
+        }
+        eprintln!("SKIP: device rebuild image: {reason}");
+    }
+
+    fn snapshot_green_pixel(window: &mut Window, tree: &mut UiTree) -> Option<(u8, u8, u8)> {
+        tree.invalidate_all();
+        window.request_snapshot();
+        window.render(tree);
+        let (pixels, w, h) = window.take_snapshot()?;
+        let i = (((h / 2) * w + w / 2) * 4) as usize;
+        Some((pixels[i + 2], pixels[i + 1], pixels[i]))
+    }
+
+    /// 设备重建后，控件缓存的 `TextureId` 必须仍然有效，图片不能消失。
+    ///
+    /// 旧行为：`Gfx::rebuild` 清空 `images`，但 `Image` 只在首次渲染上传纹理，
+    /// 之后一直复用缓存句柄 → 重建后 `draw_image` 找不到纹理，图片永久空白。
+    #[test]
+    fn image_survives_device_rebuild_with_same_texture_id() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+        let options = y901_runtime::Options::new("device rebuild image".to_string(), 320, 200);
+        let mut window = match Window::create(&options) {
+            Ok(w) => w,
+            Err(err) => {
+                skip_no_d3d(&format!("无法创建 D3D11 窗口：{err}"));
+                return;
+            }
+        };
+        let mut tree = UiTree::new(Box::new(Scene {
+            rect: y901_ui::Rect::ZERO,
+            child: Some(Image::from_rgba("green", 2, 2, &[0, 220, 0, 255].repeat(4))),
+        }));
+        window.resize(&mut tree);
+
+        let before = snapshot_green_pixel(&mut window, &mut tree).unwrap_or_else(|| {
+            panic!("重建前快照失败");
+        });
+        assert!(
+            before.1 > 180 && before.0 < 40 && before.2 < 40,
+            "重建前应看到绿色图片，实际 {before:?}"
+        );
+        let hwnd = window.hwnd();
+        let (w, h) = window.viewport();
+        let backend = window.backend.as_mut().expect("D3D11 后端");
+        assert_eq!(backend.gfx.image_count(), 1, "应已上传一张图片纹理");
+
+        unsafe { backend.gfx.rebuild(hwnd, w, h) }.expect("设备重建");
+        assert_eq!(
+            backend.gfx.image_count(),
+            1,
+            "设备重建后图片条目必须保留（同一 TextureId）"
+        );
+
+        let after = snapshot_green_pixel(&mut window, &mut tree)
+            .unwrap_or_else(|| panic!("重建后快照失败"));
+        assert!(
+            after.1 > 180 && after.0 < 40 && after.2 < 40,
+            "设备重建后同一 Image 仍应画出绿色（旧实现的缓存 TextureId 会失效），实际 {after:?}"
+        );
+    }
+
+    /// 共享纹理的设备重建语义：id、尺寸、CPU 阴影与引用计数都必须原样保留。
+    #[test]
+    fn shared_texture_refcount_and_content_survive_device_rebuild() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+        let options =
+            y901_runtime::Options::new("device rebuild shared image".to_string(), 160, 120);
+        let mut window = match Window::create(&options) {
+            Ok(w) => w,
+            Err(err) => {
+                skip_no_d3d(&format!("无法创建 D3D11 窗口：{err}"));
+                return;
+            }
+        };
+        let hwnd = window.hwnd();
+        let (w, h) = window.viewport();
+        let backend = window.backend.as_mut().expect("D3D11 后端");
+        let rgba = [7, 8, 9, 255].repeat(4);
+        let id = unsafe { backend.gfx.upload_image(2, 2, &rgba) };
+        assert!(id > 0, "上传应返回有效 id");
+        backend.gfx.retain_image(id);
+        assert_eq!(backend.gfx.image_refcount(id), Some(2));
+
+        unsafe { backend.gfx.rebuild(hwnd, w, h) }.expect("设备重建");
+        assert_eq!(backend.gfx.image_count(), 1);
+        assert_eq!(
+            backend.gfx.image_refcount(id),
+            Some(2),
+            "引用计数不能因设备重建被重置"
+        );
+        assert!(
+            backend.gfx.image(id).is_some(),
+            "重建后同一 TextureId 必须能取到 GPU 纹理"
+        );
+        assert_eq!(
+            backend.gfx.image_cpu_bytes(id),
+            Some(16),
+            "CPU 阴影应保留完整 2×2 RGBA"
+        );
+
+        backend.gfx.release_image(id);
+        assert_eq!(backend.gfx.image_refcount(id), Some(1));
+        backend.gfx.release_image(id);
+        assert_eq!(backend.gfx.image_count(), 0, "引用归零后应释放");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WindowBackend：把平台差异藏在这里
 // ---------------------------------------------------------------------------
@@ -2436,6 +2712,12 @@ impl y901_runtime::window::WindowBackend for Window {
     /// 因为快照必须拿到一帧**完整**的像素。这个调用改变了 `tree` 的脏区状态，
     /// 所以它不能放在渲染之后。
     fn after_frame(&mut self, tree: &mut UiTree, host: &mut dyn y901_runtime::Host) {
+        let dismiss_native_popups = with_shared(self.hwnd, false, |shared| {
+            std::mem::replace(&mut shared.dismiss_native_popups, false)
+        });
+        if dismiss_native_popups {
+            tree.close_native_popups();
+        }
         if let Some((x, y)) = host.ime_position(tree) {
             self.set_ime_position(x, y);
         }

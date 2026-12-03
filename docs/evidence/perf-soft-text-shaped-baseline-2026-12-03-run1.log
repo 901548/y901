@@ -1,0 +1,35 @@
+   Compiling libm v0.2.16
+   Compiling unicode-properties v0.1.5
+   Compiling unicode-bidi-mirroring v0.4.0
+   Compiling log v0.4.34
+   Compiling unicode-ccc v0.4.0
+   Compiling bytemuck v1.25.2
+   Compiling smallvec v1.16.6
+   Compiling core_maths v0.1.1
+   Compiling ttf-parser v0.25.1
+   Compiling rustybuzz v0.20.1
+   Compiling y901-render v0.9.0 (F:\Y901\crates\y901-render)
+warning: function `draw_frame` is never used
+  --> crates\y901-render\tests\soft_text_perf.rs:56:4
+   |
+56 | fn draw_frame(soft: &mut SoftBackend, clip: bool) {
+   |    ^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-render` (test "soft_text_perf") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 6.75s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 4 tests
+[soft-text-perf] shaped clip: 1 frame = 33.498ms (best) / 34.194ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 32.720ms (best) / 32.950ms (median), 114 glyph draws
+test shaped_text_full_frame_without_clip ... ok
+[soft-text-perf] clip: 1 frame = 1.440ms (best) / 1.458ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 1.426ms (best) / 1.457ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.81s
+

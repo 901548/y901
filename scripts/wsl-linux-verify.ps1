@@ -20,6 +20,10 @@
      开跑前会检查 Windows 侧是否有 cargo 在跑，有就直接拒绝。
   3. /mnt/f 是 9p：增量编译 3-7s 可接受；-IsolatedTarget 用 WSL 本地目录，
      干净重建更慢但不受 9p 影响。
+  4. WSLg 的 Mesa D3D12 在真实 X11/EGL 测试退出时会崩溃（实测会让
+     gpu_scene_x11 与 protocol_and_resize 无输出失败）。默认导出
+     LIBGL_ALWAYS_SOFTWARE=1 强制 llvmpipe；如需测试 D3D12，可在 Windows
+     侧显式设置同名环境变量覆盖。
 
 .PARAMETER Full
   跑完整 workspace（默认只跑 X11 相关 + clippy，快很多）。
@@ -69,6 +73,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path $payload -Parent) | Out-Nu
 
 $skip = if ($Full) { '0' } else { '1' }
 $target = if ($IsolatedTarget) { 'export CARGO_TARGET_DIR=/tmp/y901-target' } else { ':' }
+$libgl = if ($env:LIBGL_ALWAYS_SOFTWARE) { $env:LIBGL_ALWAYS_SOFTWARE } else { '1' }
 $lines = @(
     '#!/bin/bash',
     'set -u',
@@ -76,6 +81,7 @@ $lines = @(
     'export CARGO_FLAGS=--offline',
     "export SKIP_FULL=$skip",
     "export SKIP_SLOW=$skip",
+    "export LIBGL_ALWAYS_SOFTWARE=$libgl",
     $target,
     'mkdir -p docs/evidence/cross-platform',
     # 日志同时落盘与显示：让"人看到的"和"归档的"是同一份。
@@ -86,7 +92,7 @@ $lines = @(
 [System.IO.File]::WriteAllText($payload, ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
 # ---------- 跑 ----------
-Write-Output "==> WSL: bash scripts/linux-verify.sh（Full=$Full, IsolatedTarget=$IsolatedTarget）"
+Write-Output "==> WSL: bash scripts/linux-verify.sh（Full=$Full, IsolatedTarget=$IsolatedTarget, LIBGL_ALWAYS_SOFTWARE=$libgl）"
 Write-Output "    日志将写入 $logRel"
 $wslPayload = $repoWsl + '/target/wsl-linux-verify.sh'
 & wsl -e bash $wslPayload 2>&1 | ForEach-Object { $_ }

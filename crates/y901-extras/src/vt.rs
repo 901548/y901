@@ -3,7 +3,7 @@
 //! 支持：CR/LF/BS/TAB、光标定位、擦除、SGR 颜色（CSI ... m）。
 //! 忽略：OSC、私有模式、滚动区、字符集切换。
 
-use y901_core::Grid;
+use crate::grid::Grid;
 
 use crate::palette::SgrState;
 
@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(grid.line_text(0), "RN");
 
         let red = grid.style_at(grid.screen[0].cells[0].style);
-        assert_eq!(red.fg, y901_core::ColorSpec::Indexed(1)); // red
+        assert_eq!(red.fg, crate::grid::ColorSpec::Indexed(1)); // red
         assert!(grid.style_at(grid.screen[0].cells[1].style).is_plain());
     }
 
@@ -247,7 +247,7 @@ mod tests {
         let mut grid = Grid::new(20, 2);
         feed(&mut vt, &mut grid, "\x1b[41mX");
         let style = grid.style_at(grid.screen[0].cells[0].style);
-        assert_eq!(style.bg, y901_core::ColorSpec::Indexed(1));
+        assert_eq!(style.bg, crate::grid::ColorSpec::Indexed(1));
     }
 
     #[test]
@@ -265,7 +265,7 @@ mod tests {
         let mut grid = Grid::new(20, 2);
         feed(&mut vt, &mut grid, "\x1b[38;2;255;100;0mO\x1b[0m");
         let style = grid.style_at(grid.screen[0].cells[0].style);
-        assert_eq!(style.fg, y901_core::ColorSpec::Rgb(255, 100, 0));
+        assert_eq!(style.fg, crate::grid::ColorSpec::Rgb(255, 100, 0));
     }
 
     #[test]
@@ -287,8 +287,8 @@ mod tests {
         feed(&mut vt, &mut grid, "\x1b[32mA\r\nB");
         let a = grid.style_at(grid.screen[0].cells[0].style);
         let b = grid.style_at(grid.screen[1].cells[0].style);
-        assert_eq!(a.fg, y901_core::ColorSpec::Indexed(2));
-        assert_eq!(b.fg, y901_core::ColorSpec::Indexed(2));
+        assert_eq!(a.fg, crate::grid::ColorSpec::Indexed(2));
+        assert_eq!(b.fg, crate::grid::ColorSpec::Indexed(2));
     }
 
     #[test]

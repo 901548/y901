@@ -25,6 +25,39 @@ use crate::randr::{OutputDpi, EXTENSION_NAME, REQUIRED_MAJOR, REQUIRED_MINOR};
 /// 只为保持 `conn::PUT_IMAGE_MAX_BYTES` 这条既有公开路径不变。
 pub use crate::encode::PUT_IMAGE_MAX_BYTES;
 
+/// `GrabPointer` 的服务端完成状态。
+///
+/// 与 X11 错误包不同，这些状态是**正常响应**：例如另一个客户端已经持有指针抓取时，
+/// 服务端返回 `AlreadyGrabbed`，调用方可以选择继续显示弹层但不拦截全局指针。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerGrabStatus {
+    /// 抓取成功。
+    Success,
+    /// 已被其他客户端抓取。
+    AlreadyGrabbed,
+    /// 指定的时间戳无效。
+    InvalidTime,
+    /// 抓取窗口当前不可见。
+    NotViewable,
+    /// 键盘被其他客户端冻结。
+    Frozen,
+    /// 协议保留状态。
+    Unknown(u8),
+}
+
+impl PointerGrabStatus {
+    fn from_reply_byte(status: u8) -> Self {
+        match status {
+            0 => Self::Success,
+            1 => Self::AlreadyGrabbed,
+            2 => Self::InvalidTime,
+            3 => Self::NotViewable,
+            4 => Self::Frozen,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
 /// 一个错误包（X11 error，32 字节，字节 0 = 0）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X11Error {
@@ -768,6 +801,44 @@ impl Connection {
         let x = u16::from_le_bytes([head[12], head[13]]) as i16;
         let y = u16::from_le_bytes([head[14], head[15]]) as i16;
         Ok((x, y))
+    }
+
+    /// 抓取指针的按键与移动事件（`GrabPointer`，opcode 26）。
+    ///
+    /// 供 X11 原生弹层使用：抓取连接是弹层自己的独立连接，因此
+    /// `owner_events = false` 会把菜单内外的指针事件都送到 `grab_window`；
+    /// 弹层再把局部坐标换算回主窗口客户区。键盘模式保持 Async，不抢 IME 焦点。
+    ///
+    /// `AlreadyGrabbed` / `NotViewable` 等都不是协议错误，而是可降级的完成状态。
+    pub fn grab_pointer(&mut self, grab_window: u32) -> Result<PointerGrabStatus, String> {
+        const BUTTON_AND_MOTION: u16 = (1 << 2) | (1 << 3) | (1 << 6);
+        const POINTER_MODE_ASYNC: u8 = 1;
+        const KEYBOARD_MODE_ASYNC: u8 = 1;
+
+        self.send(&crate::encode::encode_grab_pointer(
+            &crate::encode::GrabPointerArgs {
+                grab_window,
+                owner_events: false,
+                event_mask: BUTTON_AND_MOTION,
+                pointer_mode: POINTER_MODE_ASYNC,
+                keyboard_mode: KEYBOARD_MODE_ASYNC,
+                confine_to: 0,
+                cursor: 0,
+                time: 0,
+            },
+        ))?;
+        self.flush()?;
+        let (head, _extra) = self.read_reply_packet()?;
+        Ok(PointerGrabStatus::from_reply_byte(head[1]))
+    }
+
+    /// 释放当前连接持有的指针抓取（`UngrabPointer`，opcode 27）。
+    ///
+    /// 没有响应；本方法已经 `flush`。弹层销毁时会先释放抓取，再销毁窗口，
+    /// 避免菜单关闭后全局指针一直留在抓取状态。
+    pub fn ungrab_pointer(&mut self) -> Result<(), String> {
+        self.send(&crate::encode::encode_ungrab_pointer(0))?;
+        self.flush()
     }
 
     /// 探测扩展：返回它的**主 opcode**（不支持则 `None`）。

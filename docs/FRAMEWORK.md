@@ -1,41 +1,51 @@
 # Y901 框架总览
 
-Y901 是一个**零 C/C++ 编译依赖**的桌面 UI 框架。UI 框架本身不认识任何平台 API，
-平台能力（Win32 / D3D11 / DirectWrite / PTY）全部收敛在应用层。
+Y901 是一个**零 C/C++ 编译依赖**的纯 Rust 通用 GUI 框架，自带 Win32/D3D11、
+X11/EGL-GLES3 与 Web/WebGL2 后端。终端是**可选扩展**，不是框架默认身份：默认 `y901`
+依赖图中没有终端控件、VT 解析器、PTY 或进程启动 crate。
 
-## 1. 九个 crate
+## 1. 十二个 crate
 
 | crate | 职责 | 生产依赖 |
 |---|---|---|
-| `y901-core` | 纯逻辑：终端 Grid / reflow / scrollback / 格宽（`width_of_char`） | `unicode-width` |
-| `y901-ui` | 框架：Widget / UiTree / 布局 / 事件 / Signal / 语义树 / revision | `y901-core`（内部，仅布局原语 `IntervalSet`） |
-| `y901-widgets` | **通用**组件：Button / TextLabel / TextInput / TextArea / ScrollView / ListView / SplitView / Menu / Dialog / StyledText | `core`, `ui` |
-| `y901-extras` | **扩展**组件：TerminalWidget（Grid + VT + PTY） | `core`, `ui`, `crossbeam-channel`, `portable-pty` |
-| `y901-runtime` | 平台无关契约：`Host` / `PlatformRuntime` / `RawEvent` / `translate` / `RenderBackend` | `ui` |
-| `y901-backend-win32` | 唯一接触 Win32 的 crate：窗口 / D3D11 / DirectWrite / IME / DPI | `core`, `ui`, `runtime`, `windows-sys` |
-| `y901-render` | 软件光栅化器（SoftBackend）与自研 TTF 字形引擎（图集 / mipmap LOD） | `ui`, `ttf-parser` |
-| `y901-shell` | 应用壳：菜单栏 / 托盘 / 快捷键绑定 | `ui`, `runtime`, `windows-sys`（命令行 / 磁盘操作）|
-| `y901-backend-x11` | Linux X11 后端（Xvfb 下验证，真机待验） | `core`, `ui`, `render`, `runtime`, `x11rb` |
+| `y901` | 单一入口：prelude、平台选择、`create_runtime()`；终端由 `terminal` feature 显式开启 | 内部通用 crate + 当前平台后端 |
+| `y901-core` | 通用纯数据原语：区间集合、Unicode 显示宽度（`char_width`） | `unicode-width` |
+| `y901-ui` | 框架：Widget / UiTree / 布局 / 事件 / Signal / 语义树 / revision | `y901-core`, `web-time` |
+| `y901-widgets` | **通用**组件：Button / TextLabel / TextInput / TextArea / ScrollView / ListView / SplitView / Menu / Dialog / StyledText | `core`, `ui`, `web-time`, `png` |
+| `y901-extras` | **可选子系统扩展**：当前包含 TerminalWidget + 终端 Grid / reflow / scrollback / VT / PTY | `core`, `ui`；宿主目标另加 `crossbeam-channel`, `portable-pty` |
+| `y901-runtime` | 平台无关契约：`Host` / `PlatformRuntime` / `RawEvent` / `translate` / `RenderBackend` | `ui`, `web-time` |
+| `y901-render` | 软件光栅化器（SoftBackend）、平台无关 GPU 场景录制与自研 TTF 字形引擎（图集 / mipmap LOD） | `ui`, `core`, `ttf-parser`, `unicode-bidi`, `unicode-script` |
+| `y901-a11y` | 语义树 → AccessKit / Web ARIA 映射 | `ui`, `accesskit` |
+| `y901-backend-win32` | 唯一接触 Win32 的 crate：窗口 / D3D11 / DirectWrite / IME / DPI | `core`, `ui`, `runtime`, `render`, `windows-sys` |
+| `y901-backend-x11` | Linux X11 后端；可选运行期加载 EGL/GLES3，失败回退 CPU + MIT-SHM/PutImage | `ui`, `render`, `runtime`, `rustbus` |
+| `y901-backend-web` | 浏览器后端（wasm32，多 canvas/runtime）；可选 WebGL2 实例化场景，失败回退 2D | `core`, `ui`, `render`, `runtime`, `wasm-bindgen` |
+| `y901-shell` | 应用壳：`create_runtime()` + 剪贴板 / 密钥 / 截图 | `ui`, `render`, `widgets`, `runtime`, `png`, 平台后端 |
 
-依赖方向严格单向（箭头指向被依赖方）：
+依赖方向严格单向：
 
-```
-y901-shell ──> y901-backend-win32 ──> y901-runtime ──> y901-ui
-    │                │                    │                │
-    │                └──> y901-core <─────┴──> y901-widgets ┘
-    └──> y901-widgets / y901-ui / y901-render
+```text
+y901
+├── y901-core -> y901-ui -> y901-render -> y901-widgets
+├── y901-runtime -> y901-shell
+├── y901-a11y (feature)
+├── y901-backend-{win32,x11,web} (target-gated)
+└── y901-extras (optional feature, default off)
 ```
 
 关键约束：
 
-- `y901-ui` **零外部依赖**：它只依赖内部 crate `y901-core`（用于布局原语 `IntervalSet`）。
-  这不是洁癖，而是测试策略的地基：
-  Windows 工作区测试运行记录（2026-12-02 复测）为 1578 项通过、71 项忽略（225 个测试目标）。
-  Linux 2026-12-02 记录为 1537 项通过、35 项忽略（225 个测试目标，见 `docs/evidence/linux-numbers.txt`）。
-  这些是带日期的平台证据，不代表每次提交均重新执行；绝大多数测试无需窗口、GPU、PTY。
-- **`y901-backend-win32` 与 `y901-shell` 都直接依赖 `windows-sys`**（grep 可验证；前者用于窗口/渲染，后者用于命令行与磁盘操作）。
-- `y901-runtime` 单独存在的原因：`Host::policy()` 需要 `y901_agent::Policy`，
-  而 `agent` 依赖 `ui`；若把 `Host` 放进 `ui` 会形成 `ui -> agent -> ui` 循环。
+- **终端依赖只在 `y901-extras` 分支上**。默认 `cargo tree -p y901 -e normal`
+  不得出现 `y901-extras` / `portable-pty` / `crossbeam-channel`；
+  显式 `--features terminal` 才允许。
+- `y901-core` 不包含窗口、渲染、终端状态或 PTY；`Grid` / `Cell` / `CellStyle`
+  等终端类型属于 `y901-extras`。纯 GUI 渲染只使用 `y901_core::char_width`。
+- `y901-ui` 不依赖平台 crate；平台能力通过 `Host` / `PlatformRuntime` /
+  `RenderCtx` / `TextMetrics` trait 注入。
+- **`y901-backend-win32` 与 `y901-shell` 都直接依赖 `windows-sys`**（grep 可验证；
+  前者用于窗口/渲染，后者用于剪贴板/截图等 OS 适配）。
+- `y901-runtime` 单独存在是为了让平台契约不反向依赖具体后端。
+- `y901` crate 自带的 `default_facade_is_not_a_terminal_framework` 结构测试和
+  CI 依赖树守卫共同阻止终端关键词或未门控的 `y901-extras` / PTY 依赖回流。
 
 ## 2. 两个桥（UI 层）与一层平台契约
 
@@ -214,12 +224,44 @@ scripts/test-doc-numbers-check.ps1  # 变异测试：证明 doc 数字检查器�
 
 `gate.ps1` 只在 Windows 宿主上跑；`#[cfg(unix)]` 代码与 X11 运行时只能靠
 `scripts/linux-verify.sh`（或 CI 的 `xvfb-run`）覆盖，两者的证据都要附在发布记录里。
+Windows 工作区测试运行记录（2026-12-03 复测）为 1645 项通过、77 项忽略（229 个测试目标）。
+Linux 2026-12-03 记录为 1606 项通过、40 项忽略（229 个测试目标，见 `docs/evidence/linux-numbers.txt`）。
 
 绝大多数测试无需窗口/GPU：布局、事件路由、裁剪命中、语义树、`query` 选择器、
 图集打包、revision 语义面哈希都能在 CI 里跑。
 
-需要真机的测试只有 `rebuild_reuploads_atlas`（D3D11 设备重建后图集重传），
-在无显卡权限的机器上会打印 `[skip]` 并返回。
+设备重建相关的真机回归包括 `rebuild_reuploads_atlas`（图集重传）与
+`device_rebuild_image_tests` 的两条用例（同一 `TextureId` 的图片像素、共享纹理
+引用计数/CPU 阴影）。无显卡权限时它们会打印 `[skip]` 并返回。
+
+## 11. GPU 场景与三平台渲染路径
+
+`y901-render::GpuScene` / `GpuCanvas` 是平台无关的 GPU 录制层：`UiTree::render`
+把绘制调用变成 96 字节实例，按字形图集与图片纹理切批；D3D11、X11 GLES3 与
+Web WebGL2 共用同一套实例布局与 GLSL 语义。文本度量与字形光栅化仍由
+`SoftBackend` 持有的 `FontEngine` 完成，结果写入共享图集纹理；因此 GPU 化的
+是几何、渐变、纹理采样、混合与上屏，**不是字体解析或字形覆盖度生成**。
+
+| 平台 | 主路径 | 回退 |
+|---|---|---|
+| Windows | D3D11 实例化场景 | `Y901_FORCE_SOFT` / 设备失败 → SoftBackend + GDI |
+| Linux/X11 | 运行期 `dlopen` EGL/GLES3 实例化场景 | 无 EGL/驱动失败/WSL D3D12 防护 → SoftBackend + MIT-SHM/PutImage |
+| Web | 可选 `webgl` feature：WebGL2 实例化场景 | 初始化失败 → Canvas2D dirty-rect `putImageData` |
+
+X11 的首帧惰性创建 EGL surface，纯 CPU 测试不会碰图形驱动；尺寸变化会重建
+window surface，GPU 提交失败时同一帧丢弃 GPU 状态并整窗 CPU 回退。WSLg 的
+Mesa D3D12 驱动在退出阶段可能崩溃，默认回退 CPU；显式设置
+`Y901_ALLOW_WSL_D3D12=1` 才允许启用，推荐用 llvmpipe 验收。窗口销毁后必须
+释放线程 current 资源（优先 `eglReleaseThread`，否则 `eglMakeCurrent(NO_*)`），
+每次提交前重新绑定本窗口 context/surface；否则同线程连续建窗会泄漏并最终
+`EGL_BAD_ALLOC`。
+
+Web 的 WebGL2 路径在上下文丢失后不能把同一 canvas 改绑 2D，因此恢复时在
+原 WebGL2 上下文上重建 program/VAO/buffer/texture，置 `pending_redraw`，
+并重传全部图片纹理；恢复后的下一帧重新进入实例化场景。图片/图集上传的瞬态
+失败只跳过当帧并请求下一帧全量重传，不会永久禁用场景。`Y901_RENDER_STATS`
+与开发者探针分别暴露 `gpu_execute` 不可测原因、CPU/GPU 阶段、实例/批次/
+图集上传字节和当前渲染器状态。
 
 ## 12. Overlay（浮层）机制
 
@@ -340,6 +382,37 @@ ARIA `aria-modal` 与 AccessKit 的 modal 状态；没有可恢复目标时关�
 | 一个阻塞底层的对话框 | `ctx.request_modal_popup(...)`（`Dialog` 记得 `set_scrim(false)`） |
 | “画在最上层但不阻塞” | 非模态 popup |
 
+### 12.6 原生弹层表面（Win32 / X11 实验性）
+
+默认行为不变：所有浮层仍绘制在主窗口内，超出视口的浮层会被夹到边界内。
+Win32 应用可以显式开启“越界时使用独立顶层窗口”：
+
+```rust
+let options = Options::sized(520, 320).native_popups(true);
+```
+
+首切片的边界：
+
+- 只有**最上层、非模态、自然位置与视口夹取结果不同**的浮层会走原生表面；
+- 每个主窗口最多一个原生表面，其余浮层继续走窗口内 Overlay；
+- 控件、焦点、命中和语义仍归属同一个 `UiTree`，不创建第二棵树；
+- Win32 原生窗口是 owner-owned、无边框、`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，
+  不抢主窗口焦点，也不暴露第二个无障碍窗口；
+- X11 原生窗口是独立连接上的 `override-redirect` 顶层窗口，使用自己的 GC 与
+  `SoftBackend`；位置经 `TranslateCoordinates` 换算，鼠标事件回灌同一棵树；
+- X11 弹层打开后在自己的连接上调用 `GrabPointer`，按 `ButtonPress` /
+  `ButtonRelease` / `PointerMotion` 抓取指针；因此弹层外的点击和拖动也会换算回
+  主窗口客户区。抓取冲突（如 `AlreadyGrabbed`）不隐藏弹层，而是按 **100ms 起、
+  每次翻倍、封顶 2s** 退避重试；外部抓取释放后自动恢复并重置退避。销毁时先
+  `UngrabPointer` 再释放窗口；
+- 鼠标事件从表面局部坐标换算回主窗口客户区坐标，再回灌同一棵树；
+- Win32 原生表面复用窗口内浮层的“围绕中心缩放 + 淡入”开启动画；X11 首切片
+  按当前帧直接绘制，不承诺跨表面动画与 Win32 完全一致；
+- 主窗口失焦时只关闭原生浮层；窗口移动、缩放和 DPI 变化后每帧重新跟位；
+- 表面创建或绘制失败时自动回退窗口内 Overlay，不终止应用；
+- X11 尚未实现键盘 grab、独立键盘焦点与独立无障碍窗口；键盘和 IME 焦点继续
+  留在主窗口。Web 尚未实现原生表面，开启选项也继续走窗口内 Overlay。
+
 ## 13. RichText（富文本）接口
 
 框架只提供“数据 + 排版”，不提供业务语义（不知道什么叫“流式追加”）：
@@ -370,7 +443,7 @@ impl RichText {
 |---|---|---|
 | 布局（Flex/Stack）、事件路由、焦点、能力集 | `y901-ui` | 任何 GUI 都需要 |
 | 滚动、按钮、文本输入、列表、菜单、对话框 | `y901-widgets` | 通用控件，不依赖子系统 |
-| 终端（Grid + VT 序列 + PTY） | **`y901-extras`** | 依赖进程/伪终端，是子系统策略 |
+| 终端（Grid + VT 序列 + PTY） | **`y901-extras`**（可选 feature） | 依赖进程/伪终端，是扩展策略，默认不进通用依赖图 |
 | 文件拖放事件 `UiEvent::FileDrop` | `y901-ui` | OS 级能力，不属于任何业务 |
 | Markdown 解析 | 应用层 | 语法是业务 |
 | 流式追加文本 | 应用层 | 框架只需 `StyledText::update(Vec<Block>)` |
@@ -428,9 +501,9 @@ let list = ListView::new("chat", 24.0)
 
 ## 已修复：`cell_span` 的格数已统一（曾有 5 处 `.max(1)` 违反契约）
 
-- **格数的唯一来源**：`y901_core::Grid::width_of_char`
+- **格数的唯一来源**：`y901_core::char_width`
   （日志：0 → 组合符 0 格，窄 → 1，宽/全角 → 2；控制字符由 `unwrap_or(1)` 补底为 1）。
-- **两后端的 `cell_span` 本就同源**（均直接调 `width_of_char`）：
+- **两后端的 `cell_span` 本就同源**（均直接调 `y901_core::char_width`）：
   - soft：`crates/y901-render/src/font_engine/engine.rs:121`
   - D3D：`crates/y901-backend-win32/src/backend/font.rs:1026`
 - **曾存在的问题（已修）**：6 个**消费点**里有 **5 个**对结果做了 `.max(1)`二次加工 ——
@@ -446,7 +519,8 @@ let list = ListView::new("chat", 24.0)
 - **现在**：6 个消费点**全部直接用 `cell_span(ch)`**，无二次加工 → **两后端对同一文本的度量完全一致**。
 - **`span = 0` 的行为**：**仍绘制字形，但推进 0** —— 组合字符（U+0301）必须叠在前一个字上。
 - **测试守护**：
-  - `y901-core`：`width_of_char_tests`（5 条：ASCII/wide/combining/zero-width/control）；
+  - `y901-core`：`text::tests`（5 条 `char_width`：ASCII/wide/combining/zero-width/control）；
+  - `y901-extras`：`grid::width_of_char_tests`（5 条终端格宽契约，与通用 `char_width` 同源）；
   - `y901-render`：`tests/cell_span_semantics.rs`（4 条，含 **组合字符不增宽** 与 **零宽字符宽度 = 0**）。
 - **影响**：`hash-gate` **未变**（`0xDBB308DD1657EF9C`）—— 场景文本不含组合/零宽/控制字符，
   而常规字符的 `.max(1)` 本就是无效操作。

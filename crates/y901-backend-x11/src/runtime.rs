@@ -147,6 +147,16 @@ impl PlatformRuntime for X11Runtime {
             fullscreen: options.fullscreen_enabled(),
         })?;
 
+        // 原生弹层需要独立表面的软光栅器；字体/主题/DPI 必须与主窗口一致，
+        // 否则同一棵树在主窗口与弹层里会画成两种字号或两套配色。
+        {
+            let popup_font = font.clone();
+            let popup_theme = options.theme_ref().cloned();
+            window.set_soft_factory(Box::new(move |w, h, scale| {
+                build_soft(w, h, scale, &popup_font, popup_theme)
+            }));
+        }
+
         // **运行期跟随桌面缩放**：把"按新缩放建一份软后端"的配方交给窗口。
         // 不注入时窗口根本不查设置（默认零开销）；注入后每秒最多查一次。
         {

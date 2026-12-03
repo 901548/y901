@@ -108,13 +108,28 @@ if ($Check) {
     }
     # include-ignored 跑的是**全部**用例（含并行基准），而部分 `#[ignore]` 基准依赖**进程内全局计数器**，
     # 并行时会把别的用例的分配记到自己头上（实测：每帧应 0 却测到 4）。
-    # 所以这个口径**只在全部通过时**才记录，否则写 n/a —— 不拿一个失真的数字去充数。
+    #
+    # 并行轮失败时先单线程重试：这是唯一能可靠隔离进程内全局计数器的模式。
+    # 若串行仍失败，必须**中止且不写文档/numbers.txt** —— 旧实现把失败轮的部分
+    # 通过数（例如并行失败后只剩 1157）直接写进文档，制造了
+    # "n/a 的数字来源"；数字同步工具本身不能产出半截证据。
     $includeArgs = @('test', '--workspace') + $cargoOffline + @('--', '--include-ignored')
     $includeOut = & cargo @includeArgs 2>&1 | Out-String
     $includeCode = $LASTEXITCODE
+    if ($includeCode -ne 0) {
+        Write-Host "[sync] include-ignored 并行轮失败（常见于进程内基准计数器互扰），改用 --test-threads=1 重试"
+        $includeArgs = @('test', '--workspace') + $cargoOffline + @('--', '--include-ignored', '--test-threads=1')
+        $includeOut = & cargo @includeArgs 2>&1 | Out-String
+        $includeCode = $LASTEXITCODE
+    }
+    if ($includeCode -ne 0) {
+        Write-Host (($includeOut -split "`n" | Select-Object -Last 40) -join "`n")
+        Write-Host "[sync] FAIL: include-ignored 并行与串行轮均失败（退出码 $includeCode）；拒绝写入不完整计数"
+        exit 1
+    }
     $includePassed = 0
     foreach ($m in [regex]::Matches($includeOut, 'test result: \w+\. (\d+) passed')) { $includePassed += [int]$m.Groups[1].Value }
-    $includeText = if ($includeCode -eq 0) { "$includePassed" } else { "n/a (full run has failures: parallel fixtures break allocation-counter tests)" }
+    $includeText = "$includePassed"
 
     # 目标数 = cargo 输出里 "test result:" 的条数（每个 test binary 一条）。
     $targets = ([regex]::Matches($defaultOut, 'test result: \w+\. \d+ passed')).Count

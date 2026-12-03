@@ -1,0 +1,461 @@
+   Compiling y901-render v0.9.0 (F:\Y901\crates\y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.05s
+     Running unittests src\lib.rs (target\debug\deps\y901_render-0561b33edb964847.exe)
+
+running 124 tests
+test atlas::tests::merge_adjacent_levels ... ok
+test atlas::tests::padding_is_only_right_and_bottom ... ok
+test atlas::tests::pixels_of_does_not_overflow_u32 ... ok
+test atlas::tests::stats_reset_clears_the_counter ... ok
+test atlas::tests::stats_reports_about_half_when_half_filled ... ok
+test atlas::tests::skyline_uses_less_height_than_shelf ... ok
+test font::dpi_scale_tests::dpi_scale_grows_cell_and_preserves_order ... ok
+test atlas::tests::place_reallocates_when_the_requested_size_changes ... ok
+test atlas::tests::stats_show_shrinking_largest_free_rect_as_the_atlas_fills ... ok
+test atlas::tests::compact_preserves_every_uv_mapping ... ok
+test font_engine::engine::glyph_key_tests::invalid_fallback_bytes_are_rejected_without_touching_the_chain ... ok
+test font_engine::engine::glyph_key_tests::out_of_range_glyph_id_does_not_panic ... ok
+test font_engine::engine::glyph_key_tests::char_path_and_glyph_id_path_produce_identical_bitmaps ... ok
+test font_engine::engine::mip_guard_tests::glyph_after_glyph_at_scale_is_unchanged ... ok
+test font_engine::engine::glyph_key_tests::different_glyph_ids_do_not_share_a_slot ... ok
+test font_engine::engine::ttc_hint_tests::ttc_parse_failure_carries_actionable_hint ... ok
+test font_engine::engine::ttc_hint_tests::ttcf_magic_is_recognised_without_false_positives ... ok
+test font_engine::engine::mip_guard_tests::scale_0_25_returns_l2 ... ok
+test font_engine::flatten::limit_tests::exactly_max_contours_is_accepted ... ok
+test font_engine::engine::mip_guard_tests::l1_and_l2_are_both_generated_at_half_occupancy ... ok
+test font_engine::engine::glyph_key_tests::glyph_keyed_at_uses_the_requested_size ... ok
+test font_engine::engine::glyph_key_tests::unknown_face_falls_back_to_the_primary_font ... ok
+test font_engine::engine::ttc_hint_tests::real_font_still_constructs ... ok
+test font_engine::flatten::limit_tests::max_contours_plus_one_overflows ... ok
+test font_engine::engine::mip_guard_tests::scale_0_75_returns_l0 ... ok
+test font_engine::flatten::limit_tests::exactly_max_lines_is_accepted ... ok
+test font_engine::engine::mip_guard_tests::l2_is_skipped_when_the_atlas_is_nearly_full ... ok
+test font_engine::engine::mip_guard_tests::scale_1_0_returns_l0_without_mips ... ok
+test font_engine::engine::mip_guard_tests::scale_nan_returns_l0_without_panic ... ok
+test font_engine::flatten::limit_tests::keeps_consuming_callbacks_after_overflow_without_panicking ... ok
+test font_engine::raster::glyph_area_tests::area_limit_rejects_oversized_or_overflowing ... ok
+test font_engine::engine::glyph_key_tests::glyph_keyed_rasterizes_by_glyph_id_not_by_cmap ... ok
+test font_engine::raster::glyph_area_tests::area_limit_accepts_normal_glyphs ... ok
+test font_engine::engine::mip_guard_tests::scale_0_5_returns_l2_for_dense_glyph ... ok
+test font_engine::engine::mip_guard_tests::scale_0_5_returns_l1_for_sparse_glyph ... ok
+test font_engine::flatten::limit_tests::max_lines_plus_one_overflows ... ok
+test font_fallback::tests::ascii_hyphen_is_not_remapped ... ok
+test font_engine::raster::glyph_area_tests::rasterize_refuses_oversized_bitmap_instead_of_allocating ... ok
+test font_fallback::tests::minus_sign_maps_to_ascii_hyphen ... ok
+test font_fallback::tests::other_characters_are_untouched ... ok
+test mip::image_lod_tests::image_lod_is_clamped_to_available_levels ... ok
+test mip::image_lod_tests::image_scale_half_uses_l1 ... ok
+test mip::image_lod_tests::image_invalid_scale_falls_back_to_l0 ... ok
+test mip::image_lod_tests::image_scale_one_uses_l0 ... ok
+test mip::image_lod_tests::image_scale_quarter_uses_l2 ... ok
+test mip::image_lod_tests::image_scale_three_quarters_uses_l0 ... ok
+test mip::image_mip_tests::box_downsample_is_average_of_four ... ok
+test mip::image_mip_tests::half_black_half_white_keeps_the_split ... ok
+test font_engine::engine::glyph_key_tests::fallback_chain_reports_coverage_per_char ... ok
+test mip::image_mip_tests::stops_before_generating_zero_sized_levels ... ok
+test mip::tests::box_chain_has_requested_number_of_levels ... ok
+test mip::tests::box_downsample_halves_dimensions_and_averages ... ok
+test mip::tests::dense_glyph_drops_one_extra_level ... ok
+test mip::tests::empty_chain_never_returns_out_of_range ... ok
+test mip::tests::ink_ratio_counts_non_zero_pixels ... ok
+test mip::tests::level_one_for_half_scale_sparse_glyph ... ok
+test mip::tests::level_zero_at_scale_one_regardless_of_ink ... ok
+test mip::tests::level_zero_for_mild_shrink ... ok
+test mip::tests::mad_is_zero_for_identical_and_scales_with_difference ... ok
+test mip::tests::invalid_scale_is_treated_as_no_scaling ... ok
+test mip::tests::quarter_scale_reaches_the_coarsest_level ... ok
+test mip::tests::very_small_scale_clamps_to_coarsest_level ... ok
+test render_state::tests::animation_falls_back_to_one_for_unknown_keys ... ok
+test render_state::tests::background_color_follows_theme ... ok
+test render_state::tests::clip_stack_is_lifo_and_empty_safe ... ok
+test font_engine::engine::glyph_key_tests::face_dimension_separates_the_same_glyph_id ... ok
+test render_state::tests::current_scale_is_product_of_push_and_falls_back_to_one ... ok
+test render_state::tests::hovered_matches_exact_id_only ... ok
+test render_state::tests::opacity_is_a_multiplicative_stack ... ok
+test render_state::tests::opacity_is_clamped_to_unit_range ... ok
+test sdf::tests::center_is_inside ... ok
+test sdf::tests::corner_arc_point_is_near_zero ... ok
+test sdf::tests::far_corner_is_outside ... ok
+test sdf::tests::fill_coverage_matches_shader_branch ... ok
+test sdf::tests::straight_edge_is_near_zero ... ok
+test sdf::tests::stroke_coverage_is_zero_outside_band ... ok
+test sdf::tests::stroke_coverage_hits_half_at_the_band_edge ... ok
+test sdf::tests::stroke_coverage_is_full_inside_band ... ok
+test sdf::tests::stroke_coverage_is_opaque_at_the_band_center ... ok
+test soft::glyph_top_tests::all_glyph_bottoms_land_on_one_integer_baseline ... ok
+test soft::glyph_top_tests::bottom_edge_equals_baseline_minus_bearing ... ok
+test supersample::tests::which_method_is_closer_to_supersampled_truth ... ignored, 无偏质量测量：--ignored --nocapture 手动跑
+test soft::glyph_top_tests::descenders_are_pushed_down_by_a_negative_bearing ... ok
+test supersample::tests::supersample_matches_analytic_rectangle ... ok
+test soft::glyph_top_tests::digits_sitting_on_the_baseline_are_lifted_by_their_height ... ok
+test soft::glyph_top_tests::l0_center_sampling_reaches_last_source_row_at_fractional_scales ... ok
+test soft::glyph_top_tests::sized_baseline_scales_from_base_font_size ... ok
+test text::bidi::tests::arabic_paragraph_is_rtl ... ok
+test text::bidi::tests::digits_inside_rtl_keep_ltr_order ... ok
+test text::bidi::tests::empty_text_has_no_visual_order ... ok
+test soft::clear_rects_tests::clears_requested_pixels_and_resets_frame_stacks ... ok
+test text::bidi::tests::mixed_paragraph_takes_first_strong_direction ... ok
+test text::bidi::tests::hebrew_paragraph_is_rtl ... ok
+test text::bidi::tests::pure_ltr_is_left_to_right ... ok
+test text::bidi::tests::pure_rtl_is_one_rtl_run ... ok
+test text::bidi::tests::rtl_run_is_reversed_in_visual_order ... ok
+test soft::clear_rects_tests::clips_out_of_bounds_rect_to_viewport ... ok
+test text::bidi::tests::visual_runs_split_mixed_directions_in_visual_order ... ok
+test text::cluster::tests::arabic_letters_form_one_cluster ... ok
+test text::cluster::tests::ascii_words_split_on_spaces ... ok
+test text::cluster::tests::devanagari_syllable_keeps_marks_attached ... ok
+test soft::glyph_top_tests::clear_resets_clip_stack ... ok
+test text::cluster::tests::empty_text_has_one_boundary ... ok
+test text::cluster::tests::script_switch_starts_a_new_cluster ... ok
+test text::cluster::tests::visual_to_logical_clamps_past_the_end ... ok
+test text::layout::tests::ascii_does_not_need_shaping ... ok
+test text::layout::tests::combining_mark_alone_needs_shaping ... ok
+test text::layout::tests::empty_run_lays_out_nothing ... ok
+test text::layout::tests::empty_text_has_no_segments ... ok
+test text::layout::tests::complex_scripts_need_shaping ... ok
+test text::layout::tests::face_segments_group_consecutive_same_face ... ok
+test text::layout::tests::ltr_placement_keeps_shaped_offsets ... ok
+test text::layout::tests::plain_text_is_a_single_segment ... ok
+test text::layout::tests::rtl_placement_starts_from_the_right_edge ... ok
+test text::tests::empty_run_is_empty ... ok
+test text::layout::tests::unknown_face_chars_go_to_the_primary_font ... ok
+test text::layout::tests::y_offset_and_clusters_are_preserved ... ok
+test text::tests::glyph_key_distinguishes_face_and_glyph ... ok
+test text::tests::char_key_uses_face_zero_so_it_never_collides_with_real_glyph_ids ... ok
+test supersample::tests::scaled_render_mad_vs_supersample_is_acceptable ... ok
+test font_engine::engine::mip_guard_tests::glyphs_never_vanish_when_the_atlas_fills ... ok
+test font_engine::engine::glyph_key_tests::platform_fallbacks_actually_prepare_faces ... ok
+test mip::image_mip_tests::storage_factor_is_about_one_third_extra ... ok
+test atlas::tests::lru_evicts_when_pressure_is_high ... ok
+
+test result: ok. 123 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests\atlas_packing_invariants.rs (target\debug\deps\atlas_packing_invariants-7848b943e2e0f831.exe)
+
+running 2 tests
+test packer_rejects_oversized_and_zero_sized_requests ... ok
+test packer_never_overlaps_or_leaves_the_atlas ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\bidi_invariants.rs (target\debug\deps\bidi_invariants-cd6c79f0fc1d9e7d.exe)
+
+running 3 tests
+test pure_ltr_and_pure_rtl_have_known_orders ... ok
+test visual_runs_cover_the_text_contiguously ... ok
+test visual_order_is_a_permutation_of_logical_positions ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\cell_span_semantics.rs (target\debug\deps\cell_span_semantics-700a37f77298eb71.exe)
+
+running 4 tests
+test combining_mark_adds_no_width ... ok
+test control_char_is_one_cell ... ok
+test wide_char_is_two_cells ... ok
+test zero_width_space_has_zero_width ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cjk_cold_start.rs (target\debug\deps\cjk_cold_start-4fd3b2e2cf079a56.exe)
+
+running 3 tests
+test cjk_500_cold_start_first_frame ... ignored, 冷启动基准：--ignored --nocapture 手动跑
+test cjk_500_glyph_and_mip_generation_time ... ignored, 冷启动基准：--ignored --nocapture 手动跑
+test no_scaling_means_zero_mip_generation ... ignored, 冷启动基准：--ignored --nocapture 手动跑
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_strategy_bench.rs (target\debug\deps\dirty_strategy_bench-8598f77b847e0e13.exe)
+
+running 3 tests
+test strategy_matrix ... ok
+test calibrate_c_switch ... ok
+test calibrate_c_pixel ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+     Running tests\fill_rect_opaque.rs (target\debug\deps\fill_rect_opaque-7274cf243327a655.exe)
+
+running 4 tests
+test fully_outside_fill_leaves_buffer_untouched ... ok
+test opaque_fill_overwrites_exactly ... ok
+test translucent_fill_still_blends ... ok
+test out_of_bounds_fill_is_clipped ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\font_fallback.rs (target\debug\deps\font_fallback-4ad29e1e7ad7fbda.exe)
+
+running 2 tests
+test substitute_is_exhaustive_about_the_one_known_gap ... ok
+test minus_sign_rasterizes_through_substitute ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\gradient_golden.rs (target\debug\deps\gradient_golden-8e29df3ad2ea6b19.exe)
+
+running 4 tests
+test vertical_gradient_pixels_match_reference ... ok
+test horizontal_gradient_pixels_match_reference ... ok
+test diagonal_gradient_pixels_match_reference ... ok
+test translucent_vertical_gradient_pixels_match_reference ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\grid_clip.rs (target\debug\deps\grid_clip-aaae49533f6028c0.exe)
+
+running 1 test
+test overflow_is_clipped_to_the_cell ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\image.rs (target\debug\deps\image-0af08952d4521e2d.exe)
+
+running 6 tests
+test invalid_texture_draws_nothing ... ok
+test tint_multiplies_the_sampled_colour ... ok
+test solid_texture_fills_the_rect_with_exact_colour ... ok
+test upload_rejects_bad_sizes ... ok
+test cover_crops_sides_and_contain_letterboxes ... ok
+test two_by_two_quadrants_sample_close_to_the_source_colours ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\image_mip_alloc.rs (target\debug\deps\image_mip_alloc-90d858fededea872.exe)
+
+running 2 tests
+test sampling_is_stable_across_repeated_uploads ... ok
+test uploading_a_large_image_does_not_make_throwaway_copies ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests\image_mip_quality.rs (target\debug\deps\image_mip_quality-c156d0844f2c75ac.exe)
+
+running 8 tests
+test alpha_half_transparent_red_plus_blue_averages_channels ... ok
+test tiny_texture_quarter_scale_does_not_panic_or_blank ... ok
+test anisotropic_ratio_above_two_is_bounded ... ok
+test checkerboard_halves_to_mid_gray ... ok
+test x_stripes_shrunk_8x_do_not_alias ... ok
+test y_stripes_shrunk_8x_do_not_alias ... ok
+test ramp_halves_to_analytic_midpoints ... ok
+test near_isotropic_control_matches_analytic_average ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\ink_bounds.rs (target\debug\deps\ink_bounds-88ccf593f00a86c9.exe)
+
+running 3 tests
+test ink_depth_exceeds_line_height ... ok
+test ink_depth_scales_with_font_size ... ok
+test report_app_font_metrics ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\measure_with.rs (target\debug\deps\measure_with-f4fa4cb444917520.exe)
+
+running 5 tests
+test unbounded_width_falls_back_to_single_line ... ok
+test a_word_wider_than_the_line_is_broken_like_the_renderer_does ... ok
+test text_that_fits_is_measured_as_one_line ... ok
+test explicit_newlines_force_lines_even_when_they_would_fit ... ok
+test long_text_wraps_and_height_grows ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\mip_latin.rs (target\debug\deps\mip_latin-ebf183789a0e38fc.exe)
+
+running 3 tests
+test latin_l1_rasterize_vs_box ... ignored, 质量对比基准：--ignored --nocapture 手动跑
+test latin_l1_which_method_is_closer_to_ideal ... ignored, 质量对比基准：--ignored --nocapture 手动跑
+test latin_l2_rasterize_vs_box ... ignored, 质量对比基准：--ignored --nocapture 手动跑
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\mip_storage.rs (target\debug\deps\mip_storage-39288f38e149c838.exe)
+
+running 1 test
+test latin_mip_storage_cost_and_fragmentation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\mip_target_size.rs (target\debug\deps\mip_target_size-527351a47bb348d3.exe)
+
+running 1 test
+test mip_level_draws_at_target_size_not_slot_size ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\opacity_soft.rs (target\debug\deps\opacity_soft-26b99836577db00a.exe)
+
+running 3 tests
+test nested_opacity_multiplies ... ok
+test opacity_halves_alpha ... ok
+test opacity_one_is_noop ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\per_text_size_width.rs (target\debug\deps\per_text_size_width-28e138bdfe1a2789.exe)
+
+running 4 tests
+     Running tests\perf_texture_alloc.rs (target\debug\deps\perf_texture_alloc-277380568cd5eb96.exe)
+test size_13_is_narrower_than_size_16 ... ok
+test default_size_equals_size_16_ignoring_dpi ... ok
+test pixels::smaller_size_draws_a_narrower_glyph ... ok
+test pixels::bigger_size_draws_a_taller_glyph ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 4 tests
+test first_upload_allocs ... ignored, 基准：--ignored --nocapture --test-threads=1
+test per_frame_clear_only_allocs ... ignored, 基准：--ignored --nocapture --test-threads=1
+test per_frame_draw_image_allocs ... ignored, 基准：--ignored --nocapture --test-threads=1
+test texture_draw_is_zero_alloc_quick ... ok
+
+test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests\popup_anim.rs (target\debug\deps\popup_anim-f305cbff3f8c0975.exe)
+
+running 1 test
+test popup_open_animation_shrinks_the_first_frame ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\round_rect_golden.rs (target\debug\deps\round_rect_golden-47f669ef8999ccad.exe)
+
+running 4 tests
+test small_radius_rounded_rect_pixels_match_reference ... ok
+test opaque_rounded_rect_pixels_match_reference ... ok
+test translucent_rounded_rect_pixels_match_reference ... ok
+test large_radius_rounded_rect_pixels_match_reference ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\shaped_bidi_placement.rs (target\debug\deps\shaped_bidi_placement-253022f670eab1f3.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\shaped_measure_matches_draw.rs (target\debug\deps\shaped_measure_matches_draw-d14b0fe328da198c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\shaped_no_font_copy.rs (target\debug\deps\shaped_no_font_copy-7bbfd6914b94500b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\shaped_transform_consistency.rs (target\debug\deps\shaped_transform_consistency-d88bf2d3a6318383.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\soft_atlas_lifecycle.rs (target\debug\deps\soft_atlas_lifecycle-1eb7f9d489ef37f2.exe)
+
+running 4 tests
+test render_advances_atlas_frame_once_per_render ... ok
+test dirty_does_not_grow_over_many_frames ... ok
+test atlas_dirty_is_consumed_every_frame ... ok
+test dirty_stays_bounded_past_atlas_capacity ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\soft_clip_transform.rs (target\debug\deps\soft_clip_transform-bee38466178c207b.exe)
+
+running 6 tests
+test negative_rect_is_clipped_not_shifted ... ok
+test fully_offscreen_rect_paints_nothing ... ok
+test leaked_transform_and_opacity_do_not_survive_a_frame_boundary ... ok
+test text_background_is_not_mapped_twice ... ok
+test draw_image_respects_the_opacity_stack ... ok
+test gradient_round_rect_follows_the_transform_stack ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\soft_glyphs.rs (target\debug\deps\soft_glyphs-1db3a3808e806b95.exe)
+
+running 7 tests
+test latin_test_font_has_no_cjk_glyphs ... ok
+test latin_glyph_really_renders ... ok
+test default_text_style_is_visible ... ok
+test glyph_bitmap_rows_start_at_the_top ... ok
+test proportional_advances_preserve_font_spacing ... ok
+test text_stays_inside_its_line_box ... ok
+test glyphs_of_different_heights_share_one_baseline ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\soft_text_perf.rs (target\debug\deps\soft_text_perf-bb8e7f9ee23fc6f9.exe)
+
+running 2 tests
+test sized_text_full_frame_with_clip ... ignored, 基准：--ignored --nocapture
+test sized_text_full_frame_without_clip ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\stroke_round_aa.rs (target\debug\deps\stroke_round_aa-08c4a9986edfd501.exe)
+
+running 1 test
+test rounded_stroke_is_antialiased_and_bounded ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\text_scale_pixels.rs (target\debug\deps\text_scale_pixels-b9047c1786f383da.exe)
+
+running 2 tests
+test scale_one_is_pixel_identical_to_the_unscaled_path ... ok
+test half_scale_ink_is_about_a_quarter ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\transform.rs (target\debug\deps\transform-fa01db51bae0d9b1.exe)
+
+running 4 tests
+test degenerate_scale_is_ignored_not_crashing ... ok
+test pop_transform_restores_absolute_coordinates ... ok
+test nested_transforms_multiply ... ok
+test scaled_rect_lands_at_half_size_around_origin ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ui_grid_span.rs (target\debug\deps\ui_grid_span-978ca68f7371afe4.exe)
+
+running 4 tests
+test auto_flow_matches_the_spec_example ... ok
+test auto_flow_skips_cells_taken_by_explicit_placement ... ok
+test without_placements_layout_is_unchanged ... ok
+test spanning_child_is_clipped_to_the_union_not_the_first_cell ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ui_hover_snapshot.rs (target\debug\deps\ui_hover_snapshot-c732bc57011ca454.exe)
+
+running 1 test
+test hover_snapshot_reaches_render_ctx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ui_partial_vs_full.rs (target\debug\deps\ui_partial_vs_full-1ac7e2722385f89e.exe)
+
+running 5 tests
+test idle_frame_renders_nothing_and_keeps_pixels ... ok
+test colour_change_partial_equals_full ... ok
+test web_style_dirty_clear_partial_equals_full ... ok
+test shrink_to_zero_then_grow_back ... ok
+test height_change_partial_equals_full ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

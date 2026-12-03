@@ -374,6 +374,202 @@ fn cursor_at_later_sibling_wins_same_layer() {
     );
 }
 
+/// 顶层控件是默认光标时，不能把**被它遮住**的兄弟控件的手型透出来。
+///
+/// `hit_test` 已经命中 `cover`，光标就必须来自 `cover` 的可视祖先链；
+/// 否则用户看到手型、点下去却命中一个不响应点击的节点。
+#[test]
+fn cursor_at_ignores_covered_sibling() {
+    let root = Col {
+        id: "root",
+        kids: vec![
+            Box::new(Probe::new(
+                "under",
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Cursor::Pointer,
+            )),
+            Box::new(Probe::new(
+                "cover",
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Cursor::Default,
+            )),
+        ],
+        rect: Rect::ZERO,
+        clip: None,
+    };
+    let tree = layout(Box::new(root));
+
+    assert_eq!(
+        tree.hit_test(Pos::new(10.0, 10.0)).as_deref(),
+        Some("cover")
+    );
+    assert_eq!(
+        tree.cursor_at(Pos::new(10.0, 10.0)),
+        Cursor::Default,
+        "被遮住的兄弟节点不能贡献光标"
+    );
+}
+
+/// 子节点没有声明光标时，命中链上最近的祖先声明生效（例如 SplitView 分隔条）。
+#[test]
+fn cursor_at_inherits_from_nearest_ancestor() {
+    let parent = CursorBox {
+        id: "parent",
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        cursor: Cursor::Pointer,
+        kids: vec![Box::new(Probe::new(
+            "child",
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Cursor::Default,
+        ))],
+    };
+    let tree = layout(Box::new(parent));
+
+    assert_eq!(
+        tree.hit_test(Pos::new(10.0, 10.0)).as_deref(),
+        Some("child")
+    );
+    assert_eq!(
+        tree.cursor_at(Pos::new(10.0, 10.0)),
+        Cursor::Pointer,
+        "子节点默认光标应继承最近的非默认祖先"
+    );
+}
+
+/// 浮层内部也必须遵守同一套“遮挡兄弟”语义：
+/// 上层 `Default` 不能把下层兄弟的 `Pointer` 透出来。
+#[test]
+fn cursor_at_popup_ignores_covered_sibling() {
+    let mut tree = layout(Box::new(Probe::new(
+        "bg",
+        Rect::new(0.0, 0.0, 400.0, 400.0),
+        Cursor::Default,
+    )));
+    let menu = Col {
+        id: "menu",
+        kids: vec![
+            Box::new(Probe::new(
+                "under",
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Cursor::Pointer,
+            )),
+            Box::new(Probe::new(
+                "cover",
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Cursor::Default,
+            )),
+        ],
+        rect: Rect::ZERO,
+        clip: None,
+    };
+    assert!(tree.open_popup(Box::new(menu), Rect::ZERO));
+    tree.layout(Size::new(400.0, 400.0), &Mono);
+
+    let pos = Pos::new(10.0, 10.0);
+    assert_eq!(tree.hit_test(pos).as_deref(), Some("cover"));
+    assert_eq!(
+        tree.cursor_at(pos),
+        Cursor::Default,
+        "浮层内被遮住的兄弟节点不能贡献光标"
+    );
+
+    // 命中的子节点没有光标时，仍要沿浮层内的可视祖先链继承。
+    assert!(tree.close_popup("menu"));
+    let inherited = CursorBox {
+        id: "menu2",
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        cursor: Cursor::Pointer,
+        kids: vec![Box::new(Probe::new(
+            "child",
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Cursor::Default,
+        ))],
+    };
+    assert!(tree.open_popup(Box::new(inherited), Rect::ZERO));
+    tree.layout(Size::new(400.0, 400.0), &Mono);
+    assert_eq!(tree.hit_test(pos).as_deref(), Some("child"));
+    assert_eq!(
+        tree.cursor_at(pos),
+        Cursor::Pointer,
+        "浮层内的子节点默认光标应继承最近的非默认祖先"
+    );
+}
+
+/// 超过固定栈（32 层）的深树必须仍能正确沿祖先链找光标。
+#[test]
+fn cursor_at_handles_depth_beyond_fixed_stack() {
+    struct DeepBox {
+        id: String,
+        rect: Rect,
+        cursor: Cursor,
+        kid: Option<Box<dyn Widget>>,
+    }
+
+    impl Widget for DeepBox {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn cursor(&self) -> Cursor {
+            self.cursor
+        }
+        fn children(&self) -> &[Box<dyn Widget>] {
+            match &self.kid {
+                Some(k) => std::slice::from_ref(k),
+                None => &[],
+            }
+        }
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> Size {
+            c.max
+        }
+        fn arrange(
+            &mut self,
+            _r: Rect,
+            _m: &dyn TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+        }
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+        fn event(&mut self, _c: &mut EventCtx, _e: &y901_ui::UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+        fn render(&mut self, _c: &mut dyn RenderCtx) {}
+    }
+
+    const DEPTH: usize = 40;
+    let mut node: Box<dyn Widget> = Box::new(Probe::new(
+        "leaf",
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        Cursor::Default,
+    ));
+    for i in (0..DEPTH).rev() {
+        node = Box::new(DeepBox {
+            id: format!("d{i}"),
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            cursor: if i == 0 {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            },
+            kid: Some(node),
+        });
+    }
+    let tree = layout(node);
+
+    assert_eq!(tree.hit_test(Pos::new(10.0, 10.0)).as_deref(), Some("leaf"));
+    assert_eq!(
+        tree.cursor_at(Pos::new(10.0, 10.0)),
+        Cursor::Pointer,
+        "40 层深树应走慢路径并仍然继承根节点光标"
+    );
+}
+
 // 占位：确认 Flex 仍可导入（后续测试会用）
 // 测试 API：测试内的类型见证/未用常量，仅测试代码引用
 #[allow(dead_code)]

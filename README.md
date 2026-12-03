@@ -5,13 +5,15 @@
 [![CI](https://github.com/901548/y901/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/901548/y901/actions/workflows/ci.yml)
 [![license](https://img.shields.io/crates/l/y901.svg)](#license)
 
-A pure-Rust cross-platform GUI framework with its own Win32/D3D11, X11 and Web (wasm)
-backends. Text uses a **monospace cell model** (`0.5em × 1em`), which makes it a good fit
-for terminal-style desktop tools, log viewers and file managers.
+A pure-Rust, zero-C cross-platform **general-purpose GUI framework** with its own
+Win32/D3D11, X11/EGL-GLES3 and Web/WebGL2 backends. It uses retained-mode widgets and a
+**monospace cell text model** (`0.5em × 1em`); terminal-style tools are one use
+case, not the framework's identity or default dependency surface.
 
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
+> [v0.9.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md) ·
 > [v0.8.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md) ·
 > [v0.7.1 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md) ·
 > [v0.7.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.0.md)
@@ -19,7 +21,8 @@ for terminal-style desktop tools, log viewers and file managers.
 ## Status
 
 **Experimental (0.x).** Windows/D3D11 is the reference platform (Tier 1). Linux/X11 is
-supported on a best-effort basis (Tier 2). The browser backend is a **demo/reach** tier
+supported on a best-effort basis (Tier 2), using EGL/GLES3 when the system provides it
+and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo/reach** tier
 (Tier 3), not production-ready. macOS and Wayland have no backend. See
 [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) for the exact support matrix and what is out of scope.
 
@@ -27,10 +30,22 @@ supported on a best-effort basis (Tier 2). The browser backend is a **demo/reach
 
 ```toml
 [dependencies]
-y901 = "0.8.0"
+y901 = "0.9.0"
 ```
 
-`y901` is the **single entry point**: it re-exports the eleven `y901-*` implementation crates.
+`y901` is the **single entry point**: it re-exports the general-purpose
+implementation crates. Terminal support is an explicit optional extension:
+
+```toml
+# Option A: enable the facade feature (legacy alias: "extras")
+y901 = { version = "0.9.0", features = ["terminal"] }
+
+# Option B: depend on the extension directly
+y901-extras = "0.9.0"
+```
+
+The default `y901` dependency graph contains **no `y901-extras`, terminal widget,
+VT parser, PTY, `portable-pty` or process-spawning crates**.
 
 ```rust
 use y901::prelude::*;
@@ -92,7 +107,16 @@ cargo run -p y901-shell --example alert         # four alert variants
 - **Browser backend (Tier 3).** Multiple canvases/runtimes per page (`create_runtime_on`),
   persistent framebuffer with dirty-rectangle clear/repaint and `putImageData`
   (static frames do no work; full-frame fallback), hidden-input IME with no
-  candidate-window positioning; independent OS popups remain unsupported.
+  candidate-window positioning; independent OS popups remain unsupported in the
+  browser (desktop Win32/X11 have experimental native popup surfaces).
+  The 2D fallback swaps BGRA to RGBA in `chunks_exact(4)` blocks. With the optional
+  `webgl` feature, the UI is recorded into the same 96-byte instanced GPU scene used
+  by the desktop backends and drawn by WebGL2; glyphs are still CPU-rasterised into
+  the shared atlas, while SDF rectangles, gradients, text and images are GPU quads.
+  WebGL2 context loss/restore rebuilds all resources and re-uploads image textures.
+  `scripts/web-bgra-swap-bench.ps1` reproduces the 1080p 2D conversion toggles; the
+  32-bit word variant measured slower on both the host and Node/V8 wasm32 and is
+  intentionally not used.
   Pointer Events keep drags alive outside the canvas, and high-frequency
   `pointermove` is coalesced to the latest position at the DOM boundary while
   button and keyboard events retain queue order. Consecutive same-position,
@@ -103,7 +127,11 @@ cargo run -p y901-shell --example alert         # four alert variants
   host events, fullscreen and opt-in frame stages), plus
   `y901_debug_set_enabled_for(id, on)`, `y901_debug_runtimes()` and a lazy,
   tagged semantic-tree inspector with `queryTree` / `filterTree`, backed by
-  `y901_tree_probe_for(id)`. Selected nodes expose their declared action specs;
+  `y901_tree_probe_for(id)`. The snapshot also carries a bounded 64-entry
+  timeline of low-noise input events and Host commands
+  (`hostEvents.trace` / `traceCapacity` / `traceTotal`);
+  `y901_debug_clear_trace_for(id)` resets it without touching counters or the
+  semantic tree. Selected nodes expose their declared action specs;
   `y901_tree_action_for(id)` validates the declared argument name/type and
   rejects unknown nodes, undeclared actions, or missing/wrong-typed arguments
   before touching the widget.
@@ -127,9 +155,9 @@ cargo run -p y901-shell --example alert         # four alert variants
   default speaker and transcribed with Whisper (title, button, live status, checkbox, switch,
   slider/number arrow keys, textbox, combobox, table, tree and Tab order); browse-mode reading
   of the static list, initial assertive-alert timing, and human subjective listening remain
-  outside that evidence. The `y901` facade does build for `wasm32`;
-  `TerminalWidget` works there too, but `attach_shell` returns an error because a browser
-  cannot spawn a process.
+  outside that evidence. The default `y901` facade and the optional `y901-extras`
+  extension both build for `wasm32`; `TerminalWidget` works there, but `attach_shell`
+  returns an error because a browser cannot spawn a process.
 - **0.x API.** Breaking changes bump the minor version (0.3.0, 0.4.0 …) and ship migration
   notes in `docs/RELEASE_NOTES_v*.md`; published version numbers are never reused.
 
@@ -137,18 +165,24 @@ cargo run -p y901-shell --example alert         # four alert variants
 
 ```
 y901                 single entry point: re-exports + prelude + create_runtime()
-y901-core            pure logic: terminal grid / cell widths / intervals
+y901-core            pure primitives: interval sets / Unicode display width
 y901-ui              framework: Widget / UiTree / layout / events / theme / animation / semantics
 y901-a11y            semantics -> AccessKit bridge (Windows UIA / Linux AT-SPI, behind features)
 y901-widgets         widgets: Button / Table / Alert / Switch / ...
-y901-extras          subsystem widgets: TerminalWidget (grid + VT + PTY)
-y901-render          software rasterizer + in-house TTF engine + atlas + text shaping
+y901-extras          optional subsystem extensions: currently TerminalWidget (grid + VT + PTY)
+y901-render          software rasterizer + shared GPU scene recorder + TTF engine + atlas
 y901-runtime         platform-agnostic contracts: Host / PlatformRuntime / frames / fonts
 y901-backend-win32   Win32 + D3D11 + DirectWrite + IME + DPI
-y901-backend-x11     X11 backend (Xvfb + real-server spot checks)
-y901-backend-web     browser backend (wasm32, multiple canvases/runtimes per page)
+y901-backend-x11     X11 backend + optional runtime-loaded EGL/GLES3 scene
+y901-backend-web     browser backend (WebGL2 scene optional; 2D fallback)
 y901-shell           app shell: create_runtime() + clipboard + secrets + screenshots
 ```
+
+`y901-extras` is the only optional subsystem extension crate. It is never a default dependency of
+`y901-core`, `y901-ui`, `y901-widgets`, `y901-render`, the platform backends,
+`y901-shell` or the `y901` facade.
+It is also the maintained home for terminal support; there is no separate
+`y901-terminal` crate.
 
 ## Documentation
 
@@ -160,6 +194,7 @@ y901-shell           app shell: create_runtime() + clipboard + secrets + screens
 - [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md) — architecture, component model, rendering contract (Chinese)
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md) — release process and pitfalls (Chinese)
 - [docs/WASM.md](https://github.com/901548/y901/blob/main/docs/WASM.md) — browser backend design and gaps (Chinese)
+- [docs/MIGRATION_0.9.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.9.md) — 0.8 → 0.9 terminal split
 
 Internal design documents are written in Chinese; public entry points (README, quick start,
 platform matrix) are in English.

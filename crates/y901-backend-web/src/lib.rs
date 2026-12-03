@@ -688,6 +688,10 @@ pub struct WasmState {
     pub fullscreen_error: FullscreenErrorSlot,
     /// 软渲染器（产像素）。
     pub soft: SoftBackend,
+    /// 可选 GPU 场景记录器（feature `webgl` 且场景管线可用）。
+    ///
+    /// 文本/度量仍由 `soft` 提供；这里只保存实例流、图集脏区与图片纹理。
+    pub gpu: Option<y901_render::GpuScene>,
     /// 上屏器。
     pub present: Present,
     /// UI 树（`run` 时注入）。
@@ -783,8 +787,10 @@ pub struct WasmState {
 /// 会同时可变借用"整块 state"和"state 里的 tree"，借用检查器不允许。
 /// 这一层包装把 `tree` / `host` 排除在外，于是三者可以并存（零 `take`、零签名改动）。
 pub struct WasmWindow<'a> {
-    /// Web 上没有 GPU：光栅化走 `SoftBackend`。
+    /// 软后端：CPU 回退时光栅化；GPU 路径下提供字体、度量与图集。
     pub soft: &'a mut SoftBackend,
+    /// 可选 GPU 场景记录器。
+    pub gpu: Option<&'a mut y901_render::GpuScene>,
     /// 把像素送上 canvas 的呈现器。
     pub present: &'a mut Present,
     /// 绑定的 `<canvas>` 元素。
@@ -817,6 +823,7 @@ impl WindowBackend for WasmWindow<'_> {
 
     fn render(&mut self, tree: &mut UiTree) -> Result<RenderOutcome, String> {
         // 帧边界先建立（统计关闭时这里只有一次 `Option` 赋值）。
+        self.present.note_render_started();
         self.present.stats_begin_frame();
         // `is_full()` 时 `rects()` 是空的（full 是标志），按"隐式一个整窗矩形"计 1。
         let dirty_rects = if tree.dirty().is_full() {
@@ -825,8 +832,69 @@ impl WindowBackend for WasmWindow<'_> {
             tree.dirty().rects().len() as u32
         };
         if tree.dirty().is_empty() {
+            self.present.note_render_skipped();
             self.present.stats_mark_skipped();
             return Ok(RenderOutcome::Skipped);
+        }
+
+        // GPU 场景失败时，同一帧必须用**完整 CPU 重绘**回退。GPU 路径已经消费了
+        // 树脏区并更新了字体帧号，不能再按旧脏区局部重绘，否则缓冲里会残留更早的画面。
+        #[cfg(feature = "webgl")]
+        let mut force_full_cpu = false;
+
+        // **GPU 场景路径**：UI 调用先记录成实例流，再一次性上传实例/图集/图片
+        // 并由 WebGL2 绘制。文本图集和度量仍来自同一个 `SoftBackend` 字体引擎。
+        #[cfg(feature = "webgl")]
+        if self.present.webgl_scene_ready() {
+            if let Some(gpu) = self.gpu.as_deref_mut() {
+                let on = self.present.stats_enabled();
+                let t_prepare = y901_runtime::render_stats::mark(on);
+                if self.present.webgl_needs_full_upload()
+                    || self.present.take_gpu_scene_reupload_request()
+                {
+                    gpu.request_image_reupload_all();
+                }
+                tree.invalidate_all();
+                self.present.stats_record(
+                    y901_runtime::render_stats::StageId::RenderPrepare,
+                    y901_runtime::render_stats::since(t_prepare),
+                );
+                let (vw, vh) = (self.canvas.width(), self.canvas.height());
+                self.present.stats_dirty(dirty_rects, vw as u64 * vh as u64);
+
+                let t_cmd = y901_runtime::render_stats::mark(on);
+                {
+                    let mut canvas = y901_render::GpuCanvas::new(self.soft, gpu);
+                    tree.render(&mut canvas);
+                }
+                self.present.stats_record(
+                    y901_runtime::render_stats::StageId::CommandGen,
+                    y901_runtime::render_stats::since(t_cmd),
+                );
+
+                let meta = gpu.finish(self.soft.font_engine_mut());
+                let (atlas, atlas_size) = self.soft.font_atlas();
+                let clear = gpu.clear_color();
+                let t_upload = y901_runtime::render_stats::mark(on);
+                let presented = self
+                    .present
+                    .present_gpu_scene(gpu, atlas, atlas_size, &meta, clear);
+                if presented {
+                    self.present.stats_record(
+                        y901_runtime::render_stats::StageId::Upload,
+                        y901_runtime::render_stats::since(t_upload),
+                    );
+                    self.present.stats_finish_gpu();
+                    return Ok(RenderOutcome::Presented);
+                }
+                force_full_cpu = true;
+                // 场景失败：同一帧回落到 CPU 路径。`Present` 已禁用场景管线，
+                // 后续帧即使仍绑定 WebGL 上下文，也会走纹理上屏（实例场景已禁用）。
+            }
+        }
+        #[cfg(feature = "webgl")]
+        if force_full_cpu {
+            tree.invalidate_all();
         }
 
         // **保留帧缓冲 + 只重绘脏区**。
@@ -875,7 +943,11 @@ impl WindowBackend for WasmWindow<'_> {
     }
 
     fn set_theme(&mut self, theme: y901_ui::theme::Theme) -> Result<(), String> {
-        self.soft.set_theme(theme)
+        self.soft.set_theme(theme)?;
+        if let Some(gpu) = self.gpu.as_deref_mut() {
+            gpu.set_theme(theme);
+        }
+        Ok(())
     }
 
     /// 浏览器必须走真正的 Fullscreen API；默认 trait 实现的 `Ok(())` 是
@@ -884,7 +956,7 @@ impl WindowBackend for WasmWindow<'_> {
         set_fullscreen_with_slot(self.canvas, on, self.fullscreen_error)
     }
 
-    /// 本后端的分阶段统计种类（Web = 纯 CPU + canvas 上屏四段）。
+    /// 本后端的分阶段统计种类（Web = Canvas2D / WebGL2 场景混合路径）。
     fn render_stats_backend(&self) -> Option<y901_runtime::render_stats::BackendKind> {
         Some(y901_runtime::render_stats::BackendKind::Web)
     }
@@ -921,6 +993,16 @@ impl WasmState {
         soft.set_proportional_text(true);
         let cloned: HtmlCanvasElement = canvas.clone().into();
         let present = Present::new(cloned);
+        let gpu_theme = *soft.theme();
+        #[cfg(feature = "webgl")]
+        let gpu = present
+            .webgl_scene_ready()
+            .then(|| y901_render::GpuScene::new(Some(gpu_theme)));
+        #[cfg(not(feature = "webgl"))]
+        let gpu = {
+            let _ = gpu_theme;
+            None
+        };
         // **ARIA 镜像在这里建一次**：容器要复用（见字段注释）；没有 body 就整体关掉。
         #[cfg(feature = "a11y")]
         let (aria, aria_doc) =
@@ -934,6 +1016,7 @@ impl WasmState {
             ime_id,
             fullscreen_error: Rc::new(RefCell::new(None)),
             soft,
+            gpu,
             present,
             tree: None,
             host: None,
@@ -1214,6 +1297,7 @@ fn frame_once(
     #[cfg(feature = "a11y")]
     let WasmState {
         soft,
+        gpu,
         present,
         canvas,
         tree,
@@ -1229,6 +1313,7 @@ fn frame_once(
     #[cfg(not(feature = "a11y"))]
     let WasmState {
         soft,
+        gpu,
         present,
         canvas,
         tree,
@@ -1246,6 +1331,7 @@ fn frame_once(
     dispatch_aria_actions(aria.as_mut(), tree);
     let mut window = WasmWindow {
         soft,
+        gpu: gpu.as_mut(),
         present,
         canvas,
         events: &*events,

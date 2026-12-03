@@ -1,0 +1,149 @@
+# Web direct checks 2026-12-03T16:12:36.1386929+08:00
+>>> cargo check -p y901-backend-web --features webgl --target wasm32-unknown-unknown --offline
+    Checking y901-runtime v0.9.0 (F:\Y901\crates\y901-runtime)
+    Checking y901-render v0.9.0 (F:\Y901\crates\y901-render)
+    Checking y901-backend-web v0.9.0 (F:\Y901\crates\y901-backend-web)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.31s
+>>> cargo check -p y901-shell --features webgl --target wasm32-unknown-unknown --offline
+    Checking y901-shell v0.9.0 (F:\Y901\crates\y901-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.49s
+>>> cargo test -p y901-runtime --lib --offline
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src\lib.rs (target\debug\deps\y901_runtime-af319ce07c3fff3a.exe)
+
+running 37 tests
+test gfx::tests::recording_backend_can_simulate_device_loss ... ok
+test gfx::tests::empty_frame_still_reports_present ... ok
+test gfx::tests::recording_backend_records_calls_in_order ... ok
+test render_stats::tests::collector_can_force_sampling_for_debug_tools ... ok
+test render_stats::tests::collector_finish_gpu_preserves_scene_counters ... ok
+test render_stats::tests::collector_reuses_one_object_and_zeroes_cpu_counters ... ok
+test render_stats::tests::collector_discard_prevents_delivery ... ok
+test render_stats::tests::collector_skipped_frame_has_no_stage_values ... ok
+test render_stats::tests::compositor_is_never_measurable_on_any_backend ... ok
+test render_stats::tests::merge_backend_never_touches_presented ... ok
+test render_stats::tests::cpu_backends_merge_command_generation_into_raster ... ok
+test render_stats::tests::d3d11_declares_gpu_and_compositor_unavailable ... ok
+test render_stats::tests::enabled_mark_returns_a_timestamp_and_records_a_duration ... ok
+test render_stats::tests::every_stage_id_round_trips_through_set_and_get ... ok
+test render_stats::tests::frame_unavailable_can_explain_a_measurable_stage_this_frame ... ok
+test render_stats::tests::gpu_execute_can_never_be_reported_as_measured ... ok
+test render_stats::tests::measured_zero_is_legal_and_distinct_from_no_measurement ... ok
+test render_stats::tests::json_never_prints_a_fake_zero_for_unmeasurable_stages ... ok
+test render_stats::tests::not_applicable_and_unavailable_are_distinct ... ok
+test render_stats::tests::reset_for_next_frame_clears_stages_and_counters_but_keeps_identity ... ok
+test render_stats::tests::collector_is_inert_when_disabled ... ok
+test render_stats::tests::disabled_stats_produce_no_measurements ... ok
+test render_stats::tests::set_overwrites_instead_of_accumulating ... ok
+test runtime::guard_tests::elapsed_ms_reports_the_supplied_frame_duration ... ok
+test render_stats::tests::web_only_pixel_stages_do_not_exist_on_other_backends ... ok
+test runtime::guard_tests::busy_wait_uses_remaining_frame_budget ... ok
+test render_stats::tests::unavailable_reasons_are_never_empty ... ok
+test runtime::guard_tests::tick_period_prefers_16ms_when_work_or_subscribers_exist ... ok
+test render_stats::tests::unavailable_entry_for_not_applicable_stage_is_rejected ... ok
+test runtime::guard_tests::tick_period_falls_back_to_idle_wait_only_when_fully_idle ... ok
+test tests::browser_file_metadata_survives_translation ... ok
+test tests::char_becomes_text ... ok
+test tests::key_repeat_and_release_stay_distinct ... ok
+test tests::snapshot_hooks_are_host_contract ... ok
+test tests::mouse_translates_to_positional_event ... ok
+test tests::set_cursor_and_close_emit_nothing ... ok
+test runtime::guard_tests::run_loop_never_queries_dirty_directly ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+>>> cargo test -p y901-backend-web --lib --offline
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_web-fbcdc40397695825.exe)
+
+running 86 tests
+test cursor_write_tests::changed_value_is_written ... ok
+test cursor_write_tests::instance_ime_ids_are_unique ... ok
+test cursor_write_tests::missing_important_priority_is_restored ... ok
+test keys::tests::altgr_and_option_are_left_to_the_input_event ... ok
+test cursor_write_tests::same_value_and_priority_is_skipped ... ok
+test font_engine::tests::constructs_soft_backend ... ok
+test keys::tests::char_from_dom_ignores_named_keys ... ok
+test cursor_write_tests::empty_instance_keeps_the_legacy_ime_id ... ok
+test keys::tests::duplicate_composition_commit_is_matched_exactly_once ... ok
+test cursor_write_tests::invalid_instance_ids_are_rejected_before_touching_dom ... ok
+test keys::tests::keyup_is_delivered_for_printable_and_control_keys ... ok
+test keys::tests::bottom_of_canvas_maps_to_last_ui_row ... ok
+test keys::tests::char_from_dom_matches_key_mapping_for_printables ... ok
+test font_engine::tests::blank_glyph_is_empty ... ok
+test keys::tests::code_wins_over_key_for_special_keys ... ok
+test keys::tests::do_not_refocus_when_focus_had_already_moved_elsewhere ... ok
+test fullscreen_error_tests::async_errors_are_isolated_per_instance_slot ... ok
+test keys::tests::backspace_works_again_as_soon_as_the_event_says_composition_ended ... ok
+test debug_tests::raw_event_counters_classify_and_accumulate ... ok
+test keys::tests::control_keys_pass ... ok
+test keys::tests::line_mode_delta_is_scaled_to_pixels ... ok
+test keys::tests::keys_from_other_focus_do_not_pass ... ok
+test keys::tests::keyup_is_isolated_by_focus_and_composition ... ok
+test keys::tests::maps_function_keys_within_range ... ok
+test keys::tests::maps_modifier_flags_independently ... ok
+test keys::tests::maps_primary_middle_secondary_buttons ... ok
+test keys::tests::mapping_is_identity_inside_the_canvas ... ok
+test keys::tests::maps_space_to_explicit_space_char ... ok
+test keys::tests::maps_arrow_keys_by_code ... ok
+test keys::tests::maps_printable_characters_from_key ... ok
+test keys::tests::maps_navigation_keys_by_code ... ok
+test keys::tests::maps_special_keys_by_code ... ok
+test keys::tests::page_mode_converts_css_page_height_before_applying_dpr ... ok
+test keys::tests::never_refocus_before_the_user_touched_the_canvas ... ok
+test keys::tests::nothing_passes_while_composing ... ok
+test keys::tests::out_of_range_values_are_clamped_or_safe ... ok
+test keys::tests::meta_is_folded_into_ctrl_for_macos_shortcuts ... ok
+test keys::tests::pointer_pos_clamps_out_of_canvas_coordinates ... ok
+test keys::tests::pointer_pos_scales_css_pixels_by_dpr ... ok
+test keys::tests::pointer_pos_survives_bogus_inputs ... ok
+test keys::tests::page_mode_delta_is_scaled_to_viewport ... ok
+test keys::tests::rejects_non_printable_and_multi_char_keys ... ok
+test keys::tests::refocus_when_user_was_typing_in_our_input ... ok
+test keys::tests::rejects_control_characters ... ok
+test keys::tests::printable_keys_are_left_to_the_input_event ... ok
+test keys::tests::unknown_delta_mode_falls_back_to_pixels ... ok
+test keys::tests::rejects_side_buttons ... ok
+test keys::tests::top_of_canvas_maps_to_top_of_ui ... ok
+test keys::tests::wheel_delta_is_negated_per_pixel ... ok
+test keys::tests::rejects_out_of_range_or_malformed_function_keys ... ok
+test keys::tests::wheel_delta_of_non_finite_values_is_zero ... ok
+test pointer_move_coalescing_tests::button_events_keep_moves_in_order ... ok
+test pointer_move_coalescing_tests::consecutive_moves_collapse_to_the_latest_position ... ok
+test present::tests::all_four_upload_stages_survive_a_round_trip ... ok
+test present::tests::bgra_cache_updates_only_damaged_rects ... ok
+test present::tests::bogus_dpr_falls_back_to_one ... ok
+test present::tests::consecutive_rows_merge_into_one_band ... ok
+test present::tests::dirty_rect_conversion_only_touches_the_rect ... ok
+test present::tests::dpr_one_keeps_css_size ... ok
+test present::tests::dpr_two_doubles_the_backing_store ... ok
+test present::tests::disjoint_changes_stay_separate ... ok
+test present::tests::full_plan_matches_the_existing_full_conversion ... ok
+test present::tests::identical_frames_have_no_damage ... ok
+test present::tests::large_damage_plans_full_frame ... ok
+test present::tests::mismatched_buffer_length_is_not_comparable ... ok
+test present::tests::no_damage_plans_skip ... ok
+test present::tests::preserves_length_alpha_and_row_order ... ok
+test present::tests::record_upload_is_a_no_op_when_stats_are_off ... ok
+test present::tests::single_pixel_change_yields_one_pixel_rect ... ok
+test present::tests::rect_copy_writes_only_that_region ... ok
+test present::tests::skip_plan_does_not_convert_any_pixel ... ok
+test present::tests::small_damage_plans_rects ... ok
+test present::tests::swaps_channels_without_reordering_rows ... ok
+test present::tests::too_many_rects_plan_full_frame ... ok
+test present::tests::upload_stages_map_to_their_own_stage_ids ... ok
+test present::tests::zero_viewport_plans_full_frame ... ok
+test tick_timing_tests::idle_period_still_fires_on_accumulated_dt ... ok
+test tick_timing_tests::non_finite_elapsed_never_fires ... ok
+test tick_timing_tests::tick_is_due_at_or_after_the_period ... ok
+test web_clipboard::tests::empty_paste_is_not_the_same_as_never_read ... ok
+test web_clipboard::tests::paste_overwrites_previous_text ... ok
+test web_clipboard::tests::reset_clears_the_cache ... ok
+test web_clipboard::tests::set_clears_the_paste_flag ... ok
+test web_clipboard::tests::set_then_get_roundtrips ... ok
+test wheel_coalescing_tests::consecutive_wheels_at_the_same_point_accumulate ... ok
+test wheel_coalescing_tests::wheel_position_modifiers_and_button_events_keep_order ... ok
+
+test result: ok. 86 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+EXIT=0

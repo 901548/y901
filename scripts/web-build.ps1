@@ -87,7 +87,8 @@ $requiredExports = @(
     'y901_fullscreen_probe_for',
     'y901_debug_runtimes',
     'y901_debug_set_enabled_for',
-    'y901_debug_snapshot_for'
+    'y901_debug_snapshot_for',
+    'y901_debug_clear_trace_for'
 )
 foreach ($fn in $requiredExports) {
     if ($dts -notmatch [regex]::Escape("export function $fn")) {

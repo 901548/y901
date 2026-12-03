@@ -1371,47 +1371,80 @@ async function runInteractionMode(send) {
 }
 
 async function runWebglMode(send) {
-  // 1) 必须真正跑完首帧。`uploadedFrames` 由 Present 在上传并绘制后加一，
-  //    因此 >0 同时证明软后端产出了像素、上屏路径执行过。
+  // 1) 必须真正跑完实例化 GPU 场景首帧，而不是悄悄回退到 2D。
   const first = await waitForRendererProbe(
     send,
-    (state) => state.uploadedFrames > 0,
-    '等待 WebGL 页面首帧上屏'
+    (state) =>
+      state.renderer === 'webgl2' &&
+      state.webglSceneReady === true &&
+      state.gpuFrames > 0 &&
+      state.uploadedFrames > 0,
+    '等待 WebGL2 实例化场景首帧'
   );
   // 页面在真字体换装完成后再改标题；等它稳定，避免把字体触发的那一帧
   // 误判成"无变化帧"。
   await waitForTitle(send, 'Y901 WEBGL READY', '等待字体换装完成');
   await sleep(250);
+  const ready = await readRendererProbe(send);
+  const expectedMinBatches =
+    Number(
+      await evaluate(
+        send,
+        'Number(window.__y901ExpectedMinBatches || 1)'
+      )
+    ) || 1;
+  if (
+    ready.renderer !== 'webgl2' ||
+    ready.webglSceneReady !== true ||
+    ready.webglSceneError ||
+    ready.webglSceneDisabled
+  ) {
+    throw new Error(
+      `WebGL2 场景管线未就绪：renderer=${ready.renderer} ` +
+        `ready=${ready.webglSceneReady} disabled=${ready.webglSceneDisabled} ` +
+        `error=${ready.webglSceneError || ready.webglError || 'none'}`
+    );
+  }
+  if (
+    Number(ready.gpuInstances) <= 0 ||
+    Number(ready.gpuDrawnInstances) <= 0 ||
+    Number(ready.gpuBatches) <= 0
+  ) {
+    throw new Error(
+      `GPU 场景没有实际提交实例：instances=${ready.gpuInstances} ` +
+        `drawn=${ready.gpuDrawnInstances} batches=${ready.gpuBatches}`
+    );
+  }
+  if (Number(ready.gpuBatches) < expectedMinBatches) {
+    throw new Error(
+      `GPU 场景批次数不足：${ready.gpuBatches} < ${expectedMinBatches}`
+    );
+  }
 
-  // 2) 没有脏区的帧必须 `Skip`。
-  //    浏览器只在"有事件 / 有动画"时排下一帧，静止时不会空转，所以不能干等；
-  //    这里发一个不会改变像素的鼠标移动来驱动恰一帧，再断言：
-  //    `presentCalls` 增加、`uploadedFrames` 不变、`lastPlan == skip`。
+  // 2) 没有脏区的帧必须完全跳过 GPU 提交。
+  //    rAF 会持续跑，但静态界面不应重复上传实例/图集或重绘 canvas。
   const beforeIdle = await readRendererProbe(send);
-  await send('Input.dispatchMouseEvent', {
-    type: 'mouseMoved',
-    x: 1,
-    y: 1,
-    button: 'none',
-  });
   const idle = await waitForRendererProbe(
     send,
-    (state) => state.presentCalls > beforeIdle.presentCalls,
-    '等待一次无变化的帧'
+    (state) =>
+      state.renderCalls > beforeIdle.renderCalls &&
+      state.skippedFrames > beforeIdle.skippedFrames,
+    '等待一次无脏区的跳过帧'
   );
   if (
-    idle.lastPlan !== 'skip' ||
+    idle.gpuFrames !== beforeIdle.gpuFrames ||
     idle.uploadedFrames !== beforeIdle.uploadedFrames
   ) {
     throw new Error(
-      `无变化帧应零上传，但 lastPlan=${idle.lastPlan} ` +
-        `uploadedFrames=${idle.uploadedFrames}（此前 ${beforeIdle.uploadedFrames}）`
+      `无脏区帧不应提交 GPU：gpuFrames=${idle.gpuFrames}` +
+        `（此前 ${beforeIdle.gpuFrames}）uploadedFrames=${idle.uploadedFrames}` +
+        `（此前 ${beforeIdle.uploadedFrames}）`
     );
   }
 
   // 3) 运行期上下文丢失/恢复：用 WEBGL_lose_context 扩展真实丢上下文。
   //    恢复后必须重建 shader/program/VAO/texture，并强制整帧重传；
-  //    前后截图逐像素比较，证明不是只把探针状态改绿、画布仍空白。
+  //    截图比较允许 GPU/CPU 字形抗锯齿差异，但界面结构必须仍可见。
   const beforeLossShot = await capturePng(send, 'webgl-before-loss.png');
   const beforeLoss = await readRendererProbe(send);
   const lostRequest = await evaluate(
@@ -1446,6 +1479,7 @@ async function runWebglMode(send) {
       state.webglRestoredEvents > (lost.webglRestoredEvents ?? 0) &&
       state.webglRebuilds > (beforeLoss.webglRebuilds ?? 0) &&
       state.uploadedFrames > lost.uploadedFrames &&
+      state.webglSceneReady === true &&
       state.lastUpload === 'full' &&
       !state.webglError,
     '等待 WebGL 资源重建并整帧恢复'
@@ -1453,10 +1487,11 @@ async function runWebglMode(send) {
   await sleep(200);
   const afterRestoreShot = await capturePng(send, 'webgl-after-restore.png');
 
-  // 4) 真实输入必须只触发脏窗口上传，而不是整帧 `putImageData` / `texImage2D`。
+  // 4) 真实输入必须重新进入实例化 GPU 场景，并上传字形图集；
+  //    不能恢复后永远停留在 CPU 纹理回退。
   const { input } = await focusTextInput(send, 'user-in');
   const initialValue = String(input.value ?? '');
-  const beforeUploads = (await readRendererProbe(send)).uploadedFrames;
+  const beforeInput = await readRendererProbe(send);
 
   await dispatchKey(send, {
     key: 'Z',
@@ -1472,21 +1507,40 @@ async function runWebglMode(send) {
   const typedValue = String(findNode(typedTree, 'user-in').value ?? '');
   const changed = await waitForRendererProbe(
     send,
-    (state) => state.uploadedFrames > beforeUploads,
-    '等待输入后的脏窗口上传'
+    (state) =>
+      state.gpuFrames > beforeInput.gpuFrames &&
+      state.uploadedFrames > beforeInput.uploadedFrames &&
+      state.webglSceneReady === true,
+    '等待输入后重新进入 GPU 场景'
   );
+  if (
+    changed.webglSceneDisabled ||
+    Number(changed.gpuAtlasBytes) <= 0 ||
+    Number(changed.gpuDrawnInstances) <= 0 ||
+    Number(changed.gpuBatches) < expectedMinBatches
+  ) {
+    throw new Error(
+      `输入后的 GPU 场景统计不完整：disabled=${changed.webglSceneDisabled} ` +
+        `atlasBytes=${changed.gpuAtlasBytes} drawn=${changed.gpuDrawnInstances} ` +
+        `batches=${changed.gpuBatches} < ${expectedMinBatches}`
+    );
+  }
 
   return {
     renderer: changed.renderer,
     webglFeature: changed.webglFeature,
     webglError: changed.webglError ?? '',
+    webglSceneReady: changed.webglSceneReady,
+    webglSceneDisabled: changed.webglSceneDisabled,
+    webglSceneError: changed.webglSceneError ?? '',
     canvasWidth: changed.canvasWidth,
     canvasHeight: changed.canvasHeight,
     dpr: changed.dpr,
     firstPlan: first.lastPlan,
     firstUpload: first.lastUpload,
-    idlePlan: idle.lastPlan,
-    idleUploads: idle.uploadedFrames,
+    idleSkippedDelta: idle.skippedFrames - beforeIdle.skippedFrames,
+    idleGpuDelta: idle.gpuFrames - beforeIdle.gpuFrames,
+    idleUploadDelta: idle.uploadedFrames - beforeIdle.uploadedFrames,
     beforeLossShot,
     afterRestoreShot,
     lostEvents: recovered.webglLostEvents,
@@ -1494,10 +1548,17 @@ async function runWebglMode(send) {
     webglRebuilds: recovered.webglRebuilds,
     recoveredPlan: recovered.lastUpload,
     recoveredUploadedFrames: recovered.uploadedFrames,
+    recoveredGpuFrames: recovered.gpuFrames,
     initialValue,
     typedValue,
     lastUpload: changed.lastUpload,
     uploadedFrames: changed.uploadedFrames,
+    gpuFrames: changed.gpuFrames,
+    gpuInstances: changed.gpuInstances,
+    gpuDrawnInstances: changed.gpuDrawnInstances,
+    gpuBatches: changed.gpuBatches,
+    gpuAtlasBytes: changed.gpuAtlasBytes,
+    expectedMinBatches,
   };
 }
 
@@ -2156,6 +2217,7 @@ async function readA11ySurface(
           label: el.getAttribute('aria-label') || '',
           value,
           expanded: el.getAttribute('aria-expanded') || '',
+          actions: el.getAttribute('data-y901-actions') || '',
           focused: el.getAttribute('data-y901-focused') === 'true',
           sensitive: el.getAttribute('data-y901-sensitive') === 'true',
         };
@@ -2190,6 +2252,7 @@ async function readA11ySurface(
                 node.getAttribute('data-y901-value') ||
                 '',
           expanded: node.getAttribute('aria-expanded') || '',
+          actions: node.getAttribute('data-y901-actions') || '',
           selected: node.getAttribute('aria-selected') || '',
           modal: node.getAttribute('aria-modal') || '',
           activeDescendant: node.getAttribute('aria-activedescendant') || '',
@@ -2199,6 +2262,14 @@ async function readA11ySurface(
       });
       const roleCount = (role) =>
         nodes.filter((node) => node.getAttribute('role') === role).length;
+      const treeItems = nodes
+        .filter((node) => node.getAttribute('role') === 'treeitem')
+        .map((node) => ({
+          id: node.getAttribute('data-y901-id') || '',
+          label: node.getAttribute('aria-label') || '',
+          expanded: node.getAttribute('aria-expanded') || '',
+          actions: node.getAttribute('data-y901-actions') || '',
+        }));
       const menuPopupElement = nodes.find(
         (node) => node.getAttribute('role') === 'menu'
       );
@@ -2277,6 +2348,7 @@ async function readA11ySurface(
           : { targetId: '', valid: false, role: '', label: '' },
         menuStatus: byId('menu-status'),
         treeItemCount: roleCount('treeitem'),
+        treeItems,
         listItemCount: roleCount('listitem'),
         tabCount: roleCount('tab'),
         listboxCount: roleCount('listbox'),
@@ -3155,6 +3227,106 @@ async function runCollectionsMode(send) {
     2
   );
 
+  // **ARIA 默认激活扩展**：浏览器没有独立 expand/collapse 事件，读屏器对
+  // treeitem 的默认动作仍会落到 DOM click。隐藏镜像必须把这一次 click 同时
+  // 翻译成"选择 + 当前展开状态的反向切换"，且焦点不能离开 IME 桥。
+  const collapsedTree = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const src = surface.dom.treeItems.find((item) => item.id === 'files#i0');
+      return (
+        surface.dom.treeItemCount === 2 &&
+        src?.expanded === 'false' &&
+        String(src?.actions ?? '').split(/\s+/).includes('expand')
+      );
+    },
+    '等待 ARIA treeitem 暴露折叠状态与 expand 动作'
+  );
+  const ariaTreeTarget = await evaluate(
+    send,
+    `(() => {
+      const root = document.getElementById('y901-a11y');
+      const node = root?.querySelector('[data-y901-id="files#i0"]');
+      if (!node) return { found: false };
+      const out = {
+        found: true,
+        id: node.getAttribute('data-y901-id') || '',
+        domId: node.id || '',
+        role: node.getAttribute('role') || '',
+        expanded: node.getAttribute('aria-expanded') || '',
+        actions: node.getAttribute('data-y901-actions') || '',
+        activeIdBefore: document.activeElement?.id || '',
+      };
+      node.click();
+      return out;
+    })()`
+  );
+  if (!ariaTreeTarget?.found) {
+    throw new Error('隐藏 ARIA 镜像里找不到折叠的 src treeitem');
+  }
+  const expandedTree = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const src = surface.dom.treeItems.find((item) => item.id === 'files#i0');
+      return (
+        surface.dom.activeId === 'y901-ime' &&
+        surface.dom.focusedCount === 1 &&
+        surface.dom.focusedIds[0] === 'files' &&
+        surface.dom.treeItemCount === 4 &&
+        surface.dom.filesActive?.targetId === 'y901-a11y-files_u23_i0' &&
+        src?.expanded === 'true' &&
+        String(src?.actions ?? '').split(/\s+/).includes('collapse')
+      );
+    },
+    '等待 ARIA treeitem 激活后展开并保持 IME 焦点'
+  );
+  await evaluate(
+    send,
+    `(() => {
+      const node = document
+        .getElementById('y901-a11y')
+        ?.querySelector('[data-y901-id="files#i0"]');
+      node?.click();
+    })()`
+  );
+  const collapsedAgain = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const src = surface.dom.treeItems.find((item) => item.id === 'files#i0');
+      return (
+        surface.dom.activeId === 'y901-ime' &&
+        surface.dom.focusedCount === 1 &&
+        surface.dom.focusedIds[0] === 'files' &&
+        surface.dom.treeItemCount === 2 &&
+        src?.expanded === 'false'
+      );
+    },
+    '等待 ARIA treeitem 再次激活后折叠并保持 IME 焦点'
+  );
+  const treeAriaToggle = {
+    id: ariaTreeTarget.id,
+    domId: ariaTreeTarget.domId,
+    role: ariaTreeTarget.role,
+    actionsBefore: ariaTreeTarget.actions,
+    expandedBefore: ariaTreeTarget.expanded,
+    activeIdBefore: ariaTreeTarget.activeIdBefore,
+    expandedAfterExpand: expandedTree.dom.treeItems.find(
+      (item) => item.id === 'files#i0'
+    )?.expanded,
+    actionsAfterExpand: expandedTree.dom.treeItems.find(
+      (item) => item.id === 'files#i0'
+    )?.actions,
+    itemsAfterExpand: expandedTree.dom.treeItemCount,
+    activeIdAfterExpand: expandedTree.dom.activeId,
+    focusedIdsAfterExpand: expandedTree.dom.focusedIds,
+    expandedAfterCollapse: collapsedAgain.dom.treeItems.find(
+      (item) => item.id === 'files#i0'
+    )?.expanded,
+    itemsAfterCollapse: collapsedAgain.dom.treeItemCount,
+    activeIdAfterCollapse: collapsedAgain.dom.activeId,
+    focusedIdsAfterCollapse: collapsedAgain.dom.focusedIds,
+  };
+
   await dispatchTab(send, false);
   const listFocused = await waitForA11ySurface(
     send,
@@ -3235,6 +3407,7 @@ async function runCollectionsMode(send) {
 
   return {
     transitions,
+    treeAriaToggle,
     treeSteps,
     listSteps,
   };
@@ -4707,6 +4880,19 @@ async function runDebugMode(send) {
   if (!snapshot.runtimes.some((entry) => entry.runtimeId === 'dev')) {
     throw new Error(`runtime 列表缺少 dev：${JSON.stringify(snapshot.runtimes)}`);
   }
+  const trace = snapshot.hostEvents?.trace;
+  const traceCapacity = Number(snapshot.hostEvents?.traceCapacity ?? 0);
+  if (!Array.isArray(trace)) {
+    throw new Error('快照里缺少 hostEvents.trace 数组');
+  }
+  if (!(traceCapacity > 0)) {
+    throw new Error(`traceCapacity 无效：${snapshot.hostEvents?.traceCapacity}`);
+  }
+  if (trace.length > traceCapacity) {
+    throw new Error(
+      `trace 超过容量：${trace.length}/${traceCapacity}`
+    );
+  }
 
   const treeInspector = await evaluate(
     send,
@@ -4857,6 +5043,15 @@ async function runDebugMode(send) {
       `原始输入计数没有记录滚轮：${JSON.stringify(afterWheel?.debug?.input ?? null)}`
     );
   }
+  const wheelTrace = Array.isArray(afterWheel?.hostEvents?.trace) &&
+    afterWheel.hostEvents.trace.some(
+      (entry) => entry.category === 'event' && entry.name === 'wheel'
+    );
+  if (!wheelTrace) {
+    throw new Error(
+      `trace 没有记录滚轮事件：${JSON.stringify(afterWheel?.hostEvents?.trace ?? null)}`
+    );
+  }
 
   await evaluate(send, `window.y901Dev.setStatsEnabled(false)`);
   await sleep(100);
@@ -4885,8 +5080,13 @@ async function runDebugMode(send) {
     `(() => {
       const before = window.y901Dev.snapshot().hostEvents.commandCount;
       const report = window.y901Dev.dispatchTree('save', 'click', null);
-      const after = window.y901Dev.snapshot().hostEvents.commandCount;
-      return { before, after, report };
+      const afterSnapshot = window.y901Dev.snapshot();
+      return {
+        before,
+        after: afterSnapshot.hostEvents.commandCount,
+        report,
+        trace: afterSnapshot.hostEvents.trace
+      };
     })()`
   );
   if (!apiAction?.report?.ok || !apiAction.report.handled) {
@@ -4900,6 +5100,12 @@ async function runDebugMode(send) {
       apiAction.after !== apiAction.before + 1 ||
       apiAction.report.commandCountAfter !== apiAction.report.commandCountBefore + 1) {
     throw new Error(`API action 的 Host 命令计数不对：${JSON.stringify(apiAction)}`);
+  }
+  if (!Array.isArray(apiAction.trace) ||
+      !apiAction.trace.some(
+        (entry) => entry.category === 'command' && entry.name === 'save'
+      )) {
+    throw new Error(`trace 没有记录 save 命令：${JSON.stringify(apiAction.trace ?? null)}`);
   }
 
   const uiActionStart = await evaluate(
@@ -5079,6 +5285,69 @@ async function runDebugMode(send) {
     );
   }
 
+  const traceEviction = await evaluate(
+    send,
+    `(() => {
+      const capacity = Number(window.y901Dev.snapshot().hostEvents.traceCapacity) || 0;
+      const rounds = capacity + 12;
+      for (let i = 0; i < rounds; i++) {
+        const report = window.y901Dev.dispatchTree('save', 'click');
+        if (!report?.ok) return { ok: false, index: i, capacity, report };
+      }
+      const host = window.y901Dev.snapshot().hostEvents;
+      const entries = Array.isArray(host.trace) ? host.trace : [];
+      const seqs = entries.map((entry) => Number(entry.seq));
+      const monotonic = seqs.every(
+        (seq, index) => Number.isFinite(seq) && (index === 0 || seq > seqs[index - 1])
+      );
+      return {
+        ok: true,
+        capacity,
+        rounds,
+        length: entries.length,
+        total: Number(host.traceTotal) || 0,
+        firstSeq: seqs[0] ?? -1,
+        lastSeq: seqs[seqs.length - 1] ?? -1,
+        monotonic
+      };
+    })()`
+  );
+  if (!traceEviction?.ok) {
+    throw new Error(`轨迹填充失败：${JSON.stringify(traceEviction)}`);
+  }
+  if (traceEviction.length !== traceEviction.capacity) {
+    throw new Error(
+      `轨迹没有按容量淘汰：${traceEviction.length}/${traceEviction.capacity}`
+    );
+  }
+  if (!traceEviction.monotonic ||
+      traceEviction.lastSeq - traceEviction.firstSeq !== traceEviction.capacity - 1) {
+    throw new Error(`轨迹序号不连续：${JSON.stringify(traceEviction)}`);
+  }
+  if (traceEviction.total < traceEviction.rounds) {
+    throw new Error(`traceTotal 没有累计：${JSON.stringify(traceEviction)}`);
+  }
+
+  const traceCleared = await evaluate(
+    send,
+    `(async () => {
+      const button = document.getElementById('btn-trace-clear');
+      if (!button) return { hasButton: false, count: -1 };
+      button.click();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const after = window.y901Dev.snapshot().hostEvents.trace;
+      return {
+        hasButton: true,
+        count: Array.isArray(after) ? after.length : -1,
+        status: document.getElementById('status')?.textContent ?? ''
+      };
+    })()`
+  );
+  if (!traceCleared?.hasButton || traceCleared.count !== 0 ||
+      !String(traceCleared.status ?? '').includes('已清空')) {
+    throw new Error(`trace 清空失败：${JSON.stringify(traceCleared)}`);
+  }
+
   return {
     schemaVersion: snapshot.schemaVersion,
     runtimeId: snapshot.instance.runtimeId,
@@ -5126,6 +5395,10 @@ async function runDebugMode(send) {
       parameterizedAction.invalidTextUnchanged,
     treeUiTextValue: uiParameterizedState.value,
     treeUiTextSelected: uiParameterizedState.selectedRow,
+    traceCapacity,
+    traceEvicted: traceEviction.length === traceEviction.capacity &&
+      traceEviction.monotonic,
+    traceCleared: traceCleared.count === 0,
   };
 }
 

@@ -69,6 +69,9 @@ impl Widget for Leaf {
     fn id(&self) -> &str {
         &self.id
     }
+    fn focusable(&self) -> bool {
+        true
+    }
     fn measure(
         &mut self,
         _m: &dyn TextMetrics,
@@ -135,10 +138,9 @@ fn dispatch_allocs_per_event() {
         total as f64 / N as f64
     );
     // 键盘 dispatch 已优化到接近零分配：不能再用 `total > 0` 证明计数器接通
-    // （0 是期望值，不是故障）。改为钉住"每事件少于 4 次"的量级上限；
-    // 计数器本身由同文件的 hover 两个用例覆盖。
+    // （0 是期望值，不是故障）。这里钉住"平均每事件少于 1 次"的回归上限。
     assert!(
-        total < N * 4,
+        total < N,
         "键盘 dispatch 分配次数应保持低水位，实测 {total} 次 / {N} 事件"
     );
 }
@@ -166,7 +168,10 @@ fn hover_allocs_per_event() {
         "[dispatch] 100 节点树，同位置 MouseMove：每帧 {:.2} 次分配",
         total as f64 / N as f64
     );
-    assert!(total > 0);
+    assert!(
+        total < N,
+        "同位置 MouseMove 已优化为零分配，实测 {total} 次 / {N} 事件"
+    );
 }
 
 /// 分诊：同一只标在**空白处**移动（命中无控件、目标不变）时的分配。
@@ -195,5 +200,38 @@ fn hover_blank_area_allocs_per_event() {
         "[dispatch] 100 节点树，空白处 MouseMove：每帧 {:.2} 次分配",
         total as f64 / N as f64
     );
-    assert!(total < 100_000, "计数器应接上");
+    assert!(
+        total < N,
+        "空白处 MouseMove 已优化为零分配，实测 {total} 次 / {N} 事件"
+    );
+}
+
+/// 有焦点时同一位置的 MouseMove：焦点快照仍会在每个 `EventCtx` 里克隆。
+#[test]
+#[ignore = "基准：--ignored --nocapture"]
+fn hover_with_focus_allocs_per_event() {
+    let mut tree = UiTree::new(flat(100));
+    tree.layout(Size::new(400.0, 400.0), &Mono);
+    assert!(tree.set_focus(Some("f50".to_string())));
+
+    let ev = UiEvent::MouseMove {
+        pos: y901_ui::Pos::new(20.0, 20.0),
+    };
+    for _ in 0..10 {
+        let _ = tree.dispatch(&ev);
+    }
+    let _ = take_allocs();
+    const N: usize = 1000;
+    for _ in 0..N {
+        let _ = tree.dispatch(&ev);
+    }
+    let total = take_allocs();
+    eprintln!(
+        "[dispatch] 100 节点树，有焦点 MouseMove：每帧 {:.2} 次分配",
+        total as f64 / N as f64
+    );
+    assert!(
+        total < N,
+        "有焦点 MouseMove 也应保持每事件少于 1 次分配，实测 {total} 次 / {N} 事件"
+    );
 }

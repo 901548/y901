@@ -1,0 +1,59 @@
+=== GPU_SCENE_X11 ===
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling autocfg v1.5.1
+   Compiling libc v0.2.191
+   Compiling syn v1.0.109
+   Compiling unicode-width v0.2.3
+   Compiling thiserror v1.0.69
+   Compiling web-time v1.1.0
+   Compiling bitflags v1.3.2
+   Compiling pin-utils v0.1.1
+   Compiling cfg-if v1.0.5
+   Compiling ttf-parser v0.25.1
+   Compiling unicode-bidi v0.3.18
+   Compiling unicode-script v0.5.9
+   Compiling y901-core v0.9.0 (/mnt/f/Y901/crates/y901-core)
+   Compiling memoffset v0.7.1
+   Compiling y901-ui v0.9.0 (/mnt/f/Y901/crates/y901-ui)
+   Compiling syn v2.0.119
+   Compiling y901-render v0.9.0 (/mnt/f/Y901/crates/y901-render)
+   Compiling y901-runtime v0.9.0 (/mnt/f/Y901/crates/y901-runtime)
+   Compiling nix v0.26.4
+   Compiling rustbus_derive v0.5.0
+   Compiling thiserror-impl v1.0.69
+   Compiling rustbus v0.19.3
+   Compiling y901-backend-x11 v0.9.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.32s
+     Running tests/gpu_scene_x11.rs (/tmp/y901-target/debug/deps/gpu_scene_x11-2787e227f0726a48)
+
+running 4 tests
+test egl_gles3_draws_multiple_texture_batches_with_the_right_geometry ... ok
+test egl_gles3_survives_sequential_window_recreation ... ok
+test egl_gles3_scene_submits_frames_and_reaches_the_x_server ... ok
+test egl_gles3_two_windows_do_not_render_into_each_others_surfaces ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s
+
+EXIT_GPU_SCENE_X11=0
+=== PROTOCOL_AND_RESIZE ===
+   Compiling y901-backend-x11 v0.9.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.80s
+     Running tests/protocol_and_resize.rs (/tmp/y901-target/debug/deps/protocol_and_resize-a1eca7289634e627)
+
+running 10 tests
+test configure_notify_updates_size_and_frame_buffer ... ok
+test duplicate_configure_notify_is_deduped ... ok
+test get_property_all_handles_missing_and_empty_property ... ok
+test expose_after_resize_reports_current_size ... ok
+test get_property_all_rejects_oversized_property_explicitly ... ok
+test get_property_all_handles_16_and_32_bit_formats ... ok
+test get_property_all_reads_large_property_completely ... ok
+test get_property_single_page_reports_truncation_instead_of_returning_half ... ok
+test real_connection_nonblocking_poll_is_not_an_error ... ok
+test present_after_resize_paints_the_new_area ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.90s
+
+EXIT_PROTOCOL_AND_RESIZE=0

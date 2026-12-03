@@ -1,10 +1,11 @@
 //! # Y901
 //!
-//! **纯 Rust 桌面 UI 框架的单一入口**。依赖这一个 crate 就够：
+//! **纯 Rust 通用桌面 GUI 框架的单一入口**。默认依赖只包含通用 GUI：
+//! 窗口、布局、控件、渲染与平台后端；终端能力是显式可选扩展。
 //!
 //! ```toml
 //! [dependencies]
-//! y901 = "0.7.0"
+//! y901 = "0.9.0"
 //! ```
 //!
 //! ```no_run
@@ -21,11 +22,11 @@
 //!
 //! | 模块 | 子 crate | 职责 |
 //! |---|---|---|
-//! | [`core`] | `y901-core` | 终端网格、重排、列宽等纯数据原语 |
+//! | [`core`] | `y901-core` | 区间布局与 Unicode 显示宽度等纯数据原语 |
 //! | [`ui`] | `y901-ui` | 控件树、布局、事件、主题、渲染契约 |
 //! | [`render`] | `y901-render` | 字体引擎、软光栅器、图集、mip |
 //! | [`widgets`] | `y901-widgets` | 通用基础控件（按钮/文本/输入/滚动/布局容器） |
-//! | [`extras`] | `y901-extras` | 面向具体子系统的复杂控件 |
+//! | `terminal`（可选） | `y901-extras` | TerminalWidget / Grid / VT / PTY；启用 `terminal` / `extras` feature 才存在 |
 //! | [`runtime`] | `y901-runtime` | 平台无关事件循环与 `Host`/`PlatformRuntime` 契约 |
 //! | [`shell`] | `y901-shell` | `create_runtime()`、剪贴板、密钥、快照 |
 //! | [`backend`] | Windows / X11 / Web | 当前目标的平台后端（`cfg` 选择） |
@@ -53,9 +54,20 @@
 /// 只有启用 `a11y` feature 时才存在：它会把 accesskit 拉进依赖树。
 #[cfg(feature = "a11y")]
 pub use y901_a11y as a11y;
-/// 终端网格、重排与列宽等**纯数据**原语。
+/// 区间布局与 Unicode 显示宽度等**纯数据**原语。
 pub use y901_core as core;
-/// 面向具体子系统的扩展控件。
+/// 可选终端扩展：Grid / VT / PTY / `TerminalWidget`。
+///
+/// 默认不存在。终端应用要么直接依赖 `y901-extras`，要么启用本 crate 的
+/// `terminal`（或兼容别名 `extras`）feature：
+///
+/// ```toml
+/// y901 = { version = "0.9.0", features = ["terminal"] }
+/// ```
+#[cfg(feature = "terminal")]
+pub use y901_extras as terminal;
+/// 旧模块名的兼容别名；与 [`terminal`] 指向同一个扩展 crate。
+#[cfg(feature = "terminal")]
 pub use y901_extras as extras;
 /// 字体引擎、软光栅器、图集与 mip。
 pub use y901_render as render;
@@ -95,11 +107,6 @@ pub use y901_shell::create_runtime;
 #[cfg(target_arch = "wasm32")]
 pub use y901_shell::create_runtime_on;
 
-/// 启动应用与画界面**必用**的类型。
-///
-/// 只放"每个应用都会用到"的东西；控件请 `use y901::widgets::*`，
-/// 特殊能力请直接用对应模块。**不要**把它扩成"全量 re-export"——
-/// 那会让 glob 导入变得不可预测。
 /// 启动应用与画界面**必用**的类型。
 ///
 /// 只放"每个应用都会用到"的东西；控件请 `use y901::widgets::*`，
@@ -148,5 +155,63 @@ mod tests {
         let a: crate::ui::Size = crate::ui::Size::new(1.0, 2.0);
         let b: y901_ui::Size = a;
         assert_eq!(b.w, 1.0);
+    }
+
+    /// 发布身份与默认依赖图必须保持通用 GUI：终端只是显式扩展，不能在
+    /// 关键词、默认依赖或旧 `extras` 名称里回流。
+    #[test]
+    fn default_facade_is_not_a_terminal_framework() {
+        let manifest = include_str!("../Cargo.toml");
+        let keywords = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("keywords"))
+            .expect("Cargo.toml should declare keywords");
+        assert!(
+            !keywords.contains("\"terminal\""),
+            "terminal must not be a facade keyword: {keywords}"
+        );
+        assert!(manifest.contains("y901-extras"));
+        assert!(!manifest.contains("portable-pty"));
+        assert!(manifest.contains("default = []"));
+        assert!(manifest.contains("optional = true"));
+    }
+
+    /// 通用 crate 不得依赖终端扩展或 PTY；只有 `y901` 门面的可选
+    /// `terminal` feature 可以引用 `y901-extras`。
+    #[test]
+    fn general_crates_stay_terminal_free() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in [
+            "y901-core",
+            "y901-ui",
+            "y901-widgets",
+            "y901-render",
+            "y901-runtime",
+            "y901-a11y",
+            "y901-backend-win32",
+            "y901-backend-x11",
+            "y901-backend-web",
+            "y901-shell",
+        ] {
+            let manifest = std::fs::read_to_string(root.join("../").join(name).join("Cargo.toml"))
+                .unwrap_or_else(|e| panic!("read {name}/Cargo.toml: {e}"));
+            for forbidden in ["y901-extras", "portable-pty", "crossbeam-channel"] {
+                assert!(
+                    !manifest.contains(forbidden),
+                    "{name} must not depend on {forbidden}:\n{manifest}"
+                );
+            }
+        }
+    }
+
+    /// 终端扩展只能通过 `terminal` feature 显式启用。
+    #[cfg(feature = "terminal")]
+    #[test]
+    fn terminal_extension_is_opt_in() {
+        let terminal = crate::terminal::TerminalWidget::new("t", 80, 24);
+        assert_eq!(terminal.grid().cols, 80);
+        assert_eq!(terminal.grid().rows, 24);
+        let legacy = crate::extras::TerminalWidget::new("legacy", 1, 1);
+        assert_eq!(legacy.grid().cols, 1);
     }
 }

@@ -17,6 +17,7 @@
 | 布局 10k（release, avg） | 1 846 µs | **972 µs**（今日实测；+3.8%，历史值 936 µs） | **−47%** | 已修 |
 | 布局 50k（release, avg） | 12 675 µs | **6 727 µs** | **−47%（1.88×）** | 已修 |
 | 每节点堆分配 | 1.90 次 | **0.10 次** | **−95%** | 已修 |
+| 事件派发（MouseMove） | 6.00 次/事件 | **0.00 次/事件** | **−100%** | 已修 |
 | 字形图集（5k 字形，1024²） | 32 ns/次、0.7% 碎片 | 未动 | — | **无需优化** |
 | 实例提交（10k 矩形） | CPU 32 µs | 未动 | — | **无需优化** |
 | 帧级固定开销 | 6 885 µs（真机 RTX 4060 @144Hz，空帧）；6 887 µs（满帧） | 未动 | — | **已复测** |
@@ -678,3 +679,522 @@ cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture p
 
 在那之前，**不应引用 6.9ms 作为"渲染开销"或"提交开销"的代表值**——
 它只是屏幕刷新周期。
+
+---
+
+## 9. 事件派发：MouseMove 从 6 次分配降到 0（2026-12-02）
+
+高频事件路径此前每帧固定分配 **6 次**：悬停路径 `Vec`、悬停目标 `String`、
+脏区用 `target_id`、`EventCtx::target`，以及 `focus.clone()` 等。它们与树规模
+无关，但只要鼠标在动就是每事件一笔；输入框聚焦时还会再多一次焦点快照。
+
+本轮把三类对象改成 `UiTree` 复用缓冲：
+
+| 缓冲 | 用途 |
+|---|---|
+| `path_buf: Vec<usize>` | 命中路径 / 悬停路径；`path_of_into` 直接覆盖写入 |
+| `target_buf: String` | `EventCtx::target`；派发结束后归还容量 |
+| `focus_buf: Option<String>` | `EventCtx.focus` 快照；在 `finish_dispatch` 提前归还 |
+
+同时删除了 `dispatch` 里专供脏区使用的第二份 `target_id`。Relayout / Redraw
+统一在 `finish_dispatch` 内按 `relayout_from → target` 标脏；广播事件仍只把
+`broadcast_rects` 转成局部脏区。语义待检查集合改为先 `contains`，同一目标
+不重复克隆。
+
+同一坐标的 `MouseMove` 还会同时服务悬停跟踪与正式派发。旧实现各查一次
+`paint_order`，本轮改为共享一次 `raw_hit_index` 结果；Modal 门禁仍单独检查，
+因此 Enter/Leave 里开关模态不会读到过期命中。
+
+基准：`crates/y901-ui/tests/perf_dispatch_alloc.rs`（计数分配器，单线程 release，
+100 节点树，每组 1000 次事件）。
+
+| 场景 | 优化前 | 优化后 |
+|---|---:|---:|
+| 键盘 dispatch | 0.00 | **0.00** |
+| 同位置 MouseMove（目标不变） | 6.00 | **0.00** |
+| 空白处 MouseMove | 6.00 | **0.00** |
+| 有焦点 MouseMove | 1.00 | **0.00** |
+
+复跑：
+
+```powershell
+cargo test -p y901-ui --release --test perf_dispatch_alloc -- --ignored --nocapture --test-threads=1
+```
+
+证据：[`perf-dispatch-alloc-zero-2026-12-02.log`](evidence/perf-dispatch-alloc-zero-2026-12-02.log)。
+同一轮的墙钟门禁仍为 **PERF GATE: OK**，布局与软光栅数字在预算与噪声范围内：
+[`perf-gate-optimized-2026-12-02.log`](evidence/perf-gate-optimized-2026-12-02.log)。
+
+回归防线：四个基准都断言“平均每事件少于 1 次分配”，旧的
+`assert!(total > 0)` 已删除；新增“有焦点 MouseMove”场景防止焦点快照回潮。
+
+---
+
+## 10. 光标命中：10k 节点 39µs → 7µs（2026-12-02）
+
+`UiTree::cursor_at` 原来是独立的全树递归：每个可见节点都要调用
+`is_open()` / `clip()` / `rect()` / `cursor_at()` 四次虚函数。它和事件派发各查一次
+命中，所以每个 `MouseMove` 实际做两遍树遍历。
+
+现在复用 `paint_order` 的稠密命中结果：
+
+1. `raw_hit_index(pos)` 逆序扫一遍 `paint_order`，定位最上层命中；
+2. 沿 `parent` 链还原“根 → 命中节点”，只问这条祖先链的 `cursor_at(pos)`；
+3. 从命中节点向根找最近的**非 Default** 光标，保留 `SplitView` 分隔条等
+   “子节点默认、祖先声明”的继承语义；
+4. 常规深度（≤32）用固定栈，不分配；更深的树才退回 `path_of()`。
+
+这同时收紧了语义：被顶层节点遮住的兄弟节点**不再贡献光标**。否则会出现
+“显示手型、点下去却命中一个不响应点击的控件”。新增
+`cursor_at_ignores_covered_sibling`、`cursor_at_inherits_from_nearest_ancestor`
+与 40 层深树的 `cursor_at_handles_depth_beyond_fixed_stack` 锁定。
+
+基准：`crates/y901-ui/tests/perf_bench.rs::bench_cursor_and_mousemove_10k`
+（10k 个不重叠叶子，500 次采样，release，单线程）。
+
+| 场景 | 优化前 | 优化后（3 轮） |
+|---|---:|---:|
+| `cursor_at` avg | **39.0 µs** | **6.7 / 6.9 / 7.3 µs** |
+| `cursor_at` p50 | **38.6 µs** | **6.5 / 6.6 / 6.8 µs** |
+| `cursor_at` p95 | **42.7 µs** | **7.6 / 7.8 / 8.1 µs** |
+| 同树 `MouseMove` avg | 7.3 µs | 6.5 / 6.6 / 7.1 µs（噪声内） |
+
+复跑：
+
+```powershell
+cargo test -p y901-ui --release --offline --test perf_bench -- --ignored --nocapture bench_cursor_and_mousemove_10k
+```
+
+证据：[`perf-cursor-hit-path-2026-12-02.log`](evidence/perf-cursor-hit-path-2026-12-02.log)
+（1,031 B）。
+
+边界：命中仍是 `paint_order` 的 O(n) 矩形扫描，不是空间索引；本轮去掉的是
+每节点虚调用与第二遍递归。更激进的四叉树/区间索引尚未验证，暂不改变命中语义。
+
+### 浮层子树：遮挡与祖先链统一（同日收尾）
+
+浮层不在 `paint_order` 里，`popup_hit` 返回的是浮层内**最深命中节点**。旧的
+`cursor_at` 直接从这个节点开始递归，因此看不到浮层祖先：当菜单项是
+`Default`、菜单根声明 `Pointer` 时，光标仍错误回到箭头。
+
+现在 `cursor_at` 先用 `popup_at` 选中视觉最上层浮层，再从浮层根开始一趟
+“后画子树优先”的递归：
+
+1. 先找后画的命中子树；找到后，更早的兄弟已被遮住，不再询问；
+2. 命中子树没有非默认光标时，才回退到当前祖先；
+3. 不分配路径，仍然只走命中的可视链。
+
+新增 `cursor_at_popup_ignores_covered_sibling` 同时锁定“遮挡兄弟不贡献光标”
+与“子节点默认光标继承浮层祖先”。主树 10k 基准复跑为
+**6.7µs avg / 6.5µs p50 / 7.1µs p95**，确认普通树热路径无回退。证据
+[`perf-cursor-popup-chain-2026-12-02.log`](evidence/perf-cursor-popup-chain-2026-12-02.log)
+（460 B）。
+
+---
+
+## 11. TextArea 大文档：行定位 8.65µs → 16ns，重排 13.78ms → 6.53ms（2026-12-03）
+
+20k 逻辑行、宽 720px 自动软换行后得到 **60,001 条可视行**。基准同一进程内
+取 `relayout` 3 次 / 轮、7 轮最快值；行定位用 2,048 个均布字节探针、每轮 8,192 次。
+环境：Intel i7-13650HX / Windows 11 / rustc 1.92.0 / `--release`。
+
+| 场景 | 优化前 | 优化后 | 变化 |
+|---|---:|---:|---:|
+| `relayout`（大文档全量软换行） | **13.7769 ms** | **6.5257 ms** | **−52.6%（2.11×）** |
+| `line_index_of_byte`（单次） | **8.648 µs** | **16 ns** | **≈540×** |
+
+### 11.1 行定位从 O(可视行数) 改为 O(log n)
+
+`TextArea` 每次渲染都要把光标字节偏移映射到可视行，旧实现逐行线性扫描。
+文档越长，这一帧成本越高。现在对按 `end` 递增的行表做 `partition_point`。
+
+为什么按 `end` 而不是 `start` 二分：软换行点同时是上一行的 `end` 和下一行的
+`start`，换行符也归上一行。按 `start` 会把这个边界判给下一行，改变点击/光标语义；
+按 `end` 二分与旧线性扫描逐字节等价。回归
+`line_index_matches_linear_scan_at_every_byte` 对 ASCII、中文、空行、软换行和
+`wrap(false)` 的所有字节位置逐一对照，首次运行就抓住了这个边界差异。
+
+### 11.2 每轮 ASCII 字符宽度只测一次
+
+软换行旧路径对**每个字符**调用一次 `TextMetrics::measure_text`；在真实后端上
+这是一次字形/塑形查询。同一轮重排中字体、字号和样式不变，因此同一字符的宽度
+必然相同。现在每轮维护 `[f32; 128]` 的 ASCII 宽度缓存：首次遇到某字符时查询，
+之后直接复用；非 ASCII 字符仍走原路径。密码模式仍全部使用 `*` 的掩码宽度。
+
+回归 `ascii_width_cache_keeps_proportional_glyph_widths_distinct` 用 `i=4px`、
+`W=16px` 的比例字体确认缓存不会把不同 ASCII 字形合并成一格。该缓存只在单次
+`relayout_with` 内有效，不跨字体/DPI 变更保存，避免过期度量。
+
+### 11.3 可视行表复用容量
+
+`relayout_with` 现在 `mem::take` 上一轮 `Vec<VisLine>`、`clear()` 后复用容量。
+在 60k 可视行基准里，这项本身没有可测的墙钟收益（13.78 → 13.93ms，处于噪声内），
+主要价值是去掉扩容级联拷贝与内存抖动；`relayout_reuses_visual_line_capacity`
+锁定“文档缩小时容量不得被丢弃”。
+
+### 11.4 复跑与证据
+
+```powershell
+cargo test -p y901-widgets --release text_area_large_document_perf -- --ignored --nocapture
+```
+
+- 优化前：[`perf-textarea-large-document-baseline-2026-12-03.log`](evidence/perf-textarea-large-document-baseline-2026-12-03.log)
+- 最终：[`perf-textarea-large-document-final-2026-12-03.log`](evidence/perf-textarea-large-document-final-2026-12-03.log)
+
+边界：这是纯排版/事件几何基准，不含真实字形栅格化。实际后端每字符
+`measure_text` 的单价更高，因此 ASCII 缓存的线上收益只会更大，不应把
+6.53ms 当成“任何后端都只有 6.53ms”的整帧预算。
+
+---
+
+## 12. TextArea 大文档二轮：6.53ms → 4.37ms（2026-12-03）
+
+沿用 §11 的同一基准与机器（20k 逻辑行 / 60,001 可视行、宽 720px、
+`i7-13650HX` / Windows 11 / rustc 1.92.0 / `--release`）。本轮继续拆掉
+换行主循环里的两笔重复工作，正式复跑取三轮：
+
+| 轮次 | `relayout` 最快值 | 单次行定位 |
+|---|---:|---:|
+| 1 | 4.3653 ms | 18 ns |
+| 2 | 4.2851 ms | 16 ns |
+| 3 | 4.5321 ms | 18 ns |
+| **中位数** | **4.3653 ms** | **18 ns** |
+
+对照 §11 已留证的 **6.5257 ms**，中位数再降 **33.1%**；行定位保持同一数量级。
+
+### 12.1 词边界回退不再重扫
+
+旧循环在软换行点回退到最近空格后，会从 `cut` 到当前 `abs` 重新逐字符量宽。
+长单词行虽然只硬断一次，但带空格的英文行每次回退都要再扫一遍已量过的字符。
+现在维护 `since_break_w`：遇到空格清零，后续字符累加；回退时直接复用
+`cut..abs` 的累计宽度，不再二次遍历。按字符顺序累加也保留了原实现的浮点
+求和顺序，避免边界落入不同分支。
+
+回归 `word_wrap_keeps_segment_widths_without_rescan` 用 `i=4px`、
+`W=16px` 的比例字体锁定 6 段断行边界；它同时覆盖“回退到词边界”和
+“没有可用词边界时硬断”两条路径。
+
+### 12.2 ASCII 行走字节快路径
+
+逻辑行 `is_ascii()` 为真时直接遍历 `as_bytes()`，字符宽度缓存按字节下标取值；
+只有含非 ASCII 的行才回到 `char_indices()` + 逐字符 `measure_text`。密码模式
+仍统一使用 `*` 的掩码宽度，零宽组合记号仍走非 ASCII 路径的原规则。
+
+这不是改变 Unicode 语义：ASCII 行里一个字节恰好是一个字符；非 ASCII 行仍保留
+完整的 UTF-8 边界与宽度函数。ASCII 检查本身是一次连续扫描，换来的是主循环里
+不再逐字符做 UTF-8 解码、`char` 范围判断和缓存索引转换。
+
+### 12.3 复跑与边界
+
+```powershell
+cargo test -p y901-widgets --release text_area_large_document_perf -- --ignored --nocapture
+```
+
+证据：[`perf-textarea-large-document-final2-2026-12-03.log`](evidence/perf-textarea-large-document-final2-2026-12-03.log)。
+
+边界：4.37ms 仍是纯排版/事件几何成本，不含真实字形栅格化；非 ASCII 行只受益于
+“不重扫”，不应宣称同样获得字节路径的收益。真实后端首次遇到新 ASCII 字符时仍有
+`measure_text` 查询，缓存只在单次 `relayout_with` 内有效。
+
+---
+
+## 13. 软渲染文字：4.46ms → 1.37ms（2026-12-03）
+
+Web 端使用 `proportional_text(true)` + `TextStyle::size(..)`，实际走
+`SoftBackend::draw_text_sized`。基准为 800×600 离屏画布、15px Segoe UI、
+38 行 × 3 段 × 76 字符（每帧 8,664 个字符），字形已预热，取 9 轮 × 20 帧的
+最快值。环境：Intel i7-13650HX / Windows 11 / rustc 1.92.0 / `--release`。
+
+| 场景 | 优化前 | 优化后（三轮最优） | 变化 |
+|---|---:|---:|---:|
+| 整屏 sized 文本，无裁剪 | **4.456 ms** | **1.358 ms** | **−69.5%** |
+| 整屏 sized 文本，带裁剪 | **5.252 ms** | **1.370 ms** | **−73.9%** |
+
+三轮正式复跑（每格为 best / median，单位 ms）：
+
+| 轮次 | 无裁剪 | 带裁剪 |
+|---|---:|---:|
+| 1 | 1.397 / 1.504 | 1.370 / 1.459 |
+| 2 | 1.388 / 1.435 | 1.410 / 1.455 |
+| 3 | 1.358 / 1.374 | 1.379 / 1.389 |
+
+### 13.1 字符键与字宽不再每帧解析字体
+
+旧 `MyFontEngine::key_of` 每次画字符都走 `face_for` → `glyph_id_of` →
+`ttf_parser::Face::parse`，同一字符在一帧内会被重复解析多次；
+`advance` 也在每个字符上重新解析整份字体。现在：
+
+- `char → GlyphKey` 增加完整记忆表（含回退面选择）；缺字也缓存 `None`，
+  `push_fallback` 时整体清空，保证后加的回退字体仍能补上缺字；
+- `char → advance（字体单位）` 增加 **256 槽原子直映射缓存**。缓存的是
+  **font units**，不是某个字号的像素值，因此同一字符在 12 / 15 / 24px 下都能
+  复用；像素换算公式与旧的 `glyph_advance_px` 保持同一运算顺序，避免亚像素位置
+  漂移。使用 `AtomicU64` 而不是 `RefCell`，避免 `MyFontEngine` 从 `Sync`
+  退化为 `!Sync`；哈希碰撞只覆盖槽位并退回一次重新解析，不影响正确性。
+
+回归 `cached_advance_matches_the_uncached_formula` 对多个 ASCII 字符比较缓存值
+与未缓存公式的逐位结果；`fallback_registration_invalidates_cached_missing_keys`
+先查询一个主字体缺失的 CJK 字符，再注册平台回退字体，锁定“缺字缓存必须失效”。
+
+### 13.2 裁剪从像素循环里提出来
+
+`draw_text_sized` 的字形总是按最终像素字号光栅化（没有 mip），目标位图与图集
+源位图严格 1:1。旧实现仍对每个像素调用 `current_clip()`、做视口 bounds check、
+再逐像素 `get_mut`。现在一次把裁剪换算成整数区间，按行取目标切片与图集切片；
+粗体路径单独保留“右侧邻居”读取，普通路径按 4 字节覆盖度步进。
+同时删掉了每字符一次、结果从未使用的 `cell_span` 调用。
+粗体右邻居读取会同时检查字形边界与当前裁剪切片边界；回归
+`bold_sized_text_clipped_on_the_right_does_not_read_past_the_run` 锁定右侧裁剪
+不会越界。
+
+### 13.3 复跑与边界
+
+```powershell
+cargo test -p y901-render --release --test soft_text_perf -- --ignored --nocapture
+```
+
+- 优化前：[`perf-soft-text-baseline-2026-12-03.log`](evidence/perf-soft-text-baseline-2026-12-03.log)
+- 三轮复跑：[`run1`](evidence/perf-soft-text-final-2026-12-03-run1.log) /
+  [`run2`](evidence/perf-soft-text-final-2026-12-03-run2.log) /
+  [`run3`](evidence/perf-soft-text-final-2026-12-03-run3.log)
+
+边界：1.37ms 是**字形已预热、纯 CPU 上屏前**的文本绘制成本；首次出现的新字符
+仍要解析字体并光栅化。基准只覆盖逐字符 cell/sized 路径，不覆盖复杂脚本的
+shaping 路径；回退字体注册后 `key_cache` 会整体清空，下一帧需要重新解析一次。
+
+---
+
+## 14. 软渲染文字二轮：共享贴图、LUT 与 shaped 布局缓存（2026-12-03）
+
+> 本节保留 SIMD 之前的阶段结果；最终值见 §15。表内“最终”只表示该轮结束时，
+> 不是整个软渲染文字优化的最终值。
+
+沿用 §13 的 800×600 / 15px 比例字体基准，并新增同屏 shaped 文本与重复度量
+基准。所有 A/B 均显式使用 `--test-threads=1`，避免两条 CPU 密集基准并行
+互相污染；环境为 Intel i7-13650HX / Windows 11 / rustc 1.92.0 / `--release`。
+
+| 场景 | 基线 | 最终 | 变化 |
+|---|---:|---:|---:|
+| sized 整屏，无裁剪 | 1.362 ms | **1.290 ms** | **−5.3%** |
+| sized 整屏，带裁剪 | 1.365 ms | **1.285 ms** | **−5.9%** |
+| shaped 整屏，无裁剪 | 32.880 ms | **1.328 ms** | **−96.0%（24.8×）** |
+| shaped 整屏，带裁剪 | 33.525 ms | **1.336 ms** | **−96.0%（25.1×）** |
+| shaped 单次度量 | 0.259 ms | **0.067 µs** | **约 3,800×** |
+
+表中基线、最终值均为 5 轮“每轮最快值”的中位数。sized 基线是 §13 第一轮
+优化前的原始代码；shaped 与度量的基线是加入布局缓存前的代码。最终值来自
+本轮结束后的工作树。
+
+### 14.1 覆盖率 LUT 按颜色/透明度缓存
+
+`draw_text`、`draw_text_sized` 与 shaped 绘制都要把 256 级覆盖率映射成目标
+像素。旧实现每次绘制重建一次 LUT，等于每调用一次做 256 次 `pack`。现在
+`SoftBackend` 缓存 `[u32; 256]`，键是前景 RGBA 与 opacity 的 **f32 位模式**；
+只有任一位变化时才重建。LUT 项仍由同一个 `pack` 计算，因此输出逐位不变。
+
+`text_lut_cache_reuses_matching_keys_and_invalidates_on_changes` 分别断言相同键
+复用、颜色变化重建、透明度变化重建。
+
+### 14.2 sized 与 shaped 共用按行切片贴图
+
+`blit_glyph_1to1` 把裁剪像素中心语义一次换算成整数区间，随后按行取目标切片
+与图集切片；普通字形按 4 字节覆盖度步进，粗体保留右侧邻居读取。此前 shaped
+路径仍在**每个像素**查裁剪栈、查图集并调用 `pack`，与 sized 路径是两份实现。
+现在两条路径共用该函数，并把 opacity / clip / LUT 提到字形循环之外。
+
+`glyph_blit_matches_scalar_reference_across_clips_and_edges` 用独立标量参考
+对拍 4 种落笔位置 × 6 种裁剪（含分数边界、空裁剪、全视口）× 普通/粗体，
+覆盖负坐标、视口右边/下边与右侧裁剪。粗体右邻读取仍同时受字形边界与当前
+切片边界约束，不读取裁剪外邻居。
+
+### 14.3 shaped 布局与度量共用有界缓存
+
+shaped 路径每帧、每段都重新执行 Bidi 分段、字体面分段与 rustybuzz shaping。
+同一段文本在同字号下排版结果只取决于文本与字号，和原点、颜色、裁剪无关。
+现在 `SoftBackend` 使用 **64 槽直接映射缓存**：
+
+- 键是完整文本 + `px_final` 的 f32 位模式；布局坐标相对行首保存；
+- 槽位有界，哈希碰撞只替换该槽，不随不同文本无限增长；
+- 缓存项用 `Arc` 共享，绘制与 `measure_text` 共用同一条成功结果；
+- `Mutex` 只保护查表/插入，绘制期间不持锁；
+- 缺字体字节或 shaping 失败不缓存，仍原样回退 cell 路径。
+
+`shaped_layout_cache_reuses_only_exact_text_and_size` 锁定相同文本/字号命中、
+不同字号与不同文本不串用。`shaped_measure_equals_shaped_advance` 继续保证
+度量宽度等于绘制推进。
+
+### 14.4 未保留的改动
+
+`advance_of` 曾尝试在比例字体路径跳过预先计算格宽；A/B 与 LUT-only 持平，
+且旧写法略快，已回退。只复制 `GlyphInfo` 的 6 个绘制字段也没有稳定收益，
+同样未保留。本轮只保留有重复基准支撑的改动。
+
+### 14.5 复跑与边界
+
+```powershell
+cargo test -p y901-render --release --test soft_text_perf sized_text_full_frame -- --ignored --nocapture --test-threads=1
+cargo test -p y901-render --release --features shaping --test soft_text_perf shaped_text_full_frame -- --ignored --nocapture --test-threads=1
+cargo test -p y901-render --release --features shaping --test soft_text_perf shaped_text_repeated_measure -- --ignored --nocapture --test-threads=1
+```
+
+- sized 原始基线：[`run1`](evidence/perf-soft-text-baseline-single-2026-12-03-run1.log) /
+  [`run2`](evidence/perf-soft-text-baseline-single-2026-12-03-run2.log) /
+  [`run3`](evidence/perf-soft-text-baseline-single-2026-12-03-run3.log) /
+  [`run4`](evidence/perf-soft-text-baseline-single-2026-12-03-run4.log) /
+  [`run5`](evidence/perf-soft-text-baseline-single-2026-12-03-run5.log)
+- sized 最终：
+  [`perf-soft-text-inline-single-2026-12-03-runs.log`](evidence/perf-soft-text-inline-single-2026-12-03-runs.log)
+- shaped 基线：
+  [`perf-shaped-text-baseline-2026-12-03-run1..5.log`](evidence/perf-shaped-text-baseline-2026-12-03-run1.log)
+- shaped 最终：
+  [`perf-shaped-text-inline-final-single-2026-12-03-runs.log`](evidence/perf-shaped-text-inline-final-single-2026-12-03-runs.log)
+- 度量基线 / 缓存：
+  [`baseline`](evidence/perf-shaped-measure-baseline-single-2026-12-03-runs.log) /
+  [`cache`](evidence/perf-shaped-measure-cache-single-2026-12-03-runs.log)
+
+边界：shaped 与度量的巨大降幅是**热缓存命中**结果，不是“首次 shaping 变快”。
+首次遇到的新文本/新字号仍要完整 shaping 一次；64 槽直接映射缓存发生碰撞时，
+被替换的文本下一次也要重新 shaping。基准使用同一条 shaped 文本重复 114 次，
+这正是表格/列表/终端等重复行场景；本节阶段收益为 24.8×，SIMD 后见 §15。
+sized 的 1.28–1.29ms 仍是字形已预热、纯 CPU 的绘制成本。
+
+---
+
+## 15. 软渲染文字三轮：SSSE3 文本行混合（2026-12-03）
+
+§14 已把逐像素裁剪、图集查询与覆盖率 LUT 提到字形循环外，但普通字形贴图
+仍逐像素查 LUT 并调用标量 `blend`。本轮在不改变像素结果的前提下，为
+**不透明目标帧缓冲上的非粗体文本行**加入 x86_64 SSSE3 快路。基准、线程数、
+编译器与本机环境与 §14 完全相同；每格仍是 5 轮“每轮最快值”的中位数。
+
+| 场景 | SIMD 前（§14 最终） | SIMD 后 | 本轮变化 | 相对最初基线 |
+|---|---:|---:|---:|---:|
+| sized 整屏，无裁剪 | 1.278 ms | **1.047 ms** | **−18.1%** | 1.362 → 1.047（−23.1%） |
+| sized 整屏，带裁剪 | 1.280 ms | **1.045 ms** | **−18.4%** | 1.365 → 1.045（−23.4%） |
+| shaped 整屏，无裁剪 | 1.344 ms | **1.157 ms** | **−13.9%** | 32.880 → 1.157（−96.5%，28.4×） |
+| shaped 整屏，带裁剪 | 1.335 ms | **1.157 ms** | **−13.3%** | 33.525 → 1.157（−96.5%，29.0×） |
+| shaped 单次度量 | 约 0.067 µs | **约 0.067 µs** | 持平 | 0.259 ms → 0.067 µs |
+
+### 15.1 运行期特性检测与保守回退
+
+`SoftBackend` 初始化时通过 `is_x86_feature_detected!("ssse3")` 记录
+`text_simd`。这只影响运行时选择，不要求目标 CPU 在编译期支持 SSSE3；
+非 x86_64、缺少 SSSE3、粗体字形，以及目标像素组中存在任一非不透明像素时，
+都继续走原标量路径。因此输出与旧路径逐位一致，也不会偷偷改变部分透明
+合成语义。
+
+每个文本行按 4 像素一组处理：
+
+- 4 个覆盖率全为 0 时整组跳过，保持“零覆盖不写”；
+- 目标 4 像素 alpha 全为 255 时，用 `_mm_mullo_epi16` 完成 8 个通道的
+  `src * sa + dst * (1 - sa)`，再按标量公式的 `+127` 与 `/255` 修正顺序打包；
+- 其余像素组逐组调用标量 `blend`，尾部不足 4 像素也走标量；
+- LUT 仍由 `pack` 生成，SIMD 只消费 LUT 结果，不另造颜色换算。
+
+`simd_glyph_blit_matches_scalar_reference` 在不透明底与非不透明底上都强制
+开启 SIMD，与独立标量参考逐像素对拍负坐标、分数裁剪、空裁剪、视口边缘与
+右/下溢出，并覆盖粗体回退；`simd_blend_covers_every_coverage_value` 对
+0..=255 每个覆盖率比较向量混合与标量结果。Linux shaping 定向在 x86_64
+SSSE3 环境也跑过这两条回归。
+
+### 15.2 未保留的尝试
+
+把 `/255` 改成移位近似后实测慢约 3–5%，已回退；直接写 LUT 像素、完全去掉
+混合只用于测上界，结果没有保留。最终只提交与独立标量参考逐位一致、
+且重复 A/B 有稳定收益的实现。
+
+### 15.3 复跑与边界
+
+```powershell
+cargo test -p y901-render --release --test soft_text_perf sized_text_full_frame -- --ignored --nocapture --test-threads=1
+cargo test -p y901-render --release --features shaping --test soft_text_perf shaped_text_full_frame -- --ignored --nocapture --test-threads=1
+```
+
+证据：
+
+- sized SIMD：[`run1`](evidence/perf-soft-text-simd-2026-12-03-run1.log) /
+  [`run2`](evidence/perf-soft-text-simd-2026-12-03-run2.log) /
+  [`run3`](evidence/perf-soft-text-simd-2026-12-03-run3.log) /
+  [`run4`](evidence/perf-soft-text-simd-2026-12-03-run4.log) /
+  [`run5`](evidence/perf-soft-text-simd-2026-12-03-run5.log)
+- shaped SIMD：[`run1`](evidence/perf-shaped-text-simd-2026-12-03-run1.log) /
+  [`run2`](evidence/perf-shaped-text-simd-2026-12-03-run2.log) /
+  [`run3`](evidence/perf-shaped-text-simd-2026-12-03-run3.log) /
+  [`run4`](evidence/perf-shaped-text-simd-2026-12-03-run4.log) /
+  [`run5`](evidence/perf-shaped-text-simd-2026-12-03-run5.log)
+
+边界：收益集中在**不透明底、普通字重、小字号 1:1 文本图集**的常见窗口
+上屏路径。非 x86_64、无 SSSE3、粗体与部分透明目标没有 SIMD 收益；
+首帧字体解析、字形栅格化与 shaped 冷启动不在本基准内。1.047ms 仍是
+字形已预热后的纯 CPU 绘制成本，不代表端到端窗口帧时间。
+
+---
+
+## 16. 软渲染文字四轮：字形缓存与度量热路径（2026-12-03）
+
+§15 的 SSSE3 行混合已覆盖像素混合本身，本轮继续削掉每字符热点上的重复
+哈希查询、无效 Unicode 宽度查询与结构复制。基准、线程数、编译器与环境
+与 §14/§15 完全相同；每格仍是 5 轮“每轮最快值”的中位数。
+
+| 场景 | SIMD 后（§15） | 本轮最终 | 本轮变化 | 相对原始基线 |
+|---|---:|---:|---:|---:|
+| sized 整屏，无裁剪 | 1.047 ms | **0.920 ms** | **−12.1%** | 1.362 → 0.920（−32.5%） |
+| sized 整屏，带裁剪 | 1.045 ms | **0.924 ms** | **−11.6%** | 1.365 → 0.924（−32.3%） |
+| shaped 整屏，无裁剪 | 1.157 ms | **1.044 ms** | **−9.8%** | 32.880 → 1.044（−96.8%，31.5×） |
+| shaped 整屏，带裁剪 | 1.157 ms | **1.051 ms** | **−9.2%** | 33.525 → 1.051（−96.9%，31.9×） |
+| shaped 单次度量 | 约 0.067 µs | **约 0.067 µs** | 持平 | 0.259 ms → 0.067 µs |
+
+### 16.1 字形缓存热命中从 3 次查询降到 2 次
+
+`MyFontEngine` 的 `glyph_at_size`、`glyph_phased` 与 `glyph_keyed_at` 在
+缓存热命中时原本执行 `contains_key → get_mut(更新 LRU) → get(返回)`。
+现在命中后直接 `get_mut`，同一次查询完成 `last_used = frame` 并返回引用；
+冷路径仍按原逻辑光栅化、插入图集并写入缓存。键仍是
+`(GlyphKey, phase, px)` 三元组，缓存语义与逐字符/按字形号两条路径不变。
+
+这个写法没有用 `entry`，因为返回的引用需要越过更新 `last_used` 与 LRU
+记录的借用范围；`contains_key` 后紧接 `get_mut` 的两次查询仍是本轮实测
+稳定的最小改动，避免为了少一次查询引入不必要的缓存结构重构。
+
+### 16.2 比例字体与绘制快照
+
+- `advance_of` 在 `proportional_text=false` 时直接返回格宽；比例字体命中
+  真实 `advance` 时不再先算一次结果完全不用的 `cell_span`。非法/过小
+  `advance` 仍回退格宽，行为边界不变。
+- sized 与 shaped 绘制不再 `.cloned()` 整个 `GlyphInfo`（其中含 3 级 mip），
+  只复制绘制需要的宽高、bearing 与图集坐标 6 个字段到私有
+  `GlyphMetrics`。这减少每个字符一次深拷贝，不改变图集或 mip 选择。
+
+### 16.3 正确性优先：恢复 SIMD 透明组检查
+
+测量上界时曾临时删除 `blend_row_ssse3` 的“目标 4 像素是否全不透明”检查；
+该状态会让半透明目标输出错误 RGB 并强制 alpha，已明确不保留。最终实现
+恢复逐组检查：任一组存在非不透明像素就整组回退标量 `blend`，因此
+`simd_glyph_blit_matches_scalar_reference` 的不透明/非不透明底对拍继续通过。
+
+本轮性能数字来自恢复检查后的安全实现；删除检查仅作为上界实验记录在
+交接摘要中，不进入发布代码。
+
+### 16.4 复跑与边界
+
+```powershell
+cargo test -p y901-render --release --test soft_text_perf sized_text_full_frame -- --ignored --nocapture --test-threads=1
+cargo test -p y901-render --release --features shaping --test soft_text_perf shaped_text_full_frame -- --ignored --nocapture --test-threads=1
+```
+
+证据：
+
+- sized：[`run1`](evidence/perf-soft-text-glyphcache-2026-12-03-run1.log) /
+  [`run2`](evidence/perf-soft-text-glyphcache-2026-12-03-run2.log) /
+  [`run3`](evidence/perf-soft-text-glyphcache-2026-12-03-run3.log) /
+  [`run4`](evidence/perf-soft-text-glyphcache-2026-12-03-run4.log) /
+  [`run5`](evidence/perf-soft-text-glyphcache-2026-12-03-run5.log)
+- shaped：[`run1`](evidence/perf-shaped-text-glyphcache-2026-12-03-run1.log) /
+  [`run2`](evidence/perf-shaped-text-glyphcache-2026-12-03-run2.log) /
+  [`run3`](evidence/perf-shaped-text-glyphcache-2026-12-03-run3.log) /
+  [`run4`](evidence/perf-shaped-text-glyphcache-2026-12-03-run4.log) /
+  [`run5`](evidence/perf-shaped-text-glyphcache-2026-12-03-run5.log)
+
+边界与 §15 相同：收益集中在字形已预热、不透明底、普通字重、小字号 1:1
+图集文本。首帧字体解析、光栅化、shaped 新文本/新字号冷启动不在基准内；
+半透明目标继续走标量组，不享受 SIMD 混合收益。

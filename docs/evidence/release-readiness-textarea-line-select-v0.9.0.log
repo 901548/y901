@@ -1,0 +1,31 @@
+=== Y901 发布就绪检查（workspace 0.9.0）===
+
+--- 格式与元数据 ---
+[PASS] cargo fmt --check
+[PASS] 版本一致性（workspace/crates/lock）
+[PASS] semver 纪律（! 提交必须升 minor/major）
+
+--- 全量门禁 ---
+[PASS] scripts/gate.ps1
+
+--- 打包与依赖策略 ---
+[PASS] scripts/check-packaging.ps1（12 个 crate）
+[PASS] cargo deny check — 本地 advisory DB（--offline，可能过期；发布前建议加 -Online）
+[PASS] cargo semver-checks（基线 v0.8.0）
+
+--- 需要人或凭据决定（脚本无法代替）---
+[PASS] crates.io 凭据 — 已找到凭据（脚本仍不会自动发布）
+[BLOCKED] 工作区干净（发布要求） — 有未提交改动；cargo publish 会拒绝
+[BLOCKED] tag v0.9.0 — 未创建：git tag -a v0.9.0（需用户授权）
+[BLOCKED] crates.io 上是否已有该版本 — 当前已发布：0.8.0；0.9.0 尚未上传（需用户授权）
+[PASS] 无障碍树取证（机器，UIA/AT-SPI） — a11y-uia-windows-2026-12-01-action-smoke.log（1.8 天前）：语义树逐项核对过
+[PASS] 讲述人/NVDA 实机播报（扬声器回环 + ASR） — a11y-nvda-audio-windows-2026-12-01.log（1.6 天前）
+[SKIP] 人耳主观听感（重音/停顿/自然度） — ASR + 回环不冒充人耳；需要时由人复听同一段 WAV
+[PASS] Linux 验收证据（7 天内） — linux-verify-textarea-line-select-2026-12-03.log（0.0 天前）
+
+=== 汇总 ===
+BLOCKED: 工作区干净（发布要求）; tag v0.9.0; crates.io 上是否已有该版本
+PASS: cargo fmt --check; 版本一致性（workspace/crates/lock）; semver 纪律（! 提交必须升 minor/major）; scripts/gate.ps1; scripts/check-packaging.ps1（12 个 crate）; cargo deny check; cargo semver-checks（基线 v0.8.0）; crates.io 凭据; 无障碍树取证（机器，UIA/AT-SPI）; 讲述人/NVDA 实机播报（扬声器回环 + ASR）; Linux 验收证据（7 天内）
+SKIP: 人耳主观听感（重音/停顿/自然度）
+
+RELEASE READINESS: 自动项全部通过；仍有 3 项需要人工/授权（见上）

@@ -1,0 +1,14 @@
+=== X11 GPU SCENE AFTER NATIVE POPUP (Xvfb + llvmpipe) ===
+$ xvfb-run -a cargo test -p y901-backend-x11 --test gpu_scene_x11 --offline -- --test-threads=1
+   Compiling y901-backend-x11 v0.9.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.11s
+     Running tests/gpu_scene_x11.rs (/tmp/y901-target/debug/deps/gpu_scene_x11-2787e227f0726a48)
+
+running 4 tests
+test egl_gles3_draws_multiple_texture_batches_with_the_right_geometry ... ok
+test egl_gles3_scene_submits_frames_and_reaches_the_x_server ... ok
+test egl_gles3_survives_sequential_window_recreation ... ok
+test egl_gles3_two_windows_do_not_render_into_each_others_surfaces ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+

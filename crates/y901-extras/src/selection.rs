@@ -9,7 +9,7 @@
 //!
 //! 把它们放在一个可单测的类里，比埋在 `TerminalWidget::event` 里安全得多。
 
-use y901_core::Cell;
+use crate::grid::Cell;
 
 /// 一个矩形选区（行/列坐标，均为屏幕内偏移）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +75,7 @@ impl Selection {
     /// 输入：`visible_row` 回调（行号 → 该行）、`cols`。
     /// 输出：行间用 `\n` 连接，**每行末尾空格已 trim**。
     /// 副作用：无。
-    pub fn text(&self, grid: &y901_core::Grid, cols: usize) -> String {
+    pub fn text(&self, grid: &crate::grid::Grid, cols: usize) -> String {
         let ((r0, c0), (r1, c1)) = self.normalized();
         let mut out = String::new();
         for row in r0..=r1 {
@@ -89,7 +89,7 @@ impl Selection {
             for col in from..to {
                 let cell: &Cell = &line.cells[col];
                 // 宽字符的尾部占位不重复输出
-                if cell.kind == y901_core::CellKind::WideTail {
+                if cell.kind == crate::grid::CellKind::WideTail {
                     continue;
                 }
                 s.push(cell.ch);
@@ -142,7 +142,7 @@ pub fn pos_to_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_core::Grid;
+    use crate::grid::Grid;
 
     /// 造一个已填充文本的网格（每行一个短串）。
     fn grid_with(lines: &[&str]) -> Grid {

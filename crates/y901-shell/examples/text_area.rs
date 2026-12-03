@@ -10,6 +10,11 @@
 //! - ↑/↓ 在**可视行**之间移动，并保持目标列（连续按不会左右漂移）；
 //! - 回车插入真正的换行；在行首退格会把两行合并；
 //! - 鼠标拖拽可以跨行选中；Ctrl+A / Ctrl+C / Ctrl+V 走应用注入的剪贴板；
+//! - Ctrl+Z / Ctrl+Y 撤销重做；Ctrl+←/→ 按词移动；双击选词；
+//! - 开启行号槽后，软换行续行不重复编号；单击行号槽选中整逻辑行，拖拽跨行扩选；
+//! - `auto_indent` 让回车继承当前行的前导空格/制表符；
+//! - `wrap(false)` 关闭软换行后，超宽行用 `Shift+滚轮` 横向滚动；
+//! - Tab 插入到下一个制表位（Ctrl+Tab 始终用于切走焦点）；
 //! - 文本超过可视高度时自动向下滚动，保证光标可见。
 
 use std::time::Instant;
@@ -41,6 +46,9 @@ fn build_shell() -> UiTree {
              试着按住 ↓ 一直走到底：光标会保持在同一列，视图会跟着滚动。\n\
              再按几次 End / Home，看看它们是怎么回到可视行首尾的。",
         )
+        .line_numbers(true)
+        .auto_indent(true)
+        .tab_indents(true)
         .placeholder("在这里输入…")
         .padding(Edges::symmetric(10.0, 8.0))
         .flex_item(FlexItem::fill());

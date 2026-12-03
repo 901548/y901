@@ -1,0 +1,21 @@
+=== X11 clippy: native popup pointer grab ===
+2026-12-03T16:01:10Z
+    Checking unicode-width v0.2.3
+    Checking web-time v1.1.0
+    Checking libc v0.2.191
+    Checking pin-utils v0.1.1
+    Checking bitflags v1.3.2
+    Checking cfg-if v1.0.5
+    Checking ttf-parser v0.25.1
+    Checking unicode-script v0.5.9
+    Checking unicode-bidi v0.3.18
+    Checking memoffset v0.7.1
+    Checking thiserror v1.0.69
+    Checking y901-core v0.9.0 (/mnt/f/Y901/crates/y901-core)
+    Checking y901-ui v0.9.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking nix v0.26.4
+    Checking y901-runtime v0.9.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-render v0.9.0 (/mnt/f/Y901/crates/y901-render)
+    Checking rustbus v0.19.3
+    Checking y901-backend-x11 v0.9.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.41s

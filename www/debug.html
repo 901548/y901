@@ -268,6 +268,31 @@
       font-size: 12px;
     }
 
+    .trace-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      max-height: 220px;
+      overflow: auto;
+    }
+
+    .trace-row {
+      display: grid;
+      grid-template-columns: 34px 62px minmax(0, 1fr);
+      gap: 6px;
+      padding: 4px 0;
+      border-bottom: 1px dashed #1b2a37;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+    }
+
+    .trace-row:last-child { border-bottom: 0; }
+    .trace-row .seq { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+    .trace-row .cat { color: #75d4ff; overflow: hidden; text-overflow: ellipsis; }
+    .trace-row .body { min-width: 0; overflow-wrap: anywhere; }
+    .trace-row .detail { color: var(--muted); }
+    .trace-row.command .cat { color: var(--ok); }
+
     .tree-tools {
       display: flex;
       align-items: center;
@@ -511,6 +536,7 @@
     <div class="toolbar">
       <button id="btn-refresh" class="primary" type="button">刷新快照</button>
       <button id="btn-stats" type="button">关闭帧统计</button>
+      <button id="btn-trace-clear" type="button">清空 trace</button>
       <button id="btn-copy" type="button">复制 JSON</button>
       <button id="btn-download" type="button">下载 JSON</button>
       <button id="btn-tree" type="button">节点树</button>
@@ -586,6 +612,16 @@
 
     <article class="card">
       <div class="card-title">
+        <span>Recent trace</span>
+        <span id="trace-pill" class="pill">—</span>
+      </div>
+      <div id="trace" class="trace-list">
+        <div class="empty">尚无事件或命令。</div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-title">
         <span>Stage times · µs</span>
         <span id="stats-pill" class="pill">off</span>
       </div>
@@ -637,6 +673,7 @@
 
   <script type="module">
     import init, {
+      y901_debug_clear_trace_for,
       y901_debug_runtimes,
       y901_debug_set_enabled_for,
       y901_debug_snapshot_for,
@@ -645,12 +682,12 @@
       y901_start_on,
       y901_tree_action_for,
       y901_tree_probe_for,
-    } from './pkg/y901_shell.js?v=0.8.0-rc1';
+    } from './pkg/y901_shell.js?v=gpu-scene-20261203';
 
     const RUNTIME_ID = 'dev';
     const CANVAS_ID = 'dev-canvas';
-    const WASM_URL = './pkg/y901_shell_bg.wasm?v=0.8.0-rc1';
-    const FONT_URL = './fonts/default.ttf?v=0.8.0-rc1';
+    const WASM_URL = './pkg/y901_shell_bg.wasm?v=gpu-scene-20261203';
+    const FONT_URL = './fonts/default.ttf?v=gpu-scene-20261203';
 
     const $ = (id) => document.getElementById(id);
     let lastSnapshot = null;
@@ -770,6 +807,47 @@
         list.append(row);
       }
       pill('stats-pill', `${measured} measured`, measured > 0 ? 'ok' : 'warn');
+    }
+
+    function renderTrace(host) {
+      const list = $('trace');
+      list.replaceChildren();
+      const entries = Array.isArray(host.trace) ? host.trace : [];
+      const capacity = Number(host.traceCapacity) || 0;
+      const total = Number(host.traceTotal) || 0;
+      pill(
+        'trace-pill',
+        `${entries.length}/${capacity || '—'} · ${total} total`,
+        entries.length ? 'ok' : '',
+      );
+      if (!entries.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '尚无事件或命令。';
+        list.append(empty);
+        return;
+      }
+      const visible = entries.slice(-12).reverse();
+      for (const entry of visible) {
+        const row = document.createElement('div');
+        row.className = `trace-row ${entry.category === 'command' ? 'command' : ''}`;
+        const seq = document.createElement('span');
+        seq.className = 'seq';
+        seq.textContent = entry.seq;
+        const cat = document.createElement('span');
+        cat.className = 'cat';
+        cat.textContent = entry.category;
+        const body = document.createElement('span');
+        body.className = 'body';
+        const name = document.createElement('span');
+        name.textContent = entry.name || '—';
+        const detail = document.createElement('span');
+        detail.className = 'detail';
+        detail.textContent = entry.detail ? ` · ${entry.detail}` : '';
+        body.append(name, detail);
+        row.append(seq, cat, body);
+        list.append(row);
+      }
     }
 
     function flattenTree(root) {
@@ -1258,7 +1336,7 @@
       }
     }
 
-    function renderSnapshot(snapshot) {
+    function renderSnapshot(snapshot, { announce = true } = {}) {
       lastSnapshot = snapshot;
       const instance = snapshot.instance || {};
       const frame = snapshot.debug?.lastFrame || {};
@@ -1349,6 +1427,7 @@
       );
       text('v-host-drops', `${host.dropCount ?? 0} (${host.files?.length ?? 0} files)`);
       pill('host-pill', host.commandCount ? 'host active' : 'host idle', '');
+      renderTrace(host);
 
       text('v-dirty', counters.dirty_rects);
       text('v-damaged', counters.damaged_pixels);
@@ -1368,10 +1447,12 @@
       const runtimeCount = Array.isArray(snapshot.runtimes) ? snapshot.runtimes.length : 0;
       text('live-state', 'live');
       $('raw').textContent = JSON.stringify(snapshot, null, 2);
-      setStatus(
-        `快照已更新 · schema ${snapshot.schemaVersion} · ${runtimeCount} runtime · ` +
-        `frame ${frame.sequence ?? '—'} · ${debug.statsAvailable ? '含阶段统计' : '仅帧观测'}`,
-      );
+      if (announce) {
+        setStatus(
+          `快照已更新 · schema ${snapshot.schemaVersion} · ${runtimeCount} runtime · ` +
+          `frame ${frame.sequence ?? '—'} · ${debug.statsAvailable ? '含阶段统计' : '仅帧观测'}`,
+        );
+      }
     }
 
     function showFailure(error) {
@@ -1382,10 +1463,10 @@
       document.title = `Y901 debug FAIL ${message}`;
     }
 
-    async function refresh() {
+    async function refresh({ announce = true } = {}) {
       try {
         const snapshot = JSON.parse(y901_debug_snapshot_for(RUNTIME_ID));
-        renderSnapshot(snapshot);
+        renderSnapshot(snapshot, { announce });
         pill('mount-state', 'mounted', 'ok');
         return snapshot;
       } catch (error) {
@@ -1409,7 +1490,7 @@
       }
       text('live-state', 'live');
       liveTimer = setInterval(() => {
-        if (!document.hidden) refresh();
+        if (!document.hidden) refresh({ announce: false });
       }, 500);
     }
 
@@ -1456,6 +1537,16 @@
         y901_debug_set_enabled_for(RUNTIME_ID, !enabled);
         text('btn-stats', enabled ? '开启帧统计' : '关闭帧统计');
         await refresh();
+      } catch (error) {
+        showFailure(error);
+      }
+    }
+
+    async function clearTrace() {
+      try {
+        y901_debug_clear_trace_for(RUNTIME_ID);
+        await refresh({ announce: false });
+        setStatus('最近事件 / 命令轨迹已清空。');
       } catch (error) {
         showFailure(error);
       }
@@ -1546,6 +1637,10 @@
       setStatsEnabled: (on) => {
         y901_debug_set_enabled_for(RUNTIME_ID, Boolean(on));
       },
+      trace: () => JSON.parse(y901_debug_snapshot_for(RUNTIME_ID)).hostEvents?.trace ?? [],
+      clearTrace: () => {
+        y901_debug_clear_trace_for(RUNTIME_ID);
+      },
       refresh,
       dispose: () => y901_dispose_instance(RUNTIME_ID),
       remount,
@@ -1554,6 +1649,7 @@
 
     $('btn-refresh').addEventListener('click', refresh);
     $('btn-stats').addEventListener('click', toggleStats);
+    $('btn-trace-clear').addEventListener('click', clearTrace);
     $('btn-copy').addEventListener('click', copySnapshot);
     $('btn-download').addEventListener('click', downloadSnapshot);
     $('btn-tree').addEventListener('click', openTree);

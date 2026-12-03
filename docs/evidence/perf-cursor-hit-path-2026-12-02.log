@@ -1,0 +1,22 @@
+Y901 cursor_at hit-path benchmark
+command: cargo test -p y901-ui --release --offline --test perf_bench -- --ignored --nocapture bench_cursor_and_mousemove_10k
+date: 2026-12-02T20:28:37.2780788+08:00
+
+=== run 1 ===
+running 1 test
+[cursor] cursor_at 10000 nodes: avg=6.9us p50=6.6us p95=7.8us max=12.7us
+[cursor] mousemove 10000 nodes: avg=7.1us p50=6.4us p95=8.4us max=88.2us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.21s
+
+=== run 2 ===
+running 1 test
+[cursor] cursor_at 10000 nodes: avg=6.7us p50=6.5us p95=7.6us max=17.8us
+[cursor] mousemove 10000 nodes: avg=6.5us p50=6.4us p95=7.1us max=9.2us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.21s
+
+=== run 3 ===
+running 1 test
+[cursor] cursor_at 10000 nodes: avg=7.3us p50=6.8us p95=8.1us max=51.8us
+[cursor] mousemove 10000 nodes: avg=6.6us p50=6.6us p95=6.9us max=10.2us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.21s
+

@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 
-//! **X11 分阶段统计（`Y901_RENDER_STATS=1`）**的端到端验收（RenderStats A 阶段第 4 步）。
+//! **X11 CPU 路径分阶段统计（`Y901_RENDER_STATS=1`）**的端到端验收。
+//!
+//! 本文件显式设置 `Y901_FORCE_SOFT=1`，钉住 SoftBackend + MIT-SHM 路径；
+//! EGL/GLES3 场景路径的统计与真实帧证据在 `gpu_scene_x11.rs` 中验证。
 //!
 //! 这个测试文件**自己设置环境变量**：`render_stats::enabled()` 是进程级 `OnceLock`，
 //! 同一进程里只能有一种模式，因此"开启"与"关闭"分在两个测试二进制
@@ -9,11 +12,11 @@
 //! 没有 X server 的环境（Xvfb 之外的 CI）按仓库既有惯例**留痕跳过**：写
 //! `target/skip-count.txt` + stderr，不 panic、不静默 return。
 //!
-//! 需要钉住的四件事（对应 `docs/RENDER_STATS_DESIGN_2026-11-25.md` §2 的 X11 列）：
+//! 需要钉住的四件事：
 //! 1. 可测阶段真的被测量了：`render_prepare` / `cpu_raster` / `pixel_copy` / `upload`；
 //! 2. 不可测 / 不存在的阶段**绝不伪造**：`gpu_execute`、`compositor` 必须是
-//!    `Unavailable` 且带非空原因；`backend_submit` / `present_blocking` 必须是
-//!    `NotApplicable`（X11 的上传与 Present 是同一个动作）；
+//!    `Unavailable` 且带非空原因；CPU 帧没有 `command_gen` / `backend_submit` /
+//!    `present_blocking`，同样返回 `Unavailable("本帧未经过该阶段")`，而不是伪造值；
 //! 3. 计数器自洽：脏区数 ≥ 1、受损像素 = 客户区面积、`frame_skipped` 与是否跳过一致；
 //! 4. `validate()` 通过、`take_render_stats` 一次性消费、`presented` 恒为 false
 //!    （真值由 Runtime 写，后端不得伪造）。
@@ -67,6 +70,7 @@ fn soft_for(w: u16, h: u16) -> y901_render::soft::SoftBackend {
 }
 
 fn create_window(d: &str) -> Option<X11Window> {
+    std::env::set_var("Y901_FORCE_SOFT", "1");
     for attempt in 0..3 {
         match X11Window::create(CreateArgs {
             display: d,
@@ -170,6 +174,8 @@ fn x11_reports_measurable_stages_and_never_fakes_the_others() {
     let t0 = Instant::now();
     let outcome = win.render(&mut tree).expect("render");
     let wall = t0.elapsed();
+    assert!(!win.gpu_active(), "Y901_FORCE_SOFT 下不得启用 GPU");
+    assert_eq!(win.gpu_error(), Some("Y901_FORCE_SOFT"));
     assert!(
         matches!(outcome, RenderOutcome::Presented),
         "首帧应真正上屏，实际 {outcome:?}"
@@ -194,13 +200,20 @@ fn x11_reports_measurable_stages_and_never_fakes_the_others() {
 
     // 2) 不得伪造，且三态各归其位：
     //    - `compositor`：X server 绘制无回执 → **Unavailable**（带原因）；
-    //    - `gpu_execute` / `backend_submit` / `present_blocking` / `command_gen`：
-    //      CPU 后端没有这些阶段 / 已合并 → **NotApplicable**；
+    //    - `gpu_execute`：GLES 无 timer query → 静态 **Unavailable**；
+    //    - CPU 帧的 `backend_submit` / `present_blocking` / `command_gen`：
+    //      本帧没有走这些阶段 → 动态 **Unavailable**；
     //    - `pixel_copy`：X11 **有**（软光栅→暂存拷贝），上面已断言被测量。
     //      `compositor` 与 `command_gen` 都是 **Unavailable**（存在这个概念、但无法分离测量）；
     //      `command_gen` 之所以不是 NotApplicable：软渲染确实"生成绘制命令"，
     //      只是与写像素在同一次调用里，拆开就是伪造数据。
-    for id in [StageId::Compositor, StageId::CommandGen] {
+    for id in [
+        StageId::Compositor,
+        StageId::CommandGen,
+        StageId::GpuExecute,
+        StageId::BackendSubmit,
+        StageId::PresentBlocking,
+    ] {
         match stats.stage(id) {
             Stage::Unavailable(reason) => assert!(
                 !reason.trim().is_empty(),
@@ -212,18 +225,6 @@ fn x11_reports_measurable_stages_and_never_fakes_the_others() {
                 id.name()
             ),
         }
-    }
-    for id in [
-        StageId::GpuExecute,
-        StageId::BackendSubmit,
-        StageId::PresentBlocking,
-    ] {
-        assert_eq!(
-            stats.stage(id),
-            Stage::NotApplicable,
-            "{} 在 X11 上不存在/已合并，应为 NotApplicable",
-            id.name()
-        );
     }
 
     // 3) 计数器：整窗重绘 → 受损像素 = 客户区面积；脏区数 ≥ 1；本帧没跳过。

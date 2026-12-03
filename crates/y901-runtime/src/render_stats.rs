@@ -271,9 +271,9 @@ pub enum BackendKind {
     D3d11,
     /// 纯 CPU 软光栅（Win32 `--force-soft`）。
     Soft,
-    /// X11（CPU 光栅 + XShm/PutImage）。
+    /// X11（可选 EGL/GLES3 实例化场景；失败回退 CPU 光栅 + XShm/PutImage）。
     X11,
-    /// 浏览器 Canvas2D（CPU 光栅 + `putImageData`）。
+    /// 浏览器（Canvas2D `putImageData` 或可选 WebGL2 实例化场景）。
     Web,
 }
 
@@ -336,21 +336,24 @@ const SOFT_NOT_APPLICABLE: &[(StageId, &str)] = &[
     (StageId::CanvasBlit, "该阶段只在 Web 后端存在"),
 ];
 
-/// X11 的能力表：上传与 Present 是同一个动作，合并进 `upload`。
+/// X11 的能力表。
+///
+/// X11 同时存在 CPU 与 EGL/GLES3 两条路径，因此这里声明的是**并集**：
+/// 某阶段可测量，不代表本帧一定走了它。CPU 帧没有 `command_gen` /
+/// `backend_submit` / `present_blocking` 时，`stage()` 会返回
+/// `Unavailable("本帧未经过该阶段")`；GPU 帧没有 `cpu_raster` / `pixel_copy`
+/// 时同理。`gpu_execute` 仍不可测：GLES3 没查询 GPU 完成时间戳。
 const X11_UNAVAILABLE: &[(StageId, &str)] = &[
-    (StageId::CommandGen, MERGED_COMMAND_GEN),
+    (
+        StageId::GpuExecute,
+        "GLES3 绘制是异步的，未接 GPU timer query，不能把 CPU 提交耗时伪造成执行耗时",
+    ),
     (
         StageId::Compositor,
         "X server 绘制无回执（加每帧 XSync 会改变被测性能）",
     ),
 ];
 const X11_NOT_APPLICABLE: &[(StageId, &str)] = &[
-    (StageId::BackendSubmit, "CPU 后端没有独立的 GPU 提交阶段"),
-    (
-        StageId::PresentBlocking,
-        "X11 的上传与 Present 是同一个动作，已合并计入 upload",
-    ),
-    (StageId::GpuExecute, "CPU 光栅化后端没有 GPU 执行阶段"),
     (StageId::PixelConvert, "该阶段只在 Web 后端存在"),
     (StageId::ImageAlloc, "该阶段只在 Web 后端存在"),
     (StageId::CanvasBlit, "该阶段只在 Web 后端存在"),
@@ -361,24 +364,29 @@ const X11_NOT_APPLICABLE: &[(StageId, &str)] = &[
 ];
 
 /// Web 的能力表。
+///
+/// Web 同时有 Canvas2D（CPU 光栅 + `putImageData`）与 WebGL2 实例化场景两条路径，
+/// 因此 `command_gen` / `upload` 是“可测量但本帧未必经过”：CPU 帧返回
+/// `Unavailable("本帧未经过该阶段")`，GPU 帧才真正打点。
 const WEB_UNAVAILABLE: &[(StageId, &str)] = &[
-    (StageId::CommandGen, MERGED_COMMAND_GEN),
+    (
+        StageId::GpuExecute,
+        "WebGL2 绘制异步提交，浏览器不暴露 GPU 完成时间戳",
+    ),
     (
         StageId::Compositor,
         "浏览器合成在 rAF 回调结束后发生，wasm 侧不可观测",
     ),
 ];
 const WEB_NOT_APPLICABLE: &[(StageId, &str)] = &[
-    (StageId::BackendSubmit, "CPU 后端没有独立的 GPU 提交阶段"),
     (
-        StageId::Upload,
-        "Web 没有独立上传阶段，已拆成 pixel_convert / image_alloc / pixel_copy / canvas_blit",
+        StageId::BackendSubmit,
+        "Web 的实例缓冲上传与 draw call 并入 upload 阶段，没有独立可分离的提交时间戳",
     ),
     (
         StageId::PresentBlocking,
-        "Web 的上屏是 canvas_blit（putImageData 调用本身），无阻塞式 Present",
+        "Web 没有阻塞式 Present；CPU 帧的 canvas_blit 与 GPU 场景的异步 draw 都不能当作同步上屏回执",
     ),
-    (StageId::GpuExecute, "CPU 光栅化后端没有 GPU 执行阶段"),
 ];
 
 impl BackendKind {
@@ -844,6 +852,27 @@ impl Collector {
         }
     }
 
+    /// 帧末：记录 GPU 场景路径的计数器并交付统计。
+    ///
+    /// 与 [`Self::finish`] 的区别只在最后一步：CPU 后端没有实例/图集上传，
+    /// 必须显式写 0；GPU 后端有真实值，不能先清零再交付。
+    pub fn finish_gpu(
+        &mut self,
+        atlas_upload_bytes: u64,
+        instance_pushed: u32,
+        instance_drawn: u32,
+        batch_count: u32,
+    ) {
+        if let Some(s) = self.stats.as_mut() {
+            s.counters.atlas_upload_bytes = atlas_upload_bytes;
+            s.counters.instance_pushed = instance_pushed;
+            s.counters.instance_drawn = instance_drawn;
+            s.counters.batch_count = batch_count;
+            s.counters.occluded = false;
+            s.counters.frame_skipped = false;
+        }
+    }
+
     /// 借出底层 `Option<RenderStats>`（**仅供批量写入与测试**）。
     ///
     /// 为什么保留这个"后门"：`record_upload` 这类"一次写四段"的辅助函数与单元测试
@@ -1243,6 +1272,27 @@ mod tests {
         assert!(c.take().is_none(), "discard 之后不得交付");
     }
 
+    /// GPU 路径的计数器必须原样交付，不能被 CPU 的 `finish()` 清零。
+    #[test]
+    fn collector_finish_gpu_preserves_scene_counters() {
+        let mut c = Collector::new(BackendKind::Web);
+        c.begin_frame_with(true);
+        c.set_dirty(1, 640 * 480);
+        c.record_elapsed(StageId::CommandGen, Some(Duration::from_micros(9)));
+        c.finish_gpu(4096, 120, 118, 3);
+
+        let s = c.take().expect("强制采样应交付本帧统计");
+        assert_eq!(s.counters.atlas_upload_bytes, 4096);
+        assert_eq!(s.counters.instance_pushed, 120);
+        assert_eq!(s.counters.instance_drawn, 118);
+        assert_eq!(s.counters.batch_count, 3);
+        assert_eq!(
+            s.stages.get(StageId::CommandGen),
+            Some(Duration::from_micros(9))
+        );
+        assert_eq!(s.validate(), Ok(()));
+    }
+
     #[test]
     fn json_never_prints_a_fake_zero_for_unmeasurable_stages() {
         let mut s = stats(BackendKind::D3d11);
@@ -1284,19 +1334,33 @@ mod tests {
     }
 
     #[test]
-    fn soft_backends_merge_command_generation_into_raster() {
+    fn cpu_backends_merge_command_generation_into_raster() {
         // 设计文档要求：软渲染不能拆出虚假的 command_gen。
-        for backend in [BackendKind::Soft, BackendKind::X11, BackendKind::Web] {
-            let cap = backend.capability(StageId::CommandGen);
-            assert!(
-                !cap.is_measurable(),
-                "{backend:?} 不应把 command_gen 声明为可测量"
-            );
-            assert!(
-                backend.capability(StageId::CpuRaster).is_measurable(),
-                "{backend:?} 的 cpu_raster 必须可测"
-            );
-        }
+        let backend = BackendKind::Soft;
+        let cap = backend.capability(StageId::CommandGen);
+        assert!(
+            !cap.is_measurable(),
+            "{backend:?} 不应把 command_gen 声明为可测量"
+        );
+        assert!(
+            backend.capability(StageId::CpuRaster).is_measurable(),
+            "{backend:?} 的 cpu_raster 必须可测"
+        );
+        // X11 是 CPU/GPU 混合后端：GPU 路径可以独立测 command_gen，
+        // CPU 路径仍把命令生成与光栅化合在一次调用里，因此两条路径都声明可测，
+        // 某帧未走的阶段由 `stage()` 返回 Unavailable。
+        assert!(BackendKind::X11
+            .capability(StageId::CommandGen)
+            .is_measurable());
+        assert!(BackendKind::X11
+            .capability(StageId::CpuRaster)
+            .is_measurable());
+        assert!(BackendKind::Web
+            .capability(StageId::CommandGen)
+            .is_measurable());
+        assert!(BackendKind::Web
+            .capability(StageId::CpuRaster)
+            .is_measurable());
         // GPU 后端反过来：有 command_gen / backend_submit，没有 cpu_raster。
         assert!(BackendKind::D3d11
             .capability(StageId::CommandGen)

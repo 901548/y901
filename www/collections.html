@@ -22,10 +22,10 @@
       y901_event_probe,
       y901_start_collections,
       y901_tree_probe,
-    } from './pkg-a11y/y901_shell.js?v=0.8.0-rc1';
+    } from './pkg-a11y/y901_shell.js?v=gpu-scene-20261203';
 
     try {
-      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=0.8.0-rc1' });
+      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=gpu-scene-20261203' });
       y901_start_collections();
       window.y901TreeProbe = y901_tree_probe;
       window.y901EventProbe = y901_event_probe;

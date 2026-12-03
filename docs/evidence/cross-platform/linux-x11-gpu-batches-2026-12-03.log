@@ -1,0 +1,32 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.39s
+     Running tests/gpu_scene_x11.rs (target/debug/deps/gpu_scene_x11-2787e227f0726a48)
+
+running 3 tests
+test egl_gles3_draws_multiple_texture_batches_with_the_right_geometry ... [y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+ok
+test egl_gles3_scene_submits_frames_and_reaches_the_x_server ... [y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[gpu-x11] EGL=1.5 GL=OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 renderer=llvmpipe (LLVM 15.0.7, 256 bits)
+ok
+test egl_gles3_survives_sequential_window_recreation ... [y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+

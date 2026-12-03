@@ -4,7 +4,7 @@
 //! 事件循环本身与 X11 共用 `y901-runtime::runtime::run_loop`。
 
 use y901_runtime::{Host, Options, PlatformRuntime};
-use y901_ui::UiTree;
+use y901_ui::{PopupHosting, UiTree};
 
 use crate::window::Window;
 
@@ -24,6 +24,9 @@ impl PlatformRuntime for Win32Runtime {
         host.attach_waker(std::sync::Arc::new(WindowWaker(window.wake_handle())));
 
         let mut tree = build();
+        if options.native_popups_enabled() {
+            tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+        }
 
         // 首帧前的初始布局（按客户区尺寸）。
         window.resize(&mut tree);
@@ -63,6 +66,9 @@ impl PlatformRuntime for Win32Runtime {
                         guard(i)
                     };
                     host.attach_waker(std::sync::Arc::new(WindowWaker(window.wake_handle())));
+                    if options.native_popups_enabled() {
+                        tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+                    }
                     window.resize(&mut tree);
                     y901_runtime::runtime::run_loop(&mut window, &mut tree, host.as_mut())?;
                     let _ = tree.dispatch(&y901_ui::UiEvent::Tick);

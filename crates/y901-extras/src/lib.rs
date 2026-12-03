@@ -1,6 +1,7 @@
-//! Y901 扩展组件库：**不进入核心框架**的、依赖具体子系统的组件。
+//! Y901 terminal extension.
 //!
-//! 与 `y901-widgets` 的边界：
+//! 这是**可选的终端扩展**，不是通用 GUI 门面的默认组成。与 `y901-widgets`
+//! 的边界：
 //!
 //! | | `y901-widgets` | `y901-extras` |
 //! |---|---|---|
@@ -15,6 +16,10 @@
 //!    应用也得把 PTY 拉进依赖树；
 //! 2. 框架的"通用性"叙事被一个具体业务打破——下一个要用串口/日志流的组件
 //!    也会想往 `y901-widgets` 里塞。
+//!
+//! 通用门面 `y901` 默认**不依赖本 crate**。终端应用可以直接依赖
+//! `y901-extras`，或启用 `y901` 的 `terminal` / `extras` feature 后再使用
+//! `y901::terminal`。
 
 #![deny(missing_docs)]
 use y901_ui::Role;
@@ -25,10 +30,13 @@ use y901_ui::Role;
 /// panel/button/text 这些通用角色，"terminal" 是子系统自己定义的。
 pub const ROLE_TERMINAL: Role = Role("terminal");
 
+/// 终端网格、重排、scrollback 与格宽契约。
+pub mod grid;
 pub mod palette;
 pub mod paste;
 pub mod selection;
 pub mod terminal;
 pub mod vt;
 
+pub use grid::*;
 pub use terminal::TerminalWidget;

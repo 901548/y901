@@ -2,17 +2,29 @@
 
 [English README](https://github.com/901548/y901/blob/main/README.md)
 
-Rust 跨平台 GUI 框架，自带 Win32/D3D11、X11 与 Web（wasm）后端。文本模型是**等宽 cell**
-（`0.5em × 1em`），适合终端、日志、文件管理等桌面工具类应用。
+纯 Rust、零 C 依赖的跨平台**通用 GUI 框架**，自带 Win32/D3D11、X11/EGL-GLES3 与
+Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型**（`0.5em × 1em`）；终端类
+工具只是使用场景之一，不是框架身份，也不在默认依赖图里。
 
 ## 安装：只需要一个 crate
 
 ```toml
 [dependencies]
-y901 = "0.8.0"
+y901 = "0.9.0"
 ```
 
-`y901` 是**单一入口**，内部把下面 11 个子 crate 全部 re-export 好：
+`y901` 是**单一入口**，默认只包含通用 GUI 能力。终端能力是显式可选扩展：
+
+```toml
+# 方式 A：启用门面 feature（兼容旧名的别名：`extras`）
+y901 = { version = "0.9.0", features = ["terminal"] }
+
+# 方式 B：直接依赖扩展 crate
+y901-extras = "0.9.0"
+```
+
+默认 `y901` 依赖图中**没有** `y901-extras`、终端控件、VT 解析器、PTY、
+`portable-pty` 或任何进程启动依赖。
 
 ```rust
 use y901::prelude::*;          // 启动应用与画界面必用的类型与基础控件
@@ -78,18 +90,22 @@ cargo run -p y901-shell --example alert           # 四种 Alert
 
 ```
 y901                 单一入口：re-export 全部子 crate + prelude + create_runtime()
-y901-core            纯逻辑：终端 Grid / 格宽 / 区间
+y901-core            纯数据原语：区间集合 / Unicode 显示宽度
 y901-ui              框架：Widget / UiTree / 布局 / 事件 / 主题 / 动画 / 语义树
 y901-a11y            语义树 → AccessKit 桥（Windows UIA / Linux AT-SPI）+ Web ARIA 映射
 y901-widgets         组件：Button / Table / Alert / Switch / ...
-y901-extras          扩展：TerminalWidget（Grid + VT + PTY）
-y901-render          软光栅器 + 自研 TTF 字形引擎 + 图集 + 文本 shaping
+y901-extras          可选子系统扩展：当前包含 TerminalWidget（Grid + VT + PTY）
+y901-render          软光栅器 + 共享 GPU 场景录制 + 自研 TTF 字形引擎 + 图集
 y901-runtime         平台无关契约：Host / PlatformRuntime / 帧 / 字体配置
 y901-backend-win32   Win32 + D3D11 + DirectWrite + IME + DPI
-y901-backend-x11     X11 后端（Xvfb 下验证）
-y901-backend-web     浏览器后端（wasm32，同页多 canvas/runtime）
+y901-backend-x11     X11 后端 + 运行期加载的可选 EGL/GLES3 场景
+y901-backend-web     浏览器后端（可选 WebGL2 场景，失败回退 2D）
 y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 ```
+
+`y901-extras` 是唯一可选的子系统扩展 crate。`y901-core` / `y901-ui` / `y901-widgets` /
+`y901-render` / 平台后端 / `y901-shell` / `y901` 门面都不会默认依赖它。
+它也是终端能力的长期维护位置，不存在单独的 `y901-terminal` crate。
 
 ## 已知限制
 
@@ -104,9 +120,16 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 - **macOS 与 Wayland 后端未实现**；Wayland 用户走 XWayland。
 - **Web 后端是 Tier 3**：同页可挂多个 canvas/runtime（`create_runtime_on`），两级缓存 +
   局部脏区清屏/重绘 + 脏窗口 `putImageData`（保留帧缓冲，静止帧零绘制；只转换并上传真实脏矩形；整屏动画仍受 CPU 软光栅限制）、隐藏 `<input>` 承接 IME
-  （候选窗不可钉位）、独立 OS 弹窗仍不支持。文件拖放提供
+  （候选窗不可钉位）、**浏览器端**独立 OS 弹窗仍不支持（桌面 Win32/X11 已有实验性
+  原生弹层首切片）。文件拖放提供
   `name/size/MIME` 元数据；浏览器安全模型不提供绝对路径。运行时全屏走标准
   Fullscreen API，必须由用户手势触发；无头 Chrome smoke 已验证进入与退出。
+  2D 回退路径按 `chunks_exact(4)` 块交换 BGRA→RGBA；可选 `webgl` 路径会把 UI
+  录制为与桌面共用的 96 字节实例流，由 WebGL2 直接绘制 SDF 圆角、渐变、文字与图片。
+  字形仍由 CPU 光栅化进图集，但几何、纹理与混合在 GPU 完成；WebGL2 上下文丢失后会
+  重建全部资源并重传图片纹理。
+  `scripts/web-bgra-swap-bench.ps1` 可复现 1080p 微基准；实测 32 位字运算版本在
+  宿主机与 Node/V8 wasm32 上都更慢，故明确不采用。
   Pointer Events 保证拖出画布仍可继续拖拽；高频 `pointermove` 在 DOM 边界合并为
   最新坐标，按钮与键盘事件仍保持队列顺序。同坐标、同修饰键的连续 `wheel` 事件
   也会累加 delta，不跨按钮或键盘事件合并。
@@ -114,9 +137,13 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
   `y901_debug_snapshot_for(id)` 读取树、渲染器、原始输入、Host 事件、Fullscreen
   与按需帧统计的统一快照；另有 `y901_debug_set_enabled_for(id, on)` 和
   `y901_debug_runtimes()`，以及按需加载、标签化、可用 `queryTree` / `filterTree`
-  精确查询的语义树检查器（底层为 `y901_tree_probe_for(id)`）。选中节点后可查看、
-  按 `ActionSpec` 校验参数并派发它显式声明的 action；`y901_tree_action_for(id)`
-  会在进入控件前拒绝未知节点、未声明动作或缺参 / 错类型参数。
+  精确查询的语义树检查器（底层为 `y901_tree_probe_for(id)`）。快照还带最近
+  64 条低频事件 / Host 命令轨迹（`hostEvents.trace` / `traceCapacity` /
+  `traceTotal`），高频 `MouseMove` 与 `Tick` 只走累计计数；
+  `y901_debug_clear_trace_for(id)` 可单独清空轨迹，不动计数与语义树。选中节点后可
+  查看、按 `ActionSpec` 校验参数并派发它显式声明的 action；
+  `y901_tree_action_for(id)` 会在进入控件前拒绝未知节点、未声明动作或缺参 /
+  错类型参数。
   可选的 Playwright 矩阵还会用 Firefox 159 与 WebKit 27.2 跑真实输入、Tab/ARIA 遍历、
   同页双实例与 WebGL2 上下文恢复；Windows 上的 Playwright WebKit 是 MiniBrowser，
   不是 Safari，且“框架写系统剪贴板”方向明确 SKIP。
@@ -128,8 +155,9 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
   `aria-activedescendant`、IME 桥上的只读焦点代理（不复制原生 `value`，也不改 `role`），
   Tab/Shift+Tab 焦点遍历，以及表格 / TreeView / ListView / Tabs / ComboBox / MenuBar
   方向键、Enter 提交与活动项摘要；
-  但**仍未做真人浏览器读屏器验收、完整角色替换与可编辑镜像**。单入口 `y901` 现在可以构建 `wasm32`；
-  `TerminalWidget` 也能用，但 `attach_shell` 会返回错误 —— 浏览器里没有进程可 fork。
+  但**仍未做真人浏览器读屏器验收、完整角色替换与可编辑镜像**。默认门面与可选的
+  `y901-extras` 都能构建 `wasm32`；`TerminalWidget` 可用，但 `attach_shell`
+  会返回错误 —— 浏览器里没有进程可 fork。
 - **文本模型要求等宽字体**：`cell_metrics_for` 固定按 `0.5em × 1em` 出 cell。
   默认字体 `NSimSun`（等宽、中英文齐全）。`FontConfig::modern()` 可切到
   `Microsoft YaHei UI`，但**只建议做视觉试验**——比例字体按固定步进排布会字距不均。
@@ -158,7 +186,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 1578 passed / 0 failed / 71 ignored（225 个测试目标）
+cargo test --workspace                     # 1645 passed / 0 failed / 77 ignored（229 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
@@ -171,12 +199,14 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：复杂文本/无障碍/API/组件的整改路线图
+- [docs/RELEASE_NOTES_v0.9.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md)：0.9.0 发布说明（候选）
 - [docs/RELEASE_NOTES_v0.8.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md)：0.8.0 发布说明
 - [docs/RELEASE_NOTES_v0.7.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md)：0.7.1 发布说明（已发布）
 - [docs/RELEASE_NOTES_v0.7.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.0.md)：0.7.0 发布说明（已发布）
 - [docs/MIGRATION_0.3.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.3.md)：0.2.x → 0.3.0 迁移说明
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md)：发布流程与踩过的坑
 - [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md)：架构、组件模型、坐标系与裁剪、已知限制
+- [docs/MIGRATION_0.9.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.9.md)：0.8 → 0.9 终端拆分迁移
 - [docs/CROSS_PLATFORM_PLAN.md](https://github.com/901548/y901/blob/main/docs/CROSS_PLATFORM_PLAN.md)：X11 / macOS 路线
 - [docs/evidence/hash-baseline.txt](https://github.com/901548/y901/blob/main/docs/evidence/hash-baseline.txt)：像素门禁基线
 

@@ -1,0 +1,21 @@
+=== CHECK_X11 ===
+    Checking y901-render v0.9.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-x11 v0.9.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.55s
+=== GPU_SCENE_X11 ===
+   Compiling y901-render v0.9.0 (/mnt/f/Y901/crates/y901-render)
+   Compiling y901-backend-x11 v0.9.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.72s
+     Running tests/gpu_scene_x11.rs (target/debug/deps/gpu_scene_x11-2787e227f0726a48)
+
+running 4 tests
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 不可用（WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1），回退 SoftBackend + MIT-SHM
+[gpu-x11] 跳过：EGL/GLES3 不可用：WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1
+error: test failed, to rerun pass `-p y901-backend-x11 --test gpu_scene_x11`
+
+Caused by:
+  process didn't exit successfully: `/mnt/f/Y901/target/debug/deps/gpu_scene_x11-2787e227f0726a48 --nocapture` (signal: 11, SIGSEGV: invalid memory reference)

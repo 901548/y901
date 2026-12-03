@@ -23,7 +23,7 @@ use crossbeam_channel::{unbounded, Receiver};
 #[cfg(not(target_arch = "wasm32"))]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
-use y901_core::{CellKind, ColorSpec, Grid};
+use crate::grid::{CellKind, ColorSpec, Grid};
 use y901_ui::{
     Color, Constraints, EventCtx, EventResult, FlexItem, Key, Pos, Rect, RenderCtx, Role,
     Semantics, Size, TextMetrics, TextStyle, UiEvent, Widget,
@@ -34,8 +34,9 @@ use crate::vt::{feed_bytes, VtFilter};
 
 /// 终端需要的剪贴板能力就这么两个方法。
 ///
-/// 为什么在 `y901-extras` 里另定义一个而不用 `y901-shell::clipboard::Clipboard`：
-/// 依赖方向是 `shell → extras`，反过来会成环。宿主只需写一个 6 行适配器。
+/// 为什么在 `y901-extras` 里另定义一个而不用
+/// `y901-shell::clipboard::Clipboard`：终端扩展不应反向依赖应用壳。宿主只需
+/// 写一个 6 行适配器。
 pub trait TextClipboard {
     /// 取文本（`None` = 空或不可用）。
     fn get(&self) -> Option<String>;
@@ -759,7 +760,7 @@ impl Widget for TerminalWidget {
                 ctx.draw_char(Pos::new(pen, cy), ch, &ts);
                 // 宽字符判定与网格同源（unicode-width）；旧代码用 `> 0x2E80` 的启发式，
                 // 对 emoji（0x1F600）会错判成 1 格。组合字符宽度 0 → 不推进（正确行为）。
-                pen += cell_w * y901_core::Grid::width_of_char(ch) as f32;
+                pen += cell_w * y901_core::char_width(ch) as f32;
             }
             ctx.fill_rect(
                 Rect::new(cx, cy + cell_h - 2.0, (pen - cx).max(cell_w), 2.0),

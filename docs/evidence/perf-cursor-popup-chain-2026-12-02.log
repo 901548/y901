@@ -1,0 +1,10 @@
+    Finished `release` profile [optimized] target(s) in 0.13s
+     Running tests\perf_bench.rs (target\release\deps\perf_bench-584f3bcd494f785f.exe)
+
+running 1 test
+[cursor] cursor_at 10000 nodes: avg=6.7us p50=6.5us p95=7.1us max=27.5us
+[cursor] mousemove 10000 nodes: avg=6.7us p50=6.4us p95=7.8us max=40.5us
+test bench_cursor_and_mousemove_10k ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.22s
+

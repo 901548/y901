@@ -198,6 +198,89 @@ pub(crate) fn build_a11y_demo_page() -> UiTree {
     tree
 }
 
+/// **WebGL2 多纹理批次验收页**：同一实例流里交替出现图集填充与两张图片。
+///
+/// 为什么单独一页：普通演示页没有图片，WebGL2 永远只有单个图集批次，
+/// 无法覆盖“GLES/WebGL 没有 StartInstance，每个批次必须重新上传实例切片”
+/// 这条真实驱动路径。此页用两张不同颜色的 4×4 纹理夹一条纯色填充，稳定产生
+/// 背景/红图/浅条/蓝图/底部绿条至少 5 个批次；2D 包用同一 UI 做截图基线。
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn build_image_batches_demo_page() -> UiTree {
+    use y901_ui::image::ImageStyle;
+    use y901_widgets::image::Image;
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let red = [220u8, 35, 35, 255].repeat(16);
+    let blue = [35u8, 35, 220, 255].repeat(16);
+    let batch_row = Flex::row("batch-row")
+        .gap(16.0)
+        .flex_item(FlexItem::height(140.0))
+        .push(Box::new(
+            Image::from_rgba("batch-red", 4, 4, &red)
+                .label("红色批次图")
+                .with_style(ImageStyle::default())
+                .flex_item(FlexItem::fixed(180.0, 140.0)),
+        ))
+        .push(Box::new(
+            Flex::row("batch-mid")
+                .background(Color::from_rgb8(235, 235, 235))
+                .flex_item(FlexItem::fixed(70.0, 140.0)),
+        ))
+        .push(Box::new(
+            Image::from_rgba("batch-blue", 4, 4, &blue)
+                .label("蓝色批次图")
+                .with_style(ImageStyle::default())
+                .flex_item(FlexItem::fixed(180.0, 140.0)),
+        ));
+
+    let input = TextInput::new("user-in")
+        .label("用户名")
+        .with_text("admin")
+        .flex_item(FlexItem {
+            width: Dimension::Flex(1.0),
+            height: Dimension::Px(32.0),
+            ..FlexItem::NO_LIMITS
+        });
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("batch-title", "WebGL2 多纹理批次")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new("batch-hint", "红图 / 纯色条 / 蓝图必须按各自实例切片绘制")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(batch_row))
+        .push(Box::new(
+            Flex::row("batch-bottom")
+                .background(Color::from_rgb8(35, 70, 45))
+                .flex_item(FlexItem::height(40.0)),
+        ))
+        .push(Box::new(input))
+        .push(Box::new(Flex::row("batch-spacer").flex_item(FlexItem {
+            height: Dimension::Flex(1.0),
+            ..FlexItem::NO_LIMITS
+        })))
+        .push(Box::new(
+            TextLabel::new("batch-status", "批次验收：红色、浅色、蓝色、底部绿色")
+                .size(12.0)
+                .color(muted),
+        ));
+
+    UiTree::new(Box::new(root))
+}
+
 /// **复合集合控件验收页**：TreeView + ListView 的 Web 键盘/无障碍专用页面。
 ///
 /// 为什么不追加到普通演示页：那会改变已入库的整页像素基线；而

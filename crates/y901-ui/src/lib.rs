@@ -69,7 +69,7 @@ pub use query::{run as query_nodes, Query};
 pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
 pub use theme::{State, Style, Theme};
-pub use tree::{hash_semantics, DirtyRegion, NodeInfo, UiTree};
+pub use tree::{hash_semantics, DirtyRegion, NativePopupSurface, NodeInfo, PopupHosting, UiTree};
 pub use widget::MountCtx;
 pub use widget::{
     ink_margin_for, ActionSpec, Align, Axis, Axis2, Constraints, Cursor, Dimension, EventCtx,

@@ -16,6 +16,7 @@
 #![cfg(windows)]
 pub mod backend;
 pub mod ime;
+mod popup_surface;
 pub mod runtime;
 pub mod window;
 

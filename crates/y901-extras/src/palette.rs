@@ -1,9 +1,9 @@
 //! ANSI 调色板与 SGR 状态机。
 //!
-//! `Cell::style` 是 `y901_core::StyleTable` 的索引；本模块负责把
+//! `Cell::style` 是 [`crate::grid::StyleTable`] 的索引；本模块负责把
 //! `ColorSpec` 解析成 RGBA，以及把 SGR 参数序列累积成 `CellStyle`。
 
-use y901_core::{CellStyle, ColorSpec};
+use crate::grid::{CellStyle, ColorSpec};
 
 /// 默认前景（浅灰白）。
 pub const DEFAULT_FG: [f32; 4] = [0.90, 0.92, 0.96, 1.0];

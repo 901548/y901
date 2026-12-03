@@ -101,12 +101,26 @@ pub struct SoftBackend {
     /// 默认 `false` = **格宽布局**（所有 ASCII 占 1 格）——桌面与 GPU 路径因此逐像素不变。
     /// web 端启用后字符按字体自身的 `hmtx` 推进，比例字体才不会挤在一起。
     proportional_text: bool,
+    /// 非粗体文本行是否使用 SSSE3 混合（仅 x86_64 且 CPU 支持时为真）。
+    text_simd: bool,
 
     /// 水平渐变的**每列颜色缓存**（复用，避免每次绘制都分配）。
     ///
     /// 只在 `fill_gradient_rect_dir` 的"水平渐变"快路里用：那里的颜色逐列恒定，
     /// 算一遍再按行铺即可（行数通常远多于列数）。
     grad_lut: Vec<u32>,
+
+    /// 文本覆盖率→像素的 256 项 LUT 缓存。
+    ///
+    /// 一屏通常有几十到上百次 `draw_text`，但前景色与透明度往往只有少数几种。
+    /// 每调用一次就重算 256 次 `pack` 会白白消耗浮点运算；这里按精确位模式缓存，
+    /// 绘制时直接借用，避免每个 `draw_text` 复制 1 KiB。
+    text_lut: [Px; 256],
+    /// `[fg.r, fg.g, fg.b, fg.a, opacity]` 的 `f32` 位模式；全 `u32::MAX` = 未初始化。
+    text_lut_key: [u32; 5],
+    /// shaping 后的行布局缓存。布局只取决于文本与最终字号，和原点/颜色/裁剪无关。
+    #[cfg(feature = "shaping")]
+    shaped_layouts: std::sync::Mutex<Vec<Option<std::sync::Arc<CachedShapedLayout>>>>,
 }
 
 use crate::font::glyph_top;
@@ -132,6 +146,257 @@ fn ascent_at_size(base_ascent: f32, base_size: f32, target_size: f32) -> f32 {
     }
 }
 
+/// 一个 1:1 贴图的字形位置（目标坐标 + 图集区域）。
+#[derive(Clone, Copy)]
+struct GlyphBlit {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    atlas_x: u32,
+    atlas_y: u32,
+}
+
+/// 绘制所需的最小字形快照。
+///
+/// 从 `GlyphInfo` 只复制这 6 个字段，避免每个字符复制整份结构（含 3 级 mip）。
+#[derive(Clone, Copy)]
+struct GlyphMetrics {
+    width: u32,
+    height: u32,
+    bearing_x: i32,
+    bearing_y: i32,
+    atlas_x: u32,
+    atlas_y: u32,
+}
+
+/// 裁剪框按像素中心语义换算后的整数闭开区间。
+///
+/// 同一文本绘制调用内裁剪不变，因此在字符循环外算一次，避免每个字形重复做
+/// 4 次浮点 ceil 与类型转换。
+#[derive(Clone, Copy)]
+struct GlyphClip {
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+}
+
+#[inline]
+fn glyph_clip(clip: Option<Rect>) -> Option<GlyphClip> {
+    clip.map(|clip| GlyphClip {
+        x0: (clip.x - 0.5).ceil() as i32,
+        x1: (clip.right() - 0.5).ceil() as i32,
+        y0: (clip.y - 0.5).ceil() as i32,
+        y1: (clip.bottom() - 0.5).ceil() as i32,
+    })
+}
+
+/// 当前目标是否可走 SSSE3 文本混合快路。
+#[inline]
+fn text_simd_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// SSSE3 文本行混合：每轮处理 4 个像素，只走不透明目标缓冲快路。
+///
+/// 非不透明像素组逐组回退到标量 [`blend`]，因此输出与标量路径逐位一致。
+/// 覆盖率 4 像素全为 0 时整组跳过，与标量路径的"零覆盖不写"语义相同。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn blend_row_ssse3(dst: &mut [Px], src: &[u8], lut: &[Px; 256]) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(dst.len() * 4, src.len());
+    let shuf_bg = _mm_setr_epi8(
+        0, -128, 4, -128, 8, -128, 12, -128, 1, -128, 5, -128, 9, -128, 13, -128,
+    );
+    let shuf_r = _mm_setr_epi8(
+        2, -128, 6, -128, 10, -128, 14, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+    );
+    let shuf_alpha = _mm_setr_epi8(
+        3, -128, 7, -128, 11, -128, 15, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+    );
+    let shuf_out = _mm_setr_epi8(0, 4, 8, -128, 1, 5, 9, -128, 2, 6, 10, -128, 3, 7, 11, -128);
+    let c255 = _mm_set1_epi16(255);
+    let c127 = _mm_set1_epi16(127);
+    let c1 = _mm_set1_epi16(1);
+    let alpha_mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+
+    let mut i = 0usize;
+    while i + 4 <= dst.len() {
+        let cov = [
+            src[i * 4],
+            src[(i + 1) * 4],
+            src[(i + 2) * 4],
+            src[(i + 3) * 4],
+        ];
+        if cov.iter().all(|c| *c == 0) {
+            i += 4;
+            continue;
+        }
+
+        let dst_ptr = dst.as_mut_ptr().add(i);
+        let dst_v = _mm_loadu_si128(dst_ptr.cast());
+        let dst_alpha = _mm_and_si128(dst_v, alpha_mask);
+        if _mm_movemask_epi8(_mm_cmpeq_epi32(dst_alpha, alpha_mask)) != 0xFFFF {
+            for j in 0..4 {
+                dst[i + j] = blend(dst[i + j], lut[cov[j] as usize]);
+            }
+            i += 4;
+            continue;
+        }
+
+        let src_v = _mm_set_epi32(
+            lut[cov[3] as usize] as i32,
+            lut[cov[2] as usize] as i32,
+            lut[cov[1] as usize] as i32,
+            lut[cov[0] as usize] as i32,
+        );
+        let src_bg = _mm_shuffle_epi8(src_v, shuf_bg);
+        let dst_bg = _mm_shuffle_epi8(dst_v, shuf_bg);
+        let src_r = _mm_shuffle_epi8(src_v, shuf_r);
+        let dst_r = _mm_shuffle_epi8(dst_v, shuf_r);
+        let alpha = _mm_shuffle_epi8(src_v, shuf_alpha);
+        let alpha = _mm_unpacklo_epi64(alpha, alpha);
+        let inv = _mm_sub_epi16(c255, alpha);
+
+        let bg = _mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(src_bg, alpha), _mm_mullo_epi16(dst_bg, inv)),
+            c127,
+        );
+        let bg = _mm_add_epi16(bg, _mm_add_epi16(c1, _mm_srli_epi16(bg, 8)));
+        let bg = _mm_srli_epi16(bg, 8);
+
+        let r = _mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(src_r, alpha), _mm_mullo_epi16(dst_r, inv)),
+            c127,
+        );
+        let r = _mm_add_epi16(r, _mm_add_epi16(c1, _mm_srli_epi16(r, 8)));
+        let r = _mm_srli_epi16(r, 8);
+
+        let packed = _mm_packus_epi16(bg, r);
+        let interleaved = _mm_shuffle_epi8(packed, shuf_out);
+        let out = _mm_or_si128(interleaved, alpha_mask);
+        _mm_storeu_si128(dst_ptr.cast(), out);
+        i += 4;
+    }
+    for j in i..dst.len() {
+        let cov = src[j * 4];
+        if cov != 0 {
+            dst[j] = blend(dst[j], lut[cov as usize]);
+        }
+    }
+}
+
+/// 把已按目标字号光栅化的字形 1:1 贴进帧缓冲。
+///
+/// 裁剪像素中心 `[x, x+1)` 的语义一次换算成整数区间，随后按行切片混合；
+/// 不再逐像素查裁剪栈、逐像素做视口 bounds check。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blit_glyph_1to1(
+    buf: &mut [Px],
+    dst_w: u32,
+    dst_h: u32,
+    atlas: &[u8],
+    atlas_size: usize,
+    glyph: GlyphBlit,
+    clip: Option<GlyphClip>,
+    lut: &[Px; 256],
+    bold: bool,
+    simd: bool,
+) {
+    let mut x_from = glyph.x.max(0);
+    let mut x_to = (glyph.x + glyph.width as i32).min(dst_w as i32);
+    let mut y_from = glyph.y.max(0);
+    let mut y_to = (glyph.y + glyph.height as i32).min(dst_h as i32);
+    if let Some(clip) = clip {
+        x_from = x_from.max(clip.x0);
+        x_to = x_to.min(clip.x1);
+        y_from = y_from.max(clip.y0);
+        y_to = y_to.min(clip.y1);
+    }
+    if x_from >= x_to || y_from >= y_to {
+        return;
+    }
+
+    let ax0 = glyph.atlas_x as usize + (x_from - glyph.x) as usize;
+    let ay0 = glyph.atlas_y as usize + (y_from - glyph.y) as usize;
+    let gx0 = (x_from - glyph.x) as u32;
+    let run = (x_to - x_from) as usize;
+    for row in 0..(y_to - y_from) as usize {
+        let src_row = (ay0 + row) * atlas_size + ax0;
+        let dst_row = (y_from as usize + row) * dst_w as usize + x_from as usize;
+        let Some(dst) = buf.get_mut(dst_row..dst_row + run) else {
+            continue;
+        };
+        let Some(src) = atlas.get(src_row * 4..(src_row + run) * 4) else {
+            continue;
+        };
+        if bold {
+            // 粗体要读右侧邻居，不能按 4 字节块直接迭代。
+            for (i, d) in dst.iter_mut().enumerate() {
+                let mut cov_u8 = src[i * 4];
+                let gx = gx0 + i as u32;
+                if gx + 1 < glyph.width && i + 1 < run {
+                    cov_u8 = cov_u8.max(src[(i + 1) * 4]);
+                }
+                if cov_u8 != 0 {
+                    *d = blend(*d, lut[cov_u8 as usize]);
+                }
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if simd {
+                // SAFETY: 调用方只在 `is_x86_feature_detected!("ssse3")` 为真时
+                // 设置 `simd`；切片长度由字形行裁剪保证一致。
+                unsafe {
+                    blend_row_ssse3(dst, src, lut);
+                }
+                continue;
+            }
+            let _ = simd;
+            // 覆盖率保持 **u8**（不再转 f32）：查表下标就是它，
+            // 省掉每像素一次除法与后续的浮点乘/round。
+            for (d, px) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                let cov_u8 = px[0];
+                if cov_u8 != 0 {
+                    *d = blend(*d, lut[cov_u8 as usize]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "shaping")]
+const SHAPED_LAYOUT_SLOTS: usize = 64;
+
+#[cfg(feature = "shaping")]
+struct CachedShapedLayout {
+    text: String,
+    px_key: u32,
+    width: f32,
+    laid: Vec<crate::text::LaidGlyph>,
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_layout_slot(text: &str, px_key: u32) -> usize {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    px_key.hash(&mut hasher);
+    hasher.finish() as usize & (SHAPED_LAYOUT_SLOTS - 1)
+}
+
 impl SoftBackend {
     /// 设置 **DPI 缩放比**（物理 / 逻辑）。
     ///
@@ -144,21 +409,117 @@ impl SoftBackend {
         self.proportional_text = on;
     }
 
+    /// 当前是否按字体真实 advance 推进（比例字体模式）。
+    ///
+    /// GPU 场景层用它决定字形是否像 CPU 路径一样直接落在 pen 位置，
+    /// 而不是再按格宽做水平居中。
+    pub fn proportional_text(&self) -> bool {
+        self.proportional_text
+    }
+
+    /// 当前格尺寸（宽、高）。
+    pub fn cell_size(&self) -> Size {
+        self.cell
+    }
+
+    /// 当前 DPI 缩放比。
+    pub fn dpi_scale(&self) -> f32 {
+        self.dpi_scale
+    }
+
+    /// 当前清屏色。
+    pub fn clear_color(&self) -> Color {
+        self.clear_color
+    }
+
+    /// 当前主题（GPU 场景初始化与主题同步用）。
+    pub fn theme(&self) -> &Theme {
+        self.state.theme()
+    }
+
+    /// 只读字形引擎（GPU 场景的光栅化/图集来源）。
+    pub fn font_engine(&self) -> &dyn FontEngine {
+        self.text.as_ref()
+    }
+
+    /// 可变字形引擎（GPU 场景按需光栅化新字形）。
+    pub fn font_engine_mut(&mut self) -> &mut dyn FontEngine {
+        self.text.as_mut()
+    }
+
+    /// 推进字形图集的帧号，但**不取走脏区**。
+    ///
+    /// GPU 路径需要在 `UiTree::render` 后读取脏区并上传，不能走
+    /// [`RenderCtx::begin_frame`] 的“取走并丢弃”语义。
+    pub fn begin_text_frame(&mut self) {
+        self.text.begin_frame();
+    }
+
+    /// 取走本帧字形图集脏区（消耗式）。
+    pub fn take_font_dirty(&mut self) -> (bool, Vec<crate::font::DirtyRect>) {
+        self.text.take_dirty()
+    }
+
+    /// 当前字形图集像素与边长。
+    pub fn font_atlas(&self) -> (&[u8], u32) {
+        (self.text.atlas(), self.text.atlas_size())
+    }
+
+    /// 字符占用的格数（与布局路径同源）。
+    pub fn text_cell_span(&self, ch: char) -> u32 {
+        self.text.cell_span(ch)
+    }
+
+    /// 引擎基准字号（像素）。
+    pub fn text_size_px(&self) -> f32 {
+        self.text.size_px()
+    }
+
+    /// 引擎基准字号的 ascent（像素）。
+    pub fn text_ascent(&self) -> f32 {
+        self.text.ascent()
+    }
+
+    /// 按“比例字体开关 + 指定格宽”计算推进宽度。
+    pub fn text_advance_for(&self, ch: char, px: f32, cell_w: f32) -> f32 {
+        self.advance_of(ch, px, cell_w)
+    }
+
     /// 当前一个字符的推进宽度（像素）。
     ///
     /// `proportional_text=false` 时一律返回 `格数 × 格宽`（与旧行为一致）。
     fn advance_of(&self, ch: char, px: f32, cell_w: f32) -> f32 {
-        let grid = self.text.cell_span(ch) as f32 * cell_w;
         if !self.proportional_text {
-            return grid;
+            return self.text.cell_span(ch) as f32 * cell_w;
         }
         let adv = self.text.advance(ch, px);
         // **保底**：算出 0 / 负数 / 非法值时回退到格宽。
         // 不然一旦 advance 出错，所有字就叠在同一个 X 上（看起来像乱码）。
         if !(adv.is_finite() && adv > 0.5) {
-            return grid;
+            return self.text.cell_span(ch) as f32 * cell_w;
         }
         adv
+    }
+
+    /// 确保文本覆盖率 LUT 与当前前景色/透明度一致。
+    ///
+    /// 绘制路径随后直接借用 `self.text_lut`，避免每次 `draw_text` 把 1 KiB
+    /// 数组按值复制到栈上。前景色/透明度不变时不触碰数组。
+    #[inline]
+    fn ensure_text_lut(&mut self, fg: Color, opacity: f32) {
+        let key = [
+            fg.r.to_bits(),
+            fg.g.to_bits(),
+            fg.b.to_bits(),
+            fg.a.to_bits(),
+            opacity.to_bits(),
+        ];
+        if self.text_lut_key != key {
+            for (i, slot) in self.text_lut.iter_mut().enumerate() {
+                *slot = pack(fg, i as f32 / 255.0, opacity);
+            }
+            self.text_lut_key = key;
+        }
     }
 
     /// 设置 **DPI 缩放比**（物理 / 逻辑），由平台层在窗口创建后调用。
@@ -224,7 +585,12 @@ impl SoftBackend {
             clear_color: Color::rgba(0.02, 0.02, 0.03, 1.0),
             dpi_scale: 1.0,
             proportional_text: false,
+            text_simd: text_simd_supported(),
             grad_lut: Vec::new(),
+            text_lut: [0; 256],
+            text_lut_key: [u32::MAX; 5],
+            #[cfg(feature = "shaping")]
+            shaped_layouts: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
         })
     }
 
@@ -250,7 +616,12 @@ impl SoftBackend {
             clear_color: Color::rgba(0.02, 0.02, 0.03, 1.0),
             dpi_scale: 1.0,
             proportional_text: false,
+            text_simd: text_simd_supported(),
             grad_lut: Vec::new(),
+            text_lut: [0; 256],
+            text_lut_key: [u32::MAX; 5],
+            #[cfg(feature = "shaping")]
+            shaped_layouts: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
         })
     }
 
@@ -526,12 +897,15 @@ impl TextMetrics for SoftBackend {
                     Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
                     _ => self.text.size_px() * self.dpi_scale,
                 };
+                if let Some(layout) = self.cached_shaped_layout(text, px) {
+                    return Size::new(layout.width, cell.h);
+                }
                 if let Some(w) = self.text.shaped_width(text, px) {
                     return Size::new(w, cell.h);
                 }
             }
         }
-        // 格数的**唯一来源**是 `y901_core::Grid::width_of_char`（经 `cell_span`），
+        // 格数的**唯一来源**是 `y901_core::char_width`（经 `cell_span`），
         // 此处**不做二次加工**：零宽/组合字符就是 0 格（控制字符由 core 的 `unwrap_or(1)` 兵底为 1）。
         if self.proportional_text {
             // **无显式字号时用引擎基准字号**：
@@ -581,6 +955,89 @@ impl SoftBackend {
     ///
     /// 基线：ascent 随目标字号按基准引擎字号同比缩放，且 `px_final` 已包括
     /// DPI 与变换缩放。不要复用固定 ascent，否则不同字号会共用一条基线。
+    #[cfg(feature = "shaping")]
+    fn cached_shaped_layout(
+        &self,
+        text: &str,
+        px: f32,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        let px_key = px.to_bits();
+        let slot = shaped_layout_slot(text, px_key);
+        {
+            let cache = self
+                .shaped_layouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache[slot].as_ref() {
+                if entry.px_key == px_key && entry.text == text {
+                    return Some(std::sync::Arc::clone(entry));
+                }
+            }
+        }
+
+        let (laid, width) = self.build_shaped_layout(text, px)?;
+        let entry = std::sync::Arc::new(CachedShapedLayout {
+            text: text.to_owned(),
+            px_key,
+            width,
+            laid,
+        });
+        let mut cache = self
+            .shaped_layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache[slot].as_ref() {
+            if existing.px_key == px_key && existing.text == text {
+                return Some(std::sync::Arc::clone(existing));
+            }
+        }
+        cache[slot] = Some(std::sync::Arc::clone(&entry));
+        Some(entry)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn build_shaped_layout(
+        &self,
+        text: &str,
+        px: f32,
+    ) -> Option<(Vec<crate::text::LaidGlyph>, f32)> {
+        let mut planned: Vec<(u16, std::ops::Range<usize>)> = Vec::new();
+        for (run_range, _rtl) in crate::text::visual_runs_of(text) {
+            let slice = &text[run_range.clone()];
+            for seg in crate::text::face_segments(slice, |ch| self.text.face_for(ch)) {
+                let range = (run_range.start + seg.range.start)..(run_range.start + seg.range.end);
+                self.text.font_data_for(seg.face)?;
+                planned.push((seg.face, range));
+            }
+        }
+
+        let mut runs: Vec<(crate::text::ShapedRun, f32)> = Vec::with_capacity(planned.len());
+        let mut total = 0.0f32;
+        for (face, range) in &planned {
+            let slice = &text[range.clone()];
+            let shaped = self
+                .text
+                .font_data_for(*face)
+                .map(|data| crate::text::shape_run(data, slice, px, *face));
+            let Some(Ok(run)) = shaped else {
+                return None;
+            };
+            total += run.width;
+            runs.push((run, total));
+        }
+
+        let mut laid: Vec<crate::text::LaidGlyph> = Vec::new();
+        let mut pen = 0.0f32;
+        for (run, _) in &runs {
+            let w = run.width;
+            let base = if run.rtl { pen + w } else { pen };
+            let (mut seg_glyphs, width) = crate::text::place_run(run, base);
+            laid.append(&mut seg_glyphs);
+            pen += width;
+        }
+        Some((laid, total))
+    }
+
     /// **shaped 绘制**（feature `shaping`）：按字形 id 从图集取位图，按 shaping 给出的
     /// 偏移/推移落笔。与 `draw_text_sized` 共用同一套裁剪、加粗、混色逻辑。
     ///
@@ -606,75 +1063,10 @@ impl SoftBackend {
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
         let ascent = ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
 
-        // **先按 Bidi 视觉 run 切，再按字体面切**（两级切分，缺一不可）：
-        //
-        // * 只按字体面切：`"hello שלום"` 通常全在主字体里 → 变成**一段**，
-        //   整段交给 shaper 会按同一方向排（希伯来段被当拉丁段），跨段视觉顺序也无从体现；
-        // * 只按 Bidi 切：一句话里"主字体有的部分 + 只有回退字体才有的部分"会用错字体，
-        //   字宽与字形都不对。
-        //
-        // `visual_runs_of` 返回的区间**已按视觉顺序排列**，所以下面按顺序摆放即可。
-        // **只收集 (face, range)，不要克隆字体字节**。
-        //
-        // 旧实现在这里 `.map(<[u8]>::to_vec)`：每画一次 shaped 文本就把**整份字体**
-        // 复制一遍（常见测试字体 0.5~5 MB）。阿拉伯/希伯来/组合记号的每一帧、每一段都要付这个代价 ——
-        // 那是"渲染慢"里最容易被忽略的一项。真要复制只是为了绕开"先借 &self.text、
-        // 再 &mut self.text 取字形"的借用冲突，用**作用域**就能解决（下面 shape 的循环里）。
-        let mut planned: Vec<(u16, std::ops::Range<usize>)> = Vec::new();
-        for (run_range, _rtl) in crate::text::visual_runs_of(text) {
-            let slice = &text[run_range.clone()];
-            for seg in crate::text::face_segments(slice, |ch| self.text.face_for(ch)) {
-                let range = (run_range.start + seg.range.start)..(run_range.start + seg.range.end);
-                // 任何一段没有字体字节就整体退回 cell 路径（不做半截渲染）
-                if self.text.font_data_for(seg.face).is_none() {
-                    return self.draw_text_sized(user_origin, text, style, base_px);
-                }
-                planned.push((seg.face, range));
-            }
-        }
-
-        // **先全部 shape，再按视觉顺序摆放**（两遍）。
-        //
-        // 为什么必须两遍：RTL 段落的视觉顺序是逻辑顺序的反向，而"反向摆放"
-        // 需要知道每段宽度（要先 shape 出来）。旧实现用"负 pen + 事后整体平移"
-        // 模拟右对齐，只有一个段时凑巧正确，**混排就错**：
-        // `"hello שלום"`（LTR 段落）里希伯来段拿到 `rtl_base = pen`，
-        // `place_run` 会把它翻到 `pen - width` —— 也就是**画到英文前面**，
-        // 与英文重叠。
-        let mut runs: Vec<(crate::text::ShapedRun, f32)> = Vec::with_capacity(planned.len());
-        let mut total = 0.0f32;
-        for (face, range) in &planned {
-            let slice = &text[range.clone()];
-            // 借 `&self.text` 只活在这一小段里，shape 出的是**自有**的 `ShapedRun`，
-            // 后面再 `&mut self.text` 取字形就不冲突了（无需克隆字体字节）。
-            let shaped = self
-                .text
-                .font_data_for(*face)
-                .map(|data| crate::text::shape_run(data, slice, px_final, *face));
-            let Some(Ok(run)) = shaped else {
-                return self.draw_text_sized(user_origin, text, style, base_px);
-            };
-            total += run.width;
-            runs.push((run, total));
-        }
-
-        // `planned` 已经是视觉顺序，直接按序摆放。
-        let mut laid: Vec<crate::text::LaidGlyph> = Vec::new();
-        let mut pen = 0.0f32;
-        for (run, _) in &runs {
-            let w = run.width;
-            // `place_run` 的约定：`rtl_base` 是**该段右边界**（它内部做 `base - width`）。
-            // RTL 段给右边界，LTR 段给左边界。
-            let base = if run.rtl { pen + w } else { pen };
-            let (mut seg_glyphs, width) = crate::text::place_run(run, base);
-            laid.append(&mut seg_glyphs);
-            pen += width;
-        }
-        // 把相对偏移平移到绝对坐标（`origin.x` 已是行左边界，两种方向都一样）。
-        for g in &mut laid {
-            g.x += origin.x;
-        }
-        let width = total;
+        let Some(layout) = self.cached_shaped_layout(text, px_final) else {
+            return self.draw_text_sized(user_origin, text, style, base_px);
+        };
+        let width = layout.width;
 
         if style.bg.a > 0.0 {
             // 背景按**行盒**刷（含 haw 的整行高度），与 cell 路径一致。
@@ -688,60 +1080,54 @@ impl SoftBackend {
         }
 
         let atlas_size = self.text.atlas_size() as usize;
-        for g in &laid {
+        let opacity = self.state.current_opacity();
+        let clip = glyph_clip(self.state.current_clip());
+        self.ensure_text_lut(style.fg, opacity);
+        for g in &layout.laid {
             // **按 `px_final` 取位图**：shaping 用 `px_final` 算推进/偏移，
             // 位图也必须按同一字号光栅化，否则"按 30px 排版、用 15px 的图"。
             let glyph = self
                 .text
                 .glyph_keyed_at(crate::text::GlyphKey::new(g.face, g.glyph), 0, px_final)
-                .cloned();
+                .map(|gi| GlyphMetrics {
+                    width: gi.width,
+                    height: gi.height,
+                    bearing_x: gi.bearing_x,
+                    bearing_y: gi.bearing_y,
+                    atlas_x: gi.atlas_x,
+                    atlas_y: gi.atlas_y,
+                });
             let Some(gi) = glyph else { continue };
             if gi.width == 0 || gi.height == 0 {
                 continue;
             }
-            let bx = (g.x + gi.bearing_x as f32).floor() as i32;
+            let bx = (origin.x + g.x + gi.bearing_x as f32).floor() as i32;
             let by = glyph_top(
                 origin.y + g.y,
                 ascent,
                 gi.bearing_y as f32,
                 gi.height as f32,
             ) as i32;
-            for gy in 0..gi.height as i32 {
-                let dy = by + gy;
-                if dy < 0 || dy >= self.height as i32 {
-                    continue;
-                }
-                for gx in 0..gi.width as i32 {
-                    let dx = bx + gx;
-                    if dx < 0 || dx >= self.width as i32 {
-                        continue;
-                    }
-                    if let Some(clip) = self.state.current_clip() {
-                        if !clip.contains(Pos::new(dx as f32 + 0.5, dy as f32 + 0.5)) {
-                            continue;
-                        }
-                    }
-                    let ax = gi.atlas_x as usize + gx as usize;
-                    let ay = gi.atlas_y as usize + gy as usize;
-                    let si = (ay * atlas_size + ax) * 4;
-                    let mut cov = self.text.atlas().get(si).copied().unwrap_or(0) as f32 / 255.0;
-                    if style.bold {
-                        let right = if (gx as u32) + 1 < gi.width {
-                            self.text.atlas().get(si + 4).copied().unwrap_or(0) as f32 / 255.0
-                        } else {
-                            0.0
-                        };
-                        cov = cov.max(right);
-                    }
-                    if cov > 0.0 {
-                        let px_src = pack(style.fg, cov, self.state.current_opacity());
-                        let di = dy as u32 * self.width + dx as u32;
-                        if let Some(dst) = self.buf.get_mut(di as usize) {
-                            *dst = blend(*dst, px_src);
-                        }
-                    }
-                }
-            }
+            let atlas = self.text.atlas();
+            blit_glyph_1to1(
+                &mut self.buf,
+                self.width,
+                self.height,
+                atlas,
+                atlas_size,
+                GlyphBlit {
+                    x: bx,
+                    y: by,
+                    width: gi.width,
+                    height: gi.height,
+                    atlas_x: gi.atlas_x,
+                    atlas_y: gi.atlas_y,
+                },
+                clip,
+                &self.text_lut,
+                style.bold,
+                self.text_simd,
+            );
         }
         // 推进量就是整行宽度（两种段落方向都一样：`origin` 已是行左边界）
         width
@@ -761,23 +1147,27 @@ impl SoftBackend {
         // 覆盖率 → 像素的查找表（见 `draw_text` 里的说明）：逐位等价，且把浮点运算
         // 从"每像素"降到"每绘制一次"。
         let opacity = self.state.current_opacity();
-        let mut lut = [0u32; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            *slot = pack(style.fg, i as f32 / 255.0, opacity);
-        }
+        // 裁剪在整个函数里不变：提到字符循环外，避免每个像素都去查一次裁剪栈。
+        let clip = glyph_clip(self.state.current_clip());
+        self.ensure_text_lut(style.fg, opacity);
         let mut pen_x = origin.x;
         let start = pen_x;
         for ch in text.chars() {
-            // 同上：格数只有一个来源，不做二次加工。
-            let span = self.text.cell_span(ch) as f32;
             // **推进宽度**：比例字体用真实字宽，否则按格宽。
             let adv = self.advance_of(ch, px_final, cell_w);
             if style.bg.a > 0.0 {
                 self.fill_rect_device(Rect::new(pen_x, origin.y, adv, cell_h), style.bg);
             }
             if ch != ' ' {
-                // 先 clone 再画：避开 `&mut self.text` 与 `self.text.atlas()` 的借用冲突
-                let glyph = self.text.glyph_at_size(ch, px_final).cloned();
+                // 只复制绘制需要的字段，避免每个字符复制整份 `GlyphInfo`（含 mip 链）。
+                let glyph = self.text.glyph_at_size(ch, px_final).map(|g| GlyphMetrics {
+                    width: g.width,
+                    height: g.height,
+                    bearing_x: g.bearing_x,
+                    bearing_y: g.bearing_y,
+                    atlas_x: g.atlas_x,
+                    atlas_y: g.atlas_y,
+                });
                 if let Some(g) = glyph {
                     if g.width > 0 && g.height > 0 {
                         let bx = (pen_x + g.bearing_x as f32).floor() as i32;
@@ -793,46 +1183,26 @@ impl SoftBackend {
                         // **行级 baseline 取整 + 字形原始偏移**（见 `glyph_top`）
                         let by =
                             glyph_top(origin.y, ascent, g.bearing_y as f32, g.height as f32) as i32;
-                        for gy in 0..g.height as i32 {
-                            let dy = by + gy;
-                            if dy < 0 || dy >= self.height as i32 {
-                                continue;
-                            }
-                            for gx in 0..g.width as i32 {
-                                let dx = bx + gx;
-                                if dx < 0 || dx >= self.width as i32 {
-                                    continue;
-                                }
-                                if let Some(clip) = self.state.current_clip() {
-                                    if !clip.contains(Pos::new(dx as f32 + 0.5, dy as f32 + 0.5)) {
-                                        continue;
-                                    }
-                                }
-                                let ax = g.atlas_x as usize + gx as usize;
-                                let ay = g.atlas_y as usize + gy as usize;
-                                let si = (ay * atlas_size + ax) * 4;
-                                // 覆盖率保持 **u8**（不再转 f32）：查表下标就是它，
-                                // 省掉每像素一次除法与后续的浮点乘/round。
-                                let mut cov_u8 = self.text.atlas().get(si).copied().unwrap_or(0);
-                                if style.bold {
-                                    // 与旧路径同：取右侧邻居覆盖度取 max → 向右拓宽 1px
-                                    let right = if (gx as u32) + 1 < g.width {
-                                        self.text.atlas().get(si + 4).copied().unwrap_or(0)
-                                    } else {
-                                        0
-                                    };
-                                    cov_u8 = cov_u8.max(right);
-                                }
-                                if cov_u8 == 0 {
-                                    continue;
-                                }
-                                let px_src = lut[cov_u8 as usize];
-                                let di = dy as u32 * self.width + dx as u32;
-                                if let Some(dst) = self.buf.get_mut(di as usize) {
-                                    *dst = blend(*dst, px_src);
-                                }
-                            }
-                        }
+                        let atlas = self.text.atlas();
+                        blit_glyph_1to1(
+                            &mut self.buf,
+                            self.width,
+                            self.height,
+                            atlas,
+                            atlas_size,
+                            GlyphBlit {
+                                x: bx,
+                                y: by,
+                                width: g.width,
+                                height: g.height,
+                                atlas_x: g.atlas_x,
+                                atlas_y: g.atlas_y,
+                            },
+                            clip,
+                            &self.text_lut,
+                            style.bold,
+                            self.text_simd,
+                        );
                     }
                 }
             }
@@ -842,7 +1212,6 @@ impl SoftBackend {
                     style.fg,
                 );
             }
-            let _ = span;
             pen_x += adv;
         }
         pen_x - start
@@ -1199,10 +1568,7 @@ impl RenderCtx for SoftBackend {
         // 只剩"读一个 u8 → 查表"，浮点运算从内层循环里彻底消失。
         // 表项就是用**同一个 `pack`** 对 256 个覆盖率算出来的，所以逐位等价。
         let opacity = self.state.current_opacity();
-        let mut lut = [0u32; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            *slot = pack(style.fg, i as f32 / 255.0, opacity);
-        }
+        self.ensure_text_lut(style.fg, opacity);
         for ch in text.chars() {
             // 格数只有一个来源（`width_of_char`）。**span = 0 时仍绘制字形、pen 不推进** ——
             // 组合字符（如 U+0301）必须画在前一个字上面才能显示重音。
@@ -1304,7 +1670,7 @@ impl RenderCtx for SoftBackend {
                                             );
                                         }
                                         if cov_u8 != 0 {
-                                            *d = blend(*d, lut[cov_u8 as usize]);
+                                            *d = blend(*d, self.text_lut[cov_u8 as usize]);
                                         }
                                     }
                                 }
@@ -1376,7 +1742,7 @@ impl RenderCtx for SoftBackend {
                                 if cov_u8 == 0 {
                                     continue;
                                 }
-                                let px = lut[cov_u8 as usize];
+                                let px = self.text_lut[cov_u8 as usize];
                                 let di = dy as u32 * self.width + dx as u32;
                                 if let Some(dst) = self.buf.get_mut(di as usize) {
                                     *dst = blend(*dst, px);
@@ -1808,6 +2174,29 @@ mod shaped_text_tests {
     }
 
     #[test]
+    fn shaped_layout_cache_reuses_only_exact_text_and_size() {
+        let b = backend(300, 40);
+        let text = "مرحبا بالعالم";
+        let first = b.cached_shaped_layout(text, 16.0).expect("首次排版");
+        let second = b.cached_shaped_layout(text, 16.0).expect("缓存命中");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first.width, second.width);
+        assert_eq!(first.laid.len(), second.laid.len());
+
+        let other_size = b.cached_shaped_layout(text, 17.0).expect("另一字号");
+        assert!(!std::sync::Arc::ptr_eq(&first, &other_size));
+        let other_text = b.cached_shaped_layout("שלום", 16.0).expect("另一文本");
+        assert!(!std::sync::Arc::ptr_eq(&first, &other_text));
+        assert_eq!(
+            b.shaped_layouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            SHAPED_LAYOUT_SLOTS
+        );
+    }
+
+    #[test]
     fn segments_cover_the_whole_string_once() {
         // 分段必须无重叠地覆盖整串（否则会有字符被画两次或漏画）。
         let text = "abمرcd";
@@ -1971,6 +2360,251 @@ mod glyph_top_tests {
         );
     }
     // 同一行内，所有“|bearing|≤1”的字底边必须**完全相等**
+}
+
+#[cfg(test)]
+mod sized_text_tests {
+    use super::*;
+    use y901_ui::{Color, Rect, RenderCtx, Size};
+
+    fn backend(w: u32, h: u32) -> SoftBackend {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let engine = crate::MyFontEngine::new(
+            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            15.0,
+            Size::new(cw, ch),
+        )
+        .expect("engine");
+        SoftBackend::new_headless(w, h, Box::new(engine), Size::new(cw, ch)).expect("soft")
+    }
+
+    /// 合成粗体读取右邻居时，裁剪后的行切片可能比字形窄。
+    /// 此时最右像素没有再下一个源像素可读，不能越出切片。
+    #[test]
+    fn bold_sized_text_clipped_on_the_right_does_not_read_past_the_run() {
+        let mut b = backend(64, 64);
+        b.push_clip(Rect::new(0.0, 0.0, 16.0, 64.0));
+        let style = TextStyle {
+            fg: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            size: Some(32.0),
+            bold: true,
+            ..TextStyle::default()
+        };
+        let width = b.draw_text(Pos::new(0.0, 4.0), "W", &style);
+        b.pop_clip();
+        assert!(width > 0.0);
+        assert!(
+            b.pixels().chunks_exact(4).any(|p| p[0] > 8),
+            "裁剪区内应当仍有字形墨迹"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scalar_glyph_1to1(
+        buf: &mut [Px],
+        dst_w: u32,
+        dst_h: u32,
+        atlas: &[u8],
+        atlas_size: usize,
+        glyph: GlyphBlit,
+        clip: Option<Rect>,
+        lut: &[Px; 256],
+        bold: bool,
+    ) {
+        for gy in 0..glyph.height as i32 {
+            let dy = glyph.y + gy;
+            if dy < 0 || dy >= dst_h as i32 {
+                continue;
+            }
+            for gx in 0..glyph.width as i32 {
+                let dx = glyph.x + gx;
+                if dx < 0 || dx >= dst_w as i32 {
+                    continue;
+                }
+                if let Some(clip) = clip {
+                    if !clip.contains(Pos::new(dx as f32 + 0.5, dy as f32 + 0.5)) {
+                        continue;
+                    }
+                }
+                let ax = glyph.atlas_x as usize + gx as usize;
+                let ay = glyph.atlas_y as usize + gy as usize;
+                let si = (ay * atlas_size + ax) * 4;
+                let mut cov = atlas.get(si).copied().unwrap_or(0);
+                if bold && gx as u32 + 1 < glyph.width && dx + 1 < dst_w as i32 {
+                    let right_visible = clip.is_none_or(|clip| {
+                        clip.contains(Pos::new(dx as f32 + 1.5, dy as f32 + 0.5))
+                    });
+                    if right_visible {
+                        cov = cov.max(atlas.get(si + 4).copied().unwrap_or(0));
+                    }
+                }
+                if cov != 0 {
+                    let di = dy as u32 * dst_w + dx as u32;
+                    if let Some(dst) = buf.get_mut(di as usize) {
+                        *dst = blend(*dst, lut[cov as usize]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pattern_bytes(len: usize, mut state: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn assert_glyph_blit_matches_scalar(dst_alpha: u32, simd: bool) {
+        let dst_w = 19;
+        let dst_h = 13;
+        let atlas_size = 32usize;
+        let atlas = pattern_bytes(atlas_size * atlas_size * 4, 0x5eed_1234);
+        let mut lut = [0u32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = pack(Color::rgba(0.23, 0.41, 0.79, 0.86), i as f32 / 255.0, 0.67);
+        }
+        let clips = [
+            None,
+            Some(Rect::new(1.25, -0.75, 7.5, 8.25)),
+            Some(Rect::new(-2.1, 1.1, 10.0, 5.5)),
+            Some(Rect::new(8.0, 4.0, 4.0, 4.0)),
+            Some(Rect::new(0.5, 0.5, 0.0, 10.0)),
+            Some(Rect::new(-50.0, -50.0, 200.0, 200.0)),
+        ];
+        let placements = [(-4, -3), (0, 0), (3, 2), (15, 11)];
+
+        for &(x, y) in &placements {
+            let glyph = GlyphBlit {
+                x,
+                y,
+                width: 11,
+                height: 8,
+                atlas_x: 5,
+                atlas_y: 7,
+            };
+            for &clip in &clips {
+                for bold in [false, true] {
+                    let original = pattern_bytes((dst_w * dst_h) as usize * 4, 0x0bad_cafe);
+                    let mut actual: Vec<Px> = original
+                        .chunks_exact(4)
+                        .map(|p| {
+                            u32::from_le_bytes([p[0], p[1], p[2], p[3]]) | dst_alpha | 0x0001_0203
+                        })
+                        .collect();
+                    let mut expected = actual.clone();
+                    blit_glyph_1to1(
+                        &mut actual,
+                        dst_w,
+                        dst_h,
+                        &atlas,
+                        atlas_size,
+                        glyph,
+                        glyph_clip(clip),
+                        &lut,
+                        bold,
+                        simd,
+                    );
+                    scalar_glyph_1to1(
+                        &mut expected,
+                        dst_w,
+                        dst_h,
+                        &atlas,
+                        atlas_size,
+                        glyph,
+                        clip,
+                        &lut,
+                        bold,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "glyph at ({x}, {y}), clip {clip:?}, bold {bold}, simd {simd}, dst_alpha {dst_alpha:#010x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glyph_blit_matches_scalar_reference_across_clips_and_edges() {
+        assert_glyph_blit_matches_scalar(0x4000_0000, false);
+    }
+
+    #[test]
+    fn simd_glyph_blit_matches_scalar_reference() {
+        if !text_simd_supported() {
+            return;
+        }
+        assert_glyph_blit_matches_scalar(0xFF00_0000, true);
+        // 非不透明底必须逐组回退到标量，结果仍与参考一致。
+        assert_glyph_blit_matches_scalar(0x4000_0000, true);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_blend_covers_every_coverage_value() {
+        if !text_simd_supported() {
+            return;
+        }
+        let mut lut = [0u32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = pack(Color::rgba(0.19, 0.57, 0.91, 0.73), i as f32 / 255.0, 0.61);
+        }
+        let mut cov = vec![0u8; 256 * 4];
+        for (i, slot) in cov.chunks_exact_mut(4).enumerate() {
+            slot[0] = i as u8;
+        }
+        let mut simd: Vec<Px> = (0..=255u32)
+            .map(|i| 0xFF00_0000 | i.wrapping_mul(0x0001_0101) | 0x0000_00ff)
+            .collect();
+        let mut scalar = simd.clone();
+        // SAFETY: 测试先做运行期 SSSE3 检测。
+        unsafe {
+            blend_row_ssse3(&mut simd, &cov, &lut);
+        }
+        for (i, c) in cov.chunks_exact(4).enumerate() {
+            let c = c[0];
+            if c != 0 {
+                scalar[i] = blend(scalar[i], lut[c as usize]);
+            }
+        }
+        assert_eq!(simd, scalar);
+    }
+
+    #[test]
+    fn text_lut_cache_reuses_matching_keys_and_invalidates_on_changes() {
+        let mut b = backend(32, 32);
+        let color = Color::rgba(0.21, 0.43, 0.65, 0.87);
+        b.ensure_text_lut(color, 0.39);
+        let first = b.text_lut;
+        let expected: [Px; 256] = std::array::from_fn(|i| pack(color, i as f32 / 255.0, 0.39));
+        assert_eq!(first, expected);
+        let first_key = b.text_lut_key;
+
+        b.ensure_text_lut(color, 0.39);
+        let second = b.text_lut;
+        assert_eq!(second, first);
+        assert_eq!(b.text_lut_key, first_key, "相同颜色/透明度不应重建 LUT");
+
+        let other_color = Color::rgba(0.77, 0.11, 0.29, 0.53);
+        b.ensure_text_lut(other_color, 0.39);
+        let third = b.text_lut;
+        assert_eq!(
+            third,
+            std::array::from_fn(|i| pack(other_color, i as f32 / 255.0, 0.39))
+        );
+        assert_ne!(b.text_lut_key, first_key);
+
+        b.ensure_text_lut(other_color, 0.71);
+        let fourth = b.text_lut;
+        assert_eq!(
+            fourth,
+            std::array::from_fn(|i| pack(other_color, i as f32 / 255.0, 0.71))
+        );
+        assert_ne!(b.text_lut_key[4], 0.39f32.to_bits());
+    }
 }
 
 #[cfg(test)]

@@ -89,8 +89,8 @@ fn sgr7_swaps_default_colours_with_exact_rgb() {
     t.render(&mut soft);
     let px = soft.pixels().to_vec();
 
-    let normal = rgb_of(resolve(y901_core::ColorSpec::Default, DEFAULT_BG)); // 默认背景
-    let inverted = rgb_of(resolve(y901_core::ColorSpec::Default, DEFAULT_FG)); // 默认前景
+    let normal = rgb_of(resolve(y901_extras::ColorSpec::Default, DEFAULT_BG)); // 默认背景
+    let inverted = rgb_of(resolve(y901_extras::ColorSpec::Default, DEFAULT_FG)); // 默认前景
 
     // "abc" 保持默认背景
     for col in 0..3 {
@@ -121,8 +121,8 @@ fn sgr27_restores_default_colours() {
     t.render(&mut soft);
     let px = soft.pixels().to_vec();
 
-    let normal = rgb_of(resolve(y901_core::ColorSpec::Default, DEFAULT_BG));
-    let inverted = rgb_of(resolve(y901_core::ColorSpec::Default, DEFAULT_FG));
+    let normal = rgb_of(resolve(y901_extras::ColorSpec::Default, DEFAULT_BG));
+    let inverted = rgb_of(resolve(y901_extras::ColorSpec::Default, DEFAULT_FG));
 
     for col in 0..3 {
         assert_eq!(
@@ -160,7 +160,7 @@ fn selection_on_top_of_sgr7_cancels_out() {
     t.render(&mut soft);
     let px = soft.pixels().to_vec();
 
-    let normal = rgb_of(resolve(y901_core::ColorSpec::Default, DEFAULT_BG));
+    let normal = rgb_of(resolve(y901_extras::ColorSpec::Default, DEFAULT_BG));
     // SGR 7 反转一次 + 选区反转一次 = 两次 swap = 恢复原色
     for col in 0..3 {
         assert_eq!(

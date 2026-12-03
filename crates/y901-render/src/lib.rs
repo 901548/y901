@@ -33,6 +33,8 @@ pub mod atlas;
 pub mod font;
 /// 自研 TrueType 光栅器（不依赖 DirectWrite）。
 pub mod font_engine;
+/// 平台无关的 GPU 场景记录层（WebGL2 / GLES3 共用）。
+pub mod gpu;
 /// 圆角矩形 SDF（与 D3D 着色器逐字对应）。
 pub mod sdf;
 
@@ -56,6 +58,10 @@ pub use font_engine::{
     debug_ascii, default_test_font_path, glyph_geometry, load_font, platform_fallback_paths,
     polygon_area, rasterize_glyph, rasterize_glyph_phased, resolve_font_path, GlyphBitmap,
     GlyphGeometry, Line, MyFontEngine,
+};
+pub use gpu::{
+    instances_as_bytes, AtlasUpdate, GpuBatch, GpuCanvas, GpuFrameMeta, GpuInstance, GpuScene,
+    ImageUpload, GLSL_SCENE_FRAGMENT, GLSL_SCENE_VERTEX,
 };
 pub use soft::SoftBackend;
 pub use text::{GlyphKey, ShapedGlyph, ShapedRun};

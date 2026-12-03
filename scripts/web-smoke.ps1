@@ -49,11 +49,15 @@
         `document.fullscreenElement` 指向 canvas，最后退出并确认清空。
         无头环境 `fullscreenEnabled=false` 时明确 SKIP，不冒充通过。
     17. 启用 `webgl` feature 单独构建 `www/pkg-webgl`，打开 webgl.html：
-        用 `y901_renderer_probe()` 确认真的有 WebGL2（自动回退 2D 不算通过），
-        验证首帧 full、无变化帧 skip、输入帧 rects:N，并把截图与同页 2D 基线
-        逐像素比较——上下翻转、采样错位或空白都会直接失败。再用
-        `WEBGL_lose_context` 真实丢失/恢复上下文，断言恢复事件、GPU 资源重建、
-        恢复帧 full，并把丢失前与恢复后截图逐像素比较。
+        用 `y901_renderer_probe()` 确认 `renderer=webgl2` 且实例化场景就绪
+        （自动回退 2D 或只走纹理上屏都不算通过）；验证首帧场景提交、无脏区帧
+        GPU/上传计数不增长、输入后实例/批次/图集统计非零。截图与同页 2D 基线
+        做单通道容差 2、显著差异 ≤3% 的有界比较。再用 `WEBGL_lose_context`
+        真实丢失/恢复上下文，断言恢复事件、GPU 资源重建、恢复帧 full，
+        并确认输入后重新进入实例化场景。
+    17b. 打开 webgl-batches.html：多张图片与字形图集强制至少 5 个 GPU 批次，
+         `renderer=webgl2`、`batches>=5`、`drawn>0`，输入 `admin -> adminZ`；
+         WebGL2 截图与 `?renderer=2d` 基线做同样的有界像素比较。
     18. 打开 multi.html，同页挂载 left/right 两个 runtime：分别点击输入并核对
         实例级语义树/TextInput/事件探针；确认两份 ARIA 镜像各 41 个节点且
         ID/IDREF 命名空间正确；重复 runtime id/canvas 必须报错；销毁 left 后
@@ -1033,8 +1037,11 @@ try {
         $probe = Invoke-CdpProbe -Name 'collections' -Url $collectionsUrl `
             -UrlFragment 'collections.html' -Scale '1' -Mode 'collections'
         $transitions = @($probe.transitions | ForEach-Object { [string]$_ })
+        $treeAriaToggle = $probe.treeAriaToggle
         $treeSteps = @($probe.treeSteps)
         $listSteps = @($probe.listSteps)
+        $ariaFocusExpand = @($treeAriaToggle.focusedIdsAfterExpand)
+        $ariaFocusCollapse = @($treeAriaToggle.focusedIdsAfterCollapse)
         $expectedTransitions = @('Tab -> files', 'Tab -> tasks')
         $expectedTree = @(
             @{ Key = 'Tab'; Target = ''; Label = ''; Role = ''; Value = ''; Items = 4 },
@@ -1055,6 +1062,13 @@ try {
             @{ Key = 'Home'; Target = 'y901-a11y-tasks_u23_item0'; Label = '构建成功'; Role = 'listitem'; Value = '' }
         )
         Write-Output ("[web-smoke] Collections 焦点迁移 = " + ($transitions -join ' -> '))
+        Write-Output ("[web-smoke] Tree ARIA activate=$([string]$treeAriaToggle.id) " +
+            "actions=$([string]$treeAriaToggle.actionsBefore)->$([string]$treeAriaToggle.actionsAfterExpand) " +
+            "expanded=$([string]$treeAriaToggle.expandedBefore)->" +
+            "$([string]$treeAriaToggle.expandedAfterExpand)->$([string]$treeAriaToggle.expandedAfterCollapse) " +
+            "items=$([int]$treeAriaToggle.itemsAfterExpand)/$([int]$treeAriaToggle.itemsAfterCollapse) " +
+            "active=$([string]$treeAriaToggle.activeIdAfterExpand)/$([string]$treeAriaToggle.activeIdAfterCollapse) " +
+            "mirror=$(@($treeAriaToggle.focusedIdsAfterExpand) -join ',')")
         foreach ($step in $treeSteps) {
             Write-Output ("[web-smoke] Tree step key=$([string]$step.key) " +
                 "active=$([string]$step.activeId) mirror=$(@($step.focusedIds) -join ',') " +
@@ -1075,6 +1089,42 @@ try {
         $collectionsProblem = ''
         if (($transitions -join ',') -ne ($expectedTransitions -join ',')) {
             $collectionsProblem = "焦点迁移应为 $($expectedTransitions -join ',')，实际 $($transitions -join ',')"
+        } elseif ([string]$treeAriaToggle.id -ne 'files#i0' -or
+            [string]$treeAriaToggle.domId -ne 'y901-a11y-files_u23_i0' -or
+            [string]$treeAriaToggle.role -ne 'treeitem') {
+            $collectionsProblem = ("Tree ARIA 目标不对：" +
+                "$([string]$treeAriaToggle.id)/$([string]$treeAriaToggle.domId)/" +
+                "$([string]$treeAriaToggle.role)")
+        } elseif ([string]$treeAriaToggle.actionsBefore -notmatch '(^|\s)expand(\s|$)' -or
+            [string]$treeAriaToggle.actionsAfterExpand -notmatch '(^|\s)collapse(\s|$)' -or
+            [string]$treeAriaToggle.expandedBefore -ne 'false' -or
+            [string]$treeAriaToggle.expandedAfterExpand -ne 'true' -or
+            [string]$treeAriaToggle.expandedAfterCollapse -ne 'false') {
+            $collectionsProblem = ("Tree ARIA 展开动作不对：" +
+                "actions='$([string]$treeAriaToggle.actionsBefore)'/" +
+                "'$([string]$treeAriaToggle.actionsAfterExpand)' " +
+                "expanded=$([string]$treeAriaToggle.expandedBefore)/" +
+                "$([string]$treeAriaToggle.expandedAfterExpand)/" +
+                "$([string]$treeAriaToggle.expandedAfterCollapse)")
+        } elseif ([int]$treeAriaToggle.itemsAfterExpand -ne 4 -or
+            [int]$treeAriaToggle.itemsAfterCollapse -ne 2) {
+            $collectionsProblem = ("Tree ARIA 可见项数不对：" +
+                "$([int]$treeAriaToggle.itemsAfterExpand)/" +
+                "$([int]$treeAriaToggle.itemsAfterCollapse)")
+        } elseif ([string]$treeAriaToggle.activeIdBefore -ne 'y901-ime' -or
+            [string]$treeAriaToggle.activeIdAfterExpand -ne 'y901-ime' -or
+            [string]$treeAriaToggle.activeIdAfterCollapse -ne 'y901-ime') {
+            $collectionsProblem = ("Tree ARIA 激活抢走了 IME 焦点：" +
+                "$([string]$treeAriaToggle.activeIdBefore)/" +
+                "$([string]$treeAriaToggle.activeIdAfterExpand)/" +
+                "$([string]$treeAriaToggle.activeIdAfterCollapse)")
+        } elseif ($ariaFocusExpand.Count -ne 1 -or
+            [string]$ariaFocusExpand[0] -ne 'files' -or
+            $ariaFocusCollapse.Count -ne 1 -or
+            [string]$ariaFocusCollapse[0] -ne 'files') {
+            $collectionsProblem = ("Tree ARIA 激活后镜像焦点不对：" +
+                "$(@($treeAriaToggle.focusedIdsAfterExpand) -join ',')/" +
+                "$(@($treeAriaToggle.focusedIdsAfterCollapse) -join ',')")
         } elseif ($treeSteps.Count -ne $expectedTree.Count) {
             $collectionsProblem = "TreeView 步骤数应为 $($expectedTree.Count)，实际 $($treeSteps.Count)"
         } elseif ($listSteps.Count -ne $expectedList.Count) {
@@ -1704,8 +1754,8 @@ try {
         $fail++
     }
 
-    # ---- 17) 可选 WebGL2：真实上下文 + 脏窗口 + 与 2D 逐像素对比 ----
-    Write-Output '==> webgl.html（可选 WebGL2 上屏）'
+    # ---- 17) 可选 WebGL2：真实实例场景 + 上下文恢复 + 有界像素对比 ----
+    Write-Output '==> webgl.html（可选 WebGL2 实例化场景）'
     try {
         $webglUrl = "http://127.0.0.1:$port/webgl.html"
         $webglFlags = @('--enable-unsafe-swiftshader')
@@ -1718,12 +1768,19 @@ try {
         $initialValue = [string]$probe.initialValue
         $typedValue = [string]$probe.typedValue
         $firstPlan = [string]$probe.firstPlan
-        $idlePlan = [string]$probe.idlePlan
+        $sceneReady = [bool]$probe.webglSceneReady
+        $sceneDisabled = [bool]$probe.webglSceneDisabled
+        $sceneError = [string]$probe.webglSceneError
         $lastUpload = [string]$probe.lastUpload
         $lostEvents = [int]$probe.lostEvents
         $restoredEvents = [int]$probe.restoredEvents
         $webglRebuilds = [int]$probe.webglRebuilds
         $recoveredPlan = [string]$probe.recoveredPlan
+        $gpuFrames = [int64]$probe.gpuFrames
+        $gpuInstances = [int]$probe.gpuInstances
+        $gpuDrawn = [int]$probe.gpuDrawnInstances
+        $gpuBatches = [int]$probe.gpuBatches
+        $gpuAtlasBytes = [int64]$probe.gpuAtlasBytes
 
         if (-not $webglFeature) {
             Write-Output '[web-smoke] FAIL: webgl 包没有启用 webgl feature'
@@ -1737,17 +1794,29 @@ try {
                     "renderer=$renderer error=$webglError")
                 $fail++
             }
+        } elseif (-not $sceneReady -or $sceneDisabled) {
+            Write-Output ("[web-smoke] FAIL: WebGL2 实例化场景管线未就绪：" +
+                "ready=$sceneReady disabled=$sceneDisabled error='$sceneError'")
+            $fail++
         } elseif ($firstPlan -ne 'full') {
             Write-Output "[web-smoke] FAIL: WebGL 首帧应为 full，实际 $firstPlan"
             $fail++
-        } elseif ($idlePlan -ne 'skip' -or
-            [int]$probe.idleUploads -ge [int]$probe.uploadedFrames) {
-            Write-Output ("[web-smoke] FAIL: WebGL 无变化帧没有 Skip：" +
-                "idle=$idlePlan idleUploads=$($probe.idleUploads) " +
-                "uploaded=$($probe.uploadedFrames)")
+        } elseif ([int]$probe.idleSkippedDelta -lt 1 -or
+            [int]$probe.idleGpuDelta -ne 0 -or
+            [int]$probe.idleUploadDelta -ne 0) {
+            Write-Output ("[web-smoke] FAIL: 无脏区帧没有完全跳过 GPU 提交：" +
+                "skipDelta=$($probe.idleSkippedDelta) " +
+                "gpuDelta=$($probe.idleGpuDelta) " +
+                "uploadDelta=$($probe.idleUploadDelta)")
             $fail++
-        } elseif ($lastUpload -notmatch '^rects:\d+$') {
-            Write-Output "[web-smoke] FAIL: WebGL 输入后应只上传脏窗口，实际 $lastUpload"
+        } elseif ($lastUpload -ne 'full') {
+            Write-Output "[web-smoke] FAIL: WebGL 输入后应走完整 GPU 场景提交，实际 $lastUpload"
+            $fail++
+        } elseif ($gpuFrames -lt 2 -or $gpuInstances -le 0 -or
+            $gpuDrawn -le 0 -or $gpuBatches -le 0 -or $gpuAtlasBytes -le 0) {
+            Write-Output ("[web-smoke] FAIL: GPU 场景提交统计不完整：" +
+                "frames=$gpuFrames instances=$gpuInstances drawn=$gpuDrawn " +
+                "batches=$gpuBatches atlasBytes=$gpuAtlasBytes")
             $fail++
         } elseif ($typedValue -ne "${initialValue}Z") {
             Write-Output "[web-smoke] FAIL: WebGL 页面输入链路不对：'$initialValue' -> '$typedValue'"
@@ -1767,29 +1836,33 @@ try {
         } else {
             Write-Output ("[web-smoke] WebGL2 实测 renderer=$renderer dpr=$($probe.dpr) " +
                 "canvas=$($probe.canvasWidth)x$($probe.canvasHeight) " +
-                "first=$firstPlan idle=$idlePlan input=$lastUpload " +
+                "first=$firstPlan idleSkip=+$($probe.idleSkippedDelta) " +
+                "gpuFrames=$gpuFrames instances=$gpuInstances drawn=$gpuDrawn " +
+                "batches=$gpuBatches atlasBytes=$gpuAtlasBytes input=$lastUpload " +
                 "lost=$lostEvents restored=$restoredEvents rebuilds=$webglRebuilds " +
                 "recovered=$recoveredPlan " +
                 "text='$initialValue'->'$typedValue'")
 
-            # 上下文丢失前 / 恢复后截图逐像素一致：探针绿不代表画布真的恢复。
+            # 上下文丢失前 / 恢复后截图：GPU 与 CPU 字形抗锯齿允许少量差异，
+            # 但探针绿不代表画布真的恢复，必须确认画面仍完整可见。
             $beforeLossShot = Join-Path $root ("target\" + [string]$probe.beforeLossShot)
             $afterRestoreShot = Join-Path $root ("target\" + [string]$probe.afterRestoreShot)
             if (-not (Test-Path $beforeLossShot) -or -not (Test-Path $afterRestoreShot)) {
                 Write-Output '[web-smoke] FAIL: WebGL 上下文恢复前后截图没有产出'
                 $fail++
             } else {
-                & $py 'scripts\png-stats.py' $afterRestoreShot $beforeLossShot 0.0
+                & $py 'scripts\png-stats.py' $afterRestoreShot $beforeLossShot 3.0 2
                 if ($LASTEXITCODE -ne 0) {
-                    Write-Output '[web-smoke] FAIL: WebGL 上下文恢复后画面与丢失前不一致'
+                    Write-Output '[web-smoke] FAIL: WebGL 上下文恢复后画面与丢失前差异过大'
                     $fail++
                 } else {
-                    Write-Output '[web-smoke] WebGL2 上下文恢复前后截图逐像素一致'
+                    Write-Output '[web-smoke] WebGL2 上下文恢复前后画面一致（允许 <=3% 显著差异，单通道容差 2）'
                 }
             }
 
             # 同页 2D 基线 vs WebGL2：同 DOM、同 CSS、同字体、同输入。
-            # 逐像素比较能直接抓住上下翻转、UV 错位、空白纹理与色彩通道错误。
+            # 比较能抓住上下翻转、UV 错位、空白纹理与通道错误；字形边缘的
+            # GPU gamma / SDF 抗锯齿与 CPU 光栅存在合理差异，因此不要求逐像素相等。
             $shot2d = Join-Path $root 'target\webgl-2d.png'
             $shotGl = Join-Path $root 'target\webgl2.png'
             $prof2d = Join-Path $root 'target\chrome-prof-webgl-2d'
@@ -1810,13 +1883,82 @@ try {
                     Write-Output '[web-smoke] FAIL: WebGL2 画面是空白的'
                     $fail++
                 } else {
-                    & $py 'scripts\png-stats.py' $shotGl $shot2d 0.0
+                    & $py 'scripts\png-stats.py' $shotGl $shot2d 3.0 2
                     if ($LASTEXITCODE -ne 0) {
-                        Write-Output '[web-smoke] FAIL: WebGL2 与 2D 截图不是逐像素一致'
+                        Write-Output '[web-smoke] FAIL: WebGL2 与 2D 截图差异过大'
                         $fail++
                     } else {
-                        Write-Output '[web-smoke] WebGL2 截图与 2D 基线逐像素一致'
+                        Write-Output '[web-smoke] WebGL2 截图与 2D 基线一致（允许 <=3% 显著差异，单通道容差 2）'
                     }
+                }
+            }
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 17b) WebGL2 多纹理批次：真实驱动上的批次切片 + 2D 像素基线 ----
+    Write-Output '==> webgl-batches.html（多纹理批次真实像素对拍）'
+    try {
+        $batchUrl = "http://127.0.0.1:$port/webgl-batches.html"
+        $batchFlags = @('--enable-unsafe-swiftshader')
+        $batchProbe = Invoke-CdpProbe -Name 'webgl-batches' -Url $batchUrl `
+            -UrlFragment 'webgl-batches.html' -Scale '1' -Mode 'webgl' -TimeoutMs 30000 `
+            -NoDisableGpu -ExtraArgs $batchFlags
+        $batchRenderer = [string]$batchProbe.renderer
+        $batchReady = [bool]$batchProbe.webglSceneReady
+        $batchDisabled = [bool]$batchProbe.webglSceneDisabled
+        $batchError = [string]$batchProbe.webglSceneError
+        $batchBatches = [int]$batchProbe.gpuBatches
+        $batchDrawn = [int]$batchProbe.gpuDrawnInstances
+        $batchExpected = [int]$batchProbe.expectedMinBatches
+        $batchInitial = [string]$batchProbe.initialValue
+        $batchTyped = [string]$batchProbe.typedValue
+
+        if ($batchRenderer -ne 'webgl2') {
+            Write-Output "[web-smoke] FAIL: 多纹理批次页渲染器不是 webgl2：$batchRenderer"
+            $fail++
+        } elseif (-not $batchReady -or $batchDisabled) {
+            Write-Output ("[web-smoke] FAIL: 多纹理批次页场景未就绪：" +
+                "ready=$batchReady disabled=$batchDisabled error='$batchError'")
+            $fail++
+        } elseif ($batchExpected -lt 5 -or $batchBatches -lt $batchExpected) {
+            Write-Output ("[web-smoke] FAIL: 多纹理批次不足：" +
+                "batches=$batchBatches expected>=$batchExpected")
+            $fail++
+        } elseif ($batchDrawn -le 0) {
+            Write-Output "[web-smoke] FAIL: 多纹理批次页没有实际绘制实例：$batchDrawn"
+            $fail++
+        } elseif ($batchTyped -ne "${batchInitial}Z") {
+            Write-Output "[web-smoke] FAIL: 多纹理批次页输入链路不对：'$batchInitial' -> '$batchTyped'"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] 多纹理批次实测 renderer=$batchRenderer " +
+                "batches=$batchBatches expected>=$batchExpected drawn=$batchDrawn " +
+                "text='$batchInitial'->'$batchTyped'")
+
+            $batch2d = Join-Path $root 'target\webgl-batches-2d.png'
+            $batchGl = Join-Path $root 'target\webgl-batches-gl.png'
+            $batchProf2d = Join-Path $root 'target\chrome-prof-webgl-batches-2d'
+            $batchProfGl = Join-Path $root 'target\chrome-prof-webgl-batches-gl'
+            Remove-Item $batch2d, $batchGl -Force -ErrorAction SilentlyContinue
+            Remove-Item $batchProf2d, $batchProfGl -Recurse -Force -ErrorAction SilentlyContinue
+            Invoke-Chrome -Url "${batchUrl}?renderer=2d" -Shot $batch2d -Profile $batchProf2d `
+                -NoDisableGpu -ExtraArgs $batchFlags | Out-Null
+            Invoke-Chrome -Url $batchUrl -Shot $batchGl -Profile $batchProfGl `
+                -NoDisableGpu -ExtraArgs $batchFlags | Out-Null
+
+            if (-not (Test-Path $batchGl) -or -not (Test-Path $batch2d)) {
+                Write-Output '[web-smoke] FAIL: 多纹理批次截图没有产出'
+                $fail++
+            } else {
+                & $py 'scripts\png-stats.py' $batchGl $batch2d 3.0 2
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Output '[web-smoke] FAIL: 多纹理批次 WebGL2 与 2D 截图差异过大'
+                    $fail++
+                } else {
+                    Write-Output '[web-smoke] 多纹理批次 WebGL2 截图与 2D 基线一致（<=3% 显著差异）'
                 }
             }
         }
@@ -2098,6 +2240,12 @@ try {
             [string]$debugSnap.treeUiTextSelected -ne 'user-in') {
             $debugProblem = ("页面带参 action 结果不对：" +
                 "$($debugSnap.treeUiTextValue)/$($debugSnap.treeUiTextSelected)")
+        } elseif ([int]$debugSnap.traceCapacity -le 0) {
+            $debugProblem = "事件轨迹容量无效：$($debugSnap.traceCapacity)"
+        } elseif (-not [bool]$debugSnap.traceEvicted) {
+            $debugProblem = '事件轨迹没有按容量淘汰旧条目'
+        } elseif (-not [bool]$debugSnap.traceCleared) {
+            $debugProblem = '事件 / 命令轨迹没有被清空'
         }
         if ($debugProblem) {
             Write-Output "[web-smoke] FAIL: $debugProblem"
@@ -2114,7 +2262,8 @@ try {
                 "tree-ui-action=+$($debugSnap.treeUiActionDelta) tree-invalid=rejected " +
                 "tree-param=$($debugSnap.treeTextAction),$($debugSnap.treeTableAction) " +
                 "tree-row=$($debugSnap.treeTableSelected) tree-args-invalid=rejected " +
-                "tree-ui-param=$($debugSnap.treeUiTextValue)")
+                "tree-ui-param=$($debugSnap.treeUiTextValue) " +
+                "trace-cap=$($debugSnap.traceCapacity) trace-evict=OK trace-clear=OK")
         }
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
@@ -2174,7 +2323,8 @@ $capabilities = @("渲染、HiDPI、ResizeObserver、剪贴板、真实 Ctrl+C/V
     "ContextMenu / Dialog 键盘导航、多 canvas/runtime 隔离、非安全上下文剪贴板降级、" +
     "开发者统一调试快照 / 按需帧统计 / 语义树标签查询、Web Tick 心跳与 Spinner/Skeleton 动画")
 if (-not $fullscreenSkipReason) { $capabilities += "Fullscreen API" }
-  if (-not $webglSkipReason) { $capabilities += "可选 WebGL2 上屏与上下文恢复" }
+  if (-not $webglSkipReason) { $capabilities += "可选 WebGL2 实例化场景与上下文恢复" }
+  if (-not $webglSkipReason) { $capabilities += "WebGL2 多纹理批次与 2D 像素对拍" }
 $capabilityText = $capabilities -join "、"
 if ($skipText.Count -gt 0) {
     Write-Output "[web-smoke] PASS: $capabilityText；$($skipText -join '；')"

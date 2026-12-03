@@ -1,13 +1,13 @@
 [package]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/901548/y901"
-description = "Terminal grid, reflow and cell width primitives for Y901."
+description = "Pure interval and Unicode display-width primitives for the Y901 GUI framework."
 name = "y901-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
-keywords = ["gui", "terminal", "text-layout"]
+keywords = ["gui", "layout", "unicode", "text"]
 categories = ["gui"]
 
 [dependencies]

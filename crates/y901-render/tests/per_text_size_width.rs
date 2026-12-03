@@ -18,7 +18,7 @@ impl FontEngine for MockEngine {
         None
     }
     fn cell_span(&self, ch: char) -> u32 {
-        y901_core::Grid::width_of_char(ch) as u32
+        y901_core::char_width(ch) as u32
     }
     fn atlas(&self) -> &[u8] {
         &[]

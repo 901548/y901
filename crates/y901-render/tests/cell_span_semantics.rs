@@ -1,7 +1,7 @@
 //! **格数语义**的两后端对照测试（只需 soft 侧可实例化；D3D 侧的等价函数由
 //! `y901-backend-win32` 的 `span_tests` 覆盖）。
 //!
-//! 契约（`y901_core::Grid::width_of_char`）：0（组合符/零宽）→ 0 格，窄 → 1，宽 → 2；
+//! 契约（`y901_core::char_width`）：0（组合符/零宽）→ 0 格，窄 → 1，宽 → 2；
 //! 控制字符由 `unwrap_or(1)` 兜底为 1。**后端不得做二次加工**（曾有的 `.max(1)` 已删）。
 
 use y901_render::cell_metrics_for;
@@ -10,7 +10,7 @@ use y901_render::soft::SoftBackend;
 use y901_ui::geometry::Size;
 use y901_ui::{TextMetrics, TextStyle};
 
-/// 最小 `FontEngine`：`cell_span` 走真实契约（`y901_core::Grid::width_of_char`），
+/// 最小 `FontEngine`：`cell_span` 走真实契约（`y901_core::char_width`），
 /// 字形一律返回 `None`（本测试只关心**度量**，不关心出图）。
 struct MockEngine;
 
@@ -19,7 +19,7 @@ impl FontEngine for MockEngine {
         None
     }
     fn cell_span(&self, ch: char) -> u32 {
-        y901_core::Grid::width_of_char(ch) as u32
+        y901_core::char_width(ch) as u32
     }
     fn atlas(&self) -> &[u8] {
         &[]

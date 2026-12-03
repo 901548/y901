@@ -1,0 +1,4 @@
+[sync] measured: passed=1606 failed=0 ignored=73 targets=225 include_ignored=1679 baseline=1606
+[sync] updated: docs\STATUS.md
+[sync] updated: docs\ACCEPTANCE.md
+[sync] wrote numbers.txt; updated 2 file(s)

@@ -753,7 +753,7 @@ impl TextEngine {
         self.glyph_at(ch, px)
     }
 
-    /// 字符占用的格数：**直接来自 `y901_core::width_of_char`（唯一来源）**。
+    /// 字符占用的格数：**直接来自 `y901_core::char_width`（唯一来源）**。
     ///
     /// 早期实现用字体 advance 阈值（`advance > 1.5 * cell_width`）反推，
     /// 与网格存储侧的 unicode-width 判定可能不一致，导致字形错位/重叠。
@@ -1051,7 +1051,7 @@ fn wide(text: &str) -> Vec<u16> {
 ///
 /// 独立成自由函数是为了可测（`TextEngine` 的构造需要 D3D 设备，单元测试起不来）。
 pub(crate) fn cell_span_of(ch: char) -> u32 {
-    y901_core::Grid::width_of_char(ch) as u32
+    y901_core::char_width(ch) as u32
 }
 
 #[cfg(test)]
@@ -1082,7 +1082,7 @@ mod span_tests {
             );
             assert_eq!(
                 cell_span_of(*ch),
-                y901_core::Grid::width_of_char(*ch) as u32,
+                y901_core::char_width(*ch) as u32,
                 "backend 与 core 的格数必须同源"
             );
         }

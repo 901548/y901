@@ -6,7 +6,7 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
 | Tier | Platform | Backend | Promise | CI evidence |
 |---|---|---|---|---|
 | **T1** | Windows 10/11 (x86_64) | Win32 + D3D11 + DirectWrite | Fully supported. Regressions are release blockers. | `gate.ps1` (MSRV / fmt / tests / inventory / clippy / pixel hash / docs / audit) |
-| **T2** | Linux with X11 (x86_64) | raw X11 protocol | Best effort. Regressions are tracked and fixed, but a release may ship with known X11 gaps when clearly documented. | `scripts/linux-verify.sh` under Xvfb + real-server spot checks |
+| **T2** | Linux with X11 (x86_64) | raw X11 protocol + optional EGL/GLES3 | Best effort. Regressions are tracked and fixed, but a release may ship with known X11 gaps when clearly documented. | `scripts/linux-verify.sh` under Xvfb + real-server spot checks |
 | **T3** | Browsers (wasm32) | multiple canvases/runtimes per page + DOM events | **Demo/reach only.** Not production-ready. No compatibility promise; may break between 0.x releases. | compile + smoke tests |
 | **Out of scope** | macOS, Wayland | none | No backend. Do not expect builds. Wayland users run the X11 backend through XWayland. | — |
 
@@ -17,17 +17,42 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
 - Every change is validated by the full release gate before merge.
 - Pixel-hash and DPI behaviour are contractual: a changed baseline requires explicit review.
 - Accessibility: Windows UIA bridge is the first accessibility target (see roadmap).
+- Experimental native popups: `Options::native_popups(true)` can host the topmost,
+  non-modal popup outside the client area in an owned `WS_EX_NOACTIVATE` surface.
+  Focus, semantics and input stay in the main tree. Failure falls back to the
+  in-window Overlay. Linux/X11 has a matching experimental `override-redirect`
+  surface on its own X11 connection; Web still has no independent OS popup.
 - Known constraints: the default build targets the VC++ runtime; building does not require
   Visual Studio or the Windows SDK.
 
 ### T2 — Linux / X11
 
-- The backend speaks the X11 wire protocol directly; no `libX11`, `xcb`, `xkbcommon` or
-  other C libraries are linked.
+- The backend speaks the X11 wire protocol directly; `libX11`, `xcb` and `xkbcommon`
+  are not linked and no C/C++ source is compiled. When available, EGL/GLES3 is loaded
+  at runtime with `dlopen` for the shared instanced GPU scene; absence or driver failure
+  falls back to `SoftBackend + MIT-SHM/PutImage`. Runtime system graphics libraries are
+  a deployment dependency, not a build-time C dependency.
 - CI runs the whole workspace plus X11 integration tests under Xvfb
-  (`docs/evidence/cross-platform/linux-verify-2026-12-02.log`: 11/11 steps exit 0,
-  golden 37 passed, real-window 23 passed / 2 ignored, full workspace 1537 passed /
-  35 ignored / 225 targets on WSL2+Xvfb).
+  (`docs/evidence/cross-platform/linux-verify-2026-12-03.log`:
+  11/11 steps exit 0, golden 37 passed, real-window 25 passed / 2 ignored, X11 GPU
+  4/4 passed, protocol/resize 10/10 passed, full workspace 1606 passed / 40 ignored /
+  229 targets on WSL2+Xvfb with llvmpipe; direct GPU evidence in
+  `linux-x11-native-popup-gpu-2026-12-03.log`).
+- Experimental native popups use an independent `override-redirect` top-level
+  window, X11 connection, GC and soft rasteriser. The topmost non-modal popup that
+  naturally clips outside the client area is translated from client to root
+  coordinates with `TranslateCoordinates`; pointer events are mapped back into the
+   main tree. The popup grabs `ButtonPress` / `ButtonRelease` / `PointerMotion` on
+   its own connection, so clicks and drags outside the surface still reach the
+   same tree. Grab conflicts keep the popup visible and retry with exponential
+   backoff from 100ms up to 2s; once the external grab is released the popup
+   automatically reacquires it and resets the backoff. Close releases the grab.
+   Keyboard and IME focus stay on the main window. Losing main-window focus
+   closes native popups without closing in-window Overlays. A keyboard grab, a
+   separate keyboard focus and a separate accessibility window are not
+   implemented yet. Evidence:
+   `docs/evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log`,
+   auto-recovery rerun `docs/evidence/cross-platform/linux-verify-2026-12-04.log`.
 - Real-X-server coverage now includes the XDND four-step chain and `XdndLeave`
   (must not close the window), `FocusIn`/`FocusOut`, wheel/side-button mapping,
   keyboard repeat, and clipboard `TARGETS` as `XA_ATOM`.
@@ -39,16 +64,18 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
 
 Explicit non-goals for now:
 
-- rendering defaults to dirty rectangles through `putImageData`, with a full-frame fallback
-  when damage is large. An optional `webgl` feature (off by default) uploads the same
-  soft-backend RGBA buffer as a WebGL2 texture and draws it with a full-screen triangle;
-  initialization failure falls back to 2D. Runtime context loss cannot rebind a canvas to
-  2D, so recovery stays on WebGL2: the `webglcontextrestored` path rebuilds shaders,
-  buffers, and textures, forces a full-frame upload, and invalidates the UI once so a
-  static scene actually re-renders. Real Chrome simulates loss/restore with
-  `WEBGL_lose_context` and compares pre-loss/recovery screenshots pixel-for-pixel.
-  Product-grade WebGL/WebGPU defaults, hardware rasterization, and full-screen animation
-  performance remain non-goals;
+- the default path uses dirty rectangles through `putImageData`, with a full-frame
+  fallback when damage is large. The optional `webgl` feature records the UI into the
+  shared 96-byte instanced GPU scene and draws SDF rectangles, gradients, text and
+  images with WebGL2. Glyphs are still rasterised by the CPU into the shared atlas;
+  geometry, textures, blending and presentation are on the GPU. Initialization failure
+  falls back to 2D. Runtime context loss cannot rebind a canvas to 2D, so the
+  `webglcontextrestored` path rebuilds shaders, buffers and textures, invalidates the
+  static scene and re-uploads image textures. Real Chrome simulates loss/restore with
+  `WEBGL_lose_context`, checks `gpuFrames`/instance/batch/atlas counters, and compares
+  screenshots with a bounded per-channel tolerance for GPU/CPU glyph antialiasing.
+  Product-grade WebGL/WebGPU defaults and full-screen animation performance remain
+  non-goals;
 - runtime fullscreen uses the standard Fullscreen API: entering requires a real user
   gesture, unsupported/no-gesture calls return an explicit error, and asynchronous
   Promise rejection is exposed through a read-only probe. Headless Chrome verifies
@@ -61,9 +88,12 @@ Explicit non-goals for now:
   `aria-activedescendant`, and a read-only IME focus proxy. A container-delegated `click`
   maps a `[data-y901-id]` target back to the real widget: activating the hidden `save`
   button emits exactly one `save` command while `document.activeElement` stays on
-  `y901-ime`, and Firefox/WebKit repeat the check as `ariaActivate=save/1`. This is only
-  the `click` action; **real screen-reader users, editable mirrors, and full role
-  replacement are still untested**;
+  `y901-ime`, and Firefox/WebKit repeat the check as `ariaActivate=save/1`. For a
+  `treeitem` with `aria-expanded` and explicitly declared `expand`/`collapse` actions,
+  the same default activation emits the matching action after `click`; Chrome smoke
+  verifies the visible tree count changes while focus stays on `y901-ime`. This covers
+  only declared activation actions; **real screen-reader users, editable mirrors, and
+  full role replacement are still untested**;
 - IME composition is forwarded through a hidden `<input>`; the browser owns the candidate
   window and Y901 cannot position it. When a sensitive control has focus, that bridge
   switches to `type=password` and clears its old value, so Chrome's AXTree does not expose
@@ -77,9 +107,10 @@ Explicit non-goals for now:
   coalescing (32 events → 1, deltas accumulated), `compositionend`
   de-duplication, password IME AXTree behavior, and delegated ARIA-node click
   activation without stealing focus from the IME bridge;
-  when WebGL2 is available it also verifies `renderer=webgl2`, first-frame `full`,
-  idle `skip`, input `rects:1`, a pixel-identical comparison against the 2D baseline,
-  and a real context-loss/restore cycle that rebuilds GPU resources and restores pixels;
+  when WebGL2 is available it also verifies `renderer=webgl2`, GPU scene readiness,
+  idle frames skipped without GPU submission, non-zero instance/batch/atlas counters,
+  a bounded visual comparison against the 2D baseline, and a real context-loss/restore
+  cycle that rebuilds resources and returns to the GPU scene;
 - an optional Playwright matrix (`scripts/web-cross-browser.ps1`) runs Firefox 159 and
   WebKit 27.2 with real pointer/keyboard input, Tab/ARIA traversal, delegated ARIA-node
   activation (`ariaActivate=save/1`), the password IME bridge, two runtimes on one page,
@@ -96,8 +127,8 @@ Explicit non-goals for now:
   This does not represent a real OS permission prompt or Safari/macOS acceptance;
 - multiple canvases/runtimes per page are supported with instance-scoped IME, ARIA, event,
   rAF and Fullscreen-error state; clipboard remains document-scoped. Independent OS popups
-  are still unsupported. FileDrop exposes browser-provided name/size/MIME metadata, not
-  absolute paths;
+  remain unsupported in the browser (desktop Win32/X11 have experimental native surfaces).
+  FileDrop exposes browser-provided name/size/MIME metadata, not absolute paths;
 - developer diagnostics are available through `www/debug.html` and the
   `y901_debug_snapshot_for(id)` / `y901_debug_set_enabled_for(id, on)` /
   `y901_debug_runtimes()` wasm exports. The snapshot aggregates instance, tree,
@@ -109,12 +140,22 @@ Explicit non-goals for now:
   action specs; `y901_tree_action_for(id)` validates the declared argument name/type,
   dispatches only those actions through the normal command/Host path, and rejects
   unknown nodes, undeclared actions, or missing/wrong-typed arguments. This schema is
-  a development diagnostic, not a stable application contract.
+  a development diagnostic, not a stable application contract. Each demo-host instance
+  also keeps a bounded 64-entry trace of low-noise input events and Host commands
+  (`hostEvents.trace` / `traceCapacity` / `traceTotal`); `y901_debug_clear_trace_for(id)`
+  resets the trace without clearing counters or the semantic tree.
+- the optional WebGL2 path uses the same instanced scene as D3D11 and GLES3: shapes,
+  gradients, glyph atlas quads and image textures are submitted as GPU quads, while
+  glyph rasterisation stays on the CPU. The 2D fallback performs the BGRA/RGBA swap with
+  `chunks_exact(4)` byte blocks (the measured 32-bit word variant was slower on host
+  and wasm32, so it is not used). Chrome smoke compares GPU and CPU output with a
+  per-channel tolerance; flat-colour 1-LSB differences and glyph antialiasing are not
+  treated as structural regressions.
 
 - the quality gate (`scripts/gate.ps1`) enforces wasm32 compilation of the umbrella crate,
   `y901-shell` and `y901-backend-web`, plus a release Web-artifact size budget
   (baseline 489,759 B, current `y901-backend-web` artifact 499,390 B, budget
-  1,048,576 B; the `www/pkg` browser shell bundle is 790,054 B and uses a different
+  1,048,576 B; the `www/pkg` browser shell bundle is 801,494 B and uses a different
   build/link path; see `docs/evidence/wasm-size-budget.txt`).
 
 See `docs/WASM.md` for the design and its gap table. Work to upgrade this tier is tracked

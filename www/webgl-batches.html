@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WEBGL BATCHES booting</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #111; }
+    #y901-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="800" height="600"></canvas>
+  <script type="module">
+    // 同一个页面既做 WebGL2 多批次验收，也做 2D 基线：`?renderer=2d` 换包。
+    const params = new URLSearchParams(location.search);
+    const pkgDir = params.get('renderer') === '2d' ? './pkg' : './pkg-webgl';
+    const cacheTag = 'gpu-scene-20261203';
+
+    async function waitForFirstUpload(probe) {
+      for (let i = 0; i < 300; i += 1) {
+        const state = JSON.parse(probe());
+        if (state.uploadedFrames > 0) return state;
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      return JSON.parse(probe());
+    }
+
+    async function run() {
+      const mod = await import(`${pkgDir}/y901_shell.js?v=${cacheTag}`);
+      await mod.default({ module_or_path: `${pkgDir}/y901_shell_bg.wasm?v=${cacheTag}` });
+      mod.y901_start_image_batches();
+
+      window.y901RendererProbe = mod.y901_renderer_probe;
+      window.y901TreeProbe = mod.y901_tree_probe;
+      window.y901TextInputProbe = mod.y901_text_input_probe;
+      // CDP 探针用它把“至少 5 个批次”与普通单批次页面区分开。
+      window.__y901ExpectedMinBatches = 5;
+
+      let loseContextExt = null;
+      window.y901WebglTest = {
+        lose() {
+          const canvas = document.getElementById('y901-canvas');
+          const gl = canvas && canvas.getContext('webgl2');
+          if (!gl) return { ok: false, error: 'canvas 没有 WebGL2 上下文' };
+          loseContextExt = loseContextExt || gl.getExtension('WEBGL_lose_context');
+          if (!loseContextExt) {
+            return { ok: false, error: 'WEBGL_lose_context 扩展不可用' };
+          }
+          loseContextExt.loseContext();
+          return { ok: true };
+        },
+        restore() {
+          if (!loseContextExt) return { ok: false, error: '尚未调用 lose()' };
+          loseContextExt.restoreContext();
+          return { ok: true };
+        },
+      };
+
+      const first = await waitForFirstUpload(mod.y901_renderer_probe);
+      document.title = `Y901 WEBGL FIRSTFRAME renderer=${first.renderer}`;
+
+      try {
+        const resp = await fetch('./fonts/default.ttf');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        mod.y901_font_loaded(new Uint8Array(buf));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      } catch (e) {
+        console.warn('[y901] 字体加载失败（保持零字形占位）：', e && (e.message || e));
+      }
+      document.title = `Y901 WEBGL READY renderer=${JSON.parse(mod.y901_renderer_probe()).renderer}`;
+    }
+
+    run().catch((error) => {
+      document.title = `Y901 WEBGL FAIL ${error && (error.message || error)}`;
+      console.error('[y901] webgl batches 页面初始化失败：', error);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+Y901 TextArea large-document round 2 (no word-break rescan + ASCII byte fast path)
+Date: 2026-12-03T08:37:28.2677438+08:00
+Rust: rustc 1.92.0 (ded5c06cf 2025-12-08)
+CPU: 13th Gen Intel(R) Core(TM) i7-13650HX
+Command: cargo test -p y901-widgets --release text_area_large_document_perf -- --ignored --nocapture
+
+--- run 1 ---
+[perf] TextArea large document: logical_lines=20000 visual_lines=60001 relayout_best=4.3653ms line_lookup_best=18ns
+exit=0
+
+--- run 2 ---
+[perf] TextArea large document: logical_lines=20000 visual_lines=60001 relayout_best=4.2851ms line_lookup_best=16ns
+exit=0
+
+--- run 3 ---
+[perf] TextArea large document: logical_lines=20000 visual_lines=60001 relayout_best=4.5321ms line_lookup_best=18ns
+exit=0
+

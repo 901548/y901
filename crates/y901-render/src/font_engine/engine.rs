@@ -3,12 +3,13 @@
 //! 职责：把 M1 的覆盖度位图写进图集，管 LRU、管脏区协议、管度量。
 //!
 //! **三个与 legacy 一致的硬约束**：
-//! 1. `cell_span` 直接调 `y901_core::Grid::width_of_char`（与 DirectWrite 路径同一来源）
+//! 1. `cell_span` 直接调 `y901_core::char_width`（与 DirectWrite 路径同一来源）
 //!    ——这是"格契约"，不是按字体 advance 反推；
 //! 2. 图集像素格式：RGBA，`rgb` = 覆盖度，`a` = 255（与 DirectWrite 路径一致，两个后端都直接读）；
 //! 3. `take_dirty`：`reset` 表示"整张图集重建"，消耗式（取走后置 false）。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use y901_ui::Size;
 
@@ -40,6 +41,9 @@ const ATLAS_SIZE: u32 = 2048;
 const PADDING: u32 = 1;
 /// 热集保护：最近 N 个字形不参与驱逐。
 const PIN_LAST: usize = 512;
+/// 字宽缓存的直映射槽数（2 KB）。碰撞只会退回重新解析，不影响正确性。
+const ADVANCE_CACHE_SLOTS: usize = 256;
+type GlyphCacheKey = (GlyphKey, u8, u32);
 
 /// 自研字形引擎（图集 + LRU）。
 pub struct MyFontEngine {
@@ -74,13 +78,28 @@ pub struct MyFontEngine {
     /// **第三个维度是字号**（px，取整）：同一个字在不同字号下是**不同的位图**，
     /// 必须分开存（否则 18px 的字会拿到 16px 的字形）。
     /// 默认字号用 `px_key()`（= 引擎 `size` 取整），**与加该维度前的行为一致**。
-    cache: HashMap<(GlyphKey, u8, u32), GlyphInfo>,
+    cache: HashMap<GlyphCacheKey, GlyphInfo>,
     /// `char → glyph id` 的记忆表。
     ///
     /// 为什么要它：把字符键统一成 **glyph 键**之后，cell 路径与 shaping 路径才能
     /// 命中同一条缓存（否则同一个字形会被光栅化两次、占两块图集区域）。
     /// 解析 cmap 要过一遍 `ttf_parser::Face`，所以按字符记忆，避免每次取字形都解析。
     gid_cache: HashMap<char, Option<u16>>,
+    /// `char → GlyphKey` 的完整记忆表（含回退字体选择）。
+    ///
+    /// `glyph_at_size` 每画一个字符都要先解析键；只缓存 `gid` 仍会在
+    /// `face_for` 里重复走回退链。这里把最终键一次算好，后续绘制只查表。
+    /// `push_fallback` 会清空它（面选择可能变化）。
+    key_cache: HashMap<char, Option<GlyphKey>>,
+    /// 主字体每 em 的字体单位（与 `Face::units_per_em()` 同源）。
+    units_per_em: f32,
+    /// `char → advance（字体单位）` 的**无锁直映射缓存**。
+    ///
+    /// `advance(&self)` 不能写普通字段；用 `RefCell` 会让引擎变成 `!Sync`，
+    /// 属于 0.9.0 不该引入的自动 trait 变化。这里用 `AtomicU64` 打包
+    /// `(char + 1, f32 bits)`：高 32 位为 0 表示空槽，低 32 位 `u32::MAX`
+    /// 表示"该字符在主字体里没有 advance"。碰撞时覆盖，仍保持正确。
+    advance_cache: [AtomicU64; ADVANCE_CACHE_SLOTS],
     /// 当前帧号（LRU 用）。
     frame: u64,
     /// 待上传的脏区。
@@ -90,6 +109,11 @@ pub struct MyFontEngine {
     /// 上一帧驱逐了多少个字形（验收用）。
     evicted_last_frame: usize,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MyFontEngine>();
+};
 
 /// **字体集（TTC）相关的提示文本**（单一来源，便于测试断言）。
 ///
@@ -141,6 +165,9 @@ impl MyFontEngine {
             packer: SkylinePacker::new(ATLAS_SIZE),
             cache: HashMap::new(),
             gid_cache: HashMap::new(),
+            key_cache: HashMap::new(),
+            units_per_em: units,
+            advance_cache: std::array::from_fn(|_| AtomicU64::new(0)),
             frame: 0,
             dirty: Vec::new(),
             reset_pending: true,
@@ -169,10 +196,28 @@ impl MyFontEngine {
 
     /// 字形占用的格数。
     ///
-    /// **与 legacy 同一来源**：`y901_core::Grid::width_of_char`。
+    /// **与 legacy 同一来源**：`y901_core::char_width`。
     /// 这是格契约，不能按字体 advance 反推——否则排版会与 DirectWrite 路径不一致。
     pub fn cell_span(&self, ch: char) -> u32 {
-        y901_core::Grid::width_of_char(ch) as u32
+        y901_core::char_width(ch) as u32
+    }
+
+    /// 主字体中 `ch` 的 advance（字体单位）。
+    ///
+    /// 第一次查询仍要解析字体；之后走原子直映射缓存。缓存的是**字体单位**
+    /// 而不是像素值，所以同一个字符在不同字号下都能复用。
+    fn advance_units_of(&self, ch: char) -> Option<f32> {
+        let tag = ch as u32 + 1;
+        let slot = (ch as u32).wrapping_mul(0x9E37_79B1) as usize & (ADVANCE_CACHE_SLOTS - 1);
+        let packed = self.advance_cache[slot].load(Ordering::Relaxed);
+        if (packed >> 32) as u32 == tag {
+            let bits = packed as u32;
+            return (bits != u32::MAX).then(|| f32::from_bits(bits));
+        }
+        let units = crate::font_engine::glyph_advance_units(&self.data, ch);
+        let bits = units.map(f32::to_bits).unwrap_or(u32::MAX);
+        self.advance_cache[slot].store(((tag as u64) << 32) | bits as u64, Ordering::Relaxed);
+        units
     }
 
     /// **预取**：把一批字符的 **phase 0** 字形提前光栅化并入图集。
@@ -257,6 +302,7 @@ impl MyFontEngine {
         self.fallbacks.push(data);
         // 新面可能覆盖旧缺字：清掉记忆表，让查询重新判定。
         self.gid_cache.clear();
+        self.key_cache.clear();
         // **图集缓存也要整体作废**：字形缓存的键里带 `face`，而"面号未知时退回主字体"
         // 那条路径会把**主字体的位图**存进 `face = N` 的条目里。一旦 N 号面真的注册进来，
         // 同一个键就会永久命中那张错位图（`cache` 没人清）。清空图集最省事也最安全：
@@ -267,16 +313,25 @@ impl MyFontEngine {
 
     /// 字符 → 缓存/图集键（**沿回退链**解析到第一个有该字形的面；都没有返回 `None`）。
     fn key_of(&mut self, ch: char) -> Option<GlyphKey> {
-        let face = self.face_for(ch)?;
-        let gid = self.gid_of_in(face, ch)?;
-        Some(GlyphKey::new(face, u32::from(gid)))
+        if let Some(hit) = self.key_cache.get(&ch) {
+            return *hit;
+        }
+        let key = self.face_for(ch).and_then(|face| {
+            self.gid_of_in(face, ch)
+                .map(|gid| GlyphKey::new(face, u32::from(gid)))
+        });
+        self.key_cache.insert(ch, key);
+        key
     }
 
     /// 只读版：拿字符的缓存键（`&self`，用于 `glyph_at_scale` 等只读路径）。
     ///
-    /// 与 [`Self::key_of`] 的区别：不写记忆表，因此缺字时**每次都重新解析**；
-    /// 只读路径的调用频次低于取字形，换取 `&self` 可用性。
+    /// 与 [`Self::key_of`] 的区别：只读不写；未命中时现场解析但不回填，
+    /// 换取 `&self` 可用性。已由 `key_of` 回填的键（含缺字）仍会命中。
     fn cache_key_of(&self, ch: char) -> Option<GlyphKey> {
+        if let Some(hit) = self.key_cache.get(&ch) {
+            return *hit;
+        }
         let face = self.face_for(ch)?;
         let gid = self.gid_of_in(face, ch)?;
         return Some(GlyphKey::new(face, u32::from(gid)));
@@ -313,23 +368,24 @@ impl MyFontEngine {
         }
         let gk = self.key_of(ch)?;
         let key = (gk, 0u8, k);
-        if !self.cache.contains_key(&key) {
-            // 按目标字号光栅化；**不生成 mip**（mip 按基准字号算的级尺寸不适用）。
-            let gid = u16::try_from(gk.glyph).ok()?;
-            // **借用而不是 `.to_vec()`**：只为绕开"`&self.data` 与 `&mut self` 冲突"
-            // 就克隆整份字体，等于每次冷缓存字形都 memcpy 1.4~10 MB
-            //（三种字号 × 60 个字 ≈ 250 MB 拷贝，才画出第一屏）。作用域即可解决：
-            // `rasterize_gid_phased` 返回**自有**位图，借用在此语句后即结束。
-            let bitmap = {
-                let face_data = self.face_data(gk.face).unwrap_or(&self.data);
-                rasterize_gid_phased(face_data, gid, k as f32, 0)?
-            };
-            let info = self.insert_into_atlas(gk, &bitmap)?;
-            self.cache.insert(key, info);
+        let frame = self.frame;
+        if self.cache.contains_key(&key) {
+            let glyph = self.cache.get_mut(&key).expect("contains_key 刚命中");
+            glyph.last_used = frame;
+            return Some(glyph);
         }
-        if let Some(g) = self.cache.get_mut(&key) {
-            g.last_used = self.frame;
-        }
+        // 按目标字号光栅化；**不生成 mip**（mip 按基准字号算的级尺寸不适用）。
+        let gid = u16::try_from(gk.glyph).ok()?;
+        // **借用而不是 `.to_vec()`**：只为绕开"`&self.data` 与 `&mut self` 冲突"
+        // 就克隆整份字体，等于每次冷缓存字形都 memcpy 1.4~10 MB
+        //（三种字号 × 60 个字 ≈ 250 MB 拷贝，才画出第一屏）。作用域即可解决：
+        // `rasterize_gid_phased` 返回**自有**位图，借用在此语句后即结束。
+        let bitmap = {
+            let face_data = self.face_data(gk.face).unwrap_or(&self.data);
+            rasterize_gid_phased(face_data, gid, k as f32, 0)?
+        };
+        let info = self.insert_into_atlas(gk, &bitmap)?;
+        self.cache.insert(key, info);
         self.cache.get(&key)
     }
 
@@ -341,18 +397,19 @@ impl MyFontEngine {
     pub fn glyph_phased(&mut self, ch: char, phase: u8) -> Option<&GlyphInfo> {
         let gk = self.key_of(ch)?;
         let key = (gk, phase & 3, self.px_key());
-        if !self.cache.contains_key(&key) {
-            let gid = u16::try_from(gk.glyph).ok()?;
-            let bitmap = {
-                let face_data = self.face_data(gk.face).unwrap_or(&self.data);
-                rasterize_gid_phased(face_data, gid, self.size, phase)?
-            };
-            let info = self.insert_into_atlas(gk, &bitmap)?;
-            self.cache.insert(key, info);
+        let frame = self.frame;
+        if self.cache.contains_key(&key) {
+            let glyph = self.cache.get_mut(&key).expect("contains_key 刚命中");
+            glyph.last_used = frame;
+            return Some(glyph);
         }
-        if let Some(g) = self.cache.get_mut(&key) {
-            g.last_used = self.frame;
-        }
+        let gid = u16::try_from(gk.glyph).ok()?;
+        let bitmap = {
+            let face_data = self.face_data(gk.face).unwrap_or(&self.data);
+            rasterize_gid_phased(face_data, gid, self.size, phase)?
+        };
+        let info = self.insert_into_atlas(gk, &bitmap)?;
+        self.cache.insert(key, info);
         self.cache.get(&key)
     }
 
@@ -375,25 +432,26 @@ impl MyFontEngine {
     pub fn glyph_keyed_at(&mut self, key: GlyphKey, phase: u8, px: f32) -> Option<&GlyphInfo> {
         let px = px.max(1.0);
         let cache_key = (key, phase & 3, px.round() as u32);
-        if !self.cache.contains_key(&cache_key) {
-            let bitmap = rasterize_gid_phased(
-                // 面号未知时退回主字体（shaping 可能先于 `push_fallback` 给出面号）。
-                self.face_data(key.face).unwrap_or(&self.data),
-                // 越界 glyph id 返回 `None`（走调用方的"缺字形"处理），
-                // **不能**退化成 0：那会把 `.notdef` 方框按错误键缓存一辈子。
-                u16::try_from(key.glyph).ok()?,
-                px,
-                phase,
-            )?;
-            let info = self.insert_into_atlas(key, &bitmap)?;
-            // 面号未知时这份位图来自主字体，**看起来**会污染缓存；由
-            // `push_fallback` 里的 `clear_atlas()` 整体作废来兜住 ——
-            // 这样既保持了"先 shaping 后注册"的可用性，也不会留下错位缓存。
-            self.cache.insert(cache_key, info);
+        let frame = self.frame;
+        if self.cache.contains_key(&cache_key) {
+            let glyph = self.cache.get_mut(&cache_key).expect("contains_key 刚命中");
+            glyph.last_used = frame;
+            return Some(glyph);
         }
-        if let Some(g) = self.cache.get_mut(&cache_key) {
-            g.last_used = self.frame;
-        }
+        let bitmap = rasterize_gid_phased(
+            // 面号未知时退回主字体（shaping 可能先于 `push_fallback` 给出面号）。
+            self.face_data(key.face).unwrap_or(&self.data),
+            // 越界 glyph id 返回 `None`（走调用方的"缺字形"处理），
+            // **不能**退化成 0：那会把 `.notdef` 方框按错误键缓存一辈子。
+            u16::try_from(key.glyph).ok()?,
+            px,
+            phase,
+        )?;
+        let info = self.insert_into_atlas(key, &bitmap)?;
+        // 面号未知时这份位图来自主字体，**看起来**会污染缓存；由
+        // `push_fallback` 里的 `clear_atlas()` 整体作废来兜住 ——
+        // 这样既保持了"先 shaping 后注册"的可用性，也不会留下错位缓存。
+        self.cache.insert(cache_key, info);
         self.cache.get(&cache_key)
     }
 
@@ -911,13 +969,19 @@ impl FontEngine for MyFontEngine {
     ///
     /// 只有在字体有该字形时才用真实值，否则回退到格宽。
     fn advance(&self, ch: char, px: f32) -> f32 {
-        match crate::font_engine::glyph_advance_px(&self.data, ch, px.max(1.0)) {
-            Some(w) if w > 0.0 => w,
-            _ => {
-                let cell_w = crate::font::cell_metrics_for(px.max(1.0)).0;
-                self.cell_span(ch) as f32 * cell_w
+        let px = px.max(1.0);
+        // 缓存的是字体单位：同一字符在不同字号下只差一次线性换算。
+        // 公式与 `glyph_advance_px` 保持同序，避免亚像素位置发生位级漂移。
+        if self.units_per_em > 0.0 {
+            if let Some(units) = self.advance_units_of(ch) {
+                let w = units * px / self.units_per_em;
+                if w > 0.0 {
+                    return w;
+                }
             }
         }
+        let cell_w = crate::font::cell_metrics_for(px).0;
+        self.cell_span(ch) as f32 * cell_w
     }
 
     fn cell_span(&self, ch: char) -> u32 {
@@ -1125,6 +1189,52 @@ mod glyph_key_tests {
         // 任一平台至少能注册一个回退面（否则说明候选表与真实环境脱节）。
         assert!(added >= 1, "候选表里的字体一个都没注册上，实得 {added}");
     }
+
+    /// `key_cache` 不能把"当前没有该字形"记成永久结论：
+    /// 后加的回退面可能补上缺字，`push_fallback` 必须让缓存重新判定。
+    #[test]
+    fn fallback_registration_invalidates_cached_missing_keys() {
+        let mut e = engine();
+        // Segoe UI 没有 CJK；先查一次，让 `key_cache` 记住 None。
+        assert!(e.glyph('父').is_none(), "前置：测试主字体应缺 CJK 字形");
+
+        let mut added = false;
+        for path in crate::font_engine::platform_fallback_paths() {
+            let Ok(bytes) = crate::load_font(&path) else {
+                continue;
+            };
+            if !e.push_fallback(bytes) {
+                continue;
+            }
+            added = true;
+            if e.glyph('父').is_some() {
+                return;
+            }
+        }
+        if !added {
+            eprintln!("[font] 本机没有可注册的回退字体，跳过 CJK 回退断言");
+        }
+    }
+
+    /// advance 缓存必须与未缓存的 `glyph_advance_px` 给出**完全相同**的值。
+    #[test]
+    fn cached_advance_matches_the_uncached_formula() {
+        let e = engine();
+        let data = font();
+        for ch in ['A', 'W', 'i', '0', ' '] {
+            let Some(expected) = super::super::glyph_advance_px(&data, ch, 16.0) else {
+                continue;
+            };
+            let first = e.advance(ch, 16.0);
+            let second = e.advance(ch, 16.0);
+            assert_eq!(first, expected, "{ch:?} 的首次 advance 与未缓存公式不一致");
+            assert_eq!(second, expected, "{ch:?} 的缓存命中值发生变化");
+        }
+        // 同一缓存值在另一字号下按线性换算，仍与未缓存公式一致。
+        let expected = super::super::glyph_advance_px(&data, 'W', 24.0).expect("W@24");
+        assert_eq!(e.advance('W', 24.0), expected, "跨字号换算不一致");
+    }
+
     #[test]
     fn face_dimension_separates_the_same_glyph_id() {
         let mut e = engine();

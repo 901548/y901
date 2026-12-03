@@ -521,6 +521,65 @@ pub fn encode_set_input_focus(focus: u32, revert_to: u8, time: u32) -> Vec<u8> {
     out
 }
 
+/// `GrabPointer` 的参数。
+#[derive(Clone, Copy, Debug)]
+pub struct GrabPointerArgs {
+    /// 接收抓取事件的窗口。
+    pub grab_window: u32,
+    /// 是否优先把事件送给同客户端的普通窗口。
+    pub owner_events: bool,
+    /// 抓取期间感兴趣的事件掩码。
+    pub event_mask: u16,
+    /// 指针模式（`Async` = 1）。
+    pub pointer_mode: u8,
+    /// 键盘模式（`Async` = 1）。
+    pub keyboard_mode: u8,
+    /// 指针被限制在哪个窗口内（0 = 不限制）。
+    pub confine_to: u32,
+    /// 抓取期间使用的光标（0 = 不改）。
+    pub cursor: u32,
+    /// 抓取生效时间（0 = CurrentTime）。
+    pub time: u32,
+}
+
+/// 编码 `GrabPointer`（opcode 26）。固定 24 字节（length = 6）。
+///
+/// 原生弹层使用独立 X11 连接，因此 `owner_events = false` 时指针事件都会
+/// 送到 `grab_window`，再由弹层换算回主窗口客户区坐标。这样菜单外的点击、
+/// 拖动也能进入同一棵 `UiTree`，而键盘焦点仍留在主窗口。
+///
+/// ```text
+/// 0   : opcode 26         1   : owner-events
+/// 2-3 : length = 6        4-7 : grab-window
+/// 8-9 : event-mask        10  : pointer-mode
+/// 11  : keyboard-mode     12-15: confine-to
+/// 16-19: cursor           20-23: time
+/// ```
+pub fn encode_grab_pointer(a: &GrabPointerArgs) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    out.push(opcode::GRAB_POINTER);
+    out.push(u8::from(a.owner_events));
+    put_u16(&mut out, 6);
+    put_u32(&mut out, a.grab_window);
+    put_u16(&mut out, a.event_mask);
+    out.push(a.pointer_mode);
+    out.push(a.keyboard_mode);
+    put_u32(&mut out, a.confine_to);
+    put_u32(&mut out, a.cursor);
+    put_u32(&mut out, a.time);
+    out
+}
+
+/// 编码 `UngrabPointer`（opcode 27）。固定 8 字节（length = 2）。
+pub fn encode_ungrab_pointer(time: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(opcode::UNGRAB_POINTER);
+    out.push(0);
+    put_u16(&mut out, 2);
+    put_u32(&mut out, time);
+    out
+}
+
 /// 把属性列表按 mask 位升序排序并合并成 mask。
 ///
 /// 为什么单独抽出来：GC 和 ConfigureWindow 都要求同样的"按位升序"约束，
@@ -1044,6 +1103,44 @@ mod length_guard_tests {
         assert_eq!(pkt.len(), 8 + 16);
         assert_eq!(u16::from_le_bytes([pkt[2], pkt[3]]), 2 + 4);
         assert_eq!(u16::from_le_bytes([pkt[4], pkt[5]]), name.len() as u16);
+    }
+
+    /// 指针抓取是固定布局：任何一个字段错位，服务器都会抓错窗口或等待错误模式。
+    #[test]
+    fn grab_pointer_layout_is_exact() {
+        let pkt = encode_grab_pointer(&GrabPointerArgs {
+            grab_window: 0x1234_5678,
+            owner_events: false,
+            event_mask: 0x004C,
+            pointer_mode: 1,
+            keyboard_mode: 1,
+            confine_to: 0,
+            cursor: 0,
+            time: 0,
+        });
+        assert_eq!(pkt.len(), 24);
+        assert_eq!(pkt[0], opcode::GRAB_POINTER);
+        assert_eq!(pkt[1], 0, "owner-events = false");
+        assert_eq!(&pkt[2..4], &[0x06, 0x00], "length = 6");
+        assert_eq!(
+            &pkt[4..8],
+            &[0x78, 0x56, 0x34, 0x12],
+            "grab-window 必须位于 4..8"
+        );
+        assert_eq!(&pkt[8..10], &[0x4C, 0x00], "ButtonPress/Release + Motion");
+        assert_eq!(pkt[10], 1, "pointer-mode = Async");
+        assert_eq!(pkt[11], 1, "keyboard-mode = Async");
+        assert_eq!(
+            &pkt[12..24],
+            &[0u8; 12],
+            "confine/cursor/time 全为 CurrentTime"
+        );
+    }
+
+    #[test]
+    fn ungrab_pointer_layout_is_exact() {
+        let pkt = encode_ungrab_pointer(0);
+        assert_eq!(pkt, vec![opcode::UNGRAB_POINTER, 0, 2, 0, 0, 0, 0, 0]);
     }
 
     /// debug 构建立刻断言（release 下这条断言被编译掉，`try_into` 也不会回绕成小值）。

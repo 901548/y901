@@ -16,7 +16,7 @@
 //! - `reflow` 裁剪历史时用"每行减去 base_off"修偏移 → 同一逻辑行 id 不连续时
 //!   `u32` 下溢 panic（现在改为从行 0 连续前缀重新累积）。
 
-use y901_core::{CellKind, Grid, STYLE_DEFAULT};
+use y901_extras::{CellKind, Grid, STYLE_DEFAULT};
 
 struct Lcg(u64);
 impl Lcg {

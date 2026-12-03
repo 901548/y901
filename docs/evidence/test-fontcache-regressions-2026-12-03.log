@@ -1,0 +1,20 @@
+   Compiling y901-render v0.9.0 (F:\Y901\crates\y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.50s
+     Running unittests src\lib.rs (target\debug\deps\y901_render-0561b33edb964847.exe)
+
+running 12 tests
+test font_engine::engine::glyph_key_tests::out_of_range_glyph_id_does_not_panic ... ok
+test font_engine::engine::glyph_key_tests::unknown_face_falls_back_to_the_primary_font ... ok
+test font_engine::engine::glyph_key_tests::char_path_and_glyph_id_path_produce_identical_bitmaps ... ok
+test font_engine::engine::glyph_key_tests::different_glyph_ids_do_not_share_a_slot ... ok
+test font_engine::engine::glyph_key_tests::invalid_fallback_bytes_are_rejected_without_touching_the_chain ... ok
+test font_engine::engine::glyph_key_tests::cached_advance_matches_the_uncached_formula ... ok
+test font_engine::engine::glyph_key_tests::glyph_keyed_at_uses_the_requested_size ... ok
+test font_engine::engine::glyph_key_tests::glyph_keyed_rasterizes_by_glyph_id_not_by_cmap ... ok
+test font_engine::engine::glyph_key_tests::fallback_chain_reports_coverage_per_char ... ok
+test font_engine::engine::glyph_key_tests::face_dimension_separates_the_same_glyph_id ... ok
+test font_engine::engine::glyph_key_tests::fallback_registration_invalidates_cached_missing_keys ... ok
+test font_engine::engine::glyph_key_tests::platform_fallbacks_actually_prepare_faces ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 114 filtered out; finished in 0.06s
+

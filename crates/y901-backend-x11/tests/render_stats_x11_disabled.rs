@@ -57,6 +57,8 @@ fn soft_for(w: u16, h: u16) -> y901_render::soft::SoftBackend {
 }
 
 fn create_window(d: &str) -> Option<X11Window> {
+    // 本文件只验证统计关闭语义；GPU 路径由 `gpu_scene_x11.rs` 单独验收。
+    std::env::set_var("Y901_FORCE_SOFT", "1");
     for _ in 0..3 {
         match X11Window::create(CreateArgs {
             display: d,

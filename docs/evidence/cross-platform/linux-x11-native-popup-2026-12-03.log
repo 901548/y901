@@ -1,0 +1,15 @@
+=== X11 NATIVE POPUP (Xvfb + real X server) ===
+$ xvfb-run -a cargo test -p y901-backend-x11 --test real_window native_popup_opens_routes_mouse_and_cleans_up --offline -- --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.78s
+     Running tests/real_window.rs (/tmp/y901-target/debug/deps/real_window-2df15b12b4ef5ae7)
+
+running 1 test
+test native_popup_opens_routes_mouse_and_cleans_up ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[x11] 原生弹层：几何 / 输入回灌 / 失焦关闭 / 关闭清理均通过
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.22s
+

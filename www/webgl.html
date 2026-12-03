@@ -20,10 +20,10 @@
   <script type="module">
     // 同一个页面既做 WebGL2 验收，也做 2D 基线：`?renderer=2d` 时换包。
     // 两份包来自同一份源码，只是 `webgl` feature 开关不同，页面 DOM/CSS 完全一致，
-    // 因此 CDP 可以逐像素比较两条上屏路径。
+    // 因此 CDP 可以做有界像素比较：GPU SDF/gamma 抗锯齿允许受控边缘差异。
     const params = new URLSearchParams(location.search);
     const pkgDir = params.get('renderer') === '2d' ? './pkg' : './pkg-webgl';
-    const cacheTag = '0.8.0-rc1';
+    const cacheTag = 'gpu-scene-20261203';
 
     async function waitForFirstUpload(probe) {
       for (let i = 0; i < 300; i += 1) {

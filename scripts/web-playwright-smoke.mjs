@@ -5,7 +5,7 @@
 //   interaction.html -> real pointer, text, Backspace, Unicode, Ctrl+C/V
 //   a11y.html        -> Tab/Shift+Tab, ARIA mirror, IME focus proxy, password bridge
 //   multi.html       -> two runtimes on one page with isolated focus/state
-//   webgl.html       -> optional WebGL2 renderer + context loss/restore
+//   webgl.html       -> optional WebGL2 scene + idle skip + context loss/restore
 //
 // Playwright is an optional local test dependency; the normal Rust gate does
 // not install it. The PowerShell wrapper resolves the module and browsers.
@@ -211,6 +211,26 @@ async function waitForEventProbe(page, predicate, label) {
     await sleep(50);
   }
   throw new Error(`${label} timeout; eventProbe=${JSON.stringify(last)}`);
+}
+
+async function readRendererProbe(page) {
+  const raw = await page.evaluate(() =>
+    typeof window.y901RendererProbe === 'function'
+      ? window.y901RendererProbe()
+      : '{}'
+  );
+  return raw ? JSON.parse(raw) : {};
+}
+
+async function waitForRendererProbe(page, predicate, label) {
+  const deadline = Date.now() + timeoutMs;
+  let last = {};
+  while (Date.now() < deadline) {
+    last = await readRendererProbe(page);
+    if (predicate(last)) return last;
+    await sleep(50);
+  }
+  throw new Error(`${label} timeout; rendererProbe=${JSON.stringify(last)}`);
 }
 
 async function canvasStats(page, canvasId) {
@@ -870,12 +890,14 @@ async function runWebgl(browser, name) {
     'Y901 WEBGL FAIL',
     'webgl'
   );
-  const first = JSON.parse(
-    await page.evaluate(() =>
-      typeof window.y901RendererProbe === 'function'
-        ? window.y901RendererProbe()
-        : '{}'
-    )
+  const first = await waitForRendererProbe(
+    page,
+    (state) =>
+      state.renderer !== 'webgl2' ||
+      (state.webglSceneReady === true &&
+        state.gpuFrames > 0 &&
+        state.uploadedFrames > 0),
+    'webgl scene first frame'
   );
   assert(first.uploadedFrames > 0, 'WebGL page did not upload a first frame');
   assert(!first.webglError, `WebGL initialization error: ${first.webglError}`);
@@ -890,7 +912,50 @@ async function runWebgl(browser, name) {
     return result;
   }
 
-  const before = first;
+  await sleep(250);
+  const ready = await readRendererProbe(page);
+  if (
+    ready.renderer !== 'webgl2' ||
+    ready.webglSceneReady !== true ||
+    ready.webglSceneError ||
+    ready.webglSceneDisabled
+  ) {
+    throw new Error(
+      `WebGL2 scene pipeline is not ready: renderer=${ready.renderer} ` +
+        `ready=${ready.webglSceneReady} disabled=${ready.webglSceneDisabled} ` +
+        `error=${ready.webglSceneError || ready.webglError || 'none'}`
+    );
+  }
+  if (
+    Number(ready.gpuInstances) <= 0 ||
+    Number(ready.gpuDrawnInstances) <= 0 ||
+    Number(ready.gpuBatches) <= 0
+  ) {
+    throw new Error(
+      `WebGL2 scene submitted no instances: instances=${ready.gpuInstances} ` +
+        `drawn=${ready.gpuDrawnInstances} batches=${ready.gpuBatches}`
+    );
+  }
+
+  const idle = await waitForRendererProbe(
+    page,
+    (state) =>
+      state.renderCalls > ready.renderCalls &&
+      state.skippedFrames > ready.skippedFrames,
+    'webgl idle skip frame'
+  );
+  if (
+    idle.gpuFrames !== ready.gpuFrames ||
+    idle.uploadedFrames !== ready.uploadedFrames
+  ) {
+    throw new Error(
+      `idle frame submitted GPU work: gpuFrames=${idle.gpuFrames} ` +
+        `(was ${ready.gpuFrames}) uploadedFrames=${idle.uploadedFrames} ` +
+        `(was ${ready.uploadedFrames})`
+    );
+  }
+
+  const before = await readRendererProbe(page);
   const lose = await page.evaluate(() =>
     window.y901WebglTest?.lose?.() ?? { ok: false, error: 'y901WebglTest missing' }
   );
@@ -900,6 +965,13 @@ async function runWebgl(browser, name) {
       renderer: first.renderer,
       recovery: 'SKIP',
       reason: lose.error,
+      gpuFrames: ready.gpuFrames,
+      gpuInstances: ready.gpuInstances,
+      gpuDrawnInstances: ready.gpuDrawnInstances,
+      gpuBatches: ready.gpuBatches,
+      gpuAtlasBytes: ready.gpuAtlasBytes,
+      idleGpuDelta: idle.gpuFrames - ready.gpuFrames,
+      idleUploadDelta: idle.uploadedFrames - ready.uploadedFrames,
     };
     await finishPage(checked, 'webgl-no-loss-extension');
     return result;
@@ -928,12 +1000,46 @@ async function runWebgl(browser, name) {
         state.webglRestoredEvents > start.webglRestoredEvents &&
         state.webglRebuilds > start.webglRebuilds &&
         state.uploadedFrames > start.uploadedFrames &&
-        state.lastUpload === 'full'
+        state.webglSceneReady === true &&
+        state.lastUpload === 'full' &&
+        !state.webglError
       );
     },
     before,
     { timeout: timeoutMs }
   ).then(() => page.evaluate(() => JSON.parse(window.y901RendererProbe())));
+
+  const tree = await waitForTree(
+    page,
+    (next) => Boolean(findNode(next, 'user-in')),
+    'webgl semantic tree'
+  );
+  const initialValue = String(findNode(tree, 'user-in').value ?? '');
+  await clickTreeInput(page, 'y901-canvas', tree, 'user-in');
+  await page.keyboard.type('Z');
+  const typed = await waitForTextInput(
+    page,
+    (input) => input.text === `${initialValue}Z`,
+    'webgl type Z'
+  );
+  const changed = await waitForRendererProbe(
+    page,
+    (state) =>
+      state.gpuFrames > recovered.gpuFrames &&
+      state.uploadedFrames > recovered.uploadedFrames &&
+      state.webglSceneReady === true,
+    'webgl input re-enters scene'
+  );
+  if (
+    changed.webglSceneDisabled ||
+    Number(changed.gpuAtlasBytes) <= 0 ||
+    Number(changed.gpuDrawnInstances) <= 0
+  ) {
+    throw new Error(
+      `WebGL2 scene stats after input are incomplete: disabled=${changed.webglSceneDisabled} ` +
+        `atlasBytes=${changed.gpuAtlasBytes} drawn=${changed.gpuDrawnInstances}`
+    );
+  }
 
   const result = {
     status: 'PASS',
@@ -942,6 +1048,16 @@ async function runWebgl(browser, name) {
     restored: recovered.webglRestoredEvents > before.webglRestoredEvents,
     rebuilds: recovered.webglRebuilds - before.webglRebuilds,
     recoveredUpload: recovered.lastUpload,
+    recoveredGpuFrames: recovered.gpuFrames,
+    gpuFrames: changed.gpuFrames,
+    gpuInstances: changed.gpuInstances,
+    gpuDrawnInstances: changed.gpuDrawnInstances,
+    gpuBatches: changed.gpuBatches,
+    gpuAtlasBytes: changed.gpuAtlasBytes,
+    idleGpuDelta: idle.gpuFrames - ready.gpuFrames,
+    idleUploadDelta: idle.uploadedFrames - ready.uploadedFrames,
+    initialValue,
+    typedValue: typed.text,
   };
   await finishPage(checked, 'webgl-recovered');
   return result;
@@ -1008,7 +1124,9 @@ async function summarizeResult(result) {
     `${fullscreen.status === 'PASS' ? '/enter+exit' : ''}` +
     `${fullscreen.idleCheck === 'SKIP' ? '(no-gesture:SKIP)' : ''} ` +
     `multi=${multi.leftTyped}/${multi.rightTyped} ` +
-    `webgl=${webgl.renderer}${webgl.recovery ? `/recovery:${webgl.recovery}` : ''}`
+    `webgl=${webgl.renderer}` +
+    `${webgl.gpuFrames ? `/gpu:${webgl.gpuFrames}` : ''}` +
+    `${webgl.recovery ? `/recovery:${webgl.recovery}` : ''}`
   );
 }
 
@@ -1027,6 +1145,9 @@ for (const name of browsers) {
         `ariaNodes=${result.stages.a11y.ariaNodeCount} ` +
         `fullscreen=${result.stages.fullscreen.status}` +
         `${result.stages.fullscreen.idleCheck === 'SKIP' ? '(no-gesture:SKIP)' : ''} ` +
+      `webglGpuFrames=${result.stages.webgl.gpuFrames ?? 0} ` +
+      `webglInstances=${result.stages.webgl.gpuInstances ?? 0} ` +
+      `webglBatches=${result.stages.webgl.gpuBatches ?? 0} ` +
         `webglLost=${result.stages.webgl.lost === true} ` +
         `webglRestored=${result.stages.webgl.restored === true} ` +
         `webglRebuilds=${result.stages.webgl.rebuilds ?? 0}`

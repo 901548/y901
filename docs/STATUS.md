@@ -2,14 +2,863 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-02）**: `0.8.0` 已发布（12 个 crate 均未 yank，tag `v0.8.0` 已推送，GitHub Release 已创建，`check-consumer.ps1 -Version 0.8.0` 从 registry 拉包编译通过）。本版包含 Web 多实例、增量光栅、开发者调试面与 Tabs / ContextMenu 参数化 action，见 [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md)。`0.7.1` 仍可安装（12 个 crate 均未 yank，tag `v0.7.1` 已推送）。
+- **状态（2026-12-04）**: **`0.9.0` 发布候选（工作树，尚未提交 / 打 tag / 上传）**。本轮把终端 Grid / VT / PTY / `TerminalWidget` 并入既有 `y901-extras`，不新增也不维护 `y901-terminal`；默认 `y901` 门面不再依赖 `y901-extras`，终端能力由 `terminal` / `extras` feature 显式开启。`0.8.0` 仍是 crates.io 当前发布版（12 个 crate 均未 yank，tag `v0.8.0` 已推送），说明见 [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md)；0.9.0 迁移见 [MIGRATION_0.9.md](MIGRATION_0.9.md) 与 [RELEASE_NOTES_v0.9.0.md](RELEASE_NOTES_v0.9.0.md)。
+- **三平台 GPU 场景（2026-12-03，工作树）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
 - **tags**: v0.1.0 ~ **v0.8.0**（0.8.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.7.1`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows **2026-12-02** 复测 `passed=1578` / `ignored=71` / `targets=225`；`--include-ignored` 全量 `include_ignored=1649` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-02** 全量复测 `passed=1537` / `ignored=35` / `targets=225`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)）；同一轮 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`。均为有日期的平台证据，非每次提交即时运行。
+- **测试记录**: Windows **2026-12-03** 复测 `passed=1645` / `ignored=77` / `targets=229`；`--include-ignored` 全量 `include_ignored=1722` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-03** 全量复测 `passed=1606` / `ignored=40` / `targets=229`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)）；同一轮 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`，`real_window` **25 + 2 ignored**，WSL2 + Xvfb + llvmpipe 下弹层合入后 `gpu_scene_x11` **4/4**（[指针抓取专项](evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log)、[GPU 复验](evidence/cross-platform/linux-x11-native-popup-gpu-2026-12-03.log)），`protocol_and_resize` **10/10**（[前一轮 GPU 证据](evidence/cross-platform/linux-x11-tree-aria-gpu-2026-12-03.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-02）**: `0.8.0` 已发布，release commit `3bb4ff4`，annotated tag object `b5c908b4`，GitHub Release 已创建；12 个 crate 均返回 `0.8.0` 且 `yanked=false`，下游 consumer 与 docs.rs 验证通过。
+
+## 2026-12-03（续一百一十六）：X11 原生弹层指针抓取（工作树）
+
+- 新增 `encode_grab_pointer` / `encode_ungrab_pointer` 与
+  `Connection::grab_pointer` / `ungrab_pointer`。抓取参数用
+  `GrabPointerArgs` 结构体承载，协议状态单独建模为 `PointerGrabStatus`，
+  不再用裸 `u8` 或 lint 豁免掩盖字段含义。
+- 原生弹层映射完成后在自己的 X11 连接上抓取
+  `ButtonPress` / `ButtonRelease` / `PointerMotion`，`owner_events=false`、
+  指针与键盘模式均为 `Async`、时间为 `CurrentTime`。因此弹层窗口内外的事件都
+  送到弹层，再由 `rect + event_x/event_y` 换算回主窗口客户区；键盘与 IME
+  焦点仍留在主窗口。
+- 抓取冲突不摧毁弹层：只有 `Success` 标记为已抓取，`AlreadyGrabbed` /
+  `NotViewable` / 其它完成状态只记录诊断并继续显示，随后按 **100ms 起、每次翻倍、
+  封顶 2s** 自动重试；`poll()` 在未持有抓取且到期时先重试再读事件。外部客户端释放
+  抓取后，弹层自动重新取得指针并重置退避；连续失败只打印第 1 次和每 8 次诊断。
+  表面销毁时先 `UngrabPointer`，再释放 GC 与窗口。
+- 新增真窗口用例验证“外部客户端不能抢抓取”、“关闭后抓取可被重新取得”，以及
+  外部客户端先抓取时弹层仍显示、跳过全局抓取，并在冲突解除后自动恢复抓取。
+- 真 Xvfb 用例现为 **25 passed / 2 ignored**，新增弹层外负坐标回灌与抓取冲突
+  降级覆盖；X11 `clippy --all-targets -- -D warnings` 通过。
+- Linux 完整验收 11/11 步 `EXIT_0`，全量 **1606 passed / 0 failed / 40 ignored / 229 targets**。
+- 2026-12-04 追加 9 步 Linux 快速复验（WSL2 + Xvfb + llvmpipe，
+  `-IsolatedTarget`）全部 `EXIT_0`，`real_window` **25 passed / 2 ignored**；
+  抓取冲突解除后的自动恢复已在真 X server 下通过。该轮不是完整 11 步，
+  不替换全量计数。证据
+  [linux-verify-2026-12-04.log](evidence/cross-platform/linux-verify-2026-12-04.log)。
+- 协议布局单测在 Windows 也运行，因此 Windows 默认计数升至
+  **1645 passed / 0 failed / 77 ignored / 229 targets**，`--include-ignored`
+  **1722 passed**，inventory 更新为 **206 binaries / 1716 tests**。<!-- counts-exempt -->
+- 2026-12-04 最终 Windows 门禁 `GATE OK (CACHED DB 0.4d; offline audit)`：
+  1645 passed / 0 failed、clippy 0 警告、像素哈希与 wasm 体积未变；
+  GitHub advisory-db 刷新因网络不可达按设计回退 0.4 天缓存，0 漏洞、7 条允许
+  warning。证据
+  [gate-x11-popup-grab-retry-v0.9.0.log](evidence/gate-x11-popup-grab-retry-v0.9.0.log)。
+- 证据：[linux-x11-native-popup-grab-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log)、
+  [linux-verify-2026-12-04.log](evidence/cross-platform/linux-verify-2026-12-04.log)、
+  [linux-clippy-x11-native-popup-grab-2026-12-03.log](evidence/cross-platform/linux-clippy-x11-native-popup-grab-2026-12-03.log)、
+  [test-count](evidence/test-count-x11-popup-grab-2026-12-03.log)、
+  [test-inventory](evidence/test-inventory-x11-popup-grab-2026-12-03.log)、
+  [include-ignored](evidence/test-include-ignored-x11-popup-grab-2026-12-03.log)。
+- 发布就绪自动项全部 PASS（fmt / 版本 / semver / 12/12 打包 / 离线 deny /
+  semver-checks）；`BLOCKED` 只剩工作区未提交、tag 与上传。证据
+  [release-readiness-x11-popup-grab-retry-v0.9.0-offline.log](evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log)。
+- 边界：仍无键盘 grab、独立键盘焦点或独立无障碍窗口；Web 仍无独立 OS 弹层。
+
+## 2026-12-03（续一百一十五）：X11 原生弹层首切片（历史；抓取已在续一百一十六补齐）
+
+- `PopupHosting::NativeWhenClipped` 现在在 X11 也有实现：只有最上层、非模态、
+  自然摆放会越出主窗口客户区的浮层才交给独立表面；默认窗口内 Overlay、模态框
+  和其它浮层保持原有路径。控件、焦点、命中与语义树仍只有主窗口 `UiTree` 一份。
+- 弹层是独立的 `override-redirect` 顶层窗口，使用独立 X11 连接、GC 与
+  `SoftBackend`，不参与窗口管理器，也不复制第二棵无障碍树。位置用
+  `TranslateCoordinates` 从主窗口客户区换算到根窗口；`Expose`、移动和缩放会
+  驱动重绘。鼠标移动、按下、释放与滚轮坐标换算回主窗口客户区后，进入同一事件
+  队列；主题切换同步到弹层软光栅器。
+- 主窗口 `FocusOut` 只置位“关闭原生浮层”，由 `after_frame` 调
+  `UiTree::close_native_popups()`，不会误关仍画在窗口内的 Overlay / 模态框。
+  主连接空闲时仍以不超过 8ms 的切片轮询弹层独立连接；浮层关闭或同步失败时
+  销毁窗口并回退窗口内 Overlay。
+- 真 X server（Xvfb）用例扩展为 **24 passed / 2 ignored**，新增断言覆盖：弹层
+  确为独立 X11 窗口、`TranslateCoordinates` 位置无漂移、合成
+  `ButtonPress` / `ButtonRelease` 回灌为正确客户区坐标、主窗口失焦后关闭、
+  关闭后窗口资源清理。弹层模块另有 2 条纯单元测试。
+- 合入弹层后 `gpu_scene_x11` **4/4** 复验通过，X11
+  `clippy --all-targets -- -D warnings` 通过；当轮 Linux 全量 **1603 passed /
+  0 failed / 40 ignored / 229 targets**，11/11 步 `EXIT_0`。<!-- counts-exempt -->
+- 当时 Windows 最终门禁 **GATE OK**：1643 passed / 0 failed，clippy 0 警告，<!-- counts-exempt -->
+  test inventory、像素哈希 `0xF7455CCE7781A864`、wasm release 499,390 B、
+  文档数字与 audit 全部通过（audit 0 漏洞，7 条允许 warning）。同时把既有的
+  `font_m1::rasterization_is_fast_enough` debug 烟测阈值从 200µs 调到 500µs：
+  该用例空闲 p50 约 190µs、并行门禁下实测 242–256µs，旧阈值会随机误报；
+  新阈值仍能挡住数量级回归，正式基准仍由 `--ignored` 性能用例负责。
+  证据 [gate-x11-popup-v0.9.0.log](evidence/gate-x11-popup-v0.9.0.log)。
+- 发布就绪自动项全部 PASS：
+  fmt / 版本 / semver / 门禁 / 12/12 打包 / offline `cargo deny` /
+  semver-checks 均通过；`BLOCKED` 只剩工作区未提交、`v0.9.0` tag 与
+  crates.io 上传三项授权。在线 `cargo deny` 本轮因 GitHub RustSec 仓库
+  443 超时而失败，保留为
+  [online-failed 证据](evidence/release-readiness-x11-popup-v0.9.0-online-failed.log)；
+  最终离线检查见
+  [release-readiness-x11-popup-v0.9.0-offline.log](evidence/release-readiness-x11-popup-v0.9.0-offline.log)。
+- 边界：尚未实现 `XGrabPointer` / `XGrabKeyboard`、独立键盘焦点或独立无障碍
+  窗口；点到桌面等窗口外区域依赖主窗口 `FocusOut`，跨窗口拖拽与多个同时存在的
+  原生浮层未覆盖。Web 仍只能使用窗口内 Overlay。
+- 证据：[linux-x11-native-popup-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-2026-12-03.log)、
+  [linux-clippy-x11-native-popup-2026-12-03.log](evidence/cross-platform/linux-clippy-x11-native-popup-2026-12-03.log)、
+  [linux-x11-native-popup-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-gpu-2026-12-03.log)、
+  [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)。
+
+## 2026-12-03（续一百一十四）：Web ARIA treeitem 默认激活扩展（工作树）
+
+- `y901-a11y::aria` 把语义节点的动作名镜像成私有
+  `data-y901-actions`（空格分隔，保持声明顺序）。浏览器 DOM 本身没有
+  “这个节点声明了哪些动作”的 ARIA 属性；没有这份清单，Web 层只能按角色猜，
+  容易把业务动作误当成 click。动作清单进入 `tree_fingerprint`，变化会触发
+  DOM 重建。
+- `y901-backend-web::aria` 的容器委托仍先投 `click`，保持虚拟行 / 单元格由
+  控件自己的 `a11y_virtual_event` 翻译（例如 `select_row`）。仅 `treeitem`
+  在带 `aria-expanded` 且显式声明对应 `expand` / `collapse` 时，同一次 AT
+  默认激活追加展开 / 折叠，顺序固定为 **click → expand/collapse**。其他带
+  `aria-expanded` 的角色不追加，避免 combobox / 菜单项自己的 click 开关被
+  二次切换；`aria-disabled="true"` 不产生任何动作。
+- DOM 焦点仍留在隐藏 IME input：不把焦点搬到镜像节点，也不模拟浏览器没有
+  单独事件的 focus / scroll / set_text。真实读屏器与可编辑镜像仍未验收。
+- 验证：`y901-a11y` **58 passed**；`y901-backend-web --features a11y` 定向
+  **109 lib + 8 golden**；workspace 默认
+  **1643 passed / 0 failed / 77 ignored / 229 targets**，`--include-ignored`<!-- counts-exempt -->
+  **1720 passed**，inventory<!-- counts-exempt -->
+  **206 binaries / 1714 tests**。证据<!-- counts-exempt -->
+  [web-aria-tree-toggle-workspace-2026-12-03.log](evidence/web-aria-tree-toggle-workspace-2026-12-03.log)、
+  [web-aria-tree-toggle-include-ignored-2026-12-03.log](evidence/web-aria-tree-toggle-include-ignored-2026-12-03.log)、
+  [test-inventory-web-aria-tree-toggle-2026-12-03.log](evidence/test-inventory-web-aria-tree-toggle-2026-12-03.log)。
+- 真实 Chrome 21 步 smoke **PASS**：在 `collections.html` 折叠 TreeView 后对
+  隐藏 `files#i0` treeitem 执行 DOM `click()`，镜像动作
+  `expand click → collapse click`、`aria-expanded=false → true → false`、
+  可见树项 **2 → 4 → 2**，`document.activeElement` 与镜像焦点始终为
+  `y901-ime` / `files`，Chrome AX 活动后代仍是 `src`。WebGL2/2D 与多纹理
+  批次像素对拍保持 **1.9200% / 1.3646%**（单通道容差 2、阈值 3%）。证据
+  [web-aria-tree-toggle-2026-12-03.log](evidence/cross-platform/web-aria-tree-toggle-2026-12-03.log)。
+- Linux 复验：WSL2 + Xvfb + **llvmpipe**（`LIBGL_ALWAYS_SOFTWARE=1`）11/11 步
+  `EXIT_0`，当轮 Linux workspace **1600 passed / 0 failed / 40 ignored / 229 targets**；<!-- counts-exempt -->
+  `gpu_scene_x11` **4/4**、`protocol_and_resize` **10/10**。证据
+  [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)、
+  [linux-x11-tree-aria-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-tree-aria-gpu-2026-12-03.log)。
+- Web 跨浏览器复验：Firefox 159.0 / WebKit 27.2 均 PASS；treeitem 默认展开/折叠
+  仍只在 Chrome/CDP 覆盖，不把 `ariaActivate=save/1` 当成 treeitem 验证。证据
+  [web-cross-browser-2026-12-03-tree-aria-final.log](evidence/cross-platform/web-cross-browser-2026-12-03-tree-aria-final.log)。
+- 最终检查修掉两处 WebGL 源码守卫缺陷：守卫扫描范围误包住测试模块自身，且仍期待
+  已被借用签名替换的 `*batch`。运行时上传路径未变；`--features webgl` 重新
+  **92 lib + 8 golden**，`--features a11y` **109 lib + 8 golden** 全绿。
+- 最终门禁（本轮）：**GATE OK**，`--include-ignored` 全量 **1720 passed / 0 failed**、<!-- counts-exempt -->
+  clippy 0 警告、像素哈希未变、wasm 499,390 B、audit 在线刷新 0 漏洞；发布就绪
+  自动项全部 PASS，只剩工作区提交、tag 与上传三项授权阻塞。证据
+  [gate-tree-aria-final-online-2026-12-03.log](evidence/gate-tree-aria-final-online-2026-12-03.log)、
+  [release-readiness-tree-aria-final-full-v0.9.0.log](evidence/release-readiness-tree-aria-final-full-v0.9.0.log)。
+
+## 2026-12-03（续一百一十三）：Win32 批次/脏区缓冲复用与诊断开关缓存（工作树）
+
+- Win32 D3D11 的 `build_batches` 不再每帧新建 `Vec<Batch>`：批次规划写入
+  `D3dBackend` 持有的复用缓冲，`image_marks` 变化时只覆盖内容、保留容量。
+  规划逻辑抽成纯函数 `plan_batches`，单测逐项钉死 **图集 gap → 图片批次 →
+  图集 gap** 的顺序、零长度标记不产生空批次，以及容量足够时指针不移动
+  （没有重新分配）。
+- `render_batched_timed` 的脏区遍历直接借用 `self.dirty`，不再每帧 `clone`
+  成临时 `Vec<RectI32>`；整窗与多脏区仍走原有 `draw_scene` 路径，像素哈希
+  不变。`Y901_NO_IMAGE_BATCH`、`Y901_GAMMA_AB`、`Y901_SCISSOR_TEST`、
+  `Y901_SNAPSHOT` 与既有 `Y901_DEBUG_BATCHES` / `Y901_GAMMA` 一致改为
+  `OnceLock` 进程级缓存，热路径不再每帧获取环境块锁。
+- X11 GLES3 的批次统计改在 `batches_iter()` 同一次遍历中累加，不再为了
+  `len()` 收集 `Vec`；新增 Linux-only 源码守卫禁止 `scene.batches()` 回到
+  绘制路径。
+- 验证：Windows 默认测试 **1641 passed / 0 failed / 77 ignored / 229 <!-- counts-exempt -->
+  targets**，`--include-ignored` **1718 passed / 0 failed**，inventory <!-- counts-exempt -->
+  **206 binaries / 1712 tests**；证据 <!-- counts-exempt -->
+  [win32-hotpath-reuse-2026-12-03.log](evidence/win32-hotpath-reuse-2026-12-03.log)、
+  [win32-hotpath-reuse-include-ignored-2026-12-03.log](evidence/win32-hotpath-reuse-include-ignored-2026-12-03.log)。
+  Linux 全量 **1598 passed / 40 ignored / 229 targets**，`scripts/linux-verify.sh` <!-- counts-exempt -->
+  11/11 步 `EXIT_0`（`LIBGL_ALWAYS_SOFTWARE=1` 避开 WSL Mesa D3D12 退出崩溃），
+  证据
+  [linux-verify-hotpath-reuse-llvmpipe-2026-12-03.log](evidence/cross-platform/linux-verify-hotpath-reuse-llvmpipe-2026-12-03.log)。
+  最终门禁 **GATE OK**（在线 audit 刷新成功、0 漏洞；像素哈希
+  `0xF7455CCE7781A864` 与 wasm 499,390 B 未变），发布就绪自动项全部 PASS
+  （在线 `cargo deny`、semver-checks、12/12 打包），只剩工作区提交、tag 与上传
+  三项授权阻塞；证据
+  [gate-hotpath-reuse-final-2026-12-03.log](evidence/gate-hotpath-reuse-final-2026-12-03.log)、
+  [release-readiness-hotpath-reuse-v0.9.0.log](evidence/release-readiness-hotpath-reuse-v0.9.0.log)。
+  本轮仍是未提交工作树，未打 tag、未发布。
+
+## 2026-12-03（续一百一十二）：GPU 批次遍历去分配与在线复验（工作树）
+
+- `GpuScene::batches_iter()` 以状态机直接产生有序批次，不再构造临时 `Vec`；
+  兼容入口 `batches()` 改为 `batches_iter().collect()`，语义保持完全一致。
+- X11 GLES3 与 Web WebGL2 都改走无分配迭代器。X11 之前每帧两次
+  `scene.batches()`、Web 每帧一次；现在只遍历 `image_marks` 与实例切片。
+- 批次顺序回归扩展为逐项比较 `batches_iter()` 与兼容 `Vec` 版本，覆盖
+  图集 gap → 图片批次 → 图集 gap；Web 源码守卫禁止重新引入 `scene.batches()`。
+- 真实 Chrome 21 步 smoke PASS，恢复前后 **1.7038%**、WebGL2/2D **1.9200%**、
+  多纹理页 **1.3646%**，与上一轮完全一致；证据
+  [web-smoke-2026-12-03-batch-iter.log](evidence/web-smoke-2026-12-03-batch-iter.log)。
+  WSL Xvfb + llvmpipe `gpu_scene_x11` **4/4 passed**，证据
+  [linux-x11-batch-iter-2026-12-03.log](evidence/cross-platform/linux-x11-batch-iter-2026-12-03.log)。
+- 最终门禁 **GATE OK**（audit 在线刷新成功、0 漏洞；像素哈希
+  `0xF7455CCE7781A864` 与 wasm 499,390 B 未变），发布就绪自动项全部 PASS
+  （在线 `cargo deny`、semver-checks、12/12 打包），只剩工作区提交、tag 与上传
+  三项授权阻塞。证据
+  [gate-gpu-batch-iter-final-2026-12-03.log](evidence/gate-gpu-batch-iter-final-2026-12-03.log)、
+  [release-readiness-gpu-batch-iter-final-v0.9.0.log](evidence/release-readiness-gpu-batch-iter-final-v0.9.0.log)。
+
+## 2026-12-03（续一百一十一）：X11/Web GPU 实例上传零拷贝（工作树）
+
+- 新增 `y901_render::instances_as_bytes()`：`GpuInstance` 本来就是 `#[repr(C)]`
+  的 96 字节连续 `f32` 布局，现在可以直接借用为 `&[u8]`，不复制、不分配。
+- X11 GLES3 与 Web WebGL2 不再把每个批次逐字段展开到临时 `Vec<f32>`：
+  `glBufferData` / `bufferData` 直接上传实例切片。每个实例少一次 24 个 `f32`
+  的展开拷贝，实例多时同时去掉一帧一整块临时缓冲。
+- 布局测试扩展为验证字节视图与 `GpuInstance` 字段顺序逐位一致，并断言返回指针
+  直接指向原实例内存，防止以后退回复制实现。
+- 验证：`y901-render --lib` **142 passed / 1 ignored**；wasm `webgl` 编译通过； <!-- counts-exempt -->
+  真实 Chrome 21 步 smoke PASS（上下文恢复前后 **1.7038%**、WebGL2/2D
+  **1.9200%**、多纹理页 **1.3646%**，均在单通道容差 2、阈值 3% 内），证据
+  [web-smoke-2026-12-03-zero-copy-instances.log](evidence/web-smoke-2026-12-03-zero-copy-instances.log)；
+  WSL Xvfb + llvmpipe `gpu_scene_x11` **4/4 passed**，证据
+  [linux-x11-zero-copy-instances-llvmpipe-2026-12-03.log](evidence/cross-platform/linux-x11-zero-copy-instances-llvmpipe-2026-12-03.log)。
+  当轮的 audit/deny 在线刷新受网络影响，后续“续一百一十二”已在线复验通过。
+  本轮仍是未提交工作树，未打 tag、未发布。
+
+## 2026-12-03（续一百一十）：Win32 图片纹理跨 D3D11 设备重建（工作树）
+
+- 修复 Win32 设备丢失/重建设备后图片消失：`Gfx::images` 不再整体清空。每张图片现在同时保留
+  完整 RGBA CPU 阴影、原 `TextureId` 与原引用计数；`rebuild` 先释放旧设备的
+  `Texture`/`SRV`，新设备创建后再按原 id 重建 GPU 资源。
+- 控件侧无需感知设备重建：普通 `Image::from_rgba` 与 `Image::from_texture` 共享纹理都继续使用
+  缓存句柄，不会触发重复上传，也不会因旧 id 指向空表而永久空白。单张恢复失败会保留
+  `images_pending_restore`，后续渲染帧继续重试。
+- 代价是 Win32 后端为每张存活图片额外保留一份 `w*h*4` RGBA CPU 阴影；它随引用计数
+  归零与纹理一起释放。`image_cpu_bytes()` 暴露该占用供测试/诊断。
+- 新增 2 条真实 D3D11 回归：同一 `Image` 在强制 `Gfx::rebuild` 前后都采样到原绿色像素；
+  共享纹理重建后引用计数仍为 2、CPU 阴影仍为完整 2×2 RGBA，并在两次 release 后归零。
+- 验证：Windows **1637 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1714 passed / 0 failed**；证据 <!-- counts-exempt -->
+  [win32-image-device-rebuild-2026-12-03.log](evidence/win32-image-device-rebuild-2026-12-03.log)。
+  在线门禁 **GATE OK**（audit 在线刷新成功、0 漏洞；像素哈希与 wasm 体积未变），证据
+  [gate-image-device-rebuild-final-2026-12-03.log](evidence/gate-image-device-rebuild-final-2026-12-03.log)。
+  本轮为工作树修复，未提交 / 未打 tag / 未发布。
+
+## 2026-12-03（续一百零九）：X11 EGL 生命周期、Web 瞬态恢复与多纹理批次（工作树）
+
+- X11 的 EGL current surface/context 生命周期已收口：`destroy + terminate` 后动态调用
+  可选 `eglReleaseThread`，不可用时回退 `eglMakeCurrent(NO_*)`；每帧 `submit`
+  先绑定本窗口自己的 context/surface，`X11GpuBackend::drop` 在删除 GL 资源前
+  切回自身，避免同线程多窗口泄漏 current 资源或串写其他窗口表面。
+- 新增 2 条真实 X11 回归：同进程连续创建/销毁 5 个窗口全部 GPU active；两个窗口
+  同时存在并交替渲染后读取中心像素，A 为绿色、B 为蓝色，证明未串写 surface。
+  WSL2 + Xvfb + llvmpipe 下 `gpu_scene_x11` **4/4 passed**。证据
+  [linux-x11-gpu-batches-final-2026-12-03.log](evidence/cross-platform/linux-x11-gpu-batches-final-2026-12-03.log)。
+- Web 的图片纹理/图集上传瞬态失败不再永久禁用 WebGL 场景；失败后置位
+  `gpu_scene_reupload_pending`，下一帧请求全量图片重传并重试。只有场景
+  shader/program/VAO 等硬失败才禁用。片元 shader 编译失败会释放已创建的
+  顶点 shader；图片尺寸/长度和纹理句柄在缓存前校验，`release_images`
+  前移到图集上传之前，失败帧不丢释放事件。
+- 新增 `www/webgl-batches.html` 与 `y901_start_image_batches()`：红/蓝图片、
+  中间浅色条、底部绿色条与 `user-in` TextInput 稳定产生至少 5 个 GPU 批次。
+  真实 Chrome 实测 `renderer=webgl2 batches=5 drawn=74`，输入
+  `admin -> adminZ`，WebGL2/2D 显著差异 **1.3646%**（单通道容差 2、阈值 3%）。
+  证据
+  [web-smoke-2026-12-03-gpu-batches-final.log](evidence/cross-platform/web-smoke-2026-12-03-gpu-batches-final.log)。
+- 最终验证：Windows **1635 passed / 77 ignored / 229 targets**、 <!-- counts-exempt -->
+  `--include-ignored` **1712 passed**、inventory 与 baseline 已同步； <!-- counts-exempt -->
+  Linux **1597 passed / 40 ignored / 229 targets**，11/11 步 `EXIT_0`； <!-- counts-exempt -->
+  Firefox 159 / WebKit 27.2 PASS；在线门禁 **GATE OK**（audit 在线刷新成功，
+  0 漏洞）。证据
+  [gate-gpu-batches-final-2026-12-03.log](evidence/gate-gpu-batches-final-2026-12-03.log)、
+  [web-cross-browser-2026-12-03-gpu-batches-final.log](evidence/cross-platform/web-cross-browser-2026-12-03-gpu-batches-final.log)。
+
+## 2026-12-03（续一百零八）：三平台实例化 GPU 场景与分层回退（工作树）
+
+- `y901-render::GpuScene` / `GpuCanvas` 已成为平台无关录制层：绘制调用转成
+  96 字节实例（6 个 `vec4`），按字形图集与图片纹理切批；D3D11、X11 EGL/GLES3
+  与 Web WebGL2 共用实例布局和 GLSL 语义。字体解析 / 字形覆盖度仍由 CPU 完成。
+- Linux/X11 新增运行期 `dlopen` EGL/GLES3 路径：首帧惰性创建 surface，尺寸变化
+  重建，GPU 提交失败同一帧丢弃状态并整窗回退 SoftBackend + MIT-SHM/PutImage。
+  WSLg Mesa D3D12 默认禁用，`Y901_ALLOW_WSL_D3D12=1` 显式放行；llvmpipe + Xvfb
+  的真实 `gpu_scene_x11` 用例已通过。
+- Web `webgl` feature 从纹理上屏升级为实例化场景：上传图集脏区、图片纹理和实例
+  缓冲后按批次绘制。WebGL2 上下文不可用回退 Canvas2D；场景 shader/资源失败保留
+  同一上下文的纹理上屏；运行期丢失本帧 CPU + 纹理上屏，恢复后重建全部资源、
+  重传图片纹理并重新进入场景。
+- 探针与 `RenderStats` 增加 GPU 帧、实例、实际绘制实例、批次、图集上传字节、
+  场景就绪/禁用原因及上下文丢失/恢复/重建计数。Web GPU 成功出口保留真实
+  计数器，不再被 CPU 的 `finish()` 清零。
+- Web 视觉验收改为有界比较：真实 Chrome + SwiftShader 实测恢复前后显著差异
+  1.70%、WebGL2/2D 1.92%（单通道容差 2，阈值 3%）；`gpuFrames=5`、
+  157 实例 / 157 绘制 / 1 批次 / 616 B 图集上传、`lost=1 restored=1 rebuilds=1`。
+  证据 [web-smoke-2026-12-03-gpu-scene-cache.log](evidence/cross-platform/web-smoke-2026-12-03-gpu-scene-cache.log)；
+  X11 定向证据
+  [linux-x11-gpu-scene-2026-12-03.log](evidence/cross-platform/linux-x11-gpu-scene-2026-12-03.log)。
+- Firefox 159.0 与 WebKit 27.2 的 Playwright 矩阵同步升级到当前场景口径：两者均实测
+  `renderer=webgl2`、157 实例 / 1 批次、空闲零 GPU 提交、真实输入后回到场景，以及
+  `WEBGL_lose_context` 丢失/恢复/重建 1 次；WebKit 仅保留既有外写系统剪贴板 SKIP。
+  证据 [web-cross-browser-2026-12-03-gpu-scene-cache.log](evidence/cross-platform/web-cross-browser-2026-12-03-gpu-scene-cache.log)。
+- 全部 `www/*.html` 的 JS / WASM / 字体 URL 缓存戳统一为
+  `gpu-scene-20261203`，并用该版本重跑 Chrome 21 步 smoke 与 Firefox/WebKit 矩阵。
+
+> 本文更早日期的 `diff_pixels=0` 记录描述的是尚未实例化的 WebGL2 纹理上屏路径；
+> 2026-12-03 起 GPU 场景使用 SDF/gamma 抗锯齿，视觉验收按上述容差口径执行。
+
+## 2026-12-03（续一百零七）：Win32 原生弹层首切片（历史；X11 已在续一百一十五补齐）
+
+- 新增实验性 `Options::native_popups(true)` 与
+  `UiTree::set_popup_hosting(PopupHosting::NativeWhenClipped)`。默认仍是窗口内
+  Overlay；只有最上层、非模态且自然摆放会越出客户区的浮层请求原生表面。
+- Win32 表面是 owner-owned、无边框、`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
+  的独立 HWND。`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，`WM_GETOBJECT` 被抑制；
+  鼠标 / 滚轮 / 光标事件换算回主窗口客户区坐标后回灌同一棵 `UiTree`。
+  主窗口失焦时关闭原生浮层；创建或渲染失败自动回退窗口内 Overlay。
+- 主窗口布局与索引不复制第二棵树；原生弹层在主窗口渲染时跳过，改由局部
+  `render_native_popup` 绘制，并保持全局命中矩形不变。窗口移动、缩放、主题、
+  字体与 DPI 变化都会重建或同步表面。
+- 验收新增 4 条 UI 契约测试与 2 条 Win32 测试：默认路径不变、仅顶层越界浮层
+  原生化、主窗口不重复绘制、局部软表面像素、真实软渲染窗口与 D3D11 窗口下的
+  样式 / 跨边界几何 / 点击恰一次 / 失焦销毁 / HWND 无残留。
+- 原生表面复用窗口内浮层的“中心缩放 + 淡入”开启动画；真实 `ComboBox` 的
+  15 项列表在 240×180 客户区下完整渲染到局部表面，点击主窗口外的第 11 项仍能
+  回写同一控件并关闭浮层。
+- 完整 UI、runtime 与 Win32 crate 测试通过；受影响 crate
+  `clippy --all-targets --all-features -D warnings` 通过。**当轮** X11 / Web
+  尚未实现原生表面，开启选项仍使用窗口内 Overlay；X11 已在续一百一十五落地
+  独立 `override-redirect` 首切片，Web 仍未实现。改动仍在工作树，未提交 /
+  未打 tag / 未发布。
+- Windows 全量 **1635 passed / 0 failed / 77 ignored / 229 targets**， <!-- counts-exempt -->
+  `--include-ignored` **1712 passed / 0 failed**，test inventory <!-- counts-exempt -->
+  **206 binaries / 1706 tests**。证据 <!-- counts-exempt -->
+  [native-popup-win32-2026-12-03.log](evidence/native-popup-win32-2026-12-03.log)
+  与 [numbers.txt](evidence/numbers.txt)。
+- Linux 全量 **1597 passed / 0 failed / 40 ignored / 229 targets**，11/11 步 <!-- counts-exempt -->
+  `EXIT_0`。证据
+  [linux-verify-gpu-batches-final-2026-12-03.log](evidence/cross-platform/linux-verify-gpu-batches-final-2026-12-03.log)
+  与 [linux-numbers.txt](evidence/linux-numbers.txt)。
+- 完整 Windows 在线门禁 **GATE OK**（1635 passed / 0 failed / 77 ignored； <!-- counts-exempt -->
+  clippy 0 警告、像素哈希未变、wasm release 499,390 B、audit 0 漏洞）；
+  12/12 crate 打包与发布就绪自动项通过。发布就绪脚本的在线 `cargo deny`
+  刷新 RustSec 时被 GitHub 连接重置，改用本地缓存复跑通过。证据
+  [gate-gpu-scene-2026-12-03.log](evidence/gate-gpu-scene-2026-12-03.log)、
+  [packaging-gpu-scene-2026-12-03.log](evidence/packaging-gpu-scene-2026-12-03.log)、
+  [release-readiness-gpu-scene-v0.9.0-offline.log](evidence/release-readiness-gpu-scene-v0.9.0-offline.log)。
+
+## 2026-12-03（续一百零六）：字形缓存与度量热路径（工作树）
+
+- `MyFontEngine` 的三个字形取用热路径（按字符、按相位、按 glyph id + 字号）
+  缓存命中后从“三次查询”降为两次：`contains_key` 命中即 `get_mut`，
+  同一次查询更新 `last_used` 并返回；冷路径光栅化、图集插入与缓存写入语义不变。
+  缓存键仍是 `(GlyphKey, phase, px)`。
+- `advance_of` 的比例字体命中路径不再先计算完全未使用的 `cell_span`；
+  非法 `advance` 仍回退格宽。sized 与 shaped 绘制只复制 `GlyphInfo` 的
+  6 个绘制字段到私有 `GlyphMetrics`，不再每个字符克隆含 3 级 mip 的整份结构。
+- 正确性收口：为测上界临时删除的 SSSE3 透明目标组检查已恢复。任一组存在
+  非不透明像素就整组回退标量 `blend`；`simd_glyph_blit_matches_scalar_reference`
+  继续覆盖不透明/非不透明底并与独立标量参考逐位对拍。最终性能数字来自
+  恢复检查后的安全实现。
+- 同机单线程 5 轮最快值中位数：sized 无裁剪 **1.047ms → 0.920ms（−12.1%）**，
+  带裁剪 **1.045ms → 0.924ms（−11.6%）**；shaped 无裁剪
+  **1.157ms → 1.044ms（−9.8%）**，带裁剪 **1.157ms → 1.051ms（−9.2%）**。
+  相对 §13 最初基线，sized 累计 **1.362/1.365 → 0.920/0.924ms（约 −32%）**，
+  shaped **32.880/33.525 → 1.044/1.051ms（−96.8%/−96.9%，约 31.5–31.9×）**；
+  shaped 单次度量维持约 **0.067µs**。证据
+  [perf-soft-text-glyphcache-2026-12-03-run1..5.log](evidence/perf-soft-text-glyphcache-2026-12-03-run1.log)
+  与 [perf-shaped-text-glyphcache-2026-12-03-run1..5.log](evidence/perf-shaped-text-glyphcache-2026-12-03-run1.log)。
+- Windows 默认 **1617 passed / 0 failed / 76 ignored / 226 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1693 passed / 0 failed**，<!-- counts-exempt --> test inventory
+  **204 binaries / 1687 tests**。<!-- counts-exempt --> 证据
+  [test-count-glyphcache-2026-12-03.log](evidence/test-count-glyphcache-2026-12-03.log)
+  与 [test-include-ignored-glyphcache-2026-12-03.log](evidence/test-include-ignored-glyphcache-2026-12-03.log)。
+- Linux 11/11 步 `EXIT_0`，workspace **1576 passed / 0 failed / 40 ignored /<!-- counts-exempt -->
+  226 targets**；`y901-render --features shaping --lib` 定向
+  **142 passed / 1 ignored**。<!-- counts-exempt --> 证据
+  [linux-verify-glyphcache-2026-12-03.log](evidence/cross-platform/linux-verify-glyphcache-2026-12-03.log)
+  与 [linux-shaping-glyphcache-2026-12-03.log](evidence/cross-platform/linux-shaping-glyphcache-2026-12-03.log)。
+- 完整 Windows 门禁、12/12 crate 打包与发布就绪证据见
+  [gate-soft-text-glyphcache-2026-12-03.log](evidence/gate-soft-text-glyphcache-2026-12-03.log)、
+  [packaging-soft-text-glyphcache-2026-12-03.log](evidence/packaging-soft-text-glyphcache-2026-12-03.log)、
+  [release-readiness-soft-text-glyphcache-v0.9.0.log](evidence/release-readiness-soft-text-glyphcache-v0.9.0.log)。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-03（续一百零五）：软渲染文字 SIMD 行混合（工作树）
+
+- 普通字形贴图新增 x86_64 **SSSE3** 快路：运行时检测 `ssse3`，每轮处理 4 个像素；
+  4 个覆盖率全零时整组跳过，目标 4 像素全不透明时向量化 RGB 混合，其余像素组
+  与尾部回退标量 `blend`。非 x86_64、缺少 SSSE3、粗体及部分透明目标保持原路径，
+  输出与标量参考逐位一致。
+- LUT 改为 `ensure_text_lut()` 原地更新，`draw_text` / `draw_text_sized` /
+  绘制路径直接借用 `self.text_lut`，去掉每次按值返回 1 KiB 数组的复制。
+  `blit_glyph_1to1` 的裁剪区间在每次文本绘制内只换算一次，所有字形复用。
+- 新增 `simd_glyph_blit_matches_scalar_reference`：覆盖不透明/非不透明底、
+  负坐标、分数裁剪、空裁剪、视口边缘、右/下溢出与粗体回退；
+  `simd_blend_covers_every_coverage_value` 逐值覆盖 0..=255 覆盖率并与标量对拍。
+  两条回归在 Windows 与 WSL x86_64 shaping 定向均通过。
+- 同机单线程 5 轮最快值中位数：sized 无裁剪 **1.278ms → 1.047ms（−18.1%）**，
+  带裁剪 **1.280ms → 1.045ms（−18.4%）**；shaped 无裁剪
+  **1.344ms → 1.157ms（−13.9%）**，带裁剪 **1.335ms → 1.157ms（−13.3%）**。
+  相对最初基线，sized 约降至原来的 **76.9%**，shaped 约 **−96.5%（28.4–29.0×）**；
+  单次 shaped 度量维持约 **0.067µs**。`/255` 移位近似实测更慢，已回退。
+  `no-blend` 只用于测量上界，未保留。
+- Windows 默认 **1617 passed / 0 failed / 76 ignored / 226 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1693 passed**，<!-- counts-exempt --> test inventory
+  **204 binaries / 1687 tests**。<!-- counts-exempt -->
+- Linux 11/11 步 `EXIT_0`，workspace **1576 passed / 0 failed / 40 ignored /<!-- counts-exempt -->
+  226 targets**；`y901-render --features shaping --lib` 定向
+  **142 passed / 1 ignored**。<!-- counts-exempt --> 证据
+  [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)
+  与 [linux-shaping-simd-2026-12-03.log](evidence/cross-platform/linux-shaping-simd-2026-12-03.log)。<!-- counts-exempt -->
+- 完整 Windows 门禁、12/12 crate 打包与发布就绪检查的证据分别见
+  [gate-soft-text-simd-2026-12-03.log](evidence/gate-soft-text-simd-2026-12-03.log)、
+  [packaging-soft-text-simd-2026-12-03.log](evidence/packaging-soft-text-simd-2026-12-03.log)、
+  [release-readiness-soft-text-simd-v0.9.0.log](evidence/release-readiness-soft-text-simd-v0.9.0.log)。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-03（续一百零四）：软渲染文字二轮：共享贴图、LUT 与 shaped 布局缓存（工作树）
+
+- `SoftBackend` 的 256 项覆盖率→像素 LUT 改为按前景 RGBA / opacity 的 f32 位模式
+  缓存；相同键直接复用，任一位变化才重建。`draw_text`、`draw_text_sized` 与
+  shaped 绘制共用同一套结果，输出仍由原来的 `pack` 公式逐位生成。
+- 新增 `blit_glyph_1to1`：把裁剪像素中心语义一次换算成整数区间，按行取目标切片
+  与图集切片；普通字形按 4 字节覆盖度步进，粗体保留右侧邻居读取。sized 与
+  shaped 路径不再各自实现逐像素裁剪/图集查询，`opacity` / `clip` / LUT 均提到
+  字形循环之外。
+- shaped 文本增加 **64 槽直接映射布局缓存**，键为完整文本 + 最终字号 f32 位模式；
+  布局坐标相对行首保存，绘制与 `measure_text` 共用 `Arc` 结果。缺字体字节或
+  shaping 失败不缓存并原样回退 cell 路径，碰撞只替换槽位，内存不随文本量增长。
+- 新增回归：`glyph_blit_matches_scalar_reference_across_clips_and_edges`
+  用独立标量参考对拍 4 种落笔位置 × 6 种裁剪 × 普通/粗体；
+  `text_lut_cache_reuses_matching_keys_and_invalidates_on_changes` 锁定 LUT 键；
+  `shaped_layout_cache_reuses_only_exact_text_and_size` 锁定 shaped 缓存不串文本/
+  字号。既有粗体右侧裁剪越界回归继续通过。
+- 同机单线程 5 轮最快值中位数：sized 无裁剪 **1.362ms → 1.290ms（−5.3%）**，
+  带裁剪 **1.365ms → 1.285ms（−5.9%）**；shaped 无裁剪 **32.880ms → 1.328ms**
+  （−96.0%，24.8×），带裁剪 **33.525ms → 1.336ms**（−96.0%）；单次 shaped 度量
+  **0.259ms → 0.067µs**（约 3,800×）。这是热缓存命中数据；新文本/新字号仍需
+  完整 shaping 一次。未保留的 `advance_of` 预计算格宽与 `GlyphInfo` 字段裁剪实验
+  已如实记录在性能文档。
+- Windows 默认 **1615 passed / 0 failed / 76 ignored / 226 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1691 passed**，test inventory **204 binaries / 1685 tests**。<!-- counts-exempt -->
+  Linux 11/11 步 `EXIT_0`，默认 **1574 passed / 0 failed / 40 ignored / <!-- counts-exempt -->
+  226 targets**。<!-- counts-exempt --> Linux `y901-render --features shaping --lib` 定向
+  **140 passed / 1 ignored**。<!-- counts-exempt --> 证据
+  [linux-verify-soft-text-layout-cache-2026-12-03.log](evidence/cross-platform/linux-verify-soft-text-layout-cache-2026-12-03.log)
+  与 [linux-shaping-layout-cache-2026-12-03.log](evidence/cross-platform/linux-shaping-layout-cache-2026-12-03.log)。
+- 完整 Windows 门禁、12/12 crate 打包与发布就绪检查的证据分别见
+  [gate-soft-text-layout-cache-2026-12-03.log](evidence/gate-soft-text-layout-cache-2026-12-03.log)、
+  [packaging-soft-text-layout-cache-2026-12-03.log](evidence/packaging-soft-text-layout-cache-2026-12-03.log)、
+  [release-readiness-soft-text-layout-cache-v0.9.0.log](evidence/release-readiness-soft-text-layout-cache-v0.9.0.log)。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-03（续一百零三）：软渲染文字缓存与按行贴图（工作树）
+
+- `MyFontEngine` 新增 `char → GlyphKey` 完整记忆表（含回退面选择；缺字也缓存
+  `None`，`push_fallback` 时整体清空），以及 `char → advance（字体单位）`
+  的 256 槽原子直映射缓存。旧实现每个字符画一次就重新
+  `ttf_parser::Face::parse` 数次；现在同一字符的键与字宽只解析一次，跨字号按
+  线性换算复用。原子缓存避免 `RefCell` 导致 `MyFontEngine` 从 `Sync` 退化。
+  `cached_advance_matches_the_uncached_formula` 与
+  `fallback_registration_invalidates_cached_missing_keys` 锁定这两条语义。
+- `SoftBackend::draw_text_sized` 把裁剪从逐像素循环提到字形级别，并按行取
+  目标切片与图集切片；普通字形按 4 字节覆盖度步进，粗体保留右侧邻居读取。
+  粗体右邻居读取同时受字形边界与裁剪切片边界约束，回归
+  `bold_sized_text_clipped_on_the_right_does_not_read_past_the_run` 锁定该路径。
+  同时删除每字符一次、结果从未使用的 `cell_span` 调用。
+- 新基准 `soft_text_perf`（800×600、15px 比例字体、38 行 × 3 段 × 76 字符，
+  每帧 8,664 字符）三轮正式复跑：无裁剪 **1.358ms**（4.456 → 1.358，
+  −69.5%），带裁剪 **1.370ms**（5.252 → 1.370，−73.9%）。证据
+  [perf-soft-text-baseline-2026-12-03.log](evidence/perf-soft-text-baseline-2026-12-03.log)
+  与 [run1](evidence/perf-soft-text-final-2026-12-03-run1.log) /
+  [run2](evidence/perf-soft-text-final-2026-12-03-run2.log) /
+  [run3](evidence/perf-soft-text-final-2026-12-03-run3.log)。
+- Windows 全量 **1612 passed / 0 failed / 76 ignored / 226 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1688 passed**，test inventory **204 binaries / 1682 tests**。<!-- counts-exempt -->
+- 完整 Windows 门禁 **GATE OK**：fmt / 计数 / inventory / clippy / 像素哈希 / wasm /
+  missing_docs / rustdoc / doc 数字全部通过；audit 在线刷新成功，**0 漏洞**、
+  7 条允许 warning。像素哈希 `0xF7455CCE7781A864` 未变、
+  wasm release 499,390 B。证据
+  [gate-soft-text-layout-cache-2026-12-03.log](evidence/gate-soft-text-layout-cache-2026-12-03.log)
+  （5,286 B）。
+- Linux 11/11 步 `EXIT_0`，workspace **1574 passed / 0 failed / 40 ignored / <!-- counts-exempt -->
+  226 targets**；golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest、<!-- counts-exempt -->
+  workspace clippy 均通过。证据
+  [linux-verify-soft-text-layout-cache-2026-12-03.log](evidence/cross-platform/linux-verify-soft-text-layout-cache-2026-12-03.log)
+  （8,706 B）与 [linux-numbers.txt](evidence/linux-numbers.txt)。<!-- counts-exempt -->
+- 12/12 crate 可打包，证据
+  [packaging-soft-text-layout-cache-2026-12-03.log](evidence/packaging-soft-text-layout-cache-2026-12-03.log)
+  （931 B）。发布就绪自动项全 PASS，证据
+  [release-readiness-soft-text-layout-cache-v0.9.0.log](evidence/release-readiness-soft-text-layout-cache-v0.9.0.log)
+  （2,084 B）；`BLOCKED` 仅剩未提交工作树、`v0.9.0` tag 与 crates.io 上传。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-03（续一百零二）：TextArea 断词回扫消除与 ASCII 字节快路径（工作树）
+
+- 软换行遇到词边界回退时，不再从 `cut` 到 `abs` 重新逐字符量宽，而是维护
+  `since_break_w` 直接复用跨断点段的累计宽度；浮点累计顺序保持不变。
+  比例字体 `i=4px` / `W=16px` 的 6 段断行回归
+  `word_wrap_keeps_segment_widths_without_rescan` 锁定边界。
+- 纯 ASCII 逻辑行改为遍历 `as_bytes()` 并按字节下标查宽度缓存，去掉主循环逐字符
+  UTF-8 解码；含非 ASCII 的行仍走 `char_indices()` 与原 `measure_text` 路径。
+  密码模式继续使用 `*` 掩码宽度。
+- 同一 20k 逻辑行 / 60,001 可视行基准正式复跑三轮：
+  **4.3653 / 4.2851 / 4.5321ms**，中位数 **4.3653ms**，较续一百的
+  **6.5257ms** 再降 **33.1%**；行定位 **16–18ns**。证据
+  [perf-textarea-large-document-final2-2026-12-03.log](evidence/perf-textarea-large-document-final2-2026-12-03.log)。
+- Windows 全量 **1610 passed / 0 failed / 74 ignored / 225 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1684 passed**，test inventory **203 binaries / 1678 tests**。<!-- counts-exempt -->
+- 完整 Windows 门禁 **GATE OK**：fmt / 计数 / inventory / clippy / 像素哈希 / wasm /
+  missing_docs / rustdoc / doc 数字全部通过；audit 刷新因网络失败改用 **0.1 天**
+  缓存库，**0 漏洞**、7 条允许 warning。像素哈希 `0xF7455CCE7781A864` 未变、
+  wasm release 499,390 B。证据
+  [gate-textarea-large-doc-round2-2026-12-03.log](evidence/gate-textarea-large-doc-round2-2026-12-03.log)
+  （5,753 B）。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-03（续一百零一）：TextArea 大文档排版与行定位优化（工作树）
+
+- `TextArea::line_index_of_byte` 从逐可视行线性扫描改为按行尾 `partition_point`
+  二分。20k 逻辑行 / 60,001 可视行基准中，单次行定位从 **8.648µs** 降到 **16ns**
+  （≈540×）。按 `end` 而非 `start` 二分，保持“软换行点与换行符归上一行”的旧语义；
+  `line_index_matches_linear_scan_at_every_byte` 对 ASCII、中文、空行、软换行与
+  `wrap(false)` 的每个字节位置逐一对拍。
+- `relayout_with` 在同一轮排版内缓存 128 个 ASCII 字符宽度，避免对每个字符重复调用
+  `TextMetrics::measure_text`。20k 逻辑行 release 重排从 **13.7769ms** 降到
+  **6.5257ms**（−52.6%，2.11×）；`ascii_width_cache_keeps_proportional_glyph_widths_distinct`
+  用 `i=4px` / `W=16px` 的比例字体防止错误合并。缓存只在单次重排内有效，
+  密码模式仍使用掩码宽度，非 ASCII 继续走真实度量。
+- 可视行 `Vec<VisLine>` 改为复用容量；该单项在 60k 行墙钟基准中无可测收益
+  （噪声内），但去掉了扩容级联拷贝，由 `relayout_reuses_visual_line_capacity` 锁定。
+  基准证据：
+  [baseline](evidence/perf-textarea-large-document-baseline-2026-12-03.log) /
+  [final](evidence/perf-textarea-large-document-final-2026-12-03.log)。
+- 当轮 Windows 全量 **1609 passed / 0 failed / 74 ignored / 225 targets**，
+  `--include-ignored` **1683 passed**，test inventory **203 binaries / 1677 tests**。<!-- counts-exempt -->
+- 完整 Windows 在线门禁 **GATE OK**：fmt / 计数 / inventory / clippy / 像素哈希 /
+  wasm / missing_docs / rustdoc / doc 数字 / audit 全部通过；0 漏洞、7 条允许 warning。
+  像素哈希 `0xF7455CCE7781A864` 未变、wasm release 499,390 B。证据
+  [gate-textarea-layout-perf-2026-12-03.log](evidence/gate-textarea-layout-perf-2026-12-03.log)。
+- Linux 全量 11/11 步 `EXIT_0`，workspace **1568 passed / 0 failed / 38 ignored /<!-- counts-exempt -->
+  225 targets**；golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest、<!-- counts-exempt -->
+  workspace clippy 均通过。证据
+  [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)
+  与 [linux-numbers.txt](evidence/linux-numbers.txt)。该路径日志后来被同日复跑
+  覆盖（1569 → 1571）；当轮原始计数为 1568。<!-- counts-exempt -->
+- 修复 `check-release-readiness.ps1` 的 `-Online` 参数 splat：单元素数组写在
+  `if` 表达式里会被 PowerShell 展开成字符串，导致 `check-packaging.ps1` 以
+  “argument name is not valid” 假失败。现在先建空数组再显式赋值，并在失败时保留
+  子脚本最后 8 行输出。
+- 12/12 crate 可打包，证据
+  [packaging-textarea-layout-perf-2026-12-03.log](evidence/packaging-textarea-layout-perf-2026-12-03.log)
+  （931 B）。发布就绪自动项全 PASS，证据
+  [release-readiness-textarea-layout-perf-v0.9.0.log](evidence/release-readiness-textarea-layout-perf-v0.9.0.log)
+  （1,979 B）；`BLOCKED` 仅剩未提交工作树、`v0.9.0` tag 与 crates.io 上传。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-03（续一百）：行号槽整行选择、rev_snapshot 与发布数字工具收口（工作树）
+
+- `TextArea` 行号槽从“落到行首”升级为按**逻辑行**选择：单击选中完整行、拖拽跨行
+  扩选；选区包含行尾换行符，末行没有实际换行符时止于文末；软换行续行位置映射回
+  所属逻辑行，双击行号不降级为选词，槽左侧内边距不误命中。新增 5 条回归，
+  TextArea 定向 **39/39**、`cargo test -p y901-widgets` **179 passed**。<!-- counts-exempt -->
+- `UiTree::rev_snapshot` 预分配节点索引容量，并在框架 revision 表为空时跳过逐节点
+  哈希查询；11k 节点实测从 17.8ms 降到约 10.5ms。ignored 性能用例改为三轮取最快值、
+  阈值 20ms，仍能拦截 O(n²) 的秒级退化。
+- 修复 `sync-doc-numbers.ps1` 在 `--include-ignored` 一轮失败时写入**半截通过数**的
+  问题：并行失败会自动用 `--test-threads=1` 重试，串行仍失败则中止且不修改文档与
+  `numbers.txt`。
+- Windows 全量 **1606 passed / 0 failed / 73 ignored / 225 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1679 passed**，test inventory **203 binaries / 1673 tests**。<!-- counts-exempt -->
+- 完整 Windows 门禁 **GATE OK**：fmt / 计数 / inventory / clippy / 像素哈希 / wasm /
+  missing_docs / rustdoc / doc 数字 / audit 全部通过；audit 在线运行，0 漏洞、
+  7 条允许的 warning（6 条 unmaintained + `pin-project-lite` yanked）。像素哈希
+  `0xF7455CCE7781A864` 未变、wasm release 499,390 B。证据
+  [gate-textarea-line-select-2026-12-03.log](evidence/gate-textarea-line-select-2026-12-03.log)
+  （5,589 B）。
+- Linux 全量复验 11/11 步 `EXIT_0`，workspace **1565 passed / 0 failed / 37 ignored /<!-- counts-exempt -->
+  225 targets**；golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest、<!-- counts-exempt -->
+  workspace clippy 均通过。证据
+  [linux-verify-textarea-line-select-2026-12-03.log](evidence/cross-platform/linux-verify-textarea-line-select-2026-12-03.log)
+  （10,940 B）与 [linux-numbers.txt](evidence/linux-numbers.txt)。<!-- counts-exempt -->
+- 12/12 crate 可打包，证据
+  [packaging-textarea-line-select-2026-12-03.log](evidence/packaging-textarea-line-select-2026-12-03.log)
+  （931 B）。发布就绪自动项全 PASS，证据
+  [release-readiness-textarea-line-select-v0.9.0.log](evidence/release-readiness-textarea-line-select-v0.9.0.log)
+  （2,082 B）；`BLOCKED` 仅剩未提交工作树、`v0.9.0` tag 与 crates.io 上传。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-02（续九十九）：TextArea 自动缩进、行号槽、翻页、水平滚动与同帧命中修复（工作树）
+
+- `TextArea` 新增 `auto_indent(true)` / `set_auto_indent(bool)`：回车继承当前
+  逻辑行的前导空格与制表符，默认关闭；不做括号配对或语法感知缩进，保持控件语义
+  可预测，复杂缩进策略仍由应用层接管。
+- 新增 `line_numbers(true)` / `set_line_numbers(bool)` / `line_number_gutter_width()`：
+  只给逻辑行编号，软换行续行不重复；槽宽随位数增长；正文、光标、选区、IME 候选点
+  与点击命中共用同一槽偏移，点击行号槽落到对应可视行行首。
+- 新增 `PageUp` / `PageDown`：按可视高度整页移动并保持目标列，`Shift` 扩展选区；
+  文档首尾自动钳制。新增 `Ctrl+Home` / `Ctrl+End`：直接跳到文首/文末，
+  `Ctrl+Shift+Home/End` 保留锚点扩展选区。
+- 新增 `wrap(false)` / `set_wrap(bool)` 与 `scroll_x`：关闭软换行后每条逻辑行
+  保持单行，超宽内容横向滚动；`Shift+滚轮` 可直接横滚。光标可见性、点击命中、
+  选区与 IME 候选点共用同一横向偏移，渲染裁剪仍从行号槽右侧开始。
+- 排版重构为 `relayout_with(width_of)`，并新增 `relayout_cached()`：同一帧内
+  “编辑 → 点击/方向键”先用缓存格宽重建行表，下一次渲染再用真实 `TextMetrics`
+  校准；渲染不再每帧克隆整份编辑文本。
+- 累计新增 12 条回归：空格/制表符自动缩进、默认关闭、回车后未渲染立即点击新行、
+  行号槽命中偏移、点击行号槽落到行首、续行不重复编号且行号在正文左侧、
+  位数增长时槽宽增长、整页移动/扩选、文首文末跳转/扩选、不换行保持单行/
+  横滚后命中/Shift+滚轮。TextArea 定向 **34/34**，`cargo test -p y901-widgets`
+  **174 passed**，clippy `-D warnings`<!-- counts-exempt -->
+  通过。<!-- counts-exempt -->
+- Windows 全量复测 **1601 passed / 0 failed / 73 ignored / 225 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1674 passed**，test inventory **203 binaries / 1668 tests**。<!-- counts-exempt -->
+  证据 [numbers.txt](evidence/numbers.txt) 与
+  [test-inventory.txt](evidence/test-inventory.txt)。<!-- counts-exempt -->
+- 完整 Windows 门禁 **GATE OK（在线 audit）**：fmt / 计数 / inventory / clippy /
+  像素哈希 / wasm / missing_docs / doc 数字 / audit 全部通过；像素哈希
+  `0xF7455CCE7781A864` 未变、wasm release 499,390 B、audit 0 漏洞
+  （6 条允许的 unmaintained 警告）。证据
+  [gate-textarea-hscroll-2026-12-02.log](evidence/gate-textarea-hscroll-2026-12-02.log)
+  （5,486 B）。
+- Linux 用 `scripts/wsl-linux-verify.ps1 -Full -IsolatedTarget` 全量复验：
+  Linux 侧 11 步全部 `EXIT_0`，workspace **1560 passed / 0 failed / 37 ignored /<!-- counts-exempt -->
+  225 targets**（新增 12 条 TextArea 测试）；golden 37、real_window 23+2 ignored、<!-- counts-exempt -->
+  AT-SPI 59+1 doctest、workspace clippy 均通过。证据
+  [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)
+  （10,024 B）与 [linux-numbers.txt](evidence/linux-numbers.txt)。<!-- counts-exempt -->
+- 12/12 crate 可打包，证据
+  [packaging-textarea-hscroll-2026-12-02.log](evidence/packaging-textarea-hscroll-2026-12-02.log)
+  （917 B）。发布就绪自动项全 PASS；`BLOCKED` 仅剩未提交工作树、`v0.9.0` tag
+  与 crates.io 上传。证据
+  [release-readiness-textarea-hscroll-v0.9.0.log](evidence/release-readiness-textarea-hscroll-v0.9.0.log)
+  （2,030 B）。
+- 改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-02（续九十八）：浮层光标遮挡与祖先链统一（工作树）
+
+- 浮层分支不再从 `popup_hit` 返回的“最深节点”开始递归。旧路径看不到浮层
+  祖先，导致子节点为 `Default`、浮层根声明 `Pointer` 时错误返回箭头。现在先用
+  `popup_at` 选中视觉最上层浮层，再从浮层根按“后画优先”单趟递归：命中子树后
+  只回退该链上的祖先，被遮挡兄弟不再贡献光标。
+- 递归仍然零分配、无路径 `Vec`；普通树继续走 `paint_order + parent` 固定栈。
+  新增 `cursor_at_popup_ignores_covered_sibling`，同一用例后半段验证浮层根光标
+  可被子节点继承；`cursor_layers` 现为 10 条全通过。
+- 主树 10k 基准复跑无回退：`cursor_at` **6.7µs avg / 6.5µs p50 /
+  7.1µs p95**，同树 MouseMove 6.7µs avg。证据
+  [perf-cursor-popup-chain-2026-12-02.log](evidence/perf-cursor-popup-chain-2026-12-02.log)
+  （460 B）。
+- 最终 Windows 门禁 **GATE OK（在线 audit）**：
+  **1589 passed / 0 failed / 73 ignored / 225 targets**，`--include-ignored`<!-- counts-exempt -->
+  **1662 passed**，inventory **203 binaries / 1656 tests**；<!-- counts-exempt -->
+  clippy 0 警告、像素哈希
+  `0xF7455CCE7781A864` 未变、wasm release 499,390 B、audit 0 漏洞。证据
+  [gate-cursor-popup-2026-12-02.log](evidence/gate-cursor-popup-2026-12-02.log)
+  （5,520 B）。<!-- counts-exempt -->
+- 性能门禁 **PERF GATE: OK**（6/6），证据
+  [perf-gate-cursor-popup-2026-12-02.log](evidence/perf-gate-cursor-popup-2026-12-02.log)
+  （3,115 B）。12/12 crate 可打包，证据
+  [packaging-cursor-popup-2026-12-02.log](evidence/packaging-cursor-popup-2026-12-02.log)
+  （931 B）。发布就绪自动项全 PASS；`BLOCKED` 仅剩未提交工作树、`v0.9.0` tag
+  与 crates.io 上传。证据
+  [release-readiness-cursor-popup-v0.9.0.log](evidence/release-readiness-cursor-popup-v0.9.0.log)
+  （2,061 B）。改动仍未提交、未打 tag、未发布。
+
+## 2026-12-02（续九十七）：光标命中从全树递归改为命中链（工作树）
+
+- `UiTree::cursor_at` 不再递归整棵树逐节点调用 `is_open` / `clip` / `rect` /
+  `cursor_at`。现在先复用 `paint_order` 的稠密命中选择最上层节点，再只沿
+  `parent` 链从命中节点向根找最近的**非 Default** 光标；常规深度（≤32）
+  使用固定栈，不再为每次鼠标移动分配路径。
+- 语义同时收紧：被顶层节点遮住的兄弟节点不再贡献光标，避免“显示手型、
+  点击却命中一个不响应控件”。子节点默认光标时仍会继承最近祖先声明
+  （例如 SplitView 分隔条）。新增 3 条回归：
+  `cursor_at_ignores_covered_sibling`、`cursor_at_inherits_from_nearest_ancestor`
+  与 40 层深树 `cursor_at_handles_depth_beyond_fixed_stack`。
+- 新增墙钟基准 `perf_bench::bench_cursor_and_mousemove_10k`（10k 叶子，
+  500 次采样，release）：`cursor_at` 从 **39.0µs avg / 38.6µs p50**
+  降到 **6.7–7.3µs avg / 6.5–6.8µs p50**；同树 `MouseMove` 保持
+  6.5–7.1µs。证据
+  [perf-cursor-hit-path-2026-12-02.log](evidence/perf-cursor-hit-path-2026-12-02.log)
+  （1,031 B，3 轮）。
+- 当轮完整 UI 测试、`cursor_layers` 9 条、`popup_hit` / widgets cursor 定向用例
+  与 clippy `-D warnings` 均通过。Linux 已用
+  `scripts/wsl-linux-verify.ps1 -Full -IsolatedTarget` 复验：11 步全部
+  `EXIT_0`，当轮 Linux workspace **1547 passed / 0 failed / 37 ignored / 225 targets**，
+  golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest、workspace clippy
+  均通过。证据
+  [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)
+  （9,981 B）与 [linux-numbers.txt](evidence/linux-numbers.txt)。
+- 当轮最终 Windows 门禁 **GATE OK（CACHED DB 0.2d; offline audit）**：1588 passed /
+  0 failed / 73 ignored；clippy 0 警告；像素哈希 `0xF7455CCE7781A864` 未变；
+  wasm release 499,390 B；audit 0 漏洞（6 条允许的 unmaintained 警告）。证据
+  [gate-cursor-hit-path-2026-12-02.log](evidence/gate-cursor-hit-path-2026-12-02.log)
+  （6,320 B）。性能门禁 **PERF GATE: OK**，证据
+  [perf-gate-cursor-hit-path-2026-12-02.log](evidence/perf-gate-cursor-hit-path-2026-12-02.log)
+  （3,115 B）。
+- 12/12 crate 可打包，证据
+  [packaging-cursor-hit-path-2026-12-02.log](evidence/packaging-cursor-hit-path-2026-12-02.log)
+  （931 B）。发布就绪检查自动项全部通过；`BLOCKED` 仅剩工作区未提交、
+  `v0.9.0` tag 与 crates.io 上传。证据
+  [release-readiness-cursor-hit-path-v0.9.0-final.log](evidence/release-readiness-cursor-hit-path-v0.9.0-final.log)
+  （2,061 B）。
+- 当轮工作区默认测试计数为 **1588 passed / 0 failed / 73 ignored / 225 targets**，
+  当轮 `--include-ignored` **1661 passed / 0 failed**；test inventory
+  **203 binaries / 1655 tests**。改动仍在工作树，未提交、未打 tag、未发布。
+
+## 2026-12-02（续九十六）：事件派发热路径零分配（工作树）
+
+- `UiTree` 现在复用三块事件缓冲：`path_buf`（命中路径）、`target_buf`
+  （`EventCtx::target`）与 `focus_buf`（`EventCtx.focus` 快照）。`path_of_into`
+  直接写入缓冲；悬停比较先用 `&str` 借用判断，只有目标真的变化才构造 `String`。
+  每次派发结束时把 target / focus 容量归还，下一次只覆盖内容。
+- 删除了 `dispatch` 里为脏区而额外构造的 `target_id`。Relayout / Redraw 的
+  脏区统一在 `finish_dispatch` 内按 `relayout_from → target` 落实；广播事件
+  仍用 `broadcast_rects` 局部标脏，无目标时才回退整窗。
+- `MouseMove` 的**同一坐标命中扫描从两次降为一次**：悬停跟踪与正式派发共享
+  `raw_hit_index` 结果，Modal 门禁在悬停前后各按当前状态检查，避免 Enter/Leave
+  期间开关模态导致语义变化。
+- 语义待检查集合先 `contains` 再插入，同一 MouseMove 目标不再克隆；动画请求
+  仍按需持有目标 id。
+- `perf_dispatch_alloc` 实测（100 节点树，1000 次事件）：
+
+| 场景 | 优化前 | 优化后 |
+|---|---:|---:|
+| 键盘 dispatch | 0.00 | **0.00** |
+| 同位置 MouseMove（目标不变） | 6.00 | **0.00** |
+| 空白处 MouseMove | 6.00 | **0.00** |
+| 有焦点 MouseMove | 1.00（专项基线） | **0.00** |
+
+  证据 [perf-dispatch-alloc-zero-2026-12-02.log](evidence/perf-dispatch-alloc-zero-2026-12-02.log)（814 B）。
+- 基准断言从“分配次数 > 0 证明计数器接通”收紧为“平均每事件少于 1 次”；
+  新增“已有焦点时的 MouseMove”用例，防止焦点快照重新引入固定分配。
+- `cargo test -p y901-ui` 全绿；完整 `scripts/perf-gate.ps1 -NoEnforce` **PERF GATE: OK**
+  （grid 0.825 ms / placement 1.920 ms，11,111 节点布局 859.5 µs，
+  均在 release 预算内；本次改动不在布局路径上）。证据
+  [perf-gate-optimized-2026-12-02.log](evidence/perf-gate-optimized-2026-12-02.log)。
+- 改动仍在工作树，未提交、未打 tag、未发布；发布仍需显式授权。
+
+## 2026-12-02（续九十五）：0.9.0 终端扩展归并（工作树）
+
+- 终端内核整体迁入既有 `y901-extras`，不新增 `y901-terminal`：
+  `Grid` / `Row` / `Cell` / `CellStyle` / reflow / scrollback 从 `y901-core`
+  移到 `y901-extras::grid`；VT 解析、PTY、选区与 `TerminalWidget` 继续留在同一 crate。
+  `y901-extras` 仍是唯一需要长期维护的可选子系统扩展 crate。
+- `y901-core` 只保留通用原语：`interval::IntervalSet` 与 `text::char_width`。
+  渲染层、Win32 后端与相关测试统一改用 `y901_core::char_width`，纯 GUI 路径不再引用
+  终端 `Grid`。
+- `y901` 门面新增显式 feature：
+  `terminal = ["dep:y901-extras"]`，并保留兼容别名 `extras = ["terminal"]`。
+  `y901::terminal` / `y901::extras` 只在启用 feature 后存在；默认依赖树不含
+  `y901-extras`、`portable-pty`、`crossbeam-channel` 或 `filedescriptor`。
+- 元数据同步收口：`y901` keywords 改为通用 GUI 语义，`y901-core` 改为
+  layout/unicode，`y901-shell` 移除 `terminal` keyword 与 command-line category；
+  终端关键词只保留在 `y901-extras`。
+- 新增结构测试与 CI 守卫：默认门面不得出现终端依赖，通用 crate manifest 不得引用
+  `y901-extras` / `portable-pty` / `crossbeam-channel`；显式 `terminal` feature 时
+  必须仍能解析到 PTY。wasm32 校验覆盖默认门面、`a11y` 与 `terminal` 三种组合。
+- Windows 当轮默认 workspace **1585 passed / 0 failed / 72 ignored / 225 targets**；
+  `--include-ignored` **1657 passed / 0 failed**；<!-- counts-exempt --> test inventory
+  **203 binaries / 1651 tests**。测试增量来自 Grid 迁移、`char_width` 与门面/依赖图守卫。<!-- counts-exempt -->
+- 当轮 Linux 全量验收 11 步全部 `EXIT_0`：workspace **1544 passed / 0 failed / 35 ignored /
+  225 targets**；golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest、<!-- counts-exempt -->
+  Linux workspace clippy 均通过。证据
+  [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)
+  （8,464 B，`EXIT=0`）与 [linux-numbers.txt](evidence/linux-numbers.txt)。
+- Web 21 步真实 Chrome smoke **PASS**：WebGL2 与同页 2D、以及上下文丢失/恢复前后
+  均 `diff_pixels=0`；Tick `ticks=22(+16) frames=+16 uploads=+16 period=16ms`；
+  debug 轨迹 `trace-cap=64 trace-evict=OK trace-clear=OK`。证据
+  [web-smoke-2026-12-02-terminal-split.log](evidence/cross-platform/web-smoke-2026-12-02-terminal-split.log)
+  （19,822 B）。重建后的 `www/pkg` / `pkg-a11y` / `pkg-webgl` wasm 体积分别为
+  **801,494 / 993,966 / 826,725 B**。
+- Firefox 159.0 与 WebKit 27.2 Playwright 矩阵 **PASS**：交互、ARIA/Tab、多实例、
+  Fullscreen、WebGL2 丢失/恢复均通过；WebKit 仅保留既定的框架外写系统剪贴板
+  `SKIP`。证据
+  [web-cross-browser-2026-12-02-terminal-split.log](evidence/cross-platform/web-cross-browser-2026-12-02-terminal-split.log)
+  （6,675 B）。
+- 当轮最终 Windows 门禁 **GATE OK（在线 audit）**：
+  **1585 passed / 0 failed / 72 ignored**；<!-- counts-exempt --> clippy 0 警告；像素哈希
+  `0xF7455CCE7781A864` 未变；wasm release 499,390 B；audit 0 漏洞
+  （6 条允许的 unmaintained 警告）。证据
+  [gate-terminal-split-final-2026-12-02.log](evidence/gate-terminal-split-final-2026-12-02.log)
+  （5,528 B）。本改动尚未提交、打 tag 或发布。
+- 发布包检查 **12/12 crate 均可打包**；`y901-extras` 19 files / 185.4 KiB
+  （压缩 57.4 KiB），`y901` 7 files / 69.2 KiB（压缩 23.0 KiB）。证据
+  [packaging-terminal-split-final-2026-12-02.log](evidence/packaging-terminal-split-final-2026-12-02.log)
+  （931 B）。
+- 完整 `check-release-readiness.ps1` 自动项全部通过；`BLOCKED` 只剩工作区未提交、
+  `v0.9.0` tag 与 crates.io 上传。证据
+  [release-readiness-v0.9.0-rc.log](evidence/release-readiness-v0.9.0-rc.log)
+  （2,061 B）。
+
+## 2026-12-02（续九十四）：Web 上屏通道优化（工作树）
+
+- 2D 回退路径的 BGRA→RGBA 交换改为 `chunks_exact(4)` 分块逐字节读写，
+  alpha 与行序不动，并补强了 RGB 通道断言的单测。先尝试的 32 位位运算
+  变体在宿主机与 Node/V8 wasm32 上都更慢，已撤回：1920×1080×200 帧下，
+  分块版为 **0.690ms/帧 / 1.399ms/帧**，32 位版为 **1.054 / 1.452ms/帧**。
+  微基准脚本 `scripts/web-bgra-swap-bench.ps1` 可在两个目标上复现，证据
+  [web-bgra-swap-microbench-2026-12-02.log](evidence/web-bgra-swap-microbench-2026-12-02.log)
+  （1,081 B）。
+- WebGL2 路径不再做 CPU 通道转换：`Present` 直接把软后端的原始 BGRA 交给
+  `texImage2D` / `texSubImage2D`，片元着色器输出
+  `vec4(c.b, c.g, c.r, c.a)`。因此 WebGL2 的 `pixel_convert` 真实为 0，
+  也省掉了整张 `scratch` 的填充；`damage_rects` 仍在原始 BGRA 上比较，
+  `last_bgra` 语义不变。
+- 真实 Chrome 完整 21 步 smoke **PASS**：WebGL2 首帧 `full`、空帧 `skip`、
+  输入帧 `rects:1`，上下文丢失/恢复 `lost=1 restored=1 rebuilds=1`，恢复帧
+  `full`；WebGL2 与同页 2D 逐像素对拍 **`diff_pixels=0`**，
+  恢复前后也 **`diff_pixels=0`**。2D 路径的 debug 页、Tick、ARIA 等全部无回归。
+  证据
+  [web-smoke-2026-12-02-bgra-swizzle.log](evidence/cross-platform/web-smoke-2026-12-02-bgra-swizzle.log)
+  （19,822 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）。
+- Firefox 159 与 WebKit 27.2 的 Playwright 矩阵同轮 **PASS**：两者都真实触发
+  WebGL2 上下文丢失 / 恢复与资源重建（`webglRebuilds=1`），WebKit 仅保留既定的
+  “框架写系统剪贴板”SKIP。证据
+  [web-cross-browser-2026-12-02-bgra-swizzle.log](evidence/cross-platform/web-cross-browser-2026-12-02-bgra-swizzle.log)
+  （6,599 B）。
+- 所有 `www/*.html` 的 wasm / JS 缓存戳统一为 `bgra-swizzle-20261202`。
+  `www/debug.html` 的 500ms 自动刷新改为静默更新状态行，避免覆盖“trace 已清空”
+  等用户操作反馈；真实点击清空按钮的断言恢复为 `trace-clear=OK`。
+- `y901-backend-web` 默认 **86 lib + 8 golden**、`--features webgl`
+  **89 lib + 8 golden** 全通过；`cargo clippy --all-features -D warnings` 通过。
+  工作树 wasm 体积：`pkg` **798,367 B**、`pkg-a11y` **992,023 B**、
+  `pkg-webgl` **821,712 B**。
+- 完整门禁 **GATE OK (CACHED DB 0.7d; offline audit)**：1578 passed / 0 failed / <!-- counts-exempt -->
+  71 ignored；
+  clippy 0 警告；像素哈希不变；wasm release 499,390 B；audit 0 漏洞
+  （6 条允许的 unmaintained 警告）。日志
+  `target/gate-2026-12-02-bgra-final.log`（5,395 B）。
+- 本改动仍在工作树，尚未升版本 / 发布；`0.8.0` 仍是当前发布版。
+
+## 2026-12-02（续九十三）：Web 调试事件 / 命令轨迹（工作树）
+
+- `EventProbeState` 新增容量 64 的环形轨迹：记录 keydown / repeat / keyup、
+  text / compose（仅字符数）、wheel、mouse down / up、enter / leave、focus、
+  resize、语义树 action，以及 Host 实际收到的节点 / 应用命令。高频
+  `MouseMove` / `Tick` 明确不写入，累计计数仍由原探针字段提供；detail 截断到
+  180 字符，避免巨型参数撑爆快照。
+- 统一调试快照新增 `hostEvents.traceCapacity` / `traceTotal` / `trace`。
+  轨迹条目含单调 `seq`、`category`（`event` / `command`）、`name`、`detail`；
+  `traceTotal` 在清空后继续累计。新增 wasm 导出
+  `y901_debug_clear_trace()` / `y901_debug_clear_trace_for(id)`，只清轨迹，
+  不清事件计数、最近命令或语义树。
+- `www/debug.html` 新增 `Recent trace` 卡片（最近 12 条、容量与累计数）和
+  “清空 trace”按钮；Console 补 `y901Dev.trace()` / `y901Dev.clearTrace()`。
+- 所有 `www/*.html` 的 pkg / wasm 缓存戳统一为 `debug-trace-20261202`，避免
+  浏览器继续命中旧产物；`scripts/web-build.ps1` 的必需导出清单加入
+  `y901_debug_clear_trace_for`。后续上屏优化轮已再次统一改为
+  `bgra-swizzle-20261202`。
+- CDP `debug` 模式断言 `trace` 数组与容量、真实滚轮进入 `event/wheel`、
+  `save` action 进入 `command/save`，并点击页面按钮确认轨迹归零且状态提示
+  已清空；另外连续派发 `capacity + 12` 次合法 action，确认轨迹稳定在 64 条、
+  最早条目被淘汰且 `seq` 连续单调。
+- `cargo fmt --all -- --check`、wasm32 `cargo clippy -p y901-shell -- -D warnings`
+  与 `cargo test -p y901-shell` 均通过（8 lib + 30 集成测试，0 failed）。
+- 真实 Chrome 完整 21 步 smoke **PASS**：debug 步骤实测
+  `trace-cap=64 trace-evict=OK trace-clear=OK`，其余渲染 / 输入 / ARIA /
+  WebGL2 / Tick 无回归；
+  证据
+  [web-smoke-2026-12-02-trace.log](evidence/cross-platform/web-smoke-2026-12-02-trace.log)
+  （19,750 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）。
+- 完整门禁 **GATE OK**（1578 passed / 0 failed / 71 ignored；clippy 0 警告；<!-- counts-exempt -->
+  像素哈希 `0xF7455CCE7781A864` 未变；audit 0 漏洞），日志
+  `target/gate-2026-12-02-trace.log`（4,928 B）。文档 / 脚本收尾后，
+  `gate.ps1 -SkipTest` 的 fmt、inventory、链接、clippy、哈希、wasm、doc、
+  audit 各步全部通过（4,825 B）。
+- 本改动仍在工作树，尚未升版本 / 发布；`0.8.0` 仍是当前发布版。
 
 ## 2026-12-02（续九十二）：0.8.0 发布
 
@@ -29,11 +878,11 @@
   `cargo check --workspace --offline` 与 `check-version-consistency` 通过。
 - `cargo semver-checks ... --baseline-rev v0.7.1`（排除 `y901-a11y`）全部通过，
   确认 0.8 minor 窗口覆盖既知公开 API 变化。
-- 完整门禁 **GATE OK (CACHED DB 0.6d; offline audit)**：1578 passed / 0 failed /
+- 完整门禁 **GATE OK (CACHED DB 0.6d; offline audit)**：1578 passed / 0 failed / <!-- counts-exempt -->
   71 ignored，test inventory 与门禁清单一致，clippy 0 警告，像素哈希
   `0xF7455CCE7781A864` 未变，wasm release **499,390 B**；日志
   `target/gate-final-2026-12-02-v0.8.0-rc.log`（5,678 B）。
-- `--include-ignored` 全量 **1649 passed / 0 failed**。
+- `--include-ignored` 全量 **1649 passed / 0 failed**。 <!-- counts-exempt -->
 - 真实 Chrome 21 步 smoke **PASS**：Tick `19(+16)`、WebGL2 与 2D
   `diff_pixels=0`；证据
   [web-smoke-2026-12-02-v0.8.0-rc.log](evidence/cross-platform/web-smoke-2026-12-02-v0.8.0-rc.log)
@@ -66,8 +915,8 @@ Web 包已重建，但页面引用仍混用旧戳 `202611301130` / `debug-action
   canvas 摘要变化；WebGL2 与 2D 仍 `diff_pixels=0`。证据
   [web-smoke-2026-12-02-cache-tag.log](evidence/cross-platform/web-smoke-2026-12-02-cache-tag.log)
   （19,781 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）。
-- 测试计数保持 Windows **1578 passed / 0 failed / 71 ignored**；
-  `--include-ignored` **1649 passed**；Linux 全量 **1537 passed**。
+- 测试计数保持 Windows **1578 passed / 0 failed / 71 ignored**； <!-- counts-exempt -->
+  `--include-ignored` **1649 passed**；Linux 全量 **1537 passed**。 <!-- counts-exempt -->
 - 最终门禁 **GATE OK**（在线审计 0 漏洞、clippy 0 警告、像素哈希不变、
   wasm release **499,390 B**）；日志
   `target/gate-final-2026-12-02-cache-tag.log`（5,211 B）。
@@ -91,13 +940,13 @@ Tabs 过渡等 `wants_tick()` 组件因此在浏览器里停在首帧。
   Tick / 帧 / `uploadedFrames` 都至少增长 5，有订阅者时节拍为 16ms，并比较整张
   canvas 的 FNV 摘要，证明 Spinner / Skeleton 的像素确实变化。
 - 新增 5 条宿主机单测：共享节拍 2 条、Web Tick 到期判定 3 条。
-- 默认 workspace **1578 passed / 0 failed / 71 ignored / 225 targets**；
-  `--include-ignored` **1649 passed / 0 failed**。
-- test inventory **203 binaries / 1643 tests**。
-- Linux `-Full` 11 步全部 `EXIT_0`：全量 **1537 passed / 0 failed / 35 ignored /
-  225 targets**（golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest）。
+- 默认 workspace **1578 passed / 0 failed / 71 ignored / 225 targets**； <!-- counts-exempt -->
+  `--include-ignored` **1649 passed / 0 failed**。 <!-- counts-exempt -->
+- test inventory **203 binaries / 1643 tests**。 <!-- counts-exempt -->
+- Linux `-Full` 11 步全部 `EXIT_0`：全量 **1537 passed / 0 failed / 35 ignored / <!-- counts-exempt -->
+  225 targets**（golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest）。<!-- counts-exempt -->
   证据 [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)
-  （7,728 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）；`linux-numbers.txt` 已写回 1537。
+  （7,728 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）；`linux-numbers.txt` 已写回 1537。<!-- counts-exempt -->
 - 真实 Chrome 二十一步 smoke **PASS**（19,646 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`），
   Tick 步骤实测 `subscribers=2`、`ticks=20(+16)`、`frames=+16`、`uploads=+16`、
   `period=16ms`，摘要 `f72467ef->719723b3`；WebGL2 与同页 2D 仍
@@ -128,7 +977,7 @@ Tabs 过渡等 `wants_tick()` 组件因此在浏览器里停在首帧。
   `--include-ignored` **1644 passed / 0 failed**。<!-- counts-exempt -->
 - test inventory **203 binaries / 1638 tests**。<!-- counts-exempt -->
 - Linux `-Full` 11 步全部 `EXIT_0`：全量 **1532 passed / 0 failed / 35 ignored /<!-- counts-exempt -->
-  225 targets**（golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest）。
+  225 targets**（golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest）。<!-- counts-exempt -->
   证据 [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)
   （7,683 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）；`linux-numbers.txt` 已写回
   Linux 计数 1532。<!-- counts-exempt -->
@@ -202,13 +1051,13 @@ Tabs 声明无参 `select`、处理器却读 `args.index`；ContextMenu 声明�
 - 测试计数：默认 **1570 passed / 0 failed / 71 ignored / 225 targets**；<!-- counts-exempt -->
   `--include-ignored` **1641 passed / 0 failed**。<!-- counts-exempt -->
 - Linux `-Full` 11 步当时全部 `EXIT_0`：当轮全量 **1525 passed / 0 failed / 35 ignored /
-  225 targets**（golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest）。证据
+  225 targets**（golden 37、real_window 23+2 ignored、AT-SPI 59+1 doctest）。证据<!-- counts-exempt -->
   [linux-verify-2026-12-02.log](evidence/cross-platform/linux-verify-2026-12-02.log)
   （9,443 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`；该路径已被本轮 1532 的复验覆盖）。 <!-- counts-exempt -->
 - 最终门禁 `EXIT 0 / GATE OK`：默认
   **1570 passed / 0 failed / 71 ignored**；clippy 0 警告；像素哈希 <!-- counts-exempt -->
   `0xF7455CCE7781A864` 未变；审计 0 漏洞（6 条允许的 unmaintained 警告）。
-- test inventory 203 binaries / 1631 tests；门禁 wasm release **499,390 B**
+- test inventory 203 binaries / 1631 tests；门禁 wasm release **499,390 B** <!-- counts-exempt -->
   （预算 1,048,576 B）。日志 `target/gate-final-2026-12-02-action-contract.log`
   （5,157 B，`EXIT=0`，`ESC=0`，`U+FFFD=0`）。
 
@@ -379,7 +1228,7 @@ Web 端是框架与应用开发者直接调试的运行环境，不能只有“�
   DOM 回调不直接借用 `UiTree`。
 - 手写绑定新增 `EventTarget::removeEventListener`、`Event::target()`、
   `Element::getAttribute()`、`Element::closest()`；`bindings_golden` 同步锁名与计数
-  （getter 49→50、structural 8→9）。当前只映射 `click`，不支持文本编辑或把
+  （getter 49→50、structural 8→9）。当时只映射 `click`，不支持文本编辑或把
   DOM 焦点搬到镜像节点。
 - 定向测试：`cargo test -p y901-backend-web --offline` **78 lib + 8 golden**；
   `--features a11y` **96 + 8**；`--features webgl` **81 + 8**，均 0 failed。
@@ -622,7 +1471,7 @@ Web 后端从“每页单 canvas / 单 runtime”推进到同页多实例。旧�
   [web-smoke-2026-12-01-multi.log](evidence/cross-platform/web-smoke-2026-12-01-multi.log)。
   Windows 门禁 `GATE OK`（默认 **1554**、include-ignored **1625**）； <!-- counts-exempt -->
   Linux `-Full -IsolatedTarget` 11 步全 `EXIT_0`（全量 **1511** / 35 ignored / <!-- counts-exempt -->
-  225 targets）。版本升级与提交尚未执行，本节点仍是未提交工作树。
+  225 targets）。版本升级与提交尚未执行，本节点仍是未提交工作树。<!-- counts-exempt -->
 
 ## 2026-12-01（续七十二）：0.7.1 修复 crates.io README 链接 404
 
@@ -796,7 +1645,7 @@ W1 的最后一项：在默认 2D `putImageData` 路径之外，增加一个**�
 
 ### 验证
 
-- Windows 默认 `cargo test --workspace --offline`：当轮实测 1548 passed / 0 failed / 71 ignored / 225 targets；`--include-ignored` 全量 1619 passed / 0 failed；test inventory 203 binaries / 1613 tests。
+- Windows 默认 `cargo test --workspace --offline`：当轮实测 1548 passed / 0 failed / 71 ignored / 225 targets；`--include-ignored` 全量 1619 passed / 0 failed；test inventory 203 binaries / 1613 tests。<!-- counts-exempt -->
 - `scripts/web-smoke.ps1` 十六步全绿；WebGL2 实测
   `first=full idle=skip input=rects:1`，截图 800×600 与 2D 基线
   `diff_pixels=0`。证据：
@@ -856,7 +1705,7 @@ W1 的最后一项：在默认 2D `putImageData` 路径之外，增加一个**�
 - 历史记录（该轮当时）Windows 默认 `cargo test --workspace --no-fail-fast --offline`：
   1546 passed / 0 failed / 71 ignored / 225 targets； <!-- counts-exempt -->
   `--include-ignored` 全量 1617 passed / 0 failed； <!-- counts-exempt -->
-  test inventory **203 binaries / 1611 tests**。
+  test inventory **203 binaries / 1611 tests**。<!-- counts-exempt -->
 - 最终 `scripts/gate.ps1`：**EXIT 0 / GATE OK**；fmt clean、clippy 0 warning、
   像素哈希不变、missing_docs 0、rustdoc clean、wasm release **497,225 B**；
   audit 因网络刷新失败回退到 0.8 天缓存库，0 漏洞。
@@ -4216,7 +5065,7 @@ debug 下 `debug_assert!(request_fits(..))`，release 下 `try_into().unwrap_or(
 | 6 | `.gitignore` 第 37 行是 GBK 非法 UTF-8 | 逐行解码修复为 UTF-8（唯一非法行已还原中文注释） |
 | 7 | 55 行字面 `\uXXXX` 注释 | 解码 `profile.rs` 16 / web `lib.rs` 13 / `bindings.rs` 18 / `keys.rs` 1 / 两个 `.ps1` 6 行；仅保留 STATUS 里作为**示例**的那一处 |
 | 8 | `FRAMEWORK.md` 6 处"浯层"错字 | 全部改回"浮层" |
-| 9 | ACCEPTANCE GPU harness 口径互相矛盾 | 标题改为"GPU 像素验收用例"，并写明三个口径（8 条断言 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=71`）；STATUS 的文档债标为已修 |
+| 9 | ACCEPTANCE GPU harness 口径互相矛盾 | 标题改为"GPU 像素验收用例"，并写明三个口径（8 条断言 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=77`）；STATUS 的文档债标为已修 |
 | 10 | `runtime.rs` 注释与实现脱钩（还在讲"自节流/上一帧呈现耗时"） | 改成 `last_tick` 差值口径，并写明旧 `last_frame_ms` 恒 0 的事故；`profile.rs` 注明 p50/p95 已改为**纯工作耗时**，不能与旧数字直接比 |
 
 **C 批（测试灵敏度）**
@@ -4370,7 +5219,9 @@ NSimSun→simsun.ttc），hhea ascent 差 3.5px，会得到整行偏移——那
 
 1. ~~`#15` ttf-parser 无轮廓点数上限~~ —— **已修**：`flatten.rs` 加 `MAX_LINES = 10_000` / `MAX_CONTOURS = 256`，
    超限时 `flatten_glyph` 返回 `None`（与"字形不存在"同处理），诊断按 gid 去重只打一次。
-2. `#18` 热路径 clone：**tree.rs 已测**（键盘 0 次，鼠标 6 次常数）；
+2. ~~`#18` 热路径 clone：tree.rs 键盘 0 次、鼠标 6 次常数~~ —— **已优化**：
+   2026-12-02 事件路径 target / focus / 路径均复用缓冲，键盘、悬停、空白处与
+   有焦点 MouseMove 均为 **0 次分配/事件**；
    **`soft.rs` 纹理复制已修**：改为分片借用，每帧分配 **0 次 / 0 字节**（修前 4 MiB/帧）。
 3. ~~`#19` 31 处 `#[allow(dead_code)]` 未定性~~ —— **已处理**：29 处加了归类注释
    （诊断 API 13 / 测试 API 4 / 内部实现与编译见证 12），**2 处真死代码已删除**。
@@ -4382,32 +5233,29 @@ NSimSun→simsun.ttc），hhea ascent 差 3.5px，会得到整行偏移——那
    ~~`RENDER-BUG-01`（issue #7）D3D11 超 10k instances 静默截断~~ —— **已修**（2026-11-26，
    改为按需扩容，见本文顶部）。
 
-## #18 tree.rs 测量结果（本轮）
+## #18 tree.rs 测量结果（历史 → 当前）
 
 基准：`crates/y901-ui/tests/perf_dispatch_alloc.rs`（计数分配器，**必须 `--test-threads=1`**）
 
-| 场景（100 节点树） | 每帧分配 |
-|---|---|
-| 键盘事件 dispatch | **0.00** |
-| 同位置 MouseMove（目标不变） | **6.00** |
-| 空白处 MouseMove（无命中） | **6.00** |
+| 场景（100 节点树） | 优化前 | 当前 |
+|---|---:|---:|
+| 键盘事件 dispatch | **0.00** | **0.00** |
+| 同位置 MouseMove（目标不变） | **6.00** | **0.00** |
+| 空白处 MouseMove（无命中） | **6.00** | **0.00** |
+| 有焦点 MouseMove | — | **0.00** |
 
-- 三次运行**完全一致**（单线程后）。
-- 键盘路径**零分配**：`focus.clone()` / `id.to_string()` 都不在键盘派发路径上。
-- 鼠标路径的 6 次分配与"是否命中控件"无关（空白处同样 6 次）→ 属于**固定开销**，
-  不是随节点数增长的 per-node 克隆。
+- 当前三次运行**完全一致**（单线程、release）。
+- 优化前键盘路径为零分配；鼠标路径的 6 次分配与"是否命中控件"无关，
+  属于固定开销，不是随节点数增长的 per-node 克隆。
 
-**结论**：
+**当前结论**：原先判断“6 次/帧是常数，不值得改”已被本轮测量推翻；
+复用缓冲后固定开销归零，且没有引入事件语义或脏区回归。
 
-| 候选 | 占比 | 判定 |
+| 候选 | 优化前 | 当前处理 |
 |---|---|---|
-| `focus.clone()` | 6 次中至多 1 个 `String`（≤ 1/6 ≈ 17%），且**只在鼠标路径** | **不改**（见理由） |
-| `id.to_string()` | 键盘路径 **0**；鼠标路径与命中无关 → 不在热路径 | **不改** |
-| `path.clone()` | 键盘/鼠标均未触发（只在 focus_next / modal 等结构操作里） | **不改** |
-
-理由：6 次/帧是**常数**，与树规模无关（100 节点与 10k 节点的整轮布局也仅 1004 次分配）。
-把 `focus.clone()` 换成借用需要改 `EventCtx` 的生命周期，收益是每帧 1 次小分配 ——
-**远低于"占比 > 10% 且可确认无回归"的改动门槛**。
+| `focus.clone()` | 鼠标路径 1 个 `String` | `focus_buf` 复用，0 分配 |
+| `id.to_string()` | target + 脏区 target_id 各 1 个 | `target_buf` 复用，删除重复 target_id |
+| `path.clone()` | 悬停路径每次 1 个 `Vec` | `path_buf` + `path_of_into`，0 分配 |
 
 ## #18 soft.rs 测量结果（本轮）
 
@@ -4828,7 +5676,7 @@ cargo test --workspace --no-fail-fast 2>&1 \
   原文称"需要真机的测试只有 `rebuild_reuploads_atlas`"，实际 GPU / D3D11 依赖的 `#[ignore]` 有 **13** 个
   （`snapshot_harness` ×10 + `soft_matches_d3d_within_antialiasing_tolerance` + `pixel_statistics_and_png_baseline` + `rebuild_reuploads_atlas`）。
   需改为 13 个，或直接指向 `ACCEPTANCE.md` 的分类表。
-- ~~**文档债：`docs/ACCEPTANCE.md` 的"7 个 GPU harness"小节与分类表不一致**~~ —— 已修（2026-11-19）：标题改为"GPU 像素验收用例"并写明三个口径（8 条断言用例 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=71`）。
+- ~~**文档债：`docs/ACCEPTANCE.md` 的"7 个 GPU harness"小节与分类表不一致**~~ —— 已修（2026-11-19）：标题改为"GPU 像素验收用例"并写明三个口径（8 条断言用例 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=77`）。
   `snapshot_harness` 现有 **10** 个 `#[ignore]`，小节只列 7 个；余下 3 个（`text_label_paints_visible_non_background_pixels`、
   `text_inside_scrollview_is_not_clipped_away`、`rebuild_of_cached_target_does_not_leave_black_areas`）是回归用例而非像素 harness。
   需先澄清"harness"定义，再决定是补进表还是把标题改成"7 个像素对拍 + 3 个回归"。

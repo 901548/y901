@@ -1,0 +1,11 @@
+    Finished `release` profile [optimized] target(s) in 0.10s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-3e8bc0946288ec46.exe)
+
+running 2 tests
+[soft-text-perf] clip: 1 frame = 0.801ms (best) / 0.810ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 0.788ms (best) / 0.806ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+

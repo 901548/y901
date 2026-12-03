@@ -1,0 +1,14 @@
+[pkg] ok   y901-core            files=8    30.3KiB (compressed 11.7KiB)
+[pkg] ok   y901-ui              files=73   954.7KiB (compressed 264.7KiB)
+[pkg] ok   y901-render          files=60   609.0KiB (compressed 186.5KiB)
+[pkg] ok   y901-a11y            files=10   128.5KiB (compressed 39.1KiB)
+[pkg] ok   y901-widgets         files=101  1.1MiB (compressed 306.4KiB)
+[pkg] ok   y901-runtime         files=14   185.8KiB (compressed 57.2KiB)
+[pkg] ok   y901-extras          files=19   185.8KiB (compressed 57.5KiB)
+[pkg] ok   y901-backend-win32   files=44   740.3KiB (compressed 218.2KiB)
+[pkg] ok   y901-backend-x11     files=30   641.0KiB (compressed 186.1KiB)
+[pkg] ok   y901-backend-web     files=16   357.4KiB (compressed 104.7KiB)
+[pkg] ok   y901-shell           files=46   318.8KiB (compressed 91.1KiB)
+[pkg] ok   y901                 files=7    69.5KiB (compressed 23.1KiB)
+
+[pkg] 全部 12 个 crate 均可打包

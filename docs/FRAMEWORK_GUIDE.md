@@ -449,7 +449,7 @@ pub enum FocusError { NotFound, NotFocusable, Vetoed }
 这是一个硬编码启发式：emoji（U+1F600）落在 0x2E80 以下 → 被当成 **1 格**，
 而网格里它可能是 2 格，导致预编辑串与最终上屏位置错位。
 
-**新行为**：`pen += cell_w * y901_core::Grid::width_of_char(ch)`，
+**新行为**：`pen += cell_w * y901_core::char_width(ch)`，
 与网格存储**同源**（unicode-width）。emoji 现在占 2 格；组合字符宽度 0 不推进。
 
 **谁受影响**：终端里输入 emoji（或其它宽字符）时的预编辑显示位置。
@@ -491,21 +491,37 @@ pub enum FocusError { NotFound, NotFocusable, Vetoed }
 **改 `cursor_at` 的递归结构时，必须跑 `cursor_at_respects_ancestor_clip`，
 并确认早退与累加仍然一致。**
 
-## §25 TODO：`cursor_at` 的复杂度是 O(n)
+## §25 `cursor_at`：全树递归 → 稠密命中 + 祖先链
 
-每次 `MouseMove` 遍历全树。10k 节点树约 1ms/次，高频移动可能有感知延迟。
-（旧实现也是 O(n)，本轮修复未变差。）
+旧实现的每次 `cursor_at` 都递归整棵树，对每个节点调用
+`is_open` / `clip` / `rect` / `cursor_at`。10k 节点实测约 **39µs/次**，
+而同一时刻的 `MouseMove` 已经在 `paint_order` 上做过一次命中。
 
-Web 后端已在 DOM 队列边界合并队尾连续的高频 `pointermove`（只保留最新坐标，
-按钮 / 键盘事件顺序不变），但每一条实际派发的 `MouseMove` 仍走这里的 O(n)
-命中；合并不是跨帧采样，也不改变 `cursor_at` 的复杂度。
-同帧内同坐标、同修饰键的连续 `wheel` 也已在该队列累加 delta；这减少了重复滚动
-布局，但不改变命中测试的 O(n) 语义。
+现在 `cursor_at` 复用同一份稠密索引：
 
-优化方向：复用 `hit_index` 的命中路径——先取命中节点，再只沿它的祖先链问 cursor
-（`hit_index` 是 O(命中数)）。注意祖先链上的 cursor 继承语义要一并保留。
+1. `hit_index(pos)` 逆序扫描 `paint_order`，取最上层命中；
+2. 沿 `parent` 链还原“根 → 命中节点”的路径；
+3. 从命中节点向根找最近的**非 Default** 光标 —— 子节点默认时继承祖先，
+   例如 `SplitView` 的 `ResizeHorizontal`；
+4. 常规深度（≤32）用固定数组，不分配；更深才退回 `path_of()`。
 
-当前不优化。
+10k 节点基准（`perf_bench::bench_cursor_and_mousemove_10k`）从
+**39.0µs avg / 38.6µs p50** 降到 **6.7–7.3µs avg / 6.5–6.8µs p50**。
+
+**语义收紧**：只沿命中的祖先链问 cursor，因此被顶层节点遮住的兄弟不再
+贡献光标。旧实现会显示手型却把点击发给顶层默认光标控件；现在两者都以
+`hit_index` 为准。`cursor_at_ignores_covered_sibling` 锁住该行为。
+
+Web 后端的队尾 `pointermove` 合并仍然保留：合并在 DOM 队列边界进行，
+不跨按钮 / 键盘事件；命中本身仍是 `paint_order` 的 O(n) 矩形扫描。
+本轮没有引入空间索引，也没有改变 `hit_index` 的命中顺序。
+
+**浮层分支**：浮层不在 `paint_order`，`popup_hit` 只返回最深节点。`cursor_at`
+必须先用 `popup_at` 找到最上层浮层，再从**浮层根**递归；若直接从命中节点
+开始，会看不到浮层祖先，破坏“子节点默认、祖先声明”的继承。递归按后画子树
+优先，命中后不再访问被遮挡兄弟；回归见
+`cursor_at_popup_ignores_covered_sibling`。
+
 ## §26 `action_spec_named`：自定义动作参数名
 
 默认情况下，动作的入参名由类型决定（`InputKind::Text` → `text`，
@@ -802,7 +818,8 @@ ctx.draw_image(rect, id, style);            // 默认什么都不画
 | 渲染未回归 | `powershell -File scripts/hash-gate.ps1` |
 
 已完成的 crate 在 `lib.rs` 顶部启用 `#![warn(missing_docs)]`，缺口只能降不能升：
-`y901-mcp` / `y901-extras` / `y901-widgets` / `y901-render` 已归零；
+`y901-mcp` / `y901-widgets` / `y901-render` 已归零；终端代码只存在于可选的
+`y901-extras` 扩展；
 剩余 `y901-ui`(229) / `y901-runtime`(62) / `y901-agent`(50) / `y901-core`(42) / `y901-backend-win32`(41)。
 
 
@@ -914,6 +931,29 @@ if need_layout || external > 0 || structural {
 **不进 `TextBuffer`、不进 `semantics`、不参与布局**。
 
 当前颜色固定为暗灰（`rgba(0.55, 0.58, 0.64, 1.0)`），不跟主题走。
+
+## §30.2 多行编辑器的开发者能力
+
+`TextArea` 的默认行为保持朴素，编辑器向能力全部显式开启：
+
+- `auto_indent(true)`：回车时复制当前逻辑行的前导空格/制表符。只做词法级的
+  缩进继承，不做括号配对或语言感知缩进；默认关闭，避免静默改变既有应用。
+- `line_numbers(true)`：左侧预留行号槽。编号按**逻辑行**计算，软换行续行不重复；
+  槽宽随位数增长（99 → 100 行时自动加宽）。正文排版、光标/选区、IME 候选点与
+  点击命中都会扣掉槽宽。单击行号槽选中该**完整逻辑行**（包含行尾换行符；末行
+  没有实际换行符时只选到文末），按住拖拽可跨行扩选完整逻辑行；从续行位置按下
+  也映射回所属逻辑行。行号槽左侧的内边距不属于槽命中区。
+- 运行时切换行号用 `set_line_numbers(bool)`；它会标脏并触发重排，宿主仍需按
+  常规调用 `invalidate(id)`。
+- `wrap(false)` / `set_wrap(bool)`：关闭软换行，每条逻辑行保持一行，超宽内容
+  通过 `scroll_x` 横向滚动；`Shift+滚轮` 可直接横滚。光标、选区、点击命中与
+  IME 候选点共用同一横向偏移，渲染裁剪仍从行号槽右侧开始。
+- 键盘导航默认包含 `PageUp/PageDown`（按可视高度整页移动，`Shift` 扩选）与
+  `Ctrl+Home/End`（文首/文末，`Ctrl+Shift` 扩选）；这些是编辑器基础行为，
+  不需要额外开关。
+- 事件入口先用**缓存字符宽度**重排行表，再做命中/导航；下一次 `render` 用真实
+  `TextMetrics` 校准。因此"编辑 → 同一帧点击/方向键"不会读到旧换行，也不再需要
+  靠安全钳制掩盖错误落点。
 
 ## TODO（框架侧，等需求触发）
 

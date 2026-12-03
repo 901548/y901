@@ -1,0 +1,36 @@
+   Compiling libm v0.2.16
+   Compiling unicode-properties v0.1.5
+   Compiling unicode-ccc v0.4.0
+   Compiling unicode-bidi-mirroring v0.4.0
+   Compiling bytemuck v1.25.2
+   Compiling smallvec v1.16.6
+   Compiling core_maths v0.1.1
+   Compiling ttf-parser v0.25.1
+   Compiling rustybuzz v0.20.1
+   Compiling y901-render v0.9.0 (F:\Y901\crates\y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.60s
+     Running tests\shaped_bidi_placement.rs (target\debug\deps\shaped_bidi_placement-28982d55ca8751d5.exe)
+
+running 4 tests
+test latin_text_is_unaffected ... ok
+test rtl_paragraph_stays_inside_the_line ... ok
+test shaped_text_does_not_paint_outside_the_viewport_width ... ok
+test mixed_direction_runs_do_not_overlap ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\shaped_measure_matches_draw.rs (target\debug\deps\shaped_measure_matches_draw-8950419ba4a589d8.exe)
+
+running 2 tests
+test plain_text_measure_is_unchanged ... ok
+test shaped_measure_equals_shaped_advance ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\shaped_no_font_copy.rs (target\debug\deps\shaped_no_font_copy-96b0e90a15a4f974.exe)
+
+running 1 test
+test shaped_draw_does_not_clone_the_font ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

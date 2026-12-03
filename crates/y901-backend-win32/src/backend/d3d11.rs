@@ -142,6 +142,27 @@ fn gamma_from_env() -> f32 {
     })
 }
 
+/// 渲染自检开关（进程级缓存）：`Y901_GAMMA_AB`。
+///
+/// 这三个开关在 `render_batched_timed` 里**每帧**判断；它们和
+/// `Y901_DEBUG_BATCHES` 一样是"启动时决定"的诊断开关，缓存后不再每帧拿环境块锁。
+fn gamma_ab_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("Y901_GAMMA_AB").is_some())
+}
+
+/// 渲染自检开关（进程级缓存）：`Y901_SCISSOR_TEST`。
+fn scissor_test_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("Y901_SCISSOR_TEST").is_some())
+}
+
+/// 渲染自检开关（进程级缓存）：`Y901_SNAPSHOT`。
+fn snapshot_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("Y901_SNAPSHOT").is_some())
+}
+
 /// 一个绘制实例（轴对齐四边形）。
 ///
 /// 布局（与 GPU InputLayout 逐字节对应，改字段必须同步改 `create_pipeline`）：
@@ -1949,7 +1970,7 @@ unsafe fn draw_scene(
     _instances: &[Instance],
     count: usize,
     batches: &[Batch],
-    images: &std::collections::HashMap<u64, (Texture, ShaderResourceView, u32, u32, u32)>,
+    images: &std::collections::HashMap<u64, ImageTexture>,
     rect: RectI32,
     is_full: bool,
     w: f32,
@@ -2041,11 +2062,18 @@ unsafe fn draw_scene(
                     b.start,
                     n,
                     b.image,
-                    b.image.and_then(|id| images.get(&id)).is_some()
+                    b.image
+                        .and_then(|id| images.get(&id))
+                        .is_some_and(|img| img.srv.is_some())
                 );
             }
-            match b.image.and_then(|id| images.get(&id)) {
-                Some((_, srv, _, _, _)) => {
+            match b.image {
+                Some(id) => {
+                    let Some(srv) = images.get(&id).and_then(|img| img.srv.as_ref()) else {
+                        // 纹理已释放或上传失败：跳过该批次，不能退回图集
+                        // shader 把图片实例当覆盖率来画。
+                        continue;
+                    };
                     context.set_ps_shader(&pipeline.image_ps);
                     context.set_ps_image_texture(srv);
                     context.draw_instances(n, b.start);
@@ -2120,6 +2148,47 @@ unsafe fn blit_cached(
     context.draw_instances(1, 0);
 }
 
+/// 一张图片纹理及其 CPU 阴影。
+///
+/// `texture`/`srv` 是设备对象，只能在当前 D3D11 设备上使用；`rgba` 是上传时的
+/// **完整 RGBA8 快照**。设备丢失时 `rebuild` 会先丢掉 GPU 句柄，再用这份快照
+/// 以**同一个 `TextureId`** 重建纹理 —— 否则控件缓存的旧 id 会指向空表，
+/// 图片在设备恢复后永久消失。
+struct ImageTexture {
+    texture: Option<Texture>,
+    srv: Option<ShaderResourceView>,
+    width: u32,
+    height: u32,
+    /// 引用计数：上传者 1 次；每个 `Image::from_texture` 首次渲染再 retain 一次。
+    refs: u32,
+    rgba: Vec<u8>,
+}
+
+impl ImageTexture {
+    fn new(
+        texture: Texture,
+        srv: ShaderResourceView,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Self {
+        Self {
+            texture: Some(texture),
+            srv: Some(srv),
+            width,
+            height,
+            refs: 1,
+            rgba,
+        }
+    }
+
+    /// 丢弃旧设备的 GPU 句柄，但保留 CPU 阴影与引用计数。
+    fn drop_gpu(&mut self) {
+        self.texture = None;
+        self.srv = None;
+    }
+}
+
 /// D3D11 管线集合：设备、上下文、交换链、自持渲染目标与字形图集。
 pub struct Gfx {
     atlas: Option<Atlas>,
@@ -2148,9 +2217,14 @@ pub struct Gfx {
     /// 最近一次快照的像素（BGRA）与尺寸。
     snapshot: Option<(Vec<u8>, u32, u32)>,
     /// 图片纹理表（按 `TextureId` 索引）。
-    images: std::collections::HashMap<u64, (Texture, ShaderResourceView, u32, u32, u32)>,
+    ///
+    /// 条目在设备重建后**不删除**：GPU 句柄会更新，id/引用计数/CPU 阴影保持不变。
+    /// 因此控件缓存的 `TextureId` 在设备丢失前后都有效。
+    images: std::collections::HashMap<u64, ImageTexture>,
     /// 下一个图片索引（从 1 开始，0 = 无效）。
     next_image: u64,
+    /// 是否有图片纹理等待用 CPU 阴影重建 GPU 资源。
+    images_pending_restore: bool,
 }
 
 impl Gfx {
@@ -2181,6 +2255,7 @@ impl Gfx {
             snapshot: None,
             images: std::collections::HashMap::new(),
             next_image: 0,
+            images_pending_restore: false,
         };
         gfx.rebuild(hwnd, width, height)?;
         Ok(gfx)
@@ -2206,6 +2281,14 @@ impl Gfx {
         //   → `copy_nonoverlapping` 写过界 → WARP 上 STATUS_HEAP_CORRUPTION；
         // - 图集是 CPU 侧 `atlas_data` 派生出来的（`create_atlas` 会重建），当时就对了；
         // - 图片纹理表 `images` 是设备对象，**以前漏在这里**。
+        // 图片纹理的 GPU 句柄属于旧设备。先释放句柄，**保留条目、引用计数与
+        // CPU 阴影**；等新设备建好后再按原 id 重建（控件缓存的 TextureId 不变）。
+        let images = self.images.len();
+        for image in self.images.values_mut() {
+            image.drop_gpu();
+        }
+        self.images_pending_restore = images > 0;
+
         self.atlas = None;
         self.pipeline = None;
         self.cached = None;
@@ -2213,14 +2296,9 @@ impl Gfx {
         self.swap_chain = None;
         self.context = None;
         self.device = None;
-        // 图片纹理来自旧设备：直接丢弃。代价是设备丢失后图片需要重新上传
-        // （控件下一次 `upload_texture` 会拿到新 id）；不丢则会一直用外设备 SRV。
         // `next_image` **不回绕**：id 单调递增，避免新旧表混用时别名冲突。
-        let dropped = self.images.len();
-        self.images.clear();
-        if dropped > 0 {
-            eprintln!("[y901] 设备重建：丢弃 {dropped} 张旧设备的图片纹理（需重新上传）");
-        }
+        // 新设备/新自持 RT 的内容全部未初始化；下一帧不得只刷新旧脏区。
+        self.force_full = true;
 
         let (device, context, swap_chain) = create_device_and_swap_chain(hwnd, width, height)?;
         let pipeline = create_pipeline(&device)?;
@@ -2236,6 +2314,19 @@ impl Gfx {
         self.height = height;
 
         self.create_atlas()?;
+        if images > 0 {
+            self.restore_pending_images();
+            let restored = self
+                .images
+                .values()
+                .filter(|image| image.srv.is_some())
+                .count();
+            if restored == images {
+                eprintln!("[y901] 设备重建：已恢复 {restored} 张图片纹理（TextureId 保持不变）");
+            } else {
+                eprintln!("[y901] 设备重建：图片纹理恢复 {restored}/{images}，剩余将在后续帧重试");
+            }
+        }
         Ok(())
     }
 
@@ -2296,12 +2387,29 @@ impl Gfx {
         reset: bool,
         dirty: &[(u32, u32, u32, u32)],
     ) -> Result<(), String> {
-        self.atlas_data = data.to_vec();
+        if size == 0 {
+            self.atlas_data.clear();
+            self.atlas_size = 0;
+            self.atlas = None;
+            return Ok(());
+        }
+        let need = (size as usize)
+            .checked_mul(size as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "字形图集尺寸溢出".to_string())?;
+        if data.len() < need {
+            return Err(format!("字形图集像素不足：{} < {need}", data.len()));
+        }
+
+        let size_changed = self.atlas_size != size;
+        self.atlas_data.clear();
+        self.atlas_data.extend_from_slice(&data[..need]);
         self.atlas_size = size;
 
-        // 首次调用（或设备重建后）纹理还不存在：必须先创建。
+        // 首次调用、设备重建后、或图集尺寸变化时，纹理必须重建。
         // 少了这一步，PS 会采样未绑定的 SRV，得到随机值 —— 满屏白噪点。
-        if self.atlas.is_none() {
+        if self.atlas.is_none() || size_changed {
+            self.atlas = None;
             return self.create_atlas();
         }
 
@@ -2310,19 +2418,28 @@ impl Gfx {
         };
 
         if reset {
-            let subresource = rgba_atlas_subresource(data, size);
+            let subresource = rgba_atlas_subresource(&self.atlas_data, size);
             context.update_subresource(&atlas.texture, &subresource);
             return Ok(());
         }
 
         for &(x, y, width, height) in dirty {
+            let update = y901_render::AtlasUpdate {
+                x,
+                y,
+                w: width,
+                h: height,
+            };
+            if !update.is_in_bounds(size) {
+                continue;
+            }
             // 图集是 RGBA：每像素 4 字节，行距与切片跨度都要 ×4
             let row_pitch = width as usize * 4;
             let mut patch = vec![0u8; row_pitch * height as usize];
             for row in 0..height as usize {
                 let src = (((y as usize + row) * size as usize + x as usize) * 4)..;
                 patch[row * row_pitch..(row + 1) * row_pitch]
-                    .copy_from_slice(&data[src.start..src.start + row_pitch]);
+                    .copy_from_slice(&self.atlas_data[src.start..src.start + row_pitch]);
             }
             let subresource = SubresourceData {
                 data: patch.as_ptr() as *const c_void,
@@ -2373,16 +2490,30 @@ impl Gfx {
 
     /// 上传一张图片纹理，返回句柄（`0` = 失败）。
     ///
+    /// 同时保留一份完整 RGBA CPU 阴影，设备重建时按原 id 恢复纹理。
+    ///
     /// # Safety
     ///
     /// 同 [`Gfx::create_image_texture`]。
     pub unsafe fn upload_image(&mut self, width: u32, height: u32, rgba: &[u8]) -> u64 {
+        // 先留下 CPU 阴影，设备丢失后才能在**不通知控件**的情况下恢复同一 id。
+        // 只拷贝需要的字节：调用方可能持有远大于图片本身的缓冲。
+        let shadow = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|need| width > 0 && height > 0 && rgba.len() >= *need)
+            .map(|need| rgba[..need].to_vec());
+        let Some(shadow) = shadow else {
+            eprintln!("[y901] 图片纹理上传失败: invalid texture size or data");
+            return 0;
+        };
         match self.create_image_texture(width, height, rgba) {
             Ok((texture, srv)) => {
                 self.next_image += 1;
                 let id = self.next_image;
                 // 上传即拥有一次引用
-                self.images.insert(id, (texture, srv, width, height, 1));
+                self.images
+                    .insert(id, ImageTexture::new(texture, srv, width, height, shadow));
                 id
             }
             Err(err) => {
@@ -2394,15 +2525,14 @@ impl Gfx {
 
     /// 释放一张图片纹理（未知 id 忽略）。
     ///
-    /// 当前**没有调用点**：`RenderCtx` 没有 `release_texture`，
-    /// 控件也没有 unmount 钩子（拿不到 ctx）。界面先留着，
-    /// 等框架有了"组件销毁通知"再接。
+    /// 由 `RenderCtx::release_texture` 在控件卸载后的下一帧调用。
+    /// 引用计数归零时同时释放 GPU 资源与 CPU 阴影。
     pub fn release_image(&mut self, id: u64) {
         // 引用计数归零才释放：同一张纹理可能被多个控件共享。
         let free = match self.images.get_mut(&id) {
             Some(entry) => {
-                entry.4 = entry.4.saturating_sub(1);
-                entry.4 == 0
+                entry.refs = entry.refs.saturating_sub(1);
+                entry.refs == 0
             }
             None => false,
         };
@@ -2414,7 +2544,7 @@ impl Gfx {
     /// 增加一次引用计数（共享纹理用）。
     pub fn retain_image(&mut self, id: u64) {
         if let Some(entry) = self.images.get_mut(&id) {
-            entry.4 = entry.4.saturating_add(1);
+            entry.refs = entry.refs.saturating_add(1);
         }
     }
 
@@ -2425,12 +2555,66 @@ impl Gfx {
 
     /// 某张纹理的引用计数（测试用）。
     pub fn image_refcount(&self, id: u64) -> Option<u32> {
-        self.images.get(&id).map(|e| e.4)
+        self.images.get(&id).map(|e| e.refs)
+    }
+
+    /// 某张纹理保留的 CPU 阴影字节数（测试/诊断用）。
+    pub fn image_cpu_bytes(&self, id: u64) -> Option<usize> {
+        self.images.get(&id).map(|e| e.rgba.len())
     }
 
     /// 取图片纹理的 SRV 与尺寸（供批次切换时绑定）。
     pub fn image(&self, id: u64) -> Option<(&ShaderResourceView, u32, u32)> {
-        self.images.get(&id).map(|(_, srv, w, h, _)| (srv, *w, *h))
+        self.images.get(&id).and_then(|image| {
+            image
+                .srv
+                .as_ref()
+                .map(|srv| (srv, image.width, image.height))
+        })
+    }
+
+    /// 用 CPU 阴影恢复所有缺少 GPU 句柄的图片纹理。
+    ///
+    /// 设备重建后会调用；单张失败不会删掉条目，而是留下
+    /// `images_pending_restore`，后续渲染帧继续重试。
+    ///
+    /// # Safety
+    ///
+    /// 必须在新设备已完整创建、且调用线程拥有该 immediate context 时调用。
+    unsafe fn restore_pending_images(&mut self) {
+        self.images_pending_restore = false;
+        let (Some(device), Some(context)) = (self.device.as_ref(), self.context.as_ref()) else {
+            self.images_pending_restore = self.images.values().any(|image| image.srv.is_none());
+            return;
+        };
+
+        let ids: Vec<u64> = self.images.keys().copied().collect();
+        for id in ids {
+            if self.images.get(&id).is_none_or(|image| image.srv.is_some()) {
+                continue;
+            }
+            let created = {
+                let image = &self.images[&id];
+                Self::create_image_texture_on(
+                    device,
+                    context,
+                    image.width,
+                    image.height,
+                    &image.rgba,
+                )
+            };
+            match created {
+                Ok((texture, srv)) => {
+                    let image = self.images.get_mut(&id).expect("id 来自同一张表");
+                    image.texture = Some(texture);
+                    image.srv = Some(srv);
+                }
+                Err(err) => {
+                    self.images_pending_restore = true;
+                    eprintln!("[y901] 图片纹理 {id} 恢复失败（后续帧重试）: {err}");
+                }
+            }
+        }
     }
 
     /// 创建一张图片纹理（`R8G8B8A8_UNORM`）并返回它与 SRV。
@@ -2457,7 +2641,21 @@ impl Gfx {
         let Some(context) = self.context.as_ref() else {
             return Err("immediate context is not initialized".to_string());
         };
-        if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
+        Self::create_image_texture_on(device, context, width, height, rgba)
+    }
+
+    unsafe fn create_image_texture_on(
+        device: &Device,
+        context: &Context,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(Texture, ShaderResourceView), String> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "invalid texture size".to_string())?;
+        if width == 0 || height == 0 || rgba.len() < need {
             return Err("invalid texture size or data".to_string());
         }
 
@@ -2468,11 +2666,7 @@ impl Gfx {
         // 这里在 CPU 侧逐级生成，再用 `update_subresource_level` 把每一级写进
         // 对应子资源（**不改 vtable**：`UpdateSubresource` 本来就有 `DstSubresource` 参数）。
         let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-        levels.push((
-            width,
-            height,
-            rgba[..(width * height * 4) as usize].to_vec(),
-        ));
+        levels.push((width, height, rgba[..need].to_vec()));
         loop {
             let (lw, lh) = {
                 let last = levels.last().expect("levels 至少有一级");
@@ -2606,6 +2800,11 @@ impl Gfx {
         sync_interval: u32,
         mut acc: Option<&mut crate::backend::BackendAcc>,
     ) -> Hresult {
+        // 设备重建时图片恢复可能因瞬态 OOM 失败；在提交前重试，避免一张图
+        // 永久缺失。成功路径只有一次布尔判断，不在热路径分配。
+        if self.images_pending_restore && !self.is_empty() {
+            self.restore_pending_images();
+        }
         // 统计关闭时 `acc == None`：下面所有 `Option` 操作都不成立，
         // **一次 `Instant::now()` 都不会调用**。
         let submit_start = acc.as_ref().map(|_| std::time::Instant::now());
@@ -2696,22 +2895,37 @@ impl Gfx {
         // 逐脏区清屏 + 逐脏区画。
         // 单块时走快路径；多块时逐个 scissor。CPU 侧剪枝已经把
         // "命中任一脏区"的节点都放进了实例流，所以每块自己清 + 画就不会错。
-        let force = self.force_full;
-        self.force_full = false;
-        let rects: Vec<RectI32> = if force {
-            vec![full]
+        let force = std::mem::take(&mut self.force_full);
+        // 直接借用脏区列表，不再每帧 `clone` 成临时 `Vec`；`force` / 空列表
+        // 都走"整窗"单次绘制。列表只读，绘制期间不会被修改。
+        let dirty = if force {
+            None
         } else {
-            match &self.dirty {
-                Some(list) if !list.is_empty() => list.clone(),
-                _ => vec![full],
-            }
+            self.dirty.as_deref().filter(|list| !list.is_empty())
         };
-        let full_frame = force || self.dirty.as_ref().is_none_or(|v| v.is_empty());
-        for rect in rects {
-            let is_full = rect.left == 0
-                && rect.top == 0
-                && rect.right >= w as i32
-                && rect.bottom >= h as i32;
+        let full_frame = dirty.is_none();
+        if let Some(rects) = dirty {
+            for &rect in rects {
+                let is_full = rect.left == 0
+                    && rect.top == 0
+                    && rect.right >= w as i32
+                    && rect.bottom >= h as i32;
+                draw_scene(
+                    context,
+                    pipeline,
+                    atlas,
+                    cached,
+                    instances,
+                    count,
+                    batches,
+                    &self.images,
+                    rect,
+                    is_full,
+                    w,
+                    h,
+                );
+            }
+        } else {
             draw_scene(
                 context,
                 pipeline,
@@ -2721,8 +2935,8 @@ impl Gfx {
                 count,
                 batches,
                 &self.images,
-                rect,
-                is_full,
+                full,
+                true,
                 w,
                 h,
             );
@@ -2737,7 +2951,7 @@ impl Gfx {
         //
         // 同一批实例、同一帧，分别用 gamma=1.0（不校正）与 gamma=1/2.2 画一次，
         // 打印平均亮度与亮像素占比 —— 用数据判断"发灰"是否修好，不依赖肉眼。
-        if std::env::var_os("Y901_GAMMA_AB").is_some() && self.frames >= 2 {
+        if gamma_ab_enabled() && self.frames >= 2 {
             for g in [1.0f32, 1.0 / 2.2] {
                 let globals = [w, h, g, 0.0];
                 context.update_constant_buffer(
@@ -2790,7 +3004,7 @@ impl Gfx {
         //
         // 前提：上一帧已经是完整画面。此后用**同一批实例**只重画一个小矩形，
         // 结果应当与整窗重绘逐像素一致 —— 这验证"局部清屏 + scissor"没有破坏画面。
-        if std::env::var_os("Y901_SCISSOR_TEST").is_some() && self.frames >= 2 && full_frame {
+        if scissor_test_enabled() && self.frames >= 2 && full_frame {
             let before = self.read_back_hash();
             let small = RectI32 {
                 left: 0,
@@ -2844,7 +3058,7 @@ impl Gfx {
         // 用**同一批实例**再画一遍，比较两次回读的像素哈希：
         // 相等 ⇒ 渲染路径确定（没有未初始化内存、没有时间依赖）。
         // 这是后续 scissor / ClearType 改动的回归探针。
-        if std::env::var_os("Y901_SNAPSHOT").is_some() {
+        if snapshot_enabled() {
             let h1 = self.read_back_hash();
             // 重画一遍（同一份实例数据）。**必须走同一个 draw_scene**：
             // 旧实现直接 `draw_instances(count, 0)`，不经过批次循环，
@@ -3157,6 +3371,8 @@ impl Gfx {
             rtv,
             srv,
         });
+        // 新建的自持 RT 未初始化；即使本帧只收到局部脏区也必须先整帧清屏。
+        self.force_full = true;
         Ok(())
     }
 
@@ -3357,7 +3573,9 @@ fn render_preconditions_ok(atlas_ready: bool, width: u32, height: u32) -> bool {
 
 #[cfg(test)]
 mod env_cache_tests {
-    use super::{debug_batches_on, gamma_from_env};
+    use super::{
+        debug_batches_on, gamma_ab_enabled, gamma_from_env, scissor_test_enabled, snapshot_enabled,
+    };
 
     /// 缓存值必须与"直接读环境变量"逐位一致（语义不变的最直接证据）。
     ///
@@ -3389,6 +3607,23 @@ mod env_cache_tests {
             gamma_from_env().to_bits(),
             fresh.to_bits(),
             "缓存值必须与原表达式逐位一致（Y901_GAMMA）"
+        );
+    }
+
+    /// 三个渲染自检开关同样缓存；首次读取必须与直接读环境变量一致。
+    #[test]
+    fn cached_render_selftest_flags_match_fresh_reads() {
+        assert_eq!(
+            gamma_ab_enabled(),
+            std::env::var_os("Y901_GAMMA_AB").is_some()
+        );
+        assert_eq!(
+            scissor_test_enabled(),
+            std::env::var_os("Y901_SCISSOR_TEST").is_some()
+        );
+        assert_eq!(
+            snapshot_enabled(),
+            std::env::var_os("Y901_SNAPSHOT").is_some()
         );
     }
 
@@ -3606,15 +3841,24 @@ mod device_object_lifetime_tests {
                 "rebuild 必须清掉设备对象 `{field}`；漏一个就会在重建后绑定旧设备的指针"
             );
         }
-        // 图片纹理表是 HashMap，用 clear()。
+        // 图片纹理：必须释放旧设备的 GPU 句柄，但要保留 CPU 阴影/引用计数，
+        // 让控件缓存的 TextureId 在重建后仍然有效。
         assert!(
-            body.contains("self.images.clear()"),
-            "rebuild 必须丢弃 `images`（旧设备的 SRV 不能绑到新上下文）：\n{body}"
+            body.contains("image.drop_gpu()"),
+            "rebuild 必须释放图片纹理的旧设备 GPU 句柄：\n{body}"
+        );
+        assert!(
+            !body.contains("self.images.clear()"),
+            "rebuild 不能清空 `images`：控件仍缓存原 TextureId，清空会导致图片永久消失"
         );
         // 图集要由 CPU 侧数据重建（不是清空了事）。
         assert!(
             body.contains("self.create_atlas()"),
             "rebuild 必须从 CPU 侧图集数据重建纹理，否则整屏缺字"
+        );
+        assert!(
+            body.contains("self.restore_pending_images()"),
+            "rebuild 必须在创建新设备后按 CPU 阴影恢复图片纹理"
         );
     }
 }

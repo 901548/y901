@@ -1,0 +1,11 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running tests\native_popup.rs (target\debug\deps\native_popup-f4d023d9329d6bff.exe)
+
+running 4 tests
+test native_hosting_uses_a_surface_only_when_the_top_popup_is_clipped ... ok
+test default_hosting_keeps_overflowing_popup_in_window ... ok
+test close_native_popups_does_not_touch_window_owned_overlays ... ok
+test only_the_topmost_popup_can_use_the_single_native_surface ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -553,4 +553,87 @@
 #   default cargo test --workspace --no-fail-fast      passed 1578, failed 0, ignored 71 / 225 targets
 #   --include-ignored                                  passed 1649, failed 0
 #   (新增 5 条：runtime 共享 Tick 节拍 2、Web Tick 到期判定 3；不新增测试目标。)
-1578
+# Measured at 2026-12-02 (0.9.0: 终端内核并入可选 y901-extras，默认门面保持终端无关):
+#   default cargo test --workspace --no-fail-fast      passed 1585, failed 0, ignored 71 / 225 targets
+#   (Grid 测试从 y901-core 迁到 y901-extras；新增门面/依赖图守卫与 char_width 测试；
+#    213 个测试二进制 + 12 个 doctest 目标 = 225 条 test result。)
+# Measured at 2026-12-02 (cursor_at 改走稠密命中 + 祖先链):
+#   default cargo test --workspace --no-fail-fast      passed 1588, failed 0, ignored 73 / 225 targets
+#   --include-ignored                                  passed 1661, failed 0
+#   (新增 cursor_layers 3 条与 perf_bench 的光标/MouseMove 墙钟基准 1 条；
+#    前一轮 numbers.txt 的 ignored=72 与 test-baseline 注释的 71 不一致，以本轮 73 为准。)
+# Measured at 2026-12-02 (浮层 cursor_at 统一遮挡/祖先链语义):
+#   default cargo test --workspace --no-fail-fast      passed 1589, failed 0, ignored 73 / 225 targets
+#   --include-ignored                                  passed 1662, failed 0
+#   (新增 cursor_layers 浮层遮挡与祖先继承回归 1 条；不新增测试目标。)
+# Measured at 2026-12-02 (TextArea 自动缩进 + 行号槽 + 翻页 + 水平滚动 + 同帧重排):
+#   default cargo test --workspace --no-fail-fast      passed 1601, failed 0, ignored 73 / 225 targets
+#   (累计新增 text_area 单测 12 条：自动缩进 2、编辑后同帧点击 1、行号槽命中/续行编号/
+#    位数增长 4 条、PageUp/PageDown 与 Ctrl+Home/End 2 条、不换行横滚/命中/Shift+滚轮 3 条；
+#    不新增测试目标。)
+# Measured at 2026-12-02 (TextArea 行号槽单击/拖拽整逻辑行选择):
+#   default cargo test --workspace --no-fail-fast      passed 1606, failed 0, ignored 73 / 225 targets
+#   (新增 text_area 单测 5 条：整行含换行/末行边界、软换行续行映射、双向拖拽、
+#    槽左侧内边距不误命中、行号槽双击仍保持整行选择；不新增测试目标。)
+# Measured at 2026-12-03 (TextArea 大文档：行定位二分 + 单轮 ASCII 宽度缓存 + 行表容量复用):
+#   default cargo test --workspace --no-fail-fast      passed 1609, failed 0, ignored 74 / 225 targets
+#   (新增 text_area 单测 3 条 + ignored 基准 1 条：逐字节二分/线性等价、比例字体宽度缓存、
+#    行表容量复用、20k 逻辑行重排与行定位；不新增测试目标。)
+# Measured at 2026-12-03 (TextArea 大文档二轮：消除断词回扫 + ASCII 字节快路径):
+#   default cargo test --workspace --no-fail-fast      passed 1610, failed 0, ignored 74 / 225 targets
+#   --include-ignored                                  passed 1684, failed 0
+#   (新增 text_area 单测 1 条：比例字体下词边界换行不重扫且行表一致；不新增测试目标。)
+# Measured at 2026-12-03 (软渲染文字：字形键/字宽缓存 + 裁剪外提 + 按行贴图):
+#   default cargo test --workspace --no-fail-fast      passed 1612, failed 0, ignored 76 / 226 targets
+#   --include-ignored                                  passed 1688, failed 0
+#   (新增：回退字体注册使缺字键缓存失效 1 条；advance 缓存与未缓存公式逐位一致 1 条；
+#    soft_text_perf 增加 2 条 ignored 基准。test inventory 204 binaries / 1682 tests。)
+# Measured at 2026-12-03 (软渲染文字二轮：字宽原子缓存 + 粗体右侧裁剪边界回归):
+#   default cargo test --workspace --no-fail-fast      passed 1613, failed 0, ignored 76 / 226 targets
+#   (新增：sized 粗体文本右侧裁剪不越界 1 条；不新增测试目标。
+#    test inventory 204 binaries / 1683 tests。)
+# Measured at 2026-12-03 (软渲染文字三轮：共享贴图 + LUT 缓存 + shaped 布局/度量缓存):
+#   default cargo test --workspace --no-fail-fast      passed 1615, failed 0, ignored 76 / 226 targets
+#   (新增：字形贴图与标量参考逐像素对拍 1 条、文本 LUT 缓存失效 1 条；不新增测试目标。
+#    shaping feature 另增布局缓存命中用例与 3 条 ignored 基准，不计入默认 workspace 口径。)
+# Measured at 2026-12-03 (软渲染文字 SIMD：SSSE3 不透明文本行混合 + 全裁剪区间对拍):
+#   default cargo test --workspace --no-fail-fast      passed 1617, failed 0, ignored 76 / 226 targets
+#   (新增：SIMD 字形贴图跨裁剪/边界对拍 1 条、0..=255 覆盖率逐值对拍 1 条；不新增测试目标。
+#    test inventory 204 binaries / 1687 tests。)
+# Measured at 2026-12-03 (Win32 原生弹层首切片):
+#   default cargo test --workspace --no-fail-fast      passed 1622, failed 0 / 228 targets
+#   (新增 2 个测试目标：y901-ui native_popup 4 条，y901-backend-win32 native_popup_win32
+#    2 条其中 1 条需要真实窗口。test inventory 206 binaries / 1693 tests。)
+# Measured at 2026-12-03 (三平台实例化 GPU 场景 + Web 分层回退):
+#   default cargo test --workspace --no-fail-fast      passed 1631, failed 0 / 229 targets
+#   (新增 X11 gpu_scene_x11 目标，并补齐 D3D11 / WebGL2 / RenderStats 场景回归。
+#    test inventory 206 binaries / 1702 tests。)
+# Measured at 2026-12-03 (X11 EGL current 生命周期 + Web 瞬态上传恢复):
+#   default cargo test --workspace --no-fail-fast      passed 1635, failed 0, ignored 77 / 229 targets
+#   (新增 X11 连续建窗/双窗口像素隔离回归、Web 瞬态场景上传恢复与 WebGL shader
+#    失败清理回归；Linux 侧另新增 4 条真实 EGL 用例。
+#    test inventory 206 binaries / 1706 tests。)
+# Measured at 2026-12-03 (Win32 D3D11 设备重建后图片纹理保持同一 TextureId):
+#   default cargo test --workspace --offline          passed 1637, failed 0, ignored 77 / 229 targets
+#   --include-ignored                                passed 1714, failed 0
+#   (新增 2 条真实 D3D11 回归：同一 Image 跨设备重建仍绘制原图；共享纹理的
+#    引用计数与 CPU 阴影跨重建保持。不新增测试目标；inventory 206 binaries / 1708 tests。)
+# Measured at 2026-12-03 (Win32 逐帧批次/脏区复用与诊断开关缓存):
+#   default cargo test --workspace --offline          passed 1641, failed 0, ignored 77 / 229 targets
+#   --include-ignored                                passed 1718, failed 0
+#   (新增 4 条单测：批次 gap/image/gap 顺序、零长度标记、批次缓冲复用、
+#    渲染自检开关缓存一致性；X11 另新增 1 条 Linux-only 源码守卫。
+#    inventory 206 binaries / 1712 tests。)
+# Measured at 2026-12-03 (Web ARIA treeitem 默认激活：选择 + 展开/折叠):
+#   default cargo test --workspace --offline          passed 1643, failed 0, ignored 77 / 229 targets
+#   --include-ignored                                passed 1720, failed 0
+#   (新增 2 条 y901-a11y 默认单测：动作清单镜像、空动作名不产生空 token；
+#    Web 后端 a11y feature 另增 5 条激活映射单测，不进入默认 workspace 计数。
+#    inventory 206 binaries / 1714 tests。)
+# Measured at 2026-12-03 (X11 原生弹层指针抓取 + 抓取冲突降级):
+#   default cargo test --workspace --offline          passed 1645, failed 0, ignored 77 / 229 targets
+#   --include-ignored                                passed 1722, failed 0
+#   (新增 2 条跨平台协议单测：GrabPointer 字段布局、UngrabPointer 布局；
+#    Linux real_window 另新增 1 条 grab 冲突降级用例，不进入 Windows 默认计数。
+#    inventory 206 binaries / 1716 tests。)
+1645

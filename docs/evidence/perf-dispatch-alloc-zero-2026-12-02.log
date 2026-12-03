@@ -1,0 +1,16 @@
+   Compiling y901-ui v0.9.0 (F:\Y901\crates\y901-ui)
+    Finished `release` profile [optimized] target(s) in 3.63s
+     Running tests\perf_dispatch_alloc.rs (target\release\deps\perf_dispatch_alloc-3f7dcad689b92a40.exe)
+
+running 4 tests
+[dispatch] 100 节点树，键盘事件：每帧 0.00 次分配（1000 次共 0 次）
+test dispatch_allocs_per_event ... ok
+[dispatch] 100 节点树，同位置 MouseMove：每帧 0.00 次分配
+test hover_allocs_per_event ... ok
+[dispatch] 100 节点树，空白处 MouseMove：每帧 0.00 次分配
+test hover_blank_area_allocs_per_event ... ok
+[dispatch] 100 节点树，有焦点 MouseMove：每帧 0.00 次分配
+test hover_with_focus_allocs_per_event ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

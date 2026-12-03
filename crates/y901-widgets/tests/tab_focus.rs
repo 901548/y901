@@ -24,7 +24,7 @@ impl TextMetrics for Mono {
 
 /// 声明"我要自己处理 Tab"的通用探针。
 ///
-/// 之前用 TerminalWidget 充当这个角色；终端搬到 `y901-extras` 之后，
+/// 之前用 TerminalWidget 充当这个角色；终端搬到可选的 `y901-extras` 之后，
 /// 这里验证的是**框架机制**：谁声明 `wants_tab()`，Tab 就归谁。
 struct TabConsumer {
     id: &'static str,

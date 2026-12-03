@@ -198,6 +198,21 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     if sem.sensitive {
         out.push(("data-y901-sensitive".into(), "true".into()));
     }
+    // 私有动作清单：ARIA 本身没有"可执行动作名列表"属性，但 Web 后端的
+    // 委托激活需要知道目标是否真的声明了 click / expand / collapse，不能
+    // 靠角色猜。动作名必须是空格分隔的 token（框架内建动作都满足）。
+    if !sem.actions.is_empty() {
+        let actions = sem
+            .actions
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !actions.is_empty() {
+            out.push(("data-y901-actions".into(), actions));
+        }
+    }
     out
 }
 
@@ -420,6 +435,32 @@ mod tests {
         assert_eq!(a.attr("aria-expanded"), None);
         assert_eq!(a.attr("aria-live"), None);
         assert_eq!(a.attr("aria-modal"), None);
+        assert_eq!(a.attr("data-y901-actions"), None);
+    }
+
+    #[test]
+    fn declared_actions_are_mirrored_for_web_activation() {
+        let mut n = node("src", "tree_item");
+        n.semantics = n
+            .semantics
+            .expanded(false)
+            .action("collapse")
+            .action("click")
+            .action("expand");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(
+            a.attr("data-y901-actions"),
+            Some("collapse click expand"),
+            "动作顺序必须原样保留；Web 端据此决定激活映射"
+        );
+    }
+
+    #[test]
+    fn empty_action_names_do_not_emit_an_empty_token_list() {
+        let mut n = node("x", "button");
+        n.semantics = n.semantics.action("");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("data-y901-actions"), None);
     }
 
     #[test]

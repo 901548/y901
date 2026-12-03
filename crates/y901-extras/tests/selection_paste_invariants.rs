@@ -10,7 +10,7 @@
 //!    `\x08` 能改写行内内容）—— 这是安全红线；
 //! 4. `sanitize()` **幂等**（清洗两次 == 一次），否则"先清洗再转发"的链路会二次变化。
 
-use y901_core::{CellKind, Grid, STYLE_DEFAULT};
+use y901_extras::grid::{CellKind, Grid, STYLE_DEFAULT};
 use y901_extras::selection::Selection;
 
 struct Lcg(u64);

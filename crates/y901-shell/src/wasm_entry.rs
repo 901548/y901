@@ -4,6 +4,7 @@
 //! 反向依赖会构成循环，Cargo 直接拒绝。
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
@@ -59,6 +60,104 @@ struct RuntimeEntry {
     state: Rc<RefCell<WasmState>>,
     /// 只记录经过 Host 的框架事件。每个实例独立，避免多 canvas 串计数。
     probe: Rc<RefCell<EventProbeState>>,
+}
+
+/// 调试轨迹最多保留的条目数。
+///
+/// 轨迹面向“最近发生了什么”，不是审计日志；有界环形缓冲可避免长时间运行后
+/// 占用不断增长。高频 `MouseMove` / `Tick` 明确不记录，防止把有意义的事件冲掉。
+const TRACE_CAPACITY: usize = 64;
+
+/// 单条 detail 的最大字符数；避免把巨型 JSON 参数塞进调试快照。
+const TRACE_DETAIL_CHARS: usize = 180;
+
+#[derive(Debug)]
+struct TraceEntry {
+    seq: u64,
+    category: &'static str,
+    name: String,
+    detail: String,
+}
+
+impl TraceEntry {
+    fn to_json(&self) -> Json {
+        Json::obj()
+            .set("seq", self.seq)
+            .set("category", self.category)
+            .set("name", self.name.clone())
+            .set("detail", self.detail.clone())
+    }
+}
+
+fn clip_trace_detail(detail: String) -> String {
+    if detail.chars().count() <= TRACE_DETAIL_CHARS {
+        return detail;
+    }
+    let mut clipped = detail.chars().take(TRACE_DETAIL_CHARS).collect::<String>();
+    clipped.push('…');
+    clipped
+}
+
+fn event_trace(ev: &UiEvent) -> Option<(&'static str, String)> {
+    match ev {
+        UiEvent::Key { key, modifiers } => {
+            Some(("key", format!("{key:?} modifiers={modifiers:?}")))
+        }
+        UiEvent::KeyRepeat { key, modifiers } => {
+            Some(("key_repeat", format!("{key:?} modifiers={modifiers:?}")))
+        }
+        UiEvent::KeyUp { key, modifiers } => {
+            Some(("key_up", format!("{key:?} modifiers={modifiers:?}")))
+        }
+        UiEvent::Text(text) => Some(("text", format!("chars={}", text.chars().count()))),
+        UiEvent::Compose(text) => Some(("compose", format!("chars={}", text.chars().count()))),
+        UiEvent::FileDrop { paths, files, pos } => Some((
+            "file_drop",
+            format!(
+                "files={} paths={} at {:.1},{:.1}",
+                files.len(),
+                paths.len(),
+                pos.x,
+                pos.y
+            ),
+        )),
+        UiEvent::Wheel { delta, pos, mods } => Some((
+            "wheel",
+            format!(
+                "delta={delta:.2} at {:.1},{:.1} modifiers={mods:?}",
+                pos.x, pos.y
+            ),
+        )),
+        UiEvent::MouseDown { pos, button } => Some((
+            "mouse_down",
+            format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
+        )),
+        UiEvent::MouseUp { pos, button } => Some((
+            "mouse_up",
+            format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
+        )),
+        UiEvent::MouseEnter => Some(("mouse_enter", String::new())),
+        UiEvent::MouseLeave => Some(("mouse_leave", String::new())),
+        UiEvent::Focus(on) => Some(("focus", format!("on={on}"))),
+        UiEvent::Resize => Some(("resize", String::new())),
+        UiEvent::Action { name, args } => Some(("action", format!("{name} args={}", args.dump()))),
+        // 高频事件已有累计计数；轨迹只保留低噪声、可解释的事件。
+        UiEvent::MouseMove { .. } | UiEvent::Tick => None,
+    }
+}
+
+fn command_trace(cmd: &Command) -> (String, String) {
+    match cmd {
+        Command::Node {
+            target,
+            action,
+            args,
+        } => (
+            action.clone(),
+            format!("node={target} args={}", args.dump()),
+        ),
+        Command::App { name, args } => (name.clone(), format!("args={}", args.dump())),
+    }
 }
 
 fn find_runtime(id: &str) -> Option<Rc<RuntimeEntry>> {
@@ -169,6 +268,8 @@ struct EventProbeState {
     last_command: Option<String>,
     drop_count: u32,
     last_files: Vec<DroppedFile>,
+    trace_seq: u64,
+    trace: VecDeque<TraceEntry>,
 }
 
 impl EventProbeState {
@@ -187,6 +288,8 @@ impl EventProbeState {
             last_command: None,
             drop_count: 0,
             last_files: Vec::new(),
+            trace_seq: 0,
+            trace: VecDeque::new(),
         }
     }
 
@@ -217,11 +320,38 @@ impl EventProbeState {
             }
             _ => {}
         }
+        if let Some((name, detail)) = event_trace(ev) {
+            self.push_trace("event", name, detail);
+        }
     }
 
-    fn record_command(&mut self, name: &str) {
+    fn record_command(&mut self, cmd: &Command) {
+        let name = command_name(cmd);
         self.command_count += 1;
         self.last_command = Some(name.to_string());
+        let (name, detail) = command_trace(cmd);
+        self.push_trace("command", &name, detail);
+    }
+
+    fn push_trace(&mut self, category: &'static str, name: &str, detail: String) {
+        self.trace_seq = self.trace_seq.wrapping_add(1);
+        if self.trace.len() >= TRACE_CAPACITY {
+            self.trace.pop_front();
+        }
+        self.trace.push_back(TraceEntry {
+            seq: self.trace_seq,
+            category,
+            name: name.to_string(),
+            detail: clip_trace_detail(detail),
+        });
+    }
+
+    fn clear_trace(&mut self) {
+        self.trace.clear();
+    }
+
+    fn trace_json(&self) -> Json {
+        Json::Arr(self.trace.iter().map(TraceEntry::to_json).collect())
     }
 }
 
@@ -254,7 +384,7 @@ impl Host for MinimalHost {
         // 也看不出到底有没有命令到达。现在先打印，再按名字回应。
         let name = command_name(&cmd);
         console_log(&format!("[y901] command: {name} ({cmd:?})"));
-        self.probe.borrow_mut().record_command(name);
+        self.probe.borrow_mut().record_command(&cmd);
         if let Command::App { name, args } = &cmd {
             if name == "composites.priority" {
                 let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
@@ -425,6 +555,20 @@ pub fn y901_start_ticks() -> Result<(), JsValue> {
         "y901-canvas",
         "ticks",
         Box::new(crate::demo::build_ticks_demo_page),
+    )
+}
+
+/// **WebGL2 多纹理批次验收入口**：两张不同纹理夹纯色填充，稳定产生多批次。
+///
+/// `www/webgl-batches.html` 用它验证 GLES/WebGL 没有 StartInstance 时，
+/// 每个批次都重新上传自己的实例切片；2D 包用同一 UI 做截图基线。
+#[wasm_bindgen]
+pub fn y901_start_image_batches() -> Result<(), JsValue> {
+    start_with(
+        "batches",
+        "y901-canvas",
+        "batches",
+        Box::new(crate::demo::build_image_batches_demo_page),
     )
 }
 
@@ -755,9 +899,10 @@ fn tree_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
 /// 所以真实浏览器验收必须直接读这个探针。
 ///
 /// `renderer` 只会是 `webgl2` / `2d` / `none`；`lastPlan` 是 `skip` / `full` /
-/// `rects:N`。启用 `webgl` feature 时额外返回 `webglError`（空串 = 初始化成功）
-/// 与上下文状态：`webglContextLost` / `webglLostEvents` / `webglRestoredEvents` /
-/// `webglRebuilds`。
+/// `rects:N`。启用 `webgl` feature 时额外返回 `webglError`、实例化场景状态
+///（`webglSceneReady` / `webglSceneError` / `webglSceneDisabled` / `gpuFrames` /
+/// `gpuInstances` / `gpuDrawnInstances` / `gpuBatches` / `gpuAtlasBytes`）与上下文状态（`webglContextLost` /
+/// `webglLostEvents` / `webglRestoredEvents` / `webglRebuilds`）。
 #[wasm_bindgen]
 pub fn y901_renderer_probe() -> Result<String, JsValue> {
     renderer_probe(None)
@@ -800,6 +945,8 @@ fn renderer_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .set("lastUpload", last_upload)
         .set("uploadedFrames", s.present.uploaded_frames())
         .set("presentCalls", s.present.present_calls())
+        .set("renderCalls", s.present.render_calls())
+        .set("skippedFrames", s.present.skipped_frames())
         .set("canvasWidth", s.canvas.width())
         .set("canvasHeight", s.canvas.height())
         .set("dpr", s.dpr.get() as f64)
@@ -809,6 +956,17 @@ fn renderer_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         let status = s.present.webgl_context_status().unwrap_or_default();
         probe = probe
             .set("webglError", s.present.webgl_error().unwrap_or(""))
+            .set("webglSceneReady", s.present.webgl_scene_ready())
+            .set(
+                "webglSceneError",
+                s.present.webgl_scene_error().unwrap_or(""),
+            )
+            .set("webglSceneDisabled", s.present.webgl_scene_disabled())
+            .set("gpuFrames", s.present.gpu_scene_frames())
+            .set("gpuInstances", s.present.gpu_scene_instances())
+            .set("gpuDrawnInstances", s.present.gpu_scene_drawn())
+            .set("gpuBatches", s.present.gpu_scene_batches())
+            .set("gpuAtlasBytes", s.present.gpu_scene_atlas_bytes())
             .set("webglContextLost", status.lost)
             .set("webglLostEvents", status.lost_events)
             .set("webglRestoredEvents", status.restored_events)
@@ -937,7 +1095,10 @@ fn event_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .set("focus", focus)
         .set("focusOrderLen", focus_order_len)
         .set("dropCount", p.drop_count)
-        .set("files", files))
+        .set("files", files)
+        .set("traceCapacity", TRACE_CAPACITY)
+        .set("traceTotal", p.trace_seq)
+        .set("trace", p.trace_json()))
 }
 
 /// **开发者调试入口**：开关指定实例的分阶段采样。
@@ -1067,6 +1228,30 @@ fn tree_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
 #[wasm_bindgen]
 pub fn y901_debug_runtimes() -> String {
     runtimes_json().dump()
+}
+
+/// **开发者调试入口**：清空指定实例的最近事件 / 命令轨迹。
+///
+/// 只清轨迹，不清累计计数、最近命令或语义树。用于复现问题时划一条新的时间线。
+#[wasm_bindgen]
+pub fn y901_debug_clear_trace() -> Result<(), JsValue> {
+    clear_debug_trace(None)
+}
+
+/// 按实例清空最近事件 / 命令轨迹。
+#[wasm_bindgen]
+pub fn y901_debug_clear_trace_for(instance_id: &str) -> Result<(), JsValue> {
+    clear_debug_trace(Some(instance_id))
+}
+
+fn clear_debug_trace(instance_id: Option<&str>) -> Result<(), JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let mut probe = entry
+        .probe
+        .try_borrow_mut()
+        .map_err(|_| JsValue::from_str("Y901: 事件探针被重入借用"))?;
+    probe.clear_trace();
+    Ok(())
 }
 
 fn runtimes_json() -> Json {

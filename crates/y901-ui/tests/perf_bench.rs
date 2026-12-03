@@ -9,8 +9,8 @@
 use std::time::Instant;
 
 use y901_ui::{
-    Constraints, DirtyRegion, EventCtx, EventResult, Flex, Rect, RenderCtx, Semantics, Size,
-    TextMetrics, TextStyle, UiEvent, UiTree, Widget,
+    Constraints, Cursor, DirtyRegion, EventCtx, EventResult, Flex, Pos, Rect, RenderCtx, Semantics,
+    Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
 };
 
 struct Mono;
@@ -198,6 +198,60 @@ fn bench_layout_10k_flat() {
 #[ignore = "基准：--ignored --nocapture"]
 fn bench_layout_50k_flat() {
     bench_layout("50k flat", flat(50_000), 10);
+}
+
+/// 高频鼠标路径：`cursor_at` 与同坐标 `MouseMove` 的墙钟耗时。
+///
+/// 树是 10k 个不重叠叶子；查询点落在第一个叶子里。旧 `cursor_at`
+/// 会递归遍历整棵树，而 `MouseMove` 已经走稠密 `paint_order`。
+/// 这个基准把两者的差距固定下来，避免以后又把光标查询退回全树递归。
+#[test]
+#[ignore = "基准：--ignored --nocapture"]
+fn bench_cursor_and_mousemove_10k() {
+    const N: usize = 10_000;
+    const ROUNDS: usize = 500;
+
+    let mut tree = UiTree::new(flat(N));
+    tree.layout(Size::new(2000.0, 2000.0), &Mono);
+    let r = tree.rect_of("f0").expect("f0 应有布局矩形");
+    let pos = Pos::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let event = UiEvent::MouseMove { pos };
+
+    for _ in 0..20 {
+        let _ = std::hint::black_box(tree.cursor_at(pos));
+        let _ = tree.dispatch(&event);
+    }
+
+    let mut cursor_samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let t = Instant::now();
+        let cursor = tree.cursor_at(pos);
+        cursor_samples.push(t.elapsed().as_secs_f64() * 1e6);
+        assert_eq!(cursor, Cursor::Default);
+    }
+
+    let mut move_samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let t = Instant::now();
+        let _ = tree.dispatch(&event);
+        move_samples.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+
+    for (name, samples) in [
+        ("cursor_at", &mut cursor_samples),
+        ("mousemove", &mut move_samples),
+    ] {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let avg = samples.iter().sum::<f64>() / samples.len() as f64;
+        eprintln!(
+            "[cursor] {name} {N} nodes: avg={avg:.1}us p50={:.1}us p95={:.1}us max={:.1}us",
+            pct(samples, 0.50),
+            pct(samples, 0.95),
+            samples.last().copied().unwrap_or(0.0)
+        );
+        // 防止编译器把整段删掉；同时给一个极宽松的上限，抓的是数量级回退。
+        assert!(avg < 20_000.0, "{name} 在 10k 节点树上不应超过 20ms");
+    }
 }
 
 #[test]

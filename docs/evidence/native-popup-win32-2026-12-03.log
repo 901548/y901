@@ -1,0 +1,30 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-b130212e3a873267.exe)
+
+running 2 tests
+test native_popup_window_geometry_input_focus_and_cleanup ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture
+test native_popup_renders_to_a_local_soft_surface ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-b130212e3a873267.exe)
+
+running 1 test
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+test native_popup_window_geometry_input_focus_and_cleanup ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.25s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-b130212e3a873267.exe)
+
+running 1 test
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=13.75 atlas=1024
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=13.75 atlas=1024
+test native_popup_window_geometry_input_focus_and_cleanup ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.55s
+

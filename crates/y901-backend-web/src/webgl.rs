@@ -1,8 +1,9 @@
 //! 可选 WebGL2 上屏路径（feature `webgl`）。
 //!
-//! 软后端仍负责产出 BGRA 像素；这里只把 BGRA→RGBA 后的整帧/脏窗口上传为
-//! WebGL 纹理，再用一个覆盖全屏的三角形带绘制。它不替代软光栅，只是把
-//! `putImageData` 的全帧跨界拷贝换成 `texSubImage2D` + 一次 draw。
+//! 软后端仍负责产出 BGRA 像素；这里把原始 BGRA 直接上传为纹理，由片元着色器
+//! 在采样后交换 R/B，再用一个覆盖全屏的三角形带绘制。它不替代软光栅，只是把
+//! `putImageData` 的全帧跨界拷贝换成 `texSubImage2D` + 一次 draw，并省掉
+//! WebGL 路径上的 CPU 通道转换。
 //!
 //! **默认关闭**：WebGL2 上下文创建或 shader 编译失败时，
 //! [`crate::present::Present`] 会回退 2D。运行时上下文丢失后不会改绑 2D
@@ -29,35 +30,50 @@ void main() {
 }
 "#;
 
-/// 片元着色器：直接采样 RGBA8 纹理，不做混合或颜色转换。
+/// 片元着色器：采样原始 BGRA 纹理，交换 R/B 后输出 RGBA。
+///
+/// 软后端输出的是 BGRA；纹理字节按 RGBA 解释时 `c.r` 实际是 B、`c.b` 实际是 R。
+/// 因此这里显式输出 `(c.b, c.g, c.r, c.a)`。`NEAREST` 过滤且不做混合，保证与
+/// 2D `putImageData` 路径逐像素一致。
 pub const FRAGMENT_SHADER: &str = r#"#version 300 es
 precision mediump float;
 uniform sampler2D u_tex;
 in vec2 v_uv;
 out vec4 out_color;
 void main() {
-    out_color = texture(u_tex, v_uv);
+    vec4 c = texture(u_tex, v_uv);
+    out_color = vec4(c.b, c.g, c.r, c.a);
 }
 "#;
+
+/// GPU 场景顶点着色器：每个实例 6 个顶点，6 个 `vec4` 属性共 96 字节。
+pub const SCENE_VERTEX_SHADER: &str = y901_render::GLSL_SCENE_VERTEX;
+
+/// GPU 场景片元着色器：与 D3D11 的 `ps_main` / `ps_image` 同语义。
+pub const SCENE_FRAGMENT_SHADER: &str = y901_render::GLSL_SCENE_FRAGMENT;
 
 const VERTICES: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
 
 const TRIANGLE_STRIP: u32 = 0x0005;
+const TRIANGLES: u32 = 0x0004;
 const VERTEX_SHADER_KIND: u32 = 0x8B31;
 const FRAGMENT_SHADER_KIND: u32 = 0x8B30;
 const COMPILE_STATUS: u32 = 0x8B81;
 const LINK_STATUS: u32 = 0x8B82;
 const ARRAY_BUFFER: u32 = 0x8892;
 const STATIC_DRAW: u32 = 0x88E4;
+const DYNAMIC_DRAW: u32 = 0x88E8;
 const FLOAT: u32 = 0x1406;
 const TEXTURE_2D: u32 = 0x0DE1;
 const RGBA: u32 = 0x1908;
 const UNSIGNED_BYTE: u32 = 0x1401;
 const RGBA8: u32 = 0x8058;
 const TEXTURE0: u32 = 0x84C0;
+const TEXTURE1: u32 = 0x84C1;
 const TEXTURE_MIN_FILTER: u32 = 0x2801;
 const TEXTURE_MAG_FILTER: u32 = 0x2800;
 const NEAREST: u32 = 0x2600;
+const LINEAR: u32 = 0x2601;
 const TEXTURE_WRAP_S: u32 = 0x2802;
 const TEXTURE_WRAP_T: u32 = 0x2803;
 const CLAMP_TO_EDGE: u32 = 0x812F;
@@ -67,6 +83,9 @@ const UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
 const UNPACK_SKIP_ROWS: u32 = 0x0CF3;
 const DEPTH_TEST: u32 = 0x0B71;
 const BLEND: u32 = 0x0BE2;
+const ONE: u32 = 1;
+const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+const COLOR_BUFFER_BIT: u32 = 0x4000;
 
 #[wasm_bindgen]
 extern "C" {
@@ -120,6 +139,8 @@ extern "C" {
     fn attach_shader(this: &WebGl2RenderingContext, program: &WebGlProgram, shader: &WebGlShader);
     #[wasm_bindgen(method, structural, js_name = "linkProgram")]
     fn link_program(this: &WebGl2RenderingContext, program: &WebGlProgram);
+    #[wasm_bindgen(method, structural, js_name = "deleteProgram")]
+    fn delete_program(this: &WebGl2RenderingContext, program: &WebGlProgram);
     #[wasm_bindgen(method, structural, js_name = "getProgramParameter")]
     fn get_program_parameter(
         this: &WebGl2RenderingContext,
@@ -147,15 +168,25 @@ extern "C" {
     ) -> Option<WebGlUniformLocation>;
     #[wasm_bindgen(method, structural, js_name = "uniform1i")]
     fn uniform1i(this: &WebGl2RenderingContext, location: &WebGlUniformLocation, value: i32);
+    #[wasm_bindgen(method, structural, js_name = "uniform1f")]
+    fn uniform1f(this: &WebGl2RenderingContext, location: &WebGlUniformLocation, value: f32);
+    #[wasm_bindgen(method, structural, js_name = "uniform2f")]
+    fn uniform2f(this: &WebGl2RenderingContext, location: &WebGlUniformLocation, x: f32, y: f32);
 
     #[wasm_bindgen(method, structural, js_name = "createBuffer")]
     fn create_buffer(this: &WebGl2RenderingContext) -> Option<WebGlBuffer>;
+    #[wasm_bindgen(method, structural, js_name = "deleteBuffer")]
+    fn delete_buffer(this: &WebGl2RenderingContext, buffer: &WebGlBuffer);
     #[wasm_bindgen(method, structural, js_name = "bindBuffer")]
     fn bind_buffer(this: &WebGl2RenderingContext, target: u32, buffer: &WebGlBuffer);
     #[wasm_bindgen(method, structural, js_name = "bufferData")]
     fn buffer_data_f32(this: &WebGl2RenderingContext, target: u32, data: &[f32], usage: u32);
+    #[wasm_bindgen(method, structural, js_name = "bufferData")]
+    fn buffer_data_bytes(this: &WebGl2RenderingContext, target: u32, data: &[u8], usage: u32);
     #[wasm_bindgen(method, structural, js_name = "createVertexArray")]
     fn create_vertex_array(this: &WebGl2RenderingContext) -> Option<WebGlVertexArrayObject>;
+    #[wasm_bindgen(method, structural, js_name = "deleteVertexArray")]
+    fn delete_vertex_array(this: &WebGl2RenderingContext, vertex_array: &WebGlVertexArrayObject);
     #[wasm_bindgen(method, structural, js_name = "bindVertexArray")]
     fn bind_vertex_array(this: &WebGl2RenderingContext, vertex_array: &WebGlVertexArrayObject);
     #[wasm_bindgen(method, structural, js_name = "enableVertexAttribArray")]
@@ -170,9 +201,13 @@ extern "C" {
         stride: i32,
         offset: i32,
     );
+    #[wasm_bindgen(method, structural, js_name = "vertexAttribDivisor")]
+    fn vertex_attrib_divisor(this: &WebGl2RenderingContext, index: u32, divisor: u32);
 
     #[wasm_bindgen(method, structural, js_name = "createTexture")]
     fn create_texture(this: &WebGl2RenderingContext) -> Option<WebGlTexture>;
+    #[wasm_bindgen(method, structural, js_name = "deleteTexture")]
+    fn delete_texture(this: &WebGl2RenderingContext, texture: &WebGlTexture);
     #[wasm_bindgen(method, structural, js_name = "bindTexture")]
     fn bind_texture(this: &WebGl2RenderingContext, target: u32, texture: &WebGlTexture);
     #[wasm_bindgen(method, structural, js_name = "activeTexture")]
@@ -210,10 +245,26 @@ extern "C" {
 
     #[wasm_bindgen(method, structural, js_name = "viewport")]
     fn viewport(this: &WebGl2RenderingContext, x: i32, y: i32, width: i32, height: i32);
+    #[wasm_bindgen(method, structural, js_name = "enable")]
+    fn enable(this: &WebGl2RenderingContext, capability: u32);
     #[wasm_bindgen(method, structural, js_name = "disable")]
     fn disable(this: &WebGl2RenderingContext, capability: u32);
+    #[wasm_bindgen(method, structural, js_name = "blendFunc")]
+    fn blend_func(this: &WebGl2RenderingContext, sfactor: u32, dfactor: u32);
+    #[wasm_bindgen(method, structural, js_name = "clearColor")]
+    fn clear_color(this: &WebGl2RenderingContext, red: f32, green: f32, blue: f32, alpha: f32);
+    #[wasm_bindgen(method, structural, js_name = "clear")]
+    fn clear(this: &WebGl2RenderingContext, mask: u32);
     #[wasm_bindgen(method, structural, js_name = "drawArrays")]
     fn draw_arrays(this: &WebGl2RenderingContext, mode: u32, first: i32, count: i32);
+    #[wasm_bindgen(method, structural, js_name = "drawArraysInstanced")]
+    fn draw_arrays_instanced(
+        this: &WebGl2RenderingContext,
+        mode: u32,
+        first: i32,
+        count: i32,
+        instance_count: i32,
+    );
     #[wasm_bindgen(method, structural, js_name = "isContextLost")]
     fn is_context_lost(this: &WebGl2RenderingContext) -> bool;
 }
@@ -266,13 +317,28 @@ pub struct WebGlContextStatus {
     pub rebuilds: u32,
 }
 
-struct GlResources {
+struct BlitResources {
     program: WebGlProgram,
     vertex_array: WebGlVertexArrayObject,
-    // VAO 只保存 attribute 绑定；显式持有 buffer，避免 JS 侧对象被回收后
-    // 恢复路径之外的驱动实现出现悬空绑定。
     _buffer: WebGlBuffer,
     texture: WebGlTexture,
+}
+
+struct SceneResources {
+    program: WebGlProgram,
+    vertex_array: WebGlVertexArrayObject,
+    buffer: WebGlBuffer,
+    atlas: WebGlTexture,
+    atlas_size: u32,
+    images: std::collections::HashMap<u64, WebGlTexture>,
+    u_viewport: WebGlUniformLocation,
+    u_gamma: WebGlUniformLocation,
+    u_image_mode: WebGlUniformLocation,
+}
+
+struct GlResources {
+    blit: BlitResources,
+    scene: Option<SceneResources>,
 }
 
 /// WebGL2 呈现器。字段只在真实浏览器里可用；native 构建仅做编译与纯函数测试。
@@ -283,14 +349,33 @@ pub struct WebGlRenderer {
     size: (u32, u32),
     last_restore: u32,
     rebuilds: u32,
+    resources_generation: u64,
     saw_loss: bool,
     error: Option<String>,
+    scene_error: Option<String>,
+}
+
+/// 一帧实例化场景提交后的可观测计数。
+///
+/// `atlas_bytes` 是本帧实际写入字形纹理的字节数；首帧或图集重建时为整张图集，
+/// 其余帧为脏矩形面积之和。实例/批次计数与 `GpuScene` 的最终提交一致。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneSubmitStats {
+    /// 本帧上传的字形图集字节数。
+    pub atlas_bytes: u64,
+    /// 推进的实例数。
+    pub instances: u32,
+    /// 实际提交绘制的实例数（缺失图片纹理的批次会被跳过）。
+    pub instances_drawn: u32,
+    /// 实际绘制批次数。
+    pub batches: u32,
 }
 
 impl WebGlRenderer {
-    /// 创建上下文、编译 shader、建立全屏三角形带与纹理。
+    /// 创建上下文、编译上屏与场景 shader、建立实例缓冲和纹理。
     ///
-    /// 返回 `Err` 时调用方应回退到 2D；错误字符串只用于诊断，不向业务层传播。
+    /// 场景 shader 失败时仍保留纹理上屏资源：调用方可用软后端继续渲染，
+    /// 再由 WebGL 把整帧纹理送上屏。上下文本身不可用时才返回 `Err`。
     pub fn new(canvas: &HtmlCanvasElement) -> Result<Self, String> {
         let gl = canvas
             .get_context_webgl2("webgl2")
@@ -307,8 +392,10 @@ impl WebGlRenderer {
             size: (0, 0),
             last_restore: 0,
             rebuilds: 0,
+            resources_generation: 0,
             saw_loss: false,
             error: None,
+            scene_error: None,
         };
         renderer.create_resources()?;
         Ok(renderer)
@@ -334,9 +421,34 @@ impl WebGlRenderer {
         self.needs_rebuild() || self.gl.is_context_lost()
     }
 
-    /// 最近一次重建失败原因。
+    /// 场景实例管线是否可用。
+    pub fn scene_ready(&self) -> bool {
+        !self.gl.is_context_lost()
+            && !self.needs_rebuild()
+            && self
+                .resources
+                .as_ref()
+                .is_some_and(|resources| resources.scene.is_some())
+    }
+
+    /// 当前 WebGL2 上下文是否处于丢失状态。
+    pub fn is_context_lost(&self) -> bool {
+        self.gl.is_context_lost()
+    }
+
+    /// GPU 资源代次；上下文恢复并重建资源后会递增。
+    pub fn resources_generation(&self) -> u64 {
+        self.resources_generation
+    }
+
+    /// 场景 shader / 资源编译失败原因（纹理上屏回退仍可能可用）。
+    pub fn scene_error(&self) -> Option<&str> {
+        self.scene_error.as_deref()
+    }
+
+    /// 最近一次上下文/资源重建失败原因。
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_deref().or(self.scene_error.as_deref())
     }
 
     fn needs_rebuild(&self) -> bool {
@@ -352,73 +464,23 @@ impl WebGlRenderer {
     /// `getContext`。
     fn create_resources(&mut self) -> Result<(), String> {
         let gl = &self.gl;
+        let blit = create_blit_resources(gl)?;
+        let (scene, scene_error) = match create_scene_resources(gl) {
+            Ok(scene) => (Some(scene), None),
+            Err(error) => {
+                eprintln!("[y901] WebGL2 场景管线不可用，回退纹理上屏：{error}");
+                (None, Some(error))
+            }
+        };
 
-        let vertex = compile_shader(gl, VERTEX_SHADER_KIND, VERTEX_SHADER)?;
-        let fragment = compile_shader(gl, FRAGMENT_SHADER_KIND, FRAGMENT_SHADER)?;
-        let program = gl
-            .create_program()
-            .ok_or_else(|| "createProgram 返回 null".to_string())?;
-        gl.attach_shader(&program, &vertex);
-        gl.attach_shader(&program, &fragment);
-        gl.link_program(&program);
-        gl.delete_shader(&vertex);
-        gl.delete_shader(&fragment);
-        if !gl
-            .get_program_parameter(&program, LINK_STATUS)
-            .as_bool()
-            .unwrap_or(false)
-        {
-            let log = gl
-                .get_program_info_log(&program)
-                .unwrap_or_else(|| "(no program log)".to_string());
-            return Err(format!("WebGL2 linkProgram 失败：{log}"));
-        }
-
-        let a_pos = gl.get_attrib_location(&program, "a_pos");
-        if a_pos < 0 {
-            return Err("WebGL2 找不到 a_pos attribute".to_string());
-        }
-        let vertex_array = gl
-            .create_vertex_array()
-            .ok_or_else(|| "createVertexArray 返回 null".to_string())?;
-        gl.bind_vertex_array(&vertex_array);
-        let buffer = gl
-            .create_buffer()
-            .ok_or_else(|| "createBuffer 返回 null".to_string())?;
-        gl.bind_buffer(ARRAY_BUFFER, &buffer);
-        gl.buffer_data_f32(ARRAY_BUFFER, &VERTICES, STATIC_DRAW);
-        gl.enable_vertex_attrib_array(a_pos as u32);
-        gl.vertex_attrib_pointer_f32(a_pos as u32, 2, FLOAT, false, 0, 0);
-
-        let texture = gl
-            .create_texture()
-            .ok_or_else(|| "createTexture 返回 null".to_string())?;
-        gl.active_texture(TEXTURE0);
-        gl.bind_texture(TEXTURE_2D, &texture);
-        gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32);
-        gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST as i32);
-        gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
-        gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
-
-        let uniform = gl
-            .get_uniform_location(&program, "u_tex")
-            .ok_or_else(|| "WebGL2 找不到 u_tex uniform".to_string())?;
-        gl.use_program(&program);
-        gl.uniform1i(&uniform, 0);
-        gl.disable(BLEND);
-        gl.disable(DEPTH_TEST);
-        gl.pixel_storei(UNPACK_ALIGNMENT, 1);
-
-        self.resources = Some(GlResources {
-            program,
-            vertex_array,
-            _buffer: buffer,
-            texture,
-        });
+        self.resources = Some(GlResources { blit, scene });
+        self.resources_generation = self.resources_generation.wrapping_add(1);
+        self.scene_error = scene_error;
         self.size = (0, 0);
         self.saw_loss = false;
         self.last_restore = self.signals.restored_events();
         self.error = None;
+        gl.pixel_storei(UNPACK_ALIGNMENT, 1);
         Ok(())
     }
 
@@ -455,7 +517,7 @@ impl WebGlRenderer {
         if w == 0 || h == 0 || pixels.len() < need {
             return false;
         }
-        self.gl.bind_texture(TEXTURE_2D, &resources.texture);
+        self.gl.bind_texture(TEXTURE_2D, &resources.blit.texture);
 
         let size_changed = self.size != (w, h);
         if size_changed {
@@ -511,11 +573,113 @@ impl WebGlRenderer {
         if self.gl.is_context_lost() {
             return;
         }
-        self.gl.use_program(&resources.program);
-        self.gl.bind_vertex_array(&resources.vertex_array);
+        self.gl.use_program(&resources.blit.program);
+        self.gl.bind_vertex_array(&resources.blit.vertex_array);
         self.gl.active_texture(TEXTURE0);
-        self.gl.bind_texture(TEXTURE_2D, &resources.texture);
+        self.gl.bind_texture(TEXTURE_2D, &resources.blit.texture);
         self.gl.draw_arrays(TRIANGLE_STRIP, 0, 4);
+    }
+
+    /// 用实例化 GPU 管线渲染一帧场景。
+    ///
+    /// `atlas` 是 CPU 字形图集（RGBA，RGB = 覆盖率），`meta` 描述图集脏区、
+    /// 图片上传/释放事件。失败后调用方可回到软后端 + [`Self::upload`]。
+    pub fn render_scene(
+        &mut self,
+        scene: &y901_render::GpuScene,
+        atlas: &[u8],
+        atlas_size: u32,
+        meta: &y901_render::GpuFrameMeta,
+        clear: y901_ui::Color,
+    ) -> Result<SceneSubmitStats, String> {
+        if self.gl.is_context_lost() {
+            self.mark_lost();
+            return Err("WebGL2 上下文已丢失".to_string());
+        }
+        if self.needs_rebuild() {
+            // 不在场景路径里顺手重建：调用方需要先走一次 CPU/纹理上屏，
+            // 让新上下文完成资源重建并触发图片纹理重传。这里返回可恢复错误。
+            return Err("WebGL2 资源等待重建".to_string());
+        }
+        let Some(resources) = self.resources.as_mut() else {
+            return Err("WebGL2 资源尚未创建".to_string());
+        };
+        let Some(scene_res) = resources.scene.as_mut() else {
+            return Err(self
+                .scene_error
+                .clone()
+                .unwrap_or_else(|| "WebGL2 场景管线不可用".to_string()));
+        };
+
+        release_images(&self.gl, scene_res, meta);
+        let atlas_bytes = upload_atlas(&self.gl, scene_res, atlas, atlas_size, meta)?;
+        upload_images(&self.gl, scene_res, meta)?;
+
+        let viewport = scene.viewport();
+        self.gl.bind_vertex_array(&scene_res.vertex_array);
+        self.gl.bind_buffer(ARRAY_BUFFER, &scene_res.buffer);
+        self.gl.use_program(&scene_res.program);
+        self.gl
+            .uniform2f(&scene_res.u_viewport, viewport.w, viewport.h);
+        self.gl.uniform1f(&scene_res.u_gamma, 1.0 / 2.2);
+        self.gl.viewport(0, 0, viewport.w as i32, viewport.h as i32);
+        self.gl.enable(BLEND);
+        self.gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA);
+        self.gl.disable(DEPTH_TEST);
+        self.gl.clear_color(
+            clear.r.clamp(0.0, 1.0),
+            clear.g.clamp(0.0, 1.0),
+            clear.b.clamp(0.0, 1.0),
+            clear.a.clamp(0.0, 1.0),
+        );
+        self.gl.clear(COLOR_BUFFER_BIT);
+
+        let mut drawn_instances = 0u32;
+        let mut drawn_batches = 0u32;
+        for batch in scene.batches_iter() {
+            if batch.count == 0 {
+                continue;
+            }
+            match batch.image {
+                Some(id) => {
+                    let Some(texture) = scene_res.images.get(&id) else {
+                        continue;
+                    };
+                    self.gl.active_texture(TEXTURE1);
+                    self.gl.bind_texture(TEXTURE_2D, texture);
+                    self.gl.uniform1i(&scene_res.u_image_mode, 1);
+                }
+                None => {
+                    self.gl.active_texture(TEXTURE0);
+                    self.gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
+                    self.gl.uniform1i(&scene_res.u_image_mode, 0);
+                }
+            }
+            let instances = scene.batch_instances(batch);
+            let bytes = y901_render::instances_as_bytes(instances);
+            if bytes.is_empty() {
+                continue;
+            }
+            // WebGL2 没有 StartInstance；每个批次必须重新上传自己的实例切片，
+            // 否则所有批次都会从实例 0 开始画。实例本就是 96 字节的连续 `f32`
+            // 布局，直接上传字节视图，避免逐字段展开到临时 `Vec<f32>`。
+            self.gl.buffer_data_bytes(ARRAY_BUFFER, bytes, DYNAMIC_DRAW);
+            self.gl.draw_arrays_instanced(
+                TRIANGLES,
+                0,
+                6,
+                instances.len().min(i32::MAX as usize) as i32,
+            );
+            drawn_instances =
+                drawn_instances.saturating_add(instances.len().min(u32::MAX as usize) as u32);
+            drawn_batches = drawn_batches.saturating_add(1);
+        }
+        Ok(SceneSubmitStats {
+            atlas_bytes,
+            instances: scene.instances().len().min(u32::MAX as usize) as u32,
+            instances_drawn: drawn_instances,
+            batches: drawn_batches,
+        })
     }
 
     /// 是否已创建有效纹理尺寸。
@@ -544,6 +708,333 @@ impl WebGlRenderer {
         self.gl.pixel_storei(UNPACK_ROW_LENGTH, 0);
         self.gl.pixel_storei(UNPACK_SKIP_PIXELS, 0);
         self.gl.pixel_storei(UNPACK_SKIP_ROWS, 0);
+    }
+}
+
+fn link_program(
+    gl: &WebGl2RenderingContext,
+    vertex_source: &str,
+    fragment_source: &str,
+    label: &str,
+) -> Result<WebGlProgram, String> {
+    let vertex = compile_shader(gl, VERTEX_SHADER_KIND, vertex_source)?;
+    let fragment = match compile_shader(gl, FRAGMENT_SHADER_KIND, fragment_source) {
+        Ok(fragment) => fragment,
+        Err(error) => {
+            gl.delete_shader(&vertex);
+            return Err(error);
+        }
+    };
+    let Some(program) = gl.create_program() else {
+        gl.delete_shader(&vertex);
+        gl.delete_shader(&fragment);
+        return Err("createProgram 返回 null".to_string());
+    };
+    gl.attach_shader(&program, &vertex);
+    gl.attach_shader(&program, &fragment);
+    gl.link_program(&program);
+    gl.delete_shader(&vertex);
+    gl.delete_shader(&fragment);
+    if !gl
+        .get_program_parameter(&program, LINK_STATUS)
+        .as_bool()
+        .unwrap_or(false)
+    {
+        let log = gl
+            .get_program_info_log(&program)
+            .unwrap_or_else(|| "(no program log)".to_string());
+        gl.delete_program(&program);
+        return Err(format!("WebGL2 {label} linkProgram 失败：{log}"));
+    }
+    Ok(program)
+}
+
+fn cleanup_gl_objects(
+    gl: &WebGl2RenderingContext,
+    program: Option<&WebGlProgram>,
+    vertex_array: Option<&WebGlVertexArrayObject>,
+    buffer: Option<&WebGlBuffer>,
+    texture: Option<&WebGlTexture>,
+) {
+    if let Some(texture) = texture {
+        gl.delete_texture(texture);
+    }
+    if let Some(buffer) = buffer {
+        gl.delete_buffer(buffer);
+    }
+    if let Some(vertex_array) = vertex_array {
+        gl.delete_vertex_array(vertex_array);
+    }
+    if let Some(program) = program {
+        gl.delete_program(program);
+    }
+}
+
+fn create_blit_resources(gl: &WebGl2RenderingContext) -> Result<BlitResources, String> {
+    let program = link_program(gl, VERTEX_SHADER, FRAGMENT_SHADER, "上屏")?;
+    let a_pos = gl.get_attrib_location(&program, "a_pos");
+    if a_pos < 0 {
+        gl.delete_program(&program);
+        return Err("WebGL2 找不到 a_pos attribute".to_string());
+    }
+    let Some(vertex_array) = gl.create_vertex_array() else {
+        gl.delete_program(&program);
+        return Err("createVertexArray 返回 null".to_string());
+    };
+    gl.bind_vertex_array(&vertex_array);
+    let Some(buffer) = gl.create_buffer() else {
+        cleanup_gl_objects(gl, Some(&program), Some(&vertex_array), None, None);
+        return Err("createBuffer 返回 null".to_string());
+    };
+    gl.bind_buffer(ARRAY_BUFFER, &buffer);
+    gl.buffer_data_f32(ARRAY_BUFFER, &VERTICES, STATIC_DRAW);
+    gl.enable_vertex_attrib_array(a_pos as u32);
+    gl.vertex_attrib_pointer_f32(a_pos as u32, 2, FLOAT, false, 0, 0);
+
+    let Some(texture) = gl.create_texture() else {
+        cleanup_gl_objects(gl, Some(&program), Some(&vertex_array), Some(&buffer), None);
+        return Err("createTexture 返回 null".to_string());
+    };
+    gl.active_texture(TEXTURE0);
+    gl.bind_texture(TEXTURE_2D, &texture);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
+
+    let Some(uniform) = gl.get_uniform_location(&program, "u_tex") else {
+        cleanup_gl_objects(
+            gl,
+            Some(&program),
+            Some(&vertex_array),
+            Some(&buffer),
+            Some(&texture),
+        );
+        return Err("WebGL2 找不到 u_tex uniform".to_string());
+    };
+    gl.use_program(&program);
+    gl.uniform1i(&uniform, 0);
+    gl.disable(BLEND);
+    gl.disable(DEPTH_TEST);
+    gl.pixel_storei(UNPACK_ALIGNMENT, 1);
+
+    Ok(BlitResources {
+        program,
+        vertex_array,
+        _buffer: buffer,
+        texture,
+    })
+}
+
+fn create_scene_resources(gl: &WebGl2RenderingContext) -> Result<SceneResources, String> {
+    let program = link_program(gl, SCENE_VERTEX_SHADER, SCENE_FRAGMENT_SHADER, "场景")?;
+    let Some(vertex_array) = gl.create_vertex_array() else {
+        gl.delete_program(&program);
+        return Err("createVertexArray 返回 null".to_string());
+    };
+    gl.bind_vertex_array(&vertex_array);
+    let Some(buffer) = gl.create_buffer() else {
+        cleanup_gl_objects(gl, Some(&program), Some(&vertex_array), None, None);
+        return Err("createBuffer 返回 null".to_string());
+    };
+    gl.bind_buffer(ARRAY_BUFFER, &buffer);
+    gl.buffer_data_f32(ARRAY_BUFFER, &[0.0; 24], DYNAMIC_DRAW);
+    for i in 0..6u32 {
+        gl.enable_vertex_attrib_array(i);
+        gl.vertex_attrib_pointer_f32(i, 4, FLOAT, false, 96, (i * 16) as i32);
+        gl.vertex_attrib_divisor(i, 1);
+    }
+
+    let Some(atlas) = gl.create_texture() else {
+        cleanup_gl_objects(gl, Some(&program), Some(&vertex_array), Some(&buffer), None);
+        return Err("createTexture 返回 null".to_string());
+    };
+    gl.active_texture(TEXTURE0);
+    gl.bind_texture(TEXTURE_2D, &atlas);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, LINEAR as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
+    gl.tex_image_2d_rgba8(
+        TEXTURE_2D,
+        0,
+        RGBA8 as i32,
+        1,
+        1,
+        0,
+        RGBA,
+        UNSIGNED_BYTE,
+        &[0, 0, 0, 0],
+    );
+
+    let uniforms = (|| {
+        Some((
+            gl.get_uniform_location(&program, "u_viewport")?,
+            gl.get_uniform_location(&program, "u_gamma")?,
+            gl.get_uniform_location(&program, "u_image_mode")?,
+            gl.get_uniform_location(&program, "u_atlas")?,
+            gl.get_uniform_location(&program, "u_image")?,
+        ))
+    })();
+    let Some((u_viewport, u_gamma, u_image_mode, u_atlas, u_image)) = uniforms else {
+        cleanup_gl_objects(
+            gl,
+            Some(&program),
+            Some(&vertex_array),
+            Some(&buffer),
+            Some(&atlas),
+        );
+        return Err("WebGL2 场景 uniform 不完整".to_string());
+    };
+    gl.use_program(&program);
+    gl.uniform1i(&u_atlas, 0);
+    gl.uniform1i(&u_image, 1);
+    gl.enable(BLEND);
+    gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA);
+    gl.disable(DEPTH_TEST);
+    gl.pixel_storei(UNPACK_ALIGNMENT, 1);
+
+    Ok(SceneResources {
+        program,
+        vertex_array,
+        buffer,
+        atlas,
+        atlas_size: 0,
+        images: std::collections::HashMap::new(),
+        u_viewport,
+        u_gamma,
+        u_image_mode,
+    })
+}
+
+fn upload_atlas(
+    gl: &WebGl2RenderingContext,
+    scene: &mut SceneResources,
+    atlas: &[u8],
+    atlas_size: u32,
+    meta: &y901_render::GpuFrameMeta,
+) -> Result<u64, String> {
+    if atlas_size == 0 {
+        scene.atlas_size = 0;
+        return Ok(0);
+    }
+    let need = (atlas_size as usize)
+        .checked_mul(atlas_size as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "图集尺寸溢出".to_string())?;
+    if atlas.len() < need {
+        return Err(format!("图集像素长度不足：{} < {}", atlas.len(), need));
+    }
+
+    gl.active_texture(TEXTURE0);
+    gl.bind_texture(TEXTURE_2D, &scene.atlas);
+    if meta.atlas_reset || scene.atlas_size != atlas_size {
+        gl.pixel_storei(UNPACK_ROW_LENGTH, 0);
+        gl.pixel_storei(UNPACK_SKIP_PIXELS, 0);
+        gl.pixel_storei(UNPACK_SKIP_ROWS, 0);
+        gl.tex_image_2d_rgba8(
+            TEXTURE_2D,
+            0,
+            RGBA8 as i32,
+            atlas_size as i32,
+            atlas_size as i32,
+            0,
+            RGBA,
+            UNSIGNED_BYTE,
+            &atlas[..need],
+        );
+        scene.atlas_size = atlas_size;
+        return Ok(need as u64);
+    }
+    let mut uploaded = 0u64;
+    for update in &meta.atlas_updates {
+        if !update.is_in_bounds(atlas_size) {
+            continue;
+        }
+        uploaded = uploaded.saturating_add(
+            (update.w as u64)
+                .saturating_mul(update.h as u64)
+                .saturating_mul(4),
+        );
+        gl.pixel_storei(UNPACK_ROW_LENGTH, atlas_size as i32);
+        gl.pixel_storei(UNPACK_SKIP_PIXELS, update.x as i32);
+        gl.pixel_storei(UNPACK_SKIP_ROWS, update.y as i32);
+        gl.tex_sub_image_2d_rgba8(
+            TEXTURE_2D,
+            0,
+            update.x as i32,
+            update.y as i32,
+            update.w as i32,
+            update.h as i32,
+            RGBA,
+            UNSIGNED_BYTE,
+            atlas,
+        );
+    }
+    gl.pixel_storei(UNPACK_ROW_LENGTH, 0);
+    gl.pixel_storei(UNPACK_SKIP_PIXELS, 0);
+    gl.pixel_storei(UNPACK_SKIP_ROWS, 0);
+    Ok(uploaded)
+}
+
+fn upload_images(
+    gl: &WebGl2RenderingContext,
+    scene: &mut SceneResources,
+    meta: &y901_render::GpuFrameMeta,
+) -> Result<(), String> {
+    for upload in &meta.image_uploads {
+        let need = (upload.width as usize)
+            .checked_mul(upload.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "图片纹理尺寸溢出".to_string())?;
+        if upload.width == 0 || upload.height == 0 || upload.rgba.len() < need {
+            continue;
+        }
+        let texture = match scene.images.get(&upload.id) {
+            Some(texture) => texture,
+            None => {
+                let Some(texture) = gl.create_texture() else {
+                    return Err("图片纹理 createTexture 返回 null".to_string());
+                };
+                gl.active_texture(TEXTURE1);
+                gl.bind_texture(TEXTURE_2D, &texture);
+                gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR as i32);
+                gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, LINEAR as i32);
+                gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
+                gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
+                scene.images.insert(upload.id, texture);
+                scene.images.get(&upload.id).expect("刚插入")
+            }
+        };
+        gl.active_texture(TEXTURE1);
+        gl.bind_texture(TEXTURE_2D, texture);
+        gl.pixel_storei(UNPACK_ROW_LENGTH, 0);
+        gl.pixel_storei(UNPACK_SKIP_PIXELS, 0);
+        gl.pixel_storei(UNPACK_SKIP_ROWS, 0);
+        gl.tex_image_2d_rgba8(
+            TEXTURE_2D,
+            0,
+            RGBA8 as i32,
+            upload.width as i32,
+            upload.height as i32,
+            0,
+            RGBA,
+            UNSIGNED_BYTE,
+            &upload.rgba,
+        );
+    }
+    Ok(())
+}
+
+fn release_images(
+    gl: &WebGl2RenderingContext,
+    scene: &mut SceneResources,
+    meta: &y901_render::GpuFrameMeta,
+) {
+    for id in &meta.released_images {
+        if let Some(texture) = scene.images.remove(id) {
+            gl.delete_texture(&texture);
+        }
     }
 }
 
@@ -582,6 +1073,7 @@ mod tests {
         assert!(FRAGMENT_SHADER.starts_with("#version 300 es"));
         assert!(VERTEX_SHADER.contains("0.5 - a_pos.y * 0.5"));
         assert!(FRAGMENT_SHADER.contains("texture(u_tex, v_uv)"));
+        assert!(FRAGMENT_SHADER.contains("out_color = vec4(c.b, c.g, c.r, c.a)"));
         assert!(!FRAGMENT_SHADER.contains("blend"));
     }
 
@@ -598,5 +1090,55 @@ mod tests {
         assert_eq!(VERTICES.len(), 8);
         assert!(VERTICES.contains(&-1.0));
         assert!(VERTICES.contains(&1.0));
+    }
+
+    /// WebGL2 没有 StartInstance；多批次必须逐批上传 `GpuScene::batch_instances`
+    /// 的切片。退回“只上传一次全量实例、每批从 0 画”会让后续图片批次错位。
+    #[test]
+    fn instanced_scene_uploads_each_batch_slice() {
+        let src = include_str!("webgl.rs");
+        let start = src.find("pub fn render_scene").expect("render_scene 存在");
+        let rest = &src[start..];
+        let end = rest.find("\n#[cfg(test)]").unwrap_or(rest.len());
+        let rest = &rest[..end];
+        assert!(
+            rest.contains("let instances = scene.batch_instances(batch);"),
+            "场景绘制必须按批次取实例切片"
+        );
+        assert!(
+            rest.contains("y901_render::instances_as_bytes(instances)"),
+            "每个批次都必须把自己的实例切片直接传到 buffer 起点"
+        );
+        assert!(
+            !rest.contains(concat!("let mut ", "floats")),
+            "实例上传不得再逐字段展开到临时 f32 缓冲"
+        );
+        assert!(
+            rest.contains("for batch in scene.batches_iter()"),
+            "场景绘制不得每帧分配批次 Vec"
+        );
+        assert!(
+            rest.contains("instances.len().min(i32::MAX as usize) as i32"),
+            "绘制实例数必须来自本批次切片，不能复用全量实例数"
+        );
+    }
+
+    #[test]
+    fn link_program_cleans_vertex_shader_if_fragment_compilation_fails() {
+        let src = include_str!("webgl.rs");
+        let start = src.find("fn link_program").expect("link_program 存在");
+        let end = src[start..]
+            .find("fn cleanup_gl_objects")
+            .map(|offset| start + offset)
+            .expect("cleanup_gl_objects 紧随 link_program");
+        let body = &src[start..end];
+        assert!(
+            body.contains("let fragment = match compile_shader("),
+            "片元 shader 编译失败必须在返回前清理已创建的顶点 shader"
+        );
+        assert!(
+            body.contains("gl.delete_shader(&vertex);"),
+            "片元 shader 编译失败路径必须删除顶点 shader"
+        );
     }
 }

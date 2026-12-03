@@ -32,7 +32,9 @@
 //!   （canvas 自己管焦点，两边抢焦点会让输入法错乱）；
 //! - **ARIA 节点可激活**：容器上挂一个不随语义树重建而替换的委托 `click`，
 //!   从命中节点向上找 `[data-y901-id]`，把目标 id 入队；帧首再转成
-//!   `UiEvent::Action { name: "click" }` 投给真实控件。当前只映射 `click`，
+//!   `UiEvent::Action` 投给真实控件。普通节点映射 `click`；`treeitem` 若同时
+//!   声明 `expand` / `collapse` 且带 `aria-expanded`，AT 的一次默认激活会先
+//!   选择、再切换展开状态（浏览器 DOM 没有独立的 expand/collapse 事件）。
 //!   不模拟文本编辑，也不把 DOM 焦点搬到镜像节点；
 //! - **焦点代理只写名字/描述**：真实焦点属于隐藏的 IME `<input>`。我们同步当前
 //!   Y901 控件的可访问名字、角色提示和值摘要，但**不写 `value`、不改 `role`** ——
@@ -81,6 +83,10 @@ clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0;padding:0;ma
 /// 委托 click 从命中节点向上寻找的 Y901 镜像节点标记。
 const ACTIVATABLE_NODE_SELECTOR: &str = "[data-y901-id]";
 
+/// 语义动作清单（由 `y901-a11y` 写入，空格分隔）。浏览器没有"激活哪个
+/// 语义动作"的 DOM 事件，必须靠这份显式清单决定是否追加 expand/collapse。
+const ACTIONS_ATTR: &str = "data-y901-actions";
+
 const FOCUS_PROXY_ID_ATTR: &str = "data-y901-focus-proxy";
 const FOCUS_PROXY_ATTRS: [&str; 4] = [
     "aria-label",
@@ -113,34 +119,78 @@ fn set_or_remove(element: &Element, name: &str, value: Option<&str>) {
 
 /// 一次从隐藏 ARIA DOM 进入框架的动作。
 ///
-/// 当前只有 `click`：读屏器/辅助技术对按钮、选项、树节点等执行默认动作时，
-/// 浏览器通常派发一个 `click`。动作在 DOM 回调里只入队，不能直接碰 `UiTree`
-/// （帧循环可能正持有可变借用）。
+/// 读屏器/辅助技术对按钮、选项、树节点等执行默认动作时，浏览器通常派发一个
+/// `click`。DOM 没有独立的 expand/collapse 事件，因此 Web 后端只能把
+/// `treeitem` 的默认激活映射成 `click + expand/collapse`。动作在 DOM 回调里
+/// 只入队，不能直接碰 `UiTree`（帧循环可能正持有可变借用）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A11yAction {
     /// 语义树里的真实/虚拟节点 id。
     pub target: String,
-    /// 动作名；由控件自己解释。当前固定为 `click`。
+    /// 动作名；由控件自己解释。
     pub name: String,
 }
 
 impl A11yAction {
-    fn click(target: String) -> Self {
-        Self {
-            target,
-            name: "click".to_string(),
+    fn new(target: impl Into<String>, name: impl Into<String>) -> Option<Self> {
+        let target = target.into();
+        let name = name.into();
+        if target.is_empty() || name.is_empty() {
+            return None;
         }
+        Some(Self { target, name })
     }
 }
 
 type ActionQueue = Rc<RefCell<VecDeque<A11yAction>>>;
 
-fn enqueue_click(queue: &ActionQueue, target: String) {
-    if target.is_empty() {
+fn enqueue_action(queue: &ActionQueue, target: &str, name: &'static str) {
+    let Some(action) = A11yAction::new(target, name) else {
         return;
-    }
+    };
     if let Ok(mut queue) = queue.try_borrow_mut() {
-        queue.push_back(A11yAction::click(target));
+        queue.push_back(action);
+    }
+}
+
+/// 把一次浏览器默认激活映射成框架动作名。
+///
+/// 规则刻意收得很窄：
+/// - 旧镜像没有 `data-y901-actions`，保持历史 `click` 行为；
+/// - 默认激活仍先投 `click`。虚拟行/单元格的真实动作（`select_row` 等）由
+///   控件自己的 `a11y_virtual_event` 翻译，Web 层不能替它们改名字；
+/// - **仅 `treeitem`** 额外映射展开/折叠。其他带 `aria-expanded` 的角色
+///   （combobox、菜单项）自己的 click 已经负责开关，追加会重复切换；
+/// - 禁用节点一律不产生动作。
+fn activation_action_names(
+    role: &str,
+    expanded: Option<&str>,
+    actions: Option<&str>,
+    disabled: bool,
+) -> Vec<&'static str> {
+    if disabled {
+        return Vec::new();
+    }
+    let declared: Vec<&str> = actions.unwrap_or("").split_ascii_whitespace().collect();
+    let has = |name: &str| declared.contains(&name);
+    let mut out = Vec::with_capacity(2);
+    out.push("click");
+    if role == "treeitem" {
+        match expanded {
+            Some("true") if has("collapse") => out.push("collapse"),
+            Some("false") if has("expand") => out.push("expand"),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn enqueue_activation(queue: &ActionQueue, target: &str, role: &str, node: &Element) {
+    let expanded = node.get_attribute("aria-expanded");
+    let actions = node.get_attribute(ACTIONS_ATTR);
+    let disabled = node.get_attribute("aria-disabled").as_deref() == Some("true");
+    for name in activation_action_names(role, expanded.as_deref(), actions.as_deref(), disabled) {
+        enqueue_action(queue, target, name);
     }
 }
 
@@ -176,7 +226,8 @@ fn install_click_listener(container: &Element, actions: ActionQueue) -> AriaClic
         let Some(id) = node.get_attribute("data-y901-id") else {
             return;
         };
-        enqueue_click(&actions, id);
+        let role = node.get_attribute("role").unwrap_or_default();
+        enqueue_activation(&actions, &id, &role, &node);
     });
     target.add_event_listener("click", &handler);
     AriaClickListener { target, handler }
@@ -595,8 +646,8 @@ mod tests {
     #[test]
     fn aria_clicks_keep_order_and_map_to_the_click_action() {
         let queue = Rc::new(RefCell::new(VecDeque::new()));
-        enqueue_click(&queue, "save".to_string());
-        enqueue_click(&queue, "history#r0c0".to_string());
+        enqueue_action(&queue, "save", "click");
+        enqueue_action(&queue, "history#r0c0", "click");
 
         let actions: Vec<_> = queue.borrow_mut().drain(..).collect();
         assert_eq!(
@@ -617,8 +668,68 @@ mod tests {
     #[test]
     fn aria_clicks_ignore_a_missing_target_id() {
         let queue = Rc::new(RefCell::new(VecDeque::new()));
-        enqueue_click(&queue, String::new());
+        enqueue_action(&queue, "", "click");
         assert!(queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn aria_activation_keeps_legacy_click_for_old_mirrors() {
+        assert_eq!(
+            activation_action_names("button", None, None, false),
+            vec!["click"]
+        );
+    }
+
+    #[test]
+    fn aria_activation_preserves_click_for_virtual_and_custom_actions() {
+        assert_eq!(
+            activation_action_names("row", None, Some("select_row"), false),
+            vec!["click"],
+            "虚拟行的 select_row 由控件 a11y_virtual_event 翻译，不能由 Web 层改名"
+        );
+        assert_eq!(
+            activation_action_names("button", None, Some("business_specific_thing"), false),
+            vec!["click"]
+        );
+    }
+
+    #[test]
+    fn aria_tree_item_activation_selects_then_expands_or_collapses() {
+        assert_eq!(
+            activation_action_names("treeitem", Some("false"), Some("click expand focus"), false),
+            vec!["click", "expand"]
+        );
+        assert_eq!(
+            activation_action_names(
+                "treeitem",
+                Some("true"),
+                Some("collapse click focus"),
+                false
+            ),
+            vec!["click", "collapse"]
+        );
+        assert_eq!(
+            activation_action_names("treeitem", Some("false"), Some("click focus"), false),
+            vec!["click"],
+            "没声明 expand 时不能凭 aria-expanded 猜动作"
+        );
+    }
+
+    #[test]
+    fn aria_expand_mapping_is_limited_to_tree_items() {
+        assert_eq!(
+            activation_action_names("combobox", Some("false"), Some("click expand"), false),
+            vec!["click"],
+            "combobox 的 click 已负责开关，不能二次切换"
+        );
+    }
+
+    #[test]
+    fn aria_activation_ignores_disabled_nodes() {
+        assert!(
+            activation_action_names("treeitem", Some("false"), Some("click expand"), true)
+                .is_empty()
+        );
     }
 
     fn aria_node(id: &str, role: &'static str, attrs: &[(&str, &str)], text: &str) -> AriaNode {

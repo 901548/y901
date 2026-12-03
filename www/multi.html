@@ -62,7 +62,7 @@
       y901_start_on,
       y901_text_input_probe_for,
       y901_tree_probe_for,
-    } from './pkg-a11y/y901_shell.js?v=0.8.0-rc1';
+    } from './pkg-a11y/y901_shell.js?v=gpu-scene-20261203';
 
     function capture(action) {
       try {
@@ -91,7 +91,7 @@
     };
 
     try {
-      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=0.8.0-rc1' });
+      await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=gpu-scene-20261203' });
       y901_start_on('canvas-left', 'left');
       y901_start_on('canvas-right', 'right');
       window.y901Multi.ready = true;

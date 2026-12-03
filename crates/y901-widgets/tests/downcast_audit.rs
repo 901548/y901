@@ -91,7 +91,7 @@ fn menu_open_close_via_downcast() {
 
 #[test]
 fn downcast_reaches_concrete_widget() {
-    // 终端已搬到 `y901-extras`（它依赖 PTY）。这里验证的是**机制**：
+    // 终端已搬到可选的 `y901-extras`（它依赖 PTY）。这里验证的是**机制**：
     // 框架只通过 `as_any_mut` 把控件交给应用层，不需要认识具体类型。
     let mut tree = tree_with(Box::new(
         TextInput::new("field").flex_item(FlexItem::fill()),

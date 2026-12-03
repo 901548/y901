@@ -58,5 +58,11 @@ fn build() -> UiTree {
 }
 
 fn main() -> Result<(), String> {
-    create_runtime().run(Box::new(H), Box::new(build), Options::sized(520, 320))
+    // 长下拉在窗口底部会越出客户区；Win32 上启用实验性原生弹层表面。
+    // X11 / Web 会忽略该选项，继续使用窗口内 Overlay。
+    create_runtime().run(
+        Box::new(H),
+        Box::new(build),
+        Options::sized(520, 320).native_popups(true),
+    )
 }

@@ -14,7 +14,7 @@
 
 #![cfg(test)]
 
-use y901_core::ColorSpec;
+use y901_extras::grid::ColorSpec;
 use y901_extras::palette::{resolve, xterm256, DEFAULT_BG, DEFAULT_FG};
 use y901_extras::terminal::TerminalWidget;
 use y901_render::soft::SoftBackend;

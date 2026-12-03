@@ -45,7 +45,10 @@ Write-Host "=== Y901 发布就绪检查（workspace $version）==="
 Write-Host ""
 
 # ---------------------------------------------------------------- 能自动检查的
-$onlineFlag = if ($Online) { @('-Online') } else { @() }
+# 不要把单元素数组直接写在 `if` 表达式里：PowerShell 会把它展开成字符串，
+# 随后的 `@onlineFlag` 就变成非法 splat（实测打包脚本报 "argument name is not valid"）。
+$onlineFlag = @()
+if ($Online) { $onlineFlag = @('-Online') }
 
 Write-Host '--- 格式与元数据 ---'
 & cargo fmt --all -- --check 2>&1 | Out-Null
@@ -74,9 +77,14 @@ Write-Host '--- 打包与依赖策略 ---'
 if ($SkipPackaging) {
     Record 'scripts/check-packaging.ps1' 'SKIP' '-SkipPackaging'
 } else {
-    & powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-packaging.ps1') @onlineFlag 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { Record 'scripts/check-packaging.ps1（12 个 crate）' 'PASS' }
-    else { Record 'scripts/check-packaging.ps1' 'FAIL' '见脚本输出' }
+    $pkgOut = & powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-packaging.ps1') @onlineFlag 2>&1
+    $pkgCode = $LASTEXITCODE
+    if ($pkgCode -eq 0) {
+        Record 'scripts/check-packaging.ps1（12 个 crate）' 'PASS'
+    } else {
+        $pkgTail = ($pkgOut | Select-Object -Last 8) -join ' | '
+        Record 'scripts/check-packaging.ps1' 'FAIL' $pkgTail
+    }
 }
 
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {

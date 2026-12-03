@@ -265,6 +265,11 @@ pub struct Options {
     /// 与环境变量 `Y901_FULLSCREEN` 取 **OR**：
     /// 环境变量保留为测试覆盖手段（无需改代码即可跑全屏场景）。
     fullscreen: bool,
+    /// 实验性：浮层超出窗口客户区时，交给平台创建独立弹层表面。
+    ///
+    /// 默认关闭，保持现有窗口内浮层行为。当前只有 Win32 后端实现；
+    /// 其他平台即使开启也继续使用窗口内浮层。
+    native_popups: bool,
 }
 
 /// 字体配置：族名 + 逻辑像素字号。
@@ -376,6 +381,14 @@ impl Options {
         self
     }
 
+    /// 实验性：浮层超出窗口客户区时使用平台原生弹层。
+    ///
+    /// 默认关闭。当前 Win32 支持，X11/Web 会继续走窗口内浮层。
+    pub fn native_popups(mut self, enabled: bool) -> Self {
+        self.native_popups = enabled;
+        self
+    }
+
     // ------------------------------------------------------------ 只读访问器
     // 字段私有后，后端与测试经访问器读取；刻意不提供 set_*（构建期之后改窗口参数没有定义好的语义）。
 
@@ -408,6 +421,11 @@ impl Options {
     pub fn fullscreen_enabled(&self) -> bool {
         self.fullscreen
     }
+
+    /// 是否请求平台原生弹层（实验性）。
+    pub fn native_popups_enabled(&self) -> bool {
+        self.native_popups
+    }
 }
 
 impl Default for Options {
@@ -419,6 +437,7 @@ impl Default for Options {
             theme: None,
             font: None,
             fullscreen: false,
+            native_popups: false,
         }
     }
 }

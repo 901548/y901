@@ -140,6 +140,16 @@ pub fn glyph_advance_px(font_data: &[u8], ch: char, size_px: f32) -> Option<f32>
     Some(adv * size_px / units)
 }
 
+/// 主字体中 `ch` 的 advance（**字体单位**，未乘字号）。
+///
+/// 与 [`glyph_advance_px`] 同源；拆出来是为了让引擎缓存"单位值"，
+/// 不同字号只需一次乘除，不必为每个字号重新解析字体。
+pub(crate) fn glyph_advance_units(font_data: &[u8], ch: char) -> Option<f32> {
+    let face = ttf_parser::Face::parse(font_data, 0).ok()?;
+    let gid = face.glyph_index(ch)?;
+    face.glyph_hor_advance(gid).map(f32::from)
+}
+
 /// **按字形 id 光栅化**（带亚像素相位）——shaping 路径用。
 ///
 /// 与 [`rasterize_glyph_phased`] 的唯一区别是**跳过 cmap 查表**：

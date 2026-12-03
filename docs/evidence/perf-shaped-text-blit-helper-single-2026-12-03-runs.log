@@ -1,0 +1,61 @@
+=== run 1 ===
+   Compiling y901-render v0.9.0 (F:\Y901\crates\y901-render)
+    Finished `release` profile [optimized] target(s) in 1.96s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 2 tests
+[soft-text-perf] shaped clip: 1 frame = 35.525ms (best) / 35.997ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 33.174ms (best) / 33.560ms (median), 114 glyph draws
+test shaped_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.75s
+
+=== run 2 ===
+    Finished `release` profile [optimized] target(s) in 0.16s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 2 tests
+[soft-text-perf] shaped clip: 1 frame = 32.883ms (best) / 34.417ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+test shaped_text_full_frame_without_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 31.427ms (best) / 32.753ms (median), 114 glyph draws
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.54s
+
+=== run 3 ===
+    Finished `release` profile [optimized] target(s) in 0.14s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 2 tests
+[soft-text-perf] shaped clip: 1 frame = 30.232ms (best) / 31.491ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+test shaped_text_full_frame_without_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 32.157ms (best) / 32.690ms (median), 114 glyph draws
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.46s
+
+=== run 4 ===
+    Finished `release` profile [optimized] target(s) in 0.14s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 2 tests
+[soft-text-perf] shaped clip: 1 frame = 31.549ms (best) / 33.010ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 31.340ms (best) / 33.492ms (median), 114 glyph draws
+test shaped_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.48s
+
+=== run 5 ===
+    Finished `release` profile [optimized] target(s) in 0.14s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 2 tests
+[soft-text-perf] shaped clip: 1 frame = 30.931ms (best) / 32.941ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 30.292ms (best) / 31.273ms (median), 114 glyph draws
+test shaped_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.41s
+

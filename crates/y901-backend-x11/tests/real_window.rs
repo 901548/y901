@@ -12,16 +12,21 @@
 
 #![cfg(target_os = "linux")]
 
-use y901_backend_x11::conn::{Connection, PUT_IMAGE_MAX_BYTES};
+use y901_backend_x11::conn::{Connection, PointerGrabStatus, PUT_IMAGE_MAX_BYTES};
 use y901_backend_x11::encode::{
     encode_change_property, encode_create_gc, encode_create_window, encode_destroy_window,
-    encode_intern_atom, encode_map_window, encode_set_input_focus, encode_set_selection_owner,
-    CreateWindowArgs, GcMask, PropMode, ValueMask, WindowClass,
+    encode_intern_atom, encode_map_window, encode_send_event, encode_set_input_focus,
+    encode_set_selection_owner, CreateWindowArgs, GcMask, PropMode, ValueMask, WindowClass,
 };
 use y901_backend_x11::window::{CreateArgs, X11Window};
 use y901_backend_x11::X11Event;
-use y901_runtime::{EventSource, Presenter, RawEvent};
-use y901_ui::Size;
+use y901_runtime::window::WindowBackend;
+use y901_runtime::{EventSource, Host, Presenter, RawEvent};
+use y901_ui::layout::LayoutCache;
+use y901_ui::{
+    Color, Command, Constraints, EventResult, MouseButton, PopupHosting, Pos, Rect, RenderCtx,
+    Semantics, Size, TextMetrics, TextStyle, UiTree, Widget,
+};
 
 const W: u16 = 320;
 const H: u16 = 200;
@@ -1813,4 +1818,350 @@ fn xdnd_leave_and_unrelated_client_messages_do_not_close_window() {
         "真正的 WM_DELETE_WINDOW 仍必须关窗：{after_delete:?}"
     );
     eprintln!("[x11] XdndLeave/未知 ClientMessage 忽略，WM_DELETE_WINDOW 仍有效");
+}
+
+struct PopupTestRoot {
+    rect: Rect,
+}
+
+impl Widget for PopupTestRoot {
+    fn id(&self) -> &str {
+        "root"
+    }
+
+    fn measure(&mut self, _m: &dyn TextMetrics, c: Constraints, _cache: &mut LayoutCache) -> Size {
+        c.constrain(Size::new(W as f32, H as f32))
+    }
+
+    fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+        self.rect = rect;
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn event(&mut self, _ctx: &mut y901_ui::EventCtx, _event: &y901_ui::UiEvent) -> EventResult {
+        EventResult::Ignored
+    }
+
+    fn render(&mut self, ctx: &mut dyn RenderCtx) {
+        ctx.fill_rect(self.rect, Color::from_rgb8(20, 20, 28));
+    }
+
+    fn semantics(&self) -> Semantics {
+        Semantics::default()
+    }
+}
+
+struct PopupTestMenu {
+    rect: Rect,
+}
+
+impl Widget for PopupTestMenu {
+    fn id(&self) -> &str {
+        "menu"
+    }
+
+    fn measure(&mut self, _m: &dyn TextMetrics, c: Constraints, _cache: &mut LayoutCache) -> Size {
+        c.constrain(Size::new(120.0, 80.0))
+    }
+
+    fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+        self.rect = rect;
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn event(&mut self, _ctx: &mut y901_ui::EventCtx, _event: &y901_ui::UiEvent) -> EventResult {
+        EventResult::Ignored
+    }
+
+    fn render(&mut self, ctx: &mut dyn RenderCtx) {
+        ctx.fill_rect(self.rect, Color::from_rgb8(48, 52, 64));
+        ctx.draw_text(
+            Pos::new(self.rect.x + 8.0, self.rect.y + 20.0),
+            "menu",
+            &TextStyle::default(),
+        );
+    }
+
+    fn semantics(&self) -> Semantics {
+        Semantics::default()
+    }
+}
+
+struct TestHost;
+
+impl Host for TestHost {
+    fn idle(&mut self, _tree: &mut UiTree) {}
+
+    fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+        false
+    }
+}
+
+/// 真 X server 上验证：原生弹层是独立窗口、位置正确、鼠标事件回灌到主树坐标、
+/// 主窗口失焦后关闭、弹层窗口真的销毁。
+#[test]
+fn native_popup_opens_routes_mouse_and_cleans_up() {
+    let (_g, mut observer) = connect();
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut window = create_window_retry(&d, W, H, "native popup");
+    for _ in 0..20 {
+        if window.poll(10).is_empty() {
+            break;
+        }
+    }
+
+    let mut tree = UiTree::new(Box::new(PopupTestRoot { rect: Rect::ZERO }));
+    tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    tree.layout(Size::new(W as f32, H as f32), window.soft());
+    assert!(tree.open_popup(
+        Box::new(PopupTestMenu { rect: Rect::ZERO }),
+        Rect::new(W as f32 - 40.0, H as f32 - 10.0, 20.0, 10.0),
+    ));
+    tree.layout(Size::new(W as f32, H as f32), window.soft());
+    let rect = tree.popup_rect("menu").expect("浮层矩形");
+    assert!(
+        rect.y + rect.h > H as f32,
+        "前提：浮层自然摆放必须越出主窗口，实际 {rect:?}"
+    );
+
+    window.set_soft_factory(Box::new(|w, h, scale| {
+        let mut soft = soft_for(w as u16, h as u16, 15.0);
+        soft.set_dpi_scale(scale);
+        Ok(soft)
+    }));
+    window.render_tree(&mut tree).expect("主窗口与原生弹层渲染");
+    let popup_wid = window
+        .native_popup_wid_for_test()
+        .expect("应创建独立原生弹层窗口");
+    assert_ne!(popup_wid, window.wid, "弹层必须是独立 X11 窗口");
+    assert_eq!(window.native_popup_rect_for_test(), Some(rect));
+    assert!(
+        window.native_popup_pointer_grabbed_for_test(),
+        "原生弹层打开后应抓取指针"
+    );
+    assert_eq!(
+        observer.grab_pointer(window.wid).expect("观察连接请求抓取"),
+        PointerGrabStatus::AlreadyGrabbed,
+        "第二个客户端不能抢走弹层指针抓取"
+    );
+
+    // 从独立连接查询几何：弹层左上角应精确落在主窗口客户区 (rect.x, rect.y)。
+    let in_popup = observer
+        .translate_coordinates(window.wid, popup_wid, rect.x as i16, rect.y as i16)
+        .expect("TranslateCoordinates 查询弹层位置");
+    assert!(
+        in_popup.0.abs() <= 1 && in_popup.1.abs() <= 1,
+        "弹层位置不应漂移，实测 {in_popup:?}"
+    );
+
+    // 向弹层窗口发送合成按下/释放：必须换算回主窗口客户区坐标后进入同一事件流。
+    let press = synth_button_event(popup_wid, 1, true, 10, 12, 0);
+    observer
+        .send(&encode_send_event(popup_wid, 0, &press))
+        .expect("发送弹层 ButtonPress");
+    observer.flush().expect("flush ButtonPress");
+    let expected = (rect.x + 10.0, rect.y + 12.0);
+    let mut down = false;
+    for _ in 0..20 {
+        let events = window.poll(50);
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                RawEvent::MouseDown {
+                    x,
+                    y,
+                    button: MouseButton::Left
+                } if (*x - expected.0).abs() < 0.5 && (*y - expected.1).abs() < 0.5
+            )
+        }) {
+            down = true;
+            break;
+        }
+    }
+    assert!(down, "弹层点击必须回灌为 {expected:?} 的 MouseDown");
+
+    let release = synth_button_event(popup_wid, 1, false, 10, 12, 0);
+    observer
+        .send(&encode_send_event(popup_wid, 0, &release))
+        .expect("发送弹层 ButtonRelease");
+    observer.flush().expect("flush ButtonRelease");
+    let mut up = false;
+    for _ in 0..20 {
+        let events = window.poll(50);
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                RawEvent::MouseUp {
+                    x,
+                    y,
+                    button: MouseButton::Left
+                } if (*x - expected.0).abs() < 0.5 && (*y - expected.1).abs() < 0.5
+            )
+        }) {
+            up = true;
+            break;
+        }
+    }
+    assert!(up, "弹层释放必须回灌为 {expected:?} 的 MouseUp");
+
+    // 抓取期间，弹层窗口外的指针事件也会送到弹层；负的局部坐标必须换算成
+    // 主窗口客户区坐标，而不是被裁到 0。
+    let outside_press = synth_button_event(popup_wid, 1, true, -7, -9, 0);
+    observer
+        .send(&encode_send_event(popup_wid, 0, &outside_press))
+        .expect("发送弹层外 ButtonPress");
+    observer.flush().expect("flush 弹层外 ButtonPress");
+    let outside = (rect.x - 7.0, rect.y - 9.0);
+    let mut routed_outside = false;
+    for _ in 0..20 {
+        let events = window.poll(50);
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                RawEvent::MouseDown {
+                    x,
+                    y,
+                    button: MouseButton::Left
+                } if (*x - outside.0).abs() < 0.5 && (*y - outside.1).abs() < 0.5
+            )
+        }) {
+            routed_outside = true;
+            break;
+        }
+    }
+    assert!(
+        routed_outside,
+        "弹层外点击必须回灌为 {outside:?} 的 MouseDown"
+    );
+    let outside_release = synth_button_event(popup_wid, 1, false, -7, -9, 0);
+    observer
+        .send(&encode_send_event(popup_wid, 0, &outside_release))
+        .expect("发送弹层外 ButtonRelease");
+    observer.flush().expect("flush 弹层外 ButtonRelease");
+
+    // 主窗口先拿到焦点，再切给 root，真实 X server 会依次投递 FocusIn / FocusOut。
+    // `after_frame` 只关闭离开主窗口的原生浮层，不误伤仍在窗口内的 Overlay。
+    let root = observer.info().root;
+    for wid in [window.wid, root] {
+        observer
+            .send(&encode_set_input_focus(wid, 2, 0))
+            .expect("发 SetInputFocus");
+        observer.flush().expect("flush SetInputFocus");
+        let errors = observer.sync().expect("sync SetInputFocus");
+        assert!(errors.is_empty(), "SetInputFocus 报错：{errors:?}");
+    }
+    let mut host = TestHost;
+    for _ in 0..20 {
+        let _ = window.poll(20);
+        window.after_frame(&mut tree, &mut host);
+        if tree.native_popup_surface().is_none() {
+            break;
+        }
+    }
+    assert!(
+        tree.native_popup_surface().is_none(),
+        "主窗口失焦后必须关闭原生浮层"
+    );
+
+    window.render(&mut tree).expect("关闭后渲染应清理弹层");
+    assert!(
+        window.native_popup_wid_for_test().is_none(),
+        "浮层关闭后必须销毁独立窗口"
+    );
+    let mut released = false;
+    for _ in 0..20 {
+        match observer
+            .grab_pointer(window.wid)
+            .expect("关闭弹层后观察连接抓取")
+        {
+            PointerGrabStatus::Success => {
+                released = true;
+                break;
+            }
+            PointerGrabStatus::AlreadyGrabbed => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            status => panic!("关闭弹层后的抓取状态异常：{status:?}"),
+        }
+    }
+    assert!(released, "弹层销毁时必须释放它持有的指针抓取");
+    observer.ungrab_pointer().expect("观察连接释放指针抓取");
+    eprintln!("[x11] 原生弹层：几何 / 指针抓取 / 内外输入回灌 / 失焦关闭 / 关闭清理均通过");
+}
+
+/// 指针已被其他客户端抓取时，原生弹层仍必须可用：只跳过全局抓取，
+/// 不把整个弹层回退成窗口内 Overlay。
+#[test]
+fn native_popup_degrades_when_pointer_is_already_grabbed() {
+    let (_g, mut observer) = connect();
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut window = create_window_retry(&d, W, H, "native popup grab conflict");
+    for _ in 0..20 {
+        if window.poll(10).is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        observer.grab_pointer(window.wid).expect("观察连接抢占指针"),
+        PointerGrabStatus::Success,
+        "前置条件：观察连接必须先拿到指针抓取"
+    );
+
+    let mut tree = UiTree::new(Box::new(PopupTestRoot { rect: Rect::ZERO }));
+    tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    tree.layout(Size::new(W as f32, H as f32), window.soft());
+    assert!(tree.open_popup(
+        Box::new(PopupTestMenu { rect: Rect::ZERO }),
+        Rect::new(W as f32 - 40.0, H as f32 - 10.0, 20.0, 10.0),
+    ));
+    tree.layout(Size::new(W as f32, H as f32), window.soft());
+    window.set_soft_factory(Box::new(|w, h, scale| {
+        let mut soft = soft_for(w as u16, h as u16, 15.0);
+        soft.set_dpi_scale(scale);
+        Ok(soft)
+    }));
+
+    window
+        .render_tree(&mut tree)
+        .expect("抓取冲突时原生弹层仍应渲染");
+    assert!(
+        window.native_popup_wid_for_test().is_some(),
+        "抓取冲突不应让弹层回退成窗口内 Overlay"
+    );
+    assert!(
+        !window.native_popup_pointer_grabbed_for_test(),
+        "抓取冲突时弹层必须如实报告未持有抓取"
+    );
+
+    observer.ungrab_pointer().expect("观察连接释放指针抓取");
+    let errors = observer.sync().expect("sync UngrabPointer");
+    assert!(errors.is_empty(), "UngrabPointer 报错：{errors:?}");
+
+    let mut recovered = false;
+    for _ in 0..100 {
+        let _ = window.poll(0);
+        if window.native_popup_pointer_grabbed_for_test() {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        recovered,
+        "外部抓取释放后，弹层应在退避重试中重新取得指针抓取"
+    );
+    assert_eq!(
+        observer
+            .grab_pointer(window.wid)
+            .expect("观察连接再次请求抓取"),
+        PointerGrabStatus::AlreadyGrabbed,
+        "恢复后弹层必须重新持有抓取"
+    );
+    eprintln!("[x11] 原生弹层：抓取冲突降级后可在外部释放时恢复");
 }

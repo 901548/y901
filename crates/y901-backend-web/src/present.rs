@@ -24,6 +24,11 @@
 //! [`UploadPlan::Rects`] 覆盖的矩形，只有首帧 / 大范围变化才整帧转换。脏区比较与
 //! 上屏计划不变，2D 与 WebGL2 共用同一份脏区结果。
 //!
+//! **2026-12-02（续）：WebGL2 零 CPU 转换 + 分块逐字节交换。** WebGL2 路径直接上传
+//! 原始 BGRA，由片元着色器在采样后交换 R/B，`pixel_convert` 真实为 0；2D 回退路径
+//! 使用 `chunks_exact(4)` 让编译器看到无越界歧义的 4 字节块。32 位位运算版本在
+//! 宿主机与 Node/V8 的 wasm32 微基准里都更慢，因此没有保留。
+//!
 //! ## 为何**不**直接相信 `UiTree` 的脏区
 //!
 //! 脏区是"组件声明自己变了"的**意图**，而两级缓存要的是"像素真的变了"的**事实**。
@@ -247,6 +252,30 @@ pub struct Present {
     /// WebGL2 初始化失败原因（仅诊断；失败时已回退 2D）。
     #[cfg(feature = "webgl")]
     webgl_error: Option<String>,
+    /// 场景管线连续失败后永久回到“软渲染 + WebGL 纹理上屏”。
+    #[cfg(feature = "webgl")]
+    gpu_scene_disabled: bool,
+    /// 场景资源重建后，下一帧需要让 `GpuScene` 重传所有图片纹理。
+    #[cfg(feature = "webgl")]
+    gpu_scene_reupload_pending: bool,
+    /// 已见过的 WebGL 资源代次。
+    #[cfg(feature = "webgl")]
+    seen_scene_generation: u64,
+    /// 成功提交的 GPU 场景帧数（诊断）。
+    #[cfg(feature = "webgl")]
+    gpu_scene_frames: u64,
+    /// 最近一帧 GPU 场景实例数（诊断）。
+    #[cfg(feature = "webgl")]
+    gpu_scene_instances: u32,
+    /// 最近一帧 GPU 场景实际绘制实例数（诊断）。
+    #[cfg(feature = "webgl")]
+    gpu_scene_drawn: u32,
+    /// 最近一帧 GPU 场景批次数（诊断）。
+    #[cfg(feature = "webgl")]
+    gpu_scene_batches: u32,
+    /// 最近一帧 GPU 场景上传的字形图集字节数（诊断）。
+    #[cfg(feature = "webgl")]
+    gpu_scene_atlas_bytes: u64,
     /// **第一级缓存：上一帧的 BGRA**（软件后端原始通道序）。
     ///
     /// 保存 BGRA 而不是 RGBA 的目的：可以直接与软后端的当前帧比较，
@@ -274,6 +303,10 @@ pub struct Present {
     uploaded_frames: u64,
     /// 进入上屏函数的帧数（诊断用；含静态跳过帧）。
     present_calls: u64,
+    /// `WindowBackend::render` 被调用的次数（含脏区为空、未上屏的帧）。
+    render_calls: u64,
+    /// 因脏区为空而跳过的帧数（诊断用）。
+    skipped_frames: u64,
     /// **分阶段统计收集器**（`Y901_RENDER_STATS` 开启时才有值）。
     ///
     /// 放在 `Present` 而不是 `WasmWindow` 的理由：`WasmWindow` 是**借用式薄包装**
@@ -287,13 +320,21 @@ pub struct Present {
     debug_stats: bool,
 }
 
+#[cfg(feature = "webgl")]
+fn scene_failure_is_permanent(scene_error: Option<&str>) -> bool {
+    scene_error.is_some()
+}
+
 impl Present {
     /// 用 canvas 构造；上下文在这里取一次，后续每帧复用。
     pub fn new(canvas: HtmlCanvasElement) -> Self {
         #[cfg(feature = "webgl")]
-        let (webgl, webgl_error) = match WebGlRenderer::new(&canvas) {
-            Ok(renderer) => (Some(renderer), None),
-            Err(error) => (None, Some(error)),
+        let (webgl, webgl_error, seen_scene_generation) = match WebGlRenderer::new(&canvas) {
+            Ok(renderer) => {
+                let generation = renderer.resources_generation();
+                (Some(renderer), None, generation)
+            }
+            Err(error) => (None, Some(error), 0),
         };
         #[cfg(feature = "webgl")]
         let ctx = if webgl.is_some() {
@@ -311,6 +352,22 @@ impl Present {
             webgl,
             #[cfg(feature = "webgl")]
             webgl_error,
+            #[cfg(feature = "webgl")]
+            gpu_scene_disabled: false,
+            #[cfg(feature = "webgl")]
+            gpu_scene_reupload_pending: false,
+            #[cfg(feature = "webgl")]
+            seen_scene_generation,
+            #[cfg(feature = "webgl")]
+            gpu_scene_frames: 0,
+            #[cfg(feature = "webgl")]
+            gpu_scene_instances: 0,
+            #[cfg(feature = "webgl")]
+            gpu_scene_drawn: 0,
+            #[cfg(feature = "webgl")]
+            gpu_scene_batches: 0,
+            #[cfg(feature = "webgl")]
+            gpu_scene_atlas_bytes: 0,
             last_bgra: Vec::new(),
             front: None,
             front_size: (0, 0),
@@ -319,6 +376,8 @@ impl Present {
             last_upload: UploadPlan::Skip,
             uploaded_frames: 0,
             present_calls: 0,
+            render_calls: 0,
+            skipped_frames: 0,
             collector: render_stats::Collector::new(BackendKind::Web),
             debug_stats: false,
         }
@@ -376,6 +435,17 @@ impl Present {
         self.collector.finish();
     }
 
+    /// 帧末：交付 GPU 场景路径的真实计数器（不会清零实例/图集字节）。
+    #[cfg(feature = "webgl")]
+    pub fn stats_finish_gpu(&mut self) {
+        self.collector.finish_gpu(
+            self.gpu_scene_atlas_bytes,
+            self.gpu_scene_instances,
+            self.gpu_scene_drawn,
+            self.gpu_scene_batches,
+        );
+    }
+
     /// 取走本帧统计（**取走语义**：第二次调用必为 `None`）。
     pub fn take_render_stats(&mut self) -> Option<RenderStats> {
         self.collector.take()
@@ -399,6 +469,26 @@ impl Present {
     /// 进入上屏函数的帧数（诊断用）。
     pub fn present_calls(&self) -> u64 {
         self.present_calls
+    }
+
+    /// 进入 `WindowBackend::render` 的帧数（含静态跳过帧）。
+    pub fn render_calls(&self) -> u64 {
+        self.render_calls
+    }
+
+    /// 因脏区为空而跳过的帧数。
+    pub fn skipped_frames(&self) -> u64 {
+        self.skipped_frames
+    }
+
+    /// 记录一次 render 入口。
+    pub fn note_render_started(&mut self) {
+        self.render_calls = self.render_calls.saturating_add(1);
+    }
+
+    /// 记录一次“脏区为空、零上屏”的跳过帧。
+    pub fn note_render_skipped(&mut self) {
+        self.skipped_frames = self.skipped_frames.saturating_add(1);
     }
 
     /// 当前实际使用的呈现器：`webgl2` / `2d` / `none`。
@@ -438,6 +528,121 @@ impl Present {
         self.webgl.as_ref().map(WebGlRenderer::context_status)
     }
 
+    /// WebGL2 实例化场景管线是否可用。
+    #[cfg(feature = "webgl")]
+    pub fn webgl_scene_ready(&self) -> bool {
+        !self.gpu_scene_disabled && self.webgl.as_ref().is_some_and(WebGlRenderer::scene_ready)
+    }
+
+    /// 实例化场景管线是否已被永久禁用（shader/资源硬失败）。
+    #[cfg(feature = "webgl")]
+    pub fn webgl_scene_disabled(&self) -> bool {
+        self.gpu_scene_disabled
+    }
+
+    /// WebGL2 场景管线编译/创建失败原因。
+    #[cfg(feature = "webgl")]
+    pub fn webgl_scene_error(&self) -> Option<&str> {
+        self.webgl.as_ref().and_then(WebGlRenderer::scene_error)
+    }
+
+    /// 下一帧 GPU 资源是否需要整体重建（上下文丢失/恢复）。
+    #[cfg(feature = "webgl")]
+    pub fn webgl_needs_full_upload(&self) -> bool {
+        self.webgl
+            .as_ref()
+            .is_some_and(WebGlRenderer::needs_full_upload)
+    }
+
+    /// 取走“场景资源已重建，需要重传全部图片纹理”的请求。
+    #[cfg(feature = "webgl")]
+    pub fn take_gpu_scene_reupload_request(&mut self) -> bool {
+        std::mem::take(&mut self.gpu_scene_reupload_pending)
+    }
+
+    /// 成功提交的实例化 GPU 场景帧数。
+    #[cfg(feature = "webgl")]
+    pub fn gpu_scene_frames(&self) -> u64 {
+        self.gpu_scene_frames
+    }
+
+    /// 最近一帧 GPU 场景实例数。
+    #[cfg(feature = "webgl")]
+    pub fn gpu_scene_instances(&self) -> u32 {
+        self.gpu_scene_instances
+    }
+
+    /// 最近一帧 GPU 场景实际绘制实例数。
+    #[cfg(feature = "webgl")]
+    pub fn gpu_scene_drawn(&self) -> u32 {
+        self.gpu_scene_drawn
+    }
+
+    /// 最近一帧 GPU 场景批次数。
+    #[cfg(feature = "webgl")]
+    pub fn gpu_scene_batches(&self) -> u32 {
+        self.gpu_scene_batches
+    }
+
+    /// 最近一帧 GPU 场景上传的字形图集字节数。
+    #[cfg(feature = "webgl")]
+    pub fn gpu_scene_atlas_bytes(&self) -> u64 {
+        self.gpu_scene_atlas_bytes
+    }
+
+    /// 提交一帧实例化 GPU 场景。
+    ///
+    /// 成功返回 `true` 并更新本帧诊断计数；失败返回 `false`，调用方应在本帧
+    /// 回到软后端 + 纹理上屏。
+    #[cfg(feature = "webgl")]
+    pub fn present_gpu_scene(
+        &mut self,
+        scene: &y901_render::GpuScene,
+        atlas: &[u8],
+        atlas_size: u32,
+        meta: &y901_render::GpuFrameMeta,
+        clear: y901_ui::Color,
+    ) -> bool {
+        self.present_calls = self.present_calls.saturating_add(1);
+        let Some(webgl) = self.webgl.as_mut() else {
+            return false;
+        };
+        match webgl.render_scene(scene, atlas, atlas_size, meta, clear) {
+            Ok(stats) => {
+                self.last_plan = UploadPlan::Full;
+                self.last_upload = UploadPlan::Full;
+                self.uploaded_frames = self.uploaded_frames.saturating_add(1);
+                self.gpu_scene_frames = self.gpu_scene_frames.saturating_add(1);
+                self.gpu_scene_instances = stats.instances;
+                self.gpu_scene_drawn = stats.instances_drawn;
+                self.gpu_scene_batches = stats.batches;
+                self.gpu_scene_atlas_bytes = stats.atlas_bytes;
+                self.seen_scene_generation = webgl.resources_generation();
+                let (w, h) = (scene.viewport().w as u64, scene.viewport().h as u64);
+                self.collector.set_dirty(1, w * h);
+                self.front_size = (
+                    scene.viewport().w.max(1.0) as u32,
+                    scene.viewport().h.max(1.0) as u32,
+                );
+                self.last_bgra.clear();
+                true
+            }
+            Err(error) => {
+                eprintln!("[y901] WebGL2 场景提交失败：{error}");
+                self.last_bgra.clear();
+                // 上下文丢失、资源等待重建、图集/图片纹理上传失败都只影响本帧：
+                // 本帧走 CPU+纹理上屏，下一帧重传全部图片后重试实例场景。
+                // 只有场景 shader/资源创建失败才永久禁用。
+                if scene_failure_is_permanent(webgl.scene_error()) {
+                    self.gpu_scene_disabled = true;
+                } else {
+                    self.gpu_scene_reupload_pending = true;
+                }
+                false
+            }
+        }
+    }
+
     /// **整帧上屏**（保留旧入口；内部走 [`Self::present_dirty`] 的整帧分支）。
     ///
     /// `pixels` 是软后端产出的 BGRA，浏览器要 RGBA。
@@ -462,9 +667,6 @@ impl Present {
 
         // ---- 1) 先在 BGRA 上比较脏窗口（不做任何通道转换）----
         let need = (w as usize) * (h as usize) * 4;
-        if self.scratch.len() != need {
-            self.scratch.resize(need, 0);
-        }
         let t = render_stats::mark(on);
         // 尺寸变了、或还没有有效上一帧 ⇒ 无法比较 ⇒ 整帧。
         //
@@ -504,15 +706,15 @@ impl Present {
             return plan;
         }
 
-        // ---- 2) 只转换本帧真正要上传的像素 ----
-        let t = render_stats::mark(on);
-        convert_upload_into(pixels, &mut self.scratch, w, &plan);
-        let convert = render_stats::since(t).unwrap_or_default();
-
+        // ---- 2) WebGL2：直接上传原始 BGRA，R/B 交换交给片元着色器 ----
+        //
+        // 这条路径不再分配 / 填充 `scratch`：纹理采样得到的是 B,G,R,A，
+        // 片元着色器输出 R,G,B,A。因而 `pixel_convert` 在这里是真实的 0，
+        // 而不是"没测到"；跨界的 `texSubImage2D` 仍在 `pixel_copy` 里计时。
         #[cfg(feature = "webgl")]
         if let Some(webgl) = self.webgl.as_mut() {
             let t = render_stats::mark(on);
-            let uploaded = webgl.upload(&self.scratch, w, h, &plan);
+            let uploaded = webgl.upload(pixels, w, h, &plan);
             let upload = render_stats::since(t).unwrap_or_default();
             let t = render_stats::mark(on);
             if uploaded {
@@ -521,6 +723,11 @@ impl Present {
             let draw = render_stats::since(t).unwrap_or_default();
 
             if uploaded {
+                let generation = webgl.resources_generation();
+                if generation != self.seen_scene_generation {
+                    self.seen_scene_generation = generation;
+                    self.gpu_scene_reupload_pending = true;
+                }
                 // WebGL 的第一帧也要记住尺寸，后续帧才能用真实脏窗口。
                 self.front_size = (w, h);
                 commit_last_bgra(&mut self.last_bgra, pixels, w, &plan);
@@ -541,7 +748,7 @@ impl Present {
             record_upload(
                 self.collector.stats_mut(),
                 UploadStages {
-                    pixel_convert: convert,
+                    pixel_convert: Duration::ZERO,
                     image_alloc: Duration::ZERO,
                     pixel_copy: upload + compare,
                     canvas_blit: draw,
@@ -554,7 +761,15 @@ impl Present {
             return UploadPlan::Skip;
         };
 
-        // ---- 3) 准备前缓冲（尺寸变化才重建）----
+        // ---- 3) 2D 回退：只转换本帧真正要上传的像素 ----
+        if self.scratch.len() != need {
+            self.scratch.resize(need, 0);
+        }
+        let t = render_stats::mark(on);
+        convert_upload_into(pixels, &mut self.scratch, w, &plan);
+        let convert = render_stats::since(t).unwrap_or_default();
+
+        // ---- 4) 准备前缓冲（尺寸变化才重建）----
         let t = render_stats::mark(on);
         if self.front.is_none() || self.front_size != (w, h) {
             self.front = Some(ctx.create_image_data(w, h));
@@ -566,7 +781,7 @@ impl Present {
             return UploadPlan::Skip;
         };
 
-        // ---- 4) 把脏窗口写进前缓冲，再只把那些窗口交给 canvas ----
+        // ---- 5) 把脏窗口写进前缓冲，再只把那些窗口交给 canvas ----
         let t = render_stats::mark(on);
         match &plan {
             UploadPlan::Full => {
@@ -594,7 +809,7 @@ impl Present {
         }
         let blit = render_stats::since(t).unwrap_or_default();
 
-        // ---- 5) 更新第一级缓存（必须与 canvas 上现在显示的内容一致）----
+        // ---- 6) 更新第一级缓存（必须与 canvas 上现在显示的内容一致）----
         commit_last_bgra(&mut self.last_bgra, pixels, w, &plan);
         self.last_upload = plan.clone();
         self.uploaded_frames = self.uploaded_frames.saturating_add(1);
@@ -718,11 +933,13 @@ fn bgra_to_rgba_into(src: &[u8], dst: &mut [u8], need: usize) {
 #[inline]
 fn bgra_row_to_rgba_into(src: &[u8], dst: &mut [u8]) {
     let n = src.len().min(dst.len()) / 4 * 4;
-    for i in (0..n).step_by(4) {
-        dst[i] = src[i + 2]; // R ← B
-        dst[i + 1] = src[i + 1]; // G
-        dst[i + 2] = src[i]; // B ← R
-        dst[i + 3] = src[i + 3]; // A
+    // 固定 4 字节块让边界检查只发生一次；编译器可把 R/B 交换合并为宽 load/store。
+    // 不手写 u32 位运算：实测宿主机与 wasm32 都更慢，而且会多一条字节序假设。
+    for (s, d) in src[..n].chunks_exact(4).zip(dst[..n].chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
     }
 }
 
@@ -743,6 +960,19 @@ fn bgra_rect_to_rgba_into(src: &[u8], dst: &mut [u8], w: u32, r: PixelRect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "webgl")]
+    #[test]
+    fn transient_scene_upload_errors_do_not_disable_the_pipeline() {
+        assert!(
+            !scene_failure_is_permanent(None),
+            "图片纹理创建/上传失败必须下一帧重试，不能永久禁用场景"
+        );
+        assert!(
+            scene_failure_is_permanent(Some("compileShader 失败")),
+            "场景 shader/资源初始化失败才应永久禁用"
+        );
+    }
 
     /// **只换通道，不重排行**：第 0 行仍是第 0 行。
     #[test]
@@ -770,9 +1000,13 @@ mod tests {
         let stride = 2 * 4;
         for y in 0..3usize {
             for x in 0..2usize {
+                let offset = y * stride + x * 4;
+                assert_eq!(out[offset], src[offset + 2], "R 必须来自 B");
+                assert_eq!(out[offset + 1], src[offset + 1], "G 必须原样保留");
+                assert_eq!(out[offset + 2], src[offset], "B 必须来自 R");
                 assert_eq!(
-                    out[y * stride + x * 4 + 3],
-                    src[y * stride + x * 4 + 3],
+                    out[offset + 3],
+                    src[offset + 3],
                     "alpha 必须留在同一行同一列"
                 );
             }

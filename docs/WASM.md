@@ -4,8 +4,9 @@
 >
 > **平台定位：Tier 3（演示/触达），不是产品级。** 默认非目标：产品级 WebGL/WebGPU
 > 默认路径、高帧率整屏动画、IME 候选窗钉位、跨 canvas 共享运行时状态、独立 OS 弹窗。
-> 同一页面现已支持多个 canvas / runtime 实例。可选 `webgl`
-> feature 已提供 WebGL2 纹理上屏与运行期上下文恢复（默认 off，初始化失败回退 2D）。
+> 同一页面现已支持多个 canvas / runtime 实例。可选 `webgl` feature 已提供与桌面后端
+> 共用的 WebGL2 实例化场景与运行期上下文恢复（默认 off）。没有 WebGL2 上下文时回退
+> Canvas2D；只有场景 shader / 资源编译失败时才保留同一上下文上的纹理上屏。
 > FileDrop 只提供浏览器允许的文件元数据，
 > 不提供绝对路径。DOM 无障碍树只在 `a11y` feature 下提供
 > （隐藏 ARIA 镜像，已接入帧循环，并由真实无头 Chrome 的 AXTree 验证角色、名字、值与
@@ -20,8 +21,10 @@
 `y901-backend-web` crate 把 `WindowBackend` 契约实现在浏览器 canvas 上，让同一套 `UiTree` / 组件 /
 运行时在 wasm32 上跑起来。
 
-- **渲染**：`SoftBackend` 产出 **BGRA、自上而下**的像素，`Present` **只换通道（BGRA→RGBA）**。
-  默认走 `putImageData`；可选 `webgl` feature 走 WebGL2 纹理上传与全屏绘制。两条路径行序一致。
+- **渲染**：默认是 Canvas2D 路径：`SoftBackend` 产出 **BGRA、自上而下**的像素，
+  `Present` **只换通道（BGRA→RGBA）** 后走 `putImageData`。可选 `webgl` feature 把同一棵
+  `UiTree` 录制进与桌面后端共用的 96 字节实例场景，由 WebGL2 绘制 SDF 形状、渐变、
+  字形图集和图片；字形覆盖度仍由 CPU 光栅化。两条主路径保持同一行序与坐标语义。
 - **帧循环**：`requestAnimationFrame` 驱动，`run()` 立即返回。
 - **输入**：鼠标 / 滚轮 / 键盘 / 中文输入法全部接线完成（见 §3.1）。
 - **依赖**：只用 `wasm-bindgen`，**不用 `web-sys` / `js-sys`**；所有 DOM 类型手写在 `src/bindings.rs`。
@@ -32,7 +35,7 @@
 |---|---|---|
 | **D1** | 复用 `y901-runtime` 的 `frame_step`，不另写循环 | ✅ 已实现（含 `dt`，见 §8.1） |
 | **D2** | `run()` 立即返回，帧由 rAF 推进 | ✅ 已实现 |
-| **D3** | 默认 `putImageData`，可选 WebGL2 | ✅ 已实现；**2026-11-30 起两级缓存 + 只上传脏窗口**；2026-12-01 增加默认 off 的 `webgl` feature，并支持上下文丢失后的资源重建与整帧恢复（见 §3.2） |
+| **D3** | 默认 Canvas2D `putImageData`，可选 WebGL2 实例化场景 | ✅ 已实现；**2026-11-30 起两级缓存 + 只上传脏窗口**；2026-12-03 起 `webgl` 走与 D3D11 / X11 GLES3 共用的 `GpuScene`，并支持上下文丢失后的资源重建与场景恢复（见 §3.2） |
 | **D4** | DPI 强制 1.0 → **改为读真实 `devicePixelRatio`** | ✅ 2026-11-30：`canvas.width = CSS × dpr`、`soft.set_dpi_scale(dpr)`、指针坐标 × dpr（见 §3.3） |
 | **D5** | IME 走隐藏 `<input>`，不做候选窗钉位 | ✅ 已实现；候选窗由浏览器绘制，我们不钉位 |
 | **D6** | 只依赖 `wasm-bindgen`，绑定手写 | ✅ 已实现（`bindings.rs` 约 400 行）；绑定 golden test 已实现（见 §5） |
@@ -185,7 +188,7 @@ Web 焦点代理解析 `aria-activedescendant`，在焦点节点的子树内找�
 重复 id/canvas 被拒绝、销毁左实例后右实例继续输入，以及左 canvas 以新 runtime id
 重挂载。
 
-**像素通路**：
+**像素通路（Canvas2D 与 WebGL2 纹理回退）**：
 
 1. `SoftBackend` 的缓冲是 **BGRA、自上而下**，与 `ImageData` 的行序一致，
    **不翻行**（只换通道 BGRA→RGBA）。
@@ -194,6 +197,8 @@ Web 焦点代理解析 `aria-activedescendant`，在焦点节点的子树内找�
    - 二级（浏览器侧 `Present::front: ImageData`）：canvas 当前显示的内容，作前缓冲。
    每帧：先在 BGRA 上 `damage_rects` 算出**真实脏窗口** → 只把脏窗口转换进
    复用 RGBA 缓冲 → 写进前缓冲并 `putImageData(img, 0, 0, x, y, w, h)`。
+   下面的比较与跳帧规则属于 CPU 像素上屏；WebGL2 实例化主路径不经过这份 RGBA 缓冲。
+   需要纹理上屏回退时，WebGL2 直接上传原始 BGRA，由片元着色器交换 R/B。
    像素完全没变（静态界面）返回 `UploadPlan::Skip`：**一个跨界调用都不发**。
    静态帧同时**零通道转换**；局部更新只转换脏矩形，只有首帧 / 尺寸变化 /
    大范围变化才整帧转换。
@@ -210,6 +215,12 @@ Web 焦点代理解析 `aria-activedescendant`，在焦点节点的子树内找�
 
 **性能要点**：像素拷贝使用 `TypedArray.prototype.set`（**一次跨界调用**）。
 旧实现逐字节写 `data[i] = v`，800×600×4 = **192 万次跨界调用**。
+2D 回退的 BGRA→RGBA 交换使用 `chunks_exact(4)` 分块逐字节读写，让编译器
+看到无越界歧义的固定 4 字节块。1920×1080×200 帧微基准中，宿主机
+`rustc -O` 为 `0.703 → 0.690 ms/帧`，Node/V8 wasm32 为
+`1.492 → 1.399 ms/帧`。32 位位运算版本在两边分别测得 `1.054` / `1.452 ms/帧`，
+更慢，因此没有保留。完整输出见
+[`web-bgra-swap-microbench-2026-12-02.log`](evidence/web-bgra-swap-microbench-2026-12-02.log)。
 
 **重绘策略（2026-12-02 起）**：软光栅缓冲**跨帧保留**，按 `UiTree` 脏区局部化。
 
@@ -223,32 +234,51 @@ Web 焦点代理解析 `aria-activedescendant`，在焦点节点的子树内找�
   清屏色覆盖，否则会留下旧块残影。
 - `clear_rects` 同时重置裁剪 / 变换 / 透明度栈，保持“每帧起点干净”的防御语义。
 
-上屏层仍逐像素比较真实画面，只上传真正变化的窗口；光栅化局部化与上屏局部化
-是两层独立优化，互不替代。
+CPU 上屏层仍逐像素比较真实画面，只上传真正变化的窗口；光栅化局部化与上屏局部化
+是两层独立优化，互不替代。实例化场景在 `UiTree` 无脏区时直接跳过整帧，不做 GPU 提交。
 
-**可选 WebGL2 路径**（feature `webgl`，默认 off）：
+**WebGL2 实例化场景**（feature `webgl`，默认 off）：
 
-`SoftBackend` 仍是唯一像素来源。`WebGlRenderer` 只把 RGBA 缓冲上传为纹理，
-再用一个覆盖全屏的三角形带绘制（`NEAREST`、`CLAMP_TO_EDGE`、关闭 blend/depth），
-像素内容与 2D 路径完全一致。上传复用同一份 `UploadPlan`：
+主路径使用 `y901_render::GpuScene` / `GpuCanvas`，与 Win32 D3D11、X11 EGL/GLES3 共用
+同一份实例布局和 GLSL 语义。`UiTree::render` 把绘制调用录成 96 字节实例（6 个 `vec4`），
+按字形图集与图片纹理切批，然后由 `WebGlRenderer::render_scene`：
 
-- 首帧 / 尺寸变化 → `texImage2D`（`Full`）；
-- 像素未变 → `Skip`，一个 GL 调用都不发；
-- 局部变化 → `texSubImage2D`，用 `UNPACK_ROW_LENGTH` + `UNPACK_SKIP_PIXELS` /
-  `UNPACK_SKIP_ROWS` 从整帧缓冲取矩形，不额外复制脏块。
+- 增量上传 CPU 字形图集的脏矩形；图集重建或尺寸变化时整张 `texImage2D`；
+- 上传新建 / 失效的图片纹理，并释放不再引用的纹理；
+- 上传实例流，清屏后按提交顺序绘制 atlas / image 批次；关闭 depth，混合使用
+  `ONE, ONE_MINUS_SRC_ALPHA`，由片元着色器完成 SDF 圆角/描边、渐变、图集覆盖率与图片采样；
+- 返回 `SceneSubmitStats`。`instances` 是录制实例数，`instancesDrawn` / `batches`
+  只统计真正绑定成功的提交；缺失图片纹理的批次会被跳过，不会伪造成功。
 
-上下文 / shader / program / VAO 任一初始化失败时在构造期回退 2D，原因由
-`Present::webgl_error()` 暴露。运行期 `webglcontextlost` 到达时先
-`preventDefault()` 允许浏览器恢复；同一 canvas **不能**改绑 2D（上下文类型不可更换），
-所以恢复仍走 WebGL2：`webglcontextrestored` 到达后重建 shader / program / VAO /
-buffer / texture，清空上一帧缓存并强制整帧上传。恢复事件还会置一个共享
-`pending_redraw`，因为静态界面没有 UI 脏区，不强制标脏时帧循环会跳过渲染、画布会停在
-空白状态。`y901_renderer_probe()` 暴露
-`webglContextLost` / `webglLostEvents` / `webglRestoredEvents` / `webglRebuilds`。
-验收页 `www/webgl.html` 与 `y901_renderer_probe()` 只在真实 `renderer=webgl2` 时通过；
-CDP 用 `WEBGL_lose_context` 扩展真实丢失/恢复上下文，断言资源重建与恢复帧为 `full`，
-并把恢复前后截图逐像素比较（实测 `diff_pixels=0`）；`web-smoke.ps1` 还把 WebGL2
-截图与同页 2D 基线逐像素比较。
+字形解析与覆盖度生成仍在 CPU；GPU 接管的是几何、渐变、纹理采样、混合与上屏。
+`y901_renderer_probe()` 额外暴露 `webglSceneReady` / `webglSceneError` /
+`webglSceneDisabled` / `gpuFrames` / `gpuInstances` / `gpuDrawnInstances` /
+`gpuBatches` / `gpuAtlasBytes`。GPU 场景成功时 `lastUpload=full` 表示**整帧场景提交**，
+不是旧路径的整张纹理扫描。
+
+**回退是分层的**：
+
+- 没有 WebGL2 上下文 → `Present::new` 构造 Canvas2D，`webglError` 记录原因；
+- 上下文存在但场景 shader / program / VAO / buffer 创建失败 → 保留同一上下文的
+  纹理上屏资源，`webglSceneDisabled=true`，CPU 全帧渲染后由 BGRA shader 交换通道上屏；
+- 图片纹理或图集上传瞬态失败 → 本帧回退 CPU + 纹理上屏，但**不永久禁用**场景；
+  下一帧置位全量图片重传并重新尝试实例化场景。图片上传先校验尺寸与字节长度，
+  失败句柄不进入缓存；`release_images` 在图集上传前执行，失败帧也不会丢释放事件；
+- 运行期上下文丢失 → 本帧立即回退 CPU + 纹理上屏；同一 canvas **不能**改绑 2D，所以
+  `webglcontextrestored` 后仍在原 WebGL2 上下文上重建 shader / program / VAO / buffer /
+  texture，清空上一帧缓存、重传全部图片纹理，并置 `pending_redraw`。恢复后的下一帧
+  重新进入实例化场景；若场景资源本身已编译失败，则按上一项永久保留纹理上屏。
+
+真实 Chrome + SwiftShader 验收只接受 `renderer=webgl2` 且场景已就绪；空闲帧必须
+`gpuFrames` / `uploadedFrames` 均不增长；输入后重新进入 GPU 场景，实例、实际绘制实例、
+批次与图集上传字节都必须非零。`WEBGL_lose_context` 丢失/恢复要求资源重建、恢复帧为
+`full`，且恢复后回到场景。WebGL2 与 Canvas2D 的截图不再要求逐像素相等：GPU SDF /
+gamma 抗锯齿与 CPU 光栅存在合理边缘差异，验收使用单通道容差 2、显著差异像素
+不超过 3% 的有界比较，并人工确认画面完整。专项页面 `www/webgl-batches.html`
+用红/蓝图片、字形图集与多个实心块强制产生至少 5 个批次；真实 Chrome 实测
+`batches=5`、`drawn=74`，输入后文本 `admin -> adminZ`，WebGL2 与 2D 基线
+显著差异 **1.3646%**。证据
+[web-smoke-2026-12-03-gpu-batches-final.log](evidence/cross-platform/web-smoke-2026-12-03-gpu-batches-final.log)。
 
 ### 3.3 DPI
 
@@ -359,6 +389,13 @@ MiniBrowser，**不是 Safari/macOS 验收**。
 2026-12-02 pointermove 与 wheel 合并后均复跑该矩阵，Firefox / WebKit 无回归；
 滚轮合并后的证据为
 [web-cross-browser-2026-12-02-wheel-fix.log](evidence/cross-platform/web-cross-browser-2026-12-02-wheel-fix.log)。
+2026-12-03 起矩阵断言升级为当前 WebGL2 实例化场景：两端都要求
+`webglSceneReady=true`、157 实例 / 1 批次、空闲 `gpuFrames` 与 `uploadedFrames`
+零增长，并在 `WEBGL_lose_context` 丢失/恢复/重建后重新回到 GPU 场景；实测
+Firefox `gpuFrames=5`、WebKit `gpuFrames=4`，真实输入后图集与绘制实例均为非零。
+证据 [web-cross-browser-2026-12-03-gpu-batches-final.log](evidence/cross-platform/web-cross-browser-2026-12-03-gpu-batches-final.log)。
+全部 `www/*.html` 的 JS / WASM / 字体 URL 缓存戳同步升级为
+`gpu-scene-20261203`，避免旧包命中浏览器缓存。
 
 **可观测限制（如实记）**：
 1. 用户没按过 Ctrl+V 之前，`get_text()` 返回 `Err`（浏览器不允许无手势读剪贴板）；
@@ -398,6 +435,7 @@ const s = JSON.parse(y901_debug_snapshot_for('dev'));
 console.log(s.debug.lastFrame, s.debug.renderStats);
 y901_debug_set_enabled_for('dev', false); // 恢复零采样开销
 y901_debug_runtimes();                    // 当前页面全部 runtime/canvas 映射
+y901_debug_clear_trace_for('dev');       // 只清最近事件/命令轨迹
 y901Dev.tree();                          // 按需完整语义树，不属于统一快照 schema
 y901Dev.queryTree('role:button state:checked'); // 字符串标签查询
 y901Dev.queryTree({ role: 'button', tag: 'action:click' }); // 对象查询
@@ -406,6 +444,8 @@ y901Dev.treeTags();                      // 当前已加载树的可查询标签
 y901Dev.selectTree('save');              // 选中节点并显示其 action
 y901Dev.dispatchTree('save', 'click');   // 只派发该节点显式声明的 action
 y901Dev.lastAction();                    // 最近一次派发报告
+y901Dev.trace();                         // 最近事件/命令轨迹（最多 64 条）
+y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 ```
 
 统一快照 `schemaVersion=1` 聚合：
@@ -414,12 +454,12 @@ y901Dev.lastAction();                    // 最近一次派发报告
 |---|---|
 | `instance` | runtime / canvas / DOM 实例 id、IME id、树与 host 是否安装、ARIA 是否启用 |
 | `tree` | 节点数、焦点、Tab 顺序长度、viewport、当前脏区标志、`tickSubscribers` 订阅者数 |
-| `renderer` | `webgl2` / `2d` / `none`、最近上屏计划、上传帧数、canvas 尺寸与 dpr、可选 WebGL 上下文状态 |
+| `renderer` | `webgl2` / `2d` / `none`、最近上屏计划、上传帧数、canvas 尺寸与 dpr；启用 `webgl` 时另有场景就绪/禁用/错误、`gpuFrames` / `gpuInstances` / `gpuDrawnInstances` / `gpuBatches` / `gpuAtlasBytes`，以及 WebGL 上下文丢失/恢复/重建计数 |
 | `debug.lastFrame` | 帧序号、rAF `dt`、是否有工作 / 重排 / 上屏、关窗请求、本帧错误、本帧原始输入计数 |
 | `debug.input` | 自启动以来 DOM 监听器成功排入 `RawEvent` 队列的累计计数 |
 | `debug.ticks` / `tickPeriodMs` / `tickElapsedMs` | 已广播 Tick 次数、最近节拍与距下次心跳的累计毫秒；有订阅者时应为 16ms 并持续推进 |
 | `debug.renderStats` | 最近一帧 `RenderStats`：阶段耗时、脏区 / 像素 / 实例 / 批次计数、三态不可用原因 |
-| `hostEvents` | 演示 Host 实际收到的事件、命令与文件拖放（外部 Host 不会自动填这一组） |
+| `hostEvents` | 演示 Host 实际收到的事件、命令、文件拖放，以及最近 64 条低频事件 / 命令轨迹（外部 Host 不会自动填这一组） |
 | `fullscreen` | Fullscreen 支持、当前状态与异步拒绝原因 |
 | `runtimes` | 当前页面所有 `runtimeId -> canvasId` |
 
@@ -431,6 +471,20 @@ y901Dev.lastAction();                    // 最近一次派发报告
 value / focused / disabled / action / state / prop / tag 字段，谓词可直接检查原始
 节点。`y901Dev.filterTree(text)` 只接受字符串并同步驱动页面过滤；`treeView()` 返回
 当前节点的 id / role / rect / label / value / action / 标签，供自动化断言直接消费。
+
+**有界事件 / 命令轨迹**：调试页新增 `Recent trace` 卡片。每个演示 Host 实例
+维护容量 64 的环形缓冲，记录 keydown / repeat / keyup、text / compose（只记字符数）、
+wheel、mouse down / up、enter / leave、focus、resize、语义树 action，以及 Host 实际
+收到的节点 / 应用命令；高频 `MouseMove` 与 `Tick` 不写入轨迹（累计计数仍可在
+`hostEvents.mouseMove` / `debug.ticks` 查看），避免把有效事件冲掉。每条记录含单调
+`seq`、`category`（`event` / `command`）、`name` 和截断到 180 字符的 `detail`；
+`hostEvents.traceCapacity` 固定 64，`traceTotal` 是自实例创建以来的累计写入数。
+`y901_debug_clear_trace_for(id)`（默认实例用 `y901_debug_clear_trace()`，页面上也有
+清空按钮和 `y901Dev.clearTrace()`）只清空最近轨迹，不清累计事件计数、最近命令或
+语义树；`y901Dev.trace()` 直接返回当前轨迹数组。真实 Chrome 第二十步 smoke 断言
+`trace` 是数组、容量有效、真实滚轮进入 `event/wheel`、`save` action 进入
+`command/save`；连续派发 `capacity + 12` 次合法 action 后轨迹仍稳定在 64 条，
+最早条目被淘汰且 `seq` 连续单调；最后在清空后长度为 0。
 
 **可操作语义树**：`y901_tree_action_for(id, node, action, args_json)` 只接受目标
 节点通过 `Semantics::action*` 显式声明的动作，并在进入控件前调用
@@ -470,10 +524,10 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | `FileDrop` | ✅ 2026-11-30 接通 DOM `drop`：提供 `name / size / MIME` 元数据；**不提供绝对路径**，`paths` 为空。文本拖动不误报。 |
 | 剪贴板 | ✅ 2026-12-02：读走 `paste` 事件 → 缓存（同步可读）；写走 `execCommand("copy")` 同步路径，失败回退 `navigator.clipboard.writeText`。Chrome 与 Firefox 已用真实键盘完成 Y901 ↔ 外部输入框双向回环；Playwright WebKit MiniBrowser 只通过反向粘贴，框架写系统剪贴板明确 SKIP。非安全上下文与 CDP 权限拒绝已由 Chrome smoke 第十九步覆盖，异步拒绝被 `Promise.catch` 接住且 `unhandledrejection=0`。**限制**：没人按 Ctrl+V 之前读不到系统里已有的内容；真实 Safari/macOS 与 OS 权限 UI 未验。详见 §3.6 |
 | 多 canvas | ✅ 2026-12-01：同页多 runtime；每实例独立 IME / ARIA / 事件 / rAF / Fullscreen 错误槽，剪贴板共享。 `www/multi.html` + CDP `multi` 已过真实 Chrome；Firefox / WebKit 的 Playwright 矩阵也覆盖双实例隔离。独立 OS 弹窗仍不支持 |
-| 开发者调试 | ✅ 2026-12-02：`www/debug.html` + `y901_debug_snapshot_for(id)` 聚合树、渲染器、原始输入、Host 事件、Fullscreen 与最近帧统计；`y901_debug_set_enabled_for(id, on)` 按需采样，关闭即清空旧样本。完整语义树可在页面内按需加载、生成显式标签，并按字符串 / 对象 / 谓词查询；保留原始 JSON。选中节点后可查看并派发其显式 action，走正常 `dispatch_to → drain_commands → Host` 链路；`y901Dev.dispatchTree` 与 `y901_tree_action_for` 会先按 `ActionSpec::validate_args` 校验参数名与类型，再对未知节点 / 未声明动作 / 缺参 / 错类型安全拒绝。Chrome smoke 第二十步覆盖 schema、runtime 列表、滚轮计数、统计关闭 / 重开、`queryTree` 三种查询、`filterTree` / `role:` 过滤恢复、action 派发的命令增量与非法拒绝，以及 Tabs `select(index)` 与 ContextMenu / Overlay 带参 action。诊断 schema 不是业务稳定 API；外部 Host 不会自动产生 `hostEvents` |
+| 开发者调试 | ✅ 2026-12-02：`www/debug.html` + `y901_debug_snapshot_for(id)` 聚合树、渲染器、原始输入、Host 事件、Fullscreen 与最近帧统计；`y901_debug_set_enabled_for(id, on)` 按需采样，关闭即清空旧样本。完整语义树可在页面内按需加载、生成显式标签，并按字符串 / 对象 / 谓词查询；保留原始 JSON。另有容量 64 的低频事件 / Host 命令环形轨迹（`hostEvents.trace` / `traceCapacity` / `traceTotal`），高频 `MouseMove` / `Tick` 不写入，`y901_debug_clear_trace_for(id)` 可按实例清空。选中节点后可查看并派发其显式 action，走正常 `dispatch_to → drain_commands → Host` 链路；`y901Dev.dispatchTree` 与 `y901_tree_action_for` 会先按 `ActionSpec::validate_args` 校验参数名与类型，再对未知节点 / 未声明动作 / 缺参 / 错类型安全拒绝。Chrome smoke 第二十步覆盖 schema、runtime 列表、滚轮计数、轨迹容量 / 滚轮事件 / save 命令 / 清空、统计关闭 / 重开、`queryTree` 三种查询、`filterTree` / `role:` 过滤恢复、action 派发的命令增量与非法拒绝，以及 Tabs `select(index)` 与 ContextMenu / Overlay 带参 action。诊断 schema 不是业务稳定 API；外部 Host 不会自动产生 `hostEvents` |
 | 全屏 | ✅ 2026-12-01：`set_fullscreen(true/false)` 走标准 Fullscreen API；进入必须由用户手势触发，无手势/不支持返回明确错误；异步 Promise 拒绝写入实例错误槽，可从 `y901_fullscreen_probe_for(id)` 读取。真实 Chrome smoke 验证无手势拒绝与进入/退出；Firefox 159 与 WebKit 27.2 MiniBrowser 也通过真实点击进入/退出，但这两种 Playwright 环境自动携带瞬时激活，无手势子项明确 SKIP。权限策略 / 非安全上下文 / 真实 Safari 待手验 |
 | `Focus` 事件 | `EventCtx` 的焦点路径生效；`window` 的 `focus`/`blur` 已接线（`should_refocus` 两条件闸门） |
-| 隐藏 ARIA 镜像 | ✅ 2026-11-30 真实 Chrome AXTree：42 个 `[data-y901-id]` 节点，暴露 `application` / `textbox` / `button`、名字「用户名/保存」与动态值 `adminZ`，单/多行敏感值只报固定占位。真实焦点仍在 `y901-ime`，镜像**不抢焦点**。2026-12-02 起容器委托 `click` 可按 `data-y901-id` 激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；当前**只映射 click**，真人浏览器读屏器验收、可编辑镜像与完整角色替换未做 |
+| 隐藏 ARIA 镜像 | ✅ 2026-11-30 真实 Chrome AXTree：42 个 `[data-y901-id]` 节点，暴露 `application` / `textbox` / `button`、名字「用户名/保存」与动态值 `adminZ`，单/多行敏感值只报固定占位。真实焦点仍在 `y901-ime`，镜像**不抢焦点**。2026-12-02 起容器委托 `click` 可按 `data-y901-id` 激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；2026-12-03 起 `treeitem` 若声明 `expand` / `collapse`，同一次默认激活会先选择再切换展开状态（可见项 **2→4→2**），其他角色不二次切换。真人浏览器读屏器验收、可编辑镜像与完整角色替换仍未做 |
 | 敏感 IME 桥 | ✅ 2026-12-01：密码控件聚焦时隐藏 input 切 `type=password` 并清空旧值，Chrome AXTree 不暴露组字串。**同源页面脚本仍可读 `.value`**；这是 DOM 语义，不是同源脚本防护 |
 | `keyup` / 长按重复 | ✅ 2026-11-30：`RawEvent::KeyUp` + `KeyDown.repeat`；Web 读 `KeyboardEvent.repeat`，释放事件经焦点与组字闸门。`scripts/web-smoke.ps1` 的 `keys` 模式验证 `keydown → repeat → keyup`。 |
 | Tick 心跳 | ✅ 2026-12-02：rAF 按 `dt` 累加，到期广播 `UiEvent::Tick`；节拍由 `y901_runtime::runtime::tick_period_ms` 与桌面共用（忙 / 有订阅者 16ms，空闲默认 100ms）。`www/ticks.html` + CDP `tick` 验证 250ms 内 Tick / 帧 / 上传持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。 |
@@ -483,7 +537,7 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | 字体格式 | 支持 TTF/OTF；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF" |
 | 绑定 golden test | ✅ 已实现（`tests/bindings_golden.rs`，8 条断言锁住 93 个唯一 `js_name` 值、`getter=50` / `structural=9`、WebGL2 入口与九参数 `texSubImage2D`） |
 | 拖拽移出画布 | ✅ 2026-11-30 修好（Pointer Capture + `pointercancel` 补 `MouseUp`） |
-| 真实交互 e2e | ✅ 2026-12-01：Chrome 中真实点击 TextInput、键入 `Z`、Backspace，验证页面外部输入框焦点隔离，并走 CDP IME 组字 `ni → 你`；语义树与 TextInput 探针确认焦点、正文、预编辑串。CDP touchStart/Move/End 覆盖单触摸 tap/drag，并验证双指同时按下只产生一套主指针事件；真实 Ctrl+C/V 完成 Y901 ↔ 外部输入框双向回环。Firefox / WebKit 的 Playwright 矩阵另覆盖 `Z`、Unicode、Backspace、Tab/ARIA、多实例与 WebGL2 恢复。OS 输入法候选窗 / 缩放手势 / 移动端惯性仍需手验 |
+| 真实交互 e2e | ✅ 2026-12-01：Chrome 中真实点击 TextInput、键入 `Z`、Backspace，验证页面外部输入框焦点隔离，并走 CDP IME 组字 `ni → 你`；语义树与 TextInput 探针确认焦点、正文、预编辑串。CDP touchStart/Move/End 覆盖单触摸 tap/drag，并验证双指同时按下只产生一套主指针事件；真实 Ctrl+C/V 完成 Y901 ↔ 外部输入框双向回环。Firefox / WebKit 的 Playwright 矩阵另覆盖 `Z`、Unicode、Backspace、Tab/ARIA、多实例，以及当前 WebGL2 实例化场景、空闲零提交与上下文丢失/恢复。OS 输入法候选窗 / 缩放手势 / 移动端惯性仍需手验 |
 | js_sys | 离线环境解析不到，因此 `Object` / `Reflect` 等均未使用，相关能力用手写绑定替代 |
 
 **热重启 / 销毁**：单实例热重启先调用 `y901_dispose_instance(id)`（取消该实例的
@@ -538,14 +592,14 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
    它是"桌面零回归"的硬判据。
 2. **wasm32 check**：`cargo check -p y901-shell --target wasm32-unknown-unknown` 必须 exit 0。
    （`--workspace` + wasm32 **不能**通过：`y901-backend-win32` 没有 cfg 守卫，这是既有情况。）
-   单入口 `y901` 曾经也构建不了 wasm32：它经 `y901-extras → portable-pty → filedescriptor`
-   拖进一条在 wasm32 上编译不过的链（`cannot find type RawFileDescriptor`）。
-   **现已按 target 门控修好**（`crates/y901-extras/Cargo.toml` 把 `portable-pty` /
-   `crossbeam-channel` 放进 `cfg(not(target_arch = "wasm32"))`），
-   `cargo check -p y901 --target wasm32-unknown-unknown` 现在 exit 0，CI 已固定校验
-   （含 `--features a11y` 与"PTY 仍在宿主机依赖树里"的反向守卫）。
-   wasm32 上 `TerminalWidget` 依然可用，只是 `attach_shell` 返回明确错误、`pump` 恒 false、
-   `write` 空操作；宿主用 `feed_vt_for_test` 注入 VT 字节。
+   终端内核现在位于既有 `y901-extras` crate，且不是 `y901` 的默认依赖：
+   - 默认门面：`cargo check -p y901 --target wasm32-unknown-unknown`；
+   - 显式扩展：`cargo check -p y901 --features terminal --target wasm32-unknown-unknown`；
+   - 默认依赖树守卫：不得出现 `y901-extras` / `portable-pty`。
+   `y901-extras` 把 `portable-pty` / `crossbeam-channel` 放在
+   `cfg(not(target_arch = "wasm32"))` 下，因此 wasm32 上 `TerminalWidget` 的
+   Grid / VT / 选区 / 渲染可用；`attach_shell` 返回明确错误、`pump` 恒 false、
+   `write` 空操作，宿主用 `feed_vt_for_test` 注入 VT 字节。
 3. **纯函数单测**：事件映射与坐标映射（`keys.rs`：`to_ui_y` / `pointer_pos`）、
    通道交换与脏窗口比较/上屏计划（`present.rs`：`bgra_to_rgba` / `damage_rects` /
    `plan_upload` / `physical_size` / `copy_rect_into`）、以及脏区裁剪重绘逻辑
@@ -575,11 +629,15 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
    `y901_fullscreen_probe()` 确认 `document.fullscreenElement` 指向 canvas，最后退出并
    确认清空；无头环境 `fullscreenEnabled=false` 时明确 SKIP。
    第十七步单独构建 `--features webgl` 的 `www/pkg-webgl`，真实 Chrome +
-   SwiftShader 只认 `renderer=webgl2`，并用 `png-stats.py` 把 WebGL2 截图与同页 2D
-   基线逐像素比较（实测 `diff_pixels=0`）。同一步再用 `WEBGL_lose_context` 扩展
-   真实丢失并恢复上下文：探针必须看到 lost/restored 事件、`webglRebuilds>=1`、
-   恢复帧 `lastUpload=full`，且恢复前后截图逐像素一致。环境没有 WebGL2 时明确
-   SKIP；`WEBGL_lose_context` 扩展缺失时本步失败，不冒充通过。
+   SwiftShader 只认 `renderer=webgl2` 且 `webglSceneReady=true`。探针必须看到首帧
+   `lastUpload=full`、真实输入后 `gpuFrames` / 实例 / 实际绘制实例 / 批次 /
+   图集上传字节均非零；等待无脏区帧时 `gpuFrames` 与 `uploadedFrames` 都不得增长。
+   随后用 `WEBGL_lose_context` 触发真实丢失/恢复：要求 lost/restored 事件、
+   `webglRebuilds>=1`、恢复帧 `full`，并且输入后重新进入 GPU 场景。截图用
+   `png-stats.py` 只做有界比较：单通道容差 2、显著差异像素 ≤3%。这是为了容纳
+   GPU SDF / gamma 抗锯齿与 CPU 光栅的合理边缘差异，同时仍能抓住上下翻转、UV
+   错位、空白画面和通道交换错误。环境没有 WebGL2 时明确 SKIP；
+   `WEBGL_lose_context` 扩展缺失时本步失败，不冒充通过。
    第十八步打开 `www/multi.html`，同时挂载 left/right 两个 runtime：分别点击、输入、
    发方向键并核对实例探针；确认两份 ARIA 容器各 41 个节点、HTML id 唯一、
    `aria-activedescendant` 只指向本容器，重复 runtime id/canvas 明确报错；
@@ -604,8 +662,12 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
    与 `role:` 面板过滤命中，用不存在的 `role:` 必须得到 0 行，清空后恢复原行数。
    随后选中 `save` 节点，确认面板列出 `click` action 与参数框；API 派发和页面
    action 按钮都必须让 Host `commandCount` 恰增 1、`lastCommand=save`；向不存在的
-   节点或未声明的 action 派发时返回 `ok=false`，且命令计数不变。
-   CDP 模式名为 `debug`。
+   节点或未声明的 action 派发时返回 `ok=false`，且命令计数不变。轨迹断言要求
+   `hostEvents.trace` 为数组、`traceCapacity=64`、真实滚轮出现在
+   `event/wheel`、`save` action 出现在 `command/save`；页面清空按钮与
+   `y901_debug_clear_trace_for('dev')` 都必须让轨迹长度归零；连续 76 次合法
+   action 后轨迹长度必须保持 64、`seq` 连续单调。CDP 模式名为 `debug`。
+   证据 [web-smoke-2026-12-02-trace.log](evidence/cross-platform/web-smoke-2026-12-02-trace.log)。
    第二十一步打开 `www/ticks.html`，读取 `debug.ticks` / `tickPeriodMs` 与
    `tree.tickSubscribers`：250ms 内 Tick、帧、`uploadedFrames` 都至少增长 5，
    有订阅者时节拍必须为 16ms；再对整张 canvas 做 FNV 摘要，前后必须不同，
@@ -652,7 +714,12 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
    发送 `click`。对 `#y901-a11y-save` 程序化点击后命令恰好 +1、
    `lastCommand=save`，`document.activeElement` 前后仍是 `y901-ime`，
    镜像唯一焦点仍是 `save`；Firefox / WebKit 也断言 `ariaActivate=save/1`。
-   当前只映射 `click`，不搬 DOM 焦点，也不是真人读屏器验收。
+   2026-12-03 扩展 `treeitem` 默认激活：语义动作清单写成
+   `data-y901-actions`，有 `aria-expanded` 且声明对应动作时一次 click 追加
+   `expand` / `collapse`。真实 Chrome 在折叠后的 `files#i0` 上实测
+   `expand click → collapse click`、可见树项 **2→4→2**，`activeElement`
+   始终是 `y901-ime`。不搬 DOM 焦点，也没有模拟浏览器不存在的独立
+   focus / scroll / set_text AT 事件；仍不是真人读屏器验收。
 9. **Tab / Shift+Tab e2e（2026-11-30）**：CDP `tab` 模式从真实点击后的 `user-in`
    出发，发送三次 Tab 与一次 Shift+Tab，断言焦点序列
    `user-in → pass-in → port-in → secret-note → port-in`。每步都要求：
@@ -693,16 +760,20 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
     以及关闭最后一个浮层后 `tree.focus()` 悬空的问题。
     `scripts/web-smoke.ps1` 现为全量真实 Chrome smoke；上述新增回归与原有
     渲染 / ARIA / 集合 / 复合控件 / 浮层断言在同一次运行中执行。
-15. **Firefox / WebKit 跨浏览器矩阵（2026-12-01）**：`scripts/web-cross-browser.ps1`
+15. **Firefox / WebKit 跨浏览器矩阵（2026-12-01，2026-12-03 升级场景断言）**：
+    `scripts/web-cross-browser.ps1`
     自动重建默认 / `a11y` / `webgl` 三个包、起静态服务，再让
     `scripts/web-playwright-smoke.mjs` 顺序运行 Playwright Firefox 159.0 与
     WebKit 27.2。每端都断言 canvas 非空、真实点击、文本 / Unicode / Backspace、
     Ctrl+C/V（WebKit 外写 SKIP）、Tab/Shift+Tab、ARIA 镜像、密码 IME 桥、
     Fullscreen 真实点击进入/退出（无手势子项因 Playwright 自动激活而 SKIP）、
-    双实例隔离，以及可选 WebGL2 上下文丢失/恢复。证据见
+    双实例隔离，以及当前 WebGL2 实例化场景的就绪、空闲零提交、真实输入和
+    上下文丢失/恢复。证据见
     `docs/evidence/cross-platform/web-cross-browser-2026-12-01.log`。2026-12-02
     追加 ARIA 节点激活断言：两端均为 `ariaActivate=save/1`，最新证据见
-    `docs/evidence/cross-platform/web-cross-browser-2026-12-02-aria-activation.log`。
+    `docs/evidence/cross-platform/web-cross-browser-2026-12-02-aria-activation.log`；
+    2026-12-03 当前场景复验见
+    `docs/evidence/cross-platform/web-cross-browser-2026-12-03-gpu-batches-final.log`。
 
 ## 6. 阶段回顾（已完成的实现）
 
@@ -710,7 +781,7 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
 |---|---|---|
 | **S1** | 骨架 + `present` 管线 + rAF 帧步 + 首次 layout + 字体换装 + 方向/度量修正 | ✅ |
 | **S2** | 事件接线：鼠标 / 滚轮 / 键盘按下、释放与长按重复 / IME / 文件拖放 / 命令 / 光标 / 窗口与元素尺寸 | ✅ |
-| **性能** | 局部脏区清屏/重绘 + 两级缓存 + 脏窗口上屏 + 脏区增量 BGRA→RGBA 转换 + 批量拷贝；可选 WebGL2 纹理上屏与上下文恢复 | ✅（静态帧零绘制/零转换/零上传；WebGL2 已由真实 Chrome + 2D 对拍及丢失/恢复验收；实机手感待复测） |
+| **性能** | 局部脏区清屏/重绘 + 两级缓存 + 脏窗口上屏 + 脏区增量转换（2D 用 4 字节分块交换）+ 可选 WebGL2 实例化场景（共享 96 字节实例、增量图集/图片纹理、按纹理切批）+ 上下文恢复 | ✅（静态帧零绘制/零转换/零 GPU 提交；WebGL2 实例/批次/图集字节由探针实测，真实 Chrome 完成场景首帧、空闲跳过、输入重入、丢失/恢复与有界像素对拍；实机 GPU 时延与整屏动画手感待复测） |
 
 ## 7. 风险与对策（仍在生效的部分）
 
@@ -718,7 +789,8 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
 |---|---|
 | 手写绑定写错 JS 名字 → 运行时才炸 | 已有 native golden test（源码快照断言）+ 真机逐项验证 |
 | `putImageData` 的跨界成本 | 两级缓存 + 脏窗口局部上传；大块/碎片过多时回退整帧 |
-| WebGL2 初始化失败 / 上下文丢失 | 初始化失败自动回退 2D；运行期丢失后监听恢复事件，重建全部 GPU 资源、强制整帧上传；不在同一 canvas 上改绑 2D |
+| WebGL2 上下文 / 场景初始化失败 | 无上下文回退 Canvas2D；场景 shader/资源失败保留 WebGL2 纹理上屏并禁用实例场景；不伪造 `webgl2` 成功 |
+| WebGL2 上下文丢失 | 本帧回退 CPU + 纹理上屏；恢复后在同一上下文重建全部 GPU 资源、重传图片纹理并回到实例场景；不在同一 canvas 上改绑 2D |
 | 浏览器 IME 候选窗位置不可控 | 接受浏览器默认行为（D5），不钉位 |
 | wasm 时间 API 缺失 | 统一 `web_time::Instant`，禁止 wasm 可达代码直接取 `std::time::Instant::now()` |
 | rAF 在后台标签页暂停 | 接受（动画停住），不做补偿 |
@@ -789,8 +861,9 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
   （DOM 属性本身正确），因此焦点代理把角色提示放进已验证的 `aria-description`。
 
 **仍未做**：真实浏览器 + 真人读屏器（NVDA / 讲述人 / VoiceOver / Orca）验收；
-完整角色替换与可编辑镜像；动作当前只支持 `click`，文本编辑与其它 AT 默认动作尚未
-映射；窗口外浮层与跨显示器菜单仍需独立 OS 窗口能力。
+完整角色替换与可编辑镜像；默认激活已覆盖 `click` 与 `treeitem` 的
+`expand` / `collapse`，但文本编辑、独立 focus / scroll 与其它 AT 动作尚未映射；
+窗口外浮层与跨显示器菜单仍需独立 OS 窗口能力。
 `data-y901-focused` 是同步标记，不是标准 ARIA 焦点；
 焦点代理是只读摘要，不会把原生 IME input 的 AX role 伪装成按钮/滑块。
 自动验收入口是 `scripts/web-smoke.ps1` 第 9–15 步、`www/a11y.html`、

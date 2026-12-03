@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-02（Asia/Shanghai）** · `0.8.0` 已发布；crates.io 12 个 crate 与 GitHub Release 均已就绪
+> 最后更新：**2026-12-04（Asia/Shanghai）** · `0.9.0` 发布候选在工作树；`0.8.0` 仍是 crates.io 当前发布版
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
 > 你就掌握了全部当前情况。
@@ -11,41 +11,250 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | `0.8.0`（2026-12-02 已发布）；12 个 crate 均未 yank；tag `v0.8.0` 与 GitHub Release 已创建 | `Cargo.toml`、`Cargo.lock`、crates.io API |
-| Windows 测试 | **1578 passed / 0 failed / 71 ignored / 225 targets** | `pwsh -File scripts/test-count.ps1` |
-| `--include-ignored` 全量 | **1649 passed / 0 failed** | `numbers.txt` 的 `include_ignored=` |
-| Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **23+2 ignored** / AT-SPI **59+1 doctest**；全量 **1537 passed / 35 ignored / 225 targets**） | `docs/evidence/cross-platform/linux-verify-2026-12-02.log` |
-| Web 跨浏览器 | **Firefox 159.0 全 PASS（含 Fullscreen 进入/退出与 ARIA 节点激活）；WebKit 27.2 除“框架写系统剪贴板”SKIP 外 PASS（含 Fullscreen 进入/退出与 ARIA 节点激活）**（MiniBrowser，不是 Safari；无手势拒绝仅 Chrome/CDP 覆盖） | `docs/evidence/cross-platform/web-cross-browser-2026-12-02-v0.8.0-rc.log`（6,599 B） |
-| Web 完整 Chrome smoke | **21 步 PASS**（含高频 pointermove 48→1、同帧 wheel 32→1、脏区增量 BGRA→RGBA 转换、Web 局部光栅化、Web Tick 心跳 / Spinner-Skeleton 像素变化、ARIA 节点委托 click 激活真实控件、开发者统一调试快照 / 按需帧统计 / 语义树标签与查询 API / 显式 action 派发与非法拒绝、Tabs `select(index)` 与 ContextMenu / Overlay 带参 action、非安全上下文剪贴板降级、CDP 权限拒绝、多实例、Fullscreen、WebGL2 恢复） | `web-smoke-2026-12-02-v0.8.0-rc.log`（19,770 B，`0.8.0-rc1` 缓存戳；历史专项日志见同目录） |
-| 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK (CACHED DB 0.6d; offline audit)**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / doc 数字 / audit；0 漏洞，6 条允许的 unmaintained 警告） | `target/gate-final-2026-12-02-v0.8.0-rc.log`（5,678 B） |
-| wasm release 体积 | **499,390 B**（`y901-backend-web` 门禁产物；预算 1,048,576 B，基线 489,759 B。`www/pkg` 的 `y901-shell` bundle 为 790,054 B，`pkg-a11y` 为 983,730 B，`pkg-webgl` 为 813,368 B，均不是同一预算口径） | gate 的 wasm 步骤 / `scripts/web-build.ps1` |
+| 版本 | **`0.9.0` 发布候选（工作树，未提交 / 未打 tag / 未上传）**；`0.8.0` 仍是 crates.io 当前发布版，12 个 crate 均未 yank | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| Windows 测试 | **1645 passed / 0 failed / 77 ignored / 229 targets** | `docs/evidence/gate-x11-popup-grab-retry-v0.9.0.log`、`numbers.txt` |
+| `--include-ignored` 全量 | **1722 passed / 0 failed** | `docs/evidence/test-include-ignored-x11-popup-grab-2026-12-03.log`、`numbers.txt` |
+| Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **25+2 ignored** / AT-SPI **61+1 doctest**；全量 **1606 passed / 40 ignored / 229 targets**；shaping 定向 **142 passed / 1 ignored**；X11 GPU **4/4**、protocol/resize **10/10**） | `docs/evidence/cross-platform/linux-verify-2026-12-03.log`、`linux-x11-native-popup-grab-2026-12-03.log`、`linux-x11-native-popup-gpu-2026-12-03.log` |
+| Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS**：真实交互、Tab/ARIA、ARIA 节点激活、Fullscreen、多实例，以及当前 WebGL2 实例化场景（157 实例 / 1 批次、空闲零 GPU 提交、丢失/恢复后重新进入场景）；WebKit 仅“框架写系统剪贴板”明确 SKIP（MiniBrowser，不是 Safari；无手势拒绝仅 Chrome/CDP 覆盖） | `docs/evidence/cross-platform/web-cross-browser-2026-12-03-tree-aria-final.log` |
+| Web 完整 Chrome smoke | **21 步 PASS + 多纹理批次专项**（含高频 pointermove 48→1、同帧 wheel 32→1、脏区增量 BGRA→RGBA 转换、Web 局部光栅化、Web Tick 心跳 / Spinner-Skeleton 像素变化、ARIA 节点委托 click 激活真实控件、treeitem 默认激活直接展开/折叠且不抢 IME 焦点、开发者统一调试快照 / 按需帧统计 / 语义树标签与查询 API / 显式 action 派发与非法拒绝、trace 清空、Tabs `select(index)` 与 ContextMenu / Overlay 带参 action、非安全上下文剪贴板降级、CDP 权限拒绝、多实例、Fullscreen、WebGL2 场景与有界像素对拍；`webgl-batches.html` 实测 5 批次 / 74 绘制） | `docs/evidence/cross-platform/web-smoke-tree-aria-final-2026-12-03.log` |
+| 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK (CACHED DB 0.4d; offline audit)**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / doc 数字 / audit；GitHub advisory-db 刷新因网络不可达按设计回退 0.4 天缓存，0 漏洞，7 条允许的 warning：6 条 unmaintained + `pin-project-lite` yanked） | `docs/evidence/gate-x11-popup-grab-retry-v0.9.0.log` |
+| wasm release 体积 | **499,390 B**（`y901-backend-web` 门禁产物；预算 1,048,576 B，基线 489,759 B。工作树 `www/pkg` bundle 为 810,462 B，`pkg-a11y` 为 1,011,638 B，`pkg-webgl` 为 905,387 B，均不是同一预算口径） | gate 的 wasm 步骤 / `scripts/web-build.ps1` |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
-| 发布就绪检查 | 自动项全 PASS（semver / packaging / Linux 证据等）；发布已完成；人耳主观听感仍为 SKIP | `docs/evidence/release-readiness-v0.8.0-rc.log`（2,061 B） |
-| 工作区 / 远端 | release commit `3bb4ff4` 已推送 `main`；annotated tag `v0.8.0`（object `b5c908b4`）与 GitHub Release 已创建；发布后文档更新另行提交 | `git status`、GitHub API |
+| 发布就绪检查 | **自动项全 PASS**；`BLOCKED` 仅剩工作区未提交、tag `v0.9.0`、crates.io 上传（均待发布授权）。完整 `gate.ps1`（advisory DB 缓存回退）、12/12 打包、离线 `cargo deny` 与 `cargo semver-checks --baseline v0.8.0` 均通过 | `docs/evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log` |
+| 打包检查 | **12/12 crate 可打包**；`y901-extras` 19 files / 185.8 KiB（压缩 57.5 KiB） | `docs/evidence/packaging-tree-aria-final-2026-12-03.log` |
+| 事件派发分配 | 键盘 / 悬停 / 空白处 / 有焦点 MouseMove 均 **0.00 次/事件**（100 节点树，1000 次） | `docs/evidence/perf-dispatch-alloc-zero-2026-12-02.log`（814 B） |
+| 光标命中 | 10k 叶子 `cursor_at` **6.7µs avg / 6.5µs p50 / 7.1µs p95**（优化前 39.0µs）；浮层遮挡与祖先链回归通过 | `docs/evidence/perf-cursor-popup-chain-2026-12-02.log`（460 B） |
+| TextArea 大文档 | 20k 逻辑行 / 60,001 可视行，全量重排三轮中位数 **4.3653ms**（首轮 6.5257ms，再降 33.1%）；行定位 16–18ns | `docs/evidence/perf-textarea-large-document-final2-2026-12-03.log` |
+| 软渲染文字 | sized 整屏：无裁剪 **1.362ms → 0.920ms（−32.5%）**，带裁剪 **1.365ms → 0.924ms（−32.3%）**；shaped **32.880ms → 1.044ms（−96.8%，31.5×）** / **33.525ms → 1.051ms（−96.9%，31.9×）**；单次 shaped 度量 **0.259ms → 0.067µs（约 3,800×）** | `docs/evidence/perf-soft-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-measure-*-single-2026-12-03-runs.log` |
+| Win32 原生弹层 | 实验性首切片：默认窗口内 Overlay 不变；最上层非模态越界浮层使用 owner-owned、不抢焦点、无重复无障碍 HWND 的独立表面，鼠标回灌同一棵树，失焦关闭，失败回退；开启动画一致，真实 `ComboBox` 越界项可点击回写 | `docs/evidence/native-popup-win32-2026-12-03.log` |
+| X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后 `GrabPointer`，弹层内外鼠标坐标都回灌同一棵树，抓取冲突按 100ms→2s 退避重试、外部释放后自动恢复，关闭时释放抓取；主窗口失焦关闭，失败回退窗口内 Overlay；尚无键盘 grab 与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log`、`docs/evidence/cross-platform/linux-verify-2026-12-04.log` |
+| 工作区 / 远端 | 工作树含 `0.9.0` 终端拆分、三平台 GPU 场景、X11 EGL current 生命周期修复、X11/Win32 原生弹层首切片、Web 瞬态上传恢复与多纹理批次、Web 上屏优化、Win32 批次/脏区缓冲复用、事件热路径零分配、浮层光标收口、TextArea 行号整行选择、大文档排版/行定位二轮优化、`rev_snapshot` 优化与软渲染文字多轮优化（含 SSSE3 SIMD 与字形缓存热路径）；HEAD 尚未提交这些改动 | `git status`、`git log` |
 
 **一句话结论**：Web 现在已有真实鼠标点击、可打印字符、Backspace、焦点隔离、CDP
 单/双指触摸指针、真实 Ctrl+C/V 双向剪贴板回环、IME 组字/提交、
 `keydown/repeat/keyup`、文件拖放元数据、隐藏 ARIA 镜像的 Chrome AXTree
 验收，以及不碰原生 value/role 的 IME 焦点代理；镜像节点还支持由容器委托
-`click` 激活对应的真实控件（当前仅 `click`），三浏览器均验证命令只发一次且
+`click` 激活对应的真实控件，`treeitem` 在一次默认激活中额外完成
+`expand` / `collapse`（其他角色不会二次切换），三浏览器均验证命令只发一次且
 焦点仍留在 IME 桥；语义树 action 在派发前按 `ActionSpec` 校验参数，缺参或错类型
 不会产生命令。桌面三端的按键释放/长按语义也已贯通。
 `TextInput` 与 `TextArea` 都有真实的密码模式，隐藏 DOM / AXTree 验收覆盖单行与
 多行敏感值；Tab / Shift+Tab 已在真实 Chrome 中完成框架内焦点遍历验收。
 表格、TreeView、ListView、Tabs、ComboBox、MenuBar 与 ContextMenu / Dialog 的
 方向键 / Enter / Esc 路径也已验证活动项、焦点代理、状态行与 AX 关系同步。
-完整 workspace 与全量真实 Chrome smoke 均绿（含 Fullscreen API、可选 WebGL2 与
-2D 逐像素对拍、`WEBGL_lose_context` 丢失/恢复），
+完整 workspace 与全量真实 Chrome smoke 均绿（含 Fullscreen API、可选 WebGL2
+实例化场景、空闲零 GPU 提交、`WEBGL_lose_context` 丢失/恢复），
 Firefox / WebKit 的可选 Playwright 矩阵也已跑通真实输入、Tab/ARIA、多实例与
 WebGL2 恢复；WebKit 唯一明确 SKIP 是框架写系统剪贴板（Windows MiniBrowser 限制），
 Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，上屏前在 BGRA 上比较、
 只转换并上传真实变化矩形（静态帧零绘制、零通道转换），
-真实 Chrome 21 步 smoke 与 WebGL2/2D 对拍无回归；
+真实 Chrome 21 步 smoke 的 WebGL2/2D 截图改用有界像素比较（单通道容差 2、
+显著差异 ≤3%），因为 GPU SDF/gamma 抗锯齿与 CPU 光栅存在合理边缘差异；
 **v0.8 Web 改动已随 `0.8.0` 发布；12 个 crate 均未 yank，tag 与 GitHub Release
 已推送，下游可从 crates.io 拉包编译**。
 实机 NVDA 播报已从 `speech.speak` 日志推进到“默认扬声器回环 + ASR”；
 人耳主观听感（重音/停顿/自然度）
 不在本轮机器证据范围内，也没有被冒充为 PASS。
+
+**当前 0.9.0 交接重点**：终端已整体并入既有 **`y901-extras`**，没有新增
+`y901-terminal`。默认 `y901` 是通用 GUI 门面，`cargo tree -p y901 -e normal`
+不含 `y901-extras` / `portable-pty` / `crossbeam-channel` / `filedescriptor`；
+只有启用 `terminal`（兼容别名 `extras`）后才暴露 `y901::terminal` 与
+`y901::extras`。`y901-core` 只保留 `IntervalSet` 与 `char_width`，渲染层不再引用
+终端 `Grid`。结构测试、CI 与门禁共同守卫这条边界。当前 Windows 计数是
+**1645 passed / 0 failed / 77 ignored / 229 targets**，`--include-ignored`
+**1722 passed**，inventory **206 binaries / 1716 tests**。
+Linux 全量 **1606 passed / 40 ignored / 229 targets**、11 步 `EXIT_0`，`real_window`
+**25+2 ignored**；
+`y901-render --features shaping --lib` 定向 **142 passed / 1 ignored**；真实 Chrome
+21 步 smoke 与 WebGL2/2D 对拍也已在终端拆分后复跑通过；完整 Windows 门禁
+`GATE OK`（advisory DB 刷新失败后回退 0.4 天缓存，0 漏洞），像素哈希与 wasm 体积均稳定；Firefox / WebKit
+矩阵 PASS；12/12 个 crate 打包检查通过。
+
+### 2026-12-03 X11 原生弹层指针抓取
+
+- 原生弹层在独立 X11 连接上调用 `GrabPointer`，只抓
+  `ButtonPress` / `ButtonRelease` / `PointerMotion`，键盘与 IME 焦点仍留在主窗口。
+  弹层窗口内外的指针事件都被换算回主窗口客户区，因此菜单外点击、拖出表面后的
+  释放仍进入同一棵 `UiTree`。
+- `XGrabPointer` 的完成状态按协议区分：`Success` 才记录为已抓取；
+  `AlreadyGrabbed` / `NotViewable` / 其它状态只打印诊断并继续显示弹层，
+  不把原生表面整体回退成 Overlay。销毁时先 `UngrabPointer`，再释放 GC 与窗口。
+- 真 Xvfb 用例新增两条断言：观察连接无法抢走弹层抓取；弹层关闭后可重新取得
+  抓取。另新增“抓取冲突仍显示”降级用例和弹层外负坐标回灌断言；
+  `real_window` 为 **25 passed / 2 ignored**，X11 `clippy --all-targets -- -D warnings`
+  通过。
+- 完整 Linux 验收 11/11 步 `EXIT_0`，全量 **1606 passed / 40 ignored /
+  229 targets**。证据
+  [linux-x11-native-popup-grab-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log)、
+  [linux-clippy-x11-native-popup-grab-2026-12-03.log](evidence/cross-platform/linux-clippy-x11-native-popup-grab-2026-12-03.log)。
+
+### 2026-12-04 X11 原生弹层抓取冲突自动恢复
+
+- 抓取失败不再永久停留在“未抓取”状态：首次重试间隔 100ms，之后每次翻倍，
+  封顶 2s；`poll()` 在未持有抓取且重试到期时先调用 `try_grab_pointer()`，
+  再读取弹层事件。成功抓取后清除重试截止时间、把退避重置为 100ms，并在
+  曾失败后打印“重新取得指针”。
+- 冲突可能长期存在，诊断日志只记录第 1 次和每 8 次失败，避免每 2s 刷屏；
+  弹层在此期间照常显示并接收自身窗口事件，不回退成窗口内 Overlay。
+- 真 Xvfb 用例 `native_popup_degrades_when_pointer_is_already_grabbed`
+  已扩展：外部连接先抓取时弹层仍显示并跳过全局抓取；外部释放后循环
+  `poll(0)` + 10ms sleep，断言弹层自动恢复抓取，且观察连接再次抓取必须得到
+  `AlreadyGrabbed`。
+- 2026-12-04 的 9 步 Linux 快速复验（WSL2 + Xvfb + llvmpipe，
+  `-IsolatedTarget`）全部 `EXIT_0`，`real_window` **25 passed / 2 ignored**；
+  该轮不是完整 11 步，不替换全量计数。证据
+  [linux-verify-2026-12-04.log](evidence/cross-platform/linux-verify-2026-12-04.log)。
+
+### 2026-12-03 X11 原生弹层首切片（历史；抓取已在上一节补齐）
+
+- `PopupHosting::NativeWhenClipped` 在 X11 走独立 `override-redirect` 顶层窗口：
+  独立连接、GC 与 `SoftBackend`，不参与窗口管理器，也不复制第二棵控件 / 语义树。
+  只有最上层、非模态且自然摆放越出客户区的浮层才进入这条路径；默认 Overlay、
+  模态框与其它浮层不变。
+- 位置用 `TranslateCoordinates` 从主窗口客户区换算到根窗口；`Expose` 与移动 /
+  缩放驱动重绘。鼠标移动 / 按下 / 释放 / 滚轮换算回客户区坐标后进入同一事件
+  队列；主窗口失焦由 `after_frame` 调 `close_native_popups()`，不误关窗口内
+  Overlay。主连接空闲等待时按 ≤8ms 切片轮询弹层连接；同步失败销毁表面并回退
+  Overlay。
+- 该切片当时把真 X server 测试扩展为 **24 passed / 2 ignored**，覆盖独立窗口身份、
+  位置、鼠标回灌、失焦关闭和资源清理；弹层模块另有 2 条单元测试。
+  `gpu_scene_x11` 合入后 **4/4**，X11 `clippy --all-targets -- -D warnings` 通过。
+  当时 Linux 全量为 **1603 passed / 40 ignored / 229 targets**、11/11 步 `EXIT_0`。
+- 该切片当时没有 `XGrabPointer` / `XGrabKeyboard`、独立键盘焦点或独立
+  无障碍窗口；窗口外点击关闭依赖主窗口 `FocusOut`；跨窗口拖拽与同时多个原生
+  浮层未覆盖。`XGrabPointer` 已在上一节补齐，键盘 grab 仍未实现；Web 仍无独立
+  OS 弹层。证据
+  [linux-x11-native-popup-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-2026-12-03.log)、
+  [linux-clippy-x11-native-popup-2026-12-03.log](evidence/cross-platform/linux-clippy-x11-native-popup-2026-12-03.log)、
+  [linux-x11-native-popup-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-gpu-2026-12-03.log)。
+
+### 2026-12-03 Web ARIA treeitem 默认激活（历史）
+
+- `data-y901-actions` 现在由公共 ARIA 映射写出，保留语义动作声明顺序；它让
+  Web 委托能区分“树项显式声明 expand/collapse”与“角色看起来可展开”的猜测。
+- 容器委托仍先投 `click`，虚拟行 / 单元格由控件 `a11y_virtual_event` 翻译；
+  仅 `treeitem` 且 `aria-expanded` + 显式 `expand` / `collapse` 时追加动作。
+  `aria-disabled` 节点完全忽略。DOM 焦点不搬离 IME 桥。
+- `y901-a11y` 58 passed；`y901-backend-web --features a11y` 109 lib + 8 golden；
+  workspace 1643 passed / 1720 include-ignored / inventory 206 binaries /
+  1714 tests。真实 Chrome 的 `collections` 步骤实测
+  `expand click → collapse click`、可见项 2→4→2、`activeElement=y901-ime`；
+  证据
+  [web-smoke-tree-aria-final-2026-12-03.log](evidence/cross-platform/web-smoke-tree-aria-final-2026-12-03.log)。
+- 边界没变：浏览器 DOM 没有独立 focus / expand / scroll / set_text AT 动作事件，
+  本轮只扩展了 treeitem 的默认激活，不冒充真人读屏器或可编辑镜像验收。
+- Linux 复验：WSL2 + Xvfb + llvmpipe（`LIBGL_ALWAYS_SOFTWARE=1`）11/11 步
+  `EXIT_0`，当轮全量 **1600 passed / 40 ignored / 229 targets**（X11 弹层合入后
+  为 **1603 passed / 40 ignored / 229 targets**）；
+  `gpu_scene_x11` **4/4**、`protocol_and_resize` **10/10**。Firefox / WebKit
+  矩阵复验 PASS，但 treeitem 默认展开/折叠仍只有 Chrome/CDP 覆盖。证据
+  [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)、
+  [linux-x11-tree-aria-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-tree-aria-gpu-2026-12-03.log)、
+  [web-cross-browser-2026-12-03-tree-aria-final.log](evidence/cross-platform/web-cross-browser-2026-12-03-tree-aria-final.log)。
+
+### 2026-12-03 三平台 GPU 场景（历史）
+
+- Win32 设备丢失修复：D3D11 图片纹理现在保留 CPU RGBA 阴影、原 `TextureId`
+  与引用计数；`Gfx::rebuild` 只释放旧 GPU 句柄，然后在新设备上按原 id 恢复。
+  普通 `Image` 与 `from_texture` 共享纹理都无需重新上传；恢复失败会在后续帧重试。
+  新增 2 条真实设备重建回归，证据
+  [win32-image-device-rebuild-2026-12-03.log](evidence/win32-image-device-rebuild-2026-12-03.log)。
+- `y901-render::GpuScene` / `GpuCanvas` 现在同时服务 Windows D3D11、Linux/X11
+  EGL/GLES3 与 Web WebGL2：96 字节实例、图集/图片按纹理切批，字段布局与
+  D3D11 一致；字体解析和字形覆盖度仍由 CPU 光栅化进共享图集。
+- X11 通过运行期 `dlopen` 使用系统 EGL/GLES3，首帧惰性初始化；surface resize
+  重建，GPU 提交失败在本帧丢弃 GPU 状态并整窗回退 `SoftBackend` +
+  MIT-SHM/PutImage。WSLg 的 Mesa D3D12 默认禁用（`Y901_ALLOW_WSL_D3D12=1`
+  可显式放行）；真实 Xvfb + llvmpipe 的 `gpu_scene_x11` 已通过。
+- Web 的 `webgl` feature 已从“纹理上屏”升级为实例化场景。无 WebGL2 上下文 →
+  Canvas2D；场景 shader/资源失败 → 保留同一上下文的 BGRA 纹理上屏；运行期
+  上下文丢失 → 本帧 CPU + 纹理上屏，恢复后重建资源、重传图片纹理并回到场景。
+- X11/Web 的实例缓冲上传已改为零拷贝：直接借用 `GpuInstance` 的 96 字节连续
+  `repr(C)` 布局上传，不再逐实例展开到临时 `Vec<f32>`；批次遍历改用无分配的
+  `batches_iter`，不再每帧创建批次 `Vec`。真实 Chrome smoke 与 WSL Xvfb +
+  llvmpipe `gpu_scene_x11` 均保持像素一致；证据
+  [web-smoke-2026-12-03-batch-iter.log](evidence/web-smoke-2026-12-03-batch-iter.log)、
+  [linux-x11-batch-iter-2026-12-03.log](evidence/cross-platform/linux-x11-batch-iter-2026-12-03.log)。
+- Win32 批次规划与脏区遍历也不再每帧分配：`build_batches` 写入复用
+  `Vec<Batch>`，纯函数 `plan_batches` 用单测钉死 gap → image → gap 顺序、
+  零长度标记与容量复用；`render_batched_timed` 直接借用 `self.dirty`，不再
+  `clone` 成临时 Vec。`Y901_NO_IMAGE_BATCH` 与 `Y901_GAMMA_AB` /
+  `Y901_SCISSOR_TEST` / `Y901_SNAPSHOT` 改为 `OnceLock` 进程级缓存。X11 批次
+  统计复用同一次 `batches_iter`，不再为计数收集 Vec。Windows **1643 passed**
+  / `--include-ignored` **1720 passed**；Linux 全量 **1598 passed**，11/11 步
+  `EXIT_0`。证据
+  [win32-hotpath-reuse-2026-12-03.log](evidence/win32-hotpath-reuse-2026-12-03.log)、
+  [linux-verify-hotpath-reuse-llvmpipe-2026-12-03.log](evidence/cross-platform/linux-verify-hotpath-reuse-llvmpipe-2026-12-03.log)。
+- 全部 `www/*.html` 的 JS / WASM / 字体 URL 缓存戳统一为
+  `gpu-scene-20261203`，避免已访问过旧包的浏览器继续命中旧 WASM。
+- 探针新增 `webglSceneReady` / `webglSceneError` / `webglSceneDisabled` /
+  `gpuFrames` / `gpuInstances` / `gpuDrawnInstances` / `gpuBatches` /
+  `gpuAtlasBytes`，以及上下文丢失/恢复/重建计数。GPU 统计在成功出口保留真实
+  值，CPU `finish()` 不再把它们清零。
+- 最新真实 Chrome smoke **PASS**：`gpuFrames=5 instances=157 drawn=157
+  batches=1 atlasBytes=616 lost=1 restored=1 rebuilds=1`；恢复前后截图显著差异
+  **1.70%**、WebGL2/2D **1.92%**；专项页 `webgl-batches.html` 实测
+  `batches=5 drawn=74`，多纹理 WebGL2/2D 差异 **1.3646%**（单通道容差 2、
+  阈值 3%）。证据
+  [web-smoke-2026-12-03-gpu-batches-final.log](evidence/cross-platform/web-smoke-2026-12-03-gpu-batches-final.log)。
+  X11 定向证据
+  [linux-x11-gpu-batches-final-2026-12-03.log](evidence/cross-platform/linux-x11-gpu-batches-final-2026-12-03.log)。
+- X11 EGL current 生命周期修复：`eglTerminate` 后调用可选
+  `eglReleaseThread`（缺失时回退 `eglMakeCurrent(NO_*)`）；每帧提交先绑定
+  本窗口 context/surface，资源析构前切回自身。新增连续重建 5 窗口与双窗口
+  像素隔离回归，Xvfb + llvmpipe 下 4/4 通过。
+- Web 图片/图集上传瞬态失败不再禁用场景；下一帧请求全量图片重传。片元
+  shader 编译失败会清理已创建的顶点 shader；图片尺寸/长度与纹理句柄在缓存前
+  校验，`release_images` 前移到图集上传之前。
+事件热路径又完成一轮：命中路径、`EventCtx::target` 与 `EventCtx.focus` 均改用
+`UiTree` 复用缓冲，删除 `dispatch` 中重复的目标 id，并把同一坐标的命中扫描
+从两次合并为一次；分配基准已从鼠标 6 次/事件降到 **0 次/事件**，有焦点场景
+同样为零。`cursor_at` 进一步从全树递归改为“稠密命中 + 祖先链”：10k 节点
+实测 **39.0µs → 6.7–7.3µs avg**，并收紧为不让被遮挡的兄弟节点贡献光标。
+浮层子树也改从视觉最上层浮层的根做单趟递归，修复“子节点默认光标无法继承
+浮层祖先”的缺口，同时保持遮挡兄弟失效。
+`TextArea` 新增显式 `auto_indent(true)`（回车继承前导空格/制表符）与
+`line_numbers(true)` / `set_line_numbers(bool)`（逻辑行编号、续行不重复、槽宽随位数
+增长、正文/光标/IME/命中共享偏移）；行号槽支持单击选中完整逻辑行、拖拽跨行扩选，
+选区包含行尾换行符（末行没有则止于文末），续行位置也映射回所属逻辑行。
+`PageUp/PageDown` 按可视高度整页移动（Shift 扩选），`Ctrl+Home/End` 跳到文首/文末
+（Shift 扩选）。
+`wrap(false)` 关闭软换行后进入 `scroll_x` 水平滚动，`Shift+滚轮` 可横滚；
+光标、点击、选区与 IME 候选点共用同一偏移。
+同一帧“编辑 → 点击/方向键”先用缓存格宽重排，下一次渲染再用真实 `TextMetrics`
+校准；渲染时不再每帧克隆整份编辑文本。
+`rev_snapshot` 增加容量预分配与空计数器快路径，11k 节点实测从 17.8ms 降到
+约 10.5ms；ignored 性能用例改为三轮最快值，阈值仍能区分 O(n²)。数字同步脚本
+在 `--include-ignored` 并行失败时自动单线程重试，仍失败则中止且不写入半截计数。
+`TextArea` 大文档路径又完成一轮可量化优化：光标行定位改为按行尾二分，
+20k 逻辑行 / 60,001 可视行的单次定位从 **8.648µs** 降到 **16ns**；
+单轮 ASCII 字符宽度缓存把重复 `measure_text` 查询收敛为“不同字符数”，
+同一基准全量重排从 **13.7769ms** 降到 **6.5257ms（2.11×）**。二分按 `end`
+定位以保持软换行点/换行符归上一行的语义，并用逐字节对拍锁定；比例字体
+`i=4px` / `W=16px` 回归防止宽度缓存错误合并。可视行表同时复用容量。
+二轮继续把词边界回退从“重新逐字符量宽”改为复用 `since_break_w`，并为纯 ASCII
+逻辑行加入字节快路径；同一基准正式三轮中位数为 **4.3653ms**（4.2851 / 4.3653 /
+4.5321ms），较首轮 **6.5257ms** 再降 **33.1%**。非 ASCII 行仍走完整 UTF-8
+字符路径；比例字体 6 段断行回归锁定回退边界与宽度累计。
+软渲染文字路径也完成一轮：`MyFontEngine` 增加 `char → GlyphKey` 与
+`char → advance（字体单位）` 的 256 槽原子直映射缓存，`push_fallback` 时使缺字
+键失效；sized 绘制把裁剪换算到字形外、按行切片贴图，并修正粗体右侧裁剪的切片
+边界。800×600 / 8,664 字符基准从 **4.456ms**（无裁剪）降到 **1.358ms**
+（−69.5%），带裁剪 **5.252ms → 1.370ms**（−73.9%）。
+二轮把覆盖率→像素 LUT 按前景/透明度缓存，并让 sized 与 shaped 共用
+“裁剪换算一次、按行切片”的字形贴图函数；shaped 路径不再逐像素查裁剪栈、
+查图集或调用 `pack`。shaped 文本另加 64 槽有界布局缓存（完整文本 + 字号
+位模式），绘制与 `measure_text` 共用成功结果；缺字体/塑形失败仍回退 cell。
+三轮再加 x86_64 SSSE3 行混合：只对不透明底、普通字重的 4 像素组向量化，
+非 SSSE3 / 粗体 / 部分透明目标一律回退标量；LUT 改为原地借用，裁剪区间在
+一次文本绘制内复用。四轮继续收掉字形缓存热命中一次哈希查询、比例字体路径
+一次无用 `cell_span` 查询与每字符一次含 mip 的 `GlyphInfo` 复制。
+最终 sized 为无裁剪 **0.920ms**、带裁剪 **0.924ms**；shaped 整屏从
+**32.880ms** 降到 **1.044ms**（无裁剪，−96.8%，31.5×），带裁剪
+**33.525ms → 1.051ms**（−96.9%，31.9×）；单次 shaped 度量保持
+**0.067µs**。SIMD 透明组的临时删除只用于测上界，已恢复；新增全裁剪区间/
+溢出/粗体回退对拍与 0..=255 覆盖率逐值对拍。
 
 **已交付（`0.8.0`）**：Web 同页多 canvas / 多 runtime 已实现并完成真实 Chrome
 验收；DOM 层已加入高频 `pointermove` 队尾合并（连续 move 只保留最新坐标，按钮 /
@@ -109,7 +318,34 @@ EmptyState / ErrorState 的动作走与按钮相同的命令路径。真实 Chro
 扩为二十一步，证据见
 `docs/evidence/cross-platform/web-smoke-2026-12-02-web-tick.log`（19,646 B，
 `EXIT=0`、`ESC=0`、`U+FFFD=0`）。
-Windows 默认测试 **1578**、`--include-ignored` **1649**；Linux 全量 **1537**；
+工作树又给调试面补上容量 64 的有界事件 / 命令轨迹：`hostEvents.trace` 记录
+低频键盘 / 文本 / 滚轮 / 鼠标按钮 / 焦点 / resize / action 与真实 Host 命令，
+高频 `MouseMove` / `Tick` 只保留累计计数；每条带 `seq` / `category` / `name` /
+截断后的 `detail`，`traceTotal` 为累计写入数。`y901_debug_clear_trace_for(id)`
+与 `www/debug.html` 的清空按钮只清轨迹，不动计数或语义树。真实 Chrome 21 步
+smoke 复跑 PASS（连续 `capacity + 12` 次合法 action 后仍为 64 条、`seq` 连续；
+`trace-cap=64 trace-evict=OK trace-clear=OK`），证据见
+`docs/evidence/cross-platform/web-smoke-2026-12-02-trace.log`（19,750 B，
+`EXIT=0`、`ESC=0`、`U+FFFD=0`）；该改动当时尚未发布，现已并入 `0.9.0`
+发布候选。
+完整门禁同期 **GATE OK**（1578 passed / 0 failed / 71 ignored，clippy 0 警告，
+像素哈希不变，audit 0 漏洞），日志 `target/gate-2026-12-02-trace.log`；
+文档 / 脚本收尾后的 `-SkipTest` 快速门禁各检查项也全过。
+紧接着优化上屏通道：WebGL2 路径直接上传原始 BGRA，由片元着色器交换 R/B，
+CPU `pixel_convert` 为 0。2D 回退先尝试 32 位位运算，但宿主机与 Node/V8
+wasm32 两边实测都更慢，已撤回为 `chunks_exact(4)` 分块逐字节交换；
+1080p×200 帧微基准宿主机 **0.703 → 0.690ms/帧**，wasm32 **1.492 →
+1.399ms/帧**，证据 `docs/evidence/web-bgra-swap-microbench-2026-12-02.log`
+（1,081 B）。真实 Chrome 21 步 smoke 复跑 PASS，WebGL2 与 2D、以及上下文
+恢复前后均 `diff_pixels=0`；Firefox 159 / WebKit 27.2 矩阵也通过两者的
+WebGL2 丢失/恢复与重建。证据分别为
+`docs/evidence/cross-platform/web-smoke-2026-12-02-bgra-swizzle.log` 与
+`web-cross-browser-2026-12-02-bgra-swizzle.log`。`www/debug.html` 另修掉了
+自动刷新覆盖“trace 已清空”状态反馈的竞态；所有页面缓存戳统一为
+`bgra-swizzle-20261202`。最终完整门禁 **GATE OK (CACHED DB 0.7d; offline audit)**：
+1578 passed / 0 failed / 71 ignored，clippy 0 警告，像素哈希不变，audit 0 漏洞；
+日志 `target/gate-2026-12-02-bgra-final.log`（5,395 B）。
+Windows 默认测试 **1578**、`--include-ignored` **1649**；Linux 全量 **1537**；<!-- counts-exempt -->
 Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已写入
 [`RELEASE_NOTES_v0.8.0.md`](RELEASE_NOTES_v0.8.0.md)，明确标注“尚未发布”；
 版本升级、提交、打 tag 与 crates.io 上传仍未执行。
@@ -148,7 +384,7 @@ Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已�
     转换。`Skip` 零转换，`Rects` 只转换脏矩形，`Full` 才整帧转换。
   - 2D 与 WebGL2 共用同一份转换缓冲和上传计划；新增 4 条宿主机单测。
   - 完整 workspace **1570 passed / 0 failed / 71 ignored / 225 targets**；
-    `--include-ignored` **1641 passed / 0 failed**；inventory **203 binaries / 1635 tests**。
+    `--include-ignored` **1641 passed / 0 failed**；inventory **203 binaries / 1635 tests**。<!-- counts-exempt -->
     真实 Chrome 二十步 smoke
     **PASS**，WebGL2 与 2D 仍 `diff_pixels=0`；证据
     `docs/evidence/cross-platform/web-smoke-2026-12-02-dirty-convert.log`。
@@ -209,7 +445,7 @@ Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已�
     `closest("[data-y901-id]")` 后只入队；`WasmRuntime::tick()` / rAF 在
     `frame_step` 前把动作转成 `UiEvent::Action { name: "click" }` 投给真实控件。
   - 手写绑定新增 `removeEventListener` / `Event.target` / `Element.getAttribute` /
-    `Element.closest`；`dispose()` 先摘监听器再移除容器。当前只映射 `click`，
+    `Element.closest`；`dispose()` 先摘监听器再移除容器。当时只映射 `click`，
     不搬 DOM 焦点、不做文本编辑。
   - 定向测试 79 lib + 8 golden；`--features a11y` 97 + 8；`--features webgl`
     82 + 8，均全绿。
@@ -514,19 +750,21 @@ Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已�
 
 | 能力 | T0 Windows | T1 macOS | T2 Linux/X11 | T3 Web | T4 HarmonyOS |
 |---|---|---|---|---|---|
-| 窗口 / 事件 / 渲染 | ✅ | ❌ 未开始 | ✅（Xvfb + 真窗口用例） | ✅（真 Chrome；可选 WebGL2 纹理上屏与上下文恢复，默认 2D） | ❌ 未开始 |
+| 窗口 / 事件 / 渲染 | ✅ | ❌ 未开始 | ✅（Xvfb + 真窗口用例；运行期 EGL/GLES3 实例化场景 + CPU 回退） | ✅（真 Chrome / Firefox / WebKit；可选 WebGL2 实例化场景 + 2D/纹理分层回退，默认 2D） | ❌ 未开始 |
 | IME（中文） | ✅ | ❌ | ✅（IBus，非真机手验） | 🟡（CDP 组字 e2e 已过；OS 输入法与候选窗待手验） | ❌ |
 | DPI / HiDPI | ✅ | — | ✅（XSettings/XRandR） | ✅（本机 dpr=2 实测） | — |
 | 剪贴板 | ✅ | ❌ | ✅ | ✅ Chrome / Firefox 真实双向回环；WebKit MiniBrowser 外写 **SKIP**、外部粘贴通过；权限 / 真实 Safari 未验 | ❌ |
 | 文件拖放 | ✅ `WM_DROPFILES` | ❌ | ✅ XDND 四步链路（Enter/Position/Drop/SelectionNotify）+ `XdndLeave` 真窗口集成测试 | ✅ 元数据 e2e（name/size/MIME；浏览器不提供绝对路径） | ❌ |
 | 按键释放 / 长按重复 | ✅ `WM_KEYUP` + bit 30 | ❌ | ✅ `KeyRelease` + pressed bitmap / 真实释放时间识别 repeat | ✅ `keyup` + `KeyboardEvent.repeat` | ❌ |
-| 多窗口 | ✅ `run_many` | ❌ | ✅ `run_many` | ✅ 同页多 canvas / runtime；独立 OS 弹窗仍 ❌ | ❌ |
+| 多窗口 | ✅ `run_many` | ❌ | ✅ `run_many` | ✅ 同页多 canvas / runtime；Web 独立 OS 弹窗仍 ❌ | ❌ |
 | 无障碍 | ✅ UIA + 实机 NVDA 回环/ASR | ❌ | 🟡 AT-SPI（机器可验，**真人听读屏器仍缺**） | 🟡 ARIA 镜像 + 容器委托 click 激活真实控件 + 只读焦点代理 + Tab/Shift+Tab 与表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 键盘遍历 + 单/多行敏感值脱敏已过 AXTree；真人读屏器 / 可编辑镜像 / 完整角色替换未做 | ❌ |
-| 弹窗（独立 OS 窗口） | ❌ | ❌ | ❌ | ❌ | ❌ |
+| 弹窗（独立 OS 窗口） | 🟡 实验性原生表面 | ❌ | 🟡 实验性 `override-redirect` 表面 | ❌ | ❌ |
 
-> **重要更正**（本轮发现并写进 PLAN）：弹窗被裁**不是 X11 单独缺** —— `y901-backend-win32`
-> 源码里 popup 零命中，**三个后端都没有独立弹窗**。这是框架级缺口（每个弹窗要独立窗口 +
-> 事件路由 + 焦点语义），别按「平台 bug」去修。
+> **2026-12-03 更新**：Win32 与 X11 已各有实验性原生弹层首切片；窗口内 Overlay
+> 仍是默认，Web 仍没有独立 OS 弹层。两者都只承载最上层非模态越界浮层，不复制
+> 控件 / 焦点 / 语义树；X11 已实现指针 grab（弹层内外的鼠标事件都回灌主树），
+> 但键盘 grab、独立键盘焦点与独立无障碍窗口仍未实现。更复杂的跨窗口拖拽和
+> 多原生浮层仍需单独立项。
 
 ---
 
@@ -537,8 +775,8 @@ Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已�
 powershell -File scripts/gate.ps1                       # 期望 GATE EXIT=0
 
 # ② Linux 验收（在 WSL 里，需要 xvfb；默认 11 步 X11/AT-SPI/clippy）
-powershell -File scripts/wsl-linux-verify.ps1           # 期望 11 步全 EXIT_0 + LINUX VERIFY: OK
-powershell -File scripts/wsl-linux-verify.ps1 -Full -IsolatedTarget  # 全量含 ui/widgets/workspace，重写 linux-numbers.txt
+powershell -File scripts/wsl-linux-verify.ps1 -IsolatedTarget           # 期望 11 步全 EXIT_0 + LINUX VERIFY: OK
+powershell -File scripts/wsl-linux-verify.ps1 -Full -IsolatedTarget    # 全量含 ui/widgets/workspace，重写 linux-numbers.txt；WSL 默认强制 llvmpipe
 
 # ③ Web 端到端（真 Chrome 无头；需要 www/pkg 与 Node >= 22；当前 21 步）
 powershell -File scripts/web-smoke.ps1                  # 期望全量 PASS：非安全上下文/权限拒绝降级 + 多实例 + Fullscreen + WebGL2/2D 对拍 + 上下文恢复 + 原有交互/ARIA/集合/浮层 + 开发者调试
@@ -584,8 +822,19 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 - 无障碍：真实 NVDA + 回环 + ASR 已覆盖交互控件；静态列表浏览模式、
   初始告警播报时序、人耳主观自然度仍未覆盖。
 
-### 5.3 弹窗（框架级，独立立项）
-独立 OS 窗口 + 事件路由 + 焦点/关闭语义 + 三端各自的实现（win32/`override-redirect`/`popup`）。
+### 5.3 弹窗（✅ Win32 / X11 实验性首切片）
+- 默认仍是 `UiTree::popups` 的窗口内 Overlay。开启
+  `PopupHosting::NativeWhenClipped` 后，只有最上层、非模态且越出客户区的浮层
+  请求平台表面；控件、焦点、命中与语义树只有一份。
+- Win32：owner-owned、`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，鼠标回灌、失焦
+  关闭、失败回退，真实 `ComboBox` 越界点击回写已验。
+- X11：独立 `override-redirect` 窗口 + 独立连接 / GC / 软光栅器，
+  `TranslateCoordinates` 定位、`GrabPointer` 指针抓取、弹层内外鼠标回灌、
+  抓取冲突后 100ms→2s 退避重试与外部释放后自动恢复、失焦关闭与资源清理
+  已在 Xvfb 真服务器验证；弹层关闭会先 `UngrabPointer`。合入后
+  `real_window` 25+2 ignored，Linux 全量 1606 passed。
+- 剩余缺口：X11 键盘 grab、独立键盘焦点、独立无障碍窗口、跨窗口拖拽、
+  多个同时原生浮层；Web 仍只能使用窗口内 Overlay。
 
 ---
 
@@ -598,7 +847,7 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 | **`io.open(p,'w')` 立刻截断** | 后续校验抛异常 → 文件变 **0 字节**（STATUS.md、web-smoke.ps1 各一次） | 先写临时文件再 `os.replace`；或 `git checkout --` 恢复后重来 |
 | `wsl -e bash -lc "..."` 吃引号 | 命令被截断，只输出 `---` | 用**单引号**包，或写 `.sh` 文件再 `wsl -e bash <file>`（`wsl-linux-verify.ps1` 采用后者） |
 | `cargo` 输出走 stderr + `$ErrorActionPreference='Stop'` | 明明成功却抛 `NativeCommandError` | 临时 `$ErrorActionPreference='Continue'` 再查 `$LASTEXITCODE`（`gate.ps1` 顶部有注释） |
-| WSL 与 Windows **共用** `F:\Y901\target` | 两侧同时 cargo 抢锁 | 别并行；脚本已先检查 `cargo/rustc` 进程 |
+| WSL 与 Windows **共用** `F:\Y901\target` | 先是 cargo 抢锁；更隐蔽的是两边原生 rlib 写进同一 `target/debug`，Windows 随后报 `E0461 expected x86_64-pc-windows-msvc`（本轮真实踩到） | **一律加 `-IsolatedTarget`**，Linux 用 `/tmp/y901-target`；执行 `cargo clean` 后重跑 Windows 门禁 |
 | `xvfb-run -a` 是硬要求 | 用 WSLg `DISPLAY=:0` → `CreateWindow BadValue`，**不稳定假失败** | 一律 `xvfb-run -a` |
 | `/mnt/f` 是 9p | 编译偏慢（增量 3–7s） | 可 `-IsolatedTarget`（WSL 本地 target） |
 
@@ -625,16 +874,16 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 | 关心的事 | 去哪里看 |
 |---|---|
-| 全部状态与历史决策 | `docs/STATUS.md`（**倒序**，最新在最上；本轮是「续八十八~九十一」） |
+| 全部状态与历史决策 | `docs/STATUS.md`（**倒序**，最新在最上；当前最新是「续一百一十六」） |
 | 双平台路线图 | `docs/PLAN_T2_T3_2026-11-30.md` |
 | Web 后端设计与限制 | `docs/WASM.md`（D1–D6 决策、§3.3 尺寸监听、§3.6 剪贴板、§3.7 开发者调试、§4 已知限制） |
 | 五平台角色与约束 | `docs/PLATFORMS.md`、`docs/CROSS_PLATFORM_PLAN.md` |
 | 数字权威 | `docs/evidence/numbers.txt`（Windows）、`linux-numbers.txt`（Linux 计数） |
-| 本轮所有新增证据 | `docs/evidence/cross-platform/` 下按 `2026-12-02` 检索；`0.8.0` 发布核心证据：`web-smoke-2026-12-02-v0.8.0-rc.log`、`web-cross-browser-2026-12-02-v0.8.0-rc.log`、`linux-verify-2026-12-02.log`，其余按功能专项日志追溯 |
+| 本轮所有新增证据 | `docs/evidence/` 下按 `2026-12-03` / `2026-12-04` 检索（Windows 门禁 / 打包 / 发布就绪 / 字形缓存性能）；Windows 最终为 `gate-x11-popup-grab-retry-v0.9.0.log` 与 `release-readiness-x11-popup-grab-retry-v0.9.0-offline.log`；X11 最终为 `linux-verify-2026-12-04.log`、`linux-x11-native-popup-grab-2026-12-03.log`、`linux-x11-native-popup-gpu-2026-12-03.log` 与 `linux-clippy-x11-native-popup-grab-2026-12-03.log`；Web 最终为 `web-smoke-tree-aria-final-2026-12-03.log`、`web-cross-browser-2026-12-03-tree-aria-final.log` 与 `web-feature-tests-tree-aria-final-2026-12-03.log`；历史证据保留用于追溯 |
 | NVDA 实机音频验收 | `scripts/nvda-a11y-audio-smoke.ps1`（UIA + NVDA + 回环 + 可选 Whisper）；WAV/ASR JSON 在 `target/`，不提交 |
 | Web smoke 的 CDP 探针 | `scripts/web-cdp-probe.mjs`（Node 22+ 内置 WebSocket；`title` / `interaction` / `webgl` / `fullscreen` / `multi` / `debug` / `clipboardnonsecure` / `clipboarddenied` / `focus` / `touch` / `ime` / `keys` / `drop` / `a11y` / `tab` / `table` / `collections` / `tabs` / `composites` / `overlays` 模式） |
 | X11 拖放 | `crates/y901-backend-x11/src/xdnd.rs` + `window.rs` 的 `handle_xdnd` |
-| Web 上屏 | `crates/y901-backend-web/src/present.rs`（两级缓存 + `damage_rects`）；`src/webgl.rs`（可选 WebGL2 纹理路径） |
+| Web 上屏 | `crates/y901-backend-web/src/present.rs`（两级缓存 + `damage_rects`）；`src/webgl.rs`（可选 WebGL2 实例化场景；失败时保留同一上下文的 BGRA 纹理上屏） |
 | Web 剪贴板 | `crates/y901-backend-web/src/web_clipboard.rs` + `y901-shell/src/clipboard.rs` 的 wasm 分支；wasm 演示页通过 `WidgetClipboard::system()` 注入 |
 | Web 真实交互 e2e | `www/interaction.html` + `y901_tree_probe()` / `y901_text_input_probe()` / `y901_event_probe()` / `y901_clipboard_probe()` + CDP `interaction` / `focus` / `touch` / `ime` / `keys` / `drop` 模式；`www/webgl.html` + `y901_renderer_probe()` + CDP `webgl` 模式；`www/multi.html` + 实例级探针 + CDP `multi` 模式；`www/debug.html` + `y901_debug_snapshot_for()` / `y901_debug_set_enabled_for()` / `y901_debug_runtimes()` / `y901_tree_probe_for()` / `y901_tree_action_for()` + CDP `debug` 模式 |
 | Web 跨浏览器 | `scripts/web-cross-browser.ps1` + `scripts/web-playwright-smoke.mjs`（Playwright Firefox/WebKit；可选依赖，不进 Rust gate） |
@@ -646,8 +895,8 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 1. `git status` + `git log --oneline -8`：确认工作树状态、看清最近 8 个提交。
 2. `powershell -File scripts/gate.ps1`：确认你拿到的基线是绿的（~8 分钟，先跑起来）。
-3. 读 `docs/STATUS.md` 最新四节（续八十八~九十一）+ 本文档 §3 能力表。
-4. `powershell -File scripts/wsl-linux-verify.ps1`：确认 Linux 侧也能跑（默认 11 步）。
+3. 读 `docs/STATUS.md` 最新四节（续九十四~九十七）+ 本文档 §3 能力表。
+4. `powershell -File scripts/wsl-linux-verify.ps1 -IsolatedTarget`：确认 Linux 侧也能跑（默认 11 步）。
 5. 挑 §5 里一项开工；当前已发布基线是 `0.8.0`。
 
 ---

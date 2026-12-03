@@ -1,0 +1,24 @@
+warning: function `draw_frame` is never used
+  --> crates\y901-render\tests\soft_text_perf.rs:56:4
+   |
+56 | fn draw_frame(soft: &mut SoftBackend, clip: bool) {
+   |    ^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-render` (test "soft_text_perf") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.15s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 4 tests
+[soft-text-perf] shaped clip: 1 frame = 34.638ms (best) / 60.162ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 57.441ms (best) / 59.064ms (median), 114 glyph draws
+test shaped_text_full_frame_without_clip ... ok
+[soft-text-perf] clip: 1 frame = 2.712ms (best) / 3.331ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 2.648ms (best) / 3.211ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.26s
+

@@ -26,21 +26,33 @@
 > 另外：运行期默认要 VC 运行库（`VCRUNTIME140.dll` 在 System32 里，本机有、干净机可能没有），
 > 要"解压即用"请用 `+crt-static`。Linux 侧另需 libc/CRT 与 Xvfb，不属于"只装 Rust"。
 
+### 0.1 图形库的运行期边界（2026-12-03）
+
+Linux/X11 的 GPU 路径通过 `dlopen` 按需加载系统 `libX11` / `libEGL` /
+`libGLESv2`。这**不是**链接期 C 依赖：仓库没有 `-sys` 包装、没有 `build.rs`、
+没有 C/C++ 源码，也不需要 `pkg-config`。系统缺少这些库或驱动初始化失败时，
+后端回退到 `SoftBackend + MIT-SHM/PutImage`，应用仍可运行。
+
+因此“零 C 编译依赖”的准确表述是：**构建 Y901 不需要 C/C++ 工具链或系统开发包**；
+部署时若要用 X11 GPU 路径，系统仍需提供 EGL/GLES 运行库与显卡驱动。这与使用
+`windows-sys` 调用系统 DLL 是同一类边界。
+
 ## 1. 依赖审计（本仓）
 
-本仓 10 个 manifest，外部直接依赖**不要求编译 C/C++ 源码**（系统绑定单独标明）：
+本仓 12 个 manifest，外部直接依赖**不要求编译 C/C++ 源码**（系统绑定单独标明）：
 
 | crate | 外部直接依赖 | 判定 |
 |---|---|---|
-| `y901-core` | `unicode-width` | 纯 Rust（查表，无 build.rs） |
+| `y901-core` | `unicode-width` | 纯 Rust（查表，无 build.rs；区间与 Unicode 宽度） |
 | `y901-ui` | **无**（只依赖内部 `y901-core`） | 纯 Rust |
-| `y901-widgets` / `y901-extras` | 内部路径依赖 | 纯 Rust |
+| `y901-widgets` | 内部路径依赖 + `png` / `web-time` | 纯 Rust |
+| `y901-extras` | 内部路径依赖；宿主 + `portable-pty` / `crossbeam-channel` | 纯 Rust；默认不进门面依赖图 |
 | `y901-render` | `ttf-parser`、`unicode-width`、`web-time` | 纯 Rust |
 | `y901-runtime` | 内部 + `web-time` | 纯 Rust |
 | `y901-backend-win32` | `windows-sys`、`ttf-parser` | 纯绑定 |
 | `y901-backend-x11` | `rustbus`、`nix` | Rust 依赖；通过 libc ABI 调用系统接口（不编译 C 源码） |
 | `y901-backend-web` | `wasm-bindgen` | 纯 Rust（绑定生成在编译期，无 C） |
-| `y901-shell` | `y901-extras`、`windows-sys`、`russh` 等 | 见下 |
+| `y901-shell` | `png`、`windows-sys`、平台后端 | 纯 Rust + OS 绑定 |
 
 依赖树里的 `-sys` 只有 `windows-sys`；`flate2` 走 `miniz_oxide`（未启用 zlib 特性）；
 `serde_yaml_ng` 取代 `serde_yaml` 后无 `unsafe-libyaml`；`russh` 的加密栈全纯 Rust。

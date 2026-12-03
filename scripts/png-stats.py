@@ -60,7 +60,7 @@ def load_png(path):
     return w, h, bpp, bytes(out)
 
 
-def compare(path, baseline, max_diff_percent):
+def compare(path, baseline, max_diff_percent, channel_tolerance=0):
     w, h, bpp, px = load_png(path)
     bw, bh, bbpp, bpx = load_png(baseline)
     if (w, h) != (bw, bh):
@@ -72,6 +72,7 @@ def compare(path, baseline, max_diff_percent):
         print('VERDICT: DIFFERENT')
         return 2
     diff_pixels = 0
+    significant_pixels = 0
     max_channel = 0
     total_abs = 0
     for i in range(0, len(px), bpp):
@@ -79,30 +80,45 @@ def compare(path, baseline, max_diff_percent):
         b = bpx[i:i + bpp]
         if a != b:
             diff_pixels += 1
+            significant = False
             for x, y in zip(a, b):
                 d = abs(x - y)
                 total_abs += d
                 if d > max_channel:
                     max_channel = d
+                if d > channel_tolerance:
+                    significant = True
+            if significant:
+                significant_pixels += 1
     total = w * h
     diff_percent = diff_pixels * 100.0 / total
+    significant_percent = significant_pixels * 100.0 / total
     mean_abs = total_abs / (total * bpp)
     print(
         f'compare size={w}x{h} diff_pixels={diff_pixels} '
-        f'({diff_percent:.4f}%) max_channel={max_channel} '
+        f'({diff_percent:.4f}%) significant_pixels={significant_pixels} '
+        f'({significant_percent:.4f}%, channel_tol={channel_tolerance}) '
+        f'max_channel={max_channel} '
         f'mean_abs={mean_abs:.6f}'
     )
-    if diff_percent <= max_diff_percent:
-        print(f'VERDICT: MATCHES (允许 <= {max_diff_percent:.4f}% 像素差)')
+    if significant_percent <= max_diff_percent:
+        print(
+            f'VERDICT: MATCHES (允许 <= {max_diff_percent:.4f}% 显著差异像素，'
+            f'单通道容差 {channel_tolerance})'
+        )
         return 0
-    print(f'VERDICT: DIFFERENT (> {max_diff_percent:.4f}% 像素差)')
+    print(
+        f'VERDICT: DIFFERENT (> {max_diff_percent:.4f}% 显著差异像素，'
+        f'单通道容差 {channel_tolerance})'
+    )
     return 3
 
 
 def main(argv):
     if len(argv) >= 2:
         allowed = float(argv[2]) if len(argv) >= 3 else 0.0
-        return compare(argv[0], argv[1], allowed)
+        tolerance = int(argv[3]) if len(argv) >= 4 else 0
+        return compare(argv[0], argv[1], allowed, tolerance)
     path = argv[0]
     w, h, bpp, px = load_png(path)
     counts = {}
@@ -125,6 +141,9 @@ def main(argv):
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        print('usage: png-stats.py <png> [baseline.png] [max_diff_percent]')
+        print(
+            'usage: png-stats.py <png> [baseline.png] '
+            '[max_diff_percent] [channel_tolerance]'
+        )
         sys.exit(2)
     sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,48 @@
+=== X11 native popup pointer grab: targeted tests ===
+2026-12-03T16:00:53Z
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling autocfg v1.5.1
+   Compiling libc v0.2.191
+   Compiling syn v1.0.109
+   Compiling unicode-width v0.2.3
+   Compiling web-time v1.1.0
+   Compiling thiserror v1.0.69
+   Compiling bitflags v1.3.2
+   Compiling cfg-if v1.0.5
+   Compiling pin-utils v0.1.1
+   Compiling ttf-parser v0.25.1
+   Compiling unicode-script v0.5.9
+   Compiling unicode-bidi v0.3.18
+   Compiling y901-core v0.9.0 (/mnt/f/Y901/crates/y901-core)
+   Compiling memoffset v0.7.1
+   Compiling y901-ui v0.9.0 (/mnt/f/Y901/crates/y901-ui)
+   Compiling syn v2.0.119
+   Compiling y901-render v0.9.0 (/mnt/f/Y901/crates/y901-render)
+   Compiling y901-runtime v0.9.0 (/mnt/f/Y901/crates/y901-runtime)
+   Compiling rustbus_derive v0.5.0
+   Compiling thiserror-impl v1.0.69
+   Compiling nix v0.26.4
+   Compiling rustbus v0.19.3
+   Compiling y901-backend-x11 v0.9.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.70s
+     Running tests/real_window.rs (/tmp/y901-target/debug/deps/real_window-2df15b12b4ef5ae7)
+
+running 2 tests
+[x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] X11 原生弹层未取得指针抓取（AlreadyGrabbed），继续显示
+[x11] 原生弹层：指针抓取冲突时保持显示并跳过全局抓取
+[x11] 连接 DISPLAY=:99
+test native_popup_degrades_when_pointer_is_already_grabbed ... ok
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[x11] 原生弹层：几何 / 指针抓取 / 内外输入回灌 / 失焦关闭 / 关闭清理均通过
+test native_popup_opens_routes_mouse_and_cleans_up ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.50s
+

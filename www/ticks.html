@@ -21,7 +21,7 @@
     import init, {
       y901_debug_snapshot_for,
       y901_start_ticks,
-    } from './pkg/y901_shell.js?v=0.8.0-rc1';
+    } from './pkg/y901_shell.js?v=gpu-scene-20261203';
 
     const canvas = document.getElementById('y901-canvas');
 
@@ -41,7 +41,7 @@
     }
 
     try {
-      await init({ module_or_path: './pkg/y901_shell_bg.wasm?v=0.8.0-rc1' });
+      await init({ module_or_path: './pkg/y901_shell_bg.wasm?v=gpu-scene-20261203' });
       y901_start_ticks();
       window.y901TicksSnapshot = () => JSON.parse(y901_debug_snapshot_for('ticks'));
       window.y901TickDigest = digest;

@@ -67,12 +67,9 @@ fn plain_text_measure_is_unchanged() {
     }
 }
 /// 按"格数 × 格宽"算宽度（`SoftBackend` 的格路径口径）：格数来自框架唯一来源
-/// `y901_core::Grid::width_of_char`，格宽来自 `cell_metrics_for`。
+/// `y901_core::char_width`，格宽来自 `cell_metrics_for`。
 fn by_cells(text: &str, px: f32) -> f32 {
     let cell_w = y901_render::cell_metrics_for(px).0;
-    let cells: f32 = text
-        .chars()
-        .map(|c| y901_core::Grid::width_of_char(c) as f32)
-        .sum();
+    let cells: f32 = text.chars().map(|c| y901_core::char_width(c) as f32).sum();
     cells * cell_w
 }

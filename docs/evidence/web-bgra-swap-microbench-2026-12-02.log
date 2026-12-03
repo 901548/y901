@@ -1,0 +1,35 @@
+# Y901 Web BGRA -> RGBA microbenchmark
+date=2026-12-02 17:09:53 +08:00
+host=LAPTOP-P940U3JN os=Microsoft Windows NT 10.0.26200.0
+rustc=rustc 1.92.0 (ded5c06cf 2025-12-08)
+cpu=13th Gen Intel(R) Core(TM) i7-13650HX
+scope=CPU loops only; browser canvas behavior is covered by web-smoke.ps1
+size=1920x1080x4
+==> host rustc -O
+indexed_ms=0.724,0.703,0.683,0.707,0.690
+chunked_ms=0.715,0.679,0.688,0.706,0.690
+u32_ms=1.081,1.078,0.994,1.022,1.054
+frames=200 samples=5
+pixels=2073600 bytes_per_frame=8294400
+indexed_median_ms=0.703
+chunked_median_ms=0.690
+u32_median_ms=1.054
+indexed_gbps=2358.30
+chunked_gbps=2405.50
+u32_gbps=1573.90
+u32_vs_indexed=0.67x
+u32_vs_chunked=0.65x
+CHECK: outputs identical
+==> wasm32 Node/V8
+node=v24.19.0
+frames=200 samples=5
+pixels=2073600 bytes_per_frame=8294400
+indexed_ms=1.438,1.452,1.492,1.497,1.520
+chunked_ms=1.383,1.398,1.399,1.423,1.452
+u32_ms=1.430,1.438,1.452,1.530,1.567
+indexed_median_ms=1.492
+chunked_median_ms=1.399
+u32_median_ms=1.452
+chunked_vs_indexed=1.07x
+u32_vs_chunked=0.96x
+CHECK: outputs identical

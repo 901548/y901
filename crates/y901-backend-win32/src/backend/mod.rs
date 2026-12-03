@@ -19,8 +19,17 @@ use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextMetrics, TextStyle};
 // 字形顶部公式只有一份实现（软/硬后端共用，防止两边漂移）
 use y901_render::font::glyph_top;
 
-use d3d11::{Gfx, Instance};
+use d3d11::{Batch, Gfx, Instance};
 use font::TextEngine;
+
+/// `Y901_NO_IMAGE_BATCH` 是否设置（进程级缓存）。
+///
+/// 这个开关在 `build_batches` 里**每帧**读取；与 `Y901_DEBUG_BATCHES` /
+/// `Y901_GAMMA` 同属启动时决定的诊断开关，缓存后语义不变，热路径不再拿环境块锁。
+fn image_batching_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("Y901_NO_IMAGE_BATCH").is_some())
+}
 
 /// 单元格尺寸不再有常量：它由字号推出（`cell_metrics_for`），
 /// 存在 `D3dBackend::cell` 里，随 `set_font` 更新。
@@ -151,6 +160,11 @@ pub struct D3dBackend {
     /// 为什么用"记录区间"而不是逐实例标记：图集实例的顺序就是 Z 序，
     /// 只需在帧末把这些区间与中间的图集段交替排开即可，实例数组本身不动。
     image_marks: Vec<(usize, usize, u64)>,
+    /// 本帧批次规划结果；跨帧复用容量，避免含图片页面每帧分配 `Vec<Batch>`。
+    ///
+    /// `image_marks` 每帧由绘制阶段重建，批次仍必须每帧重算；
+    /// 复用的是底层缓冲，顺序与内容每次都完整覆盖（见 `plan_batches`）。
+    batches: Vec<Batch>,
     /// 当前单元格尺寸（由字号推出；set_font 会更新它）。
     ///
     /// **必须与 TextEngine 使用的 cell 尺寸一致**：measure_text/line_height/glyph_offset/draw_text 都读它。
@@ -240,6 +254,7 @@ impl D3dBackend {
             present_sync_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             gfx,
             image_marks,
+            batches: Vec::new(),
             text,
             instances: Vec::with_capacity(4096),
             viewport: Size::new(width as f32, height as f32),
@@ -429,22 +444,32 @@ impl D3dBackend {
         if !reset && dirty.is_empty() {
             return Ok(None);
         }
-        let size = self.text.atlas_size() as u64;
+        let atlas_size = self.text.atlas_size();
+        let rects: Vec<(u32, u32, u32, u32)> = dirty
+            .iter()
+            .filter_map(|d| {
+                y901_render::AtlasUpdate {
+                    x: d.x,
+                    y: d.y,
+                    w: d.width,
+                    h: d.height,
+                }
+                .is_in_bounds(atlas_size)
+                .then_some((d.x, d.y, d.width, d.height))
+            })
+            .collect();
+        let size = atlas_size as u64;
         let bytes: u64 = if reset {
             // 整张重传：`size × size` 像素 × 4 字节
             size * size * 4
         } else {
-            dirty
+            rects
                 .iter()
-                .map(|d| d.width as u64 * d.height as u64 * 4)
+                .map(|(_, _, width, height)| *width as u64 * *height as u64 * 4)
                 .sum()
         };
-        let rects: Vec<(u32, u32, u32, u32)> = dirty
-            .iter()
-            .map(|d| (d.x, d.y, d.width, d.height))
-            .collect();
         self.gfx
-            .update_atlas(self.text.atlas(), self.text.atlas_size(), reset, &rects)
+            .update_atlas(self.text.atlas(), atlas_size, reset, &rects)
             .map(|()| Some(bytes))
     }
 
@@ -545,11 +570,11 @@ impl D3dBackend {
         // 没有图片时 `batches` 为空 → `render_batched` 退化为单次 draw，与改动前一致。
         // ---- ② 批次规划（CPU；并入 `backend_submit`）----
         let t_build = self.stats_mark();
-        let batches = self.build_batches();
+        let batch_count = self.build_batches();
         if let Some(t) = t_build {
             self.acc.submit.add(t.elapsed());
         }
-        self.acc.batch_count = Some(batches.len() as u32);
+        self.acc.batch_count = Some(batch_count as u32);
         #[cfg(test)]
         self.present_sync_log.lock().unwrap().push(sync_interval);
         // `render_batched` 内部自己记 submit 段（到 present 之前）与 present 段，
@@ -561,9 +586,9 @@ impl D3dBackend {
         } else {
             None
         };
-        let mut hr = self
-            .gfx
-            .render_batched_timed(&self.instances, &batches, sync_interval, acc);
+        let mut hr =
+            self.gfx
+                .render_batched_timed(&self.instances, &self.batches, sync_interval, acc);
 
         if Gfx::device_lost(hr) {
             eprintln!("[y901] device lost: 0x{:08X}, rebuilding", hr as u32);
@@ -599,7 +624,7 @@ impl D3dBackend {
             };
             hr = self
                 .gfx
-                .render_batched_timed(&self.instances, &batches, sync_interval, acc);
+                .render_batched_timed(&self.instances, &self.batches, sync_interval, acc);
         }
 
         if hr < 0 {
@@ -682,7 +707,7 @@ impl D3dBackend {
 
     /// 把字形推进实例列表。
     ///
-    /// `span` 来自格契约（`y901_core::width_of_char`）：ASCII=1，CJK=2。
+    /// `span` 来自通用显示宽度契约（`y901_core::char_width`）：ASCII=1，CJK=2。
     /// **不是**字形 advance，而是"这个字形应占几格"。
     /// 居中补偿 `offset_x = (span*CELL_W - advance)/2`：字体 advance 与格宽
     /// 不精确相等时（跨平台常见），字形仍落在格子中央而不是贴左。
@@ -748,7 +773,7 @@ impl D3dBackend {
         let mut pen_x = origin.x;
         let start = pen_x;
         for ch in text.chars() {
-            // 格数的**唯一来源**是 `y901_core::Grid::width_of_char`（经 `cell_span`），
+            // 格数的**唯一来源**是 `y901_core::char_width`（经 `cell_span`），
             // **不做二次加工**；`span = 0` 时仍绘制字形、推进 0。
             let span = self.text.cell_span(ch) as f32;
             if style.bg.a > 0.0 {
@@ -1109,42 +1134,52 @@ impl TextMetrics for D3dBackend {
 }
 
 impl D3dBackend {
-    /// 把 `image_marks` 转成按顺序的批次列表。
+    /// 把 `image_marks` 转成按顺序的批次列表（写入复用缓冲）。
     ///
     /// 图集段与图片段交替排开，**不重排**实例：重排会改变重叠元素的层次。
-    fn build_batches(&self) -> Vec<crate::backend::d3d11::Batch> {
-        use crate::backend::d3d11::Batch;
+    /// 返回本帧批次数；结果留在 `self.batches`，供本帧提交直接借用。
+    fn build_batches(&mut self) -> usize {
         // 诊断开关（复现 Grid+Image 空白时用）：强制退化回"单次 draw"。
-        if std::env::var_os("Y901_NO_IMAGE_BATCH").is_some() {
-            return Vec::new();
+        if image_batching_disabled() {
+            self.batches.clear();
+            return 0;
         }
-        let mut out = Vec::new();
-        let mut cursor = 0usize;
-        for &(start, count, id) in &self.image_marks {
-            if start > cursor {
-                out.push(Batch {
-                    start: cursor as u32,
-                    count: (start - cursor) as u32,
-                    image: None,
-                });
-            }
-            if count > 0 {
-                out.push(Batch {
-                    start: start as u32,
-                    count: count as u32,
-                    image: Some(id),
-                });
-            }
-            cursor = (start + count).max(cursor);
-        }
-        if cursor < self.instances.len() {
+        plan_batches(self.instances.len(), &self.image_marks, &mut self.batches);
+        self.batches.len()
+    }
+}
+
+/// 纯批次规划：按**实例提交顺序**写入图集 gap → 图片批次 → 图集 gap …。
+///
+/// 调用方保证 `out` 可复用（这里只 `clear`，不 shrink）；返回时 `out` 的内容
+/// 完整覆盖上一帧。抽成自由函数是为了在没有 D3D 设备的单测里验证顺序、
+/// 零长度区间与容量复用。
+fn plan_batches(instance_count: usize, image_marks: &[(usize, usize, u64)], out: &mut Vec<Batch>) {
+    out.clear();
+    let mut cursor = 0usize;
+    for &(start, count, id) in image_marks {
+        if start > cursor {
             out.push(Batch {
                 start: cursor as u32,
-                count: (self.instances.len() - cursor) as u32,
+                count: (start - cursor) as u32,
                 image: None,
             });
         }
-        out
+        if count > 0 {
+            out.push(Batch {
+                start: start as u32,
+                count: count as u32,
+                image: Some(id),
+            });
+        }
+        cursor = start.saturating_add(count).max(cursor);
+    }
+    if cursor < instance_count {
+        out.push(Batch {
+            start: cursor as u32,
+            count: (instance_count - cursor) as u32,
+            image: None,
+        });
     }
 }
 
@@ -1393,7 +1428,7 @@ impl RenderCtx for D3dBackend {
         }
         let mut pen_x = origin.x;
         for ch in text.chars() {
-            // 格数只有一个来源（`y901_core::Grid::width_of_char` 经 `cell_span`），不做二次加工；
+            // 格数只有一个来源（`y901_core::char_width` 经 `cell_span`），不做二次加工；
             // `span = 0` 时仍绘制字形、推进 0（组合字符需叠在前字上）。
             let span = self.text.cell_span(ch) as f32;
             // 背景（如果有）
@@ -1909,5 +1944,72 @@ mod render_stats_tests {
         assert!(!reset.present.seen());
         assert!(reset.drawn.is_none());
         assert_eq!(reset.atlas_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod batch_plan_tests {
+    use super::{plan_batches, Batch};
+
+    fn tuples(batches: &[Batch]) -> Vec<(u32, u32, Option<u64>)> {
+        batches
+            .iter()
+            .map(|b| (b.start, b.count, b.image))
+            .collect()
+    }
+
+    /// 批次必须按实例提交顺序覆盖整帧：图集 gap → 图片 → 图集 gap。
+    /// 重排会改变重叠元素的层次，因此这里逐项钉死 start/count/纹理。
+    #[test]
+    fn plan_preserves_gap_image_gap_order() {
+        let mut out = Vec::new();
+        plan_batches(6, &[(2, 2, 7), (5, 1, 9)], &mut out);
+
+        assert_eq!(
+            tuples(&out),
+            vec![(0, 2, None), (2, 2, Some(7)), (4, 1, None), (5, 1, Some(9)),]
+        );
+        assert_eq!(
+            out.iter().map(|b| b.count).sum::<u32>(),
+            6,
+            "所有批次必须恰好覆盖全部实例，不重不漏"
+        );
+    }
+
+    /// 空帧、整帧单张图片、零长度标记三种边界不得产生空批次。
+    #[test]
+    fn plan_skips_zero_count_marks_and_handles_empty_frames() {
+        let mut out = Vec::new();
+        plan_batches(0, &[], &mut out);
+        assert!(out.is_empty());
+
+        plan_batches(3, &[(0, 3, 1)], &mut out);
+        assert_eq!(tuples(&out), vec![(0, 3, Some(1))]);
+
+        plan_batches(3, &[(1, 0, 5)], &mut out);
+        assert_eq!(tuples(&out), vec![(0, 1, None), (1, 2, None)]);
+        assert!(
+            out.iter().all(|b| b.count > 0),
+            "零长度图片标记不得生成 count=0 的图片批次"
+        );
+    }
+
+    /// 复用缓冲区：第二次规划在容量足够时不得重新分配。
+    #[test]
+    fn plan_reuses_the_existing_allocation() {
+        let mut out = Vec::new();
+        plan_batches(6, &[(2, 2, 7), (5, 1, 9)], &mut out);
+        let capacity = out.capacity();
+        let pointer = out.as_ptr();
+
+        plan_batches(2, &[(0, 1, 3)], &mut out);
+
+        assert_eq!(
+            out.as_ptr(),
+            pointer,
+            "容量足够时 plan_batches 不得重新分配批次缓冲"
+        );
+        assert_eq!(out.capacity(), capacity);
+        assert_eq!(tuples(&out), vec![(0, 1, Some(3)), (1, 1, None)]);
     }
 }

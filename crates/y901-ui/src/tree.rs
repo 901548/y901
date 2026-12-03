@@ -285,10 +285,35 @@ fn deepest_at(node: &dyn Widget, pos: Pos) -> Option<&dyn Widget> {
     Some(node)
 }
 
+/// 浮层宿主策略：窗口内 Overlay 或平台原生弹层表面。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PopupHosting {
+    /// 沿用现有窗口内 Overlay；所有绘制与命中都发生在主窗口。
+    #[default]
+    InWindow,
+    /// 浮层超出主窗口客户区时，交给平台创建原生弹层表面。
+    NativeWhenClipped,
+}
+
+/// 一个应当由平台原生表面托管的浮层。
+///
+/// 矩形是**主窗口客户区坐标**（与 `Popup::rect` 一致），平台负责把它
+/// 换算成屏幕坐标。当前每个窗口最多显示一个原生弹层。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativePopupSurface {
+    /// 浮层 id（即内部控件 id）。
+    pub id: String,
+    /// 浮层在主窗口坐标系里的完整矩形，可以超出主窗口客户区。
+    pub rect: Rect,
+}
+
 /// 挂在 Overlay 层的浮层（菜单/Tooltip/弹窗都用它）。
 ///
 /// 为什么不直接当普通子节点：普通子节点会继承父链的 `push_clip`
 /// （滚动容器/面板会裁切），而浮层必须画在窗口最上层、裁切只到视口。
+///
+/// 浮层有两种宿主方式：窗口内 Overlay（默认）与平台原生弹层表面。
+/// 后者仍由本树持有控件、焦点与语义，只把绘制与指针事件交给独立表面。
 pub struct Popup {
     id: String,
     widget: Box<dyn Widget>,
@@ -298,6 +323,8 @@ pub struct Popup {
     rect: Rect,
     /// 是否模态：模态时底层控件不接收任何事件（点外部也不会关闭）。
     modal: bool,
+    /// 是否由平台原生表面托管；为真时主窗口渲染会跳过它。
+    native: bool,
     /// 弹出前的焦点（关闭时还回去）。
     prev_focus: Option<String>,
 }
@@ -311,6 +338,11 @@ impl Popup {
     /// 浮层当前的屏幕矩形（布局后有效）。
     pub fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// 该浮层是否由平台原生表面托管。
+    pub fn is_native(&self) -> bool {
+        self.native
     }
 
     /// 浮层里装的控件（只读）。
@@ -367,6 +399,8 @@ pub struct UiTree {
     root: Box<dyn Widget>,
     /// Overlay 层的浮层（按开启顺序，后开的在上）。
     popups: Vec<Popup>,
+    /// 浮层宿主策略；默认窗口内，平台可按需切换为原生表面。
+    popup_hosting: PopupHosting,
     focus: Option<String>,
     viewport: Size,
     /// **节点索引表**：`缓存键 → (矩形, 墨迹边距)`。
@@ -398,6 +432,12 @@ pub struct UiTree {
     captured_path: Option<Vec<usize>>,
     /// 复用的事件路径缓冲，避免每次鼠标移动都分配。
     path_buf: Vec<usize>,
+    /// 复用的 `EventCtx::target` 缓冲。
+    ///
+    /// 高频事件结束时把目标 id 归还到这里；下一次派发只覆盖内容、保留容量。
+    target_buf: String,
+    /// 复用的 `EventCtx.focus` 快照缓冲。
+    focus_buf: Option<String>,
     /// 组件请求的 IME 候选窗位置（应用层取走后清空）。
     pending_ime: Option<Pos>,
     /// 焦点变更重入保护。
@@ -573,6 +613,7 @@ impl UiTree {
             ink_margin: 0.0,
             root,
             popups: Vec::new(),
+            popup_hosting: PopupHosting::InWindow,
             focus: None,
             viewport: Size::ZERO,
             nodes: fast_map(),
@@ -588,6 +629,8 @@ impl UiTree {
             focus_path: None,
             captured_path: None,
             path_buf: Vec::new(),
+            target_buf: String::new(),
+            focus_buf: None,
             pending_ime: None,
             in_focus_change: false,
             focus_order: Vec::new(),
@@ -828,6 +871,7 @@ impl UiTree {
             anchor,
             rect: Rect::ZERO,
             modal,
+            native: false,
             prev_focus,
         });
         self.layout_requested = true;
@@ -933,6 +977,31 @@ impl UiTree {
         n
     }
 
+    /// 关闭所有由平台原生表面托管的浮层，返回关了几个。
+    ///
+    /// 主窗口失去激活时使用：只关闭已经离开主窗口、由独立表面承载的浮层，
+    /// 不误关仍绘制在窗口内的普通 Overlay 或模态对话框。
+    pub fn close_native_popups(&mut self) -> usize {
+        let ids: Vec<String> = self
+            .popups
+            .iter()
+            .filter(|p| p.native)
+            .map(|p| p.id.clone())
+            .collect();
+        let mut closed = 0;
+        for id in ids {
+            if self.close_popup(&id) {
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            // 原生弹层的矩形通常有一部分在客户区外；整窗标脏既能清掉主窗口
+            // 可能残留的旧 Overlay，也能保证下一次 render 进入同步/销毁表面路径。
+            self.invalidate_all();
+        }
+        closed
+    }
+
     /// 关闭浮层后把焦点还给弹出前的控件（已不存在则不动）。
     fn restore_focus(&mut self, prev: Option<String>) {
         if let Some(id) = prev {
@@ -969,6 +1038,39 @@ impl UiTree {
     /// 某个浮层的屏幕矩形（布局后有效）。
     pub fn popup_rect(&self, id: &str) -> Option<Rect> {
         self.popups.iter().find(|p| p.id() == id).map(|p| p.rect)
+    }
+
+    /// 设置浮层宿主策略。
+    ///
+    /// 切换到原生表面时必须重新布局并整窗重绘：浮层的命中矩形会从
+    /// “夹在视口内”变成“可以超出窗口”。
+    pub fn set_popup_hosting(&mut self, hosting: PopupHosting) {
+        if self.popup_hosting == hosting {
+            return;
+        }
+        self.popup_hosting = hosting;
+        self.layout_requested = true;
+        self.dirty = DirtyRegion::full();
+    }
+
+    /// 当前浮层宿主策略。
+    pub fn popup_hosting(&self) -> PopupHosting {
+        self.popup_hosting
+    }
+
+    /// 当前最上层、需要平台原生表面的浮层；没有则返回 `None`。
+    ///
+    /// 首版每个窗口最多一个原生弹层；更多浮层继续走窗口内 Overlay，
+    /// 这样焦点、关闭顺序与窗口生命周期都可控。
+    pub fn native_popup_surface(&self) -> Option<NativePopupSurface> {
+        self.popups
+            .iter()
+            .rev()
+            .find(|p| p.native && !p.rect.is_empty())
+            .map(|p| NativePopupSurface {
+                id: p.id.clone(),
+                rect: p.rect,
+            })
     }
 
     /// 抉一个浮层内部控件的可变引用（改内容后记得标脏）。
@@ -1183,10 +1285,8 @@ impl UiTree {
         let Some(path) = self.find_path(id) else {
             return true;
         };
-        let viewport = self.viewport;
-        let mut ctx = EventCtx::new(self.focus.clone(), viewport);
-        ctx.scale = self.scale;
-        ctx.target = id.to_string();
+        let mut ctx = self.event_ctx();
+        ctx.target = self.target_buf_for_id(id);
 
         let _ = dispatch_rec(
             self.root.as_mut(),
@@ -1527,14 +1627,21 @@ impl UiTree {
             counters: &HashMap<String, u64>,
             out: &mut HashMap<String, u64>,
         ) {
-            let effective = node.revision() + counters.get(node.id()).copied().unwrap_or(0);
-            out.insert(node.id().to_string(), effective);
+            let id = node.id();
+            // 多数静态界面没有框架侧 revision 覆盖；跳过每节点的哈希查询。
+            let effective = if counters.is_empty() {
+                node.revision()
+            } else {
+                node.revision() + counters.get(id).copied().unwrap_or(0)
+            };
+            out.insert(id.to_string(), effective);
             for child in node.children() {
                 walk(child.as_ref(), counters, out);
             }
         }
 
-        let mut out = HashMap::new();
+        // 节点索引在挂载时已维护完整计数；预分配避免 10k 节点快照反复扩容。
+        let mut out = HashMap::with_capacity(self.nodes.len());
         walk(self.root.as_ref(), &self.rev, &mut out);
         out
     }
@@ -1875,15 +1982,34 @@ impl UiTree {
         let bounds = Rect::new(0.0, 0.0, viewport.w, viewport.h);
         // 位移先收集再标脏：`add_dirty_rect` 要 `&mut self`，与 `popups` 的 `&mut` 冲突。
         let mut moved_popups: Vec<Rect> = Vec::new();
-        for popup in self.popups.iter_mut() {
+        let native_when_clipped = self.popup_hosting == PopupHosting::NativeWhenClipped;
+        // 首版每个主窗口只允许一个原生表面，因此只有最上层浮层有资格：
+        // 若让下层也标 native，主窗口会跳过绘制，而平台只能显示最上面那一个。
+        let topmost = self.popups.len().saturating_sub(1);
+        for (index, popup) in self.popups.iter_mut().enumerate() {
             let size = popup.widget.measure(
                 metrics,
                 crate::Constraints::loose(viewport),
                 &mut self.cache,
             );
             let rect = crate::place_popup(popup.anchor, size, bounds);
+            let (rect, native) = if native_when_clipped && !popup.modal && index == topmost {
+                // 用一块远大于视口的虚拟边界求出“自然摆放”位置。它与视口内
+                // clamp 结果不同，说明主窗口放不下，交给平台原生表面。
+                let virtual_bounds =
+                    Rect::new(-1_000_000.0, -1_000_000.0, 2_000_000.0, 2_000_000.0);
+                let natural = crate::place_popup(popup.anchor, size, virtual_bounds);
+                if natural != rect {
+                    (natural, true)
+                } else {
+                    (rect, false)
+                }
+            } else {
+                (rect, false)
+            };
             let old = popup.rect;
             popup.rect = rect;
+            popup.native = native;
             popup.widget.arrange(rect, metrics, &mut self.cache);
             // **浮层挪位也要标脏**：锚点移动（滚动、窗口缩放、内容变高）时它会被重新摆放，
             // 而浮层不在树里、`mark_moved_map` 看不到它 —— 不标就会在旧位置留残影。
@@ -2231,6 +2357,10 @@ impl UiTree {
                 let mut popup_rects: Vec<Rect> = Vec::new();
                 let mut popup_clips: Vec<Option<Rect>> = Vec::new();
                 for popup in this.popups.iter_mut() {
+                    if popup.native {
+                        // 原生弹层由平台表面单独绘制；主窗口不能重复画一份。
+                        continue;
+                    }
                     if popup.rect.is_empty() {
                         continue;
                     }
@@ -2310,6 +2440,88 @@ impl UiTree {
         }
 
         self.dirty.clear();
+    }
+
+    /// 把指定的原生浮层渲染到独立表面。
+    ///
+    /// 后端负责先建立自己的帧边界（D3D 的 `begin` / Soft 的 `begin_frame`）。
+    /// 本方法临时把浮层子树排到局部坐标 `(0, 0, w, h)`，渲染后立即恢复
+    /// 原来的主窗口坐标，因此下一帧的事件命中与语义查询仍使用同一套全局矩形。
+    ///
+    /// 返回：`false` = 浮层不存在、不是原生浮层或尺寸为空。
+    pub fn render_native_popup(&mut self, id: &str, ctx: &mut dyn RenderCtx) -> bool {
+        let Some(index) = self.popups.iter().position(|p| p.id() == id) else {
+            return false;
+        };
+        if !self.popups[index].native {
+            return false;
+        }
+        let rect = self.popups[index].rect;
+        if rect.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 {
+            return false;
+        }
+
+        let hovered = self.hovered.clone();
+        let progress = ctx.animation(crate::animation::key_of(&self.popups[index].id));
+        let snapshot = crate::animation::AnimSnapshot::new(
+            self.animations
+                .iter()
+                .map(|a| (a.key, a.anim.progress()))
+                .collect(),
+        );
+        let local = Rect::new(0.0, 0.0, rect.w, rect.h);
+        let dirty = DirtyRegion::full();
+        let nodes = &self.nodes;
+        let cache = &mut self.cache;
+        let popup = &mut self.popups[index];
+        let old = popup.widget.rect();
+
+        popup.widget.arrange(local, ctx, cache);
+        ctx.set_hovered(hovered.as_deref());
+        ctx.set_animations(&snapshot);
+        ctx.push_clip(local);
+
+        let mut path = Vec::new();
+        let mut rects = Vec::new();
+        let mut clips = Vec::new();
+        if progress < 1.0 {
+            // 与窗口内 Overlay 保持同一开启动画：围绕局部中心缩放，再铺一层
+            // 随进度变淡的背景膜。原生表面只是换了宿主窗口，不应改变视觉语义。
+            let anchor = Pos::new(local.x + local.w * 0.5, local.y + local.h * 0.5);
+            let scale = (0.8 + 0.2 * progress).clamp(0.6, 1.0);
+            ctx.push_transform(anchor, scale);
+            render_pass(
+                popup.widget.as_mut(),
+                ctx,
+                &dirty,
+                nodes,
+                true,
+                &mut path,
+                &mut rects,
+                &mut clips,
+            );
+            ctx.pop_transform();
+            let bg = ctx.background_color();
+            ctx.fill_rect(
+                local,
+                crate::Color::rgba(bg.r, bg.g, bg.b, (1.0 - progress).clamp(0.0, 1.0)),
+            );
+        } else {
+            render_pass(
+                popup.widget.as_mut(),
+                ctx,
+                &dirty,
+                nodes,
+                true,
+                &mut path,
+                &mut rects,
+                &mut clips,
+            );
+        }
+
+        ctx.pop_clip();
+        popup.widget.arrange(old, ctx, cache);
+        true
     }
 
     /// **按 `paint_order` 做局部重绘**：只渲染与 `rect`（外扩墨迹）相交的节点。
@@ -2427,89 +2639,180 @@ impl UiTree {
     /// 命中位置处最内层的非默认光标形状（应用层据此设置系统光标）。
     ///
     /// 语义必须与 `hit_index` 一致，否则光标会指向一个**点不到**的元素：
-    /// 1. 关闭节点（`is_open() == false`）整棵子树跳过（与 `rebuild_indices` 同构）；
-    /// 2. 祖先 `clip()` 逐层累加，可见区 = `rect ∩ 累计clip`（同上）；
-    /// 3. 优先级：`depth` 深者 > 树序靠后者（`>=` 让后访问者胜出）。
+    /// 1. 关闭节点整棵子树跳过（`paint_order` 在 `rebuild_indices` 时已排除）；
+    /// 2. 可见区 = `rect ∩ 累计clip`（`paint_order` 已算好）；
+    /// 3. 只沿**命中节点到根**的这条链问光标，深者优先；被遮挡的兄弟不能
+    ///    贡献光标（否则顶层控件是箭头时，会显示下面那个点不到的控件的手型）。
     ///
-    /// 返回：优先级最高的非 `Default` 光标；没有候选时返回 `Default`。
-    /// 副作用：无。复杂度 O(n)（每次 MouseMove 调用一次）。
+    /// 为什么不再递归全树：旧实现每个 `MouseMove` 都要对整棵树的每个节点做
+    /// `is_open` / clip / rect / cursor_at 四次虚调用。现在先用稠密
+    /// `paint_order` 做一次命中扫描，再只走 O(depth) 的祖先链；10k 节点树上
+    /// 这条路径从约 39µs 降到约 8µs（见 `perf_bench::bench_cursor_and_mousemove_10k`）。
+    ///
+    /// 返回：命中的非 `Default` 光标；没有候选时返回 `Default`。
+    /// 副作用：无。
     pub fn cursor_at(&self, pos: Pos) -> crate::widget::Cursor {
         use crate::widget::Cursor;
 
-        /// 递归收集候选，`best` 保存当前优先级最高的 `(depth, cursor)`。
-        fn walk(
-            node: &dyn Widget,
-            pos: Pos,
-            inherited_clip: Option<Rect>,
-            depth: usize,
-            best: &mut Option<(usize, Cursor)>,
-        ) {
+        /// 浮层子树内仍递归：浮层不在 `paint_order` 里，且通常只有菜单/对话框
+        /// 的几十个节点。按绘制顺序**从后往前**找第一个命中的子树；一旦命中，
+        /// 被它遮住的兄弟就不再贡献光标。返回 `None` 表示子树无命中，
+        /// `Some(None)` 表示有命中但其链上没有非默认光标。
+        fn walk(node: &dyn Widget, pos: Pos) -> Option<Option<Cursor>> {
             // 1) 关闭节点整棵跳过（与 rebuild_indices 一致）
             if !node.is_open() {
-                return;
+                return None;
             }
-            // 2) 祖先 clip 累加（与 rebuild_indices 一致）
-            let clip = match (inherited_clip, node.clip()) {
-                (Some(a), Some(b)) => Some(a.intersect(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            // 3) 可见区检查
-            let visible = match clip {
+            // 2) 可见区检查（与 deepest_at 保持同一套几何语义）
+            let visible = match node.clip() {
                 Some(c) => node.rect().intersect(c),
                 None => node.rect(),
             };
             if !visible.contains(pos) {
-                return;
+                return None;
             }
-            // 4) 自己的光标进候选
-            let c = node.cursor_at(pos);
-            if c != Cursor::Default {
-                // `>=` 让同 depth 的**后访问者**胜出（树序靠后者在上）
-                let better = best.map(|(bd, _)| depth >= bd).unwrap_or(true);
-                if better {
-                    *best = Some((depth, c));
+            // 3) 后画的子节点优先。找到命中子树后，只有它在链上找不到
+            //    非默认光标时才回退到当前节点；更早的兄弟已被遮住，不再询问。
+            for child in node.children().iter().rev() {
+                if let Some(found) = walk(child.as_ref(), pos) {
+                    return Some(match found {
+                        Some(c) => Some(c),
+                        None => {
+                            let c = node.cursor_at(pos);
+                            (c != Cursor::Default).then_some(c)
+                        }
+                    });
                 }
             }
-            // 5) 递归子节点
-            for child in node.children() {
-                walk(child.as_ref(), pos, clip, depth + 1, best);
-            }
+            // 4) 没有子节点命中：当前节点就是最上层命中点。
+            let c = node.cursor_at(pos);
+            Some((c != Cursor::Default).then_some(c))
         }
 
         // **浮层优先**：它与 `hit_test` 必须同一套优先级，否则光标会指向
         // 一个"点不到"的元素（浮层里是 Hand，鼠标却还是箭头）。
-        if let Some(node) = self.popup_hit(pos) {
-            let mut best: Option<(usize, Cursor)> = None;
-            walk(node, pos, None, 0, &mut best);
-            return best.map(|(_, c)| c).unwrap_or(Cursor::Default);
+        // 必须从浮层**根**开始：`popup_hit` 只返回最深节点，从那里递归
+        // 会看不到浮层内的祖先光标。
+        if let Some(popup) = self.popup_at(pos) {
+            return walk(popup.widget.as_ref(), pos)
+                .flatten()
+                .unwrap_or(Cursor::Default);
         }
         if self.has_modal_popup() {
             // 模态浮层外部：事件被吞，光标保持默认（不暗示可点）。
             return Cursor::Default;
         }
-        let mut best: Option<(usize, Cursor)> = None;
-        walk(self.root.as_ref(), pos, None, 0, &mut best);
-        best.map(|(_, c)| c).unwrap_or(Cursor::Default)
+        self.hit_index(pos)
+            .map(|idx| self.cursor_on_hit_path(idx, pos))
+            .unwrap_or(Cursor::Default)
     }
-    /// **浮层范围内的最深命中**（视觉最上层优先）。
+
+    /// 沿 `paint_order` 的祖先链取最内层非默认光标。
     ///
-    /// 浮层按开启顺序绘制（后开的在**上**），所以从后往前找：第一个包含该点的
-    /// 浮层就是视觉上最上层的那个；再在它的子树里取最深命中。
+    /// `idx` 必须是 `raw_hit_index` 找到的命中下标；调用方负责 Modal 门禁。
+    ///
+    /// 为什么不用 `path_of()`：光标查询是每个 `MouseMove` 的热路径，即使只
+    /// 分配一条深度为 10 的 `Vec`，也会在 8kHz 鼠标采样下变成每秒数万次分配。
+    /// 这里用固定栈存放常见深度（32 层），超深树才退回 `path_of()`。
+    fn cursor_on_hit_path(&self, target: usize, pos: Pos) -> crate::widget::Cursor {
+        use crate::widget::Cursor;
+
+        const STACK: usize = 32;
+        let mut slots = [0usize; STACK];
+        let mut chain = [0usize; STACK];
+        let mut count = 0usize;
+        let mut cur = target;
+        loop {
+            let entry = self.paint_order[cur];
+            let Some(parent) = entry.parent else {
+                if count >= STACK {
+                    return self.cursor_on_hit_path_slow(target, pos);
+                }
+                chain[count] = cur;
+                break;
+            };
+            if count >= STACK {
+                return self.cursor_on_hit_path_slow(target, pos);
+            }
+            // 只存“当前节点在父中的 slot”；根节点的 slot 无意义，不存。
+            slots[count] = entry.slot;
+            chain[count] = cur;
+            count += 1;
+            cur = parent;
+        }
+
+        // slots 现在是 target → root 的子索引，反转为 root → target。
+        slots[..count].reverse();
+
+        // d = 节点深度（根 = 0，target = count）；先问 target，再逐层向根。
+        for d in (0..=count).rev() {
+            let entry = self.paint_order[chain[count - d]];
+            let visible = match entry.clip {
+                Some(c) => entry.rect.intersect(c),
+                None => entry.rect,
+            };
+            if !visible.contains(pos) {
+                continue;
+            }
+            if let Some(node) = self.node_at_ref(&slots[..d]) {
+                let c = node.cursor_at(pos);
+                if c != Cursor::Default {
+                    return c;
+                }
+            }
+        }
+        Cursor::Default
+    }
+
+    /// 超过固定栈深度的极少数情况：允许分配一条路径，但语义与快路径一致。
+    fn cursor_on_hit_path_slow(&self, target: usize, pos: Pos) -> crate::widget::Cursor {
+        use crate::widget::Cursor;
+
+        let path = self.path_of(target);
+        let mut depth = path.len();
+        let mut cur = target;
+        loop {
+            let entry = self.paint_order[cur];
+            let visible = match entry.clip {
+                Some(c) => entry.rect.intersect(c),
+                None => entry.rect,
+            };
+            if visible.contains(pos) {
+                if let Some(node) = self.node_at_ref(&path[..depth]) {
+                    let c = node.cursor_at(pos);
+                    if c != Cursor::Default {
+                        return c;
+                    }
+                }
+            }
+            match entry.parent {
+                Some(parent) => {
+                    cur = parent;
+                    depth = depth.saturating_sub(1);
+                }
+                None => break,
+            }
+        }
+        Cursor::Default
+    }
+    /// 选取包含该点的视觉最上层浮层。
+    ///
+    /// 浮层按开启顺序绘制（后开的在**上**），所以从后往前找第一个命中的浮层。
+    fn popup_at(&self, pos: Pos) -> Option<&Popup> {
+        self.popups
+            .iter()
+            .rev()
+            .find(|popup| !popup.rect.is_empty() && popup.rect.contains(pos))
+    }
+
+    /// **浮层范围内的最深命中**（视觉最上层优先）。
     ///
     /// 为什么不能只查 `paint_order`：浮层**不在普通节点索引里**（它们不参与树的
     /// 布局/裁剪，见 `Popup` 的注释），所以索引里根本看不到它们 —— 那正是
     /// "点菜单项点到背景"的根因。
     fn popup_hit(&self, pos: Pos) -> Option<&dyn Widget> {
-        for popup in self.popups.iter().rev() {
-            let r = popup.rect;
-            if r.is_empty() || !r.contains(pos) {
-                continue;
-            }
-            return Some(deepest_at(popup.widget.as_ref(), pos).unwrap_or(popup.widget.as_ref()));
-        }
-        None
+        let popup = self.popup_at(pos)?;
+        Some(deepest_at(popup.widget.as_ref(), pos).unwrap_or(popup.widget.as_ref()))
     }
 
     /// 是否有**模态**浮层（有则浮层外的点一律被吞掉）。
@@ -2546,16 +2849,33 @@ impl UiTree {
     /// 逆序扫描（后画的在上），第一个包含该点的就是目标。
     /// 存在 Modal 时，点在 Modal 子树外 → `None`（事件被吞掉，不穿透）。
     pub fn hit_index(&self, pos: Pos) -> Option<usize> {
+        if self.modal_allows(pos) {
+            self.raw_hit_index(pos)
+        } else {
+            None
+        }
+    }
+
+    /// 当前 Modal 作用域是否允许命中该点。
+    ///
+    /// 单独拆出来：`MouseMove` 的悬停跟踪与正式派发需要共用同一次
+    /// `paint_order` 扫描（布局未变时索引不会变），但 Modal 可能在悬停
+    /// Enter/Leave 派发期间开关，因此扫描结果可复用、门禁必须各查一次。
+    fn modal_allows(&self, pos: Pos) -> bool {
         if let Some(root) = self.modal_root.as_ref() {
             let modal_rect = self
                 .node_at_ref(root)
                 .map(|n| n.rect())
                 .unwrap_or(Rect::ZERO);
             if !modal_rect.contains(pos) {
-                return None;
+                return false;
             }
         }
+        true
+    }
 
+    /// 只做绘制顺序逆扫描，不应用 Modal 门禁。
+    fn raw_hit_index(&self, pos: Pos) -> Option<usize> {
         self.paint_order.iter().rposition(|entry| {
             let visible = match entry.clip {
                 Some(c) => entry.rect.intersect(c),
@@ -2573,15 +2893,56 @@ impl UiTree {
         Some(node)
     }
 
-    /// 把 `paint_order` 下标还原成树路径（O(depth)，不引用堆上的路径字段）。
-    fn path_of(&self, mut idx: usize) -> Vec<usize> {
-        let mut slots = Vec::new();
+    /// 把 `paint_order` 下标还原成树路径，写入调用方提供的复用缓冲。
+    ///
+    /// 为什么单独拆出来：高频 `MouseMove` 的悬停检查每个事件都要一条路径。
+    /// 每次 `Vec::new()` 都是一次堆分配；写入 `UiTree::path_buf` 后，
+    /// 只有首次需要扩容，后续事件只覆盖已有容量。
+    fn path_of_into(&self, mut idx: usize, slots: &mut Vec<usize>) {
+        slots.clear();
         while let Some(parent) = self.paint_order[idx].parent {
             slots.push(self.paint_order[idx].slot);
             idx = parent;
         }
         slots.reverse();
+    }
+
+    /// 把 `paint_order` 下标还原成树路径（O(depth)，不引用堆上的路径字段）。
+    fn path_of(&self, idx: usize) -> Vec<usize> {
+        let mut slots = Vec::new();
+        self.path_of_into(idx, &mut slots);
         slots
+    }
+
+    /// 把路径末端的节点 id 写进复用缓冲，交给 `EventCtx::target`。
+    fn target_buf_for_path(&mut self, path: &[usize]) -> String {
+        let mut target = std::mem::take(&mut self.target_buf);
+        target.clear();
+        if let Some(node) = self.node_at_ref(path) {
+            target.push_str(node.id());
+        }
+        target
+    }
+
+    /// 直接把 id 写进复用缓冲（浮层焦点、Focus 事件等不在主树路径上的场景）。
+    fn target_buf_for_id(&mut self, id: &str) -> String {
+        let mut target = std::mem::take(&mut self.target_buf);
+        target.clear();
+        target.push_str(id);
+        target
+    }
+
+    /// 建立事件上下文，并把焦点快照写进复用缓冲。
+    fn event_ctx(&mut self) -> EventCtx {
+        let focus = self.focus.as_deref().map(|id| {
+            let mut buf = self.focus_buf.take().unwrap_or_default();
+            buf.clear();
+            buf.push_str(id);
+            buf
+        });
+        let mut ctx = EventCtx::new(focus, self.viewport);
+        ctx.scale = self.scale;
+        ctx
     }
 
     /// 按路径取可变节点引用（O(depth)）。
@@ -2739,11 +3100,9 @@ impl UiTree {
                     .map(|p| p.id.clone());
                 match hit {
                     Some(id) => {
-                        let viewport = self.viewport;
-                        let mut ctx = EventCtx::new(self.focus.clone(), viewport);
-                        ctx.scale = self.scale;
+                        let mut ctx = self.event_ctx();
                         ctx.phase = EventPhase::Target;
-                        ctx.target = id.clone();
+                        ctx.target = self.target_buf_for_id(&id);
                         let result = match self.popups.iter_mut().find(|p| p.id == id) {
                             Some(p) => p.widget.event(&mut ctx, event),
                             None => EventResult::Ignored,
@@ -2809,21 +3168,40 @@ impl UiTree {
             }
         }
 
+        // MouseMove 的命中有一次复用机会：悬停跟踪与正式派发都需要同一条
+        // `paint_order` 扫描。Modal 门禁不缓存，因为它可能在 Enter/Leave 里变化。
+        let mut cached_hit: Option<Option<usize>> = None;
+
         // 悬停追踪：只让"旧节点 + 新节点"两块区域变脏。
         if let UiEvent::MouseMove { pos } = event {
             // 指针被捕获时不更新悬停：拖拽中鼠标会划过别的控件，
             // 若那时切换悬停目标，工具提示会在拖拽中闪现，且与
             // "按住期间所有移动都给捕获者"的语义矛盾。
             if self.captured_pointer.is_none() {
-                let new = self
-                    .hit_index(*pos)
-                    .and_then(|i| {
-                        let p = self.path_of(i);
-                        self.node_at_ref(&p)
-                    })
-                    .map(|n| n.id().to_string());
-                if new != self.hovered {
-                    let old = self.hovered.clone();
+                // 复用后面的目标路径缓冲：同一事件稍后还要用它装命中路径，
+                // 这里先清空并复用容量。没有命中时保持空路径，但用 `had_new`
+                // 区分"根节点（空路径合法）"与"真的什么都没命中"。
+                let mut hover_path = std::mem::take(&mut self.path_buf);
+                hover_path.clear();
+                let raw_hit = self.raw_hit_index(*pos);
+                cached_hit = Some(raw_hit);
+                let had_new = match raw_hit {
+                    Some(i) if self.modal_allows(*pos) => {
+                        self.path_of_into(i, &mut hover_path);
+                        true
+                    }
+                    _ => false,
+                };
+                let next_id = if had_new {
+                    self.node_at_ref(&hover_path).map(|n| n.id())
+                } else {
+                    None
+                };
+                // **先比较借用，再决定是否分配**：同一控件内连续移动是最高频
+                // 的场景，旧实现每个事件都构造两条 String 和一条 Vec。
+                if next_id != self.hovered.as_deref() {
+                    let new = next_id.map(|id| id.to_string());
+                    let old = self.hovered.take();
                     // **只标脏真正会改变外观的节点**。
                     // 容器的矩形就是屏幕的一大块（root 滚 100%），而容器
                     // 不画悬停态 → 直接跳过，否则鼠标一动就是整屏重绘。
@@ -2836,7 +3214,7 @@ impl UiTree {
                     if let Some(ref next) = new {
                         self.invalidate(next);
                     }
-                    self.hovered = new.clone();
+                    self.hovered = new;
 
                     // 先发 Leave（旧节点）再发 Enter（新节点）。
                     //
@@ -2854,14 +3232,15 @@ impl UiTree {
                             }
                         }
                     }
-                    if let Some(new_id) = new {
-                        if let Some(path) = self.find_path(&new_id) {
-                            for k in (0..=path.len()).rev() {
-                                let _ = self.dispatch_target_only(&path[..k], &UiEvent::MouseEnter);
-                            }
+                    if had_new {
+                        // 新节点路径已经算好，不必再 `find_path` 一遍。
+                        for k in (0..=hover_path.len()).rev() {
+                            let _ =
+                                self.dispatch_target_only(&hover_path[..k], &UiEvent::MouseEnter);
                         }
                     }
                 }
+                self.path_buf = hover_path;
             }
         }
 
@@ -2883,7 +3262,14 @@ impl UiTree {
             | UiEvent::MouseDown { pos, .. }
             | UiEvent::MouseUp { pos, .. }
             | UiEvent::MouseMove { pos, .. }
-            | UiEvent::FileDrop { pos, .. } => self.hit_index(*pos),
+            | UiEvent::FileDrop { pos, .. } => {
+                let raw = cached_hit.unwrap_or_else(|| self.raw_hit_index(*pos));
+                if self.modal_allows(*pos) {
+                    raw
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
 
@@ -2893,7 +3279,6 @@ impl UiTree {
             _ => None,
         };
 
-        let mut target_id: Option<String> = None;
         let mut has_target = false;
 
         if positional {
@@ -2901,8 +3286,7 @@ impl UiTree {
                 path.extend_from_slice(&cap);
                 has_target = true;
             } else if let Some(i) = hit {
-                let p = self.path_of(i);
-                path.extend_from_slice(&p);
+                self.path_of_into(i, &mut path);
                 has_target = true;
             }
         } else if matches!(
@@ -2918,10 +3302,6 @@ impl UiTree {
                 path.extend_from_slice(&fp);
                 has_target = true;
             }
-        }
-
-        if has_target {
-            target_id = self.node_at_ref(&path).map(|n| n.id().to_string());
         }
 
         // **浮层里的焦点不在主树路径上**（`focus_path` 为 `None`）。
@@ -2943,16 +3323,12 @@ impl UiTree {
         } else {
             None
         };
-        if let Some((_, id)) = popup_focus.as_ref() {
-            target_id = Some(id.clone());
-        }
+        let routed = has_target || popup_focus.is_some();
 
         let result = if let Some((index, id)) = popup_focus {
-            let viewport = self.viewport;
-            let mut ctx = EventCtx::new(self.focus.clone(), viewport);
-            ctx.scale = self.scale;
+            let mut ctx = self.event_ctx();
             ctx.phase = EventPhase::Target;
-            ctx.target = id.clone();
+            ctx.target = self.target_buf_for_id(&id);
             let result = self
                 .popups
                 .get_mut(index)
@@ -2980,42 +3356,20 @@ impl UiTree {
             self.captured_path = None;
         }
 
-        // 脏粒度：Relayout 连尺寸都重算，Redraw 只重画目标
-        if result.needs_relayout() {
-            let who = self.relayout_from.clone().or_else(|| target_id.clone());
-            match who.as_deref() {
-                Some(id) => {
-                    self.cache.mark_dirty(id);
-                    // 只标目标矩形（不是整窗）：布局后 `mark_moved` 会把所有
-                    // 位置变化的节点用"旧 ∪ 新"补进脏区。
-                    // 滚动这类"只有目标子树在动"的场景因此不再触发整窗重绘。
-                    // 目标还没有有效矩形（新节点/零尺寸）时退回整窗，避免漏画。
-                    if self.rect_of(id).is_none_or(|r| r.is_empty()) {
-                        self.dirty = DirtyRegion::full();
-                    } else {
-                        self.invalidate(id);
-                    }
+        // 有明确目标（普通路径 / 浮层焦点）的脏区已在 `finish_dispatch`
+        // 里按目标落实；这里只补广播事件：它没有单一 target，要用广播期间
+        // 收集到的矩形逐块标脏。之前这里 `invalidate_all()`，于是"终端每帧
+        // Tick 读到 PTY 数据"会触发整窗重绘（§35 的性能隐患）。
+        if !routed && result.needs_redraw() && !result.needs_relayout() {
+            if self.broadcast_rects.is_empty() {
+                self.invalidate_all();
+            } else {
+                let rects = std::mem::take(&mut self.broadcast_rects);
+                for r in &rects {
+                    self.add_dirty_rect(*r);
                 }
-                None => self.dirty = DirtyRegion::full(),
-            }
-        } else if result.needs_redraw() {
-            match target_id.as_deref() {
-                Some(id) => self.invalidate(id),
-                // 广播事件没有单一 target：用 broadcast 期间收集到的矩形逐块标脏。
-                // 之前这里 `invalidate_all()`，于是"终端每帧 Tick 读到 PTY 数据"
-                // 会触发整窗重绘（§35 的性能隐患）。
-                None => {
-                    if self.broadcast_rects.is_empty() {
-                        self.invalidate_all();
-                    } else {
-                        let rects = std::mem::take(&mut self.broadcast_rects);
-                        for r in &rects {
-                            self.add_dirty_rect(*r);
-                        }
-                        self.broadcast_rects = rects;
-                        self.broadcast_rects.clear();
-                    }
-                }
+                self.broadcast_rects = rects;
+                self.broadcast_rects.clear();
             }
         }
 
@@ -3023,12 +3377,8 @@ impl UiTree {
     }
     /// 沿路径做三阶段派发：每个节点只访问一次，O(depth)。
     fn dispatch_path(&mut self, path: &[usize], event: &UiEvent) -> EventResult {
-        let viewport = self.viewport;
-        let mut ctx = EventCtx::new(self.focus.clone(), viewport);
-        ctx.scale = self.scale;
-        if let Some(node) = self.node_at_ref(path) {
-            ctx.target = node.id().to_string();
-        }
+        let mut ctx = self.event_ctx();
+        ctx.target = self.target_buf_for_path(path);
 
         let (result, _stopped) = dispatch_rec(self.root.as_mut(), path, &mut ctx, event);
         self.finish_dispatch(ctx, result)
@@ -3037,13 +3387,9 @@ impl UiTree {
     /// 只把事件投给路径末端（键盘/文本/动作/RPC）。
     fn dispatch_target_only(&mut self, path: &[usize], event: &UiEvent) -> EventResult {
         // 注意：空路径是合法的 —— 它表示根节点本身。
-        let viewport = self.viewport;
-        let mut ctx = EventCtx::new(self.focus.clone(), viewport);
-        ctx.scale = self.scale;
+        let mut ctx = self.event_ctx();
         ctx.phase = EventPhase::Target;
-        if let Some(node) = self.node_at_ref(path) {
-            ctx.target = node.id().to_string();
-        }
+        ctx.target = self.target_buf_for_path(path);
 
         let result = match self.node_at_mut(path) {
             Some(node) => node.event(&mut ctx, event),
@@ -3108,11 +3454,9 @@ impl UiTree {
         let Some(popup_id) = self.popups.get(index).map(|p| p.id().to_string()) else {
             return EventResult::Ignored;
         };
-        let viewport = self.viewport;
-        let mut ctx = EventCtx::new(self.focus.clone(), viewport);
-        ctx.scale = self.scale;
+        let mut ctx = self.event_ctx();
         ctx.phase = EventPhase::Target;
-        ctx.target = id.to_string();
+        ctx.target = self.target_buf_for_id(id);
         let result = self
             .popups
             .get_mut(index)
@@ -3139,28 +3483,49 @@ impl UiTree {
     /// 这是**所有入口**（dispatch / dispatch_to / RPC）共用的语义，
     /// 否则 RPC 触发的 Relayout 会变成空操作，索引与布局永远停在旧状态。
     fn finish_dispatch(&mut self, mut ctx: EventCtx, result: EventResult) -> EventResult {
-        let target = ctx.target.clone();
         // 记录"谁请求了重排"：Relayout 的脏区要标在它身上（见 dispatch 分支）
         self.relayout_from = ctx.relayout_from.take();
+        // 焦点快照只用于本次事件；提前归还容量，后面 `set_focus` 触发的
+        // 嵌套 Focus 派发也能直接复用。
+        if let Some(focus) = ctx.focus.take() {
+            self.focus_buf = Some(focus);
+        }
         let merged = ctx.finish(result);
-        // `Redraw` 也必须落到脏区：`dispatch` 后面有兜底，但 `dispatch_to`（RPC /
-        // 自动化）直接返回这个结果 —— 不标脏的话控件状态变了、屏幕却不刷新。
-        if merged.needs_redraw() && !merged.needs_relayout() && !target.is_empty() {
-            self.invalidate(&target);
-        }
-        if merged.needs_relayout() && !target.is_empty() {
-            self.cache.mark_dirty(&target);
-            // 同上：只标目标矩形，其余交给布局后的 `mark_moved` 补并集。
-            if self.rect_of(&target).is_none_or(|r| r.is_empty()) {
-                self.dirty = DirtyRegion::full();
-            } else {
-                self.invalidate(&target);
+        // 搬走而不是 clone：目标 id 已经在这场事件里构造过一次，再复制一遍
+        // 会让每次 MouseMove 多一次堆分配。只有动画请求需要额外持有时才复制。
+        let target = std::mem::take(&mut ctx.target);
+        // 脏粒度：Relayout 连尺寸都重算，Redraw 只重画目标。
+        //
+        // 归口到这里后，`dispatch()` 不必再额外构造一份 `target_id`；特别是
+        // 高频 MouseMove 返回 Handled 时，目标字符串只在这里短暂使用一次。
+        if merged.needs_relayout() {
+            let relayout_from = self.relayout_from.clone();
+            let who = relayout_from.as_deref().or({
+                if target.is_empty() {
+                    None
+                } else {
+                    Some(target.as_str())
+                }
+            });
+            match who {
+                Some(id) => {
+                    self.cache.mark_dirty(id);
+                    // 只标目标矩形（不是整窗）：布局后 `mark_moved` 会把所有
+                    // 位置变化的节点用"旧 ∪ 新"补进脏区。
+                    // 滚动这类"只有目标子树在动"的场景因此不再触发整窗重绘。
+                    // 目标还没有有效矩形（新节点/零尺寸）时退回整窗，避免漏画。
+                    if self.rect_of(id).is_none_or(|r| r.is_empty()) {
+                        self.dirty = DirtyRegion::full();
+                    } else {
+                        self.invalidate(id);
+                    }
+                }
+                None => self.dirty = DirtyRegion::full(),
             }
-        }
-        // 目标节点的语义面可能在这次事件里变了：登记到待检查集合，
-        // 下一次 refresh_semantics 会比对哈希并决定是否 bump。
-        if !target.is_empty() {
-            self.pending_semantic.insert(target);
+        } else if merged.needs_redraw() && !target.is_empty() {
+            // `Redraw` 也必须落到脏区：`dispatch_to`（RPC / 自动化）直接返回
+            // 这个结果 —— 不标脏的话控件状态变了、屏幕却不刷新。
+            self.invalidate(&target);
         }
         self.pending.append(&mut ctx.commands);
 
@@ -3190,14 +3555,20 @@ impl UiTree {
         }
         // 组件请求的属性动画：交给 `animate()`。节点取本次命中的 `ctx.target`（空则 None）。
         if !ctx.anim_requests.is_empty() {
-            let node = if ctx.target.is_empty() {
+            let node = if target.is_empty() {
                 None
             } else {
-                Some(ctx.target.clone())
+                Some(target.clone())
             };
             for (key, anim) in std::mem::take(&mut ctx.anim_requests) {
                 self.animate(key, anim, node.as_deref());
             }
+        }
+        // 目标节点的语义面可能在这次事件里变了：登记到待检查集合，
+        // 下一次 refresh_semantics 会比对哈希并决定是否 bump。
+        // 已登记过就不必再克隆：高频 MouseMove 的同一目标会反复走到这里。
+        if !target.is_empty() && !self.pending_semantic.contains(&target) {
+            self.pending_semantic.insert(target.clone());
         }
 
         match ctx.pointer_capture.take() {
@@ -3213,6 +3584,12 @@ impl UiTree {
             None => {}
         }
 
+        // 归还 `EventCtx::target` 的容量，供下一次派发复用。
+        // 空目标（广播事件）不覆盖当前缓冲。
+        if !target.is_empty() {
+            self.target_buf = target;
+        }
+
         merged
     }
 
@@ -3224,9 +3601,7 @@ impl UiTree {
     }
 
     fn dispatch_broadcast(&mut self, event: &UiEvent) -> EventResult {
-        let viewport = self.viewport;
-        let mut ctx = EventCtx::new(self.focus.clone(), viewport);
-        ctx.scale = self.scale;
+        let mut ctx = self.event_ctx();
         ctx.phase = EventPhase::Target;
         let mut acc = EventResult::Ignored;
         let mut rects = std::mem::take(&mut self.broadcast_rects);

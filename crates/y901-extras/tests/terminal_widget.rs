@@ -1,4 +1,4 @@
-//! `TerminalWidget` 搬进 `y901-extras` 之后，原有能力仍需有测试守着。
+//! 终端内核搬进 `y901-extras` 之后，原有能力仍需有测试守着。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -56,7 +56,7 @@ fn terminal_downcast_reaches_pty_driver() {
 }
 
 #[test]
-fn terminal_role_is_defined_by_extras() {
+fn terminal_role_is_defined_by_the_extension() {
     // 框架只认识 panel/button/text；"terminal" 是扩展层自己定义的角色
     let tree = tree();
     let role = tree
@@ -118,7 +118,7 @@ fn widget_crate_does_not_depend_on_pty() {
     let manifest = include_str!("../Cargo.toml");
     assert!(
         manifest.contains("portable-pty"),
-        "extras 自己应该依赖 PTY（本测试所在 crate）"
+        "y901-extras 作为终端扩展应该依赖 PTY"
     );
     let widgets = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),

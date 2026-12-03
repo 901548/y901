@@ -1,0 +1,106 @@
+=== run 1 ===
+   Compiling y901-render v0.9.0 (F:\Y901\crates\y901-render)
+warning: unused import: `TextMetrics`
+  --> crates\y901-render\tests\soft_text_perf.rs:15:61
+   |
+15 | use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle, TextMetrics};
+   |                                                             ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-render` (test "soft_text_perf") generated 1 warning (run `cargo fix --test "soft_text_perf" -p y901-render` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 1.63s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-3e8bc0946288ec46.exe)
+
+running 2 tests
+[soft-text-perf] clip: 1 frame = 1.279ms (best) / 1.288ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 1.269ms (best) / 1.280ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+=== run 2 ===
+warning: unused import: `TextMetrics`
+  --> crates\y901-render\tests\soft_text_perf.rs:15:61
+   |
+15 | use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle, TextMetrics};
+   |                                                             ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-render` (test "soft_text_perf") generated 1 warning (run `cargo fix --test "soft_text_perf" -p y901-render` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.10s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-3e8bc0946288ec46.exe)
+
+running 2 tests
+[soft-text-perf] clip: 1 frame = 1.267ms (best) / 1.274ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 1.275ms (best) / 1.294ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+=== run 3 ===
+warning: unused import: `TextMetrics`
+  --> crates\y901-render\tests\soft_text_perf.rs:15:61
+   |
+15 | use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle, TextMetrics};
+   |                                                             ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-render` (test "soft_text_perf") generated 1 warning (run `cargo fix --test "soft_text_perf" -p y901-render` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.09s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-3e8bc0946288ec46.exe)
+
+running 2 tests
+[soft-text-perf] clip: 1 frame = 1.269ms (best) / 1.288ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 1.298ms (best) / 1.308ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+=== run 4 ===
+warning: unused import: `TextMetrics`
+  --> crates\y901-render\tests\soft_text_perf.rs:15:61
+   |
+15 | use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle, TextMetrics};
+   |                                                             ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-render` (test "soft_text_perf") generated 1 warning (run `cargo fix --test "soft_text_perf" -p y901-render` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.10s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-3e8bc0946288ec46.exe)
+
+running 2 tests
+[soft-text-perf] clip: 1 frame = 1.277ms (best) / 1.291ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 1.275ms (best) / 1.295ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+=== run 5 ===
+warning: unused import: `TextMetrics`
+  --> crates\y901-render\tests\soft_text_perf.rs:15:61
+   |
+15 | use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle, TextMetrics};
+   |                                                             ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-render` (test "soft_text_perf") generated 1 warning (run `cargo fix --test "soft_text_perf" -p y901-render` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.10s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-3e8bc0946288ec46.exe)
+
+running 2 tests
+[soft-text-perf] clip: 1 frame = 1.276ms (best) / 1.286ms (median), 114 glyph draws
+test sized_text_full_frame_with_clip ... ok
+[soft-text-perf] no clip: 1 frame = 1.278ms (best) / 1.292ms (median), 114 glyph draws
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+

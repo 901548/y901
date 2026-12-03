@@ -1,0 +1,11 @@
+    Finished `release` profile [optimized] target(s) in 0.27s
+     Running tests\soft_text_perf.rs (target\release\deps\soft_text_perf-6f1ac3f875d96d2e.exe)
+
+running 2 tests
+[soft-text-perf] shaped clip: 1 frame = 33.593ms (best) / 34.487ms (median), 114 glyph draws
+test shaped_text_full_frame_with_clip ... ok
+[soft-text-perf] shaped no clip: 1 frame = 32.684ms (best) / 33.200ms (median), 114 glyph draws
+test shaped_text_full_frame_without_clip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.59s
+

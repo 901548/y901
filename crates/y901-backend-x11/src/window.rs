@@ -7,18 +7,20 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use y901_render::soft::SoftBackend;
+use y901_render::{soft::SoftBackend, GpuCanvas};
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
-use y901_runtime::{EventSource, FontConfig, Presenter, RawEvent, Waker};
+use y901_runtime::{EventSource, FontConfig, Host, Presenter, RawEvent, Waker};
 use y901_ui::theme::Theme;
-use y901_ui::{Key, Modifiers, MouseButton, Size, UiTree};
+use y901_ui::{Key, Modifiers, MouseButton, PopupHosting, Size, UiTree};
 
 use crate::conn::Connection;
 use crate::encode::{
     encode_create_gc, encode_create_window, encode_map_window, CreateWindowArgs, GcMask, ValueMask,
     WindowClass,
 };
+use crate::gpu::X11GpuBackend;
+use crate::popup_surface::NativePopupSurface;
 
 use crate::keys::{keysym_to_key, modifiers_from_state, Keymap};
 use crate::X11Event;
@@ -26,8 +28,12 @@ use crate::X11Event;
 /// 一个已创建并显示的 X11 窗口。
 pub struct X11Window {
     conn: Connection,
+    /// 建 EGL 连接时复用的 X display 名称（与协议连接分开，互不影响）。
+    display_name: String,
     /// 窗口 ID
     pub wid: u32,
+    /// `CreateWindow` 使用的 visual id；EGL 配置必须与它匹配。
+    visual: u32,
     /// 根窗口 ID（XDND 根坐标 → 客户区坐标换算用）。
     root: u32,
     /// GC ID
@@ -50,6 +56,17 @@ pub struct X11Window {
     cursor_now: CursorShape,
     /// CPU 光栅器：清屏 + 整树绘制 + 上屏三段都在 [`X11Window::render_tree`] 里。
     soft: SoftBackend,
+    /// 可选 EGL/GLES3 场景后端；失败或 `Y901_FORCE_SOFT` 时为 `None`。
+    gpu: Option<X11GpuBackend>,
+    /// 是否已尝试初始化 GPU；失败后不逐帧重试刷日志。
+    gpu_init_attempted: bool,
+    /// GPU 初始化/提交失败原因（诊断用；CPU 回退仍然可用）。
+    gpu_error: Option<String>,
+    /// 成功提交的 GPU 帧总数；GPU 失败后仍保留，便于确认回退前跑了多少帧。
+    gpu_frames_total: u64,
+    /// 最近一次成功 GPU 帧的实例数/批次数。
+    gpu_last_instances: u32,
+    gpu_last_batches: u32,
     /// 上屏用的像素暂存（`Present` 要 `&mut self`，不能同时借用 `soft`）。
     frame: Vec<u8>,
     /// **分阶段统计收集器**（`Y901_RENDER_STATS` 开启且本帧有渲染时才有值）。
@@ -99,6 +116,16 @@ pub struct X11Window {
     rescale: Option<RescaleFactory>,
     /// 当前生效的缩放比（用于判断"是否真的变了"）。
     dpi_scale: f32,
+    /// 用同一套字体/DPI 配方创建弹层软光栅器（由 runtime 注入）。
+    soft_factory: Option<SoftFactory>,
+    /// 当前原生弹层表面（最多一个）。
+    popup_surface: Option<NativePopupSurface>,
+    /// 主窗口失焦后关闭原生弹层（由 `after_frame` 消费）。
+    dismiss_native_popups: bool,
+    /// 原生弹层 I/O 失败后，下一帧回退窗口内 Overlay。
+    popup_failed: bool,
+    /// 主窗口客户区原点在根窗口中的坐标缓存（移动后置空，按需重查）。
+    owner_origin: Option<(i16, i16)>,
     /// 上次检查桌面设置的时间（节流：1 次/秒足够，桌面改缩放不是逐帧事件）。
     last_dpi_check: std::time::Instant,
     /// 缩放刚变时**要忽略一次的旧尺寸**。
@@ -116,6 +143,14 @@ pub struct X11Window {
     /// `0x01` 是窗口、`0x02` 是 GC、`0x20` 是光标字体，互不冲突；8 个槽位循环使用，
     /// 而运行期改缩放是低频操作。
     shm_slot: u32,
+}
+
+impl Drop for X11Window {
+    fn drop(&mut self) {
+        // EGL surface 持有本窗口的 XID；必须先于协议连接关闭释放，
+        // 否则 X server 已销毁窗口，Xlib/EGL 清理时可能触发 BadWindow。
+        self.gpu.take();
+    }
 }
 
 /// MIT-SHM 段可用的 XID 偏移区间（见 [`X11Window::shm_slot`]）。
@@ -281,6 +316,12 @@ pub struct CreateArgs<'a> {
 /// 抽成别名有两个原因：字段可读（否则一长串 `Box<dyn FnMut(...)>`），
 /// 且 clippy 的 `type_complexity` 阈值不再被这一个字段顶穿。
 pub type RescaleFactory = Box<dyn FnMut(f32) -> Result<SoftBackend, String>>;
+
+/// 按 `(像素宽, 像素高, DPI 缩放)` 创建软光栅器的配方。
+///
+/// 主窗口与原生弹层共用同一套字体、字号与主题；由 runtime 注入，窗口层不替
+/// 应用决定字体。返回 `Err` 时原生弹层回退窗口内 Overlay，不影响主窗口。
+pub type SoftFactory = Box<dyn FnMut(u32, u32, f32) -> Result<SoftBackend, String>>;
 
 /// 选择 X11 的 DPI 缩放（物理 / 逻辑）。
 ///
@@ -743,7 +784,9 @@ impl X11Window {
 
         Ok(Self {
             conn,
+            display_name: display.to_string(),
             wid,
+            visual: info.root_visual,
             root: info.root,
             gc,
             width,
@@ -757,12 +800,23 @@ impl X11Window {
             cursors,
             cursor_now: CursorShape::Default,
             soft,
+            gpu: None,
+            gpu_init_attempted: false,
+            gpu_error: None,
+            gpu_frames_total: 0,
+            gpu_last_instances: 0,
+            gpu_last_batches: 0,
             frame: Vec::new(),
             stats: y901_runtime::render_stats::Collector::new(BackendKind::X11),
             fullscreen,
             want_exit_fs: std::cell::Cell::new(false),
             rescale: None,
             dpi_scale: 1.0,
+            soft_factory: None,
+            popup_surface: None,
+            dismiss_native_popups: false,
+            popup_failed: false,
+            owner_origin: None,
             last_dpi_check: std::time::Instant::now(),
             stale_configure: std::cell::Cell::new(None),
             // `create` 已经用掉 `SHM_SLOT_FIRST`，下一个槽位留给"改缩放后的重建"。
@@ -794,6 +848,134 @@ impl X11Window {
             1.0
         };
         self.rescale = Some(factory);
+    }
+
+    /// 注入主窗口 / 原生弹层共用的软光栅器配方。
+    ///
+    /// 不注入时 `UiTree` 即使请求 `PopupHosting::NativeWhenClipped`，窗口也会回退
+    /// 到窗口内 Overlay（保证测试替身和旧调用点行为不变）。
+    pub fn set_soft_factory(&mut self, factory: SoftFactory) {
+        self.soft_factory = Some(factory);
+    }
+
+    /// 当前原生弹层窗口 ID（诊断 / 真 X server 测试用）。
+    pub fn native_popup_wid_for_test(&self) -> Option<u32> {
+        self.popup_surface.as_ref().map(NativePopupSurface::wid)
+    }
+
+    /// 当前原生弹层在客户区中的矩形（诊断 / 测试用）。
+    pub fn native_popup_rect_for_test(&self) -> Option<y901_ui::Rect> {
+        self.popup_surface.as_ref().map(NativePopupSurface::rect)
+    }
+
+    /// 当前原生弹层是否持有指针抓取（诊断 / 真 X server 测试用）。
+    pub fn native_popup_pointer_grabbed_for_test(&self) -> bool {
+        self.popup_surface
+            .as_ref()
+            .is_some_and(NativePopupSurface::pointer_grabbed)
+    }
+
+    /// 同步 `UiTree` 请求的原生表面：无请求则销毁；id 变化则重建；
+    /// 同一浮层则跟随位置，并在 `repaint` 或刚创建时重画。
+    fn sync_native_popup(&mut self, tree: &mut UiTree, repaint: bool) {
+        let Some(desired) = tree.native_popup_surface() else {
+            self.popup_surface = None;
+            return;
+        };
+
+        let recreate = self
+            .popup_surface
+            .as_ref()
+            .map(|surface| surface.id() != desired.id)
+            .unwrap_or(true);
+        let mut created = false;
+        if recreate {
+            self.popup_surface = None;
+            let w = desired.rect.w.round().clamp(1.0, u16::MAX as f32) as u32;
+            let h = desired.rect.h.round().clamp(1.0, u16::MAX as f32) as u32;
+            let soft = match self.soft_factory.as_mut() {
+                Some(factory) => match factory(w, h, self.dpi_scale) {
+                    Ok(soft) => soft,
+                    Err(error) => {
+                        self.fallback_native_popups(tree, error);
+                        return;
+                    }
+                },
+                None => {
+                    self.fallback_native_popups(
+                        tree,
+                        "X11 后端未注入软光栅器配方（set_soft_factory）".to_string(),
+                    );
+                    return;
+                }
+            };
+            let origin = match self.current_owner_origin() {
+                Ok(origin) => origin,
+                Err(error) => {
+                    self.fallback_native_popups(tree, error);
+                    return;
+                }
+            };
+            match NativePopupSurface::open(
+                &self.display_name,
+                desired.id.clone(),
+                desired.rect,
+                origin,
+                soft,
+            ) {
+                Ok(surface) => {
+                    self.popup_surface = Some(surface);
+                    created = true;
+                }
+                Err(error) => {
+                    self.fallback_native_popups(tree, error);
+                    return;
+                }
+            }
+        }
+
+        let origin = match self.current_owner_origin() {
+            Ok(origin) => origin,
+            Err(error) => {
+                self.popup_surface = None;
+                self.fallback_native_popups(tree, error);
+                return;
+            }
+        };
+        let result = {
+            let Some(surface) = self.popup_surface.as_mut() else {
+                return;
+            };
+            surface.set_rect(origin, desired.rect).and_then(|()| {
+                if repaint || created {
+                    surface.render(tree)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        if let Err(error) = result {
+            self.popup_surface = None;
+            self.fallback_native_popups(tree, error);
+        }
+    }
+
+    /// 原生表面不可用时回退窗口内 Overlay，保证 UI 仍可见、可交互。
+    fn fallback_native_popups(&mut self, tree: &mut UiTree, error: String) {
+        eprintln!("[y901] X11 原生弹层不可用，回退窗口内 Overlay：{error}");
+        self.popup_surface = None;
+        tree.set_popup_hosting(PopupHosting::InWindow);
+        tree.invalidate_all();
+    }
+
+    /// 主窗口客户区原点在根窗口中的坐标；移动/缩放事件会把缓存置空。
+    fn current_owner_origin(&mut self) -> Result<(i16, i16), String> {
+        if let Some(origin) = self.owner_origin {
+            return Ok(origin);
+        }
+        let origin = self.conn.translate_coordinates(self.wid, self.root, 0, 0)?;
+        self.owner_origin = Some(origin);
+        Ok(origin)
     }
 
     /// 当前生效的缩放比（诊断/测试用）。
@@ -831,6 +1013,13 @@ impl X11Window {
             Ok(soft) => {
                 self.soft = soft;
                 self.dpi_scale = new_scale;
+                if let Some(gpu) = self.gpu.as_mut() {
+                    // 新字体引擎的图集内容与旧纹理无关；主题/视口也按新配方同步。
+                    let theme = *self.soft.theme();
+                    gpu.set_theme(theme);
+                    gpu.set_viewport(nw as u32, nh as u32);
+                    gpu.mark_font_rebuilt();
+                }
                 // 尺寸变了 → 旧共享内存段与新缓冲不匹配。**先让服务端 detach 再丢弃**，
                 // 然后立刻按新尺寸建一段新的：否则后面每一帧都退化成分块 PutImage
                 // （画面正确，但改一次缩放就永久丢掉 SHM 快路径，白白慢了）。
@@ -930,6 +1119,100 @@ impl X11Window {
         &mut self.soft
     }
 
+    /// 首帧懒初始化 EGL/GLES3；失败后固定回退 CPU，不逐帧重试。
+    fn ensure_gpu(&mut self) -> bool {
+        if self.gpu.is_some() {
+            return true;
+        }
+        if self.gpu_init_attempted {
+            return false;
+        }
+        self.gpu_init_attempted = true;
+        if std::env::var_os("Y901_FORCE_SOFT").is_some() {
+            eprintln!("[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）");
+            self.gpu_error = Some("Y901_FORCE_SOFT".to_string());
+            return false;
+        }
+        let theme = *self.soft.theme();
+        match X11GpuBackend::new(
+            &self.display_name,
+            self.wid,
+            self.visual,
+            self.soft.width(),
+            self.soft.height(),
+            theme,
+        ) {
+            Ok(gpu) => {
+                eprintln!(
+                    "[y901] X11 GPU 已启用：EGL {} / {} / GLSL {} / {}（{}）",
+                    gpu.egl_version(),
+                    gpu.gl_version(),
+                    gpu.glsl_version(),
+                    gpu.gl_renderer(),
+                    gpu.gl_vendor()
+                );
+                self.gpu = Some(gpu);
+                self.gpu_error = None;
+                true
+            }
+            Err(error) => {
+                eprintln!("[y901] X11 GPU 不可用（{error}），回退 SoftBackend + MIT-SHM");
+                self.gpu_error = Some(error);
+                false
+            }
+        }
+    }
+
+    /// 当前是否正在使用 EGL/GLES3 实例化场景（诊断/测试用）。
+    pub fn gpu_active(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// GPU 初始化/运行失败原因；`Y901_FORCE_SOFT` 也会记录在这里。
+    pub fn gpu_error(&self) -> Option<&str> {
+        self.gpu_error.as_deref()
+    }
+
+    /// EGL 版本号（GPU 活跃时）。
+    pub fn gpu_egl_version(&self) -> Option<&str> {
+        self.gpu.as_ref().map(X11GpuBackend::egl_version)
+    }
+
+    /// GLES 版本号（GPU 活跃时）。
+    pub fn gpu_gl_version(&self) -> Option<&str> {
+        self.gpu.as_ref().map(X11GpuBackend::gl_version)
+    }
+
+    /// GLSL 版本号（GPU 活跃时）。
+    pub fn gpu_glsl_version(&self) -> Option<&str> {
+        self.gpu.as_ref().map(X11GpuBackend::glsl_version)
+    }
+
+    /// GL vendor（GPU 活跃时）。
+    pub fn gpu_vendor(&self) -> Option<&str> {
+        self.gpu.as_ref().map(X11GpuBackend::gl_vendor)
+    }
+
+    /// GL renderer（GPU 活跃时）。
+    pub fn gpu_renderer(&self) -> Option<&str> {
+        self.gpu.as_ref().map(X11GpuBackend::gl_renderer)
+    }
+
+    /// 已成功提交的 GPU 场景帧数。
+    pub fn gpu_frames(&self) -> u64 {
+        self.gpu_frames_total
+    }
+
+    /// 最近成功帧推进的实例数。
+    pub fn gpu_instances(&self) -> u32 {
+        self.gpu_last_instances
+    }
+
+    /// 最近成功帧的批次数。
+    pub fn gpu_batches(&self) -> u32 {
+        self.gpu_last_batches
+    }
+
     // ---- 分阶段统计（A 阶段：X11）----
     //
     // 规则都在 `render_stats::Collector`（三个软后端共用）：这里只保留两行入口，
@@ -943,6 +1226,10 @@ impl X11Window {
     pub fn render_tree(&mut self, tree: &mut UiTree) -> Result<(), String> {
         // 帧边界**先**建立：先统计（本帧是否有渲染由后面的 early-return 决定）。
         self.stats.begin_frame();
+        if self.popup_failed {
+            self.popup_failed = false;
+            self.fallback_native_popups(tree, "原生弹层事件读取失败".to_string());
+        }
         // 本帧的脏区形状要在 `invalidate_all()` 之前取 —— 之后就只剩"全窗"了。
         //
         // `is_full()` 时 `rects()` 是空的（full 是一个**标志**，不是覆盖全窗的矩形），
@@ -952,14 +1239,98 @@ impl X11Window {
         } else {
             tree.dirty().rects().len() as u32
         };
+        let popup_pending = self.popup_surface.is_some() || tree.native_popup_surface().is_some();
+        let popup_repaint = self
+            .popup_surface
+            .as_ref()
+            .is_some_and(NativePopupSurface::needs_repaint);
         if tree.dirty().is_empty() {
             // 画面没变，但读屏器可能刚连上来或发了动作：无障碍这一侧照常推进。
             self.stats.mark_skipped();
+            if popup_pending {
+                // 主窗口不重绘，但原生弹层可能刚开、刚移动或被 Expose。
+                self.sync_native_popup(tree, popup_repaint);
+            }
             #[cfg(feature = "a11y")]
             self.pump_a11y(tree);
             return Ok(());
         }
-        // 纯 CPU 路径：整窗重绘（与 Windows 的 --force-soft 一致）
+        if self.ensure_gpu() {
+            match self.render_gpu_frame(tree, dirty_rects) {
+                Ok(()) => {
+                    self.sync_native_popup(tree, true);
+                    #[cfg(feature = "a11y")]
+                    self.pump_a11y(tree);
+                    return Ok(());
+                }
+                Err(error) => {
+                    // GPU 场景失败：本帧已经消费了树脏区与字形帧号，不能按旧脏区
+                    // 局部重绘。丢弃 GPU 后端、整窗 CPU 重画并同帧上屏。
+                    eprintln!("[y901] X11 GPU 提交失败（{error}），本帧回退 SoftBackend");
+                    self.gpu_error = Some(error);
+                    self.gpu = None;
+                    self.stats.discard();
+                    tree.invalidate_all();
+                }
+            }
+        }
+
+        let result = self.render_cpu_frame(tree, dirty_rects);
+        if result.is_ok() {
+            self.sync_native_popup(tree, true);
+        }
+        #[cfg(feature = "a11y")]
+        self.pump_a11y(tree);
+        result
+    }
+
+    /// EGL/GLES3 场景路径：录制实例 → 上传图集/图片 → GPU 绘制并交换。
+    ///
+    /// 成功时由本函数交付统计；失败时不交付半截统计，交由 `render_tree`
+    /// 丢弃并走同帧 CPU 回退。
+    fn render_gpu_frame(&mut self, tree: &mut UiTree, dirty_rects: u32) -> Result<(), String> {
+        let mut gpu = self
+            .gpu
+            .take()
+            .ok_or_else(|| "没有可用的 X11 GPU 后端".to_string())?;
+        let (w, h) = (self.soft.width(), self.soft.height());
+        gpu.set_viewport(w, h);
+
+        let t_prepare = self.stats.mark();
+        tree.invalidate_all();
+        self.stats.record(StageId::RenderPrepare, t_prepare);
+        self.stats.set_dirty(dirty_rects, w as u64 * h as u64);
+
+        let t_command = self.stats.mark();
+        {
+            let mut canvas = GpuCanvas::new(&mut self.soft, gpu.scene_mut());
+            tree.render(&mut canvas);
+        }
+        self.stats.record(StageId::CommandGen, t_command);
+
+        let meta = gpu.finish(self.soft.font_engine_mut());
+        let pushed = meta.instance_count.min(u32::MAX as usize) as u32;
+        let (atlas, atlas_size) = self.soft.font_atlas();
+        let clear = gpu.scene().clear_color();
+        let times = gpu.submit(atlas, atlas_size, &meta, clear)?;
+
+        self.stats.record_elapsed(StageId::Upload, times.upload);
+        self.stats
+            .record_elapsed(StageId::BackendSubmit, times.submit);
+        self.stats
+            .record_elapsed(StageId::PresentBlocking, times.present);
+        self.stats
+            .finish_gpu(times.atlas_bytes, pushed, times.instances, times.batches);
+        self.gpu_frames_total = gpu.frames();
+        self.gpu_last_instances = gpu.last_instances();
+        self.gpu_last_batches = gpu.last_batches();
+        self.gpu_error = None;
+        self.gpu = Some(gpu);
+        Ok(())
+    }
+
+    /// CPU 整窗路径（无 GPU、强制软渲染或 GPU 失败后的回退）。
+    fn render_cpu_frame(&mut self, tree: &mut UiTree, dirty_rects: u32) -> Result<(), String> {
         let t_prepare = self.stats.mark();
         tree.invalidate_all();
         self.soft.clear();
@@ -976,8 +1347,7 @@ impl X11Window {
         // X11 是"整窗重绘"：脏矩形只是输入信息，真正重绘的像素是整块客户区。
         self.stats.set_dirty(dirty_rects, w as u64 * h as u64);
         let frame = std::mem::take(&mut self.frame);
-        // `upload` = SHM 写入 + ShmPutImage/PutImage 请求 + flush。
-        // 按设计表（§2）X11 的上传与 Present 是同一个动作，因此没有再单列 present。
+        // CPU 路径的 `upload` = SHM 写入 + ShmPutImage/PutImage 请求 + flush。
         let t_upload = self.stats.mark();
         let result = self.present(&frame, w, h);
         self.stats.record(StageId::Upload, t_upload);
@@ -989,8 +1359,6 @@ impl X11Window {
             self.stats.discard();
         }
         self.frame = frame;
-        #[cfg(feature = "a11y")]
-        self.pump_a11y(tree);
         result
     }
 
@@ -1337,6 +1705,8 @@ impl X11Window {
                 // 就是为了这一行。
                 self.width = w;
                 self.height = h;
+                // 主窗口移动/缩放后，客户区原点可能变了；下一次同步原生弹层时重查。
+                self.owner_origin = None;
                 RawEvent::Resize {
                     w: w as u32,
                     h: h as u32,
@@ -1508,9 +1878,14 @@ impl EventSource for X11Window {
                                     self.ime.focus_in();
                                     self.ime_focused = true;
                                 }
-                            } else if self.ime_focused {
-                                self.ime.focus_out();
-                                self.ime_focused = false;
+                            } else {
+                                if self.ime_focused {
+                                    self.ime.focus_out();
+                                    self.ime_focused = false;
+                                }
+                                // 与 Win32 一致：主窗口失焦即关闭原生弹层，
+                                // 不把“用户切到别的应用”误留在屏幕上。
+                                self.dismiss_native_popups = true;
                             }
                             continue;
                         }
@@ -1559,6 +1934,18 @@ impl EventSource for X11Window {
                     }
                     // 把 IME 侧已到达的事件（非阻塞 try_recv）并入本轮事件流
                     push_ime_events(&mut self.ime, &mut out);
+                    // 原生弹层是独立连接：主连接空闲时也必须轮询它，否则
+                    // 菜单/下拉里的鼠标事件永远进不了主树。
+                    if let Some(surface) = self.popup_surface.as_mut() {
+                        match surface.poll() {
+                            Ok(events) => out.extend(events),
+                            Err(error) => {
+                                eprintln!("[y901] X11 原生弹层事件读取失败：{error}");
+                                self.popup_surface = None;
+                                self.popup_failed = true;
+                            }
+                        }
+                    }
                     if !out.is_empty() || timeout_ms == 0 || std::time::Instant::now() >= deadline {
                         return out;
                     }
@@ -1673,6 +2060,13 @@ impl Presenter for X11Window {
 impl WindowBackend for X11Window {
     /// 语义：可阻塞至多 `wait_ms`；关闭（`RawEvent::Close`）由 `run_loop` 判定。
     fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>> {
+        // 原生弹层在独立连接上；主窗口空闲等待时也必须按短切片轮询它，
+        // 否则菜单 hover / 点击最多要等满 idle_wait（默认 100ms）。
+        let wait_ms = if self.popup_surface.is_some() {
+            wait_ms.min(8)
+        } else {
+            wait_ms
+        };
         // 全屏下的 Esc：`translate`（`&self`）只能置标志，在这里（`&mut self`）执行切换。
         if self.want_exit_fs.replace(false) && self.fullscreen {
             if let Err(e) = self.set_fullscreen(false) {
@@ -1710,9 +2104,23 @@ impl WindowBackend for X11Window {
     /// 语义：先把光栅器尺寸对齐窗口，再按新视口整树重排并全量失效。
     fn relayout(&mut self, tree: &mut UiTree) {
         let (w, h) = self.size();
+        // 尺寸变化可能伴随客户区原点变化；下一次同步弹层时重查。
+        self.owner_origin = None;
         // 软缓冲（帧缓冲）必须与窗口同尺寸：`present` 按 `soft.pixels()` 的
         // 长度上传，缓冲小于窗口就只会画出左上角。
         self.soft.resize(w as u32, h as u32);
+        if self.gpu.is_some() {
+            let result = self
+                .gpu
+                .as_mut()
+                .expect("gpu checked above")
+                .resize_surface(w as u32, h as u32);
+            if let Err(error) = result {
+                eprintln!("[y901] X11 GPU surface resize 失败（{error}），回退 SoftBackend");
+                self.gpu_error = Some(error);
+                self.gpu = None;
+            }
+        }
         // MIT-SHM 段是**按尺寸**建的：尺寸一变，旧段就不能再用（`present` 会因
         // `state.w != w` 掉到分块 PutImage 的慢路径）。这里重建一次，保住快路径。
         // 为什么不在 `present` 里就地重建：`present` 拿不到"这是新尺寸第一次上屏"
@@ -1752,10 +2160,25 @@ impl WindowBackend for X11Window {
     }
 
     fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
-        self.soft.set_theme(theme)
+        self.soft.set_theme(theme)?;
+        if let Some(surface) = self.popup_surface.as_mut() {
+            surface.set_theme(theme)?;
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_theme(theme);
+        }
+        Ok(())
     }
 
-    /// 本后端的分阶段统计种类（X11 = 纯 CPU + MIT-SHM 上传）。
+    /// 渲染前消费“主窗口失焦”标记：与 Win32 一样，只关闭原生弹层，
+    /// 仍绘制在窗口内的 Overlay / 模态框不受影响。
+    fn after_frame(&mut self, tree: &mut UiTree, _host: &mut dyn Host) {
+        if std::mem::take(&mut self.dismiss_native_popups) {
+            tree.close_native_popups();
+        }
+    }
+
+    /// 本后端的分阶段统计种类（X11 = CPU + MIT-SHM 或 EGL/GLES3）。
     fn render_stats_backend(&self) -> Option<BackendKind> {
         Some(BackendKind::X11)
     }

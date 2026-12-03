@@ -156,15 +156,18 @@ labelled-by/described-by 关系、live region、屏幕坐标。
   稳定镜像 id / ARIA 引用、IME 只读焦点代理、Tab/Shift+Tab 焦点遍历，以及表格 /
   TreeView / ListView / Tabs / ComboBox / MenuBar 的活动项方向键与 Enter 提交流程，
   ContextMenu / Dialog 的方向键、Enter、Esc、模态焦点陷阱与焦点恢复，
-  全量真实 Chrome smoke。另有一个**默认关闭**的 `webgl` feature：复用同一份
-  `UploadPlan`，首帧 / 尺寸变化走 `texImage2D`，脏区走 `texSubImage2D`，空帧零 GL 调用；
-  真实 Chrome + SwiftShader 实测 `renderer=webgl2`，且 WebGL2 截图与同页 2D 基线
-  逐像素一致。初始化失败会回退 2D；运行期上下文丢失不能热切 2D，但会在
-  `webglcontextrestored` 后重建 shader / buffer / texture、强制整帧上传并重绘静态界面。
-  真实 Chrome 用 `WEBGL_lose_context` 验证丢失/恢复，恢复前后截图逐像素一致。
-  可选 Playwright 矩阵已在 Firefox 159 与 WebKit 27.2（Windows MiniBrowser）上跑通
-  真实输入、Tab/ARIA、密码 IME 桥、双实例与 WebGL2 恢复；WebKit 的“框架写系统
-  剪贴板”限制明确记为 SKIP，不能据此宣称 Safari/macOS 通过。
+  全量真实 Chrome smoke。另有一个**默认关闭**的 `webgl` feature：Web 与桌面共用
+  同一套 96 字节实例化场景，GPU 负责几何、渐变、纹理采样、混合与上屏；字形仍由
+  CPU 光栅化进共享图集。无 WebGL2 上下文时回退 Canvas2D；场景 shader / 资源失败
+  时保留同一上下文的 BGRA 纹理上屏；运行期上下文丢失则本帧 CPU 渲染，恢复后重建
+  program / VAO / buffer / texture、重传图片并重新进入 GPU 场景。
+  真实 Chrome + SwiftShader 实测 `renderer=webgl2`、157 实例 / 1 批次、空闲零 GPU
+  提交和上下文丢失/恢复；GPU SDF/gamma 抗锯齿与 CPU 光栅不再声称逐像素相等，截图
+  使用单通道容差 2、显著差异 ≤3% 的有界比较（恢复前后 1.70%，WebGL2/2D 1.92%）。
+  可选 Playwright 矩阵已在 Firefox 159 与 WebKit 27.2（Windows MiniBrowser）上按
+  当前场景复验真实输入、Tab/ARIA、密码 IME 桥、双实例、空闲零提交与 WebGL2
+  丢失/恢复；WebKit 的“框架写系统剪贴板”限制明确记为 SKIP，不能据此宣称
+  Safari/macOS 通过。
   2026-12-02 又在 DOM 队列边界加入高频 `pointermove` 合并（48→1）和同坐标、
   同修饰键 `wheel` 的 delta 累加（32→1），按钮 / 键盘事件顺序保持不变；两项
   均经真实 Chrome 断言并复跑 Firefox / WebKit 矩阵。
@@ -567,8 +570,16 @@ Windows `gate.ps1` **GATE OK**。所以之前的红是磁盘，不是代码。
   是编辑之后唯一能拿到度量的时机）——这一点由 `render_relayouts_after_edit` 钉住。
 - 测试：18 条（软换行、空行、跨行上下移动与目标列、回车换行、行首退格合并、
   跨行选区、预编辑、剪贴板、禁用、点击命中、滚动跟随、渲染期重排、可见行虚拟化）。
-- **仍未做**（明确不隐瞒）：自动缩进、Tab 缩进、行号槽、水平滚动（超长不换行模式）、
-  撤销/重做、按词移动（Ctrl+←/→）、双击选词。
+- **S6 当轮仍未做**（后续已补，见下）：自动缩进、Tab 缩进、行号槽、水平滚动
+  （超长不换行模式）、撤销/重做、按词移动（Ctrl+←/→）、双击选词。
+- **S6 后续（2026-12-02）**：Tab 缩进、撤销/重做、按词移动、双击选词已在此前批次落地；
+  本轮补上 `auto_indent(true)`（继承前导空格/制表符）、`line_numbers(true)` /
+  `set_line_numbers(bool)`（逻辑行编号、续行不重复、槽宽随位数增长、命中与 IME
+  候选点共用偏移）、`PageUp/PageDown` 整页移动（Shift 扩选）、`Ctrl+Home/End`
+  文首/文末跳转（Shift 扩选）、`wrap(false)` + `scroll_x` + `Shift+滚轮` 的
+  不换行水平滚动，以及“编辑后同帧用缓存格宽重排”的命中修复。行号槽单击/拖拽
+  整逻辑行选择（含行尾换行符，续行映射回逻辑行）已补；语法感知缩进不进入通用
+  框架默认能力，保留为应用层策略。
 ### S7（2026-11-25）：复审收尾与下一步计划
 
 `docs/AUDIT_2026-11-25.md` 的三批修复已落地（32 + 11 项），基线 1215 passed / 0 failed /

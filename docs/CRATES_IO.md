@@ -94,7 +94,8 @@ dependency `y901-backend-web` does not specify a version
 ## 2. 首次发布顺序（**被依赖的先发**）
 
 > **y901 是单一入口，必须最后发**（它依赖其余全部 crate）。用户侧只需要 `cargo add y901`，
-> 其它 11 个 crate 是内部实现；截至 0.3.0 共 12 个 crate，仍可单独依赖（需要裁剪依赖时才这么做）。
+> 其它 11 个 crate 是内部实现；共 12 个 crate，仍可单独依赖（需要裁剪依赖时才这么做）。
+> `y901-extras` 是显式可选扩展：0.9.0 起不属于默认依赖图，但发布 `y901` 前仍需先发布它。
 
 一条命令（推荐）：[`scripts/publish-crates.ps1`](../scripts/publish-crates.ps1) 内置了
 依赖顺序、已发布版本跳过、索引等待与失败解释：
@@ -121,7 +122,7 @@ $order = @(
     'y901-a11y',          # -> core, ui
     'y901-widgets',       # -> core, ui, render
     'y901-runtime',       # -> ui, widgets
-    'y901-extras',        # -> core, ui, render, widgets
+    'y901-extras',        # -> core, ui, render, widgets（可选子系统/终端扩展）
     'y901-backend-win32', # -> core, ui, render, runtime, widgets
     'y901-backend-x11',   # -> ui, render, runtime
     'y901-backend-web',   # -> core, ui, render, runtime

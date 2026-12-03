@@ -31,10 +31,16 @@ pub mod decode;
 /// X11 请求与事件的编码。
 pub mod encode;
 #[cfg(unix)]
+/// 可选 EGL/GLES3 GPU 渲染后端（内部模块）。
+mod gpu;
+#[cfg(unix)]
 /// **输入法（IME）抽象与 IBus 客户端**：中文输入走这里，不影响框架契约。
 pub mod ime;
 /// keycode → keysym → 平台无关 `Key` 的映射。
 pub mod keys;
+#[cfg(unix)]
+/// X11 原生弹层表面（override-redirect，实验性）。
+mod popup_surface;
 /// Minimal raw XRandR protocol for per-output physical DPI discovery.
 pub mod randr;
 #[cfg(unix)]
@@ -58,11 +64,12 @@ pub use encode::{
     encode_create_gc, encode_create_glyph_cursor, encode_create_window, encode_destroy_window,
     encode_free_cursor, encode_free_gc, encode_get_image, encode_get_input_focus,
     encode_get_keyboard_mapping, encode_get_property, encode_get_selection_owner,
-    encode_intern_atom, encode_map_window, encode_no_operation, encode_open_font, encode_put_image,
-    encode_query_extension, encode_send_event, encode_set_input_focus, encode_set_selection_owner,
-    encode_setup_request, encode_shm_attach, encode_shm_detach, encode_shm_put_image,
-    encode_shm_query_version, encode_translate_coordinates, synth_key_event, ConfigureMask, GcMask,
-    PropMode, PutImageArgs, ShmPutImageArgs, ValueMask, WindowClass,
+    encode_grab_pointer, encode_intern_atom, encode_map_window, encode_no_operation,
+    encode_open_font, encode_put_image, encode_query_extension, encode_send_event,
+    encode_set_input_focus, encode_set_selection_owner, encode_setup_request, encode_shm_attach,
+    encode_shm_detach, encode_shm_put_image, encode_shm_query_version,
+    encode_translate_coordinates, encode_ungrab_pointer, synth_key_event, ConfigureMask, GcMask,
+    GrabPointerArgs, PropMode, PutImageArgs, ShmPutImageArgs, ValueMask, WindowClass,
 };
 
 /// X11 协议主版本号。
@@ -84,6 +91,10 @@ pub mod opcode {
     pub const CONFIGURE_WINDOW: u8 = 12;
     /// `SetInputFocus`
     pub const SET_INPUT_FOCUS: u8 = 42;
+    /// `GrabPointer`
+    pub const GRAB_POINTER: u8 = 26;
+    /// `UngrabPointer`
+    pub const UNGRAB_POINTER: u8 = 27;
     /// `TranslateCoordinates`
     pub const TRANSLATE_COORDINATES: u8 = 40;
     /// `CreateGC`

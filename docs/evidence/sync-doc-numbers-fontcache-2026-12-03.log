@@ -1,0 +1,6 @@
+[sync] measured: passed=1612 failed=0 ignored=76 targets=226 include_ignored=1688 baseline=1612
+[sync] updated: README.zh-CN.md
+[sync] updated: docs\STATUS.md
+[sync] updated: docs\FRAMEWORK.md
+[sync] updated: docs\ACCEPTANCE.md
+[sync] wrote numbers.txt; updated 4 file(s)
