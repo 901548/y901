@@ -1,6 +1,11 @@
-# Y901 v0.9.0 发布说明（候选）
+# Y901 v0.9.0 发布说明
 
-> **状态：0.9.0 发布候选，尚未上传 crates.io、尚未打 tag。**
+> **状态：已于 2026-12-04 发布到 crates.io；12/12 crate 均为 0.9.0 且未 yank；
+> tag `v0.9.0` 已推送。**
+>
+> 发布记录：release commit `0f72999`，tag object `285d8129`；发布日志
+> [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)，
+> API 复核 [crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)。
 
 ## 重点：通用 GUI 与终端扩展彻底分离
 
@@ -255,9 +260,13 @@ opt-in:  cargo tree -p y901 --features terminal -e normal
   `--ignored` 基准负责。
 - 12/12 个 crate 打包检查通过；日志
   [packaging-tree-aria-final-2026-12-03.log](evidence/packaging-tree-aria-final-2026-12-03.log)。
-- 完整发布就绪检查自动项全部通过（fmt / 版本 / semver / 门禁 / 打包 / deny /
-  semver-checks）；`BLOCKED` 只剩工作区未提交、tag 与上传，属于发布授权项。
+- 发布前完整就绪检查自动项全部通过（fmt / 版本 / semver / 门禁 / 打包 / deny /
+  semver-checks）；工作区提交、tag 与上传已在正式发布中完成。
   最终离线检查见
   [release-readiness-x11-popup-grab-retry-v0.9.0-offline.log](evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log)；
   早前在线 `cargo deny` 的 RustSec 443 超时失败记录保留为
   [online failed](evidence/release-readiness-x11-popup-v0.9.0-online-failed.log)。
+- 发布结果：12/12 crate 按依赖顺序上传成功，crates.io API 复核均为
+  **`max_version=0.9.0` / `yanked=false`**；发布日志
+  [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、
+  [crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)。

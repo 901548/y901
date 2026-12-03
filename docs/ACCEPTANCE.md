@@ -83,7 +83,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 | Win32 批次/脏区复用 | `build_batches` 写入复用 `Vec<Batch>`，单测验证 gap/image/gap 顺序、零长度标记与容量足够时指针不移动；`render_batched_timed` 直接借用脏区列表，不再每帧 `clone`；诊断开关改为 `OnceLock` 缓存。证据 [win32-hotpath-reuse-2026-12-03.log](evidence/win32-hotpath-reuse-2026-12-03.log) |
 | 完整门禁 | **GATE OK (CACHED DB 0.4d; offline audit)**（1645 passed / 0 failed；GitHub advisory-db 刷新失败后回退 0.4 天缓存，0 漏洞，7 条允许 warning）；证据 [gate-x11-popup-grab-retry-v0.9.0.log](evidence/gate-x11-popup-grab-retry-v0.9.0.log) |
 | 打包 | **12/12 crate 可打包**；证据 [packaging-tree-aria-final-2026-12-03.log](evidence/packaging-tree-aria-final-2026-12-03.log) |
-| 发布就绪 | **自动项全 PASS**；完整 `gate.ps1`、12/12 打包、`cargo semver-checks` 与离线 `cargo deny` 通过；仅剩工作区未提交、tag 与 crates.io 上传三项人工授权阻塞。证据 [release-readiness-x11-popup-grab-retry-v0.9.0-offline.log](evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log) |
+| 发布结果 | **`0.9.0` 已发布**：release commit `0f72999`、tag `v0.9.0` 已推送，12/12 crate 在 crates.io 为 `0.9.0` 且未 yank；发布前自动项全 PASS。证据 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、[crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)、[release-readiness-x11-popup-grab-retry-v0.9.0-offline.log](evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log) |
 
 ### Web（真实无头 Chrome / CDP + Firefox/WebKit Playwright）
 

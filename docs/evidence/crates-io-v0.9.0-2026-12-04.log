@@ -1,0 +1,15 @@
+Y901 v0.9.0 crates.io verification (2026-12-04)
+y901-core              max=0.9.0 yanked=False
+y901-ui                max=0.9.0 yanked=False
+y901-render            max=0.9.0 yanked=False
+y901-a11y              max=0.9.0 yanked=False
+y901-widgets           max=0.9.0 yanked=False
+y901-runtime           max=0.9.0 yanked=False
+y901-extras            max=0.9.0 yanked=False
+y901-backend-win32     max=0.9.0 yanked=False
+y901-backend-x11       max=0.9.0 yanked=False
+y901-backend-web       max=0.9.0 yanked=False
+y901-shell             max=0.9.0 yanked=False
+y901                   max=0.9.0 yanked=False
+
+RESULT: OK - 12/12 crates at 0.9.0, yanked=false

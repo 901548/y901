@@ -2,15 +2,29 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-04）**: **`0.9.0` 发布候选（工作树，尚未提交 / 打 tag / 上传）**。本轮把终端 Grid / VT / PTY / `TerminalWidget` 并入既有 `y901-extras`，不新增也不维护 `y901-terminal`；默认 `y901` 门面不再依赖 `y901-extras`，终端能力由 `terminal` / `extras` feature 显式开启。`0.8.0` 仍是 crates.io 当前发布版（12 个 crate 均未 yank，tag `v0.8.0` 已推送），说明见 [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md)；0.9.0 迁移见 [MIGRATION_0.9.md](MIGRATION_0.9.md) 与 [RELEASE_NOTES_v0.9.0.md](RELEASE_NOTES_v0.9.0.md)。
+- **状态（2026-12-04）**: **`0.9.0` 已发布**（release commit `0f72999`，annotated tag `v0.9.0`，crates.io 12/12）。本轮把终端 Grid / VT / PTY / `TerminalWidget` 并入既有 `y901-extras`，不新增也不维护 `y901-terminal`；默认 `y901` 门面不再依赖 `y901-extras`，终端能力由 `terminal` / `extras` feature 显式开启。`0.8.0` 是上一版（12 个 crate 均未 yank，tag `v0.8.0` 已推送），说明见 [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md)；0.9.0 迁移见 [MIGRATION_0.9.md](MIGRATION_0.9.md) 与 [RELEASE_NOTES_v0.9.0.md](RELEASE_NOTES_v0.9.0.md)。
 - **三平台 GPU 场景（2026-12-03，工作树）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
-- **tags**: v0.1.0 ~ **v0.8.0**（0.8.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.7.1`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
+- **tags**: v0.1.0 ~ **v0.9.0**（0.9.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.8.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录**: Windows **2026-12-03** 复测 `passed=1645` / `ignored=77` / `targets=229`；`--include-ignored` 全量 `include_ignored=1722` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-03** 全量复测 `passed=1606` / `ignored=40` / `targets=229`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)）；同一轮 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`，`real_window` **25 + 2 ignored**，WSL2 + Xvfb + llvmpipe 下弹层合入后 `gpu_scene_x11` **4/4**（[指针抓取专项](evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log)、[GPU 复验](evidence/cross-platform/linux-x11-native-popup-gpu-2026-12-03.log)），`protocol_and_resize` **10/10**（[前一轮 GPU 证据](evidence/cross-platform/linux-x11-tree-aria-gpu-2026-12-03.log)）。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
-- **当前发布（2026-12-02）**: `0.8.0` 已发布，release commit `3bb4ff4`，annotated tag object `b5c908b4`，GitHub Release 已创建；12 个 crate 均返回 `0.8.0` 且 `yanked=false`，下游 consumer 与 docs.rs 验证通过。
+- **当前发布（2026-12-04）**: `0.9.0` 已发布，release commit `0f72999`，annotated tag object `285d8129`，tag `v0.9.0` 已推送；12 个 crate 均返回 `0.9.0` 且 `yanked=false`。发布证据 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、[crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)。
+
+## 2026-12-04（续一百一十七）：Y901 v0.9.0 正式发布
+
+- `0.9.0` 已完成发布提交 `0f72999`（`release: prepare Y901 v0.9.0`），
+  annotated tag `v0.9.0`（tag object `285d8129`）已创建并推送。
+- 12 个 crate 按依赖顺序全部上传成功：core → ui → render → a11y → widgets →
+  runtime → extras → 三个后端 → shell → `y901`；crates.io API 复核均为
+  **`max_version=0.9.0` / `yanked=false`**。
+- 发布日志 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)
+  （`PUBLISH: OK（0.9.0）`）；API 复核
+  [crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)
+  （`RESULT: OK - 12/12 crates at 0.9.0, yanked=false`）。
+- 发布前最终证据保持不变：Windows `GATE OK (CACHED DB 0.4d; offline audit)`、
+  Linux 9 步 `EXIT_0`、12/12 打包与 semver-checks 通过。
 
 ## 2026-12-03（续一百一十六）：X11 原生弹层指针抓取（工作树）
 
