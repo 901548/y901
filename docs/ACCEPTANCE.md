@@ -84,6 +84,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 | 完整门禁 | **GATE OK (CACHED DB 0.4d; offline audit)**（1645 passed / 0 failed；GitHub advisory-db 刷新失败后回退 0.4 天缓存，0 漏洞，7 条允许 warning）；证据 [gate-x11-popup-grab-retry-v0.9.0.log](evidence/gate-x11-popup-grab-retry-v0.9.0.log) |
 | 打包 | **12/12 crate 可打包**；证据 [packaging-tree-aria-final-2026-12-03.log](evidence/packaging-tree-aria-final-2026-12-03.log) |
 | 发布结果 | **`0.9.0` 已发布**：release commit `0f72999`、tag `v0.9.0` 已推送，12/12 crate 在 crates.io 为 `0.9.0` 且未 yank，[GitHub Release](https://github.com/901548/y901/releases/tag/v0.9.0) 已创建；发布前自动项全 PASS。证据 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、[crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)、[github-release-v0.9.0-2026-12-04.log](evidence/github-release-v0.9.0-2026-12-04.log)、[release-readiness-x11-popup-grab-retry-v0.9.0-offline.log](evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log) |
+| 发布后验证 | 外部 consumer 默认依赖图不含终端依赖，`terminal` feature 正常编译；docs.rs `0.9.0` 文档页 HTTP 200。证据 [downstream-consumer-v0.9.0-2026-12-04.log](evidence/downstream-consumer-v0.9.0-2026-12-04.log)、[docsrs-v0.9.0-2026-12-04.log](evidence/docsrs-v0.9.0-2026-12-04.log) |
 
 ### Web（真实无头 Chrome / CDP + Firefox/WebKit Playwright）
 

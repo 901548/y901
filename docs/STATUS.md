@@ -26,6 +26,13 @@
 - GitHub Release 已创建：
   <https://github.com/901548/y901/releases/tag/v0.9.0>；证据
   [github-release-v0.9.0-2026-12-04.log](evidence/github-release-v0.9.0-2026-12-04.log)。
+- 下游 consumer 验收通过：在仓库外临时 crate 中解析 crates.io 的
+  `y901 = "0.9.0"`，默认依赖图不含 `y901-extras` / `portable-pty` /
+  `crossbeam-channel` / `filedescriptor`；开启 `terminal` feature 后
+  `y901-extras` 与 PTY 依赖正常编译。证据
+  [downstream-consumer-v0.9.0-2026-12-04.log](evidence/downstream-consumer-v0.9.0-2026-12-04.log)。
+- docs.rs `0.9.0` 文档页 HTTP 200，状态为 documentation available；证据
+  [docsrs-v0.9.0-2026-12-04.log](evidence/docsrs-v0.9.0-2026-12-04.log)。
 - 发布前最终证据保持不变：Windows `GATE OK (CACHED DB 0.4d; offline audit)`、
   Linux 9 步 `EXIT_0`、12/12 打包与 semver-checks 通过。
 

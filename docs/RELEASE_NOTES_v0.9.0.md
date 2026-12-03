@@ -272,3 +272,8 @@ opt-in:  cargo tree -p y901 --features terminal -e normal
   **`max_version=0.9.0` / `yanked=false`**；发布日志
   [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、
   [crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)。
+- 发布后验证：仓库外临时 consumer 解析 crates.io `y901 = "0.9.0"`，默认依赖图
+  不含终端依赖，开启 `terminal` feature 后 `y901-extras` / PTY 正常编译；
+  docs.rs `0.9.0` 文档页 HTTP 200。证据
+  [downstream-consumer-v0.9.0-2026-12-04.log](evidence/downstream-consumer-v0.9.0-2026-12-04.log)、
+  [docsrs-v0.9.0-2026-12-04.log](evidence/docsrs-v0.9.0-2026-12-04.log)。
