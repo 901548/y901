@@ -12,7 +12,7 @@
 | 项 | 当前值 | 证据 |
 |---|---|---|
 | 版本 | **`0.9.0` 已发布**（crates.io 12/12、tag `v0.9.0`、release commit `0f72999`）；`0.8.0` 是上一版，12 个 crate 均未 yank | `Cargo.toml`、`Cargo.lock`、crates.io API |
-| 发布证据 | `PUBLISH: OK（0.9.0）`；12/12 crate 均为 `max_version=0.9.0` / `yanked=false` | `docs/evidence/publish-v0.9.0-2026-12-04.log`、`docs/evidence/crates-io-v0.9.0-2026-12-04.log` |
+| 发布证据 | `PUBLISH: OK（0.9.0）`；12/12 crate 均为 `max_version=0.9.0` / `yanked=false`；GitHub Release 已创建 | `docs/evidence/publish-v0.9.0-2026-12-04.log`、`docs/evidence/crates-io-v0.9.0-2026-12-04.log`、`docs/evidence/github-release-v0.9.0-2026-12-04.log` |
 | Windows 测试 | **1645 passed / 0 failed / 77 ignored / 229 targets** | `docs/evidence/gate-x11-popup-grab-retry-v0.9.0.log`、`numbers.txt` |
 | `--include-ignored` 全量 | **1722 passed / 0 failed** | `docs/evidence/test-include-ignored-x11-popup-grab-2026-12-03.log`、`numbers.txt` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（golden **37** / real_window **25+2 ignored** / AT-SPI **61+1 doctest**；全量 **1606 passed / 40 ignored / 229 targets**；shaping 定向 **142 passed / 1 ignored**；X11 GPU **4/4**、protocol/resize **10/10**） | `docs/evidence/cross-platform/linux-verify-2026-12-03.log`、`linux-x11-native-popup-grab-2026-12-03.log`、`linux-x11-native-popup-gpu-2026-12-03.log` |
@@ -21,7 +21,7 @@
 | 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK (CACHED DB 0.4d; offline audit)**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / doc 数字 / audit；GitHub advisory-db 刷新因网络不可达按设计回退 0.4 天缓存，0 漏洞，7 条允许的 warning：6 条 unmaintained + `pin-project-lite` yanked） | `docs/evidence/gate-x11-popup-grab-retry-v0.9.0.log` |
 | wasm release 体积 | **499,390 B**（`y901-backend-web` 门禁产物；预算 1,048,576 B，基线 489,759 B。工作树 `www/pkg` bundle 为 810,462 B，`pkg-a11y` 为 1,011,638 B，`pkg-webgl` 为 905,387 B，均不是同一预算口径） | gate 的 wasm 步骤 / `scripts/web-build.ps1` |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
-| 发布结果 | **`0.9.0` 已发布**（release commit `0f72999`，tag `v0.9.0`，12/12 crate 在 crates.io 为 `0.9.0` 且未 yank）；发布前自动项全 PASS | `docs/evidence/publish-v0.9.0-2026-12-04.log`、`docs/evidence/crates-io-v0.9.0-2026-12-04.log`、`docs/evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log` |
+| 发布结果 | **`0.9.0` 已发布**（release commit `0f72999`，tag `v0.9.0`，12/12 crate 在 crates.io 为 `0.9.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.9.0)）；发布前自动项全 PASS | `docs/evidence/publish-v0.9.0-2026-12-04.log`、`docs/evidence/crates-io-v0.9.0-2026-12-04.log`、`docs/evidence/github-release-v0.9.0-2026-12-04.log`、`docs/evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log` |
 | 打包检查 | **12/12 crate 可打包**；`y901-extras` 19 files / 185.8 KiB（压缩 57.5 KiB） | `docs/evidence/packaging-tree-aria-final-2026-12-03.log` |
 | 事件派发分配 | 键盘 / 悬停 / 空白处 / 有焦点 MouseMove 均 **0.00 次/事件**（100 节点树，1000 次） | `docs/evidence/perf-dispatch-alloc-zero-2026-12-02.log`（814 B） |
 | 光标命中 | 10k 叶子 `cursor_at` **6.7µs avg / 6.5µs p50 / 7.1µs p95**（优化前 39.0µs）；浮层遮挡与祖先链回归通过 | `docs/evidence/perf-cursor-popup-chain-2026-12-02.log`（460 B） |

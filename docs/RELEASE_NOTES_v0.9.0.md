@@ -1,11 +1,13 @@
 # Y901 v0.9.0 发布说明
 
 > **状态：已于 2026-12-04 发布到 crates.io；12/12 crate 均为 0.9.0 且未 yank；
-> tag `v0.9.0` 已推送。**
+> tag `v0.9.0` 已推送，[GitHub Release](https://github.com/901548/y901/releases/tag/v0.9.0)
+> 已创建。**
 >
 > 发布记录：release commit `0f72999`，tag object `285d8129`；发布日志
 > [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)，
-> API 复核 [crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)。
+> API 复核 [crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)、
+> [GitHub Release 证据](evidence/github-release-v0.9.0-2026-12-04.log)。
 
 ## 重点：通用 GUI 与终端扩展彻底分离
 

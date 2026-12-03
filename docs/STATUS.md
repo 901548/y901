@@ -10,7 +10,7 @@
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
-- **当前发布（2026-12-04）**: `0.9.0` 已发布，release commit `0f72999`，annotated tag object `285d8129`，tag `v0.9.0` 已推送；12 个 crate 均返回 `0.9.0` 且 `yanked=false`。发布证据 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、[crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)。
+- **当前发布（2026-12-04）**: `0.9.0` 已发布，release commit `0f72999`，annotated tag object `285d8129`，tag `v0.9.0` 已推送；12 个 crate 均返回 `0.9.0` 且 `yanked=false`，GitHub Release 已创建（[release](https://github.com/901548/y901/releases/tag/v0.9.0)）。发布证据 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、[crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)、[github-release-v0.9.0-2026-12-04.log](evidence/github-release-v0.9.0-2026-12-04.log)。
 
 ## 2026-12-04（续一百一十七）：Y901 v0.9.0 正式发布
 
@@ -23,6 +23,9 @@
   （`PUBLISH: OK（0.9.0）`）；API 复核
   [crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)
   （`RESULT: OK - 12/12 crates at 0.9.0, yanked=false`）。
+- GitHub Release 已创建：
+  <https://github.com/901548/y901/releases/tag/v0.9.0>；证据
+  [github-release-v0.9.0-2026-12-04.log](evidence/github-release-v0.9.0-2026-12-04.log)。
 - 发布前最终证据保持不变：Windows `GATE OK (CACHED DB 0.4d; offline audit)`、
   Linux 9 步 `EXIT_0`、12/12 打包与 semver-checks 通过。
 
