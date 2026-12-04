@@ -2,15 +2,524 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-04）**: **`0.9.0` 已发布**（release commit `0f72999`，annotated tag `v0.9.0`，crates.io 12/12）。本轮把终端 Grid / VT / PTY / `TerminalWidget` 并入既有 `y901-extras`，不新增也不维护 `y901-terminal`；默认 `y901` 门面不再依赖 `y901-extras`，终端能力由 `terminal` / `extras` feature 显式开启。`0.8.0` 是上一版（12 个 crate 均未 yank，tag `v0.8.0` 已推送），说明见 [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md)；0.9.0 迁移见 [MIGRATION_0.9.md](MIGRATION_0.9.md) 与 [RELEASE_NOTES_v0.9.0.md](RELEASE_NOTES_v0.9.0.md)。
+- **状态（2026-12-04）**: **`0.9.0` 是最新已发布版本**（release commit `0f72999`，annotated tag `v0.9.0`，crates.io 12/12）。**当前工作树为 `0.10.0` 发布候选，尚未 commit / tag / 上传**；本版补齐 X11 原生弹层键盘抓取、指针与键盘双抓取退避恢复，并在 `FocusOut` 清空残留按键状态；同时为 `Table` 增加列宽拖拽、多键排序、完整排序键链、程序化行过滤与显示顺序查询、多选（Ctrl/Shift+点击、Space、Ctrl+A、Shift+方向键）、键盘调整、边界约束与持久化命令，并为 `ListView` 增加同语义的多选、选择集合 API、变化回调与程序化行过滤。文本与数值输入补齐变更/提交事件后，`NumberInput` 又补上滚轮步进，`ComboBox`、`Checkbox`、`Switch`、`RadioGroup` 与 `Tabs` 已统一真实变化回调/命令，`Slider` 补齐方向键 / `Shift` ×10 / `Home` / `End` / `PageUp` / `PageDown` / 滚轮与可配置步进；六类表单交互控件现统一支持 `.disabled(bool)`，同时退出 Tab 顺序、拒绝用户输入并在语义树报告禁用。鼠标按下/抬起事件现在携带 Ctrl/Shift/Alt 修饰键，Win32 修复 `VK_SPACE` 不产生框架按键事件的问题。0.9.0 把终端 Grid / VT / PTY / `TerminalWidget` 并入既有 `y901-extras`，不新增也不维护 `y901-terminal`；默认 `y901` 门面不再依赖 `y901-extras`，终端能力由 `terminal` / `extras` feature 显式开启。0.9.0 迁移见 [MIGRATION_0.9.md](MIGRATION_0.9.md) 与 [RELEASE_NOTES_v0.9.0.md](RELEASE_NOTES_v0.9.0.md)，0.10.0 候选说明见 [RELEASE_NOTES_v0.10.0.md](RELEASE_NOTES_v0.10.0.md)。
+- **FormField（2026-12-04，工作树）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
 - **三平台 GPU 场景（2026-12-03，工作树）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
-- **tags**: v0.1.0 ~ **v0.9.0**（0.9.0 已发布到 crates.io）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.8.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
-- **测试记录**: Windows **2026-12-03** 复测 `passed=1645` / `ignored=77` / `targets=229`；`--include-ignored` 全量 `include_ignored=1722` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-03** 全量复测 `passed=1606` / `ignored=40` / `targets=229`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-03.log](evidence/cross-platform/linux-verify-2026-12-03.log)）；同一轮 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`，`real_window` **25 + 2 ignored**，WSL2 + Xvfb + llvmpipe 下弹层合入后 `gpu_scene_x11` **4/4**（[指针抓取专项](evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log)、[GPU 复验](evidence/cross-platform/linux-x11-native-popup-gpu-2026-12-03.log)），`protocol_and_resize` **10/10**（[前一轮 GPU 证据](evidence/cross-platform/linux-x11-tree-aria-gpu-2026-12-03.log)）。均为有日期的平台证据，非每次提交即时运行。
+- **tags**: v0.1.0 ~ **v0.9.0**（0.9.0 已发布到 crates.io；`v0.10.0` 尚未创建）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.9.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
+- **测试记录**: Windows **2026-12-04** 复测 `passed=1727` / `ignored=77` / `targets=231`；`--include-ignored` 全量 `include_ignored=1804` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-04 v0.10.0 FormField 嵌套投影** 全量复测 `passed=1687` / `ignored=40` / `targets=231`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-form-field-nested-2026-12-04.log](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)）；完整 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`，`real_window` **25 + 2 ignored**，含 X11 弹层指针与键盘抓取（[键盘专项](evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log)）；`gpu_scene_x11` **4/4**、`protocol_and_resize` **10/10**。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-04）**: `0.9.0` 已发布，release commit `0f72999`，annotated tag object `285d8129`，tag `v0.9.0` 已推送；12 个 crate 均返回 `0.9.0` 且 `yanked=false`，GitHub Release 已创建（[release](https://github.com/901548/y901/releases/tag/v0.9.0)）。发布证据 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、[crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)、[github-release-v0.9.0-2026-12-04.log](evidence/github-release-v0.9.0-2026-12-04.log)。
+
+## 2026-12-04（续一百三十三）：FormField 穿透容器语义投影（工作树）
+
+- `Widget` 新增默认钩子 `decorate_descendant_semantics(descendant_id, semantics)`：
+  祖先容器可把语义投影到任意后代；`snapshot()` 与 `snapshot_json()` 按
+  “直接父级 → 近祖先 → 远祖先”应用，子控件显式字段优先；
+- `FormField` 的语义目标改为“第一个可聚焦后代”，可穿过两层 `Flex`；
+  普通容器不再截获字段名 / 必填 / 无效态；没有可聚焦后代时退回第一个直接子控件；
+- 扩展既有 2 条 FormField 集成测试，覆盖 `snapshot()` 与 RPC `snapshot_json()`
+  的两层 `Flex` 投影；测试函数数与测试目标数不变；
+- Windows 默认全量 **1727 passed / 0 failed / 77 ignored / 231 targets**，
+  `--include-ignored` **1804 passed**；inventory **208 binaries / 1797 tests**。<!-- counts-exempt -->
+  证据 [gate-v0.10.0-form-field-nested-2026-12-04.log](evidence/gate-v0.10.0-form-field-nested-2026-12-04.log)、
+  [test-include-ignored-form-field-nested-2026-12-04.log](evidence/test-include-ignored-form-field-nested-2026-12-04.log)。
+- Linux 完整 11 步验收全 `EXIT_0`：**1687 passed / 40 ignored / 231 targets**，
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **63 + 1 doctest**，
+  workspace clippy 0 warning。证据
+  [linux-verify-form-field-nested-2026-12-04.log](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)。
+- Web 真实 Chrome smoke **21 步 PASS**：ARIA 镜像、节点激活、焦点代理、Web Tick、
+  WebGL2 场景与上下文恢复、开发者调试快照均通过。证据
+  [web-smoke-form-field-nested-2026-12-04.log](evidence/cross-platform/web-smoke-form-field-nested-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / test / inventory / clippy 0 warning /
+  像素哈希 `0xF7455CCE7781A864` / wasm **499,390 B** / rustdoc / doc 数字全部通过；
+  audit 在线刷新失败后按设计回退到本地缓存 advisory 库，0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-form-field-nested-2026-12-04.log](evidence/gate-v0.10.0-form-field-nested-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）与 Linux 证据新鲜度均通过；仅剩
+  工作区提交、`v0.10.0` tag 与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-form-field-nested-2026-12-04.log](evidence/release-readiness-v0.10.0-form-field-nested-2026-12-04.log)。
+
+## 2026-12-04（续一百三十二）：FormField 表单字段包装（工作树）
+
+- 新增 `y901_widgets::FormField`：标签、帮助文字、错误文字、必填与无效态
+  组合为一个纯 Rust 包装控件；支持 DPI 缩放、窄宽度折行、动态错误显隐与
+  运行时 `set_label` / `set_help_text` / `set_error` / `clear_error` /
+  `set_required` / `set_invalid`；
+- 点击标签行聚焦第一个可聚焦后代（可穿过普通容器），错误态使用错误色，
+  必填星号与帮助/错误文字参与真实布局；
+- `Semantics` 新增顶层 `required` / `invalid`，AccessKit 映射
+  `set_required` / `set_invalid`，ARIA 输出 `aria-required` / `aria-invalid`；
+- 新增 `Widget::decorate_child_semantics`：包装容器可把字段名、描述与校验
+  状态投影到第一个直接子控件；子控件显式语义优先，`snapshot()` 与
+  `snapshot_json()` 共用同一份投影，RPC 快照同时新增 `description` 字段；
+- `y901` 门面 prelude 已导出 `FormField`；新增可运行示例
+  `cargo run -p y901-shell --example form_field`；
+- 新增 8 条 FormField 集成测试、2 条无障碍 required/invalid 单测与 1 条
+  FormField doctest；新增 1 个测试目标；
+- Windows 默认全量 **1727 passed / 0 failed / 77 ignored / 231 targets**，
+  `--include-ignored` **1804 passed**；inventory **208 binaries / 1797 tests**。<!-- counts-exempt -->
+  证据 [test-count-form-field-2026-12-04.log](evidence/test-count-form-field-2026-12-04.log)、
+  [test-include-ignored-form-field-2026-12-04.log](evidence/test-include-ignored-form-field-2026-12-04.log)、
+  [test-inventory-form-field-2026-12-04.log](evidence/test-inventory-form-field-2026-12-04.log)。
+- Linux 完整 11 步验收全 `EXIT_0`：**1687 passed / 40 ignored / 231 targets**，
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **63 + 1 doctest**，
+  workspace clippy 0 warning。证据
+  [linux-verify-form-field-2026-12-04.log](evidence/cross-platform/linux-verify-form-field-2026-12-04.log)。
+- Web 真实 Chrome smoke **21 步 PASS**：覆盖与 FormField 语义投影相关的 ARIA
+  镜像 / 节点激活路径，以及 Web Tick、WebGL2 场景、剪贴板降级与开发者调试接口。
+  证据
+  [web-smoke-form-field-2026-12-04.log](evidence/cross-platform/web-smoke-form-field-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / test / inventory / clippy 0 warning /
+  像素哈希 `0xF7455CCE7781A864` / wasm **499,390 B** / rustdoc / doc 数字全部通过；
+  advisory 刷新失败后使用 0.7 天缓存库，0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-form-field-2026-12-04.log](evidence/gate-v0.10.0-form-field-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）与 Linux 证据新鲜度均通过；仅剩
+  工作区提交、`v0.10.0` tag 与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-form-field-2026-12-04.log](evidence/release-readiness-v0.10.0-form-field-2026-12-04.log)。
+
+## 2026-12-04（续一百三十一）：表单交互控件统一禁用态（工作树）
+
+- `Checkbox` / `Switch` / `RadioGroup` / `Tabs` / `Slider` / `ComboBox` 新增
+  `.disabled(bool)` 与 `Widget::is_disabled()`；
+- 禁用节点退出 Tab / Shift+Tab 顺序，鼠标、滚轮、键盘、`KeyRepeat` 与
+  无障碍动作全部忽略，不触发 `on_change` 或变化命令；
+- 顶层语义保持 `exposed(true)` 并报告 `disabled=true`；`RadioGroup` /
+  `Tabs` 的虚拟单选项与虚拟标签页也逐项报告禁用；
+- 渲染改用主题 `State::Disabled`；`Tabs` 仍处理 `Tick`，已有/程序侧启动的
+  过渡不会被冻结；程序侧 `select()` 与 `set_value()` 仍可同步状态；
+- 新增 11 条集成测试，覆盖语义同步、六类输入拒绝、Tab 跳过、虚拟子项、
+  程序化更新、`Tabs` 动画心跳与禁用主题配色；不新增测试目标。
+- Windows 默认全量 **1716 passed / 0 failed / 77 ignored / 230 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1793 passed**；inventory **207 binaries / 1787 tests**。<!-- counts-exempt -->
+  证据 [test-count-disabled-controls-2026-12-04.log](evidence/test-count-disabled-controls-2026-12-04.log)、
+  [test-include-ignored-disabled-controls-2026-12-04.log](evidence/test-include-ignored-disabled-controls-2026-12-04.log)、
+  [test-inventory-disabled-controls-2026-12-04.log](evidence/test-inventory-disabled-controls-2026-12-04.log)。
+- Linux 完整 11 步验收全 `EXIT_0`：**1676 passed / 40 ignored / 230 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  workspace clippy 0 warning。证据
+  [linux-verify-disabled-controls-2026-12-04.log](evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log)。
+- Web 真实 Chrome smoke **21 步 PASS**：包含禁用态相关控件回归所需的
+  Tab / ARIA 路径，以及 Web Tick、WebGL2 场景、剪贴板降级与开发者调试接口。证据
+  [web-smoke-disabled-controls-2026-12-04.log](evidence/cross-platform/web-smoke-disabled-controls-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / test / inventory / clippy 0 warning /
+  像素哈希 `0xF7455CCE7781A864` / wasm **499,390 B** / rustdoc / doc 数字全部通过；
+  advisory 刷新失败后使用 0.6 天缓存库，0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-disabled-controls-2026-12-04.log](evidence/gate-v0.10.0-disabled-controls-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）与 Linux 证据新鲜度均通过；仅剩
+  工作区提交、`v0.10.0` tag 与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-disabled-controls-2026-12-04.log](evidence/release-readiness-v0.10.0-disabled-controls-2026-12-04.log)。
+
+## 2026-12-04（续一百三十）：切换与选择控件统一变化事件（工作树）
+
+- `Checkbox` / `Switch` 补齐 `.change_command(Command)`，`Switch` 新增
+  `.on_change(fn(bool))`；鼠标、`Space` / `Enter` 与无障碍 `click` / `toggle`
+  共用同一出口，命令参数为切换后的 `bool`；长按不重复切换；
+- `RadioGroup` / `Tabs` 补齐 `.change_command(Command)`，`Tabs` 新增
+  `.on_change(fn(usize))`；鼠标、方向键、`Home` / `End` 与无障碍 `select`
+  共用同一出口，命令参数为 `{"index": usize}`；同值重选与越界动作静默；
+- 构造器初始状态/初始页不通知；`RadioGroup::select()` / `Tabs::select()`
+  的程序化调用只在值真的变化时触发回调，不产生输入命令；
+  `Tabs::selection()` 的 `Rc<Cell<usize>>` 保持只读观察约定，直接写入会绕过
+  回调、命令与过渡动画；`Switch::command()` 保留为兼容别名；
+- 新增 5 条单测，并扩展无障碍虚拟标签/单选项的集成断言：
+  `cargo test -p y901-widgets --lib` 为 **239 passed / 0 failed / 1 ignored**。<!-- counts-exempt -->
+- Windows 全量 **1705 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1782 passed**；inventory **206 binaries / 1776 tests**。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：**1665 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  workspace clippy 0 warning。证据
+  [linux-verify-change-events-2026-12-04.log](evidence/cross-platform/linux-verify-change-events-2026-12-04.log)。<!-- counts-exempt -->
+- Windows 完整门禁 `GATE OK`：fmt / test / inventory / clippy 0 warning /
+  像素哈希 `0xF7455CCE7781A864` / wasm **499,390 B** / rustdoc / doc 数字全部通过；
+  advisory 刷新失败后使用 0.6 天缓存库，0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-change-events-2026-12-04.log](evidence/gate-v0.10.0-change-events-2026-12-04.log)。
+- Web 真实 Chrome smoke **21 步 PASS**：含 Tabs 左右键 / `Home` / `End` 与
+  ARIA 活动页签、ARIA 节点委托激活、焦点代理、Web Tick 与 WebGL2 场景恢复。证据
+  [web-smoke-change-events-2026-12-04.log](evidence/cross-platform/web-smoke-change-events-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、`cargo semver-checks`
+  （基线 `v0.9.0`）与 Linux 证据新鲜度均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-change-events-2026-12-04.log](evidence/release-readiness-v0.10.0-change-events-2026-12-04.log)。
+
+## 2026-12-04（续一百二十九）：Slider 完整键盘与滚轮（工作树）
+
+- `Slider` 默认步进从 `0.05` 调整为 `0.01`，新增 `.step(f32)`：只接受有限且
+  大于 `0` 的值，非法值忽略，上限收敛为 `1.0`；
+- 键盘补齐 `←` / `↓`、`→` / `↑`、`Shift` ×10、`Home` / `End`、
+  `PageDown` / `PageUp` 10%；`Ctrl` / `Alt` 组合键放行给应用，
+  到达 `0` / `1` 后仍返回 `Handled`，避免焦点/事件漂移；
+- 滚轮在指针位于控件内且增量非零时按方向步进，`Shift+滚轮` 与
+  `Shift+方向键` 一致；控件外、零增量与 `Ctrl` / `Alt` 放行，边界仍消费
+  事件避免滚动穿透；
+- 语义树 `value_step` 与 `.step()` 同源，修复旧版“语义步进 0.01、键盘步进
+  0.05”的不一致；`.on_change(fn(f32))` 只在值真正变化时触发，拖拽、键盘、
+  滚轮、`set_value()` 与无障碍 `set_value` 动作共用同一出口；
+- 新增 3 条单测：键盘方向键/`Shift`×10/`Home`/`End`/翻页键、滚轮步进与
+  边界消费、`.step()` 与语义 `value_step` 同步；
+  `cargo test -p y901-widgets --lib` 为 **234 passed / 0 failed / 1 ignored**。<!-- counts-exempt -->
+- Windows 全量 **1700 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1777 passed**。<!-- counts-exempt -->
+- inventory **206 binaries / 1771 tests**。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：**1660 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  workspace clippy 0 warning。证据
+  [linux-verify-slider-input-2026-12-04.log](evidence/cross-platform/linux-verify-slider-input-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / inventory / clippy 0 warning / 像素哈希
+  `0xF7455CCE7781A864` / wasm **499,390 B** / doc 数字 / audit 全部通过；证据
+  [gate-v0.10.0-slider-input-2026-12-04.log](evidence/gate-v0.10.0-slider-input-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-slider-input-2026-12-04.log](evidence/release-readiness-v0.10.0-slider-input-2026-12-04.log)。
+
+## 2026-12-04（续一百二十八）：NumberInput 滚轮 + ComboBox 选中事件（工作树）
+
+- `NumberInput` 补齐路线图承诺的滚轮步进：指针位于输入框内且控件启用时，
+  每个滚轮事件按方向步进一次，`Shift+滚轮` 与 `Shift+↑/↓` 一样 ×10；
+  不要求控件先获得焦点，也不把后端 `delta=120` 当作 120 步。
+- 滚轮与键盘共用 `nudge()`：若处于编辑态，先采纳编辑缓冲再步进，并通过
+  `.on_change(fn(f64))` / `.change_command(Command)` 只通知最终值一次。
+  到达 `min` / `max` 后仍消费事件，避免数值框上的滚轮穿透导致页面突然滚动；
+  控件外、禁用与零增量保持 `Ignored`。
+- `ComboBox` 新增 `.on_change(fn(usize))` 与 `.change_command(Command)`
+  选中变化事件。弹层回传、闭合态键盘 `↑` / `↓`、无障碍 `select` 动作与
+  鼠标选择全部收敛到一个选中出口，回调与命令各恰好触发一次；命令参数为
+  `{"index": usize}`。
+- 构造器 `.selected(Some(i))` 是初始状态，不触发回调/命令；同值重选不重复通知。
+  原有 `.command(Command)` 保留为 `.change_command()` 的兼容别名。
+- 新增 5 条单测：滚轮单步/`Shift`×10/缓冲合并/边界与禁用、ComboBox
+  初始与同值静默、键盘选中边界、弹层与鼠标路径回调；
+  `cargo test -p y901-widgets --lib` 为 **231 passed / 0 failed / 1 ignored**。<!-- counts-exempt -->
+- Windows 全量 **1697 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1774 passed**；inventory **206 binaries / 1768 tests**。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：**1657 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  workspace clippy 0 warning。证据
+  [linux-verify-number-input-wheel-combo-events-2026-12-04.log](evidence/cross-platform/linux-verify-number-input-wheel-combo-events-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / inventory / clippy 0 warning / 像素哈希
+  `0xF7455CCE7781A864` / wasm **499,390 B** / doc 数字 / audit 全部通过；证据
+  [gate-v0.10.0-number-input-wheel-combo-events-2026-12-04.log](evidence/gate-v0.10.0-number-input-wheel-combo-events-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-number-input-wheel-combo-events-2026-12-04.log](evidence/release-readiness-v0.10.0-number-input-wheel-combo-events-2026-12-04.log)。
+
+## 2026-12-04（续一百二十七）：NumberInput 已提交值事件（工作树）
+
+- `NumberInput` 新增 `.on_change(fn(f64))` / `.change_command(Command)`：
+  只在已提交值真正变化时通知，覆盖 `Enter`、失焦提交、`↑` / `↓`
+  步进与 RPC `set_value` / `step`。普通键入、退格、`Esc` 和非法/空缓冲
+  只操作编辑缓冲，不会把半成品数字送出去。
+- 新增 `.on_submit(fn(f64))` / `.submit_command(Command)`：`Enter` 确认时触发；
+  有缓冲时必须能解析成有限数值，无缓冲时确认当前已提交值；即使值没变也确认。
+  失焦只提交值变化，不算一次显式提交。
+  自动重复的 `Enter` 被重复键规则吞掉。
+- 原有 `.command(Command)` 保留为 `.change_command()` 的历史兼容别名；
+  两者写同一个槽位，后调用者覆盖先调用者。命令参数统一为 `{"value": f64}`。
+- 程序侧 `set_value()` 是应用回写自身状态，不触发回调/命令；
+  RPC / 无障碍 `set_value` 属于外部编辑，仍会通知。
+- 修正步进的事件粒度：一次 `↑` / `↓` 若先采纳编辑缓冲再步进，只通知最终值一次，
+  不再先发中间值、再发最终值。
+- 新增 5 条单测，覆盖 Enter/失焦/RPC 通知、值不变仍提交、非法/`Esc` 不通知、
+  缓冲提交与步进合并、程序侧回写不回声；`cargo test -p y901-widgets --lib`
+  为 **226 passed / 0 failed / 1 ignored**。<!-- counts-exempt -->
+- Windows 全量 **1692 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1769 passed**；inventory **206 binaries / 1763 tests**。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：**1652 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  workspace clippy 0 warning。证据
+  [linux-verify-input-events-2026-12-04.log](evidence/cross-platform/linux-verify-input-events-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / inventory / clippy 0 warning / 像素哈希
+  `0xF7455CCE7781A864` / wasm **499,390 B** / doc 数字 / audit 全部通过；
+  证据 [gate-v0.10.0-number-input-events-2026-12-04.log](evidence/gate-v0.10.0-number-input-events-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-number-input-events-2026-12-04.log](evidence/release-readiness-v0.10.0-number-input-events-2026-12-04.log)。
+
+## 2026-12-04（续一百二十六）：TextInput / TextArea 变更与提交事件（工作树）
+
+- `TextInput` / `TextArea` 新增 `.on_change(fn(&str))` 与
+  `.change_command(Command)`：键入、粘贴、剪切、退格/删除、撤销/重做、
+  IME 提交、Tab 缩进、自动缩进与 RPC/无障碍 `set_text` / `insert_text`
+  都会在事件处理完成后统一通知应用。
+- 新增 `.on_submit(fn(&str))` 与 `.submit_command(Command)`：单行输入按
+  `Enter` 提交且不插入换行；多行编辑器按 `Ctrl+Enter` 提交，普通 `Enter`
+  仍是换行。自动重复的提交键不会连续触发。
+- 两种控件发出的命令参数统一为
+  `{"text": String, "len": usize, "cursor": usize, "anchor": usize}`，
+  应用可直接在 `Host::command` 中接收全文，不必每帧轮询控件文本。
+- 通知只跟随真实文本编辑：光标移动、选区变化、滚动与换行/行号/密码模式切换
+  不触发；程序侧 `set_text()` / `clear()` 也不触发，避免应用回写自身状态时
+  收到伪变更事件。
+- 实现上引入独立的文本编辑计数，事件主体在闭包中执行，结束后比较计数并
+  统一回调/发命令；这样新增编辑路径不会漏通知，也不会把 `version` 的非文本
+  变化误判成编辑。
+- 新增 6 条单测，覆盖单行/多行回调与命令参数、光标移动不触发、Enter 与
+  Ctrl+Enter 分流、撤销、RPC 写入以及程序侧回写不回声；
+  `cargo test -p y901-widgets --lib` 定向全绿。
+- Windows 全量 **1687 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1764 passed**；inventory **206 binaries / 1758 tests**。<!-- counts-exempt -->
+- 完整门禁 `GATE OK (CACHED DB 0.5d; offline audit)`：fmt / 测试 / inventory /
+  clippy 0 warning / 像素哈希 `0xF7455CCE7781A864` / wasm 499,390 B / doc 数字 /
+  audit 0 漏洞（7 条允许 warning）全部通过。证据
+  [gate-v0.10.0-text-events-2026-12-04.log](evidence/gate-v0.10.0-text-events-2026-12-04.log)。
+- `crates/y901-shell/examples/list_view.rs` 与 `table.rs` 的实时过滤已改为
+  `TextInput::change_command` 驱动：应用在 `Host::command` 中直接消费最新全文，
+  `Host::idle` 不再复制并比较输入框文本；清空按钮同时走同一条过滤更新路径。
+- 密码模式边界不变：回调与命令拿到原文（应用仍需提交真实值），渲染、
+  语义树与 ARIA 镜像继续打码。
+
+## 2026-12-04（续一百二十五）：ListView 程序化行过滤（工作树）
+
+- `ListView` 新增 `set_visible_rows()` / `set_row_visible()` / `show_all_rows()`。
+  传入的是数据下标；越界或重复下标整次拒绝，空集合表示全部隐藏，全部可见时
+  过滤状态归一化为关闭。
+- 内部显示顺序改为 `order[display] = data`，前缀和只累计可见行；`visible_range()`
+  返回显示区间，`data_index_at()` / `display_index_of()` 提供双向换算。
+  `painter` / `row_labeler` / `row_height_provider` 继续接收数据下标，
+  业务数据与虚拟化顺序解耦。
+- 指针点击、键盘导航、`Shift` 范围扩展与 `Ctrl+A` 都按可见顺序走；选中集合、
+  活动行、锚点与悬停行仍保存数据下标，被过滤隐藏的行会自动清理。
+  全部隐藏时列表不可聚焦、内容高度归零；`set_len()` 替换数据时清除旧过滤。
+- 无障碍虚拟项按显示顺序报 `posinset` / `setsize`，容器新增
+  `visible_rows` / `filtered` 状态；`active_descendant` 只在活动行可见时指向
+  数据行 id。
+- 新增 6 条 ListView 单测，覆盖下标换算与几何、非法集合与单行开关、选择清理、
+  指针/键盘可见顺序、语义位置与动态行高。Windows 全量
+  **1681 passed / 0 failed / 77 ignored / 229 targets**，`--include-ignored`<!-- counts-exempt -->
+  **1758 passed**，inventory **206 binaries / 1752 tests**。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：**1641 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  X11 GPU **4/4**，protocol/resize **10/10**。WSL 上跑 X11 需
+  `LIBGL_ALWAYS_SOFTWARE=1`（llvmpipe），否则 Mesa D3D12 在 EGL 退出阶段会
+  SIGSEGV。证据
+  [linux-verify-listview-filter-2026-12-04.log](evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / inventory / clippy（0 warning）/ 像素哈希
+  `0xF7455CCE7781A864` / wasm **499,390 B** / doc 数字全部通过；audit 在在线
+  advisory DB 刷新失败后使用 0.5 天缓存库，0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-listview-filter-2026-12-04.log](evidence/gate-v0.10.0-listview-filter-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-listview-filter-2026-12-04.log](evidence/release-readiness-v0.10.0-listview-filter-2026-12-04.log)。
+- 新增 `crates/y901-shell/examples/list_view.rs`：虚拟列表、实时搜索过滤、多选
+  与状态栏；`table.rs` 示例补上实时行过滤，演示过滤与多键排序共存。README 的
+  示例索引与数量已同步，`docs/FRAMEWORK.md` 增加 `row_labeler` 与示例入口。
+- 修复 Linux 并行全量时 `present_after_resize_paints_the_new_area` 的跨 X 客户端
+  像素回读时序抖动：由单次 `GetImage` 改为有限重试，同时保留“最终必须画上”的
+  断言；单测反复运行与完整 Linux 11 步复跑均通过。
+
+## 2026-12-04（续一百二十四）：ListView 多选（历史阶段）
+
+- `ListView` 新增 `.multi_select(true)` / `set_multi_select()` / `select()` /
+  `select_many()` / `selected_indices()` / `is_selected()` / `selection_len()` /
+  `anchor_index()` / `clear_selection()`。选择集合保存行下标，与活动行分离。
+- 指针手势：单击替换、`Ctrl+单击` 切换、`Shift+单击` 按锚点选择连续范围、
+  `Ctrl+Shift+单击` 追加范围；键盘支持 `Space` 切换活动行、`Ctrl+A` 全选、
+  `Shift+方向键/Home/End/PageUp/PageDown` 扩展范围。
+- `selected_index()` 继续表示活动行；Ctrl+取消选择后它可以不在集合里，完整集合用
+  `selected_indices()` 读取。`select()` 始终是单选语义，关闭多选会收缩到活动行。
+- 新增 `on_selection_changed`，回调参数为 `(活动行, 完整集合)`；旧
+  `on_row_selected` 继续只报活动行。可见虚拟行改用 `Semantics::selected` 报真实
+  选中状态，容器新增 `selected_count` / `multi_select`；活动行滚出可见区后不再
+  留下悬空的 `active_descendant`。
+- 新增 5 条 ListView 多选单测，覆盖 API 拒绝语义、指针修饰键、键盘手势、
+  回调/无障碍状态与活动项可见性。全量 **1675 passed / 0 failed / 77 ignored /<!-- counts-exempt -->
+  229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1752 passed**，inventory **206 binaries / 1746 tests**。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：**1635 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  X11 GPU **4/4**，protocol/resize **10/10**。证据
+  [linux-verify-listview-multiselect-2026-12-04.log](evidence/cross-platform/linux-verify-listview-multiselect-2026-12-04.log)。
+- Windows 完整门禁 `GATE OK`：fmt / inventory / clippy（0 warning）/ 像素哈希
+  `0xF7455CCE7781A864` / wasm **499,390 B** / doc 数字 / audit（在线 advisory DB，
+  0 漏洞，7 条允许 warning）全部通过；证据
+  [gate-v0.10.0-listview-multiselect-2026-12-04.log](evidence/gate-v0.10.0-listview-multiselect-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-listview-multiselect-2026-12-04.log](evidence/release-readiness-v0.10.0-listview-multiselect-2026-12-04.log)。
+
+## 2026-12-04（续一百二十三）：Table v2 多选 + 鼠标修饰键 + Win32 Space（历史阶段）
+
+- `Table` 新增 `multi_select(true)` / `set_multi_select()` / `select_many()` /
+  `selected_indices()` / `is_selected()` / `selection_len()` / `anchor_index()` /
+  `clear_selection()`。选择集合保存数据下标，排序不会漂移，过滤隐藏行会自动移除。
+- 指针手势支持单击替换、`Ctrl+单击` 切换、`Shift+单击` 按可见顺序选择范围、
+  `Ctrl+Shift+单击` 追加范围；键盘支持 `Space` 切换活动行、`Ctrl+A` 全选可见行、
+  `Shift+方向键/Home/End/PageUp/PageDown` 扩展范围。
+- `selected_index()` / `selected()` 继续表示活动行（焦点 / Shift 锚点）。Ctrl+取消
+  选择后活动行可以不在集合里，与桌面文件列表一致；完整集合以
+  `selected_indices()` 为准。`select()` 始终是单选语义。
+- 选择命令保留 `row`，新增 `rows` 数组与 `selected_count`；无障碍虚拟行改用标准
+  `Semantics::selected`，容器新增 `selected_count` / `multi_select` 语义。
+- `UiEvent::MouseDown` / `MouseUp` 新增 `modifiers` 字段，Win32 / X11 / Web 都从
+  原生事件读取 Ctrl / Shift / Alt；这是公开事件模型的源码破坏性变更，迁移方式已写入
+  发布说明。
+- 修复 Win32 `VK_SPACE` 未映射为框架按键、只产生 `WM_CHAR` 的问题。现在 Space 会
+  产生一次 `Key::Char(' ')`，紧随的重复 `WM_CHAR(' ')` 被丢弃，按钮 / 复选框 /
+  表格的 Space 激活可用，文本输入仍只插入一个空格。
+- 新增 5 条表格多选单测与 1 条 Win32 Space 回归测试；全量 workspace 实测
+  **1670 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1747 passed**，inventory **206 binaries / 1741 tests**。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：**1630 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  X11 GPU **4/4**，protocol/resize **10/10**。证据
+  [linux-verify-table-multiselect-2026-12-04.log](evidence/cross-platform/linux-verify-table-multiselect-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-table-multiselect-2026-12-04.log](evidence/release-readiness-v0.10.0-table-multiselect-2026-12-04.log)。
+
+## 2026-12-04（续一百二十二）：Table v2 程序化行过滤（工作树）
+
+- `Table` 新增 `set_visible_rows()` / `set_row_visible()` / `show_all_rows()` /
+  `row_visible()` / `visible_len()` / `row_filter_active()`。应用负责解释搜索、标签或
+  服务端结果，控件只接收需显示的数据行下标；越界或重复下标整次拒绝。
+- 过滤只改变可见集合、显示顺序、导航与虚拟滚动，不改 `rows`；多键排序在可见行上
+  继续生效，`selected_index()` 仍是数据下标。被过滤掉的选中行会自动清空；
+  `set_rows()` 真正替换数据时清除旧过滤，避免行下标错位。
+- 所有行都被隐藏是合法状态：`visible_len() == 0`，滚动高度归零，但表头仍可点击 /
+  `Enter` 排序。`set_visible_rows(空集合)` 表示空结果，`show_all_rows()` 恢复全部。
+- 无障碍虚拟行、键盘 PageUp/PageDown/Home/End 与语义 `first_visible` 都按可见行计算；
+  语义属性新增 `visible_rows`，状态新增 `filtered`，`rows` 仍是总行数。
+- 新增 5 条表格测试，覆盖可见行几何/键盘导航、非法集合整次拒绝、单行开关归一化、
+  排序保留与数据刷新清过滤、语义属性，以及零可见行时仍可键盘排序。
+- 新增 `visible_indices()` / `data_index_at()` / `display_index_of()`，让应用可以
+  读取过滤与排序后的完整显示顺序，并在显示位置与数据下标之间双向换算；隐藏行和
+  越界值返回 `None`，不改变现有过滤状态。
+- Windows 完整门禁 `GATE OK`：**1664 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1741 passed**，inventory **206 binaries / 1735 tests**；<!-- counts-exempt -->
+  clippy 0 warning，像素哈希 `0xF7455CCE7781A864` 未变，wasm 499,390 B，
+  audit（在线 advisory DB）0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-table-filter-final-2026-12-04.log](evidence/gate-v0.10.0-table-filter-final-2026-12-04.log)。
+- Linux 完整 11 步验收全 `EXIT_0`：**1625 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  X11 GPU **4/4**，protocol/resize **10/10**。证据
+  [linux-verify-table-filter-2026-12-04.log](evidence/cross-platform/linux-verify-table-filter-2026-12-04.log)。<!-- counts-exempt -->
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-table-filter-final-2026-12-04.log](evidence/release-readiness-v0.10.0-table-filter-final-2026-12-04.log)。
+
+## 2026-12-04（续一百二十一）：Table v2 多键排序（工作树）
+
+- `Table` 内部排序由单键改为 `sort_keys: Vec<(usize, SortOrder)>`，使用稳定排序；
+  多个键完全相等时保持原始行顺序。默认仍为单键排序，既有调用行为不变。
+- 新增 `.multi_sort(bool)` / `set_multi_sort()` / `multi_sort_enabled()` /
+  `set_sort_keys()` / `sort_keys()` / `clear_sort()`。多键模式下，表头点击与
+  `Enter` 会把列追加到键链尾部；同一列循环“升序 → 降序 → 移除”，不同列保留
+  已有键。关闭多键手势时只保留主键，避免隐藏的次级排序继续生效。
+- `set_sort_keys()` 对越界列、不可排序列和重复列整次拒绝，失败时不改变现有排序。
+  `sort_command()` 继续用 `column` / `descending` 描述主键，并新增按优先级排列的
+  `sort_keys` 数组；`sort_column` action 支持可选 `additive`，默认跟随表格开关。
+- 表头为每个排序列绘制方向三角，多键时额外绘制优先级序号；语义属性新增
+  `sort_keys=0:asc,1:desc` 与 `sort_count`，旧 `sort_column` / `sort_order` 保留。
+- 新增 6 条表格测试，覆盖稳定多键比较、非法键链整次拒绝、表头循环、完整命令链路、
+  `Enter` 追加次级键和语义属性；`crates/y901-shell/examples/table.rs`、README 与
+  `docs/FRAMEWORK.md` 已同步示例和命令参数。
+- Windows 完整门禁 `GATE OK`：**1659 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1736 passed**，inventory **206 binaries / 1730 tests**；<!-- counts-exempt -->
+  clippy 0 warning，像素哈希 `0xF7455CCE7781A864` 未变，wasm 499,390 B；
+  advisory-db 刷新失败，按设计回退 0.4 天缓存，audit 0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-multisort-final2-2026-12-04.log](evidence/gate-v0.10.0-multisort-final2-2026-12-04.log)。
+- Linux 完整 11 步验收全 `EXIT_0`：**1620 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**，golden **37 passed**，AT-SPI **61 + 1 doctest**，
+  X11 GPU **4/4**，protocol/resize **10/10**。证据
+  [linux-verify-multisort-2026-12-04.log](evidence/cross-platform/linux-verify-multisort-2026-12-04.log)。
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、`v0.10.0` tag
+  与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-multisort-final-2026-12-04.log](evidence/release-readiness-v0.10.0-multisort-final-2026-12-04.log)。
+
+## 2026-12-04（续一百二十）：Table v2 列宽拖拽（工作树）
+
+- `Table` 表头列边界现在可直接拖拽，左右相邻列按**总宽不变**重分配；
+  表头使用 `Cursor::ResizeHorizontal`，命中区随 DPI 缩放，拖拽通过
+  `EventCtx` 指针捕获支持移出控件后继续调整。
+- `TableColumn` 新增 `resizable` / `min_width` / `max_width`，并提供
+  `.resizable()` / `.not_resizable()` / `.min_width()` / `.max_width()`；
+  边界只有在左右两列都允许调整时才可拖动。
+- 新增 `Table::set_column_width()` / `column_widths()` / `column_width()` /
+  `reset_column_widths()`，以及 `.column_resize_command(Command)`；
+  拖拽或键盘调整真正改变宽度后发出
+  `{"column","width","next_width"}`（逻辑像素）。
+- `Alt+←` / `Alt+→` 提供键盘等价操作；键盘和鼠标共用最小/最大宽度夹取。
+  零位移点击被吸收但不会把 `Flex` / `Percent` 静默改成显式宽度，也不会触发排序。
+- 手工宽度在窄窗口下按比例压缩，避免右侧列被裁掉；`Table` 示例新增拖拽提示和
+  持久化命令，`docs/FRAMEWORK.md` 补充三个 `Table` 命令参数。
+- 新增 5 条表格单测（含 `Alt` 键盘路径）与 1 条真实 `UiTree` 光标命中测试。
+- Windows 完整门禁 `GATE OK`：**1653 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1730 passed**，inventory **206 binaries / 1724 tests**；<!-- counts-exempt -->
+  clippy 0 warning，像素哈希 `0xF7455CCE7781A864` 未变，wasm 499,390 B，
+  advisory-db 在线刷新成功，audit 0 漏洞、7 条允许 warning。证据
+  [gate-v0.10.0-table-resize-final-2026-12-04.log](evidence/gate-v0.10.0-table-resize-final-2026-12-04.log)。<!-- counts-exempt -->
+- Linux 完整 11 步验收全 `EXIT_0`：当时 **1614 passed / 40 ignored / 229 targets**，<!-- counts-exempt -->
+  `real_window` **25 + 2 ignored**；证据
+  [linux-verify-table-resize-2026-12-04.log](evidence/cross-platform/linux-verify-table-resize-2026-12-04.log)。<!-- counts-exempt -->
+- `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
+  `cargo semver-checks`（基线 `v0.9.0`）均通过；仅剩工作区提交、
+  `v0.10.0` tag 与 crates.io 上传三项授权阻塞。证据
+  [release-readiness-v0.10.0-table-resize-2026-12-04.log](evidence/release-readiness-v0.10.0-table-resize-2026-12-04.log)。
+
+## 2026-12-04（续一百一十九）：v0.10.0 发布准备（工作树）
+
+- workspace 与全部 `y901-*` 内部依赖统一升到 `0.10.0`；README 安装示例、
+  发布说明链接与 `Cargo.lock` 同步更新。
+- 新增 [RELEASE_NOTES_v0.10.0.md](RELEASE_NOTES_v0.10.0.md)，记录 X11 原生
+  弹层键盘抓取、双抓取退避恢复与失焦按键状态修复。
+- v0.10.0 完整门禁 `GATE OK`（1647 passed / 77 ignored / 229 targets，<!-- counts-exempt -->
+  clippy 0 warning，像素哈希未变，wasm 499,390 B，audit 0 漏洞（0.3 天缓存库）），
+  证据 [gate-v0.10.0-ci-device-removed-2026-12-04.log](evidence/gate-v0.10.0-ci-device-removed-2026-12-04.log)；<!-- counts-exempt -->
+  Linux 完整 11 步验收全 `EXIT_0`（1608 passed / 40 ignored），证据 <!-- counts-exempt -->
+  [linux-verify-v0.10.0-2026-12-04.log](evidence/cross-platform/linux-verify-v0.10.0-2026-12-04.log)。
+- 修复 GitHub `windows-latest` 无真实 GPU 时
+  `image_survives_device_rebuild_with_same_texture_id` 因
+  `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` panic 的问题：现在通过
+  `skip_no_d3d` 留痕跳过；`Y901_FORCE_SOFT=1` 同样跳过，本地 GPU 路径继续执行
+  完整断言。
+- `0.9.0` 仍是最新已发布版本；`0.10.0` 的 commit / tag / crates.io 上传与
+  GitHub Release 均待明确授权。
+
+## 2026-12-04（续一百一十八）：X11 原生弹层键盘抓取（工作树）
+
+- 新增 `GrabKeyboard` / `UngrabKeyboard`（opcode 31 / 32）协议编码、固定布局
+  单测，以及 `Connection::grab_keyboard` / `ungrab_keyboard`。原生弹层事件掩码
+  加入 `KeyPressMask` / `KeyReleaseMask`。
+- 弹层不再只抓指针：键盘抓取后按键先到独立连接，`PopupInput::Key` 把
+  keycode / state 交回主窗口；主连接与弹层连接共用 `filter_ime_key` 和
+  `map_key_event`，继续使用主窗口 keymap、IME 上下文与重复键判定。弹层里的
+  Esc 作为普通按键交给控件，不触发 borderless fullscreen 退出。
+- 指针与键盘各有独立 `GrabBackoff`：失败后 100ms 起、每次翻倍、封顶 2s，成功后
+  重置；只打印第 1 次和每 8 次失败。任一路冲突都不销毁弹层，外部释放后自动
+  恢复。销毁时先 `UngrabKeyboard`，再 `UngrabPointer`。
+- 主窗口 `FocusOut` 现在同时清空 `pressed_keys` 与 `last_release`：失焦期间
+  收不到 KeyRelease（Alt-Tab、弹层关闭等）时，不会把陈旧按下位带回来，重新
+  聚焦后的第一次按键仍为 `repeat=false`。真 X11 焦点用例已覆盖该路径。
+- 真 Xvfb 用例覆盖两路抓取同时持有、观察连接无法抢走任一路、合成
+  `KeyPress('a')` / `KeyRelease('a')` 回灌为 `KeyDown` / `KeyUp`、关闭后两路都可
+  重新取得；冲突用例同时抢占两路，外部释放后两路都自动恢复。完整
+  `real_window` 为 **25 passed / 2 ignored**，X11 `clippy --all-targets -- -D warnings`
+  通过；Linux 完整验收 11/11 步 `EXIT_0`，全量 **1608 passed / 40 ignored /<!-- counts-exempt -->
+  229 targets**。<!-- counts-exempt -->
+- Windows 默认计数为 **1659 passed / 0 failed / 77 ignored / 229 targets**，<!-- counts-exempt -->
+  `--include-ignored` **1724 passed**，inventory **206 binaries / 1718 tests**。<!-- counts-exempt -->
+- Windows 完整门禁 `GATE OK`：fmt / 计数 / inventory / clippy / 像素哈希 /
+  wasm 体积 / 文档数字 / audit（0.3 天缓存库）全部通过，0 漏洞。证据
+  [linux-x11-native-popup-keyboard-2026-12-04.log](evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log)、
+  [linux-verify-focus-key-reset-2026-12-04.log](evidence/cross-platform/linux-verify-focus-key-reset-2026-12-04.log)、
+  [clippy-x11-native-popup-keyboard-2026-12-04.log](evidence/clippy-x11-native-popup-keyboard-2026-12-04.log)、
+  [gate-x11-focus-key-reset-2026-12-04.log](evidence/gate-x11-focus-key-reset-2026-12-04.log)、
+  [linux-x11-focus-key-reset-2026-12-04.log](evidence/cross-platform/linux-x11-focus-key-reset-2026-12-04.log)、
+  [clippy-x11-focus-key-reset-2026-12-04.log](evidence/clippy-x11-focus-key-reset-2026-12-04.log)。
+- 边界：仍无独立键盘焦点或独立无障碍窗口；跨窗口拖拽、多个同时原生浮层与
+  Web 独立 OS 弹层仍未实现。
 
 ## 2026-12-04（续一百一十七）：Y901 v0.9.0 正式发布
 
@@ -56,17 +565,17 @@
   外部客户端先抓取时弹层仍显示、跳过全局抓取，并在冲突解除后自动恢复抓取。
 - 真 Xvfb 用例现为 **25 passed / 2 ignored**，新增弹层外负坐标回灌与抓取冲突
   降级覆盖；X11 `clippy --all-targets -- -D warnings` 通过。
-- Linux 完整验收 11/11 步 `EXIT_0`，全量 **1606 passed / 0 failed / 40 ignored / 229 targets**。
+- Linux 完整验收 11/11 步 `EXIT_0`，当时全量 **1606 passed / 0 failed / 40 ignored / 229 targets**。<!-- counts-exempt -->
 - 2026-12-04 追加 9 步 Linux 快速复验（WSL2 + Xvfb + llvmpipe，
   `-IsolatedTarget`）全部 `EXIT_0`，`real_window` **25 passed / 2 ignored**；
   抓取冲突解除后的自动恢复已在真 X server 下通过。该轮不是完整 11 步，
   不替换全量计数。证据
   [linux-verify-2026-12-04.log](evidence/cross-platform/linux-verify-2026-12-04.log)。
-- 协议布局单测在 Windows 也运行，因此 Windows 默认计数升至
-  **1645 passed / 0 failed / 77 ignored / 229 targets**，`--include-ignored`
-  **1722 passed**，inventory 更新为 **206 binaries / 1716 tests**。<!-- counts-exempt -->
+- 协议布局单测在 Windows 也运行，因此当轮 Windows 默认计数为
+  **1645 passed / 0 failed / 77 ignored / 229 targets**，`--include-ignored`<!-- counts-exempt -->
+  **1722 passed**，inventory 为 **206 binaries / 1716 tests**。<!-- counts-exempt -->
 - 2026-12-04 最终 Windows 门禁 `GATE OK (CACHED DB 0.4d; offline audit)`：
-  1645 passed / 0 failed、clippy 0 警告、像素哈希与 wasm 体积未变；
+  1645 passed / 0 failed、clippy 0 警告、像素哈希与 wasm 体积未变；<!-- counts-exempt -->
   GitHub advisory-db 刷新因网络不可达按设计回退 0.4 天缓存，0 漏洞、7 条允许
   warning。证据
   [gate-x11-popup-grab-retry-v0.9.0.log](evidence/gate-x11-popup-grab-retry-v0.9.0.log)。
@@ -79,9 +588,10 @@
 - 发布就绪自动项全部 PASS（fmt / 版本 / semver / 12/12 打包 / 离线 deny /
   semver-checks）；`BLOCKED` 只剩工作区未提交、tag 与上传。证据
   [release-readiness-x11-popup-grab-retry-v0.9.0-offline.log](evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log)。
-- 边界：仍无键盘 grab、独立键盘焦点或独立无障碍窗口；Web 仍无独立 OS 弹层。
+- 边界：当时仍无键盘 grab、独立键盘焦点或独立无障碍窗口；键盘 grab 已在
+  「续一百一十八」补齐，独立焦点 / 无障碍窗口与 Web 独立 OS 弹层仍未实现。
 
-## 2026-12-03（续一百一十五）：X11 原生弹层首切片（历史；抓取已在续一百一十六补齐）
+## 2026-12-03（续一百一十五）：X11 原生弹层首切片（历史；指针抓取已在续一百一十六、键盘抓取已在续一百一十八补齐）
 
 - `PopupHosting::NativeWhenClipped` 现在在 X11 也有实现：只有最上层、非模态、
   自然摆放会越出主窗口客户区的浮层才交给独立表面；默认窗口内 Overlay、模态框

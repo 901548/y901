@@ -14,17 +14,36 @@
 //! | 数字 / `-` / `.` | 追加到编辑缓冲（越界字符直接忽略） |
 //! | Backspace | 删一个字符 |
 //! | ↑ / ↓ | 按 `step` 加减（`Shift` × 10） |
+//! | 滚轮 | 按 `step` 加减（正数向上；`Shift` × 10） |
 //! | Enter | 提交（解析 → 钳制 → 规范化 → 发命令） |
 //! | Esc | 放弃编辑，恢复上一个已提交值 |
 //!
-//! 提交时发 `Command`，参数 `{value}`；`value` 是 `f64`（JSON 数字）。
 //! 未提交的编辑不会被外部读到 —— `value()` 始终返回**已提交值**。
+//! 已提交值变化可通过 [`NumberInput::on_change`] / [`NumberInput::change_command`]
+//! 观察；按 `Enter` 还可通过 [`NumberInput::on_submit`] / [`NumberInput::submit_command`]
+//! 单独收到确认事件。命令参数均为 `{"value": f64}`。
 
 use y901_ui::widget::FlexItem;
 use y901_ui::{
     Constraints, EventCtx, EventPhase, EventResult, InputKind, Key, Pos, Rect, RenderCtx, Role,
     Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
+
+/// 数值变化 / 提交回调的统一签名。
+type ValueCallback = Box<dyn FnMut(f64)>;
+
+/// 编辑缓冲提交后的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitOutcome {
+    /// 没有编辑缓冲；当前已提交值仍然有效。
+    NoBuffer,
+    /// 缓冲无法解析成有限数值。
+    Invalid,
+    /// 解析成功，但规范化后与原值相同。
+    Unchanged,
+    /// 解析成功并改变了已提交值。
+    Changed,
+}
 
 /// 数值输入框。
 pub struct NumberInput {
@@ -46,8 +65,14 @@ pub struct NumberInput {
     max: Option<f64>,
     /// 展示的小数位数（`0` = 整数）。
     decimals: usize,
-    /// 提交时的命令。
+    /// 已提交值变化时发出的命令（历史 `.command()` 别名共用此槽位）。
     command: Option<y901_ui::Command>,
+    /// 已提交值变化回调。
+    on_change: Option<ValueCallback>,
+    /// 按 Enter 确认时的回调。
+    on_submit: Option<ValueCallback>,
+    /// 按 Enter 确认时的命令。
+    submit_command: Option<y901_ui::Command>,
     /// 是否禁用。
     disabled: bool,
     rect: Rect,
@@ -75,6 +100,9 @@ impl NumberInput {
             max: None,
             decimals: 0,
             command: None,
+            on_change: None,
+            on_submit: None,
+            submit_command: None,
             disabled: false,
             rect: Rect::ZERO,
             item: FlexItem::default(),
@@ -117,9 +145,49 @@ impl NumberInput {
         self
     }
 
-    /// 提交时发出的命令（参数 `{value}`）。
+    /// 已提交值变化时发出的命令（参数 `{"value": f64}`）。
+    ///
+    /// 这是历史名称，等价于 [`NumberInput::change_command`]；两者写同一个槽位，
+    /// 后调用者覆盖先调用者。
     pub fn command(mut self, cmd: y901_ui::Command) -> Self {
         self.command = Some(cmd);
+        self
+    }
+
+    /// 已提交值变化命令（参数 `{"value": f64}`）。
+    ///
+    /// 覆盖按 `Enter` / 失焦提交、`↑` / `↓` 步进、RPC `set_value` 与 `step`；
+    /// 普通键入只修改编辑缓冲，在值真正提交前不会发命令。程序侧
+    /// [`NumberInput::set_value`] 是外部状态同步，不触发该命令。
+    pub fn change_command(mut self, cmd: y901_ui::Command) -> Self {
+        self.command = Some(cmd);
+        self
+    }
+
+    /// 已提交值变化回调：参数为规范化后的 `f64`。
+    ///
+    /// 触发边界与 [`NumberInput::change_command`] 一致；`Esc` 放弃编辑、
+    /// 非法输入和程序侧 `set_value()` 均不会触发。
+    pub fn on_change(mut self, f: impl FnMut(f64) + 'static) -> Self {
+        self.on_change = Some(Box::new(f));
+        self
+    }
+
+    /// 提交回调：按 `Enter` 确认时触发。
+    ///
+    /// 没有编辑缓冲（例如 Tab 聚焦后直接回车）时确认当前已提交值；
+    /// 有缓冲时必须能解析成有限数值。即使规范化后的值与当前值相同也会触发；
+    /// 非法/空缓冲不会提交。失焦只提交值变化，不算一次显式提交。
+    pub fn on_submit(mut self, f: impl FnMut(f64) + 'static) -> Self {
+        self.on_submit = Some(Box::new(f));
+        self
+    }
+
+    /// 提交命令：按 `Enter` 确认时发出，参数 `{"value": f64}`。
+    ///
+    /// 自动重复的 `Enter` 会被框架的重复键规则吞掉，不会连续提交。
+    pub fn submit_command(mut self, cmd: y901_ui::Command) -> Self {
+        self.submit_command = Some(cmd);
         self
     }
 
@@ -143,7 +211,21 @@ impl NumberInput {
     /// 以编程方式设置值（钳制 + 规范化；会触发重绘）。
     ///
     /// 返回：`true` = 值真的变了。
+    ///
+    /// 这是应用把自己的状态同步给控件，**不会**触发变更回调/命令，
+    /// 避免应用回写自身状态时收到伪事件。RPC / 无障碍 `set_value` 动作属于
+    /// 外部编辑，仍会通知。
     pub fn set_value(&mut self, v: f64) -> bool {
+        if self.store_value(v) {
+            self.buffer = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 写入规范化后的有限值；不碰编辑缓冲，也不发通知。
+    fn store_value(&mut self, v: f64) -> bool {
         if !v.is_finite() {
             return false;
         }
@@ -152,7 +234,6 @@ impl NumberInput {
             return false;
         }
         self.value = v;
-        self.buffer = None;
         true
     }
 
@@ -180,29 +261,51 @@ impl NumberInput {
         }
     }
 
-    /// 解析编辑缓冲并提交。
-    fn commit(&mut self, ctx: &mut EventCtx) -> bool {
+    /// 解析并消费编辑缓冲。
+    fn commit_buffer(&mut self) -> CommitOutcome {
         let Some(raw) = self.buffer.take() else {
-            return false;
+            return CommitOutcome::NoBuffer;
         };
         let trimmed = raw.trim();
-        // 空串 / 只有符号 / 只有点：视为"没有输入"，恢复旧值，不改数据。
+        // 空串 / 只有符号 / 只有点：视为非法输入，恢复旧值，不改数据。
         let parsed = trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
         let Some(v) = parsed else {
-            return false;
+            return CommitOutcome::Invalid;
         };
-        let v = self.clamp(self.round(v));
-        if (self.value - v).abs() < f64::EPSILON {
-            return false;
+        if self.store_value(v) {
+            CommitOutcome::Changed
+        } else {
+            CommitOutcome::Unchanged
         }
-        self.value = v;
+    }
+
+    /// 本次事件的命令参数。
+    fn event_args(&self) -> y901_ui::json::Json {
+        y901_ui::json::Json::obj().set("value", self.value)
+    }
+
+    /// 已提交值变化后的统一出口：先回调，再发命令。
+    fn notify_change(&mut self, ctx: &mut EventCtx) {
+        let value = self.value;
+        if let Some(cb) = self.on_change.as_mut() {
+            cb(value);
+        }
         if let Some(cmd) = self.command.as_ref() {
-            ctx.emit_command(crate::command_with_args(
-                cmd,
-                y901_ui::json::Json::obj().set("value", v),
-            ));
+            let cmd = crate::command_with_args(cmd, self.event_args());
+            ctx.emit_command(cmd);
         }
-        true
+    }
+
+    /// `Enter` 确认后的统一提交出口。
+    fn notify_submit(&mut self, ctx: &mut EventCtx) {
+        let value = self.value;
+        if let Some(cb) = self.on_submit.as_mut() {
+            cb(value);
+        }
+        if let Some(cmd) = self.submit_command.as_ref() {
+            let cmd = crate::command_with_args(cmd, self.event_args());
+            ctx.emit_command(cmd);
+        }
     }
 
     /// 在缓冲里追加一个字符（只接受数字 / 一个点 / 前导负号）。
@@ -232,23 +335,25 @@ impl NumberInput {
 
     /// 按步进加减（`Shift` × 10）。
     fn nudge(&mut self, ctx: &mut EventCtx, dir: f64, fast: bool) -> bool {
-        // 编辑态先提交，避免"看着 A 值、步进从 B 值开始"。
-        if self.buffer.is_some() {
-            self.commit(ctx);
-        }
+        // 编辑态先消费缓冲，避免"看着 A 值、步进从 B 值开始"。
+        // 同一次按键里"提交缓冲 + 步进"必须合并成一条最终值通知，
+        // 否则应用会先收到中间值、再收到最终值。
+        let base = match self.buffer.take() {
+            Some(raw) => raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| self.clamp(self.round(v)))
+                .unwrap_or(self.value),
+            None => self.value,
+        };
         let delta = self.step * if fast { 10.0 } else { 1.0 } * dir;
-        let next = self.clamp(self.round(self.value + delta));
-        if !self.set_value(next) {
+        let next = self.clamp(self.round(base + delta));
+        if !self.store_value(next) {
             return false;
         }
-        // **步进也必须通知应用**：`commit` 会发命令，而 ↑/↓ 只改内部值的话，
-        // 单向数据流的应用仍持有旧值，下一次重建会把控件"弹回"原值。
-        if let Some(cmd) = self.command.clone() {
-            ctx.emit_command(crate::command_with_args(
-                &cmd,
-                y901_ui::json::Json::obj().set("value", next),
-            ));
-        }
+        self.notify_change(ctx);
         true
     }
 }
@@ -323,14 +428,29 @@ impl Widget for NumberInput {
             }
             // 失焦即提交：与桌面输入框一致（点别处等于确认），非法输入则丢弃。
             UiEvent::Focus(false) => {
-                let had_buffer = self.buffer.is_some();
                 self.focused = false;
-                let changed = had_buffer && self.commit(ctx);
-                if changed {
+                match self.commit_buffer() {
+                    CommitOutcome::Changed => {
+                        self.notify_change(ctx);
+                        EventResult::Redraw
+                    }
+                    // 缓冲被清掉后显示会从原始输入回到格式化值。
+                    CommitOutcome::Invalid => EventResult::Redraw,
+                    CommitOutcome::NoBuffer | CommitOutcome::Unchanged => EventResult::Ignored,
+                }
+            }
+            UiEvent::Wheel { delta, pos, mods } => {
+                if !self.rect.contains(*pos) || *delta == 0.0 {
+                    return EventResult::Ignored;
+                }
+                // 滚轮量在不同后端可能是 120 一格，也可能是高频触控板的小增量；
+                // 这里只取方向、每个事件步进一次，避免一格滚轮直接跳过 120 步。
+                let dir = if *delta > 0.0 { 1.0 } else { -1.0 };
+                if self.nudge(ctx, dir, mods.shift) {
                     EventResult::Redraw
                 } else {
-                    self.buffer = None;
-                    EventResult::Ignored
+                    // 已到范围边界也消费事件，避免数值框上的滚轮突然传给页面。
+                    EventResult::Handled
                 }
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
@@ -350,12 +470,19 @@ impl Widget for NumberInput {
                         EventResult::Handled
                     }
                     Key::Enter => {
-                        if self.commit(ctx) {
-                            EventResult::Redraw
-                        } else {
-                            self.buffer = None;
-                            EventResult::Redraw
+                        match self.commit_buffer() {
+                            CommitOutcome::Changed => {
+                                self.notify_change(ctx);
+                                self.notify_submit(ctx);
+                            }
+                            // Tab 聚焦后直接 Enter：提交当前已提交值。
+                            CommitOutcome::NoBuffer | CommitOutcome::Unchanged => {
+                                self.notify_submit(ctx);
+                            }
+                            // 非法输入不能冒充一次有效确认。
+                            CommitOutcome::Invalid => {}
                         }
+                        EventResult::Redraw
                     }
                     Key::Escape => {
                         // 放弃编辑：丢弃缓冲，回到已提交值。
@@ -393,6 +520,7 @@ impl Widget for NumberInput {
                     None => return EventResult::Ignored,
                 };
                 if self.set_value(v) {
+                    self.notify_change(ctx);
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -486,8 +614,10 @@ impl Widget for NumberInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Modifiers, Size, TextStyle};
+    use y901_ui::{Command, Json, Modifiers, Size, TextStyle};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -515,6 +645,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(5.0, 5.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
     }
@@ -527,6 +658,26 @@ mod tests {
                 modifiers: Modifiers::default(),
             },
         );
+    }
+
+    fn wheel(
+        w: &mut NumberInput,
+        ctx: &mut EventCtx,
+        delta: f32,
+        pos: Pos,
+        shift: bool,
+    ) -> EventResult {
+        w.event(
+            ctx,
+            &UiEvent::Wheel {
+                delta,
+                pos,
+                mods: Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            },
+        )
     }
 
     #[test]
@@ -644,6 +795,298 @@ mod tests {
             },
         );
         assert_eq!(w.value(), 22.0, "Shift+↑ = step × 10");
+    }
+
+    #[test]
+    fn wheel_steps_once_per_event_and_shift_is_fast() {
+        let mut w = NumberInput::new("n", 0.0).step(2.0).range(-100.0, 100.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        let pos = Pos::new(10.0, 10.0);
+        assert_eq!(
+            wheel(&mut w, &mut ctx, 120.0, pos, false),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            w.value(),
+            2.0,
+            "一格滚轮只步进一次，不能按 delta=120 跳 120 步"
+        );
+        assert_eq!(
+            wheel(&mut w, &mut ctx, -120.0, pos, false),
+            EventResult::Redraw
+        );
+        assert_eq!(w.value(), 0.0);
+        assert_eq!(
+            wheel(&mut w, &mut ctx, 120.0, pos, true),
+            EventResult::Redraw
+        );
+        assert_eq!(w.value(), 20.0, "Shift+滚轮 = step × 10");
+    }
+
+    #[test]
+    fn wheel_coalesces_buffer_commit_and_step_into_one_change() {
+        let seen = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let sink = seen.clone();
+        let mut w = NumberInput::new("n", 0.0)
+            .on_change(move |value| sink.borrow_mut().push(value))
+            .change_command(Command::app("number:changed", Json::Null));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        w.event(&mut ctx, &UiEvent::Text("9".to_string()));
+        assert_eq!(w.buffer.as_deref(), Some("09"));
+
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            wheel(&mut w, &mut c, 120.0, Pos::new(10.0, 10.0), false),
+            EventResult::Redraw
+        );
+        assert_eq!(w.value(), 10.0, "先采用缓冲值 9，再步进到 10");
+        assert_eq!(
+            *seen.borrow(),
+            vec![10.0],
+            "一次滚轮只能通知最终值，不能先发 9 再发 10"
+        );
+        assert_eq!(c.commands.len(), 1);
+    }
+
+    #[test]
+    fn wheel_ignores_outside_disabled_and_zero_delta_but_consumes_boundary() {
+        let calls = Rc::new(RefCell::new(0usize));
+        let counter = calls.clone();
+        let mut w = NumberInput::new("n", 10.0)
+            .range(0.0, 10.0)
+            .on_change(move |_| *counter.borrow_mut() += 1);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let inside = Pos::new(10.0, 10.0);
+
+        assert_eq!(
+            wheel(&mut w, &mut ctx, 120.0, inside, false),
+            EventResult::Handled,
+            "已到 max：滚轮应被消费，不能穿透给页面"
+        );
+        assert_eq!(w.value(), 10.0);
+        assert_eq!(*calls.borrow(), 0, "边界步进不算值变化");
+
+        assert_eq!(
+            wheel(&mut w, &mut ctx, -120.0, inside, false),
+            EventResult::Redraw
+        );
+        assert_eq!(w.value(), 9.0);
+        assert_eq!(*calls.borrow(), 1);
+
+        assert_eq!(
+            wheel(&mut w, &mut ctx, 120.0, Pos::new(150.0, 10.0), false),
+            EventResult::Ignored,
+            "控件外的滚轮必须放行给底层容器"
+        );
+        assert_eq!(
+            wheel(&mut w, &mut ctx, 0.0, inside, false),
+            EventResult::Ignored,
+            "零增量不是用户滚动"
+        );
+        assert_eq!(w.value(), 9.0);
+        assert_eq!(*calls.borrow(), 1);
+
+        let mut disabled = NumberInput::new("d", 3.0).disabled(true);
+        disabled.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        disabled.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        assert_eq!(
+            wheel(&mut disabled, &mut ctx, 120.0, inside, false),
+            EventResult::Ignored
+        );
+        assert_eq!(disabled.value(), 3.0, "禁用时滚轮无效");
+    }
+
+    #[test]
+    fn change_callback_and_command_cover_enter_focus_loss_and_rpc() {
+        let seen = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let sink = seen.clone();
+        let mut w = NumberInput::new("n", 0.0)
+            .on_change(move |value| sink.borrow_mut().push(value))
+            .change_command(Command::app("number:changed", Json::Null));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        // 编辑缓冲本身不是已提交值变化。
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        w.event(&mut c, &UiEvent::Text("42".to_string()));
+        assert_eq!(w.value(), 0.0);
+        assert!(seen.borrow().is_empty());
+        assert!(c.commands.is_empty());
+
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        key(&mut w, &mut c, Key::Enter);
+        assert_eq!(w.value(), 42.0);
+        assert_eq!(*seen.borrow(), vec![42.0]);
+        let Some(Command::App { name, args }) = c.commands.last() else {
+            panic!("Enter 提交改值必须发出变化命令");
+        };
+        assert_eq!(name, "number:changed");
+        assert_eq!(args.get("value").and_then(Json::as_f64), Some(42.0));
+
+        // 失焦也是提交：从 42 输入 "3" 得到 423。
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        w.event(&mut ctx, &UiEvent::Text("3".to_string()));
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        w.event(&mut c, &UiEvent::Focus(false));
+        assert_eq!(w.value(), 423.0);
+        assert_eq!(*seen.borrow(), vec![42.0, 423.0]);
+        assert_eq!(c.commands.len(), 1);
+
+        // RPC / 无障碍写入也属于外部可见的数值变化。
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        w.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "set_value".into(),
+                args: Json::obj().set("value", 7.0),
+            },
+        );
+        assert_eq!(w.value(), 7.0);
+        assert_eq!(*seen.borrow(), vec![42.0, 423.0, 7.0]);
+        let Some(Command::App { name, args }) = c.commands.last() else {
+            panic!("RPC 改值必须发出变化命令");
+        };
+        assert_eq!(name, "number:changed");
+        assert_eq!(args.get("value").and_then(Json::as_f64), Some(7.0));
+    }
+
+    #[test]
+    fn enter_submits_unchanged_value_but_repeat_is_ignored() {
+        let changed = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let submitted = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let change_sink = changed.clone();
+        let submit_sink = submitted.clone();
+        let mut w = NumberInput::new("n", 5.0)
+            .on_change(move |value| change_sink.borrow_mut().push(value))
+            .on_submit(move |value| submit_sink.borrow_mut().push(value))
+            .submit_command(Command::app("number:submit", Json::Null));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        key(&mut w, &mut c, Key::Enter);
+        assert!(changed.borrow().is_empty(), "值没变就不该发变化事件");
+        assert_eq!(*submitted.borrow(), vec![5.0], "Enter 仍应确认当前值");
+        let Some(Command::App { name, args }) = c.commands.last() else {
+            panic!("Enter 必须发出提交命令");
+        };
+        assert_eq!(name, "number:submit");
+        assert_eq!(args.get("value").and_then(Json::as_f64), Some(5.0));
+
+        // 自动重复的 Enter 不能连续提交。
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        w.event(
+            &mut c,
+            &UiEvent::KeyRepeat {
+                key: Key::Enter,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(*submitted.borrow(), vec![5.0]);
+        assert!(c.commands.is_empty());
+
+        // 第一次提交已消费编辑缓冲；再次按 Enter 仍应确认当前值。
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        key(&mut w, &mut c, Key::Enter);
+        assert_eq!(*submitted.borrow(), vec![5.0, 5.0]);
+        assert_eq!(c.commands.len(), 1);
+    }
+
+    #[test]
+    fn invalid_or_escaped_buffer_does_not_notify() {
+        let changed = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let submitted = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let change_sink = changed.clone();
+        let submit_sink = submitted.clone();
+        let mut w = NumberInput::new("n", 3.0)
+            .on_change(move |value| change_sink.borrow_mut().push(value))
+            .on_submit(move |value| submit_sink.borrow_mut().push(value));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        // 清空缓冲后 Enter：非法输入不能冒充有效确认。
+        key(&mut w, &mut ctx, Key::Backspace);
+        assert_eq!(w.buffer.as_deref(), Some(""));
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        key(&mut w, &mut c, Key::Enter);
+        assert_eq!(w.value(), 3.0);
+        assert!(changed.borrow().is_empty());
+        assert!(submitted.borrow().is_empty());
+        assert!(c.commands.is_empty());
+
+        // Esc 放弃编辑，同样不产生变化/提交事件。
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        w.event(&mut ctx, &UiEvent::Text("9".to_string()));
+        assert_eq!(w.buffer.as_deref(), Some("39"));
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        key(&mut w, &mut c, Key::Escape);
+        assert_eq!(w.value(), 3.0);
+        assert!(changed.borrow().is_empty());
+        assert!(submitted.borrow().is_empty());
+        assert!(c.commands.is_empty());
+    }
+
+    #[test]
+    fn nudge_coalesces_buffer_commit_and_step_into_one_change() {
+        let seen = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let sink = seen.clone();
+        let mut w = NumberInput::new("n", 0.0)
+            .on_change(move |value| sink.borrow_mut().push(value))
+            .change_command(Command::app("number:changed", Json::Null));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        w.event(&mut ctx, &UiEvent::Text("9".to_string()));
+        assert_eq!(w.buffer.as_deref(), Some("09"));
+
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        key(&mut w, &mut c, Key::Up);
+        assert_eq!(w.value(), 10.0, "先采用缓冲值 9，再步进到 10");
+        assert_eq!(
+            *seen.borrow(),
+            vec![10.0],
+            "一次按键只能通知最终值，不能先发 9 再发 10"
+        );
+        assert_eq!(c.commands.len(), 1);
+    }
+
+    #[test]
+    fn programmatic_set_value_does_not_echo_change() {
+        let calls = Rc::new(RefCell::new(0usize));
+        let counter = calls.clone();
+        let mut w = NumberInput::new("n", 1.0)
+            .on_change(move |_| *counter.borrow_mut() += 1)
+            .change_command(Command::app("number:changed", Json::Null));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        assert!(w.set_value(8.0));
+
+        // 下一帧事件里也不应该补发：回写是应用同步状态，不是用户编辑。
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        key(&mut w, &mut c, Key::Left);
+        assert_eq!(*calls.borrow(), 0, "应用回写数值不应产生伪变更事件");
+        assert!(c.commands.is_empty());
     }
 
     #[test]

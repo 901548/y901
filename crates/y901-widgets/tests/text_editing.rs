@@ -199,10 +199,12 @@ fn undo_restores_the_cursor_where_the_edit_started() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: at,
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.dispatch(&UiEvent::MouseUp {
         pos: at,
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     // 内边距会让"点 x=24"落在 2 而不是 3 —— 不硬编码，直接读回真实位置。
     let at_edit = editor_cursor(&mut tree);
@@ -292,10 +294,12 @@ fn double_click_selects_the_word_under_the_pointer() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: click,
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.dispatch(&UiEvent::MouseUp {
         pos: click,
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     // 第一次点击：只落光标，不选词
     assert_eq!(editor_selection(&mut tree), None, "单击不应选中整词");
@@ -304,6 +308,7 @@ fn double_click_selects_the_word_under_the_pointer() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: click,
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     let sel = editor_selection(&mut tree);
     let (start, end) = sel.expect("双击应选中一个词");

@@ -190,6 +190,7 @@ fn native_popup_renders_to_a_local_soft_surface() {
         combo_tree.dispatch(&UiEvent::MouseUp {
             pos: Pos::new(box_rect.x + 8.0, box_rect.y + 8.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         }),
         EventResult::Redraw,
         "点击 ComboBox 应请求打开列表并重绘"
@@ -227,6 +228,7 @@ fn native_popup_renders_to_a_local_soft_surface() {
         combo_tree.dispatch(&UiEvent::MouseUp {
             pos: item,
             button: MouseButton::Left,
+            modifiers: Default::default(),
         }),
         EventResult::Redraw,
         "点击越界列表项应选中并关闭浮层"

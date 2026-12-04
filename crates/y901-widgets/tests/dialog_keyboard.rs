@@ -124,6 +124,7 @@ fn modal_swallows_outside_clicks_and_traps_tab() {
     let outside = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(2.0, 2.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert!(outside.is_handled(), "模态外的点击必须被吞掉");
     assert!(tree.has_popup(), "点外部不能关闭模态框");

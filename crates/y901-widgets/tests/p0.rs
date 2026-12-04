@@ -167,6 +167,7 @@ fn standalone_scrollbar_reports_new_offset() {
         &UiEvent::MouseDown {
             pos: Pos::new(5.0, 50.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     bar.event(
@@ -203,6 +204,7 @@ fn click_selects_row_and_fires_callback() {
         &UiEvent::MouseDown {
             pos: Pos::new(20.0, 110.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     tree.layout(Size::new(300.0, 200.0), &Mono);

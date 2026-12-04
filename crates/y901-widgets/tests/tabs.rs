@@ -64,6 +64,7 @@ fn click_selects_the_tab_under_the_pointer() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(W as f32 / 3.0 * 1.5, 16.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(handle.get(), 1, "点击第二个标签后应选中索引 1");
 }
@@ -79,6 +80,7 @@ fn arrow_keys_cycle_selection_when_focused() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 16.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.dispatch(&key(y901_ui::Key::Right));
     assert_eq!(handle.get(), 1, "右键应前进一页");
@@ -99,6 +101,7 @@ fn home_and_end_jump_to_the_first_and_last_tab() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 16.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.dispatch(&key(y901_ui::Key::End));
     assert_eq!(handle.get(), 2, "End 应跳到最后一个标签");
@@ -118,6 +121,7 @@ fn keyboard_selection_change_marks_the_tree_for_redraw() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 16.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.render(&mut soft);
     assert!(tree.dirty().is_empty(), "前置：焦点帧的脏区应已消费");
@@ -186,6 +190,7 @@ fn only_the_active_page_is_painted() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 16.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.dispatch(&key(y901_ui::Key::Right));
     tree.dispatch(&key(y901_ui::Key::Right));
@@ -210,6 +215,7 @@ fn switch_transition_is_visible_in_pixels() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 16.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.dispatch(&key(y901_ui::Key::Right));
     tree.invalidate_all();

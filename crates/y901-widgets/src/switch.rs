@@ -9,8 +9,8 @@
 
 use y901_ui::widget::FlexItem;
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Rect, RenderCtx, Role, Semantics, Size, State,
-    TextMetrics, UiEvent, Widget,
+    Color, Command, Constraints, EventCtx, EventResult, Rect, RenderCtx, Role, Semantics, Size,
+    State, TextMetrics, UiEvent, Widget,
 };
 
 /// 轨道尺寸（逻辑像素）。
@@ -25,10 +25,13 @@ const SLIDE_MS: u64 = 120;
 pub struct Switch {
     id: String,
     checked: bool,
+    disabled: bool,
     /// 无障碍名称（读屏器念它）。空 = 不提供名称（不再拿 id 顶替）。
     label: String,
     /// 状态变化时发出的命令（args = bool）。见 crate::command_with_args。
-    command: Option<y901_ui::Command>,
+    change_command: Option<Command>,
+    /// 状态变化回调（参数 = 新的 bool 状态）。
+    on_change: Option<Box<dyn Fn(bool)>>,
     /// 本次过渡的起始值（0.0 = 左，1.0 = 右）。
     anim_from: f32,
     rect: Rect,
@@ -41,19 +44,33 @@ impl Switch {
         Self {
             id: id.into(),
             checked,
+            disabled: false,
             label: String::new(),
-            command: None,
+            change_command: None,
+            on_change: None,
             anim_from: 0.0,
             rect: Rect::ZERO,
             item: FlexItem::default(),
         }
     }
 
+    /// 这是历史名称，等价于 [`Switch::change_command`]；两者写同一个槽位，
+    /// 后调用者覆盖先调用者。
+    pub fn command(self, cmd: Command) -> Self {
+        self.change_command(cmd)
+    }
+
     /// 状态变化时发出的**命令**（参数 = 新的 bool 状态）。
     ///
     /// 与 `Button` 一致：组件只表达意图，不持有应用逻辑。
-    pub fn command(mut self, cmd: y901_ui::Command) -> Self {
-        self.command = Some(cmd);
+    pub fn change_command(mut self, cmd: Command) -> Self {
+        self.change_command = Some(cmd);
+        self
+    }
+
+    /// 状态变化回调。鼠标、键盘与无障碍动作共享同一触发出口。
+    pub fn on_change(mut self, f: impl Fn(bool) + 'static) -> Self {
+        self.on_change = Some(Box::new(f));
         self
     }
 
@@ -72,6 +89,12 @@ impl Switch {
         self.checked
     }
 
+    /// 禁用后不参与 Tab 遍历，也不响应用户输入。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     /// 设置 flex 约束。
     pub fn flex_item(mut self, item: FlexItem) -> Self {
         self.item = item;
@@ -81,6 +104,9 @@ impl Switch {
     /// 切换状态并触发回调。
     fn toggle(&mut self) {
         self.checked = !self.checked;
+        if let Some(cb) = self.on_change.as_ref() {
+            cb(self.checked);
+        }
     }
 
     /// 鼠标、键盘与读屏器共用的切换路径：切状态 + 启动滑块动画 + 发命令。
@@ -108,7 +134,7 @@ impl Switch {
 impl Switch {
     /// 发出状态变化命令（参数就是当前状态）。
     fn emit(&self, ctx: &mut EventCtx) {
-        if let Some(cmd) = self.command.as_ref() {
+        if let Some(cmd) = self.change_command.as_ref() {
             let c = crate::command_with_args(cmd, y901_ui::json::Json::from(self.checked));
             ctx.emit_command(c);
         }
@@ -128,6 +154,10 @@ impl Widget for Switch {
 
     fn focusable(&self) -> bool {
         true
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     fn measure(
@@ -158,6 +188,9 @@ impl Widget for Switch {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         match event {
             UiEvent::MouseUp { pos, .. } if self.rect.contains(*pos) => {
                 ctx.request_focus(self.id.clone());
@@ -192,15 +225,18 @@ impl Widget for Switch {
             return;
         }
         // 先取色再绘制（避开 `&ctx` / `&mut ctx` 冲突）
-        let (on_bg, off_bg, knob) = {
+        let (on_bg, off_bg, knob, disabled_track, disabled_knob) = {
             let theme = ctx.theme();
             let panel = theme.style(Role::PANEL, State::Normal).bg;
             // 滑块 = panel 底色的**反色**：DARK → 近白，LIGHT → 近黑，两种主题都有对比。
             let knob = Color::rgba(1.0 - panel.r, 1.0 - panel.g, 1.0 - panel.b, 1.0);
+            let disabled = theme.style(Role::BUTTON, State::Disabled);
             (
                 theme.style(Role::BUTTON, State::Pressed).bg,
                 theme.style(Role::PANEL, State::Hovered).bg,
                 knob,
+                disabled.bg,
+                disabled.fg,
             )
         };
         let track = Rect::new(self.rect.x, self.rect.y, self.rect.w, self.rect.h);
@@ -218,12 +254,18 @@ impl Widget for Switch {
                 1.0,
             )
         };
-        ctx.fill_round_rect(track, blend(off_bg, on_bg), radius);
+        let track_color = if self.disabled {
+            disabled_track
+        } else {
+            blend(off_bg, on_bg)
+        };
+        ctx.fill_round_rect(track, track_color, radius);
 
         // 滑块：直径 = 高 - 2*pad（按 rect 实际尺寸算，自动适应 DPI）
         let d = (self.rect.h - 2.0 * PAD).max(2.0);
         let travel = (self.rect.w - 2.0 * PAD - d).max(0.0);
         let kx = self.rect.x + PAD + d * 0.5 + travel * t;
+        let knob_color = if self.disabled { disabled_knob } else { knob };
         ctx.fill_round_rect(
             Rect::new(
                 kx - d * 0.5,
@@ -231,7 +273,7 @@ impl Widget for Switch {
                 d,
                 d,
             ),
-            knob,
+            knob_color,
             d * 0.5,
         );
     }
@@ -246,6 +288,7 @@ impl Widget for Switch {
             .prop("checked", self.checked.to_string())
             .checked(self.checked)
             .action("toggle")
+            .disabled(self.disabled)
     }
 }
 
@@ -294,6 +337,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: y901_ui::Pos::new(200.0, 200.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert!(!sw.checked());
@@ -303,10 +347,16 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: y901_ui::Pos::new(20.0, 12.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert!(sw.checked());
         assert_eq!(ctx.commands.len(), 1, "应发出一条命令");
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.first() else {
+            panic!("expected app command");
+        };
+        assert_eq!(name, "switch:toggle");
+        assert_eq!(args.as_bool(), Some(true), "命令参数应为切换后的状态");
     }
 
     #[test]
@@ -340,5 +390,82 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
         assert_eq!(sw.event(&mut ctx, &event), EventResult::Redraw);
         assert!(!sw.checked(), "再次 Click 应关闭开关");
+    }
+
+    #[test]
+    fn on_change_and_change_command_cover_all_input_paths_once() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let changes = Rc::new(Cell::new(0));
+        let sink = changes.clone();
+        let mut sw = Switch::new("s", false)
+            .on_change(move |_| sink.set(sink.get() + 1))
+            .change_command(y901_ui::Command::app(
+                "switch:changed",
+                y901_ui::json::Json::Null,
+            ));
+        let mut cache = LayoutCache::new();
+        sw.arrange(Rect::new(0.0, 0.0, 44.0, 24.0), &Metrics, &mut cache);
+        assert_eq!(changes.get(), 0, "构造器初始状态必须静默");
+
+        let mut mouse_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        sw.event(
+            &mut mouse_ctx,
+            &UiEvent::MouseUp {
+                pos: y901_ui::Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(sw.checked());
+        assert_eq!(changes.get(), 1);
+        assert_eq!(mouse_ctx.commands.len(), 1);
+        let Some(y901_ui::Command::App { name, args }) = mouse_ctx.commands.first() else {
+            panic!("expected app command");
+        };
+        assert_eq!(name, "switch:changed");
+        assert_eq!(args.as_bool(), Some(true));
+
+        let mut repeat_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        sw.event(
+            &mut repeat_ctx,
+            &UiEvent::KeyRepeat {
+                key: y901_ui::Key::Enter,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(sw.checked(), "长按 Enter 不能反复切换");
+        assert_eq!(changes.get(), 1, "长按 Enter 不能重复通知");
+        assert!(repeat_ctx.commands.is_empty());
+        assert!(repeat_ctx.anim_requests.is_empty());
+
+        let mut key_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        sw.event(
+            &mut key_ctx,
+            &UiEvent::Key {
+                key: y901_ui::Key::Char(' '),
+                modifiers: Default::default(),
+            },
+        );
+        assert!(!sw.checked());
+        assert_eq!(changes.get(), 2);
+        assert_eq!(key_ctx.commands.len(), 1);
+        let Some(y901_ui::Command::App { args, .. }) = key_ctx.commands.first() else {
+            panic!("expected app command");
+        };
+        assert_eq!(args.as_bool(), Some(false));
+
+        let mut a11y_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        sw.event(
+            &mut a11y_ctx,
+            &UiEvent::Action {
+                name: "toggle".to_string(),
+                args: y901_ui::json::Json::obj(),
+            },
+        );
+        assert!(sw.checked());
+        assert_eq!(changes.get(), 3);
+        assert_eq!(a11y_ctx.commands.len(), 1);
     }
 }

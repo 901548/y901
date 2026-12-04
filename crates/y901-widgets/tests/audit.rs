@@ -252,6 +252,7 @@ fn listview_bar_branch_precedes_row_click() {
         &y901_ui::UiEvent::MouseDown {
             pos: Pos::new(296.0, 100.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert!(picked.borrow().is_none(), "点滚动条不应触发行选中");

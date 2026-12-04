@@ -643,6 +643,7 @@ fn click(x: f32, y: f32) -> UiEvent {
     UiEvent::MouseDown {
         pos: Pos::new(x, y),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     }
 }
 
@@ -757,6 +758,7 @@ fn pointer_capture_routes_moves_outside_the_node() {
     tree.dispatch(&UiEvent::MouseUp {
         pos: Pos::new(180.0, 50.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     log.borrow_mut().clear();
 
@@ -863,6 +865,7 @@ fn click_dispatch_is_linear_in_depth() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 10.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     let small = count.get();
     assert_eq!(small, 63, "32 个节点的链应恰好访问 63 次（2d-1）");
@@ -876,6 +879,7 @@ fn click_dispatch_is_linear_in_depth() {
     big.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 10.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(
         count2.get(),
@@ -1030,6 +1034,7 @@ fn modal_blocks_clicks_outside_and_traps_focus() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 10.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(base_hits.get(), 0, "Modal 外部点击不能穿透到底层");
     assert!(
@@ -1072,6 +1077,7 @@ fn overlay_is_on_top_but_lets_clicks_through() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(10.0, 10.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(base_hits.get(), 1, "Overlay 不应阻挡底层点击");
 }

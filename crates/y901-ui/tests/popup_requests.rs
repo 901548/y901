@@ -129,6 +129,7 @@ fn request_popup_mounts_after_dispatch() {
     let res = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(r.x + 5.0, r.y + 5.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert!(res.is_handled());
     assert_eq!(created.get(), 1, "工厂应被调用一次");
@@ -146,6 +147,7 @@ fn requested_popup_closes_on_outside_click() {
     let _ = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(r.x + 5.0, r.y + 5.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.layout(Size::new(400.0, 300.0), &Mono);
     assert!(tree.has_popup());
@@ -153,6 +155,7 @@ fn requested_popup_closes_on_outside_click() {
     let _ = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(380.0, 290.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert!(!tree.has_popup(), "点外部应关闭");
 }
@@ -207,6 +210,7 @@ fn modal_popup_survives_outside_click() {
     let _ = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(r.x + 5.0, r.y + 5.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.layout(Size::new(400.0, 300.0), &Mono);
     assert!(tree.has_popup());
@@ -215,6 +219,7 @@ fn modal_popup_survives_outside_click() {
     let res = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(390.0, 290.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert!(res.is_handled(), "模态时点外部也要吃掉事件");
     assert!(tree.has_popup(), "模态浮层不能被点外部关闭");
@@ -227,6 +232,7 @@ fn requested_popup_is_visible_to_semantics() {
     let _ = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(r.x + 5.0, r.y + 5.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.layout(Size::new(400.0, 300.0), &Mono);
 
@@ -248,6 +254,7 @@ fn render_draws_popup_after_base_with_viewport_clip() {
     let _ = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(r.x + 5.0, r.y + 5.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.layout(Size::new(400.0, 300.0), &Mono);
     tree.invalidate_all();

@@ -636,4 +636,89 @@
 #   (新增 2 条跨平台协议单测：GrabPointer 字段布局、UngrabPointer 布局；
 #    Linux real_window 另新增 1 条 grab 冲突降级用例，不进入 Windows 默认计数。
 #    inventory 206 binaries / 1716 tests。)
-1645
+# Measured at 2026-12-04 (X11 原生弹层键盘抓取 + 按键回灌):
+#   default cargo test --workspace --offline          passed 1647, failed 0, ignored 77 / 229 targets
+#   --include-ignored                                passed 1724, failed 0
+#   (新增 2 条跨平台协议单测：GrabKeyboard 字段布局、UngrabKeyboard 布局；
+#    Linux real_window 扩展为两路抓取、按键回灌与冲突恢复，不进入 Windows 默认计数。
+#    inventory 206 binaries / 1718 tests。)
+# Measured at 2026-12-04 (Table v2 列宽拖拽 + Alt 键盘调整 + 真实光标命中):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1653, failed 0, ignored 77 / 229 targets
+#   (新增 5 条表格单测与 1 条 UiTree 光标命中测试；不新增测试目标。
+#    inventory 206 binaries / 1724 tests。)
+# Measured at 2026-12-04 (Table v2 多键排序 + 完整排序键链):
+#   default cargo test --workspace --offline
+#     passed 1659, failed 0, ignored 77 / 229 targets
+#   (新增 6 条表格单测：键链稳定排序、非法键链拒绝、表头多键循环、
+#    sort_command 完整键链、Enter 追加键、语义 sort_keys；不新增测试目标。
+#    inventory 206 binaries / 1730 tests。)
+# Measured at 2026-12-04 (Table v2 程序化行过滤):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1664, failed 0, ignored 77 / 229 targets
+#   --include-ignored                                passed 1741, failed 0
+#   (新增 5 条表格单测：可见行几何/键盘导航、非法集合拒绝、单行开关归一化、
+#    排序保留与数据刷新清过滤、语义 visible_rows/filtered，以及零可见行排序；
+#    不新增测试目标。inventory 206 binaries / 1735 tests。)
+# Measured at 2026-12-04 (Table v2 多选 + 鼠标修饰键 + Win32 Space 按键):
+#   default cargo test --workspace --offline --no-fail-fast
+#     1669 passed + 1 failed（旧口径 state_matrix 断言），修复后 passed=1670
+#   (新增 5 条表格多选单测与 1 条 Win32 Space 回归；不新增测试目标。
+#    inventory 206 binaries / 1741 tests。)
+# Measured at 2026-12-04 (ListView 多选):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1675, failed 0, ignored 77 / 229 targets
+#   --include-ignored passed 1752, failed 0
+#   (新增 5 条 ListView 多选单测：API、指针修饰键、键盘手势、语义/回调、
+#    active_descendant 可见性；不新增测试目标。inventory 206 binaries / 1746 tests。)
+# Measured at 2026-12-04 (ListView 程序化行过滤):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1681, failed 0, ignored 77 / 229 targets
+#   --include-ignored passed 1758, failed 0
+#   (新增 6 条 ListView 单测：显示/数据下标换算与几何、非法集合拒绝与单行开关、
+#    过滤清理选择/锚点、指针与键盘可见顺序、语义 posinset/setsize、动态行高；
+#    不新增测试目标。inventory 206 binaries / 1752 tests。)
+# Measured at 2026-12-04 (TextInput / TextArea 变更与提交事件):
+#   default cargo test --workspace --offline
+#     passed 1687, failed 0, ignored 77 / 229 targets
+#   (新增 6 条文本控件单测：变更回调与命令、光标移动不触发、程序侧回写不回声、
+#    Enter 提交、Ctrl+Enter 提交、普通 Enter 换行；不新增测试目标。)
+# Measured at 2026-12-04 (NumberInput 已提交值事件):
+#   default cargo test --workspace --offline
+#     passed 1692, failed 0, ignored 77 / 229 targets
+#   --include-ignored passed 1769, failed 0
+#   (新增 5 条数值输入单测：Enter/失焦/RPC 通知、值不变仍提交、非法/Esc 不通知、
+#    步进合并为单次最终值、程序侧 set_value 不回声；不新增测试目标。
+#    inventory 206 binaries / 1763 tests。)
+# Measured at 2026-12-04 (NumberInput 滚轮 + ComboBox 选中事件):
+#   default cargo test --workspace --offline
+#     passed 1697, failed 0, ignored 77 / 229 targets
+#   --include-ignored passed 1774, failed 0
+#   (新增 5 条单测：NumberInput 滚轮单步、Shift×10、缓冲合并通知、边界/禁用/零增量；
+#    ComboBox 初始/同值不通知、键盘选中边界、弹层与鼠标路径回调。不新增测试目标。)
+# Measured at 2026-12-04 (Slider 键盘与滚轮):
+#   default cargo test --workspace --offline
+#     passed 1700, failed 0, ignored 77 / 229 targets
+#   (新增 3 条 Slider 单测：键盘方向键/Shift×10/Home/End/翻页键、
+#    滚轮步进与边界消费、.step() 与语义 value_step 同步。不新增测试目标。)
+# Measured at 2026-12-04 (Checkbox / Switch / RadioGroup / Tabs 变化事件):
+#   default cargo test --workspace --offline
+#     passed 1705, failed 0, ignored 77 / 229 targets
+#   --include-ignored passed 1782, failed 0
+#   (新增 5 条单测：Checkbox 鼠标/键盘/无障碍命令、Switch 全输入路径回调与命令、
+#    RadioGroup 鼠标/键盘/无障碍索引命令、Tabs 全输入路径与程序化选择边界、
+#    Tabs 程序化选择回调；无障碍虚拟标签/单选项命令断言并入既有集成用例。
+#    不新增测试目标。)
+# Measured at 2026-12-04 (form-control disabled states):
+#   default cargo test --workspace --offline
+#     passed 1716, failed 0, ignored 77 / 230 targets
+#   --include-ignored passed 1793, failed 0
+#   (新增 disabled_controls 集成测试 11 条：语义同步、六类输入拒绝、Tab 跳过、
+#    虚拟子项、程序化更新、Tabs 动画心跳与禁用主题配色。新增 1 个测试目标。)
+# Measured at 2026-12-04 (FormField form-field wrapper):
+#   default cargo test --workspace --offline
+#     passed 1727, failed 0, ignored 77 / 231 targets
+#   --include-ignored passed 1804, failed 0
+#   (新增 FormField 集成测试 8 条、无障碍 required/invalid 单测 2 条、
+#    FormField doctest 1 条；新增 1 个测试目标。)
+1727

@@ -9,9 +9,10 @@
 //! - 使用独立连接与软光栅器，避免与主窗口的 MIT-SHM / GPU 生命周期纠缠；
 //! - 鼠标坐标换算回主窗口客户区后，走与主窗口相同的事件队列。
 //!
-//! 指针 grab 已实现（`GrabPointer`，窗口内外事件都回灌主树）；还没做：键盘
-//! grab、独立键盘焦点、独立无障碍窗口。菜单/下拉这类“点一下就走”的交互已经
-//! 够用；跨窗口拖拽等更复杂场景需要另立项。
+//! 指针与键盘 grab 都已实现：`GrabPointer` 让窗口内外鼠标事件回灌主树，
+//! `GrabKeyboard` 让按键先到弹层、再把 keycode/state 交回主窗口，复用同一张
+//! keymap、IME 过滤与重复键判定。还没有：独立键盘焦点、独立无障碍窗口；
+//! 跨窗口拖拽等更复杂场景需要另立项。
 
 use std::time::{Duration, Instant};
 
@@ -37,12 +38,12 @@ use crate::keys::modifiers_from_state;
 /// - `ExposureMask` (1 << 15)
 /// - `StructureNotifyMask` (1 << 17)
 ///
-/// 键盘焦点仍属于主窗口，所以不选 `KeyPressMask` / `FocusChangeMask`：
-/// 不让弹层抢走 IME 与快捷键上下文。
+/// 键盘抓取后按键会送到弹层，因此需要 `KeyPressMask` / `KeyReleaseMask`；
+/// 不选 `FocusChangeMask`，键盘焦点与 IME 上下文仍归属主窗口。
 const POPUP_VALUES: &[(ValueMask, u32)] = &[
     (ValueMask::BackPixel, 0x0000_0000),
     (ValueMask::OverrideRedirect, 1),
-    (ValueMask::EventMask, 0x0002_804C),
+    (ValueMask::EventMask, 0x0002_804F),
 ];
 
 const GC_VALUES: &[(GcMask, u32)] = &[
@@ -77,6 +78,69 @@ fn mouse_button(button: u8) -> Option<MouseButton> {
     }
 }
 
+/// 弹层连接产出的输入：指针事件已经换算成主窗口坐标，按键保留原始
+/// keycode/state，交由主窗口统一做 keymap、IME 与 repeat 处理。
+pub(crate) enum PopupInput {
+    Raw(RawEvent),
+    Key {
+        pressed: bool,
+        keycode: u8,
+        state: u16,
+    },
+}
+
+/// 单个抓取通道的退避状态。
+struct GrabBackoff {
+    grabbed: bool,
+    retry_at: Option<Instant>,
+    delay: Duration,
+    failures: u32,
+}
+
+impl GrabBackoff {
+    fn new() -> Self {
+        Self {
+            grabbed: false,
+            retry_at: None,
+            delay: Duration::from_millis(GRAB_RETRY_MIN_MS),
+            failures: 0,
+        }
+    }
+
+    fn due(&self) -> bool {
+        !self.grabbed
+            && self
+                .retry_at
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// 返回是否是从失败状态恢复。
+    fn succeeded(&mut self) -> bool {
+        let recovered = self.failures > 0;
+        self.grabbed = true;
+        self.retry_at = None;
+        self.delay = Duration::from_millis(GRAB_RETRY_MIN_MS);
+        self.failures = 0;
+        recovered
+    }
+
+    fn failed(&mut self, kind: &str, reason: &str) {
+        self.failures = self.failures.saturating_add(1);
+        let delay = self.delay;
+        // 冲突可能长期存在；只记录第一次和每 8 次，避免每 2s 刷屏。
+        if self.failures == 1 || self.failures.is_multiple_of(8) {
+            eprintln!(
+                "[y901] X11 原生弹层未取得{kind}抓取（{reason}），{}ms 后重试",
+                delay.as_millis()
+            );
+        }
+        self.retry_at = Some(Instant::now() + delay);
+        self.delay = delay
+            .saturating_mul(2)
+            .min(Duration::from_millis(GRAB_RETRY_MAX_MS));
+    }
+}
+
 /// 原生弹层窗口。
 pub(crate) struct NativePopupSurface {
     conn: Connection,
@@ -91,14 +155,10 @@ pub(crate) struct NativePopupSurface {
     pos: (i16, i16),
     /// 收到 Expose 或尺寸变化后，下一帧需要重画。
     needs_repaint: bool,
-    /// 是否成功抓取了指针。抓取失败不阻止弹层显示，只退化为普通窗口事件。
-    pointer_grabbed: bool,
-    /// 下一次重试抓取的时间；`None` = 已持有抓取或尚未安排。
-    grab_retry_at: Option<Instant>,
-    /// 当前退避间隔；成功后重置为 [`GRAB_RETRY_MIN_MS`]。
-    grab_retry_delay: Duration,
-    /// 连续失败次数，仅用于限制诊断日志频率。
-    grab_failures: u32,
+    /// 指针抓取。抓取失败不阻止弹层显示，只退化为普通窗口事件。
+    pointer: GrabBackoff,
+    /// 键盘抓取。失败时按键留在主窗口，弹层仍可显示。
+    keyboard: GrabBackoff,
 }
 
 impl NativePopupSurface {
@@ -158,12 +218,11 @@ impl NativePopupSurface {
             rect,
             pos,
             needs_repaint: true,
-            pointer_grabbed: false,
-            grab_retry_at: None,
-            grab_retry_delay: Duration::from_millis(GRAB_RETRY_MIN_MS),
-            grab_failures: 0,
+            pointer: GrabBackoff::new(),
+            keyboard: GrabBackoff::new(),
         };
         surface.try_grab_pointer();
+        surface.try_grab_keyboard();
         Ok(surface)
     }
 
@@ -171,34 +230,26 @@ impl NativePopupSurface {
     fn try_grab_pointer(&mut self) {
         match self.conn.grab_pointer(self.wid) {
             Ok(PointerGrabStatus::Success) => {
-                if self.grab_failures > 0 {
+                if self.pointer.succeeded() {
                     eprintln!("[y901] X11 原生弹层在抓取冲突解除后重新取得指针");
                 }
-                self.pointer_grabbed = true;
-                self.grab_retry_at = None;
-                self.grab_retry_delay = Duration::from_millis(GRAB_RETRY_MIN_MS);
-                self.grab_failures = 0;
             }
-            Ok(status) => self.fail_grab(&format!("{status:?}")),
-            Err(error) => self.fail_grab(&error),
+            Ok(status) => self.pointer.failed("指针", &format!("{status:?}")),
+            Err(error) => self.pointer.failed("指针", &error),
         }
     }
 
-    /// 记录一次抓取失败并安排下一次尝试（100ms 起、翻倍、封顶 2s）。
-    fn fail_grab(&mut self, reason: &str) {
-        self.grab_failures = self.grab_failures.saturating_add(1);
-        let delay = self.grab_retry_delay;
-        // 冲突可能长期存在；只记录第一次和每 8 次，避免每 2s 刷屏。
-        if self.grab_failures == 1 || self.grab_failures.is_multiple_of(8) {
-            eprintln!(
-                "[y901] X11 原生弹层未取得指针抓取（{reason}），{}ms 后重试",
-                delay.as_millis()
-            );
+    /// 尝试取得键盘抓取；失败时只安排退避重试，按键继续由主窗口处理。
+    fn try_grab_keyboard(&mut self) {
+        match self.conn.grab_keyboard(self.wid) {
+            Ok(PointerGrabStatus::Success) => {
+                if self.keyboard.succeeded() {
+                    eprintln!("[y901] X11 原生弹层在抓取冲突解除后重新取得键盘");
+                }
+            }
+            Ok(status) => self.keyboard.failed("键盘", &format!("{status:?}")),
+            Err(error) => self.keyboard.failed("键盘", &error),
         }
-        self.grab_retry_at = Some(Instant::now() + delay);
-        self.grab_retry_delay = delay
-            .saturating_mul(2)
-            .min(Duration::from_millis(GRAB_RETRY_MAX_MS));
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -218,7 +269,11 @@ impl NativePopupSurface {
     }
 
     pub(crate) fn pointer_grabbed(&self) -> bool {
-        self.pointer_grabbed
+        self.pointer.grabbed
+    }
+
+    pub(crate) fn keyboard_grabbed(&self) -> bool {
+        self.keyboard.grabbed
     }
 
     /// 主题切换后只影响本表面后续绘制。
@@ -286,13 +341,12 @@ impl NativePopupSurface {
     }
 
     /// 非阻塞读取弹层窗口事件并换算回主窗口客户区坐标。
-    pub(crate) fn poll(&mut self) -> Result<Vec<RawEvent>, String> {
-        if !self.pointer_grabbed
-            && self
-                .grab_retry_at
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+    pub(crate) fn poll(&mut self) -> Result<Vec<PopupInput>, String> {
+        if self.pointer.due() {
             self.try_grab_pointer();
+        }
+        if self.keyboard.due() {
+            self.try_grab_keyboard();
         }
         let (events, _errors) = self.conn.poll_events(0)?;
         let mut out = Vec::new();
@@ -301,10 +355,10 @@ impl NativePopupSurface {
                 crate::X11Event::Expose { .. } => self.needs_repaint = true,
                 crate::X11Event::Motion {
                     event_x, event_y, ..
-                } => out.push(RawEvent::MouseMove {
+                } => out.push(PopupInput::Raw(RawEvent::MouseMove {
                     x: self.rect.x + event_x as f32,
                     y: self.rect.y + event_y as f32,
-                }),
+                })),
                 crate::X11Event::Button {
                     pressed,
                     button,
@@ -316,20 +370,40 @@ impl NativePopupSurface {
                     let x = self.rect.x + event_x as f32;
                     let y = self.rect.y + event_y as f32;
                     if pressed && (button == 4 || button == 5) {
-                        out.push(RawEvent::Wheel {
+                        out.push(PopupInput::Raw(RawEvent::Wheel {
                             x,
                             y,
                             delta: if button == 4 { 120.0 } else { -120.0 },
                             mods: modifiers_from_state(state),
-                        });
+                        }));
                     } else if let Some(button) = mouse_button(button) {
-                        out.push(if pressed {
-                            RawEvent::MouseDown { x, y, button }
+                        out.push(PopupInput::Raw(if pressed {
+                            RawEvent::MouseDown {
+                                x,
+                                y,
+                                button,
+                                mods: modifiers_from_state(state),
+                            }
                         } else {
-                            RawEvent::MouseUp { x, y, button }
-                        });
+                            RawEvent::MouseUp {
+                                x,
+                                y,
+                                button,
+                                mods: modifiers_from_state(state),
+                            }
+                        }));
                     }
                 }
+                crate::X11Event::Key {
+                    pressed,
+                    keycode,
+                    state,
+                    ..
+                } => out.push(PopupInput::Key {
+                    pressed,
+                    keycode,
+                    state,
+                }),
                 crate::X11Event::ConfigureNotify { .. } | crate::X11Event::Focus { .. } => {}
                 crate::X11Event::Destroy { .. } => {
                     return Err("X11 原生弹层窗口被销毁".to_string());
@@ -345,9 +419,13 @@ impl Drop for NativePopupSurface {
     fn drop(&mut self) {
         // 连接关闭时服务端也会回收；显式释放能让 Xvfb 测试更早看到资源消失，
         // 同时也避免依赖“连接关闭顺序”这种隐式行为。
-        if self.pointer_grabbed {
+        if self.keyboard.grabbed {
+            let _ = self.conn.send(&crate::encode::encode_ungrab_keyboard(0));
+            self.keyboard.grabbed = false;
+        }
+        if self.pointer.grabbed {
             let _ = self.conn.send(&crate::encode::encode_ungrab_pointer(0));
-            self.pointer_grabbed = false;
+            self.pointer.grabbed = false;
         }
         let _ = self.conn.send(&encode_free_gc(self.gc));
         let _ = self.conn.send(&encode_destroy_window(self.wid));

@@ -554,6 +554,7 @@ mod tests {
         tree.dispatch(&UiEvent::MouseDown {
             pos: Pos::new(10.0, 10.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         });
         assert!(tree.popups().is_empty() || tree.popups().len() == 1);
     }

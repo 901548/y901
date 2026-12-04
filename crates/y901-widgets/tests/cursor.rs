@@ -1,7 +1,7 @@
 //! 光标链路回归：组件必须真的声明光标，树必须按位置查询。
 
 use y901_ui::{Cursor, Flex, FlexItem, Pos, Size, TextMetrics, TextStyle, UiTree};
-use y901_widgets::{Button, SplitView, TextInput};
+use y901_widgets::{Button, SplitView, Table, TableColumn, TextInput};
 
 struct Mono;
 
@@ -74,6 +74,28 @@ fn splitter_cursor_comes_from_position_not_state() {
         "cursor_at 必须按位置判定，而不是只看 hover 状态"
     );
     assert_eq!(tree.cursor_at(Pos::new(50.0, 100.0)), Cursor::Default);
+}
+
+#[test]
+fn table_header_resize_boundary_declares_horizontal_resize_cursor() {
+    let table = Table::new("table")
+        .column(TableColumn::fixed("a", 100.0))
+        .column(TableColumn::fixed("b", 100.0))
+        .flex_item(FlexItem::fill());
+    let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
+    tree.layout(Size::new(300.0, 200.0), &Mono);
+
+    let r = tree.rect_of("table").expect("table rect");
+    assert_eq!(
+        tree.cursor_at(Pos::new(r.x + 100.0, r.y + 10.0)),
+        Cursor::ResizeHorizontal,
+        "表头列边界必须通过真实命中链返回左右拖拽光标"
+    );
+    assert_eq!(
+        tree.cursor_at(Pos::new(r.x + 50.0, r.y + 10.0)),
+        Cursor::Default,
+        "列内部不是拖拽边界"
+    );
 }
 
 #[test]

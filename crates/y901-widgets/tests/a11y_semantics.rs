@@ -823,10 +823,12 @@ fn combo_box_popup_options_reach_the_tree() {
     let _ = tree.dispatch(&UiEvent::MouseDown {
         pos,
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     let _ = tree.dispatch(&UiEvent::MouseUp {
         pos,
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.layout(Size::new(400.0, 300.0), &Mono);
 

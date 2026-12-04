@@ -306,6 +306,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(10.0, 10.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert!(ctx.commands.is_empty(), "点外部不应发命令");
@@ -315,6 +316,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(r.x + 4.0, r.y + 4.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(ctx.commands.len(), 1, "点×应发出命令");

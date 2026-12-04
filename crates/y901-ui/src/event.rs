@@ -47,7 +47,7 @@ pub enum Key {
 impl Key {
     /// 按住不放时是否应连续生效。
     ///
-    /// 只有"导航 / 增量编辑"键允许重复：方向键、翻页、Home/End、退格与删除。
+    /// 只有"导航 / 增量编辑"键允许重复：方向键、翻页、Home/End、退格、删除与空格。
     /// 字符输入由独立的 [`UiEvent::Text`] 驱动；Enter、Tab、Escape、功能键
     /// 都是一次性动作，组件的重复事件处理必须显式忽略，否则长按会重复提交
     /// 命令或反复开关浮层。
@@ -64,6 +64,7 @@ impl Key {
                 | Key::End
                 | Key::PageUp
                 | Key::PageDown
+                | Key::Char(' ')
         )
     }
 }
@@ -167,6 +168,8 @@ pub enum UiEvent {
         pos: Pos,
         /// 哪个键。
         button: MouseButton,
+        /// 按下时的修饰键（Ctrl/Shift+点击的多选手势依赖它）。
+        modifiers: Modifiers,
     },
     /// 鼠标进入节点（由树在命中目标变化时派发）。
     ///
@@ -182,6 +185,8 @@ pub enum UiEvent {
         pos: Pos,
         /// 哪个键。
         button: MouseButton,
+        /// 抬起时的修饰键。
+        modifiers: Modifiers,
     },
     /// 指针移动；驱动 hover、拖拽与光标形状。
     MouseMove {

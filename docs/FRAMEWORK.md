@@ -197,6 +197,14 @@ let mut dlg = Dialog::new("dlg", "Confirm")
     .push(Box::new(TextLabel::new("body", "Sure?")))
     .buttons(vec![("Cancel", "cancel"), ("OK", "ok")]);
 dlg.open();
+
+// 表单字段：标签 / 帮助文字 / 错误语义与输入控件组合
+let email = FormField::new("form.email")
+    .label("邮箱")
+    .required(true)
+    .help_text("用于接收登录通知")
+    .error("格式不正确")
+    .child(TextInput::new("form.email.input"));
 ```
 
 **宿主约定**：Menu / Dialog 需要全屏宿主才有"点外部关闭/吞噬"的几何依据，
@@ -211,6 +219,15 @@ dlg.open();
 `UiTree::node_semantics(id)` 可读取真实节点（含浮层）的当前语义；自动化或调试工具
 应先核对 `actions` 白名单，再通过 `dispatch_to` 投递，不应把任意动作名直接交给控件。
 
+`Semantics` 的通用状态还包括 `required` / `invalid`。包装容器可以在构建语义快照时
+通过 `Widget::decorate_child_semantics(child_id, semantics)` 修饰**直接子控件**，
+或通过 `Widget::decorate_descendant_semantics(descendant_id, semantics)` 把同一份
+名称、描述与校验状态投影到更深的真实控件上；后者可穿过 `Flex` 等普通容器。
+快照会按“直接父级 → 近祖先 → 远祖先”的顺序应用钩子，子控件已经显式提供的
+非空字段优先。`FormField` 是首个使用该机制的通用组件：字段名、必填、无效态与
+帮助/错误文案会同时出现在 `UiTree::snapshot()` 与 RPC `snapshot_json()` 的
+第一个可聚焦后代节点上。
+
 ## 10. 测试
 
 ```
@@ -224,8 +241,9 @@ scripts/test-doc-numbers-check.ps1  # 变异测试：证明 doc 数字检查器�
 
 `gate.ps1` 只在 Windows 宿主上跑；`#[cfg(unix)]` 代码与 X11 运行时只能靠
 `scripts/linux-verify.sh`（或 CI 的 `xvfb-run`）覆盖，两者的证据都要附在发布记录里。
-Windows 工作区测试运行记录（2026-12-03 复测）为 1645 项通过、77 项忽略（229 个测试目标）。
-Linux 2026-12-03 记录为 1606 项通过、40 项忽略（229 个测试目标，见 `docs/evidence/linux-numbers.txt`）。
+Windows 工作区测试运行记录（2026-12-04 复测）为 1727 项通过、77 项忽略（231 个测试目标）。
+Linux 2026-12-04 记录为 1687 项通过、40 项忽略（231 个测试目标，见 `docs/evidence/linux-numbers.txt`
+与 `docs/evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log`）。
 
 绝大多数测试无需窗口/GPU：布局、事件路由、裁剪命中、语义树、`query` 选择器、
 图集打包、revision 语义面哈希都能在 CI 里跑。
@@ -385,7 +403,7 @@ ARIA `aria-modal` 与 AccessKit 的 modal 状态；没有可恢复目标时关�
 ### 12.6 原生弹层表面（Win32 / X11 实验性）
 
 默认行为不变：所有浮层仍绘制在主窗口内，超出视口的浮层会被夹到边界内。
-Win32 应用可以显式开启“越界时使用独立顶层窗口”：
+桌面端应用可以显式开启“越界时使用独立顶层窗口”：
 
 ```rust
 let options = Options::sized(520, 320).native_popups(true);
@@ -405,13 +423,18 @@ let options = Options::sized(520, 320).native_popups(true);
   主窗口客户区。抓取冲突（如 `AlreadyGrabbed`）不隐藏弹层，而是按 **100ms 起、
   每次翻倍、封顶 2s** 退避重试；外部抓取释放后自动恢复并重置退避。销毁时先
   `UngrabPointer` 再释放窗口；
+- X11 弹层同时调用 `GrabKeyboard`，按 `KeyPress` / `KeyRelease` 抓取键盘；
+  按键的 keycode / state 交回主窗口，复用同一套 keymap、IME 过滤与重复键判定，
+  不创建第二套键盘焦点。弹层中的 Esc 只作为普通按键交给控件，不触发主窗口的
+  borderless fullscreen 退出。键盘与指针各自独立退避、独立释放；
 - 鼠标事件从表面局部坐标换算回主窗口客户区坐标，再回灌同一棵树；
 - Win32 原生表面复用窗口内浮层的“围绕中心缩放 + 淡入”开启动画；X11 首切片
   按当前帧直接绘制，不承诺跨表面动画与 Win32 完全一致；
 - 主窗口失焦时只关闭原生浮层；窗口移动、缩放和 DPI 变化后每帧重新跟位；
 - 表面创建或绘制失败时自动回退窗口内 Overlay，不终止应用；
-- X11 尚未实现键盘 grab、独立键盘焦点与独立无障碍窗口；键盘和 IME 焦点继续
-  留在主窗口。Web 尚未实现原生表面，开启选项也继续走窗口内 Overlay。
+- X11 已实现指针与键盘 grab，但仍无独立键盘焦点与独立无障碍窗口；焦点、IME
+  上下文与语义树继续留在主窗口。Web 尚未实现原生表面，开启选项也继续走窗口内
+  Overlay。
 
 ## 13. RichText（富文本）接口
 
@@ -476,11 +499,19 @@ let list = ListView::new("chat", 24.0)
     });
 ```
 
+可运行示例：`cargo run -p y901-shell --example list_view`（512 行、实时搜索过滤、
+多选与状态栏；过滤后调用 `tree.request_layout()` 重算几何）。
+
 | API | 作用 |
 |---|---|
 | `len(n)` / `set_len(n)` | 总行数（\`set_len\` 返回是否变化） |
 | `painter(f)` / `set_painter(f)` | 行绘制回调 `FnMut(usize, Rect, &mut dyn RenderCtx)` |
-| `visible_range()` | 当前可见区间 |
+| `row_labeler(f)` | 行无障碍名称回调 `Fn(usize) -> String` |
+| `set_visible_rows(rows)` / `set_row_visible(i, on)` / `show_all_rows()` | 程序化行过滤（传入数据下标；越界或重复整次拒绝） |
+| `visible_len()` / `row_visible(i)` / `row_filter_active()` | 可见行数 / 单行是否可见 / 是否启用过滤 |
+| `visible_indices()` | 当前可见数据下标，按显示顺序排列 |
+| `data_index_at(display)` / `display_index_of(data)` | 显示位置与数据下标双向换算 |
+| `visible_range()` | 当前可见的**显示区间**（过滤后用 `data_index_at` 换算） |
 | `row_rect(i)` / `invalidate_row(i)` | 单行屏幕矩形（已裁到可见区） |
 | `stick_to_bottom` / `scroll_to_end` / `is_at_bottom` | 粘底（日志/聊天） |
 | `scroll_to_row(i)` | 滚到指定行 |
@@ -489,15 +520,44 @@ let list = ListView::new("chat", 24.0)
 | `set_row_height_provider(f)` | 动态行高（聊天气泡/折叠行）；不设则用固定值 |
 | `row_height_at(i)` | 某行高度（至少 1px） |
 | `clear_row_height_provider()` | 回到固定行高 |
+| `multi_select(true)` / `set_multi_select()` | 开启/关闭多选；关闭时集合收缩到活动行 |
+| `select_many(rows)` / `selected_indices()` | 替换完整集合 / 读取集合（越界整次拒绝） |
+| `is_selected(i)` / `selection_len()` / `anchor_index()` | 查询选中、数量与 Shift 锚点 |
+| `select(Some(i))` / `clear_selection()` | 单选入口 / 清空活动行与集合 |
+| `on_selection_changed(f)` | `(活动行, 完整集合)` 变化回调 |
 
-动态行高的实现：内部维护 `prefix[i] = 前 i 行高度和`，
+动态行高的实现：内部维护显示顺序 `order[display] = 数据下标` 与
+`prefix[display] = 前 display 个可见行高度和`，
 `row_rect`/`row_at`/`visible_range`/`scroll_to_row` 全部走二分查找
 （O(log n)）。提供者变更（`set_row_height_provider`）会作废前缀和，
 下一次 `measure`/`arrange` 重算。
 
-行**不再是子节点**：`children()` 为空，命中/标脏用 `row_rect`。
-代价是每行没有独立的语义节点；因此 `semantics()` 只报
-`rows/offset/first_visible/selected` 四个属性。若需逐行语义，用普通容器 + 子控件。
+行**不再是子节点**：`children()` 为空，命中/标脏用 `row_rect`。可见行会作为
+虚拟列表项进入无障碍树（带 `posinset`、`setsize` 与真实 `selected` 状态）；
+容器语义报 `rows/visible_rows/filtered/offset/first_visible/selected/selected_count/multi_select`，
+活动行滚出可见区时不会留下悬空的 `active_descendant`。
+
+行过滤只改变显示顺序，不改调用方数据：`painter`、`row_labeler`、`row_height_provider`
+仍接收**数据下标**；`visible_range()` 返回显示位置，循环绘制时用
+`data_index_at(display)` 换算。选中集合始终保存数据下标，过滤隐藏的行会自动
+从集合、活动行、锚点与悬停状态中移除。`set_len()` 表示数据被替换，会清除旧
+过滤掩码；需要继续过滤时在设置新长度后重新调用 `set_visible_rows()`。
+
+多选手势与 Table 保持一致：
+
+| 手势 | 行为 |
+|---|---|
+| 单击 | 替换为单行选择 |
+| `Ctrl+单击` | 切换单行 |
+| `Shift+单击` | 选择锚点到目标的连续范围 |
+| `Ctrl+Shift+单击` | 把范围并进现有集合 |
+| `Space` | 切换当前活动行 |
+| `Ctrl+A` | 全选 |
+| `Shift+↑/↓/Home/End/PageUp/PageDown` | 扩展范围 |
+
+`selected_index()` 仍表示**活动行**，多选模式下它可以不在集合里：Ctrl+单击
+取消选择后焦点仍留在该行。现有 `on_row_selected` 继续只报活动行；需要完整
+集合时用 `on_selection_changed`。`select()` 始终是单选语义。
 
 ## 已修复：`cell_span` 的格数已统一（曾有 5 处 `.max(1)` 违反契约）
 
@@ -690,23 +750,35 @@ let list = ListView::new("chat", 24.0)
 
 ## 18. 组件 API：意图用 Command 表达
 
-六个组件**不持有应用逻辑**，只表达"发生了什么"。事件通过 `Command` 发出，
+组件**不持有应用逻辑**，只表达"发生了什么"。事件通过 `Command` 发出，
 由应用层（`Host::command`）或另一个节点（`Command::Node` → `UiEvent::Action`）接收。
 
 | 组件 | 构造/配置 | 发出的命令参数 |
 |---|---|---|
-| `Switch` | `.command(Command)` | `args = bool`（切换后的状态） |
+| `Checkbox` | `.on_change(fn(bool))` / `.change_command(Command)` | `args = bool`（切换后的状态） |
+| `Switch` | `.on_change(fn(bool))` / `.change_command(Command)` | `args = bool`（切换后的状态）；`.command()` 是历史兼容别名 |
+| `RadioGroup` | `.on_change(fn(usize))` / `.change_command(Command)` | 选中项变化：`args = {"index": usize}` |
+| `Tabs` | `.on_change(fn(usize))` / `.change_command(Command)` | 选中页变化：`args = {"index": usize}` |
 | `Alert` | `.on_dismiss(Command)` | `args = null` |
-| `Table` | `.command(Command)` | `args = {"row": usize}` |
+| `Table` | `.command(Command)` | 行选中：`args = {"row": usize, "rows": [usize], "selected_count": usize}`（`row` = 活动行，`rows` = 完整选择集合） |
+| `Table` | `.sort_command(Command)` | 排序：`args = {"column": isize, "descending": 0/1, "sort_keys": [{"column": usize, "descending": 0/1}, ...]}`（`column=-1` / 空数组 = 取消排序） |
+| `Table` | `.column_resize_command(Command)` | 列宽：`args = {"column": usize, "width": f64, "next_width": f64}`（逻辑像素） |
 | `EmptyState` | `.action(label, Command)` | `args = null` |
 | `ErrorState` | `.action(label, Command)` | `args = null` |
-| `ComboBox` | `.command(Command)` | `args = {"index": usize}` |
+| `ComboBox` | `.on_change(fn(usize))` / `.change_command(Command)` | 选中项变化：`args = {"index": usize}`；`.command()` 是历史兼容别名 |
+| `TextInput` | `.on_change(fn(&str))` / `.change_command(Command)` | 文本变化：`args = {"text": String, "len": usize, "cursor": usize, "anchor": usize}` |
+| `TextInput` | `.on_submit(fn(&str))` / `.submit_command(Command)` | `Enter` 提交，参数同上 |
+| `TextArea` | `.on_change(fn(&str))` / `.change_command(Command)` | 文本变化，参数同上 |
+| `TextArea` | `.on_submit(fn(&str))` / `.submit_command(Command)` | `Ctrl+Enter` 提交，参数同上 |
+| `NumberInput` | `.on_change(fn(f64))` / `.change_command(Command)` | 已提交值变化：`args = {"value": f64}`；`.command()` 是历史兼容别名 |
+| `NumberInput` | `.on_submit(fn(f64))` / `.submit_command(Command)` | `Enter` 确认，参数同上；失焦只算值提交 |
 
 ```rust
 use y901_ui::{Command, json::Json};
 
 let sw = Switch::new("wifi", false)
-    .command(Command::app("settings:wifi", Json::Null));
+    .on_change(|on| println!("wifi = {on}"))
+    .change_command(Command::app("settings:wifi", Json::Null));
 ```
 
 两条路由（互不影响）：
@@ -717,6 +789,314 @@ let sw = Switch::new("wifi", false)
 
 组件侧发命令用 `EventCtx::emit_command`；`Command` 没有 `with_args`，
 需要替换参数时用 `y901_widgets::command_with_args(&cmd, args)`（重建，不改框架定义）。
+
+### TextInput / TextArea：变更与提交事件
+
+文本控件现在可以直接把编辑结果交给应用，不需要应用在 `Host::idle` 里每帧
+复制全文、比较字符串。回调适合直接更新本地状态，命令适合单向数据流。
+
+```rust
+let search = TextInput::new("search")
+    .on_change(|text| println!("query = {text}"))
+    .on_submit(|text| println!("submit = {text}"))
+    .change_command(Command::app("search:changed", Json::Null))
+    .submit_command(Command::app("search:submit", Json::Null));
+
+let editor = TextArea::new("editor")
+    .change_command(Command::app("editor:changed", Json::Null))
+    .submit_command(Command::app("editor:submit", Json::Null));
+```
+
+触发边界：
+
+| 操作 | 变化事件 | 提交事件 |
+|---|---|---|
+| 键入、粘贴、剪切、退格/删除、撤销/重做、IME 提交、Tab 缩进 | 是 | 否 |
+| 光标移动、选区变化、滚动、换行/行号/密码模式切换 | 否 | 否 |
+| RPC / 无障碍 `set_text` / `insert_text` | 是 | 否 |
+| 程序侧 `set_text()` / `clear()` | 否（避免应用回写时收到伪事件） | 否 |
+| `TextInput` 按 `Enter` | 否（不插入换行） | 是 |
+| `TextArea` 按普通 `Enter` | 是（插入换行） | 否 |
+| `TextArea` 按 `Ctrl+Enter` | 否 | 是 |
+
+自动重复的提交键会被框架吞掉，不会连续发命令。密码模式下回调与命令拿到的是
+**原文**（应用仍需要提交真实值）；渲染、语义树与 ARIA 镜像仍然打码。
+
+### NumberInput：已提交值事件
+
+数值输入有独立的编辑缓冲。键入只改缓冲，`value()` 始终返回已提交值；因此
+变更事件只在值真正提交后触发，不会把每个半成品数字都送给应用。
+
+```rust
+let retries = NumberInput::new("retries", 3.0)
+    .range(0.0, 10.0)
+    .on_change(|value| println!("retries = {value}"))
+    .on_submit(|value| println!("confirm = {value}"))
+    .change_command(Command::app("retries:changed", Json::Null))
+    .submit_command(Command::app("retries:submit", Json::Null));
+```
+
+| 操作 | 变化事件 | 提交事件 |
+|---|---|---|
+| 普通键入、退格 | 否（只改缓冲） | 否 |
+| `Enter` 提交合法值 | 值变了才触发 | 是（值没变也确认） |
+| Tab 聚焦后直接 `Enter` | 否 | 是（确认当前已提交值） |
+| 失焦提交合法值 | 值变了才触发 | 否 |
+| `↑` / `↓`、RPC `step` | 值变了才触发 | 否 |
+| 鼠标滚轮 | 值变了才触发 | 否 |
+| RPC / 无障碍 `set_value` | 值变了才触发 | 否 |
+| 程序侧 `set_value()` | 否（避免应用回写时收到伪事件） | 否 |
+| `Esc`、非法/空缓冲 | 否 | 否 |
+
+一次 `↑` / `↓` 如果同时提交了编辑缓冲并步进，只会通知**最终值**一次。
+命令参数统一为 `{"value": f64}`；自动重复的 `Enter` 不会连续提交。
+滚轮按方向每次步进一格，不按后端 `delta=120` 的量级跳步；`Shift+滚轮`
+与 `Shift+↑/↓` 一样按 ×10 步进。到达 `min` / `max` 后仍消费事件，
+避免数值框上的滚轮突然传给外层页面。
+
+### ComboBox：选中变化事件
+
+下拉框把弹层回传、闭合态键盘 `↑` / `↓` 与无障碍 `select` 动作收敛到
+同一个选中出口。回调与命令只在选中项**真的变化**时触发：
+
+```rust
+let priority = ComboBox::new("priority", vec!["低", "中", "高"])
+    .on_change(|index| println!("priority index = {index}"))
+    .change_command(Command::app("priority:changed", Json::Null));
+```
+
+### Checkbox / Switch / RadioGroup / Tabs：切换与选择事件
+
+这四类控件把鼠标、键盘与无障碍动作收敛到同一个变化出口。回调适合直接更新
+本地状态，命令适合单向数据流：
+
+```rust
+let remember = Checkbox::new("remember", "记住我", false)
+    .on_change(|checked| println!("remember = {checked}"))
+    .change_command(Command::app("login:remember", Json::Null));
+
+let wifi = Switch::new("wifi", false)
+    .label("Wi-Fi")
+    .change_command(Command::app("settings:wifi", Json::Null));
+
+let size = RadioGroup::new("size", vec!["小".into(), "中".into(), "大".into()], Some(1))
+    .on_change(|index| println!("size = {index}"))
+    .change_command(Command::app("settings:size", Json::Null));
+```
+
+| 控件 | 鼠标 | 键盘 | 无障碍动作 | 命令参数 |
+|---|---|---|---|---|
+| `Checkbox` | 点击 | `Space` | `click` / `toggle` | `bool` |
+| `Switch` | 点击 | `Enter` / `Space` | `click` / `toggle` | `bool` |
+| `RadioGroup` | 点击某行 | `↑` / `↓`（循环） | 虚拟项 `click` → `select` | `{"index": usize}` |
+| `Tabs` | 点击标签 | `←` / `→` / `Home` / `End` | 虚拟标签 `click` → `select` | `{"index": usize}` |
+
+触发边界：
+
+- 构造器里的初始状态/初始选中项不触发回调或命令；
+- `RadioGroup` / `Tabs` 同值重选、越界 `select` 与边界无变化按键不通知；
+- `Checkbox` / `Switch` 的长按空格或 `Enter` 不重复切换；
+- 鼠标、键盘与无障碍路径都会发出**恰好一次**变化命令；
+- `RadioGroup::select()` 与 `Tabs::select()` 的程序化调用会触发
+  `on_change`（值真的变化时），但没有 `EventCtx`，因此不发命令；
+- `Tabs::selection()` 交出的 `Rc<Cell<usize>>` 仅用于只读观察。直接写它会绕过
+  回调、命令与过渡动画；程序侧切换请调用 `select()`。
+
+- 构造器 `.selected(Some(i))` 是初始状态，不触发回调/命令；
+- 重新选择当前项不重复通知；
+- 命令参数为 `{"index": usize}`；
+- 原有 `.command(Command)` 保留为 `.change_command()` 的兼容别名。
+
+### 表单控件禁用态
+
+`Checkbox`、`Switch`、`RadioGroup`、`Tabs`、`Slider` 与 `ComboBox` 现在都提供
+`.disabled(bool)`，并与 `Button` / `TextInput` / `TextArea` / `NumberInput`
+共享同一套禁用契约：
+
+- `Widget::is_disabled()` 返回 `true`，节点退出 Tab / Shift+Tab 焦点顺序；
+- 鼠标、滚轮、键盘、`KeyRepeat` 与无障碍 `Action` 全部返回 `Ignored`，
+  不改变状态，也不触发 `on_change` / `change_command`；
+- 语义节点保持 `exposed(true)`，同时报告 `disabled=true`；
+  `RadioGroup` / `Tabs` 导出的虚拟单选项与虚拟标签页也逐项报告禁用；
+- 渲染使用对应主题槽位的 `State::Disabled`，文字、轨道、勾选框、滑块、
+  标签栏与下拉箭头都有可见弱化；
+- `Tabs` 的 `Tick` 是例外：禁用只关闭切换输入，已经启动或程序侧启动的过渡
+  仍会继续推进到终态；
+- 程序侧状态同步不受禁用影响：`RadioGroup::select()`、`Tabs::select()` 与
+  `Slider::set_value()` 仍可更新状态；这类调用属于应用控制，不是用户输入。
+
+```rust
+let locked = Checkbox::new("accept", "接受条款", false).disabled(true);
+
+let plan = RadioGroup::new(
+    "plan",
+    vec!["基础".into(), "专业".into()],
+    Some(0),
+)
+.disabled(true);
+
+let volume = Slider::new("volume", 0.6)
+    .label("音量")
+    .disabled(true);
+```
+
+### Slider：步进、键盘与滚轮
+
+`Slider` 的值始终是 `0..=1` 的比例，键盘与滚轮共享同一个步进：
+
+```rust
+let volume = Slider::new("volume", 0.5)
+    .label("音量")
+    .step(0.02)
+    .on_change(|value| println!("volume = {value}"));
+```
+
+- `.step(f32)` 设置方向键与滚轮的单步比例，默认 `0.01`；只接受有限且
+  大于 `0` 的值，非法值被忽略，上限收敛为 `1.0`；
+- `←` / `↓` 减一步，`→` / `↑` 加一步；`Shift` 组合键按 `step × 10` 移动；
+- `Home` / `End` 跳到 `0` / `1`，`PageDown` / `PageUp` 按 10% 移动；
+- 指针位于控件内且滚轮增量非零时，正值增加、负值减少；`Shift+滚轮`
+  与 `Shift+方向键` 一致；
+- `Ctrl` / `Alt` 组合键放行给应用，不截胡快捷键；控件外的滚轮与零增量
+  也放行；
+- 到达 `0` / `1` 后键盘与滚轮仍返回 `Handled`，避免事件穿透到外层页面；
+- `.on_change(fn(f32))` 只在值真正变化时触发；`set_value()`、鼠标拖拽、
+  键盘、滚轮与无障碍 `set_value` 动作共用同一个出口；
+- 语义树的 `value_step` 与 `.step()` 同源，读屏器拿到的步进不再是固定值。
+
+### Table v2：列宽拖拽
+
+`Table` 的表头边界可直接拖拽，左右两列按**总宽不变**重分配；拖拽请求
+`Relayout`，因此只影响表格本身，不会重建整棵树。键盘用户用 `Alt+←` /
+`Alt+→` 调整当前列与右邻列，和鼠标共用 `min_width` / `max_width` 夹取。
+
+```rust
+let mut table = Table::new("files")
+    .column(TableColumn::flex("名称").min_width(120.0))
+    .column(
+        TableColumn::fixed("大小", 96.0)
+            .align(Align::End)
+            .max_width(180.0),
+    )
+    .column(TableColumn::fixed("权限", 80.0).not_resizable())
+    .column_resize_command(Command::app("files:columns", Json::Null));
+
+// 应用保存/恢复时使用逻辑像素，DPI 变化不会改变用户看到的列宽。
+let widths = table.column_widths();
+table.set_column_width(0, 240.0);
+table.reset_column_widths();
+```
+
+只有边界左右两列都 `resizable` 时才可拖动；`not_resizable()` 可锁定操作列或
+纯图标列。手工宽度在窗口变窄、总和超过行区域时按比例压缩，避免右侧列被静默裁掉。
+
+### Table v2：多键排序
+
+默认仍是单键排序。`.multi_sort(true)` 后，表头点击与键盘 `Enter` 改为
+“追加 / 切换当前列”：新列追加到键链尾部，同列按升序 → 降序 → 移除循环，
+旧列不会被清掉。表头会给每个排序列画方向三角，并标出优先级序号。
+
+```rust
+let table = Table::new("files")
+    .column(TableColumn::flex("目录"))
+    .column(TableColumn::fixed("大小", 96.0))
+    .multi_sort(true)
+    .sort_command(Command::app("files:sort", Json::Null));
+
+// 程序侧可直接设置/恢复完整键链；越界、不可排序或重复列会整次拒绝。
+table.set_sort_keys([
+    (0, SortOrder::Ascending),
+    (1, SortOrder::Descending),
+]);
+let chain = table.sort_keys();
+```
+
+`sort_state()` 继续返回**主键**，`sort_keys()` 返回完整键链。
+`sort_command` 的 `column` / `descending` 仍描述主键，新增 `sort_keys` 数组
+按比较优先级列出全部键，方便服务端排序或持久化恢复。
+
+### Table v2：程序化行过滤
+
+`Table` 不持有业务谓词。搜索、标签筛选或服务端结果由应用自己解释，应用只需把
+需要显示的**数据行下标**交给表格；过滤不改 `rows`，`selected_index()` 仍是
+数据下标。排序与过滤可以同时存在：先按过滤集合建立可见行，再按排序键链排列。
+
+```rust
+let query = "report";
+let visible = rows
+    .iter()
+    .enumerate()
+    .filter(|(_, cells)| cells[0].to_lowercase().contains(query))
+    .map(|(index, _)| index)
+    .collect::<Vec<_>>();
+
+table.set_visible_rows(visible);
+let visible_count = table.visible_len();
+
+// 单行开关适合“隐藏已归档项”这类复选框。
+table.set_row_visible(3, false);
+table.show_all_rows();
+
+// 当前显示顺序（数据下标切片）与单点双向换算。
+let displayed = table.visible_indices().to_vec();
+let data = table.data_index_at(0);
+let position = table.display_index_of(3);
+```
+
+可见行数用 `table.visible_len()`；单行状态用 `table.row_visible(index)` 查询。
+`visible_indices()` 返回按当前排序后的显示顺序排列的数据下标，可直接用于“导出当前
+筛选结果”或批量选择；`data_index_at(display)` 与 `display_index_of(data)` 用于
+单点双向换算。隐藏行或越界数据下标没有显示位置，返回 `None`。
+
+- `set_visible_rows` 对越界或重复下标整次拒绝，现有过滤不变；空集合表示全部隐藏。
+- 全部行可见时会归一化为“无过滤”，`row_filter_active()` 返回 `false`。
+- 被过滤掉的选中行会从选择集合移除；`select(Some(hidden))` 不会留下不可见的选中状态。
+- `set_rows()` 真正替换数据时会清除过滤，避免旧的行下标误伤新数据；只刷新同内容
+  时保持过滤。
+- 所有行都被隐藏时，`visible_len() == 0`，虚拟滚动高度变为 0，但表头仍可排序。
+- 语义属性新增 `visible_rows`，状态新增 `filtered`；`rows` 仍是总行数。
+
+### Table v2：多选
+
+`.multi_select(true)` 开启多选。选择集合保存**数据下标**，排序和过滤都不会让
+选择漂移到别的业务行；行被过滤掉时会自动从集合移除。
+
+```rust
+let mut table = Table::new("mail")
+    .column(TableColumn::flex("主题"))
+    .column(TableColumn::fixed("时间", 140.0))
+    .multi_select(true)
+    .command(Command::app("mail:selection", Json::Null));
+
+// 一次设置多行；越界或隐藏行整次拒绝。
+table.select_many([2, 4, 7]);
+
+assert_eq!(table.selected_indices(), vec![2, 4, 7]);
+assert!(table.is_selected(4));
+let count = table.selection_len();
+```
+
+指针与键盘手势：
+
+| 手势 | 行为 |
+|---|---|
+| 单击 | 替换为单行选择 |
+| `Ctrl+单击` | 切换单行 |
+| `Shift+单击` | 选择锚点到目标行的**可见范围** |
+| `Ctrl+Shift+单击` | 把范围并进现有集合 |
+| `Space` | 切换当前活动行 |
+| `Ctrl+A` | 全选当前可见行 |
+| `Shift+↑/↓/Home/End/PageUp/PageDown` | 扩展可见范围 |
+
+`selected_index()` / `selected` 仍表示**活动行**（键盘焦点和 Shift 锚点），
+多选模式下它可以不在集合里：Ctrl+单击取消选择后焦点仍留在该行，与桌面文件
+列表一致。完整集合用 `selected_indices()`、`is_selected()`、`selection_len()`
+读取，锚点用 `anchor_index()` 查询。`select()` 始终是单选语义；关闭多选会把
+集合收缩到活动行。
+
+无障碍虚拟行现在通过 `Semantics::selected` 报真实选中状态，容器语义新增
+`selected_count` 与 `multi_select`。选择命令保留 `row` 兼容字段，并新增
+`rows` 数组与 `selected_count`，业务一次就能拿到完整集合。
 
 ## 19. 语义色常量
 

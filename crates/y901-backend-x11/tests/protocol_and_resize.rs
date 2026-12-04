@@ -525,9 +525,22 @@ fn present_after_resize_paints_the_new_area() {
     let _ = win.render(&mut tree);
 
     // 回读右下角（新区域）与左上角各一个像素；右下角必须不是"未初始化的 0"。
-    let far = probe
+    // X 服务器会在不同客户端之间交错处理请求：窗口连接上的 ShmPutImage 可能
+    // 还没被处理，探测连接上的 GetImage 就先到了。有限重试让“最终画上”成为
+    // 断言，而不是依赖两个连接的调度顺序。
+    let mut far = probe
         .get_image(wid, 470, 290, 4, 4)
         .expect("GetImage 回读新区域");
+    for _ in 0..49 {
+        assert_eq!(far.0, 24, "回读深度应为 24");
+        if far.1.iter().any(|b| *b != 0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        far = probe
+            .get_image(wid, 470, 290, 4, 4)
+            .expect("GetImage 回读新区域");
+    }
     assert_eq!(far.0, 24, "回读深度应为 24");
     let any_nonzero = far.1.iter().any(|b| *b != 0);
     assert!(

@@ -122,8 +122,8 @@ pub mod prelude {
     pub use crate::runtime::{Host, Options, PlatformRuntime};
     pub use crate::ui::{Color, Constraints, Pos, Rect, Size, TextStyle, UiEvent, UiTree, Widget};
     pub use crate::widgets::{
-        Badge, Button, Checkbox, ComboBox, Image, ProgressBar, RadioGroup, ScrollView, Slider,
-        Spinner, Switch, Tabs, TextArea, TextInput, TextLabel, Tooltip, VerticalList,
+        Badge, Button, Checkbox, ComboBox, FormField, Image, ProgressBar, RadioGroup, ScrollView,
+        Slider, Spinner, Switch, Tabs, TextArea, TextInput, TextLabel, Tooltip, VerticalList,
     };
 }
 
@@ -147,6 +147,8 @@ mod tests {
         // 只验证类型身份：`UiTree` 来自 y901-ui（`y901::ui::UiTree`）。
         fn takes_ui_tree(_t: &UiTree) {}
         let _ = takes_ui_tree;
+        // 表单组合控件也必须能从门面 prelude 直接使用。
+        let _ = FormField::new("prelude.form").child(TextInput::new("prelude.form.input"));
     }
 
     /// **模块别名必须指向同一个 crate**：`y901::ui` 与 `y901_ui` 是同一套类型。

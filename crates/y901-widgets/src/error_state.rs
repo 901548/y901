@@ -257,6 +257,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(4.0, 4.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert!(ctx.commands.is_empty());
@@ -266,6 +267,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(r.x + 4.0, r.y + 4.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(ctx.commands.len(), 1);

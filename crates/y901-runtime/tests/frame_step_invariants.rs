@@ -193,6 +193,7 @@ fn frame_stats_reflect_the_event_batch() {
                         x: 5.0,
                         y: 5.0,
                         button: y901_ui::MouseButton::Left,
+                        mods: Default::default(),
                     }),
                     4 => events.push(RawEvent::Char { c: 'a' }),
                     _ => events.push(RawEvent::SetCursor { x: 3.0, y: 4.0 }),

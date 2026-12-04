@@ -180,6 +180,7 @@ fn request_close_popup_closes_the_open_popup() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(20.0, 20.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(
         tree.popups().len(),
@@ -204,6 +205,7 @@ fn closing_an_unknown_popup_is_harmless() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(20.0, 20.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(tree.popups().len(), 0, "关闭不存在的浮层不应 panic");
 }

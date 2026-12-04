@@ -104,6 +104,7 @@ fn scrollview_child_outside_viewport_is_not_clickable_until_scrolled() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: screen,
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(*clicks.borrow(), 0, "视口外的子节点不应收到点击");
 
@@ -125,6 +126,7 @@ fn scrollview_child_outside_viewport_is_not_clickable_until_scrolled() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: center,
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(*clicks.borrow(), 1, "进入视口后应能点中");
 }

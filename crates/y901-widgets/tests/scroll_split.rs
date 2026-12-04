@@ -152,6 +152,7 @@ fn splitter_drag_changes_pane_sizes() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(120.5, 100.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.dispatch(&UiEvent::MouseMove {
         pos: Pos::new(240.0, 100.0),
@@ -159,6 +160,7 @@ fn splitter_drag_changes_pane_sizes() {
     tree.dispatch(&UiEvent::MouseUp {
         pos: Pos::new(240.0, 100.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.layout(Size::new(400.0, 200.0), &Mono);
 

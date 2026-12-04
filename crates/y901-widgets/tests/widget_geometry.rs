@@ -237,6 +237,7 @@ fn combo_box_keyboard_highlight_is_painted() {
         &UiEvent::MouseDown {
             pos: Pos::new(10.0, 10.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     let mut ctx = EventCtx::new(None, Size::new(200.0, 32.0));
@@ -245,6 +246,7 @@ fn combo_box_keyboard_highlight_is_painted() {
         &UiEvent::MouseUp {
             pos: Pos::new(10.0, 10.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(ctx.popup_requests.len(), 1, "点开下拉应请求 popup");
@@ -315,6 +317,7 @@ fn menu_bar_clears_open_state_on_outside_click() {
         &UiEvent::MouseUp {
             pos: Pos::new(5.0, 5.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert!(bar.active_index().is_some(), "点标题应进入打开态");
@@ -326,6 +329,7 @@ fn menu_bar_clears_open_state_on_outside_click() {
         &UiEvent::MouseUp {
             pos: Pos::new(399.0, 5.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(

@@ -181,6 +181,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(150.0, 150.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert!(ctx.popup_requests.is_empty(), "锚点外不应请求");
@@ -189,6 +190,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(20.0, 20.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(ctx.popup_requests.len(), 1);

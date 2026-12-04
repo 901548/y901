@@ -74,6 +74,7 @@ fn number_input_can_enter_a_negative_number() {
         &UiEvent::MouseDown {
             pos: y901_ui::Pos::new(2.0, 2.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     // 输入 "-5"
@@ -106,6 +107,7 @@ fn number_input_step_notifies_the_app() {
         &UiEvent::MouseDown {
             pos: y901_ui::Pos::new(2.0, 2.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     let mut ctx = EventCtx::new(Some("n".into()), Size::new(120.0, 24.0));

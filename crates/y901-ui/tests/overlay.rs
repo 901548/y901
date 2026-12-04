@@ -225,6 +225,7 @@ fn click_inside_popup_routes_to_it() {
     let res = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(r.x + 5.0, r.y + 5.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert!(res.is_handled(), "浮层内部点击应被它接管");
     assert_eq!(hits.get(), 1);
@@ -244,6 +245,7 @@ fn click_outside_closes_popup() {
     let res = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(5.0, 5.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert!(res.is_handled(), "点外部应被消耗");
     assert!(!tree.has_popup(), "点外部应关闭浮层");

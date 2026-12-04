@@ -287,6 +287,7 @@ fn vk_to_key(vk: u32) -> Key {
         0x1B => Key::Escape,
         0x08 => Key::Backspace,
         0x09 => Key::Tab,
+        0x20 => Key::Char(' '),
         0x2E => Key::Delete,
         0x26 => Key::Up,
         0x28 => Key::Down,
@@ -372,17 +373,18 @@ pub fn take_full_redraw(hwnd: HWND) -> bool {
 ///
 /// 用 `Mutex` 而不是 `AtomicU32`：`CharFilter` 有"取走并清空"的复合语义，
 /// 用原子实现要两次 CAS，容易写错；窗口消息本来就在同一线程串行处理。
-/// 控制键的 VK → 它同时会产生的那个控制字符。
+/// 会在 `WM_KEYDOWN` 之后同时产生 `WM_CHAR` 的键 → 那个字符。
 ///
-/// 只覆盖 `TranslateMessage` 会重发 `WM_CHAR` 的四个键：
-/// Enter(0x0D) / Tab(0x09) / Backspace(0x08) / Escape(0x1B)。
-/// 其它键没有"双写"问题，返回 `None`。
-fn control_char_for_vk(vk: u32) -> Option<char> {
+/// 覆盖 Enter(0x0D) / Tab(0x09) / Backspace(0x08) / Escape(0x1B) 与空格(0x20)。
+/// 前四个是控制字符；空格虽然是可打印字符，但 `vk_to_key` 已经把它映射成
+/// `Key::Char(' ')`，不丢弃紧随的 `WM_CHAR(' ')` 会让文本控件插入两个空格。
+fn duplicate_char_for_vk(vk: u32) -> Option<char> {
     match vk {
         0x0D => Some('\r'),
         0x09 => Some('\t'),
         0x08 => Some('\u{8}'),
         0x1B => Some('\u{1b}'),
+        0x20 => Some(' '),
         _ => None,
     }
 }
@@ -392,8 +394,8 @@ fn control_char_for_vk(vk: u32) -> Option<char> {
 /// 输入：`last_vk`（上一次 WM_KEYDOWN 的键码，0 表示没有）、`c`（WM_CHAR 的字符）。
 /// 返回：`true` = 已由 `WM_KEYDOWN` 处理过，丢弃。
 /// 失败：无（纯判断）。
-fn is_duplicate_control_char(last_vk: u32, c: char) -> bool {
-    control_char_for_vk(last_vk) == Some(c)
+fn is_duplicate_char(last_vk: u32, c: char) -> bool {
+    duplicate_char_for_vk(last_vk) == Some(c)
 }
 
 /// 按键去重的状态机：`WM_KEYDOWN` 记键码，`WM_CHAR` 判断是否重复。
@@ -465,11 +467,13 @@ pub fn handle_wm_msg(
             x: mx,
             y: my,
             button: button_of(msg),
+            mods,
         }),
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => Some(RawEvent::MouseUp {
             x: mx,
             y: my,
             button: button_of(msg),
+            mods,
         }),
         _ => None,
     }
@@ -502,7 +506,7 @@ impl CharFilter {
     /// 无论是否丢弃，键码都会被清空（`WM_CHAR` 只跟随一个 `WM_KEYDOWN`）。
     fn on_char(&mut self, c: char) -> Option<char> {
         let vk = std::mem::take(&mut self.last_vk);
-        if is_duplicate_control_char(vk, c) {
+        if is_duplicate_char(vk, c) {
             None
         } else {
             Some(c)
@@ -1943,13 +1947,13 @@ impl Drop for Window {
 
 #[cfg(test)]
 mod key_filter_tests {
-    use super::{control_char_for_vk, is_duplicate_control_char};
+    use super::{duplicate_char_for_vk, is_duplicate_char};
 
     /// Enter：WM_KEYDOWN(VK_RETURN) 紧接着的 WM_CHAR(0x0D) 必须被丢弃。
     #[test]
     fn enter_key_does_not_double_fire() {
         assert!(
-            is_duplicate_control_char(0x0D, '\r'),
+            is_duplicate_char(0x0D, '\r'),
             "Enter 的 WM_CHAR(\\r) 是重复投递，必须丢弃"
         );
     }
@@ -1957,37 +1961,38 @@ mod key_filter_tests {
     /// Tab：同上（0x09）。
     #[test]
     fn tab_key_does_not_double_fire() {
-        assert!(is_duplicate_control_char(0x09, '\t'));
+        assert!(is_duplicate_char(0x09, '\t'));
     }
 
     /// Backspace / Escape 同样只保留 WM_KEYDOWN 那一次。
     #[test]
     fn backspace_and_escape_do_not_double_fire() {
-        assert!(is_duplicate_control_char(0x08, '\u{8}'));
-        assert!(is_duplicate_control_char(0x1B, '\u{1b}'));
+        assert!(is_duplicate_char(0x08, '\u{8}'));
+        assert!(is_duplicate_char(0x1B, '\u{1b}'));
+        assert!(
+            is_duplicate_char(0x20, ' '),
+            "空格的 WM_CHAR 已由 Key::Char(' ') 处理，必须丢弃"
+        );
     }
 
     /// 可打印字符不受影响：字母键的 WM_CHAR 必须照常投递。
     #[test]
     fn printable_char_still_fires() {
         // 'A' = VK 0x41，WM_CHAR 给 'a'
-        assert!(
-            !is_duplicate_control_char(0x41, 'a'),
-            "字母键的 WM_CHAR 不能被丢弃"
-        );
+        assert!(!is_duplicate_char(0x41, 'a'), "字母键的 WM_CHAR 不能被丢弃");
         // 没有前置 WM_KEYDOWN 时，任何字符都照常投递
-        assert!(!is_duplicate_control_char(0, '\r'));
+        assert!(!is_duplicate_char(0, '\r'));
         // 键码与字符不匹配时不丢弃（例如按 Enter 但 WM_CHAR 是别的字符）
-        assert!(!is_duplicate_control_char(0x0D, 'x'));
+        assert!(!is_duplicate_char(0x0D, 'x'));
     }
 
-    /// 映射表只覆盖四个键，其余返回 None。
+    /// 映射表只覆盖会产生重复文本的键，其余返回 None。
     #[test]
-    fn only_four_control_keys_are_mapped() {
-        assert_eq!(control_char_for_vk(0x0D), Some('\r'));
-        assert_eq!(control_char_for_vk(0x09), Some('\t'));
-        assert_eq!(control_char_for_vk(0x20), None, "空格不是控制键");
-        assert_eq!(control_char_for_vk(0x41), None);
+    fn only_duplicate_char_keys_are_mapped() {
+        assert_eq!(duplicate_char_for_vk(0x0D), Some('\r'));
+        assert_eq!(duplicate_char_for_vk(0x09), Some('\t'));
+        assert_eq!(duplicate_char_for_vk(0x20), Some(' '));
+        assert_eq!(duplicate_char_for_vk(0x41), None);
     }
 }
 
@@ -2497,13 +2502,22 @@ mod device_rebuild_image_tests {
         eprintln!("SKIP: device rebuild image: {reason}");
     }
 
-    fn snapshot_green_pixel(window: &mut Window, tree: &mut UiTree) -> Option<(u8, u8, u8)> {
+    fn snapshot_green_pixel(
+        window: &mut Window,
+        tree: &mut UiTree,
+    ) -> Result<(u8, u8, u8), String> {
         tree.invalidate_all();
         window.request_snapshot();
-        window.render(tree);
-        let (pixels, w, h) = window.take_snapshot()?;
+        window.render_inner(tree, 1)?;
+        let (pixels, w, h) = window
+            .take_snapshot()
+            .ok_or_else(|| "渲染成功但没有产生快照".to_string())?;
         let i = (((h / 2) * w + w / 2) * 4) as usize;
-        Some((pixels[i + 2], pixels[i + 1], pixels[i]))
+        Ok((pixels[i + 2], pixels[i + 1], pixels[i]))
+    }
+
+    fn d3d_device_removed(error: &str) -> bool {
+        error.contains("0x887A0005") || error.contains("DXGI_ERROR_DEVICE_REMOVED")
     }
 
     /// 设备重建后，控件缓存的 `TextureId` 必须仍然有效，图片不能消失。
@@ -2523,15 +2537,24 @@ mod device_rebuild_image_tests {
                 return;
             }
         };
+        if window.backend.is_none() {
+            skip_no_d3d("窗口运行在软渲染模式（Y901_FORCE_SOFT）");
+            return;
+        }
         let mut tree = UiTree::new(Box::new(Scene {
             rect: y901_ui::Rect::ZERO,
             child: Some(Image::from_rgba("green", 2, 2, &[0, 220, 0, 255].repeat(4))),
         }));
         window.resize(&mut tree);
 
-        let before = snapshot_green_pixel(&mut window, &mut tree).unwrap_or_else(|| {
-            panic!("重建前快照失败");
-        });
+        let before = match snapshot_green_pixel(&mut window, &mut tree) {
+            Ok(pixel) => pixel,
+            Err(error) if d3d_device_removed(&error) => {
+                skip_no_d3d(&format!("D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("重建前快照失败：{error}"),
+        };
         assert!(
             before.1 > 180 && before.0 < 40 && before.2 < 40,
             "重建前应看到绿色图片，实际 {before:?}"
@@ -2548,8 +2571,14 @@ mod device_rebuild_image_tests {
             "设备重建后图片条目必须保留（同一 TextureId）"
         );
 
-        let after = snapshot_green_pixel(&mut window, &mut tree)
-            .unwrap_or_else(|| panic!("重建后快照失败"));
+        let after = match snapshot_green_pixel(&mut window, &mut tree) {
+            Ok(pixel) => pixel,
+            Err(error) if d3d_device_removed(&error) => {
+                skip_no_d3d(&format!("设备重建后 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("重建后快照失败：{error}"),
+        };
         assert!(
             after.1 > 180 && after.0 < 40 && after.2 < 40,
             "设备重建后同一 Image 仍应画出绿色（旧实现的缓存 TextureId 会失效），实际 {after:?}"
@@ -2571,6 +2600,10 @@ mod device_rebuild_image_tests {
                 return;
             }
         };
+        if window.backend.is_none() {
+            skip_no_d3d("窗口运行在软渲染模式（Y901_FORCE_SOFT）");
+            return;
+        }
         let hwnd = window.hwnd();
         let (w, h) = window.viewport();
         let backend = window.backend.as_mut().expect("D3D11 后端");

@@ -20,7 +20,7 @@ use crate::encode::{
     WindowClass,
 };
 use crate::gpu::X11GpuBackend;
-use crate::popup_surface::NativePopupSurface;
+use crate::popup_surface::{NativePopupSurface, PopupInput};
 
 use crate::keys::{keysym_to_key, modifiers_from_state, Keymap};
 use crate::X11Event;
@@ -875,6 +875,13 @@ impl X11Window {
             .is_some_and(NativePopupSurface::pointer_grabbed)
     }
 
+    /// 当前原生弹层是否持有键盘抓取（诊断 / 真 X server 测试用）。
+    pub fn native_popup_keyboard_grabbed_for_test(&self) -> bool {
+        self.popup_surface
+            .as_ref()
+            .is_some_and(NativePopupSurface::keyboard_grabbed)
+    }
+
     /// 同步 `UiTree` 请求的原生表面：无请求则销毁；id 变化则重建；
     /// 同一浮层则跟随位置，并在 `repaint` 或刚创建时重画。
     fn sync_native_popup(&mut self, tree: &mut UiTree, repaint: bool) {
@@ -1677,6 +1684,64 @@ impl X11Window {
         };
     }
 
+    /// 把上一次按键交给 IME 过滤；返回 `true` 表示 IME 已消费。
+    ///
+    /// 主连接与原生弹层连接共用这一路径：keycode / state 是服务器全局语义，
+    /// 即使事件来自弹层，也必须先经过同一个 IBus 上下文。
+    fn filter_ime_key(&mut self, keycode: u8, state: u16) -> bool {
+        let (plain, shifted) = self.keymap.plain_and_shift(keycode);
+        let shift = state & 1 != 0;
+        let Some(ks) = (if shift { shifted.or(plain) } else { plain }) else {
+            return false;
+        };
+        if !self.ime_focused {
+            self.ime.focus_in();
+            self.ime_focused = true;
+        }
+        self.ime.filter_key(
+            crate::keys::ibus_keyval(ks),
+            keycode as u32,
+            crate::keys::ibus_state(state),
+        ) == crate::ime::KeyOutcome::Consumed
+    }
+
+    /// 把 keycode/state 映射为框架按键事件。
+    ///
+    /// `allow_fullscreen_escape` 只对主窗口为真；弹层里的 Esc 应交给控件
+    /// （关菜单），不能触发全屏退出。
+    fn map_key_event(
+        &mut self,
+        pressed: bool,
+        keycode: u8,
+        state: u16,
+        allow_fullscreen_escape: bool,
+    ) -> Option<RawEvent> {
+        let (plain, shifted) = self.keymap.plain_and_shift(keycode);
+        let shift = state & 1 != 0;
+        let ks = if shift { shifted.or(plain) } else { plain }?;
+        let key = keysym_to_key(ks)?;
+        if pressed {
+            let repeat = self.note_key_press(keycode);
+            // borderless fullscreen 没有标题栏与关闭按钮，必须给用户一条出路。
+            // 只在主窗口且全屏下生效；普通窗口/弹层里的 Esc 仍是普通按键。
+            if allow_fullscreen_escape && self.fullscreen && key == Key::Escape {
+                self.want_exit_fs.set(true);
+                return None;
+            }
+            Some(RawEvent::KeyDown {
+                key,
+                mods: modifiers_from_state(state),
+                repeat,
+            })
+        } else {
+            self.note_key_release(keycode);
+            Some(RawEvent::KeyUp {
+                key,
+                mods: modifiers_from_state(state),
+            })
+        }
+    }
+
     fn map_event(&mut self, ev: &X11Event) -> Option<RawEvent> {
         Some(match ev {
             // Expose 只告诉你"哪块需要重绘"，不是尺寸变化。
@@ -1717,34 +1782,7 @@ impl X11Window {
                 keycode,
                 state,
                 ..
-            } => {
-                let (plain, shifted) = self.keymap.plain_and_shift(*keycode);
-                let shift = state & 1 != 0;
-                let ks = if shift { shifted.or(plain) } else { plain }?;
-                let key = keysym_to_key(ks)?;
-                if *pressed {
-                    let repeat = self.note_key_press(*keycode);
-                    // borderless fullscreen 没有标题栏与关闭按钮，必须给用户一条出路。
-                    // 与 Win32 一致：**只在全屏下**生效；普通窗口的 Esc 仍作为普通按键上报。
-                    if self.fullscreen && key == Key::Escape {
-                        // 全屏下 Esc = **退出全屏**（标题栏由 WM 恢复），不再关窗。
-                        // `translate` 是 `&self`，所以用全局标志，由 `wait_events` 消费。
-                        self.want_exit_fs.set(true);
-                        return None;
-                    }
-                    RawEvent::KeyDown {
-                        key,
-                        mods: modifiers_from_state(*state),
-                        repeat,
-                    }
-                } else {
-                    self.note_key_release(*keycode);
-                    RawEvent::KeyUp {
-                        key,
-                        mods: modifiers_from_state(*state),
-                    }
-                }
-            }
+            } => return self.map_key_event(*pressed, *keycode, *state, true),
             X11Event::Button {
                 pressed,
                 button,
@@ -1779,12 +1817,14 @@ impl X11Window {
                         x,
                         y,
                         button: mouse_button,
+                        mods: modifiers_from_state(*state),
                     }
                 } else {
                     RawEvent::MouseUp {
                         x,
                         y,
                         button: mouse_button,
+                        mods: modifiers_from_state(*state),
                     }
                 }
             }
@@ -1883,6 +1923,10 @@ impl EventSource for X11Window {
                                     self.ime.focus_out();
                                     self.ime_focused = false;
                                 }
+                                // 失焦期间收不到 KeyRelease（Alt-Tab、原生弹层关闭等），
+                                // 必须清掉按下位，否则回到窗口后的第一次按键会被误判为 repeat。
+                                self.pressed_keys.fill(false);
+                                self.last_release = None;
                                 // 与 Win32 一致：主窗口失焦即关闭原生弹层，
                                 // 不把“用户切到别的应用”误留在屏幕上。
                                 self.dismiss_native_popups = true;
@@ -1909,23 +1953,8 @@ impl EventSource for X11Window {
                             ..
                         } = e
                         {
-                            // 取 keysym：与 map_event 同一套（Shift 时用第 1 列）
-                            let (plain, shifted) = self.keymap.plain_and_shift(*keycode);
-                            let shift = state & 1 != 0;
-                            if let Some(ks) = if shift { shifted.or(plain) } else { plain } {
-                                // 首次收到按键时告知 IME “我们有焦点”（只发一次）
-                                if !self.ime_focused {
-                                    self.ime.focus_in();
-                                    self.ime_focused = true;
-                                }
-                                let outcome = self.ime.filter_key(
-                                    crate::keys::ibus_keyval(ks),
-                                    *keycode as u32,
-                                    crate::keys::ibus_state(*state),
-                                );
-                                if outcome == crate::ime::KeyOutcome::Consumed {
-                                    continue;
-                                }
+                            if self.filter_ime_key(*keycode, *state) {
+                                continue;
                             }
                         }
                         if let Some(raw) = self.map_event(e) {
@@ -1936,9 +1965,30 @@ impl EventSource for X11Window {
                     push_ime_events(&mut self.ime, &mut out);
                     // 原生弹层是独立连接：主连接空闲时也必须轮询它，否则
                     // 菜单/下拉里的鼠标事件永远进不了主树。
-                    if let Some(surface) = self.popup_surface.as_mut() {
-                        match surface.poll() {
-                            Ok(events) => out.extend(events),
+                    let popup_poll = self.popup_surface.as_mut().map(NativePopupSurface::poll);
+                    if let Some(result) = popup_poll {
+                        match result {
+                            Ok(inputs) => {
+                                for input in inputs {
+                                    match input {
+                                        PopupInput::Raw(raw) => out.push(raw),
+                                        PopupInput::Key {
+                                            pressed,
+                                            keycode,
+                                            state,
+                                        } => {
+                                            if pressed && self.filter_ime_key(keycode, state) {
+                                                continue;
+                                            }
+                                            if let Some(raw) =
+                                                self.map_key_event(pressed, keycode, state, false)
+                                            {
+                                                out.push(raw);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             Err(error) => {
                                 eprintln!("[y901] X11 原生弹层事件读取失败：{error}");
                                 self.popup_surface = None;

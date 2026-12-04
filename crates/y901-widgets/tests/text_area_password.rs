@@ -203,6 +203,7 @@ fn password_relayout_and_hit_testing_use_mask_width_not_plaintext_width() {
         &UiEvent::MouseDown {
             pos: Pos::new(20.0, 12.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(

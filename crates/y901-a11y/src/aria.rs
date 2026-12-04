@@ -123,6 +123,7 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "combobox" => "combobox",
         "image" => "img",
         "alert" => "alert",
+        "form_field" => "group",
         // 未知角色落到 "generic"：ARIA 里没有 "unknown"，generic 是最保守的选择。
         _ => "generic",
     }
@@ -168,6 +169,12 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     }
     if sem.disabled {
         out.push(("aria-disabled".into(), "true".into()));
+    }
+    if sem.required == Some(true) {
+        out.push(("aria-required".into(), "true".into()));
+    }
+    if sem.invalid == Some(true) {
+        out.push(("aria-invalid".into(), "true".into()));
     }
     if let Some(checked) = sem.checked {
         out.push(("aria-checked".into(), checked.to_string()));
@@ -375,6 +382,7 @@ mod tests {
         assert_eq!(aria_role(Role("tab")), "tab");
         assert_eq!(aria_role(Role("listbox")), "listbox");
         assert_eq!(aria_role(Role("option")), "option");
+        assert_eq!(aria_role(Role::FORM_FIELD), "group");
     }
 
     #[test]
@@ -433,9 +441,26 @@ mod tests {
         let a = to_aria_tree(&n).expect("tree");
         assert_eq!(a.attr("aria-checked"), None);
         assert_eq!(a.attr("aria-expanded"), None);
+        assert_eq!(a.attr("aria-required"), None);
+        assert_eq!(a.attr("aria-invalid"), None);
         assert_eq!(a.attr("aria-live"), None);
         assert_eq!(a.attr("aria-modal"), None);
         assert_eq!(a.attr("data-y901-actions"), None);
+    }
+
+    #[test]
+    fn required_and_invalid_map_to_aria() {
+        let mut n = node("email", "text_input");
+        n.semantics = n.semantics.required(true).invalid(true);
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-required"), Some("true"));
+        assert_eq!(a.attr("aria-invalid"), Some("true"));
+
+        let mut valid = node("name", "text_input");
+        valid.semantics = valid.semantics.required(false).invalid(false);
+        let a = to_aria_tree(&valid).expect("tree");
+        assert_eq!(a.attr("aria-required"), None);
+        assert_eq!(a.attr("aria-invalid"), None);
     }
 
     #[test]

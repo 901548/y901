@@ -16,7 +16,8 @@ use y901_backend_x11::conn::{Connection, PointerGrabStatus, PUT_IMAGE_MAX_BYTES}
 use y901_backend_x11::encode::{
     encode_change_property, encode_create_gc, encode_create_window, encode_destroy_window,
     encode_intern_atom, encode_map_window, encode_send_event, encode_set_input_focus,
-    encode_set_selection_owner, CreateWindowArgs, GcMask, PropMode, ValueMask, WindowClass,
+    encode_set_selection_owner, synth_key_event, CreateWindowArgs, GcMask, PropMode, ValueMask,
+    WindowClass,
 };
 use y901_backend_x11::window::{CreateArgs, X11Window};
 use y901_backend_x11::X11Event;
@@ -93,6 +94,23 @@ fn connect() -> (std::sync::MutexGuard<'static, ()>, Connection) {
         }
     }
     panic!("连接失败：{last}");
+}
+
+fn set_input_focus(sender: &mut Connection, wid: u32) {
+    sender
+        .send(&encode_set_input_focus(wid, 2, 0))
+        .expect("发 SetInputFocus");
+    sender.flush().expect("flush SetInputFocus");
+    let errors = sender.sync().expect("sync SetInputFocus");
+    assert!(errors.is_empty(), "SetInputFocus 报错：{errors:?}");
+}
+
+fn send_key_press(sender: &mut Connection, wid: u32, keycode: u8) {
+    let ev = synth_key_event(wid, keycode, 0, 0, 0, true);
+    sender
+        .send(&encode_send_event(wid, 1, &ev))
+        .expect("发送 KeyPress");
+    sender.flush().expect("flush KeyPress");
 }
 
 /// 建窗用的软光栅器：文字要真画，所以给一个真实存在的字体。
@@ -724,11 +742,13 @@ fn wheel_and_side_buttons_map_without_spurious_mouse_events() {
                 x: 12.0,
                 y: 34.0,
                 button: y901_ui::MouseButton::Left,
+                mods: Default::default(),
             },
             RawEvent::MouseUp {
                 x: 12.0,
                 y: 34.0,
                 button: y901_ui::MouseButton::Left,
+                mods: Default::default(),
             },
         ],
         "4/5 release 与 8/9 侧键不得产生 MouseUp/MouseDown；滚轮步长应为 120"
@@ -797,16 +817,8 @@ fn focus_in_and_out_update_ime_state_without_raw_events() {
 
     let mut sender = Connection::connect(&d).expect("发送端连接");
     let root = sender.info().root;
-    let mut focus = |wid: u32| {
-        sender
-            .send(&encode_set_input_focus(wid, 2, 0))
-            .expect("发 SetInputFocus");
-        sender.flush().expect("flush");
-        let errors = sender.sync().expect("sync");
-        assert!(errors.is_empty(), "SetInputFocus 报错：{errors:?}");
-    };
 
-    focus(w.wid);
+    set_input_focus(&mut sender, w.wid);
     let mut unexpected = Vec::new();
     for _ in 0..50 {
         for event in w.poll(20) {
@@ -824,7 +836,27 @@ fn focus_in_and_out_update_ime_state_without_raw_events() {
         "FocusIn 不应变成 RawEvent：{unexpected:?}"
     );
 
-    focus(root);
+    // 失焦时若某个键仍处于按下状态，服务器不会补发 KeyRelease；重新聚焦后
+    // 第一次按下必须仍是 repeat=false，不能被陈旧按下位污染。
+    let km = w.keymap().clone();
+    let kc = (km.first_keycode..=km.first_keycode.saturating_add(200))
+        .find(|kc| km.keysym(*kc, 0) == Some(0x20))
+        .expect("键盘表里应有空格键");
+    send_key_press(&mut sender, w.wid, kc);
+    let mut first_repeat = None;
+    for _ in 0..20 {
+        for event in w.poll(20) {
+            if let RawEvent::KeyDown { repeat, .. } = event {
+                first_repeat = Some(repeat);
+            }
+        }
+        if first_repeat.is_some() {
+            break;
+        }
+    }
+    assert_eq!(first_repeat, Some(false), "首次按下必须是 repeat=false");
+
+    set_input_focus(&mut sender, root);
     let mut unexpected = Vec::new();
     for _ in 0..50 {
         for event in w.poll(20) {
@@ -840,6 +872,33 @@ fn focus_in_and_out_update_ime_state_without_raw_events() {
     assert!(
         unexpected.is_empty(),
         "FocusOut 不应变成 RawEvent：{unexpected:?}"
+    );
+
+    set_input_focus(&mut sender, w.wid);
+    for _ in 0..50 {
+        let _ = w.poll(20);
+        if w.ime_focused() {
+            break;
+        }
+    }
+    assert!(w.ime_focused(), "重新聚焦后应恢复 IME 焦点");
+
+    send_key_press(&mut sender, w.wid, kc);
+    let mut second_repeat = None;
+    for _ in 0..20 {
+        for event in w.poll(20) {
+            if let RawEvent::KeyDown { repeat, .. } = event {
+                second_repeat = Some(repeat);
+            }
+        }
+        if second_repeat.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        second_repeat,
+        Some(false),
+        "失焦前的按下状态不能泄漏到重新聚焦后的第一次按键"
     );
     eprintln!("[x11] FocusIn/FocusOut → IME 焦点状态切换通过（未泄漏 RawEvent）");
 }
@@ -1945,10 +2004,21 @@ fn native_popup_opens_routes_mouse_and_cleans_up() {
         window.native_popup_pointer_grabbed_for_test(),
         "原生弹层打开后应抓取指针"
     );
+    assert!(
+        window.native_popup_keyboard_grabbed_for_test(),
+        "原生弹层打开后应抓取键盘"
+    );
     assert_eq!(
         observer.grab_pointer(window.wid).expect("观察连接请求抓取"),
         PointerGrabStatus::AlreadyGrabbed,
         "第二个客户端不能抢走弹层指针抓取"
+    );
+    assert_eq!(
+        observer
+            .grab_keyboard(window.wid)
+            .expect("观察连接请求键盘抓取"),
+        PointerGrabStatus::AlreadyGrabbed,
+        "第二个客户端不能抢走弹层键盘抓取"
     );
 
     // 从独立连接查询几何：弹层左上角应精确落在主窗口客户区 (rect.x, rect.y)。
@@ -1976,7 +2046,8 @@ fn native_popup_opens_routes_mouse_and_cleans_up() {
                 RawEvent::MouseDown {
                     x,
                     y,
-                    button: MouseButton::Left
+                    button: MouseButton::Left,
+                    ..
                 } if (*x - expected.0).abs() < 0.5 && (*y - expected.1).abs() < 0.5
             )
         }) {
@@ -2000,7 +2071,8 @@ fn native_popup_opens_routes_mouse_and_cleans_up() {
                 RawEvent::MouseUp {
                     x,
                     y,
-                    button: MouseButton::Left
+                    button: MouseButton::Left,
+                    ..
                 } if (*x - expected.0).abs() < 0.5 && (*y - expected.1).abs() < 0.5
             )
         }) {
@@ -2027,7 +2099,8 @@ fn native_popup_opens_routes_mouse_and_cleans_up() {
                 RawEvent::MouseDown {
                     x,
                     y,
-                    button: MouseButton::Left
+                    button: MouseButton::Left,
+                    ..
                 } if (*x - outside.0).abs() < 0.5 && (*y - outside.1).abs() < 0.5
             )
         }) {
@@ -2044,6 +2117,56 @@ fn native_popup_opens_routes_mouse_and_cleans_up() {
         .send(&encode_send_event(popup_wid, 0, &outside_release))
         .expect("发送弹层外 ButtonRelease");
     observer.flush().expect("flush 弹层外 ButtonRelease");
+
+    // 键盘抓取后按键先到弹层连接；弹层交回 keycode/state，主窗口用同一张
+    // keymap 翻译成 RawEvent，不能因为换了连接就丢失按键。
+    let kc = (window.keymap().first_keycode..=window.keymap().first_keycode.saturating_add(200))
+        .find(|kc| window.keymap().keysym(*kc, 0) == Some(0x61))
+        .expect("键盘表里应有 'a'");
+    let key_press = synth_key_event(popup_wid, kc, 0, 10, 12, true);
+    observer
+        .send(&encode_send_event(popup_wid, 0x0000_0001, &key_press))
+        .expect("发送弹层 KeyPress");
+    observer.flush().expect("flush 弹层 KeyPress");
+    let mut key_down = false;
+    for _ in 0..20 {
+        let events = window.poll(50);
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                RawEvent::KeyDown {
+                    key: y901_ui::Key::Char('a'),
+                    ..
+                }
+            )
+        }) {
+            key_down = true;
+            break;
+        }
+    }
+    assert!(key_down, "弹层按键必须回灌为主窗口 KeyDown('a')");
+    let key_release = synth_key_event(popup_wid, kc, 0, 10, 12, false);
+    observer
+        .send(&encode_send_event(popup_wid, 0x0000_0002, &key_release))
+        .expect("发送弹层 KeyRelease");
+    observer.flush().expect("flush 弹层 KeyRelease");
+    let mut key_up = false;
+    for _ in 0..20 {
+        let events = window.poll(50);
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                RawEvent::KeyUp {
+                    key: y901_ui::Key::Char('a'),
+                    ..
+                }
+            )
+        }) {
+            key_up = true;
+            break;
+        }
+    }
+    assert!(key_up, "弹层释放必须回灌为主窗口 KeyUp('a')");
 
     // 主窗口先拿到焦点，再切给 root，真实 X server 会依次投递 FocusIn / FocusOut。
     // `after_frame` 只关闭离开主窗口的原生浮层，不误伤仍在窗口内的 Overlay。
@@ -2092,13 +2215,33 @@ fn native_popup_opens_routes_mouse_and_cleans_up() {
     }
     assert!(released, "弹层销毁时必须释放它持有的指针抓取");
     observer.ungrab_pointer().expect("观察连接释放指针抓取");
-    eprintln!("[x11] 原生弹层：几何 / 指针抓取 / 内外输入回灌 / 失焦关闭 / 关闭清理均通过");
+    let mut keyboard_released = false;
+    for _ in 0..20 {
+        match observer
+            .grab_keyboard(window.wid)
+            .expect("关闭弹层后观察连接请求键盘抓取")
+        {
+            PointerGrabStatus::Success => {
+                keyboard_released = true;
+                break;
+            }
+            PointerGrabStatus::AlreadyGrabbed => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            status => panic!("关闭弹层后的键盘抓取状态异常：{status:?}"),
+        }
+    }
+    assert!(keyboard_released, "弹层销毁时必须释放它持有的键盘抓取");
+    observer.ungrab_keyboard().expect("观察连接释放键盘抓取");
+    eprintln!(
+        "[x11] 原生弹层：几何 / 指针与键盘抓取 / 内外鼠标与按键回灌 / 失焦关闭 / 关闭清理均通过"
+    );
 }
 
-/// 指针已被其他客户端抓取时，原生弹层仍必须可用：只跳过全局抓取，
-/// 不把整个弹层回退成窗口内 Overlay。
+/// 指针/键盘已被其他客户端抓取时，原生弹层仍必须可用：只跳过对应抓取，
+/// 不把整个弹层回退成窗口内 Overlay；外部释放后两路都应自动恢复。
 #[test]
-fn native_popup_degrades_when_pointer_is_already_grabbed() {
+fn native_popup_degrades_when_pointer_and_keyboard_are_grabbed() {
     let (_g, mut observer) = connect();
     let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
     let mut window = create_window_retry(&d, W, H, "native popup grab conflict");
@@ -2111,6 +2254,13 @@ fn native_popup_degrades_when_pointer_is_already_grabbed() {
         observer.grab_pointer(window.wid).expect("观察连接抢占指针"),
         PointerGrabStatus::Success,
         "前置条件：观察连接必须先拿到指针抓取"
+    );
+    assert_eq!(
+        observer
+            .grab_keyboard(window.wid)
+            .expect("观察连接抢占键盘"),
+        PointerGrabStatus::Success,
+        "前置条件：观察连接必须先拿到键盘抓取"
     );
 
     let mut tree = UiTree::new(Box::new(PopupTestRoot { rect: Rect::ZERO }));
@@ -2138,15 +2288,22 @@ fn native_popup_degrades_when_pointer_is_already_grabbed() {
         !window.native_popup_pointer_grabbed_for_test(),
         "抓取冲突时弹层必须如实报告未持有抓取"
     );
+    assert!(
+        !window.native_popup_keyboard_grabbed_for_test(),
+        "键盘抓取冲突时弹层必须如实报告未持有抓取"
+    );
 
     observer.ungrab_pointer().expect("观察连接释放指针抓取");
+    observer.ungrab_keyboard().expect("观察连接释放键盘抓取");
     let errors = observer.sync().expect("sync UngrabPointer");
     assert!(errors.is_empty(), "UngrabPointer 报错：{errors:?}");
 
     let mut recovered = false;
     for _ in 0..100 {
         let _ = window.poll(0);
-        if window.native_popup_pointer_grabbed_for_test() {
+        if window.native_popup_pointer_grabbed_for_test()
+            && window.native_popup_keyboard_grabbed_for_test()
+        {
             recovered = true;
             break;
         }
@@ -2154,14 +2311,21 @@ fn native_popup_degrades_when_pointer_is_already_grabbed() {
     }
     assert!(
         recovered,
-        "外部抓取释放后，弹层应在退避重试中重新取得指针抓取"
+        "外部抓取释放后，弹层应在退避重试中重新取得指针与键盘抓取"
     );
     assert_eq!(
         observer
             .grab_pointer(window.wid)
             .expect("观察连接再次请求抓取"),
         PointerGrabStatus::AlreadyGrabbed,
-        "恢复后弹层必须重新持有抓取"
+        "恢复后弹层必须重新持有指针抓取"
     );
-    eprintln!("[x11] 原生弹层：抓取冲突降级后可在外部释放时恢复");
+    assert_eq!(
+        observer
+            .grab_keyboard(window.wid)
+            .expect("观察连接再次请求键盘抓取"),
+        PointerGrabStatus::AlreadyGrabbed,
+        "恢复后弹层必须重新持有键盘抓取"
+    );
+    eprintln!("[x11] 原生弹层：指针与键盘抓取冲突降级后可在外部释放时恢复");
 }

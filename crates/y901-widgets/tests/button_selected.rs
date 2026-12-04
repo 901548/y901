@@ -130,6 +130,7 @@ fn button_selected_overrides_hovered_and_pressed() {
         &UiEvent::MouseDown {
             pos: Pos::new(10.0, 10.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     let mut rec2 = Rec {
@@ -240,6 +241,7 @@ fn event_result_still_handled_when_selected() {
         &UiEvent::MouseDown {
             pos: Pos::new(10.0, 10.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert!(r != EventResult::Ignored, "选中态不影响点击响应");

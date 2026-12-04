@@ -11,10 +11,23 @@
 //! 为什么不存数据：早期的 `ListView` 存 `RowData { cells, icon }`，
 //! 那是"文件表格"这一个业务的形状。聊天气泡、图片流、日志行
 //! 都装不进去。现在框架只提供"**第 i 行在这个矩形里，你自己画**"。
+//!
+//! 多选：`.multi_select(true)` 开启后，指针支持 `Ctrl+单击` 切换、
+//! `Shift+单击` 选择锚点范围、`Ctrl+Shift+单击` 追加范围；键盘支持
+//! `Space` 切换活动行、`Ctrl+A` 全选、`Shift+方向键/Home/End/PageUp/PageDown`
+//! 扩展范围。集合用 `selected_indices()` / `is_selected()` / `selection_len()`
+//! 读取，变化回调是 `on_selection_changed`。
+//!
+//! 过滤：应用先用 `set_visible_rows()` / `set_row_visible()` 告诉框架哪些
+//! **数据下标**需要显示；列表只重排显示位置，不改业务数据。选中集合始终保存
+//! 数据下标，过滤隐藏行会被自动清空。`data_index_at()` / `display_index_of()`
+//! 提供显示位置与数据下标之间的换算。
+
+use std::collections::BTreeSet;
 
 use y901_ui::{
-    Constraints, EventCtx, EventPhase, EventResult, FlexItem, InputKind, Pos, Rect, RenderCtx,
-    Role, Semantics, Size, State, TextMetrics, UiEvent, Widget,
+    Constraints, EventCtx, EventPhase, EventResult, FlexItem, InputKind, Modifiers, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, UiEvent, Widget,
 };
 
 use crate::scroll::Scrollbar;
@@ -23,6 +36,9 @@ use crate::scroll::Scrollbar;
 ///
 /// 框架已经把 `ctx` 裁剪到可见区，回调里只需直接画。
 pub type RowPainter = Box<dyn FnMut(usize, Rect, &mut dyn RenderCtx)>;
+
+/// 选择集合变化回调的内部存储类型。
+type SelectionChanged = Box<dyn FnMut(Option<usize>, Vec<usize>)>;
 
 const BAR_WIDTH: f32 = 6.0;
 
@@ -36,6 +52,12 @@ pub struct ListView {
     row_height: f32,
     /// 总行数（由调用方告知，框架不存数据）。
     len: usize,
+    /// 行过滤掩码（按数据下标）；`None` = 全部可见。
+    row_filter: Option<Vec<bool>>,
+    /// 显示顺序：显示下标 -> 数据下标，只含可见行且按数据下标升序。
+    order: Vec<usize>,
+    /// 当前可见行数（`order` 的缓存）。
+    visible_count: usize,
     offset: f32,
     viewport: Rect,
     inner: Rect,
@@ -44,8 +66,17 @@ pub struct ListView {
     bar: Scrollbar,
     arranged_rows: usize,
     selected: Option<usize>,
+    /// 多选集合（数据下标；过滤不会改变集合里的行标识）。
+    selection: BTreeSet<usize>,
+    /// Shift 范围选择的锚点。
+    anchor: Option<usize>,
+    /// 是否允许一次选择多行。
+    multi_select: bool,
     hovered: Option<usize>,
     on_select: Option<Box<dyn FnMut(usize)>>,
+    /// 选择集合变化回调：`(活动行, 完整集合)`。活动行可以不在集合里
+    /// （Ctrl+单击取消选择后焦点仍留在该行）。
+    on_selection_changed: Option<SelectionChanged>,
     stick_to_bottom: bool,
     stick_armed: bool,
     painter: Option<RowPainter>,
@@ -85,6 +116,9 @@ impl ListView {
             key,
             row_height: row_height.max(1.0),
             len: 0,
+            row_filter: None,
+            order: Vec::new(),
+            visible_count: 0,
             offset: 0.0,
             viewport: Rect::ZERO,
             inner: Rect::ZERO,
@@ -92,8 +126,12 @@ impl ListView {
             show_bar: false,
             arranged_rows: 0,
             selected: None,
+            selection: BTreeSet::new(),
+            anchor: None,
+            multi_select: false,
             hovered: None,
             on_select: None,
+            on_selection_changed: None,
             stick_to_bottom: false,
             stick_armed: false,
             painter: None,
@@ -129,38 +167,68 @@ impl ListView {
         }
     }
 
-    /// 重算前缀和（长度 `len + 1`）。
+    /// 重算显示顺序与前缀和（`prefix` 长度 `visible_count + 1`）。
+    ///
+    /// `order` 只含可见行，按数据下标升序；没有过滤时就是 `0..len`。
     fn ensure_prefix(&mut self) {
-        if !self.prefix_dirty && self.prefix.len() == self.len + 1 {
+        if !self.prefix_dirty
+            && self.prefix.len() == self.visible_count + 1
+            && self.order.len() == self.visible_count
+        {
             return;
         }
+        self.order.clear();
+        self.order.reserve(self.visible_count);
+        match &self.row_filter {
+            Some(mask) => {
+                for (row, visible) in mask.iter().copied().enumerate().take(self.len) {
+                    if visible {
+                        self.order.push(row);
+                    }
+                }
+            }
+            None => self.order.extend(0..self.len),
+        }
+        self.visible_count = self.order.len();
+
         self.prefix.clear();
-        self.prefix.reserve(self.len + 1);
+        self.prefix.reserve(self.visible_count + 1);
         let mut acc = 0.0;
         self.prefix.push(0.0);
-        for i in 0..self.len {
-            acc += self.row_height_at(i);
+        for display in 0..self.visible_count {
+            let row = self.order[display];
+            acc += self.row_height_at(row);
             self.prefix.push(acc);
         }
         self.prefix_dirty = false;
     }
 
-    /// 第 `index` 行顶部相对于内容顶部的偏移。
-    fn row_top(&self, index: usize) -> f32 {
-        self.prefix.get(index).copied().unwrap_or_else(|| {
-            if index >= self.len {
-                self.prefix.last().copied().unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        })
+    /// 数据下标在显示顺序中的位置；隐藏行或越界返回 `None`。
+    ///
+    /// 只读版本依赖 `order` 已经由布局/过滤更新；不会触发重算。
+    fn display_of(&self, row: usize) -> Option<usize> {
+        if !self.row_visible(row) || self.order.len() != self.visible_count {
+            return None;
+        }
+        if self.row_filter.is_none() && self.order.len() == self.len {
+            return (row < self.len).then_some(row);
+        }
+        self.order.binary_search(&row).ok()
     }
 
-    /// 用二分搜索把"内容坐标 y"换成行下标。
+    /// 第 `row` 个数据行顶部相对于内容顶部的偏移。
+    fn row_top(&self, row: usize) -> f32 {
+        match self.display_of(row) {
+            Some(display) => self.prefix.get(display).copied().unwrap_or(0.0),
+            None => self.prefix.last().copied().unwrap_or(0.0),
+        }
+    }
+
+    /// 用二分搜索把"内容坐标 y"换成数据下标。
     ///
     /// 返回：`None` = 超出内容范围。
     fn index_at_content_y(&self, y: f32) -> Option<usize> {
-        if y < 0.0 || self.len == 0 {
+        if y < 0.0 || self.visible_count == 0 {
             return None;
         }
         let total = self.prefix.last().copied().unwrap_or(0.0);
@@ -169,7 +237,7 @@ impl ListView {
         }
         // 找第一个 prefix[i+1] > y 的 i
         let mut lo = 0usize;
-        let mut hi = self.len;
+        let mut hi = self.visible_count;
         while lo < hi {
             let mid = (lo + hi) / 2;
             if self.prefix[mid + 1] <= y {
@@ -178,12 +246,16 @@ impl ListView {
                 hi = mid;
             }
         }
-        Some(lo)
+        self.order.get(lo).copied()
     }
 
     /// 设置总行数（构建器版）。
     pub fn len(mut self, n: usize) -> Self {
         self.len = n;
+        self.row_filter = None;
+        self.order.clear();
+        self.visible_count = n;
+        self.prefix_dirty = true;
         self
     }
 
@@ -193,19 +265,132 @@ impl ListView {
             return false;
         }
         self.len = n;
-        // 选中项必须夹进新长度：否则 `selected_index()` 报一个不存在的行，
-        // 语义面与 `state("selected", …)` 一起说谎，`invalidate_row` 静默无效。
-        if let Some(i) = self.selected {
-            if i >= n {
-                self.selected = None;
-            }
-        }
+        // `set_len` 表示调用方换了一份数据；旧过滤掩码的行下标记已无法信任。
+        // 需要继续过滤时在设置新长度后重新调用 `set_visible_rows()`。
+        self.row_filter = None;
+        self.visible_count = n;
         self.prefix_dirty = true;
         self.ensure_prefix();
+        // 选中项、集合与锚点都必须夹进新长度：否则 `selected_index()` 报一个
+        // 不存在的行，语义面与 `state("selected", …)` 一起说谎，
+        // `invalidate_row` 静默无效。
+        self.normalize_selection();
         self.offset = self.offset.clamp(0.0, self.max_offset());
         if self.stick_armed {
             self.offset = self.max_offset();
         }
+        true
+    }
+
+    /// 设置可见数据行集合（程序化过滤）。
+    ///
+    /// - 传入的是**数据下标**，不是显示位置；
+    /// - 空集合表示全部隐藏；
+    /// - 任一越界或重复下标会整次拒绝，现有过滤保持不变；
+    /// - 传入全部行等价于 [`ListView::show_all_rows`]；
+    /// - 过滤变化会清空被隐藏的选中行 / 锚点 / 悬停行，并把滚动位置归零。
+    pub fn set_visible_rows(&mut self, rows: impl IntoIterator<Item = usize>) -> bool {
+        let mut mask = vec![false; self.len];
+        for row in rows {
+            if row >= self.len || mask[row] {
+                return false;
+            }
+            mask[row] = true;
+        }
+        self.apply_row_filter(Self::normalized_row_filter(mask))
+    }
+
+    /// 当前可见数据下标，按显示顺序排列；无过滤时就是 `0..len`。
+    pub fn visible_indices(&mut self) -> &[usize] {
+        self.ensure_prefix();
+        &self.order
+    }
+
+    /// 第 `display` 个显示行对应的数据下标；越界返回 `None`。
+    pub fn data_index_at(&mut self, display: usize) -> Option<usize> {
+        self.ensure_prefix();
+        self.order.get(display).copied()
+    }
+
+    /// 数据下标在当前显示顺序中的位置；隐藏行或越界返回 `None`。
+    pub fn display_index_of(&mut self, data_index: usize) -> Option<usize> {
+        if !self.row_visible(data_index) {
+            return None;
+        }
+        self.ensure_prefix();
+        if self.row_filter.is_none() {
+            return Some(data_index);
+        }
+        self.order.binary_search(&data_index).ok()
+    }
+
+    /// 设置单个数据行的可见性；越界或状态未变化时返回 `false`。
+    pub fn set_row_visible(&mut self, row: usize, visible: bool) -> bool {
+        if row >= self.len || self.row_visible(row) == visible {
+            return false;
+        }
+        let mut mask = match &self.row_filter {
+            Some(mask) => mask.clone(),
+            None => vec![true; self.len],
+        };
+        mask[row] = visible;
+        self.apply_row_filter(Self::normalized_row_filter(mask))
+    }
+
+    /// 清除行过滤，恢复全部数据行可见。
+    pub fn show_all_rows(&mut self) -> bool {
+        self.apply_row_filter(None)
+    }
+
+    /// 当前是否启用了行过滤。
+    pub fn row_filter_active(&self) -> bool {
+        self.row_filter.is_some()
+    }
+
+    /// 某个数据行当前是否可见；越界返回 `false`。
+    pub fn row_visible(&self, row: usize) -> bool {
+        row < self.len
+            && self
+                .row_filter
+                .as_ref()
+                .is_none_or(|mask| mask.get(row).copied().unwrap_or(false))
+    }
+
+    /// 当前可见行数（受行过滤影响）。
+    pub fn visible_len(&self) -> usize {
+        self.visible_count
+    }
+
+    /// 全部可见的掩码归一化为 `None`，避免“名义上过滤、实际全显示”的状态
+    /// 让语义树与调试工具误以为用户正在筛选。
+    fn normalized_row_filter(mask: Vec<bool>) -> Option<Vec<bool>> {
+        if mask.iter().all(|visible| *visible) {
+            None
+        } else {
+            Some(mask)
+        }
+    }
+
+    /// 应用一份新的行过滤并同步所有派生状态。
+    fn apply_row_filter(&mut self, next: Option<Vec<bool>>) -> bool {
+        if next == self.row_filter {
+            return false;
+        }
+        self.row_filter = next;
+        self.visible_count = match &self.row_filter {
+            Some(mask) => mask.iter().filter(|visible| **visible).count(),
+            None => self.len,
+        };
+        self.prefix_dirty = true;
+        self.ensure_prefix();
+        self.offset = 0.0;
+        if self.stick_armed {
+            self.offset = self.max_offset();
+        }
+        if self.hovered.is_some_and(|row| !self.row_visible(row)) {
+            self.hovered = None;
+        }
+        self.normalize_selection();
         true
     }
 
@@ -282,6 +467,9 @@ impl ListView {
 
     /// 滚到指定行（尽量让它在可见区顶部）。
     pub fn scroll_to_row(&mut self, index: usize) -> bool {
+        if !self.row_visible(index) {
+            return false;
+        }
         let target = self.row_top(index).min(self.max_offset()).max(0.0);
         if (self.offset - target).abs() < 0.01 {
             return false;
@@ -294,7 +482,7 @@ impl ListView {
     ///
     /// 用于配合 `UiTree::invalidate_rect()` 做**单行**标脏。
     pub fn row_rect(&self, index: usize) -> Option<Rect> {
-        if index >= self.len {
+        if !self.row_visible(index) {
             return None;
         }
         let y = self.inner.y + self.row_top(index) - self.offset;
@@ -313,9 +501,16 @@ impl ListView {
         self.row_rect(index)
     }
 
-    /// 当前可见的行区间 `[start, end)`。
+    /// 当前可见的**显示区间** `[start, end)`。
+    ///
+    /// 过滤开启后显示下标不再等于数据下标；用 [`ListView::data_index_at`]
+    /// 换算成需要绘制/读取的数据行。
     pub fn visible_range(&self) -> std::ops::Range<usize> {
-        if self.len == 0 || self.inner.h <= 0.0 || self.prefix.len() != self.len + 1 {
+        if self.visible_count == 0
+            || self.inner.h <= 0.0
+            || self.prefix.len() != self.visible_count + 1
+            || self.order.len() != self.visible_count
+        {
             return 0..0;
         }
         let Some(first) = self.index_at_content_y(self.offset.max(0.0)) else {
@@ -323,11 +518,16 @@ impl ListView {
             return 0..0;
         };
         let bottom = self.offset + self.inner.h;
-        let mut end = first;
-        while end < self.len && self.prefix[end] < bottom {
+        // `index_at_content_y` 返回数据下标；二分回显示位置用于区间推进。
+        let first_display = self
+            .order
+            .binary_search(&first)
+            .unwrap_or_else(|_| first.min(self.visible_count.saturating_sub(1)));
+        let mut end = first_display;
+        while end < self.visible_count && self.prefix[end] < bottom {
             end += 1;
         }
-        first..end
+        first_display..end
     }
 
     /// 设置迪归属的 flex 参数。
@@ -336,21 +536,151 @@ impl ListView {
         self
     }
 
-    /// 设置选中行。
+    /// 设置选中行（构建器版）。
+    ///
+    /// 这是**单选**入口：会把选择集合收缩到这一行。
     pub fn selected(mut self, index: Option<usize>) -> Self {
         self.selected = index;
+        self.selection = index.into_iter().collect();
+        self.anchor = index;
         self
     }
 
     /// 选中回调（应用层自己决定含义）。
+    ///
+    /// 只报**活动行**。多选时完整集合请用 [`ListView::on_selection_changed`]。
     pub fn on_row_selected(mut self, f: impl FnMut(usize) + 'static) -> Self {
         self.on_select = Some(Box::new(f));
         self
     }
 
-    /// 当前选中行。
+    /// 选择集合变化回调：`(活动行, 完整集合)`。
+    ///
+    /// 指针选择、`Space`、`Ctrl+A` 与 `Shift` 范围扩展都会触发；纯键盘上下移动
+    /// 也会触发（集合随活动行替换）。`select` / `select_many` 等程序化调用
+    /// 不触发回调，避免应用在初始化时收到伪事件。
+    pub fn on_selection_changed(
+        mut self,
+        f: impl FnMut(Option<usize>, Vec<usize>) + 'static,
+    ) -> Self {
+        self.on_selection_changed = Some(Box::new(f));
+        self
+    }
+
+    /// 当前活动行（多选模式下它可能不在选择集合里）。
     pub fn selected_index(&self) -> Option<usize> {
         self.selected
+    }
+
+    /// 以编程方式单选一行；越界会被忽略并清空选择。
+    ///
+    /// 与 [`ListView::select_many`] 不同，本方法始终是单选语义；多选模式下
+    /// 也会清掉其它已选行。返回选择是否真的变化。
+    pub fn select(&mut self, index: Option<usize>) -> bool {
+        let index = index.filter(|i| self.row_visible(*i));
+        let selection: BTreeSet<usize> = index.into_iter().collect();
+        if self.selected == index && self.selection == selection && self.anchor == index {
+            return false;
+        }
+        self.selected = index;
+        self.selection = selection;
+        self.anchor = index;
+        self.scroll_selected_into_view();
+        true
+    }
+
+    /// 开启/关闭多选（构建器版）。
+    pub fn multi_select(mut self, enabled: bool) -> Self {
+        self.set_multi_select(enabled);
+        self
+    }
+
+    /// 开启/关闭多选；返回状态是否真的变化。
+    ///
+    /// 关闭多选时选择集合收缩为当前活动行，避免留下用户看不见的多选状态。
+    pub fn set_multi_select(&mut self, enabled: bool) -> bool {
+        if self.multi_select == enabled {
+            return false;
+        }
+        self.multi_select = enabled;
+        if enabled {
+            if self.anchor.is_none() {
+                self.anchor = self.selected;
+            }
+        } else {
+            self.selection = self.selected.into_iter().collect();
+            self.anchor = self.selected;
+        }
+        true
+    }
+
+    /// 当前是否处于多选模式。
+    pub fn is_multi_select(&self) -> bool {
+        self.multi_select
+    }
+
+    /// Shift 范围选择的锚点。
+    pub fn anchor_index(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    /// 全部已选行（升序）。
+    pub fn selected_indices(&self) -> Vec<usize> {
+        self.selection.iter().copied().collect()
+    }
+
+    /// 某行是否在当前选择集合里。
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selection.contains(&index)
+    }
+
+    /// 已选行数量。
+    pub fn selection_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// 用一组行下标替换选择集合。
+    ///
+    /// - 空集合等价于 [`ListView::clear_selection`]；
+    /// - 任一越界或当前不可见的下标会整次拒绝，现有选择保持不变；
+    /// - 重复下标会被忽略；
+    /// - 单选模式下传入多于一行同样整次拒绝；
+    /// - 活动行优先保持当前活动行，否则取集合中的最小下标。
+    pub fn select_many(&mut self, rows: impl IntoIterator<Item = usize>) -> bool {
+        let mut next = BTreeSet::new();
+        for row in rows {
+            if !self.row_visible(row) {
+                return false;
+            }
+            next.insert(row);
+        }
+        if !self.multi_select && next.len() > 1 {
+            return false;
+        }
+        self.ensure_prefix();
+        let active = self
+            .selected
+            .filter(|row| next.contains(row))
+            .or_else(|| self.order.iter().copied().find(|row| next.contains(row)));
+        if self.selection == next && self.selected == active && self.anchor == active {
+            return false;
+        }
+        self.selection = next;
+        self.selected = active;
+        self.anchor = active;
+        self.scroll_selected_into_view();
+        true
+    }
+
+    /// 清空活动行与选择集合。
+    pub fn clear_selection(&mut self) -> bool {
+        if self.selected.is_none() && self.selection.is_empty() && self.anchor.is_none() {
+            return false;
+        }
+        self.selected = None;
+        self.selection.clear();
+        self.anchor = None;
+        true
     }
 
     /// 解析合成行 id（`<id>#item<index>`）。
@@ -374,12 +704,19 @@ impl ListView {
 
     /// 内容总高度（解析值）。
     pub fn content_height(&self) -> f32 {
-        if self.prefix.len() == self.len + 1 {
+        if self.prefix.len() == self.visible_count + 1 && self.order.len() == self.visible_count {
             self.prefix.last().copied().unwrap_or(0.0)
         } else if let Some(p) = &self.row_height_provider {
-            (0..self.len).map(|i| p(i).max(1.0)).sum()
+            if self.order.len() == self.visible_count {
+                self.order.iter().copied().map(|row| p(row).max(1.0)).sum()
+            } else {
+                (0..self.len)
+                    .filter(|row| self.row_visible(*row))
+                    .map(|row| p(row).max(1.0))
+                    .sum()
+            }
         } else {
-            self.len as f32 * self.row_height
+            self.visible_count as f32 * self.row_height
         }
     }
 
@@ -418,6 +755,149 @@ impl ListView {
         let y = pos.y - self.inner.y + self.offset;
         self.index_at_content_y(y)
     }
+
+    /// 修复选择集合、活动行与锚点之间的派生关系。
+    fn normalize_selection(&mut self) {
+        self.ensure_prefix();
+        let rows_len = self.len;
+        let filter = &self.row_filter;
+        self.selection.retain(|row| {
+            *row < rows_len
+                && filter
+                    .as_ref()
+                    .is_none_or(|mask| mask.get(*row).copied().unwrap_or(false))
+        });
+        if self.selected.is_some_and(|row| !self.row_visible(row)) {
+            self.selected = None;
+        }
+        if self.anchor.is_some_and(|row| !self.row_visible(row)) {
+            self.anchor = None;
+        }
+        if !self.multi_select && self.selection.len() > 1 {
+            let keep = self
+                .selected
+                .filter(|row| self.selection.contains(row))
+                .or_else(|| self.selection.iter().copied().next());
+            self.selection = keep.into_iter().collect();
+        }
+        if self.selected.is_none() && !self.selection.is_empty() {
+            self.selected = self
+                .order
+                .iter()
+                .copied()
+                .find(|row| self.selection.contains(row));
+        }
+        if self.anchor.is_none() {
+            self.anchor = self.selected;
+        }
+    }
+
+    /// 把活动行滚进可见区。
+    fn scroll_selected_into_view(&mut self) -> bool {
+        let Some(selected) = self.selected.filter(|row| self.row_visible(*row)) else {
+            return false;
+        };
+        self.ensure_prefix();
+        let top = self.row_top(selected);
+        let bottom = top + self.row_height_at(selected);
+        if top < self.offset {
+            return self.set_offset(top);
+        }
+        if bottom > self.offset + self.inner.h {
+            return self.set_offset(bottom - self.inner.h);
+        }
+        false
+    }
+
+    /// Ctrl+单击 / Space：切换一行，活动行始终落到这一行。
+    fn toggle_row_selection(&mut self, index: usize) -> bool {
+        if !self.row_visible(index) {
+            return false;
+        }
+        if !self.selection.remove(&index) {
+            self.selection.insert(index);
+        }
+        self.selected = Some(index);
+        self.anchor = Some(index);
+        self.scroll_selected_into_view();
+        true
+    }
+
+    /// Shift+单击 / Shift+方向键：选择锚点到目标的连续范围。
+    ///
+    /// `additive` 为 `true` 时（Ctrl+Shift）把范围并进现有集合。
+    fn select_range_to(&mut self, target: usize, additive: bool) -> bool {
+        if !self.row_visible(target) {
+            return false;
+        }
+        self.ensure_prefix();
+        let anchor = self
+            .anchor
+            .filter(|row| self.row_visible(*row))
+            .or_else(|| self.selected.filter(|row| self.row_visible(*row)));
+        let Some(anchor) = anchor else {
+            return self.select(Some(target));
+        };
+        let (Some(anchor_display), Some(target_display)) =
+            (self.display_of(anchor), self.display_of(target))
+        else {
+            return self.select(Some(target));
+        };
+        let (lower, upper) = if anchor_display <= target_display {
+            (anchor_display, target_display)
+        } else {
+            (target_display, anchor_display)
+        };
+        let range: BTreeSet<usize> = self.order[lower..=upper].iter().copied().collect();
+        let mut selection = if additive {
+            self.selection.clone()
+        } else {
+            BTreeSet::new()
+        };
+        selection.extend(range);
+        if self.selection == selection
+            && self.selected == Some(target)
+            && self.anchor == Some(anchor)
+        {
+            return false;
+        }
+        self.selection = selection;
+        self.selected = Some(target);
+        self.anchor = Some(anchor);
+        self.scroll_selected_into_view();
+        true
+    }
+
+    /// 指针点击 → 选择语义。
+    ///
+    /// 单选模式忽略修饰键；多选模式：无修饰替换、Ctrl 切换、Shift 范围、
+    /// Ctrl+Shift 把范围并进现有集合。
+    fn apply_pointer_selection(&mut self, target: usize, modifiers: Modifiers) -> bool {
+        if !self.multi_select {
+            return self.select(Some(target));
+        }
+        if modifiers.shift {
+            self.select_range_to(target, modifiers.ctrl)
+        } else if modifiers.ctrl {
+            self.toggle_row_selection(target)
+        } else {
+            self.select(Some(target))
+        }
+    }
+
+    fn notify_active(&mut self, index: usize) {
+        if let Some(callback) = self.on_select.as_mut() {
+            callback(index);
+        }
+    }
+
+    fn notify_selection_changed(&mut self) {
+        let active = self.selected;
+        let rows: Vec<usize> = self.selection.iter().copied().collect();
+        if let Some(callback) = self.on_selection_changed.as_mut() {
+            callback(active, rows);
+        }
+    }
 }
 
 impl Widget for ListView {
@@ -437,7 +917,7 @@ impl Widget for ListView {
     ///
     /// 之前是默认 `false` —— 键盘用户 Tab 不到列表，也就选不了任何一行。
     fn focusable(&self) -> bool {
-        self.len > 0
+        self.visible_count > 0
     }
 
     fn role(&self) -> Role {
@@ -454,6 +934,7 @@ impl Widget for ListView {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
+        self.normalize_selection();
         // 动态行高需要在布局前就知道内容高度
         self.ensure_prefix();
         c.constrain(Size::new(c.max.w, c.max.h))
@@ -465,6 +946,7 @@ impl Widget for ListView {
         _m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
+        self.normalize_selection();
         self.ensure_prefix();
         self.viewport = rect;
         self.show_bar = self.content_height() > rect.h;
@@ -529,13 +1011,16 @@ impl Widget for ListView {
                 ctx.release_pointer_capture();
                 EventResult::Redraw
             }
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown { pos, modifiers, .. } => {
                 if let Some(index) = self.row_at(*pos) {
-                    self.selected = Some(index);
-                    if let Some(cb) = self.on_select.as_mut() {
-                        cb(index);
-                    }
-                    return EventResult::Relayout;
+                    let changed = self.apply_pointer_selection(index, *modifiers);
+                    self.notify_active(index);
+                    self.notify_selection_changed();
+                    return if changed {
+                        EventResult::Relayout
+                    } else {
+                        EventResult::Handled
+                    };
                 }
                 EventResult::Ignored
             }
@@ -548,71 +1033,122 @@ impl Widget for ListView {
                     EventResult::Ignored
                 }
             }
-            // **键盘选择**：`↑/↓` 移动、`Home/End` 到首/末、`PageUp/PageDown` 翻页；
-            // `Enter` 确认（与点击同一条副作用）。
+            // **键盘选择**：`↑/↓` 移动、`Home/End` 到首/末、`PageUp/PageDown`
+            // 翻页；`Enter` 确认。多选模式下 `Space` 切换活动行、`Ctrl+A`
+            // 全选，`Shift+方向键/Home/End/PageUp/PageDown` 扩展范围，
+            // `Ctrl+Shift+方向键` 把范围并进现有集合。
             //
             // 之前 `ListView` **完全不处理键盘**：能点击选中，键盘却毫无反应，
             // 且 `focusable()` 为 false —— 连焦点都拿不到。
-            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers }
-                if *modifiers == y901_ui::Modifiers::default() =>
-            {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 use y901_ui::Key;
                 let repeat = matches!(event, UiEvent::KeyRepeat { .. });
-                if self.len == 0 {
+                self.ensure_prefix();
+                if self.visible_count == 0 {
                     return EventResult::Ignored;
                 }
-                let last = self.len - 1;
+                let last = self.visible_count - 1;
+                let first_visible = self.order[0];
+                let selected_display = self.selected.and_then(|row| self.display_of(row));
                 let page = ((self.inner.h / self.row_height).floor() as usize).max(1);
-                let target = match key {
-                    Key::Down => Some(match self.selected {
+
+                // Ctrl+A 全选。长按不能反复触发。
+                if self.multi_select && modifiers.ctrl && matches!(key, Key::Char('a' | 'A')) {
+                    if repeat {
+                        return EventResult::Handled;
+                    }
+                    let active = self
+                        .selected
+                        .filter(|row| self.row_visible(*row))
+                        .unwrap_or(first_visible);
+                    let all: BTreeSet<usize> = self.order.iter().copied().collect();
+                    if self.selection == all && self.selected == Some(active) {
+                        return EventResult::Handled;
+                    }
+                    self.selection = all;
+                    self.selected = Some(active);
+                    self.anchor = Some(active);
+                    self.notify_selection_changed();
+                    return EventResult::Relayout;
+                }
+
+                // Space 切换活动行；长按不能反复切换。
+                if self.multi_select && *key == Key::Char(' ') && !modifiers.ctrl && !modifiers.alt
+                {
+                    if repeat {
+                        return EventResult::Handled;
+                    }
+                    let target = self
+                        .selected
+                        .filter(|row| self.row_visible(*row))
+                        .unwrap_or(first_visible);
+                    self.toggle_row_selection(target);
+                    self.notify_active(target);
+                    self.notify_selection_changed();
+                    return EventResult::Redraw;
+                }
+
+                if *key == Key::Enter {
+                    // 长按回车不能反复触发确认回调。
+                    if repeat {
+                        return EventResult::Handled;
+                    }
+                    // 回车 = 确认当前选中项（与鼠标点击同一条副作用：`on_select` 回调）
+                    if let Some(i) = self.selected {
+                        if let Some(cb) = self.on_select.as_mut() {
+                            cb(i);
+                        }
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Ignored;
+                }
+
+                // Alt 组合键留给外层/平台快捷键，列表不抢。
+                if modifiers.alt {
+                    return EventResult::Ignored;
+                }
+
+                let target_display = match key {
+                    Key::Down => Some(match selected_display {
                         Some(i) => (i + 1).min(last),
                         None => 0,
                     }),
-                    Key::Up => Some(match self.selected {
+                    Key::Up => Some(match selected_display {
                         Some(i) => i.saturating_sub(1),
                         None => 0,
                     }),
                     Key::Home => Some(0),
                     Key::End => Some(last),
-                    Key::PageDown => Some(match self.selected {
+                    Key::PageDown => Some(match selected_display {
                         Some(i) => (i + page).min(last),
                         None => 0,
                     }),
-                    Key::PageUp => Some(match self.selected {
+                    Key::PageUp => Some(match selected_display {
                         Some(i) => i.saturating_sub(page),
                         None => 0,
                     }),
-                    Key::Enter => {
-                        // 长按回车不能反复触发确认回调。
-                        if repeat {
-                            return EventResult::Handled;
-                        }
-                        // 回车 = 确认当前选中项（与鼠标点击同一条副作用：`on_select` 回调）
-                        if let Some(i) = self.selected {
-                            if let Some(cb) = self.on_select.as_mut() {
-                                cb(i);
-                            }
-                            return EventResult::Redraw;
-                        }
-                        return EventResult::Ignored;
-                    }
                     _ => None,
                 };
-                let Some(next) = target else {
+                let Some(target_display) = target_display else {
                     return EventResult::Ignored;
                 };
+                let Some(next) = self.order.get(target_display).copied() else {
+                    return EventResult::Handled;
+                };
+
+                if self.multi_select && modifiers.shift {
+                    if self.select_range_to(next, modifiers.ctrl) {
+                        self.notify_selection_changed();
+                        return EventResult::Relayout;
+                    }
+                    return EventResult::Handled;
+                }
+
                 if self.selected == Some(next) {
                     return EventResult::Handled;
                 }
-                self.selected = Some(next);
-                // 键盘操作必须看得见结果：把选中行滚进视口
-                let top = next as f32 * self.row_height;
-                let bottom = top + self.row_height;
-                if top < self.offset {
-                    self.set_offset(top);
-                } else if bottom > self.offset + self.inner.h {
-                    self.set_offset(bottom - self.inner.h);
-                }
+                self.select(Some(next));
+                self.notify_selection_changed();
                 EventResult::Relayout
             }
             UiEvent::Wheel { pos, delta, .. } => {
@@ -638,22 +1174,21 @@ impl Widget for ListView {
             }
             UiEvent::Action { name, args } if name == "select_row" => {
                 let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.len {
+                if index < 0.0 {
                     return EventResult::Ignored;
                 }
                 let index = index as usize;
-                self.selected = Some(index);
-                if let Some(cb) = self.on_select.as_mut() {
-                    cb(index);
+                if !self.row_visible(index) {
+                    return EventResult::Ignored;
                 }
-                let top = index as f32 * self.row_height;
-                let bottom = top + self.row_height;
-                if top < self.offset {
-                    self.set_offset(top);
-                } else if bottom > self.offset + self.inner.h {
-                    self.set_offset(bottom - self.inner.h);
+                let changed = self.select(Some(index));
+                self.notify_active(index);
+                self.notify_selection_changed();
+                if changed {
+                    EventResult::Relayout
+                } else {
+                    EventResult::Handled
                 }
-                EventResult::Relayout
             }
             _ => EventResult::Ignored,
         }
@@ -667,7 +1202,10 @@ impl Widget for ListView {
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
         use y901_ui::{Role, Semantics};
         let mut out = Vec::new();
-        for i in self.visible_range() {
+        for display in self.visible_range() {
+            let Some(i) = self.order.get(display).copied() else {
+                continue;
+            };
             let Some(r) = self.row_rect(i) else {
                 continue;
             };
@@ -677,16 +1215,14 @@ impl Widget for ListView {
                 .map(|labeler| labeler(i))
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| format!("第 {} 项", i + 1));
-            let mut sem = Semantics::default()
+            let sem = Semantics::default()
                 .exposed(true)
                 .label(label)
                 .action("select_row")
                 .prop("index", i.to_string())
-                .prop("posinset", (i + 1).to_string())
-                .prop("setsize", self.len.to_string());
-            if self.selected == Some(i) {
-                sem = sem.state("selected", i as u32);
-            }
+                .prop("posinset", (display + 1).to_string())
+                .prop("setsize", self.visible_count.to_string())
+                .selected(self.selection.contains(&i));
             out.push(y901_ui::NodeInfo {
                 id: format!("{}#item{}", self.id, i),
                 role: Role::LIST_ITEM,
@@ -701,7 +1237,9 @@ impl Widget for ListView {
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
-        self.virtual_row(target).map(|_| self.id.clone())
+        self.virtual_row(target)
+            .filter(|row| self.row_visible(*row))
+            .map(|_| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
@@ -724,11 +1262,14 @@ impl Widget for ListView {
         let sel_bg = ctx.theme().style(Role::LIST, State::Focused).bg;
         let hov_bg = ctx.theme().style(Role::LIST, State::Hovered).bg;
         let mut painter = self.painter.take();
-        for index in range {
+        for display in range {
+            let Some(index) = self.order.get(display).copied() else {
+                continue;
+            };
             let Some(rect) = self.row_rect(index) else {
                 continue;
             };
-            if Some(index) == self.selected {
+            if self.selection.contains(&index) {
                 ctx.fill_rect(rect, sel_bg);
             } else if Some(index) == self.hovered {
                 ctx.fill_rect(rect, hov_bg);
@@ -751,16 +1292,24 @@ impl Widget for ListView {
             .action_spec_named("scroll_to_ratio", InputKind::Number, "ratio")
             .action_spec_named("select_row", InputKind::Number, "index")
             .state("rows", self.len as u32)
+            .state("visible_rows", self.visible_count as u32)
+            .state("filtered", self.row_filter.is_some())
             .state("offset", self.offset)
             .state("arranged", self.arranged_rows as u32)
             .state("first_visible", visible.start as u32)
+            .state("multi_select", self.multi_select)
+            .state("selected_count", self.selection.len() as u32)
             .state(
                 "selected",
                 self.selected.map(|i| i as u32).unwrap_or(u32::MAX),
             );
         // 活动后代 = 选中行（与 `a11y_virtual_children` 合成的项 id 同构）。
-        // 无选中时不写悬空 id：ARIA 映射会丢弃它，但语义层仍会留下一个不存在的引用。
-        if let Some(i) = self.selected {
+        // 无选中或选中行滚出可见区时不写悬空 id：ARIA 映射会丢弃它，
+        // 但语义层仍会留下一个不存在的引用。
+        if let Some(i) = self.selected.filter(|i| {
+            self.display_of(*i)
+                .is_some_and(|display| visible.contains(&display))
+        }) {
             sem = sem.active_descendant(format!("{}#item{}", self.id, i));
         }
         sem
@@ -770,7 +1319,7 @@ impl Widget for ListView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use y901_ui::{layout::LayoutCache, TextStyle, UiTree};
 
@@ -793,6 +1342,31 @@ mod tests {
             .len(n)
             .painter(move |_i, _r, _ctx| painted.set(painted.get() + 1))
             .flex_item(FlexItem::fill())
+    }
+
+    fn layout_five_rows(list: &mut ListView) {
+        let mut cache = LayoutCache::new();
+        list.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        list.arrange(Rect::new(0.0, 0.0, 300.0, 100.0), &Mono, &mut cache);
+    }
+
+    fn mouse_down(list: &mut ListView, ctx: &mut EventCtx, y: f32, modifiers: Modifiers) {
+        let _ = list.event(
+            ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(10.0, y),
+                button: y901_ui::MouseButton::Left,
+                modifiers,
+            },
+        );
+    }
+
+    fn press(list: &mut ListView, ctx: &mut EventCtx, key: y901_ui::Key, modifiers: Modifiers) {
+        let _ = list.event(ctx, &UiEvent::Key { key, modifiers });
     }
 
     #[test]
@@ -1058,6 +1632,454 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "setsize" && v == "4"),
             "读屏器需要 setsize 才知道列表总项数"
+        );
+    }
+
+    #[test]
+    fn multi_select_api_replaces_toggles_and_validates_rows() {
+        let mut list = ListView::new("list", 20.0).len(5);
+        assert!(!list.is_multi_select());
+        assert!(!list.select_many([0, 2]), "单选模式下多行集合必须整次拒绝");
+        assert!(list.select_many([1]));
+        assert_eq!(list.selected_index(), Some(1));
+
+        assert!(list.set_multi_select(true));
+        assert!(list.is_multi_select());
+        assert!(list.select_many([0, 2, 4]));
+        assert_eq!(list.selected_indices(), vec![0, 2, 4]);
+        assert_eq!(list.selection_len(), 3);
+        assert_eq!(list.selected_index(), Some(0), "活动行优先取集合首行");
+        assert_eq!(list.anchor_index(), Some(0));
+        assert!(list.is_selected(2));
+
+        assert!(!list.select_many([0, 9]), "越界下标必须整次拒绝");
+        assert_eq!(list.selected_indices(), vec![0, 2, 4], "失败调用不改变集合");
+
+        assert!(list.set_multi_select(false));
+        assert_eq!(list.selected_indices(), vec![0], "关闭多选收缩到活动行");
+        assert!(!list.set_multi_select(false), "重复关闭不应报告变化");
+
+        assert!(list.clear_selection());
+        assert_eq!(list.selected_index(), None);
+        assert!(list.selected_indices().is_empty());
+        assert!(!list.clear_selection());
+    }
+
+    #[test]
+    fn multi_select_pointer_modifiers_use_anchor_range() {
+        let mut list = ListView::new("list", 20.0).len(5).multi_select(true);
+        layout_five_rows(&mut list);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        mouse_down(&mut list, &mut ctx, 30.0, Modifiers::default());
+        assert_eq!(list.selected_indices(), vec![1]);
+        assert_eq!(list.anchor_index(), Some(1));
+
+        mouse_down(&mut list, &mut ctx, 70.0, ctrl);
+        assert_eq!(list.selected_indices(), vec![1, 3]);
+        assert_eq!(list.anchor_index(), Some(3));
+
+        mouse_down(&mut list, &mut ctx, 90.0, shift);
+        assert_eq!(list.selected_indices(), vec![3, 4], "Shift 按锚点范围替换");
+        assert_eq!(list.selected_index(), Some(4));
+        assert_eq!(list.anchor_index(), Some(3), "范围选择不移动锚点");
+
+        mouse_down(&mut list, &mut ctx, 10.0, ctrl_shift);
+        assert_eq!(
+            list.selected_indices(),
+            vec![0, 1, 2, 3, 4],
+            "Ctrl+Shift 把范围并进现有集合"
+        );
+        assert_eq!(list.selected_index(), Some(0));
+
+        mouse_down(&mut list, &mut ctx, 90.0, ctrl);
+        assert_eq!(list.selected_indices(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            list.selected_index(),
+            Some(4),
+            "Ctrl 取消选择后活动行仍留在该行"
+        );
+        assert!(!list.is_selected(4));
+    }
+
+    #[test]
+    fn multi_select_keyboard_space_select_all_and_shift_extension() {
+        let mut list = ListView::new("list", 20.0).len(5).multi_select(true);
+        layout_five_rows(&mut list);
+        assert!(list.select(Some(0)));
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        press(&mut list, &mut ctx, y901_ui::Key::Char('a'), ctrl);
+        assert_eq!(list.selected_indices(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(list.selected_index(), Some(0));
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Char(' '),
+            Modifiers::default(),
+        );
+        assert_eq!(list.selected_indices(), vec![1, 2, 3, 4]);
+        assert_eq!(list.selected_index(), Some(0), "Space 切换后焦点不跳行");
+
+        press(&mut list, &mut ctx, y901_ui::Key::Down, shift);
+        assert_eq!(list.selected_indices(), vec![0, 1], "Shift+↓ 扩展范围");
+        assert_eq!(list.selected_index(), Some(1));
+
+        press(&mut list, &mut ctx, y901_ui::Key::Down, ctrl_shift);
+        assert_eq!(
+            list.selected_indices(),
+            vec![0, 1, 2],
+            "Ctrl+Shift+↓ 把范围并进集合"
+        );
+        assert_eq!(list.selected_index(), Some(2));
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Down,
+            Modifiers::default(),
+        );
+        assert_eq!(list.selected_indices(), vec![3], "无修饰键移动替换为单选");
+        assert_eq!(list.selected_index(), Some(3));
+    }
+
+    #[test]
+    fn multi_select_semantics_and_callbacks_report_the_whole_set() {
+        let active = Rc::new(Cell::new(usize::MAX));
+        let changed = Rc::new(RefCell::new(Vec::<(Option<usize>, Vec<usize>)>::new()));
+        let active_cb = active.clone();
+        let changed_cb = changed.clone();
+        let mut list = ListView::new("list", 20.0)
+            .len(5)
+            .multi_select(true)
+            .on_row_selected(move |index| active_cb.set(index))
+            .on_selection_changed(move |index, rows| {
+                changed_cb.borrow_mut().push((index, rows));
+            });
+        layout_five_rows(&mut list);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        mouse_down(&mut list, &mut ctx, 50.0, Modifiers::default());
+        mouse_down(
+            &mut list,
+            &mut ctx,
+            10.0,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(active.get(), 0, "on_row_selected 报活动行");
+        let events = changed.borrow();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], (Some(2), vec![2]));
+        assert_eq!(events[1], (Some(0), vec![0, 2]));
+        drop(events);
+
+        let sem = list.semantics();
+        assert_eq!(
+            sem.state.get("selected_count").and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+        assert_eq!(
+            sem.state.get("multi_select").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            sem.active_descendant.as_deref(),
+            Some("list#item0"),
+            "活动项应指向当前活动行"
+        );
+
+        let rows = list.a11y_virtual_children();
+        let selected = |index: usize| {
+            rows.iter()
+                .find(|node| node.id == format!("list#item{index}"))
+                .and_then(|node| node.semantics.selected)
+                .unwrap_or(false)
+        };
+        assert!(selected(0));
+        assert!(!selected(1));
+        assert!(selected(2));
+    }
+
+    #[test]
+    fn active_descendant_is_cleared_when_the_active_row_scrolls_out() {
+        let mut list = ListView::new("list", 20.0).len(100);
+        layout_five_rows(&mut list);
+        assert!(list.select(Some(50)));
+        assert_eq!(
+            list.semantics().active_descendant.as_deref(),
+            Some("list#item50")
+        );
+        assert!(list.scroll_to_row(0));
+        assert!(
+            list.semantics().active_descendant.is_none(),
+            "活动行滚出可见区后不得留下悬空引用"
+        );
+    }
+
+    #[test]
+    fn filter_maps_display_positions_to_data_rows() {
+        let mut list = ListView::new("list", 20.0).len(5);
+        layout_five_rows(&mut list);
+
+        assert!(list.set_visible_rows([1, 3, 4]));
+        assert!(list.row_filter_active());
+        assert_eq!(list.row_count(), 5, "总行数不变");
+        assert_eq!(list.visible_len(), 3);
+        assert_eq!(list.visible_indices(), &[1, 3, 4]);
+        assert_eq!(list.data_index_at(0), Some(1));
+        assert_eq!(list.data_index_at(1), Some(3));
+        assert_eq!(list.data_index_at(3), None);
+        assert_eq!(list.display_index_of(4), Some(2));
+        assert_eq!(list.display_index_of(2), None, "隐藏行没有显示位置");
+        assert_eq!(list.display_index_of(99), None);
+
+        layout_five_rows(&mut list);
+        assert_eq!(list.visible_range(), 0..3);
+        assert_eq!(list.content_height(), 60.0);
+        assert_eq!(
+            list.row_rect(3),
+            Some(Rect::new(0.0, 20.0, 300.0, 20.0)),
+            "显示顺序决定几何，数据下标 3 在第二个显示位置"
+        );
+        assert_eq!(list.row_rect(2), None, "隐藏行不可见");
+        assert_eq!(list.row_at(Pos::new(10.0, 25.0)), Some(3));
+        assert_eq!(list.row_at(Pos::new(10.0, 45.0)), Some(4));
+        assert_eq!(list.row_at(Pos::new(10.0, 65.0)), None);
+    }
+
+    #[test]
+    fn filter_rejects_invalid_sets_and_normalizes_single_row_toggles() {
+        let mut list = ListView::new("list", 20.0).len(5);
+        layout_five_rows(&mut list);
+
+        assert!(!list.set_visible_rows([0, 9]), "越界下标整次拒绝");
+        assert!(!list.row_filter_active());
+        assert!(!list.set_visible_rows([0, 0]), "重复下标整次拒绝");
+        assert!(!list.row_filter_active());
+
+        assert!(list.set_visible_rows([0, 2, 4]));
+        assert_eq!(list.visible_indices(), &[0, 2, 4]);
+        assert!(list.set_row_visible(1, true));
+        assert_eq!(list.visible_indices(), &[0, 1, 2, 4]);
+        assert!(list.set_row_visible(3, true));
+        assert!(!list.row_filter_active(), "全部恢复后过滤归一化为关闭");
+        assert!(!list.set_row_visible(3, true), "状态未变化不报告变更");
+
+        assert!(list.set_visible_rows([1, 3]));
+        assert_eq!(list.visible_len(), 2);
+        assert!(list.set_len(7));
+        assert!(!list.row_filter_active(), "替换数据长度后旧行过滤失效");
+        assert_eq!(list.visible_len(), 7);
+        assert_eq!(list.visible_indices(), &[0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn filter_prunes_hidden_selection_and_anchor() {
+        let mut list = ListView::new("list", 20.0).len(5).multi_select(true);
+        layout_five_rows(&mut list);
+
+        assert!(list.select_many([1, 3]));
+        assert_eq!(list.selected_index(), Some(1));
+        assert!(list.set_visible_rows([0, 2]));
+        assert_eq!(list.selected_indices(), Vec::<usize>::new());
+        assert_eq!(list.selected_index(), None);
+        assert_eq!(list.anchor_index(), None);
+        assert!(!list.select_many([1, 3]), "隐藏行整次拒绝");
+        assert_eq!(list.selection_len(), 0, "拒绝时保持原选择");
+
+        assert!(list.select_many([0, 2]));
+        assert_eq!(list.selected_index(), Some(0));
+        assert!(list.set_row_visible(0, false));
+        assert_eq!(list.selected_indices(), vec![2]);
+        assert_eq!(list.selected_index(), Some(2), "活动行回落到第一个可见选项");
+
+        assert!(list.set_visible_rows(std::iter::empty()));
+        assert_eq!(list.visible_len(), 0);
+        assert_eq!(list.selection_len(), 0);
+        assert_eq!(list.selected_index(), None);
+        assert!(!list.focusable(), "全部隐藏时列表不可聚焦");
+        layout_five_rows(&mut list);
+        assert_eq!(list.visible_range(), 0..0);
+        assert_eq!(list.content_height(), 0.0);
+    }
+
+    #[test]
+    fn filter_pointer_and_keyboard_follow_visible_order() {
+        let mut list = ListView::new("list", 20.0).len(6).multi_select(true);
+        layout_five_rows(&mut list);
+        assert!(list.set_visible_rows([0, 2, 4]));
+        layout_five_rows(&mut list);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+
+        mouse_down(&mut list, &mut ctx, 25.0, Modifiers::default());
+        assert_eq!(list.selected_index(), Some(2));
+        mouse_down(&mut list, &mut ctx, 45.0, shift);
+        assert_eq!(list.selected_indices(), vec![2, 4]);
+        assert_eq!(list.anchor_index(), Some(2));
+
+        press(&mut list, &mut ctx, y901_ui::Key::Char('a'), ctrl);
+        assert_eq!(list.selected_indices(), vec![0, 2, 4]);
+        assert_eq!(list.selected_index(), Some(4), "全选保留当前活动行");
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Down,
+            Modifiers::default(),
+        );
+        assert_eq!(list.selected_index(), Some(4));
+        assert_eq!(
+            list.selected_indices(),
+            vec![0, 2, 4],
+            "已到可见末尾时不改变集合"
+        );
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Down,
+            Modifiers::default(),
+        );
+        assert_eq!(list.selected_index(), Some(4), "到底后不越界");
+        press(&mut list, &mut ctx, y901_ui::Key::Up, Modifiers::default());
+        assert_eq!(list.selected_index(), Some(2));
+        assert_eq!(list.selected_indices(), vec![2], "无修饰移动替换为单选");
+        press(&mut list, &mut ctx, y901_ui::Key::Up, shift);
+        assert_eq!(list.selected_indices(), vec![0, 2]);
+        assert_eq!(list.selected_index(), Some(0));
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Char(' '),
+            Modifiers::default(),
+        );
+        assert_eq!(list.selected_indices(), vec![2], "Space 切换活动行");
+        assert_eq!(list.selected_index(), Some(0));
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Home,
+            Modifiers::default(),
+        );
+        assert_eq!(list.selected_index(), Some(0));
+        press(&mut list, &mut ctx, y901_ui::Key::End, Modifiers::default());
+        assert_eq!(list.selected_index(), Some(4));
+    }
+
+    #[test]
+    fn filter_semantics_report_visible_rows_and_positions() {
+        let mut list = ListView::new("list", 20.0)
+            .len(5)
+            .multi_select(true)
+            .row_labeler(|row| format!("row {row}"));
+        layout_five_rows(&mut list);
+        assert!(list.select(Some(3)));
+        assert!(list.select_many([1, 3]));
+        assert!(list.set_visible_rows([1, 3]));
+        layout_five_rows(&mut list);
+
+        let sem = list.semantics();
+        let state = |name: &str| sem.state.get(name).and_then(|v| v.as_f64());
+        assert_eq!(state("rows"), Some(5.0));
+        assert_eq!(state("visible_rows"), Some(2.0));
+        assert_eq!(state("first_visible"), Some(0.0));
+        assert_eq!(
+            sem.state.get("filtered").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            sem.active_descendant.as_deref(),
+            Some("list#item3"),
+            "活动行按数据下标留在无障碍树里"
+        );
+
+        let rows = list.a11y_virtual_children();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "list#item1");
+        assert_eq!(rows[1].id, "list#item3");
+        fn prop<'a>(node: &'a y901_ui::NodeInfo, name: &str) -> Option<&'a str> {
+            node.semantics
+                .props
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+        assert_eq!(prop(&rows[0], "posinset"), Some("1"));
+        assert_eq!(prop(&rows[1], "posinset"), Some("2"));
+        assert!(rows.iter().all(|row| {
+            prop(row, "setsize") == Some("2") && row.semantics.selected == Some(true)
+        }));
+        assert_eq!(rows[0].semantics.label, "row 1", "行名称回调仍接收数据下标");
+
+        assert!(list.set_visible_rows([1]));
+        layout_five_rows(&mut list);
+        assert_eq!(
+            list.semantics().active_descendant.as_deref(),
+            Some("list#item1"),
+            "活动行被过滤后回落到唯一可见项"
+        );
+    }
+
+    #[test]
+    fn filter_uses_only_visible_rows_for_dynamic_heights() {
+        let mut list = ListView::new("list", 10.0).len(5);
+        list.set_row_height_provider(|row| (row as f32 + 1.0) * 10.0);
+        layout_five_rows(&mut list);
+        assert_eq!(list.content_height(), 150.0);
+
+        assert!(list.set_visible_rows([1, 3, 4]));
+        layout_five_rows(&mut list);
+        assert_eq!(list.content_height(), 110.0, "只累计可见行高度");
+        assert_eq!(list.row_height_at(3), 40.0);
+        assert_eq!(list.row_rect(1), Some(Rect::new(0.0, 0.0, 294.0, 20.0)));
+        assert_eq!(list.row_rect(3), Some(Rect::new(0.0, 20.0, 294.0, 40.0)));
+        assert_eq!(list.row_rect(4), Some(Rect::new(0.0, 60.0, 294.0, 40.0)));
+        assert!(!list.scroll_to_row(2), "隐藏行不能滚动定位");
+        assert!(list.scroll_to_row(4));
+        assert!(list.offset() > 0.0);
+        assert_eq!(
+            list.row_rect(4),
+            Some(Rect::new(0.0, 50.0, 294.0, 50.0)),
+            "滚动后数据行 4 的可见矩形来自动态高度与可见前缀和"
         );
     }
 

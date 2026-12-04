@@ -143,6 +143,8 @@ impl Role {
     pub const TAB: Role = Role("tab");
     /// 工具提示（随鼠标出现的说明文字）。
     pub const TOOLTIP: Role = Role("tooltip");
+    /// 表单字段包装（读屏器按“分组”播报，随后进入真正的输入控件）。
+    pub const FORM_FIELD: Role = Role("form_field");
 
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {
@@ -1424,6 +1426,17 @@ pub struct Semantics {
     /// 只对 `dialog` / `alertdialog` 角色有意义。`None` = 不声明；
     /// `Some(true)` = 该对话框打开时阻塞其后的交互。
     pub modal: Option<bool>,
+    /// 是否必填（ARIA `aria-required` 等价物）。
+    ///
+    /// `None` = 控件没有这个概念；`Some(false)` = 明确非必填；
+    /// `Some(true)` = 用户必须提供值。它描述的是**语义**，不负责校验。
+    pub required: Option<bool>,
+    /// 当前输入是否无效（ARIA `aria-invalid` 等价物）。
+    ///
+    /// `None` = 控件没有这个概念；`Some(false)` = 明确有效；
+    /// `Some(true)` = 当前值未通过校验。错误文案仍由 `.description(..)`
+    /// 或组件自己的 `.error(..)` 表达。
+    pub invalid: Option<bool>,
 }
 
 /// 无障碍"实时区域"级别（对应 ARIA `aria-live`）。
@@ -1475,6 +1488,8 @@ impl Default for Semantics {
             described_by: Vec::new(),
             live: LiveRegion::Off,
             modal: None,
+            required: None,
+            invalid: None,
         }
     }
 }
@@ -1527,6 +1542,18 @@ impl Semantics {
     /// 声明模态对话框状态（ARIA `aria-modal`）。
     pub fn modal(mut self, modal: bool) -> Self {
         self.modal = Some(modal);
+        self
+    }
+
+    /// 报必填状态（ARIA `aria-required`）。
+    pub fn required(mut self, required: bool) -> Self {
+        self.required = Some(required);
+        self
+    }
+
+    /// 报无效状态（ARIA `aria-invalid`）。
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.invalid = Some(invalid);
         self
     }
 
@@ -1965,6 +1992,39 @@ pub trait Widget {
     /// 因此**不要**把悬停、动画帧等瞬时状态放进去，否则 revision 会被淹没。
     fn semantics(&self) -> Semantics {
         Semantics::default()
+    }
+
+    /// 修饰**直接子控件**的语义（默认原样返回）。
+    ///
+    /// 什么时候用：容器本身要为一个真实子控件补充名称/描述/校验状态，
+    /// 例如表单字段把标签、帮助文字、必填与无效状态挂到里面的输入框上。
+    ///
+    /// 边界：
+    /// - 只在构建无障碍快照时调用，不改变布局、事件或 RPC 的节点身份；
+    /// - 只作用于直接子节点（`children()` 的第一层），不会自动下钻；
+    /// - 实现应保持纯函数：不得修改自身状态，也不得依赖调用次数；
+    /// - 子控件已经显式提供的非空字段优先，容器不得覆盖。
+    fn decorate_child_semantics(&self, _child_id: &str, semantics: Semantics) -> Semantics {
+        semantics
+    }
+
+    /// 修饰**任意后代控件**的语义（默认原样返回）。
+    ///
+    /// 什么时候用：容器需要把自身元数据投影到不是直接子节点的控件上，
+    /// 例如 `FormField` 包着 `Flex`、`Flex` 再包输入框。快照构建时会从
+    /// 直接父节点开始逐级向上调用；实现只应填充空字段，从而保证
+    /// **子控件 > 近祖先 > 远祖先** 的优先级。
+    ///
+    /// 边界：
+    /// - 只在构建无障碍/语义快照时调用，不改变布局、事件或 RPC 节点身份；
+    /// - 实现应保持纯函数：不得修改自身状态，也不得依赖调用次数；
+    /// - 只有 `descendant_id` 确实是应投影的目标时才返回修改后的语义。
+    fn decorate_descendant_semantics(
+        &self,
+        _descendant_id: &str,
+        semantics: Semantics,
+    ) -> Semantics {
+        semantics
     }
 
     /// 内边距：容器用它把子节点内缩。

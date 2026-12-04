@@ -580,6 +580,46 @@ pub fn encode_ungrab_pointer(time: u32) -> Vec<u8> {
     out
 }
 
+/// 编码 `GrabKeyboard`（opcode 31）。固定 16 字节（length = 4）。
+///
+/// 原生弹层抓取键盘后，窗口内外的按键都会送到弹层连接；弹层再把
+/// keycode / state 交回主窗口，复用同一张 keymap、IME 过滤与重复键判定。
+///
+/// ```text
+/// 0   : opcode 31         1   : owner-events
+/// 2-3 : length = 4        4-7 : grab-window
+/// 8-11: time              12  : pointer-mode
+/// 13  : keyboard-mode     14-15: unused
+/// ```
+pub fn encode_grab_keyboard(
+    grab_window: u32,
+    owner_events: bool,
+    pointer_mode: u8,
+    keyboard_mode: u8,
+    time: u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.push(opcode::GRAB_KEYBOARD);
+    out.push(u8::from(owner_events));
+    put_u16(&mut out, 4);
+    put_u32(&mut out, grab_window);
+    put_u32(&mut out, time);
+    out.push(pointer_mode);
+    out.push(keyboard_mode);
+    put_u16(&mut out, 0);
+    out
+}
+
+/// 编码 `UngrabKeyboard`（opcode 32）。固定 8 字节（length = 2）。
+pub fn encode_ungrab_keyboard(time: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(opcode::UNGRAB_KEYBOARD);
+    out.push(0);
+    put_u16(&mut out, 2);
+    put_u32(&mut out, time);
+    out
+}
+
 /// 把属性列表按 mask 位升序排序并合并成 mask。
 ///
 /// 为什么单独抽出来：GC 和 ConfigureWindow 都要求同样的"按位升序"约束，
@@ -1141,6 +1181,31 @@ mod length_guard_tests {
     fn ungrab_pointer_layout_is_exact() {
         let pkt = encode_ungrab_pointer(0);
         assert_eq!(pkt, vec![opcode::UNGRAB_POINTER, 0, 2, 0, 0, 0, 0, 0]);
+    }
+
+    /// 键盘抓取同样是固定布局；`time` / mode 字段错位会让服务器抓错窗口或等待。
+    #[test]
+    fn grab_keyboard_layout_is_exact() {
+        let pkt = encode_grab_keyboard(0x1234_5678, false, 1, 1, 0);
+        assert_eq!(pkt.len(), 16);
+        assert_eq!(pkt[0], opcode::GRAB_KEYBOARD);
+        assert_eq!(pkt[1], 0, "owner-events = false");
+        assert_eq!(&pkt[2..4], &[0x04, 0x00], "length = 4");
+        assert_eq!(
+            &pkt[4..8],
+            &[0x78, 0x56, 0x34, 0x12],
+            "grab-window 必须位于 4..8"
+        );
+        assert_eq!(&pkt[8..12], &[0u8; 4], "time = CurrentTime");
+        assert_eq!(pkt[12], 1, "pointer-mode = Async");
+        assert_eq!(pkt[13], 1, "keyboard-mode = Async");
+        assert_eq!(&pkt[14..16], &[0, 0], "保留字段必须清零");
+    }
+
+    #[test]
+    fn ungrab_keyboard_layout_is_exact() {
+        let pkt = encode_ungrab_keyboard(0);
+        assert_eq!(pkt, vec![opcode::UNGRAB_KEYBOARD, 0, 2, 0, 0, 0, 0, 0]);
     }
 
     /// debug 构建立刻断言（release 下这条断言被编译掉，`try_into` 也不会回绕成小值）。

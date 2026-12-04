@@ -125,10 +125,12 @@ fn app_survives_random_events_and_settles() {
                 let _ = tree.dispatch(&UiEvent::MouseDown {
                     pos: p,
                     button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
                 });
                 let _ = tree.dispatch(&UiEvent::MouseUp {
                     pos: p,
                     button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
                 });
             }
             1 => {

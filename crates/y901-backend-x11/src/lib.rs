@@ -95,6 +95,10 @@ pub mod opcode {
     pub const GRAB_POINTER: u8 = 26;
     /// `UngrabPointer`
     pub const UNGRAB_POINTER: u8 = 27;
+    /// `GrabKeyboard`
+    pub const GRAB_KEYBOARD: u8 = 31;
+    /// `UngrabKeyboard`
+    pub const UNGRAB_KEYBOARD: u8 = 32;
     /// `TranslateCoordinates`
     pub const TRANSLATE_COORDINATES: u8 = 40;
     /// `CreateGC`

@@ -10,17 +10,17 @@ Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型*
 
 ```toml
 [dependencies]
-y901 = "0.9.0"
+y901 = "0.10.0"
 ```
 
 `y901` 是**单一入口**，默认只包含通用 GUI 能力。终端能力是显式可选扩展：
 
 ```toml
 # 方式 A：启用门面 feature（兼容旧名的别名：`extras`）
-y901 = { version = "0.9.0", features = ["terminal"] }
+y901 = { version = "0.10.0", features = ["terminal"] }
 
 # 方式 B：直接依赖扩展 crate
-y901-extras = "0.9.0"
+y901-extras = "0.10.0"
 ```
 
 默认 `y901` 依赖图中**没有** `y901-extras`、终端控件、VT 解析器、PTY、
@@ -63,6 +63,7 @@ fn main() -> Result<(), String> {
 | 类别 | 组件 |
 |---|---|
 | 基础输入 | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
+| 表单组合 | `FormField`（标签 / 帮助文字 / 必填与错误语义） |
 | 容器/布局 | `Flex`（含 `radius`/`border`）`Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
 | 数据展示 | `Table` `ListView` `TreeView` `Image` `RichText` `TextLabel` |
 | 反馈/状态 | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` |
@@ -78,11 +79,13 @@ cargo run --example hello -p y901
 
 # 组件画廊（在 y901-shell 里，所以要 -p）
 cargo run -p y901-shell --example static_page     # 一屏静态页面：排版/颜色/圆角
-cargo run -p y901-shell --example table           # 多列表格 + 选中行
+cargo run -p y901-shell --example table           # 多列表格 + 多选 + 多键排序 + 列宽拖拽 + 行过滤
+cargo run -p y901-shell --example list_view       # 虚拟列表 + 多选 + 实时行过滤
 cargo run -p y901-shell --example alert           # 四种 Alert
+cargo run -p y901-shell --example form_field      # 标签、帮助文字、必填与运行时错误
 ```
 
-> 为什么画廊要 `-p y901-shell`：workspace 默认成员是单一入口 `y901`，而 18 个示例
+> 为什么画廊要 `-p y901-shell`：workspace 默认成员是单一入口 `y901`，而 22 个示例
 > 都在应用壳 crate 里（`crates/y901-shell/examples/`）。`cargo run --example static_page`
 > 不带 `-p` 只会找 `y901` 自己的 examples。
 
@@ -186,7 +189,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 1645 passed / 0 failed / 77 ignored（229 个测试目标）
+cargo test --workspace                     # 1727 passed / 0 failed / 77 ignored（231 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
@@ -199,6 +202,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：复杂文本/无障碍/API/组件的整改路线图
+- [docs/RELEASE_NOTES_v0.10.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md)：0.10.0 发布说明（工作树候选）
 - [docs/RELEASE_NOTES_v0.9.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md)：0.9.0 发布说明
 - [docs/RELEASE_NOTES_v0.8.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md)：0.8.0 发布说明
 - [docs/RELEASE_NOTES_v0.7.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md)：0.7.1 发布说明（已发布）

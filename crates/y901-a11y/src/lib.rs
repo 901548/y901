@@ -143,6 +143,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "combobox" => Role::ComboBox,
         "image" => Role::Image,
         "alert" => Role::Alert,
+        "form_field" => Role::Group,
         // 语义色槽位（`Role` 被复用为主题键）不应出现在语义树里；落到 Unknown。
         _ => Role::Unknown,
     }
@@ -199,6 +200,12 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     }
     if sem.modal == Some(true) {
         node.set_modal();
+    }
+    if sem.required == Some(true) {
+        node.set_required();
+    }
+    if sem.invalid == Some(true) {
+        node.set_invalid(accesskit::Invalid::True);
     }
     // 值：有 value 才设，避免把空串当成"值就是空"（读屏器会念"空"）。
     //
@@ -475,6 +482,7 @@ mod tests {
         assert_eq!(map_role(UiRole("alert")), Role::Alert);
         assert_eq!(map_role(UiRole("listbox")), Role::ListBox);
         assert_eq!(map_role(UiRole("option")), Role::ListBoxOption);
+        assert_eq!(map_role(UiRole("form_field")), Role::Group);
     }
 
     #[test]
@@ -557,6 +565,24 @@ mod tests {
             .map(|(id, _)| by_label[id])
             .expect("tree item 节点");
         assert_eq!(branch_node.is_expanded(), Some(false));
+    }
+
+    #[test]
+    fn required_and_invalid_state_reach_the_node() {
+        let mut root = node("root", "window");
+        let mut input = node("input", "text_input");
+        input.semantics = input.semantics.exposed(true).required(true).invalid(true);
+        root.children.push(input);
+
+        let update = to_tree_update(root);
+        let node = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::TextInput)
+            .map(|(_, node)| node)
+            .expect("text input node");
+        assert!(node.is_required(), "aria-required 应映射到 AccessKit");
+        assert_eq!(node.invalid(), Some(accesskit::Invalid::True));
     }
 
     #[test]

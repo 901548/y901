@@ -1,11 +1,12 @@
 //! Slider：水平轨道 + 圆形滑块。
 //!
-//! 交互：点击轨道跳转、按住滑块拖动、左右键微调（步进 0.05）。
+//! 交互：点击轨道跳转、按住滑块拖动、方向键微调（默认步进 0.01，`Shift` ×10）、
+//! `Home` / `End` 跳到两端、`PageUp` / `PageDown` 按 10% 移动、滚轮按步进调整。
 //! 滑块中心允许超出轨道两端半个滑块宽度 —— 这是滑块的常规观感（0 与 1 位置更易命中）。
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Key, Modifiers, Rect, RenderCtx, Role, Semantics,
-    Size, State, TextMetrics, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventResult, Key, Rect, RenderCtx, Role, Semantics, Size, State,
+    TextMetrics, UiEvent, Widget,
 };
 
 /// 轨道高度。
@@ -26,8 +27,10 @@ fn sane(v: f32) -> f32 {
 
 /// 滑块直径。
 const THUMB: f32 = 16.0;
-/// 键盘步进。
-const STEP: f32 = 0.05;
+/// 默认步进（与无障碍 `value_step` 同源）。
+const DEFAULT_STEP: f32 = 0.01;
+/// 翻页键每次移动的比例。
+const PAGE_STEP: f32 = 0.1;
 /// 命中滑块的水平容差（半径 + 2px）。
 // 真死代码：拖拽用整个轨道的 rect 判命中，不需要“带宽度的提帝区”；
 // 保留它仅为 `hits_thumb` 的测试可读性，下一轮一并删除。
@@ -65,6 +68,9 @@ pub struct Slider {
     label: String,
     id: String,
     value: f32,
+    disabled: bool,
+    /// 方向键 / 滚轮的单步比例。
+    step: f32,
     on_change: Option<Box<dyn Fn(f32)>>,
     rect: Rect,
     focused: bool,
@@ -79,6 +85,8 @@ impl Slider {
             id: id.into(),
             // clamp 对 NaN 返回 NaN（IEEE 语义），必须先排查非法值
             value: sane(value),
+            disabled: false,
+            step: DEFAULT_STEP,
             on_change: None,
             rect: Rect::ZERO,
             focused: false,
@@ -89,6 +97,16 @@ impl Slider {
     /// 无障碍名称（读屏器念的名字）。见 `Switch::label` 的说明。
     pub fn label(mut self, text: impl Into<String>) -> Self {
         self.label = text.into();
+        self
+    }
+
+    /// 方向键与滚轮的单步比例（默认 `0.01`，会被收敛到 `0..=1`）。
+    ///
+    /// `Shift` 组合键按 `step × 10` 计算；`PageUp` / `PageDown` 始终按 10% 移动。
+    pub fn step(mut self, step: f32) -> Self {
+        if step.is_finite() && step > 0.0 {
+            self.step = step.min(1.0);
+        }
         self
     }
 
@@ -103,6 +121,14 @@ impl Slider {
         self.value
     }
 
+    /// 禁用后不参与 Tab 遍历，也不响应用户输入。
+    ///
+    /// 程序侧 [`Slider::set_value`] 仍可更新值，便于应用同步外部状态。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     /// 设置值（clamp + 触发回调，仅当真的变化）。
     pub fn set_value(&mut self, v: f32) {
         let v = sane(v);
@@ -112,6 +138,21 @@ impl Slider {
                 cb(v);
             }
         }
+    }
+
+    /// 按比例移动；返回 true = 值真的变了。
+    fn nudge(&mut self, dir: f32, fast: bool) -> bool {
+        let before = self.value;
+        let delta = self.step * if fast { 10.0 } else { 1.0 } * dir;
+        self.set_value(self.value + delta);
+        (self.value - before).abs() > f32::EPSILON
+    }
+
+    /// 跳到指定比例；返回 true = 值真的变了。
+    fn jump_to(&mut self, value: f32) -> bool {
+        let before = self.value;
+        self.set_value(value);
+        (self.value - before).abs() > f32::EPSILON
     }
 
     /// 轨道矩形（水平铺满、垂直居中）。
@@ -178,6 +219,10 @@ impl Widget for Slider {
         true
     }
 
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     fn measure(
         &mut self,
         m: &dyn TextMetrics,
@@ -201,6 +246,9 @@ impl Widget for Slider {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         match event {
             UiEvent::MouseDown { pos, .. } => {
                 if !self.rect.contains(*pos) {
@@ -235,30 +283,35 @@ impl Widget for Slider {
                 self.focused = *focused;
                 EventResult::Redraw
             }
-            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
-                if *modifiers != Modifiers::default() {
+            UiEvent::Wheel { delta, pos, mods } => {
+                if !self.rect.contains(*pos) || *delta == 0.0 || mods.ctrl || mods.alt {
                     return EventResult::Ignored;
                 }
-                match key {
-                    Key::Left => {
-                        let before = self.value;
-                        self.set_value(self.value - STEP);
-                        if self.value != before {
-                            EventResult::Redraw
-                        } else {
-                            EventResult::Handled
-                        }
-                    }
-                    Key::Right => {
-                        let before = self.value;
-                        self.set_value(self.value + STEP);
-                        if self.value != before {
-                            EventResult::Redraw
-                        } else {
-                            EventResult::Handled
-                        }
-                    }
-                    _ => EventResult::Ignored,
+                let dir = if *delta > 0.0 { 1.0 } else { -1.0 };
+                if self.nudge(dir, mods.shift) {
+                    EventResult::Redraw
+                } else {
+                    // 已到 0 / 1 仍消费滚轮，避免滑杆上的滚动突然传给页面。
+                    EventResult::Handled
+                }
+            }
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
+                if modifiers.ctrl || modifiers.alt {
+                    return EventResult::Ignored;
+                }
+                let changed = match key {
+                    Key::Left | Key::Down => self.nudge(-1.0, modifiers.shift),
+                    Key::Right | Key::Up => self.nudge(1.0, modifiers.shift),
+                    Key::Home => self.jump_to(0.0),
+                    Key::End => self.jump_to(1.0),
+                    Key::PageDown => self.jump_to(self.value - PAGE_STEP),
+                    Key::PageUp => self.jump_to(self.value + PAGE_STEP),
+                    _ => return EventResult::Ignored,
+                };
+                if changed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
                 }
             }
             UiEvent::Action { name, args } if name == "set_value" => {
@@ -278,7 +331,14 @@ impl Widget for Slider {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let normal = ctx.theme().style(Role::BUTTON, State::Normal);
+        let normal = ctx.theme().style(
+            Role::BUTTON,
+            if self.disabled {
+                State::Disabled
+            } else {
+                State::Normal
+            },
+        );
         let accent = ctx.theme().style(Role::BUTTON, State::Selected);
         let track = self.track(ctx.scale());
         if track.w <= 0.0 {
@@ -292,14 +352,16 @@ impl Widget for Slider {
         if filled > 0.0 {
             ctx.fill_round_rect(
                 Rect::new(track.x, track.y, filled, track.h),
-                accent.bg,
+                if self.disabled { normal.fg } else { accent.bg },
                 track_h(ctx.scale()) * 0.5,
             );
         }
 
         // 滑块：外圈边框 + 内圆，焦点时边框用焦点色
         let thumb = self.thumb(ctx.scale());
-        let border = if self.focused || self.dragging {
+        let border = if self.disabled {
+            normal.fg
+        } else if self.focused || self.dragging {
             ctx.theme().style(Role::BUTTON, State::Focused).fg
         } else {
             accent.bg
@@ -320,9 +382,10 @@ impl Widget for Slider {
             .value(format!("{:.2}", self.value))
             .action_spec("set_value", y901_ui::InputKind::Number)
             .prop("value", format!("{:.2}", self.value))
-            // 滑杆的 value 是 0..=1 的比例，因此范围固定，步进取 0.01。
+            // 滑杆的 value 是 0..=1 的比例，范围固定；步进必须与键盘/滚轮同源。
             .value_range(0.0, 1.0)
-            .value_step(0.01)
+            .value_step(self.step as f64)
+            .disabled(self.disabled)
     }
 }
 
@@ -332,6 +395,7 @@ mod tests {
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::{Modifiers, Pos};
 
     const W: u32 = 200;
     const H: u32 = 40;
@@ -487,5 +551,185 @@ mod tests {
         assert!(sl.hits_thumb(cx, 10.0, 1.0), "滑块中心应命中");
         assert!(sl.hits_thumb(cx + 6.0, 10.0, 1.0), "滑块右缘附近应命中");
         assert!(!sl.hits_thumb(cx + 40.0, 10.0, 1.0), "远离滑块不应命中");
+    }
+
+    fn key(k: Key, shift: bool, ctrl: bool) -> UiEvent {
+        UiEvent::Key {
+            key: k,
+            modifiers: Modifiers {
+                shift,
+                ctrl,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn wheel(delta: f32, pos: Pos, shift: bool, ctrl: bool) -> UiEvent {
+        UiEvent::Wheel {
+            delta,
+            pos,
+            mods: Modifiers {
+                shift,
+                ctrl,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn keyboard_steps_home_end_page_and_shift() {
+        let mut sl = Slider::new("s", 0.5);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Right, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.51).abs() < 1e-6);
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Right, true, false)),
+            EventResult::Redraw
+        );
+        assert!(
+            (sl.value() - 0.61).abs() < 1e-6,
+            "Shift+→ 应按 step × 10 移动"
+        );
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Down, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.60).abs() < 1e-6, "↓ 与 ← 等价");
+        assert_eq!(
+            sl.event(
+                &mut ctx,
+                &UiEvent::KeyRepeat {
+                    key: Key::Up,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw,
+            "长按方向键应继续步进"
+        );
+        assert!((sl.value() - 0.61).abs() < 1e-6);
+
+        // Ctrl/Alt 是应用级快捷键，滑杆不能截胡。
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Left, false, true)),
+            EventResult::Ignored
+        );
+        assert!((sl.value() - 0.61).abs() < 1e-6);
+
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Home, false, false)),
+            EventResult::Redraw
+        );
+        assert_eq!(sl.value(), 0.0);
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Left, false, false)),
+            EventResult::Handled,
+            "已在 0 时仍消费方向键，避免焦点漂移"
+        );
+
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::End, false, false)),
+            EventResult::Redraw
+        );
+        assert_eq!(sl.value(), 1.0);
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::PageDown, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.9).abs() < 1e-6, "PageDown 应移动 10%");
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::PageUp, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 1.0).abs() < 1e-6);
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::PageUp, false, false)),
+            EventResult::Handled
+        );
+    }
+
+    #[test]
+    fn wheel_steps_with_shift_and_consumes_boundary() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let counter = calls.clone();
+        let mut sl = Slider::new("s", 0.5).on_change(move |_| counter.set(counter.get() + 1));
+        sl.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        let inside = Pos::new(50.0, 10.0);
+
+        assert_eq!(
+            sl.event(&mut ctx, &wheel(120.0, inside, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.51).abs() < 1e-6);
+        assert_eq!(calls.get(), 1);
+
+        assert_eq!(
+            sl.event(&mut ctx, &wheel(120.0, inside, true, false)),
+            EventResult::Redraw
+        );
+        assert!(
+            (sl.value() - 0.61).abs() < 1e-6,
+            "Shift+滚轮应与 Shift+方向键一致"
+        );
+        assert_eq!(calls.get(), 2);
+
+        assert_eq!(
+            sl.event(&mut ctx, &wheel(-120.0, inside, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.60).abs() < 1e-6);
+        assert_eq!(calls.get(), 3);
+
+        sl.set_value(1.0);
+        assert_eq!(calls.get(), 4);
+        assert_eq!(
+            sl.event(&mut ctx, &wheel(120.0, inside, false, false)),
+            EventResult::Handled,
+            "已到 1 仍消费滚轮，不能穿透给页面"
+        );
+        assert_eq!(calls.get(), 4, "边界滚动不算值变化");
+
+        assert_eq!(
+            sl.event(&mut ctx, &wheel(120.0, Pos::new(150.0, 10.0), false, false)),
+            EventResult::Ignored,
+            "控件外的滚轮必须放行"
+        );
+        assert_eq!(
+            sl.event(&mut ctx, &wheel(0.0, inside, false, false)),
+            EventResult::Ignored,
+            "零增量不是用户滚动"
+        );
+        assert_eq!(
+            sl.event(&mut ctx, &wheel(120.0, inside, false, true)),
+            EventResult::Ignored,
+            "Ctrl+滚轮属于应用级缩放，滑杆不能截胡"
+        );
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn default_step_and_semantics_stay_in_sync() {
+        let sl = Slider::new("s", 0.5);
+        let step = sl.semantics().value_step.expect("value_step");
+        assert!((step - 0.01).abs() < 1e-6);
+
+        let sl = Slider::new("s", 0.5).step(0.25);
+        assert_eq!(sl.semantics().value_step, Some(0.25));
+
+        let sl = Slider::new("s", 0.5).step(f32::NAN);
+        let step = sl.semantics().value_step.expect("value_step");
+        assert!((step - 0.01).abs() < 1e-6, "非法步进应被忽略");
+        let sl = Slider::new("s", 0.5).step(-1.0);
+        let step = sl.semantics().value_step.expect("value_step");
+        assert!((step - 0.01).abs() < 1e-6, "负步进应被忽略");
+        let sl = Slider::new("s", 0.5).step(2.0);
+        assert_eq!(sl.semantics().value_step, Some(1.0), "步进上限为 1");
     }
 }

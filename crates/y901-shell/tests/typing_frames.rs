@@ -233,11 +233,13 @@ fn focus_frame_may_be_wide_but_keystrokes_are_local() {
         x: 300.0,
         y: 120.0,
         button: y901_ui::MouseButton::Left,
+        mods: Default::default(),
     });
     window.push(RawEvent::MouseUp {
         x: 300.0,
         y: 120.0,
         button: y901_ui::MouseButton::Left,
+        mods: Default::default(),
     });
     run_frames(&mut window, &mut tree, &mut host, 1);
 

@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use y901_ui::{Flex, Json, Key, Modifiers, Size, TextMetrics, TextStyle, UiEvent, UiTree};
+use y901_ui::{Command, Flex, Json, Key, Modifiers, Size, TextMetrics, TextStyle, UiEvent, UiTree};
 use y901_widgets::menu_bar::{MenuBar, MenuEntry};
 use y901_widgets::tabs::Tabs;
 use y901_widgets::{
@@ -113,7 +113,8 @@ fn tab_click_selects_the_tab() {
         "tabs",
         vec!["one".into(), "two".into(), "three".into()],
         Box::new(|_, _, _, _| {}),
-    );
+    )
+    .change_command(Command::app("tabs:changed", Json::Null));
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(tabs))));
     layout(&mut tree);
 
@@ -128,6 +129,22 @@ fn tab_click_selects_the_tab() {
             .find(|(k, _)| k == "selected")
             .map(|(_, v)| v.as_str()),
         Some("2")
+    );
+    let commands = tree.drain_commands();
+    assert_eq!(commands.len(), 1, "虚拟标签点击应通知应用一次");
+    let Command::App { name, args } = &commands[0] else {
+        panic!("expected app command");
+    };
+    assert_eq!(name, "tabs:changed");
+    assert_eq!(
+        args.get("index").and_then(|value| value.as_f64()),
+        Some(2.0)
+    );
+
+    tree.dispatch_to("tabs#tab2", &click());
+    assert!(
+        tree.drain_commands().is_empty(),
+        "重复点击当前标签不应重复通知"
     );
 }
 
@@ -308,7 +325,8 @@ fn radio_options_are_virtual_children_and_click_selects_by_index() {
         vec!["小".to_string(), "中".to_string(), "大".to_string()],
         None,
     )
-    .label("字号");
+    .label("字号")
+    .change_command(Command::app("radio:changed", Json::Null));
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(radio))));
     layout(&mut tree);
 
@@ -335,6 +353,22 @@ fn radio_options_are_virtual_children_and_click_selects_by_index() {
             .checked
             != Some(true),
         "同组其它项必须保持未选中"
+    );
+    let commands = tree.drain_commands();
+    assert_eq!(commands.len(), 1, "虚拟单选项点击应通知应用一次");
+    let Command::App { name, args } = &commands[0] else {
+        panic!("expected app command");
+    };
+    assert_eq!(name, "radio:changed");
+    assert_eq!(
+        args.get("index").and_then(|value| value.as_f64()),
+        Some(1.0)
+    );
+
+    tree.dispatch_to("rg#opt1", &click());
+    assert!(
+        tree.drain_commands().is_empty(),
+        "重复点击当前单选项不应重复通知"
     );
 
     let (update, map) = y901_a11y::to_tree_update_with_map(snap);

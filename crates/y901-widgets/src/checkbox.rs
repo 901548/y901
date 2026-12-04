@@ -4,7 +4,7 @@
 //! 右侧 8px 间距后接标签文字，垂直居中。
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Key, Modifiers, Pos, Rect, RenderCtx, Role,
+    Color, Command, Constraints, EventCtx, EventResult, Key, Modifiers, Pos, Rect, RenderCtx, Role,
     Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
@@ -34,7 +34,10 @@ pub struct Checkbox {
     id: String,
     label: String,
     checked: bool,
+    disabled: bool,
     on_change: Option<Box<dyn Fn(bool)>>,
+    /// 状态变化时发出的命令（args = bool）。
+    change_command: Option<Command>,
     rect: Rect,
     focused: bool,
 }
@@ -46,21 +49,41 @@ impl Checkbox {
             id: id.into(),
             label: label.into(),
             checked,
+            disabled: false,
             on_change: None,
+            change_command: None,
             rect: Rect::ZERO,
             focused: false,
         }
     }
 
-    /// 设置切换回调。
+    /// 设置状态变化回调。只在选中状态真的翻转后调用。
     pub fn on_change(mut self, f: impl Fn(bool) + 'static) -> Self {
         self.on_change = Some(Box::new(f));
+        self
+    }
+
+    /// 设置状态变化命令：`args = bool`（切换后的状态）。
+    ///
+    /// 与 [`Checkbox::on_change`] 一样，只在鼠标、键盘或无障碍动作真的改变
+    /// 状态后触发；构造器初始状态不会发命令。
+    pub fn change_command(mut self, cmd: Command) -> Self {
+        self.change_command = Some(cmd);
         self
     }
 
     /// 当前是否选中。
     pub fn checked(&self) -> bool {
         self.checked
+    }
+
+    /// 禁用后不参与 Tab 遍历，也不响应用户输入。
+    ///
+    /// 程序侧仍可直接读取状态；本构建器只关闭交互，不影响无障碍树中的
+    /// `disabled` 标记与禁用配色。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// 方框矩形（左侧，垂直居中）。
@@ -76,6 +99,20 @@ impl Checkbox {
         if let Some(cb) = self.on_change.as_ref() {
             cb(self.checked);
         }
+    }
+
+    /// 发出状态变化命令（参数就是切换后的状态）。
+    fn emit_change_command(&self, ctx: &mut EventCtx) {
+        if let Some(cmd) = self.change_command.as_ref() {
+            let cmd = crate::command_with_args(cmd, y901_ui::json::Json::from(self.checked));
+            ctx.emit_command(cmd);
+        }
+    }
+
+    /// 所有输入路径共用的"切换 + 通知"出口。
+    fn toggle_from_input(&mut self, ctx: &mut EventCtx) {
+        self.toggle();
+        self.emit_change_command(ctx);
     }
 
     /// 画 V 形对勾（两段 rotated-free 近似：用逐行扫描的短横线拼）。
@@ -116,6 +153,10 @@ impl Widget for Checkbox {
         true
     }
 
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     fn measure(
         &mut self,
         m: &dyn TextMetrics,
@@ -143,13 +184,16 @@ impl Widget for Checkbox {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         match event {
             UiEvent::MouseDown { pos, .. } => {
                 if !self.rect.contains(*pos) {
                     return EventResult::Ignored;
                 }
                 ctx.request_focus(self.id.clone());
-                self.toggle();
+                self.toggle_from_input(ctx);
                 EventResult::Handled
             }
             UiEvent::Focus(focused) => {
@@ -165,7 +209,7 @@ impl Widget for Checkbox {
                     if matches!(event, UiEvent::KeyRepeat { .. }) {
                         return EventResult::Handled;
                     }
-                    self.toggle();
+                    self.toggle_from_input(ctx);
                     return EventResult::Handled;
                 }
                 EventResult::Ignored
@@ -173,7 +217,7 @@ impl Widget for Checkbox {
             // 读屏器（AccessKit/UIA 的 Toggle）没有"切换"动作，统一发 Click；
             // 复选框必须把 Click 当成一次点击，而不是只认鼠标坐标。
             UiEvent::Action { name, .. } if name == "click" || name == "toggle" => {
-                self.toggle();
+                self.toggle_from_input(ctx);
                 EventResult::Handled
             }
             _ => EventResult::Ignored,
@@ -181,8 +225,15 @@ impl Widget for Checkbox {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let normal = ctx.theme().style(Role::BUTTON, State::Normal);
-        let border = if self.focused {
+        let state = if self.disabled {
+            State::Disabled
+        } else if self.focused {
+            State::Focused
+        } else {
+            State::Normal
+        };
+        let normal = ctx.theme().style(Role::BUTTON, state);
+        let border = if !self.disabled && self.focused {
             ctx.theme().style(Role::BUTTON, State::Focused).fg
         } else {
             normal.border
@@ -216,6 +267,7 @@ impl Widget for Checkbox {
             .action("toggle")
             .prop("checked", self.checked.to_string())
             .checked(self.checked)
+            .disabled(self.disabled)
     }
 }
 
@@ -350,5 +402,90 @@ mod tests {
         assert_eq!(cb.event(&mut ctx, &event), EventResult::Handled);
         assert!(!cb.checked(), "再次 Click 应取消勾选");
         assert_eq!(hits.get(), 2);
+    }
+
+    #[test]
+    fn change_callback_and_command_cover_mouse_keyboard_and_a11y_paths() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let changes = Rc::new(Cell::new(0));
+        let sink = changes.clone();
+        let mut cb = Checkbox::new("c", "x", false)
+            .on_change(move |_| sink.set(sink.get() + 1))
+            .change_command(Command::app("checkbox:changed", y901_ui::Json::Null));
+        cb.rect = Rect::new(0.0, 0.0, 100.0, 24.0);
+        assert_eq!(changes.get(), 0, "构造器初始状态必须静默");
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(20.0, 12.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(cb.checked());
+        assert_eq!(changes.get(), 1);
+        assert_eq!(ctx.commands.len(), 1, "鼠标切换应发出一条命令");
+        let Some(Command::App { name, args }) = ctx.commands.first() else {
+            panic!("expected app command");
+        };
+        assert_eq!(name, "checkbox:changed");
+        assert_eq!(args.as_bool(), Some(true), "命令参数应为切换后的状态");
+
+        let mut repeat_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut repeat_ctx,
+                &UiEvent::KeyRepeat {
+                    key: Key::Char(' '),
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled,
+            "自动重复仍应被消费"
+        );
+        assert!(cb.checked(), "长按空格不能反复切换");
+        assert_eq!(changes.get(), 1, "长按空格不能重复通知");
+        assert!(repeat_ctx.commands.is_empty());
+
+        let mut key_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut key_ctx,
+                &UiEvent::Key {
+                    key: Key::Char(' '),
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(!cb.checked());
+        assert_eq!(changes.get(), 2);
+        assert_eq!(key_ctx.commands.len(), 1);
+        let Some(Command::App { args, .. }) = key_ctx.commands.first() else {
+            panic!("expected app command");
+        };
+        assert_eq!(args.as_bool(), Some(false));
+
+        let mut a11y_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut a11y_ctx,
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(cb.checked());
+        assert_eq!(changes.get(), 3);
+        assert_eq!(a11y_ctx.commands.len(), 1);
     }
 }

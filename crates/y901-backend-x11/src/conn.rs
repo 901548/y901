@@ -58,6 +58,9 @@ impl PointerGrabStatus {
     }
 }
 
+/// `GrabKeyboard` 的服务端完成状态与 [`PointerGrabStatus`] 使用同一套协议值。
+pub type KeyboardGrabStatus = PointerGrabStatus;
+
 /// 一个错误包（X11 error，32 字节，字节 0 = 0）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X11Error {
@@ -838,6 +841,33 @@ impl Connection {
     /// 避免菜单关闭后全局指针一直留在抓取状态。
     pub fn ungrab_pointer(&mut self) -> Result<(), String> {
         self.send(&crate::encode::encode_ungrab_pointer(0))?;
+        self.flush()
+    }
+
+    /// 抓取键盘事件（`GrabKeyboard`，opcode 31）。
+    ///
+    /// 原生弹层使用独立连接；抓取成功后按键先到弹层窗口，再由
+    /// [`crate::popup_surface`] 交回主窗口做 keymap / IME / repeat 处理。
+    /// `AlreadyGrabbed` 等状态与指针抓取一样可降级，不销毁弹层。
+    pub fn grab_keyboard(&mut self, grab_window: u32) -> Result<KeyboardGrabStatus, String> {
+        const POINTER_MODE_ASYNC: u8 = 1;
+        const KEYBOARD_MODE_ASYNC: u8 = 1;
+
+        self.send(&crate::encode::encode_grab_keyboard(
+            grab_window,
+            false,
+            POINTER_MODE_ASYNC,
+            KEYBOARD_MODE_ASYNC,
+            0,
+        ))?;
+        self.flush()?;
+        let (head, _extra) = self.read_reply_packet()?;
+        Ok(KeyboardGrabStatus::from_reply_byte(head[1]))
+    }
+
+    /// 释放当前连接持有的键盘抓取（`UngrabKeyboard`，opcode 32）。
+    pub fn ungrab_keyboard(&mut self) -> Result<(), String> {
+        self.send(&crate::encode::encode_ungrab_keyboard(0))?;
         self.flush()
     }
 

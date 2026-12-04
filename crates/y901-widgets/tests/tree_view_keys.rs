@@ -55,6 +55,7 @@ fn click_row(t: &mut UiTree, row: usize) {
     t.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(80.0, y),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
 }
 

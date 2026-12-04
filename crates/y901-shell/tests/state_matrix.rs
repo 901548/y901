@@ -10,7 +10,7 @@
 //! | 禁用 | `sem.disabled == true` **且** `exposed_to_ai == true`（禁用 ≠ 不可见） |
 //! | 勾选 | 切换后 `sem.checked` / `sem.value` 跟随 |
 //! | 数值 | `set_value` 后 `sem.value` 跟随 |
-//! | 选中 | 选中后 `state("selected")` / 值路径跟随 |
+//! | 选中 | 选中后 `Semantics::selected` / 值路径跟随 |
 //! | 焦点 | `Focus(true)` 后语义里的 focused 跟随 |
 
 use y901_ui::layout::LayoutCache;
@@ -81,6 +81,7 @@ fn disabled_widgets_stay_visible_to_the_accessibility_tree() {
         UiEvent::MouseDown {
             pos: Pos::new(10.0, 10.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     if r != EventResult::Ignored {
@@ -186,10 +187,25 @@ fn selection_state_follows_the_widget() {
         "表格容器应报 selected=1"
     );
     let kids = t.a11y_virtual_children();
-    let has_selected = kids
+    let mut selected_rows = kids
         .iter()
-        .any(|row| row.semantics.state.get("selected").is_some());
-    assert!(has_selected, "虚拟行里应有一行带 selected 状态");
+        .filter(|row| row.semantics.selected == Some(true));
+    let selected = selected_rows.next().expect("虚拟行里应有一行被选中");
+    assert_eq!(
+        selected
+            .semantics
+            .props
+            .iter()
+            .find(|(key, _)| key == "index")
+            .map(|(_, value)| value.as_str()),
+        Some("1"),
+        "选中的虚拟行应是数据下标 1"
+    );
+    assert_eq!(
+        selected_rows.count(),
+        0,
+        "虚拟行里应恰好有一行带标准 selected 状态"
+    );
 
     // ListView
     let mut lv = ListView::new("lv", 24.0);

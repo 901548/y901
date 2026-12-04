@@ -556,6 +556,7 @@ mod tests {
         let _ = tree.dispatch(&UiEvent::MouseUp {
             pos: Pos::new(r.x + 10.0, r.y + 10.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         });
         assert!(tree.has_popup(), "点击菜单标题应挂载浮层");
         assert!(

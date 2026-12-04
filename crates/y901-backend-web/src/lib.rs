@@ -1730,7 +1730,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     let pointer_id: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
     // **按下时的坐标与按钮**。`pointercancel` 不保证带最后一次 move，
     // 必须用它补 MouseUp；否则按下后系统手势直接取消会留下永久拖拽态。
-    let press_origin: Rc<std::cell::Cell<Option<(f32, f32, MouseButton)>>> =
+    type PressOrigin = (f32, f32, MouseButton, y901_ui::Modifiers);
+    let press_origin: Rc<std::cell::Cell<Option<PressOrigin>>> =
         Rc::new(std::cell::Cell::new(None));
     // **非主指针**（第二根及以后的手指 / 笔）。
     //
@@ -1850,11 +1851,14 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 me.offset_x() as f32,
                 me.offset_y() as f32,
             );
-            press_origin_for.set(Some((px, py, button)));
+            let mods =
+                keys::mods_from_event(me.ctrl_key(), me.shift_key(), me.alt_key(), me.meta_key());
+            press_origin_for.set(Some((px, py, button, mods)));
             evs.borrow_mut().push_back(RawEvent::MouseDown {
                 x: px,
                 y: py,
                 button,
+                mods,
             });
             // **关键：先 `preventDefault()` 再抢焦点**。
             // canvas 上有 `tabindex="0"`，浏览器在按下事件的**默认动作**里会把焦点移到
@@ -1918,10 +1922,13 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 me.offset_x() as f32,
                 me.offset_y() as f32,
             );
+            let mods =
+                keys::mods_from_event(me.ctrl_key(), me.shift_key(), me.alt_key(), me.meta_key());
             evs.borrow_mut().push_back(RawEvent::MouseUp {
                 x: px,
                 y: py,
                 button,
+                mods,
             });
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
@@ -1958,9 +1965,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
             let _ = canvas.release_pointer_capture(id);
             pointer_cell.set(None);
-            if let Some((x, y, button)) = press_origin_for.take() {
+            if let Some((x, y, button, mods)) = press_origin_for.take() {
                 evs.borrow_mut()
-                    .push_back(RawEvent::MouseUp { x, y, button });
+                    .push_back(RawEvent::MouseUp { x, y, button, mods });
             }
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
@@ -2588,6 +2595,7 @@ mod pointer_move_coalescing_tests {
             x: 1.0,
             y: 2.0,
             button: MouseButton::Left,
+            mods: Default::default(),
         });
         push_pointer_move(&queue, 3.0, 4.0);
         push_pointer_move(&queue, 5.0, 6.0);
@@ -2601,6 +2609,7 @@ mod pointer_move_coalescing_tests {
                     x: 1.0,
                     y: 2.0,
                     button: MouseButton::Left,
+                    mods: Default::default(),
                 },
                 RawEvent::MouseMove { x: 5.0, y: 6.0 },
             ]
@@ -2646,6 +2655,7 @@ mod wheel_coalescing_tests {
             x: 30.0,
             y: 40.0,
             button: MouseButton::Left,
+            mods: Default::default(),
         });
         push_wheel(&queue, 30.0, 40.0, 4.0, Modifiers::default());
         push_wheel(
@@ -2679,6 +2689,7 @@ mod wheel_coalescing_tests {
                     x: 30.0,
                     y: 40.0,
                     button: MouseButton::Left,
+                    mods: Default::default(),
                 },
                 RawEvent::Wheel {
                     x: 30.0,
@@ -2759,11 +2770,13 @@ mod debug_tests {
                 x: 1.0,
                 y: 2.0,
                 button: MouseButton::Left,
+                mods: Default::default(),
             },
             RawEvent::MouseUp {
                 x: 1.0,
                 y: 2.0,
                 button: MouseButton::Left,
+                mods: Default::default(),
             },
             RawEvent::Wheel {
                 x: 1.0,

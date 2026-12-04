@@ -42,6 +42,7 @@ fn listview_scrollbar_click_does_not_select_row() {
         &UiEvent::MouseDown {
             pos: bar_pos,
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     tree.dispatch_to(
@@ -55,6 +56,7 @@ fn listview_scrollbar_click_does_not_select_row() {
         &UiEvent::MouseUp {
             pos: Pos::new(296.0, 150.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     tree.layout(Size::new(300.0, 200.0), &Mono);
@@ -162,6 +164,7 @@ fn dialog_buttons_emit_action_and_close() {
         &UiEvent::MouseDown {
             pos: Pos::new(ok_x, btn_y),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
 
@@ -190,6 +193,7 @@ fn dialog_without_buttons_still_traps_clicks() {
         &UiEvent::MouseDown {
             pos: Pos::new(5.0, 5.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert!(tree.drain_commands().is_empty(), "无按钮时点击不应产生命令");

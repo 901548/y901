@@ -23,8 +23,9 @@ use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
 use y901_ui::{
-    Color, Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos,
-    Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Command, Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key,
+    Modifiers, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent,
+    Widget,
 };
 
 use crate::text_input::{Clipboard, NullClipboard};
@@ -39,6 +40,9 @@ const DEFAULT_ROWS: usize = 4;
 const GUTTER_MIN_DIGITS: usize = 2;
 /// 行号与分隔线之间的逻辑像素间距。
 const GUTTER_RIGHT_PAD: f32 = 8.0;
+
+/// 文本变化 / 提交回调的统一签名。
+type TextCallback = Box<dyn FnMut(&str)>;
 
 /// 软换行后的一条**可视行**：缓冲区里的字节区间（不含行尾的 `\n`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +160,19 @@ pub struct TextArea {
     /// 只复制空格与制表符，不做括号配对/语言感知缩进 —— 后者需要语法信息，
     /// 不属于通用 GUI 框架的默认能力。
     auto_indent: bool,
+    /// 文本变化回调：用户编辑、粘贴、撤销、IME 提交与 RPC 写入都会触发。
+    ///
+    /// 程序侧 [`TextArea::set_text`] / [`TextArea::clear`] 不触发，避免应用回写
+    /// 自己的状态时收到伪事件。
+    on_change: Option<TextCallback>,
+    /// 文本变化命令：参数为 `{"text", "len", "cursor", "anchor"}`。
+    change_command: Option<Command>,
+    /// 提交回调：多行编辑器按 `Ctrl+Enter` 时触发（普通 Enter 仍是换行）。
+    on_submit: Option<TextCallback>,
+    /// 提交命令：参数同变化命令；`Ctrl+Enter` 时发出。
+    submit_command: Option<Command>,
+    /// 真实文本编辑计数；光标移动、滚动、换行开关与密码模式不会递增。
+    text_epoch: u64,
 }
 
 impl TextArea {
@@ -212,6 +229,11 @@ impl TextArea {
             line_numbers: false,
             gutter_w: 0.0,
             auto_indent: false,
+            on_change: None,
+            change_command: None,
+            on_submit: None,
+            submit_command: None,
+            text_epoch: 0,
         }
     }
 
@@ -282,6 +304,41 @@ impl TextArea {
     /// 运行时开关自动缩进（只影响后续回车，不改已有文本）。
     pub fn set_auto_indent(&mut self, on: bool) {
         self.auto_indent = on;
+    }
+
+    /// 文本变化回调：`(最新全文，含换行符)`。
+    ///
+    /// 键入、粘贴、剪切、退格/删除、撤销/重做、IME 提交、Tab 缩进、自动缩进
+    /// 以及 RPC/无障碍的 `set_text` / `insert_text` 都会触发。光标移动、选区变化、
+    /// 滚动和换行/行号/密码模式切换不会触发。
+    ///
+    /// 程序侧 [`TextArea::set_text`] / [`TextArea::clear`] 不触发。
+    /// 密码模式下回调拿到原文；渲染与语义树才按 `*` 打码。
+    pub fn on_change(mut self, f: impl FnMut(&str) + 'static) -> Self {
+        self.on_change = Some(Box::new(f));
+        self
+    }
+
+    /// 文本变化命令：每次真实编辑发出一条，参数为
+    /// `{"text": String, "len": usize, "cursor": usize, "anchor": usize}`。
+    pub fn change_command(mut self, cmd: Command) -> Self {
+        self.change_command = Some(cmd);
+        self
+    }
+
+    /// 提交回调：多行编辑器按 `Ctrl+Enter` 时触发，参数为当前全文。
+    ///
+    /// 普通 `Enter` 始终插入换行，不会被提交劫持；自动重复的 `Ctrl+Enter`
+    /// 按一次性动作处理，不会连续提交。
+    pub fn on_submit(mut self, f: impl FnMut(&str) + 'static) -> Self {
+        self.on_submit = Some(Box::new(f));
+        self
+    }
+
+    /// 提交命令：多行编辑器按 `Ctrl+Enter` 时发出，参数同 [`TextArea::change_command`]。
+    pub fn submit_command(mut self, cmd: Command) -> Self {
+        self.submit_command = Some(cmd);
+        self
     }
 
     /// **软换行开关**（默认开启）。
@@ -372,7 +429,7 @@ impl TextArea {
             self.buffer.delete_selection();
         }
         self.buffer.insert_str(&" ".repeat(n));
-        self.touch();
+        self.touch_text();
         true
     }
 
@@ -400,7 +457,7 @@ impl TextArea {
         for _ in 0..remove {
             self.buffer.backspace();
         }
-        self.touch();
+        self.touch_text();
         true
     }
 
@@ -492,13 +549,13 @@ impl TextArea {
     /// 设文本（光标移到末尾）。
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.buffer = TextBuffer::from_text(text);
-        self.touch();
+        self.touch_text();
     }
 
     /// 清空。
     pub fn clear(&mut self) {
         self.buffer = TextBuffer::new();
-        self.touch();
+        self.touch_text();
     }
 
     /// 当前文本（含换行符）。
@@ -553,6 +610,45 @@ impl TextArea {
         self.last_blink = Instant::now();
         self.goal_x = None;
         self.needs_relayout = true;
+    }
+
+    /// 文本真的被编辑时调用：常规脏标记 + 变更计数。
+    fn touch_text(&mut self) {
+        self.touch();
+        self.text_epoch = self.text_epoch.wrapping_add(1);
+    }
+
+    /// 本次事件涉及的全文、光标与锚点参数。
+    fn text_event_args(&self) -> Json {
+        Json::obj()
+            .set("text", self.buffer.text())
+            .set("len", self.buffer.len_bytes())
+            .set("cursor", self.buffer.cursor())
+            .set("anchor", self.buffer.anchor())
+    }
+
+    /// 文本变化后的统一出口：先回调，再发命令。
+    fn notify_text_change(&mut self, ctx: &mut EventCtx) {
+        let text = self.buffer.text();
+        if let Some(cb) = self.on_change.as_mut() {
+            cb(text);
+        }
+        if let Some(cmd) = self.change_command.as_ref() {
+            let cmd = crate::command_with_args(cmd, self.text_event_args());
+            ctx.emit_command(cmd);
+        }
+    }
+
+    /// `Ctrl+Enter` 的统一提交出口。
+    fn notify_submit(&mut self, ctx: &mut EventCtx) {
+        let text = self.buffer.text();
+        if let Some(cb) = self.on_submit.as_mut() {
+            cb(text);
+        }
+        if let Some(cmd) = self.submit_command.as_ref() {
+            let cmd = crate::command_with_args(cmd, self.text_event_args());
+            ctx.emit_command(cmd);
+        }
     }
 
     /// 实际内边距（DIP → 物理像素）。
@@ -1032,7 +1128,13 @@ impl TextArea {
 
     // ---------- 键盘 ----------
 
-    fn handle_key(&mut self, key: Key, mods: Modifiers, repeat: bool) -> EventResult {
+    fn handle_key(
+        &mut self,
+        ctx: &mut EventCtx,
+        key: Key,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> EventResult {
         // 与 `TextInput` 同一规则：重复事件只允许导航/删字，字符走 `Text`。
         if repeat && !key.is_repeatable() {
             return EventResult::Handled;
@@ -1071,7 +1173,7 @@ impl TextArea {
                         let owned = text.to_string();
                         self.clipboard.set(&owned);
                         self.buffer.delete_selection();
-                        self.touch();
+                        self.touch_text();
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
@@ -1079,7 +1181,7 @@ impl TextArea {
                 Key::Char('v') | Key::Char('V') => {
                     if let Some(text) = self.clipboard.get() {
                         self.buffer.insert_str(&text);
-                        self.touch();
+                        self.touch_text();
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
@@ -1092,14 +1194,14 @@ impl TextArea {
                         self.buffer.undo()
                     };
                     if changed {
-                        self.touch();
+                        self.touch_text();
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
                 }
                 Key::Char('y') | Key::Char('Y') => {
                     if self.buffer.redo() {
-                        self.touch();
+                        self.touch_text();
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
@@ -1132,6 +1234,11 @@ impl TextArea {
                     }
                     return EventResult::Handled;
                 }
+                // Ctrl+Enter = 提交；普通 Enter 仍由下面的换行分支处理。
+                Key::Enter => {
+                    self.notify_submit(ctx);
+                    return EventResult::Handled;
+                }
                 _ => return EventResult::Ignored,
             }
         }
@@ -1144,7 +1251,7 @@ impl TextArea {
         match key {
             Key::Backspace => {
                 if self.buffer.backspace() {
-                    self.touch();
+                    self.touch_text();
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -1152,7 +1259,7 @@ impl TextArea {
             }
             Key::Delete => {
                 if self.buffer.delete_forward() {
-                    self.touch();
+                    self.touch_text();
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -1242,12 +1349,12 @@ impl TextArea {
                 } else {
                     self.buffer.insert_char('\n');
                 }
-                self.touch();
+                self.touch_text();
                 EventResult::Redraw
             }
             Key::Char(c) if !c.is_control() => {
                 self.buffer.insert_char(c);
-                self.touch();
+                self.touch_text();
                 EventResult::Redraw
             }
             _ => EventResult::Ignored,
@@ -1386,195 +1493,206 @@ impl Widget for TextArea {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        if self.disabled {
-            return EventResult::Ignored;
-        }
-        // 编辑只返回 `Redraw`，下一次 `render` 才会用真实度量重排；但同一帧里
-        // 可能马上来点击 / 方向键 / IME 组字。先用缓存格宽把行表推进到最新文本，
-        // 保证命中与导航不会读旧换行。
-        self.relayout_cached();
-        match event {
-            UiEvent::Focus(on) => {
-                self.focused = *on;
-                self.caret_visible = *on;
-                self.last_blink = Instant::now();
-                EventResult::Redraw
+        let epoch = self.text_epoch;
+        // 事件主体放在一次性闭包里：这样 `return` 仍只结束本次处理，
+        // 而文本真的变化后可以在外层统一回调 / 发命令。
+        let result: EventResult = (|| {
+            if self.disabled {
+                return EventResult::Ignored;
             }
+            // 编辑只返回 `Redraw`，下一次 `render` 才会用真实度量重排；但同一帧里
+            // 可能马上来点击 / 方向键 / IME 组字。先用缓存格宽把行表推进到最新文本，
+            // 保证命中与导航不会读旧换行。
+            self.relayout_cached();
+            match event {
+                UiEvent::Focus(on) => {
+                    self.focused = *on;
+                    self.caret_visible = *on;
+                    self.last_blink = Instant::now();
+                    EventResult::Redraw
+                }
 
-            UiEvent::MouseDown { pos, button } => {
-                if !matches!(button, y901_ui::MouseButton::Left) {
-                    return EventResult::Ignored;
-                }
-                if !self.rect.contains(*pos) {
-                    return EventResult::Ignored;
-                }
-                // 只**请求**焦点：是否真的给由框架（Modal 作用域）决定。
-                ctx.request_focus(self.id.clone());
-                ctx.set_pointer_capture(self.id.clone());
-                self.dragging = true;
-                if self.in_line_number_gutter(*pos) {
-                    let visual_index = self.visual_line_at_screen(*pos);
-                    let (start, end) = self.logical_line_bounds_inclusive(visual_index);
-                    self.gutter_anchor = Some((start, end));
-                    self.buffer.set_selection(start, end);
-                    self.touch_caret();
-                    // 行号槽不复用正文双击选词：连续点同一行号仍是整行选择。
-                    self.last_click = None;
-                    return EventResult::Redraw;
-                }
-                self.gutter_anchor = None;
-                let byte = self.byte_at_screen(*pos);
-                // 双击 → 选中整词；否则落光标。判定与 `TextInput` 同一套（时间 + 距离）。
-                if self.is_double_click(*pos) {
-                    self.buffer.select_word_at(byte);
-                } else {
-                    self.buffer.set_cursor(byte);
-                }
-                self.last_click = Some((Instant::now(), *pos));
-                self.goal_x = None;
-                EventResult::Redraw
-            }
-
-            UiEvent::MouseMove { pos } => {
-                if !self.dragging {
-                    return EventResult::Ignored;
-                }
-                if self.gutter_anchor.is_some() {
-                    self.extend_gutter_selection(*pos);
-                    return EventResult::Redraw;
-                }
-                let byte = self.byte_at_screen(*pos);
-                let anchor = self.buffer.anchor();
-                self.buffer.set_selection(anchor, byte);
-                self.caret_visible = true;
-                EventResult::Redraw
-            }
-
-            UiEvent::MouseUp { .. } => {
-                if self.dragging {
-                    self.dragging = false;
-                    self.gutter_anchor = None;
-                    ctx.release_pointer_capture();
-                    return EventResult::Handled;
-                }
-                EventResult::Ignored
-            }
-
-            UiEvent::Text(text) => {
-                if !self.focused {
-                    return EventResult::Ignored;
-                }
-                // 提交即消费预编辑串（否则候选串会叠在正文上重复显示）。
-                self.preedit.clear();
-                self.buffer.insert_str(text);
-                self.touch();
-                EventResult::Redraw
-            }
-
-            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
-                if !self.focused {
-                    return EventResult::Ignored;
-                }
-                let repeat = matches!(event, UiEvent::KeyRepeat { .. });
-                self.handle_key(*key, *modifiers, repeat)
-            }
-
-            UiEvent::Compose(text) => {
-                if !self.focused {
-                    return EventResult::Ignored;
-                }
-                self.preedit = text.clone();
-                // 把 IME 候选窗钉在光标处（多行必须用光标所在行的 y）
-                let index = self.line_index_of_byte(self.buffer.cursor());
-                let text_left =
-                    self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
-                let x = text_left + self.x_in_line(&self.lines[index], self.buffer.cursor())
-                    - self.scroll_x;
-                let y = self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
-                ctx.set_ime_candidate(Pos::new(x, y + self.line_h));
-                EventResult::Redraw
-            }
-
-            UiEvent::Wheel { delta, mods, .. } => {
-                // 不换行模式下 Shift+滚轮横向滚动；Shift 在其它模式下仍交给
-                // 祖先（例如横向 ScrollView），避免抢走它们的语义。
-                if !self.wrap && mods.shift {
-                    let max = self.max_scroll_x();
-                    if max <= 0.0 {
+                UiEvent::MouseDown { pos, button, .. } => {
+                    if !matches!(button, y901_ui::MouseButton::Left) {
                         return EventResult::Ignored;
                     }
-                    let before = self.scroll_x;
-                    self.scroll_x = (self.scroll_x - *delta).clamp(0.0, max);
-                    return if (self.scroll_x - before).abs() > 0.01 {
+                    if !self.rect.contains(*pos) {
+                        return EventResult::Ignored;
+                    }
+                    // 只**请求**焦点：是否真的给由框架（Modal 作用域）决定。
+                    ctx.request_focus(self.id.clone());
+                    ctx.set_pointer_capture(self.id.clone());
+                    self.dragging = true;
+                    if self.in_line_number_gutter(*pos) {
+                        let visual_index = self.visual_line_at_screen(*pos);
+                        let (start, end) = self.logical_line_bounds_inclusive(visual_index);
+                        self.gutter_anchor = Some((start, end));
+                        self.buffer.set_selection(start, end);
+                        self.touch_caret();
+                        // 行号槽不复用正文双击选词：连续点同一行号仍是整行选择。
+                        self.last_click = None;
+                        return EventResult::Redraw;
+                    }
+                    self.gutter_anchor = None;
+                    let byte = self.byte_at_screen(*pos);
+                    // 双击 → 选中整词；否则落光标。判定与 `TextInput` 同一套（时间 + 距离）。
+                    if self.is_double_click(*pos) {
+                        self.buffer.select_word_at(byte);
+                    } else {
+                        self.buffer.set_cursor(byte);
+                    }
+                    self.last_click = Some((Instant::now(), *pos));
+                    self.goal_x = None;
+                    EventResult::Redraw
+                }
+
+                UiEvent::MouseMove { pos } => {
+                    if !self.dragging {
+                        return EventResult::Ignored;
+                    }
+                    if self.gutter_anchor.is_some() {
+                        self.extend_gutter_selection(*pos);
+                        return EventResult::Redraw;
+                    }
+                    let byte = self.byte_at_screen(*pos);
+                    let anchor = self.buffer.anchor();
+                    self.buffer.set_selection(anchor, byte);
+                    self.caret_visible = true;
+                    EventResult::Redraw
+                }
+
+                UiEvent::MouseUp { .. } => {
+                    if self.dragging {
+                        self.dragging = false;
+                        self.gutter_anchor = None;
+                        ctx.release_pointer_capture();
+                        return EventResult::Handled;
+                    }
+                    EventResult::Ignored
+                }
+
+                UiEvent::Text(text) => {
+                    if !self.focused {
+                        return EventResult::Ignored;
+                    }
+                    // 提交即消费预编辑串（否则候选串会叠在正文上重复显示）。
+                    self.preedit.clear();
+                    self.buffer.insert_str(text);
+                    self.touch_text();
+                    EventResult::Redraw
+                }
+
+                UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
+                    if !self.focused {
+                        return EventResult::Ignored;
+                    }
+                    let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                    self.handle_key(ctx, *key, *modifiers, repeat)
+                }
+
+                UiEvent::Compose(text) => {
+                    if !self.focused {
+                        return EventResult::Ignored;
+                    }
+                    self.preedit = text.clone();
+                    // 把 IME 候选窗钉在光标处（多行必须用光标所在行的 y）
+                    let index = self.line_index_of_byte(self.buffer.cursor());
+                    let text_left =
+                        self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
+                    let x = text_left + self.x_in_line(&self.lines[index], self.buffer.cursor())
+                        - self.scroll_x;
+                    let y =
+                        self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
+                    ctx.set_ime_candidate(Pos::new(x, y + self.line_h));
+                    EventResult::Redraw
+                }
+
+                UiEvent::Wheel { delta, mods, .. } => {
+                    // 不换行模式下 Shift+滚轮横向滚动；Shift 在其它模式下仍交给
+                    // 祖先（例如横向 ScrollView），避免抢走它们的语义。
+                    if !self.wrap && mods.shift {
+                        let max = self.max_scroll_x();
+                        if max <= 0.0 {
+                            return EventResult::Ignored;
+                        }
+                        let before = self.scroll_x;
+                        self.scroll_x = (self.scroll_x - *delta).clamp(0.0, max);
+                        return if (self.scroll_x - before).abs() > 0.01 {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        };
+                    }
+                    // 多行编辑器必须能滚：内容超过可视高度时，其它可滚动控件
+                    // （ScrollView / ListView / Table / TreeView）都有 Wheel 分支，
+                    // 这里缺了就只能靠移动光标来"滚"，鼠标滚轮会一路传给祖先。
+                    let max_scroll =
+                        (self.lines.len() as f32 * self.line_h - self.inner_h).max(0.0);
+                    if max_scroll <= 0.0 {
+                        return EventResult::Ignored;
+                    }
+                    let before = self.scroll_y;
+                    // `delta` 为正 = 向上滚（与 `UiEvent::Wheel` 的约定一致）→ scroll_y 减小。
+                    self.scroll_y = (self.scroll_y - *delta).clamp(0.0, max_scroll);
+                    if (self.scroll_y - before).abs() > 0.01 {
                         EventResult::Redraw
                     } else {
                         EventResult::Ignored
-                    };
+                    }
                 }
-                // 多行编辑器必须能滚：内容超过可视高度时，其它可滚动控件
-                // （ScrollView / ListView / Table / TreeView）都有 Wheel 分支，
-                // 这里缺了就只能靠移动光标来"滚"，鼠标滚轮会一路传给祖先。
-                let max_scroll = (self.lines.len() as f32 * self.line_h - self.inner_h).max(0.0);
-                if max_scroll <= 0.0 {
-                    return EventResult::Ignored;
-                }
-                let before = self.scroll_y;
-                // `delta` 为正 = 向上滚（与 `UiEvent::Wheel` 的约定一致）→ scroll_y 减小。
-                self.scroll_y = (self.scroll_y - *delta).clamp(0.0, max_scroll);
-                if (self.scroll_y - before).abs() > 0.01 {
-                    EventResult::Redraw
-                } else {
-                    EventResult::Ignored
-                }
-            }
 
-            UiEvent::Tick => {
-                if !self.focused {
-                    return EventResult::Ignored;
+                UiEvent::Tick => {
+                    if !self.focused {
+                        return EventResult::Ignored;
+                    }
+                    if self.last_blink.elapsed() >= BLINK {
+                        self.caret_visible = !self.caret_visible;
+                        self.last_blink = Instant::now();
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
                 }
-                if self.last_blink.elapsed() >= BLINK {
-                    self.caret_visible = !self.caret_visible;
-                    self.last_blink = Instant::now();
-                    EventResult::Redraw
-                } else {
-                    EventResult::Ignored
-                }
-            }
 
-            UiEvent::Action { name, args } => match name.as_str() {
-                "set_text" => {
-                    let text = args
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    self.buffer = TextBuffer::from_text(text);
-                    self.touch();
-                    EventResult::Redraw
-                }
-                "focus" => {
-                    ctx.request_focus(self.id.clone());
-                    EventResult::Redraw
-                }
-                "select_all" => {
-                    self.buffer.select_all();
-                    EventResult::Redraw
-                }
-                "insert_text" => {
-                    let text = args
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    self.buffer.insert_str(&text);
-                    self.touch();
-                    EventResult::Redraw
-                }
+                UiEvent::Action { name, args } => match name.as_str() {
+                    "set_text" => {
+                        let text = args
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        self.buffer = TextBuffer::from_text(text);
+                        self.touch_text();
+                        EventResult::Redraw
+                    }
+                    "focus" => {
+                        ctx.request_focus(self.id.clone());
+                        EventResult::Redraw
+                    }
+                    "select_all" => {
+                        self.buffer.select_all();
+                        EventResult::Redraw
+                    }
+                    "insert_text" => {
+                        let text = args
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        self.buffer.insert_str(&text);
+                        self.touch_text();
+                        EventResult::Redraw
+                    }
+                    _ => EventResult::Ignored,
+                },
+
                 _ => EventResult::Ignored,
-            },
-
-            _ => EventResult::Ignored,
+            }
+        })();
+        if self.text_epoch != epoch {
+            self.notify_text_change(ctx);
         }
+        result
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -1874,6 +1992,8 @@ fn is_zero_width_mark(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
     use y901_ui::MouseButton;
 
@@ -2190,6 +2310,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0, 4.0 + 16.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(
@@ -2307,6 +2428,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0, 4.0 + 16.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(area.cursor(), 4, "点第二行行首应落在 'd' 之前");
@@ -2325,6 +2447,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0 + gutter + 16.0, 12.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(
@@ -2345,6 +2468,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0 + gutter * 0.5, 4.0 + 16.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(area.selection(), Some((4, 7)));
@@ -2362,6 +2486,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(4.0, 4.0 + 16.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(area.selection(), None, "行号槽左侧内边距不算行号命中");
@@ -2381,6 +2506,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0 + gutter * 0.5, 4.0 + 16.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(area.selection(), Some((4, 8)), "整行选择必须包含行尾换行符");
@@ -2402,6 +2528,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0 + gutter * 0.5, 4.0 + 16.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(
@@ -2425,6 +2552,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0 + gutter * 0.5, 4.0 + 16.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(area.selection(), Some((3, 6)), "第二行整行应含换行");
@@ -2451,6 +2579,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(8.0 + gutter + 40.0, 4.0 + 48.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
 
@@ -2459,6 +2588,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(8.0 + gutter * 0.5, 4.0 + 48.0 + 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         area.event(
@@ -2488,6 +2618,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: click,
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         area.event(
@@ -2495,6 +2626,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: click,
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(area.selection(), Some((0, 12)));
@@ -2619,6 +2751,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(20.0, 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert!(matches!(r, EventResult::Redraw | EventResult::Handled));
@@ -2738,6 +2871,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(20.0, 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(
@@ -2752,6 +2886,7 @@ mod tests {
             &UiEvent::MouseDown {
                 pos: Pos::new(2.0, 8.0),
                 button: MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(area.cursor(), 0, "点行号槽应回到行首");
@@ -2991,5 +3126,130 @@ mod tests {
              visual_lines={visual_lines} relayout_best={relayout_best:?} \
              line_lookup_best={lookup_best:?}"
         );
+    }
+
+    #[test]
+    fn change_callback_and_command_cover_newline_and_non_text_toggles() {
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let mut area = TextArea::new("editor")
+            .with_text("abc")
+            .on_change(move |text| sink.borrow_mut().push(text.to_string()))
+            .change_command(Command::app("editor:changed", Json::Null));
+        mount(&mut area, 240.0, 120.0);
+        focus(&mut area);
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::Key {
+                key: Key::Enter,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(area.text(), "abc\n");
+        assert_eq!(*seen.borrow(), vec!["abc\n".to_string()]);
+        let Some(Command::App { name, args }) = c.commands.last() else {
+            panic!("换行也是文本变化，必须发命令");
+        };
+        assert_eq!(name, "editor:changed");
+        assert_eq!(args.get("text").and_then(Json::as_str), Some("abc\n"));
+
+        // 光标移动、软换行与行号槽切换都不算文本变化。
+        let before = seen.borrow().len();
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::Key {
+                key: Key::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(c.commands.is_empty());
+        assert_eq!(seen.borrow().len(), before);
+
+        area.set_wrap(false);
+        area.set_line_numbers(true);
+        assert_eq!(seen.borrow().len(), before, "显示模式切换不能伪造变更");
+
+        // 撤销是真实文本变化，必须再次通知。
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::Key {
+                key: Key::Char('z'),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(area.text(), "abc");
+        assert_eq!(seen.borrow().last().map(String::as_str), Some("abc"));
+        assert_eq!(c.commands.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_enter_submits_but_plain_enter_still_inserts_a_newline() {
+        let submitted = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = submitted.clone();
+        let mut area = TextArea::new("editor")
+            .with_text("第一行")
+            .on_submit(move |text| sink.borrow_mut().push(text.to_string()))
+            .submit_command(Command::app("editor:submit", Json::Null));
+        mount(&mut area, 240.0, 120.0);
+        focus(&mut area);
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::Key {
+                key: Key::Enter,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(area.text(), "第一行\n");
+        assert!(submitted.borrow().is_empty(), "普通 Enter 不能劫持为提交");
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::Key {
+                key: Key::Enter,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(area.text(), "第一行\n", "Ctrl+Enter 不能插入换行");
+        assert_eq!(*submitted.borrow(), vec!["第一行\n".to_string()]);
+        let Some(Command::App { name, args }) = c.commands.last() else {
+            panic!("Ctrl+Enter 必须发出提交命令");
+        };
+        assert_eq!(name, "editor:submit");
+        assert_eq!(args.get("text").and_then(Json::as_str), Some("第一行\n"));
+    }
+
+    #[test]
+    fn programmatic_set_text_does_not_echo_change() {
+        let calls = Rc::new(RefCell::new(0usize));
+        let counter = calls.clone();
+        let mut area = TextArea::new("editor")
+            .with_text("a")
+            .on_change(move |_| *counter.borrow_mut() += 1);
+        mount(&mut area, 240.0, 120.0);
+        focus(&mut area);
+        area.set_text("external");
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::Key {
+                key: Key::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(*calls.borrow(), 0, "应用回写文本不应产生伪变更事件");
     }
 }

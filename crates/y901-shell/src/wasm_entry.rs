@@ -128,11 +128,11 @@ fn event_trace(ev: &UiEvent) -> Option<(&'static str, String)> {
                 pos.x, pos.y
             ),
         )),
-        UiEvent::MouseDown { pos, button } => Some((
+        UiEvent::MouseDown { pos, button, .. } => Some((
             "mouse_down",
             format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
         )),
-        UiEvent::MouseUp { pos, button } => Some((
+        UiEvent::MouseUp { pos, button, .. } => Some((
             "mouse_up",
             format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
         )),

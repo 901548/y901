@@ -460,6 +460,8 @@ pub enum RawEvent {
         y: f32,
         /// `MouseDown` 的哪个鼠标键。
         button: MouseButton,
+        /// 按下时的修饰键；Ctrl/Shift+点击靠它区分多选手势。
+        mods: Modifiers,
     },
     /// 抬起鼠标。
     MouseUp {
@@ -469,6 +471,8 @@ pub enum RawEvent {
         y: f32,
         /// `MouseUp` 的哪个鼠标键。
         button: MouseButton,
+        /// 抬起时的修饰键。
+        mods: Modifiers,
     },
     /// 滚轮；带修饰键，因为 Ctrl+滚轮常用来缩放。
     Wheel {
@@ -551,13 +555,15 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
         RawEvent::MouseMove { x, y } => Some(UiEvent::MouseMove {
             pos: y901_ui::Pos::new(*x, *y),
         }),
-        RawEvent::MouseDown { x, y, button } => Some(UiEvent::MouseDown {
+        RawEvent::MouseDown { x, y, button, mods } => Some(UiEvent::MouseDown {
             pos: y901_ui::Pos::new(*x, *y),
             button: *button,
+            modifiers: *mods,
         }),
-        RawEvent::MouseUp { x, y, button } => Some(UiEvent::MouseUp {
+        RawEvent::MouseUp { x, y, button, mods } => Some(UiEvent::MouseUp {
             pos: y901_ui::Pos::new(*x, *y),
             button: *button,
+            modifiers: *mods,
         }),
         RawEvent::FileDrop { paths, files, x, y } => Some(UiEvent::FileDrop {
             paths: paths.clone(),
@@ -621,14 +627,19 @@ mod tests {
                 x: 10.0,
                 y: 20.0,
                 button: MouseButton::Left,
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
             },
             Size::new(100.0, 100.0),
         )
         .expect("event");
         match ev {
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown { pos, modifiers, .. } => {
                 assert_eq!(pos.x, 10.0);
                 assert_eq!(pos.y, 20.0);
+                assert!(modifiers.ctrl, "鼠标修饰键必须原样翻译到 UiEvent");
             }
             other => panic!("unexpected {other:?}"),
         }

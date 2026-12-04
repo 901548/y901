@@ -10,6 +10,18 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
 | **T3** | Browsers (wasm32) | multiple canvases/runtimes per page + DOM events | **Demo/reach only.** Not production-ready. No compatibility promise; may break between 0.x releases. | compile + smoke tests |
 | **Out of scope** | macOS, Wayland | none | No backend. Do not expect builds. Wayland users run the X11 backend through XWayland. | — |
 
+Shared input contract: `UiEvent::MouseDown` / `UiEvent::MouseUp` carry the active
+Ctrl / Shift / Alt modifiers on Win32, X11 and Web, so multi-select gestures do not
+depend on a separate key event arriving first. Win32 maps `VK_SPACE` to
+`Key::Char(' ')` and de-duplicates the following `WM_CHAR(' ')`, which keeps Space
+activation working without inserting a second space into text controls.
+
+Form controls share one disabled contract on every backend: `disabled(true)` removes
+the node from Tab traversal, ignores pointer / wheel / keyboard / accessibility
+actions, keeps it visible with `disabled=true` in the semantics tree, and renders
+with the theme's `State::Disabled`. `Tabs` still consumes animation ticks, and
+programmatic state updates remain available for application-driven synchronization.
+
 ## What each tier means in practice
 
 ### T1 — Windows
@@ -21,7 +33,8 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
   non-modal popup outside the client area in an owned `WS_EX_NOACTIVATE` surface.
   Focus, semantics and input stay in the main tree. Failure falls back to the
   in-window Overlay. Linux/X11 has a matching experimental `override-redirect`
-  surface on its own X11 connection; Web still has no independent OS popup.
+  surface on its own X11 connection with pointer and keyboard grabs; Web still
+  has no independent OS popup.
 - Known constraints: the default build targets the VC++ runtime; building does not require
   Visual Studio or the Windows SDK.
 
@@ -33,26 +46,30 @@ has an explicit tier. The tier determines what CI enforces and what users can ex
   falls back to `SoftBackend + MIT-SHM/PutImage`. Runtime system graphics libraries are
   a deployment dependency, not a build-time C dependency.
 - CI runs the whole workspace plus X11 integration tests under Xvfb
-  (`docs/evidence/cross-platform/linux-verify-2026-12-03.log`:
+  (`docs/evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log`:
   11/11 steps exit 0, golden 37 passed, real-window 25 passed / 2 ignored, X11 GPU
-  4/4 passed, protocol/resize 10/10 passed, full workspace 1606 passed / 40 ignored /
-  229 targets on WSL2+Xvfb with llvmpipe; direct GPU evidence in
+  4/4 passed, protocol/resize 10/10 passed, full workspace 1676 passed / 40 ignored /
+  230 targets on WSL2+Xvfb with llvmpipe; direct GPU evidence in
   `linux-x11-native-popup-gpu-2026-12-03.log`).
 - Experimental native popups use an independent `override-redirect` top-level
   window, X11 connection, GC and soft rasteriser. The topmost non-modal popup that
   naturally clips outside the client area is translated from client to root
   coordinates with `TranslateCoordinates`; pointer events are mapped back into the
-   main tree. The popup grabs `ButtonPress` / `ButtonRelease` / `PointerMotion` on
-   its own connection, so clicks and drags outside the surface still reach the
-   same tree. Grab conflicts keep the popup visible and retry with exponential
-   backoff from 100ms up to 2s; once the external grab is released the popup
-   automatically reacquires it and resets the backoff. Close releases the grab.
-   Keyboard and IME focus stay on the main window. Losing main-window focus
-   closes native popups without closing in-window Overlays. A keyboard grab, a
-   separate keyboard focus and a separate accessibility window are not
-   implemented yet. Evidence:
-   `docs/evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log`,
-   auto-recovery rerun `docs/evidence/cross-platform/linux-verify-2026-12-04.log`.
+  main tree. The popup grabs `ButtonPress` / `ButtonRelease` / `PointerMotion`
+  and, independently, `KeyPress` / `KeyRelease` on its own connection. Key
+  events are handed back to the main window as raw keycode/state so the same
+  keymap, IME filter and repeat detector remain authoritative; a popup Escape
+  does not trigger the main window's fullscreen-exit shortcut. Each grab has its
+  own exponential retry from 100ms up to 2s, and an external release restores
+  it automatically. Close releases the keyboard grab before the pointer grab.
+  Keyboard and IME focus still belong to the main window. Losing main-window
+  focus closes native popups without closing in-window Overlays. A separate
+  keyboard focus and a separate accessibility window are not implemented yet.
+  Evidence:
+   `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`,
+   full rerun `docs/evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log`, and
+   earlier pointer-only
+   `docs/evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log`.
 - Real-X-server coverage now includes the XDND four-step chain and `XdndLeave`
   (must not close the window), `FocusIn`/`FocusOut`, wheel/side-button mapping,
   keyboard repeat, and clipboard `TARGETS` as `XA_ATOM`.

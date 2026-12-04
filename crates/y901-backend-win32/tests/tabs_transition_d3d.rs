@@ -83,6 +83,7 @@ fn tabs_transition_uses_panel_color_on_d3d() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(W as f32 / 3.0 * 1.5, 16.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(handle.get(), 1, "应切到第 1 页");
 

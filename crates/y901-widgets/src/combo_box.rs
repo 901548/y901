@@ -36,12 +36,16 @@ pub struct ComboBox {
     selected: Option<usize>,
     /// 选中项变化时发出的命令（args = {"index": i}）。
     command: Option<y901_ui::Command>,
+    /// 选中项变化回调。
+    on_change: Option<Box<dyn FnMut(usize)>>,
     /// 待发送的命令（`absorb_shared` 没有 `ctx`，由 `event` 代发）。
     pending_command: Option<y901_ui::Command>,
     /// popup 侧写入的选中项（由 `ComboList` 设置）。
     shared: Rc<Cell<Option<usize>>>,
     /// 弹层是否打开。`ComboList` 在关闭/析构时回写，供 `aria-expanded` 使用。
     open: Rc<Cell<bool>>,
+    /// 禁用后不参与 Tab 遍历，也不能打开列表或接收动作。
+    disabled: bool,
     rect: Rect,
     item: FlexItem,
     /// 可选样式覆盖（仅容器型表面）。
@@ -59,9 +63,11 @@ impl ComboBox {
             items: items.into_iter().map(Into::into).collect(),
             selected: None,
             command: None,
+            on_change: None,
             pending_command: None,
             shared: Rc::new(Cell::new(None)),
             open: Rc::new(Cell::new(false)),
+            disabled: false,
             rect: Rect::ZERO,
             item: FlexItem::default(),
             style: None,
@@ -85,9 +91,27 @@ impl ComboBox {
         self
     }
 
-    /// 选中变化回调。
+    /// 选中项变化时发出的命令（参数 `{"index": usize}`）。
+    ///
+    /// 这是历史名称，等价于 [`ComboBox::change_command`]；两者写同一个槽位，
+    /// 后调用者覆盖先调用者。
     pub fn command(mut self, cmd: y901_ui::Command) -> Self {
         self.command = Some(cmd);
+        self
+    }
+
+    /// 选中项变化命令（参数 `{"index": usize}`）。
+    pub fn change_command(mut self, cmd: y901_ui::Command) -> Self {
+        self.command = Some(cmd);
+        self
+    }
+
+    /// 选中项变化回调：参数为新的下标。
+    ///
+    /// 初始 `.selected(...)`、程序化读取和同值重选不会触发；弹层选择、
+    /// 闭合态键盘 `↑` / `↓` 以及无障碍 `select` 动作共享同一通知出口。
+    pub fn on_change(mut self, f: impl FnMut(usize) + 'static) -> Self {
+        self.on_change = Some(Box::new(f));
         self
     }
 
@@ -103,6 +127,12 @@ impl ComboBox {
     /// 设置 flex 约束。
     pub fn flex_item(mut self, item: FlexItem) -> Self {
         self.item = item;
+        self
+    }
+
+    /// 禁用后不参与 Tab 遍历，也不响应用户输入。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -136,7 +166,7 @@ impl ComboBox {
 
     /// 请求打开下拉列表。
     fn open_list(&mut self, ctx: &mut EventCtx) {
-        if self.items.is_empty() || self.open.get() {
+        if self.disabled || self.items.is_empty() || self.open.get() {
             return;
         }
         self.open.set(true);
@@ -155,26 +185,44 @@ impl ComboBox {
         ctx.request_popup(Box::new(move || Box::new(list)), self.box_rect());
     }
 
-    /// 把 popup 回传的选中项落库；返回 true = 有变化（需要重绘）。
-    fn absorb_shared(&mut self) -> bool {
-        let Some(i) = self.shared.take() else {
-            return false;
-        };
-        if i >= self.items.len() {
-            return false;
+    /// 选中项发生变化的唯一出口：先回调，再准备命令。
+    fn notify_change(&mut self, index: usize) {
+        if let Some(cb) = self.on_change.as_mut() {
+            cb(index);
         }
-        // **同值不重复发命令**：三态列表里"又选了当前项"很常见，
-        // 若每次都发 `select`，应用会收到一串重复事件（幂等但噪音大，
-        // 而且上位机可能把它当成"用户确实改了"）。
-        if self.selected == Some(i) {
-            return false;
-        }
-        self.selected = Some(i);
         if let Some(cmd) = self.command.as_ref() {
-            let args = y901_ui::json::Json::obj().set("index", i as i32);
+            let args = y901_ui::json::Json::obj().set("index", index as i32);
             self.pending_command = Some(crate::command_with_args(cmd, args));
         }
+    }
+
+    /// 写入新的选中项；返回 true = 值真的变了。
+    ///
+    /// **同值不重复通知**：三态列表里"又选了当前项"很常见，若每次都发
+    /// `select`，应用会收到一串重复事件（幂等但噪音大，而且上位机可能把它
+    /// 当成"用户确实改了"）。
+    fn select_index(&mut self, index: usize) -> bool {
+        if index >= self.items.len() || self.selected == Some(index) {
+            return false;
+        }
+        self.selected = Some(index);
+        self.notify_change(index);
         true
+    }
+
+    /// 把 popup 回传的选中项落库；返回 true = 有变化（需要重绘）。
+    fn absorb_shared(&mut self) -> bool {
+        let Some(index) = self.shared.take() else {
+            return false;
+        };
+        self.select_index(index)
+    }
+
+    /// 发出由 `absorb_shared` / 键盘选择准备好的命令。
+    fn emit_pending_command(&mut self, ctx: &mut EventCtx) {
+        if let Some(cmd) = self.pending_command.take() {
+            ctx.emit_command(cmd);
+        }
     }
 }
 
@@ -194,6 +242,10 @@ impl Widget for ComboBox {
 
     fn focusable(&self) -> bool {
         true
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     fn measure(
@@ -230,6 +282,9 @@ impl Widget for ComboBox {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         // 先吸收 popup 的选中结果。**焦点恢复必须包含在内**：浮层关闭时
         // `close_popup` 会把焦点还给 ComboBox，这是最常见、也最及时的时机；
         // 只靠 Tick 会让选中值多等一帧，键盘用户会先看到旧值。
@@ -238,9 +293,7 @@ impl Widget for ComboBox {
             UiEvent::Focus(true) | UiEvent::MouseUp { .. } | UiEvent::Tick
         ) {
             let changed = self.absorb_shared();
-            if let Some(cmd) = self.pending_command.take() {
-                ctx.emit_command(cmd);
-            }
+            self.emit_pending_command(ctx);
             if changed {
                 return EventResult::Redraw;
             }
@@ -260,42 +313,16 @@ impl Widget for ComboBox {
                     }
                     y901_ui::Key::Down if n > 0 => {
                         let cur = self.selected.unwrap_or(0);
-                        let next = (cur + 1).min(n - 1);
-                        if Some(next) != self.selected {
-                            self.selected = Some(next);
-                            if let Some(cmd) = self.command.as_ref() {
-                                let args = y901_ui::json::Json::obj().set("index", next as i32);
-                                self.pending_command = Some(crate::command_with_args(cmd, args));
-                            }
-                            true
-                        } else {
-                            false
-                        }
+                        self.select_index((cur + 1).min(n - 1))
                     }
                     y901_ui::Key::Up if n > 0 => {
                         let cur = self.selected.unwrap_or(0);
-                        let next = cur.saturating_sub(1);
-                        if Some(next) != self.selected {
-                            self.selected = Some(next);
-                            if let Some(cmd) = self.command.as_ref() {
-                                let args = y901_ui::json::Json::set(
-                                    y901_ui::json::Json::obj(),
-                                    "index",
-                                    next as i32,
-                                );
-                                self.pending_command = Some(crate::command_with_args(cmd, args));
-                            }
-                            true
-                        } else {
-                            false
-                        }
+                        self.select_index(cur.saturating_sub(1))
                     }
                     _ => false,
                 };
                 if changed {
-                    if let Some(cmd) = self.pending_command.take() {
-                        ctx.emit_command(cmd);
-                    }
+                    self.emit_pending_command(ctx);
                     return EventResult::Redraw;
                 }
                 EventResult::Ignored
@@ -320,11 +347,22 @@ impl Widget for ComboBox {
         }
         let (box_bg, box_border, text_fg, muted) = {
             let theme = ctx.theme();
-            let input = theme.style(Role::TEXT_INPUT, State::Normal);
+            let input = theme.style(
+                Role::TEXT_INPUT,
+                if self.disabled {
+                    State::Disabled
+                } else {
+                    State::Normal
+                },
+            );
             (
                 input.bg,
                 input.border,
-                theme.style(Role::TEXT, State::Normal).fg,
+                if self.disabled {
+                    input.fg
+                } else {
+                    theme.style(Role::TEXT, State::Normal).fg
+                },
                 theme.muted_text_color(),
             )
         };
@@ -343,7 +381,15 @@ impl Widget for ComboBox {
         // 占位提示，那是"还没选"的语义，应用 muted；选中后才用 text fg。
         // 之前两者共用 `text_fg`，于是"请选择"和真正的值看上去一样。
         let is_placeholder = self.selected.is_none();
-        let style = TextStyle::fg(if is_placeholder { muted } else { text_fg });
+        let text_color = if self.disabled {
+            text_fg
+        } else if is_placeholder {
+            muted
+        } else {
+            text_fg
+        };
+        let arrow_color = if self.disabled { text_fg } else { muted };
+        let style = TextStyle::fg(text_color);
         let ty = b.y + (b.h - ctx.line_height(&style)) * 0.5;
         ctx.draw_text(
             Pos::new(b.x + 10.0 * self.scale, ty),
@@ -360,7 +406,7 @@ impl Widget for ComboBox {
             b.y + (b.h - tri) * 0.5,
             tri,
             true,
-            muted,
+            arrow_color,
         );
     }
 
@@ -372,6 +418,7 @@ impl Widget for ComboBox {
             .expanded(self.open.get())
             .prop("items", self.items.len().to_string())
             .action("select")
+            .disabled(self.disabled)
     }
 }
 
@@ -617,6 +664,7 @@ impl ComboList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use y901_ui::layout::LayoutCache;
 
     struct Metrics;
@@ -644,6 +692,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(20.0, 10.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(r, EventResult::Redraw);
@@ -653,10 +702,14 @@ mod tests {
 
     #[test]
     fn popup_writes_selection_back_to_combo() {
-        let mut cb = ComboBox::new("c", vec!["a", "b"]).command(y901_ui::Command::app(
-            "combo_box:select",
-            y901_ui::json::Json::Null,
-        ));
+        let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
+        let sink = seen.clone();
+        let mut cb = ComboBox::new("c", vec!["a", "b"])
+            .command(y901_ui::Command::app(
+                "combo_box:select",
+                y901_ui::json::Json::Null,
+            ))
+            .on_change(move |index| sink.borrow_mut().push(index));
         let mut cache = LayoutCache::new();
         cb.arrange(Rect::new(0.0, 0.0, 200.0, BOX_H), &Metrics, &mut cache);
         // 模拟 popup 侧写入 index 1
@@ -665,9 +718,85 @@ mod tests {
         assert_eq!(cb.event(&mut ctx, &UiEvent::Tick), EventResult::Redraw);
         assert_eq!(cb.selected_index(), Some(1));
         assert_eq!(ctx.commands.len(), 1, "选中后应发出命令");
+        assert_eq!(*seen.borrow(), vec![1], "选中后应回调恰好一次");
         // 第二次 Tick：已吸收，无变化
         assert_eq!(cb.event(&mut ctx, &UiEvent::Tick), EventResult::Ignored);
         assert_eq!(ctx.commands.len(), 1, "选中后应发出命令");
+        assert_eq!(*seen.borrow(), vec![1], "同值重选不应重复回调");
+    }
+
+    #[test]
+    fn initial_selection_and_same_value_reselect_do_not_notify() {
+        let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
+        let sink = seen.clone();
+        let mut cb = ComboBox::new("c", vec!["a", "b", "c"])
+            .selected(Some(1))
+            .change_command(y901_ui::Command::app(
+                "combo_box:select",
+                y901_ui::json::Json::Null,
+            ))
+            .on_change(move |index| sink.borrow_mut().push(index));
+        let mut cache = LayoutCache::new();
+        cb.arrange(Rect::new(0.0, 0.0, 200.0, BOX_H), &Metrics, &mut cache);
+        assert!(seen.borrow().is_empty(), "构造器预选不是用户变化");
+
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+        cb.shared.set(Some(1));
+        assert_eq!(cb.event(&mut ctx, &UiEvent::Tick), EventResult::Ignored);
+        assert!(seen.borrow().is_empty());
+        assert!(ctx.commands.is_empty());
+
+        cb.shared.set(Some(2));
+        assert_eq!(cb.event(&mut ctx, &UiEvent::Tick), EventResult::Redraw);
+        assert_eq!(*seen.borrow(), vec![2]);
+        assert_eq!(ctx.commands.len(), 1);
+    }
+
+    #[test]
+    fn keyboard_selection_notifies_once_and_stops_at_boundaries() {
+        let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
+        let sink = seen.clone();
+        let mut cb = ComboBox::new("c", vec!["a", "b", "c"])
+            .selected(Some(0))
+            .change_command(y901_ui::Command::app(
+                "combo_box:select",
+                y901_ui::json::Json::Null,
+            ))
+            .on_change(move |index| sink.borrow_mut().push(index));
+        let mut cache = LayoutCache::new();
+        cb.arrange(Rect::new(0.0, 0.0, 200.0, BOX_H), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+
+        assert_eq!(
+            cb.event(&mut ctx, &key(y901_ui::Key::Down)),
+            EventResult::Redraw
+        );
+        assert_eq!(cb.selected_index(), Some(1));
+        assert_eq!(*seen.borrow(), vec![1]);
+        assert_eq!(ctx.commands.len(), 1, "键盘切换也应发出命令");
+
+        assert_eq!(
+            cb.event(&mut ctx, &key(y901_ui::Key::Down)),
+            EventResult::Redraw
+        );
+        assert_eq!(cb.selected_index(), Some(2));
+        assert_eq!(*seen.borrow(), vec![1, 2]);
+        assert_eq!(ctx.commands.len(), 2);
+
+        assert_eq!(
+            cb.event(&mut ctx, &key(y901_ui::Key::Down)),
+            EventResult::Ignored,
+            "到末项后不再变化"
+        );
+        assert_eq!(*seen.borrow(), vec![1, 2]);
+        assert_eq!(ctx.commands.len(), 2, "边界按键不能重复发命令");
+
+        assert_eq!(
+            cb.event(&mut ctx, &key(y901_ui::Key::Up)),
+            EventResult::Redraw
+        );
+        assert_eq!(*seen.borrow(), vec![1, 2, 1]);
+        assert_eq!(ctx.commands.len(), 3);
     }
 
     /// 构造一个已布局的 ComboBox，并把它的列表弹出物取出来。
@@ -853,11 +982,14 @@ mod tests {
     fn enter_opens_popup_and_keyboard_selection_works_through_ui_tree() {
         use y901_ui::{Command, Flex, UiTree};
 
+        let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
+        let sink = seen.clone();
         let mut tree = UiTree::new(Box::new(
             Flex::column("root").push(Box::new(
                 ComboBox::new("c", vec!["低", "中", "高"])
                     .label("优先级")
-                    .command(Command::app("priority", y901_ui::json::Json::Null)),
+                    .command(Command::app("priority", y901_ui::json::Json::Null))
+                    .on_change(move |index| sink.borrow_mut().push(index)),
             )),
         ));
         tree.layout(Size::new(400.0, 300.0), &Metrics);
@@ -893,6 +1025,7 @@ mod tests {
 
         let commands = tree.drain_commands();
         assert_eq!(commands.len(), 1, "选中变化应只发一条命令");
+        assert_eq!(*seen.borrow(), vec![2], "选中变化应只回调一次");
         assert!(
             matches!(&commands[0], Command::App { name, args }
                 if name == "priority" && args.to_string().contains("\"index\":2")),
@@ -902,16 +1035,23 @@ mod tests {
 
     #[test]
     fn mouse_selection_closes_popup_through_the_tree() {
-        use y901_ui::{Flex, MouseButton, UiTree};
+        use y901_ui::{Command, Flex, MouseButton, UiTree};
 
+        let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
+        let sink = seen.clone();
         let mut tree = UiTree::new(Box::new(
-            Flex::column("root").push(Box::new(ComboBox::new("c", vec!["低", "中", "高"]))),
+            Flex::column("root").push(Box::new(
+                ComboBox::new("c", vec!["低", "中", "高"])
+                    .change_command(Command::app("priority", y901_ui::json::Json::Null))
+                    .on_change(move |index| sink.borrow_mut().push(index)),
+            )),
         ));
         tree.layout(Size::new(400.0, 300.0), &Metrics);
         let box_rect = tree.rect_of("c").expect("ComboBox 已布局");
         let _ = tree.dispatch(&UiEvent::MouseUp {
             pos: Pos::new(box_rect.x + 4.0, box_rect.y + 4.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         });
         tree.layout(Size::new(400.0, 300.0), &Metrics);
         let popup = tree.popup_rect("c-list").expect("列表应已布局");
@@ -919,10 +1059,12 @@ mod tests {
         let _ = tree.dispatch(&UiEvent::MouseDown {
             pos: Pos::new(popup.x + 8.0, popup.y + LIST_PAD + ITEM_H + 2.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         });
         let _ = tree.dispatch(&UiEvent::MouseUp {
             pos: Pos::new(popup.x + 8.0, popup.y + LIST_PAD + ITEM_H + 2.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         });
         assert!(!tree.has_popup(), "鼠标选中后浮层应关闭");
         assert_eq!(tree.focus(), Some("c"), "关闭后焦点应还给 ComboBox");
@@ -931,6 +1073,14 @@ mod tests {
             tree.node_as_mut::<ComboBox>("c").unwrap().selected_index(),
             Some(1),
             "鼠标选中也应在焦点恢复时立即吸收"
+        );
+        assert_eq!(*seen.borrow(), vec![1], "鼠标选择应回调恰好一次");
+        let commands = tree.drain_commands();
+        assert_eq!(commands.len(), 1, "鼠标选择应只发一条命令");
+        assert!(
+            matches!(&commands[0], Command::App { name, args }
+                if name == "priority" && args.to_string().contains("\"index\":1")),
+            "命令应携带鼠标选中项：{commands:?}"
         );
     }
 }

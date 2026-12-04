@@ -3662,17 +3662,31 @@ impl UiTree {
     /// 导出语义树为 JSON（RPC get_tree 的返回体）。
     ///
     /// 形状与 [NodeInfo] 一致：id / role / rect / focused / label / value /
-    /// actions / props / children，外部工具可以直接消费。
+    /// description / actions / props / state / required / invalid / children，
+    /// 外部工具可以直接消费。
     pub fn snapshot_json(&self) -> crate::json::Json {
-        fn node_json(node: &dyn Widget, focus: Option<&str>) -> crate::json::Json {
+        fn node_json<'a>(
+            node: &'a dyn Widget,
+            focus: Option<&str>,
+            ancestors: &mut Vec<&'a dyn Widget>,
+        ) -> crate::json::Json {
             use crate::json::Json;
             let rect = node.rect();
-            let sem = node.semantics();
+            let sem = decorate_semantics(node.id(), node.semantics(), ancestors);
 
             let mut props = Json::obj();
             for (k, v) in &sem.props {
                 props = props.set(k, v.clone());
             }
+
+            ancestors.push(node);
+            let children = Json::Arr(
+                node.children()
+                    .iter()
+                    .map(|c| node_json(c.as_ref(), focus, ancestors))
+                    .collect(),
+            );
+            ancestors.pop();
 
             Json::obj()
                 .set("id", node.id())
@@ -3688,6 +3702,7 @@ impl UiTree {
                 .set("focused", focus == Some(node.id()))
                 .set("label", sem.label.clone())
                 .set("value", sem.value.clone())
+                .set("description", sem.description.clone())
                 .set(
                     "actions",
                     Json::Arr(sem.actions.iter().map(|a| a.to_json()).collect()),
@@ -3697,14 +3712,20 @@ impl UiTree {
                 .set("revision", node.revision())
                 .set("disabled", sem.disabled)
                 .set(
-                    "children",
-                    Json::Arr(
-                        node.children()
-                            .iter()
-                            .map(|c| node_json(c.as_ref(), focus))
-                            .collect(),
-                    ),
+                    "required",
+                    match sem.required {
+                        Some(value) => Json::Bool(value),
+                        None => Json::Null,
+                    },
                 )
+                .set(
+                    "invalid",
+                    match sem.invalid {
+                        Some(value) => Json::Bool(value),
+                        None => Json::Null,
+                    },
+                )
+                .set("children", children)
         }
         // **浮层单独一列 `popups`**，不混进 `children`：
         // 已有消费者按 `children` 遍历树节点，混进去会让它们以为菜单是普通子控件
@@ -3713,18 +3734,24 @@ impl UiTree {
             self.popups
                 .iter()
                 .map(|p| {
-                    let mut j = node_json(p.widget.as_ref(), self.focus.as_deref());
+                    let mut j =
+                        node_json(p.widget.as_ref(), self.focus.as_deref(), &mut Vec::new());
                     j = j.set("modal", p.modal);
                     j
                 })
                 .collect(),
         );
-        node_json(self.root.as_ref(), self.focus.as_deref()).set("popups", popups)
+        node_json(self.root.as_ref(), self.focus.as_deref(), &mut Vec::new()).set("popups", popups)
     }
     /// 导出语义树快照。
     pub fn snapshot(&self) -> NodeInfo {
-        fn walk(node: &dyn Widget, focus: Option<&str>, is_root: bool) -> NodeInfo {
-            let mut semantics = node.semantics();
+        fn walk<'a>(
+            node: &'a dyn Widget,
+            focus: Option<&str>,
+            is_root: bool,
+            ancestors: &mut Vec<&'a dyn Widget>,
+        ) -> NodeInfo {
+            let mut semantics = decorate_semantics(node.id(), node.semantics(), ancestors);
             // AccessKit 的 `is_focusable` 以 `Action::Focus` 为准；仅设置
             // `focused` 不会让 UIA 把控件标记为可聚焦。框架的 Tab 顺序已经
             // 用 `Widget::focusable()`，这里把同一个事实补进无障碍动作，
@@ -3747,6 +3774,19 @@ impl UiTree {
             if is_root && role == Role::PANEL {
                 role = Role::WINDOW;
             }
+            ancestors.push(node);
+            let mut children: Vec<NodeInfo> = node
+                .children()
+                .iter()
+                .map(|c| walk(c.as_ref(), focus, false, ancestors))
+                .collect();
+            // **虚拟化行/项**（表格行、树项…）不是真实 widget，但必须进无障碍树：
+            // 否则读屏器进表格念不到任何单元格。它们只在这里出现，不进 `snapshot_json`。
+            children.extend(node.a11y_virtual_children().into_iter().map(|mut info| {
+                info.semantics = decorate_semantics(&info.id, info.semantics, ancestors);
+                info
+            }));
+            ancestors.pop();
             let mut info = NodeInfo {
                 id: node.id().to_string(),
                 role,
@@ -3754,14 +3794,7 @@ impl UiTree {
                 focused: focus == Some(node.id()),
                 semantics,
                 active_descendant,
-                children: node
-                    .children()
-                    .iter()
-                    .map(|c| walk(c.as_ref(), focus, false))
-                    // **虚拟化行/项**（表格行、树项…）不是真实 widget，但必须进无障碍树：
-                    // 否则读屏器进表格念不到任何单元格。它们只在这里出现，不进 `snapshot_json`。
-                    .chain(node.a11y_virtual_children())
-                    .collect(),
+                children,
             };
             // **快照层兜底**：`active_descendant` 只能指向本次快照里真实存在、
             // 且会暴露给无障碍树的节点。控件可能因为虚拟化、滚动或数据刷新
@@ -3780,11 +3813,21 @@ impl UiTree {
             }
             info
         }
-        let mut root = walk(self.root.as_ref(), self.focus.as_deref(), true);
+        let mut root = walk(
+            self.root.as_ref(),
+            self.focus.as_deref(),
+            true,
+            &mut Vec::new(),
+        );
         // 浮层也要进语义树：否则外部工具/无障碍看不见菜单里的项。
         // 挂在根节点的 `children` 末尾（与绘制顺序一致：浮层最后画）。
         for popup in &self.popups {
-            let mut info = walk(popup.widget.as_ref(), self.focus.as_deref(), false);
+            let mut info = walk(
+                popup.widget.as_ref(),
+                self.focus.as_deref(),
+                false,
+                &mut Vec::new(),
+            );
             // 浮层的布局矩形由 `place_popup` 决定，与 `node.rect()` 可能不一致：
             // 语义树里必须报**真正绘制/命中**的矩形，否则外部工具点不中。
             info.rect = popup.rect;
@@ -3792,6 +3835,20 @@ impl UiTree {
         }
         root
     }
+}
+
+/// 依次应用直接父节点与更远祖先的语义装饰。
+///
+/// 顺序：直接父节点 → 近祖先 → 远祖先。每个装饰器只填充空字段，
+/// 因此显式语义优先于近祖先，近祖先优先于远祖先。
+fn decorate_semantics(id: &str, mut semantics: Semantics, ancestors: &[&dyn Widget]) -> Semantics {
+    if let Some(parent) = ancestors.last() {
+        semantics = parent.decorate_child_semantics(id, semantics);
+    }
+    for ancestor in ancestors.iter().rev().skip(1) {
+        semantics = ancestor.decorate_descendant_semantics(id, semantics);
+    }
+    semantics
 }
 
 /// 在真实控件树里找出某个虚拟无障碍节点的父控件 id。
@@ -4127,11 +4184,24 @@ fn semantic_patch(
     if old.value != new.value {
         out = out.set("value", new.value.as_str());
     }
+    if old.description != new.description {
+        out = out.set("description", new.description.as_str());
+    }
     if old.disabled != new.disabled {
         out = out.set("disabled", new.disabled);
     }
     if old.focused != new.focused {
         out = out.set("focused", new.focused);
+    }
+    let optional_bool = |value: Option<bool>| match value {
+        Some(value) => crate::json::Json::Bool(value),
+        None => crate::json::Json::Null,
+    };
+    if old.required != new.required {
+        out = out.set("required", optional_bool(new.required));
+    }
+    if old.invalid != new.invalid {
+        out = out.set("invalid", optional_bool(new.invalid));
     }
     out
 }
@@ -4234,7 +4304,13 @@ pub fn hash_semantics(role: Role, sem: &crate::widget::Semantics) -> u64 {
     feed(sem.state.to_string().as_bytes());
     // **无障碍状态必须进哈希**：否则"复选框从未勾选变成勾选"不会触发语义失效，
     // 屏幕阅读器就读不到状态变化（这是 a11y 桥最典型的静默 bug）。
-    for flag in [sem.expanded, sem.checked, sem.selected] {
+    for flag in [
+        sem.expanded,
+        sem.checked,
+        sem.selected,
+        sem.required,
+        sem.invalid,
+    ] {
         feed(&[match flag {
             None => 0u8,
             Some(false) => 1,

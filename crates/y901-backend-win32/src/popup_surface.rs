@@ -142,6 +142,7 @@ unsafe extern "system" fn popup_wndproc(
                             x: pt.x as f32,
                             y: pt.y as f32,
                             button: mouse_button(msg),
+                            mods: crate::window::modifiers(),
                         },
                     );
                 }
@@ -153,6 +154,7 @@ unsafe extern "system" fn popup_wndproc(
                             x: pt.x as f32,
                             y: pt.y as f32,
                             button: mouse_button(msg),
+                            mods: crate::window::modifiers(),
                         },
                     );
                 }

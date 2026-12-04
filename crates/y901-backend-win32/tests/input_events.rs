@@ -45,7 +45,8 @@ fn right_click_produces_mouse_down_right() {
         Some(RawEvent::MouseDown {
             x: 30.0,
             y: 40.0,
-            button: MouseButton::Right
+            button: MouseButton::Right,
+            mods: Default::default(),
         })
     );
 
@@ -61,7 +62,8 @@ fn right_click_produces_mouse_down_right() {
         Some(RawEvent::MouseUp {
             x: 30.0,
             y: 40.0,
-            button: MouseButton::Right
+            button: MouseButton::Right,
+            mods: Default::default(),
         })
     );
 }
@@ -81,7 +83,8 @@ fn middle_click_produces_mouse_down_middle() {
         Some(RawEvent::MouseDown {
             x: 5.0,
             y: 6.0,
-            button: MouseButton::Middle
+            button: MouseButton::Middle,
+            mods: Default::default(),
         })
     );
 }
@@ -101,8 +104,28 @@ fn left_click_still_works() {
         Some(RawEvent::MouseDown {
             x: 1.0,
             y: 2.0,
-            button: MouseButton::Left
+            button: MouseButton::Left,
+            mods: Default::default(),
         })
+    );
+}
+
+#[test]
+fn space_keydown_is_delivered_once_and_char_is_deduplicated() {
+    let mut f = CharFilter::default();
+    let down = handle_wm_msg(WM_KEYDOWN, 0x20, 0, Modifiers::default(), &mut f);
+    assert_eq!(
+        down,
+        Some(RawEvent::KeyDown {
+            key: Key::Char(' '),
+            mods: Modifiers::default(),
+            repeat: false,
+        }),
+        "Win32 必须把 VK_SPACE 映射成 Key::Char(' ')，否则 Space 快捷键在桌面上是死的"
+    );
+    assert!(
+        handle_wm_msg(WM_CHAR, 0x20, 0, Modifiers::default(), &mut f).is_none(),
+        "紧随其后的 WM_CHAR(' ') 必须丢弃，否则文本控件会插入两个空格"
     );
 }
 

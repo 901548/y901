@@ -1,4 +1,4 @@
-//! Table：多列表格，**支持排序、虚拟滚动与键盘导航**。
+//! Table：多列表格，**支持排序、程序化行过滤、列宽拖拽、虚拟滚动与键盘导航**。
 //!
 //! 为什么需要它：`ListView` 是单列的虚拟列表，而工具型应用的第一个界面几乎都是
 //! "名称 / 大小 / 修改时间"这种**多列表格**。
@@ -11,8 +11,32 @@
 //!
 //! ## 仍然刻意不做
 //!
-//! 可变行高、单元格编辑、列宽拖拽、列冻结、多选、列内联过滤。
+//! 可变行高、单元格编辑、列冻结、列内联过滤。
 //! 行高统一是虚拟滚动的前提（`ListView` 的可变行高走 prefix 累加，表格暂不需要）。
+//!
+//! ## 多选
+//!
+//! `multi_select(true)` 开启后：单击替换选择，`Ctrl+单击` 切换单行，
+//! `Shift+单击` 选择从锚点到目标行的**可见范围**，`Ctrl+Shift+单击` 追加该范围。
+//! 键盘对应 `Space` 切换当前行、`Ctrl+A` 全选可见行、`Shift+方向键/Home/End/PageUp/PageDown`
+//! 扩展范围。选择集合始终保存**数据下标**，排序与过滤不会让选择漂移到别的业务行；
+//! 被过滤掉的行会自动从集合里移除。
+//!
+//! `selected_index()` 返回**活动行**（键盘焦点/锚点所在行）；在 `Ctrl+单击`
+//! 取消选择后，活动行可以不在选择集合里，这与桌面文件列表的行为一致。
+//! 需要读取完整集合时用 `selected_indices()` / `is_selected()` / `selection_len()`。
+//!
+//! ## 列宽拖拽
+//!
+//! 拖动两个相邻列之间的表头边界时，左右两列按**总宽不变**重分配：
+//! 左列增加多少，右列就减少多少。这样纯 `Px` 表格不会在拖动后把右侧列挤出视口，
+//! 也不需要框架暂时不提供的横向滚动条。弹性列和百分比列一旦被手动改宽，
+//! 会变成显式宽度；其余弹性列继续吸收剩余空间。
+//! 若之后窗口变窄、手工宽度总和超过行区域，所有列按比例压缩以避免内容被静默裁掉。
+//!
+//! 每列可设置 `min_width` / `max_width`，并用 `not_resizable()` 锁定边界。
+//! 命中的边界属于左列；只有左右两列都允许调整时才能拖动。键盘用户可用
+//! `Alt+←` / `Alt+→` 调整当前列与右邻列，和鼠标拖拽共用同一套边界约束。
 //!
 //! ## 排序语义
 //!
@@ -21,16 +45,32 @@
 //! - 排序只改**显示顺序**（`order`），不动 `rows` 本身；`selected_index()` 返回
 //!   **数据下标**，因此排序不会让业务手里的选中行"变成另一行"；
 //! - 设置 `sort_command` 时额外发一条命令，业务想自己排（例如服务端排序）就忽略内部排序。
+//! - `multi_sort(true)` 开启多键手势：表头点击 / Enter 把列加入排序键链，同列仍按
+//!   升序 → 降序 → 移除循环；程序侧可用 `set_sort_keys` 直接恢复完整键链。
+//!
+//! ## 行过滤
+//!
+//! 应用先按自己的业务数据计算需要显示的数据行下标，再调用 `set_visible_rows`。
+//! 过滤只影响显示顺序、导航和虚拟滚动，不改 `rows`；`selected_index()` 仍是
+//! 数据下标，排序与过滤变化都不会把业务手里的选中行"换成另一行"。
+//!
+//! 框架不持有业务谓词：搜索框、标签筛选或服务端结果都由应用解释，控件只接收
+//! 可见行集合。`set_rows` 在数据真正变化时会清除过滤，避免旧的显示下标误伤新数据。
+//! 所有行都被隐藏是合法状态，此时 `visible_len() == 0`，表头仍可点击排序。
+//! 需要把表格当前显示顺序交回业务层时，用 `visible_indices()` 取数据下标切片；
+//! 单点换算用 `data_index_at()` / `display_index_of()`，两者都只处理可见行。
+
+use std::collections::BTreeSet;
 
 use y901_ui::widget::{Dimension, FlexItem};
 use y901_ui::{
-    Align, Constraints, EventCtx, EventPhase, EventResult, InputKind, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Align, Constraints, Cursor, EventCtx, EventPhase, EventResult, InputKind, Modifiers, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 一列的定义。
 ///
-/// `#[non_exhaustive]`：列的可选属性（排序开关、未来可能出现的列宽拖拽）只会增加，
+/// `#[non_exhaustive]`：列的可选属性（排序开关、列宽拖拽与边界约束）只会增加，
 /// 不设这个属性的话每加一项都是破坏性变更。
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -43,6 +83,14 @@ pub struct TableColumn {
     pub align: Align,
     /// 是否允许点击表头排序（默认 `true`）。
     pub sortable: bool,
+    /// 是否允许拖动本列右边界调整宽度（默认 `true`）。
+    ///
+    /// 边界必须同时满足左右两列都 `resizable` 才可拖动。
+    pub resizable: bool,
+    /// 拖拽时允许的最小逻辑宽度（默认 24px）。
+    pub min_width: f32,
+    /// 可选的拖拽最大逻辑宽度（`None` = 不限制）。
+    pub max_width: Option<f32>,
 }
 
 impl TableColumn {
@@ -53,6 +101,9 @@ impl TableColumn {
             width: Dimension::Px(width),
             align: Align::Start,
             sortable: true,
+            resizable: true,
+            min_width: DEFAULT_COL_MIN_W,
+            max_width: None,
         }
     }
 
@@ -63,6 +114,9 @@ impl TableColumn {
             width: Dimension::Flex(1.0),
             align: Align::Start,
             sortable: true,
+            resizable: true,
+            min_width: DEFAULT_COL_MIN_W,
+            max_width: None,
         }
     }
 
@@ -75,6 +129,40 @@ impl TableColumn {
     /// 禁止点击本列表头排序（例如纯图标列）。
     pub fn not_sortable(mut self) -> Self {
         self.sortable = false;
+        self
+    }
+
+    /// 允许拖动本列右边界调整宽度（默认已开启）。
+    pub fn resizable(mut self) -> Self {
+        self.resizable = true;
+        self
+    }
+
+    /// 锁定本列右边界，不允许拖拽调整。
+    pub fn not_resizable(mut self) -> Self {
+        self.resizable = false;
+        self
+    }
+
+    /// 设置拖拽最小宽度（逻辑像素）。
+    pub fn min_width(mut self, width: f32) -> Self {
+        let width = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            DEFAULT_COL_MIN_W
+        };
+        self.min_width = width;
+        if let Some(max) = self.max_width {
+            self.max_width = Some(max.max(width));
+        }
+        self
+    }
+
+    /// 设置拖拽最大宽度（逻辑像素；非有限值会被忽略）。
+    pub fn max_width(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.max_width = Some(width.max(self.min_width));
+        }
         self
     }
 }
@@ -108,6 +196,26 @@ const CELL_PAD: f32 = 12.0;
 const FLEX_MIN_W: f32 = 80.0;
 /// 滚动条宽度。
 const BAR_W: f32 = 6.0;
+/// 列宽拖拽的默认最小宽度（逻辑像素）。
+const DEFAULT_COL_MIN_W: f32 = 24.0;
+/// 表头边界命中半径（逻辑像素，随 DPI 缩放）。
+const RESIZE_HIT_SLOP: f32 = 4.0;
+/// 键盘调整列宽时每次的步长（逻辑像素）。
+const RESIZE_KEY_STEP: f32 = 8.0;
+
+/// 正在拖拽的列宽边界。
+#[derive(Clone, Copy, Debug)]
+struct ColumnResize {
+    /// 左列下标；右列是 `boundary + 1`。
+    boundary: usize,
+    /// 按下时的指针 x（布局坐标）。
+    start_x: f32,
+    /// 按下时左右两列的逻辑宽度。
+    left_width: f32,
+    right_width: f32,
+    /// 本次拖拽是否真的改过宽度。
+    moved: bool,
+}
 
 /// 多列数据表格。
 pub struct Table {
@@ -122,19 +230,39 @@ pub struct Table {
     /// 预算好的 FNV-1a key（避免每次布局重算字符串哈希）。
     key: u64,
     columns: Vec<TableColumn>,
+    /// 用户拖拽/编程设置的逻辑列宽；`None` 表示继续使用列定义里的 `Dimension`。
+    column_widths: Vec<Option<f32>>,
     rows: Vec<Vec<String>>,
     /// 显示顺序：`order[display] = data_index`。排序只动它。
     order: Vec<usize>,
+    /// 行过滤掩码：`None` = 全部可见；`Some[i]` 对应数据行 `i`。
+    row_filter: Option<Vec<bool>>,
+    /// 当前可见行数（缓存，避免每帧对 10 万行重新计数）。
+    visible_count: usize,
     /// `order` 是否失效（排序变更或行数变更后置位）。
     order_dirty: bool,
     /// 选中行（**数据下标**，不随排序漂移）。
+    ///
+    /// 这是**活动行 / 锚点**：键盘移动和读屏器播报以它为准。
+    /// 多选模式下它不一定在选择集合里（Ctrl+单击取消选择后焦点仍留在该行）。
     selected: Option<usize>,
-    /// 当前排序。
-    sort: Option<(usize, SortOrder)>,
+    /// 多选集合（**数据下标**，BTreeSet 保证确定顺序）。
+    selection: BTreeSet<usize>,
+    /// Shift 范围选择的锚点（数据下标）。
+    anchor: Option<usize>,
+    /// 是否允许一次选择多行。
+    multi_select: bool,
+    /// 排序键链，第 0 项是主键；多键排序按这个顺序逐列比较。
+    sort_keys: Vec<(usize, SortOrder)>,
+    /// 是否让表头点击 / Enter 以“追加/切换键”的方式操作排序。
+    multi_sort: bool,
     /// 选中行时发出的命令（args = {"row": 数据下标}）。
     command: Option<y901_ui::Command>,
     /// 点击表头时额外发出的命令（args = {"column","descending"}）。
     sort_command: Option<y901_ui::Command>,
+    /// 列宽拖拽结束时发出的命令
+    /// （args = {"column","width","next_width"}，宽度为逻辑像素）。
+    column_resize_command: Option<y901_ui::Command>,
     /// 整个控件的矩形（含表头）。
     viewport: Rect,
     /// 行区域矩形（表头之下、滚动条之左）。
@@ -160,6 +288,8 @@ pub struct Table {
     bar_start_ratio: f32,
     bar_dragging: bool,
     bar_style: Option<crate::style::WidgetStyle>,
+    /// 正在拖拽的列边界。
+    resize_drag: Option<ColumnResize>,
     /// 最近一次安排时可见的整行数（PageUp/PageDown 用）。
     page_rows: usize,
 }
@@ -173,7 +303,7 @@ impl Table {
     /// `aria-activedescendant` / AccessKit 只接受同一棵树里的节点；给一个
     /// 占位 id 会被平台层丢弃，还会在每帧打印悬空引用警告。
     fn active_cell_position(&self) -> Option<(usize, usize)> {
-        if self.columns.is_empty() || self.rows.is_empty() || self.inner.h <= 0.0 {
+        if self.columns.is_empty() || self.visible_count == 0 || self.inner.h <= 0.0 {
             return None;
         }
         let col = self.active_col_effective();
@@ -181,8 +311,15 @@ impl Table {
         // 而 `semantics()` 只有 `&self`。`order` 在 `arrange` 里已经维护好，
         // 这里直接查它 —— 若临时失效（`order_dirty`），退回按数据下标，宁可少一次换算。
         let display = self.selected.and_then(|data| {
-            if self.order_dirty {
-                Some(data)
+            if !self.row_visible(data) {
+                None
+            } else if self.order_dirty {
+                // 过滤后数据下标不再等于显示下标；排序未落盘时不要伪造位置。
+                if self.row_filter.is_some() {
+                    None
+                } else {
+                    Some(data)
+                }
             } else {
                 self.order.iter().position(|i| *i == data)
             }
@@ -220,13 +357,21 @@ impl Table {
             id,
             key,
             columns: Vec::new(),
+            column_widths: Vec::new(),
             rows: Vec::new(),
             order: Vec::new(),
+            row_filter: None,
+            visible_count: 0,
             order_dirty: true,
             selected: None,
-            sort: None,
+            selection: BTreeSet::new(),
+            anchor: None,
+            multi_select: false,
+            sort_keys: Vec::new(),
+            multi_sort: false,
             command: None,
             sort_command: None,
+            column_resize_command: None,
             viewport: Rect::ZERO,
             inner: Rect::ZERO,
             item: FlexItem::default(),
@@ -242,6 +387,7 @@ impl Table {
             bar_start_ratio: 0.0,
             bar_dragging: false,
             bar_style: None,
+            resize_drag: None,
             page_rows: 1,
         }
     }
@@ -249,14 +395,20 @@ impl Table {
     /// 追加一列。
     pub fn column(mut self, column: TableColumn) -> Self {
         self.columns.push(column);
+        self.column_widths.push(None);
         self
     }
 
     /// 追加一行（单元格数量不足时补空串，多余时忽略）。
     pub fn row(mut self, cells: Vec<String>) -> Self {
         self.rows.push(cells);
+        if let Some(filter) = self.row_filter.as_mut() {
+            filter.push(true);
+        }
+        self.visible_count += 1;
         self.order_dirty = true;
         self.selected = self.selected.filter(|i| *i < self.rows.len());
+        self.anchor = self.anchor.filter(|i| *i < self.rows.len());
         self
     }
 
@@ -266,29 +418,224 @@ impl Table {
             return false;
         }
         self.rows = rows;
+        // 数据身份已经变化，旧的可见行下标不能继续沿用。
+        self.row_filter = None;
+        self.visible_count = self.rows.len();
         self.order_dirty = true;
         if let Some(sel) = self.selected {
             if sel >= self.rows.len() {
                 self.selected = None;
             }
         }
+        self.selection.retain(|row| *row < self.rows.len());
+        self.anchor = self.anchor.filter(|row| *row < self.rows.len());
+        self.normalize_selection();
         true
     }
 
-    /// 设置选中行（数据下标；越界会被忽略）。
+    /// 只显示给定的**数据行下标**（不是排序后的显示位置）。
+    ///
+    /// 任一越界或重复下标会整次拒绝，现有过滤保持不变。空集合表示全部隐藏；
+    /// 传入全部行等价于 `show_all_rows()`。过滤变化会把已隐藏的选中行清空，
+    /// 并把滚动位置归零。
+    pub fn set_visible_rows(&mut self, rows: impl IntoIterator<Item = usize>) -> bool {
+        let n = self.rows.len();
+        let mut mask = vec![false; n];
+        for row in rows {
+            if row >= n || mask[row] {
+                return false;
+            }
+            mask[row] = true;
+        }
+        self.apply_row_filter(Self::normalized_row_filter(mask))
+    }
+
+    /// 当前可见数据下标，按**排序后的显示顺序**排列。
+    ///
+    /// 返回值是 `rows` 的下标，不是显示位置；调用后会按需刷新内部排序顺序。
+    /// 所有行都被过滤掉时返回空切片。需要持久化显示顺序时可 `to_vec()` 复制。
+    pub fn visible_indices(&mut self) -> &[usize] {
+        self.ensure_order();
+        &self.order
+    }
+
+    /// 第 `display` 个显示行对应的数据下标。
+    ///
+    /// `display` 从 0 开始，使用当前排序与过滤后的顺序；越界返回 `None`。
+    pub fn data_index_at(&mut self, display: usize) -> Option<usize> {
+        self.ensure_order();
+        self.order.get(display).copied()
+    }
+
+    /// 数据下标在当前显示顺序中的位置；隐藏行或越界返回 `None`。
+    pub fn display_index_of(&mut self, data_index: usize) -> Option<usize> {
+        if data_index >= self.rows.len() {
+            return None;
+        }
+        self.display_of(data_index)
+    }
+
+    /// 设置单个数据行的可见性；越界或状态未变化时返回 `false`。
+    pub fn set_row_visible(&mut self, row: usize, visible: bool) -> bool {
+        if row >= self.rows.len() || self.row_visible(row) == visible {
+            return false;
+        }
+        let mut mask = match &self.row_filter {
+            Some(mask) => mask.clone(),
+            None => vec![true; self.rows.len()],
+        };
+        mask[row] = visible;
+        self.apply_row_filter(Self::normalized_row_filter(mask))
+    }
+
+    /// 清除行过滤，恢复全部行可见。
+    pub fn show_all_rows(&mut self) -> bool {
+        self.apply_row_filter(None)
+    }
+
+    /// 当前是否启用了行过滤。
+    pub fn row_filter_active(&self) -> bool {
+        self.row_filter.is_some()
+    }
+
+    /// 某个数据行当前是否可见；越界返回 `false`。
+    pub fn row_visible(&self, row: usize) -> bool {
+        row < self.rows.len()
+            && self
+                .row_filter
+                .as_ref()
+                .is_none_or(|mask| mask.get(row).copied().unwrap_or(false))
+    }
+
+    /// 当前可见行数（受行过滤影响）。
+    pub fn visible_len(&self) -> usize {
+        self.visible_count
+    }
+
+    /// 设置选中行（数据下标；越界或隐藏会被忽略）。
+    ///
+    /// 这是**单选**入口：即使当前处于多选模式，也会把选择集合收缩到这一行。
     pub fn selected(mut self, index: Option<usize>) -> Self {
-        self.selected = index.filter(|i| *i < self.rows.len());
+        let index = index.filter(|i| self.row_visible(*i));
+        self.selected = index;
+        self.selection = index.into_iter().collect();
+        self.anchor = index;
         self
     }
 
     /// 以编程方式设置选中行，并把该行滚入可见区。
+    ///
+    /// 与 [`Table::select_many`] 不同，本方法始终是单选语义：多选模式下也会
+    /// 清掉其它已选行。
     pub fn select(&mut self, index: Option<usize>) -> bool {
-        let index = index.filter(|i| *i < self.rows.len());
-        if self.selected == index {
+        let index = index.filter(|i| self.row_visible(*i));
+        let selection: BTreeSet<usize> = index.into_iter().collect();
+        if self.selected == index && self.selection == selection && self.anchor == index {
             return false;
         }
         self.selected = index;
+        self.selection = selection;
+        self.anchor = index;
         self.scroll_selected_into_view();
+        true
+    }
+
+    /// 开启或关闭多选模式（builder 版本）。
+    pub fn multi_select(mut self, enabled: bool) -> Self {
+        self.set_multi_select(enabled);
+        self
+    }
+
+    /// 开启/关闭多选模式；返回状态是否真的变化。
+    ///
+    /// 关闭多选时，选择集合收缩为当前活动行，避免留下用户看不见的多选状态。
+    pub fn set_multi_select(&mut self, enabled: bool) -> bool {
+        if self.multi_select == enabled {
+            return false;
+        }
+        self.multi_select = enabled;
+        if enabled {
+            if self.anchor.is_none() {
+                self.anchor = self.selected;
+            }
+        } else {
+            self.selection = self.selected.into_iter().collect();
+            self.anchor = self.selected;
+        }
+        true
+    }
+
+    /// 当前是否处于多选模式。
+    pub fn is_multi_select(&self) -> bool {
+        self.multi_select
+    }
+
+    /// 当前活动行（数据下标）。多选模式下它可能不在选择集合里。
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Shift 范围选择的锚点（数据下标）。
+    pub fn anchor_index(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    /// 全部已选行（**数据下标**，按升序返回）。
+    pub fn selected_indices(&self) -> Vec<usize> {
+        self.selection.iter().copied().collect()
+    }
+
+    /// 某个数据行是否在当前选择集合里。
+    pub fn is_selected(&self, data_index: usize) -> bool {
+        self.selection.contains(&data_index)
+    }
+
+    /// 已选行数量。
+    pub fn selection_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// 用一组数据下标替换选择集合。
+    ///
+    /// - 空集合等价于 [`Table::clear_selection`]；
+    /// - 任一越界或当前不可见的行会整次拒绝，现有选择保持不变；
+    /// - 重复下标会被忽略；
+    /// - 单选模式下传入多于一行同样整次拒绝；
+    /// - 活动行优先保持当前活动行，否则取显示顺序里的第一行。
+    pub fn select_many(&mut self, rows: impl IntoIterator<Item = usize>) -> bool {
+        let mut next = BTreeSet::new();
+        for row in rows {
+            if !self.row_visible(row) {
+                return false;
+            }
+            next.insert(row);
+        }
+        if !self.multi_select && next.len() > 1 {
+            return false;
+        }
+        self.ensure_order();
+        let active = self
+            .selected
+            .filter(|row| next.contains(row))
+            .or_else(|| self.order.iter().copied().find(|row| next.contains(row)));
+        if self.selection == next && self.selected == active && self.anchor == active {
+            return false;
+        }
+        self.selection = next;
+        self.selected = active;
+        self.anchor = active;
+        self.scroll_selected_into_view();
+        true
+    }
+
+    /// 清空活动行与选择集合。
+    pub fn clear_selection(&mut self) -> bool {
+        if self.selected.is_none() && self.selection.is_empty() && self.anchor.is_none() {
+            return false;
+        }
+        self.selected = None;
+        self.selection.clear();
+        self.anchor = None;
         true
     }
 
@@ -304,23 +651,96 @@ impl Table {
         self
     }
 
+    /// 列宽拖拽结束时发出的命令。
+    ///
+    /// `args` 为 `{"column": 左列下标, "width": 左列新宽度,
+    /// "next_width": 右列新宽度}`，宽度单位是逻辑像素。
+    pub fn column_resize_command(mut self, cmd: y901_ui::Command) -> Self {
+        self.column_resize_command = Some(cmd);
+        self
+    }
+
     /// 以编程方式设置排序（`None` = 恢复原始顺序）。
     pub fn sort_by(&mut self, column: usize, order: SortOrder) -> bool {
         if column >= self.columns.len() {
             return false;
         }
-        if self.sort == Some((column, order)) {
+        let next = vec![(column, order)];
+        if self.sort_keys == next {
             return false;
         }
-        self.sort = Some((column, order));
+        self.sort_keys = next;
         self.order_dirty = true;
         self.offset = 0.0;
         true
     }
 
-    /// 当前排序。
+    /// 当前主排序键。
+    ///
+    /// 多键排序时返回 `sort_keys()` 的第一项；没有排序时返回 `None`。
     pub fn sort_state(&self) -> Option<(usize, SortOrder)> {
-        self.sort
+        self.sort_keys.first().copied()
+    }
+
+    /// 当前完整排序键链，按优先级从高到低。
+    pub fn sort_keys(&self) -> &[(usize, SortOrder)] {
+        &self.sort_keys
+    }
+
+    /// 开启或关闭多键排序手势（默认关闭）。
+    ///
+    /// 关闭时如果存在多个键，只保留主键：界面已经不再提供附加键的追加操作，
+    /// 就不应继续在后台按隐藏键排序。
+    pub fn multi_sort(mut self, enabled: bool) -> Self {
+        self.set_multi_sort(enabled);
+        self
+    }
+
+    /// 运行时切换多键排序手势；返回状态或键链是否真的变化。
+    pub fn set_multi_sort(&mut self, enabled: bool) -> bool {
+        let mut changed = self.multi_sort != enabled;
+        self.multi_sort = enabled;
+        if !enabled && self.sort_keys.len() > 1 {
+            self.sort_keys.truncate(1);
+            self.order_dirty = true;
+            self.offset = 0.0;
+            changed = true;
+        }
+        changed
+    }
+
+    /// 是否启用了多键排序手势。
+    pub fn multi_sort_enabled(&self) -> bool {
+        self.multi_sort
+    }
+
+    /// 直接设置完整排序键链（优先级从高到低）。
+    ///
+    /// 任一列越界、不可排序或重复时整次调用被拒绝，现有排序保持不变。
+    /// 传空迭代器等价于清除排序。返回键链是否真的变化。
+    pub fn set_sort_keys(&mut self, keys: impl IntoIterator<Item = (usize, SortOrder)>) -> bool {
+        let mut next = Vec::new();
+        for (column, order) in keys {
+            if column >= self.columns.len()
+                || !self.columns[column].sortable
+                || next.iter().any(|(existing, _)| *existing == column)
+            {
+                return false;
+            }
+            next.push((column, order));
+        }
+        if next == self.sort_keys {
+            return false;
+        }
+        self.sort_keys = next;
+        self.order_dirty = true;
+        self.offset = 0.0;
+        true
+    }
+
+    /// 清除全部排序键。
+    pub fn clear_sort(&mut self) -> bool {
+        self.set_sort_keys(std::iter::empty())
     }
 
     /// **覆盖容器型表面**（背景 / 描边 / 圆角）。
@@ -344,26 +764,71 @@ impl Table {
         self
     }
 
-    /// 行数。
+    /// 总行数（不受行过滤影响）。
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
-    /// 是否为空。
+    /// 总数据行数是否为 0（不看行过滤；过滤后的空结果用 `visible_len() == 0`）。
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
-    /// 当前选中行（**数据下标**）。
-    pub fn selected_index(&self) -> Option<usize> {
-        self.selected
+    /// 以编程方式设置某列为显式逻辑宽度。
+    ///
+    /// 设置后会脱离原来的 `Flex` / `Percent` 计算，并按列上的
+    /// `min_width` / `max_width` 夹取。返回是否真的发生了变化。
+    pub fn set_column_width(&mut self, column: usize, width: f32) -> bool {
+        if column >= self.columns.len() || !width.is_finite() {
+            return false;
+        }
+        self.ensure_column_width_slots();
+        let clamps = &self.columns[column];
+        let min = clamps.min_width.max(0.0);
+        let max = clamps.max_width.unwrap_or(f32::INFINITY).max(min);
+        let width = width.clamp(min, max);
+        if self.column_widths[column] == Some(width) {
+            return false;
+        }
+        self.column_widths[column] = Some(width);
+        true
+    }
+
+    /// 清除全部手工列宽，恢复列定义中的 `Px` / `Flex` / `Percent`。
+    pub fn reset_column_widths(&mut self) -> bool {
+        let changed = self.column_widths.iter().any(Option::is_some);
+        if changed {
+            self.column_widths.fill(None);
+        }
+        changed
+    }
+
+    /// 第 `column` 列当前的有效逻辑宽度（含程序设置与拖拽结果）。
+    pub fn column_width(&self, column: usize) -> Option<f32> {
+        let (_, width) = self.column_layout().get(column).copied()?;
+        Some(width / self.scale.max(f32::EPSILON))
+    }
+
+    /// 全部列的当前有效逻辑宽度。
+    pub fn column_widths(&self) -> Vec<f32> {
+        let scale = self.scale.max(f32::EPSILON);
+        self.column_layout()
+            .into_iter()
+            .map(|(_, width)| width / scale)
+            .collect()
     }
 
     // ---------------------------------------------------------------- 内部几何
 
+    fn ensure_column_width_slots(&mut self) {
+        if self.column_widths.len() != self.columns.len() {
+            self.column_widths.resize(self.columns.len(), None);
+        }
+    }
+
     /// 行区域总高度（不含表头）。
     fn rows_height(&self) -> f32 {
-        self.rows.len() as f32 * ROW_H * self.scale
+        self.visible_count as f32 * ROW_H * self.scale
     }
 
     /// 控件需要的高度（表头 + 全部行）。
@@ -394,7 +859,19 @@ impl Table {
         let mut flex_weight = 0.0f32;
         let avail = self.inner.w.max(0.0);
         let mut percent_total = 0.0f32;
-        for c in &self.columns {
+        let mut has_manual_width = false;
+        for (i, c) in self.columns.iter().enumerate() {
+            if let Some(width) = self
+                .column_widths
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|w| w.is_finite() && *w >= 0.0)
+            {
+                fixed += width * self.scale;
+                has_manual_width = true;
+                continue;
+            }
             match c.width {
                 Dimension::Px(v) => fixed += v.max(0.0) * self.scale,
                 Dimension::Flex(f) => flex_weight += f.max(0.0),
@@ -412,18 +889,28 @@ impl Table {
 
         let mut out = Vec::with_capacity(n);
         let mut x = self.inner.x;
-        for c in &self.columns {
-            let w = match c.width {
-                Dimension::Px(v) => v.max(0.0) * self.scale,
-                Dimension::Percent(p) => avail * p.max(0.0) / 100.0,
-                Dimension::Flex(f) if flex_weight > 0.0 => {
-                    // 按权重分份额，再保证不小于"每列最小宽"，但**总量不超过 rest**：
-                    // `rest * f / weight` 已经满足 Σ = rest，最小值只是把它往上抬，
-                    // 所以抬完要按剩余空间再夹一次。
-                    let share = rest * f.max(0.0) / flex_weight;
-                    share.max(min_per_flex).min(rest)
+        for (i, c) in self.columns.iter().enumerate() {
+            let w = if let Some(width) = self
+                .column_widths
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|w| w.is_finite() && *w >= 0.0)
+            {
+                width * self.scale
+            } else {
+                match c.width {
+                    Dimension::Px(v) => v.max(0.0) * self.scale,
+                    Dimension::Percent(p) => avail * p.max(0.0) / 100.0,
+                    Dimension::Flex(f) if flex_weight > 0.0 => {
+                        // 按权重分份额，再保证不小于"每列最小宽"，但**总量不超过 rest**：
+                        // `rest * f / weight` 已经满足 Σ = rest，最小值只是把它往上抬，
+                        // 所以抬完要按剩余空间再夹一次。
+                        let share = rest * f.max(0.0) / flex_weight;
+                        share.max(min_per_flex).min(rest)
+                    }
+                    _ => rest.max(FLEX_MIN_W.min(rest)),
                 }
-                _ => rest.max(FLEX_MIN_W.min(rest)),
             };
             out.push((x, w));
             x += w;
@@ -441,7 +928,7 @@ impl Table {
         // 新：flex_weight=3 > 0 → 按 93/126 压缩 → 总宽 = 93
         // ```
         let total: f32 = out.iter().map(|(_, w)| *w).sum();
-        if total > avail && total > 0.0 && flex_weight > 0.0 {
+        if total > avail && total > 0.0 && (flex_weight > 0.0 || has_manual_width) {
             let k = avail / total;
             for (_, w) in out.iter_mut() {
                 *w *= k;
@@ -508,7 +995,7 @@ impl Table {
 
     /// 可见的显示行范围（半开区间）。
     fn visible_range(&self) -> std::ops::Range<usize> {
-        let n = self.rows.len();
+        let n = self.visible_count;
         if n == 0 || self.inner.h <= 0.0 {
             return 0..0;
         }
@@ -594,6 +1081,79 @@ impl Table {
         self.columns.get(idx).filter(|c| c.sortable).map(|_| idx)
     }
 
+    /// 命中表头里的列宽边界，返回**左列**下标。
+    fn resize_boundary_at(&self, pos: Pos) -> Option<usize> {
+        let header = self.header_rect();
+        if !header.contains(pos) {
+            return None;
+        }
+        let slop = (RESIZE_HIT_SLOP * self.scale.max(0.5)).max(2.0);
+        let cols = self.column_layout();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, &(x, w)) in cols.iter().enumerate().take(cols.len().saturating_sub(1)) {
+            if w <= 0.0 || !self.columns[i].resizable || !self.columns[i + 1].resizable {
+                continue;
+            }
+            let edge = x + w;
+            let distance = (pos.x - edge).abs();
+            if distance > slop {
+                continue;
+            }
+            if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                best = Some((i, distance));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// 计算当前拖拽允许的逻辑宽度增量范围。
+    fn resize_delta_limits(&self, drag: ColumnResize) -> (f32, f32) {
+        let Some(left) = self.columns.get(drag.boundary) else {
+            return (0.0, 0.0);
+        };
+        let Some(right) = self.columns.get(drag.boundary + 1) else {
+            return (0.0, 0.0);
+        };
+        // 若初始宽度本来就小于 min（或大于 max），首帧不强行跳动；
+        // 从当前位置开始约束，避免鼠标刚按下列宽就变化。
+        let left_min = left.min_width.max(0.0).min(drag.left_width);
+        let left_max = left.max_width.unwrap_or(f32::INFINITY).max(drag.left_width);
+        let right_min = right.min_width.max(0.0).min(drag.right_width);
+        let right_max = right
+            .max_width
+            .unwrap_or(f32::INFINITY)
+            .max(drag.right_width);
+
+        let lower = (left_min - drag.left_width).max(drag.right_width - right_max);
+        let upper = (left_max - drag.left_width).min(drag.right_width - right_min);
+        if lower.is_finite() && upper.is_finite() && lower <= upper {
+            (lower, upper)
+        } else if lower.is_finite() && lower <= 0.0 {
+            (lower, 0.0)
+        } else if upper.is_finite() && upper >= 0.0 {
+            (0.0, upper)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// 应用一次边界拖拽；返回列宽是否真的变化。
+    fn apply_column_resize(&mut self, drag: ColumnResize, delta: f32) -> bool {
+        if drag.boundary + 1 >= self.columns.len() {
+            return false;
+        }
+        self.ensure_column_width_slots();
+        let left = (drag.left_width + delta).max(0.0);
+        let right = (drag.right_width - delta).max(0.0);
+        let changed = self.column_widths[drag.boundary] != Some(left)
+            || self.column_widths[drag.boundary + 1] != Some(right);
+        if changed {
+            self.column_widths[drag.boundary] = Some(left);
+            self.column_widths[drag.boundary + 1] = Some(right);
+        }
+        changed
+    }
+
     /// 命中测试：返回**数据下标**（`pos` 在行区域内）。
     fn row_at(&self, pos: Pos) -> Option<usize> {
         if !self.inner.contains(pos) {
@@ -610,26 +1170,39 @@ impl Table {
     /// 重建显示顺序（排序 + 稳定比较）。
     fn rebuild_order(&mut self) {
         let n = self.rows.len();
-        self.order.clear();
-        self.order.extend(0..n);
-        if let Some((col, order)) = self.sort {
+        let mut order = std::mem::take(&mut self.order);
+        order.clear();
+        order.reserve(self.visible_count);
+        for row in 0..n {
+            if self.row_visible(row) {
+                order.push(row);
+            }
+        }
+        if !self.sort_keys.is_empty() {
             let rows = &self.rows;
-            self.order.sort_by(|a, b| {
-                let va = rows[*a].get(col).map(String::as_str).unwrap_or("");
-                let vb = rows[*b].get(col).map(String::as_str).unwrap_or("");
-                let cmp = compare_cells(va, vb);
-                match order {
-                    SortOrder::Ascending => cmp,
-                    SortOrder::Descending => cmp.reverse(),
+            let sort_keys = &self.sort_keys;
+            order.sort_by(|a, b| {
+                for (col, order) in sort_keys {
+                    let va = rows[*a].get(*col).map(String::as_str).unwrap_or("");
+                    let vb = rows[*b].get(*col).map(String::as_str).unwrap_or("");
+                    let cmp = compare_cells(va, vb);
+                    if cmp != std::cmp::Ordering::Equal {
+                        return match order {
+                            SortOrder::Ascending => cmp,
+                            SortOrder::Descending => cmp.reverse(),
+                        };
+                    }
                 }
+                std::cmp::Ordering::Equal
             });
         }
+        self.order = order;
         self.order_dirty = false;
     }
 
-    /// 保证 `order` 可用（长度与行数一致）。
+    /// 保证 `order` 可用（长度与可见行数一致）。
     fn ensure_order(&mut self) {
-        if self.order_dirty || self.order.len() != self.rows.len() {
+        if self.order_dirty || self.order.len() != self.visible_count {
             self.rebuild_order();
         }
     }
@@ -647,6 +1220,165 @@ impl Table {
         }
         self.offset = v;
         true
+    }
+
+    /// 全部可见的掩码归一化为 `None`，避免“名义上过滤、实际全显示”的状态
+    /// 让语义树和调试工具误以为用户正在筛选。
+    fn normalized_row_filter(mask: Vec<bool>) -> Option<Vec<bool>> {
+        if mask.iter().all(|visible| *visible) {
+            None
+        } else {
+            Some(mask)
+        }
+    }
+
+    /// 应用一份新的行过滤并同步所有派生状态。
+    fn apply_row_filter(&mut self, next: Option<Vec<bool>>) -> bool {
+        if next == self.row_filter {
+            return false;
+        }
+        self.row_filter = next;
+        self.visible_count = match &self.row_filter {
+            Some(mask) => mask.iter().filter(|visible| **visible).count(),
+            None => self.rows.len(),
+        };
+        self.order_dirty = true;
+        self.offset = 0.0;
+        if self.selected.is_some_and(|row| !self.row_visible(row)) {
+            self.selected = None;
+        }
+        let visible_count = self.rows.len();
+        let filter = &self.row_filter;
+        self.selection.retain(|row| {
+            *row < visible_count
+                && filter
+                    .as_ref()
+                    .is_none_or(|mask| mask.get(*row).copied().unwrap_or(false))
+        });
+        if self.anchor.is_some_and(|row| !self.row_visible(row)) {
+            self.anchor = None;
+        }
+        self.normalize_selection();
+        if self.hovered_row.is_some_and(|row| !self.row_visible(row)) {
+            self.hovered_row = None;
+        }
+        true
+    }
+
+    /// 修复选择集合、活动行与锚点之间的派生关系。
+    ///
+    /// 不变量：
+    /// - 集合里只留下当前可见、未越界的行；
+    /// - 单选模式最多一行；
+    /// - 活动行缺失但集合非空时，按显示顺序挑第一行；
+    /// - 锚点缺失时跟随活动行。
+    fn normalize_selection(&mut self) {
+        let rows_len = self.rows.len();
+        let filter = &self.row_filter;
+        self.selection.retain(|row| {
+            *row < rows_len
+                && filter
+                    .as_ref()
+                    .is_none_or(|mask| mask.get(*row).copied().unwrap_or(false))
+        });
+        if self.selected.is_some_and(|row| !self.row_visible(row)) {
+            self.selected = None;
+        }
+        if self.anchor.is_some_and(|row| !self.row_visible(row)) {
+            self.anchor = None;
+        }
+        if !self.multi_select && self.selection.len() > 1 {
+            let keep = self
+                .selected
+                .filter(|row| self.selection.contains(row))
+                .or_else(|| self.selection.iter().copied().next());
+            self.selection = keep.into_iter().collect();
+        }
+        if self.selected.is_none() && !self.selection.is_empty() {
+            self.ensure_order();
+            self.selected = self
+                .order
+                .iter()
+                .copied()
+                .find(|row| self.selection.contains(row))
+                .or_else(|| self.selection.iter().copied().next());
+        }
+        if self.anchor.is_none() {
+            self.anchor = self.selected;
+        }
+    }
+
+    /// Ctrl+单击 / Space：切换一行的选择状态，活动行始终落到这一行。
+    fn toggle_row_selection(&mut self, data_index: usize) -> bool {
+        if !self.row_visible(data_index) {
+            return false;
+        }
+        if !self.selection.remove(&data_index) {
+            self.selection.insert(data_index);
+        }
+        self.selected = Some(data_index);
+        self.anchor = Some(data_index);
+        self.scroll_selected_into_view();
+        true
+    }
+
+    /// Shift+单击 / Shift+方向键：选择锚点到目标的**可见范围**。
+    ///
+    /// `additive` 为 `true` 时（Ctrl+Shift）把范围并进现有选择集合。
+    fn select_range_to(&mut self, target: usize, additive: bool) -> bool {
+        if !self.row_visible(target) {
+            return false;
+        }
+        self.ensure_order();
+        let anchor = self
+            .anchor
+            .filter(|row| self.row_visible(*row))
+            .or_else(|| self.selected.filter(|row| self.row_visible(*row)));
+        let Some(anchor) = anchor else {
+            return self.select(Some(target));
+        };
+        let (Some(a), Some(t)) = (self.display_of(anchor), self.display_of(target)) else {
+            return self.select(Some(target));
+        };
+        let (lower, upper) = if a <= t { (a, t) } else { (t, a) };
+        let range: BTreeSet<usize> = self.order[lower..=upper].iter().copied().collect();
+        let mut selection = if additive {
+            self.selection.clone()
+        } else {
+            BTreeSet::new()
+        };
+        selection.extend(range);
+        if self.selection == selection
+            && self.selected == Some(target)
+            && self.anchor == Some(anchor)
+        {
+            return false;
+        }
+        self.selection = selection;
+        self.selected = Some(target);
+        self.anchor = Some(anchor);
+        self.scroll_selected_into_view();
+        true
+    }
+
+    /// 指针点击 → 选择语义。
+    ///
+    /// 单选模式忽略修饰键（与平台原生文件列表一致）；多选模式：
+    /// - 无修饰：替换为单行；
+    /// - Ctrl：切换；
+    /// - Shift：锚点到目标的可见范围；
+    /// - Ctrl+Shift：把范围并进现有集合。
+    fn apply_pointer_selection(&mut self, target: usize, mods: Modifiers) -> bool {
+        if !self.multi_select {
+            return self.select(Some(target));
+        }
+        if mods.shift {
+            self.select_range_to(target, mods.ctrl)
+        } else if mods.ctrl {
+            self.toggle_row_selection(target)
+        } else {
+            self.select(Some(target))
+        }
     }
 
     /// 把选中行滚进可见区（键盘导航后调用）。
@@ -669,22 +1401,94 @@ impl Table {
         false
     }
 
-    /// 三态循环：无 → 升 → 降 → 无。
-    fn cycle_sort(&mut self, column: usize) {
-        self.sort = match self.sort {
-            Some((c, SortOrder::Ascending)) if c == column => Some((column, SortOrder::Descending)),
-            Some((c, SortOrder::Descending)) if c == column => None,
-            _ => Some((column, SortOrder::Ascending)),
-        };
+    /// 单键模式：无 → 升 → 降 → 无；多键模式：追加 / 升 → 降 → 移除。
+    fn cycle_sort(&mut self, column: usize, additive: bool) {
+        if additive {
+            if let Some(pos) = self
+                .sort_keys
+                .iter()
+                .position(|(existing, _)| *existing == column)
+            {
+                match self.sort_keys[pos].1 {
+                    SortOrder::Ascending => {
+                        self.sort_keys[pos].1 = SortOrder::Descending;
+                    }
+                    SortOrder::Descending => {
+                        self.sort_keys.remove(pos);
+                    }
+                }
+            } else {
+                self.sort_keys.push((column, SortOrder::Ascending));
+            }
+        } else if self.sort_keys.as_slice() == [(column, SortOrder::Ascending)] {
+            self.sort_keys[0].1 = SortOrder::Descending;
+        } else if self.sort_keys.as_slice() == [(column, SortOrder::Descending)] {
+            self.sort_keys.clear();
+        } else {
+            self.sort_keys.clear();
+            self.sort_keys.push((column, SortOrder::Ascending));
+        }
         self.order_dirty = true;
         self.offset = 0.0;
     }
 
     fn emit_select(&self, ctx: &mut EventCtx, data_index: usize) {
         if let Some(cmd) = self.command.as_ref() {
-            let args = y901_ui::json::Json::obj().set("row", data_index as i32);
+            // `row` 保持历史兼容（活动行），`rows` 是完整选择集合。
+            // 排序/过滤后的显示顺序由业务层自己换算，控件只交数据下标。
+            let rows: Vec<i32> = self.selection.iter().map(|row| *row as i32).collect();
+            let args = y901_ui::json::Json::obj()
+                .set("row", data_index as i32)
+                .set("rows", rows)
+                .set("selected_count", self.selection.len() as i32);
             ctx.emit_command(crate::command_with_args(cmd, args));
         }
+    }
+
+    fn emit_column_resize(&self, ctx: &mut EventCtx, boundary: usize) {
+        let Some(cmd) = self.column_resize_command.as_ref() else {
+            return;
+        };
+        let widths = self.column_widths();
+        let (Some(left), Some(right)) = (widths.get(boundary), widths.get(boundary + 1)) else {
+            return;
+        };
+        let args = y901_ui::json::Json::obj()
+            .set("column", boundary as i32)
+            .set("width", *left as f64)
+            .set("next_width", *right as f64);
+        ctx.emit_command(crate::command_with_args(cmd, args));
+    }
+
+    /// 发出完整排序状态。旧字段保持主键口径，新增 `sort_keys` 保留多键优先级。
+    fn emit_sort(&self, ctx: &mut EventCtx) {
+        let Some(cmd) = self.sort_command.as_ref() else {
+            return;
+        };
+        let (column, descending) = match self.sort_keys.first().copied() {
+            Some((column, order)) => (
+                column as i32,
+                i32::from(matches!(order, SortOrder::Descending)),
+            ),
+            None => (-1, 0),
+        };
+        let sort_keys = self
+            .sort_keys
+            .iter()
+            .map(|(column, order)| {
+                y901_ui::json::Json::obj()
+                    .set("column", *column as i32)
+                    .set(
+                        "descending",
+                        i32::from(matches!(order, SortOrder::Descending)),
+                    )
+            })
+            .collect();
+        let args = y901_ui::json::Json::obj()
+            .set("column", column)
+            .set("descending", descending)
+            .set("sort_keys", y901_ui::json::Json::Arr(sort_keys));
+        ctx.emit_command(crate::command_with_args(cmd, args));
     }
 }
 
@@ -768,6 +1572,14 @@ impl Widget for Table {
         self.viewport
     }
 
+    fn cursor_at(&self, pos: Pos) -> Cursor {
+        if self.resize_drag.is_some() || self.resize_boundary_at(pos).is_some() {
+            Cursor::ResizeHorizontal
+        } else {
+            Cursor::Default
+        }
+    }
+
     fn clip(&self) -> Option<Rect> {
         Some(self.viewport)
     }
@@ -776,7 +1588,8 @@ impl Widget for Table {
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
-        // 顺序即优先级：滚动条 → 表头 → 行。
+        self.ensure_order();
+        // 顺序即优先级：滚动条 → 列宽边界 → 表头 → 行。
         match event {
             UiEvent::MouseDown { pos, .. } if self.bar_visible && self.bar_rect.contains(*pos) => {
                 ctx.set_pointer_capture(self.id.clone());
@@ -787,6 +1600,59 @@ impl Widget for Table {
                 } else {
                     EventResult::Handled
                 }
+            }
+            UiEvent::MouseDown { pos, button, .. } if *button == y901_ui::MouseButton::Left => {
+                let Some(boundary) = self.resize_boundary_at(*pos) else {
+                    return EventResult::Ignored;
+                };
+                let cols = self.column_layout();
+                let Some((_, left_px)) = cols.get(boundary).copied() else {
+                    return EventResult::Ignored;
+                };
+                let Some((_, right_px)) = cols.get(boundary + 1).copied() else {
+                    return EventResult::Ignored;
+                };
+                let scale = self.scale.max(f32::EPSILON);
+                self.resize_drag = Some(ColumnResize {
+                    boundary,
+                    start_x: pos.x,
+                    left_width: left_px / scale,
+                    right_width: right_px / scale,
+                    moved: false,
+                });
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Handled
+            }
+            UiEvent::MouseMove { pos } if self.resize_drag.is_some() => {
+                let Some(drag) = self.resize_drag else {
+                    return EventResult::Handled;
+                };
+                let (lower, upper) = self.resize_delta_limits(drag);
+                let delta =
+                    ((pos.x - drag.start_x) / self.scale.max(f32::EPSILON)).clamp(lower, upper);
+                if delta.abs() < 0.01 {
+                    return EventResult::Handled;
+                }
+                let changed = self.apply_column_resize(drag, delta);
+                if let Some(active) = self.resize_drag.as_mut() {
+                    active.moved |= changed;
+                }
+                if changed {
+                    EventResult::Relayout
+                } else {
+                    EventResult::Handled
+                }
+            }
+            UiEvent::MouseUp { .. } if self.resize_drag.is_some() => {
+                let Some(drag) = self.resize_drag.take() else {
+                    return EventResult::Handled;
+                };
+                ctx.release_pointer_capture();
+                if !drag.moved {
+                    return EventResult::Handled;
+                }
+                self.emit_column_resize(ctx, drag.boundary);
+                EventResult::Redraw
             }
             UiEvent::MouseMove { pos } if self.bar_dragging => {
                 let ratio = self.bar_ratio_at(pos.y) - self.bar_thumb_ratio * 0.5;
@@ -813,32 +1679,26 @@ impl Widget for Table {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { pos, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button,
+                modifiers,
+            } if *button == y901_ui::MouseButton::Left => {
                 if let Some(column) = self.header_at(*pos) {
-                    self.cycle_sort(column);
-                    if let Some(cmd) = self.sort_command.as_ref() {
-                        // **第三态（取消排序）也要如实上报**：旧实现用
-                        // `unwrap_or((column, Ascending))`，于是"点第三次把排序清掉"时
-                        // 应用收到的却是"升序" —— 表头没有箭头、命令却说在升序排。
-                        // `column = -1` 表示不排序（与 `sort` 为 `None` 同义）。
-                        let (col, descending) = match self.sort {
-                            Some((c, SortOrder::Descending)) => (c as i32, 1),
-                            Some((c, SortOrder::Ascending)) => (c as i32, 0),
-                            None => (-1, 0),
-                        };
-                        let args = y901_ui::json::Json::obj()
-                            .set("column", col)
-                            .set("descending", descending);
-                        ctx.emit_command(crate::command_with_args(cmd, args));
-                    }
+                    self.cycle_sort(column, self.multi_sort);
+                    self.emit_sort(ctx);
                     return EventResult::Relayout;
                 }
                 if let Some(idx) = self.row_at(*pos) {
-                    self.selected = Some(idx);
+                    let changed = self.apply_pointer_selection(idx, *modifiers);
                     self.emit_select(ctx, idx);
-                    return EventResult::Redraw;
+                    return if changed {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    };
                 }
-                EventResult::Ignored
+                EventResult::Handled
             }
             UiEvent::Wheel { pos, delta, .. } => {
                 if !self.viewport.contains(*pos) {
@@ -855,12 +1715,44 @@ impl Widget for Table {
                     EventResult::Ignored
                 }
             }
-            UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 use y901_ui::Key;
                 let repeat = matches!(event, UiEvent::KeyRepeat { .. });
-                let n = self.rows.len();
-                if n == 0 {
-                    return EventResult::Ignored;
+                let n = self.visible_count;
+                // **键盘等价物：Alt+←/→ 调整当前列与右邻列的宽度。**
+                // 鼠标拖拽不是唯一入口：只用键盘的用户也必须能完成同一操作。
+                if modifiers.alt && matches!(key, Key::Left | Key::Right) {
+                    let boundary = self.active_col_effective();
+                    if boundary + 1 >= self.columns.len()
+                        || !self.columns[boundary].resizable
+                        || !self.columns[boundary + 1].resizable
+                    {
+                        return EventResult::Ignored;
+                    }
+                    let widths = self.column_widths();
+                    let (Some(left_width), Some(right_width)) =
+                        (widths.get(boundary), widths.get(boundary + 1))
+                    else {
+                        return EventResult::Ignored;
+                    };
+                    let drag = ColumnResize {
+                        boundary,
+                        start_x: 0.0,
+                        left_width: *left_width,
+                        right_width: *right_width,
+                        moved: false,
+                    };
+                    let (lower, upper) = self.resize_delta_limits(drag);
+                    let step = if *key == Key::Right {
+                        RESIZE_KEY_STEP
+                    } else {
+                        -RESIZE_KEY_STEP
+                    };
+                    if self.apply_column_resize(drag, step.clamp(lower, upper)) {
+                        self.emit_column_resize(ctx, boundary);
+                        return EventResult::Relayout;
+                    }
+                    return EventResult::Handled;
                 }
                 let cur_display = match self.selected {
                     Some(sel) => self.display_of(sel),
@@ -880,14 +1772,13 @@ impl Widget for Table {
                         return EventResult::Ignored;
                     }
                     // 行还没选中时先选中第一行，让"当前列 + 当前行"成立（读屏器才有位置感）
-                    if self.selected.is_none() && !self.rows.is_empty() {
-                        let first = self.order.first().copied().unwrap_or(0);
-                        self.selected = Some(first);
+                    if self.selected.is_none() && n > 0 {
+                        if let Some(first) = self.order.first().copied() {
+                            let _ = self.select(Some(first));
+                        }
                     }
-                    self.cycle_sort(col);
-                    if let Some(cmd) = self.sort_command.as_ref().cloned() {
-                        ctx.emit_command(cmd);
-                    }
+                    self.cycle_sort(col, self.multi_sort);
+                    self.emit_sort(ctx);
                     return EventResult::Relayout;
                 }
                 // `←/→` 只在列之间移动"当前单元格"，不动行选中（读屏器靠它播报列）。
@@ -906,6 +1797,51 @@ impl Widget for Table {
                     self.active_col = next;
                     return EventResult::Redraw;
                 }
+                // **多选键盘入口**：Ctrl+A 全选当前可见行。只选可见行，
+                // 被过滤掉的数据不会因为"全选"而意外进入业务操作集合。
+                if self.multi_select && modifiers.ctrl && matches!(key, Key::Char('a' | 'A')) {
+                    if repeat {
+                        return EventResult::Handled;
+                    }
+                    if n == 0 {
+                        return EventResult::Ignored;
+                    }
+                    let active = self
+                        .selected
+                        .filter(|row| self.row_visible(*row))
+                        .or_else(|| self.order.first().copied());
+                    let all: BTreeSet<usize> = self.order.iter().copied().collect();
+                    if self.selection == all && self.selected == active {
+                        return EventResult::Handled;
+                    }
+                    self.selection = all;
+                    self.selected = active;
+                    self.anchor = active;
+                    if let Some(active) = active {
+                        self.emit_select(ctx, active);
+                    }
+                    return EventResult::Relayout;
+                }
+                // Space 切换当前活动行（与文件列表一致）；长按不能反复切换。
+                if self.multi_select && *key == Key::Char(' ') && !modifiers.ctrl && !modifiers.alt
+                {
+                    if repeat || n == 0 {
+                        return EventResult::Handled;
+                    }
+                    let target = self
+                        .selected
+                        .filter(|row| self.row_visible(*row))
+                        .or_else(|| self.order.first().copied());
+                    let Some(target) = target else {
+                        return EventResult::Handled;
+                    };
+                    self.toggle_row_selection(target);
+                    self.emit_select(ctx, target);
+                    return EventResult::Redraw;
+                }
+                if n == 0 {
+                    return EventResult::Ignored;
+                }
                 let target_display = match (key, cur_display) {
                     (Key::Down, None) => Some(0),
                     (Key::Down, Some(d)) => Some((d + 1).min(n - 1)),
@@ -922,12 +1858,21 @@ impl Widget for Table {
                 match target_display {
                     Some(d) => {
                         let data = self.order.get(d).copied().unwrap_or(d);
+                        // Shift 扩展范围；Ctrl+Shift 把范围并进现有集合。
+                        // 到边界时仍要重算：例如锚点在下方、活动行已到顶部，
+                        // 第一次按 Shift+↑ 不应被"位置没变"提前吞掉。
+                        if self.multi_select && modifiers.shift {
+                            if self.select_range_to(data, modifiers.ctrl) {
+                                self.emit_select(ctx, data);
+                                return EventResult::Relayout;
+                            }
+                            return EventResult::Handled;
+                        }
                         if Some(data) == self.selected {
                             // 到边界：不重绘，但表示"键已被消费"（避免父容器再滚一层）。
                             return EventResult::Handled;
                         }
-                        self.selected = Some(data);
-                        self.scroll_selected_into_view();
+                        let _ = self.select(Some(data));
                         self.emit_select(ctx, data);
                         EventResult::Relayout
                     }
@@ -957,10 +1902,12 @@ impl Widget for Table {
             }
             UiEvent::Action { name, args } if name == "select_row" => {
                 let row = args.get("row").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if row < 0.0 || row as usize >= self.rows.len() {
+                if row < 0.0 || !self.row_visible(row as usize) {
                     return EventResult::Ignored;
                 }
-                self.select(Some(row as usize));
+                let row = row as usize;
+                self.select(Some(row));
+                self.emit_select(ctx, row);
                 EventResult::Relayout
             }
             UiEvent::Action { name, args } if name == "sort_column" => {
@@ -971,14 +1918,18 @@ impl Widget for Table {
                 {
                     return EventResult::Ignored;
                 }
-                if self.selected.is_none() && !self.rows.is_empty() {
-                    self.selected = Some(self.order.first().copied().unwrap_or(0));
+                if self.selected.is_none() && self.visible_count > 0 {
+                    if let Some(first) = self.order.first().copied() {
+                        let _ = self.select(Some(first));
+                    }
                 }
                 self.active_col = col as usize;
-                self.cycle_sort(col as usize);
-                if let Some(cmd) = self.sort_command.as_ref().cloned() {
-                    ctx.emit_command(cmd);
-                }
+                let additive = args
+                    .get("additive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(self.multi_sort);
+                self.cycle_sort(col as usize, additive);
+                self.emit_sort(ctx);
                 EventResult::Relayout
             }
             UiEvent::Action { name, args } if name == "select_cell" => {
@@ -986,15 +1937,15 @@ impl Widget for Table {
                 let col = args.get("column").and_then(|v| v.as_f64()).unwrap_or(-1.0);
                 if row < 0.0
                     || row as usize >= self.rows.len()
+                    || !self.row_visible(row as usize)
                     || col < 0.0
                     || col as usize >= self.columns.len()
                 {
                     return EventResult::Ignored;
                 }
                 let row = row as usize;
-                self.selected = Some(row);
+                self.select(Some(row));
                 self.active_col = col as usize;
-                self.scroll_selected_into_view();
                 self.emit_select(ctx, row);
                 EventResult::Relayout
             }
@@ -1078,15 +2029,13 @@ impl Widget for Table {
                     children: Vec::new(),
                 });
             }
-            let selected = self.selected == Some(data);
-            let mut sem = Semantics::default()
+            let selected = self.selection.contains(&data);
+            let sem = Semantics::default()
                 .exposed(true)
                 .action("select_row")
                 .prop("index", data.to_string())
-                .prop("row", display.to_string());
-            if selected {
-                sem = sem.state("selected", data as u32);
-            }
+                .prop("row", display.to_string())
+                .selected(selected);
             out.push(y901_ui::NodeInfo {
                 id: format!("{}#r{}", self.id, display),
                 role: Role::ROW,
@@ -1176,7 +2125,7 @@ impl Widget for Table {
             if row_rect.bottom() < self.inner.y || row_rect.y > self.inner.bottom() {
                 continue;
             }
-            let bg = if self.selected == Some(data) {
+            let bg = if self.selection.contains(&data) {
                 sel_bg
             } else if self.hovered_row == Some(data) {
                 hover_bg
@@ -1209,8 +2158,8 @@ impl Widget for Table {
             let Some((x, w)) = cols.get(i).copied() else {
                 break;
             };
-            let sorted = self.sort.filter(|(c, _)| *c == i);
-            let style = if sorted.is_some() {
+            let sort_rank = self.sort_keys.iter().position(|(column, _)| *column == i);
+            let style = if sort_rank.is_some() {
                 &active_style
             } else {
                 &header_style
@@ -1221,7 +2170,8 @@ impl Widget for Table {
             draw_cell(
                 ctx, col, &label, x, header.y, w, header.h, style, self.scale,
             );
-            if let Some((_, order)) = sorted {
+            if let Some(rank) = sort_rank {
+                let (_, order) = self.sort_keys[rank];
                 let tw = ctx.measure_text(&label, style).w;
                 let tri = 6.0 * self.scale;
                 let tx = x + CELL_PAD * self.scale + tw + 6.0 * self.scale + tri * 0.5;
@@ -1234,6 +2184,14 @@ impl Widget for Table {
                     matches!(order, SortOrder::Descending),
                     style.fg,
                 );
+                // 多键排序时把优先级画在三角右侧；否则用户只看到“几列都在排”，
+                // 不知道哪一列先比较。
+                if self.sort_keys.len() > 1 {
+                    let rank_label = (rank + 1).to_string();
+                    let rank_x = tx + tri * 0.5 + 3.0 * self.scale;
+                    let rank_y = header.y + (header.h - ctx.line_height(style)) * 0.5;
+                    ctx.draw_text(Pos::new(rank_x, rank_y), &rank_label, style);
+                }
             }
             // 表头底部分隔线（1px，固定 DPI 缩放后仍为 1 物理像素附近）
             ctx.fill_rect(Rect::new(x, header.bottom() - 1.0, w, 1.0), sep);
@@ -1249,6 +2207,10 @@ impl Widget for Table {
             // 名字里不念 id（真机 UIA 验收的缺陷之一）；行数留在 `state`/`prop` 里。
             .label(self.label.clone())
             .prop("rows", self.rows.len().to_string())
+            .prop("visible_rows", self.visible_count.to_string())
+            .state("filtered", self.row_filter_active())
+            .state("multi_select", self.multi_select)
+            .state("selected_count", self.selection.len() as u32)
             // **活动列**：读屏器要知道"当前单元格在哪一列"，只报整行等于让用户自己数格子。
             .state("active_col", self.active_col_effective() as u32)
             .prop("columns", self.columns.len().to_string())
@@ -1272,7 +2234,7 @@ impl Widget for Table {
         if let Some(i) = self.selected {
             s = s.value(format!("row {i}")).state("selected", i as u32);
         }
-        if let Some((col, order)) = self.sort {
+        if let Some((col, order)) = self.sort_keys.first().copied() {
             s = s.prop("sort_column", col.to_string()).prop(
                 "sort_order",
                 match order {
@@ -1280,6 +2242,25 @@ impl Widget for Table {
                     SortOrder::Descending => "descending",
                 },
             );
+        }
+        if !self.sort_keys.is_empty() {
+            let keys = self
+                .sort_keys
+                .iter()
+                .map(|(column, order)| {
+                    format!(
+                        "{column}:{}",
+                        match order {
+                            SortOrder::Ascending => "asc",
+                            SortOrder::Descending => "desc",
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            s = s
+                .prop("sort_keys", keys)
+                .state("sort_count", self.sort_keys.len() as u32);
         }
         s
     }
@@ -1458,6 +2439,7 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(x, row1.y + row1.h * 0.5),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(t.selected_index(), Some(1));
@@ -1509,15 +2491,333 @@ mod tests {
         assert_eq!(names(&mut text), vec!["A", "b", "c"], "文本忽略大小写");
 
         // 三态循环：升 → 降 → 取消
-        text.cycle_sort(0);
+        text.cycle_sort(0, false);
         assert_eq!(
             text.sort_state(),
             Some((0, SortOrder::Descending)),
             "升 → 降"
         );
-        text.cycle_sort(0);
+        text.cycle_sort(0, false);
         assert_eq!(text.sort_state(), None, "降 → 取消排序");
         assert_eq!(names(&mut text), vec!["b", "A", "c"], "取消后恢复原始顺序");
+    }
+
+    #[test]
+    fn multi_key_sort_uses_key_priority_and_preserves_ties() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("group", 100.0))
+            .column(TableColumn::fixed("size", 100.0))
+            .column(TableColumn::fixed("id", 100.0));
+        t.set_rows(vec![
+            vec!["x".into(), "2".into(), "first".into()],
+            vec!["x".into(), "1".into(), "second".into()],
+            vec!["a".into(), "9".into(), "third".into()],
+            vec!["x".into(), "2".into(), "fourth".into()],
+        ]);
+
+        assert!(t.set_sort_keys([(0, SortOrder::Ascending), (1, SortOrder::Descending)]));
+        t.ensure_order();
+        assert_eq!(
+            t.order,
+            vec![2, 0, 3, 1],
+            "先按组升序，再按大小降序；完全相等的行保持原顺序"
+        );
+        assert_eq!(t.sort_state(), Some((0, SortOrder::Ascending)));
+        assert_eq!(
+            t.sort_keys(),
+            &[(0, SortOrder::Ascending), (1, SortOrder::Descending)]
+        );
+
+        assert!(t.set_sort_keys([(1, SortOrder::Ascending), (0, SortOrder::Descending)]));
+        t.ensure_order();
+        assert_eq!(t.order, vec![1, 0, 3, 2], "键链顺序决定比较优先级");
+    }
+
+    #[test]
+    fn set_sort_keys_rejects_invalid_chains_and_disable_collapses_to_primary() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("fixed", 100.0).not_sortable())
+            .column(TableColumn::fixed("b", 100.0));
+
+        assert!(!t.set_sort_keys([(9, SortOrder::Ascending)]));
+        assert!(!t.set_sort_keys([(1, SortOrder::Ascending)]), "不可排序列");
+        assert!(!t.set_sort_keys([(0, SortOrder::Ascending), (0, SortOrder::Descending)]));
+        assert!(t.sort_keys().is_empty(), "非法键链必须整次拒绝");
+
+        assert!(t.set_sort_keys([(0, SortOrder::Ascending), (2, SortOrder::Descending)]));
+        assert!(!t.set_sort_keys([(0, SortOrder::Ascending), (2, SortOrder::Descending)]));
+        assert!(t.set_multi_sort(true));
+        assert!(t.set_multi_sort(false));
+        assert_eq!(
+            t.sort_keys(),
+            &[(0, SortOrder::Ascending)],
+            "关闭多键手势时只保留主键，避免隐藏排序继续生效"
+        );
+        assert!(t.clear_sort());
+        assert!(t.sort_keys().is_empty());
+    }
+
+    #[test]
+    fn multi_sort_mode_toggles_independent_columns_on_header_click() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .multi_sort(true)
+            .row(vec!["x".into(), "1".into()])
+            .row(vec!["y".into(), "2".into()]);
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        let click = |t: &mut Table, ctx: &mut EventCtx, x: f32| {
+            t.event(
+                ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(x, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            )
+        };
+
+        click(&mut t, &mut ctx, 50.0);
+        assert_eq!(t.sort_keys(), &[(0, SortOrder::Ascending)]);
+        click(&mut t, &mut ctx, 150.0);
+        assert_eq!(
+            t.sort_keys(),
+            &[(0, SortOrder::Ascending), (1, SortOrder::Ascending)]
+        );
+        click(&mut t, &mut ctx, 50.0);
+        assert_eq!(
+            t.sort_keys(),
+            &[(0, SortOrder::Descending), (1, SortOrder::Ascending)]
+        );
+        click(&mut t, &mut ctx, 50.0);
+        assert_eq!(t.sort_keys(), &[(1, SortOrder::Ascending)]);
+        click(&mut t, &mut ctx, 150.0);
+        assert_eq!(t.sort_keys(), &[(1, SortOrder::Descending)]);
+        click(&mut t, &mut ctx, 150.0);
+        assert!(t.sort_keys().is_empty());
+    }
+
+    #[test]
+    fn sort_command_reports_the_full_multi_key_chain() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .multi_sort(true)
+            .sort_command(y901_ui::Command::app("sorted", y901_ui::json::Json::Null))
+            .row(vec!["a".into(), "2".into()])
+            .row(vec!["a".into(), "1".into()]);
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        for x in [50.0, 150.0] {
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(x, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            );
+        }
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.last() else {
+            panic!("多键排序必须发出 sort_command");
+        };
+        assert_eq!(name, "sorted");
+        assert_eq!(args.get("column").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(args.get("descending").and_then(|v| v.as_f64()), Some(0.0));
+        let Some(y901_ui::json::Json::Arr(keys)) = args.get("sort_keys") else {
+            panic!("sort_command 应带完整 sort_keys 数组");
+        };
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].get("column").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(keys[1].get("column").and_then(|v| v.as_f64()), Some(1.0));
+    }
+
+    #[test]
+    fn enter_adds_secondary_keys_in_multi_sort_mode() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .multi_sort(true)
+            .row(vec!["x".into(), "1".into()])
+            .row(vec!["y".into(), "2".into()]);
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        let press = |t: &mut Table, ctx: &mut EventCtx, key| {
+            t.event(
+                ctx,
+                &UiEvent::Key {
+                    key,
+                    modifiers: y901_ui::Modifiers::default(),
+                },
+            )
+        };
+        press(&mut t, &mut ctx, y901_ui::Key::Enter);
+        press(&mut t, &mut ctx, y901_ui::Key::Right);
+        press(&mut t, &mut ctx, y901_ui::Key::Enter);
+        assert_eq!(
+            t.sort_keys(),
+            &[(0, SortOrder::Ascending), (1, SortOrder::Ascending)]
+        );
+    }
+
+    #[test]
+    fn semantics_exposes_the_full_sort_chain() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0));
+        t.set_sort_keys([(0, SortOrder::Ascending), (1, SortOrder::Descending)]);
+        let s = t.semantics();
+        let props: Vec<_> = s
+            .props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(props.contains(&("sort_column", "0")));
+        assert!(props.contains(&("sort_order", "ascending")));
+        assert!(props.contains(&("sort_keys", "0:asc,1:desc")));
+        assert_eq!(
+            s.state.get("sort_count").and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn row_filter_drives_order_geometry_and_keyboard_navigation() {
+        let mut t = sorted_table(
+            (0..6)
+                .map(|i| vec![i.to_string()])
+                .collect::<Vec<Vec<String>>>(),
+        );
+        t.selected = Some(0);
+        assert!(t.set_visible_rows([1, 3, 5]));
+        assert_eq!(t.len(), 6, "过滤不改变总数据行数");
+        assert_eq!(t.visible_len(), 3);
+        assert!(t.row_filter_active());
+        assert_eq!(t.selected_index(), None, "被过滤掉的选中行必须清空");
+        assert_eq!(t.visible_indices(), &[1, 3, 5]);
+        assert_eq!(t.data_index_at(0), Some(1));
+        assert_eq!(t.data_index_at(2), Some(5));
+        assert_eq!(t.data_index_at(3), None);
+        assert_eq!(t.display_index_of(3), Some(1));
+        assert_eq!(t.display_index_of(2), None, "隐藏行没有显示位置");
+        assert_eq!(t.display_index_of(99), None, "越界数据下标没有显示位置");
+        assert_eq!(names(&mut t), vec!["1", "3", "5"]);
+
+        let mut cache = LayoutCache::new();
+        let size = t.measure(
+            &Metrics,
+            Constraints::loose(Size::new(400.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, HEADER_H + 3.0 * ROW_H, "控件高度只计算可见行");
+        arrange(&mut t, 200.0, 120.0);
+        assert_eq!(t.visible_range(), 0..3);
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        let press = |t: &mut Table, ctx: &mut EventCtx, key| {
+            t.event(
+                ctx,
+                &UiEvent::Key {
+                    key,
+                    modifiers: y901_ui::Modifiers::default(),
+                },
+            )
+        };
+        press(&mut t, &mut ctx, y901_ui::Key::Down);
+        assert_eq!(t.selected_index(), Some(1), "键盘只走可见行");
+        press(&mut t, &mut ctx, y901_ui::Key::Down);
+        assert_eq!(t.selected_index(), Some(3));
+
+        assert!(t.select(Some(2)));
+        assert_eq!(
+            t.selected_index(),
+            None,
+            "不可见的数据行不能被选中，现有选中被清空"
+        );
+    }
+
+    #[test]
+    fn row_filter_rejects_invalid_sets_and_normalizes_toggles() {
+        let mut t = sorted_table(vec![vec!["0".into()], vec!["1".into()], vec!["2".into()]]);
+        assert!(t.set_visible_rows([0, 2]));
+        assert!(!t.set_visible_rows([0, 0]), "重复下标整次拒绝");
+        assert!(!t.set_visible_rows([0, 9]), "越界下标整次拒绝");
+        assert_eq!(names(&mut t), vec!["0", "2"], "失败的调用不改现有过滤");
+
+        assert!(t.set_row_visible(1, true));
+        assert!(!t.row_filter_active(), "全部可见时归一化为无过滤状态");
+        assert_eq!(t.visible_len(), 3);
+        assert!(!t.set_row_visible(1, true), "状态未变化不报告变更");
+        assert!(t.set_row_visible(1, false));
+        assert_eq!(names(&mut t), vec!["0", "2"]);
+        assert!(t.show_all_rows());
+        assert!(!t.show_all_rows());
+        assert_eq!(t.visible_len(), 3);
+    }
+
+    #[test]
+    fn row_filter_keeps_sort_and_set_rows_clears_stale_filter() {
+        let mut t = sorted_table(vec![
+            vec!["3".into()],
+            vec!["1".into()],
+            vec!["2".into()],
+            vec!["4".into()],
+        ]);
+        t.sort_by(0, SortOrder::Ascending);
+        assert!(t.set_visible_rows([0, 2, 3]));
+        assert_eq!(names(&mut t), vec!["2", "3", "4"], "过滤后仍按排序键链展示");
+        assert_eq!(t.visible_indices(), &[2, 0, 3]);
+        assert_eq!(
+            t.sort_keys(),
+            &[(0, SortOrder::Ascending)],
+            "过滤不能丢失排序状态"
+        );
+
+        assert!(t.set_rows(vec![vec!["9".into()], vec!["8".into()]]));
+        assert!(!t.row_filter_active(), "数据刷新必须清掉旧显示下标");
+        assert_eq!(t.visible_len(), 2);
+        assert_eq!(names(&mut t), vec!["8", "9"]);
+    }
+
+    #[test]
+    fn semantics_reports_visible_row_count_and_filter_state() {
+        let mut t = sorted_table(vec![vec!["0".into()], vec!["1".into()], vec!["2".into()]]);
+        assert!(t.set_visible_rows([0, 2]));
+        let s = t.semantics();
+        let props: Vec<_> = s
+            .props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(props.contains(&("rows", "3")));
+        assert!(props.contains(&("visible_rows", "2")));
+        assert_eq!(
+            s.state.get("filtered").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn keyboard_sort_still_works_when_filter_hides_every_row() {
+        let mut t = sorted_table(vec![vec!["2".into()], vec!["1".into()], vec!["3".into()]]);
+        arrange(&mut t, 200.0, 120.0);
+        assert!(t.set_visible_rows(std::iter::empty()));
+        assert_eq!(t.visible_len(), 0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Enter,
+                    modifiers: y901_ui::Modifiers::default(),
+                },
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(t.sort_state(), Some((0, SortOrder::Ascending)));
+        assert_eq!(t.selected_index(), None, "零可见行时不能伪造选中行");
     }
 
     #[test]
@@ -1619,10 +2919,270 @@ mod tests {
             &UiEvent::MouseUp {
                 pos: Pos::new(header.x + 5.0, header.y + 5.0),
                 button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(t.sort_state(), Some((0, SortOrder::Ascending)));
         assert_eq!(names(&mut t), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn resize_boundary_hit_testing_and_cursor() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0));
+        arrange(&mut t, 240.0, 120.0);
+        let edge = Pos::new(100.0, 10.0);
+        assert_eq!(t.resize_boundary_at(edge), Some(0));
+        assert_eq!(t.cursor_at(edge), Cursor::ResizeHorizontal);
+        assert_eq!(t.resize_boundary_at(Pos::new(50.0, 10.0)), None);
+        assert_eq!(
+            t.resize_boundary_at(Pos::new(100.0, 60.0)),
+            None,
+            "行区域不能命中列宽边界"
+        );
+
+        let locked = Table::new("locked")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0).not_resizable());
+        let mut locked = locked;
+        arrange(&mut locked, 240.0, 120.0);
+        assert_eq!(
+            locked.resize_boundary_at(edge),
+            None,
+            "任一侧锁定后边界不可拖动"
+        );
+        assert_eq!(locked.cursor_at(edge), Cursor::Default);
+    }
+
+    #[test]
+    fn drag_boundary_redistributes_width_without_sorting() {
+        let mut t = Table::new("t")
+            .column(TableColumn::flex("a"))
+            .column(TableColumn::flex("b"))
+            .row(vec!["a".into(), "b".into()])
+            .column_resize_command(y901_ui::Command::app(
+                "persist_columns",
+                y901_ui::Json::Null,
+            ));
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(100.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Handled
+        );
+        assert!(matches!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture(ref id)) if id == "t"
+        ));
+
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(100.0, 20.0),
+                },
+            ),
+            EventResult::Handled,
+            "零位移不能把 flex/percent 静默转成显式宽度"
+        );
+        assert!(
+            t.resize_drag.is_some_and(|drag| !drag.moved),
+            "零位移不算拖拽"
+        );
+
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(130.0, 20.0),
+                },
+            ),
+            EventResult::Relayout
+        );
+        let cols = t.column_layout();
+        assert!((cols[0].1 - 130.0).abs() < 0.01, "左列应变为 130：{cols:?}");
+        assert!((cols[1].1 - 70.0).abs() < 0.01, "右列应变为 70：{cols:?}");
+        assert_eq!(t.sort_state(), None);
+
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(130.0, 20.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert!(ctx
+            .pointer_capture
+            .is_some_and(|capture| matches!(capture, y901_ui::PointerCapture::Release)));
+        assert!(t.resize_drag.is_none(), "MouseUp 后必须结束拖拽");
+        assert_eq!(
+            t.sort_state(),
+            None,
+            "拖动列宽后不能在 MouseUp 上误触发表头排序"
+        );
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.last() else {
+            panic!("拖拽结束应发出列宽持久化命令");
+        };
+        assert_eq!(name, "persist_columns");
+        assert_eq!(args.get("column").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(args.get("width").and_then(|v| v.as_f64()), Some(130.0));
+        assert_eq!(args.get("next_width").and_then(|v| v.as_f64()), Some(70.0));
+    }
+
+    #[test]
+    fn resize_respects_min_and_max_widths() {
+        let mut t = Table::new("t")
+            .column(
+                TableColumn::fixed("a", 100.0)
+                    .min_width(80.0)
+                    .max_width(120.0),
+            )
+            .column(TableColumn::fixed("b", 100.0));
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+
+        t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(100.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        t.event(
+            &mut ctx,
+            &UiEvent::MouseMove {
+                pos: Pos::new(200.0, 20.0),
+            },
+        );
+        let cols = t.column_layout();
+        assert!((cols[0].1 - 120.0).abs() < 0.01, "最大宽度应生效：{cols:?}");
+        assert!(
+            (cols[1].1 - 80.0).abs() < 0.01,
+            "右列应吸收剩余宽度：{cols:?}"
+        );
+        t.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: Pos::new(120.0, 20.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+
+        t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(120.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        t.event(
+            &mut ctx,
+            &UiEvent::MouseMove {
+                pos: Pos::new(0.0, 20.0),
+            },
+        );
+        let cols = t.column_layout();
+        assert!((cols[0].1 - 80.0).abs() < 0.01, "最小宽度应生效：{cols:?}");
+        assert!((cols[1].1 - 120.0).abs() < 0.01, "右列应恢复宽度：{cols:?}");
+
+        arrange(&mut t, 160.0, 120.0);
+        let total: f32 = t.column_layout().iter().map(|(_, width)| *width).sum();
+        assert!(
+            total <= 160.0 + 0.01,
+            "窗口变窄后手工列宽应按比例压缩，不能把右列静默裁掉（total={total}）"
+        );
+    }
+
+    #[test]
+    fn programmatic_column_width_and_reset_support_flex_layouts() {
+        let mut t = Table::new("t")
+            .column(TableColumn::flex("a"))
+            .column(TableColumn::flex("b").min_width(40.0));
+        arrange(&mut t, 200.0, 120.0);
+        assert_eq!(t.column_widths(), vec![100.0, 100.0]);
+
+        assert!(t.set_column_width(0, 150.0));
+        let widths = t.column_widths();
+        assert!((widths[0] - 150.0).abs() < 0.01, "{widths:?}");
+        assert!(
+            (widths[1] - 50.0).abs() < 0.01,
+            "剩余 flex 列吸收空间：{widths:?}"
+        );
+        assert!(!t.set_column_width(0, 150.0), "相同宽度不应重复失效");
+
+        assert!(t.set_column_width(0, 1.0));
+        assert!(
+            (t.column_width(0).unwrap_or_default() - DEFAULT_COL_MIN_W).abs() < 0.01,
+            "编程设置也遵守最小宽度"
+        );
+
+        assert!(t.reset_column_widths());
+        assert_eq!(t.column_widths(), vec![100.0, 100.0]);
+        assert!(!t.reset_column_widths(), "已无覆盖时不应重复失效");
+    }
+
+    #[test]
+    fn alt_arrows_resize_columns_with_the_same_clamps_and_command() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0).max_width(110.0))
+            .column(TableColumn::fixed("b", 100.0).min_width(90.0))
+            .column_resize_command(y901_ui::Command::app(
+                "persist_columns",
+                y901_ui::Json::Null,
+            ));
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        let alt = y901_ui::Modifiers {
+            alt: true,
+            ..y901_ui::Modifiers::default()
+        };
+
+        for _ in 0..3 {
+            t.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Right,
+                    modifiers: alt,
+                },
+            );
+        }
+        let cols = t.column_layout();
+        assert!((cols[0].1 - 110.0).abs() < 0.01, "最大宽度应生效：{cols:?}");
+        assert!(
+            (cols[1].1 - 90.0).abs() < 0.01,
+            "右列最小宽度应生效：{cols:?}"
+        );
+        assert_eq!(ctx.commands.len(), 2, "只有真正改变宽度的按键才发命令");
+        assert_eq!(t.active_col_effective(), 0, "调整列宽不移动当前列");
+
+        let mut left = EventCtx::new(None, Size::new(200.0, 120.0));
+        t.event(
+            &mut left,
+            &UiEvent::Key {
+                key: y901_ui::Key::Left,
+                modifiers: alt,
+            },
+        );
+        let cols = t.column_layout();
+        assert!((cols[0].1 - 102.0).abs() < 0.01, "{cols:?}");
+        assert!((cols[1].1 - 98.0).abs() < 0.01, "{cols:?}");
+        assert_eq!(left.commands.len(), 1);
     }
 
     #[test]
@@ -1634,6 +3194,9 @@ mod tests {
                 width: Dimension::Percent(50.0),
                 align: Align::Start,
                 sortable: true,
+                resizable: true,
+                min_width: DEFAULT_COL_MIN_W,
+                max_width: None,
             })
             .row(vec!["a".into(), "b".into()]);
         arrange(&mut t, 400.0, 200.0);
@@ -1697,5 +3260,272 @@ mod tests {
         t.set_rows(vec![vec!["9".into()]]);
         assert_eq!(t.selected_index(), None, "越界选中被清空");
         assert_eq!(names(&mut t), vec!["9"], "新行沿用当前排序");
+    }
+
+    fn click_row(
+        t: &mut Table,
+        ctx: &mut EventCtx,
+        display: usize,
+        modifiers: Modifiers,
+    ) -> EventResult {
+        let row = t.display_row_rect(display);
+        t.event(
+            ctx,
+            &UiEvent::MouseUp {
+                pos: Pos::new(row.x + 4.0, row.y + row.h * 0.5),
+                button: y901_ui::MouseButton::Left,
+                modifiers,
+            },
+        )
+    }
+
+    #[test]
+    fn multi_select_api_replaces_toggles_and_validates_rows() {
+        let mut t = sorted_table(vec![
+            vec!["0".into()],
+            vec!["1".into()],
+            vec!["2".into()],
+            vec!["3".into()],
+        ]);
+        assert!(t.set_multi_select(true));
+        assert!(t.is_multi_select());
+        assert!(t.select_many([0, 2]));
+        assert_eq!(t.selected_index(), Some(0), "活动行取显示顺序第一行");
+        assert_eq!(t.anchor_index(), Some(0));
+        assert_eq!(t.selected_indices(), vec![0, 2]);
+        assert_eq!(t.selection_len(), 2);
+        assert!(t.is_selected(2) && !t.is_selected(1));
+
+        assert!(
+            !t.select_many([0, 9]),
+            "越界下标必须整次拒绝，不能留下半套选择"
+        );
+        assert_eq!(t.selected_indices(), vec![0, 2], "失败调用不改变现有选择");
+
+        assert!(t.select(Some(1)), "select() 始终是单选语义");
+        assert_eq!(t.selected_indices(), vec![1]);
+        assert!(t.clear_selection());
+        assert_eq!(t.selected_index(), None);
+        assert!(t.selected_indices().is_empty());
+
+        assert!(t.select_many([0, 2]));
+        assert!(t.set_multi_select(false));
+        assert_eq!(t.selected_indices(), vec![0], "关闭多选时集合收缩到活动行");
+        assert!(!t.set_multi_select(false), "重复关闭不应报告状态变化");
+    }
+
+    #[test]
+    fn multi_select_pointer_modifiers_use_visible_sorted_order() {
+        let mut t = sorted_table(vec![
+            vec!["30".into()],
+            vec!["10".into()],
+            vec!["20".into()],
+            vec!["40".into()],
+        ]);
+        assert!(t.set_multi_select(true));
+        t.sort_by(0, SortOrder::Ascending);
+        arrange(&mut t, 200.0, 300.0);
+        assert_eq!(names(&mut t), vec!["10", "20", "30", "40"]);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 300.0));
+
+        click_row(&mut t, &mut ctx, 0, Modifiers::default());
+        assert_eq!(t.selected_index(), Some(1), "显示第 0 行是数据行 1");
+        assert_eq!(t.selected_indices(), vec![1]);
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        click_row(&mut t, &mut ctx, 2, shift);
+        assert_eq!(
+            t.selected_indices(),
+            vec![0, 1, 2],
+            "Shift 范围按显示顺序取，不按数据下标区间取"
+        );
+        assert_eq!(t.selected_index(), Some(0), "活动行移动到目标行");
+        assert_eq!(t.anchor_index(), Some(1), "锚点保持第一次点击的数据行");
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        click_row(&mut t, &mut ctx, 1, ctrl);
+        assert_eq!(t.selected_indices(), vec![0, 1], "Ctrl 单击切换单行");
+        assert_eq!(t.selected_index(), Some(2));
+        click_row(&mut t, &mut ctx, 1, ctrl);
+        assert_eq!(
+            t.selected_indices(),
+            vec![0, 1, 2],
+            "再次 Ctrl 单击恢复该行"
+        );
+
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        click_row(&mut t, &mut ctx, 3, ctrl_shift);
+        assert_eq!(
+            t.selected_indices(),
+            vec![0, 1, 2, 3],
+            "Ctrl+Shift 把范围并进现有集合"
+        );
+    }
+
+    #[test]
+    fn multi_select_filtering_removes_hidden_rows_and_keeps_activity_valid() {
+        let mut t = sorted_table(vec![
+            vec!["0".into()],
+            vec!["1".into()],
+            vec!["2".into()],
+            vec!["3".into()],
+        ]);
+        assert!(t.set_multi_select(true));
+        assert!(t.select_many([0, 2, 3]));
+        assert_eq!(t.selected_index(), Some(0));
+
+        assert!(t.set_visible_rows([0, 2, 3]));
+        assert_eq!(t.selected_indices(), vec![0, 2, 3]);
+        assert!(t.set_row_visible(0, false));
+        assert_eq!(
+            t.selected_indices(),
+            vec![2, 3],
+            "被过滤掉的选中行必须从集合移除"
+        );
+        assert_eq!(
+            t.selected_index(),
+            Some(2),
+            "活动行被隐藏时按显示顺序接管到仍可见的已选行"
+        );
+
+        assert!(t.clear_selection());
+        assert!(t.select_many([2, 3]));
+        assert!(t.set_rows(vec![vec!["9".into()]]));
+        assert_eq!(
+            t.selected_indices(),
+            Vec::<usize>::new(),
+            "数据刷新后越界选择必须清空"
+        );
+        assert_eq!(t.selected_index(), None);
+    }
+
+    #[test]
+    fn multi_select_keyboard_space_select_all_and_shift_extension() {
+        let mut t = sorted_table(vec![
+            vec!["0".into()],
+            vec!["1".into()],
+            vec!["2".into()],
+            vec!["3".into()],
+        ]);
+        assert!(t.set_multi_select(true));
+        arrange(&mut t, 200.0, 300.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 300.0));
+        let press = |t: &mut Table, ctx: &mut EventCtx, key, modifiers| {
+            t.event(ctx, &UiEvent::Key { key, modifiers })
+        };
+
+        press(&mut t, &mut ctx, y901_ui::Key::Down, Modifiers::default());
+        assert_eq!(t.selected_indices(), vec![0]);
+        press(
+            &mut t,
+            &mut ctx,
+            y901_ui::Key::Char(' '),
+            Modifiers::default(),
+        );
+        assert!(
+            t.selected_indices().is_empty(),
+            "Space 应取消当前活动行的选择"
+        );
+        assert_eq!(
+            t.selected_index(),
+            Some(0),
+            "取消选择不移动活动行（与桌面文件列表一致）"
+        );
+        press(
+            &mut t,
+            &mut ctx,
+            y901_ui::Key::Char(' '),
+            Modifiers::default(),
+        );
+        assert_eq!(t.selected_indices(), vec![0]);
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        press(&mut t, &mut ctx, y901_ui::Key::Down, shift);
+        assert_eq!(t.selected_indices(), vec![0, 1], "Shift+↓ 扩展可见范围");
+        assert_eq!(t.anchor_index(), Some(0));
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        press(&mut t, &mut ctx, y901_ui::Key::Char('a'), ctrl);
+        assert_eq!(t.selected_indices(), vec![0, 1, 2, 3], "Ctrl+A 全选可见行");
+        assert_eq!(t.selected_index(), Some(1), "全选不抢走当前活动行");
+    }
+
+    #[test]
+    fn multi_select_semantics_and_command_payload_report_the_whole_set() {
+        let mut t = sorted_table(vec![vec!["0".into()], vec!["1".into()], vec!["2".into()]]);
+        assert!(t.set_multi_select(true));
+        t = t.command(y901_ui::Command::app("picked", y901_ui::json::Json::Null));
+        arrange(&mut t, 200.0, 300.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 300.0));
+
+        click_row(&mut t, &mut ctx, 2, Modifiers::default());
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.last() else {
+            panic!("点击行必须发出选择命令");
+        };
+        assert_eq!(name, "picked");
+        assert_eq!(args.get("row").and_then(|v| v.as_f64()), Some(2.0));
+        assert_eq!(
+            args.get("selected_count").and_then(|v| v.as_f64()),
+            Some(1.0)
+        );
+        let Some(y901_ui::json::Json::Arr(rows)) = args.get("rows") else {
+            panic!("选择命令应带 rows 数组");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].as_f64(), Some(2.0));
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        click_row(&mut t, &mut ctx, 0, ctrl);
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("Ctrl 点击也必须发出选择命令");
+        };
+        assert_eq!(args.get("row").and_then(|v| v.as_f64()), Some(0.0));
+        let Some(y901_ui::json::Json::Arr(rows)) = args.get("rows") else {
+            panic!("选择命令应带 rows 数组");
+        };
+        let rows: Vec<f64> = rows.iter().filter_map(|row| row.as_f64()).collect();
+        assert_eq!(rows, vec![0.0, 2.0], "rows 必须是完整选择集合");
+
+        let s = t.semantics();
+        assert_eq!(
+            s.state.get("selected_count").and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+        assert_eq!(
+            s.state.get("multi_select").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let children = t.a11y_virtual_children();
+        for display in 0..3 {
+            let id = format!("t#r{display}");
+            let row = children
+                .iter()
+                .find(|node| node.id == id)
+                .unwrap_or_else(|| panic!("缺少行节点 {id}"));
+            assert_eq!(
+                row.semantics.selected,
+                Some(display == 0 || display == 2),
+                "行 {display} 的 selected 状态错误"
+            );
+        }
     }
 }

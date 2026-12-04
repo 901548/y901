@@ -138,6 +138,7 @@ fn focus_survives_removing_an_earlier_sibling() {
     tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(5.0, 25.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert_eq!(tree.focus(), Some("b"), "点击应让 b 聚焦");
 

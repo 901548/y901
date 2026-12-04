@@ -352,6 +352,7 @@ fn menu_works_as_popup_without_layer() {
     let _ = tree.dispatch(&UiEvent::MouseDown {
         pos: Pos::new(panel.x + 10.0, panel.y + 6.0 + 13.0),
         button: y901_ui::MouseButton::Left,
+        modifiers: Default::default(),
     });
     let cmds = tree.drain_commands();
     assert!(
@@ -423,6 +424,7 @@ fn dialog_runs_as_modal_popup() {
     let _ = tree.dispatch(&y901_ui::UiEvent::MouseDown {
         pos: Pos::new(r.x + 5.0, r.y + 5.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     tree.layout(Size::new(400.0, 300.0), &Mono);
     assert!(tree.has_popup(), "Dialog 应已作为浯层挂载");
@@ -443,6 +445,7 @@ fn dialog_runs_as_modal_popup() {
     let _ = tree.dispatch(&y901_ui::UiEvent::MouseDown {
         pos: Pos::new(390.0, 290.0),
         button: MouseButton::Left,
+        modifiers: Default::default(),
     });
     assert!(tree.has_popup(), "模态 Dialog 不应被点外部关闭");
 

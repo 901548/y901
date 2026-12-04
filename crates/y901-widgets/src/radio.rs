@@ -3,8 +3,8 @@
 //! 视觉：每项左侧 16×16 圆框（边框 2px，用四段近似圆），选中时内部画直径 8 的实心圆点。
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Key, Modifiers, NodeInfo, Pos, Rect, RenderCtx,
-    Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Command, Constraints, EventCtx, EventResult, Key, Modifiers, NodeInfo, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 圆框直径。
@@ -39,7 +39,10 @@ pub struct RadioGroup {
     label: String,
     options: Vec<String>,
     selected: Option<usize>,
+    disabled: bool,
     on_change: Option<Box<dyn Fn(usize)>>,
+    /// 选中项变化时发出的命令（args = {"index": usize}）。
+    change_command: Option<Command>,
     rect: Rect,
     focused: bool,
     /// 最近一次布局的 DPI 缩放；虚拟单选项的几何必须与真实行一致。
@@ -55,7 +58,9 @@ impl RadioGroup {
             label: String::new(),
             options,
             selected,
+            disabled: false,
             on_change: None,
+            change_command: None,
             rect: Rect::ZERO,
             focused: false,
             scale: 1.0,
@@ -78,9 +83,27 @@ impl RadioGroup {
         self
     }
 
+    /// 设置选中项变化命令：`args = {"index": usize}`。
+    ///
+    /// 只在选中项真的变化时触发（鼠标、方向键或无障碍 `select`）。
+    /// 构造器初始选中项与同值重选都不会发命令。
+    pub fn change_command(mut self, cmd: Command) -> Self {
+        self.change_command = Some(cmd);
+        self
+    }
+
     /// 当前选中项。
     pub fn selected(&self) -> Option<usize> {
         self.selected
+    }
+
+    /// 禁用后不参与 Tab 遍历，也不响应用户输入。
+    ///
+    /// 程序侧 [`RadioGroup::select`] 仍可更新状态，便于应用在锁定表单时
+    /// 回填或同步数据。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// 选中第 `i` 项（越界或已选中则返回 false）。
@@ -91,6 +114,19 @@ impl RadioGroup {
         self.selected = Some(i);
         if let Some(cb) = self.on_change.as_ref() {
             cb(i);
+        }
+        true
+    }
+
+    /// 输入路径共用的"选中 + 命令"出口；返回是否真的变化。
+    fn select_from_input(&mut self, ctx: &mut EventCtx, i: usize) -> bool {
+        if !self.select(i) {
+            return false;
+        }
+        if let Some(cmd) = self.change_command.as_ref() {
+            let args = y901_ui::json::Json::obj().set("index", i as i32);
+            let cmd = crate::command_with_args(cmd, args);
+            ctx.emit_command(cmd);
         }
         true
     }
@@ -152,6 +188,10 @@ impl Widget for RadioGroup {
         true
     }
 
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     fn measure(
         &mut self,
         m: &dyn TextMetrics,
@@ -182,6 +222,9 @@ impl Widget for RadioGroup {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         match event {
             UiEvent::MouseDown { pos, .. } => {
                 if !self.rect.contains(*pos) {
@@ -191,7 +234,7 @@ impl Widget for RadioGroup {
                 let row = ((pos.y - self.rect.y) / self.row_h(ctx.scale())).floor();
                 if row >= 0.0 {
                     let i = row as usize;
-                    if i < self.options.len() && self.select(i) {
+                    if i < self.options.len() && self.select_from_input(ctx, i) {
                         return EventResult::Handled;
                     }
                 }
@@ -213,7 +256,7 @@ impl Widget for RadioGroup {
                 match key {
                     Key::Up => {
                         let next = (cur + n - 1) % n;
-                        if self.select(next) {
+                        if self.select_from_input(ctx, next) {
                             EventResult::Handled
                         } else {
                             EventResult::Ignored
@@ -221,7 +264,7 @@ impl Widget for RadioGroup {
                     }
                     Key::Down => {
                         let next = (cur + 1) % n;
-                        if self.select(next) {
+                        if self.select_from_input(ctx, next) {
                             EventResult::Handled
                         } else {
                             EventResult::Ignored
@@ -237,7 +280,7 @@ impl Widget for RadioGroup {
                 if index < 0.0 || index as usize >= self.options.len() {
                     return EventResult::Ignored;
                 }
-                if self.select(index as usize) {
+                if self.select_from_input(ctx, index as usize) {
                     EventResult::Handled
                 } else {
                     EventResult::Ignored
@@ -248,8 +291,15 @@ impl Widget for RadioGroup {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let normal = ctx.theme().style(Role::BUTTON, State::Normal);
-        let border = if self.focused {
+        let state = if self.disabled {
+            State::Disabled
+        } else if self.focused {
+            State::Focused
+        } else {
+            State::Normal
+        };
+        let normal = ctx.theme().style(Role::BUTTON, state);
+        let border = if !self.disabled && self.focused {
             ctx.theme().style(Role::BUTTON, State::Focused).fg
         } else {
             normal.border
@@ -278,6 +328,7 @@ impl Widget for RadioGroup {
             .label(self.label.clone())
             .value(self.selected.map(|i| i.to_string()).unwrap_or_default())
             .prop("count", self.options.len().to_string())
+            .disabled(self.disabled)
     }
 
     fn a11y_virtual_children(&self) -> Vec<NodeInfo> {
@@ -299,7 +350,8 @@ impl Widget for RadioGroup {
                         .action("select")
                         .prop("index", i.to_string())
                         .prop("posinset", (i + 1).to_string())
-                        .prop("setsize", self.options.len().to_string()),
+                        .prop("setsize", self.options.len().to_string())
+                        .disabled(self.disabled),
                 }
             })
             .collect()
@@ -381,6 +433,19 @@ mod tests {
         c.0 > 120 && c.1 > 120 && c.2 > 120
     }
 
+    fn assert_index_command(ctx: &EventCtx, expected: usize) {
+        assert_eq!(ctx.commands.len(), 1, "应恰好发出一条变化命令");
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.first() else {
+            panic!("expected app command");
+        };
+        assert_eq!(name, "radio:changed");
+        assert_eq!(
+            args.get("index").and_then(|value| value.as_f64()),
+            Some(expected as f64),
+            "命令参数必须携带真实索引"
+        );
+    }
+
     #[test]
     fn only_the_selected_row_has_a_dot() {
         let s = render(Some(0));
@@ -434,5 +499,104 @@ mod tests {
         let n = 3;
         let next = (2 + 1) % n;
         assert_eq!(next, 0, "末项向下应回绕到首项");
+    }
+
+    #[test]
+    fn change_command_covers_mouse_keyboard_and_a11y_once() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let sink = changes.clone();
+        let mut g = RadioGroup::new("r", vec!["a".into(), "b".into(), "c".into()], Some(0))
+            .on_change(move |index| sink.borrow_mut().push(index))
+            .change_command(y901_ui::Command::app(
+                "radio:changed",
+                y901_ui::json::Json::Null,
+            ));
+        g.rect = Rect::new(0.0, 0.0, 120.0, 60.0);
+        assert!(changes.borrow().is_empty(), "构造器初始选中项必须静默");
+
+        // 点击当前已选中的第 0 行：同值静默。
+        let mut same_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut same_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(20.0, 8.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(same_ctx.commands.is_empty());
+        assert!(changes.borrow().is_empty());
+
+        // 鼠标选中第 1 行。
+        let mut mouse_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut mouse_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(20.0, 28.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(g.selected(), Some(1));
+        assert_eq!(*changes.borrow(), vec![1]);
+        assert_index_command(&mouse_ctx, 1);
+
+        // 方向键选中第 2 行。
+        let mut key_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut key_ctx,
+                &UiEvent::Key {
+                    key: Key::Down,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(g.selected(), Some(2));
+        assert_eq!(*changes.borrow(), vec![1, 2]);
+        assert_index_command(&key_ctx, 2);
+
+        // 无障碍 select 回到第 0 项。
+        let mut a11y_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut a11y_ctx,
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::obj().set("index", 0),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(g.selected(), Some(0));
+        assert_eq!(*changes.borrow(), vec![1, 2, 0]);
+        assert_index_command(&a11y_ctx, 0);
+
+        // 同值与越界动作都不通知。
+        for index in [0, 9] {
+            let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+            assert_eq!(
+                g.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "select".to_string(),
+                        args: y901_ui::Json::obj().set("index", index),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(ctx.commands.is_empty());
+        }
+        assert_eq!(*changes.borrow(), vec![1, 2, 0]);
     }
 }

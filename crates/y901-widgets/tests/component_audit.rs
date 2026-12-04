@@ -428,6 +428,7 @@ fn switch_mouse_toggle_starts_animation() {
         &UiEvent::MouseUp {
             pos: Pos::new(20.0, 12.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(ctx.anim_requests.len(), 1, "鼠标切换应发起滑块动画");
@@ -463,6 +464,7 @@ fn alert_dismiss_hit_region_and_command() {
         &UiEvent::MouseUp {
             pos: Pos::new(484.0, 74.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(r, EventResult::Redraw, "关闭按钮中心应命中");
@@ -477,6 +479,7 @@ fn alert_dismiss_hit_region_and_command() {
         &UiEvent::MouseUp {
             pos: Pos::new(300.0, 74.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(r2, EventResult::Ignored, "条幅中部不应触发关闭");
@@ -498,6 +501,7 @@ fn popover_hits_arranged_rect_not_constructor_anchor() {
         &UiEvent::MouseUp {
             pos: Pos::new(15.0, 15.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert!(
@@ -509,6 +513,7 @@ fn popover_hits_arranged_rect_not_constructor_anchor() {
         &UiEvent::MouseUp {
             pos: Pos::new(210.0, 60.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(ctx.popup_requests.len(), 1, "布局后区域内点击应弹出");
@@ -536,6 +541,7 @@ fn popover_rebuilds_content_on_every_open() {
         &UiEvent::MouseUp {
             pos: Pos::new(40.0, 12.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     p.event(
@@ -543,6 +549,7 @@ fn popover_rebuilds_content_on_every_open() {
         &UiEvent::MouseUp {
             pos: Pos::new(40.0, 12.0),
             button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
         },
     );
     assert_eq!(opens.get(), 2, "每次打开都应重新构造内容工厂");

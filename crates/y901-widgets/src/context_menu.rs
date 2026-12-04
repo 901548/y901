@@ -110,7 +110,7 @@ impl Widget for ContextMenu {
             }
         }
         // 只处理右键：左键交给下层（选择、拖拽等）
-        let UiEvent::MouseDown { pos, button } = event else {
+        let UiEvent::MouseDown { pos, button, .. } = event else {
             return EventResult::Ignored;
         };
         if *button != MouseButton::Right || !self.rect.contains(*pos) {
@@ -197,6 +197,7 @@ mod tests {
         UiEvent::MouseDown {
             pos,
             button: MouseButton::Right,
+            modifiers: Default::default(),
         }
     }
 
@@ -216,6 +217,7 @@ mod tests {
         tree.dispatch(&UiEvent::MouseDown {
             pos: Pos::new(40.0, 40.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         });
         assert!(tree.popups().is_empty(), "左键不应弹出右键菜单");
     }
@@ -269,6 +271,7 @@ mod tests {
         tree.dispatch(&UiEvent::MouseDown {
             pos: Pos::new(item.x + item.w * 0.5, item.y + item.h * 0.5),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         });
 
         assert_eq!(hits.get(), 1, "点菜单项应触发一次回调");
@@ -303,6 +306,7 @@ mod tests {
         tree.dispatch(&UiEvent::MouseDown {
             pos: Pos::new(W as f32 - 2.0, H as f32 - 2.0),
             button: MouseButton::Left,
+            modifiers: Default::default(),
         });
         assert_eq!(tree.popups().len(), 0, "点击外部应关闭菜单");
         assert_eq!(hits.get(), 0, "点击外部不应触发选中回调");

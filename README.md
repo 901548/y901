@@ -13,6 +13,7 @@ case, not the framework's identity or default dependency surface.
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
+> [v0.10.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md) ·
 > [v0.9.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md) ·
 > [v0.8.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md) ·
 > [v0.7.1 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md) ·
@@ -30,7 +31,7 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 
 ```toml
 [dependencies]
-y901 = "0.9.0"
+y901 = "0.10.0"
 ```
 
 `y901` is the **single entry point**: it re-exports the general-purpose
@@ -38,10 +39,10 @@ implementation crates. Terminal support is an explicit optional extension:
 
 ```toml
 # Option A: enable the facade feature (legacy alias: "extras")
-y901 = { version = "0.9.0", features = ["terminal"] }
+y901 = { version = "0.10.0", features = ["terminal"] }
 
 # Option B: depend on the extension directly
-y901-extras = "0.9.0"
+y901-extras = "0.10.0"
 ```
 
 The default `y901` dependency graph contains **no `y901-extras`, terminal widget,
@@ -69,8 +70,10 @@ cargo run --example hello -p y901
 
 # Component gallery (lives in y901-shell, hence -p)
 cargo run -p y901-shell --example static_page   # layout / colours / rounded corners
-cargo run -p y901-shell --example table         # multi-column table with row selection
+cargo run -p y901-shell --example table         # table multi-select, multi-sort, column resize and row filtering
+cargo run -p y901-shell --example list_view     # virtual list, multi-select and live row filtering
 cargo run -p y901-shell --example alert         # four alert variants
+cargo run -p y901-shell --example form_field    # label, help text, required and runtime error state
 ```
 
 ## Components
@@ -78,6 +81,7 @@ cargo run -p y901-shell --example alert         # four alert variants
 | Category | Widgets |
 |---|---|
 | Input | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
+| Form | `FormField` (label, help text, required and invalid semantics) |
 | Layout | `Flex` (with `radius`/`border`) `Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
 | Data | `Table` `ListView` `TreeView` `Image` `RichText` `TextLabel` |
 | Feedback | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` |

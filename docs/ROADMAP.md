@@ -144,7 +144,7 @@ labelled-by/described-by 关系、live region、屏幕坐标。
   放进 `docs/QUICKSTART.md`，并由 CI 编译该片段防止腐烂。
 - **docs.rs 引导**：crate 根文档改成“安装 → 最小示例 → 下一步读什么”的结构；
   内部设计文档（本仓库大量高质量 ADR）保持中文，但加英文索引页。
-- **示例画廊**：`examples/README.md` + 截图/GIF；把“18 个示例”变成可发现的能力地图。
+- **示例画廊**：`examples/README.md` + 截图/GIF；把“22 个示例”变成可发现的能力地图。
 - 顺带修过时文档（facade 版本号、x11 crate 仍写“只做编码层”等），否则英文入口会把旧信息放大。
 
 ### 4.6 Web：先诚实降级，升级另立项

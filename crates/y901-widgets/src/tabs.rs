@@ -21,8 +21,8 @@ use web_time::Instant;
 
 use y901_ui::{
     animation::{Animate, Easing},
-    Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Command, Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect, RenderCtx,
+    Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 标签栏高度（逻辑像素 × DPI 缩放）。
@@ -49,6 +49,10 @@ pub struct Tabs {
     items: Vec<String>,
     /// 当前选中索引（共享可读：测试与宿主需要不 downcast 就能观察选中项）
     selected: Rc<Cell<usize>>,
+    /// 选中页变化回调。
+    on_change: Option<Box<dyn Fn(usize)>>,
+    /// 选中页变化时发出的命令（args = {"index": usize}）。
+    change_command: Option<Command>,
     /// 内容绘制回调
     painter: ContentPainter,
     /// 布局矩形
@@ -65,6 +69,8 @@ pub struct Tabs {
     content_height: Option<f32>,
     /// 标签栏可访问名称；空字符串表示不设名字。
     label: String,
+    /// 禁用后不响应切换输入；已有过渡仍由 `Tick` 推进。
+    disabled: bool,
 }
 
 impl Tabs {
@@ -82,6 +88,8 @@ impl Tabs {
             id: id.into(),
             items,
             selected: Rc::new(Cell::new(0)),
+            on_change: None,
+            change_command: None,
             painter,
             rect: Rect::ZERO,
             anim: None,
@@ -90,6 +98,7 @@ impl Tabs {
             flex: FlexItem::default(),
             content_height: None,
             label: String::new(),
+            disabled: false,
         }
     }
 
@@ -107,6 +116,9 @@ impl Tabs {
     /// 之所以仍然交出 `Rc<Cell<usize>>`：这是既有 API，改成只读观察器会破坏调用方。
     /// 代价是应用可以直接写越界值，所以所有**读**路径（`selected()`、painter、
     /// 无障碍标签）都做了钳制 —— 越界写入只会表现成"停在最后一个标签"，不会 panic。
+    ///
+    /// 直接改写 `Rc<Cell>` 也不会触发 [`Tabs::on_change`] / [`Tabs::change_command`]，
+    /// 因为控件无法拦截 `Cell::set`。需要事件通知时请走 [`Tabs::select`] 或真实交互。
     pub fn selection(&self) -> Rc<Cell<usize>> {
         self.selected.clone()
     }
@@ -129,7 +141,42 @@ impl Tabs {
             return false;
         }
         self.selected.set(index);
+        if let Some(cb) = self.on_change.as_ref() {
+            cb(index);
+        }
         self.start_transition();
+        true
+    }
+
+    /// 设置选中页变化回调（参数 = 新的索引）。
+    ///
+    /// 鼠标、方向键 / Home / End、无障碍 `select` 与程序侧 [`Tabs::select`]
+    /// 都会经过同一出口；同值重选不回调。直接改写 [`Tabs::selection`]
+    /// 返回的 `Rc<Cell>` 无法被观测。
+    pub fn on_change(mut self, f: impl Fn(usize) + 'static) -> Self {
+        self.on_change = Some(Box::new(f));
+        self
+    }
+
+    /// 设置选中页变化命令：`args = {"index": usize}`。
+    ///
+    /// 只在真实输入（鼠标、键盘、无障碍动作）改变选中页时发出；
+    /// 构造器初始页不会发命令。
+    pub fn change_command(mut self, cmd: Command) -> Self {
+        self.change_command = Some(cmd);
+        self
+    }
+
+    /// 输入路径共用的"选中 + 命令"出口；返回是否真的变化。
+    fn select_from_input(&mut self, ctx: &mut EventCtx, index: usize) -> bool {
+        if !self.select(index) {
+            return false;
+        }
+        if let Some(cmd) = self.change_command.as_ref() {
+            let args = y901_ui::json::Json::obj().set("index", index as i32);
+            let cmd = crate::command_with_args(cmd, args);
+            ctx.emit_command(cmd);
+        }
         true
     }
 
@@ -230,6 +277,15 @@ impl Tabs {
         self.label = label.into();
         self
     }
+
+    /// 禁用后不参与 Tab 遍历，也不响应鼠标、键盘与无障碍切换。
+    ///
+    /// 程序侧 [`Tabs::select`] 仍可更新选中页；已经启动的过渡不会被冻结，
+    /// `Tick` 继续推进动画直到终态。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
 }
 
 impl Widget for Tabs {
@@ -280,12 +336,26 @@ impl Widget for Tabs {
         true
     }
 
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     fn wants_tick(&self) -> bool {
         // 只有过渡在跑时才收 Tick：静止时零开销（空闲 CPU 不受影响）
         self.anim.is_some()
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if matches!(event, UiEvent::Tick) {
+            return if self.advance() {
+                EventResult::Redraw
+            } else {
+                EventResult::Ignored
+            };
+        }
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         match event {
             UiEvent::MouseDown { pos, .. } => {
                 let bar = self.bar_rect(ctx.scale());
@@ -295,7 +365,7 @@ impl Widget for Tabs {
                 ctx.request_focus(self.id.clone());
                 for i in 0..self.items.len() {
                     if self.tab_rect(i, ctx.scale()).contains(*pos) {
-                        return if self.select(i) {
+                        return if self.select_from_input(ctx, i) {
                             EventResult::Redraw
                         } else {
                             EventResult::Ignored
@@ -320,7 +390,7 @@ impl Widget for Tabs {
                     Key::Left => {
                         let next = (self.selected.get() + self.items.len().max(1) - 1)
                             % self.items.len().max(1);
-                        if self.select(next) {
+                        if self.select_from_input(ctx, next) {
                             EventResult::Redraw
                         } else {
                             EventResult::Ignored
@@ -328,21 +398,21 @@ impl Widget for Tabs {
                     }
                     Key::Right => {
                         let next = (self.selected.get() + 1) % self.items.len().max(1);
-                        if self.select(next) {
+                        if self.select_from_input(ctx, next) {
                             EventResult::Redraw
                         } else {
                             EventResult::Ignored
                         }
                     }
                     Key::Home => {
-                        if self.select(0) {
+                        if self.select_from_input(ctx, 0) {
                             EventResult::Redraw
                         } else {
                             EventResult::Ignored
                         }
                     }
                     Key::End => {
-                        if self.select(self.items.len().saturating_sub(1)) {
+                        if self.select_from_input(ctx, self.items.len().saturating_sub(1)) {
                             EventResult::Redraw
                         } else {
                             EventResult::Ignored
@@ -351,19 +421,12 @@ impl Widget for Tabs {
                     _ => EventResult::Ignored,
                 }
             }
-            UiEvent::Tick => {
-                if self.advance() {
-                    EventResult::Redraw
-                } else {
-                    EventResult::Ignored
-                }
-            }
             UiEvent::Action { name, args } if name == "select" => {
                 let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
                 if index < 0.0 || index as usize >= self.items.len() {
                     return EventResult::Ignored;
                 }
-                if self.select(index as usize) {
+                if self.select_from_input(ctx, index as usize) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -375,8 +438,19 @@ impl Widget for Tabs {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let bar = self.bar_rect(ctx.scale());
-        let selected_style = ctx.theme().style(y901_ui::Role::BUTTON, State::Selected);
-        let normal_style = ctx.theme().style(y901_ui::Role::BUTTON, State::Normal);
+        let (selected_style, normal_style) = if self.disabled {
+            let normal = ctx.theme().style(y901_ui::Role::BUTTON, State::Disabled);
+            let selected = normal.blend_toward(
+                ctx.theme().style(y901_ui::Role::BUTTON, State::Selected),
+                0.35,
+            );
+            (selected, normal)
+        } else {
+            (
+                ctx.theme().style(y901_ui::Role::BUTTON, State::Selected),
+                ctx.theme().style(y901_ui::Role::BUTTON, State::Normal),
+            )
+        };
 
         // 标签栏底色
         ctx.fill_rect(bar, normal_style.bg);
@@ -455,6 +529,7 @@ impl Widget for Tabs {
             .action_spec_named("select", y901_ui::InputKind::Number, "index")
             .prop("count", self.items.len().to_string())
             .prop("selected", self.selected().to_string())
+            .disabled(self.disabled)
             // 活动后代 = 当前选中的标签（键盘移动时读屏器跟着念）
             .active_descendant(format!("{}#tab{}", self.id, self.selected()))
     }
@@ -482,7 +557,8 @@ impl Widget for Tabs {
                         .label(self.items[i].clone())
                         .selected(sel)
                         .action("select")
-                        .prop("index", i.to_string()),
+                        .prop("index", i.to_string())
+                        .disabled(self.disabled),
                 }
             })
             .collect()
@@ -512,5 +588,136 @@ impl Tabs {
             .strip_prefix("#tab")?
             .parse()
             .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    type Selection = Rc<Cell<usize>>;
+    type Changes = Rc<RefCell<Vec<usize>>>;
+
+    fn build() -> (Tabs, Selection, Changes) {
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let sink = changes.clone();
+        let mut tabs = Tabs::new(
+            "tabs",
+            vec!["one".into(), "two".into(), "three".into()],
+            Box::new(|_, _, _, _| {}),
+        )
+        .on_change(move |index| sink.borrow_mut().push(index))
+        .change_command(Command::app("tabs:changed", y901_ui::json::Json::Null));
+        tabs.rect = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let handle = tabs.selection();
+        (tabs, handle, changes)
+    }
+
+    fn assert_index_command(ctx: &EventCtx, expected: usize) {
+        assert_eq!(ctx.commands.len(), 1, "应恰好发出一条变化命令");
+        let Some(Command::App { name, args }) = ctx.commands.first() else {
+            panic!("expected app command");
+        };
+        assert_eq!(name, "tabs:changed");
+        assert_eq!(
+            args.get("index").and_then(|value| value.as_f64()),
+            Some(expected as f64),
+            "命令参数必须携带真实索引"
+        );
+    }
+
+    #[test]
+    fn change_event_covers_mouse_keyboard_and_a11y_once() {
+        let (mut tabs, selected, changes) = build();
+        assert!(changes.borrow().is_empty(), "构造器初始页必须静默");
+
+        let mut mouse_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut mouse_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(250.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(selected.get(), 2);
+        assert_eq!(*changes.borrow(), vec![2]);
+        assert_index_command(&mouse_ctx, 2);
+
+        let mut same_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut same_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(250.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored,
+            "同值重选不改变状态"
+        );
+        assert!(same_ctx.commands.is_empty());
+        assert_eq!(*changes.borrow(), vec![2]);
+
+        let mut key_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut key_ctx,
+                &UiEvent::Key {
+                    key: Key::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(selected.get(), 1);
+        assert_eq!(*changes.borrow(), vec![2, 1]);
+        assert_index_command(&key_ctx, 1);
+
+        let mut a11y_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut a11y_ctx,
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::json::Json::obj().set("index", 0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(selected.get(), 0);
+        assert_eq!(*changes.borrow(), vec![2, 1, 0]);
+        assert_index_command(&a11y_ctx, 0);
+
+        let mut invalid_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut invalid_ctx,
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::json::Json::obj().set("index", 9),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(invalid_ctx.commands.is_empty());
+        assert_eq!(*changes.borrow(), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn programmatic_select_notifies_callback_without_input_command() {
+        let (mut tabs, selected, changes) = build();
+        assert!(tabs.select(1));
+        assert_eq!(selected.get(), 1);
+        assert_eq!(*changes.borrow(), vec![1]);
+        assert!(!tabs.select(1), "同值程序化选择不重复通知");
+        assert_eq!(*changes.borrow(), vec![1]);
+        assert!(!tabs.select(99), "越界程序化选择被忽略");
     }
 }

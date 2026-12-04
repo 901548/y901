@@ -1,0 +1,34 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.41s
+     Running tests/real_window.rs (/tmp/y901-target/debug/deps/real_window-2df15b12b4ef5ae7)
+
+running 27 tests
+test concurrent_connections_probe ... ignored, 探针：实测 Xvfb 并发连接 4 个会 RST 1 个，此行为已记录（见下方数据）
+test clipboard_timeout_is_within_600ms ... ok
+test probe_cursor_font ... ignored, 调试
+test put_image_requires_chunking_for_hd_sizes ... ok
+test send_event_packet_layout ... ok
+test benchmark_shm_vs_putimage_1080p ... ok
+test clipboard_targets_property_uses_atom_type ... ok
+test clipboard_roundtrip_through_selection_protocol ... ok
+test create_map_and_paint_a_solid_red_window ... ok
+test cursor_shapes_are_created_and_applied ... ok
+test dpi_scale_prefers_explicit_env_over_xft ... ok
+test focus_in_and_out_update_ime_state_without_raw_events ... ok
+test held_key_marks_auto_repeat ... ok
+test keyboard_input_reaches_the_ui_layer ... ok
+test handshake_reports_screen_and_visual ... ok
+test keyboard_mapping_covers_ascii ... ok
+test native_popup_degrades_when_pointer_and_keyboard_are_grabbed ... ok
+test native_popup_opens_routes_mouse_and_cleans_up ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test window_implements_event_source_and_presenter ... ok
+test xdnd_four_step_chain_yields_file_drop ... ok
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 25 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.10s
+

@@ -30,6 +30,7 @@ pub mod combo_box;
 pub mod context_menu;
 pub mod empty_state;
 pub mod error_state;
+pub mod form_field;
 pub mod image;
 pub mod label;
 pub mod list;
@@ -99,6 +100,7 @@ pub(crate) fn command_with_args(
 pub use alert::{Alert, AlertKind};
 pub use empty_state::EmptyState;
 pub use error_state::ErrorState;
+pub use form_field::FormField;
 pub use menu_bar::{MenuBar, MenuEntry};
 pub use number_input::NumberInput;
 pub use spinner::Spinner;
@@ -111,7 +113,7 @@ pub use table::{SortOrder, Table, TableColumn};
 /// 也塞进作用域，容易与业务自己的同名类型撞车。这里只放"画界面几乎必用"的那批。
 pub mod prelude {
     pub use crate::{
-        Badge, Button, Checkbox, ComboBox, Image, ProgressBar, RadioGroup, ScrollView, Slider,
-        Spinner, Switch, Tabs, TextInput, TextLabel, Tooltip, VerticalList,
+        Badge, Button, Checkbox, ComboBox, FormField, Image, ProgressBar, RadioGroup, ScrollView,
+        Slider, Spinner, Switch, Tabs, TextInput, TextLabel, Tooltip, VerticalList,
     };
 }

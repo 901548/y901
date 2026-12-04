@@ -1,0 +1,135 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.39s
+     Running tests/real_window.rs (/tmp/y901-target/debug/deps/real_window-2df15b12b4ef5ae7)
+
+running 27 tests
+[bench] MIT-SHM 支持：是
+[x11] 1080p：单包最多 34 行（32 块）
+test concurrent_connections_probe ... ignored, 探针：实测 Xvfb 并发连接 4 个会 RST 1 个，此行为已记录（见下方数据）
+test clipboard_timeout_is_within_600ms ... ok
+test probe_cursor_font ... ignored, 调试
+test put_image_requires_chunking_for_hd_sizes ... ok
+test send_event_packet_layout ... ok
+[y901] MIT-SHM 已启用（1920x1080，共享内存 8294400字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[bench] present x100（1920x1080）：总 30.2ms，单帧 0.30ms，理论上限 3313fps
+[y901] 服务器不支持 MIT-SHM，回退到分块 PutImage
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 15, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 16, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 17, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[bench] 回退路径（分块 PutImage）x100：总 101.5ms，单帧 1.01ms
+[bench] 提速比：3.4x（SHM 0.30ms vs PutImage 1.01ms）
+[x11] 连接 DISPLAY=:99
+test benchmark_shm_vs_putimage_1080p ... ok
+[cb] Clipboard：写 "剪贴板 Clipboard 测试：ABC 123 中文" → 读 "剪贴板 Clipboard 测试：ABC 123 中文"
+[cb] Primary：写 "剪贴板 Primary 测试：ABC 123 中文" → 读 "剪贴板 Primary 测试：ABC 123 中文"
+[x11] 连接 DISPLAY=:99
+test clipboard_roundtrip_through_selection_protocol ... ok
+[x11] TARGETS 属性类型通过：ATOM / format=32 / 4 项
+[x11] 连接 DISPLAY=:99
+test clipboard_targets_property_uses_atom_type ... ok
+[x11] 资源 ID 基域=0x200000 掩码=0x1FFFFF
+[x11] 6 个原子已内部化
+[x11] 窗口 0x200001 已创建并映射
+[x11] 事件：Expose { window: 2097153, x: 0, y: 0, width: 320, height: 200, count: 0 }
+[x11] GC 0x200002 已创建
+[x11] 像素 256000 字节，单包上限 262116，实际分了 1 块
+[x11] GetImage depth=24 首像素字节=[00, 00, FF, 00]
+[x11] ✅ 完整链路通过：握手 → 原子 → 建窗 → 显示 → GC → PutImage → 销毁
+test create_map_and_paint_a_solid_red_window ... ok
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] 光标已切换：Text
+[x11] 光标已切换：Pointer
+[x11] 光标已切换：Default
+[x11] ✅ 三种光标全部应用成功，服务器无错误
+test cursor_shapes_are_created_and_applied ... ok
+test dpi_scale_prefers_explicit_env_over_xft ... ok
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] FocusIn/FocusOut → IME 焦点状态切换通过（未泄漏 RawEvent）
+test focus_in_and_out_update_ime_state_without_raw_events ... ok
+[x11] 连接 DISPLAY=:99
+[x11] 服务端 vendored='The X.Org Foundation' release=12101004 root=0x50D 1280x1024 visual=0x21 depth=24 keycode=8..255
+test handshake_reports_screen_and_visual ... ok
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] 自动重复标记通过：首次 false，后续 true
+[x11] 连接 DISPLAY=:99
+test held_key_marks_auto_repeat ... ok
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] X11 原生弹层未取得指针抓取（AlreadyGrabbed），100ms 后重试
+[y901] X11 原生弹层未取得键盘抓取（AlreadyGrabbed），100ms 后重试
+[y901] X11 原生弹层在抓取冲突解除后重新取得指针
+[y901] X11 原生弹层在抓取冲突解除后重新取得键盘
+[x11] 原生弹层：指针与键盘抓取冲突降级后可在外部释放时恢复
+test native_popup_degrades_when_pointer_and_keyboard_are_grabbed ... ok
+[y901] MIT-SHM 已启用（300x200，共享内存 240000字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] 'a' 的 keycode = 38
+[x11] poll 拿到：[KeyDown { key: Char('a'), mods: Modifiers { shift: false, ctrl: false, alt: false }, repeat: false }]
+[x11] ✅ 键盘链路通：SendEvent(KeyPress keycode=38) → KeyDown(Char('a'))
+[x11] 连接 DISPLAY=:99
+test keyboard_input_reaches_the_ui_layer ... ok
+[x11] keymap: first=8 count=248 per_keycode=7 ascii_coverage=51
+[x11] 键盘表含 51 个 ASCII 可打印字符（含全部 a-z / 0-9）
+[x11] keysym a (0x0061) 在表中：true
+[x11] keysym A (0x0041) 在表中：true
+[x11] keysym Return (0xff0d) 在表中：true
+[x11] keysym Backspace (0xff08) 在表中：true
+[x11] keysym Escape (0xff1b) 在表中：true
+[x11] keysym Left (0xff51) 在表中：true
+[x11] keysym Right (0xff53) 在表中：true
+[x11] keysym Up (0xff52) 在表中：true
+[x11] keysym Down (0xff54) 在表中：true
+[x11] keysym Tab (0xff09) 在表中：true
+[x11] 'a' 在 keycode 38，Shift 列 = 'A' ✓
+[x11] 连接 DISPLAY=:99
+test keyboard_mapping_covers_ascii ... ok
+[x11] 连接 DISPLAY=:99
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+[x11] Xft.dpi 协议读取通过（已恢复原 RESOURCE_MANAGER）
+test reads_xft_dpi_from_root_resource_manager ... ok
+[x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[x11] 原生弹层：几何 / 指针与键盘抓取 / 内外鼠标与按键回灌 / 失焦关闭 / 关闭清理均通过
+[x11] 连接 DISPLAY=:99
+test native_popup_opens_routes_mouse_and_cleans_up ... ok
+[x11] XSettings 读回：XSettingsValues { xft_dpi: Some(192.0), scaling_factor: Some(2.0) }
+[x11] XSettings 协议往返通过（selection 已释放、窗口已销毁）
+test reads_xsettings_through_selection_protocol ... ok
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] X11 缩放变化：1.00 → 1.50，客户区 → 360x240
+[x11] 缩放重建：返回 Some((360, 240))，dpi_scale=1.50，窗口=(360, 240)，缓冲=360x240
+[x11] 缩放后 SHM 是否在位：true
+[x11] 运行期缩放重建通过（RESOURCE_MANAGER 已恢复）
+test runtime_scale_change_rebuilds_soft_backend ... ok
+[y901] MIT-SHM 已启用（64x48，共享内存 12288字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[y901] 服务器不支持 MIT-SHM，回退到分块 PutImage
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 15, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 16, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 17, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[shm] SHM vs 回退：depth=24，像素 12288 字节，不同 0 字节
+[shm] 非零字节 9178 / 12288
+test shm_and_fallback_produce_identical_pixels ... ok
+[y901] MIT-SHM 已启用（200x120，共享内存 96000字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] X11Window wid=0x200001 size=(200, 120) ascii=51
+[x11] poll 拿到 1 个 RawEvent：[Resize { w: 200, h: 120 }]
+test window_implements_event_source_and_presenter ... ok
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] 滚轮/侧键映射通过：仅 Wheel ±120 + 左右键事件
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] XDND 四步链路通过：URI → FileDrop → XdndFinished
+test xdnd_four_step_chain_yields_file_drop ... ok
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标创建失败（CreateGlyphCursor 报错：[X11Error { code: 7, sequence: 19, bad_value: 2097220, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 20, bad_value: 2097304, minor_opcode: 0, major_opcode: 94 }, X11Error { code: 7, sequence: 21, bad_value: 2097212, minor_opcode: 0, major_opcode: 94 }]），使用默认箭头
+[x11] XdndLeave/未知 ClientMessage 忽略，WM_DELETE_WINDOW 仍有效
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 25 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.09s
+
