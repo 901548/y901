@@ -61,19 +61,8 @@ At F:\Y901\scripts\gate.ps1:388 char:17
     + CategoryInfo          : NotSpecified: (    Fetching ad...dvisory-db.git`:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-error: couldn't fetch advisory database: git operation failed: failed to prepare fetch
-Caused by:
-  -> An IO error occurred when talking to the server
-  -> error sending request for url (https://github.com/RustSec/advisory-db.git/info/refs?service=git-upload-pack)
-
-[gate] WARNING: advisory DB refresh failed; retrying against the CACHED database
-cargo.exe :       Loaded 1597 security advisories (from C:\Users\Lenovo\.cargo\advisory-db)
-At F:\Y901\scripts\gate.ps1:395 char:21
-+         $auditOut = & cargo audit --no-fetch 2>&1 | Out-String
-+                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: (      Loaded 15...go\advisory-db):String) [], RemoteException
-    + FullyQualifiedErrorId : NativeCommandError
- 
+      Loaded 1597 security advisories (from C:\Users\Lenovo\.cargo\advisory-db)
+    Updating crates.io index
     Scanning Cargo.lock for vulnerabilities (183 crate dependencies)
 Crate:     pin-utils
 Version:   0.1.1
@@ -98,7 +87,6 @@ Title:     `ttf-parser` is unmaintained
 Date:      2026-06-28
 ID:        RUSTSEC-2026-0192
 URL:       https://rustsec.org/advisories/RUSTSEC-2026-0192
-warning: 7 allowed warnings found
 
 Crate:     zbus_names
 Version:   4.3.5
@@ -128,24 +116,8 @@ Crate:     pin-project-lite
 Version:   0.2.17
 Warning:   yanked
 
+warning: 7 allowed warnings found
 
-[gate] ok: audit ran against CACHED advisory DB snapshot 0.1 day(s) old (fresh enough; offline refresh failed)
 [gate] ok: 0 vulnerabilities
 [gate] audit log: F:\Y901\target\audit.log
-
-[gate] WARN: 本次改动含平台代码，Windows 绿灯不代表 Linux 能编：
-  - crates/y901-backend-win32/src/popup_surface.rs
-  - crates/y901-backend-win32/src/window.rs
-  - crates/y901-backend-win32/tests/input_events.rs
-  - crates/y901-backend-win32/tests/native_popup_win32.rs
-  - crates/y901-backend-win32/tests/tabs_transition_d3d.rs
-  - crates/y901-backend-x11/src/conn.rs
-  - crates/y901-backend-x11/src/encode.rs
-  - crates/y901-backend-x11/src/lib.rs
-  - crates/y901-backend-x11/src/popup_surface.rs
-  - crates/y901-backend-x11/src/window.rs
-  - crates/y901-backend-x11/tests/protocol_and_resize.rs
-  - crates/y901-backend-x11/tests/real_window.rs
-[gate] WARN: 请在 Linux 上跑 scripts/linux-verify.sh（含 x11 check/golden/real_window 等）
-
-GATE OK (CACHED DB 0.1d; offline audit)
+GATE OK

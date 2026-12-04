@@ -1,7 +1,10 @@
 # Y901 v0.10.0 发布说明
 
-> **状态：工作树发布候选，尚未发布。** 当前 crates.io 与最新 tag 仍是
-> `0.9.0`；本文件描述 `0.10.0` 工作树内容，commit / tag / 上传需另行授权。
+> **状态：已于 2026-12-04 发布到 crates.io。** 12/12 crate 均为 `0.10.0`
+> 且未 yank；tag `v0.10.0` 已推送，release commit `93b8f61`，tag object
+> `165790dd`。发布日志 [publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、
+> API 复核 [crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)、
+> [GitHub Release](https://github.com/901548/y901/releases/tag/v0.10.0)。
 
 ## 重点：FormField 表单字段包装
 
@@ -341,7 +344,7 @@ Windows（完整门禁）：
 clippy 0 warning
 pixel hash 0xF7455CCE7781A864 @ 400x220 未变
 wasm 499,390 B
-audit 在线刷新失败后按设计回退到本地缓存 advisory 库，0 漏洞，7 条允许 warning
+audit 在线刷新成功（stale=False），0 漏洞，7 条允许 warning
 ```
 
 Linux（WSL2 / Ubuntu 22.04 + Xvfb + llvmpipe）：
@@ -370,8 +373,26 @@ WebGL2 多纹理批次 5 / 74 绘制
 - X11 clippy：`docs/evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log`
 - 发布就绪：`docs/evidence/release-readiness-v0.10.0-form-field-nested-2026-12-04.log`
 
+### 发布后验证
+
+- release commit `93b8f61`；annotated tag `v0.10.0`（tag object
+  `165790dd`）已推送 `origin`。
+- 12/12 crate 按依赖顺序上传成功，crates.io API 复核均为
+  `max_version=0.10.0` / `yanked=false`。
+- 仓库外临时 consumer 从 crates.io 解析 `y901 = "0.10.0"` 并编译通过；
+  docs.rs `0.10.0` 页面 HTTP 200。
+- GitHub Release [v0.10.0](https://github.com/901548/y901/releases/tag/v0.10.0)
+  已创建，`isDraft=false` / `isPrerelease=false`。
+- 证据：[publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、
+  [crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)、
+  [github-release-v0.10.0-2026-12-04.log](evidence/github-release-v0.10.0-2026-12-04.log)、
+  [downstream-consumer-v0.10.0-2026-12-04.log](evidence/downstream-consumer-v0.10.0-2026-12-04.log)、
+  [docsrs-v0.10.0-2026-12-04.log](evidence/docsrs-v0.10.0-2026-12-04.log)。
+
 ## 发布状态
 
-`0.9.0` 仍是最新已发布版本（2026-12-04，release commit `0f72999`，
-tag `v0.9.0`，crates.io 12/12 且未 yank）。本版发布顺序与
-[CRATES_IO.md](CRATES_IO.md) 一致，需用户明确授权后执行。
+`0.10.0` 是最新已发布版本（2026-12-04，release commit `93b8f61`，
+tag `v0.10.0`，crates.io 12/12 且未 yank，[GitHub Release](https://github.com/901548/y901/releases/tag/v0.10.0)
+已创建）；`0.9.0` 是上一版。
+发布顺序与 [CRATES_IO.md](CRATES_IO.md) 一致，下游 consumer 与 docs.rs
+验证均通过。

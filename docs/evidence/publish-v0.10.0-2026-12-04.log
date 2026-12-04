@@ -1,0 +1,147 @@
+[publish] workspace version = 0.10.0；模式 = 真发
+[version] workspace version = 0.10.0
+[version] checked 11 y901-* lock entries
+[version] ok: workspace/crates/lock 版本一致（0.10.0）
+
+=== y901-core v0.10.0（当前已发布: 0.9.0）===
+    Packaged 8 files, 30.7KiB (11.8KiB compressed)
+
+   Uploading y901-core v0.10.0 (F:\Y901\crates\y901-core)
+
+    Uploaded y901-core v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-ui v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 73 files, 961.4KiB (266.5KiB compressed)
+
+   Uploading y901-ui v0.10.0 (F:\Y901\crates\y901-ui)
+
+    Uploaded y901-ui v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-render v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 60 files, 609.7KiB (186.7KiB compressed)
+
+   Uploading y901-render v0.10.0 (F:\Y901\crates\y901-render)
+
+    Uploaded y901-render v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-a11y v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 10 files, 131.1KiB (39.8KiB compressed)
+
+   Uploading y901-a11y v0.10.0 (F:\Y901\crates\y901-a11y)
+
+    Uploaded y901-a11y v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-widgets v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 104 files, 1.4MiB (357.7KiB compressed)
+
+   Uploading y901-widgets v0.10.0 (F:\Y901\crates\y901-widgets)
+
+    Uploaded y901-widgets v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-runtime v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 14 files, 187.1KiB (57.6KiB compressed)
+
+   Uploading y901-runtime v0.10.0 (F:\Y901\crates\y901-runtime)
+
+    Uploaded y901-runtime v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-extras v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 19 files, 186.7KiB (57.8KiB compressed)
+
+   Uploading y901-extras v0.10.0 (F:\Y901\crates\y901-extras)
+
+    Uploaded y901-extras v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-backend-win32 v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 44 files, 744.0KiB (219.2KiB compressed)
+
+   Uploading y901-backend-win32 v0.10.0 (F:\Y901\crates\y901-backend-win32)
+
+    Uploaded y901-backend-win32 v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-backend-x11 v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 31 files, 696.0KiB (199.7KiB compressed)
+
+   Uploading y901-backend-x11 v0.10.0 (F:\Y901\crates\y901-backend-x11)
+
+    Uploaded y901-backend-x11 v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-backend-web v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 16 files, 358.9KiB (105.1KiB compressed)
+
+   Uploading y901-backend-web v0.10.0 (F:\Y901\crates\y901-backend-web)
+
+    Uploaded y901-backend-web v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901-shell v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 48 files, 338.3KiB (95.4KiB compressed)
+
+   Uploading y901-shell v0.10.0 (F:\Y901\crates\y901-shell)
+
+    Uploaded y901-shell v0.10.0 to registry `crates-io`
+
+
+[publish] 等 45 秒让索引生效…
+
+=== y901 v0.10.0（当前已发布: 0.9.0）===
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`, consider updating to a ver
+
+    Packaged 7 files, 71.7KiB (23.8KiB compressed)
+
+   Uploading y901 v0.10.0 (F:\Y901\crates\y901)
+
+    Uploaded y901 v0.10.0 to registry `crates-io`
+
+
+
+PUBLISH: OK（0.10.0）

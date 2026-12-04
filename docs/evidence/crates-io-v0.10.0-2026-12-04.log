@@ -1,0 +1,14 @@
+=== crates.io verification: 0.10.0 ===
+[PASS] y901-core 0.10.0 yanked=false max=0.10.0
+[PASS] y901-ui 0.10.0 yanked=false max=0.10.0
+[PASS] y901-render 0.10.0 yanked=false max=0.10.0
+[PASS] y901-a11y 0.10.0 yanked=false max=0.10.0
+[PASS] y901-widgets 0.10.0 yanked=false max=0.10.0
+[PASS] y901-runtime 0.10.0 yanked=false max=0.10.0
+[PASS] y901-extras 0.10.0 yanked=false max=0.10.0
+[PASS] y901-backend-win32 0.10.0 yanked=false max=0.10.0
+[PASS] y901-backend-x11 0.10.0 yanked=false max=0.10.0
+[PASS] y901-backend-web 0.10.0 yanked=false max=0.10.0
+[PASS] y901-shell 0.10.0 yanked=false max=0.10.0
+[PASS] y901 0.10.0 yanked=false max=0.10.0
+CRATES-IO: OK (12/12)

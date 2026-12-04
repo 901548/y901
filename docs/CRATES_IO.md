@@ -162,6 +162,7 @@ foreach ($c in $order) {
 
 | 版本 | 日期 | 结果 | 证据 |
 |---|---|---|---|
+| `0.10.0` | 2026-12-04 | 12 个 crate 全部上传，均未 yank，tag `v0.10.0` 已推送，GitHub Release 已创建；release commit `93b8f61`，tag object `165790dd` | registry API 均返回 `0.10.0` 且 `yanked=false`；[publish](evidence/publish-v0.10.0-2026-12-04.log)、[API 复核](evidence/crates-io-v0.10.0-2026-12-04.log)、[GitHub Release](evidence/github-release-v0.10.0-2026-12-04.log)；`check-consumer.ps1 -Version 0.10.0` 通过；docs.rs 200 |
 | `0.8.0` | 2026-12-02 | 12 个 crate 全部上传，均未 yank，tag `v0.8.0` 与 GitHub Release 已创建；包含 Web 多实例、增量光栅、开发者调试面与参数化 action | registry API 均返回 `0.8.0` 且 `yanked=false`；`check-consumer.ps1 -Version 0.8.0` 通过；docs.rs 200 |
 | `0.7.1` | 2026-12-01 | 12 个 crate 全部上传，均未 yank，tag `v0.7.1` 已推送，GitHub Release 已创建；修复 crates.io README 相对链接 404 | registry API 均返回 `0.7.1`；README API 的中文说明链接为 `blob/main/README.zh-CN.md`；`check-consumer.ps1 -Version 0.7.1` 通过 |
 | `0.7.0` | 2026-12-01 | 12 个 crate 全部上传，均未 yank，tag `v0.7.0` 已推送，GitHub Release 已创建 | registry API 均返回 `0.7.0`；`check-consumer.ps1 -Version 0.7.0` 通过 |

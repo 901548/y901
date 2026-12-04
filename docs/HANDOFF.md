@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-04（Asia/Shanghai）** · `0.9.0` 已发布到 crates.io 并推送 tag；当前工作树为 `0.10.0` 发布候选，尚未发布
+> 最后更新：**2026-12-04（Asia/Shanghai）** · `0.10.0` 已发布到 crates.io，release commit、tag 与 `main` 已推送
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
 > 你就掌握了全部当前情况。
@@ -11,18 +11,18 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | **`0.9.0` 已发布**（crates.io 12/12、tag `v0.9.0`、release commit `0f72999`）；**工作树 `0.10.0` 为发布候选，尚未 commit / tag / 上传**；`0.8.0` 是上一版，12 个 crate 均未 yank | `Cargo.toml`、`Cargo.lock`、crates.io API |
-| 发布证据 | `PUBLISH: OK（0.9.0）`；12/12 crate 均为 `max_version=0.9.0` / `yanked=false`；GitHub Release 已创建；外部 consumer 默认与 `terminal` feature 均编译通过；docs.rs 文档可用 | `docs/evidence/publish-v0.9.0-2026-12-04.log`、`docs/evidence/crates-io-v0.9.0-2026-12-04.log`、`docs/evidence/github-release-v0.9.0-2026-12-04.log`、`docs/evidence/downstream-consumer-v0.9.0-2026-12-04.log`、`docs/evidence/docsrs-v0.9.0-2026-12-04.log` |
+| 版本 | **`0.10.0` 已发布**（crates.io 12/12、tag `v0.10.0`、release commit `93b8f61`、tag object `165790dd`）；`0.9.0` 是上一版，12 个 crate 均未 yank | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| 发布证据 | `PUBLISH: OK（0.10.0）`；12/12 crate 均为 `max_version=0.10.0` / `yanked=false`；GitHub Release 已创建；外部 consumer 编译通过；docs.rs 文档可用 | `docs/evidence/publish-v0.10.0-2026-12-04.log`、`docs/evidence/crates-io-v0.10.0-2026-12-04.log`、`docs/evidence/github-release-v0.10.0-2026-12-04.log`、`docs/evidence/downstream-consumer-v0.10.0-2026-12-04.log`、`docs/evidence/docsrs-v0.10.0-2026-12-04.log` |
 | Windows 测试 | **1727 passed / 0 failed / 77 ignored / 231 targets**；inventory **208 binaries / 1797 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt`（2026-12-04 sync 实测） |
 | `--include-ignored` 全量 | **1804 passed / 0 failed** | `docs/evidence/numbers.txt`（2026-12-04 sync 实测） |
 | Linux（X11 真 X 服务器 + workspace clippy） | **11 步全 EXIT_0**（real_window **25+2 ignored**，含指针与键盘抓取；全量 **1687 passed / 40 ignored / 231 targets**；golden **37** / AT-SPI **63+1 doctest** / X11 GPU **4/4** / protocol-resize **10/10**） | `docs/evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log`、`linux-x11-native-popup-keyboard-2026-12-04.log` |
 | Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS**：真实交互、Tab/ARIA、ARIA 节点激活、Fullscreen、多实例，以及当前 WebGL2 实例化场景（157 实例 / 1 批次、空闲零 GPU 提交、丢失/恢复后重新进入场景）；WebKit 仅“框架写系统剪贴板”明确 SKIP（MiniBrowser，不是 Safari；无手势拒绝仅 Chrome/CDP 覆盖） | `docs/evidence/cross-platform/web-cross-browser-2026-12-03-tree-aria-final.log` |
 | Web 完整 Chrome smoke | **21 步 PASS + 多纹理批次专项**（含高频 pointermove 48→1、同帧 wheel 32→1、脏区增量 BGRA→RGBA 转换、Web 局部光栅化、Web Tick 心跳 / Spinner-Skeleton 像素变化、ARIA 节点委托 click 激活真实控件、treeitem 默认激活直接展开/折叠且不抢 IME 焦点、开发者统一调试快照 / 按需帧统计 / 语义树标签与查询 API / 显式 action 派发与非法拒绝、trace 清空、Tabs `select(index)` 与 ContextMenu / Overlay 带参 action、非安全上下文剪贴板降级、CDP 权限拒绝、多实例、Fullscreen、WebGL2 场景与有界像素对拍；`webgl-batches.html` 实测 5 批次 / 74 绘制） | `docs/evidence/cross-platform/web-smoke-form-field-nested-2026-12-04.log` |
-| 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / rustdoc / doc 数字；audit 在线刷新失败后按设计回退到本地缓存 advisory 库，0 漏洞，7 条允许的 warning：6 条 unmaintained + `pin-project-lite` yanked） | `docs/evidence/gate-v0.10.0-form-field-nested-2026-12-04.log` |
+| 门禁 `scripts/gate.ps1` | **EXIT 0 / GATE OK**（fmt / 计数 / inventory / clippy / 像素哈希 / wasm 体积 / rustdoc / doc 数字；audit 在线刷新成功（`stale=False`），0 漏洞，7 条允许的 warning：6 条 unmaintained + `pin-project-lite` yanked） | `docs/evidence/gate-v0.10.0-form-field-nested-2026-12-04.log` |
 | wasm release 体积 | **499,390 B**（`y901-backend-web` 门禁产物；预算 1,048,576 B，基线 489,759 B。工作树 `www/pkg` bundle 为 810,462 B，`pkg-a11y` 为 1,011,638 B，`pkg-webgl` 为 905,387 B，均不是同一预算口径） | gate 的 wasm 步骤 / `scripts/web-build.ps1` |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
-| 发布结果 | **`0.9.0` 已发布**（release commit `0f72999`，tag `v0.9.0`，12/12 crate 在 crates.io 为 `0.9.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.9.0)）；发布前自动项全 PASS；下游 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.9.0-2026-12-04.log`、`docs/evidence/crates-io-v0.9.0-2026-12-04.log`、`docs/evidence/github-release-v0.9.0-2026-12-04.log`、`docs/evidence/downstream-consumer-v0.9.0-2026-12-04.log`、`docs/evidence/docsrs-v0.9.0-2026-12-04.log`、`docs/evidence/release-readiness-x11-popup-grab-retry-v0.9.0-offline.log` |
-| `0.10.0` 发布就绪 | **自动项全部 PASS**；`BLOCKED` 仅剩未提交工作树、`v0.10.0` tag 与 crates.io 上传，均需用户明确授权；packaging 12/12、cargo deny、semver-checks 均通过 | `docs/evidence/release-readiness-v0.10.0-form-field-nested-2026-12-04.log`、`docs/evidence/gate-v0.10.0-form-field-nested-2026-12-04.log` |
+| 发布结果 | **`0.10.0` 已发布**（release commit `93b8f61`，tag `v0.10.0`，12/12 crate 在 crates.io 为 `0.10.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.10.0)）；发布前自动项全 PASS；下游 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.10.0-2026-12-04.log`、`docs/evidence/crates-io-v0.10.0-2026-12-04.log`、`docs/evidence/github-release-v0.10.0-2026-12-04.log`、`docs/evidence/downstream-consumer-v0.10.0-2026-12-04.log`、`docs/evidence/docsrs-v0.10.0-2026-12-04.log`、`docs/evidence/release-readiness-v0.10.0-form-field-nested-2026-12-04.log` |
+| `0.10.0` 发布执行 | **已完成**：工作区提交、annotated tag、crates.io 上传、下游 consumer 与 docs.rs 验证均完成 | `93b8f61`、`v0.10.0`、上述发布证据 |
 | 打包检查 | **12/12 crate 可打包**；`y901-extras` 19 files / 185.8 KiB（压缩 57.5 KiB） | `docs/evidence/packaging-tree-aria-final-2026-12-03.log` |
 | 事件派发分配 | 键盘 / 悬停 / 空白处 / 有焦点 MouseMove 均 **0.00 次/事件**（100 节点树，1000 次） | `docs/evidence/perf-dispatch-alloc-zero-2026-12-02.log`（814 B） |
 | 光标命中 | 10k 叶子 `cursor_at` **6.7µs avg / 6.5µs p50 / 7.1µs p95**（优化前 39.0µs）；浮层遮挡与祖先链回归通过 | `docs/evidence/perf-cursor-popup-chain-2026-12-02.log`（460 B） |
@@ -30,7 +30,7 @@
 | 软渲染文字 | sized 整屏：无裁剪 **1.362ms → 0.920ms（−32.5%）**，带裁剪 **1.365ms → 0.924ms（−32.3%）**；shaped **32.880ms → 1.044ms（−96.8%，31.5×）** / **33.525ms → 1.051ms（−96.9%，31.9×）**；单次 shaped 度量 **0.259ms → 0.067µs（约 3,800×）** | `docs/evidence/perf-soft-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-measure-*-single-2026-12-03-runs.log` |
 | Win32 原生弹层 | 实验性首切片：默认窗口内 Overlay 不变；最上层非模态越界浮层使用 owner-owned、不抢焦点、无重复无障碍 HWND 的独立表面，鼠标回灌同一棵树，失焦关闭，失败回退；开启动画一致，真实 `ComboBox` 越界项可点击回写 | `docs/evidence/native-popup-win32-2026-12-03.log` |
 | X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后同时 `GrabPointer` + `GrabKeyboard`，弹层内外鼠标与按键都回灌同一棵树；按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；两路抓取冲突各自按 100ms→2s 退避重试、外部释放后自动恢复，关闭时先释放键盘与指针；主窗口失焦关闭，失败回退窗口内 Overlay；仍无独立键盘焦点与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`、`docs/evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log` |
-| 工作区 / 远端 | 工作树为 `0.10.0` 发布候选，含 `0.9.0` 终端拆分、三平台 GPU 场景、X11 EGL current 生命周期修复、X11/Win32 原生弹层首切片、X11 原生弹层指针与键盘抓取、Table 列宽拖拽/多键排序/程序化行过滤/多选/完整排序键链/键盘调整/持久化命令、ListView 多选/选择集合回调/程序化行过滤、TextInput/TextArea/NumberInput 变更与提交回调/命令、NumberInput 滚轮步进、ComboBox/Checkbox/Switch/RadioGroup/Tabs 统一变化回调/命令、六类表单交互控件统一禁用态、`FormField` 表单字段包装与 required/invalid 语义、Slider 方向键/Shift×10/Home/End/翻页/滚轮与可配置步进、鼠标事件修饰键与 Win32 Space 修复、Web 瞬态上传恢复与多纹理批次、Web 上屏优化、Win32 批次/脏区缓冲复用、事件热路径零分配、浮层光标收口、TextArea 行号整行选择、大文档排版/行定位二轮优化、`rev_snapshot` 优化与软渲染文字多轮优化（含 SSSE3 SIMD 与字形缓存热路径）；HEAD 尚未提交这些改动 | `git status`、`git log` |
+| 工作区 / 远端 | `0.10.0` 已提交为 release commit `93b8f61` 并推送 `origin/main`；annotated tag `v0.10.0` 已推送；发布后文档记录随本轮收尾提交 | `git log`、`git ls-remote` |
 
 **一句话结论**：Web 现在已有真实鼠标点击、可打印字符、Backspace、焦点隔离、CDP
 单/双指触摸指针、真实 Ctrl+C/V 双向剪贴板回环、IME 组字/提交、
@@ -57,6 +57,24 @@ Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，�
 实机 NVDA 播报已从 `speech.speak` 日志推进到“默认扬声器回环 + ASR”；
 人耳主观听感（重音/停顿/自然度）
 不在本轮机器证据范围内，也没有被冒充为 PASS。
+
+### 2026-12-04 v0.10.0 正式发布（已完成）
+
+- release commit `93b8f61`；annotated tag `v0.10.0`（tag object
+  `165790dd`）已推送。12/12 crate 按依赖顺序上传成功，crates.io API 复核均为
+  `max_version=0.10.0` / `yanked=false`。
+- 仓库外 consumer 从 crates.io 解析 `y901 = "0.10.0"` 并编译通过；
+  docs.rs `0.10.0` 页面 HTTP 200。
+- GitHub Release [v0.10.0](https://github.com/901548/y901/releases/tag/v0.10.0)
+  已创建，`isDraft=false` / `isPrerelease=false`。
+- 发布前最终门禁保持 `GATE OK`：Windows 1727 passed / 0 failed / 77 ignored /
+  231 targets，clippy 0 warning，像素哈希 `0xF7455CCE7781A864` 未变，
+  wasm **499,390 B**；Linux 11/11 步 `EXIT_0`；Web Chrome smoke 21/21 PASS。
+- 证据：[publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、
+  [crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)、
+  [github-release-v0.10.0-2026-12-04.log](evidence/github-release-v0.10.0-2026-12-04.log)、
+  [downstream-consumer-v0.10.0-2026-12-04.log](evidence/downstream-consumer-v0.10.0-2026-12-04.log)、
+  [docsrs-v0.10.0-2026-12-04.log](evidence/docsrs-v0.10.0-2026-12-04.log)。
 
 ### 2026-12-04 FormField 表单字段包装与穿透容器投影（工作树）
 
@@ -91,7 +109,7 @@ Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，�
   [web-smoke-form-field-nested-2026-12-04.log](evidence/cross-platform/web-smoke-form-field-nested-2026-12-04.log)。
 - Windows 完整门禁 `GATE OK`：fmt / test / inventory / clippy 0 warning /
   像素哈希 `0xF7455CCE7781A864` / wasm **499,390 B** / rustdoc / doc 数字全部通过；
-  audit 在线刷新失败后按设计回退到本地缓存 advisory 库，0 漏洞、7 条允许 warning。证据
+  audit 在线刷新成功（`stale=False`），0 漏洞、7 条允许 warning。证据
   [gate-v0.10.0-form-field-nested-2026-12-04.log](evidence/gate-v0.10.0-form-field-nested-2026-12-04.log)。
 - `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
   `cargo semver-checks`（基线 `v0.9.0`）与 Linux 证据新鲜度均通过；仅剩
@@ -1259,29 +1277,28 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 
 1. `git status` + `git log --oneline -8`：确认工作树状态、看清最近 8 个提交。
 2. `powershell -File scripts/gate.ps1`：确认你拿到的基线是绿的（~8 分钟，先跑起来）。
-3. 读 `docs/STATUS.md` 最新几节（续一百一十七~一百一十八）+ 本文档 §3 能力表。
+3. 读 `docs/STATUS.md` 最新几节（续一百三十三~一百三十四）+ 本文档 §3 能力表。
 4. `powershell -File scripts/wsl-linux-verify.ps1 -IsolatedTarget`：确认 Linux 侧也能跑（默认 11 步）。
-5. 挑 §5 里一项开工；当前已发布基线是 `0.9.0`，工作树候选是 `0.10.0`。
+5. 挑 §5 里一项开工；当前已发布基线是 `0.10.0`，下一版从 `0.11.0` 开始。
 
 ---
 
-## 9. 发布状态（`0.9.0`）
+## 9. 发布状态（`0.10.0`）
 
-`0.9.0` 已于 **2026-12-04** 发布。发布提交 `0f72999` 已推送 `main`；
-annotated tag object 为 `285d8129`，指向同一发布提交。
+`0.10.0` 已于 **2026-12-04** 发布。发布提交 `93b8f61` 已推送 `main`；
+annotated tag object 为 `165790dd`，指向同一发布提交。
 `人耳主观听感` 仍明确记为 SKIP，不冒充 PASS：
 
 | 项 | 状态 | 需要什么 / 证据 |
 |---|---|---|
 | crates.io 凭据 | **PASS** | `cargo login` 已保存 |
-| tag `v0.9.0` | **PASS** | annotated tag object `285d8129`，指向 `0f72999` |
-| crates.io 上的 `0.9.0` | **PASS** | 12 个 crate 均返回 `0.9.0` 且 `yanked=false` |
-| 下游 consumer | **PASS** | `check-consumer.ps1 -Version 0.9.0` 编译通过 |
-| docs.rs | **PASS** | `https://docs.rs/y901/0.9.0/y901/` 返回 200 |
-| GitHub Release | **PASS** | <https://github.com/901548/y901/releases/tag/v0.9.0> |
+| tag `v0.10.0` | **PASS** | annotated tag object `165790dd`，指向 `93b8f61` |
+| crates.io 上的 `0.10.0` | **PASS** | 12 个 crate 均返回 `0.10.0` 且 `yanked=false` |
+| 下游 consumer | **PASS** | `check-consumer.ps1 -Version 0.10.0` 编译通过 |
+| docs.rs | **PASS** | `https://docs.rs/y901/0.10.0/` 返回 200 |
+| GitHub Release | **PASS** | <https://github.com/901548/y901/releases/tag/v0.10.0> |
 | 实机 NVDA 播报 | **PASS** | 真实进程 + 默认扬声器回环 + ASR，见 `a11y-nvda-audio-windows-2026-12-01.log` |
 | 人耳主观听感 | **SKIP** | ASR 不能替代人耳对重音、停顿、自然度的判断 |
 
-发布记录见 `docs/CRATES_IO.md`；本版说明见 `docs/RELEASE_NOTES_v0.9.0.md`；
-下一版候选说明见 `docs/RELEASE_NOTES_v0.10.0.md`（尚未发布）；
-GitHub Release：<https://github.com/901548/y901/releases/tag/v0.9.0>。
+发布记录见 `docs/CRATES_IO.md`；本版说明见 `docs/RELEASE_NOTES_v0.10.0.md`；
+上一版说明见 `docs/RELEASE_NOTES_v0.9.0.md`。

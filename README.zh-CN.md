@@ -202,7 +202,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：复杂文本/无障碍/API/组件的整改路线图
-- [docs/RELEASE_NOTES_v0.10.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md)：0.10.0 发布说明（工作树候选）
+- [docs/RELEASE_NOTES_v0.10.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md)：0.10.0 发布说明
 - [docs/RELEASE_NOTES_v0.9.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md)：0.9.0 发布说明
 - [docs/RELEASE_NOTES_v0.8.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md)：0.8.0 发布说明
 - [docs/RELEASE_NOTES_v0.7.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.7.1.md)：0.7.1 发布说明（已发布）

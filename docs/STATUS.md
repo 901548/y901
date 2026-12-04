@@ -2,16 +2,36 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-04）**: **`0.9.0` 是最新已发布版本**（release commit `0f72999`，annotated tag `v0.9.0`，crates.io 12/12）。**当前工作树为 `0.10.0` 发布候选，尚未 commit / tag / 上传**；本版补齐 X11 原生弹层键盘抓取、指针与键盘双抓取退避恢复，并在 `FocusOut` 清空残留按键状态；同时为 `Table` 增加列宽拖拽、多键排序、完整排序键链、程序化行过滤与显示顺序查询、多选（Ctrl/Shift+点击、Space、Ctrl+A、Shift+方向键）、键盘调整、边界约束与持久化命令，并为 `ListView` 增加同语义的多选、选择集合 API、变化回调与程序化行过滤。文本与数值输入补齐变更/提交事件后，`NumberInput` 又补上滚轮步进，`ComboBox`、`Checkbox`、`Switch`、`RadioGroup` 与 `Tabs` 已统一真实变化回调/命令，`Slider` 补齐方向键 / `Shift` ×10 / `Home` / `End` / `PageUp` / `PageDown` / 滚轮与可配置步进；六类表单交互控件现统一支持 `.disabled(bool)`，同时退出 Tab 顺序、拒绝用户输入并在语义树报告禁用。鼠标按下/抬起事件现在携带 Ctrl/Shift/Alt 修饰键，Win32 修复 `VK_SPACE` 不产生框架按键事件的问题。0.9.0 把终端 Grid / VT / PTY / `TerminalWidget` 并入既有 `y901-extras`，不新增也不维护 `y901-terminal`；默认 `y901` 门面不再依赖 `y901-extras`，终端能力由 `terminal` / `extras` feature 显式开启。0.9.0 迁移见 [MIGRATION_0.9.md](MIGRATION_0.9.md) 与 [RELEASE_NOTES_v0.9.0.md](RELEASE_NOTES_v0.9.0.md)，0.10.0 候选说明见 [RELEASE_NOTES_v0.10.0.md](RELEASE_NOTES_v0.10.0.md)。
-- **FormField（2026-12-04，工作树）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
-- **三平台 GPU 场景（2026-12-03，工作树）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
-- **tags**: v0.1.0 ~ **v0.9.0**（0.9.0 已发布到 crates.io；`v0.10.0` 尚未创建）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.9.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
+- **状态（2026-12-04）**: **`0.10.0` 是最新已发布版本**（release commit `93b8f61`，annotated tag `v0.10.0`，tag object `165790dd`，crates.io 12/12 且未 yank；tag 已推送）。本版补齐 X11 原生弹层键盘抓取、指针与键盘双抓取退避恢复，并在 `FocusOut` 清空残留按键状态；同时为 `Table` 增加列宽拖拽、多键排序、完整排序键链、程序化行过滤与显示顺序查询、多选（Ctrl/Shift+点击、Space、Ctrl+A、Shift+方向键）、键盘调整、边界约束与持久化命令，并为 `ListView` 增加同语义的多选、选择集合 API、变化回调与程序化行过滤。文本与数值输入补齐变更/提交事件后，`NumberInput` 又补上滚轮步进，`ComboBox`、`Checkbox`、`Switch`、`RadioGroup` 与 `Tabs` 已统一真实变化回调/命令，`Slider` 补齐方向键 / `Shift` ×10 / `Home` / `End` / `PageUp` / `PageDown` / 滚轮与可配置步进；六类表单交互控件现统一支持 `.disabled(bool)`，同时退出 Tab 顺序、拒绝用户输入并在语义树报告禁用。鼠标按下/抬起事件现在携带 Ctrl/Shift/Alt 修饰键，Win32 修复 `VK_SPACE` 不产生框架按键事件的问题。0.9.0 把终端 Grid / VT / PTY / `TerminalWidget` 并入既有 `y901-extras`，不新增也不维护 `y901-terminal`；默认 `y901` 门面不再依赖 `y901-extras`，终端能力由 `terminal` / `extras` feature 显式开启。0.9.0 迁移见 [MIGRATION_0.9.md](MIGRATION_0.9.md) 与 [RELEASE_NOTES_v0.9.0.md](RELEASE_NOTES_v0.9.0.md)，0.10.0 发布说明见 [RELEASE_NOTES_v0.10.0.md](RELEASE_NOTES_v0.10.0.md)。
+- **FormField（2026-12-04，已随 0.10.0 发布）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
+- **三平台 GPU 场景（2026-12-03，已随 0.10.0 发布）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
+- **tags**: v0.1.0 ~ **v0.10.0**（0.10.0 已发布到 crates.io；v0.9.0 是上一版）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.10.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录**: Windows **2026-12-04** 复测 `passed=1727` / `ignored=77` / `targets=231`；`--include-ignored` 全量 `include_ignored=1804` / `failed=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-04 v0.10.0 FormField 嵌套投影** 全量复测 `passed=1687` / `ignored=40` / `targets=231`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-form-field-nested-2026-12-04.log](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)）；完整 11 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`，`real_window` **25 + 2 ignored**，含 X11 弹层指针与键盘抓取（[键盘专项](evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log)）；`gpu_scene_x11` **4/4**、`protocol_and_resize` **10/10**。均为有日期的平台证据，非每次提交即时运行。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
-- **当前发布（2026-12-04）**: `0.9.0` 已发布，release commit `0f72999`，annotated tag object `285d8129`，tag `v0.9.0` 已推送；12 个 crate 均返回 `0.9.0` 且 `yanked=false`，GitHub Release 已创建（[release](https://github.com/901548/y901/releases/tag/v0.9.0)）。发布证据 [publish-v0.9.0-2026-12-04.log](evidence/publish-v0.9.0-2026-12-04.log)、[crates-io-v0.9.0-2026-12-04.log](evidence/crates-io-v0.9.0-2026-12-04.log)、[github-release-v0.9.0-2026-12-04.log](evidence/github-release-v0.9.0-2026-12-04.log)。
+- **当前发布（2026-12-04）**: `0.10.0` 已发布，release commit `93b8f61`，annotated tag object `165790dd`，tag `v0.10.0` 已推送；12 个 crate 均返回 `0.10.0` 且 `yanked=false`，GitHub Release 已创建（[release](https://github.com/901548/y901/releases/tag/v0.10.0)）。发布证据 [publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、[crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)、[github-release-v0.10.0-2026-12-04.log](evidence/github-release-v0.10.0-2026-12-04.log)。
+
+## 2026-12-04（续一百三十四）：v0.10.0 正式发布（已完成）
+
+- release commit `93b8f61`；annotated tag `v0.10.0`（tag object `165790dd`）已推送 `origin`。
+- 12/12 crate 按依赖顺序上传成功，crates.io API 复核均为
+  `max_version=0.10.0` / `yanked=false`；发布日志
+  [publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、
+  API 复核 [crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)。
+- 仓库外临时 consumer 从 crates.io 解析 `y901 = "0.10.0"` 并编译通过；
+  docs.rs `0.10.0` 页面 HTTP 200。证据
+  [downstream-consumer-v0.10.0-2026-12-04.log](evidence/downstream-consumer-v0.10.0-2026-12-04.log)、
+  [docsrs-v0.10.0-2026-12-04.log](evidence/docsrs-v0.10.0-2026-12-04.log)。
+- GitHub Release [v0.10.0](https://github.com/901548/y901/releases/tag/v0.10.0)
+  已创建，`isDraft=false` / `isPrerelease=false`；证据
+  [github-release-v0.10.0-2026-12-04.log](evidence/github-release-v0.10.0-2026-12-04.log)。
+- 最终发布前证据保持：Windows 门禁 **GATE OK**、1727 passed / 0 failed /
+  77 ignored / 231 targets，clippy 0 warning，像素哈希
+  `0xF7455CCE7781A864` 未变，wasm **499,390 B**；Linux 11/11 步 `EXIT_0`；
+  Web Chrome smoke 21/21 PASS。审计在线刷新成功（`stale=False`），0 漏洞、
+  7 条允许 warning。
 
 ## 2026-12-04（续一百三十三）：FormField 穿透容器语义投影（工作树）
 
@@ -35,7 +55,7 @@
   [web-smoke-form-field-nested-2026-12-04.log](evidence/cross-platform/web-smoke-form-field-nested-2026-12-04.log)。
 - Windows 完整门禁 `GATE OK`：fmt / test / inventory / clippy 0 warning /
   像素哈希 `0xF7455CCE7781A864` / wasm **499,390 B** / rustdoc / doc 数字全部通过；
-  audit 在线刷新失败后按设计回退到本地缓存 advisory 库，0 漏洞、7 条允许 warning。证据
+  audit 在线刷新成功（`stale=False`），0 漏洞、7 条允许 warning。证据
   [gate-v0.10.0-form-field-nested-2026-12-04.log](evidence/gate-v0.10.0-form-field-nested-2026-12-04.log)。
 - `0.10.0` 发布就绪自动项全部 PASS：packaging 12/12、`cargo deny`、
   `cargo semver-checks`（基线 `v0.9.0`）与 Linux 证据新鲜度均通过；仅剩
