@@ -1,11 +1,13 @@
 # Native popup A11y smoke
-date=2026-12-06 11:45:39
-root=F:\Y901
+date=2026-12-06 23:30:50
+HEAD=5d0e91fb598f970fec43a699c8dbc2bd7002551d
+WORKTREE_DIRTY=0
+root=F:\Y901\target\evidence-a11y
 os=Microsoft Windows NT 10.0.26200.0
-powershell=5.1.26100.9711 edition=Desktop
+powershell=7.6.9 edition=Core
 user_interactive=True
-timeout_sec=600
-per_test_timeout_sec=90
+timeout_sec=900
+per_test_timeout_sec=120
 online=False
 command=cargo test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact <selected test>
 tests=native_popup_window_geometry_input_focus_and_cleanup,native_popup_a11y_independent_root_and_action_roundtrip,native_popup_a11y_mount_failure_keeps_native_surface,native_popup_a11y_bounds_are_surface_local,native_popup_three_layers_z_order_focus_ime_and_incremental_close,native_popup_keyboard_focus_and_ime_route_to_owner,native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready,native_popup_external_destroy_rebuilds_at_most_once_then_falls_back,native_popup_external_destroy_rebuilds_only_the_lost_layer_once
@@ -13,10 +15,27 @@ uia_root=ok class=#32769
 RUN build
 C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 --offline --no-run
 --- build output ---
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
-  Executable tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+   Compiling foldhash v0.2.0
+   Compiling static_assertions v1.1.0
+   Compiling y901-core v0.11.0 (F:\Y901\target\evidence-a11y\crates\y901-core)
+   Compiling windows-core v0.62.2
+   Compiling hashbrown v0.17.1
+   Compiling y901-ui v0.11.0 (F:\Y901\target\evidence-a11y\crates\y901-ui)
+   Compiling windows-future v0.3.2
+   Compiling windows-numerics v0.3.1
+   Compiling windows-collections v0.3.2
+   Compiling accesskit_consumer v0.39.2
+   Compiling windows v0.62.2
+   Compiling y901-runtime v0.11.0 (F:\Y901\target\evidence-a11y\crates\y901-runtime)
+   Compiling y901-render v0.11.0 (F:\Y901\target\evidence-a11y\crates\y901-render)
+   Compiling y901-widgets v0.11.0 (F:\Y901\target\evidence-a11y\crates\y901-widgets)
+   Compiling accesskit_windows v0.35.2
+   Compiling y901-a11y v0.11.0 (F:\Y901\target\evidence-a11y\crates\y901-a11y)
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\target\evidence-a11y\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 22.53s
+  Executable tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 --- end build output ---
-RESULT build exit=0 elapsed=1s timeout=False
+RESULT build exit=0 elapsed=23s timeout=False
 SUMMARY build=PASS
 RUN native_popup_window_geometry_input_focus_and_cleanup
 C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 --offline -- --ignored --nocapture --test-threads=1 --exact native_popup_window_geometry_input_focus_and_cleanup
@@ -25,15 +44,16 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_window_geometry_input_focus_and_cleanup ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.52s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.42s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层 menu 在本帧语义快照中缺失，已保留主窗口 UIA 降级路径；原生表面继续运行
 --- end native_popup_window_geometry_input_focus_and_cleanup output ---
-RESULT native_popup_window_geometry_input_focus_and_cleanup exit=0 elapsed=1s timeout=False
+RESULT native_popup_window_geometry_input_focus_and_cleanup exit=0 elapsed=4s timeout=False
 SUMMARY native_popup_window_geometry_input_focus_and_cleanup=PASS
 RUN native_popup_a11y_independent_root_and_action_roundtrip
 C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 --offline -- --ignored --nocapture --test-threads=1 --exact native_popup_a11y_independent_root_and_action_roundtrip
@@ -42,13 +62,10 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_a11y_independent_root_and_action_roundtrip ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.71s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.53s
 
-    Blocking waiting for file lock on package cache
-    Blocking waiting for file lock on package cache
-    Blocking waiting for file lock on package cache
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.73s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
@@ -62,16 +79,16 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_a11y_mount_failure_keeps_native_surface ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.95s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.37s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.69s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 原生弹层 menu 的 UIA 根不可用（表面继续运行）：注入的原生弹层 UIA 挂载失败
 --- end native_popup_a11y_mount_failure_keeps_native_surface output ---
-RESULT native_popup_a11y_mount_failure_keeps_native_surface exit=0 elapsed=2s timeout=False
+RESULT native_popup_a11y_mount_failure_keeps_native_surface exit=0 elapsed=1s timeout=False
 SUMMARY native_popup_a11y_mount_failure_keeps_native_surface=PASS
 RUN native_popup_a11y_bounds_are_surface_local
 C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 --offline -- --ignored --nocapture --test-threads=1 --exact native_popup_a11y_bounds_are_surface_local
@@ -80,10 +97,10 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_a11y_bounds_are_surface_local ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.76s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.51s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.68s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
@@ -97,10 +114,10 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_three_layers_z_order_focus_ime_and_incremental_close ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.96s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.71s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.32s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.72s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
@@ -116,16 +133,16 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_keyboard_focus_and_ime_route_to_owner ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.98s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.47s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.56s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.67s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 --- end native_popup_keyboard_focus_and_ime_route_to_owner output ---
-RESULT native_popup_keyboard_focus_and_ime_route_to_owner exit=0 elapsed=2s timeout=False
+RESULT native_popup_keyboard_focus_and_ime_route_to_owner exit=0 elapsed=1s timeout=False
 SUMMARY native_popup_keyboard_focus_and_ime_route_to_owner=PASS
 RUN native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready
 C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 --offline -- --ignored --nocapture --test-threads=1 --exact native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready
@@ -134,13 +151,14 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.87s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.59s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.69s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层 popup.ime 在本帧语义快照中缺失，已保留主窗口 UIA 降级路径；原生表面继续运行
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 --- end native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready output ---
 RESULT native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready exit=0 elapsed=2s timeout=False
@@ -152,10 +170,10 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_external_destroy_rebuilds_at_most_once_then_falls_back ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.04s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.54s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.33s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.70s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
@@ -171,10 +189,10 @@ C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y 
 running 1 test
 test native_popup_external_destroy_rebuilds_only_the_lost_layer_once ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.93s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.65s
 
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.44s
-     Running tests\native_popup_win32.rs (target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.69s
+     Running tests\native_popup_win32.rs (F:\Y901\target\debug\deps\native_popup_win32-c84caea6605b4e23.exe)
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
 [y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
 [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）

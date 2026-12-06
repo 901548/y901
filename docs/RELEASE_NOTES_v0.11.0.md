@@ -1,12 +1,10 @@
 # Y901 v0.11.0 发布说明
 
-> **状态：0.11 发布快照（待发布 tag）。** 本文是 0.11 发布树的冻结说明，
-> 不随当前 `main` 自动漂移；发布验证数字来自
-> [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)
-> 与 `test-baseline.txt` 的同日历史记录。当前 `main` 已包含未发布的 0.12 M1
-> 改动，两者数字不同，见下文“当前 main 差异”。
-> `0.10.0` 是上一版；`v0.11.0` 尚未提交/tag/发布，最终 tag 前必须在 release
-> commit 上重跑门禁。
+> **状态：0.11.0 发布候选。** 候选代码提交 `5d0e91f`；Windows 2162 / 97 /
+> 266、`--include-ignored` 2259、Linux 2102 / 40 / 266（15 步全 0）、
+> Win32 UIA 9/9 均在 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` 的干净树取证。
+> 证据提交与 annotated tag `v0.11.0` 随后创建；发布后补 crates.io、docs.rs
+> 与 GitHub Release 结果。`0.10.0` 是上一版。
 
 ## 重点：Form / FormField 聚合校验
 
@@ -243,57 +241,47 @@ y901 = "0.11.0"
 
 ## 验证
 
-### 0.11 发布快照数字（历史；不随 main 自动更新）
+### 0.11.0 发布验证数字（候选 `5d0e91f`）
 
-Windows（0.11 发布快照，默认测试口径）：
+Windows（0.11.0 发布树，默认测试口径）：
 
 ```text
-0.11 发布快照（历史）：1878 passed / 0 failed / 77 ignored / 243 targets
-0.11 发布快照（历史）：1955 passed / 0 failed with --include-ignored
+0.11 发布快照（历史）：2162 passed / 0 failed / 97 ignored / 266 targets
+0.11 发布快照（历史）：2259 passed / 0 failed with --include-ignored
 INCLUDE_IGNORED=0 SKIPS=0（marker 不存在）
 ```
 
 完整 ignored 轮输出 `INCLUDE_IGNORED=0 SKIPS=0`，无跳过 marker；该快照由
-`docs/evidence/gate-v0.11.0-final-2026-12-05.log` 保留。
+`docs/evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log` 保留。
 
-Linux（0.11 发布快照，WSL2 / Ubuntu 22.04 + Xvfb，隔离 target）：
+Linux（0.11.0 发布树，WSL2 / Ubuntu 22.04 + Xvfb，隔离 target）：
 
 ```text
-11/11 验收步骤 EXIT_0 / LINUX VERIFY: OK
-0.11 发布快照（历史）：Linux 1837 passed / 0 failed / 40 ignored / 243 targets
-real_window 40 passed / 2 ignored
+15/15 验收步骤 EXIT_0 / LINUX VERIFY: OK
+0.11 发布快照（历史）：Linux 2102 passed / 0 failed / 40 ignored / 266 targets
+real_window 71 passed / 2 ignored
 golden 37 passed
-AT-SPI 73 passed + 1 doctest
+AT-SPI 84 passed + 1 doctest
 X11 GPU 4/4，X11 clippy -D warnings PASS
 ```
 
-完整门禁（0.11 发布快照，在线 audit）：
-
-```text
-GATE OK（在线 audit）
-pixel hash 0xF7455CCE7781A864 @ 400x220 未变
-wasm 499,390 B
-audit 0 vulnerabilities
-```
-
-### 当前 main 差异（0.12 M1 混合树，不是 0.11 发布数字）
-
-以下数字只描述当前 main 的 0.12 M1 混合树，不进入 0.11 发布快照、tag 或 crates.io 发布记录。
-
 当前 main（0.12 M1 混合树；同步自 `numbers.txt`）：**2162 passed / 0 failed / 97 ignored / 266 targets**；`--include-ignored` **2259 passed**。
 
-当前 main Linux（同步自 `linux-numbers.txt`）：**2102 passed / 0 failed / 40 ignored / 266 targets**。日志带 `HEAD=b2f07c1` / `WORKTREE_DIRTY=663` 戳、15 步全 0 且 `SKIP_COUNT=0`；平台验收通过，但工作树仍脏，release readiness 仍需干净树重跑。
+当前 main Linux（同步自 `linux-numbers.txt`）：**2102 passed / 0 failed / 40 ignored / 266 targets**。
 
-证据：
+发布树说明：0.11.0 直接包含此前排期的 0.12 M1 文本 shaping / Web IME /
+原生弹层收尾内容；不存在“另有一个更旧的 0.11 快照”。tag、crates.io 与
+本文数字都指当前候选树。
 
-- 0.11 发布快照数字：[numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)
-- 0.11 Windows 最终门禁：[gate-v0.11.0-final-2026-12-05.log](evidence/gate-v0.11.0-final-2026-12-05.log)
-- 0.11 发布就绪自动检查：[release-readiness-v0.11.0-final-2026-12-05.log](evidence/release-readiness-v0.11.0-final-2026-12-05.log)
-- 当前 main Windows/Linux 计数：[numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)
-- Linux 全量验收（带 `HEAD=`/`WORKTREE_DIRTY=` 戳；工作树仍脏）：[linux-verify-2026-12-06-m5a-fixed.log](evidence/cross-platform/linux-verify-2026-12-06-m5a-fixed.log)
-- 当前树 12/12 crate 打包校验：[packaging-m5a-2026-12-06.log](evidence/packaging-m5a-2026-12-06.log)
-- 当前树全量门禁：[gate-m5a-2026-12-06-current2.log](evidence/gate-m5a-2026-12-06-current2.log)
-- 在线 cargo deny 尝试（GitHub advisory fetch 失败，仍 BLOCKED）：[cargo-deny-online-m5a-2026-12-06.log](evidence/cargo-deny-online-m5a-2026-12-06.log)
+证据（全部带 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0`）：
+
+- 发布快照数字：[numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)
+- Windows/Linux 计数：[numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)
+- Windows 计数同步：[sync-doc-numbers-v0.11.0-release-2026-12-06.log](evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log)
+- Linux 全量验收：[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)
+- Win32 UIA 原生弹层 smoke：[a11y-smoke-2026-12-06.log](evidence/a11y-smoke-2026-12-06.log)
+- 在线 `cargo deny check`：[cargo-deny-online-v0.11.0-2026-12-06.log](evidence/cargo-deny-online-v0.11.0-2026-12-06.log)
+- 12/12 crate 打包校验：[packaging-m5a-2026-12-06.log](evidence/packaging-m5a-2026-12-06.log)
 - X11 测试 helper fail-closed 定向复验：[linux-x11-marker-failclosed-2026-12-05.log](evidence/cross-platform/linux-x11-marker-failclosed-2026-12-05.log)
 - D3D11 GPU timestamp：[render-stats-gpu-timestamp-2026-12-05.log](evidence/render-stats-gpu-timestamp-2026-12-05.log)
 - Linux render stats 定向复验：[linux-render-stats-gpu-timestamp-2026-12-05.log](evidence/cross-platform/linux-render-stats-gpu-timestamp-2026-12-05.log)

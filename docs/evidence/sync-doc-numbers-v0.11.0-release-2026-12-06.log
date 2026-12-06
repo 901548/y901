@@ -1,0 +1,6 @@
+# sync-doc-numbers.ps1 — Y901 v0.11.0 release candidate
+# HEAD=5d0e91fb598f970fec43a699c8dbc2bd7002551d WORKTREE_DIRTY=0
+# 首次 Windows 同步在证据工作树缺少 target/，font_3c_pixels 写 PNG 失败；
+# 创建 F:\Y901\target\evidence-win\target 后完整重跑成功
+[sync] measured: passed=2162 failed=0 ignored=97 targets=266 include_ignored=2259 baseline=2162
+[sync] wrote numbers.txt; updated 0 file(s)
