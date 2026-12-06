@@ -12,8 +12,12 @@
 //! 本文件把三者交叉验证：掩码长度按**字符数**而非字节数（"中" 显示 1 个 `*`，
 //! 不是 3 个 —— 按字节数打码会直接泄漏"这个字段里有几个字节的中文"）。
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use y901_ui::{
-    Color, Pos, Rect, RenderCtx, Semantics, Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
+    json::Json, Color, Constraints, EventCtx, EventResult, Flex, MouseButton, Pos, Rect, RenderCtx,
+    Semantics, Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
 };
 use y901_widgets::TextInput;
 
@@ -48,6 +52,57 @@ impl RenderCtx for Rec {
     fn pop_clip(&mut self) {}
 }
 
+/// 只记录是否收到 `MouseMove` 的命中小部件。
+///
+/// 用来验证 `UiTree` 的全局指针捕获是否真的释放：捕获还在时，即使鼠标几何上
+/// 位于它上面，移动事件也会被强制送给捕获者。
+struct MouseProbe {
+    id: &'static str,
+    moves: Rc<Cell<u32>>,
+    rect: Rect,
+}
+
+impl Widget for MouseProbe {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn measure(
+        &mut self,
+        _metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        constraints.constrain(Size::new(constraints.max.w, 40.0))
+    }
+
+    fn arrange(
+        &mut self,
+        rect: Rect,
+        _metrics: &dyn TextMetrics,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) {
+        self.rect = rect;
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if matches!(event, UiEvent::MouseMove { .. }) {
+            self.moves.set(self.moves.get() + 1);
+        }
+        EventResult::Ignored
+    }
+
+    fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+    fn semantics(&self) -> Semantics {
+        Semantics::default().exposed(true)
+    }
+}
+
 fn tree_with(input: TextInput) -> UiTree {
     let mut tree = UiTree::new(Box::new(
         y901_ui::layout::Flex::column("root").push(Box::new(input)),
@@ -57,6 +112,22 @@ fn tree_with(input: TextInput) -> UiTree {
     tree.dispatch(&UiEvent::Focus(true));
     tree.layout(Size::new(320.0, 100.0), &Metrics);
     tree
+}
+
+fn tree_with_mouse_probe() -> (UiTree, Rc<Cell<u32>>) {
+    let moves = Rc::new(Cell::new(0));
+    let probe = MouseProbe {
+        id: "probe",
+        moves: moves.clone(),
+        rect: Rect::ZERO,
+    };
+    let mut tree = UiTree::new(Box::new(
+        Flex::column("root")
+            .push(Box::new(TextInput::new("ti").with_text("abc")))
+            .push(Box::new(probe)),
+    ));
+    tree.layout(Size::new(320.0, 100.0), &Metrics);
+    (tree, moves)
 }
 
 struct Metrics;
@@ -202,5 +273,133 @@ fn preedit_never_enters_the_buffer_and_blocks_deletion() {
         widget_text(&mut tree).contains('中'),
         "提交的字符应进入正文：{:?}",
         widget_text(&mut tree)
+    );
+}
+
+/// RPC `set_text` 是整体替换，不是插入：旧组字串/选区必须一起消失。
+#[test]
+fn rpc_set_text_clears_composition_and_selection() {
+    let mut tree = tree_with(TextInput::new("ti").with_text("旧文本"));
+    tree.dispatch(&UiEvent::Compose("nihao".to_string()));
+    tree.dispatch(&UiEvent::Action {
+        name: "select_all".into(),
+        args: Json::obj(),
+    });
+    {
+        let input = tree.node_as_mut::<TextInput>("ti").unwrap();
+        assert_eq!(input.preedit(), "nihao");
+        assert!(input.selection().is_some());
+    }
+
+    let result = tree.dispatch(&UiEvent::Action {
+        name: "set_text".into(),
+        args: Json::obj().set("text", "外部"),
+    });
+    assert_eq!(result, y901_ui::EventResult::Redraw);
+
+    {
+        let input = tree.node_as_mut::<TextInput>("ti").unwrap();
+        assert_eq!(input.text(), "外部");
+        assert!(input.preedit().is_empty(), "RPC 整体替换后旧拼音不能残留");
+        assert_eq!(input.selection(), None, "RPC 整体替换后旧选区必须清空");
+        assert_eq!(input.cursor(), "外部".len());
+    }
+
+    tree.dispatch(&UiEvent::Text("X".to_string()));
+    assert_eq!(
+        widget_text(&mut tree),
+        "外部X",
+        "替换后的下一次输入不能拼到旧文本上"
+    );
+}
+
+/// 失焦是 IME 组合态的硬边界：控件必须丢掉只对旧焦点有效的 preedit。
+#[test]
+fn focus_loss_clears_ime_composition_in_real_tree() {
+    let mut tree = tree_with(TextInput::new("ti").with_text("abc"));
+    tree.dispatch(&UiEvent::Compose("nihao".to_string()));
+    {
+        let input = tree.node_as_mut::<TextInput>("ti").unwrap();
+        assert_eq!(input.preedit(), "nihao");
+        assert!(input.is_focused());
+    }
+
+    assert!(tree.set_focus(None), "失焦请求应被框架接受");
+    assert_eq!(tree.focus(), None);
+    let input = tree.node_as_mut::<TextInput>("ti").unwrap();
+    assert!(!input.is_focused());
+    assert!(
+        input.preedit().is_empty(),
+        "Focus(false) 后旧组合串不能继续残留/绘制"
+    );
+}
+
+/// RPC `insert_text` 是提交动作：写入正文后必须消费旧 preedit。
+#[test]
+fn rpc_insert_text_clears_ime_composition_in_real_tree() {
+    let mut tree = tree_with(TextInput::new("ti").with_text("abc"));
+    tree.dispatch(&UiEvent::Compose("zhong".to_string()));
+
+    let result = tree.dispatch(&UiEvent::Action {
+        name: "insert_text".into(),
+        args: Json::obj().set("text", "中"),
+    });
+    assert_eq!(result, EventResult::Redraw);
+
+    let input = tree.node_as_mut::<TextInput>("ti").unwrap();
+    assert_eq!(input.text(), "abc中");
+    assert!(
+        input.preedit().is_empty(),
+        "RPC insert_text 后旧拼音不能继续挂在游标处"
+    );
+    assert!(input.is_focused(), "文本提交不应偷走焦点");
+}
+
+/// `MouseDown -> RPC set_text -> 没有 MouseUp` 也不能留下全局捕获。
+///
+/// 验证方式不依赖私有字段：先在探针几何位置发 MouseMove，捕获还在时它收不到；
+/// RPC 替换文本后再发同样事件，捕获已释放就必须命中探针。
+#[test]
+fn rpc_set_text_releases_own_pointer_capture_without_mouse_up() {
+    let (mut tree, probe_moves) = tree_with_mouse_probe();
+    tree.set_focus(Some("ti".to_string()));
+
+    let snapshot = tree.snapshot();
+    let input_rect = snapshot.find("ti").expect("输入框应存在").rect;
+    let probe_rect = snapshot.find("probe").expect("探针应存在").rect;
+    let input_pos = Pos::new(input_rect.x + 4.0, input_rect.y + input_rect.h / 2.0);
+    let probe_pos = Pos::new(probe_rect.x + 4.0, probe_rect.y + probe_rect.h / 2.0);
+
+    tree.dispatch(&UiEvent::MouseDown {
+        pos: input_pos,
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+    });
+    tree.dispatch(&UiEvent::Compose("nihao".to_string()));
+
+    tree.dispatch(&UiEvent::MouseMove { pos: probe_pos });
+    assert_eq!(
+        probe_moves.get(),
+        0,
+        "前置条件：MouseDown 后输入框应持有捕获，几何命中探针也应先送给捕获者"
+    );
+
+    let result = tree.dispatch(&UiEvent::Action {
+        name: "set_text".into(),
+        args: Json::obj().set("text", "外部"),
+    });
+    assert_eq!(result, EventResult::Redraw);
+    {
+        let input = tree.node_as_mut::<TextInput>("ti").unwrap();
+        assert_eq!(input.text(), "外部");
+        assert!(input.preedit().is_empty(), "RPC set_text 必须清理组合态");
+    }
+
+    // 不发送 MouseUp。如果 RPC set_text 没释放自己的捕获，这里仍会路由给输入框。
+    tree.dispatch(&UiEvent::MouseMove { pos: probe_pos });
+    assert_eq!(
+        probe_moves.get(),
+        1,
+        "RPC set_text 后不得残留输入框的全局指针捕获"
     );
 }

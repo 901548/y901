@@ -1,6 +1,8 @@
 # Rust
 target/
 target-dead-code/
+# 平台/子代理隔离构建目录（仍然只写 F:\Y901\target*）
+target-*/
 **/*.rs.bk
 
 # 运行产物
@@ -28,6 +30,14 @@ commitmsg.txt
 # 证据文件例外（论文可引用的原始 log / 基线图像，必须入库）
 !docs/evidence/**
 
+# 证据目录中的临时重试/诊断输出不入库（最终成功日志单独保留）
+docs/evidence/**/*.err
+docs/evidence/**/*.err.log
+docs/evidence/**/*.stderr.log
+docs/evidence/**/*attempt*.log
+docs/evidence/**/*preflight*.log
+docs/evidence/**/*.pid
+
 # \u793a\u4f8b\u7528\u7684\u56fe\u7247\u8d44\u6e90\u9700\u5165\u5e93\uff08include_bytes! \u9700\u8981\u771f\u5b9e\u6587\u4ef6\uff09
 !**/examples/assets/*.png
 # wasm-pack 构建产物（用 wasm-pack build crates/y901-shell --target web --out-dir ../../www/pkg 重新生成）
@@ -36,6 +46,8 @@ www/pkg/
 www/pkg-a11y/
 # 带 webgl feature 的独立构建（浏览器验收可选 WebGL2 上屏时使用）
 www/pkg-webgl/
+# 带 shaping feature 的独立构建（Text 2.0 复杂文本验收使用）
+www/pkg-shaping/
 # \u9875\u9762\u7528\u5b57\u4f53\uff08\u7b2c\u4e09\u65b9\u8d44\u6e90\uff0c\u76ee\u524d\u662f\u4ece\u7cfb\u7edf\u5b57\u4f53\u590d\u5236\u7684\uff09
 www/fonts/
 

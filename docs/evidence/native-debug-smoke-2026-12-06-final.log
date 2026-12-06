@@ -1,0 +1,33 @@
+[native-debug] building example into F:\Y901\target-agent-native-debug ...
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.85s
+[native-debug] run stats-on ...
+[native-debug] stats-on stderr: [y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+[y901] first frame ready in 8.8ms
+[native-debug] stats-on backend=d3d11
+[native-debug] run stats-off ...
+[native-debug] stats-off stderr: [y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+[y901] first frame ready in 5.2ms
+[native-debug] stats-off backend=d3d11
+[native-debug] run tree ...
+[native-debug] tree stderr: [y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+[y901] first frame ready in 6.2ms
+[native-debug] tree backend=d3d11
+[native-debug] run query-redacted ...
+[native-debug] query-redacted stderr: [y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+[y901] first frame ready in 6.0ms
+[native-debug] query-redacted backend=d3d11
+[native-debug] run query-popup ...
+[native-debug] query-popup stderr: [y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+[y901] first frame ready in 5.1ms
+[native-debug] query-popup backend=d3d11
+[native-debug] run query-real-secret ...
+[native-debug] query-real-secret stderr: [y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+[y901] first frame ready in 5.2ms
+[native-debug] query-real-secret backend=d3d11
+NATIVE DEBUG SMOKE: PASS

@@ -115,8 +115,10 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "getModifierState",
     "getPropertyPriority",
     "getPropertyValue",
+    "hasChildNodes",
     "isActive",
     "isComposing",
+    "isConnected",
     "isSameNode",
     "item",
     "keyCode",
@@ -127,6 +129,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "offsetX",
     "offsetY",
     "ownerDocument",
+    "parentElement",
     "pointerId",
     "preventDefault",
     "putImageData",
@@ -137,11 +140,15 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "repeat",
     "requestAnimationFrame",
     "requestFullscreen",
+    "selectionDirection",
+    "selectionEnd",
+    "selectionStart",
     "set",
     "setAttribute",
     "setData",
     "setPointerCapture",
     "setProperty",
+    "setSelectionRange",
     "shiftKey",
     "size",
     "style",
@@ -200,7 +207,7 @@ fn binding_attribute_counts_are_stable() {
             .filter(|l| l.contains(pat))
             .count()
     }
-    assert_eq!(count("method, getter"), 50, "getter 数量变了");
+    assert_eq!(count("method, getter"), 60, "getter 数量变了");
     assert_eq!(count("method, setter"), 5, "setter 数量变了");
     assert_eq!(count("constructor"), 3, "constructor 数量变了");
     // 注意：`JsObject::set_prop` 与 `Uint8ClampedArray::set_index` 已删除，
@@ -297,6 +304,37 @@ fn put_image_data_region_keeps_all_seven_arguments() {
             "dirty_h: u32",
         ],
         "putImageData 脏区绑定必须保持七参数顺序（另含 this）：\n{signature}"
+    );
+}
+
+/// IME 单行代理依赖原生选区；`direction` 不能丢，否则反向选区写回后
+/// 光标会落到错误的一端。
+#[test]
+fn input_selection_range_keeps_direction_argument() {
+    let start = SRC
+        .find("pub fn set_selection_range(")
+        .expect("setSelectionRange 绑定不见了");
+    let tail = &SRC[start..];
+    let end = tail.find(");").expect("setSelectionRange 签名没有结束");
+    let signature = &tail[..end];
+    for expected in [
+        "this: &HtmlInputElement",
+        "start: u32",
+        "end: u32",
+        "direction: &str",
+    ] {
+        assert!(
+            signature.contains(expected),
+            "setSelectionRange 缺少参数 {expected:?}：\n{signature}"
+        );
+    }
+    assert!(
+        SRC.contains("pub fn selection_start(this: &HtmlInputElement) -> Option<u32>"),
+        "selectionStart 必须允许 null 并映射为 Option"
+    );
+    assert!(
+        SRC.contains("pub fn selection_end(this: &HtmlInputElement) -> Option<u32>"),
+        "selectionEnd 必须允许 null 并映射为 Option"
     );
 }
 

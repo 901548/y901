@@ -32,13 +32,13 @@ fn skip(reason: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
-        let _ = writeln!(f, "0\trender_stats_x11_disabled\t{reason}");
-    }
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "0\trender_stats_x11_disabled\t{reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
     eprintln!("[stats-x11-disabled] 跳过：{reason}");
 }
 

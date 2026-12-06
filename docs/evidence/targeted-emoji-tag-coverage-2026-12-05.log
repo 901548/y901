@@ -1,0 +1,40 @@
+Date: 2026-12-05
+Task: y901-render shaped/cell missing-glyph diagnostic must ignore emoji tag scalars
+Write set: crates/y901-render/src/soft.rs, crates/y901-render/src/font_engine/engine.rs
+
+Environment:
+  CARGO_BUILD_JOBS=2
+  RUST_TEST_THREADS=2
+  CARGO_TARGET_DIR=C:\Y901-target\agent-coverage
+
+Changes:
+  - Shared MyFontEngine::coverage_requires_glyph() range table with cluster face selection
+    and SoftBackend::observe_text_coverage().
+  - Tag characters (U+E0020..U+E007F), ZWJ, VS and other shaper-consumed format scalars
+    no longer produce independent missing-glyph diagnostics.
+  - Real visible missing code points remain diagnosable; skin tone modifiers remain
+    subject to the existing cmap coverage requirement.
+
+Tests:
+  command: cargo test -p y901-render --features shaping --offline --lib
+  result: 184 passed; 0 failed; 1 ignored
+  new regressions:
+    font_engine::engine::glyph_key_tests::coverage_requirement_excludes_shaper_only_scalars ... ok
+    soft::shaped_text_tests::shaped_tag_flag_does_not_report_tag_scalars_as_missing ... ok
+    soft::sized_text_tests::sized_path_ignores_tag_scalars_but_keeps_real_missing_glyphs ... ok
+  raw log: C:\Y901-target\agent-coverage\logs\render-tag-coverage-20261205-204817.out.log
+  raw stderr: C:\Y901-target\agent-coverage\logs\render-tag-coverage-20261205-204817.err.log
+
+Formatting:
+  command: cargo fmt --all -- --check
+  result: pass
+  extra: rustfmt --edition 2021 --check crates/y901-render/src/soft.rs crates/y901-render/src/font_engine/engine.rs
+  result: pass
+
+Clippy:
+  command: cargo clippy -p y901-render --all-targets --features shaping --offline -- -D warnings
+  result: pass
+  raw log: C:\Y901-target\agent-coverage\logs\render-tag-coverage-clippy-20261205-204854.out.log
+  raw stderr: C:\Y901-target\agent-coverage\logs\render-tag-coverage-clippy-20261205-204854.err.log
+
+Repository state: changes not committed, not tagged, not pushed.

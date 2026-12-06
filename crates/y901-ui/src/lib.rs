@@ -69,11 +69,14 @@ pub use query::{run as query_nodes, Query};
 pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
 pub use theme::{State, Style, Theme};
-pub use tree::{hash_semantics, DirtyRegion, NativePopupSurface, NodeInfo, PopupHosting, UiTree};
+pub use tree::{
+    hash_semantics, DirtyRegion, NativePopupLayer, NativePopupStack, NativePopupSurface, NodeInfo,
+    PopupFocusOwner, PopupHosting, PopupImeAnchor, PopupPointerOwner, UiTree,
+};
 pub use widget::MountCtx;
 pub use widget::{
     ink_margin_for, ActionSpec, Align, Axis, Axis2, Constraints, Cursor, Dimension, EventCtx,
-    FlexItem, InputKind, Justify, LiveRegion, RenderCtx, Role, Semantics, TextMetrics, Widget,
-    AA_SAMPLES, GRADIENT_STEPS,
+    FlexItem, InputKind, Justify, LiveRegion, RenderCtx, Role, Semantics, ShapedLineMetrics,
+    TextCaret, TextDirection, TextMetrics, Widget, AA_SAMPLES, GRADIENT_STEPS,
 };
 pub use wrap::{wrap, WrappedLine};

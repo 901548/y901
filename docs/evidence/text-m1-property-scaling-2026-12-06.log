@@ -1,0 +1,15 @@
+# cargo test -p y901-widgets --features shaping --release --offline --test text_perf_audit mixed_bidi_fallback_scaling_guard -j 2 -- --nocapture
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+   Compiling y901-a11y v0.11.0 (F:\Y901\crates\y901-a11y)
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Finished `release` profile [optimized] target(s) in 27.80s
+     Running tests\text_perf_audit.rs (target\agent-final-text-perf\release\deps\text_perf_audit-651be1cf3e97ee57.exe)
+
+running 1 test
+{"case":"mixed_bidi_fallback_scaling","short_chars":2000,"long_chars":8000,"short_shaped_line_calls":652,"long_shaped_line_calls":2592,"short_alloc_count":30359,"long_alloc_count":29562,"short_alloc_bytes":25964554,"long_alloc_bytes":24811713,"short_visual_lines":60,"long_visual_lines":236}
+test mixed_bidi_fallback_scaling_guard ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.29s
+
+exit=0

@@ -1,0 +1,44 @@
+Diff in \\?\F:\Y901\crates\y901-backend-win32\src\popup_surface.rs:18:
+ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow,
+     LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW, CS_VREDRAW,
+-    GWL_EXSTYLE, GWLP_USERDATA, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED,
++    GWLP_USERDATA, GWL_EXSTYLE, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED,
+     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+     WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_GETOBJECT,
+     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+Diff in \\?\F:\Y901\crates\y901-backend-win32\src\popup_surface.rs:122:
+ }
+ 
+ fn entry_for(popup: HWND, token: u64) -> Option<PopupOwnerEntry> {
+-    with_owners(|m| m.get(&(popup as isize)).copied())
+-        .filter(|entry| entry.token == token)
++    with_owners(|m| m.get(&(popup as isize)).copied()).filter(|entry| entry.token == token)
+ }
+ 
+ fn window_token(hwnd: HWND) -> u64 {
+Diff in \\?\F:\Y901\crates\y901-backend-win32\src\popup_surface.rs:153:
+ 
+ fn registered_keyboard_focused(hwnd: HWND, token: u64, owner: HWND) -> bool {
+     token != 0
+-        && entry_for(hwnd, token).is_some_and(|entry| {
+-            entry.owner == owner as isize && entry.keyboard_focused
+-        })
++        && entry_for(hwnd, token)
++            .is_some_and(|entry| entry.owner == owner as isize && entry.keyboard_focused)
+ }
+ 
+ fn update_keyboard_focus_state(popup: HWND, owner: HWND, token: u64, focused: bool) -> bool {
+Diff in \\?\F:\Y901\crates\y901-backend-win32\src\popup_surface.rs:274:
+ 
+ fn effective_keyboard_focused(hwnd: HWND) -> bool {
+     let token = window_token(hwnd);
+-    let registered = token != 0
+-        && entry_for(hwnd, token).is_some_and(|entry| {
+-            entry.keyboard_focused
+-        });
++    let registered =
++        token != 0 && entry_for(hwnd, token).is_some_and(|entry| entry.keyboard_focused);
+     mouse_activation_decision(
+         registered,
+         has_no_activate(hwnd),

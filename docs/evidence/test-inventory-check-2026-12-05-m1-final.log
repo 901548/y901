@@ -1,0 +1,6 @@
+=== check-test-inventory.ps1 -Update ===
+[inv] wrote 221 binaries / 2040 tests to test-inventory.txt
+INVENTORY_UPDATE_EXIT=0
+=== check-test-inventory.ps1 (verify, no -Update) ===
+[inv] ok: 221 binaries match test-inventory.txt (parse check: sum=2040 == listed=2040)
+INVENTORY_VERIFY_EXIT=0

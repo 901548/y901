@@ -1,0 +1,7 @@
+[test-gate-release-output] ok: normal dev-profile output -> Ok=True
+[test-gate-release-output] ok: DEV stale conclusion -> Ok=False
+[test-gate-release-output] ok: CACHED conclusion -> Ok=False
+[test-gate-release-output] ok: not-releasable conclusion -> Ok=False
+[test-gate-release-output] ok: exit 2 even with GATE OK text -> Ok=False
+[test-gate-release-output] ok: trailing output after GATE OK -> Ok=False
+[test-gate-release-output] ok: 6 cases

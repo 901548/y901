@@ -1,0 +1,43 @@
+# X11 WSLg Mesa D3D12 crash root cause (2026-12-06)
+#
+# Source failure evidence:
+#   docs/evidence/cross-platform/linux-verify-2026-12-06-wslg-fail.log
+#
+# Symptom without LIBGL_ALWAYS_SOFTWARE=1:
+# The X11 targets reached their tests on Xvfb, then the test process exited
+# with signal 11 (SIGSEGV). This was reproduced in the full workspace run:
+#
+# error: 3 targets failed:
+#     `-p y901-backend-x11 --test gpu_scene_x11`
+#     `-p y901-backend-x11 --test protocol_and_resize`
+#     `-p y901-backend-x11 --test real_window`
+# EXIT_FULL_WORKSPACE=101
+#
+# The dedicated REAL_WINDOW step in the same log shows test output followed by
+# a process-level crash rather than a Rust test failure:
+#
+# test external_destroy_forces_close_without_asking_host ... ok
+# error: test failed, to rerun pass `-p y901-backend-x11 --test real_window`
+# Caused by:
+#   process didn't exit successfully:
+#   `/tmp/y901-linux-final/debug/deps/real_window-568373ce5bd7edae`
+#   (signal: 11, SIGSEGV: invalid memory reference)
+# EXIT_REAL_WINDOW=101
+#
+# Diagnostic rerun with software rendering:
+#   docs/evidence/cross-platform/x11-llvmpipe-diagnostic-2026-12-06.log
+#
+# LIBGL_ALWAYS_SOFTWARE=1 selects Mesa llvmpipe:
+#   renderer=llvmpipe (LLVM 15.0.7, 256 bits)
+#
+# The same three targets then pass:
+#   real_window:           53 passed, 2 ignored, 0 failed, exit 0
+#   protocol_and_resize:   10 passed, 0 failed, exit 0
+#   gpu_scene_x11:          4 passed, 0 failed, exit 0
+#   DIAG_EXITS real_window=0 protocol_and_resize=0 gpu_scene_x11=0
+#
+# Conclusion: the pre-existing crashes are specific to the WSLg Mesa D3D12
+# graphics path during process/test teardown. For release verification on this
+# host, run the canonical wrapper with LIBGL_ALWAYS_SOFTWARE=1. This conclusion
+# does not relax the separate product-test requirements; the complete verify
+# must still finish with all EXIT_*=0, SKIP_COUNT=0, and LINUX VERIFY: OK.

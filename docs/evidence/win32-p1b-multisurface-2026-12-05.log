@@ -1,0 +1,130 @@
+# Win32 P1b multi-surface evidence (2026-12-05)
+
+Scope: crates/y901-backend-win32/src/window.rs, src/popup_surface.rs, tests/native_popup_win32.rs
+Target dir: F:\Y901\target\agent-win32-p1b
+
+Static checks: cargo fmt --all -- --check = PASS; cargo clippy -p y901-backend-win32 --features shaping --all-targets --offline -- -D warnings = PASS.
+Win32 shaping full default: 240 passed / 0 failed / 53 ignored / 36 targets.
+
+Final command:
+cargo test -p y901-backend-win32 --features shaping --test native_popup_win32 --offline -- --ignored --nocapture --test-threads=1
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.74s
+     Running tests\native_popup_win32.rs (target\agent-win32-p1b\debug\deps\native_popup_win32-6ad3c00a8576fa48.exe)
+
+running 14 tests
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层表面不可用，回退窗口内 Overlay：创建原生弹层 top 失败：注入的原生弹层创建失败：top
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层表面不可用，回退窗口内 Overlay：更新原生弹层 top 几何失败：注入的原生弹层几何更新失败：top
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层表面不可用，回退窗口内 Overlay：渲染原生弹层 top 失败：注入的原生弹层渲染失败：top
+test native_popup_create_geometry_or_render_failure_falls_back_whole_stack ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_external_deactivation_closes_after_popup_takes_activation ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层表面不可用，回退窗口内 Overlay：原生弹层 external-destroy 在重建后又失效，整栈拒绝继续重建
+test native_popup_external_destroy_rebuilds_at_most_once_then_falls_back ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层表面不可用，回退窗口内 Overlay：原生弹层 middle 在重建后又失效，整栈拒绝继续重建
+test native_popup_external_destroy_rebuilds_only_the_lost_layer_once ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_keyboard_focus_and_ime_route_to_owner ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层表面不可用，回退窗口内 Overlay：原生弹层 focus-permanent 获取键盘焦点出现永久错误：注入的永久焦点同步失败
+test native_popup_permanent_focus_failure_discards_surface_and_falls_back ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_single_surface_is_stable_until_the_only_layer_closes ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_stack_hosts_contiguous_multi_native_layers ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_three_layers_z_order_focus_ime_and_incremental_close ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层 focus-retry 获取键盘焦点暂时失败，保留表面重试：注入的 SetFocus(原生弹层) 失败
+test native_popup_transient_set_focus_failure_retains_surface_and_retries ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 原生弹层 style-retry 获取键盘焦点暂时失败，保留表面重试：注入的 SetWindowPos(SWP_FRAMECHANGED) 刷新失败
+test native_popup_transient_style_failure_retains_surface_and_retries ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_window_geometry_input_focus_and_cleanup ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+test native_popup_wm_close_requests_tree_dismiss_and_cleans_surface ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 3.55s
+
+
+Earlier ignored run (pre-guard, retained for history): 14 passed / 0 failed / 0 ignored / 1 filtered out.
+
+Post-guard final rerun (latest working tree):
+
+- Full Win32 shaping: `240 passed / 0 failed / 53 ignored / 36 targets`
+  - Log: `F:\Y901\target\p1b-win32-all-final.log`
+  - Lib subset: `141 passed / 0 failed / 2 ignored`
+  - Native popup default: `1 passed / 0 failed / 14 ignored`
+- Native popup ignored matrix, latest code:
+  - Command: `cargo test -p y901-backend-win32 --features shaping --test native_popup_win32 --offline -- --ignored --nocapture --test-threads=1`
+  - Result: `14 passed / 0 failed / 0 ignored / 1 filtered out`
+  - Log: `F:\Y901\target\p1b-native-ignored-final.log`
+- Clippy: `cargo clippy -p y901-backend-win32 --features shaping --all-targets --offline -- -D warnings` = PASS
+  - Log: `F:\Y901\target\p1b-clippy-final2.log`
+- Formatting: `cargo fmt -p y901-backend-win32 -- --check` = PASS;
+  `cargo fmt --all -- --check` = PASS
+- Whitespace: `git diff --check` = PASS (existing CRLF warnings only)
+
+Coverage confirmed by the latest real-window ignored run:
+
+- Two and three contiguous native layers are hosted simultaneously, with distinct HWND/token per layer.
+- Bottom-to-top z-order is established by explicit restack; stable frames reuse tokens.
+- Incremental top/middle/bottom close destroys only the closed layer; focus follows the stack.
+- IME target uses the focus-owner popup HWND, owner-local coordinates, and generation checks.
+- External destroy rebuilds only the lost layer once; a second loss of that layer falls back whole-stack.
+- Create, geometry, and render injection failures clear all surfaces and fall back to in-window Overlay.
+- Focus/pointer ownership and transient/permanent focus failure behavior are covered.
+
+No commit, tag, or push was performed.

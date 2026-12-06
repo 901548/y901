@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Y901 app template</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #0e0e14;
+    }
+
+    #y901-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      background: #0e0e14;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="800" height="600"></canvas>
+  <script type="module">
+    import init, { start } from './pkg/y901_app_template.js';
+
+    async function boot() {
+      await init({ module_or_path: './pkg/y901_app_template_bg.wasm' });
+      start();
+    }
+
+    boot().catch((error) => {
+      console.error('[y901 template] failed to start', error);
+    });
+  </script>
+</body>
+</html>

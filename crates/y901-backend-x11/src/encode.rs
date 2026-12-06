@@ -4,6 +4,13 @@
 
 use crate::{opcode, pad4, push_padded, put_u16, put_u32, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 
+/// `QueryTree` 的 core 协议 opcode。
+///
+/// 这里刻意不复用 `crate::opcode`：该模块由 crate 根维护，P1b 的写集只覆盖
+/// 本文件；固定协议值 15 是 X11 core 规范的一部分，和本文件其它自包含的
+/// wire 编码一样，避免把本切片的实现细节扩散到公共模块。
+const QUERY_TREE_OPCODE: u8 = 15;
+
 /// 窗口类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowClass {
@@ -387,6 +394,19 @@ pub fn encode_translate_coordinates(
     out
 }
 
+/// 编码 `QueryPointer`（opcode 38）。固定 8 字节（length = 2）。
+///
+/// 用途：窗口移动/缩放后，客户端不一定还能收到 `MotionNotify`；必须主动向
+/// 服务器查询指针当前位置，再把 `win_x/win_y` 当作新的客户区坐标。
+pub fn encode_query_pointer(window: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(opcode::QUERY_POINTER);
+    out.push(0);
+    put_u16(&mut out, 2);
+    put_u32(&mut out, window);
+    out
+}
+
 /// 编码 `NoOperation`（opcode 127）。服务端什么也不做，也不回应。
 pub fn encode_no_operation() -> Vec<u8> {
     vec![opcode::NO_OPERATION, 0, 1, 0]
@@ -471,7 +491,21 @@ pub fn encode_destroy_window(wid: u32) -> Vec<u8> {
     out
 }
 
+/// 编码 `QueryTree`（opcode 15）。固定 8 字节。
+pub fn encode_query_tree(wid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(QUERY_TREE_OPCODE);
+    out.push(0);
+    put_u16(&mut out, 2);
+    put_u32(&mut out, wid);
+    out
+}
+
 /// `ConfigureWindow` 的属性位。
+///
+/// 位值来自 X11 core 协议：Sibling 是 bit 5（`0x20`），StackMode 是
+/// bit 6（`0x40`）。`0x80` 不是合法的 ConfigureWindow value-mask 位，
+/// 发出去会让真实 X server 返回 `BadValue`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigureMask {
     /// x 坐标（bit 0）
@@ -484,6 +518,42 @@ pub enum ConfigureMask {
     Height = 1 << 3,
     /// 边框宽（bit 4）
     BorderWidth = 1 << 4,
+    /// 兄弟窗口（bit 5）
+    Sibling = 1 << 5,
+    /// 堆叠方式（bit 6）
+    StackMode = 1 << 6,
+}
+
+/// `ConfigureWindow` 的堆叠方式（X11 `StackMode` 值）。
+///
+/// 与 `ConfigureMask::StackMode` 配对使用；调用方不应再手写 `0..=4` 的
+/// 魔法数字。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum StackMode {
+    /// 置于兄弟窗口之上（= 0）
+    Above = 0,
+    /// 置于兄弟窗口之下（= 1）
+    Below = 1,
+    /// 如果当前被遮挡则置顶（= 2）
+    TopIf = 2,
+    /// 如果当前遮挡了兄弟窗口则置底（= 3）
+    BottomIf = 3,
+    /// 根据当前遮挡关系取 Above/Below 的反向（= 4）
+    Opposite = 4,
+}
+
+impl StackMode {
+    /// 返回 X11 协议中的 wire value。
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+impl From<StackMode> for u32 {
+    fn from(mode: StackMode) -> Self {
+        mode.as_u32()
+    }
 }
 
 /// 编码 `ConfigureWindow`（opcode 12）。length = 3 + n。
@@ -937,7 +1007,7 @@ pub fn encode_open_font(fid: u32, name: &[u8]) -> Vec<u8> {
 /// 0   : opcode 94         1   : unused
 /// 2-3 : length = 8
 /// 4-7 : cid               8-11: source font
-/// 12-13: source char      14-17: mask font（FONT，4 字节）
+/// 12-15: mask font        16-17: source char
 /// 18-19: mask char        20-21: fore red
 /// 22-23: fore green       24-25: fore blue
 /// 26-27: back red         28-29: back green
@@ -962,8 +1032,8 @@ pub fn encode_create_glyph_cursor(
     put_u16(&mut out, 8);
     put_u32(&mut out, cid);
     put_u32(&mut out, source_font);
-    put_u16(&mut out, source_char);
     put_u32(&mut out, mask_font);
+    put_u16(&mut out, source_char);
     put_u16(&mut out, mask_char);
     put_u16(&mut out, fore.0);
     put_u16(&mut out, fore.1);
@@ -971,7 +1041,8 @@ pub fn encode_create_glyph_cursor(
     put_u16(&mut out, back.0);
     put_u16(&mut out, back.1);
     put_u16(&mut out, back.2);
-    // 总长 = 4(头) + 4(cid) + 4(font) + 2(char) + 4(mask font) + 2(mask char) + 12(颜色) = 32 字节 = 8 单位
+    // 总长 = 4(头) + 4(cid) + 4(source font) + 4(mask font) + 2(source char)
+    //      + 2(mask char) + 12(颜色) = 32 字节 = 8 单位
     out
 }
 
@@ -1145,6 +1216,62 @@ mod length_guard_tests {
         assert_eq!(u16::from_le_bytes([pkt[4], pkt[5]]), name.len() as u16);
     }
 
+    #[test]
+    fn query_tree_layout_is_exact() {
+        let pkt = encode_query_tree(0x1122_3344);
+        assert_eq!(pkt.len(), 8);
+        assert_eq!(pkt[0], QUERY_TREE_OPCODE);
+        assert_eq!(&pkt[2..4], &[2, 0]);
+        assert_eq!(&pkt[4..8], &[0x44, 0x33, 0x22, 0x11]);
+    }
+
+    /// `CreateGlyphCursor` 的顺序容易写反：mask font 在 source char 之前。
+    #[test]
+    fn create_glyph_cursor_layout_is_exact() {
+        let pkt = encode_create_glyph_cursor(
+            0x1020_3040,
+            0x5060_7080,
+            0x1234,
+            0x90A0_B0C0,
+            0x5678,
+            (0x1122, 0x3344, 0x5566),
+            (0x7788, 0x99AA, 0xBBCC),
+        );
+        assert_eq!(pkt.len(), 32);
+        assert_eq!(pkt[0], opcode::CREATE_GLYPH_CURSOR);
+        assert_eq!(pkt[1], 0);
+        assert_eq!(&pkt[2..4], &[8, 0], "length = 8");
+        assert_eq!(&pkt[4..8], &[0x40, 0x30, 0x20, 0x10], "cid");
+        assert_eq!(
+            &pkt[8..12],
+            &[0x80, 0x70, 0x60, 0x50],
+            "source font 位于 8..12"
+        );
+        assert_eq!(
+            &pkt[12..16],
+            &[0xC0, 0xB0, 0xA0, 0x90],
+            "mask font 位于 12..16"
+        );
+        assert_eq!(&pkt[16..18], &[0x34, 0x12], "source char 位于 16..18");
+        assert_eq!(&pkt[18..20], &[0x78, 0x56], "mask char 位于 18..20");
+        assert_eq!(
+            &pkt[20..32],
+            &[0x22, 0x11, 0x44, 0x33, 0x66, 0x55, 0x88, 0x77, 0xAA, 0x99, 0xCC, 0xBB],
+            "前景/背景颜色必须紧跟在 mask char 后"
+        );
+    }
+
+    /// `QueryPointer` 是固定 8 字节请求；窗口 ID 错位会查询到错误窗口。
+    #[test]
+    fn query_pointer_layout_is_exact() {
+        let pkt = encode_query_pointer(0x1234_5678);
+        assert_eq!(pkt.len(), 8);
+        assert_eq!(pkt[0], opcode::QUERY_POINTER);
+        assert_eq!(pkt[1], 0);
+        assert_eq!(&pkt[2..4], &[2, 0], "length = 2");
+        assert_eq!(&pkt[4..8], &[0x78, 0x56, 0x34, 0x12], "window");
+    }
+
     /// 指针抓取是固定布局：任何一个字段错位，服务器都会抓错窗口或等待错误模式。
     #[test]
     fn grab_pointer_layout_is_exact() {
@@ -1223,5 +1350,99 @@ mod length_guard_tests {
             depth: 24,
             data: &vec![0u8; PUT_IMAGE_MAX_BYTES + 4],
         });
+    }
+}
+
+#[cfg(test)]
+mod configure_window_tests {
+    use super::*;
+
+    fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+    }
+
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    }
+
+    #[test]
+    fn stack_mode_values_match_x11_protocol() {
+        assert_eq!(StackMode::Above.as_u32(), 0);
+        assert_eq!(StackMode::Below.as_u32(), 1);
+        assert_eq!(StackMode::TopIf.as_u32(), 2);
+        assert_eq!(StackMode::BottomIf.as_u32(), 3);
+        assert_eq!(StackMode::Opposite.as_u32(), 4);
+        assert_eq!(u32::from(StackMode::Opposite), 4);
+    }
+
+    #[test]
+    fn configure_stack_mode_only_has_exact_layout() {
+        let wid = 0x1234_5678;
+        let pkt = encode_configure_window(
+            wid,
+            &[(ConfigureMask::StackMode, StackMode::Above.as_u32())],
+        );
+
+        assert_eq!(pkt.len(), 16);
+        assert_eq!(pkt[0], opcode::CONFIGURE_WINDOW);
+        assert_eq!(pkt[1], 0);
+        assert_eq!(u16_at(&pkt, 2), 4, "length = 3 + 1");
+        assert_eq!(u32_at(&pkt, 4), wid, "window");
+        assert_eq!(u32_at(&pkt, 8), 0x40, "StackMode 是 bit 6");
+        assert_eq!(u32_at(&pkt, 12), 0, "Above = 0");
+    }
+
+    #[test]
+    fn configure_stack_mode_and_sibling_are_mask_sorted() {
+        let wid = 0x1234_5678;
+        let sibling = 0x0BAD_F00D;
+        let pkt = encode_configure_window(
+            wid,
+            &[
+                (ConfigureMask::StackMode, StackMode::Below.as_u32()),
+                (ConfigureMask::Sibling, sibling),
+            ],
+        );
+
+        assert_eq!(pkt.len(), 20);
+        assert_eq!(pkt[0], opcode::CONFIGURE_WINDOW);
+        assert_eq!(pkt[1], 0);
+        assert_eq!(u16_at(&pkt, 2), 5, "length = 3 + 2");
+        assert_eq!(u32_at(&pkt, 4), wid, "window");
+        assert_eq!(u32_at(&pkt, 8), 0x60, "Sibling=0x20，StackMode=0x40");
+        assert_eq!(u32_at(&pkt, 12), sibling, "bit 5 的 Sibling 在前");
+        assert_eq!(u32_at(&pkt, 16), 1, "bit 6 的 StackMode 在后");
+    }
+
+    #[test]
+    fn configure_geometry_sorting_and_length_are_unchanged() {
+        let wid = 0x1234_5678;
+        let pkt = encode_configure_window(
+            wid,
+            &[
+                (ConfigureMask::Height, 0x4444_4444),
+                (ConfigureMask::X, 0x1111_1111),
+                (ConfigureMask::BorderWidth, 0x5555_5555),
+                (ConfigureMask::Width, 0x3333_3333),
+                (ConfigureMask::Y, 0x2222_2222),
+            ],
+        );
+
+        assert_eq!(pkt.len(), 32);
+        assert_eq!(pkt[0], opcode::CONFIGURE_WINDOW);
+        assert_eq!(pkt[1], 0);
+        assert_eq!(u16_at(&pkt, 2), 8, "length = 3 + 5");
+        assert_eq!(u32_at(&pkt, 4), wid, "window");
+        assert_eq!(u32_at(&pkt, 8), 0x1F, "五个几何属性位");
+        assert_eq!(u32_at(&pkt, 12), 0x1111_1111, "X 先于 Y");
+        assert_eq!(u32_at(&pkt, 16), 0x2222_2222, "Y 先于 Width");
+        assert_eq!(u32_at(&pkt, 20), 0x3333_3333, "Width 先于 Height");
+        assert_eq!(u32_at(&pkt, 24), 0x4444_4444, "Height 先于 BorderWidth");
+        assert_eq!(u32_at(&pkt, 28), 0x5555_5555, "BorderWidth 最后");
     }
 }

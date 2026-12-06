@@ -1,0 +1,214 @@
+=== targeted x11 stack encode 2026-12-05 20:19:32 ===
+### cargo fmt --all -- --check
+Diff in \\?\F:\Y901\crates\y901-render\src\text\layout.rs:588:
+             "\u{AC00}\u{11A8}",
+             "\u{AC01}\u{11A8}",
+         ] {
+-            assert!(needs_shaping(text), "Hangul conjoining 序列必须 shaping：{text:?}");
++            assert!(
++                needs_shaping(text),
++                "Hangul conjoining 序列必须 shaping：{text:?}"
++            );
+         }
+         assert!(
+             !needs_shaping("\u{AC00}\u{AC01}"),
+Diff in \\?\F:\Y901\crates\y901-ui\tests\unicode_cluster_integrity.rs:80:
+ #[test]
+ fn hangul_conjoining_jamo_sequences_are_single_clusters() {
+     let sequences = [
+-        "\u{1100}\u{1161}",             // L + V
+-        "\u{1100}\u{1161}\u{11A8}",     // L + V + T
+-        "\u{AC00}\u{11A8}",             // LV + T
+-        "\u{AC01}\u{11A8}",             // LVT + T
++        "\u{1100}\u{1161}",         // L + V
++        "\u{1100}\u{1161}\u{11A8}", // L + V + T
++        "\u{AC00}\u{11A8}",         // LV + T
++        "\u{AC01}\u{11A8}",         // LVT + T
+     ];
+     for text in sequences {
+         assert!(
+FMT_EXIT=1
+### rustfmt --check crates/y901-backend-x11/src/encode.rs
+RUSTFMT_ENCODE_EXIT=0
+### cargo test -p y901-backend-x11 --offline --lib
+   Compiling unicode-width v0.2.3
+   Compiling web-time v1.1.0
+   Compiling ttf-parser v0.25.1
+   Compiling y901-core v0.11.0 (F:\Y901\crates\y901-core)
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+   Compiling unicode-script v0.5.9
+   Compiling unicode-bidi v0.3.18
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+   Compiling y901-backend-x11 v0.11.0 (F:\Y901\crates\y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.37s
+     Running unittests src\lib.rs (target\agent-x11-stack\debug\deps\y901_backend_x11-d7d9638319381d15.exe)
+
+running 33 tests
+test decode::tests::focus_events_preserve_direction_and_window ... ok
+test decode::tests::selection_notify_fields_match_the_x11_layout ... ok
+test encode::configure_window_tests::configure_stack_mode_and_sibling_are_mask_sorted ... ok
+test encode::configure_window_tests::configure_geometry_sorting_and_length_are_unchanged ... FAILED
+test encode::configure_window_tests::configure_stack_mode_only_has_exact_layout ... ok
+test encode::configure_window_tests::stack_mode_values_match_x11_protocol ... ok
+test encode::length_guard_tests::change_property_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::create_glyph_cursor_layout_is_exact ... ok
+test encode::length_guard_tests::grab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::grab_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::intern_atom_field_layout_is_consistent ... ok
+test encode::length_guard_tests::max_request_bytes_matches_protocol_limit ... ok
+test encode::length_guard_tests::over_limit_request_panics_in_debug - should panic ... ok
+test encode::length_guard_tests::put_image_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::query_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_pointer_layout_is_exact ... ok
+test xdnd::tests::enter_reports_source_version_and_type_list_flag ... ok
+test xdnd::tests::accepts_localhost_host_form ... ok
+test xdnd::tests::enter_without_type_list_keeps_inline_types ... ok
+test xdnd::tests::finished_failure_sets_zero ... ok
+test xdnd::tests::finished_reports_success_and_action ... ok
+test xdnd::tests::garbage_input_yields_nothing_and_never_panics ... ok
+test xdnd::tests::inline_types_drop_zero_slots ... ok
+test xdnd::tests::parses_crlf_separated_file_uris ... ok
+test xdnd::tests::parses_with_lf_only_and_comments ... ok
+test xdnd::tests::percent_decode_handles_utf8_and_plus ... ok
+test xdnd::tests::percent_decode_keeps_invalid_sequences ... ok
+test xdnd::tests::rejects_remote_hosts_and_non_file_uris ... ok
+test xdnd::tests::status_encodes_accept_and_rect ... ok
+test xdnd::tests::status_reject_clears_accept_flag ... ok
+test xdnd::tests::status_without_rect_only_sets_accept_flag ... ok
+test xdnd::tests::supports_uri_list_matches_exact_atom ... ok
+
+failures:
+
+---- encode::configure_window_tests::configure_geometry_sorting_and_length_are_unchanged stdout ----
+
+thread 'encode::configure_window_tests::configure_geometry_sorting_and_length_are_unchanged' (102056) panicked at crates\y901-backend-x11\src\encode.rs:1410:9:
+assertion `left == right` failed
+  left: 32
+ right: 44
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    encode::configure_window_tests::configure_geometry_sorting_and_length_are_unchanged
+
+test result: FAILED. 32 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p y901-backend-x11 --lib`
+TEST_EXIT=101
+### rerun cargo test -p y901-backend-x11 --offline --lib
+   Compiling y901-backend-x11 v0.11.0 (F:\Y901\crates\y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.76s
+     Running unittests src\lib.rs (target\agent-x11-stack\debug\deps\y901_backend_x11-d7d9638319381d15.exe)
+
+running 33 tests
+test decode::tests::focus_events_preserve_direction_and_window ... ok
+test decode::tests::selection_notify_fields_match_the_x11_layout ... ok
+test encode::configure_window_tests::configure_geometry_sorting_and_length_are_unchanged ... ok
+test encode::configure_window_tests::configure_stack_mode_and_sibling_are_mask_sorted ... ok
+test encode::configure_window_tests::configure_stack_mode_only_has_exact_layout ... ok
+test encode::configure_window_tests::stack_mode_values_match_x11_protocol ... ok
+test encode::length_guard_tests::change_property_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::create_glyph_cursor_layout_is_exact ... ok
+test encode::length_guard_tests::grab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::intern_atom_field_layout_is_consistent ... ok
+test encode::length_guard_tests::grab_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::over_limit_request_panics_in_debug - should panic ... ok
+test encode::length_guard_tests::max_request_bytes_matches_protocol_limit ... ok
+test encode::length_guard_tests::put_image_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::query_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_pointer_layout_is_exact ... ok
+test xdnd::tests::accepts_localhost_host_form ... ok
+test xdnd::tests::enter_without_type_list_keeps_inline_types ... ok
+test xdnd::tests::enter_reports_source_version_and_type_list_flag ... ok
+test xdnd::tests::finished_failure_sets_zero ... ok
+test xdnd::tests::finished_reports_success_and_action ... ok
+test xdnd::tests::garbage_input_yields_nothing_and_never_panics ... ok
+test xdnd::tests::inline_types_drop_zero_slots ... ok
+test xdnd::tests::parses_crlf_separated_file_uris ... ok
+test xdnd::tests::parses_with_lf_only_and_comments ... ok
+test xdnd::tests::percent_decode_handles_utf8_and_plus ... ok
+test xdnd::tests::percent_decode_keeps_invalid_sequences ... ok
+test xdnd::tests::rejects_remote_hosts_and_non_file_uris ... ok
+test xdnd::tests::status_encodes_accept_and_rect ... ok
+test xdnd::tests::status_reject_clears_accept_flag ... ok
+test xdnd::tests::supports_uri_list_matches_exact_atom ... ok
+test xdnd::tests::status_without_rect_only_sets_accept_flag ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+TEST_RERUN_EXIT=0
+### cargo clippy -p y901-backend-x11 --all-targets --offline -- -D warnings
+    Checking unicode-width v0.2.3
+    Checking web-time v1.1.0
+    Checking unicode-bidi v0.3.18
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Checking ttf-parser v0.25.1
+error: manual implementation of `.is_multiple_of()`
+  --> crates\y901-ui\src\cluster.rs:71:39
+   |
+71 |     (0xAC00..=0xD7A3).contains(&c) && (c - 0xAC00) % 28 == 0
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `(c - 0xAC00).is_multiple_of(28)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.92.0/index.html#manual_is_multiple_of
+   = note: `-D clippy::manual-is-multiple-of` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(clippy::manual_is_multiple_of)]`
+
+error: manual implementation of `.is_multiple_of()`
+  --> crates\y901-ui\src\cluster.rs:77:39
+   |
+77 |     (0xAC00..=0xD7A3).contains(&c) && (c - 0xAC00) % 28 != 0
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!(c - 0xAC00).is_multiple_of(28)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.92.0/index.html#manual_is_multiple_of
+
+    Checking unicode-script v0.5.9
+error: could not compile `y901-ui` (lib) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+CLIPPY_EXIT=101
+### cargo clippy -p y901-backend-x11 --all-targets --offline --no-deps -- -D warnings
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Checking y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+    Checking y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Checking y901-backend-x11 v0.11.0 (F:\Y901\crates\y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.14s
+CLIPPY_NODEPS_EXIT=0
+### final cargo fmt --all -- --check
+FINAL_FMT_EXIT=0
+### final rustfmt --check crates/y901-backend-x11/src/encode.rs
+FINAL_RUSTFMT_ENCODE_EXIT=0
+### final exact clippy
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+error: manual implementation of `.is_multiple_of()`
+  --> crates\y901-ui\src\cluster.rs:71:39
+   |
+71 |     (0xAC00..=0xD7A3).contains(&c) && (c - 0xAC00) % 28 == 0
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `(c - 0xAC00).is_multiple_of(28)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.92.0/index.html#manual_is_multiple_of
+   = note: `-D clippy::manual-is-multiple-of` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(clippy::manual_is_multiple_of)]`
+
+error: manual implementation of `.is_multiple_of()`
+  --> crates\y901-ui\src\cluster.rs:77:39
+   |
+77 |     (0xAC00..=0xD7A3).contains(&c) && (c - 0xAC00) % 28 != 0
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!(c - 0xAC00).is_multiple_of(28)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.92.0/index.html#manual_is_multiple_of
+
+error: could not compile `y901-ui` (lib) due to 2 previous errors
+FINAL_EXACT_CLIPPY_EXIT=101
+SUMMARY fmt=0 rustfmt_encode=0 exact_clippy=101
+
+=== final targeted summary ===
+cargo test -p y901-backend-x11 --offline --lib: 33 passed / 0 failed / 0 ignored
+rustfmt --check crates/y901-backend-x11/src/encode.rs: EXIT 0
+cargo fmt --all -- --check: FINAL_FMT_EXIT=0
+cargo clippy -p y901-backend-x11 --all-targets --offline -- -D warnings: EXIT 101 (unrelated y901-ui/src/cluster.rs:71,77 manual_is_multiple_of)
+cargo clippy -p y901-backend-x11 --all-targets --offline --no-deps -- -D warnings: EXIT 0

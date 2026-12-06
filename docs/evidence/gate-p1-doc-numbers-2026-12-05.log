@@ -1,0 +1,25 @@
+Date: 2026-12-05
+Scope: current-state doc numbers, 0.11 frozen release snapshot, mutation coverage
+
+$ powershell -NoProfile -File scripts/sync-doc-numbers.ps1 -Check
+[sync] measured: passed=1972 failed=0 ignored=77 targets=253 include_ignored=2049 baseline=1972
+[sync] ok: doc numbers match numbers.txt (passed=1972 ignored=77)
+EXIT=0
+
+$ powershell -NoProfile -File scripts/test-doc-numbers-check.ps1
+[mutate] ok: 抓到 非加粗的 passed 漂移（README 构建块）
+[mutate] ok: 抓到 测试目标数漂移
+[mutate] ok: 抓到 表格内的 passed 漂移
+[mutate] ok: 抓到 FRAMEWORK 目标数漂移
+[mutate] ok: 抓到 HANDOFF 当前 Windows 计数漂移
+[mutate] ok: 抓到 HANDOFF 当前 Linux 计数漂移
+[mutate] ok: 抓到 PLAN 当前 include-ignored 计数漂移
+[mutate] ok: 抓到 RELEASE_NOTES 当前 main 计数漂移
+[mutate] ok: 抓到 0.11 发布快照被漂移
+[mutate] ok: 抓到 十六进制基线被当成计数（0x 被吃）
+[mutate] ok: 抓到 词内数字被当成计数（win32 → win**N**）
+[mutate] ok: 抓到 Linux 计数漂移（1908 → 1907）
+[mutate] ok: 抓到 Linux 段被写入 Windows 计数（混写行切段校验）
+[mutate] ok: 抓到 新增的无标记假计数
+[mutate] 14 条变异全部被抓到，且干净状态下不误报
+EXIT=0

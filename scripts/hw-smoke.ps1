@@ -75,8 +75,18 @@ foreach ($m in [regex]::Matches($out, 'test result: \w+\. (\d+) passed; (\d+) fa
     $failed += [int]$m.Groups[2].Value
 }
 $skips = 0
+$skipGpu = 0
+$skipNonGpu = 0
 if (Test-Path $skipLog) {
-    $skips = (Get-Content $skipLog | Where-Object { $_.Trim().StartsWith('SKIP:') } | Measure-Object).Count
+    $skipLines = @(Get-Content $skipLog | Where-Object { $_.Trim() -ne '' })
+    $malformed = @($skipLines | Where-Object { $_.Trim() -notmatch '^SKIP\[(GPU|ENV)\]:' })
+    if ($malformed.Count -gt 0) {
+        Write-Host ("[hw-smoke] FAIL: unclassified SKIP marker(s): " + ($malformed -join ' | '))
+        exit 1
+    }
+    $skips = $skipLines.Count
+    $skipGpu = @($skipLines | Where-Object { $_.Trim().StartsWith('SKIP[GPU]:') }).Count
+    $skipNonGpu = @($skipLines | Where-Object { $_.Trim().StartsWith('SKIP[ENV]:') }).Count
 }
 
 $status = if ($failed -gt 0) { 'FAIL' } elseif ($passed -eq 0) { 'NO-OP (一条都没跑到?)' } else { 'PASS' }
@@ -87,11 +97,11 @@ $summary = @(
     "| 结论 | **$status** |",
     "| passed | $passed |",
     "| failed | $failed |",
-    "| SKIP（无设备等） | $skips |",
+    "| SKIP (GPU / ENV) | $skips ($skipGpu / $skipNonGpu) |",
     "| 耗时 | ${elapsed}s |",
     '',
     '> SKIP 表示用例**主动**判定当前环境不具备条件（例如没有可用 D3D 设备），',
-    '> 它会写 `SKIP:` 到临时日志。SKIP 不等于通过，但也不等于失败——',
+    '> 它会写 `SKIP[GPU]:` 或 `SKIP[ENV]:` 到临时日志。SKIP 不等于通过，但也不等于失败——',
     '> 这条区分正是这个脚本存在的理由。',
     ''
 )

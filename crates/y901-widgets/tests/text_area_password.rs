@@ -165,10 +165,10 @@ fn password_masks_value_and_state_but_text_getter_keeps_original() {
 }
 
 #[test]
-fn password_without_label_uses_password_fallback_name() {
+fn password_without_label_keeps_name_empty() {
     let area = TextArea::new("secret").password(true).with_text("hunter2");
     let sem = Widget::semantics(&area);
-    assert_eq!(sem.label, "password");
+    assert_eq!(sem.label, "", "未显式命名时不能伪造 password label");
     assert!(!format!("{sem:?}").contains("hunter2"));
 }
 

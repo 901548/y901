@@ -304,7 +304,7 @@ fn native_hosting_uses_a_surface_only_when_the_top_popup_is_clipped() {
 }
 
 #[test]
-fn only_the_topmost_popup_can_use_the_single_native_surface() {
+fn native_suffix_includes_lower_clipped_layer_and_legacy_surface_stays_on_top() {
     let paints_a = Rc::new(Cell::new(0));
     let paints_b = Rc::new(Cell::new(0));
     let mut t = tree(PopupHosting::NativeWhenClipped);
@@ -317,8 +317,8 @@ fn only_the_topmost_popup_can_use_the_single_native_surface() {
         },
     );
 
-    assert!(!t.popups()[0].is_native(), "下层浮层不得抢占唯一表面");
-    assert!(t.popups()[1].is_native(), "最上层越界浮层应走原生表面");
+    assert!(t.popups()[0].is_native(), "底层越界层必须进入连续原生后缀");
+    assert!(t.popups()[1].is_native(), "上层浮层必须随后缀一起原生");
     assert_eq!(
         t.native_popup_surface().map(|s| s.id).as_deref(),
         Some("menu-b")
@@ -327,8 +327,8 @@ fn only_the_topmost_popup_can_use_the_single_native_surface() {
     t.render(&mut Sink {
         size: Size::new(VW, VH),
     });
-    assert_eq!(paints_a.get(), 1, "下层浮层仍应由主窗口绘制");
-    assert_eq!(paints_b.get(), 0, "最上层原生浮层不应在主窗口绘制");
+    assert_eq!(paints_a.get(), 0, "原生后缀内的下层不应由主窗口绘制");
+    assert_eq!(paints_b.get(), 0, "原生后缀内的上层不应由主窗口绘制");
 }
 
 #[test]

@@ -36,9 +36,13 @@
 |---|---|---|
 | `crates/y901-ui/tests/perf_bench.rs` | 布局 10k/50k/deep、id 长度敏感性、脏区流式与散点 | 否 |
 | `crates/y901-ui/tests/perf_alloc.rs` | 堆分配计数（独立二进制，见 §1.3） | 否 |
+| `crates/y901-ui/tests/text_alloc.rs` | `draw_char` 零分配 + 折行布局线性分配守卫（默认运行） | 否 |
+| `crates/y901-extras/tests/terminal_render_alloc.rs` | 真实终端 80×24 整帧零分配（默认运行） | 否 |
 | `crates/y901-backend-win32/tests/perf_bench.rs` | 图集 skyline、10k 实例 CPU 构建、整帧、空帧基线 | 是 |
 
-全部 `#[ignore]`，不进默认测试流程（**当轮口径**默认 824 个测试保持秒级）。
+计时基准全部 `#[ignore]`，不进默认测试流程；分配守卫
+`text_alloc` / `terminal_render_alloc` 是轻量断言，默认运行。两者刻意分开：
+计数分配器会抬高墙钟时间，不能与计时基准同进程。
 
 ### 1.2 为什么不用火焰图
 
@@ -250,6 +254,10 @@ cargo test -p y901-render --release --test dirty_strategy_bench -- --include-ign
 # 堆分配计数（独立二进制，勿混入计时）
 cargo test -p y901-ui --release --test perf_alloc -- --ignored --nocapture
 
+# 文本热路径分配守卫（默认测试，也可手动复跑）
+cargo test -p y901-ui --release --test text_alloc -- --nocapture
+cargo test -p y901-extras --release --test terminal_render_alloc -- --nocapture
+
 # 软光栅填充率 + 图集/实例提交（后者需真实 GPU）
 cargo test -p y901-backend-win32 --release --test soft_backend -- --include-ignored --nocapture soft_fill_rate
 cargo test -p y901-backend-win32 --release --test perf_bench -- --ignored --nocapture
@@ -278,15 +286,16 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -Only stats   # 打印两条 J
 | `upload` | ✅ | ➖ | ✅（含 Present） | ➖（拆成上面四段） |
 | `backend_submit` | ✅ | ➖ | ➖ | ➖ |
 | `present_blocking` | ✅ | ✅ | ➖（并入 upload） | ➖（= canvas_blit） |
-| `gpu_execute` | ⚠️ 永远 Unavailable | ➖ | ➖ | ➖ |
+| `gpu_execute` | ✅ D3D11 timestamp query | ➖ | ➖ | ➖ |
 | `compositor` | ⚠️ Unavailable | ⚠️ Unavailable | ⚠️ Unavailable | ⚠️ Unavailable |
 
 图例：✅ 可测；➖ `NotApplicable`（这个后端没有这个阶段）；⛔ `Unavailable`（存在但无法分离测量）。
 
 **三条诚实规则**（由 `RenderStats::validate()` 与 `Stage` 三态强制）：
 
-1. **测不到的阶段绝不填 0**：`gpu_execute` 在本阶段没有 timestamp query，只能是
-   `Unavailable(原因)`；填 `Measured(0)` 会被 `validate()` 拒绝；
+1. **测不到的阶段绝不填 0**：D3D11 的 `gpu_execute` 来自 timestamp/disjoint query；
+   创建失败、`GetData` 失败或时钟不连续时只能是 `Unavailable(原因)`，绝不写 0；
+   `compositor` 在所有后端仍不可测；
 2. **没有这个阶段写 `NotApplicable`**，与"本帧没走到"（`Unavailable("本帧未经过该阶段")`）区分开；
    跳过帧里所有后端阶段都必须是 `None`；
 3. **计数器同理**：`atlas_upload_bytes` 在 X11/Web/soft 上写 0 表示"确实没有这个量"，
@@ -294,6 +303,13 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -Only stats   # 打印两条 J
 
 **已知缺口（诚实记录）**：Web 侧只在 `wasm32-unknown-unknown` 上验证了编译与
 四段映射逻辑，**浏览器内的真实数字尚未采集**（本环境无浏览器）。
+
+**D3D11 `gpu_execute` 口径（2026-12-05）**：统计开启时，在第一条清屏/绘制命令前
+`Begin(disjoint)` + `End(timestamp_start)`，在主 draw + blit 后 `End(timestamp_end)` +
+`End(disjoint)`；帧末在 CPU 提交计时收口之后轮询 `GetData`（2s 上限）等待 GPU 完成。
+同步等待只存在于显式诊断模式，默认渲染路径不提交查询。GPU 与 CPU `backend_submit`
+并发，因此 `backend_stage_sum()` **排除** `gpu_execute`，避免“阶段和 > render 墙钟”
+的重复计数；GPU 值仍单独出现在 JSON 中。
 ### 6.1 2026-11-22 复测（本机，用于校准"现在还是这个数吗"）
 
 环境：Intel i7-13650HX / Windows 11 (10.0.26200) / rustc 1.92.0 / `--release`。
@@ -340,6 +356,236 @@ powershell -NoProfile -File scripts/perf-gate.ps1       # 15.4s，6/6 PASS
 
 > 为什么记这一条：`docs/PERFORMANCE.md` 里的数字都是**某次会话**的快照。
 > 没有"最近一次复测"记录时，读者无法判断这些数字还有效 —— 本节就是一个带日期的锚点。
+
+## 6.3 2026-12-06 复测：1920×1080 full/partial 帧基准（M4 第一切片）
+
+这一节记录可重复的 1920×1080 全量刷新与局部脏矩形基准。基准直接调用真实的
+`WindowBackend::render`，不经过 Runtime 的事件/布局调度；D3D11 与 SoftBackend
+分别在独立进程中运行，避免两套后端互相污染 CPU/GPU 计时。
+
+```powershell
+$env:CARGO_TARGET_DIR = 'F:\Y901\target-agent-hilbert'
+$env:CARGO_BUILD_JOBS = '1'
+$env:RUST_TEST_THREADS = '1'
+$env:Y901_PERF_FRAMES = '60'
+$env:Y901_PERF_WARMUP = '10'
+
+# D3D11：硬件优先，不设置 Y901_D3D_WARP
+cargo test -p y901-backend-win32 --test perf_frame_1080p --release --offline `
+  bench_frame_1080p_full_and_partial -- --ignored --nocapture --test-threads=1
+
+# Soft：独立进程，避免 D3D11 OnceLock 污染
+$env:Y901_FORCE_SOFT = '1'
+cargo test -p y901-backend-win32 --test perf_frame_1080p --release --offline `
+  bench_frame_1080p_full_and_partial -- --ignored --nocapture --test-threads=1
+
+# 像素/行带 parity
+Remove-Item Env:Y901_FORCE_SOFT
+cargo test -p y901-backend-win32 --test backend_parity --release --offline `
+  -- --ignored --nocapture --test-threads=1
+```
+
+固定口径：1920×1080 DIP、`Y901_TEST_DPI_SCALE=1.0`、release、`--offline`、
+60 个测量帧 + 10 个预热帧、`--test-threads=1`。本机窗口客户区高度只有 1055px，
+所以实际模式是 `fullscreen_fallback`；这不是独占全屏，也不把窗口合成器耗时算进
+基准。D3D11 的 `gpu_execute` 来自 timestamp query；`compositor` 在 D3D11 与 Soft
+都标记为 unavailable，因为 DWM 合成在 Present 返回后异步发生、没有完成回执。
+SoftBackend 的 `command_gen` 与 `cpu_raster` 在同一调用里完成，不能诚实拆分，因此
+标记为 unavailable。Soft 的 partial 帧现在只对裁剪后的脏矩形清屏、重绘并 GDI 上屏；
+`inputDirty` 与 `backendDirty` 都应落在同一小面积量级，full 帧仍保持整屏行为。
+计时进程不安装计数分配器，`allocations` 明确标记为 unavailable，而不是填 0。
+JSON 固定为 `schemaVersion=1`，保留 `backend`/`width`/`height`/`frames`/`warmup`、
+每个场景的 `inputDirty`/`backendDirty`、各阶段 `status`/`unit`/`samples`/`min`/
+`median`/`p95`/`p99`/`max`、`presentedFrames`/`skippedFrames`、计数器和
+`atlas_upload_bytes`，以及冷启动 `receipt`；不可测阶段保留三态原因，不写伪造的 0。
+
+### D3D11 final（60 帧，中位数 / p95 / p99，单位 µs）
+
+| 场景 | wall | `command_gen` | `backend_submit` | `present_blocking` | `gpu_execute` |
+|---|---:|---:|---:|---:|---:|
+| full_refresh | 6,658.8 / 8,327.3 / 34,395.9 | 409.0 / 700.0 / 930.3 | 60.0 / 108.0 / 194.7 | 188.6 / 288.1 / 934.3 | 147.5 / 6,068.2 / 11,826.2 |
+| partial_dirty | 6,645.0 / 8,058.1 / 8,226.2 | 14.0 / 21.8 / 23.8 | 17.2 / 25.2 / 26.4 | 199.4 / 281.4 / 333.6 | 65.5 / 68.6 / 70.7 |
+
+D3D11 冷启动（首帧）观测：wall 12,403.4µs、上传 1,069.3µs、20,524 bytes、
+10,366 instances。full 场景中位绘制 10,366 instances、输入/后端脏区均为
+2,073,600px；partial 场景输入脏区 19,119px，后端实际受损 19,220px（0.90%）。
+同树第二轮 full 为 6,786.4 / 8,454.1µs、`command_gen` 403.3µs，partial 为
+6,672.8 / 8,253.5µs、`command_gen` 12.3µs；两轮都在 r4 基线
+（full 6,691.9–6,816.0 / 8,269.1–8,344.8µs，`command_gen` 473.7–478.1µs）
+的 ±2.3% wall 范围内，`command_gen` 中位下降约 13.6–15.7%，没有 >10% 回退。
+
+### D3D11 `command_gen` follow-up（2026-12-06）
+
+同一 10,366 实例场景的四轮定向基准（`command_gen` 中位 / p95，单位 µs）：
+
+| 轮次 | full_refresh | partial_dirty |
+|---|---:|---:|
+| 优化前基线 | 414.5 / 545.6 | 13.9 / 15.4 |
+| scaled cache a | 248.8 / 303.4 | 10.3 / 12.2 |
+| scaled cache b | 181.5 / 233.3 | 7.5 / 9.5 |
+| scaled cache c | 190.4 / 382.2 | 8.1 / 23.2 |
+| scaled cache d | 179.8 / 261.9 | 7.5 / 9.8 |
+
+四轮 full `command_gen` 中位相对优化前基线下降 **40.0%–56.6%**，p95 下降
+**30.0%–57.2%**；实例数仍为 full 10,366、partial 52.5，受损像素仍为
+2,073,600 / 19,220px，`backend_parity` MAD 仍为 0.0086。改动只涉及命令生成：
+`D3dBackend::draw_text` 将图集边长/ascent/缩放/裁剪/不透明度/颜色/粗体提为每行一次；
+`TextEngine::glyph_at_scale` 增加 256 槽直接映射缓存，命中时跳过 `HashMap`，并在
+LRU 驱逐或图集压缩时清空，避免返回陈旧坐标。确定性守卫覆盖直接映射命中零哈希、
+驱逐清空、字段逐项等价，以及原有图集压力回归。
+
+证据：
+[`baseline`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-baseline.log) /
+[`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-baseline.json)、
+[`a`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-a.log) /
+[`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-a.json)、
+[`b`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-b.log) /
+[`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-b.json)、
+[`c`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-c.log) /
+[`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-c.json)、
+[`d`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-d.log) /
+[`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-cmdgen-scaled-cache-d.json)、
+[`parity`](evidence/performance/cmdgen-scaled-cache-parity.log)、
+[`clippy`](evidence/performance/cmdgen-scaled-cache-clippy.log)。
+
+### SoftBackend local-dirty final（60 帧，中位数 / p95 / p99，单位 µs）
+
+| 场景 | wall | `render_prepare` | `cpu_raster` | `present_blocking` |
+|---|---:|---:|---:|---:|
+| full_refresh | 5,185.5 / 5,892.3 / 6,826.0 | 354.9 / 574.0 / 656.0 | 3,894.7 / 4,367.8 / 5,536.5 | 795.5 / 1,398.6 / 2,186.2 |
+| partial_dirty | 53.2 / 59.4 / 924.9 | 3.8 / 5.0 / 8.7 | 29.1 / 32.0 / 39.6 | 19.6 / 25.8 / 890.7 |
+
+SoftBackend 的 `command_gen` 合并进 CPU 光栅，`backend_submit`/`gpu_execute` 为
+not-applicable，`upload` 为 unavailable；这些状态都保留在 JSON 中。partial 场景的
+输入脏区是 **19,119px**，后端实际受损 **19,220px（0.93%）**，且
+`fullViewportFrames=0`。相对上一轮 Soft final（partial
+4,654.1 / 5,516.7µs、damaged 2,073,600px），wall 中位下降 **98.9%**，
+p95 下降 **98.9%**；full_refresh 仍为整屏受损 2,073,600px，wall 与 CPU 光栅
+保持同量级，证明局部化没有改变 full 语义。
+
+Win32 forced-soft 的确定性回归同时断言：partial 受损面积显著小于 full、
+partial 帧缓冲与同状态 full refresh 逐字节一致、静态帧 `Skipped` 且像素不变；
+局部 GDI 源行偏移另有内存 DC 单元测试，防 top-down DIB 的 `ySrc` 回退。
+
+### Backend parity
+
+`backend_parity::d3d_and_soft_agree_on_ink_rows` 在同一工作树通过：D3D 行带
+`[(18,32),(62,77),(111,122),(132,136)]`，CPU 行带前三段完全一致，最后的缩放
+mip 行 `(133,135)` 在允许的 ±1px 内；墨量比在 `[0.4, 2.5]` 内，逐像素
+MAD = **0.0086**（阈值 0.25）。
+
+`-Strict` 会同时检查结构/收据和本机预算：D3D11 full 的 wall p95/p99 分别为
+30ms/60ms，partial 为 20ms/40ms；`command_gen` p95 预算 full 10ms、partial 3ms，
+其余阶段按 CPU/GPU/Present 分项设预算；Soft 的 wall p95/p99 为 25ms/50ms。
+这些数字来自本机多轮实测并留了约 2 倍余量，用于抓数量级回退或空跑，不是跨机器
+性能承诺。脚本退出码：0 = 结构/严格预算通过，1 = 数据或阈值失败，2 = 构建/运行/
+捕获失败；不能用 2 冒充 PASS。
+
+最终回归证据（2026-12-06，工作树合流后；直接 cargo，未改脚本 jobs 设置）：
+
+- [`D3D11 log`](evidence/performance/perf-frame-1080p-2026-12-06-final-d3d11.log) /
+  [`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-final-d3d11.json)
+- [`D3D11 第二轮 log`](evidence/performance/perf-frame-1080p-2026-12-06-final-d3d11-b.log) /
+  [`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-final-d3d11-b.json)
+- [`Soft log`](evidence/performance/perf-frame-1080p-2026-12-06-final-soft.log) /
+  [`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-final-soft.json)
+- [`Soft 稳定轮 log`](evidence/performance/perf-frame-1080p-2026-12-06-final-soft-b.log) /
+  [`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-final-soft-b.json)
+- [`Soft 第三轮 log`](evidence/performance/perf-frame-1080p-2026-12-06-final-soft-c.log) /
+  [`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-final-soft-c.json)
+- [`Soft local-dirty log`](evidence/performance/perf-frame-1080p-2026-12-06-soft-local-dirty.log) /
+  [`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-soft-local-dirty.json)
+- [`parity log`](evidence/performance/perf-frame-1080p-2026-12-06-final-parity.log)
+
+历史对照：r4 只落了 D3D11 证据
+([`log`](evidence/performance/perf-frame-1080p-2026-12-06-r4-opt.log) /
+[`JSON`](evidence/performance/perf-frame-1080p-2026-12-06-r4-opt-d3d11.json),
+[`第二轮`](evidence/performance/perf-frame-1080p-2026-12-06-r4-opt-b.log));
+Soft 跨版本对照使用 r3
+([`log`](evidence/performance/perf-frame-1080p-2026-12-06-r3.log) /
+[`D3D11 JSON`](evidence/performance/perf-frame-1080p-2026-12-06-r3-d3d11.json) /
+[`Soft JSON`](evidence/performance/perf-frame-1080p-2026-12-06-r3-soft.json))。
+
+同日较早的 [`r2` 日志](evidence/performance/perf-frame-1080p-2026-12-06-r2.log)
+是**捕获层失败**（Windows PowerShell 默认宽度折行超长 `PERF_FRAME_JSON`，导致
+JSON 解析失败），不是性能 PASS；该日志保留原样作为审计证据。脚本已改为临时
+stdout/stderr 文件捕获，完整原始构建/运行输出仍写入日志，r3 从该失败状态重新
+跑出结果，没有改写 r2 的失败结论（`HARNESS ERROR/RUN UNAVAILABLE`）。
+
+## 6.4 帧时分布与图集压力字段统一（2026-12-06）
+
+`Y901_PROFILE=1` 不再只打印人类可读文本；每次 2 秒窗口还会输出一行
+`Y901_PROFILE_JSON=`，字段使用与 `RenderStats` 一致的 snake_case：
+
+```json
+{"schema_version":1,"samples":20,"window_frames":20,
+ "p50_us":465,"p95_us":1076,"p99_us":11905,"max_us":11905,
+ "max_frame":{"had_work":false,"need_layout":false,"presented":true,
+  "total_frame":11905,"present_stage":null,"present_stage_us":null,
+  "present_stage.unavailable":"后端未上报可分离的上屏等价阶段"}}
+```
+
+口径规则：
+
+- `p50_us` / `p95_us` / `p99_us` / `max_us` 是**当前报告窗口**的帧工作耗时；
+- `max_frame.total_frame` 与 `RenderStats.stages.total_frame` 同名同义；
+- `present_stage` 只在后端真实上报上屏等价阶段时出现：原生为
+  `present_blocking`，Web 为 `canvas_blit`；没有可用阶段时输出 `null` 与
+  `present_stage.unavailable` 原因，**不写 0**；
+- `max_frame` 为空窗口时是 `null`，分位数同样为 `null`，不伪造样本。
+
+同一 schema 已接入两套调试入口：
+
+- 原生 `desktop-debug`：`DebugProbe::set_frame_stats_enabled(true)`（或
+  `native_debug --stats`）会静默采样，快照里的 `debug.profile` 与
+  `Y901_PROFILE_JSON` 相同；关闭统计立即丢弃缓冲；
+- Web：`y901_debug_set_enabled_for(instanceId, true)` 后，`debug.profile` 由
+  `FrameProfile::new_silent()` 产生，不向浏览器控制台按 2 秒刷屏。
+
+图集压力回归的阈值也收口到 `y901_render::atlas_pressure::LIMITS` 单一来源。
+`ATLAS_PRESSURE_JSON` 从 schema v1 的 camelCase 升级为 **v2 snake_case**，并新增
+与被断言实测字段同名的 `limits` 对象：
+
+```text
+ATLAS_PRESSURE_JSON={"schema_version":2,...,"max_evictions_per_frame":16,
+ "limits":{"max_evictions_per_frame":32,...}}
+```
+
+原生 `native_debug` 顶层与 Web `renderer` 对象都报告
+`atlasPressureSchemaVersion=2` / `atlasPressureLimits`。这些阈值只描述
+128×128 压力夹具的回归门限，不是运行时自适应上限。
+
+证据：
+[`profile-json-2026-12-06.log`](evidence/profile-json-2026-12-06.log)、
+[`atlas-pressure-2026-12-06-schema2.log`](evidence/performance/atlas-pressure-2026-12-06-schema2.log)、
+[`native-debug-smoke-2026-12-06-profile.log`](evidence/native-debug-smoke-2026-12-06-profile.log)、
+[`native-debug-profile-stats-2026-12-06.json`](evidence/native-debug-profile-stats-2026-12-06.json)。
+
+## 6.5 文本热路径分配守卫（2026-12-06）
+
+`draw_char` 的“栈缓冲零分配”从注释变成了可失败的默认测试。
+线程局部 `GlobalAlloc` 计数器只统计当前测试线程，默认并行运行不会互相污染：
+
+- `crates/y901-ui/tests/text_alloc.rs`：1920 次混合 ASCII / CJK / emoji
+  的默认 `draw_char`，release 实测 **0 次分配 / 0 B**；
+- `crates/y901-extras/tests/terminal_render_alloc.rs`：真实
+  `TerminalWidget` 喂入 VT 后渲染完整 80×24 帧，实测
+  `draws=661`、`fills=1`、**0 次分配**；旧结构断言继续禁止逐格
+  `to_string()`；
+- 折行布局守卫把 2k 与 8k 字符的分配次数、字节数与测量调用数放在一起比较：
+  分配 **68→226 次**、**38,661→155,099 B**、调用 **2,155→8,617 次**，
+  均为线性增长。<!-- counts-exempt -->
+
+为什么拆成独立二进制：计数分配器给每次分配加了 TLS 原子操作，混入计时会让
+测量工具本身成为热点。计时基准继续使用未安装计数器的进程；分配守卫单独进程、
+默认运行，因此 `cargo test --workspace` 与 gate 会直接红。
+
+证伪验证：临时把默认 `draw_char` 改成 `ch.to_string()` 后，守卫报
+**1920 次分配 / 4320 B**、测试 exit 101；源码已还原为栈缓冲。<!-- counts-exempt -->
+证据 [`text-alloc-mutation-2026-12-06.log`](evidence/text-alloc-mutation-2026-12-06.log)。<!-- counts-exempt -->
+
+证据：[`text-alloc-2026-12-06.log`](evidence/text-alloc-2026-12-06.log)、
+[`terminal-render-alloc-2026-12-06.log`](evidence/terminal-render-alloc-2026-12-06.log)。
 
 ## 7. 优化优先级（本轮结束后）
 
@@ -675,7 +921,8 @@ cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture p
 **窗口模式无法测出纯 Present 提交耗时**。要得到它需要：
 
 - **独占全屏**（`SetFullscreenState`，需手写 COM 槽位，暂缓）；
-- 或 **GPU timestamp query**（区分 submit 与 present，改动更深，暂缓）。
+- GPU timestamp query（已完成）只能回答“draw+blit 在 GPU 上执行了多久”，
+  **不能**把 DWM 合成时间算进来；`compositor` 仍不可测。
 
 在那之前，**不应引用 6.9ms 作为"渲染开销"或"提交开销"的代表值**——
 它只是屏幕刷新周期。

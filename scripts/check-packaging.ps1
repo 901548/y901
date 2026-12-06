@@ -17,6 +17,11 @@ param(
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    Write-Host '[pkg] FAIL: cargo not found on PATH'
+    Pop-Location
+    exit 1
+}
 
 # 依赖序：与 scripts/publish-crates.ps1 必须一致。改依赖图时两处一起改。
 $order = @(

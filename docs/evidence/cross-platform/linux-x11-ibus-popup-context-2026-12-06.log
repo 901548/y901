@@ -1,0 +1,113 @@
+Y901 X11 M2 per-native-popup IBus InputContext evidence
+Date: 2026-12-06
+HEAD: b2f07c1
+Worktree: DIRTY (shared agent worktree; evidence applies to the targeted X11 files below)
+
+Targeted files:
+- crates/y901-backend-x11/src/ime/ibus.rs
+- crates/y901-backend-x11/src/popup_surface.rs
+- crates/y901-backend-x11/src/runtime.rs
+- crates/y901-backend-x11/src/window.rs
+- crates/y901-backend-x11/tests/real_window.rs
+
+Environment:
+- WSL: Ubuntu-22.04
+- Display: Xvfb 1280x800x24
+- CARGO_TARGET_DIR=/home/y901548/y901-target-agent-wegner (ext4)
+- CARGO_BUILD_JOBS=1
+- Y901_FORCE_SOFT=1
+- LIBGL_ALWAYS_SOFTWARE=1
+
+Commands and results
+====================
+
+1. Real-X11 fake-context lifecycle/routing suite
+
+Command:
+  xvfb-run -a -s "-screen 0 1280x800x24" \
+    cargo test -p y901-backend-x11 --features a11y \
+      --test real_window --offline native_popup_ime \
+      -- --nocapture --test-threads=1
+
+Result: PASS
+  test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out
+
+Covered:
+- one InputContext per native popup
+- focus switch performs old FocusOut then new FocusIn
+- keys, Commit, Preedit and candidate rectangles never cross layers
+- active context release on close and external DestroyNotify
+- factory failure leaves that popup without IME and never falls back to main
+- lower Overlay IME owner does not borrow the native top context
+- owner-local candidate anchor remains correct
+
+2. Current-worktree crate unit tests
+
+Command:
+  xvfb-run -a -s "-screen 0 1280x800x24" \
+    cargo test -p y901-backend-x11 --features a11y --lib --offline -- \
+      --test-threads=1
+
+Result: PASS
+  test result: ok. 150 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+3. Real ibus-daemon + DBus + Xvfb
+
+Command wrapper:
+  xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash -lc '
+    ibus-daemon -d -x -r -v >/tmp/y901-ibus-daemon.log 2>&1 || true
+    sleep 1
+    unset IBUS_ADDRESS
+    ...
+    Y901_REQUIRE_REAL_IBUS=1 \
+      cargo test -p y901-backend-x11 --features a11y --lib --offline \
+        real_ibus_contexts_are_independent_when_required -- \
+        --nocapture --test-threads=1
+  '
+
+Observed daemon:
+  ibus-daemon - Version 1.5.26
+  IBUS_ADDRESS_CMD=unix:abstract=/home/y901548/.cache/ibus/dbus-...,guid=...
+
+Result: PASS
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 149 filtered out
+
+This test does not early-skip when:
+  Y901_REQUIRE_REAL_IBUS=1
+
+It asserts two distinct real InputContext object paths, exercises FocusIn /
+FocusOut on both, and performs deterministic Drop/join cleanup.
+
+4. Clippy
+
+Command:
+  cargo clippy -p y901-backend-x11 --all-targets --features a11y \
+    --offline -- -D warnings
+
+Result: PASS
+  Finished dev profile; no warnings.
+
+5. Formatting
+
+Command:
+  cargo fmt --all -- --check
+
+Result: PASS
+  EXIT=0
+
+Known limits
+============
+- Xvfb is a real X server but not a physical desktop. No human-visible
+  screen-reader or manual IME composition session was performed.
+- The real-IBus test proves distinct contexts and lifecycle support. Commit /
+  Preedit routing is exercised by deterministic fake contexts in the real-X11
+  suite, not by typing through a live libpinyin composition.
+- IbusIme Drop joins its worker. A stalled IBus daemon can therefore bound the
+  cleanup wait by the D-Bus timeout.
+- InputContext destruction still relies on connection/process lifecycle; this
+  slice does not issue an explicit DestroyInputContext call.
+- Popup-context creation resolves the IBus address before spawning its worker.
+  At most the native-popup layer cap (8) contexts are created.
+
+RESULT: PASS_FAKE_CONTEXTS + PASS_REAL_IBUS
+No commit/tag/push performed.

@@ -1,0 +1,17 @@
+Date: 2026-12-06 (Asia/Shanghai)
+Command: pwsh -NoProfile -File scripts/check-architecture.ps1
+
+[arch] y901 -> y901-a11y, y901-backend-web, y901-backend-win32, y901-backend-x11, y901-core, y901-extras, y901-render, y901-runtime, y901-shell, y901-ui, y901-widgets
+[arch] y901-a11y -> y901-ui
+[arch] y901-backend-web -> y901-a11y, y901-core, y901-render, y901-runtime, y901-ui
+[arch] y901-backend-win32 -> y901-a11y, y901-core, y901-render, y901-runtime, y901-ui
+[arch] y901-backend-x11 -> y901-a11y, y901-render, y901-runtime, y901-ui
+[arch] y901-core -> (none)
+[arch] y901-extras -> y901-core, y901-ui
+[arch] y901-render -> y901-core, y901-ui
+[arch] y901-runtime -> y901-ui
+[arch] y901-shell -> y901-backend-web, y901-backend-win32, y901-backend-x11, y901-render, y901-runtime, y901-ui, y901-widgets
+[arch] y901-ui -> y901-core
+[arch] y901-widgets -> y901-core, y901-ui
+[arch] ok: 12 crates, 41 internal production edges match the block policy
+CHECK_ARCHITECTURE_EXIT=0

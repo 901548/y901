@@ -313,6 +313,10 @@ impl Widget for SplitView {
         }
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.dragging = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         match event {
             UiEvent::MouseDown { pos, .. } if self.on_divider(*pos) || self.dragging => {

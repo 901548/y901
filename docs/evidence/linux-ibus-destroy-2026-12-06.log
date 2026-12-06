@@ -1,0 +1,247 @@
+Y901 X11 IBus explicit Service.Destroy regression
+Date: 2026-12-06
+HEAD: b2f07c1
+WORKTREE_DIRTY: 611
+CARGO_TARGET_DIR=/mnt/f/Y901/target-linux
+---
+1. Real ibus-daemon + DBus + Xvfb
+dbus-daemon[628]: [session uid=1000 pid=628] Activating service name='org.freedesktop.portal.IBus' requested by ':1.0' (uid=1000 pid=636 comm="ibus-daemon -d -x -r " label="kernel")
+dbus-daemon[628]: [session uid=1000 pid=628] Successfully activated service 'org.freedesktop.portal.IBus'
+dbus-daemon[628]: [session uid=1000 pid=628] Activating service name='org.a11y.Bus' requested by ':1.3' (uid=1000 pid=643 comm="/usr/libexec/ibus-extension-gtk3 " label="kernel")
+dbus-daemon[628]: [session uid=1000 pid=628] Successfully activated service 'org.a11y.Bus'
+dbus-daemon[664]: Activating service name='org.a11y.atspi.Registry' requested by ':1.1' (uid=1000 pid=642 comm="/usr/libexec/ibus-ui-gtk3 " label="kernel")
+dbus-daemon[664]: Successfully activated service 'org.a11y.atspi.Registry'
+SpiRegistry daemon is running with well-known name - org.a11y.atspi.Registry
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.21s
+     Running unittests src/lib.rs (target-linux/debug/deps/y901_backend_x11-6d8e661ee661233a)
+
+running 1 test
+test ime::ibus::tests::real_ibus_contexts_are_independent_when_required ... dbus-daemon[628]: [session uid=1000 pid=628] Activating service name='ca.desrt.dconf' requested by ':1.10' (uid=1000 pid=714 comm="/usr/libexec/ibus-engine-libpinyin --ibus " label="kernel")
+dbus-daemon[628]: [session uid=1000 pid=628] Successfully activated service 'ca.desrt.dconf'
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 155 filtered out; finished in 0.16s
+
+REAL_IBUS_EXIT=0
+---
+2. X11 crate lib tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.94s
+     Running unittests src/lib.rs (target-linux/debug/deps/y901_backend_x11-6d8e661ee661233a)
+
+running 156 tests
+test a11y::tests::accesskit_bounds_use_origin_and_extent ... ok
+test a11y::tests::adapter_node_maps_are_not_interchangeable ... ok
+test a11y::tests::focus_helpers_require_owner_and_registered_focus ... ok
+test a11y::tests::inactive_atspi_adapter_keeps_popup_in_main_tree ... ok
+test a11y::tests::main_snapshot_filters_only_native_popup_subtrees ... ok
+test a11y::tests::main_snapshot_keeps_popup_until_standalone_root_is_ready ... ok
+test a11y::tests::main_snapshot_without_native_surfaces_is_unchanged ... ok
+test a11y::tests::missing_or_invalid_popup_snapshot_is_not_standalone_ready ... ok
+test a11y::tests::native_popup_root_name_is_stable_and_does_not_echo_user_text ... ok
+test a11y::tests::native_popup_snapshot_selects_one_subtree_and_rebases_rects ... ok
+test a11y::tests::standalone_root_requires_current_publish_and_active_adapter ... ok
+test conn::blocking_resume_tests::blocking_timeout_keeps_bytes_already_taken_from_rx ... ok
+test conn::blocking_resume_tests::blocking_timeout_then_eof_is_a_distinct_error ... ok
+test conn::blocking_resume_tests::poll_events_eof_during_reply_extra_is_an_error ... ok
+test conn::blocking_resume_tests::poll_events_finishes_partial_reply_extra_before_parsing_next_packet ... ok
+test conn::blocking_resume_tests::reply_event_reply_boundaries_are_respected ... ok
+test conn::blocking_resume_tests::reply_extra_split_across_arrivals_resumes_correctly ... ok
+test conn::blocking_resume_tests::try_next_packet_is_bounded_under_slow_drip ... ok
+test conn::blocking_resume_tests::try_next_packet_zero_wait_returns_immediately ... ok
+test conn::deadline_and_generic_event_tests::blocking_head_read_respects_total_deadline_under_slow_drip ... ok
+test conn::deadline_and_generic_event_tests::blocking_tail_read_respects_total_deadline_under_slow_drip ... ok
+test conn::deadline_and_generic_event_tests::generic_event_eof_during_extra_is_an_error ... ok
+test conn::deadline_and_generic_event_tests::generic_event_extra_is_drained_before_next_event ... ok
+test conn::deadline_and_generic_event_tests::generic_event_extra_split_does_not_leak_into_event ... ok
+test conn::deadline_and_generic_event_tests::generic_event_without_extra_is_readable ... ok
+test conn::deadline_and_generic_event_tests::poll_events_delivers_and_clears_pending_on_success ... ok
+test conn::deadline_and_generic_event_tests::poll_events_keeps_pending_events_when_it_errors ... ok
+test conn::deadline_and_generic_event_tests::put_image_rejects_a_row_wider_than_one_request ... ok
+test conn::deadline_and_generic_event_tests::read_packet_returns_generic_event_payload_for_future_support ... ok
+test conn::deadline_and_generic_event_tests::try_next_packet_deadline_covers_reply_extra_and_keeps_event_once ... ok
+test conn::property_paging_tests::any_property_type_accepts_consistent_pages ... ok
+test conn::property_paging_tests::any_property_type_rejects_type_change_on_later_page ... ok
+test conn::property_paging_tests::bytes_after_inconsistent_with_accumulated_length_is_rejected ... ok
+test conn::property_paging_tests::data_longer_than_probe_length_is_rejected ... ok
+test conn::property_paging_tests::delete_is_issued_once_after_all_data_is_read ... ok
+test conn::property_paging_tests::delete_not_effective_is_reported_honestly ... ok
+test conn::property_paging_tests::delete_page_type_change_is_reported ... ok
+test conn::property_paging_tests::delete_readback_mismatch_is_reported ... ok
+test conn::property_paging_tests::empty_page_while_bytes_remain_is_rejected ... ok
+test conn::property_paging_tests::empty_property_with_delete_issues_a_delete_page ... ok
+test conn::property_paging_tests::empty_property_without_delete_makes_one_call ... ok
+test conn::property_paging_tests::format_change_on_later_page_is_rejected ... ok
+test conn::property_paging_tests::oversized_property_is_rejected_before_reading_data ... ok
+test conn::property_paging_tests::page_cap_is_enforced ... ok
+test conn::property_paging_tests::partial_pages_with_delete_still_read_everything_then_delete ... ok
+test conn::property_paging_tests::probe_type_mismatch_is_rejected ... ok
+test conn::property_paging_tests::short_total_is_rejected_by_final_length_check ... ok
+test conn::property_paging_tests::two_pages_are_joined_and_offset_is_in_4_byte_units ... ok
+test conn::property_paging_tests::type_change_on_later_page_is_rejected ... ok
+test conn::read_path_tests::back_to_back_packets_are_delivered_in_order_without_duplicates ... ok
+test conn::read_path_tests::blocking_reply_read_consumes_buffered_partial_head ... ok
+test conn::read_path_tests::half_packet_then_rest_plus_next_full_packet ... ok
+test conn::read_path_tests::next_packet_timeout_keeps_partial_bytes ... ok
+test conn::read_path_tests::next_packet_zero_timeout_is_not_an_einval ... ok
+test conn::read_path_tests::packet_split_across_three_writes ... ok
+test conn::read_path_tests::partial_packet_is_preserved_and_completed_later ... ok
+test conn::read_path_tests::poll_events_tolerates_partial_packet_without_desync ... ok
+test conn::read_path_tests::try_next_packet_returns_none_without_error_when_no_data ... ok
+test conn::tests::poll_events_drains_reply_extra_data ... ok
+test conn::tests::poll_events_keeps_stream_aligned_for_plain_reply ... ok
+test decode::tests::focus_events_preserve_direction_and_window ... ok
+test decode::tests::selection_notify_fields_match_the_x11_layout ... ok
+test decode::tests::unmap_notify_preserves_event_and_window ... ok
+test encode::configure_window_tests::configure_geometry_sorting_and_length_are_unchanged ... ok
+test encode::configure_window_tests::configure_stack_mode_and_sibling_are_mask_sorted ... ok
+test encode::configure_window_tests::configure_stack_mode_only_has_exact_layout ... ok
+test encode::configure_window_tests::stack_mode_values_match_x11_protocol ... ok
+test encode::length_guard_tests::change_property_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::create_glyph_cursor_layout_is_exact ... ok
+test encode::length_guard_tests::grab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::grab_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::intern_atom_field_layout_is_consistent ... ok
+test encode::length_guard_tests::max_request_bytes_matches_protocol_limit ... ok
+test encode::length_guard_tests::over_limit_request_panics_in_debug - should panic ... ok
+test encode::length_guard_tests::put_image_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::query_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::query_tree_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_pointer_layout_is_exact ... ok
+test gpu::gl::tests::scene_draw_counts_batches_without_collecting_a_vec ... ok
+test ime::ibus::tests::empty_text_is_none ... ok
+test ime::ibus::tests::extracts_text_from_ibus_object ... ok
+test ime::ibus::tests::real_ibus_contexts_are_independent_when_required ... ok
+test ime::tests::drain_dedups_consecutive_identical_preedit ... ok
+test ime::tests::no_ime_forwards_every_key ... ok
+test popup_surface::tests::atspi_screen_rect_uses_window_origin_and_surface_size ... ok
+test popup_surface::tests::dimension_clamps_to_protocol_range ... ok
+test popup_surface::tests::grab_registration_is_scoped_to_the_surface_token ... ok
+test popup_surface::tests::popup_point_maps_back_to_owner_coordinates ... ok
+test popup_surface::tests::popup_window_selects_focus_change_events ... ok
+test popup_surface::tests::real_popup_pointer_requires_owner_origin ... ok
+test popup_surface::tests::surface_tokens_are_process_unique ... ok
+test popup_surface::tests::ungrab_failure_keeps_grab_registration_for_retry ... ok
+test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
+test runtime::options_tests::native_popup_option_is_applied_to_the_runtime_tree ... ok
+test shm::tests::allocate_write_and_release ... ok
+test shm::tests::zero_size_is_clamped_not_a_panic ... ok
+test window::configure_decision_tests::duplicate_size_is_deduped ... ok
+test window::configure_decision_tests::new_size_produces_resize_event ... ok
+test window::configure_decision_tests::stale_marker_only_matches_once ... ok
+test window::configure_decision_tests::stale_size_is_consumed_and_ignored ... ok
+test window::configure_decision_tests::zero_size_is_ignored ... ok
+test window::dpi_scale_tests::malformed_xsettings_is_rejected ... ok
+test window::dpi_scale_tests::parses_xft_dpi_from_resource_manager ... ok
+test window::dpi_scale_tests::parses_xsettings_dpi_and_scaling_factor ... ok
+test window::dpi_scale_tests::screen_mm_drives_dpi_scale ... ok
+test window::dpi_scale_tests::single_randr_output_refines_mm_estimate_but_multi_output_does_not_guess ... ok
+test window::dpi_scale_tests::snapping_uses_desktop_scale_steps ... ok
+test window::dpi_scale_tests::string_entries_advance_by_padded_length ... ok
+test window::dpi_scale_tests::xft_dpi_precedes_screen_mm_and_retains_fractional_scale ... ok
+test window::dpi_scale_tests::xsettings_precedes_xft_and_mm_but_env_wins ... ok
+test window::dpi_scale_tests::xsettings_scale_takes_max_and_ignores_garbage ... ok
+test window::native_popup_plan_tests::absent_stack_is_noop ... ok
+test window::native_popup_plan_tests::contiguous_native_suffix_becomes_all_surfaces ... ok
+test window::native_popup_plan_tests::duplicate_popup_id_fails_closed ... ok
+test window::native_popup_plan_tests::empty_diagnostic_stack_has_no_surface ... ok
+test window::native_popup_plan_tests::invalid_z_index_fails_closed ... ok
+test window::native_popup_plan_tests::modal_takes_priority_over_a_native_top ... ok
+test window::native_popup_plan_tests::more_than_the_maximum_number_of_layers_fails_closed ... ok
+test window::native_popup_plan_tests::multi_layer_native_suffix_is_ordered_from_bottom_to_top ... ok
+test window::native_popup_plan_tests::multi_layer_native_suffix_is_supported ... ok
+test window::native_popup_plan_tests::non_contiguous_native_suffix_fails_closed ... ok
+test window::native_popup_plan_tests::stack_without_a_native_layer_keeps_its_generation ... ok
+test window::native_popup_plan_tests::transition_ime_requires_matching_focus_owner_and_surface_generation ... ok
+test window::native_popup_plan_tests::unchanged_selection_preserves_generation ... ok
+test window::pointer_capture_loss_tests::old_source_epoch_never_clears_new_gesture ... ok
+test window::pointer_capture_loss_tests::owner_switch_invalidates_pending_popup_loss ... ok
+test window::pointer_capture_loss_tests::stale_ui_epoch_or_new_valid_capture_is_rejected ... ok
+test window::pointer_capture_loss_tests::ui_loss_epoch_is_independent_of_native_popup_owner ... ok
+test window::popup_focus_restore_tests::keyboard_release_error_does_not_hide_pointer_error ... ok
+test window::popup_focus_restore_tests::main_or_external_focus_clears_without_stealing ... ok
+test window::popup_focus_restore_tests::query_failure_retains_pending_for_cross_frame_retry ... ok
+test window::popup_focus_restore_tests::root_or_none_requests_main_focus ... ok
+test window::popup_focus_restore_tests::set_failure_retains_pending_and_success_clears_it ... ok
+test xauth::tests::family_local_matches_known_hostname ... ok
+test xauth::tests::family_wild_matches_any_hostname ... ok
+test xauth::tests::non_cookie_entries_are_skipped ... ok
+test xauth::tests::parses_multiple_entries_without_padding ... ok
+test xauth::tests::truncated_tail_is_ignored ... ok
+test xdnd::tests::accepts_localhost_host_form ... ok
+test xdnd::tests::enter_reports_source_version_and_type_list_flag ... ok
+test xdnd::tests::enter_without_type_list_keeps_inline_types ... ok
+test xdnd::tests::finished_failure_sets_zero ... ok
+test xdnd::tests::finished_reports_success_and_action ... ok
+test xdnd::tests::garbage_input_yields_nothing_and_never_panics ... ok
+test xdnd::tests::inline_types_drop_zero_slots ... ok
+test xdnd::tests::parses_crlf_separated_file_uris ... ok
+test xdnd::tests::parses_with_lf_only_and_comments ... ok
+test xdnd::tests::percent_decode_handles_utf8_and_plus ... ok
+test xdnd::tests::percent_decode_keeps_invalid_sequences ... ok
+test xdnd::tests::rejects_remote_hosts_and_non_file_uris ... ok
+test xdnd::tests::status_encodes_accept_and_rect ... ok
+test xdnd::tests::status_reject_clears_accept_flag ... ok
+test xdnd::tests::status_without_rect_only_sets_accept_flag ... ok
+test xdnd::tests::supports_uri_list_matches_exact_atom ... ok
+
+test result: ok. 156 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+
+LIB_TEST_EXIT=0
+---
+3. Real-X11 native popup IME suite
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.80s
+     Running tests/real_window.rs (target-linux/debug/deps/real_window-b56b1e1f5ac85a74)
+
+running 8 tests
+test native_popup_ime_after_main_move_before_surface_rerender_uses_fresh_origin ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+ok
+test native_popup_ime_context_failure_does_not_fall_back_to_main ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+[y901] X11 原生弹层独立 IME 创建失败（ime.top）：POPUP_IME_FAIL_1
+ok
+test native_popup_ime_contexts_are_per_layer_and_follow_focus ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+ok
+test native_popup_ime_contexts_are_released_on_close_and_destroy ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+[y901] X11 原生弹层被外部销毁，下一帧重建（id=ime.top, wid=0x800001, token=9）
+ok
+test native_popup_ime_keys_and_events_never_cross_layers ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+ok
+test native_popup_ime_lower_overlay_owner_ignores_native_top ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+ok
+test native_popup_ime_owner_change_resets_without_global_focus_loss ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+ok
+test native_popup_ime_uses_owner_local_anchor_without_host_cache ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 0.80s
+
+FAKE_CONTEXT_EXIT=0
+---
+4. Clippy
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.00s
+CLIPPY_EXIT=0
+RESULT: PASS

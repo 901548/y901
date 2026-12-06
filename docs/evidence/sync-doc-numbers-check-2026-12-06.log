@@ -1,0 +1,2 @@
+[sync] measured: passed=2075 failed=0 ignored=90 targets=261 include_ignored=2165 baseline=2075
+[sync] ok: doc numbers match numbers.txt (passed=2075 ignored=90)

@@ -1,0 +1,4 @@
+[test-semver-no-tag] ok: no tag without bootstrap is rejected
+[test-semver-no-tag] ok: Y901_SEMVER_BOOTSTRAP=1 allows first release
+[test-semver-no-tag] ok: -Bootstrap allows first release
+[test-semver-no-tag] ok: 3 cases

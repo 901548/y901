@@ -1,0 +1,43 @@
+P1 Web strict action validation evidence
+Date: 2026-12-06
+Worktree: F:\Y901
+Target: F:\Y901\target\agent-web-action-strict
+Environment: CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, --offline
+
+Changes verified:
+- ARIA explicit parameterized click without args is rejected; no legacy bypass.
+- Legacy click with no explicit ActionSpec still dispatches an empty object.
+- ActionSpec::validated_args recursively rejects NaN/Infinity and f64 overflow
+  from JSON parsing, while validate_args retains its compatibility behavior.
+- A11y json_is_finite delegates to Json::is_finite; both ARIA and UI reject
+  parsed `{"value":1e999}`.
+
+Commands and results:
+- cargo test -p y901-ui --lib --offline
+  EXIT=0; 181 passed, 0 failed, 0 ignored.
+- cargo test -p y901-a11y --lib --offline
+  EXIT=0; 76 passed, 0 failed, 0 ignored.
+- cargo test -p y901-backend-web --lib --features a11y --offline
+  EXIT=0; 137 passed, 0 failed, 0 ignored.
+- cargo test -p y901-shell --lib --offline
+  EXIT=0; 16 passed, 0 failed, 0 ignored.
+- cargo test -p y901-shell --test app_demo_smoke --offline
+  EXIT=0; 3 passed, 0 failed, 0 ignored.
+- cargo fmt --all -- --check
+  EXIT=1; blocked by unrelated pre-existing formatting diffs in
+  crates/y901-a11y/src/lib.rs and
+  crates/y901-backend-win32/tests/native_popup_win32.rs (not touched by this
+  slice).
+- rustfmt --edition 2021 --check <the four touched Rust files>
+  EXIT=0.
+- cargo clippy -p y901-ui -p y901-a11y -p y901-backend-web -p y901-shell
+  --all-targets --features a11y --offline -- -D warnings
+  EXIT=0.
+- cargo check -p y901-shell --target wasm32-unknown-unknown --features a11y --offline
+  EXIT=0.
+- git diff --check -- <the four touched Rust files and this evidence log>
+  EXIT=0.
+
+Residual:
+- The optional post-construction failure cleanup P2 was not changed in this
+  slice; it remains a separate lifecycle hardening item.

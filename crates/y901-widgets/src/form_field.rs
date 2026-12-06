@@ -119,6 +119,40 @@ impl FormField {
         self
     }
 
+    /// 当前是否必填。
+    pub fn is_required(&self) -> bool {
+        self.required
+    }
+
+    /// 当前是否处于无效态。
+    ///
+    /// 返回值包含 `error(..)` 隐式打开的无效态，以及调用方通过
+    /// [`FormField::set_invalid`] 单独设置的状态；与错误文案是否存在无关。
+    pub fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    /// 当前保存的错误文案（即使因 `invalid(false)` 暂时隐藏也仍返回）。
+    pub fn error_text(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// 字段的焦点目标：第一个子控件分支里的首个**可用**可聚焦后代。
+    ///
+    /// 被禁用或处于关闭子树的节点会被跳过；该分支没有可用目标时返回 `None`。
+    /// 语义投影仍使用该分支的首个**可见**可聚焦节点（即使它当前被禁用），
+    /// 因此读屏器仍能读到字段名与校验状态。
+    ///
+    /// 表单控制器用它把焦点交给首个无效字段。返回的 id 在字段结构未变化时稳定；
+    /// 目标存在但 `set_focus` 被拒（焦点守卫、模态作用域等）时，控制器应立即
+    /// 停止，避免对同一旧焦点重复派发焦点事务；只有本方法返回 `None` 时才继续
+    /// 尝试下一个字段。
+    pub fn focus_target(&self) -> Option<&str> {
+        self.children
+            .first()
+            .and_then(|child| Self::first_focusable_enabled(child.as_ref()))
+    }
+
     /// 字段名（同时也是视觉标签）。
     pub fn label(mut self, text: impl Into<String>) -> Self {
         self.set_label(text);
@@ -131,7 +165,7 @@ impl FormField {
         self
     }
 
-    /// 错误文字：设置后自动进入无效状态，并显示在字段下方；传空串等同于清除。
+    /// 错误文字：设置后自动进入无效状态，并显示在字段下方；空串或仅空白等同于清除。
     ///
     /// 只改文案时用 [`FormField::set_error`]；只想隐藏错误而不清除文案时用
     /// [`FormField::invalid`] / [`FormField::set_invalid`]`(false)`。
@@ -193,7 +227,7 @@ impl FormField {
     /// 挂载后更新错误文字，并进入无效状态。副作用同 [`FormField::set_label`]。
     pub fn set_error(&mut self, text: impl Into<String>) {
         let text = text.into();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             self.clear_error();
             return;
         }
@@ -334,22 +368,64 @@ impl FormField {
         }
     }
 
-    /// 第一个可聚焦后代；容器（例如 `Flex`）也会继续向下找。
-    fn first_focusable(node: &dyn Widget) -> Option<&str> {
+    /// 第一个可见的可聚焦后代；容器（例如 `Flex`）也会继续向下找。
+    ///
+    /// 关闭子树整支跳过；禁用控件仍保留为语义目标，这样读屏器仍能读到字段名
+    /// 与校验状态。焦点目标另见 [`FormField::first_focusable_enabled`]。
+    fn first_focusable_visible(node: &dyn Widget) -> Option<&str> {
+        if !node.is_open() {
+            return None;
+        }
         if node.focusable() {
             return Some(node.id());
         }
         node.children()
             .iter()
-            .find_map(|child| Self::first_focusable(child.as_ref()))
+            .find_map(|child| Self::first_focusable_visible(child.as_ref()))
     }
 
-    /// 字段语义实际挂载的节点：第一个可聚焦后代；没有可聚焦后代时退回
-    /// 第一个直接子控件。
+    /// 第一个真正可用的焦点目标：跳过关闭子树与禁用控件。
+    fn first_focusable_enabled(node: &dyn Widget) -> Option<&str> {
+        if !node.is_open() {
+            return None;
+        }
+        if node.focusable() && !node.is_disabled() {
+            return Some(node.id());
+        }
+        node.children()
+            .iter()
+            .find_map(|child| Self::first_focusable_enabled(child.as_ref()))
+    }
+
+    /// 字段语义实际挂载的节点：第一个可见的可聚焦后代；没有可聚焦后代时退回
+    /// 第一个直接子控件（仅当它本身处于打开状态）。
     fn semantic_target(&self) -> Option<&str> {
+        let child = self.children.first()?;
+        Self::first_focusable_visible(child.as_ref()).or_else(|| {
+            if child.is_open() {
+                Some(child.id())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 字段语义目标的当前语义。用于让 group 继承敏感脱敏，而不把错误/帮助
+    /// 文案从外层容器泄漏出去。
+    fn semantic_target_semantics(&self) -> Option<Semantics> {
+        fn find(node: &dyn Widget, target: &str) -> Option<Semantics> {
+            if node.id() == target {
+                return Some(node.semantics());
+            }
+            node.children()
+                .iter()
+                .find_map(|child| find(child.as_ref(), target))
+        }
+
+        let target = self.semantic_target()?;
         self.children
             .first()
-            .map(|child| Self::first_focusable(child.as_ref()).unwrap_or_else(|| child.id()))
+            .and_then(|child| find(child.as_ref(), target))
     }
 
     /// 把字段元数据补进尚未显式提供的语义字段。
@@ -589,12 +665,7 @@ impl Widget for FormField {
                 button: y901_ui::MouseButton::Left,
                 ..
             } if self.header_rect.contains(*pos) => {
-                let Some(target) = self
-                    .children
-                    .first()
-                    .and_then(|child| Self::first_focusable(child.as_ref()))
-                    .map(str::to_string)
-                else {
+                let Some(target) = self.focus_target().map(str::to_string) else {
                     return EventResult::Ignored;
                 };
                 ctx.request_focus(target);
@@ -669,10 +740,14 @@ impl Widget for FormField {
     }
 
     fn semantics(&self) -> Semantics {
+        let sensitive = self
+            .semantic_target_semantics()
+            .is_some_and(|semantics| semantics.sensitive);
         let mut semantics = Semantics::default()
             .exposed(true)
             .required(self.required)
-            .invalid(self.invalid);
+            .invalid(self.invalid)
+            .sensitive(sensitive);
         if !self.label.is_empty() {
             semantics = semantics.label(self.label.clone());
         }

@@ -1,0 +1,9 @@
+[template-smoke] wasm-bindgen=C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-f05731ca79317434\wasm-bindgen.exe (template lock 0.2.130)
+[template-smoke] NOTICE: 忽略 WASM_BINDGEN=C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-cargo-install-0.2.129\wasm-bindgen.exe；模板要求 0.2.130
+==> build y901-app template wasm
+    Finished `release` profile [optimized] target(s) in 0.31s
+==> wasm-bindgen -> templates/y901-app/web/pkg
+==> http.server :63556 (templates/y901-app/web)
+==> CDP template lifecycle probe
+[template-smoke] PASS runtime=default canvas=y901-canvas runtimesAfter=0 imeGone=True canvasStayed=True
+[template-smoke] EXIT=0

@@ -1,0 +1,34 @@
+# Template checker skip semantics (stub cargo, no compilation)
+
+--- PowerShell stub: skip ---
+[template] native host check
+[template] cargo check --manifest-path F:\Y901\templates\y901-app\Cargo.toml --locked --offline
+[template] skipped: wasm32 check (-SkipWasm)
+[template] TEMPLATE NOT FULLY VERIFIED: native host check passed, wasm32 check skipped (-SkipWasm).
+[template] exit 2: rerun without -SkipWasm for the full native + wasm check.
+SKIP_EXIT=2
+--- PowerShell stub: full ---
+[template] native host check
+[template] cargo check --manifest-path F:\Y901\templates\y901-app\Cargo.toml --locked --offline
+[template] wasm32 check
+[template] cargo check --manifest-path F:\Y901\templates\y901-app\Cargo.toml --target wasm32-unknown-unknown --locked --offline
+[template] OK
+FULL_EXIT=0
+--- Linux stub: skip ---
+[template] native host check
+[template] skipped: wasm32 check (SKIP_WASM=1)
+[template] TEMPLATE NOT FULLY VERIFIED: native host check passed, wasm32 check skipped (SKIP_WASM=1).
+[template] exit 2: rerun without SKIP_WASM=1 for the full native + wasm check.
+SKIP_EXIT=2
+--- Linux stub: full ---
+[template] native host check
+[template] wasm32 check
+[template] OK
+FULL_EXIT=0
+--- Linux stub: self-test must reject skip-only negatives ---
+[template] native host check
+[template] skipped: wasm32 check (SKIP_WASM=1)
+[template] FAIL: self-test broken-manifest only reached the host-only skip status; the negative case was not exercised
+SELFTEST_EXIT=1
+STUB_SEMANTICS_OK
+

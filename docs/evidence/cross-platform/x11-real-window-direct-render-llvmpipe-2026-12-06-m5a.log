@@ -1,0 +1,13 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.51s
+     Running tests/real_window.rs (target/debug/deps/real_window-019422ce325b10f9)
+
+running 1 test
+test direct_render_tree_acks_main_pointer_capture_loss_without_popup ... [x11] 连接 DISPLAY=:100
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[x11] 无弹层普通主树捕获丢失：直接 render_tree ack 通过
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 72 filtered out; finished in 0.26s
+

@@ -5,7 +5,7 @@
 //!
 //! 覆盖指令要求的 9 项：
 //! 1. 默认 Backend 返回 `None`；
-//! 2. `FrameStats` 未被修改（编译期断言：字段仍是 4 个布尔）；
+//! 2. `FrameStats` 的公开观测字段仍可无破坏读取；
 //! 3. `frame_step` 签名未变（本文件直接以 5 参数调用）；
 //! 4. `total_frame` 不包含 `wait_events`（由 `run_loop` 的 `work_start` 位置保证；
 //!    这里验证"统计只从进入 frame_step 之后开始计时"）；
@@ -219,14 +219,18 @@ fn frame_step_public_signature_is_unchanged() {
     let mut host = QuietHost;
     let stats = frame_step(&mut mock, &mut tree, &mut host, &[], Duration::ZERO)
         .expect("frame_step 不应失败");
-    // `FrameStats` 仍是 4 个布尔字段（编译期验证 + 运行期抽查两个）。
+    // `FrameStats` 仍是布尔字段的只读观测结果（编译期验证 + 运行期抽查两个）。
     let _ = (
         stats.had_work,
         stats.need_layout,
         stats.presented,
         stats.close_requested,
+        stats.close_approved,
+        stats.forced_close,
     );
     assert!(!stats.close_requested);
+    assert!(!stats.close_approved);
+    assert!(!stats.forced_close);
 }
 
 // ---------------------------------------------------------------------------

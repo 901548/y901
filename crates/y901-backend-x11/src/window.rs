@@ -4,6 +4,8 @@
 //! `y901_runtime` 的两个 trait。另一半（`PlatformRuntime`）还需要一个**平台无关的软渲染器**，
 //! 而它目前还在 `y901-backend-win32` 里（见报告的阻塞项）。
 
+#[cfg(feature = "a11y")]
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -12,7 +14,11 @@ use y901_runtime::render_stats::{BackendKind, RenderStats, StageId};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{EventSource, FontConfig, Host, Presenter, RawEvent, Waker};
 use y901_ui::theme::Theme;
-use y901_ui::{Key, Modifiers, MouseButton, PopupHosting, Size, UiTree};
+use y901_ui::tree::{NativePopupLayer, NativePopupStack, MAX_NATIVE_POPUP_LAYERS};
+use y901_ui::{
+    Cursor, Key, Modifiers, MouseButton, PopupFocusOwner, PopupHosting, PopupImeAnchor,
+    PopupPointerOwner, Pos, Size, UiTree,
+};
 
 use crate::conn::Connection;
 use crate::encode::{
@@ -20,10 +26,452 @@ use crate::encode::{
     WindowClass,
 };
 use crate::gpu::X11GpuBackend;
-use crate::popup_surface::{NativePopupSurface, PopupInput};
+use crate::ime::{ImeClient, KeyOutcome};
+use crate::popup_surface::{NativePopupSurface, NativePopupSurfaceIdentity, PopupInput, PopupPoll};
 
 use crate::keys::{keysym_to_key, modifiers_from_state, Keymap};
 use crate::X11Event;
+
+/// 焦点恢复是异步收口，不在事件热路径阻塞；失败后最多每 100ms 重试一次。
+const POPUP_FOCUS_RESTORE_RETRY_MS: u64 = 100;
+
+/// 原生弹层栈到后端表面计划的适配结果。
+#[derive(Clone, Debug, PartialEq)]
+enum NativePopupPlan {
+    /// `UiTree` 没有可消费的栈（普通 Overlay、已关闭或失败闭合）。
+    NoStack,
+    /// 栈存在，但布局没有选中任何原生层；主窗口继续窗口内绘制。
+    NoSurface { generation: u64 },
+    /// 有打开中的模态层。整栈留在窗口内，但保留 `NativeWhenClipped`。
+    Modal { generation: u64 },
+    /// 需要平台托管的有序连续 native 后缀，从底到顶。
+    Surfaces {
+        generation: u64,
+        layers: Vec<NativePopupLayer>,
+    },
+    /// 当前栈无法安全托管，必须整栈回退 Overlay。
+    FailClosed { reason: &'static str },
+}
+
+/// 原生弹层 IME 路由目标。
+///
+/// `None` 表示树把 IME owner 指向了原生层，但该层没有可用 InputContext。
+/// 此时宁可暂时关闭 IME，也不得把按键/文本事件串到主窗口上下文。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ImeTarget {
+    Main,
+    Popup(String),
+    Unavailable,
+}
+
+/// 指针事件的物理来源。弹层来源带 generation，旧表面同号新表面不能复用路由。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PointerEventSource {
+    Main,
+    Popup { id: String, generation: u64 },
+}
+
+/// 当前应接受的指针来源。
+///
+/// `Free` 表示没有活动捕获：主窗口与弹层都能发起新手势；各连接仍按 owner
+/// 切换时建立的序列栅栏丢弃旧队列。`Lost` 时丢弃所有指针事件，等待收尾。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PointerRoutingMode {
+    Free,
+    MainGesture,
+    Popup { id: String, generation: u64 },
+    Lost,
+}
+
+/// 延迟到帧边界的捕获丢失请求。
+///
+/// `source/source_epoch` 锁定请求所属的平台手势；`ui_epoch` 锁定树内那次
+/// 失效捕获。消费时必须全部匹配，旧连接或旧快照的 Lost 不得清理新 owner。
+#[derive(Clone, Debug)]
+struct PointerCaptureLossRequest {
+    owner: Option<PopupPointerOwner>,
+    generation: Option<u64>,
+    source: PointerRoutingMode,
+    source_epoch: u64,
+    ui_epoch: Option<u64>,
+}
+
+/// pending loss 的身份匹配规则，单独成纯函数以便在没有 X server 时回归。
+fn pointer_capture_loss_matches(
+    request: &PointerCaptureLossRequest,
+    active_source: &PointerRoutingMode,
+    active_source_epoch: u64,
+    frame_pointer_owner: Option<&PopupPointerOwner>,
+    frame_ui_epoch: Option<u64>,
+) -> bool {
+    if request.source_epoch != active_source_epoch || request.source != *active_source {
+        return false;
+    }
+    if let Some(epoch) = request.ui_epoch {
+        if frame_ui_epoch != Some(epoch) {
+            return false;
+        }
+    }
+    match (request.owner.as_ref(), active_source) {
+        (None, _) => true,
+        (Some(PopupPointerOwner::Main), PointerRoutingMode::MainGesture)
+        | (Some(PopupPointerOwner::Main), PointerRoutingMode::Free) => true,
+        (
+            Some(PopupPointerOwner::Popup(expected)),
+            PointerRoutingMode::Popup { id, generation },
+        ) => expected == id && request.generation.is_none_or(|value| value == *generation),
+        (Some(PopupPointerOwner::Lost), _) => {
+            request.ui_epoch.is_some()
+                || matches!(frame_pointer_owner, Some(PopupPointerOwner::Lost))
+        }
+        _ => false,
+    }
+}
+
+/// 当前帧的原生弹层计划，以及 IME 归属校验所需的栈身份。
+#[derive(Clone, Debug)]
+struct NativePopupFrame {
+    plan: NativePopupPlan,
+    /// 完整可见栈（从底到顶）；`plan` 里只保留需要原生托管的连续后缀。
+    ///
+    /// IME owner 可能位于下层 Overlay，不能只从原生后缀里找它的几何。
+    layers: Vec<NativePopupLayer>,
+    generation: Option<u64>,
+    focus_owner: Option<PopupFocusOwner>,
+    pointer_owner: Option<PopupPointerOwner>,
+    pointer_capture_loss_epoch: Option<u64>,
+    ime_anchor: Option<PopupImeAnchor>,
+    /// `ime_anchor.owner` 为 Popup 时，该层在主窗口客户区中的矩形。
+    ///
+    /// 候选点由树发布为 owner-local 坐标；这里保留同帧 layer 矩形用于换算，
+    /// 不依赖当前原生表面是否恰好是栈顶，也不使用 `Host` 的缓存坐标。
+    ime_owner_rect: Option<y901_ui::Rect>,
+}
+
+/// 单个已应用表面的表项。
+///
+/// 裸 XID 只用于协议调用；长期身份由 `surface.id + identity.token` 共同
+/// 约束，旧 token 的 Drop/事件不得清理同号新表面。
+struct PopupSurfaceEntry {
+    /// AT-SPI adapter 必须先于表面释放：Adapter 的 Drop 负责让读屏器收到
+    /// 根对象失效，之后再销毁 XID。字段顺序与自定义 Drop 都保留这个约束。
+    #[cfg(feature = "a11y")]
+    a11y: Option<crate::a11y::NativePopupA11y>,
+    generation: u64,
+    surface: NativePopupSurface,
+    /// 本层独立 IBus InputContext；`None` 表示工厂未配置或创建失败。
+    ime: Option<Box<dyn ImeClient>>,
+}
+
+impl PopupSurfaceEntry {
+    fn id(&self) -> &str {
+        self.surface.id()
+    }
+
+    fn identity(&self) -> NativePopupSurfaceIdentity {
+        self.surface.identity()
+    }
+}
+
+impl Drop for PopupSurfaceEntry {
+    fn drop(&mut self) {
+        // 先显式结束本层上下文，再让表面 Drop 收口 XID。失败不阻止回收，
+        // 但绝不允许旧 InputContext 的 Commit/Preedit 继续存活。
+        if let Some(mut ime) = self.ime.take() {
+            ime.reset();
+            ime.focus_out();
+            let _ = ime.take_events();
+        }
+        // 显式先释放 adapter；即使将来字段顺序被调整，也不会反过来先
+        // DestroyWindow 而让读屏器短暂持有已失效的 AT-SPI 根。
+        #[cfg(feature = "a11y")]
+        {
+            let _ = self.a11y.take();
+        }
+    }
+}
+
+/// 仍在表内时先释放键盘/指针，再允许调用方移除身份。
+///
+/// 外部 DestroyNotify 已把表面标记为 invalidated，不能再向旧 XID 发请求；
+/// 其余路径若释放失败，表面必须继续留在表里，由整栈回退/下一帧重试。
+fn release_native_popup_entry(entry: &mut PopupSurfaceEntry, owner_wid: u32) -> Result<(), String> {
+    if entry.surface.is_invalidated() {
+        return Ok(());
+    }
+    let keyboard = entry
+        .surface
+        .set_keyboard_focused(false, owner_wid)
+        .map_err(|error| format!("释放键盘失败：{error}"));
+    let pointer = entry
+        .surface
+        .set_pointer_wanted(false)
+        .map_err(|error| format!("释放指针失败：{error}"));
+    combine_native_popup_input_release(keyboard, pointer)
+}
+
+/// 独立聚合键盘/指针清理结果：一个通道失败不能跳过另一个通道。
+fn combine_native_popup_input_release(
+    keyboard: Result<(), String>,
+    pointer: Result<(), String>,
+) -> Result<(), String> {
+    match (keyboard, pointer) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(keyboard), Err(pointer)) => Err(format!("{keyboard}；{pointer}")),
+    }
+}
+
+/// 一次焦点恢复尝试的动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupFocusRestoreAction {
+    /// 焦点已经是主窗口，或已属于外部应用；不需要也不允许抢回。
+    ClearPending,
+    /// 焦点落在 root/None，需要显式还给主窗口。
+    RestoreMain,
+    /// 查询失败；保留 pending，等待下一次帧边界重试。
+    RetainPending,
+}
+
+/// 只依赖 GetInputFocus 结果的状态判断，便于无 X server 单测。
+fn popup_focus_restore_action(
+    queried_focus: Result<u32, String>,
+    main_wid: u32,
+    root_wid: u32,
+) -> PopupFocusRestoreAction {
+    match queried_focus {
+        Err(_) => PopupFocusRestoreAction::RetainPending,
+        Ok(focus) if focus == main_wid => PopupFocusRestoreAction::ClearPending,
+        Ok(focus) if focus == 0 || focus == root_wid => PopupFocusRestoreAction::RestoreMain,
+        Ok(_) => PopupFocusRestoreAction::ClearPending,
+    }
+}
+
+/// SetInputFocus 成功后清除 pending；失败必须保留，等待跨帧重试。
+fn popup_focus_restore_settled(result: Result<(), String>) -> PopupFocusRestoreAction {
+    if result.is_ok() {
+        PopupFocusRestoreAction::ClearPending
+    } else {
+        PopupFocusRestoreAction::RetainPending
+    }
+}
+
+/// 主连接按键位图；滚轮/侧键不参与指针抓取的生命周期。
+fn main_pointer_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Middle => 1 << 1,
+        MouseButton::Right => 1 << 2,
+    }
+}
+
+/// 按 id 查找、按 z-order 保存的原生表面表。
+#[derive(Default)]
+struct PopupSurfaceTable {
+    /// 从底到顶。
+    entries: Vec<PopupSurfaceEntry>,
+    /// 最近一次成功 sibling restack 的身份顺序。
+    restacked_order: Vec<NativePopupSurfaceIdentity>,
+}
+
+impl PopupSurfaceTable {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &PopupSurfaceEntry> {
+        self.entries.iter()
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut PopupSurfaceEntry> {
+        self.entries.iter_mut()
+    }
+
+    fn top(&self) -> Option<&PopupSurfaceEntry> {
+        self.entries.last()
+    }
+
+    fn find(&self, id: &str) -> Option<&PopupSurfaceEntry> {
+        self.entries.iter().find(|entry| entry.id() == id)
+    }
+
+    fn find_mut(&mut self, id: &str) -> Option<&mut PopupSurfaceEntry> {
+        self.entries.iter_mut().find(|entry| entry.id() == id)
+    }
+
+    /// 只有 id 和 token 同时匹配时才移除；旧事件不得碰新表面。
+    fn take_identity(
+        &mut self,
+        id: &str,
+        identity: NativePopupSurfaceIdentity,
+    ) -> Option<PopupSurfaceEntry> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.id() == id && entry.identity() == identity)?;
+        let entry = self.entries.remove(index);
+        self.restacked_order
+            .retain(|candidate| *candidate != identity);
+        Some(entry)
+    }
+
+    fn identities(&self) -> Vec<NativePopupSurfaceIdentity> {
+        self.entries
+            .iter()
+            .map(PopupSurfaceEntry::identity)
+            .collect()
+    }
+
+    fn order(&self) -> Vec<&str> {
+        self.entries.iter().map(PopupSurfaceEntry::id).collect()
+    }
+}
+
+/// 把 [`UiTree::native_popup_stack`] 适配为有序原生表面计划。
+///
+/// 后端只消费快照里的 `native` 标志，不再回读 `Popup::is_native()`。
+/// `native` 必须形成从某层到栈顶的连续后缀；任何不连续、重复、非法
+/// z_index 或超限都整栈失败闭合，不允许创建半原生栈。
+fn select_native_popup_plan(stack: Option<NativePopupStack>) -> NativePopupPlan {
+    let Some(stack) = stack else {
+        return NativePopupPlan::NoStack;
+    };
+    if stack.modal_present {
+        return NativePopupPlan::Modal {
+            generation: stack.generation,
+        };
+    }
+    if stack.layers.is_empty() {
+        return NativePopupPlan::NoSurface {
+            generation: stack.generation,
+        };
+    }
+    if stack.layers.len() > MAX_NATIVE_POPUP_LAYERS {
+        return NativePopupPlan::FailClosed {
+            reason: "原生弹层数量超过后端上限",
+        };
+    }
+
+    let mut first_native = None;
+    let mut seen = std::collections::HashSet::new();
+    for (index, layer) in stack.layers.iter().enumerate() {
+        if layer.z_index != index as u32 {
+            return NativePopupPlan::FailClosed {
+                reason: "原生弹层 z_index 与栈下标不一致",
+            };
+        }
+        if !seen.insert(layer.id.as_str()) {
+            return NativePopupPlan::FailClosed {
+                reason: "原生弹层栈出现重复 id",
+            };
+        }
+        if layer.native {
+            first_native.get_or_insert(index);
+        } else if first_native.is_some() {
+            return NativePopupPlan::FailClosed {
+                reason: "原生弹层 native 标志不是连续后缀",
+            };
+        }
+    }
+
+    let Some(first_native) = first_native else {
+        return NativePopupPlan::NoSurface {
+            generation: stack.generation,
+        };
+    };
+    NativePopupPlan::Surfaces {
+        generation: stack.generation,
+        layers: stack.layers[first_native..].to_vec(),
+    }
+}
+
+/// 关闭/切换帧只接受 owner 与当前 focus 一致、且表面身份未过期的候选。
+///
+/// `Main` 候选使用主窗口客户区坐标，关闭最后一个原生表面时仍可安全提交。
+/// `Popup` 候选必须指向当前已经应用的同一个原生表面；generation 不一致说明
+/// 请求属于旧表面，不能把旧 owner-local 坐标重套到新表面。
+fn transition_ime_anchor(
+    anchor: Option<&PopupImeAnchor>,
+    focus_owner: Option<&PopupFocusOwner>,
+    generation: Option<u64>,
+    applied_surface: Option<(&str, u64)>,
+) -> Option<PopupImeAnchor> {
+    let anchor = anchor?;
+    if focus_owner? != &anchor.owner {
+        return None;
+    }
+    match &anchor.owner {
+        PopupFocusOwner::Main => Some(anchor.clone()),
+        PopupFocusOwner::Popup(owner) => {
+            let (surface_id, surface_generation) = applied_surface?;
+            (surface_id == owner && Some(surface_generation) == generation).then(|| anchor.clone())
+        }
+    }
+}
+
+/// 从树读取栈快照，并把每个 layer 对齐到当前布局的 native 选择。
+fn native_popup_frame_for(tree: &mut UiTree) -> NativePopupFrame {
+    let stack = tree.native_popup_stack();
+    let pointer_capture_loss_epoch = tree.pointer_capture_loss_epoch();
+    let layers = stack
+        .as_ref()
+        .map(|stack| stack.layers.clone())
+        .unwrap_or_default();
+    let generation = stack.as_ref().map(|stack| stack.generation);
+    let focus_owner = stack.as_ref().map(|stack| stack.focus_owner.clone());
+    let pointer_owner = stack.as_ref().map(|stack| stack.pointer_owner.clone());
+    let ime_anchor = stack.as_ref().and_then(|stack| stack.ime_anchor.clone());
+    let ime_owner_rect = match (stack.as_ref(), ime_anchor.as_ref()) {
+        (Some(stack), Some(anchor)) => match &anchor.owner {
+            PopupFocusOwner::Main => None,
+            PopupFocusOwner::Popup(id) => stack
+                .layers
+                .iter()
+                .find(|layer| &layer.id == id)
+                .map(|layer| layer.rect),
+        },
+        _ => None,
+    };
+    if stack.is_none()
+        && tree.popup_hosting() == PopupHosting::NativeWhenClipped
+        && tree
+            .popups()
+            .iter()
+            .any(|popup| popup.widget().is_open() && !popup.rect().is_empty())
+    {
+        // `native_popup_stack` 会在超限/重复 id 等情况下失败闭合为 `None`。
+        // 后端只能依据快照的 native 后缀判断原生层，不能再读
+        // `Popup::is_native()` 二次推导。这里只要仍存在可见浮层，就把
+        // `None` 视为快照失败并整栈回退，避免静默丢层。
+        return NativePopupFrame {
+            plan: NativePopupPlan::FailClosed {
+                reason: "原生弹层栈失败闭合，但布局仍标记了原生层",
+            },
+            layers,
+            generation,
+            focus_owner,
+            pointer_owner,
+            pointer_capture_loss_epoch,
+            ime_anchor,
+            ime_owner_rect,
+        };
+    }
+    let plan = select_native_popup_plan(stack);
+    NativePopupFrame {
+        plan,
+        layers,
+        generation,
+        focus_owner,
+        pointer_owner,
+        pointer_capture_loss_epoch,
+        ime_anchor,
+        ime_owner_rect,
+    }
+}
 
 /// 一个已创建并显示的 X11 窗口。
 pub struct X11Window {
@@ -48,12 +496,20 @@ pub struct X11Window {
     wm_delete_window: u32,
     /// 被 `wake()` 置位的标志（`poll` 的短轮询会检查它）
     woken: Arc<AtomicBool>,
+    /// 不可否决的终止信号：主窗口被外部销毁或连接已不可恢复。
+    ///
+    /// 不能塞进 `RawEvent::Close`：那条路径会经过 `Host::on_close_request`，
+    /// 允许应用否决一个已经不可能继续渲染的窗口。由
+    /// [`WindowBackend::take_forced_close`] 一次性取走。
+    forced_close: bool,
     /// MIT-SHM：有则走共享内存，没有则回退到分块 PutImage
     shm: Option<ShmState>,
-    /// 三种光标形状（`None` = 服务器没有 cursor 字体，保持默认）
+    /// 预创建的光标形状（`None` = 服务器没有 cursor 字体，保持默认）
     cursors: Option<Cursors>,
-    /// 当前光标形状（避免每帧重发请求）
+    /// 当前**请求**的光标形状（避免每帧重发请求）
     cursor_now: CursorShape,
+    /// 主窗口实际应用成功的形状；资源不可用时为 `None`。
+    cursor_applied: Option<CursorShape>,
     /// CPU 光栅器：清屏 + 整树绘制 + 上屏三段都在 [`X11Window::render_tree`] 里。
     soft: SoftBackend,
     /// 可选 EGL/GLES3 场景后端；失败或 `Y901_FORCE_SOFT` 时为 `None`。
@@ -83,6 +539,64 @@ pub struct X11Window {
     ime: Box<dyn crate::ime::ImeClient>,
     /// 是否已经向 IME 声明过焦点（避免每个按键都发 `FocusIn`）。
     ime_focused: bool,
+    /// 上一帧归一化后的应用内 IME 焦点 owner。
+    ///
+    /// IBus 公共协议没有 XID 级 focus object；这里只用于检测 owner 切换并在
+    /// 同一 InputContext 上调用 Reset，避免旧控件组合态泄漏到新控件。
+    last_ime_owner: Option<PopupFocusOwner>,
+    /// 每个原生弹层独立的 InputContext 工厂（`None` = 旧单上下文兼容模式）。
+    popup_ime_factory: Option<PopupImeFactory>,
+    /// 是否启用按原生层隔离的 IME 路由。
+    popup_ime_isolated: bool,
+    /// 当前正在接收按键/候选/事件的上下文。
+    active_ime_target: ImeTarget,
+    /// 最近一次鼠标事件的位置；`after_frame` 据此向 `UiTree` 查询系统光标。
+    ///
+    /// 不在消费后清空：控件/布局可能在指针静止时变化，下一帧仍需重新判定光标。
+    last_pointer: Option<Pos>,
+    /// 主窗口在本次指针手势中是否持有 X11 `GrabPointer`。
+    ///
+    /// 从主窗口按下后，指针一旦离开客户区（包括进入原生弹层或窗口外），
+    /// 普通窗口事件就会断流；主连接必须主动抓取。弹层 owner 接管时先释放
+    /// 主抓取，再让对应表面抓取，避免两个连接争同一 active grab。
+    main_pointer_grabbed: bool,
+    /// 主连接当前按下的鼠标键位图（bit0=左、bit1=中、bit2=右）。
+    ///
+    /// 只有主连接收到的事件才更新它；弹层事件由树按同一 UiTree 派发，不能
+    /// 反过来让主连接误以为自己该抓取全局指针。
+    main_pointer_buttons: u8,
+    /// 当前可接受的指针来源与 owner 切换代号。
+    active_pointer_source: PointerRoutingMode,
+    active_pointer_source_epoch: u64,
+    /// 主连接旧 owner 队列的事件序列栅栏。
+    main_pointer_source_floor: Option<u16>,
+    /// 主 grab 失败后的退避与去重日志。
+    main_pointer_grab_retry_at: Option<std::time::Instant>,
+    main_pointer_grab_failures: u32,
+    /// 已要求释放主 grab，但 Ungrab+Sync 尚未确认成功；用于跨帧重试。
+    main_pointer_release_pending: bool,
+    /// 主连接轮询错误的聚合计数（首条/每 8 条日志）。
+    main_poll_error_count: u64,
+    /// 下一次允许打印主连接轮询错误的时间。
+    next_main_poll_log_at: Option<std::time::Instant>,
+    /// 平台已确认当前指针手势失去合法宿主（弹层销毁、外部失焦、owner 失效）。
+    ///
+    /// 在 `after_frame` 帧边界消费：先通知 UiTree 结束半完成手势，再释放所有
+    /// 抓取。用单次布尔而不是逐事件清理，保证重复 Destroy/FocusOut 只收口一次。
+    pointer_capture_lost_pending: Option<PointerCaptureLossRequest>,
+    /// 弹层 owner 切换栅栏累计丢弃的旧指针事件数（只增诊断计数）。
+    stale_popup_pointer_events: u64,
+    /// `ConfigureNotify` 后需要主动查询一次指针位置，不能继续用旧客户区坐标。
+    pointer_refresh_pending: bool,
+    /// 原生弹层窗口最近一次收到的光标形状（诊断 / 真 X server 测试用）。
+    popup_cursor_now: CursorShape,
+    /// 原生弹层实际应用成功的形状；资源不可用或尚未应用时为 `None`。
+    popup_cursor_applied: Option<CursorShape>,
+    /// 上一帧 `UiTree` 请求的原生弹层 id 集合（从底到顶）。
+    ///
+    /// 用来识别"原生弹层打开/关闭/替换"这一帧：此时 `UiTree` 里可能还留着
+    /// 弹层控件上报的 IME 候选点，不能把它当成主树的新坐标提交。
+    last_native_popup_ids: Vec<String>,
     /// X11 核心协议不提供"这是自动重复"标志；用按下位图与最近释放时间识别。
     pressed_keys: [bool; 256],
     /// 最近一次**真实** KeyRelease（用于识别 X11 的 release+press 自动重复）。
@@ -118,12 +632,30 @@ pub struct X11Window {
     dpi_scale: f32,
     /// 用同一套字体/DPI 配方创建弹层软光栅器（由 runtime 注入）。
     soft_factory: Option<SoftFactory>,
-    /// 当前原生弹层表面（最多一个）。
-    popup_surface: Option<NativePopupSurface>,
+    /// 当前原生弹层表面表，从底到顶。
+    popup_surfaces: PopupSurfaceTable,
+    /// 最近一次成功应用的原生弹层栈 generation。
+    popup_applied_generation: Option<u64>,
+    /// 最近一次成功应用的栈顶 id；兼容单表面诊断入口。
+    popup_applied_id: Option<String>,
+    /// 各表面被外部销毁后的同 generation 一次重建预算。
+    ///
+    /// 按 `(id, generation)` 记录；成功重建不清除，同一代再次被外部销毁
+    /// 才整栈回退，避免无限“销毁→重建”。
+    popup_external_retries: Vec<(String, u64)>,
+    /// 成功创建原生表面窗口的累计次数（诊断 / 测试用）。
+    popup_create_count: u64,
+    /// 成功执行 sibling restack 的累计次数（诊断 / 测试用）。
+    popup_restack_count: u64,
     /// 主窗口失焦后关闭原生弹层（由 `after_frame` 消费）。
     dismiss_native_popups: bool,
     /// 原生弹层 I/O 失败后，下一帧回退窗口内 Overlay。
     popup_failed: bool,
+    /// 焦点 owner 表面已丢失；回退/关闭收口时若 X focus 变成 root/None，
+    /// 需要显式还给主窗口，避免键盘永久无宿主。
+    popup_focus_restore_pending: bool,
+    /// pending 恢复失败后的下一次允许尝试时间，避免每帧同步往返。
+    popup_focus_restore_retry_at: Option<std::time::Instant>,
     /// 主窗口客户区原点在根窗口中的坐标缓存（移动后置空，按需重查）。
     owner_origin: Option<(i16, i16)>,
     /// 上次检查桌面设置的时间（节流：1 次/秒足够，桌面改缩放不是逐帧事件）。
@@ -250,7 +782,7 @@ struct XdndDrag {
     drop_pos: (f32, f32),
 }
 
-/// 对外可用的光标形状（与 `y901_ui::Cursor` 一一对应）。
+/// X11 窗口可用的系统光标形状。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorShape {
     /// 箭头（XC_left_ptr = 68）
@@ -259,9 +791,15 @@ pub enum CursorShape {
     Text,
     /// 手型（XC_hand2 = 60）—— 可点击元素
     Pointer,
+    /// 左右拖拽（XC_sb_h_double_arrow = 108）—— 竖向分割条
+    ResizeHorizontal,
+    /// 上下拖拽（XC_sb_v_double_arrow = 116）—— 横向分割条
+    ResizeVertical,
+    /// 抓取/拖动（XC_fleur = 52）
+    Grab,
 }
 
-/// 预先创建好的三个光标资源。
+/// 预先创建好的光标资源。
 struct Cursors {
     /// cursor 字体 ID。
     ///
@@ -271,8 +809,8 @@ struct Cursors {
     // 诊断 API：字体 id 由 `XSetFont` 设置后保留，供 `TextItem` 排字使用
     #[allow(dead_code)]
     font: u32,
-    /// 三个光标 ID，顺序：Default / Text / Pointer
-    ids: [u32; 3],
+    /// 光标 ID，顺序与 [`CursorShape`] 的声明顺序一致。
+    ids: [u32; 6],
 }
 
 /// 共享内存上屏所需的全部状态。
@@ -322,6 +860,13 @@ pub type RescaleFactory = Box<dyn FnMut(f32) -> Result<SoftBackend, String>>;
 /// 主窗口与原生弹层共用同一套字体、字号与主题；由 runtime 注入，窗口层不替
 /// 应用决定字体。返回 `Err` 时原生弹层回退窗口内 Overlay，不影响主窗口。
 pub type SoftFactory = Box<dyn FnMut(u32, u32, f32) -> Result<SoftBackend, String>>;
+
+/// 为每个原生弹层创建独立 IME 上下文的工厂。
+///
+/// runtime 安装后会为每个活动表面创建一份独立 InputContext；工厂返回
+/// `Err` 只禁用该层 IME，不把该层的按键/文本回退到主窗口上下文。
+/// 未安装工厂时保留 M1 的单上下文兼容行为（仅用于旧调用方）。
+pub type PopupImeFactory = Box<dyn FnMut() -> Result<Box<dyn ImeClient>, String>>;
 
 /// 选择 X11 的 DPI 缩放（物理 / 逻辑）。
 ///
@@ -762,6 +1307,7 @@ impl X11Window {
                 None
             }
         };
+        let cursor_applied = cursors.as_ref().map(|_| CursorShape::Default);
 
         // **XDND 声明放在构造前**：`XdndAware` 是窗口属性，越早设越好 ——
         // 文件管理器在窗口刚映射时就会探测它，晚一拍会让第一次拖放被拒。
@@ -796,9 +1342,11 @@ impl X11Window {
             wm_protocols,
             wm_delete_window,
             woken: Arc::new(AtomicBool::new(false)),
+            forced_close: false,
             shm,
             cursors,
             cursor_now: CursorShape::Default,
+            cursor_applied,
             soft,
             gpu: None,
             gpu_init_attempted: false,
@@ -813,9 +1361,16 @@ impl X11Window {
             rescale: None,
             dpi_scale: 1.0,
             soft_factory: None,
-            popup_surface: None,
+            popup_surfaces: PopupSurfaceTable::default(),
+            popup_applied_generation: None,
+            popup_applied_id: None,
+            popup_external_retries: Vec::new(),
+            popup_create_count: 0,
+            popup_restack_count: 0,
             dismiss_native_popups: false,
             popup_failed: false,
+            popup_focus_restore_pending: false,
+            popup_focus_restore_retry_at: None,
             owner_origin: None,
             last_dpi_check: std::time::Instant::now(),
             stale_configure: std::cell::Cell::new(None),
@@ -823,6 +1378,27 @@ impl X11Window {
             shm_slot: SHM_SLOT_FIRST + 1,
             ime: Box::new(crate::ime::NoIme),
             ime_focused: false,
+            last_ime_owner: None,
+            popup_ime_factory: None,
+            popup_ime_isolated: false,
+            active_ime_target: ImeTarget::Main,
+            last_pointer: None,
+            main_pointer_grabbed: false,
+            main_pointer_buttons: 0,
+            active_pointer_source: PointerRoutingMode::Free,
+            active_pointer_source_epoch: 0,
+            main_pointer_source_floor: None,
+            main_pointer_grab_retry_at: None,
+            main_pointer_grab_failures: 0,
+            main_pointer_release_pending: false,
+            main_poll_error_count: 0,
+            next_main_poll_log_at: None,
+            pointer_capture_lost_pending: None,
+            stale_popup_pointer_events: 0,
+            pointer_refresh_pending: false,
+            popup_cursor_now: CursorShape::Default,
+            popup_cursor_applied: None,
+            last_native_popup_ids: Vec::new(),
             pressed_keys: [false; 256],
             last_release: None,
             xdnd_atoms,
@@ -860,62 +1436,375 @@ impl X11Window {
 
     /// 当前原生弹层窗口 ID（诊断 / 真 X server 测试用）。
     pub fn native_popup_wid_for_test(&self) -> Option<u32> {
-        self.popup_surface.as_ref().map(NativePopupSurface::wid)
+        self.native_popup_wid_for_id_for_test(self.native_popup_id_for_test()?)
+    }
+
+    /// 当前原生表面的进程内唯一 token（诊断 / 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_token_for_test(&self) -> Option<u64> {
+        self.native_popup_token_for_id_for_test(self.native_popup_id_for_test()?)
+    }
+
+    /// 当前原生弹层 id（诊断 / 真 X server 测试用）。
+    ///
+    /// XID 属于单个客户端连接；旧表面销毁、新表面建连后服务器可能复用同一
+    /// 数值。判断“表面是否被替换”应优先比较本 id，而不是只比较 WID。
+    #[doc(hidden)]
+    pub fn native_popup_id_for_test(&self) -> Option<&str> {
+        self.popup_surfaces.top().map(PopupSurfaceEntry::id)
+    }
+
+    /// 当前原生表面数量（诊断 / 真 X server 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_count_for_test(&self) -> usize {
+        self.popup_surfaces.len()
+    }
+
+    /// 当前原生表面持有的 AT-SPI adapter 数量（诊断/真 X server 测试用）。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_adapter_count_for_test(&self) -> usize {
+        self.popup_surfaces
+            .iter()
+            .filter(|entry| entry.a11y.is_some())
+            .count()
+    }
+
+    /// 指定原生表面最近一次 AT-SPI 根 id（诊断/测试用）。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_root_id_for_test(&self, id: &str) -> Option<&str> {
+        self.popup_surfaces
+            .find(id)
+            .and_then(|entry| entry.a11y.as_ref())
+            .and_then(|adapter| adapter.last_root_id())
+    }
+
+    /// 指定原生表面最近一次推给 AT-SPI 的子树节点数（诊断/测试用）。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_node_count_for_test(&self, id: &str) -> Option<usize> {
+        self.popup_surfaces
+            .find(id)
+            .and_then(|entry| entry.a11y.as_ref())
+            .map(|adapter| adapter.last_node_count())
+    }
+
+    /// 指定原生表面最近一次 AT-SPI 根屏幕矩形（诊断/测试用）。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_bounds_for_test(&self, id: &str) -> Option<y901_ui::Rect> {
+        self.popup_surfaces
+            .find(id)
+            .and_then(|entry| entry.a11y.as_ref())
+            .and_then(|adapter| adapter.last_screen_rect())
+    }
+
+    /// 指定原生表面最近一次 AT-SPI window focused 状态（诊断/测试用）。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_focused_for_test(&self, id: &str) -> Option<bool> {
+        self.popup_surfaces
+            .find(id)
+            .and_then(|entry| entry.a11y.as_ref())
+            .and_then(|adapter| adapter.last_focused_state())
+    }
+
+    /// 当前原生表面 id 顺序，从底到顶。
+    #[doc(hidden)]
+    pub fn native_popup_order_for_test(&self) -> Vec<String> {
+        self.popup_surfaces
+            .order()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// 指定层级的原生窗口 ID。
+    #[doc(hidden)]
+    pub fn native_popup_wid_for_id_for_test(&self, id: &str) -> Option<u32> {
+        self.popup_surfaces
+            .find(id)
+            .map(|entry| entry.surface.wid())
+    }
+
+    /// 指定层级的表面 token。
+    #[doc(hidden)]
+    pub fn native_popup_token_for_id_for_test(&self, id: &str) -> Option<u64> {
+        self.popup_surfaces
+            .find(id)
+            .map(|entry| entry.identity().token.get())
+    }
+
+    /// 指定层级的原生矩形。
+    #[doc(hidden)]
+    pub fn native_popup_rect_for_id_for_test(&self, id: &str) -> Option<y901_ui::Rect> {
+        self.popup_surfaces
+            .find(id)
+            .map(|entry| entry.surface.rect())
+    }
+
+    /// 指定层级是否持有键盘抓取。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_grabbed_for_id_for_test(&self, id: &str) -> bool {
+        self.popup_surfaces
+            .find(id)
+            .is_some_and(|entry| entry.surface.keyboard_grabbed())
+    }
+
+    /// 指定层级是否被树要求持有键盘焦点。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_wanted_for_id_for_test(&self, id: &str) -> bool {
+        self.popup_surfaces
+            .find(id)
+            .is_some_and(|entry| entry.surface.keyboard_wanted_for_test())
+    }
+
+    /// 指定层级是否持有指针抓取。
+    #[doc(hidden)]
+    pub fn native_popup_pointer_grabbed_for_id_for_test(&self, id: &str) -> bool {
+        self.popup_surfaces
+            .find(id)
+            .is_some_and(|entry| entry.surface.pointer_grabbed())
+    }
+
+    /// 指定层级是否被树要求持有指针抓取。
+    #[doc(hidden)]
+    pub fn native_popup_pointer_wanted_for_id_for_test(&self, id: &str) -> bool {
+        self.popup_surfaces
+            .find(id)
+            .is_some_and(|entry| entry.surface.pointer_wanted_for_test())
+    }
+
+    /// 指定层级的 `SetInputFocus` 次数。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_focus_requests_for_id_for_test(&self, id: &str) -> Option<u64> {
+        self.popup_surfaces
+            .find(id)
+            .map(|entry| entry.surface.keyboard_focus_requests_for_test())
+    }
+
+    /// 指定层级的 `GrabKeyboard` 尝试次数。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_grab_attempts_for_id_for_test(&self, id: &str) -> Option<u64> {
+        self.popup_surfaces
+            .find(id)
+            .map(|entry| entry.surface.keyboard_grab_attempts_for_test())
+    }
+
+    /// 当前窗口生命周期内成功创建原生弹层窗口的次数（诊断 / 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_create_count_for_test(&self) -> u64 {
+        self.popup_create_count
+    }
+
+    /// 成功 sibling restack 的累计次数（诊断 / 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_restack_count_for_test(&self) -> u64 {
+        self.popup_restack_count
     }
 
     /// 当前原生弹层在客户区中的矩形（诊断 / 测试用）。
     pub fn native_popup_rect_for_test(&self) -> Option<y901_ui::Rect> {
-        self.popup_surface.as_ref().map(NativePopupSurface::rect)
+        self.native_popup_rect_for_id_for_test(self.native_popup_id_for_test()?)
+    }
+
+    /// 原生弹层当前软后端的字体度量：
+    /// `(cell_w, cell_h, text_size_px, dpi_scale)`。
+    #[doc(hidden)]
+    pub fn native_popup_font_metrics_for_test(&self) -> Option<(f32, f32, f32, f32)> {
+        self.popup_surfaces
+            .top()
+            .map(|entry| entry.surface.font_metrics_for_test())
     }
 
     /// 当前原生弹层是否持有指针抓取（诊断 / 真 X server 测试用）。
     pub fn native_popup_pointer_grabbed_for_test(&self) -> bool {
-        self.popup_surface
-            .as_ref()
-            .is_some_and(NativePopupSurface::pointer_grabbed)
+        self.popup_surfaces
+            .top()
+            .is_some_and(|entry| entry.surface.pointer_grabbed())
+    }
+
+    /// 主窗口当前是否持有跨客户区指针抓取（诊断 / 真 X server 测试用）。
+    #[doc(hidden)]
+    pub fn main_pointer_grabbed_for_test(&self) -> bool {
+        self.main_pointer_grabbed
+    }
+
+    /// 待消费的捕获丢失请求 `(owner, generation)`；诊断 / 真 X server 测试用。
+    #[doc(hidden)]
+    pub fn pending_pointer_capture_loss_for_test(&self) -> Option<(&'static str, Option<u64>)> {
+        self.pointer_capture_lost_pending.as_ref().map(|request| {
+            let owner = match request.owner.as_ref() {
+                Some(PopupPointerOwner::Main) => "main",
+                Some(PopupPointerOwner::Popup(_)) => "popup",
+                Some(PopupPointerOwner::Lost) => "lost",
+                None => "none",
+            };
+            (owner, request.generation)
+        })
+    }
+
+    /// 累计被弹层 owner 切换栅栏丢弃的旧指针事件数（诊断 / 真 X server 测试用）。
+    #[doc(hidden)]
+    pub fn stale_popup_pointer_events_for_test(&self) -> u64 {
+        self.stale_popup_pointer_events
     }
 
     /// 当前原生弹层是否持有键盘抓取（诊断 / 真 X server 测试用）。
     pub fn native_popup_keyboard_grabbed_for_test(&self) -> bool {
-        self.popup_surface
-            .as_ref()
-            .is_some_and(NativePopupSurface::keyboard_grabbed)
+        self.popup_surfaces
+            .top()
+            .is_some_and(|entry| entry.surface.keyboard_grabbed())
     }
 
-    /// 同步 `UiTree` 请求的原生表面：无请求则销毁；id 变化则重建；
-    /// 同一浮层则跟随位置，并在 `repaint` 或刚创建时重画。
-    fn sync_native_popup(&mut self, tree: &mut UiTree, repaint: bool) {
-        let Some(desired) = tree.native_popup_surface() else {
-            self.popup_surface = None;
-            return;
-        };
+    /// 当前原生弹层是否被树要求持有键盘焦点（诊断 / 真 X server 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_wanted_for_test(&self) -> bool {
+        self.popup_surfaces
+            .top()
+            .is_some_and(|entry| entry.surface.keyboard_wanted_for_test())
+    }
 
-        let recreate = self
-            .popup_surface
-            .as_ref()
-            .map(|surface| surface.id() != desired.id)
-            .unwrap_or(true);
-        let mut created = false;
-        if recreate {
-            self.popup_surface = None;
-            let w = desired.rect.w.round().clamp(1.0, u16::MAX as f32) as u32;
-            let h = desired.rect.h.round().clamp(1.0, u16::MAX as f32) as u32;
-            let soft = match self.soft_factory.as_mut() {
-                Some(factory) => match factory(w, h, self.dpi_scale) {
-                    Ok(soft) => soft,
-                    Err(error) => {
-                        self.fallback_native_popups(tree, error);
-                        return;
-                    }
-                },
-                None => {
-                    self.fallback_native_popups(
-                        tree,
-                        "X11 后端未注入软光栅器配方（set_soft_factory）".to_string(),
-                    );
+    /// 当前原生表面实际发出的 `SetInputFocus` 次数（诊断 / 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_focus_requests_for_test(&self) -> Option<u64> {
+        self.popup_surfaces
+            .top()
+            .map(|entry| entry.surface.keyboard_focus_requests_for_test())
+    }
+
+    /// 当前原生表面实际发出的 `GrabKeyboard` 次数（诊断 / 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_grab_attempts_for_test(&self) -> Option<u64> {
+        self.popup_surfaces
+            .top()
+            .map(|entry| entry.surface.keyboard_grab_attempts_for_test())
+    }
+
+    /// 同步 `UiTree` 的原生弹层栈。
+    fn sync_native_popup(&mut self, tree: &mut UiTree, frame: &NativePopupFrame, repaint: bool) {
+        match &frame.plan {
+            NativePopupPlan::NoStack => {
+                let changed = !self.popup_surfaces.is_empty()
+                    || self.popup_applied_generation.is_some()
+                    || self.popup_applied_id.is_some();
+                if !changed {
                     return;
                 }
-            };
+                let had_surface = !self.popup_surfaces.is_empty();
+                self.drop_all_native_popup_surfaces();
+                self.popup_applied_generation = None;
+                self.popup_applied_id = None;
+                if had_surface {
+                    tree.invalidate_all();
+                }
+            }
+            NativePopupPlan::NoSurface { generation } => {
+                self.apply_no_native_popup_surface(tree, *generation, false);
+            }
+            NativePopupPlan::Modal { generation } => {
+                self.apply_no_native_popup_surface(tree, *generation, true);
+            }
+            NativePopupPlan::FailClosed { reason } => {
+                self.fallback_native_popups(tree, reason.to_string());
+            }
+            NativePopupPlan::Surfaces { generation, layers } => {
+                self.sync_native_popup_surfaces(tree, frame, *generation, layers, repaint);
+            }
+        }
+    }
+
+    /// 没有任何原生表面的稳定状态：记录 generation，必要时销毁旧表面。
+    fn apply_no_native_popup_surface(&mut self, tree: &mut UiTree, generation: u64, modal: bool) {
+        let already_applied = self.popup_surfaces.is_empty()
+            && self.popup_applied_generation == Some(generation)
+            && self.popup_applied_id.is_none();
+        if already_applied {
+            return;
+        }
+        let had_surface = !self.popup_surfaces.is_empty();
+        self.drop_all_native_popup_surfaces();
+        self.popup_applied_generation = Some(generation);
+        self.popup_applied_id = None;
+        if had_surface || modal {
+            tree.invalidate_all();
+        }
+    }
+
+    /// 创建单个表面；失败由调用方负责整栈回退。
+    fn create_native_popup_entry(
+        &mut self,
+        id: &str,
+        rect: y901_ui::Rect,
+        origin: (i16, i16),
+    ) -> Result<PopupSurfaceEntry, String> {
+        let w = rect.w.round().clamp(1.0, u16::MAX as f32) as u32;
+        let h = rect.h.round().clamp(1.0, u16::MAX as f32) as u32;
+        let soft = match self.soft_factory.as_mut() {
+            Some(factory) => factory(w, h, self.dpi_scale)?,
+            None => {
+                return Err("X11 后端未注入软光栅器配方（set_soft_factory）".to_string());
+            }
+        };
+        let surface =
+            NativePopupSurface::open(&self.display_name, id.to_string(), rect, origin, soft)?;
+        let ime = match self.popup_ime_factory.as_mut() {
+            Some(factory) => match factory() {
+                Ok(ime) => Some(ime),
+                Err(error) => {
+                    eprintln!("[y901] X11 原生弹层独立 IME 创建失败（{id}）：{error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let popup_wid = surface.wid();
+        let applied = match self.apply_cursor_to(popup_wid, self.cursor_now) {
+            Ok(applied) => applied,
+            Err(error) => {
+                eprintln!("[y901] X11 设置原生弹层光标失败：{error}");
+                false
+            }
+        };
+        self.popup_cursor_now = self.cursor_now;
+        self.popup_cursor_applied = applied.then_some(self.cursor_now);
+        self.popup_create_count = self.popup_create_count.saturating_add(1);
+        Ok(PopupSurfaceEntry {
+            #[cfg(feature = "a11y")]
+            a11y: Some(crate::a11y::NativePopupA11y::new()),
+            generation: 0,
+            surface,
+            ime,
+        })
+    }
+
+    /// 维护有序 native 连续后缀。任何结构/创建/几何/渲染失败都整栈回退。
+    fn sync_native_popup_surfaces(
+        &mut self,
+        tree: &mut UiTree,
+        frame: &NativePopupFrame,
+        generation: u64,
+        layers: &[NativePopupLayer],
+        repaint: bool,
+    ) {
+        let same_shape = self.popup_applied_generation == Some(generation)
+            && self.popup_surfaces.len() == layers.len()
+            && self
+                .popup_surfaces
+                .entries
+                .iter()
+                .zip(layers)
+                .all(|(entry, layer)| {
+                    entry.id() == layer.id
+                        && entry.generation == generation
+                        && entry.surface.rect() == layer.rect
+                });
+        if same_shape {
+            // `generation` 只覆盖树内可见栈的变化，不包含主窗口在根窗口中的
+            // 原点。用户拖动/缩放主窗口时，栈快照可以完全不变，但每个原生
+            // 表面都必须跟随 owner 重新定位。`set_rect` 幂等且只发
+            // ConfigureWindow，不会隐式 restack。
             let origin = match self.current_owner_origin() {
                 Ok(origin) => origin,
                 Err(error) => {
@@ -923,54 +1812,387 @@ impl X11Window {
                     return;
                 }
             };
-            match NativePopupSurface::open(
-                &self.display_name,
-                desired.id.clone(),
-                desired.rect,
-                origin,
-                soft,
-            ) {
-                Ok(surface) => {
-                    self.popup_surface = Some(surface);
-                    created = true;
-                }
-                Err(error) => {
+            for (entry, layer) in self.popup_surfaces.entries.iter_mut().zip(layers) {
+                if let Err(error) = entry.surface.set_rect(origin, layer.rect) {
                     self.fallback_native_popups(tree, error);
                     return;
                 }
             }
+            self.apply_native_popup_input_ownership(frame);
+            if repaint
+                || self
+                    .popup_surfaces
+                    .iter()
+                    .any(|entry| entry.surface.needs_repaint())
+            {
+                if let Err(error) = self.render_native_popup_surfaces(tree, true) {
+                    self.fallback_native_popups(tree, error);
+                }
+            }
+            return;
         }
 
         let origin = match self.current_owner_origin() {
             Ok(origin) => origin,
             Err(error) => {
-                self.popup_surface = None;
                 self.fallback_native_popups(tree, error);
                 return;
             }
         };
-        let result = {
-            let Some(surface) = self.popup_surface.as_mut() else {
-                return;
-            };
-            surface.set_rect(origin, desired.rect).and_then(|()| {
-                if repaint || created {
-                    surface.render(tree)
-                } else {
-                    Ok(())
-                }
-            })
-        };
-        if let Err(error) = result {
-            self.popup_surface = None;
-            self.fallback_native_popups(tree, error);
+
+        // 不在新计划里的表面先留在身份表里完成可重试的键盘/指针释放。
+        // 任一步失败都保留整表并回退 Overlay；下一帧的 Drop 收口仍能重试，
+        // 而不是先移除唯一身份后只打印一条无法重试的错误。
+        let mut release_error = None;
+        for entry in self.popup_surfaces.entries.iter_mut().rev() {
+            if layers.iter().any(|layer| layer.id == entry.id()) {
+                continue;
+            }
+            if let Err(error) = release_native_popup_entry(entry, self.wid) {
+                release_error = Some(format!("释放关闭中的原生弹层 {} 失败：{error}", entry.id()));
+                break;
+            }
         }
+        if let Some(error) = release_error {
+            self.fallback_native_popups(tree, error);
+            return;
+        }
+
+        let mut old = std::mem::take(&mut self.popup_surfaces.entries);
+        let mut ordered = Vec::with_capacity(layers.len());
+        let mut created = false;
+        for layer in layers {
+            if let Some(index) = old.iter().position(|entry| entry.id() == layer.id) {
+                ordered.push(old.remove(index));
+                continue;
+            }
+            match self.create_native_popup_entry(&layer.id, layer.rect, origin) {
+                Ok(entry) => {
+                    ordered.push(entry);
+                    created = true;
+                }
+                Err(error) => {
+                    // 把已创建和旧表面都交回表，再统一销毁，绝不保留半原生栈。
+                    self.popup_surfaces.entries = ordered;
+                    self.popup_surfaces.entries.append(&mut old);
+                    self.popup_surfaces.restacked_order.clear();
+                    self.fallback_native_popups(tree, error);
+                    return;
+                }
+            }
+        }
+        self.popup_surfaces.entries = ordered;
+
+        // 这些表面已在表内完成焦点/抓取释放；现在只释放 GC/XID。
+        for entry in old.into_iter().rev() {
+            drop(entry);
+        }
+
+        for (entry, layer) in self.popup_surfaces.entries.iter_mut().zip(layers) {
+            if let Err(error) = entry.surface.set_rect(origin, layer.rect) {
+                self.fallback_native_popups(tree, error);
+                return;
+            }
+        }
+
+        let desired_order = self.popup_surfaces.identities();
+        if desired_order != self.popup_surfaces.restacked_order {
+            let mut sibling = None;
+            for entry in &mut self.popup_surfaces.entries {
+                if let Err(error) = entry.surface.stack_above(sibling) {
+                    self.fallback_native_popups(tree, error);
+                    return;
+                }
+                sibling = Some(entry.surface.wid());
+            }
+            self.popup_surfaces.restacked_order = desired_order;
+            self.popup_restack_count = self.popup_restack_count.saturating_add(1);
+        }
+
+        if let Err(error) = self.render_native_popup_surfaces(tree, repaint || created) {
+            self.fallback_native_popups(tree, error);
+            return;
+        }
+
+        self.apply_native_popup_input_ownership(frame);
+        for entry in &mut self.popup_surfaces.entries {
+            entry.generation = generation;
+        }
+        self.popup_applied_generation = Some(generation);
+        self.popup_applied_id = layers.last().map(|layer| layer.id.clone());
+        // 保留同一代已经用过的外部销毁重建预算；只有栈进入新 generation
+        // 才丢弃旧记录。成功重建不清预算，否则同一表面可被无限“销毁→重建”。
+        self.popup_external_retries
+            .retain(|(_, retry_generation)| *retry_generation == generation);
+    }
+
+    fn render_native_popup_surfaces(
+        &mut self,
+        tree: &mut UiTree,
+        force: bool,
+    ) -> Result<(), String> {
+        for entry in &mut self.popup_surfaces.entries {
+            if force || entry.surface.needs_repaint() {
+                entry.surface.render(tree)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 只让 `focus_owner` 表面取得键盘焦点/grab，只让 `pointer_owner` 表面
+    /// 取得指针抓取；Main/Lost 时全部释放。
+    fn apply_native_popup_input_ownership(&mut self, frame: &NativePopupFrame) {
+        self.reconcile_pointer_source(frame);
+        let focus_id = match frame.focus_owner.as_ref() {
+            Some(PopupFocusOwner::Popup(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        let pointer_id = match frame.pointer_owner.as_ref() {
+            Some(PopupPointerOwner::Popup(id)) => Some(id.as_str()),
+            _ => None,
+        };
+
+        // Popup 接管或 owner 已失效时，主连接的 active grab 必须先释放；
+        // 否则独立表面永远拿不到同一支指针。
+        if !matches!(frame.pointer_owner, Some(PopupPointerOwner::Main))
+            && self.release_main_pointer_grab_checked("native popup pointer owner")
+        {
+            self.main_pointer_buttons = 0;
+        }
+
+        let mut pointer_release_succeeded = !self.main_pointer_grabbed;
+        for entry in &mut self.popup_surfaces.entries {
+            if Some(entry.id()) != focus_id {
+                if let Err(error) = entry.surface.set_keyboard_focused(false, self.wid) {
+                    eprintln!("[y901] X11 释放非焦点弹层键盘失败：{error}");
+                }
+            }
+            if Some(entry.id()) != pointer_id {
+                if let Err(error) = entry.surface.set_pointer_wanted(false) {
+                    eprintln!("[y901] X11 释放非 owner 弹层指针失败：{error}");
+                    pointer_release_succeeded = false;
+                }
+            }
+        }
+        let mut focus_applied = false;
+        if let Some(id) = focus_id {
+            if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                match entry.surface.set_keyboard_focused(true, self.wid) {
+                    Ok(()) => focus_applied = true,
+                    Err(error) => {
+                        eprintln!("[y901] X11 同步原生弹层键盘焦点失败：{error}");
+                    }
+                }
+            }
+        }
+        if let Some(id) = pointer_id {
+            // 旧 owner 的 Ungrab+Sync 未确认时绝不尝试新 Grab；否则只会收到
+            // AlreadyGrabbed，甚至让两个连接的状态机同时错位。下一帧继续
+            // 先重试旧 owner 释放，成功后才启用新 owner。
+            if pointer_release_succeeded {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Err(error) = entry.surface.set_pointer_wanted(true) {
+                        eprintln!("[y901] X11 同步原生弹层指针抓取失败：{error}");
+                    }
+                }
+            }
+        } else if matches!(frame.pointer_owner, Some(PopupPointerOwner::Main)) {
+            // 主连接按键仍按下时保持主抓取；普通无手势帧不应占住全局指针。
+            self.ensure_main_pointer_grab();
+        }
+        if matches!(frame.pointer_owner, Some(PopupPointerOwner::Lost))
+            && (self.main_pointer_grabbed
+                || self.main_pointer_buttons != 0
+                || self
+                    .popup_surfaces
+                    .iter()
+                    .any(|entry| entry.surface.pointer_wanted_for_test()))
+        {
+            self.request_pointer_capture_lost_from_frame(frame);
+        }
+        if focus_id.is_none() {
+            // 树已把焦点收回主窗口；若旧 owner 被外部销毁后 X focus 留在
+            // root/None，这里补做一次显式归还。
+            self.restore_main_focus_after_native_popup_loss();
+        } else if focus_applied {
+            self.clear_popup_focus_restore();
+        }
+        // 先完成 X input focus 迁移，再切 IME 上下文；稳定帧在目标相同时
+        // 完全无动作，不会每帧重复 FocusOut/FocusIn。
+        self.sync_ime_target_for_frame(frame);
+    }
+
+    /// 按 id + `(wid, token)` 注销单个表面；不匹配时不触碰新表面。
+    fn retire_native_popup_surface(
+        &mut self,
+        id: &str,
+        identity: NativePopupSurfaceIdentity,
+        external_destroyed: bool,
+    ) -> bool {
+        let owner_wid = self.wid;
+        let cleanup = if external_destroyed {
+            Ok(())
+        } else {
+            self.popup_surfaces
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id() == id && entry.identity() == identity)
+                .map_or_else(
+                    || Err("原生弹层身份已变化".to_string()),
+                    |entry| release_native_popup_entry(entry, owner_wid),
+                )
+        };
+        if let Err(error) = cleanup {
+            // 保留身份表，下一次 render 先走整栈回退；不能先 take 掉唯一定位信息。
+            eprintln!("[y901] X11 原生弹层注销前释放输入失败，保留表面重试：{error}");
+            self.popup_failed = true;
+            return true;
+        }
+        let Some(entry) = self.popup_surfaces.take_identity(id, identity) else {
+            return false;
+        };
+        if external_destroyed {
+            let generation = entry.generation;
+            let already_retried =
+                self.popup_external_retries
+                    .iter()
+                    .any(|(retry_id, retry_generation)| {
+                        retry_id == id && *retry_generation == generation
+                    });
+            if already_retried {
+                eprintln!("[y901] X11 原生弹层再次被外部销毁，整栈回退：{id}");
+                self.popup_failed = true;
+            } else {
+                self.popup_external_retries
+                    .push((id.to_string(), generation));
+            }
+        } else {
+            self.popup_applied_generation = None;
+        }
+        drop(entry);
+        if matches!(&self.active_ime_target, ImeTarget::Popup(active) if active == id) {
+            // 活动上下文已随表面 Drop。先进入 Unavailable，等下一帧按树 owner
+            // 决定恢复主窗口还是重建后的弹层，不能直接把旧事件交给主上下文。
+            self.active_ime_target = ImeTarget::Unavailable;
+        }
+        self.popup_applied_id = self
+            .popup_surfaces
+            .top()
+            .map(|entry| entry.id().to_string());
+        true
+    }
+
+    /// 焦点 owner 丢失后，若 X focus 已落成 root/None/旧弹层，显式还给主窗口。
+    ///
+    /// PointerRoot、其它窗口或外部应用焦点一律不碰，避免把用户正在使用的
+    /// 应用焦点抢回本窗口。查询/设置失败保留 pending，由帧边界按短退避重试。
+    fn restore_main_focus_after_native_popup_loss(&mut self) {
+        if !self.popup_focus_restore_pending {
+            return;
+        }
+        if self
+            .popup_focus_restore_retry_at
+            .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
+        {
+            return;
+        }
+
+        let query = self.conn.get_input_focus();
+        let queried_focus = match &query {
+            Ok(state) => Ok(state.focus),
+            Err(error) => Err(error.clone()),
+        };
+        match popup_focus_restore_action(queried_focus, self.wid, self.root) {
+            PopupFocusRestoreAction::ClearPending => self.clear_popup_focus_restore(),
+            PopupFocusRestoreAction::RestoreMain => {
+                let result = self.conn.set_input_focus(self.wid);
+                if let Err(error) = &result {
+                    eprintln!("[y901] X11 原生弹层丢失后恢复主窗口焦点失败：{error}");
+                }
+                match popup_focus_restore_settled(result) {
+                    PopupFocusRestoreAction::ClearPending => self.clear_popup_focus_restore(),
+                    PopupFocusRestoreAction::RetainPending => {
+                        self.defer_popup_focus_restore_retry();
+                    }
+                    PopupFocusRestoreAction::RestoreMain => {
+                        unreachable!("SetInputFocus 不返回恢复动作")
+                    }
+                }
+            }
+            PopupFocusRestoreAction::RetainPending => {
+                if let Err(error) = &query {
+                    eprintln!("[y901] X11 原生弹层丢失后查询焦点失败：{error}");
+                }
+                self.defer_popup_focus_restore_retry();
+            }
+        }
+    }
+
+    fn request_popup_focus_restore(&mut self) {
+        self.popup_focus_restore_pending = true;
+        self.popup_focus_restore_retry_at = None;
+    }
+
+    fn clear_popup_focus_restore(&mut self) {
+        self.popup_focus_restore_pending = false;
+        self.popup_focus_restore_retry_at = None;
+    }
+
+    fn defer_popup_focus_restore_retry(&mut self) {
+        self.popup_focus_restore_retry_at = Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(POPUP_FOCUS_RESTORE_RETRY_MS),
+        );
+    }
+
+    /// 关闭顺序固定为顶到底：键盘 grab → 指针 grab → GC → XID → token 注销。
+    fn drop_all_native_popup_surfaces(&mut self) {
+        if self
+            .popup_surfaces
+            .entries
+            .iter()
+            .any(|entry| entry.surface.keyboard_cleanup_needed())
+        {
+            self.request_popup_focus_restore();
+        }
+        let owner_wid = self.wid;
+        for entry in self.popup_surfaces.entries.iter_mut().rev() {
+            if let Err(error) = release_native_popup_entry(entry, owner_wid) {
+                // 已决定整栈回退/关闭；保留诊断后仍然必须回收，避免半原生栈。
+                eprintln!(
+                    "[y901] X11 原生弹层最终销毁前释放输入失败（{}）：{error}",
+                    entry.id()
+                );
+            }
+        }
+        let entries = std::mem::take(&mut self.popup_surfaces.entries);
+        self.popup_surfaces.restacked_order.clear();
+        self.popup_external_retries.clear();
+        for entry in entries.into_iter().rev() {
+            drop(entry);
+        }
+        if self.popup_ime_isolated {
+            // 所有独立上下文已经 drop；若应用仍持有焦点，恢复主窗口上下文。
+            self.set_active_ime_target(ImeTarget::Main);
+        }
+        self.last_native_popup_ids.clear();
+        self.popup_cursor_now = CursorShape::Default;
+        self.popup_cursor_applied = None;
+        self.restore_main_focus_after_native_popup_loss();
     }
 
     /// 原生表面不可用时回退窗口内 Overlay，保证 UI 仍可见、可交互。
     fn fallback_native_popups(&mut self, tree: &mut UiTree, error: String) {
         eprintln!("[y901] X11 原生弹层不可用，回退窗口内 Overlay：{error}");
-        self.popup_surface = None;
+        let pointer_active = self.popup_surfaces.iter().any(|entry| {
+            entry.surface.pointer_wanted_for_test() || entry.surface.pointer_grabbed()
+        });
+        self.drop_all_native_popup_surfaces();
+        if pointer_active {
+            self.request_pointer_capture_lost();
+        }
+        self.popup_applied_generation = None;
+        self.popup_applied_id = None;
         tree.set_popup_hosting(PopupHosting::InWindow);
         tree.invalidate_all();
     }
@@ -983,6 +2205,93 @@ impl X11Window {
         let origin = self.conn.translate_coordinates(self.wid, self.root, 0, 0)?;
         self.owner_origin = Some(origin);
         Ok(origin)
+    }
+
+    /// 主窗口失焦后查询 X input focus 是否仍属于本窗口或本窗口的原生弹层。
+    ///
+    /// 弹层用独立连接设置焦点，因此主窗口只看到自己的 FocusOut；必须做一次
+    /// `GetInputFocus` 才能区分“焦点进入本弹层”和“切到其他应用/根窗口”。
+    fn input_focus_stays_in_window(&mut self) -> bool {
+        match self.conn.get_input_focus() {
+            Ok(state) => {
+                state.focus == self.wid
+                    || self
+                        .popup_surfaces
+                        .iter()
+                        .any(|entry| entry.surface.wid() == state.focus)
+            }
+            Err(error) => {
+                eprintln!("[y901] X11 查询 input focus 失败：{error}");
+                false
+            }
+        }
+    }
+
+    /// 判断本帧的 IME anchor 是否可以安全提交。
+    ///
+    /// - owner 必须与 `focus_owner` 一致；
+    /// - owner 是原生层时必须已有对应表面；表面已被外部销毁时等待下一帧；
+    /// - owner 是下层 Overlay 时仍可用同帧 layer 矩形换算，不要求它出现在
+    ///   原生后缀中。
+    fn ime_anchor_ready(&self, frame: &NativePopupFrame, anchor: &PopupImeAnchor) -> bool {
+        let Some(focus_owner) = frame.focus_owner.as_ref() else {
+            return false;
+        };
+        if focus_owner != &anchor.owner {
+            return false;
+        }
+        match &anchor.owner {
+            PopupFocusOwner::Main => transition_ime_anchor(
+                Some(anchor),
+                frame.focus_owner.as_ref(),
+                frame.generation,
+                None,
+            )
+            .is_some(),
+            PopupFocusOwner::Popup(id) => {
+                let Some(layer) = frame.layers.iter().find(|layer| &layer.id == id) else {
+                    return false;
+                };
+                if !layer.native {
+                    return true;
+                }
+                let Some(entry) = self.popup_surfaces.find(id) else {
+                    return false;
+                };
+                // 同一快照的 generation 必须与表面登记一致；若只是 IME anchor
+                // 让 generation 前进，表面仍在表内，按同帧 owner-local 坐标
+                // 提交是安全的——屏幕位置统一由当前主窗口 origin 换算，
+                // 不依赖表面要到 render 才更新的缓存 pos。
+                if frame.generation == Some(entry.generation) {
+                    transition_ime_anchor(
+                        Some(anchor),
+                        frame.focus_owner.as_ref(),
+                        frame.generation,
+                        Some((id.as_str(), entry.generation)),
+                    )
+                    .is_some()
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    /// 确认焦点离开主窗口与当前原生弹层后，走既有 `after_frame` 消控通路。
+    ///
+    /// 这里只置一次性标记，不直接改树或销毁表面；`after_frame` 会调用
+    /// `UiTree::close_native_popups()`，随后渲染阶段统一释放焦点、抓取和 XID。
+    /// 重复 FocusOut/外部失焦必须幂等。
+    fn request_native_popup_dismiss_on_external_focus_loss(&mut self) {
+        if self.ime_focused {
+            self.focus_out_active_ime();
+            self.ime_focused = false;
+        }
+        // 外部失焦收不到 KeyRelease，清掉按下位，避免回来后首次按键被误判 repeat。
+        self.pressed_keys.fill(false);
+        self.last_release = None;
+        self.request_pointer_capture_lost();
+        self.dismiss_native_popups = true;
     }
 
     /// 当前生效的缩放比（诊断/测试用）。
@@ -1020,6 +2329,12 @@ impl X11Window {
             Ok(soft) => {
                 self.soft = soft;
                 self.dpi_scale = new_scale;
+                // 已有弹层用的是旧缩放下的字体引擎；必须先销毁，让 render 阶段
+                // 用新 dpi_scale 重新走 soft_factory。只 resize 缓冲会让字号/度量错位。
+                self.drop_all_native_popup_surfaces();
+                self.popup_applied_generation = None;
+                self.popup_applied_id = None;
+                self.pointer_refresh_pending = true;
                 if let Some(gpu) = self.gpu.as_mut() {
                     // 新字体引擎的图集内容与旧纹理无关；主题/视口也按新配方同步。
                     let theme = *self.soft.theme();
@@ -1102,8 +2417,23 @@ impl X11Window {
     ///
     /// 传 `NoIme` 即关闭 IME，与没有 IME 的行为完全一致。
     pub fn set_ime(&mut self, ime: Box<dyn crate::ime::ImeClient>) {
+        if self.ime_focused {
+            self.focus_out_active_ime();
+        }
         self.ime = ime;
         self.ime_focused = false;
+        self.last_ime_owner = None;
+        self.active_ime_target = ImeTarget::Main;
+    }
+
+    /// 安装原生弹层独立 IME 上下文工厂。
+    ///
+    /// 安装后每个新建原生表面拥有自己的 InputContext；焦点/按键/候选和
+    /// Commit/Preedit 只走当前 owner。未安装时保留旧单上下文行为，供
+    /// 不涉及 IME 的测试替身使用。
+    pub fn set_popup_ime_factory(&mut self, factory: PopupImeFactory) {
+        self.popup_ime_factory = Some(factory);
+        self.popup_ime_isolated = true;
     }
 
     /// 当前输入法客户端是否真的可用。
@@ -1114,6 +2444,171 @@ impl X11Window {
     /// 当前窗口是否已向 IME 声明键盘焦点（诊断/测试用）。
     pub fn ime_focused(&self) -> bool {
         self.ime_focused
+    }
+
+    /// 当前原生表面持有的独立 IME 上下文数量（诊断/测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_ime_context_count_for_test(&self) -> usize {
+        self.popup_surfaces
+            .iter()
+            .filter(|entry| entry.ime.is_some())
+            .count()
+    }
+
+    /// 指定原生层是否有可用的独立 IME 上下文（诊断/测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_ime_available_for_id_for_test(&self, id: &str) -> bool {
+        self.popup_surfaces
+            .find(id)
+            .is_some_and(|entry| entry.ime.is_some())
+    }
+
+    /// 当前帧应使用的 IME 上下文。
+    ///
+    /// 非隔离兼容模式始终使用主上下文；隔离模式下，只有 `focus_owner`
+    /// 对应的原生层存在独立上下文时才路由到它。下层 Overlay 仍由主窗口
+    /// 绘制，因此继续使用主上下文。owner 指向原生层但上下文缺失时返回
+    /// `Unavailable`，不能把输入串给主窗口。
+    fn ime_target_for_frame(&self, frame: &NativePopupFrame) -> ImeTarget {
+        if !self.popup_ime_isolated {
+            return ImeTarget::Main;
+        }
+        let Some(owner) = frame.focus_owner.as_ref() else {
+            return ImeTarget::Main;
+        };
+        match owner {
+            PopupFocusOwner::Main => ImeTarget::Main,
+            PopupFocusOwner::Popup(id) => {
+                let Some(layer) = frame.layers.iter().find(|layer| &layer.id == id) else {
+                    return ImeTarget::Unavailable;
+                };
+                if !layer.native {
+                    return ImeTarget::Main;
+                }
+                self.popup_surfaces
+                    .find(id)
+                    .filter(|entry| {
+                        entry.ime.is_some() && entry.surface.keyboard_focus_registered()
+                    })
+                    .map_or(ImeTarget::Unavailable, |_| ImeTarget::Popup(id.clone()))
+            }
+        }
+    }
+
+    /// 丢弃指定上下文的已排队事件；用于 owner 切换时阻断旧 Commit/Preedit。
+    fn discard_ime_target_events(&mut self, target: &ImeTarget) {
+        match target {
+            ImeTarget::Main => {
+                let _ = self.ime.take_events();
+            }
+            ImeTarget::Popup(id) => {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Some(ime) = entry.ime.as_mut() {
+                        let _ = ime.take_events();
+                    }
+                }
+            }
+            ImeTarget::Unavailable => {}
+        }
+    }
+
+    fn focus_out_active_ime(&mut self) {
+        let target = self.active_ime_target.clone();
+        match &target {
+            ImeTarget::Main => {
+                self.ime.reset();
+                self.ime.focus_out();
+                let _ = self.ime.take_events();
+            }
+            ImeTarget::Popup(id) => {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Some(ime) = entry.ime.as_mut() {
+                        ime.reset();
+                        ime.focus_out();
+                        let _ = ime.take_events();
+                    }
+                }
+            }
+            ImeTarget::Unavailable => {}
+        }
+    }
+
+    fn focus_in_active_ime(&mut self) {
+        let target = self.active_ime_target.clone();
+        self.discard_ime_target_events(&target);
+        match &target {
+            ImeTarget::Main => {
+                self.ime.focus_in();
+            }
+            ImeTarget::Popup(id) => {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Some(ime) = entry.ime.as_mut() {
+                        ime.focus_in();
+                    }
+                }
+            }
+            ImeTarget::Unavailable => {}
+        }
+    }
+
+    /// owner 切换是单点状态机：旧上下文先 FocusOut，新上下文先清旧队列再
+    /// FocusIn。稳定帧完全无操作，避免重复 Reset/Focus。
+    fn set_active_ime_target(&mut self, target: ImeTarget) {
+        if !self.popup_ime_isolated {
+            self.active_ime_target = ImeTarget::Main;
+            return;
+        }
+        if target == self.active_ime_target {
+            return;
+        }
+        if self.ime_focused {
+            self.focus_out_active_ime();
+        }
+        self.active_ime_target = target;
+        if self.ime_focused {
+            self.focus_in_active_ime();
+        }
+    }
+
+    fn sync_ime_target_for_frame(&mut self, frame: &NativePopupFrame) {
+        let target = self.ime_target_for_frame(frame);
+        self.set_active_ime_target(target);
+    }
+
+    /// 只把当前 owner 的已到达事件并入主事件流。
+    ///
+    /// 非隔离兼容模式沿用 M1 单上下文；隔离模式下非活动上下文的事件
+    /// 保留在各自队列中，切回时先丢弃，绝不跨层提交。
+    fn push_active_ime_events(&mut self, out: &mut Vec<RawEvent>) {
+        if !self.popup_ime_isolated {
+            push_ime_events(&mut self.ime, out);
+            return;
+        }
+        match &self.active_ime_target {
+            ImeTarget::Main => push_ime_events(&mut self.ime, out),
+            ImeTarget::Popup(id) => {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Some(ime) = entry.ime.as_mut() {
+                        push_ime_events(ime, out);
+                    }
+                }
+            }
+            ImeTarget::Unavailable => {}
+        }
+    }
+
+    fn set_ime_cursor_on_target(&mut self, target: &ImeTarget, x: i32, y: i32, w: i32, h: i32) {
+        match target {
+            ImeTarget::Main => self.ime.set_cursor_location(x, y, w, h),
+            ImeTarget::Popup(id) => {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Some(ime) = entry.ime.as_mut() {
+                        ime.set_cursor_location(x, y, w, h);
+                    }
+                }
+            }
+            ImeTarget::Unavailable => {}
+        }
     }
 
     /// 只读光栅器（命令行工具 / 测试用）。
@@ -1237,6 +2732,11 @@ impl X11Window {
             self.popup_failed = false;
             self.fallback_native_popups(tree, "原生弹层事件读取失败".to_string());
         }
+        // 直接调用 render_tree（测试/既有 API）也必须消费 UI epoch；该收尾
+        // 不依赖可见弹层或 `pointer_owner=Lost`，并可能 invalidate_all。
+        // 因此必须在读取 dirty 形状之前完成。
+        let mut popup_frame = native_popup_frame_for(tree);
+        self.reconcile_pointer_capture_loss(tree, &mut popup_frame);
         // 本帧的脏区形状要在 `invalidate_all()` 之前取 —— 之后就只剩"全窗"了。
         //
         // `is_full()` 时 `rects()` 是空的（full 是一个**标志**，不是覆盖全窗的矩形），
@@ -1246,28 +2746,38 @@ impl X11Window {
         } else {
             tree.dirty().rects().len() as u32
         };
-        let popup_pending = self.popup_surface.is_some() || tree.native_popup_surface().is_some();
+        self.reconcile_pointer_source(&popup_frame);
+        let popup_pending = !self.popup_surfaces.is_empty()
+            || matches!(popup_frame.plan, NativePopupPlan::Surfaces { .. });
         let popup_repaint = self
-            .popup_surface
-            .as_ref()
-            .is_some_and(NativePopupSurface::needs_repaint);
+            .popup_surfaces
+            .iter()
+            .any(|entry| entry.surface.needs_repaint());
         if tree.dirty().is_empty() {
             // 画面没变，但读屏器可能刚连上来或发了动作：无障碍这一侧照常推进。
             self.stats.mark_skipped();
             if popup_pending {
                 // 主窗口不重绘，但原生弹层可能刚开、刚移动或被 Expose。
-                self.sync_native_popup(tree, popup_repaint);
+                self.sync_native_popup(tree, &popup_frame, popup_repaint);
             }
             #[cfg(feature = "a11y")]
-            self.pump_a11y(tree);
+            {
+                // `sync_native_popup` 可能刚销毁/重建表面；无障碍必须消费
+                // 同步后的同帧结构，而不是旧的只读预快照。
+                let a11y_frame = native_popup_frame_for(tree);
+                self.pump_a11y(tree, &a11y_frame);
+            }
             return Ok(());
         }
         if self.ensure_gpu() {
             match self.render_gpu_frame(tree, dirty_rects) {
                 Ok(()) => {
-                    self.sync_native_popup(tree, true);
+                    self.sync_native_popup(tree, &popup_frame, true);
                     #[cfg(feature = "a11y")]
-                    self.pump_a11y(tree);
+                    {
+                        let a11y_frame = native_popup_frame_for(tree);
+                        self.pump_a11y(tree, &a11y_frame);
+                    }
                     return Ok(());
                 }
                 Err(error) => {
@@ -1284,10 +2794,13 @@ impl X11Window {
 
         let result = self.render_cpu_frame(tree, dirty_rects);
         if result.is_ok() {
-            self.sync_native_popup(tree, true);
+            self.sync_native_popup(tree, &popup_frame, true);
         }
         #[cfg(feature = "a11y")]
-        self.pump_a11y(tree);
+        {
+            let a11y_frame = native_popup_frame_for(tree);
+            self.pump_a11y(tree, &a11y_frame);
+        }
         result
     }
 
@@ -1375,51 +2888,68 @@ impl X11Window {
     /// `update_if_active` 在**没有读屏器连接时是空操作**，所以代价只有一次快照；
     /// 换来的是永远不会出现"无障碍树与画面不一致"。
     #[cfg(feature = "a11y")]
-    fn pump_a11y(&mut self, tree: &mut UiTree) {
-        let Some(bridge) = self.a11y.as_mut() else {
-            return;
+    fn pump_a11y(&mut self, tree: &mut UiTree, frame: &NativePopupFrame) {
+        let snapshot = tree.snapshot();
+        let popup_snapshots: Vec<Option<y901_ui::NodeInfo>> = self
+            .popup_surfaces
+            .iter()
+            .map(|entry| crate::a11y::native_popup_snapshot(&snapshot, entry.id()))
+            .collect();
+        let popup_focus_registered = match frame.focus_owner.as_ref() {
+            Some(PopupFocusOwner::Popup(id)) => self
+                .popup_surfaces
+                .find(id)
+                .is_some_and(|entry| entry.surface.keyboard_focus_registered()),
+            _ => false,
         };
-        bridge.set_window_focused(self.ime_focused);
-        let (update, node_ids) = y901_a11y::to_tree_update_with_map(tree.snapshot());
-        bridge.push(update);
-        // 动作是**异步**到达的（AT-SPI 走 D-Bus），那一刻树可能已经变了：
-        // 用"最近一次推送"的映射反查，才是用户实际看到的那棵树。
-        self.a11y_node_ids = node_ids;
-        while let Some(req) = bridge.poll_action() {
-            let Some(id) = self
-                .a11y_node_ids
-                .y901_of(req.target_node)
-                .map(|id| id.to_string())
-            else {
-                // 节点已经不在树里：丢弃，并且**每个进程只告警一次**。
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "[y901] 无障碍动作指向已不存在的节点（AccessKit id {:?}），已丢弃",
-                        req.target_node
-                    );
+
+        // 先同步每个独立根，再用**本帧真正可承载**的 id 过滤主树。
+        // snapshot 缺失、rebase 失败或 AT-SPI adapter 未激活时必须 fail open：
+        // 弹层留在主树，不能同时从两个根消失。
+        let mut native_ids = HashSet::new();
+        let mut popup_requests = Vec::new();
+        for (entry, popup_root) in self.popup_surfaces.entries.iter_mut().zip(popup_snapshots) {
+            let popup_id = entry.id().to_string();
+            let focused = crate::a11y::popup_window_focused(
+                frame.focus_owner.as_ref(),
+                &popup_id,
+                entry.surface.keyboard_focus_registered(),
+            );
+            if let Some(adapter) = entry.a11y.as_mut() {
+                if adapter.synchronize(popup_root, entry.surface.screen_rect(), focused) {
+                    native_ids.insert(popup_id);
                 }
-                continue;
-            };
-            match y901_a11y::route_action(req.action, req.data.as_ref()) {
-                Some(y901_a11y::A11yDispatch::Focus) => {
-                    if let Some(target) = tree.a11y_focus_target(&id) {
-                        tree.set_focus(Some(target));
-                    }
+                for request in adapter.poll_actions() {
+                    popup_requests.push((adapter.y901_of(request.target_node), request));
                 }
-                Some(y901_a11y::A11yDispatch::Blur) => {
-                    if let Some(target) = tree.a11y_focus_target(&id) {
-                        if tree.focus() == Some(target.as_str()) {
-                            tree.set_focus(None);
-                        }
-                    }
-                }
-                Some(y901_a11y::A11yDispatch::Event(event)) => {
-                    tree.dispatch_to(&id, &event);
-                }
-                None => {}
             }
+        }
+
+        let main_root = crate::a11y::main_snapshot_without_native_popups(snapshot, &native_ids);
+        let main_focused = crate::a11y::main_window_focused(
+            self.ime_focused,
+            frame.focus_owner.as_ref(),
+            popup_focus_registered,
+        );
+
+        let mut main_requests = Vec::new();
+        if let Some(bridge) = self.a11y.as_mut() {
+            bridge.set_window_focused(main_focused);
+            let (update, node_ids) = y901_a11y::to_tree_update_with_map(main_root);
+            bridge.push(update);
+            while let Some(request) = bridge.poll_action() {
+                main_requests.push(request);
+            }
+            // 动作是**异步**到达的（AT-SPI 走 D-Bus）；用本 adapter 最近一次
+            // 推送的映射反查，不能拿另一个表面的 NodeIdMap 猜。
+            self.a11y_node_ids = node_ids;
+        }
+        crate::a11y::dispatch_a11y_requests(tree, &self.a11y_node_ids, main_requests);
+
+        // 每个原生表面各有一个 adapter 和一份 NodeIdMap；动作统一回派到
+        // 同一棵 UiTree。a11y 失败不影响表面生命周期。
+        for (id, request) in popup_requests {
+            crate::a11y::dispatch_one_a11y_request(tree, id, request);
         }
     }
 
@@ -1684,25 +3214,60 @@ impl X11Window {
         };
     }
 
-    /// 把上一次按键交给 IME 过滤；返回 `true` 表示 IME 已消费。
-    ///
-    /// 主连接与原生弹层连接共用这一路径：keycode / state 是服务器全局语义，
-    /// 即使事件来自弹层，也必须先经过同一个 IBus 上下文。
+    /// 主窗口按键交给主上下文过滤。
     fn filter_ime_key(&mut self, keycode: u8, state: u16) -> bool {
+        self.filter_ime_key_at(None, keycode, state)
+    }
+
+    /// 原生弹层按键只允许交给该层自己的上下文。
+    fn filter_ime_key_for_popup(&mut self, id: &str, keycode: u8, state: u16) -> bool {
+        self.filter_ime_key_at(Some(id), keycode, state)
+    }
+
+    /// 把按键交给当前 owner 的 IME 过滤；返回 `true` 表示已被消费。
+    ///
+    /// 隔离模式下主窗口事件不能借用弹层上下文，弹层事件也不能借用主上下文：
+    /// owner 不匹配时直接放行为普通按键。未安装弹层工厂时保留 M1 的单
+    /// 上下文兼容路径。
+    fn filter_ime_key_at(&mut self, popup: Option<&str>, keycode: u8, state: u16) -> bool {
         let (plain, shifted) = self.keymap.plain_and_shift(keycode);
         let shift = state & 1 != 0;
         let Some(ks) = (if shift { shifted.or(plain) } else { plain }) else {
             return false;
         };
+        let keyval = crate::keys::ibus_keyval(ks);
+        let ibus_state = crate::keys::ibus_state(state);
+        if !self.popup_ime_isolated {
+            if !self.ime_focused {
+                self.ime.focus_in();
+                self.ime_focused = true;
+            }
+            return self.ime.filter_key(keyval, keycode as u32, ibus_state) == KeyOutcome::Consumed;
+        }
+
+        let allowed = match (popup, &self.active_ime_target) {
+            (None, ImeTarget::Main) => true,
+            (Some(id), ImeTarget::Popup(active)) => id == active,
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
         if !self.ime_focused {
-            self.ime.focus_in();
+            self.focus_in_active_ime();
             self.ime_focused = true;
         }
-        self.ime.filter_key(
-            crate::keys::ibus_keyval(ks),
-            keycode as u32,
-            crate::keys::ibus_state(state),
-        ) == crate::ime::KeyOutcome::Consumed
+        let outcome = match popup {
+            None => self.ime.filter_key(keyval, keycode as u32, ibus_state),
+            Some(id) => self
+                .popup_surfaces
+                .find_mut(id)
+                .and_then(|entry| entry.ime.as_mut())
+                .map_or(KeyOutcome::Forward, |ime| {
+                    ime.filter_key(keyval, keycode as u32, ibus_state)
+                }),
+        };
+        outcome == KeyOutcome::Consumed
     }
 
     /// 把 keycode/state 映射为框架按键事件。
@@ -1751,6 +3316,13 @@ impl X11Window {
                 h: self.height as u32,
             },
             X11Event::ConfigureNotify { width, height, .. } => {
+                // **先失效原点缓存，再判断尺寸**：WM 拖动窗口时 ConfigureNotify
+                // 往往只改 x/y、尺寸不变；`configure_decision` 会提前返回 None，
+                // 若把清理放在后面，原生弹层/IME 会继续用旧根坐标。
+                self.owner_origin = None;
+                // 指针不会因窗口移动自动产生 MotionNotify。这里只标脏，
+                // after_frame 再发 QueryPointer，避免在事件热路径里做同步往返。
+                self.pointer_refresh_pending = true;
                 // 缩放刚变时，事件队列里可能还排着**旧尺寸**的 ConfigureNotify：
                 // 若照它重排，会把刚按新缩放建好的缓冲 resize 回去（字号新、缓冲旧 → 错位）。
                 // 代价：用户恰好把窗口拖回这个尺寸的那一次事件被吞掉（下一次 Expose 会补）。
@@ -1770,8 +3342,6 @@ impl X11Window {
                 // 就是为了这一行。
                 self.width = w;
                 self.height = h;
-                // 主窗口移动/缩放后，客户区原点可能变了；下一次同步原生弹层时重查。
-                self.owner_origin = None;
                 RawEvent::Resize {
                     w: w as u32,
                     h: h as u32,
@@ -1835,7 +3405,16 @@ impl X11Window {
                 y: *event_y as f32,
             },
             X11Event::Focus { .. } => return None,
-            X11Event::Destroy { .. } => RawEvent::Close,
+            X11Event::Destroy { .. } => {
+                // 外部销毁（窗口管理器强杀、其它客户端 DestroyWindow）后，
+                // 连接通常仍在，但窗口已经不能渲染，也没有合法的关闭按钮语义。
+                // 这是不可否决终止，不能走 Close -> on_close_request。
+                if !self.forced_close {
+                    eprintln!("[y901] X11 主窗口已被外部销毁，标记 forced close");
+                    self.forced_close = true;
+                }
+                return None;
+            }
             X11Event::ClientMessage {
                 message_type, data, ..
             } => {
@@ -1860,6 +3439,18 @@ impl X11Window {
     }
 }
 
+/// 框架光标 → X11 光标。
+fn cursor_shape(cursor: Cursor) -> CursorShape {
+    match cursor {
+        Cursor::Default => CursorShape::Default,
+        Cursor::Text => CursorShape::Text,
+        Cursor::Pointer => CursorShape::Pointer,
+        Cursor::ResizeHorizontal => CursorShape::ResizeHorizontal,
+        Cursor::ResizeVertical => CursorShape::ResizeVertical,
+        Cursor::Grab => CursorShape::Grab,
+    }
+}
+
 impl X11Window {
     /// 切换窗口光标形状。
     ///
@@ -1869,17 +3460,32 @@ impl X11Window {
     /// 为什么要幂等：`poll` 每帧都会告知"鼠标在哪"，如果每帧都发一次请求，
     /// 就是白白浪费带宽与服务端 CPU。
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), String> {
-        if self.cursor_now == shape {
+        if self.cursor_now == shape
+            && (self.cursor_applied == Some(shape) || self.cursors.is_none())
+        {
             return Ok(());
         }
+        let applied = self.apply_cursor_to(self.wid, shape)?;
+        self.cursor_now = shape;
+        self.cursor_applied = applied.then_some(shape);
+        Ok(())
+    }
+
+    /// 对任意窗口设置同一客户端的光标资源。
+    ///
+    /// 原生弹层是独立 X 顶层窗口，系统光标按窗口属性生效；只改主窗口会让
+    /// 指针静止在弹层上时仍显示弹层自己的默认光标。
+    fn apply_cursor_to(&mut self, target: u32, shape: CursorShape) -> Result<bool, String> {
         let Some(cursors) = self.cursors.as_ref() else {
-            self.cursor_now = shape;
-            return Ok(());
+            return Ok(false);
         };
         let idx = match shape {
             CursorShape::Default => 0,
             CursorShape::Text => 1,
             CursorShape::Pointer => 2,
+            CursorShape::ResizeHorizontal => 3,
+            CursorShape::ResizeVertical => 4,
+            CursorShape::Grab => 5,
         };
         let cid = cursors.ids[idx];
         // ChangeWindowAttributes(window, value-mask=Cursor(1<<14), value-list=cid)
@@ -1887,18 +3493,640 @@ impl X11Window {
         out.push(crate::opcode::CHANGE_WINDOW_ATTRIBUTES);
         out.push(0);
         out.extend_from_slice(&4u16.to_le_bytes());
-        out.extend_from_slice(&self.wid.to_le_bytes());
+        out.extend_from_slice(&target.to_le_bytes());
         out.extend_from_slice(&(1u32 << 14).to_le_bytes());
         out.extend_from_slice(&cid.to_le_bytes());
         self.conn.send(&out)?;
         self.conn.flush()?;
-        self.cursor_now = shape;
+        Ok(true)
+    }
+
+    /// 把当前光标形状同步到原生弹层窗口。
+    fn set_popup_cursor(&mut self, shape: CursorShape) -> Result<(), String> {
+        let wids: Vec<u32> = self
+            .popup_surfaces
+            .iter()
+            .map(|entry| entry.surface.wid())
+            .collect();
+        if wids.is_empty() {
+            return Ok(());
+        }
+        let mut applied = true;
+        for wid in wids {
+            applied &= self.apply_cursor_to(wid, shape)?;
+        }
+        self.popup_cursor_now = shape;
+        self.popup_cursor_applied = applied.then_some(shape);
         Ok(())
+    }
+
+    /// 当前**请求**的主窗口光标形状（诊断 / 真 X server 测试用）。
+    ///
+    /// 注意：资源创建失败时它仍会随请求变化；实际生效值请读
+    /// [`Self::cursor_applied_shape_for_test`]。
+    #[doc(hidden)]
+    pub fn cursor_shape_for_test(&self) -> CursorShape {
+        self.cursor_now
+    }
+
+    /// 主窗口实际成功应用的光标形状；`None` 表示 cursor 资源不可用。
+    #[doc(hidden)]
+    pub fn cursor_applied_shape_for_test(&self) -> Option<CursorShape> {
+        self.cursor_applied
+    }
+
+    /// 当前**请求**的原生弹层系统光标形状（诊断 / 真 X server 测试用）。
+    #[doc(hidden)]
+    pub fn native_popup_cursor_shape_for_test(&self) -> Option<CursorShape> {
+        (!self.popup_surfaces.is_empty()).then_some(self.popup_cursor_now)
+    }
+
+    /// 原生弹层实际成功应用的光标形状；`None` 表示未应用或资源不可用。
+    #[doc(hidden)]
+    pub fn native_popup_cursor_applied_shape_for_test(&self) -> Option<CursorShape> {
+        (!self.popup_surfaces.is_empty())
+            .then_some(self.popup_cursor_applied)
+            .flatten()
+    }
+
+    /// 模拟 cursor 资源创建失败，验证诊断不会把“请求值”当成“已应用”。
+    #[doc(hidden)]
+    pub fn drop_cursor_resources_for_test(&mut self) {
+        self.cursors = None;
+        self.cursor_applied = None;
+        self.popup_cursor_applied = None;
+    }
+
+    /// 同步主连接并返回服务器错误（真 X server 测试用）。
+    #[doc(hidden)]
+    pub fn sync_errors_for_test(&mut self) -> Result<Vec<crate::conn::X11Error>, String> {
+        self.conn.flush()?;
+        self.conn.sync()
+    }
+
+    /// 把最近一次鼠标事件的位置留给 `after_frame` 查询控件光标。
+    fn remember_pointer(&mut self, raw: &RawEvent) {
+        let pos = match raw {
+            RawEvent::MouseMove { x, y }
+            | RawEvent::MouseDown { x, y, .. }
+            | RawEvent::MouseUp { x, y, .. }
+            | RawEvent::Wheel { x, y, .. } => Some(Pos::new(*x, *y)),
+            _ => None,
+        };
+        if let Some(pos) = pos {
+            self.last_pointer = Some(pos);
+        }
+    }
+
+    /// 主连接收到指针按键后维护 active `GrabPointer`。
+    ///
+    /// 抓取失败不当作协议错误：焦点仍在，窗口内事件照常；下一个新按下会重试。
+    /// 成功后后续 Motion/Release 即使离开主窗口也会回到本连接，再由主树按
+    /// 客户区坐标派发。
+    fn note_main_pointer_event(&mut self, raw: &RawEvent) {
+        self.note_pointer_gesture_boundary(raw);
+        match raw {
+            RawEvent::MouseDown { button, .. } => {
+                self.main_pointer_buttons |= main_pointer_button_bit(*button);
+                self.ensure_main_pointer_grab();
+            }
+            RawEvent::MouseUp { button, .. } => {
+                self.main_pointer_buttons &= !main_pointer_button_bit(*button);
+                if self.main_pointer_buttons == 0 {
+                    self.release_main_pointer_grab();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 指针事件来源进入新手势/结束旧手势时推进 epoch。
+    ///
+    /// owner mode 不变也可能开始新手势（例如同层连续两次按下）；pending
+    /// Lost 必须带这个 epoch，旧清理不能命中新按下。
+    fn note_pointer_gesture_boundary(&mut self, raw: &RawEvent) {
+        if matches!(raw, RawEvent::MouseDown { .. } | RawEvent::MouseUp { .. }) {
+            self.active_pointer_source_epoch = self.active_pointer_source_epoch.wrapping_add(1);
+        }
+    }
+
+    /// 弹层事件只允许清除主连接遗留的按键位，不得据此启动主抓取。
+    ///
+    /// owner 从 Main 程序化切到 Popup 时，物理 Release 会由弹层的 grab
+    /// 收到而不是主连接；若不清掉旧位，下一次 owner 回 Main 会误抓全局指针。
+    fn note_popup_pointer_event(&mut self, raw: &RawEvent) {
+        self.note_pointer_gesture_boundary(raw);
+        if let RawEvent::MouseUp { button, .. } = raw {
+            self.main_pointer_buttons &= !main_pointer_button_bit(*button);
+            if self.main_pointer_buttons == 0 {
+                self.release_main_pointer_grab();
+            }
+        }
+    }
+
+    fn ensure_main_pointer_grab(&mut self) {
+        if self.main_pointer_grabbed || self.main_pointer_buttons == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .main_pointer_grab_retry_at
+            .is_some_and(|retry_at| now < retry_at)
+        {
+            return;
+        }
+        match self.conn.grab_pointer(self.wid) {
+            Ok(crate::conn::PointerGrabStatus::Success) => {
+                if self.main_pointer_grab_failures > 0 {
+                    eprintln!("[y901] X11 主窗口在抓取冲突解除后恢复 GrabPointer");
+                }
+                self.main_pointer_grabbed = true;
+                self.main_pointer_grab_failures = 0;
+                self.main_pointer_grab_retry_at = None;
+            }
+            Ok(status) => {
+                self.defer_main_pointer_grab(&format!("{status:?}"));
+            }
+            Err(error) => {
+                self.defer_main_pointer_grab(&error);
+            }
+        }
+    }
+
+    fn defer_main_pointer_grab(&mut self, reason: &str) {
+        self.main_pointer_grab_failures = self.main_pointer_grab_failures.saturating_add(1);
+        let shift = (self.main_pointer_grab_failures - 1).min(5);
+        let delay = std::time::Duration::from_millis(20u64 << shift)
+            .min(std::time::Duration::from_millis(500));
+        self.main_pointer_grab_retry_at = Some(std::time::Instant::now() + delay);
+        if self.main_pointer_grab_failures == 1 || self.main_pointer_grab_failures.is_multiple_of(8)
+        {
+            eprintln!(
+                "[y901] X11 主窗口未取得指针抓取（{reason}），{}ms 后重试",
+                delay.as_millis()
+            );
+        }
+    }
+
+    fn release_main_pointer_grab(&mut self) {
+        if !self.main_pointer_grabbed {
+            return;
+        }
+        if let Err(error) = self.conn.ungrab_pointer() {
+            eprintln!("[y901] X11 释放主窗口指针抓取失败：{error}");
+        } else {
+            // 只有请求成功越过 send+flush 才清本地 grabbed；失败保留身份，
+            // 下一帧/下一次 owner 切换仍可重试。
+            self.main_pointer_grabbed = false;
+            self.main_pointer_release_pending = false;
+            self.main_pointer_grab_failures = 0;
+            self.main_pointer_grab_retry_at = None;
+        }
+    }
+
+    /// owner 切离主窗口前同步释放：Ungrab + Sync 同时建立旧事件序列栅栏。
+    ///
+    /// 返回 `true` 表示本地已确认没有主窗口 grab，可以安全让新 owner 抓取。
+    /// 同步失败时保留 `main_pointer_grabbed` 并进入同一退避，绝不本地先清。
+    fn release_main_pointer_grab_checked(&mut self, reason: &str) -> bool {
+        if !self.main_pointer_grabbed {
+            self.main_pointer_release_pending = false;
+            return true;
+        }
+        self.main_pointer_release_pending = true;
+        if self
+            .main_pointer_grab_retry_at
+            .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
+        {
+            return false;
+        }
+        let ungrab = self.conn.ungrab_pointer();
+        let sync = if ungrab.is_ok() {
+            self.conn.sync()
+        } else {
+            Err("UngrabPointer 请求发送失败，跳过同步屏障".to_string())
+        };
+        self.main_pointer_source_floor = Some(self.conn.sequence());
+        match (ungrab, sync) {
+            (Ok(()), Ok(errors)) if errors.is_empty() => {
+                self.main_pointer_grabbed = false;
+                self.main_pointer_release_pending = false;
+                self.main_pointer_grab_failures = 0;
+                self.main_pointer_grab_retry_at = None;
+                true
+            }
+            (Ok(()), Ok(errors)) => {
+                self.note_main_poll_errors(&errors);
+                eprintln!("[y901] X11 主窗口切离前同步释放抓取报错（{reason}）：{errors:?}");
+                self.defer_main_pointer_grab_release(reason);
+                false
+            }
+            (ungrab, sync) => {
+                eprintln!(
+                    "[y901] X11 主窗口切离前释放抓取失败（{reason}）：ungrab={ungrab:?}, sync={sync:?}"
+                );
+                self.defer_main_pointer_grab_release(reason);
+                false
+            }
+        }
+    }
+
+    /// 主 grab 已发出 Ungrab 但同步屏障失败时的退避。
+    ///
+    /// 本地 `main_pointer_grabbed` 保持为真，避免新 owner 立刻 GrabPointer
+    /// 撞上服务器尚未处理完的旧 grab。
+    fn defer_main_pointer_grab_release(&mut self, reason: &str) {
+        self.main_pointer_grab_failures = self.main_pointer_grab_failures.saturating_add(1);
+        let shift = (self.main_pointer_grab_failures - 1).min(5);
+        let delay = std::time::Duration::from_millis(20u64 << shift)
+            .min(std::time::Duration::from_millis(500));
+        self.main_pointer_grab_retry_at = Some(std::time::Instant::now() + delay);
+        if self.main_pointer_grab_failures == 1 || self.main_pointer_grab_failures.is_multiple_of(8)
+        {
+            eprintln!(
+                "[y901] X11 主窗口指针释放未完成（{reason}），{}ms 后重试",
+                delay.as_millis()
+            );
+        }
+    }
+
+    fn fence_main_pointer_source(&mut self) {
+        match self.conn.sync() {
+            Ok(errors) if errors.is_empty() => {}
+            Ok(errors) => {
+                self.note_main_poll_errors(&errors);
+                eprintln!("[y901] X11 主连接 owner 切换同步报错：{errors:?}");
+            }
+            Err(error) => {
+                eprintln!("[y901] X11 主连接 owner 切换同步失败：{error}");
+            }
+        }
+        self.main_pointer_source_floor = Some(self.conn.sequence());
+    }
+
+    fn note_main_poll_errors(&mut self, errors: &[crate::conn::X11Error]) {
+        if errors.is_empty() {
+            return;
+        }
+        let before = self.main_poll_error_count;
+        self.main_poll_error_count = self
+            .main_poll_error_count
+            .saturating_add(errors.len() as u64);
+        let now = std::time::Instant::now();
+        if self
+            .next_main_poll_log_at
+            .is_none_or(|next_log_at| now >= next_log_at)
+            || before == 0
+        {
+            self.next_main_poll_log_at = Some(now + std::time::Duration::from_secs(1));
+            eprintln!(
+                "[y901] X11 主连接轮询收到 {} 个错误（累计 {}）：{:?}",
+                errors.len(),
+                self.main_poll_error_count,
+                errors
+            );
+        }
+    }
+
+    fn pointer_routing_mode_for_frame(&self, frame: &NativePopupFrame) -> PointerRoutingMode {
+        match frame.pointer_owner.as_ref() {
+            Some(PopupPointerOwner::Lost) => PointerRoutingMode::Lost,
+            Some(PopupPointerOwner::Popup(id)) => PointerRoutingMode::Popup {
+                id: id.clone(),
+                generation: frame.generation.unwrap_or(0),
+            },
+            Some(PopupPointerOwner::Main) | None if self.main_pointer_buttons != 0 => {
+                PointerRoutingMode::MainGesture
+            }
+            _ => PointerRoutingMode::Free,
+        }
+    }
+
+    /// owner 变化时切来源并给旧连接建序列栅栏；主→弹层先同步解除主 grab。
+    fn reconcile_pointer_source(&mut self, frame: &NativePopupFrame) {
+        let next = self.pointer_routing_mode_for_frame(frame);
+        if next == self.active_pointer_source {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.active_pointer_source, next.clone());
+        self.active_pointer_source_epoch = self.active_pointer_source_epoch.wrapping_add(1);
+
+        match previous {
+            PointerRoutingMode::MainGesture => {
+                if matches!(
+                    next,
+                    PointerRoutingMode::Popup { .. } | PointerRoutingMode::Lost
+                ) {
+                    if self.release_main_pointer_grab_checked("pointer owner takeover") {
+                        self.main_pointer_buttons = 0;
+                    }
+                } else {
+                    self.fence_main_pointer_source();
+                }
+            }
+            PointerRoutingMode::Popup { id, generation } => {
+                if self
+                    .popup_surfaces
+                    .find(&id)
+                    .is_some_and(|entry| entry.generation == generation)
+                {
+                    if let Some(entry) = self.popup_surfaces.find_mut(&id) {
+                        if let Err(error) = entry.surface.fence_pointer_source_events() {
+                            eprintln!("[y901] X11 弹层 {id} 指针来源切换同步失败：{error}");
+                        }
+                    }
+                }
+            }
+            PointerRoutingMode::Free | PointerRoutingMode::Lost => {}
+        }
+    }
+
+    fn pointer_source_is_current(&self, source: &PointerEventSource) -> bool {
+        match &self.active_pointer_source {
+            PointerRoutingMode::Free => true,
+            PointerRoutingMode::MainGesture => matches!(source, PointerEventSource::Main),
+            PointerRoutingMode::Popup { id, generation } => matches!(
+                source,
+                PointerEventSource::Popup {
+                    id: current_id,
+                    generation: current_generation,
+                } if current_id == id && current_generation == generation
+            ),
+            PointerRoutingMode::Lost => false,
+        }
+    }
+
+    fn main_pointer_event_is_current(&self, sequence: u16, synthetic: bool) -> bool {
+        let fresh = synthetic
+            || self
+                .main_pointer_source_floor
+                .is_none_or(|floor| crate::decode::sequence_at_or_after(sequence, floor));
+        fresh && self.pointer_source_is_current(&PointerEventSource::Main)
+    }
+
+    fn popup_pointer_event_is_current(
+        &self,
+        id: &str,
+        generation: u64,
+        _sequence: u16,
+        _synthetic: bool,
+    ) -> bool {
+        // 序列栅栏在弹层自己的连接上执行；主连接这里只校验 owner 身份。
+        self.pointer_source_is_current(&PointerEventSource::Popup {
+            id: id.to_string(),
+            generation,
+        })
+    }
+
+    fn is_pointer_raw(raw: &RawEvent) -> bool {
+        matches!(
+            raw,
+            RawEvent::MouseDown { .. }
+                | RawEvent::MouseUp { .. }
+                | RawEvent::MouseMove { .. }
+                | RawEvent::Wheel { .. }
+        )
+    }
+
+    /// 记录一次平台侧捕获丢失；真正的树清理在 `after_frame` 统一执行。
+    fn request_pointer_capture_lost(&mut self) {
+        let owner = match &self.active_pointer_source {
+            PointerRoutingMode::Popup { id, .. } => Some(PopupPointerOwner::Popup(id.clone())),
+            PointerRoutingMode::MainGesture | PointerRoutingMode::Free => {
+                Some(PopupPointerOwner::Main)
+            }
+            PointerRoutingMode::Lost => Some(PopupPointerOwner::Lost),
+        };
+        let generation = match &self.active_pointer_source {
+            PointerRoutingMode::Popup { generation, .. } => Some(*generation),
+            _ => None,
+        };
+        self.request_pointer_capture_lost_with_ui(owner, generation, None);
+    }
+
+    /// 记录树快照发布的 Lost；UI epoch 锁定具体那次失效 capture。
+    ///
+    /// UI epoch 独立于弹层栈：InWindow、没有可见层或栈失败闭合时，
+    /// `NativePopupFrame.pointer_owner` 可能是 `None`，但 epoch 仍必须消费。
+    /// 只要存在 epoch，owner 就固定为 `Lost`，不再从弹层 `pointer_owner` 推导。
+    fn request_pointer_capture_lost_from_frame(&mut self, frame: &NativePopupFrame) {
+        let ui_epoch = frame.pointer_capture_loss_epoch;
+        let (owner, generation) = if ui_epoch.is_some() {
+            (Some(PopupPointerOwner::Lost), None)
+        } else {
+            (frame.pointer_owner.clone(), frame.generation)
+        };
+        self.request_pointer_capture_lost_with_ui(owner, generation, ui_epoch);
+    }
+
+    fn request_pointer_capture_lost_for(
+        &mut self,
+        owner: Option<PopupPointerOwner>,
+        generation: Option<u64>,
+    ) {
+        self.request_pointer_capture_lost_with_ui(owner, generation, None);
+    }
+
+    fn request_pointer_capture_lost_with_ui(
+        &mut self,
+        owner: Option<PopupPointerOwner>,
+        generation: Option<u64>,
+        ui_epoch: Option<u64>,
+    ) {
+        let source = self.active_pointer_source.clone();
+        let source_epoch = self.active_pointer_source_epoch;
+        if let Some(pending) = self.pointer_capture_lost_pending.as_mut() {
+            if pending.source_epoch == source_epoch && pending.source == source {
+                // 同一手势里平台 Destroy 先到、UI Lost 后到：补上更精确的
+                // UI epoch，而不是丢掉后到的树内确认身份。
+                if pending.ui_epoch.is_none() && ui_epoch.is_some() {
+                    pending.owner = owner;
+                    pending.generation = generation;
+                    pending.ui_epoch = ui_epoch;
+                }
+                return;
+            }
+        }
+        self.pointer_capture_lost_pending = Some(PointerCaptureLossRequest {
+            owner,
+            generation,
+            source,
+            source_epoch,
+            ui_epoch,
+        });
+    }
+
+    /// pending 是否仍属于当前手势和当前树快照。
+    fn pointer_capture_loss_is_current(
+        &self,
+        request: &PointerCaptureLossRequest,
+        frame: &NativePopupFrame,
+    ) -> bool {
+        pointer_capture_loss_matches(
+            request,
+            &self.active_pointer_source,
+            self.active_pointer_source_epoch,
+            frame.pointer_owner.as_ref(),
+            frame.pointer_capture_loss_epoch,
+        )
+    }
+
+    /// 半完成手势收尾：摘平台抓取，再通知仍存活的捕获目标一次。
+    ///
+    /// 不合成 MouseUp。UiTree 会清 capture/pointer_button/dismiss_guard 与
+    /// hover；下一普通 MouseDown 是全新手势边界。
+    fn consume_pointer_capture_lost(
+        &mut self,
+        tree: &mut UiTree,
+        frame: &NativePopupFrame,
+    ) -> bool {
+        let Some(request) = self.pointer_capture_lost_pending.take() else {
+            return false;
+        };
+        if !self.pointer_capture_loss_is_current(&request, frame) {
+            // 旧 owner/旧 epoch 的清理迟到时只做幂等丢弃：不碰当前树 capture、
+            // 不碰新 owner 的 grab，也不合成任何事件。
+            eprintln!(
+                "[y901] X11 忽略过期指针捕获丢失（owner={:?}, generation={:?}, ui_epoch={:?}, source_epoch={}）",
+                request.owner,
+                request.generation,
+                request.ui_epoch,
+                request.source_epoch
+            );
+            return false;
+        }
+        self.active_pointer_source = PointerRoutingMode::Lost;
+        self.active_pointer_source_epoch = self.active_pointer_source_epoch.wrapping_add(1);
+        if self.release_main_pointer_grab_checked("pointer capture lost") {
+            self.main_pointer_buttons = 0;
+        }
+        for entry in self.popup_surfaces.entries.iter_mut().rev() {
+            if let Err(error) = entry.surface.set_pointer_wanted(false) {
+                eprintln!(
+                    "[y901] X11 捕获丢失后释放弹层 {} 指针失败：{error}",
+                    entry.id()
+                );
+            }
+        }
+        let had_capture = match request.ui_epoch {
+            Some(epoch) => tree.acknowledge_pointer_capture_lost(epoch),
+            None => tree.notify_pointer_capture_lost(),
+        };
+        if had_capture {
+            tree.invalidate_all();
+        }
+        self.pointer_refresh_pending = true;
+        true
+    }
+
+    /// 帧边界统一的捕获丢失收尾入口。
+    ///
+    /// UI epoch 可以来自无弹层、InWindow 或栈失败闭合的帧；是否创建 pending
+    /// 绝不能只看 `pointer_owner == Lost`。平台侧 Lost 仍保留原路径。消费时先
+    /// 释放主/弹层 grab，再按 epoch（或旧平台路径）结束 UiTree 手势。
+    fn reconcile_pointer_capture_loss(
+        &mut self,
+        tree: &mut UiTree,
+        frame: &mut NativePopupFrame,
+    ) -> bool {
+        let ui_loss = frame.pointer_capture_loss_epoch.is_some();
+        let platform_lost = matches!(frame.pointer_owner, Some(PopupPointerOwner::Lost));
+        let pending_platform_loss = self.pointer_capture_lost_pending.is_some();
+        if !ui_loss && !platform_lost && !pending_platform_loss {
+            return false;
+        }
+        if ui_loss || platform_lost {
+            self.request_pointer_capture_lost_from_frame(frame);
+        }
+        let consumed = self.consume_pointer_capture_lost(tree, frame);
+        if consumed {
+            *frame = native_popup_frame_for(tree);
+        }
+        consumed
+    }
+
+    /// 窗口移动/缩放后重新询问服务器指针位置。
+    ///
+    /// `QueryPointer` 直接返回 `win_x/win_y`，无需再做一次
+    /// `TranslateCoordinates`；指针在窗口外时清空缓存，避免旧位置继续驱动光标。
+    fn refresh_pointer_from_server(&mut self) {
+        self.pointer_refresh_pending = false;
+        match self.conn.query_pointer(self.wid) {
+            Ok(pointer) if pointer.same_screen => {
+                let x = pointer.win_x as i32;
+                let y = pointer.win_y as i32;
+                let inside = x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32;
+                self.last_pointer = inside.then(|| Pos::new(x as f32, y as f32));
+            }
+            Ok(_) => {
+                self.last_pointer = None;
+            }
+            Err(error) => {
+                eprintln!("[y901] X11 QueryPointer 失败：{error}");
+            }
+        }
+    }
+
+    /// 把客户区坐标里的 IME 候选点换算成根窗口坐标后交给 IBus。
+    fn set_ime_position(&mut self, x: f32, y: f32, target: &ImeTarget) {
+        match self.current_owner_origin() {
+            Ok((origin_x, origin_y)) => {
+                let screen_x = origin_x as i32 + x.round() as i32;
+                let screen_y = origin_y as i32 + y.round() as i32;
+                self.set_ime_cursor_on_target(target, screen_x, screen_y, 1, 1);
+            }
+            Err(error) => {
+                eprintln!("[y901] X11 IME 候选窗坐标换算失败：{error}");
+            }
+        }
+    }
+
+    /// 把栈发布的 owner-local IME 候选换算成根窗口坐标。
+    ///
+    /// 单 IBus context 不变；这里只解析候选点实际所属的宿主表面。
+    fn set_ime_anchor_position(
+        &mut self,
+        anchor: &PopupImeAnchor,
+        owner_rect: Option<y901_ui::Rect>,
+        target: &ImeTarget,
+    ) {
+        // 候选点始终从**当前主窗口客户区原点 + 同帧 layer 矩形**换算。
+        // 表面自己的 pos 只在 render 的 set_rect 中更新；runtime 的
+        // after_frame 早于 render，主窗口刚移动时用 surface.root_pos 会把
+        // 候选窗永久钉在旧屏幕位置（pending 随后已被消费）。
+        let origin = match self.current_owner_origin() {
+            Ok(origin) => origin,
+            Err(error) => {
+                eprintln!("[y901] X11 IME 候选窗坐标换算失败：{error}");
+                return;
+            }
+        };
+        let (x, y) = match &anchor.owner {
+            PopupFocusOwner::Main => (anchor.rect.x, anchor.rect.y),
+            PopupFocusOwner::Popup(owner) => {
+                let Some(owner_rect) = owner_rect else {
+                    eprintln!("[y901] X11 IME 候选所属 owner 已不在当前栈中：{owner}");
+                    return;
+                };
+                (owner_rect.x + anchor.rect.x, owner_rect.y + anchor.rect.y)
+            }
+        };
+        let (screen_x, screen_y) = (
+            origin.0 as i32 + x.round() as i32,
+            origin.1 as i32 + y.round() as i32,
+        );
+        self.set_ime_cursor_on_target(target, screen_x, screen_y, 1, 1);
     }
 }
 
 impl EventSource for X11Window {
     fn poll(&mut self, timeout_ms: u32) -> Vec<RawEvent> {
+        // 兼容旧 EventSource 调用方：forced close 一旦置位，不再碰连接，
+        // 也不重复产出任何普通事件。调用方仍需通过
+        // `WindowBackend::take_forced_close` 读取并消费该状态。
+        if self.forced_close {
+            return Vec::new();
+        }
         // 为什么用"短轮询 + 标志：没有 `poll(2)` 就无法同时等 socket 与自管管道；
         // 这里用 8ms 超时反复读，CPU 代价极小（空循环 125 次/秒）。
         let deadline =
@@ -1907,7 +4135,8 @@ impl EventSource for X11Window {
         loop {
             let slice = if timeout_ms == 0 { 0 } else { 8 };
             match self.conn.poll_events(slice) {
-                Ok((events, _errors)) => {
+                Ok((events, errors)) => {
+                    self.note_main_poll_errors(&errors);
                     for e in &events {
                         // 窗口焦点变化不映射成框架事件，但必须驱动 IME 与 AT-SPI：
                         // FocusOut 让 IBus 结束/放弃未完成组字；`ime_focused` 同时
@@ -1915,21 +4144,22 @@ impl EventSource for X11Window {
                         if let X11Event::Focus { focused, .. } = e {
                             if *focused {
                                 if !self.ime_focused {
-                                    self.ime.focus_in();
+                                    self.focus_in_active_ime();
                                     self.ime_focused = true;
                                 }
                             } else {
-                                if self.ime_focused {
-                                    self.ime.focus_out();
-                                    self.ime_focused = false;
+                                let focus_stays_inside = self.input_focus_stays_in_window();
+                                // 焦点进入本窗口的弹层时不关闭弹层，也不结束 IME
+                                // 组字；只有焦点真的去了外部窗口/根窗口才按原策略
+                                // 关闭原生弹层。
+                                if focus_stays_inside {
+                                    // 失焦期间收不到 KeyRelease（Alt-Tab、原生弹层关闭等），
+                                    // 即使只是内部转移，也要清掉按下位。
+                                    self.pressed_keys.fill(false);
+                                    self.last_release = None;
+                                } else {
+                                    self.request_native_popup_dismiss_on_external_focus_loss();
                                 }
-                                // 失焦期间收不到 KeyRelease（Alt-Tab、原生弹层关闭等），
-                                // 必须清掉按下位，否则回到窗口后的第一次按键会被误判为 repeat。
-                                self.pressed_keys.fill(false);
-                                self.last_release = None;
-                                // 与 Win32 一致：主窗口失焦即关闭原生弹层，
-                                // 不把“用户切到别的应用”误留在屏幕上。
-                                self.dismiss_native_popups = true;
                             }
                             continue;
                         }
@@ -1957,27 +4187,106 @@ impl EventSource for X11Window {
                                 continue;
                             }
                         }
+                        let pointer_meta = match e {
+                            X11Event::Button {
+                                sequence,
+                                synthetic,
+                                ..
+                            }
+                            | X11Event::Motion {
+                                sequence,
+                                synthetic,
+                                ..
+                            } => Some((*sequence, *synthetic)),
+                            _ => None,
+                        };
                         if let Some(raw) = self.map_event(e) {
+                            if Self::is_pointer_raw(&raw)
+                                && pointer_meta.is_some_and(|(sequence, synthetic)| {
+                                    !self.main_pointer_event_is_current(sequence, synthetic)
+                                })
+                            {
+                                continue;
+                            }
+                            self.note_main_pointer_event(&raw);
+                            self.remember_pointer(&raw);
                             out.push(raw);
                         }
                     }
+                    if self.forced_close {
+                        // 同批已解码的普通事件照常交付；但不要继续轮询、IME 或弹层，
+                        // 更不能在超时循环里把已经不可恢复的窗口伪装成“暂时没事件”。
+                        return out;
+                    }
                     // 把 IME 侧已到达的事件（非阻塞 try_recv）并入本轮事件流
-                    push_ime_events(&mut self.ime, &mut out);
-                    // 原生弹层是独立连接：主连接空闲时也必须轮询它，否则
-                    // 菜单/下拉里的鼠标事件永远进不了主树。
-                    let popup_poll = self.popup_surface.as_mut().map(NativePopupSurface::poll);
-                    if let Some(result) = popup_poll {
-                        match result {
-                            Ok(inputs) => {
+                    self.push_active_ime_events(&mut out);
+                    // 原生弹层是独立连接：主连接空闲时也必须轮询**整张表**，
+                    // 否则下层弹层的事件会在栈顶表面存在时永远进不了主树。
+                    // 先复制 id，避免持有表项借用后还要调用会修改表的注销逻辑。
+                    let popup_ids: Vec<String> = self
+                        .popup_surfaces
+                        .iter()
+                        .map(|entry| entry.id().to_string())
+                        .collect();
+                    let mut popup_focus_out = false;
+                    let mut popup_pointer_lost: Option<(String, u64)> = None;
+                    let mut popup_unmapped: Option<(String, u64)> = None;
+                    let owner_origin = match self.current_owner_origin() {
+                        Ok(origin) => Some(origin),
+                        Err(error) => {
+                            eprintln!(
+                                "[y901] X11 弹层事件根坐标查询失败，丢弃本轮真实指针事件：{error}"
+                            );
+                            None
+                        }
+                    };
+                    for popup_id in popup_ids {
+                        let Some(entry) = self.popup_surfaces.find_mut(&popup_id) else {
+                            continue;
+                        };
+                        let popup_generation = entry.generation;
+                        let pointer_active_before = entry.surface.pointer_wanted_for_test()
+                            || entry.surface.pointer_grabbed();
+                        match entry.surface.poll(owner_origin) {
+                            Ok(poll) => {
+                                let PopupPoll {
+                                    inputs,
+                                    stale_dropped,
+                                    destroyed,
+                                    unmapped,
+                                    focus_out,
+                                    keyboard_active_before,
+                                } = poll;
+                                self.stale_popup_pointer_events = self
+                                    .stale_popup_pointer_events
+                                    .saturating_add(stale_dropped as u64);
                                 for input in inputs {
                                     match input {
-                                        PopupInput::Raw(raw) => out.push(raw),
+                                        PopupInput::Raw(raw) => {
+                                            if Self::is_pointer_raw(&raw)
+                                                && !self.popup_pointer_event_is_current(
+                                                    &popup_id,
+                                                    popup_generation,
+                                                    0,
+                                                    false,
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            self.note_popup_pointer_event(&raw);
+                                            self.remember_pointer(&raw);
+                                            out.push(raw);
+                                        }
                                         PopupInput::Key {
                                             pressed,
                                             keycode,
                                             state,
                                         } => {
-                                            if pressed && self.filter_ime_key(keycode, state) {
+                                            if pressed
+                                                && self.filter_ime_key_for_popup(
+                                                    &popup_id, keycode, state,
+                                                )
+                                            {
                                                 continue;
                                             }
                                             if let Some(raw) =
@@ -1988,19 +4297,110 @@ impl EventSource for X11Window {
                                         }
                                     }
                                 }
+                                popup_focus_out |= focus_out;
+                                if let Some(identity) = destroyed {
+                                    if pointer_active_before {
+                                        popup_pointer_lost =
+                                            Some((popup_id.clone(), popup_generation));
+                                    }
+                                    if keyboard_active_before {
+                                        self.request_popup_focus_restore();
+                                    }
+                                    if self.retire_native_popup_surface(&popup_id, identity, true) {
+                                        // 外部销毁只让该表面失效；下一帧按同一快照
+                                        // 重建一次，不把整栈永久降级为 Overlay。
+                                        self.popup_applied_generation = None;
+                                        self.popup_applied_id = self
+                                            .popup_surfaces
+                                            .top()
+                                            .map(|entry| entry.id().to_string());
+                                        if self.popup_failed {
+                                            eprintln!(
+                                                "[y901] X11 原生弹层同代重建预算已用完，下一帧整栈回退（id={popup_id}, wid=0x{:X}, token={}）",
+                                                identity.wid,
+                                                identity.token.get()
+                                            );
+                                        } else {
+                                            eprintln!(
+                                                "[y901] X11 原生弹层被外部销毁，下一帧重建（id={popup_id}, wid=0x{:X}, token={}）",
+                                                identity.wid,
+                                                identity.token.get()
+                                            );
+                                        }
+                                    } else {
+                                        eprintln!(
+                                            "[y901] 忽略过期原生弹层 DestroyNotify（id={popup_id}）"
+                                        );
+                                    }
+                                }
+                                if let Some(identity) = unmapped {
+                                    // 外部取消映射让原生窗口不可见；不尝试偷偷重映射，
+                                    // 由下一帧整栈回退 Overlay，保证主窗口不漏层。
+                                    if pointer_active_before {
+                                        popup_pointer_lost =
+                                            Some((popup_id.clone(), popup_generation));
+                                    }
+                                    if keyboard_active_before {
+                                        self.request_popup_focus_restore();
+                                    }
+                                    popup_unmapped = Some((popup_id.clone(), popup_generation));
+                                    if self.retire_native_popup_surface(&popup_id, identity, false)
+                                    {
+                                        self.popup_failed = true;
+                                    }
+                                    eprintln!(
+                                        "[y901] X11 原生弹层窗口被外部 Unmap，整栈回退 Overlay（id={popup_id}, wid=0x{:X}, token={}）",
+                                        identity.wid,
+                                        identity.token.get()
+                                    );
+                                }
                             }
-                            Err(error) => {
-                                eprintln!("[y901] X11 原生弹层事件读取失败：{error}");
-                                self.popup_surface = None;
-                                self.popup_failed = true;
+                            Err(failure) => {
+                                if pointer_active_before {
+                                    popup_pointer_lost = Some((popup_id.clone(), popup_generation));
+                                }
+                                eprintln!(
+                                    "[y901] X11 原生弹层事件读取失败（id={popup_id}, wid=0x{:X}, token={}）：{}",
+                                    failure.identity.wid,
+                                    failure.identity.token.get(),
+                                    failure.error
+                                );
+                                if self.retire_native_popup_surface(
+                                    &popup_id,
+                                    failure.identity,
+                                    false,
+                                ) {
+                                    self.popup_applied_generation = None;
+                                    self.popup_applied_id = self
+                                        .popup_surfaces
+                                        .top()
+                                        .map(|entry| entry.id().to_string());
+                                    self.popup_failed = true;
+                                }
                             }
                         }
+                    }
+                    if let Some((popup_id, generation)) = popup_pointer_lost {
+                        self.request_pointer_capture_lost_for(
+                            Some(PopupPointerOwner::Popup(popup_id)),
+                            Some(generation),
+                        );
+                    }
+                    if popup_unmapped.is_some() {
+                        self.popup_applied_generation = None;
+                        self.popup_applied_id = None;
+                    }
+                    if popup_focus_out && !self.input_focus_stays_in_window() {
+                        // 任一 popup 先失焦后，主连接复核焦点去向。
+                        // FocusOut -> Main/本窗口内任一 popup 属于内部转移；
+                        // root、PointerRoot、None 或其它窗口才是外部失焦。
+                        self.request_native_popup_dismiss_on_external_focus_loss();
                     }
                     if !out.is_empty() || timeout_ms == 0 || std::time::Instant::now() >= deadline {
                         return out;
                     }
                     if self.woken.swap(false, Ordering::SeqCst) {
-                        push_ime_events(&mut self.ime, &mut out);
+                        self.push_active_ime_events(&mut out);
                         return out;
                     }
                 }
@@ -2009,7 +4409,7 @@ impl EventSource for X11Window {
                 // `poll_events` 内部已过滤 `WouldBlock`/`TimedOut`（返回空事件）
                 // 并对 `Interrupted` 重试，所以能到这里的 `Err` 分两类：
                 //
-                // 1. **连接已不可用**（EOF / 真实读错 / 不完整包）→ 推 `Close` 让主循环退出；
+                // 1. **连接已不可用**（EOF / 真实读错 / 不完整包）→ 标记 forced close；
                 // 2. **配置失败**（`set_nonblocking` / `set_read_timeout` 报错，如 EINVAL）→ **不是断线**，
                 //    它是我们自己写错的信号；把它当断线会让所有窗口在首帧后集体关闭（已发生）。
                 Err(e) => {
@@ -2018,9 +4418,11 @@ impl EventSource for X11Window {
                         // 配置错误：只报一次，不退出。
                         // 留在这里是为了让 bug 可见（否则又回到"静默空转"）。
                         eprintln!("[y901] X11 轮询配置错误（非断线）：{msg}");
-                    } else {
-                        eprintln!("[y901] X11 连接已不可用：{msg}（发 Close 让主循环退出）");
-                        out.push(RawEvent::Close);
+                    } else if !self.forced_close {
+                        eprintln!(
+                            "[y901] X11 连接已不可用：{msg}（标记 forced close，不询问 Host）"
+                        );
+                        self.forced_close = true;
                     }
                     return out;
                 }
@@ -2108,11 +4510,19 @@ impl Presenter for X11Window {
 }
 
 impl WindowBackend for X11Window {
-    /// 语义：可阻塞至多 `wait_ms`；关闭（`RawEvent::Close`）由 `run_loop` 判定。
+    fn debug_waker(&self) -> Option<Arc<dyn Waker>> {
+        Some(<Self as EventSource>::waker(self))
+    }
+
+    /// 语义：可阻塞至多 `wait_ms`；可否决关闭走 `RawEvent::Close`，
+    /// 不可恢复终止通过 [`Self::take_forced_close`] 单独交付。
     fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>> {
+        if self.forced_close {
+            return Some(Vec::new());
+        }
         // 原生弹层在独立连接上；主窗口空闲等待时也必须按短切片轮询它，
         // 否则菜单 hover / 点击最多要等满 idle_wait（默认 100ms）。
-        let wait_ms = if self.popup_surface.is_some() {
+        let wait_ms = if !self.popup_surfaces.is_empty() {
             wait_ms.min(8)
         } else {
             wait_ms
@@ -2145,6 +4555,10 @@ impl WindowBackend for X11Window {
             });
         }
         Some(raws)
+    }
+
+    fn take_forced_close(&mut self) -> bool {
+        std::mem::take(&mut self.forced_close)
     }
 
     fn viewport(&self) -> (u32, u32) {
@@ -2211,8 +4625,8 @@ impl WindowBackend for X11Window {
 
     fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
         self.soft.set_theme(theme)?;
-        if let Some(surface) = self.popup_surface.as_mut() {
-            surface.set_theme(theme)?;
+        for entry in self.popup_surfaces.iter_mut() {
+            entry.surface.set_theme(theme)?;
         }
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.set_theme(theme);
@@ -2220,17 +4634,136 @@ impl WindowBackend for X11Window {
         Ok(())
     }
 
-    /// 渲染前消费“主窗口失焦”标记：与 Win32 一样，只关闭原生弹层，
-    /// 仍绘制在窗口内的 Overlay / 模态框不受影响。
-    fn after_frame(&mut self, tree: &mut UiTree, _host: &mut dyn Host) {
-        if std::mem::take(&mut self.dismiss_native_popups) {
-            tree.close_native_popups();
+    /// 渲染前消费平台待办：关闭失焦的原生弹层、定位 IME、更新系统光标。
+    fn after_frame(&mut self, tree: &mut UiTree, host: &mut dyn Host) {
+        // 平台丢失/owner 切换时旧 grab 的 Ungrab+Sync 可能暂时失败。保持
+        // main_pointer_grabbed 与按键位，不跨帧遗忘；确认成功后才清状态。
+        if self.main_pointer_release_pending
+            && self.release_main_pointer_grab_checked("deferred pointer release")
+        {
+            self.main_pointer_buttons = 0;
         }
+        let mut frame = native_popup_frame_for(tree);
+        // 必须早于 close_native_popups：捕获目标还在树/浮层里时才能收到
+        // pointer_capture_lost；随后关闭路径看到 capture 已空即可幂等收尾。
+        self.reconcile_pointer_capture_loss(tree, &mut frame);
+        let dismissed = if std::mem::take(&mut self.dismiss_native_popups) {
+            tree.close_native_popups()
+        } else {
+            0
+        };
+        if dismissed > 0 {
+            // 关闭会改变可见栈；Lost 已在关闭前收口，这里只刷新供 render 用的
+            // 同帧快照。
+            frame = native_popup_frame_for(tree);
+        }
+        self.reconcile_pointer_source(&frame);
+
+        let current_ime_owner = frame.focus_owner.clone().unwrap_or(PopupFocusOwner::Main);
+        let ime_owner_changed = match &self.last_ime_owner {
+            Some(previous) => previous != &current_ime_owner,
+            // 第一次观测到的 owner 即使已经是 Popup，也隐含从 Main 切换而来。
+            None => current_ime_owner != PopupFocusOwner::Main,
+        };
+        let ime_target = self.ime_target_for_frame(&frame);
+        if self.popup_ime_isolated {
+            self.sync_ime_target_for_frame(&frame);
+        } else if ime_owner_changed && self.ime_focused {
+            // IBus 的 focus object 是全局 InputContext，不能绑定 XID。
+            // owner 切换时用 Reset 取消旧控件组合态，但保持全局 FocusIn。
+            self.ime.reset();
+        }
+        self.last_ime_owner = Some(current_ime_owner);
+        let requested_ids: Vec<String> = match &frame.plan {
+            NativePopupPlan::Surfaces { layers, .. } => {
+                layers.iter().map(|layer| layer.id.clone()).collect()
+            }
+            NativePopupPlan::NoStack
+            | NativePopupPlan::NoSurface { .. }
+            | NativePopupPlan::Modal { .. }
+            | NativePopupPlan::FailClosed { .. } => Vec::new(),
+        };
+        let lost_native = self.last_native_popup_ids != requested_ids;
+
+        // 新原生表面要到 render 阶段才真正建窗。先不要提交 IME：若建窗失败，
+        // render 会回退 Overlay 并请求下一帧重排；过渡帧不能把“自然位置”的
+        // 候选先钉出去，回退确认后由控件在下一次输入时按夹取后的矩形重报。
+        let awaiting_surface = requested_ids
+            .iter()
+            .any(|id| self.popup_surfaces.find(id).is_none());
+
+        if dismissed > 0 || lost_native {
+            // 关闭/切换帧不使用坐标猜测，也不调用 Host：旧坐标一旦被缓存型
+            // Host 返回就会复活。只消费本帧栈快照里的 owner 身份；下层
+            // Overlay owner 使用 layer 几何，原生 owner 必须已存在对应表面。
+            //
+            // 新表面要到 render 才创建。此时 pending 必须留在树里，下一帧
+            // 表面与 generation 提交后再消费；提前 take 会让候选点永久丢失。
+            if !awaiting_surface {
+                let pending = tree.take_pending_ime();
+                if let Some(anchor) = frame.ime_anchor.as_ref() {
+                    if self.ime_anchor_ready(&frame, anchor) {
+                        self.set_ime_anchor_position(anchor, frame.ime_owner_rect, &ime_target);
+                    }
+                } else if let Some(pos) = pending {
+                    if frame.focus_owner.is_none()
+                        && tree.popup_hosting() == PopupHosting::NativeWhenClipped
+                        && !tree
+                            .popups()
+                            .iter()
+                            .any(|popup| popup.widget().is_open() && !popup.rect().is_empty())
+                    {
+                        // 最后一个可见浮层已关闭时树不再发布栈/anchor；此时任何仍存活的
+                        // popup owner 都已被 prune 或 close 清理，剩余 pending 只可能是
+                        // 同帧主树新候选。
+                        self.set_ime_position(pos.x, pos.y, &ime_target);
+                    }
+                }
+            }
+        } else if !awaiting_surface {
+            if let Some(anchor) = frame.ime_anchor.as_ref() {
+                if self.ime_anchor_ready(&frame, anchor) {
+                    self.set_ime_anchor_position(anchor, frame.ime_owner_rect, &ime_target);
+                }
+                // 候选点是瞬时请求。后端尝试消费后必须清掉 pending，避免
+                // 下一帧把旧点再次套到新几何上。
+                let _ = tree.take_pending_ime();
+            } else if let Some((x, y)) = host.ime_position(tree) {
+                self.set_ime_position(x, y, &ime_target);
+            }
+        }
+
+        if self.pointer_refresh_pending {
+            self.refresh_pointer_from_server();
+        }
+
+        if let Some(pos) = self.last_pointer {
+            let shape = cursor_shape(tree.cursor_at(pos));
+            if let Err(error) = self.set_cursor(shape) {
+                eprintln!("[y901] X11 设置系统光标失败：{error}");
+            }
+            let popup_needs_apply = self.popup_cursor_now != shape
+                || (self.cursors.is_some() && self.popup_cursor_applied != Some(shape));
+            if !self.popup_surfaces.is_empty() && popup_needs_apply {
+                if let Err(error) = self.set_popup_cursor(shape) {
+                    eprintln!("[y901] X11 设置原生弹层光标失败：{error}");
+                }
+            }
+        }
+        self.last_native_popup_ids = requested_ids;
+        // 帧边界统一给 pending 一次机会；失败时 retry_at 保证不会每帧做同步往返。
+        self.restore_main_focus_after_native_popup_loss();
     }
 
     /// 本后端的分阶段统计种类（X11 = CPU + MIT-SHM 或 EGL/GLES3）。
     fn render_stats_backend(&self) -> Option<BackendKind> {
         Some(BackendKind::X11)
+    }
+
+    /// 调试 probe 的按需统计：覆盖 `Collector` 的当前窗口采样位。
+    fn set_forced_render_stats(&mut self, enabled: bool) -> bool {
+        self.stats.set_forced(enabled);
+        true
     }
 
     /// 取走本帧统计（**取走语义**：第二次调用必为 `None`）。
@@ -2339,9 +4872,11 @@ fn try_enable_shm(
     }))
 }
 
-/// 用服务器内置 `"cursor"` 字体的字形创建三个光标。
+/// 用服务器内置 `"cursor"` 字体的字形创建全部光标。
 ///
-/// 字形号来自 X11 的 `cursorfont.h`：`XC_left_ptr` = 68、`XC_xterm` = 152、`XC_hand2` = 60。
+/// 字形号来自 X11 的 `cursorfont.h`：`XC_left_ptr` = 68、`XC_xterm` = 152、
+/// `XC_hand2` = 60、`XC_sb_h_double_arrow` = 108、`XC_sb_v_double_arrow` = 116、
+/// `XC_fleur` = 52。
 fn create_cursors(conn: &mut Connection, base: u32) -> Result<Cursors, String> {
     let font = base | 0x20;
     conn.send(&crate::encode::encode_open_font(font, b"cursor"))?;
@@ -2350,8 +4885,15 @@ fn create_cursors(conn: &mut Connection, base: u32) -> Result<Cursors, String> {
     if !errs.is_empty() {
         return Err(format!("OpenFont(cursor) 报错：{errs:?}"));
     }
-    const SHAPES: [(u16, u32); 3] = [(68, 0x21), (152, 0x22), (60, 0x23)];
-    let mut ids = [0u32; 3];
+    const SHAPES: [(u16, u32); 6] = [
+        (68, 0x21),
+        (152, 0x22),
+        (60, 0x23),
+        (108, 0x24),
+        (116, 0x25),
+        (52, 0x26),
+    ];
+    let mut ids = [0u32; 6];
     for (i, (ch, off)) in SHAPES.iter().enumerate() {
         let cid = base | off;
         conn.send(&crate::encode::encode_create_glyph_cursor(
@@ -2749,5 +5291,434 @@ mod configure_decision_tests {
             X11Window::configure_decision((320, 200), None, (320, 0)),
             (false, None)
         );
+    }
+}
+
+/// 原生弹层栈到后端表面表的纯适配测试。
+///
+/// 这些用例不连接 X server，锁定连续 native 后缀、模态整栈回退、结构
+/// 失败闭合和 generation 透传语义。
+#[cfg(test)]
+mod native_popup_plan_tests {
+    use super::{select_native_popup_plan, transition_ime_anchor, NativePopupPlan};
+    use y901_ui::tree::MAX_NATIVE_POPUP_LAYERS;
+    use y901_ui::{
+        NativePopupLayer, NativePopupStack, PopupFocusOwner, PopupImeAnchor, PopupPointerOwner,
+        Rect,
+    };
+
+    fn layer_with_native(id: &str, z_index: u32, native: bool) -> NativePopupLayer {
+        NativePopupLayer {
+            id: id.to_string(),
+            rect: Rect::new(10.0 + z_index as f32, 20.0 + z_index as f32, 120.0, 80.0),
+            anchor: Rect::new(8.0, 18.0, 20.0, 10.0),
+            z_index,
+            modal: false,
+            wants_focus: false,
+            native,
+        }
+    }
+
+    fn layer(id: &str, z_index: u32) -> NativePopupLayer {
+        layer_with_native(id, z_index, false)
+    }
+
+    fn native_layer(id: &str, z_index: u32) -> NativePopupLayer {
+        layer_with_native(id, z_index, true)
+    }
+
+    fn stack(generation: u64, layers: Vec<NativePopupLayer>) -> NativePopupStack {
+        NativePopupStack {
+            generation,
+            layers,
+            focus_owner: PopupFocusOwner::Main,
+            pointer_owner: PopupPointerOwner::Main,
+            ime_anchor: None,
+            modal_present: false,
+        }
+    }
+
+    #[test]
+    fn absent_stack_is_noop() {
+        assert_eq!(select_native_popup_plan(None), NativePopupPlan::NoStack);
+    }
+
+    #[test]
+    fn modal_takes_priority_over_a_native_top() {
+        let mut stack = stack(7, vec![layer("base", 0), native_layer("dialog", 1)]);
+        stack.modal_present = true;
+
+        assert_eq!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::Modal { generation: 7 }
+        );
+    }
+
+    #[test]
+    fn contiguous_native_suffix_becomes_all_surfaces() {
+        let stack = stack(11, vec![layer("a", 0), layer("b", 1), native_layer("c", 2)]);
+        let expected = stack.layers[2..].to_vec();
+
+        assert_eq!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::Surfaces {
+                generation: 11,
+                layers: expected,
+            },
+        );
+    }
+
+    #[test]
+    fn multi_layer_native_suffix_is_ordered_from_bottom_to_top() {
+        let stack = stack(
+            12,
+            vec![
+                layer("base", 0),
+                native_layer("b", 1),
+                native_layer("top", 2),
+            ],
+        );
+        let expected = stack.layers[1..].to_vec();
+
+        match select_native_popup_plan(Some(stack)) {
+            NativePopupPlan::Surfaces { layers, .. } => {
+                assert_eq!(
+                    layers
+                        .iter()
+                        .map(|layer| layer.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["b", "top"]
+                );
+                assert_eq!(
+                    layers.iter().map(|layer| layer.z_index).collect::<Vec<_>>(),
+                    [1, 2]
+                );
+                assert_eq!(layers, expected);
+            }
+            plan => panic!("expected multi-layer surfaces, got {plan:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_without_a_native_layer_keeps_its_generation() {
+        let stack = stack(13, vec![layer("a", 0), layer("b", 1)]);
+
+        assert_eq!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::NoSurface { generation: 13 }
+        );
+    }
+
+    #[test]
+    fn non_contiguous_native_suffix_fails_closed() {
+        let stack = stack(17, vec![native_layer("a", 0), layer("b", 1)]);
+
+        assert!(matches!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::FailClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn duplicate_popup_id_fails_closed() {
+        let stack = stack(18, vec![native_layer("same", 0), native_layer("same", 1)]);
+
+        assert!(matches!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::FailClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn more_than_the_maximum_number_of_layers_fails_closed() {
+        let layers = (0..=MAX_NATIVE_POPUP_LAYERS)
+            .map(|index| native_layer(&format!("p{index}"), index as u32))
+            .collect();
+        let stack = stack(20, layers);
+
+        assert!(matches!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::FailClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn multi_layer_native_suffix_is_supported() {
+        let stack = stack(19, vec![native_layer("a", 0), native_layer("b", 1)]);
+
+        assert_eq!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::Surfaces {
+                generation: 19,
+                layers: vec![native_layer("a", 0), native_layer("b", 1)],
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_z_index_fails_closed() {
+        let mut layers = vec![layer("a", 0), native_layer("b", 1)];
+        layers[1].z_index = 7;
+        let stack = stack(23, layers);
+
+        assert!(matches!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::FailClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_diagnostic_stack_has_no_surface() {
+        let stack = stack(29, Vec::new());
+
+        assert_eq!(
+            select_native_popup_plan(Some(stack)),
+            NativePopupPlan::NoSurface { generation: 29 }
+        );
+    }
+
+    #[test]
+    fn unchanged_selection_preserves_generation() {
+        let first = stack(31, vec![native_layer("menu", 0)]);
+        let second = first.clone();
+        let select = |candidate| select_native_popup_plan(Some(candidate));
+
+        assert_eq!(select(first), select(second));
+    }
+
+    fn ime_anchor(owner: PopupFocusOwner) -> PopupImeAnchor {
+        PopupImeAnchor {
+            owner,
+            rect: Rect::new(4.0, 6.0, 0.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn transition_ime_requires_matching_focus_owner_and_surface_generation() {
+        let popup = PopupFocusOwner::Popup("top".to_string());
+        let matching = ime_anchor(popup.clone());
+        assert!(
+            transition_ime_anchor(Some(&matching), Some(&popup), Some(41), Some(("top", 41)))
+                .is_some()
+        );
+        assert!(
+            transition_ime_anchor(Some(&matching), Some(&popup), Some(42), Some(("top", 41)))
+                .is_none(),
+            "旧 generation 的弹层候选不得重套到当前表面"
+        );
+        assert!(
+            transition_ime_anchor(
+                Some(&matching),
+                Some(&PopupFocusOwner::Main),
+                Some(41),
+                Some(("top", 41))
+            )
+            .is_none(),
+            "owner 与 focus_owner 不一致时必须丢弃"
+        );
+
+        let main = ime_anchor(PopupFocusOwner::Main);
+        assert!(
+            transition_ime_anchor(Some(&main), Some(&PopupFocusOwner::Main), Some(43), None)
+                .is_some(),
+            "同帧 Main 新候选不依赖旧原生表面"
+        );
+    }
+}
+
+#[cfg(test)]
+mod popup_focus_restore_tests {
+    use super::{
+        combine_native_popup_input_release, popup_focus_restore_action,
+        popup_focus_restore_settled, PopupFocusRestoreAction,
+    };
+
+    const MAIN: u32 = 0x4000_0001;
+    const ROOT: u32 = 0x4000_0002;
+    const EXTERNAL: u32 = 0x4000_0003;
+
+    #[test]
+    fn query_failure_retains_pending_for_cross_frame_retry() {
+        assert_eq!(
+            popup_focus_restore_action(Err("注入：GetInputFocus 失败".to_string()), MAIN, ROOT),
+            PopupFocusRestoreAction::RetainPending
+        );
+    }
+
+    #[test]
+    fn main_or_external_focus_clears_without_stealing() {
+        assert_eq!(
+            popup_focus_restore_action(Ok(MAIN), MAIN, ROOT),
+            PopupFocusRestoreAction::ClearPending
+        );
+        assert_eq!(
+            popup_focus_restore_action(Ok(EXTERNAL), MAIN, ROOT),
+            PopupFocusRestoreAction::ClearPending
+        );
+    }
+
+    #[test]
+    fn root_or_none_requests_main_focus() {
+        for focus in [0, ROOT] {
+            assert_eq!(
+                popup_focus_restore_action(Ok(focus), MAIN, ROOT),
+                PopupFocusRestoreAction::RestoreMain,
+                "focus=0x{focus:X} 必须显式恢复主窗口"
+            );
+        }
+    }
+
+    #[test]
+    fn set_failure_retains_pending_and_success_clears_it() {
+        assert_eq!(
+            popup_focus_restore_settled(Err("注入：SetInputFocus 失败".to_string())),
+            PopupFocusRestoreAction::RetainPending
+        );
+        assert_eq!(
+            popup_focus_restore_settled(Ok(())),
+            PopupFocusRestoreAction::ClearPending
+        );
+    }
+
+    #[test]
+    fn keyboard_release_error_does_not_hide_pointer_error() {
+        let error = combine_native_popup_input_release(
+            Err("键盘失败".to_string()),
+            Err("指针失败".to_string()),
+        )
+        .expect_err("两个通道都失败时必须返回错误");
+        assert!(error.contains("键盘失败"));
+        assert!(error.contains("指针失败"));
+    }
+}
+
+#[cfg(test)]
+mod pointer_capture_loss_tests {
+    use super::{pointer_capture_loss_matches, PointerCaptureLossRequest, PointerRoutingMode};
+    use y901_ui::PopupPointerOwner;
+
+    fn request(
+        owner: PopupPointerOwner,
+        generation: u64,
+        source: PointerRoutingMode,
+        source_epoch: u64,
+        ui_epoch: Option<u64>,
+    ) -> PointerCaptureLossRequest {
+        PointerCaptureLossRequest {
+            owner: Some(owner),
+            generation: Some(generation),
+            source,
+            source_epoch,
+            ui_epoch,
+        }
+    }
+
+    #[test]
+    fn old_source_epoch_never_clears_new_gesture() {
+        let source = PointerRoutingMode::Popup {
+            id: "popup".to_string(),
+            generation: 7,
+        };
+        let pending = request(
+            PopupPointerOwner::Popup("popup".to_string()),
+            7,
+            source.clone(),
+            41,
+            None,
+        );
+        assert!(pointer_capture_loss_matches(
+            &pending,
+            &source,
+            41,
+            Some(&PopupPointerOwner::Popup("popup".to_string())),
+            None,
+        ));
+        assert!(
+            !pointer_capture_loss_matches(
+                &pending,
+                &source,
+                42,
+                Some(&PopupPointerOwner::Popup("popup".to_string())),
+                None,
+            ),
+            "new gesture epoch must reject the stale loss"
+        );
+    }
+
+    #[test]
+    fn stale_ui_epoch_or_new_valid_capture_is_rejected() {
+        let source = PointerRoutingMode::Popup {
+            id: "popup".to_string(),
+            generation: 7,
+        };
+        let pending = request(PopupPointerOwner::Lost, 7, source.clone(), 9, Some(3));
+        assert!(
+            !pointer_capture_loss_matches(
+                &pending,
+                &source,
+                9,
+                Some(&PopupPointerOwner::Popup("popup".to_string())),
+                None,
+            ),
+            "a valid new capture must not be cleared by an old UI loss"
+        );
+        assert!(
+            !pointer_capture_loss_matches(
+                &pending,
+                &source,
+                9,
+                Some(&PopupPointerOwner::Lost),
+                Some(4),
+            ),
+            "a newer UI loss epoch must not match the old request"
+        );
+        assert!(pointer_capture_loss_matches(
+            &pending,
+            &source,
+            9,
+            Some(&PopupPointerOwner::Lost),
+            Some(3),
+        ));
+    }
+
+    #[test]
+    fn ui_loss_epoch_is_independent_of_native_popup_owner() {
+        let source = PointerRoutingMode::MainGesture;
+        let pending = request(PopupPointerOwner::Lost, 7, source.clone(), 9, Some(3));
+        assert!(
+            pointer_capture_loss_matches(&pending, &source, 9, None, Some(3)),
+            "UI epoch must be consumed even when no native popup layer/owner exists"
+        );
+        assert!(
+            !pointer_capture_loss_matches(&pending, &source, 9, None, None),
+            "a UI loss without its exact epoch must not clear the tree"
+        );
+        assert!(
+            !pointer_capture_loss_matches(&pending, &source, 9, None, Some(4)),
+            "a newer UI epoch must not match an older request"
+        );
+    }
+
+    #[test]
+    fn owner_switch_invalidates_pending_popup_loss() {
+        let source = PointerRoutingMode::Popup {
+            id: "popup-a".to_string(),
+            generation: 7,
+        };
+        let pending = request(
+            PopupPointerOwner::Popup("popup-a".to_string()),
+            7,
+            source,
+            5,
+            None,
+        );
+        let now_main = PointerRoutingMode::MainGesture;
+        assert!(!pointer_capture_loss_matches(
+            &pending,
+            &now_main,
+            6,
+            Some(&PopupPointerOwner::Main),
+            None,
+        ));
     }
 }

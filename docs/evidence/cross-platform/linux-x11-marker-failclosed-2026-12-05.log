@@ -1,0 +1,96 @@
+
+=== CHECK_X11 ===
+    Checking y901-core v0.11.0 (/mnt/f/Y901/crates/y901-core)
+    Checking y901-ui v0.11.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-runtime v0.11.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.01s
+EXIT_CHECK_X11=0
+
+=== PROTOCOL ===
+   Compiling y901-runtime v0.11.0 (/mnt/f/Y901/crates/y901-runtime)
+   Compiling y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.90s
+     Running tests/protocol_and_resize.rs (target/debug/deps/protocol_and_resize-91b7ec8b18cebff6)
+
+running 10 tests
+test duplicate_configure_notify_is_deduped ... ok
+test configure_notify_updates_size_and_frame_buffer ... ok
+test expose_after_resize_reports_current_size ... ok
+test get_property_all_handles_16_and_32_bit_formats ... ok
+test get_property_all_handles_missing_and_empty_property ... ok
+test get_property_all_reads_large_property_completely ... ok
+test get_property_all_rejects_oversized_property_explicitly ... ok
+test get_property_single_page_reports_truncation_instead_of_returning_half ... ok
+test present_after_resize_paints_the_new_area ... ok
+test real_connection_nonblocking_poll_is_not_an_error ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.20s
+
+EXIT_PROTOCOL=0
+
+=== REAL_WINDOW ===
+test put_image_requires_chunking_for_hd_sizes ... ok
+test native_popup_opens_routes_mouse_and_cleans_up ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test runtime_scale_change_rebuilds_open_native_popup ... ok
+test send_event_packet_layout ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test stationary_pointer_cursor_tracks_native_popup_coverage ... ok
+test stationary_pointer_is_recomputed_after_window_move ... ok
+test unrecoverable_connection_error_forces_close ... ok
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+test window_implements_event_source_and_presenter ... ok
+test wm_delete_window_remains_cancellable ... ok
+test xdnd_four_step_chain_yields_file_drop ... ok
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 40 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 4.33s
+
+EXIT_REAL_WINDOW=0
+
+=== GPU_SCENE ===
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.94s
+     Running tests/gpu_scene_x11.rs (target/debug/deps/gpu_scene_x11-3a36067b3181b827)
+
+running 4 tests
+test egl_gles3_scene_submits_frames_and_reaches_the_x_server ... ok
+test egl_gles3_draws_multiple_texture_batches_with_the_right_geometry ... ok
+test egl_gles3_survives_sequential_window_recreation ... ok
+test egl_gles3_two_windows_do_not_render_into_each_others_surfaces ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+
+EXIT_GPU_SCENE=0
+
+=== STATS_X11 ===
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.92s
+     Running tests/render_stats_x11.rs (target/debug/deps/render_stats_x11-42a1b93eaa7d6e12)
+
+running 2 tests
+test x11_reports_measurable_stages_and_never_fakes_the_others ... ok
+test skipped_frame_reports_no_stages_and_does_not_leak ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+EXIT_STATS_X11=0
+
+=== STATS_X11_DISABLED ===
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.38s
+     Running tests/render_stats_x11_disabled.rs (target/debug/deps/render_stats_x11_disabled-792810ae6833bd87)
+
+running 1 test
+test disabled_stats_stay_none_and_do_not_change_rendering ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+EXIT_STATS_X11_DISABLED=0
+MARKER_SKIPS=0 TEMP_SKIPS=0

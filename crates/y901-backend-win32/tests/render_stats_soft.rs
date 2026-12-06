@@ -17,8 +17,14 @@
 //!    `command_gen` / `compositor` 必须 `Unavailable` 且原因非空；
 //! 4. 计数器自洽 + `validate()` 通过 + `take_render_stats` 一次性消费。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
 use y901_backend_win32::window::Window;
 use y901_runtime::render_stats::{BackendKind, Stage, StageId};
 use y901_runtime::window::WindowBackend;
@@ -43,17 +49,110 @@ fn window(title: &str) -> Option<Window> {
             // 软路径只需 GDI，理论上永远可用；真要失败就留痕跳过而不是假绿。
             use std::io::Write as _;
             let path = std::env::temp_dir().join("y901-test-skips.txt");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
+            let mut f = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
-            {
-                let _ = writeln!(f, "SKIP: render_stats_soft 建窗失败：{e}");
-            }
+                .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+            writeln!(f, "SKIP[ENV]: render_stats_soft 建窗失败：{e}")
+                .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
             eprintln!("[stats-soft] 跳过：建窗失败 {e}");
             None
         }
     }
+}
+
+fn read_window_dc_bgra(win: &Window) -> Result<(Vec<u8>, u32, u32), String> {
+    let hwnd = win.hwnd();
+    let (w, h) = win.viewport();
+    if w == 0 || h == 0 {
+        return Err(format!("窗口视口非法：{w}x{h}"));
+    }
+    let Some(len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return Err(format!("窗口视口像素长度溢出：{w}x{h}x4"));
+    };
+
+    // SAFETY: 在拥有窗口的线程读取客户区；所有 GDI 对象都在本函数内释放。
+    unsafe {
+        let screen = GetDC(hwnd);
+        if screen.is_null() {
+            return Err("GetDC(hwnd) 失败".into());
+        }
+        let dc = CreateCompatibleDC(screen);
+        if dc.is_null() {
+            ReleaseDC(hwnd, screen);
+            return Err("CreateCompatibleDC 失败".into());
+        }
+        let bitmap = CreateCompatibleBitmap(screen, w as i32, h as i32);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            ReleaseDC(hwnd, screen);
+            return Err("CreateCompatibleBitmap 失败".into());
+        }
+        let old = SelectObject(dc, bitmap);
+        let copied = BitBlt(dc, 0, 0, w as i32, h as i32, screen, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+
+        let mut result = Err(format!("BitBlt(window DC) 失败：w={w}, h={h}"));
+        if copied != 0 {
+            let mut readback = vec![0u8; len];
+            let mut read_bmi: BITMAPINFO = std::mem::zeroed();
+            read_bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let lines = GetDIBits(
+                dc,
+                bitmap,
+                0,
+                h,
+                readback.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut read_bmi,
+                DIB_RGB_COLORS,
+            );
+            result = if lines == h as i32 {
+                Ok((readback, w, h))
+            } else {
+                Err(format!("GetDIBits(window DC) 只读回 {lines}/{h} 行"))
+            };
+        }
+
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(hwnd, screen);
+        result
+    }
+}
+
+fn assert_window_dc_matches_soft(win: &Window, label: &str) {
+    let (expected, ew, eh) = win.read_back_pixels().expect("SoftBackend 帧缓冲");
+    let (actual, w, h) = read_window_dc_bgra(win)
+        .unwrap_or_else(|err| panic!("{label}：真实窗口 DC 回读失败：{err}"));
+    assert_eq!((w, h), (ew, eh), "{label}：窗口与帧缓冲尺寸不一致");
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let offset = (y * w as usize + x) * 4;
+            assert_eq!(
+                &actual[offset..offset + 3],
+                &expected[offset..offset + 3],
+                "{label}：窗口 DC 与 SoftBackend BGR 不一致：({x},{y})"
+            );
+        }
+    }
+    eprintln!(
+        "[stats-soft] {label}: 真实窗口 DC 与 SoftBackend BGR 逐像素一致，checked={}x{}={} pixels",
+        w,
+        h,
+        w as usize * h as usize
+    );
 }
 
 /// 一个自己画背景 + 两行字的叶子（软路径会真的光栅化它）。
@@ -98,6 +197,42 @@ fn build() -> UiTree {
     }));
     tree.invalidate_all();
     tree
+}
+
+struct ToggleBlock {
+    rect: Rect,
+    phase: Rc<Cell<u32>>,
+}
+
+impl Widget for ToggleBlock {
+    fn id(&self) -> &str {
+        "toggle-block"
+    }
+
+    fn measure(&mut self, _m: &dyn TextMetrics, c: Constraints, _cache: &mut LayoutCache) -> Size {
+        c.constrain(Size::new(W as f32, H as f32))
+    }
+
+    fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+        self.rect = rect;
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn render(&mut self, ctx: &mut dyn RenderCtx) {
+        ctx.fill_rect(self.rect, Color::from_rgb8(20, 22, 28));
+        let color = match self.phase.get() {
+            0 => Color::from_rgb8(220, 64, 48),
+            _ => Color::from_rgb8(48, 178, 120),
+        };
+        ctx.fill_rect(Rect::new(32.0, 48.0, 96.0, 64.0), color);
+    }
+
+    fn semantics(&self) -> Semantics {
+        Semantics::default()
+    }
 }
 
 #[test]
@@ -209,6 +344,93 @@ fn soft_backend_reports_its_own_stages_and_never_fakes_others() {
     assert!(
         win.take_render_stats().is_none(),
         "take_render_stats 必须是一次性消费"
+    );
+}
+
+#[test]
+fn soft_partial_dirty_is_local_pixel_exact_and_static_frames_skip() {
+    std::env::set_var("Y901_FORCE_SOFT", "1");
+    std::env::set_var("Y901_RENDER_STATS", "1");
+    let _guard = WIN_LOCK
+        .lock()
+        .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+    let Some(mut win) = window("y901-stats-soft-partial") else {
+        return;
+    };
+
+    let phase = Rc::new(Cell::new(0));
+    let block = Rect::new(32.0, 48.0, 96.0, 64.0);
+    let mut tree = UiTree::new(Box::new(ToggleBlock {
+        rect: Rect::ZERO,
+        phase: phase.clone(),
+    }));
+    tree.invalidate_all();
+    win.resize(&mut tree);
+
+    let outcome = WindowBackend::render(&mut win, &mut tree).expect("首帧 render");
+    assert!(
+        matches!(outcome, y901_runtime::window::RenderOutcome::Presented),
+        "首帧应上屏，实际 {outcome:?}"
+    );
+    let full = win.take_render_stats().expect("首帧统计");
+    let (vw, vh) = win.viewport();
+    let viewport_px = vw as u64 * vh as u64;
+    assert_eq!(
+        full.counters.damaged_pixels, viewport_px,
+        "首帧 full refresh 必须报告整屏受损"
+    );
+
+    phase.set(1);
+    tree.invalidate_rect(block);
+    let outcome = WindowBackend::render(&mut win, &mut tree).expect("局部帧 render");
+    assert!(
+        matches!(outcome, y901_runtime::window::RenderOutcome::Presented),
+        "局部帧应上屏，实际 {outcome:?}"
+    );
+    let partial = win.take_render_stats().expect("局部帧统计");
+    assert_eq!(partial.counters.dirty_rect_count, 1);
+    assert!(
+        partial.counters.damaged_pixels > 0,
+        "局部帧必须真的重绘脏区"
+    );
+    assert!(
+        partial.counters.damaged_pixels < viewport_px / 4,
+        "局部帧受损像素 {} 不应接近整屏 {}",
+        partial.counters.damaged_pixels,
+        viewport_px
+    );
+    let (partial_pixels, pw, ph) = win.read_back_pixels().expect("局部帧像素");
+    assert_eq!((pw, ph), (vw, vh));
+    assert_window_dc_matches_soft(&win, "局部帧");
+
+    // 同一 UI 状态强制整屏重绘：局部路径保留的旧像素必须被正确覆盖。
+    tree.invalidate_all();
+    WindowBackend::render(&mut win, &mut tree).expect("全量参照 render");
+    let full_again = win.take_render_stats().expect("全量参照统计");
+    assert_eq!(
+        full_again.counters.damaged_pixels, viewport_px,
+        "显式 full refresh 仍必须报告整屏受损"
+    );
+    let (full_pixels, fw, fh) = win.read_back_pixels().expect("全量参照像素");
+    assert_eq!((fw, fh), (vw, vh));
+    assert_window_dc_matches_soft(&win, "全量参照帧");
+    assert_eq!(
+        partial_pixels, full_pixels,
+        "局部清屏 + 局部重绘必须与整屏重绘逐字节一致"
+    );
+
+    let outcome = WindowBackend::render(&mut win, &mut tree).expect("静态帧 render");
+    assert!(
+        matches!(outcome, y901_runtime::window::RenderOutcome::Skipped),
+        "没有脏区时必须跳过重绘，实际 {outcome:?}"
+    );
+    let skipped = win.take_render_stats().expect("静态帧统计");
+    assert!(skipped.counters.frame_skipped);
+    assert_eq!(skipped.counters.damaged_pixels, 0);
+    let (static_pixels, _, _) = win.read_back_pixels().expect("静态帧像素");
+    assert_eq!(
+        static_pixels, full_pixels,
+        "静态帧既然跳过重绘，帧缓冲就不能发生变化"
     );
 }
 

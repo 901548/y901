@@ -1,0 +1,79 @@
+[template] native host check
+[template] cargo check --manifest-path F:\Y901\templates\y901-app\Cargo.toml --locked
+    Checking simd-adler32 v0.3.10
+    Checking unicode-width v0.2.3
+    Checking adler2 v2.0.1
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking web-time v1.1.0
+   Compiling windows_x86_64_msvc v0.52.6
+   Compiling crc32fast v1.5.6
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Checking cfg-if v1.0.5
+    Checking miniz_oxide v0.9.1
+    Checking flate2 v1.1.11
+    Checking windows-targets v0.52.6
+    Checking miniz_oxide v0.8.9
+    Checking fdeflate v0.3.7
+    Checking ttf-parser v0.25.1
+    Checking unicode-bidi v0.3.18
+    Checking unicode-script v0.5.9
+    Checking bitflags v2.13.2
+    Checking png v0.18.1
+    Checking y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Checking windows-sys v0.59.0
+    Checking y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+    Checking y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Checking y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Checking y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Checking y901 v0.11.0 (F:\Y901\crates\y901)
+    Checking y901-app-template v0.1.0 (F:\Y901\templates\y901-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.70s
+[template] wasm32 check
+[template] cargo check --manifest-path F:\Y901\templates\y901-app\Cargo.toml --target wasm32-unknown-unknown --locked
+   Compiling wasm-bindgen-shared v0.2.130
+   Compiling unicode-ident v1.0.27
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling rustversion v1.0.23
+    Checking cfg-if v1.0.5
+   Compiling syn v3.0.10
+   Compiling bumpalo v3.20.4
+   Compiling wasm-bindgen v0.2.130
+    Checking futures-core v0.3.34
+    Checking futures-task v0.3.34
+    Checking pin-project-lite v0.2.19
+    Checking slab v0.4.12
+    Checking futures-util v0.3.34
+   Compiling wasm-bindgen-macro-support v0.2.130
+    Checking unicode-width v0.2.3
+    Checking simd-adler32 v0.3.10
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+   Compiling crc32fast v1.5.6
+    Checking adler2 v2.0.1
+    Checking miniz_oxide v0.9.1
+    Checking flate2 v1.1.11
+    Checking miniz_oxide v0.8.9
+    Checking fdeflate v0.3.7
+    Checking bitflags v2.13.2
+    Checking unicode-bidi v0.3.18
+    Checking unicode-script v0.5.9
+    Checking ttf-parser v0.25.1
+    Checking png v0.18.1
+   Compiling wasm-bindgen-macro v0.2.130
+    Checking js-sys v0.3.107
+    Checking web-time v1.1.0
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Checking y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Checking y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+    Checking y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Checking y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+    Checking y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Checking y901 v0.11.0 (F:\Y901\crates\y901)
+    Checking y901-app-template v0.1.0 (F:\Y901\templates\y901-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 31.46s
+[template] self-test: broken-manifest must fail
+[template] self-test: broken-manifest failed as expected (exit 101)
+[template] self-test: missing-lock must fail
+[template] self-test: missing-lock failed as expected (exit 101)
+[template] OK
+EXIT=0

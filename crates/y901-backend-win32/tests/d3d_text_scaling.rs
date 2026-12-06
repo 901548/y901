@@ -179,7 +179,7 @@ static D3D_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 为什么不用 `println!`：`cargo test` 默认**捕获** stdout，门禁跑不带 `--nocapture`，
 /// 所以那行字根本到不了门禁眼前。写一个标记文件可以跨进程、不依赖 stdout 抓取。
 fn record_skip(reason: &str) {
-    eprintln!("SKIP: {reason}");
+    eprintln!("SKIP[GPU]: {reason}");
     let path = skip_log_path();
     // 开写失败必须 panic：否则 gate 看不到 SKIP，会把"没跑"当成"没有 skip"。
     let mut f = std::fs::OpenOptions::new()
@@ -189,7 +189,7 @@ fn record_skip(reason: &str) {
         .unwrap_or_else(|e| panic!("SKIP log write failed: {e}"));
     {
         use std::io::Write as _;
-        writeln!(f, "SKIP: {reason}")
+        writeln!(f, "SKIP[GPU]: {reason}")
             .expect("SKIP log write failed -- gate will not see this skip");
     }
 }

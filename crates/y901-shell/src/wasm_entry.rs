@@ -3,18 +3,21 @@
 //! **为何在 `y901-shell` 而非 `y901-backend-web`**：shell 已按 wasm32 条件依赖 backend-web，
 //! 反向依赖会构成循环，Cargo 直接拒绝。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use y901_backend_web::bindings::HtmlCanvasElement;
 use y901_backend_web::WasmRuntime;
 use y901_backend_web::WasmState;
-use y901_render::font_engine::MyFontEngine;
+use y901_render::font_engine::{is_supported_font_data, MyFontEngine};
 use y901_runtime::Host;
-use y901_ui::{Command, DroppedFile, EventResult, Json, Size, UiEvent};
+use y901_ui::{Command, EventResult, Json, Size, UiEvent};
+
+use crate::web_debug::{command_trace_metadata, event_trace_metadata, trace_key_label};
 
 /// 把 Rust panic 转成 `console.error`（**仅诊断用**）。
 ///
@@ -40,6 +43,10 @@ extern "C" {
     /// `console.log`。
     #[wasm_bindgen(js_name = "console.log")]
     fn console_log(s: &str);
+
+    /// 把清理排到当前 JS 调用栈之后。
+    #[wasm_bindgen(js_name = "queueMicrotask")]
+    fn queue_microtask(callback: &Closure<dyn FnMut()>);
 }
 
 thread_local! {
@@ -49,6 +56,9 @@ thread_local! {
     /// `thread_local!` 既能存 `Rc`，也不需要锁。
     /// 列表顺序同时定义"默认实例"：旧版无参探针读取第一个启动的 runtime。
     static RUNTIMES: RefCell<Vec<Rc<RuntimeEntry>>> = const { RefCell::new(Vec::new()) };
+
+    /// 是否已排队一次“借用结束后再销毁”的 microtask。
+    static DISPOSE_RETRY_QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 一个已启动的浏览器 runtime。
@@ -60,6 +70,16 @@ struct RuntimeEntry {
     state: Rc<RefCell<WasmState>>,
     /// 只记录经过 Host 的框架事件。每个实例独立，避免多 canvas 串计数。
     probe: Rc<RefCell<EventProbeState>>,
+    /// 主字体与回退字体的原始字节；主字体重载时重放整条回退链。
+    fonts: RefCell<FontLoadState>,
+    /// 已请求销毁但当时状态正被帧 / 调试 API 借用。
+    dispose_requested: Cell<bool>,
+}
+
+#[derive(Default)]
+struct FontLoadState {
+    primary: Option<Vec<u8>>,
+    fallbacks: Vec<Vec<u8>>,
 }
 
 /// 调试轨迹最多保留的条目数。
@@ -98,68 +118,6 @@ fn clip_trace_detail(detail: String) -> String {
     clipped
 }
 
-fn event_trace(ev: &UiEvent) -> Option<(&'static str, String)> {
-    match ev {
-        UiEvent::Key { key, modifiers } => {
-            Some(("key", format!("{key:?} modifiers={modifiers:?}")))
-        }
-        UiEvent::KeyRepeat { key, modifiers } => {
-            Some(("key_repeat", format!("{key:?} modifiers={modifiers:?}")))
-        }
-        UiEvent::KeyUp { key, modifiers } => {
-            Some(("key_up", format!("{key:?} modifiers={modifiers:?}")))
-        }
-        UiEvent::Text(text) => Some(("text", format!("chars={}", text.chars().count()))),
-        UiEvent::Compose(text) => Some(("compose", format!("chars={}", text.chars().count()))),
-        UiEvent::FileDrop { paths, files, pos } => Some((
-            "file_drop",
-            format!(
-                "files={} paths={} at {:.1},{:.1}",
-                files.len(),
-                paths.len(),
-                pos.x,
-                pos.y
-            ),
-        )),
-        UiEvent::Wheel { delta, pos, mods } => Some((
-            "wheel",
-            format!(
-                "delta={delta:.2} at {:.1},{:.1} modifiers={mods:?}",
-                pos.x, pos.y
-            ),
-        )),
-        UiEvent::MouseDown { pos, button, .. } => Some((
-            "mouse_down",
-            format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
-        )),
-        UiEvent::MouseUp { pos, button, .. } => Some((
-            "mouse_up",
-            format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
-        )),
-        UiEvent::MouseEnter => Some(("mouse_enter", String::new())),
-        UiEvent::MouseLeave => Some(("mouse_leave", String::new())),
-        UiEvent::Focus(on) => Some(("focus", format!("on={on}"))),
-        UiEvent::Resize => Some(("resize", String::new())),
-        UiEvent::Action { name, args } => Some(("action", format!("{name} args={}", args.dump()))),
-        // 高频事件已有累计计数；轨迹只保留低噪声、可解释的事件。
-        UiEvent::MouseMove { .. } | UiEvent::Tick => None,
-    }
-}
-
-fn command_trace(cmd: &Command) -> (String, String) {
-    match cmd {
-        Command::Node {
-            target,
-            action,
-            args,
-        } => (
-            action.clone(),
-            format!("node={target} args={}", args.dump()),
-        ),
-        Command::App { name, args } => (name.clone(), format!("args={}", args.dump())),
-    }
-}
-
 fn find_runtime(id: &str) -> Option<Rc<RuntimeEntry>> {
     RUNTIMES.with(|slot| {
         slot.borrow()
@@ -170,9 +128,19 @@ fn find_runtime(id: &str) -> Option<Rc<RuntimeEntry>> {
 }
 
 fn primary_runtime() -> Result<Rc<RuntimeEntry>, JsValue> {
-    RUNTIMES
-        .with(|slot| slot.borrow().first().map(Rc::clone))
-        .ok_or_else(|| JsValue::from_str("Y901: 尚未启动任何 runtime"))
+    RUNTIMES.with(|slot| {
+        let runtimes = slot.borrow();
+        if let Some(entry) = runtimes.iter().find(|entry| entry.id == "default") {
+            return Ok(Rc::clone(entry));
+        }
+        match runtimes.as_slice() {
+            [] => Err(JsValue::from_str("Y901: 尚未启动任何 runtime")),
+            [only] => Ok(Rc::clone(only)),
+            _ => Err(JsValue::from_str(
+                "Y901: 页面有多个 runtime；请使用 …_for(instance_id) 入口，避免操作错误的实例",
+            )),
+        }
+    })
 }
 
 fn runtime_by_id(id: &str) -> Result<Rc<RuntimeEntry>, JsValue> {
@@ -186,30 +154,19 @@ fn selected_runtime(instance_id: Option<&str>) -> Result<Rc<RuntimeEntry>, JsVal
     }
 }
 
-fn runtime_slot_is_taken(runtime_id: &str, canvas_id: &str) -> Result<(), JsValue> {
-    RUNTIMES.with(|slot| {
-        let runtimes = slot.borrow();
-        if runtimes.iter().any(|entry| entry.id == runtime_id) {
-            return Err(JsValue::from_str(&format!(
-                "Y901: runtime id 已存在：{runtime_id:?}"
-            )));
-        }
-        if runtimes.iter().any(|entry| entry.canvas_id == canvas_id) {
-            return Err(JsValue::from_str(&format!(
-                "Y901: canvas 已挂载 runtime：{canvas_id:?}"
-            )));
-        }
-        Ok(())
-    })
-}
-
 fn js_error_message(error: JsValue) -> String {
     error.as_string().unwrap_or_else(|| format!("{error:?}"))
 }
 
-/// 在创建任何 DOM 资源之前检查槽位，避免失败清理误删既有实例的 ARIA 容器。
-pub(crate) fn ensure_runtime_slot_free(runtime_id: &str, canvas_id: &str) -> Result<(), String> {
-    runtime_slot_is_taken(runtime_id, canvas_id).map_err(js_error_message)
+/// 在创建任何 DOM 资源之前原子预留槽位。
+///
+/// 预留本身也会占用 `(runtime_id, canvas_id)`，因此两个并发/嵌套入口不会都
+/// 通过“空闲检查”后才开始创建；任一步失败时 guard 自动释放。
+pub(crate) fn reserve_runtime_slot(
+    runtime_id: &str,
+    canvas_id: &str,
+) -> Result<crate::runtime_slots::RuntimeSlotGuard, String> {
+    crate::runtime_slots::reserve(runtime_id, canvas_id)
 }
 
 fn register_runtime(entry: Rc<RuntimeEntry>) -> Result<(), JsValue> {
@@ -235,22 +192,115 @@ fn register_runtime(entry: Rc<RuntimeEntry>) -> Result<(), JsValue> {
     })
 }
 
+fn register_runtime_entry(
+    reservation: crate::runtime_slots::RuntimeSlotGuard,
+    entry: Rc<RuntimeEntry>,
+) -> Result<(), String> {
+    reservation.commit_with(|| register_runtime(Rc::clone(&entry)).map_err(js_error_message))
+}
+
+fn dispose_state_best_effort(state: &Rc<RefCell<WasmState>>) {
+    if let Ok(mut state) = state.try_borrow_mut() {
+        state.dispose();
+    }
+}
+
 /// 把业务入口创建的 runtime 登记到同一注册表。
 ///
 /// `create_runtime_on` 与演示入口 `y901_start_on` 共用这张表，因此重复
 /// runtime id / canvas、按实例探针和 `y901_dispose_instance` 都遵循同一套语义。
 pub(crate) fn register_external_runtime(
-    runtime_id: &str,
-    canvas_id: &str,
+    reservation: crate::runtime_slots::RuntimeSlotGuard,
     state: Rc<RefCell<WasmState>>,
 ) -> Result<(), String> {
-    register_runtime(Rc::new(RuntimeEntry {
-        id: runtime_id.to_string(),
-        canvas_id: canvas_id.to_string(),
-        state,
-        probe: Rc::new(RefCell::new(EventProbeState::new())),
-    }))
-    .map_err(js_error_message)
+    let runtime_id = reservation.runtime_id().to_string();
+    let canvas_id = reservation.canvas_id().to_string();
+    let state_for_cleanup = Rc::clone(&state);
+    let result = register_runtime_entry(
+        reservation,
+        Rc::new(RuntimeEntry {
+            id: runtime_id,
+            canvas_id,
+            state,
+            probe: Rc::new(RefCell::new(EventProbeState::new())),
+            fonts: RefCell::new(FontLoadState::default()),
+            dispose_requested: Cell::new(false),
+        }),
+    );
+    if result.is_err() {
+        dispose_state_best_effort(&state_for_cleanup);
+    }
+    result
+}
+
+fn remove_runtime_entry(entry: &Rc<RuntimeEntry>) {
+    RUNTIMES.with(|slot| {
+        let mut runtimes = slot.borrow_mut();
+        if let Some(position) = runtimes
+            .iter()
+            .position(|existing| Rc::ptr_eq(existing, entry))
+        {
+            runtimes.remove(position);
+        }
+    });
+    crate::runtime_slots::release_registered(&entry.id, &entry.canvas_id);
+}
+
+/// 在状态不再被借用时执行真正的拆除；成功返回 `true`。
+fn finish_disposal(entry: &Rc<RuntimeEntry>) -> bool {
+    let Ok(mut state) = entry.state.try_borrow_mut() else {
+        return false;
+    };
+    state.dispose();
+    drop(state);
+    remove_runtime_entry(entry);
+    true
+}
+
+fn dispose_retry_pending() -> bool {
+    RUNTIMES.with(|slot| {
+        slot.borrow()
+            .iter()
+            .any(|entry| entry.dispose_requested.get())
+    })
+}
+
+fn schedule_dispose_retry() {
+    if DISPOSE_RETRY_QUEUED.replace(true) {
+        return;
+    }
+    let callback = Closure::once(|| {
+        DISPOSE_RETRY_QUEUED.set(false);
+        drain_pending_disposals();
+    });
+    queue_microtask(&callback);
+    // 浏览器在 microtask 执行前持有该函数；一次性闭包执行后由 GC 回收。
+    callback.forget();
+}
+
+fn drain_pending_disposals() {
+    let pending: Vec<Rc<RuntimeEntry>> = RUNTIMES.with(|slot| {
+        slot.borrow()
+            .iter()
+            .filter(|entry| entry.dispose_requested.get())
+            .map(Rc::clone)
+            .collect()
+    });
+    for entry in pending {
+        let _ = finish_disposal(&entry);
+    }
+    let empty = RUNTIMES.with(|slot| slot.borrow().is_empty());
+    if empty {
+        y901_backend_web::web_clipboard::reset();
+    }
+}
+
+/// 先同步尝试清理；仍被借用时排一次 microtask，在当前 JS 调用栈结束后重试。
+fn drain_or_defer_disposals() {
+    drain_pending_disposals();
+    if dispose_retry_pending() {
+        schedule_dispose_retry();
+    }
 }
 
 #[derive(Debug)]
@@ -267,7 +317,7 @@ struct EventProbeState {
     command_count: u32,
     last_command: Option<String>,
     drop_count: u32,
-    last_files: Vec<DroppedFile>,
+    last_file_count: usize,
     trace_seq: u64,
     trace: VecDeque<TraceEntry>,
 }
@@ -287,7 +337,7 @@ impl EventProbeState {
             command_count: 0,
             last_command: None,
             drop_count: 0,
-            last_files: Vec::new(),
+            last_file_count: 0,
             trace_seq: 0,
             trace: VecDeque::new(),
         }
@@ -297,15 +347,15 @@ impl EventProbeState {
         match ev {
             UiEvent::Key { key, .. } => {
                 self.key_down += 1;
-                self.last_key = Some(format!("{key:?}"));
+                self.last_key = Some(trace_key_label(*key).to_string());
             }
             UiEvent::KeyRepeat { key, .. } => {
                 self.key_repeat += 1;
-                self.last_key = Some(format!("{key:?}"));
+                self.last_key = Some(trace_key_label(*key).to_string());
             }
             UiEvent::KeyUp { key, .. } => {
                 self.key_up += 1;
-                self.last_key = Some(format!("{key:?}"));
+                self.last_key = Some(trace_key_label(*key).to_string());
             }
             UiEvent::MouseDown { .. } => self.mouse_down += 1,
             UiEvent::MouseUp { .. } => self.mouse_up += 1,
@@ -314,14 +364,14 @@ impl EventProbeState {
                 self.wheel += 1;
                 self.last_wheel_delta = *delta;
             }
-            UiEvent::FileDrop { files, .. } => {
+            UiEvent::FileDrop { paths, files, .. } => {
                 self.drop_count += 1;
-                self.last_files = files.clone();
+                self.last_file_count = files.len().max(paths.len());
             }
             _ => {}
         }
-        if let Some((name, detail)) = event_trace(ev) {
-            self.push_trace("event", name, detail);
+        if let Some((name, detail)) = event_trace_metadata(ev) {
+            self.push_trace("event", &name, detail);
         }
     }
 
@@ -329,7 +379,7 @@ impl EventProbeState {
         let name = command_name(cmd);
         self.command_count += 1;
         self.last_command = Some(name.to_string());
-        let (name, detail) = command_trace(cmd);
+        let (name, detail) = command_trace_metadata(cmd);
         self.push_trace("command", &name, detail);
     }
 
@@ -382,8 +432,15 @@ impl Host for MinimalHost {
     fn command(&mut self, tree: &mut y901_ui::UiTree, cmd: Command) -> bool {
         // **让命令可见**：之前这里无条件 `false`，点“保存”什么都不会发生，
         // 也看不出到底有没有命令到达。现在先打印，再按名字回应。
-        let name = command_name(&cmd);
-        console_log(&format!("[y901] command: {name} ({cmd:?})"));
+        //
+        // 只打印命令名与目标节点；`Command` 的 args 可能携带密码、搜索词等用户
+        // 数据，不能原样进浏览器 Console。
+        let (name, detail) = command_trace_metadata(&cmd);
+        if detail.is_empty() {
+            console_log(&format!("[y901] command: {name}"));
+        } else {
+            console_log(&format!("[y901] command: {name} ({detail})"));
+        }
         self.probe.borrow_mut().record_command(&cmd);
         if let Command::App { name, args } = &cmd {
             if name == "composites.priority" {
@@ -460,7 +517,7 @@ impl Host for MinimalHost {
                 return true;
             }
         }
-        match name {
+        match name.as_str() {
             "save" => {
                 console_log("[y901] 保存成功（demo host：仅日志，不做真实持久化）");
                 true
@@ -476,32 +533,14 @@ impl Host for MinimalHost {
     fn event(&mut self, tree: &mut y901_ui::UiTree, ev: &UiEvent) -> EventResult {
         self.probe.borrow_mut().record(ev);
 
-        // 演示页把文件拖放结果写到状态行，浏览器 e2e 通过语义树回读。
+        // 演示页只把文件数量写到状态行，浏览器 e2e 通过语义树回读。
         // 返回 `Ignored` 让事件继续按命中目标路由：这里只展示，不抢业务处理权。
         if let UiEvent::FileDrop { paths, files, .. } = ev {
-            let summary = if !files.is_empty() {
-                files
-                    .iter()
-                    .take(3)
-                    .map(|f| format!("{} ({} B, {})", f.name, f.size, f.mime))
-                    .collect::<Vec<_>>()
-                    .join("，")
-            } else {
-                paths
-                    .iter()
-                    .take(3)
-                    .map(|p| {
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("，")
-            };
             let count = files.len().max(paths.len());
             if let Some(status) = tree.node_as_mut::<y901_widgets::TextLabel>("status") {
-                status.set_text(format!("拖入 {count} 个文件：{summary}"));
+                // 文件名、大小和 MIME 都可能识别用户数据，默认不进页面状态，
+                // 更不进入永久 hostEvents / debug snapshot。
+                status.set_text(format!("拖入 {count} 个文件"));
                 tree.invalidate_all();
             }
         }
@@ -572,6 +611,17 @@ pub fn y901_start_image_batches() -> Result<(), JsValue> {
     )
 }
 
+/// **多行 Web IME 代理验收入口**：真实 `TextArea` + 单行切换目标。
+#[wasm_bindgen]
+pub fn y901_start_textarea() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_textarea_demo_page),
+    )
+}
+
 /// **无障碍验收专用入口**：与 `y901_start` 相同，但密码输入框是真正的密码模式。
 ///
 /// `www/a11y.html` 用它验证敏感值不会进入隐藏 ARIA 镜像或 IME 焦点代理。
@@ -584,6 +634,22 @@ pub fn y901_start_a11y() -> Result<(), JsValue> {
         "y901-canvas",
         "",
         Box::new(crate::demo::build_a11y_demo_page),
+    )
+}
+
+/// **表单校验无障碍验收入口**：required / invalid / live region / 敏感脱敏专用页。
+///
+/// `www/a11y-form.html` 用它把真实 Chrome AXTree、IME 焦点代理属性以及
+/// MutationObserver 的公告去重计数放在同一页验收，不改动既有 `a11y.html` 的
+/// Tab 顺序或表格/集合断言。
+#[cfg(feature = "a11y")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_form() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_form_demo_page),
     )
 }
 
@@ -645,7 +711,8 @@ fn start_with(
     build: Box<dyn FnOnce() -> y901_ui::UiTree>,
 ) -> Result<(), JsValue> {
     set_panic_hook();
-    runtime_slot_is_taken(runtime_id, canvas_id)?;
+    let reservation =
+        reserve_runtime_slot(runtime_id, canvas_id).map_err(|error| JsValue::from_str(&error))?;
 
     let window = y901_backend_web::bindings::global_window()
         .ok_or_else(|| JsValue::from_str("Y901: 没有 window（不在浏览器里？）"))?;
@@ -671,16 +738,24 @@ fn start_with(
     let host = Box::new(MinimalHost {
         probe: Rc::clone(&probe),
     });
-    runtime
-        .run(host, build)
-        .map_err(|e| JsValue::from_str(&format!("Y901: {e}")))?;
+    if let Err(error) = runtime.run(host, build) {
+        dispose_state_best_effort(&state);
+        return Err(JsValue::from_str(&format!("Y901: {error}")));
+    }
 
-    register_runtime(Rc::new(RuntimeEntry {
+    let entry = Rc::new(RuntimeEntry {
         id: runtime_id.to_string(),
         canvas_id: canvas_id.to_string(),
         state,
         probe,
-    }))
+        fonts: RefCell::new(FontLoadState::default()),
+        dispose_requested: Cell::new(false),
+    });
+    if let Err(error) = register_runtime_entry(reservation, Rc::clone(&entry)) {
+        dispose_state_best_effort(&entry.state);
+        return Err(JsValue::from_str(&error));
+    }
+    Ok(())
 }
 
 /// **验收用探针**：返回浏览器剪贴板缓存里的文本（`None` = 还没有内容）。
@@ -795,19 +870,20 @@ pub fn y901_tree_action_for(
                 .iter()
                 .find(|spec| spec.name == action_name)
             {
-                if let Err(message) = spec.validate_args(&args) {
-                    error = message;
-                } else {
-                    result = tree.dispatch_to(
-                        node_id,
-                        &UiEvent::Action {
-                            name: action_name.to_string(),
-                            args,
-                        },
-                    );
-                    for command in tree.drain_commands() {
-                        commands.push(command_name(&command).to_string());
-                        let _ = host.command(tree, command);
+                match spec.validated_args(&args) {
+                    Err(message) => error = message,
+                    Ok(args) => {
+                        result = tree.dispatch_to(
+                            node_id,
+                            &UiEvent::Action {
+                                name: action_name.to_string(),
+                                args,
+                            },
+                        );
+                        for command in tree.drain_commands() {
+                            commands.push(command_name(&command).to_string());
+                            let _ = host.command(tree, command);
+                        }
                     }
                 }
             } else {
@@ -950,6 +1026,14 @@ fn renderer_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .set("canvasWidth", s.canvas.width())
         .set("canvasHeight", s.canvas.height())
         .set("dpr", s.dpr.get() as f64)
+        .set(
+            "atlasPressureSchemaVersion",
+            y901_render::atlas_pressure::ATLAS_PRESSURE_SCHEMA_VERSION,
+        )
+        .set(
+            "atlasPressureLimits",
+            y901_render::atlas_pressure::LIMITS.to_json(),
+        )
         .set("webglFeature", cfg!(feature = "webgl"));
     #[cfg(feature = "webgl")]
     {
@@ -1035,6 +1119,10 @@ fn fullscreen_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
 /// 只读，不派发事件。用于证明浏览器 `keydown(repeat)` / `keyup` /
 /// `pointerdown/move/up` / `drop` 确实穿过 `RawEvent` 与 `UiEvent`，
 /// 而不是仅停留在 DOM 监听器里。
+///
+/// `trace` 是脱敏后的宿主事件/命令元数据：不包含 action/command args、
+/// Text/Composition 内容或可打印 Char；需要 UI 层的目标/结果/焦点元数据时
+/// 使用独立的 UI action trace API。
 #[wasm_bindgen]
 pub fn y901_event_probe() -> Result<String, JsValue> {
     event_probe(None)
@@ -1070,16 +1158,6 @@ fn event_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .probe
         .try_borrow()
         .map_err(|_| JsValue::from_str("Y901: 事件探针被重入借用"))?;
-    let files = p
-        .last_files
-        .iter()
-        .map(|f| {
-            Json::obj()
-                .set("name", f.name.clone())
-                .set("size", f.size)
-                .set("mime", f.mime.clone())
-        })
-        .collect::<Vec<_>>();
     Ok(Json::obj()
         .set("keyDown", p.key_down)
         .set("keyRepeat", p.key_repeat)
@@ -1095,7 +1173,9 @@ fn event_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .set("focus", focus)
         .set("focusOrderLen", focus_order_len)
         .set("dropCount", p.drop_count)
-        .set("files", files)
+        // 只公开最近一次拖放的数量。文件名、大小、MIME 默认属于用户数据，
+        // 永久 hostEvents 与调试快照不得保存或导出。
+        .set("fileCount", p.last_file_count)
         .set("traceCapacity", TRACE_CAPACITY)
         .set("traceTotal", p.trace_seq)
         .set("trace", p.trace_json()))
@@ -1127,10 +1207,69 @@ fn set_debug_enabled(instance_id: Option<&str>, on: bool) -> Result<(), JsValue>
     Ok(())
 }
 
+/// **开发者调试入口**：开关默认实例的 UI action/event trace。
+///
+/// 底层调用 `UiTree::debug_set_trace_enabled`。trace 默认关闭；开启后只记录
+/// 事件类别、目标、结果 flags、命令数量和前后焦点，不记录 Text/Composition
+/// 内容、action args 或 Semantics value/description。
+#[wasm_bindgen]
+pub fn y901_debug_set_action_trace_enabled(on: bool) -> Result<(), JsValue> {
+    set_action_trace_enabled(None, on)
+}
+
+/// 按实例开关 UI action/event trace。
+#[wasm_bindgen]
+pub fn y901_debug_set_action_trace_enabled_for(instance_id: &str, on: bool) -> Result<(), JsValue> {
+    set_action_trace_enabled(Some(instance_id), on)
+}
+
+fn set_action_trace_enabled(instance_id: Option<&str>, on: bool) -> Result<(), JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let mut s = entry
+        .state
+        .try_borrow_mut()
+        .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    let tree = s
+        .tree
+        .as_mut()
+        .ok_or_else(|| JsValue::from_str("Y901: UI 树尚未安装"))?;
+    tree.debug_set_trace_enabled(on);
+    Ok(())
+}
+
+/// **开发者调试入口**：清空默认实例的 UI action/event trace。
+///
+/// 只清 trace，不改布局、焦点、脏区或 pending 命令。
+#[wasm_bindgen]
+pub fn y901_debug_clear_action_trace() -> Result<(), JsValue> {
+    clear_action_trace(None)
+}
+
+/// 按实例清空 UI action/event trace。
+#[wasm_bindgen]
+pub fn y901_debug_clear_action_trace_for(instance_id: &str) -> Result<(), JsValue> {
+    clear_action_trace(Some(instance_id))
+}
+
+fn clear_action_trace(instance_id: Option<&str>) -> Result<(), JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let mut s = entry
+        .state
+        .try_borrow_mut()
+        .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    let tree = s
+        .tree
+        .as_mut()
+        .ok_or_else(|| JsValue::from_str("Y901: UI 树尚未安装"))?;
+    tree.debug_clear_trace();
+    Ok(())
+}
+
 /// **开发者调试入口**：返回当前实例的统一诊断快照（JSON）。
 ///
 /// 聚合实例信息、语义树摘要、渲染器 / 上传策略、原始输入计数、演示 Host
-/// 事件探针、Fullscreen 状态，以及按需开启的最近一帧分阶段统计。
+/// 事件探针、Fullscreen 状态，以及按需开启的最近一帧分阶段统计。`tree` 同时
+/// 保留 Web 兼容字段和 `UiTree::debug_snapshot_json()` 的通用诊断字段。
 /// 这是诊断 API，不承诺业务兼容性。
 #[wasm_bindgen]
 pub fn y901_debug_snapshot() -> Result<String, JsValue> {
@@ -1204,21 +1343,7 @@ fn tree_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .tree
         .as_ref()
         .ok_or_else(|| JsValue::from_str("Y901: UI 树尚未安装"))?;
-    let viewport = tree.viewport();
-    let dirty = tree.dirty();
-    Ok(Json::obj()
-        .set("nodeCount", tree.node_count())
-        .set("focus", tree.focus().unwrap_or_default())
-        .set("focusOrderLen", tree.focus_order_len())
-        .set("tickSubscribers", tree.tick_subscribers())
-        .set(
-            "viewport",
-            Json::obj()
-                .set("width", viewport.w as f64)
-                .set("height", viewport.h as f64),
-        )
-        .set("dirtyFull", dirty.is_full())
-        .set("dirtyRects", dirty.len()))
+    Ok(crate::web_debug::tree_summary_with_compat(tree))
 }
 
 /// **开发者调试入口**：列出当前页面已注册的 runtime。
@@ -1230,9 +1355,10 @@ pub fn y901_debug_runtimes() -> String {
     runtimes_json().dump()
 }
 
-/// **开发者调试入口**：清空指定实例的最近事件 / 命令轨迹。
+/// **开发者调试入口**：清空默认实例的旧宿主事件 / 命令轨迹。
 ///
-/// 只清轨迹，不清累计计数、最近命令或语义树。用于复现问题时划一条新的时间线。
+/// 只清 `hostEvents.trace`，不触碰 UI action trace、累计计数、最近命令或语义树。
+/// 用于复现问题时划一条新的旧宿主轨迹时间线。
 #[wasm_bindgen]
 pub fn y901_debug_clear_trace() -> Result<(), JsValue> {
     clear_debug_trace(None)
@@ -1285,6 +1411,18 @@ pub fn y901_text_input_probe_for(instance_id: &str, id: &str) -> Result<String, 
     text_input_probe(Some(instance_id), id)
 }
 
+/// **验收用探针**：读取指定 `TextArea` 的正文、预编辑串与焦点状态。
+#[wasm_bindgen]
+pub fn y901_text_area_probe(id: &str) -> Result<String, JsValue> {
+    text_area_probe(None, id)
+}
+
+/// 按实例读取 `TextArea` 的正文、预编辑串和焦点状态。
+#[wasm_bindgen]
+pub fn y901_text_area_probe_for(instance_id: &str, id: &str) -> Result<String, JsValue> {
+    text_area_probe(Some(instance_id), id)
+}
+
 fn text_input_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsValue> {
     let entry = selected_runtime(instance_id)?;
     let mut s = entry
@@ -1302,7 +1440,34 @@ fn text_input_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsVal
         .set("id", id)
         .set("text", input.text())
         .set("preedit", input.preedit())
+        .set("cursor", input.buffer().cursor())
+        .set("anchor", input.buffer().anchor())
+        .set("len", input.buffer().len_bytes())
         .set("focused", input.is_focused())
+        .dump())
+}
+
+fn text_area_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let mut s = entry
+        .state
+        .try_borrow_mut()
+        .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    let tree = s
+        .tree
+        .as_mut()
+        .ok_or_else(|| JsValue::from_str("Y901: UI 树尚未安装"))?;
+    let area = tree
+        .node_as_mut::<y901_widgets::TextArea>(id)
+        .ok_or_else(|| JsValue::from_str("Y901: 找不到指定 TextArea"))?;
+    Ok(Json::obj()
+        .set("id", id)
+        .set("text", area.text())
+        .set("preedit", area.preedit())
+        .set("cursor", area.buffer().cursor())
+        .set("anchor", area.buffer().anchor())
+        .set("len", area.buffer().len_bytes())
+        .set("focused", area.is_focused())
         .dump())
 }
 
@@ -1315,23 +1480,16 @@ fn text_input_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsVal
 ///
 /// 只取消该实例的 rAF、DOM 监听器、IME 元素和 ARIA 容器；其他 canvas 继续运行。
 /// 返回 `false` = 指定实例不存在。
+///
+/// 若调用发生在该实例的帧 / 调试借用期间，会先打标并排一次 microtask，
+/// 等当前调用栈结束后再拆除；返回值仍表示销毁请求已被接受。
 #[wasm_bindgen]
 pub fn y901_dispose_instance(instance_id: &str) -> bool {
-    let entry = RUNTIMES.with(|slot| {
-        let mut runtimes = slot.borrow_mut();
-        let position = runtimes.iter().position(|entry| entry.id == instance_id);
-        position.map(|index| runtimes.remove(index))
-    });
-    let Some(entry) = entry else {
+    let Some(entry) = find_runtime(instance_id) else {
         return false;
     };
-    if let Ok(mut state) = entry.state.try_borrow_mut() {
-        state.dispose();
-    }
-    let empty = RUNTIMES.with(|slot| slot.borrow().is_empty());
-    if empty {
-        y901_backend_web::web_clipboard::reset();
-    }
+    entry.dispose_requested.set(true);
+    drain_or_defer_disposals();
     true
 }
 
@@ -1339,15 +1497,22 @@ pub fn y901_dispose_instance(instance_id: &str) -> bool {
 ///
 /// 做三件事：取消每个实例排队的 rAF、卸掉其 DOM 监听器 / 隐藏 input / ARIA 容器，
 /// 清空运行时注册表。全部拆除后才重置浏览器全局剪贴板缓存，避免误伤仍存活的实例。
+///
+/// 与 [`y901_dispose_instance`] 一样，帧内调用会延迟到当前调用栈结束后完成。
 #[wasm_bindgen]
 pub fn y901_dispose() {
-    let entries = RUNTIMES.with(|slot| slot.borrow_mut().drain(..).collect::<Vec<_>>());
-    for entry in entries {
-        if let Ok(mut state) = entry.state.try_borrow_mut() {
-            state.dispose();
+    let any = RUNTIMES.with(|slot| {
+        let runtimes = slot.borrow();
+        for entry in runtimes.iter() {
+            entry.dispose_requested.set(true);
         }
+        !runtimes.is_empty()
+    });
+    if any {
+        drain_or_defer_disposals();
+    } else {
+        y901_backend_web::web_clipboard::reset();
     }
-    y901_backend_web::web_clipboard::reset();
 }
 
 /// 真字体就绪回调（旧单实例入口；作用于默认实例）。
@@ -1364,9 +1529,74 @@ pub fn y901_font_loaded_for(instance_id: &str, bytes: Vec<u8>) -> Result<(), JsV
     install_font(&entry, bytes)
 }
 
+/// 字体回退就绪回调（默认实例）。
+///
+/// 回退字体允许先于主字体加载；尚无主字体时先缓存，待主字体到达后统一重建。
+#[wasm_bindgen]
+pub fn y901_font_fallback_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    install_font_fallback(&entry, bytes)
+}
+
+/// 按实例安装回退字体；已加载的回退字节会在主字体重载时重新 push。
+#[wasm_bindgen]
+pub fn y901_font_fallback_loaded_for(instance_id: &str, bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    install_font_fallback(&entry, bytes)
+}
+
 fn install_font(entry: &RuntimeEntry, bytes: Vec<u8>) -> Result<(), JsValue> {
     // 与 `WasmFontEngine` 的格子保持一致：字号 16，cell 8x16。
     let cell = Size::new(8.0, 16.0);
+    let fallbacks = entry.fonts.borrow().fallbacks.clone();
+    let engine = parse_font_engine(bytes.clone(), cell)?;
+    rebuild_font(entry, engine, &fallbacks)?;
+    entry.fonts.borrow_mut().primary = Some(bytes);
+    Ok(())
+}
+
+fn install_font_fallback(entry: &RuntimeEntry, bytes: Vec<u8>) -> Result<(), JsValue> {
+    let bytes_len = bytes.len();
+    if !is_supported_font_data(&bytes) {
+        let message = format!("回退字体解析失败（{bytes_len} 字节）");
+        console_error(&format!("[y901] {message}"));
+        return Err(JsValue::from_str(&format!("Y901: {message}")));
+    }
+
+    {
+        let fonts = entry.fonts.borrow();
+        let duplicate_primary = fonts
+            .primary
+            .as_ref()
+            .is_some_and(|primary| primary == &bytes);
+        let duplicate_fallback = fonts.fallbacks.iter().any(|existing| existing == &bytes);
+        if duplicate_primary || duplicate_fallback {
+            console_log(&format!(
+                "[y901] 回退字体已在链中（{bytes_len} 字节）；忽略重复加载"
+            ));
+            return Ok(());
+        }
+    }
+
+    let primary = entry.fonts.borrow().primary.clone();
+    let Some(primary) = primary else {
+        entry.fonts.borrow_mut().fallbacks.push(bytes);
+        console_log(&format!(
+            "[y901] 回退字体已缓存（{bytes_len} 字节）；等待主字体加载"
+        ));
+        return Ok(());
+    };
+
+    let cell = Size::new(8.0, 16.0);
+    let engine = parse_font_engine(primary, cell)?;
+    let mut fallbacks = entry.fonts.borrow().fallbacks.clone();
+    fallbacks.push(bytes.clone());
+    rebuild_font(entry, engine, &fallbacks)?;
+    entry.fonts.borrow_mut().fallbacks.push(bytes);
+    Ok(())
+}
+
+fn parse_font_engine(bytes: Vec<u8>, cell: Size) -> Result<MyFontEngine, JsValue> {
     let bytes_len = bytes.len();
     let engine = match MyFontEngine::new(bytes, 16.0, cell) {
         Ok(e) => e,
@@ -1375,12 +1605,34 @@ fn install_font(entry: &RuntimeEntry, bytes: Vec<u8>) -> Result<(), JsValue> {
             return Err(JsValue::from_str(&format!("Y901: 字体解析失败: {e}")));
         }
     };
+    Ok(engine)
+}
+
+fn rebuild_font(
+    entry: &RuntimeEntry,
+    mut engine: MyFontEngine,
+    fallbacks: &[Vec<u8>],
+) -> Result<(), JsValue> {
+    for (index, bytes) in fallbacks.iter().enumerate() {
+        let bytes_len = bytes.len();
+        if !engine.push_fallback(bytes.clone()) {
+            let message = format!(
+                "回退字体解析失败（第 {} 个，{} 字节）",
+                index + 1,
+                bytes_len
+            );
+            console_error(&format!("[y901] {message}"));
+            return Err(JsValue::from_str(&format!("Y901: {message}")));
+        }
+    }
 
     // 先把真字体的度量打出来（诊断用，之后可删）。
     let real_cell = Size::new(engine.cell_width(), engine.cell_height());
     console_log(&format!(
-        "[y901] new font metrics: cell_w={}, cell_h={} (旧格子 {}x{})",
-        real_cell.w, real_cell.h, cell.w, cell.h
+        "[y901] new font metrics: cell_w={}, cell_h={} (旧格子 8x16, 回退 {})",
+        real_cell.w,
+        real_cell.h,
+        fallbacks.len()
     ));
 
     let mut s = entry

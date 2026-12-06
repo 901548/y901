@@ -343,6 +343,10 @@ ctx.put_image_data(&image_data, 0.0, 0.0);
 **不可确认/需要仪器才能判断**：GPU 侧真实耗时（D3D 没有 GPU timestamp query / disjoint query）；
 X11 IPC 占比（只有整帧基准，无分段）；Web 上 `putImageData` vs 光栅各自占比。
 
+> **2026-12-05 补记**：D3D11 侧已新增 timestamp/disjoint query，`gpu_execute`
+> 现在可真实测量（统计开启时同步轮询，默认路径不提交查询）。本审计的
+> “没有 timestamp query”只描述审计当时的状态；X11 IPC 与 Web 分段仍未补仪器。
+
 ---
 
 ## 7. 架构缺口（对照目标架构）

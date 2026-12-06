@@ -1,0 +1,303 @@
+=== targeted 0.12 validation 2026-12-05T13:19:22.8464623+08:00 ===
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.15s
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_win32-b4e2357f0bbf477f.exe)
+
+running 97 tests
+test backend::batch_plan_tests::plan_reuses_the_existing_allocation ... ok
+test backend::batch_plan_tests::plan_preserves_gap_image_gap_order ... ok
+test backend::batch_plan_tests::plan_skips_zero_count_marks_and_handles_empty_frames ... ok
+test backend::clip_quad_tests::inside_is_unchanged ... ok
+test backend::clip_quad_tests::outside_is_dropped ... ok
+test backend::clip_quad_tests::partial_top_overflow_shrinks_and_remaps_uv ... ok
+test backend::clip_quad_tests::zero_size_is_dropped ... ok
+test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached ... ignored, 微基准：cargo test -p y901-backend-win32 --lib env_cache -- --ignored --nocapture
+test backend::d3d11::env_cache_tests::cached_debug_flag_matches_a_fresh_read ... ok
+test backend::d3d11::env_cache_tests::cached_gamma_matches_a_fresh_parse ... ok
+test backend::d3d11::device_object_lifetime_tests::rebuild_resets_every_device_owned_field ... ok
+test backend::d3d11::env_cache_tests::cached_render_selftest_flags_match_fresh_reads ... ok
+test backend::d3d11::gpu_timer_tests::gpu_tick_math_does_not_overflow_u64 ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_convert_to_duration ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges ... ok
+test backend::d3d11::gpu_timer_tests::gpu_timer_read_uses_one_deadline_and_does_not_busy_wait ... ok
+test backend::d3d11::gpu_timer_tests::query_vtable_slots_match_d3d11_abi ... ok
+test backend::d3d11::pipeline_capacity_tests::create_pipeline_initialises_the_capacity_with_the_buffer ... ok
+test backend::d3d11::render_guard_tests::accepts_ready_atlas_with_nonzero_size ... ok
+test backend::d3d11::gpu_timer_tests::query_polling_respects_a_shared_deadline ... ok
+test backend::d3d11::render_guard_tests::rejects_everything_at_once ... ok
+test backend::d3d11::render_guard_tests::rejects_unsynced_atlas ... ok
+test backend::d3d11::render_guard_tests::rejects_zero_size ... ok
+test backend::d3d11::render_guard_tests::rgba_atlas_subresource_uses_byte_pitches ... ok
+test backend::font::bearing_tests::dwrite_bottom_is_converted_to_y_up_bearing ... ok
+test backend::font::cell_metrics_tests::default_font_still_16px ... ok
+test backend::font::cell_metrics_tests::font_size_changes_cell_size ... ok
+test backend::font::cell_metrics_tests::invalid_font_size_is_clamped ... ok
+test backend::font::options_tests::default_font_is_nsimsun_16 ... ok
+test backend::font::options_tests::defaults_are_none ... ok
+test backend::font::options_tests::font_config_changes_cell_size ... ok
+test backend::font::span_tests::span_matches_core_implementation ... ok
+test backend::gfx_layout_tests::gfx_instance_layout_matches_d3d_instance ... ok
+test backend::glyph_geometry_tests::cjk_offset_centers_glyph_in_two_cells ... ok
+test backend::glyph_geometry_tests::exact_2to1_has_zero_offset ... ok
+test backend::glyph_geometry_tests::fractional_baseline_snaps_to_integer_top ... ok
+test backend::glyph_geometry_tests::glyph_pos_snaps_to_pixel_grid ... ok
+test backend::glyph_geometry_tests::glyph_top_uses_y_up_bottom_bearing ... ok
+test backend::font::font_probe::font_probe ... ok
+test backend::glyph_geometry_tests::matches_soft_backend_baseline ... ok
+test backend::glyph_geometry_tests::oversized_advance_gets_negative_offset ... ok
+test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ignored, 需要真实窗口与 D3D11 设备
+test backend::render_stats_tests::acc_accumulates_disjoint_intervals ... ok
+test backend::render_stats_tests::acc_is_copy_and_default_is_empty ... ok
+test backend::rebuild_source_tests::rebuild_calls_update_atlas ... ok
+test backend::render_stats_tests::acc_not_seen_stays_unmeasured ... ok
+test backend::render_stats_tests::acc_zero_duration_is_written_as_zero ... ok
+test backend::render_stats_tests::acc_zero_segment_inside_a_retry_does_not_lose_the_other_segment ... ok
+test backend::render_stats_tests::flush_into_does_not_mask_a_successful_measurement_with_failure_reason ... ok
+test backend::render_stats_tests::flush_into_explains_gpu_query_failure_instead_of_writing_zero ... ok
+test backend::render_stats_tests::flush_into_writes_only_executed_stages_and_all_counters ... ok
+test backend::render_stats_tests::flush_into_never_writes_compositor ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_discards_rejected_timing ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_preserves_non_gpu_accumulators ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_retains_unavailable_on_retry_query_failure ... ok
+test ime::ime_form_tests::composition_uses_client_coords_candidate_uses_screen_coords ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
+test window::char_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::char_filter_tests::enter_key_does_not_double_fire ... ok
+test window::char_filter_tests::key_state_is_consumed_by_exactly_one_char ... ok
+test window::char_filter_tests::mismatched_key_and_char_still_delivers ... ok
+test window::char_filter_tests::printable_char_still_fires ... ok
+test window::char_filter_tests::tab_key_does_not_double_fire ... ok
+test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
+test window::device_rebuild_image_tests::image_survives_device_rebuild_with_same_texture_id ... ok
+test window::dirty_plan_tests::empty_region_returns_none ... ok
+test window::dirty_plan_tests::exactly_at_limit_still_partial ... ok
+test window::dirty_plan_tests::full_region_returns_none ... ok
+test window::dirty_plan_tests::too_many_dirty_rects_falls_back_to_full ... ok
+test window::dirty_stats_tests::degenerate_rects_contribute_zero_area_but_still_count ... ok
+test window::dirty_stats_tests::empty_list_is_zero ... ok
+test window::dirty_stats_tests::full_frame_counts_one_rect_and_whole_viewport ... ok
+test window::dirty_stats_tests::inverted_rect_does_not_underflow ... ok
+test window::dirty_stats_tests::rect_list_counts_each_rect_area_without_de_duplication ... ok
+test window::key_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::key_filter_tests::enter_key_does_not_double_fire ... ok
+test window::key_filter_tests::only_duplicate_char_keys_are_mapped ... ok
+test window::key_filter_tests::printable_char_still_fires ... ok
+test window::key_filter_tests::tab_key_does_not_double_fire ... ok
+test window::physical_font_size_tests::dpi_change_does_not_double_scale ... ok
+test window::physical_font_size_tests::scale_125_grows_size ... ok
+test window::physical_font_size_tests::scale_200_and_floor ... ok
+test window::physical_font_size_tests::scale_one_is_identity ... ok
+test window::present_sync_tests::render_passes_sync_1_to_present ... ok
+test window::device_rebuild_image_tests::shared_texture_refcount_and_content_survive_device_rebuild ... ok
+test window::present_sync_tests::render_with_sync_0_passes_0 ... ok
+test window::repaint_request_tests::repaint_request_is_one_shot ... ok
+test window::scale_from_dpi_tests::dpi_120_is_scale_125 ... ok
+test window::scale_from_dpi_tests::dpi_144_is_scale_150 ... ok
+test window::scale_from_dpi_tests::dpi_96_is_scale_one ... ok
+test window::scale_from_dpi_tests::dpi_zero_falls_back_to_one ... ok
+test window::wndproc_sequence_tests::enter_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::invalid_codepoint_is_dropped ... ok
+test window::wndproc_sequence_tests::printable_key_produces_keydown_and_char ... ok
+test window::wndproc_sequence_tests::tab_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::unrelated_message_yields_nothing ... ok
+test window::present_sync_tests::render_with_sync_2_passes_2 ... ok
+
+test result: ok. 95 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 5.07s
+
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.59s
+     Running tests\wm_session.rs (target\debug\deps\wm_session-daa24cacc7422770.exe)
+
+running 9 tests
+test canceled_end_session_withdraws_unconsumed_event ... ok
+test critical_shutdown_cannot_be_vetoed ... ok
+test end_session_emits_final_event_with_reason ... ok
+test end_session_survives_same_round_forced_close ... ok
+test private_destroy_message_for_current_window_forces_close ... ok
+test query_defaults_to_allow ... ok
+test query_guard_can_veto_and_sees_reason ... ok
+test same_thread_recreate_ignores_stale_destroy_message ... ok
+test stale_destroy_message_for_other_hwnd_is_ignored ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.39s
+
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.84s
+     Running tests\wm_close.rs (target\debug\deps\wm_close-61451d6b5acaead3.exe)
+
+running 5 tests
+test backend_wait_events_drains_same_round_before_forced_close ... ok
+test destroyed_window_reports_forced_close_not_a_host_request ... ok
+test ignoring_the_close_event_keeps_the_window_alive ... ok
+test legacy_event_source_poll_preserves_forced_close_and_drains_same_round_events ... ok
+test wm_close_notifies_without_destroying_the_window ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.11s
+
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.93s
+     Running tests\render_stats_enabled.rs (target\debug\deps\render_stats_enabled-192a129d8d551f09.exe)
+
+running 2 tests
+test d3d11_reports_stage_timings ... ok
+test skipped_frame_reports_no_backend_stages_and_does_not_leak ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_web-95e9205aa0273c51.exe)
+
+running 129 tests
+test aria::tests::action_args_are_redacted_from_debug_output ... ok
+test aria::tests::action_args_default_to_an_empty_object_and_reject_invalid_tables ... ok
+test aria::tests::aria_actions_carry_json_args_without_rewriting_them ... ok
+test aria::tests::aria_activation_ignores_disabled_nodes ... ok
+test aria::tests::aria_activation_keeps_legacy_click_for_old_mirrors ... ok
+test aria::tests::aria_activation_preserves_click_for_virtual_and_custom_actions ... ok
+test aria::tests::aria_clicks_ignore_a_missing_target_id ... ok
+test aria::tests::aria_clicks_keep_order_and_map_to_the_click_action ... ok
+test aria::tests::aria_expand_mapping_is_limited_to_tree_items ... ok
+test aria::tests::aria_tree_item_activation_selects_then_expands_or_collapses ... ok
+test aria::tests::container_id_is_stable ... ok
+test aria::tests::container_style_hides_visually_but_keeps_it_in_the_a11y_tree ... ok
+test aria::tests::focus_proxy_announces_the_combobox_value_from_its_data_attribute ... ok
+test aria::tests::focus_proxy_clears_false_and_absent_validation_state ... ok
+test aria::tests::focus_proxy_does_not_leak_sensitive_values ... ok
+test aria::tests::focus_proxy_extracts_required_and_invalid_state ... ok
+test aria::tests::focus_proxy_marks_sensitive_nodes_even_without_a_summary_value ... ok
+test aria::tests::focus_proxy_never_reads_a_sensitive_active_descendant ... ok
+test aria::tests::focus_proxy_requires_an_explicit_focus_marker ... ok
+test aria::tests::focus_proxy_summarizes_the_active_dialog_button ... ok
+test aria::tests::focus_proxy_summarizes_the_active_list_item ... ok
+test aria::tests::focus_proxy_summarizes_the_active_tab ... ok
+test aria::tests::focus_proxy_summarizes_the_active_table_cell ... ok
+test aria::tests::focus_proxy_summarizes_the_active_tree_item ... ok
+test aria::tests::focus_proxy_summarizes_the_focused_textbox_without_copying_its_value ... ok
+test aria::tests::instance_container_ids_are_unique_and_keep_the_legacy_default ... ok
+test aria::tests::legacy_and_argument_constructors_are_both_available ... ok
+test aria::tests::live_announcement_deduplicates_same_focus_and_text ... ok
+test aria::tests::live_announcement_resets_when_focus_switches ... ok
+test aria::tests::live_announcement_resets_when_invalid_is_cleared ... ok
+test aria::tests::non_textbox_focus_proxy_reports_the_intended_role_in_the_description ... ok
+test aria::tests::scoped_dom_ids_and_idrefs_are_namespaced_once ... ok
+test aria::tests::sensitive_invalid_announcement_uses_a_generic_message ... ok
+test aria_action_dispatch_tests::mismatched_or_undeclared_parameterized_actions_are_rejected ... ok
+test aria_action_dispatch_tests::parameterized_action_keeps_its_args_until_dispatch ... ok
+test aria_action_dispatch_tests::parameterized_action_rejects_extra_fields_and_non_finite_values ... ok
+test aria_action_dispatch_tests::parameterized_click_without_args_keeps_the_builtin_click_path ... ok
+test aria_action_dispatch_tests::parameterless_action_emits_no_args_attr_and_dispatches_empty_object ... ok
+test aria_action_dispatch_tests::parameterless_action_rejects_unexpected_args ... ok
+test aria_action_dispatch_tests::parameterless_action_still_dispatches_with_an_empty_object ... ok
+test aria_action_dispatch_tests::semantic_action_args_survive_aria_mirror_and_dispatch ... ok
+test aria_action_dispatch_tests::virtual_builtin_activation_actions_keep_the_legacy_path ... ok
+test cursor_write_tests::changed_value_is_written ... ok
+test cursor_write_tests::empty_instance_keeps_the_legacy_ime_id ... ok
+test cursor_write_tests::ime_sensitivity_finds_sensitive_controls_inside_popups ... ok
+test cursor_write_tests::instance_ime_ids_are_unique ... ok
+test cursor_write_tests::invalid_instance_ids_are_rejected_before_touching_dom ... ok
+test cursor_write_tests::missing_important_priority_is_restored ... ok
+test cursor_write_tests::same_value_and_priority_is_skipped ... ok
+test debug_tests::raw_event_counters_classify_and_accumulate ... ok
+test font_engine::tests::blank_glyph_is_empty ... ok
+test font_engine::tests::constructs_soft_backend ... ok
+test fullscreen_error_tests::async_errors_are_isolated_per_instance_slot ... ok
+test keys::tests::altgr_and_option_are_left_to_the_input_event ... ok
+test keys::tests::backspace_works_again_as_soon_as_the_event_says_composition_ended ... ok
+test keys::tests::bottom_of_canvas_maps_to_last_ui_row ... ok
+test keys::tests::char_from_dom_ignores_named_keys ... ok
+test keys::tests::char_from_dom_matches_key_mapping_for_printables ... ok
+test keys::tests::code_wins_over_key_for_special_keys ... ok
+test keys::tests::control_keys_pass ... ok
+test keys::tests::do_not_refocus_when_focus_had_already_moved_elsewhere ... ok
+test keys::tests::duplicate_composition_commit_is_matched_exactly_once ... ok
+test keys::tests::keys_from_other_focus_do_not_pass ... ok
+test keys::tests::keyup_is_delivered_for_printable_and_control_keys ... ok
+test keys::tests::keyup_is_isolated_by_focus_and_composition ... ok
+test keys::tests::line_mode_delta_is_scaled_to_pixels ... ok
+test keys::tests::mapping_is_identity_inside_the_canvas ... ok
+test keys::tests::maps_arrow_keys_by_code ... ok
+test keys::tests::maps_function_keys_within_range ... ok
+test keys::tests::maps_modifier_flags_independently ... ok
+test keys::tests::maps_navigation_keys_by_code ... ok
+test keys::tests::maps_primary_middle_secondary_buttons ... ok
+test keys::tests::maps_printable_characters_from_key ... ok
+test keys::tests::maps_space_to_explicit_space_char ... ok
+test keys::tests::maps_special_keys_by_code ... ok
+test keys::tests::meta_is_folded_into_ctrl_for_macos_shortcuts ... ok
+test keys::tests::never_refocus_before_the_user_touched_the_canvas ... ok
+test keys::tests::nothing_passes_while_composing ... ok
+test keys::tests::out_of_range_values_are_clamped_or_safe ... ok
+test keys::tests::page_mode_converts_css_page_height_before_applying_dpr ... ok
+test keys::tests::page_mode_delta_is_scaled_to_viewport ... ok
+test keys::tests::pointer_pos_clamps_out_of_canvas_coordinates ... ok
+test keys::tests::pointer_pos_scales_css_pixels_by_dpr ... ok
+test keys::tests::pointer_pos_survives_bogus_inputs ... ok
+test keys::tests::printable_keys_are_left_to_the_input_event ... ok
+test keys::tests::refocus_when_user_was_typing_in_our_input ... ok
+test keys::tests::rejects_control_characters ... ok
+test keys::tests::rejects_non_printable_and_multi_char_keys ... ok
+test keys::tests::rejects_out_of_range_or_malformed_function_keys ... ok
+test keys::tests::rejects_side_buttons ... ok
+test keys::tests::top_of_canvas_maps_to_top_of_ui ... ok
+test keys::tests::unknown_delta_mode_falls_back_to_pixels ... ok
+test keys::tests::wheel_delta_is_negated_per_pixel ... ok
+test keys::tests::wheel_delta_of_non_finite_values_is_zero ... ok
+test pointer_move_coalescing_tests::button_events_keep_moves_in_order ... ok
+test pointer_move_coalescing_tests::consecutive_moves_collapse_to_the_latest_position ... ok
+test present::tests::all_four_upload_stages_survive_a_round_trip ... ok
+test present::tests::bogus_dpr_falls_back_to_one ... ok
+test present::tests::bgra_cache_updates_only_damaged_rects ... ok
+test present::tests::consecutive_rows_merge_into_one_band ... ok
+test present::tests::dirty_rect_conversion_only_touches_the_rect ... ok
+test present::tests::disjoint_changes_stay_separate ... ok
+test present::tests::dpr_one_keeps_css_size ... ok
+test present::tests::dpr_two_doubles_the_backing_store ... ok
+test present::tests::full_plan_matches_the_existing_full_conversion ... ok
+test present::tests::identical_frames_have_no_damage ... ok
+test present::tests::large_damage_plans_full_frame ... ok
+test present::tests::mismatched_buffer_length_is_not_comparable ... ok
+test present::tests::no_damage_plans_skip ... ok
+test present::tests::preserves_length_alpha_and_row_order ... ok
+test present::tests::record_upload_is_a_no_op_when_stats_are_off ... ok
+test present::tests::rect_copy_writes_only_that_region ... ok
+test present::tests::single_pixel_change_yields_one_pixel_rect ... ok
+test present::tests::skip_plan_does_not_convert_any_pixel ... ok
+test present::tests::small_damage_plans_rects ... ok
+test present::tests::swaps_channels_without_reordering_rows ... ok
+test present::tests::too_many_rects_plan_full_frame ... ok
+test present::tests::upload_stages_map_to_their_own_stage_ids ... ok
+test present::tests::zero_viewport_plans_full_frame ... ok
+test tick_timing_tests::idle_period_still_fires_on_accumulated_dt ... ok
+test tick_timing_tests::non_finite_elapsed_never_fires ... ok
+test tick_timing_tests::tick_is_due_at_or_after_the_period ... ok
+test web_clipboard::tests::empty_paste_is_not_the_same_as_never_read ... ok
+test web_clipboard::tests::paste_overwrites_previous_text ... ok
+test web_clipboard::tests::reset_clears_the_cache ... ok
+test web_clipboard::tests::set_clears_the_paste_flag ... ok
+test web_clipboard::tests::set_then_get_roundtrips ... ok
+test wheel_coalescing_tests::consecutive_wheels_at_the_same_point_accumulate ... ok
+test wheel_coalescing_tests::wheel_position_modifiers_and_button_events_keep_order ... ok
+
+test result: ok. 129 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\bindings_golden.rs (target\debug\deps\bindings_golden-e00002fc714c1f7a.exe)
+
+running 8 tests
+test binding_attribute_counts_are_stable ... ok
+test every_quoted_js_name_is_accounted_for ... ok
+test global_window_stays_a_thread_local_static ... ok
+test namespaced_bindings_are_pinned ... ok
+test put_image_data_region_keeps_all_seven_arguments ... ok
+test dom_type_names_are_pinned ... ok
+test tex_sub_image_2d_keeps_all_nine_arguments ... ok
+test webgl2_bindings_are_pinned ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_backend_web
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+TARGETED_EXIT=0

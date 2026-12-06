@@ -1,0 +1,95 @@
+=== Y901 v0.11.0 popup/sensitive targeted tests ===
+started: 2026-12-05T10:41:39.4261363+08:00
+=== format ===
+$ cargo fmt --all -- --check
+[PASS] format
+=== a11y sensitive masking ===
+$ cargo test -p y901-a11y sensitive --offline
+cargo.exe :    Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+所在位置 F:\Y901\target\windows-fix-tests.ps1:19 字符: 15
++     $output = & cargo @arguments 2>&1 | Out-String
++               ~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling y9...crates\y901-ui):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+   Compiling y901-a11y v0.11.0 (F:\Y901\crates\y901-a11y)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.63s
+     Running unittests src\lib.rs (target\debug\deps\y901_a11y-b0ad2e31875554af.exe)
+running 5 tests
+test aria::tests::sensitive_nodes_are_marked_for_masking ... ok
+test aria::tests::sensitive_nodes_never_export_action_args ... ok
+test aria::tests::sensitive_range_values_are_not_exported ... ok
+test tests::non_sensitive_values_keep_numeric_and_text_forms ... ok
+test tests::sensitive_values_are_masked_in_accesskit ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 0.00s
+[PASS] a11y sensitive masking
+=== popup lifecycle hooks and texture release ===
+$ cargo test -p y901-ui --test overlay closing_popup_marks_its_area_dirty --offline -- --exact
+cargo.exe :    Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+所在位置 F:\Y901\target\windows-fix-tests.ps1:19 字符: 15
++     $output = & cargo @arguments 2>&1 | Out-String
++               ~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling y9...crates\y901-ui):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.21s
+     Running tests\overlay.rs (target\debug\deps\overlay-f3438c9cd205eb32.exe)
+running 1 test
+test closing_popup_marks_its_area_dirty ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+[PASS] popup lifecycle hooks and texture release
+=== popup subscriptions stay alive until close ===
+$ cargo test -p y901-ui --test subscriptions live_subscriptions_survive_poll --offline -- --exact
+cargo.exe :    Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+所在位置 F:\Y901\target\windows-fix-tests.ps1:19 字符: 15
++     $output = & cargo @arguments 2>&1 | Out-String
++               ~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling y9...crates\y901-ui):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.52s
+     Running tests\subscriptions.rs (target\debug\deps\subscriptions-8bcad9a0de38a444.exe)
+running 1 test
+test live_subscriptions_survive_poll ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+[PASS] popup subscriptions stay alive until close
+=== subscription patch redacts sensitive fields ===
+$ cargo test -p y901-ui --test semantics_redaction subscription_patches_redact_sensitive_values_and_state --offline -- --exact
+cargo.exe :    Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+所在位置 F:\Y901\target\windows-fix-tests.ps1:19 字符: 15
++     $output = & cargo @arguments 2>&1 | Out-String
++               ~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling y9...crates\y901-ui):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.17s
+     Running tests\semantics_redaction.rs (target\debug\deps\semantics_redaction-2c1b5b349c6e7ee0.exe)
+running 1 test
+test subscription_patches_redact_sensitive_values_and_state ... FAILED
+failures:
+---- subscription_patches_redact_sensitive_values_and_state stdout ----
+thread 'subscription_patches_redact_sensitive_values_and_state' (107336) panicked at crates\y901-ui\tests\semantics_redaction.rs:162:10:
+sensitive leaf
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    subscription_patches_redact_sensitive_values_and_state
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p y901-ui --test semantics_redaction`
+[FAIL] subscription patch redacts sensitive fields (exit 101)
+=== web IME sensitivity sees popup controls ===
+$ cargo test -p y901-backend-web ime_sensitivity_finds_sensitive_controls_inside_popups --offline
+cargo.exe :    Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+所在位置 F:\Y901\target\windows-fix-tests.ps1:19 字符: 15
++     $output = & cargo @arguments 2>&1 | Out-String
++               ~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling y9...es\y901-render):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.50s
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_web-451f116de48bd843.exe)
+running 1 test
+test cursor_write_tests::ime_sensitivity_finds_sensitive_controls_inside_popups ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 86 filtered out; finished in 0.01s
+     Running tests\bindings_golden.rs (target\debug\deps\bindings_golden-bd56e04ab22721d0.exe)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+[PASS] web IME sensitivity sees popup controls
+TARGETED FIX TESTS: FAIL
+finished: 2026-12-05T10:42:07.6512945+08:00

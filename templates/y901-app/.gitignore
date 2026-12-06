@@ -1,0 +1,5 @@
+/target/
+/web/pkg/
+
+# Cargo.lock is intentionally tracked: this is a standalone application and
+# `check-template` runs with --locked for reproducible builds.

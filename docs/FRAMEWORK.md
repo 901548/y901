@@ -47,6 +47,10 @@ y901
 - `y901` crate 自带的 `default_facade_is_not_a_terminal_framework` 结构测试和
   CI 依赖树守卫共同阻止终端关键词或未门控的 `y901-extras` / PTY 依赖回流。
 
+更细的块级边界、内部子块、接口所有权与演进顺序见
+[ARCHITECTURE_BLOCKS.md](ARCHITECTURE_BLOCKS.md)。依赖方向由
+`scripts/check-architecture.ps1` 在门禁中检查。
+
 ## 2. 两个桥（UI 层）与一层平台契约
 
 **UI 层两个 trait**（`y901-ui`）：
@@ -80,6 +84,8 @@ pub trait Host {
     fn command(&mut self, tree: &mut UiTree, cmd: Command) -> bool;
     fn event(&mut self, tree: &mut UiTree, ev: &UiEvent) -> EventResult;   // 默认 Ignored
     fn attach_waker(&mut self, waker: Arc<dyn Waker>);                     // 默认空实现
+    fn on_close_request(&mut self, tree: &mut UiTree) -> bool;             // 默认批准
+    fn on_session_end(&mut self, tree: &mut UiTree, info: SessionEndInfo); // 默认空实现
     fn policy(&self) -> &Policy;
     fn ime_position(&self) -> Option<Pos>;
 }
@@ -103,6 +109,11 @@ pub trait RenderBackend {
     fn instance_count(&self) -> usize;
 }
 ```
+
+Windows 注销 / 关机的同步查询由 `Options::on_session_end_query` 安装守卫；
+最终 `WM_ENDSESSION` 以 `RawEvent::SessionEnd` 进入运行时，调用
+`Host::on_session_end` 后走不可否决的收尾路径。细节见
+[`FRAMEWORK_GUIDE.md` §43](FRAMEWORK_GUIDE.md#43-会话结束与关闭否决)。
 
 `RenderBackend` 是跨平台 v3 的第 1 步：绘制指令（`GfxInstance` / `AtlasUpdate`）与平台无关，
 `RecordingBackend` 提供"只记录不渲染"的 mock，用于对拍。
@@ -205,7 +216,27 @@ let email = FormField::new("form.email")
     .help_text("用于接收登录通知")
     .error("格式不正确")
     .child(TextInput::new("form.email.input"));
+
+// 表单控制器：应用读值，Form 负责聚合校验、错误汇总与首个无效字段聚焦
+let mut form = Form::new()
+    .field("form.email")
+    .field("form.password");
+let valid = form.validate_and_apply(tree, |v| {
+    v.required("form.email", &email_value, "请输入邮箱");
+    v.ensure("form.email", email_value.contains('@'), "邮箱格式不正确");
+    v.min_chars("form.password", &password_value, 8, "密码至少需要 8 个字符");
+});
+if !valid {
+    // 字段错误已经写回；首错可直接给状态栏
+    let message = form.report().first_error().map(|e| e.message());
+}
 ```
+
+`Form` **不是 Widget**，不参与布局，也不读取任何具体输入控件。应用在提交路径里
+先读取自己的值，再通过 `required` / `ensure` / `min_chars` / `max_chars` /
+`error` 声明校验结果；控制器按 `.field(..)` 的注册顺序汇总错误，重复或空/仅空白
+id 注册会被忽略，把文案与无效态写回对应 `FormField`，并聚焦首个可聚焦的无效字段。
+这样密码原文、业务类型和自定义控件都不需要进入框架，组件之间也不需要互相认识。
 
 **宿主约定**：Menu / Dialog 需要全屏宿主才有"点外部关闭/吞噬"的几何依据，
 用 `Stack`（所有子节点同尺寸）把它们放在最外层。
@@ -228,6 +259,16 @@ let email = FormField::new("form.email")
 帮助/错误文案会同时出现在 `UiTree::snapshot()` 与 RPC `snapshot_json()` 的
 第一个可聚焦后代节点上。
 
+**敏感数据契约**：`Semantics::label` 是稳定的字段名称/静态元数据，**不得拼接
+用户输入**；密码、令牌等动态载荷放在 `value` / `description`，并由业务层先脱敏。
+`sensitive` 负责对读屏/诊断输出中的动态值打码，但不会隐藏 `label`，否则读屏器
+会失去“这是什么字段”的信息。调试工具、action trace 与快照都按该契约消费语义树。
+
+**调试 action 参数**：外部工具按 `ActionSpec` 派发动作时，参数在执行前严格校验。
+无参动作只接受 `null` 或空对象；带参动作必须**恰好**包含声明的参数名，额外字段、
+缺参或类型不匹配都会整次拒绝，不产生任何命令或副作用。校验完成后只把规范化后的
+声明参数交给控件，避免调试入口绕过业务层参数契约。
+
 ## 10. 测试
 
 ```
@@ -237,20 +278,29 @@ cargo clippy --workspace --all-targets   # 警告必须为 0（建议直接用 s
 scripts/test-count.ps1          # 唯一可信的计数方式（把输出写文件再解析）
 scripts/linux-verify.sh         # Linux 交付前验收：x11 check/golden/real_window + 字体敏感用例
 scripts/test-doc-numbers-check.ps1  # 变异测试：证明 doc 数字检查器真的会抓漂移（gate 已接入）
+powershell -File scripts/gate.ps1 -WebSmoke  # Windows 门禁 + 严格 Web smoke + 模板生命周期 smoke
+powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 create/dispose 生命周期
 ```
 
 `gate.ps1` 只在 Windows 宿主上跑；`#[cfg(unix)]` 代码与 X11 运行时只能靠
 `scripts/linux-verify.sh`（或 CI 的 `xvfb-run`）覆盖，两者的证据都要附在发布记录里。
-Windows 工作区测试运行记录（2026-12-04 复测）为 1727 项通过、77 项忽略（231 个测试目标）。
-Linux 2026-12-04 记录为 1687 项通过、40 项忽略（231 个测试目标，见 `docs/evidence/linux-numbers.txt`
-与 `docs/evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log`）。
+`-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
+`web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
+用 `-AllowSkip` 把浏览器缺失当成通过。
+Windows 工作区测试运行记录（2026-12-06 复测）为 2162 项通过、97 项忽略（266 个测试目标）。
+Linux 2026-12-06 记录为 2102 项通过、40 项忽略（266 个测试目标，见 `docs/evidence/linux-numbers.txt`
+与 `docs/evidence/cross-platform/linux-verify-2026-12-06-m5a-fixed.log`）。
 
 绝大多数测试无需窗口/GPU：布局、事件路由、裁剪命中、语义树、`query` 选择器、
 图集打包、revision 语义面哈希都能在 CI 里跑。
 
 设备重建相关的真机回归包括 `rebuild_reuploads_atlas`（图集重传）与
 `device_rebuild_image_tests` 的两条用例（同一 `TextureId` 的图片像素、共享纹理
-引用计数/CPU 阴影）。无显卡权限时它们会打印 `[skip]` 并返回。
+引用计数/CPU 阴影）。无显卡权限时它们统一打印 `SKIP[GPU]:`（字体等环境条件用
+`SKIP[ENV]:`）并写入
+Windows marker `%TEMP%\y901-test-skips.txt`；X11 用例写入 `target/skip-count.txt`。
+完整 `--include-ignored` 轮必须 `SKIP=0`；Linux 验收默认也要求两者行数为 0，
+只有本地排查可显式 `ALLOW_TEST_SKIP=1`。
 
 ## 11. GPU 场景与三平台渲染路径
 
@@ -278,8 +328,9 @@ Web 的 WebGL2 路径在上下文丢失后不能把同一 canvas 改绑 2D，因
 原 WebGL2 上下文上重建 program/VAO/buffer/texture，置 `pending_redraw`，
 并重传全部图片纹理；恢复后的下一帧重新进入实例化场景。图片/图集上传的瞬态
 失败只跳过当帧并请求下一帧全量重传，不会永久禁用场景。`Y901_RENDER_STATS`
-与开发者探针分别暴露 `gpu_execute` 不可测原因、CPU/GPU 阶段、实例/批次/
-图集上传字节和当前渲染器状态。
+与开发者探针分别暴露 D3D11 `gpu_execute` 的真实 timestamp/disjoint 查询结果
+（统计开启时同步轮询；默认路径不提交查询）、其余 CPU/GPU 阶段、实例/批次/
+图集上传字节和当前渲染器状态；`compositor` 仍按“无完成回执”报告不可测。
 
 ## 12. Overlay（浮层）机制
 

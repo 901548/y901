@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use y901_ui::image::{ImageStyle, TextureId};
 use y901_ui::theme::Theme;
-use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextMetrics, TextStyle};
+use y901_ui::{
+    Color, Pos, Rect, RenderCtx, ShapedLineMetrics, Size, TextDirection, TextMetrics, TextStyle,
+};
 
 use crate::font::{glyph_top, DirtyRect, FontEngine};
 use crate::render_state::RenderState;
@@ -870,42 +872,24 @@ impl<'a> GpuCanvas<'a> {
     }
 
     #[cfg(feature = "shaping")]
+    #[allow(dead_code)]
     fn build_shaped_layout(
         &self,
         text: &str,
         px: f32,
-    ) -> Option<(Vec<crate::text::LaidGlyph>, f32)> {
-        let mut planned: Vec<(u16, std::ops::Range<usize>)> = Vec::new();
-        for (run_range, _rtl) in crate::text::visual_runs_of(text) {
-            let slice = &text[run_range.clone()];
-            for seg in crate::text::face_segments(slice, |ch| self.soft.font_engine().face_for(ch))
-            {
-                let range = (run_range.start + seg.range.start)..(run_range.start + seg.range.end);
-                self.soft.font_engine().font_data_for(seg.face)?;
-                planned.push((seg.face, range));
-            }
-        }
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        self.build_shaped_layout_directional(text, px, TextDirection::Auto)
+    }
 
-        let mut runs: Vec<(crate::text::ShapedRun, f32)> = Vec::with_capacity(planned.len());
-        let mut total = 0.0f32;
-        for (face, range) in &planned {
-            let slice = &text[range.clone()];
-            let data = self.soft.font_engine().font_data_for(*face)?;
-            let Ok(run) = crate::text::shape_run(data, slice, px, *face) else {
-                return None;
-            };
-            total += run.width;
-            runs.push((run, total));
-        }
-        let mut laid = Vec::new();
-        let mut pen = 0.0f32;
-        for (run, _) in &runs {
-            let base = if run.rtl { pen + run.width } else { pen };
-            let (mut glyphs, width) = crate::text::place_run(run, base);
-            laid.append(&mut glyphs);
-            pen += width;
-        }
-        Some((laid, total))
+    #[cfg(feature = "shaping")]
+    fn build_shaped_layout_directional(
+        &self,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        self.soft
+            .shaped_layout_for_gpu_directional(text, px, direction)
     }
 
     #[cfg(feature = "shaping")]
@@ -916,13 +900,26 @@ impl<'a> GpuCanvas<'a> {
         style: &TextStyle,
         style_px: Option<f32>,
     ) -> Option<f32> {
+        self.draw_text_shaped_directional(origin, text, style, style_px, TextDirection::Auto)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn draw_text_shaped_directional(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        style_px: Option<f32>,
+        direction: TextDirection,
+    ) -> Option<f32> {
         let origin = self.map_point(origin);
         let scale = self.current_scale();
         let base_px = style_px.unwrap_or_else(|| self.soft.text_size_px());
         let px_final = (base_px * self.soft.dpi_scale() * scale).max(1.0);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
         let ascent = ascent_at_size(self.soft.text_ascent(), self.soft.text_size_px(), px_final);
-        let (layout, width) = self.build_shaped_layout(text, px_final)?;
+        let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
+        let width = layout.width;
         if style.bg.a > 0.0 {
             self.fill_rect_device(
                 Rect::new(origin.x, origin.y, width.max(cell_w), cell_h),
@@ -933,7 +930,7 @@ impl<'a> GpuCanvas<'a> {
         if atlas_size <= 0.0 {
             return Some(width);
         }
-        for g in &layout {
+        for g in &layout.glyphs {
             let picked = self
                 .soft
                 .font_engine_mut()
@@ -992,6 +989,27 @@ impl<'a> GpuCanvas<'a> {
 impl TextMetrics for GpuCanvas<'_> {
     fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
         self.soft.measure_text(text, style)
+    }
+
+    fn shaped_line(&self, text: &str, style: &TextStyle) -> Option<ShapedLineMetrics> {
+        self.soft.shaped_line(text, style)
+    }
+
+    fn shaped_line_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineMetrics> {
+        self.soft.shaped_line_directional(text, style, direction)
+    }
+
+    fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
+        self.soft.caret_x(text, offset, style)
+    }
+
+    fn caret_offset(&self, text: &str, x: f32, style: &TextStyle) -> usize {
+        self.soft.caret_offset(text, x, style)
     }
 
     fn line_height(&self, style: &TextStyle) -> f32 {
@@ -1166,6 +1184,28 @@ impl RenderCtx for GpuCanvas<'_> {
         pen_x - start
     }
 
+    fn draw_text_directional(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        if direction == TextDirection::Auto {
+            return self.draw_text(origin, text, style);
+        }
+        #[cfg(feature = "shaping")]
+        {
+            let px = style.size.filter(|p| p.is_finite() && *p > 0.0);
+            if let Some(width) =
+                self.draw_text_shaped_directional(origin, text, style, px, direction)
+            {
+                return width;
+            }
+        }
+        self.draw_text(origin, text, style)
+    }
+
     fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
         let rect = self.map_rect(rect);
         let radius = if self.scene.state.transforms_empty() {
@@ -1289,6 +1329,7 @@ impl RenderCtx for GpuCanvas<'_> {
     }
 }
 
+#[derive(Debug)]
 struct ClippedQuad {
     pos: Pos,
     size: [f32; 2],
@@ -1300,6 +1341,11 @@ fn clip_quad(pos: Pos, size: [f32; 2], uv: [f32; 4], clip: Rect) -> Option<Clipp
         return None;
     }
     let quad = Rect::new(pos.x, pos.y, size[0], size[1]);
+    // 绝大多数字形在视口/脏区内：完全包含时 UV 不需要重映射，
+    // 直接返回原四边形可省掉两次除法和四次插值。
+    if clip.contains_rect(quad) {
+        return Some(ClippedQuad { pos, size, uv });
+    }
     let inter = quad.intersect(clip);
     if inter.is_empty() {
         return None;
@@ -1627,6 +1673,122 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn shaped_draw_width_matches_soft_measure() {
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
+        let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
+        let mut scene = GpuScene::new(None);
+        let style = TextStyle::default().size(16.0);
+
+        for text in ["hello שלום", "שלום مرحبا", "abc中文مرحبا"] {
+            let measured = soft.measure_text(text, &style).w;
+            let drawn = {
+                let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+                canvas.begin_frame();
+                canvas.draw_text(Pos::new(8.0, 8.0), text, &style)
+            };
+            assert!(
+                (measured - drawn).abs() < 0.5,
+                "{text}: GPU shaped 绘制宽度 {drawn} 与 Soft 度量 {measured} 不一致"
+            );
+        }
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn gpu_shaped_layout_reuses_soft_cache() {
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
+        let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
+        let mut scene = GpuScene::new(None);
+        let canvas = GpuCanvas::new(&mut soft, &mut scene);
+
+        let first = canvas
+            .build_shaped_layout("hello שלום", 16.0)
+            .expect("首次 shaping");
+        let second = canvas
+            .build_shaped_layout("hello שלום", 16.0)
+            .expect("缓存命中");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "GPU shaped 文本必须复用 Soft 的布局缓存，而不是每帧重新 shaping"
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn gpu_directional_layout_isolated_for_neutral_punctuation() {
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
+        let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
+        let mut scene = GpuScene::new(None);
+        let canvas = GpuCanvas::new(&mut soft, &mut scene);
+
+        let ltr = canvas
+            .build_shaped_layout_directional("()", 16.0, TextDirection::Ltr)
+            .expect("显式 LTR");
+        let rtl = canvas
+            .build_shaped_layout_directional("()", 16.0, TextDirection::Rtl)
+            .expect("显式 RTL");
+        assert!(!std::sync::Arc::ptr_eq(&ltr, &rtl));
+        assert!(
+            ltr.carets.windows(2).all(|pair| pair[0].x <= pair[1].x),
+            "GPU LTR 布局光标应递增：{:?}",
+            ltr.carets
+        );
+        assert!(
+            rtl.carets.windows(2).all(|pair| pair[0].x >= pair[1].x),
+            "GPU RTL 布局光标应递减：{:?}",
+            rtl.carets
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn gpu_shaped_layout_misses_after_soft_set_font() {
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
+        let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
+        let mut scene = GpuScene::new(None);
+        let text = "hello שלום";
+
+        let first = {
+            let canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas
+                .build_shaped_layout(text, 16.0)
+                .expect("首次 GPU shaping")
+        };
+
+        let replacement = crate::MyFontEngine::new(
+            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            16.0,
+            cell,
+        )
+        .expect("replacement engine");
+        soft.set_font(Box::new(replacement), cell);
+
+        let second = {
+            let canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas
+                .build_shaped_layout(text, 16.0)
+                .expect("换字体后重新 GPU shaping")
+        };
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &second),
+            "SoftBackend::set_font 后 GPU shaped 路径不能再命中旧布局"
+        );
+    }
+
     #[test]
     fn finish_reports_atlas_dirty_and_resets_pending_state() {
         struct DirtyFont(EmptyFont);
@@ -1703,5 +1865,162 @@ mod tests {
         assert!(!AtlasUpdate { x: 16, ..ok }.is_in_bounds(16));
         assert!(!AtlasUpdate { x: 13, ..ok }.is_in_bounds(16));
         assert!(!AtlasUpdate { x: u32::MAX, ..ok }.is_in_bounds(16));
+    }
+
+    fn clip_quad_reference(
+        pos: Pos,
+        size: [f32; 2],
+        uv: [f32; 4],
+        clip: Rect,
+    ) -> Option<ClippedQuad> {
+        if size[0] <= 0.0 || size[1] <= 0.0 {
+            return None;
+        }
+        let quad = Rect::new(pos.x, pos.y, size[0], size[1]);
+        let inter = quad.intersect(clip);
+        if inter.is_empty() {
+            return None;
+        }
+        let sx = inter.w / quad.w;
+        let sy = inter.h / quad.h;
+        let du = uv[2] - uv[0];
+        let dv = uv[3] - uv[1];
+        let ox = (inter.x - quad.x) / quad.w;
+        let oy = (inter.y - quad.y) / quad.h;
+        Some(ClippedQuad {
+            pos: Pos::new(inter.x, inter.y),
+            size: [inter.w, inter.h],
+            uv: [
+                uv[0] + du * ox,
+                uv[1] + dv * oy,
+                uv[0] + du * (ox + sx),
+                uv[1] + dv * (oy + sy),
+            ],
+        })
+    }
+
+    fn assert_quad_close(actual: ClippedQuad, expected: ClippedQuad, context: &str) {
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-5;
+        assert!(
+            close(actual.pos.x, expected.pos.x)
+                && close(actual.pos.y, expected.pos.y)
+                && close(actual.size[0], expected.size[0])
+                && close(actual.size[1], expected.size[1])
+                && actual
+                    .uv
+                    .iter()
+                    .zip(expected.uv.iter())
+                    .all(|(a, b)| close(*a, *b)),
+            "{context}: 快路径与参考实现不一致\nactual={actual:?}\nexpected={expected:?}"
+        );
+    }
+
+    #[test]
+    fn clip_quad_fully_contained_is_identity() {
+        let pos = Pos::new(8.0, 12.0);
+        let size = [4.0, 6.0];
+        let uv = [0.125, 0.25, 0.375, 0.5];
+        let quad = clip_quad(pos, size, uv, Rect::new(0.0, 0.0, 100.0, 100.0))
+            .expect("完全包含的字形必须保留");
+
+        assert_eq!(quad.pos, pos);
+        assert_eq!(quad.size, size);
+        assert_eq!(quad.uv, uv);
+    }
+
+    #[test]
+    fn clip_quad_partial_overlap_matches_reference() {
+        let cases = [
+            (
+                Pos::new(90.0, 10.0),
+                [20.0, 6.0],
+                [0.1, 0.2, 0.3, 0.4],
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+            ),
+            (
+                Pos::new(-4.0, 20.0),
+                [10.0, 8.0],
+                [0.0, 0.0, 1.0, 1.0],
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+            ),
+            (
+                Pos::new(30.0, 30.0),
+                [10.0, 10.0],
+                [0.25, 0.25, 0.75, 0.75],
+                Rect::new(35.0, 35.0, 1.0, 1.0),
+            ),
+        ];
+        for (index, (pos, size, uv, clip)) in cases.into_iter().enumerate() {
+            let fast = clip_quad(pos, size, uv, clip);
+            let reference = clip_quad_reference(pos, size, uv, clip);
+            match (fast, reference) {
+                (Some(fast), Some(reference)) => {
+                    assert_quad_close(fast, reference, &format!("partial case {index}"));
+                }
+                (None, None) => {}
+                other => panic!("partial case {index}: 快路径/参考实现返回不一致: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn clip_quad_outside_is_none() {
+        for pos in [
+            Pos::new(-20.0, 10.0),
+            Pos::new(100.0, 10.0),
+            Pos::new(10.0, -20.0),
+            Pos::new(10.0, 100.0),
+        ] {
+            assert!(
+                clip_quad(
+                    pos,
+                    [8.0, 8.0],
+                    [0.0, 0.0, 1.0, 1.0],
+                    Rect::new(0.0, 0.0, 100.0, 100.0)
+                )
+                .is_none(),
+                "完全在裁剪框外的字形必须被丢弃：{pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_quad_grid_matches_reference() {
+        let positions = [-12.0_f32, 0.0, 8.0, 48.0, 92.0, 100.0, 120.0];
+        let sizes = [0.0_f32, 1.0, 4.0, 16.0];
+        let clips = [
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(10.0, 20.0, 30.0, 40.0),
+            Rect::new(-5.0, -5.0, 20.0, 200.0),
+        ];
+        for &x in &positions {
+            for &y in &[positions[0], positions[2], positions[5]] {
+                for &w in &sizes {
+                    for &h in &[sizes[0], sizes[1], sizes[3]] {
+                        for clip in clips {
+                            let fast =
+                                clip_quad(Pos::new(x, y), [w, h], [0.0, 0.0, 1.0, 1.0], clip);
+                            let reference = clip_quad_reference(
+                                Pos::new(x, y),
+                                [w, h],
+                                [0.0, 0.0, 1.0, 1.0],
+                                clip,
+                            );
+                            match (fast, reference) {
+                                (Some(fast), Some(reference)) => assert_quad_close(
+                                    fast,
+                                    reference,
+                                    &format!("grid x={x} y={y} w={w} h={h} clip={clip:?}"),
+                                ),
+                                (None, None) => {}
+                                other => {
+                                    panic!("grid x={x} y={y} w={w} h={h} clip={clip:?}: {other:?}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

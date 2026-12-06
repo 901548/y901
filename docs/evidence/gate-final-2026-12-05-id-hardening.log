@@ -1,0 +1,148 @@
+[gate] MSRV (rustc >= 1.92) ...
+[gate] ok: rustc 1.92.0 (ded5c06cf 2025-12-08)
+[gate] cargo fmt --all -- --check ...
+[gate] ok: fmt clean
+[gate] PowerShell script encoding (non-ASCII scripts need a UTF-8 BOM) ...
+[gate] ok: script encodings safe
+[gate] cargo test --workspace (count must not drop below baseline) ...
+[gate] passed=1857 failed=0 baseline=1857
+[gate] ok: 1857 tests (>= baseline 1857), 0 failed
+[gate] test inventory fingerprint (per-binary test names) ...
+[inv] ok: 217 binaries match test-inventory.txt (parse check: sum=1925 == listed=1925)
+[gate] ok: test inventory matches
+[gate] SKIP bookkeeping (every 'SKIP:' print must also write the marker file) ...
+[gate] ok: every SKIP print also records the marker file
+[gate] markdown relative links resolve (no 404s in the docs index) ...
+[gate] ok: markdown links resolve
+[gate] crate README links are absolute (crates.io rebases relative links) ...
+[gate] ok: crate README links are absolute
+[gate] cargo clippy (exit code must be 0 AND warnings must be 0) ...
+[gate] ok: exit 0, 0 warnings
+[gate] pixel hash gate (baseline is committed; missing baseline is a failure) ...
+[hash-gate] 运行 font_3c_pixels ...
+[hash-gate] 当前：hash=0xF7455CCE7781A864 size=400x220
+[hash-gate] 通过：哈希与基线一致（0xF7455CCE7781A864，客户区 400x220）
+[gate] end-to-end app pixel baseline (soft rasteriser; no GPU needed) ...
+[gate] ok: end-to-end app pixel baseline
+[gate] ok: hash matches committed baseline
+[gate] wasm32 target check (umbrella + shell must build for the browser) ...
+[gate] ok: wasm32 test code compiles (backend-web --tests --no-run)
+[gate] ok: wasm release artefact 499,390 B (budget 1,048,576 B, baseline 489,759 B)
+[gate] missing_docs (must be 0) ...
+[gate] ok: 0 missing docs
+[gate] rustdoc intra-doc links and HTML (warnings must be 0) ...
+[gate] ok: rustdoc clean
+[gate] version consistency (workspace / crates / internal deps / Cargo.lock) ...
+[version] workspace version = 0.10.0
+[version] checked 11 y901-* lock entries
+[version] ok: workspace/crates/lock 版本一致（0.10.0）
+[gate] ok: versions consistent
+[gate] workspace block dependency boundaries ...
+[arch] y901 -> y901-a11y, y901-backend-web, y901-backend-win32, y901-backend-x11, y901-core, y901-extras, y901-render, y901-runtime, y901-shell, y901-ui, y901-widgets
+[arch] y901-a11y -> y901-ui
+[arch] y901-backend-web -> y901-a11y, y901-core, y901-render, y901-runtime, y901-ui
+[arch] y901-backend-win32 -> y901-a11y, y901-core, y901-render, y901-runtime, y901-ui
+[arch] y901-backend-x11 -> y901-a11y, y901-render, y901-runtime, y901-ui
+[arch] y901-core -> (none)
+[arch] y901-extras -> y901-core, y901-ui
+[arch] y901-render -> y901-core, y901-ui
+[arch] y901-runtime -> y901-ui
+[arch] y901-shell -> y901-backend-web, y901-backend-win32, y901-backend-x11, y901-render, y901-runtime, y901-ui, y901-widgets
+[arch] y901-ui -> y901-core
+[arch] y901-widgets -> y901-core, y901-ui
+[arch] ok: 12 crates, 41 internal production edges match the block policy
+[gate] ok: block dependencies match the architecture policy
+[gate] doc numbers match docs/evidence/numbers.txt ...
+[sync] measured: passed=1857 failed=0 ignored=77 targets=242 include_ignored=1934 baseline=1857
+[sync] ok: doc numbers match numbers.txt (passed=1857 ignored=77)
+[gate] ok: doc numbers in sync
+[gate] doc-number checker self-test (mutation coverage) ...
+[mutate] ok: 抓到 非加粗的 passed 漂移（README 构建块）
+[mutate] ok: 抓到 测试目标数漂移
+[mutate] ok: 抓到 表格内的 passed 漂移
+[mutate] ok: 抓到 FRAMEWORK 目标数漂移
+[mutate] ok: 抓到 十六进制基线被当成计数（0x 被吃）
+[mutate] ok: 抓到 词内数字被当成计数（win32 → win**N**）
+[mutate] ok: 抓到 Linux 计数漂移（1829 → 1828）
+[mutate] ok: 抓到 Linux 段被写入 Windows 计数（混写行切段校验）
+[mutate] ok: 抓到 新增的无标记假计数
+[mutate] ok: 9 条变异全部被抓到，且干净状态下不误报
+[gate] ok: doc-number checker catches injected drift
+[gate] cargo audit (must actually run and report 0 vulnerabilities) ...
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1617 security advisories (from C:\Users\Lenovo\.cargo\advisory-db)
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (183 crate dependencies)
+Crate:     pin-utils
+Version:   0.1.1
+Warning:   unmaintained
+Title:     `pin-utils` is unmaintained
+Date:      2026-10-01
+ID:        RUSTSEC-2026-0441
+URL:       https://rustsec.org/advisories/RUSTSEC-2026-0441
+
+Crate:     rustybuzz
+Version:   0.20.1
+Warning:   unmaintained
+Title:     `rustybuzz` is unmaintained
+Date:      2026-07-11
+ID:        RUSTSEC-2026-0206
+URL:       https://rustsec.org/advisories/RUSTSEC-2026-0206
+
+Crate:     ttf-parser
+Version:   0.25.1
+Warning:   unmaintained
+Title:     `ttf-parser` is unmaintained
+Date:      2026-06-28
+ID:        RUSTSEC-2026-0192
+URL:       https://rustsec.org/advisories/RUSTSEC-2026-0192
+
+Crate:     zbus_names
+Version:   4.3.5
+Warning:   unmaintained
+Title:     `zbus_names` is unmaintained
+Date:      2026-10-16
+ID:        RUSTSEC-2026-0371
+URL:       https://rustsec.org/advisories/RUSTSEC-2026-0371
+
+Crate:     zvariant
+Version:   5.15.1
+Warning:   unmaintained
+Title:     `zvariant` is unmaintained
+Date:      2026-10-16
+ID:        RUSTSEC-2026-0370
+URL:       https://rustsec.org/advisories/RUSTSEC-2026-0370
+
+Crate:     zvariant_derive
+Version:   5.15.1
+Warning:   unmaintained
+Title:     `zvariant_derive` is unmaintained
+Date:      2026-10-16
+ID:        RUSTSEC-2026-0372
+URL:       https://rustsec.org/advisories/RUSTSEC-2026-0372
+
+Crate:     pin-project-lite
+Version:   0.2.17
+Warning:   yanked
+
+warning: 7 allowed warnings found
+
+[gate] ok: 0 vulnerabilities
+[gate] audit log: F:\Y901\target\audit.log
+
+[gate] WARN: 本次改动含平台代码，Windows 绿灯不代表 Linux 能编：
+  - crates/y901-backend-win32/src/runtime.rs
+  - crates/y901-backend-win32/src/window.rs
+  - crates/y901-backend-win32/tests/black_screen_regression.rs
+  - crates/y901-backend-win32/tests/wm_close.rs
+  - crates/y901-backend-x11/src/conn.rs
+  - crates/y901-backend-x11/src/encode.rs
+  - crates/y901-backend-x11/src/lib.rs
+  - crates/y901-backend-x11/src/popup_surface.rs
+  - crates/y901-backend-x11/src/runtime.rs
+  - crates/y901-backend-x11/src/window.rs
+  - crates/y901-backend-x11/tests/golden.rs
+  - crates/y901-backend-x11/tests/real_window.rs
+[gate] WARN: 请在 Linux 上跑 scripts/linux-verify.sh（含 x11 check/golden/real_window 等）
+
+GATE OK

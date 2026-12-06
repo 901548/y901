@@ -4,6 +4,8 @@
 // acceptance pages instead of inventing a synthetic-only harness:
 //   interaction.html -> real pointer, text, Backspace, Unicode, Ctrl+C/V
 //   a11y.html        -> Tab/Shift+Tab, ARIA mirror, IME focus proxy, password bridge
+//   textarea.html    -> multiline IME proxy, append/newline, Ctrl+A replace,
+//                       input/textarea focus switching
 //   multi.html       -> two runtimes on one page with isolated focus/state
 //   webgl.html       -> optional WebGL2 scene + idle skip + context loss/restore
 //
@@ -190,6 +192,78 @@ async function waitForTextInput(
   }
   throw new Error(
     `${label} timeout; lastError=${lastError || 'none'}; input=${JSON.stringify(last)}`
+  );
+}
+
+async function readTextArea(page, id = 'note-in') {
+  const raw = await page.evaluate((nodeId) => {
+    return typeof window.y901TextAreaProbe === 'function'
+      ? window.y901TextAreaProbe(nodeId)
+      : null;
+  }, id);
+  return raw ? JSON.parse(raw) : null;
+}
+
+async function waitForTextArea(
+  page,
+  predicate,
+  label,
+  id = 'note-in'
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readTextArea(page, id);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${label} timeout; lastError=${lastError || 'none'}; textarea=${JSON.stringify(last)}`
+  );
+}
+
+async function readImeProxyDom(page) {
+  return page.evaluate(() => {
+    const snapshot = (element) => {
+      if (!element) return null;
+      return {
+        value: String(element.value ?? ''),
+        ariaHidden: element.getAttribute('aria-hidden') ?? '',
+        ariaLabel: element.getAttribute('aria-label') ?? '',
+        active: document.activeElement === element,
+        selectionStart: element.selectionStart,
+        selectionEnd: element.selectionEnd,
+        selectionDirection: element.selectionDirection ?? '',
+      };
+    };
+    return {
+      activeId: document.activeElement?.id ?? '',
+      input: snapshot(document.getElementById('y901-ime')),
+      textarea: snapshot(document.getElementById('y901-ime-multiline')),
+    };
+  });
+}
+
+async function waitForImeProxyDom(page, predicate, label) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readImeProxyDom(page);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${label} timeout; lastError=${lastError || 'none'}; proxy=${JSON.stringify(last)}`
   );
 }
 
@@ -658,6 +732,189 @@ async function runA11y(browser, name) {
   return result;
 }
 
+async function runTextArea(browser, name) {
+  const checked = await newCheckedPage(browser, name);
+  const { page } = checked;
+  await openPage(
+    checked,
+    '/textarea.html',
+    'Y901 textarea ready',
+    'Y901 textarea FAIL',
+    'textarea'
+  );
+  const render = await canvasStats(page, 'y901-canvas');
+  const tree = await waitForTree(
+    page,
+    (next) =>
+      Boolean(findNode(next, 'note-in')) &&
+      Boolean(findNode(next, 'after-in')),
+    'textarea semantic tree'
+  );
+  const click = await clickTreeInput(page, 'y901-canvas', tree, 'note-in');
+
+  const initialText = '\u7b2c\u4e00\u884c\n\u7b2c\u4e8c\u884c';
+  const initial = await waitForTextArea(
+    page,
+    (state) =>
+      state.focused === true &&
+      state.text === initialText &&
+      state.preedit === '',
+    'textarea initial text and focus'
+  );
+  const initialProxy = await waitForImeProxyDom(
+    page,
+    (dom) =>
+      dom.activeId === 'y901-ime-multiline' &&
+      dom.textarea?.active === true &&
+      dom.textarea.value === initial.text &&
+      dom.textarea.ariaHidden !== 'true' &&
+      dom.input?.ariaHidden === 'true' &&
+      dom.textarea.selectionStart === initial.text.length &&
+      dom.textarea.selectionEnd === initial.text.length,
+    'textarea initial focus proxy'
+  );
+
+  await page.keyboard.insertText('\u5c3e');
+  const appendedText = `${initial.text}\u5c3e`;
+  const appended = await waitForTextArea(
+    page,
+    (state) =>
+      state.focused === true &&
+      state.text === appendedText &&
+      state.preedit === '',
+    'textarea append text'
+  );
+  const appendedProxy = await waitForImeProxyDom(
+    page,
+    (dom) =>
+      dom.textarea?.active === true &&
+      dom.textarea.value === appendedText &&
+      dom.textarea.selectionStart === appendedText.length &&
+      dom.textarea.selectionEnd === appendedText.length,
+    'textarea append proxy sync'
+  );
+
+  await page.keyboard.press('Enter');
+  const newlineText = `${appended.text}\n`;
+  const newline = await waitForTextArea(
+    page,
+    (state) =>
+      state.focused === true &&
+      state.text === newlineText &&
+      state.preedit === '',
+    'textarea Enter newline'
+  );
+  const newlineProxy = await waitForImeProxyDom(
+    page,
+    (dom) =>
+      dom.textarea?.active === true &&
+      dom.textarea.value === newlineText &&
+      dom.textarea.selectionStart === newlineText.length &&
+      dom.textarea.selectionEnd === newlineText.length,
+    'textarea newline proxy sync'
+  );
+
+  await page.keyboard.press('Control+A');
+  const selectedProxy = await waitForImeProxyDom(
+    page,
+    (dom) =>
+      dom.textarea?.active === true &&
+      dom.textarea.value === newline.text &&
+      dom.textarea.selectionStart === 0 &&
+      dom.textarea.selectionEnd === newline.text.length,
+    'textarea Ctrl+A selection'
+  );
+
+  const replacement = '\u66ff\u6362\n\u5b8c\u6210';
+  await page.keyboard.insertText(replacement);
+  const replaced = await waitForTextArea(
+    page,
+    (state) =>
+      state.focused === true &&
+      state.text === replacement &&
+      state.preedit === '',
+    'textarea select-all replacement'
+  );
+  const replacedProxy = await waitForImeProxyDom(
+    page,
+    (dom) =>
+      dom.textarea?.active === true &&
+      dom.textarea.value === replacement &&
+      dom.textarea.selectionStart === replacement.length &&
+      dom.textarea.selectionEnd === replacement.length,
+    'textarea replacement proxy sync'
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, 'after-in');
+  const after = await waitForTextInput(
+    page,
+    (input) => input.focused === true && input.text === 'tail',
+    'textarea switch to after-in',
+    null,
+    'after-in'
+  );
+  const afterProxy = await waitForImeProxyDom(
+    page,
+    (dom) =>
+      dom.activeId === 'y901-ime' &&
+      dom.input?.active === true &&
+      dom.input.value === after.text &&
+      dom.input.ariaHidden !== 'true' &&
+      dom.textarea?.ariaHidden === 'true',
+    'textarea switch to single-line proxy'
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, 'note-in');
+  const back = await waitForTextArea(
+    page,
+    (state) =>
+      state.focused === true &&
+      state.text === replacement &&
+      state.preedit === '',
+    'textarea switch back'
+  );
+  const backProxy = await waitForImeProxyDom(
+    page,
+    (dom) =>
+      dom.activeId === 'y901-ime-multiline' &&
+      dom.textarea?.active === true &&
+      dom.textarea.value === back.text &&
+      dom.textarea.ariaHidden !== 'true' &&
+      dom.input?.ariaHidden === 'true',
+    'textarea switch back to multiline proxy'
+  );
+
+  const result = {
+    canvas: render,
+    click,
+    initialText: initial.text,
+    initialActiveId: initialProxy.activeId,
+    initialProxyValue: initialProxy.textarea.value,
+    initialSelection: [
+      initialProxy.textarea.selectionStart,
+      initialProxy.textarea.selectionEnd,
+    ],
+    appendedText: appended.text,
+    appendedProxyValue: appendedProxy.textarea.value,
+    newlineText: newline.text,
+    newlineProxyValue: newlineProxy.textarea.value,
+    selectedRange: [
+      selectedProxy.textarea.selectionStart,
+      selectedProxy.textarea.selectionEnd,
+    ],
+    replacedText: replaced.text,
+    replacedProxyValue: replacedProxy.textarea.value,
+    afterText: after.text,
+    afterActiveId: afterProxy.activeId,
+    afterTextareaHidden: afterProxy.textarea.ariaHidden === 'true',
+    backText: back.text,
+    backActiveId: backProxy.activeId,
+    backInputHidden: backProxy.input.ariaHidden === 'true',
+  };
+  await finishPage(checked, 'textarea');
+  return result;
+}
+
 async function readFullscreen(page) {
   const raw = await page.evaluate(() =>
     typeof window.y901FullscreenProbe === 'function'
@@ -1086,6 +1343,8 @@ async function runBrowser(playwright, name) {
     result.stages.interaction = await runInteraction(browser, name);
     result.stage = 'a11y';
     result.stages.a11y = await runA11y(browser, name);
+    result.stage = 'textarea';
+    result.stages.textarea = await runTextArea(browser, name);
     result.stage = 'fullscreen';
     result.stages.fullscreen = await runFullscreen(browser, name);
     result.stage = 'multi';
@@ -1111,6 +1370,7 @@ async function summarizeResult(result) {
   }
   const interaction = result.stages.interaction;
   const a11y = result.stages.a11y;
+  const textarea = result.stages.textarea;
   const fullscreen = result.stages.fullscreen;
   const multi = result.stages.multi;
   const webgl = result.stages.webgl;
@@ -1120,6 +1380,8 @@ async function summarizeResult(result) {
     `${interaction.clipboardIn} tab=${a11y.initialFocus}>${a11y.passwordFocus}>` +
     `${a11y.portFocus}>${a11y.shiftTabFocus} passwordIme=${a11y.passwordImeType} ` +
     `ariaActivate=${a11y.activation.command}/${a11y.activation.delta} ` +
+    `textarea=${textarea.initialText.length}->${textarea.replacedText.length} ` +
+    `textareaSwitch=${textarea.afterActiveId}/${textarea.backActiveId} ` +
     `fullscreen=${fullscreen.status}` +
     `${fullscreen.status === 'PASS' ? '/enter+exit' : ''}` +
     `${fullscreen.idleCheck === 'SKIP' ? '(no-gesture:SKIP)' : ''} ` +
@@ -1143,6 +1405,10 @@ for (const name of browsers) {
       `[web-cross-browser] ${name}: canvas interaction=` +
         `${result.stages.interaction.canvas.width}x${result.stages.interaction.canvas.height} ` +
         `ariaNodes=${result.stages.a11y.ariaNodeCount} ` +
+        `textarea=${result.stages.textarea.initialText.length}->` +
+        `${result.stages.textarea.replacedText.length} ` +
+        `textareaSwitch=${result.stages.textarea.afterActiveId}/` +
+        `${result.stages.textarea.backActiveId} ` +
         `fullscreen=${result.stages.fullscreen.status}` +
         `${result.stages.fullscreen.idleCheck === 'SKIP' ? '(no-gesture:SKIP)' : ''} ` +
       `webglGpuFrames=${result.stages.webgl.gpuFrames ?? 0} ` +

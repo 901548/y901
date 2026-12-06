@@ -1,0 +1,13 @@
+   Compiling y901-ui v0.11.0 (/mnt/f/Y901/crates/y901-ui)
+   Compiling y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.30s
+     Running tests/cluster_face_runs.rs (/tmp/y901-m1-linux/debug/deps/cluster_face_runs-f33e4aef1973e71c)
+
+running 4 tests
+test combining_mark_does_not_split_its_cluster ... ok
+test emoji_zwj_and_skin_tone_do_not_split_their_cluster ... ok
+test face_change_splits_only_at_a_cluster_boundary ... ok
+test variation_selector_does_not_split_its_cluster ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

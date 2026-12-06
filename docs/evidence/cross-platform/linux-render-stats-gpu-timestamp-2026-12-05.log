@@ -1,0 +1,91 @@
+   Compiling y901-runtime v0.10.0 (/mnt/f/Y901/crates/y901-runtime)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.98s
+     Running unittests src/lib.rs (target/debug/deps/y901_runtime-a771d101ca8251bf)
+
+running 26 tests
+test render_stats::tests::backend_stage_sum_excludes_concurrent_gpu_execute ... ok
+test render_stats::tests::collector_can_force_sampling_for_debug_tools ... ok
+test render_stats::tests::collector_discard_prevents_delivery ... ok
+test render_stats::tests::collector_is_inert_when_disabled ... ok
+[y901] render_stats 自检失败，丢弃本帧后端数据：UnavailableButNotApplicable(CpuRaster)
+test render_stats::tests::collector_finish_gpu_preserves_scene_counters ... ok
+test render_stats::tests::collector_reuses_one_object_and_zeroes_cpu_counters ... ok
+test render_stats::tests::collector_skipped_frame_has_no_stage_values ... ok
+test render_stats::tests::compositor_is_never_measurable_on_any_backend ... ok
+test render_stats::tests::cpu_backends_merge_command_generation_into_raster ... ok
+test render_stats::tests::disabled_stats_produce_no_measurements ... ok
+test render_stats::tests::enabled_mark_returns_a_timestamp_and_records_a_duration ... ok
+test render_stats::tests::every_stage_id_round_trips_through_set_and_get ... ok
+test render_stats::tests::frame_unavailable_can_explain_a_measurable_stage_this_frame ... ok
+test render_stats::tests::gpu_execute_is_measurable_only_on_d3d11 ... ok
+test render_stats::tests::measured_zero_is_legal_and_distinct_from_no_measurement ... ok
+test render_stats::tests::d3d11_declares_only_compositor_unavailable ... ok
+test render_stats::tests::merge_backend_commits_valid_data_after_validation ... ok
+test render_stats::tests::json_never_prints_a_fake_zero_for_unmeasurable_stages ... ok
+test render_stats::tests::merge_backend_never_touches_presented ... ok
+test render_stats::tests::reset_for_next_frame_clears_stages_and_counters_but_keeps_identity ... ok
+test render_stats::tests::merge_backend_rejects_invalid_data_without_partial_mutation ... ok
+test render_stats::tests::set_overwrites_instead_of_accumulating ... ok
+test render_stats::tests::unavailable_entry_for_not_applicable_stage_is_rejected ... ok
+test render_stats::tests::web_only_pixel_stages_do_not_exist_on_other_backends ... ok
+test render_stats::tests::not_applicable_and_unavailable_are_distinct ... ok
+test render_stats::tests::unavailable_reasons_are_never_empty ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+     Running tests/frame_step_invariants.rs (target/debug/deps/frame_step_invariants-5014538fc0081e11)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests/render_stats_lifecycle.rs (target/debug/deps/render_stats_lifecycle-4969fb1cd1a7d9a0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+     Running tests/run_many_contract.rs (target/debug/deps/run_many_contract-25e289c427ca474b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests/window_session_contract.rs (target/debug/deps/window_session_contract-61b1ca3a972a5190)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.22s
+     Running tests/render_stats_lifecycle.rs (target/debug/deps/render_stats_lifecycle-4969fb1cd1a7d9a0)
+
+running 9 tests
+test default_backend_reports_no_stats ... ok
+test reset_for_next_frame_is_what_prevents_leakage ... ok
+test disabled_stats_never_touch_the_clock_or_the_backend ... ok
+test frame_step_public_signature_is_unchanged ... ok
+test stats_cover_only_the_frame_step_span ... ok
+test present_is_unavailable_without_backend_data_and_not_the_frame_total ... ok
+test frame_step_never_consumes_backend_stats_itself ... ok
+test backend_stages_stay_unmeasured_when_backend_reports_nothing ... ok
+test consecutive_frames_do_not_leak_stats ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling y901-backend-x11 v0.10.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.17s
+     Running tests/render_stats_x11.rs (target/debug/deps/render_stats_x11-b63d13204ebc79f7)
+
+running 2 tests
+[y901] MIT-SHM 已启用（360x200，共享内存 288000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+test x11_reports_measurable_stages_and_never_fakes_the_others ... ok
+[y901] MIT-SHM 已启用（360x200，共享内存 288000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+test skipped_frame_reports_no_stages_and_does_not_leak ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+

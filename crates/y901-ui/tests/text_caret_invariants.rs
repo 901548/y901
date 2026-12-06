@@ -58,6 +58,11 @@ fn random_editing_keeps_the_caret_on_a_cluster_boundary() {
         "\u{915}\u{93F}\u{930}\u{94D}\u{92F}",
         "\u{645}\u{631}\u{62D}\u{628}\u{627}",
         "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+        "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+        "\u{1F1E8}\u{1F1F3}",
+        "1\u{FE0F}\u{20E3}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
         "a\nb\n",
         "  ",
     ];
@@ -120,6 +125,35 @@ fn random_editing_keeps_the_caret_on_a_cluster_boundary() {
                 }
                 check(&buf, &format!("seed{si} round{round} step{step} op{op}"));
             }
+        }
+    }
+}
+
+#[test]
+fn modern_emoji_carets_never_land_inside_a_cluster() {
+    let clusters = [
+        "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+        "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+        "\u{1F1E8}\u{1F1F3}",
+        "1\u{FE0F}\u{20E3}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    ];
+    for cluster in clusters {
+        let text = format!("a{cluster}b");
+        let boundaries = y901_ui::cluster_boundaries(&text);
+        assert_eq!(
+            boundaries,
+            vec![0, 1, 1 + cluster.len(), text.len()],
+            "emoji 序列应保持单簇：{cluster:?}"
+        );
+        let mut buffer = TextBuffer::from_text(&text);
+        for byte in 0..=text.len() {
+            buffer.set_cursor(byte);
+            assert!(
+                boundaries.contains(&buffer.cursor()),
+                "TextBuffer 光标落进 {cluster:?} 的簇中：set_cursor({byte}) -> {}",
+                buffer.cursor()
+            );
         }
     }
 }

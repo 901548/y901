@@ -1,0 +1,6 @@
+==> build y901-app template wasm
+    Finished `release` profile [optimized] target(s) in 0.19s
+==> wasm-bindgen -> templates/y901-app/web/pkg
+==> http.server :51822 (templates/y901-app/web)
+==> CDP template lifecycle probe
+[template-smoke] PASS runtime=default canvas=y901-canvas runtimesAfter=0 imeGone=True canvasStayed=True

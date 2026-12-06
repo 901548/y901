@@ -8,19 +8,22 @@ Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型*
 
 ## 安装：只需要一个 crate
 
+> v0.11.0 仍为待发布工作树；crates.io 当前正式版是 0.10.0。
+> 下面片段是发布后的用法。
+
 ```toml
 [dependencies]
-y901 = "0.10.0"
+y901 = "0.11.0"
 ```
 
 `y901` 是**单一入口**，默认只包含通用 GUI 能力。终端能力是显式可选扩展：
 
 ```toml
 # 方式 A：启用门面 feature（兼容旧名的别名：`extras`）
-y901 = { version = "0.10.0", features = ["terminal"] }
+y901 = { version = "0.11.0", features = ["terminal"] }
 
 # 方式 B：直接依赖扩展 crate
-y901-extras = "0.10.0"
+y901-extras = "0.11.0"
 ```
 
 默认 `y901` 依赖图中**没有** `y901-extras`、终端控件、VT 解析器、PTY、
@@ -63,7 +66,7 @@ fn main() -> Result<(), String> {
 | 类别 | 组件 |
 |---|---|
 | 基础输入 | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
-| 表单组合 | `FormField`（标签 / 帮助文字 / 必填与错误语义） |
+| 表单组合 | `FormField`（标签 / 帮助 / 错误语义）+ `Form`（有序校验、错误汇总、首个无效字段聚焦） |
 | 容器/布局 | `Flex`（含 `radius`/`border`）`Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
 | 数据展示 | `Table` `ListView` `TreeView` `Image` `RichText` `TextLabel` |
 | 反馈/状态 | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` |
@@ -72,6 +75,10 @@ fn main() -> Result<(), String> {
 ## 快速开始
 
 5 分钟上手路径见 [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)（英文；公开入口统一英文）。
+独立新项目请从
+[Y901 应用模板](https://github.com/901548/y901/blob/main/templates/y901-app/README.md)
+开始；[示例索引](https://github.com/901548/y901/blob/main/examples/README.md)
+列出了可直接运行的控件与平台样例。
 
 ```bash
 # 只看单一入口怎么写（只依赖 y901 一个 crate）
@@ -82,12 +89,27 @@ cargo run -p y901-shell --example static_page     # 一屏静态页面：排版/
 cargo run -p y901-shell --example table           # 多列表格 + 多选 + 多键排序 + 列宽拖拽 + 行过滤
 cargo run -p y901-shell --example list_view       # 虚拟列表 + 多选 + 实时行过滤
 cargo run -p y901-shell --example alert           # 四种 Alert
-cargo run -p y901-shell --example form_field      # 标签、帮助文字、必填与运行时错误
+cargo run -p y901-shell --example form_field      # 字段布局 + 表单聚合校验
+cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/Devanagari/emoji/bidi shaped 文本
 ```
 
-> 为什么画廊要 `-p y901-shell`：workspace 默认成员是单一入口 `y901`，而 22 个示例
+> 为什么画廊要 `-p y901-shell`：workspace 默认成员是单一入口 `y901`，而 25 个示例
 > 都在应用壳 crate 里（`crates/y901-shell/examples/`）。`cargo run --example static_page`
 > 不带 `-p` 只会找 `y901` 自己的 examples。
+
+## 开发者工具
+
+- **原生桌面诊断（按需开启）**：`desktop-debug` feature 可把一个 `DebugProbe`
+  绑定到窗口，从后台线程获取“已完成帧”的统一快照。入口示例是 `native_debug`，
+  使用说明见 [Win32 原生调试 runbook](https://github.com/901548/y901/blob/main/docs/runbooks/win32-debug.md)；
+  X11 后端也接入了该 feature，当前自动化 smoke 仍只在 Windows 上运行。
+- **浏览器诊断**：`www/debug.html` 提供树 / 渲染器 / 输入 / Host 的统一快照、
+  有界 action trace、语义树查询与严格参数校验后的 action 派发。构建与排障见
+  [Web runbook](https://github.com/901548/y901/blob/main/docs/runbooks/web.md)。
+- **Web 无障碍**：启用 `a11y` feature 后发布隐藏 ARIA 镜像。自动 smoke 覆盖
+  AX 角色 / 名字 / 值、IME 焦点代理与表单 live region freshness；专用表单页是
+  `www/a11y-form.html`。真人读屏器验收仍是独立清单，见
+  [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md)。
 
 ## 仓库结构（12 个 crate）
 
@@ -112,11 +134,17 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ## 已知限制
 
-- **国际文字：部分支持，需显式开启**。默认构建仍是原来的 cell 管线（逐字符查 cmap 字形 +
-  等宽格排布）。`shaping` feature（默认关）才加入 rustybuzz shaping、Unicode 双向文本
-  （P2/P3 方向判定 + 视觉重排）、字素簇切分与平台回退字体链（Windows：Segoe UI/Tahoma/
-  YaHei/SimSun/Nirmala；Linux：DejaVu/Noto 等）。**仍未做**：连字符断词、两端对齐、
-  避头尾标点、emoji ZWJ 序列、按 run 切多字体面，以及任何真实语料上的复杂文种验证。
+- **国际文字：shaped 控件路径部分可用，需显式开启**。默认构建仍是原来的 cell 管线
+  （逐字符查 cmap 字形 + 等宽格排布）。`shaping` feature（默认关；门面写
+  `y901 = { version = "0.11", features = ["shaping"] }`）才加入 rustybuzz shaping、
+  Unicode 双向文本（P2/P3 方向判定 + 视觉重排）、字素簇切分与平台回退字体链
+  （Windows：Segoe UI/Tahoma/YaHei/SimSun/Nirmala；Linux：DejaVu/Noto 等）。
+  `SoftBackend` / `GpuCanvas` 的 shaped 绘制、量宽与 `TextInput` / `TextArea`
+  光标、选区、点击及 `TextArea` 软换行已使用同一份 shaped layout；Windows 的
+  软路径与 D3D11 路径共用该布局，`Y901_FONT=legacy` 才显式回退 DirectWrite。
+  整簇字体面选择、简化 CJK 避头尾与 emoji ZWJ 处理均已有测试。CBDT/sbix 等内嵌
+  位图可回退为单色 alpha 剪影，但尚不还原彩色；COLR/CPAL 与 SVG 彩色层未展开。
+  **仍未做**：连字符断词、两端对齐，以及逐语言穷尽的排版校验。
   CJK 能正常显示，是因为汉字/假名/谚文大多能落进“整字 2 格、宽 1 em”的等宽格契约，
   **不代表已支持完整复杂排版**。
 - **无障碍：语义树 + AccessKit / ARIA 桥**。`Widget::semantics` 已是完整语义模型，另有可选的 `y901-a11y` crate（facade 的 `a11y` feature）把它映射成 AccessKit；Windows UIA / Linux AT-SPI 已接到原生后端，Web 则用隐藏 ARIA 镜像。Windows 原生侧已用真实 NVDA 2026.2 做过“UIA 动作 + 默认扬声器回环 + Whisper ASR”验收（标题、按钮、状态行、复选框、开关、滑杆方向键、数值框、文本框、组合框、表格、树与 Tab 顺序）；静态列表的浏览模式逐项朗读、初始 assertive 告警时序与人耳主观听感仍未声称。Web 已在真实 Chrome AXTree 中验证镜像节点、稳定 DOM id、`aria-activedescendant`、IME 焦点代理、Tab/Shift+Tab 遍历，以及表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 的方向键、Enter 提交与活动项摘要。**尚未做**：Web 真人读屏器验收；Web 的完整角色替换与可编辑镜像。
@@ -189,7 +217,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 1727 passed / 0 failed / 77 ignored（231 个测试目标）
+cargo test --workspace                     # 2162 passed / 0 failed / 97 ignored（266 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
@@ -201,7 +229,9 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
-- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：复杂文本/无障碍/API/组件的整改路线图
+- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：历史路线图与长期能力方向
+- [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：当前 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）
+- [docs/RELEASE_NOTES_v0.11.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md)：0.11.0 发布说明
 - [docs/RELEASE_NOTES_v0.10.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md)：0.10.0 发布说明
 - [docs/RELEASE_NOTES_v0.9.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md)：0.9.0 发布说明
 - [docs/RELEASE_NOTES_v0.8.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md)：0.8.0 发布说明
@@ -210,8 +240,14 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/MIGRATION_0.3.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.3.md)：0.2.x → 0.3.0 迁移说明
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md)：发布流程与踩过的坑
 - [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md)：架构、组件模型、坐标系与裁剪、已知限制
+- [docs/FRAMEWORK_GUIDE.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK_GUIDE.md)：组件与应用开发指南
+- [docs/ARCHITECTURE_BLOCKS.md](https://github.com/901548/y901/blob/main/docs/ARCHITECTURE_BLOCKS.md)：逻辑分块、依赖白名单与演进规则
 - [docs/MIGRATION_0.9.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.9.md)：0.8 → 0.9 终端拆分迁移
 - [docs/CROSS_PLATFORM_PLAN.md](https://github.com/901548/y901/blob/main/docs/CROSS_PLATFORM_PLAN.md)：X11 / macOS 路线
+- [docs/runbooks/win32.md](https://github.com/901548/y901/blob/main/docs/runbooks/win32.md)：Windows 构建 / 运行 / 测试 / 证据 runbook，含可选 Win32 UIA smoke
+- [docs/runbooks/x11.md](https://github.com/901548/y901/blob/main/docs/runbooks/x11.md)：Linux/X11 构建 / 测试 / 证据 runbook
+- [docs/runbooks/web.md](https://github.com/901548/y901/blob/main/docs/runbooks/web.md)：Web 构建 / smoke / ARIA / 调试 runbook
+- [examples/README.md](https://github.com/901548/y901/blob/main/examples/README.md)：可运行示例索引
 - [docs/evidence/hash-baseline.txt](https://github.com/901548/y901/blob/main/docs/evidence/hash-baseline.txt)：像素门禁基线
 
 ## 许可

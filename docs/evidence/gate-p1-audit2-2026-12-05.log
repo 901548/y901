@@ -1,0 +1,100 @@
+# Release-gate audit round 2 + P1b follow-up
+Date: 2026-12-06 (Asia/Shanghai)
+Scope: scripts/check-test-inventory.ps1, scripts/gate.ps1,
+       scripts/sync-doc-numbers.ps1, scripts/test-gate-p1-audit2.ps1,
+       docs/evidence/test-inventory.txt
+
+Result summary:
+[PASS] test-gate-p1-audit2.ps1
+       exit=0, 35 injected checks passed (+ final summary line)
+[PASS] test-gate-release-output.ps1
+       exit=0, 6 cases passed
+[PASS] PowerShell AST parse of changed gate/readiness/inventory/sync scripts
+[PASS] skip-marker preflight and all current Rust SKIP writers use panic/expect
+       on marker open/write failure (no silent marker-loss path found)
+[PASS] --include-ignored evidence shape
+       last full log: targets=253 passed=2054 failed=0;
+       INCLUDE_IGNORED=0 SKIPS=0; marker absent at audit time
+[PASS] P1b target discovery (isolated target, --list only; no full workspace run)
+       native_popup=4; native_popup_stack=25; native_popup_win32=15;
+       UI popup_capture=13 plus widgets popup_capture=4 (inventory group 17);
+       popup_focus=36; popup_index=2
+[FAIL] test count/baseline consistency
+       docs/evidence/test-baseline.txt final value = 1980
+       docs/evidence/numbers.txt baseline = 1972
+       latest default-workspace evidence log = 1980 passed
+       latest include-ignored evidence log = 2054 passed (numbers.txt says 2049)
+       This is a stale-current-doc condition, not a passing release state.
+[FAIL] full inventory verification not run in this audit
+       docs/evidence/test-inventory.txt now parses to 222 binaries / 2078 tests
+       after adding native_popup_stack and updating native_popup_win32. The
+       workspace is still being edited by other seats, so a full
+       `check-test-inventory.ps1 -Update`/verify was intentionally deferred.
+       The new reverse guard makes a future unlisted target fail closed.
+[STALE] P1b evidence logs are not from the current source tree
+       targeted-ui-native-popup-stack-fixes-2026-12-05.log:
+         log 2026-12-05 20:59:01 < native_popup_stack.rs 2026-12-05 22:05:29
+       targeted-win32-popup-stack-p0-2026-12-05.log:
+         log 2026-12-05 20:51:39 < native_popup_win32.rs 2026-12-06 06:17:36
+       The old log contains `native_popup_stack_tracks_only_top_and_rebuilds_after_top_closes`;
+       that test is not in the current 25-test stack target. These logs must not
+       be cited as current-worktree proof.
+
+Commands and key outputs:
+
+$ pwsh -NoProfile -File scripts/test-gate-p1-audit2.ps1
+[gate-audit2] ok: inventory: observed new binary is rejected
+[gate-audit2] ok: inventory: known-only observations pass
+[gate-audit2] ok: gate: matching baseline passes
+[gate-audit2] ok: gate: stale numbers baseline is rejected
+[gate-audit2] ok: all injected cases
+EXIT=0
+
+$ pwsh -NoProfile -File scripts/test-gate-release-output.ps1
+[test-gate-release-output] ok: normal dev-profile output -> Ok=True
+[test-gate-release-output] ok: DEV stale conclusion -> Ok=False
+[test-gate-release-output] ok: CACHED conclusion -> Ok=False
+[test-gate-release-output] ok: not-releasable conclusion -> Ok=False
+[test-gate-release-output] ok: exit 2 even with GATE OK text -> Ok=False
+[test-gate-release-output] ok: trailing output after GATE OK -> Ok=False
+[test-gate-release-output] ok: 6 cases
+EXIT=0
+
+$ pwsh -NoProfile -File scripts/sync-doc-numbers.ps1 -Check
+[sync] FAIL: numbers.txt baseline=1972 与 test-baseline.txt=1980 不一致
+EXIT=1
+
+$ pwsh -NoProfile -File scripts/test-doc-numbers-check.ps1
+[mutate] BLOCKED: test-baseline.txt=1980 与 numbers.txt baseline=1972 不一致
+EXIT=2
+(mutation coverage cannot run against a stale snapshot; rerun after the frozen
+ measurement and sync. The checker now fails fast instead of reporting 15
+ misleading mutation failures.)
+
+$ isolated cargo test ... -- --list
+CARGO_BUILD_JOBS=2
+RUST_TEST_THREADS=2
+CARGO_TARGET_DIR=C:\Y901-target\agent-p1b-audit
+native_popup_stack: 25 tests
+native_popup_win32: 15 tests
+native_popup: 4 tests
+popup_capture: 13 tests (UI); widgets target has 4 tests
+popup_focus: 36 tests
+popup_index: 2 tests
+LIST_EXIT=0
+
+Gate behavior after this audit:
+- scripts/gate.ps1 now refuses a workspace test step when test-baseline.txt and
+  numbers.txt have different baseline values.
+- scripts/sync-doc-numbers.ps1 -Check independently rejects the same mismatch.
+- scripts/check-test-inventory.ps1 now rejects an observed test binary that is
+  absent from test-inventory.txt, instead of only checking existing rows.
+- scripts/check-test-inventory.ps1 now checks the `cargo test --no-run` exit
+  code and rejects an empty/0-test observation set.
+- no business backend file was modified.
+
+Final gate remains deferred until the workspace is frozen and the owner runs a
+fresh default + include-ignored measurement, updates test-baseline/numbers/docs,
+and regenerates the full inventory.
+Per the review constraint, docs/evidence/numbers.txt and the current doc pass
+counts were not rewritten to the newer 1980/2054 observations in this audit.

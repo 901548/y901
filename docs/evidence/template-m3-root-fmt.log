@@ -1,0 +1,52 @@
+Diff in \\?\F:\Y901\crates\y901-render\src\text\layout.rs:343:
+         if byte <= run.range.start {
+             return run.origin_x + run.width;
+         }
+-        let index = run
+-            .glyphs
+-            .partition_point(|glyph| glyph.cluster >= byte);
+-        run.glyphs
+-            .get(index)
+-            .map_or(run.origin_x, |glyph| glyph.x)
++        let index = run.glyphs.partition_point(|glyph| glyph.cluster >= byte);
++        run.glyphs.get(index).map_or(run.origin_x, |glyph| glyph.x)
+     } else if at_end || byte >= run.range.end {
+         run.origin_x + run.width
+     } else {
+Diff in \\?\F:\Y901\crates\y901-render\src\text\layout.rs:355:
+-        let index = run
+-            .glyphs
+-            .partition_point(|glyph| glyph.cluster < byte);
++        let index = run.glyphs.partition_point(|glyph| glyph.cluster < byte);
+         run.glyphs
+             .get(index)
+             .map_or(run.origin_x + run.width, |glyph| glyph.x)
+Diff in \\?\F:\Y901\crates\y901-widgets\tests\text_perf_audit.rs:16:
+ use y901_render::soft::SoftBackend;
+ use y901_render::MyFontEngine;
+ use y901_ui::layout::LayoutCache;
+-use y901_ui::{
+-    Color, Constraints, Rect, ShapedLineMetrics, Size, TextMetrics, TextStyle, Widget,
+-};
++use y901_ui::{Color, Constraints, Rect, ShapedLineMetrics, Size, TextMetrics, TextStyle, Widget};
+ use y901_widgets::{Span, StyledText, TextArea, TextInput};
+ 
+ fn style() -> TextStyle {
+Diff in \\?\F:\Y901\crates\y901-widgets\tests\text_perf_audit.rs:54:
+ 
+ impl TextMetrics for AuditMetrics<'_> {
+     fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+-        self.measure_text_calls.set(self.measure_text_calls.get() + 1);
++        self.measure_text_calls
++            .set(self.measure_text_calls.get() + 1);
+         self.backend.measure_text(text, style)
+     }
+ 
+Diff in \\?\F:\Y901\crates\y901-widgets\tests\text_perf_audit.rs:61:
+     fn shaped_line(&self, text: &str, style: &TextStyle) -> Option<ShapedLineMetrics> {
+-        self.shaped_line_calls
+-            .set(self.shaped_line_calls.get() + 1);
++        self.shaped_line_calls.set(self.shaped_line_calls.get() + 1);
+         self.backend.shaped_line(text, style)
+     }
+ 

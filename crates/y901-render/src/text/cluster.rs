@@ -2,45 +2,17 @@
 //!
 //! shaping 之后"一个字形"可能对应"多个字符"（连字、印度语系音节），
 //! 反之亦然（一个字符拆成多个字形）。因此**光标不能按字形数走**，必须按集群。
-
-use unicode_script::{Script, UnicodeScript};
+//!
+//! 集群规则的**单一事实来源**是 `y901_ui::cluster`。这里只转发，避免渲染层
+//! 与编辑层对同一段文本给出不同边界。
 
 /// 字节偏移处的**集群边界**列表（升序，含 0 与文本长度）。
 ///
-/// 规则（最小可用版）：
-/// 1. 组合字符（`Mn`/`Mc`/`Me` 与零宽连接符）不单独成界；
-/// 2. 同一脚本的连续字符归入同一集群，直到脚本切换；
-/// 3. 空格与标点单独成界（便于"按词删除"）。
-///
-/// 这不是完整的字素簇（UAX #29）实现：emoji ZWJ 序列、旗帜等由后续切片补齐，
-/// 但对"阿拉伯连字 + 印度语系音节"这类 shaping 场景已经够用。
-pub fn cluster_boundaries(text: &str) -> Vec<usize> {
-    let mut out = vec![0usize];
-    let mut prev_script: Option<Script> = None;
-    let mut prev_was_space = false;
-    for (i, ch) in text.char_indices() {
-        if i == 0 {
-            prev_script = Some(ch.script());
-            prev_was_space = ch.is_whitespace();
-            continue;
-        }
-        let script = ch.script();
-        let is_space = ch.is_whitespace();
-        let is_mark = is_combining_mark(ch);
-        // **组合记号永远不单独成界**：它是前一个字素的一部分（元音符号、变音符）。
-        // 其余情况在"空白边界"或"脚本切换"处切分。
-        let boundary =
-            !is_mark && (is_space || prev_was_space || script != prev_script.unwrap_or(script));
-        if boundary {
-            out.push(i);
-        }
-        prev_script = Some(script);
-        prev_was_space = is_space;
-    }
-    out.push(text.len());
-    out.dedup();
-    out
-}
+/// 具体规则见 [`y901_ui::cluster::cluster_boundaries`]；本层不再维护第二套近似实现。
+pub use y901_ui::cluster::cluster_boundaries;
+
+/// 组合记号判定；与本模块一样直接复用 UI 的单一事实来源。
+pub use y901_ui::cluster::is_combining_mark;
 
 /// 视觉位置（集群序号）→ 逻辑字节偏移。
 pub fn visual_to_logical(text: &str, cluster_index: usize) -> usize {
@@ -51,52 +23,45 @@ pub fn visual_to_logical(text: &str, cluster_index: usize) -> usize {
     }
 }
 
-/// 是否为组合记号（粗略判定：Unicode 组合类别的常见码位区间）。
-///
-/// 为什么不用 `char::is_combining_mark`：标准库没有稳定 API；
-/// 这里按 Unicode 的 Mn/Me/Mc 主要区块判断，覆盖阿拉伯语变音符、天城文元音符号、
-/// 泰文声调符等 shaping 必需场景。漏判的后果只是"集群切得细一点"，不会画错。
-pub fn is_combining_mark(ch: char) -> bool {
-    // **单一事实来源**：实现在 `y901_ui::cluster`（文本层），渲染层只转发。
-    // 否则两处区间表迟早漂移，出现"UI 认为能放光标、渲染认为不能"的怪 bug。
-    y901_ui::cluster::is_combining_mark(ch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ascii_words_split_on_spaces() {
-        let text = "hello world";
-        let b = cluster_boundaries(text);
-        assert_eq!(b.first(), Some(&0));
-        assert_eq!(b.last(), Some(&text.len()));
-        assert!(b.contains(&6), "空格处应成界：{b:?}");
+    fn forwards_ui_ascii_boundaries() {
+        assert_eq!(
+            cluster_boundaries("hello world"),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     #[test]
-    fn arabic_letters_form_one_cluster() {
-        // "مرحبا" —— 同一脚本、无空格，应是一个集群。
+    fn forwards_ui_arabic_letter_boundaries() {
+        // UI 的编辑契约是"每个阿拉伯字母一簇"，render 必须使用同一结果。
         let text = "مرحبا";
-        let b = cluster_boundaries(text);
-        assert_eq!(b, vec![0, text.len()], "阿拉伯词不应被拆成单字符");
+        assert_eq!(cluster_boundaries(text), y901_ui::cluster_boundaries(text));
+        assert_eq!(cluster_boundaries(text).len(), 6);
     }
 
     #[test]
-    fn devanagari_syllable_keeps_marks_attached() {
-        // "कि" = ka + i-matra：元音符号必须和辅音同属一个集群。
+    fn forwards_ui_devanagari_boundaries() {
         let text = "कि";
-        let b = cluster_boundaries(text);
-        assert_eq!(b, vec![0, text.len()], "元音符号不能单独成界：{b:?}");
+        assert_eq!(cluster_boundaries(text), vec![0, text.len()]);
     }
 
     #[test]
-    fn script_switch_starts_a_new_cluster() {
-        let text = "hiمرحبا";
-        let b = cluster_boundaries(text);
-        assert!(b.len() >= 3, "拉丁与阿拉伯之间应有边界：{b:?}");
-        assert!(b.contains(&2), "脚本切换点 2 应在边界里：{b:?}");
+    fn forwards_ui_modern_emoji_boundaries() {
+        for text in [
+            "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+            "\u{1F1E8}\u{1F1F3}",
+            "1\u{FE0F}\u{20E3}",
+        ] {
+            assert_eq!(
+                cluster_boundaries(text),
+                vec![0, text.len()],
+                "render 与 UI 必须使用同一 cluster 语义：{text:?}"
+            );
+        }
     }
 
     #[test]

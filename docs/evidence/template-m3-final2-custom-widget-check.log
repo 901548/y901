@@ -1,0 +1,20 @@
+    Checking y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Checking y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Checking y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Checking y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+warning: function `tree_summary_with_compat` is never used
+  --> crates\y901-shell\src\web_debug.rs:10:15
+   |
+10 | pub(crate) fn tree_summary_with_compat(tree: &UiTree) -> Json {
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `merge_object_fields` is never used
+  --> crates\y901-shell\src\web_debug.rs:22:4
+   |
+22 | fn merge_object_fields(base: Json, overlay: Json) -> Json {
+   |    ^^^^^^^^^^^^^^^^^^^
+
+warning: `y901-shell` (lib) generated 2 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.78s

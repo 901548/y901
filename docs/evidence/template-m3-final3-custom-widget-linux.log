@@ -1,0 +1,12 @@
+    Checking y901-core v0.11.0 (/mnt/f/Y901/crates/y901-core)
+   Compiling crc32fast v1.5.2
+    Checking y901-ui v0.11.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking flate2 v1.1.10
+    Checking png v0.18.1
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-runtime v0.11.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-widgets v0.11.0 (/mnt/f/Y901/crates/y901-widgets)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Checking y901-shell v0.11.0 (/mnt/f/Y901/crates/y901-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.14s
+EXIT=0

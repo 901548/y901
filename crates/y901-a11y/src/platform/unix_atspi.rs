@@ -21,6 +21,7 @@
 //! 应用线程用 [`UnixAtspi::poll_action`] 取出。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use accesskit::{ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
@@ -28,22 +29,31 @@ use accesskit_unix::Adapter;
 
 type ActionQueue = Arc<Mutex<VecDeque<ActionRequest>>>;
 type TreeSlot = Arc<Mutex<Option<TreeUpdate>>>;
+type ActiveFlag = Arc<AtomicBool>;
 
 struct Activation {
     initial: TreeSlot,
+    active: ActiveFlag,
 }
 
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        // `request_initial_tree` 是 AccessKit 通知“AT-SPI 客户端已激活”的
+        // 唯一本地回调。先记事实再取树：即使当前还没有树（返回 None），
+        // adapter 也已经进入待发布状态，下一次 `update_if_active` 可补树。
+        self.active.store(true, Ordering::Release);
         self.initial.lock().ok().and_then(|mut s| s.take())
     }
 }
 
-struct Deactivation;
+struct Deactivation {
+    active: ActiveFlag,
+}
 
 impl DeactivationHandler for Deactivation {
     fn deactivate_accessibility(&mut self) {
         // 无本地缓存要清：树在每次 push 时重建，槽位由 `request_initial_tree` 取走。
+        self.active.store(false, Ordering::Release);
     }
 }
 
@@ -67,6 +77,7 @@ pub struct UnixAtspi {
     adapter: Adapter,
     queue: ActionQueue,
     tree_slot: TreeSlot,
+    active: ActiveFlag,
 }
 
 impl UnixAtspi {
@@ -77,19 +88,24 @@ impl UnixAtspi {
     pub fn new() -> Self {
         let queue: ActionQueue = Arc::new(Mutex::new(VecDeque::new()));
         let tree_slot: TreeSlot = Arc::new(Mutex::new(None));
+        let active: ActiveFlag = Arc::new(AtomicBool::new(false));
         let adapter = Adapter::new(
             Activation {
                 initial: Arc::clone(&tree_slot),
+                active: Arc::clone(&active),
             },
             Actions {
                 queue: Arc::clone(&queue),
             },
-            Deactivation,
+            Deactivation {
+                active: Arc::clone(&active),
+            },
         );
         Self {
             adapter,
             queue,
             tree_slot,
+            active,
         }
     }
 
@@ -112,6 +128,15 @@ impl UnixAtspi {
     /// 通知窗口焦点变化（读屏器据此决定要不要播报）。
     pub fn set_window_focused(&mut self, focused: bool) {
         self.adapter.update_window_focus_state(focused);
+    }
+
+    /// 当前是否已有 AT-SPI 客户端激活了本 adapter。
+    ///
+    /// 该值来自 [`ActivationHandler::request_initial_tree`] /
+    /// [`DeactivationHandler::deactivate_accessibility`]，只作为平台层的
+    /// fail-open 判据；无客户端连接时返回 `false`，不表示 adapter 创建失败。
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     /// 取出一个待处理动作。
@@ -166,15 +191,32 @@ mod tests {
     #[test]
     fn initial_tree_is_single_use() {
         let slot: TreeSlot = Arc::new(Mutex::new(Some(empty_update())));
+        let active = Arc::new(AtomicBool::new(false));
         let mut a = Activation {
             initial: Arc::clone(&slot),
+            active: Arc::clone(&active),
         };
         assert!(a.request_initial_tree().is_some());
+        assert!(active.load(Ordering::Acquire), "取初始树即代表客户端已激活");
         assert!(a.request_initial_tree().is_none());
     }
 
     #[test]
-    fn deactivation_is_a_noop_that_does_not_panic() {
-        Deactivation.deactivate_accessibility();
+    fn deactivation_clears_the_activation_fact() {
+        let active = Arc::new(AtomicBool::new(true));
+        let mut handler = Deactivation {
+            active: Arc::clone(&active),
+        };
+        handler.deactivate_accessibility();
+        assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fresh_adapter_without_a_client_is_inactive() {
+        let bridge = UnixAtspi::new();
+        assert!(
+            !bridge.is_active(),
+            "刚创建的 adapter 在没有 AT-SPI 客户端时不能自报已激活"
+        );
     }
 }

@@ -12,6 +12,7 @@
 //! - [`Button`]：点击只发命令
 //! - [`TextLabel`]：只显示文字
 //! - [`TextInput`]：单行输入（含 IME / 选区 / 剪贴板抽象）
+//! - [`Form`]/[`FormField`]：表单聚合校验与字段包装
 //! - [`ScrollView`]：滚动容器（局部重绘友好）
 //! - [`ListView`]：通用虚拟列表（行内容由回调提供）
 //! - [`StyledText`]：富文本（段落 + 代码块）
@@ -30,6 +31,7 @@ pub mod combo_box;
 pub mod context_menu;
 pub mod empty_state;
 pub mod error_state;
+pub mod form;
 pub mod form_field;
 pub mod image;
 pub mod label;
@@ -97,9 +99,20 @@ pub(crate) fn command_with_args(
         Command::Node { target, action, .. } => Command::node(target.clone(), action.clone(), args),
     }
 }
+
+/// 从动作参数里取一个非负整数；缺失、非数值、NaN/Infinity 都回退到默认值。
+pub(crate) fn action_arg_usize(args: &y901_ui::json::Json, key: &str, fallback: usize) -> usize {
+    args.get(key)
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.min(usize::MAX as f64) as usize)
+        .unwrap_or(fallback)
+}
+
 pub use alert::{Alert, AlertKind};
 pub use empty_state::EmptyState;
 pub use error_state::ErrorState;
+pub use form::{Form, FormFieldError, FormReport, FormValidation};
 pub use form_field::FormField;
 pub use menu_bar::{MenuBar, MenuEntry};
 pub use number_input::NumberInput;
@@ -113,7 +126,7 @@ pub use table::{SortOrder, Table, TableColumn};
 /// 也塞进作用域，容易与业务自己的同名类型撞车。这里只放"画界面几乎必用"的那批。
 pub mod prelude {
     pub use crate::{
-        Badge, Button, Checkbox, ComboBox, FormField, Image, ProgressBar, RadioGroup, ScrollView,
-        Slider, Spinner, Switch, Tabs, TextInput, TextLabel, Tooltip, VerticalList,
+        Badge, Button, Checkbox, ComboBox, Form, FormField, Image, ProgressBar, RadioGroup,
+        ScrollView, Slider, Spinner, Switch, Tabs, TextInput, TextLabel, Tooltip, VerticalList,
     };
 }

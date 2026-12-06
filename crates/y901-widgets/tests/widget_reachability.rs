@@ -67,7 +67,7 @@ fn number_input_can_enter_a_negative_number() {
     // 必须真的排一次位置：命中测试用 `self.rect`，未 arrange 时是 ZERO。
     n.arrange(Rect::new(0.0, 0.0, 120.0, 24.0), &Mono, &mut cache);
 
-    // 聚焦（缓冲会被预填成当前值 "0"）
+    // 点击只请求焦点；等框架回发 Focus(true) 后才建立编辑态。
     let mut ctx = EventCtx::new(Some("n".into()), Size::new(120.0, 24.0));
     let _ = n.event(
         &mut ctx,
@@ -77,6 +77,7 @@ fn number_input_can_enter_a_negative_number() {
             modifiers: Default::default(),
         },
     );
+    let _ = n.event(&mut ctx, &UiEvent::Focus(true));
     // 输入 "-5"
     for ch in ['-', '5'] {
         let mut ctx = EventCtx::new(Some("n".into()), Size::new(120.0, 24.0));
@@ -110,6 +111,7 @@ fn number_input_step_notifies_the_app() {
             modifiers: Default::default(),
         },
     );
+    let _ = n.event(&mut ctx, &UiEvent::Focus(true));
     let mut ctx = EventCtx::new(Some("n".into()), Size::new(120.0, 24.0));
     let _ = n.event(&mut ctx, &key(Key::Up));
     assert_eq!(n.value(), 1.0, "↑ 应步进到 1");

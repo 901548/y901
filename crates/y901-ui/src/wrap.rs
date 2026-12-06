@@ -3,17 +3,119 @@
 //! ## 为什么单独一个模块
 //!
 //! 折行是**纯几何**问题："给定宽度与测量函数，切在哪"。它不需要窗口、图集或字体引擎，
-//! 因此可以完全单测；而组件（`TextLabel` / `RichText`）只需要接上测量函数。
+//! 因此可以完全单测；而组件（`TextLabel` / `RichText` / `TextArea`）只需要接上测量函数。
 //!
 //! ## 规则（最小可用版，但每条都有理由）
 //!
 //! 1. **优先在空格处断行**（拉丁文按词）——这是排版惯例，也是"词不被劈开"的唯一保证；
-//! 2. **没有空格可断时按字符断**（CJK 没有词间空格，长 URL 也没有）；
-//! 3. **单字符比整行还宽时**：照样单独成行（宁可超宽，也不要死循环或丢字符）；
-//! 4. **保留原有换行符** `\n`（显式换行永远优先，折叠它会让"多行文本"变成一行）。
+//! 2. **没有空格可断时按 grapheme cluster 断**（CJK 没有词间空格，长 URL 也没有）；
+//! 3. **保守避头尾**：行首不放收尾标点，行尾不放开启标点；连续禁则整段跨过；
+//! 4. **单个 cluster 比整行还宽时**：照样单独成行（宁可超宽，也不要死循环或丢字符）；
+//! 5. **保留原有换行符** `\n`（显式换行永远优先，折叠它会让"多行文本"变成一行）。
 //!
-//! 不做：连字符断词（hyphenation）、两端对齐、避头尾标点规则。那些需要语言数据，
-//! 属于后续切片；当前实现宁可朴素也不要假装支持。
+//! 不做：完整 UAX #14、连字符断词（hyphenation）、语言相关禁则表、两端对齐。
+//! 这里只覆盖最常见的中日韩标点边界；遇到尚未收录的标点时保持普通 cluster 断行。
+
+/// 不允许出现在**行首**的收尾标点（保守 v1，不承诺完整 UAX #14）。
+const FORBIDDEN_LINE_START: &str = "，。、；：？！）〕］｝〉》」』】〙〗〞…—～·”’";
+
+/// 不允许留在**行尾**的开启标点（保守 v1，不承诺完整 UAX #14）。
+const FORBIDDEN_LINE_END: &str = "（〔［｛〈《「『【〘〖〝“‘";
+
+/// 这个 cluster 是否不能作为一行的第一个 cluster。
+///
+/// 只看首字符：组合序列/变体选择符附在标点后时仍按同一个排版边界处理。
+#[inline]
+pub fn is_line_start_forbidden(cluster: &str) -> bool {
+    cluster
+        .chars()
+        .next()
+        .is_some_and(|ch| FORBIDDEN_LINE_START.contains(ch))
+}
+
+/// 这个 cluster 是否不能留在一行的最后一个 cluster。
+#[inline]
+pub fn is_line_end_forbidden(cluster: &str) -> bool {
+    cluster
+        .chars()
+        .next()
+        .is_some_and(|ch| FORBIDDEN_LINE_END.contains(ch))
+}
+
+/// 整行是否以行首禁则标点开头（测试/诊断用）。
+pub fn line_starts_forbidden(line: &str) -> bool {
+    let boundaries = crate::cluster::cluster_boundaries(line);
+    boundaries
+        .get(1)
+        .is_some_and(|&end| is_line_start_forbidden(&line[..end]))
+}
+
+/// 整行是否以行尾禁则标点结束（测试/诊断用）。
+pub fn line_ends_forbidden(line: &str) -> bool {
+    let boundaries = crate::cluster::cluster_boundaries(line);
+    let Some(last_start) = boundaries.len().checked_sub(2) else {
+        return false;
+    };
+    is_line_end_forbidden(&line[boundaries[last_start]..])
+}
+
+/// 按避头尾规则调整一个候选切点（cluster 下标）。
+///
+/// - `start`：当前行首个 cluster 的下标；
+/// - `cut`：候选的下一行起点（也是当前行开区间终点）；
+/// - `limit`：本段允许切到的最大 cluster 下标（通常是下一个显式换行）；
+/// - `starts_forbidden` / `ends_forbidden`：对指定 cluster 下标查询是否触犯行首/行尾禁则。
+///
+/// 返回：调整后的切点。先尝试原位，再跨过连续的行尾/行首禁则 cluster：
+/// 向后扫描可把连续开启标点一起拉到下一行，向前扫描可把连续收尾标点一起
+/// 收进当前行。搜索始终限制在 `(start, limit]`，不会制造空行；若整段都
+/// 无合法切点则保留原位，保证调用方仍能前进。
+///
+/// 这是 Label 的 `wrap`、RichText 的段落排版与 TextArea 的 shaped 软换行共用的
+/// 唯一判定入口，避免三个控件各自实现一套略有差异的避头尾规则。
+pub fn adjust_kinsoku_boundary(
+    start: usize,
+    cut: usize,
+    limit: usize,
+    mut starts_forbidden: impl FnMut(usize) -> bool,
+    mut ends_forbidden: impl FnMut(usize) -> bool,
+) -> usize {
+    if cut > limit {
+        return limit;
+    }
+    if cut <= start {
+        return start.saturating_add(1).min(limit);
+    }
+
+    let mut valid = |candidate: usize| {
+        if candidate <= start || candidate > limit {
+            return false;
+        }
+        // 当前行不能以开启标点收尾。
+        if ends_forbidden(candidate - 1) {
+            return false;
+        }
+        // 下一行不能以收尾标点开头；切到段末时没有下一行，无需检查。
+        candidate == limit || !starts_forbidden(candidate)
+    };
+
+    if valid(cut) {
+        return cut;
+    }
+    // 优先把前文拉到下一行（避免标点落行首），连续禁则要一次跨完。
+    for candidate in (start.saturating_add(1)..cut).rev() {
+        if valid(candidate) {
+            return candidate;
+        }
+    }
+    // 前面没有可拉内容时，把连续标点收进当前行。
+    for candidate in cut.saturating_add(1)..=limit {
+        if valid(candidate) {
+            return candidate;
+        }
+    }
+    cut.max(start.saturating_add(1)).min(limit)
+}
 
 /// 一行折好的文本。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,62 +167,102 @@ fn wrap_paragraph(
     measure: &impl Fn(&str) -> f32,
     out: &mut Vec<WrappedLine>,
 ) {
-    let mut line_start = 0usize; // 当前行在 `para` 内的字节起点
-    let mut last_break: Option<usize> = None; // 最近一个可断点（空格之后）
-    let mut cur_end = 0usize; // 当前行已纳入的字节终点
-
-    let chars: Vec<(usize, char)> = para.char_indices().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let (offset, ch) = chars[i];
-        let next_offset = offset + ch.len_utf8();
-        // 候选行：line_start..next_offset
-        let candidate = &para[line_start..next_offset];
-        if measure(candidate.trim_end()) <= max_w || candidate.trim_end().is_empty() {
-            if ch == ' ' {
-                last_break = Some(next_offset);
-            }
-            cur_end = next_offset;
-            i += 1;
-            continue;
-        }
-        // 放不下了：在最近的断点处切（没有断点就按字符切）
-        let cut = match last_break {
-            Some(b) if b > line_start => b,
-            // 当前行至少有一个字符：切在它之前，保证不空转
-            _ if cur_end > line_start => cur_end,
-            // 单字符就超宽：让这个字符单独成行（宁可超宽，也不丢字符/死循环）
-            _ => next_offset,
-        };
-        out.push(WrappedLine {
-            text: para[line_start..cut].trim_end().to_string(),
-            start: base + line_start,
-        });
-        line_start = cut;
-        // 跳掉切点处的空格，避免下一行以空格开头
-        while line_start < para.len() && para[line_start..].starts_with(' ') {
-            line_start += 1;
-        }
-        last_break = None;
-        cur_end = line_start;
-        // **不要回到 0 重扫**：那会让折行退化成 O(n²)（粘贴 1 MiB 单行文本时
-        // 几十亿次比较，UI 直接卡死）。切点 `cut >= 上一个 i`，只需把游标对齐到
-        // 新行首即可，语义完全一致。
-        while i < chars.len() && chars[i].0 < line_start {
-            i += 1;
-        }
-    }
-    // 收尾：line_start 已经在末尾时不要再补一个空行（否则每段末尾多一行）。
-    if line_start < para.len() {
-        out.push(WrappedLine {
-            text: para[line_start..].trim_end().to_string(),
-            start: base + line_start,
-        });
-    } else if para.is_empty() {
+    if para.is_empty() {
         out.push(WrappedLine {
             text: String::new(),
             start: base,
         });
+        return;
+    }
+
+    // 断点只落在 grapheme cluster 边界上：组合记号、ZWJ emoji 与变体选择符
+    // 都和基字一起移动，不能被折成两半。
+    let boundaries = crate::cluster::cluster_boundaries(para);
+    let cluster_count = boundaries.len() - 1;
+    let mut line_start = 0usize; // 当前行首个 cluster 的下标
+
+    while line_start < cluster_count {
+        let line_byte_start = boundaries[line_start];
+        let mut fit_end = line_start;
+        let mut index = line_start;
+        while index < cluster_count {
+            let candidate_end = boundaries[index + 1];
+            let candidate = para[line_byte_start..candidate_end].trim_end();
+            if measure(candidate) <= max_w || candidate.is_empty() {
+                fit_end = index + 1;
+                index += 1;
+            } else {
+                break;
+            }
+        }
+        // 单个 cluster 就超宽：强制放这一格，保证每轮都有进展。
+        if fit_end == line_start {
+            fit_end = line_start + 1;
+        }
+
+        let mut cut = fit_end;
+        // 只有"后面还有内容放不下"时才回退到最近空格；整段都放得下时
+        // 不能因为段中恰好有空格而人为切行。
+        if fit_end < cluster_count {
+            if let Some(space) = (line_start..fit_end)
+                .rev()
+                .find(|&index| &para[boundaries[index]..boundaries[index + 1]] == " ")
+            {
+                cut = space + 1;
+            }
+        }
+
+        if cut < cluster_count {
+            // 下一行实际会跳过行首空格，因此禁则检查必须看跳过后的首个
+            // 非空格 cluster；行尾同理，`trim_end()` 会丢掉尾部空格。
+            let starts_forbidden_after_skip = |index: usize| {
+                let mut actual = index;
+                while actual < cluster_count
+                    && &para[boundaries[actual]..boundaries[actual + 1]] == " "
+                {
+                    actual += 1;
+                }
+                actual < cluster_count
+                    && is_line_start_forbidden(&para[boundaries[actual]..boundaries[actual + 1]])
+            };
+            let ends_forbidden_before_trim = |index: usize| {
+                let mut actual = index;
+                while actual > line_start
+                    && &para[boundaries[actual]..boundaries[actual + 1]] == " "
+                {
+                    actual -= 1;
+                }
+                actual >= line_start
+                    && is_line_end_forbidden(&para[boundaries[actual]..boundaries[actual + 1]])
+            };
+            cut = adjust_kinsoku_boundary(
+                line_start,
+                cut,
+                cluster_count,
+                starts_forbidden_after_skip,
+                ends_forbidden_before_trim,
+            );
+        }
+        // 防御：helper 只会在 `(line_start, limit]` 内返回；这里仍保证有进展。
+        if cut <= line_start {
+            cut = line_start + 1;
+        }
+
+        out.push(WrappedLine {
+            text: para[line_byte_start..boundaries[cut]]
+                .trim_end()
+                .to_string(),
+            start: base + line_byte_start,
+        });
+
+        line_start = cut;
+        // 自动折行后的行首空格不单独成行，也不画在下一行开头。
+        while line_start < cluster_count {
+            if &para[boundaries[line_start]..boundaries[line_start + 1]] != " " {
+                break;
+            }
+            line_start += 1;
+        }
     }
 }
 
@@ -142,6 +284,13 @@ mod tests {
         let out = wrap("hello", 100.0, mono);
         assert_eq!(texts(&out), vec!["hello"]);
         assert_eq!(out[0].start, 0);
+    }
+
+    #[test]
+    fn text_with_spaces_that_fits_is_not_split_at_the_last_space() {
+        let text = "最多 200 字";
+        let out = wrap(text, 360.0, mono);
+        assert_eq!(texts(&out), vec![text]);
     }
 
     #[test]
@@ -197,6 +346,128 @@ mod tests {
         let out = wrap("", 50.0, mono);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "");
+    }
+
+    #[test]
+    fn closing_punctuation_never_starts_a_line() {
+        let out = wrap("中文，中文", 20.0, mono);
+        assert!(
+            out.iter().all(|line| !line_starts_forbidden(&line.text)),
+            "行首不得是收尾标点：{out:?}"
+        );
+        let joined: String = out.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(joined, "中文，中文", "折行不能复制或吞掉标点");
+    }
+
+    #[test]
+    fn opening_punctuation_does_not_end_a_wrapped_line() {
+        let out = wrap("中《文", 20.0, mono);
+        assert!(
+            out.iter().all(|line| !line_ends_forbidden(&line.text)),
+            "行尾不得是开启标点：{out:?}"
+        );
+        let joined: String = out.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(joined, "中《文");
+    }
+
+    #[test]
+    fn paired_cjk_punctuation_stays_with_its_text() {
+        for text in ["《中文》", "「你好」"] {
+            let out = wrap(text, 20.0, mono);
+            assert!(
+                out.iter()
+                    .all(|line| !line_starts_forbidden(&line.text)
+                        && !line_ends_forbidden(&line.text)),
+                "{text:?} 出现了禁则边界：{out:?}"
+            );
+            let joined: String = out.iter().map(|line| line.text.as_str()).collect();
+            assert_eq!(joined, text);
+        }
+    }
+
+    #[test]
+    fn cjk_ascii_mix_keeps_punctuation_and_letters_lossless() {
+        let text = "中文 abc，def 混排";
+        let out = wrap(text, 50.0, mono);
+        let strip = |s: &str| {
+            s.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        let joined: String = out.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(strip(&joined), strip(text));
+        assert!(
+            out.iter().all(|line| !line_starts_forbidden(&line.text)),
+            "混排时行首也不能出现收尾标点：{out:?}"
+        );
+    }
+
+    #[test]
+    fn wraparound_keeps_grapheme_clusters_intact() {
+        let out = wrap("e\u{301}x", 10.0, mono);
+        assert_eq!(texts(&out), vec!["e\u{301}", "x"]);
+    }
+
+    #[test]
+    fn kinsoku_single_cluster_cases_keep_expected_direction() {
+        let cut = adjust_kinsoku_boundary(0, 2, 5, |index| index == 2, |_| false);
+        assert_eq!(cut, 1, "只允许把前一个 cluster 拉到下一行");
+
+        let cut = adjust_kinsoku_boundary(0, 1, 5, |index| index == 1, |_| false);
+        assert_eq!(cut, 2, "前面没有 cluster 可拉时，只能把标点收进当前行");
+
+        let cut = adjust_kinsoku_boundary(0, 2, 5, |_| false, |index| index == 1);
+        assert_eq!(cut, 1, "开启标点不能留在行尾");
+    }
+
+    #[test]
+    fn kinsoku_crosses_consecutive_forbidden_clusters() {
+        let cut = adjust_kinsoku_boundary(0, 1, 3, |index| index >= 1, |_| false);
+        assert_eq!(cut, 3, "连续收尾标点必须整段跨过，不能只挪一格");
+
+        let cut = adjust_kinsoku_boundary(0, 3, 5, |_| false, |index| index == 1 || index == 2);
+        assert_eq!(cut, 1, "连续开启标点必须整段拉回下一行");
+    }
+
+    #[test]
+    fn kinsoku_consecutive_punctuation_never_starts_a_line() {
+        for text in ["中，，", "中， ，"] {
+            let out = wrap(text, 10.0, mono);
+            let lines = texts(&out);
+            assert!(
+                lines.iter().all(|line| !line.is_empty()),
+                "{text:?} 不能制造空行：{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !crate::wrap::line_starts_forbidden(line)),
+                "{text:?} 在极窄宽下仍把禁则标点放到行首：{lines:?}"
+            );
+            let joined: String = lines.concat();
+            let strip = |s: &str| {
+                s.chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>()
+            };
+            assert_eq!(
+                strip(&joined),
+                strip(text),
+                "{text:?} 的禁则调整不得复制或吞字"
+            );
+        }
+    }
+
+    #[test]
+    fn kinsoku_always_advances_without_passing_limit() {
+        let cut = adjust_kinsoku_boundary(2, 3, 4, |_| true, |_| true);
+        assert!(
+            (2..=4).contains(&cut) && cut > 2,
+            "必须前进且不越 limit：{cut}"
+        );
+
+        let cut = adjust_kinsoku_boundary(2, 2, 4, |_| true, |_| true);
+        assert_eq!(cut, 3, "零宽候选也必须落到 start 之后");
     }
 
     #[test]

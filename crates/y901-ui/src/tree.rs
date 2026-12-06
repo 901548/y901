@@ -3,12 +3,12 @@
 //! 这层是自动化友好的核心：外部只能通过 id 操作节点，
 //! 拿到的矩形与语义与实际渲染完全一致（同一棵树算出来的）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::fasthash::{fast_map, FastMap};
 use web_time::Instant;
 
-use crate::event::{EventPhase, PointerCapture};
+use crate::event::{EventPhase, MouseButton, PointerCapture};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Pos, Rect, Size};
 use crate::widget::{
@@ -55,6 +55,86 @@ impl NodeInfo {
         for c in &self.children {
             c.walk(f);
         }
+    }
+}
+
+/// 单次调试查询最多返回的节点数。
+///
+/// 查询在 UI 线程的帧边界执行；无上限的 `usize::MAX` 会让一个调试请求
+/// 遍历整棵大树并分配同样多的引用，直接拖住渲染。4096 足够调试工具分页使用，
+/// 同时把单帧工作量限制在可预期范围内。
+pub const DEBUG_QUERY_MAX_LIMIT: usize = 4096;
+
+/// 单次调试查询最多访问的节点数（含未命中节点）。
+///
+/// `DEBUG_QUERY_MAX_LIMIT` 只限制**返回数量**：一个“匹配很少但树很大”的
+/// 选择器仍可能遍历整棵树。该预算把帧边界上的遍历成本也封顶；达到预算后
+/// 查询返回已遍历前缀的命中结果，不报错。
+pub const DEBUG_QUERY_MAX_VISITED: usize = 16_384;
+
+/// 调试查询命中的节点来源。
+///
+/// `popups` 的 `z_index` 是**打开浮层**在开启顺序中的序号：`0` 是最底层，
+/// 数值越大越靠上。它不是平台原生表面索引，也不会为关闭但仍保留到下一次
+/// 输入 sweep 的浮层占位。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DebugNodeOrigin {
+    /// 主控件树。
+    Main,
+    /// 打开的浮层树。
+    Popup {
+        /// 浮层根控件 id。
+        id: String,
+        /// 打开浮层中的 z-order，`0` 为最底层。
+        z_index: u32,
+    },
+}
+
+/// 调试查询返回的最小节点引用。
+///
+/// 刻意**不包含** `label` / `value` / `description` / `state` / `props`。
+/// 这些字段可能包含业务载荷；需要完整视图时使用 `UiTree::snapshot_json()`，
+/// 该入口复用既有敏感字段脱敏规则。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugNodeRef {
+    /// 节点 id。
+    pub id: String,
+    /// 节点角色名。
+    pub role: String,
+    /// 布局后的矩形。
+    pub rect: Rect,
+    /// 是否持有键盘焦点。
+    pub focused: bool,
+    /// 是否敏感。无载荷字段，因此不会旁路暴露值。
+    pub sensitive: bool,
+    /// 节点来自主树还是某个打开浮层。
+    pub origin: DebugNodeOrigin,
+}
+
+impl DebugNodeRef {
+    /// 序列化为稳定、仅含引用信息的 JSON。
+    pub fn to_json(&self) -> crate::json::Json {
+        let origin = match &self.origin {
+            DebugNodeOrigin::Main => crate::json::Json::obj().set("kind", "main"),
+            DebugNodeOrigin::Popup { id, z_index } => crate::json::Json::obj()
+                .set("kind", "popup")
+                .set("id", id.clone())
+                .set("z", *z_index),
+        };
+        crate::json::Json::obj()
+            .set("id", self.id.clone())
+            .set("role", self.role.clone())
+            .set(
+                "rect",
+                crate::json::Json::obj()
+                    .set("x", self.rect.x)
+                    .set("y", self.rect.y)
+                    .set("w", self.rect.w)
+                    .set("h", self.rect.h),
+            )
+            .set("focused", self.focused)
+            .set("sensitive", self.sensitive)
+            .set("origin", origin)
     }
 }
 
@@ -307,6 +387,119 @@ pub struct NativePopupSurface {
     pub rect: Rect,
 }
 
+/// 键盘与 IME 的唯一所有者。
+///
+/// 一个窗口同一时刻只允许主窗口或一个浮层持有键盘/IME 所有权；平台层不得
+/// 根据自己观察到的窗口焦点反推这个值。
+///
+/// 该值反映**实际焦点控件**所属的 owner，不保证等于栈顶浮层：例如上层
+/// Tooltip 没有可聚焦内容时，焦点仍可能留在下层 popup 或主窗口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PopupFocusOwner {
+    /// 主窗口拥有键盘与 IME。
+    Main,
+    /// 指定 id 的浮层拥有键盘与 IME。
+    Popup(String),
+}
+
+/// 指针捕获的唯一所有者。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PopupPointerOwner {
+    /// 主窗口拥有指针捕获，或当前没有捕获。
+    Main,
+    /// 指定 id 的浮层拥有指针捕获。
+    Popup(String),
+    /// 树记录的捕获已失效，平台应释放自己的捕获并清理半完成手势。
+    Lost,
+}
+
+/// IME 候选点所属的坐标空间与位置。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopupImeAnchor {
+    /// 候选点所属的键盘/IME 所有者。
+    ///
+    /// 发布时该值必须与 [`NativePopupStack::focus_owner`] 相同；候选点不能
+    /// 指向一个没有键盘/IME 所有权的非焦点弹层。
+    pub owner: PopupFocusOwner,
+    /// 候选点矩形，使用所有者自己的客户区坐标；当前仅携带退化点。
+    pub rect: Rect,
+}
+
+/// 一个参与诊断的可见浮层。
+///
+/// `z_index` 与 [`NativePopupStack::layers`] 的下标严格一致，平台应按该顺序
+/// 从底到顶理解层级，不能通过枚举平台窗口反推顺序。
+///
+/// **出现在这里不等于需要原生表面。** 布局阶段可能选中从某个越界层到栈顶的
+/// 连续后缀；只有 `native == true` 的层由平台托管，其余层仍是诊断用的
+/// 窗口内 Overlay。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativePopupLayer {
+    /// 浮层 id（即内部控件 id）。
+    pub id: String,
+    /// 浮层在主窗口客户区坐标系里的完整矩形，允许超出客户区。
+    pub rect: Rect,
+    /// 触发控件在主窗口客户区坐标系里的矩形。
+    pub anchor: Rect,
+    /// 从底到顶的显式层号，等于该层在栈中的下标。
+    pub z_index: u32,
+    /// 该层是否为模态浮层。
+    pub modal: bool,
+    /// 该层内是否至少有一个打开且可聚焦的控件。
+    pub wants_focus: bool,
+    /// 布局阶段是否决定由平台原生表面托管该层。
+    ///
+    /// 为 `true` 的层必须在快照里形成连续后缀；平台不得再读
+    /// [`Popup::is_native`] 重新推导。
+    pub native: bool,
+}
+
+/// 一次原生浮层栈快照。
+///
+/// 快照只由 [`UiTree`] 生成，平台后端只能消费它，不能维护第二份浮层顺序、
+/// 焦点或 IME 事实源。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativePopupStack {
+    /// 内容代号。仅当栈内容、顺序、几何或所有权发生变化时递增。
+    pub generation: u64,
+    /// 从底到顶排列的可见浮层诊断栈。
+    ///
+    /// 包含所有打开且已有非空矩形的 popup，不只包含原生层。每层带显式
+    /// `native` 标志；平台只能托管该标志为 `true` 的连续后缀。
+    pub layers: Vec<NativePopupLayer>,
+    /// 当前键盘与 IME 所有者。
+    ///
+    /// 这是实际焦点控件所属的 owner，**不保证是栈顶**。平台不得假设
+    /// `focus_owner == layers.last().id`，也不得因此改变树内焦点语义。
+    pub focus_owner: PopupFocusOwner,
+    /// 当前指针捕获所有者。
+    pub pointer_owner: PopupPointerOwner,
+    /// 当前 IME 候选点；没有待处理候选点时为 `None`。
+    pub ime_anchor: Option<PopupImeAnchor>,
+    /// 是否存在打开且可见的模态浮层。
+    ///
+    /// P1b 后端看到该值为 `true` 时必须把**整栈**回退到窗口内 Overlay，
+    /// 不得创建一部分原生表面。
+    pub modal_present: bool,
+}
+
+/// P1b 允许考虑原生托管的可见浮层上限。
+///
+/// 可见（打开且测量后非空）浮层超过该数量时，布局会把整栈的 `native`
+/// 标志清掉、主窗口继续绘制全部 Overlay；[`UiTree::native_popup_stack`]
+/// 同时失败闭合并返回 `None`，后端不得创建部分表面。
+pub const MAX_NATIVE_POPUP_LAYERS: usize = 8;
+
+/// 用于 generation 比较的快照内容（不含 generation 自己）。
+#[derive(Clone, Debug, PartialEq)]
+struct NativePopupStackState {
+    layers: Vec<NativePopupLayer>,
+    focus_owner: PopupFocusOwner,
+    pointer_owner: PopupPointerOwner,
+    ime_anchor: Option<PopupImeAnchor>,
+    modal_present: bool,
+}
+
 /// 挂在 Overlay 层的浮层（菜单/Tooltip/弹窗都用它）。
 ///
 /// 为什么不直接当普通子节点：普通子节点会继承父链的 `push_clip`
@@ -327,6 +520,44 @@ pub struct Popup {
     native: bool,
     /// 弹出前的焦点（关闭时还回去）。
     prev_focus: Option<String>,
+}
+
+/// 焦点变更事务中延迟的浮层关闭。
+///
+/// `already_blurred` 记录本次事务里已经收到过 `Focus(false)` 的焦点控件。
+/// 如果焦点变更被 veto、旧焦点没有被换掉，延迟关闭不能再派发一次失焦。
+struct DeferredPopupClose {
+    id: String,
+    already_blurred: Option<String>,
+}
+
+/// 指针捕获的归属。浮层不在主树路径里，必须单独保存 popup id。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CaptureOwner {
+    Main,
+    Popup(String),
+}
+
+/// 一次指针捕获的完整状态。
+///
+/// `path` 分别相对主树根或浮层根；`target` 用于校验路径没有因布局增删指向邻居。
+#[derive(Clone, Debug)]
+struct CaptureState {
+    owner: CaptureOwner,
+    target: String,
+    path: Vec<usize>,
+    button: Option<MouseButton>,
+}
+
+/// 平台尚未确认的一次失效捕获。
+///
+/// snapshot 每次查询都必须复用同一个 epoch，直到后端显式 ack；否则调用方
+/// 先做 debug/render 查询就会把真正的帧边界 Lost 消费掉。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingPointerCaptureLoss {
+    epoch: u64,
+    owner: CaptureOwner,
+    target: String,
 }
 
 impl Popup {
@@ -372,6 +603,57 @@ pub struct NodeData {
     /// 墨迹边距（`Widget::ink_overflow` 的结果，拿不到时退回树级常数）。
     pub ink: f32,
 }
+
+/// 显式开启后的调试 trace 容量。
+const DEBUG_TRACE_CAPACITY: usize = 128;
+
+#[derive(Debug)]
+struct DebugTraceEntry {
+    sequence: u64,
+    category: &'static str,
+    target: Option<String>,
+    action_name: Option<String>,
+    result: EventResult,
+    command_count: usize,
+    focus_before: Option<String>,
+    focus_after: Option<String>,
+}
+
+#[derive(Debug)]
+struct DebugTraceState {
+    entries: VecDeque<DebugTraceEntry>,
+    capacity: usize,
+    next_sequence: u64,
+    dropped: u64,
+}
+
+impl DebugTraceState {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(DEBUG_TRACE_CAPACITY),
+            capacity: DEBUG_TRACE_CAPACITY,
+            next_sequence: 0,
+            dropped: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.next_sequence = 0;
+        self.dropped = 0;
+    }
+
+    fn push(&mut self, mut entry: DebugTraceEntry) {
+        if self.entries.len() == self.capacity {
+            self.entries.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        entry.sequence = self.next_sequence;
+        self.entries.push_back(entry);
+    }
+}
+
 /// UI 树：持有根节点、索引、焦点、脏区、浮层与动画。**所有状态变更都从这里发起**，组件本身不持有跨帧状态。
 pub struct UiTree {
     /// 待释放的纹理（卸载时收集，下一帧渲染时交给后端）。
@@ -401,6 +683,16 @@ pub struct UiTree {
     popups: Vec<Popup>,
     /// 浮层宿主策略；默认窗口内，平台可按需切换为原生表面。
     popup_hosting: PopupHosting,
+    /// 原生浮层栈的内容代号。
+    native_popup_stack_generation: u64,
+    /// 上一次原生浮层栈快照内容，用于稳定 generation 差分。
+    last_native_popup_stack: Option<NativePopupStackState>,
+    /// 上一次原生快照里发布的失效捕获 epoch（用于 generation 差分）。
+    last_native_pointer_capture_loss_epoch: Option<u64>,
+    /// 当前待平台确认的失效捕获；`native_popup_stack` 只发布、不清除。
+    pending_pointer_capture_loss: Option<PendingPointerCaptureLoss>,
+    /// 失效捕获 epoch；每次出现新的失效捕获才递增，重复查询保持稳定。
+    pointer_capture_loss_epoch: u64,
     focus: Option<String>,
     viewport: Size,
     /// **节点索引表**：`缓存键 → (矩形, 墨迹边距)`。
@@ -420,16 +712,18 @@ pub struct UiTree {
     dirty: DirtyRegion,
     /// 框架统一维护的悬停节点。
     hovered: Option<String>,
-    /// 指针捕获目标：按住期间所有 MouseMove/MouseUp 都强制给它。
-    captured_pointer: Option<String>,
+    /// 指针捕获：owner 决定路径相对主树还是浮层。
+    capture: Option<CaptureState>,
+    /// 非模态浮层点外关闭后，吞掉配对 MouseUp，避免穿透背景。
+    dismiss_guard: Option<MouseButton>,
+    /// 当前按住按钮；捕获请求发生在 MouseDown 时用它记录按钮。
+    pointer_button: Option<MouseButton>,
     /// 绘制/命中顺序（按层稳定排序）。
     paint_order: Vec<PaintEntry>,
     /// 最上层 Modal 的路径（焦点作用域 + 点击吞噬判定）。
     modal_root: Option<Vec<usize>>,
     /// 焦点节点路径缓存（键盘事件零分配）。
     focus_path: Option<Vec<usize>>,
-    /// 捕获节点的路径缓存。
-    captured_path: Option<Vec<usize>>,
     /// 复用的事件路径缓冲，避免每次鼠标移动都分配。
     path_buf: Vec<usize>,
     /// 复用的 `EventCtx::target` 缓冲。
@@ -440,8 +734,16 @@ pub struct UiTree {
     focus_buf: Option<String>,
     /// 组件请求的 IME 候选窗位置（应用层取走后清空）。
     pending_ime: Option<Pos>,
+    /// 最近一次 `pending_ime` 属于主窗口还是哪个浮层。
+    pending_ime_owner: Option<PopupFocusOwner>,
     /// 焦点变更重入保护。
     in_focus_change: bool,
+    /// 焦点事件里请求的浮层关闭；等焦点提交后才能安全拆树。
+    deferred_popup_closes: Vec<DeferredPopupClose>,
+    /// 焦点事件里请求的新浮层；等焦点提交后再构造和挂载。
+    deferred_popup_requests: Vec<crate::widget::PopupRequest>,
+    /// 避免延迟浮层操作在嵌套焦点事务中递归重入。
+    flushing_popup_ops: bool,
     /// Tab 遍历顺序（前序、只含 focusable，受 Modal 作用域限制）。
     focus_order: Vec<Vec<usize>>,
     /// 语义订阅（RPC push）。
@@ -469,6 +771,8 @@ pub struct UiTree {
     rev: HashMap<String, u64>,
     /// 待检查语义的节点：dispatch 触及的 + Signal 失效的。
     pending_semantic: std::collections::HashSet<String>,
+    /// 默认关闭的调试 trace；`None` 保证关闭热路径不分配。
+    debug_trace: Option<DebugTraceState>,
 }
 
 /// 一个活动中的动画项。
@@ -614,6 +918,11 @@ impl UiTree {
             root,
             popups: Vec::new(),
             popup_hosting: PopupHosting::InWindow,
+            native_popup_stack_generation: 0,
+            last_native_popup_stack: None,
+            last_native_pointer_capture_loss_epoch: None,
+            pending_pointer_capture_loss: None,
+            pointer_capture_loss_epoch: 0,
             focus: None,
             viewport: Size::ZERO,
             nodes: fast_map(),
@@ -623,16 +932,21 @@ impl UiTree {
             // 首帧必须整窗绘制
             dirty: DirtyRegion::full(),
             hovered: None,
-            captured_pointer: None,
+            capture: None,
+            dismiss_guard: None,
+            pointer_button: None,
             paint_order: Vec::new(),
             modal_root: None,
             focus_path: None,
-            captured_path: None,
             path_buf: Vec::new(),
             target_buf: String::new(),
             focus_buf: None,
             pending_ime: None,
+            pending_ime_owner: None,
             in_focus_change: false,
+            deferred_popup_closes: Vec::new(),
+            deferred_popup_requests: Vec::new(),
+            flushing_popup_ops: false,
             focus_order: Vec::new(),
             subscriptions: Vec::new(),
             invalidation_queue: crate::signal::Invalidation::new(),
@@ -645,6 +959,7 @@ impl UiTree {
             last_semantic: HashMap::new(),
             rev: HashMap::new(),
             pending_semantic: std::collections::HashSet::new(),
+            debug_trace: None,
         };
 
         // 初始树也要触发 on_mount：bind() 的 Signal 才能自动订阅
@@ -674,6 +989,36 @@ impl UiTree {
     /// 会遍历并序列化每个节点，不适合高频轮询，这个计数只读索引长度。
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// 返回主树与所有浮层中重复出现的 Widget id。
+    ///
+    /// 顺序按首次发现去重，便于日志直接阅读。正常情况下应为空；
+    /// `add_node` / `insert_node` / `open_popup` / `open_modal_popup` 会拒绝
+    /// 会制造新冲突的子树。初始根树和 `root_mut()` 可以绕过这些入口，
+    /// 因此开发者诊断面板可调用本方法检查现有冲突。
+    pub fn duplicate_ids(&self) -> Vec<String> {
+        fn walk(
+            node: &dyn Widget,
+            seen: &mut std::collections::HashSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            let id = node.id();
+            if !seen.insert(id.to_string()) && !out.iter().any(|known| known == id) {
+                out.push(id.to_string());
+            }
+            for child in node.children() {
+                walk(child.as_ref(), seen, out);
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        walk(self.root.as_ref(), &mut seen, &mut out);
+        for popup in &self.popups {
+            walk(popup.widget.as_ref(), &mut seen, &mut out);
+        }
+        out
     }
 
     /// 当前帧的脏区快照。
@@ -754,7 +1099,10 @@ impl UiTree {
     /// 浮层内部的可聚焦控件 id（前序，与树内 `rebuild_focus_order` 同一契约）。
     fn popup_focus_ids(popup: &Popup) -> Vec<String> {
         fn walk(node: &dyn Widget, out: &mut Vec<String>) {
-            if node.is_open() && node.focusable() && !node.is_disabled() {
+            if !node.is_open() {
+                return;
+            }
+            if node.focusable() && !node.is_disabled() {
                 out.push(node.id().to_string());
             }
             for c in node.children() {
@@ -764,6 +1112,55 @@ impl UiTree {
         let mut out = Vec::new();
         walk(popup.widget.as_ref(), &mut out);
         out
+    }
+
+    /// 浮层内是否至少有一个打开且可聚焦的控件。
+    fn popup_wants_focus(popup: &Popup) -> bool {
+        fn walk(node: &dyn Widget) -> bool {
+            if !node.is_open() {
+                return false;
+            }
+            (node.focusable() && !node.is_disabled())
+                || node.children().iter().any(|child| walk(child.as_ref()))
+        }
+        walk(popup.widget.as_ref())
+    }
+
+    /// 浮层内某 id 当前是否可作为焦点目标。
+    fn popup_target_is_focusable(popup: &Popup, id: &str) -> bool {
+        let root = popup.widget.as_ref();
+        let Some(path) = find_path_in(root, id) else {
+            return false;
+        };
+        if !path_is_open_in(root, &path) {
+            return false;
+        }
+        node_at_path_in(root, &path).is_some_and(|node| node.focusable() && !node.is_disabled())
+    }
+
+    /// 主树或浮层里的 id 当前是否可作为焦点目标。
+    fn target_is_focusable(&self, id: &str) -> bool {
+        if let Some(path) = self.find_path(id) {
+            return path_is_open_in(self.root.as_ref(), &path)
+                && self
+                    .node_at_ref(&path)
+                    .is_some_and(|node| node.focusable() && !node.is_disabled());
+        }
+        self.popup_index_of(id)
+            .is_some_and(|index| Self::popup_target_is_focusable(&self.popups[index], id))
+    }
+
+    /// 作用域子树里的可聚焦 id（前序；关闭子树和禁用节点跳过）。
+    fn focusable_ids_in_scope(&self, scope: &[usize]) -> Vec<String> {
+        self.node_at_ref(scope)
+            .map(focusable_ids)
+            .unwrap_or_default()
+    }
+
+    /// 不进入浮层栈的背景焦点候选；用于 `prev_focus` 失效后的安全重接。
+    fn first_background_focus_target(&self) -> Option<String> {
+        let scope = self.modal_root.clone().unwrap_or_default();
+        self.focusable_ids_in_scope(&scope).into_iter().next()
     }
 
     /// 某个 id 是否属于浯层（返回浯层下标）。
@@ -779,21 +1176,245 @@ impl UiTree {
             .position(|p| contains(p.widget.as_ref(), id))
     }
 
+    /// 当前最上层的**打开中**模态浮层下标（没有则 `None`）。
+    ///
+    /// 关闭中的浮层（`widget.is_open() == false`）仍在 `popups` 里等待
+    /// 拆除，但它不能继续拦截输入或充当模态作用域。
+    fn top_modal_popup_index(&self) -> Option<usize> {
+        self.popups
+            .iter()
+            .rposition(|popup| popup.modal && popup.widget.is_open())
+    }
+
+    /// 当前最上层的可见 popup：打开且已有非空矩形。
+    ///
+    /// 原生栈快照、native 布局选择和 popup 指针捕获必须共用这条“可见性”
+    /// 定义，否则零矩形或隐藏层的存在会让不同消费者得出不同栈顶。
+    fn topmost_visible_popup(&self) -> Option<&Popup> {
+        self.popups
+            .iter()
+            .rev()
+            .find(|popup| popup.widget.is_open() && !popup.rect.is_empty())
+    }
+
+    /// 某个 id 是否属于**打开中**的浮层。
+    ///
+    /// `popup_index_of` 故意仍包含关闭中的浮层：关闭、焦点恢复和
+    /// `prev_focus` 重接需要找到它们。输入路由必须使用本方法。
+    fn open_popup_index_of(&self, id: &str) -> Option<usize> {
+        self.popup_index_of(id)
+            .filter(|&index| self.popups[index].widget.is_open())
+    }
+
+    /// 解析一次捕获请求。主树优先，其次才是打开中的浮层。
+    fn resolve_capture(&self, id: &str) -> Option<CaptureState> {
+        if let Some(path) = self.find_path(id) {
+            if path_is_open_in(self.root.as_ref(), &path) {
+                return Some(CaptureState {
+                    owner: CaptureOwner::Main,
+                    target: id.to_string(),
+                    path,
+                    button: self.pointer_button,
+                });
+            }
+            return None;
+        }
+
+        let index = self.open_popup_index_of(id)?;
+        let popup = &self.popups[index];
+        let path = find_path_in(popup.widget.as_ref(), id)?;
+        if !path_is_open_in(popup.widget.as_ref(), &path) {
+            return None;
+        }
+        Some(CaptureState {
+            owner: CaptureOwner::Popup(popup.id.clone()),
+            target: id.to_string(),
+            path,
+            button: self.pointer_button,
+        })
+    }
+
+    /// 捕获是否仍有效。路径和 id 必须同时匹配，防止布局增删后指向邻居。
+    fn capture_is_valid(&self, cap: &CaptureState) -> bool {
+        match &cap.owner {
+            CaptureOwner::Main => {
+                if self.has_modal_popup() {
+                    return false;
+                }
+                if let Some(scope) = self.modal_root.as_ref() {
+                    if !cap.path.starts_with(scope) {
+                        return false;
+                    }
+                }
+                path_is_open_in(self.root.as_ref(), &cap.path)
+                    && node_at_path_in(self.root.as_ref(), &cap.path)
+                        .is_some_and(|node| node.id() == cap.target)
+            }
+            CaptureOwner::Popup(id) => {
+                if self.top_modal_popup_index().is_some() {
+                    return false;
+                }
+                let Some(index) = self
+                    .popups
+                    .iter()
+                    .position(|popup| popup.id == *id && popup.widget.is_open())
+                else {
+                    return false;
+                };
+                if self.popups[index].rect.is_empty()
+                    || self
+                        .topmost_visible_popup()
+                        .is_none_or(|top| top.id.as_str() != id.as_str())
+                {
+                    return false;
+                }
+                let popup = &self.popups[index];
+                path_is_open_in(popup.widget.as_ref(), &cap.path)
+                    && node_at_path_in(popup.widget.as_ref(), &cap.path)
+                        .is_some_and(|node| node.id() == cap.target)
+            }
+        }
+    }
+
+    /// 清空捕获，不通知控件。用于正常 MouseUp/显式 release。
+    fn clear_pointer_capture(&mut self) {
+        self.capture = None;
+    }
+
+    /// 清空捕获并通知仍存活的目标：关闭浮层、卸载节点、非法捕获回收都走这里。
+    fn clear_pointer_capture_lost(&mut self) {
+        self.pending_pointer_capture_loss = None;
+        let Some(cap) = self.capture.take() else {
+            return;
+        };
+        match &cap.owner {
+            CaptureOwner::Main => {
+                if let Some(path) = self.find_path(&cap.target) {
+                    if let Some(node) = self.node_at_mut(&path) {
+                        if node.id() == cap.target {
+                            node.pointer_capture_lost();
+                        }
+                    }
+                }
+            }
+            CaptureOwner::Popup(id) => {
+                let Some(index) = self.popups.iter().position(|popup| popup.id == *id) else {
+                    return;
+                };
+                if let Some(node) = find_in_mut(self.popups[index].widget.as_mut(), &cap.target) {
+                    node.pointer_capture_lost();
+                }
+            }
+        }
+    }
+
+    /// 清空 hover 并沿现有 MouseLeave 路径通知旧目标及祖先。
+    fn clear_hover_with_leave(&mut self) {
+        let Some(old_id) = self.hovered.take() else {
+            return;
+        };
+        self.invalidate(&old_id);
+        self.dispatch_hover_leave(&old_id);
+    }
+
+    /// 从旧 hover 目标向根逐层派发 MouseLeave；与 MouseMove 的切换路径共用。
+    /// `k = 0` 是根节点，不能省略，否则"包装型控件自己就是根"时收不到 Leave。
+    fn dispatch_hover_leave(&mut self, id: &str) {
+        if let Some(path) = self.find_path(id) {
+            for k in (0..=path.len()).rev() {
+                let _ = self.dispatch_target_only(&path[..k], &UiEvent::MouseLeave);
+            }
+        }
+    }
+
+    /// 布局重建后重新解析捕获路径；目标消失则按 lost 清理。
+    fn refresh_capture_after_layout(&mut self) {
+        let Some(mut cap) = self.capture.clone() else {
+            return;
+        };
+        let path = match &cap.owner {
+            CaptureOwner::Main => self.find_path(&cap.target),
+            CaptureOwner::Popup(id) => self
+                .popups
+                .iter()
+                .find(|popup| popup.id == *id && popup.widget.is_open())
+                .and_then(|popup| find_path_in(popup.widget.as_ref(), &cap.target)),
+        };
+        let Some(path) = path else {
+            self.clear_pointer_capture_lost();
+            return;
+        };
+        cap.path = path;
+        if !self.capture_is_valid(&cap) {
+            self.clear_pointer_capture_lost();
+            return;
+        }
+        self.capture = Some(cap);
+    }
+
+    /// 关闭浮层前通知其内部的捕获目标。必须在移除控件前调用。
+    fn notify_popup_capture_lost(&mut self, popup_id: &str) {
+        let owns = self
+            .capture
+            .as_ref()
+            .is_some_and(|cap| matches!(&cap.owner, CaptureOwner::Popup(id) if id == popup_id));
+        if !owns {
+            return;
+        }
+        let Some(cap) = self.capture.take() else {
+            return;
+        };
+        let Some(index) = self.popups.iter().position(|popup| popup.id == popup_id) else {
+            return;
+        };
+        if let Some(node) = find_in_mut(self.popups[index].widget.as_mut(), &cap.target) {
+            node.pointer_capture_lost();
+        }
+    }
+
+    /// 关闭操作收尾：模态切换或捕获目标失效时，最后再清一次。
+    fn sanitize_capture_after_close(&mut self, closed_id: &str, was_modal: bool) {
+        let Some(cap) = self.capture.clone() else {
+            return;
+        };
+        let invalid = match &cap.owner {
+            CaptureOwner::Popup(id) => id == closed_id || !self.capture_is_valid(&cap),
+            CaptureOwner::Main => was_modal || !self.capture_is_valid(&cap),
+        };
+        if invalid {
+            self.clear_pointer_capture_lost();
+        }
+    }
+
+    /// 输入入口的兜底：`is_open=false` 的浮层按正常关闭路径拆除。
+    fn sweep_closed_popups(&mut self) {
+        let ids: Vec<String> = self
+            .popups
+            .iter()
+            .filter(|popup| !popup.widget.is_open())
+            .map(|popup| popup.id.clone())
+            .collect();
+        for id in ids {
+            self.close_popup(&id);
+        }
+    }
+
     /// 当前最上层的模态浯层（没有则 `None`）。
     ///
     /// 用途：调用方判断"现在是否处于模态态"（例如决定是否屏蔽快捷键）。
     pub fn modal_popup(&self) -> Option<&Popup> {
-        self.popups.iter().rev().find(|p| p.modal)
+        self.top_modal_popup_index()
+            .and_then(|index| self.popups.get(index))
     }
 
     /// 在模态浯层内循环焦点（Tab / Shift+Tab）。
     ///
     /// 返回：`true` = 已在浯层内移动焦点（上层应吃掉这次 Tab）。
     pub fn focus_next_in_modal(&mut self, delta: i32) -> bool {
-        let Some(popup) = self.popups.iter().rev().find(|p| p.modal) else {
+        let Some(index) = self.top_modal_popup_index() else {
             return false;
         };
-        let ids = Self::popup_focus_ids(popup);
+        let ids = Self::popup_focus_ids(&self.popups[index]);
         if ids.is_empty() {
             return false;
         }
@@ -858,11 +1479,19 @@ impl UiTree {
         self.push_popup(widget, anchor, true)
     }
 
-    fn push_popup(&mut self, widget: Box<dyn Widget>, anchor: Rect, modal: bool) -> bool {
+    fn push_popup(&mut self, mut widget: Box<dyn Widget>, anchor: Rect, modal: bool) -> bool {
         let id = widget.id().to_string();
         if self.popups.iter().any(|p| p.id == id) {
             return false;
         }
+        if self.subtree_has_id_conflict(widget.as_ref()) {
+            eprintln!("[y901] open_popup: duplicate id `{id}` rejected");
+            return false;
+        }
+        let invalidation = self.invalidation_queue.clone();
+        mount_recursive(widget.as_mut(), &invalidation);
+        // 新浮层会改变指针的直接命中层；旧捕获不能继续越过它。
+        self.clear_pointer_capture_lost();
         // 记下弹出前的焦点：关闭时要还回去（否则键盘用户会"丢失焦点"）。
         let prev_focus = self.focus.clone();
         self.popups.push(Popup {
@@ -912,13 +1541,21 @@ impl UiTree {
     }
 
     /// 关闭指定浮层（不存在返回 `false`）。
-    /// 取树内节点的可变引用（按具体类型）。
+    /// 取树内或浮层节点的可变引用（按具体类型）。
     ///
-    /// 与 [`UiTree::popup_as_mut`] 同理：用于测试与诊断驱动具体控件；类型不对返回 `None`。
+    /// 主树找不到时会继续搜索浮层，顺序与 [`UiTree::node_semantics`] 一致；
+    /// 用于测试、诊断与需要按类型更新浮层内控件的控制器。类型不对返回 `None`。
     pub fn node_as_mut<T: 'static>(&mut self, id: &str) -> Option<&mut T> {
-        let path = self.find_path(id)?;
-        let node = self.node_at_mut(&path)?;
-        node.as_any_mut()?.downcast_mut::<T>()
+        if let Some(path) = self.find_path(id) {
+            let node = self.node_at_mut(&path)?;
+            return node.as_any_mut()?.downcast_mut::<T>();
+        }
+        for popup in self.popups.iter_mut().rev() {
+            if let Some(node) = find_in_mut(popup.widget.as_mut(), id) {
+                return node.as_any_mut()?.downcast_mut::<T>();
+            }
+        }
+        None
     }
 
     /// 取浮层里控件的可变引用（按具体类型）。
@@ -932,14 +1569,82 @@ impl UiTree {
 
     /// 关闭指定浮层；不存在返回 `false`（不 panic）。控件应通过 `EventCtx::request_close_popup` 调用，让关闭发生在分发结束后。
     pub fn close_popup(&mut self, id: &str) -> bool {
+        if self.in_focus_change {
+            if !self.popups.iter().any(|popup| popup.id() == id) {
+                return false;
+            }
+            self.deferred_popup_closes.push(DeferredPopupClose {
+                id: id.to_string(),
+                // 旧焦点已经在当前焦点事务里收到过 Focus(false)。若事务被
+                // veto、焦点没有换掉，延迟关闭不能再重复派发一次失焦。
+                already_blurred: self.focus.clone(),
+            });
+            return true;
+        }
+        self.close_popup_now(id, None)
+    }
+
+    fn close_popup_now(&mut self, id: &str, already_blurred: Option<&str>) -> bool {
         let Some(pos) = self.popups.iter().position(|p| p.id() == id) else {
             return false;
         };
+        // 可见层集合和 modal 状态变化会重新决定唯一的 native 槽位。
+        // 关闭后必须重排，否则从“整栈 Overlay”切回“顶层 native”要等
+        // 下一次无关布局才发生。
+        self.layout_requested = true;
         let rect = self.popups[pos].rect;
         let was_modal = self.popups[pos].modal;
         let prev = self.popups[pos].prev_focus.clone();
-        self.popups.remove(pos);
-        self.restore_focus(prev);
+        let had_focus = self.blur_focused_popup(pos, already_blurred);
+
+        // 失焦通知可能再次提交候选点；它们仍指向即将拆除的层，必须丢弃。
+        self.clear_pending_ime_for_popup(id);
+        // 失焦处理器可能再次请求捕获；在控件被移除前通知并收回该浮层捕获。
+        self.notify_popup_capture_lost(id);
+
+        // 其他浮层的 `prev_focus` 可能指向这个浮层里的控件。先保留
+        // 被删浮层，才能判断哪些引用需要重接；否则之后关闭上层浮层时
+        // 会恢复到一个已经不存在的 id，焦点永久丢失。
+        let removed = self.popups.remove(pos);
+        // `prev_focus` 也可能直接指向浮层根 id（根控件可聚焦时），不只
+        // 是它的后代；两种引用都必须视为“指向被删浮层”。
+        let fallback = prev
+            .clone()
+            .filter(|target| !popup_contains_target(&removed, target))
+            .filter(|target| self.target_is_focusable(target));
+        let needs_rebase = self.popups.iter().any(|popup| {
+            popup
+                .prev_focus
+                .as_deref()
+                .is_some_and(|target| popup_contains_target(&removed, target))
+        });
+        let fallback = if fallback.is_none() && needs_rebase {
+            self.first_background_focus_target()
+        } else {
+            fallback
+        };
+        for popup in &mut self.popups {
+            let points_into_removed = popup
+                .prev_focus
+                .as_deref()
+                .is_some_and(|target| popup_contains_target(&removed, target));
+            if points_into_removed {
+                popup.prev_focus = fallback.clone();
+            }
+        }
+
+        let removed_widget = removed.widget;
+        forget_recursive(removed_widget.as_ref(), self);
+        let mut releases = Vec::new();
+        unmount_recursive(removed_widget, &mut releases);
+        self.pending_texture_releases.extend(releases);
+
+        if had_focus {
+            self.restore_focus(prev);
+        }
+        // close→capture 顺序：blur/restore 里的 follow-up 可能重新安装捕获，
+        // 必须在所有关闭副作用结束后再清理一次，避免留下悬空状态。
+        self.sanitize_capture_after_close(id, was_modal);
         // **模态遮罩盖的是整个视口**（绘制时 `fill_rect(viewport, 55% 黑)`），
         // 只重绘浮层自身矩形会让遮罩残留在屏幕上，直到某次偶然的整窗刷新。
         if was_modal {
@@ -950,21 +1655,80 @@ impl UiTree {
         true
     }
 
+    /// 执行焦点事务中暂存的浮层关闭/打开请求。
+    ///
+    /// 焦点事件里的 `request_close_popup` / `request_popup` 不能在
+    /// `apply_focus_change` 提交焦点之前拆/建浮层，否则可能把即将提交的控件
+    /// 从树里移除。这里在焦点提交后统一执行，并把嵌套事务产生的请求留到下一轮。
+    fn flush_deferred_popup_ops(&mut self) {
+        if self.in_focus_change || self.flushing_popup_ops {
+            return;
+        }
+
+        self.flushing_popup_ops = true;
+        loop {
+            let closes = std::mem::take(&mut self.deferred_popup_closes);
+            let requests = std::mem::take(&mut self.deferred_popup_requests);
+            if closes.is_empty() && requests.is_empty() {
+                break;
+            }
+
+            for pending in closes {
+                self.close_popup_now(&pending.id, pending.already_blurred.as_deref());
+            }
+            for request in requests {
+                let widget = (request.factory)();
+                if request.modal {
+                    self.open_modal_popup(widget, request.anchor);
+                } else {
+                    self.open_popup(widget, request.anchor);
+                }
+            }
+        }
+        self.flushing_popup_ops = false;
+    }
+
     /// 关闭全部浮层，返回关了几个。
     pub fn close_all_popups(&mut self) -> usize {
         let n = self.popups.len();
+        if n > 0 {
+            self.layout_requested = true;
+        }
         // 最早弹出的那个记录了"弹出前的焦点"，它才是要还回去的目标。
         let restore = self.popups.first().and_then(|p| p.prev_focus.clone());
+        let focused_popup = self.focus.as_deref().and_then(|focus| {
+            self.popups
+                .iter()
+                .position(|p| find_in(p.widget.as_ref(), focus).is_some())
+        });
+        let had_focus = focused_popup
+            .map(|index| self.blur_focused_popup(index, None))
+            .unwrap_or(false);
+        // 所有浮层都将被移除；先通知捕获目标（此控件仍存活）。
+        self.clear_pointer_capture_lost();
+        if matches!(
+            self.pending_ime_owner.as_ref(),
+            Some(PopupFocusOwner::Popup(_))
+        ) {
+            self.clear_pending_ime();
+        }
         // 先收集再看（`drain` 持有 `self.popups` 的可变借用，期间不能调 `&mut self` 的方法）
         let mut was_modal = false;
-        let popped: Vec<Rect> = self
-            .popups
-            .drain(..)
+        let removed: Vec<Popup> = self.popups.drain(..).collect();
+        let popped: Vec<Rect> = removed
+            .iter()
             .map(|p| {
                 was_modal |= p.modal;
                 p.rect
             })
             .collect();
+        for popup in removed {
+            let widget = popup.widget;
+            forget_recursive(widget.as_ref(), self);
+            let mut releases = Vec::new();
+            unmount_recursive(widget, &mut releases);
+            self.pending_texture_releases.extend(releases);
+        }
         // 同 `close_popup`：关掉过模态浮层就必须整窗重绘（遮罩覆盖视口）。
         if was_modal {
             self.invalidate_all();
@@ -973,7 +1737,12 @@ impl UiTree {
                 self.add_dirty_rect(rect);
             }
         }
-        self.restore_focus(restore);
+        if had_focus {
+            self.restore_focus(restore);
+        }
+        // restore_focus 也可能派发 Focus 并请求新的捕获；关闭全部浮层后
+        // 这是新手势边界，不允许旧/新捕获继续存在。
+        self.clear_pointer_capture_lost();
         n
     }
 
@@ -994,6 +1763,13 @@ impl UiTree {
                 closed += 1;
             }
         }
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|cap| !self.capture_is_valid(cap))
+        {
+            self.clear_pointer_capture_lost();
+        }
         if closed > 0 {
             // 原生弹层的矩形通常有一部分在客户区外；整窗标脏既能清掉主窗口
             // 可能残留的旧 Overlay，也能保证下一次 render 进入同步/销毁表面路径。
@@ -1002,15 +1778,91 @@ impl UiTree {
         closed
     }
 
-    /// 关闭浮层后把焦点还给弹出前的控件（已不存在则不动）。
+    /// 关闭浮层后把焦点还给弹出前的控件；不可用时尝试同一作用域内的下一个候选。
     fn restore_focus(&mut self, prev: Option<String>) {
+        // 残留的模态浮层优先级最高：背景焦点绝不能越过它。
+        if let Some(index) = self
+            .popups
+            .iter()
+            .rposition(|p| p.modal && p.widget.is_open())
+        {
+            let mut candidates = Vec::new();
+            if let Some(id) = prev.as_deref() {
+                if Self::popup_target_is_focusable(&self.popups[index], id) {
+                    candidates.push(id.to_string());
+                }
+            }
+            for id in Self::popup_focus_ids(&self.popups[index]) {
+                if !candidates.iter().any(|candidate| candidate == &id) {
+                    candidates.push(id);
+                }
+            }
+            for target in candidates {
+                if self.set_focus(Some(target)) {
+                    return;
+                }
+            }
+            self.focus = None;
+            self.focus_path = None;
+            return;
+        }
+
+        // 主树里的模态子树同样构成焦点作用域。
+        if let Some(scope) = self.modal_root.clone() {
+            let mut candidates = Vec::new();
+            if let Some(id) = prev.as_deref() {
+                if let Some(path) = self.find_path(id) {
+                    if path.starts_with(scope.as_slice())
+                        && path_is_open_in(self.root.as_ref(), &path)
+                        && self
+                            .node_at_ref(&path)
+                            .is_some_and(|node| node.focusable() && !node.is_disabled())
+                    {
+                        candidates.push(id.to_string());
+                    }
+                }
+            }
+            for id in self.focusable_ids_in_scope(&scope) {
+                if !candidates.iter().any(|candidate| candidate == &id) {
+                    candidates.push(id);
+                }
+            }
+            for target in candidates {
+                if self.set_focus(Some(target)) {
+                    return;
+                }
+            }
+            self.focus = None;
+            self.focus_path = None;
+            return;
+        }
+
         if let Some(id) = prev {
-            if self.focus.as_deref() == Some(id.as_str()) {
+            if self.focus.as_deref() == Some(id.as_str()) && self.target_is_focusable(&id) {
                 return;
             }
-            // 目标可能仍在普通树里，也可能属于另一个尚未关闭的浮层。
-            if self.find_path(&id).is_some() || self.popup_index_of(&id).is_some() {
-                self.set_focus(Some(id));
+            if self.target_is_focusable(&id) && self.set_focus(Some(id.clone())) {
+                return;
+            }
+            // 上一目标不可用或 veto 时，在同一浮层、然后主树里继续尝试下一个。
+            let mut candidates = Vec::new();
+            if let Some(index) = self.popup_index_of(&id) {
+                candidates.extend(Self::popup_focus_ids(&self.popups[index]));
+            }
+            for candidate in self.focusable_ids_in_scope(&[]) {
+                if !candidates.iter().any(|existing| existing == &candidate) {
+                    candidates.push(candidate);
+                }
+            }
+            for candidate in candidates {
+                if candidate == id {
+                    continue;
+                }
+                if self.set_focus(Some(candidate)) {
+                    return;
+                }
+            }
+            if self.focus.is_some() {
                 return;
             }
         }
@@ -1023,6 +1875,33 @@ impl UiTree {
                 let _ = self.set_focus(None);
             }
         }
+    }
+
+    /// 关闭浮层前，把失焦通知发给该浮层内当前的焦点控件。
+    ///
+    /// 返回 `true` 表示焦点原本就在这个浮层里，并且已经被清空，调用方应在删除
+    /// 浮层后恢复背景焦点。`veto_focus` 只影响事件返回值，不能阻止关闭。
+    fn blur_focused_popup(&mut self, index: usize, already_blurred: Option<&str>) -> bool {
+        let Some(focus) = self.focus.clone() else {
+            return false;
+        };
+        let focused_inside = self
+            .popups
+            .get(index)
+            .is_some_and(|popup| find_in(popup.widget.as_ref(), &focus).is_some());
+        if !focused_inside {
+            return false;
+        }
+
+        // 关闭是最终状态：失焦只为通知控件，不让它通过 veto 或后续请求
+        // 反向修改正在拆除的树。状态类副作用（命令、重绘、IME、捕获）仍由
+        // `finish_dispatch_with(..., false)` 保留。
+        if already_blurred != Some(focus.as_str()) {
+            let _ = self.send_focus_without_followups(&focus, false);
+        }
+        self.focus = None;
+        self.focus_path = None;
+        true
     }
 
     /// 是否有浮层打开。
@@ -1058,19 +1937,289 @@ impl UiTree {
         self.popup_hosting
     }
 
-    /// 当前最上层、需要平台原生表面的浮层；没有则返回 `None`。
+    /// 当前最上层、由布局选中使用平台原生表面的浮层；没有则返回 `None`。
     ///
-    /// 首版每个窗口最多一个原生弹层；更多浮层继续走窗口内 Overlay，
-    /// 这样焦点、关闭顺序与窗口生命周期都可控。
+    /// 这是单表面时代的兼容入口：返回当前 native 连续后缀中最上层的浮层。
+    /// 多表面后端必须读取 [`UiTree::native_popup_stack`]。
     pub fn native_popup_surface(&self) -> Option<NativePopupSurface> {
         self.popups
             .iter()
             .rev()
-            .find(|p| p.native && !p.rect.is_empty())
+            .find(|p| p.native && p.widget.is_open() && !p.rect.is_empty())
             .map(|p| NativePopupSurface {
                 id: p.id.clone(),
                 rect: p.rect,
             })
+    }
+
+    /// 返回当前可见浮层诊断栈的稳定快照；没有可见浮层时返回 `None`。
+    ///
+    /// # 快照范围
+    ///
+    /// 仅当 [`PopupHosting::NativeWhenClipped`] 生效时返回内容。`layers` 按
+    /// `UiTree.popups` 的开启顺序从底到顶排列，包含所有打开且已有非空矩形的
+    /// 可见浮层。每层带布局确定的 [`NativePopupLayer::native`] 标志；
+    /// 平台只能托管该标志为 `true` 的连续后缀，其余层留在主窗口 Overlay。
+    ///
+    /// [`NativePopupStack::focus_owner`] 反映实际焦点控件所属的 owner，允许
+    /// 低于栈顶（例如上层 Tooltip 无可聚焦内容）。平台不得把栈顶当作键盘/
+    /// IME 所有者的隐含规则。
+    ///
+    /// # generation
+    ///
+    /// `generation` 绑定快照内容而不是查询次数。本方法需要 `&mut self` 仅为了
+    /// 记录差分；在快照内容未变化时连续调用返回相同代号。可见层集合、顺序、
+    /// id、矩形、锚点、native 标志、模态/焦点意图、焦点/指针/IME 所有权、
+    /// IME 候选点几何或失效捕获 epoch 变化时会递增一代。
+    ///
+    /// # 指针捕获 Lost
+    ///
+    /// 本方法**不会**因为快照里出现 [`PopupPointerOwner::Lost`] 就清掉树内
+    /// capture。`Lost` 会保持稳定，直到平台用
+    /// [`UiTree::acknowledge_pointer_capture_lost`] 确认已处理同一次失效事件。
+    /// 这样 debug、宿主事件或 render 在真正帧边界之前做额外查询时，不会提前
+    /// 消费 Lost，避免平台抓取残留。
+    ///
+    /// # 失败闭合
+    ///
+    /// 以下情况返回 `None`，后端不得自行创建部分表面：
+    ///
+    /// - 当前宿主策略是 [`PopupHosting::InWindow`]；
+    /// - 没有打开且已布局的可见浮层；
+    /// - 可见浮层超过 8 个；
+    /// - 快照内出现重复浮层 id。
+    ///
+    /// 可见模态浮层仍会出现在诊断栈中，并把
+    /// [`NativePopupStack::modal_present`] 置为 `true`；此时整栈 `native`
+    /// 均为 `false`，P1b 后端看到该标志必须整栈回退窗口内 Overlay。只有零矩形
+    /// 模态时不会返回空栈，而是统一返回 `None`。
+    pub fn native_popup_stack(&mut self) -> Option<NativePopupStack> {
+        self.prune_stale_pending_ime();
+        let pointer_capture_loss_epoch = self.refresh_pointer_capture_loss_epoch();
+        let desired = self.build_native_popup_stack_state();
+        if self.last_native_popup_stack.as_ref() != desired.as_ref()
+            || self.last_native_pointer_capture_loss_epoch != pointer_capture_loss_epoch
+        {
+            self.native_popup_stack_generation = self.native_popup_stack_generation.wrapping_add(1);
+            self.last_native_popup_stack = desired.clone();
+            self.last_native_pointer_capture_loss_epoch = pointer_capture_loss_epoch;
+        }
+        desired.map(|state| NativePopupStack {
+            generation: self.native_popup_stack_generation,
+            layers: state.layers,
+            focus_owner: state.focus_owner,
+            pointer_owner: state.pointer_owner,
+            ime_anchor: state.ime_anchor,
+            modal_present: state.modal_present,
+        })
+    }
+
+    /// 当前失效捕获的稳定 epoch；没有待确认 Lost 时为 `None`。
+    ///
+    /// 该值由 [`Self::native_popup_stack`] 首次观察到失效捕获时分配，重复查询
+    /// 保持不变。平台只能把同一 epoch 作为 [`Self::acknowledge_pointer_capture_lost`]
+    /// 的参数；旧 epoch 或普通有效捕获都不能被它清除。
+    pub fn pointer_capture_loss_epoch(&self) -> Option<u64> {
+        let pending = self.pending_pointer_capture_loss.as_ref()?;
+        let capture = self.capture.as_ref()?;
+        (!self.capture_is_valid(capture)
+            && pending.owner == capture.owner
+            && pending.target == capture.target)
+            .then_some(pending.epoch)
+    }
+
+    /// 刷新待确认的失效捕获 epoch，但**不改变** capture 状态。
+    ///
+    /// 同一 owner/target 的重复失效复用 epoch；capture 恢复有效或消失时丢弃
+    /// 待确认状态。真正的清理只在 [`Self::acknowledge_pointer_capture_lost`]
+    /// 或平台直接调用 [`Self::notify_pointer_capture_lost`] 时执行。
+    fn refresh_pointer_capture_loss_epoch(&mut self) -> Option<u64> {
+        let Some(capture) = self.capture.as_ref() else {
+            self.pending_pointer_capture_loss = None;
+            return None;
+        };
+        if self.capture_is_valid(capture) {
+            self.pending_pointer_capture_loss = None;
+            return None;
+        }
+        if let Some(pending) = self.pending_pointer_capture_loss.as_ref() {
+            if pending.owner == capture.owner && pending.target == capture.target {
+                return Some(pending.epoch);
+            }
+        }
+        self.pointer_capture_loss_epoch = self.pointer_capture_loss_epoch.wrapping_add(1);
+        let epoch = self.pointer_capture_loss_epoch;
+        self.pending_pointer_capture_loss = Some(PendingPointerCaptureLoss {
+            epoch,
+            owner: capture.owner.clone(),
+            target: capture.target.clone(),
+        });
+        Some(epoch)
+    }
+
+    /// 丢弃属于已隐藏、零矩形或已关闭浮层的 IME 候选点。
+    ///
+    /// 候选点只是某次事件里的瞬时请求；浮层不可见后不能把它重新套到同 id
+    /// 的新表面或重新打开的层上。
+    fn prune_stale_pending_ime(&mut self) {
+        let Some(PopupFocusOwner::Popup(id)) = self.pending_ime_owner.clone() else {
+            return;
+        };
+        if !self
+            .popups
+            .iter()
+            .any(|popup| popup.id == id && popup.widget.is_open() && !popup.rect.is_empty())
+        {
+            self.clear_pending_ime();
+        }
+    }
+
+    /// 关闭指定浮层前丢弃它拥有的 IME 候选点。
+    fn clear_pending_ime_for_popup(&mut self, popup_id: &str) {
+        if matches!(
+            self.pending_ime_owner.as_ref(),
+            Some(PopupFocusOwner::Popup(owner)) if owner == popup_id
+        ) {
+            self.clear_pending_ime();
+        }
+    }
+
+    /// 丢弃当前 IME 候选点及其来源 owner。
+    fn clear_pending_ime(&mut self) {
+        self.pending_ime = None;
+        self.pending_ime_owner = None;
+    }
+
+    /// 构造用于 generation 比较的当前栈内容。
+    ///
+    /// 所有失败（超限、重复 id、非原生宿主）都折叠为 `None`；调用方不会拿到
+    /// 半合法的层列表。
+    fn build_native_popup_stack_state(&self) -> Option<NativePopupStackState> {
+        if self.popup_hosting != PopupHosting::NativeWhenClipped {
+            return None;
+        }
+
+        let layers = self.collect_visible_popup_layers()?;
+        let modal_present = layers.iter().any(|layer| layer.modal);
+        let focus_owner = self.native_popup_focus_owner(&layers);
+        let pointer_owner = self.native_popup_pointer_owner(&layers, modal_present);
+        let ime_anchor = self.native_popup_ime_anchor(&layers, &focus_owner);
+
+        Some(NativePopupStackState {
+            layers,
+            focus_owner,
+            pointer_owner,
+            ime_anchor,
+            modal_present,
+        })
+    }
+
+    /// 收集当前可见 popup 的只读层次快照。
+    ///
+    /// 这是 `native_popup_stack` 与调试快照共用的**纯函数**：不更新
+    /// generation、不清 pending IME、不通知 capture。超过层数上限或出现
+    /// 重复 popup id 时返回 `None`，让调用方做整栈失败闭合。
+    fn collect_visible_popup_layers(&self) -> Option<Vec<NativePopupLayer>> {
+        let mut seen = HashSet::new();
+        let mut layers = Vec::new();
+        for popup in self
+            .popups
+            .iter()
+            .filter(|popup| popup.widget.is_open() && !popup.rect.is_empty())
+        {
+            if layers.len() >= MAX_NATIVE_POPUP_LAYERS || !seen.insert(popup.id.as_str()) {
+                return None;
+            }
+            layers.push(NativePopupLayer {
+                id: popup.id.clone(),
+                rect: popup.rect,
+                anchor: popup.anchor,
+                z_index: layers.len() as u32,
+                modal: popup.modal,
+                wants_focus: Self::popup_wants_focus(popup),
+                native: popup.native,
+            });
+        }
+
+        if layers.is_empty() {
+            return None;
+        }
+        Some(layers)
+    }
+
+    /// 从可见层和当前焦点推导键盘/IME owner。
+    fn native_popup_focus_owner(&self, layers: &[NativePopupLayer]) -> PopupFocusOwner {
+        match self
+            .focus
+            .as_deref()
+            .and_then(|focus| self.popup_id_owning_target(focus))
+        {
+            Some(id) if layers.iter().any(|layer| layer.id == id) => {
+                PopupFocusOwner::Popup(id.to_string())
+            }
+            _ => PopupFocusOwner::Main,
+        }
+    }
+
+    /// 从可见层、模态状态和当前 capture 推导指针 owner。
+    fn native_popup_pointer_owner(
+        &self,
+        layers: &[NativePopupLayer],
+        modal_present: bool,
+    ) -> PopupPointerOwner {
+        match self.capture.as_ref() {
+            None => PopupPointerOwner::Main,
+            Some(capture) if !self.capture_is_valid(capture) => PopupPointerOwner::Lost,
+            Some(capture) => match &capture.owner {
+                CaptureOwner::Main => PopupPointerOwner::Main,
+                CaptureOwner::Popup(id)
+                    if !modal_present && layers.last().is_some_and(|layer| layer.id == *id) =>
+                {
+                    PopupPointerOwner::Popup(id.clone())
+                }
+                CaptureOwner::Popup(_) => PopupPointerOwner::Lost,
+            },
+        }
+    }
+
+    /// 某个事件目标所属的打开浮层 id；主树目标返回 `None`。
+    fn popup_id_owning_target(&self, target: &str) -> Option<&str> {
+        let target = if target.is_empty() {
+            self.focus.as_deref()?
+        } else {
+            target
+        };
+        self.open_popup_index_of(target)
+            .map(|index| self.popups[index].id.as_str())
+    }
+
+    /// 把最近一次 IME 候选点换算到所有权者坐标系。
+    ///
+    /// 现有 `EventCtx::set_ime_candidate` 输入的是主窗口客户区坐标；浮层拥有
+    /// 候选点时减去该层原点，得到契约要求的 owner-local 坐标。
+    fn native_popup_ime_anchor(
+        &self,
+        layers: &[NativePopupLayer],
+        focus_owner: &PopupFocusOwner,
+    ) -> Option<PopupImeAnchor> {
+        let pos = self.pending_ime?;
+        let owner = self.pending_ime_owner.clone()?;
+        if &owner != focus_owner {
+            return None;
+        }
+        match owner {
+            PopupFocusOwner::Main => Some(PopupImeAnchor {
+                owner: PopupFocusOwner::Main,
+                rect: Rect::new(pos.x, pos.y, 0.0, 0.0),
+            }),
+            PopupFocusOwner::Popup(id) => {
+                let layer = layers.iter().find(|layer| layer.id == id)?;
+                Some(PopupImeAnchor {
+                    owner: PopupFocusOwner::Popup(id),
+                    rect: Rect::new(pos.x - layer.rect.x, pos.y - layer.rect.y, 0.0, 0.0),
+                })
+            }
+        }
     }
 
     /// 抉一个浮层内部控件的可变引用（改内容后记得标脏）。
@@ -1172,20 +2321,7 @@ impl UiTree {
     /// 用途：`set_focus` 用它拒绝"把焦点送进关闭子树"——与 `rebuild_indices` /
     /// `render_pass` / `cursor_at` / `rebuild_focus_order` 的 `is_open` 跳过保持一致。
     fn path_is_open(&self, path: &[usize]) -> bool {
-        let mut node = self.root.as_ref();
-        if !node.is_open() {
-            return false;
-        }
-        for &i in path {
-            let Some(child) = node.children().get(i) else {
-                return false;
-            };
-            if !child.is_open() {
-                return false;
-            }
-            node = child.as_ref();
-        }
-        true
+        path_is_open_in(self.root.as_ref(), path)
     }
 
     /// 切换焦点。事件走完整的三阶段路由，因此可以被"焦点守卫"否决。
@@ -1199,16 +2335,27 @@ impl UiTree {
         if self.in_focus_change {
             return false; // 焦点事件里再改焦点：直接拒绝，防重入
         }
+        // 模态浮层不在主树里，不能依赖 `modal_root`。存在模态浮层时，
+        // 任何主树或其他浮层上的焦点请求都必须拒绝，否则会把焦点抢回背景，
+        // 而键盘派发仍只允许模态层，形成“模态打开但键盘失效”的状态。
+        if let Some(target) = id.as_deref() {
+            if let Some(modal_index) = self
+                .popups
+                .iter()
+                .rposition(|popup| popup.modal && popup.widget.is_open())
+            {
+                if self.popup_index_of(target) != Some(modal_index) {
+                    return false;
+                }
+            }
+        }
         if let Some(target) = &id {
             // 浯层内的控件不在树里（不参与 `find_path`）：单独走一条路。
             if self.find_path(target).is_none() {
                 let Some(idx) = self.popup_index_of(target) else {
                     return false;
                 };
-                let Some(node) = find_in(self.popups[idx].widget.as_ref(), target) else {
-                    return false;
-                };
-                if !node.focusable() || node.is_disabled() {
+                if !Self::popup_target_is_focusable(&self.popups[idx], target) {
                     return false;
                 }
                 return self.apply_focus_change(id);
@@ -1245,22 +2392,50 @@ impl UiTree {
             return true;
         }
 
+        // 候选点属于旧焦点目标。先丢弃，再派发 Focus：新目标可以在自己的
+        // Focus(true) 处理器里提交一份新的候选，不会被这次清理误删。
+        self.clear_pending_ime();
         let previous = self.focus.clone();
         self.in_focus_change = true;
-        let mut allowed = true;
+        let mut blur_allowed = true;
 
         if let Some(old) = self.focus.clone() {
-            allowed = self.send_focus(&old, false);
+            blur_allowed = self.send_focus(&old, false);
         }
-        if allowed {
+        let mut focus_allowed = true;
+        if blur_allowed {
             if let Some(new) = id.clone() {
-                allowed = self.send_focus(&new, true);
+                focus_allowed = self.send_focus(&new, true);
+            }
+        }
+
+        // 新目标在 `Focus(true)` 里 veto 时，旧控件已经收到过
+        // `Focus(false)`；必须把真实的 `Focus(true)` 再派回去，不能只保留
+        // `UiTree.focus` 字段而让控件的 `focused` 镜像停在 false。
+        let mut rollback_failed = false;
+        if blur_allowed && !focus_allowed {
+            if let Some(old) = previous.as_deref() {
+                rollback_failed = !self.send_focus(old, true);
             }
         }
 
         self.in_focus_change = false;
 
-        if !allowed {
+        if !blur_allowed || !focus_allowed {
+            // 回滚自身也被 veto：旧控件已经明确拒绝重新获得焦点，树不能再
+            // 保留一个"框架说聚焦、控件镜像却是 false"的旧 id。清空焦点，
+            // 让下一次 `set_focus` 可以从干净状态重新开始。
+            if rollback_failed {
+                self.focus = None;
+                self.focus_path = None;
+            }
+            if let Some(old) = previous.as_deref() {
+                self.invalidate(old);
+            }
+            if let Some(new) = id.as_deref() {
+                self.invalidate(new);
+            }
+            self.flush_deferred_popup_ops();
             return false;
         }
 
@@ -1277,26 +2452,62 @@ impl UiTree {
         if let Some(new) = current.as_deref() {
             self.invalidate(new);
         }
+        // 焦点事件里提交的关闭/打开等结构操作，必须等焦点已经提交后再执行。
+        // 这样事件处理器无法在 `send_focus` 返回前拆掉正在提交的目标。
+        self.flush_deferred_popup_ops();
         true
     }
 
     /// 把一条 `Focus` 事件沿路径做三阶段派发。返回 false 表示被否决。
     fn send_focus(&mut self, id: &str, focused: bool) -> bool {
-        let Some(path) = self.find_path(id) else {
+        self.send_focus_with(id, focused, true)
+    }
+
+    /// 只派发失焦通知，不执行本次事件产生的 focus/close/popup 请求。
+    ///
+    /// 关闭浮层时使用：浮层已经在拆除中，事件处理器不能再把树改回去；
+    /// 但 Capture → Target → Bubble 三阶段仍然是真实的。
+    fn send_focus_without_followups(&mut self, id: &str, focused: bool) -> bool {
+        self.send_focus_with(id, focused, false)
+    }
+
+    fn send_focus_with(&mut self, id: &str, focused: bool, followups: bool) -> bool {
+        if let Some(path) = self.find_path(id) {
+            let mut ctx = self.event_ctx();
+            ctx.target = self.target_buf_for_id(id);
+
+            let _ = dispatch_rec(
+                self.root.as_mut(),
+                &path,
+                &mut ctx,
+                &UiEvent::Focus(focused),
+            );
+
+            let vetoed = ctx.focus_vetoed;
+            let _ = self.finish_dispatch_with(ctx, EventResult::Ignored, followups);
+            return !vetoed;
+        }
+
+        // 浮层控件不在主树路径里：在浮层自己的子树中解析路径，仍然走
+        // Capture → Target → Bubble，不能因为主树找不到就静默成功。
+        let Some(index) = self.popup_index_of(id) else {
+            return true;
+        };
+        let Some(path) = find_path_in(self.popups[index].widget.as_ref(), id) else {
             return true;
         };
         let mut ctx = self.event_ctx();
         ctx.target = self.target_buf_for_id(id);
 
         let _ = dispatch_rec(
-            self.root.as_mut(),
+            self.popups[index].widget.as_mut(),
             &path,
             &mut ctx,
             &UiEvent::Focus(focused),
         );
 
         let vetoed = ctx.focus_vetoed;
-        let _ = self.finish_dispatch(ctx, EventResult::Ignored);
+        let _ = self.finish_dispatch_with(ctx, EventResult::Ignored, followups);
         !vetoed
     }
 
@@ -1396,7 +2607,7 @@ impl UiTree {
     /// 会：调用 `on_mount` → 标记父节点布局失效 → 整窗重绘。
     pub fn add_node(&mut self, parent: &str, child: Box<dyn Widget>) -> bool {
         // 重复 id 会让 find/dispatch_to 命中第一个，必须拒绝而不是静默接受
-        if self.subtree_has_duplicate(child.as_ref()) {
+        if self.subtree_has_id_conflict(child.as_ref()) {
             eprintln!("[y901] add_node: duplicate id `{}` rejected", child.id());
             return false;
         }
@@ -1449,7 +2660,7 @@ impl UiTree {
     ///
     /// 与 `add_node` 的差别只有位置；生命周期与重建逻辑完全一致。
     pub fn insert_node(&mut self, parent: &str, index: usize, child: Box<dyn Widget>) -> bool {
-        if self.subtree_has_duplicate(child.as_ref()) {
+        if self.subtree_has_id_conflict(child.as_ref()) {
             eprintln!("[y901] insert_node: duplicate id `{}` rejected", child.id());
             return false;
         }
@@ -1494,13 +2705,32 @@ impl UiTree {
             self.pending_semantic.insert(id);
         }
     }
-    fn subtree_has_duplicate(&self, node: &dyn Widget) -> bool {
-        if self.find(node.id()).is_some() {
-            return true;
+    fn subtree_has_id_conflict(&self, node: &dyn Widget) -> bool {
+        fn collect_existing(node: &dyn Widget, ids: &mut std::collections::HashSet<String>) {
+            ids.insert(node.id().to_string());
+            for child in node.children() {
+                collect_existing(child.as_ref(), ids);
+            }
         }
-        node.children()
-            .iter()
-            .any(|c| self.subtree_has_duplicate(c.as_ref()))
+        fn collect_candidate(
+            node: &dyn Widget,
+            existing: &std::collections::HashSet<String>,
+            candidate: &mut std::collections::HashSet<String>,
+        ) -> bool {
+            if existing.contains(node.id()) || !candidate.insert(node.id().to_string()) {
+                return true;
+            }
+            node.children()
+                .iter()
+                .any(|child| collect_candidate(child.as_ref(), existing, candidate))
+        }
+
+        let mut existing = std::collections::HashSet::new();
+        collect_existing(self.root.as_ref(), &mut existing);
+        for popup in &self.popups {
+            collect_existing(popup.widget.as_ref(), &mut existing);
+        }
+        collect_candidate(node, &existing, &mut std::collections::HashSet::new())
     }
     /// 从树上摘掉一个节点（连同子树），返回是否成功。
     ///
@@ -1530,7 +2760,11 @@ impl UiTree {
         let parent_path = path[..path.len() - 1].to_vec();
         let index = path[path.len() - 1];
 
-        let removed = {
+        let capture_inside = self.capture.as_ref().is_some_and(|cap| {
+            matches!(&cap.owner, CaptureOwner::Main) && cap.path.starts_with(&path)
+        });
+
+        let mut removed = {
             let Some(parent) = self.node_at_mut(&parent_path) else {
                 return false;
             };
@@ -1546,6 +2780,13 @@ impl UiTree {
         // 卸载钩子（整棵被摘掉的子树）
         // 同 id 将来若被复用，不能继承旧实例的哈希快照（否则会假 bump）
         forget_recursive(removed.as_ref(), self);
+        if capture_inside {
+            if let Some(cap) = self.capture.take() {
+                if let Some(node) = find_in_mut(removed.as_mut(), &cap.target) {
+                    node.pointer_capture_lost();
+                }
+            }
+        }
         let mut releases = Vec::new();
         unmount_recursive(removed, &mut releases);
         self.pending_texture_releases.extend(releases);
@@ -1560,10 +2801,6 @@ impl UiTree {
         if self.focus_path.as_ref().map(inside).unwrap_or(false) {
             self.focus = None;
             self.focus_path = None;
-        }
-        if self.captured_path.as_ref().map(inside).unwrap_or(false) {
-            self.captured_pointer = None;
-            self.captured_path = None;
         }
         if self.hovered.as_deref() == Some(id) {
             self.hovered = None;
@@ -1683,6 +2920,7 @@ impl UiTree {
 
     /// 取走组件请求的 IME 候选窗位置（应用层每帧调用一次）。
     pub fn take_pending_ime(&mut self) -> Option<Pos> {
+        self.pending_ime_owner = None;
         self.pending_ime.take()
     }
 
@@ -1749,7 +2987,7 @@ impl UiTree {
 
     /// 取节点语义并把 `focused` 注入为框架真值。
     fn semantics_with_focus(&self, id: &str) -> Option<crate::widget::Semantics> {
-        let node = self.find(id)?;
+        let node = self.find_any(id)?;
         let mut sem = node.semantics();
         sem.focused = self.focus.as_deref() == Some(id);
         Some(sem)
@@ -1757,7 +2995,7 @@ impl UiTree {
 
     /// 节点的语义指纹（含焦点与组件 revision）。
     fn fingerprint_of(&self, id: &str) -> Option<u64> {
-        let node = self.find(id)?;
+        let node = self.find_any(id)?;
         let focused = self.focus.as_deref() == Some(id);
         Some(fingerprint(node, focused))
     }
@@ -1804,7 +3042,7 @@ impl UiTree {
             // 而 `remove_node` 只把节点从父节点摘掉、并不立即重建索引 ——
             // 于是"已删节点"仍会被 `find` 找到，订阅永远清不掉（实测）。
             // `find_path` 直接遍历**活的控件树**，是"节点此刻是否存在"的可靠判据。
-            if self.find_path(&sub.id).is_some() {
+            if self.find_any(&sub.id).is_some() {
                 alive.push(sub);
             } else {
                 dropped += 1;
@@ -1893,7 +3131,10 @@ impl UiTree {
     /// 在 `scope` 子树里找第一个 `focusable()` 的节点路径。
     fn first_focusable_in(&self, scope: &[usize], use_scope: bool) -> Option<Vec<usize>> {
         fn walk(node: &dyn Widget, path: &mut Vec<usize>) -> Option<Vec<usize>> {
-            if node.focusable() {
+            if !node.is_open() {
+                return None;
+            }
+            if node.focusable() && !node.is_disabled() {
                 return Some(path.clone());
             }
             for (i, child) in node.children().iter().enumerate() {
@@ -1983,46 +3224,100 @@ impl UiTree {
         // 位移先收集再标脏：`add_dirty_rect` 要 `&mut self`，与 `popups` 的 `&mut` 冲突。
         let mut moved_popups: Vec<Rect> = Vec::new();
         let native_when_clipped = self.popup_hosting == PopupHosting::NativeWhenClipped;
-        // 首版每个主窗口只允许一个原生表面，因此只有最上层浮层有资格：
-        // 若让下层也标 native，主窗口会跳过绘制，而平台只能显示最上面那一个。
-        let topmost = self.popups.len().saturating_sub(1);
+        // 先完成测量与常规摆放，再统一选 native。隐藏或零尺寸层仍可能留在
+        // 列表里，但它们不能进入可见层集合或 native 后缀。
+        let mut visible_popup_count = 0usize;
+        let mut visible_layers: Vec<(usize, Rect, Rect, Rect)> = Vec::new();
+        let mut has_visible_modal = false;
+        let pending_ime_owner_id = match self.pending_ime_owner.as_ref() {
+            Some(PopupFocusOwner::Popup(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let mut pending_ime_owner_rect_before = None;
         for (index, popup) in self.popups.iter_mut().enumerate() {
             let size = popup.widget.measure(
                 metrics,
                 crate::Constraints::loose(viewport),
                 &mut self.cache,
             );
-            let rect = crate::place_popup(popup.anchor, size, bounds);
-            let (rect, native) = if native_when_clipped && !popup.modal && index == topmost {
-                // 用一块远大于视口的虚拟边界求出“自然摆放”位置。它与视口内
-                // clamp 结果不同，说明主窗口放不下，交给平台原生表面。
-                let virtual_bounds =
-                    Rect::new(-1_000_000.0, -1_000_000.0, 2_000_000.0, 2_000_000.0);
-                let natural = crate::place_popup(popup.anchor, size, virtual_bounds);
-                if natural != rect {
-                    (natural, true)
-                } else {
-                    (rect, false)
-                }
+            let clamped = crate::place_popup(popup.anchor, size, bounds);
+            // 用一块远大于视口的虚拟边界求出“自然摆放”位置。它与视口内
+            // clamp 结果不同，说明主窗口放不下，才可能需要平台原生表面。
+            let virtual_bounds = Rect::new(-1_000_000.0, -1_000_000.0, 2_000_000.0, 2_000_000.0);
+            let natural = if native_when_clipped {
+                crate::place_popup(popup.anchor, size, virtual_bounds)
             } else {
-                (rect, false)
+                clamped
             };
             let old = popup.rect;
-            popup.rect = rect;
-            popup.native = native;
-            popup.widget.arrange(rect, metrics, &mut self.cache);
+            // 默认先在窗口内绘制；最后只有安全且被选中的连续后缀会改回
+            // natural 并标记 native。这样失败闭合时不可能留下“主窗口跳过、
+            // 平台也不画”的隐形层。
+            popup.rect = clamped;
+            popup.native = false;
+            popup.widget.arrange(clamped, metrics, &mut self.cache);
+            if popup.widget.is_open() && !clamped.is_empty() {
+                visible_popup_count += 1;
+                has_visible_modal |= popup.modal;
+                visible_layers.push((index, old, clamped, natural));
+            }
+            if pending_ime_owner_id.as_deref() == Some(popup.id.as_str()) {
+                pending_ime_owner_rect_before = Some((index, old));
+            }
             // **浮层挪位也要标脏**：锚点移动（滚动、窗口缩放、内容变高）时它会被重新摆放，
             // 而浮层不在树里、`mark_moved_map` 看不到它 —— 不标就会在旧位置留残影。
-            if old != rect {
+            if old != clamped {
                 moved_popups.push(if old.is_empty() {
-                    rect
+                    clamped
                 } else {
-                    old.union(rect)
+                    old.union(clamped)
                 });
+            }
+        }
+
+        if native_when_clipped
+            && !has_visible_modal
+            && visible_popup_count <= MAX_NATIVE_POPUP_LAYERS
+        {
+            // 从最低的越界可见层开始，把到栈顶的整个连续后缀交给原生表面。
+            // 上层即使自身不越界也必须一起进入后缀，避免原生层被后绘制的
+            // 窗口内 Overlay 覆盖。
+            if let Some(first_native) = visible_layers.iter().position(|layer| layer.2 != layer.3) {
+                for &(index, _old, clamped, natural) in visible_layers.iter().skip(first_native) {
+                    let popup = &mut self.popups[index];
+                    popup.native = true;
+                    if popup.rect != natural {
+                        popup.rect = natural;
+                        popup.widget.arrange(natural, metrics, &mut self.cache);
+                    }
+                    // 默认摆放循环已经为 old != clamped 的情况合并过旧/夹取
+                    // 区域；这里补充 native 选层后从夹取位置移动到自然位置
+                    // 的脏区，避免重复标脏。
+                    moved_popups.push(clamped.union(natural));
+                }
             }
         }
         for r in moved_popups {
             self.add_dirty_rect(r);
+        }
+        // popup 隐藏、关闭或矩形变化会让旧候选点失去坐标系。这里在布局后
+        // 立即丢弃，避免下一次查询把它按新原点重新换算后“复活”。
+        if let Some(owner_id) = pending_ime_owner_id {
+            let owner_unchanged = matches!(
+                self.pending_ime_owner.as_ref(),
+                Some(PopupFocusOwner::Popup(id)) if id == &owner_id
+            );
+            let stale = pending_ime_owner_rect_before.is_none_or(|(index, old_rect)| {
+                self.popups.get(index).is_none_or(|popup| {
+                    popup.id.as_str() != owner_id
+                        || !popup.widget.is_open()
+                        || popup.rect.is_empty()
+                        || popup.rect != old_rect
+                })
+            });
+            if owner_unchanged && stale {
+                self.clear_pending_ime();
+            }
         }
         if !self.layout_stats().skipped {
             // 用**备用缓冲**接住旧的索引表：`swap` 零分配，旧内容仍在 `old` 里，
@@ -2229,14 +3524,11 @@ impl UiTree {
         walk(self.root.as_ref(), &mut path, None, None, &mut outputs);
 
         self.rebuild_focus_order();
-        // **重解析索引路径缓存**：`focus_path` / `captured_path` 存的是子索引序列，
-        // 任何同层增删都会让它们指向别的节点（`focus()` 仍报旧 id，键盘事件却发给
-        // 邻居）。结构变化必然让布局不再跳过，所以在这里统一重算一次是零额外开销。
+        // **重解析索引路径缓存**：路径存的是子索引序列，任何同层增删都会让它
+        // 指向别的节点（`focus()` / capture 仍报旧 id，事件却发给邻居）。
+        // 结构变化必然让布局不再跳过，所以在这里统一重算一次是零额外开销。
         self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
-        self.captured_path = self
-            .captured_pointer
-            .as_deref()
-            .and_then(|c| self.find_path(c));
+        self.refresh_capture_after_layout();
     }
     /// 前序遍历一遍，收集所有 focusable 节点；Modal 存在时只看它子树。
     fn rebuild_focus_order(&mut self) {
@@ -2346,7 +3638,7 @@ impl UiTree {
                 let viewport = Rect::new(0.0, 0.0, this.viewport.w, this.viewport.h);
                 ctx.push_clip(viewport);
                 // 模态弹层：先铺一层遮罩（与 Dialog 的 0.55 黑一致）
-                if this.popups.iter().any(|p| p.modal) {
+                if this.popups.iter().any(|p| p.modal && p.widget.is_open()) {
                     ctx.fill_rect(viewport, crate::Color::rgba(0.0, 0.0, 0.0, 0.55));
                 }
                 // **popup 也要递归渲染：**原先只调 `popup.widget.render(ctx)`，
@@ -2357,6 +3649,9 @@ impl UiTree {
                 let mut popup_rects: Vec<Rect> = Vec::new();
                 let mut popup_clips: Vec<Option<Rect>> = Vec::new();
                 for popup in this.popups.iter_mut() {
+                    if !popup.widget.is_open() {
+                        continue;
+                    }
                     if popup.native {
                         // 原生弹层由平台表面单独绘制；主窗口不能重复画一份。
                         continue;
@@ -2453,7 +3748,7 @@ impl UiTree {
         let Some(index) = self.popups.iter().position(|p| p.id() == id) else {
             return false;
         };
-        if !self.popups[index].native {
+        if !self.popups[index].native || !self.popups[index].widget.is_open() {
             return false;
         }
         let rect = self.popups[index].rect;
@@ -2795,14 +4090,30 @@ impl UiTree {
         }
         Cursor::Default
     }
-    /// 选取包含该点的视觉最上层浮层。
+    /// 选取包含该点的视觉最上层**打开中**浮层。
     ///
     /// 浮层按开启顺序绘制（后开的在**上**），所以从后往前找第一个命中的浮层。
-    fn popup_at(&self, pos: Pos) -> Option<&Popup> {
+    fn popup_index_at(&self, pos: Pos) -> Option<usize> {
         self.popups
             .iter()
+            .enumerate()
             .rev()
-            .find(|popup| !popup.rect.is_empty() && popup.rect.contains(pos))
+            .find_map(|(index, popup)| {
+                (popup.widget.is_open() && !popup.rect.is_empty() && popup.rect.contains(pos))
+                    .then_some(index)
+            })
+    }
+
+    /// 选取包含该点的视觉最上层浮层。
+    ///
+    /// 有打开的模态浮层时，只允许命中该模态；不能命中它下面的普通浮层。
+    fn popup_at(&self, pos: Pos) -> Option<&Popup> {
+        if let Some(index) = self.top_modal_popup_index() {
+            let popup = self.popups.get(index)?;
+            return (!popup.rect.is_empty() && popup.rect.contains(pos)).then_some(popup);
+        }
+        self.popup_index_at(pos)
+            .and_then(|index| self.popups.get(index))
     }
 
     /// **浮层范围内的最深命中**（视觉最上层优先）。
@@ -2817,7 +4128,7 @@ impl UiTree {
 
     /// 是否有**模态**浮层（有则浮层外的点一律被吞掉）。
     fn has_modal_popup(&self) -> bool {
-        self.popups.iter().any(|p| p.modal)
+        self.top_modal_popup_index().is_some()
     }
 
     /// 命中测试：返回最深的、包含该点的节点 id。
@@ -2839,7 +4150,11 @@ impl UiTree {
             .map(|n| n.id().to_string())
     }
 
-    /// 命中测试（路径形式，会分配一次 Vec；供 RPC/测试使用）。
+    /// 命中测试（主树路径形式，会分配一次 Vec；供 RPC/测试使用）。
+    ///
+    /// **只覆盖主树**：浮层不在 `paint_order` 的路径空间里。指针位于浮层上时，
+    /// 这里仍会返回背景主树路径；需要与视觉一致的命中结果请用 [`Self::hit_test`]
+    /// 或 [`Self::cursor_at`]。模态门禁仍会生效。
     pub fn hit_path(&self, pos: Pos) -> Option<Vec<usize>> {
         self.hit_index(pos).map(|i| self.path_of(i))
     }
@@ -2862,6 +4177,11 @@ impl UiTree {
     /// `paint_order` 扫描（布局未变时索引不会变），但 Modal 可能在悬停
     /// Enter/Leave 派发期间开关，因此扫描结果可复用、门禁必须各查一次。
     fn modal_allows(&self, pos: Pos) -> bool {
+        // 模态浮层不在主树里，但它同样阻止主树命中；否则背景 pointer
+        // capture / hover 会在它下面继续收到位置事件。
+        if self.has_modal_popup() {
+            return false;
+        }
         if let Some(root) = self.modal_root.as_ref() {
             let modal_rect = self
                 .node_at_ref(root)
@@ -3008,6 +4328,17 @@ impl UiTree {
         find_in(self.root.as_ref(), id)
     }
 
+    /// 按 id 查找主树或已打开浮层中的真实控件（只读）。
+    fn find_any(&self, id: &str) -> Option<&dyn Widget> {
+        self.find(id).or_else(|| {
+            self.popups
+                .iter()
+                .rev()
+                .filter(|popup| popup.widget.is_open())
+                .find_map(|popup| find_in(popup.widget.as_ref(), id))
+        })
+    }
+
     /// 按 id 读取节点语义（只读）。
     ///
     /// 与 [`Self::find`] 不同，这里也会搜索浮层内的真实控件；无障碍合成节点
@@ -3015,14 +4346,7 @@ impl UiTree {
     ///
     /// 调试工具用它确认 action 是否由节点显式声明，避免把任意动作名直接投给控件。
     pub fn node_semantics(&self, id: &str) -> Option<Semantics> {
-        self.find(id)
-            .or_else(|| {
-                self.popups
-                    .iter()
-                    .rev()
-                    .find_map(|popup| find_in(popup.widget.as_ref(), id))
-            })
-            .map(|node| node.semantics())
+        self.find_any(id).map(|node| node.semantics())
     }
 
     /// 按 id 查节点（可变）。
@@ -3033,6 +4357,65 @@ impl UiTree {
         find_in_mut(self.root.as_mut(), id)
     }
 
+    /// 平台通知指针捕获已丢失。
+    ///
+    /// 当操作系统或浏览器收回指针捕获时，后端调用本方法结束树内手势。
+    /// 语义固定为：
+    ///
+    /// - 返回 `true`：原本确有捕获；树内 capture 已清空。
+    /// - 返回 `false`：原本没有捕获。
+    /// - 捕获目标仍在主树或浮层中时，只调用一次
+    ///   [`Widget::pointer_capture_lost`]；目标已经被移除时只清理树状态，
+    ///   不回调已不存在的实例。
+    ///
+    /// 平台丢失还必须结束本次指针手势，因此除 capture 外还会清空
+    /// `pointer_button`、`dismiss_guard`，并按现有 MouseMove 路径清理 hover、
+    /// 向旧 hover 目标及祖先派发一次 `MouseLeave`。若 capture 已被其他清理
+    /// 路径先摘掉、但仍残留按钮或 dismiss 守卫，也会一并收尾；此时返回值仍是
+    /// `false`。完全没有手势状态时不做任何事。
+    ///
+    /// 本方法不改焦点、不要求先布局；后端在平台捕获丢失后调用，重复调用幂等。
+    pub fn notify_pointer_capture_lost(&mut self) -> bool {
+        let had_capture = self.capture.is_some();
+        let had_gesture =
+            had_capture || self.pointer_button.is_some() || self.dismiss_guard.is_some();
+        if !had_gesture {
+            self.pending_pointer_capture_loss = None;
+            return false;
+        }
+        if had_capture {
+            self.clear_pointer_capture_lost();
+        }
+        self.pointer_button = None;
+        self.dismiss_guard = None;
+        self.clear_hover_with_leave();
+        had_capture
+    }
+
+    /// 平台确认已处理某次 [`PopupPointerOwner::Lost`] 快照。
+    ///
+    /// 只有 `epoch` 与当前待确认失效捕获完全一致、且树内 capture **仍然失效**
+    /// 时才清空 capture 并结束半完成手势。以下情况返回 `false` 且不触碰当前
+    /// 手势：
+    ///
+    /// - epoch 已经过期或从未发布；
+    /// - 期间已经开始了一次新的有效捕获（同 id 新手势也不能被旧 Lost 清除）；
+    /// - 当前已没有 capture。
+    ///
+    /// 返回值语义与 [`Self::notify_pointer_capture_lost`] 一致：`true` 表示原本
+    /// 确有 capture 并被本次确认清掉。重复确认同一 epoch 是幂等 no-op。
+    pub fn acknowledge_pointer_capture_lost(&mut self, epoch: u64) -> bool {
+        let matches = self
+            .pending_pointer_capture_loss
+            .as_ref()
+            .is_some_and(|pending| pending.epoch == epoch)
+            && self.pointer_capture_loss_epoch() == Some(epoch);
+        if !matches {
+            return false;
+        }
+        self.notify_pointer_capture_lost()
+    }
+
     /// 事件入口。
     ///
     /// - **位置类事件**：命中（零分配，拿 paint_order 下标）→ Capture → Target → Bubble。
@@ -3040,11 +4423,50 @@ impl UiTree {
     ///
     /// 路径只解析一次，派发沿路径递归一趟，每个节点只访问一次。
     pub fn dispatch(&mut self, event: &UiEvent) -> EventResult {
+        if self.debug_trace.is_none() || !debug_trace_captures(event) {
+            return self.dispatch_impl(event);
+        }
+        let focus_before = self.focus.clone();
+        let commands_before = self.pending.len();
+        self.target_buf.clear();
+        let result = self.dispatch_impl(event);
+        self.record_debug_trace(event, focus_before, commands_before, result);
+        result
+    }
+
+    fn dispatch_impl(&mut self, event: &UiEvent) -> EventResult {
+        // `is_open=false` 的浮层可能还没等到显式 close 请求；输入入口先把它
+        // 按正常关闭路径拆掉，焦点、capture 与原生表面都不会继续悬挂。
+        self.sweep_closed_popups();
+
+        // 新的 MouseDown 是新手势边界：旧捕获与上一次点外关闭的 dismiss 守卫
+        // 都不能跨过它。MouseUp 与守卫按钮配对时只消费掉，不再命中任何控件。
+        match event {
+            UiEvent::MouseDown { button, .. } => {
+                self.dismiss_guard = None;
+                self.pointer_button = Some(*button);
+                if self.capture.is_some() {
+                    self.clear_pointer_capture_lost();
+                }
+            }
+            UiEvent::MouseUp { button, .. } => {
+                self.pointer_button = Some(*button);
+                if self.dismiss_guard == Some(*button) {
+                    self.dismiss_guard = None;
+                    self.clear_pointer_capture();
+                    self.pointer_button = None;
+                    return EventResult::Handled;
+                }
+            }
+            _ => {}
+        }
+
         // 模态浮层存在时：**键盘事件只走浮层**。
         //   - Tab / Shift+Tab → 在浮层内循环（不能逃到底层）；
         //   - Escape → 关闭浮层（并恢复焦点）；
         //   - 其它键盘/文本 → 只在焦点属于浮层时派发。
-        if self.popups.iter().any(|p| p.modal) {
+        let top_modal = self.top_modal_popup_index();
+        if top_modal.is_some() {
             match event {
                 UiEvent::Key {
                     key: crate::event::Key::Tab,
@@ -3069,8 +4491,8 @@ impl UiTree {
                     let in_popup = self
                         .focus
                         .as_deref()
-                        .map(|f| self.popup_index_of(f).is_some())
-                        .unwrap_or(false);
+                        .and_then(|f| self.open_popup_index_of(f))
+                        .is_some_and(|index| Some(index) == top_modal);
                     if !in_popup {
                         return EventResult::Ignored;
                     }
@@ -3080,61 +4502,63 @@ impl UiTree {
             }
         }
 
-        // Overlay 层最高优先级：
-        //   - 命中浮层 → 直接派给浮层内部控件（不走树的命中，避免被遮挡）；
-        //   - 点在浮层外 → 关闭全部浮层并吃掉这次按下（点外关闭的标准行为）。
-        if !self.popups.is_empty() {
-            if let Some(pos) = match event {
-                UiEvent::MouseDown { pos, .. }
-                | UiEvent::MouseUp { pos, .. }
-                | UiEvent::MouseMove { pos, .. }
-                | UiEvent::Wheel { pos, .. }
-                | UiEvent::FileDrop { pos, .. } => Some(*pos),
-                _ => None,
-            } {
-                let hit = self
-                    .popups
-                    .iter()
-                    .rev()
-                    .find(|p| p.rect.contains(pos))
-                    .map(|p| p.id.clone());
-                match hit {
-                    Some(id) => {
-                        let mut ctx = self.event_ctx();
-                        ctx.phase = EventPhase::Target;
-                        ctx.target = self.target_buf_for_id(&id);
-                        let result = match self.popups.iter_mut().find(|p| p.id == id) {
-                            Some(p) => p.widget.event(&mut ctx, event),
-                            None => EventResult::Ignored,
-                        };
-                        // 必须走统一的 `finish_dispatch`：浮层控件的
-                        // `request_close_popup` / `request_focus` / 命令都不能在这里被丢掉。
-                        let merged = self.finish_dispatch(ctx, result);
-                        // 浯层内容自己"关闭"了（`is_open() == false`）就跟着撞掉：
-                        // 这是通用机制——Menu 处理"点外部"时会自己 close，
-                        // 浯层层不需要认识 Menu，只需要看 `is_open`。
-                        let should_close = self
-                            .popups
-                            .iter()
-                            .find(|p| p.id == id)
-                            .is_some_and(|p| !p.widget.is_open());
-                        if should_close {
-                            self.close_popup(&id);
+        // 有效 capture 优先于模态、浮层与普通命中：拖拽可能已经越界，不能
+        // 因为指针下面换成了别的控件就中断手势。
+        //
+        // 之后位置事件优先走浮层。模态浮层拥有唯一路由权：
+        //   - 最上层打开的模态内部：正常 Capture → Target → Bubble；
+        //   - 模态外部：吞掉，不能落到低层浮层、主树或背景 pointer capture。
+        //
+        // 非模态浮层只有命中时才接管；点在外部时 MouseDown 关闭全部浮层，
+        // 其余位置事件继续落到主树。
+        if let Some(pos) = positional_pos(event) {
+            if matches!(event, UiEvent::MouseMove { .. } | UiEvent::MouseUp { .. }) {
+                if let Some(cap) = self.capture.clone() {
+                    if self.capture_is_valid(&cap) {
+                        let result = self.dispatch_capture(&cap, event);
+                        if matches!(event, UiEvent::MouseUp { .. }) {
+                            self.clear_pointer_capture();
+                            self.pointer_button = None;
                         }
+                        return result;
+                    }
+                    self.clear_pointer_capture_lost();
+                }
+            }
 
-                        return merged;
+            if let Some(index) = self.top_modal_popup_index() {
+                let popup_id = self.popups[index].id.clone();
+                if self.popups[index].rect.contains(pos) {
+                    let result = self.dispatch_popup_positional(index, pos, event);
+                    self.note_popup_dispatch(&popup_id, event, self.pointer_button);
+                    if matches!(event, UiEvent::MouseUp { .. }) {
+                        self.clear_pointer_capture();
+                        self.pointer_button = None;
                     }
-                    None => {
-                        // 模态浮层：点外部**不关闭**（必须显式关），但仍吃掉事件
-                        // 以阻塞底层；非模态：点外部关闭。
-                        if matches!(event, UiEvent::MouseDown { .. }) {
-                            let modal = self.popups.iter().any(|p| p.modal);
-                            if !modal {
-                                self.close_all_popups();
-                            }
-                            return EventResult::Handled;
-                        }
+                    return result;
+                }
+                if matches!(event, UiEvent::MouseUp { .. }) {
+                    self.clear_pointer_capture();
+                    self.pointer_button = None;
+                }
+                return EventResult::Handled;
+            }
+
+            if self.popups.iter().any(|popup| popup.widget.is_open()) {
+                if let Some(index) = self.popup_index_at(pos) {
+                    let popup_id = self.popups[index].id.clone();
+                    let result = self.dispatch_popup_positional(index, pos, event);
+                    self.note_popup_dispatch(&popup_id, event, self.pointer_button);
+                    if matches!(event, UiEvent::MouseUp { .. }) {
+                        self.clear_pointer_capture();
+                        self.pointer_button = None;
                     }
+                    return result;
+                }
+                if let UiEvent::MouseDown { button, .. } = event {
+                    self.close_all_popups();
+                    self.dismiss_guard = Some(*button);
+                    return EventResult::Handled;
                 }
             }
         }
@@ -3177,7 +4601,7 @@ impl UiTree {
             // 指针被捕获时不更新悬停：拖拽中鼠标会划过别的控件，
             // 若那时切换悬停目标，工具提示会在拖拽中闪现，且与
             // "按住期间所有移动都给捕获者"的语义矛盾。
-            if self.captured_pointer.is_none() {
+            if self.capture.is_none() {
                 // 复用后面的目标路径缓冲：同一事件稍后还要用它装命中路径，
                 // 这里先清空并复用容量。没有命中时保持空路径，但用 `had_new`
                 // 区分"根节点（空路径合法）"与"真的什么都没命中"。
@@ -3224,13 +4648,7 @@ impl UiTree {
                     // 若只发给命中节点，它永远不知道自己被悬停。
                     // 顺序：目标 → 根（与 DOM 的 mouseover/mouseout 一致）。
                     if let Some(old_id) = old {
-                        if let Some(path) = self.find_path(&old_id) {
-                            // 从"**目标 → 根**" 逐层派发：`k=0` 就是根，不能省略，
-                            // 否则"包装型控件自己就是根"的情形永远收不到事件。
-                            for k in (0..=path.len()).rev() {
-                                let _ = self.dispatch_target_only(&path[..k], &UiEvent::MouseLeave);
-                            }
-                        }
+                        self.dispatch_hover_leave(&old_id);
                     }
                     if had_new {
                         // 新节点路径已经算好，不必再 `find_path` 一遍。
@@ -3273,19 +4691,10 @@ impl UiTree {
             _ => None,
         };
 
-        // 指针捕获：按住期间的移动/抬起，永远送给捕获者
-        let captured = match event {
-            UiEvent::MouseMove { .. } | UiEvent::MouseUp { .. } => self.captured_path.clone(),
-            _ => None,
-        };
-
         let mut has_target = false;
 
         if positional {
-            if let Some(cap) = captured {
-                path.extend_from_slice(&cap);
-                has_target = true;
-            } else if let Some(i) = hit {
+            if let Some(i) = hit {
                 self.path_of_into(i, &mut path);
                 has_target = true;
             }
@@ -3317,9 +4726,13 @@ impl UiTree {
                     | UiEvent::Compose(_)
                     | UiEvent::Action { .. }
             ) {
-            self.focus
-                .as_deref()
-                .and_then(|id| self.popup_index_of(id).map(|index| (index, id.to_string())))
+            self.focus.as_deref().and_then(|id| {
+                let index = self.open_popup_index_of(id)?;
+                let allowed = self
+                    .top_modal_popup_index()
+                    .is_none_or(|modal| modal == index);
+                allowed.then_some((index, id.to_string()))
+            })
         } else {
             None
         };
@@ -3352,8 +4765,8 @@ impl UiTree {
 
         // 鼠标抬起后无论如何都解捕获
         if matches!(event, UiEvent::MouseUp { .. }) {
-            self.captured_pointer = None;
-            self.captured_path = None;
+            self.clear_pointer_capture();
+            self.pointer_button = None;
         }
 
         // 有明确目标（普通路径 / 浮层焦点）的脏区已在 `finish_dispatch`
@@ -3384,6 +4797,109 @@ impl UiTree {
         self.finish_dispatch(ctx, result)
     }
 
+    /// 把位置事件沿捕获 owner 自己的路径派发。
+    ///
+    /// 捕获状态保存的是 owner 内的相对路径：主树相对 `root`，浮层相对该
+    /// `Popup` 根。即便指针已经移出控件/浮层矩形，也仍按 Capture → Target
+    /// → Bubble 整条路径送达。
+    fn dispatch_capture(&mut self, cap: &CaptureState, event: &UiEvent) -> EventResult {
+        let mut ctx = self.event_ctx();
+        ctx.target = self.target_buf_for_id(&cap.target);
+
+        let result = match &cap.owner {
+            CaptureOwner::Main => dispatch_rec(self.root.as_mut(), &cap.path, &mut ctx, event).0,
+            CaptureOwner::Popup(id) => {
+                let Some(index) = self.open_popup_index_of(id) else {
+                    return EventResult::Ignored;
+                };
+                dispatch_rec(
+                    self.popups[index].widget.as_mut(),
+                    &cap.path,
+                    &mut ctx,
+                    event,
+                )
+                .0
+            }
+        };
+        let merged = self.finish_dispatch(ctx, result);
+        if let CaptureOwner::Popup(id) = &cap.owner {
+            if self.open_popup_index_of(id).is_none() && self.popup_index_of(id).is_some() {
+                self.close_popup(id);
+            }
+            // 拖拽期间控件可能自己关闭浮层；MouseUp 自关不布防，避免吞掉
+            // 下一次正常点击。
+            self.note_popup_dispatch(id, event, cap.button);
+        }
+        merged
+    }
+
+    /// 浮层派发后如果它已关闭，为后续配对 MouseUp 布防。
+    fn note_popup_dispatch(
+        &mut self,
+        popup_id: &str,
+        event: &UiEvent,
+        button_hint: Option<MouseButton>,
+    ) {
+        if matches!(event, UiEvent::MouseUp { .. }) {
+            return;
+        }
+        let button = match event {
+            UiEvent::MouseDown { button, .. } => Some(*button),
+            _ => button_hint.or(self.pointer_button),
+        };
+        if button.is_some() && self.open_popup_index_of(popup_id).is_none() {
+            self.dismiss_guard = button;
+        }
+    }
+
+    /// 把位置事件派发给浮层子树内的最深命中控件。
+    ///
+    /// 浮层不在主树 `paint_order` 里，不能走 `dispatch_path`；但路径仍然
+    /// 相对浮层根，三阶段语义与普通树完全一致。
+    fn dispatch_popup_positional(
+        &mut self,
+        index: usize,
+        pos: Pos,
+        event: &UiEvent,
+    ) -> EventResult {
+        let Some(popup_id) = self.popups.get(index).map(|popup| popup.id().to_string()) else {
+            return EventResult::Ignored;
+        };
+        let hit_id = {
+            let popup = &self.popups[index];
+            deepest_at(popup.widget.as_ref(), pos)
+                .map(|node| node.id().to_string())
+                .unwrap_or_else(|| popup_id.clone())
+        };
+        let Some(path) = self
+            .popups
+            .get(index)
+            .and_then(|popup| find_path_in(popup.widget.as_ref(), &hit_id))
+        else {
+            return EventResult::Ignored;
+        };
+
+        let mut ctx = self.event_ctx();
+        ctx.target = self.target_buf_for_id(&hit_id);
+        let result = self
+            .popups
+            .get_mut(index)
+            .map(|popup| dispatch_rec(popup.widget.as_mut(), &path, &mut ctx, event).0)
+            .unwrap_or(EventResult::Ignored);
+        let merged = self.finish_dispatch(ctx, result);
+
+        // 控件自己关闭（is_open == false）时，浮层容器随之摘除。
+        let should_close = self
+            .popups
+            .iter()
+            .find(|popup| popup.id() == popup_id)
+            .is_some_and(|popup| !popup.widget.is_open());
+        if should_close {
+            self.close_popup(&popup_id);
+        }
+        merged
+    }
+
     /// 只把事件投给路径末端（键盘/文本/动作/RPC）。
     fn dispatch_target_only(&mut self, path: &[usize], event: &UiEvent) -> EventResult {
         // 注意：空路径是合法的 —— 它表示根节点本身。
@@ -3403,20 +4919,34 @@ impl UiTree {
     ///
     /// RPC、命令路由、测试都走这里。
     pub fn dispatch_to(&mut self, id: &str, event: &UiEvent) -> EventResult {
+        if self.debug_trace.is_none() || !debug_trace_captures(event) {
+            return self.dispatch_to_impl(id, event);
+        }
+        let focus_before = self.focus.clone();
+        let commands_before = self.pending.len();
+        self.target_buf.clear();
+        let result = self.dispatch_to_impl(id, event);
+        self.record_debug_trace(event, focus_before, commands_before, result);
+        result
+    }
+
+    fn dispatch_to_impl(&mut self, id: &str, event: &UiEvent) -> EventResult {
+        self.sweep_closed_popups();
         if let Some(path) = self.find_path(id) {
             return self.dispatch_target_only(&path, event);
         }
         // 浮层里的真实控件不在根树路径里，但仍是可收事件的控件。
-        if let Some(index) = self.popup_index_of(id) {
+        if let Some(index) = self.open_popup_index_of(id) {
             return self.dispatch_popup_target(index, id, event);
         }
         // 合成节点（表格行、列表项、菜单项…）没有真实 widget；让合成它的
         // 容器把动作翻译成自己的 Action，再投给真实父控件。
         if let Some((parent, translated)) = self.a11y_virtual_route(id, event) {
             if parent != id
-                && (self.find_path(&parent).is_some() || self.popup_index_of(&parent).is_some())
+                && (self.find_path(&parent).is_some()
+                    || self.open_popup_index_of(&parent).is_some())
             {
-                return self.dispatch_to(&parent, &translated);
+                return self.dispatch_to_impl(&parent, &translated);
             }
         }
         EventResult::Ignored
@@ -3428,13 +4958,14 @@ impl UiTree {
     /// AccessKit 的 Focus/Blur 时必须先经过这里，否则 `set_focus` 会因
     /// `find_path` 找不到虚拟 id 而直接拒绝。
     pub fn a11y_focus_target(&self, id: &str) -> Option<String> {
-        if self.find_path(id).is_some() || self.popup_index_of(id).is_some() {
+        if self.find_path(id).is_some() || self.open_popup_index_of(id).is_some() {
             return Some(id.to_string());
         }
         find_virtual_parent(self.root.as_ref(), id).or_else(|| {
             self.popups
                 .iter()
                 .rev()
+                .filter(|popup| popup.widget.is_open())
                 .find_map(|p| find_virtual_parent(p.widget.as_ref(), id))
         })
     }
@@ -3445,6 +4976,7 @@ impl UiTree {
             self.popups
                 .iter()
                 .rev()
+                .filter(|popup| popup.widget.is_open())
                 .find_map(|p| translate_virtual(p.widget.as_ref(), id, event))
         })
     }
@@ -3482,7 +5014,19 @@ impl UiTree {
     /// 失败：无（不 panic）。若 `result` 要求 Relayout，会在此处标记布局失效——
     /// 这是**所有入口**（dispatch / dispatch_to / RPC）共用的语义，
     /// 否则 RPC 触发的 Relayout 会变成空操作，索引与布局永远停在旧状态。
-    fn finish_dispatch(&mut self, mut ctx: EventCtx, result: EventResult) -> EventResult {
+    fn finish_dispatch(&mut self, ctx: EventCtx, result: EventResult) -> EventResult {
+        self.finish_dispatch_with(ctx, result, true)
+    }
+
+    /// `followups=false`：保留命令、重绘/重排、IME、动画、指针捕获和语义失效，
+    /// 但不落实 focus/close/popup 请求。用于关闭浮层前的失焦通知——控件必须
+    /// 收到真实 `Focus(false)`，树本身不能被这次通知反向拆除。
+    fn finish_dispatch_with(
+        &mut self,
+        mut ctx: EventCtx,
+        result: EventResult,
+        followups: bool,
+    ) -> EventResult {
         // 记录"谁请求了重排"：Relayout 的脏区要标在它身上（见 dispatch 分支）
         self.relayout_from = ctx.relayout_from.take();
         // 焦点快照只用于本次事件；提前归还容量，后面 `set_focus` 触发的
@@ -3532,25 +5076,36 @@ impl UiTree {
         // 组件请求的 IME 候选窗位置：留给应用层下一帧落实
         if ctx.ime_candidate.is_some() {
             self.pending_ime = ctx.ime_candidate;
+            self.pending_ime_owner = Some(
+                self.popup_id_owning_target(&target)
+                    .map(|id| PopupFocusOwner::Popup(id.to_string()))
+                    .unwrap_or(PopupFocusOwner::Main),
+            );
         }
 
-        if let Some(want) = ctx.focus_request.clone() {
-            self.set_focus(Some(want));
-        }
+        if followups {
+            if let Some(want) = ctx.focus_request.clone() {
+                self.set_focus(Some(want));
+            }
 
-        // 组件在事件里提交的浮层请求：到这里才真正构造 + 挂载。
-        // 工厂已经拿到了需要的数据，此时再调用不会与 `&mut tree` 冲突。
-        // 先关、后开：同一次分发里同时要求关与开时，
-        // 先执行关能避免"新浮层被旧请求关掉"。
-        for id in std::mem::take(&mut ctx.close_popup_requests) {
-            self.close_popup(&id);
-        }
-        for req in ctx.popup_requests.drain(..) {
-            let widget = (req.factory)();
-            if req.modal {
-                self.open_modal_popup(widget, req.anchor);
+            // 组件在事件里提交的浮层请求：到这里才真正构造 + 挂载。
+            // 工厂已经拿到了需要的数据，此时再调用不会与 `&mut tree` 冲突。
+            // 先关、后开：同一次分发里同时要求关与开时，
+            // 先执行关能避免"新浮层被旧请求关掉"。
+            for id in std::mem::take(&mut ctx.close_popup_requests) {
+                self.close_popup(&id);
+            }
+            if self.in_focus_change {
+                self.deferred_popup_requests.append(&mut ctx.popup_requests);
             } else {
-                self.open_popup(widget, req.anchor);
+                for req in ctx.popup_requests.drain(..) {
+                    let widget = (req.factory)();
+                    if req.modal {
+                        self.open_modal_popup(widget, req.anchor);
+                    } else {
+                        self.open_popup(widget, req.anchor);
+                    }
+                }
             }
         }
         // 组件请求的属性动画：交给 `animate()`。节点取本次命中的 `ctx.target`（空则 None）。
@@ -3573,13 +5128,29 @@ impl UiTree {
 
         match ctx.pointer_capture.take() {
             Some(PointerCapture::Capture(id)) => {
-                // 路径在捕获时就解析好，后续 MouseMove 不再查找、不再分配
-                self.captured_path = self.find_path(&id);
-                self.captured_pointer = Some(id);
+                // 路径在捕获时就解析好，后续 MouseMove 不再查找、不再分配。
+                // 非法目标（已关闭浮层/关闭子树/禁用节点）必须拒绝，不能留下
+                // 一个永远收不到有效目标事件、却会拦截其他命中的悬空捕获。
+                if let Some(cap) = self.resolve_capture(&id) {
+                    if self.capture_is_valid(&cap) {
+                        self.capture = Some(cap);
+                    } else {
+                        self.clear_pointer_capture_lost();
+                    }
+                } else {
+                    self.clear_pointer_capture_lost();
+                }
             }
             Some(PointerCapture::Release) => {
-                self.captured_pointer = None;
-                self.captured_path = None;
+                // 只允许当前事件的目标释放自己的捕获；冒泡链上的祖先或其他
+                // 控件不能误放别人的拖拽。
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|cap| cap.target == target)
+                {
+                    self.clear_pointer_capture();
+                }
             }
             None => {}
         }
@@ -3659,6 +5230,147 @@ impl UiTree {
         }
         app_commands
     }
+
+    /// 在完整控件树上执行只读调试查询。
+    ///
+    /// 遍历顺序固定为：主树前序深度优先，然后按打开浮层的 z-order（从底到顶）
+    /// 依次遍历各浮层子树。结果受 `query.limit` 与调用方 `limit` 的较小值限制，
+    /// 且最终不超过 [`DEBUG_QUERY_MAX_LIMIT`]；`limit == 0` 返回空结果。
+    ///
+    /// 敏感节点的 `value` 在匹配前替换为与语义树快照相同的 `<redacted>`，
+    /// 因此调用方无法通过查询是否命中推断真实值。返回的 [`DebugNodeRef`] 也不含
+    /// 任何可脱敏载荷字段。
+    ///
+    /// 本方法不修改焦点、脏区、布局请求、IME 候选点或浮层 generation。
+    pub fn debug_query_nodes(
+        &self,
+        query: &crate::query::Query,
+        limit: usize,
+    ) -> Vec<DebugNodeRef> {
+        self.debug_query_nodes_with_budget(query, limit, DEBUG_QUERY_MAX_VISITED)
+            .0
+    }
+
+    fn debug_query_nodes_with_budget(
+        &self,
+        query: &crate::query::Query,
+        limit: usize,
+        visited_budget: usize,
+    ) -> (Vec<DebugNodeRef>, usize) {
+        #[allow(clippy::too_many_arguments)]
+        fn walk<'a>(
+            node: &'a dyn Widget,
+            focus: Option<&str>,
+            origin: &DebugNodeOrigin,
+            ancestors: &mut Vec<&'a dyn Widget>,
+            query: &crate::query::Query,
+            limit: usize,
+            rect_override: Option<Rect>,
+            out: &mut Vec<DebugNodeRef>,
+            visited: &mut usize,
+            visited_budget: usize,
+        ) {
+            if out.len() >= limit || *visited >= visited_budget {
+                return;
+            }
+            *visited = visited.saturating_add(1);
+
+            let mut semantics = decorate_semantics(node.id(), node.semantics(), ancestors);
+            semantics.role = node.role();
+            if semantics.sensitive {
+                semantics.value = "<redacted>".to_string();
+                semantics.description = "<redacted>".to_string();
+                semantics.state = crate::json::Json::obj();
+                semantics.props.clear();
+            }
+
+            if query.matches(node.id(), &semantics) {
+                out.push(DebugNodeRef {
+                    id: node.id().to_string(),
+                    role: node.role().as_str().to_string(),
+                    rect: rect_override.unwrap_or_else(|| node.rect()),
+                    focused: focus == Some(node.id()),
+                    sensitive: semantics.sensitive,
+                    origin: origin.clone(),
+                });
+            }
+            if out.len() >= limit {
+                return;
+            }
+
+            ancestors.push(node);
+            for child in node.children() {
+                walk(
+                    child.as_ref(),
+                    focus,
+                    origin,
+                    ancestors,
+                    query,
+                    limit,
+                    None,
+                    out,
+                    visited,
+                    visited_budget,
+                );
+                if out.len() >= limit || *visited >= visited_budget {
+                    break;
+                }
+            }
+            ancestors.pop();
+        }
+
+        let limit = query
+            .limit
+            .map_or(limit, |query_limit| query_limit.min(limit))
+            .min(DEBUG_QUERY_MAX_LIMIT);
+        let mut out = Vec::new();
+        let mut visited = 0;
+        if limit == 0 {
+            return (out, visited);
+        }
+
+        let focus = self.focus.as_deref();
+        walk(
+            self.root.as_ref(),
+            focus,
+            &DebugNodeOrigin::Main,
+            &mut Vec::new(),
+            query,
+            limit,
+            None,
+            &mut out,
+            &mut visited,
+            visited_budget,
+        );
+        for (z_index, popup) in self
+            .popups
+            .iter()
+            .filter(|popup| popup.widget.is_open())
+            .enumerate()
+        {
+            if out.len() >= limit || visited >= visited_budget {
+                break;
+            }
+            let origin = DebugNodeOrigin::Popup {
+                id: popup.id.clone(),
+                z_index: z_index as u32,
+            };
+            walk(
+                popup.widget.as_ref(),
+                focus,
+                &origin,
+                &mut Vec::new(),
+                query,
+                limit,
+                Some(popup.rect),
+                &mut out,
+                &mut visited,
+                visited_budget,
+            );
+        }
+        (out, visited)
+    }
+
     /// 导出语义树为 JSON（RPC get_tree 的返回体）。
     ///
     /// 形状与 [NodeInfo] 一致：id / role / rect / focused / label / value /
@@ -3673,11 +5385,29 @@ impl UiTree {
             use crate::json::Json;
             let rect = node.rect();
             let sem = decorate_semantics(node.id(), node.semantics(), ancestors);
+            let sensitive = sem.sensitive;
 
             let mut props = Json::obj();
-            for (k, v) in &sem.props {
-                props = props.set(k, v.clone());
+            if !sensitive {
+                for (k, v) in &sem.props {
+                    props = props.set(k, v.clone());
+                }
             }
+            let value = if sensitive {
+                "<redacted>".to_string()
+            } else {
+                sem.value.clone()
+            };
+            let description = if sensitive {
+                "<redacted>".to_string()
+            } else {
+                sem.description.clone()
+            };
+            let state = if sensitive {
+                Json::obj()
+            } else {
+                sem.state.clone()
+            };
 
             ancestors.push(node);
             let children = Json::Arr(
@@ -3701,14 +5431,15 @@ impl UiTree {
                 )
                 .set("focused", focus == Some(node.id()))
                 .set("label", sem.label.clone())
-                .set("value", sem.value.clone())
-                .set("description", sem.description.clone())
+                .set("value", value)
+                .set("description", description)
                 .set(
                     "actions",
                     Json::Arr(sem.actions.iter().map(|a| a.to_json()).collect()),
                 )
                 .set("props", props)
-                .set("state", sem.state.clone())
+                .set("state", state)
+                .set("sensitive", sensitive)
                 .set("revision", node.revision())
                 .set("disabled", sem.disabled)
                 .set(
@@ -3733,6 +5464,7 @@ impl UiTree {
         let popups = crate::json::Json::Arr(
             self.popups
                 .iter()
+                .filter(|p| p.widget.is_open())
                 .map(|p| {
                     let mut j =
                         node_json(p.widget.as_ref(), self.focus.as_deref(), &mut Vec::new());
@@ -3743,6 +5475,316 @@ impl UiTree {
         );
         node_json(self.root.as_ref(), self.focus.as_deref(), &mut Vec::new()).set("popups", popups)
     }
+
+    /// 显式开启或关闭 action/event trace。
+    ///
+    /// 默认关闭。开启时分配固定容量为 128 的环形缓冲；重复开启不会重置已有
+    /// trace。关闭会释放缓冲并停止记录，再次开启从空 trace 开始。
+    ///
+    /// **`UiEvent::Tick` 是宿主心跳，不记录。** 有动画订阅者时 Tick 每 16ms
+    /// 到达一次，若写入 128 条环形缓冲会在约 2 秒内把真实输入/action 冲掉。
+    /// Tick 心跳请改看调试快照的 `debug.ticks` / `tree.tickSubscribers`。
+    pub fn debug_set_trace_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.debug_trace.is_none() {
+                self.debug_trace = Some(DebugTraceState::new());
+            }
+        } else {
+            self.debug_trace = None;
+        }
+    }
+
+    /// 当前是否开启 action/event trace。
+    pub fn debug_trace_enabled(&self) -> bool {
+        self.debug_trace.is_some()
+    }
+
+    /// 清空已采集的 action/event trace，并重置序号与 dropped。
+    ///
+    /// 关闭状态下调用是幂等 no-op；开启状态下保留已分配的固定容量。
+    pub fn debug_clear_trace(&mut self) {
+        if let Some(state) = self.debug_trace.as_mut() {
+            state.clear();
+        }
+    }
+
+    /// 返回只读 action/event trace JSON。
+    ///
+    /// 关闭时 `entries` 恒为空，`capacity` 为 0。启用后每条记录只含事件类别、
+    /// 目标 id、可选 action 名、结果 flags、命令数量与前后焦点；不会记录
+    /// Text/Composition 内容、动作 args 或任何 Semantics value/description，
+    /// 也不记录宿主心跳 `UiEvent::Tick`。
+    pub fn debug_trace_json(&self) -> crate::json::Json {
+        use crate::json::Json;
+
+        let Some(state) = self.debug_trace.as_ref() else {
+            return Json::obj()
+                .set("enabled", false)
+                .set("capacity", 0usize)
+                .set("entryCount", 0usize)
+                .set("dropped", 0u64)
+                .set("entries", Json::Arr(Vec::new()));
+        };
+        let optional_string = |value: Option<&str>| match value {
+            Some(value) => Json::from(value),
+            None => Json::Null,
+        };
+        let entries = state
+            .entries
+            .iter()
+            .map(|entry| {
+                Json::obj()
+                    .set("sequence", entry.sequence)
+                    .set("category", entry.category)
+                    .set("target", optional_string(entry.target.as_deref()))
+                    .set("actionName", optional_string(entry.action_name.as_deref()))
+                    .set(
+                        "result",
+                        Json::obj()
+                            .set("handled", entry.result.is_handled())
+                            .set("redraw", entry.result.needs_redraw())
+                            .set("relayout", entry.result.needs_relayout()),
+                    )
+                    .set("commandCount", entry.command_count)
+                    .set(
+                        "focusBefore",
+                        optional_string(entry.focus_before.as_deref()),
+                    )
+                    .set("focusAfter", optional_string(entry.focus_after.as_deref()))
+                    .set(
+                        "focusChanged",
+                        entry.focus_before.as_deref() != entry.focus_after.as_deref(),
+                    )
+            })
+            .collect();
+        Json::obj()
+            .set("enabled", true)
+            .set("capacity", state.capacity)
+            .set("entryCount", state.entries.len())
+            .set("dropped", state.dropped)
+            .set("entries", Json::Arr(entries))
+    }
+
+    fn record_debug_trace(
+        &mut self,
+        event: &UiEvent,
+        focus_before: Option<String>,
+        commands_before: usize,
+        result: EventResult,
+    ) {
+        let target = (!self.target_buf.is_empty()).then(|| self.target_buf.clone());
+        let action_name = match event {
+            UiEvent::Action { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        let entry = DebugTraceEntry {
+            sequence: 0,
+            category: debug_event_category(event),
+            target,
+            action_name,
+            result,
+            command_count: self.pending.len().saturating_sub(commands_before),
+            focus_before,
+            focus_after: self.focus.clone(),
+        };
+        if let Some(state) = self.debug_trace.as_mut() {
+            state.push(entry);
+        }
+    }
+
+    /// 导出只读开发者调试快照。
+    ///
+    /// 这个接口只供 CLI、测试和调试面板按需调用，不在 dispatch/layout/render
+    /// 热路径内执行；调用本身不改变焦点、悬停、脏区、布局缓存、pending IME、
+    /// capture 或原生浮层 generation。`nativeStack.generation` 因此表示最近一次
+    /// 已提交的 generation，读取快照不会推进它。
+    ///
+    /// 字段采用与现有 JSON 协议一致的 camelCase 风格。`dirty.area` 是显式脏
+    /// 矩形面积之和；`dirty.full == true` 时按当前 viewport 面积报告整窗
+    /// 重绘面积（此时 `rectCount` 仍为 0，`DirtyRegion` 不保存矩形列表）。
+    ///
+    /// `actionTrace` 始终是只读字段；只有显式调用
+    /// [`Self::debug_set_trace_enabled`] 后才会分配缓冲并记录条目。默认关闭
+    /// 时普通 `dispatch` 的分配与状态写入不变。
+    /// 后端接线只需在控制面显式调用本方法，不应每帧自动序列化。
+    pub fn debug_snapshot_json(&self) -> crate::json::Json {
+        use crate::json::Json;
+
+        let rect_json = |rect: Rect| {
+            Json::obj()
+                .set("x", rect.x)
+                .set("y", rect.y)
+                .set("w", rect.w)
+                .set("h", rect.h)
+        };
+        let optional_string = |value: Option<&str>| match value {
+            Some(value) => Json::from(value),
+            None => Json::Null,
+        };
+        let focus_owner_json = |owner: &PopupFocusOwner| match owner {
+            PopupFocusOwner::Main => Json::obj().set("kind", "main"),
+            PopupFocusOwner::Popup(id) => Json::obj().set("kind", "popup").set("id", id.clone()),
+        };
+        let pointer_owner_json = |owner: &PopupPointerOwner| match owner {
+            PopupPointerOwner::Main => Json::obj().set("kind", "main"),
+            PopupPointerOwner::Popup(id) => Json::obj().set("kind", "popup").set("id", id.clone()),
+            PopupPointerOwner::Lost => Json::obj().set("kind", "lost"),
+        };
+
+        let viewport = self.viewport();
+        let dirty = self.dirty();
+        let dirty_area = if dirty.is_full() {
+            viewport.w.max(0.0) as f64 * viewport.h.max(0.0) as f64
+        } else {
+            dirty
+                .rects()
+                .iter()
+                .map(|rect| rect.w.max(0.0) as f64 * rect.h.max(0.0) as f64)
+                .sum()
+        };
+        let visible_layers = self.collect_visible_popup_layers();
+        let native_layers = visible_layers.as_deref().unwrap_or(&[]);
+        let modal_present = native_layers.iter().any(|layer| layer.modal);
+        let focus_owner = self.native_popup_focus_owner(native_layers);
+        let pointer_owner = self.native_popup_pointer_owner(native_layers, modal_present);
+        let ime_owner = self
+            .native_popup_ime_anchor(native_layers, &focus_owner)
+            .map(|anchor| anchor.owner);
+        let focused_popup = self
+            .focus
+            .as_deref()
+            .and_then(|focus| self.popup_id_owning_target(focus));
+        // `z` 是**打开浮层**在开启顺序中的序号（0 最底）；关闭但保留到
+        // 下一次输入 sweep 的浮层被过滤，不占序号。与查询的 z_index 同源。
+        let popups = Json::Arr(
+            self.popups
+                .iter()
+                .filter(|popup| popup.widget.is_open())
+                .enumerate()
+                .map(|(z, popup)| {
+                    Json::obj()
+                        .set("id", popup.id.clone())
+                        .set("z", z)
+                        .set("native", popup.native)
+                        .set("modal", popup.modal)
+                        .set("rect", rect_json(popup.rect))
+                        .set(
+                            "focus",
+                            focused_popup.is_some_and(|id| id == popup.id.as_str()),
+                        )
+                })
+                .collect(),
+        );
+        let (revision_count, revision_max, revision_nonzero) =
+            self.debug_semantic_revision_summary();
+
+        Json::obj()
+            .set("schemaVersion", 1u16)
+            .set(
+                "viewport",
+                Json::obj()
+                    .set("width", viewport.w as f64)
+                    .set("height", viewport.h as f64),
+            )
+            .set("nodeCount", self.node_count())
+            .set("focus", optional_string(self.focus.as_deref()))
+            .set("hovered", optional_string(self.hovered.as_deref()))
+            .set(
+                "dirty",
+                Json::obj()
+                    .set("full", dirty.is_full())
+                    .set("rectCount", dirty.len())
+                    .set("area", dirty_area),
+            )
+            .set("popups", popups)
+            .set(
+                "nativeStack",
+                Json::obj()
+                    .set("generation", self.native_popup_stack_generation)
+                    .set(
+                        "available",
+                        self.popup_hosting == PopupHosting::NativeWhenClipped
+                            && visible_layers.is_some(),
+                    )
+                    .set(
+                        "hosting",
+                        match self.popup_hosting {
+                            PopupHosting::InWindow => "inWindow",
+                            PopupHosting::NativeWhenClipped => "nativeWhenClipped",
+                        },
+                    )
+                    .set("visibleLayerCount", native_layers.len())
+                    .set("modalPresent", modal_present)
+                    .set("focusOwner", focus_owner_json(&focus_owner))
+                    .set("pointerOwner", pointer_owner_json(&pointer_owner))
+                    .set(
+                        "pointerCaptureLossEpoch",
+                        self.pointer_capture_loss_epoch()
+                            .map(Json::from)
+                            .unwrap_or(Json::Null),
+                    )
+                    .set(
+                        "imeOwner",
+                        ime_owner
+                            .as_ref()
+                            .map(focus_owner_json)
+                            .unwrap_or(Json::Null),
+                    ),
+            )
+            .set("actionTrace", self.debug_trace_json())
+            .set(
+                "duplicateIds",
+                Json::Arr(self.duplicate_ids().into_iter().map(Json::from).collect()),
+            )
+            .set(
+                "semanticRevision",
+                Json::obj()
+                    .set("count", revision_count)
+                    .set("max", revision_max)
+                    .set("nonZero", revision_nonzero),
+            )
+    }
+
+    /// 汇总语义 revision，只统计主树与当前打开浮层。
+    fn debug_semantic_revision_summary(&self) -> (usize, u64, usize) {
+        fn walk(
+            node: &dyn Widget,
+            counters: &HashMap<String, u64>,
+            count: &mut usize,
+            max: &mut u64,
+            nonzero: &mut usize,
+        ) {
+            let effective = node.revision() + counters.get(node.id()).copied().unwrap_or(0);
+            *count += 1;
+            *max = (*max).max(effective);
+            *nonzero += usize::from(effective != 0);
+            for child in node.children() {
+                walk(child.as_ref(), counters, count, max, nonzero);
+            }
+        }
+
+        let mut summary = (0, 0, 0);
+        walk(
+            self.root.as_ref(),
+            &self.rev,
+            &mut summary.0,
+            &mut summary.1,
+            &mut summary.2,
+        );
+        for popup in &self.popups {
+            if popup.widget.is_open() {
+                walk(
+                    popup.widget.as_ref(),
+                    &self.rev,
+                    &mut summary.0,
+                    &mut summary.1,
+                    &mut summary.2,
+                );
+            }
+        }
+        summary
+    }
+
     /// 导出语义树快照。
     pub fn snapshot(&self) -> NodeInfo {
         fn walk<'a>(
@@ -3821,7 +5863,7 @@ impl UiTree {
         );
         // 浮层也要进语义树：否则外部工具/无障碍看不见菜单里的项。
         // 挂在根节点的 `children` 末尾（与绘制顺序一致：浮层最后画）。
-        for popup in &self.popups {
+        for popup in self.popups.iter().filter(|p| p.widget.is_open()) {
             let mut info = walk(
                 popup.widget.as_ref(),
                 self.focus.as_deref(),
@@ -3835,6 +5877,35 @@ impl UiTree {
         }
         root
     }
+}
+
+fn debug_event_category(event: &UiEvent) -> &'static str {
+    match event {
+        UiEvent::Key { .. } => "key",
+        UiEvent::KeyRepeat { .. } => "keyRepeat",
+        UiEvent::KeyUp { .. } => "keyUp",
+        UiEvent::Text(_) => "text",
+        UiEvent::Compose(_) => "composition",
+        UiEvent::FileDrop { .. } => "fileDrop",
+        UiEvent::Wheel { .. } => "wheel",
+        UiEvent::MouseDown { .. } => "mouseDown",
+        UiEvent::MouseEnter => "mouseEnter",
+        UiEvent::MouseLeave => "mouseLeave",
+        UiEvent::MouseUp { .. } => "mouseUp",
+        UiEvent::MouseMove { .. } => "mouseMove",
+        UiEvent::Focus(_) => "focus",
+        UiEvent::Resize => "resize",
+        UiEvent::Tick => "tick",
+        UiEvent::Action { .. } => "action",
+    }
+}
+
+/// 是否把该事件写入调试 trace。
+///
+/// Tick 是自动心跳而非用户行为；记录它会在秒级内冲掉真实 action。
+/// MouseMove 虽然高频但由用户驱动，仍保留用于排查命中/悬停问题。
+fn debug_trace_captures(event: &UiEvent) -> bool {
+    !matches!(event, UiEvent::Tick)
 }
 
 /// 依次应用直接父节点与更远祖先的语义装饰。
@@ -3877,11 +5948,88 @@ fn translate_virtual(
         .find_map(|c| translate_virtual(c.as_ref(), target, event))
 }
 
+fn focusable_ids(node: &dyn Widget) -> Vec<String> {
+    fn walk(node: &dyn Widget, out: &mut Vec<String>) {
+        if !node.is_open() {
+            return;
+        }
+        if node.focusable() && !node.is_disabled() {
+            out.push(node.id().to_string());
+        }
+        for child in node.children() {
+            walk(child.as_ref(), out);
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(node, &mut out);
+    out
+}
+
+fn node_at_path_in<'a>(root: &'a dyn Widget, path: &[usize]) -> Option<&'a dyn Widget> {
+    let mut node = root;
+    for &index in path {
+        node = node.children().get(index)?.as_ref();
+    }
+    Some(node)
+}
+
+fn path_is_open_in(root: &dyn Widget, path: &[usize]) -> bool {
+    if !root.is_open() {
+        return false;
+    }
+    let mut node = root;
+    for &index in path {
+        let Some(child) = node.children().get(index) else {
+            return false;
+        };
+        if !child.is_open() {
+            return false;
+        }
+        node = child.as_ref();
+    }
+    true
+}
+
+fn popup_contains_target(popup: &Popup, id: &str) -> bool {
+    popup.id() == id || find_in(popup.widget.as_ref(), id).is_some()
+}
+
+fn positional_pos(event: &UiEvent) -> Option<Pos> {
+    match event {
+        UiEvent::MouseDown { pos, .. }
+        | UiEvent::MouseUp { pos, .. }
+        | UiEvent::MouseMove { pos }
+        | UiEvent::Wheel { pos, .. }
+        | UiEvent::FileDrop { pos, .. } => Some(*pos),
+        _ => None,
+    }
+}
+
 fn find_in<'a>(node: &'a dyn Widget, id: &str) -> Option<&'a dyn Widget> {
     if node.id() == id {
         return Some(node);
     }
     node.children().iter().find_map(|c| find_in(c.as_ref(), id))
+}
+
+fn find_path_in(node: &dyn Widget, id: &str) -> Option<Vec<usize>> {
+    fn walk(node: &dyn Widget, id: &str, path: &mut Vec<usize>) -> bool {
+        if node.id() == id {
+            return true;
+        }
+        for (index, child) in node.children().iter().enumerate() {
+            path.push(index);
+            if walk(child.as_ref(), id, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+
+    let mut path = Vec::new();
+    walk(node, id, &mut path).then_some(path)
 }
 
 fn find_in_mut<'a>(node: &'a mut dyn Widget, id: &str) -> Option<&'a mut dyn Widget> {
@@ -4177,15 +6325,37 @@ fn semantic_patch(
     old: &crate::widget::Semantics,
     new: &crate::widget::Semantics,
 ) -> crate::json::Json {
-    let mut out = diff_state(&old.state, &new.state);
+    let sensitive = new.sensitive;
+    let mut out = if sensitive {
+        crate::json::Json::obj()
+    } else {
+        diff_state(&old.state, &new.state)
+    };
     if old.label != new.label {
         out = out.set("label", new.label.as_str());
     }
     if old.value != new.value {
-        out = out.set("value", new.value.as_str());
+        out = out.set(
+            "value",
+            if sensitive {
+                "<redacted>"
+            } else {
+                new.value.as_str()
+            },
+        );
     }
     if old.description != new.description {
-        out = out.set("description", new.description.as_str());
+        out = out.set(
+            "description",
+            if sensitive {
+                "<redacted>"
+            } else {
+                new.description.as_str()
+            },
+        );
+    }
+    if sensitive && old.state != new.state && patch_is_empty(&out) {
+        out = out.set("state", crate::json::Json::obj());
     }
     if old.disabled != new.disabled {
         out = out.set("disabled", new.disabled);
@@ -4803,4 +6973,361 @@ mod dirty_clip_tests {
     }
 
     // ---- T12：悬停在容器上不标脏容器的整块矩形 ----
+}
+
+#[cfg(test)]
+mod debug_query_tests {
+    use super::*;
+    use crate::json::Json;
+    use crate::layout::LayoutCache;
+    use crate::query::Query;
+    use crate::widget::Constraints;
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct Node {
+        id: String,
+        rect: Rect,
+        kids: Vec<Box<dyn Widget>>,
+        label: String,
+        value: String,
+        sensitive: bool,
+        open: bool,
+    }
+
+    impl Node {
+        fn new(id: &str, kids: Vec<Box<dyn Widget>>) -> Self {
+            Self {
+                id: id.to_string(),
+                rect: Rect::ZERO,
+                kids,
+                label: id.to_string(),
+                value: String::new(),
+                sensitive: false,
+                open: true,
+            }
+        }
+
+        fn secret(mut self, value: &str) -> Self {
+            self.value = value.to_string();
+            self.sensitive = true;
+            self
+        }
+    }
+
+    impl Widget for Node {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(120.0, 40.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            for (index, child) in self.kids.iter_mut().enumerate() {
+                child.arrange(
+                    Rect::new(
+                        rect.x + 8.0,
+                        rect.y + 8.0 + index as f32 * 24.0,
+                        rect.w.max(1.0) - 16.0,
+                        20.0,
+                    ),
+                    metrics,
+                    cache,
+                );
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if matches!(event, UiEvent::Focus(true)) {
+                ctx.set_ime_candidate(Pos::new(17.0, 29.0));
+            }
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+                .label(self.label.clone())
+                .value(self.value.clone())
+                .sensitive(self.sensitive)
+                .exposed(true)
+        }
+    }
+
+    #[test]
+    fn debug_query_is_read_only_redacted_and_ordered_main_then_open_popups() {
+        let sensitive = Node::new("main-sensitive", Vec::new()).secret("QUERY_SECRET_VALUE");
+        let root = Node::new("main", vec![Box::new(sensitive)]);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = Metrics;
+        tree.layout(Size::new(320.0, 200.0), &metrics);
+
+        let popup_a = Node::new(
+            "popup-a",
+            vec![Box::new(Node::new("popup-a-child", Vec::new()))],
+        );
+        let popup_b = Node::new("popup-b", Vec::new());
+        assert!(tree.open_popup(Box::new(popup_a), Rect::new(20.0, 20.0, 120.0, 60.0)));
+        assert!(tree.open_popup(Box::new(popup_b), Rect::new(40.0, 40.0, 120.0, 60.0)));
+        tree.layout(Size::new(320.0, 200.0), &metrics);
+        assert!(tree.set_focus(Some("main-sensitive".to_string())));
+
+        // 只读契约不能只看 JSON：直接抓住 IME 候选、脏区、布局缓存与索引表，
+        // 防止查询意外消费 pending IME（take_pending_ime）或触发布局/索引重建。
+        let ime_before = tree.pending_ime;
+        assert!(
+            ime_before.is_some(),
+            "焦点事件应留下 IME 候选点，供后续只读断言"
+        );
+        let ime_owner_before = tree.pending_ime_owner.clone();
+        let dirty_full_before = tree.dirty.is_full();
+        let dirty_rects_before = tree.dirty.rects().to_vec();
+        let layout_stats_before = tree.layout_stats();
+        let layout_requested_before = tree.layout_requested;
+        let node_index_before = tree.nodes.len();
+
+        let before = tree.debug_snapshot_json().dump();
+        let secrets = tree.debug_query_nodes(&Query::parse("value~=QUERY_SECRET").unwrap(), 20);
+        assert!(secrets.is_empty(), "敏感节点的真实 value 不得参与匹配");
+
+        let redacted = tree.debug_query_nodes(&Query::parse("value~=redacted").unwrap(), 20);
+        assert_eq!(redacted.len(), 1);
+        assert_eq!(redacted[0].id, "main-sensitive");
+        assert!(redacted[0].sensitive);
+        assert!(redacted[0].focused);
+        assert_eq!(redacted[0].origin, DebugNodeOrigin::Main);
+
+        let ordered = tree.debug_query_nodes(&Query::parse("").unwrap(), 3);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["main", "main-sensitive", "popup-a"]
+        );
+        assert_eq!(
+            ordered[2].origin,
+            DebugNodeOrigin::Popup {
+                id: "popup-a".to_string(),
+                z_index: 0
+            }
+        );
+
+        let popup_child = tree.debug_query_nodes(&Query::parse("id=popup-a-child").unwrap(), 1);
+        assert_eq!(popup_child.len(), 1);
+        assert_eq!(
+            popup_child[0].origin,
+            DebugNodeOrigin::Popup {
+                id: "popup-a".to_string(),
+                z_index: 0
+            }
+        );
+        let popup_b = tree.debug_query_nodes(&Query::parse("id=popup-b").unwrap(), 1);
+        assert_eq!(
+            popup_b[0].origin,
+            DebugNodeOrigin::Popup {
+                id: "popup-b".to_string(),
+                z_index: 1
+            }
+        );
+        assert_eq!(
+            tree.debug_query_nodes(&Query::parse("limit=1").unwrap(), 20)
+                .len(),
+            1,
+            "选择器 limit 必须进一步收紧调用方上限"
+        );
+        assert!(
+            tree.debug_query_nodes(&Query::parse("").unwrap(), 0)
+                .is_empty(),
+            "limit=0 必须返回空结果"
+        );
+
+        let after = tree.debug_snapshot_json().dump();
+        assert_eq!(
+            before, after,
+            "查询不得改变焦点、脏区、布局、IME 候选点或浮层 generation"
+        );
+        assert_eq!(tree.focus(), Some("main-sensitive"));
+        assert_eq!(tree.pending_ime, ime_before, "查询不得消费 pending IME");
+        assert_eq!(
+            tree.pending_ime_owner, ime_owner_before,
+            "查询不得改变 pending IME owner"
+        );
+        assert_eq!(
+            tree.dirty.is_full(),
+            dirty_full_before,
+            "查询不得改全量脏标记"
+        );
+        assert_eq!(
+            tree.dirty.rects(),
+            dirty_rects_before.as_slice(),
+            "查询不得修改脏矩形"
+        );
+        assert_eq!(
+            tree.layout_stats(),
+            layout_stats_before,
+            "查询不得触发布局测量/arrange"
+        );
+        assert_eq!(
+            tree.layout_requested, layout_requested_before,
+            "查询不得请求下一帧重排"
+        );
+        assert_eq!(
+            tree.nodes.len(),
+            node_index_before,
+            "查询不得重建节点索引表"
+        );
+    }
+
+    #[test]
+    fn debug_query_popup_z_matches_diagnostics_with_closed_popup_retained() {
+        let mut tree = UiTree::new(Box::new(Node::new("root", Vec::new())));
+        assert!(tree.open_popup(
+            Box::new(Node::new("popup-a", Vec::new())),
+            Rect::new(20.0, 20.0, 120.0, 60.0)
+        ));
+        assert!(tree.open_popup(
+            Box::new(Node::new("popup-b", Vec::new())),
+            Rect::new(40.0, 40.0, 120.0, 60.0)
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        // 关闭中的 popup 会保留到下一次输入 sweep；此处必须仍能保持 z 一致。
+        tree.node_as_mut::<Node>("popup-a")
+            .expect("popup-a root")
+            .open = false;
+
+        let nodes = tree.debug_query_nodes(&Query::parse("id=popup-b").unwrap(), 2);
+        assert_eq!(nodes.len(), 1);
+        let query_z = match nodes[0].origin {
+            DebugNodeOrigin::Popup { z_index, .. } => z_index,
+            DebugNodeOrigin::Main => panic!("popup-b 必须来自 popup"),
+        };
+
+        let diagnostics = tree.debug_snapshot_json();
+        let popups = match diagnostics.get("popups").expect("popups") {
+            Json::Arr(items) => items,
+            _ => panic!("popups 必须是数组"),
+        };
+        let popup_b = popups
+            .iter()
+            .find(|popup| popup.get("id").and_then(Json::as_str) == Some("popup-b"))
+            .expect("popup-b diagnostics");
+        let diag_z = popup_b.get("z").and_then(Json::as_f64).expect("popup-b z") as u32;
+
+        assert_eq!(query_z, diag_z, "query 与 diagnostics 的 popup z 必须一致");
+        assert_eq!(query_z, 0, "关闭中的 popup 不得占据可见 z 序号");
+    }
+
+    #[test]
+    fn debug_query_limit_is_capped() {
+        let kids: Vec<Box<dyn Widget>> = (0..DEBUG_QUERY_MAX_LIMIT + 8)
+            .map(|index| Box::new(Node::new(&format!("n{index}"), Vec::new())) as Box<dyn Widget>)
+            .collect();
+        let tree = UiTree::new(Box::new(Node::new("root", kids)));
+        let nodes = tree.debug_query_nodes(&Query::parse("").unwrap(), usize::MAX);
+        assert_eq!(nodes.len(), DEBUG_QUERY_MAX_LIMIT);
+    }
+
+    #[test]
+    fn debug_query_visited_budget_caps_non_matching_traversal() {
+        let kids: Vec<Box<dyn Widget>> = (0..8)
+            .map(|index| Box::new(Node::new(&format!("n{index}"), Vec::new())) as Box<dyn Widget>)
+            .collect();
+        let tree = UiTree::new(Box::new(Node::new("root", kids)));
+
+        let (nodes, visited) = tree.debug_query_nodes_with_budget(
+            &Query::parse("id=does-not-exist").unwrap(),
+            usize::MAX,
+            3,
+        );
+        assert!(nodes.is_empty());
+        assert_eq!(
+            visited, 3,
+            "遍历预算必须在访问 3 个节点后停止，而不是只看命中数"
+        );
+
+        let (nodes, visited) = tree.debug_query_nodes_with_budget(
+            &Query::parse("").unwrap(),
+            0,
+            DEBUG_QUERY_MAX_VISITED,
+        );
+        assert!(nodes.is_empty());
+        assert_eq!(visited, 0, "limit=0 必须在遍历前直接返回");
+    }
+
+    #[test]
+    fn debug_query_zero_rect_popup_keeps_open_z_semantics() {
+        let mut tree = UiTree::new(Box::new(Node::new("root", Vec::new())));
+        assert!(tree.open_popup(Box::new(Node::new("zero-popup", Vec::new())), Rect::ZERO));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        // 模拟“打开但尚未布局 / 被裁剪为零矩形”的 popup。
+        tree.popups[0].rect = Rect::ZERO;
+
+        let nodes = tree.debug_query_nodes(&Query::parse("id=zero-popup").unwrap(), 1);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].rect, Rect::ZERO);
+        let z = match nodes[0].origin {
+            DebugNodeOrigin::Popup { z_index, .. } => z_index,
+            DebugNodeOrigin::Main => panic!("zero-popup 必须来自 popup"),
+        };
+        assert_eq!(z, 0, "零矩形 popup 仍按打开顺序占 z 序号");
+
+        let diagnostics = tree.debug_snapshot_json();
+        let popups = match diagnostics.get("popups").expect("popups") {
+            Json::Arr(items) => items,
+            _ => panic!("popups 必须是数组"),
+        };
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].get("z").and_then(Json::as_f64), Some(0.0));
+        let rect = popups[0].get("rect").expect("popup rect");
+        assert_eq!(rect.get("w").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(rect.get("h").and_then(Json::as_f64), Some(0.0));
+    }
 }

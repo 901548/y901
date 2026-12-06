@@ -1,0 +1,110 @@
+Web debug action trace browser verification
+Date: 2026-12-06 Asia/Shanghai
+Workspace: F:\Y901
+Browser: Google Chrome 158.0.8127.91
+Node: v24.19.0
+Environment: CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2
+
+Build
+-----
+Command:
+  $env:CARGO_TARGET_DIR='F:\Y901\target\agent-web-debug'
+  pwsh -File scripts/web-build.ps1 -Profile release
+
+Result:
+  wasm-bindgen 0.2.129
+  wasm-pack 0.15.1
+  rustc 1.92.0 (ded5c06cf 2025-12-08)
+  wasm32-unknown-unknown installed
+  cargo release wasm32 build: PASS
+  wasm-bindgen -> www/pkg: PASS
+  www/pkg wasm size: 990890 B
+  web-build.ps1 exit code: 0
+
+The build script's required export check now includes:
+  y901_debug_set_action_trace_enabled
+  y901_debug_set_action_trace_enabled_for
+  y901_debug_clear_action_trace
+  y901_debug_clear_action_trace_for
+
+Post-smoke www/pkg/y901_shell.d.ts export check:
+  export function y901_debug_clear_action_trace(): void;
+  export function y901_debug_clear_action_trace_for(instance_id: string): void;
+  export function y901_debug_set_action_trace_enabled(on: boolean): void;
+  export function y901_debug_set_action_trace_enabled_for(instance_id: string, on: boolean): void;
+
+Existing Web smoke
+------------------
+Command:
+  pwsh -File scripts/web-smoke.ps1
+
+Result: PASS
+WEB SMOKE: PASS
+WEB_SMOKE_EXIT=0
+
+The run included real Chrome/CDP checks for canvas painting, DPI/resize,
+interaction, touch, IME, file drop, ARIA/AXTree, form required/invalid and live
+region, Tabs/table/collections/composites/overlays, multi-runtime isolation,
+clipboard fallbacks, debug snapshot, ticks, Fullscreen, WebGL2 and WebGL batch
+baselines.
+
+Key debug step output:
+  [web-smoke] 开发者调试实测 schema=1 runtime=dev renderer=2d nodes=25
+  frame=11 total_frame=0us wheel+=1 stats-off-clear=OK stats-on-again=OK
+  runtimes=1 tree=panel:root tree-nodes=25 tree-rows=25 tree-tags=92
+  tree-query=12/12 tree-filter=OK tree-action=save:click/redraw
+  tree-ui-action=+1 tree-invalid=rejected tree-param=redraw,relayout
+  tree-row=2 tree-args-invalid=rejected tree-ui-param=admin-ui-param
+  trace-cap=64 trace-evict=OK trace-clear=OK
+
+Shaping smoke
+-------------
+Command:
+  pwsh -File scripts/web-shaping-smoke.ps1
+
+Result: PASS
+WEB_SHAPING_SMOKE_EXIT=0
+PROBE_SUMMARY={"ready":true,"ok":true,"stage":"ready","error":"","pkgLoaded":true,"runtimeStarted":true,"runtimeId":"default","primaryLoaded":true,"fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorRegression":false,"invalidFallbackRejected":false,"invalidFallbackError":"","fontLoadStatsEnabled":false,"colorEmojiEnabled":false,"colorEmojiStatus":"disabled","consoleErrors":0,"consoleErrorMessages":[],"runtimeTextApplied":true,"runtimeTextErrors":0,"textLength":88,"sampleWidth":324.06,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"sampleFontsReady":true,"canvasWidth":712,"canvasHeight":418,"runtimeRenderCalls":26,"runtimeUploadedFrames":3,"runtimeCanvasChanged":true,"runtimeCanvasInk":4940,"dpr":1}
+
+New debug.html action trace CDP probe
+-------------------------------------
+Probe:
+  scripts/web-cdp-probe.mjs
+  mode: debug-trace
+  wrapper: scripts/web-debug-trace-probe.ps1
+
+Command:
+  pwsh -File scripts/web-debug-trace-probe.ps1 -TimeoutMs 30000
+
+Result: exit 0, no RuntimeError.
+
+CDP_RESULT:
+{"api":{"hasSet":true,"hasClear":true,"hasEnableButton":true,"hasDisableButton":true,"hasClearButton":true},"initial":{"enabled":false,"capacity":0,"entryCount":0},"enabled":{"enabled":true,"capacity":128,"entryCount":0,"dropped":0},"recorded":{"enabled":true,"capacity":128,"entryCount":5,"dropped":0,"actionNames":["click","set_text"],"resultFlags":[{"handled":false,"redraw":false,"relayout":false},{"handled":true,"redraw":true,"relayout":false},{"handled":true,"redraw":true,"relayout":false},{"handled":false,"redraw":false,"relayout":false},{"handled":false,"redraw":false,"relayout":false}],"hostTraceEntries":2},"cleared":{"enabled":true,"capacity":128,"entryCount":0},"disabled":{"enabled":false,"capacity":0,"entryCount":0},"privacy":{"actionSentinelLeaked":false,"commandSentinelLeaked":false,"payloadLikeHostDetails":[]},"runtimeErrors":[]}
+
+What was asserted:
+  - The four exported functions are present and the page imports them.
+  - The debug page exposes all three action-trace controls.
+  - Initial tree.actionTrace is disabled with capacity/entryCount 0.
+  - Enabling allocates capacity 128; real dispatchTree calls record 5 UI trace
+    entries, including action names click and set_text; dropped is 0.
+  - Clearing leaves enabled=true and capacity=128 with entryCount=0.
+  - Disabling returns enabled=false, capacity=0, entryCount=0.
+  - EVENT_SECRET_901 and COMMAND_SECRET_901 injected through action args are
+    absent from both tree.actionTrace and hostEvents.trace.
+  - Every hostEvents.trace detail passed the metadata-only check; no
+    payload-like detail remained.
+  - Runtime exception/error diagnostic count is 0.
+
+Static/syntax checks
+--------------------
+PASS: node --check scripts/web-cdp-probe.mjs
+PASS: node --input-type=module --check for www/debug.html module script
+PASS: PowerShell parser for scripts/web-debug-trace-probe.ps1
+
+Residual risks
+--------------
+- The smoke uses the default target directory because web-smoke.ps1 has a
+  hard-coded target\wasm32 path; the separate build used the isolated target.
+- Browser verification uses headless Chrome; no visible-window/manual UI
+  inspection was performed.
+- No commit/tag/push was performed.

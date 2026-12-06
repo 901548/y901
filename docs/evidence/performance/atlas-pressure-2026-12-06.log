@@ -1,0 +1,12 @@
+   Compiling y901-core v0.11.0 (F:\Y901\crates\y901-core)
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Finished `release` profile [optimized] target(s) in 25.18s
+     Running tests\atlas_pressure.rs (target\release\deps\atlas_pressure-93a73eac882ac2dc.exe)
+
+running 1 test
+ATLAS_PRESSURE_JSON={"schemaVersion":1,"test":"atlas_pressure_hot_set_never_blanks_or_thrashes","atlasSize":128,"frames":112,"hotSlots":32,"coldSlots":112,"coldBatch":4,"workingSetArea":19788,"atlasArea":16384,"pressureRatio":1.208,"totalEvictions":112,"maxEvictionsPerFrame":16,"maxDirtyRectsPerFrame":5,"hotRerasterizationRects":0,"hotPhaseRerasterizationRects":0,"maxHotPhaseRerasterizationRectsPerFrame":0,"maxAfterColdHotRecoveryRectsPerFrame":0,"fullAtlasDirtyFrames":37,"hotPixelMismatches":0,"hotRelocations":2619,"limits":{"maxHotPhaseRerasterizationRects":0,"maxAfterColdHotRecoveryRectsPerFrame":0,"maxEvictionsPerFrame":32,"maxDirtyRectsPerFrame":16,"maxFullAtlasDirtyFrames":72}}
+test atlas_pressure_hot_set_never_blanks_or_thrashes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

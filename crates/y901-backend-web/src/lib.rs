@@ -6,18 +6,43 @@
 //! 阶段：**S1-a**。已有：手写绑定、`Present` 上屏、`WasmWindow` 的 `WindowBackend` 实现。
 //! 未做（S1-b）：`WasmRuntime::run` + rAF 循环 + `create_runtime()` 的 wasm 分支。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use y901_render::soft::SoftBackend;
+use y901_runtime::profile::{FrameMeta, FrameProfile};
 use y901_runtime::render_stats::{self, BackendKind, RenderStats, StageId};
 use y901_runtime::runtime::frame_step_with_stats;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, RawEvent};
-use y901_ui::{DroppedFile, Json, Modifiers, MouseButton, Size, UiEvent, UiTree};
+use y901_ui::{DroppedFile, Json, Modifiers, MouseButton, Semantics, Size, UiEvent, UiTree};
+
+thread_local! {
+    /// 每个浏览器 runtime 的 IME/ARIA 节点所有权序号。
+    ///
+    /// wasm 单线程，实例 id 相同但属于不同 runtime（热重启、失败安装后重试）时，
+    /// 仅靠 DOM id 无法区分旧监听器与新实例。所有权标记必须逐实例变化。
+    static NODE_OWNER_SEQ: Cell<u64> = const { Cell::new(1) };
+}
+
+const NODE_OWNER_ATTR: &str = "data-y901-ime-owner";
+
+fn next_node_owner_token(instance_id: &str) -> String {
+    let seq = NODE_OWNER_SEQ.with(|next| {
+        let value = next.get();
+        next.set(value.wrapping_add(1));
+        value
+    });
+    let scope = if instance_id.is_empty() {
+        "default"
+    } else {
+        instance_id
+    };
+    format!("y901-{scope}-{seq}")
+}
 
 #[cfg(feature = "a11y")]
 /// 隐藏 DOM 的 ARIA 镜像（feature `a11y`）。
@@ -25,6 +50,7 @@ pub mod aria;
 pub mod bindings;
 pub mod font_engine;
 pub mod frame;
+pub mod ime_binding;
 pub mod input;
 pub mod keys;
 pub mod present;
@@ -253,6 +279,10 @@ impl WasmState {
     /// 调用时机：由页面 / JS 侧显式调 `y901_dispose()`；也可在重新
     /// `y901_start()` 之前调一次。
     pub fn dispose(&mut self) {
+        if self.disposed {
+            return;
+        }
+        self.disposed = true;
         // 1) 取消尚未执行的 rAF，并丢掉存储的 Closure。
         if let Some(win) = bindings::global_window() {
             let h = self.raf_handle.replace(0);
@@ -265,17 +295,27 @@ impl WasmState {
         }
         // 2) 停止观察 canvas 尺寸，再释放回调闭包。
         self.resize_observer = None;
-        // 3) 卸掉所有 DOM 监听器（Closure 被 drop 时 wasm-bindgen 会摘除 JS 监听）。
+        // 3) 卸掉所有 DOM 监听器。`Listener::drop` 会先显式 removeEventListener，
+        //    再释放 Closure；只 clear Vec 不足以保证浏览器删掉回调。
         self.listeners.clear();
         // 4) 把隐藏 input 从 DOM 移除，避免页面上积累。
         if let Some(input_js) = self.ime_input.take() {
             let el: &bindings::Element = input_js.unchecked_ref();
             el.remove();
         }
+        if let Some(textarea_js) = self.ime_textarea.take() {
+            let el: &bindings::Element = textarea_js.unchecked_ref();
+            el.remove();
+        }
         // 5) 释放树与 host（业务层资源随之释放），清空事件队列。
         self.tree = None;
         self.host = None;
         self.events.borrow_mut().clear();
+        self.pending_ime_edit.borrow_mut().take();
+        self.ime_composing.set(false);
+        self.ime_value_proxy.set(false);
+        self.ime_proxy_kind
+            .set(crate::ime_binding::ProxyKind::Input);
         // 6) 移除本实例的 ARIA 镜像容器。剪贴板是浏览器全局资源，
         //    不能在这里 reset：同一页面还有别的 runtime 时，会把它刚复制的内容清掉。
         #[cfg(feature = "a11y")]
@@ -395,14 +435,24 @@ impl WasmState {
 /// 但一触发就抛 `closure invoked after dropped`。所以闭包必须跟着
 /// `WasmState` 活到页面结束。
 ///
-/// **P0 阶段只定义不安装**：这个结构会在 P1 里被真正填满。
 pub struct Listener {
     /// 挂在谁上（`window` 或 canvas）。
     pub target: bindings::EventTarget,
-    /// 事件名（`"mousemove"` / `"keydown"` …）。
+    /// 真实 DOM 事件名（`"mousemove"` / `"keydown"` …）。
+    ///
+    /// 诊断用的 "(window)/(ime)" 后缀不能带进来：`removeEventListener`
+    /// 收到的 type 必须与注册时逐字一致，否则监听器永远不会解绑。
     pub kind: String,
     /// 回调本体（**持有它就是保存它**）。
     pub handler: Closure<dyn FnMut(wasm_bindgen::JsValue)>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Drop 体先于字段析构执行：此时 handler 仍有效，可以按同一函数引用解绑。
+        // 这在 dispose、热重载以及 WasmState 自然销毁三条路径上都成立。
+        self.target.remove_event_listener(&self.kind, &self.handler);
+    }
 }
 
 /// `ResizeObserver` 的生命周期句柄。
@@ -528,6 +578,7 @@ impl RawEventCounters {
                     self.close = self.close.saturating_add(1);
                     "close"
                 }
+                RawEvent::SessionEnd { .. } => "session_end",
             };
             self.last_kind = Some(kind);
         }
@@ -634,6 +685,8 @@ pub struct WasmDebugState {
     pub last_frame: WasmDebugFrame,
     /// 最近一帧的分阶段统计（仅在 `stats_enabled` 时存在）。
     pub last_render_stats: Option<RenderStats>,
+    /// 帧时分布（仅在 `stats_enabled` 时存在；与桌面 `Y901_PROFILE_JSON` 同 schema）。
+    pub profile: Option<FrameProfile>,
 }
 
 impl WasmDebugState {
@@ -642,6 +695,9 @@ impl WasmDebugState {
         self.stats_enabled = on;
         if !on {
             self.last_render_stats = None;
+            self.profile = None;
+        } else if self.profile.is_none() {
+            self.profile = Some(FrameProfile::new_silent());
         }
     }
 
@@ -658,11 +714,46 @@ impl WasmDebugState {
         Json::obj()
             .set("statsEnabled", self.stats_enabled)
             .set("statsAvailable", self.last_render_stats.is_some())
+            .set(
+                "profile",
+                self.profile
+                    .as_ref()
+                    .map(FrameProfile::snapshot_json)
+                    .unwrap_or(Json::Null),
+            )
             .set("frames", self.frames)
             .set("input", self.input.to_json())
             .set("lastFrame", self.last_frame.to_json())
             .set("renderStats", render_stats)
     }
+}
+
+/// A complete hidden-IME proxy snapshot captured at a DOM event boundary.
+///
+/// The DOM event callbacks cannot borrow `WasmState`, so they queue this small
+/// value and the frame loop applies it to the currently focused widget once.
+/// The text and selection must travel together: the browser can move the caret
+/// and replace text in one native edit (for example, composition commit).
+#[derive(Debug, Clone)]
+pub struct PendingImeEdit {
+    /// Framework focus id captured when the DOM event arrived.
+    pub focus_id: String,
+    /// Complete UTF-8 text currently held by the hidden proxy.
+    pub text: String,
+    /// Fixed selection endpoint in UTF-8 bytes.
+    pub anchor: usize,
+    /// Active selection endpoint in UTF-8 bytes.
+    pub cursor: usize,
+}
+
+/// A non-sensitive text widget that can mirror its full value through the
+/// hidden browser IME proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImeProxySnapshot {
+    kind: crate::ime_binding::ProxyKind,
+    text: String,
+    anchor: usize,
+    cursor: usize,
 }
 
 /// 浏览器端的全部可变状态。
@@ -682,6 +773,12 @@ pub struct WasmState {
     /// 多实例页面必须各自唯一；所有 window 级键盘/IME 监听器都靠它判断
     /// `document.activeElement` 是否属于自己的 runtime。
     pub ime_id: String,
+    /// 本实例隐藏 IME 节点的所有权标记。
+    ///
+    /// `ime_id` 是页面级命名空间，可能被旧 runtime、热重载残留或页面脚本占用；
+    /// 真正判断“这个节点是否能承载本实例键盘/剪贴板”必须同时比较节点身份与
+    /// 该标记。安装时同 id 但标记不符的节点会被拒绝，而不是静默接管。
+    pub ime_owner_token: String,
     /// 本实例最近一次 Fullscreen API 异步拒绝原因。
     ///
     /// 必须是实例字段：多 canvas 页面共享同一个 document，但错误不能串台。
@@ -734,12 +831,49 @@ pub struct WasmState {
     ///
     /// 存在理由：点击时要把焦点给它（而不是 canvas），输入法才会启动。
     pub ime_input: Option<wasm_bindgen::JsValue>,
+    /// **隐藏的多行 IME 承接 `textarea`**。
+    ///
+    /// 单行 `<input>` 会在赋值时丢弃换行，无法承载 `TextArea` 的完整正文；
+    /// 多行焦点使用独立 `<textarea>`，其 id 为 `ime_multiline_id`。
+    pub ime_textarea: Option<wasm_bindgen::JsValue>,
+    /// 隐藏多行代理的 DOM id（`<input id>` + `-multiline`）。
+    pub ime_multiline_id: String,
     /// 当前框架焦点是否落在敏感控件上（决定 IME 桥用 `password` 还是 `text`）。
     ///
     /// 浏览器只在 `type=password` 的原生输入框上把 value 从无障碍树中隐去；
     /// 普通 `type=text` 会在 AXTree 暴露 IME 预编辑串。帧末同步一次即可覆盖
     /// 点击/Tab 造成的焦点变化。
     pub focus_sensitive: Rc<std::cell::Cell<bool>>,
+    /// 隐藏 IME 当前绑定的框架焦点身份。
+    ///
+    /// 只跟踪布尔敏感态不够：敏感字段 A 切到敏感字段 B 时 `password` → `password`
+    /// 不会变化，但 A 的预编辑/value 不能留给 B。身份变化且任一端敏感时必须清桥。
+    pub ime_focus_id: Rc<RefCell<Option<String>>>,
+    /// 上一次 `compositionend` 的提交串，用于丢弃浏览器随后补发的重复 `input`。
+    ///
+    /// 焦点切到另一个敏感字段时必须清掉；否则旧字段的提交串可能误吞 B 的输入。
+    pub ime_last_committed: Rc<RefCell<String>>,
+    /// 最近一次 DOM 编辑事件捕获的全文 + 选区快照。
+    ///
+    /// 单行非敏感 `TextInput` 不再把 `input.value` 当成"本次插入的字符串"
+    /// 追加到旧正文上，而是在帧内把整个快照写回控件。这样删除、替换选区、
+    /// composition commit 和光标移动都来自同一次 DOM 观察。
+    pub pending_ime_edit: Rc<RefCell<Option<PendingImeEdit>>>,
+    /// 浏览器当前是否处于输入法组字阶段。
+    ///
+    /// 这个标志只用于帧末跳过代理值/选区回写，避免把候选串从隐藏 input
+    /// 里抹掉；它不参与按键过滤（按键仍以 `event.isComposing` 为准）。
+    pub ime_composing: Rc<std::cell::Cell<bool>>,
+    /// 上一帧隐藏 input 是否正在镜像一个单行非敏感 `TextInput` 的全文。
+    ///
+    /// 焦点离开可编辑控件或切到敏感字段时必须清掉代理值，否则旧用户文本
+    /// 会继续挂在隐藏 input 的无障碍镜像上。
+    pub ime_value_proxy: Rc<std::cell::Cell<bool>>,
+    /// 当前全文代理对应的原生元素种类（单行 input / 多行 textarea）。
+    ///
+    /// `ime_value_proxy=false` 时仍保持 `Input`：敏感字段继续走隐藏
+    /// `<input type=password>` 的单串兼容路径。
+    pub ime_proxy_kind: Rc<std::cell::Cell<crate::ime_binding::ProxyKind>>,
     /// 已注册的 DOM 监听器（**持有它们就是保证它们生效**）。
     ///
     /// P0 阶段为空；P1 起向这里压入。
@@ -779,6 +913,17 @@ pub struct WasmState {
     pub raf: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>,
     /// **已排队的 rAF 句柄**（0 = 没有），`dispose()` 靠它取消尚未执行的帧。
     pub raf_handle: Rc<std::cell::Cell<i32>>,
+    /// `dispose()` 已执行；之后即使调用方仍持有 `WasmRuntime`，也不得再调度帧。
+    pub disposed: bool,
+}
+
+impl Drop for WasmState {
+    fn drop(&mut self) {
+        // 安装事务的最后一道兜底：调用方没显式 dispose、`run()`/注册中途失败，
+        // 或 JS 侧直接丢掉 `WasmRuntime` 时，仍要取消 rAF、摘监听器、移除隐藏
+        // input 与 ARIA 容器。`dispose()` 本身幂等。
+        self.dispose();
+    }
 }
 
 /// `WindowBackend` 的**薄包装**：只借 `soft` / `present` / `canvas`。
@@ -980,6 +1125,8 @@ impl WasmState {
     /// ASCII 字母、数字、`_`、`-`，避免把非法字符写进 DOM id。
     pub fn new_with_id(canvas: HtmlCanvasElement, instance_id: &str) -> Result<Self, String> {
         let ime_id = ime_id_for(instance_id)?;
+        let ime_multiline_id = multiline_ime_id_for(&ime_id);
+        let ime_owner_token = next_node_owner_token(instance_id);
         let (w, h) = (canvas.width(), canvas.height());
         let mut soft = SoftBackend::new(
             w,
@@ -1005,15 +1152,19 @@ impl WasmState {
         };
         // **ARIA 镜像在这里建一次**：容器要复用（见字段注释）；没有 body 就整体关掉。
         #[cfg(feature = "a11y")]
-        let (aria, aria_doc) =
-            match crate::aria::init(&crate::aria::container_id_for(instance_id), &ime_id) {
-                Some((mirror, doc)) => (Some(mirror), Some(doc)),
-                None => (None, None),
-            };
+        let (aria, aria_doc) = match crate::aria::init(
+            &crate::aria::container_id_for(instance_id),
+            &ime_id,
+            &ime_owner_token,
+        ) {
+            Some((mirror, doc)) => (Some(mirror), Some(doc)),
+            None => (None, None),
+        };
         Ok(Self {
             canvas,
             instance_id: instance_id.to_string(),
             ime_id,
+            ime_owner_token,
             fullscreen_error: Rc::new(RefCell::new(None)),
             soft,
             gpu,
@@ -1028,7 +1179,15 @@ impl WasmState {
             pending_redraw: Rc::new(std::cell::Cell::new(false)),
             pending_cursor: Rc::new(std::cell::Cell::new(None)),
             ime_input: None,
+            ime_textarea: None,
+            ime_multiline_id,
             focus_sensitive: Rc::new(std::cell::Cell::new(false)),
+            ime_focus_id: Rc::new(RefCell::new(None)),
+            ime_last_committed: Rc::new(RefCell::new(String::new())),
+            pending_ime_edit: Rc::new(RefCell::new(None)),
+            ime_composing: Rc::new(std::cell::Cell::new(false)),
+            ime_value_proxy: Rc::new(std::cell::Cell::new(false)),
+            ime_proxy_kind: Rc::new(std::cell::Cell::new(crate::ime_binding::ProxyKind::Input)),
             listeners: Vec::new(),
             resize_observer: None,
             last_frame_ms: 0.0,
@@ -1042,14 +1201,16 @@ impl WasmState {
             aria_doc,
             raf: Rc::new(RefCell::new(None::<Closure<dyn FnMut(f64)>>)),
             raf_handle: Rc::new(std::cell::Cell::new(0)),
+            disposed: false,
         })
     }
 }
 
 /// 把语义树推给隐藏的 ARIA DOM（feature `a11y`）。
 ///
-/// **只在真正上屏的帧推**：镜像必须与画面一致；没上屏的帧重推等于把整棵树重建一遍
-/// （几十到几百个节点，毫秒级）而画面根本没变，纯属浪费。
+/// **每个成功帧都推**：无障碍树可能与画面不同步——画面可以因软件/硬件渲染
+/// 降级而不上屏，但动作参数和语义仍可能变化。`AriaMirror::publish` 自己用
+/// 整树指纹去重，未变化时不会碰 DOM。
 ///
 /// 参数取 `Option<&mut _>` / `Option<&_>` 而不是 `&mut WasmState`：调用点正同时
 /// 借出 `tree`（它也在 `WasmState` 里），整块可变借用会撞借用检查器。
@@ -1058,11 +1219,7 @@ fn publish_aria(
     mirror: Option<&mut crate::aria::AriaMirror>,
     doc: Option<&crate::bindings::Document>,
     tree: &UiTree,
-    presented: bool,
 ) {
-    if !presented {
-        return;
-    }
     let (Some(mirror), Some(doc)) = (mirror, doc) else {
         return;
     };
@@ -1075,47 +1232,513 @@ fn publish_aria(
 ///
 /// DOM 回调不能碰 `UiTree`，因此只入队；这里在每帧开始、`frame_step` 之前
 /// 统一派发。动作产生的命令由紧随其后的 `frame_step` 正常 drain 给 Host。
+///
+/// 参数在进入控件前按目标节点声明的 [`y901_ui::ActionSpec`] 校验，与
+/// `y901_tree_action_for` / `y901-a11y` 的动作语义保持一致。非法参数和未知
+/// 带参动作只丢弃本次动作，不 panic，也不会产生命令。
 #[cfg(feature = "a11y")]
 fn dispatch_aria_actions(mirror: Option<&mut crate::aria::AriaMirror>, tree: &mut UiTree) {
     let Some(mirror) = mirror else {
         return;
     };
-    for action in mirror.take_actions() {
-        let _ = tree.dispatch_to(
-            &action.target,
-            &y901_ui::UiEvent::Action {
-                name: action.name,
-                args: y901_ui::Json::obj(),
-            },
-        );
+    for action in mirror.take_actions_with_args() {
+        dispatch_aria_action(tree, action);
     }
 }
 
-/// 让 IME 承接 input 的 `type` 跟随框架焦点。
+#[cfg(feature = "a11y")]
+fn dispatch_aria_action(tree: &mut UiTree, action: crate::aria::A11yActionWithArgs) {
+    let Some(args) = aria_action_args(tree, &action) else {
+        return;
+    };
+    let _ = tree.dispatch_to(
+        &action.target,
+        &y901_ui::UiEvent::Action {
+            name: action.name,
+            args,
+        },
+    );
+}
+
+/// 按目标节点声明的动作契约解析并规范化一次 ARIA 动作参数。
 ///
-/// **安全边界**：`type=password` 只保证浏览器无障碍树不暴露 value；
-/// 同源页面脚本仍可通过 `.value` 读到密码框内容，这与原生密码输入框一致。
-/// 非敏感焦点恢复 `text`，否则部分移动端输入法不会正常弹出候选窗。
-fn sync_ime_sensitivity(
-    tree: &UiTree,
-    ime_input: Option<&JsValue>,
-    focus_sensitive: &std::cell::Cell<bool>,
-) {
-    let sensitive = tree
-        .focus()
-        .and_then(|id| tree.find(id))
-        .map(|widget| widget.semantics().sensitive)
-        .unwrap_or(false);
-    if focus_sensitive.replace(sensitive) == sensitive {
+/// 规则：
+/// - 参数必须递归有限（拒绝 `NaN` / `±Infinity`）；
+/// - 带参动作只接受声明的参数名，额外键直接拒绝；
+/// - `InputKind::None` 只接受空对象；
+/// - 只有目标没有显式 `click` 声明时，才保留 DOM 内建无参 `click` 路径；
+///   若参数表显式给出合法参数，则按声明校验并携带参数派发；
+/// - 没有真实语义节点的虚拟节点只放行浏览器内建的三个无参动作。
+#[cfg(feature = "a11y")]
+fn aria_action_args(tree: &UiTree, action: &crate::aria::A11yActionWithArgs) -> Option<Json> {
+    let empty = action.args == Json::obj();
+    let Some(semantics) = tree.node_semantics(&action.target) else {
+        // 虚拟无障碍节点由 `a11y_virtual_event` 翻译；浏览器只产生三个内建
+        // 无参激活动作，不能因为找不到真实 widget 就回归掉 treeitem 的展开/折叠。
+        return (empty && matches!(action.name.as_str(), "click" | "expand" | "collapse"))
+            .then_some(Json::obj());
+    };
+    // 生产者会省略敏感节点的整张参数表，但 DOM 可能来自旧版本或被页面脚本
+    // 篡改。派发层按当前 UiTree 语义再拒绝一次：敏感节点只允许无参动作。
+    if semantics.sensitive && !empty {
+        return None;
+    }
+    if let Some(spec) = semantics
+        .actions
+        .iter()
+        .find(|spec| spec.name == action.name)
+    {
+        // 显式声明优先于浏览器内建行为：参数化 click 缺参必须拒绝；
+        // `InputKind::None` 仍由严格校验规范化为空对象。
+        return y901_a11y::aria::validated_action_args(spec, &action.args);
+    }
+    // 历史兼容：按钮、复选框等控件不一定把浏览器默认 Click 写进 action 声明。
+    // 只放行空参数 Click；任何带参动作都必须有显式声明。
+    (empty && action.name == "click").then_some(Json::obj())
+}
+
+/// 当前焦点控件是否要求 IME 脱敏。
+///
+/// 必须走 `node_semantics`：浮层控件不在主树里，`tree.find()` 找不到它们；
+/// Popup/Dialog 内的密码框若被误判为普通输入，隐藏 IME 会退回明文 `text`。
+fn focused_control_is_sensitive(tree: &UiTree) -> bool {
+    tree.focus()
+        .and_then(|id| tree.node_semantics(id))
+        .map(|semantics| semantics.sensitive)
+        .unwrap_or(false)
+}
+
+/// 隐藏 IME 是否需要在本次焦点变化时清空桥内容。
+///
+/// 敏感 A → 敏感 B 的 `type` 都是 `password`，仅比较布尔值会漏掉字段身份变化；
+/// 普通字段之间切换则不应清空，避免无谓丢失浏览器 IME 状态。
+fn ime_transition_requires_clear(
+    previous_focus: Option<&str>,
+    previous_sensitive: bool,
+    current_focus: Option<&str>,
+    current_sensitive: bool,
+) -> bool {
+    previous_sensitive != current_sensitive
+        || (current_sensitive && previous_focus != current_focus)
+}
+
+/// 焦点 owner 改变时丢弃上一字段残留的 `compositionend` echo token。
+///
+/// 浏览器可能把上一个字段的补发 `input` 排到焦点切换之后；若不清 token，
+/// 这条旧回声会被当成当前字段的输入。普通 A → B 与敏感切换都必须清。
+fn clear_ime_echo_for_focus_change(
+    previous_focus: Option<&str>,
+    current_focus: Option<&str>,
+    last_committed: &RefCell<String>,
+) -> bool {
+    if previous_focus == current_focus {
+        return false;
+    }
+    last_committed.borrow_mut().clear();
+    true
+}
+
+fn semantic_prop<'a>(semantics: &'a Semantics, key: &str) -> Option<&'a str> {
+    semantics
+        .props
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+/// Read the current full-value proxy contract from widget semantics.
+///
+/// Non-sensitive `TextInput` and `TextArea` may opt into this path. The
+/// `multiline` property selects the native proxy kind; a `set_text` action
+/// prevents unrelated label actions from being mirrored. Sensitive fields are
+/// deliberately excluded and continue through the password `<input>` path.
+fn ime_proxy_snapshot(tree: &UiTree) -> Option<ImeProxySnapshot> {
+    let focus_id = tree.focus()?;
+    let semantics = tree.node_semantics(focus_id)?;
+    if semantics.sensitive {
+        return None;
+    }
+    let kind = match semantic_prop(&semantics, "multiline") {
+        Some("false") => crate::ime_binding::ProxyKind::Input,
+        Some("true") => crate::ime_binding::ProxyKind::TextArea,
+        _ => return None,
+    };
+    if !semantics.actions.iter().any(|spec| spec.name == "set_text") {
+        return None;
+    }
+
+    let anchor = semantic_prop(&semantics, "anchor")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(semantics.value.len());
+    let cursor = semantic_prop(&semantics, "cursor")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(anchor);
+    let text = semantics.value;
+    Some(ImeProxySnapshot {
+        kind,
+        text,
+        anchor,
+        cursor,
+    })
+}
+
+/// The active native full-value proxy: a single-line `<input>` or a multiline
+/// `<textarea>`. Both expose the same value/selection contract.
+#[derive(Clone, Copy)]
+enum ImeProxyElement<'a> {
+    Input(&'a bindings::HtmlInputElement),
+    TextArea(&'a bindings::HtmlTextAreaElement),
+}
+
+impl<'a> ImeProxyElement<'a> {
+    fn value(self) -> String {
+        match self {
+            Self::Input(element) => element.value(),
+            Self::TextArea(element) => element.value(),
+        }
+    }
+
+    fn set_value(self, value: &str) {
+        match self {
+            Self::Input(element) => element.set_value(value),
+            Self::TextArea(element) => element.set_value(value),
+        }
+    }
+
+    fn selection_start(self) -> Option<u32> {
+        match self {
+            Self::Input(element) => element.selection_start(),
+            Self::TextArea(element) => element.selection_start(),
+        }
+    }
+
+    fn selection_end(self) -> Option<u32> {
+        match self {
+            Self::Input(element) => element.selection_end(),
+            Self::TextArea(element) => element.selection_end(),
+        }
+    }
+
+    fn selection_direction(self) -> String {
+        match self {
+            Self::Input(element) => element.selection_direction(),
+            Self::TextArea(element) => element.selection_direction(),
+        }
+    }
+
+    fn set_selection_range(self, start: u32, end: u32, direction: &str) {
+        match self {
+            Self::Input(element) => element.set_selection_range(start, end, direction),
+            Self::TextArea(element) => element.set_selection_range(start, end, direction),
+        }
+    }
+}
+
+fn ime_proxy_from_js<'a>(
+    input: &'a JsValue,
+    textarea: Option<&'a JsValue>,
+    kind: crate::ime_binding::ProxyKind,
+) -> Option<ImeProxyElement<'a>> {
+    match kind {
+        crate::ime_binding::ProxyKind::TextArea => textarea
+            .map(|value| ImeProxyElement::TextArea(value.unchecked_ref()))
+            .or_else(|| Some(ImeProxyElement::Input(input.unchecked_ref()))),
+        _ => Some(ImeProxyElement::Input(input.unchecked_ref())),
+    }
+}
+
+fn set_ime_proxy_hidden(element: &bindings::Element, hidden: bool) {
+    if hidden {
+        element.set_attribute("aria-hidden", "true");
+    } else if element.get_attribute("aria-hidden").is_some() {
+        element.remove_attribute("aria-hidden");
+    }
+}
+
+/// Capture the hidden proxy's complete value and selection into the pending
+/// queue. Empty values are valid: deleting the last character is a real edit.
+fn queue_ime_proxy_edit(
+    proxy: ImeProxyElement<'_>,
+    focus_id: &RefCell<Option<String>>,
+    pending: &RefCell<Option<PendingImeEdit>>,
+) -> bool {
+    let Some(focus_id) = focus_id.borrow().clone() else {
+        return false;
+    };
+    let text = proxy.value();
+    let utf16_len = crate::ime_binding::utf16_len(&text) as u32;
+    let start = proxy.selection_start().unwrap_or(utf16_len) as usize;
+    let end = proxy.selection_end().unwrap_or(utf16_len) as usize;
+    let direction = crate::ime_binding::SelectionDirection::from_dom(&proxy.selection_direction());
+    let selection = crate::ime_binding::selection_from_dom_snapped(
+        &text,
+        crate::ime_binding::DomSelection {
+            start,
+            end,
+            direction,
+        },
+    );
+    *pending.borrow_mut() = Some(PendingImeEdit {
+        focus_id,
+        text,
+        anchor: selection.anchor(),
+        cursor: selection.cursor(),
+    });
+    true
+}
+
+/// Apply at most one full-value snapshot to the focus that captured it.
+///
+/// Returns `true` whenever a pending edit was consumed, including stale edits
+/// that were dropped because focus changed before the frame ran.
+fn apply_pending_ime_edit(tree: &mut UiTree, pending: &RefCell<Option<PendingImeEdit>>) -> bool {
+    let Some(edit) = pending.borrow_mut().take() else {
+        return false;
+    };
+    if tree.focus() != Some(edit.focus_id.as_str()) {
+        return true;
+    }
+    let args = Json::obj()
+        .set("text", edit.text)
+        .set("anchor", edit.anchor)
+        .set("cursor", edit.cursor);
+    let _ = tree.dispatch_to(
+        &edit.focus_id,
+        &UiEvent::Action {
+            name: "set_text_selection".to_string(),
+            args,
+        },
+    );
+    true
+}
+
+/// Shared cells the DOM bridge needs while the UI tree is mutably borrowed.
+struct ImeDomBridge<'a> {
+    input: Option<&'a JsValue>,
+    textarea: Option<&'a JsValue>,
+    focus_sensitive: &'a Cell<bool>,
+    focus_id: &'a RefCell<Option<String>>,
+    last_committed: &'a RefCell<String>,
+    composing: &'a Cell<bool>,
+    value_proxy: &'a Cell<bool>,
+    proxy_kind: &'a Cell<crate::ime_binding::ProxyKind>,
+}
+
+/// Keep the hidden IME input aligned with framework focus, value and selection.
+///
+/// **Safety boundary:** `type=password` only guarantees that the browser
+/// accessibility tree does not expose `value`; same-origin page scripts can
+/// still read it, matching a native password input. Non-sensitive single-line
+/// text and multiline `TextArea` mirror their full value through the matching
+/// native proxy. Sensitive controls stay on the password `<input>` path and
+/// never receive a full-value mirror.
+fn sync_ime_bridge(tree: &UiTree, bridge: ImeDomBridge<'_>, refresh: bool) {
+    if !refresh {
         return;
     }
-    let Some(input_js) = ime_input else {
+
+    let focus_id = tree.focus();
+    let sensitive = focused_control_is_sensitive(tree);
+    let previous_sensitive = bridge.focus_sensitive.replace(sensitive);
+    let needs_clear = {
+        let mut last_focus = bridge.focus_id.borrow_mut();
+        let focus_changed =
+            clear_ime_echo_for_focus_change(last_focus.as_deref(), focus_id, bridge.last_committed);
+        let needs_clear = ime_transition_requires_clear(
+            last_focus.as_deref(),
+            previous_sensitive,
+            focus_id,
+            sensitive,
+        );
+        if focus_changed {
+            *last_focus = focus_id.map(str::to_string);
+        }
+        needs_clear
+    };
+
+    let snapshot = if sensitive {
+        None
+    } else {
+        ime_proxy_snapshot(tree)
+    };
+    let target_kind = snapshot
+        .as_ref()
+        .map_or(crate::ime_binding::ProxyKind::Input, |snapshot| {
+            snapshot.kind
+        });
+    let active_proxy = snapshot.is_some();
+    let was_proxy = bridge.value_proxy.replace(active_proxy);
+    let previous_kind = bridge.proxy_kind.get();
+
+    let Some(input_js) = bridge.input else {
+        bridge.value_proxy.set(false);
         return;
     };
     let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
-    input.set_type(if sensitive { "password" } else { "text" });
-    // 切换 type 时清掉可能残留的预编辑/value；程序化赋值不会触发 input 事件。
-    input.set_value("");
+    let textarea: Option<&bindings::HtmlTextAreaElement> =
+        bridge.textarea.map(|value| value.unchecked_ref());
+
+    let set_hidden = |active: crate::ime_binding::ProxyKind| {
+        let input_hidden = active == crate::ime_binding::ProxyKind::TextArea;
+        let input_element: &bindings::Element = input.unchecked_ref();
+        set_ime_proxy_hidden(input_element, input_hidden);
+        if let Some(textarea) = textarea {
+            let element: &bindings::Element = textarea.unchecked_ref();
+            set_ime_proxy_hidden(element, !input_hidden);
+        }
+    };
+    // 先把新代理从无障碍树中恢复，再迁移焦点，最后隐藏旧代理。
+    // Chrome 会拒绝给仍持有焦点的旧代理设置 aria-hidden=true。
+    let reveal = |active: crate::ime_binding::ProxyKind| {
+        if active == crate::ime_binding::ProxyKind::TextArea {
+            if let Some(textarea) = textarea {
+                let element: &bindings::Element = textarea.unchecked_ref();
+                set_ime_proxy_hidden(element, false);
+            }
+        } else {
+            let element: &bindings::Element = input.unchecked_ref();
+            set_ime_proxy_hidden(element, false);
+        }
+    };
+
+    if sensitive {
+        reveal(crate::ime_binding::ProxyKind::Input);
+        if previous_kind == crate::ime_binding::ProxyKind::TextArea {
+            if let Some(textarea) = textarea {
+                let element: &bindings::Element = textarea.unchecked_ref();
+                if active_is_element(element) {
+                    input.focus();
+                }
+            }
+        }
+        if previous_kind != crate::ime_binding::ProxyKind::Input {
+            bridge.proxy_kind.set(crate::ime_binding::ProxyKind::Input);
+            bridge.composing.set(false);
+        }
+        if needs_clear || previous_kind != crate::ime_binding::ProxyKind::Input {
+            input.set_type("password");
+            // Programmatic assignment does not emit an input event.
+            input.set_value("");
+            if let Some(textarea) = textarea {
+                textarea.set_value("");
+            }
+        }
+        set_hidden(crate::ime_binding::ProxyKind::Input);
+        return;
+    }
+
+    if previous_sensitive {
+        input.set_type("text");
+    }
+
+    let Some(snapshot) = snapshot else {
+        reveal(crate::ime_binding::ProxyKind::Input);
+        if previous_kind == crate::ime_binding::ProxyKind::TextArea {
+            if let Some(textarea) = textarea {
+                let element: &bindings::Element = textarea.unchecked_ref();
+                if active_is_element(element) {
+                    input.focus();
+                }
+            }
+        }
+        if previous_kind != crate::ime_binding::ProxyKind::Input {
+            bridge.proxy_kind.set(crate::ime_binding::ProxyKind::Input);
+            bridge.composing.set(false);
+            if let Some(textarea) = textarea {
+                textarea.set_value("");
+            }
+        }
+        if was_proxy || previous_sensitive {
+            input.set_value("");
+            if let Some(textarea) = textarea {
+                textarea.set_value("");
+            }
+        }
+        set_hidden(crate::ime_binding::ProxyKind::Input);
+        return;
+    };
+
+    // During composition the browser owns the hidden proxy's value and
+    // selection. Writing the widget state here would erase the candidate
+    // string before `compositionend`.
+    if bridge.composing.get() {
+        return;
+    }
+
+    if target_kind != previous_kind {
+        bridge.composing.set(false);
+        bridge.last_committed.borrow_mut().clear();
+        match previous_kind {
+            crate::ime_binding::ProxyKind::TextArea => {
+                if let Some(textarea) = textarea {
+                    textarea.set_value("");
+                }
+            }
+            _ => input.set_value(""),
+        }
+        bridge.proxy_kind.set(target_kind);
+    }
+
+    let proxy = match target_kind {
+        crate::ime_binding::ProxyKind::TextArea => {
+            let Some(textarea) = textarea else {
+                bridge.value_proxy.set(false);
+                bridge.proxy_kind.set(crate::ime_binding::ProxyKind::Input);
+                input.set_value("");
+                set_hidden(crate::ime_binding::ProxyKind::Input);
+                return;
+            };
+            if previous_kind != crate::ime_binding::ProxyKind::TextArea {
+                reveal(crate::ime_binding::ProxyKind::TextArea);
+                textarea.focus();
+            }
+            set_hidden(crate::ime_binding::ProxyKind::TextArea);
+            ImeProxyElement::TextArea(textarea)
+        }
+        _ => {
+            if previous_kind == crate::ime_binding::ProxyKind::TextArea {
+                reveal(crate::ime_binding::ProxyKind::Input);
+                input.focus();
+            }
+            set_hidden(crate::ime_binding::ProxyKind::Input);
+            ImeProxyElement::Input(input)
+        }
+    };
+
+    let text_len = crate::ime_binding::utf16_len(&snapshot.text);
+    let start = crate::ime_binding::byte_to_utf16_snapped(
+        &snapshot.text,
+        snapshot.anchor.min(snapshot.cursor),
+    );
+    let end = crate::ime_binding::byte_to_utf16_snapped(
+        &snapshot.text,
+        snapshot.anchor.max(snapshot.cursor),
+    );
+    let direction = if snapshot.cursor < snapshot.anchor {
+        "backward"
+    } else if snapshot.cursor > snapshot.anchor {
+        "forward"
+    } else {
+        "none"
+    };
+    let start_u32 = start.min(u32::MAX as usize) as u32;
+    let end_u32 = end.min(u32::MAX as usize) as u32;
+
+    let value_changed = proxy.value() != snapshot.text;
+    if value_changed {
+        proxy.set_value(&snapshot.text);
+    }
+    // Chrome may report a collapsed selection as `forward` even after
+    // `setSelectionRange(..., "none")`; direction is only meaningful when the
+    // endpoints differ, so do not rewrite the same caret every frame.
+    let collapsed = start_u32 == end_u32;
+    let selection_matches = proxy.selection_start() == Some(start_u32)
+        && proxy.selection_end() == Some(end_u32)
+        && (collapsed || proxy.selection_direction() == direction);
+    if value_changed || !selection_matches {
+        proxy.set_selection_range(start_u32, end_u32, direction);
+    }
+    debug_assert!(end <= text_len);
 }
 
 /// 浏览器端运行时。`run` 与 rAF 循环在 S1-b 实现。
@@ -1148,6 +1771,9 @@ impl WasmRuntime {
             .state
             .try_borrow_mut()
             .map_err(|_| "WasmRuntime 状态被重入借用".to_string())?;
+        if state.disposed {
+            return Err("WasmRuntime 已销毁，不能重新 install".to_string());
+        }
         state.host = Some(host);
         state.tree = Some(tree);
 
@@ -1225,6 +1851,25 @@ fn run_frame(state: &mut WasmState, dt_ms: f64) -> Result<FrameStats, String> {
                 stats.presented = frame.presented;
                 if let Some(total) = total {
                     stats.stages.set(StageId::TotalFrame, total);
+                }
+                // Web 没有原生的阻塞式 `present_blocking`；`canvas_blit` 是
+                // 最接近的上屏等价阶段。显式记录阶段名，避免冒充原生字段。
+                let present_us = stats
+                    .stages
+                    .get(StageId::CanvasBlit)
+                    .map(|duration| duration.as_micros() as u64);
+                if let Some((profile, total)) = state.debug.profile.as_mut().zip(total) {
+                    profile.record(
+                        total.as_micros() as u64,
+                        FrameMeta {
+                            had_work: frame.had_work,
+                            need_layout: frame.need_layout,
+                            total_us: total.as_micros() as u64,
+                            present_us,
+                            present_stage: present_us.map(|_| StageId::CanvasBlit.name()),
+                            presented: frame.presented,
+                        },
+                    );
                 }
                 state.debug.last_render_stats = Some(*stats);
             } else {
@@ -1305,7 +1950,14 @@ fn frame_once(
         events,
         fullscreen_error,
         ime_input,
+        ime_textarea,
         focus_sensitive,
+        ime_focus_id,
+        ime_last_committed,
+        pending_ime_edit,
+        ime_composing,
+        ime_value_proxy,
+        ime_proxy_kind,
         aria,
         aria_doc,
         ..
@@ -1321,7 +1973,14 @@ fn frame_once(
         events,
         fullscreen_error,
         ime_input,
+        ime_textarea,
         focus_sensitive,
+        ime_focus_id,
+        ime_last_committed,
+        pending_ime_edit,
+        ime_composing,
+        ime_value_proxy,
+        ime_proxy_kind,
         ..
     } = state;
     let tree = tree.as_mut().ok_or("tree 尚未安装")?;
@@ -1342,10 +2001,28 @@ fn frame_once(
     input.record_frame(&evs);
     let dt = std::time::Duration::from_millis(dt_ms.max(0.0) as u64);
     let result = frame_step_with_stats(&mut window, tree, host, &evs, dt, stats);
-    sync_ime_sensitivity(tree, ime_input.as_ref(), focus_sensitive.as_ref());
+    let pending_applied = apply_pending_ime_edit(tree, pending_ime_edit);
+    let refresh_ime = pending_applied
+        || result
+            .as_ref()
+            .map_or(true, |frame| frame.had_work || frame.presented);
+    sync_ime_bridge(
+        tree,
+        ImeDomBridge {
+            input: ime_input.as_ref(),
+            textarea: ime_textarea.as_ref(),
+            focus_sensitive: focus_sensitive.as_ref(),
+            focus_id: ime_focus_id,
+            last_committed: ime_last_committed,
+            composing: ime_composing.as_ref(),
+            value_proxy: ime_value_proxy.as_ref(),
+            proxy_kind: ime_proxy_kind.as_ref(),
+        },
+        refresh_ime,
+    );
     #[cfg(feature = "a11y")]
-    if let Ok(frame) = result.as_ref() {
-        publish_aria(aria.as_mut(), aria_doc.as_ref(), tree, frame.presented);
+    if result.is_ok() {
+        publish_aria(aria.as_mut(), aria_doc.as_ref(), tree);
     }
     let backend_stats = window.present.take_render_stats();
     result.map(|frame| (frame, input, backend_stats))
@@ -1379,12 +2056,13 @@ fn frame_once(
 fn keydown_handler(
     events: Rc<RefCell<VecDeque<RawEvent>>>,
     canvas: JsValue,
-    ime_id: String,
+    ime_input: Option<bindings::Element>,
+    ime_textarea: Option<bindings::Element>,
     last_committed: Rc<RefCell<String>>,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
         let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
-        let focus_ours = focus_is_ours(canvas, &ime_id);
+        let focus_ours = focus_is_ours(canvas, ime_input.as_ref(), ime_textarea.as_ref());
         if focus_ours {
             // 新的按键意味着用户开始下一次输入；上一次 compositionend 的去重标记
             // 不能继续吞掉一个碰巧相同的普通字符。
@@ -1447,11 +2125,12 @@ fn keydown_handler(
 fn keyup_handler(
     events: Rc<RefCell<VecDeque<RawEvent>>>,
     canvas: JsValue,
-    ime_id: String,
+    ime_input: Option<bindings::Element>,
+    ime_textarea: Option<bindings::Element>,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
         let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
-        let focus_ours = focus_is_ours(canvas, &ime_id);
+        let focus_ours = focus_is_ours(canvas, ime_input.as_ref(), ime_textarea.as_ref());
         let ke: &bindings::KeyboardEvent = val.unchecked_ref();
         if !keys::should_send_keyup(focus_ours, ke.is_composing()) {
             return;
@@ -1556,17 +2235,69 @@ pub fn ime_id_for(instance_id: &str) -> Result<String, String> {
     })
 }
 
-/// 焦点是否在指定 id 的元素上。
-fn active_is(id: &str) -> bool {
-    active_element_id().as_deref() == Some(id)
+/// 由隐藏 `<input>` 的 id 生成多行代理 `<textarea>` 的 id。
+pub fn multiline_ime_id_for(ime_id: &str) -> String {
+    format!("{ime_id}-multiline")
 }
 
-/// **焦点是不是在我们自己的元素上**（Y901 canvas 或隐藏 input）。
+/// 焦点是否精确落在给定 DOM 节点上。
+///
+/// 不能只比较 `document.activeElement.id`：同 id 的页面预置 input/iframe
+/// 会伪造焦点归属，把本实例的键盘与剪贴板事件骗走。
+fn active_is_element(element: &bindings::Element) -> bool {
+    let Some(window) = bindings::global_window() else {
+        return false;
+    };
+    let Some(doc) = window.document() else {
+        return false;
+    };
+    doc.active_element()
+        .is_some_and(|active| active.is_same_node(element))
+}
+
+fn clone_element(element: &bindings::Element) -> bindings::Element {
+    let value: JsValue = <bindings::Element as AsRef<JsValue>>::as_ref(element).clone();
+    value.unchecked_into()
+}
+
+fn active_ime_proxy_kind(
+    input: &bindings::Element,
+    textarea: Option<&bindings::Element>,
+) -> Option<crate::ime_binding::ProxyKind> {
+    if active_is_element(input) {
+        Some(crate::ime_binding::ProxyKind::Input)
+    } else if textarea.is_some_and(active_is_element) {
+        Some(crate::ime_binding::ProxyKind::TextArea)
+    } else {
+        None
+    }
+}
+
+fn clear_active_ime_proxy_value(
+    input: &bindings::HtmlInputElement,
+    textarea: Option<&bindings::HtmlTextAreaElement>,
+    kind: crate::ime_binding::ProxyKind,
+) {
+    match kind {
+        crate::ime_binding::ProxyKind::TextArea => {
+            if let Some(textarea) = textarea {
+                textarea.set_value("");
+            }
+        }
+        _ => input.set_value(""),
+    }
+}
+
+/// **焦点是不是在我们自己的元素上**（Y901 canvas、隐藏 input 或 textarea）。
 ///
 /// 剪贴板事件要按这个判定"归不归我们"：页面里可能有别家的 `<input>`，
 /// 也可能有别的 `<canvas>`，在那里按 Ctrl+C 不该走框架的剪贴板路径。
-fn focus_is_ours(canvas: &bindings::HtmlCanvasElement, ime_id: &str) -> bool {
-    if active_is(ime_id) {
+fn focus_is_ours(
+    canvas: &bindings::HtmlCanvasElement,
+    ime_input: Option<&bindings::Element>,
+    ime_textarea: Option<&bindings::Element>,
+) -> bool {
+    if ime_input.is_some_and(active_is_element) || ime_textarea.is_some_and(active_is_element) {
         return true;
     }
     let Some(window) = bindings::global_window() else {
@@ -1632,13 +2363,6 @@ fn global_window_target() -> bindings::EventTarget {
 }
 
 /// 当前焦点元素的 `id`（`None` = 无焦点）。
-fn active_element_id() -> Option<String> {
-    let window = bindings::global_window()?;
-    let document = window.document()?;
-    let el = document.active_element()?;
-    Some(el.id())
-}
-
 /// **P1/P2：挂鼠标、滚轮与键盘监听器**。
 ///
 /// 三条硬规则，都写进注释以免下次被"优化"掉：
@@ -1673,7 +2397,12 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     let input_had_focus_cell = Rc::new(std::cell::Cell::new(false));
     // **组字标志已彻底删除**：改用 `event.isComposing`（事实），不再自己记状态。
     // **上一次 `compositionend` 提交的串**（ASCII 与中文的交叉去重用）。
-    let last_committed: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    // 放在 `WasmState` 里，焦点切到另一个敏感字段时由帧末同步统一清空。
+    let last_committed = Rc::clone(&state.ime_last_committed);
+    let pending_ime_edit = Rc::clone(&state.pending_ime_edit);
+    let ime_composing = Rc::clone(&state.ime_composing);
+    let ime_value_proxy = Rc::clone(&state.ime_value_proxy);
+    let ime_focus_id = Rc::clone(&state.ime_focus_id);
     // **坐标换算所需：UI 树的 y 与 DOM 的 `offsetY` 同为"从顶部往下"。**
     // 换算公式在 `keys::pointer_pos`（带单测），这里只把画布的**设备像素**尺寸与
     // dpr 抓成共享句柄：回调读它们做"CSS 像素 → 设备像素 + 越界钳制"。
@@ -1687,25 +2416,100 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // **P3：建一个隐藏 `input` 做输入法承接元素**。
     // 它是拼音组字事件的**唯一**来源；不建它，中文永远输不进去。
     // 它被放在屏幕外且 1x1 透明，看不见但可聚焦。
-    let ime_input: Option<JsValue> = (|| {
-        let window = bindings::global_window()?;
-        let document = window.document()?;
-        let body = document.body()?;
-        let element = document.create_element("input");
+    let ime_element: Option<bindings::Element> = (|| -> Result<_, String> {
+        let Some(window) = bindings::global_window() else {
+            return Ok(None);
+        };
+        let Some(document) = window.document() else {
+            return Ok(None);
+        };
+        let Some(body) = document.body() else {
+            return Ok(None);
+        };
+        let element = match document.get_element_by_id(&ime_id) {
+            Some(existing) => {
+                let owner = existing.get_attribute(NODE_OWNER_ATTR);
+                if owner.as_deref() != Some(state.ime_owner_token.as_str()) {
+                    return Err(format!(
+                        "Y901: IME 承接节点已被页面同 id 元素占用：{ime_id:?}"
+                    ));
+                }
+                existing
+            }
+            None => {
+                let element = document.create_element("input");
+                let _ = body.append_child(&element);
+                element
+            }
+        };
         // 定位到屏幖外 + 完全透明；**不能用 `display:none`**（那样无法聚焦）。
         element.set_attribute(
             "style",
             "position:fixed;opacity:0;width:1px;height:1px;left:0;top:0;z-index:-1;border:0;padding:0;",
         );
-        // **一个固定 id**：统一监听时用 `document.activeElement.id` 判断焦点在谁身上。
+        // **一个固定 id**：事件归属同时校验实际节点身份和所有权标记，不能用 id 猜。
         element.set_attribute("id", &ime_id);
+        element.set_attribute(NODE_OWNER_ATTR, &state.ime_owner_token);
         element.set_attribute("type", "text");
         element.set_attribute("autocomplete", "off");
         element.set_attribute("autocapitalize", "off");
         element.set_attribute("spellcheck", "false");
-        let _ = body.append_child(&element);
-        Some(JsValue::from(element))
-    })();
+        Ok(Some(element))
+    })()?;
+    let ime_textarea_element: Option<bindings::Element> = (|| -> Result<_, String> {
+        let Some(window) = bindings::global_window() else {
+            return Ok(None);
+        };
+        let Some(document) = window.document() else {
+            return Ok(None);
+        };
+        let Some(body) = document.body() else {
+            return Ok(None);
+        };
+        let element = match document.get_element_by_id(&state.ime_multiline_id) {
+            Some(existing) => {
+                let owner = existing.get_attribute(NODE_OWNER_ATTR);
+                if owner.as_deref() != Some(state.ime_owner_token.as_str()) {
+                    return Err(format!(
+                        "Y901: 多行 IME 承接节点已被页面同 id 元素占用：{:?}",
+                        state.ime_multiline_id
+                    ));
+                }
+                existing
+            }
+            None => {
+                let element = document.create_element("textarea");
+                let _ = body.append_child(&element);
+                element
+            }
+        };
+        element.set_attribute(
+            "style",
+            "position:fixed;opacity:0;width:1px;height:1px;left:0;top:0;z-index:-1;border:0;padding:0;resize:none;overflow:hidden;white-space:pre;",
+        );
+        element.set_attribute("id", &state.ime_multiline_id);
+        element.set_attribute(NODE_OWNER_ATTR, &state.ime_owner_token);
+        element.set_attribute("autocomplete", "off");
+        element.set_attribute("autocapitalize", "off");
+        element.set_attribute("spellcheck", "false");
+        element.set_attribute("wrap", "off");
+        element.set_attribute("aria-hidden", "true");
+        Ok(Some(element))
+    })()?;
+    let ime_input: Option<JsValue> = ime_element
+        .as_ref()
+        .map(|element| <bindings::Element as AsRef<JsValue>>::as_ref(element).clone());
+    let ime_textarea: Option<JsValue> = ime_textarea_element
+        .as_ref()
+        .map(|element| <bindings::Element as AsRef<JsValue>>::as_ref(element).clone());
+    #[cfg(feature = "a11y")]
+    if let (Some(mirror), Some(input)) = (state.aria.as_mut(), ime_element.as_ref()) {
+        mirror.bind_focus_proxy_input(input);
+    }
+    #[cfg(feature = "a11y")]
+    if let (Some(mirror), Some(textarea)) = (state.aria.as_mut(), ime_textarea_element.as_ref()) {
+        mirror.bind_focus_proxy_textarea(textarea);
+    }
     let mut listeners: Vec<Listener> = Vec::with_capacity(4);
 
     // ---- 指针事件：pointerdown / pointermove / pointerup / pointercancel ----
@@ -1800,6 +2604,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let canvas_w = Rc::clone(&canvas_w);
         let dpr_cell = Rc::clone(&dpr_cell);
         let ime_input_for_focus = ime_input.clone();
+        let ime_textarea_for_focus = ime_textarea.clone();
+        let ime_proxy_kind_for_focus = Rc::clone(&state.ime_proxy_kind);
         let interacted_for = Rc::clone(&interacted_cell);
         let canvas_for_focus = Some(
             canvas_js
@@ -1870,7 +2676,16 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             // **把焦点给隐藏 input**（而不是 canvas），输入法才会启动；
             // 没有 input（极罕见：页面没有 body）时退回 canvas，至少保证英文可用。
             interacted_for.set(true);
-            if let Some(input_js) = ime_input_for_focus.as_ref() {
+            let target = ime_proxy_kind_for_focus.get();
+            if target == crate::ime_binding::ProxyKind::TextArea {
+                if let Some(textarea_js) = ime_textarea_for_focus.as_ref() {
+                    let textarea: &bindings::HtmlTextAreaElement = textarea_js.unchecked_ref();
+                    textarea.focus();
+                } else if let Some(input_js) = ime_input_for_focus.as_ref() {
+                    let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
+                    input.focus();
+                }
+            } else if let Some(input_js) = ime_input_for_focus.as_ref() {
                 let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
                 input.focus();
             } else if let Some(canvas) = canvas_for_focus.as_ref() {
@@ -2067,10 +2882,15 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 能拿到浏览器刚给的外部内容 —— 这是浏览器里唯一**同步**读到剪贴板的入口。
     if bindings::global_window().is_some() {
         let canvas_for_paste = canvas_js.clone();
-        let ime_for_paste = ime_id.clone();
+        let ime_for_paste = ime_element.as_ref().map(clone_element);
+        let ime_textarea_for_paste = ime_textarea_element.as_ref().map(clone_element);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let canvas: &bindings::HtmlCanvasElement = canvas_for_paste.unchecked_ref();
-            if !focus_is_ours(canvas, &ime_for_paste) {
+            if !focus_is_ours(
+                canvas,
+                ime_for_paste.as_ref(),
+                ime_textarea_for_paste.as_ref(),
+            ) {
                 return; // 页面里别家的输入框：不归我们
             }
             let ce: &bindings::ClipboardEvent = val.unchecked_ref();
@@ -2087,7 +2907,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         target.add_event_listener("paste", &handler);
         listeners.push(Listener {
             target,
-            kind: "paste(window)".to_string(),
+            kind: "paste".to_string(),
             handler,
         });
     }
@@ -2104,26 +2924,32 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let handler = keydown_handler(
             Rc::clone(&events),
             canvas_js.clone(),
-            ime_id.clone(),
+            ime_element.as_ref().map(clone_element),
+            ime_textarea_element.as_ref().map(clone_element),
             Rc::clone(&last_committed),
         );
         let target: bindings::EventTarget = global_window_target();
         target.add_event_listener("keydown", &handler);
         listeners.push(Listener {
             target,
-            kind: "keydown(window)".to_string(),
+            kind: "keydown".to_string(),
             handler,
         });
     }
 
     // ---- keyup：释放语义（长按手势靠它收尾）----
     if bindings::global_window().is_some() {
-        let handler = keyup_handler(Rc::clone(&events), canvas_js.clone(), ime_id.clone());
+        let handler = keyup_handler(
+            Rc::clone(&events),
+            canvas_js.clone(),
+            ime_element.as_ref().map(clone_element),
+            ime_textarea_element.as_ref().map(clone_element),
+        );
         let target: bindings::EventTarget = global_window_target();
         target.add_event_listener("keyup", &handler);
         listeners.push(Listener {
             target,
-            kind: "keyup(window)".to_string(),
+            kind: "keyup".to_string(),
             handler,
         });
     }
@@ -2169,18 +2995,33 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     }
 
     // ---- composition（与 keydown 一样挂 window）----
-    if let Some(input_js) = ime_input.as_ref() {
+    if let (Some(input_js), Some(input_element)) = (ime_input.as_ref(), ime_element.as_ref()) {
+        let textarea_js = ime_textarea.clone();
+        let textarea_element = ime_textarea_element.as_ref().map(clone_element);
+
         // compositionstart：进入组字，清空旧值，给界面一个空的预编辑串
         {
             let evs = Rc::clone(&events);
             let input_for_clear = input_js.clone();
-            let ime_for = ime_id.clone();
+            let textarea_for_clear = textarea_js.clone();
+            let ime_for = clone_element(input_element);
+            let ime_textarea_for = textarea_element.as_ref().map(clone_element);
+            let composing_for = Rc::clone(&ime_composing);
+            let value_proxy_for = Rc::clone(&ime_value_proxy);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
-                if !active_is(&ime_for) {
+                let Some(kind) = active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()) else {
                     return; // 组字发在别的输入框上：不归我们
+                };
+                composing_for.set(true);
+                // 全文代理必须保留完整正文，让输入法在原文基础上组字；
+                // 敏感/旧路径仍清空 value，避免候选串留下明文。
+                if !value_proxy_for.get() {
+                    let input: &bindings::HtmlInputElement = input_for_clear.unchecked_ref();
+                    let textarea: Option<&bindings::HtmlTextAreaElement> = textarea_for_clear
+                        .as_ref()
+                        .map(|value| value.unchecked_ref());
+                    clear_active_ime_proxy_value(input, textarea, kind);
                 }
-                let el: &bindings::HtmlInputElement = input_for_clear.unchecked_ref();
-                el.set_value("");
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text: String::new(),
                     composition: true,
@@ -2190,16 +3031,17 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             target.add_event_listener("compositionstart", &handler);
             listeners.push(Listener {
                 target,
-                kind: "compositionstart(window)".to_string(),
+                kind: "compositionstart".to_string(),
                 handler,
             });
         }
         // compositionupdate：只画不提交
         {
             let evs = Rc::clone(&events);
-            let ime_for = ime_id.clone();
+            let ime_for = clone_element(input_element);
+            let ime_textarea_for = textarea_element.as_ref().map(clone_element);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if !active_is(&ime_for) {
+                if active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()).is_none() {
                     return;
                 }
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
@@ -2212,7 +3054,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             target.add_event_listener("compositionupdate", &handler);
             listeners.push(Listener {
                 target,
-                kind: "compositionupdate(window)".to_string(),
+                kind: "compositionupdate".to_string(),
                 handler,
             });
         }
@@ -2221,15 +3063,35 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let evs = Rc::clone(&events);
             let last_for = Rc::clone(&last_committed);
             let input_for_clear = input_js.clone();
-            let ime_for = ime_id.clone();
+            let textarea_for_clear = textarea_js.clone();
+            let ime_for = clone_element(input_element);
+            let ime_textarea_for = textarea_element.as_ref().map(clone_element);
+            let pending_for = Rc::clone(&pending_ime_edit);
+            let focus_for = Rc::clone(&ime_focus_id);
+            let composing_for = Rc::clone(&ime_composing);
+            let value_proxy_for = Rc::clone(&ime_value_proxy);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if !active_is(&ime_for) {
+                let Some(kind) = active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()) else {
                     return; // 组字发在别的输入框上：不归我们
-                }
+                };
+                composing_for.set(false);
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
+                if value_proxy_for.get() {
+                    if let Some(proxy) =
+                        ime_proxy_from_js(&input_for_clear, textarea_for_clear.as_ref(), kind)
+                    {
+                        queue_ime_proxy_edit(proxy, &focus_for, &pending_for);
+                    }
+                    // 全量快照路径不依赖旧版单串去重标记。
+                    last_for.borrow_mut().clear();
+                    return;
+                }
                 let text = ce.data();
-                let el: &bindings::HtmlInputElement = input_for_clear.unchecked_ref();
-                el.set_value("");
+                let input: &bindings::HtmlInputElement = input_for_clear.unchecked_ref();
+                let textarea: Option<&bindings::HtmlTextAreaElement> = textarea_for_clear
+                    .as_ref()
+                    .map(|value| value.unchecked_ref());
+                clear_active_ime_proxy_value(input, textarea, kind);
                 if !text.is_empty() {
                     *last_for.borrow_mut() = text.clone();
                     evs.borrow_mut().push_back(RawEvent::Ime {
@@ -2244,7 +3106,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             target.add_event_listener("compositionend", &handler);
             listeners.push(Listener {
                 target,
-                kind: "compositionend(window)".to_string(),
+                kind: "compositionend".to_string(),
                 handler,
             });
         }
@@ -2258,22 +3120,44 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let evs = Rc::clone(&events);
             let last_for = Rc::clone(&last_committed);
             let input_for_read = input_js.clone();
-            let ime_for = ime_id.clone();
+            let textarea_for_read = textarea_js.clone();
+            let ime_for = clone_element(input_element);
+            let ime_textarea_for = textarea_element.as_ref().map(clone_element);
+            let pending_for = Rc::clone(&pending_ime_edit);
+            let focus_for = Rc::clone(&ime_focus_id);
+            let value_proxy_for = Rc::clone(&ime_value_proxy);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if !active_is(&ime_for) {
+                let Some(kind) = active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()) else {
                     return; // 页面其它元素的 input 事件：不归我们
-                }
+                };
                 let ev: &bindings::Event = val.unchecked_ref();
                 if ev.is_composing() {
                     return;
                 }
-                let el: &bindings::HtmlInputElement = input_for_read.unchecked_ref();
-                let text = el.value();
+                if value_proxy_for.get() {
+                    if let Some(proxy) =
+                        ime_proxy_from_js(&input_for_read, textarea_for_read.as_ref(), kind)
+                    {
+                        queue_ime_proxy_edit(proxy, &focus_for, &pending_for);
+                    }
+                    last_for.borrow_mut().clear();
+                    return;
+                }
+                let input: &bindings::HtmlInputElement = input_for_read.unchecked_ref();
+                let textarea: Option<&bindings::HtmlTextAreaElement> = textarea_for_read
+                    .as_ref()
+                    .map(|value| value.unchecked_ref());
+                if kind == crate::ime_binding::ProxyKind::TextArea {
+                    clear_active_ime_proxy_value(input, textarea, kind);
+                    last_for.borrow_mut().clear();
+                    return;
+                }
+                let text = input.value();
                 if text.is_empty() {
                     last_for.borrow_mut().clear();
                     return;
                 }
-                el.set_value("");
+                input.set_value("");
                 // compositionend 已经提交过同一个串：浏览器随后补发的 input
                 // 只是同一笔提交的回声，必须丢弃；标记只消费一次。
                 let committed = std::mem::take(&mut *last_for.borrow_mut());
@@ -2289,22 +3173,39 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             target.add_event_listener("input", &handler);
             listeners.push(Listener {
                 target,
-                kind: "input(window)".to_string(),
+                kind: "input".to_string(),
                 handler,
             });
         }
 
-        // ---- blur：隐藏 input 离焦→清掉去重标记 ----
+        // ---- blur：隐藏代理离焦→清掉去重标记 ----
         {
             let last_for = Rc::clone(&last_committed);
+            let composing_for = Rc::clone(&ime_composing);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
                 last_for.borrow_mut().clear();
+                composing_for.set(false);
             });
             let target: bindings::EventTarget = input_js.clone().unchecked_into();
             target.add_event_listener("blur", &handler);
             listeners.push(Listener {
                 target,
-                kind: "blur(ime)".to_string(),
+                kind: "blur".to_string(),
+                handler,
+            });
+        }
+        if let Some(textarea_js) = textarea_js.clone() {
+            let last_for = Rc::clone(&last_committed);
+            let composing_for = Rc::clone(&ime_composing);
+            let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
+                last_for.borrow_mut().clear();
+                composing_for.set(false);
+            });
+            let target: bindings::EventTarget = textarea_js.unchecked_into();
+            target.add_event_listener("blur", &handler);
+            listeners.push(Listener {
+                target,
+                kind: "blur".to_string(),
                 handler,
             });
         }
@@ -2360,14 +3261,21 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 判定用纯函数 `keys::should_refocus`（带单测）。
     if let Some(win) = bindings::global_window() {
         let input_js = ime_input.clone();
+        let textarea_js = ime_textarea.clone();
+        let proxy_kind_for_focus = Rc::clone(&state.ime_proxy_kind);
         let had_focus_for = Rc::clone(&input_had_focus_cell);
         let canvas_for_blur = canvas_js.clone();
-        let ime_for_blur = ime_id.clone();
+        let ime_for_blur = ime_element.as_ref().map(clone_element);
+        let ime_textarea_for_blur = ime_textarea_element.as_ref().map(clone_element);
         let on_blur = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
             // **看真实焦点，不看"是否交互过"**：用户点了页面外部 input 再切标签，
             // interacted 仍为 true，但焦点早已不属于 Y901，回来时不能抢。
             let canvas: &bindings::HtmlCanvasElement = canvas_for_blur.unchecked_ref();
-            had_focus_for.set(focus_is_ours(canvas, &ime_for_blur));
+            had_focus_for.set(focus_is_ours(
+                canvas,
+                ime_for_blur.as_ref(),
+                ime_textarea_for_blur.as_ref(),
+            ));
         });
         let win_js: JsValue = win.clone();
         let win_target: bindings::EventTarget = win_js.unchecked_into();
@@ -2382,7 +3290,15 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let had_focus_for = Rc::clone(&input_had_focus_cell);
         let on_focus = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
             if keys::should_refocus(interacted_for.get(), had_focus_for.get()) {
-                if let Some(input_js) = input_js.as_ref() {
+                if proxy_kind_for_focus.get() == crate::ime_binding::ProxyKind::TextArea {
+                    if let Some(textarea_js) = textarea_js.as_ref() {
+                        let textarea: &bindings::HtmlTextAreaElement = textarea_js.unchecked_ref();
+                        textarea.focus();
+                    } else if let Some(input_js) = input_js.as_ref() {
+                        let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
+                        input.focus();
+                    }
+                } else if let Some(input_js) = input_js.as_ref() {
                     let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
                     input.focus();
                 }
@@ -2440,6 +3356,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // **首帧先同步一次尺寸**：HTML 里 canvas 属性是 800x600，而 CSS 尺寸可能不同。
     state.pending_resize.set(true);
     state.ime_input = ime_input;
+    state.ime_textarea = ime_textarea;
     state.listeners = listeners;
     Ok(())
 }
@@ -2458,6 +3375,9 @@ pub fn schedule_frame(state: Rc<RefCell<WasmState>>) {
         let Ok(s) = state.try_borrow() else {
             return; // 重入：本帧就不调度了，不 panic
         };
+        if s.disposed {
+            return;
+        }
         (Rc::clone(&s.raf), Rc::clone(&s.raf_handle))
     };
     let (holder, state_raf_handle) = holder;
@@ -2481,6 +3401,9 @@ pub fn schedule_frame(state: Rc<RefCell<WasmState>>) {
             let Ok(mut s) = frame_state.try_borrow_mut() else {
                 return; // 重入保护：不 panic，丢掉这一帧
             };
+            if s.disposed {
+                return; // 拆除请求已生效：不再跑帧，也不再排下一帧
+            }
             // dt 来自 rAF 时间戳（毫秒）；首帧默认 16ms。
             let dt_ms = if s.last_frame_ms > 0.0 && ts > s.last_frame_ms {
                 (ts - s.last_frame_ms).clamp(1.0, 100.0)
@@ -2494,7 +3417,13 @@ pub fn schedule_frame(state: Rc<RefCell<WasmState>>) {
         }
         // ---- 排下一帧（必须在上面的借用结束之后）----
         if let Some(next_state) = for_next.upgrade() {
-            schedule_frame(next_state);
+            let alive = next_state
+                .try_borrow()
+                .map(|state| !state.disposed)
+                .unwrap_or(false);
+            if alive {
+                schedule_frame(next_state);
+            }
         }
     });
 
@@ -2521,7 +3450,137 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
 
 #[cfg(test)]
 mod cursor_write_tests {
-    use super::{cursor_needs_write, ime_id_for};
+    use super::{
+        clear_ime_echo_for_focus_change, cursor_needs_write, focused_control_is_sensitive,
+        ime_id_for, ime_proxy_snapshot, ime_transition_requires_clear, ImeProxySnapshot,
+    };
+    use std::cell::RefCell;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::{
+        Constraints, EventCtx, EventResult, InputKind, Rect, RenderCtx, Role, Semantics, Size,
+        TextMetrics, UiEvent, UiTree, Widget,
+    };
+
+    struct Probe {
+        id: &'static str,
+        sensitive: bool,
+        rect: Rect,
+    }
+
+    impl Widget for Probe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(40.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().sensitive(self.sensitive)
+        }
+    }
+
+    struct TextProbe {
+        id: &'static str,
+        text: &'static str,
+        anchor: usize,
+        cursor: usize,
+        sensitive: bool,
+        multiline: bool,
+        rect: Rect,
+    }
+
+    impl Widget for TextProbe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn role(&self) -> Role {
+            Role::TEXT_INPUT
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(160.0, 24.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+                .exposed(true)
+                .value(self.text)
+                .action_spec("set_text", InputKind::Text)
+                .prop("multiline", self.multiline.to_string())
+                .prop("anchor", self.anchor.to_string())
+                .prop("cursor", self.cursor.to_string())
+                .sensitive(self.sensitive)
+        }
+    }
+
+    fn focused_text_probe(
+        text: &'static str,
+        anchor: usize,
+        cursor: usize,
+        sensitive: bool,
+        multiline: bool,
+    ) -> UiTree {
+        let mut tree = UiTree::new(Box::new(TextProbe {
+            id: "probe-input",
+            text,
+            anchor,
+            cursor,
+            sensitive,
+            multiline,
+            rect: Rect::ZERO,
+        }));
+        assert!(tree.set_focus(Some("probe-input".to_string())));
+        tree
+    }
 
     /// 值没变、优先级已是 `important`：**不写**（这就是冗余写入的消除点）。
     #[test]
@@ -2564,6 +3623,445 @@ mod cursor_write_tests {
                 "非法 DOM id 片段必须被拒绝：{id:?}"
             );
         }
+    }
+
+    #[test]
+    fn ime_sensitivity_finds_sensitive_controls_inside_popups() {
+        let mut tree = UiTree::new(Box::new(Probe {
+            id: "root",
+            sensitive: false,
+            rect: Rect::ZERO,
+        }));
+        assert!(tree.open_popup(
+            Box::new(Probe {
+                id: "popup-password",
+                sensitive: true,
+                rect: Rect::ZERO,
+            }),
+            Rect::ZERO,
+        ));
+        assert!(tree.set_focus(Some("popup-password".to_string())));
+        assert!(
+            focused_control_is_sensitive(&tree),
+            "浮层里的敏感控件不能被 IME 误判为明文输入"
+        );
+        assert!(tree.set_focus(None));
+        assert!(!focused_control_is_sensitive(&tree));
+    }
+
+    #[test]
+    fn sensitive_to_sensitive_focus_change_requires_ime_clear() {
+        assert!(ime_transition_requires_clear(
+            Some("password-a"),
+            true,
+            Some("password-b"),
+            true,
+        ));
+        assert!(
+            !ime_transition_requires_clear(Some("password-a"), true, Some("password-a"), true,),
+            "同一敏感节点不变时不应每帧清空"
+        );
+        assert!(ime_transition_requires_clear(
+            Some("password-a"),
+            true,
+            None,
+            false,
+        ));
+    }
+
+    #[test]
+    fn ordinary_focus_changes_do_not_reset_ime_content() {
+        assert!(!ime_transition_requires_clear(
+            Some("name-a"),
+            false,
+            Some("name-b"),
+            false,
+        ));
+        assert!(ime_transition_requires_clear(
+            Some("name-a"),
+            false,
+            Some("password-b"),
+            true,
+        ));
+    }
+
+    #[test]
+    fn ordinary_focus_change_clears_the_previous_ime_echo_token() {
+        let token = RefCell::new("admin我".to_string());
+        assert!(clear_ime_echo_for_focus_change(
+            Some("name-a"),
+            Some("name-b"),
+            &token
+        ));
+        assert_eq!(token.borrow().as_str(), "");
+
+        token.replace("same-field".to_string());
+        assert!(!clear_ime_echo_for_focus_change(
+            Some("name-b"),
+            Some("name-b"),
+            &token
+        ));
+        assert_eq!(token.borrow().as_str(), "same-field");
+    }
+
+    #[test]
+    fn ime_proxy_snapshot_accepts_single_line_plain_text() {
+        let tree = focused_text_probe("a👩🏽‍💻b", 1, 17, false, false);
+        assert_eq!(
+            ime_proxy_snapshot(&tree),
+            Some(ImeProxySnapshot {
+                kind: crate::ime_binding::ProxyKind::Input,
+                text: "a👩🏽‍💻b".to_string(),
+                anchor: 1,
+                cursor: 17,
+            })
+        );
+
+        let empty = focused_text_probe("", 0, 0, false, false);
+        assert_eq!(
+            ime_proxy_snapshot(&empty),
+            Some(ImeProxySnapshot {
+                kind: crate::ime_binding::ProxyKind::Input,
+                text: String::new(),
+                anchor: 0,
+                cursor: 0,
+            }),
+            "清空最后一段文本也必须产生合法快照"
+        );
+    }
+
+    #[test]
+    fn ime_proxy_snapshot_accepts_multiline_plain_text() {
+        let tree = focused_text_probe("a\nb你", 0, 5, false, true);
+        assert_eq!(
+            ime_proxy_snapshot(&tree),
+            Some(ImeProxySnapshot {
+                kind: crate::ime_binding::ProxyKind::TextArea,
+                text: "a\nb你".to_string(),
+                anchor: 0,
+                cursor: 5,
+            }),
+            "多行 TextArea 必须使用 textarea 代理并保留换行"
+        );
+    }
+
+    #[test]
+    fn ime_proxy_snapshot_rejects_sensitive_inputs() {
+        assert!(ime_proxy_snapshot(&focused_text_probe("secret", 0, 0, true, false)).is_none());
+        assert!(
+            ime_proxy_snapshot(&focused_text_probe("secret\nnote", 0, 0, true, true)).is_none()
+        );
+    }
+}
+
+#[cfg(all(test, feature = "a11y"))]
+mod aria_action_dispatch_tests {
+    use super::{aria_action_args, dispatch_aria_action, Json};
+    use crate::aria::A11yActionWithArgs;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use y901_ui::{
+        ActionSpec, Constraints, EventCtx, EventResult, InputKind, NodeInfo, Rect, RenderCtx, Role,
+        Semantics, Size, TextMetrics, UiEvent, UiTree, Widget,
+    };
+
+    type SeenActions = Rc<RefCell<Vec<(String, Json)>>>;
+
+    struct ActionProbe {
+        id: &'static str,
+        actions: Vec<ActionSpec>,
+        seen: SeenActions,
+    }
+
+    impl Widget for ActionProbe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(100.0, 100.0))
+        }
+
+        fn arrange(
+            &mut self,
+            _rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+        }
+
+        fn rect(&self) -> Rect {
+            Rect::ZERO
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if let UiEvent::Action { name, args } = event {
+                self.seen.borrow_mut().push((name.clone(), args.clone()));
+                EventResult::Handled
+            } else {
+                EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            let mut semantics = Semantics::default().exposed(true);
+            semantics.actions = self.actions.clone();
+            semantics
+        }
+    }
+
+    fn action_probe(actions: Vec<ActionSpec>) -> (UiTree, SeenActions) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let tree = UiTree::new(Box::new(ActionProbe {
+            id: "probe",
+            actions,
+            seen: Rc::clone(&seen),
+        }));
+        (tree, seen)
+    }
+
+    fn action(name: &str, args: Json) -> A11yActionWithArgs {
+        A11yActionWithArgs {
+            target: "probe".to_string(),
+            name: name.to_string(),
+            args,
+        }
+    }
+
+    #[test]
+    fn parameterized_action_keeps_its_args_until_dispatch() {
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("select", InputKind::Number)]);
+        let args = Json::obj().set("value", 2);
+
+        dispatch_aria_action(&mut tree, action("select", args.clone()));
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[("select".to_string(), args)],
+            "派发链必须保留动作参数，不能替换成空 JSON"
+        );
+    }
+
+    #[test]
+    fn parameterized_action_rejects_extra_fields_and_non_finite_values() {
+        let (mut extra_tree, extra_seen) =
+            action_probe(vec![ActionSpec::new("select", InputKind::Number)]);
+        dispatch_aria_action(
+            &mut extra_tree,
+            action(
+                "select",
+                Json::obj().set("value", 2).set("extra", "not allowed"),
+            ),
+        );
+        assert!(
+            extra_seen.borrow().is_empty(),
+            "带参动作不能把未声明字段转发给控件"
+        );
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (mut tree, seen) = action_probe(vec![ActionSpec::new("select", InputKind::Number)]);
+            dispatch_aria_action(&mut tree, action("select", Json::obj().set("value", bad)));
+            assert!(
+                seen.borrow().is_empty(),
+                "非有限参数 {bad} 必须在控件看到事件前拒绝"
+            );
+        }
+
+        let overflow = Json::parse(r#"{"value":1e999}"#)
+            .expect("1e999 是合法 JSON 数字，解析器应交给 f64 处理");
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("select", InputKind::Number)]);
+        dispatch_aria_action(&mut tree, action("select", overflow));
+        assert!(
+            seen.borrow().is_empty(),
+            "JSON 解析出的非有限数值也必须在 ARIA 边界拒绝"
+        );
+    }
+
+    #[test]
+    fn parameterless_action_still_dispatches_with_an_empty_object() {
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("click", InputKind::None)]);
+
+        dispatch_aria_action(&mut tree, action("click", Json::obj()));
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[("click".to_string(), Json::obj())]
+        );
+    }
+
+    #[test]
+    fn parameterless_action_rejects_unexpected_args() {
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("click", InputKind::None)]);
+
+        dispatch_aria_action(
+            &mut tree,
+            action("click", Json::obj().set("unexpected", true)),
+        );
+
+        assert!(
+            seen.borrow().is_empty(),
+            "InputKind::None 的动作只能携带空对象"
+        );
+    }
+
+    #[test]
+    fn parameterized_click_without_args_is_rejected() {
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("click", InputKind::Number)]);
+
+        dispatch_aria_action(&mut tree, action("click", Json::obj()));
+
+        assert!(
+            seen.borrow().is_empty(),
+            "显式参数化 click 缺参时不能走 DOM 内建空参数路径"
+        );
+    }
+
+    #[test]
+    fn parameterized_click_with_valid_args_dispatches() {
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("click", InputKind::Number)]);
+        let args = Json::obj().set("value", 2);
+
+        dispatch_aria_action(&mut tree, action("click", args.clone()));
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[("click".to_string(), args)],
+            "合法参数化 click 必须原样派发"
+        );
+    }
+
+    #[test]
+    fn legacy_click_without_explicit_spec_still_dispatches_empty_args() {
+        let (mut tree, seen) = action_probe(Vec::new());
+
+        dispatch_aria_action(&mut tree, action("click", Json::obj()));
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[("click".to_string(), Json::obj())],
+            "没有显式 ActionSpec 的历史 click 路径必须保留"
+        );
+    }
+
+    #[test]
+    fn mismatched_or_undeclared_parameterized_actions_are_rejected() {
+        let (mut typed_tree, typed_seen) =
+            action_probe(vec![ActionSpec::new("select", InputKind::Number)]);
+        dispatch_aria_action(
+            &mut typed_tree,
+            action("select", Json::obj().set("value", "2")),
+        );
+        assert!(
+            typed_seen.borrow().is_empty(),
+            "参数类型不匹配时必须在控件看到事件前拒绝"
+        );
+
+        let (mut undeclared_tree, undeclared_seen) = action_probe(Vec::new());
+        dispatch_aria_action(
+            &mut undeclared_tree,
+            action("select", Json::obj().set("value", 2)),
+        );
+        assert!(
+            undeclared_seen.borrow().is_empty(),
+            "未声明的带参动作不能被放行"
+        );
+    }
+
+    #[test]
+    fn virtual_builtin_activation_actions_keep_the_legacy_path() {
+        let (tree, _seen) = action_probe(Vec::new());
+        let virtual_expand =
+            A11yActionWithArgs::new("files#i0", "expand", Json::obj()).expect("action");
+        assert_eq!(
+            aria_action_args(&tree, &virtual_expand),
+            Some(Json::obj()),
+            "虚拟 treeitem 由 a11y_virtual_event 翻译，空参数 expand 不能回归"
+        );
+        let virtual_click_with_args =
+            A11yActionWithArgs::new("files#i0", "click", Json::obj().set("value", 1))
+                .expect("action");
+        assert_eq!(aria_action_args(&tree, &virtual_click_with_args), None);
+    }
+
+    fn node_with_semantics(semantics: Semantics) -> NodeInfo {
+        NodeInfo {
+            id: "probe".to_string(),
+            role: Role("table"),
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            focused: false,
+            semantics,
+            active_descendant: None,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn semantic_action_args_survive_aria_mirror_and_dispatch() {
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("click", InputKind::Number)]);
+        let snapshot = node_with_semantics(
+            Semantics::default()
+                .exposed(true)
+                .action_spec("click", InputKind::Number)
+                .state(
+                    y901_a11y::aria::ACTION_ARGS_STATE_KEY,
+                    Json::obj().set("click", Json::obj().set("value", 2)),
+                ),
+        );
+
+        let aria = y901_a11y::aria::to_aria_tree(&snapshot).expect("aria tree");
+        let raw = aria
+            .attr(y901_a11y::aria::ACTION_ARGS_ATTR)
+            .expect("生产端必须写出动作参数属性");
+        let args = crate::aria::action_args_for_action(Some(raw), "click").expect("解析动作参数");
+        dispatch_aria_action(
+            &mut tree,
+            A11yActionWithArgs {
+                target: "probe".to_string(),
+                name: "click".to_string(),
+                args,
+            },
+        );
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[("click".to_string(), Json::obj().set("value", 2))],
+            "参数从语义状态经 DOM 激活名到控件必须原样保留"
+        );
+    }
+
+    #[test]
+    fn parameterless_action_emits_no_args_attr_and_dispatches_empty_object() {
+        let (mut tree, seen) = action_probe(vec![ActionSpec::new("click", InputKind::None)]);
+        let snapshot = node_with_semantics(Semantics::default().exposed(true).action("click"));
+
+        let aria = y901_a11y::aria::to_aria_tree(&snapshot).expect("aria tree");
+        assert_eq!(
+            aria.attr(y901_a11y::aria::ACTION_ARGS_ATTR),
+            None,
+            "无参动作不能写出空参数属性"
+        );
+        let args = crate::aria::action_args_for_action(None, "click").expect("默认空参数");
+        dispatch_aria_action(
+            &mut tree,
+            A11yActionWithArgs {
+                target: "probe".to_string(),
+                name: "click".to_string(),
+                args,
+            },
+        );
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[("click".to_string(), Json::obj())],
+            "历史无参 click 路径不能回归"
+        );
     }
 }
 
@@ -2735,7 +4233,7 @@ mod fullscreen_error_tests {
 
 #[cfg(test)]
 mod debug_tests {
-    use super::{Json, RawEvent, RawEventCounters};
+    use super::{Json, RawEvent, RawEventCounters, WasmDebugState};
     use y901_ui::{Key, Modifiers, MouseButton};
 
     /// 原始事件摘要按类型计数；累计值与最近帧值互不覆盖。
@@ -2824,6 +4322,29 @@ mod debug_tests {
         let json = total.to_json();
         assert_eq!(json.get("lastKind").and_then(Json::as_str), Some("close"));
         assert_eq!(json.get("wheel").and_then(Json::as_f64), Some(2.0));
+    }
+
+    #[test]
+    fn debug_profile_is_null_until_stats_are_enabled_and_then_uses_shared_schema() {
+        let mut state = WasmDebugState::default();
+        assert_eq!(
+            state.to_json().get("profile"),
+            Some(&Json::Null),
+            "关闭统计时 profile 必须是 null，而不是伪造全 0 样本"
+        );
+
+        state.set_stats_enabled(true);
+        let json = state.to_json();
+        let profile = json.get("profile").expect("开启统计后必须有 profile");
+        assert_eq!(
+            profile.get("schema_version").and_then(Json::as_f64),
+            Some(1.0)
+        );
+        assert_eq!(profile.get("samples").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(profile.get("max_frame"), Some(&Json::Null));
+
+        state.set_stats_enabled(false);
+        assert_eq!(state.to_json().get("profile"), Some(&Json::Null));
     }
 }
 

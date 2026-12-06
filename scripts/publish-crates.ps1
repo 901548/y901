@@ -48,17 +48,67 @@ function Get-Version {
     return [regex]::Match($m.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"').Groups[1].Value
 }
 
-function Get-PublishedVersion([string]$crate) {
+function Get-PublishedVersionInfo([string]$crate, [string]$targetVersion) {
     $ua = 'y901-publish-script (github.com/901548/y901)'
     try {
         $resp = Invoke-RestMethod -Uri "https://crates.io/api/v1/crates/$crate" -Headers @{ 'User-Agent' = $ua } -TimeoutSec 20
-        return $resp.crate.max_version
+        $versions = @($resp.versions)
+        $matching = @($versions | Where-Object { $_.num -eq $targetVersion })
+        return [pscustomobject]@{
+            MaxVersion     = [string]$resp.crate.max_version
+            TargetPublished = ($matching.Count -gt 0)
+            TargetYanked    = (@($matching | Where-Object { $_.yanked }).Count -gt 0)
+        }
     }
     catch {
         $status = 0
         if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
-        if ($status -eq 404) { return '' }
+        if ($status -eq 404) {
+            return [pscustomobject]@{
+                MaxVersion      = ''
+                TargetPublished = $false
+                TargetYanked    = $false
+            }
+        }
         throw "查询 crates.io $crate 版本失败（HTTP $status）：$($_.Exception.Message)"
+    }
+}
+
+function Test-AnnotatedTagAtHead {
+    param(
+        [string]$TagType,
+        [string]$TagCommit,
+        [string]$HeadCommit
+    )
+    if ($TagType.Trim() -ne 'tag') {
+        return [pscustomobject]@{ Ok = $false; Reason = '必须使用 annotated tag（tag object），不能是 lightweight tag' }
+    }
+    if ([string]::IsNullOrWhiteSpace($TagCommit) -or [string]::IsNullOrWhiteSpace($HeadCommit) -or $TagCommit.Trim() -ne $HeadCommit.Trim()) {
+        return [pscustomobject]@{ Ok = $false; Reason = "tag 未指向当前 HEAD（tag=$TagCommit head=$HeadCommit）" }
+    }
+    return [pscustomobject]@{ Ok = $true; Reason = '' }
+}
+
+function Get-PublicationDecision {
+    param(
+        [bool]$Published,
+        [bool]$Yanked
+    )
+    if ($Yanked) {
+        return [pscustomobject]@{
+            Action = 'FAIL'
+            Reason = 'target version is already published and yanked; refusing to continue'
+        }
+    }
+    if ($Published) {
+        return [pscustomobject]@{
+            Action = 'SKIP'
+            Reason = 'target version is already published and not yanked'
+        }
+    }
+    return [pscustomobject]@{
+        Action = 'PUBLISH'
+        Reason = 'target version is absent from crates.io'
     }
 }
 
@@ -78,6 +128,24 @@ if ($Proxy) {
     Write-Host "[publish] 代理 = $Proxy"
 }
 
+if ($SkipChecks -and -not $DryRun) {
+    Write-Host '[publish] FAIL: 真发布禁止 -SkipChecks；该开关只能用于 -DryRun 演练'
+    exit 1
+}
+
+if (-not $DryRun) {
+    $tag = "v$version"
+    $headCommit = ((& git rev-parse HEAD 2>$null) -join '').Trim()
+    $tagType = ((& git cat-file -t $tag 2>$null) -join '').Trim()
+    $tagCommit = ((& git rev-parse "$tag^{commit}" 2>$null) -join '').Trim()
+    $tagVerdict = Test-AnnotatedTagAtHead -TagType $tagType -TagCommit $tagCommit -HeadCommit $headCommit
+    if (-not $tagVerdict.Ok) {
+        Write-Host "[publish] FAIL: HEAD 必须指向 annotated tag $tag；$($tagVerdict.Reason)"
+        Write-Host '[publish] 真发布不接受未打 annotated tag 的提交；DryRun 不受此限制。'
+        exit 1
+    }
+}
+
 if (-not $SkipChecks -and -not $DryRun) {
     # 发布内容必须与提交一致：脏工作区会被 cargo 自己拒绝，这里先给个更好懂的提示。
     $dirty = git status --porcelain
@@ -88,21 +156,33 @@ if (-not $SkipChecks -and -not $DryRun) {
     }
     & powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-version-consistency.ps1')
     if ($LASTEXITCODE -ne 0) { Write-Host '[publish] FAIL: 版本不一致'; exit 1 }
+    Write-Host '[publish] 运行严格 release readiness（含在线 gate、打包、依赖策略、tag/HEAD 与证据检查）…'
+    & powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-release-readiness.ps1') -Online -RequireReady -PrePublish
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[publish] FAIL: release readiness 未通过（exit $LASTEXITCODE），拒绝发布"
+        exit 1
+    }
 }
 
 $failed = $false
 foreach ($c in $order) {
     if ($Only -and $c -ne $Only) { continue }
-    $published = Get-PublishedVersion $c
-    if ($published -eq $version) {
+    $published = Get-PublishedVersionInfo -crate $c -targetVersion $version
+    $decision = Get-PublicationDecision -Published ([bool]$published.TargetPublished) -Yanked ([bool]$published.TargetYanked)
+    if ($decision.Action -eq 'FAIL') {
+        Write-Host "[publish] FAIL: $c $version 已存在但在 crates.io 被 yank；禁止继续发布（$($decision.Reason)）"
+        $failed = $true
+        break
+    }
+    if ($decision.Action -eq 'SKIP') {
         Write-Host "[publish] 跳过 $c：$version 已在 crates.io"
         continue
     }
     Write-Host ""
-    Write-Host "=== $c v$version（当前已发布: $(if ($published) { $published } else { '<无>' })）==="
-    $args = @('publish', '-p', $c)
-    if ($DryRun) { $args += '--dry-run' }
-    $out = & cargo @args 2>&1 | Out-String
+    Write-Host "=== $c v$version（当前已发布: $(if ($published.MaxVersion) { $published.MaxVersion } else { '<无>' })）==="
+    $cargoArgs = @('publish', '-p', $c)
+    if ($DryRun) { $cargoArgs += '--dry-run' }
+    $out = & cargo @cargoArgs 2>&1 | Out-String
     $code = $LASTEXITCODE
     if ($code -ne 0) {
         Write-Host $out

@@ -584,12 +584,40 @@ extern "C" {
     #[wasm_bindgen(method, getter, js_name = "tagName")]
     pub fn tag_name(this: &Element) -> String;
 
+    /// `element.parentElement`。
+    ///
+    /// 同 id 的 IME 节点被外部删除/搬走后，需要判断缓存节点是否仍在
+    /// `body`；live region 也必须校验是否仍直接挂在实例 container 下。
+    #[wasm_bindgen(method, getter, js_name = "parentElement")]
+    pub fn parent_element(this: &Element) -> Option<Element>;
+
+    /// `element.isConnected`：节点是否仍挂在当前 document 上。
+    ///
+    /// 外部脚本可以整体删除 ARIA 容器或 IME 承接节点。只比较缓存句柄是不够的：
+    /// 节点仍可能被 detach 却继续接收写入；拓扑恢复前必须先看这一位。
+    #[wasm_bindgen(method, getter, js_name = "isConnected")]
+    pub fn is_connected(this: &Element) -> bool;
+
+    /// `element.hasChildNodes()`：语义内容层是否仍有镜像节点。
+    ///
+    /// 指纹相同只能证明语义没变，不能证明外部没有清空内容层。为空时下一帧必须
+    /// 强制重建；否则读屏器会一直看到空容器。
+    #[wasm_bindgen(method, js_name = "hasChildNodes")]
+    pub fn has_child_nodes(this: &Element) -> bool;
+
     /// `element.textContent = value`。
     ///
     /// 用 `structural`：ARIA 镜像容器是 `Element`，删子节点最省事的方式是清空文本内容
     /// （会把所有子元素一起移除）。这里只用于"清空"，不做富文本。
     #[wasm_bindgen(method, structural, js_name = "textContent", setter)]
     pub fn set_text_content(this: &Element, value: &str);
+
+    /// `element.textContent`：读取 live region 当前文本。
+    ///
+    /// 语义指纹不变时仍要校验公告 DOM 是否被外部清空；文本相同就不写，
+    /// 避免正常重复帧触发无谓的 `aria-live` 播报。
+    #[wasm_bindgen(method, getter, js_name = "textContent")]
+    pub fn text_content(this: &Element) -> Option<String>;
 
     /// `element.id`。
     #[wasm_bindgen(method, getter)]
@@ -629,6 +657,22 @@ extern "C" {
     #[wasm_bindgen(method, setter)]
     pub fn set_value(this: &HtmlInputElement, v: &str);
 
+    /// `input.selectionStart`（UTF-16 码元偏移；不可选元素可能为 null）。
+    #[wasm_bindgen(method, getter, js_name = "selectionStart")]
+    pub fn selection_start(this: &HtmlInputElement) -> Option<u32>;
+
+    /// `input.selectionEnd`（UTF-16 码元偏移；不可选元素可能为 null）。
+    #[wasm_bindgen(method, getter, js_name = "selectionEnd")]
+    pub fn selection_end(this: &HtmlInputElement) -> Option<u32>;
+
+    /// `input.selectionDirection`：`none` / `forward` / `backward`。
+    #[wasm_bindgen(method, getter, js_name = "selectionDirection")]
+    pub fn selection_direction(this: &HtmlInputElement) -> String;
+
+    /// `input.setSelectionRange(start, end, direction)`。
+    #[wasm_bindgen(method, js_name = "setSelectionRange")]
+    pub fn set_selection_range(this: &HtmlInputElement, start: u32, end: u32, direction: &str);
+
     /// `input.type = v`。
     ///
     /// 敏感控件聚焦时把 IME 桥切成 `password`：组字串仍由浏览器放在 value 里
@@ -659,9 +703,29 @@ extern "C" {
     #[wasm_bindgen(js_name = "HTMLTextAreaElement")]
     pub type HtmlTextAreaElement;
 
+    /// `textarea.value`。
+    #[wasm_bindgen(method, getter)]
+    pub fn value(this: &HtmlTextAreaElement) -> String;
+
     /// `textarea.value = v`。
     #[wasm_bindgen(method, setter)]
     pub fn set_value(this: &HtmlTextAreaElement, v: &str);
+
+    /// `textarea.selectionStart`（UTF-16 码元偏移）。
+    #[wasm_bindgen(method, getter, js_name = "selectionStart")]
+    pub fn selection_start(this: &HtmlTextAreaElement) -> Option<u32>;
+
+    /// `textarea.selectionEnd`（UTF-16 码元偏移）。
+    #[wasm_bindgen(method, getter, js_name = "selectionEnd")]
+    pub fn selection_end(this: &HtmlTextAreaElement) -> Option<u32>;
+
+    /// `textarea.selectionDirection`：`none` / `forward` / `backward`。
+    #[wasm_bindgen(method, getter, js_name = "selectionDirection")]
+    pub fn selection_direction(this: &HtmlTextAreaElement) -> String;
+
+    /// `textarea.setSelectionRange(start, end, direction)`。
+    #[wasm_bindgen(method, js_name = "setSelectionRange")]
+    pub fn set_selection_range(this: &HtmlTextAreaElement, start: u32, end: u32, direction: &str);
 
     /// `textarea.focus()`。
     #[wasm_bindgen(method)]

@@ -1,0 +1,42 @@
+wasm-bindgen: C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe
+==> cargo build -p y901-shell --target wasm32-unknown-unknown --offline --release
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 1m 22s
+==> wasm-bindgen F:\Y901\target\agent-web-privacy-ime-wasm\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg
+==> cargo build -p y901-shell --features a11y（wasm32）
+   Compiling uuid v1.29.3
+   Compiling accesskit v0.25.2
+   Compiling y901-a11y v0.11.0 (F:\Y901\crates\y901-a11y)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 11.38s
+==> wasm-bindgen -> www\pkg-a11y
+
+完成：www/pkg 已重建（1,110,662 B wasm，release）
+完成：www/pkg-a11y 已重建（1,373,895 B wasm，release）
+页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）
+无障碍入口：www/a11y.html / www/a11y-form.html
+web-build exit=0
+=== CDP mode=drop page=interaction.html debugPort=56696 ===
+CDP_RESULT={"initialStatus":"上次保存：2026-11-14 10:30","status":"拖入 3 个文件","dropCount":1,"fileCount":3,"privacy":{"eventHasFilesField":false,"snapshotFilesField":false,"eventSentinelLeaked":false,"snapshotSentinelLeaked":false,"bodySentinelLeaked":false,"status":""}}
+
+CDP mode=drop exit=0
+=== CDP mode=a11y page=a11y.html debugPort=61422 ===
+CDP_RESULT={"dom":{"role":"application","count":42,"htmlIdCount":42,"uniqueHtmlIdCount":42,"activeDescendantCount":1,"activeDescendantValid":true,"activeDescendants":[{"source":"history","target":"y901-a11y-history_u23_r0c0","valid":true}],"activeId":"y901-ime","userRole":"textbox","userLabel":"用户名","userValue":"admin","focused":true,"typedValue":"adminZ","saveRole":"button","saveLabel":"保存","imeLabel":"用户名","imeDescription":"当前值：adminZ","imeRole":"","imeRoleDescription":"","imeActiveDescendant":"","imeValue":"","visuallyHidden":true,"activeDescendant":{"property":"activedescendant","type":"idref","relatedNodes":[{"backendDOMNodeId":40,"idref":"y901-a11y-history_u23_r0c0","role":"cell","name":"2026-11-14 10:32"}]},"saveFocus":{"focused":true,"imeLabel":"保存","imeDescription":"按钮","imeValue":"","axName":"保存","axValue":"","axDescription":"按钮"},"ariaActivation":{"id":"save","domId":"y901-a11y-save","role":"button","label":"保存","beforeCommandCount":1,"afterCommandCount":2,"commandDelta":1,"lastCommand":"save","activeIdBefore":"y901-ime","activeIdAfter":"y901-ime","focusedAfter":["save"]},"password":{"role":"textbox","label":"密码","sensitive":true,"value":"敏感内容已隐藏","focused":true,"secretLeakCount":0,"imeLabel":"密码","imeDescription":"敏感内容已隐藏","imeValue":"","imeType":"password","compositionFocused":[{"role":"RootWebArea","name":"Y901 a11y ready","value":"","description":"","properties":{"focusable":true,"focused":true,"url":"http://127.0.0.1:9018/a11y.html"}},{"role":"textbox","name":"密码","value":"••","description":"敏感内容已隐藏","properties":{"invalid":"false","focusable":true,"focused":true,"editable":"plaintext","settable":true,"multiline":false,"readonly":false,"required":false}}]},"sensitiveSwitch":{"staleValueBefore":"STALE_IME_SECRET_901","imeValueAfter":"","imeTypeAfter":"password","proxyIdAfter":"secret-note","activeIdAfter":"y901-ime","staleLeakedInFocusedAx":false},"secretNote":{"role":"textbox","label":"敏感备注","sensitive":true,"value":"敏感内容已隐藏","secretLeakCount":0}},"ax":{"application":true,"textbox":true,"textboxValue":"adminZ","textboxCount":2,"button":true,"mirrorFocused":false,"nodeCount":58,"focusRole":"textbox","focusName":"用户名","focusValue":"","focusDescription":"当前值：adminZ","passwordMirrorValue":"敏感内容已隐藏","passwordFocusName":"密码","passwordFocusValue":"","passwordFocusDescription":"敏感内容已隐藏","secretNoteValue":"敏感内容已隐藏","focusRoleDescription":"","focused":[{"role":"RootWebArea","name":"Y901 a11y ready","value":"","description":"","properties":{"focusable":true,"focused":true,"url":"http://127.0.0.1:9018/a11y.html"}},{"role":"textbox","name":"用户名","value":"","description":"当前值：adminZ","properties":{"invalid":"false","focusable":true,"focused":true,"editable":"plaintext","settable":true,"multiline":false,"readonly":false,"required":false}}]},"inputRect":{"x":140,"y":130,"w":616,"h":32}}
+
+CDP mode=a11y exit=0
+
+=== TARGETED HOST TESTS ===
+Google Chrome 158.0.8127.91
+cargo test -p y901-backend-web --offline --lib: 89 passed, 0 failed
+cargo test -p y901-shell --offline --lib: 16 passed, 0 failed
+cargo test -p y901-widgets --offline --lib tree_view::tests: 9 passed, 0 failed
+cargo clippy -p y901-backend-web --all-targets --offline -- -D warnings: exit 0
+cargo clippy -p y901-shell --all-targets --offline -- -D warnings: exit 0
+cargo clippy -p y901-widgets --all-targets --offline -- -D warnings: exit 0
+rustfmt --edition 2021 --check <touched Rust files>: exit 0
+cargo fmt --all -- --check: known unrelated failures in rich_text.rs/text_input.rs/shaped tests

@@ -1,0 +1,19 @@
+=== Y901 v0.11.0 docs consistency postcheck ===
+started: 2026-12-05T10:13:44.2537221+08:00
+--- sync doc numbers --check ---
+[sync] measured: passed=1874 failed=0 ignored=77 targets=243 include_ignored=1951 baseline=1874
+[sync] ok: doc numbers match numbers.txt (passed=1874 ignored=77)
+[PASS] sync doc numbers --check
+--- version consistency ---
+[version] workspace version = 0.11.0
+[version] checked 12 y901 packages in Cargo.lock
+[version] ok: workspace/crates/lock 版本一致（0.11.0）
+[PASS] version consistency
+--- markdown relative links ---
+[PASS] markdown relative links
+--- crate README absolute links ---
+[PASS] crate README links are absolute
+--- git diff whitespace ---
+[PASS] git diff --check
+DOCS CONSISTENCY: OK
+finished: 2026-12-05T10:14:19.5556607+08:00

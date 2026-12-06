@@ -721,4 +721,114 @@
 #   --include-ignored passed 1804, failed 0
 #   (新增 FormField 集成测试 8 条、无障碍 required/invalid 单测 2 条、
 #    FormField doctest 1 条；新增 1 个测试目标。)
-1727
+# Measured at 2026-12-04 (Form aggregate validation):
+#   default cargo test --workspace --offline
+#     passed 1738, failed 0, ignored 77 / 232 targets
+#   --include-ignored passed 1815, failed 0
+#   (新增 Form 集成测试 8 条、FormField 访问器测试 1 条、Form doctest 2 条；
+#    新增 1 个测试目标。)
+# Measured at 2026-12-04 (Form review: popup field write-back + modal focus guard):
+#   default cargo test --workspace --offline
+#     passed 1740, failed 0, ignored 77 / 232 targets
+#   --include-ignored passed 1817, failed 0
+#   (新增：浮层 FormField 写回/聚焦/重排、模态浮层焦点保护；
+#    Form 集成测试 8 → 10 条，测试目标数不变。)
+# Measured at 2026-12-04 (six-team integration: popup focus, form focus split,
+# fallback mip, render-stats atomicity, X11 cursor/IME, Web action args):
+#   default cargo test --workspace --online
+#     passed 1751, failed 0, ignored 77 / 234 targets
+#   (新增：浮层焦点 3、Form 状态/焦点 4、回退字形 mip 1、统计合并 2；
+#    Fallback mips 与 popup focus 各新增 1 个测试目标。)
+# Measured at 2026-12-04 (final six-team acceptance: popup child routing,
+# modal isolation, focus rollback, Form focus stop, Win32 forced-close,
+# GPU shaped cache reuse, Web hardware WebGL assertion):
+#   default cargo test --workspace --offline
+#     passed 1828, failed 0, ignored 77 / 238 targets
+#   (新增：UI 浮层/模态/焦点 5、Widgets Form 3 + 填充 1、Win32 1、
+#    Render GPU shaped 缓存 1；另含此前未进入基线的 71 条跨块集成用例。)
+# Measured at 2026-12-05 (final P1 hardening: popup capture ownership,
+# dismiss guard, closed-popup isolation, capture-lost hooks, sensitive Debug/JSON,
+# X11 native-popup child routing, shaped-cache invalidation):
+#   default cargo test --workspace --offline
+#     passed 1849, failed 0, ignored 77 / 241 targets
+#   (较上一基线净 +21：UI/Widgets/Render 新增回归与此前未入基线的
+#    Form/ABI/平台回归合并计数；X11 新增用例只进入 Linux 计数。)
+# Measured at 2026-12-05 (ID uniqueness hardening + A11y action debug redaction):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1857, failed 0, ignored 77 / 242 targets
+#   --include-ignored passed 1934, failed 0
+#   (新增 y901-ui id_conflicts 8 条与 backend-web a11y Debug 脱敏 1 条；
+#    Web a11y 用例默认 feature 不计入默认轮，测试目标 +1。)
+# Measured at 2026-12-05 (Windows session lifecycle + forced close):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1867, failed 0, ignored 77 / 243 targets
+#   --include-ignored passed 1944, failed 0
+#   (新增 Win32 会话结束 6 条、WM_QUIT 同轮 drain 1 条、
+#    runtime 会话收尾/守卫 3 条；新增 1 个测试目标。)
+# Measured at 2026-12-05 (D3D11 GPU timestamp/disjoint query):
+#   default cargo test --workspace --offline
+#     passed 1874, failed 0, ignored 77 / 243 targets
+#   (新增 GPU tick 换算/vtable 槽位 4 条、后端 GPU 累计器 2 条、
+#    Runtime 并发求和口径 1 条；测试目标数不变。)
+# Measured at 2026-12-05 (0.12 quality closure: sensitive FormField group,
+# Web stable live-region marker, Win32 lifecycle identity and stale-WM_QUIT hardening):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1900, failed 0, ignored 77 / 243 targets
+#   --include-ignored passed 1977, failed 0, SKIPS=0
+#   (新增 FormField 敏感组语义脱敏、Web live region 稳定标记与探针断言、
+#    Win32 wm_session 14 条 / wm_close 6 条 / runtime 会话契约 7 条；
+#    Web a11y 用例默认 feature 不计入默认轮。)
+# Measured at 2026-12-05 (Text 2.0 M1: RichText real-width wrap + Win32 D3D shaping):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1917, failed 0, ignored 77 / 250 targets
+#   (新增 RichText 折行 10、TextArea shaped 折行/命中/选区 3、
+#    TextInput shaped 光标 2、TextBuffer metrics caret 2；测试目标 +7，
+#    来自 feature/平台门控的 shaped 目标，默认轮为 0 条。)
+# Measured at 2026-12-05 (M1 P0/P1: emoji clusters, missing-glyph diagnostics,
+# CJK kinsoku wrap, Win32 shaping status + Web bad-fallback regression):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 1947, failed 0, ignored 77 / 250 targets
+#   (较 1917 净 +30：现代 emoji cluster、缺字覆盖报告、CJK 禁则折行、
+#    Win32 shaping 状态与坏回退回归等；替身分类测试不依赖本机字体。)
+# Measured at 2026-12-06 (0.12 M1 closeout: shaped text controls + property
+# tests, Native Popup 2 P1b multi-layer, developer debug/action trace,
+# template M3 and cross-platform hardening):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 2075, failed 0, ignored 90 / 261 targets
+#   --include-ignored passed 2165, failed 0, SKIPS=0
+#   (较 1980 净 +95：Text 2.0 属性/矩阵、Win32/X11 多层弹层与焦点、
+#    调试快照/actionTrace、ID/语义脱敏、模板与 Web 调试面等。)
+# Measured at 2026-12-06 (Web lifecycle P1 / strict debug action args /
+# action-trace tick filtering):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 2082, failed 0, ignored 90 / 261 targets
+#   (较 2080 净 +2：新增 action-trace Tick 抑制回归，并补入此前未计数的
+#    文本方向/RTL 定向用例；include-ignored 由 sync-doc-numbers 实测写入。)
+# Measured at 2026-12-06 (final frozen worktree before document sync,
+# HEAD b2f07c1; Win32 soft dirty-region retry, X11 cross-window capture,
+# DebugProbe hardening and Web ARIA freshness):
+#   default cargo test --workspace --offline
+#     passed 2141, failed 0, ignored 97 / 265 targets
+#   --include-ignored passed 2238, failed 0, SKIPS=0 / 265 targets
+# Measured at 2026-12-06 (debug profile / atlas pressure schema unification):
+#   default cargo test --workspace --offline
+#     passed 2146, failed 0, ignored 97 / 265 targets
+#   (新增 profile 单测 3 条、atlas_pressure limits 单测 1 条、
+#    Web debug profile 单测 1 条；不新增测试目标。)
+# Measured at 2026-12-06 (text hot-path allocation guards):
+#   default cargo test --workspace --offline
+#     passed 2150, failed 0, ignored 97 / 266 targets
+#   (新增 y901-ui text_alloc 二进制 2 条；terminal_render_alloc 从 1 条结构
+#    断言扩为 3 条，净 +2；测试目标 265 -> 266。draw_char 与真实终端整帧均
+#    实测 0 分配，2k->8k 折行布局分配保持线性。)
+# Measured at 2026-12-06 (Web ARIA mirror editable semantics):
+#   default cargo test --workspace --offline
+#     passed 2154, failed 0, ignored 97 / 266 targets
+#   (y901-a11y mirror editable semantics: +4)
+# Measured at 2026-12-06 (M5-A final full-workspace re-measurement, HEAD b2f07c1):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 2162, failed 0, ignored 97 / 266 targets
+#   (The 2154 entry above was an extrapolation from the previous baseline, not a
+#    full-workspace run. This measured value supersedes it; evidence is
+#    docs/evidence/test-workspace-2026-12-06-m5a-default.log.)
+2162

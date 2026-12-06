@@ -111,7 +111,7 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
     $json = ($out -split "`n") | Where-Object { $_ -match '^\s*\{\s*"frame"' }
     if ($json.Count -eq 0) {
         Write-Host "  （没有 JSON 行：本机可能没有可用设备，或用例按约定留痕跳过）"
-        $skip = ($out -split "`n") | Where-Object { $_ -match 'SKIP:' }
+        $skip = ($out -split "`n") | Where-Object { $_ -match 'SKIP\[(GPU|ENV)\]:' }
         foreach ($l in $skip) { Write-Host "  $($l.Trim())" }
     } else {
         foreach ($l in $json) { Write-Host "  $($l.Trim())" }

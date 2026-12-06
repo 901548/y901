@@ -1,0 +1,8 @@
+Y901 cargo deny online check
+Date: 2026-12-06 22:55:58 +08:00
+HEAD: b2f07c16d5a298b81436dfda2ffc0feaa390638c
+
+2026-12-06 14:55:58 [ERROR] failed to fetch advisory database https://github.com/RustSec/advisory-db with cli: failed to fetch latest changes: ["-C", "C:\\Users\\Lenovo\\.cargo\\advisory-dbs\\advisory-db-3157b0e258782691", "fetch", "--depth=1", "-u", "origin", "+main:main"]
+fatal: unable to access 'https://github.com/RustSec/advisory-db/': Recv failure: Connection was reset
+
+EXIT_CARGO_DENY=1

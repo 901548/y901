@@ -309,6 +309,10 @@ impl Widget for ScrollView {
         Some(self.inner)
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.bar.dragging = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         // 三阶段意味着祖先会被调用两次（Capture + Bubble）。
         // 滚动是"响应"而非"拦截"，只在非捕获阶段处理，否则会滚两倍。
@@ -675,6 +679,10 @@ impl Widget for Scrollbar {
 
     fn rect(&self) -> Rect {
         self.rect
+    }
+
+    fn pointer_capture_lost(&mut self) {
+        self.dragging = false;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {

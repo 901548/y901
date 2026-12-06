@@ -1,0 +1,65 @@
+# Win32 native popup parallel flaky fix (2026-12-06)
+
+Scope: `crates/y901-backend-win32/tests/native_popup_win32.rs` only.
+No Win32 production source, other crates, UI, or X11 changes.
+
+Root cause:
+
+- The test binary creates real HWNDs and manipulates process-global Win32 focus.
+- Several tests also temporarily set process-global injection variables such as
+  `Y901_TEST_POPUP_FOCUS_PERMANENT_FAIL` through `EnvFlagGuard`.
+- With `RUST_TEST_THREADS=2` / `--include-ignored`, the permanent-focus test could
+  overlap `native_popup_keyboard_focus_and_ime_route_to_owner`. The latter then
+  observed the injected permanent focus failure, the backend correctly fell back
+  to `PopupHosting::InWindow`, and its `native_popup_stack()` became `None`.
+- This was test-process isolation, not a production focus-semantics bug.
+
+Reproduction before fix:
+
+```text
+cargo test -p y901-backend-win32 --test native_popup_win32 --offline -- --include-ignored
+result: 14 passed; 1 failed; 0 ignored
+log: target/p1b-native-parallel-before.log
+```
+
+Fix:
+
+- Added `static WINDOW_TEST_LOCK: Mutex<()>` and `window_test_guard()` in the test
+  file. The helper recovers poisoned locks with
+  `unwrap_or_else(|poisoned| poisoned.into_inner())`, so one panic cannot chain into
+  later tests.
+- All 15 tests in the binary acquire the guard as their first statement, including
+  the non-ignored `native_popup_renders_to_a_local_soft_surface`. The guard covers
+  environment-variable setup, `Window::create`, native popup creation/render/pump,
+  teardown, and the injected failure tests.
+
+Verification after fix:
+
+```text
+$env:RUST_TEST_THREADS='2'
+cargo test -p y901-backend-win32 --test native_popup_win32 --offline -- --include-ignored --test-threads=2
+result: 15 passed; 0 failed; 0 ignored
+log: target/p1b-native-parallel-fix.log
+
+cargo test -p y901-backend-win32 --features shaping --test native_popup_win32 --offline -- --include-ignored --test-threads=2
+result: 15 passed; 0 failed; 0 ignored
+log: target/p1b-native-parallel-fix-shaping.log
+```
+
+Additional checks:
+
+```text
+cargo clippy -p y901-backend-win32 --features shaping --all-targets --offline -- -D warnings
+PASS
+log: target/p1b-native-parallel-fix-clippy.log
+
+cargo fmt -p y901-backend-win32 -- --check
+cargo fmt --all -- --check
+PASS
+log: target/p1b-native-parallel-fix-fmt.log
+```
+
+Runbook note: `docs/runbooks/win32.md` now documents that this target must remain
+green with `--include-ignored --test-threads=2`; do not bypass the serial guard.
+
+No commit, tag, or push was performed.

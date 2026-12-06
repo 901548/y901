@@ -31,7 +31,15 @@ fn shaped_measure_equals_shaped_advance() {
     s.clear();
     let style = TextStyle::fg(Color::WHITE).size(16.0);
 
-    for text in ["שלום", "مرحبا", "hello שלום", "שלום hello"] {
+    for text in [
+        "שלום",
+        "مرحبا",
+        "hello שלום",
+        "שלום hello",
+        "abc שלום مرحبا",
+        "abc中文مرحبا",
+        "hello\nשלום",
+    ] {
         let measured = s.measure_text(text, &style).w;
         let drawn = s.draw_text(Pos::new(8.0, 8.0), text, &style);
 

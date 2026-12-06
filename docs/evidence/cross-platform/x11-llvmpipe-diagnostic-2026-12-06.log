@@ -1,0 +1,131 @@
+# X11 llvmpipe diagnostic (2026-12-06)
+# supersedes docs/evidence/cross-platform/x11-llvmpipe-diagnostic-2026-12-06-aborted-cli.log, whose runs put --offline after -- by mistake (CLI error, not product failure)
+# env: LIBGL_ALWAYS_SOFTWARE=1, Y901_FORCE_SOFT unset
+# target: /tmp/y901-linux-final
+# started: 2026-12-06T07:09:12+08:00
+
+=== cargo test -p y901-backend-x11 --test real_window --offline -- --test-threads=1 ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.17s
+     Running tests/real_window.rs (/tmp/y901-linux-final/debug/deps/real_window-568373ce5bd7edae)
+
+running 55 tests
+test after_frame_routes_ime_candidate_to_root_coordinates ... ok
+test after_frame_uses_last_pointer_for_the_system_cursor ... ok
+test benchmark_shm_vs_putimage_1080p ... ok
+test clipboard_roundtrip_through_selection_protocol ... ok
+test clipboard_targets_property_uses_atom_type ... ok
+test clipboard_timeout_is_within_600ms ... ok
+test concurrent_connections_probe ... ignored, 探针：实测 Xvfb 并发连接 4 个会 RST 1 个，此行为已记录（见下方数据）
+test create_map_and_paint_a_solid_red_window ... ok
+test cursor_shapes_are_created_and_applied ... ok
+test dpi_scale_prefers_explicit_env_over_xft ... ok
+test external_destroy_forces_close_without_asking_host ... ok
+test fallback_overlay_discards_stale_ime_and_uses_owner_coordinates ... ok
+test focus_in_and_out_update_ime_state_without_raw_events ... ok
+test forced_close_flag_is_taken_exactly_once ... ok
+test handshake_reports_screen_and_visual ... ok
+test held_key_marks_auto_repeat ... ok
+test ime_in_native_popup_follows_owner_move_and_resize ... ok
+test keyboard_input_reaches_the_ui_layer ... ok
+test keyboard_mapping_covers_ascii ... ok
+test native_popup_child_receives_pointer_in_owner_coordinates ... ok
+test native_popup_close_discards_stale_pending_ime ... ok
+test native_popup_close_does_not_use_cached_host_ime ... ok
+test native_popup_close_keeps_same_frame_focus_ime ... ok
+test native_popup_degrades_when_pointer_and_keyboard_are_grabbed ... ok
+test native_popup_external_focus_after_popup_owns_focus_closes_surface ... ok
+test native_popup_ime_lower_overlay_owner_ignores_native_top ... ok
+test native_popup_ime_owner_change_resets_without_global_focus_loss ... ok
+test native_popup_ime_uses_owner_local_anchor_without_host_cache ... ok
+test native_popup_keyboard_focus_follows_tree_and_retains_main_focus_out ... ok
+test native_popup_opens_routes_mouse_and_cleans_up ... ok
+test native_popup_stack_modal_falls_back_and_can_restore ... ok
+test native_popup_stack_p1b_external_destroy_rebuilds_only_lost_layer_once ... ok
+test native_popup_stack_p1b_manages_three_surfaces_with_distinct_owners ... ok
+test native_popup_stack_p1b_second_surface_create_failure_rolls_back_whole_stack ... ok
+test native_popup_stack_single_clipped_layer_keeps_lower_overlay ... ok
+test native_popup_surface_rebuilds_with_a_new_token_after_external_destroy ... ok
+test native_popup_transition_discards_ime_from_non_focus_owner_inside_focus_rect ... ok
+test native_popup_without_focusable_content_keeps_main_keyboard_focus ... ok
+test probe_cursor_font ... ignored, 调试
+test put_image_requires_chunking_for_hd_sizes ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test runtime_scale_change_rebuilds_open_native_popup ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+test send_event_packet_layout ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test stationary_pointer_cursor_tracks_native_popup_coverage ... ok
+test stationary_pointer_is_recomputed_after_window_move ... ok
+test unrecoverable_connection_error_forces_close ... ok
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+test window_implements_event_source_and_presenter ... ok
+test wm_delete_window_remains_cancellable ... ok
+test xdnd_four_step_chain_yields_file_drop ... ok
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 53 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 25.63s
+
+EXIT_y901-backend-x11=0
+=== cargo test -p y901-backend-x11 --test protocol_and_resize --offline ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.70s
+     Running tests/protocol_and_resize.rs (/tmp/y901-linux-final/debug/deps/protocol_and_resize-91b7ec8b18cebff6)
+
+running 10 tests
+test get_property_all_handles_16_and_32_bit_formats ... ok
+test configure_notify_updates_size_and_frame_buffer ... ok
+test duplicate_configure_notify_is_deduped ... ok
+test get_property_all_rejects_oversized_property_explicitly ... ok
+test get_property_all_handles_missing_and_empty_property ... ok
+test get_property_all_reads_large_property_completely ... ok
+test get_property_single_page_reports_truncation_instead_of_returning_half ... ok
+test real_connection_nonblocking_poll_is_not_an_error ... ok
+test expose_after_resize_reports_current_size ... ok
+test present_after_resize_paints_the_new_area ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.71s
+
+EXIT_y901-backend-x11=0
+=== cargo test -p y901-backend-x11 --test gpu_scene_x11 --offline -- --nocapture ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.02s
+     Running tests/gpu_scene_x11.rs (/tmp/y901-linux-final/debug/deps/gpu_scene_x11-3a36067b3181b827)
+
+running 4 tests
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+test egl_gles3_draws_multiple_texture_batches_with_the_right_geometry ... ok
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+test egl_gles3_survives_sequential_window_recreation ... ok
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+test egl_gles3_two_windows_do_not_render_into_each_others_surfaces ... ok
+[y901] MIT-SHM 已启用（420x240，共享内存 403200字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[gpu-x11] EGL=1.5 GL=OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 renderer=llvmpipe (LLVM 15.0.7, 256 bits)
+test egl_gles3_scene_submits_frames_and_reaches_the_x_server ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.58s
+
+EXIT_y901-backend-x11=0
+DIAG_EXITS real_window=0 protocol_and_resize=0 gpu_scene_x11=0

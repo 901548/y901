@@ -20,6 +20,9 @@
 //! - 事件固定 **32 字节**。
 
 #![deny(missing_docs)]
+#[cfg(all(unix, feature = "a11y"))]
+/// X11 原生弹层的独立 AT-SPI 根。
+mod a11y;
 #[cfg(unix)]
 /// X11 剪贴板（PRIMARY / CLIPBOARD 选择属主）。
 pub mod clipboard;
@@ -65,9 +68,9 @@ pub use encode::{
     encode_free_cursor, encode_free_gc, encode_get_image, encode_get_input_focus,
     encode_get_keyboard_mapping, encode_get_property, encode_get_selection_owner,
     encode_grab_pointer, encode_intern_atom, encode_map_window, encode_no_operation,
-    encode_open_font, encode_put_image, encode_query_extension, encode_send_event,
-    encode_set_input_focus, encode_set_selection_owner, encode_setup_request, encode_shm_attach,
-    encode_shm_detach, encode_shm_put_image, encode_shm_query_version,
+    encode_open_font, encode_put_image, encode_query_extension, encode_query_pointer,
+    encode_send_event, encode_set_input_focus, encode_set_selection_owner, encode_setup_request,
+    encode_shm_attach, encode_shm_detach, encode_shm_put_image, encode_shm_query_version,
     encode_translate_coordinates, encode_ungrab_pointer, synth_key_event, ConfigureMask, GcMask,
     GrabPointerArgs, PropMode, PutImageArgs, ShmPutImageArgs, ValueMask, WindowClass,
 };
@@ -101,6 +104,8 @@ pub mod opcode {
     pub const UNGRAB_KEYBOARD: u8 = 32;
     /// `TranslateCoordinates`
     pub const TRANSLATE_COORDINATES: u8 = 40;
+    /// `QueryPointer`
+    pub const QUERY_POINTER: u8 = 38;
     /// `CreateGC`
     pub const CREATE_GC: u8 = 55;
     /// `ChangeGC`
@@ -165,6 +170,8 @@ pub mod event_code {
     pub const EXPOSE: u8 = 12;
     /// `DestroyNotify`
     pub const DESTROY_NOTIFY: u8 = 17;
+    /// `UnmapNotify`
+    pub const UNMAP_NOTIFY: u8 = 18;
     /// `ConfigureNotify`
     pub const CONFIGURE_NOTIFY: u8 = 22;
     /// `ClientMessage`

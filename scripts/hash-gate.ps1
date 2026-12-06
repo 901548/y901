@@ -61,11 +61,11 @@ $hashLine = ($out -split "`n" | Where-Object { $_ -match 'FNV[^\r\n]*?(0x[0-9A-F
 $sceneLine = ($out -split "`n" | Where-Object { $_ -match '\[3c\][^\r\n]*?(\d+)x(\d+)' } | Select-Object -First 1)
 
 if (-not $hashLine -or -not $sceneLine) {
-    # 没有 GPU 时 font_3c_pixels 会打 `SKIP: …` 并返回（而不是 panic）。
+    # 没有 GPU 时 font_3c_pixels 会打 `SKIP[GPU]: …` 并返回（而不是 panic）。
     # 必须区分"这台机器没设备"和"渲染坏了"：
     #   传了 -AllowNoGpu（gate.ps1 在 -SkipGpu 时透传）→ 报 SKIP、退出 0，且明确说没校验；
     #   否则 → 仍然失败（"没跑"绝不能冒充"通过"）。
-    $skipLine = ($out -split "`n" | Where-Object { $_ -match 'SKIP:' } | Select-Object -First 1)
+    $skipLine = ($out -split "`n" | Where-Object { $_ -match 'SKIP\[GPU\]:' } | Select-Object -First 1)
     if ($skipLine -and $AllowNoGpu) {
         Write-Host "[hash-gate] SKIP：$($skipLine.Trim())（无 GPU，本轮**没有**校验像素哈希）"
         exit 0

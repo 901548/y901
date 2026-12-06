@@ -37,12 +37,14 @@ impl Query {
     /// 副作用：无（纯函数）。
     pub fn parse(input: &str) -> Result<Self, String> {
         let mut q = Query::default();
-        for raw in input.split('&') {
+        for (index, raw) in input.split('&').enumerate() {
+            let clause = index + 1;
             let part = raw.trim();
             if part.is_empty() {
                 continue;
             }
-            let (key, op, value) = split_clause(part)?;
+            let (key, op, value) =
+                split_clause(part).map_err(|error| format!("第 {clause} 个条件：{error}"))?;
             let key_static = match key {
                 "id" => "id",
                 "role" => "role",
@@ -53,11 +55,15 @@ impl Query {
                 "limit" => {
                     let n = value
                         .parse::<usize>()
-                        .map_err(|_| format!("limit 需要非负整数，收到 `{value}`"))?;
+                        .map_err(|_| format!("第 {clause} 个条件：limit 需要非负整数"))?;
                     q.limit = Some(n);
                     continue;
                 }
-                other => return Err(format!("未知查询键 `{other}`")),
+                _ => {
+                    return Err(format!(
+                        "第 {clause} 个条件：未知查询键（仅支持 id/role/label/value/disabled/exposed/limit）"
+                    ))
+                }
             };
             if op == "~=" {
                 // `~=` 是"字符串包含"。对布尔键（`disabled` / `exposed`）它**永远不会匹配**，
@@ -65,7 +71,7 @@ impl Query {
                 // 所以在这里直接拒绝，让调用方改用 `=`。
                 if matches!(key_static, "disabled" | "exposed") {
                     return Err(format!(
-                        "键 `{key_static}` 是布尔值，不支持 `~=`（包含语义）；请用 `{key_static}=true|false`"
+                        "第 {clause} 个条件：键 `{key_static}` 是布尔值，不支持 `~=`（包含语义）；请用 `{key_static}=true|false`"
                     ));
                 }
                 q.clauses.push(Clause::Contains(key_static, value));
@@ -117,10 +123,10 @@ fn split_clause(part: &str) -> Result<(&str, &'static str, String), String> {
     } else if let Some((k, r)) = part.split_once('=') {
         (k.trim(), "=", r)
     } else {
-        return Err(format!("无法解析条件 `{part}`"));
+        return Err("无法解析条件（缺少 `=` 或 `~=`）".to_string());
     };
     if key.is_empty() {
-        return Err(format!("条件 `{part}` 缺少键"));
+        return Err("条件缺少键".to_string());
     }
     let value = rest
         .trim()
@@ -188,6 +194,22 @@ mod tests {
     fn unknown_key_is_error() {
         assert!(Query::parse("nope=1").is_err());
         assert!(Query::parse("limit=abc").is_err());
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_secret_fragments() {
+        for selector in [
+            "value~TOP_SECRET",
+            "limit=TOP_SECRET",
+            "TOP_SECRET=1",
+            "=TOP_SECRET",
+        ] {
+            let error = Query::parse(selector).expect_err("必须是无效选择器");
+            assert!(
+                !error.contains("TOP_SECRET"),
+                "错误信息回显了原始输入：{error}"
+            );
+        }
     }
 
     #[test]

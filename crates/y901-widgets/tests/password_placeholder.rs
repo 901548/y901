@@ -112,7 +112,7 @@ fn password_masks_semantics() {
     ti.set_text("secret");
     let sem = ti.semantics();
 
-    assert_eq!(sem.label, "password", "label 不能暴露明文");
+    assert_eq!(sem.label, "", "未显式命名时不能伪造 password label");
     assert_eq!(sem.value, "******", "value 必须是掩码");
     assert_eq!(
         sem.state.get("text").and_then(|v| v.as_str()),

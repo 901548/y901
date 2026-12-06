@@ -1,11 +1,11 @@
 //! soft.rs 纹理路径的分配计数基准（审查 #18 的 soft.rs 候选）。
 //!
-//! **必须 `--test-threads=1`**：计数器是进程全局的，并行会让别的用例的分配记到本轮上
-//! （上一轮 dispatch 基准就因此得到过 0.01 / 0.25 / 6.00 三种互相矛盾的读数）。
+//! **并行安全**：计数器是线程局部的（`thread_local!` + `Cell`），并行跑时
+//! 别的用例的分配不会记到本轮上；任意 `--test-threads` 都可复现。
 //!
 //! 跑法：
 //! ```text
-//! cargo test -p y901-render --release --test perf_texture_alloc -- --ignored --nocapture --test-threads=1
+//! cargo test -p y901-render --release --test perf_texture_alloc -- --ignored --nocapture
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};

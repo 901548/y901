@@ -608,8 +608,9 @@ fn decode_configure_notify() {
 
 #[test]
 fn decode_key_press_and_release() {
-    // KeyPress：0=2, 1=keycode, 2-3=seq, 4-7=time, 8-11=root, 12-15=event, 16-19=child,
-    // 20-21=root-x, 22-23=root-y, 24-25=event-x, 26-27=event-y, 28-29=state, 30=same-screen
+    // KeyPress：0=2, 1=keycode, 2-3=seq, 4-7=time, 8-11=root, 12-15=event,
+    // 16-19=child, 20-21=root-x, 22-23=root-y, 24-25=event-x, 26-27=event-y,
+    // 28-29=state, 30=same-screen。
     let fields: &[(usize, &[u8])] = &[
         (12, &[0x01, 0x00, 0xA0, 0x00]),
         (24, &[0x64, 0x00]), // 100
@@ -638,7 +639,10 @@ fn decode_key_press_and_release() {
 #[test]
 fn decode_button_press() {
     let fields: &[(usize, &[u8])] = &[
+        (2, &[0x34, 0x12]),
         (12, &[0x01, 0x00, 0xA0, 0x00]),
+        (20, &[0x03, 0x00]),
+        (22, &[0x04, 0x00]),
         (24, &[0x0A, 0x00]),
         (26, &[0x14, 0x00]),
         (28, &[0x00, 0x00]),
@@ -653,6 +657,10 @@ fn decode_button_press() {
             state: 0,
             event_x: 10,
             event_y: 20,
+            root_x: 3,
+            root_y: 4,
+            sequence: 0x1234,
+            synthetic: false,
         }
     );
 }
@@ -684,7 +692,10 @@ fn decode_client_message_delete_window() {
 #[test]
 fn decode_motion_notify() {
     let fields: &[(usize, &[u8])] = &[
+        (2, &[0x78, 0x56]),
         (12, &[0x01, 0x00, 0xA0, 0x00]),
+        (20, &[0x07, 0x00]),
+        (22, &[0x08, 0x00]),
         (24, &[0x05, 0x00]),
         (26, &[0x06, 0x00]),
         (28, &[0x00, 0x00]),
@@ -697,6 +708,10 @@ fn decode_motion_notify() {
             state: 0,
             event_x: 5,
             event_y: 6,
+            root_x: 7,
+            root_y: 8,
+            sequence: 0x5678,
+            synthetic: false,
         }
     );
 }
@@ -808,7 +823,8 @@ fn keymap_lookup_respects_first_keycode_and_columns() {
 
 #[test]
 fn create_glyph_cursor_is_32_bytes() {
-    // 字段：cid(4) source(4) char(2) maskfont(4) maskchar(2) fore(6) back(6) → 28 + 4 头 = 32
+    // 字段：cid(4) source font(4) mask font(4) source char(2) mask char(2)
+    //       fore(6) back(6) → 28 字节 + 4 字节头 = 32
     let got = y901_backend_x11::encode::encode_create_glyph_cursor(
         0x300001,
         0x300002,
@@ -821,12 +837,18 @@ fn create_glyph_cursor_is_32_bytes() {
     assert_eq!(got.len(), 32, "CreateGlyphCursor 应为 32 字节");
     assert_eq!(got[0], 94, "opcode 94");
     assert_eq!(&got[2..4], &[0x08, 0x00], "length = 8 单位");
-    assert_eq!(&got[12..14], &[152, 0], "source char = XC_xterm(152)");
     assert_eq!(
-        &got[14..18],
+        &got[8..12],
         &[0x02, 0x00, 0x30, 0x00],
-        "mask font 是 4 字节"
+        "source font 是 4 字节"
     );
+    assert_eq!(
+        &got[12..16],
+        &[0x02, 0x00, 0x30, 0x00],
+        "mask font 位于 source font 之后"
+    );
+    assert_eq!(&got[16..18], &[152, 0], "source char = XC_xterm(152)");
+    assert_eq!(&got[18..20], &[152, 0], "mask char = XC_xterm(152)");
     assert_eq!(&got[30..32], &[0xFF, 0xFF], "back blue 在最后");
 }
 

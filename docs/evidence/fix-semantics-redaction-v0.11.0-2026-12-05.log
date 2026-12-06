@@ -1,0 +1,9 @@
+
+running 4 tests
+test sensitive_semantics_debug_redacts_value_description_state_and_props ... ok
+test non_sensitive_semantics_debug_stays_readable ... ok
+test snapshot_json_redacts_sensitive_nodes_but_keeps_plain_nodes ... ok
+test subscription_patches_redact_sensitive_values_and_state ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

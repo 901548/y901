@@ -1,5 +1,26 @@
 # Y901 无障碍验收清单
 
+> **2026-12-06 更新：Web 真实 NVDA 机器语音验收已通过。**
+>
+> `scripts/nvda-web-smoke.ps1` 启动真实 NVDA 2026.2 与真实非 headless Chrome，
+> 让 Chrome 持有前台焦点，再用现有 CDP 探针驱动 B2 多行 `TextArea` 代理。
+> NVDA 的 `speech.speak` 日志实际出现了“备注 / 编辑框 / 多行 /
+> 当前值：第一行 第二行你 / 第二行你”“切换目标 / 编辑框 / 当前值：tail / tail”
+> 与“备注 / 编辑框 / 多行 / 当前值：替换 完成 / 完成 已选择”，脚本末行
+> `NVDA_WEB_SMOKE_OK`。证据：
+> [`evidence/cross-platform/a11y-nvda-web-2026-12-06.log`](evidence/cross-platform/a11y-nvda-web-2026-12-06.log)、
+> [`evidence/cross-platform/a11y-nvda-web-run-2026-12-06.log`](evidence/cross-platform/a11y-nvda-web-run-2026-12-06.log)。
+>
+> **边界**：这是真实 NVDA 进程对真实 Chrome 焦点与 AXTree 的机器语音事件，
+> 不是人耳对重音、停顿、自然度的主观验收；也不是 Safari/macOS 或真实 OS
+> 输入法候选窗验收。Web 仍保持 Tier 3。
+>
+> 同一轮 Web smoke 还完成 M5-A：textbox 镜像声明
+> `aria-readonly="false"`、多行声明 `aria-multiline="true"`，真实 Chrome
+> AXTree 断言镜像 `focused=false`、原生多行代理 `focused=true`。镜像 AX value
+> 的换行会被 Chrome 折叠为空格，完整正文仍以原生代理为准。证据
+> [`evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
+>
 > **2026-12-01 更新：UIA 动作与 NVDA 语音事件已机器取证。**
 >
 > - UIA 动作 smoke 在 `a11y_demo` 上验证：焦点进入按钮后树仍为 39 个后代；
@@ -57,6 +78,12 @@
 > 为什么要重建：`a11y_demo.exe` 与所有 `--all-targets` 构建共用，
 > 一次不带 feature 的 `cargo test/clippy` 就会把它覆盖成"没有无障碍桥"的版本
 > （现象：窗口能开，但 UIA 里 `DESCENDANTS=0`）——本轮踩过这个坑。
+>
+> 发布就绪检查会同时扫描 `docs/evidence` 与
+> `docs/evidence/cross-platform` 下的 `a11y-*.log`，并按内容识别 UIA 树、
+> UIA 动作 smoke、原生 A11Y smoke 与 AT-SPI 树。NVDA 专用日志和
+> `A11Y SMOKE: SKIP` 不会被当作机器树证据。
+>
 > ## 机器验收结果（2026-11-28，`a11y_demo`）
 >
 > | 项 | 期望 | 实测 | 结论 |
@@ -134,6 +161,45 @@ powershell -NoProfile -File scripts/nvda-a11y-audio-smoke.ps1 -Asr
 Whisper `large-v3-turbo` 在 CUDA/float16 下识别为中文（probability=1）。
 WAV 的 SHA-256 与完整 speech 过滤行见证据日志。
 
+## Web 真实 NVDA 机器语音验收（2026-12-06）
+
+这一节验证的是“真实 NVDA 是否对真实 Chrome 中被聚焦的 Y901 Web 控件产生语音
+事件”，不是只读 AXTree 的静态投影。
+
+复跑：
+
+```powershell
+powershell -NoProfile -File scripts/nvda-web-smoke.ps1
+```
+
+前置：
+
+- `www/pkg-a11y` 已由 `scripts/web-build.ps1 -A11y` 生成；
+- 本机安装 NVDA 与 Chrome（脚本也接受 Edge）；
+- 允许短暂打开一个可见 Chrome 窗口；测试结束会关闭仅使用专用 profile 的进程；
+- 脚本要求 NVDA debug 日志出现 `NVDA initialized`，并把 Chrome 强制带到前台。
+
+脚本用现有 `scripts/web-cdp-probe.mjs textarea` 完成以下驱动，同时读取真实
+NVDA `speech.speak` 日志：
+
+| # | 驱动 | 要求出现在 NVDA 语音事件中的内容 | 实测 |
+|---|---|---|---|
+| 1 | 聚焦多行 `TextArea`（“备注”） | “备注”“编辑框”“多行”“当前值：…”与正文尾部 | PASS |
+| 2 | 切到单行目标并输入 `tail` | “切换目标”“编辑框”“当前值：tail” | PASS |
+| 3 | 切回多行目标并全选替换为 `替换\n完成` | “备注”“编辑框”“多行”“替换 完成”“已选择” | PASS |
+
+证据日志还保留了 CDP 结果：隐藏 `#y901-ime-multiline` 的初值与替换后值、
+`multiline=true`、`focused=true`，以及 `#y901-ime` ↔
+`#y901-ime-multiline` 的往返和选区。
+
+**不能据此声称**：
+
+- 人耳主观听感通过；
+- Safari / macOS / VoiceOver 通过；
+- 真实 OS 输入法候选窗已验收；
+- 可编辑 ARIA 镜像已完成。当前可编辑焦点面仍是隐藏原生
+  `<input>` / `<textarea>` 代理，ARIA 镜像仍是只读结构。
+
 # 无障碍手工验收清单（10 分钟）
 
 > 目的：验证 **读屏器真的能读到并操作** Y901 的界面。
@@ -153,7 +219,7 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 |---|---|---|
 | Windows 10/11 | `accesskit_windows`（UIA） | 讲述人：`Win + Ctrl + Enter` |
 | Linux / X11 | `accesskit_unix`（AT-SPI over D-Bus） | Orca：`orca` 或桌面设置里开启 |
-| 浏览器（wasm） | 隐藏 DOM 的 ARIA 镜像 | 任意浏览器读屏器（**自动 AXTree 已验；真人未纳入本清单**，见 §5） |
+| 浏览器（wasm） | 隐藏 DOM 的 ARIA 镜像 + 隐藏 IME 代理 | 任意浏览器读屏器（**AXTree 与真实 NVDA 机器语音已验；人耳主观听觉未纳入本清单**，见 §5） |
 
 启动后应看到标题「Y901 无障碍验收」与若干带标签的控件。
 **控制台会打印一行**说明桥是否启用：没看到 `UIA 桥已启用` / `AT-SPI 桥已启用`
@@ -222,14 +288,22 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 
 - **浏览器 ARIA 镜像**：`scripts/web-smoke.ps1` 已在真实无头 Chrome 中验证隐藏 DOM 与
   `Accessibility.getFullAXTree` 的角色/名字/值、稳定 DOM id、
-  `aria-activedescendant` 和 IME 桥上的只读焦点代理（`www/a11y.html`）。
+  `aria-activedescendant`、IME 桥上的单行/多行非敏感全文/选区代理和只读焦点代理
+  （`www/a11y.html`）。
   实测表格活动后代是 `idref` 关系，目标 `y901-a11y-history_u23_r0c0` 为 `cell`；
   真实点击“保存”后 AX 焦点为 `button/保存`，描述含“按钮”。
   第十步还验证 `Tab` / `Shift+Tab` 在框架内遍历
   `user-in → pass-in → port-in → secret-note → port-in`：每步真实
   `activeElement` 都是 `y901-ime`，ARIA 镜像只有唯一焦点，IME 代理与 Chrome AX
-  焦点同步；单/多行敏感值的泄漏计数为 0。它证明机器可读的键盘路径，**不能替代**
-  真人读屏器对播报内容与顺序的判断。
+  焦点同步；普通单行端口字段的隐藏 IME / AX value 都是 `8080`；B2 在专用
+  `textarea.html` 中验证非敏感多行 `TextArea` 的隐藏 `<textarea>` 全文/选区、
+  组字、换行与全选替换，代理值等于控件文本；该页还通过 `DOM.describeNode` 的
+  `backendNodeId` 读取 `Accessibility.getPartialAXTree`，断言多行代理为
+  `textbox`、名字“备注”、`value` 等于当前正文、`multiline=true`、
+  `focused=true` 且未被 AX 忽略。密码与多行敏感字段的 AX value 仍为空，
+  单/多行敏感值的泄漏计数为 0。它证明机器可读的键盘路径，**不能替代**
+  真人读屏器对播报内容与顺序的判断。证据
+  [`web-smoke-2026-12-06-ime-b2-axtree.log`](evidence/cross-platform/web-smoke-2026-12-06-ime-b2-axtree.log)。
   第十一步把 Tab 延伸到表格，验证 `ArrowRight / ArrowDown / Home / End` 的活动格
   序列 `r0c0 → r0c1 → r1c1 → r0c1 → r2c1`：IME 代理报告
   “表格；当前单元格：…”，Chrome AX `activedescendant` 指向对应 `cell`，
@@ -255,19 +329,35 @@ cargo run -p y901-shell --features a11y --example a11y_demo
   Enter 提交后 Host 收到 `overlays.dialog.ok`。每步核对 IME 代理描述与
   Chrome AX 的 modal / activedescendant 目标角色和名字。
   这补上了 Web 集合、标签、复合控件与浮层的机器证据；
-  完整角色替换、可编辑镜像与真实 OS 窗口外浮层仍未做。
-  Web 仍属 Tier 3，真人浏览器读屏器组合未纳入本清单；
-- **焦点代理边界**：真实焦点始终是隐藏 IME `<input>`。代理只同步当前 Y901 控件的
+  另外 `scripts/nvda-web-smoke.ps1` 已让真实 NVDA 2026.2 对真实非 headless
+  Chrome 中的多行代理产生语音事件（`NVDA_WEB_SMOKE_OK`），覆盖“备注 / 编辑框 /
+  多行 / 当前值 / 切换目标 / 替换完成”等播报，证据
+  [`a11y-nvda-web-2026-12-06.log`](evidence/cross-platform/a11y-nvda-web-2026-12-06.log)。
+  M5-A 已让 textbox 镜像声明 `aria-readonly="false"`、多行节点声明
+  `aria-multiline="true"`；真实 Chrome AXTree 断言镜像为 `textbox`、
+  `multiline=true`、`readonly=false`、`focused=false`，真实焦点仍在隐藏
+  `#y901-ime-multiline`。这是可编辑**语义**，不是 `contenteditable` 镜像。
+  Chrome 会把镜像 `div role=textbox` 的 AX value 换行折叠成空格，完整多行正文
+  仍以原生 `<textarea>` 代理为准。证据
+  [`web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
+  完整角色替换、真正的可编辑镜像与真实 OS 窗口外浮层仍未做；
+  Web 仍属 Tier 3，人耳主观听感、Safari/macOS 与真实 OS 输入法候选窗未纳入本清单；
+- **焦点代理边界**：真实焦点始终是隐藏 IME 代理：单行 `<input id="y901-ime">`，
+  多行 `<textarea id="y901-ime-multiline">`。代理只同步当前 Y901 控件的
   `aria-label` / `aria-description`，**不写原生 value、不改原生 role、不额外
-  `element.focus()`**；canvas 与隐藏镜像仍不抢焦点。完整角色替换与可编辑镜像未做；
+  `element.focus()`**；canvas 与隐藏镜像仍不抢焦点。Web IME B1/B2 另行维护
+  非敏感 `TextInput` / `TextArea` 的全文与选区，因此这类字段的原生 AX value
+  等于控件文本；敏感与非文本焦点仍保持空 value。完整角色替换与可编辑 ARIA
+  镜像未做；
 - **敏感值出口**：`sensitive=true` 的 textbox 在 ARIA 镜像里只写“敏感内容已隐藏”，
   范围型角色不输出 `aria-valuenow`；焦点代理不读取敏感节点的 text / 数值属性。
   `www/a11y.html` 用真实单行密码 `hunter2` 与多行
   `TextArea::password(true)` 的已知明文验证隐藏 DOM 泄漏计数 0，AX 镜像值、
   AX 焦点值与焦点描述均只出现占位文本；`TextArea` 的像素、IME 预编辑、
   `value` / `state("text")` 与命中排版由 6 条控件测试覆盖；
-- **文本光标位置**：canvas 无此语义，输入框只暴露当前值（textbox 用文本内容，
-  范围型角色才用 `aria-valuenow` / `aria-valuetext`），不暴露真实光标；
+- **文本光标位置**：ARIA 语义镜像仍不暴露真实光标，输入框只暴露当前值
+  （textbox 用文本内容，范围型角色才用 `aria-valuenow` / `aria-valuetext`）；
+  B1/B2 的隐藏 IME DOM 选区是原生输入法接线，不是 ARIA 可编辑镜像；
 - **live region 播报调度**：交给读屏器读 `aria-live`，我们不主动控制播报时机；
 - **Windows `active_descendant`**：`accesskit_windows 0.35` 尚未映射该属性。
   Y901 在表格容器的 `description` 中追加“当前单元格：第 N 行，第 M 列”，
@@ -295,15 +385,16 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 于是"只在 feature 后 + 只在 unix + 验收脚本又不带"三条路都不经过它，
 属于最典型的"代码在、但没人编译"。
 
-现在有两步（`linux-verify.sh` 共 11 步）：
+当前 `linux-verify.sh` 共 15 步，其中与本验收直接相关的两步是：
 
 ```bash
-run A11Y_ATSPI       cargo test  -p y901-a11y --features unix-atspi   # 59 个单测 + 1 doctest
+run A11Y_ATSPI       cargo test  -p y901-a11y --features unix-atspi   # 历史口径：59 个单测 + 1 doctest；当前数量以 linux-numbers.txt / 日志为准
 run CHECK_X11_A11Y   cargo check -p y901-backend-x11 --features a11y --all-targets
 ```
 
 这两步证明的是：**树能构造、能推、映射正确、unix 分支能编译**。
-2026-12-01 的 Linux 11 步复验中，`A11Y_ATSPI` 为 59 passed / 0 failed + 1 doctest。
+2026-12-01 的 Linux 11 步复验是历史口径；其中 `A11Y_ATSPI` 为 59 passed /
+0 failed + 1 doctest，不等同于当前 15 步脚本或当前候选的最终计数。
 它们**不能**证明 Orca 真的念得对 —— 那需要真实 D-Bus 会话 + 读屏器，仍是人工项
 （第 3 节清单里的 Linux 一列）。
 ## 8. Linux Orca 手工验收：可照着敲的步骤（2026-11-29 补）

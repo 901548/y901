@@ -7,7 +7,10 @@
 //! 4. 拖拽表头列边界调整宽度（或 Alt+←/→），结束时发出持久化命令。
 //! 5. Ctrl+单击切换行、Shift+单击选择范围，Space 切换、Ctrl+A 全选可见行。
 //! 6. 搜索框实时过滤数据行，排序仍在可见行上生效。
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;
 use y901_ui::{Align, Command, Edges, Flex, FlexItem, Json, Role, State, Theme, UiTree};

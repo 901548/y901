@@ -72,6 +72,19 @@ impl Json {
         }
     }
 
+    /// 所有数值是否都是有限值。
+    ///
+    /// 外部动作参数、DOM 属性等入口用它做递归校验：`NaN` / `±Infinity`
+    /// 不能安全写入 JSON（序列化会被改写成 `null`），也不能交给控件。
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Json::Num(n) => n.is_finite(),
+            Json::Arr(items) => items.iter().all(Self::is_finite),
+            Json::Obj(fields) => fields.iter().all(|(_, value)| value.is_finite()),
+            Json::Null | Json::Bool(_) | Json::Str(_) => true,
+        }
+    }
+
     /// 序列化成一行 JSON。
     pub fn dump(&self) -> String {
         let mut out = String::new();

@@ -1,0 +1,22 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+     Running tests\native_popup_win32.rs (target\agent-win32-p1b\debug\deps\native_popup_win32-cef5dcd7421dae1b.exe)
+
+running 15 tests
+test native_popup_create_geometry_or_render_failure_falls_back_whole_stack ... ok
+test native_popup_external_deactivation_closes_after_popup_takes_activation ... ok
+test native_popup_external_destroy_rebuilds_at_most_once_then_falls_back ... ok
+test native_popup_external_destroy_rebuilds_only_the_lost_layer_once ... ok
+test native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready ... ok
+test native_popup_keyboard_focus_and_ime_route_to_owner ... ok
+test native_popup_permanent_focus_failure_discards_surface_and_falls_back ... ok
+test native_popup_renders_to_a_local_soft_surface ... ok
+test native_popup_single_surface_is_stable_until_the_only_layer_closes ... ok
+test native_popup_stack_hosts_contiguous_multi_native_layers ... ok
+test native_popup_three_layers_z_order_focus_ime_and_incremental_close ... ok
+test native_popup_transient_set_focus_failure_retains_surface_and_retries ... ok
+test native_popup_transient_style_failure_retains_surface_and_retries ... ok
+test native_popup_window_geometry_input_focus_and_cleanup ... ok
+test native_popup_wm_close_requests_tree_dismiss_and_cleans_surface ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.77s
+

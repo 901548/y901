@@ -15,37 +15,47 @@
 //! 这两条都不需要 GPU —— `box_levels_rgba` 是纯 CPU 路径，这正是它能在 CI 里守住的原因。
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use y901_render::soft::SoftBackend;
 use y901_ui::{RenderCtx, Size};
 
-/// 计数分配器：只统计**当前线程**的累计分配字节数（测试单线程跑）。
+/// 计数分配器：只统计**当前线程**的累计分配字节数。
+///
+/// 为什么用线程局部 `Cell` 而不是全局 `AtomicUsize`：`cargo test
+/// --include-ignored` 会并行跑同一二进制里的用例，全局计数会把别的线程的
+/// 分配算进本用例的窗口，让 1.45× 护栏偶发失败。每个用例跑在自己的线程上，
+/// 线程局部计数天然隔离。
 struct Counting;
 
-static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
-static COUNTING: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) == 1 {
-            ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
-        }
+        bump(layout.size());
         System.alloc(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) == 1 {
-            ALLOCATED.fetch_add(new_size.saturating_sub(layout.size()), Ordering::Relaxed);
-        }
+        bump(new_size.saturating_sub(layout.size()));
         System.realloc(ptr, layout, new_size)
     }
 }
 
 #[global_allocator]
 static A: Counting = Counting;
+
+fn bump(bytes: usize) {
+    // `try_with`：线程退出时 TLS 已销毁会返回 Err；分配器里不能 panic。
+    if COUNTING.try_with(|c| c.get()).unwrap_or(false) {
+        let _ = ALLOCATED.try_with(|c| c.set(c.get().saturating_add(bytes)));
+    }
+}
 
 /// 教科书版（旧实现）：逐级克隆。只用于对拍，不进生产代码。
 fn reference_levels(base: &[u8], w: u32, h: u32, levels: usize) -> Vec<(u32, u32, Vec<u8>)> {
@@ -90,11 +100,11 @@ fn reference_levels(base: &[u8], w: u32, h: u32, levels: usize) -> Vec<(u32, u32
 }
 
 fn counts(f: impl FnOnce()) -> usize {
-    ALLOCATED.store(0, Ordering::Relaxed);
-    COUNTING.store(1, Ordering::Relaxed);
+    ALLOCATED.with(|c| c.set(0));
+    COUNTING.with(|c| c.set(true));
     f();
-    COUNTING.store(0, Ordering::Relaxed);
-    ALLOCATED.load(Ordering::Relaxed)
+    COUNTING.with(|c| c.set(false));
+    ALLOCATED.with(|c| c.replace(0))
 }
 
 /// 一张图上传时，累计分配字节数必须接近"一个 L0 + 各级产物"，而不是旧版的三倍。

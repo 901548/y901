@@ -13,6 +13,7 @@ case, not the framework's identity or default dependency surface.
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
+> [v0.11.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md) ·
 > [v0.10.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md) ·
 > [v0.9.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md) ·
 > [v0.8.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.8.0.md) ·
@@ -29,9 +30,12 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 
 ## Install
 
+> v0.11.0 is still an unpublished worktree; crates.io currently serves 0.10.0.
+> The snippet below is the intended post-release usage.
+
 ```toml
 [dependencies]
-y901 = "0.10.0"
+y901 = "0.11.0"
 ```
 
 `y901` is the **single entry point**: it re-exports the general-purpose
@@ -39,10 +43,10 @@ implementation crates. Terminal support is an explicit optional extension:
 
 ```toml
 # Option A: enable the facade feature (legacy alias: "extras")
-y901 = { version = "0.10.0", features = ["terminal"] }
+y901 = { version = "0.11.0", features = ["terminal"] }
 
 # Option B: depend on the extension directly
-y901-extras = "0.10.0"
+y901-extras = "0.11.0"
 ```
 
 The default `y901` dependency graph contains **no `y901-extras`, terminal widget,
@@ -63,6 +67,10 @@ fn main() -> Result<(), String> {
 
 The five-minute path (new project → running window) is in
 [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md).
+For a standalone application, start from the
+[Y901 app template](https://github.com/901548/y901/blob/main/templates/y901-app/README.md);
+the [examples index](https://github.com/901548/y901/blob/main/examples/README.md)
+lists the runnable component and platform samples.
 
 ```bash
 # Minimal facade example (depends on `y901` only)
@@ -73,15 +81,33 @@ cargo run -p y901-shell --example static_page   # layout / colours / rounded cor
 cargo run -p y901-shell --example table         # table multi-select, multi-sort, column resize and row filtering
 cargo run -p y901-shell --example list_view     # virtual list, multi-select and live row filtering
 cargo run -p y901-shell --example alert         # four alert variants
-cargo run -p y901-shell --example form_field    # label, help text, required and runtime error state
+cargo run -p y901-shell --example form_field    # field layout + aggregated form validation
+cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/Devanagari/emoji/bidi shaped text
 ```
+
+## Developer tools
+
+- **Native desktop diagnostics (opt-in):** the `desktop-debug` feature binds a
+  `DebugProbe` to one window and returns completed-frame snapshots from a background
+  thread. Start with the `native_debug` example and the
+  [Win32 native debug runbook](https://github.com/901548/y901/blob/main/docs/runbooks/win32-debug.md).
+  The X11 backend exposes the same feature; the automated smoke currently runs on Windows.
+- **Browser diagnostics:** `www/debug.html` provides a unified tree/renderer/input/host
+  snapshot, bounded action traces, semantic-tree queries and schema-validated action
+  dispatch. Build and troubleshooting steps are in the
+  [Web runbook](https://github.com/901548/y901/blob/main/docs/runbooks/web.md).
+- **Web accessibility:** enable the `a11y` feature for the hidden ARIA mirror. The Web
+  smoke covers AX roles, names, values, the IME focus proxy and form live-region
+  freshness; `www/a11y-form.html` is the dedicated form fixture. Human screen-reader
+  acceptance remains separate in
+  [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md).
 
 ## Components
 
 | Category | Widgets |
 |---|---|
 | Input | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
-| Form | `FormField` (label, help text, required and invalid semantics) |
+| Form | `FormField` (label/help/error semantics) + `Form` (ordered validation, error summary, first-invalid focus) |
 | Layout | `Flex` (with `radius`/`border`) `Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
 | Data | `Table` `ListView` `TreeView` `Image` `RichText` `TextLabel` |
 | Feedback | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` |
@@ -89,15 +115,21 @@ cargo run -p y901-shell --example form_field    # label, help text, required and
 
 ## Known limitations
 
-- **International text: partial, opt-in.** The default build keeps the original cell
-  pipeline — one cmap glyph per character, laid out on the monospace cell grid. The
-  `shaping` feature (off by default) adds a rustybuzz shaping pass, Unicode bidi
-  (P2/P3 direction + visual reordering), grapheme-cluster segmentation and a platform
-  fallback font chain (Windows: Segoe UI/Tahoma/YaHei/SimSun/Nirmala; Linux: DejaVu/Noto).
-  Still **not** implemented: hyphenation, justification, kinsoku line breaking, emoji ZWJ
-  sequence handling, per-run multi-face splitting, and any real-word validation of complex
-  scripts. CJK renders because Han/Kana/Hangul mostly fit the "one wide glyph per two
-  cells" contract — that is not full complex-text support.
+- **International text: shaped widget paths are partially usable, opt-in.** The default
+  build keeps the original cell pipeline — one cmap glyph per character, laid out on the
+  monospace cell grid. The `shaping` feature (off by default; use
+  `y901 = { version = "0.11", features = ["shaping"] }`) adds a rustybuzz shaping pass,
+  Unicode bidi (P2/P3 direction + visual reordering), grapheme-cluster segmentation and a
+  platform fallback font chain (Windows: Segoe UI/Tahoma/YaHei/SimSun/Nirmala; Linux:
+  DejaVu/Noto). `SoftBackend` / `GpuCanvas` shaped drawing and measurement, plus
+  `TextInput` / `TextArea` caret, selection, hit-testing and `TextArea` soft wrapping,
+  now consume the same shaped layout; Windows soft and D3D11 paths share it, while
+  `Y901_FONT=legacy` explicitly falls back to DirectWrite. Whole-cluster font-face
+  selection, simplified CJK kinsoku and emoji ZWJ handling are tested. Still **not**
+  implemented: hyphenation, justification, exhaustive script-by-script typographic
+  validation, and color glyph painting beyond a monochrome alpha silhouette (COLR/CPAL
+  and SVG layers are not expanded). CJK renders because Han/Kana/Hangul mostly fit the "one wide glyph per
+  two cells" contract — that is not full complex-text support.
 - **Accessibility: semantics tree + AccessKit bridge.** `Widget::semantics` exposes roles,
   labels, values, actions and state; the optional `y901-a11y` crate (facade feature `a11y`)
   maps that to AccessKit, with Windows UIA and Linux AT-SPI adapters behind features.
@@ -196,8 +228,14 @@ It is also the maintained home for terminal support; there is no separate
 - [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)
 - [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md) — current state, gates and evidence (Chinese)
 - [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md) — architecture, component model, rendering contract (Chinese)
+- [docs/FRAMEWORK_GUIDE.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK_GUIDE.md) — component/application development guide (Chinese)
+- [docs/ARCHITECTURE_BLOCKS.md](https://github.com/901548/y901/blob/main/docs/ARCHITECTURE_BLOCKS.md) — logical blocks, dependency policy and evolution rules (Chinese)
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md) — release process and pitfalls (Chinese)
 - [docs/WASM.md](https://github.com/901548/y901/blob/main/docs/WASM.md) — browser backend design and gaps (Chinese)
+- [docs/runbooks/win32.md](https://github.com/901548/y901/blob/main/docs/runbooks/win32.md) — Windows build/run/test/evidence runbook, including opt-in Win32 UIA smoke (Chinese)
+- [docs/runbooks/x11.md](https://github.com/901548/y901/blob/main/docs/runbooks/x11.md) — Linux/X11 build/test/evidence runbook (Chinese)
+- [docs/runbooks/web.md](https://github.com/901548/y901/blob/main/docs/runbooks/web.md) — browser build/smoke/ARIA/debug runbook (Chinese)
+- [examples/README.md](https://github.com/901548/y901/blob/main/examples/README.md) — runnable examples index (Chinese)
 - [docs/MIGRATION_0.9.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.9.md) — 0.8 → 0.9 terminal split
 
 Internal design documents are written in Chinese; public entry points (README, quick start,

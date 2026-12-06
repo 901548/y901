@@ -1,0 +1,13 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.55s
+     Running tests/real_window.rs (target/debug/deps/real_window-019422ce325b10f9)
+
+running 1 test
+test direct_render_tree_acks_main_pointer_capture_loss_without_popup ... [x11] 连接 DISPLAY=:100
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 不可用（WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1），回退 SoftBackend + MIT-SHM
+[x11] 无弹层普通主树捕获丢失：直接 render_tree ack 通过
+error: test failed, to rerun pass `-p y901-backend-x11 --test real_window`
+
+Caused by:
+  process didn't exit successfully: `/mnt/f/Y901/target/debug/deps/real_window-019422ce325b10f9 --exact direct_render_tree_acks_main_pointer_capture_loss_without_popup --nocapture --test-threads=1` (signal: 11, SIGSEGV: invalid memory reference)

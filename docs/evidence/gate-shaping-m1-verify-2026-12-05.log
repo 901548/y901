@@ -1,0 +1,226 @@
+[gate] MSRV (rustc >= 1.92) ...
+[gate] ok: rustc 1.92.0 (ded5c06cf 2025-12-08)
+[gate] cargo fmt --all -- --check ...
+[gate] ok: fmt clean
+[gate] PowerShell script encoding (non-ASCII scripts need a UTF-8 BOM) ...
+[gate] ok: script encodings safe
+[gate] shaping feature check (Win32 all targets) ...
+    Checking y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Checking y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.03s
+
+[gate] shaping Win32 unit tests ...
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.03s
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_win32-26187a68a11d1d74.exe)
+
+running 127 tests
+test backend::batch_plan_tests::plan_preserves_gap_image_gap_order ... ok
+test backend::batch_plan_tests::plan_reuses_the_existing_allocation ... ok
+test backend::batch_plan_tests::plan_skips_zero_count_marks_and_handles_empty_frames ... ok
+test backend::clip_quad_tests::inside_is_unchanged ... ok
+test backend::clip_quad_tests::outside_is_dropped ... ok
+test backend::clip_quad_tests::partial_top_overflow_shrinks_and_remaps_uv ... ok
+test backend::clip_quad_tests::zero_size_is_dropped ... ok
+test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached ... ignored, 微基准：cargo test -p y901-backend-win32 --lib env_cache -- --ignored --nocapture
+test backend::d3d11::device_object_lifetime_tests::rebuild_resets_every_device_owned_field ... ok
+test backend::d3d11::env_cache_tests::cached_debug_flag_matches_a_fresh_read ... ok
+test backend::d3d11::env_cache_tests::cached_gamma_matches_a_fresh_parse ... ok
+test backend::d3d11::env_cache_tests::cached_render_selftest_flags_match_fresh_reads ... ok
+test backend::d3d11::gpu_timer_tests::gpu_tick_math_does_not_overflow_u64 ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_convert_to_duration ... ok
+test backend::d3d11::gpu_timer_tests::gpu_timer_read_uses_one_deadline_and_does_not_busy_wait ... ok
+test backend::d3d11::gpu_timer_tests::query_vtable_slots_match_d3d11_abi ... ok
+test backend::d3d11::pipeline_capacity_tests::create_pipeline_initialises_the_capacity_with_the_buffer ... ok
+test backend::d3d11::render_guard_tests::accepts_ready_atlas_with_nonzero_size ... ok
+test backend::d3d11::render_guard_tests::rejects_everything_at_once ... ok
+test backend::d3d11::render_guard_tests::rejects_unsynced_atlas ... ok
+test backend::d3d11::gpu_timer_tests::query_polling_respects_a_shared_deadline ... ok
+test backend::d3d11::render_guard_tests::rejects_zero_size ... ok
+test backend::d3d11::render_guard_tests::rgba_atlas_subresource_uses_byte_pitches ... ok
+test backend::font::bearing_tests::dwrite_bottom_is_converted_to_y_up_bearing ... ok
+test backend::font::cell_metrics_tests::default_font_still_16px ... ok
+test backend::font::cell_metrics_tests::font_size_changes_cell_size ... ok
+test backend::font::cell_metrics_tests::invalid_font_size_is_clamped ... ok
+test backend::font::font_probe::coverage_classifier_handles_present_substituted_and_missing ... ok
+test backend::font::font_probe::font_probe ... ok
+test backend::font::font_probe::coverage_reports_missing_instead_of_default_present ... ok
+test backend::font::font_probe::repeated_missing_glyph_is_negatively_cached_per_pixel_size ... ok
+test backend::font::font_probe::soft_backend_surfaces_text_engine_missing_glyph_stats ... ok
+test backend::font::font_probe::transient_rasterize_errors_are_not_negatively_cached ... ok
+test backend::font::font_probe::missing_glyph_negative_cache_is_bounded ... ok
+test backend::font::options_tests::default_font_is_nsimsun_16 ... ok
+test backend::font::options_tests::defaults_are_none ... ok
+test backend::font::options_tests::font_config_changes_cell_size ... ok
+test backend::font::span_tests::span_matches_core_implementation ... ok
+test backend::gfx_layout_tests::gfx_instance_layout_matches_d3d_instance ... ok
+test backend::glyph_geometry_tests::cjk_offset_centers_glyph_in_two_cells ... ok
+test backend::glyph_geometry_tests::fractional_baseline_snaps_to_integer_top ... ok
+test backend::glyph_geometry_tests::exact_2to1_has_zero_offset ... ok
+test backend::glyph_geometry_tests::glyph_pos_snaps_to_pixel_grid ... ok
+test backend::glyph_geometry_tests::glyph_top_uses_y_up_bottom_bearing ... ok
+test backend::glyph_geometry_tests::matches_soft_backend_baseline ... ok
+test backend::glyph_geometry_tests::oversized_advance_gets_negative_offset ... ok
+test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ignored, 需要真实窗口与 D3D11 设备
+test backend::rebuild_source_tests::rebuild_calls_update_atlas ... ok
+test backend::render_stats_tests::acc_accumulates_disjoint_intervals ... ok
+test backend::render_stats_tests::acc_is_copy_and_default_is_empty ... ok
+test backend::render_stats_tests::acc_not_seen_stays_unmeasured ... ok
+test backend::render_stats_tests::acc_zero_duration_is_written_as_zero ... ok
+test backend::render_stats_tests::acc_zero_segment_inside_a_retry_does_not_lose_the_other_segment ... ok
+test backend::render_stats_tests::flush_into_does_not_mask_a_successful_measurement_with_failure_reason ... ok
+test backend::render_stats_tests::flush_into_explains_gpu_query_failure_instead_of_writing_zero ... ok
+test backend::render_stats_tests::flush_into_never_writes_compositor ... ok
+test backend::render_stats_tests::flush_into_writes_only_executed_stages_and_all_counters ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_discards_rejected_timing ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_preserves_non_gpu_accumulators ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_retains_unavailable_on_retry_query_failure ... ok
+test backend::shaped_text_tests::auto_fallback_is_visible_and_rejected_at_runtime ... ok
+test backend::shaped_text_tests::ascii_does_not_enter_the_shaped_path ... ok
+test backend::shaped_text_tests::measure_text_width_equals_shaped_line_width ... ok
+test backend::shaped_text_tests::shaped_cache_requires_exact_text_and_px ... ok
+test backend::shaped_text_tests::shaped_carets_cover_both_endpoints ... ok
+test backend::shaped_text_tests::shaped_layout_cache_uses_cluster_face_selector ... ok
+test ime::ime_form_tests::composition_uses_client_coords_candidate_uses_screen_coords ... ok
+test popup_surface::tests::popup_set_rect_flags_keep_z_order_stable ... ok
+test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
+test window::char_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::char_filter_tests::enter_key_does_not_double_fire ... ok
+test window::char_filter_tests::key_state_is_consumed_by_exactly_one_char ... ok
+test window::char_filter_tests::mismatched_key_and_char_still_delivers ... ok
+test window::char_filter_tests::printable_char_still_fires ... ok
+test window::char_filter_tests::tab_key_does_not_double_fire ... ok
+test backend::shaped_text_tests::platform_fallbacks_enable_complex_script_layout ... ok
+test window::device_rebuild_image_tests::image_survives_device_rebuild_with_same_texture_id ... ok
+test window::dirty_plan_tests::empty_region_returns_none ... ok
+test window::dirty_plan_tests::exactly_at_limit_still_partial ... ok
+test window::dirty_plan_tests::full_region_returns_none ... ok
+test window::dirty_plan_tests::too_many_dirty_rects_falls_back_to_full ... ok
+test window::dirty_stats_tests::degenerate_rects_contribute_zero_area_but_still_count ... ok
+test window::dirty_stats_tests::empty_list_is_zero ... ok
+test window::dirty_stats_tests::full_frame_counts_one_rect_and_whole_viewport ... ok
+test window::dirty_stats_tests::inverted_rect_does_not_underflow ... ok
+test window::dirty_stats_tests::rect_list_counts_each_rect_area_without_de_duplication ... ok
+test window::key_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::key_filter_tests::enter_key_does_not_double_fire ... ok
+test window::key_filter_tests::only_duplicate_char_keys_are_mapped ... ok
+test window::key_filter_tests::printable_char_still_fires ... ok
+test window::key_filter_tests::tab_key_does_not_double_fire ... ok
+test window::lifecycle_lookup_tests::close_failure_preserves_lifecycle_and_table ... ok
+test window::lifecycle_lookup_tests::destroy_identity_mismatch_never_touches_reused_hwnd ... ok
+test window::lifecycle_lookup_tests::hwnd_reuse_requires_matching_lifecycle ... ok
+test window::lifecycle_lookup_tests::missing_table_is_reported_without_raw_destroy ... ok
+test window::lifecycle_lookup_tests::pending_cleanup_requires_matching_lifecycle ... ok
+test window::native_popup_adapter_tests::adapter_selects_only_the_top_layer ... ok
+test window::native_popup_adapter_tests::changed_id_or_dead_surface_rebuilds ... ok
+test window::native_popup_adapter_tests::geometry_generation_change_updates_without_rebuilding ... ok
+test window::native_popup_adapter_tests::modal_stack_uses_overlay_without_forcing_in_window_hosting ... ok
+test window::native_popup_adapter_tests::multiple_native_layers_fail_closed ... ok
+test window::native_popup_adapter_tests::native_marker_below_top_fails_closed ... ok
+test window::native_popup_adapter_tests::stable_generation_and_healthy_surface_do_not_rebuild ... ok
+test window::native_popup_adapter_tests::stack_none_with_native_marker_fails_closed ... ok
+test window::native_popup_adapter_tests::stack_none_without_native_markers_keeps_overlay ... ok
+test window::physical_font_size_tests::dpi_change_does_not_double_scale ... ok
+test window::physical_font_size_tests::scale_125_grows_size ... ok
+test window::physical_font_size_tests::scale_200_and_floor ... ok
+test window::physical_font_size_tests::scale_one_is_identity ... ok
+test window::present_sync_tests::render_passes_sync_1_to_present ... ok
+test window::device_rebuild_image_tests::shared_texture_refcount_and_content_survive_device_rebuild ... ok
+test window::present_sync_tests::render_with_sync_0_passes_0 ... ok
+test window::repaint_request_tests::repaint_request_is_one_shot ... ok
+test window::scale_from_dpi_tests::dpi_120_is_scale_125 ... ok
+test window::scale_from_dpi_tests::dpi_144_is_scale_150 ... ok
+test window::scale_from_dpi_tests::dpi_96_is_scale_one ... ok
+test window::scale_from_dpi_tests::dpi_zero_falls_back_to_one ... ok
+test window::soft_font_engine_tests::forced_soft_builder_registers_platform_fallbacks_before_first_draw ... ok
+test window::soft_font_engine_tests::forced_soft_defaults_to_self_except_for_explicit_legacy ... ok
+test window::wndproc_sequence_tests::enter_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::invalid_codepoint_is_dropped ... ok
+test window::wndproc_sequence_tests::printable_key_produces_keydown_and_char ... ok
+test window::wndproc_sequence_tests::tab_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::unrelated_message_yields_nothing ... ok
+test window::present_sync_tests::render_with_sync_2_passes_2 ... ok
+
+test result: ok. 125 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 8.89s
+
+
+[gate] shaping shell integration matrix (TextLabel / RichText / TextInput / TextArea) ...
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.61s
+     Running tests\shaped_text_area.rs (target\debug\deps\shaped_text_area-b25b83cfc649a995.exe)
+
+running 1 test
+test rtl_text_area_click_uses_shaped_caret_positions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests\shaped_text_input.rs (target\debug\deps\shaped_text_input-d00969c42e745522.exe)
+
+running 1 test
+test rtl_text_input_click_uses_shaped_caret_positions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests\shaped_text_label.rs (target\debug\deps\shaped_text_label-1ee7e11e5c758d79.exe)
+
+running 2 tests
+test pure_rtl_single_line_draws_once_with_shaped_width ... ok
+test shaped_wrapped_labels_match_measure_and_draw ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+
+     Running tests\text_m1_matrix.rs (target\debug\deps\text_m1_matrix-088e31312fb3c776.exe)
+
+running 9 tests
+test emoji_without_zwj_or_variation_selector_still_enters_shaped_path ... ok
+test emoji_input_backspace_and_clicks_stay_on_cluster_boundaries ... ok
+test pure_emoji_label_render_produces_ink_without_visible_missing_glyphs ... ok
+test rich_text_mixed_cjk_emoji_latin_wraps_without_kinsoku_loss ... ok
+test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
+test text_area_and_label_cjk_kinsoku_use_consistent_shaped_layout ... ok
+test text_area_pure_emoji_click_and_backspace_stay_on_shaped_clusters ... ok
+test text_area_thai_wraps_with_real_shaped_layout ... ok
+test thai_label_wraps_on_real_shaped_widths ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+
+[gate] shaping Win32 forced-soft fallback (first frame) ...
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.12s
+     Running tests\forced_soft_fallback.rs (target\debug\deps\forced_soft_fallback-be3004c48813330a.exe)
+
+running 1 test
+test forced_soft_font_chain_is_ready_on_first_frame ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+
+[gate] shaping Win32 D3D pixel probe (shaped_d3d) ...
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.15s
+     Running tests\shaped_d3d.rs (target\debug\deps\shaped_d3d-7fa3bd440366ddf1.exe)
+
+running 1 test
+test shaped_complex_text_has_pixels_and_matches_shaped_width ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
+
+
+[gate] ok: shaping check, Win32 unit/forced-soft/D3D, and shell shaped matrix pass
+GATE SHAPING OK (not a full release gate)
+EXIT=0
+=== gate-side verification 2026-12-05T21:01:09.4614374+08:00 ===
+encoding_scan_top_level=26 bad=0 nested_ps1=0
+target=text_m1_matrix file=crates\y901-shell\tests\text_m1_matrix.rs tests=9 gate_ref=True
+target=shaped_text_label file=crates\y901-shell\tests\shaped_text_label.rs tests=2 gate_ref=True
+target=shaped_text_input file=crates\y901-shell\tests\shaped_text_input.rs tests=1 gate_ref=True
+target=shaped_text_area file=crates\y901-shell\tests\shaped_text_area.rs tests=1 gate_ref=True
+target=forced_soft_fallback file=crates\y901-backend-win32\tests\forced_soft_fallback.rs tests=1 gate_ref=True
+target=shaped_d3d file=crates\y901-backend-win32\tests\shaped_d3d.rs tests=1 gate_ref=True
+fmt_exit=0
+arch_exit=0 crates=12 edges=41
+git_diff_check_exit=0 (CRLF normalization warnings only)

@@ -1,0 +1,3 @@
+# cargo clippy -p y901-widgets --features shaping --all-targets --offline -j 2 -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.54s
+exit=0

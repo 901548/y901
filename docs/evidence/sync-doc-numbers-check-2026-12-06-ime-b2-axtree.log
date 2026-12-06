@@ -1,0 +1,4 @@
+[sync] WARN: numbers.txt 未绑定当前干净树，仅作非发布证据（WORKTREE_DIRTY=630 (release requires 0)）
+[sync] WARN: linux-numbers.txt 未绑定当前干净树，仅作非发布证据（missing HEAD=; missing WORKTREE_DIRTY=）
+[sync] measured: passed=2150 failed=0 ignored=97 targets=266 include_ignored=2247 baseline=2150
+[sync] ok: doc numbers match numbers.txt (passed=2150 ignored=97)

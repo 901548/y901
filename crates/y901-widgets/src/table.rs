@@ -1584,6 +1584,11 @@ impl Widget for Table {
         Some(self.viewport)
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.bar_dragging = false;
+        self.resize_drag = None;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;

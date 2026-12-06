@@ -1,0 +1,70 @@
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.64s
+     Running unittests src\lib.rs (target\agent-text-perf-audit\debug\deps\y901_widgets-01f6c9714a34bbcd.exe)
+
+running 62 tests
+test text_area::tests::click_after_enter_before_render_uses_the_new_line_table ... ok
+test text_area::tests::click_places_caret_on_clicked_line ... ok
+test text_area::tests::click_right_after_shrinking_edit_does_not_panic ... ok
+test text_area::tests::copy_and_paste_use_injected_clipboard ... ok
+test text_area::tests::ctrl_enter_submits_but_plain_enter_still_inserts_a_newline ... ok
+test text_area::tests::ctrl_home_end_jump_to_document_bounds ... ok
+test text_area::tests::ascii_width_cache_keeps_proportional_glyph_widths_distinct ... ok
+test text_area::tests::clicking_padding_before_gutter_still_targets_the_visual_line_start ... ok
+test text_area::tests::clicking_the_gutter_selects_the_complete_last_line ... ok
+test text_area::tests::combining_marks_do_not_advance_the_caret ... ok
+test text_area::tests::disabled_area_ignores_events ... ok
+test text_area::tests::double_clicking_a_line_number_keeps_the_whole_line_selection ... ok
+test text_area::tests::auto_indent_copies_spaces_and_tabs_on_enter ... ok
+test text_area::tests::auto_indent_is_off_by_default ... ok
+test text_area::tests::backspace_at_line_start_merges_lines ... ok
+test text_area::tests::cell_wrap_keeps_grapheme_clusters_whole ... ok
+test text_area::tests::cell_wrap_keeps_closing_punctuation_off_line_start ... ok
+test text_area::tests::cell_wrap_keeps_opening_punctuation_off_line_end ... ok
+test text_area::tests::change_callback_and_command_cover_newline_and_non_text_toggles ... ok
+test text_area::tests::caret_scrolls_into_view_when_moving_down ... ok
+test text_area::tests::down_moves_to_next_visual_line_and_keeps_goal_column ... ok
+test text_area::tests::newline_creates_visual_line ... ok
+test text_area::tests::page_keys_move_and_extend_by_visible_page ... ok
+test text_area::tests::line_numbers_draw_only_on_logical_line_starts ... ok
+test text_area::tests::nonmonotonic_shaped_table_keeps_exact_fallback_ranges ... ok
+test text_area::tests::line_number_gutter_offsets_text_hit_testing ... ok
+test text_area::tests::enter_inserts_newline ... ok
+test text_area::tests::render_only_draws_visible_lines ... ok
+test text_area::tests::preedit_does_not_enter_buffer ... ok
+test text_area::tests::programmatic_set_text_does_not_echo_change ... ok
+test text_area::tests::empty_area_has_one_visual_line ... ok
+test text_area::tests::relayout_reuses_visual_line_capacity ... ok
+test text_area::tests::empty_lines_are_clickable ... ok
+test text_area::tests::long_line_soft_wraps_by_width ... ok
+test text_area::tests::line_index_matches_linear_scan_at_every_byte ... ok
+test text_area::tests::line_number_click_on_soft_wrap_selects_the_whole_logical_line ... ok
+test text_area::tests::dragging_line_numbers_selects_complete_lines_in_both_directions ... ok
+test text_area::tests::rtl_shaped_wrap_uses_absolute_ranges_for_later_visual_lines ... ok
+test text_area::tests::render_relayouts_after_edit ... ok
+test text_area::tests::line_number_click_includes_the_trailing_newline ... ok
+test text_area::tests::selection_across_lines_reports_range ... ok
+test text_area::tests::shaped_rtl_area_click_uses_shaped_caret_positions ... ok
+test text_area::tests::line_number_gutter_grows_when_digit_count_increases ... ok
+test text_area::tests::shaped_rtl_selection_rect_is_normalized_to_visual_bounds ... ok
+test text_area::tests::text_area_large_document_perf ... ignored, 性能测试：手动运行 cargo test -p y901-widgets --release text_area_large_document_perf -- --ignored --nocapture
+test text_area::tests::shaped_rtl_area_wraps_by_shaped_width_and_maps_each_line ... ok
+test text_area::tests::word_wrap_keeps_segment_widths_without_rescan ... ok
+test text_area::tests::shift_down_extends_selection ... ok
+test text_area::tests::shift_wheel_scrolls_horizontally_only_when_wrap_is_off ... ok
+test text_area::tests::shrinking_text_resets_scroll ... ok
+test text_area::tests::wrap_off_hit_testing_accounts_for_horizontal_scroll ... ok
+test text_area::tests::wrap_off_keeps_long_line_single_and_scrolls_caret_into_view ... ok
+test text_area::tests::shaped_text_area_applies_kinsoku_ranges ... ok
+test text_area::tests::shaped_wrap_uses_absolute_ranges_for_later_visual_lines ... ok
+test text_area::tests::shaped_wrap_shapes_one_line_probe_and_one_run_per_visual_line ... ok
+test text_area::tests::typing_appends_and_bumps_revision ... ok
+test text_area::tests::up_at_first_line_stays ... ok
+test text_area::tests::shaped_wrap_work_scales_near_linearly_for_long_narrow_text ... ok
+test text_area::tests::wheel_scrolls_the_editor ... ok
+test text_area::tests::shaped_width_takes_priority_over_measure_text_when_wrapping ... ok
+test text_area::tests::shaped_wrap_kinsoku_avoids_forbidden_line_edges ... ok
+test text_area::tests::shaped_wrap_kinsoku_keeps_grapheme_cluster_whole ... ok
+
+test result: ok. 61 passed; 0 failed; 1 ignored; 0 measured; 206 filtered out; finished in 0.07s
+

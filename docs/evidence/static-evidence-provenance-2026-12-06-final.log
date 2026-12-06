@@ -1,0 +1,6 @@
+[test-evidence-provenance] ok: current HEAD + clean tree is release-grade -> ok=True bound=True
+[test-evidence-provenance] ok: old HEAD is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: missing HEAD is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: dirty evidence is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: legacy unbound evidence is allowed only outside release mode -> ok=True bound=False
+[test-evidence-provenance] ok: 5 cases

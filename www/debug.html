@@ -519,8 +519,8 @@
     </div>
     <footer class="stage-foot">
       runtime <code>dev</code> · canvas <code>dev-canvas</code> ·
-      Console: <code>y901Dev.queryTree('action:click')</code> /
-      <code>y901Dev.dispatchTree('save', 'click')</code>
+      Console: <code>y901_debug_snapshot()</code> 导出 JSON /
+      <code>y901Dev.queryTree('action:click')</code>
     </footer>
   </main>
 
@@ -542,8 +542,8 @@
       <button id="btn-tree" type="button">节点树</button>
       <button id="btn-remount" type="button">销毁并重挂载</button>
       <label class="toggle" for="chk-live">
-        <input id="chk-live" type="checkbox" checked>
-        自动刷新
+        <input id="chk-live" type="checkbox">
+        自动刷新（500ms，可选）
       </label>
     </div>
 
@@ -606,6 +606,23 @@
           <span class="k">last</span><span id="v-host-last" class="v">—</span>
           <span class="k">key / pointer</span><span id="v-host-input" class="v">—</span>
           <span class="k">drops</span><span id="v-host-drops" class="v">—</span>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-title"><span>UI action trace</span><span id="ui-trace-pill" class="pill">off</span></div>
+        <div class="kv">
+          <span class="k">enabled</span><span id="v-ui-trace-enabled" class="v">—</span>
+          <span class="k">capacity</span><span id="v-ui-trace-capacity" class="v">—</span>
+          <span class="k">entries</span><span id="v-ui-trace-entries" class="v">—</span>
+          <span class="k">dropped</span><span id="v-ui-trace-dropped" class="v">—</span>
+        </div>
+        <div class="tree-tools">
+          <button id="btn-ui-trace-enable" type="button">开启 UI trace</button>
+          <button id="btn-ui-trace-disable" type="button">关闭 UI trace</button>
+          <button id="btn-ui-trace-clear" type="button">清空 UI trace</button>
+        </div>
+        <div id="ui-trace" class="trace-list">
+          <div class="empty">UI action trace 默认关闭。</div>
         </div>
       </article>
     </div>
@@ -673,9 +690,12 @@
 
   <script type="module">
     import init, {
+      y901_debug_clear_action_trace_for,
       y901_debug_clear_trace_for,
       y901_debug_runtimes,
+      y901_debug_set_action_trace_enabled_for,
       y901_debug_set_enabled_for,
+      y901_debug_snapshot,
       y901_debug_snapshot_for,
       y901_dispose_instance,
       y901_font_loaded_for,
@@ -688,6 +708,12 @@
     const CANVAS_ID = 'dev-canvas';
     const WASM_URL = './pkg/y901_shell_bg.wasm?v=gpu-scene-20261203';
     const FONT_URL = './fonts/default.ttf?v=gpu-scene-20261203';
+
+    // 最小调试入口：初始化完成后可在 Console 直接执行
+    // JSON.stringify(JSON.parse(y901_debug_snapshot()), null, 2)
+    // UI action/event trace 默认关闭；页面控件可开启/清空，开启后查看：
+    // JSON.stringify(JSON.parse(y901_debug_snapshot()).tree.actionTrace, null, 2)
+    window.y901_debug_snapshot = y901_debug_snapshot;
 
     const $ = (id) => document.getElementById(id);
     let lastSnapshot = null;
@@ -844,6 +870,65 @@
         const detail = document.createElement('span');
         detail.className = 'detail';
         detail.textContent = entry.detail ? ` · ${entry.detail}` : '';
+        body.append(name, detail);
+        row.append(seq, cat, body);
+        list.append(row);
+      }
+    }
+
+    function renderUiTrace(tree) {
+      const list = $('ui-trace');
+      list.replaceChildren();
+      const trace = tree.actionTrace || {};
+      const enabled = trace.enabled === true;
+      const capacity = Number(trace.capacity) || 0;
+      const dropped = Number(trace.dropped) || 0;
+      const entries = Array.isArray(trace.entries) ? trace.entries : [];
+      text('v-ui-trace-enabled', bool(enabled));
+      text('v-ui-trace-capacity', enabled ? capacity : 'off');
+      text('v-ui-trace-entries', entries.length);
+      text('v-ui-trace-dropped', dropped);
+      pill(
+        'ui-trace-pill',
+        enabled ? `${entries.length}/${capacity} · ${dropped} dropped` : 'off',
+        enabled ? 'ok' : '',
+      );
+      if (!entries.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = enabled
+          ? 'UI action trace 已开启，等待事件。'
+          : 'UI action trace 默认关闭。';
+        list.append(empty);
+        return;
+      }
+      const visible = entries.slice(-12).reverse();
+      for (const entry of visible) {
+        const row = document.createElement('div');
+        row.className = 'trace-row';
+        const seq = document.createElement('span');
+        seq.className = 'seq';
+        seq.textContent = entry.sequence ?? '—';
+        const cat = document.createElement('span');
+        cat.className = 'cat';
+        cat.textContent = entry.category || '—';
+        const body = document.createElement('span');
+        body.className = 'body';
+        const name = document.createElement('span');
+        name.textContent = entry.actionName || entry.category || '—';
+        const detail = document.createElement('span');
+        detail.className = 'detail';
+        const flags = ['handled', 'redraw', 'relayout']
+          .filter((key) => entry.result && entry.result[key] === true)
+          .join('+') || '—';
+        const parts = [];
+        if (entry.target) parts.push(`target=${entry.target}`);
+        parts.push(`result=${flags}`);
+        if (entry.commandCount !== undefined) parts.push(`commands=${entry.commandCount}`);
+        if (entry.focusChanged) {
+          parts.push(`focus=${entry.focusBefore || '—'}→${entry.focusAfter || '—'}`);
+        }
+        detail.textContent = ` · ${parts.join(' · ')}`;
         body.append(name, detail);
         row.append(seq, cat, body);
         list.append(row);
@@ -1425,9 +1510,10 @@
         `key=${host.keyDown ?? 0}/${host.keyRepeat ?? 0}/${host.keyUp ?? 0} ` +
         `mouse=${host.mouseDown ?? 0}/${host.mouseMove ?? 0}/${host.mouseUp ?? 0}`,
       );
-      text('v-host-drops', `${host.dropCount ?? 0} (${host.files?.length ?? 0} files)`);
+      text('v-host-drops', `${host.dropCount ?? 0} (${host.fileCount ?? 0} files)`);
       pill('host-pill', host.commandCount ? 'host active' : 'host idle', '');
       renderTrace(host);
+      renderUiTrace(tree);
 
       text('v-dirty', counters.dirty_rects);
       text('v-damaged', counters.damaged_pixels);
@@ -1552,6 +1638,26 @@
       }
     }
 
+    async function setUiTraceEnabled(enabled) {
+      try {
+        y901_debug_set_action_trace_enabled_for(RUNTIME_ID, enabled);
+        await refresh({ announce: false });
+        setStatus(`UI action trace 已${enabled ? '开启' : '关闭'}。`);
+      } catch (error) {
+        showFailure(error);
+      }
+    }
+
+    async function clearUiTrace() {
+      try {
+        y901_debug_clear_action_trace_for(RUNTIME_ID);
+        await refresh({ announce: false });
+        setStatus('UI action trace 已清空。');
+      } catch (error) {
+        showFailure(error);
+      }
+    }
+
     async function copySnapshot() {
       const textValue = JSON.stringify(lastSnapshot ?? {}, null, 2);
       try {
@@ -1641,6 +1747,13 @@
       clearTrace: () => {
         y901_debug_clear_trace_for(RUNTIME_ID);
       },
+      uiTrace: () => JSON.parse(y901_debug_snapshot_for(RUNTIME_ID)).tree?.actionTrace ?? {},
+      setUiTraceEnabled: (on) => {
+        y901_debug_set_action_trace_enabled_for(RUNTIME_ID, Boolean(on));
+      },
+      clearUiTrace: () => {
+        y901_debug_clear_action_trace_for(RUNTIME_ID);
+      },
       refresh,
       dispose: () => y901_dispose_instance(RUNTIME_ID),
       remount,
@@ -1650,6 +1763,9 @@
     $('btn-refresh').addEventListener('click', refresh);
     $('btn-stats').addEventListener('click', toggleStats);
     $('btn-trace-clear').addEventListener('click', clearTrace);
+    $('btn-ui-trace-enable').addEventListener('click', () => setUiTraceEnabled(true));
+    $('btn-ui-trace-disable').addEventListener('click', () => setUiTraceEnabled(false));
+    $('btn-ui-trace-clear').addEventListener('click', clearUiTrace);
     $('btn-copy').addEventListener('click', copySnapshot);
     $('btn-download').addEventListener('click', downloadSnapshot);
     $('btn-tree').addEventListener('click', openTree);

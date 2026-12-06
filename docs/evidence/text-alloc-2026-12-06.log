@@ -1,0 +1,15 @@
+   Compiling unicode-width v0.2.3
+   Compiling web-time v1.1.0
+   Compiling y901-core v0.11.0 (F:\Y901\crates\y901-core)
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `release` profile [optimized] target(s) in 5.39s
+     Running tests\text_alloc.rs (target-agent-text-alloc\release\deps\text_alloc-f324c826aaba8ef1.exe)
+
+running 2 tests
+{"case":"draw_char_80x24","draws":1924,"alloc_count":0,"alloc_bytes":0}
+test draw_char_does_not_allocate ... ok
+{"case":"wrapped_text_layout","short_chars":2000,"long_chars":8000,"short_lines":52,"long_lines":206,"short_alloc_count":68,"long_alloc_count":226,"short_alloc_bytes":38661,"long_alloc_bytes":155099,"short_measure_calls":2155,"long_measure_calls":8617}
+test wrapped_text_layout_allocation_growth_is_linear ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

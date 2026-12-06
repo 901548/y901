@@ -4,7 +4,9 @@
 //! 绝不触碰 `UiTree` / `Host`。这样窗口层可以被任何宿主复用，
 //! 也让"事件翻译"成为可单测的纯函数（见 `y901_runtime::translate`）。
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 脏区列表的上限：超过就降级为整窗重绘。
 ///
@@ -12,26 +14,107 @@ use std::sync::{Mutex, OnceLock};
 /// 碎片化时 draw 次数会翻倍，反而比一次整帧更慢。
 const MAX_DIRTY_RECTS: usize = 16;
 
+/// 软件上屏允许连续暂缓重试的次数。
+///
+/// 首次失败 + 最多 3 次重试都返回可恢复状态；**第 4 次连续失败**才升级为
+/// 致命错误。阈值必须是明确的，避免“永远重试”把 GDI 故障伪装成正常空闲。
+const MAX_SOFT_PRESENT_RETRIES: u32 = 3;
+
+/// 首次退避 16ms，之后 32ms、64ms。与 60fps 帧预算对齐，且不会忙等。
+const SOFT_PRESENT_RETRY_BASE_MS: u64 = 16;
+
+type PixelRect = (i32, i32, i32, i32);
+type DirtyPlan = (Option<Vec<PixelRect>>, (u32, u64));
+
+fn soft_present_retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(3);
+    Duration::from_millis(SOFT_PRESENT_RETRY_BASE_MS << shift)
+}
+
+#[derive(Debug, Default)]
+struct SoftPresentRetry {
+    /// 当前连续失败次数；成功上屏后清零。
+    consecutive_failures: u32,
+    /// 下一次允许尝试上屏的时间点。
+    retry_at: Option<Instant>,
+    /// 已安排的退避次数（诊断/验收）。
+    retries_scheduled: u64,
+    /// 失败后下一次尝试成功的次数。
+    successful_retries: u64,
+    /// `after_frame` 消费到并处理的整窗重绘请求次数（诊断/验收）。
+    repaint_requests_consumed: u64,
+}
+
+impl SoftPresentRetry {
+    fn wait_cap_ms(&self) -> Option<u32> {
+        let remaining = self.retry_at?.saturating_duration_since(Instant::now());
+        let millis = remaining
+            .as_nanos()
+            .saturating_add(999_999)
+            .saturating_div(1_000_000);
+        Some(millis.min(u32::MAX as u128) as u32)
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        let remaining = self.retry_at?.saturating_duration_since(Instant::now());
+        Some(remaining)
+    }
+
+    fn due(&self) -> bool {
+        self.retry_at
+            .is_none_or(|deadline| deadline <= Instant::now())
+    }
+
+    fn note_success(&mut self) {
+        if self.consecutive_failures > 0 {
+            self.successful_retries = self.successful_retries.saturating_add(1);
+        }
+        self.consecutive_failures = 0;
+        self.retry_at = None;
+    }
+}
+
+#[derive(Debug)]
+enum RenderInnerError {
+    /// GetDC/StretchDIBits 等可以靠下一帧重试恢复的上屏失败。
+    TransientPresent(String),
+    /// 设备丢失、契约破坏等不可恢复错误。
+    Fatal(String),
+}
+
+impl std::fmt::Display for RenderInnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TransientPresent(error) | Self::Fatal(error) => f.write_str(error),
+        }
+    }
+}
+
 /// 脏区计数（供统计）：`(块数, 覆盖像素数)`。
 ///
 /// `full` = 本帧整窗重绘（含"碎片超限升级"的情况）→ 块数记 1、面积记整窗。
 /// 面积**不扣重叠**（各块之和），与 `FrameCounters::damaged_pixels` 的口径一致。
+/// 宽高先升到 `i64` 再相减，面积用 `u128` 饱和累加，最后夹到 `u64`。
 fn dirty_stats(
     list: Option<&[(i32, i32, i32, i32)]>,
     full: bool,
     viewport: (u32, u32),
 ) -> (u32, u64) {
     if full {
-        return (1, (viewport.0 as u64) * (viewport.1 as u64));
+        let area = (viewport.0 as u128) * (viewport.1 as u128);
+        return (1, area.min(u64::MAX as u128) as u64);
     }
     match list {
-        Some(rects) => (
-            rects.len() as u32,
-            rects
-                .iter()
-                .map(|&(l, t, r, b)| ((r - l).max(0) as u64) * ((b - t).max(0) as u64))
-                .sum(),
-        ),
+        Some(rects) => {
+            let count = u32::try_from(rects.len()).unwrap_or(u32::MAX);
+            let area = rects.iter().fold(0u128, |sum, &(l, t, r, b)| {
+                // 先升到 i64 再相减：`i32::MAX - i32::MIN` 在 i32 上会溢出。
+                let w = (r as i64 - l as i64).max(0) as u128;
+                let h = (b as i64 - t as i64).max(0) as u128;
+                sum.saturating_add(w.saturating_mul(h))
+            });
+            (count, area.min(u64::MAX as u128) as u64)
+        }
         // 既不是整窗、又没有矩形列表：不可能发生（`plan_dirty_rects` 的契约），
         // 记 0 而不是猜。
         None => (0, 0),
@@ -67,6 +150,46 @@ fn plan_dirty_rects(dirty: &y901_ui::DirtyRegion) -> Option<Vec<(i32, i32, i32, 
     Some(list)
 }
 
+/// 把脏矩形裁剪到视口内，返回实际会清屏/上屏的设备像素矩形。
+///
+/// `dirty_stats` 和 GDI 都必须使用同一份裁剪后的列表：否则统计会把视口外的
+/// 面积算进受损像素，GDI 也可能收到负坐标。完全落在视口外的矩形直接丢弃。
+fn clamp_dirty_rects(
+    list: &[(i32, i32, i32, i32)],
+    viewport: (u32, u32),
+) -> Vec<(i32, i32, i32, i32)> {
+    let max_x = viewport.0.min(i32::MAX as u32) as i32;
+    let max_y = viewport.1.min(i32::MAX as u32) as i32;
+    list.iter()
+        .filter_map(|&(l, t, r, b)| {
+            let l = l.clamp(0, max_x);
+            let t = t.clamp(0, max_y);
+            let r = r.clamp(0, max_x);
+            let b = b.clamp(0, max_y);
+            (r > l && b > t).then_some((l, t, r, b))
+        })
+        .collect()
+}
+
+/// 后端脏区规划：统计与实际提交必须消费**同一份**裁剪结果。
+///
+/// `rects == None` 或 `was_full` 都表示整窗；局部列表先裁到 viewport，
+/// 再把裁剪后的同一份列表同时交给 `dirty_stats` 和 `set_dirty_bounds`。
+/// 全裁掉时返回 `Some(empty)` 与 `(0, 0)`，而不是谎报整窗受损。
+fn backend_dirty_plan(
+    rects: Option<Vec<PixelRect>>,
+    was_full: bool,
+    viewport: (u32, u32),
+) -> DirtyPlan {
+    let full = was_full || rects.is_none();
+    if full {
+        return (None, dirty_stats(None, true, viewport));
+    }
+    let clamped = clamp_dirty_rects(rects.as_deref().unwrap_or(&[]), viewport);
+    let stats = dirty_stats(Some(&clamped), false, viewport);
+    (Some(clamped), stats)
+}
+
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -78,29 +201,35 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_ESCAPE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, LoadCursorW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IsWindow,
+    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
     SetCursor, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MSG, PM_REMOVE, QS_ALLINPUT, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CS_VREDRAW, CW_USEDEFAULT, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, ENDSESSION_LOGOFF,
+    GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE,
+    MSG, PM_REMOVE, QS_ALLINPUT, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_POPUP, WS_VISIBLE,
 };
 
-use y901_runtime::{Options, RawEvent};
-use y901_ui::{Cursor, Key, Modifiers, MouseButton, PopupHosting, Pos, Size, UiTree};
+use y901_runtime::{Options, RawEvent, SessionEndGuard, SessionEndInfo};
+use y901_ui::tree::MAX_NATIVE_POPUP_LAYERS;
+use y901_ui::{
+    Cursor, Key, Modifiers, MouseButton, NativePopupStack, PopupFocusOwner, PopupHosting,
+    PopupImeAnchor, PopupPointerOwner, Pos, Rect, Size, UiTree,
+};
 
 use crate::backend::D3dBackend;
 use crate::ime::{handle_ime_message, ImeAction, ImeState};
@@ -109,6 +238,28 @@ thread_local! {
     /// 每个 GUI 线程一个高分辨率可等待定时器句柄；进程退出时由系统回收。
     static FRAME_TIMER: std::cell::Cell<windows_sys::Win32::Foundation::HANDLE> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// 本线程是否已有窗口消费过外部 `WM_QUIT`。
+    ///
+    /// `WM_QUIT` 是线程级消息，但它只会被**一个** `PeekMessage` 取走；这里记住
+    /// “本线程已收到退出”，让同线程其余窗口的下一次 `pump` 也返回 false。
+    /// **未消费的 `WM_QUIT` 不做清除**：它可能排在其它的窗口/线程消息之后，
+    /// 只摘除它会破坏 Win32 消息顺序。只要它仍在队列里，新窗口就按系统语义
+    /// 看到退出；已消费后的标志才在最后一个旧窗口销毁后重置。
+    static THREAD_QUIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 本线程仍存活的 Y901 窗口数（成功创建 +1，`WM_NCDESTROY` 且 counted 时 -1）。
+    ///
+    /// 用途：本线程最后一个窗口销毁后，下一次建窗视为新消息循环，清掉
+    /// `THREAD_QUIT`；窗口仍存活时则保留，保证兄弟窗口仍能看到线程级退出。
+    static THREAD_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 当前线程中「已进入 `WM_NCCREATE`、尚未从 `CreateWindowExW` 返回」的窗口栈。
+    ///
+    /// 用途：`CreateWindowExW` 可能在 `WM_NCCREATE` 之后失败并返回 NULL；此时
+    /// 没有 HWND 可用来清理表项。记录 `(HWND, Arc<WindowLifecycle>)` 后，失败
+    /// 清理只能按身份 `take_shared_if_lifecycle`，不会误删嵌套创建或已成功
+    /// 窗口，也不会裸按可能被复用的 HWND 移除表项。
+    static PENDING_NCCREATE: std::cell::RefCell<
+        Vec<(HWND, Arc<WindowLifecycle>)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// 跨线程唤醒句柄：后台线程（PTY 读、RPC）用它打断主循环的阻塞等待。
@@ -142,12 +293,41 @@ impl WakeHandle {
     }
 }
 
+/// 一个窗口实例的生命周期状态，由 `WindowShared` 与 `Window` 共同持有。
+///
+/// **为何不靠线程消息**：线程消息没有窗口归属，可能被同线程另一个窗口或
+/// 嵌套消息循环先取走。把“本窗口已销毁”放在两者共享的原子标志里，
+/// 窗口自己的下一次 `pump` 一定能观察到，与消息队列如何分配无关。
+struct WindowLifecycle {
+    /// `WM_NCDESTROY` 已处理（或调用方确认窗口已销毁）。
+    destroyed: AtomicBool,
+    /// 仅诊断：区分同一 HWND 被系统复用前后的窗口实例。
+    generation: u64,
+}
+
+impl WindowLifecycle {
+    fn new() -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        Self {
+            destroyed: AtomicBool::new(false),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
 /// 每个窗口的共享状态，按 `HWND` 索引。
 ///
 /// **为何用表而非裸指针**：`wndproc` 是自由函数，只拿得到 `hwnd`；
 /// 表项在 `WM_NCCREATE` 插入、`WM_NCDESTROY` 移除，与窗口生死一一对应，
 /// 没有裸指针就没有悬垂和 double free。
 struct WindowShared {
+    /// 与 `Window` 共享的销毁标志。
+    lifecycle: Arc<WindowLifecycle>,
+    /// 是否已计入 `WINDOW_COUNT` / `THREAD_WINDOWS`。
+    ///
+    /// `CreateWindowExW` 成功返回后才置 true；若系统在 `WM_NCCREATE` 之后
+    /// 仍让创建失败，`WM_NCDESTROY` 不能递减一个从未加过的计数。
+    counted: bool,
     /// 平台事件队列：wndproc 写，宿主读。
     queue: Vec<RawEvent>,
     /// 最近一次 `WM_SIZE` 的客户区尺寸。
@@ -162,6 +342,22 @@ struct WindowShared {
     want_exit_fs: bool,
     /// 主窗口失焦：只关闭由原生表面托管的非模态浮层。
     dismiss_native_popups: bool,
+    /// 当前在这个 owner 输入域内按下的鼠标键位图。
+    ///
+    /// 主窗口与弹层是不同 HWND，但共用同一 `UiTree`。Win32 的 capture
+    /// 可能在同 owner 的窗口之间转移；转移时必须把“仍在按住”的事实一并
+    /// 带过去，否则目标窗口之后的 `WM_CAPTURECHANGED` 会丢失手势。
+    pointer_buttons_down: u8,
+    /// 指针手势世代。新的 MouseDown 会推进世代并清掉旧的 lost 记录，
+    /// 防止上一世代迟到的捕获丢失通知误伤同批次刚建立的新拖拽。
+    pointer_gesture_epoch: u64,
+    /// 待下一帧交给 `UiTree::notify_pointer_capture_lost` 的世代。
+    pointer_capture_lost_epoch: Option<u64>,
+    /// 后端主动 `ReleaseCapture` 时抑制一次“平台丢失”通知。
+    ///
+    /// 后端同步 `pointer_owner` 或正常 MouseUp 释放捕获不是失败；若不抑制，
+    /// 下一帧会把仍在进行的新 owner 手势误当成平台收回。
+    suppress_pointer_capture_lost: bool,
     /// **DPI 变化待处理标记**：`wndproc` 在 `WM_DPICHANGED` 时写入新 DPI，
     /// `after_frame`（拿得到 `&mut self` + `tree`）用 `take()` 消费 —— **只触发一次**。
     ///
@@ -173,11 +369,17 @@ struct WindowShared {
     /// 两个窗口同时组字时共用一份会**串字**（A 窗口的组字字符串出现在 B）。
     /// 旧实现是进程级 `static IME: OnceLock<Mutex<ImeState>>`。
     ime: ImeState,
+    /// 会话结束查询守卫（Win32 `WM_QUERYENDSESSION`）。
+    ///
+    /// 与其它窗口状态一样按 `HWND` 分桶；多窗口各自持有自己的策略。
+    session_end_guard: Option<SessionEndGuard>,
 }
 
 impl WindowShared {
     fn new() -> Self {
         Self {
+            lifecycle: Arc::new(WindowLifecycle::new()),
+            counted: false,
             pending_dpi: None,
             queue: Vec::new(),
             size: (0, 0),
@@ -186,7 +388,12 @@ impl WindowShared {
             fullscreen: false,
             want_exit_fs: false,
             dismiss_native_popups: false,
+            pointer_buttons_down: 0,
+            pointer_gesture_epoch: 0,
+            pointer_capture_lost_epoch: None,
+            suppress_pointer_capture_lost: false,
             ime: ImeState::default(),
+            session_end_guard: None,
         }
     }
 }
@@ -199,11 +406,12 @@ static TABLE: Mutex<Option<std::collections::HashMap<isize, WindowShared>>> = Mu
 
 /// 当前存活的窗口数。
 ///
-/// **注意**：每窗口一线程的 `run_many` 下，退出靠**每线程自己的 `WM_QUIT`**
-///（`WM_NCDESTROY` 无条件 `PostQuitMessage(0)`），不依赖本计数。
-/// 本计数仅在"单线程多窗口"模式下作为退出兜底，
-/// 以及诊断用（观察有多少窗口存活）。
-static WINDOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// **注意**：窗口退出不依赖本计数。`WM_NCDESTROY` 会先把共享生命周期标记
+/// 置为 destroyed，窗口自己的下一次 `pump` 据此退出；即使本计数下溢，
+/// 也不会出现“销毁通知没发出、线程永远等待”的情况。
+static WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_FAIL_NEXT_DESTROY: AtomicBool = AtomicBool::new(false);
 /// 最近一次客户区尺寸。
 static CLASS_READY: OnceLock<bool> = OnceLock::new();
 
@@ -249,12 +457,410 @@ fn with_shared<R>(hwnd: HWND, default: R, f: impl FnOnce(&mut WindowShared) -> R
     })
 }
 
+/// 按 `(HWND, 生命周期身份)` 查表。
+///
+/// **为什么不能只按 HWND**：系统会在窗口销毁后复用句柄。旧 `Window` 对象若只拿
+/// 裸 HWND 查全局表，就会读到新窗口的队列/状态。这里要求共享生命周期的
+/// `Arc` 指针一致，旧对象永远碰不到复用后的新窗口。
+fn with_own_shared<R>(
+    hwnd: HWND,
+    lifecycle: &Arc<WindowLifecycle>,
+    default: R,
+    f: impl FnOnce(&mut WindowShared) -> R,
+) -> R {
+    with_table(|map| match map.get_mut(&(hwnd as isize)) {
+        Some(shared) if Arc::ptr_eq(&shared.lifecycle, lifecycle) => f(shared),
+        _ => default,
+    })
+}
+
+/// 无条件移除某个窗口的表项（只在 `WM_NCDESTROY` / 明确失败清理时调用）。
+fn take_shared(hwnd: HWND) -> Option<WindowShared> {
+    with_table(|map| map.remove(&(hwnd as isize)))
+}
+
+/// 仅当表项生命周期身份匹配时移除；用于「HWND 可能已被复用」的兜底路径。
+fn take_shared_if_lifecycle(hwnd: HWND, lifecycle: &Arc<WindowLifecycle>) -> Option<WindowShared> {
+    with_table(|map| {
+        let key = hwnd as isize;
+        let matches = map
+            .get(&key)
+            .map(|shared| Arc::ptr_eq(&shared.lifecycle, lifecycle))
+            .unwrap_or(false);
+        matches.then(|| map.remove(&key)).flatten()
+    })
+}
+
+/// 带下溢检测的饱和递减。不能用 `fetch_sub` 后 `store(0)`：那会覆盖另一线程
+/// 同时递增的结果，制造新的计数竞态。
+fn decrement_window_count(hwnd: HWND, generation: u64) {
+    let mut current = WINDOW_COUNT.load(Ordering::SeqCst);
+    loop {
+        if current == 0 {
+            eprintln!(
+                "[y901] 警告：WINDOW_COUNT 下溢（WM_NCDESTROY 时计数已为 0，hwnd=0x{:X}, generation={}）",
+                hwnd as isize, generation
+            );
+            return;
+        }
+        match WINDOW_COUNT.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// 把「窗口已销毁」事实一次性写入共享生命周期与计数。
+///
+/// 表项移除是唯一的认领点：`WM_NCDESTROY` 与异常兜底同时到达时，只有先移除
+/// 表项的一方会递减计数。
+fn mark_shared_destroyed(hwnd: HWND, shared: &WindowShared) {
+    shared.lifecycle.destroyed.store(true, Ordering::SeqCst);
+    if shared.counted {
+        decrement_window_count(hwnd, shared.lifecycle.generation);
+        THREAD_WINDOWS.with(|live| live.set(live.get().saturating_sub(1)));
+    }
+}
+
+/// 系统已确认窗口不存在、但不保证留下 `WM_NCDESTROY` 时的兜底收口。
+fn finalize_destroyed_window(hwnd: HWND, lifecycle: &Arc<WindowLifecycle>) {
+    if let Some(shared) = take_shared_if_lifecycle(hwnd, lifecycle) {
+        mark_shared_destroyed(hwnd, &shared);
+    } else {
+        // 表项已被 `WM_NCDESTROY` 移除，或 HWND 已属于另一个新窗口：
+        // 只标记旧对象，不碰别人的表项。
+        lifecycle.destroyed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// `CreateWindowExW` 在 `WM_NCCREATE` 之后返回 NULL 时的残留清理。
+///
+/// 必须带生命周期身份：失败清理可能与嵌套建窗或已经复用的 HWND 交错，
+/// 裸按 key 删除会误删后来者的表项。
+fn cleanup_partial_window(hwnd: HWND, lifecycle: &Arc<WindowLifecycle>) {
+    if let Some(shared) = take_shared_if_lifecycle(hwnd, lifecycle) {
+        mark_shared_destroyed(hwnd, &shared);
+    } else {
+        // 表项已被 `WM_NCDESTROY` 收走，或该 HWND 已属于另一个窗口。
+        // 无论哪种情况，都只能标记旧生命周期，不能摸当前 HWND。
+        lifecycle.destroyed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 销毁操作的实际结果。
+///
+/// `NotOwned` 不是失败：它表示该 HWND 已不再属于本对象（表项已移除或被
+/// 新窗口复用），调用方只能收口旧生命周期，不能声称窗口已被销毁。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestroyHwndOutcome {
+    Destroyed,
+    NotOwned,
+}
+
+/// 销毁前先确认表项仍属于本对象。
+///
+/// 任何 raw `IsWindow` / `DestroyWindow` 之前都必须先做生命周期身份校验；
+/// 身份不匹配时只标记旧对象，绝不触碰可能已经属于新窗口的句柄。
+fn destroy_window_hwnd(
+    hwnd: HWND,
+    lifecycle: &Arc<WindowLifecycle>,
+    context: &str,
+) -> Result<DestroyHwndOutcome, String> {
+    if lifecycle.destroyed.load(Ordering::SeqCst) {
+        return Ok(DestroyHwndOutcome::Destroyed);
+    }
+    if !with_own_shared(hwnd, lifecycle, false, |_| true) {
+        // 表项已被移除或已被新窗口占用：本对象已经没有可安全操作的 HWND。
+        let table_has_entry = with_table(|map| map.contains_key(&(hwnd as isize)));
+        lifecycle.destroyed.store(true, Ordering::SeqCst);
+        return if table_has_entry {
+            Ok(DestroyHwndOutcome::NotOwned)
+        } else {
+            Err(format!(
+                "{context}：WindowShared 表项缺失，无法确认 HWND 身份；未调用 DestroyWindow，窗口可能仍存活（hwnd=0x{:X}, generation={}）",
+                hwnd as isize, lifecycle.generation
+            ))
+        };
+    }
+
+    #[cfg(test)]
+    if TEST_FAIL_NEXT_DESTROY.swap(false, Ordering::SeqCst) {
+        return Err(format!("{context}：模拟 DestroyWindow 失败（测试注入）"));
+    }
+
+    // SAFETY：身份已确认；`IsWindow` 只读，`DestroyWindow` 只接受本线程创建的句柄。
+    unsafe {
+        if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) == 0 {
+            // 系统已经销毁，但没有留下可观察的 WM_NCDESTROY；按身份兜底收口。
+            finalize_destroyed_window(hwnd, lifecycle);
+            return Ok(DestroyHwndOutcome::Destroyed);
+        }
+
+        let destroyed = DestroyWindow(hwnd);
+        if destroyed != 0 {
+            // 正常路径下 WM_NCDESTROY 已同步完成；异常未派发时按身份兜底。
+            if !lifecycle.destroyed.load(Ordering::SeqCst) {
+                finalize_destroyed_window(hwnd, lifecycle);
+            }
+            return Ok(DestroyHwndOutcome::Destroyed);
+        }
+
+        if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) == 0 {
+            finalize_destroyed_window(hwnd, lifecycle);
+            return Ok(DestroyHwndOutcome::Destroyed);
+        }
+    }
+
+    Err(format!(
+        "{context} DestroyWindow 失败且窗口仍存活（hwnd=0x{:X}, generation={}）；保留生命周期，等待重试",
+        hwnd as isize, lifecycle.generation
+    ))
+}
+
 pub(crate) fn push(hwnd: HWND, ev: RawEvent) {
     with_table(|map| {
         if let Some(shared) = map.get_mut(&(hwnd as isize)) {
             shared.queue.push(ev);
         }
     });
+}
+
+const POINTER_BUTTON_LEFT: u8 = 1 << 0;
+const POINTER_BUTTON_RIGHT: u8 = 1 << 1;
+const POINTER_BUTTON_MIDDLE: u8 = 1 << 2;
+
+fn pointer_button_mask(msg: u32) -> u8 {
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => POINTER_BUTTON_LEFT,
+        WM_RBUTTONDOWN | WM_RBUTTONUP => POINTER_BUTTON_RIGHT,
+        WM_MBUTTONDOWN | WM_MBUTTONUP => POINTER_BUTTON_MIDDLE,
+        _ => 0,
+    }
+}
+
+fn update_pointer_buttons_for_window(hwnd: HWND, owner: HWND, mask: u8, down: bool) -> bool {
+    if mask == 0 {
+        return true;
+    }
+    if hwnd == owner {
+        with_shared(owner, false, |shared| {
+            if down {
+                shared.pointer_buttons_down |= mask;
+            } else {
+                shared.pointer_buttons_down &= !mask;
+            }
+            true
+        })
+    } else {
+        crate::popup_surface::update_pointer_buttons(hwnd, owner, mask, down)
+    }
+}
+
+/// 记录一次真实的鼠标键状态变化。
+///
+/// 主窗口和原生弹层都会调用；owner 的共享表保存手势世代，窗口级键位图
+/// 保存“该 HWND 当前仍按住哪些键”。新 MouseDown 是手势边界，必须清掉
+/// 上一世代尚未消费的 capture-lost。
+pub(crate) fn note_pointer_button(hwnd: HWND, owner: HWND, msg: u32, down: bool) {
+    let mask = pointer_button_mask(msg);
+    if mask == 0 || !update_pointer_buttons_for_window(hwnd, owner, mask, down) {
+        return;
+    }
+    if down {
+        with_shared(owner, (), |shared| {
+            shared.pointer_capture_lost_epoch = None;
+            shared.pointer_gesture_epoch = shared.pointer_gesture_epoch.wrapping_add(1).max(1);
+        });
+    }
+}
+
+fn take_pointer_buttons_for_window(hwnd: HWND, owner: HWND) -> u8 {
+    if hwnd == owner {
+        with_shared(owner, 0, |shared| {
+            std::mem::take(&mut shared.pointer_buttons_down)
+        })
+    } else {
+        crate::popup_surface::take_pointer_buttons(hwnd, owner)
+    }
+}
+
+pub(crate) fn pointer_button_is_down(hwnd: HWND, owner: HWND, msg: u32) -> bool {
+    let mask = pointer_button_mask(msg);
+    if mask == 0 {
+        return false;
+    }
+    let buttons = if hwnd == owner {
+        with_shared(owner, 0, |shared| shared.pointer_buttons_down)
+    } else {
+        crate::popup_surface::pointer_buttons(hwnd, owner)
+    };
+    buttons & mask != 0
+}
+
+fn add_pointer_buttons_to_window(hwnd: HWND, owner: HWND, mask: u8) {
+    if mask == 0 {
+        return;
+    }
+    if hwnd == owner {
+        with_shared(owner, (), |shared| {
+            shared.pointer_buttons_down |= mask;
+        });
+    } else {
+        let _ = crate::popup_surface::add_pointer_buttons(hwnd, owner, mask);
+    }
+}
+
+pub(crate) fn suppress_pointer_capture_lost_once(owner: HWND) {
+    with_shared(owner, (), |shared| {
+        shared.suppress_pointer_capture_lost = true;
+    });
+}
+
+/// 后端主动释放捕获。
+///
+/// `WM_CAPTURECHANGED` 对 `ReleaseCapture` 是同步派发的；释放期间设置一次
+/// 抑制标记，成功派发后自然被消费。若系统没有派发（说明调用方判断的
+/// capture owner 已过期），返回后清掉标记，绝不污染下一次真实丢失。
+pub(crate) fn release_pointer_capture_intentionally(owner: HWND) {
+    suppress_pointer_capture_lost_once(owner);
+    unsafe {
+        ReleaseCapture();
+    }
+    with_shared(owner, (), |shared| {
+        shared.suppress_pointer_capture_lost = false;
+    });
+}
+
+pub(crate) fn request_pointer_capture_lost(owner: HWND) {
+    with_shared(owner, (), |shared| {
+        if shared.pointer_capture_lost_epoch.is_none() {
+            shared.pointer_capture_lost_epoch = Some(shared.pointer_gesture_epoch);
+        }
+    });
+}
+
+pub(crate) fn clear_pointer_capture_lost_pending(owner: HWND) {
+    with_shared(owner, (), |shared| {
+        shared.pointer_capture_lost_epoch = None;
+    });
+}
+
+/// 取走**仍属于当前手势世代**的捕获丢失。
+///
+/// 若同批次里已经出现新的 MouseDown，旧 lost 已在 `note_pointer_button`
+/// 中清除；这里不会再取消新手势。
+pub(crate) fn take_pointer_capture_lost(owner: HWND) -> bool {
+    with_shared(owner, false, |shared| {
+        let Some(lost_epoch) = shared.pointer_capture_lost_epoch.take() else {
+            return false;
+        };
+        let current = shared.pointer_gesture_epoch;
+        lost_epoch == current
+    })
+}
+
+/// 处理 Win32 `WM_CAPTURECHANGED`。
+///
+/// - 同一 owner 的窗口之间转移捕获：把按住的键位图转给新窗口，手势继续；
+/// - 后端主动释放：不报丢失；
+/// - 真正丢到外部：只记一次 owner 级 lost，下一帧由 `after_frame` 交给树。
+pub(crate) fn handle_pointer_capture_changed(loser: HWND, owner: HWND, next: HWND) {
+    let suppressed = with_shared(owner, false, |shared| {
+        std::mem::take(&mut shared.suppress_pointer_capture_lost)
+    });
+    let buttons = take_pointer_buttons_for_window(loser, owner);
+    if buttons == 0 {
+        return;
+    }
+
+    if crate::popup_surface::capture_target_is_internal(owner, next) {
+        add_pointer_buttons_to_window(next, owner, buttons);
+    } else if !suppressed {
+        request_pointer_capture_lost(owner);
+    }
+}
+
+/// wndproc 只登记“下一次平台收尾应关闭原生弹层”，不改 `UiTree`/HWND。
+pub(crate) fn request_native_popup_dismiss(owner: HWND) {
+    with_shared(owner, (), |shared| shared.dismiss_native_popups = true);
+}
+
+/// 键盘消息路由到事件队列 owner。
+///
+/// 原生弹层只借用主窗口的 `CharFilter`，不维护第二份按键去重状态。先取事件
+/// 再 `push`，因为 `TABLE` 的 std Mutex 不可重入。
+pub(crate) fn dispatch_keyboard_message(owner: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    let ev = with_shared(owner, None, |shared| {
+        let filter = shared.char_filter.get_or_insert_with(CharFilter::default);
+        handle_wm_msg(msg, wparam as u64, lparam as i64, modifiers(), filter)
+    });
+    if let Some(ev) = ev {
+        push(owner, ev);
+    }
+}
+
+/// IME 消息路由到事件队列 owner。
+///
+/// `window_hwnd` 是真正持有 IMM 上下文的原生表面（主窗口或弹层），
+/// `queue_owner` 始终是主窗口。组字状态只存在主窗口的 `WindowShared.ime`，
+/// 弹层不复制 IME 事实源。
+pub(crate) fn dispatch_ime_message(
+    window_hwnd: HWND,
+    queue_owner: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let action = with_shared(queue_owner, ImeAction::Unhandled, |shared| unsafe {
+        handle_ime_message(window_hwnd, msg, lparam, &mut shared.ime)
+    });
+    match action {
+        ImeAction::Unhandled => unsafe { DefWindowProcW(window_hwnd, msg, wparam, lparam) },
+        ImeAction::Redraw => {
+            // 不能在 with_shared 闭包里再次取 TABLE 锁。
+            let text = with_shared(queue_owner, String::new(), |shared| {
+                shared.ime.composing_text()
+            });
+            let composition = !text.is_empty();
+            push(queue_owner, RawEvent::Ime { text, composition });
+            0
+        }
+        ImeAction::Commit(text) => {
+            push(
+                queue_owner,
+                RawEvent::Ime {
+                    text,
+                    composition: false,
+                },
+            );
+            0
+        }
+    }
+}
+
+/// Win32 会话结束标志 → 平台无关信息。
+fn session_end_info(flags: u32) -> SessionEndInfo {
+    SessionEndInfo::new(
+        flags & ENDSESSION_LOGOFF != 0,
+        flags & ENDSESSION_CRITICAL != 0,
+        flags & ENDSESSION_CLOSEAPP != 0,
+    )
+}
+
+/// 同步询问本窗口的会话结束守卫。
+///
+/// `wndproc` 只拿得到 `HWND`，所以先把 `Arc` 复制出来、释放全局表锁，再执行
+/// 应用回调：回调里即使查询窗口状态也不能与 `TABLE` 死锁。
+fn query_session_end(hwnd: HWND, info: SessionEndInfo) -> bool {
+    let guard = with_shared(hwnd, None, |shared| shared.session_end_guard.clone());
+    let allowed = guard.is_none_or(|guard| guard.allows(info));
+    // 关键关机无法被应用否决；仍执行回调以便应用观察原因，但不使用其返回值。
+    allowed || info.critical()
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -571,19 +1177,47 @@ fn create_time_dpi_scale() -> f32 {
 
 /// **构造软渲染用的字形引擎**（`Y901_FORCE_SOFT=1` 时走这个后端）。
 ///
-/// 与 `create_inner` 里的内联分支保持一致：`Y901_FONT=self` 用自研引擎，否则用 DirectWrite。
+/// 默认使用自研引擎并注册平台回退链；只有显式 `Y901_FONT=legacy` 才走 DirectWrite。
 /// 抽成函数是为了让 **运行期 `set_font`（DPI 变化）** 也能重建软后端的引擎 ——
 /// 旧实现只重建 D3D 的，软后端在 DPI 变化后仍用旧字号（且 `set_font` 会直接返回 Err）。
 pub(crate) fn build_soft_font_engine(
     family: &str,
     size: f32,
 ) -> Result<(Box<dyn crate::backend::font::FontEngine>, y901_ui::Size), String> {
+    let requested = std::env::var("Y901_FONT").ok();
+    let use_self_font = forced_soft_use_self(requested.as_deref());
+    eprintln!(
+        "[y901] forced-soft 字形引擎：{}（Y901_FONT={:?}）",
+        if use_self_font {
+            "自研 MyFontEngine + 平台回退链"
+        } else {
+            "DirectWrite（显式 legacy）"
+        },
+        requested
+    );
+    build_soft_font_engine_with(family, size, use_self_font)
+}
+
+fn forced_soft_use_self(requested: Option<&str>) -> bool {
+    requested != Some("legacy")
+}
+
+fn forced_soft_engine_name(requested: Option<&str>) -> &'static str {
+    if forced_soft_use_self(requested) {
+        "self"
+    } else {
+        "legacy"
+    }
+}
+
+fn build_soft_font_engine_with(
+    family: &str,
+    size: f32,
+    use_self_font: bool,
+) -> Result<(Box<dyn crate::backend::font::FontEngine>, y901_ui::Size), String> {
     let (cw, ch) = crate::backend::font::cell_metrics_for(size);
     let cell = y901_ui::Size::new(cw, ch);
-    let engine: Box<dyn crate::backend::font::FontEngine> = if std::env::var("Y901_FONT")
-        .map(|v| v == "self")
-        .unwrap_or(false)
-    {
+    let engine: Box<dyn crate::backend::font::FontEngine> = if use_self_font {
         // **注册平台默认回退面**：自研引擎的主字体常常缺阿拉伯/印度语系字形，
         // 由 `GlyphKey.face` 指向的回退字体出图。找不到回退字体不算错误。
         let mut self_engine = y901_render::MyFontEngine::new(
@@ -620,8 +1254,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return 0;
             }
             // 建表项：与窗口生死一一对应（`WM_NCDESTROY` 移除）。
-            with_table(|map| {
-                map.insert(hwnd as isize, WindowShared::new());
+            // 同时把生命周期身份压入 PENDING 栈；CreateWindowExW 失败时
+            // 只能凭这个 Arc 精确清理本次残留，不能裸按 HWND 删除。
+            let lifecycle = with_table(|map| {
+                let shared = WindowShared::new();
+                let lifecycle = Arc::clone(&shared.lifecycle);
+                map.insert(hwnd as isize, shared);
+                lifecycle
+            });
+            PENDING_NCCREATE.with(|stack| {
+                stack.borrow_mut().push((hwnd, lifecycle));
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, hwnd as isize);
             1
@@ -635,8 +1277,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_ACTIVATE => {
             if (wparam as u32 & 0xFFFF) == WA_INACTIVE {
-                with_shared(hwnd, (), |shared| shared.dismiss_native_popups = true);
+                let next_active = lparam as HWND;
+                if !crate::popup_surface::is_popup_owned_by(hwnd, next_active) {
+                    request_native_popup_dismiss(hwnd);
+                    request_pointer_capture_lost(hwnd);
+                }
             }
+            0
+        }
+        // 线程整体离开前台时，即使 active window 已经是原生弹层，主窗口也
+        // 可能收不到 `WM_ACTIVATE(WA_INACTIVE)`；这里补上应用级失活通知。
+        WM_ACTIVATEAPP if wparam == 0 => {
+            request_native_popup_dismiss(hwnd);
+            request_pointer_capture_lost(hwnd);
             0
         }
         // **DPI 变化**（拖窗口到另一个显示器）。
@@ -679,14 +1332,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 拖拽一旦拖出客户区就再也收不到抬起事件 —— 控件会永久停在
             // `dragging = true`（滑块/分隔条/文本选区全中招，表现为鼠标一动就继续拖）。
             // MSDN: Mouse Input / SetCapture。
+            let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+            if !down && !pointer_button_is_down(hwnd, hwnd, msg) {
+                // 丢失配对 Down 的 Up 不能再投递一次：同线程内某个旧窗口
+                // 收到迟到 Up 时，树必须保持“一次手势一次 MouseUp”。
+                return 0;
+            }
+            note_pointer_button(hwnd, hwnd, msg, down);
             unsafe {
-                match msg {
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                        SetCapture(hwnd);
-                    }
-                    _ => {
-                        ReleaseCapture();
-                    }
+                if down {
+                    SetCapture(hwnd);
+                } else if GetCapture() == hwnd {
+                    // 只释放本窗口真正持有的捕获，避免同线程另一窗口
+                    // （尤其是 owner-owned 弹层）的拖拽被主窗口的 Up 误放。
+                    release_pointer_capture_intentionally(hwnd);
                 }
             }
             // **先取事件再 push**：`push` 会再次加 `TABLE` 锁，
@@ -698,6 +1357,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(ev) = ev {
                 push(hwnd, ev);
             }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            handle_pointer_capture_changed(hwnd, hwnd, lparam as HWND);
             0
         }
         WM_MOUSEWHEEL => {
@@ -755,55 +1418,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 with_shared(hwnd, (), |shared| shared.want_exit_fs = true);
                 return 0;
             }
-            // 键盘消息统一走纯函数 `handle_wm_msg`（可单测）：它负责去重，
-            // wndproc 只做"取状态 + 投递"。
-            // **先取事件再 push**：`push` 会再次加 `TABLE` 锁，
-            // 而 std 的 `Mutex` **不可重入** —— 在闭包里 `push` 会直接死锁。
-            let ev = with_shared(hwnd, None, |shared| {
-                let filter = shared.char_filter.get_or_insert_with(CharFilter::default);
-                handle_wm_msg(msg, wparam as u64, lparam as i64, modifiers(), filter)
-            });
-            if let Some(ev) = ev {
-                push(hwnd, ev);
-            }
+            // 键盘消息统一走 owner 的 `CharFilter`；原生弹层使用同一个 helper。
+            dispatch_keyboard_message(hwnd, msg, wparam, lparam);
             0
         }
         // WM_SYSCHAR 是 Windows 在 WM_SYSKEYDOWN 之后发的"系统菜单输入"；
         // 框架不处理系统菜单，直接吞掉（返回 0），避免 Alt+键触发系统提示音。
         WM_SYSCHAR => 0,
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
-            // IME 状态已按窗口分桶（`WindowShared.ime`）。
-            let action = with_shared(hwnd, ImeAction::Unhandled, |shared| {
-                handle_ime_message(hwnd, msg, lparam, &mut shared.ime)
-            });
-            match action {
-                ImeAction::Unhandled => DefWindowProcW(hwnd, msg, wparam, lparam),
-                ImeAction::Redraw => {
-                    // **不能在 `with_shared` 闭包册里再取一次锁**（std Mutex 不可重入），
-                    // 所以单独取一次。
-                    let text =
-                        with_shared(hwnd, String::new(), |shared| shared.ime.composing_text());
-                    let composing = !text.is_empty();
-                    push(
-                        hwnd,
-                        RawEvent::Ime {
-                            text,
-                            composition: composing,
-                        },
-                    );
-                    0
-                }
-                ImeAction::Commit(text) => {
-                    push(
-                        hwnd,
-                        RawEvent::Ime {
-                            text,
-                            composition: false,
-                        },
-                    );
-                    0
-                }
-            }
+            // IME 状态已按窗口分桶（`WindowShared.ime`）；弹层使用同一个 helper。
+            dispatch_ime_message(hwnd, hwnd, msg, wparam, lparam)
         }
         WM_SETCURSOR => {
             let hit = (lparam as u32) & 0xFFFF;
@@ -838,61 +1462,510 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             request_full_redraw(hwnd);
             0
         }
+        // **会话结束查询**：系统在注销/关机前同步询问每个顶层窗口。
+        //
+        // 这里必须立即返回 TRUE/FALSE，不能把决策排到下一帧：`WM_QUERYENDSESSION`
+        // 是 `SendMessage` 的同步询问，延迟回答会让系统挂住。应用通过
+        // `Options::on_session_end_query` 安装的守卫在 GUI 线程上同步执行。
+        WM_QUERYENDSESSION => {
+            let info = session_end_info(lparam as u32);
+            if query_session_end(hwnd, info) {
+                1
+            } else {
+                0
+            }
+        }
+        // **最终会话结束通知**：`wParam != 0` 表示会话确实结束。
+        //
+        // 它不能复用 `RawEvent::Close`：后者是可否决的用户关窗请求。运行时收到
+        // `SessionEnd` 后会调用 `Host::on_session_end`，再走不可否决的确定性收尾。
+        // `wParam == 0` 表示系统取消了本次会话结束；若事件尚未被消费，必须撤回，
+        // 否则主循环会误以为会话仍将结束。
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                push(
+                    hwnd,
+                    RawEvent::SessionEnd {
+                        info: session_end_info(lparam as u32),
+                    },
+                );
+            } else {
+                with_shared(hwnd, (), |shared| {
+                    shared
+                        .queue
+                        .retain(|event| !matches!(event, RawEvent::SessionEnd { .. }));
+                });
+            }
+            0
+        }
         // **拦截 `WM_CLOSE`，不立刻销毁窗口**（审计 #4）。
         //
         // 默认行为（`DefWindowProcW`）是同步 `DestroyWindow`：于是宿主收到
         // `RawEvent::Close` 时 HWND **已经没了** —— 想"问你确定要退出吗？"再否决
         // 都做不到，`Window::close()` 也没机会参与。
         //
-        // 现在只投递事件并返回 0：窗口活着，宿主可以
-        //   - 否决：什么都不做（窗口继续存在）；
-        //   - 同意：调 [`Window::close`]，它会 `DestroyWindow`。
-        // `run_loop` 保持原语义（收到 `Close` 就返回 `Ok(())`，随后 `Window` 被
-        // drop 时由 `Drop` 兜底销毁），所以"点 X 关窗"这个默认行为没有变。
+        // 现在只投递事件并返回 0：窗口活着，Host 可通过
+        // `on_close_request` 决定是否批准：
+        //   - 否决：run_loop 继续，窗口与全部状态保持原样；
+        //   - 批准：run_loop 退出，随后 `Window` drop 时销毁 HWND。
+        // 这里绝不能同步调用 `DestroyWindow`，否则 Host 收到请求时已无状态可保。
         WM_CLOSE => {
             push(hwnd, RawEvent::Close);
             0
         }
         WM_DESTROY => {
-            push(hwnd, RawEvent::Close);
-            // 不再无条件 `PostQuitMessage`：多窗口下那会让"关一个窗口"变成
-            // "杀整个进程"。退出由 `WM_NCDESTROY` 的计数归零触发。
+            // `WM_DESTROY` 是“窗口已经被销毁”的事实，不是可否决的关闭请求，
+            // 因此不得再投递 `RawEvent::Close`。本窗口的退出由随后的
+            // `WM_NCDESTROY` 设置共享 destroyed 标记完成；`WM_CLOSE` 才是唯一
+            // 的请求入口。销毁一个窗口不得影响同线程的其它窗口。
+            // 不能在这里直接 `PostQuitMessage`：多窗口下那会让“关一个窗口”
+            // 变成“杀整个进程”。
             0
         }
         WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            // 移除表项（与 `WM_NCCREATE` 的插入配对）。
-            with_table(|map| {
-                map.remove(&(hwnd as isize));
-            });
-            // 此时窗口已真正销毁，减计数是安全的。
-            let before = WINDOW_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            if before == 0 {
-                // 下溢：说明减得比加得多（计数逻辑 bug）。
-                // 修回到 0 并警告；否则 usize 会变成巨大值，永远不会归零。
-                WINDOW_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
-                eprintln!("[y901] 警告：WINDOW_COUNT 下溢（WM_NCDESTROY 时计数已为 0）");
-                return 0;
+            // 移除表项（与 `WM_NCCREATE` 的插入配对），并在移除时先置
+            // destroyed：窗口对象可能还活着，它的下一次 `pump` 必须能退出。
+            let shared = take_shared(hwnd);
+            if let Some(shared) = shared {
+                // 只有 `CreateWindowExW` 成功返回过的窗口才加过计数；
+                // `mark_shared_destroyed` 会检查 `counted`，构造失败不会下溢。
+                mark_shared_destroyed(hwnd, &shared);
             }
-            // **无条件 `PostQuitMessage`**：它把 `WM_QUIT` 投进**调用线程**的消息队列，
-            // 只结束**这个窗口自己的** `run_loop`，不会影响其他窗口的线程。
-            //
-            // 旧实现写成 `if before == 1 { PostQuitMessage(0) }`，在"每窗口一线程"下会**卡死**：
-            // 先关的窗口（计数 2→1）不发 `WM_QUIT`，它的线程还停在
-            // `MsgWaitForMultipleObjectsEx` 里无限等待，于是整个进程永远不退出（实测已复现）。
-            PostQuitMessage(0);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
+/// 已成功应用到原生表面的栈快照。
+///
+/// `generation` 用于确认当前表面确实对应该版快照；但同一 id 的几何变化
+/// 只更新窗口位置/尺寸，不能为了追赶 generation 重建 HWND。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppliedNativePopupSurface {
+    id: String,
+    generation: u64,
+}
+
+/// 一帧内需要由平台托管的连续 native 后缀。
+#[derive(Clone, Debug, PartialEq)]
+struct NativePopupLayerTarget {
+    id: String,
+    rect: Rect,
+    generation: u64,
+    keyboard_focused: bool,
+    pointer_grabbed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NativePopupStackTarget {
+    generation: u64,
+    layers: Vec<NativePopupLayerTarget>,
+}
+
+/// `native_popup_stack()` 到 Win32 表面表的动作。
+#[derive(Clone, Debug, PartialEq)]
+enum NativePopupSyncPlan {
+    /// 保持窗口内 Overlay；有旧表面时销毁它，但不永久改宿主策略。
+    NoSurface,
+    /// 模态浮层由主窗口 Overlay 统一绘制；关闭后下一帧仍可恢复原生顶层。
+    ModalOverlay,
+    /// 维护快照中的连续 native 后缀（P1b 多层）。
+    ShowStack(NativePopupStackTarget),
+    /// 结构不一致时整栈回退 Overlay，绝不能只画一部分原生层。
+    FailClosed(&'static str),
+}
+
+/// 后端本地表面表项。id/token 由 `NativePopupSurface` 提供，这里额外保存
+/// 已应用的快照 generation 与矩形，避免把 `HashMap`/创建顺序当事实源。
+struct NativePopupSurfaceEntry {
+    surface: crate::popup_surface::NativePopupSurface,
+    generation: u64,
+    rect: Rect,
+    pointer_grabbed: bool,
+}
+
+impl NativePopupSurfaceEntry {
+    fn id(&self) -> &str {
+        self.surface.id()
+    }
+
+    fn token(&self) -> u64 {
+        self.surface.token_for_test()
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.surface.hwnd()
+    }
+
+    fn keyboard_focused(&self) -> bool {
+        self.surface.keyboard_focused_for_test()
+    }
+
+    fn pointer_grabbed(&self) -> bool {
+        self.pointer_grabbed
+    }
+}
+
+/// 按快照顺序（底到顶）保存的表面表；单表面阶段也使用同一张表。
+#[derive(Default)]
+struct NativePopupSurfaceTable {
+    entries: Vec<NativePopupSurfaceEntry>,
+}
+
+impl NativePopupSurfaceTable {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|entry| entry.id().to_string())
+            .collect()
+    }
+
+    fn get(&self, id: &str) -> Option<&NativePopupSurfaceEntry> {
+        self.entries.iter().find(|entry| entry.id() == id)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut NativePopupSurfaceEntry> {
+        self.entries.iter_mut().find(|entry| entry.id() == id)
+    }
+
+    fn remove(&mut self, id: &str) -> Option<NativePopupSurfaceEntry> {
+        let index = self.entries.iter().position(|entry| entry.id() == id)?;
+        Some(self.entries.remove(index))
+    }
+
+    fn top(&self) -> Option<&NativePopupSurfaceEntry> {
+        self.entries.last()
+    }
+
+    /// 只在层序真正变化时重排；返回是否发生变化。
+    fn reorder(&mut self, desired_ids: &[String]) -> bool {
+        if self.ids() == desired_ids {
+            return false;
+        }
+        let mut old = std::mem::take(&mut self.entries);
+        let mut ordered = Vec::with_capacity(old.len().max(desired_ids.len()));
+        for id in desired_ids {
+            if let Some(index) = old.iter().position(|entry| entry.id() == id) {
+                ordered.push(old.remove(index));
+            }
+        }
+        // 计划已经验证所有 desired id 都存在；保留未覆盖项只用于异常诊断，
+        // 但不允许它们参与 z-order。
+        self.entries = ordered;
+        true
+    }
+}
+
+/// 焦点同步是附着在“已存在表面”上的可重试操作，失败不能反推为表面不可用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NativePopupFocusSyncOutcome {
+    Applied,
+    RetainSurfaceAndRetry { diagnostic: String },
+    DiscardSurfaceAndFallback { diagnostic: String },
+}
+
+fn classify_native_popup_focus_sync(
+    result: Result<(), crate::popup_surface::PopupFocusSyncError>,
+) -> NativePopupFocusSyncOutcome {
+    match result {
+        Ok(()) => NativePopupFocusSyncOutcome::Applied,
+        Err(error) if error.is_permanent() => {
+            NativePopupFocusSyncOutcome::DiscardSurfaceAndFallback {
+                diagnostic: error.message().to_string(),
+            }
+        }
+        Err(error) => NativePopupFocusSyncOutcome::RetainSurfaceAndRetry {
+            diagnostic: error.message().to_string(),
+        },
+    }
+}
+
+/// 把完整栈快照折叠成表面表动作。
+///
+/// 只认 `layers[].native`，并要求它形成到栈顶的连续后缀；任何缺口、重复
+/// id、错误 z_index、模态混用或超限都失败闭合。`native_layer_ids` 仅用于
+/// 断言调用方与快照没有出现两套事实源。
+fn plan_native_popup_stack(
+    stack: Option<&NativePopupStack>,
+    native_layer_ids: &[&str],
+) -> NativePopupSyncPlan {
+    let Some(stack) = stack else {
+        return if native_layer_ids.is_empty() {
+            NativePopupSyncPlan::NoSurface
+        } else {
+            NativePopupSyncPlan::FailClosed("native_popup_stack 失败闭合，但布局仍标记了原生层")
+        };
+    };
+    if stack.layers.is_empty() {
+        return if native_layer_ids.is_empty() {
+            if stack.modal_present {
+                NativePopupSyncPlan::ModalOverlay
+            } else {
+                NativePopupSyncPlan::NoSurface
+            }
+        } else {
+            NativePopupSyncPlan::FailClosed("栈快照为空，但布局仍标记了原生层")
+        };
+    }
+
+    if stack.layers.len() > MAX_NATIVE_POPUP_LAYERS {
+        return NativePopupSyncPlan::FailClosed("可见浮层数超过原生表面上限");
+    }
+    let mut seen_ids = std::collections::HashSet::with_capacity(stack.layers.len());
+    for (index, layer) in stack.layers.iter().enumerate() {
+        if layer.id.is_empty() || !seen_ids.insert(layer.id.as_str()) {
+            return NativePopupSyncPlan::FailClosed("NativePopupStack 存在空/重复层 id");
+        }
+        if layer.z_index as usize != index {
+            return NativePopupSyncPlan::FailClosed("NativePopupLayer.z_index 与层序不一致");
+        }
+    }
+    if stack.modal_present != stack.layers.iter().any(|layer| layer.modal) {
+        return NativePopupSyncPlan::FailClosed("NativePopupStack.modal_present 与层标记不一致");
+    }
+    if let PopupFocusOwner::Popup(id) = &stack.focus_owner {
+        if !stack.layers.iter().any(|layer| &layer.id == id) {
+            return NativePopupSyncPlan::FailClosed("focus_owner 不在可见层栈中");
+        }
+    }
+    if let PopupPointerOwner::Popup(id) = &stack.pointer_owner {
+        if !stack.layers.iter().any(|layer| &layer.id == id) {
+            return NativePopupSyncPlan::FailClosed("pointer_owner 不在可见层栈中");
+        }
+    }
+    if stack
+        .ime_anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.owner != stack.focus_owner)
+    {
+        return NativePopupSyncPlan::FailClosed("ime_anchor.owner 与 focus_owner 不一致");
+    }
+
+    let actual_native_ids: Vec<&str> = stack
+        .layers
+        .iter()
+        .filter(|layer| layer.native)
+        .map(|layer| layer.id.as_str())
+        .collect();
+    if actual_native_ids != native_layer_ids {
+        return NativePopupSyncPlan::FailClosed(
+            "native 层列表与 NativePopupStack.layers[].native 不一致",
+        );
+    }
+    if actual_native_ids.is_empty() {
+        return if stack.modal_present {
+            NativePopupSyncPlan::ModalOverlay
+        } else {
+            NativePopupSyncPlan::NoSurface
+        };
+    }
+    if stack.modal_present {
+        return NativePopupSyncPlan::FailClosed("模态栈仍携带原生层标记");
+    }
+
+    let Some(first_native) = stack.layers.iter().position(|layer| layer.native) else {
+        return NativePopupSyncPlan::FailClosed("native 层列表存在但没有 native 后缀起点");
+    };
+    if !stack.layers[first_native..]
+        .iter()
+        .all(|layer| layer.native)
+    {
+        return NativePopupSyncPlan::FailClosed("native 层不是连续后缀");
+    }
+    if stack.layers[first_native..].len() != actual_native_ids.len() {
+        return NativePopupSyncPlan::FailClosed("native 后缀长度与可见层不一致");
+    }
+
+    let layers = stack.layers[first_native..]
+        .iter()
+        .map(|layer| NativePopupLayerTarget {
+            id: layer.id.clone(),
+            rect: layer.rect,
+            generation: stack.generation,
+            keyboard_focused: matches!(
+                &stack.focus_owner,
+                PopupFocusOwner::Popup(owner) if owner == &layer.id
+            ),
+            pointer_grabbed: matches!(
+                &stack.pointer_owner,
+                PopupPointerOwner::Popup(owner) if owner == &layer.id
+            ),
+        })
+        .collect();
+    NativePopupSyncPlan::ShowStack(NativePopupStackTarget {
+        generation: stack.generation,
+        layers,
+    })
+}
+
+/// 唯一原生的 native 选择来自栈快照本身（`layers[].native`）。
+fn native_layer_ids_from_stack(stack: Option<&NativePopupStack>) -> Vec<&str> {
+    stack
+        .map(|stack| {
+            stack
+                .layers
+                .iter()
+                .filter(|layer| layer.native)
+                .map(|layer| layer.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `native_popup_stack()` 失败闭合时，仅用于确认布局是否仍把某层当原生。
+///
+/// 栈快照是事实源；只有拿不到快照时才允许回读布局标志，否则 layout 会
+/// 跳过绘制而平台也不建窗，层会静默消失。
+fn layout_marks_native_popups(tree: &UiTree) -> bool {
+    tree.popups()
+        .iter()
+        .any(|popup| popup.is_native() && popup.widget().is_open() && !popup.rect().is_empty())
+}
+
+/// 外部销毁后表面重建预算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalLossAction {
+    /// 不是外部丢失，或表面仍健康。
+    None,
+    /// 第一次外部丢失：允许重建一次，随后消耗预算。
+    RebuildOnce,
+    /// 重建后的表面又在健康同步前丢失：整栈回退，不再无限重建。
+    Fallback,
+}
+
+fn plan_external_loss_rebuild(
+    had_surface: bool,
+    surface_alive: bool,
+    rebuild_budget: bool,
+) -> ExternalLossAction {
+    if !had_surface || surface_alive {
+        ExternalLossAction::None
+    } else if rebuild_budget {
+        ExternalLossAction::RebuildOnce
+    } else {
+        ExternalLossAction::Fallback
+    }
+}
+
+/// 一帧内由 `NativePopupStack` 决定的 IME 候选点落点。
+///
+/// 这里的坐标都是 **owner-local**：`Main` 用主窗口客户区坐标，`Popup` 用
+/// 弹层自己的客户区坐标。调用方只能把 `Popup` 坐标交给对应弹层 HWND，
+/// 绝不能投影回主窗口。
+#[derive(Clone, Debug, PartialEq)]
+enum PopupImeTarget {
+    /// 候选点属于主窗口，使用主 HWND。
+    Main { x: f32, y: f32 },
+    /// 候选点属于指定原生弹层，使用该弹层 HWND。
+    Popup { id: String, x: f32, y: f32 },
+    /// 树已经发布弹层候选点，但本帧还没有匹配的原生表面；保留 pending。
+    WaitForSurface,
+    /// 表面已经存在，但键盘焦点尚未成功落到该表面；保留 pending。
+    WaitForFocus,
+    /// 没有可消费的候选点，或候选点 owner 与焦点 owner 不一致。
+    Ignore,
+}
+
+/// 根据同帧栈身份决定 IME 候选点的安全落点。
+///
+/// 弹层候选必须同时满足：表面存活、id 与候选 owner 相同、已应用快照的
+/// generation 与当前栈一致、键盘焦点已成功落到该表面。任一条件不满足都
+/// 不能让旧坐标复活，也不能把 owner-local 坐标错投到主窗口。
+fn plan_popup_ime_target(
+    anchor: Option<&PopupImeAnchor>,
+    focus_owner: Option<&PopupFocusOwner>,
+    generation: Option<u64>,
+    applied: Option<&AppliedNativePopupSurface>,
+    surface_id: Option<&str>,
+    surface_alive: bool,
+    keyboard_focused: bool,
+) -> PopupImeTarget {
+    let Some(anchor) = anchor else {
+        return PopupImeTarget::Ignore;
+    };
+    if focus_owner != Some(&anchor.owner) {
+        return PopupImeTarget::Ignore;
+    }
+    match &anchor.owner {
+        PopupFocusOwner::Main => PopupImeTarget::Main {
+            x: anchor.rect.x,
+            y: anchor.rect.y,
+        },
+        PopupFocusOwner::Popup(id) => {
+            if !surface_alive || surface_id != Some(id.as_str()) {
+                return PopupImeTarget::WaitForSurface;
+            }
+            if applied
+                .is_none_or(|applied| applied.id != *id || Some(applied.generation) != generation)
+            {
+                return PopupImeTarget::WaitForSurface;
+            }
+            if !keyboard_focused {
+                return PopupImeTarget::WaitForFocus;
+            }
+            PopupImeTarget::Popup {
+                id: id.clone(),
+                x: anchor.rect.x,
+                y: anchor.rect.y,
+            }
+        }
+    }
+}
+
+/// 一帧原生弹层快照中与 IME 有关的身份信息。
+struct NativePopupImeSnapshot {
+    plan: NativePopupSyncPlan,
+    generation: Option<u64>,
+    focus_owner: Option<PopupFocusOwner>,
+    ime_anchor: Option<PopupImeAnchor>,
+}
+
+/// 读取栈快照，并直接消费快照里布局发布的 native 选择算出计划。
+///
+/// 不直接使用 `native_popup_surface()`：后者是单表面兼容入口，不能表达
+/// 失败闭合、模态回退等状态。IME 落点必须和表面同步共享同一份计划。
+fn native_popup_ime_snapshot(tree: &mut UiTree) -> NativePopupImeSnapshot {
+    let stack = tree.native_popup_stack();
+    let generation = stack.as_ref().map(|stack| stack.generation);
+    let focus_owner = stack.as_ref().map(|stack| stack.focus_owner.clone());
+    let ime_anchor = stack.as_ref().and_then(|stack| stack.ime_anchor.clone());
+    let native_layer_ids = native_layer_ids_from_stack(stack.as_ref());
+    let plan = plan_native_popup_stack(stack.as_ref(), &native_layer_ids);
+    NativePopupImeSnapshot {
+        plan,
+        generation,
+        focus_owner,
+        ime_anchor,
+    }
+}
+
+/// 是否还有可见浮层（与 `native_popup_stack` 的可见层口径一致）。
+fn has_visible_popups(tree: &UiTree) -> bool {
+    tree.popups()
+        .iter()
+        .any(|popup| popup.widget().is_open() && !popup.rect().is_empty())
+}
+
 /// 一个 Win32 窗口。持有 HWND 与 D3D11 后端，不认识 UI 树。
 pub struct Window {
     hwnd: HWND,
+    /// 与 `WindowShared` 共享的生命周期状态；`WM_NCDESTROY` 后不再触碰 HWND。
+    lifecycle: Arc<WindowLifecycle>,
     backend: Option<D3dBackend>,
     /// 纯 CPU 后端（`Y901_FORCE_SOFT=1` 时启用；与 `backend` 互斥）。
     soft: Option<y901_render::soft::SoftBackend>,
+    /// forced-soft 启动时选择的字形引擎名（`self` / `legacy`）。
+    soft_font_engine: &'static str,
     /// **软渲染路径的分阶段统计收集器**（`Y901_RENDER_STATS` 开启时才有值）。
     ///
     /// 为什么不放在 `D3dBackend` 里：软路径根本没有 `D3dBackend`
@@ -900,11 +1973,17 @@ pub struct Window {
     /// 规则（开关、复用、取走语义、CPU 后端没有的量写 0）都在
     /// `render_stats::Collector`，三个软后端共用一份实现。
     soft_stats: y901_runtime::render_stats::Collector,
+    /// 软件 GDI 上屏的有限重试状态。失败帧会保留整窗脏区，按 16/32/64ms
+    /// 退避；成功或达到阈值后清零/升级。
+    soft_present_retry: SoftPresentRetry,
     viewport: (u32, u32),
     /// 最近一次 `SetCursor` 事件里的鼠标位置；
     /// 事件消费发生在 `wait_events` 内部，所以在这里记一下，
     /// 供 `after_frame` 计算光标形状。
     pending_cursor: Option<y901_ui::Pos>,
+    /// 窗口已不可恢复地终止（外部 `WM_QUIT` 或本窗口已销毁）。由 runtime 通过
+    /// `WindowBackend::take_forced_close` 取走；不得当作可否决的关闭请求。
+    forced_close: bool,
     /// 进全屏前的 `GWL_STYLE`（恢复用）。
     saved_style: isize,
     /// 进全屏前的 `GetWindowRect`（x, y, w, h）；`None` = 退回默认位置。
@@ -924,8 +2003,21 @@ pub struct Window {
     /// 否则“启动时乘、运行期改字号不乘”会让 125% 下的字号突然变小。
     /// 由 `create_inner` 初始化，**仅 `WM_DPICHANGED` 处理中更新**。
     dpi_scale: f32,
-    /// 原生弹层表面；没有浮层越出客户区时保持 `None`。
-    popup_surface: Option<crate::popup_surface::NativePopupSurface>,
+    /// 按 `NativePopupStack.layers` 底到顶保存的原生表面表。
+    ///
+    /// 空表表示当前整栈由主窗口 Overlay 绘制；任何部分失败都会清空整表并
+    /// 回退，不允许“半原生半 Overlay”。
+    popup_surfaces: NativePopupSurfaceTable,
+    /// 每个 id 是否还允许一次“外部销毁后重建”。健康同步一帧后恢复；
+    /// 重建后再次丢失则整栈回退，避免外部恶意销毁导致每帧重建。
+    native_popup_rebuild_credits: std::collections::HashSet<String>,
+    /// 上一帧从栈计划出的原生层 id 列表；用于识别关闭/切换帧，避免 IME
+    /// 命中旧表面或让缓存型 Host 复活旧坐标。
+    last_requested_native_popup_ids: Vec<String>,
+    /// 最近一次实际提交的 IME 目标（HWND + owner-local 坐标），诊断用。
+    last_ime_target: Option<(HWND, f32, f32)>,
+    /// 实际提交 IME 目标的次数；用于证明过渡/关闭帧没有重放旧坐标。
+    ime_target_applications: u64,
     /// 当前主题副本，供新建原生弹层时的离屏渲染器使用。
     popup_theme: y901_ui::theme::Theme,
     /// 当前**物理字号**字体副本，供新建原生弹层时的离屏渲染器使用。
@@ -961,7 +2053,14 @@ impl Window {
         // SAFETY：`create_inner` 的唯一前置条件是“在 GUI 线程、且 `options` 在调用期间有效”，
         // 两者在这里都成立（本函数由调用方在准备窗口的线程上执行，`options` 是借用参数）。
         // 违反后果：跨线程创建会让消息循环绑定到错误的线程，窗口收不到输入事件。
-        unsafe { Self::create_inner(options) }
+        unsafe { Self::create_inner(options, None) }
+    }
+
+    /// 单元测试专用的 forced-soft 构造入口，避免用进程级环境变量污染并行测试。
+    #[cfg(test)]
+    fn create_forced_soft(options: &Options) -> Result<Self, String> {
+        // SAFETY：调用方与 `Window::create` 一样必须在 GUI 线程且借用有效。
+        unsafe { Self::create_inner(options, Some(true)) }
     }
 
     /// # Safety
@@ -972,7 +2071,10 @@ impl Window {
     ///
     /// 违反后果：跨线程创建让消息循环绑定错误线程；`lpParam` 悬垂 → `WM_NCCREATE` 里 use-after-free；
     /// 若中途失败而不 `DestroyWindow`，窗口类句柄泄漏并最终耗尽。
-    unsafe fn create_inner(options: &Options) -> Result<Self, String> {
+    unsafe fn create_inner(
+        options: &Options,
+        force_soft_override: Option<bool>,
+    ) -> Result<Self, String> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         // `Options.width/height` 是**客户区尺寸，单位 DIP**（逻辑像素）。
@@ -1038,6 +2140,7 @@ impl Window {
         // 这样 `set_fullscreen(true)` 能保存到**真实的"进全屏前"样式与 rect**。
         // 若直接用 `WS_POPUP` 创建，退出全屏时就只能重建一个几何。
         let style = WS_OVERLAPPEDWINDOW;
+        let nccreate_depth = PENDING_NCCREATE.with(|stack| stack.borrow().len());
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1052,13 +2155,78 @@ impl Window {
             instance,
             std::ptr::null(),
         );
+        // `WM_NCCREATE` 是同步派发的。若本次创建确实进入过它，栈顶就是本次
+        // 窗口；成功/失败都在这里弹出，避免把后续消息循环的建窗记录串在一起。
+        let pending_nccreate = PENDING_NCCREATE.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.len() > nccreate_depth {
+                stack.pop()
+            } else {
+                None
+            }
+        });
         if hwnd.is_null() {
+            // `CreateWindowExW` 可能在 `WM_NCCREATE` 之后失败；此时没有 HWND
+            // 可用于 `DestroyWindow`，只能按 pending 中记录的生命周期身份清理残留表项。
+            if let Some((pending_hwnd, lifecycle)) = pending_nccreate {
+                cleanup_partial_window(pending_hwnd, &lifecycle);
+            }
             return Err("CreateWindowExW failed".into());
         }
+        let lifecycle = match pending_nccreate {
+            Some((pending_hwnd, lifecycle)) if pending_hwnd == hwnd => lifecycle,
+            Some((pending_hwnd, lifecycle)) => {
+                // 这是内部不变量破坏。不要对 `hwnd` 调用任何 raw Win32 销毁
+                // 函数：它可能已经属于另一个窗口；只能按身份清理本次残留。
+                cleanup_partial_window(pending_hwnd, &lifecycle);
+                return Err(format!(
+                    "CreateWindowExW 返回的 HWND 与 WM_NCCREATE 记录不一致（returned=0x{:X}, pending=0x{:X}, generation={}）；未调用 DestroyWindow，窗口可能仍存活",
+                    hwnd as isize, pending_hwnd as isize, lifecycle.generation
+                ));
+            }
+            None => {
+                // 没有生命周期身份就不能证明这个 HWND 属于本次创建。
+                // 宁可明确报告未回收，也不冒误销毁复用句柄的风险。
+                return Err(format!(
+                    "CreateWindowExW 成功但缺少 WM_NCCREATE 生命周期记录（hwnd=0x{:X}）；未调用 DestroyWindow，窗口可能仍存活",
+                    hwnd as isize
+                ));
+            }
+        };
+        // `WM_NCCREATE` 已建好表项；在窗口进入消息循环前把守卫装进去，
+        // 保证第一次 `WM_QUERYENDSESSION` 就能看到应用策略。
+        //
+        // 同时标记 counted：`CreateWindowExW` 已成功返回，从这一刻起
+        // `WM_NCDESTROY` 才允许递减计数。这里必须用 WM_NCCREATE 留下的
+        // 生命周期身份查表，不能再裸按 HWND 命中复用后的新表项。
+        let installed = with_own_shared(hwnd, &lifecycle, false, |shared| {
+            shared.session_end_guard = options.session_end_guard_ref().cloned();
+            shared.counted = true;
+            true
+        });
+        if !installed {
+            // 表项缺失或被另一个生命周期占用时没有安全方式销毁该 HWND。
+            // 明确保留“可能仍存活”的事实，绝不伪报回收成功。
+            cleanup_partial_window(hwnd, &lifecycle);
+            return Err(format!(
+                "WindowShared 表项在 CreateWindowExW 成功后缺失或身份不匹配（hwnd=0x{:X}, generation={}）；未调用 DestroyWindow，窗口可能仍存活",
+                hwnd as isize, lifecycle.generation
+            ));
+        }
         // **计数在此 +1**：窗口已真实存在。
-        // 后续任何失败路径都必须 `DestroyWindow`，让 `WM_NCDESTROY` 把计数减回来；
-        // 否则计数永久虚高 → 永远不会归零 → 窗口关了进程也退不出去。
-        WINDOW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // 后续失败路径在确认表项身份后必须尝试 `DestroyWindow`，让
+        // `WM_NCDESTROY` 把计数减回来；若表项已丢失则不得裸调用。
+        WINDOW_COUNT.fetch_add(1, Ordering::SeqCst);
+        // 本线程最后一个窗口销毁后，下一次建窗视为新消息循环：
+        // 清掉线程级 WM_QUIT 记忆，避免上一条消息循环的退出污染新窗口。
+        THREAD_WINDOWS.with(|live| {
+            if live.get() == 0 {
+                // 只重置「已经被消费过」的线程退出记忆；仍然排在 Win32 队列里的
+                // WM_QUIT 不能安全摘除，按系统语义继续生效。
+                THREAD_QUIT.with(|quit| quit.set(false));
+            }
+            live.set(live.get() + 1);
+        });
         let built = (|| -> Result<Self, String> {
             // 接受 OS 级文件拖放：没这一步 WM_DROPFILES 永远不会来。
             DragAcceptFiles(hwnd, 1);
@@ -1125,36 +2293,13 @@ impl Window {
             // 为什么用环境变量而不是 `Options` 字段：`Options` 是公开结构体，
             // 加字段会破坏所有现有构造点（测试里有十几处）。
             // `--force-soft` 在 app 层译成这个环境变量。
-            let force_soft = std::env::var_os("Y901_FORCE_SOFT").is_some();
+            let force_soft = force_soft_override
+                .unwrap_or_else(|| std::env::var_os("Y901_FORCE_SOFT").is_some());
+            let soft_font_engine =
+                forced_soft_engine_name(std::env::var("Y901_FONT").ok().as_deref());
             let soft = if force_soft {
                 Some({
-                    // 字形引擎：自研（Y901_FONT=self）或 DirectWrite（默认）
-                    let (cw, ch) = crate::backend::font::cell_metrics_for(font.size());
-                    let cell = y901_ui::Size::new(cw, ch);
-                    let engine: Box<dyn crate::backend::font::FontEngine> =
-                        if std::env::var("Y901_FONT")
-                            .map(|v| v == "self")
-                            .unwrap_or(false)
-                        {
-                            Box::new(
-                                y901_render::MyFontEngine::new(
-                                    y901_render::load_font(&y901_render::resolve_font_path(
-                                        font.family(),
-                                    ))
-                                    .unwrap_or_default(),
-                                    font.size(),
-                                    cell,
-                                )
-                                .map_err(|e| format!("MyFontEngine init failed: {e}"))?,
-                            )
-                        } else {
-                            Box::new(crate::backend::font::TextEngine::new(
-                                font.family(),
-                                font.size(),
-                                cw,
-                                ch,
-                            )?)
-                        };
+                    let (engine, cell) = build_soft_font_engine(font.family(), font.size())?;
                     let mut soft = y901_render::soft::SoftBackend::new(
                         viewport.0,
                         viewport.1,
@@ -1197,20 +2342,28 @@ impl Window {
 
             let mut win = Self {
                 hwnd,
+                lifecycle: Arc::clone(&lifecycle),
                 backend,
                 soft,
+                soft_font_engine,
                 soft_stats: y901_runtime::render_stats::Collector::new(
                     y901_runtime::render_stats::BackendKind::Soft,
                 ),
+                soft_present_retry: SoftPresentRetry::default(),
                 viewport,
                 pending_cursor: None,
+                forced_close: false,
                 saved_style: 0,
                 saved_rect: None,
                 fullscreen: false,
                 base_font_size,
                 font_family,
                 dpi_scale,
-                popup_surface: None,
+                popup_surfaces: NativePopupSurfaceTable::default(),
+                native_popup_rebuild_credits: std::collections::HashSet::new(),
+                last_requested_native_popup_ids: Vec::new(),
+                last_ime_target: None,
+                ime_target_applications: 0,
                 popup_theme: theme,
                 popup_font: font.clone(),
                 #[cfg(feature = "a11y")]
@@ -1242,14 +2395,40 @@ impl Window {
             }
             Ok(win)
         })();
-        if built.is_err() {
-            // 窗口已建但构造失败 → 主动销毁（否则不仅计数泄漏，屏幕上还会残留一个无人管的空窗口）。
-            // SAFETY：`hwnd` 刚创建成功且尚未销毁，在本线程调用 `DestroyWindow` 是合法的。
-            unsafe {
-                DestroyWindow(hwnd);
+        match built {
+            Ok(win) => Ok(win),
+            Err(build_err) => {
+                // 窗口已建但构造失败 → 主动销毁（否则不仅计数泄漏，屏幕上还会
+                // 残留一个无人管的空窗口）。若 `Window` 已临时构造后 Drop，
+                // 这里会因为生命周期已收口而成为幂等空操作。
+                if lifecycle.destroyed.load(Ordering::SeqCst) {
+                    return Err(build_err);
+                }
+                if !with_own_shared(hwnd, &lifecycle, false, |_| true) {
+                    // 表项已丢失或已被新窗口复用；没有身份依据，不能对
+                    // 当前 HWND 调用 `DestroyWindow`。只收口旧生命周期，
+                    // 并把“可能仍存活”明确写进错误。
+                    cleanup_partial_window(hwnd, &lifecycle);
+                    return Err(format!(
+                        "{build_err}；构造失败清理时找不到属于本窗口的表项（hwnd=0x{:X}, generation={}），未调用 DestroyWindow，窗口可能仍存活",
+                        hwnd as isize, lifecycle.generation
+                    ));
+                }
+                match destroy_window_hwnd(hwnd, &lifecycle, "Window::create 构造失败清理") {
+                    Ok(DestroyHwndOutcome::Destroyed) => Err(build_err),
+                    Ok(DestroyHwndOutcome::NotOwned) => Err(format!(
+                        "{build_err}；构造失败清理时 HWND 身份已失效（hwnd=0x{:X}, generation={}），未调用 DestroyWindow，窗口可能仍存活",
+                        hwnd as isize, lifecycle.generation
+                    )),
+                    Err(cleanup_err) => {
+                        eprintln!(
+                            "[y901] Window::create 构造失败后的清理也失败：{cleanup_err}"
+                        );
+                        Err(format!("{build_err}；清理窗口失败：{cleanup_err}"))
+                    }
+                }
             }
         }
-        built
     }
 
     /// 运行时切换 borderless fullscreen。
@@ -1265,6 +2444,7 @@ impl Window {
     ///
     /// 只在 GUI 线程调用，且 `hwnd` 在调用期间有效（与 `Window` 同生命周期）。
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
+        self.require_live_own("切换全屏")?;
         if self.fullscreen == on {
             return Ok(()); // 状态机：不重复切换
         }
@@ -1377,7 +2557,7 @@ impl Window {
             }
         }
         self.fullscreen = on;
-        with_shared(self.hwnd, (), |shared| shared.fullscreen = on);
+        self.with_live_shared((), |shared| shared.fullscreen = on);
         Ok(())
     }
 
@@ -1397,7 +2577,7 @@ impl Window {
         };
         if result.is_ok() {
             self.popup_theme = theme;
-            self.popup_surface = None;
+            self.discard_native_popup_surfaces();
         }
         result
     }
@@ -1433,9 +2613,38 @@ impl Window {
         };
         if result.is_ok() {
             self.popup_font = physical;
-            self.popup_surface = None;
+            self.discard_native_popup_surfaces();
         }
         result
+    }
+
+    /// D3D11 直通路径是否真正启用了 shaped 文本。
+    ///
+    /// 纯 CPU 后端或启动期自动降级时返回 `false`；测试/诊断可据此区分
+    /// “像素看似正确”与“实际走了 shaping”。
+    #[cfg(feature = "shaping")]
+    pub fn shaping_active(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(crate::backend::D3dBackend::shaping_active)
+    }
+
+    /// 当前 D3D11 shaped 路径的引擎名；纯 CPU 后端返回 `"soft"`。
+    #[cfg(feature = "shaping")]
+    pub fn shaping_engine_name(&self) -> &'static str {
+        self.backend
+            .as_ref()
+            .map_or("soft", crate::backend::D3dBackend::shaping_engine_name)
+    }
+
+    /// 当前窗口实际使用的字形引擎；forced-soft 启动测试据此避免像素自证。
+    #[doc(hidden)]
+    pub fn active_font_engine_name(&self) -> &'static str {
+        if self.soft.is_some() {
+            self.soft_font_engine
+        } else {
+            "d3d"
+        }
     }
 
     /// **应用一个新的 DPI 缩放比**：重建字体引擎 + 同步两个后端的 scale。
@@ -1466,10 +2675,180 @@ impl Window {
         self.hwnd
     }
 
+    /// 只访问「本对象自己的」共享状态；HWND 被系统复用后不会读到新窗口。
+    fn with_live_shared<R>(&self, default: R, f: impl FnOnce(&mut WindowShared) -> R) -> R {
+        with_own_shared(self.hwnd, &self.lifecycle, default, f)
+    }
+
+    /// 本对象是否仍然拥有一个存活的原生窗口。
+    ///
+    /// destroyed 标志只能证明“本对象曾经收口”；表项身份还必须匹配，才能
+    /// 排除 HWND 已被系统复用给另一个窗口的情况。
+    fn is_live_own(&self) -> bool {
+        !self.lifecycle.destroyed.load(Ordering::SeqCst)
+            && with_own_shared(self.hwnd, &self.lifecycle, false, |_| true)
+    }
+
+    /// close 之后仍会触碰 HWND 的可诊断入口必须经过此守卫。
+    fn require_live_own(&self, action: &str) -> Result<(), String> {
+        if self.lifecycle.destroyed.load(Ordering::SeqCst) {
+            return Err(format!("窗口已销毁，无法{action}"));
+        }
+        if !with_own_shared(self.hwnd, &self.lifecycle, false, |_| true) {
+            return Err(format!(
+                "窗口生命周期身份已失效，无法{action}（hwnd=0x{:X}, generation={}）",
+                self.hwnd as isize, self.lifecycle.generation
+            ));
+        }
+        Ok(())
+    }
+
     /// 当前原生弹层表面的 HWND（集成测试/诊断用）。
+    ///
+    /// 多表面阶段返回栈顶表面的 HWND；需要完整栈时用
+    /// [`Window::native_popup_surfaces_for_test`]。
     #[doc(hidden)]
     pub fn native_popup_hwnd_for_test(&self) -> Option<HWND> {
-        self.popup_surface.as_ref().map(|surface| surface.hwnd())
+        self.popup_surfaces.top().map(|entry| entry.hwnd())
+    }
+
+    /// 当前原生弹层表面承载的浮层 id（集成测试/诊断用）。
+    #[doc(hidden)]
+    pub fn native_popup_surface_id_for_test(&self) -> Option<&str> {
+        self.popup_surfaces.top().map(|entry| entry.id())
+    }
+
+    /// 当前原生弹层表面的唯一 token（集成测试/诊断用）。
+    #[doc(hidden)]
+    pub fn native_popup_token_for_test(&self) -> Option<u64> {
+        self.popup_surfaces.top().map(|entry| entry.token())
+    }
+
+    /// 最近一次成功应用的栈 generation（集成测试/诊断用）。
+    #[doc(hidden)]
+    pub fn native_popup_applied_generation_for_test(&self) -> Option<u64> {
+        self.popup_surfaces.top().map(|entry| entry.generation)
+    }
+
+    /// 当前原生弹层是否已成功获得 OS 键盘焦点（集成测试/诊断用）。
+    #[doc(hidden)]
+    pub fn native_popup_keyboard_focused_for_test(&self) -> Option<bool> {
+        self.popup_surfaces
+            .top()
+            .map(|entry| entry.keyboard_focused())
+    }
+
+    /// 当前整张原生表面表，底到顶。
+    ///
+    /// 元组：`(id, HWND, token, applied generation, keyboard focused, pointer grabbed)`。
+    #[doc(hidden)]
+    pub fn native_popup_surfaces_for_test(&self) -> Vec<(String, HWND, u64, u64, bool, bool)> {
+        self.popup_surfaces
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id().to_string(),
+                    entry.hwnd(),
+                    entry.token(),
+                    entry.generation,
+                    entry.keyboard_focused(),
+                    entry.pointer_grabbed(),
+                )
+            })
+            .collect()
+    }
+
+    /// 指定原生弹层是否拥有可用的独立 UIA 根。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_active_for_test(&self, id: &str) -> Option<bool> {
+        self.popup_surfaces
+            .get(id)
+            .map(|entry| entry.surface.a11y_active())
+    }
+
+    /// 指定原生弹层最近一次推送的树里是否有某个 Y901 节点。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_has_node_for_test(&self, popup_id: &str, y901_id: &str) -> bool {
+        self.popup_surfaces
+            .get(popup_id)
+            .is_some_and(|entry| entry.surface.a11y_has_node(y901_id))
+    }
+
+    /// 指定原生弹层独立 UIA 根的最近一次名称。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_root_label_for_test(&self, popup_id: &str) -> Option<String> {
+        self.popup_surfaces
+            .get(popup_id)
+            .and_then(|entry| entry.surface.a11y_root_label_for_test())
+            .map(str::to_string)
+    }
+
+    /// 指定原生弹层的 UIA 挂载诊断（成功时为 `None`）。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_diagnostic_for_test(&self, popup_id: &str) -> Option<String> {
+        self.popup_surfaces
+            .get(popup_id)
+            .and_then(|entry| entry.surface.a11y_diagnostic_for_test())
+            .map(str::to_string)
+    }
+
+    /// 主窗口最近一次独立 UIA 树里是否仍有某个 Y901 节点。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn main_a11y_has_node_for_test(&self, y901_id: &str) -> bool {
+        self.a11y_node_ids.accesskit_of(y901_id).is_some()
+    }
+
+    /// 用指定弹层最近一次 NodeIdMap 模拟一次 AccessKit Click。
+    ///
+    /// 只走生产回派函数，用于验证“AccessKit id → Y901 id → 同一 UiTree”的
+    /// 映射链，不复制动作路由逻辑。
+    #[cfg(feature = "a11y")]
+    #[doc(hidden)]
+    pub fn native_popup_a11y_click_for_test(
+        &self,
+        tree: &mut UiTree,
+        popup_id: &str,
+        y901_id: &str,
+    ) -> Result<bool, String> {
+        let entry = self
+            .popup_surfaces
+            .get(popup_id)
+            .ok_or_else(|| format!("找不到原生弹层 {popup_id:?}"))?;
+        let map = entry
+            .surface
+            .a11y_node_ids()
+            .ok_or_else(|| format!("原生弹层 {popup_id:?} 没有 UIA 根"))?;
+        let target_node = map
+            .accesskit_of(y901_id)
+            .ok_or_else(|| format!("UIA 树中找不到 Y901 节点 {y901_id:?}"))?;
+        let request = y901_a11y::accesskit::ActionRequest {
+            action: y901_a11y::accesskit::Action::Click,
+            target_tree: y901_a11y::accesskit::TreeId::ROOT,
+            target_node,
+            data: None,
+        };
+        Ok(matches!(
+            y901_a11y::dispatch_action_request(tree, map, &request),
+            y901_a11y::A11yActionOutcome::Applied
+        ))
+    }
+
+    /// 最近一次实际提交的 IME 目标：`(HWND, owner-local x, owner-local y)`。
+    #[doc(hidden)]
+    pub fn native_popup_last_ime_target_for_test(&self) -> Option<(HWND, f32, f32)> {
+        self.last_ime_target
+    }
+
+    /// 实际提交 IME 目标的次数；关闭/过渡帧不得增加。
+    #[doc(hidden)]
+    pub fn native_popup_ime_target_applications_for_test(&self) -> u64 {
+        self.ime_target_applications
     }
 
     /// 窗口句柄的**平台无关包装**（业务与组件只能拿到这个）。
@@ -1492,29 +2871,78 @@ impl Window {
         self.viewport
     }
 
-    /// 泵一轮消息。返回 false 表示窗口已退出。
+    /// 测试专用：查询当前窗口自带的 D3D11 后端是否已上传图集。
+    #[cfg(test)]
+    pub(crate) fn d3d_atlas_uploaded_for_test(&self) -> Option<bool> {
+        self.backend
+            .as_ref()
+            .map(crate::backend::D3dBackend::atlas_uploaded_for_test)
+    }
+
+    /// 测试专用：重建当前窗口已有的 D3D11 后端，禁止另建第二个交换链。
+    #[cfg(test)]
+    pub(crate) fn rebuild_d3d_backend_for_test(&mut self) -> Result<(), String> {
+        let (width, height) = self.viewport;
+        let backend = self.backend.as_mut().ok_or_else(|| {
+            "Window 当前没有 D3D11 后端（可能由 Y901_FORCE_SOFT=1 创建）".to_string()
+        })?;
+        <crate::backend::D3dBackend as y901_runtime::gfx::RenderBackend>::rebuild(
+            backend, width, height,
+        )
+    }
+
+    /// 泵一轮消息。返回 false 表示窗口已退出
+    ///（外部 `WM_QUIT`，或本窗口已被 `WM_NCDESTROY` 销毁）。
+    ///
+    /// 返回 false 时一定同时置位 `forced_close`，因此直接调用本方法的
+    /// 调用方也能通过 `take_forced_close` 取走不可否决的终止状态。
     pub fn pump(&mut self) -> bool {
+        // 入口先看三个“已退出”事实：
+        // - 本窗口已销毁（`WM_NCDESTROY` 置位，与消息队列无关）；
+        // - 表项身份已不属于本对象（HWND 可能被复用）；
+        // - 同线程已有窗口消费过外部 `WM_QUIT`（线程级不可否决终止）。
+        if !self.is_live_own() {
+            self.lifecycle.destroyed.store(true, Ordering::SeqCst);
+            self.forced_close = true;
+            return false;
+        }
+        if THREAD_QUIT.with(|quit| quit.get()) {
+            self.forced_close = true;
+            return false;
+        }
         // SAFETY：`PeekMessageW` 只在本 GUI 线程的消息队列上操作；`msg` 是栈上的 `MSG`，
         // 由系统写入、对齐正确。违反后果：跨线程抽消息会拿到别的线程队列（本线程永远收不到输入）。
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
+                    // `WM_QUIT` 是线程级消息：记住它，让同线程其它窗口的下一次
+                    // pump 也退出，而不是让它们继续跑在一条已经要求退出的线程上。
+                    THREAD_QUIT.with(|quit| quit.set(true));
+                    self.forced_close = true;
                     return false;
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                // 本窗口可能就在刚才派发的消息里被销毁（例如 `WM_NCDESTROY`、
+                // 或消息处理中调用了 `close()`）。表项此时已移除，不能再依赖
+                // 后续消息或线程消息；共享标志是唯一的可靠依据。
+                if self.lifecycle.destroyed.load(Ordering::SeqCst) {
+                    self.forced_close = true;
+                    return false;
+                }
             }
         }
         // 尺寸可能在本轮变化
-        self.viewport = with_shared(self.hwnd, (0, 0), |shared| shared.size);
+        self.viewport = self.with_live_shared((0, 0), |shared| shared.size);
         true
     }
 
     /// 空闲等待：**没有消息时阻塞**，避免主循环空转吃满 CPU。
     ///
     /// 输入：`timeout_ms`（毫秒）。期间若有消息到达会提前返回。
-    /// 返回：`true` = 等到了输入或超时；`false` = 收到退出信号（WM_QUIT）。
+    /// 返回：`true` = 有消息、定时器到点或等待被唤醒；`false` = 降级等待路径
+    /// 超时。它**不判断 `WM_QUIT`**：退出信号由后续 [`Window::pump`] 观察。
     /// 失败：无（等待失败按超时处理）。
     ///
     /// 为什么不能无限等：PTY 输出走的是 channel 而不是 Windows 消息，
@@ -1560,11 +2988,11 @@ impl Window {
 
     /// 取走本轮平台事件。
     pub fn drain_events(&mut self) -> Vec<RawEvent> {
-        with_table(|map| match map.get_mut(&(self.hwnd as isize)) {
-            Some(shared) => std::mem::take(&mut shared.queue),
-            // 窗口已销毁（表项已移除）：没有新事件
-            None => Vec::new(),
-        })
+        // 旧对象即使与复用后的新窗口共享数值 HWND，也不能取走新窗口的事件。
+        if self.lifecycle.destroyed.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        self.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue))
     }
 
     /// 把 UI 树画到交换链。
@@ -1573,8 +3001,9 @@ impl Window {
     /// 为什么保留 `()` 而不改成 `Result`：它被大量测试/基准调用，
     /// 改签名会连带改几十处；而**真实上屏失败已经会在这里打日志**。
     /// 需要向上传播的调用方走 `WindowBackend::render`（它返 `Result`）。
+    /// 上屏失败会保留/恢复整窗脏区，下一次调用会重试。
     pub fn render(&mut self, tree: &mut UiTree) {
-        if let Err(e) = self.render_inner(tree, 1) {
+        if let Err(e) = self.render_with_policy(tree, 1) {
             eprintln!("[y901] 渲染失败（上屏失败）：{e}");
         }
     }
@@ -1584,7 +3013,7 @@ impl Window {
     /// 注意：**窗口模式下 DWM 合成器会将帧节奏限制在 ~1/刷新率**，
     /// 因此 `sync = 0` 并不会更快（实测 p50 差仅 18µs）。要测纯提交耗时需独占全屏。
     pub fn render_with_sync(&mut self, tree: &mut UiTree, sync_interval: u32) {
-        if let Err(e) = self.render_inner(tree, sync_interval) {
+        if let Err(e) = self.render_with_policy(tree, sync_interval) {
             eprintln!("[y901] 渲染失败（上屏失败，sync={sync_interval}）：{e}");
         }
     }
@@ -1598,8 +3027,89 @@ impl Window {
             .unwrap_or_default()
     }
 
+    /// 带有限重试的渲染入口。瞬态上屏失败不返回 `Err`，而是返回
+    /// [`RenderOutcome::RetryScheduled`]；调用方必须继续下一帧。
+    fn render_with_policy(
+        &mut self,
+        tree: &mut UiTree,
+        sync_interval: u32,
+    ) -> Result<RenderOutcome, String> {
+        let retry_pending = self.soft_present_retry.retry_at.is_some();
+        if retry_pending && !self.soft_present_retry.due() {
+            let after = self.soft_present_retry.remaining().unwrap_or_default();
+            return Ok(RenderOutcome::RetryScheduled { after });
+        }
+        // outcome 只由**进入本函数时**的脏区与 pending retry 决定：
+        // - clean + 无 retry：render_inner 跳过 Present，返回 Skipped；
+        // - clean + retry due：下面主动整窗标脏，本次仍必须 Present；
+        // - dirty：正常 Present。
+        //
+        // render_inner 内的 capture-loss epoch 收尾、弹层同步等内部状态
+        // 可能补脏，但不能反过来改变调用前已经确定的 outcome。
+        let had_dirty = !tree.dirty().is_empty();
+        let must_present = had_dirty || retry_pending;
+        if retry_pending && !had_dirty {
+            // 防线：失败后脏区绝不能丢；即使外部误清，也必须整窗重试。
+            tree.invalidate_all();
+        }
+
+        self.soft_present_retry.retry_at = None;
+        match self.render_inner(tree, sync_interval) {
+            Ok(()) => {
+                self.soft_present_retry.note_success();
+                Ok(if must_present {
+                    RenderOutcome::Presented
+                } else {
+                    RenderOutcome::Skipped
+                })
+            }
+            Err(RenderInnerError::TransientPresent(error)) => {
+                self.soft_present_retry.consecutive_failures = self
+                    .soft_present_retry
+                    .consecutive_failures
+                    .saturating_add(1);
+                let failures = self.soft_present_retry.consecutive_failures;
+                if failures <= MAX_SOFT_PRESENT_RETRIES {
+                    let after = soft_present_retry_delay(failures);
+                    self.soft_present_retry.retry_at = Some(Instant::now() + after);
+                    self.soft_present_retry.retries_scheduled =
+                        self.soft_present_retry.retries_scheduled.saturating_add(1);
+                    tree.invalidate_all();
+                    crate::window::request_full_redraw(self.hwnd);
+                    eprintln!(
+                        "[y901] 软件上屏暂时失败（第 {failures}/{} 次），{:?} 后重试：{error}",
+                        MAX_SOFT_PRESENT_RETRIES + 1,
+                        after
+                    );
+                    Ok(RenderOutcome::RetryScheduled { after })
+                } else {
+                    self.soft_present_retry.retry_at = None;
+                    Err(format!(
+                        "软件上屏连续失败 {failures} 次（阈值 {} 次后致命）：{error}",
+                        MAX_SOFT_PRESENT_RETRIES + 1
+                    ))
+                }
+            }
+            Err(RenderInnerError::Fatal(error)) => Err(error),
+        }
+    }
+
     /// `render` 与 `render_with_sync` 的共同实现。
-    fn render_inner(&mut self, tree: &mut UiTree, sync_interval: u32) -> Result<(), String> {
+    fn render_inner(
+        &mut self,
+        tree: &mut UiTree,
+        sync_interval: u32,
+    ) -> Result<(), RenderInnerError> {
+        if !self.is_live_own() {
+            // 关闭/复用后不能继续让后端持有旧 HWND，也不能通过
+            // `sync_native_popup`/`gdi_present` 触碰新窗口。
+            return Ok(());
+        }
+        // 直接 `render`（测试/宿主路径）可能不经过 `after_frame`。树内失效
+        // capture 必须在任何渲染/表面同步前收口，否则本帧会继续按旧 owner
+        // 抓取，并把 `Lost` 永久留在树里。
+        let stack = tree.native_popup_stack();
+        let _ = self.reconcile_native_popup_pointer_capture_loss(tree, stack.as_ref());
         // **没有脏区就不清屏、不 Present**：保留上一帧。
         //
         // 之前每帧都 begin()+present()：`begin` 清空实例，`tree.render` 在脏区为空时
@@ -1622,26 +3132,50 @@ impl Window {
         }
         if self.soft.is_some() {
             use y901_runtime::render_stats as rs;
-            // 帧边界 + 脏区计数器（`is_full()` 时 `rects()` 为空，按一个整窗矩形计）。
+            // 必须在 `tree.render` 之前快照：render 会清空脏区。
+            // 软缓冲保留上一帧像素，因此 partial 只清/画/上屏实际脏矩形；
+            // full 才退化为整屏清屏 + 整屏 GDI。
             self.soft_stats.begin_frame();
-            let dirty_rects = if tree.dirty().is_full() {
-                1
+            let dirty = tree.dirty().clone();
+            let rects = plan_dirty_rects(&dirty);
+            let mut full = dirty.is_full();
+            if rects.is_none() && !full {
+                // 碎片超过上限：升级为整窗重绘，并重新标脏所有节点。
+                full = true;
+            }
+            let present_rects = if full {
+                Vec::new()
             } else {
-                tree.dirty().rects().len() as u32
+                clamp_dirty_rects(rects.as_deref().unwrap_or(&[]), self.viewport)
             };
-            let (vw, vh) = self.viewport;
-            // 软路径每帧清屏 + 整树重绘 → 受损像素就是整个客户区。
-            self.soft_stats
-                .set_dirty(dirty_rects, vw as u64 * vh as u64);
+            let (rect_count, damaged_px) = dirty_stats(
+                if full {
+                    None
+                } else {
+                    Some(present_rects.as_slice())
+                },
+                full,
+                self.viewport,
+            );
+            self.soft_stats.set_dirty(rect_count, damaged_px);
             let on = self.soft_stats.enabled();
 
-            // 纯 CPU：先清整张缓冲，再强制整树重绘。
-            // 为什么不能只重绘脏区：软缓冲每帧都被清掉，
-            // 没被标脏的节点不重画就会出现空洞（这一点与 D3D 的自持 RT 相反）。
             let t_prepare = rs::mark(on);
             let soft = self.soft.as_mut().expect("上面已判断 soft.is_some()");
-            tree.invalidate_all();
-            soft.clear();
+            if full {
+                tree.invalidate_all();
+                soft.clear();
+            } else {
+                // 只洗脏区，保留视口其余像素；随后 `tree.render` 会按同一批
+                // 脏矩形逐块重画完整的父背景→子→文字层级，避免旧像素残留。
+                let clear_rects: Vec<Rect> = present_rects
+                    .iter()
+                    .map(|&(l, t, r, b)| {
+                        Rect::new(l as f32, t as f32, (r - l) as f32, (b - t) as f32)
+                    })
+                    .collect();
+                soft.clear_rects(&clear_rects);
+            }
             self.soft_stats
                 .record(rs::StageId::RenderPrepare, t_prepare);
 
@@ -1651,9 +3185,32 @@ impl Window {
 
             // GDI 的 `StretchDIBits` 就是软路径的"上屏"，它本身是阻塞调用。
             let t_present = rs::mark(on);
-            gdi_present(self.hwnd, soft.pixels(), soft.width(), soft.height());
+            let present_result = if full {
+                gdi_present(self.hwnd, soft.pixels(), soft.width(), soft.height())
+            } else {
+                gdi_present_rects(
+                    self.hwnd,
+                    soft.pixels(),
+                    soft.width(),
+                    soft.height(),
+                    &present_rects,
+                )
+            };
             self.soft_stats
                 .record(rs::StageId::PresentBlocking, t_present);
+            if let Err(error) = present_result {
+                // `tree.render` 已经消费了本帧脏区；上屏失败时必须重新标脏，
+                // 否则下一次 render 会按“无变化”跳过，屏幕永久停旧内容。
+                tree.invalidate_all();
+                crate::window::request_full_redraw(self.hwnd);
+                self.soft_stats.finish();
+                let message = format!("软件上屏失败：{error}；已整窗重新标脏并请求下一帧重试");
+                return Err(if error.is_retryable() {
+                    RenderInnerError::TransientPresent(message)
+                } else {
+                    RenderInnerError::Fatal(message)
+                });
+            }
             // 软路径没有 GPU 图集上传、没有实例化绘制（`finish` 统一写 0）。
             self.soft_stats.finish();
             self.sync_native_popup(tree, true);
@@ -1679,9 +3236,11 @@ impl Window {
                 // 并重新标脏以保证所有节点都被画。
                 tree.invalidate_all();
             }
-            let (rect_count, damaged_px) =
-                dirty_stats(rects.as_deref(), rects.is_none(), self.viewport);
-            backend.set_dirty_bounds(rects);
+            // 统计和 Gfx 必须消费同一份裁剪结果；否则负坐标/视口外面积
+            // 会被算进 damaged_pixels，甚至传给 scissor。
+            let (dirty_bounds, (rect_count, damaged_px)) =
+                backend_dirty_plan(rects, was_full, self.viewport);
+            backend.set_dirty_bounds(dirty_bounds);
             backend.begin();
             backend.stats_record(
                 y901_runtime::render_stats::StageId::RenderPrepare,
@@ -1701,67 +3260,457 @@ impl Window {
             unsafe {
                 // **上屏失败要传上去**（设备丢失且重建失败 = 这个窗口已无法正常渲染）。
                 // `Ok(visible)` 的 `false` 只表示"被遮挡"，**不是失败**，不应影响控制流。
-                let _visible = backend.present(self.hwnd, w, h, sync_interval)?;
+                let _visible = backend
+                    .present(self.hwnd, w, h, sync_interval)
+                    .map_err(RenderInnerError::Fatal)?;
             }
         }
         self.sync_native_popup(tree, true);
         Ok(())
     }
 
-    /// 同步原生弹层表面与 `UiTree` 的当前状态。
+    /// 同步原生弹层表面表与 `UiTree` 的当前状态。
     ///
-    /// 无原生弹层 → 销毁旧表面；id 变化 → 重建；同一浮层 → 跟位并按需重绘。
-    /// 创建或渲染失败时回退到窗口内 Overlay，而不是让整个应用退出。
+    /// 只消费一次 `native_popup_stack()`；快照里的 `layers[].native` 连续后缀
+    /// 是唯一事实源。任何结构非法、创建、几何、层序、焦点永久错误或渲染
+    /// 失败都会销毁整表并回退窗口内 Overlay，不允许半原生半 Overlay。
+    ///
+    /// generation 只用于确认表面已追上当前快照；同一 id 的几何变化走
+    /// `set_rect`，不会为了追赶 generation 重建 HWND。稳定内容不重复
+    /// restack，移动/缩放也显式保持相对 z-order。
     fn sync_native_popup(&mut self, tree: &mut UiTree, repaint: bool) {
-        let Some(desired) = tree.native_popup_surface() else {
-            self.popup_surface = None;
-            return;
-        };
-
-        let recreate = match self.popup_surface.as_ref() {
-            Some(surface) => surface.id() != desired.id,
-            None => true,
-        };
-        if recreate {
-            self.popup_surface = None;
-            let opened = crate::popup_surface::NativePopupSurface::open(
-                self.hwnd,
-                desired.id.clone(),
-                desired.rect,
-                self.soft.is_some(),
-                self.popup_font.clone(),
-                self.dpi_scale,
-                self.popup_theme,
+        let mut stack = tree.native_popup_stack();
+        // 树发布 `Lost` 时，平台必须先摘掉自己的 capture，再按同一 epoch
+        // 确认树内失效捕获。ack 会清 capture 并推进快照内容；必须重新读取
+        // 当前栈，不能拿仍带 `Lost` 的旧快照继续应用表面表。
+        if self.reconcile_native_popup_pointer_capture_loss(tree, stack.as_ref()) {
+            stack = tree.native_popup_stack();
+        }
+        // 快照缺失是失败闭合。若布局仍把层标成原生，主窗口会跳过绘制；
+        // 此时绝不能把 None 当成“没有浮层”。这是唯一允许回读布局标志
+        // 的路径，正常路径只消费 `layers[].native`。
+        if stack.is_none() && layout_marks_native_popups(tree) {
+            self.fallback_native_popups(
+                tree,
+                "native_popup_stack 失败闭合，但布局仍标记了原生层".into(),
             );
-            match opened {
-                Ok(surface) => self.popup_surface = Some(surface),
-                Err(err) => {
+            return;
+        }
+        let native_layer_ids = native_layer_ids_from_stack(stack.as_ref());
+
+        match plan_native_popup_stack(stack.as_ref(), &native_layer_ids) {
+            NativePopupSyncPlan::NoSurface | NativePopupSyncPlan::ModalOverlay => {
+                // 模态只临时让主窗口 Overlay 接管，不永久改宿主策略；
+                // 模态关闭后下一帧仍由同一 NativeWhenClipped 策略恢复原生后缀。
+                self.clear_native_popup_surfaces(tree);
+            }
+            NativePopupSyncPlan::FailClosed(reason) => {
+                self.fallback_native_popups(tree, reason.to_string());
+            }
+            NativePopupSyncPlan::ShowStack(desired) => {
+                if let Err(err) = self.apply_native_popup_stack(tree, &desired, repaint) {
                     self.fallback_native_popups(tree, err);
-                    return;
+                }
+            }
+        }
+    }
+
+    /// 释放在本窗口输入域内的 OS 指针捕获。
+    ///
+    /// 只处理主窗口和当前原生表面，不能调用全局 `ReleaseCapture` 去抢走
+    /// 其它应用的捕获。释放是“后端主动收尾”，必须走 intentional 路径，
+    /// 让同步派发的 `WM_CAPTURECHANGED` 被抑制，不能再次登记平台丢失。
+    fn release_internal_pointer_capture_for_tree_loss(&mut self) {
+        let capture = unsafe { GetCapture() };
+        let captured_internally = capture == self.hwnd
+            || self
+                .popup_surfaces
+                .entries
+                .iter()
+                .any(|entry| entry.hwnd() == capture);
+        if captured_internally {
+            release_pointer_capture_intentionally(self.hwnd);
+        }
+
+        // 树内手势已经失效；即使系统 capture 已为空，也要清掉按键位图，
+        // 防止旧 Down 状态让后续迟到的 Up/Move 继续被当成同一手势。
+        let _ = take_pointer_buttons_for_window(self.hwnd, self.hwnd);
+        for entry in &self.popup_surfaces.entries {
+            let _ = take_pointer_buttons_for_window(entry.hwnd(), self.hwnd);
+        }
+    }
+
+    /// 收口树快照发布的失效指针捕获。
+    ///
+    /// 正常契约是 `pointer_owner == Lost` 且 `pointer_capture_loss_epoch`
+    /// 给出同一次失效事件。顺序固定为：释放内部 OS capture → ack epoch。
+    /// ack 会把控件 `pointer_capture_lost` 通知收敛为恰好一次，并清掉
+    /// `pointer_button`/`dismiss_guard`/hover；随后重新查询栈即可得到 Main。
+    ///
+    /// 返回 `true` 表示本函数观察并处理了一次树级失效，调用方持有的旧
+    /// 栈快照已经过期。平台 `WM_CAPTURECHANGED` 是另一条事实源，仍由
+    /// existing pending-lost 路径处理；两条路径通过同一手势世代和 ack
+    /// 幂等去重，不会重复通知控件。
+    fn reconcile_native_popup_pointer_capture_loss(
+        &mut self,
+        tree: &mut UiTree,
+        stack: Option<&NativePopupStack>,
+    ) -> bool {
+        let epoch = tree.pointer_capture_loss_epoch();
+        let owner_lost =
+            stack.is_some_and(|stack| matches!(&stack.pointer_owner, PopupPointerOwner::Lost));
+        if epoch.is_none() && !owner_lost {
+            return false;
+        }
+
+        self.release_internal_pointer_capture_for_tree_loss();
+        let had_capture = match epoch {
+            Some(epoch) => tree.acknowledge_pointer_capture_lost(epoch),
+            None => {
+                // 契约要求 Lost 同时发布稳定 epoch；这里保留 fail-open 的
+                // 手势清理，避免任何后端/树版本错配永久停在 Lost。
+                eprintln!("[y901] Win32 收到 Lost 快照但缺少 capture-loss epoch，回退 notify");
+                tree.notify_pointer_capture_lost()
+            }
+        };
+        // 本次 ack 已完整结束当前手势；同一手势里迟到的平台 lost 不得在
+        // after_frame 再取消一次，更不能误伤随后建立的新手势。
+        clear_pointer_capture_lost_pending(self.hwnd);
+        if had_capture {
+            tree.invalidate_all();
+        }
+        true
+    }
+
+    /// 事务式应用一个合法 native 后缀；成功后才更新 generation/重建信用。
+    ///
+    /// 先把旧表对齐到 desired（删除已关闭层、按 id 重建外部丢失层），再按
+    /// 底到顶更新几何/restack、焦点、抓取和渲染。任何一步失败都由调用方
+    /// 整栈回退；本函数自身不修改 `PopupHosting`。
+    fn apply_native_popup_stack(
+        &mut self,
+        tree: &mut UiTree,
+        desired: &NativePopupStackTarget,
+        repaint: bool,
+    ) -> Result<(), String> {
+        if desired.layers.is_empty() {
+            return Err("native 后缀计划为空".into());
+        }
+        let desired_ids: Vec<String> = desired
+            .layers
+            .iter()
+            .map(|layer| layer.id.clone())
+            .collect();
+        if desired_ids.iter().any(String::is_empty) {
+            return Err("NativePopupStack 存在空层 id".into());
+        }
+        {
+            let mut seen = std::collections::HashSet::with_capacity(desired_ids.len());
+            if desired_ids.iter().any(|id| !seen.insert(id.as_str())) {
+                return Err("NativePopupStack 存在重复层 id".into());
+            }
+        }
+
+        let previous_ids = self.popup_surfaces.ids();
+        let mut set_changed = false;
+        let mut surface_capture_lost = false;
+
+        // 关闭层不再出现在快照里：先让 Drop 做身份校验、释放焦点/抓取并销毁。
+        for id in previous_ids
+            .iter()
+            .filter(|id| !desired_ids.iter().any(|desired| desired == *id))
+        {
+            if let Some(entry) = self.popup_surfaces.remove(id) {
+                self.forget_ime_target_for_hwnd(entry.hwnd());
+                set_changed = true;
+            }
+            self.native_popup_rebuild_credits.remove(id);
+        }
+        self.native_popup_rebuild_credits
+            .retain(|id| desired_ids.iter().any(|desired| desired == id));
+
+        let mut healthy_before = std::collections::HashSet::new();
+        let mut created_or_rebuilt = std::collections::HashSet::new();
+        let mut freshly_created = std::collections::HashSet::new();
+        for target in &desired.layers {
+            let had_existing_entry = self.popup_surfaces.get(&target.id).is_some();
+            if let Some(entry) = self.popup_surfaces.get(&target.id) {
+                if entry.surface.identity_alive() {
+                    healthy_before.insert(target.id.clone());
+                } else {
+                    // HWND 被外部销毁就是平台级 capture 丢失。即使马上重建
+                    // 表面，也不能让旧控件的半完成拖拽跨过“窗口已经消失”
+                    // 这个事实继续存在。
+                    if target.pointer_grabbed && tree.notify_pointer_capture_lost() {
+                        surface_capture_lost = true;
+                        tree.invalidate_all();
+                    }
+                    if target.pointer_grabbed {
+                        clear_pointer_capture_lost_pending(self.hwnd);
+                    }
+                    let has_credit = self.native_popup_rebuild_credits.contains(&target.id);
+                    match plan_external_loss_rebuild(true, false, has_credit) {
+                        ExternalLossAction::RebuildOnce => {
+                            self.native_popup_rebuild_credits.remove(&target.id);
+                            if let Some(old) = self.popup_surfaces.remove(&target.id) {
+                                self.forget_ime_target_for_hwnd(old.hwnd());
+                            }
+                            set_changed = true;
+                        }
+                        ExternalLossAction::Fallback => {
+                            return Err(format!(
+                                "原生弹层 {} 在重建后又失效，整栈拒绝继续重建",
+                                target.id
+                            ));
+                        }
+                        ExternalLossAction::None => {}
+                    }
+                }
+            }
+
+            if self.popup_surfaces.get(&target.id).is_none() {
+                let surface = crate::popup_surface::NativePopupSurface::open(
+                    self.hwnd,
+                    target.id.clone(),
+                    target.rect,
+                    self.soft.is_some(),
+                    self.popup_font.clone(),
+                    self.dpi_scale,
+                    self.popup_theme,
+                )
+                .map_err(|err| format!("创建原生弹层 {} 失败：{err}", target.id))?;
+                self.popup_surfaces.entries.push(NativePopupSurfaceEntry {
+                    surface,
+                    generation: target.generation,
+                    rect: target.rect,
+                    pointer_grabbed: false,
+                });
+                created_or_rebuilt.insert(target.id.clone());
+                if !had_existing_entry {
+                    freshly_created.insert(target.id.clone());
+                }
+                set_changed = true;
+            }
+        }
+
+        let order_changed = self.popup_surfaces.reorder(&desired_ids);
+        if order_changed {
+            set_changed = true;
+        }
+        if self.popup_surfaces.len() != desired.layers.len() {
+            return Err(format!(
+                "原生表面表与快照层数不一致：{} != {}",
+                self.popup_surfaces.len(),
+                desired.layers.len()
+            ));
+        }
+
+        // 几何更新永远带 SWP_NOZORDER；不会因移动/缩放隐式 restack。
+        for target in &desired.layers {
+            let entry = self
+                .popup_surfaces
+                .get_mut(&target.id)
+                .ok_or_else(|| format!("原生表面表缺少层 {}", target.id))?;
+            entry
+                .surface
+                .set_rect(self.hwnd, target.rect)
+                .map_err(|err| format!("更新原生弹层 {} 几何失败：{err}", target.id))?;
+        }
+
+        // 新建、重建或层序变化才显式建立 owned popup 相对顺序。
+        // Win32 的 `hWndInsertAfter` 表示“目标排在该句柄之后（下方）”，
+        // 因此从栈顶开始向下串链：top -> middle -> bottom。
+        if order_changed || !created_or_rebuilt.is_empty() {
+            let mut insert_after = windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOP;
+            for target in desired.layers.iter().rev() {
+                let entry = self
+                    .popup_surfaces
+                    .get(&target.id)
+                    .ok_or_else(|| format!("restack 时缺少层 {}", target.id))?;
+                entry
+                    .surface
+                    .restack_after(self.hwnd, insert_after)
+                    .map_err(|err| format!("重排原生弹层 {} 失败：{err}", target.id))?;
+                insert_after = entry.hwnd();
+            }
+        }
+
+        let focus_id = desired
+            .layers
+            .iter()
+            .find(|layer| layer.keyboard_focused)
+            .map(|layer| layer.id.as_str());
+
+        // 先释放所有非目标表面，再把键盘焦点交给唯一 owner；这样 A→B 切换
+        // 不会出现两个表面同时声称拥有键盘/IME。
+        for target in &desired.layers {
+            if focus_id == Some(target.id.as_str()) {
+                continue;
+            }
+            let entry = self
+                .popup_surfaces
+                .get_mut(&target.id)
+                .ok_or_else(|| format!("焦点同步时缺少层 {}", target.id))?;
+            match classify_native_popup_focus_sync(
+                entry.surface.set_keyboard_focused(self.hwnd, false),
+            ) {
+                NativePopupFocusSyncOutcome::Applied => {}
+                NativePopupFocusSyncOutcome::RetainSurfaceAndRetry { diagnostic } => {
+                    eprintln!(
+                        "[y901] 原生弹层 {} 释放键盘焦点暂时失败，保留表面重试：{diagnostic}",
+                        target.id
+                    );
+                }
+                NativePopupFocusSyncOutcome::DiscardSurfaceAndFallback { diagnostic } => {
+                    return Err(format!(
+                        "原生弹层 {} 释放键盘焦点出现永久错误：{diagnostic}",
+                        target.id
+                    ));
+                }
+            }
+        }
+        if let Some(focus_id) = focus_id {
+            let entry = self
+                .popup_surfaces
+                .get_mut(focus_id)
+                .ok_or_else(|| format!("焦点 owner 层 {focus_id} 不在表面表中"))?;
+            match classify_native_popup_focus_sync(
+                entry.surface.set_keyboard_focused(self.hwnd, true),
+            ) {
+                NativePopupFocusSyncOutcome::Applied => {}
+                NativePopupFocusSyncOutcome::RetainSurfaceAndRetry { diagnostic } => {
+                    eprintln!(
+                        "[y901] 原生弹层 {focus_id} 获取键盘焦点暂时失败，保留表面重试：{diagnostic}"
+                    );
+                }
+                NativePopupFocusSyncOutcome::DiscardSurfaceAndFallback { diagnostic } => {
+                    return Err(format!(
+                        "原生弹层 {focus_id} 获取键盘焦点出现永久错误：{diagnostic}"
+                    ));
                 }
             }
         }
 
-        let Some(surface) = self.popup_surface.as_mut() else {
-            return;
+        // 指针抓取只允许 pointer_owner 精确命中的原生层。非原生下层即使拥有
+        // 树内 capture，也由主窗口输入路径处理，不能在这里抢 SetCapture。
+        let pointer_id = if surface_capture_lost {
+            None
+        } else {
+            desired
+                .layers
+                .iter()
+                .find(|layer| layer.pointer_grabbed)
+                .map(|layer| layer.id.as_str())
         };
-        if let Err(err) = surface.set_rect(self.hwnd, desired.rect) {
-            self.popup_surface = None;
-            self.fallback_native_popups(tree, err);
-            return;
-        }
-        if repaint {
-            if let Err(err) = surface.render(tree) {
-                self.popup_surface = None;
-                self.fallback_native_popups(tree, err);
+        for target in &desired.layers {
+            let entry = self
+                .popup_surfaces
+                .get_mut(&target.id)
+                .ok_or_else(|| format!("抓取同步时缺少层 {}", target.id))?;
+            let enabled = pointer_id == Some(target.id.as_str());
+            let outcome = classify_native_popup_focus_sync(
+                entry
+                    .surface
+                    .set_pointer_capture_enabled(self.hwnd, enabled),
+            );
+            entry.pointer_grabbed = entry.surface.pointer_grabbed_for_test();
+            match outcome {
+                NativePopupFocusSyncOutcome::Applied => {}
+                NativePopupFocusSyncOutcome::RetainSurfaceAndRetry { diagnostic } => {
+                    eprintln!(
+                        "[y901] 原生弹层 {} 指针抓取暂时失败，保留表面重试：{diagnostic}",
+                        target.id
+                    );
+                }
+                NativePopupFocusSyncOutcome::DiscardSurfaceAndFallback { diagnostic } => {
+                    return Err(format!(
+                        "原生弹层 {} 指针抓取出现永久错误：{diagnostic}",
+                        target.id
+                    ));
+                }
             }
+        }
+
+        if repaint {
+            for target in &desired.layers {
+                let entry = self
+                    .popup_surfaces
+                    .get_mut(&target.id)
+                    .ok_or_else(|| format!("渲染时缺少层 {}", target.id))?;
+                entry
+                    .surface
+                    .render(tree)
+                    .map_err(|err| format!("渲染原生弹层 {} 失败：{err}", target.id))?;
+            }
+        }
+
+        // 所有平台操作成功后才提交 generation/rect，避免把半应用状态当事实。
+        for target in &desired.layers {
+            let entry = self
+                .popup_surfaces
+                .get_mut(&target.id)
+                .ok_or_else(|| format!("提交表面状态时缺少层 {}", target.id))?;
+            entry.generation = target.generation;
+            entry.rect = target.rect;
+        }
+
+        // 已健康复用一帧的表面重新获得一次外部销毁重建信用；本次新建/重建
+        // 的表面对应不同语义：全新层立即获得第一次外部丢失重建信用；外部
+        // 丢失后的重建则必须等下一帧健康同步才恢复，防止每帧无限重建。
+        for id in &desired_ids {
+            if healthy_before.contains(id) || freshly_created.contains(id) {
+                self.native_popup_rebuild_credits.insert(id.clone());
+            }
+        }
+
+        if set_changed {
+            tree.invalidate_all();
+        }
+        Ok(())
+    }
+
+    fn forget_ime_target_for_hwnd(&mut self, hwnd: HWND) {
+        if self
+            .last_ime_target
+            .is_some_and(|(target, _, _)| target == hwnd)
+        {
+            self.last_ime_target = None;
+        }
+    }
+
+    /// 丢弃整张表面表及其应用快照，不触发重绘。
+    ///
+    /// 返回是否原本存在表面。诊断目标只要命中任一经销毁的 HWND 就清空，
+    /// 防止系统复用句柄后把旧坐标误认成新表面。
+    fn discard_native_popup_surfaces(&mut self) -> bool {
+        let had_surface = !self.popup_surfaces.is_empty();
+        let dropped_hwnds: Vec<HWND> = self
+            .popup_surfaces
+            .entries
+            .iter()
+            .map(NativePopupSurfaceEntry::hwnd)
+            .collect();
+        self.popup_surfaces.entries.clear();
+        for hwnd in dropped_hwnds {
+            self.forget_ime_target_for_hwnd(hwnd);
+        }
+        self.native_popup_rebuild_credits.clear();
+        self.last_requested_native_popup_ids.clear();
+        had_surface
+    }
+
+    /// 从原生表面切回窗口内 Overlay；只有确实移除表面时才补整窗重绘。
+    fn clear_native_popup_surfaces(&mut self, tree: &mut UiTree) {
+        let had_surface = self.discard_native_popup_surfaces();
+        if had_surface {
+            tree.invalidate_all();
         }
     }
 
     /// 原生表面不可用时退回窗口内 Overlay，保证 UI 仍可见、可交互。
     fn fallback_native_popups(&mut self, tree: &mut UiTree, err: String) {
         eprintln!("[y901] 原生弹层表面不可用，回退窗口内 Overlay：{err}");
-        self.popup_surface = None;
+        self.discard_native_popup_surfaces();
         tree.set_popup_hosting(PopupHosting::InWindow);
         tree.invalidate_all();
     }
@@ -1809,7 +3758,13 @@ impl Window {
     /// 用途：主循环空闲时阻塞等待，只有 Windows 消息能唤醒它；
     /// 网络/管道数据到达时必须显式 `wake()`，否则要等到下一次输入。
     pub fn wake_handle(&self) -> WakeHandle {
-        WakeHandle { hwnd: self.hwnd }
+        WakeHandle {
+            hwnd: if !self.is_live_own() {
+                std::ptr::null_mut()
+            } else {
+                self.hwnd
+            },
+        }
     }
 
     /// 取走"系统要求重画"的请求（`WM_PAINT` 置位）。
@@ -1818,11 +3773,19 @@ impl Window {
     /// 调用方应 `tree.invalidate_all()` 触发一次整窗重绘。
     /// 这是**一次性**标志，取走即清零。
     pub fn take_repaint_request(&self) -> bool {
-        take_full_redraw(self.hwnd)
+        if self.lifecycle.destroyed.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.with_live_shared(false, |shared| {
+            std::mem::replace(&mut shared.need_full_redraw, false)
+        })
     }
 
     /// 重新布局（尺寸变化后调用）。
     pub fn resize(&mut self, tree: &mut UiTree) {
+        if !self.is_live_own() {
+            return;
+        }
         let (w, h) = self.viewport;
         if let Some(soft) = self.soft.as_mut() {
             let rebuilt = soft.resize(w, h);
@@ -1877,6 +3840,9 @@ impl Window {
 
     /// IME 候选窗定位。
     pub fn set_ime_position(&self, x: f32, y: f32) {
+        if !self.is_live_own() {
+            return;
+        }
         // SAFETY：`set_composition_position` 只使用 `hwnd` 与两个坐标值，不持有指针；
         // `hwnd` 由本 `Window` 保证在 `self` 存活期间有效。
         // 违反后果：对已销毁的 HWND 设置 IME 位置会静默失败 —— 候选窗口出现在屏幕角落。
@@ -1885,61 +3851,191 @@ impl Window {
         }
     }
 
-    /// 真正关闭窗口并销毁 HWND。
+    /// 提交一个已验证过身份/坐标空间的 IME 候选点，并记录诊断事实。
+    ///
+    /// `hwnd` 只会是主窗口或当前已应用的原生弹层；调用方负责校验 owner 与
+    /// applied generation。这里再做一次存活检查，避免表面在同一帧内被销毁后
+    /// 继续把候选点钉到失效 HWND。
+    fn submit_ime_target(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
+        if hwnd == self.hwnd && !self.is_live_own() {
+            return;
+        }
+        // SAFETY：`hwnd` 已确认存活；主窗口还有 lifecycle 身份校验，弹层则由
+        // `popup_surface` 唯一持有。函数只读取两个坐标值，不持有裸指针。
+        unsafe {
+            crate::ime::set_composition_position(hwnd, x, y);
+        }
+        self.last_ime_target = Some((hwnd, x, y));
+        self.ime_target_applications = self.ime_target_applications.wrapping_add(1);
+    }
+
+    /// 在原生弹层模式下消费 `NativePopupStack.ime_anchor`。
+    ///
+    /// 关键时序：runtime 是 `after_frame` → `render`，新弹层表面要到 render
+    /// 才创建。若本帧候选 owner 是弹层但表面/id/generation/焦点尚未就绪，
+    /// 必须保留 pending 且不得调用 Host（Host 会消费 pending），下一帧再提交。
+    ///
+    /// P1a 边界：只有 Main 或**当前原生表面**的 owner 会被提交。模态/下层
+    /// Overlay popup 没有原生表面，owner 不是 Main 时只保留 pending，绝不把
+    /// owner-local 坐标投影到主窗口；这类 owner 留待后续 Overlay IME 切片。
+    fn apply_pending_ime_for_native_stack(
+        &mut self,
+        tree: &mut UiTree,
+        host: &mut dyn y901_runtime::Host,
+        dismissed: bool,
+    ) {
+        let snapshot = native_popup_ime_snapshot(tree);
+        let requested: Vec<String> = match &snapshot.plan {
+            NativePopupSyncPlan::ShowStack(target) => {
+                target.layers.iter().map(|layer| layer.id.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let lost_native = self.last_requested_native_popup_ids.as_slice() != requested.as_slice();
+        let transition = dismissed || lost_native;
+
+        // 只有合法 ShowStack 中的顶部 id 才能命中表面表；FailClosed/Modal/
+        // NoSurface 时即使旧表中还有对象，也绝不能把 owner-local 坐标投过去。
+        let ime_popup_entry = match (&snapshot.plan, snapshot.ime_anchor.as_ref()) {
+            (
+                NativePopupSyncPlan::ShowStack(target),
+                Some(PopupImeAnchor {
+                    owner: PopupFocusOwner::Popup(id),
+                    ..
+                }),
+            ) if target.layers.iter().any(|layer| &layer.id == id) => self.popup_surfaces.get(id),
+            _ => None,
+        };
+        let applied = ime_popup_entry.map(|entry| AppliedNativePopupSurface {
+            id: entry.id().to_string(),
+            generation: entry.generation,
+        });
+        let surface_id = ime_popup_entry.map(|entry| entry.id());
+        let surface_alive = ime_popup_entry.is_some_and(|entry| entry.surface.identity_alive());
+        let keyboard_focused = ime_popup_entry.is_some_and(|entry| entry.keyboard_focused());
+
+        let target = plan_popup_ime_target(
+            snapshot.ime_anchor.as_ref(),
+            snapshot.focus_owner.as_ref(),
+            snapshot.generation,
+            applied.as_ref(),
+            surface_id,
+            surface_alive,
+            keyboard_focused,
+        );
+
+        match target {
+            PopupImeTarget::Main { x, y } => {
+                let _ = tree.take_pending_ime();
+                self.submit_ime_target(self.hwnd, x, y);
+            }
+            PopupImeTarget::Popup { id, x, y } => {
+                let hwnd = match self.popup_surfaces.get(&id) {
+                    Some(entry) if entry.surface.identity_alive() => entry.hwnd(),
+                    _ => {
+                        // 计划和表面之间没有消息循环，不应发生；保留 pending。
+                        self.last_requested_native_popup_ids = requested;
+                        return;
+                    }
+                };
+                let _ = tree.take_pending_ime();
+                self.submit_ime_target(hwnd, x, y);
+            }
+            PopupImeTarget::WaitForSurface | PopupImeTarget::WaitForFocus => {
+                // 保留 pending；尤其不能调用 Host，否则 pending 会被提前消费。
+            }
+            PopupImeTarget::Ignore => {
+                if transition {
+                    // 关闭/切换帧不调用 Host：缓存型 Host 会把旧坐标重新提交。
+                    // 若最后一个可见浮层已经关闭，同帧主树新候选是安全的
+                    //（经过 prune 后剩余 pending 只可能来自 Main），可直接提交。
+                    let pending = tree.take_pending_ime();
+                    if !has_visible_popups(tree) {
+                        if let Some(pos) = pending {
+                            self.submit_ime_target(self.hwnd, pos.x, pos.y);
+                        }
+                    }
+                } else if let Some((x, y)) = host.ime_position(tree) {
+                    // 非原生弹层或无候选点的稳定帧保留旧 Host 路径。
+                    self.submit_ime_target(self.hwnd, x, y);
+                }
+            }
+        }
+        self.last_requested_native_popup_ids = requested;
+    }
+
+    /// 真正关闭窗口并销毁 HWND（兼容旧 API）。
     ///
     /// 与"用户点了标题栏 X"的区别（审计 #4）：
     /// - 点 X → `WM_CLOSE` → 只投递 [`y901_runtime::RawEvent::Close`]，**窗口仍然存在**。
-    ///   宿主可以否决（什么都不做），或调用本方法表示同意。
+    ///   Host 由 `on_close_request` 否决或批准；批准后由调用方（或 `Drop` 兜底）
+    ///   在 `run_loop` 返回后销毁窗口。
     /// - 本方法 → `DestroyWindow`：立即销毁，随后 `WM_DESTROY` / `WM_NCDESTROY`
-    ///   照常走清理（子类化撤销、表项移除、`PostQuitMessage`）。
+    ///   照常走清理（表项移除、置位共享 destroyed 标记）。
     ///
-    /// 幂等：HWND 已销毁时 `IsWindow` 返回 0，直接返回（不会二次销毁）。
+    /// 幂等且防复用：先查共享 destroyed 标记；已销毁时**连 `IsWindow` 都不调用**，
+    /// 避免旧 `Window` 对象在 HWND 被系统复用后误销毁新窗口。
     ///
     /// 为什么不能也在 `WM_CLOSE` 里同步销毁：那样宿主"问你确定要退出吗"的对话框会
     /// 在窗口已经消失之后才弹出来 —— 也没法取消。
     pub fn close(&self) {
-        // SAFETY：`IsWindow` 只读；`DestroyWindow` 只接受本线程创建的句柄。
-        // 本 `Window` 独占该句柄，`close` 之后调用方不应继续 `present`/`pump`。
-        unsafe {
-            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.hwnd) == 0 {
-                return;
-            }
-            DestroyWindow(self.hwnd);
+        if let Err(err) = self.try_close() {
+            eprintln!("[y901] Window::close 失败：{err}");
         }
+    }
+
+    /// 可诊断版本的关闭：成功返回 `Ok(())`，系统明确报告窗口仍存活时返回
+    /// `Err`；失败时生命周期与表项保持不变，允许调用方重试或走 Drop 兜底。
+    ///
+    /// 对已销毁的旧对象是幂等空操作。若 HWND 已被复用，只收口本对象的
+    /// 生命周期，不会对复用后的 HWND 调用任何 raw Win32 销毁函数。
+    pub fn try_close(&self) -> Result<(), String> {
+        self.destroy_hwnd("Window::try_close").map(|_| ())
+    }
+
+    /// 销毁并收口生命周期；返回结果区分“已收口”和“身份已不属于本对象”。
+    fn destroy_hwnd(&self, context: &str) -> Result<DestroyHwndOutcome, String> {
+        destroy_window_hwnd(self.hwnd, &self.lifecycle, context)
     }
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
         // 弹层表面依赖主窗口句柄，必须先于主后端与 HWND 释放。
-        self.popup_surface = None;
+        self.discard_native_popup_surfaces();
         // 先释放后端（D3D11 设备 / 交换链 / COM 引用）。
         self.backend = None;
         // **兜底：异常路径下 HWND 可能还在**。
         //
-        // 正常路径：用户关窗 → `WM_DESTROY` → `WM_NCDESTROY`（已销毁）→ `run_loop` 返回 → `Window` drop，
-        // 此时 `IsWindow` 返回 0，**不会重复销毁**。
+        // 正常路径：Host 批准关闭 → `run_loop` 返回 → `Window` drop → `DestroyWindow`；
+        // `WM_NCDESTROY` 之后 `IsWindow` 返回 0，**不会重复销毁**。
         // 异常路径：`run_loop` 返回 `Err`（比如渲染器初始化失败后提前返回）→ 窗口还活着，
         // 不销毁就会**泄漏 HWND + `WindowShared` 表项**（表项靠 `WM_NCDESTROY` 清）。
         //
-        // SAFETY：`DestroyWindow` 要求在**创建该窗口的线程**调用；
-        // `Window` 在它自己那个线程的 `run`/线程函数中 drop，满足该条件。
-        // `IsWindow` 只是只读查询，任何线程都可调。
-        unsafe {
-            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.hwnd) != 0 {
-                let destroyed =
-                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
-                // **仅在模拟失败时打印**：正常路径下不应污染 stderr。
-                // 这行是"兜底真的跑了”的唯一直接证据。
-                if std::env::var_os("Y901_SIMULATE_RENDER_FAIL").is_some() {
-                    eprintln!("[diag] Drop 兜底 DestroyWindow 结果：{destroyed}");
-                }
-                if destroyed == 0 {
-                    eprintln!(
-                        "[y901] Window::drop 兜底 DestroyWindow 失败（hwnd=0x{:X}）",
-                        self.hwnd as isize
-                    );
-                }
+        // 复用与 `close` 相同的身份校验/诊断路径。系统报告窗口仍存活时
+        // 必须保留生命周期与表项，不能把失败伪装成已销毁。
+        let outcome = self.destroy_hwnd("Window::drop");
+        // **仅在模拟失败时打印**：正常路径下不应污染 stderr。
+        // 这行是"兜底真的跑了”的唯一直接证据。
+        if std::env::var_os("Y901_SIMULATE_RENDER_FAIL").is_some() {
+            eprintln!("[diag] Drop 兜底 DestroyWindow 结果：{outcome:?}");
+        }
+        match outcome {
+            Ok(DestroyHwndOutcome::Destroyed) => {}
+            Ok(DestroyHwndOutcome::NotOwned) => {
+                eprintln!(
+                    "[y901] Window::drop 跳过销毁：HWND 身份已不属于本对象（hwnd=0x{:X}, generation={}）",
+                    self.hwnd as isize, self.lifecycle.generation
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[y901] Window::drop 兜底销毁失败（hwnd=0x{:X}, generation={}）：{err}",
+                    self.hwnd as isize, self.lifecycle.generation
+                );
             }
         }
     }
@@ -2021,6 +4117,156 @@ mod repaint_request_tests {
         assert!(!take_full_redraw(hwnd));
 
         test_drop_shared(fake);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_lookup_tests {
+    use super::{
+        cleanup_partial_window, destroy_window_hwnd, take_shared_if_lifecycle, with_own_shared,
+        with_table, DestroyHwndOutcome, WindowLifecycle, WindowShared, TEST_FAIL_NEXT_DESTROY,
+    };
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    static DESTROY_INJECTION_LOCK: Mutex<()> = Mutex::new(());
+
+    fn seed_shared(fake: isize, lifecycle: &Arc<WindowLifecycle>) {
+        with_table(|map| {
+            let mut shared = WindowShared::new();
+            shared.lifecycle = Arc::clone(lifecycle);
+            map.insert(fake, shared);
+        });
+    }
+
+    fn table_lifecycle(fake: isize) -> Option<Arc<WindowLifecycle>> {
+        with_table(|map| map.get(&fake).map(|shared| Arc::clone(&shared.lifecycle)))
+    }
+
+    fn drop_fake(fake: isize) {
+        with_table(|map| {
+            map.remove(&fake);
+        });
+    }
+
+    /// HWND 复用后，旧对象的 Arc 生命周期不能命中新窗口的表项。
+    #[test]
+    fn hwnd_reuse_requires_matching_lifecycle() {
+        let fake = 0x5A5A_usize as isize;
+        let old = Arc::new(WindowLifecycle::new());
+        let new = Arc::new(WindowLifecycle::new());
+        seed_shared(fake, &new);
+        let hwnd = fake as *mut core::ffi::c_void;
+
+        assert_eq!(with_own_shared(hwnd, &old, 0usize, |_| 1), 0);
+        assert_eq!(with_own_shared(hwnd, &new, 0usize, |_| 1), 1);
+        assert!(
+            take_shared_if_lifecycle(hwnd, &old).is_none(),
+            "旧生命周期不得移除新窗口表项"
+        );
+        assert!(with_table(|map| map.contains_key(&fake)));
+        assert!(
+            take_shared_if_lifecycle(hwnd, &new).is_some(),
+            "匹配生命周期才允许认领"
+        );
+        assert!(!with_table(|map| map.contains_key(&fake)));
+    }
+
+    /// 身份不匹配时 `destroy_window_hwnd` 不得触碰 HWND；只能把旧对象
+    /// 标记为 destroyed，并保留新窗口的表项与生命周期。
+    #[test]
+    fn destroy_identity_mismatch_never_touches_reused_hwnd() {
+        let fake = 0x5A5B_usize as isize;
+        let old = Arc::new(WindowLifecycle::new());
+        let new = Arc::new(WindowLifecycle::new());
+        seed_shared(fake, &new);
+        let hwnd = fake as *mut core::ffi::c_void;
+
+        let outcome = destroy_window_hwnd(hwnd, &old, "identity mismatch test");
+        assert_eq!(outcome, Ok(DestroyHwndOutcome::NotOwned));
+        assert!(
+            old.destroyed.load(Ordering::SeqCst),
+            "旧对象必须收口，避免后续 close/drop 再尝试"
+        );
+        assert!(
+            !new.destroyed.load(Ordering::SeqCst),
+            "新窗口生命周期不得被旧对象污染"
+        );
+        let current = table_lifecycle(fake).expect("新窗口表项必须保留");
+        assert!(Arc::ptr_eq(&current, &new));
+        assert_eq!(with_own_shared(hwnd, &new, 0usize, |_| 1), 1);
+
+        drop_fake(fake);
+    }
+
+    /// 建窗失败清理必须按生命周期认领；旧身份不能删除后来者的表项。
+    #[test]
+    fn pending_cleanup_requires_matching_lifecycle() {
+        let fake = 0x5A5C_usize as isize;
+        let old = Arc::new(WindowLifecycle::new());
+        let new = Arc::new(WindowLifecycle::new());
+        seed_shared(fake, &new);
+        let hwnd = fake as *mut core::ffi::c_void;
+
+        cleanup_partial_window(hwnd, &old);
+        assert!(old.destroyed.load(Ordering::SeqCst));
+        assert!(!new.destroyed.load(Ordering::SeqCst));
+        let current = table_lifecycle(fake).expect("旧身份不得移除新表项");
+        assert!(Arc::ptr_eq(&current, &new));
+
+        cleanup_partial_window(hwnd, &new);
+        assert!(new.destroyed.load(Ordering::SeqCst));
+        assert!(
+            !with_table(|map| map.contains_key(&fake)),
+            "匹配身份才允许移除表项"
+        );
+    }
+
+    /// DestroyWindow 失败时，生命周期与表项都必须保留，便于 retry / Drop。
+    #[test]
+    fn close_failure_preserves_lifecycle_and_table() {
+        let _guard = DESTROY_INJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fake = 0x5A5D_usize as isize;
+        let lifecycle = Arc::new(WindowLifecycle::new());
+        seed_shared(fake, &lifecycle);
+        let hwnd = fake as *mut core::ffi::c_void;
+
+        TEST_FAIL_NEXT_DESTROY.store(true, Ordering::SeqCst);
+        let err = destroy_window_hwnd(hwnd, &lifecycle, "close failure test")
+            .expect_err("注入的 DestroyWindow 失败必须返回 Err");
+        assert!(err.contains("模拟 DestroyWindow 失败"));
+        assert!(
+            !lifecycle.destroyed.load(Ordering::SeqCst),
+            "失败时不得把仍存活的窗口标记为已销毁"
+        );
+        let current = table_lifecycle(fake).expect("失败时表项必须保留");
+        assert!(Arc::ptr_eq(&current, &lifecycle));
+        assert!(
+            !TEST_FAIL_NEXT_DESTROY.load(Ordering::SeqCst),
+            "注入标志是一次性的，失败返回时已消费"
+        );
+
+        drop_fake(fake);
+    }
+
+    /// 表项缺失时不能裸调用 DestroyWindow，也不能伪报回收成功。
+    #[test]
+    fn missing_table_is_reported_without_raw_destroy() {
+        let fake = 0x5A5E_usize as isize;
+        let lifecycle = Arc::new(WindowLifecycle::new());
+        let hwnd = fake as *mut core::ffi::c_void;
+
+        let err = destroy_window_hwnd(hwnd, &lifecycle, "missing table test")
+            .expect_err("表项缺失必须返回可诊断错误");
+        assert!(err.contains("表项缺失"), "实得：{err}");
+        assert!(err.contains("未调用 DestroyWindow"), "实得：{err}");
+        assert!(
+            lifecycle.destroyed.load(Ordering::SeqCst),
+            "旧生命周期仍须收口，避免后续对象再尝试"
+        );
+        assert!(!with_table(|map| map.contains_key(&fake)));
     }
 }
 
@@ -2203,11 +4449,27 @@ mod dirty_plan_tests {
 
 impl y901_runtime::EventSource for Window {
     fn poll(&mut self, timeout_ms: u32) -> Vec<y901_runtime::RawEvent> {
+        if !self.is_live_own() {
+            self.lifecycle.destroyed.store(true, Ordering::SeqCst);
+            self.forced_close = true;
+            return vec![y901_runtime::RawEvent::Close];
+        }
         if timeout_ms > 0 {
             let _ = self.wait_message(timeout_ms);
         }
         if !self.pump() {
-            return vec![y901_runtime::RawEvent::Close];
+            // 兼容旧 EventSource 调用方：保留原有关闭事件的观测语义，但
+            // WM_QUIT / 本窗口已销毁都是不可否决的强制终止；`pump()` 已经
+            // 置位 forced_close。先 drain 在遇到退出前已派发到队列的同轮事件，
+            // 再追加 Close，避免旧路径丢输入或丢失终止状态。
+            let mut events = self.drain_events();
+            if !events
+                .iter()
+                .any(|event| matches!(event, y901_runtime::RawEvent::Close))
+            {
+                events.push(y901_runtime::RawEvent::Close);
+            }
+            return events;
         }
         self.drain_events()
     }
@@ -2225,6 +4487,7 @@ impl y901_runtime::EventSource for Window {
 
 impl y901_runtime::Presenter for Window {
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.require_live_own("调整窗口尺寸")?;
         self.viewport = (width.max(1), height.max(1));
         if let Some(soft) = self.soft.as_mut() {
             if soft.resize(width, height) {
@@ -2236,13 +4499,19 @@ impl y901_runtime::Presenter for Window {
     }
 
     fn present(&mut self, pixels: &[u8], width: u32, height: u32) -> Result<(), String> {
+        self.require_live_own("提交像素")?;
         let Some(soft) = self.soft.as_mut() else {
             return Err(
                 "当前为 GPU（D3D11）后端：Presenter 只接受纯 CPU 像素（请用 --force-soft）"
                     .to_string(),
             );
         };
-        let expect = (width as usize) * (height as usize) * 4;
+        let Some(expect) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return Err(format!("像素尺寸溢出：{width}x{height}x4"));
+        };
         if pixels.len() != expect {
             return Err(format!(
                 "像素长度 {} 与 {width}x{height}x4 = {expect} 不符",
@@ -2250,7 +4519,10 @@ impl y901_runtime::Presenter for Window {
             ));
         }
         soft.blit(pixels, width, height);
-        gdi_present(self.hwnd, soft.pixels(), soft.width(), soft.height());
+        if let Err(error) = gdi_present(self.hwnd, soft.pixels(), soft.width(), soft.height()) {
+            crate::window::request_full_redraw(self.hwnd);
+            return Err(format!("软件上屏失败：{error}；已请求整窗重绘"));
+        }
         Ok(())
     }
 }
@@ -2259,49 +4531,289 @@ impl y901_runtime::Presenter for Window {
 ///
 /// 为什么留在这里而不在 `y901-render`：这是 **Windows 的上屏手段**，
 /// 渲染层只负责画像素（`SoftBackend::pixels()`），上屏归各平台。
-pub(crate) fn gdi_present(hwnd: HWND, pixels: &[u8], width: u32, height: u32) {
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetDC, ReleaseDC, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
-    };
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GdiPresentError {
+    /// DC 获取或单次 StretchDIBits 失败；下一帧重试可能恢复。
+    Retryable(String),
+    /// 尺寸、缓冲长度、范围等契约错误；重试不会修复。
+    Fatal(String),
+}
+
+impl GdiPresentError {
+    pub(crate) fn retryable(message: impl Into<String>) -> Self {
+        Self::Retryable(message.into())
+    }
+
+    pub(crate) fn fatal(message: impl Into<String>) -> Self {
+        Self::Fatal(message.into())
+    }
+
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::Retryable(_))
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Retryable(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for GdiPresentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+pub(crate) fn gdi_present(
+    hwnd: HWND,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), GdiPresentError> {
+    let full = [(
+        0,
+        0,
+        width.min(i32::MAX as u32) as i32,
+        height.min(i32::MAX as u32) as i32,
+    )];
+    gdi_present_rects(hwnd, pixels, width, height, &full)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestGdiFailure {
+    GetDc,
+    Stretch,
+    StretchSecond,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GDI_FAILURE: std::cell::Cell<Option<TestGdiFailure>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn inject_test_gdi_failure(failure: TestGdiFailure) {
+    TEST_GDI_FAILURE.with(|slot| slot.set(Some(failure)));
+}
+
+#[cfg(test)]
+fn take_test_gdi_failure(failure: TestGdiFailure) -> bool {
+    TEST_GDI_FAILURE.with(|slot| {
+        if slot.get() == Some(failure) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// 只把指定设备像素矩形从 BGRA 帧缓冲贴到窗口。
+///
+/// 源矩形与目标矩形坐标一致：帧缓冲尺寸等于客户区，不做缩放。
+/// 调用方传入的矩形应已裁剪；这里再裁剪一次，保证越界输入不会变成负宽高。
+/// 返回 `Err` 表示 DC 获取或任一子块上屏失败；调用方必须保留脏区并重试。
+pub(crate) fn gdi_present_rects(
+    hwnd: HWND,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    rects: &[(i32, i32, i32, i32)],
+) -> Result<(), GdiPresentError> {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
     // SAFETY: 在拥有窗口的线程上调用，hwnd 有效；DC 获取后立即释放。
     unsafe {
-        let hdc = GetDC(hwnd);
-        if hdc.is_null() {
-            return;
-        }
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            // 负高度 = 从上到下的 DIB（与我们的行主序一致）
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
+        let hdc = {
+            #[cfg(test)]
+            {
+                if take_test_gdi_failure(TestGdiFailure::GetDc) {
+                    std::ptr::null_mut()
+                } else {
+                    GetDC(hwnd)
+                }
+            }
+            #[cfg(not(test))]
+            {
+                GetDC(hwnd)
+            }
         };
-        // 不静默：返回值是“写入了多少扫描行”，GDI_ERROR 时屏幕会停在旧帧。
-        let dib_ok = StretchDIBits(
-            hdc,
-            0,
-            0,
-            width as i32,
-            height as i32,
-            0,
-            0,
-            width as i32,
-            height as i32,
-            pixels.as_ptr() as *const core::ffi::c_void,
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-        if dib_ok == windows_sys::Win32::Graphics::Gdi::GDI_ERROR {
-            eprintln!("[y901] StretchDIBits 失败：GDI_ERROR（帧未上屏）");
+        if hdc.is_null() {
+            return Err(GdiPresentError::retryable("GetDC 失败：返回空 HDC"));
         }
+        let result = gdi_present_rects_to_dc(hdc, pixels, width, height, rects);
         ReleaseDC(hwnd, hdc);
+        result
     }
+}
+
+fn gdi_present_rects_to_dc(
+    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    rects: &[(i32, i32, i32, i32)],
+) -> Result<(), GdiPresentError> {
+    // 调用方必须传完整帧：每行 `width*4` 字节，总长严格等于 `width*height*4`。
+    use windows_sys::Win32::Graphics::Gdi::{
+        StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    };
+    if width == 0 || height == 0 {
+        return Err(GdiPresentError::fatal(format!(
+            "软件上屏尺寸非法：{width}x{height}（要求宽高均大于 0）"
+        )));
+    }
+    let frame_stride = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| GdiPresentError::fatal(format!("软件上屏帧行宽溢出：width={width}")))?;
+    let frame_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| GdiPresentError::fatal(format!("软件上屏帧长度溢出：{width}x{height}x4")))?;
+    if pixels.len() != frame_len {
+        return Err(GdiPresentError::fatal(format!(
+            "软件上屏像素缓冲长度 {} 与 {width}x{height}x4={frame_len} 不符",
+            pixels.len()
+        )));
+    }
+    #[cfg(test)]
+    let test_stretch_failure = TEST_GDI_FAILURE.with(|slot| {
+        let failure = slot.get();
+        if matches!(
+            failure,
+            Some(TestGdiFailure::Stretch | TestGdiFailure::StretchSecond)
+        ) {
+            slot.set(None);
+            failure
+        } else {
+            None
+        }
+    });
+    let mut packed = Vec::new();
+    #[cfg(test)]
+    let mut stretch_calls = 0u32;
+    // SAFETY: `hdc` 由调用方保证有效；每个子 DIB 的源范围都会先做边界检查。
+    unsafe {
+        let clamped = clamp_dirty_rects(rects, (width, height));
+        for (l, t, r, b) in clamped {
+            let w = r - l;
+            let h = b - t;
+            let Some(byte_offset) = (t as usize)
+                .checked_mul(width as usize)
+                .and_then(|row| row.checked_mul(4))
+                .and_then(|row| {
+                    (l as usize)
+                        .checked_mul(4)
+                        .and_then(|col| row.checked_add(col))
+                })
+            else {
+                return Err(GdiPresentError::fatal(format!(
+                    "StretchDIBits 源偏移溢出：rect={l},{t},{w}x{h}"
+                )));
+            };
+            let Some(row_bytes) = (w as usize).checked_mul(4) else {
+                return Err(GdiPresentError::fatal(format!(
+                    "StretchDIBits 矩形行宽溢出：rect={l},{t},{w}x{h}"
+                )));
+            };
+            let Some(last_row_offset) = (h as usize)
+                .checked_sub(1)
+                .and_then(|rows| rows.checked_mul(frame_stride))
+            else {
+                return Err(GdiPresentError::fatal(format!(
+                    "StretchDIBits 源长度溢出：rect={l},{t},{w}x{h}"
+                )));
+            };
+            let Some(source_end) = byte_offset
+                .checked_add(last_row_offset)
+                .and_then(|end| end.checked_add(row_bytes))
+            else {
+                return Err(GdiPresentError::fatal(format!(
+                    "StretchDIBits 源范围溢出：rect={l},{t},{w}x{h}"
+                )));
+            };
+            if source_end > pixels.len() {
+                return Err(GdiPresentError::fatal(format!(
+                    "StretchDIBits 源范围越界：rect={l},{t},{w}x{h}，buffer={} bytes",
+                    pixels.len()
+                )));
+            }
+            // GDI 从 `biWidth` 推导源行步长；窄矩形直接切整帧缓冲并不连续，
+            // 因此先按行打包成真正的 `w` 宽子 DIB。
+            let full_width_rect = l == 0 && w as u32 == width;
+            let source = if full_width_rect {
+                pixels.as_ptr().add(byte_offset) as *const core::ffi::c_void
+            } else {
+                let Some(packed_len) = row_bytes.checked_mul(h as usize) else {
+                    return Err(GdiPresentError::fatal(format!(
+                        "StretchDIBits 子 DIB 长度溢出：rect={l},{t},{w}x{h}"
+                    )));
+                };
+                packed.clear();
+                if packed.try_reserve(packed_len).is_err() {
+                    return Err(GdiPresentError::fatal(format!(
+                        "StretchDIBits 子 DIB 分配失败：rect={l},{t},{w}x{h}"
+                    )));
+                }
+                for row in 0..h as usize {
+                    let start = byte_offset + row * frame_stride;
+                    let end = start + row_bytes;
+                    // `source_end` 已覆盖最后一行；中间行只会更小。
+                    packed.extend_from_slice(&pixels[start..end]);
+                }
+                packed.as_ptr() as *const core::ffi::c_void
+            };
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                // 负高度 = 从上到下的子 DIB（与我们的行主序一致）
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            #[cfg(test)]
+            let force_gdi_error = match test_stretch_failure {
+                Some(TestGdiFailure::Stretch) => true,
+                Some(TestGdiFailure::StretchSecond) => {
+                    stretch_calls = stretch_calls.saturating_add(1);
+                    stretch_calls == 2
+                }
+                _ => false,
+            };
+            #[cfg(not(test))]
+            let force_gdi_error = false;
+            let dib_ok = if force_gdi_error {
+                windows_sys::Win32::Graphics::Gdi::GDI_ERROR
+            } else {
+                StretchDIBits(
+                    hdc,
+                    l,
+                    t,
+                    w,
+                    h,
+                    0,
+                    0,
+                    w,
+                    h,
+                    source,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
+            };
+            if dib_ok == windows_sys::Win32::Graphics::Gdi::GDI_ERROR || dib_ok == 0 {
+                return Err(GdiPresentError::retryable(format!(
+                    "StretchDIBits 失败：GDI_ERROR/0（rect={l},{t},{w}x{h}）"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2309,6 +4821,395 @@ mod present_sync_tests {
     use super::*;
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn partial_gdi_blit_uses_top_down_source_rows() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
+            ReleaseDC, SelectObject,
+        };
+        const W: usize = 6;
+        const H: usize = 8;
+        let pixel_color = |x: usize, y: usize| -> [u8; 4] {
+            [
+                (32 + y * 16 + x) as u8, // B
+                (24 + y * 16 + x) as u8, // G
+                (16 + y * 16 + x) as u8, // R
+                255,
+            ]
+        };
+        let mut pixels = vec![0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let offset = (y * W + x) * 4;
+                pixels[offset..offset + 4].copy_from_slice(&pixel_color(x, y));
+            }
+        }
+        let expected_colorref = |x: usize, y: usize| -> u32 {
+            let bgra = pixel_color(x, y);
+            (bgra[2] as u32) | ((bgra[1] as u32) << 8) | ((bgra[0] as u32) << 16)
+        };
+
+        // SAFETY: 使用屏幕 DC 创建兼容内存 DC/位图；所有 GDI 对象在本测试内释放。
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null(), "GetDC(screen) 失败");
+            let dc = CreateCompatibleDC(screen);
+            assert!(!dc.is_null(), "CreateCompatibleDC 失败");
+            let bitmap = CreateCompatibleBitmap(screen, W as i32, H as i32);
+            assert!(!bitmap.is_null(), "CreateCompatibleBitmap 失败");
+            let old = SelectObject(dc, bitmap);
+
+            // 两个非对称案例：中间条带验证不能退回 `src_y = t`，贴底条带
+            // 验证不能继续使用会变成 0 的全局 `height - b`。
+            for rect in [(1, 1, 5, 4), (1, 5, 5, 8)] {
+                gdi_present_rects_to_dc(dc, &pixels, W as u32, H as u32, &[rect])
+                    .expect("局部 GDI 上屏");
+                let (l, t, r, b) = rect;
+                for y in t..b {
+                    for x in l..r {
+                        let actual = GetPixel(dc, x, y) & 0x00FF_FFFF;
+                        let expected = expected_colorref(x as usize, y as usize);
+                        assert_eq!(
+                            actual,
+                            expected,
+                            "源坐标错误：目标 ({x},{y}) 应读到源 ({x},{y})，rect={rect:?}，实际 COLORREF=0x{actual:08x}"
+                        );
+                    }
+                }
+            }
+
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+
+    #[test]
+    fn full_width_and_non_contiguous_rects_keep_outside_sentinels() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+            FillRect, GetDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        const W: usize = 8;
+        const H: usize = 8;
+        const SENTINEL_COLORREF: u32 = 0x0033_2211;
+        let pixel_color = |x: usize, y: usize| -> [u8; 4] {
+            [
+                (32 + y * 16 + x) as u8,
+                (24 + y * 16 + x) as u8,
+                (16 + y * 16 + x) as u8,
+                255,
+            ]
+        };
+        let expected_colorref = |x: usize, y: usize| -> u32 {
+            let bgra = pixel_color(x, y);
+            (bgra[2] as u32) | ((bgra[1] as u32) << 8) | ((bgra[0] as u32) << 16)
+        };
+        let mut pixels = vec![0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let offset = (y * W + x) * 4;
+                pixels[offset..offset + 4].copy_from_slice(&pixel_color(x, y));
+            }
+        }
+        let rects = [
+            (0, 1, W as i32, 3),
+            (0, 5, W as i32, 8),
+            (2, 3, 5, 5),
+            (6, 3, 8, 5),
+        ];
+        let written_pixels: usize = rects
+            .iter()
+            .map(|&(l, t, r, b)| ((r - l) as usize) * ((b - t) as usize))
+            .sum();
+        let outside_pixels = W * H - written_pixels;
+        eprintln!(
+            "[win32-soft] 区域统计 written={written_pixels} outside_sentinel={outside_pixels}"
+        );
+        assert_eq!((written_pixels, outside_pixels), (50, 14));
+        let in_rect = |x: i32, y: i32| {
+            rects
+                .iter()
+                .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+        };
+
+        // SAFETY: 使用屏幕 DC 创建兼容内存 DC/位图；所有 GDI 对象在本测试内释放。
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null(), "GetDC(screen) 失败");
+            let dc = CreateCompatibleDC(screen);
+            assert!(!dc.is_null(), "CreateCompatibleDC 失败");
+            let bitmap = CreateCompatibleBitmap(screen, W as i32, H as i32);
+            assert!(!bitmap.is_null(), "CreateCompatibleBitmap 失败");
+            let old = SelectObject(dc, bitmap);
+            let brush = CreateSolidBrush(SENTINEL_COLORREF);
+            assert!(!brush.is_null(), "CreateSolidBrush 失败");
+            let fill_rect = RECT {
+                left: 0,
+                top: 0,
+                right: W as i32,
+                bottom: H as i32,
+            };
+            assert_ne!(FillRect(dc, &fill_rect, brush), 0, "FillRect 失败");
+            DeleteObject(brush);
+
+            gdi_present_rects_to_dc(dc, &pixels, W as u32, H as u32, &rects)
+                .expect("全宽/非连续局部 GDI 上屏");
+
+            for y in 0..H as i32 {
+                for x in 0..W as i32 {
+                    let actual = GetPixel(dc, x, y) & 0x00FF_FFFF;
+                    let expected = if in_rect(x, y) {
+                        expected_colorref(x as usize, y as usize)
+                    } else {
+                        SENTINEL_COLORREF
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "区域外哨兵或局部像素错误：({x},{y}) rects={rects:?}"
+                    );
+                }
+            }
+
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+
+    #[test]
+    fn half_frame_present_keeps_first_rect_and_full_retry_overwrites_it() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+            FillRect, GetDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        const W: usize = 8;
+        const H: usize = 8;
+        const SENTINEL_COLORREF: u32 = 0x0033_2211;
+        let rects = [(1, 1, 5, 4), (3, 5, 7, 8)];
+        let pixel_color = |x: usize, y: usize| -> [u8; 4] {
+            [
+                (40 + y * 13 + x) as u8,
+                (30 + y * 11 + x) as u8,
+                (20 + y * 9 + x) as u8,
+                255,
+            ]
+        };
+        let expected_colorref = |x: usize, y: usize| -> u32 {
+            let bgra = pixel_color(x, y);
+            (bgra[2] as u32) | ((bgra[1] as u32) << 8) | ((bgra[0] as u32) << 16)
+        };
+        let mut pixels = vec![0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let offset = (y * W + x) * 4;
+                pixels[offset..offset + 4].copy_from_slice(&pixel_color(x, y));
+            }
+        }
+
+        // SAFETY: 使用屏幕 DC 创建兼容内存 DC/位图；所有 GDI 对象在本测试内释放。
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null(), "GetDC(screen) 失败");
+            let dc = CreateCompatibleDC(screen);
+            assert!(!dc.is_null(), "CreateCompatibleDC 失败");
+            let bitmap = CreateCompatibleBitmap(screen, W as i32, H as i32);
+            assert!(!bitmap.is_null(), "CreateCompatibleBitmap 失败");
+            let old = SelectObject(dc, bitmap);
+            let brush = CreateSolidBrush(SENTINEL_COLORREF);
+            assert!(!brush.is_null(), "CreateSolidBrush 失败");
+            let fill_rect = RECT {
+                left: 0,
+                top: 0,
+                right: W as i32,
+                bottom: H as i32,
+            };
+            assert_ne!(FillRect(dc, &fill_rect, brush), 0, "FillRect 失败");
+            DeleteObject(brush);
+
+            inject_test_gdi_failure(TestGdiFailure::StretchSecond);
+            let error = gdi_present_rects_to_dc(dc, &pixels, W as u32, H as u32, &rects)
+                .expect_err("第二个子矩形必须失败");
+            assert!(error.message().contains("GDI_ERROR"), "{error}");
+
+            for y in 0..H as i32 {
+                for x in 0..W as i32 {
+                    let actual = GetPixel(dc, x, y) & 0x00FF_FFFF;
+                    let in_first = (1..5).contains(&x) && (1..4).contains(&y);
+                    let expected = if in_first {
+                        expected_colorref(x as usize, y as usize)
+                    } else {
+                        SENTINEL_COLORREF
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "半帧失败后第一个子矩形应已上屏、其余区域保持哨兵：({x},{y})"
+                    );
+                }
+            }
+
+            gdi_present_rects_to_dc(
+                dc,
+                &pixels,
+                W as u32,
+                H as u32,
+                &[(0, 0, W as i32, H as i32)],
+            )
+            .expect("整窗重试必须成功");
+            for y in 0..H {
+                for x in 0..W {
+                    let actual = GetPixel(dc, x as i32, y as i32) & 0x00FF_FFFF;
+                    assert_eq!(
+                        actual,
+                        expected_colorref(x, y),
+                        "整窗重试必须覆盖已上屏的第一个子块：({x},{y})"
+                    );
+                }
+            }
+
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+
+    #[test]
+    fn gdi_blit_rejects_non_exact_frame_buffer_contract() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
+
+        // SAFETY: 只创建内存 DC；契约错误在触碰任何像素/位图之前返回。
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null(), "GetDC(screen) 失败");
+            let dc = CreateCompatibleDC(screen);
+            assert!(!dc.is_null(), "CreateCompatibleDC 失败");
+
+            let short = vec![0u8; 2 * 2 * 4 - 1];
+            let error = gdi_present_rects_to_dc(dc, &short, 2, 2, &[(0, 0, 1, 1)])
+                .expect_err("短缓冲必须拒绝");
+            assert!(
+                error.message().contains("像素缓冲长度"),
+                "错误类型不对：{error}"
+            );
+
+            let extra = vec![0u8; 2 * 2 * 4 + 1];
+            let error = gdi_present_rects_to_dc(dc, &extra, 2, 2, &[(0, 0, 1, 1)])
+                .expect_err("超长缓冲也必须拒绝，不能猜 stride");
+            assert!(
+                error.message().contains("像素缓冲长度"),
+                "错误类型不对：{error}"
+            );
+
+            let error = gdi_present_rects_to_dc(dc, &[], 0, 2, &[]).expect_err("零宽必须拒绝");
+            assert!(
+                error.message().contains("尺寸非法"),
+                "错误类型不对：{error}"
+            );
+
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+
+    #[test]
+    fn soft_backend_partial_gdi_blit_matches_framebuffer_bytes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+            ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        use y901_ui::{Color, Rect, RenderCtx, Size};
+
+        const W: u32 = 6;
+        const H: u32 = 8;
+        let (cw, ch) = crate::backend::font::cell_metrics_for(15.0);
+        let engine = crate::backend::font::TextEngine::new("Segoe UI", 15.0, cw, ch)
+            .expect("DirectWrite 测试字体");
+        let mut soft =
+            y901_render::soft::SoftBackend::new_headless(W, H, Box::new(engine), Size::new(cw, ch))
+                .expect("soft backend");
+        soft.clear();
+        for y in 0..H {
+            for x in 0..W {
+                let b = (32 + y * 16 + x) as f32 / 255.0;
+                let g = (24 + y * 16 + x) as f32 / 255.0;
+                let r = (16 + y * 16 + x) as f32 / 255.0;
+                soft.fill_rect(
+                    Rect::new(x as f32, y as f32, 1.0, 1.0),
+                    Color::rgba(r, g, b, 1.0),
+                );
+            }
+        }
+
+        // SAFETY: 使用屏幕 DC 创建兼容内存 DC/位图；所有 GDI 对象在本测试内释放。
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null(), "GetDC(screen) 失败");
+            let dc = CreateCompatibleDC(screen);
+            assert!(!dc.is_null(), "CreateCompatibleDC 失败");
+            let bitmap = CreateCompatibleBitmap(screen, W as i32, H as i32);
+            assert!(!bitmap.is_null(), "CreateCompatibleBitmap 失败");
+            let old = SelectObject(dc, bitmap);
+
+            gdi_present_rects_to_dc(
+                dc,
+                soft.pixels(),
+                soft.width(),
+                soft.height(),
+                &[(1, 1, 5, 4), (1, 5, 5, 8)],
+            )
+            .expect("SoftBackend 局部 GDI 上屏");
+            SelectObject(dc, old);
+            let mut readback = vec![0u8; W as usize * H as usize * 4];
+            let mut read_bmi: BITMAPINFO = std::mem::zeroed();
+            read_bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: W as i32,
+                biHeight: -(H as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let lines = GetDIBits(
+                dc,
+                bitmap,
+                0,
+                H,
+                readback.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut read_bmi,
+                DIB_RGB_COLORS,
+            );
+            assert_eq!(lines, H as i32, "GetDIBits 未读回完整位图");
+            for (l, t, r, b) in [(1, 1, 5, 4), (1, 5, 5, 8)] {
+                for y in t..b {
+                    for x in l..r {
+                        let offset = ((y as usize) * W as usize + x as usize) * 4;
+                        let actual = &readback[offset..offset + 3];
+                        let expected = &soft.pixels()[offset..offset + 3];
+                        assert_eq!(
+                            actual, expected,
+                            "SoftBackend 与 GDI 局部上屏 BGR 不一致：({x},{y})"
+                        );
+                    }
+                }
+            }
+
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
 
     struct Scene {
         rect: y901_ui::Rect,
@@ -2362,15 +5263,18 @@ mod present_sync_tests {
                 // passed，而它们一个断言都没执行）。写在临时目录的标记文件里，
                 // 门禁启动前删除、跑完数行数 —— 与 `tests/d3d_*.rs` 同一口径。
                 let path = std::env::temp_dir().join("y901-test-skips.txt");
-                if let Ok(mut f) = std::fs::OpenOptions::new()
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&path)
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(f, "SKIP: window sync assertions: no D3D11 device ({e})");
-                }
-                eprintln!("SKIP: no D3D11 device ({e})");
+                    .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+                writeln!(
+                    f,
+                    "SKIP[GPU]: window sync assertions: no D3D11 device ({e})"
+                )
+                .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+                eprintln!("SKIP[GPU]: no D3D11 device ({e})");
                 return None;
             }
         };
@@ -2381,6 +5285,321 @@ mod present_sync_tests {
         tree.invalidate_all();
         window.render(&mut tree);
         Some((window, tree))
+    }
+
+    fn setup_forced_soft() -> (Window, UiTree) {
+        let opts = y901_runtime::Options::new("soft present failure".to_string(), 96, 64);
+        let mut window = Window::create_forced_soft(&opts).expect("forced-soft window");
+        let mut tree = UiTree::new(Box::new(Scene {
+            rect: y901_ui::Rect::ZERO,
+        }));
+        window.resize(&mut tree);
+        tree.invalidate_all();
+        (window, tree)
+    }
+
+    fn assert_window_dc_matches_soft(window: &Window, label: &str) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
+        };
+
+        let (expected, w, h) = window.read_back_pixels().expect("SoftBackend 帧缓冲");
+        assert!(w > 0 && h > 0, "{label}：窗口尺寸非法");
+        let len = w as usize * h as usize * 4;
+        // SAFETY: 在拥有窗口的线程读取客户区；所有 GDI 对象在本函数内释放。
+        unsafe {
+            let screen = GetDC(window.hwnd());
+            assert!(!screen.is_null(), "{label}：GetDC(hwnd) 失败");
+            let dc = CreateCompatibleDC(screen);
+            assert!(!dc.is_null(), "{label}：CreateCompatibleDC 失败");
+            let bitmap = CreateCompatibleBitmap(screen, w as i32, h as i32);
+            assert!(!bitmap.is_null(), "{label}：CreateCompatibleBitmap 失败");
+            let old = SelectObject(dc, bitmap);
+            assert_ne!(
+                BitBlt(dc, 0, 0, w as i32, h as i32, screen, 0, 0, SRCCOPY),
+                0,
+                "{label}：BitBlt 失败"
+            );
+            let mut readback = vec![0u8; len];
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let lines = GetDIBits(
+                dc,
+                bitmap,
+                0,
+                h,
+                readback.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            assert_eq!(lines, h as i32, "{label}：GetDIBits 未读回完整位图");
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(window.hwnd(), screen);
+
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let offset = (y * w as usize + x) * 4;
+                    assert_eq!(
+                        &readback[offset..offset + 3],
+                        &expected[offset..offset + 3],
+                        "{label}：真实窗口 DC 与 SoftBackend BGR 不一致：({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    struct RetryRunHost {
+        hwnd: HWND,
+        idle_calls: u32,
+        injected: bool,
+        close_posted: bool,
+    }
+
+    impl y901_runtime::Host for RetryRunHost {
+        fn idle(&mut self, tree: &mut UiTree) {
+            self.idle_calls = self.idle_calls.saturating_add(1);
+            if !self.injected {
+                self.injected = true;
+                inject_test_gdi_failure(TestGdiFailure::GetDc);
+                return;
+            }
+            // 失败帧的脏区非空；成功重试后 render 会消费脏区，此时才请求关闭。
+            if tree.dirty().is_empty() && !self.close_posted {
+                self.close_posted = true;
+                // SAFETY: hwnd 来自同线程、仍在 run_loop 生命周期内的测试窗口。
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        self.hwnd,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        0,
+                        0,
+                    );
+                }
+            }
+        }
+
+        fn command(&mut self, _tree: &mut UiTree, _command: y901_ui::Command) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn soft_present_failure_is_retryable_and_retries_next_frame() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut window, mut tree) = setup_forced_soft();
+        let _ = window.take_repaint_request();
+        assert!(!window.take_repaint_request(), "注入前不能残留重绘请求");
+
+        inject_test_gdi_failure(TestGdiFailure::GetDc);
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("首次 GetDC 失败必须是可恢复结果，不能退出 runtime");
+        let after = match outcome {
+            y901_runtime::window::RenderOutcome::RetryScheduled { after } => after,
+            other => panic!("GetDC 瞬时失败应调度重试，实际 {other:?}"),
+        };
+        assert!(after >= Duration::from_millis(16));
+        assert!(
+            tree.dirty().is_full(),
+            "上屏失败后必须保留/恢复整窗脏区，实际 {:?}",
+            tree.dirty()
+        );
+        assert!(
+            window.take_repaint_request(),
+            "失败后应同时置位窗口级整窗重绘请求"
+        );
+        assert_eq!(window.soft_present_retry.consecutive_failures, 1);
+        assert_eq!(window.soft_present_retry.retries_scheduled, 1);
+
+        std::thread::sleep(after + Duration::from_millis(1));
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("退避结束后应重试成功");
+        assert_eq!(outcome, y901_runtime::window::RenderOutcome::Presented);
+        assert!(tree.dirty().is_empty());
+        assert_eq!(window.soft_present_retry.consecutive_failures, 0);
+        assert_eq!(window.soft_present_retry.successful_retries, 1);
+        assert_window_dc_matches_soft(&window, "GetDC 重试后");
+
+        let _ = window.take_repaint_request();
+        tree.invalidate_rect(y901_ui::Rect::new(4.0, 4.0, 20.0, 20.0));
+        assert!(!tree.dirty().is_full(), "前提：局部脏区");
+        assert!(!window.take_repaint_request(), "局部注入前请求必须为空");
+        inject_test_gdi_failure(TestGdiFailure::Stretch);
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("StretchDIBits 首次失败必须是可恢复结果");
+        let after = match outcome {
+            y901_runtime::window::RenderOutcome::RetryScheduled { after } => after,
+            other => panic!("局部 Stretch 失败应调度重试，实际 {other:?}"),
+        };
+        assert!(
+            tree.dirty().is_full(),
+            "局部上屏失败也必须升级为整窗重试，避免半帧旧内容"
+        );
+        assert!(window.take_repaint_request());
+
+        std::thread::sleep(after + Duration::from_millis(1));
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("局部失败后的下一帧应重试成功");
+        assert_eq!(outcome, y901_runtime::window::RenderOutcome::Presented);
+        assert!(tree.dirty().is_empty());
+        assert_window_dc_matches_soft(&window, "局部 Stretch 重试后");
+    }
+
+    #[test]
+    fn backend_render_clean_skip_and_pending_retry_outcomes_are_explicit() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut window, mut tree) = setup_forced_soft();
+
+        // 首帧 dirty：Presented；随后 clean 且无 retry：Skipped。
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("首帧 dirty 必须成功");
+        assert_eq!(outcome, y901_runtime::window::RenderOutcome::Presented);
+        assert!(tree.dirty().is_empty());
+
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("clean 帧必须成功");
+        assert_eq!(
+            outcome,
+            y901_runtime::window::RenderOutcome::Skipped,
+            "clean 且无 pending retry 时不得误报 Presented"
+        );
+        assert!(window.soft_present_retry.retry_at.is_none());
+        assert_eq!(window.soft_present_retry.consecutive_failures, 0);
+
+        // 制造 pending retry，然后在不改变 retry 状态的前提下清空树脏区。
+        tree.invalidate_all();
+        inject_test_gdi_failure(TestGdiFailure::GetDc);
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("首次 GetDC 失败必须是可恢复结果");
+        assert!(matches!(
+            outcome,
+            y901_runtime::window::RenderOutcome::RetryScheduled { .. }
+        ));
+        assert!(tree.dirty().is_full());
+        assert!(window.soft_present_retry.retry_at.is_some());
+        {
+            let soft = window.soft.as_mut().expect("forced-soft backend");
+            tree.render(soft);
+        }
+        assert!(tree.dirty().is_empty(), "准备 clean + pending retry 边界");
+
+        // 未到期：RetryScheduled 优先，且不能偷偷补脏。
+        window.soft_present_retry.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("未到期 retry 不是错误");
+        assert!(matches!(
+            outcome,
+            y901_runtime::window::RenderOutcome::RetryScheduled { .. }
+        ));
+        assert!(
+            tree.dirty().is_empty(),
+            "未到期 retry 不得改变调用前 dirty 状态"
+        );
+
+        // 到期后即使树 clean，也必须主动整窗标脏并 Present 成功。
+        window.soft_present_retry.retry_at = Some(Instant::now());
+        let outcome = y901_runtime::window::WindowBackend::render(&mut window, &mut tree)
+            .expect("到期 retry 必须成功");
+        assert_eq!(
+            outcome,
+            y901_runtime::window::RenderOutcome::Presented,
+            "pending retry 到期后 clean 树仍必须强制 Present"
+        );
+        assert!(tree.dirty().is_empty());
+        assert!(window.soft_present_retry.retry_at.is_none());
+        assert_eq!(window.soft_present_retry.successful_retries, 1);
+    }
+
+    #[test]
+    fn soft_present_failures_become_fatal_at_the_explicit_threshold() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut window, mut tree) = setup_forced_soft();
+        for attempt in 1..=MAX_SOFT_PRESENT_RETRIES + 1 {
+            inject_test_gdi_failure(TestGdiFailure::Stretch);
+            let result = y901_runtime::window::WindowBackend::render(&mut window, &mut tree);
+            if attempt <= MAX_SOFT_PRESENT_RETRIES {
+                let after = match result.expect("阈值前的失败必须可恢复") {
+                    y901_runtime::window::RenderOutcome::RetryScheduled { after } => after,
+                    other => panic!("第 {attempt} 次失败应调度重试，实际 {other:?}"),
+                };
+                std::thread::sleep(after + Duration::from_millis(1));
+            } else {
+                let error = result.expect_err("超过阈值的连续失败必须致命");
+                assert!(
+                    error.contains("连续失败") && error.contains("GDI_ERROR"),
+                    "致命错误必须保留阈值与 GDI 原因：{error}"
+                );
+            }
+        }
+        assert_eq!(
+            window.soft_present_retry.consecutive_failures,
+            MAX_SOFT_PRESENT_RETRIES + 1
+        );
+    }
+
+    #[test]
+    fn soft_present_retry_backoff_is_finite_and_exponential() {
+        assert_eq!(
+            [
+                soft_present_retry_delay(1),
+                soft_present_retry_delay(2),
+                soft_present_retry_delay(3),
+            ],
+            [
+                Duration::from_millis(16),
+                Duration::from_millis(32),
+                Duration::from_millis(64),
+            ]
+        );
+        let retry = SoftPresentRetry {
+            retry_at: Some(Instant::now() + Duration::from_millis(200)),
+            ..SoftPresentRetry::default()
+        };
+        let cap = retry.wait_cap_ms().expect("退避期间必须有等待上限");
+        assert!(
+            (1..=200).contains(&cap),
+            "等待上限必须有限且不超过剩余退避：{cap}ms"
+        );
+    }
+
+    #[test]
+    fn run_loop_does_not_exit_on_transient_present_failure() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut window, mut tree) = setup_forced_soft();
+        let _ = window.take_repaint_request();
+        assert!(!window.take_repaint_request());
+        let mut host = RetryRunHost {
+            hwnd: window.hwnd(),
+            idle_calls: 0,
+            injected: false,
+            close_posted: false,
+        };
+
+        y901_runtime::runtime::run_loop(&mut window, &mut tree, &mut host)
+            .expect("瞬态上屏失败不得让 run_loop 退出");
+
+        assert!(host.close_posted, "测试必须在成功重试后请求关闭");
+        assert!(host.idle_calls >= 3);
+        assert_eq!(window.soft_present_retry.successful_retries, 1);
+        assert_eq!(window.soft_present_retry.retries_scheduled, 1);
+        assert_eq!(window.soft_present_retry.repaint_requests_consumed, 1);
+        assert!(
+            !window.take_repaint_request(),
+            "失败帧之后的整窗重绘请求必须已被 after_frame 消费"
+        );
+        assert_window_dc_matches_soft(&window, "run_loop 重试后");
     }
 
     #[test]
@@ -2491,15 +5710,15 @@ mod device_rebuild_image_tests {
 
     fn skip_no_d3d(reason: &str) {
         let path = std::env::temp_dir().join("y901-test-skips.txt");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "SKIP: device rebuild image: {reason}");
-        }
-        eprintln!("SKIP: device rebuild image: {reason}");
+            .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+        writeln!(f, "SKIP[GPU]: device rebuild image: {reason}")
+            .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+        eprintln!("SKIP[GPU]: device rebuild image: {reason}");
     }
 
     fn snapshot_green_pixel(
@@ -2508,7 +5727,9 @@ mod device_rebuild_image_tests {
     ) -> Result<(u8, u8, u8), String> {
         tree.invalidate_all();
         window.request_snapshot();
-        window.render_inner(tree, 1)?;
+        window
+            .render_inner(tree, 1)
+            .map_err(|error| error.to_string())?;
         let (pixels, w, h) = window
             .take_snapshot()
             .ok_or_else(|| "渲染成功但没有产生快照".to_string())?;
@@ -2644,14 +5865,27 @@ mod device_rebuild_image_tests {
 use y901_runtime::window::RenderOutcome;
 
 impl y901_runtime::window::WindowBackend for Window {
+    fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
+        Window::set_fullscreen(self, on)
+    }
+
+    fn debug_waker(&self) -> Option<std::sync::Arc<dyn y901_runtime::Waker>> {
+        Some(<Self as y901_runtime::EventSource>::waker(self))
+    }
+
     /// 先泵一次消息；没有事件且允许等待时，才真的睡一次。
     ///
     /// 这与旧循环的“事件 → 处理 → 空闲时 `wait_message`”等价：
     /// `run_loop` 在上一帧有工作时传 `wait_ms = 0`，因此不会在忙时睡眠。
     fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>> {
+        if !self.is_live_own() {
+            self.lifecycle.destroyed.store(true, Ordering::SeqCst);
+            self.forced_close = true;
+            return Some(Vec::new());
+        }
         // 全屏下的 Esc：`wndproc` 只能置标志，在这里（`&mut self`）执行切换。
         // 放在 `pump` 之前：切换应在本次事件交付前完成。
-        let want_exit_fs = with_shared(self.hwnd, false, |shared| {
+        let want_exit_fs = self.with_live_shared(false, |shared| {
             std::mem::replace(&mut shared.want_exit_fs, false)
         });
         if want_exit_fs && self.fullscreen {
@@ -2660,8 +5894,16 @@ impl y901_runtime::window::WindowBackend for Window {
             }
         }
         if !self.pump() {
-            return None;
+            // `WM_QUIT` / 本窗口销毁可能与本轮普通消息一起到达；`pump()` 已置位
+            // forced_close。
+            // 即使窗口已不可恢复，已经派发到队列的输入/最终会话通知也必须
+            // 交给 runtime 处理。
+            return Some(self.drain_events());
         }
+        let wait_ms = self
+            .soft_present_retry
+            .wait_cap_ms()
+            .map_or(wait_ms, |retry_ms| wait_ms.min(retry_ms));
         let mut evs = self.drain_events();
         for e in &evs {
             if let RawEvent::SetCursor { x, y } = e {
@@ -2671,7 +5913,7 @@ impl y901_runtime::window::WindowBackend for Window {
         if evs.is_empty() && wait_ms > 0 {
             let _ = self.wait_message(wait_ms);
             if !self.pump() {
-                return None;
+                return Some(self.drain_events());
             }
             evs = self.drain_events();
             for e in &evs {
@@ -2681,6 +5923,10 @@ impl y901_runtime::window::WindowBackend for Window {
             }
         }
         Some(evs)
+    }
+
+    fn take_forced_close(&mut self) -> bool {
+        std::mem::take(&mut self.forced_close)
     }
 
     fn viewport(&self) -> (u32, u32) {
@@ -2719,16 +5965,9 @@ impl y901_runtime::window::WindowBackend for Window {
             return Err("模拟 render 失败（Y901_SIMULATE_RENDER_FAIL）".to_string());
         }
 
-        // 这里只生成 outcome；实际 skip 与 Present 在 `render_inner` 内。
-        let had_dirty = !tree.dirty().is_empty();
-        // **上屏失败从这里向上传播**：`run_loop` 会收到 `Err` 并退出，
-        // 而不是在一个"永远没画出来"的窗口里无限循环。
-        self.render_inner(tree, 1)?;
-        Ok(if had_dirty {
-            RenderOutcome::Presented
-        } else {
-            RenderOutcome::Skipped
-        })
+        // 瞬态上屏失败在 `render_with_policy` 内部转为 RetryScheduled；
+        // 只有连续失败超过明确阈值或遇到不可恢复错误才返回 Err。
+        self.render_with_policy(tree, 1)
     }
 
     fn set_theme(&mut self, theme: y901_ui::theme::Theme) -> Result<(), String> {
@@ -2745,14 +5984,35 @@ impl y901_runtime::window::WindowBackend for Window {
     /// 因为快照必须拿到一帧**完整**的像素。这个调用改变了 `tree` 的脏区状态，
     /// 所以它不能放在渲染之后。
     fn after_frame(&mut self, tree: &mut UiTree, host: &mut dyn y901_runtime::Host) {
-        let dismiss_native_popups = with_shared(self.hwnd, false, |shared| {
+        if !self.is_live_own() {
+            return;
+        }
+        // after_frame 是正常 runtime 的帧边界。树级 Lost 必须先于平台 pending
+        // 和 close_native_popups 收口：先释放 OS capture/ack epoch，控件才
+        // 能收到恰好一次 pointer_capture_lost；随后关闭路径看到 capture
+        // 已空，不会重复回调。
+        let stack = tree.native_popup_stack();
+        let _ = self.reconcile_native_popup_pointer_capture_loss(tree, stack.as_ref());
+        // 平台收回捕获/应用失焦不能跨帧悬挂。必须先于关闭原生弹层消费：
+        // 树内 capture 仍在时由这里调用控件的一次 `pointer_capture_lost`；
+        // 若随后关闭弹层，关闭路径看到 capture 已清空，不会重复回调。
+        if take_pointer_capture_lost(self.hwnd) && tree.notify_pointer_capture_lost() {
+            // `pointer_capture_lost` 没有 EventCtx，控件无法自行标脏；
+            // 拖拽高亮/游标可能已经改变，平台取消手势必须补一帧整窗重绘。
+            tree.invalidate_all();
+        }
+        let dismiss_native_popups = self.with_live_shared(false, |shared| {
             std::mem::replace(&mut shared.dismiss_native_popups, false)
         });
-        if dismiss_native_popups {
-            tree.close_native_popups();
-        }
-        if let Some((x, y)) = host.ime_position(tree) {
-            self.set_ime_position(x, y);
+        let dismissed = dismiss_native_popups && tree.close_native_popups() > 0;
+        if tree.popup_hosting() == PopupHosting::NativeWhenClipped {
+            self.apply_pending_ime_for_native_stack(tree, host, dismissed);
+        } else {
+            // 非原生宿主没有 owner-local 坐标空间，保持旧 Host 路径。
+            self.last_requested_native_popup_ids.clear();
+            if let Some((x, y)) = host.ime_position(tree) {
+                self.submit_ime_target(self.hwnd, x, y);
+            }
         }
         if let Some(font) = host.take_font_request() {
             match Window::set_font(self, &font) {
@@ -2766,7 +6026,7 @@ impl y901_runtime::window::WindowBackend for Window {
         // ---- **DPI 变化消费**（WM_DPICHANGED 写入的标记）----
         //
         // `take()` 后置 None → **只在真正变化的那一帧重建**，不会每帧重建。
-        let pending_dpi = with_shared(self.hwnd, None, |s| s.pending_dpi.take());
+        let pending_dpi = self.with_live_shared(None, |s| s.pending_dpi.take());
         if let Some(dpi) = pending_dpi {
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             // 复用 `apply_dpi`（与 ShowWindow 后的首次校准同一条路径）。
@@ -2781,6 +6041,12 @@ impl y901_runtime::window::WindowBackend for Window {
             }
         }
         if self.take_repaint_request() {
+            if self.soft_present_retry.consecutive_failures > 0 {
+                self.soft_present_retry.repaint_requests_consumed = self
+                    .soft_present_retry
+                    .repaint_requests_consumed
+                    .saturating_add(1);
+            }
             tree.invalidate_all();
         }
         if let Some(pos) = self.pending_cursor.take() {
@@ -2822,6 +6088,22 @@ impl y901_runtime::window::WindowBackend for Window {
         }
     }
 
+    /// 调试 probe 的按需统计：D3D11 与 forced-soft 两条路径各自设置覆盖位。
+    ///
+    /// 返回 `true` 只表示本窗口有一条活跃渲染路径可供采样；真正是否有
+    /// 后端阶段数据仍由 `take_render_stats()` 的三态口径决定。
+    fn set_forced_render_stats(&mut self, enabled: bool) -> bool {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.set_stats_forced(enabled);
+            return true;
+        }
+        if self.soft.is_some() {
+            self.soft_stats.set_forced(enabled);
+            return true;
+        }
+        false
+    }
+
     /// 取走后端本帧统计（取走语义；未接入/关闭统计时 `None`）。
     fn take_render_stats(&mut self) -> Option<y901_runtime::render_stats::RenderStats> {
         match self.backend.as_mut() {
@@ -2833,74 +6115,271 @@ impl y901_runtime::window::WindowBackend for Window {
 
 #[cfg(feature = "a11y")]
 impl Window {
-    /// 推无障碍树 + 回派读屏器动作。
+    const POPUP_A11Y_FALLBACK_LABEL: &'static str = "Popup";
+
+    /// 推主窗口与所有原生弹层的无障碍树，并回派读屏器动作。
     ///
-    /// 动作回派用**本帧的** [`y901_a11y::NodeIdMap`] 把 AccessKit 的 `NodeId`
-    /// 反查成 Y901 节点 id；焦点动作走 `UiTree::set_focus`，其余动作交给
-    /// [`y901_a11y::route_action`] 转换成控件动作。
+    /// `snapshot()` 只取一次。原生弹层先准备并推送自己的 surface-local 子树；
+    /// **只有推送成功的 id** 才从主窗口树里移除。快照缺失、矩形非法、rebase
+    /// 失败或推送失败时，弹层子树仍留在主树，作为读屏器降级路径。
+    ///
+    /// 动作回派使用各根**最近一次推送的** [`y901_a11y::NodeIdMap`]；焦点动作走
+    /// `UiTree::set_focus`，其余动作交给 [`y901_a11y::route_action`] 转换成控件动作。
     ///
     /// 为什么必须用映射表而不是"前序遍历序号"：`NodeId` 现在是 Y901 节点 id 的
     /// **稳定哈希**（跨帧不变），而序号会随"删掉一行"整体前移 —— 读屏器的动作是
     /// **异步**到达的，按序号反查就会点到邻居身上（审计 #6 的原始症状）。
     /// 用表还有一个好处：**已删除节点**的动作查不到 → 显式丢弃，不会误路由。
     fn pump_a11y(&mut self, tree: &mut UiTree) {
-        let Some(bridge) = self.a11y.as_mut() else {
+        let active_popup_ids: Vec<String> = self
+            .popup_surfaces
+            .entries
+            .iter()
+            .filter(|entry| entry.surface.a11y_active())
+            .map(|entry| entry.id().to_string())
+            .collect();
+        if self.a11y.is_none() && active_popup_ids.is_empty() {
             return;
-        };
-        let (mut update, node_ids) = y901_a11y::to_tree_update_with_map(tree.snapshot());
-        // **根节点（窗口）也要有名字**：读屏器进入应用时先念它，空名字只会念"分组"。
-        // 名字来源就是窗口标题 —— 每个窗口都有，且正是用户看到的标题栏文字。
-        if let Some(root) = update
-            .nodes
-            .iter_mut()
-            .find(|(id, _)| Some(*id) == update.tree.as_ref().map(|t| t.root))
-            .map(|(_, n)| n)
+        }
+
+        // 每帧只快照一次：主窗口和所有弹层都从同一帧的语义树拆出，
+        // 避免各自重走 Widget::semantics() 后得到不同 revision。
+        let snapshot = tree.snapshot();
+
+        // 先在快照上准备并提交独立根。`push_a11y` 成功后才把 id 记入
+        // committed；若快照缺失、几何无效或推送失败，主树会保留该子树。
+        let mut committed_popup_ids = Vec::new();
+        for PreparedPopupA11y {
+            id,
+            update,
+            node_ids,
+        } in prepare_popup_a11y_updates(&snapshot, &active_popup_ids)
         {
-            if root.label().is_none() {
-                root.set_label(self.a11y_window_name.clone());
+            let committed = self
+                .popup_surfaces
+                .get_mut(&id)
+                .is_some_and(|entry| entry.surface.push_a11y(update, node_ids));
+            if committed {
+                committed_popup_ids.push(id);
             }
         }
-        bridge.push(update);
-        // 记住本帧映射：动作可能下一帧才到，但那时树已经变了，
-        // 用**最近一次推送**的映射才是"用户看到的那棵树"。
-        self.a11y_node_ids = node_ids;
-        while let Some(req) = bridge.poll_action() {
-            let Some(id) = self
-                .a11y_node_ids
-                .y901_of(req.target_node)
-                .map(|id| id.to_string())
-            else {
-                // 节点已不在树里：**丢弃并按进程只告警一次**。
-                // 静默丢弃会让人以为"读屏器不工作"；每次都打会刷屏。
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "[y901] 无障碍动作指向已不存在的节点（AccessKit id {:?}），已丢弃",
-                        req.target_node
-                    );
+
+        let (main_root, _) = y901_a11y::split_root_popup_subtrees(snapshot, &committed_popup_ids);
+
+        let mut main_actions = Vec::new();
+        if let Some(bridge) = self.a11y.as_mut() {
+            let (mut update, node_ids) = y901_a11y::to_tree_update_with_map(main_root);
+            // 根节点（窗口）也要有名字：读屏器进入应用时先念它。
+            // 名字来源就是窗口标题，固定且不拼接控件内容。
+            y901_a11y::ensure_update_root_label(&mut update, &self.a11y_window_name);
+            bridge.push(update);
+            // 记住本帧映射：动作可能下一帧才到，但那时树已经变了，
+            // 用最近一次推送的映射才是“用户看到的那棵树”。
+            self.a11y_node_ids = node_ids;
+            while let Some(request) = bridge.poll_action() {
+                main_actions.push(request);
+            }
+        }
+        for request in &main_actions {
+            match y901_a11y::dispatch_action_request(tree, &self.a11y_node_ids, request) {
+                y901_a11y::A11yActionOutcome::NodeGone => {
+                    warn_stale_a11y_action("主窗口", request.target_node);
                 }
+                y901_a11y::A11yActionOutcome::Applied
+                | y901_a11y::A11yActionOutcome::Ignored
+                | y901_a11y::A11yActionOutcome::Unsupported => {}
+            }
+        }
+
+        // UIA 回调可能来自其它线程；只有这里（窗口主线程）才应用动作。
+        for entry in &mut self.popup_surfaces.entries {
+            let actions = entry.surface.take_a11y_actions();
+            if actions.is_empty() {
+                continue;
+            }
+            let Some(map) = entry.surface.a11y_node_ids() else {
                 continue;
             };
-            match y901_a11y::route_action(req.action, req.data.as_ref()) {
-                Some(y901_a11y::A11yDispatch::Focus) => {
-                    if let Some(target) = tree.a11y_focus_target(&id) {
-                        tree.set_focus(Some(target));
+            for request in &actions {
+                match y901_a11y::dispatch_action_request(tree, map, request) {
+                    y901_a11y::A11yActionOutcome::NodeGone => {
+                        warn_stale_a11y_action(entry.id(), request.target_node);
                     }
+                    y901_a11y::A11yActionOutcome::Applied
+                    | y901_a11y::A11yActionOutcome::Ignored
+                    | y901_a11y::A11yActionOutcome::Unsupported => {}
                 }
-                Some(y901_a11y::A11yDispatch::Blur) => {
-                    if let Some(target) = tree.a11y_focus_target(&id) {
-                        if tree.focus() == Some(target.as_str()) {
-                            tree.set_focus(None);
-                        }
-                    }
-                }
-                Some(y901_a11y::A11yDispatch::Event(event)) => {
-                    tree.dispatch_to(&id, &event);
-                }
-                None => {}
             }
         }
+    }
+}
+
+#[cfg(feature = "a11y")]
+struct PreparedPopupA11y {
+    id: String,
+    update: y901_a11y::accesskit::TreeUpdate,
+    node_ids: y901_a11y::platform::NodeIdMap,
+}
+
+/// 从同一帧快照中为候选弹层准备 surface-local UIA 更新。
+///
+/// 这里只做事务式准备，不碰表面生命周期。调用方必须在 `push_a11y` 返回
+/// `true` 后才把该 id 从主树过滤；任何一步失败都让调用方保留主树降级。
+#[cfg(feature = "a11y")]
+fn prepare_popup_a11y_updates(
+    snapshot: &y901_ui::NodeInfo,
+    candidate_ids: &[String],
+) -> Vec<PreparedPopupA11y> {
+    candidate_ids
+        .iter()
+        .filter_map(|id| {
+            let Some(mut popup_root) = snapshot
+                .children
+                .iter()
+                .find(|child| child.id == *id)
+                .cloned()
+            else {
+                warn_missing_popup_a11y_snapshot(id);
+                return None;
+            };
+            let origin = popup_root.rect;
+            if !y901_a11y::rebase_subtree_to_surface(&mut popup_root, origin) {
+                warn_invalid_popup_a11y_bounds(id);
+                return None;
+            }
+            let (mut update, node_ids) = y901_a11y::to_tree_update_with_map(popup_root);
+            y901_a11y::ensure_update_root_label(&mut update, Window::POPUP_A11Y_FALLBACK_LABEL);
+            Some(PreparedPopupA11y {
+                id: id.clone(),
+                update,
+                node_ids,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "a11y")]
+fn warn_stale_a11y_action(source: &str, node: y901_a11y::accesskit::NodeId) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[y901] {source} 的无障碍动作指向已不存在的节点（AccessKit id {node:?}），已丢弃"
+        );
+    }
+}
+
+#[cfg(feature = "a11y")]
+fn warn_missing_popup_a11y_snapshot(id: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[y901] 原生弹层 {id} 在本帧语义快照中缺失，已保留主窗口 UIA 降级路径；原生表面继续运行"
+        );
+    }
+}
+
+#[cfg(feature = "a11y")]
+fn warn_invalid_popup_a11y_bounds(id: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[y901] 原生弹层 {id} 的无障碍边界不是有限 surface-local 坐标，已跳过本次 UIA 更新；原生表面继续运行"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "a11y"))]
+mod popup_a11y_fallback_tests {
+    use super::{prepare_popup_a11y_updates, PreparedPopupA11y};
+    use y901_ui::{NodeInfo, Rect, Role as UiRole, Semantics};
+
+    fn node(id: &str, role: &'static str, rect: Rect) -> NodeInfo {
+        NodeInfo {
+            id: id.to_string(),
+            role: UiRole(role),
+            rect,
+            focused: false,
+            semantics: Semantics::default().exposed(true),
+            active_descendant: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn snapshot(popup_rect: Rect, item_rect: Rect) -> NodeInfo {
+        let mut root = node("root", "window", Rect::new(0.0, 0.0, 640.0, 480.0));
+        let mut menu = node("menu", "menu", popup_rect);
+        menu.children
+            .push(node("menu#item0", "menu_item", item_rect));
+        root.children.push(menu);
+        root
+    }
+
+    fn prepared_ids(prepared: &[PreparedPopupA11y]) -> Vec<String> {
+        prepared.iter().map(|popup| popup.id.clone()).collect()
+    }
+
+    #[test]
+    fn invalid_popup_origin_keeps_popup_in_main_tree() {
+        let root = snapshot(
+            Rect::new(f32::NAN, 200.0, 120.0, 40.0),
+            Rect::new(310.0, 210.0, 100.0, 20.0),
+        );
+        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        assert!(prepared.is_empty(), "非有限 origin 不得生成独立弹层更新");
+
+        let (main, popups) = y901_a11y::split_root_popup_subtrees(root, &prepared_ids(&prepared));
+        assert!(popups.is_empty());
+        assert!(main.find("menu").is_some(), "rebase 失败时弹层必须留在主树");
+        assert!(main.find("menu#item0").is_some());
+    }
+
+    #[test]
+    fn invalid_child_geometry_keeps_popup_in_main_tree() {
+        let root = snapshot(
+            Rect::new(300.0, 200.0, 120.0, 40.0),
+            Rect::new(310.0, 210.0, f32::INFINITY, 20.0),
+        );
+        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        assert!(prepared.is_empty(), "子树任一非法坐标都不得发布独立弹层根");
+
+        let (main, _) = y901_a11y::split_root_popup_subtrees(root, &prepared_ids(&prepared));
+        assert!(main.find("menu").is_some());
+        assert!(main.find("menu#item0").is_some());
+    }
+
+    #[test]
+    fn prepared_popup_is_only_removed_after_successful_commit() {
+        let root = snapshot(
+            Rect::new(300.0, 200.0, 120.0, 40.0),
+            Rect::new(310.0, 210.0, 100.0, 20.0),
+        );
+        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        assert_eq!(prepared.len(), 1);
+
+        // 模拟 `push_a11y` 失败：没有 committed id，主树仍保留完整弹层子树。
+        let (main, popups) = y901_a11y::split_root_popup_subtrees(root, &[]);
+        assert!(popups.is_empty());
+        assert!(main.find("menu").is_some());
+        assert!(main.find("menu#item0").is_some());
+    }
+
+    #[test]
+    fn committed_popup_is_removed_from_main_tree() {
+        let root = snapshot(
+            Rect::new(300.0, 200.0, 120.0, 40.0),
+            Rect::new(310.0, 210.0, 100.0, 20.0),
+        );
+        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        assert_eq!(prepared.len(), 1);
+        assert!(
+            prepared[0].node_ids.accesskit_of("menu#item0").is_some(),
+            "独立根更新必须包含弹层子项"
+        );
+
+        let (main, popups) = y901_a11y::split_root_popup_subtrees(root, &prepared_ids(&prepared));
+        assert_eq!(popups.len(), 1);
+        assert!(main.find("menu").is_none(), "已提交独立根的弹层不得重复");
+        assert!(main.find("menu#item0").is_none());
     }
 }
 
@@ -2978,7 +6457,7 @@ mod scale_from_dpi_tests {
 
 #[cfg(test)]
 mod dirty_stats_tests {
-    use super::dirty_stats;
+    use super::{backend_dirty_plan, clamp_dirty_rects, dirty_stats};
 
     #[test]
     fn full_frame_counts_one_rect_and_whole_viewport() {
@@ -3010,7 +6489,557 @@ mod dirty_stats_tests {
     }
 
     #[test]
+    fn extreme_rect_coordinates_do_not_overflow_i32() {
+        let list = [(i32::MIN, i32::MIN, i32::MAX, i32::MAX)];
+        let expected = (u32::MAX as u64) * (u32::MAX as u64);
+        assert_eq!(
+            dirty_stats(Some(&list), false, (u32::MAX, u32::MAX)),
+            (1, expected)
+        );
+    }
+
+    #[test]
+    fn area_sum_saturates_at_u64_max() {
+        let list = [
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+        ];
+        assert_eq!(
+            dirty_stats(Some(&list), false, (u32::MAX, u32::MAX)),
+            (2, u64::MAX)
+        );
+    }
+
+    #[test]
+    fn full_frame_area_uses_u128_before_clamping() {
+        let expected = (u32::MAX as u64) * (u32::MAX as u64);
+        assert_eq!(dirty_stats(None, true, (u32::MAX, u32::MAX)), (1, expected));
+    }
+
+    #[test]
     fn empty_list_is_zero() {
         assert_eq!(dirty_stats(Some(&[]), false, (10, 10)), (0, 0));
+    }
+
+    #[test]
+    fn d3d_plan_and_stats_consume_the_same_clamped_rects() {
+        let raw = Some(vec![
+            (-4, -3, 4, 5), // 负坐标：裁成 (0,0,4,5)
+            (6, 6, 20, 20), // 超 viewport：裁成 (6,6,8,8)
+            (2, 2, 2, 8),   // 零宽
+            (0, 7, 5, 7),   // 零高
+            (9, 9, 20, 20), // 完全在 viewport 外
+            (0, 0, 3, 3),   // 正常局部块
+        ]);
+        let (bounds, stats) = backend_dirty_plan(raw, false, (8, 8));
+        assert_eq!(
+            bounds,
+            Some(vec![(0, 0, 4, 5), (6, 6, 8, 8), (0, 0, 3, 3)]),
+            "零宽/零高/完全裁掉的矩形不得进入 set_dirty_bounds"
+        );
+        assert_eq!(stats, (3, 20 + 4 + 9));
+        assert_eq!(
+            clamp_dirty_rects(
+                &[(-4, -3, 4, 5), (6, 6, 20, 20), (2, 2, 2, 8), (0, 7, 5, 7)],
+                (8, 8)
+            ),
+            vec![(0, 0, 4, 5), (6, 6, 8, 8)],
+            "统计输入与实际 bounds 必须来自同一裁剪函数"
+        );
+    }
+
+    #[test]
+    fn d3d_plan_zero_viewport_and_full_path_are_consistent() {
+        let raw = Some(vec![(0, 0, 10, 10)]);
+        let (bounds, stats) = backend_dirty_plan(raw, false, (0, 0));
+        assert_eq!(bounds, Some(Vec::new()));
+        assert_eq!(stats, (0, 0), "零视口不能把裁掉的部分算成受损像素");
+
+        let (bounds, stats) = backend_dirty_plan(None, true, (0, 0));
+        assert_eq!(bounds, None);
+        assert_eq!(stats, (1, 0));
+
+        let (bounds, stats) = backend_dirty_plan(Some(vec![(0, 0, 3, 3)]), true, (8, 8));
+        assert_eq!(bounds, None);
+        assert_eq!(stats, (1, 64), "full 必须以整窗面积报告");
+    }
+}
+
+#[cfg(test)]
+mod native_popup_adapter_tests {
+    use super::{
+        classify_native_popup_focus_sync, native_layer_ids_from_stack, plan_external_loss_rebuild,
+        plan_native_popup_stack, plan_popup_ime_target, AppliedNativePopupSurface,
+        ExternalLossAction, NativePopupFocusSyncOutcome, NativePopupStackTarget,
+        NativePopupSyncPlan, PopupImeTarget,
+    };
+    use crate::popup_surface::PopupFocusSyncError;
+    use y901_ui::{
+        NativePopupLayer, NativePopupStack, PopupFocusOwner, PopupImeAnchor, PopupPointerOwner,
+        Rect,
+    };
+
+    fn test_stack(generation: u64, modal_present: bool, ids: &[&str]) -> NativePopupStack {
+        test_stack_with_native(generation, modal_present, ids, Some(0))
+    }
+
+    fn test_stack_with_native(
+        generation: u64,
+        modal_present: bool,
+        ids: &[&str],
+        native_start: Option<usize>,
+    ) -> NativePopupStack {
+        NativePopupStack {
+            generation,
+            layers: ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| NativePopupLayer {
+                    id: (*id).to_string(),
+                    rect: Rect::new(20.0 + index as f32, 30.0, 120.0, 80.0),
+                    anchor: Rect::new(40.0, 100.0, 20.0, 10.0),
+                    z_index: index as u32,
+                    modal: modal_present && index + 1 == ids.len(),
+                    wants_focus: false,
+                    native: !modal_present && native_start.is_some_and(|start| index >= start),
+                })
+                .collect(),
+            focus_owner: PopupFocusOwner::Main,
+            pointer_owner: PopupPointerOwner::Main,
+            ime_anchor: None,
+            modal_present,
+        }
+    }
+
+    fn desired_stack(plan: NativePopupSyncPlan) -> NativePopupStackTarget {
+        match plan {
+            NativePopupSyncPlan::ShowStack(stack) => stack,
+            other => panic!("expected ShowStack, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_none_without_native_markers_keeps_overlay() {
+        assert_eq!(
+            plan_native_popup_stack(None, &[]),
+            NativePopupSyncPlan::NoSurface
+        );
+    }
+
+    #[test]
+    fn stack_none_with_native_marker_fails_closed() {
+        assert!(matches!(
+            plan_native_popup_stack(None, &["top"]),
+            NativePopupSyncPlan::FailClosed(_)
+        ));
+    }
+
+    #[test]
+    fn modal_stack_uses_overlay_without_forcing_in_window_hosting() {
+        let stack = test_stack(9, true, &["base", "dialog"]);
+        assert_eq!(
+            plan_native_popup_stack(Some(&stack), &[]),
+            NativePopupSyncPlan::ModalOverlay
+        );
+        assert!(matches!(
+            plan_native_popup_stack(Some(&stack), &["dialog"]),
+            NativePopupSyncPlan::FailClosed(_)
+        ));
+    }
+
+    #[test]
+    fn adapter_selects_only_the_native_suffix() {
+        let stack = test_stack_with_native(11, false, &["bottom", "middle", "top"], Some(2));
+        let target = desired_stack(plan_native_popup_stack(Some(&stack), &["top"]));
+        assert_eq!(target.generation, 11);
+        assert_eq!(target.layers.len(), 1);
+        assert_eq!(target.layers[0].id, "top");
+        assert_eq!(target.layers[0].rect, stack.layers[2].rect);
+        assert!(!target.layers[0].keyboard_focused);
+    }
+
+    #[test]
+    fn adapter_selects_a_multi_layer_native_suffix_bottom_to_top() {
+        let stack = test_stack_with_native(12, false, &["overlay", "middle", "top"], Some(1));
+        let target = desired_stack(plan_native_popup_stack(Some(&stack), &["middle", "top"]));
+        assert_eq!(
+            target
+                .layers
+                .iter()
+                .map(|layer| layer.id.as_str())
+                .collect::<Vec<_>>(),
+            ["middle", "top"],
+            "多原生层必须完整保留快照顺序，不能只托管栈顶"
+        );
+        assert_eq!(target.layers[1].rect, stack.layers[2].rect);
+    }
+
+    #[test]
+    fn keyboard_and_pointer_only_track_the_exact_owner() {
+        let mut stack = test_stack(13, false, &["bottom", "top"]);
+        stack.focus_owner = PopupFocusOwner::Popup("top".into());
+        stack.pointer_owner = PopupPointerOwner::Popup("bottom".into());
+        let target = desired_stack(plan_native_popup_stack(Some(&stack), &["bottom", "top"]));
+        assert!(target.layers[1].keyboard_focused);
+        assert!(!target.layers[0].keyboard_focused);
+        assert!(target.layers[0].pointer_grabbed);
+        assert!(!target.layers[1].pointer_grabbed);
+
+        stack.focus_owner = PopupFocusOwner::Main;
+        stack.pointer_owner = PopupPointerOwner::Main;
+        let target = desired_stack(plan_native_popup_stack(Some(&stack), &["bottom", "top"]));
+        assert!(target.layers.iter().all(|layer| !layer.keyboard_focused));
+        assert!(target.layers.iter().all(|layer| !layer.pointer_grabbed));
+    }
+
+    #[test]
+    fn non_contiguous_native_suffix_fails_closed() {
+        let mut stack = test_stack(14, false, &["bottom", "middle", "top"]);
+        stack.layers[1].native = false;
+        assert!(matches!(
+            plan_native_popup_stack(Some(&stack), &["bottom", "top"]),
+            NativePopupSyncPlan::FailClosed(_)
+        ));
+    }
+
+    #[test]
+    fn native_marker_below_top_fails_closed() {
+        let stack = test_stack(13, false, &["bottom", "top"]);
+        assert!(matches!(
+            plan_native_popup_stack(Some(&stack), &["bottom"]),
+            NativePopupSyncPlan::FailClosed(_)
+        ));
+    }
+
+    #[test]
+    fn stable_generation_reuses_the_same_plan() {
+        let stack = test_stack_with_native(21, false, &["bottom", "top"], Some(1));
+        let first = desired_stack(plan_native_popup_stack(Some(&stack), &["top"]));
+        let second = desired_stack(plan_native_popup_stack(Some(&stack), &["top"]));
+        assert_eq!(first, second, "unchanged queries must not perturb the plan");
+    }
+
+    #[test]
+    fn geometry_generation_change_updates_rect_but_keeps_layer_identity() {
+        let mut moved_stack = test_stack(22, false, &["bottom", "top"]);
+        let moved_rect = Rect::new(77.0, 88.0, 140.0, 90.0);
+        moved_stack.layers[1].rect = moved_rect;
+        let moved = desired_stack(plan_native_popup_stack(
+            Some(&moved_stack),
+            &["bottom", "top"],
+        ));
+        assert_eq!(moved.generation, 22);
+        assert_eq!(moved.layers[1].id, "top");
+        assert_eq!(moved.layers[1].rect, moved_rect);
+    }
+
+    #[test]
+    fn invalid_z_index_duplicate_id_or_owner_fails_closed() {
+        let mut bad_z = test_stack(31, false, &["bottom", "top"]);
+        bad_z.layers[1].z_index = 7;
+        assert!(matches!(
+            plan_native_popup_stack(Some(&bad_z), &["bottom", "top"]),
+            NativePopupSyncPlan::FailClosed(_)
+        ));
+
+        let mut duplicate = test_stack(32, false, &["same", "same"]);
+        duplicate.layers[1].id = "same".into();
+        assert!(matches!(
+            plan_native_popup_stack(Some(&duplicate), &["same", "same"]),
+            NativePopupSyncPlan::FailClosed(_)
+        ));
+
+        let mut bad_focus = test_stack(33, false, &["top"]);
+        bad_focus.focus_owner = PopupFocusOwner::Popup("missing".into());
+        assert!(matches!(
+            plan_native_popup_stack(Some(&bad_focus), &["top"]),
+            NativePopupSyncPlan::FailClosed(_)
+        ));
+    }
+
+    #[test]
+    fn native_layer_selection_reads_the_stack_snapshot_only() {
+        let mut stack = test_stack(32, false, &["bottom", "top"]);
+        assert_eq!(
+            native_layer_ids_from_stack(Some(&stack)),
+            vec!["bottom", "top"],
+            "默认测试栈两层都 native，适配器应原样读取 layers[].native"
+        );
+        stack.layers[0].native = false;
+        assert_eq!(
+            native_layer_ids_from_stack(Some(&stack)),
+            vec!["top"],
+            "native 事实源必须来自 NativePopupStack.layers，而不是二次读 layout"
+        );
+        assert!(native_layer_ids_from_stack(None).is_empty());
+    }
+
+    #[test]
+    fn external_loss_rebuild_budget_is_one_shot() {
+        assert_eq!(
+            plan_external_loss_rebuild(false, false, true),
+            ExternalLossAction::None,
+            "没有旧表面时不是外部丢失"
+        );
+        assert_eq!(
+            plan_external_loss_rebuild(true, true, true),
+            ExternalLossAction::None,
+            "健康表面不重建"
+        );
+        assert_eq!(
+            plan_external_loss_rebuild(true, false, true),
+            ExternalLossAction::RebuildOnce,
+            "第一次外部丢失允许重建一次"
+        );
+        assert_eq!(
+            plan_external_loss_rebuild(true, false, false),
+            ExternalLossAction::Fallback,
+            "重建后的表面再次丢失必须整栈回退"
+        );
+    }
+
+    #[test]
+    fn focus_failure_retains_surface_identity_and_retries_without_fallback() {
+        let mut stack = test_stack(41, false, &["top"]);
+        stack.focus_owner = PopupFocusOwner::Popup("top".into());
+        let desired = desired_stack(plan_native_popup_stack(Some(&stack), &["top"]));
+        assert!(desired.layers[0].keyboard_focused);
+
+        assert_eq!(
+            classify_native_popup_focus_sync(Err(PopupFocusSyncError::Transient(
+                "injected SetFocus failure".into()
+            ))),
+            NativePopupFocusSyncOutcome::RetainSurfaceAndRetry {
+                diagnostic: "injected SetFocus failure".into()
+            },
+            "焦点失败只能记录诊断并要求下次重试，不能请求 Overlay fallback"
+        );
+        assert_eq!(
+            classify_native_popup_focus_sync(Ok(())),
+            NativePopupFocusSyncOutcome::Applied
+        );
+        assert_eq!(
+            classify_native_popup_focus_sync(Err(PopupFocusSyncError::Permanent(
+                "owner/token mismatch".into()
+            ))),
+            NativePopupFocusSyncOutcome::DiscardSurfaceAndFallback {
+                diagnostic: "owner/token mismatch".into()
+            },
+            "永久身份错误必须请求丢弃表面并回退，不能每帧保留重试"
+        );
+    }
+
+    fn ime_anchor(owner: PopupFocusOwner, x: f32, y: f32) -> PopupImeAnchor {
+        PopupImeAnchor {
+            owner,
+            rect: Rect::new(x, y, 0.0, 0.0),
+        }
+    }
+
+    fn applied(id: &str, generation: u64) -> AppliedNativePopupSurface {
+        AppliedNativePopupSurface {
+            id: id.to_string(),
+            generation,
+        }
+    }
+
+    #[test]
+    fn ime_main_owner_targets_main_window_with_client_coords() {
+        let anchor = ime_anchor(PopupFocusOwner::Main, 12.0, 34.0);
+        assert_eq!(
+            plan_popup_ime_target(
+                Some(&anchor),
+                Some(&PopupFocusOwner::Main),
+                Some(7),
+                None,
+                None,
+                false,
+                false,
+            ),
+            PopupImeTarget::Main { x: 12.0, y: 34.0 },
+            "Main owner 不依赖原生表面，坐标原样交给主窗口"
+        );
+    }
+
+    #[test]
+    fn ime_popup_requires_matching_live_applied_and_focused_surface() {
+        let owner = PopupFocusOwner::Popup("top".into());
+        let anchor = ime_anchor(owner.clone(), 5.0, 9.0);
+        let applied = applied("top", 41);
+        assert_eq!(
+            plan_popup_ime_target(
+                Some(&anchor),
+                Some(&owner),
+                Some(41),
+                Some(&applied),
+                Some("top"),
+                true,
+                true,
+            ),
+            PopupImeTarget::Popup {
+                id: "top".into(),
+                x: 5.0,
+                y: 9.0
+            }
+        );
+    }
+
+    #[test]
+    fn ime_popup_waits_when_surface_is_missing_or_mismatched() {
+        let owner = PopupFocusOwner::Popup("top".into());
+        let anchor = ime_anchor(owner.clone(), 5.0, 9.0);
+        let applied = applied("top", 41);
+        for (surface_id, alive, snapshot) in [
+            (None, false, None),
+            (Some("top"), false, Some(&applied)),
+            (Some("other"), true, Some(&applied)),
+        ] {
+            assert_eq!(
+                plan_popup_ime_target(
+                    Some(&anchor),
+                    Some(&owner),
+                    Some(41),
+                    snapshot,
+                    surface_id,
+                    alive,
+                    true,
+                ),
+                PopupImeTarget::WaitForSurface,
+                "表面不存在/已死/id 不匹配时必须保留 pending"
+            );
+        }
+    }
+
+    #[test]
+    fn ime_popup_waits_when_applied_generation_or_id_is_stale() {
+        let owner = PopupFocusOwner::Popup("top".into());
+        let anchor = ime_anchor(owner.clone(), 5.0, 9.0);
+        for stale in [applied("top", 40), applied("other", 41)] {
+            assert_eq!(
+                plan_popup_ime_target(
+                    Some(&anchor),
+                    Some(&owner),
+                    Some(41),
+                    Some(&stale),
+                    Some("top"),
+                    true,
+                    true,
+                ),
+                PopupImeTarget::WaitForSurface,
+                "generation/id 失配说明表面尚未追上当前栈，不能复用旧坐标"
+            );
+        }
+    }
+
+    #[test]
+    fn ime_popup_waits_for_keyboard_focus() {
+        let owner = PopupFocusOwner::Popup("top".into());
+        let anchor = ime_anchor(owner.clone(), 5.0, 9.0);
+        let applied = applied("top", 41);
+        assert_eq!(
+            plan_popup_ime_target(
+                Some(&anchor),
+                Some(&owner),
+                Some(41),
+                Some(&applied),
+                Some("top"),
+                true,
+                false,
+            ),
+            PopupImeTarget::WaitForFocus,
+            "表面尚未获得键盘焦点时要等焦点落地，不能提前定位"
+        );
+    }
+
+    #[test]
+    fn ime_ignores_anchor_when_owner_or_anchor_is_absent() {
+        let owner = PopupFocusOwner::Popup("top".into());
+        let anchor = ime_anchor(owner.clone(), 5.0, 9.0);
+        let applied = applied("top", 41);
+        assert_eq!(
+            plan_popup_ime_target(
+                None,
+                Some(&owner),
+                Some(41),
+                Some(&applied),
+                Some("top"),
+                true,
+                true,
+            ),
+            PopupImeTarget::Ignore
+        );
+        assert_eq!(
+            plan_popup_ime_target(
+                Some(&anchor),
+                Some(&PopupFocusOwner::Main),
+                Some(41),
+                Some(&applied),
+                Some("top"),
+                true,
+                true,
+            ),
+            PopupImeTarget::Ignore,
+            "候选 owner 与焦点 owner 不一致时不得定位"
+        );
+    }
+}
+
+#[cfg(test)]
+mod soft_font_engine_tests {
+    use super::{build_soft_font_engine_with, forced_soft_engine_name, forced_soft_use_self};
+    use y901_render::font::{FontEngine, GlyphCoverage};
+
+    #[test]
+    fn forced_soft_defaults_to_self_except_for_explicit_legacy() {
+        assert!(forced_soft_use_self(None));
+        assert!(forced_soft_use_self(Some("self")));
+        assert!(forced_soft_use_self(Some("anything-else")));
+        assert!(!forced_soft_use_self(Some("legacy")));
+        assert_eq!(forced_soft_engine_name(None), "self");
+        assert_eq!(forced_soft_engine_name(Some("legacy")), "legacy");
+    }
+
+    #[test]
+    fn forced_soft_builder_registers_platform_fallbacks_before_first_draw() {
+        const FAMILY: &str = "NSimSun";
+        const SIZE: f32 = 16.0;
+        let (cw, ch) = crate::backend::font::cell_metrics_for(SIZE);
+        let cell = y901_ui::Size::new(cw, ch);
+
+        let primary_data =
+            y901_render::load_font(&y901_render::resolve_font_path(FAMILY)).expect("主测试字体");
+        let primary = y901_render::MyFontEngine::new(primary_data, SIZE, cell).expect("主字体引擎");
+
+        let (engine, _) =
+            build_soft_font_engine_with(FAMILY, SIZE, true).expect("forced-soft 字体引擎");
+        assert!(
+            engine.font_data_for(0).is_some_and(|data| !data.is_empty()),
+            "主字体面必须已注册"
+        );
+        assert!(
+            engine.font_data_for(1).is_some_and(|data| !data.is_empty()),
+            "平台回退字体必须和主字体一起注册，不能等首次绘制后再补"
+        );
+
+        let fallback_only = [
+            '\u{0E01}',  // Thai
+            '\u{0645}',  // Arabic
+            '\u{0915}',  // Devanagari
+            '\u{05D0}',  // Hebrew
+            '\u{1F600}', // emoji
+        ]
+        .into_iter()
+        .find(|candidate| primary.glyph_coverage(*candidate) == GlyphCoverage::Missing)
+        .expect("主字体应至少缺少一种由平台回退面覆盖的文字");
+
+        assert_ne!(
+            engine.glyph_coverage(fallback_only),
+            GlyphCoverage::Missing,
+            "回退面已注册但覆盖查询仍报告缺字"
+        );
+        assert!(
+            engine.face_for(fallback_only).is_some_and(|face| face > 0),
+            "缺少的字符必须已经能路由到回退字体面"
+        );
     }
 }

@@ -139,39 +139,39 @@ fn tree_render_draws_nothing_when_clean() {
 #[test]
 fn window_render_has_dirty_guard() {
     // 结构性断言：防止"删掉脏区守卫"这类回归。
-    // v0.1.12 起出图体在 `render_inner`（为基准拆出 sync 参数），
-    // `render` 只剩委托一行。
+    // 当前出图体在 `render_inner`（为基准拆出 sync 参数）；方法签名已展开成
+    // 多行，守卫必须按真实入口 `fn render_inner(` 定位，不能依赖旧参数排版。
     let src = include_str!("../src/window.rs");
 
     let start = src
-        .find("fn render_inner(&mut self, tree: &mut UiTree")
+        .find("fn render_inner(")
         .expect("render_inner 定义未找到");
     let body = &src[start..];
     let end = body[1..]
-        .find("\n    pub ")
+        .find("\n    fn ")
         .map(|i| i + 1)
         .unwrap_or(body.len());
     let body = &body[..end];
 
+    let dirty_guard = body
+        .find("tree.dirty().is_empty()")
+        .expect("render_inner 必须检查脏区");
+    let backend_begin = body
+        .find("backend.begin()")
+        .expect("render_inner 必须存在 backend.begin()");
+    assert!(dirty_guard < backend_begin, "脏区检查必须在 begin() 之前");
+    // `render_inner` 返回 `Result<(), RenderInnerError>`：脏区为空时必须在
+    // `begin()` 之前提前返回 `Ok(())`，不进入任何上屏路径。
     assert!(
-        body.contains("tree.dirty().is_empty()"),
-        "render_inner 必须检查脏区\n{body}"
-    );
-    assert!(
-        body.find("tree.dirty().is_empty()").unwrap() < body.find("backend.begin()").unwrap(),
-        "脏区检查必须在 begin() 之前"
-    );
-    // `render_inner` 现在返 `Result<(), String>`：脏区为空时的提前返回形式是 `return Ok(())`。
-    // 断言意图不变（不 Present 就提前返回），只是跟随签名变化。
-    assert!(
-        body.contains("return Ok(())"),
-        "脏区为空时提前返回（不 Present）：应为 return Ok(())
+        body[dirty_guard..backend_begin].contains("return Ok(())"),
+        "脏区为空时必须在 begin() 前提前返回（不 Present）：
 {body}"
     );
-    // 两处都必须传 1：公开 `render`（打日志）与 `WindowBackend::render`（用 `?` 向上传播）。
+    // 公开 `render`（打日志）与 `WindowBackend::render`（向上传播）都必须
+    // 经过同一个 sync_interval=1 的 policy 入口。
     assert!(
-        src.contains("self.render_inner(tree, 1)"),
-        "Window::render 默认必须传 sync_interval = 1"
+        src.matches("self.render_with_policy(tree, 1)").count() >= 2,
+        "Window::render 与 WindowBackend::render 都必须传 sync_interval = 1"
     );
 }
 
@@ -216,7 +216,7 @@ fn runtime_consumes_repaint_request_before_render() {
         .find("window.after_frame(tree, host)")
         .expect("run_loop 必须调 after_frame");
     let render = common
-        .find("window.render(tree)?")
+        .find("window.render(tree)")
         .expect("run_loop 必须调 render");
     assert!(hook < render, "after_frame 必须在 render 之前");
 }
@@ -238,15 +238,42 @@ fn backend_render_reports_skipped_when_clean() {
     let body = &body[..end];
 
     assert!(
-        body.contains("let had_dirty = !tree.dirty().is_empty();"),
+        body.contains("self.render_with_policy(tree, 1)"),
+        "WindowBackend::render 必须委托给唯一的 policy 入口"
+    );
+
+    let start = src
+        .find("fn render_with_policy(")
+        .expect("render_with_policy 实现未找到");
+    let policy = &src[start..];
+    let end = policy[1..]
+        .find("\n    fn ")
+        .map(|i| i + 1)
+        .unwrap_or(policy.len());
+    let policy = &policy[..end];
+
+    assert!(
+        policy.contains("let retry_pending = self.soft_present_retry.retry_at.is_some();"),
+        "policy 入口必须先读取 pending retry"
+    );
+    assert!(
+        policy.contains("return Ok(RenderOutcome::RetryScheduled { after });"),
+        "未到期的 pending retry 必须优先返回 RetryScheduled"
+    );
+    assert!(
+        policy.contains("let had_dirty = !tree.dirty().is_empty();"),
         "outcome 必须基于调用前的脏区状态"
     );
     assert!(
-        body.contains("self.render_inner(tree, 1)?"),
-        "skip 与 Present 必须在 render_inner 内完成，且上屏失败要用 `?` 向上传播"
+        policy.contains("let must_present = had_dirty || retry_pending;"),
+        "pending retry 到期后即使树已 clean，也必须强制 Present"
     );
     assert!(
-        body.contains("RenderOutcome::Skipped") && body.contains("RenderOutcome::Presented"),
-        "两种结果都必须出现"
+        policy.contains("RenderOutcome::Skipped") && policy.contains("RenderOutcome::Presented"),
+        "clean 跳过与 Present 两种结果都必须出现在 policy 入口"
+    );
+    assert!(
+        policy.contains("self.render_inner(tree, sync_interval)"),
+        "policy 必须委托当前 render_inner 执行真实出图"
     );
 }

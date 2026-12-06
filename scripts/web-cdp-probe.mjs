@@ -11,6 +11,14 @@
 // - `drop`：用 CDP 真实文件拖放验证浏览器 FileDrop 元数据。
 // - `a11y`：读取 Chrome 无障碍树，验证隐藏 ARIA 镜像暴露角色、名字、值与
 //   `aria-activedescendant`，并确认 IME 桥上的焦点代理同步名字/值摘要而不抢焦点。
+// - `a11y-form`：在专用表单页验证 required / invalid 焦点代理属性、alert live region
+//   文本与去重、无效→有效→再无效的状态重置，以及敏感错误公告脱敏；同页检查
+//   `role="none"` 内容包装层未破坏 application / 语义节点 / activedescendant；
+//   再删除 IME 焦点节点与代理属性、清空 live region，确认同一语义帧下一帧恢复，
+//   恢复后连续帧不重复写入公告。
+// - `ime-impostor`：页面预置同 id `#y901-ime`，确认首次安装失败且不留下 runtime、
+//   ARIA 或键盘/剪贴板控制；删除抢占节点后同一实例重试成功，旧节点保持断开，
+//   新 IME 用新的所有权标记接管，并验证真实键入进入 TextInput。
 // - `tab`：从真实点击后的 TextInput 出发，验证 Tab / Shift+Tab 在 Y901 控件间遍历，
 //   且浏览器默认动作不会把焦点带离 IME 桥；同步检查 ARIA 镜像焦点与代理摘要。
 // - `table`：Tab 到表格后用方向键 / Home / End 导航，验证活动单元格、焦点代理与
@@ -27,6 +35,9 @@
 //   重复挂载拒绝、单实例销毁与左 canvas 重挂载互不串台。
 // - `debug`：在 debug.html 验证统一诊断快照、按需帧统计、原始输入计数与
 //   统计开关；同时检查 runtime 列表、渲染器/树/宿主探针聚合，以及可筛选节点树。
+// - `debug-trace`：在 debug.html 验证 UI actionTrace 的默认关闭、显式开启、
+//   真实 action 记录、清空保留 enabled、关闭恢复 disabled，以及 trace 不泄漏
+//   action/command 参数 sentinel。
 // - `tick`：在 ticks.html 验证 rAF 循环按统一节拍广播 `UiEvent::Tick`：
 //   心跳 / 帧 / 上传计数持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。
 // - `clipboardnonsecure`：在不安全上下文里验证 navigator.clipboard 缺失时，
@@ -35,6 +46,9 @@
 // - `clipboarddenied`：通过 CDP 拒绝 clipboard-read/write 权限，强制同步写失败，
 //   验证 navigator.clipboard.writeText 的异步拒绝被接住，随后恢复 execCommand
 //   并完成真实双向回环。
+// - `template`：在独立 `y901-app` 模板页验证 `create_runtime()` 的单实例登记、
+//   Quit 命令在 Host 借用期间请求销毁时的延迟收尾（microtask）、IME 移除与
+//   注册表清空；防止“临时 Box 析构后 rAF 停摆”和“销毁静默失败”回归。
 //
 // 为什么不用 `--dump-dom`：Chrome 的 dump-dom + virtual-time-budget 不会推进
 // requestAnimationFrame，也不会投递 ResizeObserver 回调（最小页面反证 rAF=0）。
@@ -162,7 +176,7 @@ async function runTitleMode(send) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     last = (await evaluate(send, expression)) ?? last;
-    if (/^SMOKE (OK|LATE|FAIL)/.test(last.title)) {
+    if (/^SMOKE (OK|FAIL)/.test(last.title)) {
       return last;
     }
     await sleep(100);
@@ -240,6 +254,222 @@ async function waitForTextInput(send, id, predicate, description) {
     `${description} 超时；lastError=${lastError || 'none'}；` +
       `最后一次 TextInput=${JSON.stringify(last)}；` +
       `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function readTextArea(send, id) {
+  const raw = await evaluate(
+    send,
+    `typeof window.y901TextAreaProbe === 'function' ? ` +
+      `window.y901TextAreaProbe(${JSON.stringify(id)}) : null`
+  );
+  return raw ? JSON.parse(raw) : null;
+}
+
+async function waitForTextArea(send, id, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readTextArea(send, id);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；lastError=${lastError || 'none'}；` +
+      `最后一次 TextArea=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+function utf16OffsetFromUtf8Byte(text, byteOffset) {
+  const encoded = new TextEncoder().encode(String(text ?? ''));
+  let end = Math.max(0, Math.min(Number(byteOffset) || 0, encoded.length));
+  while (end > 0 && end < encoded.length && (encoded[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return new TextDecoder().decode(encoded.slice(0, end)).length;
+}
+
+function utf8OffsetFromUtf16(text, utf16Offset) {
+  const value = String(text ?? '');
+  const end = Math.max(0, Math.min(Number(utf16Offset) || 0, value.length));
+  return new TextEncoder().encode(value.slice(0, end)).length;
+}
+
+function expectedImeProxyState(state) {
+  const value = String(state?.text ?? '');
+  const anchor = utf16OffsetFromUtf8Byte(value, state?.anchor);
+  const cursor = utf16OffsetFromUtf8Byte(value, state?.cursor);
+  const reversed = cursor < anchor;
+  return {
+    value,
+    selectionStart: Math.min(anchor, cursor),
+    selectionEnd: Math.max(anchor, cursor),
+    selectionDirection: reversed
+      ? 'backward'
+      : cursor > anchor
+        ? 'forward'
+        : 'none',
+  };
+}
+
+function imeProxyMatches(proxy, state) {
+  if (!proxy) return false;
+  const expected = expectedImeProxyState(state);
+  const directionMatches =
+    expected.selectionStart === expected.selectionEnd ||
+    String(proxy.selectionDirection ?? '') === expected.selectionDirection;
+  return (
+    String(proxy.value ?? '') === expected.value &&
+    Number(proxy.selectionStart) === expected.selectionStart &&
+    Number(proxy.selectionEnd) === expected.selectionEnd &&
+    directionMatches
+  );
+}
+
+async function readImeProxy(send, imeId = 'y901-ime') {
+  return evaluate(
+    send,
+    `(() => {
+      const el = document.getElementById(${JSON.stringify(imeId)});
+      if (!el) return null;
+      return {
+        type: String(el.type || ''),
+        value: String(el.value || ''),
+        selectionStart: el.selectionStart,
+        selectionEnd: el.selectionEnd,
+        selectionDirection: String(el.selectionDirection || ''),
+        active: document.activeElement === el
+      };
+    })()`
+  );
+}
+
+async function waitForImeProxy(
+  send,
+  predicate,
+  description,
+  imeId = 'y901-ime'
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readImeProxy(send, imeId);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} timed out; lastError=${lastError || 'none'}; ` +
+      `lastProxy=${JSON.stringify(last)}; ` +
+      `events=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function readImeProxyAxNode(send, imeId = 'y901-ime') {
+  await send('DOM.enable');
+  await send('Accessibility.enable');
+  const documentNode = await send('DOM.getDocument', { depth: 1 });
+  const found = await send('DOM.querySelector', {
+    nodeId: documentNode.root.nodeId,
+    selector: `#${imeId}`,
+  });
+  if (!found?.nodeId) {
+    return {
+      found: false,
+      backendDOMNodeId: 0,
+      ignored: false,
+      role: '',
+      name: '',
+      value: '',
+      description: '',
+      focused: false,
+      multiline: false,
+      properties: {},
+    };
+  }
+  let described;
+  try {
+    described = await send('DOM.describeNode', { nodeId: found.nodeId });
+  } catch (error) {
+    throw new Error(
+      `DOM.describeNode(${found.nodeId}) failed: ${
+        error?.message ?? String(error)
+      }; found=${JSON.stringify(found)}`
+    );
+  }
+  const backendDOMNodeId = described?.node?.backendNodeId ?? 0;
+  if (backendDOMNodeId <= 0) {
+    throw new Error(
+      `DOM.describeNode(${found.nodeId}) returned no backendNodeId: ` +
+        `${JSON.stringify(described)}`
+    );
+  }
+  const tree = backendDOMNodeId
+    ? await send('Accessibility.getPartialAXTree', {
+        backendNodeId: backendDOMNodeId,
+        fetchRelatives: true,
+      })
+    : { nodes: [] };
+  const raw =
+    (tree.nodes ?? []).find(
+      (node) => node.backendDOMNodeId === backendDOMNodeId
+    ) ?? null;
+  const properties = Object.fromEntries(
+    (raw?.properties ?? []).map((entry) => [
+      entry.name,
+      entry.value?.value ?? null,
+    ])
+  );
+  const axPropertyIsTrue = (value) => value === true || value === 'true';
+  return {
+    found: Boolean(raw),
+    backendDOMNodeId,
+    ignored: raw?.ignored === true,
+    ignoredReasons: (raw?.ignoredReasons ?? []).map((entry) => ({
+      name: entry.name ?? '',
+      value: entry.value?.value ?? '',
+    })),
+    role: raw?.role?.value ?? '',
+    name: raw?.name?.value ?? '',
+    value: raw?.value?.value ?? '',
+    description: raw?.description?.value ?? '',
+    focused: axPropertyIsTrue(properties.focused),
+    multiline: axPropertyIsTrue(properties.multiline),
+    properties,
+  };
+}
+
+function normalizeAxText(value) {
+  return String(value ?? '').replace(/\r\n?|\n/g, ' ');
+}
+
+async function waitForImeProxyAx(send, imeId, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readImeProxyAxNode(send, imeId);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} timed out; lastError=${lastError || 'none'}; ` +
+      `lastAx=${JSON.stringify(last)}; ` +
+      `events=${diagnostics.slice(-4).join(' | ') || 'none'}`
   );
 }
 
@@ -506,6 +736,40 @@ async function readRendererProbe(send) {
     `typeof window.y901RendererProbe === 'function' ? window.y901RendererProbe() : null`
   );
   return raw ? JSON.parse(raw) : null;
+}
+
+async function readWebglGpuInfo(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const canvas = document.getElementById('y901-canvas') ||
+        document.querySelector('canvas');
+      const gl = canvas && canvas.getContext('webgl2');
+      if (!gl) {
+        return {
+          ok: false,
+          debugRendererInfo: false,
+          vendor: '',
+          renderer: '',
+          unmaskedVendor: '',
+          unmaskedRenderer: '',
+        };
+      }
+      const info = gl.getExtension('WEBGL_debug_renderer_info');
+      return {
+        ok: true,
+        debugRendererInfo: !!info,
+        vendor: String(gl.getParameter(gl.VENDOR) || ''),
+        renderer: String(gl.getParameter(gl.RENDERER) || ''),
+        unmaskedVendor: info
+          ? String(gl.getParameter(info.UNMASKED_VENDOR_WEBGL) || '')
+          : '',
+        unmaskedRenderer: info
+          ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL) || '')
+          : '',
+      };
+    })()`
+  );
 }
 
 async function waitForRendererProbe(send, predicate, description) {
@@ -1386,6 +1650,7 @@ async function runWebglMode(send) {
   await waitForTitle(send, 'Y901 WEBGL READY', '等待字体换装完成');
   await sleep(250);
   const ready = await readRendererProbe(send);
+  const gpu = await readWebglGpuInfo(send);
   const expectedMinBatches =
     Number(
       await evaluate(
@@ -1559,14 +1824,29 @@ async function runWebglMode(send) {
     gpuBatches: changed.gpuBatches,
     gpuAtlasBytes: changed.gpuAtlasBytes,
     expectedMinBatches,
+    gpuDebugRendererInfo: gpu?.debugRendererInfo === true,
+    gpuVendor: String(gpu?.vendor ?? ''),
+    gpuRenderer: String(gpu?.renderer ?? ''),
+    gpuUnmaskedVendor: String(gpu?.unmaskedVendor ?? ''),
+    gpuUnmaskedRenderer: String(gpu?.unmaskedRenderer ?? ''),
   };
 }
 
 async function runAltGrMode(send) {
   const { input } = await focusTextInput(send, 'user-in');
-  const initial = String(input.value ?? '');
+  const initial = await waitForTextInput(
+    send,
+    'user-in',
+    (state) => state.focused === true && state.text === String(input.value ?? ''),
+    '等待 AltGr 测试前 TextInput 探针就绪'
+  );
+  const initialProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, initial),
+    '等待 AltGr 测试前隐藏 IME 代理同步'
+  );
   const before = await readEventProbe(send);
-  const altGraphReported = await evaluate(
+  const mutation = await evaluate(
     send,
     `(() => {
       const event = new KeyboardEvent('keydown', {
@@ -1581,24 +1861,60 @@ async function runAltGrMode(send) {
       const reported = event.getModifierState('AltGraph');
       window.dispatchEvent(event);
       const el = document.getElementById('y901-ime');
-      el.value = '@';
-      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-      return reported;
+      if (!el) throw new Error('找不到隐藏 IME 代理');
+      const value = String(el.value ?? '');
+      const start = Number.isInteger(el.selectionStart)
+        ? el.selectionStart
+        : value.length;
+      const end = Number.isInteger(el.selectionEnd) ? el.selectionEnd : start;
+      const insertedValue = value.slice(0, start) + '@' + value.slice(end);
+      const caret = start + 1;
+      el.value = insertedValue;
+      el.setSelectionRange(caret, caret, 'none');
+      el.dispatchEvent(
+        new Event('input', { bubbles: true, cancelable: true, composed: true })
+      );
+      return { reported, insertedValue, caret };
     })()`
   );
-  await waitForTree(
+  const expectedCursor = utf8OffsetFromUtf16(
+    mutation.insertedValue,
+    mutation.caret
+  );
+  const typed = await waitForTextInput(
     send,
-    (tree) => String(findNode(tree, 'user-in')?.value ?? '') !== initial,
-    '等待 AltGr 字符进入 TextInput'
+    'user-in',
+    (state) =>
+      state.focused === true &&
+      state.text === mutation.insertedValue &&
+      state.preedit === '' &&
+      state.cursor === expectedCursor &&
+      state.anchor === expectedCursor,
+    '等待 AltGr 字符经隐藏代理进入 TextInput'
+  );
+  const proxy = await waitForImeProxy(
+    send,
+    (state) => imeProxyMatches(state, typed),
+    '等待 AltGr 编辑后的隐藏 IME 代理与 TextInput 重新同步'
   );
   // 给下一帧留时间：旧实现会在这里再补一个 KeyDown 字符。
   await sleep(150);
   const tree = await readTree(send);
   const after = await readEventProbe(send);
   return {
-    initial,
+    initial: initial.text,
     value: String(findNode(tree, 'user-in')?.value ?? ''),
-    altGraphReported: Boolean(altGraphReported),
+    insertedValue: mutation.insertedValue,
+    cursor: typed.cursor,
+    anchor: typed.anchor,
+    len: typed.len,
+    initialCursor: initial.cursor,
+    initialAnchor: initial.anchor,
+    initialCursorUtf16: utf16OffsetFromUtf8Byte(initial.text, initial.cursor),
+    initialAnchorUtf16: utf16OffsetFromUtf8Byte(initial.text, initial.anchor),
+    initialProxy,
+    proxy,
+    altGraphReported: Boolean(mutation.reported),
     keyDownDelta: after.keyDown - (before?.keyDown ?? 0),
   };
 }
@@ -1611,13 +1927,23 @@ async function runImeMode(send) {
     (state) => state.focused === true && state.text === String(input.value ?? ''),
     '等待 TextInput 探针就绪'
   );
+  const initialProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, initial),
+    '等待 IME 测试前隐藏代理与 TextInput 同步'
+  );
+  const preCompositionProxy = await readImeProxy(send);
+  const compositionStart = utf16OffsetFromUtf8Byte(
+    initial.text,
+    initial.cursor
+  );
 
   await send('Input.imeSetComposition', {
     text: 'ni',
     selectionStart: 2,
     selectionEnd: 2,
-    replacementStart: 0,
-    replacementEnd: 0,
+    replacementStart: compositionStart,
+    replacementEnd: compositionStart,
   });
   const composing = await waitForTextInput(
     send,
@@ -1625,6 +1951,9 @@ async function runImeMode(send) {
     (state) => state.text === initial.text && state.preedit === 'ni',
     '等待 IME 预编辑串进入 TextInput'
   );
+  // 组字阶段浏览器拥有隐藏 input 的 value/selection；这里只记录现场作为诊断，
+  // 不能要求它与控件正文相同，因为 DOM 里此时包含候选串。
+  const composingProxy = await readImeProxy(send);
 
   await send('Input.insertText', { text: '你' });
   const committed = await waitForTextInput(
@@ -1632,7 +1961,24 @@ async function runImeMode(send) {
     'user-in',
     (state) => state.text === `${initial.text}你` && state.preedit === '',
     '等待 IME 提交文本并清空预编辑串'
-  );
+  ).catch((error) => {
+    throw new Error(
+      `${error.message}; initial=${JSON.stringify(initial)}; ` +
+        `initialProxy=${JSON.stringify(initialProxy)}; ` +
+        `preCompositionProxy=${JSON.stringify(preCompositionProxy)}; ` +
+        `composingProxy=${JSON.stringify(composingProxy)}`
+    );
+  });
+  const committedProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, committed),
+    '等待 IME 提交后的隐藏代理与全文/选区同步'
+  ).catch((error) => {
+    throw new Error(
+      `${error.message}; initial=${JSON.stringify(initial)}; ` +
+        `composingProxy=${JSON.stringify(composingProxy)}`
+    );
+  });
 
   // compositionend 后浏览器可能补发同值 input；下一次真实按键必须清掉去重标记，
   // 否则用户第二次输入同一个字会被永久吞掉。
@@ -1648,6 +1994,11 @@ async function runImeMode(send) {
     (state) => state.text === `${initial.text}你你`,
     '等待提交后的下一次相同输入正常进入控件'
   );
+  const repeatedProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, repeated),
+    '等待第二次提交后的隐藏代理与全文/选区同步'
+  );
 
   return {
     id: 'user-in',
@@ -1659,7 +2010,338 @@ async function runImeMode(send) {
     committedText: committed.text,
     clearedPreedit: committed.preedit,
     repeatedCommittedText: repeated.text,
+    initialCursor: initial.cursor,
+    initialAnchor: initial.anchor,
+    initialCursorUtf16: utf16OffsetFromUtf8Byte(initial.text, initial.cursor),
+    initialAnchorUtf16: utf16OffsetFromUtf8Byte(initial.text, initial.anchor),
+    committedCursor: committed.cursor,
+    committedAnchor: committed.anchor,
+    committedCursorUtf16: utf16OffsetFromUtf8Byte(
+      committed.text,
+      committed.cursor
+    ),
+    committedAnchorUtf16: utf16OffsetFromUtf8Byte(
+      committed.text,
+      committed.anchor
+    ),
+    repeatedCursor: repeated.cursor,
+    repeatedAnchor: repeated.anchor,
+    repeatedCursorUtf16: utf16OffsetFromUtf8Byte(repeated.text, repeated.cursor),
+    repeatedAnchorUtf16: utf16OffsetFromUtf8Byte(repeated.text, repeated.anchor),
+    initialProxy,
+    composingProxy,
+    committedProxy,
+    repeatedProxy,
     click,
+  };
+}
+
+async function runTextAreaMode(send) {
+  const id = 'note-in';
+  const multilineId = 'y901-ime-multiline';
+  const { input, focusedTree, click } = await focusNode(send, id);
+  const initial = await waitForTextArea(
+    send,
+    id,
+    (state) =>
+      state.focused === true &&
+      state.text === '第一行\n第二行' &&
+      state.preedit === '',
+    '等待 TextArea 初始状态'
+  );
+  const initialProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, initial),
+    '等待多行隐藏代理与 TextArea 同步',
+    multilineId
+  );
+  const initialDom = await evaluate(
+    send,
+    `(() => {
+      const input = document.getElementById('y901-ime');
+      const textarea = document.getElementById('${multilineId}');
+      return {
+        activeId: String(document.activeElement?.id || ''),
+        inputHidden: input?.getAttribute('aria-hidden') || '',
+        textareaHidden: textarea?.getAttribute('aria-hidden') || '',
+        ariaLabel: textarea?.getAttribute('aria-label') || ''
+      };
+    })()`
+  );
+  const initialAx = await waitForImeProxyAx(
+    send,
+    multilineId,
+    (ax) =>
+      ax.found === true &&
+      ax.ignored === false &&
+      ax.role === 'textbox' &&
+      ax.name === '备注' &&
+      normalizeAxText(ax.value) === normalizeAxText(initial.text) &&
+      ax.multiline === true &&
+      ax.focused === true,
+    '等待多行隐藏 textarea 暴露完整 AXTree 值'
+  );
+  const initialMirrorAx = await waitForImeProxyAx(
+    send,
+    'y901-a11y-note-in',
+    (ax) =>
+      ax.found === true &&
+      ax.ignored === false &&
+      ax.role === 'textbox' &&
+      ax.name === '备注' &&
+      normalizeAxText(ax.value) === normalizeAxText(initial.text) &&
+      ax.multiline === true &&
+      ax.focused === false &&
+      (ax.properties.readonly === false ||
+        ax.properties.readonly === 'false'),
+    '等待 ARIA 多行镜像声明可编辑语义'
+  );
+
+  const insertAtSelection = (proxy, text) => {
+    const start = Math.min(
+      Number(proxy.selectionStart),
+      Number(proxy.selectionEnd)
+    );
+    const end = Math.max(
+      Number(proxy.selectionStart),
+      Number(proxy.selectionEnd)
+    );
+    const value = String(proxy.value ?? '');
+    const expected = value.slice(0, start) + text + value.slice(end);
+    const caret = start + text.length;
+    return { expected, caret };
+  };
+
+  const compositionStart = Math.min(
+    Number(initialProxy.selectionStart),
+    Number(initialProxy.selectionEnd)
+  );
+  const compositionEnd = Math.max(
+    Number(initialProxy.selectionStart),
+    Number(initialProxy.selectionEnd)
+  );
+  await send('Input.imeSetComposition', {
+    text: 'ni',
+    selectionStart: 2,
+    selectionEnd: 2,
+    replacementStart: compositionStart,
+    replacementEnd: compositionEnd,
+  });
+  const composing = await waitForTextArea(
+    send,
+    id,
+    (state) =>
+      state.text === initial.text &&
+      state.preedit === 'ni' &&
+      state.cursor === initial.cursor &&
+      state.anchor === initial.anchor,
+    '等待多行 IME 预编辑串进入 TextArea'
+  );
+  // 组字阶段浏览器拥有隐藏 textarea 的 value/selection，这里只留诊断现场。
+  const composingProxy = await readImeProxy(send, multilineId);
+
+  const firstEdit = insertAtSelection(initialProxy, '你');
+  const firstCursor = utf8OffsetFromUtf16(firstEdit.expected, firstEdit.caret);
+  await send('Input.insertText', { text: '你' });
+  const inserted = await waitForTextArea(
+    send,
+    id,
+    (state) =>
+      state.text === firstEdit.expected &&
+      state.preedit === '' &&
+      state.cursor === firstCursor &&
+      state.anchor === firstCursor,
+    '等待多行 IME 插入写回 TextArea'
+  ).catch((error) => {
+    throw new Error(
+      `${error.message}; initial=${JSON.stringify(initial)}; ` +
+        `initialProxy=${JSON.stringify(initialProxy)}; ` +
+        `composing=${JSON.stringify(composing)}; ` +
+        `composingProxy=${JSON.stringify(composingProxy)}`
+    );
+  });
+  const insertedProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, inserted),
+    '等待多行 IME 插入后的代理同步',
+    multilineId
+  );
+
+  const newlineEdit = insertAtSelection(insertedProxy, '\n');
+  const newlineCursor = utf8OffsetFromUtf16(
+    newlineEdit.expected,
+    newlineEdit.caret
+  );
+  await send('Input.insertText', { text: '\n' });
+  const newline = await waitForTextArea(
+    send,
+    id,
+    (state) =>
+      state.text === newlineEdit.expected &&
+      state.preedit === '' &&
+      state.cursor === newlineCursor &&
+      state.anchor === newlineCursor,
+    '等待多行换行写回 TextArea'
+  );
+  const newlineProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, newline),
+    '等待多行换行后的代理同步',
+    multilineId
+  );
+
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  const selected = await waitForImeProxy(
+    send,
+    (proxy) =>
+      Number(proxy.selectionStart) === 0 &&
+      Number(proxy.selectionEnd) === String(proxy.value ?? '').length,
+    '等待 Ctrl+A 选中 TextArea 全文',
+    multilineId
+  );
+  const replacement = '替换\n完成';
+  const replacementCursor = utf8OffsetFromUtf16(
+    replacement,
+    replacement.length
+  );
+  await send('Input.insertText', { text: replacement });
+  const replaced = await waitForTextArea(
+    send,
+    id,
+    (state) =>
+      state.text === replacement &&
+      state.preedit === '' &&
+      state.cursor === replacementCursor &&
+      state.anchor === replacementCursor,
+    '等待多行全选替换写回 TextArea'
+  );
+  const replacedProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, replaced),
+    '等待多行全选替换后的代理同步',
+    multilineId
+  );
+  const replacedAx = await waitForImeProxyAx(
+    send,
+    multilineId,
+    (ax) =>
+      ax.found === true &&
+      ax.ignored === false &&
+      ax.role === 'textbox' &&
+      ax.name === '备注' &&
+      normalizeAxText(ax.value) === normalizeAxText(replaced.text) &&
+      ax.multiline === true &&
+      ax.focused === true,
+    '等待多行全选替换同步到 AXTree'
+  );
+  const replacedMirrorAx = await waitForImeProxyAx(
+    send,
+    'y901-a11y-note-in',
+    (ax) =>
+      ax.found === true &&
+      ax.ignored === false &&
+      ax.role === 'textbox' &&
+      ax.name === '备注' &&
+      normalizeAxText(ax.value) === normalizeAxText(replaced.text) &&
+      ax.multiline === true &&
+      ax.focused === false &&
+      (ax.properties.readonly === false ||
+        ax.properties.readonly === 'false'),
+    '等待 ARIA 镜像多行正文与可编辑语义'
+  );
+
+  await focusNode(send, 'after-in');
+  const after = await waitForTextInput(
+    send,
+    'after-in',
+    (state) => state.focused === true && state.text === 'tail',
+    '等待单行切换目标获得焦点'
+  );
+  const inputProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, after),
+    '等待切回单行隐藏 input 代理'
+  );
+  const afterDom = await evaluate(
+    send,
+    `(() => {
+      const input = document.getElementById('y901-ime');
+      const textarea = document.getElementById('${multilineId}');
+      return {
+        activeId: String(document.activeElement?.id || ''),
+        textareaHidden: textarea?.getAttribute('aria-hidden') || ''
+      };
+    })()`
+  );
+
+  await focusNode(send, id);
+  const back = await waitForTextArea(
+    send,
+    id,
+    (state) => state.focused === true && state.text === replacement,
+    '等待切回 TextArea 并保留正文'
+  );
+  const backProxy = await waitForImeProxy(
+    send,
+    (proxy) => imeProxyMatches(proxy, back),
+    '等待切回多行隐藏 textarea 代理',
+    multilineId
+  );
+  const backDom = await evaluate(
+    send,
+    `(() => {
+      const input = document.getElementById('y901-ime');
+      return {
+        activeId: String(document.activeElement?.id || ''),
+        inputHidden: input?.getAttribute('aria-hidden') || ''
+      };
+    })()`
+  );
+
+  return {
+    id,
+    rect: input.rect,
+    click,
+    focused: findNode(focusedTree, id).focused,
+    initialText: initial.text,
+    initialCursor: initial.cursor,
+    initialAnchor: initial.anchor,
+    initialProxy,
+    initialDom,
+    initialAx,
+    initialMirrorAx,
+    composingText: composing.text,
+    composingPreedit: composing.preedit,
+    composingCursor: composing.cursor,
+    composingAnchor: composing.anchor,
+    composingProxy,
+    insertedText: inserted.text,
+    insertedExpectedText: firstEdit.expected,
+    insertedCursor: inserted.cursor,
+    insertedExpectedCursor: firstCursor,
+    insertedProxy,
+    newlineText: newline.text,
+    newlineExpectedText: newlineEdit.expected,
+    newlineCursor: newline.cursor,
+    newlineExpectedCursor: newlineCursor,
+    newlineProxy,
+    selectedProxy: selected,
+    replacedText: replaced.text,
+    replacedCursor: replaced.cursor,
+    replacedExpectedCursor: replacementCursor,
+    replacedProxy,
+    replacedAx,
+    replacedMirrorAx,
+    afterText: after.text,
+    afterCursorUtf16: utf16OffsetFromUtf8Byte(after.text, after.cursor),
+    afterAnchorUtf16: utf16OffsetFromUtf8Byte(after.text, after.anchor),
+    inputProxy,
+    afterDom,
+    backText: back.text,
+    backCursorUtf16: utf16OffsetFromUtf8Byte(back.text, back.cursor),
+    backAnchorUtf16: utf16OffsetFromUtf8Byte(back.text, back.anchor),
+    backProxy,
+    backDom,
   };
 }
 
@@ -2141,7 +2823,7 @@ async function runDropMode(send) {
 
   const dir = await mkdtemp(join(tmpdir(), 'y901-drop-'));
   const specs = [
-    ['alpha.txt', 'alpha\n'],
+    ['FILE_SECRET_901.txt', 'alpha\n'],
     ['beta.csv', 'a,b\n1,2\n'],
     ['gamma.bin', '0123456789abcdef'],
   ];
@@ -2159,7 +2841,7 @@ async function runDropMode(send) {
 
     const probe = await waitForEventProbe(
       send,
-      (p) => p.dropCount >= 1 && (p.files?.length ?? 0) === specs.length,
+      (p) => p.dropCount >= 1 && p.fileCount === specs.length,
       '等待浏览器文件拖放进入 Host'
     );
     const tree = await waitForTree(
@@ -2167,11 +2849,40 @@ async function runDropMode(send) {
       (t) => String(findNode(t, 'status')?.value ?? '') !== initialStatus,
       '等待状态行显示拖入文件'
     );
+    const privacy = await evaluate(
+      send,
+      `(() => {
+        const rawProbe = window.y901EventProbe();
+        const rawSnapshot = window.y901DebugSnapshot();
+        const probe = JSON.parse(rawProbe);
+        const snapshot = JSON.parse(rawSnapshot);
+        const sentinel = 'FILE_SECRET_901';
+        return {
+          eventHasFilesField: Object.prototype.hasOwnProperty.call(probe, 'files'),
+          snapshotFilesField:
+            Object.prototype.hasOwnProperty.call(snapshot.hostEvents || {}, 'files'),
+          eventSentinelLeaked: rawProbe.includes(sentinel),
+          snapshotSentinelLeaked: rawSnapshot.includes(sentinel),
+          bodySentinelLeaked: document.body.innerText.includes(sentinel),
+          status: String(document.body.innerText || '')
+        };
+      })()`
+    );
+    if (
+      privacy.eventHasFilesField ||
+      privacy.snapshotFilesField ||
+      privacy.eventSentinelLeaked ||
+      privacy.snapshotSentinelLeaked ||
+      privacy.bodySentinelLeaked
+    ) {
+      throw new Error(`文件拖放隐私泄漏：${JSON.stringify(privacy)}`);
+    }
     return {
       initialStatus,
       status: String(findNode(tree, 'status').value ?? ''),
       dropCount: probe.dropCount,
-      files: probe.files,
+      fileCount: probe.fileCount,
+      privacy,
     };
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -2181,7 +2892,8 @@ async function runDropMode(send) {
 async function readA11ySurface(
   send,
   containerId = 'y901-a11y',
-  imeId = 'y901-ime'
+  imeId = 'y901-ime',
+  liveRegionBackendId = 0
 ) {
   const dom = await evaluate(
     send,
@@ -2189,6 +2901,18 @@ async function readA11ySurface(
       const container = document.getElementById(${JSON.stringify(containerId)});
       if (!container) return null;
       const nodes = Array.from(container.querySelectorAll('[data-y901-id]'));
+      const contentWrappers = Array.from(container.children).filter(
+        (node) => node.getAttribute('role') === 'none'
+      );
+      const contentWrapper =
+        contentWrappers.length === 1 ? contentWrappers[0] : null;
+      const wrappedNodes = contentWrapper
+        ? Array.from(contentWrapper.querySelectorAll('[data-y901-id]'))
+        : [];
+      const liveRegions = Array.from(
+        container.querySelectorAll('[data-y901-live-region="true"]')
+      );
+      const liveRegion = liveRegions.length === 1 ? liveRegions[0] : null;
       const htmlIds = nodes.map((node) => node.id).filter(Boolean);
       const activeDescendants = nodes
         .filter((node) => node.hasAttribute('aria-activedescendant'))
@@ -2220,6 +2944,8 @@ async function readA11ySurface(
           actions: el.getAttribute('data-y901-actions') || '',
           focused: el.getAttribute('data-y901-focused') === 'true',
           sensitive: el.getAttribute('data-y901-sensitive') === 'true',
+          required: el.getAttribute('aria-required') || '',
+          invalid: el.getAttribute('aria-invalid') || '',
         };
       };
       const activeDescendantFor = (id) => {
@@ -2258,6 +2984,8 @@ async function readA11ySurface(
           activeDescendant: node.getAttribute('aria-activedescendant') || '',
           focused: node.getAttribute('data-y901-focused') === 'true',
           sensitive: node.getAttribute('data-y901-sensitive') === 'true',
+          required: node.getAttribute('aria-required') || '',
+          invalid: node.getAttribute('aria-invalid') || '',
         };
       });
       const roleCount = (role) =>
@@ -2278,21 +3006,102 @@ async function readA11ySurface(
       // 验收页同时放入单行 TextInput 与多行 TextArea 的已知明文。
       // 这里检查整个隐藏 DOM 的文本与常用可访问属性，确保映射层没有把任一处原文透传出去。
       const probeSecrets = ['hunter2', 'multiline-secret-42', 'second-line-9'];
+      const pageSecret = window.y901A11yFormConfig?.sensitiveSecret;
+      if (pageSecret && !probeSecrets.includes(pageSecret)) {
+        probeSecrets.push(pageSecret);
+      }
+      const pageSensitiveError = window.y901A11yFormConfig?.sensitiveError;
+      if (pageSensitiveError && !probeSecrets.includes(pageSensitiveError)) {
+        probeSecrets.push(pageSensitiveError);
+      }
       const leakedText = probeSecrets.some((secret) =>
         String(container.textContent || '').includes(secret)
       );
       const leakedAttributes = nodes.some((node) =>
-        ['aria-label', 'aria-description', 'aria-valuetext', 'aria-valuenow'].some(
+        [
+          'aria-label',
+          'aria-description',
+          'aria-roledescription',
+          'aria-valuetext',
+          'aria-valuenow',
+          'data-y901-action-args',
+          'data-y901-value'
+        ].some(
           (name) =>
             probeSecrets.some((secret) =>
               String(node.getAttribute(name) || '').includes(secret)
             )
         )
       );
+      const imeElement = document.getElementById(${JSON.stringify(imeId)});
+      const imeLeakedText =
+        Boolean(imeElement) &&
+        probeSecrets.some((secret) =>
+          [String(imeElement.textContent || ''), String(imeElement.value || '')].some(
+            (value) => value.includes(secret)
+          )
+        );
+      const imeLeakedAttributes =
+        Boolean(imeElement) &&
+        [
+          'aria-label',
+          'aria-description',
+          'aria-roledescription',
+          'data-y901-action-args',
+          'data-y901-value',
+          'value'
+        ].some(
+          (name) =>
+            probeSecrets.some((secret) =>
+              String(imeElement.getAttribute(name) || '').includes(secret)
+            )
+        );
+      const hiddenByStyle = (style) =>
+        style.includes('clip:rect') &&
+        !style.includes('display:none') &&
+        !style.includes('visibility:hidden');
       return {
         role: container.getAttribute('role') || '',
         style: container.getAttribute('style') || '',
         count: nodes.length,
+        mirror: {
+          contentWrapperCount: contentWrappers.length,
+          wrappedNodeCount: wrappedNodes.length,
+          nodesOutsideWrapper: nodes.filter(
+            (node) => !contentWrapper || !contentWrapper.contains(node)
+          ).length,
+          allNodesWrapped:
+            Boolean(contentWrapper) &&
+            wrappedNodes.length === nodes.length &&
+            nodes.every((node) => contentWrapper.contains(node)),
+        },
+        liveRegion: liveRegion
+          ? {
+              count: liveRegions.length,
+              id: liveRegion.id || '',
+              role: liveRegion.getAttribute('role') || '',
+              live: liveRegion.getAttribute('aria-live') || '',
+              atomic: liveRegion.getAttribute('aria-atomic') || '',
+              text: liveRegion.textContent || '',
+              style: liveRegion.getAttribute('style') || '',
+              visuallyHidden: hiddenByStyle(liveRegion.getAttribute('style') || ''),
+              directChild: liveRegion.parentElement === container,
+              insideContentWrapper: Boolean(
+                contentWrapper && contentWrapper.contains(liveRegion)
+              ),
+            }
+          : {
+              count: liveRegions.length,
+              id: '',
+              role: '',
+              live: '',
+              atomic: '',
+              text: '',
+              style: '',
+              visuallyHidden: false,
+              directChild: false,
+              insideContentWrapper: false,
+            },
         htmlIdCount: htmlIds.length,
         uniqueHtmlIdCount: new Set(htmlIds).size,
         activeDescendantCount: activeDescendants.length,
@@ -2306,24 +3115,29 @@ async function readA11ySurface(
           button: roleCount('button'),
           menu: roleCount('menu'),
           menuitem: roleCount('menuitem'),
+          textbox: roleCount('textbox'),
+          group: roleCount('group'),
+          table: roleCount('table'),
+          cell: roleCount('cell'),
         },
         activeId: document.activeElement?.id || '',
         documentHasFocus: document.hasFocus(),
         visibilityState: document.visibilityState,
-        ime: (() => {
-          const el = document.getElementById(${JSON.stringify(imeId)});
-          if (!el) return null;
-          return {
-            type: el.type || '',
-            role: el.getAttribute('role') || '',
-            label: el.getAttribute('aria-label') || '',
-            description: el.getAttribute('aria-description') || '',
-            roleDescription: el.getAttribute('aria-roledescription') || '',
-            activeDescendant: el.getAttribute('aria-activedescendant') || '',
-            proxyId: el.getAttribute('data-y901-focus-proxy') || '',
-            value: el.value || '',
-          };
-        })(),
+        ime: imeElement
+          ? {
+              type: imeElement.type || '',
+              role: imeElement.getAttribute('role') || '',
+              label: imeElement.getAttribute('aria-label') || '',
+              description: imeElement.getAttribute('aria-description') || '',
+              roleDescription: imeElement.getAttribute('aria-roledescription') || '',
+              activeDescendant:
+                imeElement.getAttribute('aria-activedescendant') || '',
+              proxyId: imeElement.getAttribute('data-y901-focus-proxy') || '',
+              required: imeElement.getAttribute('aria-required') || '',
+              invalid: imeElement.getAttribute('aria-invalid') || '',
+              value: imeElement.value || '',
+            }
+          : null,
         user: byId('user-in'),
         password: byId('pass-in'),
         secretNote: byId('secret-note'),
@@ -2358,6 +3172,8 @@ async function readA11ySurface(
         menuitemCount: roleCount('menuitem'),
         status: byId('status'),
         secretLeakCount: Number(leakedText) + Number(leakedAttributes),
+        imeSecretLeakCount: Number(imeLeakedText) + Number(imeLeakedAttributes),
+        probeSecrets,
       };
     })()`
   );
@@ -2371,6 +3187,8 @@ async function readA11ySurface(
     );
     return {
       nodeId: node.nodeId ?? '',
+      parentId: node.parentId ?? '',
+      childIds: node.childIds ?? [],
       backendDOMNodeId: node.backendDOMNodeId ?? 0,
       role: node.role?.value ?? '',
       name: node.name?.value ?? '',
@@ -2386,6 +3204,52 @@ async function readA11ySurface(
       ),
     };
   });
+  const rawAxById = new Map(rawAxNodes.map((node) => [node.nodeId, node]));
+  const collectAxText = (rawNode, depth = 0, seen = new Set()) => {
+    if (!rawNode || depth > 8 || seen.has(rawNode.nodeId)) return '';
+    seen.add(rawNode.nodeId);
+    const parts = [
+      rawNode.name?.value,
+      rawNode.description?.value,
+      rawNode.value?.value,
+    ].filter((value) => typeof value === 'string' && value.length > 0);
+    for (const childId of rawNode.childIds ?? []) {
+      const child = rawAxById.get(childId);
+      const text = collectAxText(child, depth + 1, seen);
+      if (text) parts.push(text);
+    }
+    return [...new Set(parts)].join(' ').trim();
+  };
+  const liveRegionRaw =
+    liveRegionBackendId > 0
+      ? rawAxNodes.find(
+          (node) => node.backendDOMNodeId === liveRegionBackendId
+        ) ?? null
+      : null;
+  const liveRegionProperties = Object.fromEntries(
+    (liveRegionRaw?.properties ?? []).map((entry) => [
+      entry.name,
+      entry.value?.value ?? null,
+    ])
+  );
+  const axPropertyIsTrue = (value) => value === true || value === 'true';
+  const axLiveRegion = {
+    count: liveRegionRaw ? 1 : 0,
+    matched: Boolean(liveRegionRaw),
+    expectedBackendDOMNodeId: liveRegionBackendId || 0,
+    backendDOMNodeId: liveRegionRaw?.backendDOMNodeId ?? 0,
+    role: liveRegionRaw?.role?.value ?? '',
+    name: liveRegionRaw?.name?.value ?? '',
+    description: liveRegionRaw?.description?.value ?? '',
+    value: liveRegionRaw?.value?.value ?? '',
+    text: liveRegionRaw ? collectAxText(liveRegionRaw) : '',
+    live: liveRegionProperties.live ?? '',
+    atomic: axPropertyIsTrue(liveRegionProperties.atomic),
+    properties: liveRegionProperties,
+  };
+  const axSecretLeakCount = (dom.probeSecrets ?? []).filter((secret) =>
+    JSON.stringify(rawAxNodes).includes(secret)
+  ).length;
   const activeDescendantOf = (rawNode) => {
     const activeDescRaw =
       (rawNode?.properties ?? []).find((entry) => entry.name === 'activedescendant') ??
@@ -2461,6 +3325,16 @@ async function readA11ySurface(
     axMenuBarActiveDescendant: activeDescendantOf(menuBarRaw),
     axMenuActiveDescendant: activeDescendantOf(menuPopupRaw),
     axActiveDescendantEntries,
+    axLiveRegion,
+    axSecretLeakCount,
+    axRoleCounts: {
+      application: nodes.filter((node) => node.role === 'application').length,
+      textbox: nodes.filter((node) => node.role === 'textbox').length,
+      group: nodes.filter((node) => node.role === 'group').length,
+      table: nodes.filter((node) => node.role === 'table').length,
+      cell: nodes.filter((node) => node.role === 'cell').length,
+      alert: nodes.filter((node) => node.role === 'alert').length,
+    },
   };
 }
 
@@ -2469,14 +3343,20 @@ async function waitForA11ySurface(
   predicate,
   description,
   containerId = 'y901-a11y',
-  imeId = 'y901-ime'
+  imeId = 'y901-ime',
+  liveRegionBackendId = 0
 ) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   let lastError = '';
   while (Date.now() < deadline) {
     try {
-      last = await readA11ySurface(send, containerId, imeId);
+      last = await readA11ySurface(
+        send,
+        containerId,
+        imeId,
+        liveRegionBackendId
+      );
       if (last?.dom && predicate(last)) return last;
     } catch (error) {
       lastError = error?.message ?? String(error);
@@ -2558,6 +3438,53 @@ async function runA11yMode(send) {
     replacementStart: 0,
     replacementEnd: 0,
   });
+
+  const staleImeSecret = 'STALE_IME_SECRET_901';
+  await send('Input.imeSetComposition', {
+    text: staleImeSecret,
+    selectionStart: staleImeSecret.length,
+    selectionEnd: staleImeSecret.length,
+    replacementStart: 0,
+    replacementEnd: 0,
+  });
+  const passwordStaleComposition = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.password?.focused === true &&
+      surface.dom.ime?.type === 'password' &&
+      String(surface.dom.ime?.value ?? '').includes(staleImeSecret),
+    '等待密码框残留 IME 预编辑串'
+  );
+
+  // 敏感 A -> 敏感 B：type 仍为 password，只有节点身份变化。
+  // 隐藏 input 的旧 value/preedit 必须被清空，且浏览器焦点仍留在 IME 桥。
+  await focusTextInput(send, 'secret-note');
+  const secretNoteFocused = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.secretNote?.focused === true &&
+      surface.dom.ime?.proxyId === 'secret-note' &&
+      surface.dom.ime?.type === 'password',
+    '等待第二个敏感字段接管 IME 桥'
+  );
+  const sensitiveSwitch = {
+    staleValueBefore: String(passwordStaleComposition.dom.ime?.value ?? ''),
+    imeValueAfter: String(secretNoteFocused.dom.ime?.value ?? ''),
+    imeTypeAfter: String(secretNoteFocused.dom.ime?.type ?? ''),
+    proxyIdAfter: String(secretNoteFocused.dom.ime?.proxyId ?? ''),
+    activeIdAfter: String(secretNoteFocused.dom.activeId ?? ''),
+    staleLeakedInFocusedAx: secretNoteFocused.ax
+      .filter((node) => node.focused)
+      .some((node) =>
+        JSON.stringify({
+          role: node.role,
+          name: node.name,
+          value: node.value,
+          description: node.description,
+          properties: node.properties,
+        }).includes(staleImeSecret)
+      ),
+  };
 
   await focusTextInput(send, 'save');
   const saveFocused = await waitForA11ySurface(
@@ -2721,6 +3648,7 @@ async function runA11yMode(send) {
         imeType: passwordComposing.dom.ime?.type ?? '',
         compositionFocused: passwordCompositionFocused,
       },
+      sensitiveSwitch,
       secretNote: {
         role: ready.dom.secretNote.role,
         label: ready.dom.secretNote.label,
@@ -2758,6 +3686,1493 @@ async function runA11yMode(send) {
         })),
     },
     inputRect: input.rect,
+  };
+}
+
+function a11yFormAxTrue(value) {
+  return value === true || value === 'true';
+}
+
+function a11yFormDetail(surface, id) {
+  return surface.dom.details.find((node) => node.id === id) ?? null;
+}
+
+// 镜像内容会在语义变化时整体重建，group 的 backendDOMNodeId 因此不是稳定
+// 标识；AX 断言改按角色 + 可访问名字定位当前节点。
+function a11yFormAxGroup(surface, name) {
+  return (
+    surface.ax.find(
+      (node) => node.role === 'group' && node.name === name
+    ) ?? null
+  );
+}
+
+function a11yFormAxTextbox(surface, name, focused) {
+  return (
+    surface.ax.find(
+      (node) =>
+        node.role === 'textbox' &&
+        node.name === name &&
+        node.focused === focused
+    ) ?? null
+  );
+}
+
+function summarizeA11yFormAxNode(node) {
+  if (!node) return null;
+  return {
+    role: node.role,
+    name: node.name,
+    value: node.value,
+    description: node.description,
+    focused: node.focused,
+    required: a11yFormAxTrue(node.properties?.required),
+    invalid: a11yFormAxTrue(node.properties?.invalid),
+    backendDOMNodeId: node.backendDOMNodeId,
+    properties: node.properties,
+  };
+}
+
+function summarizeA11yFormPhase(
+  surface,
+  fieldId,
+  axName,
+  backendIds,
+  sensitiveGroupId = 'form.password',
+  sensitiveGroupLabel = '敏感密码'
+) {
+  const focusedTextboxes = surface.ax.filter(
+    (node) => node.role === 'textbox' && node.focused
+  );
+  const focusedBackendIds = focusedTextboxes.map(
+    (node) => node.backendDOMNodeId
+  );
+  const mirrorBackendIds = [
+    backendIds.email,
+    backendIds.phone,
+    backendIds.sensitive,
+  ].filter((id) => id > 0);
+  return {
+    fieldId,
+    activeId: surface.dom.activeId,
+    focusedIds: surface.dom.focusedIds,
+    focusedCount: surface.dom.focusedCount,
+    documentHasFocus: surface.dom.documentHasFocus,
+    visibilityState: surface.dom.visibilityState,
+    ime: surface.dom.ime,
+    mirror: a11yFormDetail(surface, fieldId),
+    sensitiveGroup: a11yFormDetail(surface, sensitiveGroupId),
+    axSensitiveGroup: summarizeA11yFormAxNode(
+      a11yFormAxGroup(surface, sensitiveGroupLabel)
+    ),
+    liveRegion: surface.dom.liveRegion,
+    axMirror: summarizeA11yFormAxNode(
+      a11yFormAxTextbox(surface, axName, false)
+    ),
+    axFocus: summarizeA11yFormAxNode(
+      a11yFormAxTextbox(surface, axName, true)
+    ),
+    axFocusedTextboxNames: focusedTextboxes.map((node) => node.name),
+    axFocusedBackendIds: focusedBackendIds,
+    axFocusedIsIme:
+      backendIds.ime > 0 && focusedBackendIds.includes(backendIds.ime),
+    axMirrorFocused: mirrorBackendIds.some((id) =>
+      focusedBackendIds.includes(id)
+    ),
+    axLiveRegion: surface.axLiveRegion,
+    axRoleCounts: surface.axRoleCounts,
+    axSecretLeakCount: surface.axSecretLeakCount,
+    domSecretLeakCount: surface.dom.secretLeakCount,
+    imeSecretLeakCount: surface.dom.imeSecretLeakCount,
+  };
+}
+
+async function installA11yFormObserver(send, containerId = 'y901-a11y') {
+  const installed = await evaluate(
+    send,
+    `(() => {
+      const container = document.getElementById(${JSON.stringify(containerId)});
+      const liveRegions = container
+        ? Array.from(
+            container.querySelectorAll('[data-y901-live-region="true"]')
+          )
+        : [];
+      if (liveRegions.length !== 1) {
+        return {
+          ok: false,
+          reason: 'expected exactly one marked live region',
+          count: liveRegions.length
+        };
+      }
+      const live = liveRegions[0];
+      window.__y901A11yFormObserver?.observer?.disconnect();
+      const state = {
+        mutations: 0,
+        textMutations: 0,
+        records: [],
+        observer: null,
+        live
+      };
+      const observer = new MutationObserver((entries) => {
+        for (const entry of entries) {
+          state.mutations += 1;
+          if (entry.type === 'childList' || entry.type === 'characterData') {
+            state.textMutations += 1;
+          }
+          state.records.push({
+            type: entry.type,
+            text: live.textContent || '',
+            activeId: document.activeElement?.id || '',
+            atMs: Math.round(performance.now())
+          });
+          if (state.records.length > 120) {
+            state.records.splice(0, state.records.length - 120);
+          }
+        }
+      });
+      observer.observe(live, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+      state.observer = observer;
+      window.__y901A11yFormObserver = state;
+      return {
+        ok: true,
+        mutations: 0,
+        textMutations: 0,
+        targetSameNode: Boolean(state.live && live && state.live === live),
+        targetConnected: Boolean(state.live?.isConnected),
+        targetId: state.live?.id || '',
+        targetText: state.live?.textContent || '',
+        liveRegionId: live.id || '',
+        liveRegionRole: live.getAttribute('role') || '',
+        text: live.textContent || '',
+        activeId: document.activeElement?.id || ''
+      };
+    })()`
+  );
+  if (!installed?.ok) {
+    throw new Error(`a11y-form live region 观察器安装失败：${JSON.stringify(installed)}`);
+  }
+  return installed;
+}
+
+async function readA11yFormObserver(send, containerId = 'y901-a11y') {
+  return evaluate(
+    send,
+    `(() => {
+      const state = window.__y901A11yFormObserver;
+      if (!state) return null;
+      const container = document.getElementById(${JSON.stringify(containerId)});
+      const liveRegions = container
+        ? Array.from(
+            container.querySelectorAll('[data-y901-live-region="true"]')
+          )
+        : [];
+      const live = liveRegions.length === 1 ? liveRegions[0] : null;
+      return {
+        mutations: state.mutations,
+        textMutations: state.textMutations,
+        targetSameNode: Boolean(state.live && live && state.live === live),
+        targetConnected: Boolean(state.live?.isConnected),
+        targetId: state.live?.id || '',
+        targetText: state.live?.textContent || '',
+        liveRegionCount: liveRegions.length,
+        liveRegionId: live?.id || '',
+        liveRegionRole: live?.getAttribute('role') || '',
+        text: live?.textContent || '',
+        activeId: document.activeElement?.id || '',
+        records: state.records.slice(-16)
+      };
+    })()`
+  );
+}
+
+async function readA11yFormBackendIds(
+  send,
+  ids,
+  containerId = 'y901-a11y',
+  imeId = 'y901-ime'
+) {
+  await send('DOM.enable');
+  const documentNode = await send('DOM.getDocument', { depth: 1 });
+  const containerSelector = `#${containerId}`;
+  const selectors = {
+    ime: `#${imeId}`,
+    liveRegion: `${containerSelector} [data-y901-live-region="true"]`,
+    sensitiveGroup: `${containerSelector} [data-y901-id="${ids.sensitiveGroupId}"]`,
+    email: `${containerSelector} [data-y901-id="${ids.emailId}"]`,
+    phone: `${containerSelector} [data-y901-id="${ids.phoneId}"]`,
+    sensitive: `${containerSelector} [data-y901-id="${ids.sensitiveId}"]`,
+  };
+  const result = {};
+  for (const [name, selector] of Object.entries(selectors)) {
+    const found = await send('DOM.querySelector', {
+      nodeId: documentNode.root.nodeId,
+      selector,
+    });
+    if (!found?.nodeId) {
+      result[name] = 0;
+      continue;
+    }
+    const described = await send('DOM.describeNode', { nodeId: found.nodeId });
+    result[name] = described?.node?.backendNodeId ?? 0;
+  }
+  return result;
+}
+
+function summarizeA11yFormReady(
+  surface,
+  backendIds,
+  sensitiveGroupId = 'form.password',
+  sensitiveGroupLabel = '敏感密码'
+) {
+  const findAx = (role, name) =>
+    surface.ax.find(
+      (node) => node.role === role && (!name || node.name === name)
+    ) ?? null;
+  const keyId = (id) => {
+    const node = a11yFormDetail(surface, id);
+    return node
+      ? {
+          domId: node.domId,
+          role: node.role,
+          label: node.label,
+          description: node.description,
+          required: node.required,
+          invalid: node.invalid,
+          sensitive: node.sensitive,
+        }
+      : null;
+  };
+  const tableAx = findAx('table', '校验结果');
+  return {
+    role: surface.dom.role,
+    count: surface.dom.count,
+    htmlIdCount: surface.dom.htmlIdCount,
+    uniqueHtmlIdCount: surface.dom.uniqueHtmlIdCount,
+    mirror: surface.dom.mirror,
+    liveRegion: surface.dom.liveRegion,
+    roles: surface.dom.roles,
+    activeId: surface.dom.activeId,
+    focusedIds: surface.dom.focusedIds,
+    focusedCount: surface.dom.focusedCount,
+    activeDescendantCount: surface.dom.activeDescendantCount,
+    activeDescendantValid: surface.dom.activeDescendantValid,
+    activeDescendants: surface.dom.activeDescendants,
+    nodes: {
+      email: keyId('form.email'),
+      emailInput: keyId('form.email.input'),
+      phoneInput: keyId('form.phone.input'),
+      sensitiveInput: keyId('form.password.input'),
+      sensitiveGroup: keyId(sensitiveGroupId),
+      table: keyId('form-summary'),
+      activeCell: keyId('form-summary#r0c0'),
+    },
+    axApplication: Boolean(findAx('application', 'Y901 application')),
+    axApplicationName: findAx('application', 'Y901 application')?.name ?? '',
+    axRoleCounts: surface.axRoleCounts,
+    axTextboxNames: surface.ax
+      .filter((node) => node.role === 'textbox')
+      .map((node) => node.name),
+    axGroupNames: surface.ax
+      .filter((node) => node.role === 'group')
+      .map((node) => node.name),
+    axTable: tableAx
+      ? {
+          name: tableAx.name,
+          backendDOMNodeId: tableAx.backendDOMNodeId,
+        }
+      : null,
+    axCellCount: surface.ax.filter((node) => node.role === 'cell').length,
+    axSensitiveGroup: summarizeA11yFormAxNode(
+      a11yFormAxGroup(surface, sensitiveGroupLabel)
+    ),
+    axActiveDescendant: surface.axActiveDescendant,
+    axLiveRegion: surface.axLiveRegion,
+    axSecretLeakCount: surface.axSecretLeakCount,
+    domSecretLeakCount: surface.dom.secretLeakCount,
+    imeSecretLeakCount: surface.dom.imeSecretLeakCount,
+  };
+}
+
+async function runA11yFormMode(send) {
+  const configDeadline = Date.now() + timeoutMs;
+  let config = null;
+  while (Date.now() < configDeadline) {
+    config = await evaluate(
+      send,
+      `(typeof window.y901A11yFormConfig === 'object'
+        ? window.y901A11yFormConfig
+        : null)`
+    );
+    if (config) break;
+    await sleep(100);
+  }
+  if (!config) {
+    const page = await evaluate(
+      send,
+      `(() => ({
+        title: document.title,
+        readyState: document.readyState,
+        scripts: Array.from(document.scripts).map((script) => script.src)
+      }))()`
+    );
+    throw new Error(
+      `a11y-form 页面没有发布 window.y901A11yFormConfig：${JSON.stringify(page)}`
+    );
+  }
+  const emailId = String(config.emailId ?? 'form.email.input');
+  const phoneId = String(config.phoneId ?? 'form.phone.input');
+  const sensitiveId = String(config.sensitiveId ?? 'form.password.input');
+  const emailLabel = String(config.emailLabel ?? '邮箱');
+  const phoneLabel = String(config.phoneLabel ?? '电话');
+  const sensitiveLabel = String(config.sensitiveLabel ?? '敏感密码');
+  const emailAnnouncement = String(
+    config.errorAnnouncement ?? '输入无效：请输入邮箱'
+  );
+  const sensitiveAnnouncement = String(
+    config.sensitiveAnnouncement ?? '输入无效，请检查该字段'
+  );
+  const phoneValue = String(config.phoneValue ?? '13800138000');
+  const sensitiveError = String(config.sensitiveError ?? '');
+  const sensitiveGroupId = String(config.sensitiveGroupId ?? 'form.password');
+  const sensitivePlaceholder = '敏感内容已隐藏';
+  const tableId = String(config.tableId ?? 'form-summary');
+  const tableLabel = String(config.tableLabel ?? '校验结果');
+  const activeCellDomId = String(
+    config.activeCellDomId ?? 'y901-a11y-form-summary_u23_r0c0'
+  );
+
+  await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.count > 0 &&
+      surface.dom.liveRegion.count === 1 &&
+      surface.dom.roles.textbox >= 3 &&
+      surface.dom.roles.group >= 3 &&
+      surface.dom.roles.table >= 1 &&
+      surface.dom.roles.cell >= 6 &&
+      surface.dom.activeDescendantValid &&
+      surface.axRoleCounts.application > 0,
+    '等待 a11y-form 的隐藏 ARIA 镜像、live region 与表格发布'
+  );
+  const backendIds = await readA11yFormBackendIds(
+    send,
+    { emailId, phoneId, sensitiveId, sensitiveGroupId },
+    'y901-a11y',
+    'y901-ime'
+  );
+  if (
+    backendIds.ime <= 0 ||
+    backendIds.liveRegion <= 0 ||
+    backendIds.sensitiveGroup <= 0 ||
+    backendIds.email <= 0 ||
+    backendIds.phone <= 0 ||
+    backendIds.sensitive <= 0
+  ) {
+    throw new Error(`a11y-form 关键 DOM 节点 backendNodeId 缺失：${JSON.stringify(backendIds)}`);
+  }
+  const readFormSurface = () =>
+    readA11ySurface(
+      send,
+      'y901-a11y',
+      'y901-ime',
+      backendIds.liveRegion
+    );
+  const waitFormSurface = (predicate, description) =>
+    waitForA11ySurface(
+      send,
+      predicate,
+      description,
+      'y901-a11y',
+      'y901-ime',
+      backendIds.liveRegion
+    );
+  // Chrome 的 AXTree 在页面/节点刚创建时可能比 DOM 晚一拍。这里先等
+  // group 的脱敏描述真正出现在 AX 节点上，再快照 initial，避免把
+  // “DOM 已正确、AX 尚未刷新”误判为无障碍失败。
+  const sensitiveGroupAxDescriptionMatches = (surface) =>
+    a11yFormAxGroup(surface, sensitiveLabel)?.description ===
+    sensitivePlaceholder;
+  await waitFormSurface(
+    sensitiveGroupAxDescriptionMatches,
+    '等待 Chrome AXTree 暴露敏感 FormField group 的脱敏描述'
+  );
+  const initialSurface = await readFormSurface();
+  const observerInstall = await installA11yFormObserver(send);
+
+  await focusTextInput(send, emailId);
+  const emailSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.ime?.proxyId === emailId &&
+      surface.dom.ime?.required === 'true' &&
+      surface.dom.ime?.invalid === 'true' &&
+      surface.axLiveRegion.matched === true &&
+      surface.dom.liveRegion.text === emailAnnouncement &&
+      a11yFormDetail(surface, emailId)?.focused === true,
+    '等待邮箱 required+invalid 焦点代理与首次公告'
+  );
+  await sleep(80);
+  const emailObserver = await readA11yFormObserver(send);
+  await sleep(650);
+  const emailIdleSurface = await readFormSurface();
+  const emailIdleObserver = await readA11yFormObserver(send);
+
+  const freshnessTamper = await evaluate(
+    send,
+    `(() => {
+      const ime = document.getElementById('y901-ime');
+      const container = document.getElementById('y901-a11y');
+      const live = container?.querySelector(
+        '[data-y901-live-region="true"]'
+      );
+      if (!ime || !container || !live) {
+        return {
+          ok: false,
+          hasIme: Boolean(ime),
+          hasContainer: Boolean(container),
+          hasLiveRegion: Boolean(live)
+        };
+      }
+      const attrs = [
+        'aria-label',
+        'aria-description',
+        'aria-roledescription',
+        'aria-required',
+        'aria-invalid',
+        'data-y901-focus-proxy'
+      ];
+      const before = Object.fromEntries(
+        attrs.map((name) => [name, ime.getAttribute(name) || ''])
+      );
+      live.textContent = '';
+      window.__y901AriaFreshnessRecovery?.observer?.disconnect();
+      const recovery = {
+        live,
+        textMutations: 0,
+        records: [],
+        observer: null
+      };
+      const recoveryObserver = new MutationObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.type === 'childList' || entry.type === 'characterData') {
+            recovery.textMutations += 1;
+            recovery.records.push({
+              type: entry.type,
+              text: live.textContent || '',
+              atMs: Math.round(performance.now())
+            });
+          }
+        }
+        if (recovery.records.length > 20) {
+          recovery.records.splice(0, recovery.records.length - 20);
+        }
+      });
+      recoveryObserver.observe(live, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+      recovery.observer = recoveryObserver;
+      window.__y901AriaFreshnessRecovery = recovery;
+      for (const name of attrs) ime.removeAttribute(name);
+      ime.remove();
+      window.__y901AriaFreshness = { ime, live, attrs, before };
+      return {
+        ok: true,
+        imeConnectedAfterRemove: ime.isConnected,
+        liveTextAfterClear: live.textContent || '',
+        removedProxyAttrs: attrs.filter(
+          (name) => !ime.hasAttribute(name)
+        ).length,
+        savedProxyId: before['data-y901-focus-proxy'] || ''
+      };
+    })()`
+  );
+  if (!freshnessTamper?.ok) {
+    throw new Error(
+      `a11y-form freshness 篡改准备失败：${JSON.stringify(freshnessTamper)}`
+    );
+  }
+  const freshnessTamperObserver = await readA11yFormObserver(send);
+  const freshnessRecoveredSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.ime?.proxyId === emailId &&
+      surface.dom.ime?.required === 'true' &&
+      surface.dom.ime?.invalid === 'true' &&
+      surface.dom.liveRegion.count === 1 &&
+      surface.dom.liveRegion.text === emailAnnouncement,
+    '等待 runtime 自行恢复被删除 IME 焦点代理的 activeElement 与 live region 文本'
+  );
+  await sleep(80);
+  const freshnessNode = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaFreshness;
+      const ime = document.getElementById('y901-ime');
+      const live = document.querySelector(
+        '#y901-a11y [data-y901-live-region="true"]'
+      );
+      return {
+        sameNode: Boolean(state && ime && ime === state.ime),
+        activeSameNode: Boolean(
+          state?.ime && document.activeElement?.isSameNode(state.ime)
+        ),
+        activeId: document.activeElement?.id || '',
+        connected: Boolean(ime?.isConnected),
+        parentTag: ime?.parentElement?.tagName || '',
+        proxyId: ime?.getAttribute('data-y901-focus-proxy') || '',
+        label: ime?.getAttribute('aria-label') || '',
+        required: ime?.getAttribute('aria-required') || '',
+        invalid: ime?.getAttribute('aria-invalid') || '',
+        roleDescription: ime?.getAttribute('aria-roledescription') || '',
+        liveId: live?.id || '',
+        liveRole: live?.getAttribute('role') || '',
+        live: live?.getAttribute('aria-live') || '',
+        liveAtomic: live?.getAttribute('aria-atomic') || '',
+        liveText: live?.textContent || '',
+        liveParentId: live?.parentElement?.id || '',
+        liveParentTag: live?.parentElement?.tagName || '',
+        liveDirectChild:
+          Boolean(live) &&
+          live.parentElement === document.getElementById('y901-a11y')
+      };
+    })()`
+  );
+  const freshnessRecoveredObserver = await readA11yFormObserver(send);
+  const freshnessRecovery = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaFreshnessRecovery;
+      const live = document.querySelector(
+        '#y901-a11y [data-y901-live-region="true"]'
+      );
+      if (!state) return null;
+      return {
+        sameNode: Boolean(state.live && live && state.live === live),
+        observerTargetSameNode: Boolean(state.live && live && state.live === live),
+        targetConnected: Boolean(state.live?.isConnected),
+        targetId: state.live?.id || '',
+        targetText: state.live?.textContent || '',
+        liveText: live?.textContent || '',
+        textMutations: state.textMutations,
+        records: state.records.slice(-8)
+      };
+    })()`
+  );
+  const liveMoveTamper = await evaluate(
+    send,
+    `(() => {
+      const container = document.getElementById('y901-a11y');
+      const live = container?.querySelector(
+        '[data-y901-live-region="true"]'
+      );
+      if (!live) {
+        return { ok: false, hasContainer: Boolean(container), hasLiveRegion: Boolean(live) };
+      }
+      const beforeParentId = live.parentElement?.id || '';
+      const beforeParentTag = live.parentElement?.tagName || '';
+      document.body.appendChild(live);
+      window.__y901AriaLiveMove = { live };
+      return {
+        ok: true,
+        beforeParentId,
+        beforeParentTag,
+        movedParentTag: live.parentElement?.tagName || '',
+        movedDirectChild:
+          live.parentElement === document.getElementById('y901-a11y')
+      };
+    })()`
+  );
+  if (!liveMoveTamper?.ok) {
+    throw new Error(
+      `a11y-form live region 移动篡改准备失败：${JSON.stringify(liveMoveTamper)}`
+    );
+  }
+  const liveMoveRecoveredSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.liveRegion.count === 1 &&
+      surface.dom.liveRegion.id === 'y901-live' &&
+      surface.dom.liveRegion.directChild === true &&
+      surface.dom.liveRegion.text === emailAnnouncement,
+    '等待被移到 body 的 live region 回到本实例 container 下'
+  );
+  const liveMoveNode = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaLiveMove;
+      const container = document.getElementById('y901-a11y');
+      const live = container?.querySelector(
+        '[data-y901-live-region="true"]'
+      );
+      return {
+        sameNode: Boolean(state && live && live === state.live),
+        connected: Boolean(live?.isConnected),
+        parentId: live?.parentElement?.id || '',
+        parentTag: live?.parentElement?.tagName || '',
+        directChild:
+          Boolean(live) &&
+          live.parentElement === container,
+        id: live?.id || '',
+        role: live?.getAttribute('role') || '',
+        live: live?.getAttribute('aria-live') || '',
+        atomic: live?.getAttribute('aria-atomic') || '',
+        text: live?.textContent || ''
+      };
+    })()`
+  );
+  // 前面的 waitFormSurface 已要求 runtime 自己把缓存 IME 恢复为 activeElement；
+  // 这里只等待空闲帧，不能再手工 focus，否则会掩盖恢复失败。
+  await sleep(650);
+  const freshnessIdleSurface = await readFormSurface();
+  const freshnessIdleObserver = await readA11yFormObserver(send);
+  const freshnessIdleRecovery = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaFreshnessRecovery;
+      const live = document.querySelector(
+        '#y901-a11y [data-y901-live-region="true"]'
+      );
+      if (!state) return null;
+      return {
+        sameNode: Boolean(state.live && live && state.live === live),
+        observerTargetSameNode: Boolean(state.live && live && state.live === live),
+        targetConnected: Boolean(state.live?.isConnected),
+        targetId: state.live?.id || '',
+        targetText: state.live?.textContent || '',
+        liveText: live?.textContent || '',
+        textMutations: state.textMutations,
+        records: state.records.slice(-8)
+      };
+    })()`
+  );
+  const freshness = {
+    tamper: freshnessTamper,
+    tamperWrites: freshnessTamperObserver.textMutations,
+    node: freshnessNode,
+    recovered: {
+      proxyId: freshnessRecoveredSurface.dom.ime?.proxyId || '',
+      required: freshnessRecoveredSurface.dom.ime?.required || '',
+      invalid: freshnessRecoveredSurface.dom.ime?.invalid || '',
+      roleDescription:
+        freshnessRecoveredSurface.dom.ime?.roleDescription || '',
+      liveId: freshnessRecoveredSurface.dom.liveRegion.id || '',
+      liveRole: freshnessRecoveredSurface.dom.liveRegion.role || '',
+      live: freshnessRecoveredSurface.dom.liveRegion.live || '',
+      liveAtomic: freshnessRecoveredSurface.dom.liveRegion.atomic || '',
+      liveText: freshnessRecoveredSurface.dom.liveRegion.text,
+      liveDirectChild: freshnessRecoveredSurface.dom.liveRegion.directChild,
+      activeId: freshnessRecoveredSurface.dom.activeId
+    },
+    liveMove: {
+      tamper: liveMoveTamper,
+      node: liveMoveNode,
+      recoveredText: liveMoveRecoveredSurface.dom.liveRegion.text,
+      recoveredId: liveMoveRecoveredSurface.dom.liveRegion.id,
+      recoveredDirectChild: liveMoveRecoveredSurface.dom.liveRegion.directChild
+    },
+    recoveredObserver: freshnessRecoveredObserver,
+    recovery: freshnessRecovery,
+    recoveredWrites: freshnessRecovery?.textMutations ?? -1,
+    idleObserver: freshnessIdleObserver,
+    idleRecovery: freshnessIdleRecovery,
+    idleWrites: freshnessIdleRecovery?.textMutations ?? -1,
+    idleLiveText: freshnessIdleSurface.dom.liveRegion.text,
+    idleProxyId: freshnessIdleSurface.dom.ime?.proxyId || ''
+  };
+  if (
+    !freshnessTamper.ok ||
+    freshnessTamper.imeConnectedAfterRemove ||
+    freshnessTamper.liveTextAfterClear !== '' ||
+    freshnessTamper.removedProxyAttrs !== 6 ||
+    freshnessTamper.savedProxyId !== emailId ||
+    !freshnessNode.sameNode ||
+    !freshnessNode.activeSameNode ||
+    freshnessNode.activeId !== 'y901-ime' ||
+    !freshnessNode.connected ||
+    freshnessNode.parentTag !== 'BODY' ||
+    freshnessNode.proxyId !== emailId ||
+    freshnessNode.label !== emailLabel ||
+    freshnessNode.required !== 'true' ||
+    freshnessNode.invalid !== 'true' ||
+    freshnessNode.roleDescription !== '' ||
+    freshnessNode.liveId !== 'y901-live' ||
+    freshnessNode.liveRole !== 'alert' ||
+    freshnessNode.live !== 'assertive' ||
+    freshnessNode.liveAtomic !== 'true' ||
+    freshnessNode.liveText !== emailAnnouncement ||
+    freshnessNode.liveParentId !== 'y901-a11y' ||
+    freshnessNode.liveParentTag !== 'DIV' ||
+    !freshnessNode.liveDirectChild ||
+    freshnessRecoveredSurface.dom.activeId !== 'y901-ime' ||
+    freshnessRecoveredSurface.dom.ime?.proxyId !== emailId ||
+    freshnessRecoveredSurface.dom.ime?.roleDescription !== '' ||
+    freshnessRecoveredSurface.dom.liveRegion.id !== 'y901-live' ||
+    freshnessRecoveredSurface.dom.liveRegion.role !== 'alert' ||
+    freshnessRecoveredSurface.dom.liveRegion.live !== 'assertive' ||
+    freshnessRecoveredSurface.dom.liveRegion.atomic !== 'true' ||
+    !freshnessRecoveredSurface.dom.liveRegion.directChild ||
+    freshnessRecoveredSurface.dom.liveRegion.text !== emailAnnouncement ||
+    !freshnessRecoveredObserver.targetSameNode ||
+    !freshnessRecoveredObserver.targetConnected ||
+    !freshnessRecovery ||
+    !freshnessRecovery.sameNode ||
+    !freshnessRecovery.observerTargetSameNode ||
+    !freshnessRecovery.targetConnected ||
+    freshnessRecovery.targetId !== 'y901-live' ||
+    freshnessRecovery.targetText !== emailAnnouncement ||
+    freshnessRecovery.liveText !== emailAnnouncement ||
+    freshnessRecovery.textMutations !== 1 ||
+    !freshnessIdleObserver.targetSameNode ||
+    !freshnessIdleObserver.targetConnected ||
+    !freshnessIdleRecovery ||
+    !freshnessIdleRecovery.sameNode ||
+    !freshnessIdleRecovery.observerTargetSameNode ||
+    !freshnessIdleRecovery.targetConnected ||
+    freshnessIdleRecovery.textMutations !== 1 ||
+    freshnessIdleSurface.dom.liveRegion.text !== emailAnnouncement ||
+    freshnessIdleSurface.dom.ime?.proxyId !== emailId ||
+    !liveMoveTamper.ok ||
+    liveMoveTamper.beforeParentId !== 'y901-a11y' ||
+    liveMoveTamper.movedDirectChild ||
+    liveMoveNode.sameNode !== true ||
+    liveMoveNode.connected !== true ||
+    liveMoveNode.parentId !== 'y901-a11y' ||
+    liveMoveNode.parentTag !== 'DIV' ||
+    liveMoveNode.directChild !== true ||
+    liveMoveNode.id !== 'y901-live' ||
+    liveMoveNode.role !== 'alert' ||
+    liveMoveNode.live !== 'assertive' ||
+    liveMoveNode.atomic !== 'true' ||
+    liveMoveNode.text !== emailAnnouncement
+  ) {
+    throw new Error(
+      `a11y-form 同指纹 freshness 恢复、同节点观察或单次公告失败：${JSON.stringify(freshness)}`
+    );
+  }
+
+  // ---- ARIA 拓扑恢复：整容器/内容层被删除或替换后仍复用同一批节点 ----
+  const topologyTamper = await evaluate(
+    send,
+    `(() => {
+      const oldContainer = document.getElementById('y901-a11y');
+      const oldContent = Array.from(oldContainer?.children || []).find(
+        (node) => node.getAttribute('role') === 'none'
+      );
+      if (!oldContainer || !oldContent) {
+        return { ok: false, hasContainer: Boolean(oldContainer), hasContent: Boolean(oldContent) };
+      }
+      oldContainer.remove();
+      const intruder = document.createElement('div');
+      intruder.id = 'y901-a11y';
+      intruder.setAttribute('role', 'application');
+      intruder.setAttribute('data-y901-aria-impostor', 'true');
+      document.body.appendChild(intruder);
+      window.__y901AriaTopology = { oldContainer, oldContent, intruder };
+      return {
+        ok: true,
+        containerConnectedAfterRemove: oldContainer.isConnected,
+        contentConnectedAfterRemove: oldContent.isConnected,
+        intruderId: intruder.id
+      };
+    })()`
+  );
+  if (!topologyTamper?.ok) {
+    throw new Error(`a11y-form ARIA 容器替换准备失败：${JSON.stringify(topologyTamper)}`);
+  }
+  const topologyRecoveredSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.role === 'application' &&
+      surface.dom.count > 0 &&
+      surface.dom.mirror.allNodesWrapped === true &&
+      surface.dom.liveRegion.directChild === true,
+    '等待被替换的 ARIA 容器恢复缓存节点与语义内容'
+  );
+  const topologyRecovered = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaTopology;
+      const container = document.getElementById('y901-a11y');
+      const content = Array.from(container?.children || []).find(
+        (node) => node.getAttribute('role') === 'none'
+      );
+      return {
+        sameContainer: Boolean(state && container && state.oldContainer === container),
+        containerConnected: Boolean(state?.oldContainer?.isConnected),
+        containerParentTag: container?.parentElement?.tagName || '',
+        sameContent: Boolean(state && content && state.oldContent === content),
+        contentDirectChild: Boolean(content && content.parentElement === container),
+        contentNodeCount: content?.querySelectorAll('[data-y901-id]').length || 0,
+        intruderConnected: Boolean(state?.intruder?.isConnected),
+        intruderId: state?.intruder?.id || ''
+      };
+    })()`
+  );
+
+  const contentTamper = await evaluate(
+    send,
+    `(() => {
+      const container = document.getElementById('y901-a11y');
+      const content = Array.from(container?.children || []).find(
+        (node) => node.getAttribute('role') === 'none'
+      );
+      if (!container || !content) {
+        return { ok: false, hasContainer: Boolean(container), hasContent: Boolean(content) };
+      }
+      content.remove();
+      window.__y901AriaContent = { container, content };
+      return {
+        ok: true,
+        contentConnectedAfterRemove: content.isConnected,
+        nodeCountBefore: content.querySelectorAll('[data-y901-id]').length
+      };
+    })()`
+  );
+  if (!contentTamper?.ok) {
+    throw new Error(`a11y-form ARIA 内容层删除准备失败：${JSON.stringify(contentTamper)}`);
+  }
+  const contentRecoveredSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.count > 0 &&
+      surface.dom.mirror.contentWrapperCount === 1 &&
+      surface.dom.mirror.allNodesWrapped === true &&
+      surface.dom.liveRegion.directChild === true,
+    '等待被删除的 ARIA 内容层恢复同一 wrapper 与语义节点'
+  );
+  const contentRecovered = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaContent;
+      const container = document.getElementById('y901-a11y');
+      const content = Array.from(container?.children || []).find(
+        (node) => node.getAttribute('role') === 'none'
+      );
+      return {
+        sameContainer: Boolean(state && container && state.container === container),
+        sameContent: Boolean(state && content && state.content === content),
+        contentConnected: Boolean(state?.content?.isConnected),
+        contentDirectChild: Boolean(content && content.parentElement === container),
+        contentNodeCount: content?.querySelectorAll('[data-y901-id]').length || 0
+      };
+    })()`
+  );
+
+  await evaluate(
+    send,
+    `document.querySelector('#y901-a11y [data-y901-id="form-summary#r1c0"]')?.click()`
+  );
+  const topologyClickSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.activeDescendants.some(
+        (entry) => entry.target === 'y901-a11y-form-summary_u23_r1c0'
+      ) &&
+      a11yFormDetail(surface, 'form-summary#r1')?.selected === 'true',
+    '等待 ARIA 拓扑恢复后的委托 click 仍能选中表格单元格'
+  );
+
+  await focusTextInput(send, phoneId);
+  const phoneSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.ime?.proxyId === phoneId &&
+      surface.dom.ime?.required === 'true' &&
+      surface.dom.ime?.invalid === '' &&
+      surface.axLiveRegion.matched === true &&
+      surface.dom.liveRegion.text === '' &&
+      a11yFormDetail(surface, phoneId)?.focused === true,
+    '等待切到有效电话字段后清除 invalid 与 live region'
+  );
+  await sleep(80);
+  const phoneObserver = await readA11yFormObserver(send);
+  await sleep(350);
+  const phoneIdleSurface = await readFormSurface();
+  const phoneIdleObserver = await readA11yFormObserver(send);
+
+  await focusTextInput(send, emailId);
+  const emailAgainSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.ime?.proxyId === emailId &&
+      surface.dom.ime?.invalid === 'true' &&
+      surface.axLiveRegion.matched === true &&
+      surface.dom.liveRegion.text === emailAnnouncement &&
+      a11yFormDetail(surface, emailId)?.focused === true,
+    '等待再次聚焦邮箱后重新公告同一错误'
+  );
+  await sleep(120);
+  const emailAgainObserver = await readA11yFormObserver(send);
+
+  await focusTextInput(send, sensitiveId);
+  const sensitiveSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.ime?.proxyId === sensitiveId &&
+      surface.dom.ime?.required === 'true' &&
+      surface.dom.ime?.invalid === 'true' &&
+      surface.axLiveRegion.matched === true &&
+      surface.dom.liveRegion.text === sensitiveAnnouncement &&
+      sensitiveGroupAxDescriptionMatches(surface) &&
+      a11yFormDetail(surface, sensitiveId)?.focused === true,
+    '等待敏感字段只播报固定通用文案'
+  );
+  await sleep(120);
+  const sensitiveObserver = await readA11yFormObserver(send);
+
+  // ---- 同 id IME 替换：缓存节点优先，新节点不能偷走旧监听器 ----
+  await focusTextInput(send, phoneId);
+  const imeReplacementBefore = await waitForTextInput(
+    send,
+    phoneId,
+    (input) => input.focused === true,
+    '等待电话字段获得焦点以验证同 id IME 替换'
+  );
+  const imeReplacementTamper = await evaluate(
+    send,
+    `(() => {
+      const oldIme = document.getElementById('y901-ime');
+      if (!oldIme) {
+        return { ok: false, hasOldIme: false };
+      }
+      const oldWasFocused = document.activeElement === oldIme;
+      oldIme.remove();
+      const impostor = document.createElement('input');
+      impostor.id = 'y901-ime';
+      impostor.type = 'text';
+      impostor.setAttribute('data-y901-ime-impostor', 'true');
+      impostor.style.cssText =
+        'position:absolute;width:1px;height:1px;opacity:0;pointer-events:none';
+      document.body.appendChild(impostor);
+      window.__y901ImeReplacement = { oldIme, impostor };
+      return {
+        ok: true,
+        oldWasFocused,
+        oldConnectedAfterRemove: oldIme.isConnected,
+        impostorId: impostor.id,
+        oldTag: oldIme.tagName,
+        impostorTag: impostor.tagName
+      };
+    })()`
+  );
+  if (!imeReplacementTamper?.ok) {
+    throw new Error(
+      `a11y-form 同 id IME 替换准备失败：${JSON.stringify(imeReplacementTamper)}`
+    );
+  }
+  const imeReplacementSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.ime?.proxyId === phoneId &&
+      surface.dom.ime?.required === 'true' &&
+      surface.dom.ime?.invalid === '' &&
+      surface.dom.liveRegion.text === '',
+    '等待同 id 新 input 被拒绝并恢复缓存 IME 节点'
+  );
+  const imeReplacementNode = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901ImeReplacement;
+      const current = document.getElementById('y901-ime');
+      return {
+        sameOldNode: Boolean(state && current && current === state.oldIme),
+        oldConnected: Boolean(state?.oldIme?.isConnected),
+        currentParentTag: current?.parentElement?.tagName || '',
+        currentProxyId:
+          current?.getAttribute('data-y901-focus-proxy') || '',
+        currentOwner: current?.getAttribute('data-y901-ime-owner') || '',
+        activeIsOldNode: Boolean(state?.oldIme && document.activeElement === state.oldIme),
+        activeId: document.activeElement?.id || '',
+        impostorConnected: Boolean(state?.impostor?.isConnected),
+        impostorId: state?.impostor?.id || '',
+        impostorHasReservedId:
+          Boolean(state?.impostor) &&
+          state.impostor.id === 'y901-ime'
+      };
+    })()`
+  );
+  await send('Input.insertText', { text: '9' });
+  const imeReplacementTyped = await waitForTextInput(
+    send,
+    phoneId,
+    (input) =>
+      input.focused === true &&
+      input.text === `${imeReplacementBefore.text}9`,
+    '等待恢复后的缓存 IME 节点把真实输入送进 TextInput'
+  );
+
+  return {
+    config: {
+      emailId,
+      phoneId,
+      sensitiveId,
+      emailLabel,
+      phoneLabel,
+      sensitiveLabel,
+      emailAnnouncement,
+      sensitiveAnnouncement,
+      phoneValue,
+      sensitiveError,
+      sensitiveGroupId,
+      tableId,
+      tableLabel,
+      activeCellDomId,
+      sensitiveSecret: String(config.sensitiveSecret ?? ''),
+    },
+    backendNodeIds: backendIds,
+    initial: summarizeA11yFormReady(
+      initialSurface,
+      backendIds,
+      sensitiveGroupId,
+      sensitiveLabel
+    ),
+    observers: {
+      install: observerInstall,
+      email: emailObserver,
+      emailIdle: emailIdleObserver,
+      phone: phoneObserver,
+      phoneIdle: phoneIdleObserver,
+      emailAgain: emailAgainObserver,
+      sensitive: sensitiveObserver,
+    },
+    freshness,
+    topologyRecovery: {
+      tamper: topologyTamper,
+      node: topologyRecovered,
+      surface: {
+        count: topologyRecoveredSurface.dom.count,
+        wrapperCount: topologyRecoveredSurface.dom.mirror.contentWrapperCount,
+        allNodesWrapped: topologyRecoveredSurface.dom.mirror.allNodesWrapped,
+        liveText: topologyRecoveredSurface.dom.liveRegion.text
+      }
+    },
+    contentRecovery: {
+      tamper: contentTamper,
+      node: contentRecovered,
+      surface: {
+        count: contentRecoveredSurface.dom.count,
+        wrapperCount: contentRecoveredSurface.dom.mirror.contentWrapperCount,
+        allNodesWrapped: contentRecoveredSurface.dom.mirror.allNodesWrapped,
+        liveText: contentRecoveredSurface.dom.liveRegion.text
+      },
+      click: {
+        activeId: topologyClickSurface.dom.activeId,
+        proxyId: topologyClickSurface.dom.ime?.proxyId || '',
+        target:
+          topologyClickSurface.dom.activeDescendants.find(
+            (entry) => entry.target === 'y901-a11y-form-summary_u23_r1c0'
+          )?.target || '',
+        rowSelected:
+          a11yFormDetail(topologyClickSurface, 'form-summary#r1')?.selected ===
+          'true'
+      }
+    },
+    imeReplacement: {
+      beforeText: imeReplacementBefore.text,
+      tamper: imeReplacementTamper,
+      node: imeReplacementNode,
+      surface: {
+        proxyId: imeReplacementSurface.dom.ime?.proxyId || '',
+        required: imeReplacementSurface.dom.ime?.required || '',
+        invalid: imeReplacementSurface.dom.ime?.invalid || '',
+        liveText: imeReplacementSurface.dom.liveRegion.text || ''
+      },
+      typedText: imeReplacementTyped.text,
+      typedFocused: imeReplacementTyped.focused
+    },
+    email: {
+      ...summarizeA11yFormPhase(
+        emailSurface,
+        emailId,
+        emailLabel,
+        backendIds,
+        sensitiveGroupId,
+        sensitiveLabel
+      ),
+      observer: emailObserver,
+    },
+    emailIdle: {
+      ...summarizeA11yFormPhase(
+        emailIdleSurface,
+        emailId,
+        emailLabel,
+        backendIds,
+        sensitiveGroupId,
+        sensitiveLabel
+      ),
+      observer: emailIdleObserver,
+    },
+    phone: {
+      ...summarizeA11yFormPhase(
+        phoneSurface,
+        phoneId,
+        phoneLabel,
+        backendIds,
+        sensitiveGroupId,
+        sensitiveLabel
+      ),
+      observer: phoneObserver,
+    },
+    phoneIdle: {
+      ...summarizeA11yFormPhase(
+        phoneIdleSurface,
+        phoneId,
+        phoneLabel,
+        backendIds,
+        sensitiveGroupId,
+        sensitiveLabel
+      ),
+      observer: phoneIdleObserver,
+    },
+    emailAgain: {
+      ...summarizeA11yFormPhase(
+        emailAgainSurface,
+        emailId,
+        emailLabel,
+        backendIds,
+        sensitiveGroupId,
+        sensitiveLabel
+      ),
+      observer: emailAgainObserver,
+    },
+    sensitive: {
+      ...summarizeA11yFormPhase(
+        sensitiveSurface,
+        sensitiveId,
+        sensitiveLabel,
+        backendIds,
+        sensitiveGroupId,
+        sensitiveLabel
+      ),
+      observer: sensitiveObserver,
+    },
+  };
+}
+
+async function waitForImeImpostorReady(send) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await evaluate(
+      send,
+      `(() => {
+        const api = window.y901ImeImpostor;
+        return {
+          present: Boolean(api),
+          ready: api?.ready === true,
+          title: document.title,
+          hasCanvas: Boolean(document.getElementById('y901-canvas')),
+          hasPageIme: Boolean(document.getElementById('y901-ime'))
+        };
+      })()`
+    );
+    if (last?.ready) return last;
+    await sleep(100);
+  }
+  throw new Error(
+    `等待 ime-impostor 夹具就绪超时；最后状态=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function readImeImpostorState(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const api = window.y901ImeImpostor;
+      if (!api) return { apiPresent: false };
+      const original = window.__y901ImeImpostorOriginal || null;
+      const current = document.getElementById('y901-ime');
+      const container = document.getElementById('y901-a11y');
+      let tree = null;
+      let treeError = '';
+      try {
+        tree = typeof window.y901TreeProbe === 'function'
+          ? JSON.parse(window.y901TreeProbe())
+          : null;
+      } catch (error) {
+        treeError = String(error && (error.message || error));
+      }
+      return {
+        apiPresent: true,
+        apiReady: api.ready === true,
+        title: document.title,
+        originalPresent: Boolean(original),
+        originalConnected: Boolean(original?.isConnected),
+        originalId: original?.id || '',
+        originalOwner:
+          original?.getAttribute('data-y901-ime-owner') || '',
+        originalValue: original?.value || '',
+        currentPresent: Boolean(current),
+        currentConnected: Boolean(current?.isConnected),
+        currentId: current?.id || '',
+        currentOwner: current?.getAttribute('data-y901-ime-owner') || '',
+        currentPageOwned: current?.getAttribute('data-page-owned') || '',
+        currentValue: current?.value || '',
+        currentSameOriginal: Boolean(original && current === original),
+        activeId: document.activeElement?.id || '',
+        activeSameOriginal: Boolean(original && document.activeElement === original),
+        activeSameCurrent: Boolean(current && document.activeElement === current),
+        imeIdCount: document.querySelectorAll('#y901-ime').length,
+        ariaPresent: Boolean(container),
+        ariaNodeCount:
+          container?.querySelectorAll('[data-y901-id]').length || 0,
+        clipboard: api.clipboardProbe() ?? null,
+        runtimes: api.debugRuntimes(),
+        treeAvailable: Boolean(tree),
+        treeError
+      };
+    })()`
+  );
+}
+
+async function waitForImeImpostorState(send, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await readImeImpostorState(send);
+    if (last?.apiPresent && predicate(last)) return last;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；最后状态=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function startImeImpostor(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const api = window.y901ImeImpostor;
+      if (!api || !api.ready) {
+        return {
+          phase: 'waiting',
+          ok: false,
+          error: 'ime-impostor 夹具尚未就绪',
+          value: null
+        };
+      }
+      return { phase: 'ready', ...api.start() };
+    })()`
+  );
+}
+
+async function runImeImpostorMode(send) {
+  const ready = await waitForImeImpostorReady(send);
+  const initial = await evaluate(
+    send,
+    `(() => {
+      const api = window.y901ImeImpostor;
+      const pageInput = document.getElementById('y901-ime');
+      if (!api || !pageInput) {
+        return {
+          ok: false,
+          hasApi: Boolean(api),
+          hasPageInput: Boolean(pageInput)
+        };
+      }
+      pageInput.focus();
+      window.__y901ImeImpostorOriginal = pageInput;
+      return {
+        ok: true,
+        pageId: pageInput.id || '',
+        pageOwner: pageInput.getAttribute('data-y901-ime-owner') || '',
+        pageOwned: pageInput.getAttribute('data-page-owned') || '',
+        pageFocused: document.activeElement === pageInput,
+        clipboard: api.clipboardProbe() ?? null,
+        runtimeCount: api.debugRuntimes().length
+      };
+    })()`
+  );
+  if (!initial?.ok || !initial.pageFocused) {
+    throw new Error(`ime-impostor 初始夹具准备失败：${JSON.stringify(initial)}`);
+  }
+
+  const firstStart = await startImeImpostor(send);
+  if (firstStart?.phase !== 'ready' || firstStart.ok) {
+    throw new Error(
+      `页面预置同 id IME 时安装必须失败：${JSON.stringify(firstStart)}`
+    );
+  }
+  if (!/IME|承接|占用/.test(String(firstStart.error ?? ''))) {
+    throw new Error(
+      `同 id IME 安装失败错误不明确：${JSON.stringify(firstStart.error)}`
+    );
+  }
+
+  const failedState = await waitForImeImpostorState(
+    send,
+    (state) =>
+      state.currentSameOriginal &&
+      state.originalConnected &&
+      state.activeSameOriginal &&
+      state.runtimes.length === 0 &&
+      !state.ariaPresent &&
+      state.imeIdCount === 1,
+    '等待失败安装释放 runtime/ARIA 槽位并保留页面 IME'
+  );
+  if (
+    failedState.currentId !== initial.pageId ||
+    failedState.currentOwner !== initial.pageOwner ||
+    failedState.currentPageOwned !== initial.pageOwned ||
+    failedState.clipboard !== initial.clipboard
+  ) {
+    throw new Error(
+      `失败安装改写了页面 IME 所有权或剪贴板：${JSON.stringify({
+        initial,
+        failedState,
+      })}`
+    );
+  }
+  if (failedState.treeAvailable || !/尚未启动|runtime/i.test(failedState.treeError)) {
+    throw new Error(
+      `失败安装仍暴露语义树或没有明确拒绝：${JSON.stringify(failedState)}`
+    );
+  }
+
+  const removal = await evaluate(
+    send,
+    `(() => {
+      const original = window.__y901ImeImpostorOriginal;
+      if (!original) {
+        return { ok: false, error: 'original missing' };
+      }
+      original.remove();
+      return {
+        ok: true,
+        connectedAfterRemove: original.isConnected,
+        idAfterRemove: original.id || '',
+        ownerAfterRemove:
+          original.getAttribute('data-y901-ime-owner') || '',
+        activeId: document.activeElement?.id || ''
+      };
+    })()`
+  );
+  if (!removal?.ok || removal.connectedAfterRemove) {
+    throw new Error(`删除页面 IME 抢占节点失败：${JSON.stringify(removal)}`);
+  }
+
+  const retry = await startImeImpostor(send);
+  if (retry?.phase !== 'ready' || !retry.ok) {
+    throw new Error(
+      `删除抢占节点后同一实例重试失败：${JSON.stringify(retry)}`
+    );
+  }
+  const recovered = await waitForImeImpostorState(
+    send,
+    (state) =>
+      !state.currentSameOriginal &&
+      state.currentPresent &&
+      state.currentConnected &&
+      state.currentId === 'y901-ime' &&
+      state.currentOwner !== '' &&
+      state.currentOwner !== initial.pageOwner &&
+      state.runtimes.length === 1 &&
+      state.ariaPresent &&
+      state.ariaNodeCount > 0 &&
+      state.treeAvailable,
+    '等待同一实例重试成功并发布新 IME/ARIA'
+  );
+  if (
+    recovered.runtimes[0]?.runtimeId !== 'default' ||
+    recovered.runtimes[0]?.canvasId !== 'y901-canvas' ||
+    recovered.originalConnected ||
+    recovered.originalId !== initial.pageId ||
+    recovered.originalOwner !== initial.pageOwner ||
+    recovered.clipboard !== initial.clipboard
+  ) {
+    throw new Error(
+      `重试后的 runtime/旧节点/剪贴板状态不对：${JSON.stringify({
+        initial,
+        recovered,
+      })}`
+    );
+  }
+
+  const phoneId = 'form.phone.input';
+  await waitForTree(
+    send,
+    (tree) => {
+      const node = findNode(tree, phoneId);
+      return node && node.rect && node.rect.w > 0 && node.rect.h > 0;
+    },
+    '等待重试后的表单电话输入完成布局'
+  );
+  const phoneBefore = await waitForTextInput(
+    send,
+    phoneId,
+    () => true,
+    '读取重试后的电话初始文本'
+  );
+  await focusTextInput(send, phoneId);
+  const active = await waitForImeImpostorState(
+    send,
+    (state) =>
+      state.activeSameCurrent &&
+      !state.activeSameOriginal &&
+      state.currentOwner !== initial.pageOwner,
+    '等待真实焦点进入重试后的新 IME'
+  );
+  await dispatchKey(send, {
+    key: '7',
+    code: 'Digit7',
+    virtualKeyCode: 55,
+    text: '7',
+  });
+  const phoneTyped = await waitForTextInput(
+    send,
+    phoneId,
+    (input) => input.text === `${phoneBefore.text}7`,
+    '等待真实键盘输入进入重试后的 TextInput'
+  );
+  const surface = await waitForA11ySurface(
+    send,
+    (candidate) =>
+      candidate.dom.count > 0 &&
+      candidate.dom.activeId === 'y901-ime' &&
+      candidate.dom.ime?.proxyId === phoneId,
+    '等待重试后的 ARIA 焦点代理同步'
+  );
+  const finalState = await readImeImpostorState(send);
+
+  return {
+    fixture: ready,
+    initial,
+    firstStart,
+    failedState: {
+      ...failedState,
+      oldNodePreserved: failedState.currentSameOriginal,
+      runtimeCount: failedState.runtimes.length,
+      ariaPresent: failedState.ariaPresent,
+      treeAvailable: failedState.treeAvailable,
+      treeError: failedState.treeError,
+    },
+    removal,
+    retry,
+    recovered: {
+      ...recovered,
+      runtimeCount: recovered.runtimes.length,
+      oldNodeConnected: recovered.originalConnected,
+      oldNodeId: recovered.originalId,
+      oldNodeOwner: recovered.originalOwner,
+    },
+    typing: {
+      before: phoneBefore.text,
+      after: phoneTyped.text,
+      activeId: active.activeId,
+      activeSameCurrent: active.activeSameCurrent,
+      owner: active.currentOwner,
+    },
+    final: {
+      ...finalState,
+      runtimeCount: finalState.runtimes.length,
+      ariaProxyId: surface.dom.ime?.proxyId || '',
+      ariaNodeCount: surface.dom.count,
+    },
   };
 }
 
@@ -4407,6 +6822,17 @@ async function runMultiMode(send) {
     () => true,
     '读取 right 初始文本'
   );
+  await waitForMultiDomState(
+    send,
+    [
+      'y901-ime-left',
+      'y901-ime-left-multiline',
+      'y901-ime-right',
+      'y901-ime-right-multiline',
+    ],
+    (state) => Object.values(state.elements).every(Boolean),
+    '等待左右实例各创建单行与多行 IME 代理'
+  );
 
   // 同一个 canvas / runtime id 不能注册两次；错误必须可观察，而不是静默复用旧实例。
   const duplicateRuntimeProbe = await probeMultiValue(
@@ -4442,6 +6868,76 @@ async function runMultiMode(send) {
       Boolean(surface.dom.historyActive),
     '等待 right ARIA 镜像发布'
   );
+  const liveIsolationTamper = await evaluate(
+    send,
+    `(() => {
+      const leftContainer = document.getElementById('y901-a11y-left');
+      const rightContainer = document.getElementById('y901-a11y-right');
+      const leftLive = leftContainer?.querySelector(
+        '[data-y901-live-region="true"]'
+      );
+      const rightLive = rightContainer?.querySelector(
+        '[data-y901-live-region="true"]'
+      );
+      if (!leftLive || !rightLive) {
+        return {
+          ok: false,
+          hasLeft: Boolean(leftLive),
+          hasRight: Boolean(rightLive)
+        };
+      }
+      leftLive.textContent = 'LEFT_LIVE_SENTINEL';
+      rightLive.textContent = 'RIGHT_LIVE_SENTINEL';
+      return {
+        ok: true,
+        leftId: leftLive.id || '',
+        rightId: rightLive.id || '',
+        leftParentId: leftLive.parentElement?.id || '',
+        rightParentId: rightLive.parentElement?.id || '',
+        leftDirectChild: leftLive.parentElement === leftContainer,
+        rightDirectChild: rightLive.parentElement === rightContainer
+      };
+    })()`
+  );
+  if (!liveIsolationTamper?.ok) {
+    throw new Error(
+      `multi live region 隔离准备失败：${JSON.stringify(liveIsolationTamper)}`
+    );
+  }
+  const leftLiveRecovered = await waitForMultiA11y(
+    send,
+    'left',
+    (surface) =>
+      surface.dom.liveRegion.count === 1 &&
+      surface.dom.liveRegion.id === 'y901-live-left' &&
+      surface.dom.liveRegion.directChild === true &&
+      surface.dom.liveRegion.text === '',
+    '等待 left 只清理本实例 live region'
+  );
+  const rightLiveRecovered = await waitForMultiA11y(
+    send,
+    'right',
+    (surface) =>
+      surface.dom.liveRegion.count === 1 &&
+      surface.dom.liveRegion.id === 'y901-live-right' &&
+      surface.dom.liveRegion.directChild === true &&
+      surface.dom.liveRegion.text === '',
+    '等待 right 只清理本实例 live region'
+  );
+  const liveIsolation = {
+    tamper: liveIsolationTamper,
+    left: {
+      id: leftLiveRecovered.dom.liveRegion.id,
+      text: leftLiveRecovered.dom.liveRegion.text,
+      directChild: leftLiveRecovered.dom.liveRegion.directChild
+    },
+    right: {
+      id: rightLiveRecovered.dom.liveRegion.id,
+      text: rightLiveRecovered.dom.liveRegion.text,
+      directChild: rightLiveRecovered.dom.liveRegion.directChild
+    },
+    distinctIds: liveIsolationTamper.leftId !== liveIsolationTamper.rightId
+  };
 
   await focusMultiNode(send, 'left', 'canvas-left', 'user-in');
   const activeAfterLeftFocus = await waitForActiveElement(
@@ -4634,10 +7130,18 @@ async function runMultiMode(send) {
   const disposeResult = disposeProbe.value;
   const domAfterDispose = await waitForMultiDomState(
     send,
-    ['canvas-left', 'y901-ime-left', 'y901-a11y-left'],
+    [
+      'canvas-left',
+      'y901-ime-left',
+      'y901-ime-left-multiline',
+      'y901-a11y-left',
+      'y901-ime-right-multiline',
+    ],
     (state) =>
       state.elements['canvas-left'] === true &&
       state.elements['y901-ime-left'] === false &&
+      state.elements['y901-ime-left-multiline'] === false &&
+      state.elements['y901-ime-right-multiline'] === true &&
       state.elements['y901-a11y-left'] === false,
     '等待 left 的 IME / ARIA 从 DOM 移除'
   );
@@ -4718,8 +7222,10 @@ async function runMultiMode(send) {
   );
   const domAfterRemount = await readMultiDomState(send, [
     'y901-ime-left',
+    'y901-ime-left-multiline',
     'y901-a11y-left',
     'y901-ime-left2',
+    'y901-ime-left2-multiline',
     'y901-a11y-left2',
   ]);
 
@@ -4769,6 +7275,7 @@ async function runMultiMode(send) {
       leftAfterRightFocus: summarizeA11y(leftA11yAfterRightFocus),
       left2: summarizeA11y(left2A11y),
     },
+    liveIsolation,
     dispose: {
       ok: Boolean(disposeResult?.ok && disposeResult?.value === true),
       error: disposeResult?.error ?? '',
@@ -4776,6 +7283,10 @@ async function runMultiMode(send) {
       leftProbeError: leftAfterDispose.error ?? '',
       canvasStayed: domAfterDispose.elements['canvas-left'] === true,
       imeGone: domAfterDispose.elements['y901-ime-left'] === false,
+      imeMultilineGone:
+        domAfterDispose.elements['y901-ime-left-multiline'] === false,
+      rightImeMultilineStayed:
+        domAfterDispose.elements['y901-ime-right-multiline'] === true,
       ariaGone: domAfterDispose.elements['y901-a11y-left'] === false,
       rightValue: rightAfterDispose.text,
     },
@@ -4786,8 +7297,12 @@ async function runMultiMode(send) {
       typed: left2Typed.text,
       rightUnchanged: rightAfterRemount.input.text,
       ime2: domAfterRemount.elements['y901-ime-left2'] === true,
+      ime2Multiline:
+        domAfterRemount.elements['y901-ime-left2-multiline'] === true,
       aria2: domAfterRemount.elements['y901-a11y-left2'] === true,
       oldImeGone: domAfterRemount.elements['y901-ime-left'] === false,
+      oldMultilineGone:
+        domAfterRemount.elements['y901-ime-left-multiline'] === false,
       oldAriaGone: domAfterRemount.elements['y901-a11y-left'] === false,
     },
   };
@@ -5402,6 +7917,259 @@ async function runDebugMode(send) {
   };
 }
 
+async function runDebugTraceMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  let lastIssue = '';
+  while (Date.now() < deadline) {
+    state = await readDebugState(send);
+    if (state?.ready && state?.snapshot?.debug?.statsAvailable) break;
+    lastIssue = state?.error || state?.snapshot?.debug?.lastFrame?.error || '';
+    await sleep(100);
+  }
+  if (!state?.ready || !state.snapshot) {
+    throw new Error(
+      `debug-trace 页面未就绪：${lastIssue || state?.title || 'unknown'}`
+    );
+  }
+
+  const initial = await evaluate(
+    send,
+    `(() => {
+      const api = window.y901Dev;
+      const snapshot = api?.snapshot?.();
+      return {
+        hasSet: typeof api?.setUiTraceEnabled === 'function',
+        hasClear: typeof api?.clearUiTrace === 'function',
+        hasEnableButton: Boolean(document.getElementById('btn-ui-trace-enable')),
+        hasDisableButton: Boolean(document.getElementById('btn-ui-trace-disable')),
+        hasClearButton: Boolean(document.getElementById('btn-ui-trace-clear')),
+        trace: snapshot?.tree?.actionTrace ?? null
+      };
+    })()`
+  );
+  if (!initial?.hasSet || !initial?.hasClear ||
+      !initial.hasEnableButton || !initial.hasDisableButton || !initial.hasClearButton) {
+    throw new Error(`UI action trace API/控件缺失：${JSON.stringify(initial)}`);
+  }
+  if (!initial.trace || initial.trace.enabled !== false ||
+      Number(initial.trace.capacity) !== 0 ||
+      Number(initial.trace.entryCount) !== 0 ||
+      (Array.isArray(initial.trace.entries) && initial.trace.entries.length !== 0)) {
+    throw new Error(`UI action trace 初始状态不是 disabled/empty：${JSON.stringify(initial.trace)}`);
+  }
+
+  const enabled = await evaluate(
+    send,
+    `(async () => {
+      window.y901Dev.setUiTraceEnabled(true);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return window.y901Dev.snapshot().tree?.actionTrace ?? null;
+    })()`
+  );
+  if (!enabled || enabled.enabled !== true ||
+      Number(enabled.capacity) !== 128 ||
+      Number(enabled.entryCount) !== 0 ||
+      Number(enabled.dropped) !== 0) {
+    throw new Error(`UI action trace 开启状态不对：${JSON.stringify(enabled)}`);
+  }
+
+  const dispatched = await evaluate(
+    send,
+    `(() => {
+      const first = window.y901Dev.dispatchTree('save', 'click', null);
+      const injected = window.y901Dev.dispatchTree('user-in', 'set_text', {
+        text: 'EVENT_SECRET_901'
+      });
+      const rejected = window.y901Dev.dispatchTree('user-in', 'set_text', {
+        text: 'must-not-dispatch',
+        secret: 'COMMAND_SECRET_901'
+      });
+      const beforeOverflow = window.y901Dev.snapshot().hostEvents.commandCount;
+      const beforeOverflowTree = JSON.stringify(window.y901Dev.tree());
+      const overflow = window.y901Dev.dispatchTree(
+        'history',
+        'select_row',
+        '{"row":1e999}'
+      );
+      const afterOverflow = window.y901Dev.snapshot().hostEvents.commandCount;
+      const afterOverflowTree = JSON.stringify(window.y901Dev.tree());
+      return {
+        first,
+        injected,
+        rejected,
+        overflow,
+        beforeOverflow,
+        afterOverflow,
+        overflowTreeUnchanged: beforeOverflowTree === afterOverflowTree
+      };
+    })()`
+  );
+  if (!dispatched?.first?.ok || dispatched.first.handled !== true ||
+      !dispatched?.injected?.ok || dispatched.injected.handled !== true) {
+    throw new Error(`UI action trace 测试 action 派发失败：${JSON.stringify(dispatched)}`);
+  }
+  if (dispatched?.rejected?.ok !== false ||
+      !String(dispatched.rejected.error ?? '').includes('只接受参数')) {
+    throw new Error(`调试 action 未拒绝夹带字段：${JSON.stringify(dispatched.rejected)}`);
+  }
+  if (dispatched?.overflow?.ok !== false ||
+      !dispatched.overflow.error ||
+      dispatched.afterOverflow !== dispatched.beforeOverflow ||
+      !dispatched.overflowTreeUnchanged) {
+    throw new Error(`非有限数值参数未在派发前拒绝：${JSON.stringify({
+      overflow: dispatched?.overflow,
+      beforeOverflow: dispatched?.beforeOverflow,
+      afterOverflow: dispatched?.afterOverflow,
+      overflowTreeUnchanged: dispatched?.overflowTreeUnchanged
+    })}`);
+  }
+  await sleep(120);
+
+  const active = await evaluate(
+    send,
+    `(() => {
+      const snapshot = window.y901Dev.snapshot();
+      const trace = snapshot.tree?.actionTrace ?? null;
+      const hostTrace = snapshot.hostEvents?.trace ?? null;
+      return {
+        trace,
+        traceText: JSON.stringify(trace),
+        hostTraceText: JSON.stringify(hostTrace),
+        hostTrace
+      };
+    })()`
+  );
+  const trace = active?.trace;
+  const entries = Array.isArray(trace?.entries) ? trace.entries : [];
+  if (!trace || trace.enabled !== true ||
+      Number(trace.capacity) !== 128 ||
+      Number(trace.entryCount) !== entries.length ||
+      Number(trace.entryCount) < 1 ||
+      Number(trace.dropped) !== 0) {
+    throw new Error(`UI action trace 记录状态不对：${JSON.stringify(trace)}`);
+  }
+  if (!entries.some((entry) => entry.actionName === 'click') ||
+      !entries.some((entry) => entry.actionName === 'set_text')) {
+    throw new Error(`UI action trace 没有记录真实 action：${JSON.stringify(entries)}`);
+  }
+  if (active.traceText.includes('EVENT_SECRET_901') ||
+      active.traceText.includes('COMMAND_SECRET_901') ||
+      active.hostTraceText.includes('EVENT_SECRET_901') ||
+      active.hostTraceText.includes('COMMAND_SECRET_901')) {
+    throw new Error(`trace 泄漏 action/command args：${active.traceText} ${active.hostTraceText}`);
+  }
+  if (!Array.isArray(active.hostTrace)) {
+    throw new Error(`hostEvents.trace 不是数组：${JSON.stringify(active.hostTrace)}`);
+  }
+  const payloadLikeDetails = active.hostTrace
+    .map((entry) => String(entry.detail ?? ''))
+    .filter((detail) => detail.includes('secret') || detail.includes('{') ||
+      detail.includes('[') || detail.includes('EVENT_SECRET_901') ||
+      detail.includes('COMMAND_SECRET_901'));
+  if (payloadLikeDetails.length) {
+    throw new Error(`旧 host trace detail 仍像 payload：${JSON.stringify(payloadLikeDetails)}`);
+  }
+
+  const cleared = await evaluate(
+    send,
+    `(async () => {
+      window.y901Dev.clearUiTrace();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return window.y901Dev.snapshot().tree?.actionTrace ?? null;
+    })()`
+  );
+  if (!cleared || cleared.enabled !== true ||
+      Number(cleared.capacity) !== 128 ||
+      Number(cleared.entryCount) !== 0 ||
+      (Array.isArray(cleared.entries) && cleared.entries.length !== 0)) {
+    throw new Error(`UI action trace 清空后状态不对：${JSON.stringify(cleared)}`);
+  }
+
+  const disabled = await evaluate(
+    send,
+    `(async () => {
+      window.y901Dev.setUiTraceEnabled(false);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return window.y901Dev.snapshot().tree?.actionTrace ?? null;
+    })()`
+  );
+  if (!disabled || disabled.enabled !== false ||
+      Number(disabled.capacity) !== 0 ||
+      Number(disabled.entryCount) !== 0 ||
+      (Array.isArray(disabled.entries) && disabled.entries.length !== 0)) {
+    throw new Error(`UI action trace 关闭后状态不对：${JSON.stringify(disabled)}`);
+  }
+
+  const runtimeErrors = diagnostics.filter((entry) =>
+    entry.startsWith('exception:')
+  );
+  if (runtimeErrors.length) {
+    throw new Error(`页面出现 RuntimeError：${runtimeErrors.join(' | ')}`);
+  }
+
+  return {
+    api: {
+      hasSet: initial.hasSet,
+      hasClear: initial.hasClear,
+      hasEnableButton: initial.hasEnableButton,
+      hasDisableButton: initial.hasDisableButton,
+      hasClearButton: initial.hasClearButton
+    },
+    initial: {
+      enabled: initial.trace.enabled,
+      capacity: Number(initial.trace.capacity),
+      entryCount: Number(initial.trace.entryCount)
+    },
+    enabled: {
+      enabled: enabled.enabled,
+      capacity: Number(enabled.capacity),
+      entryCount: Number(enabled.entryCount),
+      dropped: Number(enabled.dropped)
+    },
+    recorded: {
+      enabled: trace.enabled,
+      capacity: Number(trace.capacity),
+      entryCount: Number(trace.entryCount),
+      dropped: Number(trace.dropped),
+      actionNames: entries.map((entry) => entry.actionName).filter(Boolean),
+      resultFlags: entries.map((entry) => entry.result ?? null),
+      hostTraceEntries: active.hostTrace.length
+    },
+    cleared: {
+      enabled: cleared.enabled,
+      capacity: Number(cleared.capacity),
+      entryCount: Number(cleared.entryCount)
+    },
+    disabled: {
+      enabled: disabled.enabled,
+      capacity: Number(disabled.capacity),
+      entryCount: Number(disabled.entryCount)
+    },
+    strictArgs: {
+      overflowRejected: dispatched.overflow.ok === false,
+      overflowError: String(dispatched.overflow.error ?? ''),
+      overflowCommandDelta:
+        Number(dispatched.afterOverflow) - Number(dispatched.beforeOverflow),
+      overflowTreeUnchanged: dispatched.overflowTreeUnchanged
+    },
+    privacy: {
+      actionSentinelLeaked: false,
+      commandSentinelLeaked: false,
+      payloadLikeHostDetails: wirePayloadDetails(active.hostTrace)
+    },
+    runtimeErrors
+  };
+}
+
+function wirePayloadDetails(hostTrace) {
+  return hostTrace
+    .map((entry) => String(entry.detail ?? ''))
+    .filter((detail) => detail.includes('secret') || detail.includes('{') ||
+      detail.includes('[') || detail.includes('EVENT_SECRET_901') ||
+      detail.includes('COMMAND_SECRET_901'));
+}
+
 async function readTicksState(send) {
   return evaluate(
     send,
@@ -5537,6 +8305,142 @@ async function runTickMode(send) {
   };
 }
 
+async function runTemplateLifecycleMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  let initial = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      initial = await evaluate(
+        send,
+        `(async () => {
+          const module = await import('./pkg/y901_app_template.js');
+          if (typeof module.y901_debug_snapshot_for !== 'function') {
+            return { ready: false, error: '模板 wasm 缺少 y901_debug_snapshot_for' };
+          }
+          try {
+            const snapshot = JSON.parse(module.y901_debug_snapshot_for('default'));
+            return {
+              ready: Boolean(snapshot?.instance?.treeInstalled),
+              snapshot,
+              runtimes: JSON.parse(module.y901_debug_runtimes())
+            };
+          } catch (error) {
+            return { ready: false, error: String(error) };
+          }
+        })()`
+      );
+      if (initial?.ready) break;
+      lastError = initial?.error ?? 'UI 树尚未安装';
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  if (!initial?.ready) {
+    throw new Error(
+      `模板默认 runtime 未登记或首帧未就绪：${lastError}；` +
+        `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+    );
+  }
+  const instance = initial.snapshot?.instance ?? {};
+  if (instance.runtimeId !== 'default' || instance.canvasId !== 'y901-canvas') {
+    throw new Error(
+      `模板 runtime 身份错误：runtime=${instance.runtimeId} canvas=${instance.canvasId}`
+    );
+  }
+  if (!initial.snapshot?.instance?.treeInstalled || !initial.snapshot?.instance?.hostInstalled) {
+    throw new Error(
+      `模板运行时未安装 tree/host：${JSON.stringify(initial.snapshot?.instance)}`
+    );
+  }
+  if (
+    !Array.isArray(initial.runtimes) ||
+    !initial.runtimes.some((entry) => entry.runtimeId === 'default')
+  ) {
+    throw new Error(`模板 runtime 不在注册表：${JSON.stringify(initial.runtimes)}`);
+  }
+  const imeBefore = await evaluate(
+    send,
+    `Boolean(document.getElementById('y901-ime'))`
+  );
+  if (!imeBefore) {
+    throw new Error('模板启动后没有创建默认 IME 桥（install 未完成）');
+  }
+
+  const outcome = await evaluate(
+    send,
+    `(async () => {
+      const module = await import('./pkg/y901_app_template.js');
+      const report = JSON.parse(
+        module.y901_tree_action_for('default', 'quit', 'click', 'null')
+      );
+      // 让 Host::command 内请求的 microtask 在借用结束后完成清理。
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      let probeError = '';
+      let snapshotError = '';
+      try {
+        module.y901_tree_probe_for('default');
+      } catch (error) {
+        probeError = String(error);
+      }
+      try {
+        module.y901_debug_snapshot_for('default');
+      } catch (error) {
+        snapshotError = String(error);
+      }
+      return {
+        report,
+        probeError,
+        snapshotError,
+        runtimes: JSON.parse(module.y901_debug_runtimes()),
+        imeGone: !document.getElementById('y901-ime'),
+        imeMultilineGone: !document.getElementById('y901-ime-multiline'),
+        canvasStayed: Boolean(document.getElementById('y901-canvas')),
+        title: document.title
+      };
+    })()`
+  );
+  if (!outcome?.report?.ok || outcome.report.handled !== true) {
+    throw new Error(`模板 Quit action 未成功派发：${JSON.stringify(outcome?.report)}`);
+  }
+  if (!outcome.probeError.includes('找不到 runtime')) {
+    throw new Error(
+      `Quit 后默认 runtime 仍可访问：probeError=${JSON.stringify(outcome.probeError)}`
+    );
+  }
+  if (!outcome.snapshotError.includes('找不到 runtime')) {
+    throw new Error(
+      `Quit 后调试快照仍可访问：snapshotError=${JSON.stringify(outcome.snapshotError)}`
+    );
+  }
+  if (!Array.isArray(outcome.runtimes) || outcome.runtimes.length !== 0) {
+    throw new Error(`Quit 后 runtime 注册表未清空：${JSON.stringify(outcome.runtimes)}`);
+  }
+  if (!outcome.imeGone) {
+    throw new Error('Quit 后隐藏 IME 输入框没有被移除');
+  }
+  if (!outcome.imeMultilineGone) {
+    throw new Error('Quit 后隐藏多行 IME textarea 没有被移除');
+  }
+  if (!outcome.canvasStayed) {
+    throw new Error('Quit 不应移除 canvas 本身');
+  }
+
+  return {
+    runtimeId: instance.runtimeId,
+    canvasId: instance.canvasId,
+    treeInstalled: true,
+    imeBefore: true,
+    imeGone: outcome.imeGone,
+    imeMultilineGone: outcome.imeMultilineGone,
+    canvasStayed: outcome.canvasStayed,
+    runtimesAfter: outcome.runtimes.length,
+    quitHandled: outcome.report.handled,
+    title: outcome.title
+  };
+}
+
 async function main() {
   const target = await findPageTarget();
   const { ws, send } = await connect(target.webSocketDebuggerUrl);
@@ -5548,12 +8452,15 @@ async function main() {
   else if (mode === 'webgl') result = await runWebglMode(send);
   else if (mode === 'altgr') result = await runAltGrMode(send);
   else if (mode === 'ime') result = await runImeMode(send);
+  else if (mode === 'textarea') result = await runTextAreaMode(send);
   else if (mode === 'focus') result = await runFocusMode(send);
   else if (mode === 'keys') result = await runKeysMode(send);
   else if (mode === 'touch') result = await runTouchMode(send);
   else if (mode === 'wheel') result = await runWheelMode(send);
   else if (mode === 'drop') result = await runDropMode(send);
   else if (mode === 'a11y') result = await runA11yMode(send);
+  else if (mode === 'a11y-form') result = await runA11yFormMode(send);
+  else if (mode === 'ime-impostor') result = await runImeImpostorMode(send);
   else if (mode === 'tab') result = await runTabMode(send);
   else if (mode === 'table') result = await runTableMode(send);
   else if (mode === 'collections') result = await runCollectionsMode(send);
@@ -5563,11 +8470,13 @@ async function main() {
   else if (mode === 'fullscreen') result = await runFullscreenMode(send);
   else if (mode === 'multi') result = await runMultiMode(send);
   else if (mode === 'debug') result = await runDebugMode(send);
+  else if (mode === 'debug-trace') result = await runDebugTraceMode(send);
   else if (mode === 'tick') result = await runTickMode(send);
   else if (mode === 'clipboardnonsecure')
     result = await runClipboardNonSecureMode(send);
   else if (mode === 'clipboarddenied')
     result = await runClipboardDeniedMode(send);
+  else if (mode === 'template') result = await runTemplateLifecycleMode(send);
   else throw new Error(`未知模式：${mode}`);
 
   console.log(`CDP_RESULT=${JSON.stringify(result)}`);

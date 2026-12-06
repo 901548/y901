@@ -1,0 +1,12 @@
+# Native popup A11y smoke
+date=2026-12-06 11:45:18
+root=F:\Y901
+os=Microsoft Windows NT 10.0.26200.0
+user_interactive=True
+timeout_sec=300
+per_test_timeout_sec=90
+online=False
+command=cargo test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact <selected test>
+tests=native_popup_window_geometry_input_focus_and_cleanup,native_popup_a11y_independent_root_and_action_roundtrip,native_popup_a11y_mount_failure_keeps_native_surface,native_popup_a11y_bounds_are_surface_local,native_popup_three_layers_z_order_focus_ime_and_incremental_close,native_popup_keyboard_focus_and_ime_route_to_owner,native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready,native_popup_external_destroy_rebuilds_at_most_once_then_falls_back,native_popup_external_destroy_rebuilds_only_the_lost_layer_once
+SKIP[ENV]: self-test requested; no cargo or real-window test was run
+A11Y SMOKE: SKIP

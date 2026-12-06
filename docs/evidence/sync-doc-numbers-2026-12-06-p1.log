@@ -1,0 +1,9 @@
+[sync] measured: passed=2082 failed=0 ignored=90 targets=261 include_ignored=2172 baseline=2082
+[sync] updated: README.zh-CN.md
+[sync] updated: docs\STATUS.md
+[sync] updated: docs\FRAMEWORK.md
+[sync] updated: docs\ACCEPTANCE.md
+[sync] updated: docs\PLAN_0.12.0.md (PLAN baseline)
+[sync] updated: docs\PLAN_0.12.0.md (PLAN include-ignored)
+[sync] updated: docs\RELEASE_NOTES_v0.11.0.md (RELEASE_NOTES current main)
+[sync] wrote numbers.txt; updated 7 file(s)

@@ -245,6 +245,10 @@ impl Widget for Slider {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.dragging = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if self.disabled {
             return EventResult::Ignored;

@@ -6,7 +6,7 @@
   这是 Web 端**第一个真正的端到端验证**。此前只有"wasm32 能编译"与"宿主机纯函数单测"，
   DOM / canvas / rAF 的行为从来没在浏览器里被检查过。
 
-  二十一步，每步都在本脚本里，失败即 EXIT 1：
+  二十二步，每步都在本脚本里，失败即 EXIT 1：
     1. `cargo build -p y901-shell --target wasm32-unknown-unknown --release` + `wasm-bindgen`；
     2. `python -m http.server` 起在 www/，Chrome `--headless=new --screenshot` 抓图，
        用 `target/pngstats.py` 统计非背景像素（< 1% 判为 BLANK）；
@@ -21,9 +21,25 @@
        验证焦点隔离与恢复。
     6. 同页通过 CDP `Input.imeSetComposition` 输入拼音 `ni`，确认预编辑串进入控件；
        再提交 `你`，确认正文更新且预编辑串清空。
+   6b. 打开 `textarea.html`，点击多行 `TextArea`，确认真实焦点落在隐藏
+       `<textarea>` 上并镜像全文/选区；再用 `imeSetComposition` 组字 `ni`、
+       提交 `你`、插入换行、`Ctrl+A` 全选并替换整段正文，逐步核对 TextArea
+       探针、隐藏 textarea 的 value/selection 与 `aria-hidden` 代理切换；
+       同时读取 Chrome AXTree，断言多行代理为 `textbox`、名字“备注”、
+       完整 value、`multiline=true` 且 `focused=true`。
     7. 同页发送 ArrowDown 的真实按下、autoRepeat 与释放，确认 keydown / repeat / keyup
        都穿过框架事件层。
     8. 用 CDP 真实文件拖放 3 个文件，确认浏览器 File 元数据进入 Host，状态行可见。
+    8b. 打开 `a11y-form.html`，验证 FormField required / invalid 的焦点代理属性、
+        稳定 `data-y901-live-region="true"` 标记的 alert live region、脱敏 group
+        描述，以及敏感错误原文不进入 DOM / IME / AX 文本；并删除 IME 焦点节点/
+        代理属性、清空 live region，确认同一语义帧恢复且空闲帧不重复公告；
+        再删除整个 ARIA 容器与 role=none 内容层、用同 id 元素抢占，确认拓扑和
+        委托 click 恢复；同 id IME 被替换时缓存旧节点必须自动恢复焦点并可直接键入。
+    8c. 打开 ime-impostor.html，页面预置同 id `#y901-ime`。首次安装必须失败，
+        页面节点保持所有权/焦点，且不得留下 runtime、ARIA 或键盘/剪贴板控制；
+        删除抢占节点后用同一 canvas/实例重试必须成功，证明安装槽位已回滚，
+        并验证新 IME 的 owner 变化和真实键入。
     9. 用 `a11y` feature 单独构建 `www/pkg-a11y`，读取 Chrome 无障碍树，确认隐藏
        ARIA 镜像暴露 application / textbox / button、可访问名字与值，镜像节点有稳定
        DOM id 且 `aria-activedescendant` 指向镜像内目标；同时确认真实焦点仍在
@@ -50,11 +66,13 @@
         无头环境 `fullscreenEnabled=false` 时明确 SKIP，不冒充通过。
     17. 启用 `webgl` feature 单独构建 `www/pkg-webgl`，打开 webgl.html：
         用 `y901_renderer_probe()` 确认 `renderer=webgl2` 且实例化场景就绪
-        （自动回退 2D 或只走纹理上屏都不算通过）；验证首帧场景提交、无脏区帧
-        GPU/上传计数不增长、输入后实例/批次/图集统计非零。截图与同页 2D 基线
-        做单通道容差 2、显著差异 ≤3% 的有界比较。再用 `WEBGL_lose_context`
-        真实丢失/恢复上下文，断言恢复事件、GPU 资源重建、恢复帧 full，
-        并确认输入后重新进入实例化场景。
+        （自动回退 2D 或只走纹理上屏都不算通过）；同时读取
+        `WEBGL_debug_renderer_info.UNMASKED_RENDERER_WEBGL`，默认拒绝
+        SwiftShader/WARP 等软件渲染。验证首帧场景提交、无脏区帧 GPU/上传
+        计数不增长、输入后实例/批次/图集统计非零。截图与同页 2D 基线做单通道
+        容差 2、显著差异 ≤3% 的有界比较。再用 `WEBGL_lose_context` 真实丢失/
+        恢复上下文，断言恢复事件、GPU 资源重建、恢复帧 full，并确认输入后
+        重新进入实例化场景。
     17b. 打开 webgl-batches.html：多张图片与字形图集强制至少 5 个 GPU 批次，
          `renderer=webgl2`、`batches>=5`、`drawn>0`，输入 `admin -> adminZ`；
          WebGL2 截图与 `?renderer=2d` 基线做同样的有界像素比较。
@@ -85,15 +103,55 @@
 
 .EXAMPLE
   pwsh scripts/web-smoke.ps1
+  pwsh scripts/web-smoke.ps1 -Online       # 无本地 cargo 缓存/CI 时才联网构建
+  pwsh scripts/web-smoke.ps1 -AllowSkip   # 本地能力受限：记录 SKIP，但明确标记为非发布级
   pwsh scripts/web-smoke.ps1 -KeepServer   # 不自动关服务，方便手动开浏览器看
+  pwsh scripts/web-smoke.ps1 -AllowSoftwareWebgl  # 仅功能排障：显式允许 SwiftShader
 #>
 [CmdletBinding()]
 param(
-    [switch]$KeepServer
+    [switch]$KeepServer,
+    [switch]$AllowSoftwareWebgl,
+    [switch]$AllowSkip,
+    # 默认离线；仅显式 -Online 时去掉 cargo --offline。
+    [switch]$Online
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+$cargoOffline = if ($Online) { @() } else { @('--offline') }
+$cargoTargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    Join-Path $root 'target'
+} else {
+    [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+}
+$wasm = Join-Path $cargoTargetDir 'wasm32-unknown-unknown\release\y901_shell.wasm'
+$skipLogPath = Join-Path $root 'target\web-smoke-skips.txt'
+Remove-Item -LiteralPath $skipLogPath -Force -ErrorAction SilentlyContinue
+
+function Get-WebSmokeOutcome {
+    param(
+        [int]$FailCount,
+        [int]$SkipCount,
+        [bool]$AllowSkip
+    )
+    if ($FailCount -gt 0) {
+        return [pscustomobject]@{ ExitCode = 1; Status = 'FAIL' }
+    }
+    if ($SkipCount -gt 0 -and -not $AllowSkip) {
+        return [pscustomobject]@{ ExitCode = 2; Status = 'INCOMPLETE' }
+    }
+    if ($SkipCount -gt 0) {
+        return [pscustomobject]@{ ExitCode = 0; Status = 'PASS (NON-RELEASE)' }
+    }
+    return [pscustomobject]@{ ExitCode = 0; Status = 'PASS' }
+}
+
+$allowSoftwareWebgl = [bool]$AllowSoftwareWebgl
+if (-not $allowSoftwareWebgl -and
+    $env:Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL -match '^(?i:1|true|yes|on)$') {
+    $allowSoftwareWebgl = $true
+}
 
 # 证据日志统一 UTF-8：Windows 默认代码页会让 png-stats.py 的中文 VERDICT 行
 # 在 Tee-Object 里变成 U+FFFD。这里同时约束 PowerShell 解码与 Python 自身输出。
@@ -109,20 +167,21 @@ $chrome = @(
     "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $chrome) {
-    Write-Output '[web-smoke] SKIP: 没有 Chrome/Edge，端到端验证未执行（不是通过）'
-    exit 0
+    Write-Output '[web-smoke] FAIL: 没有 Chrome/Edge，端到端验证未执行（不是通过）'
+    exit 1
 }
 
 # ---- wasm-bindgen CLI ----
-$bindgen = $env:WASM_BINDGEN
-if ([string]::IsNullOrWhiteSpace($bindgen) -or -not (Test-Path $bindgen)) {
-    $bindgen = Get-ChildItem "$env:LOCALAPPDATA\.wasm-pack" -Recurse -Filter 'wasm-bindgen.exe' -ErrorAction SilentlyContinue |
-        Select-Object -First 1 -ExpandProperty FullName
+. (Join-Path $PSScriptRoot 'wasm-bindgen-resolver.ps1')
+try {
+    $bindgenSelection = Resolve-WorkspaceWasmBindgen -Root $root -ExplicitPath $env:WASM_BINDGEN
+} catch {
+    Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+    exit 1
 }
-if (-not $bindgen) {
-    Write-Output '[web-smoke] SKIP: 没有 wasm-bindgen CLI（cargo install wasm-bindgen-cli --version 0.2.129）'
-    exit 0
-}
+$bindgen = $bindgenSelection.Path
+Write-Output ("[web-smoke] wasm-bindgen=$bindgen version=$($bindgenSelection.Version) " +
+    "workspace-lock=$($bindgenSelection.ExpectedVersion)")
 
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $node) {
@@ -132,31 +191,42 @@ if (-not $node) {
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 
-Write-Output '==> cargo build -p y901-shell --release --target wasm32-unknown-unknown'
-& cargo build -p y901-shell --release --target wasm32-unknown-unknown --offline 2>&1 | Select-Object -Last 3
+$webBuildArgs = @(
+    'build', '-p', 'y901-shell', '--release', '--target', 'wasm32-unknown-unknown'
+) + $cargoOffline
+Write-Output "==> cargo $($webBuildArgs -join ' ')"
+& cargo @webBuildArgs 2>&1 | Select-Object -Last 3
 $code = $LASTEXITCODE
 if ($code -ne 0) { $ErrorActionPreference = $prevEap; throw "cargo build 失败（exit $code）" }
 
 Write-Output '==> wasm-bindgen -> www/pkg'
-& $bindgen 'target\wasm32-unknown-unknown\release\y901_shell.wasm' --target web --out-dir 'www\pkg' 2>&1 | Select-Object -Last 2
+& $bindgen $wasm --target web --out-dir 'www\pkg' 2>&1 | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "wasm-bindgen 失败" }
 
-Write-Output '==> cargo build -p y901-shell --features a11y --release --target wasm32-unknown-unknown'
-& cargo build -p y901-shell --release --target wasm32-unknown-unknown --features a11y --offline 2>&1 | Select-Object -Last 3
+$a11yBuildArgs = @(
+    'build', '-p', 'y901-shell', '--release', '--target', 'wasm32-unknown-unknown',
+    '--features', 'a11y'
+) + $cargoOffline
+Write-Output "==> cargo $($a11yBuildArgs -join ' ')"
+& cargo @a11yBuildArgs 2>&1 | Select-Object -Last 3
 $code = $LASTEXITCODE
 if ($code -ne 0) { $ErrorActionPreference = $prevEap; throw "a11y cargo build 失败（exit $code）" }
 
 Write-Output '==> wasm-bindgen -> www/pkg-a11y'
-& $bindgen 'target\wasm32-unknown-unknown\release\y901_shell.wasm' --target web --out-dir 'www\pkg-a11y' 2>&1 | Select-Object -Last 2
+& $bindgen $wasm --target web --out-dir 'www\pkg-a11y' 2>&1 | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "a11y wasm-bindgen 失败" }
 
-Write-Output '==> cargo build -p y901-shell --features webgl --release --target wasm32-unknown-unknown'
-& cargo build -p y901-shell --release --target wasm32-unknown-unknown --features webgl --offline 2>&1 | Select-Object -Last 3
+$webglBuildArgs = @(
+    'build', '-p', 'y901-shell', '--release', '--target', 'wasm32-unknown-unknown',
+    '--features', 'webgl'
+) + $cargoOffline
+Write-Output "==> cargo $($webglBuildArgs -join ' ')"
+& cargo @webglBuildArgs 2>&1 | Select-Object -Last 3
 $code = $LASTEXITCODE
 if ($code -ne 0) { $ErrorActionPreference = $prevEap; throw "webgl cargo build 失败（exit $code）" }
 
 Write-Output '==> wasm-bindgen -> www/pkg-webgl'
-& $bindgen 'target\wasm32-unknown-unknown\release\y901_shell.wasm' --target web --out-dir 'www\pkg-webgl' 2>&1 | Select-Object -Last 2
+& $bindgen $wasm --target web --out-dir 'www\pkg-webgl' 2>&1 | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "webgl wasm-bindgen 失败" }
 
 # ---- 静态服务 ----
@@ -253,6 +323,89 @@ function Invoke-CdpProbe {
     }
 }
 
+function Get-WebGlRendererCheck {
+    param(
+        [Parameter(Mandatory)][object]$Probe,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][bool]$AllowSoftware
+    )
+    $vendor = [string]$Probe.gpuUnmaskedVendor
+    $renderer = [string]$Probe.gpuUnmaskedRenderer
+    if (-not [bool]$Probe.gpuDebugRendererInfo -or
+        [string]::IsNullOrWhiteSpace($vendor) -or
+        [string]::IsNullOrWhiteSpace($renderer)) {
+        return [pscustomobject]@{
+            Ok = $false
+            Software = $false
+            Vendor = $vendor
+            Renderer = $renderer
+            Message = ("$Label 无法读取 WEBGL_debug_renderer_info 的 " +
+                "UNMASKED_VENDOR/RENDERER，不能证明是硬件 WebGL")
+        }
+    }
+
+    $softwarePattern =
+        '(?i)swiftshader|llvmpipe|softpipe|lavapipe|software rasterizer|' +
+        'basic render driver|microsoft basic render|warp'
+    $software = $vendor -match $softwarePattern -or $renderer -match $softwarePattern
+    if ($software -and -not $AllowSoftware) {
+        return [pscustomobject]@{
+            Ok = $false
+            Software = $true
+            Vendor = $vendor
+            Renderer = $renderer
+            Message = ("$Label 的 UNMASKED_RENDERER_WEBGL 是软件渲染：" +
+                "$vendor / $renderer。默认拒绝；仅功能排障可显式使用 " +
+                "-AllowSoftwareWebgl 或 Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL=1")
+        }
+    }
+    $hardwarePattern =
+        '(?i)nvidia|geforce|quadro|amd|radeon|intel|arc graphics|' +
+        'apple|metal renderer|qualcomm|adreno|arm|mali|powervr|imagination|' +
+        'videocore|vivante'
+    $knownHardware =
+        -not $software -and
+        ($vendor -match $hardwarePattern -or $renderer -match $hardwarePattern)
+    if (-not $knownHardware -and -not $AllowSoftware) {
+        return [pscustomobject]@{
+            Ok = $false
+            Software = $software
+            Vendor = $vendor
+            Renderer = $renderer
+            Message = ("$Label 的 UNMASKED_RENDERER_WEBGL 未匹配已知 GPU 厂商：" +
+                "$vendor / $renderer。默认拒绝；仅功能排障可显式使用 " +
+                "-AllowSoftwareWebgl 或 Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL=1")
+        }
+    }
+    [pscustomobject]@{
+        Ok = $true
+        Software = -not $knownHardware
+        Vendor = $vendor
+        Renderer = $renderer
+        Message = "$vendor / $renderer"
+    }
+}
+
+function Get-ExpectedSelectionDirection {
+    param(
+        [Parameter(Mandatory)][int]$Anchor,
+        [Parameter(Mandatory)][int]$Cursor
+    )
+    if ($Cursor -lt $Anchor) { return 'backward' }
+    if ($Cursor -gt $Anchor) { return 'forward' }
+    return 'none'
+}
+
+function Test-SelectionDirectionMatch {
+    param(
+        [Parameter(Mandatory)][int]$Anchor,
+        [Parameter(Mandatory)][int]$Cursor,
+        [Parameter(Mandatory)][string]$Direction
+    )
+    if ($Anchor -eq $Cursor) { return $true }
+    return $Direction -eq (Get-ExpectedSelectionDirection -Anchor $Anchor -Cursor $Cursor)
+}
+
 $fail = 0
 $webglSkipReason = ''
 $fullscreenSkipReason = ''
@@ -285,7 +438,7 @@ try {
     }
 
     if ($null -ne $dom) {
-        $m = [regex]::Match($dom, 'SMOKE (?:OK|LATE) W=(\d+) H=(\d+) DPR=([\d.]+) CLIP=([^<\s]+) RW=(\d+) RH=(\d+) RESIZE=(OK|TIMEOUT)')
+        $m = [regex]::Match($dom, 'SMOKE OK W=(\d+) H=(\d+) DPR=([\d.]+) CLIP=([^<\s]+) RW=(\d+) RH=(\d+) RESIZE=(OK|TIMEOUT)')
     }
     if ($null -eq $dom) {
         # 上面已经记录失败。
@@ -382,12 +535,53 @@ try {
             -UrlFragment 'interaction.html' -Scale '1' -Mode 'altgr'
         $altInitial = [string]$probe.initial
         $altValue = [string]$probe.value
+        $altInsertedValue = [string]$probe.insertedValue
+        $altCursor = [int]$probe.cursor
+        $altAnchor = [int]$probe.anchor
+        $altLen = [int]$probe.len
+        $altInitialCursor = [int]$probe.initialCursor
+        $altInitialAnchor = [int]$probe.initialAnchor
+        $altInitialCursorUtf16 = [int]$probe.initialCursorUtf16
+        $altInitialAnchorUtf16 = [int]$probe.initialAnchorUtf16
+        $altInitialProxy = $probe.initialProxy
+        $altProxy = $probe.proxy
         $altKeyDownDelta = [int]$probe.keyDownDelta
         $altGraphReported = [bool]$probe.altGraphReported
         Write-Output ("[web-smoke] AltGr 实测 initial='$altInitial' value='$altValue' " +
+            "cursor=$altCursor anchor=$altAnchor len=$altLen " +
+            "initialSelUtf8=$altInitialCursor/$altInitialAnchor " +
+            "initialSelUtf16=$altInitialCursorUtf16/$altInitialAnchorUtf16 " +
             "keyDownDelta=$altKeyDownDelta AltGraph=$altGraphReported")
-        if ($altInitial -ne 'admin' -or $altValue -ne 'admin@') {
+        Write-Output ("[web-smoke] AltGr 代理 initial='$([string]$altInitialProxy.value)' " +
+            "selection=$([int]$altInitialProxy.selectionStart)/$([int]$altInitialProxy.selectionEnd) " +
+            "value='$([string]$altProxy.value)' " +
+            "selection=$([int]$altProxy.selectionStart)/$([int]$altProxy.selectionEnd) " +
+            "direction=$([string]$altProxy.selectionDirection)")
+        if ($altInitial -ne 'admin' -or $altInsertedValue -ne 'admin@' -or
+            $altValue -ne $altInsertedValue) {
             Write-Output "[web-smoke] FAIL: AltGr 字符应只插入一次（admin -> admin@，实际 '$altValue'）"
+            $fail++
+        } elseif ($altCursor -ne $altLen -or $altAnchor -ne $altLen) {
+            Write-Output ("[web-smoke] FAIL: AltGr 插入后光标应在全文末尾" +
+                "（cursor=$altCursor anchor=$altAnchor len=$altLen）")
+            $fail++
+        } elseif ([string]$altInitialProxy.value -ne $altInitial -or
+            [int]$altInitialProxy.selectionStart -ne $altInitialCursorUtf16 -or
+            [int]$altInitialProxy.selectionEnd -ne $altInitialAnchorUtf16 -or
+            -not (Test-SelectionDirectionMatch -Anchor $altInitialAnchorUtf16 `
+                -Cursor $altInitialCursorUtf16 `
+                -Direction ([string]$altInitialProxy.selectionDirection))) {
+            Write-Output ("[web-smoke] FAIL: AltGr 前隐藏代理未同步全文/选区" +
+                "（proxy=$($altInitialProxy | ConvertTo-Json -Compress)）")
+            $fail++
+        } elseif ([string]$altProxy.value -ne $altValue -or
+            [int]$altProxy.selectionStart -ne $altCursor -or
+            [int]$altProxy.selectionEnd -ne $altAnchor -or
+            -not (Test-SelectionDirectionMatch -Anchor $altAnchor `
+                -Cursor $altCursor `
+                -Direction ([string]$altProxy.selectionDirection))) {
+            Write-Output ("[web-smoke] FAIL: AltGr 后隐藏代理未同步全文/选区" +
+                "（proxy=$($altProxy | ConvertTo-Json -Compress)）")
             $fail++
         } elseif ($altKeyDownDelta -ne 0) {
             Write-Output "[web-smoke] FAIL: AltGr 可打印字符不应再生成 KeyDown（delta=$altKeyDownDelta）"
@@ -547,9 +741,34 @@ try {
         $committedText = [string]$probe.committedText
         $clearedPreedit = [string]$probe.clearedPreedit
         $repeatedCommittedText = [string]$probe.repeatedCommittedText
+        $initialCursor = [int]$probe.initialCursor
+        $initialAnchor = [int]$probe.initialAnchor
+        $initialCursorUtf16 = [int]$probe.initialCursorUtf16
+        $initialAnchorUtf16 = [int]$probe.initialAnchorUtf16
+        $committedCursor = [int]$probe.committedCursor
+        $committedAnchor = [int]$probe.committedAnchor
+        $committedCursorUtf16 = [int]$probe.committedCursorUtf16
+        $committedAnchorUtf16 = [int]$probe.committedAnchorUtf16
+        $repeatedCursor = [int]$probe.repeatedCursor
+        $repeatedAnchor = [int]$probe.repeatedAnchor
+        $repeatedCursorUtf16 = [int]$probe.repeatedCursorUtf16
+        $repeatedAnchorUtf16 = [int]$probe.repeatedAnchorUtf16
+        $initialProxy = $probe.initialProxy
+        $composingProxy = $probe.composingProxy
+        $committedProxy = $probe.committedProxy
+        $repeatedProxy = $probe.repeatedProxy
         Write-Output ("[web-smoke] IME 实测 focused=$focused initial=$initialText " +
+            "initialSelUtf8=$initialCursor/$initialAnchor " +
+            "initialSelUtf16=$initialCursorUtf16/$initialAnchorUtf16 " +
             "composing=$composingText preedit=$preedit committed=$committedText " +
             "repeat='$repeatedCommittedText'")
+        Write-Output ("[web-smoke] IME 代理 initial='$([string]$initialProxy.value)' " +
+            "selection=$([int]$initialProxy.selectionStart)/$([int]$initialProxy.selectionEnd) " +
+            "composing='$([string]$composingProxy.value)' " +
+            "committed='$([string]$committedProxy.value)' " +
+            "selection=$([int]$committedProxy.selectionStart)/$([int]$committedProxy.selectionEnd) " +
+            "repeated='$([string]$repeatedProxy.value)' " +
+            "selection=$([int]$repeatedProxy.selectionStart)/$([int]$repeatedProxy.selectionEnd)")
         if (-not $focused) {
             Write-Output '[web-smoke] FAIL: IME 测试前 TextInput 没有获得焦点'
             $fail++
@@ -568,6 +787,239 @@ try {
         } elseif ($repeatedCommittedText -ne 'admin你你') {
             Write-Output ("[web-smoke] FAIL: compositionend 去重标记只应消费一次，" +
                 "下一次相同输入应正常进入（实际 $repeatedCommittedText）")
+            $fail++
+        } elseif ([string]$initialProxy.value -ne $initialText -or
+            [int]$initialProxy.selectionStart -ne $initialCursorUtf16 -or
+            [int]$initialProxy.selectionEnd -ne $initialAnchorUtf16 -or
+            -not (Test-SelectionDirectionMatch -Anchor $initialAnchorUtf16 `
+                -Cursor $initialCursorUtf16 `
+                -Direction ([string]$initialProxy.selectionDirection))) {
+            Write-Output ("[web-smoke] FAIL: IME 初始隐藏代理未同步全文/选区" +
+                "（proxy=$($initialProxy | ConvertTo-Json -Compress)）")
+            $fail++
+        } elseif ([string]$committedProxy.value -ne $committedText -or
+            [int]$committedProxy.selectionStart -ne $committedCursorUtf16 -or
+            [int]$committedProxy.selectionEnd -ne $committedAnchorUtf16 -or
+            -not (Test-SelectionDirectionMatch -Anchor $committedAnchorUtf16 `
+                -Cursor $committedCursorUtf16 `
+                -Direction ([string]$committedProxy.selectionDirection))) {
+            Write-Output ("[web-smoke] FAIL: IME 提交后隐藏代理未同步全文/选区" +
+                "（proxy=$($committedProxy | ConvertTo-Json -Compress)）")
+            $fail++
+        } elseif ([string]$repeatedProxy.value -ne $repeatedCommittedText -or
+            [int]$repeatedProxy.selectionStart -ne $repeatedCursorUtf16 -or
+            [int]$repeatedProxy.selectionEnd -ne $repeatedAnchorUtf16 -or
+            -not (Test-SelectionDirectionMatch -Anchor $repeatedAnchorUtf16 `
+                -Cursor $repeatedCursorUtf16 `
+                -Direction ([string]$repeatedProxy.selectionDirection))) {
+            Write-Output ("[web-smoke] FAIL: 第二次提交后隐藏代理未同步全文/选区" +
+                "（proxy=$($repeatedProxy | ConvertTo-Json -Compress)）")
+            $fail++
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 5b) TextArea：多行 IME 全文/选区代理 ----
+    Write-Output '==> textarea.html（多行 IME 组字、换行与全选替换）'
+    try {
+        $textareaUrl = "http://127.0.0.1:$port/textarea.html"
+        $probe = Invoke-CdpProbe -Name 'textarea' -Url $textareaUrl `
+            -UrlFragment 'textarea.html' -Scale '1' -Mode 'textarea'
+        $initialText = [string]$probe.initialText
+        $initialCursor = [int]$probe.initialCursor
+        $initialAnchor = [int]$probe.initialAnchor
+        $initialProxy = $probe.initialProxy
+        $initialDom = $probe.initialDom
+        $initialAx = $probe.initialAx
+        $initialMirrorAx = $probe.initialMirrorAx
+        $composingText = [string]$probe.composingText
+        $composingPreedit = [string]$probe.composingPreedit
+        $composingCursor = [int]$probe.composingCursor
+        $composingAnchor = [int]$probe.composingAnchor
+        $composingProxy = $probe.composingProxy
+        $initialMirrorValue = ([string]$initialMirrorAx.value -replace '\r?\n', ' ')
+        $initialMirrorExpected = ($initialText -replace '\r?\n', ' ')
+        $insertedText = [string]$probe.insertedText
+        $insertedExpectedText = [string]$probe.insertedExpectedText
+        $insertedCursor = [int]$probe.insertedCursor
+        $insertedExpectedCursor = [int]$probe.insertedExpectedCursor
+        $insertedProxy = $probe.insertedProxy
+        $newlineText = [string]$probe.newlineText
+        $newlineExpectedText = [string]$probe.newlineExpectedText
+        $newlineCursor = [int]$probe.newlineCursor
+        $newlineExpectedCursor = [int]$probe.newlineExpectedCursor
+        $newlineProxy = $probe.newlineProxy
+        $selectedProxy = $probe.selectedProxy
+        $replacedText = [string]$probe.replacedText
+        $replacedCursor = [int]$probe.replacedCursor
+        $replacedExpectedCursor = [int]$probe.replacedExpectedCursor
+        $replacedProxy = $probe.replacedProxy
+        $replacedAx = $probe.replacedAx
+        $replacedMirrorAx = $probe.replacedMirrorAx
+        $replacedMirrorValue = ([string]$replacedMirrorAx.value -replace '\r?\n', ' ')
+        $replacedMirrorExpected = ($replacedText -replace '\r?\n', ' ')
+        $afterText = [string]$probe.afterText
+        $afterCursorUtf16 = [int]$probe.afterCursorUtf16
+        $afterAnchorUtf16 = [int]$probe.afterAnchorUtf16
+        $inputProxy = $probe.inputProxy
+        $afterDom = $probe.afterDom
+        $backText = [string]$probe.backText
+        $backCursorUtf16 = [int]$probe.backCursorUtf16
+        $backAnchorUtf16 = [int]$probe.backAnchorUtf16
+        $backProxy = $probe.backProxy
+        $backDom = $probe.backDom
+        Write-Output ("[web-smoke] TextArea 实测 initial='$initialText' " +
+            "initialProxy=$([int]$initialProxy.selectionStart)/$([int]$initialProxy.selectionEnd) " +
+            "preedit='$composingPreedit' inserted='$insertedText' " +
+            "newline='$newlineText' replaced='$replacedText' " +
+            "after='$afterText' back='$backText'")
+        Write-Output ("[web-smoke] TextArea 代理 initialDom=" +
+            "active=$([string]$initialDom.activeId),inputHidden=$([string]$initialDom.inputHidden)," +
+            "textareaHidden=$([string]$initialDom.textareaHidden),label=$([string]$initialDom.ariaLabel) " +
+            "ax=$([string]$initialAx.role)/$([string]$initialAx.name)/multiline=$([string]$initialAx.multiline)/" +
+            "focused=$([string]$initialAx.focused)/ignored=$([string]$initialAx.ignored) " +
+            "mirrorAx=$([string]$initialMirrorAx.role)/$([string]$initialMirrorAx.name)/" +
+            "multiline=$([string]$initialMirrorAx.multiline)/readonly=$([string]$initialMirrorAx.properties.readonly) " +
+            "composing='$([string]$composingProxy.value)' " +
+            "after active=$([string]$afterDom.activeId),textareaHidden=$([string]$afterDom.textareaHidden) " +
+            "back active=$([string]$backDom.activeId),inputHidden=$([string]$backDom.inputHidden)")
+
+        $problems = [System.Collections.Generic.List[string]]::new()
+        $proxyText = [string]$initialProxy.value
+        $initialStart = [int]$initialProxy.selectionStart
+        $initialEnd = [int]$initialProxy.selectionEnd
+        $composingExpected =
+            $proxyText.Substring(0, $initialStart) + 'ni' +
+            $proxyText.Substring($initialEnd)
+        $insertedProxyText = [string]$insertedProxy.value
+        $insertedStart = [int]$insertedProxy.selectionStart
+        $insertedEnd = [int]$insertedProxy.selectionEnd
+        $newlineExpected =
+            $insertedProxyText.Substring(0, $insertedStart) + "`n" +
+            $insertedProxyText.Substring($insertedEnd)
+
+        if (-not [bool]$probe.focused) {
+            $problems.Add('TextArea 没有获得焦点')
+        }
+        if ($initialText -ne "第一行`n第二行" -or
+            [string]$initialProxy.value -ne $initialText) {
+            $problems.Add("多行初始正文错误：probe='$initialText' proxy='$($initialProxy.value)'")
+        }
+        if ($initialDom.activeId -ne 'y901-ime-multiline' -or
+            [string]$initialDom.inputHidden -ne 'true' -or
+            [string]$initialDom.textareaHidden -eq 'true') {
+            $problems.Add("多行初始代理切换错误：$($initialDom | ConvertTo-Json -Compress)")
+        }
+        if ([string]::IsNullOrEmpty([string]$initialDom.ariaLabel)) {
+            $problems.Add('多行初始焦点代理没有 aria-label')
+        }
+        if (-not [bool]$initialAx.found -or
+            [bool]$initialAx.ignored -or
+            [string]$initialAx.role -ne 'textbox' -or
+            [string]$initialAx.name -ne '备注' -or
+            [string]$initialAx.value -ne $initialText -or
+            -not [bool]$initialAx.multiline -or
+            -not [bool]$initialAx.focused) {
+            $problems.Add("多行隐藏 textarea 的 Chrome AXTree 不对：$($initialAx | ConvertTo-Json -Compress)")
+        }
+        if (-not [bool]$initialMirrorAx.found -or
+            [bool]$initialMirrorAx.ignored -or
+            [string]$initialMirrorAx.role -ne 'textbox' -or
+            [string]$initialMirrorAx.name -ne '备注' -or
+            $initialMirrorValue -ne $initialMirrorExpected -or
+            -not [bool]$initialMirrorAx.multiline -or
+            [bool]$initialMirrorAx.focused -or
+            -not ($initialMirrorAx.properties.readonly -eq $false -or
+                [string]$initialMirrorAx.properties.readonly -eq 'false')) {
+            $problems.Add("ARIA 多行镜像未声明可编辑语义或值不对：$($initialMirrorAx | ConvertTo-Json -Compress)")
+        }
+        if ($composingText -ne $initialText -or
+            $composingPreedit -ne 'ni' -or
+            $composingCursor -ne $initialCursor -or
+            $composingAnchor -ne $initialAnchor) {
+            $problems.Add("组字期间 TextArea 状态错误：text='$composingText' preedit='$composingPreedit' sel=$composingCursor/$composingAnchor")
+        }
+        if ([string]$composingProxy.value -ne $composingExpected -or
+            [int]$composingProxy.selectionStart -ne ($initialStart + 2) -or
+            [int]$composingProxy.selectionEnd -ne ($initialStart + 2)) {
+            $problems.Add("组字期间隐藏 textarea 未保留全文+候选：$($composingProxy | ConvertTo-Json -Compress)")
+        }
+        if ($insertedText -ne $insertedExpectedText -or
+            $insertedCursor -ne $insertedExpectedCursor -or
+            [string]$insertedProxy.value -ne $insertedText -or
+            [int]$insertedProxy.selectionStart -ne ($initialStart + 1) -or
+            [int]$insertedProxy.selectionEnd -ne ($initialStart + 1)) {
+            $problems.Add("多行组字提交后正文/光标错误：text='$insertedText' cursor=$insertedCursor/$insertedExpectedCursor")
+        }
+        if ($newlineText -ne $newlineExpected -or
+            $newlineText -ne $newlineExpectedText -or
+            $newlineCursor -ne $newlineExpectedCursor -or
+            [string]$newlineProxy.value -ne $newlineText -or
+            [int]$newlineProxy.selectionStart -ne ($initialStart + 2) -or
+            [int]$newlineProxy.selectionEnd -ne ($initialStart + 2)) {
+            $problems.Add("多行换行写回错误：text='$newlineText' cursor=$newlineCursor/$newlineExpectedCursor")
+        }
+        if ([int]$selectedProxy.selectionStart -ne 0 -or
+            [int]$selectedProxy.selectionEnd -ne ([string]$selectedProxy.value).Length) {
+            $problems.Add("Ctrl+A 未选中隐藏 textarea 全文：$($selectedProxy | ConvertTo-Json -Compress)")
+        }
+        if ($replacedText -ne "替换`n完成" -or
+            $replacedCursor -ne $replacedExpectedCursor -or
+            [string]$replacedProxy.value -ne $replacedText -or
+            [int]$replacedProxy.selectionStart -ne $replacedText.Length -or
+            [int]$replacedProxy.selectionEnd -ne $replacedText.Length) {
+            $problems.Add("多行全选替换错误：text='$replacedText' cursor=$replacedCursor/$replacedExpectedCursor")
+        }
+        if (-not [bool]$replacedAx.found -or
+            [bool]$replacedAx.ignored -or
+            [string]$replacedAx.role -ne 'textbox' -or
+            [string]$replacedAx.name -ne '备注' -or
+            [string]$replacedAx.value -ne $replacedText -or
+            -not [bool]$replacedAx.multiline -or
+            -not [bool]$replacedAx.focused) {
+            $problems.Add("多行替换正文没有同步到 Chrome AXTree：$($replacedAx | ConvertTo-Json -Compress)")
+        }
+        if (-not [bool]$replacedMirrorAx.found -or
+            [bool]$replacedMirrorAx.ignored -or
+            [string]$replacedMirrorAx.role -ne 'textbox' -or
+            [string]$replacedMirrorAx.name -ne '备注' -or
+            $replacedMirrorValue -ne $replacedMirrorExpected -or
+            -not [bool]$replacedMirrorAx.multiline -or
+            [bool]$replacedMirrorAx.focused -or
+            -not ($replacedMirrorAx.properties.readonly -eq $false -or
+                [string]$replacedMirrorAx.properties.readonly -eq 'false')) {
+            $problems.Add("ARIA 多行镜像替换后正文/可编辑语义不对：$($replacedMirrorAx | ConvertTo-Json -Compress)")
+        }
+        if ($afterText -ne 'tail' -or
+            [string]$inputProxy.value -ne 'tail' -or
+            [int]$inputProxy.selectionStart -ne
+                [Math]::Min($afterCursorUtf16, $afterAnchorUtf16) -or
+            [int]$inputProxy.selectionEnd -ne
+                [Math]::Max($afterCursorUtf16, $afterAnchorUtf16) -or
+            -not (Test-SelectionDirectionMatch -Anchor $afterAnchorUtf16 `
+                -Cursor $afterCursorUtf16 `
+                -Direction ([string]$inputProxy.selectionDirection)) -or
+            $afterDom.activeId -ne 'y901-ime' -or
+            [string]$afterDom.textareaHidden -ne 'true') {
+            $problems.Add("切到单行 TextInput 后代理错误：$($afterDom | ConvertTo-Json -Compress)")
+        }
+        if ($backText -ne $replacedText -or
+            [string]$backProxy.value -ne $backText -or
+            [int]$backProxy.selectionStart -ne
+                [Math]::Min($backCursorUtf16, $backAnchorUtf16) -or
+            [int]$backProxy.selectionEnd -ne
+                [Math]::Max($backCursorUtf16, $backAnchorUtf16) -or
+            -not (Test-SelectionDirectionMatch -Anchor $backAnchorUtf16 `
+                -Cursor $backCursorUtf16 `
+                -Direction ([string]$backProxy.selectionDirection)) -or
+            $backDom.activeId -ne 'y901-ime-multiline' -or
+            [string]$backDom.inputHidden -ne 'true') {
+            $problems.Add("切回多行 TextArea 后正文/代理错误：text='$backText' dom=$($backDom | ConvertTo-Json -Compress)")
+        }
+        foreach ($problem in $problems) {
+            Write-Output "[web-smoke] FAIL: $problem"
             $fail++
         }
     } catch {
@@ -604,23 +1056,28 @@ try {
         $probe = Invoke-CdpProbe -Name 'drop' -Url $interactionUrl `
             -UrlFragment 'interaction.html' -Scale '1' -Mode 'drop'
         $dropCount = [int]$probe.dropCount
-        $names = @($probe.files | ForEach-Object { [string]$_.name })
-        $sizes = @($probe.files | ForEach-Object { [int64]$_.size })
+        $fileCount = [int]$probe.fileCount
         $status = [string]$probe.status
         Write-Output ("[web-smoke] 文件拖放 count=$dropCount " +
-            "names=$($names -join ',') sizes=$($sizes -join ',')")
+            "files=$fileCount privacy=$($probe.privacy | ConvertTo-Json -Compress)")
         Write-Output "[web-smoke] 状态行 = $status"
         if ($dropCount -lt 1) {
             Write-Output '[web-smoke] FAIL: Host 没有收到 FileDrop'
             $fail++
-        } elseif (($names -join ',') -ne 'alpha.txt,beta.csv,gamma.bin') {
-            Write-Output "[web-smoke] FAIL: 拖入文件名不对：$($names -join ',')"
+        } elseif ($fileCount -ne 3) {
+            Write-Output "[web-smoke] FAIL: 拖入文件数量不对：$fileCount"
             $fail++
-        } elseif (($sizes -join ',') -ne '6,8,16') {
-            Write-Output "[web-smoke] FAIL: 拖入文件大小不对：$($sizes -join ',')"
+        } elseif ($status -notmatch '拖入 3 个文件' -or
+            $status -match 'FILE_SECRET_901') {
+            Write-Output "[web-smoke] FAIL: 状态行没有安全地显示拖入文件数量：$status"
             $fail++
-        } elseif ($status -notmatch 'alpha\.txt' -or $status -notmatch 'gamma\.bin') {
-            Write-Output "[web-smoke] FAIL: 状态行没有显示拖入文件：$status"
+        } elseif ([bool]$probe.privacy.eventHasFilesField -or
+            [bool]$probe.privacy.snapshotFilesField -or
+            [bool]$probe.privacy.eventSentinelLeaked -or
+            [bool]$probe.privacy.snapshotSentinelLeaked -or
+            [bool]$probe.privacy.bodySentinelLeaked) {
+            Write-Output ("[web-smoke] FAIL: 拖放元数据进入 hostEvents / 调试快照：" +
+                ($probe.privacy | ConvertTo-Json -Compress))
             $fail++
         }
     } catch {
@@ -667,6 +1124,13 @@ try {
         $passwordImeValue = [string]$probe.dom.password.imeValue
         $passwordImeType = [string]$probe.dom.password.imeType
         $passwordCompositionFocused = @($probe.dom.password.compositionFocused)
+        $sensitiveSwitch = $probe.dom.sensitiveSwitch
+        $sensitiveSwitchStaleBefore = [string]$sensitiveSwitch.staleValueBefore
+        $sensitiveSwitchValueAfter = [string]$sensitiveSwitch.imeValueAfter
+        $sensitiveSwitchTypeAfter = [string]$sensitiveSwitch.imeTypeAfter
+        $sensitiveSwitchProxyAfter = [string]$sensitiveSwitch.proxyIdAfter
+        $sensitiveSwitchActiveAfter = [string]$sensitiveSwitch.activeIdAfter
+        $sensitiveSwitchAxLeak = [bool]$sensitiveSwitch.staleLeakedInFocusedAx
         $passwordCompositionLeak = @($passwordCompositionFocused | Where-Object {
             ([string]$_.name).Contains('ni') -or
             ([string]$_.value).Contains('ni') -or
@@ -730,6 +1194,10 @@ try {
             "'$passwordFocusValue'/$passwordFocusDescription mirrorAX='$passwordMirrorValue'")
         Write-Output ("[web-smoke] 密码 IME 桥 type=$passwordImeType AX预编辑节点=" +
             ($passwordCompositionFocused | ConvertTo-Json -Compress))
+        Write-Output ("[web-smoke] 敏感 A->B 预编辑 stale='$sensitiveSwitchStaleBefore' " +
+            "cleared='$sensitiveSwitchValueAfter' type=$sensitiveSwitchTypeAfter " +
+            "proxy=$sensitiveSwitchProxyAfter active=$sensitiveSwitchActiveAfter " +
+            "axLeak=$sensitiveSwitchAxLeak")
         Write-Output ("[web-smoke] 敏感多行 TextArea role=$secretNoteRole/$secretNoteLabel " +
             "sensitive=$secretNoteSensitive mirrorValue='$secretNoteValue' " +
             "leak=$secretNoteLeakCount AX='$secretNoteAxValue'")
@@ -772,8 +1240,9 @@ try {
         } elseif ($imeRole -ne '') {
             Write-Output "[web-smoke] FAIL: 焦点代理不应改 IME 桥的原生 role：$imeRole"
             $fail++
-        } elseif ($imeValue -ne '') {
-            Write-Output "[web-smoke] FAIL: 焦点代理不应复制 Y901 文本到原生 value：'$imeValue'"
+        } elseif ($imeValue -ne $typedValue) {
+            Write-Output ("[web-smoke] FAIL: 单行非敏感 TextInput 的隐藏 IME " +
+                "应镜像全文：'$imeValue'（期望 '$typedValue'）")
             $fail++
         } elseif ($imeLabel -ne '用户名' -or $imeRoleDescription -ne '') {
             Write-Output ("[web-smoke] FAIL: 焦点代理名字/角色说明不对：" +
@@ -811,6 +1280,15 @@ try {
         } elseif ($passwordCompositionLeak) {
             Write-Output ("[web-smoke] FAIL: IME 预编辑串进入了密码框的 Chrome AXTree：" +
                 ($passwordCompositionFocused | ConvertTo-Json -Compress))
+            $fail++
+        } elseif ($sensitiveSwitchStaleBefore -ne 'STALE_IME_SECRET_901' -or
+            $sensitiveSwitchValueAfter -ne '' -or
+            $sensitiveSwitchTypeAfter -ne 'password' -or
+            $sensitiveSwitchProxyAfter -ne 'secret-note' -or
+            $sensitiveSwitchActiveAfter -ne 'y901-ime' -or
+            $sensitiveSwitchAxLeak) {
+            Write-Output ("[web-smoke] FAIL: 敏感字段 A->B 没有清空残留 IME 状态：" +
+                ($sensitiveSwitch | ConvertTo-Json -Compress))
             $fail++
         } elseif ($secretNoteRole -ne 'textbox' -or $secretNoteLabel -ne '敏感备注' -or
             -not $secretNoteSensitive -or
@@ -860,7 +1338,7 @@ try {
             Write-Output "[web-smoke] FAIL: Chrome AXTree 的 textbox 值不对：$axTextboxValue（应为 adminZ）"
             $fail++
         } elseif ($focusRole -ne 'textbox' -or $focusName -ne '用户名' -or
-            $focusValue -ne '' -or $focusDescription -notmatch 'adminZ') {
+            $focusValue -ne $typedValue -or $focusDescription -notmatch 'adminZ') {
             Write-Output ("[web-smoke] FAIL: AXTree 焦点代理不对：" +
                 "role=$focusRole name=$focusName value='$focusValue' desc=$focusDescription")
             $fail++
@@ -871,6 +1349,661 @@ try {
             -not [bool]$probe.ax.button) {
             Write-Output '[web-smoke] FAIL: Chrome AXTree 没有暴露 application/textbox/button'
             $fail++
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 8b) a11y-form：required / invalid 焦点代理 + alert live region ----
+    Write-Output '==> a11y-form.html（required / invalid / alert live region）'
+    try {
+        $a11yFormUrl = "http://127.0.0.1:$port/a11y-form.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-form' -Url $a11yFormUrl `
+            -UrlFragment 'a11y-form.html' -Scale '1' -Mode 'a11y-form' -TimeoutMs 25000
+        $initial = $probe.initial
+        $email = $probe.email
+        $emailIdle = $probe.emailIdle
+        $phone = $probe.phone
+        $phoneIdle = $probe.phoneIdle
+        $emailAgain = $probe.emailAgain
+        $sensitive = $probe.sensitive
+        $freshness = $probe.freshness
+        $config = $probe.config
+        $backendIds = $probe.backendNodeIds
+        $activeCellDomId = [string]$config.activeCellDomId
+        $secret = [string]$config.sensitiveSecret
+        $sensitiveError = [string]$config.sensitiveError
+        $sensitiveGroupId = [string]$config.sensitiveGroupId
+        $sensitivePlaceholder = '敏感内容已隐藏'
+        $expectedLiveRegionId = 'y901-live'
+        $liveRegionBackendId = [int]$backendIds.liveRegion
+        $sensitiveGroupBackendId = [int]$backendIds.sensitiveGroup
+        $genericAnnouncement = [string]$config.sensitiveAnnouncement
+        $emailAnnouncement = [string]$config.emailAnnouncement
+        $emailWrites = [int]$email.observer.textMutations
+        $emailIdleWrites = [int]$emailIdle.observer.textMutations
+        $phoneWrites = [int]$phone.observer.textMutations
+        $phoneIdleWrites = [int]$phoneIdle.observer.textMutations
+        $emailAgainWrites = [int]$emailAgain.observer.textMutations
+        $sensitiveWrites = [int]$sensitive.observer.textMutations
+        $freshnessTamper = $freshness.tamper
+        $freshnessTamperWrites = [int]$freshness.tamperWrites
+        $freshnessNode = $freshness.node
+        $freshnessRecovered = $freshness.recovered
+        $freshnessLiveMove = $freshness.liveMove
+        $freshnessRecovery = $freshness.recovery
+        $freshnessRecoveredObserver = $freshness.recoveredObserver
+        $freshnessIdleObserver = $freshness.idleObserver
+        $freshnessIdleRecovery = $freshness.idleRecovery
+        $freshnessRecoveredWrites = [int]$freshness.recoveredWrites
+        $freshnessIdleWrites = [int]$freshness.idleWrites
+        $freshnessIdleLiveText = [string]$freshness.idleLiveText
+        $freshnessIdleProxyId = [string]$freshness.idleProxyId
+        $topologyRecovery = $probe.topologyRecovery
+        $contentRecovery = $probe.contentRecovery
+        $imeReplacement = $probe.imeReplacement
+
+        Write-Output ("[web-smoke] a11y-form DOM role=$($initial.role) nodes=$($initial.count) " +
+            "wrapped=$($initial.mirror.wrappedNodeCount)/$($initial.count) " +
+            "textbox=$($initial.roles.textbox) group=$($initial.roles.group) " +
+            "table=$($initial.roles.table) cell=$($initial.roles.cell) " +
+            "active=$($initial.activeId) activeDesc=$($initial.activeDescendantCount) " +
+            "valid=$($initial.activeDescendantValid)")
+        Write-Output ("[web-smoke] a11y-form initial nodes email=$($initial.nodes.emailInput.role)/" +
+            "$($initial.nodes.emailInput.label) phone=$($initial.nodes.phoneInput.role)/" +
+            "$($initial.nodes.phoneInput.label) sensitive=$($initial.nodes.sensitiveInput.role)/" +
+            "$($initial.nodes.sensitiveInput.label) sensitiveGroup=$($initial.nodes.sensitiveGroup.role)/" +
+            "$($initial.nodes.sensitiveGroup.sensitive) table=$($initial.nodes.table.role)/" +
+            "$($initial.nodes.table.label) cell=$($initial.nodes.activeCell.domId)")
+        Write-Output ("[web-smoke] a11y-form AX app=$($initial.axApplication)/" +
+            "$($initial.axApplicationName) textboxes=$(@($initial.axTextboxNames) -join ',') " +
+            "groups=$(@($initial.axGroupNames) -join ',') table=$($initial.axTable.name) " +
+            "cells=$($initial.axCellCount) activeDesc=" +
+            "$($initial.axActiveDescendant.properties) idref=" +
+            "$(@($initial.axActiveDescendant.relatedNodes)[0].idref) role=" +
+            "$(@($initial.axActiveDescendant.relatedNodes)[0].role) " +
+            "sensitiveGroup=$($initial.axSensitiveGroup.role)/" +
+            "$($initial.axSensitiveGroup.backendDOMNodeId) " +
+            "desc='$($initial.axSensitiveGroup.description)'")
+        Write-Output ("[web-smoke] a11y-form email ime=$($email.ime.label)/" +
+            "required=$($email.ime.required) invalid=$($email.ime.invalid) " +
+            "proxy=$($email.ime.proxyId) desc=$($email.ime.description) " +
+            "live='$($email.liveRegion.text)' axFocus=" +
+            "$($email.axFocus.required)/$($email.axFocus.invalid) " +
+            "axMirror=$($email.axMirror.required)/$($email.axMirror.invalid)")
+        Write-Output ("[web-smoke] a11y-form live role=$($email.liveRegion.role) " +
+            "live=$($email.liveRegion.live) atomic=$($email.liveRegion.atomic) " +
+            "id=$($email.liveRegion.id) backend=$liveRegionBackendId " +
+            "hidden=$($email.liveRegion.visuallyHidden) direct=$($email.liveRegion.directChild) " +
+            "inWrapper=$($email.liveRegion.insideContentWrapper) " +
+            "axBackend=$($email.axLiveRegion.backendDOMNodeId) axMatch=$($email.axLiveRegion.matched) " +
+            "axRole=$($email.axLiveRegion.role) axLive=$($email.axLiveRegion.live) " +
+            "axAtomic=$($email.axLiveRegion.atomic) axText='$($email.axLiveRegion.text)'")
+        Write-Output ("[web-smoke] a11y-form focus email=$($email.activeId) " +
+            "focused=$(@($email.focusedIds) -join ',') axIme=$($email.axFocusedIsIme) " +
+            "axMirrorFocused=$($email.axMirrorFocused) writes=" +
+            "$emailWrites->$emailIdleWrites phone=$phoneWrites->$phoneIdleWrites " +
+            "again=$emailAgainWrites sensitive=$sensitiveWrites")
+        Write-Output ("[web-smoke] a11y-form phone required=$($phone.ime.required) " +
+            "invalid='$($phone.ime.invalid)' live='$($phone.liveRegion.text)' " +
+            "desc=$($phone.ime.description)")
+        Write-Output ("[web-smoke] a11y-form sensitive required=$($sensitive.ime.required) " +
+            "invalid=$($sensitive.ime.invalid) desc=$($sensitive.ime.description) " +
+            "live='$($sensitive.liveRegion.text)' axLive='$($sensitive.axLiveRegion.text)' " +
+            "mirror='$($sensitive.mirror.value)' group=$($sensitive.sensitiveGroup.role)/" +
+            "$($sensitive.sensitiveGroup.sensitive) groupDesc='$($sensitive.sensitiveGroup.description)' " +
+            "axGroupDesc='$($sensitive.axSensitiveGroup.description)' error='$sensitiveError' " +
+            "leak=$($sensitive.domSecretLeakCount)/$($sensitive.imeSecretLeakCount)/" +
+            "$($sensitive.axSecretLeakCount)")
+        Write-Output ("[web-smoke] a11y-form freshness tamper=$($freshnessTamper.ok) " +
+            "removedIme=$($freshnessTamper.imeConnectedAfterRemove) " +
+            "clearedLive='$($freshnessTamper.liveTextAfterClear)' " +
+            "sameNode=$($freshnessNode.sameNode) connected=$($freshnessNode.connected) " +
+            "active=$($freshnessRecovered.activeId)/$($freshnessNode.activeId) " +
+            "activeSameNode=$($freshnessNode.activeSameNode) " +
+            "parent=$($freshnessNode.parentTag) recoveredProxy=$($freshnessRecovered.proxyId) " +
+            "live=$($freshnessNode.liveId)/$($freshnessNode.liveRole)/" +
+            "$($freshnessNode.live)/$($freshnessNode.liveAtomic)/" +
+            "parent=$($freshnessNode.liveParentId) recoveredLive='$($freshnessRecovered.liveText)' " +
+            "recoverySameNode=$($freshnessRecovery.sameNode) " +
+            "recoveryTargetSameNode=$($freshnessRecovery.observerTargetSameNode) " +
+            "mainWrites=$emailIdleWrites->$freshnessTamperWrites " +
+            "recoveryWrites=$freshnessRecoveredWrites->$freshnessIdleWrites " +
+            "restore=$($freshnessRecovery.textMutations) " +
+            "idleProxy=$freshnessIdleProxyId idleLive='$freshnessIdleLiveText'")
+        Write-Output ("[web-smoke] a11y-form live-move tamper=$($freshnessLiveMove.tamper.ok) " +
+            "from=$($freshnessLiveMove.tamper.beforeParentId)/" +
+            "$($freshnessLiveMove.tamper.beforeParentTag) " +
+            "movedParent=$($freshnessLiveMove.tamper.movedParentTag) " +
+            "sameNode=$($freshnessLiveMove.node.sameNode) " +
+            "parent=$($freshnessLiveMove.node.parentId)/$($freshnessLiveMove.node.parentTag) " +
+            "direct=$($freshnessLiveMove.node.directChild) id=$($freshnessLiveMove.node.id)")
+        Write-Output ("[web-smoke] a11y-form topology-recovery " +
+            "sameContainer=$($topologyRecovery.node.sameContainer) " +
+            "connected=$($topologyRecovery.node.containerConnected) " +
+            "parent=$($topologyRecovery.node.containerParentTag) " +
+            "sameContent=$($topologyRecovery.node.sameContent) " +
+            "contentDirect=$($topologyRecovery.node.contentDirectChild) " +
+            "impostorId='$($topologyRecovery.node.intruderId)' " +
+            "wrappers=$($topologyRecovery.surface.wrapperCount) " +
+            "wrapped=$($topologyRecovery.surface.allNodesWrapped)")
+        Write-Output ("[web-smoke] a11y-form content-recovery " +
+            "sameContainer=$($contentRecovery.node.sameContainer) " +
+            "sameContent=$($contentRecovery.node.sameContent) " +
+            "connected=$($contentRecovery.node.contentConnected) " +
+            "contentDirect=$($contentRecovery.node.contentDirectChild) " +
+            "wrappers=$($contentRecovery.surface.wrapperCount) " +
+            "wrapped=$($contentRecovery.surface.allNodesWrapped) " +
+            "click=$($contentRecovery.click.activeId)/" +
+            "$($contentRecovery.click.target)/$($contentRecovery.click.rowSelected)")
+        Write-Output ("[web-smoke] a11y-form ime-replacement sameOld=$($imeReplacement.node.sameOldNode) " +
+            "oldConnected=$($imeReplacement.node.oldConnected) " +
+            "oldWasFocused=$($imeReplacement.tamper.oldWasFocused) " +
+            "activeOld=$($imeReplacement.node.activeIsOldNode) " +
+            "activeId=$($imeReplacement.node.activeId) " +
+            "owner=$($imeReplacement.node.currentOwner) " +
+            "impostorId='$($imeReplacement.node.impostorId)' " +
+            "proxy=$($imeReplacement.surface.proxyId) " +
+            "typed='$($imeReplacement.beforeText)'->'$($imeReplacement.typedText)' " +
+            "focused=$($imeReplacement.typedFocused)")
+
+        if ($initial.role -ne 'application' -or
+            -not [bool]$initial.axApplication -or
+            [string]$initial.axApplicationName -ne 'Y901 application') {
+            Write-Output ("[web-smoke] FAIL: a11y-form 的 application 容器/Chrome AX 名字不对：" +
+                "role=$($initial.role) ax=$($initial.axApplication)/$($initial.axApplicationName)")
+            $fail++
+        }
+        if ([int]$initial.mirror.contentWrapperCount -ne 1 -or
+            [int]$initial.mirror.wrappedNodeCount -ne [int]$initial.count -or
+            [int]$initial.mirror.nodesOutsideWrapper -ne 0 -or
+            -not [bool]$initial.mirror.allNodesWrapped) {
+            Write-Output ("[web-smoke] FAIL: role=none 包装层破坏或遗漏镜像节点：" +
+                "wrapper=$($initial.mirror.contentWrapperCount) " +
+                "wrapped=$($initial.mirror.wrappedNodeCount)/$($initial.count) " +
+                "outside=$($initial.mirror.nodesOutsideWrapper)")
+            $fail++
+        }
+        if ([int]$initial.htmlIdCount -ne [int]$initial.count -or
+            [int]$initial.uniqueHtmlIdCount -ne [int]$initial.count -or
+            [int]$initial.roles.textbox -ne 3 -or
+            [int]$initial.roles.group -lt 3 -or
+            [int]$initial.roles.table -lt 1 -or
+            [int]$initial.roles.cell -lt 6) {
+            Write-Output ("[web-smoke] FAIL: a11y-form 的语义节点数量/角色不对：" +
+                "nodes=$($initial.count) ids=$($initial.htmlIdCount)/" +
+                "$($initial.uniqueHtmlIdCount) roles=$($initial.roles | ConvertTo-Json -Compress)")
+            $fail++
+        }
+        if ([string]$initial.nodes.email.role -ne 'group' -or
+            [string]$initial.nodes.emailInput.role -ne 'textbox' -or
+            [string]$initial.nodes.emailInput.label -ne '邮箱' -or
+            [string]$initial.nodes.phoneInput.label -ne '电话' -or
+            [string]$initial.nodes.sensitiveInput.label -ne '敏感密码' -or
+            [bool]$initial.nodes.sensitiveInput.sensitive -ne $true -or
+            [string]$initial.nodes.sensitiveGroup.role -ne 'group' -or
+            [string]$initial.nodes.sensitiveGroup.description -ne $sensitivePlaceholder -or
+            [string]$initial.nodes.table.role -ne 'table' -or
+            [string]$initial.nodes.table.label -ne '校验结果' -or
+            [string]$initial.nodes.activeCell.role -ne 'cell' -or
+            [string]$initial.nodes.activeCell.domId -ne $activeCellDomId) {
+            Write-Output ("[web-smoke] FAIL: a11y-form 的关键语义节点角色/名字/活动格不对：" +
+                ($initial.nodes | ConvertTo-Json -Compress))
+            $fail++
+        }
+        if ([int]$initial.activeDescendantCount -lt 1 -or
+            -not [bool]$initial.activeDescendantValid -or
+            [string]$initial.activeDescendants[0].target -ne $activeCellDomId) {
+            Write-Output ("[web-smoke] FAIL: a11y-form 的 aria-activedescendant 缺失或目标不对：" +
+                "count=$($initial.activeDescendantCount) valid=$($initial.activeDescendantValid) " +
+                "target=$(@($initial.activeDescendants)[0].target) expected=$activeCellDomId")
+            $fail++
+        }
+        if ([string]$initial.axActiveDescendant.property -ne 'activedescendant' -or
+            [string]$initial.axActiveDescendant.type -ne 'idref' -or
+            [string]$initial.axActiveDescendant.relatedNodes[0].idref -ne $activeCellDomId -or
+            [int]$initial.axActiveDescendant.relatedNodes[0].backendDOMNodeId -le 0 -or
+            [string]$initial.axActiveDescendant.relatedNodes[0].role -ne 'cell') {
+            Write-Output ("[web-smoke] FAIL: a11y-form 的 Chrome AX activedescendant 关系不对：" +
+                ($initial.axActiveDescendant | ConvertTo-Json -Compress))
+            $fail++
+        }
+        if (-not (@($initial.axTextboxNames) -contains '邮箱') -or
+            -not (@($initial.axTextboxNames) -contains '电话') -or
+            -not (@($initial.axTextboxNames) -contains '敏感密码') -or
+            [string]$initial.axSensitiveGroup.role -ne 'group' -or
+            [string]$initial.axSensitiveGroup.description -ne $sensitivePlaceholder -or
+            [int]$initial.axSensitiveGroup.backendDOMNodeId -le 0 -or
+            [string]$initial.axTable.name -ne '校验结果' -or
+            [int]$initial.axCellCount -lt 6 -or
+            [int]$initial.axRoleCounts.application -lt 1 -or
+            [int]$initial.axRoleCounts.textbox -lt 4) {
+            Write-Output ("[web-smoke] FAIL: a11y-form 的 Chrome AX 语义节点不足：" +
+                "textboxes=$(@($initial.axTextboxNames) -join ',') " +
+                "table=$($initial.axTable.name) cells=$($initial.axCellCount) " +
+                "roles=$($initial.axRoleCounts | ConvertTo-Json -Compress)")
+            $fail++
+        }
+        if ($liveRegionBackendId -le 0 -or $sensitiveGroupBackendId -le 0 -or
+            [int]$initial.domSecretLeakCount -ne 0 -or
+            [int]$initial.imeSecretLeakCount -ne 0 -or
+            [int]$initial.axSecretLeakCount -ne 0) {
+            Write-Output ("[web-smoke] FAIL: a11y-form 的 live/group backend id 或初始敏感文案泄漏：" +
+                "backend=$liveRegionBackendId/$sensitiveGroupBackendId " +
+                "leak=$($initial.domSecretLeakCount)/$($initial.imeSecretLeakCount)/" +
+                "$($initial.axSecretLeakCount) group='$sensitiveGroupId' " +
+                "error='$sensitiveError'")
+            $fail++
+        }
+        if ($email.ime.proxyId -ne $config.emailId -or
+            [string]$email.ime.required -ne 'true' -or
+            [string]$email.ime.invalid -ne 'true' -or
+            [string]$email.mirror.required -ne 'true' -or
+            [string]$email.mirror.invalid -ne 'true' -or
+            [bool]$email.axMirror.required -ne $true -or
+            [bool]$email.axMirror.invalid -ne $true -or
+            [bool]$email.axFocus.required -ne $true -or
+            [bool]$email.axFocus.invalid -ne $true) {
+            Write-Output ("[web-smoke] FAIL: 邮箱 required/invalid 没有同步到 IME/AX：" +
+                "ime=$($email.ime.required)/$($email.ime.invalid) " +
+                "mirror=$($email.mirror.required)/$($email.mirror.invalid) " +
+                "axMirror=$($email.axMirror.required)/$($email.axMirror.invalid) " +
+                "axFocus=$($email.axFocus.required)/$($email.axFocus.invalid)")
+            $fail++
+        }
+        if ([string]$email.liveRegion.role -ne 'alert' -or
+            [string]$email.liveRegion.live -ne 'assertive' -or
+            [string]$email.liveRegion.atomic -ne 'true' -or
+            [string]$email.liveRegion.text -ne $emailAnnouncement -or
+            [int]$email.liveRegion.count -ne 1 -or
+            [string]$email.liveRegion.id -ne $expectedLiveRegionId -or
+            -not [bool]$email.liveRegion.visuallyHidden -or
+            -not [bool]$email.liveRegion.directChild -or
+            [bool]$email.liveRegion.insideContentWrapper -or
+            -not [bool]$email.axLiveRegion.matched -or
+            [int]$email.axLiveRegion.count -ne 1 -or
+            [int]$email.axLiveRegion.backendDOMNodeId -ne $liveRegionBackendId -or
+            [int]$email.axLiveRegion.expectedBackendDOMNodeId -ne $liveRegionBackendId -or
+            [string]$email.axLiveRegion.role -ne 'alert' -or
+            [string]$email.axLiveRegion.live -ne 'assertive' -or
+            -not [bool]$email.axLiveRegion.atomic -or
+            [string]$email.axLiveRegion.text -ne $emailAnnouncement) {
+            Write-Output ("[web-smoke] FAIL: 邮箱 alert live region 属性/文本/AX 不对：" +
+                "dom=$($email.liveRegion | ConvertTo-Json -Compress) " +
+                "ax=$($email.axLiveRegion | ConvertTo-Json -Compress)")
+            $fail++
+        }
+        if ($emailWrites -lt 1 -or $emailIdleWrites -ne $emailWrites) {
+            Write-Output ("[web-smoke] FAIL: 邮箱公告被重复帧重写：writes=" +
+                "$emailWrites->$emailIdleWrites live='$($emailIdle.liveRegion.text)'")
+            $fail++
+        }
+        if (-not [bool]$freshnessTamper.ok -or
+            [bool]$freshnessTamper.imeConnectedAfterRemove -or
+            [string]$freshnessTamper.liveTextAfterClear -ne '' -or
+            [int]$freshnessTamper.removedProxyAttrs -ne 6 -or
+            -not [bool]$freshnessNode.sameNode -or
+            -not [bool]$freshnessNode.activeSameNode -or
+            [string]$freshnessNode.activeId -ne 'y901-ime' -or
+            -not [bool]$freshnessNode.connected -or
+            [string]$freshnessNode.parentTag -ne 'BODY' -or
+            [string]$freshnessNode.proxyId -ne $config.emailId -or
+            [string]$freshnessNode.label -ne $config.emailLabel -or
+            [string]$freshnessNode.required -ne 'true' -or
+            [string]$freshnessNode.invalid -ne 'true' -or
+            [string]$freshnessNode.roleDescription -ne '' -or
+            [string]$freshnessNode.liveId -ne $expectedLiveRegionId -or
+            [string]$freshnessNode.liveRole -ne 'alert' -or
+            [string]$freshnessNode.live -ne 'assertive' -or
+            [string]$freshnessNode.liveAtomic -ne 'true' -or
+            [string]$freshnessNode.liveText -ne $emailAnnouncement -or
+            [string]$freshnessNode.liveParentId -ne 'y901-a11y' -or
+            [string]$freshnessNode.liveParentTag -ne 'DIV' -or
+            -not [bool]$freshnessNode.liveDirectChild -or
+            [string]$freshnessRecovered.activeId -ne 'y901-ime' -or
+            [string]$freshnessRecovered.proxyId -ne $config.emailId -or
+            [string]$freshnessRecovered.required -ne 'true' -or
+            [string]$freshnessRecovered.invalid -ne 'true' -or
+            [string]$freshnessRecovered.roleDescription -ne '' -or
+            [string]$freshnessRecovered.liveId -ne $expectedLiveRegionId -or
+            [string]$freshnessRecovered.liveRole -ne 'alert' -or
+            [string]$freshnessRecovered.live -ne 'assertive' -or
+            [string]$freshnessRecovered.liveAtomic -ne 'true' -or
+            -not [bool]$freshnessRecovered.liveDirectChild -or
+            [string]$freshnessRecovered.liveText -ne $emailAnnouncement -or
+            -not [bool]$freshnessRecovery.sameNode -or
+            -not [bool]$freshnessRecovery.observerTargetSameNode -or
+            -not [bool]$freshnessRecovery.targetConnected -or
+            [string]$freshnessRecovery.targetId -ne $expectedLiveRegionId -or
+            [string]$freshnessRecovery.targetText -ne $emailAnnouncement -or
+            [string]$freshnessRecovery.liveText -ne $emailAnnouncement -or
+            [int]$freshnessRecovery.textMutations -ne 1 -or
+            -not [bool]$freshnessRecoveredObserver.targetSameNode -or
+            -not [bool]$freshnessRecoveredObserver.targetConnected -or
+            -not [bool]$freshnessIdleObserver.targetSameNode -or
+            -not [bool]$freshnessIdleObserver.targetConnected -or
+            -not [bool]$freshnessIdleRecovery.sameNode -or
+            -not [bool]$freshnessIdleRecovery.observerTargetSameNode -or
+            -not [bool]$freshnessIdleRecovery.targetConnected -or
+            [int]$freshnessIdleRecovery.textMutations -ne 1 -or
+            $freshnessIdleWrites -ne 1 -or
+            [string]$freshnessIdleLiveText -ne $emailAnnouncement -or
+            [string]$freshnessIdleProxyId -ne $config.emailId) {
+            Write-Output ("[web-smoke] FAIL: 语义不变帧没有恢复/去重外部篡改的焦点代理与 live region：" +
+                "tamper=$($freshnessTamper | ConvertTo-Json -Compress) " +
+                "node=$($freshnessNode | ConvertTo-Json -Compress) " +
+                "recovered=$($freshnessRecovered | ConvertTo-Json -Compress) " +
+                "recovery=$($freshnessRecovery | ConvertTo-Json -Compress) " +
+                "mainWrites=$emailIdleWrites->$freshnessTamperWrites " +
+                "recoveryWrites=$freshnessRecoveredWrites->$freshnessIdleWrites " +
+                "idle='$freshnessIdleLiveText'/$freshnessIdleProxyId")
+            $fail++
+        }
+        if (-not [bool]$freshnessLiveMove.tamper.ok -or
+            [string]$freshnessLiveMove.tamper.beforeParentId -ne 'y901-a11y' -or
+            [string]$freshnessLiveMove.tamper.beforeParentTag -ne 'DIV' -or
+            [bool]$freshnessLiveMove.tamper.movedDirectChild -or
+            -not [bool]$freshnessLiveMove.node.sameNode -or
+            -not [bool]$freshnessLiveMove.node.connected -or
+            [string]$freshnessLiveMove.node.parentId -ne 'y901-a11y' -or
+            [string]$freshnessLiveMove.node.parentTag -ne 'DIV' -or
+            -not [bool]$freshnessLiveMove.node.directChild -or
+            [string]$freshnessLiveMove.node.id -ne $expectedLiveRegionId -or
+            [string]$freshnessLiveMove.node.role -ne 'alert' -or
+            [string]$freshnessLiveMove.node.live -ne 'assertive' -or
+            [string]$freshnessLiveMove.node.atomic -ne 'true' -or
+            [string]$freshnessLiveMove.node.text -ne $emailAnnouncement -or
+            [string]$freshnessLiveMove.recoveredId -ne $expectedLiveRegionId -or
+            -not [bool]$freshnessLiveMove.recoveredDirectChild -or
+            [string]$freshnessLiveMove.recoveredText -ne $emailAnnouncement) {
+            Write-Output ("[web-smoke] FAIL: 被移到 body 的 live region 没有回到实例 container：" +
+                "move=$($freshnessLiveMove | ConvertTo-Json -Compress)")
+            $fail++
+        }
+        if (-not [bool]$topologyRecovery.tamper.ok -or
+            [bool]$topologyRecovery.tamper.containerConnectedAfterRemove -or
+            [string]$topologyRecovery.tamper.intruderId -ne 'y901-a11y' -or
+            -not [bool]$topologyRecovery.node.sameContainer -or
+            -not [bool]$topologyRecovery.node.containerConnected -or
+            [string]$topologyRecovery.node.containerParentTag -ne 'BODY' -or
+            -not [bool]$topologyRecovery.node.sameContent -or
+            -not [bool]$topologyRecovery.node.contentDirectChild -or
+            [int]$topologyRecovery.node.contentNodeCount -le 0 -or
+            [string]$topologyRecovery.node.intruderId -ne '' -or
+            [int]$topologyRecovery.surface.count -le 0 -or
+            [int]$topologyRecovery.surface.wrapperCount -ne 1 -or
+            -not [bool]$topologyRecovery.surface.allNodesWrapped) {
+            Write-Output ("[web-smoke] FAIL: ARIA 容器被整体替换后没有恢复缓存节点/拓扑：" +
+                "tamper=$($topologyRecovery.tamper | ConvertTo-Json -Compress) " +
+                "node=$($topologyRecovery.node | ConvertTo-Json -Compress) " +
+                "surface=$($topologyRecovery.surface | ConvertTo-Json -Compress)")
+            $fail++
+        }
+        if (-not [bool]$contentRecovery.tamper.ok -or
+            [bool]$contentRecovery.tamper.contentConnectedAfterRemove -or
+            [int]$contentRecovery.tamper.nodeCountBefore -le 0 -or
+            -not [bool]$contentRecovery.node.sameContainer -or
+            -not [bool]$contentRecovery.node.sameContent -or
+            -not [bool]$contentRecovery.node.contentConnected -or
+            -not [bool]$contentRecovery.node.contentDirectChild -or
+            [int]$contentRecovery.node.contentNodeCount -le 0 -or
+            [int]$contentRecovery.surface.count -le 0 -or
+            [int]$contentRecovery.surface.wrapperCount -ne 1 -or
+            -not [bool]$contentRecovery.surface.allNodesWrapped -or
+            [string]$contentRecovery.click.activeId -ne 'y901-ime' -or
+            [string]$contentRecovery.click.target -ne 'y901-a11y-form-summary_u23_r1c0' -or
+            -not [bool]$contentRecovery.click.rowSelected) {
+            Write-Output ("[web-smoke] FAIL: 删除 ARIA 内容层后没有复用同一 wrapper/" +
+                "恢复委托 click：tamper=$($contentRecovery.tamper | ConvertTo-Json -Compress) " +
+                "node=$($contentRecovery.node | ConvertTo-Json -Compress) " +
+                "surface=$($contentRecovery.surface | ConvertTo-Json -Compress) " +
+                "click=$($contentRecovery.click | ConvertTo-Json -Compress)")
+            $fail++
+        }
+        if (-not [bool]$imeReplacement.tamper.ok -or
+            -not [bool]$imeReplacement.tamper.oldWasFocused -or
+            [bool]$imeReplacement.tamper.oldConnectedAfterRemove -or
+            -not [bool]$imeReplacement.node.sameOldNode -or
+            -not [bool]$imeReplacement.node.oldConnected -or
+            [string]$imeReplacement.node.currentParentTag -ne 'BODY' -or
+            [string]$imeReplacement.node.currentProxyId -ne $config.phoneId -or
+            [string]::IsNullOrWhiteSpace([string]$imeReplacement.node.currentOwner) -or
+            -not [bool]$imeReplacement.node.activeIsOldNode -or
+            [string]$imeReplacement.node.activeId -ne 'y901-ime' -or
+            [string]$imeReplacement.node.impostorId -ne '' -or
+            [bool]$imeReplacement.node.impostorHasReservedId -or
+            [string]$imeReplacement.surface.proxyId -ne $config.phoneId -or
+            [string]$imeReplacement.typedText -ne "$([string]$imeReplacement.beforeText)9" -or
+            -not [bool]$imeReplacement.typedFocused) {
+            Write-Output ("[web-smoke] FAIL: 同 id IME 抢占/缓存节点恢复/直接键入失败：" +
+                "tamper=$($imeReplacement.tamper | ConvertTo-Json -Compress) " +
+                "node=$($imeReplacement.node | ConvertTo-Json -Compress) " +
+                "surface=$($imeReplacement.surface | ConvertTo-Json -Compress) " +
+                "typed='$($imeReplacement.beforeText)'->'$($imeReplacement.typedText)' " +
+                "focused=$($imeReplacement.typedFocused)")
+            $fail++
+        }
+        if ($email.activeId -ne 'y901-ime' -or
+            [int]$email.focusedCount -ne 1 -or
+            [string]$email.focusedIds[0] -ne $config.emailId -or
+            -not [bool]$email.axFocusedIsIme -or
+            [bool]$email.axMirrorFocused -or
+            -not (@($email.observer.records | Where-Object {
+                [string]$_.activeId -ne 'y901-ime'
+            }).Count -eq 0)) {
+            Write-Output ("[web-smoke] FAIL: 邮箱焦点被 live region/镜像抢走：" +
+                "active=$($email.activeId) focused=$(@($email.focusedIds) -join ',') " +
+                "axIme=$($email.axFocusedIsIme) axMirrorFocused=$($email.axMirrorFocused) " +
+                "records=$($email.observer.records | ConvertTo-Json -Compress)")
+            $fail++
+        }
+        if ([string]$phone.ime.proxyId -ne $config.phoneId -or
+            [string]$phone.ime.required -ne 'true' -or
+            [string]$phone.ime.invalid -ne '' -or
+            [string]$phone.liveRegion.text -ne '' -or
+            [string]$phone.mirror.invalid -ne '' -or
+            [bool]$phone.axMirror.invalid) {
+            Write-Output ("[web-smoke] FAIL: 切到有效电话字段后 invalid/live region 未清除：" +
+                "ime=$($phone.ime.required)/$($phone.ime.invalid) " +
+                "mirror=$($phone.mirror.required)/$($phone.mirror.invalid) " +
+                "live='$($phone.liveRegion.text)'")
+            $fail++
+        }
+        if ([string]$phone.ime.description -notlike "*$($config.phoneValue)*" -or
+            $phone.activeId -ne 'y901-ime' -or
+            -not [bool]$phone.axFocusedIsIme -or
+            [bool]$phone.axMirrorFocused) {
+            Write-Output ("[web-smoke] FAIL: 电话焦点代理/AX 焦点不对：" +
+                "active=$($phone.activeId) desc=$($phone.ime.description) " +
+                "axIme=$($phone.axFocusedIsIme) axMirrorFocused=$($phone.axMirrorFocused)")
+            $fail++
+        }
+        if ($phoneWrites -le $emailIdleWrites -or
+            $phoneIdleWrites -ne $phoneWrites) {
+            Write-Output ("[web-smoke] FAIL: live region 清空/空闲去重不对：writes=" +
+                "$emailIdleWrites->$phoneWrites->$phoneIdleWrites")
+            $fail++
+        }
+        if ([string]$emailAgain.ime.invalid -ne 'true' -or
+            [string]$emailAgain.liveRegion.text -ne $emailAnnouncement -or
+            $emailAgainWrites -le $phoneIdleWrites -or
+            $emailAgain.activeId -ne 'y901-ime' -or
+            -not [bool]$emailAgain.axFocusedIsIme -or
+            [bool]$emailAgain.axMirrorFocused) {
+            Write-Output ("[web-smoke] FAIL: 再次聚焦 invalid 字段没有重新公告或焦点异常：" +
+                "invalid=$($emailAgain.ime.invalid) live='$($emailAgain.liveRegion.text)' " +
+                "writes=$phoneIdleWrites->$emailAgainWrites active=$($emailAgain.activeId)")
+            $fail++
+        }
+        if ([string]$sensitive.ime.proxyId -ne $config.sensitiveId -or
+            [string]$sensitive.ime.required -ne 'true' -or
+            [string]$sensitive.ime.invalid -ne 'true' -or
+            [string]$sensitive.liveRegion.text -ne $genericAnnouncement -or
+            [string]$sensitive.axLiveRegion.text -ne $genericAnnouncement -or
+            [string]$sensitive.mirror.value -ne '敏感内容已隐藏' -or
+            [string]$sensitive.axMirror.value -ne '敏感内容已隐藏' -or
+            [string]$sensitive.sensitiveGroup.role -ne 'group' -or
+            [string]$sensitive.sensitiveGroup.description -ne $sensitivePlaceholder -or
+            [string]$sensitive.axSensitiveGroup.role -ne 'group' -or
+            [string]$sensitive.axSensitiveGroup.description -ne $sensitivePlaceholder -or
+            [int]$sensitive.axSensitiveGroup.backendDOMNodeId -le 0 -or
+            $sensitive.observer.textMutations -le $emailAgainWrites -or
+            $sensitive.activeId -ne 'y901-ime' -or
+            -not [bool]$sensitive.axFocusedIsIme -or
+            [bool]$sensitive.axMirrorFocused) {
+            Write-Output ("[web-smoke] FAIL: 敏感字段 invalid/通用公告/焦点代理不对：" +
+                "ime=$($sensitive.ime.required)/$($sensitive.ime.invalid) " +
+                "live='$($sensitive.liveRegion.text)' axLive='$($sensitive.axLiveRegion.text)' " +
+                "mirror='$($sensitive.mirror.value)' active=$($sensitive.activeId) " +
+                "writes=$emailAgainWrites->$($sensitive.observer.textMutations)")
+            $fail++
+        }
+        $sensitiveErrorLeaked = $false
+        if (-not [string]::IsNullOrEmpty($sensitiveError)) {
+            $sensitiveErrorLeaked = (
+                [string]$sensitive.liveRegion.text -like "*$sensitiveError*" -or
+                [string]$sensitive.axLiveRegion.text -like "*$sensitiveError*" -or
+                [string]$sensitive.sensitiveGroup.description -like "*$sensitiveError*" -or
+                [string]$sensitive.axSensitiveGroup.description -like "*$sensitiveError*"
+            )
+        }
+        if ([int]$sensitive.domSecretLeakCount -ne 0 -or
+            [int]$sensitive.imeSecretLeakCount -ne 0 -or
+            [int]$sensitive.axSecretLeakCount -ne 0 -or
+            $sensitiveErrorLeaked -or
+            [string]$sensitive.liveRegion.text -like "*$secret*" -or
+            [string]$sensitive.axLiveRegion.text -like "*$secret*" -or
+            [string]$sensitive.mirror.description -like "*$secret*" -or
+            [string]$sensitive.axMirror.description -like "*$secret*" -or
+            [string]$sensitive.ime.value -like "*$secret*") {
+            Write-Output ("[web-smoke] FAIL: 敏感明文泄漏到隐藏 DOM/AX/live region：" +
+                "leak=$($sensitive.domSecretLeakCount)/$($sensitive.imeSecretLeakCount)/" +
+                "$($sensitive.axSecretLeakCount) secret='$secret' error='$sensitiveError' " +
+                "live='$($sensitive.liveRegion.text)' axLive='$($sensitive.axLiveRegion.text)'")
+            $fail++
+        }
+        if (-not [bool]$imeReplacement.tamper.ok -or
+            [bool]$imeReplacement.tamper.oldConnectedAfterRemove -or
+            [string]$imeReplacement.tamper.impostorId -ne 'y901-ime' -or
+            -not [bool]$imeReplacement.node.sameOldNode -or
+            -not [bool]$imeReplacement.node.oldConnected -or
+            [string]$imeReplacement.node.currentParentTag -ne 'BODY' -or
+            [string]$imeReplacement.node.currentProxyId -ne $config.phoneId -or
+            [bool]$imeReplacement.node.impostorHasReservedId -or
+            [string]$imeReplacement.node.impostorId -ne '' -or
+            [string]$imeReplacement.surface.proxyId -ne $config.phoneId -or
+            [string]$imeReplacement.surface.required -ne 'true' -or
+            [string]$imeReplacement.surface.invalid -ne '' -or
+            [string]$imeReplacement.surface.liveText -ne '' -or
+            -not [bool]$imeReplacement.typedFocused -or
+            [string]$imeReplacement.typedText -ne
+                ("{0}9" -f [string]$imeReplacement.beforeText)) {
+            Write-Output ("[web-smoke] FAIL: 同 id IME 替换没有复用旧节点/监听器：" +
+                "replacement=$($imeReplacement | ConvertTo-Json -Compress)")
+            $fail++
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 8c) 同 id IME 预置节点：安装事务回滚 + 同实例重试 ----
+    Write-Output '==> ime-impostor.html（安装事务 / 同 id 抢占拒绝 / 重试）'
+    try {
+        $impostorUrl = "http://127.0.0.1:$port/ime-impostor.html"
+        $probe = Invoke-CdpProbe -Name 'ime-impostor' -Url $impostorUrl `
+            -UrlFragment 'ime-impostor.html' -Scale '1' -Mode 'ime-impostor' `
+            -TimeoutMs 30000
+
+        $initial = $probe.initial
+        $firstStart = $probe.firstStart
+        $failedState = $probe.failedState
+        $removal = $probe.removal
+        $retry = $probe.retry
+        $recovered = $probe.recovered
+        $typing = $probe.typing
+        $final = $probe.final
+        $impostorProblem = ''
+
+        if (-not [bool]$probe.fixture.ready -or
+            -not [bool]$probe.fixture.hasPageIme) {
+            $impostorProblem = "夹具未就绪：$($probe.fixture | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$initial.ok -or
+            -not [bool]$initial.pageFocused -or
+            [string]$initial.pageId -ne 'y901-ime' -or
+            [string]$initial.pageOwner -ne 'page-owned-901' -or
+            [string]$initial.pageOwned -ne 'true' -or
+            [int]$initial.runtimeCount -ne 0) {
+            $impostorProblem = "初始页面 IME 状态不对：$($initial | ConvertTo-Json -Compress)"
+        } elseif ([string]$firstStart.phase -ne 'ready' -or
+            [bool]$firstStart.ok -or
+            [string]$firstStart.error -notmatch 'IME') {
+            $impostorProblem = "同 id IME 首次安装没有明确失败：$($firstStart | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$failedState.oldNodePreserved -or
+            -not [bool]$failedState.originalConnected -or
+            -not [bool]$failedState.activeSameOriginal -or
+            [int]$failedState.runtimeCount -ne 0 -or
+            [bool]$failedState.ariaPresent -or
+            [int]$failedState.imeIdCount -ne 1 -or
+            [string]$failedState.currentId -ne [string]$initial.pageId -or
+            [string]$failedState.currentOwner -ne [string]$initial.pageOwner -or
+            [string]$failedState.currentPageOwned -ne [string]$initial.pageOwned) {
+            $impostorProblem = "失败安装没有保留页面 IME：$($failedState | ConvertTo-Json -Compress)"
+        } elseif ([bool]$failedState.treeAvailable -or
+            [string]$failedState.treeError -notmatch '尚未启动|runtime' -or
+            [string]$failedState.clipboard -ne [string]$initial.clipboard) {
+            $impostorProblem = "失败安装仍暴露语义树或剪贴板：$($failedState | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$removal.ok -or
+            [bool]$removal.connectedAfterRemove -or
+            [string]$removal.idAfterRemove -ne [string]$initial.pageId -or
+            [string]$removal.ownerAfterRemove -ne [string]$initial.pageOwner) {
+            $impostorProblem = "删除页面 IME 抢占节点失败：$($removal | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$retry.ok) {
+            $impostorProblem = "删除抢占节点后同一实例重试失败：$($retry | ConvertTo-Json -Compress)"
+        } elseif ([int]$recovered.runtimeCount -ne 1 -or
+            [string]$recovered.runtimes[0].runtimeId -ne 'default' -or
+            [string]$recovered.runtimes[0].canvasId -ne 'y901-canvas') {
+            $impostorProblem = "重试后的 runtime 注册状态不对：$($recovered | ConvertTo-Json -Compress)"
+        } elseif ([bool]$recovered.oldNodeConnected -or
+            [string]$recovered.oldNodeId -ne [string]$initial.pageId -or
+            [string]$recovered.oldNodeOwner -ne [string]$initial.pageOwner) {
+            $impostorProblem = "删除后的页面 IME 不应复活或丢失原属性：$($recovered | ConvertTo-Json -Compress)"
+        } elseif ([bool]$recovered.currentSameOriginal -or
+            -not [bool]$recovered.currentConnected -or
+            [string]$recovered.currentId -ne 'y901-ime' -or
+            [string]::IsNullOrWhiteSpace([string]$recovered.currentOwner) -or
+            [string]$recovered.currentOwner -eq [string]$initial.pageOwner -or
+            [string]$recovered.currentPageOwned -ne '') {
+            $impostorProblem = "重试后的 IME 所有权不对：$($recovered | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$recovered.ariaPresent -or
+            [int]$recovered.ariaNodeCount -le 0 -or
+            -not [bool]$recovered.treeAvailable -or
+            [string]$recovered.clipboard -ne [string]$initial.clipboard) {
+            $impostorProblem = "重试后的 ARIA/语义树/剪贴板状态不对：$($recovered | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$typing.activeSameCurrent -or
+            [string]$typing.activeId -ne 'y901-ime' -or
+            [string]$typing.after -ne ("{0}7" -f [string]$typing.before)) {
+            $impostorProblem = "重试后的真实键盘输入失败：$($typing | ConvertTo-Json -Compress)"
+        } elseif (-not [bool]$final.activeSameCurrent -or
+            [bool]$final.activeSameOriginal -or
+            [string]$final.ariaProxyId -ne 'form.phone.input' -or
+            [int]$final.ariaNodeCount -le 0 -or
+            -not [bool]$final.treeAvailable -or
+            [string]$final.currentOwner -ne [string]$typing.owner) {
+            $impostorProblem = "重试后的最终焦点/ARIA 代理不对：$($final | ConvertTo-Json -Compress)"
+        }
+
+        if ($impostorProblem) {
+            Write-Output "[web-smoke] FAIL: $impostorProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] IME 安装事务实测 reject='$($firstStart.error)' " +
+                "runtime=$($failedState.runtimeCount) aria=$($failedState.ariaPresent) " +
+                "old-focus=$($failedState.activeSameOriginal) retry=OK " +
+                "owner=$($initial.pageOwner)->$($recovered.currentOwner) " +
+                "typed='$($typing.before)'->'$($typing.after)' " +
+                "aria-nodes=$($final.ariaNodeCount)")
         }
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
@@ -888,6 +2021,7 @@ try {
         $steps = @($probe.steps)
         $expectedIds = @('pass-in', 'port-in', 'secret-note', 'port-in')
         $expectedLabels = @('密码', '端口', '敏感备注', '端口')
+        $expectedValues = @('', '8080', '', '8080')
         $expectedShift = @($false, $false, $false, $true)
         Write-Output ("[web-smoke] Tab 起点 focus=$($initialFocus -join ',') " +
             "active=$initialActiveId")
@@ -924,10 +2058,14 @@ try {
                     $tabProblem = "第 $($i + 1) 步 ARIA 镜像焦点应为唯一的 $id，实际 $($focusedIds -join ',')"
                 } elseif ($label -ne $expectedLabels[$i]) {
                     $tabProblem = "第 $($i + 1) 步焦点代理名字应为 $($expectedLabels[$i])，实际 $label"
-                } elseif ([string]$step.imeValue -ne '') {
-                    $tabProblem = "第 $($i + 1) 步焦点代理不应复制原生 value：'$([string]$step.imeValue)'"
-                } elseif ($axName -ne $expectedLabels[$i] -or $axValue -ne '') {
-                    $tabProblem = "第 $($i + 1) 步 AX 焦点应为 $($expectedLabels[$i])/''，实际 $axName/'$axValue'"
+                } elseif ([string]$step.imeValue -ne $expectedValues[$i]) {
+                    $tabProblem = ("第 $($i + 1) 步隐藏 IME value 应为 " +
+                        "'$($expectedValues[$i])'，实际 '$([string]$step.imeValue)'")
+                } elseif ($axName -ne $expectedLabels[$i] -or
+                    $axValue -ne $expectedValues[$i]) {
+                    $tabProblem = ("第 $($i + 1) 步 AX 焦点应为 " +
+                        "$($expectedLabels[$i])/'$($expectedValues[$i])'，" +
+                        "实际 $axName/'$axValue'")
                 } elseif ([int]$step.secretLeakCount -ne 0) {
                     $tabProblem = "第 $($i + 1) 步敏感值泄漏计数为 $([int]$step.secretLeakCount)"
                 } elseif ($i -in @(0, 2)) {
@@ -1781,6 +2919,8 @@ try {
         $gpuDrawn = [int]$probe.gpuDrawnInstances
         $gpuBatches = [int]$probe.gpuBatches
         $gpuAtlasBytes = [int64]$probe.gpuAtlasBytes
+        $gpuCheck = Get-WebGlRendererCheck -Probe $probe -Label 'webgl.html' `
+            -AllowSoftware $allowSoftwareWebgl
 
         if (-not $webglFeature) {
             Write-Output '[web-smoke] FAIL: webgl 包没有启用 webgl feature'
@@ -1794,6 +2934,9 @@ try {
                     "renderer=$renderer error=$webglError")
                 $fail++
             }
+        } elseif (-not $gpuCheck.Ok) {
+            Write-Output "[web-smoke] FAIL: $($gpuCheck.Message)"
+            $fail++
         } elseif (-not $sceneReady -or $sceneDisabled) {
             Write-Output ("[web-smoke] FAIL: WebGL2 实例化场景管线未就绪：" +
                 "ready=$sceneReady disabled=$sceneDisabled error='$sceneError'")
@@ -1834,7 +2977,11 @@ try {
                 "rebuilds=$webglRebuilds plan=$recoveredPlan")
             $fail++
         } else {
+            if ($gpuCheck.Software) {
+                Write-Output "[web-smoke] ALLOW-SOFTWARE: $($gpuCheck.Message)（显式允许）"
+            }
             Write-Output ("[web-smoke] WebGL2 实测 renderer=$renderer dpr=$($probe.dpr) " +
+                "gpu='$($gpuCheck.Vendor) / $($gpuCheck.Renderer)' " +
                 "canvas=$($probe.canvasWidth)x$($probe.canvasHeight) " +
                 "first=$firstPlan idleSkip=+$($probe.idleSkippedDelta) " +
                 "gpuFrames=$gpuFrames instances=$gpuInstances drawn=$gpuDrawn " +
@@ -1915,9 +3062,14 @@ try {
         $batchExpected = [int]$batchProbe.expectedMinBatches
         $batchInitial = [string]$batchProbe.initialValue
         $batchTyped = [string]$batchProbe.typedValue
+        $batchGpuCheck = Get-WebGlRendererCheck -Probe $batchProbe `
+            -Label 'webgl-batches.html' -AllowSoftware $allowSoftwareWebgl
 
         if ($batchRenderer -ne 'webgl2') {
             Write-Output "[web-smoke] FAIL: 多纹理批次页渲染器不是 webgl2：$batchRenderer"
+            $fail++
+        } elseif (-not $batchGpuCheck.Ok) {
+            Write-Output "[web-smoke] FAIL: $($batchGpuCheck.Message)"
             $fail++
         } elseif (-not $batchReady -or $batchDisabled) {
             Write-Output ("[web-smoke] FAIL: 多纹理批次页场景未就绪：" +
@@ -1934,7 +3086,11 @@ try {
             Write-Output "[web-smoke] FAIL: 多纹理批次页输入链路不对：'$batchInitial' -> '$batchTyped'"
             $fail++
         } else {
+            if ($batchGpuCheck.Software) {
+                Write-Output "[web-smoke] ALLOW-SOFTWARE: $($batchGpuCheck.Message)（显式允许）"
+            }
             Write-Output ("[web-smoke] 多纹理批次实测 renderer=$batchRenderer " +
+                "gpu='$($batchGpuCheck.Vendor) / $($batchGpuCheck.Renderer)' " +
                 "batches=$batchBatches expected>=$batchExpected drawn=$batchDrawn " +
                 "text='$batchInitial'->'$batchTyped'")
 
@@ -1983,6 +3139,7 @@ try {
         $rightFocused = $probe.aria.rightFocused
         $leftAfterRightFocus = $probe.aria.leftAfterRightFocus
         $left2 = $probe.aria.left2
+        $liveIsolation = $probe.liveIsolation
         $dispose = $probe.dispose
         $remount = $probe.remount
         $multiProblem = ''
@@ -2034,6 +3191,21 @@ try {
         } elseif ([int]$rightBefore.htmlIdCount -ne [int]$rightBefore.count -or
             [int]$rightBefore.uniqueHtmlIdCount -ne [int]$rightBefore.count) {
             $multiProblem = 'right ARIA 节点 HTML id 缺失或重复'
+        } elseif (-not [bool]$liveIsolation.tamper.ok -or
+            -not [bool]$liveIsolation.distinctIds -or
+            [string]$liveIsolation.tamper.leftId -ne 'y901-live-left' -or
+            [string]$liveIsolation.tamper.rightId -ne 'y901-live-right' -or
+            [string]$liveIsolation.tamper.leftParentId -ne 'y901-a11y-left' -or
+            [string]$liveIsolation.tamper.rightParentId -ne 'y901-a11y-right' -or
+            -not [bool]$liveIsolation.tamper.leftDirectChild -or
+            -not [bool]$liveIsolation.tamper.rightDirectChild -or
+            [string]$liveIsolation.left.id -ne 'y901-live-left' -or
+            [string]$liveIsolation.right.id -ne 'y901-live-right' -or
+            [string]$liveIsolation.left.text -ne '' -or
+            [string]$liveIsolation.right.text -ne '' -or
+            -not [bool]$liveIsolation.left.directChild -or
+            -not [bool]$liveIsolation.right.directChild) {
+            $multiProblem = "多实例 live region 命名空间/文本隔离错误：$($liveIsolation | ConvertTo-Json -Compress)"
         } elseif (-not [bool]$leftFocused.userFocused -or
             [int]$leftFocused.focusedCount -ne 1 -or
             [string]$leftFocused.userValue -ne [string]$leftInput.typed) {
@@ -2076,6 +3248,7 @@ try {
             Write-Output ("[web-smoke] 多实例实测 left='$($leftInput.initial)'->'$($leftInput.typed)' " +
                 "right='$($rightInput.initial)'->'$($rightInput.typed)' " +
                 "aria=$($leftBefore.count)/$($rightBefore.count) 节点 " +
+                "live=$($liveIsolation.left.id)/$($liveIsolation.right.id) " +
                 "dispose=OK remount='$($remount.initial)'->'$($remount.typed)' " +
                 "left2-aria=$($left2.count) 节点")
         }
@@ -2310,15 +3483,34 @@ try {
     $ErrorActionPreference = $prevEap
 }
 
-if ($fail -gt 0) { Write-Output "[web-smoke] FAIL: $fail 项"; exit 1 }
 $skipText = @()
 if ($fullscreenSkipReason) { $skipText += "Fullscreen SKIP（$fullscreenSkipReason，未冒充通过）" }
 if ($webglSkipReason) { $skipText += "WebGL2 SKIP（$webglSkipReason，未冒充通过）" }
 if ($clipboardPermissionSkipReason) {
     $skipText += "剪贴板权限拒绝 SKIP（$clipboardPermissionSkipReason）"
 }
+$outcome = Get-WebSmokeOutcome -FailCount $fail -SkipCount $skipText.Count -AllowSkip ([bool]$AllowSkip)
+if ($skipText.Count -gt 0) {
+    try {
+        $targetDir = Split-Path -Parent $skipLogPath
+        if (-not (Test-Path -LiteralPath $targetDir)) {
+            New-Item -ItemType Directory -Force -Path $targetDir -ErrorAction Stop | Out-Null
+        }
+        [System.IO.File]::WriteAllText(
+            $skipLogPath,
+            (($skipText -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+    } catch {
+        Write-Output "[web-smoke] FAIL: SKIP 标记写盘失败：$($_.Exception.Message)"
+        exit 1
+    }
+}
 $capabilities = @("渲染、HiDPI、ResizeObserver、剪贴板、真实 Ctrl+C/V、点击输入、" +
-    "焦点隔离、单/双指触摸 pointer、IME、keyup/repeat、文件拖放、ARIA 镜像、ARIA 节点激活、" +
+    "焦点隔离、单/双指触摸 pointer、单行 IME、多行 TextArea IME 组字/换行/全选替换、" +
+    "keyup/repeat、文件拖放、ARIA 镜像、ARIA 节点激活、" +
+    "表单 required/invalid 与稳定 live region 标记、ARIA 容器/内容层拓扑恢复与委托 click 重装、" +
+    "同 id IME 抢占拒绝、失败安装事务回滚、同实例重试、缓存节点恢复与焦点保留、" +
     "焦点代理、Tab 遍历、表格 / TreeView / ListView / Tabs / ComboBox / MenuBar / " +
     "ContextMenu / Dialog 键盘导航、多 canvas/runtime 隔离、非安全上下文剪贴板降级、" +
     "开发者统一调试快照 / 按需帧统计 / 语义树标签查询、Web Tick 心跳与 Spinner/Skeleton 动画")
@@ -2326,9 +3518,18 @@ if (-not $fullscreenSkipReason) { $capabilities += "Fullscreen API" }
   if (-not $webglSkipReason) { $capabilities += "可选 WebGL2 实例化场景与上下文恢复" }
   if (-not $webglSkipReason) { $capabilities += "WebGL2 多纹理批次与 2D 像素对拍" }
 $capabilityText = $capabilities -join "、"
-if ($skipText.Count -gt 0) {
-    Write-Output "[web-smoke] PASS: $capabilityText；$($skipText -join '；')"
+if ($outcome.ExitCode -eq 1) {
+    Write-Output "[web-smoke] FAIL: $fail 项"
+    exit 1
+} elseif ($outcome.ExitCode -eq 2) {
+    Write-Output "[web-smoke] INCOMPLETE: $capabilityText；$($skipText -join '；')"
+    Write-Output "WEB SMOKE: INCOMPLETE（skips=$($skipText.Count)，见 $skipLogPath；发布前必须消除必要能力 SKIP）"
+    exit 2
+} elseif ($skipText.Count -gt 0) {
+    Write-Output "[web-smoke] PASS (NON-RELEASE): $capabilityText；$($skipText -join '；')"
+    Write-Output "WEB SMOKE: PASS (NON-RELEASE; skips=$($skipText.Count); $skipLogPath)"
 } else {
     Write-Output "[web-smoke] PASS: $capabilityText 都正确"
+    Write-Output 'WEB SMOKE: PASS'
 }
 exit 0

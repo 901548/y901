@@ -1,0 +1,13 @@
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.35s
+     Running tests/real_window.rs (/tmp/y901-agent-x11-a11y2/debug/deps/real_window-b56b1e1f5ac85a74)
+
+running 1 test
+[x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）
+test native_popup_atspi_adapters_are_per_surface_and_lifecycle_scoped ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 0.04s
+

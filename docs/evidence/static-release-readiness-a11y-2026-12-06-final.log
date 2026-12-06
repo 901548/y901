@@ -1,0 +1,12 @@
+[test-release-readiness-a11y] ok: root smoke beats older cross-platform tree -> fresh / a11y-smoke-2026-12-06.log
+[test-release-readiness-a11y] ok: NVDA audio is not machine UIA evidence -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: stale evidence is rejected -> stale / 
+[test-release-readiness-a11y] ok: self-test SKIP does not beat real evidence -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: a11y-named generic log is rejected -> missing / 
+[test-release-readiness-a11y] ok: raw AT-SPI pyatspi tree is accepted -> fresh / a11y-atspi-linux-2026-12-05.log
+[test-release-readiness-a11y] ok: current HEAD + clean tree accepted in release mode -> fresh / a11y-smoke-2026-12-06.log
+[test-release-readiness-a11y] ok: old HEAD rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: missing HEAD rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: dirty evidence rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: legacy unbound evidence remains usable outside release mode -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: 11 cases

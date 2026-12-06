@@ -51,9 +51,10 @@ fn record_skip(test_name: &str, reason: &str) {
         .open(&path)
     {
         Ok(mut f) => {
-            let _ = writeln!(f, "0\t{test_name}\t{reason}");
+            writeln!(f, "0\t{test_name}\t{reason}")
+                .unwrap_or_else(|e| panic!("无法写入测试跳过标记 {}：{e}", path.display()));
         }
-        Err(e) => eprintln!("[WARN] 写 skip-count 失败（{path:?}）：{e}"),
+        Err(e) => panic!("无法打开测试跳过标记 {}：{e}", path.display()),
     }
 }
 

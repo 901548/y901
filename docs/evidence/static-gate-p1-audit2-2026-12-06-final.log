@@ -1,0 +1,80 @@
+[gate-audit2] ok: gate: wasm workspace all-targets check is wired
+[gate] ok: valid running=2 passed=2 ignored=0
+[gate-audit2] ok: tests: observed graph passes
+[gate-audit2] ok: tests: missing graph is rejected
+[gate-audit2] ok: tests: zero-test target is rejected
+[gate-audit2] ok: gate: wasm skip exits 2
+[gate-audit2] ok: CI verdict: GPU-only exit 2 passes
+[gate-audit2] ok: CI verdict: web/wasm exit 2 fails
+[gate-audit2] ok: CI verdict: trailing mixed reasons fail
+[gate-audit2] ok: CI verdict: trailing cargo output after GPU verdict fails
+[gate-audit2] ok: CI verdict: zero GPU count is not accepted
+[gate-audit2] ok: CI verdict: exit 0 is not the CI exception
+[gate-audit2] ok: gate: stale message is not strict OK
+[gate-audit2] ok: gate: cached message is not strict OK
+[gate-audit2] ok: gate: clean outcome is strict GATE OK
+[gate-audit2] ok: gate: matching baseline passes
+[gate-audit2] ok: gate: stale numbers baseline is rejected
+[gate-audit2] ok: wasm target detector: installed
+[gate-audit2] ok: wasm target detector: absent
+[gate-audit2] ok: skip scan: console-only eprintln is rejected
+[gate-audit2] ok: skip scan: console-only println is rejected
+[gate-audit2] ok: skip scan: lowercase skippedFrames is not a SKIP marker
+[gate-audit2] ok: skip scan: uppercase write SKIP still requires bookkeeping
+[gate-audit2] ok: skip scan: marker alongside console skip passes
+[gate-audit2] ok: skip summary: GPU/ENV categories counted
+[gate-audit2] ok: skip summary: legacy marker rejected
+[gate-audit2] ok: skip marker: writable temp path
+[gate-audit2] ok: skip marker: probe cleaned up
+[gate] FAIL: skip marker is not writable: F:\Y901\target\tmp\y901-gate-audit2-61f1ff83c8494539800add2290009f20\blocker\skip.txt (Exception calling "WriteAllText" with "3" argument(s): "Could not find a part of the path 'F:\Y901\target\tmp\y901-gate-audit2-61f1ff83c8494539800add2290009f20\blocker\skip.txt.probe'.")
+[gate-audit2] ok: skip marker: unwritable path is rejected
+[gate-audit2] ok: skip scan: repository crates have no unbookkept SKIP prints
+[gate-audit2] ok: Linux evidence: final OK accepted
+[gate-audit2] ok: Linux evidence: FAILED rejected
+[gate-audit2] ok: Linux evidence: INCOMPLETE rejected
+[gate-audit2] ok: Linux evidence: nonzero EXIT rejected
+[gate-audit2] ok: Linux evidence: trailing output rejected
+[gate-audit2] ok: Linux evidence: embedded test failure rejected
+[gate-audit2] ok: Linux evidence: missing HEAD is BLOCKED
+[gate-audit2] ok: Linux evidence: missing step matrix entry is rejected
+[gate-audit2] ok: Linux evidence: duplicate step entry is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with nonzero step is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with a skip is rejected
+[gate-audit2] ok: Linux evidence: dirty worktree stamps are BLOCKED
+[gate-audit2] ok: Linux evidence: HEAD mismatch is BLOCKED
+[gate-audit2] ok: readiness: failures exit 1
+[gate-audit2] ok: readiness: critical skip exits 2
+[gate-audit2] ok: readiness: clean exits 0
+[gate-audit2] ok: readiness: RequireReady blocks explicit BLOCKED
+[gate-audit2] ok: tag: annotated tag at HEAD passes
+[gate-audit2] ok: tag: lightweight tag is rejected
+[gate-audit2] ok: tag: annotated tag at another commit is rejected
+[gate-audit2] ok: publish decision: yanked target fails
+[gate-audit2] ok: publish decision: published but not yanked is skipped
+[gate-audit2] ok: publish decision: absent target is published
+[gate-audit2] ok: include-ignored: aggregate passed/targets
+[gate-audit2] ok: include-ignored: no-result aggregate is zero
+[gate-audit2] ok: include-ignored: failed aggregate is nonzero
+[gate-audit2] ok: web: failures exit 1
+[gate-audit2] ok: web: skip is incomplete by default
+[gate-audit2] ok: web: allow-skip is explicitly non-release
+[gate-audit2] ok: web: no skip is pass
+[gate-audit2] ok: inventory: observed new binary is rejected
+[gate-audit2] ok: inventory: known-only observations pass
+[gate-audit2] ok: wasm budget: exact limit passes
+[gate-audit2] ok: wasm budget: over limit fails
+[gate-audit2] ok: wasm budget: zero-byte artifact fails
+[gate-audit2] ok: wasm budget: non-positive budget fails
+[gate-audit2] ok: wasm budget: web-build joins bundle list for child pwsh
+[gate-audit2] ok: wasm budget: web-build hard-gates only the release profile
+[gate-audit2] ok: wasm budget: dev build reports explicit release-budget skip
+[gate-audit2] ok: wasm budget: parser reads named key
+[gate-audit2] ok: wasm budget script: exact-limit artifact passes
+[gate-audit2] ok: wasm budget script: comma-separated bundle list passes
+[gate-audit2] ok: wasm budget script: over-limit artifact fails
+[gate-audit2] ok: wasm budget script: zero-byte artifact fails
+[gate-audit2] ok: wasm budget script: missing artifact fails
+[gate-audit2] ok: wasm budget script: positional bundle misuse fails closed
+[gate-audit2] ok: scripts: every PowerShell file parses
+[gate-audit2] ok: scripts: non-ASCII files have a UTF-8 BOM
+[gate-audit2] ok: all injected cases

@@ -1,0 +1,68 @@
+Text 2.0 P1 fixes — TextInput authoritative relayout + RichText cross-style bidi
+Date: 2026-12-06 (Asia/Shanghai)
+Workspace: F:\Y901
+Target: Windows, default target directory. No workspace-wide gate was run.
+
+Changed production files
+- crates/y901-widgets/src/text_input.rs
+- crates/y901-widgets/src/rich_text.rs
+- crates/y901-widgets/Cargo.toml (unicode-bidi = "0.3")
+
+Changed tests
+- crates/y901-widgets/tests/shaped_bidi_controls.rs
+- crates/y901-widgets/tests/text_m1_property.rs
+
+Key regressions
+- shaped_text_input_same_frame_edit_then_click_render_uses_authoritative_layout
+  (covers click hit, Shift+Right selection, caret X and selection rectangle against authoritative
+  shaped coordinates in the same frame)
+- shaped_rich_text_pure_rtl_style_spans_draw_right_to_left
+- shaped_rich_text_mixed_bidi_style_spans_follow_visual_order
+- duplicate_visual_x_tie_breaks_to_earlier_logical_boundary
+- shaped caret table completeness assertions in text_m1_property
+
+Implementation notes
+- TextInput now has separate `layout_dirty` (authoritative TextMetrics layout) and
+  `layout_approx_dirty` (event-time hit-test fallback). Event-time relayout only clears the latter.
+- RichText computes per-cluster Bidi levels, groups visual style runs without splitting a grapheme
+  cluster, and uses the logical paragraph's base level for each wrapped line.
+- Click hit-testing tie-breaks at equal X are unified to the earlier logical boundary.
+
+Commands and results
+1. cargo test -p y901-widgets --features shaping --offline --test shaped_bidi_controls -- --nocapture
+   result: ok. 7 passed; 0 failed; 0 ignored.
+2. cargo test -p y901-widgets --features shaping --offline --test text_m1_property -- --nocapture
+   result: ok. 5 passed; 0 failed; 0 ignored.
+3. cargo test -p y901-widgets --features shaping --offline --test shaped_bidi_controls --test rich_text_wrap --test text_m1_property
+   rich_text_wrap: ok. 19 passed; 0 failed.
+   shaped_bidi_controls: ok. 7 passed; 0 failed.
+   text_m1_property: ok. 5 passed; 0 failed.
+4. cargo test -p y901-widgets --features shaping --offline --lib
+   result: ok. 269 passed; 0 failed; 1 ignored.
+5. cargo test -p y901-widgets --offline --lib
+   result: ok. 269 passed; 0 failed; 1 ignored.
+6. cargo test -p y901-shell --features shaping --offline --test text_m1_matrix
+   result: ok. 13 passed; 0 failed; 0 ignored.
+7. cargo fmt -p y901-widgets -- --check
+   result: exit 0.
+8. cargo clippy -p y901-widgets --features shaping --all-targets --offline -- -D warnings
+   result: exit 0.
+9. git diff --check -- <tracked source paths>
+   result: exit 0.
+
+Diagnostic note
+- The first shaping lib run exposed one old TextInput test that clicked exactly halfway between
+  boundary X=16 and X=24. It expected the old "later boundary wins" behavior (2 vs 3). The click
+  was moved to a non-tie position (x=30, local 22) so the test still covers click mapping while the
+  unified tie-break rule is "earlier logical boundary wins". The rerun is green.
+
+Residual risk
+- RichText reorders style runs using Unicode Bidi levels at grapheme-cluster granularity. A style
+  fragment containing only neutral punctuation inside an RTL bidi run is still drawn through the
+  existing RenderCtx::draw_text API, which has no explicit direction parameter. Strong Arabic/Hebrew
+  fragments and all tested mixed runs are covered; neutral-only styled fragments remain an API-level
+  limitation to revisit if they become a product requirement.
+- P2 mixed-bidi selection still uses one visual min/max rectangle per line. A logically contiguous
+  selection spanning disjoint bidi visual partitions needs a multi-rectangle selection model; this
+  patch did not hack that behavior into the existing single-bbox renderer.
+- No commit/tag/push was performed.

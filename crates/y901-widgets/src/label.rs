@@ -391,6 +391,44 @@ mod wrap_tests {
         )
     }
 
+    #[derive(Default)]
+    struct LineRecorder {
+        lines: Vec<String>,
+    }
+
+    impl TextMetrics for LineRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for LineRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 200.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _pos: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.lines.push(text.to_string());
+            text.chars().count() as f32 * 10.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
     #[test]
     fn wrapping_is_off_by_default() {
         let mut l = TextLabel::new("a", "aaaaa bbbbb ccccc");
@@ -431,6 +469,31 @@ mod wrap_tests {
         let mut l = TextLabel::new("a", "ab\ncd\nef").wrap(true);
         let s = measure(&mut l, 200.0);
         assert_eq!(s.h, 48.0, "3 个显式行");
+    }
+
+    #[test]
+    fn label_wrap_uses_shared_cjk_kinsoku_rules() {
+        let mut label = TextLabel::new("a", "中文，中文").wrap(true);
+        let size = measure(&mut label, 20.0);
+        let mut cache = LayoutCache::new();
+        label.arrange(Rect::new(0.0, 0.0, 20.0, size.h), &Mono, &mut cache);
+
+        let mut recorder = LineRecorder::default();
+        label.render(&mut recorder);
+        assert!(
+            recorder
+                .lines
+                .iter()
+                .all(|line| !y901_ui::wrap::line_starts_forbidden(line)),
+            "Label 行首不得是收尾标点：{:?}",
+            recorder.lines
+        );
+        assert_eq!(recorder.lines.concat(), "中文，中文");
+        assert_eq!(
+            recorder.lines.len() as f32 * 16.0,
+            size.h,
+            "Label 的测量行数与绘制行数必须同源"
+        );
     }
 
     #[test]

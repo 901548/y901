@@ -1,0 +1,26 @@
+MUTATION: draw_char uses ch.to_string()
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `release` profile [optimized] target(s) in 4.52s
+     Running tests\text_alloc.rs (target-agent-text-alloc\release\deps\text_alloc-f324c826aaba8ef1.exe)
+
+running 2 tests
+
+thread 'draw_char_does_not_allocate' (33076) panicked at crates\y901-ui\tests\text_alloc.rs:144:5:
+assertion `left == right` failed: RenderCtx::draw_char must be allocation-free; observed 1920 allocations / 4320 bytes
+  left: 1920
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test draw_char_does_not_allocate ... FAILED
+{"case":"wrapped_text_layout","short_chars":2000,"long_chars":8000,"short_lines":52,"long_lines":206,"short_alloc_count":68,"long_alloc_count":226,"short_alloc_bytes":38661,"long_alloc_bytes":155099,"short_measure_calls":2155,"long_measure_calls":8617}
+test wrapped_text_layout_allocation_growth_is_linear ... ok
+
+failures:
+
+failures:
+    draw_char_does_not_allocate
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p y901-ui --test text_alloc`
+
+MUTATION_TEST_EXIT=101

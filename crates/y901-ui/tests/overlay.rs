@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Modifiers, Pos, Rect, RenderCtx, Role, Semantics,
-    Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
+    Color, Constraints, EventCtx, EventResult, Modifiers, MountCtx, Pos, Rect, RenderCtx, Role,
+    Semantics, Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
 };
 
 struct Mono;
@@ -253,19 +253,36 @@ fn click_outside_closes_popup() {
 
 #[test]
 fn closing_popup_marks_its_area_dirty() {
+    let lifecycle = Rc::new(RefCell::new(Vec::new()));
+    let released = Rc::new(RefCell::new(Vec::new()));
     let mut tree = build_tree();
     tree.open_popup(
-        Box::new(PaintProbe::new("p3", Rect::ZERO)),
+        Box::new(PaintProbe::tracked("p3", Rect::ZERO, lifecycle.clone())),
         Rect::new(50.0, 50.0, 10.0, 10.0),
     );
+    assert_eq!(lifecycle.borrow().as_slice(), ["mount"]);
     tree.layout(Size::new(400.0, 300.0), &Mono);
-    tree.render(&mut Sink);
+    tree.render(&mut Sink {
+        released: released.clone(),
+    });
     let rect = tree.popup_rect("p3").expect("popup");
     assert!(tree.close_popup("p3"));
+    assert_eq!(
+        lifecycle.borrow().as_slice(),
+        ["mount", "release", "unmount"]
+    );
     let b = tree.dirty().bounds().expect("关闭应标脏");
     assert!(
         b.intersect(rect).w > 0.0,
         "标脏应覆盖浮层原位置：浮层 {rect:?} / 脏区 {b:?}"
+    );
+    tree.render(&mut Sink {
+        released: released.clone(),
+    });
+    assert_eq!(
+        released.borrow().as_slice(),
+        [y901_ui::image::TextureId(7)],
+        "关闭浮层后，下一帧必须把控件上报的纹理交给后端"
     );
 }
 
@@ -273,11 +290,24 @@ fn closing_popup_marks_its_area_dirty() {
 struct PaintProbe {
     id: &'static str,
     rect: Rect,
+    lifecycle: Option<Rc<RefCell<Vec<&'static str>>>>,
 }
 
 impl PaintProbe {
     fn new(id: &'static str, rect: Rect) -> Self {
-        Self { id, rect }
+        Self {
+            id,
+            rect,
+            lifecycle: None,
+        }
+    }
+
+    fn tracked(id: &'static str, rect: Rect, lifecycle: Rc<RefCell<Vec<&'static str>>>) -> Self {
+        Self {
+            id,
+            rect,
+            lifecycle: Some(lifecycle),
+        }
     }
 }
 
@@ -317,6 +347,22 @@ impl Widget for PaintProbe {
     fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
         EventResult::Ignored
     }
+    fn on_mount(&mut self, _ctx: &mut MountCtx) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.borrow_mut().push("mount");
+        }
+    }
+    fn on_unmount(&mut self) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.borrow_mut().push("unmount");
+        }
+    }
+    fn release_textures(&mut self, out: &mut Vec<y901_ui::image::TextureId>) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.borrow_mut().push("release");
+            out.push(y901_ui::image::TextureId(7));
+        }
+    }
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         ctx.fill_rect(
             Rect::new(ctx.size().w - 90.0, 200.0, 80.0, 40.0),
@@ -329,7 +375,9 @@ impl Widget for PaintProbe {
     }
 }
 
-struct Sink;
+struct Sink {
+    released: Rc<RefCell<Vec<y901_ui::image::TextureId>>>,
+}
 
 impl TextMetrics for Sink {
     fn measure_text(&self, _t: &str, _s: &TextStyle) -> Size {
@@ -354,4 +402,7 @@ impl RenderCtx for Sink {
     }
     fn push_clip(&mut self, _r: Rect) {}
     fn pop_clip(&mut self) {}
+    fn release_texture(&mut self, id: y901_ui::image::TextureId) {
+        self.released.borrow_mut().push(id);
+    }
 }

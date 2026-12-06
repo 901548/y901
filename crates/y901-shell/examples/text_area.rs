@@ -17,7 +17,10 @@
 //! - Tab 插入到下一个制表位（Ctrl+Tab 始终用于切走焦点）；
 //! - 文本超过可视高度时自动向下滚动，保证光标可见。
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;

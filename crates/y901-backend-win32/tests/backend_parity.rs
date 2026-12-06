@@ -184,8 +184,8 @@ fn d3d_and_soft_agree_on_ink_rows() {
             .append(true)
             .open(&path)
             .expect("写 SKIP 日志失败");
-        writeln!(f, "SKIP: backend_parity 没有可用的 D3D11 设备").expect("写 SKIP 日志失败");
-        eprintln!("SKIP: 没有可用的 D3D11 设备");
+        writeln!(f, "SKIP[GPU]: backend_parity 没有可用的 D3D11 设备").expect("写 SKIP 日志失败");
+        eprintln!("SKIP[GPU]: 没有可用的 D3D11 设备");
         return;
     };
     let soft = render_soft().expect("soft 后端");

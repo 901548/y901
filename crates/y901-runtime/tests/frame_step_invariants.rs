@@ -1,7 +1,7 @@
 //! **`frame_step` 状态机的不变量**（属性测试 + 两条定向回归）。
 //!
-//! 事件循环是"单看每一行都对、组合起来才错"的典型：`FrameStats` 的四个布尔量
-//! （`had_work` / `need_layout` / `presented` / `close_requested`）分别驱动不同的行为，
+//! 事件循环是"单看每一行都对、组合起来才错"的典型：`FrameStats` 的布尔量
+//! （`had_work` / `need_layout` / `presented` / `close_requested` / `close_approved`）分别驱动不同的行为，
 //! 组合错了就是"关不掉窗口"、"空闲烧 CPU"或"后台数据不刷新"。
 //!
 //! 这里随机混 6 种 `RawEvent`（关窗/改尺寸/鼠标移动/按下/字符/光标形状）× 200 组 × 15 帧，
@@ -215,6 +215,14 @@ fn frame_stats_reflect_the_event_batch() {
                 "[case{case} step{step}] close_requested 与事件不符（events={}个）",
                 events.len()
             );
+            assert_eq!(
+                stats.close_approved, has_close,
+                "[case{case} step{step}] 默认 Host 应批准每个关闭请求"
+            );
+            assert!(
+                !stats.forced_close,
+                "[case{case} step{step}] 普通 Close 不得变成强制终止"
+            );
             // 2) 有 Resize 就必须重排
             if has_resize {
                 assert!(
@@ -310,6 +318,8 @@ fn idle_frames_never_paint() {
         );
         assert!(!stats.need_layout, "第 {i} 个空闲帧不该重排");
         assert!(!stats.close_requested);
+        assert!(!stats.close_approved);
+        assert!(!stats.forced_close);
     }
     assert_eq!(win.renders.get(), renders, "空闲帧期间后端不应被要求渲染");
 }

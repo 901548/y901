@@ -1,0 +1,13 @@
+[nvda-web] browser pid=1820 url=http://127.0.0.1:8938/textarea.html
+[nvda-web] debug-port=63149
+[nvda-web] nvda pid=6776
+[nvda-web] NVDA initialized
+[nvda-web] browser foregrounded=True hwnd=659190
+[nvda-web] run CDP page=textarea.html mode=textarea
+[nvda-web] CDP probe exit=0
+[nvda-web] evidence=F:\Y901\docs\evidence\cross-platform\a11y-nvda-web-2026-12-06.log
+[nvda-web] speech-lines=3
+[nvda-web] speech: Speaking [LangChangeCommand ('zh_CN'), '备注', '编辑框', '多行', '当前值：第一行 第二行你', CancellableSpeech (still valid), '第二行你']
+[nvda-web] speech: Speaking [LangChangeCommand ('zh_CN'), '切换目标', '编辑框', '当前值：tail', CancellableSpeech (still valid), 'tail']
+[nvda-web] speech: Speaking [LangChangeCommand ('zh_CN'), '备注', '编辑框', '多行', '当前值：替换 完成', CancellableSpeech (still valid), '完成 已选择']
+NVDA_WEB_SMOKE_OK

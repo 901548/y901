@@ -1,0 +1,37 @@
+# X11 llvmpipe diagnostic (2026-12-06)
+# env: LIBGL_ALWAYS_SOFTWARE=1, Y901_FORCE_SOFT unset
+# command: xvfb-run -a -s -screen 0 1280x800x24 env LIBGL_ALWAYS_SOFTWARE=1 CARGO_TARGET_DIR=/tmp/y901-linux-final cargo test ...
+
+=== -p y901-backend-x11 --test real_window -- --test-threads=1 ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.27s
+     Running tests/real_window.rs (/tmp/y901-linux-final/debug/deps/real_window-568373ce5bd7edae)
+error: Unrecognized option: 'offline'
+error: test failed, to rerun pass `-p y901-backend-x11 --test real_window`
+EXIT=101
+=== -p y901-backend-x11 --test protocol_and_resize ===
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.65s
+     Running tests/protocol_and_resize.rs (/tmp/y901-linux-final/debug/deps/protocol_and_resize-91b7ec8b18cebff6)
+
+running 10 tests
+test duplicate_configure_notify_is_deduped ... ok
+test expose_after_resize_reports_current_size ... ok
+test configure_notify_updates_size_and_frame_buffer ... ok
+test get_property_single_page_reports_truncation_instead_of_returning_half ... ok
+test present_after_resize_paints_the_new_area ... ok
+test get_property_all_reads_large_property_completely ... ok
+test get_property_all_handles_missing_and_empty_property ... ok
+test get_property_all_rejects_oversized_property_explicitly ... ok
+test get_property_all_handles_16_and_32_bit_formats ... ok
+test real_connection_nonblocking_poll_is_not_an_error ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.62s
+
+EXIT=0
+=== -p y901-backend-x11 --test gpu_scene_x11 -- --nocapture ===
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.89s
+     Running tests/gpu_scene_x11.rs (/tmp/y901-linux-final/debug/deps/gpu_scene_x11-3a36067b3181b827)
+error: Unrecognized option: 'offline'
+error: test failed, to rerun pass `-p y901-backend-x11 --test gpu_scene_x11`
+EXIT=101

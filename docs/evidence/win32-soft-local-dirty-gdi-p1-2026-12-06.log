@@ -1,0 +1,418 @@
+# Win32 soft local dirty GDI P1/P2 evidence
+Date: 2026-12-06T15:05:01.0762627+08:00
+HEAD=b2f07c16d5a298b81436dfda2ffc0feaa390638c
+WORKTREE_DIRTY_AT_START=582
+WORKTREE_DIRTY_AFTER_TESTS=582
+Target=D:\Y901-target\agent-faraday3
+Jobs=1
+Offline=yes
+No commit/tag/push=yes
+Scope=crates/y901-backend-win32/src/window.rs, popup_surface.rs, tests/render_stats_soft.rs, crates/y901-runtime/src/window.rs, crates/y901-runtime/tests/present_retry_loop.rs
+
+===== relevant status =====
+ M crates/y901-backend-win32/src/popup_surface.rs
+ M crates/y901-backend-win32/src/window.rs
+ M crates/y901-backend-win32/tests/render_stats_soft.rs
+ M crates/y901-runtime/src/window.rs
+?? crates/y901-runtime/tests/present_retry_loop.rs
+?? docs/evidence/win32-soft-local-dirty-gdi-p1-2026-12-06.json
+?? docs/evidence/win32-soft-local-dirty-gdi-p1-2026-12-06.log
+?? scripts/win32-soft-retry-evidence.ps1
+
+===== hashes =====
+EAC238403E754808F2DF2FBC4592DA86A4BC6FED366DC2CB74B37ACEC3DD9EDA  crates/y901-backend-win32/src/window.rs
+B1BDCDF41ACD523DA920C286601594D5C561B4B081481BB43493D467FFF01A80  crates/y901-backend-win32/src/popup_surface.rs
+3CBF6C7B2755F43DCD74E18E65ED563C89F854DF79A178E7FEAC63803376A407  crates/y901-backend-win32/tests/render_stats_soft.rs
+AFEF20B3DE690F01BCD5E3A7BF9C2A2065444D08E7C423FC76CA195AF3B94DE7  crates/y901-runtime/src/window.rs
+010D8AA277A8284ED3918AFBF6B43FEC73A957BC5FDBAACE693C05588293C650  crates/y901-runtime/tests/present_retry_loop.rs
+
+===== script-computed region counts =====
+[win32-soft] region script: framebuffer=8x8 written=50 outside_sentinel=14
+Rect sources: test full_width_and_non_contiguous_rects_keep_outside_sentinels
+
+===== retry policy =====
+MAX_SOFT_PRESENT_RETRIES=3 (defer failures 1..=3; 4th consecutive failure is fatal)
+Backoff=16ms,32ms,64ms; wait_events caps the next idle wait to retry_at
+Transient error classes=GetDC null, StretchDIBits GDI_ERROR/0
+Fatal classes=dimension/overflow/buffer-length/source-range contract violations and D3D present errors
+
+===== popup GDI coverage =====
+NOT EXERCISED: popup_surface soft GDI `?` failure-to-overlay fallback has no executing test in this change.
+The branch was only statically inspected; do not treat that code path as acceptance-covered.
+
+===== unit region output =====
+[win32-soft] 区域统计 written=50 outside_sentinel=14
+
+===== real-window pixel output =====
+[stats-soft] 局部帧: 真实窗口 DC 与 SoftBackend BGR 逐像素一致，checked=450x250=112500 pixels
+[stats-soft] 全量参照帧: 真实窗口 DC 与 SoftBackend BGR 逐像素一致，checked=450x250=112500 pixels
+
+===== result summary =====
+targeted passed=12 failed=0
+backend_lib passed=157 failed=0 ignored=2
+runtime passed=68 failed=0
+real_window passed=3 failed=0
+clippy_backend=PASS clippy_runtime=PASS fmt_backend=PASS fmt_runtime=PASS diff_check=PASS
+
+===== targeted backend present tests =====
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.34s
+     Running unittests src\lib.rs (D:\Y901-target\agent-faraday3\debug\deps\y901_backend_win32-74c1bde9b9b91b0e.exe)
+
+running 12 tests
+[win32-soft] 区域统计 written=50 outside_sentinel=14
+test window::present_sync_tests::soft_present_retry_backoff_is_finite_and_exponential ... ok
+test window::present_sync_tests::full_width_and_non_contiguous_rects_keep_outside_sentinels ... ok
+test window::present_sync_tests::gdi_blit_rejects_non_exact_frame_buffer_contract ... ok
+test window::present_sync_tests::half_frame_present_keeps_first_rect_and_full_retry_overwrites_it ... ok
+test window::present_sync_tests::partial_gdi_blit_uses_top_down_source_rows ... ok
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+test window::present_sync_tests::render_passes_sync_1_to_present ... ok
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+test window::present_sync_tests::render_with_sync_0_passes_0 ... ok
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+test window::present_sync_tests::render_with_sync_2_passes_2 ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] 软件上屏暂时失败（第 1/4 次），16ms 后重试：软件上屏失败：GetDC 失败：返回空 HDC；已整窗重新标脏并请求下一帧重试
+[y901] first frame ready in 0.4ms
+[y901] 警告：ASCII advance (13.47px) 偏离 cell_width (8.00px) 超过 10%，字形将按居中补偿摆放
+[y901] 警告：CJK advance (9.68px) 偏离 2*cell_width (16.00px) 超过 10%，字形将按居中补偿摆放
+test window::present_sync_tests::run_loop_does_not_exit_on_transient_present_failure ... ok
+test window::present_sync_tests::soft_backend_partial_gdi_blit_matches_framebuffer_bytes ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] 软件上屏暂时失败（第 1/4 次），16ms 后重试：软件上屏失败：GetDC 失败：返回空 HDC；已整窗重新标脏并请求下一帧重试
+[y901] 软件上屏暂时失败（第 1/4 次），16ms 后重试：软件上屏失败：StretchDIBits 失败：GDI_ERROR/0（rect=2,2,24x24）；已整窗重新标脏并请求下一帧重试
+test window::present_sync_tests::soft_present_failure_is_retryable_and_retries_next_frame ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] 软件上屏暂时失败（第 1/4 次），16ms 后重试：软件上屏失败：StretchDIBits 失败：GDI_ERROR/0（rect=0,0,152x80）；已整窗重新标脏并请求下一帧重试
+[y901] 软件上屏暂时失败（第 2/4 次），32ms 后重试：软件上屏失败：StretchDIBits 失败：GDI_ERROR/0（rect=0,0,152x80）；已整窗重新标脏并请求下一帧重试
+[y901] 软件上屏暂时失败（第 3/4 次），64ms 后重试：软件上屏失败：StretchDIBits 失败：GDI_ERROR/0（rect=0,0,152x80）；已整窗重新标脏并请求下一帧重试
+test window::present_sync_tests::soft_present_failures_become_fatal_at_the_explicit_threshold ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 147 filtered out; finished in 1.30s
+
+
+===== backend lib tests =====
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
+     Running unittests src\lib.rs (D:\Y901-target\agent-faraday3\debug\deps\y901_backend_win32-74c1bde9b9b91b0e.exe)
+
+running 159 tests
+test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached ... ignored, 微基准：cargo test -p y901-backend-win32 --lib env_cache -- --ignored --nocapture
+test backend::clip_quad_tests::partial_top_overflow_shrinks_and_remaps_uv ... ok
+test backend::batch_plan_tests::plan_preserves_gap_image_gap_order ... ok
+test backend::clip_quad_tests::outside_is_dropped ... ok
+test backend::d3d11::env_cache_tests::cached_gamma_matches_a_fresh_parse ... ok
+test backend::batch_plan_tests::plan_skips_zero_count_marks_and_handles_empty_frames ... ok
+test backend::clip_quad_tests::zero_size_is_dropped ... ok
+test backend::d3d11::render_guard_tests::rejects_everything_at_once ... ok
+test backend::d3d11::env_cache_tests::cached_debug_flag_matches_a_fresh_read ... ok
+test backend::clip_quad_tests::inside_is_unchanged ... ok
+test backend::d3d11::env_cache_tests::cached_render_selftest_flags_match_fresh_reads ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_convert_to_duration ... ok
+test backend::d3d11::gpu_timer_tests::gpu_timer_read_uses_one_deadline_and_does_not_busy_wait ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges ... ok
+test backend::d3d11::gpu_timer_tests::query_vtable_slots_match_d3d11_abi ... ok
+test backend::d3d11::render_guard_tests::accepts_ready_atlas_with_nonzero_size ... ok
+test backend::d3d11::render_guard_tests::rejects_zero_size ... ok
+test backend::d3d11::gpu_timer_tests::gpu_tick_math_does_not_overflow_u64 ... ok
+test backend::batch_plan_tests::plan_reuses_the_existing_allocation ... ok
+test backend::d3d11::pipeline_capacity_tests::create_pipeline_initialises_the_capacity_with_the_buffer ... ok
+test backend::d3d11::render_guard_tests::rejects_unsynced_atlas ... ok
+test backend::d3d11::render_guard_tests::rgba_atlas_subresource_uses_byte_pitches ... ok
+test backend::font::cell_metrics_tests::default_font_still_16px ... ok
+test backend::font::cell_metrics_tests::font_size_changes_cell_size ... ok
+test backend::font::bearing_tests::dwrite_bottom_is_converted_to_y_up_bearing ... ok
+test backend::d3d11::device_object_lifetime_tests::rebuild_resets_every_device_owned_field ... ok
+test backend::font::cell_metrics_tests::invalid_font_size_is_clamped ... ok
+test backend::font::font_probe::coverage_classifier_handles_present_substituted_and_missing ... ok
+test backend::font::options_tests::defaults_are_none ... ok
+test backend::gfx_layout_tests::gfx_instance_layout_matches_d3d_instance ... ok
+test backend::font::options_tests::font_config_changes_cell_size ... ok
+test backend::font::span_tests::span_matches_core_implementation ... ok
+test backend::font::options_tests::default_font_is_nsimsun_16 ... ok
+test backend::glyph_geometry_tests::clip_quad_fully_contained_is_identity ... ok
+test backend::glyph_geometry_tests::clip_quad_outside_is_none ... ok
+test backend::glyph_geometry_tests::clip_quad_grid_matches_reference ... ok
+test backend::glyph_geometry_tests::clip_quad_partial_overlap_matches_reference ... ok
+test backend::glyph_geometry_tests::cjk_offset_centers_glyph_in_two_cells ... ok
+test backend::glyph_geometry_tests::fractional_baseline_snaps_to_integer_top ... ok
+test backend::glyph_geometry_tests::glyph_pos_snaps_to_pixel_grid ... ok
+test backend::glyph_geometry_tests::glyph_top_uses_y_up_bottom_bearing ... ok
+test backend::glyph_geometry_tests::matches_soft_backend_baseline ... ok
+test backend::glyph_geometry_tests::exact_2to1_has_zero_offset ... ok
+test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ignored, 需要真实窗口与 D3D11 设备
+test backend::glyph_geometry_tests::oversized_advance_gets_negative_offset ... ok
+test backend::render_stats_tests::acc_is_copy_and_default_is_empty ... ok
+test backend::render_stats_tests::acc_accumulates_disjoint_intervals ... ok
+test backend::render_stats_tests::acc_not_seen_stays_unmeasured ... ok
+test backend::render_stats_tests::acc_zero_duration_is_written_as_zero ... ok
+test backend::rebuild_source_tests::rebuild_calls_update_atlas ... ok
+test backend::d3d11::gpu_timer_tests::query_polling_respects_a_shared_deadline ... ok
+test backend::render_stats_tests::acc_zero_segment_inside_a_retry_does_not_lose_the_other_segment ... ok
+test backend::render_stats_tests::flush_into_does_not_mask_a_successful_measurement_with_failure_reason ... ok
+test backend::render_stats_tests::flush_into_explains_gpu_query_failure_instead_of_writing_zero ... ok
+test backend::render_stats_tests::flush_into_never_writes_compositor ... ok
+test backend::render_stats_tests::flush_into_writes_only_executed_stages_and_all_counters ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_discards_rejected_timing ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_retains_unavailable_on_retry_query_failure ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_preserves_non_gpu_accumulators ... ok
+test ime::ime_form_tests::composition_uses_client_coords_candidate_uses_screen_coords ... ok
+test popup_surface::tests::mouse_activation_requires_registered_style_and_actual_focus ... ok
+test popup_surface::tests::keyboard_focus_style_change_refreshes_nonclient_frame_first ... ok
+test backend::font::font_probe::coverage_reports_missing_instead_of_default_present ... ok
+test backend::font::font_probe::transient_rasterize_errors_are_not_negatively_cached ... ok
+test backend::font::font_probe::font_probe ... ok
+test popup_surface::tests::owner_registry_is_token_scoped_and_old_unregister_is_a_noop ... ok
+test backend::font::font_probe::negatively_cached_glyph_uses_single_cache_probe ... ok
+test popup_surface::tests::mouse_activation_tracks_keyboard_focus ... ok
+test backend::font::font_probe::repeated_missing_glyph_is_negatively_cached_per_pixel_size ... ok
+test backend::font::font_probe::scaled_glyph_cache_hit_skips_hash_probe ... ok
+test backend::font::font_probe::scaled_glyph_cache_is_cleared_when_glyphs_are_evicted ... ok
+test popup_surface::tests::popup_deactivation_ignores_only_same_owner_windows ... ok
+test backend::font::font_probe::cached_glyph_hit_uses_single_cache_probe ... ok
+test backend::font::font_probe::text_engine_glyph_at_scale_matches_glyph_at_size_without_mips ... ok
+test backend::font::font_probe::soft_backend_surfaces_text_engine_missing_glyph_stats ... ok
+test popup_surface::tests::popup_set_rect_flags_keep_z_order_stable ... ok
+test backend::font::font_probe::missing_glyph_negative_cache_is_bounded ... ok
+test window::char_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::char_filter_tests::key_state_is_consumed_by_exactly_one_char ... ok
+test window::char_filter_tests::enter_key_does_not_double_fire ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
+test window::char_filter_tests::mismatched_key_and_char_still_delivers ... ok
+test window::char_filter_tests::printable_char_still_fires ... ok
+test window::char_filter_tests::tab_key_does_not_double_fire ... ok
+test window::dirty_plan_tests::exactly_at_limit_still_partial ... ok
+test window::dirty_plan_tests::empty_region_returns_none ... ok
+test window::dirty_plan_tests::too_many_dirty_rects_falls_back_to_full ... ok
+test window::dirty_plan_tests::full_region_returns_none ... ok
+test window::dirty_stats_tests::area_sum_saturates_at_u64_max ... ok
+test window::dirty_stats_tests::extreme_rect_coordinates_do_not_overflow_i32 ... ok
+test window::dirty_stats_tests::d3d_plan_zero_viewport_and_full_path_are_consistent ... ok
+test window::dirty_stats_tests::degenerate_rects_contribute_zero_area_but_still_count ... ok
+test window::dirty_stats_tests::empty_list_is_zero ... ok
+test window::dirty_stats_tests::d3d_plan_and_stats_consume_the_same_clamped_rects ... ok
+test window::dirty_stats_tests::rect_list_counts_each_rect_area_without_de_duplication ... ok
+test window::dirty_stats_tests::full_frame_area_uses_u128_before_clamping ... ok
+test window::key_filter_tests::enter_key_does_not_double_fire ... ok
+test window::dirty_stats_tests::full_frame_counts_one_rect_and_whole_viewport ... ok
+test window::key_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::key_filter_tests::only_duplicate_char_keys_are_mapped ... ok
+test window::key_filter_tests::printable_char_still_fires ... ok
+test window::key_filter_tests::tab_key_does_not_double_fire ... ok
+test window::dirty_stats_tests::inverted_rect_does_not_underflow ... ok
+test window::lifecycle_lookup_tests::close_failure_preserves_lifecycle_and_table ... ok
+test window::lifecycle_lookup_tests::destroy_identity_mismatch_never_touches_reused_hwnd ... ok
+test window::native_popup_adapter_tests::adapter_selects_a_multi_layer_native_suffix_bottom_to_top ... ok
+test window::lifecycle_lookup_tests::hwnd_reuse_requires_matching_lifecycle ... ok
+test window::lifecycle_lookup_tests::pending_cleanup_requires_matching_lifecycle ... ok
+test window::lifecycle_lookup_tests::missing_table_is_reported_without_raw_destroy ... ok
+test window::native_popup_adapter_tests::external_loss_rebuild_budget_is_one_shot ... ok
+test window::native_popup_adapter_tests::focus_failure_retains_surface_identity_and_retries_without_fallback ... ok
+test window::native_popup_adapter_tests::geometry_generation_change_updates_rect_but_keeps_layer_identity ... ok
+test window::native_popup_adapter_tests::adapter_selects_only_the_native_suffix ... ok
+test window::native_popup_adapter_tests::ime_ignores_anchor_when_owner_or_anchor_is_absent ... ok
+test window::native_popup_adapter_tests::ime_popup_requires_matching_live_applied_and_focused_surface ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_for_keyboard_focus ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_when_applied_generation_or_id_is_stale ... ok
+test window::native_popup_adapter_tests::ime_main_owner_targets_main_window_with_client_coords ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_when_surface_is_missing_or_mismatched ... ok
+test window::native_popup_adapter_tests::invalid_z_index_duplicate_id_or_owner_fails_closed ... ok
+test window::native_popup_adapter_tests::stack_none_with_native_marker_fails_closed ... ok
+test window::native_popup_adapter_tests::modal_stack_uses_overlay_without_forcing_in_window_hosting ... ok
+test window::native_popup_adapter_tests::native_layer_selection_reads_the_stack_snapshot_only ... ok
+test window::physical_font_size_tests::scale_125_grows_size ... ok
+test window::native_popup_adapter_tests::non_contiguous_native_suffix_fails_closed ... ok
+test window::native_popup_adapter_tests::keyboard_and_pointer_only_track_the_exact_owner ... ok
+test window::native_popup_adapter_tests::stack_none_without_native_markers_keeps_overlay ... ok
+test window::physical_font_size_tests::dpi_change_does_not_double_scale ... ok
+test window::native_popup_adapter_tests::native_marker_below_top_fails_closed ... ok
+test window::physical_font_size_tests::scale_200_and_floor ... ok
+test window::physical_font_size_tests::scale_one_is_identity ... ok
+test window::native_popup_adapter_tests::stable_generation_reuses_the_same_plan ... ok
+test window::present_sync_tests::half_frame_present_keeps_first_rect_and_full_retry_overwrites_it ... ok
+test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
+test window::present_sync_tests::soft_present_retry_backoff_is_finite_and_exponential ... ok
+test window::repaint_request_tests::repaint_request_is_one_shot ... ok
+test window::scale_from_dpi_tests::dpi_120_is_scale_125 ... ok
+test window::scale_from_dpi_tests::dpi_144_is_scale_150 ... ok
+test window::scale_from_dpi_tests::dpi_96_is_scale_one ... ok
+test window::present_sync_tests::gdi_blit_rejects_non_exact_frame_buffer_contract ... ok
+test window::scale_from_dpi_tests::dpi_zero_falls_back_to_one ... ok
+test window::soft_font_engine_tests::forced_soft_defaults_to_self_except_for_explicit_legacy ... ok
+test window::wndproc_sequence_tests::enter_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::invalid_codepoint_is_dropped ... ok
+test window::wndproc_sequence_tests::tab_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::unrelated_message_yields_nothing ... ok
+test window::wndproc_sequence_tests::printable_key_produces_keydown_and_char ... ok
+test window::present_sync_tests::full_width_and_non_contiguous_rects_keep_outside_sentinels ... ok
+test window::present_sync_tests::partial_gdi_blit_uses_top_down_source_rows ... ok
+test window::soft_font_engine_tests::forced_soft_builder_registers_platform_fallbacks_before_first_draw ... ok
+test window::device_rebuild_image_tests::shared_texture_refcount_and_content_survive_device_rebuild ... ok
+test window::present_sync_tests::render_with_sync_0_passes_0 ... ok
+test window::present_sync_tests::render_passes_sync_1_to_present ... ok
+test window::device_rebuild_image_tests::image_survives_device_rebuild_with_same_texture_id ... ok
+test window::present_sync_tests::render_with_sync_2_passes_2 ... ok
+test window::present_sync_tests::run_loop_does_not_exit_on_transient_present_failure ... ok
+test window::present_sync_tests::soft_present_failure_is_retryable_and_retries_next_frame ... ok
+test window::present_sync_tests::soft_backend_partial_gdi_blit_matches_framebuffer_bytes ... ok
+test window::present_sync_tests::soft_present_failures_become_fatal_at_the_explicit_threshold ... ok
+
+test result: ok. 157 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+
+===== runtime tests =====
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.43s
+     Running unittests src\lib.rs (D:\Y901-target\agent-faraday3\debug\deps\y901_runtime-c3b954caba5b83c7.exe)
+
+running 42 tests
+test gfx::tests::recording_backend_can_simulate_device_loss ... ok
+test render_stats::tests::collector_discard_prevents_delivery ... ok
+test render_stats::tests::backend_stage_sum_excludes_concurrent_gpu_execute ... ok
+test render_stats::tests::cpu_backends_merge_command_generation_into_raster ... ok
+test render_stats::tests::enabled_mark_returns_a_timestamp_and_records_a_duration ... ok
+test gfx::tests::empty_frame_still_reports_present ... ok
+test render_stats::tests::measured_zero_is_legal_and_distinct_from_no_measurement ... ok
+test render_stats::tests::gpu_execute_is_measurable_only_on_d3d11 ... ok
+test render_stats::tests::collector_skipped_frame_has_no_stage_values ... ok
+test render_stats::tests::collector_can_force_sampling_for_debug_tools ... ok
+test render_stats::tests::compositor_is_never_measurable_on_any_backend ... ok
+test gfx::tests::recording_backend_records_calls_in_order ... ok
+test render_stats::tests::merge_backend_never_touches_presented ... ok
+test render_stats::tests::disabled_stats_produce_no_measurements ... ok
+test render_stats::tests::d3d11_declares_only_compositor_unavailable ... ok
+test render_stats::tests::collector_finish_gpu_preserves_scene_counters ... ok
+test render_stats::tests::every_stage_id_round_trips_through_set_and_get ... ok
+test render_stats::tests::frame_unavailable_can_explain_a_measurable_stage_this_frame ... ok
+test render_stats::tests::collector_is_inert_when_disabled ... ok
+test render_stats::tests::collector_reuses_one_object_and_zeroes_cpu_counters ... ok
+test render_stats::tests::merge_backend_commits_valid_data_after_validation ... ok
+test render_stats::tests::json_never_prints_a_fake_zero_for_unmeasurable_stages ... ok
+test render_stats::tests::merge_backend_rejects_invalid_data_without_partial_mutation ... ok
+test render_stats::tests::not_applicable_and_unavailable_are_distinct ... ok
+test render_stats::tests::reset_for_next_frame_clears_stages_and_counters_but_keeps_identity ... ok
+test render_stats::tests::set_overwrites_instead_of_accumulating ... ok
+test render_stats::tests::unavailable_entry_for_not_applicable_stage_is_rejected ... ok
+test render_stats::tests::unavailable_reasons_are_never_empty ... ok
+test render_stats::tests::web_only_pixel_stages_do_not_exist_on_other_backends ... ok
+test runtime::guard_tests::busy_wait_uses_remaining_frame_budget ... ok
+test runtime::guard_tests::tick_period_prefers_16ms_when_work_or_subscribers_exist ... ok
+test runtime::guard_tests::elapsed_ms_reports_the_supplied_frame_duration ... ok
+test runtime::guard_tests::tick_period_falls_back_to_idle_wait_only_when_fully_idle ... ok
+test tests::browser_file_metadata_survives_translation ... ok
+test tests::key_repeat_and_release_stay_distinct ... ok
+test tests::char_becomes_text ... ok
+test tests::session_end_guard_preserves_reason_and_veto ... ok
+test tests::mouse_translates_to_positional_event ... ok
+test tests::set_cursor_and_close_emit_nothing ... ok
+test tests::snapshot_hooks_are_host_contract ... ok
+test tests::session_end_guard_turns_panic_into_veto ... ok
+     Running tests\desktop_debug_probe.rs (D:\Y901-target\agent-faraday3\debug\deps\desktop_debug_probe-d3fdc82c225e7948.exe)
+test runtime::guard_tests::run_loop_never_queries_dirty_directly ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\frame_step_invariants.rs (D:\Y901-target\agent-faraday3\debug\deps\frame_step_invariants-bcb1ba6d16c044bc.exe)
+
+running 3 tests
+test idle_frames_never_paint ... ok
+test external_invalidation_causes_relayout_and_present_in_the_same_frame ... ok
+test frame_stats_reflect_the_event_batch ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\present_retry_loop.rs (D:\Y901-target\agent-faraday3\debug\deps\present_retry_loop-e5e8f32798b12739.exe)
+
+running 1 test
+test run_loop_continues_after_scheduled_present_retry ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\render_stats_lifecycle.rs (D:\Y901-target\agent-faraday3\debug\deps\render_stats_lifecycle-d50da60006bd245d.exe)
+
+running 9 tests
+test default_backend_reports_no_stats ... ok
+test disabled_stats_never_touch_the_clock_or_the_backend ... ok
+test frame_step_public_signature_is_unchanged ... ok
+test stats_cover_only_the_frame_step_span ... ok
+test backend_stages_stay_unmeasured_when_backend_reports_nothing ... ok
+test present_is_unavailable_without_backend_data_and_not_the_frame_total ... ok
+test reset_for_next_frame_is_what_prevents_leakage ... ok
+test consecutive_frames_do_not_leak_stats ... ok
+test frame_step_never_consumes_backend_stats_itself ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\run_many_contract.rs (D:\Y901-target\agent-faraday3\debug\deps\run_many_contract-623df8513723bf72.exe)
+
+running 6 tests
+test default_run_many_empty_list_is_ok_and_never_calls_factory ... ok
+test default_run_many_calls_factory_exactly_once_per_window ... ok
+test default_run_many_error_carries_window_index ... ok
+test default_run_many_error_index_is_accurate_for_later_window ... ok
+test default_run_many_passes_sequential_indices ... ok
+test default_run_many_short_circuits_after_first_error ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\window_session_contract.rs (D:\Y901-target\agent-faraday3\debug\deps\window_session_contract-007ac37695e2234c.exe)
+
+running 7 tests
+test close_request_does_not_drop_later_events_or_commands ... ok
+test session_end_notifies_host_and_runs_deterministic_cleanup ... ok
+test forced_close_does_not_ask_host ... ok
+test close_decision_sees_commands_created_by_host_idle ... ok
+test run_many_keeps_window_event_and_command_streams_isolated ... ok
+test approved_close_drains_late_commands_and_final_tick ... ok
+test vetoed_close_keeps_run_loop_alive_until_a_later_request_is_approved ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+===== real-window soft integration =====
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+     Running tests\render_stats_soft.rs (D:\Y901-target\agent-faraday3\debug\deps\render_stats_soft-de77d0b1b6a52f56.exe)
+
+running 3 tests
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[stats-soft] 客户区 450x250、damaged_pixels=112500、dirty_rect_count=1
+test soft_backend_reports_its_own_stages_and_never_fakes_others ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[stats-soft] 局部帧: 真实窗口 DC 与 SoftBackend BGR 逐像素一致，checked=450x250=112500 pixels
+[stats-soft] 全量参照帧: 真实窗口 DC 与 SoftBackend BGR 逐像素一致，checked=450x250=112500 pixels
+test soft_partial_dirty_is_local_pixel_exact_and_static_frames_skip ... ok
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+{"frame":2,"backend":"soft","presented":false,"stages":{"event_dispatch":null,"event_dispatch.unavailable":"本帧未经过该阶段","layout":null,"layout.unavailable":"本帧未经过该阶段","after_frame":null,"after_frame.unavailable":"本帧未经过该阶段","render_prepare":null,"render_prepare.unavailable":"本帧未经过该阶段","command_gen":null,"command_gen.unavailable":"软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）","cpu_raster":null,"cpu_raster.unavailable":"本帧未经过该阶段","upload":null,"upload.unavailable":"本帧未经过该阶段","backend_submit":null,"backend_submit.not_applicable":true,"pixel_convert":null,"pixel_convert.not_applicable":true,"image_alloc":null,"image_alloc.not_applicable":true,"pixel_copy":null,"pixel_copy.not_applicable":true,"canvas_blit":null,"canvas_blit.not_applicable":true,"present_blocking":null,"present_blocking.unavailable":"本帧未经过该阶段","after_present":null,"after_present.unavailable":"本帧未经过该阶段","gpu_execute":null,"gpu_execute.not_applicable":true,"compositor":null,"compositor.unavailable":"DWM 合成在 GDI blit 返回后异步发生，无完成回执","total_frame":null,"total_frame.unavailable":"本帧未经过该阶段"},"counters":{"dirty_rects":0,"damaged_pixels":0,"instance_pushed":0,"instance_drawn":0,"batches":0,"atlas_bytes":0,"skipped":true,"occluded":false}}
+test soft_skipped_frame_reports_no_stages ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+
+===== backend clippy =====
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.37s
+
+===== runtime clippy =====
+    Checking y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.27s
+
+===== backend fmt check =====
+
+
+===== runtime fmt check =====
+
+
+===== scoped diff check =====
+

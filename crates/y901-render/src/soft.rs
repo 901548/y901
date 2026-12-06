@@ -11,10 +11,21 @@
 //! 为什么先不动字体：字形光栅化需要 TTF 解析 + 贝塞尔离散化，
 //! 那是 Step 2；本轮先把"图元 + 呈现"这两段彻底搬到 CPU。
 
-use y901_ui::theme::Theme;
-use y901_ui::{Color, Edges, Pos, Rect, RenderCtx, Size, TextMetrics, TextStyle};
+use std::collections::BTreeMap;
 
-use crate::font::FontEngine;
+use y901_ui::theme::Theme;
+use y901_ui::{
+    Color, Edges, Pos, Rect, RenderCtx, ShapedLineMetrics, Size, TextDirection, TextMetrics,
+    TextStyle,
+};
+
+use crate::font::{FontEngine, GlyphCoverage};
+
+/// 每个字体配置最多输出的缺字诊断行数。
+///
+/// 计数表仍保留全部字符与出现次数；上限只约束 stderr，避免粘贴一大段
+/// 互异缺字码点时把日志刷爆。
+const MAX_MISSING_GLYPH_LOGS: usize = 64;
 
 /// 一个 32 位像素（存储为 `0xAARRGGBB`，适后直接交给 GDI）。
 type Px = u32;
@@ -118,6 +129,19 @@ pub struct SoftBackend {
     text_lut: [Px; 256],
     /// `[fg.r, fg.g, fg.b, fg.a, opacity]` 的 `f32` 位模式；全 `u32::MAX` = 未初始化。
     text_lut_key: [u32; 5],
+    /// 字符 → 当前字体链的覆盖分类缓存。
+    ///
+    /// 缺字查询要解析 cmap，不能每帧对同一字符重复做。字体只在 [`Self::set_font`]
+    /// 时替换，因此那时必须整体清空。
+    coverage_cache: BTreeMap<char, GlyphCoverage>,
+    /// 完全缺字字符 → 实际绘制次数（去重统计，次数不丢）。
+    missing_glyph_counts: BTreeMap<char, u64>,
+    /// 已经输出过诊断日志的缺字条目数（每个字符最多一条，受全局上限约束）。
+    missing_glyph_log_count: usize,
+    /// 是否已经为“达到日志上限”输出过一条汇总。
+    missing_glyph_log_capped: bool,
+    /// 替身映射 → 实际绘制次数（诊断用；替身不算缺字）。
+    substituted_glyph_counts: BTreeMap<(char, char), u64>,
     /// shaping 后的行布局缓存。布局只取决于文本与最终字号，和原点/颜色/裁剪无关。
     #[cfg(feature = "shaping")]
     shaped_layouts: std::sync::Mutex<Vec<Option<std::sync::Arc<CachedShapedLayout>>>>,
@@ -383,17 +407,18 @@ const SHAPED_LAYOUT_SLOTS: usize = 64;
 struct CachedShapedLayout {
     text: String,
     px_key: u32,
-    width: f32,
-    laid: Vec<crate::text::LaidGlyph>,
+    direction: TextDirection,
+    layout: std::sync::Arc<crate::text::ShapedLayout>,
 }
 
 #[cfg(feature = "shaping")]
-fn shaped_layout_slot(text: &str, px_key: u32) -> usize {
+fn shaped_layout_slot(text: &str, px_key: u32, direction: TextDirection) -> usize {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     px_key.hash(&mut hasher);
+    direction.hash(&mut hasher);
     hasher.finish() as usize & (SHAPED_LAYOUT_SLOTS - 1)
 }
 
@@ -557,6 +582,105 @@ impl SoftBackend {
         self.text.pending_dirty_len()
     }
 
+    /// **当前字体链中完全缺字的字符清单**（去重、按字符排序）。
+    ///
+    /// 替身可用的字符不会出现在这里；它们由
+    /// [`Self::substituted_glyph_pairs`] 单独暴露。
+    pub fn missing_glyph_chars(&self) -> Vec<char> {
+        self.missing_glyph_counts.keys().copied().collect()
+    }
+
+    /// **缺字实际出现总次数**（同一字符每绘制一次计一次）。
+    pub fn missing_glyph_count(&self) -> u64 {
+        self.missing_glyph_counts
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add)
+    }
+
+    /// **逐字符缺字次数**（按字符排序），供诊断面展示缺字优先级。
+    pub fn missing_glyph_occurrences(&self) -> Vec<(char, u64)> {
+        self.missing_glyph_counts
+            .iter()
+            .map(|(ch, count)| (*ch, *count))
+            .collect()
+    }
+
+    /// **已输出的缺字诊断日志条数**。
+    ///
+    /// 每个完全缺字字符最多一条；重复绘制只增加次数，不重复刷屏。
+    pub fn missing_glyph_log_count(&self) -> usize {
+        self.missing_glyph_log_count
+    }
+
+    /// **使用替身映射的字符对**（原字符, 替身字符），按原字符排序。
+    pub fn substituted_glyph_pairs(&self) -> Vec<(char, char)> {
+        self.substituted_glyph_counts.keys().copied().collect()
+    }
+
+    /// **替身字形实际出现总次数**（替身不等于缺字）。
+    pub fn substituted_glyph_count(&self) -> u64 {
+        self.substituted_glyph_counts
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add)
+    }
+
+    /// 统计一次文本绘制的覆盖情况。
+    ///
+    /// 空白与由 shaper 解释的 format 字符（ZWJ/VS/tag 等）不需要独立字形，
+    /// 不参与缺字统计。覆盖分类按字符缓存；缺字计数按实际出现次数累加，
+    /// 诊断日志只在某字符第一次出现时输出。
+    fn observe_text_coverage(&mut self, text: &str) {
+        let mut newly_missing = Vec::new();
+        for ch in text.chars() {
+            if ch.is_whitespace() || !crate::font_engine::MyFontEngine::coverage_requires_glyph(ch)
+            {
+                continue;
+            }
+            let coverage = match self.coverage_cache.get(&ch) {
+                Some(coverage) => *coverage,
+                None => {
+                    let coverage = self.text.glyph_coverage(ch);
+                    self.coverage_cache.insert(ch, coverage);
+                    coverage
+                }
+            };
+            match coverage {
+                GlyphCoverage::Present => {}
+                GlyphCoverage::Missing => {
+                    let count = self.missing_glyph_counts.entry(ch).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count == 1 {
+                        newly_missing.push(ch);
+                    }
+                }
+                GlyphCoverage::Substituted { replacement } => {
+                    let count = self
+                        .substituted_glyph_counts
+                        .entry((ch, replacement))
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        for ch in newly_missing {
+            if self.missing_glyph_log_count < MAX_MISSING_GLYPH_LOGS {
+                self.missing_glyph_log_count = self.missing_glyph_log_count.saturating_add(1);
+                eprintln!(
+                    "[y901] missing glyph '{ch}' (U+{:04X}): cell path skips it; shaped path keeps the font .notdef",
+                    ch as u32
+                );
+            } else if !self.missing_glyph_log_capped {
+                self.missing_glyph_log_capped = true;
+                eprintln!(
+                    "[y901] missing glyph diagnostics capped at {MAX_MISSING_GLYPH_LOGS} unique characters ({} recorded); query missing_glyph_chars()/missing_glyph_occurrences() for totals",
+                    self.missing_glyph_counts.len()
+                );
+            }
+        }
+    }
+
     /// 创建软后端（同时创建 DirectWrite 字形引擎）。
     ///
     /// # Safety
@@ -589,6 +713,11 @@ impl SoftBackend {
             grad_lut: Vec::new(),
             text_lut: [0; 256],
             text_lut_key: [u32::MAX; 5],
+            coverage_cache: BTreeMap::new(),
+            missing_glyph_counts: BTreeMap::new(),
+            missing_glyph_log_count: 0,
+            missing_glyph_log_capped: false,
+            substituted_glyph_counts: BTreeMap::new(),
             #[cfg(feature = "shaping")]
             shaped_layouts: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
         })
@@ -620,6 +749,11 @@ impl SoftBackend {
             grad_lut: Vec::new(),
             text_lut: [0; 256],
             text_lut_key: [u32::MAX; 5],
+            coverage_cache: BTreeMap::new(),
+            missing_glyph_counts: BTreeMap::new(),
+            missing_glyph_log_count: 0,
+            missing_glyph_log_capped: false,
+            substituted_glyph_counts: BTreeMap::new(),
             #[cfg(feature = "shaping")]
             shaped_layouts: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
         })
@@ -662,6 +796,16 @@ impl SoftBackend {
     pub fn set_font(&mut self, engine: Box<dyn FontEngine>, cell: Size) {
         self.text = engine;
         self.cell = cell;
+        self.coverage_cache.clear();
+        self.missing_glyph_counts.clear();
+        self.missing_glyph_log_count = 0;
+        self.missing_glyph_log_capped = false;
+        self.substituted_glyph_counts.clear();
+        #[cfg(feature = "shaping")]
+        self.shaped_layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .fill(None);
     }
 
     /// 清屏（整张缓冲）。
@@ -898,7 +1042,7 @@ impl TextMetrics for SoftBackend {
                     _ => self.text.size_px() * self.dpi_scale,
                 };
                 if let Some(layout) = self.cached_shaped_layout(text, px) {
-                    return Size::new(layout.width, cell.h);
+                    return Size::new(layout.layout.width, cell.h);
                 }
                 if let Some(w) = self.text.shaped_width(text, px) {
                     return Size::new(w, cell.h);
@@ -921,6 +1065,104 @@ impl TextMetrics for SoftBackend {
         let cells: f32 = text.chars().map(|c| self.text.cell_span(c) as f32).sum();
         Size::new(cells * cell.w, cell.h)
     }
+
+    fn shaped_line(&self, text: &str, style: &TextStyle) -> Option<ShapedLineMetrics> {
+        #[cfg(feature = "shaping")]
+        {
+            if crate::text::needs_shaping(text) {
+                let px = match style.size {
+                    Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
+                    _ => self.text.size_px() * self.dpi_scale,
+                };
+                if let Some(layout) = self.cached_shaped_layout(text, px) {
+                    return Some(ShapedLineMetrics {
+                        width: layout.layout.width,
+                        carets: layout
+                            .layout
+                            .carets
+                            .iter()
+                            .map(|caret| y901_ui::TextCaret {
+                                offset: caret.byte,
+                                x: caret.x,
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            None
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style);
+            None
+        }
+    }
+
+    fn shaped_line_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineMetrics> {
+        #[cfg(feature = "shaping")]
+        {
+            if direction != TextDirection::Auto || crate::text::needs_shaping(text) {
+                let px = match style.size {
+                    Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
+                    _ => self.text.size_px() * self.dpi_scale,
+                };
+                if let Some(layout) = self.cached_shaped_layout_directional(text, px, direction) {
+                    return Some(ShapedLineMetrics {
+                        width: layout.layout.width,
+                        carets: layout
+                            .layout
+                            .carets
+                            .iter()
+                            .map(|caret| y901_ui::TextCaret {
+                                offset: caret.byte,
+                                x: caret.x,
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            None
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style, direction);
+            None
+        }
+    }
+
+    fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
+        #[cfg(feature = "shaping")]
+        if crate::text::needs_shaping(text) {
+            let px = match style.size {
+                Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
+                _ => self.text.size_px() * self.dpi_scale,
+            };
+            if let Some(layout) = self.cached_shaped_layout(text, px) {
+                return layout.layout.caret_x(offset);
+            }
+        }
+        cell_caret_x(self, text, offset, style)
+    }
+
+    fn caret_offset(&self, text: &str, x: f32, style: &TextStyle) -> usize {
+        #[cfg(feature = "shaping")]
+        if crate::text::needs_shaping(text) {
+            let px = match style.size {
+                Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
+                _ => self.text.size_px() * self.dpi_scale,
+            };
+            if let Some(layout) = self.cached_shaped_layout(text, px) {
+                return layout.layout.caret_offset(x);
+            }
+        }
+        cell_caret_offset(self, text, x, style)
+    }
+
     fn line_height(&self, style: &TextStyle) -> f32 {
         match style.size {
             Some(px) if px > 0.0 => crate::font::cell_metrics_for(px * self.dpi_scale).1,
@@ -943,6 +1185,38 @@ impl TextMetrics for SoftBackend {
     }
 }
 
+/// 逐字符光标 X 的默认算法（与 `TextMetrics::caret_x` 的默认实现同口径）。
+fn cell_caret_x(metrics: &dyn TextMetrics, text: &str, offset: usize, style: &TextStyle) -> f32 {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let mut x = 0.0;
+    let mut buf = [0u8; 4];
+    for ch in text[..offset].chars() {
+        x += metrics.measure_text(ch.encode_utf8(&mut buf), style).w;
+    }
+    x
+}
+
+/// 逐字符反查光标的默认算法（与 `TextMetrics::caret_offset` 的默认实现同口径）。
+fn cell_caret_offset(metrics: &dyn TextMetrics, text: &str, x: f32, style: &TextStyle) -> usize {
+    let mut best = 0;
+    let mut best_dist = x.abs();
+    let mut pen = 0.0;
+    let mut buf = [0u8; 4];
+    for (idx, ch) in text.char_indices() {
+        pen += metrics.measure_text(ch.encode_utf8(&mut buf), style).w;
+        let boundary = idx + ch.len_utf8();
+        let dist = (x - pen).abs();
+        if dist < best_dist {
+            best = boundary;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
 impl SoftBackend {
     /// **按字号绘制文本**（per-text 字号）。
     ///
@@ -961,33 +1235,44 @@ impl SoftBackend {
         text: &str,
         px: f32,
     ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        self.cached_shaped_layout_directional(text, px, TextDirection::Auto)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn cached_shaped_layout_directional(
+        &self,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
         let px_key = px.to_bits();
-        let slot = shaped_layout_slot(text, px_key);
+        let slot = shaped_layout_slot(text, px_key, direction);
         {
             let cache = self
                 .shaped_layouts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(entry) = cache[slot].as_ref() {
-                if entry.px_key == px_key && entry.text == text {
+                if entry.px_key == px_key && entry.direction == direction && entry.text == text {
                     return Some(std::sync::Arc::clone(entry));
                 }
             }
         }
 
-        let (laid, width) = self.build_shaped_layout(text, px)?;
+        let layout = self.build_shaped_layout_directional(text, px, direction)?;
         let entry = std::sync::Arc::new(CachedShapedLayout {
             text: text.to_owned(),
             px_key,
-            width,
-            laid,
+            direction,
+            layout: std::sync::Arc::new(layout),
         });
         let mut cache = self
             .shaped_layouts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = cache[slot].as_ref() {
-            if existing.px_key == px_key && existing.text == text {
+            if existing.px_key == px_key && existing.direction == direction && existing.text == text
+            {
                 return Some(std::sync::Arc::clone(existing));
             }
         }
@@ -996,46 +1281,51 @@ impl SoftBackend {
     }
 
     #[cfg(feature = "shaping")]
-    fn build_shaped_layout(
+    #[allow(dead_code)]
+    fn build_shaped_layout(&self, text: &str, px: f32) -> Option<crate::text::ShapedLayout> {
+        self.build_shaped_layout_directional(text, px, TextDirection::Auto)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn build_shaped_layout_directional(
         &self,
         text: &str,
         px: f32,
-    ) -> Option<(Vec<crate::text::LaidGlyph>, f32)> {
-        let mut planned: Vec<(u16, std::ops::Range<usize>)> = Vec::new();
-        for (run_range, _rtl) in crate::text::visual_runs_of(text) {
-            let slice = &text[run_range.clone()];
-            for seg in crate::text::face_segments(slice, |ch| self.text.face_for(ch)) {
-                let range = (run_range.start + seg.range.start)..(run_range.start + seg.range.end);
-                self.text.font_data_for(seg.face)?;
-                planned.push((seg.face, range));
-            }
-        }
+        direction: TextDirection,
+    ) -> Option<crate::text::ShapedLayout> {
+        crate::text::layout::shape_text_by_cluster_with_direction(
+            text,
+            px,
+            direction,
+            |cluster| self.text.face_for_cluster(cluster),
+            |face| self.text.font_data_for(face),
+        )
+    }
 
-        let mut runs: Vec<(crate::text::ShapedRun, f32)> = Vec::with_capacity(planned.len());
-        let mut total = 0.0f32;
-        for (face, range) in &planned {
-            let slice = &text[range.clone()];
-            let shaped = self
-                .text
-                .font_data_for(*face)
-                .map(|data| crate::text::shape_run(data, slice, px, *face));
-            let Some(Ok(run)) = shaped else {
-                return None;
-            };
-            total += run.width;
-            runs.push((run, total));
-        }
+    /// 供 GPU 场景复用的 shaped 布局缓存。
+    ///
+    /// GPU 与 Soft 共用同一个 `FontEngine` 和同一套 shaping 参数；如果 GPU 自己
+    /// 每帧重新 shaping，会在 WebGL/D3D 的文本密集帧里重复付出 rustybuzz 的成本。
+    /// 这里返回缓存里的 `Arc<ShapedLayout>`，不复制字形列表。
+    #[cfg(feature = "shaping")]
+    #[allow(dead_code)]
+    pub(crate) fn shaped_layout_for_gpu(
+        &self,
+        text: &str,
+        px: f32,
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        self.shaped_layout_for_gpu_directional(text, px, TextDirection::Auto)
+    }
 
-        let mut laid: Vec<crate::text::LaidGlyph> = Vec::new();
-        let mut pen = 0.0f32;
-        for (run, _) in &runs {
-            let w = run.width;
-            let base = if run.rtl { pen + w } else { pen };
-            let (mut seg_glyphs, width) = crate::text::place_run(run, base);
-            laid.append(&mut seg_glyphs);
-            pen += width;
-        }
-        Some((laid, total))
+    #[cfg(feature = "shaping")]
+    pub(crate) fn shaped_layout_for_gpu_directional(
+        &self,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        self.cached_shaped_layout_directional(text, px, direction)
+            .map(|entry| std::sync::Arc::clone(&entry.layout))
     }
 
     /// **shaped 绘制**（feature `shaping`）：按字形 id 从图集取位图，按 shaping 给出的
@@ -1050,6 +1340,18 @@ impl SoftBackend {
         style: &TextStyle,
         style_px: Option<f32>,
     ) -> f32 {
+        self.draw_text_shaped_directional(origin, text, style, style_px, TextDirection::Auto)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn draw_text_shaped_directional(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        style_px: Option<f32>,
+        direction: TextDirection,
+    ) -> f32 {
         // **保留未映射的原点**：下面两条回退路径会转调 `draw_text_sized`，而它自己
         // 入口会 `map_point`。如果这里把已经映射过的点传下去，变换就被应用两次
         // （`p → o + (p−o)·s²`）：有缩放动画时复杂文本会整体偏移
@@ -1063,10 +1365,11 @@ impl SoftBackend {
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
         let ascent = ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
 
-        let Some(layout) = self.cached_shaped_layout(text, px_final) else {
+        let Some(layout) = self.cached_shaped_layout_directional(text, px_final, direction) else {
             return self.draw_text_sized(user_origin, text, style, base_px);
         };
-        let width = layout.width;
+        self.observe_text_coverage(text);
+        let width = layout.layout.width;
 
         if style.bg.a > 0.0 {
             // 背景按**行盒**刷（含 haw 的整行高度），与 cell 路径一致。
@@ -1083,7 +1386,7 @@ impl SoftBackend {
         let opacity = self.state.current_opacity();
         let clip = glyph_clip(self.state.current_clip());
         self.ensure_text_lut(style.fg, opacity);
-        for g in &layout.laid {
+        for g in &layout.layout.glyphs {
             // **按 `px_final` 取位图**：shaping 用 `px_final` 算推进/偏移，
             // 位图也必须按同一字号光栅化，否则"按 30px 排版、用 15px 的图"。
             let glyph = self
@@ -1139,6 +1442,7 @@ impl SoftBackend {
         // **DPI × 变换缩放**（两个不同来源，不重复）。
         let px_final = (px * self.dpi_scale * scale).max(1.0);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
+        self.observe_text_coverage(text);
         // 与旧路径同式：基线 = 顶部 + ascent
         // 引擎返回的是其基准字号的像素级 ascent；按 px_final / size_px 缩放，
         // 而不是按 cell_h / self.cell.h（可能是整数取整后的格高）近似换算。
@@ -1557,6 +1861,7 @@ impl RenderCtx for SoftBackend {
         let origin = Pos::new(mapped.x, mapped.y);
         // 变换栈的缩放乘积：决定选哪一级 mip，也决定字形末尺寸
         let scale = self.map_scale();
+        self.observe_text_coverage(text);
         let mut pen_x = origin.x;
         let start = pen_x;
         let cell_w = self.cell.w;
@@ -1762,6 +2067,28 @@ impl RenderCtx for SoftBackend {
             pen_x += adv;
         }
         pen_x - start
+    }
+
+    fn draw_text_directional(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        if direction == TextDirection::Auto {
+            return self.draw_text(origin, text, style);
+        }
+        #[cfg(feature = "shaping")]
+        {
+            let px = style.size.filter(|p| p.is_finite() && *p > 0.0);
+            self.draw_text_shaped_directional(origin, text, style, px, direction)
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = direction;
+            self.draw_text(origin, text, style)
+        }
     }
 
     /// 压入一层不透明度（委托给 RenderState，嵌套乘积）。
@@ -2180,8 +2507,8 @@ mod shaped_text_tests {
         let first = b.cached_shaped_layout(text, 16.0).expect("首次排版");
         let second = b.cached_shaped_layout(text, 16.0).expect("缓存命中");
         assert!(std::sync::Arc::ptr_eq(&first, &second));
-        assert_eq!(first.width, second.width);
-        assert_eq!(first.laid.len(), second.laid.len());
+        assert_eq!(first.layout.width, second.layout.width);
+        assert_eq!(first.layout.glyphs.len(), second.layout.glyphs.len());
 
         let other_size = b.cached_shaped_layout(text, 17.0).expect("另一字号");
         assert!(!std::sync::Arc::ptr_eq(&first, &other_size));
@@ -2194,6 +2521,93 @@ mod shaped_text_tests {
                 .len(),
             SHAPED_LAYOUT_SLOTS
         );
+    }
+
+    #[test]
+    fn shaped_layout_cache_isolates_auto_ltr_and_rtl() {
+        let b = backend(300, 40);
+        let text = "مرحبا";
+        let auto = b
+            .cached_shaped_layout_directional(text, 16.0, TextDirection::Auto)
+            .expect("Auto shaping");
+        let ltr = b
+            .cached_shaped_layout_directional(text, 16.0, TextDirection::Ltr)
+            .expect("显式 LTR shaping");
+        let rtl = b
+            .cached_shaped_layout_directional(text, 16.0, TextDirection::Rtl)
+            .expect("显式 RTL shaping");
+        assert_eq!(auto.direction, TextDirection::Auto);
+        assert_eq!(ltr.direction, TextDirection::Ltr);
+        assert_eq!(rtl.direction, TextDirection::Rtl);
+        assert!(!std::sync::Arc::ptr_eq(&auto, &ltr));
+        assert!(!std::sync::Arc::ptr_eq(&auto, &rtl));
+        assert!(!std::sync::Arc::ptr_eq(&ltr, &rtl));
+
+        let auto_again = b
+            .cached_shaped_layout_directional(text, 16.0, TextDirection::Auto)
+            .expect("Auto 缓存命中");
+        let ltr_again = b
+            .cached_shaped_layout_directional(text, 16.0, TextDirection::Ltr)
+            .expect("LTR 缓存命中");
+        let rtl_again = b
+            .cached_shaped_layout_directional(text, 16.0, TextDirection::Rtl)
+            .expect("RTL 缓存命中");
+        assert!(std::sync::Arc::ptr_eq(&auto, &auto_again));
+        assert!(std::sync::Arc::ptr_eq(&ltr, &ltr_again));
+        assert!(std::sync::Arc::ptr_eq(&rtl, &rtl_again));
+    }
+
+    #[test]
+    fn set_font_clears_shaped_layout_cache() {
+        let mut b = backend(300, 40);
+        let text = "مرحبا بالعالم";
+        let cell = y901_ui::Size::new(8.0, 16.0);
+        let first = b.cached_shaped_layout(text, 16.0).expect("首次排版");
+
+        let replacement = crate::MyFontEngine::new(
+            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            16.0,
+            cell,
+        )
+        .expect("replacement engine");
+        b.set_font(Box::new(replacement), cell);
+
+        {
+            let cache = b
+                .shaped_layouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                cache.iter().all(Option::is_none),
+                "set_font 后所有 shaped 布局槽必须清空"
+            );
+        }
+
+        let after = b
+            .cached_shaped_layout(text, 16.0)
+            .expect("换字体后重新排版");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &after),
+            "同一文本/字号在换字体后不能复用旧布局"
+        );
+        assert!(
+            first.layout.width > 0.0,
+            "缓存清空后，已取出的旧 Arc 仍应保持有效"
+        );
+    }
+
+    #[test]
+    fn cached_layout_width_matches_the_engine_shaped_width() {
+        let b = backend(400, 40);
+        for text in ["hello שלום", "שלום مرحبا", "abc中文مرحبا", "hello\nשלום"]
+        {
+            let cached = b.cached_shaped_layout(text, 16.0).expect("共享布局");
+            let engine_width = b.text.shaped_width(text, 16.0).expect("共享度量");
+            assert_eq!(
+                cached.layout.width, engine_width,
+                "{text}: Soft 缓存布局与 FontEngine 度量必须同源"
+            );
+        }
     }
 
     #[test]
@@ -2212,6 +2626,55 @@ mod shaped_text_tests {
         let w = b.draw_text(y901_ui::Pos::new(2.0, 4.0), "Hello", &style);
         assert!(w > 0.0);
         assert!(ink_count(&b) > 0);
+    }
+
+    #[test]
+    fn shaped_path_records_missing_cjk_and_explicitly_keeps_notdef() {
+        let mut b = backend(96, 40);
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let origin = y901_ui::Pos::new(2.0, 4.0);
+
+        let width = b.draw_text_shaped(origin, "中中", &style, None);
+        assert!(width > 0.0);
+        assert_eq!(b.missing_glyph_chars(), vec!['中']);
+        assert_eq!(b.missing_glyph_occurrences(), vec![('中', 2)]);
+        assert_eq!(b.missing_glyph_log_count(), 1);
+        assert!(
+            ink_count(&b) > 0,
+            "shaped 路径的明确策略是保留字体的 .notdef 像素"
+        );
+
+        let _ = b.draw_text_shaped(origin, "中中", &style, None);
+        assert_eq!(b.missing_glyph_occurrences(), vec![('中', 4)]);
+        assert_eq!(
+            b.missing_glyph_log_count(),
+            1,
+            "shaped 路径重复绘制也不得重复刷日志"
+        );
+    }
+
+    #[test]
+    fn shaped_tag_flag_does_not_report_tag_scalars_as_missing() {
+        const TAG_FLAG: &str = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+
+        let mut b = backend(240, 40);
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let origin = y901_ui::Pos::new(2.0, 4.0);
+
+        let _ = b.draw_text_shaped(origin, TAG_FLAG, &style, None);
+        assert!(
+            !b.missing_glyph_chars()
+                .iter()
+                .any(|ch| matches!(*ch as u32, 0xE0020..=0xE007F)),
+            "tag 字符由 shaper 消费，不能逐个误报为缺字：{:?}",
+            b.missing_glyph_chars()
+        );
+
+        let _ = b.draw_text_shaped(origin, "中", &style, None);
+        assert!(
+            b.missing_glyph_chars().contains(&'中'),
+            "format 字符静音后，真实缺字仍必须可诊断"
+        );
     }
 }
 
@@ -2378,6 +2841,20 @@ mod sized_text_tests {
         SoftBackend::new_headless(w, h, Box::new(engine), Size::new(cw, ch)).expect("soft")
     }
 
+    /// 字体环境相关的跳过必须留痕：gate 只认写进 `y901-test-skips.txt` 的 SKIP。
+    fn record_skip(reason: &str) {
+        let path = std::env::temp_dir().join("y901-test-skips.txt");
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|err| panic!("无法打开 SKIP 留痕文件 {}: {err}", path.display()));
+        writeln!(f, "SKIP[ENV]: sized_text {reason}")
+            .unwrap_or_else(|err| panic!("无法写入 SKIP 留痕文件 {}: {err}", path.display()));
+        eprintln!("SKIP[ENV]: sized_text {reason}");
+    }
+
     /// 合成粗体读取右邻居时，裁剪后的行切片可能比字形窄。
     /// 此时最右像素没有再下一个源像素可读，不能越出切片。
     #[test]
@@ -2397,6 +2874,139 @@ mod sized_text_tests {
             b.pixels().chunks_exact(4).any(|p| p[0] > 8),
             "裁剪区内应当仍有字形墨迹"
         );
+    }
+
+    #[test]
+    fn cell_path_reports_missing_cjk_without_drawing_notdef() {
+        let mut b = backend(64, 32);
+        let style = TextStyle::fg(Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let origin = Pos::new(2.0, 4.0);
+
+        let width = b.draw_text(origin, "中中", &style);
+        assert!(width > 0.0);
+        assert_eq!(b.missing_glyph_chars(), vec!['中']);
+        assert_eq!(b.missing_glyph_occurrences(), vec![('中', 2)]);
+        assert_eq!(b.missing_glyph_count(), 2);
+        assert_eq!(
+            b.missing_glyph_log_count(),
+            1,
+            "同一缺字只能输出一条诊断日志"
+        );
+        assert!(
+            !b.pixels()
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] > 8 || pixel[1] > 8 || pixel[2] > 8),
+            "cell 路径的明确策略是跳过 .notdef，而不是画方框"
+        );
+
+        let _ = b.draw_text(origin, "中中", &style);
+        assert_eq!(b.missing_glyph_occurrences(), vec![('中', 4)]);
+        assert_eq!(b.missing_glyph_count(), 4);
+        assert_eq!(b.missing_glyph_log_count(), 1, "重复绘制不得重复刷日志");
+    }
+
+    #[test]
+    fn sized_path_ignores_tag_scalars_but_keeps_real_missing_glyphs() {
+        const TAG_FLAG: &str = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+
+        let mut b = backend(240, 32);
+        let style = TextStyle::fg(Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let origin = Pos::new(2.0, 4.0);
+
+        let _ = b.draw_text_sized(origin, TAG_FLAG, &style, 16.0);
+        assert!(
+            !b.missing_glyph_chars()
+                .iter()
+                .any(|ch| matches!(*ch as u32, 0xE0020..=0xE007F)),
+            "sized/cell 共用的诊断不能把 tag 字符误报为缺字：{:?}",
+            b.missing_glyph_chars()
+        );
+
+        let _ = b.draw_text_sized(origin, "中", &style, 16.0);
+        assert!(
+            b.missing_glyph_chars().contains(&'中'),
+            "跳过 format 字符不能同时静音真实缺字"
+        );
+    }
+
+    #[test]
+    fn missing_glyph_logs_are_capped_but_counts_stay_complete() {
+        let mut b = backend(64, 32);
+        let first: String = (0..MAX_MISSING_GLYPH_LOGS + 8)
+            .map(|offset| char::from_u32(0x4E00 + offset as u32).expect("CJK scalar"))
+            .collect();
+        b.observe_text_coverage(&first);
+
+        assert_eq!(
+            b.missing_glyph_chars().len(),
+            MAX_MISSING_GLYPH_LOGS + 8,
+            "日志上限不能截断诊断数据"
+        );
+        assert_eq!(
+            b.missing_glyph_log_count(),
+            MAX_MISSING_GLYPH_LOGS,
+            "每个字体配置最多输出固定数量的逐字符缺字日志"
+        );
+
+        let extra: String = (0..4)
+            .map(|offset| char::from_u32(0x4F00 + offset).expect("CJK scalar"))
+            .collect();
+        b.observe_text_coverage(&extra);
+        assert_eq!(
+            b.missing_glyph_chars().len(),
+            MAX_MISSING_GLYPH_LOGS + 12,
+            "后续缺字仍进入计数表"
+        );
+        assert_eq!(
+            b.missing_glyph_log_count(),
+            MAX_MISSING_GLYPH_LOGS,
+            "达到上限后不得继续增加日志行"
+        );
+    }
+
+    #[test]
+    fn cell_path_stops_reporting_missing_after_fallback_covers_cjk() {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let mut engine = crate::MyFontEngine::new(
+            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            15.0,
+            Size::new(cw, ch),
+        )
+        .expect("engine");
+        assert_eq!(
+            engine.glyph_coverage('中'),
+            crate::font::GlyphCoverage::Missing
+        );
+
+        let mut added = false;
+        for path in crate::platform_fallback_paths() {
+            let Ok(data) = crate::load_font(&path) else {
+                continue;
+            };
+            if crate::font_engine::glyph_coverage_of(&data, '中')
+                != crate::font::GlyphCoverage::Present
+            {
+                continue;
+            }
+            assert!(engine.push_fallback(data), "CJK 回退面应可注册");
+            added = true;
+            break;
+        }
+        if !added {
+            record_skip("平台字体中没有提供 CJK 字形的回退面");
+            return;
+        }
+
+        let mut b =
+            SoftBackend::new_headless(64, 32, Box::new(engine), Size::new(cw, ch)).expect("soft");
+        let style = TextStyle::fg(Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let _ = b.draw_text(Pos::new(2.0, 4.0), "中中", &style);
+        assert!(
+            b.missing_glyph_chars().is_empty(),
+            "回退面补上 CJK 后不得误报缺字"
+        );
+        assert_eq!(b.missing_glyph_count(), 0);
+        assert_eq!(b.missing_glyph_log_count(), 0);
     }
 
     #[allow(clippy::too_many_arguments)]

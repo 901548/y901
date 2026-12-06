@@ -6,7 +6,10 @@
 //! cargo test --release -p y901-ui --example hash_bench -- --ignored --nocapture
 //! ```
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use y901_ui::{
     Constraints, EventCtx, EventResult, Json, Rect, RenderCtx, Semantics, Size, TextMetrics,

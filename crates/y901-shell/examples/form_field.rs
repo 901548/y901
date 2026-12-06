@@ -1,17 +1,18 @@
-//! FormField 示例：标签、帮助文字、必填与运行时校验。
+//! 表单示例：FormField + Form 聚合校验。
 //!
 //! 运行：
 //! ```text
 //! cargo run -p y901-shell --example form_field
 //! ```
 //!
-//! 点“创建账户”会校验三个输入框：姓名为空、邮箱缺少 `@` 域名或密码短于 8
-//! 个字符时，FormField 会显示错误文字、转成无效态，并把状态同步到语义/无障碍树。
+//! 点“创建账户”会通过 `Form` 一次校验三个输入框：姓名为空、邮箱缺少 `@`
+//! 域名或密码短于 8 个字符时，错误会写回对应 `FormField`、同步到语义/无障碍树，
+//! 并把焦点交给第一个无效字段。
 
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;
 use y901_ui::{Command, Edges, Flex, FlexItem, Json, UiTree};
-use y901_widgets::{Button, FormField, TextInput, TextLabel};
+use y901_widgets::{Button, Form, FormField, TextInput, TextLabel};
 
 const NAME_FIELD: &str = "form.name";
 const NAME_INPUT: &str = "form.name.input";
@@ -23,20 +24,11 @@ const STATUS_ID: &str = "form.status";
 const SUBMIT_CMD: &str = "form.submit";
 
 struct FormDemo {
+    form: Form,
     submits: u32,
 }
 
 impl FormDemo {
-    fn update_field(tree: &mut UiTree, id: &str, message: Option<&str>) {
-        let Some(field) = tree.node_as_mut::<FormField>(id) else {
-            return;
-        };
-        match message {
-            Some(message) => field.set_error(message),
-            None => field.clear_error(),
-        }
-    }
-
     fn set_status(tree: &mut UiTree, text: impl Into<String>) {
         if let Some(status) = tree.node_as_mut::<TextLabel>(STATUS_ID) {
             status.set_text(text);
@@ -59,22 +51,25 @@ impl FormDemo {
             .map(|input| input.text().to_string())
             .unwrap_or_default();
 
-        let name_error = name.is_empty().then_some("请输入姓名");
-        let email_error = email
-            .split_once('@')
-            .is_none_or(|(_, domain)| domain.trim().is_empty())
-            .then_some("邮箱格式不正确");
-        let password_error = (password.chars().count() < 8).then_some("密码至少需要 8 个字符");
+        let valid = self.form.validate_and_apply(tree, |v| {
+            v.required(NAME_FIELD, &name, "请输入姓名");
+            v.ensure(
+                EMAIL_FIELD,
+                email
+                    .split_once('@')
+                    .is_some_and(|(_, domain)| !domain.trim().is_empty()),
+                "邮箱格式不正确",
+            );
+            v.min_chars(PASSWORD_FIELD, &password, 8, "密码至少需要 8 个字符");
+        });
 
-        Self::update_field(tree, NAME_FIELD, name_error);
-        Self::update_field(tree, EMAIL_FIELD, email_error);
-        Self::update_field(tree, PASSWORD_FIELD, password_error);
-
-        // 错误文字的显示/隐藏会改变字段高度，必须请求重排；再整体标脏。
-        tree.request_layout();
-        tree.invalidate_all();
-
-        if let Some(message) = name_error.or(email_error).or(password_error) {
+        if !valid {
+            let message = self
+                .form
+                .report()
+                .first_error()
+                .map(|error| error.message())
+                .unwrap_or("请检查输入");
             Self::set_status(tree, format!("校验失败：{message}"));
             return;
         }
@@ -161,7 +156,13 @@ fn build() -> UiTree {
 
 fn main() -> Result<(), String> {
     create_runtime().run(
-        Box::new(FormDemo { submits: 0 }),
+        Box::new(FormDemo {
+            form: Form::new()
+                .field(NAME_FIELD)
+                .field(EMAIL_FIELD)
+                .field(PASSWORD_FIELD),
+            submits: 0,
+        }),
         Box::new(build),
         Options::new("Y901 · 表单字段", 560, 620),
     )

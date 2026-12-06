@@ -1,0 +1,5 @@
+[wasm-budget] PASS: www/pkg = 1,110,661 B / budget 1,310,720 B (default)
+[wasm-budget] PASS: www/pkg-a11y = 1,373,891 B / budget 1,572,864 B (a11y)
+[wasm-budget] PASS: www/pkg-shaping = 1,871,031 B / budget 2,097,152 B (shaping)
+[wasm-budget] PASS: www/pkg-webgl = 1,201,102 B / budget 1,310,720 B (webgl)
+[wasm-budget] OK: all required wasm artifacts are within budget

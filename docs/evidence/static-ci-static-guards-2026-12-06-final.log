@@ -1,0 +1,45 @@
+[ci-static] ok: windows gate runs strict Web smoke
+[ci-static] ok: windows gate keeps -SkipGpu
+[ci-static] ok: windows gate installs workspace wasm-bindgen 0.2.129
+[ci-static] ok: windows gate installs template wasm-bindgen 0.2.130
+[ci-static] ok: windows gate exports WASM_BINDGEN for web-smoke
+[ci-static] ok: windows gate exports template WASM_BINDGEN
+[ci-static] ok: windows gate verifies both wasm-bindgen versions
+[ci-static] ok: windows gate fetches developer-template dependencies
+[ci-static] ok: windows gate fetches wasm dependencies
+[ci-static] ok: semver-checks has no check-semver-bump fallback
+[ci-static] ok: semver-checks has explicit audited bootstrap
+[ci-static] ok: semver-checks fails when baseline is missing
+[ci-static] ok: semver-checks runs the tool directly
+[ci-static] ok: semver-checks enables pipefail
+[ci-static] ok: semver-guard requires explicit bootstrap when no tag exists
+[ci-static] ok: semver-guard no longer silently skips a missing tag
+[ci-static] ok: semver-guard CI passes the bootstrap variable
+[ci-static] ok: a11y zero-C guard enables pipefail
+[ci-static] ok: gate 4c comment no longer says workspace is unchecked
+[ci-static] ok: gate 4c keeps workspace all-targets
+[ci-static] ok: gate checks git diff exit code
+[ci-static] ok: gate switches wasm-bindgen for template smoke
+[ci-static] ok: inventory checks --list process exit code
+[ci-static] ok: inventory fails after a --list exit failure
+[ci-static] ok: numbers writer records HEAD
+[ci-static] ok: numbers writer records WORKTREE_DIRTY
+[ci-static] ok: sync has strict head-bound check
+[ci-static] ok: linux numbers record HEAD
+[ci-static] ok: linux numbers record WORKTREE_DIRTY
+[ci-static] ok: readiness enforces head-bound numbers
+[ci-static] ok: readiness passes head binding to a11y selector
+[ci-static] ok: gate declares release evidence mode
+[ci-static] ok: gate enforces head-bound numbers only in release mode
+[ci-static] ok: readiness forwards release evidence mode
+[ci-static] ok: gate runs test-evidence-provenance.ps1
+[ci-static] ok: gate runs test-release-readiness-a11y.ps1
+[ci-static] ok: gate runs test-semver-no-tag.ps1
+[ci-static] ok: gate runs test-ci-static-guards.ps1
+[ci-static] ok: a11y smoke records HEAD provenance
+[ci-static] ok: a11y smoke records worktree dirty count
+[ci-static] ok: a11y smoke computes provenance from git
+[ci-static] ok: HANDOFF no longer says all-targets is out of gate scope
+[ci-static] ok: STATUS no longer says all-targets is out of gate scope
+[ci-static] ok: STATUS no longer claims empty_state uses std::time::Instant
+[ci-static] ok: all static gate contracts

@@ -1,9 +1,13 @@
 //! Win32 原生弹层表面。
 //!
-//! 首版只服务 `UiTree` 已存在的浮层：控件、焦点、语义仍归主树所有，
-//! 这里仅提供一个独立的无边框顶层窗口，负责把浮层画到主窗口之外，
-//! 并把鼠标事件换算回主窗口客户区坐标。
+//! 控件、焦点与语义仍归同一个 `UiTree`；这里提供一个独立的无边框顶层窗口，
+//! 负责把浮层画到主窗口之外，并把鼠标事件换算回主窗口客户区坐标。
+//!
+//! 启用 `a11y` feature 时，每个原生 HWND 还在首次显示前挂载自己的
+//! `accesskit_windows::SubclassingAdapter`。弹层只暴露快照中对应 id 的子树，
+//! 不复制主窗口语义节点；UIA 动作队列由主线程在 `Window::pump_a11y` 中消费。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -11,14 +15,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, ScreenToClient, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, SetCapture, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsWindow, LoadCursorW,
-    RegisterClassExW, SetWindowPos, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MA_NOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow,
+    LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, GWL_EXSTYLE, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use y901_runtime::{FontConfig, RawEvent};
@@ -26,31 +34,464 @@ use y901_ui::{MouseButton, Rect, RenderCtx, UiTree};
 
 use crate::backend::D3dBackend;
 
-/// `HWND` → owner `HWND`。存 `isize` 是为了让静态表满足 `Send`。
-static OWNERS: Mutex<Option<std::collections::HashMap<isize, isize>>> = Mutex::new(None);
-static CLASS_READY: OnceLock<bool> = OnceLock::new();
+#[cfg(feature = "a11y")]
+use y901_a11y::accesskit::{ActionRequest, TreeUpdate};
+#[cfg(feature = "a11y")]
+use y901_a11y::platform::windows_uia::{AccessKitHwnd, WindowsUia};
+#[cfg(feature = "a11y")]
+use y901_a11y::platform::NodeIdMap;
 
-fn with_owners<R>(f: impl FnOnce(&mut std::collections::HashMap<isize, isize>) -> R) -> R {
+/// 焦点同步失败的性质。
+///
+/// 瞬时错误可以保留表面并在下一次同步重试；永久错误说明表面身份/ownership
+/// 已经失效，继续重试只会让旧 HWND 处于半可信状态，必须丢弃表面并回退。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PopupFocusSyncError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl PopupFocusSyncError {
+    pub(crate) fn is_permanent(&self) -> bool {
+        matches!(self, Self::Permanent(_))
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Transient(message) | Self::Permanent(message) => message,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PopupOwnerEntry {
+    owner: isize,
+    token: u64,
+    keyboard_focused: bool,
+    pointer_grabbed: bool,
+    pointer_buttons_down: u8,
+}
+
+/// `HWND` → owner 与键盘焦点状态。
+///
+/// 焦点事实源仍是 `UiTree.native_popup_stack().focus_owner`；这里只记录该事实
+/// 已成功落实到哪个 OS 弹层，供 `WM_MOUSEACTIVATE` 同步返回结果，避免维护
+/// 第二份可独立改变的焦点策略。
+static OWNERS: Mutex<Option<std::collections::HashMap<isize, PopupOwnerEntry>>> = Mutex::new(None);
+static CLASS_READY: OnceLock<bool> = OnceLock::new();
+/// 每个原生表面唯一。HWND 可以被系统复用，token 不会。
+static NEXT_POPUP_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// 移动/缩放弹层时只改变几何，不让 Windows 顺手调整 z-order。
+const POPUP_SET_RECT_FLAGS: u32 =
+    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+
+/// 扩展样式变更后让非客户区缓存立即重算；焦点切换必须在这次刷新之后进行。
+const POPUP_STYLE_REFRESH_FLAGS: u32 =
+    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+
+fn with_owners<R>(
+    f: impl FnOnce(&mut std::collections::HashMap<isize, PopupOwnerEntry>) -> R,
+) -> R {
     let mut guard = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(std::collections::HashMap::new))
 }
 
-fn register_owner(popup: HWND, owner: HWND) {
+fn next_popup_token() -> u64 {
+    let token = NEXT_POPUP_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if token == 0 {
+        // 只有 u64 回绕才会拿到 0；0 保留为 GWLP_USERDATA 的“未登记”。
+        NEXT_POPUP_TOKEN.fetch_add(1, Ordering::Relaxed)
+    } else {
+        token
+    }
+}
+
+fn register_owner(popup: HWND, owner: HWND, token: u64) {
     with_owners(|m| {
-        m.insert(popup as isize, owner as isize);
+        m.insert(
+            popup as isize,
+            PopupOwnerEntry {
+                owner: owner as isize,
+                token,
+                keyboard_focused: false,
+                pointer_grabbed: false,
+                pointer_buttons_down: 0,
+            },
+        );
     });
 }
 
-fn unregister_owner(popup: HWND) {
-    with_owners(|m| {
-        m.remove(&(popup as isize));
-    });
+/// 只有表项 token 完全匹配时才移除；旧表面 Drop/收口不能误删复用 HWND 的新表项。
+fn unregister_owner_if_token(popup: HWND, token: u64) -> bool {
+    with_owners(|m| match m.get(&(popup as isize)) {
+        Some(entry) if entry.token == token => {
+            m.remove(&(popup as isize));
+            true
+        }
+        _ => false,
+    })
 }
 
-fn owner_of(popup: HWND) -> Option<HWND> {
-    with_owners(|m| m.get(&(popup as isize)).copied())
+fn entry_for(popup: HWND, token: u64) -> Option<PopupOwnerEntry> {
+    with_owners(|m| m.get(&(popup as isize)).copied()).filter(|entry| entry.token == token)
+}
+
+fn window_token(hwnd: HWND) -> u64 {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64 }
+}
+
+fn set_window_token(hwnd: HWND, token: u64) {
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, token as isize);
+    }
+}
+
+/// 同时检查窗口自己的 USERDATA token 与 OWNERS 表项。
+///
+/// `identity_alive()` 还需要 `IsWindow`，这里是所有 raw 改动前的轻量身份
+/// 前置条件；调用方仍必须在 raw 调用后再次检查，因为 `SetWindowPos` 等调用
+/// 可能派发消息，给外部销毁/复用 HWND 留下窗口。
+fn registered_identity(hwnd: HWND, owner: HWND, token: u64) -> bool {
+    token != 0
+        && entry_for(hwnd, token).is_some_and(|entry| entry.owner == owner as isize)
+        && window_token(hwnd) == token
+}
+
+/// 销毁一个仍登记在 OWNERS 中的弹层 HWND。
+///
+/// **顺序很重要**：在 `DestroyWindow` 之前不能先按 token 注销，否则一旦外部
+/// 销毁/复用发生在释放焦点与销毁之间，后续裸 `IsWindow`/`DestroyWindow` 就
+/// 失去了判断新 HWND 是否属于本表面的唯一凭据。成功路径让 `WM_NCDESTROY`
+/// 按 token 注销；只有 `DestroyWindow` 失败且窗口仍存活时才做 token 兜底。
+fn destroy_registered_popup(hwnd: HWND, owner: HWND, token: u64, context: &str) -> bool {
+    if hwnd.is_null() || !registered_identity(hwnd, owner, token) {
+        // 身份已失效时不能对数字 HWND 做任何 raw 销毁操作；这里也不注销
+        // 表项，避免旧对象误删同 HWND 的新表项。
+        return false;
+    }
+    if unsafe { DestroyWindow(hwnd) } != 0 {
+        // `WM_NCDESTROY` 已经按窗口自己的 USERDATA token 注销。
+        return true;
+    }
+
+    let still_alive = unsafe { IsWindow(hwnd) } != 0;
+    if still_alive {
+        let unregistered = unregister_owner_if_token(hwnd, token);
+        eprintln!(
+            "[y901] {context} DestroyWindow 返回失败，窗口仍存活：hwnd=0x{:X} token={token} unregistered={unregistered}",
+            hwnd as isize
+        );
+    }
+    false
+}
+
+/// 只按**当前窗口自己的 USERDATA token** 查 owner。
+///
+/// 不能只按数字 HWND 查表：HWND 被系统复用后，旧表项可能还在（或新窗口
+/// 属于别的 owner），按数字查会把消息路由给错误的主窗口。
+fn owner_for_window(popup: HWND) -> Option<HWND> {
+    let token = window_token(popup);
+    if token == 0 {
+        return None;
+    }
+    entry_for(popup, token)
+        .map(|entry| entry.owner)
         .map(|owner| owner as HWND)
         .filter(|owner| !owner.is_null())
+}
+
+fn registered_keyboard_focused(hwnd: HWND, token: u64, owner: HWND) -> bool {
+    token != 0
+        && entry_for(hwnd, token)
+            .is_some_and(|entry| entry.owner == owner as isize && entry.keyboard_focused)
+}
+
+fn update_keyboard_focus_state(popup: HWND, owner: HWND, token: u64, focused: bool) -> bool {
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return false;
+        };
+        if entry.owner != owner as isize || entry.token != token {
+            return false;
+        }
+        entry.keyboard_focused = focused;
+        true
+    })
+}
+
+fn registered_pointer_grabbed(hwnd: HWND, token: u64, owner: HWND) -> bool {
+    token != 0
+        && entry_for(hwnd, token)
+            .is_some_and(|entry| entry.owner == owner as isize && entry.pointer_grabbed)
+}
+
+fn update_pointer_grab_state(popup: HWND, owner: HWND, token: u64, grabbed: bool) -> bool {
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return false;
+        };
+        if entry.owner != owner as isize || entry.token != token {
+            return false;
+        }
+        entry.pointer_grabbed = grabbed;
+        true
+    })
+}
+
+pub(crate) fn update_pointer_buttons(popup: HWND, owner: HWND, mask: u8, down: bool) -> bool {
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return false;
+        };
+        if entry.owner != owner as isize || entry.token != window_token(popup) {
+            return false;
+        }
+        if down {
+            entry.pointer_buttons_down |= mask;
+        } else {
+            entry.pointer_buttons_down &= !mask;
+        }
+        true
+    })
+}
+
+pub(crate) fn take_pointer_buttons(popup: HWND, owner: HWND) -> u8 {
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return 0;
+        };
+        if entry.owner != owner as isize || entry.token != window_token(popup) {
+            return 0;
+        }
+        std::mem::take(&mut entry.pointer_buttons_down)
+    })
+}
+
+pub(crate) fn add_pointer_buttons(popup: HWND, owner: HWND, mask: u8) -> bool {
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return false;
+        };
+        if entry.owner != owner as isize || entry.token != window_token(popup) {
+            return false;
+        }
+        entry.pointer_buttons_down |= mask;
+        true
+    })
+}
+
+fn registered_pointer_buttons_down(popup: HWND, token: u64, owner: HWND) -> u8 {
+    if token == 0 {
+        return 0;
+    }
+    entry_for(popup, token)
+        .filter(|entry| entry.owner == owner as isize)
+        .map(|entry| entry.pointer_buttons_down)
+        .unwrap_or(0)
+}
+
+pub(crate) fn pointer_buttons(popup: HWND, owner: HWND) -> u8 {
+    let token = window_token(popup);
+    if token == 0 {
+        return 0;
+    }
+    entry_for(popup, token)
+        .filter(|entry| entry.owner == owner as isize)
+        .map(|entry| entry.pointer_buttons_down)
+        .unwrap_or(0)
+}
+
+/// 新激活窗口是否属于本主窗口的 Y901 原生弹层。
+///
+/// 只认 OWNERS 中登记过的直接弹层 HWND；外部应用窗口或未知窗口一律返回
+/// `false`，让主窗口保持原有的失焦关闭语义。
+pub(crate) fn is_popup_owned_by(owner: HWND, candidate: HWND) -> bool {
+    !candidate.is_null() && candidate != owner && owner_for_window(candidate) == Some(owner)
+}
+
+/// `WM_ACTIVATE(WA_INACTIVE)` 的新激活窗口是否仍属于同一输入域。
+///
+/// 主窗口与同 owner 的原生弹层之间切换焦点不需要关闭弹层；`null`、外部
+/// 应用窗口以及其它 owner 的弹层都属于真正失活。
+fn activation_target_is_internal(owner: HWND, next: HWND, next_popup_owner: Option<HWND>) -> bool {
+    !next.is_null() && (next == owner || next_popup_owner == Some(owner))
+}
+
+fn deactivation_target_is_internal(owner: HWND, next: HWND) -> bool {
+    activation_target_is_internal(owner, next, owner_for_window(next))
+}
+
+pub(crate) fn capture_target_is_internal(owner: HWND, next: HWND) -> bool {
+    deactivation_target_is_internal(owner, next)
+}
+
+fn has_no_activate(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    style & WS_EX_NOACTIVATE != 0
+}
+
+fn style_refresh_failure_injected() -> bool {
+    std::env::var_os("Y901_TEST_POPUP_STYLE_REFRESH_FAIL").is_some()
+}
+
+fn popup_create_failure_injected(id: &str) -> bool {
+    std::env::var_os("Y901_TEST_POPUP_CREATE_FAIL").is_some()
+        || std::env::var("Y901_TEST_POPUP_CREATE_FAIL_ID")
+            .ok()
+            .is_some_and(|candidate| candidate == id)
+}
+
+fn popup_set_rect_failure_injected(id: &str) -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    std::env::var("Y901_TEST_POPUP_SET_RECT_FAIL_ID")
+        .ok()
+        .is_some_and(|candidate| candidate == id)
+}
+
+fn popup_render_failure_injected(id: &str) -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    std::env::var("Y901_TEST_POPUP_RENDER_FAIL_ID")
+        .ok()
+        .is_some_and(|candidate| candidate == id)
+}
+
+fn set_focus_failure_injected() -> bool {
+    std::env::var_os("Y901_TEST_POPUP_SET_FOCUS_FAIL").is_some()
+}
+
+fn permanent_focus_failure_injected() -> bool {
+    std::env::var_os("Y901_TEST_POPUP_FOCUS_PERMANENT_FAIL").is_some()
+}
+
+#[cfg(feature = "a11y")]
+fn popup_a11y_failure_injected() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("Y901_TEST_POPUP_A11Y_FAIL").is_some()
+}
+
+fn set_no_activate(
+    hwnd: HWND,
+    owner: HWND,
+    token: u64,
+    enabled: bool,
+) -> Result<(), PopupFocusSyncError> {
+    if !registered_identity(hwnd, owner, token) {
+        return Err(PopupFocusSyncError::Permanent(
+            "更新弹层扩展样式前身份已失效".into(),
+        ));
+    }
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let desired = if enabled {
+        current | WS_EX_NOACTIVATE
+    } else {
+        current & !WS_EX_NOACTIVATE
+    };
+    if desired != current {
+        if !registered_identity(hwnd, owner, token) {
+            return Err(PopupFocusSyncError::Permanent(
+                "写弹层扩展样式前身份已失效".into(),
+            ));
+        }
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
+        }
+        if style_refresh_failure_injected() {
+            // 模拟 SetWindowPos(SWP_FRAMECHANGED) 失败：样式已写入，必须回滚，
+            // 否则会出现“样式改了但非客户区未刷新”的半应用状态。
+            if registered_identity(hwnd, owner, token) {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current as isize);
+                }
+                return Err(PopupFocusSyncError::Transient(
+                    "注入的 SetWindowPos(SWP_FRAMECHANGED) 刷新失败".into(),
+                ));
+            }
+            return Err(PopupFocusSyncError::Permanent(
+                "弹层身份在写入扩展样式后失效，无法安全回滚".into(),
+            ));
+        }
+        let refreshed = unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                POPUP_STYLE_REFRESH_FLAGS,
+            )
+        };
+        if !registered_identity(hwnd, owner, token) {
+            return Err(PopupFocusSyncError::Permanent(
+                "弹层身份在刷新扩展样式期间失效".into(),
+            ));
+        }
+        if refreshed == 0 {
+            // 样式位已经写进窗口，但非客户区刷新失败。回滚到旧值，让下一次
+            // 焦点同步重新走完整的 SetWindowLongPtrW + SWP_FRAMECHANGED。
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current as isize);
+            }
+            return Err(PopupFocusSyncError::Transient(
+                "SetWindowPos(SWP_FRAMECHANGED) 刷新弹层扩展样式失败，暂不切换键盘焦点".into(),
+            ));
+        }
+    }
+    if !registered_identity(hwnd, owner, token) {
+        return Err(PopupFocusSyncError::Permanent(
+            "更新弹层扩展样式后身份已失效".into(),
+        ));
+    }
+    let actual = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (actual & WS_EX_NOACTIVATE != 0) == enabled {
+        Ok(())
+    } else {
+        // 最终读回不一致时尽量恢复旧样式，避免留下“样式已改但没有焦点”的
+        // 半状态；若身份已经失效则不能再碰可能被复用的 HWND。
+        if registered_identity(hwnd, owner, token) {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current as isize);
+            }
+        }
+        Err(PopupFocusSyncError::Transient(format!(
+            "更新弹层 WS_EX_NOACTIVATE 失败：期望 {enabled}，实际 exstyle=0x{actual:08X}"
+        )))
+    }
+}
+
+/// `WM_MOUSEACTIVATE` 的纯决策核心：登记焦点、实际样式、实际焦点三者都
+/// 必须支持“可激活”，不能只信 OWNERS 里的缓存位。
+fn mouse_activation_decision(
+    registered_focused: bool,
+    has_no_activate_style: bool,
+    actual_focus: HWND,
+    popup: HWND,
+) -> bool {
+    registered_focused && !has_no_activate_style && actual_focus == popup
+}
+
+fn effective_keyboard_focused(hwnd: HWND) -> bool {
+    let token = window_token(hwnd);
+    let registered =
+        token != 0 && entry_for(hwnd, token).is_some_and(|entry| entry.keyboard_focused);
+    mouse_activation_decision(
+        registered,
+        has_no_activate(hwnd),
+        unsafe { GetFocus() },
+        hwnd,
+    )
+}
+
+fn mouse_activate_result(focused: bool) -> LRESULT {
+    if focused {
+        MA_ACTIVATE as LRESULT
+    } else {
+        MA_NOACTIVATE as LRESULT
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -121,11 +562,55 @@ unsafe extern "system" fn popup_wndproc(
     match msg {
         WM_NCCREATE => 1,
         WM_GETOBJECT => 0,
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEACTIVATE => mouse_activate_result(effective_keyboard_focused(hwnd)),
+        // 外部 WM_CLOSE（Alt+F4、任务栏关闭、显式 SendMessage）不能交给
+        // DefWindowProc 静默 DestroyWindow：那会让表面在 OWNERS 已注销、
+        // 树却仍认为它打开的状态下消失。这里只请求 owner 关闭原生弹层，
+        // 由 after_frame/tree.close_native_popups 统一收口。
+        WM_CLOSE => {
+            if let Some(owner) = owner_for_window(hwnd) {
+                crate::window::request_native_popup_dismiss(owner);
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if (wparam as u32 & 0xFFFF) == WA_INACTIVE {
+                if let Some(owner) = owner_for_window(hwnd) {
+                    let next_active = lparam as HWND;
+                    if !deactivation_target_is_internal(owner, next_active) {
+                        crate::window::request_native_popup_dismiss(owner);
+                        crate::window::request_pointer_capture_lost(owner);
+                    }
+                }
+            }
+            0
+        }
+        // `WM_ACTIVATEAPP(FALSE)` 是线程整体离开前台时最可靠的通知；主窗口
+        // 与弹层都接收，避免 active window 已经是弹层时主窗口漏掉失焦。
+        WM_ACTIVATEAPP if wparam == 0 => {
+            if let Some(owner) = owner_for_window(hwnd) {
+                crate::window::request_native_popup_dismiss(owner);
+                crate::window::request_pointer_capture_lost(owner);
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR => {
+            if let Some(owner) = owner_for_window(hwnd) {
+                crate::window::dispatch_keyboard_message(owner, msg, wparam, lparam);
+            }
+            0
+        }
+        WM_SYSCHAR => 0,
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+            let Some(owner) = owner_for_window(hwnd) else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            crate::window::dispatch_ime_message(hwnd, owner, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
         | WM_MBUTTONDOWN | WM_MBUTTONUP => {
-            let Some(owner) = owner_of(hwnd) else {
+            let Some(owner) = owner_for_window(hwnd) else {
                 return 0;
             };
             let x = (lparam as u32 & 0xFFFF) as i16 as i32;
@@ -133,9 +618,21 @@ unsafe extern "system" fn popup_wndproc(
             let Some(pt) = local_to_owner(hwnd, owner, x, y) else {
                 return 0;
             };
+            let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+            let up = matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP);
+            if up && !crate::window::pointer_button_is_down(hwnd, owner, msg) {
+                return 0;
+            }
+            crate::window::note_pointer_button(hwnd, owner, msg, down);
+            if down {
+                // 与主窗口同语义：按下即捕获，不能等下一帧树确认
+                // pointer_owner 后才启动 —— 用户可能在首帧前就拖出弹层。
+                SetCapture(hwnd);
+            } else if up && unsafe { GetCapture() } == hwnd {
+                crate::window::release_pointer_capture_intentionally(owner);
+            }
             match msg {
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                    SetCapture(hwnd);
                     crate::window::push(
                         owner,
                         RawEvent::MouseDown {
@@ -147,7 +644,6 @@ unsafe extern "system" fn popup_wndproc(
                     );
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                    ReleaseCapture();
                     crate::window::push(
                         owner,
                         RawEvent::MouseUp {
@@ -170,8 +666,14 @@ unsafe extern "system" fn popup_wndproc(
             }
             0
         }
+        WM_CAPTURECHANGED => {
+            if let Some(owner) = owner_for_window(hwnd) {
+                crate::window::handle_pointer_capture_changed(hwnd, owner, lparam as HWND);
+            }
+            0
+        }
         WM_MOUSEWHEEL => {
-            let Some(owner) = owner_of(hwnd) else {
+            let Some(owner) = owner_for_window(hwnd) else {
                 return 0;
             };
             let Some(pt) = cursor_in_owner(owner) else {
@@ -189,7 +691,7 @@ unsafe extern "system" fn popup_wndproc(
             0
         }
         WM_SETCURSOR => {
-            let Some(owner) = owner_of(hwnd) else {
+            let Some(owner) = owner_for_window(hwnd) else {
                 return 0;
             };
             let Some(pt) = cursor_in_owner(owner) else {
@@ -220,25 +722,59 @@ unsafe extern "system" fn popup_wndproc(
             };
             BeginPaint(hwnd, &mut ps);
             EndPaint(hwnd, &ps);
-            if let Some(owner) = owner_of(hwnd) {
+            if let Some(owner) = owner_for_window(hwnd) {
                 crate::window::request_full_redraw(owner);
             }
             0
         }
         WM_NCDESTROY => {
-            unregister_owner(hwnd);
+            let token = window_token(hwnd);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            if token != 0 {
+                unregister_owner_if_token(hwnd, token);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
+#[cfg(feature = "a11y")]
+#[derive(Default)]
+struct NativePopupA11y {
+    bridge: Option<WindowsUia>,
+    node_ids: NodeIdMap,
+    diagnostic: Option<String>,
+    root_label: Option<String>,
+}
+
+#[cfg(feature = "a11y")]
+fn update_root_label(update: &TreeUpdate) -> Option<String> {
+    let root_id = update.tree.as_ref().map(|tree| tree.root)?;
+    update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == root_id)
+        .and_then(|(_, node)| node.label())
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+}
+
 pub(crate) struct NativePopupSurface {
     hwnd: HWND,
+    /// 本表面唯一的身份 token；所有 OWNERS/Drop/焦点校验都必须同时匹配。
+    token: u64,
+    /// 登记时的主窗口 owner（用于身份校验，不维护第二份焦点事实源）。
+    owner: HWND,
     id: String,
     d3d: Option<D3dBackend>,
     soft: Option<y901_render::soft::SoftBackend>,
     size: (u32, u32),
+    keyboard_focused: bool,
+    #[cfg(feature = "a11y")]
+    a11y: NativePopupA11y,
 }
 
 impl NativePopupSurface {
@@ -251,6 +787,9 @@ impl NativePopupSurface {
         dpi_scale: f32,
         theme: y901_ui::theme::Theme,
     ) -> Result<Self, String> {
+        if popup_create_failure_injected(&id) {
+            return Err(format!("注入的原生弹层创建失败：{id}"));
+        }
         if !popup_class_ready() {
             return Err("RegisterClassExW(Y901PopupSurfaceClass) failed".into());
         }
@@ -260,6 +799,7 @@ impl NativePopupSurface {
         if instance.is_null() {
             return Err("GetModuleHandleW failed".into());
         }
+        let token = next_popup_token();
         let class_name = wide("Y901PopupSurfaceClass");
         let title = wide("");
         let hwnd = unsafe {
@@ -281,7 +821,8 @@ impl NativePopupSurface {
         if hwnd.is_null() {
             return Err("CreateWindowExW(popup) failed".into());
         }
-        register_owner(hwnd, owner);
+        set_window_token(hwnd, token);
+        register_owner(hwnd, owner, token);
 
         let built = (|| -> Result<Self, String> {
             if soft_mode {
@@ -292,10 +833,15 @@ impl NativePopupSurface {
                 soft.set_dpi_scale(dpi_scale);
                 Ok(Self {
                     hwnd,
+                    token,
+                    owner,
                     id,
                     d3d: None,
                     soft: Some(soft),
                     size: (w, h),
+                    keyboard_focused: false,
+                    #[cfg(feature = "a11y")]
+                    a11y: NativePopupA11y::default(),
                 })
             } else {
                 let mut d3d = unsafe { D3dBackend::new(hwnd, w, h, theme, &font) }
@@ -303,23 +849,29 @@ impl NativePopupSurface {
                 d3d.set_dpi_scale(dpi_scale);
                 Ok(Self {
                     hwnd,
+                    token,
+                    owner,
                     id,
                     d3d: Some(d3d),
                     soft: None,
                     size: (w, h),
+                    keyboard_focused: false,
+                    #[cfg(feature = "a11y")]
+                    a11y: NativePopupA11y::default(),
                 })
             }
         })();
         match built {
             Ok(mut surface) => {
+                #[cfg(feature = "a11y")]
+                surface.attach_a11y();
                 surface.show_at(owner, rect)?;
                 Ok(surface)
             }
             Err(e) => {
-                unregister_owner(hwnd);
-                unsafe {
-                    DestroyWindow(hwnd);
-                }
+                // 仍然保持 OWNERS 身份直到 DestroyWindow 进入 WM_NCDESTROY；
+                // 失败路径在 helper 内按 token 收口并输出诊断。
+                let _ = destroy_registered_popup(hwnd, owner, token, "弹层构造失败清理");
                 Err(e)
             }
         }
@@ -333,7 +885,338 @@ impl NativePopupSurface {
         self.hwnd
     }
 
+    pub(crate) fn token_for_test(&self) -> u64 {
+        self.token
+    }
+
+    /// 在窗口第一次显示前挂独立 UIA 根。
+    ///
+    /// 失败只记录在表面诊断里，不改变弹层创建结果；主窗口推送仍会保留该
+    /// popup 子树，作为无障碍降级路径。
+    #[cfg(feature = "a11y")]
+    fn attach_a11y(&mut self) {
+        if popup_a11y_failure_injected() {
+            self.a11y.diagnostic = Some("注入的原生弹层 UIA 挂载失败".to_string());
+        } else {
+            match WindowsUia::try_new(AccessKitHwnd(self.hwnd)) {
+                Ok(bridge) => self.a11y.bridge = Some(bridge),
+                Err(error) => self.a11y.diagnostic = Some(error),
+            }
+        }
+        if let Some(error) = self.a11y.diagnostic.as_deref() {
+            eprintln!(
+                "[y901] 原生弹层 {} 的 UIA 根不可用（表面继续运行）：{error}",
+                self.id
+            );
+        }
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_active(&self) -> bool {
+        self.a11y.bridge.is_some() && self.identity_alive()
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn push_a11y(&mut self, update: TreeUpdate, node_ids: NodeIdMap) -> bool {
+        if !self.a11y_active() {
+            return false;
+        }
+        let root_label = update_root_label(&update);
+        let Some(bridge) = self.a11y.bridge.as_mut() else {
+            return false;
+        };
+        bridge.push(update);
+        self.a11y.node_ids = node_ids;
+        self.a11y.root_label = root_label;
+        true
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn take_a11y_actions(&mut self) -> Vec<ActionRequest> {
+        if !self.a11y_active() {
+            return Vec::new();
+        }
+        let Some(bridge) = self.a11y.bridge.as_mut() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        while let Some(request) = bridge.poll_action() {
+            actions.push(request);
+        }
+        actions
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_node_ids(&self) -> Option<&NodeIdMap> {
+        self.a11y_active().then_some(&self.a11y.node_ids)
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_has_node(&self, y901_id: &str) -> bool {
+        self.a11y_node_ids()
+            .is_some_and(|map| map.accesskit_of(y901_id).is_some())
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_root_label_for_test(&self) -> Option<&str> {
+        self.a11y.root_label.as_deref()
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_diagnostic_for_test(&self) -> Option<&str> {
+        self.a11y.diagnostic.as_deref()
+    }
+
+    #[cfg(feature = "a11y")]
+    fn release_a11y_before_destroy(&mut self) {
+        if let Some(bridge) = self.a11y.bridge.take() {
+            bridge.shutdown();
+        }
+        self.a11y.node_ids = NodeIdMap::default();
+        self.a11y.root_label = None;
+    }
+
+    /// 表面是否仍由本 token/owner 唯一拥有。
+    ///
+    /// 不能只信 `IsWindow`：外部销毁后 HWND 可能被系统复用给新窗口，
+    /// `IsWindow` 会返回真但已经不属于本表面。
+    pub(crate) fn identity_alive(&self) -> bool {
+        !self.hwnd.is_null()
+            && !self.owner.is_null()
+            && entry_for(self.hwnd, self.token)
+                .is_some_and(|entry| entry.owner == self.owner as isize)
+            && window_token(self.hwnd) == self.token
+            && unsafe { IsWindow(self.hwnd) } != 0
+    }
+
+    /// 永久失败时同步清掉两侧缓存，避免留下 `keyboard_focused=true`
+    /// 但实际没有焦点的半状态。
+    fn permanent_focus_error(&mut self, message: impl Into<String>) -> PopupFocusSyncError {
+        self.keyboard_focused = false;
+        let _ = update_keyboard_focus_state(self.hwnd, self.owner, self.token, false);
+        PopupFocusSyncError::Permanent(message.into())
+    }
+
+    /// 瞬时失败后升级为永久：身份已丢失时重试没有意义。
+    fn retry_or_permanent(&mut self, error: PopupFocusSyncError) -> PopupFocusSyncError {
+        if self.identity_alive() {
+            error
+        } else {
+            self.permanent_focus_error(format!("弹层身份在焦点同步期间失效：{}", error.message()))
+        }
+    }
+
+    /// 让 OS 键盘焦点跟随树发布的 `NativePopupStack.focus_owner`。
+    ///
+    /// 幂等：已处于目标状态时不重复改样式或抢焦点。释放焦点时只有当前焦点
+    /// 仍在该弹层上才回给主窗口，绝不把外部应用的前台焦点抢走。
+    ///
+    /// 错误分为瞬时可重试与永久失效（HWND/token/owner 不匹配）。永久错误
+    /// 绝不能每帧保留表面重试，调用方必须丢弃表面并回退/重建。
+    pub(crate) fn set_keyboard_focused(
+        &mut self,
+        owner: HWND,
+        focused: bool,
+    ) -> Result<(), PopupFocusSyncError> {
+        if self.hwnd.is_null()
+            || !registered_identity(self.hwnd, self.owner, self.token)
+            || unsafe { IsWindow(self.hwnd) } == 0
+        {
+            return Err(self.permanent_focus_error("原生弹层 HWND 已失效，无法同步键盘焦点"));
+        }
+        if owner != self.owner {
+            return Err(self.permanent_focus_error("原生弹层 owner 参数与登记身份不一致"));
+        }
+        match entry_for(self.hwnd, self.token) {
+            Some(entry) if entry.owner == owner as isize => {}
+            Some(_) => {
+                return Err(
+                    self.permanent_focus_error("原生弹层 ownership 已变化，拒绝同步键盘焦点")
+                )
+            }
+            None => return Err(self.permanent_focus_error("原生弹层未登记 owner 或 token 已过期")),
+        }
+        if permanent_focus_failure_injected() {
+            return Err(self.permanent_focus_error("注入的永久焦点同步失败"));
+        }
+
+        if focused {
+            let focus_is_popup = unsafe { GetFocus() } == self.hwnd;
+            if self.keyboard_focused
+                && focus_is_popup
+                && !has_no_activate(self.hwnd)
+                && registered_keyboard_focused(self.hwnd, self.token, owner)
+            {
+                return Ok(());
+            }
+            if let Err(err) = set_no_activate(self.hwnd, owner, self.token, false) {
+                self.keyboard_focused = false;
+                let _ = update_keyboard_focus_state(self.hwnd, owner, self.token, false);
+                return Err(self.retry_or_permanent(err));
+            }
+            if set_focus_failure_injected() {
+                let restore = set_no_activate(self.hwnd, owner, self.token, true);
+                self.keyboard_focused = false;
+                let _ = update_keyboard_focus_state(self.hwnd, owner, self.token, false);
+                return Err(PopupFocusSyncError::Transient(match restore {
+                    Ok(()) => "注入的 SetFocus(原生弹层) 失败".into(),
+                    Err(err) => format!(
+                        "注入的 SetFocus 失败，且恢复 NOACTIVATE 失败：{}",
+                        err.message()
+                    ),
+                }));
+            }
+            unsafe {
+                SetFocus(self.hwnd);
+            }
+            if unsafe { GetFocus() } != self.hwnd {
+                let restore = set_no_activate(self.hwnd, owner, self.token, true);
+                self.keyboard_focused = false;
+                let _ = update_keyboard_focus_state(self.hwnd, owner, self.token, false);
+                let error = PopupFocusSyncError::Transient(match restore {
+                    Ok(()) => "SetFocus(原生弹层) 失败".into(),
+                    Err(err) => format!(
+                        "SetFocus(原生弹层) 失败，且恢复 NOACTIVATE 失败：{}",
+                        err.message()
+                    ),
+                });
+                return Err(self.retry_or_permanent(error));
+            }
+            self.keyboard_focused = true;
+            if !update_keyboard_focus_state(self.hwnd, owner, self.token, true) {
+                // 实际焦点已经在本窗口，但 OWNERS 身份已失效；不能把半状态
+                // 报成成功，也不能把焦点留给一个不再受控的 HWND。
+                self.keyboard_focused = false;
+                let _ = set_no_activate(self.hwnd, owner, self.token, true);
+                return Err(self.permanent_focus_error("原生弹层 owner/token 在同步焦点期间消失"));
+            }
+            return Ok(());
+        }
+
+        if let Err(err) = set_no_activate(self.hwnd, owner, self.token, true) {
+            self.keyboard_focused = false;
+            let _ = update_keyboard_focus_state(self.hwnd, owner, self.token, false);
+            return Err(self.retry_or_permanent(err));
+        }
+        self.keyboard_focused = false;
+        if !update_keyboard_focus_state(self.hwnd, owner, self.token, false) {
+            return Err(self.permanent_focus_error("原生弹层 owner/token 在释放焦点期间消失"));
+        }
+        // 样式恢复后再看实际焦点：如果样式切换已经让焦点离开弹层，绝不能
+        // 再调用 SetFocus(owner) 抢走外部应用/其他窗口的焦点。
+        let had_focus = unsafe { GetFocus() } == self.hwnd;
+        if !had_focus {
+            return Ok(());
+        }
+        if unsafe { IsWindow(owner) } == 0 {
+            return Err(self.permanent_focus_error("主窗口 HWND 已失效，无法归还弹层键盘焦点"));
+        }
+        unsafe {
+            SetFocus(owner);
+        }
+        if unsafe { GetFocus() } != owner {
+            return Err(self.retry_or_permanent(PopupFocusSyncError::Transient(
+                "SetFocus(主窗口) 归还弹层焦点失败".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn keyboard_focused_for_test(&self) -> bool {
+        self.keyboard_focused
+    }
+
+    /// 只有树发布的 `pointer_owner` 对应表面才允许在鼠标按下时抓取指针。
+    pub(crate) fn set_pointer_capture_enabled(
+        &mut self,
+        owner: HWND,
+        enabled: bool,
+    ) -> Result<(), PopupFocusSyncError> {
+        if owner != self.owner
+            || !registered_identity(self.hwnd, self.owner, self.token)
+            || unsafe { IsWindow(self.hwnd) } == 0
+        {
+            return Err(PopupFocusSyncError::Permanent(
+                "原生弹层身份已失效，无法同步指针抓取所有权".into(),
+            ));
+        }
+        let was_enabled = registered_pointer_grabbed(self.hwnd, self.token, owner);
+        if !update_pointer_grab_state(self.hwnd, owner, self.token, enabled) {
+            return Err(PopupFocusSyncError::Permanent(
+                "原生弹层 owner/token 在同步指针抓取期间消失".into(),
+            ));
+        }
+        let buttons_down = registered_pointer_buttons_down(self.hwnd, self.token, owner);
+        if enabled {
+            // 首帧同步前用户可能已经按住并拖出弹层。树确认 pointer_owner
+            // 后补一次 SetCapture，保证后续 Move/Up 不会落到桌面上。
+            if buttons_down != 0 && unsafe { GetCapture() } != self.hwnd {
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+        } else if unsafe { GetCapture() } == self.hwnd && (was_enabled || buttons_down == 0) {
+            // 普通点击在树里没有持久 capture：保持 OS 捕获到 MouseUp，
+            // 不能在首帧渲染时提前释放。只有树确实撤回授权，或按键已全部
+            // 松开，才由后端主动释放。
+            crate::window::release_pointer_capture_intentionally(owner);
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn pointer_grabbed_for_test(&self) -> bool {
+        registered_pointer_grabbed(self.hwnd, self.token, self.owner)
+    }
+
+    /// 显式把表面插到 owned popup 组的指定位置之后。
+    ///
+    /// 几何更新使用 `SWP_NOZORDER`；本方法只负责快照层序变化后的 restack，
+    /// 由调用方从底到顶以 `HWND_TOP, 前一层, ...` 串成相对链，避免每帧
+    /// 扰动 z-order，也避免依赖窗口创建顺序。
+    pub(crate) fn restack_after(&self, owner: HWND, insert_after: HWND) -> Result<(), String> {
+        if owner != self.owner || !self.identity_alive() {
+            return Err(format!(
+                "原生弹层身份已失效，拒绝 restack：hwnd=0x{:X} token={}",
+                self.hwnd as isize, self.token
+            ));
+        }
+        let ok = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "SetWindowPos(popup restack) failed: hwnd=0x{:X} token={}",
+                self.hwnd as isize, self.token
+            ));
+        }
+        if !self.identity_alive() {
+            return Err(format!(
+                "原生弹层身份在 restack 期间失效：hwnd=0x{:X} token={}",
+                self.hwnd as isize, self.token
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_rect(&mut self, owner: HWND, rect: Rect) -> Result<(), String> {
+        if owner != self.owner || !self.identity_alive() {
+            return Err(format!(
+                "原生弹层身份已失效，拒绝移动：hwnd=0x{:X} token={}",
+                self.hwnd as isize, self.token
+            ));
+        }
+        if popup_set_rect_failure_injected(&self.id) {
+            return Err(format!("注入的原生弹层几何更新失败：{}", self.id));
+        }
         self.show_at(owner, rect)
     }
 
@@ -367,7 +1250,7 @@ impl NativePopupSurface {
                 y,
                 w as i32,
                 h as i32,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                POPUP_SET_RECT_FLAGS,
             )
         };
         if ok == 0 {
@@ -377,6 +1260,15 @@ impl NativePopupSurface {
     }
 
     pub(crate) fn render(&mut self, tree: &mut UiTree) -> Result<(), String> {
+        if !self.identity_alive() {
+            return Err(format!(
+                "原生弹层身份已失效，拒绝渲染：hwnd=0x{:X} token={}",
+                self.hwnd as isize, self.token
+            ));
+        }
+        if popup_render_failure_injected(&self.id) {
+            return Err(format!("注入的原生弹层渲染失败：{}", self.id));
+        }
         let (w, h) = self.size;
         if let Some(d3d) = self.d3d.as_mut() {
             d3d.begin();
@@ -393,7 +1285,8 @@ impl NativePopupSurface {
             if !tree.render_native_popup(&self.id, soft) {
                 return Err(format!("native popup not renderable: {}", self.id));
             }
-            crate::window::gdi_present(self.hwnd, soft.pixels(), soft.width(), soft.height());
+            crate::window::gdi_present(self.hwnd, soft.pixels(), soft.width(), soft.height())
+                .map_err(|err| format!("原生弹层 GDI 上屏失败：{err}"))?;
             return Ok(());
         }
         Err("native popup has no renderer".into())
@@ -402,13 +1295,161 @@ impl NativePopupSurface {
 
 impl Drop for NativePopupSurface {
     fn drop(&mut self) {
-        self.d3d = None;
-        self.soft = None;
-        unregister_owner(self.hwnd);
-        unsafe {
-            if IsWindow(self.hwnd) != 0 {
-                DestroyWindow(self.hwnd);
+        // 只有表项仍是本 token/owner 时才能触碰 HWND。外部 DestroyWindow
+        // 后 HWND 可能被系统复用给新窗口：旧 Drop 绝不能 unregister、
+        // SetFocus 或 Destroy 那个新窗口。
+        if self.identity_alive() {
+            if unsafe { GetCapture() } == self.hwnd {
+                crate::window::release_pointer_capture_intentionally(self.owner);
+            }
+            let _ = self.set_keyboard_focused(self.owner, false);
+            // 释放焦点期间 `SetWindowPos`/`SetFocus` 可能派发消息，外部
+            // 销毁/复用仍可能发生；销毁前必须重新确认身份，且不能提前
+            // unregister（WM_NCDESTROY 才是成功销毁的注销点）。
+            if self.identity_alive() {
+                #[cfg(feature = "a11y")]
+                self.release_a11y_before_destroy();
+                let _ = destroy_registered_popup(self.hwnd, self.owner, self.token, "弹层 Drop");
             }
         }
+        self.d3d = None;
+        self.soft = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        activation_target_is_internal, destroy_registered_popup, entry_for, mouse_activate_result,
+        mouse_activation_decision, next_popup_token, register_owner, unregister_owner_if_token,
+        with_owners, POPUP_SET_RECT_FLAGS, POPUP_STYLE_REFRESH_FLAGS,
+    };
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    };
+
+    static OWNER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_owner_identity() -> (HWND, HWND, u64, u64) {
+        let owner = 0x1001usize as HWND;
+        let popup = 0xDEAD_BEEFusize as HWND;
+        (owner, popup, next_popup_token(), next_popup_token())
+    }
+
+    #[test]
+    fn popup_set_rect_flags_keep_z_order_stable() {
+        assert_eq!(
+            POPUP_SET_RECT_FLAGS & SWP_NOZORDER,
+            SWP_NOZORDER,
+            "移动/缩放原生弹层必须带 SWP_NOZORDER，不能隐式改变相对 z-order"
+        );
+        assert_eq!(POPUP_SET_RECT_FLAGS & SWP_NOACTIVATE, SWP_NOACTIVATE);
+        assert_eq!(POPUP_SET_RECT_FLAGS & SWP_NOOWNERZORDER, SWP_NOOWNERZORDER);
+        assert_eq!(POPUP_SET_RECT_FLAGS & SWP_SHOWWINDOW, SWP_SHOWWINDOW);
+    }
+
+    #[test]
+    fn mouse_activation_tracks_keyboard_focus() {
+        assert_eq!(
+            mouse_activate_result(true) as u32,
+            MA_ACTIVATE,
+            "获得键盘所有权的弹层应允许鼠标激活"
+        );
+        assert_eq!(
+            mouse_activate_result(false) as u32,
+            MA_NOACTIVATE,
+            "无键盘所有权的 Tooltip 类弹层不得抢焦点"
+        );
+    }
+
+    #[test]
+    fn popup_deactivation_ignores_only_same_owner_windows() {
+        let owner = 1usize as HWND;
+        let sibling_popup = 2usize as HWND;
+        let external = 3usize as HWND;
+        let other_owner_popup = 4usize as HWND;
+
+        assert!(
+            activation_target_is_internal(owner, owner, None),
+            "弹层失焦给主窗口属于内部焦点转移"
+        );
+        assert!(
+            activation_target_is_internal(owner, sibling_popup, Some(owner)),
+            "同 owner 的已登记弹层属于内部焦点转移"
+        );
+        assert!(
+            !activation_target_is_internal(owner, external, None),
+            "外部窗口必须触发 dismiss"
+        );
+        assert!(
+            !activation_target_is_internal(owner, other_owner_popup, Some(external)),
+            "其它 owner 的弹层不能让当前 owner 保持打开"
+        );
+        assert!(
+            !activation_target_is_internal(owner, std::ptr::null_mut(), None),
+            "空 next 表示没有内部接管者，必须按失活处理"
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_style_change_refreshes_nonclient_frame_first() {
+        assert_eq!(
+            POPUP_STYLE_REFRESH_FLAGS & SWP_FRAMECHANGED,
+            SWP_FRAMECHANGED,
+            "GWL_EXSTYLE 变更后必须用 SWP_FRAMECHANGED 让非客户区缓存立即生效"
+        );
+        assert_eq!(POPUP_STYLE_REFRESH_FLAGS & SWP_NOMOVE, SWP_NOMOVE);
+        assert_eq!(POPUP_STYLE_REFRESH_FLAGS & SWP_NOSIZE, SWP_NOSIZE);
+        assert_eq!(POPUP_STYLE_REFRESH_FLAGS & SWP_NOZORDER, SWP_NOZORDER);
+        assert_eq!(POPUP_STYLE_REFRESH_FLAGS & SWP_NOACTIVATE, SWP_NOACTIVATE);
+    }
+
+    #[test]
+    fn owner_registry_is_token_scoped_and_old_unregister_is_a_noop() {
+        let _guard = OWNER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_owners(|m| m.clear());
+        let (owner, popup, old_token, new_token) = test_owner_identity();
+
+        register_owner(popup, owner, old_token);
+        assert_eq!(
+            entry_for(popup, old_token).map(|entry| entry.owner),
+            Some(owner as isize)
+        );
+
+        // 同一 HWND 的系统复用/新表面登记：旧 token 的任何注销都必须失效。
+        register_owner(popup, owner, new_token);
+        assert!(!unregister_owner_if_token(popup, old_token));
+        assert!(entry_for(popup, new_token).is_some());
+
+        // 老对象走销毁收口时，身份不匹配就不得碰新表项；即使 fake HWND
+        // 本身没有被系统创建，这个分支也只能停留在 registry 层。
+        assert!(!destroy_registered_popup(
+            popup,
+            owner,
+            old_token,
+            "token 复用测试"
+        ));
+        assert!(entry_for(popup, new_token).is_some());
+        assert!(unregister_owner_if_token(popup, new_token));
+        with_owners(|m| m.clear());
+    }
+
+    #[test]
+    fn mouse_activation_requires_registered_style_and_actual_focus() {
+        let popup = 0x2002usize as HWND;
+        let other = 0x3003usize as HWND;
+        assert!(mouse_activation_decision(true, false, popup, popup));
+        assert!(
+            !mouse_activation_decision(true, true, popup, popup),
+            "OWNERS 缓存为真但实际仍带 NOACTIVATE 时必须拒绝激活"
+        );
+        assert!(
+            !mouse_activation_decision(true, false, other, popup),
+            "实际焦点不在弹层时不能返回 MA_ACTIVATE"
+        );
+        assert!(!mouse_activation_decision(false, false, popup, popup));
     }
 }

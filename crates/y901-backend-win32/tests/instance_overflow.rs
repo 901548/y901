@@ -30,13 +30,13 @@ static D3D_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn skip(reason: &str) {
     use std::io::Write as _;
     let path = std::env::temp_dir().join("y901-test-skips.txt");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
-        let _ = writeln!(f, "SKIP: instance_overflow {reason}");
-    }
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "SKIP[GPU]: instance_overflow {reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
     eprintln!("[instance-overflow] 跳过：{reason}");
 }
 
@@ -149,7 +149,8 @@ fn capacity_for_rounds_up_to_powers_of_two() {
 /// 串行地在**同一个窗口**里做两段检查，既满足约定也不牺牲覆盖面。
 ///
 /// **默认 `#[ignore]`**：CI 的 windows runner 没有 GPU，`Window::create` 直接失败，
-/// 本用例只会 SKIP；真正有意义的执行需要一台有 D3D11 设备的机器
+/// 此时写入 SKIP marker 后返回；完整 `--include-ignored` 轮默认把 SKIP 判为失败，
+/// 只有 `-SkipGpu` 才容忍。真正有意义的执行需要一台有 D3D11 设备的机器
 /// （`cargo test -p y901-backend-win32 --test instance_overflow -- --ignored`）。
 ///
 /// **2026-11-27 更新**：WARP 上原本会 `STATUS_HEAP_CORRUPTION`（0xc0000374）的那个

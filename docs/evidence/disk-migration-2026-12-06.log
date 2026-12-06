@@ -1,0 +1,21 @@
+Y901 build-output migration evidence
+Date: 2026-12-06 (Asia/Shanghai)
+
+Policy:
+- Build and temporary output must stay under F:\Y901\target*.
+- Use CARGO_TARGET_DIR=F:\Y901\target and TEMP=TMP=F:\Y901\target\tmp.
+- H:\backup is the archival location for build-output trees moved off C: and D:.
+
+Moved build-output trees:
+- C:\Y901-target -> H:\backup\Y901-target-C
+  FILES=23758 BYTES=5664386227 MiB=5401.98 GiB=5.28
+- D:\Y901-target -> H:\backup\Y901-target-D
+  FILES=47134 BYTES=13973839878 MiB=13326.49 GiB=13.01
+
+Verification:
+- C_SOURCE_EXISTS=False
+- D_SOURCE_EXISTS=False
+- H_FREE_GIB=75.08
+- H_TOTAL_GIB=116.21
+
+Source code and repository evidence under F:\Y901 were not moved by this operation.

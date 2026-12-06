@@ -7,3 +7,12 @@
 # 预算 = 基线的 ~2.1 倍：允许正常增长，但一超标就说明有东西明显不对。
 budget=1048576
 baseline=489759
+#
+# 口径 2：用户实际下载的 wasm-bindgen bundle（www/pkg*）。
+# 它们与 release cdylib 不是同一条链接/打包路径，不能共用上面的 1 MiB 预算。
+# 本次预算检查实测（2026-12-06 M5-A 后磁盘产物）：pkg=1,210,753；pkg-a11y=1,433,796；
+# pkg-shaping=1,873,569；pkg-webgl=1,302,167。
+bundle_budget_default=1310720
+bundle_budget_a11y=1572864
+bundle_budget_shaping=2097152
+bundle_budget_webgl=1310720

@@ -11,9 +11,11 @@ mod engine;
 mod flatten;
 mod raster;
 
-pub use engine::MyFontEngine;
+pub use engine::{is_supported_font_data, MyFontEngine};
 pub use flatten::{flatten_glyph, Line};
 pub use raster::{rasterize, Coverage};
+
+use crate::font::GlyphCoverage;
 
 /// 一个光栅化好的字形。
 #[derive(Clone, Debug)]
@@ -178,6 +180,31 @@ pub fn glyph_id_of(font_data: &[u8], ch: char) -> Option<u16> {
     resolve_gid(&face, ch).map(|g| g.0)
 }
 
+/// **单字体面的覆盖分类**（不含回退链）。
+///
+/// 与 [`glyph_id_of`] 同源：先查直接 cmap，再查缺字替身表。
+/// 字体解析失败或两种路径都没有字形时返回 [`GlyphCoverage::Missing`]。
+pub(crate) fn glyph_coverage_of(font_data: &[u8], ch: char) -> GlyphCoverage {
+    let Ok(face) = ttf_parser::Face::parse(font_data, 0) else {
+        return GlyphCoverage::Missing;
+    };
+    classify_glyph_coverage(|candidate| face.glyph_index(candidate).is_some(), ch)
+}
+
+/// 用“字符是否有字形”的闭包对覆盖情况分类。
+///
+/// 抽出来是为了让“直接覆盖 / 替身覆盖 / 完全缺失”三态可以在**不依赖本机
+/// 字体集合**的情况下单测；真实字体路径仍由 [`glyph_coverage_of`] 调用。
+pub(crate) fn classify_glyph_coverage(has_glyph: impl Fn(char) -> bool, ch: char) -> GlyphCoverage {
+    if has_glyph(ch) {
+        return GlyphCoverage::Present;
+    }
+    match crate::font_fallback::substitute(ch) {
+        Some(replacement) if has_glyph(replacement) => GlyphCoverage::Substituted { replacement },
+        _ => GlyphCoverage::Missing,
+    }
+}
+
 /// 解析字符对应的字形 id（缺字时走替身表）。
 fn resolve_gid(face: &ttf_parser::Face<'_>, ch: char) -> Option<ttf_parser::GlyphId> {
     match face.glyph_index(ch) {
@@ -214,9 +241,15 @@ fn rasterize_resolved(
     phase: u8,
 ) -> Option<GlyphBitmap> {
     // 26.6：先用 f32 算到像素，再转 i32 定点（四舍五入，避免截断偏差）
-    let (lines, advance) = flatten::flatten_glyph(face, gid, scale)?;
+    let size_px = scale * f32::from(face.units_per_em());
+    let (lines, advance) = match flatten::flatten_glyph(face, gid, scale) {
+        Some(v) => v,
+        None => return rasterize_bitmap_glyph(face, gid, size_px, phase),
+    };
     if lines.is_empty() {
-        return None;
+        // 颜色 emoji（CBDT/COLR/sbix）没有可展平的轮廓，但可能有内嵌位图。
+        // 先走位图路径；空格等既无轮廓也无位图的字形仍返回 None。
+        return rasterize_bitmap_glyph(face, gid, size_px, phase);
     }
 
     // 包围盒（含 1px 留边，保证抗锯不被裁）
@@ -276,6 +309,209 @@ fn rasterize_resolved(
         advance: advance * scale,
         coverage: flip_rows(&cov.0, width as usize, height as usize),
     })
+}
+
+/// 把字体里的**内嵌位图字形**（CBDT/CBLC、sbix、EBLC/EBDT）转成覆盖度位图。
+///
+/// 为什么需要：Linux 的 NotoColorEmoji 只有 CBDT/PNG 位图，没有轮廓；
+/// `flatten_glyph` 拿不到任何线段，若直接返回 `None` 就会把整串 emoji 画成空白。
+/// ttf-parser 已负责选 strike 与解析 CBDT 头，这里只负责解码 PNG/BGRA、
+/// 装箱到 alpha 覆盖度并缩放到目标字号。颜色位图暂按 alpha 单通道渲染
+/// （图集目前没有颜色通道）；至少不再出现 tofu。
+fn rasterize_bitmap_glyph(
+    face: &ttf_parser::Face<'_>,
+    gid: ttf_parser::GlyphId,
+    size_px: f32,
+    phase: u8,
+) -> Option<GlyphBitmap> {
+    let ppem = size_px.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+    let image = face.glyph_raster_image(gid, ppem)?;
+    if image.width == 0 || image.height == 0 || image.pixels_per_em == 0 {
+        return None;
+    }
+
+    let src_w = usize::from(image.width);
+    let src_h = usize::from(image.height);
+    let scale = size_px / f32::from(image.pixels_per_em);
+    let out_w = (f32::from(image.width) * scale).round().max(1.0) as u32;
+    let out_h = (f32::from(image.height) * scale).round().max(1.0) as u32;
+    if out_w > MAX_GLYPH_DIM || out_h > MAX_GLYPH_DIM || !raster::area_is_safe(out_w, out_h) {
+        eprintln!(
+            "[y901] 位图字形尺寸异常，已拒绝光栅化: {}x{} (字体坐标可能损坏)",
+            out_w, out_h
+        );
+        return None;
+    }
+
+    let coverage = decode_raster_coverage(&image, src_w, src_h)?;
+    let coverage = resize_coverage(&coverage, src_w, src_h, out_w as usize, out_h as usize);
+
+    // rustybuzz 对同一张位图的 extents 计算是
+    //   y_bearing = (img.y + img.height) * scale
+    // 因此 img.y 是位图**底边**相对基线的 y（向上为正），与 GlyphBitmap::bearing_y
+    // 的含义一致，不能再减一次 height。
+    let bearing_x = (f32::from(image.x) * scale + f32::from(phase & 3) * 0.25).round() as i32;
+    let bearing_y = (f32::from(image.y) * scale).round() as i32;
+    let advance = face
+        .glyph_hor_advance(gid)
+        .map(|a| f32::from(a) * size_px / f32::from(face.units_per_em()))
+        .unwrap_or(f32::from(image.width) * scale);
+
+    Some(GlyphBitmap {
+        width: out_w,
+        height: out_h,
+        bearing_x,
+        bearing_y,
+        advance,
+        coverage,
+    })
+}
+
+/// 解码一张 `RasterGlyphImage` 为自上而下的 alpha 覆盖度。
+fn decode_raster_coverage(
+    image: &ttf_parser::RasterGlyphImage<'_>,
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    let pixels = match image.format {
+        ttf_parser::RasterImageFormat::PNG => decode_png_coverage(image.data, width, height)?,
+        ttf_parser::RasterImageFormat::BitmapPremulBgra32 => {
+            let data = image.data;
+            if data.len() < width * height * 4 {
+                return None;
+            }
+            let mut out = vec![0u8; width * height];
+            for (i, px) in data.chunks_exact(4).enumerate() {
+                out[i] = px[3];
+            }
+            out
+        }
+        ttf_parser::RasterImageFormat::BitmapGray8 => {
+            if image.data.len() < width * height {
+                return None;
+            }
+            image.data[..width * height].to_vec()
+        }
+        format => unpack_bitmap_bits(image.data, width, height, format)?,
+    };
+    Some(pixels)
+}
+
+/// 解码 CBDT/PNG 的 alpha。`normalize_to_color8()` 会把调色板/16 位样本
+/// 展开成 8 位 RGB(A)，因此这里只需要处理四种常规通道。
+fn decode_png_coverage(data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if usize::try_from(info.width).ok()? != width || usize::try_from(info.height).ok()? != height {
+        return None;
+    }
+    let raw = &buf[..info.buffer_size()];
+    let count = width.checked_mul(height)?;
+    let mut out = vec![0u8; count];
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for (i, px) in raw.chunks_exact(4).take(count).enumerate() {
+                out[i] = px[3];
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for (i, px) in raw.chunks_exact(2).take(count).enumerate() {
+                out[i] = px[1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            out.copy_from_slice(&raw[..count]);
+        }
+        png::ColorType::Rgb => {
+            for (i, px) in raw.chunks_exact(3).take(count).enumerate() {
+                let min = px[0].min(px[1]).min(px[2]);
+                out[i] = 255 - min;
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    Some(out)
+}
+
+/// 解包 1/2/4 位灰度或单色位图（按行对齐或紧凑两种布局）。
+fn unpack_bitmap_bits(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    format: ttf_parser::RasterImageFormat,
+) -> Option<Vec<u8>> {
+    use ttf_parser::RasterImageFormat as F;
+    let (bits, packed, mono) = match format {
+        F::BitmapMono => (1u8, false, true),
+        F::BitmapMonoPacked => (1u8, true, true),
+        F::BitmapGray2 => (2, false, false),
+        F::BitmapGray2Packed => (2, true, false),
+        F::BitmapGray4 => (4, false, false),
+        F::BitmapGray4Packed => (4, true, false),
+        _ => return None,
+    };
+    let row_bits = width.checked_mul(usize::from(bits))?;
+    let row_bytes = row_bits.checked_add(7)? / 8;
+    if data.len() < row_bytes.checked_mul(height)? {
+        return None;
+    }
+    let mut out = vec![0u8; width.checked_mul(height)?];
+    let max = (1u16 << bits) - 1;
+    let mask = max as u8;
+    for y in 0..height {
+        for x in 0..width {
+            // byte-aligned 布局每行从字节边界开始；packed 布局把所有行位流
+            // 连续排在一起，行首不一定落在字节边界。
+            let bit = if packed {
+                y.checked_mul(row_bits)? + x * usize::from(bits)
+            } else {
+                y.checked_mul(row_bytes)? * 8 + x * usize::from(bits)
+            };
+            let byte = data.get(bit / 8)?;
+            let shift = 8 - usize::from(bits) - (bit % 8);
+            let value = u16::from((*byte >> shift) & mask);
+            out[y * width + x] = if mono {
+                if value == 1 {
+                    255
+                } else {
+                    0
+                }
+            } else {
+                (value * 255 / max) as u8
+            };
+        }
+    }
+    Some(out)
+}
+
+/// 把源覆盖度缩放到目标像素尺寸；缩小时使用 box filter 求平均，
+/// 放大时退化为最近邻。emoji 常用 strike 是 136ppem，缩到 16px 必须降采样。
+fn resize_coverage(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; dst_w * dst_h];
+    for dy in 0..dst_h {
+        let y0 = dy * src_h / dst_h;
+        let y1 = ((dy + 1) * src_h / dst_h).max(y0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let x0 = dx * src_w / dst_w;
+            let x1 = ((dx + 1) * src_w / dst_w).max(x0 + 1).min(src_w);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    sum += u32::from(src[sy * src_w + sx]);
+                    count += 1;
+                }
+            }
+            out[dy * dst_w + dx] = if count == 0 { 0 } else { (sum / count) as u8 };
+        }
+    }
+    out
 }
 
 /// 把扫描线光栅化的覆盖率**翻转成自上而下的行序**。
@@ -382,16 +618,22 @@ pub fn resolve_font_path(family: &str) -> String {
 /// 按平台列出的候选表 —— 覆盖 Windows 自带的多语言字体与主流 Linux 发行版的
 /// 常见路径。找不到就返回空表（调用方按"没有回退"处理，不报错）。
 ///
-/// 顺序即优先级：先覆盖面最广的（Segoe UI / Noto Sans），再补 CJK 与阿拉伯语专用面。
+/// 顺序即优先级：先覆盖面最广的（Segoe UI / Noto Sans），再补 CJK、阿拉伯语、
+/// 希伯来语、Thai 与 emoji 专用面。Windows 的 `seguiemj.ttf` / `LeelawUI.ttf`
+/// 与 Linux 的 Noto Thai / Emoji 必须进候选表，否则同一套 shaped 文本在桌面
+/// 三平台上会得到不同的缺字结果。
 pub fn platform_fallback_paths() -> Vec<String> {
     const CANDIDATES: &[&str] = &[
         // ---- Windows：系统自带的多语言字体 ----
         "C:\\Windows\\Fonts\\segoeui.ttf",  // 拉丁/希腊/西里尔
         "C:\\Windows\\Fonts\\tahoma.ttf",   // 阿拉伯语（较早但覆盖面广）
         "C:\\Windows\\Fonts\\seguisym.ttf", // 符号
+        "C:\\Windows\\Fonts\\seguiemj.ttf", // emoji（含 ZWJ/肤色序列）
         "C:\\Windows\\Fonts\\msyh.ttc",     // 微软雅黑（CJK）
         "C:\\Windows\\Fonts\\simsun.ttc",   // 宋体（CJK）
-        "C:\\Windows\\Fonts\\Nirmala.ttf",  // 印度语系
+        "C:\\Windows\\Fonts\\LeelawUI.ttf", // Thai（Leelawadee UI）
+        "C:\\Windows\\Fonts\\Nirmala.ttf",  // 印度语系（部分系统只装 .ttf）
+        "C:\\Windows\\Fonts\\Nirmala.ttc",  // 印度语系（Windows 10/11 默认是 TTC）
         // ---- Linux：Debian/Ubuntu 与 Fedora 的常见路径 ----
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
@@ -399,6 +641,14 @@ pub fn platform_fallback_paths() -> Vec<String> {
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/symbola/Symbola.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",

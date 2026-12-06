@@ -23,15 +23,142 @@
 
 use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
-use y901_runtime::runtime::run_loop;
 use y901_runtime::{EventSource, Host, Options, PlatformRuntime};
-use y901_ui::Size;
-use y901_ui::UiTree;
+use y901_ui::{PopupHosting, Size, UiTree};
 
 use crate::window::X11Window;
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Condvar, Mutex};
+
+#[cfg(feature = "desktop-debug")]
+fn mark_debug_ui_thread(
+    options: &Options,
+) -> Result<Option<y901_runtime::debug::DebugStartupGuard>, String> {
+    options
+        .debug_probe_ref()
+        .map(|probe| {
+            probe
+                .mark_ui_thread()
+                .map_err(|error| format!("desktop-debug: {error}"))
+        })
+        .transpose()
+}
+
 /// X11 平台入口。
 pub struct X11Runtime;
+
+/// 串行化并排序窗口工厂调用。
+///
+/// 窗口本身必须在线程内创建（`Host` / `UiTree` 都不是 `Send`），但 `make(i)` 的
+/// 调用顺序不能由线程调度决定：Host 初始化、初始命令目标等都可能依赖窗口索引。
+/// 帧循环仍并行；这里只让工厂按 `0,1,2,…` 的次序进入临界区。
+#[derive(Default)]
+struct FactoryOrder {
+    state: Mutex<FactoryOrderState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct FactoryOrderState {
+    next: usize,
+    skipped: BTreeSet<usize>,
+}
+
+struct FactoryTicket {
+    order: Arc<FactoryOrder>,
+    index: usize,
+    skip_on_drop: bool,
+}
+
+struct FactoryTurn {
+    order: Arc<FactoryOrder>,
+    index: usize,
+}
+
+impl FactoryOrder {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn ticket(self: &Arc<Self>, index: usize) -> FactoryTicket {
+        FactoryTicket {
+            order: Arc::clone(self),
+            index,
+            skip_on_drop: true,
+        }
+    }
+
+    fn acquire(&self, index: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.next != index {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn skip(&self, index: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if index >= state.next {
+            state.skipped.insert(index);
+            advance_past_skipped(&mut state);
+        }
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    fn complete(&self, index: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.next == index {
+            state.next += 1;
+            advance_past_skipped(&mut state);
+        }
+        drop(state);
+        self.ready.notify_all();
+    }
+}
+
+fn advance_past_skipped(state: &mut FactoryOrderState) {
+    while state.skipped.remove(&state.next) {
+        state.next += 1;
+    }
+}
+
+impl FactoryTicket {
+    fn wait_for_turn(mut self) -> FactoryTurn {
+        self.skip_on_drop = false;
+        self.order.acquire(self.index);
+        FactoryTurn {
+            order: Arc::clone(&self.order),
+            index: self.index,
+        }
+    }
+}
+
+impl Drop for FactoryTicket {
+    fn drop(&mut self) {
+        if self.skip_on_drop {
+            self.order.skip(self.index);
+        }
+    }
+}
+
+impl Drop for FactoryTurn {
+    fn drop(&mut self) {
+        self.order.complete(self.index);
+    }
+}
 
 /// 按给定缩放与物理尺寸造一个软后端（启动与"运行期缩放"共用同一条路径）。
 ///
@@ -77,6 +204,32 @@ fn build_soft(
     Ok(soft)
 }
 
+/// 把平台无关的窗口选项落实到 `UiTree`。
+///
+/// 为什么放在建树之后、首帧布局之前：`set_popup_hosting` 会请求重新布局并
+/// 整窗失效；先设好策略，首次布局就会按“可越出窗口”的原生弹层语义计算。
+fn apply_ui_options(tree: &mut UiTree, options: &Options) {
+    if options.native_popups_enabled() {
+        tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    }
+}
+
+/// 走普通事件循环；仅当本窗口绑定了 `desktop-debug` probe 时走调试入口。
+fn run_window_loop(
+    window: &mut X11Window,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    options: &Options,
+) -> Result<(), String> {
+    #[cfg(feature = "desktop-debug")]
+    if let Some(probe) = options.debug_probe_ref() {
+        return y901_runtime::runtime::run_loop_with_debug(window, tree, host, probe);
+    }
+    #[cfg(not(feature = "desktop-debug"))]
+    let _ = options;
+    y901_runtime::runtime::run_loop(window, tree, host)
+}
+
 impl PlatformRuntime for X11Runtime {
     fn run(
         &mut self,
@@ -84,6 +237,10 @@ impl PlatformRuntime for X11Runtime {
         build: Box<dyn FnOnce() -> UiTree>,
         options: Options,
     ) -> Result<(), String> {
+        // 启动期守卫必须一直持有到字体/后端初始化、Window::create、build()
+        // 与 attach 成功；失败或 panic 时由它 detach + notify。
+        #[cfg(feature = "desktop-debug")]
+        let _debug_startup = mark_debug_ui_thread(&options)?;
         let display = std::env::var("DISPLAY").unwrap_or_default();
         if display.is_empty() {
             return Err("DISPLAY 未设置：请在 X 会话或 Xvfb 下运行（如 xvfb-run -a）".to_string());
@@ -191,15 +348,22 @@ impl PlatformRuntime for X11Runtime {
                 eprintln!("[y901] IBus 不可用（{e}），IME 已关闭：英文输入行为不变");
             }
         }
+        // 每个原生弹层都使用独立 D-Bus 连接/InputContext。主上下文不参与
+        // 弹层按键与候选，避免弹层关闭后 Commit/Preedit 串回主窗口。
+        window.set_popup_ime_factory(Box::new(|| {
+            crate::ime::ibus::IbusIme::connect_unfocused("libpinyin")
+                .map(|ime| Box::new(ime) as Box<dyn crate::ime::ImeClient>)
+        }));
 
         host.attach_waker(window.waker());
 
         // 建树：按光栅器的真实尺寸排版（字体 cell 决定行列数）
         let mut tree = build();
+        apply_ui_options(&mut tree, &options);
         let (sw, sh) = (window.soft().width(), window.soft().height());
         tree.layout(Size::new(sw as f32, sh as f32), window.soft_mut());
 
-        let code = run_loop(&mut window, &mut tree, host.as_mut());
+        let code = run_window_loop(&mut window, &mut tree, host.as_mut(), &options);
 
         if let Ok(pixels) = code.as_ref().map(|_| window.soft().pixels()) {
             // 首帧统计：只在退出时打一次，避免每帧算一遍（run_loop 已打过耗时）
@@ -238,17 +402,26 @@ impl PlatformRuntime for X11Runtime {
         make: y901_runtime::WindowFactory,
     ) -> Result<(), String> {
         let make = std::sync::Arc::new(std::sync::Mutex::new(make));
+        let factory_order = FactoryOrder::new();
         let handles: Vec<(usize, std::thread::JoinHandle<Result<(), String>>)> = options_list
             .into_iter()
             .enumerate()
             .map(|(i, options)| {
                 let make = std::sync::Arc::clone(&make);
+                let order = Arc::clone(&factory_order);
                 // 带上窗口序号，供 join 时拼错误信息
                 let handle = std::thread::spawn(move || -> Result<(), String> {
+                    // 线程 panic 或提前退出时，ticket 在 drop 中标记该索引已跳过，
+                    // 避免后续窗口永远等待一个不会进入工厂的序号。
+                    let ticket = order.ticket(i);
+                    #[cfg(feature = "desktop-debug")]
+                    let _debug_startup = mark_debug_ui_thread(&options)?;
+                    let turn = ticket.wait_for_turn();
                     let (host, tree) = {
                         let mut guard = make.lock().unwrap_or_else(|e| e.into_inner());
                         guard(i)
                     };
+                    drop(turn);
                     // `X11Runtime` 是零字节结构体：每线程自建一个即可。
                     let mut rt = X11Runtime;
                     rt.run(host, Box::new(move || tree), options)
@@ -271,5 +444,89 @@ impl PlatformRuntime for X11Runtime {
         } else {
             Err(errors.join("; "))
         }
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::apply_ui_options;
+    use y901_runtime::Options;
+    use y901_ui::{Flex, PopupHosting, UiTree};
+
+    #[test]
+    fn native_popup_option_is_applied_to_the_runtime_tree() {
+        let mut tree = UiTree::new(Box::new(Flex::column("options-root")));
+
+        apply_ui_options(&mut tree, &Options::new("default", 320, 200));
+        assert_eq!(
+            tree.popup_hosting(),
+            PopupHosting::InWindow,
+            "默认必须保持窗口内浮层"
+        );
+
+        apply_ui_options(
+            &mut tree,
+            &Options::new("native", 320, 200).native_popups(true),
+        );
+        assert_eq!(
+            tree.popup_hosting(),
+            PopupHosting::NativeWhenClipped,
+            "X11 Runtime 入口必须真正启用原生弹层选项"
+        );
+    }
+}
+
+#[cfg(test)]
+mod factory_order_tests {
+    use super::FactoryOrder;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn factory_turns_follow_window_index_order() {
+        let order = FactoryOrder::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+
+        for (delay_ms, index) in [(40_u64, 2_usize), (20, 1), (0, 0)] {
+            let order = Arc::clone(&order);
+            let log = Arc::clone(&log);
+            handles.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                let ticket = order.ticket(index);
+                let turn = ticket.wait_for_turn();
+                log.lock().unwrap().push(index);
+                std::thread::sleep(Duration::from_millis(5));
+                drop(turn);
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("factory order worker");
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![0_usize, 1, 2],
+            "线程就绪顺序不得改变 Host 工厂调用顺序"
+        );
+    }
+
+    #[test]
+    fn skipped_window_does_not_block_later_factories() {
+        let order = FactoryOrder::new();
+        drop(order.ticket(0));
+
+        let (tx, rx) = mpsc::channel();
+        let worker = Arc::clone(&order);
+        let handle = std::thread::spawn(move || {
+            let ticket = worker.ticket(1);
+            let turn = ticket.wait_for_turn();
+            tx.send(()).expect("notify main");
+            drop(turn);
+        });
+
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("跳过窗口 0 后，窗口 1 的工厂必须立即获得执行权");
+        handle.join().expect("factory order worker");
     }
 }

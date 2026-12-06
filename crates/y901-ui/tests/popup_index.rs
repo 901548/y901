@@ -69,13 +69,14 @@ impl Widget for Leaf {
 
 /// 只摊开子节点的容器。
 struct Host {
+    id: &'static str,
     children: Vec<Box<dyn Widget>>,
     rect: Rect,
 }
 
 impl Widget for Host {
     fn id(&self) -> &str {
-        "root"
+        self.id
     }
     fn measure(&mut self, m: &dyn TextMetrics, c: Constraints, cache: &mut LayoutCache) -> Size {
         for ch in &mut self.children {
@@ -121,6 +122,7 @@ fn leaf(id: &'static str, w: f32, h: f32, paints: &Rc<Cell<usize>>) -> Box<dyn W
 
 fn tree() -> UiTree {
     UiTree::new(Box::new(Host {
+        id: "root",
         children: vec![],
         rect: Rect::ZERO,
     }))
@@ -135,6 +137,7 @@ fn popup_children_are_indexed_for_rect_of() {
     assert!(
         t.open_popup(
             Box::new(Host {
+                id: "popup",
                 children: vec![leaf("inner", 40.0, 20.0, &paints)],
                 rect: Rect::ZERO,
             }),
@@ -156,6 +159,7 @@ fn invalidate_inside_popup_produces_a_dirty_rect() {
     t.layout(Size::new(300.0, 200.0), &Mono);
     t.open_popup(
         Box::new(Host {
+            id: "popup",
             children: vec![leaf("inner", 40.0, 20.0, &paints)],
             rect: Rect::ZERO,
         }),

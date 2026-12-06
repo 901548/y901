@@ -1,0 +1,17 @@
+[web-smoke-online] ok: web-smoke declares -Online
+[web-smoke-online] ok: web-template-smoke declares -Online
+[web-smoke-online] ok: web-smoke cargo commands do not hardcode --offline
+[web-smoke-online] ok: web-template-smoke cargo commands do not hardcode --offline
+[web-smoke-online] ok: web-smoke has explicit default-offline flag
+[web-smoke-online] ok: web-template-smoke has explicit default-offline flag
+[web-smoke-online] ok: web-smoke resolves wasm-bindgen against Cargo.lock
+[web-smoke-online] ok: web-build resolves wasm-bindgen against Cargo.lock
+[web-smoke-online] ok: explicit wasm-bindgen version mismatch is a hard failure
+[web-smoke-online] ok: web-smoke locks ARIA topology recovery assertions
+[web-smoke-online] ok: web-smoke locks same-id IME focus recovery assertions
+[web-smoke-online] ok: web-smoke locks same-id IME installation transaction rollback
+[web-smoke-online] ok: gate forwards -Online to web-smoke
+[web-smoke-online] ok: gate forwards -Online to template smoke
+[web-smoke-online] ok: gate runs this online/offline guard
+[web-smoke-online] ok: gate declares -Online
+[web-smoke-online] ok: online/offline static contract

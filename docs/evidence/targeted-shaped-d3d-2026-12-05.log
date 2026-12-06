@@ -1,0 +1,21 @@
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.58s
+     Running tests\shaped_d3d.rs (target\debug\deps\shaped_d3d-a9a9abb4cc00710e.exe)
+
+running 1 test
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] shaping feature 已启用，但 Y901_FONT=legacy 显式选择 DirectWrite；复杂文本仍走逐字符兼容路径
+[y901] backend ready: engine=legacy ascent=13.75 atlas=1024
+[y901] rasterize 'م' failed: glyph missing ('م', U+0645)
+[y901] rasterize 'ر' failed: glyph missing ('ر', U+0631)
+[y901] rasterize 'ح' failed: glyph missing ('ح', U+062D)
+[y901] rasterize 'ب' failed: glyph missing ('ب', U+0628)
+[y901] rasterize 'ا' failed: glyph missing ('ا', U+0627)
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] 字形引擎：自研 MyFontEngine（feature shaping；Y901_FONT=None，字体 C:\Windows\Fonts\simsun.ttc，回退面 7）
+[y901] backend ready: engine=self ascent=13.75 atlas=2048
+[shaped-d3d] legacy bbox=None, shaped bbox=(25, 32, 56, 47, 86778) (32px), layout width=34.74px, cell advance=40.00px
+test shaped_complex_text_has_pixels_and_matches_shaped_width ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+

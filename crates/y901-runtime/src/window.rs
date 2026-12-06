@@ -17,6 +17,14 @@ pub enum RenderOutcome {
     Skipped,
     /// 后端渲染并提交了本帧（full 还是 partial 由后端自己定）
     Presented,
+    /// 上屏失败，但错误可恢复；后端已保留/恢复脏区，并计划在 `after` 后重试。
+    ///
+    /// 这不是错误退出：`run_loop` 会继续运行，并按后端 `wait_events` 的
+    /// 退避上限等待下一次尝试。连续失败超过后端的明确阈值后，后端才返回 `Err`。
+    RetryScheduled {
+        /// 距离下一次上屏尝试的最短等待时间。
+        after: std::time::Duration,
+    },
 }
 
 /// 一次事件循环迭代需要窗口提供的能力。
@@ -30,11 +38,39 @@ pub enum RenderOutcome {
 pub trait WindowBackend {
     /// 取一批事件；`wait_ms` 是空闲时的最长等待。
     ///
-    /// 返回 `None` 表示窗口要求退出（关闭按钮 / 连接断开）。
+    /// 返回 `None` 表示后端已不可恢复地终止（窗口已销毁 / 连接断开）。
+    /// 这是**不可否决**的退出，runtime 不会调用 [`crate::Host::on_close_request`]。
     /// 返回 `Some(vec![])` 表示超时且没有事件——这不是退出。
+    ///
+    /// 可否决的用户关闭请求必须作为 [`crate::RawEvent::Close`] 放进返回的事件批次，
+    /// 不能使用 `None`。后端如果只能在已取得事件批次后才发现强制终止，
+    /// 应置位 [`WindowBackend::take_forced_close`]。
     ///
     /// **语义**：本方法可以阻塞至多 `wait_ms`。
     fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>>;
+
+    /// 跨线程唤醒句柄，供 debug probe 在登记快照/树查询后打断 `wait_events`。
+    ///
+    /// 默认 `None`：测试替身或未接入的后端可以省略；`DebugProbe` 仍会等待，
+    /// 但短 timeout 可能因为平台空闲等待而假超时。真实后端应返回自己的
+    /// `Waker`（Win32：`PostMessage`；X11：已有 woken 标志）。
+    ///
+    /// 调用方只会在 `attach()` 成功后注入一次；探测请求登记时会**在锁外**
+    /// 调用 `wake()`。回调运行在登记请求的后台线程上，必须短小且不得阻塞。
+    fn debug_waker(&self) -> Option<std::sync::Arc<dyn crate::Waker>> {
+        None
+    }
+
+    /// 取走“不可否决的强制终止”标记。
+    ///
+    /// 典型来源：窗口被外部销毁、图形设备丢失、平台连接不可恢复。
+    /// runtime 会先处理同批普通事件、组件命令与 `Host::idle`，但不会询问
+    /// [`crate::Host::on_close_request`]，也不会再调用平台渲染钩子。
+    ///
+    /// 默认 `false`；旧后端仍可用 `wait_events == None` 表达同等语义。
+    fn take_forced_close(&mut self) -> bool {
+        false
+    }
 
     /// 当前逻辑视口尺寸（客户区，单位：逻辑像素）。
     fn viewport(&self) -> (u32, u32);
@@ -52,8 +88,10 @@ pub trait WindowBackend {
     ///
     /// **脏区判定就在这里**：
     /// - `tree.dirty()` 为空 → 返回 [`RenderOutcome::Skipped`]，不提交。
-    /// - 非空 → 返回 [`RenderOutcome::Presented`]。**用 full 还是 partial 由后端自己决定**，
-    ///   trait 不做统一要求（Win32 D3D 走 partial，Win32 soft 与 X11 走 full）。
+    /// - 非空且成功 → 返回 [`RenderOutcome::Presented`]。**用 full 还是 partial 由后端自己决定**，
+    ///   trait 不做统一要求（Win32 D3D 与 Win32 soft 都支持 partial，X11 走 full）。
+    /// - 非空但发生可恢复上屏失败 → 返回 [`RenderOutcome::RetryScheduled`]，
+    ///   保留脏区并等待下一次尝试。连续失败超过明确阈值才返回 `Err`。
     ///
     /// **调用方不得自己查 `tree.dirty()`**：两层判定会互相掩盖，
     /// 一旦两边不一致就会出现"有脏区但不画"的难查 bug。
@@ -118,6 +156,18 @@ pub trait WindowBackend {
     /// 默认 `None`：测试替身与未接入的后端无需改动。
     fn render_stats_backend(&self) -> Option<crate::render_stats::BackendKind> {
         None
+    }
+
+    /// 开关 runtime 驱动的**按需**分阶段统计采样。
+    ///
+    /// 与 `Y901_RENDER_STATS` 是 **OR** 关系：环境变量仍可让整进程采样；
+    /// 本方法只改变当前窗口的调试覆盖位，不修改环境变量或全局 `OnceLock`。
+    /// 返回 `false` 表示后端没有接入强制采样能力；runtime 会在诊断快照里
+    /// 如实报告 `statsAvailable=false`，而不是伪造数据。
+    ///
+    /// 默认实现返回 `false`，旧后端与测试替身无需修改。
+    fn set_forced_render_stats(&mut self, _enabled: bool) -> bool {
+        false
     }
 
     /// 取走**上一帧**的分阶段统计；`None` = 没有可用统计（默认）。

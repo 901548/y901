@@ -1,0 +1,38 @@
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+   Compiling windows-sys v0.59.0
+warning: unused import: `HashSet`
+ --> crates\y901-ui\src\tree.rs:6:33
+  |
+6 | use std::collections::{HashMap, HashSet};
+  |                                 ^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `native_popup_stack_generation` and `last_native_popup_stack` are never read
+   --> crates\y901-ui\src\tree.rs:517:5
+    |
+488 | pub struct UiTree {
+    |            ------ fields in this struct
+...
+517 |     native_popup_stack_generation: u64,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+518 |     /// 上一次原生浮层栈快照内容，用于稳定 generation 差分。
+519 |     last_native_popup_stack: Option<NativePopupStackState>,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+warning: `y901-ui` (lib) generated 2 warnings (run `cargo fix --lib -p y901-ui` to apply 1 suggestion)
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.92s
+     Running tests\text_m1_matrix.rs (target\debug\deps\text_m1_matrix-0ae233a83e77b616.exe)
+
+running 1 test
+test emoji_without_zwj_or_variation_selector_still_enters_shaped_path ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.07s
+

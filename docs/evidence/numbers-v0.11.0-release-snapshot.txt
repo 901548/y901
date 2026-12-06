@@ -1,0 +1,13 @@
+# 0.11 release-note verification snapshot. Do not rewrite from current main.
+#
+# Windows source: docs/evidence/gate-v0.11.0-final-2026-12-05.log
+#   [sync] measured: passed=1878 failed=0 ignored=77 targets=243 include_ignored=1955 baseline=1878
+# Linux source: docs/evidence/cross-platform/linux-verify-v0.11.0-fix-review-2026-12-05.log
+#   [linux-verify] wrote docs/evidence/linux-numbers.txt (passed=1837 ignored=40 targets=243)
+passed=1878
+ignored=77
+targets=243
+include_ignored=1955
+linux_passed=1837
+linux_ignored=40
+linux_targets=243

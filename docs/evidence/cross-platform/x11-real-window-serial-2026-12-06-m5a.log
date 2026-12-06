@@ -1,0 +1,63 @@
+   Compiling y901-ui v0.11.0 (/mnt/f/Y901/crates/y901-ui)
+   Compiling y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+   Compiling y901-runtime v0.11.0 (/mnt/f/Y901/crates/y901-runtime)
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.81s
+     Running tests/real_window.rs (target/debug/deps/real_window-019422ce325b10f9)
+
+running 73 tests
+test after_frame_routes_ime_candidate_to_root_coordinates ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+ok
+test after_frame_uses_last_pointer_for_the_system_cursor ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+ok
+test benchmark_shm_vs_putimage_1080p ... [bench] MIT-SHM 支持：是
+[y901] MIT-SHM 已启用（1920x1080，共享内存 8294400字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[bench] present x100（1920x1080）：总 31.7ms，单帧 0.32ms，理论上限 3158fps
+[y901] 服务器不支持 MIT-SHM，回退到分块 PutImage
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[bench] 回退路径（分块 PutImage）x100：总 105.6ms，单帧 1.06ms
+[bench] 提速比：3.3x（SHM 0.32ms vs PutImage 1.06ms）
+ok
+test clipboard_roundtrip_through_selection_protocol ... [x11] 连接 DISPLAY=:99
+[cb] Clipboard：写 "剪贴板 Clipboard 测试：ABC 123 中文" → 读 "剪贴板 Clipboard 测试：ABC 123 中文"
+[cb] Primary：写 "剪贴板 Primary 测试：ABC 123 中文" → 读 "剪贴板 Primary 测试：ABC 123 中文"
+ok
+test clipboard_targets_property_uses_atom_type ... [x11] 连接 DISPLAY=:99
+[x11] TARGETS 属性类型通过：ATOM / format=32 / 4 项
+ok
+test clipboard_timeout_is_within_600ms ... ok
+test concurrent_connections_probe ... ignored, 探针：实测 Xvfb 并发连接 4 个会 RST 1 个，此行为已记录（见下方数据）
+test create_map_and_paint_a_solid_red_window ... [x11] 连接 DISPLAY=:99
+[x11] 资源 ID 基域=0x200000 掩码=0x1FFFFF
+[x11] 6 个原子已内部化
+[x11] 窗口 0x200001 已创建并映射
+[x11] 事件：Expose { window: 2097153, x: 0, y: 0, width: 320, height: 200, count: 0 }
+[x11] GC 0x200002 已创建
+[x11] 像素 256000 字节，单包上限 262116，实际分了 1 块
+[x11] GetImage depth=24 首像素字节=[00, 00, FF, 00]
+[x11] ✅ 完整链路通过：握手 → 原子 → 建窗 → 显示 → GC → PutImage → 销毁
+ok
+test cursor_shapes_are_created_and_applied ... [y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[x11] 光标已切换：Text
+[x11] 光标已切换：Pointer
+[x11] 光标已切换：ResizeHorizontal
+[x11] 光标已切换：ResizeVertical
+[x11] 光标已切换：Grab
+[x11] 光标已切换：Default
+[x11] ✅ 所有光标形状应用成功，服务器无错误
+ok
+test direct_render_tree_acks_main_pointer_capture_loss_without_popup ... [x11] 连接 DISPLAY=:99
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 GPU 不可用（WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1），回退 SoftBackend + MIT-SHM
+[x11] 无弹层普通主树捕获丢失：直接 render_tree ack 通过
+error: test failed, to rerun pass `-p y901-backend-x11 --test real_window`
+
+Caused by:
+  process didn't exit successfully: `/mnt/f/Y901/target/debug/deps/real_window-019422ce325b10f9 --test-threads=1 --nocapture` (signal: 11, SIGSEGV: invalid memory reference)

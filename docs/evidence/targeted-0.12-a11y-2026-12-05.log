@@ -1,0 +1,85 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src\lib.rs (target\debug\deps\y901_a11y-b0ad2e31875554af.exe)
+
+running 70 tests
+test aria::tests::absent_state_produces_no_attributes ... ok
+test aria::tests::active_descendant_is_mapped_to_an_existing_dom_id ... ok
+test aria::tests::dangling_references_are_omitted ... ok
+test aria::tests::declared_actions_are_mirrored_for_web_activation ... ok
+test aria::tests::disabled_and_focus_are_marked ... ok
+test aria::tests::dom_ids_are_stable_and_html_safe ... ok
+test aria::tests::duplicate_action_declarations_emit_one_action_args_entry ... ok
+test aria::tests::empty_action_names_do_not_emit_an_empty_token_list ... ok
+test aria::tests::fingerprint_changes_when_semantics_change ... ok
+test aria::tests::fingerprint_changes_when_action_args_change ... ok
+test aria::tests::fingerprint_distinguishes_sibling_structure ... ok
+test aria::tests::fingerprint_does_not_collide_on_field_boundaries ... ok
+test aria::tests::fingerprint_is_stable_for_the_same_tree ... ok
+test aria::tests::json_finite_check_is_recursive ... ok
+test aria::tests::invalid_or_undeclared_action_args_are_omitted ... ok
+test aria::tests::label_and_description_become_aria_attributes ... ok
+test aria::tests::label_and_description_refs_use_dom_ids ... ok
+test aria::tests::modal_dialog_exports_aria_modal ... ok
+test aria::tests::named_action_arguments_use_the_declared_parameter_name ... ok
+test aria::tests::non_range_value_does_not_emit_invalid_aria_valuetext ... ok
+test aria::tests::numeric_range_is_exported ... ok
+test aria::tests::one_invalid_action_does_not_suppress_other_valid_args ... ok
+test aria::tests::parameterized_action_args_are_mirrored_from_state ... ok
+test aria::tests::parameterless_actions_never_emit_action_args ... ok
+test aria::tests::required_and_invalid_map_to_aria ... ok
+test aria::tests::roles_map_to_aria_names ... ok
+test aria::tests::sensitive_nodes_are_marked_for_masking ... ok
+test aria::tests::sensitive_nodes_never_export_action_args ... ok
+test aria::tests::sensitive_range_values_are_not_exported ... ok
+test aria::tests::state_flags_map_to_the_right_aria_attributes ... ok
+test aria::tests::stats_counts_nodes_and_depth ... ok
+test aria::tests::textbox_value_is_text_content_not_aria_valuetext ... ok
+test aria::tests::unexposed_root_yields_no_tree ... ok
+test aria::tests::unexposed_subtree_is_skipped_entirely ... ok
+test aria::tests::unknown_roles_fall_back_to_generic ... ok
+test aria::tests::validated_action_args_enforces_the_exact_declared_shape ... ok
+test platform::tests::node_id_map_round_trips ... ok
+test platform::tests::reinserting_the_same_y901_id_overwrites_the_old_mapping ... ok
+test platform::tests::unknown_ids_return_none_instead_of_panicking ... ok
+test tests::accesskit_actions_route_to_focus_and_ui_events ... ok
+test tests::action_for_a_deleted_node_finds_nothing_and_is_dropped ... ok
+test tests::actions_are_mapped_and_unknown_ones_ignored ... ok
+test tests::allocating_the_same_id_twice_reuses_the_same_node_id ... ok
+test tests::bounds_are_exported_so_screen_readers_can_hit_test ... ok
+test tests::checked_and_expanded_state_reach_the_node ... ok
+test tests::empty_tree_still_produces_a_valid_update ... ok
+test tests::every_exposed_node_gets_a_distinct_id_and_maps_back ... ok
+test tests::fnv1a_matches_known_values ... ok
+test tests::focus_follows_the_focused_node ... ok
+test tests::focus_is_taken_from_a_focused_child ... ok
+test tests::hash_collision_probes_to_the_next_free_value ... ok
+test tests::id_depends_only_on_the_y901_id_not_on_position_or_order ... ok
+test tests::known_roles_map_to_accesskit_roles ... ok
+test tests::layout_only_containers_are_generic_not_groups ... ok
+test tests::live_region_is_exported ... ok
+test tests::node_id_does_not_shift_when_a_sibling_is_deleted ... ok
+test tests::numeric_value_range_and_step_are_exported ... ok
+test tests::non_sensitive_values_keep_numeric_and_text_forms ... ok
+test tests::popup_item_ids_are_stable_when_the_menu_is_rebuilt ... ok
+test tests::popup_subtree_is_reachable_and_actionable ... ok
+test tests::position_is_not_used_as_a_fake_label ... ok
+test tests::required_and_invalid_state_reach_the_node ... ok
+test tests::sensitive_values_are_masked_in_accesskit ... ok
+test tests::set_value_routes_text_and_numeric_data_separately ... ok
+test tests::set_value_without_matching_data_is_ignored ... ok
+test tests::tree_update_contains_every_exposed_node ... ok
+test tests::unexposed_nodes_neither_get_an_id_nor_appear_in_the_map ... ok
+test tests::unexposed_subtree_is_skipped_entirely ... ok
+test tests::unknown_and_theme_only_roles_are_not_guessed ... ok
+test tests::zero_sized_nodes_have_no_bounds ... ok
+
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests y901_a11y
+
+running 1 test
+test crates\y901-a11y\src\lib.rs - (line 23) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+A11Y_EXIT=0

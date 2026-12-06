@@ -2,6 +2,20 @@
 
 use super::{GlyphKey, ShapedGlyph, ShapedRun};
 use rustybuzz::{Face, UnicodeBuffer};
+use unicode_script::Script;
+
+/// shaping 时必须由 Bidi/脚本切分提供的上下文。
+///
+/// 不能让 shaper 对每个子 run 重新 `guess_segment_properties()`：
+/// run 开头如果只有空格、标点或数字，猜测结果可能与所在 Bidi run 相反，
+/// 从而把同一行里的子 run 排到错误的一侧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeContext {
+    /// 该 run 的视觉方向。
+    pub rtl: bool,
+    /// 该 run 的主脚本。
+    pub script: Script,
+}
 
 /// shaping 失败原因。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,13 +42,38 @@ impl std::error::Error for ShaperError {}
 /// - `size_px`：字号（像素）；
 /// - `face_index`：回退链里的第几个字体（写进 [`GlyphKey::face`]）。
 ///
-/// 输出：一个 [`ShapedRun`]（纯 LTR 时一个 run；混合方向时**目前合并成一个**
-/// 视觉顺序 run —— 按方向切分成多 run 属于后续切片，见 `docs/ROADMAP.md` S2）。
+/// 输出：一个 [`ShapedRun`]。该函数会自行猜测整段文字的属性，只适合独立调用；
+/// shaped 布局生产路径应先由 Bidi/脚本 itemize，再调用
+/// [`shape_run_with_context`] 传入显式方向与脚本。
 pub fn shape_run(
     font_data: &[u8],
     text: &str,
     size_px: f32,
     face_index: u16,
+) -> Result<ShapedRun, ShaperError> {
+    shape_impl(font_data, text, size_px, face_index, None)
+}
+
+/// 使用**显式 Bidi/脚本上下文**做 shaping。
+///
+/// 这是 shaped 布局生产路径的入口；[`shape_run`] 只保留给独立调用者，
+/// 它仍会对传入的整段文字猜测属性。
+pub fn shape_run_with_context(
+    font_data: &[u8],
+    text: &str,
+    size_px: f32,
+    face_index: u16,
+    context: ShapeContext,
+) -> Result<ShapedRun, ShaperError> {
+    shape_impl(font_data, text, size_px, face_index, Some(context))
+}
+
+fn shape_impl(
+    font_data: &[u8],
+    text: &str,
+    size_px: f32,
+    face_index: u16,
+    context: Option<ShapeContext>,
 ) -> Result<ShapedRun, ShaperError> {
     let face = Face::from_slice(font_data, 0).ok_or_else(|| {
         ShaperError::BadFont(format!(
@@ -47,7 +86,22 @@ pub fn shape_run(
 
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
-    buffer.guess_segment_properties();
+    if let Some(context) = context {
+        buffer.set_direction(if context.rtl {
+            rustybuzz::Direction::RightToLeft
+        } else {
+            rustybuzz::Direction::LeftToRight
+        });
+        buffer.set_script(
+            context
+                .script
+                .short_name()
+                .parse()
+                .unwrap_or(rustybuzz::script::UNKNOWN),
+        );
+    } else {
+        buffer.guess_segment_properties();
+    }
     let rtl = buffer.direction() == rustybuzz::Direction::RightToLeft;
 
     let glyph_buffer = rustybuzz::shape(&face, &[], buffer);
@@ -149,5 +203,25 @@ mod tests {
         // x 偏移应随 pen 前进（除非字体给了负 offset）
         assert!(run.glyphs[1].x >= 0.0);
         assert!(run.width > 0.0);
+    }
+
+    #[test]
+    fn explicit_rtl_context_wins_over_guessed_neutral_direction() {
+        let font = test_font();
+        let guessed = shape_run(&font, "...", 16.0, 0).expect("guess");
+        assert!(!guessed.rtl, "前置：中性字符自行猜测应为 LTR");
+
+        let forced = shape_run_with_context(
+            &font,
+            "...",
+            16.0,
+            0,
+            ShapeContext {
+                rtl: true,
+                script: Script::Common,
+            },
+        )
+        .expect("显式上下文 shaping");
+        assert!(forced.rtl, "Bidi run 的 RTL 方向不能被中性字符猜测覆盖");
     }
 }

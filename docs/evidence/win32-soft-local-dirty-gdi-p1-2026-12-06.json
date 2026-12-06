@@ -1,0 +1,165 @@
+{
+  "schema": "y901.evidence.win32-soft-present-retry/v2",
+  "generated_at": "2026-12-06T15:05:01.0893142+08:00",
+  "provenance": {
+    "head": "b2f07c16d5a298b81436dfda2ffc0feaa390638c",
+    "worktree_dirty": 582,
+    "worktree_dirty_at_start": 582,
+    "target_dir": "D:\\Y901-target\\agent-faraday3",
+    "cargo_build_jobs": 1,
+    "offline": true,
+    "commit_tag_push": false,
+    "source_hashes": {
+      "crates/y901-backend-win32/src/window.rs": "EAC238403E754808F2DF2FBC4592DA86A4BC6FED366DC2CB74B37ACEC3DD9EDA",
+      "crates/y901-backend-win32/src/popup_surface.rs": "B1BDCDF41ACD523DA920C286601594D5C561B4B081481BB43493D467FFF01A80",
+      "crates/y901-backend-win32/tests/render_stats_soft.rs": "3CBF6C7B2755F43DCD74E18E65ED563C89F854DF79A178E7FEAC63803376A407",
+      "crates/y901-runtime/src/window.rs": "AFEF20B3DE690F01BCD5E3A7BF9C2A2065444D08E7C423FC76CA195AF3B94DE7",
+      "crates/y901-runtime/tests/present_retry_loop.rs": "010D8AA277A8284ED3918AFBF6B43FEC73A957BC5FDBAACE693C05588293C650"
+    }
+  },
+  "region_assertions": {
+    "computed_by_script": true,
+    "framebuffer": "8x8",
+    "rects": [
+      {
+        "l": 0,
+        "t": 1,
+        "r": 8,
+        "b": 3
+      },
+      {
+        "l": 0,
+        "t": 5,
+        "r": 8,
+        "b": 8
+      },
+      {
+        "l": 2,
+        "t": 3,
+        "r": 5,
+        "b": 5
+      },
+      {
+        "l": 6,
+        "t": 3,
+        "r": 8,
+        "b": 5
+      }
+    ],
+    "written_pixels": 50.0,
+    "outside_sentinel_pixels": 14.0,
+    "unit_output": [
+      "[win32-soft] 区域统计 written=50 outside_sentinel=14"
+    ],
+    "real_window_pixel_checks": [
+      "[stats-soft] 局部帧: 真实窗口 DC 与 SoftBackend BGR 逐像素一致，checked=450x250=112500 pixels",
+      "[stats-soft] 全量参照帧: 真实窗口 DC 与 SoftBackend BGR 逐像素一致，checked=450x250=112500 pixels"
+    ]
+  },
+  "retry_policy": {
+    "transient_failures_deferred": 3,
+    "fatal_on_consecutive_failure": 4,
+    "backoff_ms": [
+      16,
+      32,
+      64
+    ],
+    "wait_cap_uses_retry_deadline": true,
+    "run_loop_continues_on_transient_failure": true,
+    "repaint_request_consumed_by_after_frame": true
+  },
+  "tests": {
+    "targeted_present": [
+      {
+        "passed": 12,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 147,
+        "source_line": "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 147 filtered out; finished in 1.30s"
+      }
+    ],
+    "backend_lib": [
+      {
+        "passed": 157,
+        "failed": 0,
+        "ignored": 2,
+        "filtered": 0,
+        "source_line": "test result: ok. 157 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.21s"
+      }
+    ],
+    "runtime": [
+      {
+        "passed": 42,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      },
+      {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      },
+      {
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+      },
+      {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      },
+      {
+        "passed": 9,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      },
+      {
+        "passed": 6,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      },
+      {
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      }
+    ],
+    "real_window_soft": [
+      {
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "source_line": "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s"
+      }
+    ]
+  },
+  "checks": {
+    "clippy_backend": "pass",
+    "clippy_runtime": "pass",
+    "fmt_backend": "pass",
+    "fmt_runtime": "pass",
+    "scoped_diff_check": "pass"
+  },
+  "coverage_limits": {
+    "popup_gdi_failure_to_overlay_executed": false,
+    "popup_gdi_failure_to_overlay_note": "Static inspection only; execution evidence is not claimed.",
+    "real_window_method": "GetDC + BitBlt + GetDIBits, not external screen capture",
+    "alpha_asserted": false,
+    "presenter_direct_path": "Presenter::present returns Err and requests full redraw; it does not own UiTree retry state"
+  }
+}

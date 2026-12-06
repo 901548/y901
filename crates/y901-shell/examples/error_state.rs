@@ -1,5 +1,8 @@
 //! ErrorState 示例：只有标题 / 标题+详情+重试。
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;
 use y901_ui::{Command, Edges, Flex, FlexItem, Role, State, Theme, UiTree};

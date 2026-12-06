@@ -1,0 +1,14 @@
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.87s
+     Running tests\cluster_face_runs.rs (target\debug\deps\cluster_face_runs-addc3ab4bc97bfd1.exe)
+
+running 6 tests
+test combining_mark_uses_cluster_selector_face ... ok
+test variation_selector_and_emoji_zwj_are_single_cluster_callbacks ... ok
+test face_change_splits_only_at_a_cluster_boundary ... ok
+test myfontengine_cluster_face_ignores_vs_and_zwj_coverage ... ok
+test myfontengine_keeps_emoji_zwj_and_modifier_on_one_face ... ok
+test myfontengine_prefers_fallback_covering_base_and_mark ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

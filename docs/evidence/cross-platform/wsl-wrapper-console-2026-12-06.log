@@ -1,0 +1,110 @@
+==> WSL: bash scripts/linux-verify.sh（Full=True, IsolatedTarget=True, LIBGL_ALWAYS_SOFTWARE=1）
+    日志将写入 docs/evidence/cross-platform/linux-verify-2026-12-06.log
+
+=== CHECK_X11 ===
+$ cargo check -p y901-backend-x11 --all-targets --offline
+    Blocking waiting for file lock on build directory
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.38s
+EXIT_CHECK_X11=0
+
+=== CHECK_X11_SHAPING ===
+$ cargo check -p y901-backend-x11 --features shaping --all-targets --offline
+    Blocking waiting for file lock on build directory
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.84s
+EXIT_CHECK_X11_SHAPING=0
+
+=== GOLDEN ===
+$ cargo test -p y901-backend-x11 --test golden --offline
+test keysym_ascii_maps_to_char ... ok
+test map_window_is_exactly_8_bytes ... ok
+test modifier_keysyms_are_not_characters ... ok
+test no_operation_packet ... ok
+test open_font_pads_name ... ok
+test pad4_aligns_upward ... ok
+test put_image_data_is_padded_to_4_bytes ... ok
+test put_image_length_field_caps_single_request_at_256kb ... ok
+test put_image_zpixmap_stride_and_length ... ok
+test randr_output_geometry_selects_the_containing_monitor ... ok
+test randr_reply_parsers_decode_physical_output_data ... ok
+test randr_request_encoders_match_wire_layout ... ok
+test setup_request_layout ... ok
+test setup_request_without_auth_has_no_padding ... ok
+test special_keysyms_map_to_function_keys ... ok
+test translate_coordinates_request_matches_the_protocol_layout ... ok
+test x11_state_bits_map_to_modifiers ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT_GOLDEN=0
+
+=== REAL_WINDOW ===
+$ xvfb-run -a -s -screen 0 1280x800x24 cargo test -p y901-backend-x11 --test real_window --offline
+test native_popup_surface_rebuilds_with_a_new_token_after_external_destroy ... ok
+test native_popup_transition_discards_ime_from_non_focus_owner_inside_focus_rect ... ok
+test native_popup_without_focusable_content_keeps_main_keyboard_focus ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test runtime_scale_change_rebuilds_open_native_popup ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test stationary_pointer_cursor_tracks_native_popup_coverage ... ok
+test stationary_pointer_is_recomputed_after_window_move ... ok
+test unrecoverable_connection_error_forces_close ... ok
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+test window_implements_event_source_and_presenter ... ok
+test wm_delete_window_remains_cancellable ... ok
+test xdnd_four_step_chain_yields_file_drop ... ok
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 53 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 9.18s
+
+EXIT_REAL_WINDOW=0
+
+=== SHAPED_X11 ===
+$ xvfb-run -a -s -screen 0 1280x800x24 cargo test -p y901-backend-x11 --features shaping --test shaped_x11 --offline
+    Blocking waiting for file lock on build directory
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.24s
+     Running tests/shaped_x11.rs (/tmp/y901-target/debug/deps/shaped_x11-0dd43a28e7b55737)
+
+running 1 test
+test real_x11_arabic_hebrew_ink_matches_shape_text_width ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+EXIT_SHAPED_X11=0
+
+=== SHAPED_WIDGETS ===
+$ cargo test -p y901-shell --features shaping --test shaped_text_input --test shaped_text_area --test shaped_text_label --test text_m1_matrix --offline
+
+     Running tests/text_m1_matrix.rs (/tmp/y901-target/debug/deps/text_m1_matrix-33fabe68c7e4fd75)
+
+running 13 tests
+test text_area_pure_emoji_click_and_backspace_stay_on_shaped_clusters ... ok
+test emoji_without_zwj_or_variation_selector_still_enters_shaped_path ... ok
+test pure_emoji_label_render_produces_ink_without_visible_missing_glyphs ... ok
+test zwj_emoji_label_and_area_wrap_without_splitting_clusters ... ok
+test thai_rich_text_measure_and_draw_agree_per_line ... ok
+test text_area_thai_wraps_with_real_shaped_layout ... ok
+test emoji_input_backspace_and_clicks_stay_on_cluster_boundaries ... ok
+test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
+test thai_label_wraps_on_real_shaped_widths ... ok
+test rich_text_mixed_cjk_emoji_latin_wraps_without_kinsoku_loss ... ok
+test text_area_and_label_cjk_kinsoku_use_consistent_shaped_layout ... ok
+test thai_and_cjk_mixed_text_inputs_use_shaped_carets_and_draw_width ... ok
+test mixed_bidi_cjk_label_wraps_without_kinsoku_or_cluster_loss ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+EXIT_SHAPED_WIDGETS=0
+
+=== CLIPPY_X11 ===
+$ cargo clippy -p y901-backend-x11 --all-targets --offline -- -D warnings
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.42s
+EXIT_CLIPPY_X11=0
+
+=== CLIPPY_X11_SHAPING ===
+$ cargo clippy -p y901-backend-x11 --features shaping --all-targets --offline -- -D warnings

@@ -21,13 +21,13 @@ static D3D_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn skip(reason: &str) {
     let path = std::env::temp_dir().join("y901-test-skips.txt");
     use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
-        let _ = writeln!(f, "SKIP: render_stats_headless {reason}");
-    }
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "SKIP[GPU]: render_stats_headless {reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
     eprintln!("[stats-test] 跳过：{reason}");
 }
 

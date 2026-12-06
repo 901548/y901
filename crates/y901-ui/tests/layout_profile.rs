@@ -15,7 +15,7 @@
 //! 两者差距告诉我们"缓存还有没有价值"以及"优化该打哈希还是打数学"。
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 
 use y901_ui::{
@@ -27,32 +27,49 @@ use y901_ui::{
 
 struct Counting;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static BYTES: AtomicUsize = AtomicUsize::new(0);
-static COUNTING: AtomicUsize = AtomicUsize::new(0);
+// 线程局部计数器：`--include-ignored` 并行跑时只统计当前用例线程的分配。
+// 不用全局 AtomicUsize：别的用例的分配会混进冷/热布局窗口，打印数字不可复现。
+// `const` 初始化不分配（避免 GlobalAlloc 重入）；`try_with` 兼容 TLS 销毁期。
+thread_local! {
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static BYTES: Cell<usize> = const { Cell::new(0) };
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) > 0 {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
+        bump(layout.size());
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: AllocLayout) {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: AllocLayout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) > 0 {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(new_size, Ordering::Relaxed);
-        }
+        bump(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
+
+fn bump(bytes: usize) {
+    if COUNTING.try_with(|c| c.get()).unwrap_or(false) {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        let _ = BYTES.try_with(|c| c.set(c.get() + bytes));
+    }
+}
+
+fn begin_counting() {
+    ALLOCS.with(|c| c.set(0));
+    BYTES.with(|c| c.set(0));
+    COUNTING.with(|c| c.set(true));
+}
+
+fn end_counting() -> (usize, usize) {
+    COUNTING.with(|c| c.set(false));
+    (ALLOCS.with(|c| c.replace(0)), BYTES.with(|c| c.replace(0)))
+}
 
 // ---------------------------------------------------------------- 合成树
 
@@ -344,13 +361,9 @@ fn profile_10k_layout() {
     let (warm_avg, _) = time_layout_warm(&mut tree, viewport, 20);
 
     // 分配：一次冷布局的分配次数/字节（计数窗口内只包含 layout 调用）
-    ALLOCS.store(0, Ordering::Relaxed);
-    BYTES.store(0, Ordering::Relaxed);
-    COUNTING.store(1, Ordering::Relaxed);
+    begin_counting();
     tree.layout(Size::new(viewport.w + 2.0, viewport.h), &Mono);
-    COUNTING.store(0, Ordering::Relaxed);
-    let allocs = ALLOCS.load(Ordering::Relaxed);
-    let bytes = BYTES.load(Ordering::Relaxed);
+    let (allocs, bytes) = end_counting();
 
     let stats = tree.layout_stats();
     eprintln!(
@@ -366,13 +379,9 @@ fn profile_10k_layout() {
     // 是 `w+2`，直接测会测到一次冷布局（这个坑真踩过：数字与冷布局一模一样）。
     tree.layout(viewport, &Mono);
     tree.layout(viewport, &Mono);
-    ALLOCS.store(0, Ordering::Relaxed);
-    BYTES.store(0, Ordering::Relaxed);
-    COUNTING.store(1, Ordering::Relaxed);
+    begin_counting();
     tree.layout(viewport, &Mono);
-    COUNTING.store(0, Ordering::Relaxed);
-    let warm_allocs = ALLOCS.load(Ordering::Relaxed);
-    let warm_bytes = BYTES.load(Ordering::Relaxed);
+    let (warm_allocs, warm_bytes) = end_counting();
     let wstats = tree.layout_stats();
     eprintln!(
         "[profile] warm_allocs={warm_allocs} warm_bytes={warm_bytes} \

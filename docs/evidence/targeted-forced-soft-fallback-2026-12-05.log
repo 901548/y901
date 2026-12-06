@@ -1,0 +1,17 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling windows_x86_64_msvc v0.52.6
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling windows-targets v0.52.6
+   Compiling windows-sys v0.59.0
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.66s
+     Running tests\forced_soft_fallback.rs (target\debug\deps\forced_soft_fallback-895212579d1bcc14.exe)
+
+running 1 test
+test forced_soft_font_chain_is_ready_on_first_frame ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+

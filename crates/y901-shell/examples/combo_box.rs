@@ -1,5 +1,8 @@
 //! ComboBox 示例：3 / 8 / 15 项的三种下拉框。
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;
 use y901_ui::{Align, Command, Edges, Flex, FlexItem, Role, State, Theme, UiTree};

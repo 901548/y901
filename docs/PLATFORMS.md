@@ -151,7 +151,11 @@ Explicit non-goals for now:
   `y901_debug_runtimes()` wasm exports. The snapshot aggregates instance, tree,
   renderer, raw input, demo-host events, Fullscreen and the latest frame's optional
   `RenderStats`; stage sampling is off by default and can be enabled per instance without
-  `Y901_RENDER_STATS`. The page can also lazily load the complete semantic tree through
+  `Y901_RENDER_STATS`. Enabling sampling also exposes `debug.profile` with the same
+  frame-distribution schema as native `Y901_PROFILE_JSON` (`p50_us` / `p95_us` /
+  `p99_us` / `max_us` / `max_frame`); disabling it drops the buffer. The renderer
+  summary reports `atlasPressureSchemaVersion=2` and `atlasPressureLimits` from the
+  same source as `ATLAS_PRESSURE_JSON.limits`. The page can also lazily load the complete semantic tree through
   `y901_tree_probe_for(id)`, generate queryable tags, and filter it with string, object or
   predicate queries (`queryTree` / `filterTree`). Selected nodes expose their declared
   action specs; `y901_tree_action_for(id)` validates the declared argument name/type,

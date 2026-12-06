@@ -551,6 +551,30 @@ impl TextBuffer {
 
     // ---------- 编辑 ----------
 
+    /// 用外部编辑结果整段替换文本，并把选区恢复到给定字节位置。
+    ///
+    /// 这是浏览器原生输入框/移动端输入法的写回入口：调用方已经拿到了完整
+    /// 新文本与选区，这里只做长度上限、字素簇吸附和一次撤销快照。若文本
+    /// 完全没变，只更新选区且不产生撤销步骤；返回 `true` 表示文本真的改变。
+    pub fn replace_text(&mut self, text: impl Into<String>, anchor: usize, cursor: usize) -> bool {
+        let mut text = text.into();
+        if text.len() > MAX_TEXT_LEN {
+            let mut end = MAX_TEXT_LEN;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        let text_changed = self.text != text;
+        if text_changed {
+            self.record(EditKind::Other);
+            self.text = text;
+        }
+        self.anchor = self.snap(anchor);
+        self.cursor = self.snap(cursor);
+        text_changed
+    }
+
     /// 删除选区；没有选区返回 `false`。
     pub fn delete_selection(&mut self) -> bool {
         if !self.has_selection() {
@@ -681,11 +705,7 @@ impl TextBuffer {
         let end = self.line_end(offset);
         let offset = self.snap(offset).clamp(start, end);
 
-        let mut x = 0.0;
-        for ch in self.text[start..offset].chars() {
-            x += Self::char_width(ch, metrics, style);
-        }
-        x
+        metrics.caret_x(&self.text[start..end], offset - start, style)
     }
 
     /// 光标当前所在的 X 坐标（相对行首）。
@@ -699,21 +719,7 @@ impl TextBuffer {
     /// 点在字符左半 → 落到它前面；点过中点 → 落到它后面。
     pub fn offset_for_x(&self, x: f32, metrics: &dyn TextMetrics, style: &TextStyle) -> usize {
         let (start, end) = self.current_line();
-
-        let mut best = start;
-        let mut best_dist = (x - 0.0).abs();
-        let mut pen = 0.0f32;
-
-        for (idx, ch) in self.text[start..end].char_indices() {
-            pen += Self::char_width(ch, metrics, style);
-            let boundary = start + idx + ch.len_utf8();
-            let dist = (x - pen).abs();
-            if dist < best_dist {
-                best = boundary;
-                best_dist = dist;
-            }
-        }
-        best
+        start + metrics.caret_offset(&self.text[start..end], x, style)
     }
 
     /// 同上，但结果会同时把光标移过去（鼠标点击的完整动作）。
@@ -756,6 +762,14 @@ mod tests {
     fn style() -> TextStyle {
         TextStyle::default()
     }
+
+    const MODERN_EMOJI_CLUSTERS: &[&str] = &[
+        "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+        "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+        "\u{1F1E8}\u{1F1F3}",
+        "1\u{FE0F}\u{20E3}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    ];
 
     // ---------- 插入 ----------
 
@@ -826,6 +840,25 @@ mod tests {
     }
 
     #[test]
+    fn backspace_deletes_modern_emoji_clusters_as_one_unit() {
+        for cluster in MODERN_EMOJI_CLUSTERS {
+            let mut buffer = TextBuffer::from_text(format!("a{cluster}"));
+            assert!(buffer.backspace(), "应能删除 {cluster:?}");
+            assert_eq!(buffer.text(), "a", "整簇应一次删除 {cluster:?}");
+        }
+    }
+
+    #[test]
+    fn delete_forward_deletes_modern_emoji_clusters_as_one_unit() {
+        for cluster in MODERN_EMOJI_CLUSTERS {
+            let mut buffer = TextBuffer::from_text(format!("{cluster}b"));
+            buffer.set_cursor(0);
+            assert!(buffer.delete_forward(), "应能向前删除 {cluster:?}");
+            assert_eq!(buffer.text(), "b", "整簇应一次删除 {cluster:?}");
+        }
+    }
+
+    #[test]
     fn delete_forward_removes_next_char() {
         let mut buf = TextBuffer::from_text("中a");
         buf.set_cursor(0);
@@ -847,6 +880,28 @@ mod tests {
                 cur == 0 || cur == b.len_bytes(),
                 "光标落在集群中间：set_cursor({i}) -> {cur}"
             );
+        }
+    }
+
+    #[test]
+    fn cursor_snaps_out_of_modern_emoji_clusters() {
+        for cluster in MODERN_EMOJI_CLUSTERS {
+            let text = format!("a{cluster}b");
+            let boundaries = crate::cluster::cluster_boundaries(&text);
+            assert_eq!(
+                boundaries,
+                vec![0, 1, 1 + cluster.len(), text.len()],
+                "现代 emoji 序列应是一个整体：{cluster:?}"
+            );
+            let mut buffer = TextBuffer::from_text(&text);
+            for byte in 0..=text.len() {
+                buffer.set_cursor(byte);
+                assert!(
+                    boundaries.contains(&buffer.cursor()),
+                    "set_cursor({byte}) 落到 {cluster:?} 的簇中：{}",
+                    buffer.cursor()
+                );
+            }
         }
     }
 
@@ -966,6 +1021,85 @@ mod tests {
         assert_eq!(buf.offset_for_x(x, &Mono, &s), end);
     }
 
+    /// `TextBuffer` 的坐标换算必须走 `TextMetrics` 的光标契约，
+    /// 而不是在缓冲区里偷偷再按字符累加一遍。
+    #[test]
+    fn text_buffer_delegates_caret_mapping_to_metrics() {
+        struct Probe;
+
+        impl TextMetrics for Probe {
+            fn measure_text(&self, _text: &str, _style: &TextStyle) -> Size {
+                Size::new(8.0, 16.0)
+            }
+            fn caret_x(&self, _text: &str, offset: usize, _style: &TextStyle) -> f32 {
+                if offset == 1 {
+                    42.0
+                } else {
+                    0.0
+                }
+            }
+            fn caret_offset(&self, _text: &str, _x: f32, _style: &TextStyle) -> usize {
+                2
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let mut buf = TextBuffer::from_text("abc");
+        buf.set_cursor(0);
+        assert_eq!(buf.x_for_offset(1, &Probe, &style()), 42.0);
+        assert_eq!(buf.offset_for_x(0.0, &Probe, &style()), 2);
+    }
+
+    #[test]
+    fn text_buffer_maps_rtl_carets_through_metrics() {
+        struct Rtl;
+
+        impl TextMetrics for Rtl {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+            fn caret_x(&self, text: &str, offset: usize, _style: &TextStyle) -> f32 {
+                (text.chars().count() - text[..offset].chars().count()) as f32 * 8.0
+            }
+            fn caret_offset(&self, text: &str, x: f32, style: &TextStyle) -> usize {
+                let mut best = 0;
+                let mut best_dist = (x - self.caret_x(text, 0, style)).abs();
+                for (idx, ch) in text.char_indices() {
+                    let boundary = idx + ch.len_utf8();
+                    let dist = (x - self.caret_x(text, boundary, style)).abs();
+                    if dist < best_dist {
+                        best = boundary;
+                        best_dist = dist;
+                    }
+                }
+                let end = text.len();
+                let dist = (x - self.caret_x(text, end, style)).abs();
+                if dist < best_dist {
+                    best = end;
+                }
+                best
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let buf = TextBuffer::from_text("abc");
+        let style = style();
+        assert_eq!(buf.x_for_offset(0, &Rtl, &style), 24.0);
+        assert_eq!(buf.x_for_offset(3, &Rtl, &style), 0.0);
+        assert_eq!(buf.offset_for_x(24.0, &Rtl, &style), 0);
+        assert_eq!(buf.offset_for_x(0.0, &Rtl, &style), 3);
+    }
+
     #[test]
     fn click_places_cursor() {
         let mut buf = TextBuffer::from_text("ab中");
@@ -1080,6 +1214,38 @@ mod tests {
             "快照总字节必须受 HISTORY_MAX_BYTES 约束，实得 {}",
             buf.history_bytes()
         );
+    }
+
+    #[test]
+    fn replace_text_restores_snapped_selection_and_undo() {
+        let mut buf = TextBuffer::from_text("old");
+        let text = "a👩🏽‍💻b";
+        assert!(buf.replace_text(text, 2, 5));
+        assert_eq!(buf.text(), text);
+        assert_eq!(buf.anchor(), 1);
+        assert_eq!(buf.cursor(), 1);
+        assert!(buf.can_undo());
+
+        // 同一文本只移动选区，不制造新的撤销步骤。
+        let depth = buf.undo_depth();
+        assert!(!buf.replace_text(text, text.len(), 1));
+        assert_eq!(buf.undo_depth(), depth);
+        assert_eq!(buf.anchor(), text.len());
+        assert_eq!(buf.cursor(), 1);
+        assert_eq!(buf.selection(), Some((1, text.len())));
+
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "old");
+    }
+
+    #[test]
+    fn replace_text_truncates_at_a_utf8_boundary() {
+        let mut buf = TextBuffer::new();
+        let huge = "a".repeat(MAX_TEXT_LEN - 1) + "中";
+        assert!(buf.replace_text(huge, 0, usize::MAX));
+        assert_eq!(buf.len_bytes(), MAX_TEXT_LEN - 1);
+        assert!(buf.text().is_char_boundary(buf.len_bytes()));
+        assert_eq!(buf.cursor(), buf.len_bytes());
     }
 
     // ---------- 按词移动 / 选词 ----------

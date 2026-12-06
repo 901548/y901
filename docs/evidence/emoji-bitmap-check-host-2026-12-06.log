@@ -1,0 +1,4 @@
+    Checking ttf-parser v0.25.1
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Checking y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.93s

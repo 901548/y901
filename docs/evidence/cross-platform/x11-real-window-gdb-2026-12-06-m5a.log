@@ -1,0 +1,123 @@
+warning: Missing auto-load script at offset 0 in section .debug_gdb_scripts
+of file /mnt/f/Y901/target/debug/deps/real_window-019422ce325b10f9.
+Use `info auto-load python-scripts [REGEXP]' to list them.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+
+running 1 test
+test direct_render_tree_acks_main_pointer_capture_loss_without_popup ... [New Thread 0x7ffff7bff640 (LWP 33697)]
+[x11] 连接 DISPLAY=:100
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[New Thread 0x7fffe0455640 (LWP 33720)]
+[Detaching after vfork from child process 33722]
+[New Thread 0x7fffdfc54640 (LWP 33726)]
+[New Thread 0x7fffdeccb640 (LWP 33731)]
+[New Thread 0x7fffde4ca640 (LWP 33732)]
+[New Thread 0x7fffddcc9640 (LWP 33733)]
+[New Thread 0x7fffdd4c8640 (LWP 33734)]
+[New Thread 0x7fffd7b7f640 (LWP 33737)]
+[Thread 0x7fffd7b7f640 (LWP 33737) exited]
+[y901] X11 GPU 不可用（WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1），回退 SoftBackend + MIT-SHM
+[x11] 无弹层普通主树捕获丢失：直接 render_tree ack 通过
+
+Thread 2 "direct_render_t" received signal SIGSEGV, Segmentation fault.
+[Switching to Thread 0x7ffff7bff640 (LWP 33697)]
+0x00007fffe6841b10 in ?? ()
+
+Thread 8 (Thread 0x7fffdd4c8640 (LWP 33734) "direct_render_t"):
+#0  __futex_abstimed_wait_common64 (private=0, cancel=true, abstime=0x0, op=393, expected=0, futex_word=0x7ffff034e6cc) at ./nptl/futex-internal.c:57
+#1  __futex_abstimed_wait_common (cancel=true, private=0, abstime=0x0, clockid=0, expected=0, futex_word=0x7ffff034e6cc) at ./nptl/futex-internal.c:87
+#2  __GI___futex_abstimed_wait_cancelable64 (futex_word=futex_word@entry=0x7ffff034e6cc, expected=expected@entry=0, clockid=clockid@entry=0, abstime=abstime@entry=0x0, private=private@entry=0) at ./nptl/futex-internal.c:139
+#3  0x00007ffff7c93961 in __pthread_cond_wait_common (abstime=0x0, clockid=0, mutex=0x7ffff408bd40, cond=0x7ffff034e6a0) at ./nptl/pthread_cond_wait.c:503
+#4  ___pthread_cond_wait (cond=0x7ffff034e6a0, mutex=0x7ffff408bd40) at ./nptl/pthread_cond_wait.c:627
+#5  0x00007fffe683d74f in ?? ()
+#6  0x0000000000000004 in ?? ()
+#7  0x00007fffe6b8862b in ?? ()
+#8  0x00007ffff408bd40 in ?? ()
+#9  0x0000000000000001 in ?? ()
+#10 0x0000000000000000 in ?? ()
+
+Thread 7 (Thread 0x7fffddcc9640 (LWP 33733) "direct_render_t"):
+#0  __futex_abstimed_wait_common64 (private=0, cancel=true, abstime=0x0, op=393, expected=0, futex_word=0x7ffff034e6cc) at ./nptl/futex-internal.c:57
+#1  __futex_abstimed_wait_common (cancel=true, private=0, abstime=0x0, clockid=0, expected=0, futex_word=0x7ffff034e6cc) at ./nptl/futex-internal.c:87
+#2  __GI___futex_abstimed_wait_cancelable64 (futex_word=futex_word@entry=0x7ffff034e6cc, expected=expected@entry=0, clockid=clockid@entry=0, abstime=abstime@entry=0x0, private=private@entry=0) at ./nptl/futex-internal.c:139
+#3  0x00007ffff7c93961 in __pthread_cond_wait_common (abstime=0x0, clockid=0, mutex=0x7ffff408bd40, cond=0x7ffff034e6a0) at ./nptl/pthread_cond_wait.c:503
+#4  ___pthread_cond_wait (cond=0x7ffff034e6a0, mutex=0x7ffff408bd40) at ./nptl/pthread_cond_wait.c:627
+#5  0x00007fffe683d74f in ?? ()
+#6  0x0000000000000003 in ?? ()
+#7  0x00007fffe6b8862b in ?? ()
+#8  0x00007ffff408bd40 in ?? ()
+#9  0x0000000000000001 in ?? ()
+#10 0x0000000000000000 in ?? ()
+
+Thread 6 (Thread 0x7fffde4ca640 (LWP 33732) "direct_render_t"):
+#0  __futex_abstimed_wait_common64 (private=0, cancel=true, abstime=0x0, op=393, expected=0, futex_word=0x7ffff034e6c8) at ./nptl/futex-internal.c:57
+#1  __futex_abstimed_wait_common (cancel=true, private=0, abstime=0x0, clockid=0, expected=0, futex_word=0x7ffff034e6c8) at ./nptl/futex-internal.c:87
+#2  __GI___futex_abstimed_wait_cancelable64 (futex_word=futex_word@entry=0x7ffff034e6c8, expected=expected@entry=0, clockid=clockid@entry=0, abstime=abstime@entry=0x0, private=private@entry=0) at ./nptl/futex-internal.c:139
+#3  0x00007ffff7c93961 in __pthread_cond_wait_common (abstime=0x0, clockid=0, mutex=0x7ffff408bd40, cond=0x7ffff034e6a0) at ./nptl/pthread_cond_wait.c:503
+#4  ___pthread_cond_wait (cond=0x7ffff034e6a0, mutex=0x7ffff408bd40) at ./nptl/pthread_cond_wait.c:627
+#5  0x00007fffe683d74f in ?? ()
+#6  0x00007ffff00ed8c0 in ?? ()
+#7  0x00007fffe6b8862b in ?? ()
+#8  0x00007ffff408bd40 in ?? ()
+#9  0x0000000000000001 in ?? ()
+#10 0x0000000000000000 in ?? ()
+
+Thread 5 (Thread 0x7fffdeccb640 (LWP 33731) "direct_render_t"):
+#0  __futex_abstimed_wait_common64 (private=0, cancel=true, abstime=0x0, op=393, expected=0, futex_word=0x7ffff034e6c8) at ./nptl/futex-internal.c:57
+#1  __futex_abstimed_wait_common (cancel=true, private=0, abstime=0x0, clockid=0, expected=0, futex_word=0x7ffff034e6c8) at ./nptl/futex-internal.c:87
+#2  __GI___futex_abstimed_wait_cancelable64 (futex_word=futex_word@entry=0x7ffff034e6c8, expected=expected@entry=0, clockid=clockid@entry=0, abstime=abstime@entry=0x0, private=private@entry=0) at ./nptl/futex-internal.c:139
+#3  0x00007ffff7c93961 in __pthread_cond_wait_common (abstime=0x0, clockid=0, mutex=0x7ffff408bd40, cond=0x7ffff034e6a0) at ./nptl/pthread_cond_wait.c:503
+#4  ___pthread_cond_wait (cond=0x7ffff034e6a0, mutex=0x7ffff408bd40) at ./nptl/pthread_cond_wait.c:627
+#5  0x00007fffe683d74f in ?? ()
+#6  0x00007ffff00ed8c0 in ?? ()
+#7  0x00007fffe6b8862b in ?? ()
+#8  0x00007ffff408bd40 in ?? ()
+#9  0x0000000000000001 in ?? ()
+#10 0x0000000000000000 in ?? ()
+
+Thread 4 (Thread 0x7fffdfc54640 (LWP 33726) "direct_render_t"):
+#0  0x00007ffff7d18c9f in __GI___poll (fds=0x7fffd0000b70, nfds=1, timeout=10) at ../sysdeps/unix/sysv/linux/poll.c:29
+#1  0x00007fffe267514e in ?? () from /usr/lib/wsl/drivers/nvltsi.inf_amd64_7d04bd4cae6a0fde/libnvwgf2umx.so
+#2  0x00007fffe2675386 in ?? () from /usr/lib/wsl/drivers/nvltsi.inf_amd64_7d04bd4cae6a0fde/libnvwgf2umx.so
+#3  0x00007fffe2e87fa3 in ?? () from /usr/lib/wsl/drivers/nvltsi.inf_amd64_7d04bd4cae6a0fde/libnvwgf2umx.so
+#4  0x00007fffe2e87d16 in ?? () from /usr/lib/wsl/drivers/nvltsi.inf_amd64_7d04bd4cae6a0fde/libnvwgf2umx.so
+#5  0x00007ffff7c949e3 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
+#6  0x00007ffff7d26860 in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
+
+Thread 3 (Thread 0x7fffe0455640 (LWP 33720) "direct_render_t"):
+#0  0x00007ffff7d18c9f in __GI___poll (fds=0x7fffd8000b70, nfds=1, timeout=5000) at ../sysdeps/unix/sysv/linux/poll.c:29
+#1  0x00007fffe267514e in ?? () from /usr/lib/wsl/drivers/nvltsi.inf_amd64_7d04bd4cae6a0fde/libnvwgf2umx.so
+#2  0x00007fffe2675386 in ?? () from /usr/lib/wsl/drivers/nvltsi.inf_amd64_7d04bd4cae6a0fde/libnvwgf2umx.so
+#3  0x00007fffe2723aa0 in ?? () from /usr/lib/wsl/drivers/nvltsi.inf_amd64_7d04bd4cae6a0fde/libnvwgf2umx.so
+#4  0x00007ffff7c949e3 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
+#5  0x00007ffff7d26860 in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
+
+Thread 2 (Thread 0x7ffff7bff640 (LWP 33697) "direct_render_t"):
+#0  0x00007fffe6841b10 in ?? ()
+#1  0x00007ffff7c915b1 in __GI___nptl_deallocate_tsd () at ./nptl/nptl_deallocate_tsd.c:73
+#2  __GI___nptl_deallocate_tsd () at ./nptl/nptl_deallocate_tsd.c:22
+#3  0x00007ffff7c9486a in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:453
+#4  0x00007ffff7d26860 in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
+
+Thread 1 (Thread 0x7ffff7ea9c00 (LWP 33679) "real_window-019"):
+#0  __futex_abstimed_wait_common64 (private=128, cancel=true, abstime=0x0, op=265, expected=33697, futex_word=0x7ffff7bff910) at ./nptl/futex-internal.c:57
+#1  __futex_abstimed_wait_common (cancel=true, private=128, abstime=0x0, clockid=0, expected=33697, futex_word=0x7ffff7bff910) at ./nptl/futex-internal.c:87
+#2  __GI___futex_abstimed_wait_cancelable64 (futex_word=futex_word@entry=0x7ffff7bff910, expected=33697, clockid=clockid@entry=0, abstime=abstime@entry=0x0, private=private@entry=128) at ./nptl/futex-internal.c:139
+#3  0x00007ffff7c96544 in __pthread_clockjoin_ex (threadid=140737349940800, thread_return=0x0, clockid=0, abstime=0x0, block=<optimized out>) at ./nptl/pthread_join_common.c:105
+#4  0x00005555559fa9d1 in std::sys::thread::unix::Thread::join () at library/std/src/sys/thread/unix.rs:134
+#5  0x00005555557818d1 in std::thread::JoinInner::join<()> () at library/std/src/thread/mod.rs:1808
+#6  std::thread::JoinHandle::join<()> () at library/std/src/thread/mod.rs:1963
+#7  test::run_tests::RunningTest::join () at library/test/src/lib.rs:318
+#8  0x0000555555778f97 in test::run_tests<test::console::run_tests_console::{closure_env#2}> () at library/test/src/lib.rs:423
+#9  test::console::run_tests_console () at library/test/src/console.rs:327
+#10 0x0000555555781fb6 in test::test_main_with_exit_callback<test::test_main::{closure_env#0}> () at library/test/src/lib.rs:160
+#11 test::test_main () at library/test/src/lib.rs:101
+#12 0x000055555576c0ab in test::test_main_static () at library/test/src/lib.rs:183
+#13 0x00005555556e7193 in real_window::main () at crates/y901-backend-x11/tests/real_window.rs:1
+A debugging session is active.
+
+	Inferior 1 [process 33679] will be killed.
+
+Quit anyway? (y or n) [answered Y; input not from terminal]

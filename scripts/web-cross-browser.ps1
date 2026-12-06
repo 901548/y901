@@ -6,6 +6,10 @@
   Builds the default, a11y and webgl wasm packages, starts a local static
   server, then runs scripts/web-playwright-smoke.mjs.
 
+  The Playwright runner covers interaction, ARIA/IME, multiline TextArea
+  proxy input (append, Enter newline, Ctrl+A replacement, input/textarea
+  focus switching), fullscreen, multi-instance isolation, and optional WebGL2.
+
   This is separate from scripts/web-smoke.ps1, which remains the Chrome/CDP
   release evidence path. Playwright is intentionally not a Rust gate
   dependency and is not installed by this script.
@@ -15,6 +19,9 @@
 
   On Windows, Playwright WebKit is a MiniBrowser build. It is useful for
   engine-level compatibility, but it is not Safari/macOS acceptance.
+
+  Exit codes: 0 = PASS; 2 = optional prerequisite missing (SKIP[ENV], not a
+  release pass; a marker is written to target/web-cross-browser-skips.txt).
 
 .EXAMPLE
   pwsh -File scripts/web-cross-browser.ps1
@@ -30,6 +37,27 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$skipLogPath = Join-Path $root 'target\web-cross-browser-skips.txt'
+Remove-Item -LiteralPath $skipLogPath -Force -ErrorAction SilentlyContinue
+
+function Stop-CrossBrowserSkip([string]$Reason) {
+    $dir = Split-Path -Parent $skipLogPath
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+    }
+    try {
+        [System.IO.File]::WriteAllText(
+            $skipLogPath,
+            "SKIP[ENV]: $Reason`n",
+            [System.Text.UTF8Encoding]::new($false)
+        )
+    } catch {
+        Write-Step "FAIL: could not write skip marker: $($_.Exception.Message)"
+        exit 1
+    }
+    Write-Step "SKIP[ENV]: $Reason (not a pass; see $skipLogPath)"
+    exit 2
+}
 Set-Location $root
 
 function Write-Step([string]$Message) {
@@ -136,9 +164,7 @@ if (-not $script:Bindgen) {
 
 $module = Find-PlaywrightModule
 if (-not $module) {
-    Write-Step 'SKIP: Playwright module not found (not a pass)'
-    Write-Step 'Install with: npm exec --yes --package=playwright -- playwright install firefox webkit'
-    exit 0
+    Stop-CrossBrowserSkip 'Playwright module not found; install with: npm exec --yes --package=playwright -- playwright install firefox webkit'
 }
 $env:PLAYWRIGHT_MODULE = $module
 Write-Step "Playwright module: $module"
@@ -147,9 +173,7 @@ $requested = $Browsers.Split(',') | ForEach-Object { $_.Trim().ToLowerInvariant(
     Where-Object { $_ }
 $missing = @($requested | Where-Object { -not (Test-PlaywrightBrowser $_) })
 if ($missing.Count -gt 0) {
-    Write-Step "SKIP: missing Playwright browser builds: $($missing -join ', ') (not a pass)"
-    Write-Step 'Install with: npm exec --yes --package=playwright -- playwright install firefox webkit'
-    exit 0
+    Stop-CrossBrowserSkip ("missing Playwright browser builds: {0}; install with: npm exec --yes --package=playwright -- playwright install firefox webkit" -f ($missing -join ', '))
 }
 
 if (-not $SkipBuild) {

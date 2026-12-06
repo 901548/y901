@@ -1,0 +1,230 @@
+=== y901-backend-web --features a11y ===
+
+running 123 tests
+test aria::tests::action_args_are_redacted_from_debug_output ... ok
+test aria::tests::action_args_default_to_an_empty_object_and_reject_invalid_tables ... ok
+test aria::tests::aria_actions_carry_json_args_without_rewriting_them ... ok
+test aria::tests::aria_activation_ignores_disabled_nodes ... ok
+test aria::tests::aria_activation_keeps_legacy_click_for_old_mirrors ... ok
+test aria::tests::aria_activation_preserves_click_for_virtual_and_custom_actions ... ok
+test aria::tests::aria_clicks_ignore_a_missing_target_id ... ok
+test aria::tests::aria_clicks_keep_order_and_map_to_the_click_action ... ok
+test aria::tests::aria_expand_mapping_is_limited_to_tree_items ... ok
+test aria::tests::aria_tree_item_activation_selects_then_expands_or_collapses ... ok
+test aria::tests::container_id_is_stable ... ok
+test aria::tests::container_style_hides_visually_but_keeps_it_in_the_a11y_tree ... ok
+test aria::tests::focus_proxy_announces_the_combobox_value_from_its_data_attribute ... ok
+test aria::tests::focus_proxy_does_not_leak_sensitive_values ... ok
+test aria::tests::focus_proxy_marks_sensitive_nodes_even_without_a_summary_value ... ok
+test aria::tests::focus_proxy_never_reads_a_sensitive_active_descendant ... ok
+test aria::tests::focus_proxy_requires_an_explicit_focus_marker ... ok
+test aria::tests::focus_proxy_summarizes_the_active_dialog_button ... ok
+test aria::tests::focus_proxy_summarizes_the_active_list_item ... ok
+test aria::tests::focus_proxy_summarizes_the_active_tab ... ok
+test aria::tests::focus_proxy_summarizes_the_active_table_cell ... ok
+test aria::tests::focus_proxy_summarizes_the_active_tree_item ... ok
+test aria::tests::focus_proxy_summarizes_the_focused_textbox_without_copying_its_value ... ok
+test aria::tests::instance_container_ids_are_unique_and_keep_the_legacy_default ... ok
+test aria::tests::legacy_and_argument_constructors_are_both_available ... ok
+test aria::tests::non_textbox_focus_proxy_reports_the_intended_role_in_the_description ... ok
+test aria::tests::scoped_dom_ids_and_idrefs_are_namespaced_once ... ok
+test aria_action_dispatch_tests::mismatched_or_undeclared_parameterized_actions_are_rejected ... ok
+test aria_action_dispatch_tests::parameterized_action_keeps_its_args_until_dispatch ... ok
+test aria_action_dispatch_tests::parameterized_action_rejects_extra_fields_and_non_finite_values ... ok
+test aria_action_dispatch_tests::parameterized_click_without_args_keeps_the_builtin_click_path ... ok
+test aria_action_dispatch_tests::parameterless_action_emits_no_args_attr_and_dispatches_empty_object ... ok
+test aria_action_dispatch_tests::parameterless_action_rejects_unexpected_args ... ok
+test aria_action_dispatch_tests::parameterless_action_still_dispatches_with_an_empty_object ... ok
+test aria_action_dispatch_tests::semantic_action_args_survive_aria_mirror_and_dispatch ... ok
+test aria_action_dispatch_tests::virtual_builtin_activation_actions_keep_the_legacy_path ... ok
+test cursor_write_tests::changed_value_is_written ... ok
+test cursor_write_tests::empty_instance_keeps_the_legacy_ime_id ... ok
+test cursor_write_tests::ime_sensitivity_finds_sensitive_controls_inside_popups ... ok
+test cursor_write_tests::instance_ime_ids_are_unique ... ok
+test cursor_write_tests::invalid_instance_ids_are_rejected_before_touching_dom ... ok
+test cursor_write_tests::missing_important_priority_is_restored ... ok
+test cursor_write_tests::same_value_and_priority_is_skipped ... ok
+test debug_tests::raw_event_counters_classify_and_accumulate ... ok
+test font_engine::tests::blank_glyph_is_empty ... ok
+test font_engine::tests::constructs_soft_backend ... ok
+test fullscreen_error_tests::async_errors_are_isolated_per_instance_slot ... ok
+test keys::tests::altgr_and_option_are_left_to_the_input_event ... ok
+test keys::tests::backspace_works_again_as_soon_as_the_event_says_composition_ended ... ok
+test keys::tests::bottom_of_canvas_maps_to_last_ui_row ... ok
+test keys::tests::char_from_dom_ignores_named_keys ... ok
+test keys::tests::char_from_dom_matches_key_mapping_for_printables ... ok
+test keys::tests::code_wins_over_key_for_special_keys ... ok
+test keys::tests::control_keys_pass ... ok
+test keys::tests::do_not_refocus_when_focus_had_already_moved_elsewhere ... ok
+test keys::tests::duplicate_composition_commit_is_matched_exactly_once ... ok
+test keys::tests::keys_from_other_focus_do_not_pass ... ok
+test keys::tests::keyup_is_delivered_for_printable_and_control_keys ... ok
+test keys::tests::keyup_is_isolated_by_focus_and_composition ... ok
+test keys::tests::line_mode_delta_is_scaled_to_pixels ... ok
+test keys::tests::mapping_is_identity_inside_the_canvas ... ok
+test keys::tests::maps_arrow_keys_by_code ... ok
+test keys::tests::maps_function_keys_within_range ... ok
+test keys::tests::maps_modifier_flags_independently ... ok
+test keys::tests::maps_navigation_keys_by_code ... ok
+test keys::tests::maps_primary_middle_secondary_buttons ... ok
+test keys::tests::maps_printable_characters_from_key ... ok
+test keys::tests::maps_space_to_explicit_space_char ... ok
+test keys::tests::maps_special_keys_by_code ... ok
+test keys::tests::meta_is_folded_into_ctrl_for_macos_shortcuts ... ok
+test keys::tests::never_refocus_before_the_user_touched_the_canvas ... ok
+test keys::tests::nothing_passes_while_composing ... ok
+test keys::tests::out_of_range_values_are_clamped_or_safe ... ok
+test keys::tests::page_mode_converts_css_page_height_before_applying_dpr ... ok
+test keys::tests::page_mode_delta_is_scaled_to_viewport ... ok
+test keys::tests::pointer_pos_clamps_out_of_canvas_coordinates ... ok
+test keys::tests::pointer_pos_scales_css_pixels_by_dpr ... ok
+test keys::tests::pointer_pos_survives_bogus_inputs ... ok
+test keys::tests::printable_keys_are_left_to_the_input_event ... ok
+test keys::tests::refocus_when_user_was_typing_in_our_input ... ok
+test keys::tests::rejects_control_characters ... ok
+test keys::tests::rejects_non_printable_and_multi_char_keys ... ok
+test keys::tests::rejects_out_of_range_or_malformed_function_keys ... ok
+test keys::tests::rejects_side_buttons ... ok
+test keys::tests::top_of_canvas_maps_to_top_of_ui ... ok
+test keys::tests::unknown_delta_mode_falls_back_to_pixels ... ok
+test keys::tests::wheel_delta_is_negated_per_pixel ... ok
+test keys::tests::wheel_delta_of_non_finite_values_is_zero ... ok
+test pointer_move_coalescing_tests::button_events_keep_moves_in_order ... ok
+test pointer_move_coalescing_tests::consecutive_moves_collapse_to_the_latest_position ... ok
+test present::tests::all_four_upload_stages_survive_a_round_trip ... ok
+test present::tests::bgra_cache_updates_only_damaged_rects ... ok
+test present::tests::bogus_dpr_falls_back_to_one ... ok
+test present::tests::consecutive_rows_merge_into_one_band ... ok
+test present::tests::dirty_rect_conversion_only_touches_the_rect ... ok
+test present::tests::disjoint_changes_stay_separate ... ok
+test present::tests::dpr_one_keeps_css_size ... ok
+test present::tests::dpr_two_doubles_the_backing_store ... ok
+test present::tests::full_plan_matches_the_existing_full_conversion ... ok
+test present::tests::identical_frames_have_no_damage ... ok
+test present::tests::large_damage_plans_full_frame ... ok
+test present::tests::mismatched_buffer_length_is_not_comparable ... ok
+test present::tests::no_damage_plans_skip ... ok
+test present::tests::preserves_length_alpha_and_row_order ... ok
+test present::tests::record_upload_is_a_no_op_when_stats_are_off ... ok
+test present::tests::rect_copy_writes_only_that_region ... ok
+test present::tests::single_pixel_change_yields_one_pixel_rect ... ok
+test present::tests::skip_plan_does_not_convert_any_pixel ... ok
+test present::tests::small_damage_plans_rects ... ok
+test present::tests::swaps_channels_without_reordering_rows ... ok
+test present::tests::too_many_rects_plan_full_frame ... ok
+test present::tests::upload_stages_map_to_their_own_stage_ids ... ok
+test present::tests::zero_viewport_plans_full_frame ... ok
+test tick_timing_tests::idle_period_still_fires_on_accumulated_dt ... ok
+test tick_timing_tests::non_finite_elapsed_never_fires ... ok
+test tick_timing_tests::tick_is_due_at_or_after_the_period ... ok
+test web_clipboard::tests::empty_paste_is_not_the_same_as_never_read ... ok
+test web_clipboard::tests::paste_overwrites_previous_text ... ok
+test web_clipboard::tests::reset_clears_the_cache ... ok
+test web_clipboard::tests::set_clears_the_paste_flag ... ok
+test web_clipboard::tests::set_then_get_roundtrips ... ok
+test wheel_coalescing_tests::consecutive_wheels_at_the_same_point_accumulate ... ok
+test wheel_coalescing_tests::wheel_position_modifiers_and_button_events_keep_order ... ok
+
+test result: ok. 123 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+
+running 8 tests
+test binding_attribute_counts_are_stable ... ok
+test dom_type_names_are_pinned ... ok
+test every_quoted_js_name_is_accounted_for ... ok
+test global_window_stays_a_thread_local_static ... ok
+test namespaced_bindings_are_pinned ... ok
+test put_image_data_region_keeps_all_seven_arguments ... ok
+test tex_sub_image_2d_keeps_all_nine_arguments ... ok
+test webgl2_bindings_are_pinned ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+=== y901-a11y ===
+
+running 70 tests
+test aria::tests::absent_state_produces_no_attributes ... ok
+test aria::tests::active_descendant_is_mapped_to_an_existing_dom_id ... ok
+test aria::tests::dangling_references_are_omitted ... ok
+test aria::tests::declared_actions_are_mirrored_for_web_activation ... ok
+test aria::tests::disabled_and_focus_are_marked ... ok
+test aria::tests::dom_ids_are_stable_and_html_safe ... ok
+test aria::tests::duplicate_action_declarations_emit_one_action_args_entry ... ok
+test aria::tests::empty_action_names_do_not_emit_an_empty_token_list ... ok
+test aria::tests::fingerprint_changes_when_action_args_change ... ok
+test aria::tests::fingerprint_changes_when_semantics_change ... ok
+test aria::tests::fingerprint_distinguishes_sibling_structure ... ok
+test aria::tests::fingerprint_does_not_collide_on_field_boundaries ... ok
+test aria::tests::fingerprint_is_stable_for_the_same_tree ... ok
+test aria::tests::invalid_or_undeclared_action_args_are_omitted ... ok
+test aria::tests::json_finite_check_is_recursive ... ok
+test aria::tests::label_and_description_become_aria_attributes ... ok
+test aria::tests::label_and_description_refs_use_dom_ids ... ok
+test aria::tests::modal_dialog_exports_aria_modal ... ok
+test aria::tests::named_action_arguments_use_the_declared_parameter_name ... ok
+test aria::tests::non_range_value_does_not_emit_invalid_aria_valuetext ... ok
+test aria::tests::numeric_range_is_exported ... ok
+test aria::tests::one_invalid_action_does_not_suppress_other_valid_args ... ok
+test aria::tests::parameterized_action_args_are_mirrored_from_state ... ok
+test aria::tests::parameterless_actions_never_emit_action_args ... ok
+test aria::tests::required_and_invalid_map_to_aria ... ok
+test aria::tests::roles_map_to_aria_names ... ok
+test aria::tests::sensitive_nodes_are_marked_for_masking ... ok
+test aria::tests::sensitive_nodes_never_export_action_args ... ok
+test aria::tests::sensitive_range_values_are_not_exported ... ok
+test aria::tests::state_flags_map_to_the_right_aria_attributes ... ok
+test aria::tests::stats_counts_nodes_and_depth ... ok
+test aria::tests::textbox_value_is_text_content_not_aria_valuetext ... ok
+test aria::tests::unexposed_root_yields_no_tree ... ok
+test aria::tests::unexposed_subtree_is_skipped_entirely ... ok
+test aria::tests::unknown_roles_fall_back_to_generic ... ok
+test aria::tests::validated_action_args_enforces_the_exact_declared_shape ... ok
+test platform::tests::node_id_map_round_trips ... ok
+test platform::tests::reinserting_the_same_y901_id_overwrites_the_old_mapping ... ok
+test platform::tests::unknown_ids_return_none_instead_of_panicking ... ok
+test tests::accesskit_actions_route_to_focus_and_ui_events ... ok
+test tests::action_for_a_deleted_node_finds_nothing_and_is_dropped ... ok
+test tests::actions_are_mapped_and_unknown_ones_ignored ... ok
+test tests::allocating_the_same_id_twice_reuses_the_same_node_id ... ok
+test tests::bounds_are_exported_so_screen_readers_can_hit_test ... ok
+test tests::checked_and_expanded_state_reach_the_node ... ok
+test tests::empty_tree_still_produces_a_valid_update ... ok
+test tests::every_exposed_node_gets_a_distinct_id_and_maps_back ... ok
+test tests::fnv1a_matches_known_values ... ok
+test tests::focus_follows_the_focused_node ... ok
+test tests::focus_is_taken_from_a_focused_child ... ok
+test tests::hash_collision_probes_to_the_next_free_value ... ok
+test tests::id_depends_only_on_the_y901_id_not_on_position_or_order ... ok
+test tests::known_roles_map_to_accesskit_roles ... ok
+test tests::layout_only_containers_are_generic_not_groups ... ok
+test tests::live_region_is_exported ... ok
+test tests::node_id_does_not_shift_when_a_sibling_is_deleted ... ok
+test tests::non_sensitive_values_keep_numeric_and_text_forms ... ok
+test tests::numeric_value_range_and_step_are_exported ... ok
+test tests::popup_item_ids_are_stable_when_the_menu_is_rebuilt ... ok
+test tests::popup_subtree_is_reachable_and_actionable ... ok
+test tests::position_is_not_used_as_a_fake_label ... ok
+test tests::required_and_invalid_state_reach_the_node ... ok
+test tests::sensitive_values_are_masked_in_accesskit ... ok
+test tests::set_value_routes_text_and_numeric_data_separately ... ok
+test tests::set_value_without_matching_data_is_ignored ... ok
+test tests::tree_update_contains_every_exposed_node ... ok
+test tests::unexposed_nodes_neither_get_an_id_nor_appear_in_the_map ... ok
+test tests::unexposed_subtree_is_skipped_entirely ... ok
+test tests::unknown_and_theme_only_roles_are_not_guessed ... ok
+test tests::zero_sized_nodes_have_no_bounds ... ok
+
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+running 1 test
+test crates\y901-a11y\src\lib.rs - (line 23) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+WEB FEATURE TESTS: OK

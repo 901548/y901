@@ -1,0 +1,38 @@
+Diff in \\?\F:\Y901\crates\y901-widgets\tests\rich_text_wrap.rs:291:
+         vec!["e\u{301}".to_string(), "x".to_string()],
+         "cross-span combining mark must not become a standalone grapheme: {lines:?}"
+     );
+-    assert_eq!(recorder.texts.len(), 2, "the whole cluster must be one draw call");
++    assert_eq!(
++        recorder.texts.len(),
++        2,
++        "the whole cluster must be one draw call"
++    );
+     assert_eq!(recorder.texts[0].1, "e\u{301}");
+     assert!(!recorder.texts[0].2.bold);
+     assert_eq!(recorder.texts[1].1, "x");
+Diff in \\?\F:\Y901\crates\y901-widgets\tests\rich_text_wrap.rs:323:
+         vec!["👩\u{200D}👩".to_string(), "x".to_string()],
+         "cross-span ZWJ emoji must not break at a span seam: {lines:?}"
+     );
+-    assert_eq!(recorder.texts.len(), 2, "the whole cluster must be one draw call");
++    assert_eq!(
++        recorder.texts.len(),
++        2,
++        "the whole cluster must be one draw call"
++    );
+     assert_eq!(recorder.texts[0].1, "👩\u{200D}👩");
+     assert!(!recorder.texts[0].2.bold);
+     assert_eq!(recorder.texts[1].1, "x");
+Diff in \\?\F:\Y901\crates\y901-widgets\tests\rich_text_wrap.rs:389:
+ 
+     let calls = metrics.calls.borrow();
+     assert_eq!(
+-        calls.iter().filter(|text| text.as_str() == "e\u{301}").count(),
++        calls
++            .iter()
++            .filter(|text| text.as_str() == "e\u{301}")
++            .count(),
+         1,
+         "the cross-span cluster must be shaped exactly once: {calls:?}"
+     );

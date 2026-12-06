@@ -6,6 +6,7 @@
 //! | 12 | CreateVertexShader |
 //! | 15 | CreatePixelShader |
 //! | 20 | CreateBlendState |
+//! | 24 | CreateQuery |
 //!
 //! ## ID3D11DeviceContext
 //! |-----|------|
@@ -18,6 +19,9 @@
 //! | 18 | IASetVertexBuffers |
 //! | 21 | DrawInstanced |
 //! | 24 | IASetPrimitiveTopology |
+//! | 27 | Begin |
+//! | 28 | End |
+//! | 29 | GetData |
 //! | 33 | OMSetRenderTargets |
 //! | 35 | OMSetBlendState |
 //! | 44 | RSSetViewports |
@@ -441,6 +445,12 @@ const D3D11_MAP_READ: u32 = 1;
 const D3D11_USAGE_STAGING: u32 = 3;
 /// `D3D11_CPU_ACCESS_READ`
 const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
+const D3D11_QUERY_TIMESTAMP: u32 = 2;
+const D3D11_QUERY_TIMESTAMP_DISJOINT: u32 = 3;
+/// `S_FALSE`：查询结果尚未就绪（不是失败，需要继续轮询）。
+const HRESULT_S_FALSE: Hresult = 1;
+/// 诊断模式下等待 GPU 查询结果的上限，避免设备挂起时卡死 UI 线程。
+const GPU_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const D3D11_FILTER_MIN_MAG_MIP_LINEAR: u32 = 0x15;
 const D3D11_TEXTURE_ADDRESS_CLAMP: u32 = 3;
@@ -595,6 +605,27 @@ struct SubresourceData {
     row_pitch: u32,
     slice_pitch: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct QueryDesc {
+    query: u32,
+    misc_flags: u32,
+}
+
+/// `D3D11_QUERY_DATA_TIMESTAMP_DISJOINT` 的 ABI 布局。
+///
+/// `BOOL` 是 32 位，但结构体按 8 字节对齐，尾部有 4 字节填充；显式写出
+/// `padding` 后可以用 `size_of` 在启动期锁定，避免把错误大小传给 GetData。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TimestampDisjoint {
+    frequency: u64,
+    disjoint: i32,
+    padding: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<TimestampDisjoint>() == 16);
 
 /// Describe a tightly packed RGBA8 square texture for D3D11.
 ///
@@ -762,6 +793,7 @@ com_type!(BlendState, "ID3D11BlendState");
 com_type!(RasterizerState, "ID3D11RasterizerState");
 com_type!(ShaderResourceView, "ID3D11ShaderResourceView");
 com_type!(SamplerState, "ID3D11SamplerState");
+com_type!(Query, "ID3D11Query");
 com_type!(Blob, "ID3DBlob");
 
 // ============================ vtable ============================
@@ -837,6 +869,8 @@ struct DeviceVtbl {
         unsafe extern "system" fn(*mut c_void, *const RasterizerDesc, *mut *mut c_void) -> Hresult,
     create_sampler_state:
         unsafe extern "system" fn(*mut c_void, *const SamplerDesc, *mut *mut c_void) -> Hresult,
+    create_query:
+        unsafe extern "system" fn(*mut c_void, *const QueryDesc, *mut *mut c_void) -> Hresult,
 }
 
 #[repr(C)]
@@ -877,7 +911,13 @@ struct ContextVtbl {
     reserved_8: [*const c_void; 2],
     iaset_primitive_topology: unsafe extern "system" fn(*mut c_void, u32),
     // 25..=32
-    reserved_9: [*const c_void; 8],
+    // 25..=26
+    reserved_9a: [*const c_void; 2],
+    begin: unsafe extern "system" fn(*mut c_void, *mut c_void),
+    end: unsafe extern "system" fn(*mut c_void, *mut c_void),
+    get_data: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> Hresult,
+    // 30..=32
+    reserved_9b: [*const c_void; 3],
     omset_render_targets:
         unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void),
     reserved_10: *const c_void,
@@ -1196,9 +1236,80 @@ impl Device {
         }
         SamplerState::from_raw(raw).ok_or_else(|| "CreateSamplerState returned null".into())
     }
+
+    /// 创建 GPU 计时查询。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是**本线程且未释放**的 ID3D11Device；`query` 必须是 SDK 定义的
+    /// `D3D11_QUERY_*` 枚举值。成功时返回值接管 COM 所有权。
+    unsafe fn create_query(&self, query: u32) -> Result<Query, String> {
+        let table = vtbl::<DeviceVtbl>(self.as_ptr());
+        let desc = QueryDesc {
+            query,
+            misc_flags: 0,
+        };
+        let mut raw: *mut c_void = null_mut();
+        let hr = (table.create_query)(self.as_ptr(), &desc, &mut raw);
+        if hr < 0 {
+            return Err(format!("CreateQuery failed: 0x{:08X}", hr as u32));
+        }
+        Query::from_raw(raw).ok_or_else(|| "CreateQuery returned null".into())
+    }
 }
 
 impl Context {
+    /// 开始一个异步查询（`ID3D11DeviceContext::Begin`）。
+    ///
+    /// # Safety
+    ///
+    /// `query` 必须由**创建本 context 的 device** 创建；D3D11 要求 Begin/End 成对。
+    unsafe fn begin(&self, query: &Query) {
+        let table = vtbl::<ContextVtbl>(self.as_ptr());
+        (table.begin)(self.as_ptr(), query.as_ptr());
+    }
+
+    /// 结束一个异步查询（`ID3D11DeviceContext::End`）。
+    ///
+    /// # Safety
+    ///
+    /// 必须与同一对象的 `Begin` 配对，且查询类型允许 End。
+    unsafe fn end(&self, query: &Query) {
+        let table = vtbl::<ContextVtbl>(self.as_ptr());
+        (table.end)(self.as_ptr(), query.as_ptr());
+    }
+
+    /// 读取一次查询结果（`GetData` flags = 0；会 flush 命令缓冲）。
+    ///
+    /// # Safety
+    ///
+    /// `data` 必须指向至少 `size` 字节的可写内存，且 `size` 必须与查询类型匹配。
+    /// 返回 0 才表示结果完整可用；`S_FALSE` 表示尚未就绪，负值表示失败。
+    unsafe fn get_data(&self, query: &Query, data: *mut c_void, size: u32) -> Hresult {
+        let table = vtbl::<ContextVtbl>(self.as_ptr());
+        (table.get_data)(self.as_ptr(), query.as_ptr(), data, size, 0)
+    }
+
+    /// 轮询到查询结果就绪、失败或到达共享 deadline。
+    ///
+    /// D3D11 的 `GetData(flags=0)` **不是阻塞等待**：结果未就绪时返回
+    /// `S_FALSE`，调用方必须自己重试。这里只在显式开启统计时使用，所以
+    /// 轮询开销不会进入默认渲染路径。deadline 由 `GpuTimer::read` 为三次查询
+    /// **统一创建**，保证设备挂起时的总等待上限仍是一次 `GPU_QUERY_TIMEOUT`。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Context::get_data`]。
+    unsafe fn get_data_blocking(
+        &self,
+        query: &Query,
+        data: *mut c_void,
+        size: u32,
+        deadline: std::time::Instant,
+    ) -> Hresult {
+        poll_query_until(deadline, || unsafe { self.get_data(query, data, size) })
+    }
+
     /// # Safety
     ///
     /// `target` 的视图必须由**创建本 context 的 device** 产生；传 `None` 是合法的（解绑）。
@@ -2189,6 +2300,290 @@ impl ImageTexture {
     }
 }
 
+/// D3D11 GPU 执行时间查询。
+///
+/// 三个查询对象在设备生命周期内复用：一个 disjoint 包围整个区间，两个
+/// timestamp 分别落在绘制开始/结束。统计开启时才会 `Begin`/`End` 并同步
+/// 轮询取回结果；这会让 CPU 等待 GPU 完成，仅用于显式诊断模式。查询对象本身
+/// 随设备创建（三次 COM 分配），但默认渲染路径**不提交查询、不读取结果、
+/// 不等待 GPU**。
+struct GpuTimer {
+    disjoint: Query,
+    start: Query,
+    end: Query,
+}
+
+impl GpuTimer {
+    /// # Safety
+    ///
+    /// `device` 必须是本线程、未释放且支持 D3D11 timestamp query 的设备。
+    unsafe fn new(device: &Device) -> Result<Self, String> {
+        Ok(Self {
+            disjoint: device.create_query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+            start: device.create_query(D3D11_QUERY_TIMESTAMP)?,
+            end: device.create_query(D3D11_QUERY_TIMESTAMP)?,
+        })
+    }
+
+    /// 在第一条 GPU 绘制命令之前调用。
+    ///
+    /// # Safety
+    ///
+    /// 查询对象必须由当前 context 的 device 创建，且上一次结果已经取回。
+    unsafe fn begin(&self, context: &Context) {
+        context.begin(&self.disjoint);
+        context.end(&self.start);
+    }
+
+    /// 在所有本帧 GPU 命令之后结束区间。
+    ///
+    /// 这里只排队两条 `End` 命令，**不阻塞**；真正等待 GPU 完成的 `GetData`
+    /// 放在 [`GpuTimer::read`]，由调用方在结束 CPU 提交计时之后再调用。
+    ///
+    /// # Safety
+    ///
+    /// 必须与 [`GpuTimer::begin`] 成对调用；查询对象必须仍属于当前设备。
+    unsafe fn end(&self, context: &Context) {
+        context.end(&self.end);
+        context.end(&self.disjoint);
+    }
+
+    /// 等待查询完成并取回 GPU 执行时长。
+    ///
+    /// 返回 `Err` 表示本帧没有可信的 GPU 时间；调用方应保留“不可测”而不写 0。
+    ///
+    /// # Safety
+    ///
+    /// 必须与 [`GpuTimer::begin`] / [`GpuTimer::end`] 成对调用；查询对象必须
+    /// 仍属于当前设备。本方法会轮询 `GetData` 直到结果就绪（有超时），
+    /// 因此会等待 GPU 完成。
+    unsafe fn read(&self, context: &Context) -> Result<std::time::Duration, &'static str> {
+        let deadline = std::time::Instant::now() + GPU_QUERY_TIMEOUT;
+        let mut disjoint = TimestampDisjoint::default();
+        let hr = context.get_data_blocking(
+            &self.disjoint,
+            &mut disjoint as *mut TimestampDisjoint as *mut c_void,
+            std::mem::size_of::<TimestampDisjoint>() as u32,
+            deadline,
+        );
+        if hr != 0 {
+            eprintln!(
+                "[y901] timestamp disjoint GetData 失败 hr=0x{:08X} size={}",
+                hr as u32,
+                std::mem::size_of::<TimestampDisjoint>()
+            );
+            return Err("D3D11 timestamp disjoint GetData 失败");
+        }
+
+        let mut start = 0u64;
+        if context.get_data_blocking(
+            &self.start,
+            &mut start as *mut u64 as *mut c_void,
+            std::mem::size_of::<u64>() as u32,
+            deadline,
+        ) != 0
+        {
+            return Err("D3D11 timestamp start GetData 失败");
+        }
+        let mut end = 0u64;
+        if context.get_data_blocking(
+            &self.end,
+            &mut end as *mut u64 as *mut c_void,
+            std::mem::size_of::<u64>() as u32,
+            deadline,
+        ) != 0
+        {
+            return Err("D3D11 timestamp end GetData 失败");
+        }
+
+        gpu_duration_from_ticks(disjoint.frequency, start, end, disjoint.disjoint != 0)
+            .ok_or("D3D11 GPU timestamp 不连续或频率无效")
+    }
+}
+
+/// 轮询查询结果，直到就绪、失败或到达共享 deadline。
+///
+/// 同一个 `GpuTimer::read` 的三次 `GetData` **必须共用同一个 deadline**：
+/// 若每个查询各自创建 2 秒上限，设备挂起时总等待会变成约 4 秒。这里用 1ms
+/// 短睡眠替代 `yield_now()`，避免诊断模式在 GUI 线程上空转占满一个核。
+fn poll_query_until(deadline: std::time::Instant, mut query: impl FnMut() -> Hresult) -> Hresult {
+    loop {
+        let hr = query();
+        if hr != HRESULT_S_FALSE {
+            return hr;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return hr;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(1)),
+        );
+    }
+}
+
+/// 把 D3D11 的 tick 差值换算成 `Duration`。
+///
+/// `disjoint != 0` 表示期间发生了 GPU 时钟域切换，数值不可比；`end < start`
+/// 或频率为 0 同样必须拒绝。所有边界都用 `u128` 计算，避免纳秒换算溢出。
+fn gpu_duration_from_ticks(
+    frequency: u64,
+    start: u64,
+    end: u64,
+    disjoint: bool,
+) -> Option<std::time::Duration> {
+    if disjoint || frequency == 0 || end < start {
+        return None;
+    }
+    let nanos = u128::from(end - start).saturating_mul(1_000_000_000) / u128::from(frequency);
+    Some(std::time::Duration::new(
+        (nanos / 1_000_000_000) as u64,
+        (nanos % 1_000_000_000) as u32,
+    ))
+}
+
+#[cfg(test)]
+mod gpu_timer_tests {
+    use super::*;
+
+    #[test]
+    fn query_polling_respects_a_shared_deadline() {
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let mut calls = 0;
+        let hr = poll_query_until(past, || {
+            calls += 1;
+            HRESULT_S_FALSE
+        });
+        assert_eq!(hr, HRESULT_S_FALSE);
+        assert_eq!(calls, 1, "deadline 已过时不得继续读取后续查询");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut calls = 0;
+        let hr = poll_query_until(deadline, || {
+            calls += 1;
+            if calls < 3 {
+                HRESULT_S_FALSE
+            } else {
+                0
+            }
+        });
+        assert_eq!(hr, 0);
+        assert_eq!(calls, 3, "结果就绪后应立即返回");
+    }
+
+    #[test]
+    fn gpu_timer_read_uses_one_deadline_and_does_not_busy_wait() {
+        let src = include_str!("d3d11.rs");
+        let start = src
+            .find("unsafe fn read(&self, context: &Context)")
+            .expect("GpuTimer::read 存在");
+        let end = src[start..]
+            .find("/// 把 D3D11 的 tick 差值")
+            .map(|i| start + i)
+            .expect("read 结束后应紧跟 tick 换算文档");
+        let read_body = &src[start..end];
+        assert_eq!(
+            read_body.matches("let deadline =").count(),
+            1,
+            "三次查询必须共用一个 deadline"
+        );
+        assert_eq!(
+            read_body.matches("get_data_blocking(").count(),
+            3,
+            "disjoint/start/end 三次查询都应经过统一的轮询入口"
+        );
+        assert!(
+            read_body.find("let deadline =").unwrap()
+                < read_body.find("get_data_blocking(").unwrap(),
+            "deadline 必须在第一次查询前创建"
+        );
+
+        let helper = src
+            .find("fn poll_query_until(")
+            .expect("poll_query_until 存在");
+        let helper_end = src[helper..]
+            .find("\n}")
+            .map(|i| helper + i)
+            .expect("poll_query_until 结束");
+        let helper_body = &src[helper..helper_end];
+        assert!(
+            helper_body.contains("std::thread::sleep"),
+            "超时轮询必须让出 CPU，不能用忙等"
+        );
+        assert!(
+            !helper_body.contains("yield_now"),
+            "yield_now 在 2 秒超时窗口内会持续占用 GUI 线程"
+        );
+    }
+
+    #[test]
+    fn gpu_ticks_convert_to_duration() {
+        // 1 GHz：1 tick = 1 ns。
+        assert_eq!(
+            gpu_duration_from_ticks(1_000_000_000, 100, 250, false),
+            Some(std::time::Duration::from_nanos(150))
+        );
+        // 10 MHz：1 tick = 100 ns，150 ticks = 15 µs。
+        assert_eq!(
+            gpu_duration_from_ticks(10_000_000, 40, 190, false),
+            Some(std::time::Duration::from_micros(15))
+        );
+        // 纳秒除法向下取整（1 tick @ 3 Hz = 333 333 333 ns）。
+        assert_eq!(
+            gpu_duration_from_ticks(3, 0, 1, false),
+            Some(std::time::Duration::from_nanos(333_333_333))
+        );
+    }
+
+    #[test]
+    fn gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges() {
+        assert_eq!(
+            gpu_duration_from_ticks(1_000_000_000, 1, 2, true),
+            None,
+            "disjoint 期间 GPU 时钟域可能切换，差值不可比"
+        );
+        assert_eq!(
+            gpu_duration_from_ticks(0, 1, 2, false),
+            None,
+            "频率为 0 无法换算"
+        );
+        assert_eq!(
+            gpu_duration_from_ticks(1_000_000_000, 9, 8, false),
+            None,
+            "结束时间早于开始时间必须拒绝"
+        );
+    }
+
+    #[test]
+    fn gpu_tick_math_does_not_overflow_u64() {
+        // u64::MAX ticks × 1e9 ns 会溢出 u64；u128 路径必须仍给出饱和的大值。
+        let d = gpu_duration_from_ticks(1, 0, u64::MAX, false).expect("合法区间");
+        assert!(d > std::time::Duration::from_secs(1_000_000_000));
+    }
+
+    #[test]
+    fn query_vtable_slots_match_d3d11_abi() {
+        // 这些偏移写错会直接调用到相邻接口。用 ABI 槽位固定住：
+        // Device::CreateQuery = 24；Context::Begin/End/GetData = 27/28/29。
+        let ptr = std::mem::size_of::<*const c_void>();
+        assert_eq!(std::mem::offset_of!(DeviceVtbl, create_query) / ptr, 24);
+        assert_eq!(std::mem::offset_of!(ContextVtbl, begin) / ptr, 27);
+        assert_eq!(std::mem::offset_of!(ContextVtbl, end) / ptr, 28);
+        assert_eq!(std::mem::offset_of!(ContextVtbl, get_data) / ptr, 29);
+        // 相邻的既有接口也必须仍在原槽位（防止 reserved 数组长度漂移）。
+        assert_eq!(
+            std::mem::offset_of!(ContextVtbl, omset_render_targets) / ptr,
+            33
+        );
+        assert_eq!(
+            std::mem::offset_of!(ContextVtbl, omset_blend_state) / ptr,
+            35
+        );
+    }
+}
+
 /// D3D11 管线集合：设备、上下文、交换链、自持渲染目标与字形图集。
 pub struct Gfx {
     atlas: Option<Atlas>,
@@ -2225,6 +2620,8 @@ pub struct Gfx {
     next_image: u64,
     /// 是否有图片纹理等待用 CPU 阴影重建 GPU 资源。
     images_pending_restore: bool,
+    /// GPU timestamp 查询；设备重建时随设备一起替换。
+    gpu_timer: Option<GpuTimer>,
 }
 
 impl Gfx {
@@ -2256,6 +2653,7 @@ impl Gfx {
             images: std::collections::HashMap::new(),
             next_image: 0,
             images_pending_restore: false,
+            gpu_timer: None,
         };
         gfx.rebuild(hwnd, width, height)?;
         Ok(gfx)
@@ -2295,6 +2693,8 @@ impl Gfx {
         self.rtv = None;
         self.swap_chain = None;
         self.context = None;
+        // 查询对象属于旧设备，必须在 Release 设备之前先放掉。
+        self.gpu_timer = None;
         self.device = None;
         // `next_image` **不回绕**：id 单调递增，避免新旧表混用时别名冲突。
         // 新设备/新自持 RT 的内容全部未初始化；下一帧不得只刷新旧脏区。
@@ -2302,6 +2702,15 @@ impl Gfx {
 
         let (device, context, swap_chain) = create_device_and_swap_chain(hwnd, width, height)?;
         let pipeline = create_pipeline(&device)?;
+        // 查询创建失败**不阻断重建**：默认渲染不受影响，只是统计里
+        // `gpu_execute` 会以“查询不可用”交付，绝不写 0。
+        let gpu_timer = match GpuTimer::new(&device) {
+            Ok(timer) => Some(timer),
+            Err(err) => {
+                eprintln!("[y901] GPU timestamp query 创建失败：{err}（gpu_execute 将不可测）");
+                None
+            }
+        };
         let texture = swap_chain.back_buffer(0)?;
         let rtv = device.create_render_target(&texture)?;
 
@@ -2310,6 +2719,7 @@ impl Gfx {
         self.swap_chain = Some(swap_chain);
         self.context = Some(context);
         self.device = Some(device);
+        self.gpu_timer = gpu_timer;
         self.width = width;
         self.height = height;
 
@@ -2904,6 +3314,25 @@ impl Gfx {
             self.dirty.as_deref().filter(|list| !list.is_empty())
         };
         let full_frame = dirty.is_none();
+        // **只有统计开启时才提交/读取查询**：默认渲染路径不碰 timestamp query。
+        // Begin 放在第一条清屏/绘制命令之前，区间覆盖 draw + blit，不含 Present。
+        let gpu_timer = self.gpu_timer.as_ref();
+        let gpu_started = if let Some(a) = acc.as_deref_mut() {
+            // 设备丢失重试时两次调用共用累计器；每次尝试重新判定本段是否可信。
+            a.gpu_failed = false;
+            match gpu_timer {
+                Some(timer) => {
+                    timer.begin(context);
+                    true
+                }
+                None => {
+                    a.gpu_failed = true;
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if let Some(rects) = dirty {
             for &rect in rects {
                 let is_full = rect.left == 0
@@ -2944,6 +3373,12 @@ impl Gfx {
 
         // ---- 阶段 B：自持 RT → 后备缓冲 ----
         blit_cached(context, pipeline, cached, atlas, rtv, w, h);
+        // 只排队 End，不在这里阻塞；读取放到 submit 计时收口之后。
+        if gpu_started {
+            if let Some(timer) = gpu_timer {
+                timer.end(context);
+            }
+        }
 
         self.frames = self.frames.saturating_add(1);
 
@@ -3097,8 +3532,21 @@ impl Gfx {
         // ---- 提交段收口（到 present 调用**之前**为止）----
         // 这样 `backend_submit` 与 `present_blocking` 互斥：二者相加不会超过
         // `window.render` 的实际墙钟，第 2 阶段的 `backend_stage_sum` 断言继续成立。
+        // **先停止 CPU 计时，再阻塞取 GPU 结果**：等待 GPU 完成的诊断开销不能
+        // 记进 backend_submit，否则开启统计本身就会把提交阶段“测慢”。
         if let (Some(a), Some(t)) = (acc.as_deref_mut(), submit_start) {
             a.submit.add(t.elapsed());
+        }
+        if gpu_started {
+            if let (Some(a), Some(timer)) = (acc.as_deref_mut(), gpu_timer) {
+                match timer.read(context) {
+                    Ok(elapsed) => a.gpu_execute.add(elapsed),
+                    Err(err) => {
+                        a.gpu_failed = true;
+                        eprintln!("[y901] gpu_execute 读取失败：{err}");
+                    }
+                }
+            }
         }
 
         // **无头模式**：渲染与回读照常做，但**不 Present**。
@@ -3859,6 +4307,14 @@ mod device_object_lifetime_tests {
         assert!(
             body.contains("self.restore_pending_images()"),
             "rebuild 必须在创建新设备后按 CPU 阴影恢复图片纹理"
+        );
+        assert!(
+            body.contains("self.gpu_timer = None"),
+            "rebuild 必须释放旧设备的 timestamp 查询对象"
+        );
+        assert!(
+            body.contains("GpuTimer::new(&device)"),
+            "rebuild 必须在新设备上重建 timestamp 查询对象"
         );
     }
 }

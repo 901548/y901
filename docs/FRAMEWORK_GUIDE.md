@@ -2,6 +2,13 @@
 
 本指南面向"要写一个新组件/一个新应用"的开发者。
 
+平台构建、运行和诊断入口先看对应 runbook：
+
+- Windows：[`runbooks/win32.md`](runbooks/win32.md)；进程内 `DebugProbe`
+  （`desktop-debug`）见 [`runbooks/win32-debug.md`](runbooks/win32-debug.md)
+- Linux/X11：[`runbooks/x11.md`](runbooks/x11.md)
+- Web/wasm32：[`runbooks/web.md`](runbooks/web.md)
+
 ## 0. 五条铁律
 
 1. **框架不认识平台**：画图走 `RenderCtx`，量字走 `TextMetrics`。
@@ -190,9 +197,11 @@ fn semantics(&self) -> Semantics {
 如果处理器读取 `args.index`，就声明 `action_spec_named("select", InputKind::Number,
 "index")`，不要声明无参 `select`；如果动作只有配置了回调 / 命令才有意义，就只在
 回调存在时把它放进 `Semantics::actions`。网关在派发前调用
-`ActionSpec::validate_args(&args)`：无参动作不限制参数以保持兼容；带参动作要求
-`args` 是对象、包含 `arg_name()` 键，且值的 JSON 类型匹配 `InputKind`，缺参或错类型
-直接拒绝，不产生命令。
+`ActionSpec::validated_args(&args)`：无参动作只接受 `null` 或空对象；带参动作要求
+`args` 是对象、**恰好**包含 `arg_name()` 一个键，且值的 JSON 类型匹配 `InputKind`。
+额外字段、缺参、错类型都直接拒绝，不产生命令；通过后只返回规范化后的声明参数。
+旧 `validate_args` 仍保留给需要宽松兼容的调用方（无参不限、额外键允许），但 Web
+调试入口使用严格版本，防止外部工具绕过动作 schema 夹带参数。
 
 ### 6.1 顶层语义字段 vs `state` 字段
 
@@ -264,8 +273,16 @@ id 是外部工具定位节点的**唯一稳定锚点**，也是 `query` 的筛�
 
 1. **扁平、可读、不以数字开头**；
 2. 列表项用**数据索引**而不是屏幕序号（滚动后不变）；
-3. 同一个 id 在树里**唯一**——重复会让 `find`/`dispatch_to` 命中第一个；
+3. 同一个 id 在**主树 + 全部浮层**里唯一——重复会让 `find`/`dispatch_to`
+   命中第一个，也会让无障碍与自动化定位产生歧义；
 4. 动态内容（行、页签）把变化的部分放到最后一段。
+
+`UiTree` 在结构入口统一执行这条契约：`add_node` / `insert_node` 拒绝与主树
+已有节点、任意浮层节点或新子树内部重复的 id；`open_popup` /
+`open_modal_popup` 也拒绝跨主树/浮层冲突。关闭浮层后，它的 id 可以被安全复用。
+初始根树与 `root_mut()` 属于低级替换路径，仍可能绕过检查；诊断面板或测试可用
+`UiTree::duplicate_ids()` 一次性扫描主树与全部浮层，返回按首次发现顺序去重的
+冲突 id 列表（正常应为空）。
 
 配套的查询示例：
 
@@ -458,20 +475,32 @@ pub enum FocusError { NotFound, NotFocusable, Vetoed }
 **为什么会顺手改**：它就与被替换的 `to_string()` 在同一行循环里。
 按纪律报备：这是**超出"消除分配"范围的行为变化**，如需独立提交可回退。
 
-## §23 TODO：`draw_char` 的"零分配"未实测
+## §23 已收口：`draw_char` 的"零分配"已实测
 
 `RenderCtx::draw_char` 的默认实现用栈缓冲（`[u8; 4]` + `encode_utf8`），
-理论上零堆分配。但**没有用分配计数器验证**：
+现在由两个**独立测试二进制**用线程局部 `GlobalAlloc` 计数器直接验证：
 
-- 替换 `#[global_allocator]` 会污染整个测试二进制；
-- `String` 分配可能来自框架其它层，难以归因到"这一格"。
+- `crates/y901-ui/tests/text_alloc.rs`：1920 次混合 ASCII / CJK / emoji
+  的默认 `draw_char` 断言 **0 次分配 / 0 B**；同一文件还比较 2k 与 8k
+  字符折行布局的分配增长，防止未来的 O(n²) 临时缓冲区。
+- `crates/y901-extras/tests/terminal_render_alloc.rs`：真实
+  `TerminalWidget` 完成 VT 解析与预热后，测量完整 80×24 帧
+  `Widget::render`，同样断言 **0 次分配**；结构断言
+  `terminal_render_has_no_to_string` 保留为第二层防线。
 
-当前防线是结构测试 `terminal_render_has_no_to_string`（`render` 方法体里无
-`to_string()`）。它的弱点是改注释也可能骗过。
+为什么用独立二进制：计数分配器会给每次分配加原子/TLS 操作，混进计时基准
+会让“性能退化”变成测量工具自己的开销。计数器是线程局部的，默认并行测试
+不会把其他用例的分配算进来。
 
-**若要坐实**：用 `dhat` 或自定义 allocator + 独立测试二进制，测"渲染一帧
-80×24 终端的分配次数"。成本约半天，收益是能抓住"未来有人在渲染路径里
-偷偷分配"的回归。
+release 证据（2026-12-06）：
+
+- `draw_char`：1920 次绘制，`alloc_count=0`；
+- 终端整帧：661 次非空字符绘制 + 1 次背景填充，`alloc_count=0`；
+- 折行布局：2k→8k 字符时分配 68→226 次、38,661→155,099 B，
+  测量调用 2,155→8,617 次，增长保持线性。<!-- counts-exempt -->
+
+证据：[`text-alloc-2026-12-06.log`](evidence/text-alloc-2026-12-06.log)、
+[`terminal-render-alloc-2026-12-06.log`](evidence/terminal-render-alloc-2026-12-06.log)。
 ## §24 为什么 `cursor_at` 要累加 `inherited_clip`（**防御性，不是修 bug**）
 
 `cursor_at` 的递归里，每个祖先都会先检查
@@ -537,11 +566,22 @@ Semantics::default()
 - `to_json` 只在**自定义**参数名时额外输出 `"arg"` 字段，
   默认名的动作 JSON 形状不变（既有外部解析不受影响）；
 - 参数类型校验（`accepts`）不变，仍然按 `InputKind`；
-- 外部网关应在派发前调用 `spec.validate_args(&args)`。它对 `InputKind::None`
-  保持宽松（不限制 `args`），对带参动作要求对象里存在 `arg_name()` 键且类型正确；
-  额外键允许存在，供需要多个可选参数的复合动作使用。
+- `spec.validate_args(&args)` 是宽松兼容校验：`InputKind::None` 不限制 `args`，
+  带参动作只要求存在 `arg_name()` 键且类型正确，额外键允许存在；
+- `spec.validated_args(&args)` 是严格安全校验：无参动作只接受 `null` / 空对象，
+  带参动作必须恰好一个声明键，额外键、缺参、错类型整次拒绝，并返回只含声明
+  参数的规范化 JSON。Web `y901_tree_action_for` / `dispatchTree` 使用该版本。
 
 **不要**为了换个参数名而改 `InputKind`——那会同时改变类型校验。
+
+### §26.1 `A11yActionWithArgs` 的调试脱敏
+
+`y901_backend_web::aria::A11yActionWithArgs` 的公开字段
+`target` / `name` / `args` 与构造、派发契约保持不变；但手写的 `Debug`
+只输出 `target` / `name`，`args` 固定显示为 `<redacted>`。动作参数可能包含
+业务敏感数据，不能因为“只是打日志”而泄漏。需要参数内容时，应显式读取
+`args` 并按业务规则处理，不要依赖 `Debug` 输出。
+
 ## §27 真机验证清单（需要 GPU）
 
 以下行为在 CI 与当前开发机上**无法验证**（虚拟显卡拒绝 D3D11 设备创建，
@@ -666,8 +706,10 @@ ctx.request_close_popup(format!("{id}__tooltip"));
 let item = tree.popup_as_mut::<Menu>("ctx__menu")?.item_rect_at(0)?;
 ```
 
-浮层不在主树上，`find_path` 找不到它。这两个方法按类型向下转型，**类型或 id 不对返回
-`None`**（不 panic）。控件需要实现 `Widget::as_any_mut` 才能被转。
+浮层不在主树上，`find_path` 找不到它。`popup_as_mut` 按浮层根 id 访问浮层控件；
+`node_as_mut` 先查主树、再按 `node_semantics` 的顺序查浮层，适合按 id 更新表单字段
+这类控制器。两者都按类型向下转型，**类型或 id 不对返回 `None`**（不 panic）。
+控件需要实现 `Widget::as_any_mut` 才能被转。
 
 ### §40.4 hover：`MouseEnter` / `MouseLeave` + 冒泡 + `is_hovered`
 
@@ -779,6 +821,20 @@ ctx.draw_image(rect, id, style);            // 默认什么都不画
 真实事故：提交 `bbdbd89` 时门禁只检查了 `clippy err`，于是带着 **5 个 warning** 提交了；
 另一提交 `746de7d` 在 `645 passed, 1 failed` 红灯下被提交（"再跑一次就好了"不是流程）。
 **只要漏掉一条判据，"验证后提交"就会变成看起来在执行的空动作。**
+
+### §42.1.1 wasm32 门禁必须覆盖 all-targets
+
+Web 可构建性不能只查库目标。门禁必须执行
+`cargo check --workspace --target wasm32-unknown-unknown --all-targets`；
+`--all-targets` 会同时编译 examples、tests 与 benches，能抓到只有桌面示例才会
+触发的时间/系统 API 类型错误。
+
+- 桌面-only 的 `multi_window` 在 wasm 下只保留带注释的显式空入口，参与编译但
+  不声明浏览器多窗口可运行；WASM 仍是单 page/canvas。
+- wasm 可达代码和 examples 使用 `web_time::Instant`；native 才保留
+  `std::time::Instant`。不要在 wasm 分支直接调用 `std::time::Instant::now()`。
+- `y901-backend-win32` 的 `windows-sys` 必须放在 `cfg(windows)` 依赖中，否则
+  workspace 的 wasm check 会先被桌面依赖拖红，根本走不到 examples。
 
 ### §42.2 度量方法本身可能是测试的 bug
 
@@ -1142,30 +1198,29 @@ if !had_work && tree.dirty().is_empty() {
 
 ### 35.2 帧耗时打点（`Y901_PROFILE=1`）
 
-`Win32Runtime::run` 内置统计，每 2 秒向 stderr 打一行：
+运行时内置帧时分布，每 2 秒向 stderr 打出人类文本与机器 JSON 两行：
 
+```text
+[profile] n=20 frames/2s=20 p50=465us p95=1076us p99=11905us max=11905us | max-frame: had_work=false need_layout=false presented=true total_frame=11905 present_stage=unavailable
+Y901_PROFILE_JSON={"schema_version":1,"samples":20,"window_frames":20,...}
 ```
-[profile] frames=431 rendered=57 full=57 partial=0 avg=317us max=2531us
-```
 
-- `frames`：2 秒内循环次数（≈ 上限 125/s，受 8ms 休眠限制）；
-- `rendered`：真正执行了 `present` 的帧数（0 = 完全空闲）；
-- `full` / `partial`：整窗重绘 vs 局部重绘；
-- `avg` / `max`：单帧耗时（从 `pump` 到 `present` 返回）。
+- `n`：当前环形缓冲中的样本数（上限 4096）；
+- `frames/2s`：本报告窗口内的帧数；
+- `p50` / `p95` / `p99` / `max`：本帧**工作**耗时（不含 `wait_events`）；
+- `max-frame`：最大帧的归因，`total_frame` 与 `RenderStats` 同名字段一致；
+- `present_stage`：后端真实上报的上屏等价阶段（原生 `present_blocking`、
+  Web `canvas_blit`）；没有可用阶段时打印 `unavailable`，JSON 里是 `null` +
+  `present_stage.unavailable` 原因，不写 0。
 
-默认关闭，开启时只有几次 `Instant::now()` 的开销。
+机器读取请消费 `Y901_PROFILE_JSON=` 行；字段与 Web debug / 原生
+`desktop-debug` 的 `profile` 对象相同。默认关闭，开启时只有几次
+`Instant::now()` 的开销；原生 probe 的按需统计与 Web debug 的统计开关也会
+生成同一份 `profile`，但不会按 2 秒向控制台刷屏。
 
-实测（本机虚拟显卡，release）：
-
-| 场景 | CPU（占单核） | 平均帧 | 最大帧 |
-|---|---|---|---|
-| 空闲 | **0.17%** | 10–104us | 2.5ms |
-| 连续拉伸窗口（60 次/2s） | **6.3%** | 317us | 5.7ms |
-
-> **口径**：虚拟适配器 + `Y901_PROFILE=1` 的 2 秒统计窗口，`rendered=0` 表示该窗口内没有 `present`。
-> **不是真机 0%**——物理显示器上仍会被 vsync 唤醒合成，空闲 CPU 会高于此值；引用时须写明环境。
-
-两者都远低于 16ms 预算。
+当前实测、口径与证据见
+[`PERFORMANCE.md` §6.4](PERFORMANCE.md#64-帧时分布与图集压力字段统一2026-12-06)；
+旧版 `frames/rendered/avg` 文本格式已移除，不要再用旧字段名解析。
 
 ## §37 脏区列表化：多块不相邻脏区不能合并成包围盒
 
@@ -1225,6 +1280,41 @@ cargo doc --no-deps                                    # 打开 API 参考
 **50.4ms → 1.19ms**。
 
 **结论：性能问题先分清"算法选错"还是"数据结构选错"，两者都不该用调参掩盖。**
+
+## §43 会话结束与关闭否决
+
+窗口关闭（`RawEvent::Close`）和操作系统会话结束（注销 / 关机）是两条不同的路径：
+
+| 场景 | 是否可否决 | 应用入口 |
+|---|---|---|
+| 用户点标题栏关闭 | 可以 | `Host::on_close_request` |
+| `WM_QUERYENDSESSION` | 可以（关键关机除外） | `Options::on_session_end_query` |
+| `WM_ENDSESSION` | 不可以 | `Host::on_session_end` |
+
+同步查询必须快速返回，不能把决策拖到下一帧：
+
+```rust
+let options = Options::new("编辑器", 960, 600).on_session_end_query(|info| {
+    // 回调在 GUI 线程的消息处理路径中同步执行。
+    // 只读已经维护好的原子状态；不要弹模态框、阻塞或重入消息泵。
+    !info.logoff() || !has_unsaved_changes.load(Ordering::Relaxed)
+});
+```
+
+`SessionEndGuard` 捕获回调 panic 并按“否决”处理，避免 panic 跨越
+`extern "system"` 边界；`SessionEndInfo` 区分注销、关键关机和“应用被要求关闭”。
+关键关机即使返回 `false` 也不能被平台阻止，框架会强制放行，但仍调用回调让应用观察原因。
+
+最终 `WM_ENDSESSION(wParam != 0)` 产生 `RawEvent::SessionEnd`，运行时：
+
+1. 不再询问 `on_close_request`；
+2. 调用 `Host::on_session_end(tree, info)`；
+3. 处理命令、派发最终 `Tick`、再做一轮命令收尾；
+4. 以 `FrameStats::forced_close == true` 退出 `run_loop`。
+
+`WM_ENDSESSION(wParam == 0)` 表示系统取消会话结束；若最终事件尚未被消费，Win32
+后端会从队列撤回它。Win32 `WM_QUIT` 与同轮普通消息一起到达时也会先 drain 再
+标记 forced-close，避免丢掉输入或最终会话通知。
 
 ## 工程纪律索引
 

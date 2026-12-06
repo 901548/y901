@@ -40,6 +40,7 @@ use super::{drain, ImeClient, ImeEvent, KeyOutcome};
 const SERVICE: &str = "org.freedesktop.IBus";
 const ROOT: &str = "/org/freedesktop/IBus";
 const IFACE: &str = "org.freedesktop.IBus.InputContext";
+const SERVICE_IFACE: &str = "org.freedesktop.IBus.Service";
 /// 能力位：`PREEDIT_TEXT = 1<<0`、`FOCUS = 1<<1`。必须先设，否则 `FocusIn` 报 not support focus。
 const CAPS: u32 = 1 | 2;
 
@@ -61,6 +62,13 @@ enum Cmd {
     FocusIn,
     /// 输入框失去焦点。
     FocusOut,
+    /// 应用内 owner 切换：取消旧控件组合态，但不改变 IBus 全局焦点。
+    Reset,
+    /// 显式销毁 InputContext 后退出连接线程。
+    ///
+    /// `reply` 仅用于真实 IBus 回归确认 `Service.Destroy` 成功；普通 Drop
+    /// 不等待回复，避免关闭路径多一次主线程阻塞。
+    Shutdown { reply: Option<SyncSender<bool>> },
 }
 
 /// IBus 输入法客户端。
@@ -68,7 +76,7 @@ pub struct IbusIme {
     tx: Sender<Cmd>,
     rx: Receiver<ImeEvent>,
     ctx_path: String,
-    _thread: JoinHandle<()>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl IbusIme {
@@ -77,10 +85,23 @@ impl IbusIme {
     /// `engine` 为空串表示沿用 IBus 当前默认引擎；建议传 `"libpinyin"`。
     /// 返回 `Err` 表示 IBus 不可用（未运行 / 无 `ibus` 命令 / 报文异常），调用方应降级为 `NoIme`。
     pub fn connect(engine: &str) -> Result<Self, String> {
+        Self::connect_with_initial_focus(engine, true)
+    }
+
+    /// 为原生弹层创建**不抢占**全局焦点的独立输入上下文。
+    ///
+    /// 每个原生表面使用独立 D-Bus 连接与 InputContext；只有树把 IME owner
+    /// 交到该层后，窗口层才调用 `FocusIn`。这样主窗口上下文不会在弹层
+    /// 创建时被动失焦，也不会出现多个上下文同时争抢焦点。
+    pub fn connect_unfocused(engine: &str) -> Result<Self, String> {
+        Self::connect_with_initial_focus(engine, false)
+    }
+
+    fn connect_with_initial_focus(engine: &str, initial_focus: bool) -> Result<Self, String> {
         let addr = ibus_address()?;
         // **连接与上下文都建立成功后才起线程**：失败路径一律不产生半死不活的状态。
         let mut conn = connect_ibus_bus(&addr)?;
-        let ctx_path = create_context(&mut conn, engine)?;
+        let ctx_path = create_context(&mut conn, engine, initial_focus)?;
         let ctx_for_thread = ctx_path.clone();
         let (tx, cmd_rx) = channel::<Cmd>();
         let (evt_tx, rx) = channel::<ImeEvent>();
@@ -92,7 +113,7 @@ impl IbusIme {
             tx,
             rx,
             ctx_path,
-            _thread: thread,
+            thread: Some(thread),
         })
     }
 
@@ -104,6 +125,30 @@ impl IbusIme {
     fn send(&self, cmd: Cmd) {
         // 线程已退出时静默丢弃：主循环绝不能因此 panic。
         let _ = self.tx.send(cmd);
+    }
+
+    fn shutdown(&mut self, reply: Option<SyncSender<bool>>) {
+        let _ = self.tx.send(Cmd::Shutdown { reply });
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn shutdown_for_test(&mut self) -> bool {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.shutdown(Some(reply_tx));
+        reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for IbusIme {
+    fn drop(&mut self) {
+        // 先显式销毁 InputContext，再 join worker 并关闭连接。销毁失败不阻止
+        // 连接回收；IBus 不可用时仍由连接关闭兜底。
+        self.shutdown(None);
     }
 }
 
@@ -137,6 +182,10 @@ impl ImeClient for IbusIme {
 
     fn focus_out(&mut self) {
         self.send(Cmd::FocusOut);
+    }
+
+    fn reset(&mut self) {
+        self.send(Cmd::Reset);
     }
 
     fn take_events(&mut self) -> Vec<ImeEvent> {
@@ -177,12 +226,23 @@ fn connect_ibus_bus(addr: &str) -> Result<RpcConn, String> {
     Ok(conn)
 }
 
-/// 取 IBus 私有总线地址：`IBUS_ADDRESS` → bus 目录文件 → `ibus address` 命令。
+/// 取 IBus 私有总线地址：`IBUS_ADDRESS` → `ibus address` → bus 目录文件。
 fn ibus_address() -> Result<String, String> {
     if let Ok(a) = std::env::var("IBUS_ADDRESS") {
         let a = a.trim();
         if !a.is_empty() {
             return Ok(a.to_string());
+        }
+    }
+    // 命令查询的是当前 session 的权威地址；缓存目录会同时保留多个 DISPLAY
+    // 的历史文件，先扫目录可能拿到已关闭 daemon 的 stale address。
+    let out = std::process::Command::new("ibus").arg("address").output();
+    if let Ok(out) = out {
+        if out.status.success() {
+            let addr = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !addr.is_empty() {
+                return Ok(addr);
+            }
         }
     }
     if let Some(dir) = home_config_ibus_dir() {
@@ -204,18 +264,7 @@ fn ibus_address() -> Result<String, String> {
             }
         }
     }
-    let out = std::process::Command::new("ibus")
-        .arg("address")
-        .output()
-        .map_err(|e| format!("无法执行 `ibus address`：{e}"))?;
-    if !out.status.success() {
-        return Err(format!("`ibus address` 失败（{}）", out.status));
-    }
-    let addr = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if addr.is_empty() {
-        return Err("`ibus address` 输出为空".into());
-    }
-    Ok(addr)
+    Err("无法执行 `ibus address` 且未找到可用 bus 缓存文件".into())
 }
 
 fn home_config_ibus_dir() -> Option<std::path::PathBuf> {
@@ -253,8 +302,11 @@ fn call_simple(
     Ok(parsed.params)
 }
 
-/// 创建输入上下文并完成能力/引擎/焦点初始化，返回上下文路径。
-fn create_context(conn: &mut RpcConn, engine: &str) -> Result<String, String> {
+/// 创建输入上下文并完成能力/引擎初始化，返回上下文路径。
+///
+/// `initial_focus` 仅用于兼容主窗口既有行为；弹层上下文必须传 `false`，
+/// 等 owner 切换时再显式 `FocusIn`。
+fn create_context(conn: &mut RpcConn, engine: &str, initial_focus: bool) -> Result<String, String> {
     let params = call_simple(
         conn,
         "CreateInputContext",
@@ -281,8 +333,10 @@ fn create_context(conn: &mut RpcConn, engine: &str) -> Result<String, String> {
             m.body.push_param(engine).ok();
         });
     }
-    // 部分 IBus 版本会回 "does not support focus"；不致命，ProcessKeyEvent 仍可用。
-    let _ = call_simple(conn, "FocusIn", &ctx, IFACE, SERVICE, |_| {});
+    if initial_focus {
+        // 部分 IBus 版本会回 "does not support focus"；不致命，ProcessKeyEvent 仍可用。
+        let _ = call_simple(conn, "FocusIn", &ctx, IFACE, SERVICE, |_| {});
+    }
     Ok(ctx)
 }
 
@@ -340,6 +394,24 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                 }
                 Cmd::FocusOut => {
                     let _ = call_simple(&mut conn, "FocusOut", &ctx_path, IFACE, SERVICE, |_| {});
+                }
+                Cmd::Reset => {
+                    let _ = call_simple(&mut conn, "Reset", &ctx_path, IFACE, SERVICE, |_| {});
+                }
+                Cmd::Shutdown { reply } => {
+                    let destroyed = call_simple(
+                        &mut conn,
+                        "Destroy",
+                        &ctx_path,
+                        SERVICE_IFACE,
+                        SERVICE,
+                        |_| {},
+                    )
+                    .is_ok();
+                    if let Some(reply) = reply {
+                        let _ = reply.send(destroyed);
+                    }
+                    return;
                 }
             }
         }
@@ -426,7 +498,8 @@ fn find_text_in_container(c: &Container<'_, '_>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::find_text;
+    use super::{find_text, IbusIme};
+    use crate::ime::ImeClient;
     use rustbus::params::{Base, Container, Param, Variant};
     use rustbus::signature::Type;
 
@@ -464,5 +537,38 @@ mod tests {
             Param::Base(Base::String(String::new())),
         ]));
         assert_eq!(find_text(&obj), None);
+    }
+
+    /// 显式要求真实 IBus 时，验证两个弹层上下文各自创建独立 InputContext，
+    /// 且都能完成 FocusIn/FocusOut 与确定性 Drop。
+    ///
+    /// 普通 CI 不启动 IBus；定向验收会设置 `Y901_REQUIRE_REAL_IBUS=1`，
+    /// 环境缺失时失败而不是伪造通过。
+    #[test]
+    fn real_ibus_contexts_are_independent_when_required() {
+        if std::env::var_os("Y901_REQUIRE_REAL_IBUS").is_none() {
+            eprintln!("[SKIP] 未设置 Y901_REQUIRE_REAL_IBUS；跳过真实 IBus 多上下文");
+            return;
+        }
+        let mut first = IbusIme::connect_unfocused("libpinyin").expect("真实 IBus context A");
+        let mut second = IbusIme::connect_unfocused("libpinyin").expect("真实 IBus context B");
+        assert_ne!(
+            first.context_path(),
+            second.context_path(),
+            "每个弹层必须获得不同 InputContext 对象路径"
+        );
+        first.focus_in();
+        second.focus_in();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        first.focus_out();
+        second.focus_out();
+        assert!(
+            first.shutdown_for_test(),
+            "context A 必须通过 org.freedesktop.IBus.Service.Destroy 显式销毁"
+        );
+        assert!(
+            second.shutdown_for_test(),
+            "context B 必须通过 org.freedesktop.IBus.Service.Destroy 显式销毁"
+        );
     }
 }

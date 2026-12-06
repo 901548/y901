@@ -11,25 +11,54 @@ $inv = Join-Path $root 'docs\evidence\test-inventory.txt'
 # 本机默认离线（依赖已在缓存里，避免每次跑都摸网络）。
 if ($env:Y901_ONLINE -eq '1') { $script:cargoOffline = @() } else { $script:cargoOffline = @('--offline') }
 
+function Find-UnlistedInventoryBins {
+    param(
+        [string[]]$InventoryBins,
+        [string[]]$ObservedBins
+    )
+    $known = @{}
+    foreach ($bin in $InventoryBins) {
+        if ($bin) { $known[$bin] = $true }
+    }
+    return @($ObservedBins | Where-Object { $_ -and -not $known.ContainsKey($_) })
+}
+
+$script:listFailures = 0
+
 function Invoke-ListWithTimeout {
     param([string]$exePath, [int]$timeoutSec = 10)
-    # 用**临时文件**重定向，而不用管道：
-    # 管道有 4KB 缓冲区，输出超过就会子进程写满阻塞、父进程等不到退出。
-    # 写文件不存在这个问题。
-    $tmpOut = [System.IO.Path]::GetTempFileName()
-    $tmpErr = [System.IO.Path]::GetTempFileName()
+    # 使用 .NET Process + 异步读取，避免管道缓冲区写满死锁，也避免
+    # Windows PowerShell 5.1 的 Start-Process 在重定向时把 ExitCode 读成空值。
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exePath
+    $psi.Arguments = '--list'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
     try {
-        $proc = Start-Process -FilePath $exePath -ArgumentList '--list' `
-            -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr `
-            -NoNewWindow -PassThru
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit($timeoutSec * 1000)) {
             try { $proc.Kill() } catch {}
             Write-Host "[inv] TIMEOUT: $(Split-Path $exePath -Leaf) did not respond within ${timeoutSec}s"
             return $null
         }
-        return Get-Content $tmpOut -Raw
+        $proc.WaitForExit()
+        $stdout = $outTask.Result
+        $stderr = $errTask.Result
+        if ($proc.ExitCode -ne 0) {
+            $detail = if ($stderr) { " ($(($stderr -split "`n")[0].Trim()))" } else { '' }
+            Write-Host "[inv] FAIL: $(Split-Path $exePath -Leaf) --list exited $($proc.ExitCode)$detail"
+            $script:listFailures++
+            return $null
+        }
+        return $stdout
     } finally {
-        Remove-Item $tmpOut, $tmpErr -ErrorAction SilentlyContinue
+        $proc.Dispose()
     }
 }
 
@@ -38,6 +67,11 @@ function Invoke-ListWithTimeout {
 # 每条 JSON 一行，只取 `"test":true` 的那些。
 $rawArgs = @('test', '--workspace', '--no-run', '--message-format', 'json') + $cargoOffline
 $raw = & cargo @rawArgs 2>&1 | Out-String
+$cargoCode = $LASTEXITCODE
+if ($cargoCode -ne 0) {
+    Write-Host "[inv] FAIL: cargo test --workspace --no-run exited $cargoCode; refusing to fingerprint a failed build"
+    exit 1
+}
 $exes = @()
 foreach ($line in ($raw -split "`n")) {
     if ($line -notmatch '"executable":"([^"]+)"') { continue }
@@ -55,7 +89,10 @@ $groups = @{}
 $total = 0
 $timeouts = @()
 foreach ($exe in $exes) {
-    if (-not (Test-Path $exe)) { continue }
+    if (-not (Test-Path $exe)) {
+        Write-Host "[inv] FAIL: cargo reported a test executable that does not exist: $exe"
+        exit 1
+    }
     $out = Invoke-ListWithTimeout $exe
     if ($null -eq $out) { $timeouts += (Split-Path $exe -Leaf); continue }
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($exe)
@@ -69,6 +106,14 @@ foreach ($exe in $exes) {
     if ($names.Count -eq 0) { continue }
     if ($groups.ContainsKey($bin)) { $groups[$bin] += $names } else { $groups[$bin] = $names }
     $total += $names.Count
+}
+if ($script:listFailures -gt 0) {
+    Write-Host "[inv] FAIL: $script:listFailures test binaries exited non-zero for --list"
+    exit 1
+}
+if ($groups.Count -eq 0 -or $total -eq 0) {
+    Write-Host "[inv] FAIL: no test binaries/tests were observed; a 0-test workspace is not a pass"
+    exit 1
 }
 
 function Hash-Names($names) {
@@ -106,14 +151,24 @@ if ($Update) {
 
 if (-not (Test-Path $inv)) { Write-Host "[inv] FAIL: test-inventory.txt missing"; exit 1 }
 $bad = 0
+$inventoryBins = @()
 foreach ($line in (Get-Content $inv)) {
     if ($line.StartsWith('#') -or $line.Trim() -eq '') { continue }
     $p = $line -split ' '
     $bin = $p[0]; $want = [int]$p[1]; $wantHash = $p[2]
+    $inventoryBins += $bin
     if (-not $groups.ContainsKey($bin)) { Write-Host "[inv] FAIL: binary $bin missing"; $bad++; continue }
     $names = $groups[$bin]
     if ($names.Count -ne $want) { Write-Host "[inv] FAIL: ${bin}: expected $want tests, got $($names.Count)"; $bad++; continue }
     if ((Hash-Names $names) -ne $wantHash) { Write-Host "[inv] FAIL: ${bin}: test names changed"; $bad++ }
+}
+# 清单不能只校验“已有条目”：新增 test target 若没有登记，旧逻辑会完全看不见它。
+# 这里反查 observed - inventory，新增 binary（例如 native_popup_stack）会被 fail-closed。
+$observedBins = @($groups.Keys)
+$unlisted = @(Find-UnlistedInventoryBins -InventoryBins $inventoryBins -ObservedBins $observedBins)
+foreach ($bin in $unlisted) {
+    Write-Host "[inv] FAIL: binary $bin is observed but missing from test-inventory.txt"
+    $bad++
 }
 $sum = 0
 foreach ($k in $groups.Keys) { $sum += $groups[$k].Count }

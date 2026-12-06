@@ -1,0 +1,17 @@
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `release` profile [optimized] target(s) in 10.99s
+     Running tests\backend_parity.rs (target-agent-hilbert\release\deps\backend_parity-86e0f7d3e42225d7.exe)
+
+running 1 test
+test d3d_and_soft_agree_on_ink_rows ... [y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] 字形引擎：自研 MyFontEngine（ttf-parser + CPU 光栅化）
+[y901] backend ready: engine=self ascent=13.75 atlas=2048
+[parity] D3D 行带 = [(18, 32), (62, 77), (111, 122), (132, 136)]
+[parity] CPU 行带 = [(18, 32), (62, 77), (111, 122), (133, 135)]
+[parity] D3D 墨迹包围盒 = (16,18)..(185,136) 墨量 919196
+[parity] CPU 墨迹包围盒 = (16,18)..(185,135) 墨量 585952
+[parity] MAD = 0.0086（含 gamma 差异，故容差偏宽）
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+

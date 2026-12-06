@@ -1,0 +1,15 @@
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.34s
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_win32-9d9de9115f6007c3.exe)
+
+running 7 tests
+test backend::font::font_probe::coverage_classifier_handles_present_substituted_and_missing ... ok
+test backend::font::font_probe::coverage_reports_missing_instead_of_default_present ... ok
+test backend::font::font_probe::font_probe ... ok
+test backend::font::font_probe::transient_rasterize_errors_are_not_negatively_cached ... ok
+test backend::font::font_probe::repeated_missing_glyph_is_negatively_cached_per_pixel_size ... ok
+test backend::font::font_probe::soft_backend_surfaces_text_engine_missing_glyph_stats ... ok
+test backend::font::font_probe::missing_glyph_negative_cache_is_bounded ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 110 filtered out; finished in 0.01s
+

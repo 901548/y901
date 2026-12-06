@@ -10,10 +10,11 @@
 > FileDrop 只提供浏览器允许的文件元数据，
 > 不提供绝对路径。DOM 无障碍树只在 `a11y` feature 下提供
 > （隐藏 ARIA 镜像，已接入帧循环，并由真实无头 Chrome 的 AXTree 验证角色、名字、值与
-> 动态更新、稳定 DOM id、`aria-activedescendant`、IME 桥上的只读焦点代理、
+> 动态更新、稳定 DOM id、`aria-activedescendant`、IME 桥上的单行/多行全文/选区代理与
+> 只读焦点代理、
 > 容器委托 `click` 激活真实控件和 Tab/Shift+Tab 焦点遍历，以及表格 / TreeView /
 > ListView / Tabs / ComboBox / MenuBar 的键盘活动项与 Enter 提交；
-> **真人读屏器验收、完整角色替换与可编辑镜像仍未做**）。需要产品级
+> **真实 NVDA 机器语音事件已验，但人耳主观听感、完整角色替换与可编辑镜像仍未做**）。需要产品级
 > Web 能力的项目不应选这个后端。分层说明见 [`docs/PLATFORMS.md`](PLATFORMS.md)。
 
 ## 1. 方案概述
@@ -37,7 +38,7 @@
 | **D2** | `run()` 立即返回，帧由 rAF 推进 | ✅ 已实现 |
 | **D3** | 默认 Canvas2D `putImageData`，可选 WebGL2 实例化场景 | ✅ 已实现；**2026-11-30 起两级缓存 + 只上传脏窗口**；2026-12-03 起 `webgl` 走与 D3D11 / X11 GLES3 共用的 `GpuScene`，并支持上下文丢失后的资源重建与场景恢复（见 §3.2） |
 | **D4** | DPI 强制 1.0 → **改为读真实 `devicePixelRatio`** | ✅ 2026-11-30：`canvas.width = CSS × dpr`、`soft.set_dpi_scale(dpr)`、指针坐标 × dpr（见 §3.3） |
-| **D5** | IME 走隐藏 `<input>`，不做候选窗钉位 | ✅ 已实现；候选窗由浏览器绘制，我们不钉位 |
+| **D5** | IME 走隐藏 `<input>` / `<textarea>`，不做候选窗钉位 | ✅ 已实现；单行走 input，多行走 textarea；候选窗由浏览器绘制，我们不钉位 |
 | **D6** | 只依赖 `wasm-bindgen`，绑定手写 | ✅ 已实现（`bindings.rs` 约 400 行）；绑定 golden test 已实现（见 §5） |
 
 ## 3. 关键数据通路
@@ -77,13 +78,74 @@ Web 直接读取 `KeyboardEvent.repeat`，并在 `keyup` 时同样检查“焦�
 
 | 输入 | 通路 | 说明 |
 |---|---|---|
-| **ASCII / 直接字符** | 浏览器写入隐藏 input → **`input` 事件** → `RawEvent::Ime { composition: false }` → `UiEvent::Text` | `keydown` 对可打印键**直接 return**，不产生 `Char` |
+| **ASCII / 直接字符** | 浏览器写入活动隐藏代理（input / textarea）→ **`input` 事件** → `RawEvent::Ime { composition: false }` → `UiEvent::Text` | `keydown` 对可打印键**直接 return**，不产生 `Char` |
 | **中文（IME 组字）** | `compositionstart/update/end` | `update` → `Compose`（画拼音）；`end` → `Text`（提交） |
 
 **真实浏览器验收（2026-11-30）**：CDP `Input.imeSetComposition` 输入 `ni` 后，
 只读探针确认 `TextInput.preedit == "ni"` 且正文仍是 `admin`；随后提交 `你`，
 正文变成 `admin你`、`preedit` 清空。`scripts/web-smoke.ps1` 已把这条序列纳入固定断言。
 仍未覆盖的是操作系统真实中文输入法与候选窗交互。
+
+**全文/选区代理 B1 + B2（2026-12-06 已接线）**：隐藏代理不再只把 `input.value`
+当成“本次插入的字符串”追加到旧正文。**B1** 对单行、非敏感、声明 `set_text` 的
+`TextInput` 使用隐藏 `<input>`；**B2** 对多行非敏感 `TextArea` 使用独立的隐藏
+`<textarea>`（`y901-ime-multiline`，实例 id 追加 `-multiline`）。两者都维护完整
+代理状态：
+
+- 帧末把控件全文、UTF-16 选区和方向写入活动隐藏代理；组字期间暂停回写，避免抹掉候选串；
+- 非组字的 DOM `input` 与 `compositionend` 都读取同一次完整快照（text / anchor / cursor），
+  下一帧通过 `UiEvent::Action { name: "set_text_selection" }` 原子写回控件；
+- 快照边界接受空正文与反向选区，UTF-16 偏移按 grapheme cluster 吸附后再转为 UTF-8 字节；
+- `multiline=true` 的 `TextArea` 走隐藏 `<textarea>`，接受换行与多行全文；敏感字段
+  仍走 `type=password` 的隐藏 `<input>` 并清空旧值；无 `set_text` 的焦点不进入代理；
+- 单行/多行切换时先把焦点迁到新代理，再给旧代理写 `aria-hidden=true`。不能反过来：
+  Chrome 会拒绝隐藏仍持有真实焦点的旧代理；
+- Chrome 对折叠选区常把 `selectionDirection` 规范化成 `forward`。框架只在端点不同时
+  比较方向，避免对同一光标每帧重复 `setSelectionRange`。
+
+真实 Chrome 验收：AltGr 按当前位置插入 `@`，控件与代理均为 `admin@`，光标 6/6；
+IME 组字时控件正文仍为 `admin`、预编辑串为 `ni`，提交后正文与代理均为 `admin你`
+（6/6），再次相同提交后为 `admin你你`（7/7）。同一轮 smoke 还确认密码框、
+非文本焦点的隐藏 input 仍为空值。B2 的多行阶段在 `www/textarea.html` 中验证：
+`第一行\n第二行` 以 UTF-16 7/7 写入隐藏 textarea；组字 `ni` 时正文不变、
+候选位于 9/9，提交 `你` 后正文/代理为 `第一行\n第二行你`（8/8）；再插入换行
+得到 9/9；`Ctrl+A` 代理选 0–9；替换为 `替换\n完成`（5/5）；切到单行
+`after-in` 时 `activeElement=y901-ime`，切回 `note-in` 时
+`activeElement=y901-ime-multiline` 且正文保留。同一页通过
+`DOM.describeNode` 的 `backendNodeId` 调用 `Accessibility.getPartialAXTree`，
+初始与替换后都确认代理为 `textbox`、名字“备注”、完整 value、
+`multiline=true`、`focused=true`、`ignored=false`。证据
+[`ime-b2-axtree-2026-12-06.log`](evidence/ime-b2-axtree-2026-12-06.log)、
+[`web-smoke-2026-12-06-ime-b2-axtree.log`](evidence/cross-platform/web-smoke-2026-12-06-ime-b2-axtree.log)。
+
+Firefox 159.0 与 WebKit 27.2 的 Playwright 矩阵也新增 TextArea 阶段：初始代理
+7/7、追加文本、Enter 换行、`Ctrl+A` 0–9、替换 `替换\n完成`（5/5），以及
+`y901-ime` ↔ `y901-ime-multiline` 的焦点、隐藏标志与正文保留均通过。该矩阵
+不模拟真实 OS 输入法候选窗，组字验收仍以 Chrome CDP 为准。证据
+[`web-cross-browser-2026-12-06-ime-b2.log`](evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log)。
+
+**真实 NVDA 机器语音（2026-12-06）**：`scripts/nvda-web-smoke.ps1` 启动真实
+非 headless Chrome 与真实 NVDA 2026.2，等待 `NVDA initialized` 后把 Chrome
+带到前台，并运行既有 CDP `textarea` 探针。NVDA 的 `speech.speak` 日志实际
+包含“备注 / 编辑框 / 多行 / 当前值：第一行 第二行你 / 第二行你”、
+“切换目标 / 编辑框 / 当前值：tail / tail”与
+“备注 / 编辑框 / 多行 / 当前值：替换 完成 / 完成 已选择”，脚本末行
+`NVDA_WEB_SMOKE_OK`。同一轮还保留 AXTree value / `multiline` / `focused`
+与 input↔textarea 往返断言。这是真实 NVDA 进程对真实 Chrome 焦点的机器语音
+事件，**不是**人耳对重音、停顿、自然度的主观验收，也不是 Safari/macOS 或真实
+OS 输入法候选窗验收。证据
+[`a11y-nvda-web-2026-12-06.log`](evidence/cross-platform/a11y-nvda-web-2026-12-06.log)、
+[`a11y-nvda-web-run-2026-12-06.log`](evidence/cross-platform/a11y-nvda-web-run-2026-12-06.log)。
+
+**ARIA 文本镜像可编辑语义 M5-A（2026-12-06）**：`y901-a11y::aria` 现在为
+`textbox` 镜像写 `aria-readonly="false"`（禁用控件为 `true`），多行控件再写
+`aria-multiline="true"`。真实 Chrome AXTree 断言镜像为 `textbox`、
+`multiline=true`、`readonly=false`、`focused=false`，而真实焦点仍在隐藏
+`#y901-ime-multiline`；初始与全选替换后都保持。**镜像仍是不可聚焦的只读
+DOM，不是 `contenteditable`，不接收输入**。实测 Chrome 会把 `div role=textbox`
+的 AX value 换行折叠为空格，原生 `<textarea>` 保留 `\n`，因此完整多行正文以
+原生代理为准。证据
+[`web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
 
 **唯一的交叉点**：部分浏览器在 `compositionend` 之后会把同一串回写进 `input.value` 并再发一次
 `input`。用 `last_committed` 记录已提交串，`input` 回调遇到相同串就丢弃（`input.rs` 的输入过滤
@@ -94,6 +156,27 @@ Web 直接读取 `KeyboardEvent.repeat`，并在 `keyup` 时同样检查“焦�
 并再次清空。真实 Chrome 中组字 `ni` 不进入 AXTree，焦点节点只显示掩码。这只是
 **浏览器无障碍树出口**的隔离：同源页面脚本仍可读取隐藏 input 的 `.value`，不是对抗
 恶意同源脚本的安全边界。
+
+**Web P1 生命周期与 DOM 所有权（2026-12-06）**：
+
+- runtime 安装先原子预占 `(runtime_id, canvas_id)` 槽位，再创建 DOM / 树；`run` 或
+  registry 注册失败会 dispose 本实例并释放槽位，`WasmState::drop` 是最后的幂等兜底。
+- IME 桥用实例唯一的 `data-y901-ime-owner` 标识所有权，不用 id 猜归属。页面预置
+  同 id 元素会被拒绝；外部删除桥节点后若插入同 id 空壳，框架摘掉抢占者 id，恢复
+  仍持有事件监听器的缓存节点，并在框架原本持有焦点时恢复 `document.activeElement`。
+- `#y901-a11y` 容器、`role="none"` 内容层与 live region 每帧校验拓扑和父子关系。
+  容器或内容层被删除/替换时会复用缓存节点重挂；拓扑变化后重装委托 click，避免
+  “DOM 恢复了但激活失效”。IME/ARIA 的事件仲裁使用 `isSameNode`，不比较 id。
+- `web-build.ps1` / `web-smoke.ps1` 从 workspace `Cargo.lock` 读取 wasm-bindgen
+  版本，只接受 `--version` 精确匹配的 CLI；显式 `WASM_BINDGEN` 版本不符直接失败，
+  不做静默 fallback。
+
+`y901_backend_web::ime_binding` 的 UTF-16 与字节偏移、选区吸附及 `ProxyKind`
+已接入上面的全文代理；`ImeBindingState` 的 owner/epoch/echo 状态机仍是独立测试
+合同，浏览器监听器继续使用桥自身的焦点/提交记账。**B1/B2 覆盖非敏感 `TextInput` 与
+`TextArea` 的原生隐藏代理；
+它们仍不是可编辑 ARIA 镜像。** 敏感字段、非文本焦点和真实 OS 输入法候选窗
+不在这一代理边界内；证据是 Chrome CDP 组字，不是真人读屏器验收。
 
 **键盘细节（2026-12-01）**：Meta/⌘ 在 DOM 层折叠为 `ctrl`，Cmd+A/C/V/Z 走框架
 快捷键；Space 虽然是单字符，但强制进入 `KeyDown` 并 `preventDefault()`，让按钮 /
@@ -124,7 +207,7 @@ Web 直接读取 `KeyboardEvent.repeat`，并在 `keyup` 时同样检查“焦�
 #### 焦点
 
 `mousedown` 时**先 `preventDefault()`**（阻止 canvas 抢回焦点）再把焦点给隐藏 `input`；
-canvas 上设了 `tabindex="0"` 与 `outline: none`。`window` 的 `focus`/`blur` 已接线：`blur` 记下焦点是否还在隐藏 input 上，
+canvas 上设了 `tabindex="0"` 与 `outline: none`。`window` 的 `focus`/`blur` 已接线：`blur` 记下焦点是否还在隐藏 IME 代理上，
 `focus` 仅当 `keys::should_refocus(interacted, had_focus)` 为真时才 `input.focus()`。
 两者都先按 `focus_is_ours(canvas)` 判断真实焦点，不再无条件抢回页面外部输入框。
 **不能无条件抢**：页面刚打开或用户正在地址栏时都不应抢焦点。
@@ -178,7 +261,8 @@ Web 焦点代理解析 `aria-activedescendant`，在焦点节点的子树内找�
 - 按实例探针：`y901_tree_probe_for` / `y901_text_input_probe_for` /
   `y901_event_probe_for` / `y901_renderer_probe_for` /
   `y901_fullscreen_probe_for` / `y901_set_fullscreen_for` /
-  `y901_font_loaded_for`；开发者 action 诊断入口为
+  `y901_font_loaded_for` / `y901_font_fallback_loaded`（默认实例） /
+  `y901_font_fallback_loaded_for`（按实例）；开发者 action 诊断入口为
   `y901_tree_action_for(instance_id, node_id, action_name, args_json)`；
 - 生命周期：`y901_dispose_instance(id)` 只拆一个实例并保留 canvas；
   `y901_dispose()` 拆当前页面全部实例。拆到最后一个实例时才重置剪贴板缓存。
@@ -341,6 +425,103 @@ Tick 订阅者时 16ms（约 60fps），完全空闲时用 `Y901_IDLE_WAIT_MS`�
 就绪前先出一帧**零字形占位**（`WasmFontEngine`），不阻塞首帧。解析失败会打印
 `[y901] 字体解析失败（N 字节）：<reason>`，而不是静默失败。
 
+回退字体通过 `y901_font_fallback_loaded(bytes)`（默认实例）或
+`y901_font_fallback_loaded_for(instance_id, bytes)` 按实例安装。回退可以早于或晚于
+主字体到达：安装前先用 `y901_render::font_engine::is_supported_font_data` 做
+TTF/OTF/TTC face 0 解析校验。**坏回退不会进入缓存**：它在这里被拒绝并打印
+`回退字体解析失败`，因此即使坏字体先于主字体到达，也不会污染后续主字体加载或
+回退重建链。重复回退（与主字体或已有回退字节相同）会被识别并忽略，避免同一个
+face 被重复 push。
+
+尚无主字体时，合法回退先缓存并打印日志；主字体重载时用新字节重建
+`MyFontEngine`，再按加载顺序重新 push 全部已缓存回退。主字体与回退共用同一套
+`set_font` / 清布局缓存 / 重排 / 全量失效流程，避免布局与绘制度量分叉。
+
+Text 2.0 的 shaping 验收包用 `pwsh scripts/web-build.ps1 -Profile release -Shaping`
+生成到 `www/pkg-shaping`；默认 `www/pkg` 不携带 `shaping` feature。构建脚本会尊重
+`CARGO_TARGET_DIR`，多代理或 CI 可用独立 target 目录隔离构建缓存。
+
+发布级体积门禁有两套**不可混用**的口径：
+
+- **release cdylib**：`target/wasm32-unknown-unknown/release/y901_backend_web.wasm`，
+  由 `scripts/gate.ps1` 按 `docs/evidence/wasm-size-budget.txt` 的 `budget` /
+  `baseline` 检查；
+- **用户下载的 wasm-bindgen bundle**：`www/pkg*` 下的 `y901_shell_bg.wasm`，由
+  `scripts/check-wasm-budgets.ps1` 按 `bundle_budget_default` / `bundle_budget_a11y` /
+  `bundle_budget_shaping` / `bundle_budget_webgl` 分别检查。只有
+  `scripts/web-build.ps1 -Profile release` 会在构建结束自动调用该检查并硬失败；
+  默认 `dev` 仅供本地调试，会报告实际大小并打印 `SKIP_RELEASE_BUDGET` 警告，
+  不套用 release 预算，因此不能作为发布证据。CI 的 `wasm-shaping-bundle` job
+  使用 release 路径，并另外独立复查 `default,shaping`，避免只在构建脚本内部
+  打印而无声通过。
+
+`www/fonts/` 按仓库规则不入库。跑 `pwsh scripts/web-shaping-smoke.ps1` 前，需要把
+主字体放到 `www/fonts/default.ttf`，并从
+[notofonts/noto-fonts](https://github.com/notofonts/noto-fonts) 下载
+`NotoSansArabic-Regular.ttf`、`NotoSansHebrew-Regular.ttf`、
+`NotoSansDevanagari-Regular.ttf` 到同一目录（OFL-1.1；`www/fonts/OFL.txt` 记录了
+固定 commit 与 SHA256）。脚本会同时验证主字体、三套回退字体、runtime 真实帧数、
+上屏次数以及字体换装后 canvas 像素确实变化，缺素材时直接失败，不把“没跑”当通过。
+
+坏回退回归使用 `www/shaped.html?font_error_regression=1`：页面在主字体前把
+`[0,1,2,3]` 作为回退送入 `y901_font_fallback_loaded_for`，要求前置校验返回
+`回退字体解析失败`，随后仍加载合法主字体和三套回退并出真实 shaped 帧。探针暴露
+`invalidFallbackRejected` / `invalidFallbackError` / `primaryLoaded` /
+`fallbackLoaded`。运行
+`pwsh scripts/web-shaping-smoke.ps1 -FontErrorRegression`；普通模式继续要求
+`consoleErrors=0`，回归模式只允许恰好一条包含“回退字体解析失败”的预期
+console.error，其他 console.error 仍判失败。
+
+字体加载成本与到达顺序用可选 `www/shaped.html?font_load_stats=1` 观测，默认关闭
+时不读取额外计时或内存。开启后每个字体请求记录：文件字节数、基于
+`performance.now()` 的 fetch / install 起止时间、`before_primary` /
+`after_primary` / `primary` 相对顺序，以及请求前后和落帧后的
+`renderCalls` / `uploadedFrames` 快照。`performance.memory` 只在浏览器实际提供
+三个 heap 字段时记录为 `supported=true`；不可用时写 `supported=false` 与原因，
+不会伪造成 0 或据此判 PASS。
+
+`pwsh scripts/web-shaping-smoke.ps1 -FallbackFirstRegression` 使用现有
+19.7 MB 主字体与三套回退素材（不新增仓库资产），要求至少一个回退在主字体
+请求前完成安装、其余回退在主字体后到达，主字体最终生效、回退仍为 3/3、
+canvas 有墨迹且 `consoleErrors=0`。测试只断言可重复的顺序与计数，不对耗时或
+堆内存增长设置固定阈值；观测值随机器、缓存与 Chrome 版本变化。
+
+**彩色字体边界（2026-12-06）**：字形图集仍保存单通道 coverage，软后端最终用
+单一前景色做 alpha 混合。轮廓字形继续走 `ttf_parser::Face::outline_glyph`；
+对没有轮廓的 CBDT/CBLC、sbix、EBLC/EBDT 内嵌位图，渲染层现在用纯 Rust `png`
+解码 PNG/BGRA/灰度/单色位图并降采样为 alpha 剪影，避免整串 emoji 变成空白或 tofu。
+但这仍然**不是彩色渲染**：彩色位图只取 alpha 通道，COLR/CPAL 分层字形和 SVG
+字形仍没有回退。cmap coverage、hmtx advance 与非零行宽只证明“字体/字形被选中
+并参与排版”，**不能证明已像素上屏**。
+
+可选 `www/shaped.html?color_emoji=1` 做可证伪的双参考实验：
+
+1. 浏览器 `FontFace` + Canvas 2D 用同一份 CBDT/CBLC 字体绘制 emoji，必须读到
+   非灰度多色像素；
+2. Y901 runtime 安装同一字体后，在 `title` 尾部绘制白色 ASCII 标记 `W`；
+   标记相对基线 `W` 的 x 位移记录 glyph advance 对照；
+3. 比较前后 canvas，只有真实出现多色像素才算支持。`role`/ARIA/布局状态不参与
+   该判定，仅有 ink、`missing_glyph=0` 或 coverage 也不判 PASS。
+
+运行方式：
+
+```powershell
+pwsh scripts/web-shaping-smoke.ps1 -ColorEmojiPixelRegression `
+  -ColorEmojiFont F:\path\to\NotoColorEmoji.ttf
+```
+
+脚本把字体复制到 `target/` 下的临时静态目录，不写入 `www/` 或仓库。未指定路径时
+读取 `$env:Y901_COLOR_EMOJI_FONT`，再尝试本地隔离 target 中的 Debian
+`NotoColorEmoji.ttf`（CBDT/CBLC，`10,980,856 B`）。2026-12-06 的 Linux/X11 定向
+证据已证明该 CBDT 位图字体能产生非空 alpha 墨迹（[linux-emoji-bitmap-targeted-2026-12-06.log](evidence/cross-platform/linux-emoji-bitmap-targeted-2026-12-06.log)）。
+彩色判定的门槛仍是“是否出现多色像素”，因此不能把 alpha 剪影记成彩色支持。
+2026-12-05 的 Chrome 证据
+（`docs/evidence/cross-platform/web-color-emoji-pixel-2026-12-05.log`）中，参考
+FontFace 为 `loaded=true`、`coverage=true`，48px advance `239.56px`（22px
+`109.80px`），产生 `7,433` 个彩色像素、7 类颜色；Y901 观察到约 `96px` 的 emoji
+advance 位移且 `missing_glyph=0`，但新增彩色像素为 `0`，因此按设计报告
+`COLOR_EMOJI=UNSUPPORTED`。普通 shaping smoke 同时保持 `consoleErrors=0`。
+
 ### 3.6 剪贴板（2026-11-30 接通）
 
 **难点**：桌面剪贴板是同步 API，浏览器的是 Promise + 权限 + 用户手势；而框架的
@@ -386,6 +567,10 @@ Firefox 的 Ctrl+C/V 双向系统剪贴板回环通过；WebKit 只能通过反�
 `execCommand("copy")` 返回 `false`，`navigator.clipboard.writeText` 在不接受权限的
 无头 MiniBrowser 中解析但不改系统剪贴板。Windows 上的 Playwright WebKit 是
 MiniBrowser，**不是 Safari/macOS 验收**。
+2026-12-06 B2 复跑时，Windows Playwright WebKit 27.2 的外写方向也完成了真实回环
+（`clipboard=PASS/EXTERNAL-901`）；这更新的是该 MiniBrowser 环境下的可测行为，
+不改变“Safari/macOS 未验”的结论。证据
+[web-cross-browser-2026-12-06-ime-b2.log](evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log)。
 2026-12-02 pointermove 与 wheel 合并后均复跑该矩阵，Firefox / WebKit 无回归；
 滚轮合并后的证据为
 [web-cross-browser-2026-12-02-wheel-fix.log](evidence/cross-platform/web-cross-browser-2026-12-02-wheel-fix.log)。
@@ -411,6 +596,7 @@ Ctrl+C/V 做 Y901 ↔ 外部输入框的双向回环。两条链路都已在无�
 
 Web 端是给框架开发者用的，不只是验收截图。`www/debug.html` 把运行时内部状态
 聚合到一个真实 canvas 旁边的诊断面板里：
+完整构建、smoke 与常见故障见 [`runbooks/web.md`](runbooks/web.md)。
 
 ```powershell
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile release
@@ -459,6 +645,8 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 | `debug.input` | 自启动以来 DOM 监听器成功排入 `RawEvent` 队列的累计计数 |
 | `debug.ticks` / `tickPeriodMs` / `tickElapsedMs` | 已广播 Tick 次数、最近节拍与距下次心跳的累计毫秒；有订阅者时应为 16ms 并持续推进 |
 | `debug.renderStats` | 最近一帧 `RenderStats`：阶段耗时、脏区 / 像素 / 实例 / 批次计数、三态不可用原因 |
+| `debug.profile` | 统计开启时的帧时分布，与原生 `Y901_PROFILE_JSON` 同 schema：`p50_us` / `p95_us` / `p99_us` / `max_us`、`max_frame`；关闭统计为 `null`。`max_frame.present_stage` 在 Web 上是 `canvas_blit` |
+| `renderer.atlasPressureSchemaVersion` / `atlasPressureLimits` | 128×128 图集压力回归的 schema 版本（当前 `2`）与参考阈值；与 `ATLAS_PRESSURE_JSON.limits` 同一来源，不是运行时自适应上限 |
 | `hostEvents` | 演示 Host 实际收到的事件、命令、文件拖放，以及最近 64 条低频事件 / 命令轨迹（外部 Host 不会自动填这一组） |
 | `fullscreen` | Fullscreen 支持、当前状态与异步拒绝原因 |
 | `runtimes` | 当前页面所有 `runtimeId -> canvasId` |
@@ -486,10 +674,27 @@ wheel、mouse down / up、enter / leave、focus、resize、语义树 action，�
 `command/save`；连续派发 `capacity + 12` 次合法 action 后轨迹仍稳定在 64 条，
 最早条目被淘汰且 `seq` 连续单调；最后在清空后长度为 0。
 
+**UI action/event trace（2026-12-06）**：统一快照的 `tree.actionTrace` 是另一条
+独立的、容量 128 的环形轨迹，默认关闭（`enabled=false`、`capacity=0`），显式调用
+`y901_debug_set_action_trace_enabled(true)` / `..._for(instanceId, true)` 后才分配
+缓冲。记录项只含递增 `seq`、事件类别、目标控件 id、命中的 action 名、结果 flags
+与语义脱敏后的元数据，不保存 action 参数、text/compose 字符、命令 payload 或
+`Semantics` value/description。宿主心跳 `UiEvent::Tick` 不写入该 trace：有动画
+订阅者时 Tick 每 16ms 到达一次，128 条缓冲会在约 2 秒内把真实输入/action
+冲掉；心跳请改看 `debug.ticks` / `tree.tickSubscribers`。
+`y901_debug_clear_action_trace()` /
+`..._for(instanceId)` 只重置该轨迹的序号与 dropped 计数，不关闭采样、不清语义树；
+再次关闭采样会释放缓冲。旧 `hostEvents.trace` 已收窄为 metadata-only（detail 不再
+包含参数/字符内容），两者都只用于诊断，不是业务稳定 API。真实 Chrome CDP 已断言
+trace 开关/容量/清空、真实 `dispatchTree` 后 2 条 action 名出现、清空后不被 Tick
+冲刷、注入 secret 与夹带字段不泄漏不派发，证据
+[web-debug-action-trace-browser-2026-12-06-strict.log](evidence/cross-platform/web-debug-action-trace-browser-2026-12-06-strict.log)。
+
 **可操作语义树**：`y901_tree_action_for(id, node, action, args_json)` 只接受目标
 节点通过 `Semantics::action*` 显式声明的动作，并在进入控件前调用
-`ActionSpec::validate_args(&args)`：无参动作不限制参数（保持兼容）；带参动作要求
-`args` 是对象、包含 `arg_name()` 键，且值的 JSON 类型匹配 `InputKind`。合法动作
+`ActionSpec::validated_args(&args)`：无参动作只接受 `null` 或空对象；带参动作
+必须恰好包含 `arg_name()` 一个键，且值的 JSON 类型匹配 `InputKind`。额外字段、
+缺参、错类型与非法 JSON 都在派发前整次拒绝。合法动作
 复用正常事件路径 `dispatch_to → drain_commands → Host::command`，因此按钮生成的
 `save` 等 App 命令与真实点击完全一致；`UiTree::node_semantics(id)` 会同时搜索根树
 与浮层，供诊断层校验声明。未知节点、未声明动作、缺参、错类型或非法 JSON 都返回
@@ -509,8 +714,9 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 计数；调用 `y901_debug_set_enabled_for(id, true)`（或页面按钮）后，Web 后端通过
 `Collector::begin_frame_with(true)` 按帧强制采样，不依赖浏览器里不存在的
 `Y901_RENDER_STATS` 环境变量。关闭时立即清空旧 `renderStats`，避免把上一轮样本
-当成当前值。阶段耗时单位是微秒；浏览器计时器分辨率可能让极短的空闲帧显示为
-`0`，这是真实测量分辨率，不是“没测到”（“没测到”会输出 `null` 和原因）。
+当成当前值，同时丢弃 `debug.profile` 的环形缓冲。阶段耗时单位是微秒；浏览器
+计时器分辨率可能让极短的空闲帧显示为 `0`，这是真实测量分辨率，不是“没测到”
+（“没测到”会输出 `null` 和原因）。
 
 **边界**：`y901_debug_*` 是开发诊断 API，不承诺业务兼容性；`hostEvents` 只对
 `y901_start*` 自带的演示 Host 有值。业务用 `create_runtime_on` 时应看
@@ -522,26 +728,26 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | 能力 | 状态 |
 |---|---|
 | `FileDrop` | ✅ 2026-11-30 接通 DOM `drop`：提供 `name / size / MIME` 元数据；**不提供绝对路径**，`paths` 为空。文本拖动不误报。 |
-| 剪贴板 | ✅ 2026-12-02：读走 `paste` 事件 → 缓存（同步可读）；写走 `execCommand("copy")` 同步路径，失败回退 `navigator.clipboard.writeText`。Chrome 与 Firefox 已用真实键盘完成 Y901 ↔ 外部输入框双向回环；Playwright WebKit MiniBrowser 只通过反向粘贴，框架写系统剪贴板明确 SKIP。非安全上下文与 CDP 权限拒绝已由 Chrome smoke 第十九步覆盖，异步拒绝被 `Promise.catch` 接住且 `unhandledrejection=0`。**限制**：没人按 Ctrl+V 之前读不到系统里已有的内容；真实 Safari/macOS 与 OS 权限 UI 未验。详见 §3.6 |
+| 剪贴板 | ✅ 2026-12-06 B2 复跑：读走 `paste` 事件 → 缓存（同步可读）；写走 `execCommand("copy")` 同步路径，失败回退 `navigator.clipboard.writeText`。Chrome、Firefox 与 Windows Playwright WebKit 27.2 本次都用真实键盘完成了 Y901 ↔ 外部输入框双向回环（`clipboard=PASS/EXTERNAL-901`）。WebKit 仍是 MiniBrowser，不等于 Safari/macOS 验收；更早的 WebKit 外写 SKIP 只保留为历史环境记录。非安全上下文与 CDP 权限拒绝已由 Chrome smoke 第十九步覆盖，异步拒绝被 `Promise.catch` 接住且 `unhandledrejection=0`。**限制**：没人按 Ctrl+V 之前读不到系统里已有的内容；真实 Safari/macOS 与 OS 权限 UI 未验。详见 §3.6 |
 | 多 canvas | ✅ 2026-12-01：同页多 runtime；每实例独立 IME / ARIA / 事件 / rAF / Fullscreen 错误槽，剪贴板共享。 `www/multi.html` + CDP `multi` 已过真实 Chrome；Firefox / WebKit 的 Playwright 矩阵也覆盖双实例隔离。独立 OS 弹窗仍不支持 |
-| 开发者调试 | ✅ 2026-12-02：`www/debug.html` + `y901_debug_snapshot_for(id)` 聚合树、渲染器、原始输入、Host 事件、Fullscreen 与最近帧统计；`y901_debug_set_enabled_for(id, on)` 按需采样，关闭即清空旧样本。完整语义树可在页面内按需加载、生成显式标签，并按字符串 / 对象 / 谓词查询；保留原始 JSON。另有容量 64 的低频事件 / Host 命令环形轨迹（`hostEvents.trace` / `traceCapacity` / `traceTotal`），高频 `MouseMove` / `Tick` 不写入，`y901_debug_clear_trace_for(id)` 可按实例清空。选中节点后可查看并派发其显式 action，走正常 `dispatch_to → drain_commands → Host` 链路；`y901Dev.dispatchTree` 与 `y901_tree_action_for` 会先按 `ActionSpec::validate_args` 校验参数名与类型，再对未知节点 / 未声明动作 / 缺参 / 错类型安全拒绝。Chrome smoke 第二十步覆盖 schema、runtime 列表、滚轮计数、轨迹容量 / 滚轮事件 / save 命令 / 清空、统计关闭 / 重开、`queryTree` 三种查询、`filterTree` / `role:` 过滤恢复、action 派发的命令增量与非法拒绝，以及 Tabs `select(index)` 与 ContextMenu / Overlay 带参 action。诊断 schema 不是业务稳定 API；外部 Host 不会自动产生 `hostEvents` |
+| 开发者调试 | ✅ 2026-12-06：`www/debug.html` + `y901_debug_snapshot_for(id)` 聚合树、渲染器、原始输入、Host 事件、Fullscreen 与最近帧统计；`y901_debug_set_enabled_for(id, on)` 按需采样，关闭即清空旧样本。完整语义树可在页面内按需加载、生成显式标签，并按字符串 / 对象 / 谓词查询；保留原始 JSON。另有容量 64 的低频事件 / Host 命令环形轨迹（`hostEvents.trace` / `traceCapacity` / `traceTotal`），高频 `MouseMove` / `Tick` 不写入，`y901_debug_clear_trace_for(id)` 可按实例清空。UI action trace 默认关闭、容量 128，显式开关/清空；宿主心跳 `UiEvent::Tick` 不写入，避免动画订阅者把真实 action 冲掉。选中节点后可查看并派发其显式 action，走正常 `dispatch_to → drain_commands → Host` 链路；`y901Dev.dispatchTree` 与 `y901_tree_action_for` 会先按 `ActionSpec::validated_args` 做严格 schema 校验（无参只接受 null/空对象、带参恰好一个声明键），再对未知节点 / 未声明动作 / 缺参 / 错类型 / 夹带字段安全拒绝。Chrome smoke 覆盖 schema、runtime 列表、滚轮计数、轨迹容量 / 滚轮事件 / save 命令 / 清空、统计关闭 / 重开、`queryTree` 三种查询、`filterTree` / `role:` 过滤恢复、action 派发的命令增量与非法拒绝，以及 Tabs `select(index)` 与 ContextMenu / Overlay 带参 action。诊断 schema 不是业务稳定 API；外部 Host 不会自动产生 `hostEvents` |
 | 全屏 | ✅ 2026-12-01：`set_fullscreen(true/false)` 走标准 Fullscreen API；进入必须由用户手势触发，无手势/不支持返回明确错误；异步 Promise 拒绝写入实例错误槽，可从 `y901_fullscreen_probe_for(id)` 读取。真实 Chrome smoke 验证无手势拒绝与进入/退出；Firefox 159 与 WebKit 27.2 MiniBrowser 也通过真实点击进入/退出，但这两种 Playwright 环境自动携带瞬时激活，无手势子项明确 SKIP。权限策略 / 非安全上下文 / 真实 Safari 待手验 |
 | `Focus` 事件 | `EventCtx` 的焦点路径生效；`window` 的 `focus`/`blur` 已接线（`should_refocus` 两条件闸门） |
-| 隐藏 ARIA 镜像 | ✅ 2026-11-30 真实 Chrome AXTree：42 个 `[data-y901-id]` 节点，暴露 `application` / `textbox` / `button`、名字「用户名/保存」与动态值 `adminZ`，单/多行敏感值只报固定占位。真实焦点仍在 `y901-ime`，镜像**不抢焦点**。2026-12-02 起容器委托 `click` 可按 `data-y901-id` 激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；2026-12-03 起 `treeitem` 若声明 `expand` / `collapse`，同一次默认激活会先选择再切换展开状态（可见项 **2→4→2**），其他角色不二次切换。真人浏览器读屏器验收、可编辑镜像与完整角色替换仍未做 |
+| 隐藏 ARIA 镜像 | ✅ 2026-11-30 真实 Chrome AXTree：42 个 `[data-y901-id]` 节点，暴露 `application` / `textbox` / `button`、名字「用户名/保存」与动态值 `adminZ`，单/多行敏感值只报固定占位。真实焦点仍在隐藏 IME 代理（单行 `y901-ime`，多行 `y901-ime-multiline`），镜像**不抢焦点**。B1/B2 起非敏感单行/多行代理维护原生 AX value 与完整 UTF-16 选区；这仍不是可编辑镜像。2026-12-02 起容器委托 `click` 可按 `data-y901-id` 激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；2026-12-03 起 `treeitem` 若声明 `expand` / `collapse`，同一次默认激活会先选择再切换展开状态（可见项 **2→4→2**），其他角色不二次切换。真人浏览器读屏器验收、可编辑镜像与完整角色替换仍未做 |
 | 敏感 IME 桥 | ✅ 2026-12-01：密码控件聚焦时隐藏 input 切 `type=password` 并清空旧值，Chrome AXTree 不暴露组字串。**同源页面脚本仍可读 `.value`**；这是 DOM 语义，不是同源脚本防护 |
 | `keyup` / 长按重复 | ✅ 2026-11-30：`RawEvent::KeyUp` + `KeyDown.repeat`；Web 读 `KeyboardEvent.repeat`，释放事件经焦点与组字闸门。`scripts/web-smoke.ps1` 的 `keys` 模式验证 `keydown → repeat → keyup`。 |
 | Tick 心跳 | ✅ 2026-12-02：rAF 按 `dt` 累加，到期广播 `UiEvent::Tick`；节拍由 `y901_runtime::runtime::tick_period_ms` 与桌面共用（忙 / 有订阅者 16ms，空闲默认 100ms）。`www/ticks.html` + CDP `tick` 验证 250ms 内 Tick / 帧 / 上传持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。 |
 | Tab / Shift+Tab | ✅ 2026-11-30：keydown 拦截浏览器默认焦点跳转，`UiTree` 在框架内遍历；真实 Chrome 验证 `user-in → pass-in → port-in → secret-note → port-in`，每步 `active=y901-ime`、ARIA 镜像焦点唯一。 |
 | 集合 / 标签键盘导航 | ✅ 2026-11-30：真实 Chrome 验证表格 `ArrowRight / ArrowDown / Home / End`、TreeView 展开/折叠与方向键、ListView 方向键与 `Home/End`、Tabs 左右循环与 `Home/End`；活动单元格/树项/列表项/页签、IME 焦点摘要与 Chrome AX `activedescendant` 同步。 |
 | 复合控件键盘导航 | ✅ 2026-12-01：ComboBox 用 `Enter` 打开 `listbox`、`↑/↓` 移动 `option` 高亮、`Enter` 提交并回写值；MenuBar 用 `←/→` 移动菜单、`Enter` 打开 `menu`、`↑/↓` 移动 `menuitem`、`Enter` 提交。弹层打开后焦点进入其中，关闭后还给触发器；隐藏 ARIA 镜像与 Chrome AX `activedescendant` 每步同步。 |
-| 字体格式 | 支持 TTF/OTF；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF" |
+| 字体格式 | 支持 TTF/OTF 的 outline 字形；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF"。**彩色字形限制**：CBDT/CBLC、sbix、EBLC/EBDT 位图可解码为单色 alpha 剪影，但不还原彩色；COLR/CPAL 与 SVG 彩色字形仍不支持。见 §3.5 的 `color_emoji` 像素回归 |
 | 绑定 golden test | ✅ 已实现（`tests/bindings_golden.rs`，8 条断言锁住 93 个唯一 `js_name` 值、`getter=50` / `structural=9`、WebGL2 入口与九参数 `texSubImage2D`） |
 | 拖拽移出画布 | ✅ 2026-11-30 修好（Pointer Capture + `pointercancel` 补 `MouseUp`） |
 | 真实交互 e2e | ✅ 2026-12-01：Chrome 中真实点击 TextInput、键入 `Z`、Backspace，验证页面外部输入框焦点隔离，并走 CDP IME 组字 `ni → 你`；语义树与 TextInput 探针确认焦点、正文、预编辑串。CDP touchStart/Move/End 覆盖单触摸 tap/drag，并验证双指同时按下只产生一套主指针事件；真实 Ctrl+C/V 完成 Y901 ↔ 外部输入框双向回环。Firefox / WebKit 的 Playwright 矩阵另覆盖 `Z`、Unicode、Backspace、Tab/ARIA、多实例，以及当前 WebGL2 实例化场景、空闲零提交与上下文丢失/恢复。OS 输入法候选窗 / 缩放手势 / 移动端惯性仍需手验 |
 | js_sys | 离线环境解析不到，因此 `Object` / `Reflect` 等均未使用，相关能力用手写绑定替代 |
 
 **热重启 / 销毁**：单实例热重启先调用 `y901_dispose_instance(id)`（取消该实例的
-rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 ARIA 容器）；
+rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input/textarea 与 ARIA 容器）；
 整页重载或测试清理调用 `y901_dispose()`。不销毁旧实例就向同一 canvas 再挂 runtime
 会被注册表拒绝。
 
@@ -586,12 +792,24 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
 再通过按钮点击进入全屏并退出。Playwright 的 `page.evaluate` 会自动提供瞬时激活，
 所以 Firefox / WebKit 矩阵只验证按钮点击后的进入/退出，并把无手势拒绝标成 SKIP。
 
+**桌面-only 示例（`multi_window`）**：WASM 下只保留带注释的显式空入口以参与
+`--all-targets` 编译，不声明浏览器多窗口支持。多 canvas/多 runtime 是另一项能力，
+不能当作 OS 多窗口。
+
 ## 5. 测试与验证策略
 
 1. **`hash-gate`**：桌面软后端的帧哈希必须等于基线 `0xF7455CCE7781A864`（`Y901_TEST_DPI_SCALE=1.0`）。
    它是"桌面零回归"的硬判据。
-2. **wasm32 check**：`cargo check -p y901-shell --target wasm32-unknown-unknown` 必须 exit 0。
-   （`--workspace` + wasm32 **不能**通过：`y901-backend-win32` 没有 cfg 守卫，这是既有情况。）
+2. **wasm32 all-targets check**：门禁执行
+   `cargo check --workspace --target wasm32-unknown-unknown --all-targets`，必须 exit 0。
+   该口径覆盖 lib、bin、examples、tests、benches，不能只查 Web crate 的 lib。
+   `y901-backend-win32` 的 `windows-sys` 依赖已限定到 `cfg(windows)`，因此
+   workspace 检查不会再被桌面后端拖红。
+   桌面-only 的 `multi_window` example 在 wasm 下只保留带注释的显式空入口：
+   它参与 `--all-targets` 编译，但**不声明**浏览器多窗口可运行；WASM 仍是单
+   page/canvas 契约。wasm 可达代码与 examples 里的时间戳统一使用
+   `web_time::Instant`，native 才使用 `std::time::Instant`；不要在 wasm 分支直接
+   写 `std::time::Instant::now()`。
    终端内核现在位于既有 `y901-extras` crate，且不是 `y901` 的默认依赖：
    - 默认门面：`cargo check -p y901 --target wasm32-unknown-unknown`；
    - 显式扩展：`cargo check -p y901 --features terminal --target wasm32-unknown-unknown`；
@@ -673,13 +891,17 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
    有订阅者时节拍必须为 16ms；再对整张 canvas 做 FNV 摘要，前后必须不同，
    证明 Spinner / Skeleton 不只是计数在动，像素也确实变了。CDP 模式名为 `tick`。
    证据 [web-smoke-2026-12-02-web-tick.log](evidence/cross-platform/web-smoke-2026-12-02-web-tick.log)。
-7. **真实点击 / 键盘 / IME e2e（2026-11-30）**：`www/interaction.html` 暴露只读
+7. **真实点击 / 键盘 / IME e2e（2026-11-30，多行于 2026-12-06 补齐）**：`www/interaction.html` 暴露只读
    `y901_tree_probe()`，`scripts/web-cdp-probe.mjs` 的 `interaction` 模式按语义树坐标
    点击 canvas、发送 `Z` 与 Backspace，再断言：
    `focused=true`、`admin → adminZ → admin`。这条链路不做像素猜测，直接读框架的真实
    焦点与文本缓冲区；它先后抓到 `putImageData` 七参数错误和 wasm `Instant::now()` panic。
    `focus` 模式在页面外部 `<input>` 与 canvas 之间真实点击切换，确认外部输入不会串进
-   Y901，点回来后仍能继续接收字符。
+   Y901，点回来后仍能继续接收字符。`textarea` 模式另在 `www/textarea.html` 上
+   验证多行隐藏 textarea：组字 `ni`、提交 `你`、插入换行、`Ctrl+A` 全选替换，
+   逐项核对 TextArea 探针、代理 value/selection 以及单行/多行代理的
+   `aria-hidden` 切换。证据
+   [web-smoke-2026-12-06-ime-b2.log](evidence/cross-platform/web-smoke-2026-12-06-ime-b2.log)。
    `ime` 模式再用 `Input.imeSetComposition("ni")` 确认预编辑串进入控件，
    提交 `你` 后确认正文为 `admin你` 且预编辑串清空；探针是
    `y901_text_input_probe(id)`，只读 `TextInput::text()/preedit()/is_focused()`。
@@ -724,8 +946,10 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
    出发，发送三次 Tab 与一次 Shift+Tab，断言焦点序列
    `user-in → pass-in → port-in → secret-note → port-in`。每步都要求：
    `document.activeElement.id == "y901-ime"`；ARIA 镜像只有一个焦点；IME 代理名字为
-   当前控件标签；AX 焦点名字一致且原生 value 仍为空；敏感控件描述与镜像值只含
-   “敏感内容已隐藏”且明文泄漏计数为 0。这是 smoke 的第十步。
+   当前控件标签；AX 焦点名字一致。B1/B2 起普通非敏感单行/多行控件维护原生
+   value；本页单行 `port-in` 的隐藏 IME 与 AX value 都是 `8080`，密码 `pass-in`
+   与多行敏感 `secret-note` 的 AX value 仍为空。敏感控件
+   描述与镜像值只含“敏感内容已隐藏”且明文泄漏计数为 0。这是 smoke 的第十步。
 10. **表格方向键 e2e（2026-11-30）**：CDP `table` 模式沿真实 Tab 序列
     `user-in → pass-in → port-in → secret-note → cancel → save → history` 到表格，
     再发送 `ArrowRight / ArrowDown / Home / End`。每步断言活动单元格 id 与文本、
@@ -760,15 +984,19 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input 与 A
     以及关闭最后一个浮层后 `tree.focus()` 悬空的问题。
     `scripts/web-smoke.ps1` 现为全量真实 Chrome smoke；上述新增回归与原有
     渲染 / ARIA / 集合 / 复合控件 / 浮层断言在同一次运行中执行。
-15. **Firefox / WebKit 跨浏览器矩阵（2026-12-01，2026-12-03 升级场景断言）**：
+15. **Firefox / WebKit 跨浏览器矩阵（2026-12-01，2026-12-06 加入 TextArea B2）**：
     `scripts/web-cross-browser.ps1`
     自动重建默认 / `a11y` / `webgl` 三个包、起静态服务，再让
     `scripts/web-playwright-smoke.mjs` 顺序运行 Playwright Firefox 159.0 与
     WebKit 27.2。每端都断言 canvas 非空、真实点击、文本 / Unicode / Backspace、
-    Ctrl+C/V（WebKit 外写 SKIP）、Tab/Shift+Tab、ARIA 镜像、密码 IME 桥、
+    Ctrl+C/V、Tab/Shift+Tab、ARIA 镜像、密码 IME 桥、多行 TextArea 隐藏代理
+    （追加、Enter 换行、Ctrl+A 替换、input/textarea 往返）、
     Fullscreen 真实点击进入/退出（无手势子项因 Playwright 自动激活而 SKIP）、
     双实例隔离，以及当前 WebGL2 实例化场景的就绪、空闲零提交、真实输入和
-    上下文丢失/恢复。证据见
+    上下文丢失/恢复。2026-12-06 B2 复跑 Firefox / WebKit 均 PASS，TextArea
+    断言为 `textarea=7->5`、切换 `y901-ime/y901-ime-multiline`，证据见
+    `docs/evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log`；
+    更早基线见
     `docs/evidence/cross-platform/web-cross-browser-2026-12-01.log`。2026-12-02
     追加 ARIA 节点激活断言：两端均为 `ariaActivate=save/1`，最新证据见
     `docs/evidence/cross-platform/web-cross-browser-2026-12-02-aria-activation.log`；
@@ -815,8 +1043,9 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
   AXTree 镜像 textbox 值从 `admin` 更新为 `adminZ`；表格的活动格
   `aria-activedescendant` 指向镜像内真实存在的 DOM id（目标
   `y901-a11y-history_u23_r0c0`、角色 `cell`）。
-- 焦点边界：`document.activeElement.id == "y901-ime"`。隐藏镜像不抢焦点，
-  因此 AXTree 中镜像节点本身不报 `focused`。
+- 焦点边界：单行焦点为 `document.activeElement.id == "y901-ime"`，多行
+  `TextArea` 为 `y901-ime-multiline`。隐藏镜像不抢焦点，因此 AXTree 中镜像节点
+  本身不报 `focused`。
 - **镜像节点激活（2026-12-02）**：容器上挂一个与语义树重建解耦的委托 `click`；
   从 `event.target` 向上找 `[data-y901-id]`，目标 id 入队，帧首转成
   `UiEvent::Action { name: "click" }` 投给真实控件。程序化点击 `save` 镜像节点后
@@ -825,10 +1054,11 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
   VoiceOver / Orca 的实际驱动验收。
 - **只读焦点代理**：真实焦点在 IME 桥时，把当前 Y901 节点的名字和“角色/当前值”摘要写到
   桥的 `aria-label` / `aria-description`。实测 AX 焦点为 `textbox/用户名`、
-  description `当前值：adminZ`。代理**不写原生 `value`、不改 `role`、不额外 `focus()`**：
-  value 会让下次按键接到旧内容后面，改 role 可能破坏输入法；敏感节点只报“已隐藏”。
-  非文本控件不会复制原生 value：聚焦“保存”后 AX 焦点为 `button/保存`，
-  描述含“按钮”。
+  description `当前值：adminZ`。代理自身**不写原生 `value`、不改 `role`、不额外
+  `focus()`**；改 role 可能破坏输入法。B1/B2 的独立 IME 全文代理会让非敏感
+  `TextInput` / `TextArea` 的 AX value 等于控件文本，这是原生 input/textarea 的
+  真实值，不是焦点代理复制出来的。敏感与非文本控件仍保持空 value：聚焦
+  “保存”后 AX 焦点为 `button/保存`，描述含“按钮”。
 - 标准映射：普通 textbox 的可访问值来自文本内容，范围型角色才输出
   `aria-valuenow` / `aria-valuetext`；未设置的状态不写属性。
 - **敏感值出口**：`sensitive=true` 的 textbox 只写固定占位“敏感内容已隐藏”；
@@ -867,10 +1097,10 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
 `data-y901-focused` 是同步标记，不是标准 ARIA 焦点；
 焦点代理是只读摘要，不会把原生 IME input 的 AX role 伪装成按钮/滑块。
 自动验收入口是 `scripts/web-smoke.ps1` 第 9–15 步、`www/a11y.html`、
-`www/collections.html`、`www/tabs.html`、`www/composites.html` 与
-`www/overlays.html`（分别使用 `y901_start_a11y()` /
-`y901_start_collections()` / `y901_start_tabs()` / `y901_start_composites()` /
-`y901_start_overlays()`）；
+`www/a11y-form.html`、`www/ime-impostor.html`、`www/collections.html`、
+`www/tabs.html`、`www/composites.html` 与 `www/overlays.html`（分别使用
+`y901_start_a11y()` / `y901_start_a11y_form()` / `y901_start_collections()` /
+`y901_start_tabs()` / `y901_start_composites()` / `y901_start_overlays()`）；
 这些探针仅用于验收，不是业务 API。
 
 ## 8. 接口事实摘要

@@ -1,0 +1,14 @@
+   Compiling y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+   Compiling y901-shell v0.11.0 (/mnt/f/Y901/crates/y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.81s
+     Running tests/text_m1_matrix.rs (/tmp/y901-m1-linux/debug/deps/text_m1_matrix-da7c654d2dafb392)
+
+running 4 tests
+test emoji_input_backspace_and_clicks_stay_on_cluster_boundaries ... ok
+test thai_label_wraps_on_real_shaped_widths ... ok
+test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
+test rich_text_mixed_cjk_emoji_latin_wraps_without_kinsoku_loss ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+

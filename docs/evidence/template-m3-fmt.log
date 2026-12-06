@@ -1,0 +1,14 @@
+Diff in \\?\F:\Y901\templates\y901-app\src\lib.rs:79:
+                 .on_click("template.hello", Json::Null)
+                 .flex_item(FlexItem::height(36.0)),
+         ))
+-        .push(Box::new(
+-            TextLabel::new("status", "Ready. Type a name and click Say hello."),
+-        ))
++        .push(Box::new(TextLabel::new(
++            "status",
++            "Ready. Type a name and click Say hello.",
++        )))
+         .push(Box::new(
+             Button::new("quit", "Quit")
+                 .on_click("template.quit", Json::Null)

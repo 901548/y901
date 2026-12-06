@@ -1,0 +1,43 @@
+   Compiling y901-shell v0.11.0 (/mnt/f/Y901/crates/y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.38s
+     Running tests/shaped_text_area.rs (/tmp/y901-emoji-check/debug/deps/shaped_text_area-ce81fdcde614d8be)
+
+running 1 test
+test rtl_text_area_click_uses_shaped_caret_positions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/shaped_text_input.rs (/tmp/y901-emoji-check/debug/deps/shaped_text_input-6c8d7b3b9621bcc5)
+
+running 1 test
+test rtl_text_input_click_uses_shaped_caret_positions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/shaped_text_label.rs (/tmp/y901-emoji-check/debug/deps/shaped_text_label-3d663474da937109)
+
+running 2 tests
+test pure_rtl_single_line_draws_once_with_shaped_width ... ok
+test shaped_wrapped_labels_match_measure_and_draw ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/text_m1_matrix.rs (/tmp/y901-emoji-check/debug/deps/text_m1_matrix-33fabe68c7e4fd75)
+
+running 13 tests
+test text_area_pure_emoji_click_and_backspace_stay_on_shaped_clusters ... ok
+test text_area_thai_wraps_with_real_shaped_layout ... ok
+test pure_emoji_label_render_produces_ink_without_visible_missing_glyphs ... ok
+test thai_rich_text_measure_and_draw_agree_per_line ... ok
+test zwj_emoji_label_and_area_wrap_without_splitting_clusters ... ok
+test emoji_without_zwj_or_variation_selector_still_enters_shaped_path ... ok
+test emoji_input_backspace_and_clicks_stay_on_cluster_boundaries ... ok
+test thai_label_wraps_on_real_shaped_widths ... ok
+test rich_text_mixed_cjk_emoji_latin_wraps_without_kinsoku_loss ... ok
+test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
+test text_area_and_label_cjk_kinsoku_use_consistent_shaped_layout ... ok
+test thai_and_cjk_mixed_text_inputs_use_shaped_carets_and_draw_width ... ok
+test mixed_bidi_cjk_label_wraps_without_kinsoku_or_cluster_loss ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+

@@ -1,0 +1,31 @@
+[native-debug] run stats-on ...
+[native-debug] stats-on stderr: [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] first frame ready in 6.9ms
+[native-debug] stats-on backend=soft (explicit/fallback; renderStats source is SoftBackend)
+[native-debug] run stats-off ...
+[native-debug] stats-off stderr: [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] first frame ready in 6.6ms
+[native-debug] stats-off backend=soft (explicit/fallback; renderStats source is SoftBackend)
+[native-debug] run tree ...
+[native-debug] tree stderr: [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] first frame ready in 7.4ms
+[native-debug] tree backend=soft (explicit/fallback; renderStats source is SoftBackend)
+[native-debug] run query-redacted ...
+[native-debug] query-redacted stderr: [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] first frame ready in 8.2ms
+[native-debug] query-redacted backend=soft (explicit/fallback; renderStats source is SoftBackend)
+[native-debug] run query-popup ...
+[native-debug] query-popup stderr: [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] first frame ready in 6.8ms
+[native-debug] query-popup backend=soft (explicit/fallback; renderStats source is SoftBackend)
+[native-debug] run query-real-secret ...
+[native-debug] query-real-secret stderr: [y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] first frame ready in 6.9ms
+[native-debug] query-real-secret backend=soft (explicit/fallback; renderStats source is SoftBackend)
+NATIVE DEBUG SMOKE: PASS

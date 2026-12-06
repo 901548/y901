@@ -1,0 +1,44 @@
+# Y901 release-gate hardening evidence (2026-12-06 12:50:19 +08:00)
+HEAD=b2f07c16d5a298b81436dfda2ffc0feaa390638c
+WORKTREE_DIRTY=538
+
+Scope: semver false-green, CI strict Web smoke wiring, evidence HEAD binding,
+4c comment/docs, and P2 shell/inventory/git-diff guards.
+
+=== AST / SYNTAX ===
+Windows PowerShell 5.1 AST: all modified/new .ps1 files parse.
+bash -n scripts/linux-verify.sh: exit 0.
+python yaml.safe_load(.github/workflows/ci.yml): ok.
+
+=== DIRECTED SELF-TESTS ===
+powershell -NoProfile -File scripts/test-evidence-provenance.ps1
+  PASS: 5 cases (current HEAD accepted; old/missing/dirty-marker rejected in release mode; legacy allowed non-release).
+powershell -NoProfile -File scripts/test-release-readiness-a11y.ps1
+  PASS: 11 cases (includes current HEAD accepted; old/missing/dirty-marker rejected in release mode).
+powershell -NoProfile -File scripts/test-ci-static-guards.ps1
+  PASS: all static gate contracts (semver, WebSmoke wiring, 4c comment, inventory, git diff, HEAD binding).
+powershell -NoProfile -File scripts/test-semver-no-tag.ps1
+  PASS: 3 cases (no tag rejected; env bootstrap accepted; -Bootstrap accepted).
+powershell -NoProfile -File scripts/test-gate-release-output.ps1
+  PASS: 6 cases.
+powershell -NoProfile -File scripts/check-semver-bump.ps1
+  PASS: v0.10.0 -> 0.11.0 (minor, no breaking commits).
+
+=== EVIDENCE HEAD BINDING ===
+powershell -NoProfile -File scripts/sync-doc-numbers.ps1 -Check
+  PASS (non-release): warns that numbers.txt / linux-numbers.txt lack HEAD/WORKTREE_DIRTY.
+powershell -NoProfile -File scripts/sync-doc-numbers.ps1 -Check -RequireHeadBound
+  EXPECTED FAIL (exit 1): numbers.txt is not release evidence (missing HEAD=/WORKTREE_DIRTY=).
+
+=== NOTES ===
+No cargo build/test, no full gate, no Web smoke executed in this local round.
+No commit/tag/push.
+Strict HEAD binding checks the evidence's recorded HEAD and WORKTREE_DIRTY=0, not current tree cleanliness,
+because writing the evidence file itself makes the tree dirty; the readiness worktree-clean blocker remains separate.
+web-smoke.ps1 was not modified: it was being edited by another agent and still lacks -Online;
+CI-side wasm/template dependency prefetch was added instead.
+
+=== CI WEB SMOKE VERSION WIRING ===
+Main workspace Cargo.lock uses wasm-bindgen 0.2.129; templates/y901-app/Cargo.lock uses 0.2.130.
+CI installs both CLIs and exports WASM_BINDGEN=0.2.129 plus Y901_TEMPLATE_WASM_BINDGEN=0.2.130.
+gate.ps1 swaps WASM_BINDGEN only around web-template-smoke.ps1; web-smoke.ps1 was not modified.

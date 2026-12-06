@@ -1,0 +1,2465 @@
+# targeted y901-ui native popup stack 2026-12-05
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.98s
+     Running unittests src\lib.rs (target\agent-popup-stack\debug\deps\y901_ui-6ba3469d4aa3be12.exe)
+
+running 179 tests
+test animation::tests::zero_duration_completes_immediately ... ok
+test animation::tests::linear_easing_is_identity ... ok
+test animation::tests::retarget_continues_from_current_value_without_jumping_back ... ok
+test animation::tests::event_ctx_start_animation_pushes_request ... ok
+test animation::tests::ticking_a_finished_animation_is_a_no_op ... ok
+test cluster::tests::allocation_free_walk_matches_the_materialised_reference ... ok
+test animation::tests::easing_endpoints_and_monotonicity ... ok
+test animation::tests::animate_interpolates_and_finishes ... ok
+test animation::tests::ease_in_starts_slow_and_out_starts_fast ... ok
+test cluster::tests::ascii_has_one_boundary_per_char_plus_ends ... ok
+test cluster::tests::combining_accent_attaches_to_the_letter ... ok
+test cluster::tests::control_breaks_cluster_before_combining_or_zwj ... ok
+test animation::tests::start_animation_marks_redraw_and_is_drainable ... ok
+test animation::tests::progress_tracks_easing_not_raw_time ... ok
+test cluster::tests::keycap_and_emoji_tag_sequences_are_single_clusters ... ok
+test cluster::tests::arabic_letters_are_individual_clusters ... ok
+test cluster::tests::modern_emoji_snap_and_walk_stay_on_cluster_edges ... ok
+test cluster::tests::devanagari_vowel_sign_stays_with_its_consonant ... ok
+test cluster::tests::emoji_zwj_sequence_stays_one_cluster ... ok
+test cluster::tests::empty_text_has_one_boundary_and_no_movement ... ok
+test cluster::tests::prev_and_next_boundary_walk_over_whole_clusters ... ok
+test cluster::tests::regional_indicators_pair_two_by_two ... ok
+test cluster::tests::skin_tone_modifier_attaches_only_to_the_preceding_emoji ... ok
+test cluster::tests::snap_clamps_out_of_range_input ... ok
+test cluster::tests::ri_cluster_boundaries_do_not_backscan_the_prefix ... ok
+test cluster::tests::orbiting_spaces_create_boundaries ... ok
+test cluster::tests::snap_never_lands_inside_a_cluster ... ok
+test cluster::tests::walk_stays_correct_on_a_long_combining_run ... ok
+test cluster::tests::zwj_before_non_emoji_does_not_glue_the_cluster ... ok
+test cluster::tests::zwj_cluster_requires_preceding_emoji_base ... ok
+test fasthash::tests::empty_input_is_the_offset_basis ... ok
+test fasthash::tests::same_keys_same_bucket_regardless_of_insert_order ... ok
+test cluster::tests::zwj_does_not_glue_control_or_space_into_the_same_cluster ... ok
+test fasthash::tests::u64_and_byte_paths_agree_on_construction ... ok
+test grid::tests::child_rects_follow_tracks_and_gaps ... ok
+test grid::tests::empty_grid_does_not_panic ... ok
+test grid::tests::empty_tracks_take_everything ... ok
+test fasthash::tests::distributes_sequential_keys ... ok
+test grid::tests::place_spanning_rows_matches_union_plus_gaps ... ok
+test grid::tests::replace_placement_frees_the_old_cells ... ok
+test grid::tests::rows_resolve_independently_of_columns ... ok
+test grid::tests::span_places_auto_flow_child_in_next_free_slot ... ok
+test grid::tests::fixed_columns_keep_their_width ... ok
+test grid::tests::fractions_split_remaining_space ... ok
+test grid::tests::mixed_tracks_account_for_gaps_and_auto ... ok
+test grid::tests::no_span_keeps_the_old_resolution_path ... ok
+test grid::tests::place_allows_adjacent_but_disjoint_cells ... ok
+test grid::tests::place_bumps_layout_version_only_on_success ... ok
+test grid::tests::place_rejects_overlapping_spans ... ok
+test grid::tests::span_unknown_id_returns_err ... ok
+test grid::tests::span_warns_only_once_per_id ... ok
+test grid::tests::place_rejects_out_of_bounds_and_unknown_ids ... ok
+test grid::tests::span_with_existing_place_keeps_the_placement ... ok
+test grid::tests::span_wraps_to_next_row_when_no_fit ... ok
+test grid::tests::span_zero_returns_err ... ok
+test fasthash::tests::u64_fast_path_mixes_high_bits_into_low_bits ... ok
+test grid::tests::spanning_both_axes_solves_rows_and_columns_independently ... ok
+test grid::tests::auto_uses_largest_content_in_that_track ... ok
+test grid::tests::place_single_cell_matches_sequential_layout ... ok
+test grid::tests::cell_mapping_wraps_by_column_count ... ok
+test grid::tests::place_spanning_both_axes ... ok
+test grid::tests::single_cell_children_are_not_affected_by_spans ... ok
+test grid::tests::single_cell_grid_gives_the_child_the_content_area ... ok
+test image::tests::cover_crops_the_source_horizontally ... ok
+test image::tests::contain_letterboxes_and_keeps_aspect ... ok
+test image::tests::empty_target_yields_empty_result ... ok
+test grid::tests::spanning_columns_distribute_min_content_across_tracks ... ok
+test image::tests::invalid_texture_id_is_not_valid ... ok
+test image::tests::none_crops_both_sides_when_the_image_is_larger_than_the_target ... ok
+test image::tests::fill_stretches_to_target ... ok
+test grid::tests::place_spanning_columns_matches_union_plus_gaps ... ok
+test grid::tests::span_falls_back_to_1x1_when_the_grid_is_full ... ok
+test image::tests::none_crops_only_the_overflowing_axis ... ok
+test image::tests::none_keeps_native_size_centered ... ok
+test json::tests::escapes_and_arrays ... ok
+test layout::align_justify_tests::default_min_max_does_not_change_layout ... ok
+test layout::align_justify_tests::justify_space_around_puts_half_gap_at_ends ... ok
+test layout::align_justify_tests::align_stretch_keeps_old_behaviour ... ok
+test layout::align_justify_tests::justify_space_between_spreads_free_space ... ok
+test layout::align_justify_tests::max_width_applies ... ok
+test layout::align_justify_tests::min_larger_than_available_degrades_to_available ... ok
+test json::tests::roundtrip ... ok
+test layout::wrap_tests::wrap_empty_children_no_panic ... ok
+test layout::wrap_tests::wrap_line_aligns_children_with_center ... ok
+test layout::wrap_tests::wrap_line_height_is_max_of_row ... ok
+test layout::align_justify_tests::min_width_applies ... ok
+test layout::gap_scaled_tests::gap_scaled_at_scale_one_equals_gap ... ok
+test layout::gap_scaled_tests::gap_scaled_follows_scale ... ok
+test layout::gap_scaled_tests::padding_scaled_follows_scale ... ok
+test layout::wrap_tests::default_no_wrap_still_overflows ... ok
+test layout::align_justify_tests::align_center_offsets_each_child ... ok
+test layout::align_justify_tests::align_center_with_justify_center_centers_child ... ok
+test layout::wrap_tests::stack_reports_content_on_unbounded_axis ... ok
+test layout::wrap_tests::stack_still_fills_bounded_constraints ... ok
+test layout::wrap_tests::wrap_breaks_into_multiple_lines ... ok
+test query::tests::parse_bool_and_limit ... ok
+test signal::tests::drain_clears_queue ... ok
+test query::tests::parse_role_and_label ... ok
+test query::tests::unknown_key_is_error ... ok
+test query::tests::contains_is_case_insensitive ... ok
+test query::tests::contains_on_a_boolean_key_is_rejected_instead_of_matching_nothing ... ok
+test signal::tests::set_twice_with_same_value_does_not_notify ... ok
+test signal::tests::unsubscribe_stops_notifications ... ok
+test text::tests::arabic_letters_delete_one_at_a_time ... ok
+test text::tests::cursor_snaps_out_of_a_cluster_middle ... ok
+test signal::tests::multiple_subscribers_all_get_notified ... ok
+test text::tests::backspace_across_cjk_never_splits_utf8 ... ok
+test text::tests::backspace_deletes_a_whole_cluster_not_half_a_syllable ... ok
+test text::tests::backspace_deletes_modern_emoji_clusters_as_one_unit ... ok
+test text::tests::backspace_on_emoji_removes_whole_codepoint ... ok
+test text::tests::combining_accent_is_deleted_with_its_base_letter ... ok
+test text::tests::cursor_snaps_out_of_modern_emoji_clusters ... ok
+test text::tests::consecutive_typing_coalesces_but_delete_breaks_the_run ... ok
+test text::tests::backspace_with_selection_deletes_selection ... ok
+test text::tests::delete_forward_removes_next_char ... ok
+test text::tests::empty_buffer_measurements_are_zero ... ok
+test text::tests::click_places_cursor ... ok
+test text::tests::cursor_snaps_to_char_boundary ... ok
+test layout::wrap_tests::wrap_with_flex_child_does_not_overflow ... ok
+test text::tests::delete_forward_deletes_modern_emoji_clusters_as_one_unit ... ok
+test text::tests::undo_is_a_stack_and_redo_mirrors_it ... ok
+test text::tests::word_moves_land_on_word_edges ... ok
+test text::tests::word_moves_skip_punctuation_and_whitespace_runs ... ok
+test text::tests::insert_mixed_cjk_and_ascii ... ok
+test text::tests::history_respects_the_step_limit ... ok
+test theme::tests::dark_and_light_differ ... ok
+test theme::tests::list_item_and_window_have_own_slots ... ok
+test theme::tests::list_item_differs_from_panel_on_hover ... ok
+test text::tests::text_buffer_maps_rtl_carets_through_metrics ... ok
+test text::tests::line_bounds_and_measure_are_per_line ... ok
+test text::tests::shift_move_extends_selection ... ok
+test text::tests::select_word_at_reports_whether_it_selected_anything ... ok
+test text::tests::offset_roundtrip_through_x ... ok
+test text::tests::move_left_right_by_char ... ok
+test text::tests::text_buffer_delegates_caret_mapping_to_metrics ... ok
+test text::tests::word_range_at_selects_the_word_or_the_neighbouring_one ... ok
+test text::tests::offset_for_x_picks_nearest_boundary ... ok
+test text::tests::word_range_never_splits_a_grapheme_cluster ... ok
+test theme::tests::states_have_distinct_backgrounds ... ok
+test text::tests::insert_replaces_selection ... ok
+test text::tests::history_respects_the_byte_budget ... ok
+test theme::tests::renamed_slot_is_resolved_at_runtime_not_from_the_const_table ... ok
+test text::tests::x_for_offset_counts_cjk_as_two_cells ... ok
+test theme::tests::unknown_role_falls_back_to_panel ... ok
+test tree::dirty_bounds_tests::bounds_covers_every_rect_even_when_edges_touch_exactly ... ok
+test tree::dirty_clip_tests::t11_empty_rect_node_never_renders_even_in_full_paint ... ok
+test theme::tests::window_bg_differs_from_panel_in_dark ... ok
+test tree::dirty_clip_tests::t4_full_dirty_paints_without_clip ... ok
+test tree::dirty_clip_tests::t1_parent_background_is_repainted_inside_dirty_rect ... ok
+test tree::dirty_clip_tests::t2_all_painting_is_clipped_to_dirty_rects ... ok
+test tree::dirty_clip_tests::t3_shrinking_widget_marks_both_old_and_new_area ... ok
+test wrap::tests::cjk_ascii_mix_keeps_punctuation_and_letters_lossless ... ok
+test widget::action_spec_tests::number_action_validates_type_and_keeps_optional_extra_args ... ok
+test tree::dirty_clip_tests::t6_opening_popup_forces_full_repaint ... ok
+test widget::action_spec_tests::named_text_action_requires_matching_value ... ok
+test wrap::tests::empty_text_yields_one_empty_line ... ok
+test widget::event_ctx_scale_tests::event_ctx_scale_is_settable ... ok
+test wrap::tests::cjk_without_spaces_breaks_by_character ... ok
+test tree::dirty_clip_tests::t5_too_many_dirty_rects_degrade_to_full ... ok
+test tree::dirty_clip_tests::t7_popup_animation_completion_forces_full_repaint ... ok
+test wrap::tests::closing_punctuation_never_starts_a_line ... ok
+test wrap::tests::explicit_newlines_are_preserved ... ok
+test widget::action_spec_tests::parameterless_action_keeps_backward_compatible_args ... ok
+test widget::event_ctx_scale_tests::event_ctx_scale_defaults_to_one ... ok
+test wrap::tests::kinsoku_always_advances_without_passing_limit ... ok
+test wrap::tests::kinsoku_consecutive_punctuation_never_starts_a_line ... ok
+test wrap::tests::kinsoku_crosses_consecutive_forbidden_clusters ... ok
+test wrap::tests::non_positive_or_infinite_width_disables_wrapping ... ok
+test wrap::tests::kinsoku_single_cluster_cases_keep_expected_direction ... ok
+test wrap::tests::single_char_wider_than_the_line_still_gets_its_own_line ... ok
+test wrap::tests::opening_punctuation_does_not_end_a_wrapped_line ... ok
+test wrap::tests::short_text_stays_on_one_line ... ok
+test wrap::tests::text_that_exactly_fits_is_not_wrapped ... ok
+test wrap::tests::text_with_spaces_that_fits_is_not_split_at_the_last_space ... ok
+test wrap::tests::wraps_at_spaces_and_never_splits_a_word ... ok
+test wrap::tests::paired_cjk_punctuation_stays_with_its_text ... ok
+test wrap::tests::trailing_spaces_are_trimmed_from_wrapped_lines ... ok
+test wrap::tests::wraparound_keeps_grapheme_clusters_intact ... ok
+test wrap::tests::wrapping_is_lossless_except_for_collapsed_spaces ... ok
+
+test result: ok. 179 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests\animation_tick.rs (target\agent-popup-stack\debug\deps\animation_tick-74ead1752aef814b.exe)
+
+running 3 tests
+test tick_without_animations_is_noop ... ok
+test zero_dt_tick_is_safe ... ok
+test repeated_tick_is_safe_when_idle ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\animation_tree.rs (target\agent-popup-stack\debug\deps\animation_tree-c6fe901ba4a526a0.exe)
+
+running 5 tests
+test animate_then_tick_runs_to_completion_and_clears ... ok
+test completion_callback_runs_exactly_once ... ok
+test different_keys_run_concurrently ... ok
+test no_animations_means_no_extra_ticks ... ok
+test same_key_interrupts_the_old_animation ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\broadcast_redraw.rs (target\agent-popup-stack\debug\deps\broadcast_redraw-c4ee8e0fa0f679c5.exe)
+
+running 2 tests
+test tick_redraw_marks_only_responding_node ... ok
+test tick_without_responders_leaves_dirty_empty ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cluster_perf.rs (target\agent-popup-stack\debug\deps\cluster_perf-ca4b40a45e633cee.exe)
+
+running 1 test
+test profile_cluster_walk_cost ... ignored, 剖析用例：按需 --ignored 运行，打印新旧算法的耗时倍数
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cursor_layers.rs (target\agent-popup-stack\debug\deps\cursor_layers-ec3ef077c564cd11.exe)
+
+running 10 tests
+test cursor_at_child_overrides_parent_same_layer ... ok
+test cursor_at_respects_ancestor_clip ... ok
+test cursor_at_ignores_covered_sibling ... ok
+test cursor_at_inherits_from_nearest_ancestor ... ok
+test cursor_at_later_sibling_wins_same_layer ... ok
+test cursor_at_matches_hit_index_with_overlapping_layers ... ok
+test cursor_at_still_works_for_simple_hover ... ok
+test cursor_at_skips_closed_overlay ... ok
+test cursor_at_popup_ignores_covered_sibling ... ok
+test cursor_at_handles_depth_beyond_fixed_stack ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\dirty_and_popup.rs (target\agent-popup-stack\debug\deps\dirty_and_popup-ddf0b69a72dc8ae2.exe)
+
+running 9 tests
+test popup_fits_below_when_space_allows ... ok
+test growing_dirty_rect_collapses_to_one ... ok
+test popup_hit_rect_matches_draw_rect ... ok
+test overlapping_rects_merge_into_union ... ok
+test popup_never_exceeds_bounds ... ok
+test popup_shifts_left_when_right_space_is_short ... ok
+test new_rect_containing_old_removes_old ... ok
+test popup_flips_up_when_bottom_space_is_short ... ok
+test disjoint_rects_stay_separate ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_ink_margin.rs (target\agent-popup-stack\debug\deps\dirty_ink_margin-c7dd4d9470cbabb8.exe)
+
+running 3 tests
+test invalidate_by_id_uses_the_same_margin_and_viewport_clip ... ok
+test dirty_rect_is_expanded_by_ink_overflow ... ok
+test minimum_margin_applies_even_without_font_overflow ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_region_invariants.rs (target\agent-popup-stack\debug\deps\dirty_region_invariants-15a13bf9ab9638ac.exe)
+
+running 1 test
+test every_added_rect_stays_covered ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+
+     Running tests\dirty_union_shrink.rs (target\agent-popup-stack\debug\deps\dirty_union_shrink-6e1c1ac023dae63c.exe)
+
+running 4 tests
+test clean_tree_render_draws_nothing ... ok
+test grow_also_marks_union ... ok
+test shrink_marks_union_of_old_and_new_rect ... ok
+test unchanged_layout_marks_nothing ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dpi_layout.rs (target\agent-popup-stack\debug\deps\dpi_layout-d05d50329aefc59b.exe)
+
+running 5 tests
+test all_gap_setter_orders_respect_last_call ... ok
+test fixed_padding_does_not_scale ... ok
+test all_padding_setter_orders_respect_last_call ... ok
+test padding_and_gap_scale_with_dpi ... ok
+test last_call_wins_between_padding_and_fixed ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dpi_minmax.rs (target\agent-popup-stack\debug\deps\dpi_minmax-ebe94041aa8f98b2.exe)
+
+running 4 tests
+test max_height_clamps_scaled_content ... ok
+test clamps_still_apply_at_scale_one ... ok
+test max_width_is_scaled_with_dpi ... ok
+test min_width_is_scaled_with_dpi ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\draw_char.rs (target\agent-popup-stack\debug\deps\draw_char-e2a2c15137e7618d.exe)
+
+running 2 tests
+test draw_char_matches_draw_text ... ok
+test draw_char_returns_character_width ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\focus_path_stability.rs (target\agent-popup-stack\debug\deps\focus_path_stability-efdc3a874105aef4.exe)
+
+running 1 test
+test focus_survives_removing_an_earlier_sibling ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\framework.rs (target\agent-popup-stack\debug\deps\framework-bcb424a6da036b76.exe)
+
+running 15 tests
+test capture_phase_can_stop_propagation ... ok
+test commands_are_routed_not_interpreted ... ok
+test dirty_region_prunes_untouched_subtrees ... ok
+test flex_measure_is_cached_too ... ok
+test infinite_constraints_never_produce_nan ... ok
+test hover_only_dirties_two_nodes ... ok
+test modal_blocks_clicks_outside_and_traps_focus ... ok
+test three_phases_in_order ... ok
+test unbounded_measure_returns_finite_content ... ok
+test overlay_is_on_top_but_lets_clicks_through ... ok
+test paint_order_follows_tree_order ... ok
+test pointer_capture_routes_moves_outside_the_node ... ok
+test click_dispatch_is_linear_in_depth ... ok
+test second_layout_measures_zero ... ok
+test changing_one_leaf_only_remeasures_its_path ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests\gap_scaled_precedence.rs (target\agent-popup-stack\debug\deps\gap_scaled_precedence-da3f82ba3d118900.exe)
+
+running 4 tests
+test gap_fixed_is_scale_independent ... ok
+test plain_gap_scales_with_dpi ... ok
+test gap_scaled_then_gap_uses_gap ... ok
+test gap_then_gap_scaled_uses_scaled ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\grid_perf.rs (target\agent-popup-stack\debug\deps\grid_perf-01b46ecfc574b073.exe)
+
+running 2 tests
+test grid_place_10k_batch ... ok
+test grid_layout_10k_with_spans ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests\grid_read_only_traversal.rs (target\agent-popup-stack\debug\deps\grid_read_only_traversal-d2800d57de7429f5.exe)
+
+running 2 tests
+test rendering_does_not_invalidate_grid_placement_cache ... ok
+test grid_placement_is_not_recomputed_after_read_only_operations ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\hash_collision.rs (target\agent-popup-stack\debug\deps\hash_collision-28795249c598ac7c.exe)
+
+running 2 tests
+test field_boundary_is_not_ambiguous ... ok
+test one_million_semantic_surfaces_have_no_collisions ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+
+     Running tests\hover.rs (target\agent-popup-stack\debug\deps\hover-fdfb2754ff3533e8.exe)
+
+running 5 tests
+test leaving_the_window_clears_hover ... ok
+test entering_a_node_fires_mouse_enter ... ok
+test moving_inside_the_same_node_only_sends_moves ... ok
+test removing_the_hovered_node_clears_it_without_panicking ... ok
+test leaving_fires_mouse_leave_for_the_old_node ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\id_conflicts.rs (target\agent-popup-stack\debug\deps\id_conflicts-5feda5577050f2df.exe)
+
+running 8 tests
+test add_rejects_duplicate_ids_inside_the_candidate_subtree ... ok
+test add_and_insert_reject_ids_owned_by_popups ... ok
+test closing_a_popup_allows_its_ids_to_be_reused ... ok
+test popup_child_id_must_not_collide_with_main_tree ... ok
+test initial_tree_duplicates_are_reported ... ok
+test popup_subtree_rejects_its_own_duplicate_ids ... ok
+test popup_root_id_must_not_collide_with_an_existing_popup_child ... ok
+test popup_root_id_must_not_collide_with_main_tree ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\invalidation_handle.rs (target\agent-popup-stack\debug\deps\invalidation_handle-f8eb23a97db7612d.exe)
+
+running 10 tests
+test handle_after_tree_dropped_is_harmless ... ok
+test all_wins_over_one_in_the_same_batch ... ok
+test single_node_invalidation_does_not_become_a_whole_window_repaint ... ok
+test single_node_invalidation_requests_a_relayout ... ok
+test woken_flag_clears_after_drain ... ok
+test background_invalidate_all_marks_full_dirty ... ok
+test background_invalidate_marks_dirty_on_next_frame ... ok
+test multiple_background_invalidations_merge ... ok
+test unknown_id_is_ignored_without_forcing_a_repaint ... ok
+test invalidation_handle_is_send_sync ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\json_robustness.rs (target\agent-popup-stack\debug\deps\json_robustness-caa0c9aa559691e2.exe)
+
+running 5 tests
+test nesting_within_the_limit_still_parses ... ok
+test numbers_round_trip_and_non_finite_is_rejected ... ok
+test deeply_nested_input_is_rejected_not_overflowed ... ok
+test surrogate_pairs_decode_to_one_char ... ok
+test bmp_escapes_still_work ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\layout_bench.rs (target\agent-popup-stack\debug\deps\layout_bench-a7fbed0465453826.exe)
+
+running 1 test
+test layout_10k_full_relayout ... ignored, 基准测试：cargo test -p y901-ui --release --test layout_bench -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_cache_identity.rs (target\agent-popup-stack\debug\deps\layout_cache_identity-8a23df45a37ad755.exe)
+
+running 2 tests
+test version_bump_still_invalidates ... ok
+test readded_node_with_same_id_is_measured_again ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_invariants.rs (target\agent-popup-stack\debug\deps\layout_invariants-a9af0e4e84d40c5b.exe)
+
+running 3 tests
+test flex_children_fill_the_inner_width_exactly ... ok
+test children_fit_when_there_is_room_and_never_overlap_when_there_is_not ... ok
+test row_children_never_overlap ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\layout_percent.rs (target\agent-popup-stack\debug\deps\layout_percent-2d7e3f95f8dba006.exe)
+
+running 2 tests
+test percent_child_fills_a_stretched_container ... ok
+test percent_child_never_exceeds_its_auto_sized_container ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_profile.rs (target\agent-popup-stack\debug\deps\layout_profile-2823efedebf7fea1.exe)
+
+running 7 tests
+test profile_10k_layout ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_grid_in_tree ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_hash_share ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_render_cost_model ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_render_walk ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_shape_costs ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_skip_by_size ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_robustness.rs (target\agent-popup-stack\debug\deps\layout_robustness-0b391297108395c0.exe)
+
+running 3 tests
+test custom_cache_key_is_rejected_loudly - should panic ... ok
+test rect_of_survives_a_panicking_layout ... ok
+test layout_recovers_after_a_panic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\modal_positional.rs (target\agent-popup-stack\debug\deps\modal_positional-d0b515672725388a.exe)
+
+running 4 tests
+test popup_position_events_hit_deepest_button_through_flex ... ok
+test real_button_inside_flex_receives_popup_mouse_down_and_up ... ok
+test modal_popup_blocks_all_position_events_and_background_capture ... ok
+test nested_modal_routes_only_to_topmost_open_modal ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\modal_semantics.rs (target\agent-popup-stack\debug\deps\modal_semantics-ec033b600dd0aa00.exe)
+
+running 2 tests
+test non_modal_popup_does_not_trap_focus ... ok
+test modal_takes_focus_traps_it_and_hands_it_back ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\native_popup.rs (target\agent-popup-stack\debug\deps\native_popup-2166b087f0db20b8.exe)
+
+running 4 tests
+test close_native_popups_does_not_touch_window_owned_overlays ... ok
+test default_hosting_keeps_overflowing_popup_in_window ... ok
+test native_hosting_uses_a_surface_only_when_the_top_popup_is_clipped ... ok
+test only_the_topmost_popup_can_use_the_single_native_surface ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\native_popup_stack.rs (target\agent-popup-stack\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 7 tests
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\overlay.rs (target\agent-popup-stack\debug\deps\overlay-f3438c9cd205eb32.exe)
+
+running 5 tests
+test popup_flips_when_no_space_below ... ok
+test popup_is_not_clipped_by_parent ... ok
+test click_outside_closes_popup ... ok
+test closing_popup_marks_its_area_dirty ... ok
+test click_inside_popup_routes_to_it ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_alloc.rs (target\agent-popup-stack\debug\deps\perf_alloc-97ad71215aa4b725.exe)
+
+running 1 test
+test bench_layout_allocations_10k ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_bench.rs (target\agent-popup-stack\debug\deps\perf_bench-f190e4e38fcd2d4a.exe)
+
+running 7 tests
+test bench_cursor_and_mousemove_10k ... ignored, 基准：--ignored --nocapture
+test bench_dirty_region_streaming ... ignored, 基准：--ignored --nocapture
+test bench_layout_10k_deep ... ignored, 基准：--ignored --nocapture
+test bench_layout_10k_flat ... ignored, 基准：--ignored --nocapture
+test bench_layout_50k_flat ... ignored, 基准：--ignored --nocapture
+test bench_layout_50k_plain_leaf ... ignored, 基准：--ignored --nocapture
+test bench_layout_id_length_sensitivity ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_dispatch_alloc.rs (target\agent-popup-stack\debug\deps\perf_dispatch_alloc-84f894686c005cf1.exe)
+
+running 4 tests
+test dispatch_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_blank_area_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_with_focus_allocs_per_event ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_and_hover.rs (target\agent-popup-stack\debug\deps\popup_and_hover-0c61887bef22eda3.exe)
+
+running 4 tests
+test ancestors_receive_enter_and_leave ... ok
+test request_close_popup_closes_the_open_popup ... ok
+test closing_an_unknown_popup_is_harmless ... ok
+test hover_enter_reaches_the_hit_node ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_capture.rs (target\agent-popup-stack\debug\deps\popup_capture-ce2b2ca24fc83b7a.exe)
+
+running 13 tests
+test a_new_mousedown_clears_the_stale_dismiss_guard ... ok
+test blur_during_close_cannot_reinstall_a_dangling_capture ... ok
+test close_all_popups_notifies_and_clears_pointer_capture ... ok
+test removing_a_capture_target_notifies_lost_and_releases_the_gesture ... ok
+test capture_target_receives_move_and_up_even_over_another_widget ... ok
+test close_popup_notifies_and_clears_pointer_capture ... ok
+test hidden_popup_receives_no_key_action_or_native_surface ... ok
+test invalid_capture_request_is_rejected_and_does_not_hide_the_next_hit ... ok
+test popup_capture_keeps_receiving_moves_and_up_outside_the_popup ... ok
+test release_from_a_non_owner_target_does_not_release_someone_elses_capture ... ok
+test popup_self_close_on_mousedown_swallows_the_pairing_mouseup ... ok
+test popup_self_close_on_mouseup_does_not_arm_the_guard ... ok
+test outside_mousedown_swallows_the_pairing_mouseup ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\popup_focus.rs (target\agent-popup-stack\debug\deps\popup_focus-4d27461ba64e1983.exe)
+
+running 36 tests
+test number_input_impl::tests::click_only_requests_focus_and_framework_owns_the_state ... ok
+test number_input_impl::tests::enter_submits_unchanged_value_but_repeat_is_ignored ... ok
+test number_input_impl::tests::change_callback_and_command_cover_enter_focus_loss_and_rpc ... ok
+test number_input_impl::tests::non_finite_initial_value_is_rejected ... ok
+test new_target_focus_veto_restores_old_control_mirror ... ok
+test close_native_popups_blurs_focused_native_and_restores_other_popup ... ok
+test number_input_impl::tests::disabling_while_editing_discards_buffer_and_blocks_input_until_reenabled ... ok
+test closing_another_popup_keeps_current_popup_focus ... ok
+test closing_lower_modal_does_not_steal_top_modal_focus ... ok
+test focus_blur_can_request_popup_close_without_duplicate_blur ... ok
+test number_input_impl::tests::invalid_or_escaped_buffer_does_not_notify ... ok
+test closing_number_input_popup_preserves_blur_command ... ok
+test closing_lower_popup_retargets_upper_prev_focus ... ok
+test number_input_impl::tests::disabled_ignores_input ... ok
+test number_input_impl::tests::escape_restores_committed_value ... ok
+test closed_popup_subtree_is_skipped_by_focus_collection_and_rejected_by_set_focus ... ok
+test close_all_popups_blurs_only_the_focused_popup ... ok
+test modal_restore_skips_closed_and_disabled_and_continues_after_veto ... ok
+test close_native_popups_keeps_non_native_popup_focus ... ok
+test number_input_impl::tests::nudge_coalesces_buffer_commit_and_step_into_one_change ... ok
+test number_input_impl::tests::only_valid_characters_are_accepted ... ok
+test close_popup_blurs_focused_control_even_when_it_vetoes ... ok
+test number_input_impl::tests::programmatic_set_value_does_not_echo_change ... ok
+test number_input_impl::tests::range_normalizes_precision_too ... ok
+test number_input_impl::tests::range_clamps_programmatic_and_keyboard_values ... ok
+test number_input_impl::tests::shift_arrow_uses_ten_times_step ... ok
+test rollback_focus_veto_clears_focus_and_allows_a_later_set_focus ... ok
+test number_input_impl::tests::starts_with_given_value_and_formats_decimals ... ok
+test number_input_impl::tests::typing_then_enter_commits_parsed_value ... ok
+test number_input_impl::tests::wheel_coalesces_buffer_commit_and_step_into_one_change ... ok
+test number_input_impl::tests::wheel_steps_once_per_event_and_shift_is_fast ... ok
+test number_input_impl::tests::semantics_exposes_range_and_value ... ok
+test switching_between_main_tree_and_popup_dispatches_blur_and_focus ... ok
+test popup_focus_loss_can_be_vetoed ... ok
+test number_input_impl::tests::wheel_ignores_outside_disabled_and_zero_delta_but_consumes_boundary ... ok
+test popup_focus_dispatches_capture_target_bubble ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\popup_hit.rs (target\agent-popup-stack\debug\deps\popup_hit-de806a1da542892c.exe)
+
+running 6 tests
+test cursor_at_follows_the_popup ... ok
+test modal_popup_swallows_clicks_outside_it ... ok
+test snapshot_appends_popups_after_the_base_tree ... ok
+test hit_test_sees_through_to_the_popup_not_the_covered_background ... ok
+test snapshot_popup_rect_matches_the_hit_test_geometry ... ok
+test snapshot_json_includes_popup_subtrees ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_index.rs (target\agent-popup-stack\debug\deps\popup_index-f18ac4c3c57cc070.exe)
+
+running 2 tests
+test invalidate_inside_popup_produces_a_dirty_rect ... ok
+test popup_children_are_indexed_for_rect_of ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_requests.rs (target\agent-popup-stack\debug\deps\popup_requests-f766a92d83544192.exe)
+
+running 8 tests
+test modal_popup_survives_outside_click ... ok
+test closing_modal_restores_previous_focus ... ok
+test modal_popup_confines_tab_to_popup ... ok
+test render_draws_popup_after_base_with_viewport_clip ... ok
+test request_popup_mounts_after_dispatch ... ok
+test requested_popup_is_visible_to_semantics ... ok
+test escape_closes_modal_popup ... ok
+test requested_popup_closes_on_outside_click ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\primitives.rs (target\agent-popup-stack\debug\deps\primitives-1a3bf5c632e7db6d.exe)
+
+running 10 tests
+test gradient_diagonal_follows_dominant_axis ... ok
+test gradient_horizontal_is_exact ... ok
+test gradient_vertical_is_exact_and_seamless ... ok
+test gradient_empty_rect_draws_nothing ... ok
+test gradient_zero_vector_is_solid ... ok
+test legacy_one_axis_wrapper_still_works ... ok
+test round_rect_leaves_corners_unpainted ... ok
+test round_rect_edges_have_partial_coverage ... ok
+test round_rect_rows_are_monotonic ... ok
+test round_rect_zero_radius_is_plain_rect ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\relayout.rs (target\agent-popup-stack\debug\deps\relayout-0642c99767409c78.exe)
+
+running 4 tests
+test dispatch_to_relayout_marks_dirty_and_forces_layout ... ok
+test second_layout_is_skipped_when_nothing_changed ... ok
+test non_relayout_event_does_not_dirty ... ok
+test dirty_deep_parent_propagates_to_root ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\request_layout.rs (target\agent-popup-stack\debug\deps\request_layout-4a9a1b4c12883173.exe)
+
+running 2 tests
+test request_layout_sets_flag_and_take_consumes_it ... ok
+test request_layout_is_idempotent_within_one_frame ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\rev_snapshot.rs (target\agent-popup-stack\debug\deps\rev_snapshot-367a081d15c3590f.exe)
+
+running 2 tests
+test rev_snapshot_is_linear_on_10k_nodes ... ignored, 性能测试：手动运行 cargo test -p y901-ui --test rev_snapshot -- --ignored --nocapture
+test rev_snapshot_matches_effective_revision ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\revision.rs (target\agent-popup-stack\debug\deps\revision-796ca61d2727a929.exe)
+
+running 6 tests
+test hover_does_not_bump_revision ... ok
+test dispatch_changes_state_bumps_revision ... ok
+test disabled_change_bumps_revision ... ok
+test signal_changes_label_bumps_revision ... ok
+test id_reuse_with_different_generation_does_not_false_bump ... ok
+test remove_node_clears_last_semantic ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\semantics_redaction.rs (target\agent-popup-stack\debug\deps\semantics_redaction-2c1b5b349c6e7ee0.exe)
+
+running 4 tests
+test non_sensitive_semantics_debug_stays_readable ... ok
+test sensitive_semantics_debug_redacts_value_description_state_and_props ... ok
+test snapshot_json_redacts_sensitive_nodes_but_keeps_plain_nodes ... ok
+test subscription_patches_redact_sensitive_values_and_state ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\state.rs (target\agent-popup-stack\debug\deps\state-e0679e0c065d9ff4.exe)
+
+running 4 tests
+test state_same_value_does_not_dirty ... ok
+test state_update_in_place ... ok
+test state_can_also_invalidate_other_node ... ok
+test state_change_marks_owner_dirty ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\subscriptions.rs (target\agent-popup-stack\debug\deps\subscriptions-8bcad9a0de38a444.exe)
+
+running 2 tests
+test subscription_of_removed_node_is_cleaned_up_on_next_poll ... ok
+test live_subscriptions_survive_poll ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\text_caret_invariants.rs (target\agent-popup-stack\debug\deps\text_caret_invariants-28f03461b41ff1fb.exe)
+
+running 2 tests
+test modern_emoji_carets_never_land_inside_a_cluster ... ok
+test random_editing_keeps_the_caret_on_a_cluster_boundary ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\wrap_invariants.rs (target\agent-popup-stack\debug\deps\wrap_invariants-413be0a71b922858.exe)
+
+running 2 tests
+test wrap_invariants_with_newlines ... ok
+test wrap_invariants_random ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests y901_ui
+
+running 2 tests
+test crates\y901-ui\src\lib.rs - (line 22) - compile ... ok
+test crates\y901-ui\src\widget.rs - widget::Role (line 66) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+
+
+# cargo clippy -p y901-ui --all-targets --offline -- -D warnings
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+error: manual implementation of `.is_multiple_of()`
+  --> crates\y901-ui\src\cluster.rs:71:39
+   |
+71 |     (0xAC00..=0xD7A3).contains(&c) && (c - 0xAC00) % 28 == 0
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `(c - 0xAC00).is_multiple_of(28)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.92.0/index.html#manual_is_multiple_of
+   = note: `-D clippy::manual-is-multiple-of` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(clippy::manual_is_multiple_of)]`
+
+error: manual implementation of `.is_multiple_of()`
+  --> crates\y901-ui\src\cluster.rs:77:39
+   |
+77 |     (0xAC00..=0xD7A3).contains(&c) && (c - 0xAC00) % 28 != 0
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!(c - 0xAC00).is_multiple_of(28)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.92.0/index.html#manual_is_multiple_of
+
+error: could not compile `y901-ui` (lib) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `y901-ui` (lib test) due to 2 previous errors
+
+# cargo clippy -p y901-ui --all-targets --offline -- -D warnings -A clippy::manual_is_multiple_of (known unrelated cluster.rs lint)
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.61s
+
+# cargo fmt --all -- --check
+Diff in \\?\F:\Y901\crates\y901-ui\tests\unicode_cluster_integrity.rs:80:
+ #[test]
+ fn hangul_conjoining_jamo_sequences_are_single_clusters() {
+     let sequences = [
+-        "\u{1100}\u{1161}",             // L + V
+-        "\u{1100}\u{1161}\u{11A8}",     // L + V + T
+-        "\u{AC00}\u{11A8}",             // LV + T
+-        "\u{AC01}\u{11A8}",             // LVT + T
++        "\u{1100}\u{1161}",         // L + V
++        "\u{1100}\u{1161}\u{11A8}", // L + V + T
++        "\u{AC00}\u{11A8}",         // LV + T
++        "\u{AC01}\u{11A8}",         // LVT + T
+     ];
+     for text in sequences {
+         assert!(
+
+# rustfmt --check owned files
+cargo fmt exit=1; owned rustfmt exit=0
+
+# targeted native_popup_stack
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.83s
+     Running tests\native_popup_stack.rs (target\agent-popup-stack\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 7 tests
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+# final targeted native_popup_stack
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.03s
+     Running tests\native_popup_stack.rs (target\agent-popup-stack\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 7 tests
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+# final clippy (known unrelated cluster lint allowed)
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.20s
+
+# final owned rustfmt
+
+# final full cargo test -p y901-ui --offline
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.06s
+     Running unittests src\lib.rs (target\agent-popup-stack\debug\deps\y901_ui-6ba3469d4aa3be12.exe)
+
+running 179 tests
+test animation::tests::zero_duration_completes_immediately ... ok
+test animation::tests::start_animation_marks_redraw_and_is_drainable ... ok
+test cluster::tests::arabic_letters_are_individual_clusters ... ok
+test cluster::tests::devanagari_vowel_sign_stays_with_its_consonant ... ok
+test cluster::tests::emoji_zwj_sequence_stays_one_cluster ... ok
+test cluster::tests::empty_text_has_one_boundary_and_no_movement ... ok
+test animation::tests::animate_interpolates_and_finishes ... ok
+test cluster::tests::ascii_has_one_boundary_per_char_plus_ends ... ok
+test cluster::tests::combining_accent_attaches_to_the_letter ... ok
+test cluster::tests::control_breaks_cluster_before_combining_or_zwj ... ok
+test cluster::tests::keycap_and_emoji_tag_sequences_are_single_clusters ... ok
+test cluster::tests::modern_emoji_snap_and_walk_stay_on_cluster_edges ... ok
+test animation::tests::ease_in_starts_slow_and_out_starts_fast ... ok
+test animation::tests::event_ctx_start_animation_pushes_request ... ok
+test animation::tests::linear_easing_is_identity ... ok
+test animation::tests::progress_tracks_easing_not_raw_time ... ok
+test animation::tests::easing_endpoints_and_monotonicity ... ok
+test animation::tests::retarget_continues_from_current_value_without_jumping_back ... ok
+test animation::tests::ticking_a_finished_animation_is_a_no_op ... ok
+test cluster::tests::allocation_free_walk_matches_the_materialised_reference ... ok
+test cluster::tests::orbiting_spaces_create_boundaries ... ok
+test fasthash::tests::empty_input_is_the_offset_basis ... ok
+test fasthash::tests::same_keys_same_bucket_regardless_of_insert_order ... ok
+test fasthash::tests::u64_and_byte_paths_agree_on_construction ... ok
+test grid::tests::empty_grid_does_not_panic ... ok
+test grid::tests::child_rects_follow_tracks_and_gaps ... ok
+test cluster::tests::prev_and_next_boundary_walk_over_whole_clusters ... ok
+test cluster::tests::regional_indicators_pair_two_by_two ... ok
+test cluster::tests::ri_cluster_boundaries_do_not_backscan_the_prefix ... ok
+test cluster::tests::snap_never_lands_inside_a_cluster ... ok
+test cluster::tests::snap_clamps_out_of_range_input ... ok
+test grid::tests::empty_tracks_take_everything ... ok
+test cluster::tests::zwj_before_non_emoji_does_not_glue_the_cluster ... ok
+test cluster::tests::walk_stays_correct_on_a_long_combining_run ... ok
+test grid::tests::fixed_columns_keep_their_width ... ok
+test grid::tests::fractions_split_remaining_space ... ok
+test cluster::tests::zwj_does_not_glue_control_or_space_into_the_same_cluster ... ok
+test fasthash::tests::u64_fast_path_mixes_high_bits_into_low_bits ... ok
+test grid::tests::auto_uses_largest_content_in_that_track ... ok
+test grid::tests::cell_mapping_wraps_by_column_count ... ok
+test cluster::tests::skin_tone_modifier_attaches_only_to_the_preceding_emoji ... ok
+test grid::tests::no_span_keeps_the_old_resolution_path ... ok
+test grid::tests::place_allows_adjacent_but_disjoint_cells ... ok
+test grid::tests::place_bumps_layout_version_only_on_success ... ok
+test grid::tests::place_rejects_out_of_bounds_and_unknown_ids ... ok
+test grid::tests::place_rejects_overlapping_spans ... ok
+test grid::tests::mixed_tracks_account_for_gaps_and_auto ... ok
+test cluster::tests::zwj_cluster_requires_preceding_emoji_base ... ok
+test fasthash::tests::distributes_sequential_keys ... ok
+test grid::tests::place_spanning_rows_matches_union_plus_gaps ... ok
+test grid::tests::replace_placement_frees_the_old_cells ... ok
+test grid::tests::rows_resolve_independently_of_columns ... ok
+test grid::tests::span_places_auto_flow_child_in_next_free_slot ... ok
+test grid::tests::span_unknown_id_returns_err ... ok
+test grid::tests::span_warns_only_once_per_id ... ok
+test grid::tests::span_with_existing_place_keeps_the_placement ... ok
+test grid::tests::span_wraps_to_next_row_when_no_fit ... ok
+test grid::tests::span_zero_returns_err ... ok
+test grid::tests::spanning_both_axes_solves_rows_and_columns_independently ... ok
+test grid::tests::spanning_columns_distribute_min_content_across_tracks ... ok
+test image::tests::contain_letterboxes_and_keeps_aspect ... ok
+test image::tests::fill_stretches_to_target ... ok
+test image::tests::empty_target_yields_empty_result ... ok
+test grid::tests::place_single_cell_matches_sequential_layout ... ok
+test grid::tests::place_spanning_both_axes ... ok
+test grid::tests::place_spanning_columns_matches_union_plus_gaps ... ok
+test grid::tests::single_cell_grid_gives_the_child_the_content_area ... ok
+test grid::tests::single_cell_children_are_not_affected_by_spans ... ok
+test grid::tests::span_falls_back_to_1x1_when_the_grid_is_full ... ok
+test image::tests::cover_crops_the_source_horizontally ... ok
+test image::tests::none_crops_both_sides_when_the_image_is_larger_than_the_target ... ok
+test image::tests::none_crops_only_the_overflowing_axis ... ok
+test image::tests::none_keeps_native_size_centered ... ok
+test json::tests::escapes_and_arrays ... ok
+test layout::align_justify_tests::align_center_offsets_each_child ... ok
+test json::tests::roundtrip ... ok
+test layout::align_justify_tests::align_center_with_justify_center_centers_child ... ok
+test layout::align_justify_tests::align_stretch_keeps_old_behaviour ... ok
+test layout::align_justify_tests::default_min_max_does_not_change_layout ... ok
+test layout::align_justify_tests::justify_space_around_puts_half_gap_at_ends ... ok
+test image::tests::invalid_texture_id_is_not_valid ... ok
+test layout::align_justify_tests::max_width_applies ... ok
+test layout::align_justify_tests::min_larger_than_available_degrades_to_available ... ok
+test layout::align_justify_tests::justify_space_between_spreads_free_space ... ok
+test layout::align_justify_tests::min_width_applies ... ok
+test layout::gap_scaled_tests::gap_scaled_at_scale_one_equals_gap ... ok
+test layout::gap_scaled_tests::padding_scaled_follows_scale ... ok
+test layout::gap_scaled_tests::gap_scaled_follows_scale ... ok
+test layout::wrap_tests::wrap_empty_children_no_panic ... ok
+test layout::wrap_tests::wrap_line_aligns_children_with_center ... ok
+test layout::wrap_tests::wrap_line_height_is_max_of_row ... ok
+test layout::wrap_tests::default_no_wrap_still_overflows ... ok
+test query::tests::parse_role_and_label ... ok
+test query::tests::parse_bool_and_limit ... ok
+test query::tests::unknown_key_is_error ... ok
+test text::tests::combining_accent_is_deleted_with_its_base_letter ... ok
+test signal::tests::drain_clears_queue ... ok
+test text::tests::arabic_letters_delete_one_at_a_time ... ok
+test text::tests::click_places_cursor ... ok
+test signal::tests::multiple_subscribers_all_get_notified ... ok
+test signal::tests::set_twice_with_same_value_does_not_notify ... ok
+test layout::wrap_tests::stack_reports_content_on_unbounded_axis ... ok
+test text::tests::backspace_across_cjk_never_splits_utf8 ... ok
+test layout::wrap_tests::wrap_with_flex_child_does_not_overflow ... ok
+test query::tests::contains_on_a_boolean_key_is_rejected_instead_of_matching_nothing ... ok
+test text::tests::backspace_on_emoji_removes_whole_codepoint ... ok
+test text::tests::backspace_with_selection_deletes_selection ... ok
+test signal::tests::unsubscribe_stops_notifications ... ok
+test text::tests::consecutive_typing_coalesces_but_delete_breaks_the_run ... ok
+test text::tests::cursor_snaps_out_of_a_cluster_middle ... ok
+test layout::wrap_tests::wrap_breaks_into_multiple_lines ... ok
+test text::tests::backspace_deletes_a_whole_cluster_not_half_a_syllable ... ok
+test layout::wrap_tests::stack_still_fills_bounded_constraints ... ok
+test query::tests::contains_is_case_insensitive ... ok
+test text::tests::cursor_snaps_out_of_modern_emoji_clusters ... ok
+test text::tests::empty_buffer_measurements_are_zero ... ok
+test text::tests::backspace_deletes_modern_emoji_clusters_as_one_unit ... ok
+test text::tests::cursor_snaps_to_char_boundary ... ok
+test text::tests::delete_forward_deletes_modern_emoji_clusters_as_one_unit ... ok
+test text::tests::delete_forward_removes_next_char ... ok
+test text::tests::insert_mixed_cjk_and_ascii ... ok
+test text::tests::insert_replaces_selection ... ok
+test text::tests::line_bounds_and_measure_are_per_line ... ok
+test text::tests::history_respects_the_step_limit ... ok
+test text::tests::undo_is_a_stack_and_redo_mirrors_it ... ok
+test text::tests::word_moves_land_on_word_edges ... ok
+test text::tests::word_moves_skip_punctuation_and_whitespace_runs ... ok
+test theme::tests::dark_and_light_differ ... ok
+test theme::tests::list_item_and_window_have_own_slots ... ok
+test theme::tests::list_item_differs_from_panel_on_hover ... ok
+test text::tests::move_left_right_by_char ... ok
+test text::tests::word_range_at_selects_the_word_or_the_neighbouring_one ... ok
+test text::tests::offset_roundtrip_through_x ... ok
+test text::tests::select_word_at_reports_whether_it_selected_anything ... ok
+test theme::tests::renamed_slot_is_resolved_at_runtime_not_from_the_const_table ... ok
+test theme::tests::states_have_distinct_backgrounds ... ok
+test theme::tests::window_bg_differs_from_panel_in_dark ... ok
+test text::tests::text_buffer_delegates_caret_mapping_to_metrics ... ok
+test tree::dirty_clip_tests::t11_empty_rect_node_never_renders_even_in_full_paint ... ok
+test tree::dirty_clip_tests::t1_parent_background_is_repainted_inside_dirty_rect ... ok
+test tree::dirty_bounds_tests::bounds_covers_every_rect_even_when_edges_touch_exactly ... ok
+test tree::dirty_clip_tests::t2_all_painting_is_clipped_to_dirty_rects ... ok
+test text::tests::text_buffer_maps_rtl_carets_through_metrics ... ok
+test text::tests::offset_for_x_picks_nearest_boundary ... ok
+test theme::tests::unknown_role_falls_back_to_panel ... ok
+test text::tests::x_for_offset_counts_cjk_as_two_cells ... ok
+test text::tests::shift_move_extends_selection ... ok
+test tree::dirty_clip_tests::t3_shrinking_widget_marks_both_old_and_new_area ... ok
+test text::tests::history_respects_the_byte_budget ... ok
+test text::tests::word_range_never_splits_a_grapheme_cluster ... ok
+test tree::dirty_clip_tests::t4_full_dirty_paints_without_clip ... ok
+test tree::dirty_clip_tests::t5_too_many_dirty_rects_degrade_to_full ... ok
+test tree::dirty_clip_tests::t6_opening_popup_forces_full_repaint ... ok
+test widget::action_spec_tests::named_text_action_requires_matching_value ... ok
+test tree::dirty_clip_tests::t7_popup_animation_completion_forces_full_repaint ... ok
+test widget::action_spec_tests::number_action_validates_type_and_keeps_optional_extra_args ... ok
+test widget::action_spec_tests::parameterless_action_keeps_backward_compatible_args ... ok
+test widget::event_ctx_scale_tests::event_ctx_scale_defaults_to_one ... ok
+test widget::event_ctx_scale_tests::event_ctx_scale_is_settable ... ok
+test wrap::tests::cjk_ascii_mix_keeps_punctuation_and_letters_lossless ... ok
+test wrap::tests::cjk_without_spaces_breaks_by_character ... ok
+test wrap::tests::kinsoku_single_cluster_cases_keep_expected_direction ... ok
+test wrap::tests::closing_punctuation_never_starts_a_line ... ok
+test wrap::tests::explicit_newlines_are_preserved ... ok
+test wrap::tests::kinsoku_always_advances_without_passing_limit ... ok
+test wrap::tests::empty_text_yields_one_empty_line ... ok
+test wrap::tests::kinsoku_consecutive_punctuation_never_starts_a_line ... ok
+test wrap::tests::kinsoku_crosses_consecutive_forbidden_clusters ... ok
+test wrap::tests::non_positive_or_infinite_width_disables_wrapping ... ok
+test wrap::tests::opening_punctuation_does_not_end_a_wrapped_line ... ok
+test wrap::tests::paired_cjk_punctuation_stays_with_its_text ... ok
+test wrap::tests::short_text_stays_on_one_line ... ok
+test wrap::tests::single_char_wider_than_the_line_still_gets_its_own_line ... ok
+test wrap::tests::text_with_spaces_that_fits_is_not_split_at_the_last_space ... ok
+test wrap::tests::wraps_at_spaces_and_never_splits_a_word ... ok
+test wrap::tests::text_that_exactly_fits_is_not_wrapped ... ok
+test wrap::tests::trailing_spaces_are_trimmed_from_wrapped_lines ... ok
+test wrap::tests::wrapping_is_lossless_except_for_collapsed_spaces ... ok
+test wrap::tests::wraparound_keeps_grapheme_clusters_intact ... ok
+
+test result: ok. 179 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\animation_tick.rs (target\agent-popup-stack\debug\deps\animation_tick-74ead1752aef814b.exe)
+
+running 3 tests
+test repeated_tick_is_safe_when_idle ... ok
+test tick_without_animations_is_noop ... ok
+test zero_dt_tick_is_safe ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\animation_tree.rs (target\agent-popup-stack\debug\deps\animation_tree-c6fe901ba4a526a0.exe)
+
+running 5 tests
+test completion_callback_runs_exactly_once ... ok
+test animate_then_tick_runs_to_completion_and_clears ... ok
+test different_keys_run_concurrently ... ok
+test same_key_interrupts_the_old_animation ... ok
+test no_animations_means_no_extra_ticks ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\broadcast_redraw.rs (target\agent-popup-stack\debug\deps\broadcast_redraw-c4ee8e0fa0f679c5.exe)
+
+running 2 tests
+test tick_without_responders_leaves_dirty_empty ... ok
+test tick_redraw_marks_only_responding_node ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cluster_perf.rs (target\agent-popup-stack\debug\deps\cluster_perf-ca4b40a45e633cee.exe)
+
+running 1 test
+test profile_cluster_walk_cost ... ignored, 剖析用例：按需 --ignored 运行，打印新旧算法的耗时倍数
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cursor_layers.rs (target\agent-popup-stack\debug\deps\cursor_layers-ec3ef077c564cd11.exe)
+
+running 10 tests
+test cursor_at_child_overrides_parent_same_layer ... ok
+test cursor_at_still_works_for_simple_hover ... ok
+test cursor_at_later_sibling_wins_same_layer ... ok
+test cursor_at_matches_hit_index_with_overlapping_layers ... ok
+test cursor_at_ignores_covered_sibling ... ok
+test cursor_at_popup_ignores_covered_sibling ... ok
+test cursor_at_respects_ancestor_clip ... ok
+test cursor_at_skips_closed_overlay ... ok
+test cursor_at_inherits_from_nearest_ancestor ... ok
+test cursor_at_handles_depth_beyond_fixed_stack ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_and_popup.rs (target\agent-popup-stack\debug\deps\dirty_and_popup-ddf0b69a72dc8ae2.exe)
+
+running 9 tests
+test disjoint_rects_stay_separate ... ok
+test growing_dirty_rect_collapses_to_one ... ok
+test overlapping_rects_merge_into_union ... ok
+test new_rect_containing_old_removes_old ... ok
+test popup_fits_below_when_space_allows ... ok
+test popup_hit_rect_matches_draw_rect ... ok
+test popup_never_exceeds_bounds ... ok
+test popup_shifts_left_when_right_space_is_short ... ok
+test popup_flips_up_when_bottom_space_is_short ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_ink_margin.rs (target\agent-popup-stack\debug\deps\dirty_ink_margin-c7dd4d9470cbabb8.exe)
+
+running 3 tests
+test minimum_margin_applies_even_without_font_overflow ... ok
+test invalidate_by_id_uses_the_same_margin_and_viewport_clip ... ok
+test dirty_rect_is_expanded_by_ink_overflow ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_region_invariants.rs (target\agent-popup-stack\debug\deps\dirty_region_invariants-15a13bf9ab9638ac.exe)
+
+running 1 test
+test every_added_rect_stays_covered ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+
+     Running tests\dirty_union_shrink.rs (target\agent-popup-stack\debug\deps\dirty_union_shrink-6e1c1ac023dae63c.exe)
+
+running 4 tests
+test clean_tree_render_draws_nothing ... ok
+test shrink_marks_union_of_old_and_new_rect ... ok
+test unchanged_layout_marks_nothing ... ok
+test grow_also_marks_union ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dpi_layout.rs (target\agent-popup-stack\debug\deps\dpi_layout-d05d50329aefc59b.exe)
+
+running 5 tests
+test all_gap_setter_orders_respect_last_call ... ok
+test last_call_wins_between_padding_and_fixed ... ok
+test all_padding_setter_orders_respect_last_call ... ok
+test fixed_padding_does_not_scale ... ok
+test padding_and_gap_scale_with_dpi ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dpi_minmax.rs (target\agent-popup-stack\debug\deps\dpi_minmax-ebe94041aa8f98b2.exe)
+
+running 4 tests
+test clamps_still_apply_at_scale_one ... ok
+test max_height_clamps_scaled_content ... ok
+test max_width_is_scaled_with_dpi ... ok
+test min_width_is_scaled_with_dpi ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\draw_char.rs (target\agent-popup-stack\debug\deps\draw_char-e2a2c15137e7618d.exe)
+
+running 2 tests
+test draw_char_matches_draw_text ... ok
+test draw_char_returns_character_width ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\focus_path_stability.rs (target\agent-popup-stack\debug\deps\focus_path_stability-efdc3a874105aef4.exe)
+
+running 1 test
+test focus_survives_removing_an_earlier_sibling ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\framework.rs (target\agent-popup-stack\debug\deps\framework-bcb424a6da036b76.exe)
+
+running 15 tests
+test capture_phase_can_stop_propagation ... ok
+test three_phases_in_order ... ok
+test paint_order_follows_tree_order ... ok
+test pointer_capture_routes_moves_outside_the_node ... ok
+test unbounded_measure_returns_finite_content ... ok
+test commands_are_routed_not_interpreted ... ok
+test hover_only_dirties_two_nodes ... ok
+test overlay_is_on_top_but_lets_clicks_through ... ok
+test infinite_constraints_never_produce_nan ... ok
+test dirty_region_prunes_untouched_subtrees ... ok
+test flex_measure_is_cached_too ... ok
+test modal_blocks_clicks_outside_and_traps_focus ... ok
+test click_dispatch_is_linear_in_depth ... ok
+test second_layout_measures_zero ... ok
+test changing_one_leaf_only_remeasures_its_path ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests\gap_scaled_precedence.rs (target\agent-popup-stack\debug\deps\gap_scaled_precedence-da3f82ba3d118900.exe)
+
+running 4 tests
+test gap_fixed_is_scale_independent ... ok
+test gap_then_gap_scaled_uses_scaled ... ok
+test gap_scaled_then_gap_uses_gap ... ok
+test plain_gap_scales_with_dpi ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\grid_perf.rs (target\agent-popup-stack\debug\deps\grid_perf-01b46ecfc574b073.exe)
+
+running 2 tests
+test grid_place_10k_batch ... ok
+test grid_layout_10k_with_spans ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests\grid_read_only_traversal.rs (target\agent-popup-stack\debug\deps\grid_read_only_traversal-d2800d57de7429f5.exe)
+
+running 2 tests
+test rendering_does_not_invalidate_grid_placement_cache ... ok
+test grid_placement_is_not_recomputed_after_read_only_operations ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\hash_collision.rs (target\agent-popup-stack\debug\deps\hash_collision-28795249c598ac7c.exe)
+
+running 2 tests
+test field_boundary_is_not_ambiguous ... ok
+test one_million_semantic_surfaces_have_no_collisions ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+     Running tests\hover.rs (target\agent-popup-stack\debug\deps\hover-fdfb2754ff3533e8.exe)
+
+running 5 tests
+test entering_a_node_fires_mouse_enter ... ok
+test moving_inside_the_same_node_only_sends_moves ... ok
+test leaving_fires_mouse_leave_for_the_old_node ... ok
+test leaving_the_window_clears_hover ... ok
+test removing_the_hovered_node_clears_it_without_panicking ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\id_conflicts.rs (target\agent-popup-stack\debug\deps\id_conflicts-5feda5577050f2df.exe)
+
+running 8 tests
+test add_and_insert_reject_ids_owned_by_popups ... ok
+test add_rejects_duplicate_ids_inside_the_candidate_subtree ... ok
+test closing_a_popup_allows_its_ids_to_be_reused ... ok
+test initial_tree_duplicates_are_reported ... ok
+test popup_child_id_must_not_collide_with_main_tree ... ok
+test popup_root_id_must_not_collide_with_an_existing_popup_child ... ok
+test popup_root_id_must_not_collide_with_main_tree ... ok
+test popup_subtree_rejects_its_own_duplicate_ids ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\invalidation_handle.rs (target\agent-popup-stack\debug\deps\invalidation_handle-f8eb23a97db7612d.exe)
+
+running 10 tests
+test all_wins_over_one_in_the_same_batch ... ok
+test handle_after_tree_dropped_is_harmless ... ok
+test single_node_invalidation_does_not_become_a_whole_window_repaint ... ok
+test single_node_invalidation_requests_a_relayout ... ok
+test woken_flag_clears_after_drain ... ok
+test unknown_id_is_ignored_without_forcing_a_repaint ... ok
+test background_invalidate_all_marks_full_dirty ... ok
+test invalidation_handle_is_send_sync ... ok
+test background_invalidate_marks_dirty_on_next_frame ... ok
+test multiple_background_invalidations_merge ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\json_robustness.rs (target\agent-popup-stack\debug\deps\json_robustness-caa0c9aa559691e2.exe)
+
+running 5 tests
+test bmp_escapes_still_work ... ok
+test numbers_round_trip_and_non_finite_is_rejected ... ok
+test surrogate_pairs_decode_to_one_char ... ok
+test nesting_within_the_limit_still_parses ... ok
+test deeply_nested_input_is_rejected_not_overflowed ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_bench.rs (target\agent-popup-stack\debug\deps\layout_bench-a7fbed0465453826.exe)
+
+running 1 test
+test layout_10k_full_relayout ... ignored, 基准测试：cargo test -p y901-ui --release --test layout_bench -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_cache_identity.rs (target\agent-popup-stack\debug\deps\layout_cache_identity-8a23df45a37ad755.exe)
+
+running 2 tests
+test version_bump_still_invalidates ... ok
+test readded_node_with_same_id_is_measured_again ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_invariants.rs (target\agent-popup-stack\debug\deps\layout_invariants-a9af0e4e84d40c5b.exe)
+
+running 3 tests
+test children_fit_when_there_is_room_and_never_overlap_when_there_is_not ... ok
+test flex_children_fill_the_inner_width_exactly ... ok
+test row_children_never_overlap ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\layout_percent.rs (target\agent-popup-stack\debug\deps\layout_percent-2d7e3f95f8dba006.exe)
+
+running 2 tests
+test percent_child_fills_a_stretched_container ... ok
+test percent_child_never_exceeds_its_auto_sized_container ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_profile.rs (target\agent-popup-stack\debug\deps\layout_profile-2823efedebf7fea1.exe)
+
+running 7 tests
+test profile_10k_layout ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_grid_in_tree ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_hash_share ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_render_cost_model ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_render_walk ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_shape_costs ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_skip_by_size ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_robustness.rs (target\agent-popup-stack\debug\deps\layout_robustness-0b391297108395c0.exe)
+
+running 3 tests
+test rect_of_survives_a_panicking_layout ... ok
+test layout_recovers_after_a_panic ... ok
+test custom_cache_key_is_rejected_loudly - should panic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\modal_positional.rs (target\agent-popup-stack\debug\deps\modal_positional-d0b515672725388a.exe)
+
+running 4 tests
+test modal_popup_blocks_all_position_events_and_background_capture ... ok
+test nested_modal_routes_only_to_topmost_open_modal ... ok
+test real_button_inside_flex_receives_popup_mouse_down_and_up ... ok
+test popup_position_events_hit_deepest_button_through_flex ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\modal_semantics.rs (target\agent-popup-stack\debug\deps\modal_semantics-ec033b600dd0aa00.exe)
+
+running 2 tests
+test non_modal_popup_does_not_trap_focus ... ok
+test modal_takes_focus_traps_it_and_hands_it_back ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\native_popup.rs (target\agent-popup-stack\debug\deps\native_popup-2166b087f0db20b8.exe)
+
+running 4 tests
+test close_native_popups_does_not_touch_window_owned_overlays ... ok
+test only_the_topmost_popup_can_use_the_single_native_surface ... ok
+test default_hosting_keeps_overflowing_popup_in_window ... ok
+test native_hosting_uses_a_surface_only_when_the_top_popup_is_clipped ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\native_popup_stack.rs (target\agent-popup-stack\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 7 tests
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\overlay.rs (target\agent-popup-stack\debug\deps\overlay-f3438c9cd205eb32.exe)
+
+running 5 tests
+test popup_flips_when_no_space_below ... ok
+test closing_popup_marks_its_area_dirty ... ok
+test click_outside_closes_popup ... ok
+test click_inside_popup_routes_to_it ... ok
+test popup_is_not_clipped_by_parent ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_alloc.rs (target\agent-popup-stack\debug\deps\perf_alloc-97ad71215aa4b725.exe)
+
+running 1 test
+test bench_layout_allocations_10k ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_bench.rs (target\agent-popup-stack\debug\deps\perf_bench-f190e4e38fcd2d4a.exe)
+
+running 7 tests
+test bench_cursor_and_mousemove_10k ... ignored, 基准：--ignored --nocapture
+test bench_dirty_region_streaming ... ignored, 基准：--ignored --nocapture
+test bench_layout_10k_deep ... ignored, 基准：--ignored --nocapture
+test bench_layout_10k_flat ... ignored, 基准：--ignored --nocapture
+test bench_layout_50k_flat ... ignored, 基准：--ignored --nocapture
+test bench_layout_50k_plain_leaf ... ignored, 基准：--ignored --nocapture
+test bench_layout_id_length_sensitivity ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_dispatch_alloc.rs (target\agent-popup-stack\debug\deps\perf_dispatch_alloc-84f894686c005cf1.exe)
+
+running 4 tests
+test dispatch_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_blank_area_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_with_focus_allocs_per_event ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_and_hover.rs (target\agent-popup-stack\debug\deps\popup_and_hover-0c61887bef22eda3.exe)
+
+running 4 tests
+test ancestors_receive_enter_and_leave ... ok
+test closing_an_unknown_popup_is_harmless ... ok
+test request_close_popup_closes_the_open_popup ... ok
+test hover_enter_reaches_the_hit_node ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_capture.rs (target\agent-popup-stack\debug\deps\popup_capture-ce2b2ca24fc83b7a.exe)
+
+running 13 tests
+test blur_during_close_cannot_reinstall_a_dangling_capture ... ok
+test capture_target_receives_move_and_up_even_over_another_widget ... ok
+test a_new_mousedown_clears_the_stale_dismiss_guard ... ok
+test close_popup_notifies_and_clears_pointer_capture ... ok
+test close_all_popups_notifies_and_clears_pointer_capture ... ok
+test hidden_popup_receives_no_key_action_or_native_surface ... ok
+test invalid_capture_request_is_rejected_and_does_not_hide_the_next_hit ... ok
+test outside_mousedown_swallows_the_pairing_mouseup ... ok
+test popup_self_close_on_mousedown_swallows_the_pairing_mouseup ... ok
+test popup_self_close_on_mouseup_does_not_arm_the_guard ... ok
+test release_from_a_non_owner_target_does_not_release_someone_elses_capture ... ok
+test removing_a_capture_target_notifies_lost_and_releases_the_gesture ... ok
+test popup_capture_keeps_receiving_moves_and_up_outside_the_popup ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_focus.rs (target\agent-popup-stack\debug\deps\popup_focus-4d27461ba64e1983.exe)
+
+running 36 tests
+test number_input_impl::tests::change_callback_and_command_cover_enter_focus_loss_and_rpc ... ok
+test number_input_impl::tests::disabled_ignores_input ... ok
+test number_input_impl::tests::invalid_or_escaped_buffer_does_not_notify ... ok
+test closing_another_popup_keeps_current_popup_focus ... ok
+test close_all_popups_blurs_only_the_focused_popup ... ok
+test close_native_popups_keeps_non_native_popup_focus ... ok
+test close_native_popups_blurs_focused_native_and_restores_other_popup ... ok
+test closed_popup_subtree_is_skipped_by_focus_collection_and_rejected_by_set_focus ... ok
+test number_input_impl::tests::non_finite_initial_value_is_rejected ... ok
+test close_popup_blurs_focused_control_even_when_it_vetoes ... ok
+test number_input_impl::tests::click_only_requests_focus_and_framework_owns_the_state ... ok
+test closing_number_input_popup_preserves_blur_command ... ok
+test closing_lower_popup_retargets_upper_prev_focus ... ok
+test focus_blur_can_request_popup_close_without_duplicate_blur ... ok
+test closing_lower_modal_does_not_steal_top_modal_focus ... ok
+test number_input_impl::tests::nudge_coalesces_buffer_commit_and_step_into_one_change ... ok
+test popup_focus_dispatches_capture_target_bubble ... ok
+test popup_focus_loss_can_be_vetoed ... ok
+test rollback_focus_veto_clears_focus_and_allows_a_later_set_focus ... ok
+test new_target_focus_veto_restores_old_control_mirror ... ok
+test number_input_impl::tests::disabling_while_editing_discards_buffer_and_blocks_input_until_reenabled ... ok
+test modal_restore_skips_closed_and_disabled_and_continues_after_veto ... ok
+test number_input_impl::tests::escape_restores_committed_value ... ok
+test number_input_impl::tests::only_valid_characters_are_accepted ... ok
+test number_input_impl::tests::programmatic_set_value_does_not_echo_change ... ok
+test number_input_impl::tests::range_normalizes_precision_too ... ok
+test number_input_impl::tests::semantics_exposes_range_and_value ... ok
+test number_input_impl::tests::range_clamps_programmatic_and_keyboard_values ... ok
+test number_input_impl::tests::shift_arrow_uses_ten_times_step ... ok
+test number_input_impl::tests::starts_with_given_value_and_formats_decimals ... ok
+test number_input_impl::tests::wheel_coalesces_buffer_commit_and_step_into_one_change ... ok
+test number_input_impl::tests::wheel_ignores_outside_disabled_and_zero_delta_but_consumes_boundary ... ok
+test number_input_impl::tests::wheel_steps_once_per_event_and_shift_is_fast ... ok
+test switching_between_main_tree_and_popup_dispatches_blur_and_focus ... ok
+test number_input_impl::tests::enter_submits_unchanged_value_but_repeat_is_ignored ... ok
+test number_input_impl::tests::typing_then_enter_commits_parsed_value ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\popup_hit.rs (target\agent-popup-stack\debug\deps\popup_hit-de806a1da542892c.exe)
+
+running 6 tests
+test hit_test_sees_through_to_the_popup_not_the_covered_background ... ok
+test cursor_at_follows_the_popup ... ok
+test snapshot_appends_popups_after_the_base_tree ... ok
+test modal_popup_swallows_clicks_outside_it ... ok
+test snapshot_json_includes_popup_subtrees ... ok
+test snapshot_popup_rect_matches_the_hit_test_geometry ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_index.rs (target\agent-popup-stack\debug\deps\popup_index-f18ac4c3c57cc070.exe)
+
+running 2 tests
+test invalidate_inside_popup_produces_a_dirty_rect ... ok
+test popup_children_are_indexed_for_rect_of ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\popup_requests.rs (target\agent-popup-stack\debug\deps\popup_requests-f766a92d83544192.exe)
+
+running 8 tests
+test closing_modal_restores_previous_focus ... ok
+test escape_closes_modal_popup ... ok
+test modal_popup_survives_outside_click ... ok
+test render_draws_popup_after_base_with_viewport_clip ... ok
+test request_popup_mounts_after_dispatch ... ok
+test requested_popup_closes_on_outside_click ... ok
+test requested_popup_is_visible_to_semantics ... ok
+test modal_popup_confines_tab_to_popup ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\primitives.rs (target\agent-popup-stack\debug\deps\primitives-1a3bf5c632e7db6d.exe)
+
+running 10 tests
+test gradient_diagonal_follows_dominant_axis ... ok
+test gradient_empty_rect_draws_nothing ... ok
+test round_rect_rows_are_monotonic ... ok
+test gradient_vertical_is_exact_and_seamless ... ok
+test legacy_one_axis_wrapper_still_works ... ok
+test gradient_zero_vector_is_solid ... ok
+test round_rect_edges_have_partial_coverage ... ok
+test round_rect_leaves_corners_unpainted ... ok
+test gradient_horizontal_is_exact ... ok
+test round_rect_zero_radius_is_plain_rect ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\relayout.rs (target\agent-popup-stack\debug\deps\relayout-0642c99767409c78.exe)
+
+running 4 tests
+test non_relayout_event_does_not_dirty ... ok
+test dirty_deep_parent_propagates_to_root ... ok
+test dispatch_to_relayout_marks_dirty_and_forces_layout ... ok
+test second_layout_is_skipped_when_nothing_changed ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\request_layout.rs (target\agent-popup-stack\debug\deps\request_layout-4a9a1b4c12883173.exe)
+
+running 2 tests
+test request_layout_is_idempotent_within_one_frame ... ok
+test request_layout_sets_flag_and_take_consumes_it ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\rev_snapshot.rs (target\agent-popup-stack\debug\deps\rev_snapshot-367a081d15c3590f.exe)
+
+running 2 tests
+test rev_snapshot_is_linear_on_10k_nodes ... ignored, 性能测试：手动运行 cargo test -p y901-ui --test rev_snapshot -- --ignored --nocapture
+test rev_snapshot_matches_effective_revision ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\revision.rs (target\agent-popup-stack\debug\deps\revision-796ca61d2727a929.exe)
+
+running 6 tests
+test hover_does_not_bump_revision ... ok
+test dispatch_changes_state_bumps_revision ... ok
+test disabled_change_bumps_revision ... ok
+test signal_changes_label_bumps_revision ... ok
+test remove_node_clears_last_semantic ... ok
+test id_reuse_with_different_generation_does_not_false_bump ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\semantics_redaction.rs (target\agent-popup-stack\debug\deps\semantics_redaction-2c1b5b349c6e7ee0.exe)
+
+running 4 tests
+test sensitive_semantics_debug_redacts_value_description_state_and_props ... ok
+test snapshot_json_redacts_sensitive_nodes_but_keeps_plain_nodes ... ok
+test subscription_patches_redact_sensitive_values_and_state ... ok
+test non_sensitive_semantics_debug_stays_readable ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\state.rs (target\agent-popup-stack\debug\deps\state-e0679e0c065d9ff4.exe)
+
+running 4 tests
+test state_can_also_invalidate_other_node ... ok
+test state_same_value_does_not_dirty ... ok
+test state_change_marks_owner_dirty ... ok
+test state_update_in_place ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\subscriptions.rs (target\agent-popup-stack\debug\deps\subscriptions-8bcad9a0de38a444.exe)
+
+running 2 tests
+test subscription_of_removed_node_is_cleaned_up_on_next_poll ... ok
+test live_subscriptions_survive_poll ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\text_caret_invariants.rs (target\agent-popup-stack\debug\deps\text_caret_invariants-28f03461b41ff1fb.exe)
+
+running 2 tests
+test modern_emoji_carets_never_land_inside_a_cluster ... ok
+test random_editing_keeps_the_caret_on_a_cluster_boundary ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests\unicode_cluster_integrity.rs (target\agent-popup-stack\debug\deps\unicode_cluster_integrity-69258dfc578511a2.exe)
+
+running 4 tests
+test combining_diacritical_marks_supplement_stays_with_its_base ... ok
+test hangul_conjoining_jamo_sequences_are_single_clusters ... ok
+test ordinary_hangul_and_independent_jamo_do_not_merge ... ok
+test variation_selector_supplement_stays_with_its_base ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\wrap_invariants.rs (target\agent-popup-stack\debug\deps\wrap_invariants-413be0a71b922858.exe)
+
+running 2 tests
+test wrap_invariants_with_newlines ... ok
+test wrap_invariants_random ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests y901_ui
+
+running 2 tests
+test crates\y901-ui\src\lib.rs - (line 22) - compile ... ok
+test crates\y901-ui\src\widget.rs - widget::Role (line 66) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s
+
+
+# review fix: full ime_anchor generation + stale candidate cleanup
+# final targeted native_popup_stack (9 tests)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.47s
+     Running tests\native_popup_stack.rs (target\agent-popup-stack\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 9 tests
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test hiding_or_closing_the_ime_owner_drops_the_stale_candidate ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test ime_candidate_movement_with_the_same_owner_advances_generation ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+# final full cargo test -p y901-ui --offline
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.66s
+     Running unittests src\lib.rs (target\agent-popup-stack\debug\deps\y901_ui-6ba3469d4aa3be12.exe)
+
+running 179 tests
+test animation::tests::ease_in_starts_slow_and_out_starts_fast ... ok
+test animation::tests::easing_endpoints_and_monotonicity ... ok
+test animation::tests::animate_interpolates_and_finishes ... ok
+test cluster::tests::devanagari_vowel_sign_stays_with_its_consonant ... ok
+test cluster::tests::control_breaks_cluster_before_combining_or_zwj ... ok
+test cluster::tests::modern_emoji_snap_and_walk_stay_on_cluster_edges ... ok
+test animation::tests::linear_easing_is_identity ... ok
+test animation::tests::progress_tracks_easing_not_raw_time ... ok
+test animation::tests::retarget_continues_from_current_value_without_jumping_back ... ok
+test animation::tests::start_animation_marks_redraw_and_is_drainable ... ok
+test animation::tests::zero_duration_completes_immediately ... ok
+test cluster::tests::ascii_has_one_boundary_per_char_plus_ends ... ok
+test animation::tests::event_ctx_start_animation_pushes_request ... ok
+test animation::tests::ticking_a_finished_animation_is_a_no_op ... ok
+test cluster::tests::arabic_letters_are_individual_clusters ... ok
+test cluster::tests::orbiting_spaces_create_boundaries ... ok
+test cluster::tests::combining_accent_attaches_to_the_letter ... ok
+test cluster::tests::empty_text_has_one_boundary_and_no_movement ... ok
+test cluster::tests::keycap_and_emoji_tag_sequences_are_single_clusters ... ok
+test cluster::tests::emoji_zwj_sequence_stays_one_cluster ... ok
+test cluster::tests::regional_indicators_pair_two_by_two ... ok
+test cluster::tests::allocation_free_walk_matches_the_materialised_reference ... ok
+test cluster::tests::snap_clamps_out_of_range_input ... ok
+test cluster::tests::skin_tone_modifier_attaches_only_to_the_preceding_emoji ... ok
+test cluster::tests::ri_cluster_boundaries_do_not_backscan_the_prefix ... ok
+test cluster::tests::prev_and_next_boundary_walk_over_whole_clusters ... ok
+test fasthash::tests::u64_and_byte_paths_agree_on_construction ... ok
+test fasthash::tests::same_keys_same_bucket_regardless_of_insert_order ... ok
+test cluster::tests::snap_never_lands_inside_a_cluster ... ok
+test fasthash::tests::u64_fast_path_mixes_high_bits_into_low_bits ... ok
+test cluster::tests::zwj_before_non_emoji_does_not_glue_the_cluster ... ok
+test cluster::tests::zwj_cluster_requires_preceding_emoji_base ... ok
+test grid::tests::empty_tracks_take_everything ... ok
+test grid::tests::fixed_columns_keep_their_width ... ok
+test grid::tests::fractions_split_remaining_space ... ok
+test cluster::tests::zwj_does_not_glue_control_or_space_into_the_same_cluster ... ok
+test grid::tests::mixed_tracks_account_for_gaps_and_auto ... ok
+test fasthash::tests::empty_input_is_the_offset_basis ... ok
+test grid::tests::empty_grid_does_not_panic ... ok
+test grid::tests::cell_mapping_wraps_by_column_count ... ok
+test grid::tests::no_span_keeps_the_old_resolution_path ... ok
+test grid::tests::auto_uses_largest_content_in_that_track ... ok
+test cluster::tests::walk_stays_correct_on_a_long_combining_run ... ok
+test grid::tests::child_rects_follow_tracks_and_gaps ... ok
+test grid::tests::place_allows_adjacent_but_disjoint_cells ... ok
+test grid::tests::place_rejects_out_of_bounds_and_unknown_ids ... ok
+test grid::tests::place_rejects_overlapping_spans ... ok
+test grid::tests::place_single_cell_matches_sequential_layout ... ok
+test grid::tests::place_bumps_layout_version_only_on_success ... ok
+test grid::tests::replace_placement_frees_the_old_cells ... ok
+test grid::tests::rows_resolve_independently_of_columns ... ok
+test grid::tests::place_spanning_both_axes ... ok
+test grid::tests::place_spanning_columns_matches_union_plus_gaps ... ok
+test grid::tests::single_cell_children_are_not_affected_by_spans ... ok
+test fasthash::tests::distributes_sequential_keys ... ok
+test grid::tests::place_spanning_rows_matches_union_plus_gaps ... ok
+test grid::tests::single_cell_grid_gives_the_child_the_content_area ... ok
+test grid::tests::span_warns_only_once_per_id ... ok
+test grid::tests::span_unknown_id_returns_err ... ok
+test grid::tests::span_falls_back_to_1x1_when_the_grid_is_full ... ok
+test grid::tests::span_places_auto_flow_child_in_next_free_slot ... ok
+test grid::tests::span_with_existing_place_keeps_the_placement ... ok
+test grid::tests::span_wraps_to_next_row_when_no_fit ... ok
+test grid::tests::span_zero_returns_err ... ok
+test grid::tests::spanning_both_axes_solves_rows_and_columns_independently ... ok
+test grid::tests::spanning_columns_distribute_min_content_across_tracks ... ok
+test image::tests::contain_letterboxes_and_keeps_aspect ... ok
+test image::tests::cover_crops_the_source_horizontally ... ok
+test image::tests::fill_stretches_to_target ... ok
+test image::tests::none_keeps_native_size_centered ... ok
+test json::tests::escapes_and_arrays ... ok
+test image::tests::invalid_texture_id_is_not_valid ... ok
+test json::tests::roundtrip ... ok
+test image::tests::none_crops_both_sides_when_the_image_is_larger_than_the_target ... ok
+test image::tests::none_crops_only_the_overflowing_axis ... ok
+test layout::align_justify_tests::align_center_with_justify_center_centers_child ... ok
+test layout::align_justify_tests::align_center_offsets_each_child ... ok
+test layout::align_justify_tests::align_stretch_keeps_old_behaviour ... ok
+test image::tests::empty_target_yields_empty_result ... ok
+test layout::align_justify_tests::default_min_max_does_not_change_layout ... ok
+test layout::align_justify_tests::justify_space_around_puts_half_gap_at_ends ... ok
+test layout::align_justify_tests::justify_space_between_spreads_free_space ... ok
+test layout::wrap_tests::wrap_breaks_into_multiple_lines ... ok
+test layout::wrap_tests::stack_still_fills_bounded_constraints ... ok
+test layout::wrap_tests::wrap_line_aligns_children_with_center ... ok
+test layout::align_justify_tests::max_width_applies ... ok
+test layout::gap_scaled_tests::gap_scaled_follows_scale ... ok
+test layout::align_justify_tests::min_width_applies ... ok
+test layout::wrap_tests::stack_reports_content_on_unbounded_axis ... ok
+test layout::gap_scaled_tests::padding_scaled_follows_scale ... ok
+test layout::align_justify_tests::min_larger_than_available_degrades_to_available ... ok
+test layout::wrap_tests::wrap_empty_children_no_panic ... ok
+test layout::wrap_tests::wrap_with_flex_child_does_not_overflow ... ok
+test layout::gap_scaled_tests::gap_scaled_at_scale_one_equals_gap ... ok
+test layout::wrap_tests::default_no_wrap_still_overflows ... ok
+test layout::wrap_tests::wrap_line_height_is_max_of_row ... ok
+test query::tests::contains_is_case_insensitive ... ok
+test query::tests::unknown_key_is_error ... ok
+test query::tests::parse_role_and_label ... ok
+test signal::tests::drain_clears_queue ... ok
+test query::tests::contains_on_a_boolean_key_is_rejected_instead_of_matching_nothing ... ok
+test text::tests::cursor_snaps_out_of_a_cluster_middle ... ok
+test text::tests::consecutive_typing_coalesces_but_delete_breaks_the_run ... ok
+test text::tests::empty_buffer_measurements_are_zero ... ok
+test text::tests::cursor_snaps_out_of_modern_emoji_clusters ... ok
+test text::tests::history_respects_the_step_limit ... ok
+test text::tests::backspace_with_selection_deletes_selection ... ok
+test signal::tests::multiple_subscribers_all_get_notified ... ok
+test signal::tests::unsubscribe_stops_notifications ... ok
+test signal::tests::set_twice_with_same_value_does_not_notify ... ok
+test text::tests::click_places_cursor ... ok
+test text::tests::arabic_letters_delete_one_at_a_time ... ok
+test text::tests::cursor_snaps_to_char_boundary ... ok
+test text::tests::combining_accent_is_deleted_with_its_base_letter ... ok
+test text::tests::delete_forward_removes_next_char ... ok
+test text::tests::backspace_across_cjk_never_splits_utf8 ... ok
+test text::tests::delete_forward_deletes_modern_emoji_clusters_as_one_unit ... ok
+test text::tests::backspace_deletes_a_whole_cluster_not_half_a_syllable ... ok
+test text::tests::backspace_deletes_modern_emoji_clusters_as_one_unit ... ok
+test text::tests::backspace_on_emoji_removes_whole_codepoint ... ok
+test text::tests::insert_mixed_cjk_and_ascii ... ok
+test text::tests::insert_replaces_selection ... ok
+test text::tests::line_bounds_and_measure_are_per_line ... ok
+test query::tests::parse_bool_and_limit ... ok
+test text::tests::move_left_right_by_char ... ok
+test text::tests::offset_for_x_picks_nearest_boundary ... ok
+test text::tests::offset_roundtrip_through_x ... ok
+test text::tests::shift_move_extends_selection ... ok
+test text::tests::select_word_at_reports_whether_it_selected_anything ... ok
+test text::tests::text_buffer_delegates_caret_mapping_to_metrics ... ok
+test text::tests::text_buffer_maps_rtl_carets_through_metrics ... ok
+test text::tests::undo_is_a_stack_and_redo_mirrors_it ... ok
+test text::tests::word_range_never_splits_a_grapheme_cluster ... ok
+test text::tests::x_for_offset_counts_cjk_as_two_cells ... ok
+test text::tests::word_moves_land_on_word_edges ... ok
+test text::tests::word_moves_skip_punctuation_and_whitespace_runs ... ok
+test text::tests::word_range_at_selects_the_word_or_the_neighbouring_one ... ok
+test theme::tests::list_item_and_window_have_own_slots ... ok
+test theme::tests::list_item_differs_from_panel_on_hover ... ok
+test theme::tests::renamed_slot_is_resolved_at_runtime_not_from_the_const_table ... ok
+test theme::tests::states_have_distinct_backgrounds ... ok
+test text::tests::history_respects_the_byte_budget ... ok
+test theme::tests::unknown_role_falls_back_to_panel ... ok
+test theme::tests::window_bg_differs_from_panel_in_dark ... ok
+test theme::tests::dark_and_light_differ ... ok
+test tree::dirty_bounds_tests::bounds_covers_every_rect_even_when_edges_touch_exactly ... ok
+test tree::dirty_clip_tests::t11_empty_rect_node_never_renders_even_in_full_paint ... ok
+test tree::dirty_clip_tests::t1_parent_background_is_repainted_inside_dirty_rect ... ok
+test tree::dirty_clip_tests::t2_all_painting_is_clipped_to_dirty_rects ... ok
+test tree::dirty_clip_tests::t3_shrinking_widget_marks_both_old_and_new_area ... ok
+test tree::dirty_clip_tests::t7_popup_animation_completion_forces_full_repaint ... ok
+test widget::action_spec_tests::named_text_action_requires_matching_value ... ok
+test widget::action_spec_tests::number_action_validates_type_and_keeps_optional_extra_args ... ok
+test wrap::tests::cjk_ascii_mix_keeps_punctuation_and_letters_lossless ... ok
+test wrap::tests::cjk_without_spaces_breaks_by_character ... ok
+test tree::dirty_clip_tests::t4_full_dirty_paints_without_clip ... ok
+test wrap::tests::closing_punctuation_never_starts_a_line ... ok
+test wrap::tests::empty_text_yields_one_empty_line ... ok
+test wrap::tests::explicit_newlines_are_preserved ... ok
+test wrap::tests::kinsoku_always_advances_without_passing_limit ... ok
+test tree::dirty_clip_tests::t5_too_many_dirty_rects_degrade_to_full ... ok
+test wrap::tests::kinsoku_consecutive_punctuation_never_starts_a_line ... ok
+test wrap::tests::kinsoku_single_cluster_cases_keep_expected_direction ... ok
+test tree::dirty_clip_tests::t6_opening_popup_forces_full_repaint ... ok
+test wrap::tests::non_positive_or_infinite_width_disables_wrapping ... ok
+test wrap::tests::kinsoku_crosses_consecutive_forbidden_clusters ... ok
+test widget::action_spec_tests::parameterless_action_keeps_backward_compatible_args ... ok
+test widget::event_ctx_scale_tests::event_ctx_scale_defaults_to_one ... ok
+test wrap::tests::opening_punctuation_does_not_end_a_wrapped_line ... ok
+test wrap::tests::text_that_exactly_fits_is_not_wrapped ... ok
+test wrap::tests::text_with_spaces_that_fits_is_not_split_at_the_last_space ... ok
+test wrap::tests::trailing_spaces_are_trimmed_from_wrapped_lines ... ok
+test widget::event_ctx_scale_tests::event_ctx_scale_is_settable ... ok
+test wrap::tests::paired_cjk_punctuation_stays_with_its_text ... ok
+test wrap::tests::short_text_stays_on_one_line ... ok
+test wrap::tests::single_char_wider_than_the_line_still_gets_its_own_line ... ok
+test wrap::tests::wrapping_is_lossless_except_for_collapsed_spaces ... ok
+test wrap::tests::wraparound_keeps_grapheme_clusters_intact ... ok
+test wrap::tests::wraps_at_spaces_and_never_splits_a_word ... ok
+
+test result: ok. 179 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\animation_tick.rs (target\agent-popup-stack\debug\deps\animation_tick-74ead1752aef814b.exe)
+
+running 3 tests
+test repeated_tick_is_safe_when_idle ... ok
+test tick_without_animations_is_noop ... ok
+test zero_dt_tick_is_safe ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\animation_tree.rs (target\agent-popup-stack\debug\deps\animation_tree-c6fe901ba4a526a0.exe)
+
+running 5 tests
+test animate_then_tick_runs_to_completion_and_clears ... ok
+test same_key_interrupts_the_old_animation ... ok
+test different_keys_run_concurrently ... ok
+test completion_callback_runs_exactly_once ... ok
+test no_animations_means_no_extra_ticks ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\broadcast_redraw.rs (target\agent-popup-stack\debug\deps\broadcast_redraw-c4ee8e0fa0f679c5.exe)
+
+running 2 tests
+test tick_without_responders_leaves_dirty_empty ... ok
+test tick_redraw_marks_only_responding_node ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cluster_perf.rs (target\agent-popup-stack\debug\deps\cluster_perf-ca4b40a45e633cee.exe)
+
+running 1 test
+test profile_cluster_walk_cost ... ignored, 剖析用例：按需 --ignored 运行，打印新旧算法的耗时倍数
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cursor_layers.rs (target\agent-popup-stack\debug\deps\cursor_layers-ec3ef077c564cd11.exe)
+
+running 10 tests
+test cursor_at_inherits_from_nearest_ancestor ... ok
+test cursor_at_ignores_covered_sibling ... ok
+test cursor_at_later_sibling_wins_same_layer ... ok
+test cursor_at_matches_hit_index_with_overlapping_layers ... ok
+test cursor_at_handles_depth_beyond_fixed_stack ... ok
+test cursor_at_popup_ignores_covered_sibling ... ok
+test cursor_at_respects_ancestor_clip ... ok
+test cursor_at_still_works_for_simple_hover ... ok
+test cursor_at_skips_closed_overlay ... ok
+test cursor_at_child_overrides_parent_same_layer ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\dirty_and_popup.rs (target\agent-popup-stack\debug\deps\dirty_and_popup-ddf0b69a72dc8ae2.exe)
+
+running 9 tests
+test disjoint_rects_stay_separate ... ok
+test growing_dirty_rect_collapses_to_one ... ok
+test new_rect_containing_old_removes_old ... ok
+test overlapping_rects_merge_into_union ... ok
+test popup_flips_up_when_bottom_space_is_short ... ok
+test popup_hit_rect_matches_draw_rect ... ok
+test popup_shifts_left_when_right_space_is_short ... ok
+test popup_fits_below_when_space_allows ... ok
+test popup_never_exceeds_bounds ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_ink_margin.rs (target\agent-popup-stack\debug\deps\dirty_ink_margin-c7dd4d9470cbabb8.exe)
+
+running 3 tests
+test invalidate_by_id_uses_the_same_margin_and_viewport_clip ... ok
+test minimum_margin_applies_even_without_font_overflow ... ok
+test dirty_rect_is_expanded_by_ink_overflow ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dirty_region_invariants.rs (target\agent-popup-stack\debug\deps\dirty_region_invariants-15a13bf9ab9638ac.exe)
+
+running 1 test
+test every_added_rect_stays_covered ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.54s
+
+     Running tests\dirty_union_shrink.rs (target\agent-popup-stack\debug\deps\dirty_union_shrink-6e1c1ac023dae63c.exe)
+
+running 4 tests
+test clean_tree_render_draws_nothing ... ok
+test shrink_marks_union_of_old_and_new_rect ... ok
+test unchanged_layout_marks_nothing ... ok
+test grow_also_marks_union ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\dpi_layout.rs (target\agent-popup-stack\debug\deps\dpi_layout-d05d50329aefc59b.exe)
+
+running 5 tests
+test all_padding_setter_orders_respect_last_call ... ok
+test all_gap_setter_orders_respect_last_call ... ok
+test fixed_padding_does_not_scale ... ok
+test last_call_wins_between_padding_and_fixed ... ok
+test padding_and_gap_scale_with_dpi ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\dpi_minmax.rs (target\agent-popup-stack\debug\deps\dpi_minmax-ebe94041aa8f98b2.exe)
+
+running 4 tests
+test max_height_clamps_scaled_content ... ok
+test clamps_still_apply_at_scale_one ... ok
+test max_width_is_scaled_with_dpi ... ok
+test min_width_is_scaled_with_dpi ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\draw_char.rs (target\agent-popup-stack\debug\deps\draw_char-e2a2c15137e7618d.exe)
+
+running 2 tests
+test draw_char_matches_draw_text ... ok
+test draw_char_returns_character_width ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\focus_path_stability.rs (target\agent-popup-stack\debug\deps\focus_path_stability-efdc3a874105aef4.exe)
+
+running 1 test
+test focus_survives_removing_an_earlier_sibling ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\framework.rs (target\agent-popup-stack\debug\deps\framework-bcb424a6da036b76.exe)
+
+running 15 tests
+test capture_phase_can_stop_propagation ... ok
+test paint_order_follows_tree_order ... ok
+test pointer_capture_routes_moves_outside_the_node ... ok
+test overlay_is_on_top_but_lets_clicks_through ... ok
+test three_phases_in_order ... ok
+test unbounded_measure_returns_finite_content ... ok
+test dirty_region_prunes_untouched_subtrees ... ok
+test commands_are_routed_not_interpreted ... ok
+test flex_measure_is_cached_too ... ok
+test modal_blocks_clicks_outside_and_traps_focus ... ok
+test infinite_constraints_never_produce_nan ... ok
+test hover_only_dirties_two_nodes ... ok
+test click_dispatch_is_linear_in_depth ... ok
+test second_layout_measures_zero ... ok
+test changing_one_leaf_only_remeasures_its_path ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests\gap_scaled_precedence.rs (target\agent-popup-stack\debug\deps\gap_scaled_precedence-da3f82ba3d118900.exe)
+
+running 4 tests
+test gap_then_gap_scaled_uses_scaled ... ok
+test plain_gap_scales_with_dpi ... ok
+test gap_fixed_is_scale_independent ... ok
+test gap_scaled_then_gap_uses_gap ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\grid_perf.rs (target\agent-popup-stack\debug\deps\grid_perf-01b46ecfc574b073.exe)
+
+running 2 tests
+test grid_place_10k_batch ... ok
+test grid_layout_10k_with_spans ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests\grid_read_only_traversal.rs (target\agent-popup-stack\debug\deps\grid_read_only_traversal-d2800d57de7429f5.exe)
+
+running 2 tests
+test grid_placement_is_not_recomputed_after_read_only_operations ... ok
+test rendering_does_not_invalidate_grid_placement_cache ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\hash_collision.rs (target\agent-popup-stack\debug\deps\hash_collision-28795249c598ac7c.exe)
+
+running 2 tests
+test field_boundary_is_not_ambiguous ... ok
+test one_million_semantic_surfaces_have_no_collisions ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+
+     Running tests\hover.rs (target\agent-popup-stack\debug\deps\hover-fdfb2754ff3533e8.exe)
+
+running 5 tests
+test leaving_fires_mouse_leave_for_the_old_node ... ok
+test moving_inside_the_same_node_only_sends_moves ... ok
+test leaving_the_window_clears_hover ... ok
+test removing_the_hovered_node_clears_it_without_panicking ... ok
+test entering_a_node_fires_mouse_enter ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\id_conflicts.rs (target\agent-popup-stack\debug\deps\id_conflicts-5feda5577050f2df.exe)
+
+running 8 tests
+test add_and_insert_reject_ids_owned_by_popups ... ok
+test add_rejects_duplicate_ids_inside_the_candidate_subtree ... ok
+test closing_a_popup_allows_its_ids_to_be_reused ... ok
+test popup_child_id_must_not_collide_with_main_tree ... ok
+test initial_tree_duplicates_are_reported ... ok
+test popup_root_id_must_not_collide_with_an_existing_popup_child ... ok
+test popup_subtree_rejects_its_own_duplicate_ids ... ok
+test popup_root_id_must_not_collide_with_main_tree ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\invalidation_handle.rs (target\agent-popup-stack\debug\deps\invalidation_handle-f8eb23a97db7612d.exe)
+
+running 10 tests
+test all_wins_over_one_in_the_same_batch ... ok
+test single_node_invalidation_does_not_become_a_whole_window_repaint ... ok
+test handle_after_tree_dropped_is_harmless ... ok
+test single_node_invalidation_requests_a_relayout ... ok
+test unknown_id_is_ignored_without_forcing_a_repaint ... ok
+test woken_flag_clears_after_drain ... ok
+test background_invalidate_marks_dirty_on_next_frame ... ok
+test background_invalidate_all_marks_full_dirty ... ok
+test invalidation_handle_is_send_sync ... ok
+test multiple_background_invalidations_merge ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\json_robustness.rs (target\agent-popup-stack\debug\deps\json_robustness-caa0c9aa559691e2.exe)
+
+running 5 tests
+test deeply_nested_input_is_rejected_not_overflowed ... ok
+test nesting_within_the_limit_still_parses ... ok
+test numbers_round_trip_and_non_finite_is_rejected ... ok
+test bmp_escapes_still_work ... ok
+test surrogate_pairs_decode_to_one_char ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_bench.rs (target\agent-popup-stack\debug\deps\layout_bench-a7fbed0465453826.exe)
+
+running 1 test
+test layout_10k_full_relayout ... ignored, 基准测试：cargo test -p y901-ui --release --test layout_bench -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_cache_identity.rs (target\agent-popup-stack\debug\deps\layout_cache_identity-8a23df45a37ad755.exe)
+
+running 2 tests
+test readded_node_with_same_id_is_measured_again ... ok
+test version_bump_still_invalidates ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_invariants.rs (target\agent-popup-stack\debug\deps\layout_invariants-a9af0e4e84d40c5b.exe)
+
+running 3 tests
+test children_fit_when_there_is_room_and_never_overlap_when_there_is_not ... ok
+test flex_children_fill_the_inner_width_exactly ... ok
+test row_children_never_overlap ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\layout_percent.rs (target\agent-popup-stack\debug\deps\layout_percent-2d7e3f95f8dba006.exe)
+
+running 2 tests
+test percent_child_fills_a_stretched_container ... ok
+test percent_child_never_exceeds_its_auto_sized_container ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_profile.rs (target\agent-popup-stack\debug\deps\layout_profile-2823efedebf7fea1.exe)
+
+running 7 tests
+test profile_10k_layout ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_grid_in_tree ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_hash_share ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_render_cost_model ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_render_walk ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_shape_costs ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+test profile_skip_by_size ... ignored, 剖析台：cargo test -p y901-ui --release --test layout_profile -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\layout_robustness.rs (target\agent-popup-stack\debug\deps\layout_robustness-0b391297108395c0.exe)
+
+running 3 tests
+test layout_recovers_after_a_panic ... ok
+test custom_cache_key_is_rejected_loudly - should panic ... ok
+test rect_of_survives_a_panicking_layout ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\modal_positional.rs (target\agent-popup-stack\debug\deps\modal_positional-d0b515672725388a.exe)
+
+running 4 tests
+test nested_modal_routes_only_to_topmost_open_modal ... ok
+test real_button_inside_flex_receives_popup_mouse_down_and_up ... ok
+test popup_position_events_hit_deepest_button_through_flex ... ok
+test modal_popup_blocks_all_position_events_and_background_capture ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\modal_semantics.rs (target\agent-popup-stack\debug\deps\modal_semantics-ec033b600dd0aa00.exe)
+
+running 2 tests
+test non_modal_popup_does_not_trap_focus ... ok
+test modal_takes_focus_traps_it_and_hands_it_back ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\native_popup.rs (target\agent-popup-stack\debug\deps\native_popup-2166b087f0db20b8.exe)
+
+running 4 tests
+test only_the_topmost_popup_can_use_the_single_native_surface ... ok
+test default_hosting_keeps_overflowing_popup_in_window ... ok
+test close_native_popups_does_not_touch_window_owned_overlays ... ok
+test native_hosting_uses_a_surface_only_when_the_top_popup_is_clipped ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\native_popup_stack.rs (target\agent-popup-stack\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 9 tests
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test hiding_or_closing_the_ime_owner_drops_the_stale_candidate ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test ime_candidate_movement_with_the_same_owner_advances_generation ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\overlay.rs (target\agent-popup-stack\debug\deps\overlay-f3438c9cd205eb32.exe)
+
+running 5 tests
+test closing_popup_marks_its_area_dirty ... ok
+test click_outside_closes_popup ... ok
+test click_inside_popup_routes_to_it ... ok
+test popup_flips_when_no_space_below ... ok
+test popup_is_not_clipped_by_parent ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_alloc.rs (target\agent-popup-stack\debug\deps\perf_alloc-97ad71215aa4b725.exe)
+
+running 1 test
+test bench_layout_allocations_10k ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_bench.rs (target\agent-popup-stack\debug\deps\perf_bench-f190e4e38fcd2d4a.exe)
+
+running 7 tests
+test bench_cursor_and_mousemove_10k ... ignored, 基准：--ignored --nocapture
+test bench_dirty_region_streaming ... ignored, 基准：--ignored --nocapture
+test bench_layout_10k_deep ... ignored, 基准：--ignored --nocapture
+test bench_layout_10k_flat ... ignored, 基准：--ignored --nocapture
+test bench_layout_50k_flat ... ignored, 基准：--ignored --nocapture
+test bench_layout_50k_plain_leaf ... ignored, 基准：--ignored --nocapture
+test bench_layout_id_length_sensitivity ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_dispatch_alloc.rs (target\agent-popup-stack\debug\deps\perf_dispatch_alloc-84f894686c005cf1.exe)
+
+running 4 tests
+test dispatch_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_blank_area_allocs_per_event ... ignored, 基准：--ignored --nocapture
+test hover_with_focus_allocs_per_event ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_and_hover.rs (target\agent-popup-stack\debug\deps\popup_and_hover-0c61887bef22eda3.exe)
+
+running 4 tests
+test closing_an_unknown_popup_is_harmless ... ok
+test ancestors_receive_enter_and_leave ... ok
+test hover_enter_reaches_the_hit_node ... ok
+test request_close_popup_closes_the_open_popup ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_capture.rs (target\agent-popup-stack\debug\deps\popup_capture-ce2b2ca24fc83b7a.exe)
+
+running 13 tests
+test capture_target_receives_move_and_up_even_over_another_widget ... ok
+test close_all_popups_notifies_and_clears_pointer_capture ... ok
+test close_popup_notifies_and_clears_pointer_capture ... ok
+test hidden_popup_receives_no_key_action_or_native_surface ... ok
+test invalid_capture_request_is_rejected_and_does_not_hide_the_next_hit ... ok
+test blur_during_close_cannot_reinstall_a_dangling_capture ... ok
+test popup_capture_keeps_receiving_moves_and_up_outside_the_popup ... ok
+test popup_self_close_on_mousedown_swallows_the_pairing_mouseup ... ok
+test a_new_mousedown_clears_the_stale_dismiss_guard ... ok
+test removing_a_capture_target_notifies_lost_and_releases_the_gesture ... ok
+test outside_mousedown_swallows_the_pairing_mouseup ... ok
+test popup_self_close_on_mouseup_does_not_arm_the_guard ... ok
+test release_from_a_non_owner_target_does_not_release_someone_elses_capture ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_focus.rs (target\agent-popup-stack\debug\deps\popup_focus-4d27461ba64e1983.exe)
+
+running 36 tests
+test new_target_focus_veto_restores_old_control_mirror ... ok
+test focus_blur_can_request_popup_close_without_duplicate_blur ... ok
+test close_all_popups_blurs_only_the_focused_popup ... ok
+test number_input_impl::tests::change_callback_and_command_cover_enter_focus_loss_and_rpc ... ok
+test modal_restore_skips_closed_and_disabled_and_continues_after_veto ... ok
+test number_input_impl::tests::disabling_while_editing_discards_buffer_and_blocks_input_until_reenabled ... ok
+test number_input_impl::tests::enter_submits_unchanged_value_but_repeat_is_ignored ... ok
+test number_input_impl::tests::click_only_requests_focus_and_framework_owns_the_state ... ok
+test number_input_impl::tests::disabled_ignores_input ... ok
+test number_input_impl::tests::invalid_or_escaped_buffer_does_not_notify ... ok
+test number_input_impl::tests::non_finite_initial_value_is_rejected ... ok
+test number_input_impl::tests::escape_restores_committed_value ... ok
+test close_native_popups_blurs_focused_native_and_restores_other_popup ... ok
+test close_popup_blurs_focused_control_even_when_it_vetoes ... ok
+test closing_another_popup_keeps_current_popup_focus ... ok
+test closing_lower_modal_does_not_steal_top_modal_focus ... ok
+test closing_lower_popup_retargets_upper_prev_focus ... ok
+test close_native_popups_keeps_non_native_popup_focus ... ok
+test closing_number_input_popup_preserves_blur_command ... ok
+test closed_popup_subtree_is_skipped_by_focus_collection_and_rejected_by_set_focus ... ok
+test number_input_impl::tests::nudge_coalesces_buffer_commit_and_step_into_one_change ... ok
+test popup_focus_loss_can_be_vetoed ... ok
+test popup_focus_dispatches_capture_target_bubble ... ok
+test rollback_focus_veto_clears_focus_and_allows_a_later_set_focus ... ok
+test number_input_impl::tests::only_valid_characters_are_accepted ... ok
+test number_input_impl::tests::programmatic_set_value_does_not_echo_change ... ok
+test number_input_impl::tests::range_clamps_programmatic_and_keyboard_values ... ok
+test number_input_impl::tests::wheel_coalesces_buffer_commit_and_step_into_one_change ... ok
+test number_input_impl::tests::range_normalizes_precision_too ... ok
+test number_input_impl::tests::typing_then_enter_commits_parsed_value ... ok
+test number_input_impl::tests::wheel_ignores_outside_disabled_and_zero_delta_but_consumes_boundary ... ok
+test number_input_impl::tests::semantics_exposes_range_and_value ... ok
+test number_input_impl::tests::shift_arrow_uses_ten_times_step ... ok
+test number_input_impl::tests::wheel_steps_once_per_event_and_shift_is_fast ... ok
+test switching_between_main_tree_and_popup_dispatches_blur_and_focus ... ok
+test number_input_impl::tests::starts_with_given_value_and_formats_decimals ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\popup_hit.rs (target\agent-popup-stack\debug\deps\popup_hit-de806a1da542892c.exe)
+
+running 6 tests
+test cursor_at_follows_the_popup ... ok
+test modal_popup_swallows_clicks_outside_it ... ok
+test hit_test_sees_through_to_the_popup_not_the_covered_background ... ok
+test snapshot_appends_popups_after_the_base_tree ... ok
+test snapshot_popup_rect_matches_the_hit_test_geometry ... ok
+test snapshot_json_includes_popup_subtrees ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_index.rs (target\agent-popup-stack\debug\deps\popup_index-f18ac4c3c57cc070.exe)
+
+running 2 tests
+test popup_children_are_indexed_for_rect_of ... ok
+test invalidate_inside_popup_produces_a_dirty_rect ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_requests.rs (target\agent-popup-stack\debug\deps\popup_requests-f766a92d83544192.exe)
+
+running 8 tests
+test closing_modal_restores_previous_focus ... ok
+test modal_popup_confines_tab_to_popup ... ok
+test modal_popup_survives_outside_click ... ok
+test escape_closes_modal_popup ... ok
+test render_draws_popup_after_base_with_viewport_clip ... ok
+test requested_popup_closes_on_outside_click ... ok
+test request_popup_mounts_after_dispatch ... ok
+test requested_popup_is_visible_to_semantics ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\primitives.rs (target\agent-popup-stack\debug\deps\primitives-1a3bf5c632e7db6d.exe)
+
+running 10 tests
+test gradient_horizontal_is_exact ... ok
+test gradient_vertical_is_exact_and_seamless ... ok
+test gradient_empty_rect_draws_nothing ... ok
+test gradient_zero_vector_is_solid ... ok
+test legacy_one_axis_wrapper_still_works ... ok
+test round_rect_leaves_corners_unpainted ... ok
+test round_rect_rows_are_monotonic ... ok
+test round_rect_edges_have_partial_coverage ... ok
+test round_rect_zero_radius_is_plain_rect ... ok
+test gradient_diagonal_follows_dominant_axis ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\relayout.rs (target\agent-popup-stack\debug\deps\relayout-0642c99767409c78.exe)
+
+running 4 tests
+test second_layout_is_skipped_when_nothing_changed ... ok
+test dirty_deep_parent_propagates_to_root ... ok
+test dispatch_to_relayout_marks_dirty_and_forces_layout ... ok
+test non_relayout_event_does_not_dirty ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\request_layout.rs (target\agent-popup-stack\debug\deps\request_layout-4a9a1b4c12883173.exe)
+
+running 2 tests
+test request_layout_sets_flag_and_take_consumes_it ... ok
+test request_layout_is_idempotent_within_one_frame ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\rev_snapshot.rs (target\agent-popup-stack\debug\deps\rev_snapshot-367a081d15c3590f.exe)
+
+running 2 tests
+test rev_snapshot_is_linear_on_10k_nodes ... ignored, 性能测试：手动运行 cargo test -p y901-ui --test rev_snapshot -- --ignored --nocapture
+test rev_snapshot_matches_effective_revision ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\revision.rs (target\agent-popup-stack\debug\deps\revision-796ca61d2727a929.exe)
+
+running 6 tests
+test disabled_change_bumps_revision ... ok
+test dispatch_changes_state_bumps_revision ... ok
+test hover_does_not_bump_revision ... ok
+test id_reuse_with_different_generation_does_not_false_bump ... ok
+test remove_node_clears_last_semantic ... ok
+test signal_changes_label_bumps_revision ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\semantics_redaction.rs (target\agent-popup-stack\debug\deps\semantics_redaction-2c1b5b349c6e7ee0.exe)
+
+running 4 tests
+test non_sensitive_semantics_debug_stays_readable ... ok
+test subscription_patches_redact_sensitive_values_and_state ... ok
+test snapshot_json_redacts_sensitive_nodes_but_keeps_plain_nodes ... ok
+test sensitive_semantics_debug_redacts_value_description_state_and_props ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\state.rs (target\agent-popup-stack\debug\deps\state-e0679e0c065d9ff4.exe)
+
+running 4 tests
+test state_can_also_invalidate_other_node ... ok
+test state_change_marks_owner_dirty ... ok
+test state_update_in_place ... ok
+test state_same_value_does_not_dirty ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\subscriptions.rs (target\agent-popup-stack\debug\deps\subscriptions-8bcad9a0de38a444.exe)
+
+running 2 tests
+test live_subscriptions_survive_poll ... ok
+test subscription_of_removed_node_is_cleaned_up_on_next_poll ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\text_caret_invariants.rs (target\agent-popup-stack\debug\deps\text_caret_invariants-28f03461b41ff1fb.exe)
+
+running 2 tests
+test modern_emoji_carets_never_land_inside_a_cluster ... ok
+test random_editing_keeps_the_caret_on_a_cluster_boundary ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\unicode_cluster_integrity.rs (target\agent-popup-stack\debug\deps\unicode_cluster_integrity-69258dfc578511a2.exe)
+
+running 4 tests
+test combining_diacritical_marks_supplement_stays_with_its_base ... ok
+test hangul_conjoining_jamo_sequences_are_single_clusters ... ok
+test ordinary_hangul_and_independent_jamo_do_not_merge ... ok
+test variation_selector_supplement_stays_with_its_base ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\wrap_invariants.rs (target\agent-popup-stack\debug\deps\wrap_invariants-413be0a71b922858.exe)
+
+running 2 tests
+test wrap_invariants_with_newlines ... ok
+test wrap_invariants_random ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests y901_ui
+
+running 2 tests
+test crates\y901-ui\src\lib.rs - (line 22) - compile ... ok
+test crates\y901-ui\src\widget.rs - widget::Role (line 66) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
+
+
+# final fmt checks
+cargo fmt --all exit=0; owned rustfmt exit=0
+
+# final requested cargo clippy -p y901-ui --offline -- -D warnings
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.79s
+cargo clippy requested exit=0
+
+# final cargo clippy -p y901-ui --all-targets --offline -- -D warnings
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.86s
+cargo clippy all-targets exit=0
+
+# summary
+- NativePopupStack tests: 9 passed, 0 failed
+- Full y901-ui: 427 passed, 0 failed, 22 ignored across 55 suites
+- cargo fmt --all -- --check: pass
+- cargo clippy -p y901-ui --offline -- -D warnings: pass
+- cargo clippy -p y901-ui --all-targets --offline -- -D warnings: pass
+- no commit/tag/push

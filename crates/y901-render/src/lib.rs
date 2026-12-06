@@ -29,6 +29,8 @@ pub mod mip;
 
 /// 图集存储与 LRU 驱逐。
 pub mod atlas;
+/// 图集压力回归的共享阈值与 JSON 字段契约。
+pub mod atlas_pressure;
 /// 字体管理（加载、指标、字形缓存）。
 pub mod font;
 /// 自研 TrueType 光栅器（不依赖 DirectWrite）。

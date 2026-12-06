@@ -1,0 +1,108 @@
+# 发布门禁 P1 fail-closed 修复证据
+#
+# 日期：2026-12-06（Asia/Shanghai）
+# HEAD：b2f07c16d5a298b81436dfda2ffc0feaa390638c
+# 工作树：411 个未提交条目。本日志是脚本/注入自测证据，不是发布级 GATE。
+# 未运行：全量 gate、workspace 测试、Linux 测试、GitHub Actions。
+# 未提交、未 tag、未 push。
+
+## 1. 修复点
+
+- CI 只接受严格的 GATE OK；exit 2 仅当最后一行精确匹配
+  `GATE NOT RELEASABLE (SKIP GPU: N tests)`（N>=1）才成功。
+- 测试 SKIP marker 统一为 `SKIP[GPU]:` / `SKIP[ENV]:`；无类别 marker 失败。
+  `-SkipGpu` 只接受 GPU 类别；`SKIP[ENV]` 永不放行。
+- `publish-crates.ps1` 真发布禁止 `-SkipChecks`；校验 annotated tag 指向 HEAD；
+  调用 `check-release-readiness.ps1 -Online -RequireReady -PrePublish`；
+  目标版本已存在且 yanked 时拒绝。
+- `check-release-readiness -RequireReady` 对 BLOCKED 返回 2；Linux 证据必须有
+  `HEAD=<当前 HEAD>`、`WORKTREE_DIRTY=0`、15 个 `EXIT_*=0`、`SKIP_COUNT=0`，
+  且最后一行 `LINUX VERIFY: OK`。无 HEAD/WORKTREE_DIRTY 的旧日志明确 BLOCKED。
+- shaping 零 C CI 使用 `set -euo pipefail`，并保留
+  libz-sys/libpng-sys/zlib-ng-sys/zlib-sys 黑名单。
+- wasm 预算拆成两套口径：release cdylib 用 `budget`/`baseline`；
+  用户 bundle 用 `bundle_budget_*`。新增 CI job `wasm-shaping-bundle`，
+  `web-build.ps1 -Shaping` 结束自动调用独立预算检查。
+- 修复 `check-wasm-budgets.ps1` 的两个真实缺陷：
+  1) 0 字节产物此前被当成“小于预算”通过；
+  2) `pwsh -File ... -RequiredBundle default,shaping` 的数组/逗号参数
+     可能把 `a11y`/`shaping` 错绑成 `-Root`。现在脚本解析逗号并禁用位置绑定，
+     `web-build.ps1` 显式用逗号串调用子进程。
+- `web-cross-browser.ps1` 缺少 Playwright/浏览器构建时不再 `exit 0`：
+  改为写 `target/web-cross-browser-skips.txt` 的 `SKIP[ENV]:` 并退出 2。
+
+## 2. 命令与结果
+
+1. `pwsh -NoProfile -File scripts/test-gate-p1-audit2.ps1`
+   - EXIT=0
+   - OK_CASES=73
+   - FAILED_CASES=0
+   - 覆盖：CI exit 2 尾行、SKIP 类别聚合、真实 crates 静态 SKIP 扫描、
+     Linux 15 步矩阵/HEAD/脏树/重复/缺失/非零、readiness RequireReady、
+     annotated tag、publish 决策、wasm 预算脚本注入（通过/超额/0 字节/缺失/
+     逗号列表/位置参数误用）、所有 scripts/*.ps1 AST 解析、非 ASCII 脚本 BOM。
+
+2. `pwsh -NoProfile -File scripts/test-gate-release-output.ps1`
+   - EXIT=0
+   - 6 cases
+   - 正常含 ``Finished `dev` profile`` 的输出 PASS；
+     `GATE OK (DEV: STALE AUDIT)`、`GATE OK (CACHED DB...)`、
+     `GATE NOT RELEASABLE`、exit 2、`GATE OK` 后追加 cargo 输出均 FAIL。
+
+3. `pwsh -NoProfile -File scripts/check-wasm-budgets.ps1 -RequiredBundle default,a11y,shaping,webgl`
+   - EXIT=0
+   - www/pkg = 1,110,661 B / budget 1,310,720 B
+   - www/pkg-a11y = 1,373,895 B / budget 1,572,864 B
+   - www/pkg-shaping = 1,871,031 B / budget 2,097,152 B
+   - www/pkg-webgl = 1,086,738 B / budget 1,310,720 B
+
+4. `web-build -Profile release -Shaping -Online`（独立
+   `CARGO_TARGET_DIR=F:\Y901\target\agent-gate-hardening`）
+   - EXIT=0
+   - www/pkg 重建：1,110,661 B
+   - www/pkg-shaping 重建：1,871,031 B
+   - 构建末尾内部预算检查 PASS（default + shaping）
+   - 结论：CI 的独立预算检查与构建脚本内检查走同一份 join/逗号参数路径。
+
+5. `pwsh -NoProfile -File scripts/sync-doc-numbers.ps1 -Check`
+   - EXIT=0
+   - passed=2075 failed=0 ignored=90 targets=261 include_ignored=2165 baseline=2075
+   - 0.11 快照仍来自 `numbers-v0.11.0-release-snapshot.txt`，未回写当前 main 数字。
+
+6. CI YAML 解析（PyYAML）
+   - EXIT=0
+   - 10 jobs，含 `wasm-shaping-bundle`
+
+7. `git diff --check`（限本任务脚本/CI/文档写集）
+   - EXIT=0
+
+8. 用提取纯函数对仓库现有最新 Linux 日志做判定
+   （`docs/evidence/cross-platform/linux-verify-2026-12-06.log`，
+   ExpectedHead=`b2f07c1...`）
+   - `Ok=False Blocked=True`
+   - Reason=`Linux 证据没有唯一的 HEAD= 提交戳；旧日志不能冒充当前树验收`
+   - 结论：旧日志被 BLOCKED，不再被当成发布级 PASS。
+
+## 3. 风险点判定
+
+- CI exit 2 误放行：PASS（尾行精确匹配 + 注入用例）。
+- -SkipGpu 误接受 ENV/无类别 SKIP：PASS（真实 crates 扫描 0 个未留痕 SKIP；
+  `rg '"SKIP:' crates` 为 0）。
+- publish 跳过检查/非 annotated tag/已 yank 版本：PASS（纯函数与源码路径）。
+- readiness BLOCKED 假 PASS：PASS（RequireReady 退出 2；Linux 15 步强校验）。
+- Linux 旧证据：当前仓库最新 `linux-verify-2026-12-06.log` 有 15 个 EXIT_0
+  和 SKIP_COUNT=0，但没有 HEAD/WORKTREE_DIRTY 戳；新 readiness 会记 BLOCKED，
+  不会伪装 PASS。发布前必须在干净工作树重跑 `scripts/linux-verify.sh`。
+- shaping 零 C 守卫：YAML 解析 PASS；未在本机执行 `cargo tree`，CI 上仍需实跑确认。
+- wasm 体积：PASS（构建 + 独立预算检查 + 0 字节/超额/缺失注入）。
+- 可选跨浏览器 smoke：源码已改为 SKIP[ENV] + exit 2；本机未安装/未运行
+  Playwright，因此只做了 AST/BOM 自测，未把它算作 PASS。
+
+## 4. 仍存在风险
+
+- 工作树有 411 个未提交条目，且多个子代理并行修改；任何最终 release gate 结果
+  都必须在提交/清理后的干净树上重跑。
+- 本机未运行全量 gate，因此 CI 的 exit 2 分支只在纯函数/注入层面验证；
+  GitHub Actions runner 上的真实行为仍以最终 CI 为准。
+- a11y/webgl bundle 本次未重建，体积取自磁盘现有产物；shaping/default 已重建。
+- `F:\Y901\target\agent-gate-hardening` 是独立构建目录，未触碰共享 target。

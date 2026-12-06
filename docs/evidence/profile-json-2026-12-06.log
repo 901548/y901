@@ -1,0 +1,5 @@
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[y901] first frame ready in 111.5ms
+[profile] n=20 frames/2s=20 p50=465us p95=1076us p99=11905us max=11905us | max-frame: had_work=false need_layout=false presented=true total_frame=11905 present_stage=unavailable
+Y901_PROFILE_JSON={"schema_version":1,"samples":20,"window_frames":20,"p50_us":465,"p95_us":1076,"p99_us":11905,"max_us":11905,"max_frame":{"had_work":false,"need_layout":false,"presented":true,"total_frame":11905,"present_stage":null,"present_stage_us":null,"present_stage.unavailable":"后端未上报可分离的上屏等价阶段"}}

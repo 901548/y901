@@ -102,6 +102,23 @@ impl WindowsUia {
         }
     }
 
+    /// 给 `hwnd` 挂 UIA 桥；挂载失败时返回诊断而不是把异常抛给调用方。
+    ///
+    /// 原生弹层是可降级的装饰表面：UIA 初始化失败不能让整个弹层创建失败。
+    /// 调用方仍必须在窗口第一次显示之前调用本函数。
+    pub fn try_new(hwnd: HWND) -> Result<Self, String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::new(hwnd))).map_err(
+            |payload| {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                format!("AccessKit SubclassingAdapter 挂载失败：{detail}")
+            },
+        )
+    }
+
     /// 推一棵树出去。
     ///
     /// 第一次调用会被缓存下来，等 UIA 客户端真正连接时由

@@ -1,0 +1,4 @@
+markdown links OK (84 files, generated web/pkg excluded)
+
+Scope: all repository *.md except .git/target/node_modules/.codex and generated templates/y901-app/web/pkg.
+Run date: 2026-12-06.

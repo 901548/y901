@@ -33,6 +33,7 @@
   <script type="module">
     import init, {
       y901_clipboard_probe,
+      y901_debug_snapshot,
       y901_event_probe,
       y901_start,
       y901_text_input_probe,
@@ -47,6 +48,7 @@
       window.y901TextInputProbe = y901_text_input_probe;
       window.y901EventProbe = y901_event_probe;
       window.y901ClipboardProbe = y901_clipboard_probe;
+      window.y901DebugSnapshot = y901_debug_snapshot;
       document.title = 'Y901 interaction ready';
     } catch (e) {
       document.title = `Y901 interaction FAIL ${e && (e.message || e)}`;

@@ -1,0 +1,21 @@
+Web/wasm targeted verification: Form review
+
+== y901-widgets ==
+    Checking y901-core v0.10.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.10.0 (F:\Y901\crates\y901-ui)
+    Checking y901-widgets v0.10.0 (F:\Y901\crates\y901-widgets)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.26s
+
+== y901 facade ==
+    Checking y901-core v0.10.0 (F:\Y901\crates\y901-core)
+    Checking y901-ui v0.10.0 (F:\Y901\crates\y901-ui)
+    Checking y901-runtime v0.10.0 (F:\Y901\crates\y901-runtime)
+    Checking y901-render v0.10.0 (F:\Y901\crates\y901-render)
+    Checking y901-widgets v0.10.0 (F:\Y901\crates\y901-widgets)
+    Checking y901-backend-web v0.10.0 (F:\Y901\crates\y901-backend-web)
+    Checking y901-shell v0.10.0 (F:\Y901\crates\y901-shell)
+    Checking y901 v0.10.0 (F:\Y901\crates\y901)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.33s
+
+EXIT_WIDGETS=0
+EXIT_FACADE=0

@@ -1,0 +1,33 @@
+Date: 2026-12-05
+Scope: gate wasm critical skip, release-readiness strict output, SKIP bookkeeping
+
+$ powershell -NoProfile -File scripts/test-gate-release-output.ps1
+[test-gate-release-output] ok: normal dev-profile output -> Ok=True
+[test-gate-release-output] ok: DEV stale conclusion -> Ok=False
+[test-gate-release-output] ok: CACHED conclusion -> Ok=False
+[test-gate-release-output] ok: not-releasable conclusion -> Ok=False
+[test-gate-release-output] ok: exit 2 even with GATE OK text -> Ok=False
+[test-gate-release-output] ok: trailing output after GATE OK -> Ok=False
+[test-gate-release-output] ok: 6 cases
+EXIT=0
+
+$ [PowerShell AST parse of gate.ps1, check-release-readiness.ps1, sync-doc-numbers.ps1, test-doc-numbers-check.ps1, test-gate-release-output.ps1]
+[parse] ok scripts/gate.ps1
+[parse] ok scripts/check-release-readiness.ps1
+[parse] ok scripts/sync-doc-numbers.ps1
+[parse] ok scripts/test-doc-numbers-check.ps1
+[parse] ok scripts/test-gate-release-output.ps1
+[gate-selftest] ok wasm missing -> exit=2 GATE NOT RELEASABLE (SKIP WEB/WASM: wasm32 target not installed; WEB/WASM 未验证)
+[gate-selftest] ok normal=GATE OK stale=GATE OK (DEV: STALE AUDIT) cached=GATE OK (CACHED DB 2.0d; offline audit)
+EXIT=0
+
+$ [same static SKIP scan as scripts/gate.ps1]
+[skip-scan] UNMARKED_SKIP_COUNT=0
+[skip-scan] ok: every SKIP print also records the marker file
+EXIT=0
+
+$ [static readiness initialization and downgrade-scan checks]
+ONLINE_FLAG_INIT_COUNT=1
+GATE_ONLINE_PROPAGATION_COUNT=1
+FULL_OUTPUT_DOWNGRADE_SCAN_COUNT=0
+EXIT=0

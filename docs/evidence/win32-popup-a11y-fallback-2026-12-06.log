@@ -1,0 +1,32 @@
+# Win32 native popup a11y P1 fallback
+date=2026-12-06
+root=F:\Y901
+
+changed:
+- crates/y901-backend-win32/src/window.rs
+- crates/y901-backend-win32/tests/native_popup_win32.rs
+
+behavior:
+- Prepare every candidate popup subtree from the single frame snapshot.
+- Push the independent popup UIA root first.
+- Filter a popup id from the main tree only when push_a11y returned true.
+- Missing snapshot, invalid geometry, rebase failure, or push failure keeps the popup subtree in the main UIA tree.
+
+checks:
+- cargo fmt -p y901-backend-win32 -- --check
+  result=PASS
+- cargo test -p y901-backend-win32 --features a11y --lib popup_a11y_fallback -- --nocapture
+  result=4 passed / 0 failed
+- cargo test -p y901-backend-win32 --features a11y --lib -- --test-threads=1
+  result=145 passed / 0 failed / 2 ignored
+- cargo test -p y901-backend-win32 --features a11y --test native_popup_win32 native_popup_a11y_ -- --ignored --nocapture --test-threads=1
+  result=3 passed / 0 failed
+  includes=native_popup_a11y_independent_root_and_action_roundtrip,native_popup_a11y_bounds_are_surface_local,native_popup_a11y_mount_failure_keeps_native_surface
+- cargo clippy -p y901-backend-win32 --features a11y --all-targets -- -D warnings
+  result=PASS
+- git diff --check -- crates/y901-backend-win32/src/window.rs crates/y901-backend-win32/tests/native_popup_win32.rs
+  result=PASS
+
+not_run:
+- full workspace tests
+- commit / tag / push

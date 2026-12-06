@@ -1,0 +1,525 @@
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.02s
+     Running unittests src\lib.rs (target\agent-win32-owners-token\debug\deps\y901_backend_win32-26187a68a11d1d74.exe)
+
+running 142 tests
+test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached ... ignored, 微基准：cargo test -p y901-backend-win32 --lib env_cache -- --ignored --nocapture
+test backend::batch_plan_tests::plan_reuses_the_existing_allocation ... ok
+test backend::batch_plan_tests::plan_skips_zero_count_marks_and_handles_empty_frames ... ok
+test backend::clip_quad_tests::inside_is_unchanged ... ok
+test backend::clip_quad_tests::outside_is_dropped ... ok
+test backend::d3d11::gpu_timer_tests::query_vtable_slots_match_d3d11_abi ... ok
+test backend::clip_quad_tests::zero_size_is_dropped ... ok
+test backend::d3d11::env_cache_tests::cached_debug_flag_matches_a_fresh_read ... ok
+test backend::batch_plan_tests::plan_preserves_gap_image_gap_order ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_convert_to_duration ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges ... ok
+test backend::d3d11::render_guard_tests::accepts_ready_atlas_with_nonzero_size ... ok
+test backend::d3d11::render_guard_tests::rejects_everything_at_once ... ok
+test backend::d3d11::device_object_lifetime_tests::rebuild_resets_every_device_owned_field ... ok
+test backend::d3d11::gpu_timer_tests::gpu_timer_read_uses_one_deadline_and_does_not_busy_wait ... ok
+test backend::d3d11::env_cache_tests::cached_gamma_matches_a_fresh_parse ... ok
+test backend::d3d11::env_cache_tests::cached_render_selftest_flags_match_fresh_reads ... ok
+test backend::d3d11::gpu_timer_tests::gpu_tick_math_does_not_overflow_u64 ... ok
+test backend::clip_quad_tests::partial_top_overflow_shrinks_and_remaps_uv ... ok
+test backend::d3d11::render_guard_tests::rejects_unsynced_atlas ... ok
+test backend::d3d11::render_guard_tests::rejects_zero_size ... ok
+test backend::d3d11::render_guard_tests::rgba_atlas_subresource_uses_byte_pitches ... ok
+test backend::font::bearing_tests::dwrite_bottom_is_converted_to_y_up_bearing ... ok
+test backend::d3d11::pipeline_capacity_tests::create_pipeline_initialises_the_capacity_with_the_buffer ... ok
+test backend::font::cell_metrics_tests::default_font_still_16px ... ok
+test backend::font::cell_metrics_tests::font_size_changes_cell_size ... ok
+test backend::font::cell_metrics_tests::invalid_font_size_is_clamped ... ok
+test backend::font::font_probe::coverage_classifier_handles_present_substituted_and_missing ... ok
+test backend::d3d11::gpu_timer_tests::query_polling_respects_a_shared_deadline ... ok
+test backend::font::options_tests::default_font_is_nsimsun_16 ... ok
+test backend::font::options_tests::defaults_are_none ... ok
+test backend::font::options_tests::font_config_changes_cell_size ... ok
+test backend::font::span_tests::span_matches_core_implementation ... ok
+test backend::glyph_geometry_tests::exact_2to1_has_zero_offset ... ok
+test backend::gfx_layout_tests::gfx_instance_layout_matches_d3d_instance ... ok
+test backend::glyph_geometry_tests::fractional_baseline_snaps_to_integer_top ... ok
+test backend::glyph_geometry_tests::cjk_offset_centers_glyph_in_two_cells ... ok
+test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ignored, 需要真实窗口与 D3D11 设备
+test backend::glyph_geometry_tests::glyph_pos_snaps_to_pixel_grid ... ok
+test backend::glyph_geometry_tests::glyph_top_uses_y_up_bottom_bearing ... ok
+test backend::glyph_geometry_tests::oversized_advance_gets_negative_offset ... ok
+test backend::render_stats_tests::acc_accumulates_disjoint_intervals ... ok
+test backend::rebuild_source_tests::rebuild_calls_update_atlas ... ok
+test backend::glyph_geometry_tests::matches_soft_backend_baseline ... ok
+test backend::render_stats_tests::acc_not_seen_stays_unmeasured ... ok
+test backend::render_stats_tests::flush_into_never_writes_compositor ... ok
+test backend::render_stats_tests::acc_zero_duration_is_written_as_zero ... ok
+test backend::render_stats_tests::flush_into_does_not_mask_a_successful_measurement_with_failure_reason ... ok
+test backend::font::font_probe::transient_rasterize_errors_are_not_negatively_cached ... ok
+test backend::font::font_probe::coverage_reports_missing_instead_of_default_present ... ok
+test backend::font::font_probe::font_probe ... ok
+test backend::font::font_probe::repeated_missing_glyph_is_negatively_cached_per_pixel_size ... ok
+test backend::render_stats_tests::flush_into_explains_gpu_query_failure_instead_of_writing_zero ... ok
+test backend::render_stats_tests::acc_zero_segment_inside_a_retry_does_not_lose_the_other_segment ... ok
+test backend::font::font_probe::soft_backend_surfaces_text_engine_missing_glyph_stats ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_preserves_non_gpu_accumulators ... ok
+test backend::render_stats_tests::acc_is_copy_and_default_is_empty ... ok
+test backend::render_stats_tests::flush_into_writes_only_executed_stages_and_all_counters ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_retains_unavailable_on_retry_query_failure ... ok
+test backend::shaped_text_tests::auto_fallback_is_visible_and_rejected_at_runtime ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_discards_rejected_timing ... ok
+test ime::ime_form_tests::composition_uses_client_coords_candidate_uses_screen_coords ... ok
+test popup_surface::tests::keyboard_focus_style_change_refreshes_nonclient_frame_first ... ok
+test backend::shaped_text_tests::ascii_does_not_enter_the_shaped_path ... ok
+test backend::font::font_probe::missing_glyph_negative_cache_is_bounded ... ok
+test popup_surface::tests::mouse_activation_tracks_keyboard_focus ... ok
+test popup_surface::tests::popup_set_rect_flags_keep_z_order_stable ... ok
+test window::char_filter_tests::enter_key_does_not_double_fire ... ok
+test window::char_filter_tests::mismatched_key_and_char_still_delivers ... ok
+test popup_surface::tests::owner_registry_is_token_scoped_and_old_unregister_is_a_noop ... ok
+test popup_surface::tests::mouse_activation_requires_registered_style_and_actual_focus ... ok
+test window::char_filter_tests::key_state_is_consumed_by_exactly_one_char ... ok
+test window::char_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
+test popup_surface::tests::popup_deactivation_ignores_only_same_owner_windows ... ok
+test window::char_filter_tests::printable_char_still_fires ... ok
+test window::char_filter_tests::tab_key_does_not_double_fire ... ok
+test window::dirty_plan_tests::full_region_returns_none ... ok
+test window::dirty_stats_tests::degenerate_rects_contribute_zero_area_but_still_count ... ok
+test window::dirty_stats_tests::rect_list_counts_each_rect_area_without_de_duplication ... ok
+test window::key_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::key_filter_tests::enter_key_does_not_double_fire ... ok
+test window::dirty_plan_tests::too_many_dirty_rects_falls_back_to_full ... ok
+test window::dirty_stats_tests::empty_list_is_zero ... ok
+test window::dirty_stats_tests::inverted_rect_does_not_underflow ... ok
+test backend::shaped_text_tests::shaped_carets_cover_both_endpoints ... ok
+test window::dirty_stats_tests::full_frame_counts_one_rect_and_whole_viewport ... ok
+test window::key_filter_tests::only_duplicate_char_keys_are_mapped ... ok
+test window::dirty_plan_tests::empty_region_returns_none ... ok
+test backend::shaped_text_tests::measure_text_width_equals_shaped_line_width ... ok
+test window::key_filter_tests::printable_char_still_fires ... ok
+test window::dirty_plan_tests::exactly_at_limit_still_partial ... ok
+test window::key_filter_tests::tab_key_does_not_double_fire ... ok
+test window::lifecycle_lookup_tests::close_failure_preserves_lifecycle_and_table ... ok
+test window::lifecycle_lookup_tests::destroy_identity_mismatch_never_touches_reused_hwnd ... ok
+test window::lifecycle_lookup_tests::hwnd_reuse_requires_matching_lifecycle ... ok
+test window::lifecycle_lookup_tests::missing_table_is_reported_without_raw_destroy ... ok
+test window::lifecycle_lookup_tests::pending_cleanup_requires_matching_lifecycle ... ok
+test backend::shaped_text_tests::shaped_cache_requires_exact_text_and_px ... ok
+test window::native_popup_adapter_tests::focus_failure_retains_surface_identity_and_retries_without_fallback ... ok
+test window::native_popup_adapter_tests::geometry_generation_change_updates_without_rebuilding ... ok
+test window::native_popup_adapter_tests::ime_main_owner_targets_main_window_with_client_coords ... ok
+test window::native_popup_adapter_tests::external_loss_rebuild_budget_is_one_shot ... ok
+test window::native_popup_adapter_tests::ime_popup_requires_matching_live_applied_and_focused_surface ... ok
+test window::native_popup_adapter_tests::adapter_selects_only_the_top_layer ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_for_keyboard_focus ... ok
+test window::native_popup_adapter_tests::ime_ignores_anchor_when_owner_or_anchor_is_absent ... ok
+test window::native_popup_adapter_tests::changed_id_or_dead_surface_rebuilds ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_when_surface_is_missing_or_mismatched ... ok
+test window::native_popup_adapter_tests::native_layer_selection_reads_the_stack_snapshot_only ... ok
+test window::native_popup_adapter_tests::modal_stack_uses_overlay_without_forcing_in_window_hosting ... ok
+test window::native_popup_adapter_tests::multiple_native_layers_fail_closed ... ok
+test backend::shaped_text_tests::shaped_layout_cache_uses_cluster_face_selector ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_when_applied_generation_or_id_is_stale ... ok
+test window::native_popup_adapter_tests::native_marker_below_top_fails_closed ... ok
+test window::native_popup_adapter_tests::keyboard_focus_only_tracks_the_exact_top_owner ... ok
+test window::native_popup_adapter_tests::stable_generation_and_healthy_surface_do_not_rebuild ... ok
+test window::native_popup_adapter_tests::stack_none_with_native_marker_fails_closed ... ok
+test window::native_popup_adapter_tests::stack_none_without_native_markers_keeps_overlay ... ok
+test window::physical_font_size_tests::dpi_change_does_not_double_scale ... ok
+test backend::shaped_text_tests::platform_fallbacks_enable_complex_script_layout ... ok
+test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
+test window::physical_font_size_tests::scale_125_grows_size ... ok
+test window::physical_font_size_tests::scale_200_and_floor ... ok
+test window::repaint_request_tests::repaint_request_is_one_shot ... ok
+test window::scale_from_dpi_tests::dpi_120_is_scale_125 ... ok
+test window::scale_from_dpi_tests::dpi_144_is_scale_150 ... ok
+test window::scale_from_dpi_tests::dpi_zero_falls_back_to_one ... ok
+test window::scale_from_dpi_tests::dpi_96_is_scale_one ... ok
+test window::physical_font_size_tests::scale_one_is_identity ... ok
+test window::wndproc_sequence_tests::enter_key_produces_exactly_one_event ... ok
+test window::soft_font_engine_tests::forced_soft_defaults_to_self_except_for_explicit_legacy ... ok
+test window::wndproc_sequence_tests::invalid_codepoint_is_dropped ... ok
+test window::wndproc_sequence_tests::printable_key_produces_keydown_and_char ... ok
+test window::wndproc_sequence_tests::tab_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::unrelated_message_yields_nothing ... ok
+test window::soft_font_engine_tests::forced_soft_builder_registers_platform_fallbacks_before_first_draw ... ok
+test window::device_rebuild_image_tests::image_survives_device_rebuild_with_same_texture_id ... ok
+test window::present_sync_tests::render_passes_sync_1_to_present ... ok
+test window::present_sync_tests::render_with_sync_0_passes_0 ... ok
+test window::device_rebuild_image_tests::shared_texture_refcount_and_content_survive_device_rebuild ... ok
+test window::present_sync_tests::render_with_sync_2_passes_2 ... ok
+
+test result: ok. 140 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.93s
+
+     Running tests\backend_parity.rs (target\agent-win32-owners-token\debug\deps\backend_parity-742c395c3864ca1a.exe)
+
+running 1 test
+test d3d_and_soft_agree_on_ink_rows ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --test backend_parity -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\black_screen_regression.rs (target\agent-win32-owners-token\debug\deps\black_screen_regression-fc7c3fe2b63ffc90.exe)
+
+running 5 tests
+test backend_render_reports_skipped_when_clean ... ok
+test runtime_consumes_repaint_request_before_render ... ok
+test tree_render_draws_nothing_when_clean ... ok
+test wm_paint_requests_full_redraw ... ok
+test window_render_has_dirty_guard ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\d3d_image.rs (target\agent-win32-owners-token\debug\deps\d3d_image-965aa47ce64aa085.exe)
+
+running 2 tests
+test image_tint_and_contain_on_gpu ... ok
+test image_quadrants_sample_correctly_on_gpu ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.99s
+
+     Running tests\d3d_text_scaling.rs (target\agent-win32-owners-token\debug\deps\d3d_text_scaling-c58353dc054f28c3.exe)
+
+running 3 tests
+test d3d_half_scale_ink_ratios_are_sane ... ok
+test d3d_matches_soft_backend_within_tolerance ... ok
+test d3d_scale_one_is_pixel_identical_and_identity_is_observable ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.03s
+
+     Running tests\font_3c_pixels.rs (target\agent-win32-owners-token\debug\deps\font_3c_pixels-64d6386fb95adbbf.exe)
+
+running 2 tests
+test pixel_statistics_and_png_baseline ... ignored, 需要 GPU（回读像素）
+test probe_orientation_and_channels ... ignored, 调试
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\font_m1.rs (target\agent-win32-owners-token\debug\deps\font_m1-6386d02d530b232c.exe)
+
+running 8 tests
+test compare_with_directwrite_l1_l2 ... ignored, 需要 DirectWrite（本机可用）
+test debug_crossings_for_a ... ignored, 调试
+test debug_print_glyphs ... ignored, 调试用：打印字形的 ASCII 预览
+test area_identity_holds_for_typical_glyphs ... ok
+test characters_differ_from_each_other ... ok
+test holes_are_preserved ... ok
+test glyph_bitmap_is_plausible ... ok
+test rasterization_is_fast_enough ... ok
+
+test result: ok. 5 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\font_m2.rs (target\agent-win32-owners-token\debug\deps\font_m2-b230f831486865b6.exe)
+
+running 10 tests
+test l2_best_shift_diagnostic ... ignored, 需要 DirectWrite
+test phase_shifts_ink_centroid_monotonically ... ok
+test atlas_pixels_are_coverage_with_opaque_alpha ... ok
+test take_dirty_is_consuming_like_legacy ... ok
+test four_phases_produce_distinct_bitmaps ... ok
+test cell_span_matches_legacy_for_cjk ... ok
+test cell_span_matches_legacy_for_ascii ... ok
+test ascii_full_set_occupancy_below_60_percent ... ok
+test eviction_is_bounded_per_frame ... ok
+test clears_and_recovers_all_glyphs ... ok
+
+test result: ok. 9 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests\font_m3_atlas.rs (target\agent-win32-owners-token\debug\deps\font_m3_atlas-8456f2964d92fc47.exe)
+
+running 5 tests
+test breakdown_rasterize_vs_atlas_insert ... ignored, 基准
+test forced_eviction_thrash_measurement ... ignored, 压力测试：会制造巨量驱逐，--ignored 运行
+test occupancy_matches_glyph_count_sanity ... ignored, 调试
+test eviction_clears_pixels_and_rebuild_restores ... ok
+test atlas_2048_holds_1200_cjk_times_four_phases ... ok
+
+test result: ok. 2 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 2.81s
+
+     Running tests\font_m3_cjk.rs (target\agent-win32-owners-token\debug\deps\font_m3_cjk-22683c79545b27d4.exe)
+
+running 4 tests
+test cold_start_500_cjk_glyphs ... ignored, 基准：--ignored --nocapture
+test debug_print_cjk_frames ... ignored, 调试
+test cjk_frames_are_hollow_where_expected ... ok
+test five_hundred_cjk_glyphs_rasterize ... ok
+
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests\font_m3_prefetch.rs (target\agent-win32-owners-token\debug\deps\font_m3_prefetch-5928c821ce32a45f.exe)
+
+running 4 tests
+test all_phases_reference_cost ... ignored, 对照基准
+test prefetch_does_not_evict_existing_glyphs ... ok
+test prefetch_removes_on_demand_rasterization ... ok
+test c_plan_1200_chars_first_frame_under_60ms ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+     Running tests\forced_soft_fallback.rs (target\agent-win32-owners-token\debug\deps\forced_soft_fallback-be3004c48813330a.exe)
+
+running 1 test
+test forced_soft_font_chain_is_ready_on_first_frame ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+
+     Running tests\grid_image_gpu.rs (target\agent-win32-owners-token\debug\deps\grid_image_gpu-2830cf738b3ea3ee.exe)
+
+running 1 test
+test grid_with_images_is_not_blank_on_gpu ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.83s
+
+     Running tests\input_events.rs (target\agent-win32-owners-token\debug\deps\input_events-d68135d4d21ed6aa.exe)
+
+running 14 tests
+test char_after_keydown_is_still_deduplicated ... ok
+test file_drop_translates_and_routes_to_hit_target ... ok
+test key_release_produces_key_up_without_char ... ok
+test keydown_repeat_flag_comes_from_lparam_bit_30 ... ok
+test control_wm_char_never_becomes_text ... ok
+test ctrl_wheel_produces_wheel_with_mods ... ok
+test system_key_release_produces_key_up ... ok
+test alt_key_produces_system_key_down ... ok
+test middle_click_produces_mouse_down_middle ... ok
+test numpad_keydown_is_unknown_and_wm_char_inserts_once ... ok
+test left_click_still_works ... ok
+test space_keydown_is_delivered_once_and_char_is_deduplicated ... ok
+test plain_wheel_has_no_modifiers ... ok
+test right_click_produces_mouse_down_right ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\instance_overflow.rs (target\agent-win32-owners-token\debug\deps\instance_overflow-4b78dfee750f0697.exe)
+
+running 2 tests
+test instance_overflow_draws_everything_and_paints_the_tail ... ignored, 需要可用的 D3D11 设备（CI 无 GPU）；本地 --ignored 跑
+test capacity_for_rounds_up_to_powers_of_two ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\native_popup_win32.rs (target\agent-win32-owners-token\debug\deps\native_popup_win32-6ad3c00a8576fa48.exe)
+
+running 12 tests
+test native_popup_external_deactivation_closes_after_popup_takes_activation ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_external_destroy_rebuilds_at_most_once_then_falls_back ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_keyboard_focus_and_ime_route_to_owner ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_permanent_focus_failure_discards_surface_and_falls_back ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_single_surface_is_stable_until_the_only_layer_closes ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_stack_fails_closed_when_layout_marks_multiple_native_layers ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_transient_set_focus_failure_retains_surface_and_retries ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_transient_style_failure_retains_surface_and_retries ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_window_geometry_input_focus_and_cleanup ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture
+test native_popup_wm_close_requests_tree_dismiss_and_cleans_surface ... ignored, 需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1
+test native_popup_renders_to_a_local_soft_surface ... ok
+
+test result: ok. 1 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\opacity_parity.rs (target\agent-win32-owners-token\debug\deps\opacity_parity-cbc1f05d9cecb395.exe)
+
+running 3 tests
+test nested_opacity_matches_between_d3d_and_soft ... ignored, 需要真实 GPU：D3D11 设备 + 窗口
+test opacity_halves_matches_between_d3d_and_soft ... ignored, 需要真实 GPU：D3D11 设备 + 窗口
+test opacity_one_matches_baseline ... ignored, 需要真实 GPU：D3D11 设备 + 窗口
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\options_wiring.rs (target\agent-win32-owners-token\debug\deps\options_wiring-1068515b465b4ce2.exe)
+
+running 2 tests
+test options_font_reaches_text_engine ... ok
+test options_theme_reaches_backend ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_and_clip.rs (target\agent-win32-owners-token\debug\deps\perf_and_clip-933c4c90ee83f87c.exe)
+
+running 3 tests
+test glyphs_are_clipped_by_quad ... ok
+test backend_seeds_client_area_clip ... ok
+test runtime_idles_when_nothing_to_do ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\perf_bench.rs (target\agent-win32-owners-token\debug\deps\perf_bench-46f8954245133a7a.exe)
+
+running 3 tests
+test bench_atlas_5000_glyphs ... ignored, 基准：--ignored --nocapture
+test bench_empty_frame_baseline ... ignored, 基准：--ignored --nocapture
+test bench_instance_submission_10k ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\popup_anim_d3d.rs (target\agent-win32-owners-token\debug\deps\popup_anim_d3d-c6edea93c8ba6efa.exe)
+
+running 1 test
+test popup_animation_progresses_on_d3d ... ignored, 需要真实 GPU：D3D11 设备 + 窗口
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\present_bench.rs (target\agent-win32-owners-token\debug\deps\present_bench-0ea98a497c492a4b.exe)
+
+running 1 test
+test present_bench_sync0_vs_sync1 ... ignored, 基准：--ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\render_ctx_parity.rs (target\agent-win32-owners-token\debug\deps\render_ctx_parity-a4acc18d19b8ff32.exe)
+
+running 3 tests
+test d3d_stroke_round_rect_applies_transform ... ok
+test d3d_and_soft_share_the_same_background_color_semantics ... ok
+test d3d_and_soft_share_the_same_animation_semantics ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\render_stats_disabled.rs (target\agent-win32-owners-token\debug\deps\render_stats_disabled-c19cf94a290a8fd7.exe)
+
+running 1 test
+test disabled_stats_report_nothing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.55s
+
+     Running tests\render_stats_enabled.rs (target\agent-win32-owners-token\debug\deps\render_stats_enabled-d739fd86ceb3800d.exe)
+
+running 2 tests
+test d3d11_reports_stage_timings ... ok
+test skipped_frame_reports_no_backend_stages_and_does_not_leak ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.46s
+
+     Running tests\render_stats_headless.rs (target\agent-win32-owners-token\debug\deps\render_stats_headless-a9619a9695fe9e13.exe)
+
+running 1 test
+test headless_frame_does_not_measure_present ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.68s
+
+     Running tests\render_stats_soft.rs (target\agent-win32-owners-token\debug\deps\render_stats_soft-cdbb405c544a165a.exe)
+
+running 2 tests
+test soft_backend_reports_its_own_stages_and_never_fakes_others ... ok
+test soft_skipped_frame_reports_no_stages ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+
+     Running tests\runtime_theme_font.rs (target\agent-win32-owners-token\debug\deps\runtime_theme_font-0b5f22984e9256ac.exe)
+
+running 6 tests
+test host_theme_requests_default_to_none ... ok
+test set_font_builds_new_engine_before_swapping ... ok
+test options_carry_theme_and_font_for_startup ... ok
+test set_font_changes_cell_size ... ok
+test set_theme_changes_rendered_colors ... ok
+test set_theme_does_not_touch_atlas ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\shaped_d3d.rs (target\agent-win32-owners-token\debug\deps\shaped_d3d-7fa3bd440366ddf1.exe)
+
+running 1 test
+test shaped_complex_text_has_pixels_and_matches_shaped_width ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.76s
+
+     Running tests\snapshot_harness.rs (target\agent-win32-owners-token\debug\deps\snapshot_harness-2b60ddb86159b1de.exe)
+
+running 10 tests
+test gradient_matches_math_at_45_degrees ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture
+test gradient_round_rect_matches_math ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture
+test invalidate_rect_partial_equals_full ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture
+test rebuild_of_cached_target_does_not_leave_black_areas ... ignored, 需要真实 GPU
+test round_rect_sdf_matches_math ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture
+test round_stroke_draws_ring_only ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture
+test snapshot_harness_is_deterministic ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture
+test text_inside_scrollview_is_not_clipped_away ... ignored, 需要真实 GPU
+test text_label_paints_visible_non_background_pixels ... ignored, 需要真实 GPU
+test two_disjoint_dirty_rects_match_full_redraw ... ignored, 需要真实 GPU：cargo test -p y901-backend-win32 --release --test snapshot_harness -- --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\soft_backend.rs (target\agent-win32-owners-token\debug\deps\soft_backend-e40bb6b0e0aebf92.exe)
+
+running 11 tests
+test soft_fill_rate_1280x800 ... ignored, 基准：--ignored --nocapture
+test soft_matches_d3d_within_antialiasing_tolerance ... ignored, 需要真实 GPU（对照组用 D3D11）
+test clip_culls_outside_area ... ok
+test fill_rect_interior_is_exact ... ok
+test gradient_endpoints_and_midpoint ... ok
+test resize_rebuilds_buffer_and_reports_change ... ok
+test round_rect_cuts_corners_but_fills_center ... ok
+test translucent_overlay_matches_analytic_source_over ... ok
+test alpha_blend_is_source_over ... ok
+test text_draws_visible_pixels ... ok
+test frame_hash_is_deterministic ... ok
+
+test result: ok. 9 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\stroke_round_parity.rs (target\agent-win32-owners-token\debug\deps\stroke_round_parity-22cd7961472e2c7b.exe)
+
+running 2 tests
+test stroke_round_rect_matches_under_transform ... ignored, 需要真实 GPU：D3D11 设备 + 窗口
+test stroke_round_rect_matches_without_transform ... ignored, 需要真实 GPU：D3D11 设备 + 窗口
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\tabs_transition_d3d.rs (target\agent-win32-owners-token\debug\deps\tabs_transition_d3d-cd8531c03dbd9f72.exe)
+
+running 1 test
+test tabs_transition_uses_panel_color_on_d3d ... ignored, 需要真实 GPU：D3D11 设备 + 窗口
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\wm_close.rs (target\agent-win32-owners-token\debug\deps\wm_close-e09295dc0601ab40.exe)
+
+running 6 tests
+test backend_wait_events_drains_same_round_before_forced_close ... ok
+test destroyed_window_reports_forced_close_not_a_host_request ... ok
+test ignoring_the_close_event_keeps_the_window_alive ... ok
+test legacy_event_source_poll_preserves_forced_close_and_drains_same_round_events ... ok
+test try_close_is_idempotent_and_keeps_close_compatible ... ok
+test wm_close_notifies_without_destroying_the_window ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.16s
+
+     Running tests\wm_session.rs (target\agent-win32-owners-token\debug\deps\wm_session-768b7fea3c96ebd6.exe)
+
+running 14 tests
+test canceled_end_session_withdraws_unconsumed_event ... ok
+test closing_sibling_window_does_not_force_close_other ... ok
+test critical_shutdown_cannot_be_vetoed ... ok
+test consumed_quit_flag_does_not_poison_new_loop ... ok
+test destroyed_window_object_cannot_affect_recreated_window ... ok
+test end_session_survives_same_round_forced_close ... ok
+test wm_quit_consumed_by_one_window_stops_sibling ... ok
+test pump_after_close_returns_false_and_reports_forced_close ... ok
+test query_defaults_to_allow ... ok
+test query_guard_can_veto_and_sees_reason ... ok
+test same_thread_recreate_after_close_is_not_forced_close ... ok
+test unconsumed_thread_quit_still_forces_new_window ... ok
+test end_session_emits_final_event_with_reason ... ok
+test stale_window_try_close_and_fullscreen_cannot_touch_recreated_window ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.19s
+
+   Doc-tests y901_backend_win32
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+===== cargo test -p y901-backend-win32 --features shaping --test native_popup_win32 --offline -- --ignored --nocapture --test-threads=1 =====
+
+running 11 tests
+test native_popup_external_deactivation_closes_after_popup_takes_activation ... ok
+test native_popup_external_destroy_rebuilds_at_most_once_then_falls_back ... ok
+test native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready ... ok
+test native_popup_keyboard_focus_and_ime_route_to_owner ... ok
+test native_popup_permanent_focus_failure_discards_surface_and_falls_back ... ok
+test native_popup_single_surface_is_stable_until_the_only_layer_closes ... ok
+test native_popup_stack_fails_closed_when_layout_marks_multiple_native_layers ... ok
+test native_popup_transient_set_focus_failure_retains_surface_and_retries ... ok
+test native_popup_transient_style_failure_retains_surface_and_retries ... ok
+test native_popup_window_geometry_input_focus_and_cleanup ... ok
+test native_popup_wm_close_requests_tree_dismiss_and_cleans_surface ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 4.54s
+

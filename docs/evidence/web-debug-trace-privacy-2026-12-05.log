@@ -1,0 +1,93 @@
+Web debug trace privacy and UI trace controls evidence
+Date: 2026-12-05 (verification continued on 2026-12-06 Asia/Shanghai)
+Workspace: F:\Y901
+Target dir: F:\Y901\target\agent-shell-web-debug
+Environment: CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2
+
+Scope
+-----
+- crates/y901-shell/src/wasm_entry.rs
+- crates/y901-shell/src/web_debug.rs (host-testable pure trace metadata helpers)
+- www/debug.html
+- docs/runbooks/web.md
+
+No UI tree semantics, Win32/X11 backend, widgets, version, or lockfile changes.
+No commit/tag/push.
+
+Legacy host trace redaction
+---------------------------
+- UiEvent::Action: trace name is the action name; detail is only the top-level
+  args shape/count (null/bool/number/string/array:N/object:N). args contents are
+  never read as text or serialized.
+- Command::Node: trace name is the action name; detail is target=<id> only.
+- Command::App: trace name is the command name; detail is empty.
+- Key::Char(_) and Key::Unknown: fixed category labels char/unknown; no character
+  value, debug repr, or modifiers payload. Named keys keep bounded metadata.
+- event_probe hostEvents.lastKey now uses the same sanitized key label.
+- Text/Composition remain char-count-only; FileDrop remains counts/coordinates
+  only. No action or command args are emitted.
+- The helpers are in the host-compiled Web debug module so sentinel regressions
+  can run without constructing a wasm-only RuntimeEntry.
+
+WASM UI action trace API
+------------------------
+Default-instance and per-instance entry points:
+- y901_debug_set_action_trace_enabled(bool)
+- y901_debug_set_action_trace_enabled_for(instanceId, bool)
+- y901_debug_clear_action_trace()
+- y901_debug_clear_action_trace_for(instanceId)
+
+They call UiTree::debug_set_trace_enabled/debug_clear_trace only. The UI trace
+remains default-off; the legacy host trace remains always-on, bounded, and
+redacted. The two buffers are independent.
+
+Debug page
+----------
+- UI action trace card shows enabled/capacity/entries/dropped and recent entries.
+- Buttons enable, disable, and clear the per-instance UI trace.
+- Existing host trace rendering and compatibility fields remain.
+- www/debug.html imports the new per-instance APIs. The generated www/pkg must
+  be rebuilt before browser validation so those exports exist.
+
+Commands and results
+--------------------
+PASS: cargo test -p y901-shell --offline
+  45 passed, 2 ignored, 0 failed.
+  The 2 ignored tests are manual render-performance observations.
+  New host tests:
+  - host_event_trace_never_exposes_action_or_key_payloads
+  - host_command_trace_only_exposes_name_and_target
+  Sentinel assertions use EVENT_SECRET_901 and COMMAND_SECRET_901 and also cover
+  Text/Composition, Key::Char, Key::Unknown, action scalar args, and command args.
+
+PASS: cargo clippy -p y901-shell --all-targets --offline -- -D warnings
+
+PASS: cargo check -p y901-shell --target wasm32-unknown-unknown --offline
+
+PASS: www/debug.html module script syntax
+  Extracted the module script and ran node --input-type=module --check.
+
+PASS: targeted rustfmt --check
+  crates/y901-shell/src/wasm_entry.rs
+  crates/y901-shell/src/web_debug.rs
+
+PASS: cargo fmt --all -- --check
+
+PASS: git diff --check for task files
+
+Not run here
+------------
+- No browser/CDP or web-smoke run: the concurrent worktree was already building
+  and the generated wasm package has not been rebuilt with the new exports.
+- Direct construction of RuntimeEntry/event_probe_json/debug_snapshot is
+  wasm32-only; the sentinel regression is helper-level by design, while wasm32
+  type-checking verifies the production wiring compiles.
+
+Residual risks
+--------------
+- Action names, command names, target ids, bounded key names, and file/pointer
+  counts remain diagnostic metadata; they are not payload contents.
+- The legacy host trace is always on and bounded at 64 entries; it is not the
+  explicit UI action trace and does not have its default-off default.
+- Browser validation must rebuild the wasm package and exercise both old and new
+  trace APIs through the real page; no browser PASS is claimed here.

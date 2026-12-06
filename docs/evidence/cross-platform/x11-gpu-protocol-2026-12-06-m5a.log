@@ -1,0 +1,28 @@
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.58s
+     Running tests/gpu_scene_x11.rs (target/debug/deps/gpu_scene_x11-0cc217e2de971624)
+
+running 4 tests
+test egl_gles3_two_windows_do_not_render_into_each_others_surfaces ... ok
+test egl_gles3_draws_multiple_texture_batches_with_the_right_geometry ... ok
+test egl_gles3_survives_sequential_window_recreation ... ok
+test egl_gles3_scene_submits_frames_and_reaches_the_x_server ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+
+     Running tests/protocol_and_resize.rs (target/debug/deps/protocol_and_resize-48eb4a7bf49af2d3)
+
+running 10 tests
+test get_property_all_handles_missing_and_empty_property ... ok
+test get_property_all_reads_large_property_completely ... ok
+test expose_after_resize_reports_current_size ... ok
+test configure_notify_updates_size_and_frame_buffer ... ok
+test get_property_all_handles_16_and_32_bit_formats ... ok
+test get_property_all_rejects_oversized_property_explicitly ... ok
+test duplicate_configure_notify_is_deduped ... ok
+test present_after_resize_paints_the_new_area ... ok
+test real_connection_nonblocking_poll_is_not_an_error ... ok
+test get_property_single_page_reports_truncation_instead_of_returning_half ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.83s
+

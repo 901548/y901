@@ -1,0 +1,35 @@
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+   Compiling syn v2.0.119
+    Checking y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Checking y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Checking y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+    Checking y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Checking y901-a11y v0.11.0 (F:\Y901\crates\y901-a11y)
+   Compiling windows-interface v0.59.3
+   Compiling windows-implement v0.60.2
+    Checking y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+   Compiling thiserror-impl v1.0.69
+    Checking windows-core v0.62.2
+    Checking windows-numerics v0.3.1
+    Checking windows-collections v0.3.2
+    Checking windows-future v0.3.2
+    Checking thiserror v1.0.69
+    Checking filedescriptor v0.8.3
+    Checking portable-pty v0.9.0
+    Checking windows v0.62.2
+    Checking y901-backend-x11 v0.11.0 (F:\Y901\crates\y901-backend-x11)
+warning: function `sequence_at_or_after` is never used
+   --> crates\y901-backend-x11\src\decode.rs:185:15
+    |
+185 | pub(crate) fn sequence_at_or_after(sequence: u16, floor: u16) -> bool {
+    |               ^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `y901-backend-x11` (lib) generated 1 warning
+    Checking y901-extras v0.11.0 (F:\Y901\crates\y901-extras)
+    Checking y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+    Checking y901 v0.11.0 (F:\Y901\crates\y901)
+warning: `y901-backend-x11` (lib test) generated 1 warning (1 duplicate)
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 27.14s

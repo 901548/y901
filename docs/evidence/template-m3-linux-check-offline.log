@@ -1,0 +1,15 @@
+[template] native host check
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Checking y901-shell v0.11.0 (/mnt/f/Y901/crates/y901-shell)
+    Checking y901 v0.11.0 (/mnt/f/Y901/crates/y901)
+    Checking y901-app-template v0.1.0 (/mnt/f/Y901/templates/y901-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.97s
+[template] wasm32 check
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-web v0.11.0 (/mnt/f/Y901/crates/y901-backend-web)
+    Checking y901-shell v0.11.0 (/mnt/f/Y901/crates/y901-shell)
+    Checking y901 v0.11.0 (/mnt/f/Y901/crates/y901)
+    Checking y901-app-template v0.1.0 (/mnt/f/Y901/templates/y901-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.94s
+[template] OK

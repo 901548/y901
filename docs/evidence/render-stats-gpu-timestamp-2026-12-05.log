@@ -1,0 +1,16 @@
+   Compiling y901-backend-win32 v0.10.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.52s
+     Running tests\render_stats_enabled.rs (target\debug\deps\render_stats_enabled-c0cc7eddac705bcf.exe)
+
+running 2 tests
+test d3d11_reports_stage_timings ... [y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+[stats-test] gpu_execute = 55.296µs
+{"frame":1,"backend":"d3d11","presented":false,"stages":{"event_dispatch":null,"event_dispatch.unavailable":"本帧未经过该阶段","layout":null,"layout.unavailable":"本帧未经过该阶段","after_frame":null,"after_frame.unavailable":"本帧未经过该阶段","render_prepare":6,"command_gen":687.2,"cpu_raster":null,"cpu_raster.not_applicable":true,"upload":777,"backend_submit":372.4,"pixel_convert":null,"pixel_convert.not_applicable":true,"image_alloc":null,"image_alloc.not_applicable":true,"pixel_copy":null,"pixel_copy.not_applicable":true,"canvas_blit":null,"canvas_blit.not_applicable":true,"present_blocking":1153.3,"after_present":null,"after_present.unavailable":"本帧未经过该阶段","gpu_execute":55.296,"compositor":null,"compositor.unavailable":"DWM 合成在 Present 返回后异步发生，无完成回执","total_frame":null,"total_frame.unavailable":"本帧未经过该阶段"},"counters":{"dirty_rects":1,"damaged_pixels":157500,"instance_pushed":35,"instance_drawn":35,"batches":1,"atlas_bytes":10196,"skipped":false,"occluded":false}}
+ok
+test skipped_frame_reports_no_backend_stages_and_does_not_leak ... [y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=17.19 atlas=1024
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+

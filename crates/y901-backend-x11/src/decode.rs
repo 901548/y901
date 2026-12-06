@@ -73,6 +73,14 @@ pub enum X11Event {
         event_x: i16,
         /// 窗口内 y
         event_y: i16,
+        /// 根窗口 x（真实指针事件用；合成事件可能为任意值）
+        root_x: i16,
+        /// 根窗口 y
+        root_y: i16,
+        /// 服务器事件序列号，用于 owner 切换后的旧队列过滤
+        sequence: u16,
+        /// `SendEvent` 合成事件。测试注入保留本地坐标兼容路径。
+        synthetic: bool,
     },
     /// 鼠标移动
     Motion {
@@ -84,6 +92,14 @@ pub enum X11Event {
         event_x: i16,
         /// 窗口内 y
         event_y: i16,
+        /// 根窗口 x
+        root_x: i16,
+        /// 根窗口 y
+        root_y: i16,
+        /// 服务器事件序列号
+        sequence: u16,
+        /// `SendEvent` 合成事件
+        synthetic: bool,
     },
     /// 键盘焦点进入/离开窗口（`FocusIn` / `FocusOut`）。
     Focus {
@@ -97,6 +113,13 @@ pub enum X11Event {
         /// 事件窗口
         event: u32,
         /// 被销毁的窗口
+        window: u32,
+    },
+    /// 窗口被外部取消映射（`UnmapNotify`）。
+    Unmapped {
+        /// 事件窗口
+        event: u32,
+        /// 被取消映射的窗口
         window: u32,
     },
     /// **SelectionNotify（事件码 31）**：一次 `ConvertSelection` 的结果。
@@ -156,6 +179,14 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// 判断事件序列是否不早于 owner 切换时建立的序列栅栏。
+///
+/// X11 事件序列是 `u16`，会回绕；按模比较只要两端距离小于半圈即可。
+#[cfg(unix)]
+pub(crate) fn sequence_at_or_after(sequence: u16, floor: u16) -> bool {
+    sequence.wrapping_sub(floor) < 0x8000
+}
+
 /// 把 32 字节的事件字节解码成 [`X11Event`]。
 ///
 /// 返回：`Err` 当不足 32 字节。
@@ -167,9 +198,11 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
     if bytes.len() < 32 {
         return Err(DecodeError::TooShort { got: bytes.len() });
     }
+    let synthetic = bytes[0] & 0x80 != 0;
     let code = bytes[0] & 0x7F; // 最高位是"synthetic"标志，必须屏蔽掉
     let ev = |off: usize| get_u32(bytes, off).unwrap_or(0);
     let ev16 = |off: usize| get_u16(bytes, off).unwrap_or(0);
+    let sequence = ev16(2);
 
     Ok(match code {
         event_code::EXPOSE => X11Event::Expose {
@@ -195,6 +228,8 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
             pressed: code == event_code::KEY_PRESS,
             keycode: bytes[1],
             event: ev(12),
+            // 核心输入事件布局：16..20=child，20/22=root-x/y，
+            // 24/26=event-x/y，28=state，30=same-screen。
             state: ev16(28),
             event_x: ev16(24) as i16,
             event_y: ev16(26) as i16,
@@ -206,18 +241,30 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
             state: ev16(28),
             event_x: ev16(24) as i16,
             event_y: ev16(26) as i16,
+            root_x: ev16(20) as i16,
+            root_y: ev16(22) as i16,
+            sequence,
+            synthetic,
         },
         event_code::MOTION_NOTIFY => X11Event::Motion {
             event: ev(12),
             state: ev16(28),
             event_x: ev16(24) as i16,
             event_y: ev16(26) as i16,
+            root_x: ev16(20) as i16,
+            root_y: ev16(22) as i16,
+            sequence,
+            synthetic,
         },
         event_code::FOCUS_IN | event_code::FOCUS_OUT => X11Event::Focus {
             focused: code == event_code::FOCUS_IN,
             event: ev(4),
         },
         event_code::DESTROY_NOTIFY => X11Event::Destroy {
+            event: ev(4),
+            window: ev(8),
+        },
+        event_code::UNMAP_NOTIFY => X11Event::Unmapped {
             event: ev(4),
             window: ev(8),
         },
@@ -288,6 +335,21 @@ mod tests {
             X11Event::Focus {
                 focused: false,
                 event: 0x1234_5678,
+            }
+        );
+    }
+
+    #[test]
+    fn unmap_notify_preserves_event_and_window() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = event_code::UNMAP_NOTIFY;
+        bytes[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        assert_eq!(
+            decode_event(&bytes).expect("UnmapNotify"),
+            X11Event::Unmapped {
+                event: 0x1122_3344,
+                window: 0x5566_7788,
             }
         );
     }

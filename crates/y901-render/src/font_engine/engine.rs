@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use y901_ui::Size;
 
-use super::{rasterize_glyph_phased, GlyphBitmap};
+use super::GlyphBitmap;
 use crate::atlas::SkylinePacker;
-use crate::font::{DirtyRect, FontEngine, GlyphInfo, MipSlot};
+use crate::font::{DirtyRect, FontEngine, GlyphCoverage, GlyphInfo, MipSlot};
 use crate::font_engine::rasterize_gid_phased;
 use crate::text::GlyphKey;
 
@@ -128,7 +128,42 @@ pub fn is_ttc(data: &[u8]) -> bool {
     data.len() >= 4 && &data[..4] == b"ttcf"
 }
 
+/// 字体字节能否作为可用的 TTF/OTF/TTC face 解析。
+///
+/// 供“主字体尚未到达时先缓存回退字体”这类场景做前置校验：只把会被
+/// [`MyFontEngine::push_fallback`] 接受的字节放进缓存，避免坏字体在主字体
+/// 到来后污染整条重建链。
+pub fn is_supported_font_data(data: &[u8]) -> bool {
+    !data.is_empty() && ttf_parser::Face::parse(data, 0).is_ok()
+}
+
 impl MyFontEngine {
+    /// 这个字符是否必须由字体 cmap 提供一个独立字形。
+    ///
+    /// 组合记号、emoji 修饰符等可见字符必须覆盖；ZWJ、variation selector、tag、
+    /// 控制符与其他默认 ignorable 字符不要求 cmap —— 它们由 shaper 解释。
+    /// cluster 选面与缺字诊断共用这一口径，避免 format 字符被误报缺字。
+    pub(crate) fn coverage_requires_glyph(ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        !matches!(
+            ch as u32,
+            0x00AD // soft hyphen
+            | 0x061C // Arabic letter mark
+            | 0x180B..=0x180D
+            | 0x180F // Mongolian variation selectors
+            | 0x200B..=0x200F // ZWSP..RLM (含 ZWNJ / ZWJ)
+            | 0x202A..=0x202E // bidi controls
+            | 0x2060..=0x206F // word joiner / invisible operators
+            | 0xFE00..=0xFE0F // VS1..VS16
+            | 0xFEFF // BOM
+            | 0x1BCA0..=0x1BCA3 // shorthand format controls
+            | 0x1D173..=0x1D17A // musical format controls
+            | 0xE0000..=0xE0FFF // tags + VS supplement
+        )
+    }
+
     /// 创建引擎。
     ///
     /// 输入：`data`（TTF/OTF 字节，必须常驻）、`size_px`、`cell`。
@@ -282,6 +317,34 @@ impl MyFontEngine {
         (1..=self.fallbacks.len())
             .map(|i| i as u16)
             .find(|f| self.gid_of_in(*f, ch).is_some())
+    }
+
+    /// **覆盖整个 grapheme cluster 的第一个字体面**。
+    ///
+    /// 选中条件：同一个 face 同时覆盖簇内所有需要 cmap 的字符。ZWJ、VS 与控制符
+    /// 不参与覆盖判定；组合记号、emoji 修饰符等可见字符必须参与。
+    ///
+    /// 若没有任何 face 能覆盖整簇，则退回基字的首个覆盖面，保证整簇仍只使用一个
+    /// face（缺字由该面画 .notdef），而不是把簇拆进多个 run。
+    pub fn face_for_cluster(&self, cluster: &str) -> Option<u16> {
+        let required: Vec<char> = cluster
+            .chars()
+            .filter(|ch| Self::coverage_requires_glyph(*ch))
+            .collect();
+        let base = required
+            .first()
+            .copied()
+            .or_else(|| cluster.chars().next())?;
+        for face in 0..=self.fallbacks.len() as u16 {
+            if self.gid_of_in(face, base).is_some()
+                && required
+                    .iter()
+                    .all(|ch| self.gid_of_in(face, *ch).is_some())
+            {
+                return Some(face);
+            }
+        }
+        self.face_for(base)
     }
 
     /// 回退链长度（不含主字体）。
@@ -460,38 +523,27 @@ impl MyFontEngine {
         let (w, h) = (bmp.width.max(1), bmp.height.max(1));
         let mut pos = self.packer.insert(w + PADDING, h + PADDING);
         if pos.is_none() {
-            // 满了：**逐个驱逐直到能装下**。
-            //
-            // 为什么不能只按"占用率降到 target"循环：
-            // Skyline 碎片化后，缓存字形的面积和可能远小于占用率上限（空洞无法利用），
-            // 那时 `occupancy() < target` 但 `insert` 仍然失败 → 字形被静默丢弃（实测：256² 下 600 字全丢）。
-            let mut attempts = 0;
-            while pos.is_none() && attempts < 64 {
-                if !self.evict_one() {
-                    break; // 驱不动了
-                }
-                attempts += 1;
-                pos = self.packer.insert(w + PADDING, h + PADDING);
-            }
-        }
-        if pos.is_none() {
-            // **驱逐救不了就重打包**：`SkylinePacker` 的空洞不会因为"删掉字形"而消失，
-            // 碎片化后无论驱逐多少次 `insert` 都会失败 —— 旧实现就在这一步
-            // `pos?` 直接返回 `None`，于是文本静默消失，而且每失败一次还顺手删掉
-            // 几十个刚缓存好的字形（抖动）。
+            // `SkylinePacker` 的空洞不会因为"删掉字形"而消失。先压缩一次回收碎片；
+            // 在驱逐前压缩，避免旧实现先盲驱 64 个字形、再做一次压缩的抖动。
             self.compact_atlas();
             pos = self.packer.insert(w + PADDING, h + PADDING);
-            if pos.is_none() {
-                // 重打包后仍装不下 ⇒ 图集确实太小：再驱逐一轮（此时驱逐有效，
-                // 因为布局是紧凑的），最后一搏。
-                let mut attempts = 0;
-                while pos.is_none() && attempts < 64 {
-                    if !self.evict_one() {
-                        break;
-                    }
+        }
+        if pos.is_none() {
+            // 压缩后仍装不下 ⇒ 存活字形的总面积已经超过容量。按小批驱逐最冷字形，
+            // 每批后压缩一次，让被驱逐区域真正可复用；64 仍是单次插入的硬上界。
+            const EVICT_BATCH: usize = 8;
+            let mut attempts = 0;
+            while pos.is_none() && attempts < 64 {
+                let mut evicted = 0;
+                while evicted < EVICT_BATCH && attempts < 64 && self.evict_one() {
+                    evicted += 1;
                     attempts += 1;
-                    pos = self.packer.insert(w + PADDING, h + PADDING);
                 }
+                if evicted == 0 {
+                    break; // 驱不动了
+                }
+                self.compact_atlas();
+                pos = self.packer.insert(w + PADDING, h + PADDING);
             }
         }
         let (ax, ay) = pos?;
@@ -562,7 +614,10 @@ impl MyFontEngine {
     ///
     /// 只用 phase 0：缩小后亚像素差异不可见，存 4 个相位只是浪费图集。
     /// 生成 mip 直到 `max_level`（0 = 仅 L1，1 = L1+L2）。
-    fn insert_mips_upto(&mut self, ch: char, info: &mut GlyphInfo, max_level: usize) {
+    fn insert_mips_upto(&mut self, key: GlyphKey, info: &mut GlyphInfo, max_level: usize) {
+        let Ok(gid) = u16::try_from(key.glyph) else {
+            return;
+        };
         for level in 0..=max_level.min(1) {
             // 占用率保护：图集接近满时**不生成 L2**（它只服务 s < 0.5 的极端场景）。
             // 为一个很少用到的精度级去挤掉一个真正在用的字形不划算。
@@ -576,7 +631,9 @@ impl MyFontEngine {
             if size < 1.0 {
                 break;
             }
-            let Some(bmp) = rasterize_glyph_phased(&self.data, ch, size, 0) else {
+            let Some(bmp) =
+                rasterize_gid_phased(self.face_data(key.face).unwrap_or(&self.data), gid, size, 0)
+            else {
                 continue;
             };
             let (w, h) = (bmp.width.max(1), bmp.height.max(1));
@@ -651,7 +708,7 @@ impl MyFontEngine {
                 },
             });
         }
-        let _ = self.ensure_mips(ch);
+        let _ = self.ensure_mips_upto(ch, wanted.saturating_sub(1));
 
         let gk = self.cache_key_of(ch)?;
         let g = self.cache.get(&(gk, 0u8, self.px_key()))?;
@@ -716,7 +773,7 @@ impl MyFontEngine {
             return true;
         }
         let mut info = info.clone();
-        self.insert_mips_upto(ch, &mut info, wanted);
+        self.insert_mips_upto(gk, &mut info, wanted);
         self.cache.insert(key, info);
         true
     }
@@ -728,20 +785,26 @@ impl MyFontEngine {
     /// 于是"删了字形却还是插不进新字形"，重试 64 次全部失败，
     /// 最后 `insert_into_atlas` 返回 `None`：文本静默消失。
     ///
-    /// 做法：新建一张全 0 的图集与全新打包器，按面积从大到小重放存活字形
-    /// （大块先放能把边角留给小块），逐个把像素块从旧图集抄过去并更新坐标；
-    /// 放不下的条目不进新缓存（它们本来也装不下）。
+    /// 做法：新建一张全 0 的图集与全新打包器，按"最近使用优先、组内大块优先"
+    /// 重放存活字形，逐个把像素块从旧图集抄过去并更新坐标；放不下的条目不进
+    /// 新缓存（它们本来也装不下）。最近使用优先保证正在显示的小号字形不会先被丢。
     ///
-    /// 代价：一次 `O(图集大小)` 的内存与拷贝 + 一次整张上传，但只在"驱逐无效"时才发生。
+    /// 代价：一次 `O(图集大小)` 的内存与拷贝 + 一次整张上传，只在插入失败时发生。
     /// mip 槽在移动后坐标失效，这里直接丢弃 —— 渲染侧会回落到 L0，正确性不受影响，
     /// 需要时 `ensure_mips` 会重建。
     fn compact_atlas(&mut self) {
         let asz = self.atlas_size as usize;
         let mut order: Vec<(GlyphKey, u8, u32)> = self.cache.keys().copied().collect();
-        // 大块优先：Skyline 下这是最有效的降碎片顺序
+        // **最近使用优先，再大块优先**：压缩过程中若总形状仍装不下，会丢弃排在
+        // 后面的条目。只按面积排序会把小号但正在显示的字形丢在冷字形之后；
+        // 按最近使用分组后，当前帧的显示集先获得空间，组内再按面积降碎片。
         order.sort_by_key(|k| {
             let g = &self.cache[k];
-            std::cmp::Reverse((g.width as u64) * (g.height as u64))
+            (
+                std::cmp::Reverse(g.last_used),
+                std::cmp::Reverse((g.width as u64) * (g.height as u64)),
+                *k,
+            )
         });
         let mut packer = SkylinePacker::new(self.atlas_size);
         let mut atlas = vec![0u8; self.atlas.len()];
@@ -1060,23 +1123,31 @@ impl FontEngine for MyFontEngine {
         MyFontEngine::face_for(self, ch)
     }
 
+    fn face_for_cluster(&self, cluster: &str) -> Option<u16> {
+        MyFontEngine::face_for_cluster(self, cluster)
+    }
+
+    fn glyph_coverage(&self, ch: char) -> GlyphCoverage {
+        let Some(face) = MyFontEngine::face_for(self, ch) else {
+            return GlyphCoverage::Missing;
+        };
+        let Some(data) = self.face_data(face) else {
+            return GlyphCoverage::Missing;
+        };
+        crate::font_engine::glyph_coverage_of(data, ch)
+    }
+
     /// **shaped 推进宽度**：与 `draw_text_shaped` 同源（同样切面、同样 shaping、
     /// 同样按 `run.width` 求和），保证"量出来的宽度 == 画出来的宽度"。
     #[cfg(feature = "shaping")]
     fn shaped_width(&self, text: &str, px: f32) -> Option<f32> {
-        let px = px.max(1.0);
-        let mut total = 0.0f32;
-        // 与绘制路径一致：先按 Bidi 视觉 run 切、再在 run 内按字体面切。
-        for (run_range, _rtl) in crate::text::visual_runs_of(text) {
-            let slice = &text[run_range.clone()];
-            for seg in crate::text::face_segments(slice, |ch| self.face_for(ch)) {
-                let data = self.font_data_for(seg.face)?;
-                let run =
-                    crate::text::shape_run(data, &slice[seg.range.clone()], px, seg.face).ok()?;
-                total += run.width;
-            }
-        }
-        Some(total)
+        crate::text::layout::shape_text_by_cluster(
+            text,
+            px.max(1.0),
+            |cluster| self.face_for_cluster(cluster),
+            |face| self.font_data_for(face),
+        )
+        .map(|layout| layout.width)
     }
 
     fn glyph_keyed(
@@ -1118,6 +1189,22 @@ mod glyph_key_tests {
 
     fn font() -> Vec<u8> {
         crate::load_font(&crate::default_test_font_path()).expect("font")
+    }
+
+    /// 字体环境相关的跳过必须留痕：gate 只认写进 `y901-test-skips.txt` 的 SKIP。
+    fn record_skip(reason: &str) {
+        let path = std::env::temp_dir().join("y901-test-skips.txt");
+        use std::io::Write as _;
+        // 留痕文件是 gate 判定 SKIP 的唯一依据；打开或写入失败若被静默吞掉，
+        // 测试会以 passed 结束但门禁看不到 SKIP，等于伪造通过，因此必须 fail-closed。
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|err| panic!("无法打开 SKIP 留痕文件 {}: {err}", path.display()));
+        writeln!(f, "SKIP[ENV]: font_fallback {reason}")
+            .unwrap_or_else(|err| panic!("无法写入 SKIP 留痕文件 {}: {err}", path.display()));
+        eprintln!("SKIP[ENV]: font_fallback {reason}");
     }
 
     #[test]
@@ -1212,7 +1299,11 @@ mod glyph_key_tests {
             }
         }
         if !added {
-            eprintln!("[font] 本机没有可注册的回退字体，跳过 CJK 回退断言");
+            record_skip("本机没有可注册的回退字体");
+            return;
+        }
+        if e.glyph('父').is_none() {
+            record_skip("已注册回退字体，但没有一个字面提供 CJK 字形");
         }
     }
 
@@ -1320,10 +1411,101 @@ mod glyph_key_tests {
     }
 
     #[test]
+    fn coverage_query_reports_missing_glyphs() {
+        let e = engine();
+        assert_eq!(e.glyph_coverage('A'), GlyphCoverage::Present);
+        assert_eq!(e.glyph_coverage('中'), GlyphCoverage::Missing);
+        assert_eq!(e.missing_chars("A中中"), vec!['中']);
+        assert_eq!(
+            e.coverage_report("A中"),
+            vec![crate::font::GlyphCoverageEntry {
+                ch: '中',
+                coverage: GlyphCoverage::Missing,
+            }]
+        );
+    }
+
+    #[test]
+    fn coverage_requirement_excludes_shaper_only_scalars() {
+        for ch in [
+            '\u{200D}',  // ZWJ
+            '\u{FE0F}',  // VS16
+            '\u{E0067}', // emoji tag 序列中的 TAG LATIN SMALL LETTER G
+            '\u{E007F}', // cancel tag
+            '\u{E0100}', // VS17
+            '\n',
+        ] {
+            assert!(
+                !MyFontEngine::coverage_requires_glyph(ch),
+                "U+{:04X} 由 shaper 解释，不应要求独立 cmap 字形",
+                ch as u32
+            );
+        }
+        for ch in ['A', '中', '\u{1F3FD}'] {
+            assert!(
+                MyFontEngine::coverage_requires_glyph(ch),
+                "U+{:04X} 是可见字符，仍必须参与真实覆盖检查",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_classification_does_not_depend_on_installed_fonts() {
+        let minus = '\u{2212}';
+        assert_eq!(
+            crate::font_engine::classify_glyph_coverage(|ch| ch == '-', minus),
+            GlyphCoverage::Substituted { replacement: '-' }
+        );
+        assert!(
+            crate::font_engine::classify_glyph_coverage(|_| false, minus) == GlyphCoverage::Missing
+        );
+        assert_eq!(
+            crate::font_engine::classify_glyph_coverage(|ch| ch == 'A', 'A'),
+            GlyphCoverage::Present
+        );
+    }
+
+    #[test]
+    fn cjk_fallback_removes_the_missing_report() {
+        let mut e = engine();
+        assert_eq!(e.glyph_coverage('中'), GlyphCoverage::Missing);
+
+        for path in crate::font_engine::platform_fallback_paths() {
+            let Ok(data) = crate::load_font(&path) else {
+                continue;
+            };
+            if crate::font_engine::glyph_coverage_of(&data, '中') != GlyphCoverage::Present {
+                continue;
+            }
+            assert!(e.push_fallback(data), "含 CJK 的真实字体面应可注册");
+            assert_eq!(e.glyph_coverage('中'), GlyphCoverage::Present);
+            assert!(
+                e.coverage_report("中").is_empty(),
+                "回退面补上后不能再报告缺字"
+            );
+            return;
+        }
+        record_skip("平台字体中没有提供 CJK 字形的回退面");
+    }
+
+    #[test]
     fn invalid_fallback_bytes_are_rejected_without_touching_the_chain() {
         let mut e = engine();
         assert!(!e.push_fallback(vec![0u8; 16]), "坏字体应被拒绝");
         assert_eq!(e.fallback_count(), 0);
+    }
+
+    #[test]
+    fn font_data_validation_rejects_empty_and_garbage() {
+        assert!(!is_supported_font_data(&[]), "空字节不是字体");
+        assert!(!is_supported_font_data(&[0u8; 16]), "随机字节不是字体");
+    }
+
+    #[test]
+    fn font_data_validation_accepts_the_real_test_font() {
+        let data = crate::load_font(&crate::default_test_font_path()).expect("测试字体可读");
+        assert!(is_supported_font_data(&data), "真实测试字体应通过前置校验");
     }
 
     #[test]
@@ -1375,6 +1557,20 @@ mod mip_guard_tests {
             }
         }
         panic!("找不到合适的字形（below={below}），说明墨迹比分布与预期不同");
+    }
+
+    fn atlas_coverage(e: &MyFontEngine, slot: MipSlot) -> Vec<u8> {
+        let atlas = e.atlas();
+        let stride = e.atlas_size() as usize * 4;
+        let mut pixels = Vec::with_capacity((slot.width * slot.height) as usize);
+        for y in 0..slot.height {
+            for x in 0..slot.width {
+                let i = (slot.atlas_y as usize + y as usize) * stride
+                    + (slot.atlas_x as usize + x as usize) * 4;
+                pixels.push(atlas[i]);
+            }
+        }
+        pixels
     }
 
     /// **回归（数据丢失）**：图集被填满后，后续字形不能永久消失。
@@ -1449,6 +1645,10 @@ mod mip_guard_tests {
         let sel = e.glyph_at_scale(ch, 0.5).expect("glyph");
         assert_eq!(sel.level, 1, "稀疏字形在 0.5 下应选 L1");
         assert!(sel.slot.width < sel.glyph.width, "L1 应比 L0 窄");
+        assert!(
+            sel.glyph.mips[1].is_none(),
+            "0.5 只需要 L1，不应顺带生成 L2"
+        );
     }
 
     #[test]
@@ -1493,6 +1693,50 @@ mod mip_guard_tests {
         assert_eq!(before.advance, after.advance, "advance 不应变");
         assert_eq!(before.ink, after.ink, "ink 不应变");
         assert!(after.mips[0].is_some(), "此时 mip 已生成");
+    }
+
+    #[test]
+    fn fallback_mip_uses_keyed_face_glyph_not_the_character() {
+        let mut e = engine_256();
+        let fallback = crate::load_font(&crate::default_test_font_path()).expect("测试字体可读");
+        assert!(e.push_fallback(fallback.clone()), "回退面应可注册");
+
+        let ch = 'A';
+        let keyed_gid = super::super::glyph_id_of(&fallback, 'B').expect("B") as u32;
+        e.key_cache.insert(ch, Some(GlyphKey::new(1, keyed_gid)));
+
+        let (level, slot, l0_width) = {
+            let sel = e.glyph_at_scale(ch, 0.5).expect("回退字形");
+            (sel.level, sel.slot, sel.glyph.width)
+        };
+        assert!(level > 0, "回退字形缩小后应生成 mip，实际仍为 L0");
+        assert!(slot.width < l0_width, "mip 应比 L0 窄");
+
+        let px = e.size / 2.0f32.powi(level as i32);
+        let expected = super::super::rasterize_gid_phased(
+            &fallback,
+            u16::try_from(keyed_gid).expect("glyph id fits"),
+            px,
+            0,
+        )
+        .expect("回退 face 的目标字形应可光栅化");
+        assert_eq!(
+            (slot.width, slot.height),
+            (expected.width, expected.height),
+            "mip 尺寸必须来自 GlyphKey 指定的回退字形"
+        );
+
+        let actual = atlas_coverage(&e, slot);
+        assert_eq!(
+            actual, expected.coverage,
+            "mip 像素必须由 face=1、glyph id 对应的字形生成"
+        );
+        let primary_char = super::super::rasterize_glyph_phased(&e.data, ch, px, 0)
+            .expect("主字体的字符字形应可光栅化");
+        assert_ne!(
+            actual, primary_char.coverage,
+            "不得用主字体按 char 重新光栅化回退字形的 mip"
+        );
     }
 
     #[test]

@@ -122,8 +122,9 @@ pub mod prelude {
     pub use crate::runtime::{Host, Options, PlatformRuntime};
     pub use crate::ui::{Color, Constraints, Pos, Rect, Size, TextStyle, UiEvent, UiTree, Widget};
     pub use crate::widgets::{
-        Badge, Button, Checkbox, ComboBox, FormField, Image, ProgressBar, RadioGroup, ScrollView,
-        Slider, Spinner, Switch, Tabs, TextArea, TextInput, TextLabel, Tooltip, VerticalList,
+        Badge, Button, Checkbox, ComboBox, Form, FormField, Image, ProgressBar, RadioGroup,
+        ScrollView, Slider, Spinner, Switch, Tabs, TextArea, TextInput, TextLabel, Tooltip,
+        VerticalList,
     };
 }
 
@@ -149,6 +150,10 @@ mod tests {
         let _ = takes_ui_tree;
         // 表单组合控件也必须能从门面 prelude 直接使用。
         let _ = FormField::new("prelude.form").child(TextInput::new("prelude.form.input"));
+        let mut form = Form::new().field("prelude.form");
+        assert!(form
+            .validate(|v| v.required("prelude.form", "", ""))
+            .is_valid());
     }
 
     /// **模块别名必须指向同一个 crate**：`y901::ui` 与 `y901_ui` 是同一套类型。
@@ -157,6 +162,29 @@ mod tests {
         let a: crate::ui::Size = crate::ui::Size::new(1.0, 2.0);
         let b: y901_ui::Size = a;
         assert_eq!(b.w, 1.0);
+    }
+
+    /// **门面必须能真正启用 shaping**：只给 `y901-render` 加 feature
+    /// 不够，用户通过 `y901 = { features = ["shaping"] }` 时必须能从
+    /// `y901::render` 直接拿到 shaped 布局入口。
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn facade_shaping_feature_exposes_shape_text() {
+        let font = crate::render::load_font(&crate::render::default_test_font_path())
+            .expect("facade shaping test font");
+        let layout = crate::render::text::shape_text(
+            "abc مرحبا",
+            16.0,
+            |_| Some(0),
+            |face| (face == 0).then_some(font.as_slice()),
+        )
+        .expect("shaping should succeed");
+        assert!(layout.width > 0.0);
+        assert_eq!(layout.carets.first().map(|caret| caret.byte), Some(0));
+        assert_eq!(
+            layout.carets.last().map(|caret| caret.byte),
+            Some("abc مرحبا".len())
+        );
     }
 
     /// 发布身份与默认依赖图必须保持通用 GUI：终端只是显式扩展，不能在

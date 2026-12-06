@@ -1,0 +1,204 @@
+Y901 static gate checks after final document sync; 2026-12-06
+=== test-ci-static-guards.ps1 ===
+[ci-static] ok: windows gate runs strict Web smoke
+[ci-static] ok: windows gate keeps -SkipGpu
+[ci-static] ok: windows gate installs workspace wasm-bindgen 0.2.129
+[ci-static] ok: windows gate installs template wasm-bindgen 0.2.130
+[ci-static] ok: windows gate exports WASM_BINDGEN for web-smoke
+[ci-static] ok: windows gate exports template WASM_BINDGEN
+[ci-static] ok: windows gate verifies both wasm-bindgen versions
+[ci-static] ok: windows gate fetches developer-template dependencies
+[ci-static] ok: windows gate fetches wasm dependencies
+[ci-static] ok: semver-checks has no check-semver-bump fallback
+[ci-static] ok: semver-checks has explicit audited bootstrap
+[ci-static] ok: semver-checks fails when baseline is missing
+[ci-static] ok: semver-checks runs the tool directly
+[ci-static] ok: semver-checks enables pipefail
+[ci-static] ok: semver-guard requires explicit bootstrap when no tag exists
+[ci-static] ok: semver-guard no longer silently skips a missing tag
+[ci-static] ok: semver-guard CI passes the bootstrap variable
+[ci-static] ok: a11y zero-C guard enables pipefail
+[ci-static] ok: gate 4c comment no longer says workspace is unchecked
+[ci-static] ok: gate 4c keeps workspace all-targets
+[ci-static] ok: gate checks git diff exit code
+[ci-static] ok: gate switches wasm-bindgen for template smoke
+[ci-static] ok: inventory checks --list process exit code
+[ci-static] ok: inventory fails after a --list exit failure
+[ci-static] ok: numbers writer records HEAD
+[ci-static] ok: numbers writer records WORKTREE_DIRTY
+[ci-static] ok: sync has strict head-bound check
+[ci-static] ok: linux numbers record HEAD
+[ci-static] ok: linux numbers record WORKTREE_DIRTY
+[ci-static] ok: readiness enforces head-bound numbers
+[ci-static] ok: readiness passes head binding to a11y selector
+[ci-static] ok: gate declares release evidence mode
+[ci-static] ok: gate enforces head-bound numbers only in release mode
+[ci-static] ok: readiness forwards release evidence mode
+[ci-static] ok: gate runs test-evidence-provenance.ps1
+[ci-static] ok: gate runs test-release-readiness-a11y.ps1
+[ci-static] ok: gate runs test-semver-no-tag.ps1
+[ci-static] ok: gate runs test-ci-static-guards.ps1
+[ci-static] ok: a11y smoke records HEAD provenance
+[ci-static] ok: a11y smoke records worktree dirty count
+[ci-static] ok: a11y smoke computes provenance from git
+[ci-static] ok: HANDOFF no longer says all-targets is out of gate scope
+[ci-static] ok: STATUS no longer says all-targets is out of gate scope
+[ci-static] ok: STATUS no longer claims empty_state uses std::time::Instant
+[ci-static] ok: all static gate contracts
+EXIT=0
+=== test-gate-p1-audit2.ps1 ===
+[gate-audit2] ok: gate: wasm workspace all-targets check is wired
+[gate] ok: valid running=2 passed=2 ignored=0
+[gate-audit2] ok: tests: observed graph passes
+[gate-audit2] ok: tests: missing graph is rejected
+[gate-audit2] ok: tests: zero-test target is rejected
+[gate-audit2] ok: gate: wasm skip exits 2
+[gate-audit2] ok: CI verdict: GPU-only exit 2 passes
+[gate-audit2] ok: CI verdict: web/wasm exit 2 fails
+[gate-audit2] ok: CI verdict: trailing mixed reasons fail
+[gate-audit2] ok: CI verdict: trailing cargo output after GPU verdict fails
+[gate-audit2] ok: CI verdict: zero GPU count is not accepted
+[gate-audit2] ok: CI verdict: exit 0 is not the CI exception
+[gate-audit2] ok: gate: stale message is not strict OK
+[gate-audit2] ok: gate: cached message is not strict OK
+[gate-audit2] ok: gate: clean outcome is strict GATE OK
+[gate-audit2] ok: gate: matching baseline passes
+[gate-audit2] ok: gate: stale numbers baseline is rejected
+[gate-audit2] ok: wasm target detector: installed
+[gate-audit2] ok: wasm target detector: absent
+[gate-audit2] ok: skip scan: console-only eprintln is rejected
+[gate-audit2] ok: skip scan: console-only println is rejected
+[gate-audit2] ok: skip scan: lowercase skippedFrames is not a SKIP marker
+[gate-audit2] ok: skip scan: uppercase write SKIP still requires bookkeeping
+[gate-audit2] ok: skip scan: marker alongside console skip passes
+[gate-audit2] ok: skip summary: GPU/ENV categories counted
+[gate-audit2] ok: skip summary: legacy marker rejected
+[gate-audit2] ok: skip marker: writable temp path
+[gate-audit2] ok: skip marker: probe cleaned up
+[gate] FAIL: skip marker is not writable: F:\Y901\target\tmp\y901-gate-audit2-1aeb8e5a44db4dbf98bbee33edbef4ef\blocker\skip.txt (Exception calling "WriteAllText" with "3" argument(s): "Could not find a part of the path 'F:\Y901\target\tmp\y901-gate-audit2-1aeb8e5a44db4dbf98bbee33edbef4ef\blocker\skip.txt.probe'.")
+[gate-audit2] ok: skip marker: unwritable path is rejected
+[gate-audit2] ok: skip scan: repository crates have no unbookkept SKIP prints
+[gate-audit2] ok: Linux evidence: final OK accepted
+[gate-audit2] ok: Linux evidence: FAILED rejected
+[gate-audit2] ok: Linux evidence: INCOMPLETE rejected
+[gate-audit2] ok: Linux evidence: nonzero EXIT rejected
+[gate-audit2] ok: Linux evidence: trailing output rejected
+[gate-audit2] ok: Linux evidence: embedded test failure rejected
+[gate-audit2] ok: Linux evidence: missing HEAD is BLOCKED
+[gate-audit2] ok: Linux evidence: missing step matrix entry is rejected
+[gate-audit2] ok: Linux evidence: duplicate step entry is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with nonzero step is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with a skip is rejected
+[gate-audit2] ok: Linux evidence: dirty worktree stamps are BLOCKED
+[gate-audit2] ok: Linux evidence: HEAD mismatch is BLOCKED
+[gate-audit2] ok: readiness: failures exit 1
+[gate-audit2] ok: readiness: critical skip exits 2
+[gate-audit2] ok: readiness: clean exits 0
+[gate-audit2] ok: readiness: RequireReady blocks explicit BLOCKED
+[gate-audit2] ok: tag: annotated tag at HEAD passes
+[gate-audit2] ok: tag: lightweight tag is rejected
+[gate-audit2] ok: tag: annotated tag at another commit is rejected
+[gate-audit2] ok: publish decision: yanked target fails
+[gate-audit2] ok: publish decision: published but not yanked is skipped
+[gate-audit2] ok: publish decision: absent target is published
+[gate-audit2] ok: include-ignored: aggregate passed/targets
+[gate-audit2] ok: include-ignored: no-result aggregate is zero
+[gate-audit2] ok: include-ignored: failed aggregate is nonzero
+[gate-audit2] ok: web: failures exit 1
+[gate-audit2] ok: web: skip is incomplete by default
+[gate-audit2] ok: web: allow-skip is explicitly non-release
+[gate-audit2] ok: web: no skip is pass
+[gate-audit2] ok: inventory: observed new binary is rejected
+[gate-audit2] ok: inventory: known-only observations pass
+[gate-audit2] ok: wasm budget: exact limit passes
+[gate-audit2] ok: wasm budget: over limit fails
+[gate-audit2] ok: wasm budget: zero-byte artifact fails
+[gate-audit2] ok: wasm budget: non-positive budget fails
+[gate-audit2] ok: wasm budget: web-build joins bundle list for child pwsh
+[gate-audit2] ok: wasm budget: web-build hard-gates only the release profile
+[gate-audit2] ok: wasm budget: dev build reports explicit release-budget skip
+[gate-audit2] ok: wasm budget: parser reads named key
+[gate-audit2] ok: wasm budget script: exact-limit artifact passes
+[gate-audit2] ok: wasm budget script: comma-separated bundle list passes
+[gate-audit2] ok: wasm budget script: over-limit artifact fails
+[gate-audit2] ok: wasm budget script: zero-byte artifact fails
+[gate-audit2] ok: wasm budget script: missing artifact fails
+[gate-audit2] ok: wasm budget script: positional bundle misuse fails closed
+[gate-audit2] ok: scripts: every PowerShell file parses
+[gate-audit2] ok: scripts: non-ASCII files have a UTF-8 BOM
+[gate-audit2] ok: all injected cases
+EXIT=0
+=== test-gate-release-output.ps1 ===
+[test-gate-release-output] ok: normal dev-profile output -> Ok=True
+[test-gate-release-output] ok: DEV stale conclusion -> Ok=False
+[test-gate-release-output] ok: CACHED conclusion -> Ok=False
+[test-gate-release-output] ok: not-releasable conclusion -> Ok=False
+[test-gate-release-output] ok: exit 2 even with GATE OK text -> Ok=False
+[test-gate-release-output] ok: trailing output after GATE OK -> Ok=False
+[test-gate-release-output] ok: 6 cases
+EXIT=0
+=== test-evidence-provenance.ps1 ===
+[test-evidence-provenance] ok: current HEAD + clean tree is release-grade -> ok=True bound=True
+[test-evidence-provenance] ok: old HEAD is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: missing HEAD is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: dirty evidence is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: legacy unbound evidence is allowed only outside release mode -> ok=True bound=False
+[test-evidence-provenance] ok: 5 cases
+EXIT=0
+=== test-release-readiness-a11y.ps1 ===
+[test-release-readiness-a11y] ok: root smoke beats older cross-platform tree -> fresh / a11y-smoke-2026-12-06.log
+[test-release-readiness-a11y] ok: NVDA audio is not machine UIA evidence -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: stale evidence is rejected -> stale / 
+[test-release-readiness-a11y] ok: self-test SKIP does not beat real evidence -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: a11y-named generic log is rejected -> missing / 
+[test-release-readiness-a11y] ok: raw AT-SPI pyatspi tree is accepted -> fresh / a11y-atspi-linux-2026-12-05.log
+[test-release-readiness-a11y] ok: current HEAD + clean tree accepted in release mode -> fresh / a11y-smoke-2026-12-06.log
+[test-release-readiness-a11y] ok: old HEAD rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: missing HEAD rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: dirty evidence rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: legacy unbound evidence remains usable outside release mode -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: 11 cases
+EXIT=0
+=== test-semver-no-tag.ps1 ===
+[test-semver-no-tag] ok: no tag without bootstrap is rejected
+[test-semver-no-tag] ok: Y901_SEMVER_BOOTSTRAP=1 allows first release
+[test-semver-no-tag] ok: -Bootstrap allows first release
+[test-semver-no-tag] ok: 3 cases
+EXIT=0
+=== test-web-smoke-online.ps1 ===
+[web-smoke-online] ok: web-smoke declares -Online
+[web-smoke-online] ok: web-template-smoke declares -Online
+[web-smoke-online] ok: web-smoke cargo commands do not hardcode --offline
+[web-smoke-online] ok: web-template-smoke cargo commands do not hardcode --offline
+[web-smoke-online] ok: web-smoke has explicit default-offline flag
+[web-smoke-online] ok: web-template-smoke has explicit default-offline flag
+[web-smoke-online] ok: web-smoke resolves wasm-bindgen against Cargo.lock
+[web-smoke-online] ok: web-build resolves wasm-bindgen against Cargo.lock
+[web-smoke-online] ok: explicit wasm-bindgen version mismatch is a hard failure
+[web-smoke-online] ok: web-smoke locks ARIA topology recovery assertions
+[web-smoke-online] ok: web-smoke locks same-id IME focus recovery assertions
+[web-smoke-online] ok: web-smoke locks same-id IME installation transaction rollback
+[web-smoke-online] ok: gate forwards -Online to web-smoke
+[web-smoke-online] ok: gate forwards -Online to template smoke
+[web-smoke-online] ok: gate runs this online/offline guard
+[web-smoke-online] ok: gate declares -Online
+[web-smoke-online] ok: online/offline static contract
+EXIT=0
+=== test-doc-numbers-check.ps1 ===
+[mutate] ok: 抓到 非加粗的 passed 漂移（README 构建块）
+[mutate] ok: 抓到 测试目标数漂移
+[mutate] ok: 抓到 表格内的 passed 漂移
+[mutate] ok: 抓到 FRAMEWORK 目标数漂移
+[mutate] ok: 抓到 HANDOFF 当前 Windows 计数漂移
+[mutate] ok: 抓到 HANDOFF 当前 Linux 计数漂移
+[mutate] ok: 抓到 PLAN 当前 include-ignored 计数漂移
+[mutate] ok: 抓到 RELEASE_NOTES 当前 main 计数漂移
+[mutate] ok: 抓到 0.11 发布快照被漂移
+[mutate] ok: 抓到 十六进制基线被当成计数（0x 被吃）
+[mutate] ok: 抓到 词内数字被当成计数（win32 → win**N**）
+[mutate] ok: 抓到 Linux 计数漂移（2019 → 2018）
+[mutate] ok: 抓到 Linux 段被写入 Windows 计数（混写行切段校验）
+[mutate] ok: 抓到 新增的无标记假计数
+[mutate] ok: 14 条变异全部被抓到，且干净状态下不误报
+EXIT=0
+STATIC GATES: PASS

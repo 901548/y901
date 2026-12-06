@@ -9,6 +9,8 @@ use y901_ui::widget::Dimension;
 use y901_ui::{Align, Color, Edges, Flex, FlexItem, Json, Justify, Role, State, UiTree};
 use y901_widgets::style::WidgetStyle;
 use y901_widgets::table::{Table, TableColumn};
+#[cfg(target_arch = "wasm32")]
+use y901_widgets::TextArea;
 use y901_widgets::{Button, TextInput, TextLabel};
 /// 构建演示页面（桌面示例与 wasm 页面共用同一份 UI）。
 pub fn build_demo_page() -> UiTree {
@@ -164,6 +166,52 @@ pub fn build_demo_page() -> UiTree {
     UiTree::new(Box::new(root))
 }
 
+/// **多行 Web IME 代理验收页**：真实 `TextArea` + 单行切换目标。
+///
+/// 单独成页是为了不改动 `interaction.html` 的既有焦点顺序和像素断言；
+/// 页面同时挂一个单行 `TextInput`，用来验证 input/textarea 两种隐藏代理
+/// 在焦点切换时不会串值、串选区或留下可见的 AXTree 节点。
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn build_textarea_demo_page() -> UiTree {
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let note = TextArea::new("note-in")
+        .label("备注")
+        .with_text("第一行\n第二行")
+        .flex_item(FlexItem {
+            width: Dimension::Flex(1.0),
+            height: Dimension::Px(160.0),
+            ..FlexItem::NO_LIMITS
+        });
+    let after = TextInput::new("after-in")
+        .label("切换目标")
+        .with_text("tail")
+        .flex_item(FlexItem::fixed(220.0, 32.0));
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("title", "TextArea 多行 IME 代理")
+                .size(22.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new("hint", "点击备注框，验证换行、全选替换与单行/多行代理切换")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(note))
+        .push(Box::new(after));
+
+    UiTree::new(Box::new(root))
+}
+
 /// **无障碍验收专用页面**：普通演示页 + 一个真正的密码输入框。
 ///
 /// 为什么不在主演示页直接开密码模式：主页面参与整页像素基线，
@@ -196,6 +244,102 @@ pub(crate) fn build_a11y_demo_page() -> UiTree {
         });
     let _ = tree.insert_node("card", 3, Box::new(secret_note));
     tree
+}
+
+/// **表单校验无障碍验收页**：required / invalid / live region / 敏感脱敏。
+///
+/// 独立页面不改变 `a11y.html` 的 Tab 顺序与已有 jsdom/CDP 断言。三个字段分别提供：
+/// - 必填且无效（邮箱）；
+/// - 必填且有效（电话）；
+/// - 必填、无效且敏感（敏感密码）。
+///
+/// 末尾的小表格让 `aria-activedescendant` 继续穿过 `role="none"` 内容包装层，
+/// 用于确认真实 Chrome AXTree 的语义节点数量、角色和活动后代没有被包装层破坏。
+#[cfg(all(target_arch = "wasm32", feature = "a11y"))]
+pub(crate) fn build_a11y_form_demo_page() -> UiTree {
+    use y901_widgets::{FormField, Table, TableColumn};
+
+    const SENSITIVE_SECRET: &str = "SENSITIVE_FORM_SECRET_901";
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let email = FormField::new("form.email")
+        .label("邮箱")
+        .required(true)
+        .error("请输入邮箱")
+        .child(
+            TextInput::new("form.email.input")
+                .placeholder("name@example.com")
+                .widget_style(WidgetStyle::input_field(&theme))
+                .flex_item(FlexItem::fill()),
+        );
+    let phone = FormField::new("form.phone")
+        .label("电话")
+        .required(true)
+        .child(
+            TextInput::new("form.phone.input")
+                .with_text("13800138000")
+                .widget_style(WidgetStyle::input_field(&theme))
+                .flex_item(FlexItem::fill()),
+        );
+    let password = FormField::new("form.password")
+        .label("敏感密码")
+        .required(true)
+        .error("敏感字段校验失败")
+        .child(
+            TextInput::new("form.password.input")
+                .password(true)
+                .with_text(SENSITIVE_SECRET)
+                .widget_style(WidgetStyle::input_field(&theme))
+                .flex_item(FlexItem::fill()),
+        );
+
+    let summary = Table::new("form-summary")
+        .label("校验结果")
+        .column(TableColumn::flex("字段"))
+        .column(TableColumn::flex("状态"))
+        .row(vec!["邮箱".into(), "必填 / 无效".into()])
+        .row(vec!["电话".into(), "必填 / 有效".into()])
+        .row(vec!["敏感密码".into(), "必填 / 脱敏".into()])
+        .selected(Some(0))
+        .flex_item(FlexItem::height(32.0 + 3.0 * 28.0));
+
+    let card = Flex::column("form-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(20.0))
+        .gap(10.0)
+        .push(Box::new(email))
+        .push(Box::new(phone))
+        .push(Box::new(password));
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(20.0))
+        .gap(12.0)
+        .push(Box::new(
+            TextLabel::new("title", "表单校验无障碍验收")
+                .size(22.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new(
+                "hint",
+                "依次聚焦邮箱 / 电话 / 敏感密码，检查 IME 焦点代理与 live region",
+            )
+            .size(13.0)
+            .color(muted),
+        ))
+        .push(Box::new(card))
+        .push(Box::new(summary));
+
+    UiTree::new(Box::new(root))
 }
 
 /// **WebGL2 多纹理批次验收页**：同一实例流里交替出现图集填充与两张图片。

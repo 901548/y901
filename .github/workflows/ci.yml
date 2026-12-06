@@ -47,6 +47,44 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      # web-smoke.ps1 按主 Cargo.lock 需要 0.2.129；模板 Cargo.lock 需要
+      # 0.2.130。两个版本都装，并在 gate 跑模板 smoke 时临时切换。
+      - name: Install wasm-bindgen CLI 0.2.129 (workspace)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Save wasm-bindgen 0.2.129 for workspace smoke
+        shell: pwsh
+        run: |
+          $source = (Get-Command wasm-bindgen -ErrorAction Stop).Source
+          $version = ((& $source --version 2>&1) -join '').Trim()
+          if ($version -ne 'wasm-bindgen 0.2.129') { throw "expected wasm-bindgen 0.2.129, got '$version'" }
+          $bindgen = Join-Path $env:RUNNER_TEMP 'wasm-bindgen-0.2.129.exe'
+          Copy-Item -LiteralPath $source -Destination $bindgen -Force
+          "WASM_BINDGEN=$bindgen" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Install wasm-bindgen CLI 0.2.130 (developer template)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      - name: Save wasm-bindgen 0.2.130 for template smoke
+        shell: pwsh
+        run: |
+          $source = (Get-Command wasm-bindgen -ErrorAction Stop).Source
+          $version = ((& $source --version 2>&1) -join '').Trim()
+          if ($version -ne 'wasm-bindgen 0.2.130') { throw "expected wasm-bindgen 0.2.130, got '$version'" }
+          $bindgen = Join-Path $env:RUNNER_TEMP 'wasm-bindgen-0.2.130.exe'
+          Copy-Item -LiteralPath $source -Destination $bindgen -Force
+          "Y901_TEMPLATE_WASM_BINDGEN=$bindgen" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      # web-template-smoke.ps1 对独立模板使用 --offline；先在线填充模板的
+      # Cargo.lock 依赖，否则干净 runner 上会在门禁里假红。
+      - name: Fetch developer-template dependencies
+        shell: pwsh
+        run: cargo fetch --manifest-path templates/y901-app/Cargo.toml
+      # web-smoke.ps1 目前对主 workspace 也使用 --offline；先在 CI 的干净
+      # runner 上按 wasm target 预热依赖，避免把“没缓存”误读成 Web 回归。
+      - name: Fetch wasm dependencies for web smoke
+        shell: pwsh
+        run: cargo fetch --workspace --target wasm32-unknown-unknown
       # -SkipGpu：GitHub 的 windows runner 是虚拟机、没有 GPU，D3D 探针会 SKIP。
       # gate 默认不容忍 SKIP（"没跑"不能算"通过"），所以这里显式放行，并在日志里留痕。
       # 退出码：0 = GATE OK；2 = 「通过但不可发布」（这里有 SKIP，属 CI 的预期上限）。
@@ -54,13 +92,45 @@ jobs:
       - name: gate.ps1
         shell: pwsh
         run: |
-          ./scripts/gate.ps1 -Online -SkipGpu
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          ./scripts/gate.ps1 -Online -SkipGpu -WebSmoke 2>&1 | Tee-Object -FilePath target/gate.log
           $code = $LASTEXITCODE
-          if ($code -eq 2) {
-            Write-Host "::notice::gate: 通过但不可发布（无 GPU 导致的 SKIP）；CI 判定成功"
+          $lines = @(
+            (Get-Content target/gate.log -Raw) -split "`r?`n" |
+              ForEach-Object { $_.Trim() } |
+              Where-Object { $_ -ne '' }
+          )
+          $final = if ($lines.Count -gt 0) { $lines[$lines.Count - 1] } else { '' }
+          if ($code -eq 2 -and $final -match '^GATE NOT RELEASABLE \(SKIP GPU: [1-9][0-9]* tests\)$') {
+            Write-Host "::notice::gate: 仅 GPU SKIP，结论 $final；CI 判定成功但不可发布"
             exit 0
           }
+          if ($code -eq 2) {
+            Write-Host "::error::gate 不可发布且不是单一 GPU SKIP：$final"
+            exit 2
+          }
+          if ($code -eq 0 -and $final -ne 'GATE OK') {
+            Write-Host "::error::gate 成功退出但不是严格 GATE OK：$final"
+            exit 1
+          }
           exit $code
+      # 默认门禁不启用 `shaping` feature；这里单独编译并跑 Windows 自研字形引擎
+      # 与 D3D11 shaped 布局单测，避免 "复杂文本" 只在 Linux/Web 上被验证。
+      - name: Windows shaping feature (build + unit tests + clippy)
+        shell: pwsh
+        run: |
+          cargo test -p y901-backend-win32 --features shaping --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p y901-shell --features shaping --test shaped_text_label
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p y901-shell --features shaping --test text_m1_matrix
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy -p y901-backend-win32 -p y901-shell --features y901-backend-win32/shaping,y901-shell/shaping --all-targets -- -D warnings
+      - name: Developer kit template (native + wasm)
+        shell: pwsh
+        run: ./scripts/check-template.ps1 -Online -SelfTest
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-template-target-windows
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
@@ -80,18 +150,29 @@ jobs:
       - name: Install X11 test deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth xdotool fonts-noto-core fonts-noto-color-emoji
       - name: Install Rust 1.92
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.92.0"
           components: clippy
+          # scripts/check-template.sh also checks the browser-facing crate on
+          # the Linux runner, so the wasm target must be present here too.
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: linux-verify.sh
         run: bash scripts/linux-verify.sh
         env:
           # 空 = 联网（CI 没有本地 cargo 缓存）
           CARGO_FLAGS: ""
+      - name: Developer kit template (native + wasm)
+        run: bash scripts/check-template.sh
+        env:
+          # CI runners start without a cargo registry cache.
+          Y901_ONLINE: "1"
+          SELF_TEST: "1"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-template-target
       - name: Upload log on failure
         if: failure()
         uses: actions/upload-artifact@v7
@@ -146,15 +227,27 @@ jobs:
       # `shaping` 是可选 feature（默认构建仍走 cell 路径，像素基线不变），
       # 所以必须有独立 job 真正编译并跑它，否则"支持复杂文本"只是注释里的承诺。
       - name: cargo test -p y901-render --features shaping
-        run: cargo test -p y901-render --features shaping --lib
+        run: cargo test -p y901-render --features shaping --lib --tests
+      # 控件层与真实 SoftBackend 的 shaped 折行/量画一致性也必须进 CI；
+      # 只测 render 层会漏掉 "布局量出的行数 != 实际绘制行数" 这类问题。
+      - name: shaped RichText / Label widgets
+        run: |
+          cargo test -p y901-widgets --test rich_text_wrap
+          cargo test -p y901-shell --features shaping --test shaped_text_label
       # 零 C 守卫在 feature 打开时也要成立：rustybuzz 是纯 Rust，但它的依赖树必须复核。
       - name: zero-C guard under shaping feature
         run: |
-          cargo tree -p y901-render --features shaping --prefix none --no-dedupe \
-            | sort -u > /tmp/shaping-tree.txt
-          if grep -Eq '(^|[[:space:]])(cc|cmake|bindgen|ring|openssl-sys|harfbuzz-sys|freetype-sys)([[:space:]]|$)' /tmp/shaping-tree.txt; then
+          set -euo pipefail
+          # With `pipefail`, a failed `cargo tree` cannot be mistaken for an
+          # empty (and therefore "clean") dependency list.
+          if ! cargo tree -p y901-render --features shaping --prefix none --no-dedupe \
+            | sort -u > /tmp/shaping-tree.txt; then
+            echo "::error::cargo tree failed; zero-C dependency proof is unavailable"
+            exit 1
+          fi
+          if grep -Eq '(^|[[:space:]])(cc|cmake|bindgen|ring|openssl-sys|harfbuzz-sys|freetype-sys|libz-sys|libpng-sys|zlib-ng-sys|zlib-sys)([[:space:]]|$)' /tmp/shaping-tree.txt; then
             echo "::error::shaping 依赖树里出现 C/C++ 构建依赖"
-            grep -E '(^|[[:space:]])(cc|cmake|bindgen)([[:space:]]|$)' /tmp/shaping-tree.txt
+            grep -E '(^|[[:space:]])(cc|cmake|bindgen|libz-sys|libpng-sys|zlib-ng-sys|zlib-sys)([[:space:]]|$)' /tmp/shaping-tree.txt
             exit 1
           fi
           echo "shaping 依赖树无 C/C++ 构建依赖"
@@ -185,6 +278,7 @@ jobs:
       - name: zero-C guard
         shell: bash
         run: |
+          set -euo pipefail
           cargo tree -p y901-a11y --features ${{ matrix.feature }} --prefix none --no-dedupe \
             | sort -u > /tmp/a11y-tree.txt
           if grep -Eq '(^|[[:space:]])(cc|cmake|bindgen|ring|openssl-sys|harfbuzz-sys|freetype-sys)([[:space:]]|$)' /tmp/a11y-tree.txt; then
@@ -252,6 +346,9 @@ jobs:
           fetch-depth: 0
       - name: check-semver-bump.ps1
         shell: pwsh
+        env:
+          # 与 semver-checks 共用同一显式 bootstrap；无 tag 时不再静默跳过。
+          Y901_SEMVER_BOOTSTRAP: ${{ vars.Y901_SEMVER_BOOTSTRAP }}
         run: ./scripts/check-semver-bump.ps1
 
   semver-checks:
@@ -271,17 +368,48 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.49.0
-      # 基线是最近 tag（分支保护里 tag 与发布内容一致）。
-      # 0.x 的约定是"破坏性变更升 minor"，所以 semver-checks 失败时再跑一次
-      # check-semver-bump：只要版本确实升了 minor/major，本 job 判为预期失败（记 notice）。
-      # 版本仍是 patch 却报破坏性变更 → 真正失败（这正是历史上 v0.2.1 踩过的坑）。
+      # semver-checks 是事实来源：失败就是失败，不再回退到
+      # check-semver-bump.ps1（那会把网络/基线/编译错误洗成绿）。
+      # 首次发布且没有 v* tag 时，只有仓库变量 Y901_SEMVER_BOOTSTRAP=1
+      # 才允许显式 bootstrap；日志会留下 warning 供审计。
       - name: cargo semver-checks
+        env:
+          Y901_SEMVER_BOOTSTRAP: ${{ vars.Y901_SEMVER_BOOTSTRAP }}
         run: |
-          baseline="$(git describe --tags --abbrev=0 --match 'v[0-9]*')"
+          set -euo pipefail
+          baseline="$(git describe --tags --abbrev=0 --match 'v[0-9]*' || true)"
+          if [ -z "$baseline" ]; then
+            if [ "${Y901_SEMVER_BOOTSTRAP:-}" = "1" ]; then
+              echo "::warning::semver bootstrap: no v* baseline tag; explicitly allowed by Y901_SEMVER_BOOTSTRAP=1"
+              exit 0
+            fi
+            echo "::error::semver-checks cannot run: no v* baseline tag; set repository variable Y901_SEMVER_BOOTSTRAP=1 only for an audited first release"
+            exit 1
+          fi
           echo "baseline=$baseline"
           # **排除新增 crate**：它们在上一个 tag 里不存在，无从比较（会报 "crate not found"）。
-          if cargo semver-checks check-release --workspace --exclude y901-a11y --baseline-rev "$baseline"; then
-            exit 0
-          fi
-          echo "::warning::semver-checks 报告破坏性变更，检查版本号是否已升 minor/major"
-          pwsh -NoProfile -File ./scripts/check-semver-bump.ps1
+          cargo semver-checks check-release --workspace --exclude y901-a11y --baseline-rev "$baseline"
+
+  wasm-shaping-bundle:
+    name: wasm shaping bundle (web-build + independent budget)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.92 + wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen CLI 0.2.129
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Build www/pkg-shaping and check bundle budget
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-wasm-shaping-target
+        run: ./scripts/web-build.ps1 -Profile release -Shaping -Online
+      - name: Independently re-check bundle budgets
+        shell: pwsh
+        run: ./scripts/check-wasm-budgets.ps1 -RequiredBundle default,shaping

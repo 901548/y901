@@ -1,0 +1,4 @@
+# rustfmt --edition 2021 --check crates/y901-widgets/tests/text_m1_property.rs crates/y901-widgets/tests/text_perf_audit.rs
+scoped_rustfmt_exit=0
+# cargo fmt --all -- --check
+workspace_fmt_exit=0

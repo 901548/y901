@@ -1,0 +1,10 @@
+[template] native host check
+    Checking y901-widgets v0.11.0 (/mnt/f/Y901/crates/y901-widgets)
+    Checking y901-shell v0.11.0 (/mnt/f/Y901/crates/y901-shell)
+    Checking y901 v0.11.0 (/mnt/f/Y901/crates/y901)
+    Checking y901-app-template v0.1.0 (/mnt/f/Y901/templates/y901-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 56.20s
+[template] skipped: wasm32 check (SKIP_WASM=1)
+[template] self-test: broken-manifest failed as expected
+[template] self-test: missing-lock failed as expected
+[template] OK

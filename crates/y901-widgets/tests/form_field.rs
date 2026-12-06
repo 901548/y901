@@ -1,13 +1,17 @@
 //! FormField 包装控件的行为契约。
 
 use y901_a11y::accesskit::{Invalid as AkInvalid, Role as AkRole};
+use y901_a11y::aria::SENSITIVE_VALUE_PLACEHOLDER;
 use y901_a11y::{to_aria_tree, to_tree_update_with_map};
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
     Color, Constraints, EventCtx, EventResult, Flex, Json, MouseButton, Pos, Rect, RenderCtx, Role,
     Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
 };
-use y901_widgets::{FormField, TextInput};
+use y901_widgets::{FormField, TextArea, TextInput};
+
+const SENSITIVE_FORM_ERROR_901: &str = "SENSITIVE_FORM_ERROR_901";
+const SNAPSHOT_REDACTED_PLACEHOLDER: &str = "<redacted>";
 
 struct Mono;
 
@@ -67,6 +71,57 @@ impl RenderCtx for Recorder {
     fn push_clip(&mut self, _rect: Rect) {}
 
     fn pop_clip(&mut self) {}
+}
+
+/// 一个永远关闭的包装节点，用来验证语义目标不会穿透关闭子树。
+struct ClosedSubtree {
+    id: String,
+    child: Box<dyn Widget>,
+    rect: Rect,
+}
+
+impl ClosedSubtree {
+    fn new(id: &str, child: impl Widget + 'static) -> Self {
+        Self {
+            id: id.to_string(),
+            child: Box::new(child),
+            rect: Rect::ZERO,
+        }
+    }
+}
+
+impl Widget for ClosedSubtree {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn is_open(&self) -> bool {
+        false
+    }
+
+    fn children(&self) -> &[Box<dyn Widget>] {
+        std::slice::from_ref(&self.child)
+    }
+
+    fn measure(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        cache: &mut LayoutCache,
+    ) -> Size {
+        self.child.measure(metrics, constraints, cache)
+    }
+
+    fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+        self.rect = rect;
+        self.child.arrange(rect, metrics, cache);
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
 }
 
 fn measure_arrange(field: &mut FormField, width: f32, cache: &mut LayoutCache) -> (Size, Rect) {
@@ -302,6 +357,113 @@ fn clicking_label_focuses_first_focusable_descendant() {
 }
 
 #[test]
+fn validation_state_and_focus_target_are_readable_for_controllers() {
+    let mut field = FormField::new("state")
+        .label("状态")
+        .required(true)
+        .help_text("帮助")
+        .error("错误")
+        .child(TextInput::new("state.input"));
+    assert!(field.is_required());
+    assert!(field.is_invalid());
+    assert_eq!(field.error_text(), Some("错误"));
+    assert_eq!(field.focus_target(), Some("state.input"));
+
+    field.set_invalid(false);
+    assert!(!field.is_invalid());
+    assert_eq!(
+        field.error_text(),
+        Some("错误"),
+        "隐藏错误不应丢失后续可恢复的文案"
+    );
+
+    field.clear_error();
+    assert_eq!(field.error_text(), None);
+    field.set_error(" \t\n ");
+    assert!(!field.is_invalid(), "仅空白错误文案不得打开无效态");
+    assert_eq!(field.error_text(), None);
+    assert_eq!(field.focus_target(), Some("state.input"));
+
+    let disabled = FormField::new("disabled")
+        .label("禁用")
+        .child(TextInput::new("disabled.input").disabled(true));
+    assert_eq!(
+        disabled.focus_target(),
+        None,
+        "禁用输入框不能作为字段焦点目标"
+    );
+}
+
+#[test]
+fn semantics_target_skips_closed_subtrees() {
+    let field = FormField::new("form.conditional").label("条件字段").child(
+        Flex::column("conditional.branch")
+            .push(Box::new(ClosedSubtree::new(
+                "conditional.closed",
+                TextInput::new("conditional.closed.input"),
+            )))
+            .push(Box::new(TextInput::new("conditional.open.input"))),
+    );
+    assert_eq!(
+        field.focus_target(),
+        Some("conditional.open.input"),
+        "焦点目标也必须跳过关闭子树"
+    );
+
+    let mut tree = UiTree::new(Box::new(field));
+    tree.layout(Size::new(360.0, 200.0), &Mono);
+    let snapshot = tree.snapshot();
+
+    let open = snapshot
+        .find("conditional.open.input")
+        .expect("打开输入框必须在语义树里");
+    assert_eq!(
+        open.semantics.label, "条件字段",
+        "字段语义应落在打开且可聚焦的输入框上"
+    );
+    let closed = snapshot
+        .find("conditional.closed.input")
+        .expect("关闭子树里的输入框仍在节点树里");
+    assert!(
+        closed.semantics.label.is_empty(),
+        "字段语义不得落到关闭子树的后代上"
+    );
+}
+
+#[test]
+fn semantics_target_keeps_disabled_control_but_focus_target_skips_it() {
+    let field = FormField::new("form.disabled").label("禁用字段").child(
+        Flex::column("disabled.branch")
+            .push(Box::new(TextInput::new("disabled.input").disabled(true)))
+            .push(Box::new(TextInput::new("after.disabled.input"))),
+    );
+    assert_eq!(
+        field.focus_target(),
+        Some("after.disabled.input"),
+        "焦点目标必须跳过禁用控件"
+    );
+
+    let mut tree = UiTree::new(Box::new(field));
+    tree.layout(Size::new(360.0, 200.0), &Mono);
+    let snapshot = tree.snapshot();
+
+    let disabled = snapshot
+        .find("disabled.input")
+        .expect("禁用输入框必须在语义树里");
+    assert_eq!(
+        disabled.semantics.label, "禁用字段",
+        "禁用控件仍应保留字段名和校验语义"
+    );
+    let after = snapshot
+        .find("after.disabled.input")
+        .expect("后续输入框必须在语义树里");
+    assert!(
+        after.semantics.label.is_empty(),
+        "禁用控件仍是语义目标时，后续控件不应截获字段名"
+    );
+}
+
+#[test]
 fn child_semantics_receive_field_metadata_in_a11y_tree() {
     let field = FormField::new("form.email")
         .label("邮箱")
@@ -408,6 +570,167 @@ fn child_semantics_receive_field_metadata_in_a11y_tree() {
         assert_eq!(node.semantics.required, None);
         assert_eq!(node.semantics.invalid, None);
     }
+}
+
+#[test]
+fn password_text_input_receives_form_field_label_and_masks_value() {
+    let secret = "correct horse battery staple";
+    let field = FormField::new("form.password").label("密码").child(
+        TextInput::new("form.password.input")
+            .password(true)
+            .with_text(secret),
+    );
+    let mut tree = UiTree::new(Box::new(field));
+    tree.layout(Size::new(360.0, 200.0), &Mono);
+
+    let snapshot = tree.snapshot();
+    let input = snapshot
+        .find("form.password.input")
+        .expect("密码输入框必须在语义树里");
+    assert_eq!(input.semantics.label, "密码");
+    assert!(input.semantics.sensitive);
+    assert!(
+        !format!("{:?}", input.semantics).contains(secret),
+        "密码输入框语义不能暴露原文"
+    );
+
+    let aria = to_aria_tree(&snapshot).expect("ARIA 镜像");
+    let aria_input = aria
+        .children
+        .iter()
+        .find(|node| node.role == "textbox")
+        .expect("ARIA 树里应有密码输入框");
+    assert_eq!(aria_input.attr("aria-label"), Some("密码"));
+}
+
+#[test]
+fn password_text_area_receives_form_field_label_and_masks_value() {
+    let secret = "correct horse battery staple";
+    let field = FormField::new("form.secret-notes").label("敏感备注").child(
+        TextArea::new("form.secret-notes.input")
+            .password(true)
+            .with_text(secret),
+    );
+    let mut tree = UiTree::new(Box::new(field));
+    tree.layout(Size::new(360.0, 240.0), &Mono);
+
+    let snapshot = tree.snapshot();
+    let input = snapshot
+        .find("form.secret-notes.input")
+        .expect("敏感多行输入框必须在语义树里");
+    assert_eq!(input.semantics.label, "敏感备注");
+    assert!(input.semantics.sensitive);
+    assert!(
+        !format!("{:?}", input.semantics).contains(secret),
+        "敏感多行输入框语义不能暴露原文"
+    );
+}
+
+fn assert_sensitive_form_field_group(
+    field: FormField,
+    group_id: &str,
+    input_id: &str,
+    label: &str,
+) {
+    assert_eq!(field.role(), Role::FORM_FIELD);
+    assert!(
+        field.semantics().sensitive,
+        "外层 FormField group 必须继承密码子控件的 sensitive"
+    );
+
+    let mut tree = UiTree::new(Box::new(field));
+    tree.layout(Size::new(360.0, 260.0), &Mono);
+    let snapshot = tree.snapshot();
+
+    let group = snapshot
+        .find(group_id)
+        .expect("FormField group 必须在语义树里");
+    assert_eq!(group.role, Role::FORM_FIELD);
+    assert!(group.semantics.sensitive, "group 语义必须标记敏感");
+    assert_eq!(group.semantics.required, Some(true));
+    assert_eq!(group.semantics.invalid, Some(true));
+
+    let input = snapshot.find(input_id).expect("密码输入框必须在语义树里");
+    assert_eq!(input.semantics.label, label);
+    assert_eq!(input.semantics.required, Some(true));
+    assert_eq!(input.semantics.invalid, Some(true));
+    assert!(input.semantics.sensitive);
+
+    let snapshot_json = tree.snapshot_json();
+    let group_json = find_json(&snapshot_json, group_id).expect("RPC 快照里应有 FormField group");
+    let description = group_json
+        .get("description")
+        .and_then(Json::as_str)
+        .expect("RPC 快照应暴露 group description");
+    assert_eq!(
+        description, SNAPSHOT_REDACTED_PLACEHOLDER,
+        "RPC 快照必须使用固定占位，而不是回传敏感错误文案"
+    );
+    assert!(!description.contains(SENSITIVE_FORM_ERROR_901));
+
+    let props = group_json.get("props").expect("RPC 快照应暴露 group props");
+    assert!(
+        props.get("error").is_none(),
+        "group props 不得含原始 error：{}",
+        props.dump()
+    );
+    assert!(!props.dump().contains(SENSITIVE_FORM_ERROR_901));
+
+    let (update, _map) = to_tree_update_with_map(tree.snapshot());
+    let ak_group = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == AkRole::Group)
+        .map(|(_, node)| node)
+        .expect("FormField 应映射为 AccessKit Group");
+    assert_eq!(
+        ak_group.description(),
+        Some(SENSITIVE_VALUE_PLACEHOLDER),
+        "AccessKit group description 必须固定脱敏"
+    );
+
+    let aria = to_aria_tree(&snapshot).expect("ARIA 镜像");
+    assert_eq!(aria.role, "group");
+    assert_eq!(
+        aria.attr("aria-description"),
+        Some(SENSITIVE_VALUE_PLACEHOLDER),
+        "ARIA group 描述必须固定脱敏"
+    );
+}
+
+#[test]
+fn sensitive_password_text_input_group_semantics_are_redacted() {
+    let field = FormField::new("form.password")
+        .label("密码")
+        .required(true)
+        .help_text("用于登录")
+        .error(SENSITIVE_FORM_ERROR_901)
+        .child(
+            TextInput::new("form.password.input")
+                .password(true)
+                .with_text("hunter2"),
+        );
+    assert_sensitive_form_field_group(field, "form.password", "form.password.input", "密码");
+}
+
+#[test]
+fn sensitive_password_text_area_group_semantics_are_redacted() {
+    let field = FormField::new("form.secret-notes")
+        .label("敏感备注")
+        .required(true)
+        .help_text("用于补充说明")
+        .error(SENSITIVE_FORM_ERROR_901)
+        .child(
+            TextArea::new("form.secret-notes.input")
+                .password(true)
+                .with_text("hunter2"),
+        );
+    assert_sensitive_form_field_group(
+        field,
+        "form.secret-notes",
+        "form.secret-notes.input",
+        "敏感备注",
+    );
 }
 
 fn find_json<'a>(node: &'a Json, id: &str) -> Option<&'a Json> {

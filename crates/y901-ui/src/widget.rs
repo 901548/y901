@@ -8,6 +8,22 @@ use crate::color::{Color, TextStyle};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Edges, Pos, Rect, Size};
 
+/// 文本行的基础方向。
+///
+/// `Auto` 保持历史行为：由后端按文本内容自行判定。显式方向用于让调用方
+/// 把一个只含中性标点的样式片段放进 RTL/LTR 上下文中 shaping 与绘制，
+/// 例如 RTL 段落里的 `()`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDirection {
+    /// 由文本内容自动判定（默认、兼容旧像素行为）。
+    #[default]
+    Auto,
+    /// 强制从左到右。
+    Ltr,
+    /// 强制从右到左。
+    Rtl,
+}
+
 /// 一个"请求挂浮层"的工厂：组件在事件里只提交工厂，
 /// 真正构建 + 挂载由框架在 `finish_dispatch` 统一做。
 ///
@@ -485,10 +501,101 @@ impl Constraints {
     }
 }
 
+/// shaped 行中的一个逻辑光标停靠点。
+///
+/// `offset` 是相对传入文本的字节偏移（落在 grapheme cluster 边界），
+/// `x` 是相对行首的视觉 X。bidi 行的 X 不随逻辑偏移单调变化，调用方
+/// 反查时必须线性扫描。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextCaret {
+    /// 相对传入文本的字节偏移。
+    pub offset: usize,
+    /// 相对行首的视觉 X。
+    pub x: f32,
+}
+
+/// 一段文本的 shaped 行结果。
+///
+/// 默认后端返回 `None`，继续走逐字符 cell 契约；支持 shaping 的后端可以
+/// 返回真实推进宽度与光标表，让多行控件在折行、命中和选区上共用同一份
+/// 排版结果。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapedLineMetrics {
+    /// shaped 后的整行推进宽度。
+    pub width: f32,
+    /// 逻辑字节偏移 → 视觉 X（按字节升序，含 `0` 与文本末尾）。
+    pub carets: Vec<TextCaret>,
+}
+
 /// 文本度量：布局阶段需要的全部字体信息。
 pub trait TextMetrics {
     /// 单行文本的墨迹外框尺寸。
     fn measure_text(&self, text: &str, style: &TextStyle) -> Size;
+    /// 返回一段文本的 shaped 行结果；`None` = 该后端/这段文本继续走
+    /// 逐字符 cell 契约。
+    ///
+    /// 复杂脚本、RTL 与组合记号不能靠"前面所有字符宽度之和"推导光标，
+    /// 控件应优先消费本方法。默认实现返回 `None`，保持所有既有后端的
+    /// 行为与像素基线不变。
+    fn shaped_line(&self, _text: &str, _style: &TextStyle) -> Option<ShapedLineMetrics> {
+        None
+    }
+    /// 按指定基础方向返回 shaped 行结果。
+    ///
+    /// 默认实现只在 [`TextDirection::Auto`] 时转调 [`TextMetrics::shaped_line`]，
+    /// 显式方向返回 `None`，让不支持方向化 shaping 的后端继续走兼容度量路径。
+    /// 支持 shaping 的后端应覆盖本方法，并对显式方向绕过“是否复杂脚本”的
+    /// 启发式判断。
+    fn shaped_line_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineMetrics> {
+        match direction {
+            TextDirection::Auto => self.shaped_line(text, style),
+            TextDirection::Ltr | TextDirection::Rtl => None,
+        }
+    }
+    /// 单行文本中逻辑字节偏移 `offset` 对应的行内光标 X。
+    ///
+    /// 默认实现按字符顺序累加 [`TextMetrics::measure_text`] 的单字宽度，
+    /// 与历史行为一致。支持 shaping 的后端必须覆盖它：RTL、连字与
+    /// 印度语系重排后，逻辑偏移不再对应"前面所有字符宽度之和"。
+    ///
+    /// `offset` 必须是 `text` 的合法字符边界；调用方一般已吸附到
+    /// grapheme cluster 边界。
+    fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
+        let offset = char_boundary_at_or_before(text, offset);
+        let mut x = 0.0;
+        let mut buf = [0u8; 4];
+        for ch in text[..offset].chars() {
+            x += self.measure_text(ch.encode_utf8(&mut buf), style).w;
+        }
+        x
+    }
+
+    /// 行内光标 X 反推最近的逻辑字节偏移。
+    ///
+    /// 默认实现逐字符扫描并取物理距离最近的边界（平局取前一个）。
+    /// shaped 后端应覆盖为 shaped 光标表查表：bidi 行的 X 通常不随
+    /// 逻辑偏移单调，不能二分。
+    fn caret_offset(&self, text: &str, x: f32, style: &TextStyle) -> usize {
+        let mut best = 0;
+        let mut best_dist = x.abs();
+        let mut pen = 0.0;
+        let mut buf = [0u8; 4];
+        for (idx, ch) in text.char_indices() {
+            pen += self.measure_text(ch.encode_utf8(&mut buf), style).w;
+            let boundary = idx + ch.len_utf8();
+            let dist = (x - pen).abs();
+            if dist < best_dist {
+                best = boundary;
+                best_dist = dist;
+            }
+        }
+        best
+    }
     /// 行高（基线间距）。
     ///
     /// **这是行距，不是墨迹深度**：它等于 1em 字身框（`round(px)`）。
@@ -532,6 +639,15 @@ pub trait TextMetrics {
             .fold(0.0f32, f32::max);
         Size::new(w, line_h * lines.len() as f32)
     }
+}
+
+/// 把任意字节偏移向下吸附到合法 UTF-8 字符边界。
+fn char_boundary_at_or_before(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 /// 墨迹边距的唯一算法：`max(ink_depth − line_height, 2px)`，上限一行。
@@ -691,6 +807,22 @@ pub trait RenderCtx: TextMetrics {
 
     /// 在 `origin`（左上角）画一行文本，返回前进宽度。
     fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32;
+
+    /// 按指定基础方向绘制一行文本，返回前进宽度。
+    ///
+    /// [`TextDirection::Auto`] 必须逐像素保持 [`RenderCtx::draw_text`] 的旧行为。
+    /// 不支持方向化 shaping 的后端可以沿用默认实现；支持 shaping 的后端应
+    /// 对显式方向强制走 shaped 路径。
+    fn draw_text_directional(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        let _ = direction;
+        self.draw_text(origin, text, style)
+    }
 
     /// 绘制单个字符，返回实际占用宽度（像素）。
     ///
@@ -1331,6 +1463,59 @@ impl ActionSpec {
         Ok(())
     }
 
+    /// 按**严格外部调用契约**校验并规范化 `args`。
+    ///
+    /// 与 [`Self::validate_args`] 的区别：
+    /// - 无参动作只接受 `null` 或空对象，不接受任何夹带字段；
+    /// - 带参动作只接受 `args` 中恰好一个键，且必须是声明的参数名；
+    /// - 所有数值递归检查有限性，拒绝 `NaN` / `±Infinity`；
+    /// - 返回只含声明参数的规范化对象，调用方不应再原样透传未校验的输入。
+    ///
+    /// 这个方法面向调试网关、无障碍 DOM 动作等“外部工具可以构造任意 JSON”的
+    /// 入口。控件内部的复合动作仍可使用宽松的 [`Self::validate_args`]。
+    pub fn validated_args(&self, args: &crate::json::Json) -> Result<crate::json::Json, String> {
+        use crate::json::Json;
+
+        if !args.is_finite() {
+            return Err(format!("action {:?} 的参数包含非有限数值", self.name));
+        }
+        let empty = match args {
+            Json::Null => true,
+            Json::Obj(fields) => fields.is_empty(),
+            _ => false,
+        };
+        if self.input == InputKind::None {
+            return if empty {
+                Ok(Json::obj())
+            } else {
+                Err(format!("action {:?} 不接受参数", self.name))
+            };
+        }
+        if empty {
+            return Err(format!(
+                "action {:?} 缺少 {} 参数 {:?}",
+                self.name,
+                self.input.json_type_name(),
+                self.arg_name()
+            ));
+        }
+        let Json::Obj(fields) = args else {
+            return Err(format!("action {:?} 的参数必须是 JSON 对象", self.name));
+        };
+        let arg_name = self.arg_name();
+        if fields.len() != 1 || fields.first().map(|(key, _)| key.as_str()) != Some(arg_name) {
+            return Err(format!(
+                "action {:?} 只接受参数 {:?}，不能夹带其它字段",
+                self.name, arg_name
+            ));
+        }
+        self.validate_args(args)?;
+        let value = args
+            .get(arg_name)
+            .expect("validated_args 已确认声明的参数键存在");
+        Ok(Json::obj().set(arg_name, value.clone()))
+    }
+
     /// 语义树里的紧凑表示：`{"name":"click","input":"none"}`。
     ///
     /// `arg_name` 为 `Some` 时额外输出 `"arg"` 字段（外部工具据此知道参数名）；
@@ -1368,10 +1553,15 @@ fn json_type_name(value: &crate::json::Json) -> &'static str {
 ///
 /// `#[non_exhaustive]`：语义字段只会增加（a11y 需求会陆续补），
 /// 不允许下游用结构体字面量构造，否则每加一个字段都是破坏性变更。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Semantics {
     /// 给人和外部工具看的文字标签。
+    ///
+    /// **契约：label 是静态元数据**（字段名、按钮名、菜单项名），不得拼接
+    /// 用户输入或密码；敏感载荷应放在 [`Self::value`] / [`Self::description`]，
+    /// 这两个字段会在 `sensitive` 节点上自动脱敏。若业务确实需要动态内容，
+    /// 必须由业务层先脱敏再写入 label。
     pub label: String,
     /// 当前值的字符串形式（外部工具直接消费，不做类型推断）。
     pub value: String,
@@ -1391,7 +1581,10 @@ pub struct Semantics {
     pub disabled: bool,
     /// 是否对外部开放（网关据此过滤，false 的节点外部不可见也不可操作）。
     pub exposed_to_ai: bool,
-    /// 是否敏感（网关返回 JSON 时把 value 打码）。
+    /// 是否敏感（网关返回 JSON 时把 value / description / state / props 打码）。
+    ///
+    /// label 不参与打码，因为它被定义为稳定字段名；这也保证读屏器仍能播报
+    /// “密码”“令牌”等字段语义。动态用户数据不得写入 label（见其文档）。
     pub sensitive: bool,
     /// 是否持有键盘焦点。**框架拥有**：由 `UiTree::focus_path` 注入，
     /// 组件不得自行设置（组件自己的 focused 字段只用于渲染/按键门控）。
@@ -1437,6 +1630,59 @@ pub struct Semantics {
     /// `Some(true)` = 当前值未通过校验。错误文案仍由 `.description(..)`
     /// 或组件自己的 `.error(..)` 表达。
     pub invalid: Option<bool>,
+}
+
+impl std::fmt::Debug for Semantics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const REDACTED: &str = "<redacted>";
+        let value: &dyn std::fmt::Debug = if self.sensitive {
+            &REDACTED
+        } else {
+            &self.value
+        };
+        let description: &dyn std::fmt::Debug = if self.sensitive {
+            &REDACTED
+        } else {
+            &self.description
+        };
+        let props: &dyn std::fmt::Debug = if self.sensitive {
+            &REDACTED
+        } else {
+            &self.props
+        };
+        let state: &dyn std::fmt::Debug = if self.sensitive {
+            &REDACTED
+        } else {
+            &self.state
+        };
+
+        f.debug_struct("Semantics")
+            .field("label", &self.label)
+            .field("value", value)
+            .field("description", description)
+            .field("role", &self.role)
+            .field("actions", &self.actions)
+            .field("props", props)
+            .field("disabled", &self.disabled)
+            .field("exposed_to_ai", &self.exposed_to_ai)
+            .field("sensitive", &self.sensitive)
+            .field("focused", &self.focused)
+            .field("state", state)
+            .field("expanded", &self.expanded)
+            .field("active_descendant", &self.active_descendant)
+            .field("checked", &self.checked)
+            .field("selected", &self.selected)
+            .field("level", &self.level)
+            .field("value_range", &self.value_range)
+            .field("value_step", &self.value_step)
+            .field("labelled_by", &self.labelled_by)
+            .field("described_by", &self.described_by)
+            .field("live", &self.live)
+            .field("modal", &self.modal)
+            .field("required", &self.required)
+            .field("invalid", &self.invalid)
+            .finish()
+    }
 }
 
 /// 无障碍"实时区域"级别（对应 ARIA `aria-live`）。
@@ -1733,6 +1979,15 @@ pub trait Widget {
     /// 副作用：允许任意，但**不得**再访问树（此时树已不包含该节点）。
     /// 注意：关闭浮层（`is_open=false`）**不会**触发卸载——只是不画不命中。
     fn on_unmount(&mut self) {}
+
+    /// 框架收回了本控件的指针捕获（关闭浮层、节点卸载、捕获失效等）。
+    ///
+    /// 为什么需要单独钩子：拖拽控件通常会在内部保存 `dragging` 状态；
+    /// 如果捕获被框架静默清掉，它下次移动时仍以为自己持有指针，界面会卡在
+    /// "永远按着"的状态。该回调发生在控件仍存活、但捕获已不再有效时。
+    ///
+    /// 默认空实现：不关心指针捕获的控件无需改动。
+    fn pointer_capture_lost(&mut self) {}
 
     /// 在卸载前申报"我占用了哪些纹理"。
     ///
@@ -2111,6 +2366,68 @@ mod action_spec_tests {
             .validate_args(&crate::json::Json::obj().set("value", "2"))
             .is_err());
         assert!(spec.validate_args(&crate::json::Json::Null).is_err());
+    }
+
+    #[test]
+    fn strict_action_args_reject_extra_fields_and_normalize_null() {
+        let none = ActionSpec::new("click", InputKind::None);
+        assert_eq!(
+            none.validated_args(&crate::json::Json::Null),
+            Ok(crate::json::Json::obj())
+        );
+        assert_eq!(
+            none.validated_args(&crate::json::Json::obj()),
+            Ok(crate::json::Json::obj())
+        );
+        assert!(none
+            .validated_args(&crate::json::Json::obj().set("secret", "hunter2"))
+            .is_err());
+
+        let named = ActionSpec::named("set_text", InputKind::Text, "text");
+        assert_eq!(
+            named.validated_args(&crate::json::Json::obj().set("text", "hello")),
+            Ok(crate::json::Json::obj().set("text", "hello"))
+        );
+        assert!(named
+            .validated_args(
+                &crate::json::Json::obj()
+                    .set("text", "hello")
+                    .set("secret", "hunter2")
+            )
+            .is_err());
+        assert!(named.validated_args(&crate::json::Json::Null).is_err());
+    }
+
+    #[test]
+    fn strict_action_args_reject_non_finite_numbers_without_changing_validate_args() {
+        use crate::json::Json;
+
+        let spec = ActionSpec::new("select_row", InputKind::Number);
+        let finite = Json::obj().set("value", 1e300);
+        assert_eq!(spec.validated_args(&finite), Ok(finite.clone()));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let args = Json::obj().set("value", bad);
+            assert!(
+                spec.validated_args(&args).is_err(),
+                "严格入口必须拒绝非有限数值 {bad}"
+            );
+            assert!(
+                spec.validate_args(&args).is_ok(),
+                "宽松 validate_args 兼容入口不能被同步收紧"
+            );
+        }
+
+        let overflow = Json::parse(r#"{"value":1e999}"#)
+            .expect("1e999 是合法 JSON 数字，解析器应交给 f64 处理");
+        assert!(
+            !overflow.is_finite(),
+            "1e999 必须被识别为非有限值，不能静默当成正常参数"
+        );
+        assert!(
+            spec.validated_args(&overflow).is_err(),
+            "JSON 解析出的非有限数值必须被严格入口拒绝"
+        );
     }
 }
 

@@ -1,0 +1,280 @@
+
+=== CHECK_X11 ===
+$ cargo check -p y901-backend-x11 --all-targets --offline
+    Checking y901-ui v0.11.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-runtime v0.11.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.62s
+EXIT_CHECK_X11=0
+
+=== CHECK_X11_SHAPING ===
+$ cargo check -p y901-backend-x11 --features shaping --all-targets --offline
+   Compiling libm v0.2.16
+    Checking bytemuck v1.25.2
+    Checking unicode-bidi-mirroring v0.4.0
+    Checking smallvec v1.16.6
+    Checking unicode-properties v0.1.5
+    Checking unicode-ccc v0.4.0
+    Checking core_maths v0.1.1
+    Checking ttf-parser v0.25.1
+    Checking rustybuzz v0.20.1
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.85s
+EXIT_CHECK_X11_SHAPING=0
+
+=== GOLDEN ===
+$ cargo test -p y901-backend-x11 --test golden --offline
+test keysym_ascii_maps_to_char ... ok
+test map_window_is_exactly_8_bytes ... ok
+test modifier_keysyms_are_not_characters ... ok
+test no_operation_packet ... ok
+test open_font_pads_name ... ok
+test pad4_aligns_upward ... ok
+test put_image_data_is_padded_to_4_bytes ... ok
+test put_image_length_field_caps_single_request_at_256kb ... ok
+test put_image_zpixmap_stride_and_length ... ok
+test randr_output_geometry_selects_the_containing_monitor ... ok
+test randr_reply_parsers_decode_physical_output_data ... ok
+test randr_request_encoders_match_wire_layout ... ok
+test setup_request_layout ... ok
+test setup_request_without_auth_has_no_padding ... ok
+test special_keysyms_map_to_function_keys ... ok
+test translate_coordinates_request_matches_the_protocol_layout ... ok
+test x11_state_bits_map_to_modifiers ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT_GOLDEN=0
+
+=== REAL_WINDOW ===
+$ xvfb-run -a -s -screen 0 1280x800x24 cargo test -p y901-backend-x11 --test real_window --offline
+test native_popup_surface_rebuilds_with_a_new_token_after_external_destroy ... ok
+test native_popup_transition_discards_ime_from_non_focus_owner_inside_focus_rect ... ok
+test keyboard_input_reaches_the_ui_layer ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test runtime_scale_change_rebuilds_open_native_popup ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test stationary_pointer_cursor_tracks_native_popup_coverage ... ok
+test stationary_pointer_is_recomputed_after_window_move ... ok
+test unrecoverable_connection_error_forces_close ... ok
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+test window_implements_event_source_and_presenter ... ok
+test wm_delete_window_remains_cancellable ... ok
+test xdnd_four_step_chain_yields_file_drop ... ok
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 53 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 14.64s
+
+EXIT_REAL_WINDOW=0
+
+=== SHAPED_X11 ===
+$ xvfb-run -a -s -screen 0 1280x800x24 cargo test -p y901-backend-x11 --features shaping --test shaped_x11 --offline
+   Compiling unicode-bidi-mirroring v0.4.0
+   Compiling unicode-properties v0.1.5
+   Compiling bytemuck v1.25.2
+   Compiling unicode-ccc v0.4.0
+   Compiling smallvec v1.16.6
+   Compiling libm v0.2.16
+   Compiling core_maths v0.1.1
+   Compiling ttf-parser v0.25.1
+   Compiling rustybuzz v0.20.1
+   Compiling y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+   Compiling y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.16s
+     Running tests/shaped_x11.rs (/tmp/y901-target/debug/deps/shaped_x11-2d6afb406be3ccc4)
+
+running 1 test
+test real_x11_arabic_hebrew_ink_matches_shape_text_width ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+EXIT_SHAPED_X11=0
+
+=== SHAPED_WIDGETS ===
+$ cargo test -p y901-shell --features shaping --test shaped_text_input --test shaped_text_area --test shaped_text_label --test text_m1_matrix --offline
+test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
+test rich_text_mixed_cjk_emoji_latin_wraps_without_kinsoku_loss ... ok
+test thai_and_cjk_mixed_text_inputs_use_shaped_carets_and_draw_width ... ok
+test mixed_bidi_cjk_label_wraps_without_kinsoku_or_cluster_loss ... ok
+
+failures:
+
+---- pure_emoji_label_render_produces_ink_without_visible_missing_glyphs stdout ----
+
+thread 'pure_emoji_label_render_produces_ink_without_visible_missing_glyphs' (583360) panicked at crates/y901-shell/tests/text_m1_matrix.rs:1327:5:
+纯 emoji TextLabel render 后必须真的留下墨迹像素
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    pure_emoji_label_render_produces_ink_without_visible_missing_glyphs
+
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+error: test failed, to rerun pass `-p y901-shell --test text_m1_matrix`
+EXIT_SHAPED_WIDGETS=101
+
+=== CLIPPY_X11 ===
+$ cargo clippy -p y901-backend-x11 --all-targets --offline -- -D warnings
+    Checking y901-ui v0.11.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-runtime v0.11.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.96s
+EXIT_CLIPPY_X11=0
+
+=== CLIPPY_X11_SHAPING ===
+$ cargo clippy -p y901-backend-x11 --features shaping --all-targets --offline -- -D warnings
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.89s
+EXIT_CLIPPY_X11_SHAPING=0
+
+=== STROKE ===
+$ cargo test -p y901-render --test stroke_round_aa --offline
+   Compiling y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.36s
+     Running tests/stroke_round_aa.rs (/tmp/y901-target/debug/deps/stroke_round_aa-8c7b33ec3885cb2d)
+
+running 1 test
+test rounded_stroke_is_antialiased_and_bounded ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT_STROKE=0
+
+=== SGR_REVERSE ===
+$ cargo test -p y901-extras --test sgr_reverse --offline
+   Compiling y901-extras v0.11.0 (/mnt/f/Y901/crates/y901-extras)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.79s
+     Running tests/sgr_reverse.rs (/tmp/y901-target/debug/deps/sgr_reverse-9426d29e6d5a348f)
+
+running 3 tests
+test selection_on_top_of_sgr7_cancels_out ... ok
+test sgr27_restores_default_colours ... ok
+test sgr7_swaps_default_colours_with_exact_rgb ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT_SGR_REVERSE=0
+
+=== A11Y_ATSPI ===
+$ cargo test -p y901-a11y --features unix-atspi --offline
+test tests::position_is_not_used_as_a_fake_label ... ok
+test tests::required_and_invalid_state_reach_the_node ... ok
+test tests::set_value_routes_text_and_numeric_data_separately ... ok
+test tests::sensitive_values_are_masked_in_accesskit ... ok
+test tests::set_value_without_matching_data_is_ignored ... ok
+test tests::tree_update_contains_every_exposed_node ... ok
+test tests::unexposed_nodes_neither_get_an_id_nor_appear_in_the_map ... ok
+test tests::unknown_and_theme_only_roles_are_not_guessed ... ok
+test tests::zero_sized_nodes_have_no_bounds ... ok
+test tests::unexposed_subtree_is_skipped_entirely ... ok
+
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests y901_a11y
+
+running 1 test
+test crates/y901-a11y/src/lib.rs - (line 23) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+EXIT_A11Y_ATSPI=0
+
+=== CHECK_X11_A11Y ===
+$ cargo check -p y901-backend-x11 --features a11y --all-targets --offline
+    Checking y901-a11y v0.11.0 (/mnt/f/Y901/crates/y901-a11y)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.28s
+EXIT_CHECK_X11_A11Y=0
+
+=== CLIPPY_WORKSPACE_LINUX ===
+$ cargo clippy --workspace --all-targets --offline -- -D warnings
+    Checking y901-a11y v0.11.0 (/mnt/f/Y901/crates/y901-a11y)
+    Checking y901-ui v0.11.0 (/mnt/f/Y901/crates/y901-ui)
+    Checking y901-render v0.11.0 (/mnt/f/Y901/crates/y901-render)
+    Checking y901-widgets v0.11.0 (/mnt/f/Y901/crates/y901-widgets)
+    Checking y901-backend-win32 v0.11.0 (/mnt/f/Y901/crates/y901-backend-win32)
+    Checking y901-backend-web v0.11.0 (/mnt/f/Y901/crates/y901-backend-web)
+    Checking y901-extras v0.11.0 (/mnt/f/Y901/crates/y901-extras)
+    Checking y901-shell v0.11.0 (/mnt/f/Y901/crates/y901-shell)
+    Checking y901-runtime v0.11.0 (/mnt/f/Y901/crates/y901-runtime)
+    Checking y901 v0.11.0 (/mnt/f/Y901/crates/y901)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.47s
+EXIT_CLIPPY_WORKSPACE_LINUX=0
+
+=== UI_WIDGETS ===
+$ cargo test -p y901-ui -p y901-widgets --offline
+
+   Doc-tests y901_ui
+
+running 2 tests
+test crates/y901-ui/src/lib.rs - (line 22) - compile ... ok
+test crates/y901-ui/src/widget.rs - widget::Role (line 66) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.52s
+
+   Doc-tests y901_widgets
+
+running 5 tests
+test crates/y901-widgets/src/text_area.rs - text_area::TextArea (line 177) - compile ... ok
+test crates/y901-widgets/src/form.rs - form (line 33) - compile ... ok
+test crates/y901-widgets/src/style.rs - style::WidgetStyle (line 15) ... ok
+test crates/y901-widgets/src/form.rs - form (line 6) ... ok
+test crates/y901-widgets/src/form_field.rs - form_field (line 20) ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.35s
+
+EXIT_UI_WIDGETS=0
+
+=== FULL_WORKSPACE ===
+$ xvfb-run -a cargo test --workspace --no-fail-fast --offline
+
+   Doc-tests y901_ui
+
+running 2 tests
+test crates/y901-ui/src/lib.rs - (line 22) - compile ... ok
+test crates/y901-ui/src/widget.rs - widget::Role (line 66) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.98s
+
+   Doc-tests y901_widgets
+
+running 5 tests
+test crates/y901-widgets/src/form.rs - form (line 33) - compile ... ok
+test crates/y901-widgets/src/text_area.rs - text_area::TextArea (line 177) - compile ... ok
+test crates/y901-widgets/src/style.rs - style::WidgetStyle (line 15) ... ok
+test crates/y901-widgets/src/form.rs - form (line 6) ... ok
+test crates/y901-widgets/src/form_field.rs - form_field (line 20) ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+
+EXIT_FULL_WORKSPACE=0
+[linux-verify] wrote docs/evidence/linux-numbers.txt (passed=2011 ignored=40 targets=261)
+[linux-verify] REMINDER: copy this file back to the Windows checkout and commit it.
+SKIP_COUNT=0
+[linux-verify] skip breakdown: x11=0 temp=0
+
+=== 汇总 ===
+CHECK_X11=0
+CHECK_X11_SHAPING=0
+GOLDEN=0
+REAL_WINDOW=0
+SHAPED_X11=0
+SHAPED_WIDGETS=101
+CLIPPY_X11=0
+CLIPPY_X11_SHAPING=0
+STROKE=0
+SGR_REVERSE=0
+A11Y_ATSPI=0
+CHECK_X11_A11Y=0
+CLIPPY_WORKSPACE_LINUX=0
+UI_WIDGETS=0
+FULL_WORKSPACE=0
+LINUX VERIFY: FAILED

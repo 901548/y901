@@ -16,7 +16,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::decode::{decode_event, X11Event};
-use crate::encode::{encode_get_input_focus, encode_put_image, encode_setup_request, PutImageArgs};
+use crate::encode::{
+    encode_get_input_focus, encode_put_image, encode_set_input_focus, encode_setup_request,
+    PutImageArgs,
+};
 use crate::randr::{OutputDpi, EXTENSION_NAME, REQUIRED_MAJOR, REQUIRED_MINOR};
 
 /// `PutImage` 单包数据上限（字节）。
@@ -24,6 +27,50 @@ use crate::randr::{OutputDpi, EXTENSION_NAME, REQUIRED_MAJOR, REQUIRED_MINOR};
 /// 定义在 [`crate::encode`]（协议常量、非 unix 平台也编译）；这里 re-export
 /// 只为保持 `conn::PUT_IMAGE_MAX_BYTES` 这条既有公开路径不变。
 pub use crate::encode::PUT_IMAGE_MAX_BYTES;
+
+/// `QueryPointer` 的应答字段。
+///
+/// `win_x/win_y` 是相对查询窗口的客户区坐标；即使指针在窗口外，服务器也会
+/// 返回它（可能为负）。`same_screen` 为 false 时坐标只对根窗口有意义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerState {
+    /// 指针与查询窗口是否在同一 screen。
+    pub same_screen: bool,
+    /// 指针所在的根窗口。
+    pub root: u32,
+    /// 指针所在的子窗口；0 表示没有子窗口。
+    pub child: u32,
+    /// 根窗口坐标。
+    pub root_x: i16,
+    /// 根窗口坐标。
+    pub root_y: i16,
+    /// 查询窗口客户区坐标。
+    pub win_x: i16,
+    /// 查询窗口客户区坐标。
+    pub win_y: i16,
+    /// 当前按键/按钮修饰位。
+    pub mask: u16,
+}
+
+/// `GetInputFocus` 的应答。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputFocusState {
+    /// 客户端请求回退策略（X11 的 `RevertTo` 字段）。
+    pub revert_to: u8,
+    /// 当前键盘焦点；`0` 为 `None`，`1` 为 `PointerRoot`，其余为窗口 ID。
+    pub focus: u32,
+}
+
+/// `QueryTree` 的应答。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryTreeState {
+    /// 查询窗口所属的根窗口。
+    pub root: u32,
+    /// 查询窗口的父窗口；根窗口自身为 0。
+    pub parent: u32,
+    /// 子窗口 ID，按 X11 当前 stacking order 从底到顶排列。
+    pub children: Vec<u32>,
+}
 
 /// `GrabPointer` 的服务端完成状态。
 ///
@@ -804,6 +851,76 @@ impl Connection {
         let x = u16::from_le_bytes([head[12], head[13]]) as i16;
         let y = u16::from_le_bytes([head[14], head[15]]) as i16;
         Ok((x, y))
+    }
+
+    /// 查询指针当前所在位置（`QueryPointer`，opcode 38）。
+    ///
+    /// 窗口移动/缩放时，指针可能保持静止且不产生 `MotionNotify`；调用方必须
+    /// 主动用本方法重新取得客户区坐标，不能继续用旧的鼠标事件坐标。
+    pub fn query_pointer(&mut self, window: u32) -> Result<PointerState, String> {
+        self.send(&crate::encode::encode_query_pointer(window))?;
+        self.flush()?;
+        let (head, _extra) = self.read_reply_packet()?;
+        let i16_at = |offset: usize| i16::from_le_bytes([head[offset], head[offset + 1]]);
+        Ok(PointerState {
+            same_screen: head[1] != 0,
+            root: u32::from_le_bytes([head[8], head[9], head[10], head[11]]),
+            child: u32::from_le_bytes([head[12], head[13], head[14], head[15]]),
+            root_x: i16_at(16),
+            root_y: i16_at(18),
+            win_x: i16_at(20),
+            win_y: i16_at(22),
+            mask: u16::from_le_bytes([head[24], head[25]]),
+        })
+    }
+
+    /// 查询窗口树；子窗口顺序为服务器当前 stacking order（底到顶）。
+    pub fn query_tree(&mut self, window: u32) -> Result<QueryTreeState, String> {
+        self.send(&crate::encode::encode_query_tree(window))?;
+        self.flush()?;
+        let (head, extra) = self.read_reply_packet()?;
+        let count = u16::from_le_bytes([head[16], head[17]]) as usize;
+        if extra.len() < count.saturating_mul(4) {
+            return Err(format!(
+                "QueryTree 应答子窗口数据不足：声明 {count}，实际 {} 字节",
+                extra.len()
+            ));
+        }
+        let children = extra[..count * 4]
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .collect();
+        Ok(QueryTreeState {
+            root: u32::from_le_bytes([head[8], head[9], head[10], head[11]]),
+            parent: u32::from_le_bytes([head[12], head[13], head[14], head[15]]),
+            children,
+        })
+    }
+
+    /// 查询当前键盘焦点（`GetInputFocus`，opcode 43）。
+    pub fn get_input_focus(&mut self) -> Result<InputFocusState, String> {
+        self.send(&encode_get_input_focus())?;
+        self.flush()?;
+        let (head, _extra) = self.read_reply_packet()?;
+        Ok(InputFocusState {
+            revert_to: head[1],
+            focus: u32::from_le_bytes([head[8], head[9], head[10], head[11]]),
+        })
+    }
+
+    /// 设置当前键盘焦点（`SetInputFocus`，opcode 42）。
+    ///
+    /// `focus` 可以为窗口 ID、`0`（None）或 `1`（PointerRoot）。本方法用
+    /// `RevertToParent` + `CurrentTime`，并在返回前同步确认请求没有协议错误。
+    pub fn set_input_focus(&mut self, focus: u32) -> Result<(), String> {
+        self.send(&encode_set_input_focus(focus, 2, 0))?;
+        self.flush()?;
+        let errors = self.sync()?;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("SetInputFocus 报错：{errors:?}"))
+        }
     }
 
     /// 抓取指针的按键与移动事件（`GrabPointer`，opcode 26）。

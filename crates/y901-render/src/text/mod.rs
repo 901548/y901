@@ -1,4 +1,5 @@
-//! **文本 shaping 与双向文本**（soft 渲染已接入；控件级复杂排版与换行仍未接入）。
+//! **文本 shaping 与双向文本**（soft/GPU 渲染、`TextInput` 与 `TextArea`
+//! 的 shaped 光标/折行已接入）。
 //!
 //! ## 这个模块解决什么
 //!
@@ -24,12 +25,16 @@
 //!
 //! ## 与渲染层的边界
 //!
-//! 本模块只产出 [`ShapedRun`]（字形 id + 位置 + advance），**不画像素**。
-//! 当前 soft 后端在 `shaping` feature 下已调用 `shape_run` 与 `place_run`，
-//! 图集键也已从 `char` 换成 [`GlyphKey`]（同一字符在不同上下文/字体面
-//! 对应不同字形）。仍未完成的是 **控件级**排版：`Widget::measure` 还没有
-//! “给定可用宽度”的重载，因此 shaping 之后的行宽、换行与裁剪仍由各控件
-//! 按 cell 模型近似处理，属于 `docs/ROADMAP.md` S2 的后续切片。
+//! 本模块只产出布局（字形 id + 位置 + advance + 光标停靠点），**不画像素**。
+//! Soft、GPU 与文本度量在 `shaping` feature 下统一调用
+//! `shape_text_by_cluster`：它按段落/Bidi 视觉 run 切分，再把每个 run 按
+//! 脚本与字体面 itemize，并把完整 grapheme cluster 交给
+//! `FontEngine::face_for_cluster` 选面，避免组合记号被拆进不同 run。显式方向/
+//! 脚本会传给 shaper。图集键使用 [`GlyphKey`]，同一字符在不同上下文/字体面
+//! 对应不同字形。`TextInput` 通过 `TextMetrics::caret_x` /
+//! `caret_offset` 消费 shaped 光标表；`TextArea` 通过
+//! `TextMetrics::shaped_line` 消费同一份宽度与光标表，并据此做 shaped
+//! 软换行、命中与选区。shaped Label 折行一致性仍是 0.12 M1 的后续切片。
 
 mod bidi;
 mod cluster;
@@ -37,14 +42,26 @@ pub mod layout;
 #[cfg(feature = "shaping")]
 mod shape;
 
-pub use bidi::{paragraph_level, reorder_visual, visual_runs_of};
+pub use bidi::{
+    paragraph_level, reorder_visual, visual_runs, visual_runs_of, visual_runs_with_base, VisualRun,
+};
 pub use cluster::{cluster_boundaries, visual_to_logical};
 
 /// 组合记号判定（布局层用它识别必须 shaping 的文字）。
 pub use cluster::is_combining_mark as is_combining_mark_char;
-pub use layout::{face_segments, needs_shaping, place_run, FaceSegment, LaidGlyph};
 #[cfg(feature = "shaping")]
-pub use shape::{shape_run, ShaperError};
+pub use layout::shape_text;
+#[cfg(feature = "shaping")]
+pub use layout::shape_text_by_cluster;
+#[cfg(feature = "shaping")]
+pub use layout::shape_text_by_cluster_with_direction;
+pub use layout::{
+    face_segments, needs_shaping, place_run, CaretStop, FaceSegment, LaidGlyph, ShapedLayout,
+};
+#[cfg(feature = "shaping")]
+pub use shape::{shape_run, shape_run_with_context, ShapeContext, ShaperError};
+/// shaping 上下文使用的 Unicode script 类型。
+pub use unicode_script::Script;
 
 /// 字形缓存键：**同一字符在不同上下文会映射到不同字形**，所以键必须带 face 与 glyph id。
 ///

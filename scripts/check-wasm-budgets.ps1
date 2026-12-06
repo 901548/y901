@@ -1,0 +1,104 @@
+# Independent wasm budgets for the release cdylib and user-facing browser bundles.
+#
+# The cdylib budget is intentionally separate from the www/pkg* budgets:
+# wasm-bindgen output has a different link/size path and must not be hidden
+# behind the smaller backend-web artefact check.
+# Positional binding is deliberately disabled: a caller that accidentally
+# passes `-RequiredBundle default a11y` must fail instead of binding `a11y`
+# to -Root and then reading a budget file under a directory that does not exist.
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [string[]]$RequiredBundle = @('default'),
+    [string]$Root = ''
+)
+
+$ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($Root)) {
+    $Root = Split-Path -Parent $PSScriptRoot
+}
+$budgetFile = Join-Path $Root 'docs\evidence\wasm-size-budget.txt'
+if (-not (Test-Path -LiteralPath $budgetFile)) {
+    Write-Host "[wasm-budget] FAIL: missing budget file: $budgetFile"
+    exit 1
+}
+
+function Read-WasmBudget([string]$Path) {
+    $budgets = @{}
+    foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.UTF8Encoding]::new($false))) {
+        $text = $line.Trim()
+        if ($text -eq '' -or $text.StartsWith('#')) { continue }
+        if ($text -match '^([A-Za-z0-9_]+)=(\d+)$') {
+            $budgets[$matches[1]] = [long]$matches[2]
+        }
+    }
+    return $budgets
+}
+
+function Test-WasmBudgetValue([long]$Bytes, [long]$Budget) {
+    # A zero-byte artifact is not a small success: it means the build or
+    # wasm-bindgen step produced nothing that a browser could load.
+    return ($Budget -gt 0 -and $Bytes -gt 0 -and $Bytes -le $Budget)
+}
+
+$artifacts = @{
+    cdylib  = @{ Path = 'target\wasm32-unknown-unknown\release\y901_backend_web.wasm'; Key = 'budget'; Label = 'release cdylib' }
+    default = @{ Path = 'www\pkg\y901_shell_bg.wasm'; Key = 'bundle_budget_default'; Label = 'www/pkg' }
+    a11y    = @{ Path = 'www\pkg-a11y\y901_shell_bg.wasm'; Key = 'bundle_budget_a11y'; Label = 'www/pkg-a11y' }
+    shaping = @{ Path = 'www\pkg-shaping\y901_shell_bg.wasm'; Key = 'bundle_budget_shaping'; Label = 'www/pkg-shaping' }
+    webgl   = @{ Path = 'www\pkg-webgl\y901_shell_bg.wasm'; Key = 'bundle_budget_webgl'; Label = 'www/pkg-webgl' }
+}
+
+$budgets = Read-WasmBudget $budgetFile
+$requested = @(
+    $RequiredBundle |
+        ForEach-Object { $_ -split ',' } |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ne '' }
+)
+if ($requested.Count -eq 0) {
+    Write-Host '[wasm-budget] FAIL: -RequiredBundle is empty'
+    exit 1
+}
+
+$failures = 0
+foreach ($name in $requested) {
+    if (-not $artifacts.ContainsKey($name)) {
+        Write-Host "[wasm-budget] FAIL: unknown bundle '$name' (known: $($artifacts.Keys -join ', '))"
+        $failures++
+        continue
+    }
+    $spec = $artifacts[$name]
+    $path = Join-Path $Root $spec.Path
+    if (-not (Test-Path -LiteralPath $path)) {
+        Write-Host "[wasm-budget] FAIL: required $($spec.Label) artifact missing: $path"
+        $failures++
+        continue
+    }
+    if (-not $budgets.ContainsKey($spec.Key)) {
+        Write-Host "[wasm-budget] FAIL: budget key '$($spec.Key)' missing from $budgetFile"
+        $failures++
+        continue
+    }
+    $bytes = (Get-Item -LiteralPath $path).Length
+    $budget = [long]$budgets[$spec.Key]
+    if (-not (Test-WasmBudgetValue -Bytes $bytes -Budget $budget)) {
+        $reason = if ($bytes -le 0) {
+            'empty artifact (0 bytes)'
+        } elseif ($budget -le 0) {
+            'non-positive budget'
+        } else {
+            'over budget'
+        }
+        Write-Host ("[wasm-budget] FAIL: {0} = {1:N0} B; budget {2:N0} B ({3}); {4}" -f $spec.Label, $bytes, $budget, $name, $reason)
+        $failures++
+    } else {
+        Write-Host ("[wasm-budget] PASS: {0} = {1:N0} B / budget {2:N0} B ({3})" -f $spec.Label, $bytes, $budget, $name)
+    }
+}
+
+if ($failures -gt 0) {
+    Write-Host "[wasm-budget] FAILED: $failures required artifact/budget check(s)"
+    exit 1
+}
+Write-Host '[wasm-budget] OK: all required wasm artifacts are within budget'
+exit 0

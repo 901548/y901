@@ -1,0 +1,12 @@
+date=2026-12-06T06:55:37.0229014+08:00
+wasm-pack=wasm-pack 0.15.1
+web_pkg_ignore_exit=0
+web_pkg_ignore: templates/y901-app/.gitignore:2:/web/pkg/	templates/y901-app/web/pkg/probe.wasm
+cargo_lock_ignore_exit=1 (1 means not ignored)
+tracked_web_pkg_files=0
+license_templates/y901-app/LICENSE=MATCH
+license_templates/y901-app/LICENSE-MIT=MATCH
+license_templates/y901-app/LICENSE-APACHE=MATCH
+wasm_pack_license_warning_count=0
+start_export_count=1
+wasm_bg_size=794692

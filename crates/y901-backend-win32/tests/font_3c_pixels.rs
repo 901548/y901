@@ -251,21 +251,22 @@ fn write_png(path: &str, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
     std::fs::write(path, &out).map_err(|e| format!("{e}"))
 }
 
-/// 没有可用 D3D11 设备时**留痕跳过**（写 `y901-test-skips.txt` + stderr），不 panic。
+/// 没有可用 D3D11 设备时**留痕跳过**（写 `y901-test-skips.txt` + stderr）；
+/// marker 写失败会 panic，避免把“没跑”伪装成“通过”。
 ///
 /// 为什么要留痕：`scripts/hash-gate.ps1` 靠 stdout 里的 `hash=…` 取基线，拿不到时要能
 /// 区分"这台机器没 GPU"（→ 允许 SKIP）与"渲染坏了"（→ 失败）。
 fn skip_no_d3d(reason: &str) {
     let path = std::env::temp_dir().join("y901-test-skips.txt");
     use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
-        let _ = writeln!(f, "SKIP: font_3c_pixels {reason}");
-    }
-    eprintln!("SKIP: font_3c_pixels {reason}");
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "SKIP[GPU]: font_3c_pixels {reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+    eprintln!("SKIP[GPU]: font_3c_pixels {reason}");
 }
 
 #[test]
@@ -288,16 +289,7 @@ fn pixel_statistics_and_png_baseline() {
     let mut window = match Window::create(&options) {
         Ok(w) => w,
         Err(e) => {
-            let path = std::env::temp_dir().join("y901-test-skips.txt");
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                let _ = writeln!(f, "SKIP: font_3c_pixels 建窗失败（{e}）");
-            }
-            eprintln!("SKIP: font_3c_pixels 建窗失败（{e}）—— 无可用 D3D11 设备");
+            skip_no_d3d(&format!("建窗失败（{e}）—— 无可用 D3D11 设备"));
             return;
         }
     };
@@ -310,16 +302,7 @@ fn pixel_statistics_and_png_baseline() {
     window.request_snapshot();
     window.render(&mut tree);
     let Some((px, w, h)) = window.take_snapshot() else {
-        let path = std::env::temp_dir().join("y901-test-skips.txt");
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = writeln!(f, "SKIP: font_3c_pixels 快照失败（无可用 D3D11 设备）");
-        }
-        eprintln!("SKIP: font_3c_pixels 快照失败（无可用 D3D11 设备）");
+        skip_no_d3d("快照失败（无可用 D3D11 设备）");
         return;
     };
     let first_frame = t0.elapsed().as_secs_f64() * 1e3;

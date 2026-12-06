@@ -192,9 +192,44 @@ impl NumberInput {
     }
 
     /// 是否禁用（禁用后不接收事件，也不进 Tab 遍历）。
+    ///
+    /// 禁用会丢弃未提交的编辑缓冲；内部焦点镜像仍由 `UiTree` 事件维护，
+    /// 运行时切换请用
+    /// [`NumberInput::set_disabled`]。
     pub fn disabled(mut self, on: bool) -> Self {
-        self.disabled = on;
+        self.set_disabled(on);
         self
+    }
+
+    /// 运行时切换禁用状态。
+    ///
+    /// 返回：`true` = 状态确实改变。
+    ///
+    /// 切换为禁用时**丢弃未提交的编辑缓冲**，但保留内部焦点镜像：
+    /// `focused` 是 `UiTree` 焦点状态的镜像，不能由组件在禁用时擅自清零。
+    /// 框架对“同 id `set_focus`”是合法 no-op（不会重发 `Focus(true)`）；
+    /// 若这里先清掉镜像，重新启用后会永久卡在未聚焦状态。
+    ///
+    /// 若调用方在禁用期间真的把焦点移走，框架会派发 `Focus(false)`，这里
+    /// 仍会清掉镜像；重新启用后再正常 `set_focus` 即可。已提交值保持不变。
+    ///
+    /// **焦点迁移由调用方决定**：组件拿不到 `UiTree`。如果禁用时它正持有
+    /// 框架焦点，调用方可以保持原位（重新启用后可直接继续编辑），也可以把
+    /// 焦点移到其他节点；后者会通过 `Focus(false)` 清掉这里的镜像。
+    /// **不自动标脏**：随后调用 `tree.invalidate(id)`（尺寸不变，无需重排）。
+    pub fn set_disabled(&mut self, on: bool) -> bool {
+        if self.disabled == on {
+            return false;
+        }
+        self.disabled = on;
+        if on {
+            self.buffer = None;
+        } else if self.focused {
+            // 框架焦点仍在同 id 时，set_disabled(false) 的调用方通常不会
+            // （也无法）再触发一次 Focus(true)；把编辑缓冲恢复到当前值。
+            self.buffer = Some(format!("{:.*}", self.decimals, self.value));
+        }
+        true
     }
 
     /// 设置 flex 约束。
@@ -379,6 +414,10 @@ impl Widget for NumberInput {
         !self.disabled
     }
 
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     fn role(&self) -> Role {
         Role::TEXT_INPUT
     }
@@ -412,32 +451,66 @@ impl Widget for NumberInput {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        if self.disabled || ctx.phase == EventPhase::Capture {
+        if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
+
+        // 焦点撤销必须**即使控件已禁用**也处理：否则框架收回焦点时，
+        // 内部 `focused` 会一直停在 true，临时缓冲也可能残留到重新启用之后。
+        if matches!(event, UiEvent::Focus(false)) {
+            let was_focused = self.focused;
+            self.focused = false;
+            if self.disabled {
+                let had_buffer = self.buffer.take().is_some();
+                return if was_focused || had_buffer {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                };
+            }
+            // 失焦即提交：与桌面输入框一致（点别处等于确认），非法输入则丢弃。
+            return match self.commit_buffer() {
+                CommitOutcome::Changed => {
+                    self.notify_change(ctx);
+                    EventResult::Redraw
+                }
+                // 缓冲被清掉后显示会从原始输入回到格式化值。
+                CommitOutcome::Invalid => EventResult::Redraw,
+                CommitOutcome::NoBuffer | CommitOutcome::Unchanged => EventResult::Ignored,
+            };
+        }
+
+        if self.disabled {
+            // 防住迟到的 Focus(true)：框架若仍试图把焦点送给已禁用控件，
+            // 必须显式拒绝，不能只靠 focusable()/is_disabled() 的静态过滤。
+            if matches!(event, UiEvent::Focus(true)) {
+                let changed = self.focused || self.buffer.is_some();
+                self.focused = false;
+                self.buffer = None;
+                ctx.veto_focus();
+                return if changed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                };
+            }
+            return EventResult::Ignored;
+        }
+
         match event {
             UiEvent::MouseDown { pos, .. } if self.rect.contains(*pos) => {
+                // 只**请求**焦点，不在这里假定成功：请求可能被 Modal 作用域拒绝。
+                // 真正的 focused/编辑缓冲由框架的 Focus(true) 事件建立（单一真相）。
                 ctx.request_focus(self.id.clone());
-                self.focused = true;
-                self.buffer = Some(format!("{:.*}", self.decimals, self.value));
                 EventResult::Redraw
             }
             UiEvent::Focus(true) => {
+                // 首次获焦时预填当前值；重复 Focus(true) 不能覆盖用户正在编辑的缓冲。
+                if !self.focused {
+                    self.buffer = Some(format!("{:.*}", self.decimals, self.value));
+                }
                 self.focused = true;
                 EventResult::Ignored
-            }
-            // 失焦即提交：与桌面输入框一致（点别处等于确认），非法输入则丢弃。
-            UiEvent::Focus(false) => {
-                self.focused = false;
-                match self.commit_buffer() {
-                    CommitOutcome::Changed => {
-                        self.notify_change(ctx);
-                        EventResult::Redraw
-                    }
-                    // 缓冲被清掉后显示会从原始输入回到格式化值。
-                    CommitOutcome::Invalid => EventResult::Redraw,
-                    CommitOutcome::NoBuffer | CommitOutcome::Unchanged => EventResult::Ignored,
-                }
             }
             UiEvent::Wheel { delta, pos, mods } => {
                 if !self.rect.contains(*pos) || *delta == 0.0 {
@@ -569,13 +642,10 @@ impl Widget for NumberInput {
             self.rect.h,
         ));
         ctx.draw_text(Pos::new(self.rect.x + pad, ty), &text, &style);
-        if self.focused {
+        if self.focused && !self.disabled {
             let w = ctx.measure_text(&text, &style).w;
             let caret_x = (self.rect.x + pad + w).min(self.rect.right() - pad);
-            ctx.fill_rect(
-                Rect::new(caret_x, ty, 1.0, line_h),
-                if self.disabled { muted } else { fg },
-            );
+            ctx.fill_rect(Rect::new(caret_x, ty, 1.0, line_h), fg);
         }
         ctx.pop_clip();
     }
@@ -588,6 +658,7 @@ impl Widget for NumberInput {
             // 正确做法是 `exposed(true)` + `disabled(true)`（与 `Button` 一致）。
             .exposed(true)
             .disabled(self.disabled)
+            .focused(self.focused)
             // 不再把内部 id 拼进名字（见 `Switch::label` 的说明）。
             .label(self.label.clone())
             .value(self.display_text())
@@ -648,6 +719,9 @@ mod tests {
                 modifiers: Default::default(),
             },
         );
+        // 生产路径里 `focused` 只由框架的 `Focus(true)` 设置：
+        // 单元测试没有 UiTree，这里显式模拟框架授予焦点。
+        w.event(ctx, &UiEvent::Focus(true));
     }
 
     fn key(w: &mut NumberInput, ctx: &mut EventCtx, k: Key) {
@@ -1102,6 +1176,109 @@ mod tests {
         let sem = w.semantics();
         assert!(sem.exposed_to_ai, "禁用后仍应暴露（读屏器要念不可用）");
         assert!(sem.disabled, "禁用后语义必须标 disabled");
+    }
+
+    #[test]
+    fn click_only_requests_focus_and_framework_owns_the_state() {
+        let mut w = NumberInput::new("n", 7.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let result = w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(5.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(ctx.focus_request.as_deref(), Some("n"));
+        assert!(!w.focused, "鼠标按下只请求焦点，不能自行宣布已聚焦");
+        assert!(w.buffer.is_none(), "焦点未获准时不能建立编辑缓冲");
+
+        w.event(&mut ctx, &UiEvent::Focus(true));
+        assert!(w.focused);
+        assert_eq!(w.buffer.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn disabling_while_editing_discards_buffer_and_blocks_input_until_reenabled() {
+        let changed = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let sink = changed.clone();
+        let mut w = NumberInput::new("n", 5.0)
+            .on_change(move |value| sink.borrow_mut().push(value))
+            .change_command(Command::app("number:changed", Json::Null));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        assert!(w.focused);
+        w.event(&mut ctx, &UiEvent::Text("9".to_string()));
+        assert_eq!(w.buffer.as_deref(), Some("59"));
+        assert_eq!(w.display_text(), "59");
+
+        assert!(w.set_disabled(true));
+        assert!(!w.set_disabled(true), "重复禁用不是状态变化");
+        assert!(w.is_disabled());
+        assert!(
+            w.focused,
+            "禁用不得擅自清掉框架焦点镜像（同 id set_focus 不会重发 Focus(true)）"
+        );
+        assert!(w.buffer.is_none(), "禁用必须丢弃未提交的编辑缓冲");
+        assert_eq!(w.value(), 5.0, "禁用不能偷偷提交半截编辑");
+        assert_eq!(w.display_text(), "5");
+        assert!(changed.borrow().is_empty(), "禁用不是一次值变化");
+        assert!(
+            w.semantics().focused,
+            "语义焦点应继续反映框架焦点，而不是被禁用动作清掉"
+        );
+        assert!(w.semantics().disabled);
+
+        // 即使框架/旧事件还在往这里投递，也不得改动任何状态。
+        let mut c = EventCtx::new(Some("n".to_string()), Size::new(200.0, 100.0));
+        w.event(&mut c, &UiEvent::Text("99".to_string()));
+        key(&mut w, &mut c, Key::Up);
+        assert_eq!(
+            wheel(&mut w, &mut c, 120.0, Pos::new(5.0, 5.0), false),
+            EventResult::Ignored
+        );
+        assert_eq!(w.value(), 5.0);
+
+        // 重新启用后从已提交值开始，且不依赖同 id set_focus 重发 Focus(true)。
+        assert!(w.set_disabled(false));
+        assert!(w.focused, "框架焦点未移走时，重新启用后镜像仍应一致");
+        assert_eq!(w.buffer.as_deref(), Some("5"));
+        assert_eq!(w.value(), 5.0);
+        let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
+        w.event(&mut c, &UiEvent::Text("7".to_string()));
+        key(&mut w, &mut c, Key::Enter);
+        assert_eq!(w.value(), 57.0);
+        assert_eq!(*changed.borrow(), vec![57.0]);
+        assert!(w.semantics().focused);
+
+        // 若调用方在禁用期间真的把焦点送给它（迟到 Focus(true)），
+        // 必须 veto 并清掉镜像；随后的 Focus(false) 不得提交任何旧缓冲。
+        assert!(w.set_disabled(true));
+        let mut c = EventCtx::new(Some("n".to_string()), Size::new(200.0, 100.0));
+        assert_eq!(w.event(&mut c, &UiEvent::Focus(true)), EventResult::Redraw);
+        assert!(c.focus_vetoed, "禁用控件的 Focus(true) 必须显式 veto");
+        assert!(!w.focused);
+        assert!(w.buffer.is_none());
+
+        let mut c = EventCtx::new(Some("n".to_string()), Size::new(200.0, 100.0));
+        w.event(&mut c, &UiEvent::Focus(false));
+        assert_eq!(w.value(), 57.0);
+        assert!(c.commands.is_empty());
+        assert_eq!(*changed.borrow(), vec![57.0]);
+
+        assert!(w.set_disabled(false));
+        assert!(!w.focused);
+        assert!(w.buffer.is_none());
     }
 
     #[test]

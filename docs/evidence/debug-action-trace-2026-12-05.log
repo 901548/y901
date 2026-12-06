@@ -1,0 +1,98 @@
+M3 Desktop Developer Trace evidence
+Date: 2026-12-05 (continued on 2026-12-06 Asia/Shanghai)
+Workspace: F:\Y901
+Target dir: F:\Y901\target\agent-ui-trace
+Environment: CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2
+
+Scope
+-----
+- crates/y901-ui/src/tree.rs
+- crates/y901-ui/tests/debug_action_trace.rs (new)
+- crates/y901-ui/tests/perf_dispatch_alloc.rs
+- crates/y901-shell/src/web_debug.rs
+- docs/runbooks/win32.md
+- docs/runbooks/x11.md
+- docs/runbooks/web.md
+- www/debug.html
+
+No Win32/X11 backend implementation changes. No commit/tag/push.
+
+Implementation summary
+----------------------
+- UiTree debug trace is opt-in and disabled by default:
+    debug_set_trace_enabled(bool)
+    debug_trace_enabled()
+    debug_clear_trace()
+    debug_trace_json()
+- Disabled storage is None. The outer dispatch/dispatch_to paths perform one
+  debug_trace.is_none() check; recursive virtual dispatch uses the internal
+  implementation so one event produces one trace entry.
+- Enabling allocates a fixed 128-entry ring. Overflow drops the oldest entry
+  and increments dropped. Clear resets entries, sequence, and dropped.
+- A trace entry records sequence, category, target id, optional action name,
+  result flags (handled/redraw/relayout), command count, focus before/after,
+  and focusChanged.
+- Privacy boundary: Text and Composition payloads, action args, Semantics
+  value/description, widget values, passwords, and sensitive content are never
+  read or serialized. Text/Composition entries contain only their category;
+  action entries retain the action name by design.
+- debug_snapshot_json() includes actionTrace:
+  enabled, capacity, entryCount, dropped, entries.
+- Web tree_summary_with_compat() starts from the UI snapshot and therefore
+  preserves actionTrace while retaining the existing Web compatibility fields.
+
+Commands and results
+--------------------
+PASS: cargo test -p y901-ui --test debug_action_trace --offline
+  5 passed, 0 failed.
+  Coverage: default disabled/no growth; Click/Key/Text/Composition/Action
+  categories; result flags and command count; focus before/after; ring
+  overflow/dropped; clear/disable/re-enable; no changes to event results.
+
+PASS: cargo test -p y901-ui --test debug_snapshot --offline
+  4 passed, 0 failed.
+
+PASS: disabled-path allocation test in crates/y901-ui/tests/perf_dispatch_alloc.rs
+  1 passed, 1000 blank MouseMove dispatches, 0 allocations.
+  The same test asserts that a disabled trace remains empty.
+
+PASS: cargo test -p y901-ui --offline
+  461 passed, 22 ignored, 0 failed.
+
+PASS: targeted cargo test -p y901-shell web_debug::tests --offline
+  5 passed, 0 failed.
+  Coverage includes legacy Web fields plus actionTrace, disabled and enabled
+  visibility through tree_summary_with_compat(), and no ACTION_TRACE_SECRET_901
+  leak in the tree summary.
+
+PASS: cargo test -p y901-shell --offline
+  43 passed, 2 ignored, 0 failed.
+
+PASS: cargo clippy -p y901-ui --all-targets --offline -- -D warnings
+
+PASS: cargo clippy -p y901-shell --all-targets --offline -- -D warnings
+
+PASS: wasm32 type check after Web bridge changes
+  cargo check -p y901-shell --target wasm32-unknown-unknown --offline
+
+PASS: targeted rustfmt --check for all touched Rust files
+
+PASS: www/debug.html module script syntax check
+
+PASS: git diff --check for task files
+
+FAIL (unrelated concurrent worktree): cargo fmt --all -- --check
+  Remaining formatting differences are outside this task's write set:
+  - crates/y901-widgets/tests/text_m1_property.rs
+
+Residual risks
+--------------
+- No browser/CDP run was performed for this slice. The Web tree summary path and
+  wasm type check pass, but console-level interaction still needs the host
+  browser verification pass.
+- Web Console can read actionTrace, but it cannot enable UI tracing unless host
+  code or a test calls debug_set_trace_enabled(true) first.
+- Enabled tracing allocates per recorded entry; the disabled hot path remains
+  zero-allocation and does not format or serialize trace data.
+- Full-repository formatting remains blocked by concurrent worktree files
+  outside this task; targeted rustfmt for all touched files passes.

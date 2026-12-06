@@ -1,0 +1,25 @@
+[web-shaping-smoke] PASS: fallback=3/3 sample=324.06px/4 lines textChars=88 canvas=712x418 frames=23/upload=3 ink=4940
+WEB_SHAPING_SMOKE_EXIT=0
+PROBE_EXIT=0
+SHAPED_PROBE={"title":"SMOKE OK {\"ready\":true,\"ok\":true,\"stage\":\"ready\",\"error\":\"\",\"pkgLoaded\":true,\"runtimeStarted\":true,\"runtimeId\":\"default\",\"primaryLoaded\":true,\"fallbackLoaded\":3,\"fallbackTotal\":3,\"fontErrors\":0,\"consoleErrors\":0,\"runtimeTextApplied\":true,\"runtimeTextErrors\":0,\"textLength\":88,\"sampleWidth\":324.06,\"sampleHeight\":170,\"sampleLines\":4,\"sampleRectLines\":4,\"sampleFontsReady\":true,\"canvasWidth\":712,\"canvasHeight\":418,\"runtimeRenderCalls\":10,\"runtimeUploadedFrames\":3,\"runtimeCanvasChanged\":true,\"runtimeCanvasInk\":4940,\"dpr\":1}","fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorMessages":[],"sampleWidth":324.0625,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"frames":10,"uploaded":3,"canvasChanged":true,"canvasBeforeHash":"b4efa027","canvasAfterHash":"21f8ad8f","canvasInk":4940,"consoleErrors":0,"ok":true,"ready":true}
+
+=== 2026-12-05 font-state P1 rerun ===
+BUILD_CMD=pwsh -File scripts/web-build.ps1 -Profile release -Shaping
+BUILD_EXIT=0
+WASM=1666507 B SHA256=d54901b72784d27419a385944291b35546a26e53b48b2e2a1e9b5a9669733a60 mtime=2026-12-05 17:48:57
+SRC_MTIME=2026-12-05 17:39:15
+FRESH=True
+POWERSHELL_SYNTAX_OK tokens=2233
+HTML_INLINE_JS_PARSE_OK scripts=2
+
+NORMAL_CMD=pwsh -NoProfile -File scripts/web-shaping-smoke.ps1 -TimeoutMs 120000
+NORMAL_EXIT=0
+PROBE_SUMMARY={"ready":true,"ok":true,"stage":"ready","error":"","pkgLoaded":true,"runtimeStarted":true,"runtimeId":"default","primaryLoaded":true,"fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorRegression":false,"invalidFallbackRejected":false,"invalidFallbackError":"","consoleErrors":0,"consoleErrorMessages":[],"runtimeTextApplied":true,"runtimeTextErrors":0,"textLength":88,"sampleWidth":324.06,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"sampleFontsReady":true,"canvasWidth":712,"canvasHeight":418,"runtimeRenderCalls":13,"runtimeUploadedFrames":3,"runtimeCanvasChanged":true,"runtimeCanvasInk":4940,"dpr":1}
+[web-shaping-smoke] PASS: mode=normal fallback=3/3 sample=324.06px/4 lines textChars=88 canvas=712x418 frames=13/upload=3 ink=4940
+
+FONT_ERROR_REGRESSION_CMD=pwsh -NoProfile -File scripts/web-shaping-smoke.ps1 -FontErrorRegression -TimeoutMs 120000
+FONT_ERROR_REGRESSION_EXIT=0
+PROBE_SUMMARY={"ready":true,"ok":true,"stage":"ready","error":"","pkgLoaded":true,"runtimeStarted":true,"runtimeId":"default","primaryLoaded":true,"fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorRegression":true,"invalidFallbackRejected":true,"invalidFallbackError":"Y901: 回退字体解析失败（4 字节）","consoleErrors":1,"consoleErrorMessages":["[y901] 回退字体解析失败（4 字节）"],"runtimeTextApplied":true,"runtimeTextErrors":0,"textLength":88,"sampleWidth":324.06,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"sampleFontsReady":true,"canvasWidth":712,"canvasHeight":418,"runtimeRenderCalls":17,"runtimeUploadedFrames":3,"runtimeCanvasChanged":true,"runtimeCanvasInk":4940,"dpr":1}
+[web-shaping-smoke] PASS: mode=font-error-regression fallback=3/3 sample=324.06px/4 lines textChars=88 canvas=712x418 frames=17/upload=3 ink=4940 invalidRejected=True invalidError=Y901: 回退字体解析失败（4 字节） expectedConsoleErrors=1
+
+RESULT=PASS normal_consoleErrors=0 invalidFallbackRejected=true validFallback=3/3 ink=4940

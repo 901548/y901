@@ -8,12 +8,39 @@
 #   scripts/linux-verify.sh            # 需要网络（cargo 解析整个 workspace）
 #   CARGO_FLAGS=--offline scripts/linux-verify.sh   # 依赖已缓存时
 #   SKIP_SLOW=1 scripts/linux-verify.sh             # 跳过 ui/widgets 全量（只跑 x11 专项）
+#   ALLOW_TEST_SKIP=1 scripts/linux-verify.sh       # 仅本地排查：允许 SKIP 标记
 #
 # 退出码：0 = 全部通过；1 = 有失败（会逐项打印 EXIT_*）。
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
 if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
+
+# WSL 的 Mesa D3D12 驱动在 EGL 退出阶段会让测试线程的 TLS 析构 SIGSEGV，
+# 看起来像 X11 后端崩溃（实测 real_window 的 direct_render_tree 用例）。
+# 默认改用 llvmpipe；调用方显式设置 LIBGL_ALWAYS_SOFTWARE 时尊重其选择。
+if [ -z "${LIBGL_ALWAYS_SOFTWARE+x}" ] && grep -qi microsoft /proc/version 2>/dev/null; then
+    export LIBGL_ALWAYS_SOFTWARE=1
+    echo "LIBGL_ALWAYS_SOFTWARE=1 (WSL 默认；显式设置可覆盖)"
+fi
+
+# Bind the evidence to the checkout that produced it. These lines are part of
+# the release-readiness contract: a log without HEAD/WORKTREE_DIRTY is not
+# evidence for the current tree.
+EVIDENCE_HEAD=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+EVIDENCE_DIRTY=$(git status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')
+echo "HEAD=$EVIDENCE_HEAD"
+echo "WORKTREE_DIRTY=$EVIDENCE_DIRTY"
+
+# **平台隔离 Cargo 产物**：Windows 与 WSL 共用同一个工作区时，默认
+# `target/debug` 会同时写入两套 host rlib；之后 Windows cargo 会报
+# E0461（找不到期望 target triple 的 crate）或连带出现类型推断错误。
+# 这里默认把 Linux 产物放到 `target/linux`；调用方仍可显式覆盖。
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/linux}"
+
+SKIP_X11_FILE="target/skip-count.txt"
+SKIP_TEMP_FILE="/tmp/y901-test-skips.txt"
+rm -f "$SKIP_X11_FILE" "$SKIP_TEMP_FILE"
 
 CARGO_FLAGS="${CARGO_FLAGS:-}"
 # 把"是否离线"传给 Rust 测试里自己调 cargo 的地方（`no_c_deps` 守卫会跑
@@ -25,7 +52,65 @@ case "$CARGO_FLAGS" in
 esac
 SLOW="${SKIP_SLOW:-0}"
 FAILED=0
+DEGRADED=0
 declare -a RESULTS=()
+
+classify_outcome() {
+    if [ "$FAILED" -ne 0 ]; then
+        echo "LINUX VERIFY: FAILED"
+        return 1
+    fi
+    if [ "$DEGRADED" -ne 0 ]; then
+        echo "LINUX VERIFY: INCOMPLETE（存在 SKIP_SLOW/SKIP_FULL/ALLOW_TEST_SKIP 降级）"
+        return 2
+    fi
+    echo "LINUX VERIFY: OK"
+    return 0
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    self_failed=0
+    check_outcome() {
+        local failed="$1"
+        local degraded="$2"
+        local want_code="$3"
+        local want_text="$4"
+        FAILED="$failed"
+        DEGRADED="$degraded"
+        local out
+        out=$(classify_outcome)
+        local code=$?
+        if [ "$code" -ne "$want_code" ] || [ "$out" != "$want_text" ]; then
+            echo "[linux-verify] self-test FAIL: failed=$failed degraded=$degraded code=$code out=$out"
+            self_failed=1
+        fi
+    }
+    check_outcome 0 0 0 "LINUX VERIFY: OK"
+    check_outcome 1 0 1 "LINUX VERIFY: FAILED"
+    check_outcome 0 1 2 "LINUX VERIFY: INCOMPLETE（存在 SKIP_SLOW/SKIP_FULL/ALLOW_TEST_SKIP 降级）"
+    if [ "$self_failed" -eq 0 ]; then
+        echo "[linux-verify] self-test ok: 3 outcome cases"
+    fi
+    exit "$self_failed"
+fi
+
+if [ "$SLOW" = "1" ]; then
+    echo "[linux-verify] WARN: SKIP_SLOW=1：跳过 ui/widgets 全量（结果不是发布级）"
+    DEGRADED=1
+fi
+
+# 提前验证 marker 路径可写。测试自己写 marker 失败时不能悄悄退化成“0 skip”。
+for marker in "$SKIP_X11_FILE" "$SKIP_TEMP_FILE"; do
+    mkdir -p "$(dirname "$marker")" 2>/dev/null || {
+        echo "[linux-verify] FAIL: cannot create skip marker directory for $marker"
+        FAILED=1
+    }
+    if ! printf '' >"$marker" 2>/dev/null; then
+        echo "[linux-verify] FAIL: skip marker is not writable: $marker"
+        FAILED=1
+    fi
+done
+rm -f "$SKIP_X11_FILE" "$SKIP_TEMP_FILE"
 
 run() {
     local name="$1"; shift
@@ -39,8 +124,17 @@ run() {
     if [ "$code" -ne 0 ]; then FAILED=1; fi
 }
 
+count_skip_lines() {
+    if [ -f "$1" ]; then
+        awk 'END { print NR }' "$1"
+    else
+        echo 0
+    fi
+}
+
 # 1) x11 后端：编译所有 target（含测试、example）
 run CHECK_X11 cargo check -p y901-backend-x11 --all-targets $CARGO_FLAGS
+run CHECK_X11_SHAPING cargo check -p y901-backend-x11 --features shaping --all-targets $CARGO_FLAGS
 
 # 2) x11 协议 golden（无 X 服务器也能跑）
 run GOLDEN cargo test -p y901-backend-x11 --test golden $CARGO_FLAGS
@@ -49,9 +143,20 @@ run GOLDEN cargo test -p y901-backend-x11 --test golden $CARGO_FLAGS
 if command -v xvfb-run >/dev/null 2>&1; then
     run REAL_WINDOW xvfb-run -a -s "-screen 0 1280x800x24" \
         cargo test -p y901-backend-x11 --test real_window $CARGO_FLAGS
+    # 真实 X11 窗口 + SoftBackend shaped 文本：不能只测 render 层的纯函数。
+    run SHAPED_X11 xvfb-run -a -s "-screen 0 1280x800x24" \
+        cargo test -p y901-backend-x11 --features shaping --test shaped_x11 $CARGO_FLAGS
+    # 控件层 shaped 光标/折行：TextInput、TextArea、Label 必须一起过，
+    # 否则“X11 能画”仍然可能对应“点击/折行用错宽度”。text_m1_matrix 还验证
+    # Thai / emoji ZWJ / CJK 的真实字体回退；缺字体时必须红，不能依赖
+    # workspace 默认轮把 feature-gated 目标跑成 0 tests。
+    run SHAPED_WIDGETS cargo test -p y901-shell --features shaping \
+        --test shaped_text_input --test shaped_text_area --test shaped_text_label \
+        --test text_m1_matrix $CARGO_FLAGS
 else
     echo "[linux-verify] WARN: 没有 xvfb-run，跳过 real_window（结果不能算通过）"
     RESULTS+=("REAL_WINDOW=SKIP")
+    RESULTS+=("SHAPED_X11=SKIP")
     FAILED=1
 fi
 
@@ -60,6 +165,7 @@ fi
 #     v0.2.3 实测就积了 6 条（redundant_guards / needless_return / never_loop /
 #     manual_div_ceil / manual_contains / double_ended_iterator_last），已全部修掉。
 run CLIPPY_X11 cargo clippy -p y901-backend-x11 --all-targets $CARGO_FLAGS -- -D warnings
+run CLIPPY_X11_SHAPING cargo clippy -p y901-backend-x11 --features shaping --all-targets $CARGO_FLAGS -- -D warnings
 
 # 4) Soft 描边：曾长期不在 Linux 验收范围内（STATUS.md 已记录该缺口）
 run STROKE cargo test -p y901-render --test stroke_round_aa $CARGO_FLAGS
@@ -113,6 +219,10 @@ if [ "${SKIP_FULL:-0}" != "1" ]; then
         PASSED=$(grep 'test result:' "$FULL_LOG" | sed -n 's/.* \([0-9]\+\) passed;.*/\1/p' | awk '{s+=$1} END{print s+0}')
         IGNORED=$(grep 'test result:' "$FULL_LOG" | sed -n 's/.* \([0-9]\+\) ignored;.*/\1/p' | awk '{s+=$1} END{print s+0}')
         TARGETS=$(grep -c 'test result:' "$FULL_LOG")
+        if [ "$TARGETS" -le 0 ] || [ "$PASSED" -le 0 ]; then
+            echo "[linux-verify] FAIL: FULL_WORKSPACE produced no observable test results (passed=$PASSED targets=$TARGETS)"
+            FAILED=1
+        else
         NUMBERS=docs/evidence/linux-numbers.txt
         mkdir -p "$(dirname "$NUMBERS")"
         {
@@ -124,20 +234,39 @@ if [ "${SKIP_FULL:-0}" != "1" ]; then
             echo "#"
             echo "# 生成：在 Linux 上 bash scripts/linux-verify.sh（默认会跑全量 workspace 测试）"
             echo "# 会把结果写回仓库里的这个文件，随后把文件带回 Windows 提交。"
+            echo "# 发布证据必须带当前 HEAD 且 WORKTREE_DIRTY=0；旧文件只作非发布参考。"
+            echo "HEAD=$EVIDENCE_HEAD"
+            echo "WORKTREE_DIRTY=$EVIDENCE_DIRTY"
             echo "passed=$PASSED"
             echo "ignored=$IGNORED"
             echo "targets=$TARGETS"
         } >"$NUMBERS"
         echo "[linux-verify] wrote $NUMBERS (passed=$PASSED ignored=$IGNORED targets=$TARGETS)"
         echo "[linux-verify] REMINDER: copy this file back to the Windows checkout and commit it."
+        fi
+    fi
+else
+    echo "[linux-verify] WARN: SKIP_FULL=1：没有跑全量 workspace（结果不是发布级）"
+    DEGRADED=1
+fi
+
+X11_SKIPS=$(count_skip_lines "$SKIP_X11_FILE")
+TEMP_SKIPS=$(count_skip_lines "$SKIP_TEMP_FILE")
+SKIP_COUNT=$((X11_SKIPS + TEMP_SKIPS))
+echo "SKIP_COUNT=$SKIP_COUNT"
+echo "[linux-verify] skip breakdown: x11=$X11_SKIPS temp=$TEMP_SKIPS"
+if [ "$SKIP_COUNT" -gt 0 ]; then
+    if [ "${ALLOW_TEST_SKIP:-0}" = "1" ]; then
+        echo "[linux-verify] WARN: $SKIP_COUNT skip(s) allowed by ALLOW_TEST_SKIP=1"
+        DEGRADED=1
+    else
+        echo "[linux-verify] FAIL: $SKIP_COUNT test(s) skipped; set ALLOW_TEST_SKIP=1 only for local debugging"
+        FAILED=1
     fi
 fi
 
 echo
 echo "=== 汇总 ==="
 for r in "${RESULTS[@]}"; do echo "$r"; done
-if [ "$FAILED" -ne 0 ]; then
-    echo "LINUX VERIFY: FAILED"
-    exit 1
-fi
-echo "LINUX VERIFY: OK"
+classify_outcome
+exit $?

@@ -1,0 +1,540 @@
+[gate] MSRV (rustc >= 1.92) ...
+[gate] ok: rustc 1.92.0 (ded5c06cf 2025-12-08)
+[gate] cargo fmt --all -- --check ...
+[gate] ok: fmt clean
+[gate] PowerShell script encoding (non-ASCII scripts need a UTF-8 BOM) ...
+[gate] ok: script encodings safe
+[gate] cargo test --workspace (count must not drop below baseline) ...
+[gate] passed=2162 failed=0 baseline=2162
+[gate] ok: 2162 tests (>= baseline 2162), 0 failed
+[gate] test inventory fingerprint (per-binary test names) ...
+[inv] ok: 230 binaries match test-inventory.txt (parse check: sum=2250 == listed=2250)
+[gate] ok: test inventory matches
+[gate] SKIP bookkeeping (every 'SKIP[GPU]/SKIP[ENV]' print must also write the marker file) ...
+[gate] ok: every SKIP print also records the marker file
+[gate] release-gate guardrail self-tests ...
+[test-gate-release-output] ok: normal dev-profile output -> Ok=True
+[test-gate-release-output] ok: DEV stale conclusion -> Ok=False
+[test-gate-release-output] ok: CACHED conclusion -> Ok=False
+[test-gate-release-output] ok: not-releasable conclusion -> Ok=False
+[test-gate-release-output] ok: exit 2 even with GATE OK text -> Ok=False
+[test-gate-release-output] ok: trailing output after GATE OK -> Ok=False
+[test-gate-release-output] ok: 6 cases
+[web-smoke-online] ok: web-smoke declares -Online
+[web-smoke-online] ok: web-template-smoke declares -Online
+[web-smoke-online] ok: web-smoke cargo commands do not hardcode --offline
+[web-smoke-online] ok: web-template-smoke cargo commands do not hardcode --offline
+[web-smoke-online] ok: web-smoke has explicit default-offline flag
+[web-smoke-online] ok: web-template-smoke has explicit default-offline flag
+[web-smoke-online] ok: web-smoke resolves wasm-bindgen against Cargo.lock
+[web-smoke-online] ok: web-build resolves wasm-bindgen against Cargo.lock
+[web-smoke-online] ok: explicit wasm-bindgen version mismatch is a hard failure
+[web-smoke-online] ok: web-smoke locks ARIA topology recovery assertions
+[web-smoke-online] ok: web-smoke locks same-id IME focus recovery assertions
+[web-smoke-online] ok: web-smoke locks same-id IME installation transaction rollback
+[web-smoke-online] ok: gate forwards -Online to web-smoke
+[web-smoke-online] ok: gate forwards -Online to template smoke
+[web-smoke-online] ok: gate runs this online/offline guard
+[web-smoke-online] ok: gate declares -Online
+[web-smoke-online] ok: online/offline static contract
+[gate-audit2] ok: gate: wasm workspace all-targets check is wired
+[gate] ok: valid running=2 passed=2 ignored=0
+[gate-audit2] ok: tests: observed graph passes
+[gate-audit2] ok: tests: missing graph is rejected
+[gate-audit2] ok: tests: zero-test target is rejected
+[gate-audit2] ok: gate: wasm skip exits 2
+[gate-audit2] ok: CI verdict: GPU-only exit 2 passes
+[gate-audit2] ok: CI verdict: web/wasm exit 2 fails
+[gate-audit2] ok: CI verdict: trailing mixed reasons fail
+[gate-audit2] ok: CI verdict: trailing cargo output after GPU verdict fails
+[gate-audit2] ok: CI verdict: zero GPU count is not accepted
+[gate-audit2] ok: CI verdict: exit 0 is not the CI exception
+[gate-audit2] ok: gate: stale message is not strict OK
+[gate-audit2] ok: gate: cached message is not strict OK
+[gate-audit2] ok: gate: clean outcome is strict GATE OK
+[gate-audit2] ok: gate: matching baseline passes
+[gate-audit2] ok: gate: stale numbers baseline is rejected
+[gate-audit2] ok: wasm target detector: installed
+[gate-audit2] ok: wasm target detector: absent
+[gate-audit2] ok: skip scan: console-only eprintln is rejected
+[gate-audit2] ok: skip scan: console-only println is rejected
+[gate-audit2] ok: skip scan: lowercase skippedFrames is not a SKIP marker
+[gate-audit2] ok: skip scan: uppercase write SKIP still requires bookkeeping
+[gate-audit2] ok: skip scan: marker alongside console skip passes
+[gate-audit2] ok: skip summary: GPU/ENV categories counted
+[gate-audit2] ok: skip summary: legacy marker rejected
+[gate-audit2] ok: skip marker: writable temp path
+[gate-audit2] ok: skip marker: probe cleaned up
+[gate] FAIL: skip marker is not writable: F:\Y901\target\tmp\y901-gate-audit2-24748705ed544f6b8725e9b57955344b\blocker\skip.txt (使用“3”个参数调用“WriteAllText”时发生异常:“未能找到路径“F:\Y901\target\tmp\y901-gate-audit2-24748705ed544f6b8725e9b57955344b\blocker\skip.txt.probe”的一部分。”)
+[gate-audit2] ok: skip marker: unwritable path is rejected
+[gate-audit2] ok: skip scan: repository crates have no unbookkept SKIP prints
+[gate-audit2] ok: Linux evidence: final OK accepted
+[gate-audit2] ok: Linux evidence: FAILED rejected
+[gate-audit2] ok: Linux evidence: INCOMPLETE rejected
+[gate-audit2] ok: Linux evidence: nonzero EXIT rejected
+[gate-audit2] ok: Linux evidence: trailing output rejected
+[gate-audit2] ok: Linux evidence: embedded test failure rejected
+[gate-audit2] ok: Linux evidence: missing HEAD is BLOCKED
+[gate-audit2] ok: Linux evidence: missing step matrix entry is rejected
+[gate-audit2] ok: Linux evidence: duplicate step entry is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with nonzero step is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with a skip is rejected
+[gate-audit2] ok: Linux evidence: dirty worktree stamps are BLOCKED
+[gate-audit2] ok: Linux evidence: HEAD mismatch is BLOCKED
+[gate-audit2] ok: readiness: failures exit 1
+[gate-audit2] ok: readiness: critical skip exits 2
+[gate-audit2] ok: readiness: clean exits 0
+[gate-audit2] ok: readiness: RequireReady blocks explicit BLOCKED
+[gate-audit2] ok: tag: annotated tag at HEAD passes
+[gate-audit2] ok: tag: lightweight tag is rejected
+[gate-audit2] ok: tag: annotated tag at another commit is rejected
+[gate-audit2] ok: publish decision: yanked target fails
+[gate-audit2] ok: publish decision: published but not yanked is skipped
+[gate-audit2] ok: publish decision: absent target is published
+[gate-audit2] ok: include-ignored: aggregate passed/targets
+[gate-audit2] ok: include-ignored: no-result aggregate is zero
+[gate-audit2] ok: include-ignored: failed aggregate is nonzero
+[gate-audit2] ok: web: failures exit 1
+[gate-audit2] ok: web: skip is incomplete by default
+[gate-audit2] ok: web: allow-skip is explicitly non-release
+[gate-audit2] ok: web: no skip is pass
+[gate-audit2] ok: inventory: observed new binary is rejected
+[gate-audit2] ok: inventory: known-only observations pass
+[gate-audit2] ok: wasm budget: exact limit passes
+[gate-audit2] ok: wasm budget: over limit fails
+[gate-audit2] ok: wasm budget: zero-byte artifact fails
+[gate-audit2] ok: wasm budget: non-positive budget fails
+[gate-audit2] ok: wasm budget: web-build joins bundle list for child pwsh
+[gate-audit2] ok: wasm budget: web-build hard-gates only the release profile
+[gate-audit2] ok: wasm budget: dev build reports explicit release-budget skip
+[gate-audit2] ok: wasm budget: parser reads named key
+[gate-audit2] ok: wasm budget script: exact-limit artifact passes
+[gate-audit2] ok: wasm budget script: comma-separated bundle list passes
+[gate-audit2] ok: wasm budget script: over-limit artifact fails
+[gate-audit2] ok: wasm budget script: zero-byte artifact fails
+[gate-audit2] ok: wasm budget script: missing artifact fails
+[gate-audit2] ok: wasm budget script: positional bundle misuse fails closed
+[gate-audit2] ok: scripts: every PowerShell file parses
+[gate-audit2] ok: scripts: non-ASCII files have a UTF-8 BOM
+[gate-audit2] ok: all injected cases
+[test-evidence-provenance] ok: current HEAD + clean tree is release-grade -> ok=True bound=True
+[test-evidence-provenance] ok: old HEAD is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: missing HEAD is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: dirty evidence is rejected when head binding is required -> ok=False bound=False
+[test-evidence-provenance] ok: legacy unbound evidence is allowed only outside release mode -> ok=True bound=False
+[test-evidence-provenance] ok: 5 cases
+[test-release-readiness-a11y] ok: root smoke beats older cross-platform tree -> fresh / a11y-smoke-2026-12-06.log
+[test-release-readiness-a11y] ok: NVDA audio is not machine UIA evidence -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: stale evidence is rejected -> stale / 
+[test-release-readiness-a11y] ok: self-test SKIP does not beat real evidence -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: a11y-named generic log is rejected -> missing / 
+[test-release-readiness-a11y] ok: raw AT-SPI pyatspi tree is accepted -> fresh / a11y-atspi-linux-2026-12-05.log
+[test-release-readiness-a11y] ok: current HEAD + clean tree accepted in release mode -> fresh / a11y-smoke-2026-12-06.log
+[test-release-readiness-a11y] ok: old HEAD rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: missing HEAD rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: dirty evidence rejected in release mode -> unbound / 
+[test-release-readiness-a11y] ok: legacy unbound evidence remains usable outside release mode -> fresh / a11y-uia-windows-2026-12-01-action-smoke.log
+[test-release-readiness-a11y] ok: 11 cases
+[test-semver-no-tag] ok: no tag without bootstrap is rejected
+[test-semver-no-tag] ok: Y901_SEMVER_BOOTSTRAP=1 allows first release
+[test-semver-no-tag] ok: -Bootstrap allows first release
+[test-semver-no-tag] ok: 3 cases
+[ci-static] ok: windows gate runs strict Web smoke
+[ci-static] ok: windows gate keeps -SkipGpu
+[ci-static] ok: windows gate installs workspace wasm-bindgen 0.2.129
+[ci-static] ok: windows gate installs template wasm-bindgen 0.2.130
+[ci-static] ok: windows gate exports WASM_BINDGEN for web-smoke
+[ci-static] ok: windows gate exports template WASM_BINDGEN
+[ci-static] ok: windows gate verifies both wasm-bindgen versions
+[ci-static] ok: windows gate fetches developer-template dependencies
+[ci-static] ok: windows gate fetches wasm dependencies
+[ci-static] ok: semver-checks has no check-semver-bump fallback
+[ci-static] ok: semver-checks has explicit audited bootstrap
+[ci-static] ok: semver-checks fails when baseline is missing
+[ci-static] ok: semver-checks runs the tool directly
+[ci-static] ok: semver-checks enables pipefail
+[ci-static] ok: semver-guard requires explicit bootstrap when no tag exists
+[ci-static] ok: semver-guard no longer silently skips a missing tag
+[ci-static] ok: semver-guard CI passes the bootstrap variable
+[ci-static] ok: a11y zero-C guard enables pipefail
+[ci-static] ok: gate 4c comment no longer says workspace is unchecked
+[ci-static] ok: gate 4c keeps workspace all-targets
+[ci-static] ok: gate checks git diff exit code
+[ci-static] ok: gate switches wasm-bindgen for template smoke
+[ci-static] ok: inventory checks --list process exit code
+[ci-static] ok: inventory fails after a --list exit failure
+[ci-static] ok: numbers writer records HEAD
+[ci-static] ok: numbers writer records WORKTREE_DIRTY
+[ci-static] ok: sync has strict head-bound check
+[ci-static] ok: linux numbers record HEAD
+[ci-static] ok: linux numbers record WORKTREE_DIRTY
+[ci-static] ok: readiness enforces head-bound numbers
+[ci-static] ok: readiness passes head binding to a11y selector
+[ci-static] ok: gate declares release evidence mode
+[ci-static] ok: gate enforces head-bound numbers only in release mode
+[ci-static] ok: readiness forwards release evidence mode
+[ci-static] ok: gate runs test-evidence-provenance.ps1
+[ci-static] ok: gate runs test-release-readiness-a11y.ps1
+[ci-static] ok: gate runs test-semver-no-tag.ps1
+[ci-static] ok: gate runs test-ci-static-guards.ps1
+[ci-static] ok: a11y smoke records HEAD provenance
+[ci-static] ok: a11y smoke records worktree dirty count
+[ci-static] ok: a11y smoke computes provenance from git
+[ci-static] ok: HANDOFF no longer says all-targets is out of gate scope
+[ci-static] ok: STATUS no longer says all-targets is out of gate scope
+[ci-static] ok: STATUS no longer claims empty_state uses std::time::Instant
+[ci-static] ok: all static gate contracts
+[gate] ok: gate guardrails self-tested
+[gate] markdown relative links resolve (no 404s in the docs index) ...
+[gate] ok: markdown links resolve
+[gate] crate README links are absolute (crates.io rebases relative links) ...
+[gate] ok: crate README links are absolute
+[gate] cargo clippy (exit code must be 0 AND warnings must be 0) ...
+[gate] ok: exit 0, 0 warnings
+[gate] shaping feature check (Win32 all targets) ...
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling libm v0.2.16
+    Checking smallvec v1.16.6
+    Checking unicode-properties v0.1.5
+    Checking unicode-bidi-mirroring v0.4.0
+    Checking bytemuck v1.25.2
+    Checking unicode-ccc v0.4.0
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Checking windows-sys v0.59.0
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Checking y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+    Checking y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Checking core_maths v0.1.1
+    Checking ttf-parser v0.25.1
+    Checking rustybuzz v0.20.1
+   Compiling syn v2.0.119
+    Checking y901-render v0.11.0 (F:\Y901\crates\y901-render)
+    Checking y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+   Compiling windows-interface v0.59.3
+   Compiling windows-implement v0.60.2
+    Checking windows-core v0.62.2
+    Checking windows-future v0.3.2
+    Checking windows-numerics v0.3.1
+    Checking windows-collections v0.3.2
+    Checking windows v0.62.2
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.42s
+
+[gate] shaping Win32 unit tests ...
+   Compiling unicode-ccc v0.4.0
+   Compiling smallvec v1.16.6
+   Compiling unicode-properties v0.1.5
+   Compiling unicode-bidi-mirroring v0.4.0
+   Compiling bytemuck v1.25.2
+   Compiling libm v0.2.16
+   Compiling windows-sys v0.59.0
+   Compiling windows-core v0.62.2
+   Compiling windows-future v0.3.2
+   Compiling windows-collections v0.3.2
+   Compiling windows-numerics v0.3.1
+   Compiling core_maths v0.1.1
+   Compiling windows v0.62.2
+   Compiling ttf-parser v0.25.1
+   Compiling rustybuzz v0.20.1
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.33s
+     Running unittests src\lib.rs (target\debug\deps\y901_backend_win32-8f4af29bad2e94c8.exe)
+
+running 168 tests
+test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached ... ignored, 寰熀鍑嗭細cargo test -p y901-backend-win32 --lib env_cache -- --ignored --nocapture
+test backend::batch_plan_tests::plan_preserves_gap_image_gap_order ... ok
+test backend::d3d11::gpu_timer_tests::gpu_tick_math_does_not_overflow_u64 ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_convert_to_duration ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges ... ok
+test backend::d3d11::render_guard_tests::accepts_ready_atlas_with_nonzero_size ... ok
+test backend::d3d11::render_guard_tests::rejects_everything_at_once ... ok
+test backend::d3d11::render_guard_tests::rejects_unsynced_atlas ... ok
+test backend::batch_plan_tests::plan_reuses_the_existing_allocation ... ok
+test backend::batch_plan_tests::plan_skips_zero_count_marks_and_handles_empty_frames ... ok
+test backend::clip_quad_tests::inside_is_unchanged ... ok
+test backend::clip_quad_tests::partial_top_overflow_shrinks_and_remaps_uv ... ok
+test backend::font::font_probe::coverage_classifier_handles_present_substituted_and_missing ... ok
+test backend::d3d11::env_cache_tests::cached_gamma_matches_a_fresh_parse ... ok
+test backend::d3d11::env_cache_tests::cached_debug_flag_matches_a_fresh_read ... ok
+test backend::d3d11::render_guard_tests::rejects_zero_size ... ok
+test backend::d3d11::render_guard_tests::rgba_atlas_subresource_uses_byte_pitches ... ok
+test backend::font::bearing_tests::dwrite_bottom_is_converted_to_y_up_bearing ... ok
+test backend::font::cell_metrics_tests::font_size_changes_cell_size ... ok
+test backend::d3d11::pipeline_capacity_tests::create_pipeline_initialises_the_capacity_with_the_buffer ... ok
+test backend::font::cell_metrics_tests::invalid_font_size_is_clamped ... ok
+test backend::clip_quad_tests::zero_size_is_dropped ... ok
+test backend::d3d11::device_object_lifetime_tests::rebuild_resets_every_device_owned_field ... ok
+test backend::d3d11::gpu_timer_tests::query_vtable_slots_match_d3d11_abi ... ok
+test backend::font::cell_metrics_tests::default_font_still_16px ... ok
+test backend::d3d11::gpu_timer_tests::gpu_timer_read_uses_one_deadline_and_does_not_busy_wait ... ok
+test backend::clip_quad_tests::outside_is_dropped ... ok
+test backend::d3d11::env_cache_tests::cached_render_selftest_flags_match_fresh_reads ... ok
+test backend::d3d11::gpu_timer_tests::query_polling_respects_a_shared_deadline ... ok
+test backend::font::options_tests::default_font_is_nsimsun_16 ... ok
+test backend::font::font_probe::negatively_cached_glyph_uses_single_cache_probe ... ok
+test backend::font::font_probe::transient_rasterize_errors_are_not_negatively_cached ... ok
+test backend::font::font_probe::repeated_missing_glyph_is_negatively_cached_per_pixel_size ... ok
+test backend::font::font_probe::cached_glyph_hit_uses_single_cache_probe ... ok
+test backend::font::font_probe::coverage_reports_missing_instead_of_default_present ... ok
+test backend::font::font_probe::scaled_glyph_cache_is_cleared_when_glyphs_are_evicted ... ok
+test backend::font::font_probe::scaled_glyph_cache_hit_skips_hash_probe ... ok
+test backend::font::font_probe::missing_glyph_negative_cache_is_bounded ... ok
+test backend::font::options_tests::defaults_are_none ... ok
+test backend::font::font_probe::text_engine_glyph_at_scale_matches_glyph_at_size_without_mips ... ok
+test backend::font::font_probe::soft_backend_surfaces_text_engine_missing_glyph_stats ... ok
+test backend::font::options_tests::font_config_changes_cell_size ... ok
+test backend::font::span_tests::span_matches_core_implementation ... ok
+test backend::gfx_layout_tests::gfx_instance_layout_matches_d3d_instance ... ok
+test backend::glyph_geometry_tests::clip_quad_fully_contained_is_identity ... ok
+test backend::glyph_geometry_tests::clip_quad_grid_matches_reference ... ok
+test backend::glyph_geometry_tests::clip_quad_outside_is_none ... ok
+test backend::font::font_probe::font_probe ... ok
+test backend::glyph_geometry_tests::cjk_offset_centers_glyph_in_two_cells ... ok
+test backend::glyph_geometry_tests::exact_2to1_has_zero_offset ... ok
+test backend::glyph_geometry_tests::clip_quad_partial_overlap_matches_reference ... ok
+test backend::glyph_geometry_tests::glyph_pos_snaps_to_pixel_grid ... ok
+test backend::glyph_geometry_tests::glyph_top_uses_y_up_bottom_bearing ... ok
+test backend::glyph_geometry_tests::matches_soft_backend_baseline ... ok
+test backend::glyph_geometry_tests::oversized_advance_gets_negative_offset ... ok
+test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ignored, 闇�瑕佺湡瀹炵獥鍙ｄ笌 D3D11 璁惧
+test backend::glyph_geometry_tests::fractional_baseline_snaps_to_integer_top ... ok
+test backend::render_stats_tests::acc_not_seen_stays_unmeasured ... ok
+test backend::render_stats_tests::acc_zero_segment_inside_a_retry_does_not_lose_the_other_segment ... ok
+test backend::render_stats_tests::acc_zero_duration_is_written_as_zero ... ok
+test backend::render_stats_tests::acc_accumulates_disjoint_intervals ... ok
+test backend::rebuild_source_tests::rebuild_calls_update_atlas ... ok
+test ime::ime_form_tests::composition_uses_client_coords_candidate_uses_screen_coords ... ok
+test backend::render_stats_tests::flush_into_does_not_mask_a_successful_measurement_with_failure_reason ... ok
+test backend::render_stats_tests::flush_into_never_writes_compositor ... ok
+test backend::shaped_text_tests::shaped_carets_cover_both_endpoints ... ok
+test backend::shaped_text_tests::measure_text_width_equals_shaped_line_width ... ok
+test popup_surface::tests::mouse_activation_requires_registered_style_and_actual_focus ... ok
+test backend::render_stats_tests::acc_is_copy_and_default_is_empty ... ok
+test backend::shaped_text_tests::shaped_cache_requires_exact_text_and_px ... ok
+test backend::shaped_text_tests::ascii_does_not_enter_the_shaped_path ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_retains_unavailable_on_retry_query_failure ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_discards_rejected_timing ... ok
+test popup_surface::tests::keyboard_focus_style_change_refreshes_nonclient_frame_first ... ok
+test popup_surface::tests::mouse_activation_tracks_keyboard_focus ... ok
+test popup_surface::tests::popup_deactivation_ignores_only_same_owner_windows ... ok
+test popup_surface::tests::owner_registry_is_token_scoped_and_old_unregister_is_a_noop ... ok
+test backend::render_stats_tests::flush_into_explains_gpu_query_failure_instead_of_writing_zero ... ok
+test backend::shaped_text_tests::auto_fallback_is_visible_and_rejected_at_runtime ... ok
+test popup_surface::tests::popup_set_rect_flags_keep_z_order_stable ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_preserves_non_gpu_accumulators ... ok
+test backend::render_stats_tests::flush_into_writes_only_executed_stages_and_all_counters ... ok
+test window::char_filter_tests::key_state_is_consumed_by_exactly_one_char ... ok
+test window::char_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::char_filter_tests::mismatched_key_and_char_still_delivers ... ok
+test window::char_filter_tests::printable_char_still_fires ... ok
+test window::dirty_plan_tests::empty_region_returns_none ... ok
+test window::dirty_plan_tests::exactly_at_limit_still_partial ... ok
+test window::char_filter_tests::tab_key_does_not_double_fire ... ok
+test window::dirty_plan_tests::full_region_returns_none ... ok
+test window::dirty_plan_tests::too_many_dirty_rects_falls_back_to_full ... ok
+test window::dirty_stats_tests::area_sum_saturates_at_u64_max ... ok
+test window::char_filter_tests::enter_key_does_not_double_fire ... ok
+test backend::shaped_text_tests::directional_shaped_cache_isolated_for_neutral_punctuation ... ok
+test window::dirty_stats_tests::d3d_plan_and_stats_consume_the_same_clamped_rects ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
+test window::dirty_stats_tests::empty_list_is_zero ... ok
+test window::dirty_stats_tests::d3d_plan_zero_viewport_and_full_path_are_consistent ... ok
+test window::dirty_stats_tests::degenerate_rects_contribute_zero_area_but_still_count ... ok
+test window::key_filter_tests::enter_key_does_not_double_fire ... ok
+test window::key_filter_tests::backspace_and_escape_do_not_double_fire ... ok
+test window::lifecycle_lookup_tests::hwnd_reuse_requires_matching_lifecycle ... ok
+test window::dirty_stats_tests::rect_list_counts_each_rect_area_without_de_duplication ... ok
+test window::dirty_stats_tests::full_frame_area_uses_u128_before_clamping ... ok
+test window::key_filter_tests::only_duplicate_char_keys_are_mapped ... ok
+test window::dirty_stats_tests::extreme_rect_coordinates_do_not_overflow_i32 ... ok
+test window::dirty_stats_tests::inverted_rect_does_not_underflow ... ok
+test window::key_filter_tests::tab_key_does_not_double_fire ... ok
+test window::key_filter_tests::printable_char_still_fires ... ok
+test window::lifecycle_lookup_tests::pending_cleanup_requires_matching_lifecycle ... ok
+test window::lifecycle_lookup_tests::close_failure_preserves_lifecycle_and_table ... ok
+test window::lifecycle_lookup_tests::destroy_identity_mismatch_never_touches_reused_hwnd ... ok
+test window::dirty_stats_tests::full_frame_counts_one_rect_and_whole_viewport ... ok
+test window::lifecycle_lookup_tests::missing_table_is_reported_without_raw_destroy ... ok
+test window::native_popup_adapter_tests::geometry_generation_change_updates_rect_but_keeps_layer_identity ... ok
+test window::native_popup_adapter_tests::ime_ignores_anchor_when_owner_or_anchor_is_absent ... ok
+test window::native_popup_adapter_tests::ime_popup_requires_matching_live_applied_and_focused_surface ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_for_keyboard_focus ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_when_applied_generation_or_id_is_stale ... ok
+test window::native_popup_adapter_tests::adapter_selects_a_multi_layer_native_suffix_bottom_to_top ... ok
+test window::native_popup_adapter_tests::adapter_selects_only_the_native_suffix ... ok
+test window::native_popup_adapter_tests::external_loss_rebuild_budget_is_one_shot ... ok
+test window::native_popup_adapter_tests::focus_failure_retains_surface_identity_and_retries_without_fallback ... ok
+test window::native_popup_adapter_tests::ime_main_owner_targets_main_window_with_client_coords ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_when_surface_is_missing_or_mismatched ... ok
+test window::native_popup_adapter_tests::modal_stack_uses_overlay_without_forcing_in_window_hosting ... ok
+test window::native_popup_adapter_tests::invalid_z_index_duplicate_id_or_owner_fails_closed ... ok
+test window::native_popup_adapter_tests::keyboard_and_pointer_only_track_the_exact_owner ... ok
+test window::native_popup_adapter_tests::native_layer_selection_reads_the_stack_snapshot_only ... ok
+test window::native_popup_adapter_tests::native_marker_below_top_fails_closed ... ok
+test window::native_popup_adapter_tests::stable_generation_reuses_the_same_plan ... ok
+test backend::shaped_text_tests::shaped_layout_cache_uses_cluster_face_selector ... ok
+test window::native_popup_adapter_tests::non_contiguous_native_suffix_fails_closed ... ok
+test window::native_popup_adapter_tests::stack_none_with_native_marker_fails_closed ... ok
+test window::native_popup_adapter_tests::stack_none_without_native_markers_keeps_overlay ... ok
+test window::physical_font_size_tests::dpi_change_does_not_double_scale ... ok
+test window::physical_font_size_tests::scale_125_grows_size ... ok
+test window::physical_font_size_tests::scale_200_and_floor ... ok
+test window::physical_font_size_tests::scale_one_is_identity ... ok
+test window::repaint_request_tests::repaint_request_is_one_shot ... ok
+test window::scale_from_dpi_tests::dpi_120_is_scale_125 ... ok
+test window::present_sync_tests::soft_present_retry_backoff_is_finite_and_exponential ... ok
+test window::scale_from_dpi_tests::dpi_144_is_scale_150 ... ok
+test window::scale_from_dpi_tests::dpi_96_is_scale_one ... ok
+test window::scale_from_dpi_tests::dpi_zero_falls_back_to_one ... ok
+test window::soft_font_engine_tests::forced_soft_defaults_to_self_except_for_explicit_legacy ... ok
+test window::wndproc_sequence_tests::enter_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::invalid_codepoint_is_dropped ... ok
+test window::wndproc_sequence_tests::tab_key_produces_exactly_one_event ... ok
+test window::wndproc_sequence_tests::unrelated_message_yields_nothing ... ok
+test window::present_sync_tests::full_width_and_non_contiguous_rects_keep_outside_sentinels ... ok
+test window::wndproc_sequence_tests::printable_key_produces_keydown_and_char ... ok
+test backend::shaped_text_tests::platform_fallbacks_enable_complex_script_layout ... ok
+test window::soft_font_engine_tests::forced_soft_builder_registers_platform_fallbacks_before_first_draw ... ok
+test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
+test window::present_sync_tests::backend_render_clean_skip_and_pending_retry_outcomes_are_explicit ... ok
+test window::present_sync_tests::render_with_sync_0_passes_0 ... ok
+test window::device_rebuild_image_tests::shared_texture_refcount_and_content_survive_device_rebuild ... ok
+test window::present_sync_tests::render_with_sync_2_passes_2 ... ok
+test window::present_sync_tests::half_frame_present_keeps_first_rect_and_full_retry_overwrites_it ... ok
+test window::present_sync_tests::partial_gdi_blit_uses_top_down_source_rows ... ok
+test window::present_sync_tests::gdi_blit_rejects_non_exact_frame_buffer_contract ... ok
+test window::present_sync_tests::run_loop_does_not_exit_on_transient_present_failure ... ok
+test window::device_rebuild_image_tests::image_survives_device_rebuild_with_same_texture_id ... ok
+test window::present_sync_tests::render_passes_sync_1_to_present ... ok
+test window::present_sync_tests::soft_present_failures_become_fatal_at_the_explicit_threshold ... ok
+test window::present_sync_tests::soft_backend_partial_gdi_blit_matches_framebuffer_bytes ... ok
+test window::present_sync_tests::soft_present_failure_is_retryable_and_retries_next_frame ... ok
+
+test result: ok. 166 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.34s
+
+
+[gate] ok: y901-backend-win32 --lib (shaping) running=168 passed=166 ignored=2
+[gate] shaping shell integration (text_m1_matrix) ...
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.79s
+     Running tests\text_m1_matrix.rs (target\debug\deps\text_m1_matrix-5868ab8d22ee4223.exe)
+
+running 13 tests
+test emoji_input_backspace_and_clicks_stay_on_cluster_boundaries ... ok
+test zwj_emoji_label_and_area_wrap_without_splitting_clusters ... ok
+test thai_rich_text_measure_and_draw_agree_per_line ... ok
+test text_area_pure_emoji_click_and_backspace_stay_on_shaped_clusters ... ok
+test emoji_without_zwj_or_variation_selector_still_enters_shaped_path ... ok
+test pure_emoji_label_render_produces_ink_without_visible_missing_glyphs ... ok
+test rich_text_mixed_cjk_emoji_latin_wraps_without_kinsoku_loss ... ok
+test text_area_thai_wraps_with_real_shaped_layout ... ok
+test text_area_and_label_cjk_kinsoku_use_consistent_shaped_layout ... ok
+test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
+test thai_and_cjk_mixed_text_inputs_use_shaped_carets_and_draw_width ... ok
+test thai_label_wraps_on_real_shaped_widths ... ok
+test mixed_bidi_cjk_label_wraps_without_kinsoku_or_cluster_loss ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+
+[gate] ok: text_m1_matrix running=13 passed=13 ignored=0
+[gate] shaping shell integration (shaped_text_label) ...
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.13s
+     Running tests\shaped_text_label.rs (target\debug\deps\shaped_text_label-cc619e93548d2961.exe)
+
+running 2 tests
+test pure_rtl_single_line_draws_once_with_shaped_width ... ok
+test shaped_wrapped_labels_match_measure_and_draw ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+
+[gate] ok: shaped_text_label running=2 passed=2 ignored=0
+[gate] shaping shell integration (shaped_text_input) ...
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.06s
+     Running tests\shaped_text_input.rs (target\debug\deps\shaped_text_input-06bb5c372ada1d83.exe)
+
+running 1 test
+test rtl_text_input_click_uses_shaped_caret_positions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+
+[gate] ok: shaped_text_input running=1 passed=1 ignored=0
+[gate] shaping shell integration (shaped_text_area) ...
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.09s
+     Running tests\shaped_text_area.rs (target\debug\deps\shaped_text_area-11ef225cb6e3d862.exe)
+
+running 1 test
+test rtl_text_area_click_uses_shaped_caret_positions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+[gate] ok: shaped_text_area running=1 passed=1 ignored=0
+[gate] shaping widgets bidi controls (shaped_bidi_controls) ...
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.91s
+     Running tests\shaped_bidi_controls.rs (target\debug\deps\shaped_bidi_controls-ee44acffef238d2e.exe)
+
+running 9 tests
+test neutral_punctuation_explicit_rtl_has_isolated_cache_and_pixels ... ok
+test shaped_rich_text_mixed_bidi_style_spans_follow_visual_order ... ok
+test shaped_text_input_same_frame_edit_then_click_render_uses_authoritative_layout ... ok
+test shaped_text_input_shift_selection_in_rtl_run_uses_visual_min_max ... ok
+test shaped_rich_text_pure_rtl_style_spans_draw_right_to_left ... ok
+test shaped_rich_text_rtl_punctuation_span_measures_and_draws_as_rtl ... ok
+test shaped_text_input_mixed_bidi_caret_roundtrip_and_clicks ... ok
+test shaped_text_input_home_end_follow_visual_edges_in_rtl ... ok
+test shaped_text_area_home_end_and_vertical_use_visual_edges ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+
+[gate] ok: shaped_bidi_controls running=9 passed=9 ignored=0
+[gate] shaping Win32 forced-soft fallback (first frame) ...
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.15s
+     Running tests\forced_soft_fallback.rs (target\debug\deps\forced_soft_fallback-0a4f9f48d0366414.exe)
+
+running 1 test
+test forced_soft_font_chain_is_ready_on_first_frame ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+
+[gate] ok: forced_soft_fallback running=1 passed=1 ignored=0
+[gate] shaping Win32 D3D pixel probe (shaped_d3d) ...
+   Compiling y901-backend-win32 v0.11.0 (F:\Y901\crates\y901-backend-win32)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.00s
+     Running tests\shaped_d3d.rs (target\debug\deps\shaped_d3d-9bc313fb3edb319d.exe)
+
+running 1 test
+test shaped_complex_text_has_pixels_and_matches_shaped_width ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+
+
+[gate] ok: shaped_d3d running=1 passed=1 ignored=0
+[gate] ok: shaping check, Win32 unit/forced-soft/D3D, shell/widgets shaped matrix pass
+[gate] pixel hash gate (baseline is committed; missing baseline is a failure) ...
+[hash-gate] 运行 font_3c_pixels ...
+[hash-gate] 当前：hash=0xF7455CCE7781A864 size=400x220
+[hash-gate] 通过：哈希与基线一致（0xF7455CCE7781A864，客户区 400x220）
+[gate] end-to-end app pixel baseline (soft rasteriser; no GPU needed) ...
+[gate] ok: app_demo_pixels running=1 passed=1 ignored=0
+[gate] ok: end-to-end app pixel baseline
+[gate] ok: hash matches committed baseline
+[gate] wasm32 workspace --all-targets check (platform crates are target-gated) ...
+[gate] ok: wasm32 workspace --all-targets check
+[gate] ok: wasm32 test code compiles (backend-web --tests --no-run)
+[gate] ok: wasm release artefact 502,069 B (budget 1,048,576 B, baseline 489,759 B)
+[gate] NOTICE: strict Web smoke not run (pass -WebSmoke for release-grade browser verification)
+[gate] NOTICE: Win32 native popup A11y smoke not run (pass -A11ySmoke on an interactive Windows desktop)
+[gate] missing_docs (must be 0) ...
+[gate] FAIL: 11 items without docs

@@ -1,0 +1,10 @@
+[template-smoke] wasm-bindgen=C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-f05731ca79317434\wasm-bindgen.exe (template lock 0.2.130)
+==> cargo build --manifest-path F:\Y901\templates\y901-app\Cargo.toml --release --target wasm32-unknown-unknown
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+   Compiling y901 v0.11.0 (F:\Y901\crates\y901)
+   Compiling y901-app-template v0.1.0 (F:\Y901\templates\y901-app)
+    Finished `release` profile [optimized] target(s) in 18.03s
+==> wasm-bindgen -> templates/y901-app/web/pkg
+==> http.server :63213 (templates/y901-app/web)
+==> CDP template lifecycle probe
+[template-smoke] PASS runtime=default canvas=y901-canvas runtimesAfter=0 imeGone=True canvasStayed=True

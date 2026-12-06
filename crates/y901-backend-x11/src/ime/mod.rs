@@ -55,6 +55,12 @@ pub trait ImeClient: Send {
     /// 输入框失去焦点（同时应提交/丢弃未完成的组字）。
     fn focus_out(&mut self);
 
+    /// 应用内 IME 焦点 owner 切换时取消旧控件的未完成组字。
+    ///
+    /// 这不是 OS 失焦：输入上下文仍保持 FocusIn，普通键继续走同一过滤链路。
+    /// IBus 客户端调用 InputContext.Reset；降级实现为空操作。
+    fn reset(&mut self) {}
+
     /// 取走本轮已到达的事件（**非阻塞**，主循环每帧调用一次）。
     fn take_events(&mut self) -> Vec<ImeEvent>;
 }

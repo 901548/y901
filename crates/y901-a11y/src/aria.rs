@@ -22,7 +22,7 @@
 
 use std::collections::HashSet;
 
-use y901_ui::{LiveRegion, NodeInfo, Semantics};
+use y901_ui::{ActionSpec, InputKind, Json, LiveRegion, NodeInfo, Semantics};
 
 /// 敏感值的固定占位文本。
 ///
@@ -30,6 +30,54 @@ use y901_ui::{LiveRegion, NodeInfo, Semantics};
 /// 通用语义层仍可能被别的控件/宿主填入明文。ARIA 映射是最后一道出口，
 /// 对 `sensitive` 节点只输出固定占位，不转发 `Semantics::value`。
 pub const SENSITIVE_VALUE_PLACEHOLDER: &str = "敏感内容已隐藏";
+
+/// 动作清单属性名（生产端与 Web 消费端共用，避免字符串漂移）。
+pub const ACTIONS_ATTR: &str = "data-y901-actions";
+
+/// 动作参数表属性名。值是 JSON 对象：`{"动作名": {参数对象}}`。
+///
+/// **只由本模块生产**：参数来自 [`Semantics::state`] 的保留键
+/// [`ACTION_ARGS_STATE_KEY`]，并且只转发显式声明且通过
+/// [`validated_action_args`] 的带参动作。
+pub const ACTION_ARGS_ATTR: &str = "data-y901-action-args";
+
+/// [`Semantics::state`] 中承载动作参数表的保留键。
+///
+/// 形状：
+///
+/// ```json
+/// {"a11y.action_args":{"select_row":{"value":1}}}
+/// ```
+///
+/// 键是动作名，值是参数对象。未在 [`Semantics::actions`] 声明的动作、
+/// 无参数动作、缺参/类型不匹配/夹带额外键的参数都会被静默省略；
+/// `sensitive` 节点**整张参数表都不进 DOM**。
+pub const ACTION_ARGS_STATE_KEY: &str = "a11y.action_args";
+
+/// JSON 里不能出现 `NaN` / `±Infinity`：`Json::dump` 会把它们写成 `null`，
+/// 消费端再解析时值已经被悄悄改掉。动作参数在写进 DOM 前必须拒绝这类值。
+///
+/// 递归判定由 [`y901_ui::Json::is_finite`] 统一提供，避免 ARIA 与 UI
+/// 严格动作校验各维护一套范围/容器遍历规则。
+pub fn json_is_finite(value: &Json) -> bool {
+    value.is_finite()
+}
+
+/// 在 ARIA 边界校验并规范化动作参数。
+///
+/// 这比通用的 [`ActionSpec::validate_args`] 更严格：
+/// - `InputKind::None` 只接受空对象 `{}`，不能借动作名携带任何键；
+/// - 带参动作只接受 `spec.arg_name()` 一个键，额外键一律拒绝；
+/// - 所有数值递归检查有限性，拒绝 `NaN` / `±Infinity`。
+///
+/// 返回规范化后的参数对象；非法参数返回 `None`。生产端和 Web 消费端共用
+/// 这一规则，避免 DOM 里出现“生产端能写、消费端却按另一套规则解释”的分叉。
+pub fn validated_action_args(spec: &ActionSpec, args: &Json) -> Option<Json> {
+    if !json_is_finite(args) {
+        return None;
+    }
+    spec.validated_args(args).ok()
+}
 
 /// 一个镜像到 DOM 的节点。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +177,47 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
     }
 }
 
+/// 从语义状态生成动作参数表；没有任何可安全发布的参数时返回 `None`。
+///
+/// 生产规则（与 Web 消费端的安全假设一一对应）：
+/// - 只处理 `Semantics::actions` 里显式声明的动作，且按声明顺序输出；
+/// - 只接受 JSON 对象参数，并经过 [`validated_action_args`] 的严格校验；
+/// - 无参动作（[`InputKind::None`]）不转发任何参数，避免 `state` 里的
+///   任意值借动作名进 DOM；
+/// - `sensitive` 节点整张表都不输出。参数表最终会写进 DOM 属性，
+///   因此**敏感值必须标记 `sensitive` 或不要放进参数表**。
+fn action_args_attr(sem: &Semantics) -> Option<String> {
+    if sem.sensitive {
+        return None;
+    }
+    let table = sem.state.get(ACTION_ARGS_STATE_KEY)?;
+    if !matches!(table, Json::Obj(_)) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut emitted: Vec<(String, Json)> = Vec::new();
+    for spec in &sem.actions {
+        if spec.name.is_empty() || !seen.insert(spec.name.as_str()) {
+            continue;
+        }
+        if spec.input == InputKind::None {
+            continue;
+        }
+        let Some(args @ Json::Obj(_)) = table.get(&spec.name) else {
+            continue;
+        };
+        let Some(normalized) = validated_action_args(spec, args) else {
+            continue;
+        };
+        emitted.push((spec.name.clone(), normalized));
+    }
+    if emitted.is_empty() {
+        None
+    } else {
+        Some(Json::Obj(emitted).dump())
+    }
+}
+
 /// 把语义状态翻译成 `aria-*` 属性。
 fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -136,7 +225,14 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
         out.push(("aria-label".into(), sem.label.clone()));
     }
     if !sem.description.is_empty() {
-        out.push(("aria-description".into(), sem.description.clone()));
+        out.push((
+            "aria-description".into(),
+            if sem.sensitive {
+                SENSITIVE_VALUE_PLACEHOLDER.into()
+            } else {
+                sem.description.clone()
+            },
+        ));
     }
     // `aria-valuetext` 只允许用在范围型角色上。普通 textbox 的值来自文本内容；
     // 其它角色（button / tabpanel …）的 value 不是 ARIA 值，硬塞会被浏览器忽略。
@@ -166,6 +262,27 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
                 sem.value.clone()
             },
         ));
+    }
+    // 文本输入镜像节点不是 contenteditable，但它在语义上仍是“可编辑文本”：
+    // 真正的编辑焦点由隐藏原生 IME 代理承担。显式写 `aria-readonly=false`
+    // 让 Chrome AXTree 暴露 readonly=false；多行控件再补 `aria-multiline`。
+    //
+    // 注意：这里只描述控件语义，不把镜像节点变成可聚焦/可编辑 DOM；也不改变
+    // 焦点归属。可编辑镜像的完整设计见
+    // `docs/design/web-editable-a11y-mirror.md`。
+    if role == "textbox" {
+        out.push((
+            "aria-readonly".into(),
+            if sem.disabled { "true" } else { "false" }.into(),
+        ));
+        let multiline = sem
+            .props
+            .iter()
+            .any(|(name, value)| name == "multiline" && value == "true")
+            || matches!(sem.state.get("multiline"), Some(Json::Bool(true)));
+        if multiline {
+            out.push(("aria-multiline".into(), "true".into()));
+        }
     }
     if sem.disabled {
         out.push(("aria-disabled".into(), "true".into()));
@@ -217,8 +334,11 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
             .collect::<Vec<_>>()
             .join(" ");
         if !actions.is_empty() {
-            out.push(("data-y901-actions".into(), actions));
+            out.push((ACTIONS_ATTR.into(), actions));
         }
+    }
+    if let Some(args) = action_args_attr(sem) {
+        out.push((ACTION_ARGS_ATTR.into(), args));
     }
     out
 }
@@ -277,8 +397,13 @@ fn to_aria_tree_with_ids(root: &NodeInfo, ids: &HashSet<String>) -> Option<AriaN
     if let Some(value) = resolve_refs(&root.semantics.labelled_by, ids) {
         attrs.push(("aria-labelledby".into(), value));
     }
-    if let Some(value) = resolve_refs(&root.semantics.described_by, ids) {
-        attrs.push(("aria-describedby".into(), value));
+    // 敏感节点不能通过 `aria-describedby` 把描述引用到普通文本节点：
+    // 直接 description 已被替换为占位，引用目标却可能仍含原文。标签引用
+    // (`aria-labelledby`) 仍保留——它是字段名等安全元数据的主要来源。
+    if !root.semantics.sensitive {
+        if let Some(value) = resolve_refs(&root.semantics.described_by, ids) {
+            attrs.push(("aria-describedby".into(), value));
+        }
     }
     if root.focused {
         // DOM 的焦点用属性标记；真正的 element.focus() 由后端决定（见平台说明）。
@@ -357,7 +482,7 @@ pub fn tree_fingerprint(node: &AriaNode) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_ui::{Rect, Role, Semantics};
+    use y901_ui::{InputKind, Json, Rect, Role, Semantics};
 
     fn node(id: &str, role: &'static str) -> NodeInfo {
         NodeInfo {
@@ -445,7 +570,8 @@ mod tests {
         assert_eq!(a.attr("aria-invalid"), None);
         assert_eq!(a.attr("aria-live"), None);
         assert_eq!(a.attr("aria-modal"), None);
-        assert_eq!(a.attr("data-y901-actions"), None);
+        assert_eq!(a.attr(ACTIONS_ATTR), None);
+        assert_eq!(a.attr(ACTION_ARGS_ATTR), None);
     }
 
     #[test]
@@ -474,7 +600,7 @@ mod tests {
             .action("expand");
         let a = to_aria_tree(&n).expect("tree");
         assert_eq!(
-            a.attr("data-y901-actions"),
+            a.attr(ACTIONS_ATTR),
             Some("collapse click expand"),
             "动作顺序必须原样保留；Web 端据此决定激活映射"
         );
@@ -485,7 +611,274 @@ mod tests {
         let mut n = node("x", "button");
         n.semantics = n.semantics.action("");
         let a = to_aria_tree(&n).expect("tree");
-        assert_eq!(a.attr("data-y901-actions"), None);
+        assert_eq!(a.attr(ACTIONS_ATTR), None);
+    }
+
+    #[test]
+    fn parameterized_action_args_are_mirrored_from_state() {
+        let mut n = node("history", "table");
+        n.semantics = n
+            .semantics
+            .action_spec("select_row", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("select_row", Json::obj().set("value", 1)),
+            );
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr(ACTIONS_ATTR), Some("select_row"));
+        assert_eq!(
+            a.attr(ACTION_ARGS_ATTR),
+            Some(r#"{"select_row":{"value":1}}"#),
+            "参数表必须按动作声明顺序原样写入 DOM"
+        );
+    }
+
+    #[test]
+    fn named_action_arguments_use_the_declared_parameter_name() {
+        let mut n = node("editor", "text");
+        n.semantics = n
+            .semantics
+            .action_spec_named("set_color", InputKind::Text, "color")
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("set_color", Json::obj().set("color", "red")),
+            );
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(
+            a.attr(ACTION_ARGS_ATTR),
+            Some(r#"{"set_color":{"color":"red"}}"#)
+        );
+    }
+
+    #[test]
+    fn parameterless_actions_never_emit_action_args() {
+        let mut n = node("save", "button");
+        n.semantics = n.semantics.action("click").state(
+            ACTION_ARGS_STATE_KEY,
+            Json::obj().set("click", Json::obj().set("value", 1)),
+        );
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(
+            a.attr(ACTION_ARGS_ATTR),
+            None,
+            "无参动作不能因为 state 里恰好有同名键就获得参数"
+        );
+    }
+
+    #[test]
+    fn invalid_or_undeclared_action_args_are_omitted() {
+        // 带参动作缺参数。
+        let mut missing = node("missing", "button");
+        missing.semantics = missing
+            .semantics
+            .action_spec("select", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("select", Json::obj()),
+            );
+        assert_eq!(
+            to_aria_tree(&missing).expect("tree").attr(ACTION_ARGS_ATTR),
+            None
+        );
+
+        // 参数类型不匹配。
+        let mut wrong_type = node("wrong-type", "button");
+        wrong_type.semantics = wrong_type
+            .semantics
+            .action_spec("select", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("select", Json::obj().set("value", "2")),
+            );
+        assert_eq!(
+            to_aria_tree(&wrong_type)
+                .expect("tree")
+                .attr(ACTION_ARGS_ATTR),
+            None
+        );
+
+        // 非有限数值无法用 JSON 表示，不能写进 DOM 后被悄悄变成 null。
+        let mut non_finite = node("non-finite", "button");
+        non_finite.semantics = non_finite
+            .semantics
+            .action_spec("set_gain", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("set_gain", Json::obj().set("value", f64::NAN)),
+            );
+        assert_eq!(
+            to_aria_tree(&non_finite)
+                .expect("tree")
+                .attr(ACTION_ARGS_ATTR),
+            None
+        );
+
+        // 某个动作的参数不是对象。
+        let mut non_object = node("non-object", "button");
+        non_object.semantics = non_object
+            .semantics
+            .action_spec("select", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("select", Json::Num(2.0)),
+            );
+        assert_eq!(
+            to_aria_tree(&non_object)
+                .expect("tree")
+                .attr(ACTION_ARGS_ATTR),
+            None
+        );
+
+        // 参数表里出现未声明的动作。
+        let mut undeclared = node("undeclared", "button");
+        undeclared.semantics = undeclared.semantics.state(
+            ACTION_ARGS_STATE_KEY,
+            Json::obj().set("select", Json::obj().set("value", 2)),
+        );
+        assert_eq!(
+            to_aria_tree(&undeclared)
+                .expect("tree")
+                .attr(ACTION_ARGS_ATTR),
+            None
+        );
+
+        // 参数表本身不是对象。
+        let mut bad_table = node("bad-table", "button");
+        bad_table.semantics = bad_table
+            .semantics
+            .action_spec("select", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::Str("not an object".to_string()),
+            );
+        assert_eq!(
+            to_aria_tree(&bad_table)
+                .expect("tree")
+                .attr(ACTION_ARGS_ATTR),
+            None
+        );
+    }
+
+    #[test]
+    fn one_invalid_action_does_not_suppress_other_valid_args() {
+        let mut n = node("mixed", "button");
+        n.semantics = n
+            .semantics
+            .action_spec("select", InputKind::Number)
+            .action_spec_named("set_color", InputKind::Text, "color")
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj()
+                    .set("select", Json::obj())
+                    .set("set_color", Json::obj().set("color", "red")),
+            );
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(
+            a.attr(ACTION_ARGS_ATTR),
+            Some(r#"{"set_color":{"color":"red"}}"#),
+            "单个动作非法只省略该项，不拖累其它合法动作"
+        );
+    }
+
+    #[test]
+    fn json_finite_check_is_recursive() {
+        let finite = Json::obj().set(
+            "rows",
+            Json::Arr(vec![
+                Json::obj().set("value", 1),
+                Json::obj().set("nested", Json::Arr(vec![Json::Num(2.0)])),
+            ]),
+        );
+        assert!(json_is_finite(&finite));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let value = Json::obj().set(
+                "rows",
+                Json::Arr(vec![
+                    Json::obj().set("nested", Json::Arr(vec![Json::Num(bad)]))
+                ]),
+            );
+            assert!(!json_is_finite(&value), "{bad} 必须被递归拒绝");
+        }
+
+        let overflow = Json::parse(r#"{"value":1e999}"#)
+            .expect("1e999 是合法 JSON 数字，解析器应交给 f64 处理");
+        assert!(
+            !json_is_finite(&overflow),
+            "JSON 解析出的非有限数值不能被当成有限参数"
+        );
+    }
+
+    #[test]
+    fn validated_action_args_enforces_the_exact_declared_shape() {
+        let number = ActionSpec::new("select", InputKind::Number);
+        assert_eq!(
+            validated_action_args(&number, &Json::obj().set("value", 2)),
+            Some(Json::obj().set("value", 2))
+        );
+        assert_eq!(
+            validated_action_args(&number, &Json::obj().set("value", 2).set("extra", true)),
+            None,
+            "带参动作不能夹带未声明字段"
+        );
+        assert_eq!(validated_action_args(&number, &Json::obj()), None);
+        assert_eq!(
+            validated_action_args(&number, &Json::obj().set("value", f64::NAN)),
+            None
+        );
+
+        let none = ActionSpec::new("close", InputKind::None);
+        assert_eq!(
+            validated_action_args(&none, &Json::obj()),
+            Some(Json::obj())
+        );
+        assert_eq!(
+            validated_action_args(&none, &Json::obj().set("unexpected", 1)),
+            None,
+            "无参动作只能携带空对象"
+        );
+    }
+
+    #[test]
+    fn duplicate_action_declarations_emit_one_action_args_entry() {
+        let mut n = node("duplicate", "button");
+        n.semantics = n
+            .semantics
+            .action_spec("select", InputKind::Number)
+            .action_spec("select", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("select", Json::obj().set("value", 1)),
+            );
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(
+            a.attr(ACTION_ARGS_ATTR),
+            Some(r#"{"select":{"value":1}}"#),
+            "重复动作名不能在 JSON 对象里写两次"
+        );
+    }
+
+    #[test]
+    fn sensitive_nodes_never_export_action_args() {
+        let mut n = node("login", "text_input");
+        n.semantics = n
+            .semantics
+            .sensitive(true)
+            .action_spec_named("login", InputKind::Text, "password")
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("login", Json::obj().set("password", "hunter2")),
+            );
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(
+            a.attr(ACTION_ARGS_ATTR),
+            None,
+            "敏感节点的动作参数不能写进 DOM"
+        );
+        assert!(
+            !format!("{a:?}").contains("hunter2"),
+            "敏感参数原文不能出现在 ARIA 节点里"
+        );
     }
 
     #[test]
@@ -525,7 +918,50 @@ mod tests {
         assert_eq!(a.role, "textbox");
         assert_eq!(a.attr("aria-label"), Some("用户名"));
         assert_eq!(a.attr("aria-valuetext"), None);
+        assert_eq!(a.attr("aria-readonly"), Some("false"));
+        assert_eq!(a.attr("aria-multiline"), None);
         assert_eq!(a.text, "admin");
+    }
+
+    #[test]
+    fn multiline_textbox_mirror_declares_aria_multiline() {
+        let mut n = node("note", "text_input");
+        n.semantics = n
+            .semantics
+            .label("Note")
+            .value("line1\nline2")
+            .prop("multiline", "true");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.role, "textbox");
+        assert_eq!(a.attr("aria-readonly"), Some("false"));
+        assert_eq!(a.attr("aria-multiline"), Some("true"));
+        assert_eq!(a.text, "line1\nline2");
+    }
+
+    #[test]
+    fn multiline_textbox_mirror_accepts_state_fallback() {
+        let mut n = node("note", "text_input");
+        n.semantics = n.semantics.state("multiline", true);
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-multiline"), Some("true"));
+    }
+
+    #[test]
+    fn disabled_textbox_mirror_is_readonly() {
+        let mut n = node("name", "text_input");
+        n.semantics = n.semantics.disabled(true);
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-readonly"), Some("true"));
+        assert_eq!(a.attr("aria-disabled"), Some("true"));
+    }
+
+    #[test]
+    fn non_textbox_roles_do_not_get_textbox_editability_attrs() {
+        let mut n = node("save", "button");
+        n.semantics = n.semantics.prop("multiline", "true");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-readonly"), None);
+        assert_eq!(a.attr("aria-multiline"), None);
     }
 
     #[test]
@@ -591,6 +1027,29 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_nodes_never_emit_description_references() {
+        let mut root = node("password", "text_input");
+        root.semantics = root
+            .semantics
+            .sensitive(true)
+            .labelled_by("label")
+            .described_by("hint");
+        root.children.push(node("label", "text"));
+        root.children.push(node("hint", "text"));
+        let a = to_aria_tree(&root).expect("tree");
+        assert_eq!(
+            a.attr("aria-labelledby"),
+            Some("y901-a11y-label"),
+            "敏感字段仍需要安全的字段名"
+        );
+        assert_eq!(
+            a.attr("aria-describedby"),
+            None,
+            "敏感节点不得引用可能含原文的描述节点"
+        );
+    }
+
+    #[test]
     fn unexposed_subtree_is_skipped_entirely() {
         let mut root = node("root", "window");
         let mut hidden = node("h", "panel");
@@ -624,10 +1083,19 @@ mod tests {
     #[test]
     fn sensitive_nodes_are_marked_for_masking() {
         let mut n = node("pw", "text_input");
-        n.semantics = n.semantics.value("hunter2").sensitive(true);
+        n.semantics = n
+            .semantics
+            .value("hunter2")
+            .description("hunter2 is the password")
+            .sensitive(true);
         let a = to_aria_tree(&n).expect("tree");
         assert_eq!(a.attr("data-y901-sensitive"), Some("true"));
         assert_eq!(a.text, SENSITIVE_VALUE_PLACEHOLDER);
+        assert_eq!(
+            a.attr("aria-description"),
+            Some(SENSITIVE_VALUE_PLACEHOLDER),
+            "敏感描述不能原样进入 ARIA"
+        );
         assert!(
             !format!("{a:?}").contains("hunter2"),
             "敏感 textbox 的原文不能出现在 ARIA 节点里"
@@ -673,6 +1141,27 @@ mod tests {
             tree_fingerprint(&plain),
             tree_fingerprint(&labelled),
             "标签变了必须换指纹，否则镜像会停在旧文案"
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_action_args_change() {
+        fn with_value(value: f64) -> AriaNode {
+            let mut n = node("history", "table");
+            n.semantics = n
+                .semantics
+                .action_spec("select_row", InputKind::Number)
+                .state(
+                    ACTION_ARGS_STATE_KEY,
+                    Json::obj().set("select_row", Json::obj().set("value", value)),
+                );
+            to_aria_tree(&n).expect("tree")
+        }
+
+        assert_ne!(
+            tree_fingerprint(&with_value(1.0)),
+            tree_fingerprint(&with_value(2.0)),
+            "动作参数变了必须换指纹，否则未上屏帧会保留旧动作"
         );
     }
 

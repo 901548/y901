@@ -1,0 +1,152 @@
+[gate-audit2] ok: gate: wasm workspace all-targets check is wired
+[gate] ok: valid running=2 passed=2 ignored=0
+[gate-audit2] ok: tests: observed graph passes
+[gate-audit2] ok: tests: missing graph is rejected
+[gate-audit2] ok: tests: zero-test target is rejected
+[gate-audit2] ok: gate: wasm skip exits 2
+[gate-audit2] ok: CI verdict: GPU-only exit 2 passes
+[gate-audit2] ok: CI verdict: web/wasm exit 2 fails
+[gate-audit2] ok: CI verdict: trailing mixed reasons fail
+[gate-audit2] ok: CI verdict: trailing cargo output after GPU verdict fails
+[gate-audit2] ok: CI verdict: zero GPU count is not accepted
+[gate-audit2] ok: CI verdict: exit 0 is not the CI exception
+[gate-audit2] ok: gate: stale message is not strict OK
+[gate-audit2] ok: gate: cached message is not strict OK
+[gate-audit2] ok: gate: clean outcome is strict GATE OK
+[gate-audit2] ok: gate: matching baseline passes
+[gate-audit2] ok: gate: stale numbers baseline is rejected
+[gate-audit2] ok: wasm target detector: installed
+[gate-audit2] ok: wasm target detector: absent
+[gate-audit2] ok: skip scan: console-only eprintln is rejected
+[gate-audit2] ok: skip scan: console-only println is rejected
+[gate-audit2] ok: skip scan: marker alongside console skip passes
+[gate-audit2] ok: skip summary: GPU/ENV categories counted
+[gate-audit2] ok: skip summary: legacy marker rejected
+[gate-audit2] ok: skip marker: writable temp path
+[gate-audit2] ok: skip marker: probe cleaned up
+[gate] FAIL: skip marker is not writable: C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-b7f542ba2aed49a7a63bf0e5db300e59\blocker\skip.txt (Exception calling "WriteAllText" with "3" argument(s): "Could not find a part of the path 'C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-b7f542ba2aed49a7a63bf0e5db300e59\blocker\skip.txt.probe'.")
+[gate-audit2] ok: skip marker: unwritable path is rejected
+[gate-audit2] FAIL: skip scan: repository crates have no unbookkept SKIP prints crates\y901-backend-win32\tests\perf_frame_1080p.rs:700
+[gate-audit2] ok: Linux evidence: final OK accepted
+[gate-audit2] ok: Linux evidence: FAILED rejected
+[gate-audit2] ok: Linux evidence: INCOMPLETE rejected
+[gate-audit2] ok: Linux evidence: nonzero EXIT rejected
+[gate-audit2] ok: Linux evidence: trailing output rejected
+[gate-audit2] ok: Linux evidence: embedded test failure rejected
+[gate-audit2] ok: Linux evidence: missing HEAD is BLOCKED
+[gate-audit2] ok: Linux evidence: missing step matrix entry is rejected
+[gate-audit2] ok: Linux evidence: duplicate step entry is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with nonzero step is rejected
+[gate-audit2] ok: Linux evidence: well-formed log with a skip is rejected
+[gate-audit2] ok: Linux evidence: dirty worktree stamps are BLOCKED
+[gate-audit2] ok: Linux evidence: HEAD mismatch is BLOCKED
+[gate-audit2] ok: readiness: failures exit 1
+[gate-audit2] ok: readiness: critical skip exits 2
+[gate-audit2] ok: readiness: clean exits 0
+[gate-audit2] ok: readiness: RequireReady blocks explicit BLOCKED
+[gate-audit2] ok: tag: annotated tag at HEAD passes
+[gate-audit2] ok: tag: lightweight tag is rejected
+[gate-audit2] ok: tag: annotated tag at another commit is rejected
+[gate-audit2] ok: publish decision: yanked target fails
+[gate-audit2] ok: publish decision: published but not yanked is skipped
+[gate-audit2] ok: publish decision: absent target is published
+[gate-audit2] ok: include-ignored: aggregate passed/targets
+[gate-audit2] ok: include-ignored: no-result aggregate is zero
+[gate-audit2] ok: include-ignored: failed aggregate is nonzero
+[gate-audit2] ok: web: failures exit 1
+[gate-audit2] ok: web: skip is incomplete by default
+[gate-audit2] ok: web: allow-skip is explicitly non-release
+[gate-audit2] ok: web: no skip is pass
+[gate-audit2] ok: inventory: observed new binary is rejected
+[gate-audit2] ok: inventory: known-only observations pass
+[gate-audit2] ok: wasm budget: exact limit passes
+[gate-audit2] ok: wasm budget: over limit fails
+[gate-audit2] ok: wasm budget: zero-byte artifact fails
+[gate-audit2] ok: wasm budget: non-positive budget fails
+[gate-audit2] ok: wasm budget: web-build joins bundle list for child pwsh
+[gate-audit2] ok: wasm budget: web-build hard-gates only the release profile
+[gate-audit2] ok: wasm budget: dev build reports explicit release-budget skip
+[gate-audit2] ok: wasm budget: parser reads named key
+[gate-audit2] ok: wasm budget script: exact-limit artifact passes
+[gate-audit2] ok: wasm budget script: comma-separated bundle list passes
+[gate-audit2] ok: wasm budget script: over-limit artifact fails
+[gate-audit2] ok: wasm budget script: zero-byte artifact fails
+[gate-audit2] ok: wasm budget script: missing artifact fails
+[gate-audit2] ok: wasm budget script: positional bundle misuse fails closed
+[gate-audit2] ok: scripts: every PowerShell file parses
+[gate-audit2] ok: scripts: non-ASCII files have a UTF-8 BOM
+[gate-audit2] 1 case(s) failed
+SELFTEST_EXIT=1
+
+=== DEV BUILD: scripts/web-build.ps1 (default profile) ===
+
+wasm-bindgen: C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe
+==> cargo build -p y901-shell --target wasm32-unknown-unknown --offline
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.16s
+==> wasm-bindgen F:\Y901\target\agent-web-closure\wasm32-unknown-unknown\debug\y901_shell.wasm -> www\pkg
+
+完成：www/pkg 已重建（3,349,602 B wasm，dev）
+[web-build] WARNING: dev profile 仅供本地调试，release bundle hard budget 未执行。
+[web-build] SKIP_RELEASE_BUDGET: www/pkg=3349602；release 预算见 docs/evidence/wasm-size-budget.txt。
+[web-build] 发布/CI 必须使用 -Profile release；届时默认及启用的 A11y/Shaping bundle 都会硬门禁。
+页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）
+DEV_BUILD_EXIT=0
+
+=== RELEASE BUILD: scripts/web-build.ps1 -Profile release ===
+
+wasm-bindgen: C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe
+==> cargo build -p y901-shell --target wasm32-unknown-unknown --offline --release
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 12.02s
+==> wasm-bindgen F:\Y901\target\agent-web-closure\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg
+
+完成：www/pkg 已重建（1,111,932 B wasm，release）
+[wasm-budget] PASS: www/pkg = 1,111,932 B / budget 1,310,720 B (default)
+[wasm-budget] OK: all required wasm artifacts are within budget
+完成：release wasm budget 检查通过（default）
+页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）
+RELEASE_BUILD_EXIT=0
+
+=== RELEASE BUILD: scripts/web-build.ps1 -Profile release -A11y -Shaping ===
+
+wasm-bindgen: C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe
+==> cargo build -p y901-shell --target wasm32-unknown-unknown --offline --release
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 7.27s
+==> wasm-bindgen F:\Y901\target\agent-web-closure\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg
+==> cargo build -p y901-shell --features a11y（wasm32）
+   Compiling uuid v1.29.3
+   Compiling accesskit v0.25.2
+   Compiling y901-a11y v0.11.0 (F:\Y901\crates\y901-a11y)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 6.65s
+==> wasm-bindgen -> www\pkg-a11y
+==> cargo build -p y901-shell --features shaping（wasm32）
+   Compiling ttf-parser v0.25.1
+   Compiling rustybuzz v0.20.1
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 29.69s
+==> wasm-bindgen -> www\pkg-shaping
+
+完成：www/pkg 已重建（1,111,814 B wasm，release）
+完成：www/pkg-a11y 已重建（1,372,332 B wasm，release）
+完成：www/pkg-shaping 已重建（1,873,569 B wasm，release）
+[wasm-budget] PASS: www/pkg = 1,111,814 B / budget 1,310,720 B (default)
+[wasm-budget] PASS: www/pkg-a11y = 1,372,332 B / budget 1,572,864 B (a11y)
+[wasm-budget] PASS: www/pkg-shaping = 1,873,569 B / budget 2,097,152 B (shaping)
+[wasm-budget] OK: all required wasm artifacts are within budget
+完成：release wasm budget 检查通过（default, a11y, shaping）
+页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）
+无障碍入口：www/a11y.html / www/a11y-form.html
+Shaping 产物：www/pkg-shaping
+RELEASE_MULTI_BUILD_EXIT=0

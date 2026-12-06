@@ -1,0 +1,1605 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>SMOKE BOOT y901-shaped</title>
+  <style>
+    @font-face {
+      font-family: 'Y901NotoArabic';
+      src: url('./fonts/NotoSansArabic-Regular.ttf?v=shaping-m1-20261205') format('truetype');
+      font-style: normal;
+      font-weight: 400;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Y901NotoHebrew';
+      src: url('./fonts/NotoSansHebrew-Regular.ttf?v=shaping-m1-20261205') format('truetype');
+      font-style: normal;
+      font-weight: 400;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Y901NotoDevanagari';
+      src: url('./fonts/NotoSansDevanagari-Regular.ttf?v=shaping-m1-20261205') format('truetype');
+      font-style: normal;
+      font-weight: 400;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Y901DefaultShaped';
+      src: url('./fonts/default.ttf?v=shaping-m1-20261205') format('truetype');
+      font-style: normal;
+      font-weight: 400;
+      font-display: swap;
+    }
+
+    :root {
+      color-scheme: dark;
+      --bg: #0c0e13;
+      --panel: #171b24;
+      --panel-2: #202633;
+      --border: #303849;
+      --text: #e8edf6;
+      --muted: #9aa8bf;
+      --accent: #7cc4ff;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 ui-sans-serif, system-ui, sans-serif;
+    }
+    body {
+      padding: 24px;
+    }
+    main {
+      width: min(1180px, 100%);
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.65fr);
+      gap: 20px;
+    }
+    .stage, .sample-card {
+      min-width: 0;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+    }
+    h1, h2 {
+      margin: 0 0 8px;
+      letter-spacing: 0.01em;
+    }
+    h1 { font-size: 22px; }
+    h2 { font-size: 15px; color: var(--accent); }
+    .status {
+      min-height: 22px;
+      margin: 0 0 14px;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    #y901-canvas {
+      display: block;
+      width: 100%;
+      max-width: 760px;
+      height: 420px;
+      background: #111;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      outline: none;
+      touch-action: none;
+    }
+    .sample-card {
+      align-self: start;
+      background: var(--panel-2);
+    }
+    .sample-note {
+      margin: 0 0 14px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .shaped-sample {
+      width: 340px;
+      max-width: 100%;
+      padding: 12px;
+      background: #111722;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: #f4f7fc;
+      font-family:
+        'Y901NotoArabic',
+        'Y901NotoHebrew',
+        'Y901NotoDevanagari',
+        'Y901DefaultShaped',
+        ui-sans-serif,
+        system-ui,
+        sans-serif;
+      font-size: 24px;
+      line-height: 1.5;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: normal;
+      text-align: start;
+    }
+    .metrics {
+      margin: 14px 0 0;
+      color: var(--muted);
+      font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    @media (max-width: 860px) {
+      body { padding: 12px; }
+      main { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="stage">
+      <h1>Y901 · Text 2.0 shaping</h1>
+      <p id="status" class="status">等待 pkg-shaping…</p>
+      <canvas id="y901-canvas" width="760" height="420"></canvas>
+    </section>
+    <section class="sample-card">
+      <h2>混合文本 / 窄宽折行</h2>
+      <p class="sample-note">
+        浏览器参考面板使用与 runtime 相同的三套 Noto 回退字体；
+        探针会同时报告 runtime 字体状态与本面板的行数/宽度。
+      </p>
+      <div id="shaped-sample" class="shaped-sample" lang="zh-CN"></div>
+      <pre id="sample-metrics" class="metrics">等待字体与折行测量…</pre>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const SAMPLE_TEXT =
+        'Y901 · مرحبا بالعالم — שלום עולם — कि हिन्दी — ' +
+        'hello مرحبا 123 שלום world — 中文 / English';
+      const search = new URLSearchParams(window.location.search);
+      const FONT_ERROR_REGRESSION =
+        search.get('font_error_regression') === '1';
+      const FONT_LOAD_STATS = search.get('font_load_stats') === '1';
+      const COLOR_EMOJI_REGRESSION =
+        search.get('color_emoji') === '1';
+      const COLOR_EMOJI_TEXT = '🌈🔥✅🥳';
+      const COLOR_EMOJI_FONT_URL = './test-fonts/NotoColorEmoji.ttf';
+
+      const probe = window.__y901ShapedProbe = {
+        schema: 1,
+        version: 'shaping-m1-color-emoji-pixel-20261205',
+        ready: false,
+        ok: false,
+        stage: 'boot',
+        error: '',
+        fontErrorRegression: FONT_ERROR_REGRESSION,
+        invalidFallbackRejected: false,
+        invalidFallbackError: '',
+        fontLoadStats: {
+          enabled: FONT_LOAD_STATS,
+          clock: 'performance.now()',
+          entries: [],
+          order: null,
+          totalBytes: 0,
+          completedEntries: 0,
+          runtimeCountersSupported: false,
+          finalRuntime: null,
+          memoryAtEnd: null
+        },
+        colorEmoji: {
+          enabled: COLOR_EMOJI_REGRESSION,
+          status: COLOR_EMOJI_REGRESSION ? 'pending' : 'disabled',
+          text: COLOR_EMOJI_TEXT,
+          fontUrl: COLOR_EMOJI_FONT_URL,
+          requiredTables: ['CBDT', 'CBLC'],
+          bytes: 0,
+          sha256: '',
+          sha256Supported: false,
+          tableTags: [],
+          hasCbdt: false,
+          hasCblc: false,
+          fetchDurationMs: null,
+          installDurationMs: null,
+          installed: false,
+          installError: '',
+          textApplied: false,
+          missingGlyphErrors: 0,
+          reference: {
+            family: 'Y901NotoColorEmojiReference',
+            fontFaceStatus: '',
+            loaded: false,
+            coverage: false,
+            advancePx: 0,
+            advanceAt22Px: 0,
+            ink: 0,
+            colorPixels: 0,
+            maxChroma: 0,
+            categoryCount: 0,
+            categories: {}
+          },
+          y901: {
+            baselineInk: 0,
+            baselineColorPixels: 0,
+            baselineTitleWidth: 0,
+            baselineMarkerMinX: 0,
+            baselineMarkerMaxX: 0,
+            ink: 0,
+            colorPixels: 0,
+            newColorPixels: 0,
+            newCategoryCount: 0,
+            newCategories: {},
+            maxChroma: 0,
+            categoryCount: 0,
+            categories: {},
+            titleWidth: 0,
+            titleText: '',
+            markerMinX: 0,
+            markerMaxX: 0,
+            emojiAdvanceDeltaPx: 0,
+            renderCalls: 0,
+            uploadedFrames: 0
+          },
+          supported: false,
+          reason: ''
+        },
+        sampleText: SAMPLE_TEXT,
+        errors: [],
+        consoleErrors: [],
+        pkg: {
+          dir: './pkg-shaping',
+          loaded: false,
+          missing: false
+        },
+        runtime: {
+          started: false,
+          runtimeId: 'default',
+          canvasId: 'y901-canvas',
+          canvas: null,
+          renderer: null,
+          textAction: null,
+          textActionErrors: []
+        },
+        fonts: {
+          primary: {
+            id: 'primary',
+            file: 'default.ttf',
+            kind: 'primary',
+            loaded: false,
+            bytes: 0,
+            error: ''
+          },
+          arabic: {
+            id: 'arabic',
+            file: 'NotoSansArabic-Regular.ttf',
+            kind: 'fallback',
+            loaded: false,
+            bytes: 0,
+            error: ''
+          },
+          hebrew: {
+            id: 'hebrew',
+            file: 'NotoSansHebrew-Regular.ttf',
+            kind: 'fallback',
+            loaded: false,
+            bytes: 0,
+            error: ''
+          },
+          devanagari: {
+            id: 'devanagari',
+            file: 'NotoSansDevanagari-Regular.ttf',
+            kind: 'fallback',
+            loaded: false,
+            bytes: 0,
+            error: ''
+          },
+          fallbackOrder: ['arabic', 'hebrew', 'devanagari'],
+          fallbackLoaded: 0,
+          fallbackTotal: 3,
+          errors: []
+        },
+        sample: {
+          width: 0,
+          height: 0,
+          scrollWidth: 0,
+          scrollHeight: 0,
+          lineCount: 0,
+          rectLineCount: 0,
+          lineHeight: 0,
+          rectCount: 0,
+          fontFamily: '',
+          fontsReady: false,
+          fontChecks: {}
+        },
+        checks: {}
+      };
+
+      const statusElement = document.getElementById('status');
+      const metricsElement = document.getElementById('sample-metrics');
+      const sampleElement = document.getElementById('shaped-sample');
+      sampleElement.textContent = SAMPLE_TEXT;
+
+      function setStatus(text) {
+        if (statusElement) statusElement.textContent = String(text || '');
+      }
+
+      function pushError(kind, message) {
+        const text = String(message || 'unknown error');
+        probe.errors.push({ kind, message: text });
+        return text;
+      }
+
+      function publishTitle() {
+        const fonts = probe.fonts;
+        const sample = probe.sample;
+        const summary = {
+          ready: probe.ready === true,
+          ok: probe.ok === true,
+          stage: String(probe.stage || ''),
+          error: String(probe.error || ''),
+          pkgLoaded: probe.pkg.loaded === true,
+          runtimeStarted: probe.runtime.started === true,
+          runtimeId: String(probe.runtime.runtimeId || ''),
+          primaryLoaded: fonts.primary.loaded === true,
+          fallbackLoaded: Number(fonts.fallbackLoaded || 0),
+          fallbackTotal: Number(fonts.fallbackTotal || 0),
+          fontErrors: fonts.errors.length,
+          fontErrorRegression: probe.fontErrorRegression === true,
+          invalidFallbackRejected: probe.invalidFallbackRejected === true,
+          invalidFallbackError: String(probe.invalidFallbackError || ''),
+          fontLoadStatsEnabled: probe.fontLoadStats.enabled === true,
+          colorEmojiEnabled: probe.colorEmoji.enabled === true,
+          colorEmojiStatus: String(probe.colorEmoji.status || ''),
+          consoleErrors: probe.consoleErrors.length,
+          consoleErrorMessages: probe.consoleErrors.map((message) => String(message)),
+          runtimeTextApplied: Boolean(
+            probe.runtime.textAction &&
+            probe.runtime.textAction.ok === true
+          ),
+          runtimeTextErrors: probe.runtime.textActionErrors.length,
+          textLength: Array.from(probe.sampleText || '').length,
+          sampleWidth: Math.round(Number(sample.width || 0) * 100) / 100,
+          sampleHeight: Math.round(Number(sample.height || 0) * 100) / 100,
+          sampleLines: Number(sample.lineCount || 0),
+          sampleRectLines: Number(sample.rectLineCount || 0),
+          sampleFontsReady: sample.fontsReady === true,
+          canvasWidth: Number(probe.runtime.canvas?.width || 0),
+          canvasHeight: Number(probe.runtime.canvas?.height || 0),
+          runtimeRenderCalls: Number(probe.runtime.renderer?.renderCalls || 0),
+          runtimeUploadedFrames: Number(probe.runtime.renderer?.uploadedFrames || 0),
+          runtimeCanvasChanged: probe.runtime.canvasChanged === true,
+          runtimeCanvasInk: Number(probe.runtime.canvasAfter?.ink || 0),
+          dpr: Number(window.devicePixelRatio || 0)
+        };
+        if (probe.fontLoadStats.enabled === true) {
+          summary.fontLoadStats = probe.fontLoadStats;
+        }
+        if (probe.colorEmoji.enabled === true) {
+          summary.colorEmoji = probe.colorEmoji;
+        }
+        document.title = `${probe.ok ? 'SMOKE OK' : 'SMOKE FAIL'} ${JSON.stringify(summary)}`;
+        const lines = [
+          `stage=${summary.stage}`,
+          `pkg=${summary.pkgLoaded}`,
+          `runtime=${summary.runtimeStarted}`,
+          `primary=${summary.primaryLoaded}`,
+          `fallback=${summary.fallbackLoaded}/${summary.fallbackTotal}`,
+          `fontErrors=${summary.fontErrors}`,
+          `consoleErrors=${summary.consoleErrors}`,
+          `sample=${summary.sampleWidth}px/${summary.sampleLines} lines`,
+          `fontsReady=${summary.sampleFontsReady}`
+        ];
+        if (probe.colorEmoji.enabled === true) {
+          lines.push(
+            `colorEmoji=${summary.colorEmojiStatus}`,
+            `referenceColorPixels=${summary.colorEmoji.reference.colorPixels}`,
+            `y901ColorPixels=${summary.colorEmoji.y901.colorPixels}` +
+              ` (new=${summary.colorEmoji.y901.newColorPixels})`
+          );
+        }
+        if (metricsElement) {
+          metricsElement.textContent = lines.join('\n');
+        }
+        if (summary.error) {
+          setStatus(`FAIL: ${summary.error}`);
+        } else {
+          setStatus(
+            `runtime=${summary.runtimeStarted} fonts=${summary.fallbackLoaded}/${summary.fallbackTotal} ` +
+            `sample=${summary.sampleWidth}px / ${summary.sampleLines} lines`
+          );
+        }
+      }
+
+      window.__y901ShapedFail = (message, stage) => {
+        if (probe.error) return;
+        probe.error = pushError('fatal', message);
+        probe.stage = stage || probe.stage;
+        probe.ready = true;
+        probe.ok = false;
+        publishTitle();
+      };
+      window.__y901ShapedPushError = pushError;
+      window.__y901ShapedPublishTitle = publishTitle;
+
+      const originalConsoleError = console.error.bind(console);
+      console.error = (...args) => {
+        const text = args.map((arg) =>
+          typeof arg === 'string'
+            ? arg
+            : (arg && (arg.stack || arg.message)) || String(arg)
+        ).join(' ');
+        probe.consoleErrors.push(text);
+        pushError('console.error', text);
+        originalConsoleError(...args);
+      };
+
+      window.addEventListener('error', (event) => {
+        const target = event.target;
+        if (target && target !== window) {
+          const source = target.src || target.href || target.tagName || 'resource';
+          pushError('resource.error', source);
+          return;
+        }
+        pushError('window.error', event.message || 'window error');
+      }, true);
+
+      window.addEventListener('unhandledrejection', (event) => {
+        const reason = event.reason;
+        pushError(
+          'unhandledrejection',
+          reason && (reason.stack || reason.message || reason) || 'unhandled rejection'
+        );
+      });
+
+      setStatus('等待 pkg-shaping…');
+    })();
+  </script>
+
+  <script type="module">
+    const probe = window.__y901ShapedProbe;
+    const fail = window.__y901ShapedFail;
+    const pushError = window.__y901ShapedPushError;
+    const publishTitle = window.__y901ShapedPublishTitle;
+    const RUNTIME_ID = 'default';
+    const FONT_ERROR_REGRESSION = probe.fontErrorRegression === true;
+    const FONT_LOAD_STATS = probe.fontLoadStats.enabled === true;
+    const COLOR_EMOJI_REGRESSION = probe.colorEmoji.enabled === true;
+    const COLOR_EMOJI_FONT_URL = probe.colorEmoji.fontUrl;
+    const COLOR_EMOJI_TEXT = probe.colorEmoji.text;
+    const EXPECTED_FALLBACK_ERROR = '回退字体解析失败';
+    const SAMPLE_TEXT = probe.sampleText;
+    const PKG_JS = './pkg-shaping/y901_shell.js';
+    const PKG_WASM = './pkg-shaping/y901_shell_bg.wasm';
+    const CACHE = 'shaping-m1-color-emoji-pixel-20261205';
+    let canvasElement = null;
+
+    function errorText(error) {
+      return String(error && (error.stack || error.message || error) || 'unknown error');
+    }
+
+    function isTrueType(bytes) {
+      if (!bytes || bytes.length < 4) return false;
+      const magic = Array.from(bytes.slice(0, 4));
+      const isSfnt = magic[0] === 0 && magic[1] === 1 && magic[2] === 0 && magic[3] === 0;
+      const isOtto = magic.join(',') === '79,84,84,79';
+      const isTrue = magic.join(',') === '116,114,117,101';
+      // `www/fonts/default.ttf` 实际是 TTC 容器（`ttcf`），不能按单字体魔数拒绝。
+      const isTtc = magic.join(',') === '116,116,99,102';
+      return isSfnt || isOtto || isTrue || isTtc;
+    }
+
+    function sfntTableTags(bytes) {
+      if (!bytes || bytes.length < 12) return [];
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const numTables = view.getUint16(4, false);
+      if (numTables <= 0 || numTables > 1024 || 12 + numTables * 16 > bytes.length) {
+        return [];
+      }
+      const tags = [];
+      for (let index = 0; index < numTables; index += 1) {
+        const offset = 12 + index * 16;
+        tags.push(String.fromCharCode(
+          bytes[offset],
+          bytes[offset + 1],
+          bytes[offset + 2],
+          bytes[offset + 3]
+        ));
+      }
+      return tags;
+    }
+
+    async function sha256Hex(bytes) {
+      if (!globalThis.crypto || !globalThis.crypto.subtle) return null;
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+      return Array.from(new Uint8Array(digest))
+        .map((value) => value.toString(16).padStart(2, '0'))
+        .join('');
+    }
+
+    function classifyChromaticPixel(red, green, blue, alpha) {
+      if (alpha <= 16) return '';
+      const max = Math.max(red, green, blue);
+      const min = Math.min(red, green, blue);
+      if (max < 64 || max - min < 32) return '';
+      if (
+        red >= 96 &&
+        green >= 80 &&
+        blue + 32 <= Math.min(red, green) &&
+        Math.abs(red - green) <= 96
+      ) {
+        return 'yellow';
+      }
+      if (red >= green + 24 && red >= blue + 24) return 'red';
+      if (green >= red + 24 && green >= blue + 24) return 'green';
+      if (blue >= red + 24 && blue >= green + 24) return 'blue';
+      if (red >= green + 24 && blue >= green + 24) return 'magenta';
+      if (green >= red + 24 && blue >= red + 24) return 'cyan';
+      return 'other';
+    }
+
+    function analyzeCanvasPixels(data) {
+      let ink = 0;
+      let colorPixels = 0;
+      let maxChroma = 0;
+      const categories = {
+        red: 0,
+        green: 0,
+        blue: 0,
+        yellow: 0,
+        magenta: 0,
+        cyan: 0,
+        other: 0
+      };
+      for (let index = 0; index < data.length; index += 4) {
+        const red = data[index];
+        const green = data[index + 1];
+        const blue = data[index + 2];
+        const alpha = data[index + 3];
+        if (red + green + blue > 48) ink += 1;
+        const category = classifyChromaticPixel(red, green, blue, alpha);
+        if (category) {
+          colorPixels += 1;
+          categories[category] += 1;
+          maxChroma = Math.max(
+            maxChroma,
+            Math.max(red, green, blue) - Math.min(red, green, blue)
+          );
+        }
+      }
+      return {
+        ink,
+        colorPixels,
+        maxChroma,
+        categories,
+        categoryCount: Object.values(categories).filter((value) => value > 0).length
+      };
+    }
+
+    function diffChromaticPixels(before, after, canvasWidth, canvasHeight, rect) {
+      let count = 0;
+      let maxChroma = 0;
+      const categories = {
+        red: 0,
+        green: 0,
+        blue: 0,
+        yellow: 0,
+        magenta: 0,
+        cyan: 0,
+        other: 0
+      };
+      const left = Math.max(0, Math.floor(Number(rect?.x || 0)));
+      const top = Math.max(0, Math.floor(Number(rect?.y || 0)));
+      const right = Math.min(
+        canvasWidth,
+        Math.ceil(Number(rect?.x || 0) + Number(rect?.w || canvasWidth))
+      );
+      const bottom = Math.min(
+        canvasHeight,
+        Math.ceil(Number(rect?.y || 0) + Number(rect?.h || canvasHeight))
+      );
+      for (let y = top; y < bottom; y += 1) {
+        for (let x = left; x < right; x += 1) {
+          const index = (y * canvasWidth + x) * 4;
+          const category = classifyChromaticPixel(
+            after[index],
+            after[index + 1],
+            after[index + 2],
+            after[index + 3]
+          );
+          if (!category) continue;
+          const delta =
+            Math.abs(after[index] - before[index]) +
+            Math.abs(after[index + 1] - before[index + 1]) +
+            Math.abs(after[index + 2] - before[index + 2]) +
+            Math.abs(after[index + 3] - before[index + 3]);
+          if (delta <= 24) continue;
+          count += 1;
+          categories[category] += 1;
+          maxChroma = Math.max(
+            maxChroma,
+            Math.max(after[index], after[index + 1], after[index + 2]) -
+              Math.min(after[index], after[index + 1], after[index + 2])
+          );
+        }
+      }
+      return {
+        count,
+        maxChroma,
+        categories,
+        categoryCount: Object.values(categories).filter((value) => value > 0).length
+      };
+    }
+
+    function readCanvasPixels(canvas) {
+      if (!canvas || !canvas.width || !canvas.height) {
+        throw new Error('Y901 canvas 尺寸无效，无法读取彩色像素');
+      }
+      const sampleCanvas = document.createElement('canvas');
+      sampleCanvas.width = canvas.width;
+      sampleCanvas.height = canvas.height;
+      const context = sampleCanvas.getContext('2d', { willReadFrequently: true });
+      if (!context) throw new Error('2D context 不可用，无法读取 Y901 canvas');
+      context.drawImage(canvas, 0, 0);
+      return context.getImageData(0, 0, canvas.width, canvas.height).data;
+    }
+
+    async function renderColorEmojiReference(bytes) {
+      const color = probe.colorEmoji;
+      const family = color.reference.family;
+      const face = new FontFace(family, bytes.slice().buffer, {
+        style: 'normal',
+        weight: '400'
+      });
+      const loadedFace = await face.load();
+      document.fonts.add(loadedFace);
+      await document.fonts.ready;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 112;
+      const context = canvas.getContext('2d', { willReadFrequently: true });
+      if (!context) throw new Error('参考 emoji canvas 的 2D context 不可用');
+      context.fillStyle = '#000000';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.textBaseline = 'middle';
+      context.font = `48px "${family}"`;
+      const advancePx = context.measureText(COLOR_EMOJI_TEXT).width;
+      context.font = `22px "${family}"`;
+      const advanceAt22Px = context.measureText(COLOR_EMOJI_TEXT).width;
+      context.font = `48px "${family}"`;
+      context.fillStyle = '#ffffff';
+      context.fillText(COLOR_EMOJI_TEXT, 8, 58);
+      const stats = analyzeCanvasPixels(
+        context.getImageData(0, 0, canvas.width, canvas.height).data
+      );
+      return {
+        family,
+        fontFaceStatus: loadedFace.status,
+        loaded: loadedFace.status === 'loaded',
+        coverage: document.fonts.check(`48px "${family}"`, COLOR_EMOJI_TEXT),
+        advancePx,
+        advanceAt22Px,
+        ink: stats.ink,
+        colorPixels: stats.colorPixels,
+        maxChroma: stats.maxChroma,
+        categoryCount: stats.categoryCount,
+        categories: stats.categories
+      };
+    }
+
+    async function fetchFont(id) {
+      const font = probe.fonts[id];
+      const url = `./fonts/${font.file}?v=${CACHE}`;
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`${font.file}: HTTP ${response.status}`);
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (!isTrueType(bytes)) {
+        throw new Error(`${font.file}: 不是有效的 TrueType/OpenType 字体`);
+      }
+      font.bytes = bytes.length;
+      return bytes;
+    }
+
+    async function fetchColorEmojiFont() {
+      const color = probe.colorEmoji;
+      const response = await fetch(`${COLOR_EMOJI_FONT_URL}?v=${CACHE}`);
+      if (!response.ok) {
+        throw new Error(`${COLOR_EMOJI_FONT_URL}: HTTP ${response.status}`);
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (!isTrueType(bytes)) {
+        throw new Error(`${COLOR_EMOJI_FONT_URL}: 不是有效的 TrueType/OpenType 字体`);
+      }
+      color.bytes = bytes.length;
+      color.tableTags = sfntTableTags(bytes);
+      color.hasCbdt = color.tableTags.includes('CBDT');
+      color.hasCblc = color.tableTags.includes('CBLC');
+      const sha256 = await sha256Hex(bytes);
+      color.sha256Supported = sha256 !== null;
+      color.sha256 = sha256 || '';
+      return bytes;
+    }
+
+    function finiteNumber(value) {
+      if (value === null || value === undefined) return null;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : null;
+    }
+
+    function runtimeCounters(mod) {
+      if (!FONT_LOAD_STATS) return null;
+      try {
+        const renderer = readRendererProbe(mod);
+        if (!renderer || renderer.error) {
+          return {
+            supported: false,
+            reason: String(renderer?.error || 'renderer probe unavailable')
+          };
+        }
+        const renderCalls = finiteNumber(renderer.renderCalls);
+        const uploadedFrames = finiteNumber(renderer.uploadedFrames);
+        if (renderCalls === null || uploadedFrames === null) {
+          return { supported: false, reason: 'renderer counters missing' };
+        }
+        return {
+          supported: true,
+          renderCalls,
+          uploadedFrames
+        };
+      } catch (error) {
+        return { supported: false, reason: errorText(error) };
+      }
+    }
+
+    function memorySnapshot() {
+      if (!FONT_LOAD_STATS) return null;
+      try {
+        const memory = performance.memory;
+        if (!memory) {
+          return { supported: false, reason: 'performance.memory unavailable' };
+        }
+        const usedJSHeapSize = finiteNumber(memory.usedJSHeapSize);
+        const totalJSHeapSize = finiteNumber(memory.totalJSHeapSize);
+        const jsHeapSizeLimit = finiteNumber(memory.jsHeapSizeLimit);
+        if (
+          usedJSHeapSize === null ||
+          totalJSHeapSize === null ||
+          jsHeapSizeLimit === null
+        ) {
+          return { supported: false, reason: 'performance.memory fields unavailable' };
+        }
+        return {
+          supported: true,
+          usedJSHeapSize,
+          totalJSHeapSize,
+          jsHeapSizeLimit
+        };
+      } catch (error) {
+        return { supported: false, reason: errorText(error) };
+      }
+    }
+
+    function beginFontLoad(mod, id) {
+      if (!FONT_LOAD_STATS) return null;
+      const font = probe.fonts[id];
+      const primaryArrived = probe.fonts.primary.loaded === true;
+      const entry = {
+        id,
+        file: font.file,
+        kind: font.kind,
+        primaryArrivedAtStart: primaryArrived,
+        primaryArrivedAtInstall: null,
+        relativeToPrimary:
+          font.kind === 'primary'
+            ? 'primary'
+            : (primaryArrived ? 'after_primary' : 'before_primary'),
+        requestStartedAtMs: performance.now(),
+        runtimeStart: runtimeCounters(mod),
+        memoryStart: memorySnapshot()
+      };
+      probe.fontLoadStats.entries.push(entry);
+      return entry;
+    }
+
+    async function loadFontWithStats(mod, id, install) {
+      if (!FONT_LOAD_STATS) {
+        const bytes = await fetchFont(id);
+        install(bytes);
+        return bytes;
+      }
+
+      const entry = beginFontLoad(mod, id);
+      try {
+        const bytes = await fetchFont(id);
+        entry.bytes = bytes.length;
+        entry.requestEndedAtMs = performance.now();
+        entry.fetchDurationMs = entry.requestEndedAtMs - entry.requestStartedAtMs;
+        entry.runtimeAfterFetch = runtimeCounters(mod);
+        entry.memoryAfterFetch = memorySnapshot();
+
+        entry.primaryArrivedAtInstall = probe.fonts.primary.loaded === true;
+        if (entry.kind !== 'primary') {
+          entry.relativeToPrimary = entry.primaryArrivedAtInstall
+            ? 'after_primary'
+            : 'before_primary';
+        }
+        entry.installStartedAtMs = performance.now();
+        entry.runtimeBeforeInstall = runtimeCounters(mod);
+        entry.memoryBeforeInstall = memorySnapshot();
+
+        install(bytes);
+
+        entry.installEndedAtMs = performance.now();
+        entry.installDurationMs = entry.installEndedAtMs - entry.installStartedAtMs;
+        entry.runtimeAfterInstall = runtimeCounters(mod);
+        entry.memoryAfterInstall = memorySnapshot();
+
+        await waitForLayout();
+        entry.settledAtMs = performance.now();
+        entry.settleDurationMs = entry.settledAtMs - entry.installEndedAtMs;
+        entry.runtimeAfterSettle = runtimeCounters(mod);
+        entry.memoryAfterSettle = memorySnapshot();
+        entry.status = 'ok';
+        return bytes;
+      } catch (error) {
+        entry.status = 'error';
+        entry.error = errorText(error);
+        entry.failedAtMs = performance.now();
+        entry.runtimeAfterError = runtimeCounters(mod);
+        entry.memoryAfterError = memorySnapshot();
+        throw error;
+      }
+    }
+
+    async function loadRuntime() {
+      probe.stage = 'pkg';
+
+      let mod;
+      try {
+        mod = await import(`${PKG_JS}?v=${CACHE}`);
+      } catch (error) {
+        const text = errorText(error);
+        probe.pkg.missing = true;
+        throw new Error(
+          `pkg-shaping 不可用：${text}。请先构建 www/pkg-shaping（y901-shell --features shaping），` +
+          '本页面不会回退到旧 pkg 伪装通过。'
+        );
+      }
+
+      probe.pkg.loaded = true;
+      const requiredExports = [
+        'y901_start',
+        'y901_font_loaded_for',
+        'y901_font_fallback_loaded',
+        'y901_font_fallback_loaded_for'
+      ];
+      for (const name of requiredExports) {
+        if (typeof mod[name] !== 'function') {
+          throw new Error(
+            `pkg-shaping 缺少导出 ${name}；请确认 Ohm 的 0.12 M1 fallback API ` +
+            '已编译进 www/pkg-shaping。'
+          );
+        }
+      }
+      if (typeof mod.default !== 'function') {
+        throw new Error('pkg-shaping 缺少 wasm-bindgen 默认 init 导出');
+      }
+
+      probe.stage = 'init';
+      await mod.default({ module_or_path: `${PKG_WASM}?v=${CACHE}` });
+
+      probe.stage = 'runtime';
+      mod.y901_start();
+      probe.runtime.started = true;
+
+      canvasElement = document.getElementById('y901-canvas');
+
+      return mod;
+    }
+
+    async function rejectInvalidFallbackBeforePrimary(mod) {
+      if (!FONT_ERROR_REGRESSION) return;
+
+      probe.stage = 'font-error-regression';
+      const invalidBytes = new Uint8Array([0, 1, 2, 3]);
+      try {
+        await mod.y901_font_fallback_loaded_for(RUNTIME_ID, invalidBytes);
+        probe.invalidFallbackRejected = false;
+        probe.invalidFallbackError = '坏回退字体未被拒绝';
+      } catch (error) {
+        const message = errorText(error);
+        probe.invalidFallbackError = message;
+        probe.invalidFallbackRejected = message.includes(EXPECTED_FALLBACK_ERROR);
+      }
+    }
+
+    async function loadRuntimeFonts(mod) {
+      probe.stage = 'fonts';
+
+      // 回归模式先把不可解析的 4 字节坏回退送入实例；它必须在前置校验处失败，
+      // 且不能进入回退缓存或在随后主字体加载时污染重建链。
+      await rejectInvalidFallbackBeforePrimary(mod);
+
+      // **先加载一个回退面，再加载主字体**：验证 API 的"回退早于主字体到达"
+      // 缓存/重放语义，而不是只测主字体先到的顺利路径。
+      const earlyId = probe.fonts.fallbackOrder[0];
+      const early = probe.fonts[earlyId];
+      await loadFontWithStats(
+        mod,
+        earlyId,
+        (bytes) => mod.y901_font_fallback_loaded_for(RUNTIME_ID, bytes)
+      );
+      early.loaded = true;
+      probe.fonts.fallbackLoaded += 1;
+
+      await loadFontWithStats(
+        mod,
+        'primary',
+        (bytes) => mod.y901_font_loaded_for(RUNTIME_ID, bytes)
+      );
+      probe.fonts.primary.loaded = true;
+
+      for (const id of probe.fonts.fallbackOrder.slice(1)) {
+        const font = probe.fonts[id];
+        try {
+          await loadFontWithStats(
+            mod,
+            id,
+            (bytes) => mod.y901_font_fallback_loaded_for(RUNTIME_ID, bytes)
+          );
+          font.loaded = true;
+          probe.fonts.fallbackLoaded += 1;
+        } catch (error) {
+          const message = errorText(error);
+          font.error = message;
+          probe.fonts.errors.push({ id, message });
+          pushError(`font.${id}`, message);
+        }
+      }
+    }
+
+    async function applyRuntimeText(mod, updates) {
+      if (typeof mod.y901_tree_action_for !== 'function') {
+        probe.runtime.textActionErrors.push('y901_tree_action_for 不可用');
+        return false;
+      }
+
+      const errorCountBefore = probe.runtime.textActionErrors.length;
+      for (const [nodeId, text] of updates) {
+        try {
+          const raw = mod.y901_tree_action_for(
+            RUNTIME_ID,
+            nodeId,
+            'set_text',
+            JSON.stringify({ text })
+          );
+          const report = JSON.parse(raw);
+          if (!report || report.ok !== true) {
+            throw new Error(report?.error || `set_text 未生效：${nodeId}`);
+          }
+          probe.runtime.textAction = report;
+        } catch (error) {
+          const message = `${nodeId}: ${errorText(error)}`;
+          probe.runtime.textActionErrors.push(message);
+        }
+      }
+      return probe.runtime.textActionErrors.length === errorCountBefore;
+    }
+
+    async function setRuntimeSampleText(mod) {
+      await applyRuntimeText(mod, [
+        ['title', 'Y901 · Text 2.0 shaping'],
+        ['hint', SAMPLE_TEXT]
+      ]);
+    }
+
+    async function measureSampleFonts() {
+      const checks = {};
+      const cases = [
+        ['Y901NotoArabic', 'مرحبا بالعالم'],
+        ['Y901NotoHebrew', 'שלום עולם'],
+        ['Y901NotoDevanagari', 'कि हिन्दी'],
+        ['Y901DefaultShaped', '中文 Y901']
+      ];
+
+      for (const [family, text] of cases) {
+        try {
+          await document.fonts.load(`24px "${family}"`, text);
+          checks[family] = document.fonts.check(`24px "${family}"`, text);
+        } catch (error) {
+          checks[family] = false;
+          pushError(`sample.font.${family}`, errorText(error));
+        }
+      }
+      await document.fonts.ready;
+      return checks;
+    }
+
+    function measureSample() {
+      const element = document.getElementById('shaped-sample');
+      if (!element) {
+        return {
+          width: 0,
+          height: 0,
+          scrollWidth: 0,
+          scrollHeight: 0,
+          lineCount: 0,
+          rectLineCount: 0,
+          lineHeight: 0,
+          rectCount: 0,
+          fontFamily: '',
+          fontsReady: false,
+          fontChecks: {}
+        };
+      }
+
+      const style = getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      const lineHeight = Number.parseFloat(style.lineHeight) || 0;
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const rects = Array.from(range.getClientRects()).filter(
+        (entry) => entry.width > 0 && entry.height > 0
+      );
+      const lineCenters = [];
+      const centerTolerance = Math.max(4, lineHeight * 0.3);
+      for (const entry of rects) {
+        const center = entry.top + entry.height / 2;
+        if (!lineCenters.some((value) => Math.abs(value - center) <= centerTolerance)) {
+          lineCenters.push(center);
+        }
+      }
+      const paddingTop = Number.parseFloat(style.paddingTop) || 0;
+      const paddingBottom = Number.parseFloat(style.paddingBottom) || 0;
+      const contentHeight = Math.max(0, element.scrollHeight - paddingTop - paddingBottom);
+      const heightLines = lineHeight > 0
+        ? Math.max(1, Math.round(contentHeight / lineHeight))
+        : 1;
+      const measuredLines = lineCenters.length > 0 ? lineCenters.length : heightLines;
+
+      return {
+        width: rect.width,
+        height: rect.height,
+        scrollWidth: element.scrollWidth,
+        scrollHeight: element.scrollHeight,
+        lineCount: measuredLines,
+        rectLineCount: lineCenters.length,
+        lineHeight,
+        rectCount: rects.length,
+        fontFamily: style.fontFamily,
+        fontsReady: Object.values(probe.sample.fontChecks || {}).every(Boolean),
+        fontChecks: { ...(probe.sample.fontChecks || {}) }
+      };
+    }
+
+    async function waitForLayout() {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }
+
+    function findTreeNode(node, id) {
+      if (!node || typeof node !== 'object') return null;
+      if (node.id === id) return node;
+      const children = Array.isArray(node.children) ? node.children : [];
+      for (const child of children) {
+        const found = findTreeNode(child, id);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    function readTitleNode(mod) {
+      if (typeof mod.y901_tree_probe_for !== 'function') {
+        return {
+          width: 0,
+          label: '',
+          rect: null,
+          error: 'y901_tree_probe_for 不可用'
+        };
+      }
+      try {
+        const tree = JSON.parse(mod.y901_tree_probe_for(RUNTIME_ID));
+        const node = findTreeNode(tree, 'title');
+        if (!node) {
+          return {
+            width: 0,
+            label: '',
+            rect: null,
+            error: '语义树缺少 title 节点'
+          };
+        }
+        return {
+          width: Number(node.rect?.w || 0),
+          label: String(node.label || node.value || ''),
+          rect: node.rect || null,
+          error: ''
+        };
+      } catch (error) {
+        return {
+          width: 0,
+          label: '',
+          rect: null,
+          error: errorText(error)
+        };
+      }
+    }
+
+    function findBrightInkBounds(data, canvasWidth, canvasHeight, rect) {
+      if (!rect) return null;
+      const left = Math.max(0, Math.floor(Number(rect.x || 0)));
+      const top = Math.max(0, Math.floor(Number(rect.y || 0)));
+      const right = Math.min(
+        canvasWidth,
+        Math.ceil(Number(rect.x || 0) + Number(rect.w || 0))
+      );
+      const bottom = Math.min(
+        canvasHeight,
+        Math.ceil(Number(rect.y || 0) + Number(rect.h || 0))
+      );
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxX = -1;
+      let maxY = -1;
+      let pixels = 0;
+      for (let y = top; y < bottom; y += 1) {
+        for (let x = left; x < right; x += 1) {
+          const index = (y * canvasWidth + x) * 4;
+          const red = data[index];
+          const green = data[index + 1];
+          const blue = data[index + 2];
+          const alpha = data[index + 3];
+          const max = Math.max(red, green, blue);
+          const min = Math.min(red, green, blue);
+          if (alpha <= 0 || max < 140 || max - min > 24) continue;
+          pixels += 1;
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x);
+          maxY = Math.max(maxY, y);
+        }
+      }
+      if (pixels === 0) return null;
+      return { minX, minY, maxX, maxY, pixels };
+    }
+
+    async function waitForUploadAdvance(mod, uploadedBefore, timeoutMs = 8000) {
+      const deadline = performance.now() + timeoutMs;
+      let renderer = readRendererProbe(mod);
+      while (performance.now() < deadline) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        renderer = readRendererProbe(mod);
+        if (Number(renderer.uploadedFrames || 0) > Number(uploadedBefore || 0)) {
+          break;
+        }
+      }
+      await waitForLayout();
+      return renderer;
+    }
+
+    async function runColorEmojiRegression(mod) {
+      if (!COLOR_EMOJI_REGRESSION) return;
+
+      const color = probe.colorEmoji;
+      const y901 = color.y901;
+      probe.stage = 'color-emoji';
+      try {
+        const baselineMarkerText = 'W';
+        const beforeMarkerRenderer = readRendererProbe(mod);
+        color.textApplied = await applyRuntimeText(mod, [
+          ['title', baselineMarkerText],
+          ['hint', 'COLOR_EMOJI_PIXEL_901']
+        ]);
+        if (!color.textApplied) {
+          throw new Error('彩色 emoji 基线标记文本 set_text 未生效');
+        }
+        await waitForUploadAdvance(mod, beforeMarkerRenderer.uploadedFrames);
+
+        const baselinePixels = readCanvasPixels(canvasElement);
+        const baseline = analyzeCanvasPixels(baselinePixels);
+        const baselineTitle = readTitleNode(mod);
+        const baselineMarker = findBrightInkBounds(
+          baselinePixels,
+          canvasElement.width,
+          canvasElement.height,
+          baselineTitle.rect
+        );
+        if (!baselineMarker) {
+          throw new Error('彩色 emoji 基线标记 W 在 title 矩形内不可见');
+        }
+        y901.baselineInk = baseline.ink;
+        y901.baselineColorPixels = baseline.colorPixels;
+        y901.baselineTitleWidth = Number(baselineTitle.width || 0);
+        y901.baselineMarkerMinX = baselineMarker.minX;
+        y901.baselineMarkerMaxX = baselineMarker.maxX;
+
+        const fetchStartedAt = performance.now();
+        const bytes = await fetchColorEmojiFont();
+        color.fetchDurationMs = performance.now() - fetchStartedAt;
+        if (!color.hasCbdt || !color.hasCblc) {
+          throw new Error(
+            `彩色 emoji 字体缺少 CBDT/CBLC（tables=${color.tableTags.join(',')}）`
+          );
+        }
+
+        color.reference = await renderColorEmojiReference(bytes);
+
+        const installStartedAt = performance.now();
+        await mod.y901_font_fallback_loaded_for(RUNTIME_ID, bytes);
+        color.installed = true;
+        color.installDurationMs = performance.now() - installStartedAt;
+        await waitForLayout();
+
+        const beforeTextRenderer = readRendererProbe(mod);
+        color.textApplied = await applyRuntimeText(mod, [
+          ['title', `${COLOR_EMOJI_TEXT}W`],
+          ['hint', 'COLOR_EMOJI_PIXEL_901']
+        ]);
+        if (!color.textApplied) {
+          throw new Error('彩色 emoji 测试文本 set_text 未生效');
+        }
+
+        const renderer = await waitForUploadAdvance(
+          mod,
+          beforeTextRenderer.uploadedFrames
+        );
+        const afterPixels = readCanvasPixels(canvasElement);
+        const after = analyzeCanvasPixels(afterPixels);
+        const title = readTitleNode(mod);
+        const diff = diffChromaticPixels(
+          baselinePixels,
+          afterPixels,
+          canvasElement.width,
+          canvasElement.height,
+          baselineTitle.rect
+        );
+        const marker = findBrightInkBounds(
+          afterPixels,
+          canvasElement.width,
+          canvasElement.height,
+          title.rect
+        );
+        y901.ink = after.ink;
+        y901.colorPixels = after.colorPixels;
+        y901.newColorPixels = diff.count;
+        y901.newCategoryCount = diff.categoryCount;
+        y901.newCategories = diff.categories;
+        y901.maxChroma = Math.max(after.maxChroma, diff.maxChroma);
+        y901.categoryCount = after.categoryCount;
+        y901.categories = after.categories;
+        y901.titleWidth = Number(title.width || 0);
+        y901.titleText = title.label;
+        y901.markerMinX = marker ? marker.minX : 0;
+        y901.markerMaxX = marker ? marker.maxX : 0;
+        y901.emojiAdvanceDeltaPx = marker
+          ? marker.minX - baselineMarker.minX
+          : 0;
+        color.missingGlyphErrors = probe.consoleErrors.filter(
+          (message) => String(message).includes('missing glyph')
+        ).length;
+        y901.renderCalls = Number(renderer.renderCalls || 0);
+        y901.uploadedFrames = Number(renderer.uploadedFrames || 0);
+        probe.runtime.renderer = renderer;
+        probe.runtime.canvas = {
+          width: canvasElement.width,
+          height: canvasElement.height
+        };
+
+        if (
+          color.reference.loaded !== true ||
+          color.reference.coverage !== true ||
+          Number(color.reference.colorPixels || 0) <= 0
+        ) {
+          color.status = 'reference-unavailable';
+          color.reason = (
+            `Chrome 参考 Canvas 未产生彩色像素（loaded=${color.reference.loaded}, ` +
+            `coverage=${color.reference.coverage}, ` +
+            `pixels=${color.reference.colorPixels}）`
+          );
+        } else if (diff.count > 0 && diff.categoryCount >= 2) {
+          color.status = 'supported';
+          color.supported = true;
+          color.reason = '';
+        } else {
+          color.status = 'unsupported';
+          color.reason = (
+            `Y901 仅取得 cmap/advance 对照，canvas 未出现多色像素` +
+            `（colorPixels=${after.colorPixels}, newColorPixels=${diff.count}, ` +
+            `categories=${diff.categoryCount}, ` +
+            `emojiAdvanceDelta=${y901.emojiAdvanceDeltaPx}, ` +
+            `referenceAdvanceAt22=${color.reference.advanceAt22Px}）`
+          );
+        }
+      } catch (error) {
+        color.status = 'error';
+        color.supported = false;
+        color.reason = errorText(error);
+        color.installError = color.installed ? color.installError : color.reason;
+        throw error;
+      }
+    }
+
+    function readRendererProbe(mod) {
+      if (typeof mod.y901_renderer_probe_for !== 'function') {
+        return { error: 'y901_renderer_probe_for 不可用' };
+      }
+      try {
+        return JSON.parse(mod.y901_renderer_probe_for(RUNTIME_ID));
+      } catch (error) {
+        return { error: errorText(error) };
+      }
+    }
+
+    function canvasSignature(canvas) {
+      if (!canvas || !canvas.width || !canvas.height) {
+        return { hash: '', ink: 0 };
+      }
+      const sampleCanvas = document.createElement('canvas');
+      sampleCanvas.width = 95;
+      sampleCanvas.height = 52;
+      const context = sampleCanvas.getContext('2d', { willReadFrequently: true });
+      if (!context) return { hash: '', ink: 0 };
+      context.drawImage(canvas, 0, 0, sampleCanvas.width, sampleCanvas.height);
+      const data = context.getImageData(
+        0,
+        0,
+        sampleCanvas.width,
+        sampleCanvas.height
+      ).data;
+      let hash = 2166136261 >>> 0;
+      let ink = 0;
+      for (let index = 0; index < data.length; index += 4) {
+        if (data[index] + data[index + 1] + data[index + 2] > 48) ink += 1;
+        hash ^= data[index];
+        hash = Math.imul(hash, 16777619) >>> 0;
+        hash ^= data[index + 1];
+        hash = Math.imul(hash, 16777619) >>> 0;
+        hash ^= data[index + 2];
+        hash = Math.imul(hash, 16777619) >>> 0;
+        hash ^= data[index + 3];
+        hash = Math.imul(hash, 16777619) >>> 0;
+      }
+      return { hash: hash.toString(16), ink };
+    }
+
+    async function settleRuntimeCanvas(mod, before) {
+      const deadline = performance.now() + 6000;
+      let renderer = readRendererProbe(mod);
+      while (performance.now() < deadline) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        renderer = readRendererProbe(mod);
+        if (
+          Number(renderer.renderCalls || 0) > 0 &&
+          Number(renderer.uploadedFrames || 0) > 0
+        ) {
+          break;
+        }
+      }
+      // 再等两帧，确保字体换装与 set_text 触发的上屏已经落地。
+      await waitForLayout();
+      const after = canvasSignature(canvasElement);
+      probe.runtime.renderer = renderer;
+      probe.runtime.canvas = canvasElement
+        ? { width: canvasElement.width, height: canvasElement.height }
+        : null;
+      probe.runtime.canvasBefore = before;
+      probe.runtime.canvasAfter = after;
+      probe.runtime.canvasChanged = before.hash !== after.hash;
+      return { renderer, before, after };
+    }
+
+    function finalizeFontLoadStats(mod) {
+      if (!FONT_LOAD_STATS) return;
+
+      const stats = probe.fontLoadStats;
+      const entries = stats.entries;
+      const fallbacks = entries.filter((entry) => entry.kind === 'fallback');
+      const beforePrimary = fallbacks.filter(
+        (entry) => entry.relativeToPrimary === 'before_primary'
+      );
+      const afterPrimary = fallbacks.filter(
+        (entry) => entry.relativeToPrimary === 'after_primary'
+      );
+      const primaryEntries = entries.filter((entry) => entry.kind === 'primary');
+      const earlyFallback = beforePrimary[0] || null;
+      const primary = primaryEntries[0] || null;
+
+      stats.order = {
+        entries: entries.length,
+        fallbacks: fallbacks.length,
+        fallbackBeforePrimary: beforePrimary.length,
+        fallbackAfterPrimary: afterPrimary.length,
+        primaryEntries: primaryEntries.length,
+        firstBeforePrimaryId: earlyFallback ? earlyFallback.id : '',
+        primaryId: primary ? primary.id : '',
+        fallbackFirstThenPrimary: Boolean(
+          earlyFallback &&
+          primary &&
+          finiteNumber(earlyFallback.installEndedAtMs) !== null &&
+          finiteNumber(primary.requestStartedAtMs) !== null &&
+          earlyFallback.installEndedAtMs <= primary.requestStartedAtMs
+        )
+      };
+      stats.totalBytes = entries.reduce(
+        (total, entry) => total + Number(entry.bytes || 0),
+        0
+      );
+      stats.completedEntries = entries.filter((entry) => entry.status === 'ok').length;
+      stats.runtimeCountersSupported = entries.length > 0 && entries.every(
+        (entry) =>
+          entry.status === 'ok' &&
+          entry.runtimeStart?.supported === true &&
+          entry.runtimeAfterSettle?.supported === true
+      );
+      stats.finalRuntime = runtimeCounters(mod);
+      stats.memoryAtEnd = memorySnapshot();
+    }
+
+    async function boot() {
+      const mod = await loadRuntime();
+      await waitForLayout();
+      const canvasBefore = canvasSignature(canvasElement);
+      await loadRuntimeFonts(mod);
+      await setRuntimeSampleText(mod);
+      await settleRuntimeCanvas(mod, canvasBefore);
+
+      probe.stage = 'sample';
+      probe.sample.fontChecks = await measureSampleFonts();
+      await waitForLayout();
+      const sample = measureSample();
+      sample.fontChecks = { ...probe.sample.fontChecks };
+      sample.fontsReady = Object.values(sample.fontChecks).every(Boolean);
+      probe.sample = sample;
+      finalizeFontLoadStats(mod);
+      await runColorEmojiRegression(mod);
+
+      const regressionConsoleErrors = probe.consoleErrors.filter(
+        (message) => !message.includes(EXPECTED_FALLBACK_ERROR)
+      );
+      const fontErrorRegression = !FONT_ERROR_REGRESSION || (
+        probe.invalidFallbackRejected === true &&
+        String(probe.invalidFallbackError || '').includes(EXPECTED_FALLBACK_ERROR) &&
+        probe.consoleErrors.length === 1 &&
+        regressionConsoleErrors.length === 0
+      );
+      const statsOrder = probe.fontLoadStats.order;
+      const fontLoadStats = !FONT_LOAD_STATS || Boolean(
+        statsOrder &&
+        statsOrder.entries === probe.fonts.fallbackTotal + 1 &&
+        statsOrder.fallbacks === probe.fonts.fallbackTotal &&
+        statsOrder.fallbackBeforePrimary >= 1 &&
+        statsOrder.fallbackAfterPrimary >= 2 &&
+        statsOrder.primaryEntries === 1 &&
+        statsOrder.fallbackFirstThenPrimary === true &&
+        probe.fontLoadStats.completedEntries === statsOrder.entries &&
+        probe.fontLoadStats.runtimeCountersSupported === true &&
+        Number(probe.fontLoadStats.totalBytes) > 0
+      );
+      const colorEmoji = (
+        !COLOR_EMOJI_REGRESSION ||
+        probe.colorEmoji.supported === true
+      );
+      const checks = {
+        pkgLoaded: probe.pkg.loaded === true,
+        runtimeStarted: probe.runtime.started === true,
+        primaryLoaded: probe.fonts.primary.loaded === true,
+        fallbacksLoaded:
+          probe.fonts.fallbackLoaded === probe.fonts.fallbackTotal,
+        fontErrors: probe.fonts.errors.length === 0,
+        fontErrorRegression,
+        fontLoadStats,
+        colorEmoji,
+        consoleErrors: FONT_ERROR_REGRESSION
+          ? fontErrorRegression && regressionConsoleErrors.length === 0
+          : probe.consoleErrors.length === 0,
+        sampleWidth: Number(sample.width) > 0,
+        sampleLines: Number(sample.lineCount) >= 2,
+        sampleFontsReady: sample.fontsReady === true,
+        runtimeText: Boolean(
+          probe.runtime.textAction &&
+          probe.runtime.textAction.ok === true &&
+          probe.runtime.textActionErrors.length === 0
+        ),
+        canvas: Boolean(
+          probe.runtime.canvas &&
+          probe.runtime.canvas.width > 0 &&
+          probe.runtime.canvas.height > 0
+        ),
+        runtimeCanvas: Boolean(
+          probe.runtime.canvasChanged === true &&
+          Number(probe.runtime.renderer?.renderCalls || 0) > 0 &&
+          Number(probe.runtime.renderer?.uploadedFrames || 0) > 0 &&
+          Number(probe.runtime.canvasAfter?.ink || 0) > 0
+        )
+      };
+      probe.checks = checks;
+
+      const failures = [];
+      if (!checks.pkgLoaded) failures.push('pkg-shaping 未加载');
+      if (!checks.runtimeStarted) failures.push('runtime 未启动');
+      if (!checks.primaryLoaded) failures.push('主字体未加载');
+      if (!checks.fallbacksLoaded) {
+        failures.push(
+          `回退字体只加载 ${probe.fonts.fallbackLoaded}/${probe.fonts.fallbackTotal}`
+        );
+      }
+      if (!checks.fontErrors) failures.push('字体加载存在错误');
+      if (!checks.fontErrorRegression) {
+        failures.push(
+          `坏回退回归未通过（rejected=${probe.invalidFallbackRejected}, ` +
+          `error=${probe.invalidFallbackError || '无'}, ` +
+          `consoleErrors=${probe.consoleErrors.length}）`
+        );
+      }
+      if (!checks.fontLoadStats) {
+        failures.push(
+          `字体加载统计顺序未通过（before=${statsOrder?.fallbackBeforePrimary || 0}, ` +
+          `after=${statsOrder?.fallbackAfterPrimary || 0}, ` +
+          `primary=${statsOrder?.primaryEntries || 0}, ` +
+          `order=${statsOrder?.fallbackFirstThenPrimary === true}, ` +
+          `counters=${probe.fontLoadStats.runtimeCountersSupported}）`
+        );
+      }
+      if (!checks.colorEmoji) {
+        failures.push(
+          `彩色 emoji 像素验收未通过（status=${probe.colorEmoji.status}, ` +
+          `reason=${probe.colorEmoji.reason || '无'}）`
+        );
+      }
+      if (!checks.consoleErrors) {
+        if (FONT_ERROR_REGRESSION) {
+          failures.push(
+            `坏回退回归出现非预期 console.error（${regressionConsoleErrors.length} 条）`
+          );
+        } else {
+          failures.push(`有 ${probe.consoleErrors.length} 条 console.error`);
+        }
+      }
+      if (!checks.sampleWidth) failures.push('折行样本宽度为 0');
+      if (!checks.sampleLines) failures.push('窄宽样本没有折成至少 2 行');
+      if (!checks.sampleFontsReady) failures.push('浏览器样本字体未全部就绪');
+      if (!checks.runtimeText) failures.push('runtime 混合文本 set_text 未生效');
+      if (!checks.canvas) failures.push('Y901 canvas 尺寸无效');
+      if (!checks.runtimeCanvas) {
+        failures.push(
+          `runtime canvas 未证明真实 shaped 帧（changed=${probe.runtime.canvasChanged}, ` +
+          `renderCalls=${probe.runtime.renderer?.renderCalls || 0}, ` +
+          `uploaded=${probe.runtime.renderer?.uploadedFrames || 0}, ` +
+          `ink=${probe.runtime.canvasAfter?.ink || 0}）`
+        );
+      }
+
+      if (failures.length > 0) {
+        throw new Error(failures.join('；'));
+      }
+
+      probe.stage = 'ready';
+      probe.ready = true;
+      probe.ok = true;
+      probe.error = '';
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      publishTitle();
+      console.info('[y901] shaped fixture ready');
+    }
+
+    boot().catch((error) => {
+      const message = errorText(error);
+      if (!probe.error) {
+        probe.error = message;
+        pushError('fatal', message);
+      }
+      probe.stage = 'fail';
+      probe.ready = true;
+      probe.ok = false;
+      publishTitle();
+    });
+  </script>
+</body>
+</html>

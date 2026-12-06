@@ -58,21 +58,21 @@ Get-ChildItem (Join-Path $root 'crates') -Directory | ForEach-Object {
     }
 }
 
-# 3) Cargo.lock：所有 y901-* 包版本必须等于工作区版本
+# 3) Cargo.lock：所有 y901 / y901-* 包版本必须等于工作区版本
 $lockPath = Join-Path $root 'Cargo.lock'
 $lock = [System.IO.File]::ReadAllText($lockPath, $utf8)
 $count = 0
 foreach ($pkg in [regex]::Matches($lock, '(?ms)\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"')) {
     $name = $pkg.Groups[1].Value
     $ver = $pkg.Groups[2].Value
-    if ($name -like 'y901-*') {
+    if ($name -eq 'y901' -or $name -like 'y901-*') {
         $count++
         if ($ver -ne $version) {
             Fail "Cargo.lock: $name 版本 $ver 与工作区 $version 不一致"
         }
     }
 }
-Write-Host "[version] checked $count y901-* lock entries"
+Write-Host "[version] checked $count y901 packages in Cargo.lock"
 
 if ($failures -gt 0) {
     Write-Host "[version] $failures 处不一致"

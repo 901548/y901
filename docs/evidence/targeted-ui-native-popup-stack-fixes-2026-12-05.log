@@ -1,0 +1,28 @@
+   Compiling unicode-width v0.2.3
+   Compiling web-time v1.1.0
+   Compiling y901-core v0.11.0 (F:\Y901\crates\y901-core)
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.35s
+     Running tests\native_popup_stack.rs (C:\Y901-target\main-ui\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 17 tests
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+test capture_owner_becomes_lost_then_clears_when_it_stops_being_topmost ... ok
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test hidden_top_popup_does_not_consume_the_native_slot ... ok
+test hiding_or_closing_the_ime_owner_drops_the_stale_candidate ... ok
+test ime_anchor_is_not_published_for_a_non_focused_popup ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test ime_candidate_movement_with_the_same_owner_advances_generation ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+test moving_a_popup_clears_the_old_ime_anchor_instead_of_rebasing_it ... ok
+test moving_focus_back_to_main_clears_the_popup_ime_anchor ... ok
+test nonmodal_above_modal_never_becomes_native_and_renders_in_window ... ok
+test zero_sized_modal_does_not_publish_an_empty_stack ... ok
+test zero_sized_top_popup_does_not_consume_the_native_slot ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

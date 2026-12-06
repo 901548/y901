@@ -1,0 +1,91 @@
+# wasm32 --all-targets verification (2026-12-06)
+#
+# Scope: examples/tests/benches were previously skipped by wasm lib-only checks.
+# This log records the commands and observed results from the fixing run.
+
+=== WASM ALL TARGETS ===
+$env:CARGO_BUILD_JOBS='2'
+cargo check --workspace --target wasm32-unknown-unknown --all-targets --offline
+
+Observed result: PASS (exit 0)
+Observed tail:
+    Checking y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Checking y901-core v0.11.0 (F:\Y901\crates\y901-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.47s
+
+=== EXISTING WASM FACADE CHECK ===
+cargo check -p y901 -p y901-shell -p y901-backend-web --target wasm32-unknown-unknown --offline
+
+Observed result: PASS (exit 0)
+
+=== WASM TEST COMPILE ===
+cargo test -p y901-backend-web --target wasm32-unknown-unknown --no-run --offline
+
+Observed result: PASS (exit 0)
+Observed tail:
+  Executable unittests src\lib.rs (target\wasm32-unknown-unknown\debug\deps\y901_backend_web-2771810697e5a05e.wasm)
+  Executable tests\bindings_golden.rs (target\wasm32-unknown-unknown\debug\deps\bindings_golden-a28aaee87813cfc8.wasm)
+
+=== WASM RELEASE BUDGET ===
+cargo build -p y901-backend-web --release --target wasm32-unknown-unknown --offline
+
+Observed result: PASS (exit 0)
+wasm_bytes=499390 budget=1048576 baseline=489759
+
+=== NATIVE EXAMPLE COMPATIBILITY ===
+cargo check -p y901-shell --examples --offline
+cargo check -p y901-ui --example hash_bench --offline
+
+Observed result: both PASS (exit 0); native examples still compile.
+
+=== FORMAT ===
+cargo fmt --all -- --check
+
+Observed result: PASS (exit 0, no output).
+
+=== POWERSHELL AST / BOM ===
+Parser result for the modified scripts:
+scripts/gate.ps1 BOM=True AST_ERRORS=0
+scripts/test-gate-p1-audit2.ps1 BOM=True AST_ERRORS=0
+
+=== GATE SELF-TEST ===
+pwsh -NoProfile -File scripts/test-gate-p1-audit2.ps1
+
+Observed result: PASS (exit 0).
+Relevant lines:
+[gate-audit2] ok: gate: wasm workspace all-targets check is wired
+[gate] FAIL: skip marker is not writable: C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-3081692174024a6ead15cc0b481e2ab8\blocker\skip.txt (Exception calling "WriteAllText" with "3" argument(s): "Could not find a part of the path 'C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-3081692174024a6ead15cc0b481e2ab8\blocker\skip.txt.probe'.")
+[gate-audit2] ok: skip marker: unwritable path is rejected
+...
+[gate-audit2] ok: scripts: every PowerShell file parses
+[gate-audit2] ok: scripts: non-ASCII files have a UTF-8 BOM
+[gate-audit2] ok: all injected cases
+
+The `[gate] FAIL` line above is the expected output of the script's deliberate
+fault-injection case for an unwritable skip-marker path; the overall self-test
+exited 0.
+
+=== DIFF CHECK ===
+git diff --check -- <modified tracked files>
+
+Observed result: PASS (exit 0; only CRLF conversion warnings from existing files).
+
+=== MARKDOWN RELATIVE LINKS ===
+Read-only replica of the gate's markdown relative-link scan:
+- root/docs/crates/examples/templates *.md
+- excludes target/ and web/pkg*/ generated README files
+
+Observed result: PASS
+MARKDOWN_FILES=165
+MARKDOWN_LINKS=OK
+
+=== DOC NUMBERS CHECK ===
+pwsh -NoProfile -File scripts/sync-doc-numbers.ps1 -Check
+
+Observed result: FAIL (exit 1), unrelated to this change.
+Observed output:
+[sync] measured: passed=2082 failed=0 ignored=90 targets=261 include_ignored=2172 baseline=2082
+[sync] stale: docs\PLAN_0.12.0.md -- anchor missing for PLAN baseline
+[sync] FAIL: 1 anchored current/snapshot doc check(s) failed
+
+Action taken: none. No baseline or documentation count was modified.

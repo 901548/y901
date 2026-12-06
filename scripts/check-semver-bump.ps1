@@ -17,7 +17,10 @@
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -Tag v0.2.5
 param(
-    [string]$Tag = ''
+    [string]$Tag = '',
+    # 首次发布且尚无 v* tag 时，必须显式选择 bootstrap；CI 用仓库变量
+    # Y901_SEMVER_BOOTSTRAP=1 传入，日志可审计。
+    [switch]$Bootstrap
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -55,8 +58,11 @@ if (-not $Tag) {
     $Tag = (git describe --tags --abbrev=0 --match 'v[0-9]*' 2>$null)
 }
 if (-not $Tag) {
-    Write-Host '[semver] 跳过：找不到任何 v* tag（首次发布前）'
-    exit 0
+    if ($Bootstrap -or $env:Y901_SEMVER_BOOTSTRAP -eq '1') {
+        Write-Host '[semver] bootstrap：找不到任何 v* tag；已由显式 bootstrap 允许（非日常路径）'
+        exit 0
+    }
+    Fail '找不到任何 v* tag；首次发布必须显式设置 Y901_SEMVER_BOOTSTRAP=1（或传 -Bootstrap）'
 }
 
 $current = Get-WorkspaceVersion

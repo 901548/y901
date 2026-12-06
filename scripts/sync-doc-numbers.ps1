@@ -2,9 +2,26 @@
 #
 # 为何存在：审查 P1-01/P2-03 的根因是数字手写进散文，
 # 代码变了文档不变（README 818 vs 实测 824，ignore 45 vs 52）。
-param([switch]$Check)
+param(
+    [switch]$Check,
+    # 发布级检查：numbers.txt / linux-numbers.txt 必须带当前 HEAD 且
+    # WORKTREE_DIRTY=0。普通 -Check 仍允许旧证据，只打印非发布警告，
+    # 以免破坏本地快速检查。
+    [switch]$RequireHeadBound
+)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'evidence-provenance.ps1')
+if ($RequireHeadBound -and -not $Check) {
+    Write-Host '[sync] FAIL: -RequireHeadBound 只用于 -Check（生成模式会先跑测试并重写证据）'
+    exit 1
+}
+$currentHead = ''
+$currentDirty = -1
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $currentHead = ((& git rev-parse HEAD 2>$null) -join '').Trim()
+    $currentDirty = @(& git status --porcelain 2>$null).Count
+}
 # 离线/在线：CI 上必须联网（`$env:Y901_ONLINE=1` 由 scripts/gate.ps1 -Online 设置），
 # 本机默认离线（依赖已在缓存里，避免每次跑都摸网络）。
 if ($env:Y901_ONLINE -eq '1') { $script:cargoOffline = @() } else { $script:cargoOffline = @('--offline') }
@@ -14,6 +31,45 @@ function Get-Count([string]$pattern, [string]$text) {
     $m = [regex]::Match($text, $pattern)
     if ($m.Success) { return [int]$m.Groups[1].Value }
     return -1
+}
+
+function Read-NumberFields([string]$path) {
+    $fields = @{}
+    if (-not (Test-Path $path)) { return $fields }
+    $lines = [System.IO.File]::ReadAllLines($path, [System.Text.UTF8Encoding]::new($false))
+    foreach ($line in $lines) {
+        if ($line -match '^\s*([a-z_]+)\s*=\s*(-?\d+)\s*$') {
+            $fields[$matches[1]] = [int]$matches[2]
+        }
+    }
+    return $fields
+}
+
+function Expand-GateDocTemplate {
+    param(
+        [System.Text.RegularExpressions.Match]$Match,
+        [hashtable]$Values,
+        [string]$Template
+    )
+    $text = $Template
+    # 先展开模板里的命名占位符。`$Match.Groups.Keys` 在 Windows PowerShell 5.1
+    # 不可靠，曾把 `{pre}` / `{mid1}` / `{post}` 原样写进文档；这里改为从模板
+    # 自身提取占位符名，再逐个从命名分组或显式 Values 取值。
+    $seen = @{}
+    foreach ($placeholder in [regex]::Matches($Template, '\{([A-Za-z_][A-Za-z0-9_]*)\}')) {
+        $key = $placeholder.Groups[1].Value
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if ($Values.ContainsKey($key)) {
+            $text = $text.Replace("{$key}", "$($Values[$key])")
+        } elseif ($Match.Groups[$key].Success) {
+            $text = $text.Replace("{$key}", $Match.Groups[$key].Value)
+        }
+    }
+    for ($i = 1; $i -lt $Match.Groups.Count; $i++) {
+        $text = $text.Replace("{$i}", $Match.Groups[$i].Value)
+    }
+    return $text
 }
 
 # **-Check 不跑测试**。
@@ -33,6 +89,8 @@ if (Test-Path $numbersPath) {
         }
     }
 }
+$linuxNumbers = Read-NumberFields (Join-Path $root 'docs\evidence\linux-numbers.txt')
+$releaseSnapshot = Read-NumberFields (Join-Path $root 'docs\evidence\numbers-v0.11.0-release-snapshot.txt')
 
 if ($Check) {
     # 只读真值，不跑测试
@@ -49,19 +107,6 @@ if ($Check) {
     # 测试**目标数**（cargo 的 "test result:" 行数）：README/FRAMEWORK 写的是"N 个测试目标"，
     # 它和 passed 是两个独立的派生量 —— 只校准 passed 会留下"passed 对了、目标数停在旧值"的漂移。
     $targets  = if ($numbersFromFile.ContainsKey('targets'))  { $numbersFromFile['targets'] }  else { -1 }
-    # Linux 计数是**独立文件**（Windows 跑不出 Linux 的数）：只读它来校验文档里的 Linux 行，
-    # 这样"Linux 行整行豁免"这种偷懒做法就不需要了。
-    $linuxNumbers = @{}
-    $linuxPath = Join-Path $root 'docs\evidence\linux-numbers.txt'
-    if (Test-Path $linuxPath) {
-        # **必须显式按 UTF-8 读**：PowerShell 5.1 的 `Get-Content` 默认按 ANSI 解码，
-        # 这个文件里有中文注释，实测会把 `passed=881` 与上一行注释**粘成一行**
-        # （于是只解析出 ignored/targets，Linux 校验静默失效）。
-        $linuxLines = [System.IO.File]::ReadAllLines($linuxPath, [System.Text.UTF8Encoding]::new($false))
-        foreach ($line in $linuxLines) {
-            if ($line -match '^\s*([a-z_]+)\s*=\s*(-?\d+)\s*$') { $linuxNumbers[$matches[1]] = [int]$matches[2] }
-        }
-    }
     $linuxAllowed = @()
     foreach ($k in @('passed', 'ignored', 'targets')) {
         if ($linuxNumbers.ContainsKey($k)) { $linuxAllowed += $linuxNumbers[$k] }
@@ -78,6 +123,18 @@ if ($Check) {
         Write-Host "[sync] FAIL: numbers.txt 的 passed=$passed 与 baseline=$baseline 不一致（重新跑 sync 生成）"
         exit 1
     }
+    $testBaselinePath = Join-Path $root 'docs\evidence\test-baseline.txt'
+    $testBaselineLines = [System.IO.File]::ReadAllLines($testBaselinePath, [System.Text.UTF8Encoding]::new($false))
+    $testBaselineLine = ($testBaselineLines | Where-Object { $_.Trim() -ne '' -and $_.Trim() -notmatch '^#' } | Select-Object -First 1)
+    if (-not $testBaselineLine) {
+        Write-Host "[sync] FAIL: test-baseline.txt 没有数字行"
+        exit 1
+    }
+    $testBaseline = [int]$testBaselineLine.Trim()
+    if ($baseline -ne $testBaseline) {
+        Write-Host "[sync] FAIL: numbers.txt baseline=$baseline 与 test-baseline.txt=$testBaseline 不一致（测试树冻结后重新跑 sync）"
+        exit 1
+    }
     if ($ignored -lt 0) {
         Write-Host "[sync] FAIL: numbers.txt 缺少 ignored= 行"
         exit 1
@@ -85,6 +142,53 @@ if ($Check) {
     if ($targets -lt 0) {
         Write-Host "[sync] FAIL: numbers.txt 缺少 targets= 行（重新跑一次 sync 生成）"
         exit 1
+    }
+    $numbersFields = Read-EvidenceFields $numbersPath
+    $numbersEvidenceHead = if ($numbersFields.ContainsKey('head')) { [string]$numbersFields['head'] } else { '' }
+    $numbersAcceptedHeads = Get-EvidenceAcceptedHeads `
+        -CurrentHead $currentHead `
+        -EvidenceHeads @($numbersEvidenceHead) `
+        -Root $root
+    $numbersProv = Test-EvidenceHeadBinding `
+        -Fields $numbersFields `
+        -CurrentHead $currentHead `
+        -AcceptedHeads $numbersAcceptedHeads `
+        -RequireHeadBound:$RequireHeadBound
+    $numbersProblems = @($numbersProv.Problems) -join '; '
+    if (-not $numbersProv.Ok) {
+        Write-Host "[sync] FAIL: numbers.txt 不是当前树的发布证据（$numbersProblems）"
+        exit 1
+    }
+    if (-not $numbersProv.Bound) {
+        Write-Host "[sync] WARN: numbers.txt 未绑定当前干净树，仅作非发布证据（$numbersProblems）"
+    }
+    $linuxNumbersPath = Join-Path $root 'docs\evidence\linux-numbers.txt'
+    if (-not (Test-Path $linuxNumbersPath)) {
+        if ($RequireHeadBound) {
+            Write-Host "[sync] FAIL: 发布检查缺少 $linuxNumbersPath"
+            exit 1
+        }
+        Write-Host '[sync] WARN: linux-numbers.txt 不存在；Linux 计数未取证（非发布）'
+    } else {
+        $linuxFields = Read-EvidenceFields $linuxNumbersPath
+        $linuxEvidenceHead = if ($linuxFields.ContainsKey('head')) { [string]$linuxFields['head'] } else { '' }
+        $linuxAcceptedHeads = Get-EvidenceAcceptedHeads `
+            -CurrentHead $currentHead `
+            -EvidenceHeads @($linuxEvidenceHead) `
+            -Root $root
+        $linuxProv = Test-EvidenceHeadBinding `
+            -Fields $linuxFields `
+            -CurrentHead $currentHead `
+            -AcceptedHeads $linuxAcceptedHeads `
+            -RequireHeadBound:$RequireHeadBound
+        $linuxProblems = @($linuxProv.Problems) -join '; '
+        if (-not $linuxProv.Ok) {
+            Write-Host "[sync] FAIL: linux-numbers.txt 不是当前树的发布证据（$linuxProblems）"
+            exit 1
+        }
+        if (-not $linuxProv.Bound) {
+            Write-Host "[sync] WARN: linux-numbers.txt 未绑定当前干净树，仅作非发布证据（$linuxProblems）"
+        }
     }
 } else {
     # **必须真的跑测试**：早前这两条赋值语句在编辑中丢失，`$defaultOut` / `$includeOut`
@@ -181,6 +285,9 @@ if (-not (Test-Path (Split-Path $logPath -Parent))) {
 
 $numbers = @(
   "# DO NOT EDIT - regenerate with: pwsh -File scripts/sync-doc-numbers.ps1",
+  "# HEAD / WORKTREE_DIRTY bind this file to the checkout that produced the counts.",
+  "HEAD=$currentHead",
+  "WORKTREE_DIRTY=$currentDirty",
   "passed=$passed",
   "ignored=$ignored",
   "# targets = number of test binaries ('test result:' lines in the default run)",
@@ -476,6 +583,148 @@ foreach ($f in $docFiles) {
         }
     }
 }
+
+# 当前状态文档与 0.11 发布快照分开校验：
+# - HANDOFF / PLAN / RELEASE_NOTES 的“当前 main”行跟随 numbers.txt；
+# - RELEASE_NOTES 的“0.11 发布快照”行只对照冻结快照，不被当前 main 数字覆盖。
+$linuxPassed = if ($linuxNumbers.ContainsKey('passed')) { $linuxNumbers['passed'] } else { -1 }
+$linuxIgnored = if ($linuxNumbers.ContainsKey('ignored')) { $linuxNumbers['ignored'] } else { -1 }
+$linuxTargets = if ($linuxNumbers.ContainsKey('targets')) { $linuxNumbers['targets'] } else { -1 }
+$currentValues = @{
+    passed          = $passed
+    ignored         = $ignored
+    targets         = $targets
+    include_ignored = $includePassed
+    linux_passed    = $linuxPassed
+    linux_ignored   = $linuxIgnored
+    linux_targets   = $linuxTargets
+}
+$snapshotValues = @{
+    passed          = $releaseSnapshot['passed']
+    ignored         = $releaseSnapshot['ignored']
+    targets         = $releaseSnapshot['targets']
+    include_ignored = $releaseSnapshot['include_ignored']
+    linux_passed    = $releaseSnapshot['linux_passed']
+    linux_ignored   = $releaseSnapshot['linux_ignored']
+    linux_targets   = $releaseSnapshot['linux_targets']
+}
+foreach ($key in @('passed', 'ignored', 'targets', 'include_ignored', 'linux_passed', 'linux_ignored', 'linux_targets')) {
+    if (-not $releaseSnapshot.ContainsKey($key)) {
+        Write-Host "[sync] FAIL: 0.11 发布快照缺少 $key（docs/evidence/numbers-v0.11.0-release-snapshot.txt）"
+        exit 1
+    }
+}
+
+$anchoredRules = @(
+    @{
+        File = 'docs\HANDOFF.md'; Name = 'HANDOFF Windows'
+        Pattern = '(?<pre>\| Windows 测试 \| \*\*)(?<passed>\d+)(?<mid1> passed / 0 failed / )(?<ignored>\d+)(?<mid2> ignored / )(?<targets>\d+)(?<post> targets\*\*)'
+        Fields = @('passed', 'ignored', 'targets'); Template = '{pre}{passed}{mid1}{ignored}{mid2}{targets}{post}'
+    },
+    @{
+        File = 'docs\HANDOFF.md'; Name = 'HANDOFF include-ignored'
+        Pattern = '(?<pre>\| `--include-ignored` 全量 \| \*\*)(?<include_ignored>\d+)(?<mid1> passed / 0 failed / )(?<targets>\d+)(?<post> targets\*\*)'
+        Fields = @('include_ignored', 'targets'); Template = '{pre}{include_ignored}{mid1}{targets}{post}'
+    },
+    @{
+        File = 'docs\HANDOFF.md'; Name = 'HANDOFF Linux'
+        Pattern = '(?<pre>\| Linux（X11 真 X 服务器 \+ workspace clippy） \| [^\r\n]*?\*\*)(?<linux_passed>\d+)(?<mid1> passed / )(?<linux_ignored>\d+)(?<mid2> ignored / )(?<linux_targets>\d+)(?<post> targets\*\*)'
+        Fields = @('linux_passed', 'linux_ignored', 'linux_targets'); Template = '{pre}{linux_passed}{mid1}{linux_ignored}{mid2}{linux_targets}{post}'
+    },
+    @{
+        File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN baseline'
+        Pattern = '(?<pre>> 日期：2026-12-05 · 基线：`0\.11\.0` 工作树（默认 )(?<passed>\d+)(?<mid1> passed / )(?<ignored>\d+)(?<post> ignored，)'
+        Fields = @('passed', 'ignored'); Template = '{pre}{passed}{mid1}{ignored}{post}'
+    },
+    @{
+        File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN include-ignored'
+        Pattern = '(?<pre>`--include-ignored` )(?<include_ignored>\d+)(?<post> passed；Windows 计数见 )'
+        Fields = @('include_ignored'); Template = '{pre}{include_ignored}{post}'
+    },
+    @{
+        File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'RELEASE_NOTES current main'
+        Pattern = '(?<pre>当前 main（0\.12 M1 混合树；同步自 `numbers\.txt`）：\*\*)(?<passed>\d+)(?<mid1> passed / 0 failed / )(?<ignored>\d+)(?<mid2> ignored / )(?<targets>\d+)(?<mid3> targets\*\*；`--include-ignored` \*\*)(?<include_ignored>\d+)(?<post> passed\*\*。)'
+        Fields = @('passed', 'ignored', 'targets', 'include_ignored'); Template = '{pre}{passed}{mid1}{ignored}{mid2}{targets}{mid3}{include_ignored}{post}'
+    },
+    @{
+        File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'RELEASE_NOTES current main Linux'
+        Pattern = '(?<pre>当前 main Linux（同步自 `linux-numbers\.txt`）：\*\*)(?<linux_passed>\d+)(?<mid1> passed / 0 failed / )(?<linux_ignored>\d+)(?<mid2> ignored / )(?<linux_targets>\d+)(?<post> targets\*\*。)'
+        Fields = @('linux_passed', 'linux_ignored', 'linux_targets'); Template = '{pre}{linux_passed}{mid1}{linux_ignored}{mid2}{linux_targets}{post}'
+    },
+    @{
+        File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'release snapshot Windows'
+        Pattern = '(0\.11 发布快照（历史）：)(?<passed>\d+)( passed / 0 failed / )(?<ignored>\d+)( ignored / )(?<targets>\d+)( targets)'
+        Fields = @('passed', 'ignored', 'targets'); Snapshot = $true
+    },
+    @{
+        File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'release snapshot include-ignored'
+        Pattern = '(0\.11 发布快照（历史）：)(?<include_ignored>\d+)( passed / 0 failed with --include-ignored)'
+        Fields = @('include_ignored'); Snapshot = $true
+    },
+    @{
+        File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'release snapshot Linux'
+        Pattern = '(0\.11 发布快照（历史）：Linux )(?<linux_passed>\d+)( passed / 0 failed / )(?<linux_ignored>\d+)( ignored / )(?<linux_targets>\d+)( targets)'
+        Fields = @('linux_passed', 'linux_ignored', 'linux_targets'); Snapshot = $true
+    }
+)
+
+$anchoredFailures = 0
+foreach ($rule in $anchoredRules) {
+    $p = Join-Path $root $rule.File
+    if (-not (Test-Path $p)) {
+        Write-Host "[sync] FAIL: anchored doc missing: $($rule.File)"
+        $anchoredFailures++
+        continue
+    }
+    $values = if ($rule.Snapshot) { $snapshotValues } else { $currentValues }
+    $orig = [System.IO.File]::ReadAllText($p)
+    $matches = @([regex]::Matches($orig, $rule.Pattern))
+    if ($matches.Count -eq 0) {
+        Write-Host "[sync] stale: $($rule.File) -- anchor missing for $($rule.Name)"
+        $anchoredFailures++
+        continue
+    }
+
+    $mismatch = @()
+    foreach ($m in $matches) {
+        foreach ($field in $rule.Fields) {
+            $want = [int]$values[$field]
+            $got = [int]$m.Groups[$field].Value
+            if ($got -ne $want) {
+                $mismatch += "$field=$got (want $want)"
+            }
+        }
+    }
+    if ($mismatch.Count -eq 0) { continue }
+
+    if ($Check) {
+        Write-Host "[sync] stale: $($rule.File) -- $($rule.Name): $($mismatch -join ', ')"
+        $anchoredFailures++
+        continue
+    }
+    if ($rule.Snapshot) {
+        Write-Host "[sync] FAIL: frozen snapshot drift in $($rule.File) -- $($rule.Name): $($mismatch -join ', ')"
+        $anchoredFailures++
+        continue
+    }
+
+    $t = $orig
+    for ($i = $matches.Count - 1; $i -ge 0; $i--) {
+        $m = $matches[$i]
+        $replacement = Expand-GateDocTemplate -Match $m -Values $values -Template $rule.Template
+        $t = $t.Substring(0, $m.Index) + $replacement + $t.Substring($m.Index + $m.Length)
+    }
+    if ($t -ne $orig) {
+        [System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "[sync] updated: $($rule.File) ($($rule.Name))"
+        $changes++
+    }
+}
+if ($anchoredFailures -gt 0) {
+    Write-Host "[sync] FAIL: $anchoredFailures anchored current/snapshot doc check(s) failed"
+    exit 1
+}
+
 if ($Check) {
     if ($stale -gt 0) { Write-Host "[sync] $stale file(s) out of sync"; exit 1 }
     Write-Host "[sync] ok: doc numbers match numbers.txt (passed=$passed ignored=$ignored)"

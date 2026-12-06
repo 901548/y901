@@ -1,0 +1,10 @@
+warning: in the working copy of 'crates/y901-backend-win32/tests/font_3c_pixels.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'crates/y901-backend-win32/tests/instance_overflow.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'crates/y901-backend-win32/tests/render_stats_disabled.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'crates/y901-backend-win32/tests/render_stats_headless.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'crates/y901-backend-win32/tests/wm_close.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'crates/y901-widgets/src/split.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'docs/ACCEPTANCE.md', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'docs/FRAMEWORK.md', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'scripts/gate.ps1', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'scripts/web-smoke.ps1', CRLF will be replaced by LF the next time Git touches it

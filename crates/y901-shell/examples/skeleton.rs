@@ -1,5 +1,8 @@
 //! Skeleton 示例：列表骨架 / 卡片骨架 / 头像+文字。
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;
 use y901_ui::{

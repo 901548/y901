@@ -1,0 +1,100 @@
+Debug Web Bridge M4 evidence
+Date: 2026-12-05 (local verification continued into 2026-12-06 Asia/Shanghai)
+Workspace: F:\Y901
+Target dir: F:\Y901\target\agent-shell-m4
+Environment: CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2
+
+Scope
+-----
+Y901 shell Web debug integration only:
+- crates/y901-shell/src/lib.rs
+- crates/y901-shell/src/wasm_entry.rs
+- crates/y901-shell/src/web_debug.rs (new)
+- docs/runbooks/web.md
+- www/debug.html
+
+No y901-ui API changes. No Rust backend changes. No commit/tag/push.
+
+Implementation summary
+----------------------
+- UiTree::debug_snapshot_json() is merged under debug snapshot "tree".
+- Legacy Web fields are retained:
+  focusOrderLen, tickSubscribers, dirtyFull, dirtyRects.
+- Legacy focus shape is retained: no focus is "" (not null).
+- New tree fields include:
+  schemaVersion, nodeCount, focus, hovered, viewport,
+  dirty.{full,rectCount,area}, popups[], nativeStack,
+  duplicateIds[], semanticRevision.{count,max,nonZero}.
+- Both y901_debug_snapshot() and y901_debug_snapshot_for(id) use the common
+  debug_snapshot_json() -> tree_summary_json() path.
+- JSON merge replaces same-name keys in place and never appends duplicate keys.
+- The merge helper is compiled for wasm and host unit tests; it performs no
+  layout, render, dispatch, focus, dirty, or native-generation mutation.
+
+Commands and results
+--------------------
+PASS: www/debug.html module script syntax
+  PowerShell extracted the module script and ran:
+  node --input-type=module --check
+
+PASS: cargo test -p y901-shell --offline
+  Executed before the final compatibility-shape tweak:
+  41 passed, 2 ignored, 0 failed.
+  Ignored tests were the manually-run render performance observations.
+
+PASS: current web_debug helper tests
+  Because concurrent Win32 edits later broke y901-shell host compilation, the
+  pure module was compiled directly with the already-built y901-ui/y901-widgets
+  rlibs using clippy-driver --test -D warnings.
+  Result: 4 passed, 0 failed.
+  Coverage:
+  - legacy + new tree fields are both present and JSON round-trips;
+  - same-name merge replaces in place without duplicate JSON keys;
+  - no-focus retains legacy "" shape;
+  - repeated reads do not change focus, hover, dirty rects, or native generation.
+
+PASS: cargo clippy -p y901-shell --all-targets --offline -- -D warnings
+  Executed before the final compatibility-shape tweak: passed.
+  Current web_debug.rs also passed standalone clippy-driver with -D warnings.
+
+PASS: wasm32 compilation after bridge changes
+  cargo check -p y901-shell --lib --tests \
+    --target wasm32-unknown-unknown --offline
+  Passed.
+
+PASS: targeted rustfmt
+  rustfmt --check --edition 2021 \
+    crates/y901-shell/src/lib.rs \
+    crates/y901-shell/src/wasm_entry.rs \
+    crates/y901-shell/src/web_debug.rs
+  Passed.
+
+FAIL (unrelated concurrent worktree): cargo fmt --all -- --check
+  Blocked by pre-existing formatting differences in:
+  - crates/y901-backend-x11/src/window.rs:141
+  - crates/y901-backend-x11/src/window.rs:1212
+  - crates/y901-backend-x11/src/window.rs:1226
+  - crates/y901-backend-x11/src/window.rs:1263
+  - crates/y901-backend-x11/src/window.rs:1274
+
+BLOCKED after final tweak: cargo test / cargo clippy for the full shell crate
+  Repeated retries failed while another concurrent worktree edit left
+  y901-backend-win32 uncompilable:
+  - window.rs:1426 missing MAX_NATIVE_POPUP_LAYERS
+  - window.rs:1456 missing PopupPointerOwner
+  - window.rs:2720/3039 missing NativePopupSyncPlan::ShowTop
+  - window.rs:2746 missing native_popup_needs_rebuild
+  - popup_surface.rs:910 unsafe ReleaseCapture call outside unsafe
+  These files are outside this task's write set and were not modified here.
+
+PASS: git diff --check for this task's files.
+
+Residual risks
+--------------
+- Full current-head cargo test/clippy must be rerun once the concurrent Win32
+  worktree state compiles.
+- No browser / CDP test was run for this M4 slice; wasm type-checking passed.
+- debug_snapshot_json remains an on-demand O(n) diagnostic call and must not be
+  serialized every frame.
+- tree.schemaVersion is the UiTree debug schema version, separate from the outer
+  Web debug snapshot schemaVersion.

@@ -1,0 +1,20 @@
+Y901 packaging check
+Date: 2026-12-06 22:55:28 +08:00
+HEAD: b2f07c16d5a298b81436dfda2ffc0feaa390638c
+WORKTREE_DIRTY: 664
+
+[pkg] ok   y901-core            files=8    33.9KiB (compressed 12.8KiB)
+[pkg] ok   y901-ui              files=84   1.2MiB (compressed 333.0KiB)
+[pkg] ok   y901-render          files=66   737.6KiB (compressed 221.1KiB)
+[pkg] ok   y901-a11y            files=10   168.7KiB (compressed 49.5KiB)
+[pkg] ok   y901-widgets         files=112  1.7MiB (compressed 423.5KiB)
+[pkg] ok   y901-runtime         files=18   337.9KiB (compressed 92.6KiB)
+[pkg] ok   y901-extras          files=19   195.3KiB (compressed 60.6KiB)
+[pkg] ok   y901-backend-win32   files=48   1.2MiB (compressed 329.4KiB)
+[pkg] ok   y901-backend-x11     files=33   1.1MiB (compressed 283.4KiB)
+[pkg] ok   y901-backend-web     files=17   490.6KiB (compressed 136.1KiB)
+[pkg] ok   y901-shell           files=57   467.6KiB (compressed 126.5KiB)
+[pkg] ok   y901                 files=7    76.6KiB (compressed 25.4KiB)
+
+[pkg] 全部 12 个 crate 均可打包
+EXIT_CHECK_PACKAGING=0

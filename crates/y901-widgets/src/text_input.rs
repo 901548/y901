@@ -12,9 +12,9 @@ use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
 use y901_ui::{
-    Color, Command, Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key,
-    Modifiers, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent,
-    Widget,
+    cluster_boundaries, Color, Command, Constraints, Dimension, Edges, EventCtx, EventResult,
+    FlexItem, Json, Key, Modifiers, Pos, Rect, RenderCtx, Role, Semantics, Size, State,
+    TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 光标闪烁周期。
@@ -63,12 +63,11 @@ impl Clipboard for MemoryClipboard {
     }
 }
 
-/// 排版表里的一项：某个字符的起始字节、X 起点、宽度。
+/// 排版表里的一项：某个逻辑边界的起始字节与行内 X。
 #[derive(Clone, Copy, Debug)]
 struct GlyphX {
     byte: usize,
     x: f32,
-    w: f32,
 }
 
 /// 单行文本输入框：光标、选区、滚动、剪贴板、IME。
@@ -95,7 +94,16 @@ pub struct TextInput {
     /// 字符排版表（measure/render 时按需重建）。
     layout: Vec<GlyphX>,
     layout_width: f32,
+    /// 权威排版表需要按 `TextMetrics` 重建。
+    ///
+    /// 事件阶段的近似表不能清这个标记：它只够命中测试兜底，
+    /// 真正的 shaped caret / glyph 位置必须等下一次 `measure` / `render`。
     layout_dirty: bool,
+    /// 事件阶段使用的近似排版表需要重建。
+    ///
+    /// 与 `layout_dirty` 分开：编辑后可以先重建近似表处理同帧点击，
+    /// 但下一次 render 仍必须走真实 `TextMetrics` 重排。
+    layout_approx_dirty: bool,
     /// 半角/全角字符宽度（最近一次按真实度量排版时实测）。
     ///
     /// 为什么缓存：**事件阶段拿不到 `TextMetrics`**，而编辑只返回 `Redraw`
@@ -114,6 +122,12 @@ pub struct TextInput {
     /// 注意：不能叫 `style`——本结构已有 `style: TextStyle`（文本样式）。
     widget_style: Option<crate::style::WidgetStyle>,
     dragging: bool,
+    /// 本控件是否发起并仍持有指针捕获。
+    ///
+    /// `UiTree` 只保存一个全局捕获者；组件必须自己记录所有权。MouseUp
+    /// 会沿 Capture → Target → Bubble 路由，祖先也可能收到事件；无条件
+    /// 请求 `Release` 会误清子控件或其他控件的捕获。
+    capture_owned: bool,
     caret_visible: bool,
     last_blink: Instant,
     /// 上一次左键按下的时间与位置：用于识别**双击**（选词）。
@@ -172,6 +186,7 @@ impl TextInput {
             layout: Vec::new(),
             layout_width: 0.0,
             layout_dirty: true,
+            layout_approx_dirty: true,
             cell_w: 8.0,
             wide_w: 16.0,
             scroll_x: 0.0,
@@ -179,6 +194,7 @@ impl TextInput {
             focused: false,
             widget_style: None,
             dragging: false,
+            capture_owned: false,
             caret_visible: true,
             last_blink: Instant::now(),
             last_click: None,
@@ -223,7 +239,7 @@ impl TextInput {
         self.password = on;
         // **布局表必须重建**：密码模式画的是 `*`，字宽与明文不同（CJK 尤其明显）。
         // 只让调用方 `invalidate(id)` 只能刷新像素，命中测试/光标位置仍按明文宽度算。
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
     }
 
     /// 占位提示（构建器）：**不进 `TextBuffer`**，只在
@@ -278,9 +294,8 @@ impl TextInput {
     /// 输入：任意文本（含中文/emoji）。返回：自身（构建器）。
     /// 副作用：版本号 +1、标记布局失效（挂载后调用会触发一次重排）。
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
-        self.buffer = TextBuffer::from_text(text);
-        self.version += 1;
-        self.layout_dirty = true;
+        self.reset_text_state(text);
+        self.touch();
         self
     }
 
@@ -289,7 +304,7 @@ impl TextInput {
     /// 返回：自身。副作用：标记布局失效（字体变化会影响测量宽度）。
     pub fn style(mut self, style: TextStyle) -> Self {
         self.style = style;
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
         self
     }
 
@@ -349,10 +364,8 @@ impl TextInput {
     /// **不自动标脏**（组件碰不到 `UiTree`）：调用方随后必须
     /// `tree.mark_layout_dirty(id)` + `tree.invalidate(id)`。
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.buffer = TextBuffer::from_text(text);
-        self.version += 1;
-        self.layout_dirty = true;
-        self.preedit.clear();
+        self.reset_text_state(text);
+        self.touch();
     }
 
     /// 清空文本、光标、选区与预编辑（等价于 `set_text("")`）。
@@ -428,11 +441,42 @@ impl TextInput {
 
     // ---------- 内部 ----------
 
+    /// 用新文本整体替换缓冲，并丢弃所有只对旧文本有意义的临时状态。
+    ///
+    /// 选区/光标由新的 [`TextBuffer`] 重置到末尾；IME 预编辑串、拖拽与
+    /// 双击判定、水平滚动都必须一起清掉。否则一次程序化替换后，下一帧仍可能
+    /// 画出上一个组合串，或把新输入拼到早已删除的旧文本位置上。
+    fn reset_text_state(&mut self, text: impl Into<String>) {
+        self.buffer = TextBuffer::from_text(text);
+        self.preedit.clear();
+        self.dragging = false;
+        self.last_click = None;
+        self.scroll_x = 0.0;
+    }
+
+    /// 只在本控件确实持有捕获时请求释放。
+    ///
+    /// 返回：`true` = 这次调用发出了 `Release`。无论是否发出，所有权标记
+    /// 都会在调用后清掉，避免同一次拖拽重复释放。
+    fn release_own_capture(&mut self, ctx: &mut EventCtx) -> bool {
+        if !self.capture_owned {
+            return false;
+        }
+        self.capture_owned = false;
+        ctx.release_pointer_capture();
+        true
+    }
+
     fn touch(&mut self) {
         self.version += 1;
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
         self.caret_visible = true;
         self.last_blink = Instant::now();
+    }
+
+    fn mark_layout_dirty(&mut self) {
+        self.layout_dirty = true;
+        self.layout_approx_dirty = true;
     }
 
     /// 文本真的被编辑时调用：常规脏标记 + 变更计数。
@@ -475,8 +519,11 @@ impl TextInput {
     }
 
     /// 用任意"字符 → 宽度"函数重建排版表。
+    ///
+    /// 只写表，不负责清脏标记：调用方必须明确这次是近似表还是权威表。
     fn layout_with(&mut self, mut width_of: impl FnMut(char) -> f32) {
         self.layout.clear();
+        let text_len = self.buffer.text().len();
         let mut pen = 0.0;
         // **密码模式按 `*` 的宽度排版**：渲染时每个字符画一个 `*`，
         // 而旧实现仍按**原文**逐字量宽 —— 一个 CJK/emoji 是两格宽，
@@ -494,11 +541,16 @@ impl TextInput {
         };
         for (byte, ch) in self.buffer.text().char_indices() {
             let w = mask_w.unwrap_or_else(|| width_of(ch).max(0.0));
-            self.layout.push(GlyphX { byte, x: pen, w });
+            self.layout.push(GlyphX { byte, x: pen });
             pen += w;
         }
+        // 末尾也保留一个停靠点：shaped RTL 的末尾光标可能在 x=0，
+        // 不能再靠“查不到就返回 layout_width”的旧约定。
+        self.layout.push(GlyphX {
+            byte: text_len,
+            x: pen,
+        });
         self.layout_width = pen;
-        self.layout_dirty = false;
     }
 
     /// 用**缓存的字符宽度**就地重建排版表（事件阶段用，不需要 `TextMetrics`）。
@@ -506,7 +558,7 @@ impl TextInput {
     /// 精度：与真实度量同阶（分类宽度来自上一次实测），足以让"编辑后立刻点击"
     /// 的落点正确；下一次 `render` 仍会用真实度量重建一次。
     fn relayout_cached(&mut self) {
-        if !self.layout_dirty {
+        if !self.layout_approx_dirty {
             return;
         }
         let (cell_w, wide_w) = (self.cell_w, self.wide_w);
@@ -517,6 +569,9 @@ impl TextInput {
                 cell_w
             }
         });
+        // 近似表只服务当前事件里的命中/IME；权威 shaped 排版仍待
+        // `measure` / `render` 用 TextMetrics 重建。
+        self.layout_approx_dirty = false;
     }
 
     fn layout_from_metrics(&mut self, metrics: &dyn TextMetrics) {
@@ -524,7 +579,51 @@ impl TextInput {
             return;
         }
         let style = self.style;
-        self.layout_with(|ch| TextBuffer::char_width(ch, metrics, &style));
+        if self.password {
+            self.layout_with(|ch| TextBuffer::char_width(ch, metrics, &style));
+            self.layout_dirty = false;
+            self.layout_approx_dirty = false;
+            return;
+        }
+
+        self.cell_w = TextBuffer::char_width('M', metrics, &style).max(0.0);
+        self.wide_w = TextBuffer::char_width('中', metrics, &style).max(self.cell_w);
+
+        let text = self.buffer.text();
+        let (layout, layout_width) = if let Some(shape) = metrics.shaped_line(text, &style) {
+            let layout = shape
+                .carets
+                .into_iter()
+                .map(|caret| GlyphX {
+                    byte: caret.offset,
+                    x: caret.x.max(0.0),
+                })
+                .collect();
+            (layout, shape.width.max(0.0))
+        } else {
+            // 非 shaping 后端：按 cluster 增量量宽。不能对每个边界调用
+            // 默认 `caret_x`——那会把每个前缀都重新量一遍，20 万字符
+            // 单次排版退化成 O(n²)。
+            let boundaries = cluster_boundaries(text);
+            let mut layout = Vec::with_capacity(boundaries.len());
+            layout.push(GlyphX { byte: 0, x: 0.0 });
+            let mut pen = 0.0f32;
+            for pair in boundaries.windows(2) {
+                pen += metrics
+                    .measure_text(&text[pair[0]..pair[1]], &style)
+                    .w
+                    .max(0.0);
+                layout.push(GlyphX {
+                    byte: pair[1],
+                    x: pen,
+                });
+            }
+            (layout, pen)
+        };
+        self.layout = layout;
+        self.layout_width = layout_width;
+        self.layout_dirty = false;
+        self.layout_approx_dirty = false;
     }
 
     /// 字节偏移 → 行内 X。落不到字符上时按文本末尾处理。
@@ -540,19 +639,43 @@ impl TextInput {
 
     /// 行内 X → 最近的插入点（字符左半边取前、右半边取后）。
     fn byte_at_x(&self, x: f32) -> usize {
-        if self.layout.is_empty() {
+        let Some(first) = self.layout.first() else {
             return 0;
-        }
-        if x <= 0.0 {
-            return 0;
-        }
-        for g in &self.layout {
-            let mid = g.x + g.w * 0.5;
-            if x < mid {
-                return g.byte;
+        };
+        let mut best = first.byte;
+        let mut best_dist = (x - first.x).abs();
+        for g in self.layout.iter().skip(1) {
+            let dist = (x - g.x).abs();
+            if dist < best_dist {
+                best = g.byte;
+                best_dist = dist;
             }
         }
-        self.buffer.len_bytes()
+        best
+    }
+
+    /// 当前行的**视觉**左/右端 caret。
+    ///
+    /// bidi 行的逻辑首尾不一定等于视觉首尾（纯 RTL 行正好相反）。Home/End 是
+    /// 视觉导航键，必须按 shaped caret 的 X 取端点，而不是按逻辑字节取。
+    /// 端点有重复 X 时，左端取更小逻辑偏移、右端取更大逻辑偏移，保证结果稳定。
+    fn visual_edge_byte(&self, left: bool) -> usize {
+        let Some(first) = self.layout.first() else {
+            return 0;
+        };
+        let mut best = first;
+        for glyph in self.layout.iter().skip(1) {
+            let dx = glyph.x - best.x;
+            let better = if left {
+                dx < -0.01 || (dx.abs() <= 0.01 && glyph.byte < best.byte)
+            } else {
+                dx > 0.01 || (dx.abs() <= 0.01 && glyph.byte > best.byte)
+            };
+            if better {
+                best = glyph;
+            }
+        }
+        best.byte
     }
 
     /// 让光标保持在可视区内。
@@ -709,11 +832,25 @@ impl TextInput {
                 }
             }
             Key::Home => {
-                self.buffer.move_line_start(mods.shift);
+                let target = self.visual_edge_byte(true);
+                if mods.shift {
+                    let anchor = self.buffer.anchor();
+                    self.buffer.set_selection(anchor, target);
+                } else {
+                    self.buffer.set_cursor(target);
+                }
+                self.caret_visible = true;
                 EventResult::Redraw
             }
             Key::End => {
-                self.buffer.move_line_end(mods.shift);
+                let target = self.visual_edge_byte(false);
+                if mods.shift {
+                    let anchor = self.buffer.anchor();
+                    self.buffer.set_selection(anchor, target);
+                } else {
+                    self.buffer.set_cursor(target);
+                }
+                self.caret_visible = true;
                 EventResult::Redraw
             }
             // 单行输入：回车不插入换行，只提交。
@@ -851,11 +988,32 @@ impl Widget for TextInput {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.dragging = false;
+        self.capture_owned = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         let epoch = self.text_epoch;
         // 事件主体放在一次性闭包里：这样 `return` 仍只结束本次处理，
         // 而文本真的变化后可以在外层统一回调 / 发命令。
         let result: EventResult = (|| {
+            // 失焦必须清掉 IME 组合态：平台收回焦点后，下一次 Focus(true)
+            // 前旧的 preedit 不能继续挂在游标上。即使控件此刻已禁用也要清，
+            // 否则“组字中被禁用/失焦”会留下看不见但仍在绘制的残串。
+            if matches!(event, UiEvent::Focus(false)) {
+                let was_focused = self.focused;
+                let had_preedit = !self.preedit.is_empty();
+                self.focused = false;
+                self.caret_visible = false;
+                self.last_blink = Instant::now();
+                self.preedit.clear();
+                return if was_focused || had_preedit {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                };
+            }
             if self.disabled {
                 return EventResult::Ignored;
             }
@@ -872,6 +1030,11 @@ impl Widget for TextInput {
 
                 // ---- 鼠标 ----
                 UiEvent::MouseDown { pos, button, .. } => {
+                    // 只有命中目标才能改光标/请求捕获。Capture/Bubble 阶段的
+                    // 祖先输入框只是事件路径上的一站，不能抢走子控件的输入。
+                    if !ctx.is_target() {
+                        return EventResult::Ignored;
+                    }
                     if !matches!(button, y901_ui::MouseButton::Left) {
                         return EventResult::Ignored;
                     }
@@ -883,6 +1046,7 @@ impl Widget for TextInput {
                     ctx.request_focus(self.id.clone());
                     // 捕获指针：拖出控件后仍能收到 MouseMove（拖拽选中靠它）
                     ctx.set_pointer_capture(self.id.clone());
+                    self.capture_owned = true;
                     self.dragging = true;
 
                     let byte = self.byte_at_screen_x(pos.x);
@@ -909,12 +1073,19 @@ impl Widget for TextInput {
                 }
 
                 UiEvent::MouseUp { .. } => {
-                    if self.dragging {
-                        self.dragging = false;
-                        ctx.release_pointer_capture();
-                        return EventResult::Handled;
+                    if !ctx.is_target() {
+                        return EventResult::Ignored;
                     }
-                    EventResult::Ignored
+                    let was_dragging = self.dragging;
+                    self.dragging = false;
+                    // 即使 `dragging` 已被程序化 `set_text` 清掉，只要捕获
+                    // 仍是本控件持有，MouseUp 就必须释放；否则会卡住。
+                    let released = self.release_own_capture(ctx);
+                    if was_dragging || released {
+                        EventResult::Handled
+                    } else {
+                        EventResult::Ignored
+                    }
                 }
 
                 // ---- 文本（键盘输入 / 粘贴 / IME 提交）----
@@ -979,8 +1150,11 @@ impl Widget for TextInput {
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
-                        self.buffer = TextBuffer::from_text(text);
+                        self.reset_text_state(text);
                         self.touch_text();
+                        // 整体替换清掉了拖拽态，之后不能依赖 MouseUp 再释放；
+                        // 但只在本控件确实持有捕获时 Release，不能误清别人。
+                        self.release_own_capture(ctx);
                         EventResult::Redraw
                     }
                     "focus" => {
@@ -998,9 +1172,40 @@ impl Widget for TextInput {
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        // 插入是新的文本提交，旧组合串不能继续叠在游标上。
+                        self.preedit.clear();
                         self.buffer.insert_str(&text);
                         self.touch_text();
                         EventResult::Redraw
+                    }
+                    // 浏览器隐藏输入代理的整体写回：正文与选区必须来自同一次
+                    // DOM `input`/`compositionend` 快照，不能拆成两个事件。
+                    "set_text_selection" => {
+                        let text = args
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let fallback = text.len();
+                        let anchor = crate::action_arg_usize(args, "anchor", fallback);
+                        let cursor = crate::action_arg_usize(args, "cursor", anchor);
+                        let selection_before = (self.buffer.anchor(), self.buffer.cursor());
+                        let had_preedit = !self.preedit.is_empty();
+                        self.preedit.clear();
+                        let text_changed = self.buffer.replace_text(text, anchor, cursor);
+                        let selection_changed =
+                            selection_before != (self.buffer.anchor(), self.buffer.cursor());
+                        if text_changed {
+                            self.touch_text();
+                            self.release_own_capture(ctx);
+                            EventResult::Redraw
+                        } else if selection_changed || had_preedit {
+                            self.caret_visible = true;
+                            self.last_blink = Instant::now();
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        }
                     }
                     _ => EventResult::Ignored,
                 },
@@ -1032,13 +1237,9 @@ impl Widget for TextInput {
 
         // 1) 排版表（借用 ctx 的度量能力，用完立即释放）
         if self.layout_dirty {
-            let style = self.style;
             {
-                let m: &dyn RenderCtx = &*ctx;
-                self.layout_with(|ch| {
-                    let mut buf = [0u8; 4];
-                    m.measure_text(ch.encode_utf8(&mut buf), &style).w
-                });
+                let metrics: &dyn TextMetrics = &*ctx;
+                self.layout_from_metrics(metrics);
             }
         }
         self.ensure_caret_visible();
@@ -1095,6 +1296,7 @@ impl Widget for TextInput {
         if let Some((start, end)) = self.buffer.selection() {
             let sx = origin_x + self.x_of_byte(start);
             let ex = origin_x + self.x_of_byte(end);
+            let (sx, ex) = if sx <= ex { (sx, ex) } else { (ex, sx) };
             if ex > inner.x && sx < inner.right() {
                 let x0 = sx.max(inner.x);
                 let x1 = ex.min(inner.right());
@@ -1187,21 +1389,17 @@ impl Widget for TextInput {
         // "可编辑文本"，用户不知道这个输入框的用途；而密码模式下名字恒为 "password"。
         // 现在没显式给名字就**不编名字**（`password_placeholder.rs` 也要求占位提示
         // 不得进语义），由使用方补 `.label(..)`。
-        let label = if self.password && self.a11y_label.is_empty() {
-            "password".to_string()
-        } else {
-            self.a11y_label.clone()
-        };
         let sem = Semantics::default()
             .exposed(true)
             // **焦点是顶层语义字段**：外部工具/读屏器直接读 `sem.focused`，
             // 而不是去 `props` 里翻字符串。此前只写了 `prop("focused")`，
             // 于是"语义说没焦点、props 说有焦点"—— 同一件事两个来源。
             .focused(self.focused)
-            .label(label)
+            .label(self.a11y_label.clone())
             .value(masked.clone())
             .action_spec("set_text", y901_ui::InputKind::Text)
             .action("focus")
+            .prop("multiline", "false")
             .prop("cursor", self.buffer.cursor().to_string())
             .prop("anchor", self.buffer.anchor().to_string())
             .prop("len", self.buffer.len_bytes().to_string())
@@ -1230,10 +1428,10 @@ pub fn set_text_args(text: impl Into<String>) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Axis, MouseButton};
+    use y901_ui::{Axis, EventPhase, MouseButton, ShapedLineMetrics, TextCaret};
 
     /// 等宽度量：ASCII 8px，CJK 16px。
     struct Mono;
@@ -1245,6 +1443,47 @@ mod tests {
                 w += if (ch as u32) >= 0x2E80 { 16.0 } else { 8.0 };
             }
             Size::new(w, 16.0)
+        }
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    /// 模拟纯 RTL shaped 度量：逻辑偏移 0 在最右，末尾在 x=0。
+    struct RtlProbe;
+
+    impl TextMetrics for RtlProbe {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+        fn shaped_line(&self, text: &str, _style: &TextStyle) -> Option<ShapedLineMetrics> {
+            let width = text.chars().count() as f32 * 8.0;
+            let carets = cluster_boundaries(text)
+                .into_iter()
+                .map(|offset| TextCaret {
+                    offset,
+                    x: width - text[..offset].chars().count() as f32 * 8.0,
+                })
+                .collect();
+            Some(ShapedLineMetrics { width, carets })
+        }
+        fn caret_x(&self, text: &str, offset: usize, _style: &TextStyle) -> f32 {
+            (text.chars().count() - offset) as f32 * 8.0
+        }
+        fn caret_offset(&self, text: &str, x: f32, _style: &TextStyle) -> usize {
+            let mut best = 0;
+            let mut best_dist = f32::INFINITY;
+            for offset in 0..=text.chars().count() {
+                let dist = (self.caret_x(text, offset, &TextStyle::default()) - x).abs();
+                if dist < best_dist {
+                    best = offset;
+                    best_dist = dist;
+                }
+            }
+            best
         }
         fn line_height(&self, _style: &TextStyle) -> f32 {
             16.0
@@ -1315,6 +1554,100 @@ mod tests {
         let _ = widget.event(&mut c, &UiEvent::Focus(true));
     }
 
+    #[test]
+    fn layout_uses_metrics_caret_positions_for_rtl() {
+        let mut input = TextInput::new("rtl.layout");
+        input.set_text("abc");
+        let mut cache = LayoutCache::new();
+        input.measure(
+            &RtlProbe,
+            Constraints::loose(Size::new(240.0, 24.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 240.0, 24.0), &RtlProbe, &mut cache);
+
+        assert_eq!(input.x_of_byte(0), 24.0);
+        assert_eq!(input.x_of_byte(1), 16.0);
+        assert_eq!(input.x_of_byte(3), 0.0);
+        assert_eq!(input.byte_at_x(0.0), 3);
+        assert_eq!(input.byte_at_x(23.0), 0);
+    }
+
+    #[test]
+    fn duplicate_visual_x_tie_breaks_to_earlier_logical_boundary() {
+        struct DuplicateStops;
+
+        impl TextMetrics for DuplicateStops {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+            fn shaped_line(&self, text: &str, _style: &TextStyle) -> Option<ShapedLineMetrics> {
+                if text != "abc" {
+                    return None;
+                }
+                Some(ShapedLineMetrics {
+                    width: 20.0,
+                    carets: vec![
+                        TextCaret { offset: 0, x: 0.0 },
+                        TextCaret { offset: 1, x: 10.0 },
+                        TextCaret { offset: 2, x: 10.0 },
+                        TextCaret { offset: 3, x: 20.0 },
+                    ],
+                })
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let mut input = TextInput::new("tie").with_text("abc");
+        input.layout_from_metrics(&DuplicateStops);
+        assert_eq!(
+            input.byte_at_x(10.0),
+            1,
+            "同一个视觉 X 必须与 render/TextArea 一样取更早逻辑边界"
+        );
+    }
+
+    /// 大文本排版必须按 cluster 增量量宽，不能对每个边界重走整段前缀。
+    ///
+    /// 旧实现逐个调用默认 `caret_x`，每个前缀都从 0 重新量，整体 O(n²)；
+    /// 20 万字符的光标护栏测试因此从毫秒级变成数分钟。
+    #[test]
+    fn large_text_layout_measures_each_cluster_once() {
+        struct CountingMono {
+            calls: Cell<u64>,
+        }
+        impl TextMetrics for CountingMono {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                self.calls.set(self.calls.get() + 1);
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let metrics = CountingMono {
+            calls: Cell::new(0),
+        };
+        let text = "x".repeat(512);
+        let mut input = TextInput::new("linear.layout").with_text(text);
+        input.layout_from_metrics(&metrics);
+        assert_eq!(input.layout.len(), 513, "每个 cluster 边界一条停靠点");
+        assert!(
+            metrics.calls.get() <= 520,
+            "512 个 ASCII 字符触发了 {} 次 measure_text，说明又在重走前缀",
+            metrics.calls.get()
+        );
+    }
+
     // ---------- 综合流程 ----------
 
     /// **回归**：编辑之后**同一帧内**的点击必须用新排版表映射。
@@ -1366,13 +1699,13 @@ mod tests {
         let mut w = TextInput::new("input").with_text("abc中");
         mount_focused(&mut w);
 
-        // 1) 点击：padding.left=8，文字起点 x=8；点 x=28 → 行内 20
-        //    边界 0/8/16/24/40，20 落在 'c' 与 '中' 之间 → byte 3
+        // 1) 点击：padding.left=8，文字起点 x=8；点 x=30 → 行内 22
+        //    边界 0/8/16/24/40，22 更靠近 24（不是 16/24 的正中平局）→ byte 3
         let mut c = ctx();
         let r = w.event(
             &mut c,
             &UiEvent::MouseDown {
-                pos: Pos::new(28.0, 12.0),
+                pos: Pos::new(30.0, 12.0),
                 button: MouseButton::Left,
                 modifiers: Default::default(),
             },
@@ -1828,6 +2161,43 @@ mod tests {
     }
 
     #[test]
+    fn set_text_during_drag_does_not_leave_pointer_capture_stuck() {
+        let mut w = TextInput::new("i").with_text("abcdef");
+        mount_focused(&mut w);
+        let mut c = ctx();
+        w.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(w.dragging);
+        assert_eq!(
+            c.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("i".to_string()))
+        );
+
+        w.set_text("new");
+        assert!(!w.dragging, "整体替换必须清掉旧拖拽态");
+        let mut c = ctx();
+        w.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(1000.0, 500.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(
+            c.pointer_capture,
+            Some(y901_ui::PointerCapture::Release),
+            "拖拽态被 set_text 清掉后，MouseUp 仍必须释放捕获"
+        );
+    }
+
+    #[test]
     fn semantics_expose_editor_state() {
         let mut w = TextInput::new("i").with_text("hi");
         mount_focused(&mut w);
@@ -1866,6 +2236,183 @@ mod tests {
         input.event(&mut ctx, &UiEvent::Text("设置".into()));
         assert_eq!(input.text(), "设置", "提交的正文应进 buffer");
         assert!(input.preedit().is_empty(), "提交后必须清空预编辑串");
+    }
+
+    #[test]
+    fn focus_loss_clears_preedit_even_when_disabled() {
+        let mut input = TextInput::new("t").with_text("abc");
+        mount_focused(&mut input);
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Compose("nihao".into()));
+        assert_eq!(input.preedit(), "nihao");
+
+        let mut c = ctx();
+        let result = input.event(&mut c, &UiEvent::Focus(false));
+        assert_eq!(result, EventResult::Redraw);
+        assert!(!input.is_focused());
+        assert!(input.preedit().is_empty(), "失焦不得保留 IME 组合串");
+
+        let mut disabled = TextInput::new("d").with_text("abc").disabled(true);
+        disabled.focused = true;
+        disabled.preedit = "遗留".into();
+        let mut c = ctx();
+        let result = disabled.event(&mut c, &UiEvent::Focus(false));
+        assert_eq!(result, EventResult::Redraw);
+        assert!(!disabled.is_focused());
+        assert!(
+            disabled.preedit().is_empty(),
+            "禁用状态收到迟到的失焦也必须清理组合串"
+        );
+    }
+
+    #[test]
+    fn rpc_insert_text_clears_preedit() {
+        let mut input = TextInput::new("t").with_text("a");
+        mount_focused(&mut input);
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Compose("zhong".into()));
+        assert_eq!(input.preedit(), "zhong");
+
+        let mut c = ctx();
+        let result = input.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "insert_text".into(),
+                args: Json::obj().set("text", "中"),
+            },
+        );
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(input.text(), "a中");
+        assert!(
+            input.preedit().is_empty(),
+            "RPC insert_text 是提交，旧组合串必须被消费"
+        );
+    }
+
+    #[test]
+    fn set_text_selection_applies_one_browser_snapshot() {
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen_for = Rc::clone(&seen);
+        let mut input = TextInput::new("browser-snapshot")
+            .with_text("old")
+            .on_change(move |text| seen_for.borrow_mut().push(text.to_string()));
+        mount_focused(&mut input);
+        input.preedit = "ni".to_string();
+
+        let mut c = ctx();
+        let result = input.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "ab你cd")
+                    .set("anchor", 7usize)
+                    .set("cursor", 2usize),
+            },
+        );
+        assert!(result.needs_redraw());
+        assert_eq!(input.text(), "ab你cd");
+        assert_eq!(input.selection(), Some((2, 7)));
+        assert_eq!(input.cursor(), 2);
+        assert!(input.preedit().is_empty());
+        assert_eq!(&*seen.borrow(), &["ab你cd".to_string()]);
+
+        let depth = input.buffer().undo_depth();
+        let result = input.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "ab你cd")
+                    .set("anchor", 0usize)
+                    .set("cursor", 7usize),
+            },
+        );
+        assert!(result.needs_redraw(), "只移动选区也要重画光标");
+        assert_eq!(input.selection(), Some((0, 7)));
+        assert_eq!(input.buffer().undo_depth(), depth, "选区移动不记撤销");
+        assert_eq!(seen.borrow().len(), 1, "纯选区变化不得重复回调 on_change");
+
+        let result = input.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "ab你cd")
+                    .set("anchor", 0usize)
+                    .set("cursor", 7usize),
+            },
+        );
+        assert!(!result.needs_redraw(), "同文本同选区必须是无副作用 no-op");
+        assert_eq!(input.selection(), Some((0, 7)));
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn mouse_up_without_own_capture_does_not_release_another_owner() {
+        let mut input = TextInput::new("i").with_text("abc");
+        mount(&mut input);
+
+        let mut c = ctx();
+        let result = input.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(16.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+
+        assert_eq!(result, EventResult::Ignored);
+        assert!(
+            c.pointer_capture.is_none(),
+            "没有自己的捕获时，MouseUp 不得请求 Release（会误清祖先/其他控件）"
+        );
+    }
+
+    #[test]
+    fn rpc_set_text_without_own_capture_does_not_release_another_owner() {
+        let mut input = TextInput::new("i").with_text("abc");
+        mount_focused(&mut input);
+
+        let mut c = ctx();
+        let result = input.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "set_text".into(),
+                args: Json::obj().set("text", "external"),
+            },
+        );
+
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(input.text(), "external");
+        assert!(
+            c.pointer_capture.is_none(),
+            "RPC set_text 没有本控件捕获时不得误清其他捕获者"
+        );
+    }
+
+    #[test]
+    fn bubbled_mouse_down_does_not_take_focus_or_capture() {
+        let mut input = TextInput::new("i").with_text("abc");
+        mount(&mut input);
+        input.buffer.set_cursor(0);
+
+        let mut c = ctx();
+        c.phase = EventPhase::Bubble;
+        let result = input.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+
+        assert_eq!(result, EventResult::Ignored);
+        assert!(c.focus_request.is_none());
+        assert!(c.pointer_capture.is_none());
+        assert_eq!(input.cursor(), 0, "冒泡阶段的祖先不得改子控件的落点");
     }
 
     #[test]
@@ -1949,6 +2496,33 @@ mod tests {
             },
         );
         assert_eq!(*calls.borrow(), 0, "应用回写文本不应产生伪变更事件");
+    }
+
+    #[test]
+    fn programmatic_set_text_clears_preedit_selection_and_transient_state() {
+        let mut input = TextInput::new("input").with_text("旧文本");
+        mount_focused(&mut input);
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Compose("nihao".into()));
+        assert_eq!(input.preedit(), "nihao");
+        input.buffer.select_all();
+        assert!(input.selection().is_some());
+        input.scroll_x = 24.0;
+        input.dragging = true;
+        input.last_click = Some((Instant::now(), Pos::new(2.0, 2.0)));
+
+        input.set_text("外部");
+        assert_eq!(input.text(), "外部");
+        assert!(input.preedit().is_empty(), "程序化整体替换必须清掉旧组合串");
+        assert_eq!(input.selection(), None, "旧选区不能跨整体替换保留");
+        assert_eq!(input.cursor(), "外部".len());
+        assert_eq!(input.scroll_x(), 0.0, "新文本应从左侧开始显示");
+        assert!(!input.dragging, "旧拖拽态不能跨文本替换继承");
+        assert!(input.last_click.is_none(), "旧双击判定不能作用到新文本");
+
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Text("X".into()));
+        assert_eq!(input.text(), "外部X", "下一次输入必须接在替换后的文本上");
     }
 
     #[test]

@@ -1,0 +1,48 @@
+Targeted Unicode cluster integrity evidence
+Date: 2026-12-05
+Workspace: F:\Y901
+
+Scope:
+- crates/y901-ui/src/cluster.rs
+- crates/y901-render/src/text/layout.rs
+- crates/y901-ui/tests/unicode_cluster_integrity.rs
+
+Implemented:
+- U+1DC0..=U+1DFF Combining Diacritical Marks Supplement is treated as an
+  extending mark.
+- U+E0100..=U+E01EF Variation Selectors Supplement is treated as an extending
+  mark and therefore also triggers needs_shaping().
+- Hangul conjoining Jamo GB6/GB7/GB8 adjacency:
+  L x (L | V | LV | LVT), (LV | V) x (V | T), (LVT | T) x T.
+- has_hangul_conjoining_sequence() triggers needs_shaping() only for a legal
+  conjoining adjacency; ordinary precomposed syllables and standalone Jamo
+  remain separate.
+
+Targeted tests:
+- cargo test -p y901-ui --test unicode_cluster_integrity --offline
+  Result: 4 passed; 0 failed.
+- cargo test -p y901-ui --offline --quiet
+  Result: 427 passed; 0 failed; 22 ignored.
+- cargo test -p y901-render --features shaping --offline --quiet
+  Result: 306 passed; 0 failed; 15 ignored.
+
+Static checks:
+- cargo clippy -p y901-ui -p y901-render --all-targets --offline -- -D warnings
+  Result: passed.
+- rustfmt --edition 2021 --check crates/y901-ui/src/cluster.rs
+  crates/y901-render/src/text/layout.rs
+  crates/y901-ui/tests/unicode_cluster_integrity.rs
+  Result: passed.
+- cargo fmt --all -- --check
+  Result: passed.
+
+Remaining Unicode boundaries:
+- This is not a complete UAX #29 implementation.
+- Mn/Mc/Me ranges outside the existing explicit tables remain conservatively
+  unclassified and may split into separate clusters.
+- Extended_Pictographic remains a conservative subset; GB9c and full Indic
+  conjunct rules are not implemented.
+- Hangul handling covers the common conjoining L/V/T and precomposed LV/LVT
+  adjacency rules, not arbitrary malformed Jamo sequences.
+
+No commit, tag, or push was performed.

@@ -1,0 +1,14 @@
+Web shaping smoke formal evidence
+Date: 
+2026-12-06 07:11:24 +08:00
+Workspace: F:\Y901
+Command: pwsh -File scripts/web-shaping-smoke.ps1
+Build note: as designed, this probe reuses the existing www/pkg-shaping and does not rebuild wasm.
+Environment: CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2
+
+----- complete stdout/stderr -----
+PROBE_SUMMARY={"ready":true,"ok":true,"stage":"ready","error":"","pkgLoaded":true,"runtimeStarted":true,"runtimeId":"default","primaryLoaded":true,"fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorRegression":false,"invalidFallbackRejected":false,"invalidFallbackError":"","fontLoadStatsEnabled":false,"colorEmojiEnabled":false,"colorEmojiStatus":"disabled","consoleErrors":0,"consoleErrorMessages":[],"runtimeTextApplied":true,"runtimeTextErrors":0,"textLength":88,"sampleWidth":324.06,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"sampleFontsReady":true,"canvasWidth":712,"canvasHeight":418,"runtimeRenderCalls":22,"runtimeUploadedFrames":3,"runtimeCanvasChanged":true,"runtimeCanvasInk":4940,"dpr":1}
+[web-shaping-smoke] PASS: mode=normal fallback=3/3 sample=324.06px/4 lines textChars=88 canvas=712x418 frames=22/upload=3 ink=4940
+
+----- process result -----
+EXIT_CODE=0

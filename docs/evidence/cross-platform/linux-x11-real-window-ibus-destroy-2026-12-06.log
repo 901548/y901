@@ -1,0 +1,89 @@
+Y901 X11 full real_window after explicit IBus InputContext destroy
+Date: 2026-12-06
+HEAD: b2f07c1
+WORKTREE_DIRTY: 612
+CARGO_TARGET_DIR=/mnt/f/Y901/target-linux
+---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.77s
+     Running tests/real_window.rs (target-linux/debug/deps/real_window-b56b1e1f5ac85a74)
+
+running 74 tests
+test after_frame_routes_ime_candidate_to_root_coordinates ... ok
+test after_frame_uses_last_pointer_for_the_system_cursor ... ok
+test benchmark_shm_vs_putimage_1080p ... ok
+test clipboard_roundtrip_through_selection_protocol ... ok
+test clipboard_targets_property_uses_atom_type ... ok
+test clipboard_timeout_is_within_600ms ... ok
+test concurrent_connections_probe ... ignored, 探针：实测 Xvfb 并发连接 4 个会 RST 1 个，此行为已记录（见下方数据）
+test create_map_and_paint_a_solid_red_window ... ok
+test cursor_shapes_are_created_and_applied ... ok
+test direct_render_tree_acks_main_pointer_capture_loss_without_popup ... ok
+test dpi_scale_prefers_explicit_env_over_xft ... ok
+test external_destroy_forces_close_without_asking_host ... ok
+test external_focus_loss_cancels_popup_pointer_gesture_once ... ok
+test external_popup_destroy_cancels_pointer_gesture_once ... ok
+test external_unmap_falls_back_whole_native_stack_and_clears_pointer_once ... ok
+test fallback_overlay_discards_stale_ime_and_uses_owner_coordinates ... ok
+test focus_in_and_out_update_ime_state_without_raw_events ... ok
+test forced_close_flag_is_taken_exactly_once ... ok
+test frame_step_driven_lost_snapshot_releases_capture_and_gesture_once ... ok
+test handshake_reports_screen_and_visual ... ok
+test held_key_marks_auto_repeat ... ok
+test ime_in_native_popup_follows_owner_move_and_resize ... ok
+test keyboard_input_reaches_the_ui_layer ... ok
+test keyboard_mapping_covers_ascii ... ok
+test main_pointer_capture_loss_without_popup_is_acked_by_frame_step ... ok
+test main_pointer_grab_routes_drag_across_native_popup ... ok
+test native_popup_atspi_adapters_are_per_surface_and_lifecycle_scoped ... ok
+test native_popup_child_receives_pointer_in_owner_coordinates ... ok
+test native_popup_close_discards_stale_pending_ime ... ok
+test native_popup_close_does_not_use_cached_host_ime ... ok
+test native_popup_close_keeps_same_frame_focus_ime ... ok
+test native_popup_degrades_when_pointer_and_keyboard_are_grabbed ... ok
+test native_popup_external_focus_after_popup_owns_focus_closes_surface ... ok
+test native_popup_focus_owner_external_destroy_fallback_restores_main_focus ... ok
+test native_popup_focus_restore_retries_at_frame_boundary_without_render ... ok
+test native_popup_ime_after_main_move_before_surface_rerender_uses_fresh_origin ... ok
+test native_popup_ime_context_failure_does_not_fall_back_to_main ... ok
+test native_popup_ime_contexts_are_per_layer_and_follow_focus ... ok
+test native_popup_ime_contexts_are_released_on_close_and_destroy ... ok
+test native_popup_ime_keys_and_events_never_cross_layers ... ok
+test native_popup_ime_lower_overlay_owner_ignores_native_top ... ok
+test native_popup_ime_owner_change_resets_without_global_focus_loss ... ok
+test native_popup_ime_uses_owner_local_anchor_without_host_cache ... ok
+test native_popup_keyboard_focus_follows_tree_and_retains_main_focus_out ... ok
+test native_popup_open_and_ime_anchor_same_frame_defers_pending_until_surface_ready ... ok
+test native_popup_opens_routes_mouse_and_cleans_up ... ok
+test native_popup_stack_modal_falls_back_and_can_restore ... ok
+test native_popup_stack_p1b_external_destroy_rebuilds_only_lost_layer_once ... ok
+test native_popup_stack_p1b_manages_three_surfaces_with_distinct_owners ... ok
+test native_popup_stack_p1b_second_surface_create_failure_rolls_back_whole_stack ... ok
+test native_popup_stack_single_clipped_layer_keeps_lower_overlay ... ok
+test native_popup_surface_rebuilds_with_a_new_token_after_external_destroy ... ok
+test native_popup_transition_discards_ime_from_non_focus_owner_inside_focus_rect ... ok
+test native_popup_without_focusable_content_keeps_main_keyboard_focus ... ok
+test native_popup_z_order_owns_capture_and_releases_on_close ... ok
+test popup_pointer_grab_drags_back_to_main_and_clears_once ... ok
+test probe_cursor_font ... ignored, 调试
+test put_image_requires_chunking_for_hd_sizes ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test runtime_scale_change_rebuilds_open_native_popup ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+test send_event_packet_layout ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test stale_old_owner_pointer_events_are_dropped_after_owner_switch ... ok
+test stationary_pointer_cursor_tracks_native_popup_coverage ... ok
+test stationary_pointer_is_recomputed_after_window_move ... ok
+test unrecoverable_connection_error_forces_close ... ok
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+test window_implements_event_source_and_presenter ... ok
+test wm_delete_window_remains_cancellable ... ok
+test xdnd_four_step_chain_yields_file_drop ... ok
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 72 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 7.47s
+
+REAL_WINDOW_EXIT=0
+RESULT: PASS

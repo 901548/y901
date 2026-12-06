@@ -36,7 +36,7 @@
 //    由调用方提供且保证非空、对齐；返回值负（HRESULT 失败）时不再读取该缓冲。
 // 3. **字体字节生命周期**：`MyFontEngine` 持有所需的字体数据副本，DirectWrite 侧不保留裸指针。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
@@ -74,6 +74,8 @@ const DWRITE_TEXTURE_CLEARTYPE_3X1: u32 = 1;
 pub const ATLAS_SIZE: u32 = 1024;
 /// 字形之间留 1px，避免线性采样串色。
 const PADDING: u32 = 1;
+/// 缺字负缓存上限；超过后按插入顺序淘汰最旧条目。
+const MISSING_GLYPH_CACHE_CAPACITY: usize = 4096;
 
 #[link(name = "dwrite")]
 unsafe extern "system" {
@@ -543,6 +545,31 @@ impl FontEngine for TextEngine {
     fn glyph_at_size(&mut self, ch: char, px: f32) -> Option<&GlyphInfo> {
         TextEngine::glyph_at_size(self, ch, px)
     }
+    fn glyph_at_scale(&mut self, ch: char, _scale: f32) -> Option<y901_render::font::ScaledGlyph> {
+        let slot = ch as usize & 0xFF;
+        if let Some((cached_ch, cached)) = self.scaled_cache[slot] {
+            if cached_ch == ch {
+                return Some(cached);
+            }
+        }
+        let g = TextEngine::glyph(self, ch)?;
+        let scaled = y901_render::font::ScaledGlyph {
+            level: 0,
+            slot: y901_render::font::MipSlot {
+                atlas_x: g.atlas_x,
+                atlas_y: g.atlas_y,
+                width: g.width,
+                height: g.height,
+                bearing_x: g.bearing_x as f32,
+                bearing_y: g.bearing_y as f32,
+            },
+            w: g.width,
+            h: g.height,
+            advance: g.advance,
+        };
+        self.scaled_cache[slot] = Some((ch, scaled));
+        Some(scaled)
+    }
     fn cell_span(&self, ch: char) -> u32 {
         TextEngine::cell_span(self, ch)
     }
@@ -571,6 +598,9 @@ impl FontEngine for TextEngine {
     fn cell_height(&self) -> f32 {
         self.cell_height
     }
+    fn glyph_coverage(&self, ch: char) -> y901_render::font::GlyphCoverage {
+        classify_text_coverage(ch, |candidate| self.probe_glyph_index(candidate))
+    }
 }
 
 /// DirectWrite 字形引擎（Windows 原生实现）。与自研 `MyFontEngine` 实现同一个 `FontEngine`，两者可互换而上层一行不改。
@@ -580,6 +610,80 @@ fn px_key(px: f32) -> u32 {
         px.round().max(1.0) as u32
     } else {
         1
+    }
+}
+
+fn classify_text_coverage(
+    ch: char,
+    probe: impl Fn(char) -> Result<u16, String>,
+) -> y901_render::font::GlyphCoverage {
+    match probe(ch) {
+        Ok(0) => match y901_render::font_fallback::substitute(ch) {
+            Some(replacement) => match probe(replacement) {
+                Ok(glyph) if glyph != 0 => {
+                    y901_render::font::GlyphCoverage::Substituted { replacement }
+                }
+                _ => y901_render::font::GlyphCoverage::Missing,
+            },
+            None => y901_render::font::GlyphCoverage::Missing,
+        },
+        Ok(_) => y901_render::font::GlyphCoverage::Present,
+        Err(_) => y901_render::font::GlyphCoverage::Missing,
+    }
+}
+
+/// 有界缺字负缓存；只由确定缺字的错误路径写入。
+#[derive(Debug)]
+struct MissingGlyphCache {
+    entries: HashSet<(char, u32)>,
+    order: VecDeque<(char, u32)>,
+    capacity: usize,
+}
+
+impl MissingGlyphCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn contains(&self, key: &(char, u32)) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn insert(&mut self, key: (char, u32)) {
+        if !self.entries.insert(key) {
+            return;
+        }
+        if self.order.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+    }
+}
+
+/// 只有字体明确没有字形时才允许写入负缓存。
+#[derive(Debug)]
+enum RasterizeError {
+    MissingGlyph(String),
+    Transient(String),
+}
+
+impl RasterizeError {
+    fn is_definite_missing(&self) -> bool {
+        matches!(self, Self::MissingGlyph(_))
+    }
+}
+
+impl std::fmt::Display for RasterizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingGlyph(message) | Self::Transient(message) => f.write_str(message),
+        }
     }
 }
 
@@ -615,10 +719,31 @@ pub struct TextEngine {
     /// `(char, px)` → 字形。**px 是字号**：同一个字在不同字号下是不同位图，
     /// 必须分开存。默认字号用 `px_key(self.font_size)`，与加该维度前行为一致。
     cache: HashMap<(char, u32), GlyphInfo>,
+    /// `glyph_at_scale` 的直接映射快路径。
+    ///
+    /// DirectWrite 路径没有 mip 链，`glyph_at_scale` 对同一字符永远返回同一个
+    /// `ScaledGlyph`。逐字形查 `HashMap` 是该路径的主要重复哈希；256 槽按字符
+    /// 取模，命中时只比较 tag。图集驱逐/压缩会移动或删除字形坐标，必须同时清空。
+    scaled_cache: [Option<(char, y901_render::font::ScaledGlyph)>; 256],
+    /// `(char, px)` 已确认无字形的负缓存；避免重绘时重复 rasterize/刷日志。
+    ///
+    /// 字面/字号切换由 `TextEngine` 整体替换实现，新实例天然从空表开始。
+    missing_glyphs: MissingGlyphCache,
     dirty: Vec<DirtyRect>,
     reset_pending: bool,
     /// 当前帧号（LRU 用）。
     frame: u64,
+    #[cfg(test)]
+    rasterize_attempts: u64,
+    /// 测试专用：`glyph_at` 实际执行了多少次 cache 哈希查询。
+    ///
+    /// 这是 P0 优化的确定性守卫：缓存命中路径必须只查一次 `cache`，
+    /// 不能靠计时断言（会受机器负载影响）。
+    #[cfg(test)]
+    cache_probes: u64,
+    /// 测试专用：`glyph_at` 实际执行了多少次缺字负缓存查询。
+    #[cfg(test)]
+    missing_probes: u64,
 }
 
 impl TextEngine {
@@ -703,9 +828,17 @@ impl TextEngine {
                 cell_width,
                 cell_height,
                 cache: HashMap::new(),
+                scaled_cache: [None; 256],
+                missing_glyphs: MissingGlyphCache::new(MISSING_GLYPH_CACHE_CAPACITY),
                 dirty: Vec::new(),
                 reset_pending: true,
                 frame: 0,
+                #[cfg(test)]
+                rasterize_attempts: 0,
+                #[cfg(test)]
+                cache_probes: 0,
+                #[cfg(test)]
+                missing_probes: 0,
             })
         }
     }
@@ -726,21 +859,48 @@ impl TextEngine {
     /// **按字号取字形**（内部入口，按 px 分开缓存与光栅化）。
     fn glyph_at(&mut self, ch: char, px: f32) -> Option<&GlyphInfo> {
         let k = px_key(px).max(1);
-        if !self.cache.contains_key(&(ch, k)) {
-            // SAFETY：`rasterize` 的前提是字形轮廓已展平且图集已初始化，
-            // 两者在此均成立（调用点处于字形缓存缺失分支，图集已在 `Factory::new` 里建好）。
-            // 违反后果：未展平的曲线点会让扫描线算法读到无效数据 —— 越界或得到错误覆盖率（画面污点）。
-            match unsafe { self.rasterize(ch, k as f32) } {
-                Ok(info) => {
-                    self.cache.insert((ch, k), info);
-                }
-                Err(err) => {
-                    eprintln!("[y901] rasterize {:?} failed: {err}", ch);
-                    return None;
-                }
+        let key = (ch, k);
+        #[cfg(test)]
+        {
+            self.cache_probes = self.cache_probes.saturating_add(1);
+        }
+        if let Some(glyph) = self.cache.get(&key) {
+            // SAFETY：命中分支立即返回，本函数不会在返回前修改 cache；
+            // 返回引用的生命周期绑定到 `&mut self`，调用方在引用存活期间
+            // 无法再可变借用 self（因此 cache 不会重排/搬移这块 GlyphInfo）。
+            // 标准 NLL 仍把 `self.cache` 的借用延伸到 miss 分支，导致后续
+            // 与 `rasterize(&mut self)` 冲突；这里仅重新借出已在 map 中稳定
+            // 地址的元素，不延长 map 本身的可变访问。
+            return Some(unsafe { &*(glyph as *const GlyphInfo) });
+        }
+        #[cfg(test)]
+        {
+            self.missing_probes = self.missing_probes.saturating_add(1);
+        }
+        if self.missing_glyphs.contains(&key) {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.rasterize_attempts = self.rasterize_attempts.saturating_add(1);
+        }
+        // SAFETY：`rasterize` 的前提是字形轮廓已展平且图集已初始化，
+        // 两者在此均成立（调用点处于字形缓存缺失分支，图集已在 `Factory::new` 里建好）。
+        // 违反后果：未展平的曲线点会让扫描线算法读到无效数据 —— 越界或得到错误覆盖率（画面污点）。
+        match unsafe { self.rasterize(ch, k as f32) } {
+            Ok(info) => {
+                self.cache.insert(key, info);
+            }
+            Err(error) => {
+                self.handle_rasterize_error(ch, key, error);
+                return None;
             }
         }
-        self.cache.get(&(ch, k))
+        #[cfg(test)]
+        {
+            self.cache_probes = self.cache_probes.saturating_add(1);
+        }
+        self.cache.get(&key)
     }
 
     /// **按字号取字形**（公开入口）。
@@ -751,6 +911,10 @@ impl TextEngine {
             return self.glyph(ch);
         }
         self.glyph_at(ch, px)
+    }
+
+    fn clear_scaled_cache(&mut self) {
+        self.scaled_cache = [None; 256];
     }
 
     /// 字符占用的格数：**直接来自 `y901_core::char_width`（唯一来源）**。
@@ -791,22 +955,38 @@ impl TextEngine {
     /// 内部编排：`ch` 的轮廓必须已由 flatten 展开为**合法的点序列**（曲线已离散化），
     /// 且本引擎的图集/字形缓存已完成初始化。
     /// 违反后果：未展平的曲线点会让扫描线算法读到无效数据 —— 越界或产生错误的覆盖率（画面污点）。
-    unsafe fn rasterize(&mut self, ch: char, px: f32) -> Result<GlyphInfo, String> {
+    fn handle_rasterize_error(&mut self, ch: char, key: (char, u32), error: RasterizeError) {
+        eprintln!("[y901] rasterize {:?} failed: {error}", ch);
+        if error.is_definite_missing() {
+            self.missing_glyphs.insert(key);
+        }
+    }
+
+    unsafe fn rasterize(&mut self, ch: char, px: f32) -> Result<GlyphInfo, RasterizeError> {
         // **不要用 `encode_utf16()[0]`**：非 BMP 字符（emoji 等）会得到代理项，
         // 查不到字形；DWrite 的 GetGlyphIndices 本来就要 32 位码点。
-        let mut glyph = self.face.glyph_index(ch as u32)?;
+        let mut glyph = self
+            .face
+            .glyph_index(ch as u32)
+            .map_err(RasterizeError::Transient)?;
         if glyph == 0 {
             // 字体缺字时先试**替身字符**（当前只有 U+2212 → '-'）。
             // 只替换 glyph，不改 measure_text / cell_span：宽度仍按**原字符**算，
             // 避免因替身字形宽度不同而让布局跳动。
             if let Some(sub) = y901_render::font_fallback::substitute(ch) {
-                let g = self.face.glyph_index(sub as u32)?;
+                let g = self
+                    .face
+                    .glyph_index(sub as u32)
+                    .map_err(RasterizeError::Transient)?;
                 if g != 0 {
                     glyph = g;
                 }
             }
             if glyph == 0 {
-                return Err(format!("glyph missing ({:?}, U+{:04X})", ch, ch as u32));
+                return Err(RasterizeError::MissingGlyph(format!(
+                    "glyph missing ({:?}, U+{:04X})",
+                    ch, ch as u32
+                )));
             }
         }
 
@@ -829,7 +1009,10 @@ impl TextEngine {
         // 逐个组合试，直到拿到非空墨迹。
         let mut chosen: Option<(GlyphRunAnalysis, RECT, u32)> = None;
         'outer: for mode in [DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, 4, 1] {
-            let analysis = self.factory.glyph_run_analysis(&run, mode)?;
+            let analysis = self
+                .factory
+                .glyph_run_analysis(&run, mode)
+                .map_err(RasterizeError::Transient)?;
             // 先试 ClearType（子像素），实在拿不到再退化成 1x1 灰度
             for texture_type in [DWRITE_TEXTURE_CLEARTYPE_3X1, DWRITE_TEXTURE_ALIASED_1X1] {
                 let bounds = analysis.alpha_bounds(texture_type);
@@ -868,7 +1051,9 @@ impl TextEngine {
                 self.compact_atlas();
                 self.packer
                     .insert(width + PADDING, height + PADDING)
-                    .ok_or_else(|| "glyph larger than atlas".to_string())?
+                    .ok_or_else(|| {
+                        RasterizeError::Transient("glyph larger than atlas".to_string())
+                    })?
             }
         };
 
@@ -959,6 +1144,7 @@ impl TextEngine {
     /// 按使用时间淘汰，直到占用降到 `target` 以下。
     fn evict_lru(&mut self, target: f32) {
         let mut guard = 0;
+        let mut removed = false;
         while self.atlas_occupancy() > target && !self.cache.is_empty() && guard < 100_000 {
             guard += 1;
             // 最久未使用的那个（frame 最小）
@@ -971,9 +1157,13 @@ impl TextEngine {
             match victim {
                 Some(key) => {
                     self.cache.remove(&key);
+                    removed = true;
                 }
                 None => break,
             }
+        }
+        if removed {
+            self.clear_scaled_cache();
         }
     }
 
@@ -981,6 +1171,8 @@ impl TextEngine {
     ///
     /// 与"清空重画"的本质区别：**不重新光栅化**，只移动像素。
     fn compact_atlas(&mut self) {
+        // 压缩会重排所有存活字形坐标；任何已缓存的 ScaledGlyph 都立即失效。
+        self.clear_scaled_cache();
         if self.cache.is_empty() {
             self.packer.reset();
             return;
@@ -1160,7 +1352,15 @@ mod options_tests {
 /// 整屏缺字（只在 release 出现，极难定位）。
 #[cfg(test)]
 mod font_probe {
-    use super::TextEngine;
+    use super::{
+        classify_text_coverage, px_key, MissingGlyphCache, RasterizeError, TextEngine,
+        MISSING_GLYPH_CACHE_CAPACITY,
+    };
+    use y901_render::font::{FontEngine, GlyphCoverage};
+    use y901_render::soft::SoftBackend;
+    use y901_ui::{Color, Pos, RenderCtx, Size, TextStyle};
+
+    const MISSING: char = '\u{FDD0}';
 
     #[test]
     fn font_probe() {
@@ -1185,5 +1385,288 @@ mod font_probe {
             Ok(g) => eprintln!("[probe] emoji -> glyph {g}（字体可能没有该字形，0 也可接受）"),
             Err(e) => eprintln!("[probe] emoji 查询返回错误（可接受）：{e}"),
         }
+    }
+
+    #[test]
+    fn coverage_reports_missing_instead_of_default_present() {
+        let engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+
+        assert_eq!(
+            engine.glyph_coverage('A'),
+            GlyphCoverage::Present,
+            "字体内已有字形必须报告 Present"
+        );
+        assert_eq!(
+            engine.glyph_coverage(MISSING),
+            GlyphCoverage::Missing,
+            "无字形字符不得继续走 trait 默认的 Present，否则 SoftBackend 看不到缺字"
+        );
+    }
+
+    #[test]
+    fn coverage_classifier_handles_present_substituted_and_missing() {
+        assert_eq!(
+            classify_text_coverage('A', |ch| Ok(u16::from(ch == 'A'))),
+            GlyphCoverage::Present
+        );
+        assert_eq!(
+            classify_text_coverage('\u{2212}', |ch| Ok(u16::from(ch == '-'))),
+            GlyphCoverage::Substituted { replacement: '-' }
+        );
+        assert_eq!(
+            classify_text_coverage(MISSING, |_| Ok(0)),
+            GlyphCoverage::Missing
+        );
+        assert_eq!(
+            classify_text_coverage(MISSING, |_| Err("probe failed".to_string())),
+            GlyphCoverage::Missing,
+            "查询失败必须按缺字处理，不能伪装成 Present"
+        );
+    }
+
+    #[test]
+    fn soft_backend_surfaces_text_engine_missing_glyph_stats() {
+        let engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut backend = SoftBackend::new_headless(64, 32, Box::new(engine), Size::new(8.0, 16.0))
+            .expect("soft backend");
+        let style = TextStyle::fg(Color::WHITE);
+        let text = format!("{MISSING}{MISSING}");
+
+        backend.draw_text(Pos::new(2.0, 4.0), &text, &style);
+        assert_eq!(backend.missing_glyph_chars(), vec![MISSING]);
+        assert_eq!(backend.missing_glyph_occurrences(), vec![(MISSING, 2)]);
+        assert_eq!(backend.missing_glyph_log_count(), 1);
+
+        backend.draw_text(Pos::new(2.0, 4.0), &text, &style);
+        assert_eq!(backend.missing_glyph_occurrences(), vec![(MISSING, 4)]);
+        assert_eq!(
+            backend.missing_glyph_log_count(),
+            1,
+            "重复绘制同一缺字不得重复刷诊断日志"
+        );
+    }
+
+    #[test]
+    fn repeated_missing_glyph_is_negatively_cached_per_pixel_size() {
+        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+
+        assert_eq!(engine.rasterize_attempts, 0);
+        assert!(engine.glyph(MISSING).is_none());
+        assert_eq!(engine.rasterize_attempts, 1);
+        assert!(engine.glyph(MISSING).is_none());
+        assert_eq!(
+            engine.rasterize_attempts, 1,
+            "同一 (char, px) 的缺字只能 rasterize 一次"
+        );
+
+        assert!(engine.glyph_at_size(MISSING, 20.0).is_none());
+        assert_eq!(
+            engine.rasterize_attempts, 2,
+            "不同字号是不同缓存键，必须允许重新探测"
+        );
+        assert!(engine.glyph_at_size(MISSING, 20.0).is_none());
+        assert_eq!(engine.rasterize_attempts, 2);
+
+        let replacement = TextEngine::new("NSimSun", 18.0, 9.0, 18.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        assert!(
+            replacement.missing_glyphs.entries.is_empty(),
+            "字体切换会替换整个 TextEngine，新实例的负缓存必须从空表开始"
+        );
+    }
+
+    #[test]
+    fn missing_glyph_negative_cache_is_bounded() {
+        let mut cache = MissingGlyphCache::new(MISSING_GLYPH_CACHE_CAPACITY);
+        for px in 0..=MISSING_GLYPH_CACHE_CAPACITY {
+            cache.insert((MISSING, px as u32));
+        }
+        assert_eq!(cache.entries.len(), MISSING_GLYPH_CACHE_CAPACITY);
+        assert!(
+            !cache.contains(&(MISSING, 0)),
+            "超过容量后必须淘汰最旧键，不能无限增长"
+        );
+        assert!(cache.contains(&(MISSING, MISSING_GLYPH_CACHE_CAPACITY as u32)));
+    }
+
+    #[test]
+    fn transient_rasterize_errors_are_not_negatively_cached() {
+        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let key = (MISSING, px_key(16.0).max(1));
+
+        engine.handle_rasterize_error(
+            MISSING,
+            key,
+            RasterizeError::Transient("device removed".to_string()),
+        );
+        assert!(
+            !engine.missing_glyphs.contains(&key),
+            "瞬时光栅化/资源错误不能永久记为缺字"
+        );
+
+        engine.handle_rasterize_error(
+            MISSING,
+            key,
+            RasterizeError::MissingGlyph("glyph 0".to_string()),
+        );
+        assert!(
+            engine.missing_glyphs.contains(&key),
+            "字体明确缺字（glyph 0）才允许进入负缓存"
+        );
+    }
+
+    /// P0 确定性守卫：已缓存字形命中必须只查一次 cache。
+    ///
+    /// 旧实现先查 missing、再 `contains_key`、再 `get`，命中路径要做 3 次哈希；
+    /// 这个测试不依赖计时，直接锁住查询次数。
+    #[test]
+    fn cached_glyph_hit_uses_single_cache_probe() {
+        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+
+        assert!(engine.glyph('A').is_some(), "NSimSun 必须包含 'A'");
+        engine.cache_probes = 0;
+        engine.missing_probes = 0;
+
+        assert!(engine.glyph('A').is_some());
+        assert_eq!(
+            engine.cache_probes, 1,
+            "缓存命中只允许一次 cache 查询；旧实现会查 contains_key + get 两次"
+        );
+        assert_eq!(engine.missing_probes, 0, "缓存命中时不应再查缺字负缓存");
+    }
+
+    /// P0 负缓存路径：miss 后只查一次 cache、一次 missing。
+    #[test]
+    fn negatively_cached_glyph_uses_single_cache_probe() {
+        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+
+        assert!(engine.glyph(MISSING).is_none());
+        engine.cache_probes = 0;
+        engine.missing_probes = 0;
+
+        assert!(engine.glyph(MISSING).is_none());
+        assert_eq!(engine.cache_probes, 1, "负缓存命中只允许一次 cache 查询");
+        assert_eq!(
+            engine.missing_probes, 1,
+            "cache miss 后必须查一次缺字负缓存"
+        );
+    }
+
+    /// P1 等价守卫：TextEngine 的 `glyph_at_scale` 只是把 L0 字段搬到
+    /// `ScaledGlyph`，不得改变任何度量，也不得产生 mip 级。
+    #[test]
+    fn text_engine_glyph_at_scale_matches_glyph_at_size_without_mips() {
+        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+
+        for ch in ['A', 'g', '0', '.', '/', '中'] {
+            let base = engine
+                .glyph_at_size(ch, 16.0)
+                .map(|g| {
+                    (
+                        g.width,
+                        g.height,
+                        g.bearing_x as f32,
+                        g.bearing_y as f32,
+                        g.advance,
+                        g.atlas_x,
+                        g.atlas_y,
+                    )
+                })
+                .unwrap_or_else(|| panic!("NSimSun 必须包含 {ch:?}"));
+
+            let scaled = engine
+                .glyph_at_scale(ch, 0.8)
+                .unwrap_or_else(|| panic!("glyph_at_scale 必须返回 {ch:?}"));
+            assert_eq!(
+                scaled.level, 0,
+                "DirectWrite 路径没有 mip，必须始终 level=0"
+            );
+            assert_eq!(
+                (
+                    scaled.w,
+                    scaled.h,
+                    scaled.slot.bearing_x,
+                    scaled.slot.bearing_y,
+                    scaled.advance,
+                    scaled.slot.atlas_x,
+                    scaled.slot.atlas_y,
+                ),
+                base,
+                "{ch:?} 的 ScaledGlyph 与 GlyphInfo 度量不一致"
+            );
+        }
+    }
+
+    /// P1 确定性守卫：`glyph_at_scale` 的重复命中不得再查 HashMap。
+    #[test]
+    fn scaled_glyph_cache_hit_skips_hash_probe() {
+        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+
+        let first = engine
+            .glyph_at_scale('A', 1.0)
+            .expect("NSimSun 必须包含 'A'");
+        engine.cache_probes = 0;
+        engine.missing_probes = 0;
+
+        let second = engine
+            .glyph_at_scale('A', 1.0)
+            .expect("缓存命中必须返回同一字形");
+        assert_eq!(engine.cache_probes, 0, "直接映射命中不应再查 HashMap");
+        assert_eq!(engine.missing_probes, 0, "直接映射命中不应查缺字负缓存");
+        assert_eq!(
+            (
+                second.level,
+                second.w,
+                second.h,
+                second.slot.atlas_x,
+                second.slot.atlas_y,
+                second.slot.width,
+                second.slot.height,
+                second.slot.bearing_x,
+                second.slot.bearing_y,
+                second.advance,
+            ),
+            (
+                first.level,
+                first.w,
+                first.h,
+                first.slot.atlas_x,
+                first.slot.atlas_y,
+                first.slot.width,
+                first.slot.height,
+                first.slot.bearing_x,
+                first.slot.bearing_y,
+                first.advance,
+            ),
+            "缓存命中必须与首次查询逐字段一致"
+        );
+    }
+
+    /// 图集驱逐会删除/搬移字形坐标，缓存必须同步失效。
+    #[test]
+    fn scaled_glyph_cache_is_cleared_when_glyphs_are_evicted() {
+        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
+            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+
+        assert!(engine.glyph_at_scale('A', 1.0).is_some());
+        assert!(
+            engine.scaled_cache.iter().any(Option::is_some),
+            "测试前提：直接映射缓存必须已有条目"
+        );
+
+        engine.evict_lru(0.0);
+        assert!(engine.cache.is_empty(), "target=0 应淘汰全部字形");
+        assert!(
+            engine.scaled_cache.iter().all(Option::is_none),
+            "字形被驱逐后，直接映射缓存必须清空，不能返回陈旧图集坐标"
+        );
     }
 }

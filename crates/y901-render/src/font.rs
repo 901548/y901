@@ -135,6 +135,32 @@ impl GlyphInfo {
     }
 }
 
+/// 一个字符在字体链中的覆盖情况。
+///
+/// 与 [`FontEngine::face_for`] 的区别：`face_for` 只回答“哪个面能画”，
+/// 本枚举进一步区分“直接覆盖”和“只有缺字替身可用”，并把完全缺字显式暴露出来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphCoverage {
+    /// 字体面直接包含该字符。
+    Present,
+    /// 字体面没有该字符，但其替身字符有字形（例如 U+2212 → `-`）。
+    Substituted {
+        /// 实际用于出图的替身字符。
+        replacement: char,
+    },
+    /// 整条字体链都没有该字符，也没有可用替身。
+    Missing,
+}
+
+/// [`FontEngine::coverage_report`] 的一项：字符及其非直接覆盖情况。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlyphCoverageEntry {
+    /// 被查询的字符。
+    pub ch: char,
+    /// 该字符的覆盖情况（报告只收 [`GlyphCoverage::Present`] 以外的项）。
+    pub coverage: GlyphCoverage,
+}
+
 /// 字形引擎的统一接口。
 ///
 /// 为什么要这个 trait：两个后端（D3D11 / 纯 CPU）都只需这 9 个能力。
@@ -206,6 +232,52 @@ pub trait FontEngine {
     fn face_for(&self, _ch: char) -> Option<u16> {
         Some(0)
     }
+
+    /// **覆盖整个 grapheme cluster 的第一个字体面**。
+    ///
+    /// 默认实现保持第三方兼容：只看簇首字符的 [`Self::face_for`]。
+    /// 能真正判断“同一簇的所有可见字符是否都由同一个面覆盖”的实现（例如
+    /// [`crate::MyFontEngine`]）应覆盖本方法；否则组合记号/VS/ZWJ 与基字可能
+    /// 被不同面切进不同 run。
+    fn face_for_cluster(&self, cluster: &str) -> Option<u16> {
+        cluster.chars().next().and_then(|ch| self.face_for(ch))
+    }
+
+    /// **单字符覆盖查询**（诊断/缺字可观测化）。
+    ///
+    /// 默认 `Present`：旧实现与只关心“能出图”的引擎无需付出额外解析成本，
+    /// 因而默认的 [`Self::coverage_report`] / [`Self::missing_chars`] 为空。
+    /// 自研 [`MyFontEngine`](crate::MyFontEngine) 覆盖本方法，区分直接覆盖、
+    /// 替身覆盖与完全缺字。
+    fn glyph_coverage(&self, _ch: char) -> GlyphCoverage {
+        GlyphCoverage::Present
+    }
+
+    /// **文本覆盖报告**：返回去重后的非直接覆盖字符。
+    ///
+    /// 结果按字符首次出现顺序排列；同一字符只出现一次。
+    /// 默认实现复用 [`Self::glyph_coverage`]，所以未覆盖该方法的引擎返回空表。
+    fn coverage_report(&self, text: &str) -> Vec<GlyphCoverageEntry> {
+        let mut seen = std::collections::BTreeSet::new();
+        text.chars()
+            .filter(|ch| seen.insert(*ch))
+            .filter_map(|ch| match self.glyph_coverage(ch) {
+                GlyphCoverage::Present => None,
+                coverage => Some(GlyphCoverageEntry { ch, coverage }),
+            })
+            .collect()
+    }
+
+    /// **完全缺字的字符清单**（去重，按首次出现顺序）。
+    ///
+    /// “有替身可用”不算缺字；只有 [`GlyphCoverage::Missing`] 会进入结果。
+    fn missing_chars(&self, text: &str) -> Vec<char> {
+        self.coverage_report(text)
+            .into_iter()
+            .filter_map(|entry| (entry.coverage == GlyphCoverage::Missing).then_some(entry.ch))
+            .collect()
+    }
+
     /// **指定面的字体原始字节**（shaping 用）。
     ///
     /// 默认退化为 [`Self::font_data`]。

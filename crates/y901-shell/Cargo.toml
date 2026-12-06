@@ -11,7 +11,7 @@ keywords = ["gui", "application", "desktop", "windowing"]
 categories = ["gui"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
-y901-backend-win32 = { path = "../y901-backend-win32", version = "0.10.0" }
+y901-backend-win32 = { path = "../y901-backend-win32", version = "0.11.0" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
@@ -21,25 +21,25 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-y901-backend-x11 = { path = "../y901-backend-x11", version = "0.10.0" }
+y901-backend-x11 = { path = "../y901-backend-x11", version = "0.11.0" }
 
 [dependencies]
-y901-runtime = { path = "../y901-runtime", version = "0.10.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.11.0" }
 # 截图编码（纯 Rust）
 png = "0.18"
-y901-ui = { path = "../y901-ui", version = "0.10.0" }
-y901-render = { path = "../y901-render", version = "0.10.0" }
-y901-widgets = { path = "../y901-widgets", version = "0.10.0" }
+y901-ui = { path = "../y901-ui", version = "0.11.0" }
+y901-render = { path = "../y901-render", version = "0.11.0" }
+y901-widgets = { path = "../y901-widgets", version = "0.11.0" }
 
 # **仅 wasm32**：浏览器后端。桌面构建完全不依赖它。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # version 必须写：crates.io 打包要求所有依赖都有版本约束（path 会被剥掉）。
 # 少了它 `cargo publish -p y901-shell` 会直接失败：
 #   "all dependencies must have a version requirement specified when packaging"
-y901-backend-web = { path = "../y901-backend-web", version = "0.10.0" }
-y901-runtime = { path = "../y901-runtime", version = "0.10.0" }
-y901-ui = { path = "../y901-ui", version = "0.10.0" }
-y901-render = { path = "../y901-render", version = "0.10.0" }
+y901-backend-web = { path = "../y901-backend-web", version = "0.11.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.11.0" }
+y901-ui = { path = "../y901-ui", version = "0.11.0" }
+y901-render = { path = "../y901-render", version = "0.11.0" }
 wasm-bindgen = "0.2"
 
 # wasm-pack 需要 cdylib 才能产出 .wasm；rlib 保留给桌面示例与测试链接。
@@ -50,8 +50,21 @@ crate-type = ["cdylib", "rlib"]
 name = "shell_hello"
 path = "examples/hello.rs"
 
+[[example]]
+name = "text_i18n"
+path = "examples/text_i18n.rs"
+required-features = ["shaping"]
+
+[[example]]
+name = "native_debug"
+path = "examples/native_debug.rs"
+required-features = ["desktop-debug"]
+
 [features]
 default = []
+# 复杂文本 shaping（阿拉伯/希伯来/印度语系等）。转发到通用渲染层：
+# 应用经 `y901::create_runtime()` 启动时也能直接使用 shaped 测量与光标。
+shaping = ["y901-render/shaping"]
 # 转发到平台后端的无障碍桥（Windows UIA / Linux AT-SPI / Web ARIA 镜像）。
 # 为什么要在 shell 转发：示例与用户应用都从 `create_runtime()` 走，
 # 只有一路转发特征，普通用户才不用直接依赖 `y901-backend-*`。
@@ -62,3 +75,15 @@ default = []
 a11y = ["y901-backend-win32/a11y", "y901-backend-x11/a11y", "y901-backend-web/a11y"]
 # 可选 WebGL2 上屏（仅 wasm32 后端的 feature；桌面构建忽略）。
 webgl = ["y901-backend-web/webgl"]
+# 原生桌面开发者诊断入口；默认关闭。显式开启后从 `y901_shell::debug`
+# 使用 runtime 的 probe 与统一摘要。
+desktop-debug = [
+    "y901-runtime/desktop-debug",
+    "y901-backend-win32/desktop-debug",
+    "y901-backend-x11/desktop-debug",
+]
+
+[dev-dependencies]
+# Examples tick subscriptions with the same clock type as UiTree. Native keeps
+# std::time::Instant; wasm32 uses web-time because std's implementation panics.
+web-time = "1"

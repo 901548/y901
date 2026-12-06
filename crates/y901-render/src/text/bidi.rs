@@ -1,6 +1,22 @@
 //! 双向文本（Unicode Bidi）：段落方向判定与视觉重排。
 
-use unicode_bidi::BidiInfo;
+use unicode_bidi::{BidiInfo, Level};
+use y901_ui::TextDirection;
+
+/// 一个 Bidi 视觉 run，以及 shaping 所需的段落/方向上下文。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisualRun {
+    /// 该 run 在原始字符串里的逻辑字节区间。
+    pub range: std::ops::Range<usize>,
+    /// 该 run 的视觉方向：`true` = 从右往左。
+    pub rtl: bool,
+    /// Bidi 解析后的嵌入层级（偶数 = LTR，奇数 = RTL）。
+    pub level: u8,
+    /// 该 run 所属段落的字节区间。
+    pub paragraph: std::ops::Range<usize>,
+    /// 所属段落的基础方向。
+    pub paragraph_rtl: bool,
+}
 
 /// 判定一个段落的**基础方向**：`true` = 从右往左。
 ///
@@ -23,24 +39,81 @@ pub fn paragraph_level(text: &str) -> bool {
 /// 而字形与逻辑字符的对应关系必须保留（光标、选区、集群都依赖它）。
 pub fn reorder_visual(text: &str) -> Vec<usize> {
     let info = BidiInfo::new(text, None);
-    let Some(para) = info.paragraphs.first() else {
+    if info.paragraphs.is_empty() {
         return Vec::new();
-    };
-    // 整段当作一行（本模块不做折行，折行后的重排属于布局层）。
-    let line = para.range.clone();
-    let (_levels, runs) = info.visual_runs(para, line);
+    }
     let mut out = Vec::new();
-    for range in runs {
-        let level = info.levels[range.start];
-        let mut idx: Vec<usize> = text[range.clone()]
-            .char_indices()
-            .map(|(i, _)| range.start + i)
-            .collect();
-        // 奇数 level = RTL：该 run 内部按视觉顺序反转。
-        if level.is_rtl() {
-            idx.reverse();
+    for para in &info.paragraphs {
+        // 每个段落独立重排；本模块不做折行，折行后的重排属于布局层。
+        let (_levels, runs) = info.visual_runs(para, para.range.clone());
+        for range in runs {
+            let level = info.levels[range.start];
+            let mut idx: Vec<usize> = text[range.clone()]
+                .char_indices()
+                .map(|(i, _)| range.start + i)
+                .collect();
+            // 奇数 level = RTL：该 run 内部按视觉顺序反转。
+            if level.is_rtl() {
+                idx.reverse();
+            }
+            out.extend(idx);
         }
-        out.extend(idx);
+    }
+    out
+}
+
+/// 把整段文字按 **Bidi 视觉 run** 切分，并保留每个 run 的段落与层级上下文。
+///
+/// 与旧实现的区别：**所有段落都会处理**，不再只取 `paragraphs.first()`。
+/// 返回值按视觉顺序排列；同一段落的多个 run 已由 Unicode Bidi 排好，
+/// 段落之间按逻辑顺序依次拼接。
+pub fn visual_runs(text: &str) -> Vec<VisualRun> {
+    visual_runs_with_base(text, TextDirection::Auto)
+}
+
+/// 按指定基础方向把整段文字切成 Bidi 视觉 run。
+///
+/// [`TextDirection::Auto`] 与 [`visual_runs`] 完全一致；显式方向直接作为
+/// Unicode Bidi 的 paragraph base level，使只含中性标点的片段也能确定
+/// 自己的视觉方向与 shaping 上下文。
+pub fn visual_runs_with_base(text: &str, direction: TextDirection) -> Vec<VisualRun> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let base_level = match direction {
+        TextDirection::Auto => None,
+        TextDirection::Ltr => Some(Level::ltr()),
+        TextDirection::Rtl => Some(Level::rtl()),
+    };
+    let info = BidiInfo::new(text, base_level);
+    if info.paragraphs.is_empty() {
+        let rtl = direction == TextDirection::Rtl;
+        return vec![VisualRun {
+            range: 0..text.len(),
+            rtl,
+            level: u8::from(rtl),
+            paragraph: 0..text.len(),
+            paragraph_rtl: rtl,
+        }];
+    }
+
+    let mut out = Vec::new();
+    for para in &info.paragraphs {
+        let paragraph_rtl = para.level.is_rtl();
+        let (levels, runs) = info.visual_runs(para, para.range.clone());
+        for range in runs {
+            if range.is_empty() {
+                continue;
+            }
+            let level = levels.get(range.start).copied().unwrap_or(para.level);
+            out.push(VisualRun {
+                range,
+                rtl: level.is_rtl(),
+                level: level.number(),
+                paragraph: para.range.clone(),
+                paragraph_rtl,
+            });
+        }
     }
     out
 }
@@ -53,19 +126,9 @@ pub fn reorder_visual(text: &str) -> Vec<usize> {
 ///
 /// 返回的区间在**逻辑**上连续且互不重叠；顺序就是视觉顺序（从左到右）。
 pub fn visual_runs_of(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let info = BidiInfo::new(text, None);
-    let Some(para) = info.paragraphs.first() else {
-        return vec![(0..text.len(), false)];
-    };
-    let (levels, runs) = info.visual_runs(para, para.range.clone());
-    runs.iter()
-        .map(|r| {
-            let rtl = levels.get(r.start).map(|l| l.is_rtl()).unwrap_or(false);
-            (r.clone(), rtl)
-        })
+    visual_runs(text)
+        .into_iter()
+        .map(|run| (run.range, run.rtl))
         .collect()
 }
 
@@ -161,5 +224,30 @@ mod tests {
             .map(|i| text[*i..].chars().next().unwrap().to_digit(10).unwrap() as usize)
             .collect();
         assert_eq!(positions, vec![1, 2, 3], "数字在视觉顺序里保持 123");
+    }
+
+    #[test]
+    fn visual_runs_keep_every_paragraph_and_its_base_direction() {
+        let text = "hello\nשלום";
+        let runs = visual_runs(text);
+        assert!(
+            runs.iter().any(|run| !run.paragraph_rtl),
+            "第一段应是 LTR：{runs:?}"
+        );
+        assert!(
+            runs.iter()
+                .any(|run| run.paragraph_rtl && run.range.start >= "hello\n".len()),
+            "第二段应独立判为 RTL，不能被第一段吞掉：{runs:?}"
+        );
+        assert_eq!(
+            runs.iter().map(|run| run.range.end).max(),
+            Some(text.len()),
+            "所有段落都必须进入视觉 run 序列"
+        );
+        assert_eq!(
+            reorder_visual(text).len(),
+            text.chars().count(),
+            "重排序列应覆盖所有段落"
+        );
     }
 }

@@ -3,7 +3,8 @@
 //! D3D11 图片纹理路径的像素验收（真机设备 + 快照回读）。
 //!
 //! 与 `font_3c_pixels` 同一套脚手架：真窗口 + `take_snapshot()`。
-//! 这些测试在无 D3D 的环境（CI/Linux）会被 `#[ignore]` 跳过。
+//! 这些测试需要真 D3D 设备；不满足时由测试脚手架记录 `SKIP[GPU]:` 并干净退出，
+//! 不会被 `#[ignore]` 静默跳过。
 
 use y901_backend_win32::window::Window;
 use y901_runtime::Options;
@@ -100,14 +101,14 @@ fn render_scene(win: &mut Window, tree: &mut UiTree) -> Option<(Vec<u8>, u32, u3
 fn skip_no_d3d(reason: &str) {
     let path = std::env::temp_dir().join("y901-test-skips.txt");
     use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
-        let _ = writeln!(f, "SKIP: d3d_image {reason}");
-    }
-    eprintln!("SKIP: d3d_image {reason}");
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "SKIP[GPU]: d3d_image {reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+    eprintln!("SKIP[GPU]: d3d_image {reason}");
 }
 
 /// 取 BGRA 像素的 RGB。
@@ -122,7 +123,7 @@ fn image_quadrants_sample_correctly_on_gpu() {
         .lock()
         .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
     let Some(mut win) = window("y901-d3d-image-quad", 240, 200) else {
-        eprintln!("[image-d3d] 无 D3D11 设备，跳过");
+        skip_no_d3d("无法创建窗口（需要交互式桌面与 D3D11 设备）");
         return;
     };
     let img = Image::from_rgba("quad", 2, 2, &quad_rgba()).fit(ImageFit::Fill);
@@ -185,7 +186,7 @@ fn image_tint_and_contain_on_gpu() {
         .lock()
         .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
     let Some(mut win) = window("y901-d3d-image-tint", 240, 200) else {
-        eprintln!("[image-d3d] 无 D3D11 设备，跳过");
+        skip_no_d3d("无法创建窗口（需要交互式桌面与 D3D11 设备）");
         return;
     };
     // 白色纹理 × 红 tint → 纯红；Contain 让 8x4 的图垂直居中

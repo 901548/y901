@@ -116,13 +116,28 @@ fn rgb(px: &[u8], w: u32, x: u32, y: u32) -> (u8, u8, u8) {
     (px[i + 2], px[i + 1], px[i])
 }
 
+/// 没有可用 D3D11 设备时留痕并跳过：gate 只认写进
+/// `y901-test-skips.txt` 的 SKIP，并要求 `-SkipGpu` 才容忍。
+fn skip_no_d3d(reason: &str) {
+    let path = std::env::temp_dir().join("y901-test-skips.txt");
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "SKIP[GPU]: grid_image_gpu {reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+    eprintln!("SKIP[GPU]: grid_image_gpu {reason}");
+}
+
 #[test]
 fn grid_with_images_is_not_blank_on_gpu() {
     let _guard = D3D_LOCK
         .lock()
         .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
     let Some(mut win) = window("y901-grid-image", 780, 420) else {
-        eprintln!("[grid-image] 无 D3D11 设备，跳过（不能算通过）");
+        skip_no_d3d("无法创建窗口（无可用 D3D11 设备）");
         return;
     };
     let mut tree = build();
@@ -133,19 +148,7 @@ fn grid_with_images_is_not_blank_on_gpu() {
     let (px, w, h) = match win.take_snapshot() {
         Some(v) => v,
         None => {
-            let e = "take_snapshot 返回 None";
-            // CI 的 windows runner 没有 GPU：D3D11 出不了图时**留痕跳过**（不是 panic，
-            // 也不是静默 return —— gate 只认写进 y901-test-skips.txt 的 SKIP）。
-            let path = std::env::temp_dir().join("y901-test-skips.txt");
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                let _ = writeln!(f, "SKIP: grid_image_gpu 快照失败（{e}）");
-            }
-            eprintln!("SKIP: grid_image_gpu 快照失败（{e}）");
+            skip_no_d3d("take_snapshot 返回 None（无可用 D3D11 设备）");
             return;
         }
     };

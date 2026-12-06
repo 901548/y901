@@ -1,0 +1,48 @@
+Y901 M2 P0 X11 native popup stack adaptation
+Date: 2026-12-05
+Scope: crates/y901-backend-x11/src/window.rs, crates/y901-backend-x11/tests/real_window.rs
+
+Implemented
+- Consume UiTree::native_popup_stack() as the fact source.
+- P0 transition: only layers.last() may own a native surface; lower layers stay in the main-window Overlay.
+- Cache applied generation + surface id. A healthy surface with unchanged generation/id is not recreated.
+- Modal stacks destroy the native surface and keep the in-window Overlay without permanently switching UiTree to PopupHosting::InWindow; the next frame after modal close restores native hosting.
+- Fail closed when a lower/all layer is marked native, stack/layout ids disagree, or the stack returns None while layout still marks a native layer.
+- Clear cursor cache and applied generation/id whenever a surface is destroyed, replaced, DPI-rebuilt, or popup polling fails.
+- Add test diagnostics for the current popup id and successful surface-create count.
+
+Commands and results
+- wsl: cargo test -p y901-backend-x11 --offline --lib
+  result: 123 passed, 0 failed, 0 ignored
+- wsl + xvfb-run: Y901_FORCE_SOFT=1 cargo test -p y901-backend-x11 --offline --test real_window
+  result: 41 passed, 0 failed, 2 ignored
+- wsl + xvfb-run: targeted native_popup_stack_p0_keeps_only_top_and_restores_after_modal
+  result: 1 passed
+  observed create counts: 1 initial, 1 stable frame, 2 after closing top, 2 while modal, 3 after modal close
+- wsl: cargo clippy -p y901-backend-x11 --all-targets --offline -- -D warnings
+  result: passed, no warnings
+- cargo fmt -p y901-backend-x11 -- --check
+  result: passed
+- cargo fmt --all -- --check
+  result: passed
+
+Environment note
+- The window module is cfg(unix); Windows cannot exercise these tests.
+- Xvfb runs used Y901_FORCE_SOFT=1. Without it, existing window tests pass their assertions but the WSL Mesa D3D12/EGL teardown can SIGSEGV at process exit. The same behavior occurs on the pre-existing native_popup_opens_routes_mouse_and_cleans_up test, so it is not caused by this slice.
+- XID values are scoped to an X11 client connection and may be reused after a popup connection is destroyed. The real test therefore locks replacement via popup id and create count; WID reuse is logged, not treated as a lifecycle failure.
+
+P0 limitations
+- No surface table yet: the backend maintains one native surface at a time.
+- No multi-surface z-order/restack, per-layer polling, per-layer focus/grab, or per-layer IME owner.
+- The popup surface is still create/map/render directly; hidden-create then place/restack/activate is deferred.
+- Main-window layout still marks only the top popup native.
+
+Next slice
+- Replace Option<NativePopupSurface> with an id-indexed surface table.
+- Diff by generation: add/remove/move only affected ids; keep z-order explicit through ConfigureWindow sibling ordering.
+- Create hidden, place, restack bottom-to-top, then activate/map.
+- Only focus_owner grabs keyboard/IME; poll every live surface in stack order.
+- Destroy layer-by-layer in keyboard ungrab -> pointer ungrab -> GC/XID order, with whole-stack fallback on any create failure.
+- Add failure-injection and resource-leak tests for multi-surface create/move/close.
+
+Git: no commit, tag, or push.

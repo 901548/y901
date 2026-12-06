@@ -1,0 +1,13 @@
+[template-smoke] wasm-bindgen=C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-f05731ca79317434\wasm-bindgen.exe (template lock 0.2.130)
+==> cargo build --manifest-path F:\Y901\templates\y901-app\Cargo.toml --release --target wasm32-unknown-unknown --offline
+cargo.exe :     Finished `release` profile [optimized] target(s) in 0.17s
+At F:\Y901\scripts\web-template-smoke.ps1:238 char:5
++     & cargo @templateBuildArgs 2>&1 |
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 0.17s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+==> wasm-bindgen -> templates/y901-app/web/pkg
+==> http.server :63783 (templates/y901-app/web)
+==> CDP template lifecycle probe
+[template-smoke] PASS runtime=default canvas=y901-canvas runtimesAfter=0 imeGone=True imeMultilineGone=True canvasStayed=True

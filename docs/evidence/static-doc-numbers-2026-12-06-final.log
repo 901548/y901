@@ -1,0 +1,15 @@
+[mutate] ok: 抓到 非加粗的 passed 漂移（README 构建块）
+[mutate] ok: 抓到 测试目标数漂移
+[mutate] ok: 抓到 表格内的 passed 漂移
+[mutate] ok: 抓到 FRAMEWORK 目标数漂移
+[mutate] ok: 抓到 HANDOFF 当前 Windows 计数漂移
+[mutate] ok: 抓到 HANDOFF 当前 Linux 计数漂移
+[mutate] ok: 抓到 PLAN 当前 include-ignored 计数漂移
+[mutate] ok: 抓到 RELEASE_NOTES 当前 main 计数漂移
+[mutate] ok: 抓到 0.11 发布快照被漂移
+[mutate] ok: 抓到 十六进制基线被当成计数（0x 被吃）
+[mutate] ok: 抓到 词内数字被当成计数（win32 → win**N**）
+[mutate] ok: 抓到 Linux 计数漂移（2019 → 2018）
+[mutate] ok: 抓到 Linux 段被写入 Windows 计数（混写行切段校验）
+[mutate] ok: 抓到 新增的无标记假计数
+[mutate] ok: 14 条变异全部被抓到，且干净状态下不误报

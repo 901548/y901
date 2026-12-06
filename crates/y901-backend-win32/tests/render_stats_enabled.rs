@@ -8,7 +8,7 @@
 //! 避免并行用例互相污染。
 //!
 //! 没有 D3D11 设备的机器（CI 的 windows runner）按仓库既有惯例**留痕跳过**
-//!（写 `y901-test-skips.txt` + stderr），不 panic、不静默 return。
+//!（写 `y901-test-skips.txt` + stderr）；marker 写失败会让测试失败，不静默 return。
 
 use std::time::{Duration, Instant};
 
@@ -26,13 +26,13 @@ static D3D_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn skip(reason: &str) {
     let path = std::env::temp_dir().join("y901-test-skips.txt");
     use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
-        let _ = writeln!(f, "SKIP: render_stats_enabled {reason}");
-    }
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "SKIP[GPU]: render_stats_enabled {reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
     eprintln!("[stats-test] 跳过：{reason}");
 }
 
@@ -124,9 +124,9 @@ fn d3d11_reports_stage_timings() {
     assert!(stats.counters.damaged_pixels > 0);
     assert!(!stats.counters.frame_skipped);
 
-    // 4) **Submit 与 Present 互斥**：所有后端阶段之和不得超过 `window.render` 墙钟。
+    // 4) **Submit 与 Present 互斥**：CPU 串联阶段之和不得超过 `window.render` 墙钟。
     //    这条正是 `render_batched` 里"submit 段切在 present 之前"要保证的性质；
-    //    一旦有人把 present 也算进 submit，求和就会超过墙钟。
+    //    `gpu_execute` 与 CPU submit 并发，`backend_stage_sum()` 有意排除它。
     let sum = stats.backend_stage_sum();
     assert!(
         sum <= wall + Duration::from_millis(2),
@@ -141,22 +141,27 @@ fn d3d11_reports_stage_timings() {
         "非 headless 帧必须测量 present_blocking"
     );
 
-    // 6) GPU / 合成器**永远不可测**（本阶段没有 timestamp query）。
-    for id in [StageId::GpuExecute, StageId::Compositor] {
-        match stats.stage(id) {
-            Stage::Unavailable(reason) => {
-                assert!(
-                    !reason.trim().is_empty(),
-                    "{} 的不可用原因不能为空",
-                    id.name()
-                )
-            }
-            other => panic!(
-                "{} 必须是 Unavailable（不得伪造），实际 {:?}",
-                id.name(),
-                other
-            ),
+    // 6) GPU 执行时间必须来自真实 timestamp query（Measured 且非 0）；
+    //    合成器仍不可测（DWM 无完成回执）。
+    match stats.stage(StageId::GpuExecute) {
+        Stage::Measured(d) => {
+            assert!(
+                d > Duration::ZERO,
+                "真实 D3D11 帧的 gpu_execute 应大于 0，实际 {d:?}"
+            );
+            assert!(
+                d <= wall + Duration::from_millis(2),
+                "GPU 执行耗时 {d:?} 不应超过 window.render 墙钟 {wall:?}（同步读取必然等待完成）"
+            );
+            eprintln!("[stats-test] gpu_execute = {d:?}");
         }
+        other => panic!("D3D11 的 gpu_execute 必须是 Measured（timestamp query），实际 {other:?}"),
+    }
+    match stats.stage(StageId::Compositor) {
+        Stage::Unavailable(reason) => {
+            assert!(!reason.trim().is_empty(), "compositor 的不可用原因不能为空")
+        }
+        other => panic!("compositor 必须是 Unavailable（不得伪造），实际 {other:?}"),
     }
 
     // 7) **presented 归 Runtime**：后端不得写该字段（B1 裁决）。

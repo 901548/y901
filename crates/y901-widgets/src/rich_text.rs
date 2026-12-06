@@ -1,15 +1,16 @@
 //! 轻量富文本：行内样式（粗体/斜体/颜色）+ 块级代码块。
 //!
 //! 设计取舍：
-//! - **不做通用排版引擎**：按字符等宽换行（框架的文本度量本身就是格契约），
-//!   够渲染 Markdown 段落与代码块，且可预测、可测。
+//! - **不做通用排版引擎**：段落按 `TextMetrics` 的真实宽度折行（优先空格、
+//!   按 Unicode 字形簇断点、保留显式 `\n`），够渲染 Markdown 段落与代码块。
 //! - **只提供机制**：核心 API 是 `update(Vec<Block>)`。“流式追加”由调用方自己
 //!   修改最后一个 `Block` 后再 `update`；配合 [`StyledText::last_block_rect`] 可将脏区
 //!   限制在最后一块。
 
+use unicode_bidi::BidiInfo;
 use y901_ui::{
     Color, Constraints, EventCtx, EventResult, Pos, Rect, RenderCtx, Role, Semantics, Size,
-    TextMetrics, TextStyle, UiEvent, Widget,
+    TextCaret, TextDirection, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 行内样式（缺省 = 继承主题正文色、常规字重）。
@@ -112,6 +113,55 @@ pub enum Block {
     },
 }
 
+/// 折行结果中的一段：引用整段文本的字节区间。
+///
+/// 不复制文本，渲染时直接从段落缓存切片；样式已按字形簇解析。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LineRun {
+    /// 整段文本内起始字节。
+    start: usize,
+    /// 整段文本内结束字节（开区间）。
+    end: usize,
+    /// 本 run 的有效样式。
+    style: InlineStyle,
+    /// 本 run 继承的段落/行内 Bidi 基础方向。
+    direction: TextDirection,
+}
+
+/// 一行折行结果。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WrappedLine {
+    /// 本行的 span 运行段；空 = 空行。
+    runs: Vec<LineRun>,
+    /// 实际绘制顺序（按 Unicode Bidi 视觉顺序重排，仍以整簇为边界）。
+    ///
+    /// `runs` 保持逻辑顺序供测量/诊断使用；绘制必须消费这里，否则纯 RTL
+    /// 多 span 会按逻辑顺序从左到右铺开，而段内 glyph 又是 RTL，视觉顺序错误。
+    visual_runs: Vec<LineRun>,
+}
+
+/// 一个段落的完整折行缓存。
+#[derive(Clone, Debug, Default)]
+struct ParagraphLayout {
+    /// 本段拼接后的完整文本；run 的字节区间都指向这里。
+    text: String,
+    /// 每行运行段。
+    lines: Vec<WrappedLine>,
+    /// 每行行高（与 `lines` 等长）。
+    heights: Vec<f32>,
+    /// 所有行高之和。
+    height: f32,
+}
+
+/// 一个块的布局缓存。
+#[derive(Clone, Debug)]
+struct BlockLayout {
+    y: f32,
+    h: f32,
+    /// 段落块才有；代码块为 `None`。
+    paragraph: Option<ParagraphLayout>,
+}
+
 /// 富文本控件（通用名：`StyledText`）。
 /// 通用富文本控件：接收 `Vec<Block>`，负责排版与绘制。
 ///
@@ -126,8 +176,8 @@ pub struct StyledText {
     blocks: Vec<Block>,
     rect: Rect,
     item: y901_ui::FlexItem,
-    /// 每块的 `(y 偏移, 高度)`，measure 时算好，render 直接复用。
-    layout: Vec<(f32, f32)>,
+    /// 每块的布局缓存；measure 时算好（含段落折行结果），render 直接复用。
+    layout: Vec<BlockLayout>,
     content_h: f32,
     version: u64,
     pad: f32,
@@ -230,8 +280,13 @@ impl StyledText {
     ///
     /// 返回：`None` = 索引越界或还没布局过。
     pub fn block_rect(&self, index: usize) -> Option<Rect> {
-        let (y, h) = *self.layout.get(index)?;
-        Some(Rect::new(self.rect.x, self.rect.y + y, self.rect.w, h))
+        let block = self.layout.get(index)?;
+        Some(Rect::new(
+            self.rect.x,
+            self.rect.y + block.y,
+            self.rect.w,
+            block.h,
+        ))
     }
 
     /// 最后一块的屏幕矩形（流式追加时用它标脏）。
@@ -266,39 +321,86 @@ impl StyledText {
         if self.layout.len() != self.blocks.len() || self.blocks.is_empty() {
             return false;
         }
-        let width = c.max.w;
         let line_h = metrics.line_height(&TextStyle::default());
-        let per_line = self.chars_per_line(metrics, width);
+        let wrap_width = self.wrap_width(c.max.w);
         let index = self.blocks.len() - 1;
-        let (y, _) = self.layout[index];
-        let h = match &self.blocks[index] {
+        let y = self.layout[index].y;
+        let block = match &self.blocks[index] {
             Block::Paragraph(spans) => {
-                let lines = self.wrap(spans, per_line);
-                let hs = Self::compute_line_heights(metrics, spans, &lines, line_h);
-                // 空段落保底一行（与旧行为一致）。
-                if hs.is_empty() {
-                    line_h
-                } else {
-                    hs.iter().sum()
+                let paragraph = Self::layout_paragraph(metrics, spans, wrap_width, line_h);
+                BlockLayout {
+                    y,
+                    h: paragraph.height,
+                    paragraph: Some(paragraph),
                 }
             }
-            Block::Code { lines, .. } => lines.len().max(1) as f32 * line_h + self.code_pad * 2.0,
+            Block::Code { lines, .. } => BlockLayout {
+                y,
+                h: lines.len().max(1) as f32 * line_h + self.code_pad * 2.0,
+                paragraph: None,
+            },
         };
-        self.layout[index] = (y, h);
+        let h = block.h;
+        self.layout[index] = block;
         self.content_h = y + h + self.pad;
         true
     }
 
-    /// 每行最多放多少个字符（等宽近似）。
-    fn chars_per_line(&self, metrics: &dyn TextMetrics, w: f32) -> usize {
-        let cw = metrics.measure_text("M", &TextStyle::default()).w.max(1.0);
-        ((w - self.pad * 2.0).max(cw) / cw).floor().max(1.0) as usize
+    /// 可用折行宽度：控件宽度减去左右 pad；非有限宽度视为不折行。
+    fn wrap_width(&self, width: f32) -> f32 {
+        let w = width - self.pad * 2.0;
+        if w.is_finite() {
+            w.max(0.0)
+        } else {
+            f32::INFINITY
+        }
     }
 
-    /// **逐行行高**（三处共用：`measure` / `measure_last` / `render`）。
+    /// **逐行行高**（`measure` / `measure_last` 共用；`render` 直接消费缓存）。
     ///
     /// 规则：`row_h = max(base, 该行各 span 的 line_height(size))`。
     /// **全 `None` span 时每行都等于 `base`** —— 与加字号前的 `n * base` **逐像素等价**。
+    fn compute_line_heights(
+        metrics: &dyn TextMetrics,
+        lines: &[WrappedLine],
+        base: f32,
+    ) -> Vec<f32> {
+        lines
+            .iter()
+            .map(|line| {
+                let mut h = base;
+                for run in &line.runs {
+                    if let Some(px) = run.style.size {
+                        h = h.max(metrics.line_height(&TextStyle::default().size(px)));
+                    }
+                }
+                h
+            })
+            .collect()
+    }
+
+    /// 段落排版：折行 + 行高。`measure` / `measure_last` / `render` 共用同一实现。
+    fn layout_paragraph(
+        metrics: &dyn TextMetrics,
+        spans: &[Span],
+        max_width: f32,
+        base_line_h: f32,
+    ) -> ParagraphLayout {
+        let (text, lines) = wrap_paragraph(metrics, spans, max_width);
+        let heights = Self::compute_line_heights(metrics, &lines, base_line_h);
+        let height = if heights.is_empty() {
+            base_line_h
+        } else {
+            heights.iter().sum()
+        };
+        ParagraphLayout {
+            text,
+            lines,
+            heights,
+            height,
+        }
+    }
+
     /// 所有段落 span 里最大的墨迹边距（代码块按默认 16px 口径，含在初值内）。
     fn max_span_margin(metrics: &dyn TextMetrics, blocks: &[Block]) -> f32 {
         let mut worst = y901_ui::ink_margin_for(metrics, &TextStyle::default());
@@ -317,56 +419,625 @@ impl StyledText {
         }
         worst
     }
+}
 
-    fn compute_line_heights(
-        metrics: &dyn TextMetrics,
-        spans: &[Span],
-        lines: &[Vec<(usize, String)>],
-        base: f32,
-    ) -> Vec<f32> {
-        lines
-            .iter()
-            .map(|run| {
-                let mut h = base;
-                for (si, _) in run {
-                    if let Some(px) = spans.get(*si).and_then(|sp| sp.style.size) {
-                        h = h.max(metrics.line_height(&TextStyle::default().size(px)));
-                    }
-                }
-                h
-            })
-            .collect()
+/// 折行用的字形簇引用（不复制文本）。
+///
+/// `start/end` 是**整段拼接文本**的字节区间，不属于某一个 Span。一个 cluster
+/// 可以跨多个 span；绘制时再按 span 边界拆成 run，这样组合记号与 ZWJ emoji
+/// 不会因为样式边界被拆成独立字素。
+#[derive(Clone, Copy, Debug)]
+struct ClusterRef {
+    start: usize,
+    end: usize,
+    style: InlineStyle,
+    direction: TextDirection,
+    is_newline: bool,
+    is_space: bool,
+}
+
+fn direction_for_level(level: unicode_bidi::Level) -> TextDirection {
+    if level.is_rtl() {
+        TextDirection::Rtl
+    } else {
+        TextDirection::Auto
+    }
+}
+
+/// 收集整段的字形簇；`\n` 单独成簇并标记为换行。
+fn collect_clusters(spans: &[Span]) -> (String, Vec<ClusterRef>) {
+    let mut text = String::new();
+    let mut style_ranges: Vec<(usize, usize, InlineStyle)> = Vec::new();
+    for span in spans {
+        let start = text.len();
+        text.push_str(&span.text);
+        let end = text.len();
+        if start == end {
+            continue;
+        }
+        if let Some(last) = style_ranges.last_mut() {
+            if last.2 == span.style && last.1 == start {
+                last.1 = end;
+                continue;
+            }
+        }
+        style_ranges.push((start, end, span.style));
+    }
+    let bidi = BidiInfo::new(&text, None);
+    let boundaries = y901_ui::cluster_boundaries(&text);
+    let mut style_index = 0usize;
+    let clusters = boundaries
+        .windows(2)
+        .map(|pair| {
+            let (start, end) = (pair[0], pair[1]);
+            let cluster = &text[start..end];
+            while style_index + 1 < style_ranges.len() && start >= style_ranges[style_index].1 {
+                style_index += 1;
+            }
+            let style = style_ranges
+                .get(style_index)
+                .map(|range| range.2)
+                .unwrap_or_default();
+            let direction = bidi
+                .levels
+                .get(start)
+                .copied()
+                .filter(|_| cluster != "\n")
+                .map(direction_for_level)
+                .unwrap_or(TextDirection::Auto);
+            ClusterRef {
+                start,
+                end,
+                style,
+                direction,
+                is_newline: cluster == "\n",
+                is_space: cluster != "\n" && cluster.chars().all(char::is_whitespace),
+            }
+        })
+        .collect();
+    (text, clusters)
+}
+
+/// 单段文本的推进宽度：优先按方向 shaped 的宽度，退回 `measure_text`。
+fn measure_run(
+    metrics: &dyn TextMetrics,
+    text: &str,
+    style: &TextStyle,
+    direction: TextDirection,
+) -> f32 {
+    let width = metrics
+        .shaped_line_directional(text, style, direction)
+        .map(|line| line.width)
+        .filter(|width| width.is_finite())
+        .unwrap_or_else(|| metrics.measure_text(text, style).w);
+    if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// 从一条完整 run 的 shaped 光标表推导任意 cluster 区间的推进宽度。
+///
+/// 光标表的 X 只有在 LTR 或 RTL 单方向 run 上才等于“从左端起的推进”。
+/// 混合 bidi 的绝对 X 不具这个性质，返回 `None` 让调用方保留精确回退。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunDirection {
+    Ltr,
+    Rtl,
+}
+
+struct ShapedRunProbe {
+    carets: Vec<TextCaret>,
+    direction: Option<RunDirection>,
+}
+
+impl ShapedRunProbe {
+    fn new(shape: y901_ui::ShapedLineMetrics) -> Self {
+        let mut ltr = true;
+        let mut rtl = true;
+        for pair in shape.carets.windows(2) {
+            if pair[1].x + 0.01 < pair[0].x {
+                ltr = false;
+            }
+            if pair[1].x > pair[0].x + 0.01 {
+                rtl = false;
+            }
+        }
+        let direction = if ltr {
+            Some(RunDirection::Ltr)
+        } else if rtl {
+            Some(RunDirection::Rtl)
+        } else {
+            None
+        };
+        Self {
+            carets: shape.carets,
+            direction,
+        }
     }
 
-    /// 段落折行：返回每行的 `(起始 span 索引, 文本)` 列表。
-    fn wrap(&self, spans: &[Span], per_line: usize) -> Vec<Vec<(usize, String)>> {
-        let mut lines: Vec<Vec<(usize, String)>> = Vec::new();
-        let mut cur: Vec<(usize, String)> = Vec::new();
-        let mut cur_len = 0usize;
-        for (i, span) in spans.iter().enumerate() {
-            let mut buf = String::new();
-            for ch in span.text.chars() {
-                if ch == '\n' || cur_len == per_line {
-                    if !buf.is_empty() {
-                        cur.push((i, std::mem::take(&mut buf)));
+    fn caret_x(&self, offset: usize) -> Option<f32> {
+        self.carets
+            .binary_search_by_key(&offset, |caret| caret.offset)
+            .ok()
+            .map(|index| self.carets[index].x)
+    }
+
+    fn width_between(&self, start: usize, end: usize) -> Option<f32> {
+        if start > end {
+            return None;
+        }
+        let start_x = self.caret_x(start)?;
+        let end_x = self.caret_x(end)?;
+        match self.direction? {
+            RunDirection::Ltr => Some((end_x - start_x).max(0.0)),
+            RunDirection::Rtl => Some((start_x - end_x).max(0.0)),
+        }
+    }
+}
+
+/// 一个同样式 run 的 shaped 探针。
+struct ParagraphRun {
+    end: usize,
+    text_start: usize,
+    shaped: Option<ShapedRunProbe>,
+}
+
+/// 一次段落折行期间的度量上下文。
+///
+/// 缓存只在本次 `wrap_paragraph` 内有效；调用方已经用块文本、样式、
+/// 可用宽度与 `StyledText::version` 决定是否重新进入这次排版。这样既不会
+/// 跨版本复用陈旧布局，也能把所有候选前缀的 shaping 从 O(prefixes) 降到
+/// O(runs)。shape 探针按 run 文本和 style 建立，绝不跨样式合并。
+struct ParagraphMeasure<'a> {
+    metrics: &'a dyn TextMetrics,
+    text: &'a str,
+    clusters: &'a [ClusterRef],
+    runs: Vec<ParagraphRun>,
+    run_of_cluster: Vec<usize>,
+}
+
+impl<'a> ParagraphMeasure<'a> {
+    fn new(metrics: &'a dyn TextMetrics, text: &'a str, clusters: &'a [ClusterRef]) -> Self {
+        let mut runs = Vec::new();
+        let mut run_of_cluster = vec![0usize; clusters.len()];
+        let mut start = 0usize;
+        while start < clusters.len() {
+            let style = clusters[start].style;
+            let direction = clusters[start].direction;
+            let mut end = start + 1;
+            while end < clusters.len()
+                && clusters[end].style == style
+                && clusters[end].direction == direction
+            {
+                end += 1;
+            }
+            let text_start = clusters[start].start;
+            let text_end = clusters[end - 1].end;
+            let text_style = style.to_text_style(Color::WHITE);
+            let shaped = metrics
+                .shaped_line_directional(&text[text_start..text_end], &text_style, direction)
+                .map(ShapedRunProbe::new);
+            for slot in &mut run_of_cluster[start..end] {
+                *slot = runs.len();
+            }
+            runs.push(ParagraphRun {
+                end,
+                text_start,
+                shaped,
+            });
+            start = end;
+        }
+        Self {
+            metrics,
+            text,
+            clusters,
+            runs,
+            run_of_cluster,
+        }
+    }
+
+    fn width(&self, start: usize, end: usize) -> f32 {
+        if start >= end {
+            return 0.0;
+        }
+        let mut cursor = start;
+        let mut total = 0.0;
+        while cursor < end {
+            let run = &self.runs[self.run_of_cluster[cursor]];
+            let segment_end = end.min(run.end);
+            let byte_start = self.clusters[cursor].start;
+            let byte_end = self.clusters[segment_end - 1].end;
+            let measured = run.shaped.as_ref().and_then(|shape| {
+                shape.width_between(byte_start - run.text_start, byte_end - run.text_start)
+            });
+            total += measured.unwrap_or_else(|| {
+                measure_range(self.metrics, self.text, self.clusters, cursor, segment_end)
+            });
+            cursor = segment_end;
+        }
+        total
+    }
+}
+
+/// 测量 `[start, end)` 的整行宽度：按有效样式切成 run，逐段测量。
+///
+/// 不按单字符累加——比例字体、kerning 与 shaping 下"字符宽度之和"不等于
+/// 实际推进；这里量与画的都是同一个 run 子串。
+fn measure_range(
+    metrics: &dyn TextMetrics,
+    text: &str,
+    clusters: &[ClusterRef],
+    start: usize,
+    end: usize,
+) -> f32 {
+    if start >= end {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    let mut index = start;
+    while index < end {
+        let style = clusters[index].style;
+        let direction = clusters[index].direction;
+        let run_start = clusters[index].start;
+        let mut run_end_index = index + 1;
+        while run_end_index < end
+            && clusters[run_end_index].style == style
+            && clusters[run_end_index].direction == direction
+        {
+            run_end_index += 1;
+        }
+        let run_end = clusters[run_end_index - 1].end;
+        total += measure_run(
+            metrics,
+            &text[run_start..run_end],
+            &style.to_text_style(Color::WHITE),
+            direction,
+        );
+        index = run_end_index;
+    }
+    total
+}
+
+/// 用指数探测 + 二分找本行能放下的最大前缀。
+///
+/// 复杂度按**行**而不是按整段：探测从 1 个簇开始倍增，超过宽度后只在
+/// `[最后一个能放下的长度, 第一个放不下的长度]` 里二分，不会每行重扫剩余全文。
+fn max_fitting_end(
+    measure: &dyn Fn(usize, usize) -> f32,
+    start: usize,
+    limit: usize,
+    max_width: f32,
+) -> usize {
+    debug_assert!(start < limit);
+    let mut best = start;
+    let mut step = 1usize;
+    let bad;
+    loop {
+        let end = start.saturating_add(step).min(limit);
+        if measure(start, end) <= max_width {
+            best = end;
+            if end == limit {
+                return limit;
+            }
+            let remaining = limit - start;
+            step = step.saturating_mul(2).min(remaining);
+        } else {
+            bad = end;
+            break;
+        }
+    }
+    if best == start {
+        // 单个字形簇都放不下：强制放一个，保证每轮都有进展。
+        return (start + 1).min(limit);
+    }
+    let mut lo = best;
+    let mut hi = bad;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if measure(start, mid) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.max(start + 1).min(limit)
+}
+
+/// 把簇下标区间转成有效样式 run。
+///
+/// 跨 span 的簇已经在上游选了首字符样式，这里只按**整簇**边界合并同样式
+/// 相邻簇；因此任何 run 都不会把一张簇切成两段。
+fn line_runs(clusters: &[ClusterRef], start: usize, end: usize) -> Vec<LineRun> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut runs: Vec<LineRun> = Vec::new();
+    let mut index = start;
+    while index < end {
+        let style = clusters[index].style;
+        let direction = clusters[index].direction;
+        let run_start = clusters[index].start;
+        let mut run_end_index = index + 1;
+        while run_end_index < end
+            && clusters[run_end_index].style == style
+            && clusters[run_end_index].direction == direction
+        {
+            run_end_index += 1;
+        }
+        runs.push(LineRun {
+            start: run_start,
+            end: clusters[run_end_index - 1].end,
+            style,
+            direction,
+        });
+        index = run_end_index;
+    }
+    runs
+}
+
+/// 把逻辑样式 run 排成实际绘制顺序。
+///
+/// 以整段逻辑文本的 Unicode Bidi 层级为准，再按**整簇**切分：
+/// - LTR 方向：连续簇从左到右；
+/// - RTL 方向：同一层级内的样式片段从逻辑末尾向逻辑开头绘制；
+/// - 样式变化只在簇边界拆 run，不会把组合记号/ZWJ 序列拆开。
+///
+/// 返回的区间仍指向整段文本；`start > end` 不会出现，RTL 只改变 run 的
+/// 数组顺序。宽度测量继续使用逻辑 `runs`，因此折行不受绘制重排影响。
+fn visual_line_runs(
+    text: &str,
+    runs: &[LineRun],
+    paragraph_level: unicode_bidi::Level,
+) -> Vec<LineRun> {
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return Vec::new();
+    };
+    if first.start >= last.end {
+        return Vec::new();
+    }
+
+    let line_start = first.start;
+    let line_end = last.end;
+    let line_text = &text[line_start..line_end];
+    // 折行后的视觉重排仍属于原段落：base direction 必须来自整段逻辑文本，
+    // 不能只看这一行首个强字符（RTL 段落的续行可能以拉丁/中性字符开头）。
+    let info = BidiInfo::new(line_text, Some(paragraph_level));
+    if !info.has_rtl() {
+        return runs.to_vec();
+    }
+    let Some(paragraph) = info.paragraphs.first() else {
+        return runs.to_vec();
+    };
+    let levels = info.reordered_levels(paragraph, 0..line_text.len());
+    let boundaries = y901_ui::cluster_boundaries(line_text);
+    if boundaries.len() < 2 {
+        return runs.to_vec();
+    }
+
+    // cluster 的样式由它起点所属的逻辑样式 run 决定。collect_clusters 已经
+    // 保证跨 span 的簇使用首字符样式，所以这里不会在簇内部换样式。
+    let mut meta = Vec::with_capacity(boundaries.len() - 1);
+    let mut run_index = 0usize;
+    for pair in boundaries.windows(2) {
+        let local_start = pair[0];
+        while run_index + 1 < runs.len() && line_start + local_start >= runs[run_index].end {
+            run_index += 1;
+        }
+        let style = runs[run_index].style;
+        meta.push((local_start, pair[1], style, levels[local_start]));
+    }
+
+    let cluster_levels: Vec<_> = meta.iter().map(|entry| entry.3).collect();
+    let visual_order = BidiInfo::reorder_visual(&cluster_levels);
+    let mut out = Vec::new();
+    let mut group: Option<(InlineStyle, unicode_bidi::Level, usize, usize, usize)> = None;
+
+    let flush =
+        |out: &mut Vec<LineRun>,
+         group: &mut Option<(InlineStyle, unicode_bidi::Level, usize, usize, usize)>| {
+            if let Some((style, level, first_cluster, last_cluster, _)) = group.take() {
+                out.push(LineRun {
+                    start: line_start + meta[first_cluster].0,
+                    end: line_start + meta[last_cluster].1,
+                    style,
+                    direction: direction_for_level(level),
+                });
+            }
+        };
+
+    for cluster_index in visual_order {
+        let (_, _, style, level) = meta[cluster_index];
+        let can_extend = group.is_some_and(
+            |(group_style, group_level, min_index, max_index, last_index)| {
+                style == group_style
+                    && level == group_level
+                    && if level.is_rtl() {
+                        cluster_index + 1 == last_index
+                    } else {
+                        cluster_index == last_index + 1
                     }
-                    lines.push(std::mem::take(&mut cur));
-                    cur_len = 0;
-                    if ch == '\n' {
-                        continue;
-                    }
+                    && min_index <= max_index
+            },
+        );
+        if can_extend {
+            let (_, _, min_index, max_index, _) = group.expect("checked above");
+            group = Some((
+                style,
+                level,
+                min_index.min(cluster_index),
+                max_index.max(cluster_index),
+                cluster_index,
+            ));
+        } else {
+            flush(&mut out, &mut group);
+            group = Some((style, level, cluster_index, cluster_index, cluster_index));
+        }
+    }
+    flush(&mut out, &mut group);
+
+    if out.is_empty() {
+        runs.to_vec()
+    } else {
+        out
+    }
+}
+
+/// 取一个 cluster 对应的原文切片（跨 span 索引时也保持零拷贝）。
+fn cluster_text<'a>(text: &'a str, clusters: &[ClusterRef], index: usize) -> &'a str {
+    let cluster = clusters[index];
+    &text[cluster.start..cluster.end]
+}
+
+/// 段落折行的唯一实现；`measure` / `measure_last` 缓存结果，`render` 消费缓存。
+fn wrap_paragraph(
+    metrics: &dyn TextMetrics,
+    spans: &[Span],
+    max_width: f32,
+) -> (String, Vec<WrappedLine>) {
+    let (paragraph_text, clusters) = collect_clusters(spans);
+    if clusters.is_empty() {
+        return (paragraph_text, vec![WrappedLine::default()]);
+    }
+    let measure = ParagraphMeasure::new(metrics, &paragraph_text, &clusters);
+    let measure_range = |start, end| measure.width(start, end);
+    let paragraph_bidi = BidiInfo::new(&paragraph_text, None);
+    let paragraph_has_rtl = paragraph_bidi.has_rtl();
+    let paragraph_levels: Vec<_> = paragraph_bidi
+        .paragraphs
+        .iter()
+        .map(|paragraph| (paragraph.range.clone(), paragraph.level))
+        .collect();
+    let mut lines = Vec::new();
+    let newlines: Vec<usize> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cluster)| cluster.is_newline.then_some(index))
+        .collect();
+    let mut newline_cursor = 0usize;
+    let mut start = 0usize;
+    while start < clusters.len() {
+        let line_start = start;
+        if clusters[line_start].is_newline {
+            lines.push(WrappedLine::default());
+            start += 1;
+            continue;
+        }
+        while newline_cursor < newlines.len() && newlines[newline_cursor] < line_start {
+            newline_cursor += 1;
+        }
+        let limit = newlines
+            .get(newline_cursor)
+            .copied()
+            .unwrap_or(clusters.len());
+        let max_end = max_fitting_end(&measure_range, line_start, limit, max_width);
+        let mut end = max_end;
+        if end < limit {
+            // 优先在空格后断行；行首缩进不单独成行。
+            let first_non_space = clusters[line_start..max_end]
+                .iter()
+                .position(|cluster| !cluster.is_space)
+                .unwrap_or(max_end - line_start);
+            let search_start = line_start + first_non_space;
+            if search_start < max_end {
+                if let Some(offset) = clusters[search_start..max_end]
+                    .iter()
+                    .rposition(|cluster| cluster.is_space)
+                {
+                    end = search_start + offset + 1;
                 }
-                buf.push(ch);
-                cur_len += 1;
-            }
-            if !buf.is_empty() {
-                cur.push((i, buf));
             }
         }
-        if !cur.is_empty() || lines.is_empty() {
-            lines.push(cur);
+        // 避头尾：切点必须落在合法的 cluster 边界上，最多前后挪一格。
+        // 这里用 cluster 下标而不是字节偏移，span 边界不会因为一张 span 被劈开。
+        if end < limit {
+            end = y901_ui::wrap::adjust_kinsoku_boundary(
+                line_start,
+                end,
+                limit,
+                |index| {
+                    y901_ui::wrap::is_line_start_forbidden(cluster_text(
+                        &paragraph_text,
+                        &clusters,
+                        index,
+                    ))
+                },
+                |index| {
+                    y901_ui::wrap::is_line_end_forbidden(cluster_text(
+                        &paragraph_text,
+                        &clusters,
+                        index,
+                    ))
+                },
+            );
         }
-        lines
+        let runs = line_runs(&clusters, line_start, end);
+        let visual_runs = if paragraph_has_rtl {
+            let paragraph_level = paragraph_levels
+                .iter()
+                .rev()
+                .find(|(range, _)| range.start <= line_start)
+                .map(|(_, level)| *level)
+                .unwrap_or_else(unicode_bidi::Level::ltr);
+            visual_line_runs(&paragraph_text, &runs, paragraph_level)
+        } else {
+            runs.clone()
+        };
+        lines.push(WrappedLine { runs, visual_runs });
+        if end == limit && limit < clusters.len() {
+            // 显式换行后的行首空白是缩进，必须保留。
+            start = limit + 1;
+            newline_cursor += 1;
+        } else {
+            // 自动折行把断点空白留在上一行或丢弃；下一行不以空白开头。
+            start = end;
+            if end < limit {
+                while start < clusters.len() && clusters[start].is_space {
+                    start += 1;
+                }
+            }
+        }
+        if start <= line_start {
+            // 防御：`max_fitting_end` 至少前进一个簇，这里避免任何死循环。
+            start = line_start + 1;
+        }
+    }
+    // `y901_ui::wrap` / TextArea 的 split('\n') 语义：末尾换行后还有一个
+    // 空行。循环已经把前面的换行消费成空 WrappedLine，但最后一行的空行
+    // 没有“下一个内容”的机会，需要在这里补齐。
+    if paragraph_text.ends_with('\n') {
+        lines.push(WrappedLine::default());
+    }
+    if lines.is_empty() {
+        lines.push(WrappedLine::default());
+    }
+    (paragraph_text, lines)
+}
+
+/// 绘制一个已排好的段落。
+fn draw_paragraph(
+    ctx: &mut dyn RenderCtx,
+    paragraph: &ParagraphLayout,
+    x: f32,
+    top: f32,
+    fg: Color,
+    fallback_line_h: f32,
+) {
+    let mut line_y = top;
+    for (line_index, line) in paragraph.lines.iter().enumerate() {
+        let mut pen_x = x;
+        for run in &line.visual_runs {
+            let style = run.style.to_text_style(fg);
+            let text = &paragraph.text[run.start..run.end];
+            pen_x +=
+                ctx.draw_text_directional(Pos::new(pen_x, line_y), text, &style, run.direction);
+        }
+        line_y += paragraph
+            .heights
+            .get(line_index)
+            .copied()
+            .unwrap_or(fallback_line_h);
     }
 }
 
@@ -401,27 +1072,28 @@ impl Widget for StyledText {
     ) -> Size {
         let width = c.max.w;
         let line_h = metrics.line_height(&TextStyle::default());
-        let per_line = self.chars_per_line(metrics, width);
+        let wrap_width = self.wrap_width(width);
         self.ink_margin = Self::max_span_margin(metrics, &self.blocks);
         self.layout.clear();
         let mut y = self.pad;
         for block in &self.blocks {
-            let h = match block {
+            let block_layout = match block {
                 Block::Paragraph(spans) => {
-                    let lines = self.wrap(spans, per_line);
-                    let hs = Self::compute_line_heights(metrics, spans, &lines, line_h);
-                    if hs.is_empty() {
-                        line_h
-                    } else {
-                        hs.iter().sum()
+                    let paragraph = Self::layout_paragraph(metrics, spans, wrap_width, line_h);
+                    BlockLayout {
+                        y,
+                        h: paragraph.height,
+                        paragraph: Some(paragraph),
                     }
                 }
-                Block::Code { lines, .. } => {
-                    lines.len().max(1) as f32 * line_h + self.code_pad * 2.0
-                }
+                Block::Code { lines, .. } => BlockLayout {
+                    y,
+                    h: lines.len().max(1) as f32 * line_h + self.code_pad * 2.0,
+                    paragraph: None,
+                },
             };
-            self.layout.push((y, h));
-            y += h;
+            y += block_layout.h;
+            self.layout.push(block_layout);
         }
         self.content_h = y + self.pad;
         c.constrain(Size::new(width, self.content_h))
@@ -467,7 +1139,7 @@ impl Widget for StyledText {
         // 文字就与背景同色 → "代码画了但屏幕没字"。
         let fg = theme.style(y901_ui::Role::TEXT, y901_ui::State::Normal).fg;
         let line_h = ctx.line_height(&TextStyle::default());
-        let per_line = self.chars_per_line(ctx, self.rect.w);
+        let wrap_width = self.wrap_width(self.rect.w);
         let code_bg = self.code_bg.unwrap_or_else(|| {
             theme
                 .style(y901_ui::Role::PANEL, y901_ui::State::Hovered)
@@ -475,24 +1147,20 @@ impl Widget for StyledText {
         });
 
         for (bi, block) in self.blocks.iter().enumerate() {
-            let Some((by, bh)) = self.layout.get(bi).copied() else {
+            let Some(block_layout) = self.layout.get(bi) else {
                 continue;
             };
-            let top = self.rect.y + by;
+            let top = self.rect.y + block_layout.y;
+            let bh = block_layout.h;
             match block {
                 Block::Paragraph(spans) => {
-                    let lines = self.wrap(spans, per_line);
-                    // **与 measure 同源**：逐行行高，累加偏移（不是 `li * line_h`）。
-                    let hs = Self::compute_line_heights(ctx, spans, &lines, line_h);
-                    let mut line_y = top;
-                    for (li, run) in lines.iter().enumerate() {
-                        let mut x = self.rect.x + self.pad;
-                        for (si, text) in run {
-                            let style = spans[*si].style.to_text_style(fg);
-                            x += ctx.draw_text(Pos::new(x, line_y), text, &style);
-                        }
-                        // 行高不足（数组越界）时回退到基准行高。
-                        line_y += hs.get(li).copied().unwrap_or(line_h);
+                    if let Some(paragraph) = &block_layout.paragraph {
+                        draw_paragraph(ctx, paragraph, self.rect.x + self.pad, top, fg, line_h);
+                    } else {
+                        // 正常情况下 measure 一定缓存了折行结果；只有外部直接
+                        // 构造/跳过 measure 时才走这里，仍用同一纯函数兜底。
+                        let paragraph = Self::layout_paragraph(ctx, spans, wrap_width, line_h);
+                        draw_paragraph(ctx, &paragraph, self.rect.x + self.pad, top, fg, line_h);
                     }
                 }
                 Block::Code { lines, .. } => {
@@ -550,3 +1218,77 @@ impl Widget for StyledText {
 /// 为什么留着：它只是一个 `pub type`，不会带来任何行为差异；
 /// 删掉它会让使用方的代码在升级时突然断裂，而改个名字并不值得那个代价。
 pub type RichText = StyledText;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    use y901_ui::{Size, TextCaret};
+
+    struct CountingRuns {
+        shaped_calls: Cell<usize>,
+    }
+
+    impl CountingRuns {
+        fn new() -> Self {
+            Self {
+                shaped_calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl TextMetrics for CountingRuns {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn shaped_line(
+            &self,
+            text: &str,
+            _style: &TextStyle,
+        ) -> Option<y901_ui::ShapedLineMetrics> {
+            if text.is_empty() {
+                return None;
+            }
+            self.shaped_calls.set(self.shaped_calls.get() + 1);
+            let width = text.chars().count() as f32 * 8.0;
+            let carets = y901_ui::cluster_boundaries(text)
+                .into_iter()
+                .map(|offset| TextCaret {
+                    offset,
+                    x: width - text[..offset].chars().count() as f32 * 8.0,
+                })
+                .collect();
+            Some(y901_ui::ShapedLineMetrics { width, carets })
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn rtl_wrap_reuses_one_run_probe_for_all_candidates() {
+        let metrics = CountingRuns::new();
+        let text = "مرحبا".repeat(128);
+        let (_paragraph, lines) = wrap_paragraph(&metrics, &[Span::new(&text)], 80.0);
+
+        assert!(lines.len() > 1);
+        let rejoined: String = lines
+            .iter()
+            .flat_map(|line| line.runs.iter())
+            .map(|run| &text[run.start..run.end])
+            .collect();
+        assert_eq!(rejoined, text, "折行不能丢失或重复文本");
+        assert!(
+            metrics.shaped_calls.get() <= 2,
+            "单 run 段落应只做一次 full-run probe，实际 {} 次",
+            metrics.shaped_calls.get()
+        );
+    }
+}

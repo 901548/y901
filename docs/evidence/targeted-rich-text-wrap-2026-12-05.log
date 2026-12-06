@@ -1,0 +1,27 @@
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.74s
+     Running tests\rich_text_wrap.rs (target\debug\deps\rich_text_wrap-cc65ef61a13084df.exe)
+
+running 19 tests
+test adjacent_spans_with_the_same_style_are_drawn_as_one_run ... ok
+test paired_cjk_punctuation_does_not_stick_to_line_edges ... ok
+test prefers_shaped_width_over_measure_text_width ... ok
+test preserves_explicit_newlines_and_blank_lines ... ok
+test measure_last_keeps_the_same_wrapped_height ... ok
+test never_splits_a_grapheme_cluster ... ok
+test short_unstyled_text_keeps_the_one_line_baseline ... ok
+test trailing_newline_adds_an_empty_line ... ok
+test wraps_by_measured_width_not_char_count ... ok
+test cross_span_combining_cluster_is_measured_as_one_shaped_run ... ok
+test cross_span_combining_cluster_is_not_a_wrap_point ... ok
+test cross_span_zwj_cluster_is_measured_and_drawn_as_one_run ... ok
+test one_long_line_is_measured_in_linear_bytes ... ok
+test cross_span_zwj_emoji_is_not_a_wrap_point_or_seam ... ok
+test keeps_span_boundaries_when_a_line_crosses_styles ... ok
+test kinsoku_keeps_closing_punctuation_off_line_start_across_spans ... ok
+test kinsoku_measure_and_render_agree_and_lose_no_text ... ok
+test real_soft_backend_wraps_wide_text ... ok
+test long_text_does_not_rescan_the_whole_remaining_prefix ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

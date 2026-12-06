@@ -10,7 +10,7 @@
 //!（本文件 = 开启；`render_stats_x11_disabled.rs` = 关闭），避免并行用例互相污染。
 //!
 //! 没有 X server 的环境（Xvfb 之外的 CI）按仓库既有惯例**留痕跳过**：写
-//! `target/skip-count.txt` + stderr，不 panic、不静默 return。
+//! `target/skip-count.txt` + stderr；marker 写失败会让测试失败，不静默 return。
 //!
 //! 需要钉住的四件事：
 //! 1. 可测阶段真的被测量了：`render_prepare` / `cpu_raster` / `pixel_copy` / `upload`；
@@ -45,13 +45,13 @@ fn skip(reason: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
-        let _ = writeln!(f, "0\trender_stats_x11\t{reason}");
-    }
+        .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+    writeln!(f, "0\trender_stats_x11\t{reason}")
+        .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
     eprintln!("[stats-x11] 跳过：{reason}");
 }
 

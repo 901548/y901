@@ -1,10 +1,11 @@
 //! dispatch 路径的分配计数基准（审查 #18 的 tree.rs 候选）。
 //!
-//! **必须单线程**：计数器是进程全局的，并行跑会把别的用例的分配也算进来。
+//! **并行安全**：计数器是线程局部的，`--include-ignored` 并行跑时别的用例
+//! 的分配不会记到本用例头上；任意 `--test-threads` 都可复现。
 //!
 //! 跑法：
 //! ```text
-//! cargo test -p y901-ui --release --test perf_dispatch_alloc -- --ignored --nocapture --test-threads=1
+//! cargo test -p y901-ui --release --test perf_dispatch_alloc -- --ignored --nocapture
 //! ```
 //!
 //! 回答一个问题：**一次事件派发（dispatch）分配多少次？** 其中多少来自
@@ -14,22 +15,27 @@
 //! 计数分配器没有采样误差、可复现，且不需要符号化堆栈。
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+// 线程局部计数器：每个 libtest 用例跑在自己的线程上，测量窗口只统计当前
+// 线程的分配，避免并行时把别的用例或测试框架的分配算进来。
+// `const` 初始化不分配（避免 GlobalAlloc 重入）；`try_with` 兼容 TLS 销毁期。
+thread_local! {
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
         System.alloc(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
         System.realloc(ptr, layout, new_size)
     }
 }
@@ -38,7 +44,7 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 fn take_allocs() -> usize {
-    ALLOCS.swap(0, Ordering::Relaxed)
+    ALLOCS.with(|c| c.replace(0))
 }
 
 use y901_ui::{
@@ -142,6 +148,38 @@ fn dispatch_allocs_per_event() {
     assert!(
         total < N,
         "键盘 dispatch 分配次数应保持低水位，实测 {total} 次 / {N} 事件"
+    );
+}
+
+#[test]
+fn disabled_debug_trace_does_not_allocate_on_dispatch() {
+    let mut tree = UiTree::new(flat(100));
+    tree.layout(Size::new(400.0, 400.0), &Mono);
+    let ev = UiEvent::MouseMove {
+        pos: y901_ui::Pos::new(395.0, 395.0),
+    };
+    for _ in 0..20 {
+        let _ = tree.dispatch(&ev);
+    }
+    assert!(!tree.debug_trace_enabled());
+
+    let _ = take_allocs();
+    const N: usize = 1000;
+    for _ in 0..N {
+        let _ = tree.dispatch(&ev);
+    }
+    let total = take_allocs();
+    assert_eq!(
+        total, 0,
+        "关闭 debug trace 时 dispatch 热路径必须零分配，实测 {total} 次 / {N} 事件"
+    );
+
+    let trace_before = tree.debug_trace_json();
+    let _ = tree.dispatch(&ev);
+    assert_eq!(
+        trace_before,
+        tree.debug_trace_json(),
+        "关闭状态下 dispatch 不得增长 trace"
     );
 }
 

@@ -41,9 +41,13 @@ fn runtime_idles_when_nothing_to_do() {
         .find("let busy =")
         .or_else(|| common.find("let wait_ms"))
         .expect("run_loop 必须计算 wait_ms");
-    // 取足够长的片段：如今 wait_ms 由 tick_due_ms（帧预算与
-    // Tick 到期时间的较小值）计算，比原来多几行。
-    let wait_expr = &common[wait_start..(wait_start + 900).min(common.len())];
+    // 用下一处 wait_events 调用作为边界，而不是固定字节窗口：
+    // 中文注释和 debug-pending 分支会让固定窗口在无代码变化时意外截断。
+    let wait_end = common[wait_start..]
+        .find("let Some(raws) = window.wait_events(wait_ms)")
+        .map(|offset| wait_start + offset)
+        .unwrap_or(common.len());
+    let wait_expr = &common[wait_start..wait_end];
     assert!(
         wait_expr.contains("was_busy"),
         "wait_ms 的计算必须参考 was_busy（忙时不睡），实测片段：{wait_expr}"

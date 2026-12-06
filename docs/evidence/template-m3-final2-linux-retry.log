@@ -1,0 +1,289 @@
+[template] native host check
+    Checking y901-widgets v0.11.0 (/mnt/f/Y901/crates/y901-widgets)
+    Checking y901-backend-x11 v0.11.0 (/mnt/f/Y901/crates/y901-backend-x11)
+error[E0599]: no method named `drop_native_popup_surface` found for mutable reference `&mut X11Window` in the current scope
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1754:22
+     |
+1754 |                 self.drop_native_popup_surface();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+help: there is a method `drop_all_native_popup_surfaces` with a similar name
+     |
+1754 -                 self.drop_native_popup_surface();
+1754 +                 self.drop_all_native_popup_surfaces();
+     |
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1987:18
+     |
+1987 |             self.popup_surface.is_some() || matches!(popup_plan, NativePopupPlan::Top { .. });
+     |                  ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+1987 |             self.popup_surfaces.is_some() || matches!(popup_plan, NativePopupPlan::Top { .. });
+     |                               +
+
+error[E0599]: no variant named `Top` found for enum `NativePopupPlan`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1987:83
+     |
+  34 | enum NativePopupPlan {
+     | -------------------- variant `Top` not found here
+...
+1987 |             self.popup_surface.is_some() || matches!(popup_plan, NativePopupPlan::Top { .. });
+     |                                                                                   ^^^ variant not found in `NativePopupPlan`
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1989:14
+     |
+1989 |             .popup_surface
+     |              ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+1989 |             .popup_surfaces
+     |                           +
+
+error[E0308]: mismatched types
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1997:46
+     |
+1997 |                 self.sync_native_popup(tree, popup_plan, popup_repaint);
+     |                      -----------------       ^^^^^^^^^^ expected `&NativePopupFrame`, found `NativePopupPlan`
+     |                      |
+     |                      arguments to this method are incorrect
+     |
+note: method defined here
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1351:8
+     |
+1351 |     fn sync_native_popup(
+     |        ^^^^^^^^^^^^^^^^^
+...
+1354 |         frame: &NativePopupFrame,
+     |         ------------------------
+
+error[E0308]: mismatched types
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2006:50
+     |
+2006 |                     self.sync_native_popup(tree, popup_plan, true);
+     |                          -----------------       ^^^^^^^^^^ expected `&NativePopupFrame`, found `NativePopupPlan`
+     |                          |
+     |                          arguments to this method are incorrect
+     |
+note: method defined here
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1351:8
+     |
+1351 |     fn sync_native_popup(
+     |        ^^^^^^^^^^^^^^^^^
+...
+1354 |         frame: &NativePopupFrame,
+     |         ------------------------
+
+error[E0308]: mismatched types
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2025:42
+     |
+2025 |             self.sync_native_popup(tree, popup_plan, true);
+     |                  -----------------       ^^^^^^^^^^ expected `&NativePopupFrame`, found `NativePopupPlan`
+     |                  |
+     |                  arguments to this method are incorrect
+     |
+note: method defined here
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1351:8
+     |
+1351 |     fn sync_native_popup(
+     |        ^^^^^^^^^^^^^^^^^
+...
+1354 |         frame: &NativePopupFrame,
+     |         ------------------------
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2679:30
+     |
+2679 |         let Some(wid) = self.popup_surface.as_ref().map(NativePopupSurface::wid) else {
+     |                              ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+2679 |         let Some(wid) = self.popup_surfaces.as_ref().map(NativePopupSurface::wid) else {
+     |                                           +
+
+error[E0609]: no field `popup_surface` on type `&X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2706:14
+     |
+2706 |         self.popup_surface.as_ref().map(|_| self.popup_cursor_now)
+     |              ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+2706 |         self.popup_surfaces.as_ref().map(|_| self.popup_cursor_now)
+     |                           +
+
+error[E0609]: no field `popup_surface` on type `&X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2712:14
+     |
+2712 |         self.popup_surface.as_ref().and(self.popup_cursor_applied)
+     |              ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+2712 |         self.popup_surfaces.as_ref().and(self.popup_cursor_applied)
+     |                           +
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2895:43
+     |
+2895 |                     let popup_poll = self.popup_surface.as_mut().map(NativePopupSurface::poll);
+     |                                           ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+2895 |                     let popup_poll = self.popup_surfaces.as_mut().map(NativePopupSurface::poll);
+     |                                                        +
+
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2927:45
+     |
+2927 | ...                   if self.retire_native_popup_surface(identity, true) {
+     |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ -------- argument #1 of type `&str` is missing
+     |
+note: method defined here
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1601:8
+     |
+1601 |     fn retire_native_popup_surface(
+     |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+1602 |         &mut self,
+1603 |         id: &str,
+     |         --------
+help: provide the argument
+     |
+2927 |                                     if self.retire_native_popup_surface(/* &str */, identity, true) {
+     |                                                                         +++++++++++
+
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:2958:41
+     |
+2958 | ...                   if self.retire_native_popup_surface(failure.identity, false) {
+     |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^                   ----- argument #2 of type `NativePopupSurfaceIdentity` is missing
+     |
+note: method defined here
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:1601:8
+     |
+1601 |     fn retire_native_popup_surface(
+     |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+1604 |         identity: NativePopupSurfaceIdentity,
+     |         ------------------------------------
+help: provide the argument
+     |
+2958 |                                 if self.retire_native_popup_surface(failure.identity, /* NativePopupSurfaceIdentity */, false) {
+     |                                                                                       +++++++++++++++++++++++++++++++++
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3088:31
+     |
+3088 |         let wait_ms = if self.popup_surface.is_some() {
+     |                               ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+3088 |         let wait_ms = if self.popup_surfaces.is_some() {
+     |                                            +
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3191:37
+     |
+3191 |         if let Some(surface) = self.popup_surface.as_mut() {
+     |                                     ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+3191 |         if let Some(surface) = self.popup_surfaces.as_mut() {
+     |                                                  +
+
+error[E0282]: type annotations needed
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3192:13
+     |
+3192 |             surface.set_theme(theme)?;
+     |             ^^^^^^^ cannot infer type
+
+error[E0599]: no variant named `Top` found for enum `NativePopupPlan`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3222:30
+     |
+  34 | enum NativePopupPlan {
+     | -------------------- variant `Top` not found here
+...
+3222 |             NativePopupPlan::Top { id, .. } => Some(id.clone()),
+     |                              ^^^ variant not found in `NativePopupPlan`
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3237:14
+     |
+3237 |             .popup_surface
+     |              ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+3237 |             .popup_surfaces
+     |                           +
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3251:22
+     |
+3251 |                 self.popup_surface.as_ref().and_then(|surface| {
+     |                      ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+3251 |                 self.popup_surfaces.as_ref().and_then(|surface| {
+     |                                   +
+
+error[E0282]: type annotations needed
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3251:55
+     |
+3251 |                 self.popup_surface.as_ref().and_then(|surface| {
+     |                                                       ^^^^^^^
+3252 |                     let generation = self.popup_applied_generation?;
+3253 |                     (self.popup_applied_id.as_deref() == Some(surface.id()))
+     |                                                               ------- type must be known at this point
+     |
+help: consider giving this closure parameter an explicit type
+     |
+3251 |                 self.popup_surface.as_ref().and_then(|surface: /* Type */| {
+     |                                                              ++++++++++++
+
+error[E0282]: type annotations needed for `(_, _)`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3259:23
+     |
+3259 |                 .map(|(id, generation)| (id.as_str(), *generation));
+     |                       ^^^^^^^^^^^^^^^^   -- type must be known at this point
+     |
+help: consider giving this closure parameter an explicit type, where the placeholders `_` are specified
+     |
+3259 |                 .map(|(id, generation): (_, _)| (id.as_str(), *generation));
+     |                                       ++++++++
+
+error[E0609]: no field `popup_surface` on type `&mut X11Window`
+    --> /mnt/f/Y901/crates/y901-backend-x11/src/window.rs:3304:21
+     |
+3304 |             if self.popup_surface.is_some() && popup_needs_apply {
+     |                     ^^^^^^^^^^^^^ unknown field
+     |
+help: a field with a similar name exists
+     |
+3304 |             if self.popup_surfaces.is_some() && popup_needs_apply {
+     |                                  +
+
+warning: variable does not need to be mutable
+   --> /mnt/f/Y901/crates/y901-backend-x11/src/popup_surface.rs:297:13
+    |
+297 |         let mut surface = Self {
+    |             ----^^^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+Some errors have detailed explanations: E0061, E0282, E0308, E0599, E0609.
+For more information about an error, try `rustc --explain E0061`.
+warning: `y901-backend-x11` (lib) generated 1 warning
+error: could not compile `y901-backend-x11` (lib) due to 22 previous errors; 1 warning emitted
+warning: build failed, waiting for other jobs to finish...

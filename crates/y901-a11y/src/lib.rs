@@ -44,11 +44,13 @@ pub use accesskit;
 
 use std::collections::HashMap;
 
-use accesskit::{Action, ActionData, Node, NodeId, Role, Toggled, TreeInfo, TreeUpdate};
+use accesskit::{
+    Action, ActionData, ActionRequest, Node, NodeId, Role, Toggled, TreeInfo, TreeUpdate,
+};
 use aria::SENSITIVE_VALUE_PLACEHOLDER;
 pub use aria::{aria_role, to_aria_tree, AriaNode};
 pub use platform::{NodeIdMap, PlatformBridge};
-use y901_ui::{LiveRegion, NodeInfo, Semantics, UiEvent};
+use y901_ui::{LiveRegion, NodeInfo, Semantics, UiEvent, UiTree};
 
 /// AccessKit 动作回派给 Y901 后的处理方式。
 ///
@@ -96,6 +98,162 @@ pub fn route_action(action: Action, data: Option<&ActionData>) -> Option<A11yDis
         },
         _ => None,
     }
+}
+
+/// 一次 AccessKit 动作回派的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum A11yActionOutcome {
+    /// 动作已在当前 `UiTree` 上执行。
+    Applied,
+    /// 目标节点仍存在，但没有处理该动作。
+    Ignored,
+    /// 最近一次映射仍有记录，但节点已从当前树中删除。
+    NodeGone,
+    /// AccessKit 动作没有对应的 Y901 动作。
+    Unsupported,
+}
+
+/// 在主线程把一个 AccessKit 动作回派给当前 `UiTree`。
+///
+/// `map` 必须是**最近一次推送给该 UIA 根**的映射。函数先反查 Y901 id，
+/// 再用 [`UiTree::a11y_focus_target`] 确认节点仍在主树、打开浮层或虚拟子节点
+/// 中，避免异步动作落到已删除节点或相邻节点上。
+///
+/// Focus / Blur 走 [`UiTree::set_focus`]；其余动作经 [`route_action`] 转换后走
+/// [`UiTree::dispatch_to`]。平台动作队列可以来自工作线程，但本函数只能在拥有
+/// `UiTree` 的主线程调用。
+pub fn dispatch_action_request(
+    tree: &mut UiTree,
+    map: &NodeIdMap,
+    request: &ActionRequest,
+) -> A11yActionOutcome {
+    let Some(y901_id) = map.y901_of(request.target_node) else {
+        return A11yActionOutcome::NodeGone;
+    };
+    let Some(focus_target) = tree.a11y_focus_target(y901_id) else {
+        return A11yActionOutcome::NodeGone;
+    };
+
+    match route_action(request.action, request.data.as_ref()) {
+        Some(A11yDispatch::Focus) => {
+            tree.set_focus(Some(focus_target));
+            A11yActionOutcome::Applied
+        }
+        Some(A11yDispatch::Blur) => {
+            if tree.focus() == Some(focus_target.as_str()) {
+                tree.set_focus(None);
+            }
+            A11yActionOutcome::Applied
+        }
+        Some(A11yDispatch::Event(event)) => {
+            if tree.dispatch_to(y901_id, &event).is_handled() {
+                A11yActionOutcome::Applied
+            } else {
+                A11yActionOutcome::Ignored
+            }
+        }
+        None => A11yActionOutcome::Unsupported,
+    }
+}
+
+/// 从整窗快照中拆出**直接挂在根下的**原生弹层子树。
+///
+/// `UiTree::snapshot()` 按绘制顺序把打开浮层追加到 `root.children` 末尾。
+/// 原生弹层需要各自成为独立 UIA 根，因此这里按 id 把这些直接子节点取走；
+/// 返回的主树保留所有未列出的节点，包括窗口内 Overlay 浮层。
+///
+/// 只匹配根的直接子节点，不会误删业务树里同名的深层节点。返回的弹层顺序
+/// 与快照一致；找不到的 id 会被忽略。
+pub fn split_root_popup_subtrees(
+    mut root: NodeInfo,
+    native_popup_ids: &[String],
+) -> (NodeInfo, Vec<NodeInfo>) {
+    use std::collections::HashSet;
+
+    if native_popup_ids.is_empty() {
+        return (root, Vec::new());
+    }
+    let ids: HashSet<&str> = native_popup_ids.iter().map(String::as_str).collect();
+    let mut popups = Vec::new();
+    root.children.retain(|child| {
+        if ids.contains(child.id.as_str()) {
+            popups.push(child.clone());
+            false
+        } else {
+            true
+        }
+    });
+    (root, popups)
+}
+
+/// 把一棵原生弹层子树从父窗口坐标重定位到弹层表面坐标。
+///
+/// `origin` 是弹层表面在父窗口客户区中的矩形。函数只平移每个节点的 `rect`，
+/// 不改 id、语义、焦点或子节点顺序。调用方随后应把同一棵子树交给
+/// [`to_tree_update_with_map`]；平台适配器会再按自己的窗口客户区屏幕原点补偿，
+/// 因此喂给 AccessKit 的 bounds 必须是 surface-local，不能再带父窗口偏移。
+///
+/// 该函数是事务式的：先复制整棵子树并验证所有结果坐标都是有限值，成功后才
+/// 写回。`origin` 的宽高必须为正且有限；任一节点坐标非有限或平移溢出时返回
+/// `false`，原树保持不变，调用方应放弃本次无障碍更新（fail closed）。
+pub fn rebase_subtree_to_surface(root: &mut NodeInfo, origin: y901_ui::Rect) -> bool {
+    let valid_origin = origin.x.is_finite()
+        && origin.y.is_finite()
+        && origin.w.is_finite()
+        && origin.h.is_finite()
+        && origin.w > 0.0
+        && origin.h > 0.0;
+    if !valid_origin {
+        return false;
+    }
+
+    let mut staged = root.clone();
+    if !rebase_subtree_in_place(&mut staged, origin.x, origin.y) {
+        return false;
+    }
+    *root = staged;
+    true
+}
+
+fn rebase_subtree_in_place(node: &mut NodeInfo, origin_x: f32, origin_y: f32) -> bool {
+    if !node.rect.x.is_finite()
+        || !node.rect.y.is_finite()
+        || !node.rect.w.is_finite()
+        || !node.rect.h.is_finite()
+    {
+        return false;
+    }
+    let x = node.rect.x - origin_x;
+    let y = node.rect.y - origin_y;
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    node.rect.x = x;
+    node.rect.y = y;
+    node.children
+        .iter_mut()
+        .all(|child| rebase_subtree_in_place(child, origin_x, origin_y))
+}
+
+/// 给一棵没有名称的 UIA 根补上固定回退名称。
+///
+/// 只在根已有非空 label 时保持原样。调用方应传入稳定、可读且**不拼接用户输入**
+/// 的固定文字。返回是否写入。
+pub fn ensure_update_root_label(update: &mut TreeUpdate, fallback: &str) -> bool {
+    if fallback.is_empty() {
+        return false;
+    }
+    let Some(root_id) = update.tree.as_ref().map(|tree| tree.root) else {
+        return false;
+    };
+    let Some((_, root)) = update.nodes.iter_mut().find(|(id, _)| *id == root_id) else {
+        return false;
+    };
+    if root.label().is_some_and(|label| !label.is_empty()) {
+        return false;
+    }
+    root.set_label(fallback.to_string());
+    true
 }
 
 /// 把 Y901 的角色名翻译成 AccessKit 的角色。
@@ -328,7 +486,11 @@ fn convert(
         node.set_label(sem.label.clone());
     }
     if !sem.description.is_empty() {
-        node.set_description(sem.description.clone());
+        if sem.sensitive {
+            node.set_description(SENSITIVE_VALUE_PLACEHOLDER.to_string());
+        } else {
+            node.set_description(sem.description.clone());
+        }
     }
     apply_state(sem, &mut node);
     map_actions(sem, &mut node);
@@ -894,6 +1056,243 @@ mod tests {
     }
 
     #[test]
+    fn native_popup_split_removes_only_the_matching_root_subtree() {
+        let mut root = node("window", "window");
+        root.children.push(node("save-btn", "button"));
+        let mut overlay = node("overlay", "panel");
+        overlay.children.push(node("overlay-item", "list_item"));
+        root.children.push(overlay);
+        let mut menu = node("menu", "menu");
+        menu.children.push(node("menu#item0", "menu_item"));
+        root.children.push(menu);
+
+        let (main, popups) = split_root_popup_subtrees(root, &["menu".to_string()]);
+        assert!(main.find("window").is_some());
+        assert!(main.find("save-btn").is_some());
+        assert!(
+            main.find("overlay").is_some(),
+            "非原生/窗口内 Overlay 必须留在主树"
+        );
+        assert!(main.find("menu").is_none(), "主树不得重复原生弹层根");
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].id, "menu");
+        assert!(popups[0].find("menu#item0").is_some());
+        assert!(popups[0].find("save-btn").is_none());
+
+        let (update, map) = to_tree_update_with_map(popups[0].clone());
+        assert_eq!(update.nodes.len(), 2, "弹层根只含菜单和菜单项");
+        assert!(map.accesskit_of("menu").is_some());
+        assert!(map.accesskit_of("menu#item0").is_some());
+        assert!(map.accesskit_of("window").is_none());
+        assert!(map.accesskit_of("save-btn").is_none());
+        assert!(map.accesskit_of("overlay").is_none());
+    }
+
+    #[test]
+    fn native_popup_rebase_makes_root_and_children_surface_local() {
+        let mut root = node("window", "window");
+        root.rect = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let mut menu = node("menu", "menu");
+        menu.rect = Rect::new(300.0, 200.0, 120.0, 40.0);
+        let mut item = node("menu#item0", "menu_item");
+        item.rect = Rect::new(310.0, 210.0, 100.0, 20.0);
+        menu.children.push(item);
+        root.children.push(menu);
+
+        let (_, mut popups) = split_root_popup_subtrees(root, &["menu".to_string()]);
+        let origin = popups[0].rect;
+        assert!(rebase_subtree_to_surface(&mut popups[0], origin));
+        assert_eq!(popups[0].rect, Rect::new(0.0, 0.0, 120.0, 40.0));
+        assert_eq!(
+            popups[0].children[0].rect,
+            Rect::new(10.0, 10.0, 100.0, 20.0)
+        );
+
+        let (update, map) = to_tree_update_with_map(popups.remove(0));
+        let root_id = update.tree.as_ref().unwrap().root;
+        let root = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == root_id)
+            .map(|(_, node)| node)
+            .unwrap();
+        let root_bounds = root.bounds().expect("弹层根 bounds");
+        assert_eq!(
+            (
+                root_bounds.x0,
+                root_bounds.y0,
+                root_bounds.x1,
+                root_bounds.y1
+            ),
+            (0.0, 0.0, 120.0, 40.0)
+        );
+        let item = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == map.accesskit_of("menu#item0").unwrap())
+            .map(|(_, node)| node)
+            .unwrap();
+        let item_bounds = item.bounds().expect("子控件 bounds");
+        assert_eq!(
+            (
+                item_bounds.x0,
+                item_bounds.y0,
+                item_bounds.x1,
+                item_bounds.y1
+            ),
+            (10.0, 10.0, 110.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn native_popup_rebase_rejects_non_finite_geometry_without_mutation() {
+        let mut popup = node("menu", "menu");
+        popup.rect = Rect::new(300.0, 200.0, 120.0, 40.0);
+        let mut item = node("menu#item0", "menu_item");
+        item.rect = Rect::new(310.0, 210.0, 100.0, 20.0);
+        popup.children.push(item);
+
+        assert!(
+            !rebase_subtree_to_surface(&mut popup, Rect::new(f32::NAN, 200.0, 120.0, 40.0)),
+            "非有限 origin 必须 fail closed"
+        );
+        assert_eq!(popup.rect, Rect::new(300.0, 200.0, 120.0, 40.0));
+        assert_eq!(popup.children[0].rect, Rect::new(310.0, 210.0, 100.0, 20.0));
+
+        popup.children[0].rect.w = f32::INFINITY;
+        assert!(
+            !rebase_subtree_to_surface(&mut popup, Rect::new(300.0, 200.0, 120.0, 40.0)),
+            "子树中任一非有限坐标必须让整次更新失败"
+        );
+        assert_eq!(popup.rect, Rect::new(300.0, 200.0, 120.0, 40.0));
+        assert_eq!(popup.children[0].rect.x, 310.0);
+        assert_eq!(popup.children[0].rect.y, 210.0);
+        assert_eq!(popup.children[0].rect.w, f32::INFINITY);
+
+        popup.rect = Rect::new(f32::MAX, 200.0, 120.0, 40.0);
+        popup.children[0].rect = Rect::new(310.0, 210.0, 100.0, 20.0);
+        assert!(
+            !rebase_subtree_to_surface(&mut popup, Rect::new(-f32::MAX, 200.0, 120.0, 40.0)),
+            "平移溢出必须 fail closed"
+        );
+        assert_eq!(popup.rect, Rect::new(f32::MAX, 200.0, 120.0, 40.0));
+        assert_eq!(popup.children[0].rect, Rect::new(310.0, 210.0, 100.0, 20.0));
+    }
+
+    #[test]
+    fn popup_root_label_keeps_semantics_and_uses_fixed_fallback() {
+        let mut unnamed = node("menu", "menu");
+        unnamed.semantics = Semantics::default().exposed(true);
+        let (mut update, _) = to_tree_update_with_map(unnamed);
+        assert!(ensure_update_root_label(&mut update, "Popup"));
+        let root_id = update.tree.as_ref().unwrap().root;
+        let root = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == root_id)
+            .map(|(_, node)| node)
+            .unwrap();
+        assert_eq!(root.label(), Some("Popup"));
+
+        let mut named = node("menu", "menu");
+        named.semantics = Semantics::default().exposed(true).label("Actions");
+        let (mut update, _) = to_tree_update_with_map(named);
+        assert!(!ensure_update_root_label(&mut update, "Popup"));
+        let root_id = update.tree.as_ref().unwrap().root;
+        let root = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == root_id)
+            .map(|(_, node)| node)
+            .unwrap();
+        assert_eq!(root.label(), Some("Actions"));
+    }
+
+    struct ClickWidget {
+        rect: Rect,
+        clicks: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl y901_ui::Widget for ClickWidget {
+        fn id(&self) -> &str {
+            "click"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn y901_ui::TextMetrics,
+            constraints: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            constraints.constrain(y901_ui::Size::new(10.0, 10.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn y901_ui::TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut y901_ui::EventCtx, event: &UiEvent) -> y901_ui::EventResult {
+            if matches!(event, UiEvent::Action { name, .. } if name == "click") {
+                self.clicks.set(self.clicks.get() + 1);
+                y901_ui::EventResult::Handled
+            } else {
+                y901_ui::EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn y901_ui::RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().exposed(true).action("click")
+        }
+    }
+
+    #[test]
+    fn action_request_uses_recent_map_and_drops_deleted_nodes() {
+        let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut tree = UiTree::new(Box::new(ClickWidget {
+            rect: Rect::ZERO,
+            clicks: std::rc::Rc::clone(&clicks),
+        }));
+        let (_, map) = to_tree_update_with_map(tree.snapshot());
+        let target = map.accesskit_of("click").unwrap();
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Applied
+        );
+        assert_eq!(clicks.get(), 1);
+
+        let mut stale = NodeIdMap::default();
+        stale.insert("deleted", NodeId(999));
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: NodeId(999),
+            data: None,
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &stale, &request),
+            A11yActionOutcome::NodeGone
+        );
+        assert_eq!(clicks.get(), 1, "已删除节点的动作不得落到当前树");
+    }
+
+    #[test]
     fn popup_subtree_is_reachable_and_actionable() {
         // `UiTree::snapshot()` 把浮层（菜单/下拉/对话框）作为**根节点的最后几个孩子**
         // 追加进来（绘制顺序）。读屏器必须能走到菜单项 —— 否则"键盘能开菜单，
@@ -957,7 +1356,11 @@ mod tests {
         // 不能把明文或原数值交给 UIA / AT-SPI，否则控件层打码形同虚设。
         let mut root = node("root", "window");
         let mut password = node("pw", "text_input");
-        password.semantics = password.semantics.value("hunter2").sensitive(true);
+        password.semantics = password
+            .semantics
+            .value("hunter2")
+            .description("hunter2 is the password")
+            .sensitive(true);
         let mut token_slider = node("token-slider", "slider");
         token_slider.semantics = token_slider
             .semantics
@@ -976,6 +1379,11 @@ mod tests {
             .map(|(_, n)| n)
             .expect("密码节点");
         assert_eq!(password.value(), Some(SENSITIVE_VALUE_PLACEHOLDER));
+        assert_eq!(
+            password.description(),
+            Some(SENSITIVE_VALUE_PLACEHOLDER),
+            "敏感描述必须与值使用同一脱敏出口"
+        );
         assert_eq!(password.numeric_value(), None);
 
         let slider = update
@@ -996,6 +1404,10 @@ mod tests {
 
         let dump = format!("{update:?}");
         assert!(!dump.contains("hunter2"), "明文进了 AccessKit：{dump}");
+        assert!(
+            !dump.contains("is the password"),
+            "敏感描述进了 AccessKit：{dump}"
+        );
         assert!(!dump.contains("0.75"), "敏感数值进了 AccessKit：{dump}");
     }
 

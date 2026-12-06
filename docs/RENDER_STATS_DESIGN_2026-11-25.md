@@ -16,7 +16,8 @@
 每个字段是三态 `Stage`：**Measured / Unavailable(原因) / NotApplicable**。
 关闭时每个打点只多一条可预测分支；开启时每帧 ~10 次 `Instant::now()`。
 
-**不做**：GPU 时间（本阶段 `Unavailable`，需新增 D3D11 Query vtable，单独立项）、
+**不做**：GPU 时间（A 阶段 `Unavailable`，需新增 D3D11 Query vtable，单独立项；
+后续 A2 已于 2026-12-05 接入，见 §4 更新）、
 浏览器合成（wasm 无法观测）、X11 服务端绘制（除非引入每帧 `XSync`，那会改变性能）。
 
 ---
@@ -119,7 +120,7 @@ present.present(pixels, vw, vh)            :280   ─┐  present_total
 | `cpu_raster` | —（GPU 后端无此项）**N/A** | :1499 | :788 | :279 |
 | `upload` | mod.rs:330 `sync_atlas()`（字节数同时记） | —**N/A** | SHM/PutImage+flush（:1110-1132） | `pixel_convert` 与 `pixel_copy` 分列（见下） |
 | `backend_submit` | mod.rs:344 `gfx.render_batched` | —**N/A** | —**N/A**（软渲染已在 cpu_raster） | —**N/A** |
-| `gpu_execute` | **Unavailable**（代码无任何 Query/Timestamp，见 §4） | **N/A** | **N/A** | **N/A** |
+| `gpu_execute` | ✅ **Measured**（D3D11 timestamp/disjoint query，2026-12-05 接入；失败时 Unavailable） | **N/A** | **N/A** | **N/A** |
 | `present_blocking` | d3d11.rs:2775 `swap_chain.present` | window.rs:1502 `gdi_present` | —（已并入 upload） | 见 `canvas_blit` |
 | `pixel_convert` | —**N/A** | —**N/A** | —**N/A** | present.rs:41 |
 | `image_alloc` | —**N/A** | —**N/A** | —**N/A** | present.rs:42 |
@@ -233,6 +234,14 @@ pub struct RenderStats {
   唯一的"近似"是给 X11 加每帧 `XSync`，但那**会改变性能本身**（当前刻意无回执，
   见 `window.rs:1125-1127` 的注释），所以只能作为"可选扰动模式"另立项。
 
+> **2026-12-05 更新**：上面的“零命中”已过期。D3D11 现在新增
+> `CreateQuery`（Device 槽 24）与 `Begin/End/GetData`（Context 槽 27/28/29），
+> 用 `D3D11_QUERY_TIMESTAMP_DISJOINT` + 两个 `D3D11_QUERY_TIMESTAMP` 测
+> draw+blit 的 GPU 时间。`GetData(flags=0)` 在 D3D11 上返回 `S_FALSE` 表示
+> 未就绪，因此实现是有 2s 上限的轮询等待；只有显式开启 `Y901_RENDER_STATS`
+> 才提交/读取查询。查询创建、读取或 disjoint 失败时仍然**绝不写 0**，而是
+> 写入 `frame_unavailable`。`compositor` 仍不可测。
+
 ---
 
 ## 5. 计时开销控制方案（三层）
@@ -313,8 +322,9 @@ pub struct RenderStats {
 1. `Stage` 三态序列化：`Measured/Unavailable/NotApplicable` 各一条，断言输出字符串不同、
    且 **`Unavailable` 不得输出 0**；
 2. `StageTimes` 全 `None` 时序列化不 panic；
-3. 后端声明表一致性：`BackendKind::D3d11` 的 `unavailable` 必须含 `gpu_execute` 与 `compositor`
-   （**这是防止将来有人把 GPU 时间填 0 的守卫**）；
+3. 后端声明表一致性：`BackendKind::D3d11` 的 `unavailable` 必须含 `compositor`；
+   `gpu_execute` 必须声明为可测，查询失败时用 `frame_unavailable` 解释
+   （**这是防止有人把测不到的时间填 0 的守卫**）；
 4. 用 `RecordingBackend`（runtime 已有，`gfx.rs:189`）验证 `take_render_stats` 默认返回 `None`。
 
 ### 8.2 场景 benchmark（三平台，JSON 行输出）
@@ -348,8 +358,8 @@ pub struct RenderStats {
 
 1. **`FrameStats` 不动、走 `take_render_stats()` 旁路** —— 我建议这样（零破坏），
    而不是给 `FrameStats` 加字段。
-2. **GPU 时间本阶段标 `Unavailable`** —— 若你希望 A 阶段就把 D3D11 timestamp query 做掉，
-   那是新增 FFI（3 个 vtable 槽 + 2 个结构体），我会要求单独立项（A2），不在 A 里混。
+2. **GPU 时间单独立项** —— A 阶段先标 `Unavailable`；A2 已按此约束单独接入
+   D3D11 timestamp query（3 个 vtable 槽 + 2 个结构体），不混进 A 的其余改动。
 3. **X11/Web 的 A 阶段验收口径** —— 我建议：**只要求编译 + 单测通过 + 代码走查**，
    真机数字标注"未采集"，等 B 阶段在 WSL/浏览器里补；否则 A 会被环境卡住。
 
@@ -368,6 +378,7 @@ pub struct RenderStats {
 | A5 | Web 上屏四段 | `2275524` |
 | A6 | Win32 `--force-soft` 埋点 | `01600af` |
 | A7 | 口径文档 + `perf-gate.ps1 -Only stats` | 本提交 |
+| A2 | D3D11 GPU timestamp/disjoint query；`GetData` 轮询与 vtable 槽位测试；GPU 并发口径 | 工作树（2026-12-05） |
 
 **仍未做**：
 

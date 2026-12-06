@@ -1,0 +1,13 @@
+[INFO]: Checking for the Wasm target...
+[INFO]: Compiling to Wasm...
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+   Compiling y901 v0.11.0 (F:\Y901\crates\y901)
+   Compiling y901-app-template v0.1.0 (F:\Y901\templates\y901-app)
+    Finished `release` profile [optimized] target(s) in 14.34s
+[INFO]: Installing wasm-bindgen...
+[INFO]: Optimizing wasm binaries with `wasm-opt`...
+[INFO]: License key is set in Cargo.toml but no LICENSE file(s) were found; Please add the LICENSE file(s) to your project directory
+[INFO]: :-) Done in 21.21s
+[INFO]: :-) Your wasm pkg is ready to publish at F:\Y901\templates\y901-app\web\pkg.

@@ -1,0 +1,17 @@
+   Compiling y901-ui v0.11.0 (F:\Y901\crates\y901-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.74s
+     Running tests\native_popup_stack.rs (target\debug\deps\native_popup_stack-26e3264112d7e237.exe)
+
+running 9 tests
+test duplicate_popup_ids_are_rejected_and_never_enter_the_stack ... ok
+test focus_pointer_and_wants_focus_follow_the_tree_owners ... ok
+test generation_tracks_open_close_and_geometry_changes ... ok
+test hiding_or_closing_the_ime_owner_drops_the_stale_candidate ... ok
+test ime_anchor_is_owner_local_and_disappears_after_the_request_is_taken ... ok
+test ime_candidate_movement_with_the_same_owner_advances_generation ... ok
+test layers_are_bottom_to_top_and_legacy_surface_selects_the_top ... ok
+test modal_stack_remains_diagnostic_but_marks_whole_stack_fallback ... ok
+test more_than_eight_visible_layers_fail_closed ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

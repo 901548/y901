@@ -3,7 +3,11 @@
 //! 为何要这条测试：旧行为是 `poll_subscriptions` 遇到不存在的节点**跳过但保留**，
 //! 于是动态创建/销毁带订阅的节点时 `subscriptions` 会**持续增长**（长期运行的内存泄漏）。
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
@@ -157,13 +161,30 @@ fn subscription_of_removed_node_is_cleaned_up_on_next_poll() {
 
 #[test]
 fn live_subscriptions_survive_poll() {
-    // 对照：节点还在时，订阅**不能**被误删。
+    // 对照：主树与浮层节点都还在时，订阅**不能**被误删。
     let mut tree = tree_with_child();
     assert!(tree.subscribe("a", Duration::from_millis(16)));
+    assert!(
+        tree.open_popup(Box::new(Leaf::new("pop")), Rect::ZERO),
+        "浮层应能打开"
+    );
+    assert!(tree.subscribe("pop", Duration::from_millis(16)));
 
     let _ = tree.poll_subscriptions(Instant::now() + Duration::from_secs(1));
-    assert_eq!(tree.subscription_count(), 1, "节点存在时，订阅必须保留");
+    assert_eq!(
+        tree.subscription_count(),
+        2,
+        "主树与浮层节点存在时，订阅都必须保留"
+    );
 
     let _ = tree.poll_subscriptions(Instant::now() + Duration::from_secs(2));
-    assert_eq!(tree.subscription_count(), 1, "重复 poll 也不应删掉有效订阅");
+    assert_eq!(tree.subscription_count(), 2, "重复 poll 也不应删掉有效订阅");
+
+    assert!(tree.close_popup("pop"), "浮层应能关闭");
+    let _ = tree.poll_subscriptions(Instant::now() + Duration::from_secs(3));
+    assert_eq!(
+        tree.subscription_count(),
+        1,
+        "浮层关闭后，只清理浮层订阅，主树订阅必须保留"
+    );
 }

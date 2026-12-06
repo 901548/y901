@@ -982,6 +982,10 @@ impl Widget for ListView {
         Some(self.inner)
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.bar.dragging = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;

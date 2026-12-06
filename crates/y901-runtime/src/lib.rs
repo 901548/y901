@@ -18,6 +18,13 @@ use y901_ui::{
 /// 渲染后端抽象（跨平台 v3 阶段 1）。
 pub mod gfx;
 
+/// 原生桌面开发者诊断入口（feature `desktop-debug`）。
+///
+/// 模块只在原生目标编译。它是进程内、按窗口绑定的 API，不启动网络监听；
+/// 所有 `UiTree` 读取和帧统计聚合都发生在 UI 线程的 `run_loop` 帧边界。
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+pub mod debug;
+
 /// 平台后端之间**逐段同构**的事件循环骨架（原 y901-backend-common::runtime）。
 pub mod runtime;
 
@@ -29,6 +36,9 @@ pub mod window;
 // 于是 `[Stage]` / `[enabled]` 这些模块内条目会全部变成断链（rustdoc -D warnings 会红）。
 pub mod render_stats;
 
+/// 帧时直方图（`Y901_PROFILE`）与 Web debug `profile` 的共享 schema。
+pub use runtime::profile;
+
 /// 业务侧回调：App 与 Demo 实现它。
 ///
 /// 运行时不认识任何业务，只在合适的时机回调这些方法。
@@ -39,6 +49,87 @@ pub mod render_stats;
 pub trait Waker: Send + Sync + 'static {
     /// 唤醒主循环跑一帧。
     fn wake(&self);
+}
+
+/// 操作系统会话结束的原因。
+///
+/// 这是“当前登录会话即将结束”的**不可否决**通知，不是用户点击窗口关闭。
+/// Win32 后端从 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 的 `lParam` 映射；
+/// 其他平台目前不会产生该信息。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionEndInfo {
+    logoff: bool,
+    critical: bool,
+    close_application: bool,
+}
+
+impl SessionEndInfo {
+    /// 构造会话结束信息。
+    ///
+    /// - `logoff`：用户注销；
+    /// - `critical`：关键关机，系统不会因应用否决而等待；
+    /// - `close_application`：应用被要求关闭（例如安装程序请求）。
+    pub const fn new(logoff: bool, critical: bool, close_application: bool) -> Self {
+        Self {
+            logoff,
+            critical,
+            close_application,
+        }
+    }
+
+    /// 是否是用户注销。
+    pub const fn logoff(&self) -> bool {
+        self.logoff
+    }
+
+    /// 是否是关键关机。
+    pub const fn critical(&self) -> bool {
+        self.critical
+    }
+
+    /// 是否是“应用被要求关闭”。
+    pub const fn close_application(&self) -> bool {
+        self.close_application
+    }
+}
+
+type SessionEndQueryFn = dyn Fn(SessionEndInfo) -> bool + Send + Sync + 'static;
+
+/// 会话结束查询守卫：平台在询问“能否结束当前登录会话”时**同步**调用。
+///
+/// 返回 `true` 表示允许，`false` 表示否决。回调运行在 GUI 线程的消息处理路径中，
+/// 必须快速返回：不要弹模态框、阻塞等待主循环、创建窗口或重入消息泵。它适合检查
+/// 一个已经维护好的 `Arc<AtomicBool>` / 共享状态。
+///
+/// 回调 panic 会被捕获并按“否决”处理，避免 panic 跨越 `extern "system"` 边界。
+/// 关键关机（[`SessionEndInfo::critical`]）即使回调返回 `false` 也不能被平台阻止。
+#[derive(Clone)]
+pub struct SessionEndGuard {
+    query: std::sync::Arc<SessionEndQueryFn>,
+}
+
+impl SessionEndGuard {
+    /// 用闭包构造守卫。
+    pub fn new(query: impl Fn(SessionEndInfo) -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            query: std::sync::Arc::new(query),
+        }
+    }
+
+    /// 执行查询；回调 panic 时返回 `false`（否决）。
+    pub fn allows(&self, info: SessionEndInfo) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.query)(info)))
+            .unwrap_or_else(|_| {
+                eprintln!("[y901] 会话结束查询回调 panic；按否决处理");
+                false
+            })
+    }
+}
+
+impl std::fmt::Debug for SessionEndGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionEndGuard(<callback>)")
+    }
 }
 
 /// 应用层契约：平台运行时只负责窗口与事件，业务判断（命令、策略、快照去向）都由 Host 决定。
@@ -59,6 +150,29 @@ pub trait Host {
     fn event(&mut self, _tree: &mut UiTree, _ev: &UiEvent) -> EventResult {
         EventResult::Ignored
     }
+
+    /// 平台请求关闭窗口时调用。
+    ///
+    /// 返回 `true` 表示批准关闭，事件循环将在本帧处理完后退出；
+    /// 返回 `false` 表示否决，窗口、Host 与 `UiTree` 均保持原状，事件循环继续。
+    ///
+    /// 同一批事件里的多个 [`RawEvent::Close`] 会合并为一次调用；本批所有
+    /// 非关闭事件、组件命令与 [`Host::idle`] 都会先执行完，再询问 Host，
+    /// 因此关闭决策能看到本帧最新的应用状态，也不会吞掉同批事件。
+    ///
+    /// 平台已经不可恢复的强制终止不会经过本方法，见
+    /// [`crate::window::WindowBackend::take_forced_close`]。
+    /// 默认返回 `true`，保持既有“点关闭按钮即退出”的行为。
+    fn on_close_request(&mut self, _tree: &mut UiTree) -> bool {
+        true
+    }
+
+    /// 操作系统会话即将结束时的最终通知（不可否决）。
+    ///
+    /// 平台已经确认会话将要结束；`run_loop` 会在本帧命令与空闲回调之后调用本方法，
+    /// 再执行最终 Tick 与命令收尾，然后退出事件循环。应用应在这里保存状态、停止后台
+    /// 任务；不要假设窗口还能再渲染一帧。默认空实现。
+    fn on_session_end(&mut self, _tree: &mut UiTree, _info: SessionEndInfo) {}
 
     /// 应用请求切换主题（`Host` 表达意图，平台层执行）。
     ///
@@ -138,7 +252,8 @@ pub trait PlatformRuntime {
     /// | 实现 | 执行 | 错误 |
     /// |---|---|---|
     /// | 默认（占位后端） | 串行，关一个起下一个 | 遇错即停 |
-    /// | Win32 / X11 | 并行，所有窗口同时起 | 全部跑完再聚合 |
+    /// | Win32 | 并行帧循环；工厂按索引串行调用 | 全部跑完再聚合 |
+    /// | X11 | 并行，所有窗口同时起 | 全部跑完再聚合 |
     ///
     /// **若你的代码依赖具体语义**（例如"必须在第一个窗口关闭后再起第二个"），
     /// 请使用具体类型（`Win32Runtime`）而不是 `Box<dyn PlatformRuntime>`。
@@ -149,8 +264,13 @@ pub trait PlatformRuntime {
     ///   `0..options_list.len()`；若后端在调用工厂前建窗失败，则该窗口不调用工厂；
     /// - 返回的建窗/运行时错误信息带窗口序号（格式 `窗口 {i}: {e}`）；
     /// - 并行实现会等待所有已启动窗口结束；正常关闭或错误返回后释放各自资源。
+    /// - 每个窗口的事件只交给自己的 `Host`/`UiTree`，命令也只回派给该窗口的 Host；
+    ///   关闭一个窗口不会消费或丢弃其他窗口的待处理事件。
+    /// - `make(i)` 的 `i` 是窗口唯一身份。实现不得让 Host 初始化或命令归属依赖
+    ///   与 `i` 无关的线程调度顺序。
     ///
-    /// **不承诺**跨窗口 focus/label 命名、共享状态同步或窗口间消息语义；当前运行时
+    /// **不提供**跨窗口广播或按目标投递 API，也**不承诺**跨窗口 focus/label 命名
+    /// 或共享状态同步；需要这些语义的应用必须自行实现协调层并定义顺序。当前运行时
     /// 只提供各自 host/tree 的隔离及后端窗口的并行启动。WASM 仍是单 page/canvas，
     /// 不支持该多窗口契约。
     ///
@@ -270,6 +390,10 @@ pub struct Options {
     /// 默认关闭，保持现有窗口内浮层行为。当前只有 Win32 后端实现；
     /// 其他平台即使开启也继续使用窗口内浮层。
     native_popups: bool,
+    /// 会话结束查询守卫（Win32 `WM_QUERYENDSESSION`）。
+    session_end_guard: Option<SessionEndGuard>,
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    debug_probe: Option<crate::debug::DebugProbe>,
 }
 
 /// 字体配置：族名 + 逻辑像素字号。
@@ -389,6 +513,30 @@ impl Options {
         self
     }
 
+    /// 安装会话结束查询守卫。
+    ///
+    /// 平台在询问能否结束当前登录会话时会**同步**调用该闭包；返回 `false` 可否决。
+    /// 当前 Win32 在 `WM_QUERYENDSESSION` 使用；X11/Web 暂不产生该查询。
+    /// 回调不得阻塞或重入 UI（见 [`SessionEndGuard`]）。
+    pub fn on_session_end_query<F>(mut self, query: F) -> Self
+    where
+        F: Fn(SessionEndInfo) -> bool + Send + Sync + 'static,
+    {
+        self.session_end_guard = Some(SessionEndGuard::new(query));
+        self
+    }
+
+    /// 为**当前窗口**绑定开发者诊断 probe。
+    ///
+    /// 一个 probe 只能绑定一个 runtime 窗口；需要多窗口时请分别创建 probe。
+    /// 绑定只保存一个轻量句柄，不复制 `UiTree`，也不会在普通（未开启统计）
+    /// 帧上读取时钟或分配统计对象。
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    pub fn debug_probe(mut self, probe: crate::debug::DebugProbe) -> Self {
+        self.debug_probe = Some(probe);
+        self
+    }
+
     // ------------------------------------------------------------ 只读访问器
     // 字段私有后，后端与测试经访问器读取；刻意不提供 set_*（构建期之后改窗口参数没有定义好的语义）。
 
@@ -426,6 +574,17 @@ impl Options {
     pub fn native_popups_enabled(&self) -> bool {
         self.native_popups
     }
+
+    /// 会话结束查询守卫。
+    pub fn session_end_guard_ref(&self) -> Option<&SessionEndGuard> {
+        self.session_end_guard.as_ref()
+    }
+
+    /// 当前窗口绑定的开发者诊断 probe（仅 feature `desktop-debug`）。
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    pub fn debug_probe_ref(&self) -> Option<&crate::debug::DebugProbe> {
+        self.debug_probe.as_ref()
+    }
 }
 
 impl Default for Options {
@@ -438,6 +597,9 @@ impl Default for Options {
             font: None,
             fullscreen: false,
             native_popups: false,
+            session_end_guard: None,
+            #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+            debug_probe: None,
         }
     }
 }
@@ -545,8 +707,21 @@ pub enum RawEvent {
         /// 位置 Y。
         y: f32,
     },
-    /// 窗口关闭请求。
+    /// 可否决的窗口关闭请求。
+    ///
+    /// 强制终止（窗口已销毁、连接断开等）必须通过
+    /// [`crate::window::WindowBackend::take_forced_close`] 或 `wait_events == None`
+    /// 表达，不能复用本事件。
     Close,
+    /// 操作系统会话即将结束（不可否决的最终通知）。
+    ///
+    /// 与 [`RawEvent::Close`] 不同：这不是“用户请求关闭窗口”，不能通过
+    /// [`Host::on_close_request`] 否决。Win32 在 `WM_ENDSESSION` 的 `wParam != 0`
+    /// 时产生；运行时会调用 [`Host::on_session_end`] 并结束事件循环。
+    SessionEnd {
+        /// 会话结束原因。
+        info: SessionEndInfo,
+    },
 }
 
 /// 纯函数翻译：平台事件 → 框架事件。可单测，不碰窗口。
@@ -613,6 +788,7 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
         // 光标位置只用于 SetCursor，不产生框架事件
         RawEvent::SetCursor { .. } => None,
         RawEvent::Close => None,
+        RawEvent::SessionEnd { .. } => None,
     }
 }
 
@@ -655,6 +831,44 @@ mod tests {
     fn set_cursor_and_close_emit_nothing() {
         assert!(translate(&RawEvent::SetCursor { x: 1.0, y: 2.0 }, Size::new(1.0, 1.0)).is_none());
         assert!(translate(&RawEvent::Close, Size::new(1.0, 1.0)).is_none());
+        assert!(translate(
+            &RawEvent::SessionEnd {
+                info: SessionEndInfo::new(true, false, false),
+            },
+            Size::new(1.0, 1.0),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn session_end_guard_preserves_reason_and_veto() {
+        let info = SessionEndInfo::new(true, false, true);
+        assert!(info.logoff());
+        assert!(!info.critical());
+        assert!(info.close_application());
+
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_by_guard = std::sync::Arc::clone(&seen);
+        let guard = SessionEndGuard::new(move |info| {
+            assert!(info.logoff());
+            seen_by_guard.store(true, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
+
+        assert!(!guard.allows(info), "守卫返回 false 时必须保留否决结果");
+        assert!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            "守卫必须收到原始会话结束原因"
+        );
+    }
+
+    #[test]
+    fn session_end_guard_turns_panic_into_veto() {
+        let guard = SessionEndGuard::new(|_| panic!("test panic"));
+        assert!(
+            !guard.allows(SessionEndInfo::default()),
+            "panic 不能跨越平台回调边界，必须按否决处理"
+        );
     }
 
     #[test]

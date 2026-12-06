@@ -1,0 +1,7 @@
+Date: 2026-12-06 (Asia/Shanghai)
+Command: pwsh -NoProfile -File scripts/check-version-consistency.ps1
+
+[version] workspace version = 0.11.0
+[version] checked 12 y901 packages in Cargo.lock
+[version] ok: workspace/crates/lock 版本一致（0.11.0）
+CHECK_VERSION_EXIT=0

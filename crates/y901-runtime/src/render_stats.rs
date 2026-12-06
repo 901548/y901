@@ -11,7 +11,7 @@
 //!    不存在"0 表示没测到"这种表达。
 //! 2. **能力表**：[`BackendKind::capability`] 静态声明"这个后端能不能测这个阶段"，
 //!    [`RenderStats::validate`] 用它拒绝自相矛盾的数据（例如在 CPU 后端上把
-//!    `gpu_execute` 填成 `Measured`）。
+//!    `gpu_execute` 填成 `Measured`，或把 `compositor` 填成 `Measured`）。
 //! 3. **关闭零成本**：[`enabled`] 用 `OnceLock` 缓存 `Y901_RENDER_STATS`；
 //!    关闭时 [`mark`] 直接返回 `None`，**不调用 `Instant::now()`**。
 //! 4. 本模块**不依赖任何后端类型**（`y901-ui` 也不引用它），保持依赖方向。
@@ -91,7 +91,7 @@ pub enum StageId {
     PresentBlocking,
     /// `after_present` 钩子。
     AfterPresent,
-    /// GPU 执行（本阶段不可测：需要新增 D3D11 timestamp query）。
+    /// GPU 执行（D3D11 统计模式下可测；CPU / X11 / Web 或本帧未打点时为 unavailable）。
     GpuExecute,
     /// 合成器（DWM / X server / 浏览器；在我们返回**之后**异步发生）。
     Compositor,
@@ -179,7 +179,7 @@ pub struct StageTimes {
     pub present_blocking: Option<Duration>,
     /// `after_present`。
     pub after_present: Option<Duration>,
-    /// GPU 执行（本阶段恒为 `None`，见 [`BackendKind::capability`]）。
+    /// GPU 执行（D3D11 统计模式下可能为 `Some`；其它后端或本帧未打点时为 `None`）。
     pub gpu_execute: Option<Duration>,
     /// 合成器（恒为 `None`）。
     pub compositor: Option<Duration>,
@@ -301,16 +301,15 @@ pub enum Capability {
 const MERGED_COMMAND_GEN: &str = "软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）";
 
 /// D3D11 的能力表。
-const D3D11_UNAVAILABLE: &[(StageId, &str)] = &[
-    (
-        StageId::GpuExecute,
-        "本阶段未实现 D3D11 timestamp/disjoint query（需新增 vtable 槽，单独立项）",
-    ),
-    (
-        StageId::Compositor,
-        "DWM 合成在 Present 返回后异步发生，无完成回执",
-    ),
-];
+///
+/// `gpu_execute` 已接入 D3D11 timestamp/disjoint query：统计开启时在
+/// draw+blit 前后各取一次 GPU 时间戳，帧末同步 `GetData` 读取。同步读取会让
+/// CPU 等待 GPU 完成，**只用于显式诊断模式**；默认渲染路径不创建查询。
+/// `compositor` 仍不可测：DWM 合成在 `Present` 返回后异步发生，没有完成回执。
+const D3D11_UNAVAILABLE: &[(StageId, &str)] = &[(
+    StageId::Compositor,
+    "DWM 合成在 Present 返回后异步发生，无完成回执",
+)];
 const D3D11_NOT_APPLICABLE: &[(StageId, &str)] = &[
     (StageId::CpuRaster, "GPU 后端不做 CPU 光栅化"),
     (StageId::PixelConvert, "该阶段只在 Web 后端存在"),
@@ -658,11 +657,11 @@ impl RenderStats {
     /// - `presented`：**由 Runtime 独占**，本函数不复制（见下方注释）；
     /// - `frame_unavailable`：由后端提供（该帧临时不可测的原因）。
     ///
-    /// 返回：`true` = 后端确实提供了数据；`false` = 未接入（所有后端阶段保持 `None`，
-    /// **绝不伪造**）。
+    /// 返回：`true` = 数据通过自检并已提交；`false` = 未接入、后端种类不一致或数据非法。
     ///
-    /// 自检失败（例如后端把 `gpu_execute` 填成 `Measured`）时不采纳该帧的后端数据，
-    /// 并打一条日志 —— 宁可少数据，也不要自相矛盾的数据。
+    /// 原子性：先校验完整载荷，再在副本上合并并复核；全部通过后一次性写回。
+    /// 任一步失败都不修改 `self`（包括 stages/counters/frame_unavailable）——
+    /// 宁可少数据，也不要自相矛盾或半截的数据。
     pub fn merge_backend(&mut self, src: Option<RenderStats>) -> bool {
         let Some(src) = src else {
             return false;
@@ -676,29 +675,45 @@ impl RenderStats {
             );
             return false;
         }
+        if let Err(err) = src.validate() {
+            eprintln!("[y901] render_stats 自检失败，丢弃本帧后端数据：{err:?}");
+            return false;
+        }
+
+        // 先合并到副本，避免校验失败时污染 Runtime 已有的统计。
+        let mut merged = *self;
         for id in BACKEND_STAGES {
             if let Some(d) = src.stages.get(id) {
-                self.stages.set(id, d);
+                merged.stages.set(id, d);
             }
         }
-        self.counters = src.counters;
+        merged.counters = src.counters;
         // **`presented` 不由后端提供**（设计裁决 B1）：它是 Runtime 统计，
         // 真值由 `run_loop` 依据 `RenderOutcome` 写入。后端构造的 `RenderStats`
         // 里该字段恒为 `false`，若在这里复制，就会让"后端说什么就是什么"，
         // 与事实来源冲突（而且安全性只依赖 run_loop 里 merge 之后立刻覆写这个顺序）。
         // 因此**不复制**：唯一写者是 Runtime。
-        self.frame_unavailable = src.frame_unavailable;
-        if let Err(err) = self.validate() {
+        merged.frame_unavailable = src.frame_unavailable;
+        if let Err(err) = merged.validate() {
             eprintln!("[y901] render_stats 自检失败，丢弃本帧后端数据：{err:?}");
-            self.frame_unavailable = &[];
+            return false;
         }
+        *self = merged;
         true
     }
 
-    /// 后端上报的阶段耗时之和（用于"不得超过 `window.render` 墙钟"的验收）。
+    /// 后端各阶段耗时之和（用于"不得超过 `window.render` 墙钟"的验收）。
+    ///
+    /// **排除 `gpu_execute`**：这是 GPU 侧区间，与 CPU 侧的 `backend_submit`
+    /// 在时间上并发（CPU 排命令时 GPU 已在执行）。把它加进墙钟和会重复计算
+    /// 同一段时间，导致"阶段和 > render 总时长"的假失败。GPU 阶段仍单独在
+    /// `stages.gpu_execute` 中报告，由调用方与墙钟单独比较。
     pub fn backend_stage_sum(&self) -> Duration {
         let mut sum = Duration::ZERO;
         for id in BACKEND_STAGES {
+            if id == StageId::GpuExecute {
+                continue;
+            }
             if let Some(d) = self.stages.get(id) {
                 sum += d;
             }
@@ -760,6 +775,7 @@ pub struct Collector {
     stats: Option<RenderStats>,
     frame: u64,
     backend: BackendKind,
+    forced: bool,
 }
 
 impl Collector {
@@ -769,7 +785,16 @@ impl Collector {
             stats: None,
             frame: 0,
             backend,
+            forced: false,
         }
+    }
+
+    /// 设置 runtime 调试入口的按需采样覆盖位。
+    ///
+    /// 与进程级环境变量取 OR；关闭时只清当前窗口的覆盖，不影响
+    /// `Y901_RENDER_STATS` 的全局语义。
+    pub fn set_forced(&mut self, forced: bool) {
+        self.forced = forced;
     }
 
     /// 每帧开始，并允许调用方**按帧强制开启**采样。
@@ -777,7 +802,7 @@ impl Collector {
     /// 与 [`begin_frame`](Self::begin_frame) 的区别只有 `force`：Web 开发者调试面板
     /// 需要在不设置环境变量的情况下按需采样，普通运行路径仍走后者。
     pub fn begin_frame_with(&mut self, force: bool) {
-        if force || enabled() {
+        if force || self.forced || enabled() {
             self.frame = self.frame.wrapping_add(1);
             match self.stats.as_mut() {
                 Some(s) => s.reset_for_next_frame(self.frame),
@@ -902,16 +927,22 @@ mod tests {
         RenderStats::new(7, backend)
     }
 
-    // ---- 1. GPU 不允许被标记为 Measured --------------------------------
+    // ---- 1. 只有 D3D11 允许报告 GPU 执行时间 ---------------------------
 
     #[test]
-    fn gpu_execute_can_never_be_reported_as_measured() {
-        for backend in [
-            BackendKind::D3d11,
-            BackendKind::Soft,
-            BackendKind::X11,
-            BackendKind::Web,
-        ] {
+    fn gpu_execute_is_measurable_only_on_d3d11() {
+        // D3D11 已接 timestamp/disjoint query：Measured 必须被接受。
+        let mut d3d = stats(BackendKind::D3d11);
+        d3d.stages
+            .set(StageId::GpuExecute, Duration::from_micros(3));
+        assert_eq!(d3d.validate(), Ok(()));
+        assert_eq!(
+            d3d.stage(StageId::GpuExecute),
+            Stage::Measured(Duration::from_micros(3))
+        );
+
+        // 其余后端没有可信的 GPU 时间戳：填 Measured 必须被拒绝。
+        for backend in [BackendKind::Soft, BackendKind::X11, BackendKind::Web] {
             let mut s = stats(backend);
             s.stages.set(StageId::GpuExecute, Duration::from_micros(3));
             assert_eq!(
@@ -920,7 +951,9 @@ mod tests {
                     stage: StageId::GpuExecute,
                     reason: match backend.capability(StageId::GpuExecute) {
                         Capability::Unavailable(r) | Capability::NotApplicable(r) => r,
-                        Capability::Measurable => unreachable!("GPU 阶段不该是可测量的"),
+                        Capability::Measurable => {
+                            unreachable!("这些后端不该声称能测 GPU 执行时间")
+                        }
                     },
                 }),
                 "{backend:?} 上把 gpu_execute 填成 Measured 必须被 validate 拒绝"
@@ -991,11 +1024,14 @@ mod tests {
         assert_eq!(soft.stage(StageId::GpuExecute).label(), "not_applicable");
         assert_ne!(soft.stage(StageId::GpuExecute).label(), "unavailable");
 
-        // D3D11：gpu_execute 是"有阶段但测不了" → Unavailable(原因)。
+        // D3D11：gpu_execute 可测，但本帧没打点 → Unavailable("本帧未经过")。
         let d3d = stats(BackendKind::D3d11);
+        assert!(BackendKind::D3d11
+            .capability(StageId::GpuExecute)
+            .is_measurable());
         match d3d.stage(StageId::GpuExecute) {
-            Stage::Unavailable(reason) => assert!(!reason.trim().is_empty()),
-            other => panic!("D3D11 的 gpu_execute 应为 Unavailable，实际 {other:?}"),
+            Stage::Unavailable(reason) => assert!(reason.contains("本帧未经过")),
+            other => panic!("D3D11 的 gpu_execute 在未打点时应为 Unavailable，实际 {other:?}"),
         }
         assert_ne!(d3d.stage(StageId::GpuExecute), Stage::NotApplicable);
 
@@ -1152,6 +1188,147 @@ mod tests {
             "merge_backend 不得把 Runtime 的 presented 清成 false"
         );
     }
+
+    #[test]
+    fn merge_backend_rejects_invalid_data_without_partial_mutation() {
+        let mut runtime_stats = stats(BackendKind::D3d11);
+        runtime_stats.presented = true;
+        runtime_stats
+            .stages
+            .set(StageId::Layout, Duration::from_micros(7));
+        runtime_stats
+            .stages
+            .set(StageId::CommandGen, Duration::from_micros(11));
+        runtime_stats.counters = FrameCounters {
+            dirty_rect_count: 3,
+            damaged_pixels: 300,
+            instance_pushed: 12,
+            instance_drawn: 11,
+            batch_count: 4,
+            atlas_upload_bytes: 4096,
+            frame_skipped: false,
+            occluded: true,
+        };
+        runtime_stats.frame_unavailable = &[(StageId::Upload, "旧原因")];
+
+        let before_frame_id = runtime_stats.frame_id;
+        let before_backend = runtime_stats.backend;
+        let before_stages = runtime_stats.stages;
+        let before_counters = runtime_stats.counters;
+        let before_unavailable = runtime_stats.frame_unavailable;
+
+        let mut backend_stats = RenderStats::new(99, BackendKind::D3d11);
+        backend_stats
+            .stages
+            .set(StageId::CommandGen, Duration::from_micros(33));
+        backend_stats
+            .stages
+            .set(StageId::BackendSubmit, Duration::from_micros(44));
+        backend_stats.counters = FrameCounters {
+            dirty_rect_count: 99,
+            damaged_pixels: 9900,
+            instance_pushed: 500,
+            instance_drawn: 499,
+            batch_count: 50,
+            atlas_upload_bytes: 65536,
+            frame_skipped: true,
+            occluded: false,
+        };
+        backend_stats.frame_unavailable = &[(StageId::CpuRaster, "D3D11 没有 CPU 光栅化")];
+        assert_eq!(
+            backend_stats.validate(),
+            Err(StatsError::UnavailableButNotApplicable(StageId::CpuRaster))
+        );
+
+        assert!(
+            !runtime_stats.merge_backend(Some(backend_stats)),
+            "非法后端数据必须整体拒绝"
+        );
+        assert_eq!(runtime_stats.frame_id, before_frame_id);
+        assert_eq!(runtime_stats.backend, before_backend);
+        assert!(runtime_stats.presented);
+        assert_eq!(runtime_stats.stages, before_stages, "阶段不得被部分合并");
+        assert_eq!(
+            runtime_stats.counters, before_counters,
+            "计数器不得被部分合并"
+        );
+        assert_eq!(
+            runtime_stats.frame_unavailable, before_unavailable,
+            "不可用表不得被部分覆盖"
+        );
+    }
+
+    #[test]
+    fn merge_backend_commits_valid_data_after_validation() {
+        let mut runtime_stats = stats(BackendKind::D3d11);
+        runtime_stats.presented = true;
+        runtime_stats
+            .stages
+            .set(StageId::Layout, Duration::from_micros(7));
+        runtime_stats
+            .stages
+            .set(StageId::CommandGen, Duration::from_micros(111));
+        runtime_stats.counters.dirty_rect_count = 1;
+        runtime_stats.frame_unavailable = &[(StageId::Upload, "旧原因")];
+
+        let mut backend_stats = RenderStats::new(99, BackendKind::D3d11);
+        backend_stats
+            .stages
+            .set(StageId::CommandGen, Duration::from_micros(13));
+        backend_stats
+            .stages
+            .set(StageId::BackendSubmit, Duration::from_micros(17));
+        backend_stats
+            .stages
+            .set(StageId::Layout, Duration::from_micros(999));
+        backend_stats.counters = FrameCounters {
+            dirty_rect_count: 9,
+            damaged_pixels: 900,
+            instance_pushed: 50,
+            instance_drawn: 49,
+            batch_count: 5,
+            atlas_upload_bytes: 8192,
+            frame_skipped: false,
+            occluded: true,
+        };
+        backend_stats.frame_unavailable = &[(StageId::Upload, "新原因")];
+        assert_eq!(backend_stats.validate(), Ok(()));
+
+        assert!(runtime_stats.merge_backend(Some(backend_stats)));
+        assert_eq!(
+            runtime_stats.stages.get(StageId::CommandGen),
+            Some(Duration::from_micros(13)),
+            "后端负责的阶段应被合法合并"
+        );
+        assert_eq!(
+            runtime_stats.stages.get(StageId::BackendSubmit),
+            Some(Duration::from_micros(17))
+        );
+        assert_eq!(
+            runtime_stats.stages.get(StageId::Layout),
+            Some(Duration::from_micros(7)),
+            "Runtime 独有阶段不得被后端覆盖"
+        );
+        assert_eq!(
+            runtime_stats.counters,
+            FrameCounters {
+                dirty_rect_count: 9,
+                damaged_pixels: 900,
+                instance_pushed: 50,
+                instance_drawn: 49,
+                batch_count: 5,
+                atlas_upload_bytes: 8192,
+                frame_skipped: false,
+                occluded: true,
+            }
+        );
+        assert_eq!(
+            runtime_stats.frame_unavailable,
+            &[(StageId::Upload, "新原因")]
+        );
+        assert!(runtime_stats.presented, "presented 仍由 Runtime 独占");
+    }
+
     #[test]
     fn frame_unavailable_can_explain_a_measurable_stage_this_frame() {
         // 可测量，但本帧因为某种原因没测到（例如查询失败）→ 由 frame_unavailable 解释。
@@ -1301,7 +1478,7 @@ mod tests {
         s.write_json(&mut out);
         // 可测且打了点：输出 0（合法的真实 0）。
         assert!(out.contains("\"command_gen\":0"), "真实 0 应输出 0：{out}");
-        // 不可测的 GPU：必须是 null + 原因，绝不能是数字。
+        // 可测但本帧没打点的 GPU：必须是 null + 原因，绝不能是数字 0。
         assert!(
             out.contains("\"gpu_execute\":null"),
             "gpu_execute 必须输出 null：{out}"
@@ -1314,6 +1491,14 @@ mod tests {
             !out.contains("\"gpu_execute\":0"),
             "gpu_execute 不得输出 0：{out}"
         );
+        // 真实测到 GPU 时间时，才允许输出数字。
+        s.stages.set(StageId::GpuExecute, Duration::from_micros(7));
+        let mut out3 = String::new();
+        s.write_json(&mut out3);
+        assert!(
+            !out3.contains("\"gpu_execute\":null") && !out3.contains("gpu_execute.unavailable"),
+            "真实 GPU 测量值必须输出数字（不是 null/原因）：{out3}"
+        );
         // 不适用（CPU 后端没有 GPU）：必须是 null + not_applicable 标记。
         let soft = stats(BackendKind::Soft);
         let mut out2 = String::new();
@@ -1323,14 +1508,40 @@ mod tests {
     }
 
     #[test]
-    fn d3d11_declares_gpu_and_compositor_unavailable() {
+    fn d3d11_declares_only_compositor_unavailable() {
         let unavail = BackendKind::D3d11.declared_unavailable();
-        assert!(unavail.iter().any(|(id, _)| *id == StageId::GpuExecute));
+        assert!(
+            !unavail.iter().any(|(id, _)| *id == StageId::GpuExecute),
+            "D3D11 已接 timestamp query，gpu_execute 不再声明为不可测"
+        );
         assert!(unavail.iter().any(|(id, _)| *id == StageId::Compositor));
-        // 而 D3D11 的 backend_submit 是可测的。
+        // gpu_execute / backend_submit 都是可测的。
+        assert!(BackendKind::D3d11
+            .capability(StageId::GpuExecute)
+            .is_measurable());
         assert!(BackendKind::D3d11
             .capability(StageId::BackendSubmit)
             .is_measurable());
+    }
+
+    #[test]
+    fn backend_stage_sum_excludes_concurrent_gpu_execute() {
+        let mut s = stats(BackendKind::D3d11);
+        s.stages
+            .set(StageId::BackendSubmit, Duration::from_micros(40));
+        s.stages
+            .set(StageId::PresentBlocking, Duration::from_micros(10));
+        s.stages.set(StageId::GpuExecute, Duration::from_micros(35));
+        assert_eq!(
+            s.backend_stage_sum(),
+            Duration::from_micros(50),
+            "GPU 执行与 CPU 提交并发，不能加进墙钟和"
+        );
+        // 但 GPU 测量值仍必须可见。
+        assert_eq!(
+            s.stages.get(StageId::GpuExecute),
+            Some(Duration::from_micros(35))
+        );
     }
 
     #[test]

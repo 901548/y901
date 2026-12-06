@@ -15,7 +15,7 @@ pub mod font;
 use windows_sys::Win32::Foundation::HWND;
 
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId, StageTimes};
-use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextMetrics, TextStyle};
+use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextDirection, TextMetrics, TextStyle};
 // 字形顶部公式只有一份实现（软/硬后端共用，防止两边漂移）
 use y901_render::font::glyph_top;
 
@@ -94,6 +94,16 @@ impl Acc {
     }
 }
 
+/// 一次 GPU render attempt 的只读快照。
+///
+/// 设备丢失时，被淘汰 attempt 的 timestamp 结果必须回滚；`upload` /
+/// `submit` / `present` 的跨尝试累计以及各种计数器**不在**此快照内。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuAttemptSnapshot {
+    gpu_execute: Acc,
+    gpu_failed: bool,
+}
+
 /// 一帧的后端累计器（`BackendAcc::default()` 即"本帧什么都没执行"）。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BackendAcc {
@@ -101,8 +111,13 @@ pub(crate) struct BackendAcc {
     pub(crate) upload: Acc,
     /// CPU 提交（`build_batches` + `render_batched` 到 present 之前；重试时 2 段）。
     pub(crate) submit: Acc,
+    /// GPU 执行（D3D11 timestamp query；与 CPU 提交**在时间上重叠**，不能相加）。
+    pub(crate) gpu_execute: Acc,
     /// `Present` 的 CPU 同步阻塞（重试时 2 段）。
     pub(crate) present: Acc,
+    /// GPU 查询创建/读取失败。失败帧不写 0，而是由 `flush_into` 写
+    /// `frame_unavailable` 解释"本帧为什么没有可信的 GPU 时间"。
+    pub(crate) gpu_failed: bool,
     /// 本帧实际提交的实例数（受 `INSTANCE_CAPACITY` 截断）。
     pub(crate) drawn: Option<u32>,
     /// 本帧批次数。
@@ -112,12 +127,39 @@ pub(crate) struct BackendAcc {
 }
 
 impl BackendAcc {
+    /// 捕获一次 render attempt 前的 GPU 状态。
+    ///
+    /// 只覆盖 `gpu_execute` / `gpu_failed`；其余阶段与计数器保持跨尝试累计。
+    #[must_use]
+    pub(crate) fn snapshot_gpu_attempt(&self) -> GpuAttemptSnapshot {
+        GpuAttemptSnapshot {
+            gpu_execute: self.gpu_execute,
+            gpu_failed: self.gpu_failed,
+        }
+    }
+
+    /// 丢弃被淘汰 attempt 的 GPU 结果，恢复到快照时刻。
+    ///
+    /// **只回滚 GPU 两字段**：`upload` / `submit` / `present` / `drawn` /
+    /// `batch_count` / `atlas_bytes` 都保留，继续按既有重试契约累计。
+    pub(crate) fn rollback_gpu_attempt(&mut self, snapshot: GpuAttemptSnapshot) {
+        self.gpu_execute = snapshot.gpu_execute;
+        self.gpu_failed = snapshot.gpu_failed;
+    }
+
     /// 把累计器写进 `RenderStats`（帧末、`take_render_stats` 之前调用一次）。
     pub(crate) fn flush_into(&self, stats: &mut RenderStats) {
         self.upload.flush(&mut stats.stages, StageId::Upload);
         self.submit.flush(&mut stats.stages, StageId::BackendSubmit);
+        self.gpu_execute
+            .flush(&mut stats.stages, StageId::GpuExecute);
         self.present
             .flush(&mut stats.stages, StageId::PresentBlocking);
+        if !self.gpu_execute.seen() && self.gpu_failed {
+            // **失败不能伪装成 0**：用本帧临时不可用解释，而不是留一个模糊的
+            // “本帧未经过该阶段”（render 明明走了 GPU 路径，只是计时失败）。
+            stats.frame_unavailable = GPU_TIMER_UNAVAILABLE;
+        }
         if let Some(n) = self.drawn {
             stats.counters.instance_drawn = n;
         }
@@ -126,6 +168,395 @@ impl BackendAcc {
         }
         stats.counters.atlas_upload_bytes = self.atlas_bytes;
     }
+}
+
+/// D3D11 GPU timestamp 查询不可用时的本帧原因。
+///
+/// 用静态切片是因为 `RenderStats::frame_unavailable` 是 `&'static [...]`：
+/// 统计交付不分配，失败路径也不能为了拼字符串分配。
+const GPU_TIMER_UNAVAILABLE: &[(StageId, &str)] = &[(
+    StageId::GpuExecute,
+    "D3D11 timestamp 查询不可用（创建/GetData 失败或 GPU 时钟不连续），本帧不伪造执行耗时",
+)];
+
+// ---------------------------------------------------------------------------
+// shaping（feature `shaping`）
+// ---------------------------------------------------------------------------
+
+/// shaped 行布局缓存槽数。与 SoftBackend 一样做直映射缓存，避免每帧重复付出
+/// rustybuzz 的成本；缓存项只取决于文本与最终物理字号。
+#[cfg(feature = "shaping")]
+const SHAPED_LAYOUT_SLOTS: usize = 64;
+
+#[cfg(feature = "shaping")]
+struct CachedShapedLayout {
+    text: String,
+    px_key: u32,
+    direction: TextDirection,
+    layout: std::sync::Arc<y901_render::text::ShapedLayout>,
+}
+
+#[cfg(feature = "shaping")]
+struct ShapedLayoutCache {
+    slots: std::sync::Mutex<Vec<Option<std::sync::Arc<CachedShapedLayout>>>>,
+}
+
+#[cfg(feature = "shaping")]
+impl ShapedLayoutCache {
+    fn new() -> Self {
+        Self {
+            slots: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
+        }
+    }
+
+    fn clear(&self) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .fill(None);
+    }
+
+    fn get_or_build(
+        &self,
+        engine: &dyn crate::backend::font::FontEngine,
+        text: &str,
+        px: f32,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        self.get_or_build_directional(engine, text, px, TextDirection::Auto)
+    }
+
+    fn get_or_build_directional(
+        &self,
+        engine: &dyn crate::backend::font::FontEngine,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        let px = px.max(1.0);
+        let px_key = px.to_bits();
+        let slot = shaped_layout_slot(text, px_key, direction);
+        {
+            let cache = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache[slot].as_ref() {
+                if entry.px_key == px_key && entry.direction == direction && entry.text == text {
+                    return Some(std::sync::Arc::clone(entry));
+                }
+            }
+        }
+
+        let layout = build_shaped_layout_directional(engine, text, px, direction)?;
+        let entry = std::sync::Arc::new(CachedShapedLayout {
+            text: text.to_owned(),
+            px_key,
+            direction,
+            layout: std::sync::Arc::new(layout),
+        });
+        let mut cache = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache[slot].as_ref() {
+            if existing.px_key == px_key && existing.direction == direction && existing.text == text
+            {
+                return Some(std::sync::Arc::clone(existing));
+            }
+        }
+        cache[slot] = Some(std::sync::Arc::clone(&entry));
+        Some(entry)
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_layout_slot(text: &str, px_key: u32, direction: TextDirection) -> usize {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    px_key.hash(&mut hasher);
+    direction.hash(&mut hasher);
+    hasher.finish() as usize & (SHAPED_LAYOUT_SLOTS - 1)
+}
+
+#[cfg(feature = "shaping")]
+#[allow(dead_code)]
+fn build_shaped_layout(
+    engine: &dyn crate::backend::font::FontEngine,
+    text: &str,
+    px: f32,
+) -> Option<y901_render::text::ShapedLayout> {
+    build_shaped_layout_directional(engine, text, px, TextDirection::Auto)
+}
+
+#[cfg(feature = "shaping")]
+fn build_shaped_layout_directional(
+    engine: &dyn crate::backend::font::FontEngine,
+    text: &str,
+    px: f32,
+    direction: TextDirection,
+) -> Option<y901_render::text::ShapedLayout> {
+    if direction == TextDirection::Auto && !y901_render::text::needs_shaping(text) {
+        return None;
+    }
+    y901_render::text::shape_text_by_cluster_with_direction(
+        text,
+        px.max(1.0),
+        direction,
+        |cluster| engine.face_for_cluster(cluster),
+        |face| engine.font_data_for(face),
+    )
+}
+
+/// 文本最终物理字号。
+///
+/// `TextStyle::size` 是逻辑像素，需要乘 DPI；没有显式字号时引擎本身已经按
+/// 物理字号构造（Windows 的 `FontConfig` 在窗口层乘过 DPI），不能再乘一次。
+#[cfg(feature = "shaping")]
+fn shaped_px(
+    engine: &dyn crate::backend::font::FontEngine,
+    style_px: Option<f32>,
+    dpi_scale: f32,
+    transform_scale: f32,
+) -> f32 {
+    let style_px = style_px.filter(|px| px.is_finite() && *px > 0.0);
+    let base = match style_px {
+        Some(px) => px * dpi_scale,
+        None => engine.size_px(),
+    };
+    (base * transform_scale).max(1.0)
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_line_size(
+    engine: &dyn crate::backend::font::FontEngine,
+    cache: &ShapedLayoutCache,
+    text: &str,
+    style: &TextStyle,
+    dpi_scale: f32,
+    line_h: f32,
+) -> Option<Size> {
+    if !y901_render::text::needs_shaping(text) {
+        return None;
+    }
+    let px = shaped_px(engine, style.size, dpi_scale, 1.0);
+    cache
+        .get_or_build(engine, text, px)
+        .map(|entry| Size::new(entry.layout.width, line_h))
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_line_metrics_for(
+    engine: &dyn crate::backend::font::FontEngine,
+    cache: &ShapedLayoutCache,
+    text: &str,
+    style: &TextStyle,
+    dpi_scale: f32,
+) -> Option<y901_ui::ShapedLineMetrics> {
+    shaped_line_metrics_for_directional(engine, cache, text, style, dpi_scale, TextDirection::Auto)
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_line_metrics_for_directional(
+    engine: &dyn crate::backend::font::FontEngine,
+    cache: &ShapedLayoutCache,
+    text: &str,
+    style: &TextStyle,
+    dpi_scale: f32,
+    direction: TextDirection,
+) -> Option<y901_ui::ShapedLineMetrics> {
+    if direction == TextDirection::Auto && !y901_render::text::needs_shaping(text) {
+        return None;
+    }
+    let px = shaped_px(engine, style.size, dpi_scale, 1.0);
+    cache
+        .get_or_build_directional(engine, text, px, direction)
+        .map(|entry| y901_ui::ShapedLineMetrics {
+            width: entry.layout.width,
+            carets: entry
+                .layout
+                .carets
+                .iter()
+                .map(|caret| y901_ui::TextCaret {
+                    offset: caret.byte,
+                    x: caret.x,
+                })
+                .collect(),
+        })
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_caret_x_for(
+    engine: &dyn crate::backend::font::FontEngine,
+    cache: &ShapedLayoutCache,
+    text: &str,
+    offset: usize,
+    style: &TextStyle,
+    dpi_scale: f32,
+) -> Option<f32> {
+    if !y901_render::text::needs_shaping(text) {
+        return None;
+    }
+    let px = shaped_px(engine, style.size, dpi_scale, 1.0);
+    cache
+        .get_or_build(engine, text, px)
+        .map(|entry| entry.layout.caret_x(offset))
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_caret_offset_for(
+    engine: &dyn crate::backend::font::FontEngine,
+    cache: &ShapedLayoutCache,
+    text: &str,
+    x: f32,
+    style: &TextStyle,
+    dpi_scale: f32,
+) -> Option<usize> {
+    if !y901_render::text::needs_shaping(text) {
+        return None;
+    }
+    let px = shaped_px(engine, style.size, dpi_scale, 1.0);
+    cache
+        .get_or_build(engine, text, px)
+        .map(|entry| entry.layout.caret_offset(x))
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapingEngineStatus {
+    /// 自研引擎已启用，复杂文本会走 shaped 路径。
+    SelfEngine,
+    /// 调用方显式选择 `Y901_FONT=legacy`，属于预期内的兼容路径。
+    LegacyExplicit,
+    /// 自研引擎创建失败后自动降级到 DirectWrite；启动期可查询，运行期拒绝安装。
+    LegacyAutoFallback,
+}
+
+#[cfg(feature = "shaping")]
+impl ShapingEngineStatus {
+    fn is_active(self) -> bool {
+        matches!(self, Self::SelfEngine)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::SelfEngine => "self",
+            Self::LegacyExplicit => "legacy",
+            Self::LegacyAutoFallback => "legacy(fallback)",
+        }
+    }
+}
+
+#[cfg(feature = "shaping")]
+struct CreatedShapingEngine {
+    engine: Box<dyn crate::backend::font::FontEngine>,
+    status: ShapingEngineStatus,
+    fallback_reason: Option<String>,
+}
+
+#[cfg(feature = "shaping")]
+fn runtime_fallback_error(status: ShapingEngineStatus, reason: Option<&str>) -> Option<String> {
+    (status == ShapingEngineStatus::LegacyAutoFallback).then(|| {
+        format!(
+            "shaping 自研引擎创建失败，运行期拒绝自动降级到 DirectWrite：{}（旧引擎保留）",
+            reason.unwrap_or("未知错误")
+        )
+    })
+}
+
+#[cfg(feature = "shaping")]
+fn create_shaping_engine(
+    font: &y901_runtime::FontConfig,
+    cell_w: f32,
+    cell_h: f32,
+) -> Result<CreatedShapingEngine, String> {
+    let requested = std::env::var("Y901_FONT").ok();
+    if requested.as_deref() == Some("legacy") {
+        eprintln!(
+            "[y901] shaping feature 已启用，但 Y901_FONT=legacy 显式选择 DirectWrite；\
+             复杂文本仍走逐字符兼容路径"
+        );
+        return Ok(CreatedShapingEngine {
+            engine: Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
+            status: ShapingEngineStatus::LegacyExplicit,
+            fallback_reason: None,
+        });
+    }
+
+    let path = crate::font_engine::resolve_font_path(font.family());
+    let built = crate::font_engine::load_font(&path).and_then(|data| {
+        crate::font_engine::MyFontEngine::new(data, font.size(), Size::new(cell_w, cell_h))
+    });
+    match built {
+        Ok(mut engine) => {
+            let (fallback_count, fallback_candidates) =
+                register_platform_fallbacks(&mut engine, &path);
+            eprintln!(
+                "[y901] 字形引擎：自研 MyFontEngine（feature shaping；\
+                 Y901_FONT={:?}，字体 {}，回退面 {}）",
+                requested, path, fallback_count
+            );
+            if fallback_count == 0 && fallback_candidates > 0 {
+                eprintln!(
+                    "[y901] shaping 已发现 {fallback_candidates} 个平台回退字体候选，\
+                     但没有一个成功注册；主字体缺失的复杂字形将显示为缺字"
+                );
+            }
+            Ok(CreatedShapingEngine {
+                engine: Box::new(engine),
+                status: ShapingEngineStatus::SelfEngine,
+                fallback_reason: None,
+            })
+        }
+        Err(err) => {
+            eprintln!(
+                "[y901] shaping 自研引擎初始化失败（{err}），自动回退 DirectWrite；\
+                 engine={}，复杂文本将退回逐字符兼容路径",
+                ShapingEngineStatus::LegacyAutoFallback.name()
+            );
+            Ok(CreatedShapingEngine {
+                engine: Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
+                status: ShapingEngineStatus::LegacyAutoFallback,
+                fallback_reason: Some(err),
+            })
+        }
+    }
+}
+
+/// 把平台候选字体注册为自研引擎的回退面。
+///
+/// `shape_text_by_cluster` 按 `face_for_cluster` 的结果分段，并从
+/// `GlyphKey.face` 取对应字体字节。只加载主字体而没有回退链时，主字体缺阿拉伯/
+/// 印度语系字形就只能得到 `.notdef`；因此 shaping 启动路径必须把
+/// `platform_fallback_paths()` 真正注册进去。
+///
+/// 返回 `(成功注册数, 实际尝试的候选数)`。候选文件存在但读取/解析失败只跳过，
+/// 不阻止后端启动；启动日志会记录注册结果。
+#[cfg(feature = "shaping")]
+fn register_platform_fallbacks(
+    engine: &mut crate::font_engine::MyFontEngine,
+    primary_path: &str,
+) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut tried = 0usize;
+    for path in crate::font_engine::platform_fallback_paths() {
+        if path == primary_path {
+            continue;
+        }
+        tried += 1;
+        match crate::font_engine::load_font(&path) {
+            Ok(data) => {
+                if engine.push_fallback(data) {
+                    added += 1;
+                } else {
+                    eprintln!("[y901] shaping 回退字体解析失败，已跳过：{path}");
+                }
+            }
+            Err(err) => eprintln!("[y901] shaping 回退字体读取失败，已跳过：{err}"),
+        }
+    }
+    (added, tried)
 }
 
 /// D3D11 渲染后端：持有设备、交换链与实例缓冲；它不认识 UI 树，只认实例。
@@ -160,6 +591,12 @@ pub struct D3dBackend {
     /// 为什么用"记录区间"而不是逐实例标记：图集实例的顺序就是 Z 序，
     /// 只需在帧末把这些区间与中间的图集段交替排开即可，实例数组本身不动。
     image_marks: Vec<(usize, usize, u64)>,
+    /// 复杂文本 shaped 行布局缓存（feature `shaping`）。
+    #[cfg(feature = "shaping")]
+    shaped_layouts: ShapedLayoutCache,
+    /// shaped 路径实际使用的引擎状态；启动期自动降级也可查询。
+    #[cfg(feature = "shaping")]
+    shaping_status: ShapingEngineStatus,
     /// 本帧批次规划结果；跨帧复用容量，避免含图片页面每帧分配 `Vec<Batch>`。
     ///
     /// `image_marks` 每帧由绘制阶段重建，批次仍必须每帧重算；
@@ -180,6 +617,8 @@ pub struct D3dBackend {
     acc: BackendAcc,
     /// 后端统计的帧号（仅用于 JSON 可读性，Runtime 侧另有自己的帧号）。
     stats_frame: u64,
+    /// runtime 调试入口设置的按需采样覆盖位；与 `Y901_RENDER_STATS` 取 OR。
+    stats_forced: bool,
     /// 仅测试：每次 `present` 前记下的 `sync_interval`。
     #[cfg(test)]
     pub present_sync_log: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
@@ -211,37 +650,54 @@ impl D3dBackend {
         let image_marks: Vec<(usize, usize, u64)> = Vec::new();
         // 字号是全局的（不支持富文本）：cell 尺寸由字号推出，见 cell_metrics_for。
         let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size());
-        // 字形引擎选择：`Y901_FONT=self` 用自研，否则 DirectWrite（默认）。
-        // 失败就**自动回退**到 DirectWrite，绝不让应用起不来。
-        let want_self = std::env::var("Y901_FONT")
-            .map(|v| v == "self")
-            .unwrap_or(false);
-        let (text, engine_name): (Box<dyn crate::backend::font::FontEngine>, &str) = if want_self {
-            match crate::font_engine::MyFontEngine::new(
-                crate::font_engine::load_font(&crate::font_engine::resolve_font_path(
-                    font.family(),
-                ))
-                .unwrap_or_default(),
-                font.size(),
-                Size::new(cell_w, cell_h),
-            ) {
-                Ok(e) => {
-                    eprintln!("[y901] 字形引擎：自研 MyFontEngine（ttf-parser + CPU 光栅化）");
-                    (Box::new(e), "self")
-                }
-                Err(err) => {
-                    eprintln!("[y901] 自研引擎初始化失败（{err}），回退 DirectWrite");
+        #[cfg(feature = "shaping")]
+        let (text, engine_name, shaping_status) = {
+            let created = create_shaping_engine(font, cell_w, cell_h)?;
+            (created.engine, created.status.name(), created.status)
+        };
+        #[cfg(not(feature = "shaping"))]
+        let (text, engine_name) = {
+            // 字形引擎选择：`Y901_FONT=self` 用自研，否则 DirectWrite（默认）。
+            // 失败就**自动回退**到 DirectWrite，绝不让应用起不来。
+            let want_self = std::env::var("Y901_FONT")
+                .map(|v| v == "self")
+                .unwrap_or(false);
+            let (text, engine_name): (Box<dyn crate::backend::font::FontEngine>, &str) =
+                if want_self {
+                    match crate::font_engine::MyFontEngine::new(
+                        crate::font_engine::load_font(&crate::font_engine::resolve_font_path(
+                            font.family(),
+                        ))
+                        .unwrap_or_default(),
+                        font.size(),
+                        Size::new(cell_w, cell_h),
+                    ) {
+                        Ok(e) => {
+                            eprintln!(
+                                "[y901] 字形引擎：自研 MyFontEngine（ttf-parser + CPU 光栅化）"
+                            );
+                            (Box::new(e), "self")
+                        }
+                        Err(err) => {
+                            eprintln!("[y901] 自研引擎初始化失败（{err}），回退 DirectWrite");
+                            (
+                                Box::new(TextEngine::new(
+                                    font.family(),
+                                    font.size(),
+                                    cell_w,
+                                    cell_h,
+                                )?),
+                                "legacy",
+                            )
+                        }
+                    }
+                } else {
                     (
                         Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
                         "legacy",
                     )
-                }
-            }
-        } else {
-            (
-                Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
-                "legacy",
-            )
+                };
+            (text, engine_name)
         };
         eprintln!(
             "[y901] backend ready: engine={engine_name} ascent={:.2} atlas={}",
@@ -254,6 +710,10 @@ impl D3dBackend {
             present_sync_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             gfx,
             image_marks,
+            #[cfg(feature = "shaping")]
+            shaped_layouts: ShapedLayoutCache::new(),
+            #[cfg(feature = "shaping")]
+            shaping_status,
             batches: Vec::new(),
             text,
             instances: Vec::with_capacity(4096),
@@ -267,6 +727,7 @@ impl D3dBackend {
             stats: None,
             acc: BackendAcc::default(),
             stats_frame: 0,
+            stats_forced: false,
         };
         let _ = backend.sync_atlas()?;
         Ok(backend)
@@ -279,6 +740,15 @@ impl D3dBackend {
     /// `color_end` 问题——不提前乘 alpha，而在 shader 的**最终输出**上乘一次。
     fn push_instance(&mut self, mut inst: Instance) {
         inst.params[3] = self.state.current_opacity();
+        self.instances.push(inst);
+    }
+
+    /// 入队一个实例，使用调用方已经取好的当前不透明度。
+    ///
+    /// 同一次 `draw_text` 内不会 push/pop 不透明度，逐字形重新求积只是重复工作。
+    #[inline]
+    fn push_instance_with_opacity(&mut self, mut inst: Instance, opacity: f32) {
+        inst.params[3] = opacity;
         self.instances.push(inst);
     }
 
@@ -298,6 +768,8 @@ impl D3dBackend {
         } else {
             1.0
         };
+        #[cfg(feature = "shaping")]
+        self.shaped_layouts.clear();
     }
 
     /// 切换主题（重建后需重传字形图集与清屏色）。
@@ -317,6 +789,7 @@ impl D3dBackend {
     ///
     /// **失败时保持旧引擎，不破坏当前渲染状态**——顺序是"先建新的，成功后才换"，
     /// 绝不出现"新引擎建失败但图集已清空"的中间态（那会整屏缺字）。
+    #[cfg(not(feature = "shaping"))]
     pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
         let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size());
         // 1) 先创建新引擎：这一步失败就直接返回，旧引擎与旧 cell 尺寸原封不动
@@ -325,6 +798,42 @@ impl D3dBackend {
         self.text = Box::new(text);
         self.cell = Size::new(cell_w, cell_h);
         Ok(())
+    }
+
+    /// 运行时切换字体（feature `shaping`）。
+    ///
+    /// 与默认路径一样先建新引擎、成功后再替换。显式 `Y901_FONT=legacy` 可以切换；
+    /// 若自研引擎创建失败并只能自动降级到 DirectWrite，本方法返回 `Err` 并保留旧引擎。
+    /// 替换成功后清空 shaped 布局缓存，防止旧字体的光标/推进继续命中。
+    #[cfg(feature = "shaping")]
+    pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
+        let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size());
+        let created = create_shaping_engine(font, cell_w, cell_h)?;
+        if let Some(err) =
+            runtime_fallback_error(created.status, created.fallback_reason.as_deref())
+        {
+            return Err(err);
+        }
+        self.text = created.engine;
+        self.shaping_status = created.status;
+        self.cell = Size::new(cell_w, cell_h);
+        self.shaped_layouts.clear();
+        Ok(())
+    }
+
+    /// 当前 D3D11 直通路径是否真正启用 shaped 文本。
+    ///
+    /// 显式 `Y901_FONT=legacy` 和启动期自动降级都返回 `false`；区别可通过
+    /// [`Self::shaping_engine_name`] 查看。
+    #[cfg(feature = "shaping")]
+    pub fn shaping_active(&self) -> bool {
+        self.shaping_status.is_active()
+    }
+
+    /// 当前 shaped 路径选择的引擎名：`self` / `legacy` / `legacy(fallback)`。
+    #[cfg(feature = "shaping")]
+    pub fn shaping_engine_name(&self) -> &'static str {
+        self.shaping_status.name()
     }
 
     /// 每帧开始：清空实例数组，并推进图集帧号（LRU 用）。
@@ -348,7 +857,7 @@ impl D3dBackend {
     /// `OnceLock`，所以这里每帧的代价是一次原子读 + 一次分支。
     pub(crate) fn stats_begin_frame(&mut self) {
         self.acc = BackendAcc::default();
-        if y901_runtime::render_stats::enabled() {
+        if self.stats_forced || y901_runtime::render_stats::enabled() {
             self.stats_frame = self.stats_frame.wrapping_add(1);
             match self.stats.as_mut() {
                 // 复用上一帧的对象（零分配），并清掉上一帧的阶段/计数器。
@@ -359,6 +868,13 @@ impl D3dBackend {
             // 关闭统计：连对象都不留（`take_render_stats` 因此返回 `None`）。
             self.stats = None;
         }
+    }
+
+    /// runtime 调试入口的按需采样覆盖位。
+    ///
+    /// 只影响当前窗口；不修改 `Y901_RENDER_STATS` 的进程级缓存。
+    pub(crate) fn set_stats_forced(&mut self, forced: bool) {
+        self.stats_forced = forced;
     }
 
     /// 打点起点；**统计关闭时返回 `None` 且不读时钟**。
@@ -581,6 +1097,9 @@ impl D3dBackend {
         // 并回填 `drawn`（受 `INSTANCE_CAPACITY` 截断后的实际实例数）。
         // 借用技巧：`acc` 只借 `self.acc`、`render_batched` 只借 `self.gfx` 与
         // `self.instances` —— 三个**不同字段**，因此可以同时存在。
+        // 首次 Present 若设备丢失，这次 attempt 的 GPU 查询结果会被淘汰；
+        // 先保存只含 GPU 字段的基线，重建后重试只交付最后一次尝试。
+        let gpu_attempt = self.acc.snapshot_gpu_attempt();
         let acc = if self.stats.is_some() {
             Some(&mut self.acc)
         } else {
@@ -591,6 +1110,9 @@ impl D3dBackend {
                 .render_batched_timed(&self.instances, &self.batches, sync_interval, acc);
 
         if Gfx::device_lost(hr) {
+            // 被淘汰 attempt 的 GPU 时长/失败状态不得进入最终帧；upload /
+            // submit / present 等跨尝试累计保持不变。
+            self.acc.rollback_gpu_attempt(gpu_attempt);
             eprintln!("[y901] device lost: 0x{:08X}, rebuilding", hr as u32);
             // 设备重建计入 `backend_submit`（它在两次提交之间，属提交侧准备）。
             let t_rebuild = self.stats_mark();
@@ -705,6 +1227,16 @@ impl D3dBackend {
         }
     }
 
+    /// shaped 字形必须有明确裁剪才能重映射 UV。正常 Window 路径由 `begin()`
+    /// 压入客户区；直接使用公开后端的调用方若尚未压栈，则回退到视口，
+    /// 不能像旧路径那样静默丢字。
+    #[cfg(feature = "shaping")]
+    fn shaped_glyph_clip(&self) -> Rect {
+        self.state
+            .current_clip()
+            .unwrap_or_else(|| Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h))
+    }
+
     /// 把字形推进实例列表。
     ///
     /// `span` 来自通用显示宽度契约（`y901_core::char_width`）：ASCII=1，CJK=2。
@@ -757,6 +1289,10 @@ impl D3dBackend {
     /// `px_final = px * current_scale()`；cell 用 `cell_metrics_for(px_final)`（与度量同源）；
     /// 字形用 `glyph_at_size(ch, px_final)` 并 **1:1 绘制**（不走 mip 选级，避免双重缩放）。
     fn draw_text_sized(&mut self, origin: Pos, text: &str, style: &TextStyle, px: f32) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_text_shaped(origin, text, style, Some(px)) {
+            return width;
+        }
         // **DPI × 变换缩放**（两个不同来源，不重复）。
         let px_final = (px * self.dpi_scale * self.current_scale()).max(1.0);
         let (cell_w, cell_h) = y901_render::cell_metrics_for(px_final);
@@ -793,6 +1329,159 @@ impl D3dBackend {
             pen_x += span * cell_w;
         }
         pen_x - start
+    }
+
+    /// shaped 绘制：同一行只 shape 一次，所有字形按最终物理字号取图集位图。
+    ///
+    /// 屏幕坐标在入口统一映射一次；layout 里的 `x/y` 已经按
+    /// `px_final = base × DPI × transform_scale` 计算，不能再走
+    /// `push_glyph_sized` 的二次数值变换。最终仍通过 `push_instance` 入队，
+    /// 因而裁剪、不透明度、粗体和变换语义与旧路径共用同一条提交管线。
+    #[cfg(feature = "shaping")]
+    fn draw_text_shaped(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        style_px: Option<f32>,
+    ) -> Option<f32> {
+        self.draw_text_shaped_directional(origin, text, style, style_px, TextDirection::Auto)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn draw_text_shaped_directional(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        style_px: Option<f32>,
+        direction: TextDirection,
+    ) -> Option<f32> {
+        if direction == TextDirection::Auto && !y901_render::text::needs_shaping(text) {
+            return None;
+        }
+        let scale = self.current_scale();
+        let px_final = shaped_px(self.text.as_ref(), style_px, self.dpi_scale, scale);
+        let layout = self.shaped_layouts.get_or_build_directional(
+            self.text.as_ref(),
+            text,
+            px_final,
+            direction,
+        )?;
+        let mapped = self.map_pos(origin);
+        let (cell_w, cell_h) = y901_render::cell_metrics_for(px_final);
+        let base_ascent = self.text.ascent();
+        let base_cell_h = self.cell.h;
+        let ascent_ratio = if base_cell_h > 0.0 {
+            base_ascent / base_cell_h
+        } else {
+            0.8
+        };
+        let ascent = cell_h * ascent_ratio;
+        let width = layout.layout.width;
+        let box_w = width.max(cell_w);
+
+        if style.bg.a > 0.0 {
+            self.fill_rect_device(Rect::new(mapped.x, mapped.y, box_w, cell_h), style.bg);
+        }
+        if style.underline {
+            self.fill_rect_device(
+                Rect::new(mapped.x, mapped.y + cell_h - 2.0, box_w, 1.0),
+                style.fg,
+            );
+        }
+
+        for glyph in &layout.layout.glyphs {
+            self.push_shaped_glyph_device(
+                mapped.x + glyph.x,
+                mapped.y + glyph.y,
+                y901_render::text::GlyphKey::new(glyph.face, glyph.glyph),
+                style.fg,
+                style.bold,
+                px_final,
+                ascent,
+            );
+        }
+        Some(width)
+    }
+
+    /// 以**设备坐标**提交纯色矩形（调用方已完成变换映射）。
+    #[cfg(feature = "shaping")]
+    fn fill_rect_device(&mut self, rect: Rect, color: Color) {
+        let Some(r) = self.clip_of(rect) else {
+            return;
+        };
+        self.push_instance(Instance::solid(
+            [r.x, r.y],
+            [r.w, r.h],
+            [0.0, 0.0, 0.0, 0.0],
+            [color.r, color.g, color.b, color.a],
+        ));
+    }
+
+    /// 以**设备坐标**提交一个 shaped 字形。
+    ///
+    /// 与 `push_glyph_sized` 的差别只有两点：字形用 `GlyphKey` 查（连字/上下文
+    /// 字形不能退回 cmap），水平位置来自 shaping 结果而不是格宽居中补偿。
+    #[cfg(feature = "shaping")]
+    #[allow(clippy::too_many_arguments)]
+    fn push_shaped_glyph_device(
+        &mut self,
+        x: f32,
+        y: f32,
+        key: y901_render::text::GlyphKey,
+        color: Color,
+        bold: bool,
+        px: f32,
+        ascent: f32,
+    ) {
+        let atlas_size = self.text.atlas_size() as f32;
+        let picked = match self.text.glyph_keyed_at(key, 0, px) {
+            Some(g) if g.width > 0 && g.height > 0 => Some((
+                g.width,
+                g.height,
+                g.bearing_x,
+                g.bearing_y,
+                g.atlas_x,
+                g.atlas_y,
+            )),
+            _ => None,
+        };
+        let Some((gw, gh, gbx, gby, gax, gay)) = picked else {
+            return;
+        };
+
+        let top = glyph_top(y, ascent, gby as f32, gh as f32);
+        let pos = snap_glyph_pos(Pos::new(x + gbx as f32, top));
+        let size = [gw as f32, gh as f32];
+        let uv = [
+            gax as f32 / atlas_size,
+            gay as f32 / atlas_size,
+            (gax + gw) as f32 / atlas_size,
+            (gay + gh) as f32 / atlas_size,
+        ];
+        let rgba = [color.r, color.g, color.b, color.a];
+
+        let clip = self.shaped_glyph_clip();
+        let Some(quad) = clip_quad(pos, size, uv, clip) else {
+            return;
+        };
+        self.push_instance(Instance {
+            pos: [quad.pos.x, quad.pos.y],
+            size: quad.size,
+            uv_rect: quad.uv,
+            color: rgba,
+            ..Default::default()
+        });
+        if bold {
+            self.push_instance(Instance {
+                pos: [quad.pos.x + 1.0, quad.pos.y],
+                size: quad.size,
+                uv_rect: quad.uv,
+                color: rgba,
+                ..Default::default()
+            });
+        }
     }
 
     /// 按字号推入一个字形四边形（1:1，不做 mip 缩放）。
@@ -868,13 +1557,10 @@ impl D3dBackend {
         }
     }
 
-    fn push_glyph(&mut self, x: f32, y: f32, span: f32, ch: char, color: Color, bold: bool) {
-        let atlas_size = self.text.atlas_size() as f32;
-        let ascent = self.text.ascent();
-
+    fn push_glyph(&mut self, x: f32, y: f32, span: f32, ch: char, run: &GlyphRunState) {
         // 先按**当前缩放**选一级字形；`scale >= 1` 时这个调用就是 L0（不生成 mip）。
         // 用 `ScaledGlyph` 而不是 `GlyphInfo`：它带着"实际用的级 + 该级的图集矩形 + 该级自己的 bearing"。
-        let scale = self.current_scale();
+        let scale = run.scale;
         let Some(sel) = self.text.glyph_at_scale(ch, scale) else {
             return;
         };
@@ -918,49 +1604,70 @@ impl D3dBackend {
         // 四边形尺寸取整后，**顶部也要用同一个取整高度**：
         // `glyph_top` 里是 `基线 − bearing − 高度`，若高度用未取整的 3.6
         // 而四边形按 4 行画，就会整体下移半像素，与 CPU 后端差一行。
-        let top = glyph_top(origin.y, ascent * k, bear_y_final, size[1]);
+        let top = glyph_top(origin.y, run.ascent * k, bear_y_final, size[1]);
         // **整像素吸附**：位置与尺寸都吸到整数，避免线性采样在半像素上重采样。
         let pos = snap_glyph_pos(Pos::new(origin.x + (offset_x + bear_x_final) * k, top));
         // UV 指向**所选级**在图集里的矩形
         let uv = [
-            sel.slot.atlas_x as f32 / atlas_size,
-            sel.slot.atlas_y as f32 / atlas_size,
-            (sel.slot.atlas_x + sel.slot.width) as f32 / atlas_size,
-            (sel.slot.atlas_y + sel.slot.height) as f32 / atlas_size,
+            sel.slot.atlas_x as f32 / run.atlas_size,
+            sel.slot.atlas_y as f32 / run.atlas_size,
+            (sel.slot.atlas_x + sel.slot.width) as f32 / run.atlas_size,
+            (sel.slot.atlas_y + sel.slot.height) as f32 / run.atlas_size,
         ];
-        let rgba = [color.r, color.g, color.b, color.a];
+        let rgba = [run.color.r, run.color.g, run.color.b, run.color.a];
 
         // 字形也要裁剪：`clip_of` 只作用于 fill_rect，字形是带 UV 的矩形，
         // 必须按裁剪框缩放并重映射 UV（否则会画到客户区外，见 §34）。
-        let Some(clip) = self.state.current_clip() else {
+        let Some(clip) = run.clip else {
             return;
         };
         let Some(quad) = clip_quad(pos, size, uv, clip) else {
             return;
         };
 
-        self.push_instance(Instance {
-            pos: [quad.pos.x, quad.pos.y],
-            size: quad.size,
-            uv_rect: quad.uv,
-            color: rgba,
-            ..Default::default()
-        });
+        self.push_instance_with_opacity(
+            Instance {
+                pos: [quad.pos.x, quad.pos.y],
+                size: quad.size,
+                uv_rect: quad.uv,
+                color: rgba,
+                ..Default::default()
+            },
+            run.opacity,
+        );
 
         // 假粗体：右移 1px 再画一遍（比加载粗体字形便宜，且等宽不变）。
         //
         // **必须用裁剪后的 `quad`**：第一条实例已经被 clip 收窄，第二条若还用
         // 原始的 `pos/size/uv`，粗体字就会画到 clip 之外（与 `push_glyph_sized` 不一致）。
-        if bold {
-            self.push_instance(Instance {
-                pos: [quad.pos.x + 1.0, quad.pos.y],
-                size: quad.size,
-                uv_rect: quad.uv,
-                color: rgba,
-                ..Default::default()
-            });
+        if run.bold {
+            self.push_instance_with_opacity(
+                Instance {
+                    pos: [quad.pos.x + 1.0, quad.pos.y],
+                    size: quad.size,
+                    uv_rect: quad.uv,
+                    color: rgba,
+                    ..Default::default()
+                },
+                run.opacity,
+            );
         }
     }
+}
+
+/// 一行文本内对所有字形都成立的绘制状态。
+///
+/// `draw_text` 的循环不会改变这些值；逐字形重新调 trait/栈查询只会重复开销。
+/// 坐标仍沿用原来的逐字计算，避免引入任何浮点重排导致像素漂移。
+#[derive(Clone, Copy)]
+struct GlyphRunState {
+    atlas_size: f32,
+    ascent: f32,
+    scale: f32,
+    clip: Option<Rect>,
+    opacity: f32,
+    color: Color,
+    bold: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -985,6 +1692,14 @@ fn to_gpu_instance(i: &y901_runtime::gfx::GfxInstance) -> Instance {
         color_end: i.color_end,
         gradient: i.gradient,
         params: i.params,
+    }
+}
+
+#[cfg(test)]
+impl D3dBackend {
+    /// 测试专用：确认当前 D3D11 设备是否已持有图集纹理。
+    pub(crate) fn atlas_uploaded_for_test(&self) -> bool {
+        self.gfx.has_atlas()
     }
 }
 
@@ -1102,8 +1817,91 @@ impl TextMetrics for D3dBackend {
             }
             _ => self.cell,
         };
+        #[cfg(feature = "shaping")]
+        if let Some(size) = shaped_line_size(
+            self.text.as_ref(),
+            &self.shaped_layouts,
+            text,
+            style,
+            self.dpi_scale,
+            cell.h,
+        ) {
+            return size;
+        }
         let cols: u32 = text.chars().map(|c| self.text.cell_span(c)).sum();
         Size::new(cols as f32 * cell.w, cell.h)
+    }
+
+    fn shaped_line(&self, text: &str, style: &TextStyle) -> Option<y901_ui::ShapedLineMetrics> {
+        #[cfg(feature = "shaping")]
+        {
+            shaped_line_metrics_for(
+                self.text.as_ref(),
+                &self.shaped_layouts,
+                text,
+                style,
+                self.dpi_scale,
+            )
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style);
+            None
+        }
+    }
+
+    fn shaped_line_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<y901_ui::ShapedLineMetrics> {
+        #[cfg(feature = "shaping")]
+        {
+            shaped_line_metrics_for_directional(
+                self.text.as_ref(),
+                &self.shaped_layouts,
+                text,
+                style,
+                self.dpi_scale,
+                direction,
+            )
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style, direction);
+            None
+        }
+    }
+
+    fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(x) = shaped_caret_x_for(
+            self.text.as_ref(),
+            &self.shaped_layouts,
+            text,
+            offset,
+            style,
+            self.dpi_scale,
+        ) {
+            return x;
+        }
+        cell_caret_x(self, text, offset, style)
+    }
+
+    fn caret_offset(&self, text: &str, x: f32, style: &TextStyle) -> usize {
+        #[cfg(feature = "shaping")]
+        if let Some(offset) = shaped_caret_offset_for(
+            self.text.as_ref(),
+            &self.shaped_layouts,
+            text,
+            x,
+            style,
+            self.dpi_scale,
+        ) {
+            return offset;
+        }
+        cell_caret_offset(self, text, x, style)
     }
 
     fn line_height(&self, style: &TextStyle) -> f32 {
@@ -1131,6 +1929,38 @@ impl TextMetrics for D3dBackend {
         // PMv2 进程下两者可以不同，用系统 DPI 会在这类机器上静默错位。
         self.dpi_scale
     }
+}
+
+/// 逐字符光标 X 的默认算法（与 `TextMetrics::caret_x` 的默认实现同口径）。
+fn cell_caret_x(metrics: &dyn TextMetrics, text: &str, offset: usize, style: &TextStyle) -> f32 {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let mut x = 0.0;
+    let mut buf = [0u8; 4];
+    for ch in text[..offset].chars() {
+        x += metrics.measure_text(ch.encode_utf8(&mut buf), style).w;
+    }
+    x
+}
+
+/// 逐字符反查光标的默认算法（与 `TextMetrics::caret_offset` 的默认实现同口径）。
+fn cell_caret_offset(metrics: &dyn TextMetrics, text: &str, x: f32, style: &TextStyle) -> usize {
+    let mut best = 0;
+    let mut best_dist = x.abs();
+    let mut pen = 0.0;
+    let mut buf = [0u8; 4];
+    for (idx, ch) in text.char_indices() {
+        pen += metrics.measure_text(ch.encode_utf8(&mut buf), style).w;
+        let boundary = idx + ch.len_utf8();
+        let dist = (x - pen).abs();
+        if dist < best_dist {
+            best = boundary;
+            best_dist = dist;
+        }
+    }
+    best
 }
 
 impl D3dBackend {
@@ -1426,6 +2256,19 @@ impl RenderCtx for D3dBackend {
                 return self.draw_text_sized(origin, text, style, px);
             }
         }
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_text_shaped(origin, text, style, None) {
+            return width;
+        }
+        let run = GlyphRunState {
+            atlas_size: self.text.atlas_size() as f32,
+            ascent: self.text.ascent(),
+            scale: self.current_scale(),
+            clip: self.state.current_clip(),
+            opacity: self.state.current_opacity(),
+            color: style.fg,
+            bold: style.bold,
+        };
         let mut pen_x = origin.x;
         for ch in text.chars() {
             // 格数只有一个来源（`y901_core::char_width` 经 `cell_span`），不做二次加工；
@@ -1439,7 +2282,7 @@ impl RenderCtx for D3dBackend {
                 );
             }
             if ch != ' ' {
-                self.push_glyph(pen_x, origin.y, span, ch, style.fg, style.bold);
+                self.push_glyph(pen_x, origin.y, span, ch, &run);
             }
             if style.underline {
                 self.fill_rect(
@@ -1450,6 +2293,28 @@ impl RenderCtx for D3dBackend {
             pen_x += span * self.cell.w;
         }
         pen_x - origin.x
+    }
+
+    fn draw_text_directional(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        if direction == TextDirection::Auto {
+            return self.draw_text(origin, text, style);
+        }
+        #[cfg(feature = "shaping")]
+        {
+            let px = style.size.filter(|px| px.is_finite() && *px > 0.0);
+            if let Some(width) =
+                self.draw_text_shaped_directional(origin, text, style, px, direction)
+            {
+                return width;
+            }
+        }
+        self.draw_text(origin, text, style)
     }
 
     fn push_transform(&mut self, origin: Pos, scale: f32) {
@@ -1489,6 +2354,7 @@ impl RenderCtx for D3dBackend {
 }
 
 /// 一个带纹理坐标的矩形（供裁剪使用）。
+#[derive(Debug)]
 struct ClippedQuad {
     pos: Pos,
     size: [f32; 2],
@@ -1509,6 +2375,11 @@ fn clip_quad(pos: Pos, size: [f32; 2], uv: [f32; 4], clip: Rect) -> Option<Clipp
         return None;
     }
     let quad = Rect::new(pos.x, pos.y, size[0], size[1]);
+    // 绝大多数字形在视口/脏区内：完全包含时 UV 不需要重映射，
+    // 直接返回原四边形可省掉两次除法和四次插值。
+    if clip.contains_rect(quad) {
+        return Some(ClippedQuad { pos, size, uv });
+    }
     let inter = quad.intersect(clip);
     if inter.is_empty() {
         return None;
@@ -1556,8 +2427,57 @@ pub(crate) fn glyph_offset(span: f32, cell_w: f32, advance: f32) -> f32 {
 
 #[cfg(test)]
 mod glyph_geometry_tests {
-    use super::{glyph_offset, glyph_top, snap_glyph_pos};
-    use y901_ui::Pos;
+    use super::{clip_quad, glyph_offset, glyph_top, snap_glyph_pos, ClippedQuad};
+    use y901_ui::{Pos, Rect};
+
+    /// 优化前的参考实现：保留旧的“先交叠、再除法重映射 UV”路径。
+    fn clip_quad_reference(
+        pos: Pos,
+        size: [f32; 2],
+        uv: [f32; 4],
+        clip: Rect,
+    ) -> Option<ClippedQuad> {
+        if size[0] <= 0.0 || size[1] <= 0.0 {
+            return None;
+        }
+        let quad = Rect::new(pos.x, pos.y, size[0], size[1]);
+        let inter = quad.intersect(clip);
+        if inter.is_empty() {
+            return None;
+        }
+        let sx = inter.w / quad.w;
+        let sy = inter.h / quad.h;
+        let du = uv[2] - uv[0];
+        let dv = uv[3] - uv[1];
+        let ox = (inter.x - quad.x) / quad.w;
+        let oy = (inter.y - quad.y) / quad.h;
+        Some(ClippedQuad {
+            pos: Pos::new(inter.x, inter.y),
+            size: [inter.w, inter.h],
+            uv: [
+                uv[0] + du * ox,
+                uv[1] + dv * oy,
+                uv[0] + du * (ox + sx),
+                uv[1] + dv * (oy + sy),
+            ],
+        })
+    }
+
+    fn assert_quad_close(actual: ClippedQuad, expected: ClippedQuad, context: &str) {
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-5;
+        assert!(
+            close(actual.pos.x, expected.pos.x)
+                && close(actual.pos.y, expected.pos.y)
+                && close(actual.size[0], expected.size[0])
+                && close(actual.size[1], expected.size[1])
+                && actual
+                    .uv
+                    .iter()
+                    .zip(expected.uv.iter())
+                    .all(|(a, b)| close(*a, *b)),
+            "{context}: 快路径与参考实现不一致\nactual={actual:?}\nexpected={expected:?}"
+        );
+    }
 
     /// D3D quad top must follow the shared bottom-bearing convention, including descenders.
     #[test]
@@ -1642,6 +2562,115 @@ mod glyph_geometry_tests {
         let center = off + 17.0 / 2.0;
         assert!((center - 8.0).abs() < 1e-4, "仍应居中，实际 {center}");
     }
+
+    #[test]
+    fn clip_quad_fully_contained_is_identity() {
+        let pos = Pos::new(8.0, 12.0);
+        let size = [4.0, 6.0];
+        let uv = [0.125, 0.25, 0.375, 0.5];
+        let quad = clip_quad(pos, size, uv, Rect::new(0.0, 0.0, 100.0, 100.0))
+            .expect("完全包含的字形必须保留");
+
+        assert_eq!(quad.pos, pos);
+        assert_eq!(quad.size, size);
+        assert_eq!(quad.uv, uv);
+    }
+
+    #[test]
+    fn clip_quad_partial_overlap_matches_reference() {
+        let cases = [
+            (
+                Pos::new(90.0, 10.0),
+                [20.0, 6.0],
+                [0.1, 0.2, 0.3, 0.4],
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+            ),
+            (
+                Pos::new(-4.0, 20.0),
+                [10.0, 8.0],
+                [0.0, 0.0, 1.0, 1.0],
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+            ),
+            (
+                Pos::new(30.0, 30.0),
+                [10.0, 10.0],
+                [0.25, 0.25, 0.75, 0.75],
+                Rect::new(35.0, 35.0, 1.0, 1.0),
+            ),
+        ];
+        for (index, (pos, size, uv, clip)) in cases.into_iter().enumerate() {
+            let fast = clip_quad(pos, size, uv, clip);
+            let reference = clip_quad_reference(pos, size, uv, clip);
+            match (fast, reference) {
+                (Some(fast), Some(reference)) => {
+                    assert_quad_close(fast, reference, &format!("partial case {index}"));
+                }
+                (None, None) => {}
+                other => panic!("partial case {index}: 快路径/参考实现返回不一致: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn clip_quad_outside_is_none() {
+        for pos in [
+            Pos::new(-20.0, 10.0),
+            Pos::new(100.0, 10.0),
+            Pos::new(10.0, -20.0),
+            Pos::new(10.0, 100.0),
+        ] {
+            assert!(
+                clip_quad(
+                    pos,
+                    [8.0, 8.0],
+                    [0.0, 0.0, 1.0, 1.0],
+                    Rect::new(0.0, 0.0, 100.0, 100.0)
+                )
+                .is_none(),
+                "完全在裁剪框外的字形必须被丢弃：{pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_quad_grid_matches_reference() {
+        let positions = [-12.0_f32, 0.0, 8.0, 48.0, 92.0, 100.0, 120.0];
+        let sizes = [0.0_f32, 1.0, 4.0, 16.0];
+        let clips = [
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(10.0, 20.0, 30.0, 40.0),
+            Rect::new(-5.0, -5.0, 20.0, 200.0),
+        ];
+        for &x in &positions {
+            for &y in &[positions[0], positions[2], positions[5]] {
+                for &w in &sizes {
+                    for &h in &[sizes[0], sizes[1], sizes[3]] {
+                        for clip in clips {
+                            let fast =
+                                clip_quad(Pos::new(x, y), [w, h], [0.0, 0.0, 1.0, 1.0], clip);
+                            let reference = clip_quad_reference(
+                                Pos::new(x, y),
+                                [w, h],
+                                [0.0, 0.0, 1.0, 1.0],
+                                clip,
+                            );
+                            match (fast, reference) {
+                                (Some(fast), Some(reference)) => assert_quad_close(
+                                    fast,
+                                    reference,
+                                    &format!("grid x={x} y={y} w={w} h={h} clip={clip:?}"),
+                                ),
+                                (None, None) => {}
+                                other => {
+                                    panic!("grid x={x} y={y} w={w} h={h} clip={clip:?}: {other:?}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1687,33 +2716,42 @@ mod gfx_layout_tests {
 /// 手动运行：`cargo test -p y901-backend-win32 -- --ignored rebuild_reuploads_atlas`
 #[cfg(test)]
 mod rebuild_atlas_tests {
-    use y901_runtime::gfx::{PlatformWindowHandle, RenderBackend};
+    /// 真机条件缺失时留痕跳过：默认 `#[ignore]`，但 `--ignored` 运行时也不能静默算通过。
+    fn skip(reason: &str) {
+        let path = std::env::temp_dir().join("y901-test-skips.txt");
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+        writeln!(f, "SKIP[GPU]: backend_rebuild_atlas {reason}")
+            .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+        eprintln!("SKIP[GPU]: backend_rebuild_atlas {reason}");
+    }
 
     #[test]
     #[ignore = "需要真实窗口与 D3D11 设备"]
     fn rebuild_reuploads_atlas() {
-        let window = match crate::Window::create(&y901_runtime::Options::default()) {
+        let mut window = match crate::Window::create(&y901_runtime::Options::default()) {
             Ok(w) => w,
             Err(err) => {
-                eprintln!("[skip] 无法创建窗口（需要交互式桌面）：{err}");
+                skip(&format!("无法创建窗口（需要交互式桌面）：{err}"));
                 return;
             }
         };
-        let hwnd = window.hwnd();
-        let handle = PlatformWindowHandle::Win32(hwnd);
-        let mut backend = match <super::D3dBackend as RenderBackend>::create(handle, 800, 600) {
-            Ok(b) => b,
-            Err(err) => {
-                // 无 GPU 访问（远程会话 / 权限受限）时跳过：这不是产品缺陷
-                eprintln!("[skip] 无法创建 D3D11 设备：{err}");
-                return;
-            }
-        };
-        assert!(backend.gfx.has_atlas(), "初次创建后应已有图集");
-
-        backend.rebuild(800, 600).expect("rebuild");
         assert!(
-            backend.gfx.has_atlas(),
+            window
+                .d3d_atlas_uploaded_for_test()
+                .expect("Window::create 必须创建 D3D11 后端"),
+            "初次创建后应已有图集"
+        );
+
+        window.rebuild_d3d_backend_for_test().expect("rebuild");
+        assert!(
+            window
+                .d3d_atlas_uploaded_for_test()
+                .expect("rebuild 后 Window 必须仍有 D3D11 后端"),
             "rebuild 后必须重新上传图集，否则采样空纹理"
         );
     }
@@ -1825,7 +2863,7 @@ mod clip_quad_tests {
 
 #[cfg(test)]
 mod render_stats_tests {
-    use super::{Acc, BackendAcc};
+    use super::{Acc, BackendAcc, GPU_TIMER_UNAVAILABLE};
     use std::time::Duration;
     use y901_runtime::render_stats::{BackendKind, RenderStats, StageId, StageTimes};
 
@@ -1892,6 +2930,7 @@ mod render_stats_tests {
     fn flush_into_writes_only_executed_stages_and_all_counters() {
         let mut acc = BackendAcc::default();
         acc.submit.add(Duration::from_micros(5));
+        acc.gpu_execute.add(Duration::from_micros(2));
         acc.atlas_bytes = 4096;
         acc.drawn = Some(12);
         acc.batch_count = Some(3);
@@ -1902,6 +2941,11 @@ mod render_stats_tests {
             s.stages.get(StageId::BackendSubmit),
             Some(Duration::from_micros(5))
         );
+        assert_eq!(
+            s.stages.get(StageId::GpuExecute),
+            Some(Duration::from_micros(2)),
+            "GPU 阶段有真实测量值时必须写入"
+        );
         // 没执行的两个阶段必须保持 None。
         assert!(s.stages.get(StageId::Upload).is_none());
         assert!(s.stages.get(StageId::PresentBlocking).is_none());
@@ -1911,18 +2955,133 @@ mod render_stats_tests {
     }
 
     #[test]
-    fn flush_into_never_writes_an_unmeasurable_stage() {
-        // 直接证明：累计器不可能把 gpu_execute / compositor 变成 Measured
-        //（这两个 StageId 在 flush_into 里根本没出现）。
+    fn flush_into_never_writes_compositor() {
+        // 合成器永远不可测：`flush_into` 里根本没有这个 StageId。
         let mut acc = BackendAcc::default();
         acc.submit.add(Duration::from_micros(1));
         acc.present.add(Duration::from_micros(2));
         acc.upload.add(Duration::from_micros(3));
         let mut s = RenderStats::new(1, BackendKind::D3d11);
         acc.flush_into(&mut s);
-        assert!(s.stages.get(StageId::GpuExecute).is_none());
         assert!(s.stages.get(StageId::Compositor).is_none());
         // 且整份数据能通过自检（说明没有自相矛盾）。
+        assert_eq!(s.validate(), Ok(()));
+    }
+
+    #[test]
+    fn flush_into_explains_gpu_query_failure_instead_of_writing_zero() {
+        let mut acc = BackendAcc::default();
+        acc.submit.add(Duration::from_micros(1));
+        acc.gpu_failed = true;
+        let mut s = RenderStats::new(1, BackendKind::D3d11);
+        acc.flush_into(&mut s);
+
+        assert!(
+            s.stages.get(StageId::GpuExecute).is_none(),
+            "查询失败不得写 0（或任何伪测量值）"
+        );
+        assert_eq!(
+            s.stage(StageId::GpuExecute),
+            y901_runtime::render_stats::Stage::Unavailable(
+                "D3D11 timestamp 查询不可用（创建/GetData 失败或 GPU 时钟不连续），本帧不伪造执行耗时"
+            )
+        );
+        assert_eq!(s.validate(), Ok(()));
+    }
+
+    #[test]
+    fn flush_into_does_not_mask_a_successful_measurement_with_failure_reason() {
+        // 设备丢失重试：第一次查询失败、第二次成功，仍应交付真实测量值。
+        let mut acc = BackendAcc::default();
+        acc.gpu_execute.add(Duration::from_micros(4));
+        acc.gpu_failed = true;
+        let mut s = RenderStats::new(1, BackendKind::D3d11);
+        acc.flush_into(&mut s);
+        assert_eq!(
+            s.stage(StageId::GpuExecute),
+            y901_runtime::render_stats::Stage::Measured(Duration::from_micros(4))
+        );
+    }
+
+    #[test]
+    fn gpu_attempt_rollback_discards_rejected_timing() {
+        // 首次 attempt 已量到 4µs 但被 Present 设备丢失淘汰；回滚后只保留
+        // 重试 attempt 的 7µs，不能相加成 11µs。
+        let mut acc = BackendAcc::default();
+        let baseline = acc.snapshot_gpu_attempt();
+        acc.gpu_execute.add(Duration::from_micros(4));
+        acc.gpu_failed = true;
+        acc.rollback_gpu_attempt(baseline);
+
+        assert!(
+            !acc.gpu_execute.seen(),
+            "被淘汰 attempt 的 GPU 时长必须清掉"
+        );
+        assert!(!acc.gpu_failed, "被淘汰 attempt 的失败状态必须清掉");
+
+        acc.gpu_execute.add(Duration::from_micros(7));
+        let mut s = RenderStats::new(1, BackendKind::D3d11);
+        acc.flush_into(&mut s);
+        assert_eq!(
+            s.stage(StageId::GpuExecute),
+            y901_runtime::render_stats::Stage::Measured(Duration::from_micros(7))
+        );
+    }
+
+    #[test]
+    fn gpu_attempt_rollback_preserves_non_gpu_accumulators() {
+        let mut acc = BackendAcc::default();
+        acc.upload.add(Duration::from_micros(2));
+        acc.submit.add(Duration::from_micros(3));
+        acc.present.add(Duration::from_micros(5));
+        acc.drawn = Some(12);
+        acc.batch_count = Some(4);
+        acc.atlas_bytes = 4096;
+        let baseline = acc.snapshot_gpu_attempt();
+        acc.gpu_execute.add(Duration::from_micros(7));
+        acc.gpu_failed = true;
+        acc.rollback_gpu_attempt(baseline);
+
+        let mut s = RenderStats::new(1, BackendKind::D3d11);
+        acc.flush_into(&mut s);
+        assert_eq!(
+            s.stages.get(StageId::Upload),
+            Some(Duration::from_micros(2))
+        );
+        assert_eq!(
+            s.stages.get(StageId::BackendSubmit),
+            Some(Duration::from_micros(3))
+        );
+        assert_eq!(
+            s.stages.get(StageId::PresentBlocking),
+            Some(Duration::from_micros(5))
+        );
+        assert_eq!(s.counters.instance_drawn, 12);
+        assert_eq!(s.counters.batch_count, 4);
+        assert_eq!(s.counters.atlas_upload_bytes, 4096);
+    }
+
+    #[test]
+    fn gpu_attempt_rollback_retains_unavailable_on_retry_query_failure() {
+        // 首次 attempt 的测量被回滚；重试查询失败且没有成功测量，仍必须
+        // 通过 gpu_failed -> frame_unavailable 解释，而不是伪造 0。
+        let mut acc = BackendAcc::default();
+        let baseline = acc.snapshot_gpu_attempt();
+        acc.gpu_execute.add(Duration::from_micros(4));
+        acc.gpu_failed = true;
+        acc.rollback_gpu_attempt(baseline);
+        acc.gpu_failed = true;
+
+        let mut s = RenderStats::new(1, BackendKind::D3d11);
+        acc.flush_into(&mut s);
+        assert!(s.stages.get(StageId::GpuExecute).is_none());
+        assert_eq!(
+            s.stage(StageId::GpuExecute),
+            y901_runtime::render_stats::Stage::Unavailable(
+                "D3D11 timestamp 查询不可用（创建/GetData 失败或 GPU 时钟不连续），本帧不伪造执行耗时"
+            )
+        );
+        assert_eq!(s.frame_unavailable, GPU_TIMER_UNAVAILABLE);
         assert_eq!(s.validate(), Ok(()));
     }
 
@@ -1941,6 +3100,8 @@ mod render_stats_tests {
         assert!(acc.submit.seen());
         assert!(!reset.submit.seen());
         assert!(!reset.upload.seen());
+        assert!(!reset.gpu_execute.seen());
+        assert!(!reset.gpu_failed);
         assert!(!reset.present.seen());
         assert!(reset.drawn.is_none());
         assert_eq!(reset.atlas_bytes, 0);
@@ -2011,5 +3172,353 @@ mod batch_plan_tests {
         );
         assert_eq!(out.capacity(), capacity);
         assert_eq!(tuples(&out), vec![(0, 1, Some(3)), (1, 1, None)]);
+    }
+}
+
+#[cfg(all(test, feature = "shaping"))]
+mod shaped_text_tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::{
+        build_shaped_layout, register_platform_fallbacks, runtime_fallback_error,
+        shaped_caret_offset_for, shaped_caret_x_for, shaped_line_metrics_for, shaped_line_size,
+        shaped_px, ShapedLayoutCache, ShapingEngineStatus,
+    };
+    use y901_render::{FontEngine, MyFontEngine};
+    use y901_ui::{Color, Size, TextDirection, TextStyle};
+
+    fn engine() -> MyFontEngine {
+        let (cw, ch) = y901_render::cell_metrics_for(16.0);
+        MyFontEngine::new(
+            y901_render::load_font(&y901_render::default_test_font_path()).expect("测试字体"),
+            16.0,
+            Size::new(cw, ch),
+        )
+        .expect("自研字体引擎")
+    }
+
+    fn style(px: Option<f32>) -> TextStyle {
+        TextStyle {
+            fg: Color::WHITE,
+            size: px,
+            ..TextStyle::default()
+        }
+    }
+
+    /// 强制整簇走 face 1 的测试引擎。
+    ///
+    /// `face_for(char)` 故意只报告主面 0；如果 Win32 缓存又退回 char-level 选面，
+    /// 生成的字形就会带 face 0。这样测试能直接抓住生产调用点回退。
+    struct ClusterOnlyFaceEngine {
+        inner: MyFontEngine,
+        cluster_face: u16,
+        char_face_calls: Cell<usize>,
+        cluster_calls: RefCell<Vec<String>>,
+    }
+
+    impl ClusterOnlyFaceEngine {
+        fn new(cluster_face: u16) -> Self {
+            let (cw, ch) = y901_render::cell_metrics_for(16.0);
+            let data =
+                y901_render::load_font(&y901_render::default_test_font_path()).expect("测试字体");
+            let mut inner =
+                MyFontEngine::new(data.clone(), 16.0, Size::new(cw, ch)).expect("自研字体引擎");
+            assert!(inner.push_fallback(data), "同字节回退面应可注册");
+            Self {
+                inner,
+                cluster_face,
+                char_face_calls: Cell::new(0),
+                cluster_calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl FontEngine for ClusterOnlyFaceEngine {
+        fn glyph(&mut self, ch: char) -> Option<&y901_render::font::GlyphInfo> {
+            self.inner.glyph(ch)
+        }
+
+        fn cell_span(&self, ch: char) -> u32 {
+            self.inner.cell_span(ch)
+        }
+
+        fn atlas(&self) -> &[u8] {
+            self.inner.atlas()
+        }
+
+        fn atlas_size(&self) -> u32 {
+            self.inner.atlas_size()
+        }
+
+        fn face_for(&self, _ch: char) -> Option<u16> {
+            self.char_face_calls.set(self.char_face_calls.get() + 1);
+            Some(0)
+        }
+
+        fn face_for_cluster(&self, cluster: &str) -> Option<u16> {
+            self.cluster_calls.borrow_mut().push(cluster.to_owned());
+            Some(self.cluster_face)
+        }
+
+        fn font_data_for(&self, face: u16) -> Option<&[u8]> {
+            self.inner.font_data_for(face)
+        }
+
+        fn take_dirty(&mut self) -> (bool, Vec<y901_render::font::DirtyRect>) {
+            self.inner.take_dirty()
+        }
+
+        fn begin_frame(&mut self) {
+            self.inner.begin_frame();
+        }
+
+        fn ascent(&self) -> f32 {
+            self.inner.ascent()
+        }
+
+        fn cell_width(&self) -> f32 {
+            self.inner.cell_width()
+        }
+
+        fn cell_height(&self) -> f32 {
+            self.inner.cell_height()
+        }
+    }
+
+    /// `measure_text` 与 `shaped_line` 必须返回同一份 shaped 宽度；同时与
+    /// `FontEngine::shaped_width` 对齐，防止绘制、度量、布局各算一遍。
+    #[test]
+    fn measure_text_width_equals_shaped_line_width() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let text = "e\u{301}";
+        let style = style(Some(18.0));
+        let dpi = 1.25;
+
+        let measured =
+            shaped_line_size(&engine, &cache, text, &style, dpi, 23.0).expect("shaped 行宽");
+        let line =
+            shaped_line_metrics_for(&engine, &cache, text, &style, dpi).expect("shaped 行度量");
+        assert_eq!(measured.w, line.width, "度量与 shaped 行必须同源同宽");
+        assert_eq!(measured.h, 23.0);
+
+        let px = shaped_px(&engine, style.size, dpi, 1.0);
+        let engine_width = engine.shaped_width(text, px).expect("引擎 shaped 宽度");
+        assert_eq!(line.width, engine_width, "缓存宽度必须等于引擎 shaped 宽度");
+        assert!(line.width > 0.0);
+    }
+
+    /// LTR shaped 行的光标表必须覆盖起点和末尾，并且能用 X 反查到原字节偏移。
+    #[test]
+    fn shaped_carets_cover_both_endpoints() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let text = "e\u{301}";
+        let style = style(None);
+        let line =
+            shaped_line_metrics_for(&engine, &cache, text, &style, 1.0).expect("shaped 行度量");
+
+        assert_eq!(line.carets.first().map(|caret| caret.offset), Some(0));
+        assert_eq!(
+            line.carets.last().map(|caret| caret.offset),
+            Some(text.len())
+        );
+        let start = shaped_caret_x_for(&engine, &cache, text, 0, &style, 1.0).expect("起点");
+        let end = shaped_caret_x_for(&engine, &cache, text, text.len(), &style, 1.0).expect("末尾");
+        assert_eq!(start, 0.0);
+        assert_eq!(end, line.width);
+        assert_eq!(
+            shaped_caret_offset_for(&engine, &cache, text, start, &style, 1.0),
+            Some(0)
+        );
+        assert_eq!(
+            shaped_caret_offset_for(&engine, &cache, text, end, &style, 1.0),
+            Some(text.len())
+        );
+    }
+
+    /// 普通拉丁文本不得触发 shaping，也不得污染缓存。
+    #[test]
+    fn ascii_does_not_enter_the_shaped_path() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let style = style(None);
+        assert!(!y901_render::text::needs_shaping("Hello"));
+        assert!(shaped_line_size(&engine, &cache, "Hello", &style, 1.0, 16.0).is_none());
+        assert!(shaped_line_metrics_for(&engine, &cache, "Hello", &style, 1.0).is_none());
+        let slots = cache
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            slots.iter().all(Option::is_none),
+            "非复杂文本不能创建 shaped 缓存项"
+        );
+    }
+
+    /// 缓存只复用完全相同文本 + 最终物理字号；换字号必须重新 shaping。
+    #[test]
+    fn shaped_cache_requires_exact_text_and_px() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let text = "e\u{301}";
+        let first = cache.get_or_build(&engine, text, 16.0).expect("first");
+        let same = cache.get_or_build(&engine, text, 16.0).expect("same");
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+
+        let other_px = cache.get_or_build(&engine, text, 17.0).expect("other px");
+        assert!(!std::sync::Arc::ptr_eq(&first, &other_px));
+        let other_text = cache
+            .get_or_build(&engine, "a\u{301}", 16.0)
+            .expect("other text");
+        assert!(!std::sync::Arc::ptr_eq(&first, &other_text));
+    }
+
+    /// 中性标点的显式 LTR/RTL 必须分槽缓存；方向不能只影响文本内容相同的旧槽。
+    #[test]
+    fn directional_shaped_cache_isolated_for_neutral_punctuation() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let text = "()";
+        let ltr = cache
+            .get_or_build_directional(&engine, text, 16.0, TextDirection::Ltr)
+            .expect("显式 LTR 必须绕过 needs_shaping");
+        let rtl = cache
+            .get_or_build_directional(&engine, text, 16.0, TextDirection::Rtl)
+            .expect("显式 RTL 必须绕过 needs_shaping");
+        assert!(!std::sync::Arc::ptr_eq(&ltr, &rtl));
+        assert_eq!(ltr.direction, TextDirection::Ltr);
+        assert_eq!(rtl.direction, TextDirection::Rtl);
+        assert!(
+            ltr.layout
+                .carets
+                .windows(2)
+                .all(|pair| pair[0].x <= pair[1].x),
+            "LTR 光标必须递增：{:?}",
+            ltr.layout.carets
+        );
+        assert!(
+            rtl.layout
+                .carets
+                .windows(2)
+                .all(|pair| pair[0].x >= pair[1].x),
+            "RTL 光标必须递减：{:?}",
+            rtl.layout.carets
+        );
+        let ltr_again = cache
+            .get_or_build_directional(&engine, text, 16.0, TextDirection::Ltr)
+            .expect("LTR 缓存命中");
+        let rtl_again = cache
+            .get_or_build_directional(&engine, text, 16.0, TextDirection::Rtl)
+            .expect("RTL 缓存命中");
+        assert!(std::sync::Arc::ptr_eq(&ltr, &ltr_again));
+        assert!(std::sync::Arc::ptr_eq(&rtl, &rtl_again));
+    }
+
+    /// Win32 的 `ShapedLayoutCache` 必须走 `FontEngine::face_for_cluster`：
+    /// 整簇调用一次、不得调用 char-level `face_for`，且输出字形全部来自该簇 face。
+    #[test]
+    fn shaped_layout_cache_uses_cluster_face_selector() {
+        let engine = ClusterOnlyFaceEngine::new(1);
+        let cache = ShapedLayoutCache::new();
+        let text = "A\u{20D0}";
+
+        let entry = cache
+            .get_or_build(&engine, text, 16.0)
+            .expect("组合记号文本应生成 shaped 布局");
+
+        assert_eq!(
+            engine.cluster_calls.borrow().as_slice(),
+            [text.to_owned()],
+            "缓存构建必须把完整 cluster 交给 face_for_cluster"
+        );
+        assert_eq!(
+            engine.char_face_calls.get(),
+            0,
+            "Win32 shaped 路径不得退回 char-level face_for"
+        );
+        assert!(!entry.layout.glyphs.is_empty(), "shaped 布局不得为空");
+        assert!(
+            entry.layout.glyphs.iter().all(|glyph| glyph.face == 1),
+            "整簇字形必须使用 face_for_cluster 返回的 face 1，实际 {:?}",
+            entry
+                .layout
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.face)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// shaping 启动时不能只加载主字体：主字体缺的复杂字形必须由平台回退面接管。
+    #[test]
+    fn platform_fallbacks_enable_complex_script_layout() {
+        let mut engine = engine();
+        let primary = y901_render::default_test_font_path();
+        let (added, tried) = register_platform_fallbacks(&mut engine, &primary);
+        assert_eq!(engine.fallback_count(), added, "回退面计数必须与注册数一致");
+        assert!(tried > 0, "平台回退候选不能为空");
+        assert!(
+            added > 0,
+            "平台候选 {tried} 个，但没有任何一个注册成功；复杂文本会缺字"
+        );
+
+        // `.notdef` 也有推进量，只用 "glyphs 非空" 会把"整行缺字"误判成成功。
+        // 先断言回退链真的覆盖了代表性字符。
+        for (text, probe) in [("مرحبا", 'م'), ("שלום", 'ש'), ("e\u{301}", 'e')] {
+            assert!(
+                engine.face_for(probe).is_some(),
+                "回退链必须覆盖 {text:?} 的代表字符 {probe:?}"
+            );
+            let layout = build_shaped_layout(&engine, text, 16.0)
+                .unwrap_or_else(|| panic!("复杂文本 {text:?} 应能生成 shaped 布局"));
+            assert!(!layout.glyphs.is_empty(), "{text:?} 不得得到空字形表");
+            assert!(layout.width > 0.0, "{text:?} 的 shaped 宽度应为正");
+        }
+        // 印度语系字体在部分 Windows 镜像上不存在；本机/CI 有 Nirmala 时必须真覆盖。
+        let nirmala = [
+            "C:\\Windows\\Fonts\\Nirmala.ttf",
+            "C:\\Windows\\Fonts\\Nirmala.ttc",
+        ];
+        if nirmala
+            .iter()
+            .any(|path| std::path::Path::new(path).exists())
+        {
+            assert!(
+                engine.face_for('न').is_some(),
+                "系统存在 Nirmala 时 Devanagari 必须由回退链覆盖"
+            );
+            let layout = build_shaped_layout(&engine, "नमस्ते", 16.0)
+                .expect("Devanagari 应能生成 shaped 布局");
+            assert!(!layout.glyphs.is_empty());
+            assert!(layout.width > 0.0);
+        }
+    }
+
+    /// 显式 legacy 与自动降级都不可 shaping，但只有后者会在运行期拒绝安装。
+    #[test]
+    fn auto_fallback_is_visible_and_rejected_at_runtime() {
+        assert!(ShapingEngineStatus::SelfEngine.is_active());
+        assert_eq!(ShapingEngineStatus::SelfEngine.name(), "self");
+
+        assert!(!ShapingEngineStatus::LegacyExplicit.is_active());
+        assert_eq!(ShapingEngineStatus::LegacyExplicit.name(), "legacy");
+        assert_eq!(
+            runtime_fallback_error(ShapingEngineStatus::LegacyExplicit, None),
+            None
+        );
+
+        assert!(!ShapingEngineStatus::LegacyAutoFallback.is_active());
+        assert_eq!(
+            ShapingEngineStatus::LegacyAutoFallback.name(),
+            "legacy(fallback)"
+        );
+        let error = runtime_fallback_error(
+            ShapingEngineStatus::LegacyAutoFallback,
+            Some("test failure"),
+        )
+        .expect("自动降级必须在运行期返回错误");
+        assert!(error.contains("test failure"));
+        assert!(error.contains("旧引擎保留"));
     }
 }

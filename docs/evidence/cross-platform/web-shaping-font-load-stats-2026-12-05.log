@@ -1,0 +1,66 @@
+=== Web shaping font-load stats / fallback-first regression (2026-12-05) ===
+WORKDIR=F:\Y901
+CARGO_TARGET_DIR=F:\Y901\target\agent-web
+CARGO_BUILD_JOBS=2
+RUST_TEST_THREADS=2
+
+--- PowerShell / inline JS syntax checks ---
+PowerShell syntax OK (3091 tokens)
+web-build PowerShell syntax OK (905 tokens)
+inline scripts parsed: 2
+
+--- build ---
+COMMAND=pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -Shaping
+EXIT=0
+wasm-bindgen: C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe
+==> cargo build -p y901-shell --target wasm32-unknown-unknown --offline --release
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-runtime v0.11.0 (F:\Y901\crates\y901-runtime)
+   Compiling y901-widgets v0.11.0 (F:\Y901\crates\y901-widgets)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 54.01s
+==> wasm-bindgen F:\Y901\target\agent-web\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg
+==> cargo build -p y901-shell --features shaping（wasm32）
+   Compiling ttf-parser v0.25.1
+   Compiling rustybuzz v0.20.1
+   Compiling y901-render v0.11.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 22.38s
+==> wasm-bindgen -> www\pkg-shaping
+
+完成：www/pkg 已重建（957,544 B wasm，release）
+完成：www/pkg-shaping 已重建（1,708,385 B wasm，release）
+页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）
+Shaping 产物：www/pkg-shaping
+
+--- normal smoke (stats disabled) ---
+COMMAND=pwsh -NoProfile -File scripts/web-shaping-smoke.ps1 -TimeoutMs 120000
+EXIT=0
+PROBE_SUMMARY={"ready":true,"ok":true,"stage":"ready","error":"","pkgLoaded":true,"runtimeStarted":true,"runtimeId":"default","primaryLoaded":true,"fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorRegression":false,"invalidFallbackRejected":false,"invalidFallbackError":"","fontLoadStatsEnabled":false,"consoleErrors":0,"consoleErrorMessages":[],"runtimeTextApplied":true,"runtimeTextErrors":0,"textLength":88,"sampleWidth":324.06,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"sampleFontsReady":true,"canvasWidth":712,"canvasHeight":418,"runtimeRenderCalls":12,"runtimeUploadedFrames":3,"runtimeCanvasChanged":true,"runtimeCanvasInk":4940,"dpr":1}
+[web-shaping-smoke] PASS: mode=normal fallback=3/3 sample=324.06px/4 lines textChars=88 canvas=712x418 frames=12/upload=3 ink=4940
+
+--- fallback-first + font-load stats smoke ---
+COMMAND=pwsh -NoProfile -File scripts/web-shaping-smoke.ps1 -FallbackFirstRegression -TimeoutMs 120000
+EXIT=0
+PROBE_SUMMARY={"ready":true,"ok":true,"stage":"ready","error":"","pkgLoaded":true,"runtimeStarted":true,"runtimeId":"default","primaryLoaded":true,"fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorRegression":false,"invalidFallbackRejected":false,"invalidFallbackError":"","fontLoadStatsEnabled":true,"consoleErrors":0,"consoleErrorMessages":[],"runtimeTextApplied":true,"runtimeTextErrors":0,"textLength":88,"sampleWidth":324.06,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"sampleFontsReady":true,"canvasWidth":712,"canvasHeight":418,"runtimeRenderCalls":17,"runtimeUploadedFrames":3,"runtimeCanvasChanged":true,"runtimeCanvasInk":4940,"dpr":1,"fontLoadStats":{"enabled":true,"clock":"performance.now()","entries":[{"id":"arabic","file":"NotoSansArabic-Regular.ttf","kind":"fallback","primaryArrivedAtStart":false,"primaryArrivedAtInstall":false,"relativeToPrimary":"before_primary","requestStartedAtMs":395.7999999523163,"runtimeStart":{"supported":true,"renderCalls":2,"uploadedFrames":1},"memoryStart":{"supported":true,"usedJSHeapSize":2861723,"totalJSHeapSize":3913443,"jsHeapSizeLimit":4395630592},"bytes":240456,"requestEndedAtMs":401.2999999523163,"fetchDurationMs":5.5,"runtimeAfterFetch":{"supported":true,"renderCalls":2,"uploadedFrames":1},"memoryAfterFetch":{"supported":true,"usedJSHeapSize":2861723,"totalJSHeapSize":3913443,"jsHeapSizeLimit":4395630592},"installStartedAtMs":401.40000009536743,"runtimeBeforeInstall":{"supported":true,"renderCalls":2,"uploadedFrames":1},"memoryBeforeInstall":{"supported":true,"usedJSHeapSize":2861723,"totalJSHeapSize":3913443,"jsHeapSizeLimit":4395630592},"installEndedAtMs":403.2000000476837,"installDurationMs":1.7999999523162842,"runtimeAfterInstall":{"supported":true,"renderCalls":2,"uploadedFrames":1},"memoryAfterInstall":{"supported":true,"usedJSHeapSize":2861723,"totalJSHeapSize":3913443,"jsHeapSizeLimit":4395630592},"settledAtMs":426.90000009536743,"settleDurationMs":23.700000047683716,"runtimeAfterSettle":{"supported":true,"renderCalls":4,"uploadedFrames":1},"memoryAfterSettle":{"supported":true,"usedJSHeapSize":2861723,"totalJSHeapSize":3913443,"jsHeapSizeLimit":4395630592},"status":"ok"},{"id":"primary","file":"default.ttf","kind":"primary","primaryArrivedAtStart":false,"primaryArrivedAtInstall":false,"relativeToPrimary":"primary","requestStartedAtMs":427,"runtimeStart":{"supported":true,"renderCalls":4,"uploadedFrames":1},"memoryStart":{"supported":true,"usedJSHeapSize":2861723,"totalJSHeapSize":3913443,"jsHeapSizeLimit":4395630592},"bytes":19704352,"requestEndedAtMs":540.5,"fetchDurationMs":113.5,"runtimeAfterFetch":{"supported":true,"renderCalls":10,"uploadedFrames":1},"memoryAfterFetch":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"installStartedAtMs":540.5999999046326,"runtimeBeforeInstall":{"supported":true,"renderCalls":10,"uploadedFrames":1},"memoryBeforeInstall":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"installEndedAtMs":554.9000000953674,"installDurationMs":14.300000190734863,"runtimeAfterInstall":{"supported":true,"renderCalls":10,"uploadedFrames":1},"memoryAfterInstall":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"settledAtMs":562.4000000953674,"settleDurationMs":7.5,"runtimeAfterSettle":{"supported":true,"renderCalls":12,"uploadedFrames":2},"memoryAfterSettle":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"status":"ok"},{"id":"hebrew","file":"NotoSansHebrew-Regular.ttf","kind":"fallback","primaryArrivedAtStart":true,"primaryArrivedAtInstall":true,"relativeToPrimary":"after_primary","requestStartedAtMs":562.5999999046326,"runtimeStart":{"supported":true,"renderCalls":12,"uploadedFrames":2},"memoryStart":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"bytes":26900,"requestEndedAtMs":575.0999999046326,"fetchDurationMs":12.5,"runtimeAfterFetch":{"supported":true,"renderCalls":12,"uploadedFrames":2},"memoryAfterFetch":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"installStartedAtMs":575.2000000476837,"runtimeBeforeInstall":{"supported":true,"renderCalls":12,"uploadedFrames":2},"memoryBeforeInstall":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"installEndedAtMs":586.9000000953674,"installDurationMs":11.700000047683716,"runtimeAfterInstall":{"supported":true,"renderCalls":12,"uploadedFrames":2},"memoryAfterInstall":{"supported":true,"usedJSHeapSize":22842707,"totalJSHeapSize":23858667,"jsHeapSizeLimit":4395630592},"settledAtMs":593.5,"settleDurationMs":6.599999904632568,"runtimeAfterSettle":{"supported":true,"renderCalls":14,"uploadedFrames":2},"memoryAfterSettle":{"supported":true,"usedJSHeapSize":22666362,"totalJSHeapSize":25197774,"jsHeapSizeLimit":4395630592},"status":"ok"},{"id":"devanagari","file":"NotoSansDevanagari-Regular.ttf","kind":"fallback","primaryArrivedAtStart":true,"primaryArrivedAtInstall":true,"relativeToPrimary":"after_primary","requestStartedAtMs":593.5999999046326,"runtimeStart":{"supported":true,"renderCalls":14,"uploadedFrames":2},"memoryStart":{"supported":true,"usedJSHeapSize":22666362,"totalJSHeapSize":25197774,"jsHeapSizeLimit":4395630592},"bytes":219212,"requestEndedAtMs":598.4000000953674,"fetchDurationMs":4.800000190734863,"runtimeAfterFetch":{"supported":true,"renderCalls":14,"uploadedFrames":2},"memoryAfterFetch":{"supported":true,"usedJSHeapSize":22666362,"totalJSHeapSize":25197774,"jsHeapSizeLimit":4395630592},"installStartedAtMs":598.5,"runtimeBeforeInstall":{"supported":true,"renderCalls":14,"uploadedFrames":2},"memoryBeforeInstall":{"supported":true,"usedJSHeapSize":22666362,"totalJSHeapSize":25197774,"jsHeapSizeLimit":4395630592},"installEndedAtMs":608.7000000476837,"installDurationMs":10.200000047683716,"runtimeAfterInstall":{"supported":true,"renderCalls":14,"uploadedFrames":2},"memoryAfterInstall":{"supported":true,"usedJSHeapSize":22666362,"totalJSHeapSize":25197774,"jsHeapSizeLimit":4395630592},"settledAtMs":628.2000000476837,"settleDurationMs":19.5,"runtimeAfterSettle":{"supported":true,"renderCalls":16,"uploadedFrames":2},"memoryAfterSettle":{"supported":true,"usedJSHeapSize":22666362,"totalJSHeapSize":25197774,"jsHeapSizeLimit":4395630592},"status":"ok"}],"order":{"entries":4,"fallbacks":3,"fallbackBeforePrimary":1,"fallbackAfterPrimary":2,"primaryEntries":1,"firstBeforePrimaryId":"arabic","primaryId":"primary","fallbackFirstThenPrimary":true},"totalBytes":20190920,"completedEntries":4,"runtimeCountersSupported":true,"finalRuntime":{"supported":true,"renderCalls":21,"uploadedFrames":3},"memoryAtEnd":{"supported":true,"usedJSHeapSize":22643570,"totalJSHeapSize":25700102,"jsHeapSizeLimit":4395630592}}}
+[web-shaping-smoke] PASS: mode=fallback-first fallback=3/3 sample=324.06px/4 lines textChars=88 canvas=712x418 frames=17/upload=3 ink=4940 statsBytes=20190920 statsMiB=19.26 memory={supported used=22643570B total=25700102B limit=4395630592B} entries=[arabic:before_primary:240456B:fetch=5.5ms:install=1.8ms:frames=4/upload=1; primary:primary:19704352B:fetch=113.5ms:install=14.3ms:frames=12/upload=2; hebrew:after_primary:26900B:fetch=12.5ms:install=11.7ms:frames=14/upload=2; devanagari:after_primary:219212B:fetch=4.8ms:install=10.2ms:frames=16/upload=2]
+
+--- existing invalid-fallback regression (still green) ---
+COMMAND=pwsh -NoProfile -File scripts/web-shaping-smoke.ps1 -FontErrorRegression -TimeoutMs 120000
+EXIT=0
+PROBE_SUMMARY={"ready":true,"ok":true,"stage":"ready","error":"","pkgLoaded":true,"runtimeStarted":true,"runtimeId":"default","primaryLoaded":true,"fallbackLoaded":3,"fallbackTotal":3,"fontErrors":0,"fontErrorRegression":true,"invalidFallbackRejected":true,"invalidFallbackError":"Y901: 回退字体解析失败（4 字节）","fontLoadStatsEnabled":false,"consoleErrors":1,"consoleErrorMessages":["[y901] 回退字体解析失败（4 字节）"],"runtimeTextApplied":true,"runtimeTextErrors":0,"textLength":88,"sampleWidth":324.06,"sampleHeight":170,"sampleLines":4,"sampleRectLines":4,"sampleFontsReady":true,"canvasWidth":712,"canvasHeight":418,"runtimeRenderCalls":15,"runtimeUploadedFrames":3,"runtimeCanvasChanged":true,"runtimeCanvasInk":4940,"dpr":1}
+[web-shaping-smoke] PASS: mode=font-error-regression fallback=3/3 sample=324.06px/4 lines textChars=88 canvas=712x418 frames=15/upload=3 ink=4940 invalidRejected=True invalidError=Y901: 回退字体解析失败（4 字节） expectedConsoleErrors=1
+
+--- artifacts ---
+CARGO_TARGET_WASM=F:\Y901\target\agent-web\wasm32-unknown-unknown\release\y901_shell.wasm
+CARGO_TARGET_WASM_BYTES=2275202
+WEB_PKG_SHAPING_WASM_BYTES=1708385
+WEB_PKG_SHAPING_WASM_SHA256=e21598709586e72df8003c2128413f3ef1f79a9cca5f2405ad403536107e10d4
+WEB_PKG_SHAPING_WASM_MTIME=2026-12-05 18:39:02
+WASM_ENTRY_MTIME=2026-12-05 17:39:15
+FRESH=True
+FONT_BYTES=default.ttf:19704352;NotoSansArabic-Regular.ttf:240456;NotoSansHebrew-Regular.ttf:26900;NotoSansDevanagari-Regular.ttf:219212
+
+RESULT=PASS normal_consoleErrors=0 fallbackFirst_before=1/after=2 primaryLoaded=true fallback=3/3 statsBytes=20190920 statsMiB=19.26 memorySupported=true invalidFallbackRejected=true

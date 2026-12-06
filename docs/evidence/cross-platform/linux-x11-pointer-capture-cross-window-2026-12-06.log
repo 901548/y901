@@ -1,0 +1,411 @@
+Y901 X11 cross-window pointer capture verification
+===================================================
+
+Date: 2026-12-06 (Asia/Shanghai)
+HEAD: b2f07c16d5a298b81436dfda2ffc0feaa390638c
+Worktree: DIRTY (shared worktree; unrelated Web/runtime changes may coexist)
+Changed files:
+  Historical revision-1 list removed; see REVISION 3 for the authoritative list.
+
+Environment
+-----------
+Host: Windows -> WSL2 Linux
+Display: real Xvfb via `xvfb-run -a -s "-screen 0 1280x800x24"`
+Renderer: `Y901_FORCE_SOFT=1`, `LIBGL_ALWAYS_SOFTWARE=1`
+Build cache: `CARGO_TARGET_DIR=/mnt/d/Y901-target/agent-wegner` (D:, isolated)
+Jobs: `CARGO_BUILD_JOBS=1`, `RUST_TEST_THREADS=1`, `CARGO_INCREMENTAL=0`
+Crate feature set: `-p y901-backend-x11 --features a11y`
+
+Implementation under test
+-------------------------
+- `X11Window` tracks a real main-window `GrabPointer` for an active gesture
+  (`main_pointer_grabbed`, `main_pointer_buttons`).
+- A popup owner takeover releases the main grab first; popup events may clear
+  stale main button bits but cannot start a main grab.
+- External popup destroy, popup poll failure, external focus loss, and an
+  explicit `PopupPointerOwner::Lost` request one deferred tree loss callback.
+- `after_frame` consumes that request before `close_native_popups()`:
+  releases main/popup grabs, calls `UiTree::notify_pointer_capture_lost()` at
+  most once, and does not synthesize `MouseUp`.
+
+Formatting
+----------
+Command:
+  rustfmt --edition 2021 --check \
+    crates/y901-backend-x11/src/window.rs \
+    crates/y901-backend-x11/tests/real_window.rs
+Exit: 0
+
+Targeted tests
+--------------
+The first two cases were run through Cargo after the isolated target was built:
+
+  xvfb-run -a -s "-screen 0 1280x800x24" \
+    cargo test -p y901-backend-x11 --features a11y --test real_window \
+    --offline main_pointer_grab_routes_drag_across_native_popup \
+    -- --nocapture --test-threads=1
+  EXIT=0
+  1 passed; 0 failed; 0 ignored; 68 filtered out
+  Marker: `[x11] 主窗口→原生弹层：真实抓取与坐标回灌通过`
+
+  xvfb-run -a -s "-screen 0 1280x800x24" \
+    cargo test -p y901-backend-x11 --features a11y --test real_window \
+    --offline popup_pointer_grab_drags_back_to_main_and_clears_once \
+    -- --nocapture --test-threads=1
+  EXIT=0
+  1 passed; 0 failed; 0 ignored; 68 filtered out
+  Marker: `[x11] 原生弹层→主窗口：抓取回灌、单次抬起与释放通过`
+
+The rebuilt libtest binary was then run serially under one Xvfb for all five
+cross-window cases:
+
+  xvfb-run -a -s "-screen 0 1280x800x24" \
+    <real_window test binary> <case> --exact --nocapture --test-threads=1
+
+  case results:
+  1. main_pointer_grab_routes_drag_across_native_popup
+     1 passed; 0 failed; 0 ignored; 68 filtered out
+     Covered: real main-window GrabPointer; Motion and one MouseUp reach the
+     same UiTree capture target in owner coordinates; no popup delivery;
+     grab released after the gesture.
+  2. popup_pointer_grab_drags_back_to_main_and_clears_once
+     1 passed; 0 failed; 0 ignored; 68 filtered out
+     Covered: popup GrabPointer; drag back over main-window coordinates;
+     exactly one MouseUp to the capture target; a later stray MouseUp is not
+     delivered to the old target; no residual grab.
+  3. external_popup_destroy_cancels_pointer_gesture_once
+     1 passed; 0 failed; 0 ignored; 68 filtered out
+     Covered: external DestroyNotify of the capturing popup; exactly one
+     pointer-capture-loss callback; zero synthetic MouseUp; repeated
+     `after_frame` is idempotent; a later normal press/up gesture works.
+  4. external_focus_loss_cancels_popup_pointer_gesture_once
+     1 passed; 0 failed; 0 ignored; 68 filtered out
+     Covered: focus moved to root during a popup capture; exactly one
+     pointer-capture-loss callback; zero synthetic MouseUp; grabs released;
+     a later focus-restored normal gesture works.
+  5. native_popup_z_order_owns_capture_and_releases_on_close
+     1 passed; 0 failed; 0 ignored; 68 filtered out
+     Covered: base popup capture is invalidated when a top popup opens; only
+     the top popup can own the grab; closing it releases the grab and emits
+     exactly one loss notification; no base/main grab inheritance.
+
+Combined result: 5 cases PASS (5/5); each process reported
+`1 passed; 0 failed; 0 ignored; 68 filtered out`.
+
+Targeted clippy
+---------------
+Command:
+  cargo clippy -p y901-backend-x11 --all-targets --features a11y \
+    --offline -- -D warnings
+Exit: 0
+Result: Finished `dev` profile successfully with `-D warnings`.
+
+Semantic boundary / limitations
+-------------------------------
+- `UiTree` deliberately closes non-modal popups on an outside MouseDown and
+  `open_popup()` clears an existing pointer capture. Therefore a normal UI
+  gesture cannot be initiated by "pressing on the main tree while a non-modal
+  popup is already open and then dragging into it". The main->popup test
+  establishes the tree capture explicitly after the native popup exists; it
+  verifies the X11 cross-window grab/coordinate/routing contract, not a new UI
+  gesture semantics. No UI public contract was changed.
+- X11 core has no "grab changed/lost" event. If another client steals a
+  `GrabPointer`, an active grab ending is not observable without an extension
+  or polling; this task does not claim detection of that external theft.
+  The tested loss paths are destroy, poll failure, external focus loss, and the
+  tree-declared Lost owner.
+- This is not an Orca/AT-SPI human screen-reader test.
+
+Repository status
+-----------------
+No commit, tag, stash, checkout, reset, or push was performed.
+No Win32/Web/UI source was modified by this task.
+
+========================================================================
+REVISION 2 (2026-12-06): XTest + stale owner + normal frame-step Lost
+========================================================================
+
+HEAD: b2f07c16d5a298b81436dfda2ffc0feaa390638c
+Worktree: DIRTY (shared worktree)
+
+Status of the earlier 5/5 section: SUPERSEDED, NOT FINAL EVIDENCE.
+The earlier run injected Down/Up through XSendEvent. That bypasses the real
+grab routing path and cannot prove that XTest/real-input events are routed by
+the server grab. The final verification below uses the XTEST extension
+(`XTestFakeInput`) and keeps a separate observer connection for grab checks.
+
+Files changed in this revision
+------------------------------
+  Historical list removed: it incorrectly named tests/golden.rs.
+  Authoritative list: see REVISION 3 below.
+
+Root causes fixed
+-----------------
+1. Pointer decode offsets: core Button/Motion events carry
+   `child` at 16..20, `root_x/y` at 20/22, `event_x/y` at 24/26, and
+   `state` at 28. Reading root coords from 16/18 produced 0,0 and made popup
+   coordinates look like the main-window origin.
+2. XTestFakeInput is a 36-byte request with `length=9` (length includes the
+   4-byte header). Button requests also carry rootX/rootY; passing 0,0
+   warped the pointer to the origin before pressing.
+3. Old-owner event queues: `fence_pointer_source_events()` performs a server
+   sync and records the connection sequence floor on owner changes; queued
+   Motion/Button events older than the floor are dropped.
+4. Lost snapshot: after consuming a pending loss, `after_frame` recomputes
+   the native popup frame before reconcile/render. Stale frames with the old
+   `pointer_owner=Popup` are no longer reused. `render_tree` reads the current
+   tree snapshot instead of a cross-call cached frame.
+5. P2 hardening:
+   - main->popup takeover releases the main grab with Ungrab + Sync and checks
+     X errors;
+   - main grab failures use bounded exponential backoff and deduplicated logs;
+   - popup coordinates prefer event root_x/root_y for real input;
+   - pending loss retains owner/generation;
+   - popup/main poll X errors are aggregated instead of logged per event.
+
+New regressions
+---------------
+- `stale_old_owner_pointer_events_are_dropped_after_owner_switch`
+  Opens a second native popup while popup A still has a real XTest grab,
+  preloads Motion/Release in A's unread connection queue, switches owner to B,
+  and asserts the stale events neither end B's gesture nor reach A.
+- `frame_step_driven_lost_snapshot_releases_capture_and_gesture_once`
+  Hides the capturing top popup without calling `close_popup`; the next normal
+  `frame_step` must publish `PopupPointerOwner::Lost`, release all grabs, clear
+  hover and call `pointer_capture_lost` exactly once.
+
+Commands and final results (isolated target, offline)
+-----------------------------------------------------
+Environment:
+  CARGO_TARGET_DIR=/mnt/d/Y901-target/agent-wegner2
+  CARGO_BUILD_JOBS=1
+  RUST_TEST_THREADS=1
+  CARGO_INCREMENTAL=0
+  Y901_FORCE_SOFT=1
+  LIBGL_ALWAYS_SOFTWARE=1
+  DISPLAY from `xvfb-run -a -s "-screen 0 1280x800x24"`
+
+1. cargo check -p y901-backend-x11 --features a11y --offline
+   EXIT=0 (`Finished dev profile`)
+
+2. Full real-window suite:
+   cargo test -p y901-backend-x11 --features a11y --test real_window \
+     --offline -- --test-threads=1
+   EXIT=0
+   69 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out
+   The five original cross-window cases all pass, now driven by XTest:
+   - main_pointer_grab_routes_drag_across_native_popup
+   - popup_pointer_grab_drags_back_to_main_and_clears_once
+   - external_popup_destroy_cancels_pointer_gesture_once
+   - external_focus_loss_cancels_popup_pointer_gesture_once
+   - native_popup_z_order_owns_capture_and_releases_on_close
+   Plus the two new regressions above.
+
+3. Library unit tests:
+   cargo test -p y901-backend-x11 --features a11y --offline --lib
+   EXIT=0
+   150 passed; 0 failed; 0 ignored
+
+4. Golden/protocol:
+   cargo test -p y901-backend-x11 --features a11y --offline \
+     --test golden --test protocol_and_resize
+   EXIT=0
+   golden: 37 passed; 0 failed; 0 ignored
+   protocol_and_resize: 10 passed; 0 failed; 0 ignored
+
+5. clippy:
+   cargo clippy -p y901-backend-x11 --features a11y --all-targets \
+     --offline -- -D warnings
+   EXIT=0
+
+6. Formatting:
+   rustfmt --edition 2021 --check <the five changed files>
+   EXIT=0
+   `cargo fmt --all -- --check` was also run and is NOT clean because of
+   unrelated shared-worktree changes in
+   `crates/y901-backend-win32/src/window.rs` and
+   `crates/y901-runtime/tests/present_retry_loop.rs` (not touched by this
+   task). The five files changed here pass `rustfmt --check`.
+
+Real-input proof details
+------------------------
+- `query_extension(b"XTEST")` must return an opcode; absence is a hard failure,
+  not a fallback to synthetic events.
+- FakeButtonEvent/FakeMotionEvent are encoded in-test as raw XTest protocol
+  bytes. Observed requests are accepted with no X error and no timeout.
+- During main-window drag the main connection holds GrabPointer; during popup
+  drag the popup surface holds its own independent grab. A separate observer
+  connection verifies `AlreadyGrabbed` while active and `Success` after release.
+- Down/Up delivered to the active owner is counted exactly once; stale Up in
+  an old owner queue is filtered by the sequence floor.
+
+Remaining limitations
+---------------------
+- X11 core has no server-initiated grab-loss event. Theft by another client is
+  only observable indirectly; this task still does not claim detection of that
+  event class.
+- `UnmapNotify` decoding was NOT added in this slice. External unmap is handled
+  today only through destroy/focus/poll-failure paths; this remains explicitly
+  unclosed.
+- The real-window suite uses Xvfb, not a compositor/WM. It is not an
+  Orca/AT-SPI human screen-reader test.
+
+Repository status
+-----------------
+No commit, tag, stash, checkout, reset, or push was performed.
+No Win32/Web/UI source was modified by this task.
+
+========================================================================
+REVISION 3 (2026-12-06 17:15:29 +08:00): four P1 follow-ups + Unmap
+========================================================================
+
+HEAD: b2f07c16d5a298b81436dfda2ffc0feaa390638c
+Worktree: DIRTY (shared worktree; unrelated slices coexist)
+HEAD=b2f07c16d5a298b81436dfda2ffc0feaa390638c
+WORKTREE_DIRTY=582
+
+This revision supersedes the revision-1/2 changed-file lists, test counts,
+and limitations below. Historical FAIL/SUPERSEDED records are retained.
+
+Authoritative files changed by this X11/UI pointer work
+--------------------------------------------------------
+  crates/y901-ui/src/tree.rs
+  crates/y901-ui/tests/native_popup_stack.rs
+  crates/y901-backend-x11/src/lib.rs
+  crates/y901-backend-x11/src/decode.rs
+  crates/y901-backend-x11/src/popup_surface.rs
+  crates/y901-backend-x11/src/window.rs
+  crates/y901-backend-x11/tests/real_window.rs
+  docs/evidence/cross-platform/linux-x11-pointer-capture-cross-window-2026-12-06.log
+
+No Win32, Web, runtime, widget, or documentation-count files were changed by
+this revision. The UI change is the pointer-capture Lost acknowledgement
+contract in y901-ui; no backend other than X11 was modified.
+
+Environment / provenance
+------------------------
+Host: Windows -> WSL2 Linux
+Display: real Xvfb via `xvfb-run -a -s "-screen 0 1280x800x24"`
+Renderer: `Y901_FORCE_SOFT=1`, `LIBGL_ALWAYS_SOFTWARE=1`
+Windows target: `F:\Y901\target-agent-wegner`
+WSL target: `/mnt/f/Y901/target-agent-wegner` (same F: workspace target)
+Jobs: `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=1` for X11, `2` for UI,
+      `CARGO_INCREMENTAL=0`, all Cargo runs `--offline`
+Feature set: `-p y901-backend-x11 --features a11y`
+
+P1 closure
+----------
+1. Cross-popup owner switch waits for the old Ungrab to complete.
+   `popup_surface.rs` now sends UngrabPointer, performs Sync, inspects X errors,
+   and keeps the local grab registration on failure for retry. `window.rs`
+   gates the new owner's GrabPointer on `pointer_release_succeeded`; a failed
+   old-owner release enters the existing bounded backoff and is retried on the
+   next frame. It never locally pretends the old grab was released.
+
+2. Lost snapshots are now read-only and acknowledge-gated.
+   `UiTree::native_popup_stack()` publishes a stable
+   `pointerCaptureLossEpoch` but does not clear capture. Debug/host/render-tree
+   queries therefore cannot consume Lost. The X11 backend acknowledges the
+   exact epoch only when it actually tears down the gesture. Regression:
+   `frame_step_driven_lost_snapshot_releases_capture_and_gesture_once` performs
+   extra native-stack and debug snapshot queries before the normal frame and
+   verifies that the callback and grab cleanup happen exactly at the frame.
+
+3. Pending loss is identity-scoped.
+   `PointerCaptureLossRequest` carries source mode, source epoch, owner,
+   popup generation, and optional UI loss epoch. A stale request is discarded
+   idempotently and cannot clear a newer capture or grab. Pure tests:
+   `old_source_epoch_never_clears_new_gesture`,
+   `stale_ui_epoch_or_new_valid_capture_is_rejected`,
+   `owner_switch_invalidates_pending_popup_loss`. Real regression:
+   `stale_old_owner_pointer_events_are_dropped_after_owner_switch`.
+
+4. External Unmap is decoded and closed.
+   Core `UnmapNotify` decoding is in `decode.rs`; the popup surface reports it
+   once, clears local grab/pointer-wanted state, and the backend falls the
+   whole native stack back to in-window Overlay. A DestroyNotify arriving in
+   the same poll batch still takes the existing destroy/recreate path.
+   Real regression:
+   `external_unmap_falls_back_whole_native_stack_and_clears_pointer_once`.
+   The revision-2 statement that Unmap was unsupported is superseded.
+
+P2 closure / boundaries
+-----------------------
+- Checked main Ungrab+Sync+error inspection and bounded retry are implemented
+  for owner transitions and deferred release. Normal MouseUp uses the existing
+  best-effort release (request accepted, then poll-error monitoring); it does
+  not synchronously round-trip when there is no owner race.
+- Popup real-input coordinates fail closed when the root-coordinate query is
+  unavailable; the synthetic test-only path retains local-coordinate
+  compatibility. New cross-window regressions use XTestFakeInput, not
+  XSendEvent.
+- Poll/main error logs are deduplicated with one-second `next_log_at` gates.
+- `render_tree` re-reads the native frame after `sync_native_popup` before
+  publishing AT-SPI state, so accessibility does not use a pre-rebuild frame.
+- Main-window local grab state is not cleared before a checked Ungrab succeeds;
+  successful deferred release clears buttons only afterward.
+
+Final verification commands and results
+---------------------------------------
+1. `cargo check -p y901-backend-x11 --features a11y --offline --lib`
+   EXIT=0
+
+2. `xvfb-run -a -s '-screen 0 1280x800x24' \
+      cargo test -p y901-backend-x11 --features a11y --offline --lib`
+   EXIT=0
+   155 passed; 0 failed; 0 ignored
+
+3. Full real-window suite:
+   `xvfb-run -a -s '-screen 0 1280x800x24' \
+      cargo test -p y901-backend-x11 --features a11y --offline \
+      --test real_window -- --test-threads=1`
+   EXIT=0
+   70 passed; 0 failed; 2 ignored
+   Includes all four new/updated regressions:
+   - stale_old_owner_pointer_events_are_dropped_after_owner_switch
+   - frame_step_driven_lost_snapshot_releases_capture_and_gesture_once
+   - external_unmap_falls_back_whole_native_stack_and_clears_pointer_once
+   - five original cross-window cases driven by real XTest
+
+4. UI regression:
+   `cargo test -p y901-ui --test native_popup_stack --offline`
+   26 passed; 0 failed; 0 ignored
+
+   `cargo test -p y901-ui --offline`
+   471 passed; 0 failed; 22 ignored
+
+5. Clippy:
+   `cargo clippy -p y901-backend-x11 --features a11y --all-targets \
+      --offline -- -D warnings`
+   EXIT=0
+
+   `cargo clippy -p y901-ui --all-targets --offline -- -D warnings`
+   EXIT=0
+
+6. Targeted formatting:
+   `rustfmt --edition 2021 --check` on the seven changed Rust files
+   EXIT=0
+   (`git diff --check` on the same files is also clean.)
+
+Residual risks / limits
+-----------------------
+- X11 core still has no server-initiated grab-loss notification; theft by
+  another client remains unobservable without an extension/poll.
+- Xvfb has no compositor/WM and this is not an Orca/AT-SPI human reader test.
+- Real tests exercise successful XTest routing and successful checked release,
+  but do not inject a real server-side Ungrab error/backoff failure; that
+  failure storage/retry form is covered by unit tests.
+- The external-Unmap fallback currently records `popup_failed`, whose generic
+  render-phase message says "native popup event read failure"; the precise
+  Unmap reason is present in the immediately preceding structured log line.
+- `native_popup_stack()` is now intentionally non-destructive for Lost.
+  Downstream platforms must call `acknowledge_pointer_capture_lost(epoch)`;
+  Win32 was not modified or exercised in this revision and needs a follow-up
+  compatibility check against that UI contract.
+
+Repository status
+-----------------
+No commit, tag, stash, checkout, reset, or push was performed.
+
+RESULT: PASS (four P1 follow-ups closed; real_window 70/0/2, lib 155/0/0,
+UI 471/0/22, clippy/check/rustfmt clean; shared worktree remains DIRTY)

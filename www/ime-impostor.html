@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WASM IME impostor</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; background: #111; overflow: hidden; }
+    #y901-canvas {
+      display: block;
+      width: 800px;
+      height: 600px;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+    #y901-ime {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <input
+    id="y901-ime"
+    type="text"
+    autocomplete="off"
+    data-page-owned="true"
+    data-y901-ime-owner="page-owned-901"
+  >
+  <canvas id="y901-canvas" width="800" height="600"></canvas>
+  <script type="module">
+    import init, {
+      y901_clipboard_probe,
+      y901_debug_runtimes,
+      y901_start_a11y_form,
+      y901_text_input_probe,
+      y901_tree_probe,
+    } from './pkg-a11y/y901_shell.js?v=ime-impostor-20261206';
+
+    const capture = (action) => {
+      try {
+        return { ok: true, error: '', value: action() };
+      } catch (error) {
+        return {
+          ok: false,
+          error: String(error && (error.message || error)),
+          value: null,
+        };
+      }
+    };
+
+    window.y901ImeImpostor = {
+      ready: false,
+      start: () => capture(() => y901_start_a11y_form()),
+      clipboardProbe: () => y901_clipboard_probe(),
+      debugRuntimes: () => JSON.parse(y901_debug_runtimes()),
+      textInputProbe: (id) => JSON.parse(y901_text_input_probe(id)),
+      treeProbe: () => JSON.parse(y901_tree_probe()),
+    };
+
+    try {
+      await init({
+        module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=ime-impostor-20261206',
+      });
+      // 与既有 CDP 探针共享只读入口；安装失败时这些函数会返回
+      // “尚未启动任何 runtime”，正好用于验证失败事务没有留下实例。
+      window.y901TreeProbe = y901_tree_probe;
+      window.y901TextInputProbe = y901_text_input_probe;
+      window.y901ClipboardProbe = y901_clipboard_probe;
+      window.y901ImeImpostor.ready = true;
+      document.title = 'Y901 IME impostor ready';
+    } catch (error) {
+      document.title = `Y901 IME impostor FAIL ${error && (error.message || error)}`;
+    }
+  </script>
+</body>
+</html>

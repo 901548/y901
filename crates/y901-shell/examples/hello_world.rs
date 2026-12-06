@@ -11,7 +11,10 @@
 //! 它不实现任何组件、不定义布局规则，本质就是「怎么把框架跑起来」的示范，
 //! 所以降级为 example —— 框架需要一个能读的入口样例，而不是一个多余的 crate。
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use y901_runtime::{Host, Options};
 use y901_shell::create_runtime;

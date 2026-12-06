@@ -23,14 +23,29 @@
 #![deny(missing_docs)]
 pub mod app_demo;
 pub mod demo;
+#[cfg(any(target_arch = "wasm32", test))]
+mod runtime_slots;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_entry;
 pub use demo::build_demo_page;
 pub mod clipboard;
 pub mod secret;
 pub mod snapshot;
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_debug;
 pub mod widget_clipboard;
 pub use widget_clipboard::WidgetClipboard;
+
+/// 原生桌面开发者诊断入口（feature `desktop-debug`）。
+///
+/// 业务只从这里拿 [`DebugProbe`]；它不会暴露 `UiTree` 或平台句柄。
+/// 通过 `Options::debug_probe(...)` 绑定到单个窗口，再从后台监控线程请求快照。
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+pub mod debug {
+    pub use y901_runtime::debug::{
+        DebugError, DebugNodeOrigin, DebugNodeRef, DebugProbe, DebugQueryError, DebugSnapshot,
+    };
+}
 
 use y901_runtime::PlatformRuntime;
 #[cfg(all(
@@ -62,7 +77,18 @@ pub fn create_runtime() -> Box<dyn PlatformRuntime> {
     // **wasm32**：从页面约定 id 取 canvas（见 `docs/WASM.md` §3.2），再建浏览器运行时。
     #[cfg(target_arch = "wasm32")]
     {
-        Box::new(web_runtime("y901-canvas", "").expect("Y901: 创建默认浏览器运行时失败"))
+        // 旧单实例入口也必须登记到统一注册表：rAF 闭包只持弱引用，
+        // 若不登记，`run()` 返回后临时 `Box<dyn PlatformRuntime>` 一析构，
+        // 下一次 rAF 就 upgrade 失败，模板页面会停在首帧。
+        let reservation = crate::wasm_entry::reserve_runtime_slot("default", "y901-canvas")
+            .expect("Y901: 默认 canvas 已被另一个 runtime 占用");
+        let runtime = web_runtime("y901-canvas", "").expect("Y901: 创建默认浏览器运行时失败");
+        crate::wasm_entry::register_external_runtime(
+            reservation,
+            std::rc::Rc::clone(&runtime.state),
+        )
+        .expect("Y901: 登记默认浏览器运行时失败");
+        Box::new(runtime)
     }
 
     #[cfg(all(
@@ -93,13 +119,9 @@ pub fn create_runtime_on(
     if instance_id.is_empty() {
         return Err("多实例入口需要非空 instance id".to_string());
     }
-    crate::wasm_entry::ensure_runtime_slot_free(instance_id, canvas_id)?;
+    let reservation = crate::wasm_entry::reserve_runtime_slot(instance_id, canvas_id)?;
     let runtime = web_runtime(canvas_id, instance_id)?;
-    crate::wasm_entry::register_external_runtime(
-        instance_id,
-        canvas_id,
-        std::rc::Rc::clone(&runtime.state),
-    )?;
+    crate::wasm_entry::register_external_runtime(reservation, std::rc::Rc::clone(&runtime.state))?;
     Ok(Box::new(runtime))
 }
 

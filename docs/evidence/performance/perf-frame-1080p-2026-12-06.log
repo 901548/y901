@@ -1,0 +1,136 @@
+=== Y901 1080p frame benchmark ===
+time      : 2026-12-06T11:34:23.0064936+08:00
+cpu       : 13th Gen Intel(R) Core(TM) i7-13650HX
+gpu       : GameViewer Virtual Display Adapter; Todesk Virtual Display Adapter; NVIDIA GeForce RTX 4060 Laptop GPU
+os        : Microsoft Windows NT 10.0.26200.0
+rustc     : rustc 1.92.0 (ded5c06cf 2025-12-08)
+cargo     : cargo 1.92.0 (344c4567c 2025-10-21)
+target    : F:\Y901\target\agent-perf-frame
+mode      : quick=False strict=True only=all frames=60 warmup=10
+offline   : yes (--offline)
+jobs      : CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, test-threads=1
+
+=== build release test binary ===
+    Finished `release` profile [optimized] target(s) in 0.27s
+  Executable tests\perf_frame_1080p.rs (target\agent-perf-frame\release\deps\perf_frame_1080p-b0b066ea198c301d.exe)
+
+build exit=0
+
+=== run d3d11 ===
+    Finished `release` profile [optimized] target(s) in 0.51s
+     Running tests\perf_frame_1080p.rs (target\agent-perf-frame\release\deps\perf_frame_1080p-b0b066ea198c301d.exe)
+
+running 1 test
+test bench_frame_1080p_full_and_partial ... [y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=13.75 atlas=1024
+[perf-frame] 窗口化客户区为 1920x1055，无法容纳固定 1920x1080；回退 borderless fullscreen
+[y901] Instance layout ok: size=96 stride=96 offsets=pos:0 size:8 uv:16 color:32 end:48 grad:64 params:80
+[y901] backend ready: engine=legacy ascent=13.75 atlas=1024
+[y901] 实例缓冲扩容：10000 → 20000 个实例（本次需要 10366 个）
+[perf-frame] window_mode=fullscreen_fallback actual_viewport=1920x1080
+[perf-frame] cold_start wall_us=17851 instance_drawn=10366 atlas_upload_bytes=20524 upload_us=736.5 damaged_px=2073600 present_blocking=true
+[perf-frame] backend=d3d11 viewport=1920x1080 frames=60 warmup=10
+[perf-frame] allocations=unavailable（独立计时进程；见 JSON reason）
+[perf-frame] full_refresh wall_us median=6843 p95=8085 p99=28213 | damaged_px median=2073600 ratio=1.0000 | input_dirty_rects median=1 input_area median=2073600
+[perf-frame]   render_prepare samples=60 median_us=0.9 p95_us=1.3 p99_us=9.9
+[perf-frame]   command_gen samples=60 median_us=674.1 p95_us=982.1 p99_us=1019.1
+[perf-frame]   backend_submit samples=60 median_us=66.3 p95_us=119.2 p99_us=141.1
+[perf-frame]   present_blocking samples=60 median_us=176.1 p95_us=238.6 p99_us=679.6
+[perf-frame]   gpu_execute samples=60 median_us=147.5 p95_us=5383.2 p99_us=11724.8
+[perf-frame]   present_blocking=measured compositor=DWM 合成在 Present 返回后异步发生，无完成回执
+[perf-frame] partial_dirty wall_us median=6595 p95=8023 p99=8168 | damaged_px median=19220 ratio=0.0093 | input_dirty_rects median=1 input_area median=19119
+[perf-frame]   render_prepare samples=60 median_us=1.3 p95_us=1.8 p99_us=1.9
+[perf-frame]   command_gen samples=60 median_us=15.6 p95_us=19.2 p99_us=57.7
+[perf-frame]   backend_submit samples=60 median_us=13.9 p95_us=17.1 p99_us=21.8
+[perf-frame]   present_blocking samples=60 median_us=160.8 p95_us=203.1 p99_us=261.6
+[perf-frame]   gpu_execute samples=60 median_us=67.6 p95_us=69.6 p99_us=70.7
+[perf-frame]   present_blocking=measured compositor=DWM 合成在 Present 返回后异步发生，无完成回执
+PERF_FRAME_JSON={"schemaVersion":1,"backend":"d3d11","width":1920,"height":1080,"frames":60,"warmup":10,"measurement":{"clock":"std::time::Instant","percentile":"nearest-rank","stageUnit":"us","windowMode":"fullscreen_fallback","fixedViewport":"Y901_TEST_DPI_SCALE=1.0 + 1920x1080 DIP"},"allocations":{"status":"unavailable","reason":"计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0"},"coldStart":{"instanceDrawn":10366,"atlasUploadBytes":20524,"damagedPixels":2073600,"presentBlockingMeasured":true,"wallUs":17850.800,"upload":{"status":"measured","unit":"us","value":736.500}},"scenarios":{"full_refresh":{"frames":60,"inputDirty":{"fullFrames":60,"rectCount":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"areaPx":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000}},"backendDirty":{"damagedPixels":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000},"fullViewportFrames":60,"areaRatio":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000}},"wallUs":{"samples":60,"min":3431.900,"median":6842.850,"p95":8085.000,"p99":28213.000,"max":28213.000,"backendStageSumLeWall":true},"stages":{"event_dispatch":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"layout":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"after_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"render_prepare":{"status":"measured","unit":"us","samples":60,"min":0.500,"median":0.900,"p95":1.300,"p99":9.900,"max":9.900,"framesWithoutSample":0},"command_gen":{"status":"measured","unit":"us","samples":60,"min":539.000,"median":674.100,"p95":982.100,"p99":1019.100,"max":1019.100,"framesWithoutSample":0},"cpu_raster":{"status":"not_applicable"},"upload":{"status":"unavailable","reason":"本帧未经过该阶段"},"backend_submit":{"status":"measured","unit":"us","samples":60,"min":50.700,"median":66.350,"p95":119.200,"p99":141.100,"max":141.100,"framesWithoutSample":0},"pixel_convert":{"status":"not_applicable"},"image_alloc":{"status":"not_applicable"},"pixel_copy":{"status":"not_applicable"},"canvas_blit":{"status":"not_applicable"},"present_blocking":{"status":"measured","unit":"us","samples":60,"min":105.700,"median":176.100,"p95":238.600,"p99":679.600,"max":679.600,"framesWithoutSample":0},"after_present":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"gpu_execute":{"status":"measured","unit":"us","samples":60,"min":140.288,"median":147.456,"p95":5383.168,"p99":11724.800,"max":11724.800,"framesWithoutSample":0},"compositor":{"status":"unavailable","reason":"DWM 合成在 Present 返回后异步发生，无完成回执"},"total_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"}},"counters":{"dirty_rect_count":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"damaged_pixels":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000},"instance_pushed":{"samples":60,"min":10366.000,"median":10366.000,"p95":10366.000,"p99":10366.000,"max":10366.000},"instance_drawn":{"samples":60,"min":10366.000,"median":10366.000,"p95":10366.000,"p99":10366.000,"max":10366.000},"batch_count":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"atlas_upload_bytes":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"flags":{"frame_skipped_frames":0,"occluded_frames":0}},"present":{"presentedFrames":60,"skippedFrames":0,"blocking":{"status":"measured","unit":"us","samples":60,"min":105.700,"median":176.100,"p95":238.600,"p99":679.600,"max":679.600,"framesWithoutSample":0},"compositor":{"status":"unavailable","reason":"DWM 合成在 Present 返回后异步发生，无完成回执"}},"receipt":{"firstFrameInstanceDrawn":10366,"firstFrameAtlasUploadBytes":0,"firstFrameDamagedPixels":2073600,"firstFramePresentBlockingMeasured":true,"totalInstanceDrawn":621960}},"partial_dirty":{"frames":60,"inputDirty":{"fullFrames":0,"rectCount":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"areaPx":{"samples":60,"min":19119.000,"median":19119.000,"p95":19119.000,"p99":19119.000,"max":19119.000}},"backendDirty":{"damagedPixels":{"samples":60,"min":19220.000,"median":19220.000,"p95":19375.000,"p99":19375.000,"max":19375.000},"fullViewportFrames":0,"areaRatio":{"samples":60,"min":0.009,"median":0.009,"p95":0.009,"p99":0.009,"max":0.009}},"wallUs":{"samples":60,"min":5817.500,"median":6594.750,"p95":8023.200,"p99":8168.000,"max":8168.000,"backendStageSumLeWall":true},"stages":{"event_dispatch":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"layout":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"after_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"render_prepare":{"status":"measured","unit":"us","samples":60,"min":0.700,"median":1.300,"p95":1.800,"p99":1.900,"max":1.900,"framesWithoutSample":0},"command_gen":{"status":"measured","unit":"us","samples":60,"min":13.300,"median":15.600,"p95":19.200,"p99":57.700,"max":57.700,"framesWithoutSample":0},"cpu_raster":{"status":"not_applicable"},"upload":{"status":"unavailable","reason":"本帧未经过该阶段"},"backend_submit":{"status":"measured","unit":"us","samples":60,"min":12.100,"median":13.900,"p95":17.100,"p99":21.800,"max":21.800,"framesWithoutSample":0},"pixel_convert":{"status":"not_applicable"},"image_alloc":{"status":"not_applicable"},"pixel_copy":{"status":"not_applicable"},"canvas_blit":{"status":"not_applicable"},"present_blocking":{"status":"measured","unit":"us","samples":60,"min":120.800,"median":160.800,"p95":203.100,"p99":261.600,"max":261.600,"framesWithoutSample":0},"after_present":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"gpu_execute":{"status":"measured","unit":"us","samples":60,"min":50.176,"median":67.584,"p95":69.632,"p99":70.656,"max":70.656,"framesWithoutSample":0},"compositor":{"status":"unavailable","reason":"DWM 合成在 Present 返回后异步发生，无完成回执"},"total_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"}},"counters":{"dirty_rect_count":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"damaged_pixels":{"samples":60,"min":19220.000,"median":19220.000,"p95":19375.000,"p99":19375.000,"max":19375.000},"instance_pushed":{"samples":60,"min":51.000,"median":52.500,"p95":54.000,"p99":54.000,"max":54.000},"instance_drawn":{"samples":60,"min":51.000,"median":52.500,"p95":54.000,"p99":54.000,"max":54.000},"batch_count":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"atlas_upload_bytes":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"flags":{"frame_skipped_frames":0,"occluded_frames":0}},"present":{"presentedFrames":60,"skippedFrames":0,"blocking":{"status":"measured","unit":"us","samples":60,"min":120.800,"median":160.800,"p95":203.100,"p99":261.600,"max":261.600,"framesWithoutSample":0},"compositor":{"status":"unavailable","reason":"DWM 合成在 Present 返回后异步发生，无完成回执"}},"receipt":{"firstFrameInstanceDrawn":54,"firstFrameAtlasUploadBytes":0,"firstFrameDamagedPixels":19375,"firstFramePresentBlockingMeasured":true,"totalInstanceDrawn":3150}}}}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 2.55s
+
+
+run exit=0
+json     : F:\Y901\docs\evidence\performance\perf-frame-1080p-2026-12-06-d3d11.json
+  backend=d3d11 viewport=1920x1080 mode=fullscreen_fallback frames=60 warmup=10
+  coldStart: wall=17,851us upload=736.5us bytes=20524 instances=10366 present_blocking=True
+  allocations: unavailable (计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0)
+  full_refresh: wall median=6,843us p95=8,085us p99=28,213us | input_dirty median=2,073,600px | backend_damage median=2,073,600px ratio=1.0000 | instances median=10,366 | upload median=0B
+    render_prepare: samples=60 median=0.9us p95=1.3us p99=9.9us
+    command_gen: samples=60 median=674.1us p95=982.1us p99=1,019.1us
+    cpu_raster: not_applicable 
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: samples=60 median=66.3us p95=119.2us p99=141.1us
+    present_blocking: samples=60 median=176.1us p95=238.6us p99=679.6us
+    gpu_execute: samples=60 median=147.5us p95=5,383.2us p99=11,724.8us
+    compositor: unavailable DWM 合成在 Present 返回后异步发生，无完成回执
+  partial_dirty: wall median=6,595us p95=8,023us p99=8,168us | input_dirty median=19,119px | backend_damage median=19,220px ratio=0.0090 | instances median=52 | upload median=0B
+    render_prepare: samples=60 median=1.3us p95=1.8us p99=1.9us
+    command_gen: samples=60 median=15.6us p95=19.2us p99=57.7us
+    cpu_raster: not_applicable 
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: samples=60 median=13.9us p95=17.1us p99=21.8us
+    present_blocking: samples=60 median=160.8us p95=203.1us p99=261.6us
+    gpu_execute: samples=60 median=67.6us p95=69.6us p99=70.7us
+    compositor: unavailable DWM 合成在 Present 返回后异步发生，无完成回执
+RESULT[d3d11]: PASS（结构 + 严格预算）
+
+=== run soft ===
+    Finished `release` profile [optimized] target(s) in 0.30s
+     Running tests\perf_frame_1080p.rs (target\agent-perf-frame\release\deps\perf_frame_1080p-b0b066ea198c301d.exe)
+
+running 1 test
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[perf-frame] 窗口化客户区为 1920x1055，无法容纳固定 1920x1080；回退 borderless fullscreen
+[y901] forced-soft 字形引擎：自研 MyFontEngine + 平台回退链（Y901_FONT=None）
+[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备
+[perf-frame] window_mode=fullscreen_fallback actual_viewport=1920x1080
+[perf-frame] cold_start wall_us=11510 instance_drawn=0 atlas_upload_bytes=0 upload_us=unavailable damaged_px=2073600 present_blocking=true
+[perf-frame] backend=soft viewport=1920x1080 frames=60 warmup=10
+[perf-frame] allocations=unavailable（独立计时进程；见 JSON reason）
+[perf-frame] full_refresh wall_us median=7020 p95=8335 p99=9280 | damaged_px median=2073600 ratio=1.0000 | input_dirty_rects median=1 input_area median=2073600
+[perf-frame]   render_prepare samples=60 median_us=550.1 p95_us=766.9 p99_us=863.1
+[perf-frame]   cpu_raster samples=60 median_us=5475.5 p95_us=6541.9 p99_us=7677.6
+[perf-frame]   present_blocking samples=60 median_us=931.5 p95_us=1402.0 p99_us=1736.9
+[perf-frame]   present_blocking=measured compositor=DWM 合成在 GDI blit 返回后异步发生，无完成回执
+[perf-frame] partial_dirty wall_us median=9043 p95=10054 p99=17098 | damaged_px median=2073600 ratio=1.0000 | input_dirty_rects median=1 input_area median=19119
+[perf-frame]   render_prepare samples=60 median_us=684.4 p95_us=872.1 p99_us=906.6
+[perf-frame]   cpu_raster samples=60 median_us=7086.6 p95_us=8044.1 p99_us=8186.2
+[perf-frame]   present_blocking samples=60 median_us=1087.0 p95_us=1624.7 p99_us=8313.2
+[perf-frame]   present_blocking=measured compositor=DWM 合成在 GDI blit 返回后异步发生，无完成回执
+PERF_FRAME_JSON={"schemaVersion":1,"backend":"soft","width":1920,"height":1080,"frames":60,"warmup":10,"measurement":{"clock":"std::time::Instant","percentile":"nearest-rank","stageUnit":"us","windowMode":"fullscreen_fallback","fixedViewport":"Y901_TEST_DPI_SCALE=1.0 + 1920x1080 DIP"},"allocations":{"status":"unavailable","reason":"计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0"},"coldStart":{"instanceDrawn":0,"atlasUploadBytes":0,"damagedPixels":2073600,"presentBlockingMeasured":true,"wallUs":11510.100,"upload":{"status":"unavailable","reason":"冷启动帧未经过 upload 阶段"}},"scenarios":{"full_refresh":{"frames":60,"inputDirty":{"fullFrames":60,"rectCount":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"areaPx":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000}},"backendDirty":{"damagedPixels":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000},"fullViewportFrames":60,"areaRatio":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000}},"wallUs":{"samples":60,"min":6175.200,"median":7020.200,"p95":8334.900,"p99":9280.000,"max":9280.000,"backendStageSumLeWall":true},"stages":{"event_dispatch":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"layout":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"after_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"render_prepare":{"status":"measured","unit":"us","samples":60,"min":471.200,"median":550.100,"p95":766.900,"p99":863.100,"max":863.100,"framesWithoutSample":0},"command_gen":{"status":"unavailable","reason":"软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）"},"cpu_raster":{"status":"measured","unit":"us","samples":60,"min":4662.600,"median":5475.450,"p95":6541.900,"p99":7677.600,"max":7677.600,"framesWithoutSample":0},"upload":{"status":"unavailable","reason":"本帧未经过该阶段"},"backend_submit":{"status":"not_applicable"},"pixel_convert":{"status":"not_applicable"},"image_alloc":{"status":"not_applicable"},"pixel_copy":{"status":"not_applicable"},"canvas_blit":{"status":"not_applicable"},"present_blocking":{"status":"measured","unit":"us","samples":60,"min":801.600,"median":931.450,"p95":1402.000,"p99":1736.900,"max":1736.900,"framesWithoutSample":0},"after_present":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"gpu_execute":{"status":"not_applicable"},"compositor":{"status":"unavailable","reason":"DWM 合成在 GDI blit 返回后异步发生，无完成回执"},"total_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"}},"counters":{"dirty_rect_count":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"damaged_pixels":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000},"instance_pushed":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"instance_drawn":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"batch_count":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"atlas_upload_bytes":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"flags":{"frame_skipped_frames":0,"occluded_frames":0}},"present":{"presentedFrames":60,"skippedFrames":0,"blocking":{"status":"measured","unit":"us","samples":60,"min":801.600,"median":931.450,"p95":1402.000,"p99":1736.900,"max":1736.900,"framesWithoutSample":0},"compositor":{"status":"unavailable","reason":"DWM 合成在 GDI blit 返回后异步发生，无完成回执"}},"receipt":{"firstFrameInstanceDrawn":0,"firstFrameAtlasUploadBytes":0,"firstFrameDamagedPixels":2073600,"firstFramePresentBlockingMeasured":true,"totalInstanceDrawn":0}},"partial_dirty":{"frames":60,"inputDirty":{"fullFrames":0,"rectCount":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"areaPx":{"samples":60,"min":19119.000,"median":19119.000,"p95":19119.000,"p99":19119.000,"max":19119.000}},"backendDirty":{"damagedPixels":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000},"fullViewportFrames":60,"areaRatio":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000}},"wallUs":{"samples":60,"min":6290.000,"median":9043.300,"p95":10053.600,"p99":17098.200,"max":17098.200,"backendStageSumLeWall":true},"stages":{"event_dispatch":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"layout":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"after_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"render_prepare":{"status":"measured","unit":"us","samples":60,"min":504.700,"median":684.400,"p95":872.100,"p99":906.600,"max":906.600,"framesWithoutSample":0},"command_gen":{"status":"unavailable","reason":"软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）"},"cpu_raster":{"status":"measured","unit":"us","samples":60,"min":4877.200,"median":7086.650,"p95":8044.100,"p99":8186.200,"max":8186.200,"framesWithoutSample":0},"upload":{"status":"unavailable","reason":"本帧未经过该阶段"},"backend_submit":{"status":"not_applicable"},"pixel_convert":{"status":"not_applicable"},"image_alloc":{"status":"not_applicable"},"pixel_copy":{"status":"not_applicable"},"canvas_blit":{"status":"not_applicable"},"present_blocking":{"status":"measured","unit":"us","samples":60,"min":820.200,"median":1087.050,"p95":1624.700,"p99":8313.200,"max":8313.200,"framesWithoutSample":0},"after_present":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，不经过 Runtime 调度"},"gpu_execute":{"status":"not_applicable"},"compositor":{"status":"unavailable","reason":"DWM 合成在 GDI blit 返回后异步发生，无完成回执"},"total_frame":{"status":"unavailable","reason":"基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"}},"counters":{"dirty_rect_count":{"samples":60,"min":1.000,"median":1.000,"p95":1.000,"p99":1.000,"max":1.000},"damaged_pixels":{"samples":60,"min":2073600.000,"median":2073600.000,"p95":2073600.000,"p99":2073600.000,"max":2073600.000},"instance_pushed":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"instance_drawn":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"batch_count":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"atlas_upload_bytes":{"samples":60,"min":0.000,"median":0.000,"p95":0.000,"p99":0.000,"max":0.000},"flags":{"frame_skipped_frames":0,"occluded_frames":0}},"present":{"presentedFrames":60,"skippedFrames":0,"blocking":{"status":"measured","unit":"us","samples":60,"min":820.200,"median":1087.050,"p95":1624.700,"p99":8313.200,"max":8313.200,"framesWithoutSample":0},"compositor":{"status":"unavailable","reason":"DWM 合成在 GDI blit 返回后异步发生，无完成回执"}},"receipt":{"firstFrameInstanceDrawn":0,"firstFrameAtlasUploadBytes":0,"firstFrameDamagedPixels":2073600,"firstFramePresentBlockingMeasured":true,"totalInstanceDrawn":0}}}}
+test bench_frame_1080p_full_and_partial ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.70s
+
+
+run exit=0
+json     : F:\Y901\docs\evidence\performance\perf-frame-1080p-2026-12-06-soft.json
+  backend=soft viewport=1920x1080 mode=fullscreen_fallback frames=60 warmup=10
+  coldStart: wall=11,510us upload=unavailable(冷启动帧未经过 upload 阶段) bytes=0 instances=0 present_blocking=True
+  allocations: unavailable (计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0)
+  full_refresh: wall median=7,020us p95=8,335us p99=9,280us | input_dirty median=2,073,600px | backend_damage median=2,073,600px ratio=1.0000 | instances median=0 | upload median=0B
+    render_prepare: samples=60 median=550.1us p95=766.9us p99=863.1us
+    command_gen: unavailable 软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）
+    cpu_raster: samples=60 median=5,475.4us p95=6,541.9us p99=7,677.6us
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: not_applicable 
+    present_blocking: samples=60 median=931.5us p95=1,402.0us p99=1,736.9us
+    gpu_execute: not_applicable 
+    compositor: unavailable DWM 合成在 GDI blit 返回后异步发生，无完成回执
+  partial_dirty: wall median=9,043us p95=10,054us p99=17,098us | input_dirty median=19,119px | backend_damage median=2,073,600px ratio=1.0000 | instances median=0 | upload median=0B
+    render_prepare: samples=60 median=684.4us p95=872.1us p99=906.6us
+    command_gen: unavailable 软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）
+    cpu_raster: samples=60 median=7,086.6us p95=8,044.1us p99=8,186.2us
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: not_applicable 
+    present_blocking: samples=60 median=1,087.0us p95=1,624.7us p99=8,313.2us
+    gpu_execute: not_applicable 
+    compositor: unavailable DWM 合成在 GDI blit 返回后异步发生，无完成回执
+RESULT[soft]: PASS（结构 + 严格预算）
+
+=== summary ===
+PERF FRAME: PASS
+log       : F:\Y901\docs\evidence\performance\perf-frame-1080p-2026-12-06.log

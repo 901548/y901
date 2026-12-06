@@ -120,7 +120,7 @@ cost = k·(c_scissor + c_draw(N)) + c_pixel·area(∪s)
 
 | 项 | 状态 | 下一步 |
 |---|---|---|
-| D3D 真实 `c_scissor`（纯状态设置） | **未测** | 需 GPU timestamp query 或 `SetScissorRect` 10 万次的纯 CPU 侧计时（不含 Present） |
+| D3D 真实 `c_scissor`（纯状态设置） | **未测** | GPU timestamp query 已于 2026-12-05 接入 `gpu_execute`；仍需单独包裹纯 scissor 区间，或用 `SetScissorRect` 10 万次纯 CPU 侧计时（不含 Present） |
 | D3D 的 `c_pixel`（填充率） | **未测** | 满屏 `ClearView` 单帧计时，需绕开 Present（用 `read_back_pixels` 强制同步） |
 | `c_draw(N)` 的斜率 | **只有两点估计** | 用 N = 1k / 5k / 10k 三点拟合 |
 | CPU 侧 167× 病态的真实帧影响 | **未测帧级** | 目前只有代价模型，未在 `render()` 里验证 |

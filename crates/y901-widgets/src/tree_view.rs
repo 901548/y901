@@ -812,6 +812,76 @@ mod tests {
     }
 
     #[test]
+    fn aria_default_activation_selects_and_expands_exactly_once() {
+        let roots = vec![TreeItem {
+            label: "根".to_string(),
+            children: vec![TreeItem::leaf("子项")],
+            expanded: false,
+        }];
+        let mut tree = TreeView::new("t", roots);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+
+        let click = tree
+            .a11y_virtual_event(
+                "t#i0",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .expect("treeitem click translation");
+        let expand = tree
+            .a11y_virtual_event(
+                "t#i0",
+                &UiEvent::Action {
+                    name: "expand".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .expect("treeitem expand translation");
+        let click_name = match &click {
+            UiEvent::Action { name, .. } => name.as_str(),
+            _ => panic!("预期 click 动作，实际 {click:?}"),
+        };
+        let expand_name = match &expand {
+            UiEvent::Action { name, .. } => name.as_str(),
+            _ => panic!("预期 expand 动作，实际 {expand:?}"),
+        };
+        assert_eq!(
+            (click_name, expand_name),
+            ("select_index", "set_expanded"),
+            "Web 默认激活先选择、再展开，不能把 click 当成第二次展开"
+        );
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(tree.event(&mut ctx, &click), EventResult::Redraw);
+        assert_eq!(tree.selected(), Some(&vec![0]));
+        assert_eq!(tree.visible_len(), 1, "选择本身不能展开");
+
+        assert_eq!(tree.event(&mut ctx, &expand), EventResult::Relayout);
+        assert_eq!(tree.visible_len(), 2, "展开只发生一次");
+
+        let collapse = tree
+            .a11y_virtual_event(
+                "t#i0",
+                &UiEvent::Action {
+                    name: "collapse".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .expect("treeitem collapse translation");
+        assert_eq!(
+            match &collapse {
+                UiEvent::Action { name, .. } => name.as_str(),
+                _ => panic!("预期 collapse 动作，实际 {collapse:?}"),
+            },
+            "set_expanded"
+        );
+        assert_eq!(tree.event(&mut ctx, &collapse), EventResult::Relayout);
+        assert_eq!(tree.visible_len(), 1, "下一次激活只折叠一次");
+    }
+
+    #[test]
     fn child_text_is_indented_one_level() {
         // 纯几何断言：子项的文字起始 x 必须比父项多 INDENT。
         //

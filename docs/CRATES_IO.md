@@ -11,7 +11,7 @@
 | 版本一致 | `powershell -File scripts/check-version-consistency.ps1` → `ok` |
 | 门禁全绿 | `powershell -File scripts/gate.ps1` → `GATE OK` |
 | Linux 侧绿 | `bash scripts/linux-verify.sh` → `LINUX VERIFY: OK` |
-| 已打 tag | `git tag -a vX.Y.Z`（发布内容必须与 tag 一致） |
+| 已打 tag | `git tag -a vX.Y.Z`（tag 必须指向最终证据提交；代码候选与证据提交的顺序见 §1.1） |
 | crate 名可用 | 新 crate 先查 `https://crates.io/api/v1/crates/<name>`（404 = 可用；**要带 User-Agent 头**，否则 403 会让人误判为"已存在"） |
 
 > 网络提示：本机直连 `github.com` 会被重置，但 pip 代理端口 `127.0.0.1:7897` 可用时，
@@ -26,13 +26,35 @@
 
 ```powershell
 powershell -NoProfile -File scripts/check-release-readiness.ps1
-# 快速版（跳过全量门禁与打包）：
+# 快速版（跳过全量门禁与打包；只用于诊断，最终结果为 INCOMPLETE / exit 2）：
 powershell -NoProfile -File scripts/check-release-readiness.ps1 -SkipGate -SkipPackaging
 ```
 
 它**不发布任何东西**、不打 tag、不推送；退出码 0 = 自动项全绿，
 `BLOCKED` 项会原样列出（crates.io 凭据 / 待推送 tag / 工作区未提交 / 人耳主观听感），
 不会假装通过。
+`-SkipGate` / `-SkipPackaging` 会跳过发布必需检查，因此脚本会明确打印
+`RELEASE READINESS: INCOMPLETE` 并返回 **2**；这不等于“自动项通过”。
+
+### 1.1 代码候选、证据与 tag 的顺序（0.11 起）
+
+证据文件不能包含“包含它自己的 commit hash”——这是不可解的哈希自引用。
+因此发布固定为两步提交，readiness 会证明两步之间没有代码漂移：
+
+1. 冻结代码与文档，提交候选 `A`（例如 `release: prepare Y901 vX.Y.Z`）。
+2. 在 `A` 的干净工作树上运行 Windows 计数、a11y smoke 与 Linux
+   `linux-verify.sh`；证据必须记录 `HEAD=A`、`WORKTREE_DIRTY=0`。
+   建议用 `git worktree add --detach` 为各平台准备独立干净树，生成后把
+   `docs/evidence/**`、`numbers.txt`、`linux-numbers.txt` 和同步后的文档拷回。
+3. 只提交证据与文档，得到 `B`（`A..B` 不得包含 `crates/`、`scripts/`、
+   `Cargo.*`、`templates/`、`www/` 等代码变更）。
+4. 在 `B` 上创建 annotated tag `vX.Y.Z`，再运行
+   `check-release-readiness.ps1 -Online -RequireReady -PrePublish`。
+
+readiness 接受 `HEAD=A` 的条件是：`A` 是当前 `B` 的祖先，且
+`git diff --name-only A..B` 只包含 `docs/`、`README.md`、
+`README.zh-CN.md`。任何代码路径不同都会拒绝；这不是绕过 HEAD 绑定，
+而是把“证据来自同一个代码树”检查得可证明。
 
 手工等价步骤：
 
@@ -111,6 +133,12 @@ powershell -NoProfile -File scripts/publish-crates.ps1 -DryRun
 powershell -NoProfile -File scripts/publish-crates.ps1 -Proxy http://127.0.0.1:7897
 ```
 
+真发布还有两道强制关卡（`-DryRun` 不受影响）：
+
+- `HEAD` 必须正好是 annotated tag `v<workspace version>`；不是该 tag 的提交直接拒绝发布。
+- 默认先运行 `scripts/gate.ps1 -Online`，门禁失败则拒绝发布。
+- `-SkipChecks` 只能用于 `-DryRun` 演练；真发布会被脚本直接拒绝。
+
 手工等价流程（脚本挂了时照这个来）：
 
 ```powershell
@@ -152,7 +180,7 @@ foreach ($c in $order) {
 
 | 检查 | 做法 |
 |---|---|
-| crate 页出现且 README 正常 | 打开 `https://crates.io/crates/<name>` |
+| crate 页出现且 README 正常 | 打开 `https://crates.io/crates/<name>`；先推送 tag/文档后运行 `powershell -NoProfile -File scripts/check-doc-links.ps1 -CheckRemote`，本仓库 `main` 链接必须 0 个 404。crates.io 会重写 README 相对链接，不能靠本地仓库根路径解析 |
 | docs.rs 构建成功 | `https://docs.rs/<name>/<version>/`；`backend-win32` / `backend-web` 走 `default-target`，Linux 默认目标不应再出现空文档 |
 | 下游能拉 | `powershell -NoProfile -File scripts/check-consumer.ps1 -Version <新版本>`（从 crates.io 拉包编译，不用 path） |
 | 签名级兼容 | CI 的 `semver-checks` job（`cargo-semver-checks --baseline-rev <上一 tag>`）应为绿；发布后新 tag 成为下一轮基线 |
