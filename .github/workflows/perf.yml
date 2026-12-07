@@ -52,13 +52,25 @@ jobs:
           Write-Host "::error::cargo fetch 连续 3 次失败：这是网络/依赖问题，不是性能退化"
           exit 1
 
+      - name: perf-gate self-test（失败分类 + JSON 契约）
+        shell: pwsh
+        run: ./scripts/perf-gate.ps1 -SelfTest
+
       # release 构建才有意义（debug 阈值留了 10~20 倍余量，只能挡"数量级退化"）
       #
       # **与本地共用同一个脚本**：这里不再逐个列 cargo 命令，
       # 否则 CI 与本地的"怎么测"会慢慢分叉（哪边加了 `--include-ignored`、哪边忘了 `-p`）。
-      - name: perf-gate.ps1（4 项基准，强制阈值）
+      - name: perf-gate.ps1（4 项基准，强制阈值 + JSON）
         shell: pwsh
         run: ./scripts/perf-gate.ps1
+
+      - name: Upload perf summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-gate-summary
+          path: target/perf-gate-summary.json
+          if-no-files-found: warn
 
       # 结果汇总到 job summary，方便看趋势（不用点开每条 log）
       - name: Summary
@@ -67,6 +79,16 @@ jobs:
         run: |
           Write-Host "### Perf gate" >> $env:GITHUB_STEP_SUMMARY
           Write-Host "" >> $env:GITHUB_STEP_SUMMARY
-          Write-Host "- 强制阈值：\`grid_perf\`（release 6ms / debug 60ms）" >> $env:GITHUB_STEP_SUMMARY
-          Write-Host "- 其余 bench 只打印数字，不做断言" >> $env:GITHUB_STEP_SUMMARY
+          if (Test-Path target/perf-gate-summary.json) {
+            $summary = Get-Content target/perf-gate-summary.json -Raw | ConvertFrom-Json
+            Write-Host "| 项 | 状态 | 耗时 |" >> $env:GITHUB_STEP_SUMMARY
+            Write-Host "|---|---|---:|" >> $env:GITHUB_STEP_SUMMARY
+            foreach ($result in $summary.results) {
+              Write-Host ("| {0} | {1} | {2:N1} ms |" -f $result.name, $result.status, $result.durationMs) >> $env:GITHUB_STEP_SUMMARY
+            }
+            Write-Host "" >> $env:GITHUB_STEP_SUMMARY
+            Write-Host ("- exitCode：{0}；dependencyErrors：{1}" -f $summary.exitCode, $summary.dependencyErrors) >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            Write-Host "- 未生成 perf-gate-summary.json" >> $env:GITHUB_STEP_SUMMARY
+          }
           Write-Host "- 结论：${{ job.status }}" >> $env:GITHUB_STEP_SUMMARY

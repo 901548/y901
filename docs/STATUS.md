@@ -22,6 +22,24 @@
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-07）**: 0.13 计划已落档 [PLAN_0.13.0.md](PLAN_0.13.0.md)，主题为 **Product Performance & Application Shell**：先收口 `FocusError`、图集契约和公开状态，再把 1080p/10k–50k 节点/WebGL 体积变成回归门禁，随后补多窗口会话、少量产品组件和只依赖公开 API 的参考应用。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
 
+## 2026-12-07（续一百六十三）：0.13 M1 性能门禁 JSON 与自测（工作树）
+
+- **稳定摘要**：`scripts/perf-gate.ps1` 现在每次运行都写
+  `target/perf-gate-summary.json`，固定 `schemaVersion=1` / `kind=y901.perf-gate`，
+  包含 HEAD、脏树计数、enforce、每项状态、依赖分类、耗时与指标行；
+  `-JsonPath` 可改输出位置。
+- **失败分类**：退出码拆为 `0` 全通过、`1` 代码/性能失败、`2` 仅依赖/网络失败；
+  汇总仍保留 `dependencyErrors`，网络问题不冒充性能退化。
+- **负向自测**：新增 `-SelfTest`，覆盖全通过、性能失败、仅依赖失败、混合失败
+  四种分类与 JSON 往返；分类或 schema 被改坏时自测失败。
+- **CI**：`perf.yml` 上传 `perf-gate-summary` artifact，并把每项状态/耗时写进
+  job summary。
+- **实测**：`-SelfTest` PASS；`-Only grid -Offline` 在 release 下多次运行
+  `grid_layout_10k_with_spans` avg **0.70–0.77 ms**、`grid_place_10k_batch`
+  **1.85–1.96 ms**，JSON `ok=true` / `exitCode=0` / `status=pass`。
+- **仍未完成**：1080p frame suite 尚未接入统一入口；10k/50k 的命中、焦点、
+  语义独立预算、三轮稳定性、WebGL 回收 64 KiB 仍属 M1 后续项。
+
 ## 2026-12-07（续一百六十二）：0.13 M0 契约清债（候选 460ff36）
 
 - **FocusError**：`UiTree::set_focus` 改为 `Result<(), FocusError>`，区分

@@ -228,16 +228,48 @@ powershell -NoProfile -File scripts/perf-gate.ps1          # 4 项，默认强�
 powershell -NoProfile -File scripts/perf-gate.ps1 -Only grid
 powershell -NoProfile -File scripts/perf-gate.ps1 -NoEnforce  # 只打数字，不断言
 powershell -NoProfile -File scripts/perf-gate.ps1 -Offline    # 强制只用本地缓存
+powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分类 / JSON 契约
 ```
 
 > **"红了不等于变慢了"**：脚本会先试 `--offline`（本地最快），失败且判定是
 > **依赖/网络**问题时自动联网重试；若仍失败，汇总里那一项标 `ERROR` 而不是
-> `FAIL`，并明确打印"不是性能退化"。
+> `FAIL`，并明确打印"不是性能退化"。退出码区分 **1 = 代码/性能失败**，
+> **2 = 只有依赖/网络失败**。
 >
 > 这条是踩坑之后加的：CI 的 `Perf gate` 曾经整条红过一次，4 项全报
 > `failed to download` —— 看起来像性能回退，实际是 runner 的 registry 缓存是冷的
 > 而脚本写死了 `--offline`。现在 workflow 里先跑一步 `cargo fetch`（带 3 次重试），
 > 网络问题会在那一步单独报错，不会再冒充性能问题。
+
+每次运行都会写稳定 JSON，默认 `target/perf-gate-summary.json`（CI 作为 artifact
+上传，并在 job summary 中列出每项状态/耗时）：
+
+```json
+{
+  "schemaVersion": 1,
+  "kind": "y901.perf-gate",
+  "head": "<commit>",
+  "worktreeDirty": 0,
+  "enforce": true,
+  "ok": true,
+  "exitCode": 0,
+  "dependencyErrors": 0,
+  "results": [
+    {
+      "name": "grid_perf（10k 网格布局；release 预算 6ms）",
+      "kind": "cargo-test",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "durationMs": 5966.8,
+      "metrics": ["[grid-perf] nodes=10000 ... avg=0.701ms worst=0.776ms"]
+    }
+  ]
+}
+```
+
+`-SelfTest` 不启动 cargo，只验证 0/1/2 三种退出分类与 JSON 往返；故意改错
+分类或 schema 时自测必须失败，CI 在正式性能门禁前固定先跑这一步。
 
 单项手动跑（了解每个基准在测什么时用）：
 
