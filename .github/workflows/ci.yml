@@ -89,8 +89,14 @@ jobs:
       # gate 默认不容忍 SKIP（"没跑"不能算"通过"），所以这里显式放行，并在日志里留痕。
       # 退出码：0 = GATE OK；2 = 「通过但不可发布」（这里有 SKIP，属 CI 的预期上限）。
       # 其它非 0 一律视为失败 —— 不能把"门禁红了"读成"环境限制"。
+      #
+      # GitHub 的 Windows runner 没有 GPU，Chrome 会回退到 SwiftShader。
+      # WebGL2 的功能路径（图集上传、上下文丢失/恢复、2D 像素对拍）仍可验证，
+      # 但这里不能冒充硬件渲染；只在 CI 显式允许软件 WebGL，本地门禁仍拒绝。
       - name: gate.ps1
         shell: pwsh
+        env:
+          Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL: "1"
         run: |
           New-Item -ItemType Directory -Force -Path target | Out-Null
           ./scripts/gate.ps1 -Online -SkipGpu -WebSmoke 2>&1 | Tee-Object -FilePath target/gate.log
