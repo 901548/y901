@@ -1,0 +1,14 @@
+Y901 v0.12.0 GitHub Release verification (2026-12-07)
+createdAt=2026-12-07T11:08:35Z
+isDraft=false
+isPrerelease=false
+name=Y901 0.12.0
+publishedAt=2026-12-07T11:34:24Z
+tagName=v0.12.0
+targetCommitish=main
+url=https://github.com/901548/y901/releases/tag/v0.12.0
+
+annotated_tag_object=3924ccad85fa88c8b9d7395394c9d0e5b7e2fef4 (tag)
+tag_commit=923b91765fc2aeb76d1906c0098a6bf90256b9d2
+
+RESULT: OK - published release

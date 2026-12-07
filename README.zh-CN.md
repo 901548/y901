@@ -8,8 +8,7 @@ Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型*
 
 ## 安装：只需要一个 crate
 
-> v0.12.0 是当前源码候选；正式上传 crates.io 前，registry 当前版本仍是 0.11.0。
-> 下面片段是 0.12.0 发布后的用法。
+> v0.12.0 已于 2026-12-07 发布到 crates.io；下面片段是当前 registry 用法。
 
 ```toml
 [dependencies]

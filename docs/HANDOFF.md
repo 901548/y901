@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-07（Asia/Shanghai）** · `0.11.0` 是最新已发布版本；当前源码树已完成 `0.12.0` 候选（代码提交 `be8634e`），M1–M4 完成，M5 是默认关闭的实验切片。候选与证据已推送，CI 运行 `47800292132` 全绿；Win32 UIA 原生弹层当前 HEAD 绑定证据 9/9 PASS。0.12 尚未 tag 或上传 crates.io。
+> 最后更新：**2026-12-07（Asia/Shanghai）** · **`0.12.0` 已发布**（代码候选 `be8634e`，证据/tag 提交 `923b917`，tag object `3924ccad`）；crates.io 12/12、GitHub Release、独立 consumer 与 docs.rs 12/12 均已验证。M1–M4 完成，M5 是默认关闭的实验切片。发布提交 CI 运行 `47808493716` 全绿；Win32 UIA 原生弹层 9/9 PASS。
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
 > 你就掌握了全部当前情况。
@@ -11,14 +11,14 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | **`0.11.0` 是最新已发布版本**（候选代码提交 A `5d0e91f`、证据提交 B `60a2be5`、annotated tag object `f2f6e40`、crates.io 12/12）；**当前源码树为 `0.12.0` 候选**（`be8634e`，含 CI 结论捕获与模板自测修复），尚未 tag/publish | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| 版本 | **`0.12.0` 已发布**（代码候选 A `be8634e`、证据/tag 提交 B `923b917`、annotated tag object `3924ccad`、crates.io 12/12）；0.11.0 是上一版（候选 A `5d0e91f`、证据提交 B `60a2be5`、tag object `f2f6e40`） | `Cargo.toml`、`Cargo.lock`、crates.io API |
 | `0.12.0` 版本准备 | workspace version、全部内部 path 依赖 pin、主 `Cargo.lock`、模板 manifest/lock/README 已统一为 **`0.12.0`**；版本一致性门禁已覆盖模板与“path 依赖漏写 version” | [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)、`scripts/check-version-consistency.ps1` |
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据 | `PUBLISH: OK（0.11.0）`；12/12 crate 均为 `max_version=0.11.0` / `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 | [publish](evidence/publish-v0.11.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、[consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log) |
 | 构建产物 / 临时目录 | **只写 `F:\Y901\target*`**：`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份 | `docs/evidence/disk-migration-2026-12-06.log` |
 | Windows 测试 | **2165 passed / 0 failed / 97 ignored / 266 targets**；inventory **230 binaries / 2253 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
 | `--include-ignored` 全量 | **2262 passed / 0 failed / 266 targets**，`INCLUDE_IGNORED=0 SKIPS=0`，marker 不存在 | `docs/evidence/numbers.txt`、`docs/evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log` |
-| Linux（X11 真 X 服务器 + workspace clippy） | **0.12 候选干净树发布证据**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
+| Linux（X11 真 X 服务器 + workspace clippy） | **0.12.0 干净树发布证据**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
 | Win32 UIA 原生弹层（0.12 当前 HEAD） | **9/9 PASS**：真实窗口串行验证几何/输入/焦点、独立 UIA 根与 Action 回派、挂载失败保留原生表面、surface-local bounds、三层 z-order/IME、键盘路由、IME 锚点延迟、外部销毁重建与整栈回退；日志带 `HEAD=3c5fec7` / `WORKTREE_DIRTY=0` | `docs/evidence/a11y-smoke-2026-12-07.log` |
 | 0.11.0 平台证据 | **Windows / Linux / Win32 UIA / cargo-deny 全部 PASS**：Windows 2162/97/266、include-ignored 2259；Linux 2102/40/266（15 步全 0）；Win32 原生弹层 UIA 9/9；`cargo deny check` 使用缓存 advisory 镜像完成，结果为 `advisories ok`。所有平台证据均标 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/numbers.txt`、`linux-numbers.txt`、`a11y-smoke-2026-12-06.log`、`cross-platform/linux-verify-2026-12-06-release.log`、`cargo-deny-online-v0.11.0-2026-12-06.log` |
 | Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS（2026-12-07 复跑）**：真实交互、Tab/ARIA、ARIA 节点激活、多行 TextArea 代理追加/换行/全选替换/焦点往返、Fullscreen、多实例、实验性可编辑镜像单/双实例与多行 TextArea 阶段，以及 WebGL2 场景丢失/恢复；WebKit 系统剪贴板双向回环 PASS，但仍是 Windows MiniBrowser，不等于 Safari/macOS 验收 | `docs/evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log`、`web-cross-browser-2026-12-07-editable.log`、`web-cross-browser-2026-12-06-ime-b2.log` |
@@ -33,8 +33,9 @@
 | 发布就绪（最终 B） | **PASS，无 FAIL / BLOCKED**：fmt、版本一致性、semver、HEAD 绑定数字证据、全量 gate、严格 Web smoke、模板生命周期 smoke、12/12 packaging、cargo deny、semver-checks（基线 `v0.10.0`）、凭据、干净树、annotated tag、UIA/AT-SPI 与 NVDA 机器证据、Linux 15 步验收均通过。仅两项 SKIP：`PrePublish` 模式下的 crates.io 上传检查（随后由真实发布完成）和人耳主观听感 | `docs/evidence/release-readiness-v0.11.0-2026-12-07.log`；较早的 `release-readiness-2026-12-06.log` 仅作历史失败记录 |
 | wasm release 体积 | 2026-12-06 M5-A 后 release 构建：`www/pkg` **1,210,753 / 1,310,720 B**、`www/pkg-a11y` **1,433,796 / 1,572,864 B**、`www/pkg-shaping` **1,873,569 / 2,097,152 B**、`www/pkg-webgl` **1,302,167 / 1,310,720 B**，`[wasm-budget] PASS`（WebGL 只剩约 8.5 KiB，后续新增 WebGL 代码需先瘦身）。门禁用的 `y901-backend-web` 产物仍是另一套口径，两者不得混写 | `docs/evidence/wasm-budgets-2026-12-06-m5a.log`、gate 的 wasm 步骤 / `scripts/web-build.ps1` / `docs/evidence/wasm-size-budget.txt` |
 | 像素哈希 | `0xF7455CCE7781A864` @ `400x220`（**未变**） | `docs/evidence/hash-baseline.txt` |
-| 发布结果 | **`0.11.0` 已发布**（候选代码提交 A `5d0e91f`、证据提交/tag B `60a2be5`、tag object `f2f6e40`；12/12 crate 在 crates.io 为 `0.11.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.11.0)）；严格 readiness 无 FAIL / BLOCKED；独立 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.11.0-2026-12-07.log`、`docs/evidence/crates-io-v0.11.0-2026-12-07.log`、`docs/evidence/github-release-v0.11.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.11.0-2026-12-07.log`、`docs/evidence/docsrs-v0.11.0-2026-12-07.log`、`docs/evidence/release-readiness-v0.11.0-2026-12-07.log` |
-| `0.11.0` 发布执行 | **已完成**：候选提交、证据提交、annotated tag、crates.io 上传、下游 consumer、docs.rs 与 GitHub Release 验证均完成 | `5d0e91f`、`60a2be5`、`v0.11.0`、上述发布证据 |
+| 发布结果 | **`0.12.0` 已发布**（代码候选 A `be8634e`、证据/tag 提交 B `923b917`、tag object `3924ccad`；12/12 crate 在 crates.io 为 `0.12.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.12.0)）；独立 consumer 与 docs.rs 12/12 验证通过；发布提交 CI `47808493716` 全绿 | `docs/evidence/publish-v0.12.0-2026-12-07.log`、`docs/evidence/crates-io-v0.12.0-2026-12-07.log`、`docs/evidence/github-release-v0.12.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.12.0-2026-12-07.log`、`docs/evidence/docsrs-v0.12.0-2026-12-07.log`、`docs/evidence/ci-923b917-2026-12-07.log` |
+| `0.12.0` 发布执行 | **已完成**：候选提交、证据提交、annotated tag、crates.io 上传、下游 consumer、docs.rs 与 GitHub Release 验证均完成 | `be8634e`、`923b917`、`v0.12.0`、上述发布证据 |
+| `0.11.0` 历史发布结果 | **`0.11.0` 已发布**（候选代码提交 A `5d0e91f`、证据提交/tag B `60a2be5`、tag object `f2f6e40`；12/12 crate 在 crates.io 为 `0.11.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.11.0)）；严格 readiness 无 FAIL / BLOCKED；独立 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.11.0-2026-12-07.log`、`docs/evidence/crates-io-v0.11.0-2026-12-07.log`、`docs/evidence/github-release-v0.11.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.11.0-2026-12-07.log`、`docs/evidence/docsrs-v0.11.0-2026-12-07.log`、`docs/evidence/release-readiness-v0.11.0-2026-12-07.log` |
 | 打包检查 | **12/12 crate 可打包（2026-12-06 当前树复跑）**；`y901-extras` 19 files / 195.3 KiB（压缩 60.6 KiB） | `docs/evidence/packaging-m5a-2026-12-06.log` |
 | 事件派发分配 | 键盘 / 悬停 / 空白处 / 有焦点 MouseMove 均 **0.00 次/事件**（100 节点树，1000 次） | `docs/evidence/perf-dispatch-alloc-zero-2026-12-02.log`（814 B） |
 | 文本绘制分配 | `draw_char` 80×24 **0 次分配**；真实 `TerminalWidget` 整帧 **0 次分配**；2k→8k 折行分配 **68→226 次**，保持线性 | `docs/evidence/text-alloc-2026-12-06.log`、`docs/evidence/terminal-render-alloc-2026-12-06.log` | <!-- counts-exempt -->
@@ -43,10 +44,15 @@
 | 软渲染文字 | sized 整屏：无裁剪 **1.362ms → 0.920ms（−32.5%）**，带裁剪 **1.365ms → 0.924ms（−32.3%）**；shaped **32.880ms → 1.044ms（−96.8%，31.5×）** / **33.525ms → 1.051ms（−96.9%，31.9×）**；单次 shaped 度量 **0.259ms → 0.067µs（约 3,800×）** | `docs/evidence/perf-soft-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-measure-*-single-2026-12-03-runs.log` |
 | Win32 原生弹层 | 实验性首切片：默认窗口内 Overlay 不变；最上层非模态越界浮层使用 owner-owned、不抢焦点、无重复无障碍 HWND 的独立表面，鼠标回灌同一棵树，失焦关闭，失败回退；开启动画一致，真实 `ComboBox` 越界项可点击回写 | `docs/evidence/native-popup-win32-2026-12-03.log` |
 | X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后同时 `GrabPointer` + `GrabKeyboard`，弹层内外鼠标与按键都回灌同一棵树；按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；两路抓取冲突各自按 100ms→2s 退避重试、外部释放后自动恢复，关闭时先释放键盘与指针；主窗口失焦关闭，失败回退窗口内 Overlay；仍无独立键盘焦点与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`、`docs/evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log` |
-| 工作区 / 远端 | **0.12.0 收口候选树**：代码候选 `be8634e` 已推送；证据提交为本次 docs-only 提交；annotated tag `v0.11.0` 继续指向 `60a2be5`。0.12 未创建 tag，也未上传 crates.io | `git log`、`git status`、`git rev-list -n1 v0.11.0` |
-| GitHub CI（2026-12-07） | **运行 `47800292132`（`3c5fec7`）全部 job 成功**；Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 证据，本机严格门禁为 `GATE OK`。修复链：`1b81d6a` 解决无头 Chrome HiDPI 页面激活竞态；`60c9bf4` 把 gate 捕获从 `2>&1` 改为 `*>&1`，避免 `Write-Host` 结论丢失；`be8634e` 修复模板 wasm-bindgen 选择自测对完整临时路径的误判。旧运行 `47791740547`、`47789306041`、`47781068444` 仅作历史失败对照。 | `.github/workflows/ci.yml`、`scripts/web-template-smoke.ps1`、[CI run](https://github.com/901548/y901/actions/runs/47800292132) |
+| 工作区 / 远端 | **0.12.0 已发布并推送**：代码候选 `be8634e`、证据/tag 提交 `923b917`；annotated tag `v0.12.0` 指向 `923b917` 并保持不动；发布记录由后续 docs-only 提交更新 `main` | `git log`、`git status`、`git rev-list -n1 v0.12.0` |
+| GitHub CI（2026-12-07） | **发布提交 `923b917` 的运行 `47808493716` 全绿（11/11 job）**；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 证据，本机严格门禁为 `GATE OK`。 | [CI run](https://github.com/901548/y901/actions/runs/47808493716)、[发布提交 CI 证据](evidence/ci-923b917-2026-12-07.log) |
 
-> **0.11.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
+> **0.12.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
+> consumer 与 GitHub Release 均已验证；发布提交 CI `47808493716` 全绿。
+> 发布记录见 [CRATES_IO.md](CRATES_IO.md)，最终说明见
+> [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)。
+>
+> **0.11.0 历史发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
 > consumer 与 GitHub Release 均已验证；严格 readiness 无 FAIL / BLOCKED。
 > RustSec 在线抓取受 GitHub 间歇重置影响时，使用本机缓存镜像
 > `F:\Y901\target\RustSec-advisory-db.git`
@@ -55,11 +61,10 @@
 > 发布记录见 [CRATES_IO.md](CRATES_IO.md)，最终说明见
 > [RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md)。
 
-> **计数口径**：上方 Windows 与 `--include-ignored` 行跟随当前 0.12 候选树的
-> `numbers.txt`；Linux 行目前仍指向最后一次 **0.11.0 干净树**验证，不能把旧
-> Linux 数字冒充 0.12 新证据。0.11.0 冻结快照为 Windows **2162 passed / 97
-> ignored / 266 targets**、`--include-ignored` **2259 passed**、Linux **2102
-> passed / 40 ignored / 266 targets**；见
+> **计数口径**：上方 Windows、`--include-ignored` 与 Linux 行跟随当前
+> **0.12.0 发布树**的 `numbers.txt` / `linux-numbers.txt`。0.11.0 冻结快照为
+> Windows **2162 passed / 97 ignored / 266 targets**、`--include-ignored`
+> **2259 passed**、Linux **2102 passed / 40 ignored / 266 targets**；见
 > [`numbers-v0.11.0-release-snapshot.txt`](evidence/numbers-v0.11.0-release-snapshot.txt)。
 > 旧 0.11 规划稿里的 1878/243 不再作为 tag 或 crates.io 发布记录。<!-- counts-exempt -->
 

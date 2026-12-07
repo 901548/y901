@@ -2,7 +2,7 @@
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-07：
 默认测试 **2165 passed / 0 failed / 97 ignored**；包含 ignored 的完整运行 **2262 passed / 0 failed**。
-唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-07 的**干净树发布证据（HEAD=be8634e，WORKTREE_DIRTY=0）**：2105 passed / 0 failed / 40 ignored / 266 targets；证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
+唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-07 的 **0.12.0 干净树发布证据（HEAD=be8634e，WORKTREE_DIRTY=0）**：2105 passed / 0 failed / 40 ignored / 266 targets；证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
 `dlopen` EGL/GLES3 实例化场景与整窗 CPU 回退；Web 的可选 `webgl` 路径不再只是纹理
@@ -109,8 +109,10 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 | 完整门禁（2026-12-05 历史快照；0.11.0 工作树） | **历史 `GATE OK`（在线 audit）**；旧日志实际为 **1900 passed / 0 failed / 77 ignored / 243 targets**，不是当前 2082/90 口径；证据 [gate-2026-12-05-a11y-wm-final.log](evidence/gate-2026-12-05-a11y-wm-final.log) |
 | 发布就绪（2026-12-05 历史快照；0.11.0 工作树） | **历史快照：当时自动项全部通过**（11 项：fmt / 版本 / semver 纪律 / 门禁 / packaging 12/12 / `cargo deny` / `cargo semver-checks` 基线 `v0.10.0` / crates.io 凭据 / UIA+AT-SPI 取证 / NVDA 实机播报 / Linux 证据新鲜度；人耳主观听感 SKIP）；2026-12-06 当前 readiness 已重跑，结果为 `FAILED / BLOCKED`（gate cached audit、`cargo deny` 网络失败，以及工作树未提交 / 无 tag / 未上传 / Linux 脏树）；当前结果见上一行；历史证据 [release-readiness-2026-12-05-a11y-wm-final-full2.log](evidence/release-readiness-2026-12-05-a11y-wm-final-full2.log) |
 | 打包 | **12/12 crate 可打包**；证据 [packaging-tree-aria-final-2026-12-03.log](evidence/packaging-tree-aria-final-2026-12-03.log) |
-| 发布结果 | **`0.10.0` 已发布**：release commit `93b8f61`、annotated tag `v0.10.0`（tag object `165790dd`）已推送，12/12 crate 在 crates.io 为 `0.10.0` 且未 yank，[GitHub Release](https://github.com/901548/y901/releases/tag/v0.10.0) 已创建；发布前自动项全 PASS。证据 [publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、[crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)、[github-release-v0.10.0-2026-12-04.log](evidence/github-release-v0.10.0-2026-12-04.log) |
-| 发布后验证 | 仓库外 consumer 从 crates.io 解析 `y901 = "0.10.0"` 并编译通过；docs.rs `0.10.0` 文档页 HTTP 200。证据 [downstream-consumer-v0.10.0-2026-12-04.log](evidence/downstream-consumer-v0.10.0-2026-12-04.log)、[docsrs-v0.10.0-2026-12-04.log](evidence/docsrs-v0.10.0-2026-12-04.log) |
+| 发布结果（0.12.0） | **`0.12.0` 已发布**：代码候选 A `be8634e`、证据/tag 提交 B `923b917`、annotated tag `v0.12.0`（tag object `3924ccad`）已推送；12/12 crate 在 crates.io 为 `0.12.0` 且未 yank，[GitHub Release](https://github.com/901548/y901/releases/tag/v0.12.0) 已发布；发布提交 CI `47808493716` 全绿。证据 [publish](evidence/publish-v0.12.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.12.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.12.0-2026-12-07.log)、[CI](evidence/ci-923b917-2026-12-07.log) |
+| 发布后验证（0.12.0） | 仓库外 consumer 从 crates.io 解析 `y901 = "0.12.0"` 并编译通过；docs.rs `0.12.0` 文档页 12/12 HTTP 200。证据 [downstream-consumer](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.12.0-2026-12-07.log) |
+| 发布结果（0.10.0 历史） | **`0.10.0` 已发布**：release commit `93b8f61`、annotated tag `v0.10.0`（tag object `165790dd`）已推送，12/12 crate 在 crates.io 为 `0.10.0` 且未 yank，[GitHub Release](https://github.com/901548/y901/releases/tag/v0.10.0) 已创建；发布前自动项全 PASS。证据 [publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、[crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)、[github-release-v0.10.0-2026-12-04.log](evidence/github-release-v0.10.0-2026-12-04.log) |
+| 发布后验证（0.10.0 历史） | 仓库外 consumer 从 crates.io 解析 `y901 = "0.10.0"` 并编译通过；docs.rs `0.10.0` 文档页 HTTP 200。证据 [downstream-consumer-v0.10.0-2026-12-04.log](evidence/downstream-consumer-v0.10.0-2026-12-04.log)、[docsrs-v0.10.0-2026-12-04.log](evidence/docsrs-v0.10.0-2026-12-04.log) |
 
 ### Web（真实 Chrome 有头/无头 CDP + Firefox/WebKit Playwright）
 
@@ -173,7 +175,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 > 用例 + 1 条 doctest）。
 > 更早的首次 1031（Web ARIA 接线前）见 git 历史与本文件旧版本。
 
-> Linux 当前机器证据：[`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)；该日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`。这是当前 0.12 候选的干净树发布证据。下一条及更早记录均为历史对照：
+> Linux 当前机器证据：[`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)；该日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`。这是 0.12.0 的干净树发布证据。下一条及更早记录均为历史对照：
 > 上一轮 [`linux-verify-form-field-nested-2026-12-04.log`](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)、
 > 上一轮 [`linux-verify-disabled-controls-2026-12-04.log`](evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log)、
 > 上一轮 [`linux-verify-slider-input-2026-12-04.log`](evidence/cross-platform/linux-verify-slider-input-2026-12-04.log)、
@@ -208,7 +210,7 @@ semantics label；弹层子树不复制主窗口节点，主窗口 UIA 树也不
 AccessKit Click 经 NodeIdMap 回派到同一次弹出的 Menu 回调；关闭后弹层 HWND 无残留。
 2026-12-07 `scripts/a11y-smoke.ps1` 在当前 `HEAD=3c5fec7`、`WORKTREE_DIRTY=0`
 的干净树上以 `--features a11y` 串行运行 9 条真实窗口测试，**9/9 PASS**；
-这是当前 0.12 候选的发布证据：[a11y-smoke-2026-12-07.log](evidence/a11y-smoke-2026-12-07.log)。
+这是 0.12.0 的发布证据：[a11y-smoke-2026-12-07.log](evidence/a11y-smoke-2026-12-07.log)。
 2026-12-06 的同类日志未记录 `HEAD=` / `WORKTREE_DIRTY=`，仅作历史机器证据。
 
 ### Win32：surface-local bounds

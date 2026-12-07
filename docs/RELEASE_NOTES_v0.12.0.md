@@ -1,9 +1,9 @@
 # Y901 v0.12.0 发布说明
 
-> **状态：0.12.0 远端候选树。** 工作区版本与全部内部 path 依赖 pin 已升到
-> `0.12.0`；Windows/Linux 已生成绑定 `be8634e` 的干净树证据，候选已推送，
-> CI 运行 `47795192488` 全绿。尚未创建 `v0.12.0` tag，未上传 crates.io。
-> 当前 crates.io 正式版仍是 `0.11.0`。
+> **状态：已于 2026-12-07 发布。** 12/12 crate 已上传 crates.io，均为
+> `0.12.0` 且未 yank；annotated tag `v0.12.0` 已推送；独立 consumer 从
+> registry 编译通过，docs.rs 12/12 页面可访问。代码候选为 `be8634e`，tag
+> 指向证据提交 `923b917`。
 
 0.12 的主线不是扩大“终端/GUI 二选一”的话题，而是把通用 GUI 框架从
 “能画、能显示”推进到“复杂文本可用、原生浮层完整、开发者可诊断、性能有门禁”。
@@ -100,8 +100,7 @@ y901 = "0.12.0"
 y901 = { version = "0.12.0", features = ["shaping", "a11y"] }
 ```
 
-> `0.12.0` 上传 crates.io 前，上面的 registry 版本不可用；请以实际发布状态为准。
-> 仓库路径依赖用户可直接使用当前 workspace。
+> `0.12.0` 已上传 crates.io；上面的 registry 版本可直接使用。
 
 ## 验证
 
@@ -140,3 +139,16 @@ pwsh -NoProfile -File scripts/web-cross-browser.ps1 -AllowSkip
 `docs/evidence/test-inventory.txt` 为准；历史 0.11.0 发布数字继续保留在
 [`numbers-v0.11.0-release-snapshot.txt`](evidence/numbers-v0.11.0-release-snapshot.txt)，
 不得混写成 0.12 当前值。
+
+## 发布结果
+
+- crates.io：12/12 crate 均为 `0.12.0` 且 `yanked=false`；
+  [publish](evidence/publish-v0.12.0-2026-12-07.log)、
+  [registry API](evidence/crates-io-v0.12.0-2026-12-07.log)。
+- 下游 consumer：仓库外工程从 crates.io 解析 `y901 = "0.12.0"` 并编译通过；
+  [consumer](evidence/downstream-consumer-v0.12.0-2026-12-07.log)。
+- docs.rs：12/12 crate 的 `0.12.0` 页面返回 HTTP 200；
+  [docs.rs](evidence/docsrs-v0.12.0-2026-12-07.log)。
+- GitHub Release：`v0.12.0` 已发布，不是 draft/prerelease；
+  [Release](https://github.com/901548/y901/releases/tag/v0.12.0)、
+  [验证证据](evidence/github-release-v0.12.0-2026-12-07.log)。

@@ -1,0 +1,20 @@
+Y901 0.12.0 release-commit CI verification (2026-12-07)
+run=47808493716
+headSha=923b91765fc2aeb76d1906c0098a6bf90256b9d2
+status=completed
+conclusion=success
+url=https://github.com/901548/y901/actions/runs/47808493716
+
+[success] cargo package (12 crates, no publish)
+[success] text shaping (rustybuzz + bidi + clusters)
+[success] cargo-deny (advisories / licenses / bans / sources)
+[success] wasm shaping bundle (web-build + independent budget)
+[success] Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit)
+[success] cargo-semver-checks (public API vs latest tag)
+[success] Linux Xvfb (X11 backend + cross-platform crates)
+[success] semver guard (breaking `!` commits require minor/major bump)
+[success] accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia)
+[success] web ARIA mirror (wasm32 + a11y feature)
+[success] accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi)
+
+CI: OK (11/11 jobs successful or skipped)

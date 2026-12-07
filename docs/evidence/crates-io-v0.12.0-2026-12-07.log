@@ -1,0 +1,18 @@
+Y901 v0.12.0 crates.io API revalidation (2026-12-07)
+endpoint: https://crates.io/api/v1/crates/<name>
+user-agent: y901-release-verifier/0.12.0
+
+[PASS] y901-core 0.12.0 yanked=false max=0.12.0
+[PASS] y901-ui 0.12.0 yanked=false max=0.12.0
+[PASS] y901-render 0.12.0 yanked=false max=0.12.0
+[PASS] y901-a11y 0.12.0 yanked=false max=0.12.0
+[PASS] y901-widgets 0.12.0 yanked=false max=0.12.0
+[PASS] y901-runtime 0.12.0 yanked=false max=0.12.0
+[PASS] y901-extras 0.12.0 yanked=false max=0.12.0
+[PASS] y901-backend-win32 0.12.0 yanked=false max=0.12.0
+[PASS] y901-backend-x11 0.12.0 yanked=false max=0.12.0
+[PASS] y901-backend-web 0.12.0 yanked=false max=0.12.0
+[PASS] y901-shell 0.12.0 yanked=false max=0.12.0
+[PASS] y901 0.12.0 yanked=false max=0.12.0
+
+CRATES-IO: OK (12/12)

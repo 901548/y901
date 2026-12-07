@@ -1,6 +1,6 @@
 # Y901 0.12 开发路线图
 
-> 日期：2026-12-07 · 0.12.0 候选树（默认 2165 passed / 97 ignored，
+> 日期：2026-12-07 · 0.12.0 发布树（默认 2165 passed / 97 ignored，
 > `--include-ignored` 2262 passed；Windows 计数见 `docs/evidence/numbers.txt`，
 > 当前 Web 最终 smoke / 模板 / 原生证据见
 > `docs/evidence/cross-platform/web-smoke-2026-12-07-final.log`、
@@ -11,7 +11,9 @@
 > 基线更新：2026-12-07。本文档数字仍以当前 Windows 工作树实测为准。
 >
 > **M1–M4 已完成；M5 是默认关闭的可选实验切片，不等于完整 M5。**
-> 0.12.0 尚未创建 tag 或上传 crates.io；本地候选与干净证据已生成，完成最终门禁后再推送。
+> **0.12.0 已于 2026-12-07 发布**：代码候选 `be8634e`，证据/tag 提交 `923b917`；
+> annotated tag `v0.12.0` 已推送，crates.io 12/12、GitHub Release、独立 consumer
+> 与 docs.rs 12/12 均已验证。
 > M5 明确保留：跨引擎真实 IME composition、跨引擎真实剪贴板、
 > Safari/macOS、真人读屏器主观走查、镜像拖放与完整角色替换。
 >

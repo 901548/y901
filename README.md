@@ -31,8 +31,8 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 
 ## Install
 
-> v0.12.0 is the current source candidate; crates.io serves 0.11.0 until
-> 0.12.0 is published. The snippet below is the intended post-release usage.
+> v0.12.0 is published on crates.io (2026-12-07). The snippet below is the
+> current registry usage.
 
 ```toml
 [dependencies]
