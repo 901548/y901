@@ -85,13 +85,13 @@ PowerShell 脚本加 `-Online`，或给 shell 脚本设置 `ONLINE=1`。
 模板默认使用仓库内 path 依赖：
 
 ```toml
-y901 = { path = "../../crates/y901", version = "0.12.0" }
+y901 = { path = "../../crates/y901", version = "0.13.0" }
 ```
 
 复制到独立项目或发布后，把这一行换成当前 crates.io 版本：
 
 ```toml
-y901 = "0.12.0"
+y901 = "0.13.0"
 ```
 
 `wasm-bindgen` 只用于 wasm 入口，继续保留在目标条件依赖中：
