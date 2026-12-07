@@ -206,10 +206,10 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 `WM_GETOBJECT` 返回 provider；每个原生弹层有独立 UIA 根，根 label 取弹层自身
 semantics label；弹层子树不复制主窗口节点，主窗口 UIA 树也不重复弹层节点；
 AccessKit Click 经 NodeIdMap 回派到同一次弹出的 Menu 回调；关闭后弹层 HWND 无残留。
-2026-12-06 `scripts/a11y-smoke.ps1` 以 `--features a11y` 串行运行 9 条真实窗口测试，
-**9/9 PASS**。该日志未记录 `HEAD=` / `WORKTREE_DIRTY=`，是**历史机器证据，不能作当前
-发布证据**；最终候选必须用已加入 provenance 的新版脚本重跑。证据
-[a11y-smoke-2026-12-06.log](evidence/a11y-smoke-2026-12-06.log)。
+2026-12-07 `scripts/a11y-smoke.ps1` 在当前 `HEAD=3c5fec7`、`WORKTREE_DIRTY=0`
+的干净树上以 `--features a11y` 串行运行 9 条真实窗口测试，**9/9 PASS**；
+这是当前 0.12 候选的发布证据：[a11y-smoke-2026-12-07.log](evidence/a11y-smoke-2026-12-07.log)。
+2026-12-06 的同类日志未记录 `HEAD=` / `WORKTREE_DIRTY=`，仅作历史机器证据。
 
 ### Win32：surface-local bounds
 

@@ -126,7 +126,9 @@ pwsh -NoProfile -File scripts/web-cross-browser.ps1 -AllowSkip
   `EXIT_0`、`SKIP_COUNT=0`、`WORKTREE_DIRTY=0`。
 - Chrome Web smoke：末行 `WEB SMOKE: PASS`，敏感样例日志扫描通过；CDP 探针会把
   目标页置于前台并关闭后台节流，首个 HiDPI 页面超时时会重开浏览器复测一次。
-- GitHub CI：运行 `47795192488`（`be8634e`）12/12 job 全绿；gate 结论捕获与
+- Win32 UIA 原生弹层：2026-12-07 在当前 HEAD、干净树上串行运行 9 条真实窗口测试，
+  **9/9 PASS**，证据为 `docs/evidence/a11y-smoke-2026-12-07.log`。
+- GitHub CI：运行 `47800292132`（`3c5fec7`）全部 job 成功；gate 结论捕获与
   模板 wasm-bindgen 选择自测的 CI 环境差异均已修复。
 - 实验可编辑镜像：末行 `WEB EDITABLE MIRROR SMOKE: PASS`。
 - Firefox 159 / WebKit 27.2：`PASS (NON-RELEASE; skipped optional stages)`；

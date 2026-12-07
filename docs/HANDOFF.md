@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-07（Asia/Shanghai）** · `0.11.0` 是最新已发布版本；当前源码树已完成 `0.12.0` 候选（代码提交 `be8634e`），M1–M4 完成，M5 是默认关闭的实验切片。候选与证据已推送，CI 运行 `47795192488` 全绿；0.12 尚未 tag 或上传 crates.io。
+> 最后更新：**2026-12-07（Asia/Shanghai）** · `0.11.0` 是最新已发布版本；当前源码树已完成 `0.12.0` 候选（代码提交 `be8634e`），M1–M4 完成，M5 是默认关闭的实验切片。候选与证据已推送，CI 运行 `47800292132` 全绿；Win32 UIA 原生弹层当前 HEAD 绑定证据 9/9 PASS。0.12 尚未 tag 或上传 crates.io。
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
 > 你就掌握了全部当前情况。
@@ -19,6 +19,7 @@
 | Windows 测试 | **2165 passed / 0 failed / 97 ignored / 266 targets**；inventory **230 binaries / 2253 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
 | `--include-ignored` 全量 | **2262 passed / 0 failed / 266 targets**，`INCLUDE_IGNORED=0 SKIPS=0`，marker 不存在 | `docs/evidence/numbers.txt`、`docs/evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **0.12 候选干净树发布证据**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
+| Win32 UIA 原生弹层（0.12 当前 HEAD） | **9/9 PASS**：真实窗口串行验证几何/输入/焦点、独立 UIA 根与 Action 回派、挂载失败保留原生表面、surface-local bounds、三层 z-order/IME、键盘路由、IME 锚点延迟、外部销毁重建与整栈回退；日志带 `HEAD=3c5fec7` / `WORKTREE_DIRTY=0` | `docs/evidence/a11y-smoke-2026-12-07.log` |
 | 0.11.0 平台证据 | **Windows / Linux / Win32 UIA / cargo-deny 全部 PASS**：Windows 2162/97/266、include-ignored 2259；Linux 2102/40/266（15 步全 0）；Win32 原生弹层 UIA 9/9；`cargo deny check` 使用缓存 advisory 镜像完成，结果为 `advisories ok`。所有平台证据均标 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/numbers.txt`、`linux-numbers.txt`、`a11y-smoke-2026-12-06.log`、`cross-platform/linux-verify-2026-12-06-release.log`、`cargo-deny-online-v0.11.0-2026-12-06.log` |
 | Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS（2026-12-07 复跑）**：真实交互、Tab/ARIA、ARIA 节点激活、多行 TextArea 代理追加/换行/全选替换/焦点往返、Fullscreen、多实例、实验性可编辑镜像单/双实例与多行 TextArea 阶段，以及 WebGL2 场景丢失/恢复；WebKit 系统剪贴板双向回环 PASS，但仍是 Windows MiniBrowser，不等于 Safari/macOS 验收 | `docs/evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log`、`web-cross-browser-2026-12-07-editable.log`、`web-cross-browser-2026-12-06-ime-b2.log` |
 | Web 完整 Chrome smoke | **0.12 最终复跑 PASS（2026-12-07）**：日志含完整构建/绑定与全部浏览器阶段，末行 `WEB SMOKE: PASS`；敏感 IME 样例改为长度字段，日志扫描无 `STALE_IME_SECRET_901` / `hunter2` / `multiline-secret-42` / `second-line-9`。CDP 探针显式置前目标页并关闭后台节流，HiDPI 首次超时会重开浏览器复测；ARIA 稳定节点 reconcile、拓扑/内容恢复、同 id IME 抢占拒绝、真实触摸 pointer、文件拖放隐私、Web Tick、Fullscreen、WebGL2、剪贴板降级、开发者调试快照、多实例隔离全部保持 | `docs/evidence/cross-platform/web-smoke-2026-12-07-ci-stability-fix.log`、`web-smoke-2026-12-07-final.log`、`web-smoke-2026-12-07-aria-reconcile.log` |
@@ -43,7 +44,7 @@
 | Win32 原生弹层 | 实验性首切片：默认窗口内 Overlay 不变；最上层非模态越界浮层使用 owner-owned、不抢焦点、无重复无障碍 HWND 的独立表面，鼠标回灌同一棵树，失焦关闭，失败回退；开启动画一致，真实 `ComboBox` 越界项可点击回写 | `docs/evidence/native-popup-win32-2026-12-03.log` |
 | X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后同时 `GrabPointer` + `GrabKeyboard`，弹层内外鼠标与按键都回灌同一棵树；按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；两路抓取冲突各自按 100ms→2s 退避重试、外部释放后自动恢复，关闭时先释放键盘与指针；主窗口失焦关闭，失败回退窗口内 Overlay；仍无独立键盘焦点与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`、`docs/evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log` |
 | 工作区 / 远端 | **0.12.0 收口候选树**：代码候选 `be8634e` 已推送；证据提交为本次 docs-only 提交；annotated tag `v0.11.0` 继续指向 `60a2be5`。0.12 未创建 tag，也未上传 crates.io | `git log`、`git status`、`git rev-list -n1 v0.11.0` |
-| GitHub CI（2026-12-07） | **运行 `47795192488`（`be8634e`）12/12 job 全绿**。修复链：`1b81d6a` 解决无头 Chrome HiDPI 页面激活竞态；`60c9bf4` 把 gate 捕获从 `2>&1` 改为 `*>&1`，避免 `Write-Host` 结论丢失；`be8634e` 修复模板 wasm-bindgen 选择自测对完整临时路径的误判。旧运行 `47791740547`、`47789306041`、`47781068444` 仅作历史失败对照。 | `.github/workflows/ci.yml`、`scripts/web-template-smoke.ps1`、[CI run](https://github.com/901548/y901/actions/runs/47795192488) |
+| GitHub CI（2026-12-07） | **运行 `47800292132`（`3c5fec7`）全部 job 成功**；Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 证据，本机严格门禁为 `GATE OK`。修复链：`1b81d6a` 解决无头 Chrome HiDPI 页面激活竞态；`60c9bf4` 把 gate 捕获从 `2>&1` 改为 `*>&1`，避免 `Write-Host` 结论丢失；`be8634e` 修复模板 wasm-bindgen 选择自测对完整临时路径的误判。旧运行 `47791740547`、`47789306041`、`47781068444` 仅作历史失败对照。 | `.github/workflows/ci.yml`、`scripts/web-template-smoke.ps1`、[CI run](https://github.com/901548/y901/actions/runs/47800292132) |
 
 > **0.11.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
 > consumer 与 GitHub Release 均已验证；严格 readiness 无 FAIL / BLOCKED。
