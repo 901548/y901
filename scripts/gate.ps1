@@ -512,6 +512,10 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     Fail "Web smoke online/offline static self-test failed"
 }
+& powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-wasm-budgets.ps1') -SelfTest | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Fail "wasm bundle budget self-test failed"
+}
 & powershell -NoProfile -File (Join-Path $PSScriptRoot 'test-gate-p1-audit2.ps1') | Out-Host
 if ($LASTEXITCODE -ne 0) {
     Fail "gate guardrail fault-injection self-test failed"

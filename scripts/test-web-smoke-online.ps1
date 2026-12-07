@@ -71,6 +71,7 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 $script:failures = 0
 $webText = Read-Text 'scripts/web-smoke.ps1'
 $buildText = Read-Text 'scripts/web-build.ps1'
+$crossText = Read-Text 'scripts/web-cross-browser.ps1'
 $templateText = Read-Text 'scripts/web-template-smoke.ps1'
 $gateText = Read-Text 'scripts/gate.ps1'
 $resolverText = Read-Text 'scripts/wasm-bindgen-resolver.ps1'
@@ -116,6 +117,19 @@ Check 'explicit wasm-bindgen version mismatch is a hard failure' (
     $resolverText.Contains('WASM_BINDGEN') -and
     $resolverText.Contains('ExplicitPath') -and
     -not ($resolverText -match 'if\s*\(\$actual\s+-ne\s+\$expected\)\s*\{[^}]*continue')
+)
+Check 'release bundles strip wasm name/producers sections' (
+    $buildText -match '\$bindgenStripArgs\s*=\s*if\s*\(\$Profile\s+-eq\s+.release.\)' -and
+    $buildText.Contains('--remove-name-section') -and
+    $buildText.Contains('--remove-producers-section') -and
+    $webText.Contains('--remove-name-section') -and
+    $webText.Contains('--remove-producers-section') -and
+    $crossText.Contains('--remove-name-section') -and
+    $crossText.Contains('--remove-producers-section')
+)
+Check 'web-smoke enforces the independent WebGL wasm budget' (
+    $webText.Contains("check-wasm-budgets.ps1") -and
+    $webText.Contains('-RequiredBundle webgl')
 )
 Check 'web-smoke locks ARIA topology recovery assertions' (
     $webText.Contains('$probe.topologyRecovery') -and

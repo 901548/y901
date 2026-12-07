@@ -9,7 +9,9 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [string[]]$RequiredBundle = @('default'),
-    [string]$Root = ''
+    [string]$Root = '',
+    # Validate the budget parser/math without requiring built artifacts.
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +40,42 @@ function Test-WasmBudgetValue([long]$Bytes, [long]$Budget) {
     # A zero-byte artifact is not a small success: it means the build or
     # wasm-bindgen step produced nothing that a browser could load.
     return ($Budget -gt 0 -and $Bytes -gt 0 -and $Bytes -le $Budget)
+}
+
+if ($SelfTest) {
+    $script:failures = 0
+    function Check([string]$name, [bool]$ok) {
+        if ($ok) {
+            Write-Host "[wasm-budget] self-test ok: $name"
+        } else {
+            Write-Host "[wasm-budget] self-test FAIL: $name"
+            $script:failures++
+        }
+    }
+    Check 'zero bytes rejected' (-not (Test-WasmBudgetValue -Bytes 0 -Budget 100))
+    Check 'negative budget rejected' (-not (Test-WasmBudgetValue -Bytes 10 -Budget -1))
+    Check 'over budget rejected' (-not (Test-WasmBudgetValue -Bytes 101 -Budget 100))
+    Check 'exact budget accepted' (Test-WasmBudgetValue -Bytes 100 -Budget 100)
+
+    $tmp = [System.IO.Path]::GetTempFileName()
+    try {
+        [System.IO.File]::WriteAllText(
+            $tmp,
+            "# comment`nbudget=123`nbundle_budget_webgl=456`ninvalid line`n",
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        $parsed = Read-WasmBudget $tmp
+        Check 'parser reads integer keys' ($parsed['budget'] -eq 123 -and $parsed['bundle_budget_webgl'] -eq 456)
+        Check 'parser ignores comments/invalid lines' ($parsed.Count -eq 2)
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+    if ($script:failures -gt 0) {
+        Write-Host "[wasm-budget] self-test FAILED: $script:failures check(s)"
+        exit 1
+    }
+    Write-Host '[wasm-budget] SELF-TEST: PASS (parser + zero/negative/over/exact budget)'
+    exit 0
 }
 
 $artifacts = @{

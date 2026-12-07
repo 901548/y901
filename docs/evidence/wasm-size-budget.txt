@@ -12,7 +12,10 @@ baseline=489759
 # 它们与 release cdylib 不是同一条链接/打包路径，不能共用上面的 1 MiB 预算。
 # 本次预算检查实测（2026-12-06 M5-A 后磁盘产物）：pkg=1,210,753；pkg-a11y=1,433,796；
 # pkg-shaping=1,873,569；pkg-webgl=1,302,167。
+# 2026-12-07 M1：release bindgen 统一去掉 wasm name/producers 段（dev 保留 name）；
+# release 重建 WebGL 实测 1,306,673 B -> 1,133,002 B（回收 173,671 B）。
+# WebGL 预算按计划降到 1,245,184 B，保留 112,182 B headroom。
 bundle_budget_default=1310720
 bundle_budget_a11y=1572864
 bundle_budget_shaping=2097152
-bundle_budget_webgl=1310720
+bundle_budget_webgl=1245184

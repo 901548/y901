@@ -55,6 +55,14 @@ $bindgenSelection = Resolve-WorkspaceWasmBindgen -Root $root -ExplicitPath $env:
 $bindgen = $bindgenSelection.Path
 Write-Output ("wasm-bindgen: $bindgen (version $($bindgenSelection.Version), " +
     "workspace lock $($bindgenSelection.ExpectedVersion))")
+# Release bundles drop the wasm `name` section (debug symbol names) and the
+# `producers` telemetry section. The name section is ~174 KiB on the WebGL
+# bundle and is not needed at runtime; dev builds keep it for readable traps.
+$bindgenStripArgs = if ($Profile -eq 'release') {
+    @('--remove-name-section', '--remove-producers-section')
+} else {
+    @()
+}
 
 # ---- 1) 编译 shell 的 wasm32 cdylib ----
 $cargoArgs = @('build', '-p', 'y901-shell', '--target', 'wasm32-unknown-unknown') + $cargoOffline
@@ -80,7 +88,7 @@ if (-not (Test-Path $wasm)) { throw "找不到产物 $wasm" }
 # ---- 2) wasm-bindgen 生成 pkg ----
 Write-Output "==> wasm-bindgen $wasm -> www\pkg"
 $ErrorActionPreference = 'Continue'
-& $bindgen $wasm --target web --out-dir www\pkg 2>&1 | Select-Object -Last 3
+& $bindgen $wasm --target web --out-dir www\pkg @bindgenStripArgs 2>&1 | Select-Object -Last 3
 $bindgenCode = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 if ($bindgenCode -ne 0) { throw "wasm-bindgen 失败（exit $bindgenCode）" }
@@ -145,7 +153,7 @@ if ($A11y) {
 
     Write-Output '==> wasm-bindgen -> www\pkg-a11y'
     $ErrorActionPreference = 'Continue'
-    & $bindgen $wasm --target web --out-dir www\pkg-a11y 2>&1 | Select-Object -Last 3
+    & $bindgen $wasm --target web --out-dir www\pkg-a11y @bindgenStripArgs 2>&1 | Select-Object -Last 3
     $a11yBindgenCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($a11yBindgenCode -ne 0) {
@@ -187,7 +195,7 @@ if ($EditableMirror) {
 
     Write-Output '==> wasm-bindgen -> www\pkg-a11y-editable'
     $ErrorActionPreference = 'Continue'
-    & $bindgen $wasm --target web --out-dir www\pkg-a11y-editable 2>&1 | Select-Object -Last 3
+    & $bindgen $wasm --target web --out-dir www\pkg-a11y-editable @bindgenStripArgs 2>&1 | Select-Object -Last 3
     $editableBindgenCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($editableBindgenCode -ne 0) {
@@ -229,7 +237,7 @@ if ($Shaping) {
 
     Write-Output '==> wasm-bindgen -> www\pkg-shaping'
     $ErrorActionPreference = 'Continue'
-    & $bindgen $wasm --target web --out-dir www\pkg-shaping 2>&1 | Select-Object -Last 3
+    & $bindgen $wasm --target web --out-dir www\pkg-shaping @bindgenStripArgs 2>&1 | Select-Object -Last 3
     $shapingBindgenCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($shapingBindgenCode -ne 0) {

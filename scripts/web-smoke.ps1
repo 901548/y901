@@ -215,7 +215,7 @@ $code = $LASTEXITCODE
 if ($code -ne 0) { $ErrorActionPreference = $prevEap; throw "cargo build 失败（exit $code）" }
 
 Write-Output '==> wasm-bindgen -> www/pkg'
-& $bindgen $wasm --target web --out-dir 'www\pkg' 2>&1 | Select-Object -Last 2
+& $bindgen $wasm --target web --out-dir 'www\pkg' --remove-name-section --remove-producers-section 2>&1 | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "wasm-bindgen 失败" }
 
 $a11yBuildArgs = @(
@@ -228,7 +228,7 @@ $code = $LASTEXITCODE
 if ($code -ne 0) { $ErrorActionPreference = $prevEap; throw "a11y cargo build 失败（exit $code）" }
 
 Write-Output '==> wasm-bindgen -> www/pkg-a11y'
-& $bindgen $wasm --target web --out-dir 'www\pkg-a11y' 2>&1 | Select-Object -Last 2
+& $bindgen $wasm --target web --out-dir 'www\pkg-a11y' --remove-name-section --remove-producers-section 2>&1 | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "a11y wasm-bindgen 失败" }
 
 $webglBuildArgs = @(
@@ -241,8 +241,16 @@ $code = $LASTEXITCODE
 if ($code -ne 0) { $ErrorActionPreference = $prevEap; throw "webgl cargo build 失败（exit $code）" }
 
 Write-Output '==> wasm-bindgen -> www/pkg-webgl'
-& $bindgen $wasm --target web --out-dir 'www\pkg-webgl' 2>&1 | Select-Object -Last 2
+& $bindgen $wasm --target web --out-dir 'www\pkg-webgl' --remove-name-section --remove-producers-section 2>&1 | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "webgl wasm-bindgen 失败" }
+
+# WebGL 是独立预算：默认/a11y 由 web-build 检查，WebGL 只在 smoke 路径构建。
+$budgetRunner = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
+& $budgetRunner -NoProfile -File (Join-Path $PSScriptRoot 'check-wasm-budgets.ps1') -RequiredBundle webgl
+if ($LASTEXITCODE -ne 0) {
+    $ErrorActionPreference = $prevEap
+    throw "WebGL wasm bundle budget failed (exit $LASTEXITCODE)"
+}
 
 # ---- 静态服务 ----
 $port = 8700 + (Get-Random -Maximum 200)

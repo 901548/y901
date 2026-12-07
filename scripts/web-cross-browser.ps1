@@ -157,7 +157,8 @@ function Build-Package([string]$Feature, [string]$OutputDir) {
     Write-Step "wasm-bindgen -> $OutputDir"
     $ErrorActionPreference = 'Continue'
     & $script:Bindgen 'target\wasm32-unknown-unknown\release\y901_shell.wasm' `
-        '--target' 'web' '--out-dir' $OutputDir 2>&1 | Select-Object -Last 2
+        '--target' 'web' '--out-dir' $OutputDir `
+        '--remove-name-section' '--remove-producers-section' 2>&1 | Select-Object -Last 2
     $bindgenExit = $LASTEXITCODE
     $ErrorActionPreference = $previous
     if ($bindgenExit -ne 0) {
