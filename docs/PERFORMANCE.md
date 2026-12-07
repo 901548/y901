@@ -221,11 +221,14 @@ GameViewer / ToDesk 两个虚拟显示适配器，窗口实际合成在虚拟显
 
 ## 6. 复现命令
 
-**首选：一条命令跑全部四项**（与 CI 的 perf workflow 同源，输出带 CPU / OS / rustc）：
+**首选：一条命令跑默认七项**（与 CI 的 perf workflow 同源，输出带 CPU / OS / rustc；
+不含真实窗口的 1080p frame）：
 
 ```powershell
-powershell -NoProfile -File scripts/perf-gate.ps1          # 4 项，默认强制阈值
+powershell -NoProfile -File scripts/perf-gate.ps1          # 7 项，默认强制阈值
 powershell -NoProfile -File scripts/perf-gate.ps1 -Only grid
+powershell -NoProfile -File scripts/perf-gate.ps1 -Only tree   # 10k/50k 命中/焦点/语义
+powershell -NoProfile -File scripts/perf-gate.ps1 -Only frame -FrameQuick  # 1080p 5 帧
 powershell -NoProfile -File scripts/perf-gate.ps1 -NoEnforce  # 只打数字，不断言
 powershell -NoProfile -File scripts/perf-gate.ps1 -Offline    # 强制只用本地缓存
 powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分类 / JSON 契约
@@ -268,8 +271,23 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分�
 }
 ```
 
-`-SelfTest` 不启动 cargo，只验证 0/1/2 三种退出分类与 JSON 往返；故意改错
-分类或 schema 时自测必须失败，CI 在正式性能门禁前固定先跑这一步。
+`-SelfTest` 不启动 cargo，验证 0/1/2 三种退出分类、1080p 子脚本
+pass/fail/dependency 映射与 JSON 往返；故意改错分类或 schema 时自测必须失败，
+CI 在正式性能门禁前固定先跑这一步。
+
+**1080p frame（真实窗口，显式运行）**：`-Only frame` 调用
+`scripts/perf-frame-1080p.ps1 -Strict -Only all`，父脚本只消费子脚本的
+per-backend JSON/日志，不复制阈值逻辑。子脚本 `exit 2`（构建/环境/无窗口）在
+汇总里标 `dependency`，不会被读成性能退化。`-FrameQuick` 用 5 帧/2 预热；
+不带它时默认 60 帧/10 预热。2026-12-07 本机完整多轮：
+D3D11 full wall p95 **6.89–6.95 ms** / partial **7.27–7.42 ms**，Soft full
+**4.90–4.97 ms** / partial **0.058–0.076 ms**，`PERF GATE: OK`。
+
+**10k/50k tree ops**：`tree_ops_bench` 默认包含在 `all` 中，分别对 10k 与 50k
+节点树测 512 次命中、512 步焦点遍历、5/3 轮语义快照与 10/5 轮 revision 快照；
+仅在 `Y901_PERF_GATE=1` 时断言。2026-12-07 release 实测 10k hit **1.7 ms** /
+focus **4.2 ms** / snapshot **14.6–15.8 ms**，50k hit **22.2–25.7 ms** /
+focus **7.5–8.1 ms** / snapshot **142.9–149.8 ms**。
 
 单项手动跑（了解每个基准在测什么时用）：
 
@@ -279,6 +297,9 @@ cargo test -p y901-ui --release --test grid_perf -- --include-ignored --nocaptur
 
 # 布局（10k / 50k，打印 avg/worst）
 cargo test -p y901-ui --release --test layout_bench -- --include-ignored --nocapture
+
+# 10k/50k 命中、焦点、语义与 revision 快照
+cargo test -p y901-ui --release --test tree_ops_bench -- --include-ignored --nocapture
 
 # 脏区合并策略对比（打印每种场景的 rect 数与覆盖面积）
 cargo test -p y901-render --release --test dirty_strategy_bench -- --include-ignored --nocapture

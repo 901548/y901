@@ -1,7 +1,7 @@
 # Y901 框架验收凭证
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-07：
-默认测试 **2179 passed / 0 failed / 97 ignored**；包含 ignored 的完整运行 **2276 passed / 0 failed**。
+默认测试 **2179 passed / 0 failed / 98 ignored**；包含 ignored 的完整运行 **2277 passed / 0 failed**。
 唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-07 的 **0.12.0 干净树发布证据（HEAD=be8634e，WORKTREE_DIRTY=0）**：2105 passed / 0 failed / 40 ignored / 266 targets；证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
@@ -18,10 +18,10 @@ current 资源或串写别的 surface。Web 的瞬态图集/图片上传失败�
 
 | 口径 | 数量 |
 |---|---|
-| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2179 passed / 0 failed / 97 ignored** |
-| `cargo test --workspace --offline -- --include-ignored` | **2276 passed / 0 failed** |
+| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2179 passed / 0 failed / 98 ignored** |
+| `cargo test --workspace --offline -- --include-ignored` | **2277 passed / 0 failed** |
 
-`include_ignored=2276`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
+`include_ignored=2277`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
 
 `#[ignore]` 用例的构成见下表（总数以 `docs/evidence/numbers.txt` 为准）。
 
@@ -39,7 +39,7 @@ current 资源或串写别的 surface。Web 的瞬态图集/图片上传失败�
 
 > **三个口径别混淆**（此前标题只写"8 个/7 个"，与另外两个数互相矛盾）：
 > 本表列的是 **8 条按像素/解析真值断言的用例**；`snapshot_harness.rs` **文件里共 10 条
-> `#[ignore]`**（另有 2 条是纯诊断/确定性自检）；全仓 `ignored=97` 是**所有 crate 的
+> `#[ignore]`**（另有 2 条是纯诊断/确定性自检）；全仓 `ignored=98` 是**所有 crate 的
 > `#[ignore]` 总数**（含性能基准、DirectWrite 对拍、调试探针），不是本表。
 
 
@@ -76,8 +76,8 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| 默认测试 | **2179 passed / 0 failed / 97 ignored**（266 个测试目标） |
-| `--include-ignored` | **2276 passed / 0 failed** |
+| 默认测试 | **2179 passed / 0 failed / 98 ignored**（267 个测试目标） |
+| `--include-ignored` | **2277 passed / 0 failed** |
 | Widget ID 全局唯一性 | `UiTree::duplicate_ids()` 同时扫描主树与全部浮层；`add_node` / `insert_node` / `open_popup` / `open_modal_popup` 拒绝主树冲突、浮层冲突与新子树内部重复；关闭浮层后 id 可复用。8 条 `id_conflicts` 回归通过 |
 | Web action Debug 脱敏 | `A11yActionWithArgs` 的 `Debug` 固定把 `args` 输出为 `<redacted>`，`target` / `name` 保持可读；字段、构造器与派发契约不变，1 条回归通过 |
 | Windows 会话生命周期 | `WM_QUERYENDSESSION` 默认放行、应用守卫可同步否决并收到注销/应用关闭标志、关键关机不可否决；`WM_ENDSESSION(TRUE)` 产生 `RawEvent::SessionEnd`，`Host::on_session_end` 后执行最终 Tick/命令收尾；`WM_ENDSESSION(FALSE)` 撤回未消费事件；`WM_QUIT` 前同轮事件会先 drain。`WM_NCDESTROY` 不再污染后续窗口消息队列，HWND 与生命周期身份不匹配时 `try_close` / `close` / `Drop` / 全屏切换都不会触碰复用的新窗口。`wm_session` 14 条 + `wm_close` 6 条 + `window_session_contract` 7 条回归通过 |
@@ -134,6 +134,8 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 | 原生 / Web profile 字段统一（2026-12-06） | **PASS**：`Y901_PROFILE` 输出 `Y901_PROFILE_JSON`（`schema_version=1`、`p50_us` / `p95_us` / `p99_us` / `max_us`、`max_frame.total_frame` / `present_stage`）；原生 probe `--stats` 与 Web debug 统计开关都产生同一 schema 的 `debug.profile`，关闭即丢弃；Win32 软后端 smoke 断言 `present_stage=present_blocking`（直接 JSON：`samples=1` / `present_stage_us=78`）。证据 [profile-json-2026-12-06.log](evidence/profile-json-2026-12-06.log)、[native-debug-smoke-2026-12-06-profile.log](evidence/native-debug-smoke-2026-12-06-profile.log)、[native-debug-profile-stats-2026-12-06.json](evidence/native-debug-profile-stats-2026-12-06.json) | <!-- counts-exempt -->
 | 图集压力 schema v2（2026-12-06） | **PASS**：`ATLAS_PRESSURE_JSON` 使用 snake_case schema v2，`limits` 与实测字段同名；阈值单一来源 `y901_render::atlas_pressure::LIMITS`；128×128 夹具 112 帧、热集重光栅化 0、单帧驱逐峰值 16、单帧脏区峰值 5、整图重打包 37 帧。证据 [atlas-pressure-2026-12-06-schema2.log](evidence/performance/atlas-pressure-2026-12-06-schema2.log) | <!-- counts-exempt -->
 | Web release bundle（2026-12-06 M5-A） | `www/pkg` **1,210,753 / 1,310,720 B**、`pkg-a11y` **1,433,796 / 1,572,864 B**、`pkg-shaping` **1,873,569 / 2,097,152 B**、`pkg-webgl` **1,302,167 / 1,310,720 B**，`[wasm-budget] PASS`。证据 [wasm-budgets-2026-12-06-m5a.log](evidence/wasm-budgets-2026-12-06-m5a.log) | <!-- counts-exempt -->
+| Web release bundle（2026-12-07 M1） | **PASS**：release bindgen 去掉 wasm name/producers 段（dev 保留 name），`www/pkg-webgl` 从 1,306,673 B 降到 **1,133,002 / 1,245,184 B**（回收 **173,671 B**），默认 `www/pkg` 1,213,275 → **1,058,993 B**；`web-smoke` 产出 WebGL 后强制复查预算，`check-wasm-budgets.ps1 -SelfTest` 覆盖解析与零/负/超限/精确边界。证据 [wasm-budgets-2026-12-07-m1.log](evidence/wasm-budgets-2026-12-07-m1.log)、[web-build-release-2026-12-07-m1.log](evidence/web-build-release-2026-12-07-m1.log) | <!-- counts-exempt -->
+| 1080p frame + tree ops（2026-12-07 M1） | **PASS**：`perf-gate.ps1 -Only frame` 完整 60 帧 D3D11/Soft 均 PASS（D3D11 full p95 6.89–6.95 ms / partial 7.27–7.42 ms；Soft full 4.90–4.97 ms / partial 0.058–0.076 ms）；默认 `perf-gate.ps1 -Offline` 含 10k/50k tree ops 全绿（10k hit 1.7 ms / focus 4.2 ms / snapshot 14.6–15.8 ms；50k 22.2–25.7 / 7.5–8.1 / 142.9–149.8 ms）。证据 [perf-gate-2026-12-07-m1.log](evidence/performance/perf-gate-2026-12-07-m1.log)、[perf-gate-frame-1080p-2026-12-07-m1.log](evidence/performance/perf-gate-frame-1080p-2026-12-07-m1.log) | <!-- counts-exempt -->
 | 2026-12-03 最终 Chrome smoke 证据 | [web-smoke-tree-aria-final-2026-12-03.log](evidence/cross-platform/web-smoke-tree-aria-final-2026-12-03.log) |
 | 2026-12-04 变化事件 Web 回归 | **PASS（21 步）**：Tabs 键盘 / `Home` / `End` 与 ARIA 活动页签、ARIA 节点委托激活、焦点代理、Web Tick、WebGL2 场景与上下文恢复；证据 [web-smoke-change-events-2026-12-04.log](evidence/cross-platform/web-smoke-change-events-2026-12-04.log) |
 | 2026-12-04 表单禁用态 Web 回归 | **PASS（21 步）**：禁用态相关的 Tab / ARIA 路径、Web Tick、WebGL2 场景、剪贴板降级与开发者调试接口；证据 [web-smoke-disabled-controls-2026-12-04.log](evidence/cross-platform/web-smoke-disabled-controls-2026-12-04.log) |

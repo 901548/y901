@@ -523,7 +523,13 @@ Text 2.0 的 shaping 验收包用 `pwsh scripts/web-build.ps1 -Profile release -
   默认 `dev` 仅供本地调试，会报告实际大小并打印 `SKIP_RELEASE_BUDGET` 警告，
   不套用 release 预算，因此不能作为发布证据。CI 的 `wasm-shaping-bundle` job
   使用 release 路径，并另外独立复查 `default,shaping`，避免只在构建脚本内部
-  打印而无声通过。
+  打印而无声通过。`web-smoke.ps1` 在构建 `www/pkg-webgl` 后也会强制检查
+  `webgl` 预算；release bindgen 统一加 `--remove-name-section` /
+  `--remove-producers-section`（dev 保留 name 段），2026-12-07 WebGL 从
+  1,306,673 B 降到 **1,133,002 B**，预算 **1,245,184 B**；默认 `www/pkg`
+  同轮 1,213,275 → **1,058,993 B**。
+  `check-wasm-budgets.ps1 -SelfTest` 覆盖解析与零/负/超限/精确边界，gate 每次
+  都跑这一步。
 
 `www/fonts/` 按仓库规则不入库。跑 `pwsh scripts/web-shaping-smoke.ps1` 前，需要把
 主字体放到 `www/fonts/default.ttf`，并从

@@ -1,6 +1,6 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0 已完成，M1 待开工（2026-12-07）
+> 状态：M0 已完成，M1 进行中（2026-12-07）
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -148,8 +148,8 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 - [x] shaped `y_offset` 已从字体 Y-up 翻转为屏幕 Y-down；`glyph_top` 无需改动。
 - [x] `Pending.dead` 旧 TODO 已确认失效并归档为历史说明。
 - [x] 全量 Windows 复核 **2179 passed / 0 failed / 97 ignored / 266 targets**，
-  `--include-ignored` **2276 passed / 0 failed**；测试清单 **230 binaries /
-  2267 tests**，fmt / clippy / missing_docs / rustdoc / doc-links 均通过。
+  `--include-ignored` **2277 passed / 0 failed**；测试清单 **231 binaries /
+  2268 tests**，fmt / clippy / missing_docs / rustdoc / doc-links 均通过。
   干净树证据绑定代码候选 `460ff36`，见 [numbers.txt](evidence/numbers.txt)。
 
 ### M1：渲染与缩放性能门禁（2–3 周）
@@ -199,6 +199,24 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 - 默认路径像素哈希保持不变；任何有意变化必须附 diff 图和说明；
 - WebGL release 包至少回收 64 KiB，否则 M1 不算完成；
 - 性能门禁的负向自检失败路径有日志，不允许“0 tests PASS”。
+
+#### 完成情况（2026-12-07，进行中）
+
+- **统一入口**：`perf-gate.ps1` 已接入 1080p frame（`-Only frame`，复用子脚本
+  Strict 预算与 JSON）和 `tree_ops_bench`（10k/50k 命中、焦点、语义快照、
+  revision 快照独立预算）。默认 `all` 含 tree，不含较慢的 frame；frame 显式
+  运行，避免每次快速门禁都起真实窗口。
+- **WebGL 体积**：release bindgen 去掉 wasm name/producers 段，WebGL bundle
+  **1,306,673 → 1,133,002 B**（回收 **173,671 B**），预算降到
+  **1,245,184 B**，留 **112,182 B** headroom；`web-smoke` 构建后强制复查，
+  `check-wasm-budgets.ps1 -SelfTest` 覆盖解析与零/负/超限/精确边界。
+- **实测**：完整 60 帧/10 预热 D3D11 + Soft 帧套件 PASS（D3D11 full p95
+  6.89–6.95 ms、partial 7.27–7.42 ms；Soft full 4.90–4.97 ms、partial
+  0.058–0.076 ms）；10k/50k
+  tree ops PASS；默认 `perf-gate.ps1 -Offline` PASS；Windows 计数
+  2179/98/267，include-ignored 2277，inventory 231/2268。
+- **仍未完成**：三轮稳定性与 p95 波动检查、static frame 场景、
+  shaped/bidi 文本预算、图集压力/热集重光栅化/上传次数统一入口。
 
 ### M2：桌面应用外壳与多窗口会话（3–4 周）
 

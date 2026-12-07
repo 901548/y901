@@ -1,0 +1,21 @@
+HEAD=e2abcecb30dcec66b317d44b7f462e7c5b81917a
+WORKTREE_DIRTY=13
+COMMAND=scripts/web-build.ps1 -Profile release
+wasm-bindgen: C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe (version 0.2.129, workspace lock 0.2.129)
+==> cargo build -p y901-shell --target wasm32-unknown-unknown --offline --release
+cargo.exe :    Compiling y901-backend-web v0.12.0 (F:\Y901\crates\y901-backend-web)
+At F:\Y901\scripts\web-build.ps1:75 char:1
++ & cargo @cargoArgs 2>&1 | Select-Object -Last 6
++ ~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling y9...01-backend-web):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+   Compiling y901-shell v0.12.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 3.28s
+==> wasm-bindgen F:\Y901\target\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg
+
+完成：www/pkg 已重建（1,058,993 B wasm，release）
+[wasm-budget] PASS: www/pkg = 1,058,993 B / budget 1,310,720 B (default)
+[wasm-budget] OK: all required wasm artifacts are within budget
+完成：release wasm budget 检查通过（default）
+页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）

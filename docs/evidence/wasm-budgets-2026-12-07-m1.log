@@ -1,0 +1,8 @@
+HEAD=e2abcecb30dcec66b317d44b7f462e7c5b81917a
+WORKTREE_DIRTY=15
+COMMAND=scripts/check-wasm-budgets.ps1 -RequiredBundle default,a11y,shaping,webgl
+[wasm-budget] PASS: www/pkg = 1,058,993 B / budget 1,310,720 B (default)
+[wasm-budget] PASS: www/pkg-a11y = 1,456,588 B / budget 1,572,864 B (a11y)
+[wasm-budget] PASS: www/pkg-shaping = 1,873,569 B / budget 2,097,152 B (shaping)
+[wasm-budget] PASS: www/pkg-webgl = 1,133,002 B / budget 1,245,184 B (webgl)
+[wasm-budget] OK: all required wasm artifacts are within budget

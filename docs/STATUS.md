@@ -11,8 +11,8 @@
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **测试记录（0.13 M0 候选 `460ff36`，当前）**: Windows `passed=2179` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2276` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定 `HEAD=460ff36` / `WORKTREE_DIRTY=0`；Linux 仍引用 0.12 干净树快照，0.13 M0 尚未在 Linux 复跑。
-- **inventory**: **230 binaries / 2267 tests**（sum=2267 == listed=2267）；[test-inventory.txt](evidence/test-inventory.txt)。
+- **测试记录（0.13 M1 候选 `e2abcec`，当前）**: Windows `passed=2179` / `ignored=98` / `targets=267`，`--include-ignored` 全量 `include_ignored=2277` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定 `HEAD=e2abcec` / `WORKTREE_DIRTY=0`；Linux 仍引用 0.12 干净树快照，0.13 M1 尚未在 Linux 复跑。
+- **inventory**: **231 binaries / 2268 tests**（sum=2268 == listed=2268）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
@@ -20,9 +20,33 @@
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
-- **下一步（2026-12-07）**: 0.13 计划已落档 [PLAN_0.13.0.md](PLAN_0.13.0.md)，主题为 **Product Performance & Application Shell**：先收口 `FocusError`、图集契约和公开状态，再把 1080p/10k–50k 节点/WebGL 体积变成回归门禁，随后补多窗口会话、少量产品组件和只依赖公开 API 的参考应用。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+- **下一步（2026-12-07）**: 0.13 M0 已完成；M1 已把 1080p frame、10k/50k tree ops 与 WebGL 独立体积预算接进门禁（候选 `e2abcec`）。M1 剩余：三轮 p95 稳定性、static frame、shaped/bidi 文本预算、图集压力/热集重光栅化/上传次数统一入口；之后进入 M2 多窗口会话。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
 
-## 2026-12-07（续一百六十三）：0.13 M1 性能门禁 JSON 与自测（工作树）
+## 2026-12-07（续一百六十四）：0.13 M1 1080p / tree ops / WebGL 体积门禁（候选 e2abcec）
+
+- **1080p frame 接入统一入口**：`perf-gate.ps1 -Only frame` 调用
+  `perf-frame-1080p.ps1 -Strict -Only all`，复用子脚本已有的 Strict 预算、
+  分阶段 JSON 与证据文件，不复制阈值逻辑；子脚本 `exit 2`（构建/环境/无窗口）
+  归为 `dependency`，`exit 1` 归为性能/契约失败。`-FrameQuick` 为 5 帧/2 预热，
+  默认 60 帧/10 预热。
+- **10k/50k tree ops 独立预算**：新增 `crates/y901-ui/tests/tree_ops_bench.rs`，
+  对 10k/50k 节点树分别测 512 次命中、512 步焦点遍历、5/3 轮语义快照与
+  10/5 轮 revision 快照；只在 `Y901_PERF_GATE=1` 时断言，已接入
+  `perf-gate.ps1` 默认 `all`。
+- **WebGL 体积回收**：release bindgen 统一去 wasm name/producers 段（dev 保留
+  name），`www/pkg-webgl` **1,306,673 → 1,133,002 B**（回收 **173,671 B**），
+  预算降到 **1,245,184 B**（headroom **112,182 B**）；`web-smoke.ps1` 产出
+  WebGL 后强制检查独立预算，`check-wasm-budgets.ps1 -SelfTest` 已接入
+  `gate.ps1`。
+- **实测**：完整 60 帧 D3D11 + Soft PASS（D3D11 full wall p95 6.89–6.95 ms /
+  partial 7.27–7.42 ms；Soft full 4.90–4.97 ms / partial 0.058–0.076 ms）；默认
+  `perf-gate.ps1 -Offline` PASS（10k hit 1.7 ms / focus 4.2 ms / snapshot
+  15.8 ms；50k 25.7 / 7.5 / 142.9 ms）；计数 2179 passed / 98 ignored /
+  267 targets，include-ignored 2277，inventory 231/2268。<!-- counts-exempt -->
+- **仍未完成**：三轮稳定性与 p95 波动检查、static frame、shaped/bidi 文本
+  预算、图集压力/热集重光栅化/上传次数统一入口。
+
+## 2026-12-07（续一百六十三）：0.13 M1 性能门禁 JSON 与自测（候选 1040a33）
 
 - **稳定摘要**：`scripts/perf-gate.ps1` 现在每次运行都写
   `target/perf-gate-summary.json`，固定 `schemaVersion=1` / `kind=y901.perf-gate`，
@@ -64,8 +88,8 @@
 - **验证**：`cargo check -p y901-render -p y901-runtime -p y901-backend-win32
   -p y901-extras --all-targets` 通过；`cargo fmt --all -- --check` 与
   `cargo clippy --workspace --all-targets -- -D warnings` 通过；全量
-  `cargo test --workspace` 为 **2179 passed / 0 failed / 97 ignored /
-  266 targets**，`--include-ignored` 为 **2276 passed / 0 failed**；测试清单
+  `cargo test --workspace` 为 **2179 passed / 0 failed / 97 ignored /<!-- counts-exempt -->
+  266 targets**，`--include-ignored` 为 **2276 passed / 0 failed**；测试清单<!-- counts-exempt -->
   **230 binaries / 2267 tests**；missing_docs 0、rustdoc clean、文档链接检查通过。
   代码已提交为 `460ff36`，干净树数字证据见 [numbers.txt](evidence/numbers.txt)。<!-- counts-exempt -->
 
@@ -6567,7 +6591,7 @@ debug 下 `debug_assert!(request_fits(..))`，release 下 `try_into().unwrap_or(
 | 6 | `.gitignore` 第 37 行是 GBK 非法 UTF-8 | 逐行解码修复为 UTF-8（唯一非法行已还原中文注释） |
 | 7 | 55 行字面 `\uXXXX` 注释 | 解码 `profile.rs` 16 / web `lib.rs` 13 / `bindings.rs` 18 / `keys.rs` 1 / 两个 `.ps1` 6 行；仅保留 STATUS 里作为**示例**的那一处 |
 | 8 | `FRAMEWORK.md` 6 处"浯层"错字 | 全部改回"浮层" |
-| 9 | ACCEPTANCE GPU harness 口径互相矛盾 | 标题改为"GPU 像素验收用例"，并写明三个口径（8 条断言 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=97`）；STATUS 的文档债标为已修 |
+| 9 | ACCEPTANCE GPU harness 口径互相矛盾 | 标题改为"GPU 像素验收用例"，并写明三个口径（8 条断言 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=98`）；STATUS 的文档债标为已修 |
 | 10 | `runtime.rs` 注释与实现脱钩（还在讲"自节流/上一帧呈现耗时"） | 改成 `last_tick` 差值口径，并写明旧 `last_frame_ms` 恒 0 的事故；`profile.rs` 注明 p50/p95 已改为**纯工作耗时**，不能与旧数字直接比 |
 
 **C 批（测试灵敏度）**
@@ -7178,7 +7202,7 @@ cargo test --workspace --no-fail-fast 2>&1 \
   原文称"需要真机的测试只有 `rebuild_reuploads_atlas`"，实际 GPU / D3D11 依赖的 `#[ignore]` 有 **13** 个
   （`snapshot_harness` ×10 + `soft_matches_d3d_within_antialiasing_tolerance` + `pixel_statistics_and_png_baseline` + `rebuild_reuploads_atlas`）。
   需改为 13 个，或直接指向 `ACCEPTANCE.md` 的分类表。
-- ~~**文档债：`docs/ACCEPTANCE.md` 的"7 个 GPU harness"小节与分类表不一致**~~ —— 已修（2026-11-19）：标题改为"GPU 像素验收用例"并写明三个口径（8 条断言用例 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=97`）。
+- ~~**文档债：`docs/ACCEPTANCE.md` 的"7 个 GPU harness"小节与分类表不一致**~~ —— 已修（2026-11-19）：标题改为"GPU 像素验收用例"并写明三个口径（8 条断言用例 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=98`）。
   `snapshot_harness` 现有 **10** 个 `#[ignore]`，小节只列 7 个；余下 3 个（`text_label_paints_visible_non_background_pixels`、
   `text_inside_scrollview_is_not_clipped_away`、`rebuild_of_cached_target_does_not_leave_black_areas`）是回归用例而非像素 harness。
   需先澄清"harness"定义，再决定是补进表还是把标题改成"7 个像素对拍 + 3 个回归"。

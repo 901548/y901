@@ -1,0 +1,102 @@
+HEAD=e2abcecb30dcec66b317d44b7f462e7c5b81917a
+WORKTREE_DIRTY=11
+COMMAND=scripts/perf-gate.ps1 -Only frame
+=== Y901 perf gate ===
+cpu      : 13th Gen Intel(R) Core(TM) i7-13650HX
+os       : Microsoft Windows NT 10.0.26200.0
+rustc    : rustc 1.92.0 (ded5c06cf 2025-12-08)
+enforce  : yes（Y901_PERF_GATE=1）
+json     : F:\Y901\target\perf-gate-summary.json
+
+=== frame-1080p（D3D11/Soft full + partial；子脚本 Strict） ===
+=== Y901 1080p frame benchmark ===
+time      : 2026-12-07T21:39:01.8033146+08:00
+cpu       : 13th Gen Intel(R) Core(TM) i7-13650HX
+gpu       : GameViewer Virtual Display Adapter; Todesk Virtual Display Adapter; NVIDIA GeForce RTX 4060 Laptop GPU
+os        : Microsoft Windows NT 10.0.26200.0
+rustc     : rustc 1.92.0 (ded5c06cf 2025-12-08)
+cargo     : cargo 1.92.0 (344c4567c 2025-10-21)
+target    : F:\Y901\target\agent-perf-frame
+mode      : quick=False strict=True only=all frames=60 warmup=10
+offline   : yes (--offline)
+jobs      : CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, test-threads=1
+
+=== build release test binary ===
+build exit=0
+
+=== run d3d11 ===
+run exit=0
+json     : F:\Y901\target\perf-gate-frame\perf-gate-frame-20261207-133846-785-d3d11.json
+  backend=d3d11 viewport=1920x1080 mode=fullscreen_fallback frames=60 warmup=10
+  coldStart: wall=18,972us upload=651.8us bytes=20524 instances=10366 present_blocking=True
+  allocations: unavailable (计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0)
+  full_refresh: wall median=6,893us p95=6,908us p99=6,911us | input_dirty median=2,073,600px | backend_damage median=2,073,600px ratio=1.0000 | instances median=10,366 | upload median=0B
+    render_prepare: samples=60 median=0.3us p95=0.6us p99=0.8us
+    command_gen: samples=60 median=161.6us p95=226.5us p99=278.9us
+    cpu_raster: not_applicable 
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: samples=60 median=36.5us p95=49.2us p99=60.8us
+    present_blocking: samples=60 median=2,561.4us p95=4,014.5us p99=4,069.0us
+    gpu_execute: samples=60 median=2,698.8us p95=3,942.4us p99=4,236.3us
+    compositor: unavailable DWM 合成在 Present 返回后异步发生，无完成回执
+  partial_dirty: wall median=6,892us p95=7,270us p99=7,552us | input_dirty median=19,119px | backend_damage median=19,220px ratio=0.0090 | instances median=53 | upload median=0B
+    render_prepare: samples=60 median=0.9us p95=1.2us p99=1.6us
+    command_gen: samples=60 median=6.7us p95=8.6us p99=10.3us
+    cpu_raster: not_applicable 
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: samples=60 median=11.1us p95=17.1us p99=18.8us
+    present_blocking: samples=60 median=779.3us p95=1,213.7us p99=1,641.5us
+    gpu_execute: samples=60 median=5,377.0us p95=5,635.1us p99=5,745.7us
+    compositor: unavailable DWM 合成在 Present 返回后异步发生，无完成回执
+RESULT[d3d11]: PASS（结构 + 严格预算）
+
+=== run soft ===
+run exit=0
+json     : F:\Y901\target\perf-gate-frame\perf-gate-frame-20261207-133846-785-soft.json
+  backend=soft viewport=1920x1080 mode=fullscreen_fallback frames=60 warmup=10
+  coldStart: wall=6,731us upload=unavailable(冷启动帧未经过 upload 阶段) bytes=0 instances=0 present_blocking=True
+  allocations: unavailable (计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0)
+  full_refresh: wall median=4,207us p95=4,968us p99=5,574us | input_dirty median=2,073,600px | backend_damage median=2,073,600px ratio=1.0000 | instances median=0 | upload median=0B
+    render_prepare: samples=60 median=190.8us p95=257.9us p99=291.2us
+    command_gen: unavailable 软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）
+    cpu_raster: samples=60 median=3,558.7us p95=3,863.0us p99=4,364.4us
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: not_applicable 
+    present_blocking: samples=60 median=421.1us p95=1,152.3us p99=1,700.9us
+    gpu_execute: not_applicable 
+    compositor: unavailable DWM 合成在 GDI blit 返回后异步发生，无完成回执
+  partial_dirty: wall median=51us p95=76us p99=251us | input_dirty median=19,119px | backend_damage median=19,220px ratio=0.0090 | instances median=0 | upload median=0B
+    render_prepare: samples=60 median=3.3us p95=4.2us p99=9.5us
+    command_gen: unavailable 软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）
+    cpu_raster: samples=60 median=28.6us p95=35.6us p99=58.7us
+    upload: unavailable 本帧未经过该阶段
+    backend_submit: not_applicable 
+    present_blocking: samples=60 median=18.7us p95=33.7us p99=198.2us
+    gpu_execute: not_applicable 
+    compositor: unavailable DWM 合成在 GDI blit 返回后异步发生，无完成回执
+RESULT[soft]: PASS（结构 + 严格预算）
+
+=== summary ===
+PERF FRAME: PASS
+log       : F:\Y901\target\perf-gate-frame\perf-gate-frame-20261207-133846-785.log
+  classification=pass child_exit=0 jsonComplete=True
+  quick=False strict=True backends=d3d11,soft
+  evidenceDir=F:\Y901\target\perf-gate-frame
+  evidenceName=perf-gate-frame-20261207-133846-785
+  command=F:\Y901\scripts\perf-frame-1080p.ps1 -Only all -EvidenceDir F:\Y901\target\perf-gate-frame -EvidenceName perf-gate-frame-20261207-133846-785 -Strict
+  backend=d3d11 frames=60 warmup=10 windowMode=fullscreen_fallback
+  backend=d3d11 scenario=full_refresh wall_p95_us=6908.0 wall_p99_us=6910.9 stages=render_prepare_p95_us=0.6,command_gen_p95_us=226.5,backend_submit_p95_us=49.2,present_blocking_p95_us=4014.5,gpu_execute_p95_us=3942.4
+  backend=d3d11 scenario=partial_dirty wall_p95_us=7270.3 wall_p99_us=7551.8 stages=render_prepare_p95_us=1.2,command_gen_p95_us=8.6,backend_submit_p95_us=17.1,present_blocking_p95_us=1213.7,gpu_execute_p95_us=5635.1
+  backend=soft frames=60 warmup=10 windowMode=fullscreen_fallback
+  backend=soft scenario=full_refresh wall_p95_us=4968.3 wall_p99_us=5574.3 stages=render_prepare_p95_us=257.9,cpu_raster_p95_us=3863.0,present_blocking_p95_us=1152.3
+  backend=soft scenario=partial_dirty wall_p95_us=75.9 wall_p99_us=251.2 stages=render_prepare_p95_us=4.2,cpu_raster_p95_us=35.6,present_blocking_p95_us=33.7
+  log=F:\Y901\target\perf-gate-frame\perf-gate-frame-20261207-133846-785.log
+  log_line=RESULT[d3d11]: PASS（结构 + 严格预算）
+  log_line=RESULT[soft]: PASS（结构 + 严格预算）
+  log_line=PERF FRAME: PASS
+PASS   frame-1080p（D3D11/Soft full + partial；子脚本 Strict）
+
+=== 汇总 ===
+PASS   frame-1080p（D3D11/Soft full + partial；子脚本 Strict）
+JSON: F:\Y901\target\perf-gate-summary.json
+PERF GATE: OK

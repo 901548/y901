@@ -14,6 +14,7 @@ baseline=489759
 # pkg-shaping=1,873,569；pkg-webgl=1,302,167。
 # 2026-12-07 M1：release bindgen 统一去掉 wasm name/producers 段（dev 保留 name）；
 # release 重建 WebGL 实测 1,306,673 B -> 1,133,002 B（回收 173,671 B）。
+# 同轮默认 pkg 重建 1,213,275 B -> 1,058,993 B（回收 154,282 B）；a11y/shaping 待重建。
 # WebGL 预算按计划降到 1,245,184 B，保留 112,182 B headroom。
 bundle_budget_default=1310720
 bundle_budget_a11y=1572864
