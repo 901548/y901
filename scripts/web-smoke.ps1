@@ -2919,6 +2919,8 @@ try {
         $gpuDrawn = [int]$probe.gpuDrawnInstances
         $gpuBatches = [int]$probe.gpuBatches
         $gpuAtlasBytes = [int64]$probe.gpuAtlasBytes
+        $gpuAtlasUploadsAfterLoss = [int64]$probe.gpuAtlasUploadsAfterLoss
+        $gpuAtlasBytesTotal = [int64]$probe.gpuAtlasBytesTotal
         $gpuCheck = Get-WebGlRendererCheck -Probe $probe -Label 'webgl.html' `
             -AllowSoftware $allowSoftwareWebgl
 
@@ -2956,10 +2958,12 @@ try {
             Write-Output "[web-smoke] FAIL: WebGL 输入后应走完整 GPU 场景提交，实际 $lastUpload"
             $fail++
         } elseif ($gpuFrames -lt 2 -or $gpuInstances -le 0 -or
-            $gpuDrawn -le 0 -or $gpuBatches -le 0 -or $gpuAtlasBytes -le 0) {
+            $gpuDrawn -le 0 -or $gpuBatches -le 0 -or
+            $gpuAtlasUploadsAfterLoss -le 0) {
             Write-Output ("[web-smoke] FAIL: GPU 场景提交统计不完整：" +
                 "frames=$gpuFrames instances=$gpuInstances drawn=$gpuDrawn " +
-                "batches=$gpuBatches atlasBytes=$gpuAtlasBytes")
+                "batches=$gpuBatches atlasReuploads=$gpuAtlasUploadsAfterLoss " +
+                "atlasTotal=$gpuAtlasBytesTotal")
             $fail++
         } elseif ($typedValue -ne "${initialValue}Z") {
             Write-Output "[web-smoke] FAIL: WebGL 页面输入链路不对：'$initialValue' -> '$typedValue'"
@@ -2985,7 +2989,9 @@ try {
                 "canvas=$($probe.canvasWidth)x$($probe.canvasHeight) " +
                 "first=$firstPlan idleSkip=+$($probe.idleSkippedDelta) " +
                 "gpuFrames=$gpuFrames instances=$gpuInstances drawn=$gpuDrawn " +
-                "batches=$gpuBatches atlasBytes=$gpuAtlasBytes input=$lastUpload " +
+                "batches=$gpuBatches atlasBytes=$gpuAtlasBytes " +
+                "atlasReuploads=$gpuAtlasUploadsAfterLoss atlasTotal=$gpuAtlasBytesTotal " +
+                "input=$lastUpload " +
                 "lost=$lostEvents restored=$restoredEvents rebuilds=$webglRebuilds " +
                 "recovered=$recoveredPlan " +
                 "text='$initialValue'->'$typedValue'")

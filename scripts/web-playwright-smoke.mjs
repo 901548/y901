@@ -1284,17 +1284,19 @@ async function runWebgl(browser, name) {
     (state) =>
       state.gpuFrames > recovered.gpuFrames &&
       state.uploadedFrames > recovered.uploadedFrames &&
+      state.gpuAtlasUploads > (before.gpuAtlasUploads ?? 0) &&
       state.webglSceneReady === true,
-    'webgl input re-enters scene'
+    'webgl input re-enters scene and re-uploads atlas'
   );
   if (
     changed.webglSceneDisabled ||
-    Number(changed.gpuAtlasBytes) <= 0 ||
+    Number(changed.gpuAtlasUploads) <= Number(before.gpuAtlasUploads ?? 0) ||
     Number(changed.gpuDrawnInstances) <= 0
   ) {
     throw new Error(
       `WebGL2 scene stats after input are incomplete: disabled=${changed.webglSceneDisabled} ` +
-        `atlasBytes=${changed.gpuAtlasBytes} drawn=${changed.gpuDrawnInstances}`
+        `atlasUploads=${changed.gpuAtlasUploads}/${before.gpuAtlasUploads ?? 0} ` +
+        `drawn=${changed.gpuDrawnInstances}`
     );
   }
 
@@ -1311,6 +1313,10 @@ async function runWebgl(browser, name) {
     gpuDrawnInstances: changed.gpuDrawnInstances,
     gpuBatches: changed.gpuBatches,
     gpuAtlasBytes: changed.gpuAtlasBytes,
+    gpuAtlasUploads: changed.gpuAtlasUploads,
+    gpuAtlasUploadsAfterLoss:
+      Number(changed.gpuAtlasUploads) - Number(before.gpuAtlasUploads ?? 0),
+    gpuAtlasBytesTotal: changed.gpuAtlasBytesTotal,
     idleGpuDelta: idle.gpuFrames - ready.gpuFrames,
     idleUploadDelta: idle.uploadedFrames - ready.uploadedFrames,
     initialValue,

@@ -1752,8 +1752,9 @@ async function runWebglMode(send) {
   await sleep(200);
   const afterRestoreShot = await capturePng(send, 'webgl-after-restore.png');
 
-  // 4) 真实输入必须重新进入实例化 GPU 场景，并上传字形图集；
-  //    不能恢复后永远停留在 CPU 纹理回退。
+  // 4) 真实输入必须重新进入实例化 GPU 场景；图集重传已由恢复阶段的
+  //    累计 `gpuAtlasUploads` 增量证明，不能要求输入帧再次上传图集：
+  //    输入字形可能已在恢复时重建的图集中，单帧 `gpuAtlasBytes` 会是 0。
   const { input } = await focusTextInput(send, 'user-in');
   const initialValue = String(input.value ?? '');
   const beforeInput = await readRendererProbe(send);
@@ -1775,18 +1776,21 @@ async function runWebglMode(send) {
     (state) =>
       state.gpuFrames > beforeInput.gpuFrames &&
       state.uploadedFrames > beforeInput.uploadedFrames &&
+      state.gpuAtlasUploads > (beforeLoss.gpuAtlasUploads ?? 0) &&
       state.webglSceneReady === true,
-    '等待输入后重新进入 GPU 场景'
+    '等待输入后重新进入 GPU 场景并重传图集'
   );
   if (
     changed.webglSceneDisabled ||
-    Number(changed.gpuAtlasBytes) <= 0 ||
+    Number(changed.gpuAtlasUploads) <= Number(beforeLoss.gpuAtlasUploads ?? 0) ||
     Number(changed.gpuDrawnInstances) <= 0 ||
     Number(changed.gpuBatches) < expectedMinBatches
   ) {
     throw new Error(
       `输入后的 GPU 场景统计不完整：disabled=${changed.webglSceneDisabled} ` +
-        `atlasBytes=${changed.gpuAtlasBytes} drawn=${changed.gpuDrawnInstances} ` +
+        `atlasUploads=${changed.gpuAtlasUploads}/` +
+        `${beforeLoss.gpuAtlasUploads ?? 0} ` +
+        `drawn=${changed.gpuDrawnInstances} ` +
         `batches=${changed.gpuBatches} < ${expectedMinBatches}`
     );
   }
@@ -1823,6 +1827,10 @@ async function runWebglMode(send) {
     gpuDrawnInstances: changed.gpuDrawnInstances,
     gpuBatches: changed.gpuBatches,
     gpuAtlasBytes: changed.gpuAtlasBytes,
+    gpuAtlasUploads: changed.gpuAtlasUploads,
+    gpuAtlasUploadsAfterLoss:
+      Number(changed.gpuAtlasUploads) - Number(beforeLoss.gpuAtlasUploads ?? 0),
+    gpuAtlasBytesTotal: changed.gpuAtlasBytesTotal,
     expectedMinBatches,
     gpuDebugRendererInfo: gpu?.debugRendererInfo === true,
     gpuVendor: String(gpu?.vendor ?? ''),

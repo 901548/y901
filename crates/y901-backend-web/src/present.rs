@@ -276,6 +276,12 @@ pub struct Present {
     /// 最近一帧 GPU 场景上传的字形图集字节数（诊断）。
     #[cfg(feature = "webgl")]
     gpu_scene_atlas_bytes: u64,
+    /// 发生过字形图集上传的 GPU 场景帧数（累计，跨上下文恢复保留）。
+    #[cfg(feature = "webgl")]
+    gpu_scene_atlas_uploads: u64,
+    /// 累计上传的字形图集字节数（跨上下文恢复保留）。
+    #[cfg(feature = "webgl")]
+    gpu_scene_atlas_bytes_total: u64,
     /// **第一级缓存：上一帧的 BGRA**（软件后端原始通道序）。
     ///
     /// 保存 BGRA 而不是 RGBA 的目的：可以直接与软后端的当前帧比较，
@@ -318,6 +324,15 @@ pub struct Present {
     /// 与 `Y901_RENDER_STATS` 相互独立：浏览器里通常拿不到进程环境变量，
     /// 调试 API 通过这个开关按需采集，关闭后恢复为零开销路径。
     debug_stats: bool,
+}
+
+#[cfg(feature = "webgl")]
+fn record_atlas_upload(uploads: &mut u64, total_bytes: &mut u64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    *uploads = uploads.saturating_add(1);
+    *total_bytes = total_bytes.saturating_add(bytes);
 }
 
 #[cfg(feature = "webgl")]
@@ -368,6 +383,10 @@ impl Present {
             gpu_scene_batches: 0,
             #[cfg(feature = "webgl")]
             gpu_scene_atlas_bytes: 0,
+            #[cfg(feature = "webgl")]
+            gpu_scene_atlas_uploads: 0,
+            #[cfg(feature = "webgl")]
+            gpu_scene_atlas_bytes_total: 0,
             last_bgra: Vec::new(),
             front: None,
             front_size: (0, 0),
@@ -590,6 +609,18 @@ impl Present {
         self.gpu_scene_atlas_bytes
     }
 
+    /// 发生过字形图集上传的 GPU 场景帧数（累计）。
+    #[cfg(feature = "webgl")]
+    pub fn gpu_scene_atlas_uploads(&self) -> u64 {
+        self.gpu_scene_atlas_uploads
+    }
+
+    /// 累计上传的字形图集字节数。
+    #[cfg(feature = "webgl")]
+    pub fn gpu_scene_atlas_bytes_total(&self) -> u64 {
+        self.gpu_scene_atlas_bytes_total
+    }
+
     /// 提交一帧实例化 GPU 场景。
     ///
     /// 成功返回 `true` 并更新本帧诊断计数；失败返回 `false`，调用方应在本帧
@@ -617,6 +648,11 @@ impl Present {
                 self.gpu_scene_drawn = stats.instances_drawn;
                 self.gpu_scene_batches = stats.batches;
                 self.gpu_scene_atlas_bytes = stats.atlas_bytes;
+                record_atlas_upload(
+                    &mut self.gpu_scene_atlas_uploads,
+                    &mut self.gpu_scene_atlas_bytes_total,
+                    stats.atlas_bytes,
+                );
                 self.seen_scene_generation = webgl.resources_generation();
                 let (w, h) = (scene.viewport().w as u64, scene.viewport().h as u64);
                 self.collector.set_dirty(1, w * h);
@@ -972,6 +1008,24 @@ mod tests {
             scene_failure_is_permanent(Some("compileShader 失败")),
             "场景 shader/资源初始化失败才应永久禁用"
         );
+    }
+
+    #[cfg(feature = "webgl")]
+    #[test]
+    fn atlas_upload_counters_ignore_zero_and_saturate() {
+        let mut uploads = 0u64;
+        let mut total = 0u64;
+        record_atlas_upload(&mut uploads, &mut total, 0);
+        assert_eq!((uploads, total), (0, 0));
+        record_atlas_upload(&mut uploads, &mut total, 12);
+        assert_eq!((uploads, total), (1, 12));
+        record_atlas_upload(&mut uploads, &mut total, 8);
+        assert_eq!((uploads, total), (2, 20));
+
+        uploads = u64::MAX;
+        total = u64::MAX;
+        record_atlas_upload(&mut uploads, &mut total, 1);
+        assert_eq!((uploads, total), (u64::MAX, u64::MAX));
     }
 
     /// **只换通道，不重排行**：第 0 行仍是第 0 行。

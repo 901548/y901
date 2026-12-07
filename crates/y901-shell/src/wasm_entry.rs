@@ -1051,6 +1051,11 @@ fn renderer_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
             .set("gpuDrawnInstances", s.present.gpu_scene_drawn())
             .set("gpuBatches", s.present.gpu_scene_batches())
             .set("gpuAtlasBytes", s.present.gpu_scene_atlas_bytes())
+            .set("gpuAtlasUploads", s.present.gpu_scene_atlas_uploads())
+            .set(
+                "gpuAtlasBytesTotal",
+                s.present.gpu_scene_atlas_bytes_total(),
+            )
             .set("webglContextLost", status.lost)
             .set("webglLostEvents", status.lost_events)
             .set("webglRestoredEvents", status.restored_events)
