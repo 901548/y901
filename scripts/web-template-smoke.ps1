@@ -131,8 +131,12 @@ if ($SelfTestBindgen) {
         )
 
         $selected = Resolve-TemplateWasmBindgen -LockPath $lock -Candidates @($oldCli, $newCli)
-        if ($selected.Version -ne '0.2.130' -or $selected.Path -ne $newCli) {
-            throw "自检未选中 lock 匹配版本：$($selected | ConvertTo-Json -Compress)"
+        # 只比较文件名，不比较完整临时目录：CI 的 TEMP 可能被短路径/规范化表示，
+        # 同一个文件会出现两个不同的字符串，导致正确的选择被误判。
+        $selectedLeaf = [IO.Path]::GetFileName([string]$selected.Path)
+        $expectedLeaf = [IO.Path]::GetFileName([string]$newCli)
+        if ($selected.Version -ne '0.2.130' -or $selectedLeaf -ne $expectedLeaf) {
+            throw "自检未选中 lock 匹配版本：$($selected | ConvertTo-Json -Compress)；期望文件名 $expectedLeaf"
         }
         try {
             Resolve-TemplateWasmBindgen -LockPath $lock -Candidates @($oldCli) | Out-Null
