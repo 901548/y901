@@ -201,7 +201,7 @@ fn combo_popup_option_click_writes_back_and_closes() {
     );
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(combo))));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("combo".to_string())));
+    assert!(tree.set_focus(Some("combo".to_string())).is_ok());
     tree.dispatch_to("combo", &key(Key::Enter));
     assert!(
         tree.snapshot_json().to_string().contains("combo-list#opt0")

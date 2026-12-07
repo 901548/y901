@@ -187,7 +187,7 @@ fn table_keyboard_navigation_works_end_to_end() {
         .row(row_of("c"));
     let mut tree = UiTree::new(Box::new(table));
     tree.layout(Size::new(320.0, 240.0), &Mono);
-    tree.set_focus(Some("t".into()));
+    let _ = tree.set_focus(Some("t".into()));
     assert_eq!(tree.focus(), Some("t"), "Table 必须能被设为焦点");
 
     tree.dispatch(&UiEvent::Key {

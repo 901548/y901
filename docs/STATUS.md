@@ -10,8 +10,9 @@
 - **三平台 GPU 场景（2026-12-03，已随 0.10.0 发布）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
-- **测试记录（0.12.0 干净树发布证据，当前）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **inventory**: **230 binaries / 2253 tests**（sum=2253 == listed=2253）；[test-inventory.txt](evidence/test-inventory.txt)。
+- **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
+- **测试记录（0.13 M0 工作树，当前）**: Windows `passed=2179` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2276` / `failed=0`；Linux 仍引用 0.12 干净树快照，0.13 M0 尚未在 Linux 复跑。Windows 证据 [numbers.txt](evidence/numbers.txt)。
+- **inventory**: **230 binaries / 2267 tests**（sum=2267 == listed=2267）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
@@ -19,6 +20,53 @@
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
+- **下一步（2026-12-07）**: 0.13 计划已落档 [PLAN_0.13.0.md](PLAN_0.13.0.md)，主题为 **Product Performance & Application Shell**：先收口 `FocusError`、图集契约和公开状态，再把 1080p/10k–50k 节点/WebGL 体积变成回归门禁，随后补多窗口会话、少量产品组件和只依赖公开 API 的参考应用。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+
+## 2026-12-07（续一百六十二）：0.13 M0 契约清债（工作树）
+
+- **FocusError**：`UiTree::set_focus` 改为 `Result<(), FocusError>`，区分
+  `NotFound` / `NotFocusable` / `Vetoed`；无障碍动作映射与 Form 聚焦已同步，
+  `set_focus_semantics` 10 条测试通过，迁移片段见
+  [MIGRATION_0.13.md](MIGRATION_0.13.md) §1。
+- **图集契约**：新增 `y901_render::AtlasDelta` 作为唯一图集增量快照，
+  `commit(font)` 是唯一 `take_dirty()` 入口；过滤非法矩形、整张矩形归一化为
+  `reset`。`Frame` / `GpuFrameMeta` 增加 `atlas_size`；D3D11 原生路径与
+  `RenderBackend::present(Frame)` 共用 `plan_atlas_upload` / `sync_atlas`，
+  上传失败现在返回 `Err` 而不是只打日志。设计记录见
+  [glyph-atlas-contract.md](design/glyph-atlas-contract.md)，D3D/Recording
+  同帧对拍 4 条测试通过。
+- **零宽字符**：`place_cell`、`measure_text`、`draw_text` 与 shaped 路径均按
+  `char_width == 0` 推进 0；`measure_text` 与 `draw_text` 统一使用
+  `advance_of` 的格宽回退。终端组合字符仍明确为“丢弃、不附着”的能力限制；
+  Grid 新增零宽/零宽空格/控制字符推进测试。
+- **垂直字形偏移**：确认 `glyph_top` 公式无需逐字形补偿；真正缺陷是 shaped
+  `y_offset` 把字体 Y-up 直接当屏幕 Y-down。现在在 shaping 边界统一翻转，
+  Soft/GPU/D3D11 共用同一屏幕坐标；真实 Segoe UI 的 `x + U+0301` 与
+  确定性符号测试通过。
+- **验证**：`cargo check -p y901-render -p y901-runtime -p y901-backend-win32
+  -p y901-extras --all-targets` 通过；`cargo fmt --all -- --check` 与
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；全量
+  `cargo test --workspace` 为 **2179 passed / 0 failed / 97 ignored /
+  266 targets**，`--include-ignored` 为 **2276 passed / 0 failed**；测试清单
+  **230 binaries / 2267 tests**；missing_docs 0、rustdoc clean、文档链接检查通过。
+  工作树未 commit / push。<!-- counts-exempt -->
+
+## 2026-12-07（续一百六十一）：0.13 路线图落档（文档）
+
+- 0.12.0 发布收尾完成后，重新审计了现有组件、示例、性能脚本、窗口运行期和
+  `FRAMEWORK_GUIDE.md` 中记录的契约债。结论是 0.13 不应继续无边界扩控件，而应
+  聚焦大型桌面应用需要的可回归性能和窗口应用外壳。
+- 新增 [PLAN_0.13.0.md](PLAN_0.13.0.md)，按 M0–M4 拆分：
+  - M0：`FocusError`、图集更新唯一契约、`Pending.dead` 收口、零宽字符与
+    字形偏移审计、迁移文档；
+  - M1：统一 1080p、10k/50k 节点、图集压力与 Web release 体积预算，性能门禁
+    必须可复跑、可负向自检；
+  - M2：稳定 `WindowId`、运行期开关窗口、窗口间焦点/IME/弹层/DPI 隔离；
+  - M3：`CommandPalette`、`Toast`、`DatePicker`、可编辑 Table 单元格；
+  - M4：只依赖公开 API 的多窗口参考应用、迁移文档与 0.13 发布证据。
+- 文档入口已同步：`HANDOFF.md`、`README.md`、`README.zh-CN.md` 与 `ROADMAP.md`
+  指向 0.13；`PLAN_0.12.0.md` 标记为已完成历史计划。本轮只改文档，不改变代码、
+  测试数字、像素哈希或发布状态。
 
 ## 2026-12-07（续一百六十）：M5-B 镜像粘贴与框架撤销/重做（工作树）
 
@@ -298,9 +346,10 @@
   `cargo clippy -p y901-a11y --all-targets -- -D warnings` 通过；完整真实
   Chrome smoke 末行 `WEB SMOKE: PASS`。证据
   [`web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
-- **全量复核**：默认 **2165 passed / 0 failed / 97 ignored / 266 targets**，
-  `--include-ignored` **2262 passed**；证据 [`numbers.txt`](evidence/numbers.txt)。
-- **inventory**：**230 binaries / 2253 tests**（sum=2253 == listed=2253）；
+- **全量复核（历史）**：当时为 **2162 passed / 0 failed / 97 ignored / 266 targets**，
+  `--include-ignored` **2259 passed**；证据（历史）
+  [`test-workspace-2026-12-06-m5a-default.log`](evidence/test-workspace-2026-12-06-m5a-default.log)。
+- **inventory（历史）**：当时为 **230 binaries / 2250 tests**（sum=2250 == listed=2250）；
   证据 [`test-inventory.txt`](evidence/test-inventory.txt)。
 - **wasm 体积**：`pkg` **1,210,753 B**、`pkg-a11y` **1,433,796 B**、
   `pkg-shaping` **1,873,569 B**、`pkg-webgl` **1,302,167 B**，全部在预算内；

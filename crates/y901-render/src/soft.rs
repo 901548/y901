@@ -1050,7 +1050,7 @@ impl TextMetrics for SoftBackend {
             }
         }
         // 格数的**唯一来源**是 `y901_core::char_width`（经 `cell_span`），
-        // 此处**不做二次加工**：零宽/组合字符就是 0 格（控制字符由 core 的 `unwrap_or(1)` 兵底为 1）。
+        // 此处**不做二次加工**：零宽/组合字符就是 0 格（控制字符由 core 的 `unwrap_or(1)` 兜底为 1）。
         if self.proportional_text {
             // **无显式字号时用引擎基准字号**：
             // 光栅化用的就是它，用 `cell.w`(8) 会算出半宽的 advance，
@@ -1059,7 +1059,9 @@ impl TextMetrics for SoftBackend {
                 Some(px) if px > 0.0 => px * self.dpi_scale,
                 _ => self.text.size_px() * self.dpi_scale,
             };
-            let w: f32 = text.chars().map(|c| self.text.advance(c, px)).sum();
+            // 与 `draw_text_sized` 共用 `advance_of`：异常/零/负 advance 必须回退到
+            // 同一套格宽，否则测量宽度与实际绘制推进在缺字时不一致。
+            let w: f32 = text.chars().map(|c| self.advance_of(c, px, cell.w)).sum();
             return Size::new(w, cell.h);
         }
         let cells: f32 = text.chars().map(|c| self.text.cell_span(c) as f32).sum();

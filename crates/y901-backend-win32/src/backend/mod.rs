@@ -18,6 +18,7 @@ use y901_runtime::render_stats::{BackendKind, RenderStats, StageId, StageTimes};
 use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextDirection, TextMetrics, TextStyle};
 // 字形顶部公式只有一份实现（软/硬后端共用，防止两边漂移）
 use y901_render::font::glyph_top;
+use y901_render::gpu::{AtlasDelta, AtlasUpdate};
 
 use d3d11::{Batch, Gfx, Instance};
 use font::TextEngine;
@@ -624,6 +625,74 @@ pub struct D3dBackend {
     pub present_sync_log: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
+/// 根据已提交的图集增量生成上传计划。
+///
+/// 纯函数：不碰 GPU、不再读字体引擎。测试用同一份 [`AtlasDelta`] 与
+/// `RecordingBackend` 对拍，避免"D3D11 自己取脏区，mock 观察不到"。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AtlasUploadPlan {
+    /// `true` = 整张图集重传，`rects` 必为空。
+    full: bool,
+    /// 局部上传矩形，顺序与 [`AtlasDelta::updates`] 一致。
+    rects: Vec<(u32, u32, u32, u32)>,
+}
+
+fn plan_atlas_upload(delta: &AtlasDelta) -> Result<Option<AtlasUploadPlan>, String> {
+    if delta.reset {
+        return Ok(Some(AtlasUploadPlan {
+            full: true,
+            rects: Vec::new(),
+        }));
+    }
+    if delta.updates.is_empty() {
+        return Ok(None);
+    }
+    let mut rects = Vec::with_capacity(delta.updates.len());
+    for update in &delta.updates {
+        if !update.is_in_bounds(delta.size) {
+            return Err(format!(
+                "图集脏区越界：({}, {}, {}, {})，图集 {}×{}",
+                update.x, update.y, update.w, update.h, delta.size, delta.size
+            ));
+        }
+        rects.push((update.x, update.y, update.w, update.h));
+    }
+    Ok(Some(AtlasUploadPlan { full: false, rects }))
+}
+
+/// 把 runtime `Frame` 的图集字段转换成 D3D11 消费的增量类型。
+///
+/// `Frame.atlas_size = 0` 表示调用方未声明尺寸；此时回退到字体引擎当前尺寸。
+fn frame_atlas_delta(
+    frame: &y901_runtime::gfx::Frame,
+    provider_size: u32,
+) -> Result<AtlasDelta, String> {
+    let atlas_size = if frame.atlas_size == 0 {
+        provider_size
+    } else {
+        frame.atlas_size
+    };
+    if atlas_size != provider_size {
+        return Err(format!(
+            "Frame 图集尺寸 {atlas_size} 与字体引擎 {provider_size} 不一致"
+        ));
+    }
+    Ok(AtlasDelta::from_parts(
+        atlas_size,
+        frame.atlas_reset,
+        frame
+            .atlas_updates
+            .iter()
+            .map(|update| AtlasUpdate {
+                x: update.x,
+                y: update.y,
+                w: update.w,
+                h: update.h,
+            })
+            .collect(),
+    ))
+}
+
 impl D3dBackend {
     /// 初始化 D3D11 设备、交换链与 DirectWrite 文本引擎。
     ///
@@ -729,7 +798,8 @@ impl D3dBackend {
             stats_frame: 0,
             stats_forced: false,
         };
-        let _ = backend.sync_atlas()?;
+        let delta = AtlasDelta::commit(backend.text.as_mut());
+        let _ = backend.sync_atlas(&delta)?;
         Ok(backend)
     }
 
@@ -944,48 +1014,46 @@ impl D3dBackend {
         self.stats.take()
     }
 
-    /// 把 CPU 图集的脏区同步到 GPU。首次调用会创建纹理。
+    /// 把已经提交的图集增量同步到 GPU。
+    ///
+    /// **本函数不得再调用 `FontEngine::take_dirty()`**：脏区只允许由
+    /// [`AtlasDelta::commit`] 消耗一次，否则 `RecordingBackend` 与 D3D11
+    /// 会观察不到同一份更新。
+    ///
     /// # Safety
     ///
     /// `self` 必须是**本线程且已初始化**的后端；图集、字形引擎与 D3D 设备已就绪。
     /// 违反后果：设备未就绪时会向空指针上传像素（崩溃点在驱动层）；
     /// 跨线程调用会让图集与上传命令交错，字形出现随机块状污点。
+    ///
     /// 返回本帧**实际上传的字节数**（`None` = 没有需要上传的内容）。
     ///
     /// 为什么要返回字节数而不是 `()`：统计里 `atlas_upload_bytes` 是计数器，
     /// 而"是否执行过 upload 阶段"也由它判定 —— `None` 表示阶段未执行，
     /// 不能靠"耗时 > 0"去猜（那会把极快上传误判成没执行）。
-    unsafe fn sync_atlas(&mut self) -> Result<Option<u64>, String> {
-        let (reset, dirty) = self.text.take_dirty();
-        if !reset && dirty.is_empty() {
-            return Ok(None);
+    unsafe fn sync_atlas(&mut self, delta: &AtlasDelta) -> Result<Option<u64>, String> {
+        let provider_size = self.text.atlas_size();
+        if delta.size != provider_size {
+            return Err(format!(
+                "图集尺寸不一致：Frame 声明 {}，字体引擎为 {provider_size}",
+                delta.size
+            ));
         }
-        let atlas_size = self.text.atlas_size();
-        let rects: Vec<(u32, u32, u32, u32)> = dirty
-            .iter()
-            .filter_map(|d| {
-                y901_render::AtlasUpdate {
-                    x: d.x,
-                    y: d.y,
-                    w: d.width,
-                    h: d.height,
-                }
-                .is_in_bounds(atlas_size)
-                .then_some((d.x, d.y, d.width, d.height))
-            })
-            .collect();
-        let size = atlas_size as u64;
-        let bytes: u64 = if reset {
+        let Some(plan) = plan_atlas_upload(delta)? else {
+            return Ok(None);
+        };
+        let size = delta.size as u64;
+        let bytes: u64 = if plan.full {
             // 整张重传：`size × size` 像素 × 4 字节
             size * size * 4
         } else {
-            rects
+            plan.rects
                 .iter()
                 .map(|(_, _, width, height)| *width as u64 * *height as u64 * 4)
                 .sum()
         };
         self.gfx
-            .update_atlas(self.text.atlas(), atlas_size, reset, &rects)
+            .update_atlas(self.text.atlas(), delta.size, plan.full, &plan.rects)
             .map(|()| Some(bytes))
     }
 
@@ -1041,6 +1109,19 @@ impl D3dBackend {
         height: u32,
         sync_interval: u32,
     ) -> Result<bool, String> {
+        // SAFETY: 调用方已承诺窗口/线程/尺寸前提；这里不额外解引用句柄。
+        unsafe { self.present_with_delta(hwnd, width, height, sync_interval, None) }
+    }
+
+    /// `present` 的内部入口；`delta = None` 表示由本后端提交字体引擎脏区。
+    unsafe fn present_with_delta(
+        &mut self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        sync_interval: u32,
+        delta: Option<&AtlasDelta>,
+    ) -> Result<bool, String> {
         // **测试开关**：强制 present 失败，用于验证 `render_inner` 的 `present?` 传播路径
         // （设备丢失 / 交换链失效的真实场景无法在测试中构造）。
         //
@@ -1065,9 +1146,21 @@ impl D3dBackend {
             }
         }
 
-        // ---- ① 图集上传（`Some(bytes)` 才表示本阶段真的执行了）----
+        // ---- ① 图集提交 + 上传（`Some(bytes)` 才表示本阶段真的执行了）----
+        //
+        // 原生窗口路径由本后端持有字体引擎，因此在这里调用唯一的 commit 入口；
+        // `RenderBackend::present(frame)` 则直接使用 Frame 里已经提交的增量，
+        // 两条路径共用 `sync_atlas` / `plan_atlas_upload`，不会再各取一次脏区。
+        let committed;
+        let delta = match delta {
+            Some(delta) => delta,
+            None => {
+                committed = AtlasDelta::commit(self.text.as_mut());
+                &committed
+            }
+        };
         let t_upload = self.stats_mark();
-        match self.sync_atlas() {
+        match self.sync_atlas(delta) {
             Ok(Some(bytes)) => {
                 if let Some(t) = t_upload {
                     self.acc.upload.add(t.elapsed());
@@ -1076,7 +1169,11 @@ impl D3dBackend {
             }
             // `None` = 本帧没有需要上传的内容 → `upload` 阶段保持未测量（不写 0）。
             Ok(None) => {}
-            Err(err) => eprintln!("[y901] atlas sync failed: {err}"),
+            Err(err) => {
+                // trait 契约把"图集未同步"列为 present 失败；不能只打日志后继续采样脏纹理。
+                self.stats = None;
+                return Err(format!("图集同步失败：{err}"));
+            }
         }
 
         // sync_interval = 0：不阻塞在 vsync 上。
@@ -1745,6 +1842,9 @@ impl y901_runtime::gfx::RenderBackend for D3dBackend {
                 .update_atlas(self.text.atlas(), self.text.atlas_size(), true, &[])
         }
         .map_err(|err| format!("rebuild 后图集重传失败: {err}"))?;
+        // 全量重传已经覆盖当前图集内容；清掉 pending dirty，避免下一次 present
+        // 再把同一张图集完整上传一遍。
+        let _ = self.text.take_dirty();
         Ok(())
     }
 
@@ -1771,10 +1871,11 @@ impl y901_runtime::gfx::RenderBackend for D3dBackend {
         self.instances
             .extend(frame.instances.iter().map(to_gpu_instance));
 
-        // 2) 图集：D3dBackend 的图集由 TextEngine 自己管理（sync_atlas 内部取脏区），
-        //    因此 `frame.atlas_updates` 在这里不被使用。这是当前实现的已知偏差：
-        //    平台无关后端（wgpu 等）会用它们；D3D11 后端不需要。
-        //    TODO(§18)：抽 GlyphProvider 时把图集管理统一到 trait。
+        // 2) 图集：消费 Frame 中由 `AtlasDelta::commit` 生成的同一份增量。
+        //    D3D11 原生窗口路径不经过 Frame，但它同样走 commit + sync_atlas；
+        //    两条路径共享归一化与上传计划，不再出现"mock 与 D3D11 看到不同更新"。
+        let provider_size = self.text.atlas_size();
+        let delta = frame_atlas_delta(frame, provider_size)?;
         //
         // 图集未同步 = 采样空纹理 = 整屏缺字。debug 断言 + release 只警告一次。
         if !self.gfx.has_atlas() && !self.text.atlas().is_empty() {
@@ -1789,7 +1890,8 @@ impl y901_runtime::gfx::RenderBackend for D3dBackend {
         let (w, h) = self.size;
         // SAFETY: hwnd 与尺寸均由本结构保存，调用方保证窗口存活。
         // 新签名：`Ok(visible)` = 上屏成功（`false` 仅表示被遮挡）；`Err` = 上屏失败。
-        let visible = unsafe { D3dBackend::present(self, self.hwnd, w, h, 1) }?;
+        let visible =
+            unsafe { D3dBackend::present_with_delta(self, self.hwnd, w, h, 1, Some(&delta)) }?;
         // `last_occluded` 语义：**被遮挡**。`visible == false` 即被遮挡。
         self.last_occluded = !visible;
         Ok(())
@@ -2783,6 +2885,145 @@ mod rebuild_source_tests {
             body.contains("true"),
             "重传时必须 reset=true（全量重传），body:\n{body}"
         );
+    }
+}
+
+#[cfg(test)]
+mod atlas_contract_tests {
+    use super::*;
+    use y901_runtime::gfx::{BackendCall, Frame, RecordingBackend, RenderBackend};
+
+    fn frame_for(delta: &AtlasDelta) -> Frame {
+        Frame {
+            instances: Vec::new(),
+            atlas_size: delta.size,
+            atlas_updates: delta
+                .updates
+                .iter()
+                .map(|update| y901_runtime::gfx::AtlasUpdate {
+                    x: update.x,
+                    y: update.y,
+                    w: update.w,
+                    h: update.h,
+                })
+                .collect(),
+            atlas_reset: delta.reset,
+        }
+    }
+
+    #[test]
+    fn recording_backend_and_d3d_plan_see_the_same_delta() {
+        let delta = AtlasDelta::from_parts(
+            64,
+            false,
+            vec![
+                AtlasUpdate {
+                    x: 1,
+                    y: 2,
+                    w: 3,
+                    h: 4,
+                },
+                AtlasUpdate {
+                    x: 8,
+                    y: 9,
+                    w: 10,
+                    h: 11,
+                },
+            ],
+        );
+        let plan = plan_atlas_upload(&delta)
+            .expect("合法增量")
+            .expect("有更新");
+        assert!(!plan.full);
+
+        let mut recording = RecordingBackend::new();
+        recording.present(&frame_for(&delta)).expect("mock present");
+        assert_eq!(
+            recording.calls.last(),
+            Some(&BackendCall::Present {
+                instances: 0,
+                atlas_size: 64,
+                atlas_updates: 2,
+                atlas_reset: false,
+            })
+        );
+        let recorded = recording.last_frame.as_ref().expect("last frame");
+        let recorded_rects: Vec<(u32, u32, u32, u32)> = recorded
+            .atlas_updates
+            .iter()
+            .map(|update| (update.x, update.y, update.w, update.h))
+            .collect();
+        assert_eq!(
+            plan.rects, recorded_rects,
+            "D3D11 上传计划与 RecordingBackend 必须看到同一组矩形"
+        );
+    }
+
+    #[test]
+    fn full_rect_normalizes_to_reset_for_both_paths() {
+        let delta = AtlasDelta::from_parts(
+            16,
+            false,
+            vec![AtlasUpdate {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+            }],
+        );
+        assert!(delta.reset, "整张图集矩形必须先归一化为 reset");
+        let plan = plan_atlas_upload(&delta)
+            .expect("合法增量")
+            .expect("full upload");
+        assert!(plan.full);
+        assert!(plan.rects.is_empty());
+
+        let mut recording = RecordingBackend::new();
+        recording.present(&frame_for(&delta)).expect("mock present");
+        assert_eq!(
+            recording.calls.last(),
+            Some(&BackendCall::Present {
+                instances: 0,
+                atlas_size: 16,
+                atlas_updates: 0,
+                atlas_reset: true,
+            })
+        );
+    }
+
+    #[test]
+    fn frame_atlas_size_mismatch_is_rejected() {
+        let frame = Frame {
+            atlas_size: 32,
+            ..Frame::default()
+        };
+        let err = frame_atlas_delta(&frame, 64).expect_err("尺寸不一致必须报错");
+        assert!(err.contains("不一致"), "{err}");
+
+        let frame = Frame {
+            atlas_size: 0,
+            atlas_reset: true,
+            ..Frame::default()
+        };
+        let delta = frame_atlas_delta(&frame, 64).expect("0 = 未声明，应回退到 provider");
+        assert_eq!(delta.size, 64);
+        assert!(delta.reset);
+    }
+
+    #[test]
+    fn out_of_bounds_delta_is_rejected_by_backend_plan() {
+        let delta = AtlasDelta {
+            size: 16,
+            reset: false,
+            updates: vec![AtlasUpdate {
+                x: 15,
+                y: 0,
+                w: 2,
+                h: 2,
+            }],
+        };
+        let err = plan_atlas_upload(&delta).expect_err("越界矩形必须报错");
+        assert!(err.contains("越界"), "{err}");
     }
 }
 

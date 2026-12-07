@@ -390,37 +390,47 @@ panel.editor 里的一切：id~="panel.editor"
 4. 删除 UI 线程的 socket 写；`set_write_timeout` 改为写线程属性。✅
 5. 测试：`rpc_writer_thread.rs` / `rpc_dead_connection.rs` 断言队列语义。✅
 
-### §16.1 TODO：`Pending.dead` 的可见性
+### §16.1 已解决：`Pending.dead` 的可见性
 
-`Pending.dead: Arc<AtomicBool>` 目前是 `pub`，外部可以读、也可以**误置 true** 踢掉健康连接。
+0.13 M0 复核时，0.12 文档里记录的 `Pending` / `Broadcaster` 连接层已不在当前源码中，
+因此不存在公开可写的 `Pending.dead` 字段。该 TODO 保留为历史说明，不再作为 0.13
+待办。
 
-当前风险低（调用方只有 `host.rs` 与 `rpc.rs` 内部，测试需要能构造 dead 连接），
-但更稳妥的形态是：
+如果未来重新引入连接广播层，必须直接采用私有字段 + `is_dead()` 只读访问器，
+测试使用隐藏构造入口，不允许生产调用方直接改断连状态。迁移说明见
+[MIGRATION_0.13.md](MIGRATION_0.13.md)。
+## §17 已解决：零宽推进与垂直字形基线
 
-- `dead` 私有 + `pub fn is_dead(&self) -> bool` 只读访问器；
-- 测试改用 `#[doc(hidden)] pub fn mark_dead_for_test()` 构造。
+- **零宽推进已统一**：`y901_core::char_width` 是格数唯一来源，`0` 格字符在
+  `place_cell`、`measure_text`、`draw_text` 与 GPU/Win32 路径都推进 `0`。
+  当前源码**没有** `span.max(1)`；循环上限由输入字符迭代天然保证。
+- **终端组合字符仍是已知能力限制**：`Grid::place_cell` 直接丢弃零宽字符
+  （不写格、不推进），而 widget 文本路径会保留并绘制组合字形。
+  这是“是否实现附着”的功能差异，不是推进规则差异；终端附着作为独立功能处理。
+- **`measure_text` 与 `draw_text` 已同源**：比例字体路径统一走
+  `SoftBackend::advance_of`，异常/零/负 advance 回退到同一格宽。
+- **垂直字形基线不需要逐字形补偿**：`glyph_top` 的
+  `round(origin_y + ascent) - bearing_y - height` 是位图底边到屏幕顶边的正确换算，
+  Soft 与 D3D11 共用。真正的问题是 shaped `y_offset` 的坐标系：
+  GPOS 使用字体 Y-up，而布局/渲染使用屏幕 Y-down；0.13 已在 shaping 边界
+  一次性翻转为负值，三个渲染点不再各自处理。
+- **水平 `glyph_offset`** 仍是格路径的独立居中逻辑（Soft 不使用），
+  与垂直基线无关，后续单独做跨后端回归。
 
-改动成本约 10 行，等有第二个真实调用方时再做。
-## §17 跨平台 TODO（不阻塞 RenderBackend 抽象）
+## §18 已解决：RenderBackend 的图集更新路径统一
 
-- **`unicode-width == 0` 的字符两侧行为不一致**：`y901-core` 的 `place_cell`
-  跳过它们（不占格），而 `draw_text` 里的 `span.max(1)` 会推进 1 格。
-  当前影响只限 widget 多字符文本（终端每格单字符不受影响）。
-  `max(1)` 是防死循环的必要防御，**不改**；正确修复是"span=0 时不推进，
-  但用独立循环保护"，留待后续。
+0.13 起 `y901_render::AtlasDelta` 是字形图集增量的唯一快照类型：
 
-- **`glyph_offset` 只补偿水平方向**：垂直居中（baseline 与格高不符）未处理。
-  Linux/macOS 的后备字体链可能在垂直方向同样需要补偿。等第二个后端落地时一并验证。
-## §18 TODO：RenderBackend 的图集更新路径不一致
+- `AtlasDelta::commit(font)` 是唯一调用 `take_dirty()` 的入口；
+- 过滤非法矩形、整张矩形归一化为 `reset`；
+- `Frame.atlas_size` 与 `atlas_reset` / `atlas_updates` 共同构成后端契约；
+- D3D11 原生路径与 `RenderBackend::present(Frame)` 共用
+  `plan_atlas_upload` / `sync_atlas`；
+- X11/GLES 与 Web/WebGL 从 `GpuScene::finish` 产出的同一份 `GpuFrameMeta` 上传；
+- CPU 软路径继续故意消费并丢弃脏区，因为像素直接来自 CPU 图集。
 
-`D3dBackend` 通过 `TextEngine::sync_atlas()` 内部处理图集更新，**忽略** `Frame.atlas_updates`。
-trait 契约要求后端从 `Frame` 读脏矩形，但 D3D11 的图集归 `TextEngine` 所有。
-
-第 3 步对拍时，`RecordingBackend` 的 `atlas_updates` 会和 `D3dBackend` 不一致——
-这正是抽象层没抽干净的信号，不是 mock 写错了。
-
-**正确修复**：抽 `GlyphProvider` 时把图集管理从 `TextEngine` 提到 trait 接口里，
-让"字形光栅化 + 图集分配 + 脏区上传"成为后端契约的一部分。
+设计记录与回归测试见
+[`design/glyph-atlas-contract.md`](design/glyph-atlas-contract.md)。
 ## §19 真机测试：`rebuild_reuploads_atlas`
 
 `cargo test -p y901-backend-win32 rebuild_reuploads_atlas -- --ignored --nocapture`
@@ -433,23 +443,25 @@ trait 契约要求后端从 `Frame` 读脏矩形，但 D3D11 的图集归 `TextE
 - 在 CI/容器/远程会话：`[skip]` 是预期行为，不算失败。
 - `present` 里的图集未同步检查在 release 下会打**一次**警告（`ATLAS_WARNED`）：
   看到这条日志说明 `rebuild` 逻辑有 bug，不是正常现象。
-## §20 TODO：`set_focus` 无法区分失败原因
+## §20 已解决：`set_focus` 的失败原因
 
-`UiTree::set_focus` 返回 `bool`，无法区分三种失败：
-`Vetoed`（被 `ctx.veto_focus()` 拒绝）、`NotFocusable`（节点没有 `is_focusable`）、
-`NotFound`（id 不存在）。
-
-因此 `dispatch_request` 的 `focus` 方法在两种情况下都返回同一句
-`"focus vetoed: {id}"`，文案略误导（可能是"不可聚焦"而非"被拒绝"）。
-
-修法：`set_focus -> Result<(), FocusError>`，其中
+0.13 起 `UiTree::set_focus` 返回 `Result<(), FocusError>`：
 
 ```rust
-pub enum FocusError { NotFound, NotFocusable, Vetoed }
+pub enum FocusError {
+    NotFound,
+    NotFocusable,
+    Vetoed,
+}
 ```
 
-`dispatch_request` 据此映射 404 / 400 / 409。
-改动会波及所有调用点（Tab 遍历、Modal 聚焦、RPC focus），故不在 P0 轮次做。
+- `NotFound`：id 不存在；
+- `NotFocusable`：不可聚焦、已禁用、位于关闭子树或关闭浮层；
+- `Vetoed`：旧焦点、新目标或 Modal 作用域拒绝，或焦点事务重入。
+
+`y901-a11y` 的焦点动作据此映射 `Applied` / `NodeGone` / `Ignored`，不再把
+“不可聚焦”误报成“被 veto”。应用迁移见
+[MIGRATION_0.13.md](MIGRATION_0.13.md)。
 ## §21 TODO：结构测试依赖源码切片
 
 `setup_connection_propagates_write_timeout_failure` /
@@ -925,7 +937,7 @@ if need_layout || external > 0 || structural {
 第四个跳过的是"这张全局焦点表"，所以只 `invalidate(id)` 不够。
 ### §29.2 `set_focus` 的语义条件
 
-`set_focus(id)` 返回 `true` 当且仅当四条同时成立：
+`set_focus(id)` 返回 `Ok(())` 当且仅当四条同时成立：
 
 1. 节点存在（`find_path` 能解析）；
 2. 在 Modal 作用域内（`modal_root` 存在时，路径必须以其为前缀）；
@@ -934,6 +946,10 @@ if need_layout || external > 0 || structural {
 
 条件 3、4 保证"关闭的子树不可聚焦"与 `rebuild_indices` / `render_pass` /
 `cursor_at` / `rebuild_focus_order` 完全一致——五个地方用同一条规则。
+
+失败时返回具体 [`FocusError`](../crates/y901-ui/src/tree.rs)：
+不存在为 `NotFound`，不可聚焦/禁用/关闭子树为 `NotFocusable`，控件或作用域拒绝为
+`Vetoed`。不再用单一句子描述所有失败。
 
 **为什么不用 `focus_order.contains(&path)`**：`main.rs` 在**首次 layout 之前**就调
 `set_focus(Some("title"))`，那时 `focus_order` 还是空表。用 `focus_order` 判定会把

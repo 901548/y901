@@ -91,6 +91,7 @@ if (Test-Path $numbersPath) {
 }
 $linuxNumbers = Read-NumberFields (Join-Path $root 'docs\evidence\linux-numbers.txt')
 $releaseSnapshot = Read-NumberFields (Join-Path $root 'docs\evidence\numbers-v0.11.0-release-snapshot.txt')
+$releaseSnapshot012 = Read-NumberFields (Join-Path $root 'docs\evidence\numbers-v0.12.0-release-snapshot.txt')
 
 if ($Check) {
     # 只读真值，不跑测试
@@ -482,6 +483,7 @@ foreach ($f in $docFiles) {
     $t = [regex]::Replace($t, "(?m)^.*(?:$anchor).*$", {
         param($line)
         $x = $line.Value
+        if ($x -match '历史|旧口径|当轮|<!--\s*counts-exempt\s*-->') { return $x }
         $x = [regex]::Replace($x, '\*\*(\d+)\*\*(\s*)passed', { param($m) "**$passed**$($m.Groups[2].Value)passed" })
         $x = [regex]::Replace($x, '\*\*(\d+)\*\*(\s*)failed', { param($m) "**$failed**$($m.Groups[2].Value)failed" })
         $x = [regex]::Replace($x, '\*\*(\d+)\*\*(\s*)ignored', { param($m) "**$ignored**$($m.Groups[2].Value)ignored" })
@@ -584,9 +586,10 @@ foreach ($f in $docFiles) {
     }
 }
 
-# 当前状态文档与 0.11 发布快照分开校验：
-# - HANDOFF / PLAN / RELEASE_NOTES 的“当前 main”行跟随 numbers.txt；
-# - RELEASE_NOTES 的“0.11 发布快照”行只对照冻结快照，不被当前 main 数字覆盖。
+# 当前状态文档与历史发布快照分开校验：
+# - HANDOFF 与当前状态行跟随 numbers.txt；
+# - PLAN_0.12 只对照 0.12 冻结快照；
+# - RELEASE_NOTES 的“0.11 发布快照”行只对照 0.11 冻结快照。
 $linuxPassed = if ($linuxNumbers.ContainsKey('passed')) { $linuxNumbers['passed'] } else { -1 }
 $linuxIgnored = if ($linuxNumbers.ContainsKey('ignored')) { $linuxNumbers['ignored'] } else { -1 }
 $linuxTargets = if ($linuxNumbers.ContainsKey('targets')) { $linuxNumbers['targets'] } else { -1 }
@@ -608,9 +611,22 @@ $snapshotValues = @{
     linux_ignored   = $releaseSnapshot['linux_ignored']
     linux_targets   = $releaseSnapshot['linux_targets']
 }
+$snapshot012Values = @{
+    passed          = $releaseSnapshot012['passed']
+    ignored         = $releaseSnapshot012['ignored']
+    targets         = $releaseSnapshot012['targets']
+    include_ignored = $releaseSnapshot012['include_ignored']
+    linux_passed    = $releaseSnapshot012['linux_passed']
+    linux_ignored   = $releaseSnapshot012['linux_ignored']
+    linux_targets   = $releaseSnapshot012['linux_targets']
+}
 foreach ($key in @('passed', 'ignored', 'targets', 'include_ignored', 'linux_passed', 'linux_ignored', 'linux_targets')) {
     if (-not $releaseSnapshot.ContainsKey($key)) {
         Write-Host "[sync] FAIL: 0.11 发布快照缺少 $key（docs/evidence/numbers-v0.11.0-release-snapshot.txt）"
+        exit 1
+    }
+    if (-not $releaseSnapshot012.ContainsKey($key)) {
+        Write-Host "[sync] FAIL: 0.12 发布快照缺少 $key（docs/evidence/numbers-v0.12.0-release-snapshot.txt）"
         exit 1
     }
 }
@@ -632,14 +648,14 @@ $anchoredRules = @(
         Fields = @('linux_passed', 'linux_ignored', 'linux_targets'); Template = '{pre}{linux_passed}{mid1}{linux_ignored}{mid2}{linux_targets}{post}'
     },
     @{
-        File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN baseline'
-        Pattern = '(?<pre>> 日期：[^·\r\n]+ · 0\.12\.0 发布树（默认 )(?<passed>\d+)(?<mid1> passed / )(?<ignored>\d+)(?<post> ignored，)'
-        Fields = @('passed', 'ignored'); Template = '{pre}{passed}{mid1}{ignored}{post}'
+        File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN 0.12 baseline'
+        Pattern = '(?<pre>> 日期：[^·\r\n]+ · 0\.12\.0 发布树(?:归档快照)?（默认 )(?<passed>\d+)(?<mid1> passed / )(?<ignored>\d+)(?<post> ignored，)'
+        Fields = @('passed', 'ignored'); Template = '{pre}{passed}{mid1}{ignored}{post}'; Snapshot012 = $true
     },
     @{
-        File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN include-ignored'
-        Pattern = '(?<pre>`--include-ignored` )(?<include_ignored>\d+)(?<post> passed；Windows 计数见 )'
-        Fields = @('include_ignored'); Template = '{pre}{include_ignored}{post}'
+        File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN 0.12 include-ignored'
+        Pattern = '(?<pre>`--include-ignored` )(?<include_ignored>\d+)(?<post> passed；Windows 计数见)'
+        Fields = @('include_ignored'); Template = '{pre}{include_ignored}{post}'; Snapshot012 = $true
     },
     @{
         File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'release snapshot Windows'
@@ -666,7 +682,7 @@ foreach ($rule in $anchoredRules) {
         $anchoredFailures++
         continue
     }
-    $values = if ($rule.Snapshot) { $snapshotValues } else { $currentValues }
+    $values = if ($rule.Snapshot012) { $snapshot012Values } elseif ($rule.Snapshot) { $snapshotValues } else { $currentValues }
     $orig = [System.IO.File]::ReadAllText($p)
     $matches = @([regex]::Matches($orig, $rule.Pattern))
     if ($matches.Count -eq 0) {

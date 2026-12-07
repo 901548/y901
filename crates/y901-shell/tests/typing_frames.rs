@@ -143,7 +143,7 @@ impl Host for QuietHost {
 fn setup() -> (Recording, UiTree, QuietHost) {
     let mut tree = build_demo_page();
     tree.layout(Size::new(VW as f32, VH as f32), &Mono);
-    tree.set_focus(Some("user-in".to_string()));
+    let _ = tree.set_focus(Some("user-in".to_string()));
     let mut window = Recording::new();
     let mut host = QuietHost;
     // 先空跑两帧，把启动时的整窗标脏消化掉（真实浏览器启动也只整窗重绘一次）。
@@ -228,7 +228,7 @@ fn demo_page_typing_stays_partial_over_many_frames() {
 #[test]
 fn focus_frame_may_be_wide_but_keystrokes_are_local() {
     let (mut window, mut tree, mut host) = setup();
-    tree.set_focus(None);
+    let _ = tree.set_focus(None);
     window.push(RawEvent::MouseDown {
         x: 300.0,
         y: 120.0,

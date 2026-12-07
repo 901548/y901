@@ -277,7 +277,7 @@ X11 GPU 4/4，X11 clippy -D warnings PASS
 证据（全部带 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0`）：
 
 - 发布快照数字：[numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)
-- Windows/Linux 计数：[numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)
+- Windows/Linux 计数：[numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)
 - Windows 计数同步：[sync-doc-numbers-v0.11.0-release-2026-12-06.log](evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log)
 - Linux 全量验收：[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)
 - Win32 UIA 原生弹层 smoke：[a11y-smoke-2026-12-06.log](evidence/a11y-smoke-2026-12-06.log)

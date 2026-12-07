@@ -1,14 +1,18 @@
 # Y901 0.12 开发路线图
 
-> 日期：2026-12-07 · 0.12.0 发布树（默认 2165 passed / 97 ignored，
-> `--include-ignored` 2262 passed；Windows 计数见 `docs/evidence/numbers.txt`，
+> **状态：已完成并归档（0.12.0 于 2026-12-07 发布）。当前计划见
+> [PLAN_0.13.0.md](PLAN_0.13.0.md)。**
+>
+> 日期：2026-12-07 · 0.12.0 发布树归档快照（默认 2165 passed / 97 ignored，
+> `--include-ignored` 2262 passed；Windows 计数见
+> `docs/evidence/numbers-v0.12.0-release-snapshot.txt`，
 > 当前 Web 最终 smoke / 模板 / 原生证据见
 > `docs/evidence/cross-platform/web-smoke-2026-12-07-final.log`、
 > `web-smoke-2026-12-07-editable-textarea.log`、
 > `web-smoke-2026-12-07-editable-clipboard-undo.log`、
 > `web-template-smoke-2026-12-06-final.log`、`native-debug-smoke-2026-12-06-final.log`；
 > 最终门禁日志在 0.12 收口时重跑并归档，不复用旧 CACHED DB 结论）
-> 基线更新：2026-12-07。本文档数字仍以当前 Windows 工作树实测为准。
+> 基线更新：2026-12-07。本文档已冻结为 0.12 发布快照，不跟随 0.13 工作树数字。
 >
 > **M1–M4 已完成；M5 是默认关闭的可选实验切片，不等于完整 M5。**
 > **0.12.0 已于 2026-12-07 发布**：代码候选 `be8634e`，证据/tag 提交 `923b917`；

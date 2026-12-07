@@ -134,11 +134,13 @@ pwsh -NoProfile -File scripts/web-cross-browser.ps1 -AllowSkip
   跨引擎真实 IME composition、跨引擎真实剪贴板与真人读屏器主观走查仍是
   明确未验收项。
 
-最终 Windows / Linux 计数、inventory 与证据日期以
-`docs/evidence/numbers.txt`、`docs/evidence/linux-numbers.txt` 和
-`docs/evidence/test-inventory.txt` 为准；历史 0.11.0 发布数字继续保留在
+最终 Windows 计数以
+[`numbers-v0.12.0-release-snapshot.txt`](evidence/numbers-v0.12.0-release-snapshot.txt)
+为准，Linux 以 `docs/evidence/linux-numbers.txt` 为准；发布时 inventory 为
+**230 binaries / 2253 tests**。工作区的 `numbers.txt` 与 `test-inventory.txt`
+会随 0.13 工作树继续更新，不再代表 0.12 发布快照；历史 0.11.0 发布数字继续保留在
 [`numbers-v0.11.0-release-snapshot.txt`](evidence/numbers-v0.11.0-release-snapshot.txt)，
-不得混写成 0.12 当前值。
+不得混写成 0.12 值。
 
 ## 发布结果
 

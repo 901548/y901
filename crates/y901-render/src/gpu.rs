@@ -319,6 +319,67 @@ impl AtlasUpdate {
     }
 }
 
+/// 一帧的字形图集增量快照。
+///
+/// **唯一生产入口**是 [`AtlasDelta::commit`]：它从 `FontEngine` 消耗一次脏区，
+/// 过滤非法矩形，并把"覆盖整张图集"归一化为 `reset = true`。
+/// 后端不得再调用 `take_dirty()`，也不得重新排序、合并或过滤已经提交的矩形。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtlasDelta {
+    /// 图集边长（像素）。
+    pub size: u32,
+    /// 是否整张重建；为 `true` 时必须忽略 `updates`。
+    pub reset: bool,
+    /// 本帧需要上传的脏矩形，顺序与字体引擎产出顺序一致。
+    pub updates: Vec<AtlasUpdate>,
+}
+
+impl AtlasDelta {
+    /// 从字体引擎提交本帧图集增量。
+    ///
+    /// 这是**唯一**允许调用 [`FontEngine::take_dirty`] 的入口。调用一次后，
+    /// 同一引擎的脏区队列即为空；下一帧必须重新光栅化才会产生新脏区。
+    pub fn commit(font: &mut dyn FontEngine) -> Self {
+        let (reset, dirty) = font.take_dirty();
+        let size = font.atlas_size();
+        Self::from_parts(
+            size,
+            reset,
+            dirty.into_iter().map(AtlasUpdate::from_dirty).collect(),
+        )
+    }
+
+    /// 从已有矩形构造并归一化。
+    ///
+    /// 规则：
+    /// - `reset = true` 时清空 `updates`；
+    /// - 过滤零尺寸、越界和 `u32::MAX` 溢出的矩形；
+    /// - 唯一一条覆盖整张图集的矩形归一化为 `reset = true`；
+    /// - 其余情况保留原有顺序。
+    pub fn from_parts(size: u32, reset: bool, mut updates: Vec<AtlasUpdate>) -> Self {
+        if reset {
+            updates.clear();
+        } else {
+            updates.retain(|update| update.is_in_bounds(size));
+            if updates.len() == 1 {
+                let only = updates[0];
+                if only.x == 0 && only.y == 0 && only.w == size && only.h == size {
+                    return Self {
+                        size,
+                        reset: true,
+                        updates: Vec::new(),
+                    };
+                }
+            }
+        }
+        Self {
+            size,
+            reset,
+            updates,
+        }
+    }
+}
+
 /// 本帧新建或需要重新上传的图片纹理。
 #[derive(Clone, Debug)]
 pub struct ImageUpload {
@@ -335,6 +396,8 @@ pub struct ImageUpload {
 /// 一帧的 GPU 元数据，由 [`GpuScene::finish`] 产出。
 #[derive(Clone, Debug, Default)]
 pub struct GpuFrameMeta {
+    /// 图集边长（像素）。
+    pub atlas_size: u32,
     /// 图集是否整张重建（字体切换 / 上下文恢复）。
     pub atlas_reset: bool,
     /// 本帧需要上传的图集脏区。
@@ -587,8 +650,7 @@ impl GpuScene {
     ///
     /// `font` 必须是本帧 [`GpuCanvas`] 使用的同一个 `FontEngine`。
     pub fn finish(&mut self, font: &mut dyn FontEngine) -> GpuFrameMeta {
-        let (atlas_reset, dirty) = font.take_dirty();
-        let atlas_updates = dirty.into_iter().map(AtlasUpdate::from_dirty).collect();
+        let atlas = AtlasDelta::commit(font);
 
         if self.force_reupload {
             self.pending_uploads.extend(self.images.keys().copied());
@@ -611,8 +673,9 @@ impl GpuScene {
         let released_images = self.pending_releases.drain(..).collect();
 
         GpuFrameMeta {
-            atlas_reset,
-            atlas_updates,
+            atlas_size: atlas.size,
+            atlas_reset: atlas.reset,
+            atlas_updates: atlas.updates,
             image_uploads,
             released_images,
             instance_count: self.instances.len(),
@@ -1789,48 +1852,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finish_reports_atlas_dirty_and_resets_pending_state() {
-        struct DirtyFont(EmptyFont);
-        impl FontEngine for DirtyFont {
-            fn glyph(&mut self, ch: char) -> Option<&crate::GlyphInfo> {
-                self.0.glyph(ch)
-            }
-            fn cell_span(&self, ch: char) -> u32 {
-                self.0.cell_span(ch)
-            }
-            fn atlas(&self) -> &[u8] {
-                self.0.atlas()
-            }
-            fn atlas_size(&self) -> u32 {
-                self.0.atlas_size()
-            }
-            fn take_dirty(&mut self) -> (bool, Vec<DirtyRect>) {
-                (
-                    true,
-                    vec![DirtyRect {
-                        x: 1,
-                        y: 2,
-                        width: 3,
-                        height: 4,
-                    }],
-                )
-            }
-            fn begin_frame(&mut self) {}
-            fn ascent(&self) -> f32 {
-                self.0.ascent()
-            }
-            fn cell_width(&self) -> f32 {
-                self.0.cell_width()
-            }
-            fn cell_height(&self) -> f32 {
-                self.0.cell_height()
-            }
+    struct DirtyFont {
+        size: u32,
+        reset: bool,
+        dirty: Vec<DirtyRect>,
+    }
+
+    impl DirtyFont {
+        fn new(size: u32, reset: bool, dirty: Vec<DirtyRect>) -> Self {
+            Self { size, reset, dirty }
         }
+    }
+
+    impl FontEngine for DirtyFont {
+        fn glyph(&mut self, _ch: char) -> Option<&crate::GlyphInfo> {
+            None
+        }
+        fn cell_span(&self, _ch: char) -> u32 {
+            1
+        }
+        fn atlas(&self) -> &[u8] {
+            &[]
+        }
+        fn atlas_size(&self) -> u32 {
+            self.size
+        }
+        fn take_dirty(&mut self) -> (bool, Vec<DirtyRect>) {
+            (self.reset, std::mem::take(&mut self.dirty))
+        }
+        fn begin_frame(&mut self) {}
+        fn ascent(&self) -> f32 {
+            12.0
+        }
+        fn cell_width(&self) -> f32 {
+            8.0
+        }
+        fn cell_height(&self) -> f32 {
+            16.0
+        }
+    }
+
+    #[test]
+    fn finish_reports_atlas_dirty_once_and_resets_pending_state() {
         let mut scene = GpuScene::new(None);
-        let mut font = DirtyFont(EmptyFont);
+        let mut font = DirtyFont::new(
+            16,
+            false,
+            vec![DirtyRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            }],
+        );
         let meta = scene.finish(&mut font);
-        assert!(meta.atlas_reset);
+        assert!(!meta.atlas_reset);
+        assert_eq!(meta.atlas_size, 16);
         assert_eq!(
             meta.atlas_updates,
             vec![AtlasUpdate {
@@ -1841,7 +1918,64 @@ mod tests {
             }]
         );
         let meta = scene.finish(&mut font);
-        assert_eq!(meta.atlas_updates.len(), 1, "测试引擎每次都给一条脏区");
+        assert_eq!(
+            meta.atlas_updates.len(),
+            0,
+            "脏区是消耗式协议，只能提交一次"
+        );
+    }
+
+    #[test]
+    fn atlas_delta_reset_discards_updates() {
+        let mut font = DirtyFont::new(
+            16,
+            true,
+            vec![DirtyRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            }],
+        );
+        let delta = AtlasDelta::commit(&mut font);
+        assert!(delta.reset);
+        assert_eq!(delta.size, 16);
+        assert!(delta.updates.is_empty(), "reset 帧的上传矩形必须为空");
+    }
+
+    #[test]
+    fn atlas_delta_normalizes_full_rect_and_filters_invalid_rects() {
+        let full = AtlasUpdate {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        };
+        let delta = AtlasDelta::from_parts(16, false, vec![full]);
+        assert!(delta.reset, "整张图集矩形必须归一化为 reset");
+        assert!(delta.updates.is_empty());
+
+        let valid = AtlasUpdate {
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+        };
+        let delta = AtlasDelta::from_parts(
+            16,
+            false,
+            vec![
+                valid,
+                AtlasUpdate { w: 0, ..valid },
+                AtlasUpdate { x: 14, ..valid },
+                AtlasUpdate {
+                    x: u32::MAX,
+                    ..valid
+                },
+            ],
+        );
+        assert!(!delta.reset);
+        assert_eq!(delta.updates, vec![valid], "非法矩形必须在 producer 侧过滤");
     }
 
     #[test]

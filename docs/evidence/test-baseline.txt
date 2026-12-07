@@ -835,4 +835,8 @@
 #   default cargo test --workspace --offline --no-fail-fast
 #     passed 2165, failed 0, ignored 97 / 266 targets
 #   evidence: target/test-workspace-0.12-pre.out.log
-2165
+# Measured at 2026-12-07 (0.13 M0: FocusError / AtlasDelta / zero-width / shaped Y):
+#   default cargo test --workspace
+#     passed 2179, failed 0, ignored 97 / 266 targets
+#   (+14 tests over 0.12; evidence: current worktree full run)
+2179

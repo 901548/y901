@@ -98,7 +98,7 @@ fn settle(tree: &mut UiTree) {
 #[test]
 fn typing_marks_only_the_input_locally() {
     let mut tree = demo_like_tree();
-    tree.set_focus(Some("username-in".to_string()));
+    let _ = tree.set_focus(Some("username-in".to_string()));
     settle(&mut tree);
 
     let input = tree.rect_of("username-in").expect("input rect");
@@ -133,7 +133,7 @@ fn typing_marks_only_the_input_locally() {
 #[test]
 fn consecutive_keystrokes_stay_local() {
     let mut tree = demo_like_tree();
-    tree.set_focus(Some("username-in".to_string()));
+    let _ = tree.set_focus(Some("username-in".to_string()));
     settle(&mut tree);
 
     let input = tree.rect_of("username-in").expect("input rect");
@@ -174,7 +174,7 @@ fn consecutive_keystrokes_stay_local() {
 #[test]
 fn fixed_width_input_stays_local_too() {
     let mut tree = demo_like_tree();
-    tree.set_focus(Some("port-in".to_string()));
+    let _ = tree.set_focus(Some("port-in".to_string()));
     settle(&mut tree);
 
     let input = tree.rect_of("port-in").expect("port rect");

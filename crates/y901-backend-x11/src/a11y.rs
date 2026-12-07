@@ -305,11 +305,11 @@ fn dispatch_a11y_request(tree: &mut UiTree, id: &str, request: ActionRequest) {
     };
     match y901_a11y::route_action(request.action, request.data.as_ref()) {
         Some(y901_a11y::A11yDispatch::Focus) => {
-            tree.set_focus(Some(target));
+            let _ = tree.set_focus(Some(target));
         }
         Some(y901_a11y::A11yDispatch::Blur) => {
             if tree.focus() == Some(target.as_str()) {
-                tree.set_focus(None);
+                let _ = tree.set_focus(None);
             }
         }
         Some(y901_a11y::A11yDispatch::Event(event)) => {

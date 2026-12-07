@@ -37,7 +37,7 @@ fn open_dialog_tree() -> UiTree {
     let root = Flex::column("root").push(Box::new(Button::new("trigger", "打开")));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 300.0), &Mono);
-    assert!(tree.set_focus(Some("trigger".to_string())));
+    assert!(tree.set_focus(Some("trigger".to_string())).is_ok());
     let anchor = tree.rect_of("trigger").expect("trigger rect");
     assert!(tree.open_modal_popup(Box::new(dialog), anchor));
     tree.layout(Size::new(400.0, 300.0), &Mono);

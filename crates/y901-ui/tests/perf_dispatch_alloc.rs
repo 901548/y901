@@ -250,7 +250,7 @@ fn hover_blank_area_allocs_per_event() {
 fn hover_with_focus_allocs_per_event() {
     let mut tree = UiTree::new(flat(100));
     tree.layout(Size::new(400.0, 400.0), &Mono);
-    assert!(tree.set_focus(Some("f50".to_string())));
+    assert!(tree.set_focus(Some("f50".to_string())).is_ok());
 
     let ev = UiEvent::MouseMove {
         pos: y901_ui::Pos::new(20.0, 20.0),

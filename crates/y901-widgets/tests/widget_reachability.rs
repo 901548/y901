@@ -170,7 +170,7 @@ fn tab_reaches_a_table() {
         children: vec![Box::new(table), Box::new(NumberInput::new("n", 0.0))],
     }));
     tree.layout(Size::new(300.0, 300.0), &Mono);
-    tree.set_focus(Some("host".into()));
+    let _ = tree.set_focus(Some("host".into()));
     // 从无焦点开始 Tab 一圈：Table 必须在焦点序列里。
     let mut seen_table = false;
     for _ in 0..4 {

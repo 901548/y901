@@ -34,7 +34,7 @@ fn tree() -> UiTree {
 #[test]
 fn same_id_set_focus_noop_after_reenable_keeps_number_input_editable() {
     let mut tree = tree();
-    assert!(tree.set_focus(Some("n".to_string())));
+    assert!(tree.set_focus(Some("n".to_string())).is_ok());
     assert_eq!(tree.focus(), Some("n"));
     {
         let input = tree.node_as_mut::<NumberInput>("n").unwrap();
@@ -63,7 +63,7 @@ fn same_id_set_focus_noop_after_reenable_keeps_number_input_editable() {
 
     // 关键路径：同 id set_focus 返回成功，但不会派发第二次 Focus(true)。
     assert!(
-        tree.set_focus(Some("n".to_string())),
+        tree.set_focus(Some("n".to_string())).is_ok(),
         "同 id set_focus 是合法 no-op"
     );
 
@@ -84,14 +84,14 @@ fn same_id_set_focus_noop_after_reenable_keeps_number_input_editable() {
 #[test]
 fn moving_focus_away_while_disabled_keeps_mirror_clear_on_reenable() {
     let mut tree = tree();
-    assert!(tree.set_focus(Some("n".to_string())));
+    assert!(tree.set_focus(Some("n".to_string())).is_ok());
     {
         let input = tree.node_as_mut::<NumberInput>("n").unwrap();
         input.set_disabled(true);
     }
 
     // 框架仍然可以把焦点移走；组件必须接收并清掉镜像。
-    assert!(tree.set_focus(None));
+    assert!(tree.set_focus(None).is_ok());
     {
         let input = tree.node_as_mut::<NumberInput>("n").unwrap();
         assert!(!Widget::semantics(input).focused);

@@ -1,0 +1,429 @@
+# Y901 0.13 开发路线图
+
+> 状态：M0 已完成，M1 待开工（2026-12-07）
+> 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
+> tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
+> 主题：**Product Performance & Application Shell**
+> 目标：从“控件齐全、平台可跑”推进到“应用团队可以依赖的桌面 GUI 底座”。
+
+## 0. 结论先行
+
+0.12 已经补齐复杂文本、原生弹层、开发者调试面、无障碍镜像和第一轮性能守卫。
+0.13 不应该继续按“再加一个控件”的方式扩张，而应解决三个会阻止应用长期使用的问题：
+
+1. **契约债会继续制造错误用法**：`set_focus` 只返回 `bool`、`Pending.dead` 可被外部
+   误写、`Frame.atlas_updates` 在不同后端语义不一致。
+2. **性能数字还没有变成持续门禁**：1080p、10k/50k 节点、图集压力和文本布局已有
+   单次基准或局部断言，但还没有统一的回归预算、分阶段报告和负向自检。
+3. **多窗口仍只是“并行起多个独立窗口”**：窗口只有启动时的序号，缺少稳定的
+   `WindowId`、运行期开关窗口、窗口级焦点/IME/弹层/DPI 所有权和统一应用会话。
+
+因此 0.13 的主线是：
+
+> **先清掉 API 与渲染契约债，再把性能变成会变红的门禁，最后用应用外壳、少量产品
+> 组件和一个只依赖公开 API 的参考应用证明框架真的能承载产品。**
+
+本文档是 0.13 的唯一当前计划。`docs/PLAN_0.12.0.md` 已完成，只保留为历史记录；
+0.12 的 M5 Web 实验项仍是默认关闭的可选切片，不进入 0.13 主线承诺。
+
+## 1. 起点与判定依据
+
+### 1.1 已确认基线
+
+| 项 | 0.12.0 发布树 |
+|---|---|
+| 测试 | Windows **2165 passed / 97 ignored / 266 targets**；`--include-ignored` **2262 passed** |
+| Linux | **2105 passed / 40 ignored / 266 targets**，15 步全 `EXIT_0`、`SKIP_COUNT=0` |
+| 测试清单 | **230 binaries / 2253 tests** |
+| 发布 | crates.io 12/12、docs.rs 12/12、独立 consumer、GitHub Release 全部通过 |
+| 平台 | Windows/D3D11 T1、Linux/X11 T2、Web/wasm T3 |
+| 像素基线 | `0xF7455CCE7781A864` @ `400x220` |
+| Web release 体积 | `www/pkg` 1,210,753 / 1,310,720 B；`www/pkg-webgl` 1,302,167 / 1,310,720 B |
+
+测试与发布证据以 `docs/evidence/` 下的 0.12 最终日志为准。本文不把旧版本数字、
+CI 的 `-SkipGpu` 结果或 Web 实验页结果当作 0.13 的验收证据。
+
+### 1.2 现有能力不是短板
+
+当前通用组件已经覆盖 Button、TextLabel、RichText、TextInput、TextArea、Checkbox、
+RadioGroup、Switch、Slider、NumberInput、ComboBox、Menu/MenuBar/ContextMenu、
+Dialog、Table、ListView、TreeView、Tabs、ScrollView、SplitView、Form/FormField、
+Image、Alert、Badge、EmptyState、ErrorState、ProgressBar、Skeleton、Spinner、
+Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明这些能力能组合成
+长期维护的应用。
+
+### 1.3 真实缺口
+
+| 缺口 | 0.12 现状 | 0.13 处置 |
+|---|---|---|
+| API 失败语义 | `UiTree::set_focus` 返回 `bool`，无法区分 NotFound / NotFocusable / Vetoed | M0 改为 `Result<(), FocusError>`，RPC 映射明确错误码 |
+| 图集契约 | D3D11 由 `TextEngine::sync_atlas()` 内部更新并忽略 `Frame.atlas_updates`，其他后端从 Frame 更新 | M0 统一“唯一图集更新来源”，用 parity 测试锁住 |
+| 公开可变状态 | `Pending.dead` 是 `pub`，调用方可误踢健康连接 | M0 改私有字段 + 只读访问器 + 测试专用构造 |
+| 零宽字符 | cell 路径跳过，文本绘制 `span.max(1)` 会推进一格 | M0/M1 统一宽度推进规则，保留防死循环保护 |
+| 垂直字形补偿 | `glyph_offset` 只处理水平居中 | M1 先审计真实字体，再补垂直补偿与像素回归 |
+| 性能回归 | 已有 1080p、布局、图集、分配基准，但分散在不同脚本/测试 | M1 建立统一 recurring budget、分阶段 JSON 和负向自检 |
+| 多窗口 | `run_many` 只能接收启动时的 `Vec<Options>`，窗口身份是索引，跨窗口无协调层 | M2 引入稳定 `WindowId` 与应用会话 API，支持运行期开/关窗口 |
+| WebGL 体积 | release 只剩约 8.5 KiB 余量 | M1 先瘦身，至少回收 64 KiB 后才允许新增 WebGL 代码 |
+| Web A11y | `web-editable-mirror` 是默认关闭实验，跨引擎真实 IME、跨引擎剪贴板和真人读屏走查仍缺 | 保持在 M5 边界外；0.13 不扩大 Web 产品承诺 |
+
+## 2. 0.13 发布目标
+
+0.13.0 只有在以下五类结果同时成立时才可发布：
+
+1. **API 可解释**：焦点失败、图集更新、零宽文本和窗口身份都有单一公开契约；
+2. **性能可回归**：1080p、10k/50k 节点、图集压力和 Web release 体积能在一条命令里
+   复跑，超过预算必须变红；
+3. **应用外壳可用**：同一进程可稳定创建、关闭和重建多个窗口，窗口间焦点、IME、
+   弹层和 DPI 不串；
+4. **产品组件有质量线**：新增组件必须同时具备键盘、语义、禁用态、主题、缩放、
+   示例和测试；
+5. **参考应用可交付**：一个只依赖 `y901` 公开 API 的多窗口应用能在 Windows、
+   Linux/X11 和 Web 单页路径上构建或运行，并进入发布证据。
+
+## 3. 里程碑
+
+### M0：契约清债与 API 收口（3–5 个开发日）
+
+目标：在加新功能前，先把会误导应用开发者的公开契约修好。M0 不与性能优化混在
+同一个提交里。
+
+#### 工作项
+
+- **焦点结果类型**
+  - 在 `y901-ui` 增加：
+    ```rust
+    pub enum FocusError {
+        NotFound,
+        NotFocusable,
+        Vetoed,
+    }
+    ```
+  - `UiTree::set_focus` 改为返回 `Result<(), FocusError>`；释放焦点
+    `set_focus(None)` 始终成功。
+  - 更新 Tab 遍历、模态聚焦、Form 校验聚焦、RPC `focus`、示例和全部测试调用点；
+    RPC 分别映射 404 / 400 / 409，不再统一输出 “focus vetoed”。
+  - 不保留“旧 bool API + 新 Result API”两套入口；在 `MIGRATION_0.13.md` 给出迁移片段。
+
+- **图集更新契约**
+  - 先写设计记录，明确字形光栅化、图集分配、脏区产生和图集上传的唯一所有者。
+  - 二选一后统一实现：`Frame.atlas_updates` 是唯一来源，或后端通过统一
+    `GlyphProvider` 获取更新；不能再让 D3D11 和 RecordingBackend 对同一帧报告不同
+    更新数量。
+  - D3D11、X11/GLES、Web/WebGL 和软后端都要在契约文档里标明自己走哪条路径。
+
+- **公开状态收口**
+  - `Pending.dead` 改为私有；增加只读 `is_dead()`。
+  - 测试需要构造断连时使用 `#[doc(hidden)] mark_dead_for_test()`，不暴露生产写入口。
+
+- **文字宽度与字形偏移**
+  - 定义 `advance_cells(char)` 的统一契约：零宽字符不推进格，但由独立循环上限
+    防止死循环；控制字符的兜底规则写进文档和测试。
+  - `place_cell`、`draw_text`、`measure_text` 和 shaped 路径共用该契约。
+  - `glyph_offset` 增加垂直方向审计；只有存在真实字体差异时才实现补偿，并加入
+    软渲染/D3D11 像素回归，不用“看起来更居中”代替测量。
+
+- **文档与流程**
+  - 新增 `docs/MIGRATION_0.13.md`。
+  - 清理 `HANDOFF.md` 中仍把 0.11 当当前基线的段落。
+  - 建立 GitHub milestone `0.13.0 — Product Performance & Application Shell`；
+    M0 每项契约债建一个 issue，完成标准写测试名和证据文件。
+
+#### 验收
+
+- 新增 `FocusError` 四条负向测试：不存在、不可聚焦、被 veto、同 id no-op；
+- 去掉 `FocusError` 分支或把 `Vetoed` 改成 `NotFound` 时测试必须红；
+- 同一帧 fixture 下，D3D11 与 RecordingBackend 的 atlas 更新数量和矩形一致；
+- 零宽/组合字符在 cell 与文本路径的推进结果一致，且有防死循环测试；
+- `cargo doc`、`missing_docs`、全 workspace 测试和架构门禁通过；
+- `HANDOFF.md`、`STATUS.md`、README 与 ROADMAP 都指向本计划。
+
+#### 完成情况（2026-12-07）
+
+- [x] `FocusError` + `set_focus -> Result`，迁移说明与 10 条焦点语义测试已落地。
+- [x] `AtlasDelta` 单一提交点；D3D11 原生路径与 `RenderBackend::present(Frame)`
+  共用 `sync_atlas` / `plan_atlas_upload`；RecordingBackend 对拍测试通过。
+- [x] 图集契约设计记录：[`design/glyph-atlas-contract.md`](design/glyph-atlas-contract.md)。
+- [x] 零宽推进统一：cell / measure / draw / shaped 均为 0 推进；终端组合字符
+  附着仍作为独立能力项。
+- [x] shaped `y_offset` 已从字体 Y-up 翻转为屏幕 Y-down；`glyph_top` 无需改动。
+- [x] `Pending.dead` 旧 TODO 已确认失效并归档为历史说明。
+- [x] 全量 Windows 复核 **2179 passed / 0 failed / 97 ignored / 266 targets**，
+  `--include-ignored` **2276 passed / 0 failed**；测试清单 **230 binaries /
+  2267 tests**，fmt / clippy / missing_docs / rustdoc / doc-links 均通过。
+
+### M1：渲染与缩放性能门禁（2–3 周）
+
+目标：把“某次跑得不错”变成“每次合并都能证明没有明显退化”。
+
+#### 工作项
+
+- **统一性能入口**
+  - 扩展 `scripts/perf-gate.ps1`，覆盖：
+    - 1080p full refresh / partial dirty / static frame；
+    - 10k 与 50k 节点首次布局、增量布局、命中测试、焦点遍历；
+    - shaped/bidi 文本测量与大文本控件；
+    - 图集压力、热集重光栅化、上传次数；
+    - Web release wasm 体积（WebGL 包必须单独列预算）。
+  - 输出人类可读摘要和稳定 JSON；网络/依赖错误必须与性能退化分开报告。
+  - 预算不是跨机器跑分承诺：T1 在固定基线机上使用绝对 p95 预算，CI 使用同一
+    机器类别和连续三轮稳定性检查；其他机器允许 `-NoEnforce` 只取数字，但不能
+    冒充发布证据。
+  - 每个强制阈值配套一个 `SelfTest`，故意把预算调低时脚本必须非零退出。
+
+- **分阶段统计**
+  - 统一 `RenderStats` 的事件翻译、布局、语义、命令生成、后端提交、图集上传、
+    present 和总 wall 字段。
+  - 无法测量的阶段明确写 `unavailable`，不得把 `present` 返回当成 DWM 合成完成。
+  - `Y901_PROFILE`、桌面调试快照和 Web debug 继续共用同一 schema。
+
+- **真实优化**
+  - 合并重复图集脏区，避免同一字形在一帧内重复光栅化/上传。
+  - 检查 partial frame 的 damage 合并、裁剪和重复 clear，禁止退回整屏刷新。
+  - 对 10k/50k 节点树的布局缓存、焦点收集、语义快照和命中测试做复杂度守卫，
+    禁止 O(n²) 回归。
+  - 以测量结果决定是否优化；不为“性能”重写稳定渲染器。
+
+- **Web 体积**
+  - 在新增 WebGL 能力前先回收至少 64 KiB：目标
+    `www/pkg-webgl <= 1,245,184 B`，并保留可解释的 headroom。
+  - 记录瘦身来源（启用特性、重复代码、调试字符串、未用绑定、wasm-opt 参数），
+    不以删除必要诊断能力换体积。
+  - 默认 `www/pkg`、`pkg-a11y`、`pkg-shaping` 各自继续保留独立预算。
+
+#### 验收
+
+- `perf-gate.ps1` 连续三轮通过，且三次 p95 波动在约定范围内；
+- 10k/50k 节点布局、命中、焦点和语义操作有独立预算，不再是单次打印；
+- D3D11 partial/full/static 三场景都有分阶段 JSON；
+- 默认路径像素哈希保持不变；任何有意变化必须附 diff 图和说明；
+- WebGL release 包至少回收 64 KiB，否则 M1 不算完成；
+- 性能门禁的负向自检失败路径有日志，不允许“0 tests PASS”。
+
+### M2：桌面应用外壳与多窗口会话（3–4 周）
+
+目标：把“能并行打开几个窗口”升级为“应用可以管理窗口生命周期”。
+
+#### 契约设计
+
+在 `y901-runtime` 定义平台无关身份，在 `y901-shell` 做组合层：
+
+```rust
+pub struct WindowId(u64);
+
+pub enum WindowRequest {
+    Open(Options),
+    Close(WindowId),
+    Focus(WindowId),
+    Quit,
+}
+```
+
+具体命名可在设计评审中调整，但必须满足：
+
+- `WindowId` 在应用会话内稳定、不复用；索引 `usize` 只作为内部工厂顺序，不再作为
+  公开身份；
+- 应用会话只拥有窗口生命周期、路由和错误，不托管业务共享状态；
+- 每个窗口仍拥有自己的 `Host` 和 `UiTree`，跨窗口业务通信由应用层显式定义；
+- Web 保持单 page/canvas，多窗口请求返回明确的 unsupported 错误；
+- 平台句柄（HWND/XID/canvas）不泄漏到 `WindowId` 或组件 API。
+
+#### 工作项
+
+- 支持运行期打开、关闭和重建窗口，不再要求启动时一次性给出完整 `Vec<Options>`。
+- 每个窗口的焦点、IME 上下文、原生弹层栈、剪贴板、指针捕获和 DPI 状态独立；
+  关闭一个窗口不得关闭其他窗口的 IME、弹层或事件队列。
+- Windows：
+  - 覆盖每显示器 DPI 变化、跨显示器移动、窗口重建和原生弹层 owner 更新；
+  - 验证同一进程内跨窗口拖放；如果平台语义只能做到进程内 payload，必须明确写出
+    限制，不伪装成系统级拖放。
+- X11：
+  - 覆盖运行期建窗/关窗、多层弹层 owner、键盘/指针 grab 回收和窗口销毁；
+  - 多窗口 DPI 仍以 X11 可用信息为准，不虚构每显示器 DPI。
+- `multi_window` 示例重写为应用会话示例，至少包含三个窗口、一个偏好窗口、
+  一个可关闭的检查器，以及运行期新建/关闭窗口。
+
+#### 验收
+
+- Win32 真窗口测试：打开 3 个窗口，关闭中间窗口，再新建第 4 个，焦点和 IME
+  不串；原生弹层不跨 owner 存活；
+- Xvfb 真 X 服务器测试：同样流程 20 次开关循环，无 XID、grab、线程或事件队列泄漏；
+- 移动窗口到不同 DPI 显示器后，布局、字形尺寸、命中区域和像素尺寸一致更新；
+- 关闭最后窗口会按现有会话结束协议退出，不留下悬挂线程；
+- Web 对多窗口 API 明确返回 unsupported，不允许静默串成单窗口；
+- 参考应用可以在不直接依赖平台 backend 的情况下管理窗口。
+
+### M3：高价值产品组件（2–3 周）
+
+目标：只补参考应用真正需要的组件，并建立统一质量线。0.13 不追求组件数量。
+
+| 组件/能力 | 价值 | 最低验收 |
+|---|---|---|
+| `CommandPalette` | 桌面应用统一命令入口 | 键盘打开/关闭、过滤、上下选择、Enter 执行、无结果态、ARIA/语义、焦点归还 |
+| `Toast` / 通知队列 | 非阻塞反馈 | 队列上限、超时、手动关闭、动作按钮、屏幕阅读器 live region、无泄漏定时器 |
+| `DatePicker` | 表单常见缺口 | 日期值、最小/最大、键盘日历导航、禁用态、无效态、格式解析边界、日历语义 |
+| `Table` 可编辑单元格 | 数据应用核心能力 | 进入/提交/取消、校验失败保留编辑、Tab 移动、IME 安全、虚拟滚动下状态不丢 |
+
+可选拉伸项（不阻塞 0.13 发布）：`Accordion`、简单 `DockLayout` 或应用状态栏。
+若拉伸项会迫使 `tree.rs`、`Table` 或焦点契约大改，直接移到 0.14。
+
+#### 统一组件质量线
+
+任何新增组件必须同时满足：
+
+- 只依赖 `y901-core` / `y901-ui` 的公开 API；
+- 有明确的状态机和 `Command`/事件出口，不藏业务逻辑；
+- 鼠标、键盘、无障碍动作走同一个状态变化路径；
+- 支持禁用、只读（适用时）、主题、缩放和窄宽度布局；
+- 有单元测试、交互测试、像素或无图布局断言、示例和文档；
+- Web 页面至少验证 ARIA 语义；桌面至少验证 AccessKit 语义；
+- 新增公开 API 有 rustdoc 示例，`missing_docs` 为 0。
+
+#### 验收
+
+- 四个主组件均进入 `y901-widgets` 与 `y901::widgets`，并有一个可运行示例；
+- 组件矩阵测试覆盖键盘、禁用态、缩放和主题切换；
+- 表单校验失败时，`DatePicker` 和可编辑 Table 单元格不会丢用户输入；
+- 新组件不改变默认 `y901` 依赖图，不引入 extras、平台后端或 C/C++ 依赖；
+- 参考应用实际使用四个主组件，不允许“组件做完了但产品不用”。
+
+### M4：参考应用、文档与 0.13 发布（1–2 周）
+
+目标：用真正的应用证明框架，而不是用更多示例证明示例。
+
+#### 参考应用
+
+新增 `examples/workbench`（名称可调整），只通过 `y901` 门面使用公开 API：
+
+- 三个顶层窗口：主工作区、检查器、偏好设置；
+- `CommandPalette` 统一执行打开/关闭窗口、切换主题、打开偏好；
+- 可编辑 Table 展示并修改小型数据集；
+- Toast 反馈保存成功/失败；
+- `DatePicker` 和 Form 校验组成一个编辑对话框；
+- Windows 和 Linux 使用同一业务代码，Web 提供单窗口降级版本；
+- 不直接使用 `y901-internal`、`pub(crate)` 或测试钩子绕过公开 API。
+
+#### 文档
+
+- `QUICKSTART.md` 增加“从模板到三窗口应用”的下一跳；
+- `FRAMEWORK.md` / `FRAMEWORK_GUIDE.md` 增加窗口会话、性能诊断和组件质量线；
+- `WASM.md` 更新单窗口边界与 Web 体积预算；
+- 新增 `MIGRATION_0.13.md`，至少覆盖 `set_focus`、窗口身份和图集后端契约；
+- `PLAN_0.12.0.md` 在文档入口标为已完成，不再作为当前待办；
+- 发布说明明确 0.13 的 breaking changes 和没有承诺的 Web/M5 能力。
+
+#### 发布门禁
+
+- Windows 严格 `GATE OK`，Linux 15 步全绿，Web 严格 smoke PASS；
+- 0.13 性能门禁连续三轮通过并归档；
+- 12/12 crate 打包、版本一致、MSRV、零 C 依赖、cargo deny 和 semver-checks
+  （基线 `v0.12.0`）通过；
+- 独立 consumer 从 registry 构建参考应用最小骨架；
+- docs.rs 12/12、GitHub Release、annotated tag `v0.13.0` 完成；
+- `v0.12.0` tag 不动、不重发 0.12.0。
+
+## 4. 依赖与合并顺序
+
+```text
+M0 契约清债
+  ├── M1 性能门禁与图集优化
+  ├── M2 窗口身份与会话契约
+  │     └── M3 组件（消费统一焦点/窗口语义）
+  └─────────────── M4 参考应用与发布
+```
+
+- M0 完成前，不合并新的公开窗口 API。
+- M1 的图集契约必须先定，再做 D3D11 性能优化；否则很容易把错误抽象优化得更快。
+- M2 先冻结 `WindowId` / `WindowRequest` 契约，再改 Win32/X11 实现。
+- M3 可以并行开发视觉与状态机，但接入窗口会话前必须等 M2 契约冻结。
+- M4 只使用公开 API；发现必须靠内部 API 才能完成，说明契约还没收口，应回到 M2。
+
+建议分支前缀：
+
+```text
+codex/0.13-m0-contracts
+codex/0.13-m1-perf
+codex/0.13-m2-session
+codex/0.13-m3-components
+codex/0.13-m4-workbench
+```
+
+每个分支只做自己的写集；契约文件（`y901-ui/src/tree.rs`、`y901-runtime/src/lib.rs`）
+由对应席位主写，其他席位只提交审查意见，避免并行冲突。
+
+## 5. 六人并行分工
+
+| 席位 | 责任 | 主写集 | 首个交付 |
+|---|---|---|---|
+| S1 UI 内核 | 焦点、窗口无关树语义、API 迁移 | `crates/y901-ui/src/tree.rs`、`widget.rs`、`tests/set_focus_*` | `FocusError` + 全调用点迁移 |
+| S2 渲染/性能 | 图集契约、字形偏移、性能预算 | `crates/y901-render/src/{gpu,atlas,text}/`、`scripts/perf-*` | atlas parity + 三轮基准 |
+| S3 组件 | 四个产品组件与质量线 | `crates/y901-widgets/src/`、对应 tests/examples | `CommandPalette` + `Toast` |
+| S4 运行期/应用壳 | `WindowId`、窗口会话、参考应用骨架 | `crates/y901-runtime/src/lib.rs`、`crates/y901-shell/src/`、`examples/workbench/` | 运行期开/关窗口契约 |
+| S5 Windows 后端 | 真窗口生命周期、DPI、弹层 owner | `crates/y901-backend-win32/` | 三窗口/DPI/UIA smoke |
+| S6 X11 + Web + 验证 | X11 生命周期、Web 单窗口、跨平台门禁 | `crates/y901-backend-x11/`、`crates/y901-backend-web/`、`scripts/`、`docs/` | Xvfb 20 次循环 + Web 边界 |
+
+主代理只负责契约评审、任务拆分、冲突合并、证据审查和发布，不把关键路径全部
+收回自己写。每个席位提交前必须给出：
+
+- 修改了哪些公开契约；
+- 哪个测试在去掉修复后会变红；
+- 哪份证据能复跑；
+- 是否改变默认依赖图、像素哈希或 wasm 体积。
+
+## 6. Sprint 0：开工前 3 天
+
+1. 在 GitHub 创建 `0.13.0` milestone，并为 M0 的四项债务、M1 的性能门禁、
+   M2 的窗口会话和 M3 的四个组件建立 issue。
+2. 把本计划挂到 `HANDOFF.md`、`STATUS.md`、`README.md`、`README.zh-CN.md` 和
+   `ROADMAP.md`，确认没有文档链接 404。
+3. 录制 0.12 基线：Windows 三项性能脚本、Linux 快速门禁、WebGL release 体积；
+   所有日志写入 `docs/evidence/performance/`，标明 HEAD 和脏树状态。
+4. 为 `FocusError`、atlas parity、零宽字符写失败测试；先红后绿。
+5. 写两页设计记录：`docs/design/glyph-atlas-contract.md` 和
+   `docs/design/window-session-contract.md`。
+6. 复盘一次“去掉修复就变红”的负向自检，确认性能门禁不会假绿。
+
+## 7. 风险与应对
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| `FocusError` 改动面大 | 大量测试和下游代码编译失败 | 0.13 minor 统一迁移；提供 `MIGRATION_0.13.md`；RPC 错误码先冻结 |
+| 动态多窗口破坏线程生命周期 | 关窗后残留 IME、grab、线程或句柄 | 先做 20 次开关循环压力测试；每窗口所有权表可查询 |
+| 性能门禁在共享 CI 抖动 | 假红导致团队忽略门禁 | 固定基线机做绝对预算；CI 只做结构/稳定性检查；网络错误单独分类 |
+| WebGL 体积已近上限 | 新 Web 代码无法发布 | M1 先回收 64 KiB；WebGL 新增默认关闭并有独立预算 |
+| 组件范围膨胀 | 0.13 延期且主线失焦 | 只做四个主组件；Accordion/DockLayout 仅拉伸，不阻塞发布 |
+| 多窗口 DPI/X11 差异 | 测试结论不可移植 | Windows 做真实每显示器 DPI；X11 只报告可用信息，不伪造 |
+| Web 无障碍被误当桌面同等能力 | 产品承诺失真 | Web 继续 Tier 3；实验镜像默认关闭；跨引擎 IME/真人走查不混写 |
+| 零 C 约束被性能/组件需求突破 | 破坏项目核心卖点 | 架构门禁和 `no_c_deps` 测试继续阻断；必要时自研纯 Rust 实现 |
+
+## 8. 明确不做
+
+- 不做 macOS、Wayland、Safari 或 iOS/Android 后端；
+- 不做动态插件 ABI、进程级插件热加载或跨语言 ABI；
+- 不把 Web 追平桌面，不把实验性可编辑镜像设为默认；
+- 不把 CPU 软光栅包装成所有场景 60fps；软渲染只承诺可测帧预算；
+- 不在 0.13 重写整个渲染器、文本管线或控件树；
+- 不为了组件数量添加没有参考应用场景的控件；
+- 不把 `y901-extras` / 终端能力回流到默认依赖图；
+- 不移动 `v0.12.0` tag，不重发任何已发布版本。
+
+## 9. 相关文档
+
+- [0.12 发布说明](RELEASE_NOTES_v0.12.0.md)
+- [0.12 已完成计划](PLAN_0.12.0.md)
+- [架构分块与依赖白名单](ARCHITECTURE_BLOCKS.md)
+- [性能现状与测量方法](PERFORMANCE.md)
+- [框架与组件开发指南](FRAMEWORK_GUIDE.md)
+- [Web 后端边界](WASM.md)
+- [平台支持矩阵](PLATFORMS.md)
+- [发布流程](CRATES_IO.md)
+
+## 10. 完成定义
+
+0.13.0 完成必须同时满足：
+
+- M0、M1、M2、M3 的验收项全部勾选，M4 发布证据归档；
+- Windows、Linux、Web 的行为边界与 0.13 文档一致，没有“测试通过但能力未接线”；
+- 参考应用只依赖公开 `y901` API，并在三个平台走通对应路径；
+- 性能门禁能复跑、能变红、能区分网络问题；
+- 12/12 crate 发布与下游 consumer 验证通过；
+- `HANDOFF.md` / `STATUS.md` 的当前版本、tag、CI、测试数字和证据路径一致。

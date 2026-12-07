@@ -62,8 +62,8 @@ pub use font_engine::{
     GlyphGeometry, Line, MyFontEngine,
 };
 pub use gpu::{
-    instances_as_bytes, AtlasUpdate, GpuBatch, GpuCanvas, GpuFrameMeta, GpuInstance, GpuScene,
-    ImageUpload, GLSL_SCENE_FRAGMENT, GLSL_SCENE_VERTEX,
+    instances_as_bytes, AtlasDelta, AtlasUpdate, GpuBatch, GpuCanvas, GpuFrameMeta, GpuInstance,
+    GpuScene, ImageUpload, GLSL_SCENE_FRAGMENT, GLSL_SCENE_VERTEX,
 };
 pub use soft::SoftBackend;
 pub use text::{GlyphKey, ShapedGlyph, ShapedRun};

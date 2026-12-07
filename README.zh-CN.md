@@ -216,7 +216,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 2165 passed / 0 failed / 97 ignored（266 个测试目标）
+cargo test --workspace                     # 2179 passed / 0 failed / 97 ignored（266 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
@@ -229,7 +229,8 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：历史路线图与长期能力方向
-- [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：当前 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）
+- [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md)：当前 0.13 开发计划（契约清债 / 性能门禁 / 桌面应用外壳 / 产品组件 / 参考应用）
+- [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：已完成的 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）
 - [docs/RELEASE_NOTES_v0.12.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md)：0.12.0 发布说明
 - [docs/RELEASE_NOTES_v0.11.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md)：0.11.0 发布说明
 - [docs/RELEASE_NOTES_v0.10.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md)：0.10.0 发布说明

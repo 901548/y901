@@ -623,7 +623,7 @@ mod tests {
 
         let mut tree = UiTree::new(Box::new(bar()));
         tree.layout(Size::new(400.0, 300.0), &Metrics);
-        assert!(tree.set_focus(Some("bar".to_string())));
+        assert!(tree.set_focus(Some("bar".to_string())).is_ok());
 
         assert_eq!(
             tree.dispatch(&UiEvent::Key {

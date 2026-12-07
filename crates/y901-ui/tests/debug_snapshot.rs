@@ -231,7 +231,7 @@ fn empty_tree_snapshot_is_parseable_and_stable() {
 fn dirty_focus_hover_and_generation_are_not_mutated_by_snapshot() {
     let mut tree = tree(Node::make("root", VIEWPORT, Vec::new(), true, 0));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("root".to_string())));
+    assert!(tree.set_focus(Some("root".to_string())).is_ok());
     tree.dispatch(&UiEvent::MouseMove {
         pos: Pos::new(4.0, 5.0),
     });

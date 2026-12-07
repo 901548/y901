@@ -144,7 +144,7 @@ fn button_style_injection_draws_gradient_and_focus_ring() {
 
     // 给焦点后再渲染：必须出现焦点描边（stroke_round_rect）
     let calls2 = Calls::new();
-    tree.set_focus(Some("btn".to_string()));
+    let _ = tree.set_focus(Some("btn".to_string()));
     let _ = tree.dispatch(&UiEvent::Focus(true));
     // `set_focus` 可能已经把 Focus 事件发过了（第二次会返回 Ignored）；
     // 渲染是按脏区剪枝的，所以这里必须显式标脏才能触发重绘。

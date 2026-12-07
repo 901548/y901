@@ -246,7 +246,7 @@ fn scrolled_table_does_not_export_rows_outside_itself() {
     }
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
     tree.layout(Size::new(300.0, 120.0), &Mono);
-    tree.set_focus(Some("w".to_string()));
+    let _ = tree.set_focus(Some("w".to_string()));
 
     // 一路滚到底
     for _ in 0..20 {

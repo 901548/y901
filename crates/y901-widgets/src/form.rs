@@ -299,7 +299,10 @@ impl Form {
             let Some(target) = target else {
                 continue;
             };
-            return tree.set_focus(Some(target.clone())).then_some(target);
+            return tree
+                .set_focus(Some(target.clone()))
+                .is_ok()
+                .then_some(target);
         }
         None
     }

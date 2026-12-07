@@ -60,7 +60,7 @@ fn focused_input() -> UiTree {
     let root = Flex::column("root").push(Box::new(TextInput::new("kb-in")));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 100.0), &Mono);
-    tree.set_focus(Some("kb-in".to_string()));
+    let _ = tree.set_focus(Some("kb-in".to_string()));
     // 让框架把 `Focus(true)` 投递给控件（focused 标志由事件驱动，不是自己设的）
     tree.dispatch(&UiEvent::Focus(true));
     tree.layout(Size::new(400.0, 100.0), &Mono);
@@ -176,9 +176,9 @@ fn backspace_survives_focus_loss_and_regain() {
     type_text(&mut tree, "abc");
 
     // 焦点切走（点别处）再回来：控件必须重新收到 Focus(true) 才继续处理按键
-    tree.set_focus(None);
+    let _ = tree.set_focus(None);
     tree.dispatch(&UiEvent::Focus(false));
-    tree.set_focus(Some("kb-in".to_string()));
+    let _ = tree.set_focus(Some("kb-in".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
 
     press(&mut tree, y901_ui::Key::Backspace);

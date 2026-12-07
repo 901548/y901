@@ -61,7 +61,7 @@ fn input_tree(initial: &str) -> UiTree {
     let root = Flex::column("root").push(Box::new(TextInput::new("ed").with_text(initial)));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 120.0), &Mono);
-    tree.set_focus(Some("ed".to_string()));
+    let _ = tree.set_focus(Some("ed".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     tree.layout(Size::new(400.0, 120.0), &Mono);
     tree.render(&mut Null);
@@ -72,7 +72,7 @@ fn area_tree(initial: &str) -> UiTree {
     let root = Flex::column("root").push(Box::new(TextArea::new("ed").with_text(initial)));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 120.0), &Mono);
-    tree.set_focus(Some("ed".to_string()));
+    let _ = tree.set_focus(Some("ed".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     tree.layout(Size::new(400.0, 120.0), &Mono);
     tree.render(&mut Null);

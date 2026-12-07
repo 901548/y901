@@ -51,7 +51,7 @@ fn build_window(i: usize) -> UiTree {
                 .flex_item(FlexItem::height(28.0)),
         ));
     let mut tree = UiTree::new(Box::new(root));
-    tree.set_focus(Some("title".to_string()));
+    let _ = tree.set_focus(Some("title".to_string()));
     tree
 }
 

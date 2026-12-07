@@ -1530,7 +1530,7 @@ fn native_popup_keyboard_focus_and_ime_route_to_owner() {
     );
 
     // 同一表面仍在，但树把焦点交还 Main：只释放 OS 焦点，不销毁弹层。
-    assert!(tree.set_focus(None));
+    assert!(tree.set_focus(None).is_ok());
     tree.invalidate_all();
     window.render(&mut tree);
     assert_eq!(
@@ -1551,7 +1551,7 @@ fn native_popup_keyboard_focus_and_ime_route_to_owner() {
         "释放键盘焦点后必须恢复 WS_EX_NOACTIVATE"
     );
 
-    assert!(tree.set_focus(Some("focus-menu".into())));
+    assert!(tree.set_focus(Some("focus-menu".into())).is_ok());
     tree.invalidate_all();
     window.render(&mut tree);
     assert_eq!(
@@ -1847,7 +1847,7 @@ fn native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready() {
     ));
     window.resize(&mut tree);
     tree.invalidate_all();
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     tree.dispatch(&UiEvent::Compose("主".into()));
     let main_rect = tree.rect_of("main.ime").expect("主输入框矩形");
     let expected = (

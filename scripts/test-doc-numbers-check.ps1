@@ -68,6 +68,25 @@ $snapshotPassed = $snapshotNumbers['passed']
 $snapshotIgnored = $snapshotNumbers['ignored']
 $snapshotTargets = $snapshotNumbers['targets']
 
+$snapshot012Path = Join-Path $root 'docs\evidence\numbers-v0.12.0-release-snapshot.txt'
+$snapshot012 = @{}
+if (Test-Path $snapshot012Path) {
+    foreach ($line in [System.IO.File]::ReadAllLines($snapshot012Path, [System.Text.UTF8Encoding]::new($false))) {
+        if ($line -match '^\s*([a-z_]+)\s*=\s*(-?\d+)\s*$') {
+            $snapshot012[$matches[1]] = [int]$matches[2]
+        }
+    }
+}
+foreach ($k in @('passed', 'ignored', 'include_ignored')) {
+    if (-not $snapshot012.ContainsKey($k)) {
+        Write-Host "[mutate] FAIL: 0.12 发布快照缺少 $k"
+        exit 1
+    }
+}
+$snapshot012Passed = $snapshot012['passed']
+$snapshot012Ignored = $snapshot012['ignored']
+$snapshot012Include = $snapshot012['include_ignored']
+
 function Invoke-Check {
     $out = & powershell -NoProfile -File $sync -Check 2>&1 | Out-String
     return @{ Code = $LASTEXITCODE; Out = $out }
@@ -83,7 +102,8 @@ $cases = @(
     @{ File = 'docs\FRAMEWORK.md'; Old = "$passed 项通过、$ignored 项忽略（$targets 个测试目标）"; New = "$passed 项通过、$ignored 项忽略（$($targets - 1) 个测试目标）"; Label = 'FRAMEWORK 目标数漂移' },
     @{ File = 'docs\HANDOFF.md'; Old = "| Windows 测试 | **$passed passed / 0 failed / $ignored ignored / $targets targets**"; New = "| Windows 测试 | **$($passed - 1) passed / 0 failed / $ignored ignored / $targets targets**"; Label = 'HANDOFF 当前 Windows 计数漂移' },
     @{ File = 'docs\HANDOFF.md'; Old = "最终记录为 **$linuxPassed passed / $linuxIgnored ignored / $linuxTargets targets**"; New = "最终记录为 **$($linuxPassed - 1) passed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'HANDOFF 当前 Linux 计数漂移' },
-    @{ File = 'docs\PLAN_0.12.0.md'; Old = "``--include-ignored`` $includePassed passed"; New = "``--include-ignored`` $($includePassed - 1) passed"; Label = 'PLAN 当前 include-ignored 计数漂移' },
+    @{ File = 'docs\PLAN_0.12.0.md'; Old = "0.12.0 发布树归档快照（默认 $snapshot012Passed passed / $snapshot012Ignored ignored"; New = "0.12.0 发布树归档快照（默认 $($snapshot012Passed - 1) passed / $snapshot012Ignored ignored"; Label = 'PLAN 0.12 发布快照 Windows 计数漂移' },
+    @{ File = 'docs\PLAN_0.12.0.md'; Old = "``--include-ignored`` $snapshot012Include passed"; New = "``--include-ignored`` $($snapshot012Include - 1) passed"; Label = 'PLAN 0.12 发布快照 include-ignored 漂移' },
     @{ File = 'docs\RELEASE_NOTES_v0.11.0.md'; Old = "0.11 发布快照（历史）：$snapshotPassed passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; New = "0.11 发布快照（历史）：$($snapshotPassed - 1) passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; Label = '0.11 发布快照被漂移' },
     # 反自伤：这两类"脚本改坏文档"的指纹必须被抓到（A-2）。
     @{ File = 'README.zh-CN.md'; Old = '基线 0xF7455CCE7781A864'; New = "基线 **$passed**xF7455CCE7781A864"; Label = '十六进制基线被当成计数（0x 被吃）' },

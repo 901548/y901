@@ -993,7 +993,7 @@ mod tests {
             )),
         ));
         tree.layout(Size::new(400.0, 300.0), &Metrics);
-        assert!(tree.set_focus(Some("c".to_string())));
+        assert!(tree.set_focus(Some("c".to_string())).is_ok());
 
         assert_eq!(
             tree.dispatch(&key(y901_ui::Key::Enter)),

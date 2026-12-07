@@ -1,12 +1,12 @@
 //! `UiTree::set_focus` 的语义条件。
 //!
-//! 返回 `true` 当且仅当：节点存在 + 在 Modal 作用域内 + 路径全 open +
-//! 目标 focusable 且未禁用。与 `rebuild_indices` / `render_pass` / `cursor_at` /
-//! `rebuild_focus_order` 的 `is_open` 跳过保持一致。
+//! 返回 `Ok(())` 当且仅当：节点存在 + 在 Modal 作用域内 + 路径全 open +
+//! 目标 focusable 且未禁用。失败原因由 `FocusError` 区分，且与 `rebuild_indices` /
+//! `render_pass` / `cursor_at` / `rebuild_focus_order` 的 `is_open` 跳过保持一致。
 
 use y901_ui::{
-    Constraints, EventCtx, EventResult, Flex, FlexItem, Rect, RenderCtx, Semantics, Size,
-    TextMetrics, TextStyle, UiTree, Widget,
+    Constraints, EventCtx, EventResult, Flex, FlexItem, FocusError, Rect, RenderCtx, Semantics,
+    Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
 };
 use y901_widgets::{Button, Dialog, TextInput};
 
@@ -62,6 +62,49 @@ impl Widget for Plain {
     }
 }
 
+struct VetoBlur {
+    id: &'static str,
+    rect: Rect,
+}
+
+impl Widget for VetoBlur {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn measure(
+        &mut self,
+        _m: &dyn TextMetrics,
+        c: Constraints,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        c.constrain(Size::new(c.max.w, 20.0))
+    }
+    fn arrange(
+        &mut self,
+        r: Rect,
+        _m: &dyn TextMetrics,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) {
+        self.rect = r;
+    }
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+    fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if matches!(event, UiEvent::Focus(false)) {
+            ctx.veto_focus();
+        }
+        EventResult::Ignored
+    }
+    fn render(&mut self, _c: &mut dyn RenderCtx) {}
+    fn semantics(&self) -> Semantics {
+        Semantics::default()
+    }
+    fn focusable(&self) -> bool {
+        true
+    }
+}
+
 fn tree_with_dialog(open: bool) -> UiTree {
     let mut dlg = Dialog::new("dlg", "Rename");
     dlg.push_child(Box::new(
@@ -84,16 +127,20 @@ fn set_focus_rejects_closed_dialog_input() {
     let mut tree = tree_with_dialog(false);
     assert_eq!(tree.focus(), None, "前置：无焦点");
 
-    let ok = tree.set_focus(Some("i1".to_string()));
-    assert!(!ok, "关闭的 Dialog 内部节点不可聚焦");
+    let result = tree.set_focus(Some("i1".to_string()));
+    assert_eq!(
+        result,
+        Err(FocusError::NotFocusable),
+        "关闭的 Dialog 内部节点不可聚焦"
+    );
     assert_eq!(tree.focus(), None, "拒绝后焦点不能改变");
 }
 
 #[test]
 fn set_focus_accepts_open_dialog_input() {
     let mut tree = tree_with_dialog(true);
-    let ok = tree.set_focus(Some("i1".to_string()));
-    assert!(ok, "打开的 Dialog 内部节点应可聚焦");
+    let result = tree.set_focus(Some("i1".to_string()));
+    assert_eq!(result, Ok(()), "打开的 Dialog 内部节点应可聚焦");
     assert_eq!(tree.focus(), Some("i1"));
 }
 
@@ -106,8 +153,12 @@ fn set_focus_rejects_non_focusable() {
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 300.0), &Mono);
 
-    let ok = tree.set_focus(Some("plain".to_string()));
-    assert!(!ok, "focusable()==false 的节点不可聚焦");
+    let result = tree.set_focus(Some("plain".to_string()));
+    assert_eq!(
+        result,
+        Err(FocusError::NotFocusable),
+        "focusable()==false 的节点不可聚焦"
+    );
     assert_eq!(tree.focus(), None);
 }
 
@@ -121,9 +172,54 @@ fn set_focus_rejects_disabled() {
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 300.0), &Mono);
 
-    let ok = tree.set_focus(Some("i1".to_string()));
-    assert!(!ok, "禁用节点不可聚焦");
+    let result = tree.set_focus(Some("i1".to_string()));
+    assert_eq!(result, Err(FocusError::NotFocusable), "禁用节点不可聚焦");
     assert_eq!(tree.focus(), None);
+}
+
+#[test]
+fn set_focus_unknown_id_is_not_found() {
+    let mut tree = tree_with_dialog(true);
+    let previous = tree.focus().map(str::to_string);
+    assert_eq!(
+        tree.set_focus(Some("missing".to_string())),
+        Err(FocusError::NotFound)
+    );
+    assert_eq!(tree.focus().map(str::to_string), previous);
+}
+
+#[test]
+fn same_id_set_focus_is_ok_noop() {
+    let mut tree = tree_with_dialog(true);
+    assert_eq!(tree.set_focus(Some("i1".to_string())), Ok(()));
+    assert_eq!(tree.set_focus(Some("i1".to_string())), Ok(()));
+    assert_eq!(tree.focus(), Some("i1"));
+}
+
+#[test]
+fn clearing_focus_without_current_focus_is_ok() {
+    let mut tree = tree_with_dialog(true);
+    assert_eq!(tree.set_focus(None), Ok(()));
+    assert_eq!(tree.focus(), None);
+}
+
+#[test]
+fn focus_veto_reports_vetoed_and_preserves_old_target() {
+    let root = Flex::column("root")
+        .push(Box::new(VetoBlur {
+            id: "guard",
+            rect: Rect::ZERO,
+        }))
+        .push(Box::new(Button::new("btn", "OK")));
+    let mut tree = UiTree::new(Box::new(root));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+
+    assert_eq!(tree.set_focus(Some("guard".to_string())), Ok(()));
+    assert_eq!(
+        tree.set_focus(Some("btn".to_string())),
+        Err(FocusError::Vetoed)
+    );
+    assert_eq!(tree.focus(), Some("guard"));
 }
 
 // ---------- 回归 ----------
@@ -137,8 +233,8 @@ fn initial_focus_before_layout_works() {
     ));
     let mut tree = UiTree::new(Box::new(root));
 
-    let ok = tree.set_focus(Some("title".to_string()));
-    assert!(ok, "首次 layout 之前的初始聚焦必须成功");
+    let result = tree.set_focus(Some("title".to_string()));
+    assert_eq!(result, Ok(()), "首次 layout 之前的初始聚焦必须成功");
     assert_eq!(tree.focus(), Some("title"));
 
     // 之后 layout 不应把焦点弄丢
@@ -175,7 +271,7 @@ fn modal_focus_after_open_works() {
         "打开 Modal 后焦点必须进入其子树，实际 {focus:?}"
     );
     // 再显式设一次，必须成功
-    let ok = tree.set_focus(Some("i1".to_string()));
-    assert!(ok, "Modal 内部节点必须可聚焦");
+    let result = tree.set_focus(Some("i1".to_string()));
+    assert_eq!(result, Ok(()), "Modal 内部节点必须可聚焦");
     assert_eq!(tree.focus(), Some("i1"));
 }

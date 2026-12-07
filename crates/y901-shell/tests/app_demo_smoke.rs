@@ -237,7 +237,7 @@ fn typing_in_search_updates_the_status_line() {
     layout(&mut tree);
     render(&mut tree);
 
-    tree.set_focus(Some(app_demo::SEARCH_ID.to_string()));
+    let _ = tree.set_focus(Some(app_demo::SEARCH_ID.to_string()));
     for ch in "网".chars() {
         let _ = tree.dispatch(&UiEvent::Text(ch.to_string()));
     }

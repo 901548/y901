@@ -70,8 +70,9 @@ pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
 pub use theme::{State, Style, Theme};
 pub use tree::{
-    hash_semantics, DirtyRegion, NativePopupLayer, NativePopupStack, NativePopupSurface, NodeInfo,
-    PopupFocusOwner, PopupHosting, PopupImeAnchor, PopupPointerOwner, UiTree,
+    hash_semantics, DirtyRegion, FocusError, NativePopupLayer, NativePopupStack,
+    NativePopupSurface, NodeInfo, PopupFocusOwner, PopupHosting, PopupImeAnchor, PopupPointerOwner,
+    UiTree,
 };
 pub use widget::MountCtx;
 pub use widget::{

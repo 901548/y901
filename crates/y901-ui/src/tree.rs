@@ -654,6 +654,33 @@ impl DebugTraceState {
     }
 }
 
+/// 焦点请求失败的原因。
+///
+/// `UiTree::set_focus` 不会把“找不到、不可聚焦、被控件或作用域拒绝”压成一个
+/// `false`；调用方可以据此给出准确诊断。`Vetoed` 覆盖控件 `ctx.veto_focus()`、
+/// Modal 作用域限制、关闭子树和焦点事务重入等策略性拒绝。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusError {
+    /// 目标 id 不存在于主树或打开的浮层中。
+    NotFound,
+    /// 目标存在，但不可聚焦、已禁用，或属于已关闭的浮层。
+    NotFocusable,
+    /// 目标或旧焦点控件拒绝了这次变更。
+    Vetoed,
+}
+
+impl std::fmt::Display for FocusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("focus target not found"),
+            Self::NotFocusable => f.write_str("focus target is not focusable"),
+            Self::Vetoed => f.write_str("focus change was vetoed"),
+        }
+    }
+}
+
+impl std::error::Error for FocusError {}
+
 /// UI 树：持有根节点、索引、焦点、脏区、浮层与动画。**所有状态变更都从这里发起**，组件本身不持有跨帧状态。
 pub struct UiTree {
     /// 待释放的纹理（卸载时收集，下一帧渲染时交给后端）。
@@ -1434,7 +1461,7 @@ impl UiTree {
             }
         } as usize;
         let target = ids[next].clone();
-        self.set_focus(Some(target))
+        self.set_focus(Some(target)).is_ok()
     }
 
     /// 创建一个绑定到 `owner` 的状态：**改值就自动标脏那个控件**。
@@ -1798,7 +1825,7 @@ impl UiTree {
                 }
             }
             for target in candidates {
-                if self.set_focus(Some(target)) {
+                if self.set_focus(Some(target)).is_ok() {
                     return;
                 }
             }
@@ -1828,7 +1855,7 @@ impl UiTree {
                 }
             }
             for target in candidates {
-                if self.set_focus(Some(target)) {
+                if self.set_focus(Some(target)).is_ok() {
                     return;
                 }
             }
@@ -1841,7 +1868,7 @@ impl UiTree {
             if self.focus.as_deref() == Some(id.as_str()) && self.target_is_focusable(&id) {
                 return;
             }
-            if self.target_is_focusable(&id) && self.set_focus(Some(id.clone())) {
+            if self.target_is_focusable(&id) && self.set_focus(Some(id.clone())).is_ok() {
                 return;
             }
             // 上一目标不可用或 veto 时，在同一浮层、然后主树里继续尝试下一个。
@@ -1858,7 +1885,7 @@ impl UiTree {
                 if candidate == id {
                     continue;
                 }
-                if self.set_focus(Some(candidate)) {
+                if self.set_focus(Some(candidate)).is_ok() {
                     return;
                 }
             }
@@ -2331,9 +2358,15 @@ impl UiTree {
     /// - `Focus(true)` 再发给新节点，同样可否决（例如目标暂不可用）。
     ///
     /// Modal 打开时，焦点被限制在 Modal 子树内。
-    pub fn set_focus(&mut self, id: Option<String>) -> bool {
+    ///
+    /// # 错误
+    ///
+    /// - [`FocusError::NotFound`]：目标 id 不存在；
+    /// - [`FocusError::NotFocusable`]：目标不可聚焦、已禁用或属于关闭的浮层；
+    /// - [`FocusError::Vetoed`]：旧焦点、新目标或 Modal 作用域拒绝了这次变更。
+    pub fn set_focus(&mut self, id: Option<String>) -> Result<(), FocusError> {
         if self.in_focus_change {
-            return false; // 焦点事件里再改焦点：直接拒绝，防重入
+            return Err(FocusError::Vetoed); // 焦点事件里再改焦点：直接拒绝，防重入
         }
         // 模态浮层不在主树里，不能依赖 `modal_root`。存在模态浮层时，
         // 任何主树或其他浮层上的焦点请求都必须拒绝，否则会把焦点抢回背景，
@@ -2345,7 +2378,7 @@ impl UiTree {
                 .rposition(|popup| popup.modal && popup.widget.is_open())
             {
                 if self.popup_index_of(target) != Some(modal_index) {
-                    return false;
+                    return Err(FocusError::Vetoed);
                 }
             }
         }
@@ -2353,32 +2386,32 @@ impl UiTree {
             // 浯层内的控件不在树里（不参与 `find_path`）：单独走一条路。
             if self.find_path(target).is_none() {
                 let Some(idx) = self.popup_index_of(target) else {
-                    return false;
+                    return Err(FocusError::NotFound);
                 };
                 if !Self::popup_target_is_focusable(&self.popups[idx], target) {
-                    return false;
+                    return Err(FocusError::NotFocusable);
                 }
                 return self.apply_focus_change(id);
             }
             let Some(path) = self.find_path(target) else {
-                return false;
+                return Err(FocusError::NotFound);
             };
             if let Some(scope) = self.modal_root.as_ref() {
                 if !path.starts_with(scope.as_slice()) {
-                    return false;
+                    return Err(FocusError::Vetoed);
                 }
             }
             // 条件 3：路径上所有祖先（含自身）必须 open。
             // 否则焦点会被送进"关闭的 Dialog"里——画不出来、点不到，却能收键盘。
             if !self.path_is_open(&path) {
-                return false;
+                return Err(FocusError::NotFocusable);
             }
             // 条件 4：目标必须可聚焦且未禁用（与 focus_order 的收集条件一致）。
             let Some(widget) = self.node_at_ref(&path) else {
-                return false;
+                return Err(FocusError::NotFound);
             };
             if !widget.focusable() || widget.is_disabled() {
-                return false;
+                return Err(FocusError::NotFocusable);
             }
         }
         self.apply_focus_change(id)
@@ -2386,10 +2419,10 @@ impl UiTree {
 
     /// 真正改焦点：给旧节点发 `Focus(false)`、给新节点发 `Focus(true)`。
     ///
-    /// 输入：目标 id（`None` = 取消焦点）。返回：是否真的改成了。
-    fn apply_focus_change(&mut self, id: Option<String>) -> bool {
+    /// 输入：目标 id（`None` = 取消焦点）。返回：焦点是否提交成功。
+    fn apply_focus_change(&mut self, id: Option<String>) -> Result<(), FocusError> {
         if self.focus == id {
-            return true;
+            return Ok(());
         }
 
         // 候选点属于旧焦点目标。先丢弃，再派发 Focus：新目标可以在自己的
@@ -2436,7 +2469,7 @@ impl UiTree {
                 self.invalidate(new);
             }
             self.flush_deferred_popup_ops();
-            return false;
+            return Err(FocusError::Vetoed);
         }
 
         self.focus = id;
@@ -2455,7 +2488,7 @@ impl UiTree {
         // 焦点事件里提交的关闭/打开等结构操作，必须等焦点已经提交后再执行。
         // 这样事件处理器无法在 `send_focus` 返回前拆掉正在提交的目标。
         self.flush_deferred_popup_ops();
-        true
+        Ok(())
     }
 
     /// 把一条 `Focus` 事件沿路径做三阶段派发。返回 false 表示被否决。
@@ -2950,7 +2983,7 @@ impl UiTree {
         let Some(id) = self.node_at_ref(&path).map(|n| n.id().to_string()) else {
             return false;
         };
-        self.set_focus(Some(id))
+        self.set_focus(Some(id)).is_ok()
     }
 
     /// 当前 Tab 顺序（测试 / 调试用）。
@@ -5085,7 +5118,7 @@ impl UiTree {
 
         if followups {
             if let Some(want) = ctx.focus_request.clone() {
-                self.set_focus(Some(want));
+                let _ = self.set_focus(Some(want));
             }
 
             // 组件在事件里提交的浮层请求：到这里才真正构造 + 挂载。
@@ -7117,7 +7150,7 @@ mod debug_query_tests {
         assert!(tree.open_popup(Box::new(popup_a), Rect::new(20.0, 20.0, 120.0, 60.0)));
         assert!(tree.open_popup(Box::new(popup_b), Rect::new(40.0, 40.0, 120.0, 60.0)));
         tree.layout(Size::new(320.0, 200.0), &metrics);
-        assert!(tree.set_focus(Some("main-sensitive".to_string())));
+        assert!(tree.set_focus(Some("main-sensitive".to_string())).is_ok());
 
         // 只读契约不能只看 JSON：直接抓住 IME 候选、脏区、布局缓存与索引表，
         // 防止查询意外消费 pending IME（take_pending_ime）或触发布局/索引重建。

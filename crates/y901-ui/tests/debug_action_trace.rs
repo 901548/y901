@@ -116,7 +116,7 @@ fn tree() -> UiTree {
             .push(Box::new(Probe::new("peer"))),
     ));
     tree.layout(Size::new(320.0, 200.0), &Mono);
-    assert!(tree.set_focus(Some("trace".to_string())));
+    assert!(tree.set_focus(Some("trace".to_string())).is_ok());
     tree
 }
 

@@ -675,7 +675,7 @@ fn table_reports_the_active_cell_after_keyboard_navigation() {
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
     tree.layout(Size::new(400.0, 300.0), &Mono);
     // 键盘事件只发给焦点节点 —— 不设焦点就什么都不会发生（这也是一条契约）
-    tree.set_focus(Some("tb".to_string()));
+    let _ = tree.set_focus(Some("tb".to_string()));
 
     let press = |tree: &mut UiTree, key: Key| {
         let _ = tree.dispatch(&UiEvent::Key {
@@ -816,7 +816,7 @@ fn combo_box_popup_options_reach_the_tree() {
         ComboBox::new("cb", vec!["甲", "乙", "丙"]).label("城市"),
     ))));
     tree.layout(Size::new(400.0, 300.0), &Mono);
-    tree.set_focus(Some("cb".to_string()));
+    let _ = tree.set_focus(Some("cb".to_string()));
     // 打开弹层：框内 MouseUp 与 Enter 都会 request_popup。
     let box_rect = tree.find("cb").expect("下拉框").rect();
     let pos = y901_ui::Pos::new(box_rect.x + 4.0, box_rect.y + 4.0);
@@ -860,7 +860,7 @@ fn combo_box_keyboard_exposes_listbox_option_and_active_descendant() {
         ComboBox::new("priority", vec!["低", "中", "高"]).label("优先级"),
     ))));
     tree.layout(Size::new(400.0, 300.0), &Mono);
-    assert!(tree.set_focus(Some("priority".to_string())));
+    assert!(tree.set_focus(Some("priority".to_string())).is_ok());
     let _ = tree.dispatch(&UiEvent::Key {
         key: Key::Enter,
         modifiers: Modifiers::default(),
@@ -905,7 +905,7 @@ fn menu_bar_and_popup_menu_expose_items_and_active_descendant() {
         ))),
     ));
     tree.layout(Size::new(400.0, 300.0), &Mono);
-    assert!(tree.set_focus(Some("app-menu".to_string())));
+    assert!(tree.set_focus(Some("app-menu".to_string())).is_ok());
 
     let (closed, _) = to_tree_update_with_map(tree.snapshot());
     let menubar = closed
@@ -1137,7 +1137,7 @@ fn active_descendant_points_at_a_real_node() {
         .row(vec!["乙".into(), "2".into()]);
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(table))));
     tree.layout(Size::new(400.0, 300.0), &Mono);
-    tree.set_focus(Some("tb".to_string()));
+    let _ = tree.set_focus(Some("tb".to_string()));
     // 选中第一行 + 活动列 0
     let _ = tree.dispatch(&UiEvent::Key {
         key: Key::Down,
@@ -1178,7 +1178,7 @@ fn active_descendant_points_at_a_real_node() {
     tv.rebuild();
     let mut tree2 = UiTree::new(Box::new(Flex::column("root").push(Box::new(tv))));
     tree2.layout(Size::new(300.0, 200.0), &Mono);
-    tree2.set_focus(Some("tv".to_string()));
+    let _ = tree2.set_focus(Some("tv".to_string()));
     let _ = tree2.dispatch(&UiEvent::Key {
         key: Key::Down,
         modifiers: Modifiers::default(),

@@ -108,7 +108,7 @@ fn tree_with(input: TextInput) -> UiTree {
         y901_ui::layout::Flex::column("root").push(Box::new(input)),
     ));
     tree.layout(Size::new(320.0, 100.0), &Metrics);
-    tree.set_focus(Some("ti".to_string()));
+    let _ = tree.set_focus(Some("ti".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     tree.layout(Size::new(320.0, 100.0), &Metrics);
     tree
@@ -324,7 +324,7 @@ fn focus_loss_clears_ime_composition_in_real_tree() {
         assert!(input.is_focused());
     }
 
-    assert!(tree.set_focus(None), "失焦请求应被框架接受");
+    assert!(tree.set_focus(None).is_ok(), "失焦请求应被框架接受");
     assert_eq!(tree.focus(), None);
     let input = tree.node_as_mut::<TextInput>("ti").unwrap();
     assert!(!input.is_focused());
@@ -362,7 +362,7 @@ fn rpc_insert_text_clears_ime_composition_in_real_tree() {
 #[test]
 fn rpc_set_text_releases_own_pointer_capture_without_mouse_up() {
     let (mut tree, probe_moves) = tree_with_mouse_probe();
-    tree.set_focus(Some("ti".to_string()));
+    let _ = tree.set_focus(Some("ti".to_string()));
 
     let snapshot = tree.snapshot();
     let input_rect = snapshot.find("ti").expect("输入框应存在").rect;

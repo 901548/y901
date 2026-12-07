@@ -3310,7 +3310,7 @@ fn two_native_ime_popups(window: &X11Window) -> UiTree {
             .as_slice(),
         [base, top] if base.id == "ime.base" && top.id == "ime.top" && base.native && top.native
     ));
-    assert!(tree.set_focus(Some("ime.base".into())));
+    assert!(tree.set_focus(Some("ime.base".into())).is_ok());
     tree
 }
 
@@ -3366,7 +3366,7 @@ fn ime_in_native_popup_follows_owner_move_and_resize() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -3497,7 +3497,7 @@ fn native_popup_open_and_ime_anchor_same_frame_defers_pending_until_surface_read
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -3563,7 +3563,7 @@ fn native_popup_ime_after_main_move_before_surface_rerender_uses_fresh_origin() 
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -3637,7 +3637,7 @@ fn native_popup_ime_uses_owner_local_anchor_without_host_cache() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -3708,7 +3708,7 @@ fn native_popup_ime_lower_overlay_owner_ignores_native_top() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.lower.ime",
@@ -3725,7 +3725,7 @@ fn native_popup_ime_lower_overlay_owner_ignores_native_top() {
         Rect::new(W as f32 - 40.0, H as f32 - 10.0, 20.0, 10.0),
     ));
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("popup.lower.ime".into())));
+    assert!(tree.set_focus(Some("popup.lower.ime".into())).is_ok());
     assert_eq!(tree.focus(), Some("popup.lower.ime"));
     assert_eq!(
         tree.popups()
@@ -3813,7 +3813,7 @@ fn native_popup_ime_owner_change_resets_without_global_focus_loss() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
 
     let mut host = TestHost;
     window.after_frame(&mut tree, &mut host);
@@ -3847,7 +3847,7 @@ fn native_popup_ime_owner_change_resets_without_global_focus_loss() {
         "owner 未变化的稳定帧不得重复 Reset"
     );
 
-    assert!(tree.set_focus(None));
+    assert!(tree.set_focus(None).is_ok());
     window.after_frame(&mut tree, &mut host);
     assert_eq!(
         *resets.lock().unwrap_or_else(|error| error.into_inner()),
@@ -3939,7 +3939,7 @@ fn native_popup_ime_contexts_are_per_layer_and_follow_focus() {
         "弹层候选不得进入主上下文"
     );
 
-    assert!(tree.set_focus(Some("ime.top".into())));
+    assert!(tree.set_focus(Some("ime.top".into())).is_ok());
     window.render_tree(&mut tree).expect("焦点切到 top");
     let focus = popup_ime.focus();
     assert!(
@@ -3967,7 +3967,7 @@ fn native_popup_ime_contexts_are_per_layer_and_follow_focus() {
         "top 候选点必须进入 context 1"
     );
 
-    assert!(tree.set_focus(None));
+    assert!(tree.set_focus(None).is_ok());
     window.render_tree(&mut tree).expect("焦点回主窗口");
     assert_eq!(
         popup_ime.focus().last(),
@@ -4088,7 +4088,7 @@ fn native_popup_ime_keys_and_events_never_cross_layers() {
         "弹层按键不得串到主上下文"
     );
 
-    assert!(tree.set_focus(Some("ime.top".into())));
+    assert!(tree.set_focus(Some("ime.top".into())).is_ok());
     window.render_tree(&mut tree).expect("切到 top 上下文");
     popup_ime.push_event(1, y901_backend_x11::ime::ImeEvent::Commit("TOP_NEW".into()));
     let events = window.poll(50);
@@ -4210,7 +4210,7 @@ fn native_popup_ime_context_failure_does_not_fall_back_to_main() {
     focus_main_window_ime(&mut window, &mut observer);
 
     let mut tree = two_native_ime_popups(&window);
-    assert!(tree.set_focus(Some("ime.top".into())));
+    assert!(tree.set_focus(Some("ime.top".into())).is_ok());
     window.set_soft_factory(native_popup_soft_factory());
     window.render_tree(&mut tree).expect("创建含失败层的双表面");
     assert_eq!(
@@ -4265,7 +4265,7 @@ fn native_popup_ime_context_failure_does_not_fall_back_to_main() {
         "失败层按键也不得串入 base 上下文"
     );
 
-    assert!(tree.set_focus(Some("ime.base".into())));
+    assert!(tree.set_focus(Some("ime.base".into())).is_ok());
     window.render_tree(&mut tree).expect("切到可用 base 上下文");
     popup_ime.push_event(
         0,
@@ -4397,7 +4397,7 @@ fn native_popup_close_discards_stale_pending_ime() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -4472,7 +4472,7 @@ fn native_popup_close_does_not_use_cached_host_ime() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -4528,7 +4528,7 @@ fn native_popup_close_keeps_same_frame_focus_ime() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -4597,7 +4597,7 @@ fn native_popup_transition_discards_ime_from_non_focus_owner_inside_focus_rect()
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
 
     // 下层弹层保持窗口内绘制；它的候选点故意落进主输入框焦点矩形。
     assert!(tree.open_popup(
@@ -4621,7 +4621,7 @@ fn native_popup_transition_discards_ime_from_non_focus_owner_inside_focus_rect()
         tree.native_popup_surface().is_some(),
         "前提：栈顶必须被选中为原生表面"
     );
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
 
     let nonfocus_rect = tree.popup_rect("popup.nonfocus").expect("非焦点弹层矩形");
     let focus_rect = tree.rect_of("main.ime").expect("主输入框矩形");
@@ -4695,7 +4695,7 @@ fn fallback_overlay_discards_stale_ime_and_uses_owner_coordinates() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -4978,7 +4978,7 @@ fn native_popup_stack_p1b_manages_three_surfaces_with_distinct_owners() {
         ],
         "三个越界层都应进入连续 native 后缀"
     );
-    assert!(tree.set_focus(Some("stack.base".into())));
+    assert!(tree.set_focus(Some("stack.base".into())).is_ok());
     let top_rect = tree.popup_rect("stack.top").expect("栈顶矩形");
     assert!(tree
         .dispatch(&UiEvent::MouseDown {
@@ -5297,7 +5297,7 @@ fn native_popup_atspi_adapters_are_per_surface_and_lifecycle_scoped() {
             .collect::<Vec<_>>(),
         [("a11y.base", true), ("a11y.top", true)]
     );
-    assert!(tree.set_focus(Some("a11y.base".into())));
+    assert!(tree.set_focus(Some("a11y.base".into())).is_ok());
 
     window.set_soft_factory(native_popup_soft_factory());
     window.render_tree(&mut tree).expect("a11y 双层渲染");
@@ -5490,7 +5490,7 @@ fn native_popup_stack_p1b_external_destroy_rebuilds_only_lost_layer_once() {
             .all(|layer| layer.native),
         "三层都必须进入连续 native 后缀"
     );
-    assert!(tree.set_focus(Some("stack.base".into())));
+    assert!(tree.set_focus(Some("stack.base".into())).is_ok());
     let top_rect = tree.popup_rect("stack.top").expect("栈顶矩形");
     assert!(tree
         .dispatch(&UiEvent::MouseDown {
@@ -5844,7 +5844,7 @@ fn native_popup_focus_owner_external_destroy_fallback_restores_main_focus() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -5932,7 +5932,7 @@ fn native_popup_focus_restore_retries_at_frame_boundary_without_render() {
     }));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     tree.layout(Size::new(W as f32, H as f32), window.soft());
-    assert!(tree.set_focus(Some("main.ime".into())));
+    assert!(tree.set_focus(Some("main.ime".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ImeField {
             id: "popup.ime",
@@ -6095,7 +6095,7 @@ fn native_popup_keyboard_focus_follows_tree_and_retains_main_focus_out() {
     assert_eq!(window.native_popup_id_for_test(), Some("popup.focus"));
     assert_eq!(tree.popups().len(), 1, "内部焦点转移不得关闭弹层");
 
-    assert!(tree.set_focus(None));
+    assert!(tree.set_focus(None).is_ok());
     window.render_tree(&mut tree).expect("焦点回主窗口后渲染");
     assert!(!window.native_popup_keyboard_wanted_for_test());
     assert!(!window.native_popup_keyboard_grabbed_for_test());

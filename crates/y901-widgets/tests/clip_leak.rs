@@ -74,7 +74,7 @@ fn unfocused_text_input_does_not_leak_clip() {
 #[test]
 fn focused_text_input_does_not_leak_clip() {
     let mut tree = tree_with(TextInput::new("t-in").with_text("hello"));
-    tree.set_focus(Some("t-in".to_string()));
+    let _ = tree.set_focus(Some("t-in".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     assert_clip_is_clean(&mut tree, "聚焦");
 }
@@ -83,7 +83,7 @@ fn focused_text_input_does_not_leak_clip() {
 fn text_input_with_preedit_does_not_leak_clip() {
     // 组字中（有预编辑串）会多画一层高亮，它最容易引入额外的 push_clip
     let mut tree = tree_with(TextInput::new("t-in"));
-    tree.set_focus(Some("t-in".to_string()));
+    let _ = tree.set_focus(Some("t-in".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     tree.dispatch(&UiEvent::Compose("nihao".to_string()));
     assert_clip_is_clean(&mut tree, "组字中");
@@ -99,7 +99,7 @@ fn tiny_text_input_does_not_leak_clip() {
     ));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(W as f32, H as f32), &backend());
-    tree.set_focus(Some("t-in".to_string()));
+    let _ = tree.set_focus(Some("t-in".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     assert_clip_is_clean(&mut tree, "极窄");
 }
@@ -117,7 +117,7 @@ fn empty_rect_sibling_does_not_break_clip_stack() {
         ));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(W as f32, H as f32), &backend());
-    tree.set_focus(Some("b-in".to_string()));
+    let _ = tree.set_focus(Some("b-in".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     assert_clip_is_clean(&mut tree, "零尺寸兄弟");
 }

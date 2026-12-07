@@ -71,7 +71,7 @@ fn tab_cycles_through_focusable_nodes() {
 #[test]
 fn shift_tab_walks_backwards() {
     let mut tree = tree_with_three_inputs();
-    tree.set_focus(Some("a".to_string()));
+    let _ = tree.set_focus(Some("a".to_string()));
 
     tree.dispatch(&tab(true));
     assert_eq!(tree.focus(), Some("c"), "从第一个往回应循环到最后一个");
@@ -166,7 +166,7 @@ fn compose_reports_ime_candidate_position() {
         )),
     ));
     tree.layout(Size::new(200.0, 100.0), &Mono);
-    tree.set_focus(Some("a".to_string()));
+    let _ = tree.set_focus(Some("a".to_string()));
 
     assert!(tree.take_pending_ime().is_none(), "初始没有请求");
 

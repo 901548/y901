@@ -314,7 +314,7 @@ fn scroll_view_responds_to_the_keyboard() {
     };
 
     // 焦点给容器（纯静态内容时它是唯一的落点）
-    tree.set_focus(Some("sv".to_string()));
+    let _ = tree.set_focus(Some("sv".to_string()));
     let _ = tree.dispatch(&UiEvent::Focus(true));
 
     assert_eq!(offset(&mut tree), 0.0, "前置：初始在顶部");

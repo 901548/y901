@@ -101,7 +101,7 @@ pub struct ShapedGlyph {
     pub key: GlyphKey,
     /// 相对行首的 x 偏移（像素，已含 kerning/连字造成的位移）。
     pub x: f32,
-    /// y 偏移（像素；印度语系的 mark 会被抬高/降低）。
+    /// 相对基线的 y 偏移（像素，正 = 向下，已从字体 Y-up 翻转为屏幕坐标）。
     pub y: f32,
     /// 本字形的推进量（像素）。
     pub advance: f32,

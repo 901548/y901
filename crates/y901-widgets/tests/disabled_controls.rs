@@ -307,7 +307,7 @@ fn disabled_form_controls_are_skipped_by_tab_focus() {
     assert_eq!(tree.focus_order_len(), 0);
     for id in ["check", "switch", "radio", "tabs", "slider", "combo"] {
         assert!(
-            !tree.set_focus(Some(id.to_string())),
+            tree.set_focus(Some(id.to_string())).is_err(),
             "禁用节点 {id} 不能被程序侧设为焦点"
         );
     }

@@ -849,12 +849,12 @@ fn focus_pointer_and_wants_focus_follow_the_tree_owners() {
         [true, false]
     );
 
-    assert!(tree.set_focus(None));
+    assert!(tree.set_focus(None).is_ok());
     let main_focus = tree.native_popup_stack().expect("main focus stack");
     assert_eq!(main_focus.focus_owner, PopupFocusOwner::Main);
     assert!(main_focus.generation > focused.generation);
 
-    assert!(tree.set_focus(Some("focus-a".to_string())));
+    assert!(tree.set_focus(Some("focus-a".to_string())).is_ok());
     let popup_focus = tree.native_popup_stack().expect("popup focus restored");
     assert_eq!(
         popup_focus.focus_owner,
@@ -1093,7 +1093,7 @@ fn moving_focus_back_to_main_clears_the_popup_ime_anchor() {
         .ime_anchor
         .is_some());
 
-    assert!(tree.set_focus(None));
+    assert!(tree.set_focus(None).is_ok());
     let stack = tree.native_popup_stack().expect("main focus stack");
     assert_eq!(stack.focus_owner, PopupFocusOwner::Main);
     assert!(

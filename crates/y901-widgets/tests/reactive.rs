@@ -70,7 +70,7 @@ fn removing_focused_node_clears_focus() {
         Button::new("btn", "Go").flex_item(FlexItem::default()),
     ))));
     tree.layout(Size::new(400.0, 300.0), &Mono);
-    assert!(tree.set_focus(Some("btn".to_string())));
+    assert!(tree.set_focus(Some("btn".to_string())).is_ok());
     assert_eq!(tree.focus(), Some("btn"));
 
     tree.remove_node("btn");

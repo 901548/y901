@@ -56,7 +56,7 @@ fn text_input_repeats_navigation_and_deletion_but_not_enter_or_chars() {
     let input = TextInput::new("input").with_text("abcd");
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(input))));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("input".to_string())));
+    assert!(tree.set_focus(Some("input".to_string())).is_ok());
 
     tree.dispatch_to("input", &key_repeat(Key::Backspace));
     tree.dispatch_to("input", &key_repeat(Key::Backspace));
@@ -78,7 +78,7 @@ fn text_area_repeats_backspace_and_ignores_repeated_enter() {
     let area = TextArea::new("area").with_text("abc");
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(area))));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("area".to_string())));
+    assert!(tree.set_focus(Some("area".to_string())).is_ok());
 
     tree.dispatch_to("area", &key_repeat(Key::Backspace));
     let snap = tree.snapshot();
@@ -102,7 +102,7 @@ fn list_view_repeats_arrow_navigation_but_not_enter_activation() {
     .on_row_selected(move |index| cb.set(index));
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(list))));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("list".to_string())));
+    assert!(tree.set_focus(Some("list".to_string())).is_ok());
 
     tree.dispatch_to("list", &key_repeat(Key::Down));
     tree.dispatch_to("list", &key_repeat(Key::Down));
@@ -128,7 +128,7 @@ fn button_checkbox_and_switch_never_repeat_activation() {
     let button = Button::new("btn", "Run").on_click("run", y901_ui::Json::obj());
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(button))));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("btn".to_string())));
+    assert!(tree.set_focus(Some("btn".to_string())).is_ok());
     tree.dispatch_to("btn", &key_repeat(Key::Enter));
     assert!(tree.drain_commands().is_empty(), "长按按钮不能重复发命令");
     tree.dispatch_to("btn", &key(Key::Enter));
@@ -141,7 +141,7 @@ fn button_checkbox_and_switch_never_repeat_activation() {
     });
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(checkbox))));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("check".to_string())));
+    assert!(tree.set_focus(Some("check".to_string())).is_ok());
     tree.dispatch_to("check", &key_repeat(Key::Char(' ')));
     assert_eq!(toggles.get(), 0, "长按空格不能反复切换复选框");
     tree.dispatch_to("check", &key(Key::Char(' ')));
@@ -150,7 +150,7 @@ fn button_checkbox_and_switch_never_repeat_activation() {
     let switch = Switch::new("switch", false).command(Command::app("switch", y901_ui::Json::obj()));
     let mut tree = UiTree::new(Box::new(Flex::column("root").push(Box::new(switch))));
     layout(&mut tree);
-    assert!(tree.set_focus(Some("switch".to_string())));
+    assert!(tree.set_focus(Some("switch".to_string())).is_ok());
     tree.dispatch_to("switch", &key_repeat(Key::Enter));
     assert!(tree.drain_commands().is_empty(), "长按开关不能反复切换");
     tree.dispatch_to("switch", &key(Key::Enter));

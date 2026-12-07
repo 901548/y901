@@ -35,7 +35,7 @@ fn tree_with(area: TextArea) -> UiTree {
         .push(Box::new(Button::new("btn", "after")));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 200.0), &Mono);
-    tree.set_focus(Some("ta".to_string()));
+    let _ = tree.set_focus(Some("ta".to_string()));
     tree.dispatch(&UiEvent::Focus(true));
     tree.layout(Size::new(400.0, 200.0), &Mono);
     tree

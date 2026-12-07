@@ -1051,11 +1051,11 @@ fn modal_blocks_clicks_outside_and_traps_focus() {
 
     // 焦点被限制在 Modal 内
     assert!(
-        !tree.set_focus(Some("base_btn".into())),
+        tree.set_focus(Some("base_btn".into())).is_err(),
         "Modal 外节点不能获焦"
     );
     assert!(
-        tree.set_focus(Some("modal_btn".into())),
+        tree.set_focus(Some("modal_btn".into())).is_ok(),
         "Modal 内节点可以获焦"
     );
     assert_eq!(tree.focus(), Some("modal_btn"));

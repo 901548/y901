@@ -91,7 +91,7 @@ fn modal_takes_focus_traps_it_and_hands_it_back() {
     let (mut tree, _clicks) = tree_with_two_buttons();
 
     // 打开前：焦点在背景按钮上
-    tree.set_focus(Some("bg1".to_string()));
+    let _ = tree.set_focus(Some("bg1".to_string()));
     assert_eq!(tree.focus(), Some("bg1"), "前置：焦点在 bg1");
 
     // 模态内容里**必须有可聚焦控件**，否则 `focus_next_in_modal` 无事可做 ——
@@ -150,7 +150,7 @@ fn modal_takes_focus_traps_it_and_hands_it_back() {
 #[test]
 fn non_modal_popup_does_not_trap_focus() {
     let (mut tree, _clicks) = tree_with_two_buttons();
-    tree.set_focus(Some("bg2".to_string()));
+    let _ = tree.set_focus(Some("bg2".to_string()));
 
     let tip = Flex::column("tip").push(Box::new(FocusBox {
         id: "tip1".to_string(),

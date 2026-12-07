@@ -1322,7 +1322,7 @@ mod tests {
 
 #[cfg(test)]
 mod width_of_char_tests {
-    use super::Grid;
+    use super::{Grid, STYLE_DEFAULT};
 
     /// **格数契约**（来源：`unicode-width`）：
     /// 0（组合符）→ 0，窄 → 1，宽/全角 → 2；`width()` 返回 `None`（控制字符）→ `unwrap_or(1)` = 1。
@@ -1355,5 +1355,37 @@ mod width_of_char_tests {
         // U+0001：`unicode-width` 对控制字符返回 `None` → `unwrap_or(1)` 兜底为 **1**
         // （不能是 0，否则连续控制字符会堆在同一列）。
         assert_eq!(Grid::width_of_char('\u{1}'), 1);
+    }
+
+    #[test]
+    fn zero_width_char_does_not_write_or_advance() {
+        let mut g = Grid::new(8, 1);
+        g.place_cell('a', STYLE_DEFAULT);
+        assert_eq!(g.cursor_col, 1, "前置：'a' 应推进一列");
+
+        g.place_cell('\u{301}', STYLE_DEFAULT);
+        assert_eq!(g.cursor_col, 1, "组合记号不得推进光标");
+        assert_eq!(
+            g.screen[0].cells[1].ch, ' ',
+            "组合记号不得占用下一格（骨架阶段不实现附着）"
+        );
+        assert_eq!(g.screen[0].text(), "a");
+    }
+
+    #[test]
+    fn zero_width_space_does_not_advance() {
+        let mut g = Grid::new(8, 1);
+        g.place_cell('a', STYLE_DEFAULT);
+        g.place_cell('\u{200b}', STYLE_DEFAULT);
+        assert_eq!(g.cursor_col, 1, "U+200B 不得推进光标");
+        assert_eq!(g.screen[0].text(), "a");
+    }
+
+    #[test]
+    fn control_char_advances_one_cell() {
+        let mut g = Grid::new(8, 1);
+        g.place_cell('\u{1}', STYLE_DEFAULT);
+        assert_eq!(g.cursor_col, 1, "控制字符必须按 1 格推进，防止堆叠");
+        assert_eq!(g.screen[0].cells[0].ch, '\u{1}');
     }
 }

@@ -4130,7 +4130,7 @@ mod cursor_write_tests {
             multiline,
             rect: Rect::ZERO,
         }));
-        assert!(tree.set_focus(Some("probe-input".to_string())));
+        assert!(tree.set_focus(Some("probe-input".to_string())).is_ok());
         tree
     }
 
@@ -4192,12 +4192,12 @@ mod cursor_write_tests {
             }),
             Rect::ZERO,
         ));
-        assert!(tree.set_focus(Some("popup-password".to_string())));
+        assert!(tree.set_focus(Some("popup-password".to_string())).is_ok());
         assert!(
             focused_control_is_sensitive(&tree),
             "浮层里的敏感控件不能被 IME 误判为明文输入"
         );
-        assert!(tree.set_focus(None));
+        assert!(tree.set_focus(None).is_ok());
         assert!(!focused_control_is_sensitive(&tree));
     }
 

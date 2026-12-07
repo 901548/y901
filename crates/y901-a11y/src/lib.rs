@@ -135,13 +135,14 @@ pub fn dispatch_action_request(
     };
 
     match route_action(request.action, request.data.as_ref()) {
-        Some(A11yDispatch::Focus) => {
-            tree.set_focus(Some(focus_target));
-            A11yActionOutcome::Applied
-        }
+        Some(A11yDispatch::Focus) => match tree.set_focus(Some(focus_target)) {
+            Ok(()) => A11yActionOutcome::Applied,
+            Err(y901_ui::FocusError::NotFound) => A11yActionOutcome::NodeGone,
+            Err(_) => A11yActionOutcome::Ignored,
+        },
         Some(A11yDispatch::Blur) => {
             if tree.focus() == Some(focus_target.as_str()) {
-                tree.set_focus(None);
+                let _ = tree.set_focus(None);
             }
             A11yActionOutcome::Applied
         }

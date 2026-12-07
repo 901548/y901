@@ -352,7 +352,7 @@ fn switching_between_main_tree_and_popup_dispatches_blur_and_focus() {
     ));
     logs.borrow_mut().clear();
 
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
     assert_eq!(tree.focus(), Some("main.input"));
     assert_eq!(
         snapshot(&logs),
@@ -367,7 +367,7 @@ fn switching_between_main_tree_and_popup_dispatches_blur_and_focus() {
     );
 
     logs.borrow_mut().clear();
-    assert!(tree.set_focus(Some("popup.input".into())));
+    assert!(tree.set_focus(Some("popup.input".into())).is_ok());
     assert_eq!(tree.focus(), Some("popup.input"));
     assert_eq!(
         snapshot(&logs),
@@ -410,7 +410,7 @@ fn popup_focus_loss_can_be_vetoed() {
     ));
     logs.borrow_mut().clear();
 
-    assert!(!tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_err());
     assert_eq!(tree.focus(), Some("popup.input"));
     assert_eq!(
         snapshot(&logs),
@@ -434,7 +434,7 @@ fn rollback_focus_veto_clears_focus_and_allows_a_later_set_focus() {
         logs.clone(),
     )));
 
-    assert!(tree.set_focus(Some("a".to_string())));
+    assert!(tree.set_focus(Some("a".to_string())).is_ok());
     {
         let a = tree.node_as_mut::<Probe>("a").expect("a");
         a.veto_focus = true;
@@ -445,7 +445,7 @@ fn rollback_focus_veto_clears_focus_and_allows_a_later_set_focus() {
     }
 
     assert!(
-        !tree.set_focus(Some("b".to_string())),
+        tree.set_focus(Some("b".to_string())).is_err(),
         "新目标与回滚目标都 veto 时焦点变更失败"
     );
     assert_eq!(
@@ -460,7 +460,7 @@ fn rollback_focus_veto_clears_focus_and_allows_a_later_set_focus() {
 
     tree.node_as_mut::<Probe>("a").expect("a").veto_focus = false;
     assert!(
-        tree.set_focus(Some("a".to_string())),
+        tree.set_focus(Some("a".to_string())).is_ok(),
         "失败回滚退出焦点事务后，后续 set_focus 必须仍可用"
     );
     assert_eq!(tree.focus(), Some("a"));
@@ -493,12 +493,12 @@ fn new_target_focus_veto_restores_old_control_mirror() {
     ));
 
     // 打开浮层时目标自己的 Focus(true) 已被否决；先把焦点建立到主树。
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
     assert_eq!(tree.focus(), Some("main.input"));
     logs.borrow_mut().clear();
 
     assert!(
-        !tree.set_focus(Some("popup.input".into())),
+        tree.set_focus(Some("popup.input".into())).is_err(),
         "新目标 Focus(true) veto 时焦点事务必须失败"
     );
     assert_eq!(
@@ -534,7 +534,7 @@ fn close_popup_blurs_focused_control_even_when_it_vetoes() {
         ))],
         logs.clone(),
     )));
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ProbeHost::new(
             "popup",
@@ -633,7 +633,7 @@ fn close_all_popups_blurs_only_the_focused_popup() {
         ))],
         logs.clone(),
     )));
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ProbeHost::new(
             "popup.a",
@@ -694,7 +694,7 @@ fn close_native_popups_blurs_focused_native_and_restores_other_popup() {
         logs.clone(),
     )));
     tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
 
     assert!(tree.open_popup(
         Box::new(
@@ -800,7 +800,7 @@ fn close_native_popups_keeps_non_native_popup_focus() {
     assert!(tree.popups()[1].is_native());
 
     // 焦点放回非原生浮层，关闭原生浮层不得抢走它。
-    assert!(tree.set_focus(Some("popup.a.input".into())));
+    assert!(tree.set_focus(Some("popup.a.input".into())).is_ok());
     assert_eq!(tree.focus(), Some("popup.a.input"));
     logs.borrow_mut().clear();
 
@@ -827,7 +827,7 @@ fn closing_lower_modal_does_not_steal_top_modal_focus() {
         ))],
         logs.clone(),
     )));
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
     assert!(tree.open_modal_popup(
         Box::new(ProbeHost::new(
             "popup.a",
@@ -880,7 +880,7 @@ fn closing_lower_popup_retargets_upper_prev_focus() {
         ))],
         logs.clone(),
     )));
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
     assert!(tree.open_modal_popup(
         Box::new(ProbeHost::new(
             "popup.a",
@@ -942,7 +942,7 @@ fn closed_popup_subtree_is_skipped_by_focus_collection_and_rejected_by_set_focus
         ))],
         logs.clone(),
     )));
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
 
     let hidden = ProbeHost::new(
         "popup.hidden",
@@ -968,7 +968,7 @@ fn closed_popup_subtree_is_skipped_by_focus_collection_and_rejected_by_set_focus
         "自动聚焦必须跳过关闭子树，不能选中隐藏后代"
     );
     assert!(
-        !tree.set_focus(Some("popup.hidden.input".into())),
+        tree.set_focus(Some("popup.hidden.input".into())).is_err(),
         "关闭子树里的节点不得成为焦点目标"
     );
     assert_eq!(tree.focus(), Some("popup.visible.input"));
@@ -990,7 +990,7 @@ fn focus_blur_can_request_popup_close_without_duplicate_blur() {
         ))],
         logs.clone(),
     )));
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
     assert!(tree.open_popup(
         Box::new(ProbeHost::new(
             "popup",
@@ -1009,7 +1009,7 @@ fn focus_blur_can_request_popup_close_without_duplicate_blur() {
 
     // Focus(false) 处理期间请求关闭浮层：关闭必须延迟到焦点事务提交后，
     // 但切换目标仍要拿到一次 Focus(true)，随后再收到一次 Focus(false)。
-    assert!(tree.set_focus(Some("popup.b.input".into())));
+    assert!(tree.set_focus(Some("popup.b.input".into())).is_ok());
     assert!(!tree.has_popup());
     assert_eq!(tree.focus(), Some("main.input"));
 
@@ -1040,7 +1040,7 @@ fn closing_number_input_popup_preserves_blur_command() {
         ))],
         logs.clone(),
     )));
-    assert!(tree.set_focus(Some("main.input".into())));
+    assert!(tree.set_focus(Some("main.input".into())).is_ok());
 
     let input = NumberInput::new("popup.number", 0.0)
         .change_command(Command::app("number:changed", Json::obj()));
@@ -1102,7 +1102,7 @@ fn modal_restore_skips_closed_and_disabled_and_continues_after_veto() {
         logs.clone(),
     )));
     tree.layout(Size::new(320.0, 240.0), &Metrics);
-    assert!(tree.set_focus(Some("dialog.veto".into())));
+    assert!(tree.set_focus(Some("dialog.veto".into())).is_ok());
 
     assert!(tree.open_popup(
         Box::new(ProbeHost::new(

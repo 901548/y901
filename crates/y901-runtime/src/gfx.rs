@@ -78,6 +78,11 @@ pub struct AtlasUpdate {
 pub struct Frame {
     /// 本帧的实例列表；顺序即绘制顺序（后画的在上）。
     pub instances: Vec<GfxInstance>,
+    /// 字形图集边长（像素）。
+    ///
+    /// `0` = 调用方未提供；后端可回退到自身字体引擎的当前尺寸。
+    /// 非零值必须与后端实际持有的图集一致，否则后端必须拒绝提交。
+    pub atlas_size: u32,
     /// 本帧需要上传的字形图集脏区；空表示图集没变，可跳过上传。
     pub atlas_updates: Vec<AtlasUpdate>,
     /// 图集是否被整体重建（true 时忽略 `atlas_updates`，整张重传）。
@@ -145,6 +150,8 @@ pub enum BackendCall {
     Present {
         /// 本次提交的实例数。
         instances: usize,
+        /// 本次提交声明的图集边长（`0` = 未声明）。
+        atlas_size: u32,
         /// 本次上传的图集脏区数。
         atlas_updates: usize,
         /// 是否整张图集重传（图集重建后为 true）。
@@ -206,6 +213,7 @@ impl RenderBackend for RecordingBackend {
     fn present(&mut self, frame: &Frame) -> Result<(), String> {
         self.calls.push(BackendCall::Present {
             instances: frame.instances.len(),
+            atlas_size: frame.atlas_size,
             atlas_updates: frame.atlas_updates.len(),
             atlas_reset: frame.atlas_reset,
         });
@@ -250,6 +258,7 @@ mod tests {
         b.resize(1024, 768).unwrap();
         let frame = Frame {
             instances: vec![inst(0.0), inst(8.0)],
+            atlas_size: 16,
             atlas_updates: vec![AtlasUpdate {
                 x: 0,
                 y: 0,
@@ -273,6 +282,7 @@ mod tests {
                 },
                 BackendCall::Present {
                     instances: 2,
+                    atlas_size: 16,
                     atlas_updates: 1,
                     atlas_reset: false
                 },

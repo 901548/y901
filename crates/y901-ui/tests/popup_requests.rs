@@ -458,7 +458,7 @@ fn build_modal_tree() -> (UiTree, Rect, std::rc::Rc<Cell<bool>>) {
 fn modal_popup_confines_tab_to_popup() {
     let (mut tree, _r, bottom_focused) = build_modal_tree();
     // 底层先拿到焦点
-    tree.set_focus(Some("bottom".into()));
+    let _ = tree.set_focus(Some("bottom".into()));
     assert!(tree.focus().is_some());
 
     // 弹一个带两个可聚焦子控件的模态浮层
@@ -503,7 +503,7 @@ fn modal_popup_confines_tab_to_popup() {
 #[test]
 fn closing_modal_restores_previous_focus() {
     let (mut tree, _r, _bottom) = build_modal_tree();
-    tree.set_focus(Some("bottom".into()));
+    let _ = tree.set_focus(Some("bottom".into()));
 
     tree.open_modal_popup(
         Box::new(TwoButtons {

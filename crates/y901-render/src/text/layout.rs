@@ -686,10 +686,13 @@ mod tests {
     }
 
     #[test]
-    fn y_offset_and_clusters_are_preserved() {
+    fn shaped_screen_y_offset_is_preserved() {
         let r = run(vec![(7, 0.0, -2.0, 3)], false, 8.0);
         let (laid, _) = place_run(&r, 0.0);
-        assert_eq!(laid[0].y, -2.0);
+        assert_eq!(
+            laid[0].y, -2.0,
+            "shape.rs 已完成字体 Y-up → 屏幕 Y-down 的翻转；布局层不得再翻一次"
+        );
         assert_eq!(laid[0].cluster, 3);
     }
 

@@ -203,7 +203,7 @@ mod tests {
             tree.native_popup_stack().is_some(),
             "sample popup should be clipped into the native suffix"
         );
-        assert!(tree.set_focus(Some("save".to_string())));
+        assert!(tree.set_focus(Some("save".to_string())).is_ok());
         tree.invalidate_rect(Rect::new(8.0, 12.0, 24.0, 20.0));
         tree
     }

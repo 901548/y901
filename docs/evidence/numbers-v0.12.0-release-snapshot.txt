@@ -1,0 +1,13 @@
+# 0.12.0 release verification snapshot for the final published candidate.
+#
+# Windows source: docs/evidence/numbers.txt (HEAD=be8634e, WORKTREE_DIRTY=0)
+#   [sync] measured: passed=2165 failed=0 ignored=97 targets=266 include_ignored=2262 baseline=2165
+# Linux source: docs/evidence/linux-numbers.txt (HEAD=be8634e, WORKTREE_DIRTY=0)
+#   [linux-verify] passed=2105 ignored=40 targets=266
+passed=2165
+ignored=97
+targets=266
+include_ignored=2262
+linux_passed=2105
+linux_ignored=40
+linux_targets=266

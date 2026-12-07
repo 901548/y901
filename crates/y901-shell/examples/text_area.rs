@@ -68,7 +68,7 @@ fn build_shell() -> UiTree {
 
     let mut tree = UiTree::new(Box::new(root));
     // 焦点给编辑器：打开就能直接打字。
-    tree.set_focus(Some("editor".to_string()));
+    let _ = tree.set_focus(Some("editor".to_string()));
     tree
 }
 

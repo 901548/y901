@@ -7,8 +7,8 @@
 use y901_render::cell_metrics_for;
 use y901_render::font::FontEngine;
 use y901_render::soft::SoftBackend;
-use y901_ui::geometry::Size;
-use y901_ui::{TextMetrics, TextStyle};
+use y901_ui::geometry::{Pos, Size};
+use y901_ui::{RenderCtx, TextMetrics, TextStyle};
 
 /// 最小 `FontEngine`：`cell_span` 走真实契约（`y901_core::char_width`），
 /// 字形一律返回 `None`（本测试只关心**度量**，不关心出图）。
@@ -87,5 +87,66 @@ fn control_char_is_one_cell() {
     assert!(
         (w - cw).abs() < 0.01,
         "控制字符 U+0001 应由 unwrap_or(1) 兜底为 1 格 = {cw}，实际 {w}"
+    );
+}
+
+/// 缺失字形的 advance 为 0 时，`measure_text` 与 `draw_text` 必须回退到
+/// **同一套格宽**；否则布局按 0 宽、绘制按 1 格推进，控件会错位。
+struct FaultyAdvanceEngine;
+
+impl FontEngine for FaultyAdvanceEngine {
+    fn glyph(&mut self, _ch: char) -> Option<&y901_render::font::GlyphInfo> {
+        None
+    }
+    fn cell_span(&self, ch: char) -> u32 {
+        y901_core::char_width(ch) as u32
+    }
+    fn atlas(&self) -> &[u8] {
+        &[]
+    }
+    fn atlas_size(&self) -> u32 {
+        0
+    }
+    fn take_dirty(&mut self) -> (bool, Vec<y901_render::font::DirtyRect>) {
+        (false, Vec::new())
+    }
+    fn begin_frame(&mut self) {}
+    fn ascent(&self) -> f32 {
+        12.0
+    }
+    fn cell_width(&self) -> f32 {
+        cell_metrics_for(16.0).0
+    }
+    fn cell_height(&self) -> f32 {
+        cell_metrics_for(16.0).1
+    }
+    fn advance(&self, _ch: char, _px: f32) -> f32 {
+        0.0
+    }
+}
+
+#[test]
+fn measure_and_draw_share_the_same_zero_advance_fallback() {
+    let (cw, ch) = cell_metrics_for(16.0);
+    let mut b = SoftBackend::new(
+        200,
+        100,
+        Box::new(FaultyAdvanceEngine),
+        Size::new(cw, ch),
+        None,
+    )
+    .expect("soft backend");
+    b.set_proportional_text(true);
+
+    let style = TextStyle::default();
+    let measured = b.measure_text("x", &style).w;
+    let drawn = b.draw_text(Pos::new(0.0, 0.0), "x", &style);
+    assert_eq!(
+        measured, drawn,
+        "measure_text 与 draw_text 的推进必须同源：measured={measured}, drawn={drawn}"
+    );
+    assert!(
+        (measured - cw).abs() < 0.01,
+        "0 advance 应回退到一格 {cw}，实际 {measured}"
     );
 }

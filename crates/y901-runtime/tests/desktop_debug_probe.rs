@@ -604,7 +604,7 @@ impl Host for QueryHost {
             vec![Box::new(QueryNode::new("query-popup-child", Vec::new()))],
         );
         assert!(tree.open_popup(Box::new(popup), Rect::new(10.0, 10.0, 120.0, 60.0)));
-        assert!(tree.set_focus(Some("query-sensitive".to_string())));
+        assert!(tree.set_focus(Some("query-sensitive".to_string())).is_ok());
     }
 
     fn command(&mut self, _tree: &mut UiTree, _command: y901_ui::Command) -> bool {

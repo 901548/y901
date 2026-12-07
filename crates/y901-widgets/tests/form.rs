@@ -279,7 +279,7 @@ fn apply_without_focus_updates_errors_and_layout_but_keeps_focus() {
     ]);
     tree.take_layout_request();
     let initial_name_h = tree.find("form.name").expect("姓名字段必须存在").rect().h;
-    assert!(tree.set_focus(Some("form.email.input".to_string())));
+    assert!(tree.set_focus(Some("form.email.input".to_string())).is_ok());
 
     let mut form = Form::new().field("form.name");
     form.validate(|v| v.error("form.name", "请输入姓名"));
@@ -333,7 +333,7 @@ fn repeated_apply_keeps_user_focus_but_explicit_focus_moves_it() {
         "错误状态未变化时重复 apply 不应再次聚焦"
     );
 
-    assert!(tree.set_focus(Some("form.email.input".to_string())));
+    assert!(tree.set_focus(Some("form.email.input".to_string())).is_ok());
     assert_eq!(
         form.apply(&mut tree),
         None,
@@ -348,7 +348,7 @@ fn repeated_apply_keeps_user_focus_but_explicit_focus_moves_it() {
     );
     assert_eq!(tree.focus(), Some("form.name.input"));
 
-    assert!(tree.set_focus(Some("form.email.input".to_string())));
+    assert!(tree.set_focus(Some("form.email.input".to_string())).is_ok());
     assert!(
         !form.validate_and_apply(&mut tree, |v| v.error("form.name", "请输入姓名")),
         "提交校验失败必须返回 false"
@@ -462,7 +462,7 @@ fn focus_first_invalid_stops_after_target_veto_and_rolls_back_once() {
                 .child(FocusProbe::new("form.second.input", log.clone(), false)),
         ),
     ]);
-    assert!(tree.set_focus(Some("old.focus".to_string())));
+    assert!(tree.set_focus(Some("old.focus".to_string())).is_ok());
     log.borrow_mut().clear();
 
     let mut form = Form::new().field("form.first").field("form.second");
@@ -491,7 +491,7 @@ fn focus_first_invalid_rechecks_current_focus_against_modal_scope() {
         "姓名",
         "form.name.input",
     ))]);
-    assert!(tree.set_focus(Some("form.name.input".to_string())));
+    assert!(tree.set_focus(Some("form.name.input".to_string())).is_ok());
     assert!(tree.open_modal_popup(
         Box::new(TextLabel::new("modal.text", "不可聚焦")),
         Rect::new(20.0, 20.0, 80.0, 24.0),
@@ -593,7 +593,7 @@ fn form_writes_and_focuses_a_field_inside_popup() {
     ));
     tree.layout(Size::new(480.0, 640.0), &Mono);
     assert_eq!(tree.focus(), Some("popup.email.input"));
-    assert!(tree.set_focus(Some("main.focus".to_string())));
+    assert!(tree.set_focus(Some("main.focus".to_string())).is_ok());
     assert_eq!(tree.focus(), Some("main.focus"));
     let initial_h = tree
         .popup_rect("popup.email")

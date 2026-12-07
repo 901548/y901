@@ -113,7 +113,7 @@ fn shape_impl(
     for (info, pos) in infos.iter().zip(positions.iter()) {
         let advance = pos.x_advance as f32 * scale;
         let x = pen + pos.x_offset as f32 * scale;
-        let y = pos.y_offset as f32 * scale;
+        let y = screen_y_offset(pos.y_offset, scale);
         glyphs.push(ShapedGlyph {
             key: GlyphKey::new(face_index, info.glyph_id),
             x,
@@ -130,6 +130,14 @@ fn shape_impl(
         width: pen,
         glyphs,
     })
+}
+
+/// 把字体坐标（Y 向上）的 `y_offset` 转为屏幕坐标（Y 向下）。
+///
+/// OpenType/HarfBuzz 的 GPOS 位移以字体坐标给出；soft / GPU / D3D11 三个渲染点
+/// 都按屏幕坐标使用 `ShapedGlyph.y`，因此必须**只在 shaping 边界翻转一次**。
+fn screen_y_offset(font_y_offset: i32, scale: f32) -> f32 {
+    -(font_y_offset as f32 * scale)
 }
 
 #[cfg(test)]
@@ -193,6 +201,45 @@ mod tests {
     fn bad_font_bytes_report_an_error_instead_of_panicking() {
         let err = shape_run(&[0u8; 32], "x", 16.0, 0).expect_err("坏字体必须报错");
         assert!(matches!(err, ShaperError::BadFont(_)));
+    }
+
+    #[test]
+    fn combining_mark_has_zero_advance_and_is_lifted_above_the_baseline() {
+        let font = test_font();
+        // 用 "x" 而不是 "e"：Segoe UI 的 ccmp 会把 e + U+0301 合成为单个 é，
+        // 但 x + U+0301 没有预组合字符，能稳定走到 GPOS mark 定位。
+        let run = shape_run(&font, "x\u{0301}", 32.0, 0).expect("shaping 成功");
+        assert_eq!(run.glyphs.len(), 2, "x + U+0301 应保持两个字形");
+        let base = &run.glyphs[0];
+        let mark = &run.glyphs[1];
+        assert_eq!(mark.advance, 0.0, "组合记号不得推进 caret");
+        assert!(
+            (run.width - base.advance).abs() < 0.01,
+            "整行宽度必须等于基字符 advance：width={}, base={}",
+            run.width,
+            base.advance
+        );
+        assert!(
+            mark.y <= 0.0,
+            "组合记号在屏幕上不得低于基线：base.y={}, mark.y={}",
+            base.y,
+            mark.y
+        );
+    }
+
+    #[test]
+    fn font_y_up_offsets_are_flipped_to_screen_y_down() {
+        assert_eq!(
+            screen_y_offset(4, 1.0),
+            -4.0,
+            "字体 +Y（向上）应变为屏幕 -Y"
+        );
+        assert_eq!(
+            screen_y_offset(-3, 2.0),
+            6.0,
+            "字体 -Y（向下）应变为屏幕 +Y"
+        );
+        assert_eq!(screen_y_offset(0, 1.0), 0.0);
     }
 
     #[test]

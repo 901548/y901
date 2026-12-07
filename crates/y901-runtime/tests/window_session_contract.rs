@@ -117,7 +117,7 @@ impl Widget for CommandWidget {
 fn make_tree() -> UiTree {
     let mut tree = UiTree::new(Box::new(CommandWidget::new()));
     assert!(
-        tree.set_focus(Some("root".to_string())),
+        tree.set_focus(Some("root".to_string())).is_ok(),
         "测试根节点必须可聚焦"
     );
     tree
@@ -126,7 +126,7 @@ fn make_tree() -> UiTree {
 fn make_tree_with_cleanup_tick() -> UiTree {
     let mut tree = UiTree::new(Box::new(CommandWidget::with_cleanup_tick()));
     assert!(
-        tree.set_focus(Some("root".to_string())),
+        tree.set_focus(Some("root".to_string())).is_ok(),
         "测试根节点必须可聚焦"
     );
     tree
