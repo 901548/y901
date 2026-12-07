@@ -11149,6 +11149,7 @@ async function main() {
   const { ws, send } = await connect(target.webSocketDebuggerUrl);
   try {
     await send('Runtime.enable');
+    await send('Page.bringToFront');
 
     let result;
     if (mode === 'title') result = await runTitleMode(send);

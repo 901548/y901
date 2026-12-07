@@ -139,6 +139,19 @@ Check 'web-smoke locks same-id IME installation transaction rollback' (
     $probeText.Contains("mode === 'ime-impostor'") -and
     $probeText.Contains('runImeImpostorMode')
 )
+Check 'web-cdp-probe activates the page target' (
+    $probeText.Contains("await send('Page.bringToFront');")
+)
+Check 'web-smoke disables background throttling for CDP probes' (
+    $webText.Contains("'--disable-background-timer-throttling'") -and
+    $webText.Contains("'--disable-backgrounding-occluded-windows'") -and
+    $webText.Contains("'--disable-renderer-backgrounding'")
+)
+Check 'web-smoke retries a timed-out HiDPI probe' (
+    $webText.Contains('$probe.timedOut') -and
+    $webText.Contains("-Name 'dpi-retry'") -and
+    $webText.Contains('-TimeoutMs 30000')
+)
 
 Check 'gate forwards -Online to web-smoke' (
     $gateText.Contains('if ($Online) { $webArgs += ''-Online'' }') -and

@@ -304,6 +304,9 @@ function Invoke-CdpProbe {
     $chromeArgs += $ExtraArgs
     $chromeArgs += @(
         '--no-sandbox', '--hide-scrollbars',
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
         '--window-size=1000,700', "--force-device-scale-factor=$Scale",
         '--remote-debugging-port=0', '--remote-allow-origins=*',
         "--user-data-dir=$profilePath", $Url
@@ -445,7 +448,11 @@ try {
     Write-Output '==> smoke.html dpr=2（断言 HiDPI 与 ResizeObserver）'
     $smokeUrl = "http://127.0.0.1:$port/smoke.html"
     try {
-        $probe = Invoke-CdpProbe -Name 'dpi' -Url $smokeUrl -UrlFragment 'smoke.html' -Scale '2'
+        $probe = Invoke-CdpProbe -Name 'dpi' -Url $smokeUrl -UrlFragment 'smoke.html' -Scale '2' -TimeoutMs 30000
+        if ($probe.timedOut) {
+            Write-Output '[web-smoke] WARN: DPI / resize 首轮等待超时，重开浏览器复测一次'
+            $probe = Invoke-CdpProbe -Name 'dpi-retry' -Url $smokeUrl -UrlFragment 'smoke.html' -Scale '2' -TimeoutMs 30000
+        }
         $dom = "<title>$([string]$probe.title)</title>"
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
@@ -460,7 +467,9 @@ try {
     } elseif (-not $m.Success) {
         $bad = [regex]::Match($dom, 'SMOKE FAIL ([^<]*)')
         $why = if ($bad.Success) { $bad.Groups[1].Value } else { '未找到 SMOKE 标记（wasm 未启动？）' }
-        Write-Output "[web-smoke] FAIL: DPI / resize 检查拿不到尺寸 —— $why"
+        $observed = "title='$([string]$probe.title)' canvas=$($probe.width)x$($probe.height) " +
+            "dpr=$($probe.dpr) timedOut=$($probe.timedOut)"
+        Write-Output "[web-smoke] FAIL: DPI / resize 检查拿不到尺寸 —— $why；$observed"
         $fail++
     } else {
         $cw = [int]$m.Groups[1].Value
