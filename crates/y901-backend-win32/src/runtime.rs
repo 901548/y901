@@ -3,6 +3,10 @@
 //! 平台特有的部分（窗口创建、D3D/GDI 提交、IME、光标、快照）都在 [`Window`] 里；
 //! 事件循环本身与 X11 共用 `y901-runtime::runtime::run_loop`。
 
+use y901_runtime::session::{
+    run_with_spawner, SessionHandle, SessionSpawner, SessionWindowFactory, WindowControlReceiver,
+    WindowControlSource, WindowId,
+};
 use y901_runtime::{Host, Options, PlatformRuntime};
 use y901_ui::{PopupHosting, UiTree};
 
@@ -156,6 +160,25 @@ fn run_window_loop(
     y901_runtime::runtime::run_loop(window, tree, host)
 }
 
+/// 会话窗口的帧循环：控制动作与可选的 desktop-debug probe 同时接入。
+fn run_session_window_loop(
+    window: &mut Window,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    control: &mut dyn WindowControlSource,
+    options: &Options,
+) -> Result<(), String> {
+    #[cfg(feature = "desktop-debug")]
+    if let Some(probe) = options.debug_probe_ref() {
+        return y901_runtime::runtime::run_loop_with_debug_and_session(
+            window, tree, host, probe, control,
+        );
+    }
+    #[cfg(not(feature = "desktop-debug"))]
+    let _ = options;
+    y901_runtime::runtime::run_loop_with_session(window, tree, host, control)
+}
+
 impl PlatformRuntime for Win32Runtime {
     fn run(
         &mut self,
@@ -248,6 +271,79 @@ impl PlatformRuntime for Win32Runtime {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    fn run_session(
+        &mut self,
+        initial: Vec<Options>,
+        make: SessionWindowFactory,
+    ) -> Result<(), String> {
+        run_with_spawner(self, initial, make)
+    }
+}
+
+impl SessionSpawner for Win32Runtime {
+    fn spawn_session_window(
+        &mut self,
+        id: WindowId,
+        options: Options,
+        session: SessionHandle,
+        make: Arc<Mutex<SessionWindowFactory>>,
+        control: WindowControlReceiver,
+        on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+        std::thread::Builder::new()
+            .name(format!("y901-window-{}", id.get()))
+            .spawn(move || {
+                // 会话窗口的退出回报必须覆盖正常返回、工厂/建窗/帧循环错误与 panic。
+                // 这里先收口线程体，再统一调用一次 on_exit；panic payload 不跨线程泄漏。
+                let mut control = control;
+                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<(), String> {
+                        #[cfg(feature = "desktop-debug")]
+                        let _debug_startup = mark_debug_ui_thread(&options)?;
+
+                        let mut window = Window::create(&options)?;
+                        let (mut host, mut tree) = {
+                            let mut factory =
+                                make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            factory(id, options.clone(), session.clone())
+                        };
+
+                        let waker: Arc<dyn y901_runtime::Waker> =
+                            Arc::new(WindowWaker(window.wake_handle()));
+                        host.attach_waker(Arc::clone(&waker));
+                        if options.native_popups_enabled() {
+                            tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+                        }
+                        window.resize(&mut tree);
+                        control.set_waker(waker);
+
+                        run_session_window_loop(
+                            &mut window,
+                            &mut tree,
+                            host.as_mut(),
+                            &mut control,
+                            &options,
+                        )
+                    },
+                )) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let message = if let Some(message) = payload.downcast_ref::<&str>() {
+                            (*message).to_string()
+                        } else if let Some(message) = payload.downcast_ref::<String>() {
+                            message.clone()
+                        } else {
+                            "非字符串 panic payload".to_string()
+                        };
+                        Err(format!("窗口线程 panic：{message}"))
+                    }
+                };
+                on_exit(result.clone());
+                result
+            })
+            .map_err(|error| format!("启动窗口线程失败：{error}"))
     }
 }
 

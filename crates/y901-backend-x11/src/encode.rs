@@ -808,6 +808,15 @@ pub fn client_message_event(window: u32, message_type: u32, data: [u32; 5]) -> [
     ev
 }
 
+/// 构造 EWMH `_NET_ACTIVE_WINDOW` 请求事件。
+///
+/// `data[0]` 是 source indication：`1` 表示普通应用（EWMH §7.8）；
+/// `data[1]` 是触发时间，`CurrentTime` 用 `0`；`data[2]` 是请求者当前
+/// 活跃窗口，没有则用 `0`。
+pub fn encode_net_active_window_event(window: u32, active_window_atom: u32) -> [u8; 32] {
+    client_message_event(window, active_window_atom, [1, 0, 0, 0, 0])
+}
+
 /// 构造一个 32 字节的 `KeyPress`/`KeyRelease` 事件（用于 SendEvent）。
 ///
 /// 字段布局与真实事件完全一致（见 `decode_event`）；

@@ -2211,19 +2211,41 @@ impl X11Window {
     ///
     /// 弹层用独立连接设置焦点，因此主窗口只看到自己的 FocusOut；必须做一次
     /// `GetInputFocus` 才能区分“焦点进入本弹层”和“切到其他应用/根窗口”。
+    fn input_focus_stays_in_window_checked(&mut self) -> Result<bool, String> {
+        let state = self.conn.get_input_focus()?;
+        Ok(state.focus == self.wid
+            || self
+                .popup_surfaces
+                .iter()
+                .any(|entry| entry.surface.wid() == state.focus))
+    }
+
     fn input_focus_stays_in_window(&mut self) -> bool {
-        match self.conn.get_input_focus() {
-            Ok(state) => {
-                state.focus == self.wid
-                    || self
-                        .popup_surfaces
-                        .iter()
-                        .any(|entry| entry.surface.wid() == state.focus)
-            }
+        match self.input_focus_stays_in_window_checked() {
+            Ok(stays_inside) => stays_inside,
             Err(error) => {
                 eprintln!("[y901] X11 查询 input focus 失败：{error}");
                 false
             }
+        }
+    }
+
+    /// 向窗口管理器发送 EWMH `_NET_ACTIVE_WINDOW`，并同步检出协议错误。
+    fn request_net_active_window(&mut self) -> Result<(), String> {
+        let atom = intern(&mut self.conn, b"_NET_ACTIVE_WINDOW")?;
+        let event = crate::encode::encode_net_active_window_event(self.wid, atom);
+        // SubstructureRedirectMask = 1<<20, SubstructureNotifyMask = 1<<19
+        self.conn.send(&crate::encode::encode_send_event(
+            self.root,
+            (1 << 20) | (1 << 19),
+            &event,
+        ))?;
+        self.conn.flush()?;
+        let errors = self.conn.sync()?;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("EWMH _NET_ACTIVE_WINDOW 发送失败：{errors:?}"))
         }
     }
 
@@ -4512,6 +4534,45 @@ impl Presenter for X11Window {
 impl WindowBackend for X11Window {
     fn debug_waker(&self) -> Option<Arc<dyn Waker>> {
         Some(<Self as EventSource>::waker(self))
+    }
+
+    fn request_focus(&mut self) -> Result<(), String> {
+        if self.forced_close {
+            return Err("窗口已关闭，无法请求聚焦".to_string());
+        }
+
+        let ewmh = self.request_net_active_window();
+        if ewmh.is_ok() {
+            // `SendEvent` 只保证请求进了 WM 的事件队列；给 WM 一个很短的
+            // 调度窗口，再以真实 input focus 判断它是否接受。
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if self.input_focus_stays_in_window_checked()? {
+                return Ok(());
+            }
+        }
+
+        let fallback = self.conn.set_input_focus(self.wid);
+        if fallback.is_ok() && self.input_focus_stays_in_window_checked()? {
+            return Ok(());
+        }
+
+        let mut error = String::from("聚焦请求未生效");
+        match ewmh {
+            Ok(()) => error.push_str("：窗口管理器未激活窗口"),
+            Err(ewmh_error) => {
+                error.push_str("：EWMH _NET_ACTIVE_WINDOW 失败（");
+                error.push_str(&ewmh_error);
+                error.push('）');
+            }
+        }
+        if let Err(fallback_error) = fallback {
+            error.push_str("；SetInputFocus 回退失败（");
+            error.push_str(&fallback_error);
+            error.push('）');
+        } else {
+            error.push_str("；SetInputFocus 回退后焦点仍不在本窗口");
+        }
+        Err(error)
     }
 
     /// 语义：可阻塞至多 `wait_ms`；可否决关闭走 `RawEvent::Close`，

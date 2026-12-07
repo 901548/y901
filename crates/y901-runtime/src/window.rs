@@ -122,6 +122,15 @@ pub trait WindowBackend {
         Err("set_font: 该后端不支持运行时切换字体".to_string())
     }
 
+    /// 把窗口带到前台并尝试取得键盘焦点。
+    ///
+    /// 会话层在收到 [`crate::session::WindowRequest::Focus`] 时调用。
+    /// 默认实现返回不支持；后端应只做平台允许的“请求”，不能保证窗口管理器
+    /// 一定授予焦点（例如用户正在操作其他应用）。
+    fn request_focus(&mut self) -> Result<(), String> {
+        Err("request_focus: 该后端不支持运行期聚焦".to_string())
+    }
+
     /// **渲染之前**的后端收尾：IME 定位、字体请求、重绘请求、光标形状、快照**请求**。
     ///
     /// 这里**可以修改 `tree`**（例如 `invalidate_all()`），因为它跑在渲染之前——

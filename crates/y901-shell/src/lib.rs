@@ -36,6 +36,16 @@ mod web_debug;
 pub mod widget_clipboard;
 pub use widget_clipboard::WidgetClipboard;
 
+/// 运行期多窗口应用会话 API。
+///
+/// 桌面后端可通过 [`PlatformRuntime::run_session`] 启动一组窗口，并由
+/// [`SessionHandle`] 在运行期新建、关闭或聚焦窗口。Web 后端固定为单页面、
+/// 单 canvas，不提供桌面式的多窗口会话；在 Web 上调用 `run_session` 会返回
+/// [`SessionError::Unsupported`] 对应的错误。
+pub use y901_runtime::session::{
+    SessionError, SessionEvent, SessionHandle, WindowId, WindowRequest,
+};
+
 /// 原生桌面开发者诊断入口（feature `desktop-debug`）。
 ///
 /// 业务只从这里拿 [`DebugProbe`]；它不会暴露 `UiTree` 或平台句柄。

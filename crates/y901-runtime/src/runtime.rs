@@ -26,6 +26,7 @@ use crate::{translate, Host, RawEvent};
 use y901_ui::{Size, UiEvent, UiTree};
 
 use crate::render_stats::{self, RenderStats, StageId};
+use crate::session::{WindowControlAction, WindowControlSource};
 use crate::window::{RenderOutcome, WindowBackend};
 
 /// 空闲时的默认等待上限（毫秒）。
@@ -515,7 +516,19 @@ pub fn run_loop<W: WindowBackend>(
     tree: &mut UiTree,
     host: &mut dyn Host,
 ) -> Result<(), String> {
-    run_loop_inner(window, tree, host, None)
+    run_loop_inner(window, tree, host, None, None)
+}
+
+/// 跑会话窗口循环：在普通循环上增加 Close/Focus 控制动作。
+///
+/// 后端会话路径使用它；普通 [`run_loop`] 不传入控制源，因此没有额外分支开销。
+pub fn run_loop_with_session<W: WindowBackend>(
+    window: &mut W,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    control: &mut dyn WindowControlSource,
+) -> Result<(), String> {
+    run_loop_inner(window, tree, host, None, Some(control))
 }
 
 /// 跑事件循环，并在每个真实帧边界维护一个桌面诊断 probe。
@@ -529,7 +542,19 @@ pub fn run_loop_with_debug<W: WindowBackend>(
     host: &mut dyn Host,
     probe: &crate::debug::DebugProbe,
 ) -> Result<(), String> {
-    run_loop_inner(window, tree, host, Some(probe))
+    run_loop_inner(window, tree, host, Some(probe), None)
+}
+
+/// 同时维护桌面诊断 probe 与会话控制。
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+pub fn run_loop_with_debug_and_session<W: WindowBackend>(
+    window: &mut W,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    probe: &crate::debug::DebugProbe,
+    control: &mut dyn WindowControlSource,
+) -> Result<(), String> {
+    run_loop_inner(window, tree, host, Some(probe), Some(control))
 }
 
 fn run_loop_inner<W: WindowBackend>(
@@ -537,6 +562,7 @@ fn run_loop_inner<W: WindowBackend>(
     tree: &mut UiTree,
     host: &mut dyn Host,
     debug_probe: OptionalDebugProbe<'_>,
+    mut session_control: Option<&mut dyn WindowControlSource>,
 ) -> Result<(), String> {
     #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
     let _ = debug_probe;
@@ -686,12 +712,29 @@ fn run_loop_inner<W: WindowBackend>(
         } else {
             idle_ms.min(tick_due_ms)
         };
-        let Some(raws) = window.wait_events(wait_ms) else {
+        let mut control_events = Vec::new();
+        if let Some(control) = session_control.as_deref_mut() {
+            while let Some(action) = control.poll_control() {
+                match action {
+                    WindowControlAction::Close => {
+                        control_events.push(RawEvent::Close);
+                        break;
+                    }
+                    WindowControlAction::Focus => {
+                        if let Err(error) = window.request_focus() {
+                            eprintln!("[y901] 聚焦窗口失败：{error}");
+                        }
+                    }
+                }
+            }
+        }
+        let Some(mut raws) = window.wait_events(wait_ms) else {
             // `None` 是旧后端的强制终止表达：不可否决，但仍执行最终 Tick
             // 与命令清理，不能把 PTY / 后台任务的收尾命令丢掉。
             finish_termination(tree, host);
             return Ok(());
         };
+        raws.append(&mut control_events);
         let tick_now = Instant::now();
         let dt = tick_now.saturating_duration_since(last_tick);
         // Do not count event-wait time against the work budget or present_ms.

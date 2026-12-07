@@ -31,6 +31,9 @@ pub mod runtime;
 /// 事件循环需要的最小窗口抽象（原 y901-backend-common::window）。
 pub mod window;
 
+/// 应用会话与运行期多窗口管理。
+pub mod session;
+
 // 模块自带 `//!` 文档（含 intra-doc 链接）。**不要在这里加 `///`**：
 // 外层文档与内层文档会被合并，而链接按**父作用域**（crate 根）解析，
 // 于是 `[Stage]` / `[enabled]` 这些模块内条目会全部变成断链（rustdoc -D warnings 会红）。
@@ -290,6 +293,25 @@ pub trait PlatformRuntime {
             }
         }
         Ok(())
+    }
+
+    /// 运行一个可动态管理窗口的应用会话。
+    ///
+    /// `initial` 是启动时的窗口列表；之后应用可以保存
+    /// [`session::SessionHandle`] 并调用 `open` / `close` / `focus` / `quit`。
+    /// 所有窗口关闭后返回。默认实现返回
+    /// [`session::SessionError::Unsupported`] 对应的错误文本；当前
+    /// Win32 与 X11 覆写该方法，Web 明确保持单 canvas。
+    ///
+    /// 与 [`PlatformRuntime::run_many`] 不同，会话模式允许在运行期改变窗口集合，
+    /// 因此 `WindowId` 是公开身份，窗口线程下标不再是身份。
+    fn run_session(
+        &mut self,
+        initial: Vec<Options>,
+        make: crate::session::SessionWindowFactory,
+    ) -> Result<(), String> {
+        let _ = (initial, make);
+        Err("run_session: 当前后端不支持运行期多窗口会话".to_string())
     }
 }
 

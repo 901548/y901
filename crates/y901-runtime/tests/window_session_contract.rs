@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use y901_runtime::runtime::{frame_step, run_loop};
+use y901_runtime::runtime::{frame_step, run_loop, run_loop_with_session};
+use y901_runtime::session::{WindowControlAction, WindowControlSource};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, Options, PlatformRuntime, RawEvent, SessionEndInfo, WindowFactory};
 use y901_ui::layout::LayoutCache;
@@ -206,6 +207,7 @@ struct MockWindow {
     wait_calls: usize,
     forced_close: bool,
     after_frame_text: Option<String>,
+    focus_calls: usize,
 }
 
 impl MockWindow {
@@ -216,6 +218,7 @@ impl MockWindow {
             wait_calls: 0,
             forced_close: false,
             after_frame_text: None,
+            focus_calls: 0,
         }
     }
 
@@ -226,6 +229,7 @@ impl MockWindow {
             wait_calls: 0,
             forced_close: false,
             after_frame_text: None,
+            focus_calls: 0,
         }
     }
 }
@@ -268,6 +272,40 @@ impl WindowBackend for MockWindow {
     fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
         Ok(RenderOutcome::Skipped)
     }
+
+    fn request_focus(&mut self) -> Result<(), String> {
+        self.focus_calls += 1;
+        Ok(())
+    }
+}
+
+struct MockControl {
+    actions: VecDeque<WindowControlAction>,
+}
+
+impl WindowControlSource for MockControl {
+    fn poll_control(&mut self) -> Option<WindowControlAction> {
+        self.actions.pop_front()
+    }
+}
+
+#[test]
+fn session_control_focuses_then_injects_one_close_request() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
+    let mut tree = make_tree();
+    let mut window = MockWindow::with_batches([vec![]]);
+    let mut control = MockControl {
+        actions: VecDeque::from([WindowControlAction::Focus, WindowControlAction::Close]),
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("控制源注入 Close 后应正常退出");
+
+    assert_eq!(window.focus_calls, 1, "Focus 必须真正调用后端");
+    assert_eq!(host.close_calls, 1, "Close 必须合并成一次关闭决策");
+    assert_eq!(window.wait_calls, 1, "批准后不得继续等待下一批事件");
 }
 
 #[test]

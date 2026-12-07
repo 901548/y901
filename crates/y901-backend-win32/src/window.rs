@@ -190,7 +190,9 @@ fn backend_dirty_plan(
     (Some(clamped), stats)
 }
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, SetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -201,23 +203,23 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_ESCAPE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IsWindow,
     LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
-    SetCursor, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, ENDSESSION_LOGOFF,
-    GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE,
-    MSG, PM_REMOVE, QS_ALLINPUT, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL,
+    ENDSESSION_LOGOFF, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IDC_SIZENS, IDC_SIZEWE, MSG, PM_REMOVE, QS_ALLINPUT, SW_RESTORE, SW_SHOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ENDSESSION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -5865,6 +5867,45 @@ mod device_rebuild_image_tests {
 use y901_runtime::window::RenderOutcome;
 
 impl y901_runtime::window::WindowBackend for Window {
+    fn request_focus(&mut self) -> Result<(), String> {
+        self.require_live_own("请求窗口聚焦")?;
+
+        // SAFETY: HWND 已由生命周期身份确认仍属于本对象；三个调用都只在窗口
+        // 自己的 UI 线程上执行（run_loop 的会话控制路径）。
+        unsafe {
+            ShowWindow(self.hwnd, SW_RESTORE);
+        }
+        self.require_live_own("请求窗口聚焦")?;
+
+        unsafe {
+            SetLastError(0);
+        }
+        let foreground = unsafe { SetForegroundWindow(self.hwnd) };
+        if foreground == 0 {
+            let error = unsafe { GetLastError() };
+            return Err(format!(
+                "SetForegroundWindow 被系统拒绝（hwnd=0x{:X}, GetLastError={error}）",
+                self.hwnd as isize
+            ));
+        }
+
+        self.require_live_own("请求窗口聚焦")?;
+        unsafe {
+            SetLastError(0);
+        }
+        let previous_focus = unsafe { SetFocus(self.hwnd) };
+        if previous_focus.is_null() {
+            let error = unsafe { GetLastError() };
+            if error != 0 {
+                return Err(format!(
+                    "SetFocus 被系统拒绝（hwnd=0x{:X}, GetLastError={error}）",
+                    self.hwnd as isize
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
         Window::set_fullscreen(self, on)
     }

@@ -3998,6 +3998,22 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
     ) -> Result<(), String> {
         WasmRuntime::run(self, host, build)
     }
+
+    /// 浏览器只有一个 page/canvas，不提供桌面式运行期多窗口会话。
+    ///
+    /// 需要多个独立画布时使用 `y901_shell::create_runtime_on` 创建多个
+    /// runtime 实例；它们不是同一个 `run_session` 的窗口集合。
+    fn run_session(
+        &mut self,
+        _initial: Vec<y901_runtime::Options>,
+        _make: y901_runtime::session::SessionWindowFactory,
+    ) -> Result<(), String> {
+        Err(
+            "run_session: Web 后端是单 page/canvas，不支持运行期多窗口；\
+             请用 create_runtime_on 为每个 canvas 建立独立 runtime"
+                .to_string(),
+        )
+    }
 }
 
 #[cfg(test)]

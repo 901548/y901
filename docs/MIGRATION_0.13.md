@@ -159,11 +159,61 @@ let y = -(pos.y_offset as f32 * scale);
 
 `glyph_top` 与逐字形垂直补偿**没有改动**；本次只修正 shaped 偏移的坐标方向。
 
-## 5. 后续条目
+## 5. 从 `run_many` 迁移到 `run_session`
+
+`run_many` 仍适用于启动时窗口集合固定的场景；需要运行期开窗、关窗、聚焦或
+统一会话事件时，改用 `run_session`。
+
+0.12 / 早期 0.13：
+
+```rust
+runtime.run_many(
+    vec![Options::default(), inspector_options],
+    Box::new(|index| {
+        let host = Box::new(MyHost::new(index));
+        let tree = build_window(index);
+        (host, tree)
+    }),
+)?;
+```
+
+0.13 M2 会话 API：
+
+```rust
+use y901_runtime::session::SessionHandle;
+
+runtime.run_session(
+    vec![Options::default(), inspector_options],
+    Box::new(|id, options, session: SessionHandle| {
+        let host = Box::new(MyHost::new(id, session.clone()));
+        let tree = build_window(id, options);
+        (host, tree)
+    }),
+)?;
+```
+
+迁移要点：
+
+- 工厂参数从 `usize` 索引改为稳定的 `WindowId`；窗口日志、路由和状态键都改用
+  `WindowId`，不要再依赖工厂调用顺序。
+- `SessionHandle` 可克隆并保存在 Host 或应用协调器中；后续用
+  `open` / `close` / `focus` / `quit` 提交运行期请求。
+- `open` 返回 id 只表示请求已入队；建窗成功或失败通过
+  `SessionEvent::Opened` / `SessionEvent::OpenFailed` 观察。
+- 关闭是可否决请求：目标窗口的 `Host::on_close_request` 返回 `false` 时不会
+  关闭；`quit` 也不是强制终止。
+- 在一个协调点 `drain_events()`；事件队列共享且有界，多个消费者会互相漏事件。
+- `initial` 不能为空：空列表直接返回 `Ok(())`，且不会产生可继续开窗的句柄。
+  需要初始无窗口的启动模型必须等后续 API。
+- Web 的 `run_session` 明确返回 unsupported；需要多个独立画布时，不要把它
+  当作一个多窗口会话。
+
+## 6. 后续条目
 
 0.13 完成前，本文还会补充：
 
-- `WindowId` / 窗口会话 API；
+- Win32 真窗口、X11 真 X 服务器验收与示例人工验收的平台差异；
 - 新增产品组件的 feature/API 说明。
 
-这些内容在契约冻结前不会写成既成事实。
+核心 `WindowId` / `SessionHandle` 契约已落盘；平台接线与示例验收完成前，
+不会把尚未跑过的真窗口行为写成既成事实。

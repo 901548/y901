@@ -1,10 +1,25 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-07（Asia/Shanghai）** · **`0.12.0` 已发布**（代码候选 `be8634e`，证据/tag 提交 `923b917`，tag object `3924ccad`）；crates.io 12/12、GitHub Release、独立 consumer 与 docs.rs 12/12 均已验证。M1–M4 完成，M5 是默认关闭的实验切片。发布提交 CI 运行 `47808493716` 全绿；Win32 UIA 原生弹层 9/9 PASS。
-> **下一步**：0.13 M0 已提交为 `460ff36`，M1 已在工作树收口：1080p
+> 最后更新：**2026-12-08（Asia/Shanghai）** · **`0.12.0` 已发布**（代码候选 `be8634e`，证据/tag 提交 `923b917`，tag object `3924ccad`）；crates.io 12/12、GitHub Release、独立 consumer 与 docs.rs 12/12 均已验证。M1–M4 完成，M5 是默认关闭的实验切片。发布提交 CI 运行 `47808493716` 全绿；Win32 UIA 原生弹层 9/9 PASS。
+> **下一步**：0.13 M0 已提交为 `460ff36`；M1 已在工作树收口：1080p
 > full/partial/static + 三轮 p95、10k/50k tree ops、shaped/bidi、atlas pressure
 > 全部接入统一性能入口，WebGL 1,133,002 B。默认 `perf-gate.ps1 -Offline`
-> **9/9 PASS**，frame 60 帧 × 3 轮 PASS。下一里程碑是 M2 多窗口会话。
+> **9/9 PASS**，frame 60 帧 × 3 轮 PASS。
+> **M2 核心会话 API 已在工作树**：`y901-runtime::session` 已定义
+> `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` /
+> `SessionError` 与协调器，`PlatformRuntime::run_session`、
+> `run_loop_with_session` 已落盘，Web 明确 unsupported；Win32/X11 的
+> `run_session`/`request_focus`、平台会话测试、`y901-shell` 重导出和
+> `multi_window` 会话示例也已进入工作树，设计见
+> [design/multi-window-session.md](design/multi-window-session.md)。
+> **已验证**：Win32 `session_runtime` 2 passed（3 窗→关中间→开第 4 窗、工厂
+> panic）；X11 WSL/Xvfb 动态开关、A/B 聚焦与 20 轮 open/close 通过（线程数
+> 8→2）；runtime 会话控制契约 8 passed；全仓 check/clippy 通过。
+> 后续按顺序完成：① Win32 焦点/IME/原生弹层 owner/跨 DPI 隔离与跨窗口拖放；
+> ② X11 多层弹层 owner、`WM_DELETE_WINDOW`、grab/XID 泄漏指标与真实 WM 时序；
+> ③ `multi_window` 三窗口/偏好/检查器/运行期新建关闭的人工验收；④ 跑 M2
+> 完整平台门禁并把证据写入 `STATUS`/`ACCEPTANCE`。动态生命周期测试不能代替
+> 隔离性验收。
 > 计划见 [PLAN_0.13.0.md](PLAN_0.13.0.md)。
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
@@ -21,8 +36,8 @@
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据 | `PUBLISH: OK（0.11.0）`；12/12 crate 均为 `max_version=0.11.0` / `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 | [publish](evidence/publish-v0.11.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、[consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log) |
 | 构建产物 / 临时目录 | **只写 `F:\Y901\target*`**：`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份 | `docs/evidence/disk-migration-2026-12-06.log` |
-| Windows 测试 | **2179 passed / 0 failed / 98 ignored / 267 targets**；inventory **231 binaries / 2268 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
-| `--include-ignored` 全量 | **2277 passed / 0 failed / 267 targets**（2026-12-07 0.13 M1 候选 `e2abcec` 复测） | `docs/evidence/numbers.txt` |
+| Windows 测试 | **2184 passed / 0 failed / 98 ignored / 269 targets**；inventory **232 binaries / 2273 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
+| `--include-ignored` 全量 | **2282 passed / 0 failed / 269 targets**（2026-12-08 0.13 M2 工作树复测，`HEAD=23fc7cb` + dirty） | `docs/evidence/numbers.txt` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **0.12.0 干净树发布证据**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
 | Win32 UIA 原生弹层（0.12 当前 HEAD） | **9/9 PASS**：真实窗口串行验证几何/输入/焦点、独立 UIA 根与 Action 回派、挂载失败保留原生表面、surface-local bounds、三层 z-order/IME、键盘路由、IME 锚点延迟、外部销毁重建与整栈回退；日志带 `HEAD=3c5fec7` / `WORKTREE_DIRTY=0` | `docs/evidence/a11y-smoke-2026-12-07.log` |
 | 0.11.0 平台证据 | **Windows / Linux / Win32 UIA / cargo-deny 全部 PASS**：Windows 2162/97/266、include-ignored 2259；Linux 2102/40/266（15 步全 0）；Win32 原生弹层 UIA 9/9；`cargo deny check` 使用缓存 advisory 镜像完成，结果为 `advisories ok`。所有平台证据均标 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/numbers-v0.11.0-release-snapshot.txt`、`linux-numbers.txt`、`a11y-smoke-2026-12-06.log`、`cross-platform/linux-verify-2026-12-06-release.log`、`cargo-deny-online-v0.11.0-2026-12-06.log` |

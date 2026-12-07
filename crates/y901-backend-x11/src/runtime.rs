@@ -23,6 +23,10 @@
 
 use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
+use y901_runtime::session::{
+    run_with_spawner, SessionHandle, SessionSpawner, SessionWindowFactory, WindowControlReceiver,
+    WindowControlSource,
+};
 use y901_runtime::{EventSource, Host, Options, PlatformRuntime};
 use y901_ui::{PopupHosting, Size, UiTree};
 
@@ -214,20 +218,232 @@ fn apply_ui_options(tree: &mut UiTree, options: &Options) {
     }
 }
 
+/// 建立并初始化一个 X11 主窗口。
+///
+/// 普通 `run` 与会话窗口线程共用这条路径，确保 DPI、字体、IBus、原生弹层与
+/// 运行期缩放配方不会在两条入口之间漂移。
+fn create_configured_window(options: &Options) -> Result<X11Window, String> {
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    if display.is_empty() {
+        return Err("DISPLAY 未设置：请在 X 会话或 Xvfb 下运行（如 xvfb-run -a）".to_string());
+    }
+
+    // **DPI 缩放**：先连一次服务器，读 **XSettings**（桌面设置服务）→ 根窗口
+    // `Xft.dpi`（Xresources）→ XRandR 活动输出物理 DPI → 屏幕毫米尺寸，按优先级推 `scale`。
+    // 为什么先探再建窗：软后端要用**物理**尺寸分配缓冲、字形引擎要用**物理**字号；
+    // 这两者都得在 `X11Window::create` 之前就定下来（它只接收已建好的 soft）。
+    let dpi_scale = match crate::conn::Connection::connect(&display) {
+        Ok(mut conn) => {
+            let info = conn.info().clone();
+            let xsettings = crate::window::read_xsettings(&mut conn, 0);
+            let xft_dpi = crate::window::read_xft_dpi(&mut conn, info.root);
+            // 只是**查询**：没有 XRandR / 老版本 / 无活动输出都返回空，不影响旧路径。
+            let outputs = conn.active_output_dpis().unwrap_or_default();
+            if let Some(x) = xsettings {
+                eprintln!("[y901] XSettings：{x:?}");
+            }
+            if !outputs.is_empty() {
+                eprintln!(
+                    "[y901] XRandR 活动输出 {} 个（物理 DPI 仅作单屏回退；多屏按位置查询见 randr::dpi_at）",
+                    outputs.len()
+                );
+            }
+            crate::window::dpi_scale_with_xsettings_and_outputs(
+                &info,
+                xsettings,
+                xft_dpi,
+                Some(&outputs),
+            )
+        }
+        Err(e) => {
+            eprintln!("[y901] 读取 X11 屏幕信息失败（{e}），DPI 按 1.0 处理");
+            1.0
+        }
+    };
+    let width = ((options.width() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
+    let height = ((options.height() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
+
+    // 字形引擎：Linux 上只有自研引擎（没有 DirectWrite）。
+    // 字号同样要乘 `dpi_scale`：引擎按**物理像素**光栅化，逻辑字号由 UI 层消费。
+    let font = options.font_ref().cloned().unwrap_or_default();
+    let soft = build_soft(
+        width,
+        height,
+        dpi_scale,
+        &font,
+        options.theme_ref().cloned(),
+    )?;
+
+    let mut window = X11Window::create(crate::window::CreateArgs {
+        display: &display,
+        width: width as u16,
+        height: height as u16,
+        title: options.title(),
+        soft,
+        fullscreen: options.fullscreen_enabled(),
+    })?;
+
+    // 原生弹层需要独立表面的软光栅器；字体/主题/DPI 必须与主窗口一致，
+    // 否则同一棵树在主窗口与弹层里会画成两种字号或两套配色。
+    {
+        let popup_font = font.clone();
+        let popup_theme = options.theme_ref().cloned();
+        window.set_soft_factory(Box::new(move |w, h, scale| {
+            build_soft(w, h, scale, &popup_font, popup_theme)
+        }));
+    }
+
+    // **运行期跟随桌面缩放**：把"按新缩放建一份软后端"的配方交给窗口。
+    // 不注入时窗口根本不查设置（默认零开销）；注入后每秒最多查一次。
+    {
+        let logical = (options.width() as f32, options.height() as f32);
+        let font = font.clone();
+        let theme = options.theme_ref().cloned();
+        window.set_rescale_factory(
+            dpi_scale,
+            Box::new(move |scale: f32| {
+                let w = ((logical.0 * scale).round() as u32).clamp(1, u16::MAX as u32);
+                let h = ((logical.1 * scale).round() as u32).clamp(1, u16::MAX as u32);
+                build_soft(w, h, scale, &font, theme)
+            }),
+        );
+    }
+    eprintln!(
+        "[y901] X11 后端就绪：display={display} 逻辑 {}x{}（物理 {width}x{height}，scale={dpi_scale:.2}），字形引擎=自研 TTF",
+        options.width(),
+        options.height()
+    );
+
+    // **IBus 输入法（M1）**：连接失败就降级为 `NoIme`——
+    // 按键一律放行，与“没有 IME”完全一致（不崩、不吞键）。
+    match crate::ime::ibus::IbusIme::connect("libpinyin") {
+        Ok(ibus_ime) => {
+            eprintln!(
+                "[y901] IBus 输入法已连接：context={} engine=libpinyin",
+                ibus_ime.context_path()
+            );
+            window.set_ime(Box::new(ibus_ime));
+        }
+        Err(e) => {
+            eprintln!("[y901] IBus 不可用（{e}），IME 已关闭：英文输入行为不变");
+        }
+    }
+    // 每个原生弹层都使用独立 D-Bus 连接/InputContext。主上下文不参与
+    // 弹层按键与候选，避免弹层关闭后 Commit/Preedit 串回主窗口。
+    window.set_popup_ime_factory(Box::new(|| {
+        crate::ime::ibus::IbusIme::connect_unfocused("libpinyin")
+            .map(|ime| Box::new(ime) as Box<dyn crate::ime::ImeClient>)
+    }));
+
+    Ok(window)
+}
+
 /// 走普通事件循环；仅当本窗口绑定了 `desktop-debug` probe 时走调试入口。
 fn run_window_loop(
     window: &mut X11Window,
     tree: &mut UiTree,
     host: &mut dyn Host,
     options: &Options,
+    control: Option<&mut dyn WindowControlSource>,
 ) -> Result<(), String> {
     #[cfg(feature = "desktop-debug")]
     if let Some(probe) = options.debug_probe_ref() {
-        return y901_runtime::runtime::run_loop_with_debug(window, tree, host, probe);
+        return match control {
+            Some(control) => y901_runtime::runtime::run_loop_with_debug_and_session(
+                window, tree, host, probe, control,
+            ),
+            None => y901_runtime::runtime::run_loop_with_debug(window, tree, host, probe),
+        };
     }
     #[cfg(not(feature = "desktop-debug"))]
     let _ = options;
-    y901_runtime::runtime::run_loop(window, tree, host)
+    match control {
+        Some(control) => y901_runtime::runtime::run_loop_with_session(window, tree, host, control),
+        None => y901_runtime::runtime::run_loop(window, tree, host),
+    }
+}
+
+/// 在一个会话窗口线程内完成建窗、工厂调用、waker 注入、首帧布局与事件循环。
+fn run_session_window(
+    id: y901_runtime::session::WindowId,
+    options: Options,
+    session: SessionHandle,
+    make: Arc<Mutex<SessionWindowFactory>>,
+    mut control: WindowControlReceiver,
+) -> Result<(), String> {
+    #[cfg(feature = "desktop-debug")]
+    let _debug_startup = mark_debug_ui_thread(&options)?;
+
+    let mut window = create_configured_window(&options)?;
+    let (mut host, mut tree) = {
+        let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard(id, options.clone(), session)
+    };
+
+    let waker = window.waker();
+    host.attach_waker(Arc::clone(&waker));
+    control.set_waker(waker);
+
+    apply_ui_options(&mut tree, &options);
+    let (sw, sh) = (window.soft().width(), window.soft().height());
+    tree.layout(Size::new(sw as f32, sh as f32), window.soft_mut());
+
+    run_window_loop(
+        &mut window,
+        &mut tree,
+        host.as_mut(),
+        &options,
+        Some(&mut control),
+    )
+}
+
+/// 保证会话窗口线程结束时 `on_exit` 恰好调用一次（含 panic unwind）。
+type SessionExitCallback = Box<dyn FnOnce(Result<(), String>) + Send>;
+
+struct SessionExitGuard {
+    on_exit: Option<SessionExitCallback>,
+}
+
+impl SessionExitGuard {
+    fn new(on_exit: SessionExitCallback) -> Self {
+        Self {
+            on_exit: Some(on_exit),
+        }
+    }
+
+    fn finish(&mut self, result: Result<(), String>) {
+        if let Some(on_exit) = self.on_exit.take() {
+            on_exit(result);
+        }
+    }
+}
+
+impl Drop for SessionExitGuard {
+    fn drop(&mut self) {
+        self.finish(Err("窗口线程 panic".to_string()));
+    }
+}
+
+impl SessionSpawner for X11Runtime {
+    fn spawn_session_window(
+        &mut self,
+        id: y901_runtime::session::WindowId,
+        options: Options,
+        session: SessionHandle,
+        make: Arc<Mutex<SessionWindowFactory>>,
+        control: WindowControlReceiver,
+        on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+        std::thread::Builder::new()
+            .name(format!("y901-x11-session-{}", id.get()))
+            .spawn(move || {
+                let mut exit = SessionExitGuard::new(on_exit);
+                let result = run_session_window(id, options, session, make, control);
+                exit.finish(result.clone());
+                result
+            })
+            .map_err(|error| format!("启动窗口线程失败：{error}"))
+    }
 }
 
 impl PlatformRuntime for X11Runtime {
@@ -241,119 +457,9 @@ impl PlatformRuntime for X11Runtime {
         // 与 attach 成功；失败或 panic 时由它 detach + notify。
         #[cfg(feature = "desktop-debug")]
         let _debug_startup = mark_debug_ui_thread(&options)?;
-        let display = std::env::var("DISPLAY").unwrap_or_default();
-        if display.is_empty() {
-            return Err("DISPLAY 未设置：请在 X 会话或 Xvfb 下运行（如 xvfb-run -a）".to_string());
-        }
 
         let started = std::time::Instant::now();
-
-        // **DPI 缩放**：先连一次服务器，读 **XSettings**（桌面设置服务）→ 根窗口
-        // `Xft.dpi`（Xresources）→ XRandR 活动输出物理 DPI → 屏幕毫米尺寸，按优先级推 `scale`。
-        // 为什么先探再建窗：软后端要用**物理**尺寸分配缓冲、字形引擎要用**物理**字号；
-        // 这两者都得在 `X11Window::create` 之前就定下来（它只接收已建好的 soft）。
-        let dpi_scale = match crate::conn::Connection::connect(&display) {
-            Ok(mut conn) => {
-                let info = conn.info().clone();
-                let xsettings = crate::window::read_xsettings(&mut conn, 0);
-                let xft_dpi = crate::window::read_xft_dpi(&mut conn, info.root);
-                // 只是**查询**：没有 XRandR / 老版本 / 无活动输出都返回空，不影响旧路径。
-                let outputs = conn.active_output_dpis().unwrap_or_default();
-                if let Some(x) = xsettings {
-                    eprintln!("[y901] XSettings：{x:?}");
-                }
-                if !outputs.is_empty() {
-                    eprintln!(
-                        "[y901] XRandR 活动输出 {} 个（物理 DPI 仅作单屏回退；多屏按位置查询见 randr::dpi_at）",
-                        outputs.len()
-                    );
-                }
-                crate::window::dpi_scale_with_xsettings_and_outputs(
-                    &info,
-                    xsettings,
-                    xft_dpi,
-                    Some(&outputs),
-                )
-            }
-            Err(e) => {
-                eprintln!("[y901] 读取 X11 屏幕信息失败（{e}），DPI 按 1.0 处理");
-                1.0
-            }
-        };
-        let width = ((options.width() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
-        let height =
-            ((options.height() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
-
-        // 字形引擎：Linux 上只有自研引擎（没有 DirectWrite）。
-        // 字号同样要乘 `dpi_scale`：引擎按**物理像素**光栅化，逻辑字号由 UI 层消费。
-        let font = options.font_ref().cloned().unwrap_or_default();
-        let soft = build_soft(
-            width,
-            height,
-            dpi_scale,
-            &font,
-            options.theme_ref().cloned(),
-        )?;
-
-        let mut window = X11Window::create(crate::window::CreateArgs {
-            display: &display,
-            width: width as u16,
-            height: height as u16,
-            title: options.title(),
-            soft,
-            fullscreen: options.fullscreen_enabled(),
-        })?;
-
-        // 原生弹层需要独立表面的软光栅器；字体/主题/DPI 必须与主窗口一致，
-        // 否则同一棵树在主窗口与弹层里会画成两种字号或两套配色。
-        {
-            let popup_font = font.clone();
-            let popup_theme = options.theme_ref().cloned();
-            window.set_soft_factory(Box::new(move |w, h, scale| {
-                build_soft(w, h, scale, &popup_font, popup_theme)
-            }));
-        }
-
-        // **运行期跟随桌面缩放**：把"按新缩放建一份软后端"的配方交给窗口。
-        // 不注入时窗口根本不查设置（默认零开销）；注入后每秒最多查一次。
-        {
-            let logical = (options.width() as f32, options.height() as f32);
-            let font = font.clone();
-            let theme = options.theme_ref().cloned();
-            window.set_rescale_factory(
-                dpi_scale,
-                Box::new(move |scale: f32| {
-                    let w = ((logical.0 * scale).round() as u32).clamp(1, u16::MAX as u32);
-                    let h = ((logical.1 * scale).round() as u32).clamp(1, u16::MAX as u32);
-                    build_soft(w, h, scale, &font, theme)
-                }),
-            );
-        }
-        eprintln!(
-            "[y901] X11 后端就绪：display={display} 逻辑 {}x{}（物理 {width}x{height}，scale={dpi_scale:.2}），字形引擎=自研 TTF",
-            options.width(), options.height()
-        );
-
-        // **IBus 输入法（M1）**：连接失败就降级为 `NoIme`——
-        // 按键一律放行，与“没有 IME”完全一致（不崩、不吞键）。
-        match crate::ime::ibus::IbusIme::connect("libpinyin") {
-            Ok(ibus_ime) => {
-                eprintln!(
-                    "[y901] IBus 输入法已连接：context={} engine=libpinyin",
-                    ibus_ime.context_path()
-                );
-                window.set_ime(Box::new(ibus_ime));
-            }
-            Err(e) => {
-                eprintln!("[y901] IBus 不可用（{e}），IME 已关闭：英文输入行为不变");
-            }
-        }
-        // 每个原生弹层都使用独立 D-Bus 连接/InputContext。主上下文不参与
-        // 弹层按键与候选，避免弹层关闭后 Commit/Preedit 串回主窗口。
-        window.set_popup_ime_factory(Box::new(|| {
-            crate::ime::ibus::IbusIme::connect_unfocused("libpinyin")
-                .map(|ime| Box::new(ime) as Box<dyn crate::ime::ImeClient>)
-        }));
+        let mut window = create_configured_window(&options)?;
 
         host.attach_waker(window.waker());
 
@@ -363,7 +469,7 @@ impl PlatformRuntime for X11Runtime {
         let (sw, sh) = (window.soft().width(), window.soft().height());
         tree.layout(Size::new(sw as f32, sh as f32), window.soft_mut());
 
-        let code = run_window_loop(&mut window, &mut tree, host.as_mut(), &options);
+        let code = run_window_loop(&mut window, &mut tree, host.as_mut(), &options, None);
 
         if let Ok(pixels) = code.as_ref().map(|_| window.soft().pixels()) {
             // 首帧统计：只在退出时打一次，避免每帧算一遍（run_loop 已打过耗时）
@@ -444,6 +550,14 @@ impl PlatformRuntime for X11Runtime {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    fn run_session(
+        &mut self,
+        initial: Vec<Options>,
+        make: SessionWindowFactory,
+    ) -> Result<(), String> {
+        run_with_spawner(self, initial, make)
     }
 }
 

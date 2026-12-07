@@ -1,6 +1,6 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0 / M1 已完成，M2 待启动（2026-12-07）
+> 状态：M0 / M1 已完成，M2 核心契约、Win32/X11 接线与示例已落盘，平台验收进行中（2026-12-07）
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -240,18 +240,38 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 
 目标：把“能并行打开几个窗口”升级为“应用可以管理窗口生命周期”。
 
+> 状态（2026-12-07）：**核心契约、Win32/X11 动态窗口生命周期与聚焦已验证，
+> 隔离性/示例人工验收/全量门禁进行中**。
+> `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` /
+> `SessionError`、会话协调器、`run_loop_with_session` 与 Web unsupported
+> 已进入工作树；Win32/X11 的 `run_session` / `request_focus`、平台会话测试、
+> shell 重导出和 `multi_window` 会话示例也已落盘。Win32 真窗口与 X11 Xvfb
+> 已跑通动态开关窗和聚焦；IME/原生弹层/DPI 隔离、跨窗口拖放、示例人工验收
+> 和全量门禁尚未完成，不能把动态生命周期测试当成 M2 完成。
+
 #### 契约设计
 
-在 `y901-runtime` 定义平台无关身份，在 `y901-shell` 做组合层：
+在 `y901-runtime` 定义平台无关身份，并由 `y901-shell` 重导出给应用；核心 API
+已按下面的形状落盘：
 
 ```rust
 pub struct WindowId(u64);
 
 pub enum WindowRequest {
-    Open(Options),
+    Open { id: WindowId, options: Box<Options> },
     Close(WindowId),
     Focus(WindowId),
     Quit,
+}
+
+pub struct SessionHandle { /* cloneable, session-scoped */ }
+
+impl SessionHandle {
+    pub fn open(&self, options: Options) -> Result<WindowId, SessionError>;
+    pub fn close(&self, id: WindowId) -> Result<(), SessionError>;
+    pub fn focus(&self, id: WindowId) -> Result<(), SessionError>;
+    pub fn quit(&self) -> Result<(), SessionError>;
+    pub fn drain_events(&self) -> Vec<SessionEvent>;
 }
 ```
 
@@ -264,20 +284,55 @@ pub enum WindowRequest {
 - Web 保持单 page/canvas，多窗口请求返回明确的 unsupported 错误；
 - 平台句柄（HWND/XID/canvas）不泄漏到 `WindowId` 或组件 API。
 
-#### 工作项
+#### 已完成的契约与核心代码
 
-- 支持运行期打开、关闭和重建窗口，不再要求启动时一次性给出完整 `Vec<Options>`。
-- 每个窗口的焦点、IME 上下文、原生弹层栈、剪贴板、指针捕获和 DPI 状态独立；
-  关闭一个窗口不得关闭其他窗口的 IME、弹层或事件队列。
-- Windows：
-  - 覆盖每显示器 DPI 变化、跨显示器移动、窗口重建和原生弹层 owner 更新；
-  - 验证同一进程内跨窗口拖放；如果平台语义只能做到进程内 payload，必须明确写出
-    限制，不伪装成系统级拖放。
-- X11：
-  - 覆盖运行期建窗/关窗、多层弹层 owner、键盘/指针 grab 回收和窗口销毁；
-  - 多窗口 DPI 仍以 X11 可用信息为准，不虚构每显示器 DPI。
-- `multi_window` 示例重写为应用会话示例，至少包含三个窗口、一个偏好窗口、
-  一个可关闭的检查器，以及运行期新建/关闭窗口。
+- [x] `WindowId`：从 `1` 单调分配、会话内不复用、`0` 无效、不暴露平台句柄。
+- [x] `SessionHandle` 请求模型：`open` / `close` / `focus` / `quit` /
+  `drain_events`。
+- [x] `SessionError` 与 `SessionEvent`：区分同步提交失败、异步开窗失败、
+  窗口结束和聚焦请求未送达。
+- [x] `run_with_spawner` 会话协调器：初始窗口、运行期请求、关闭注入、错误聚合、
+  最后一个窗口退出后结束。
+- [x] `PlatformRuntime::run_session` 默认契约与
+  `run_loop_with_session` / debug 会话循环；`WindowBackend::request_focus`
+  作为后端聚焦钩子。
+- [x] `y901-shell` 重导出 `SessionHandle` / `WindowId` / `SessionEvent` /
+  `SessionError` / `WindowRequest`，应用不必直接依赖 runtime 类型路径。
+- [x] Win32：`Win32Runtime` 实现 `SessionSpawner` / `run_session`，每个窗口
+  独立线程，`request_focus` 调用平台前台/焦点请求。
+- [x] X11：`X11Runtime` 实现 `SessionSpawner` / `run_session`，窗口线程复用
+  DPI/字体/IBus/原生弹层初始化，`request_focus` 走 EWMH
+  `_NET_ACTIVE_WINDOW` 并以 `SetInputFocus` 回退。
+- [x] 核心会话测试：`y901-runtime` id 唯一性、动态关闭/事件、Focus/Close
+  控制注入通过。
+- [x] Win32 真窗口动态生命周期：`cargo test -p y901-backend-win32 --test
+  session_runtime` **2 passed**；实际打开 3 窗、关闭中间窗、动态开第 4 窗、
+  全部收尾，并验证工厂 panic 带 `WindowId` 返回错误。
+- [x] X11 真 X 服务器：WSL + `xvfb-run` 下动态开关窗、A/B 焦点切换与
+  **20 轮 open/close** 通过；20 轮后 `/proc/self/task` 线程数 8→2。
+- [x] `multi_window` 示例改为三窗口应用会话：主窗口、偏好窗口、检查器，
+  支持 `Ctrl+N` / `Ctrl+W` / `Ctrl+Q` 和 `F1` / `F2` 聚焦。
+- [x] Web 明确返回 unsupported；多个 canvas runtime 不冒充同一会话。
+- [x] 设计记录：[design/multi-window-session.md](design/multi-window-session.md)。
+- [x] `y901-runtime` 会话模块内已有 id 唯一性和动态关闭/事件单测落盘；
+  只作为核心契约测试，不作为平台验收。
+
+#### 待完成
+
+- [ ] Win32 隔离验收：焦点和 IME 不串，原生弹层不跨 owner 存活；跨窗口
+  拖放语义必须明确写清进程内/系统级限制。
+- [ ] Win32 DPI/拖放：覆盖每显示器 DPI 变化、跨显示器移动、窗口重建和
+  原生弹层 owner 更新；跨窗口拖放若只能做到进程内 payload，必须写明限制。
+- [ ] X11 深水区：多层弹层 owner、`WM_DELETE_WINDOW` 关闭路径、grab/XID
+  泄漏指标与真实窗口管理器下的 EWMH 时序；多窗口 DPI 只报告 X11 可用信息，
+  不虚构每显示器 DPI。
+- [ ] 每个窗口的焦点、IME 上下文、原生弹层栈、剪贴板、指针捕获和 DPI 状态
+  在真实平台上相互隔离。
+- [ ] `multi_window` 人工验收：三窗口、关闭中间偏好窗口、运行期新建/关闭、
+  `F1`/`F2` 聚焦和 `Ctrl+Q` 否决路径。
+- [ ] 参考应用人工验收：只依赖公开 API 管理窗口，不直接依赖平台 backend。
+- [ ] 平台门禁与证据：记录 Win32/X11/Web 的行为差异；未跑过的真窗口和
+  Xvfb 项不得打勾。
 
 #### 验收
 

@@ -2,7 +2,7 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-07）**: **`0.12.0` 已发布。** 代码候选 A 为 `be8634e`，证据/tag 提交 B 为 `923b917`；annotated tag `v0.12.0`（tag object `3924ccad`）指向 B 并已推送。12/12 crate 在 crates.io 为 `0.12.0` 且 `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200。Win32 UIA 原生弹层 9/9 PASS，见 [a11y-smoke-2026-12-07.log](evidence/a11y-smoke-2026-12-07.log)。0.12 说明见 [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)。
+- **状态（2026-12-08）**: **`0.12.0` 已发布。** 代码候选 A 为 `be8634e`，证据/tag 提交 B 为 `923b917`；annotated tag `v0.12.0`（tag object `3924ccad`）指向 B 并已推送。12/12 crate 在 crates.io 为 `0.12.0` 且 `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200。Win32 UIA 原生弹层 9/9 PASS，见 [a11y-smoke-2026-12-07.log](evidence/a11y-smoke-2026-12-07.log)。0.12 说明见 [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)。
 - **FormField（2026-12-04，已随 0.10.0 发布）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
 - **Form 聚合校验（2026-12-04，已随 0.11.0 发布）**: 新增 `y901_widgets::Form` 控制器，按字段顺序汇总校验错误、把文案/无效态写回 `FormField`、聚焦首个可聚焦的无效字段，并提供 `summary` / JSON 报告；不读取具体输入控件，密码原文与业务类型仍留在应用层。
 - **Web 可编辑 ARIA 镜像 M5-B（0.12 实验切片，默认关闭）**: 新增默认关闭的 `web-editable-mirror` feature，让一个非敏感、启用、未只读、声明 `set_text` 的单行 `TextInput` 或多行 `TextArea` 由 `contenteditable="plaintext-only"` ARIA 镜像持有唯一真实焦点；密码和不兼容焦点仍回退隐藏原生代理。真实 Chrome CDP 覆盖单行 ASCII / Backspace / Unicode / composition / 全选替换 / Enter 禁换行，多行 Enter 单换行 / 尾随换行继续输入 / composition / 全选替换，合法 U+200B 输入与带标记尾随哨兵、单/多行镜像切换、敏感值零泄漏、DOM 篡改恢复与 `dispose()`；真实外部 `Ctrl+V` 只插入一次并可由框架 `Ctrl+Z` / `Ctrl+Y` 撤销/重做，CRLF/U+2028/U+2029 在剪贴板边界统一为 LF。Firefox 159 / WebKit 27.2 的 DOM 编辑、双实例所有权与销毁恢复也已 PASS（跨引擎真实 IME composition 尚缺）。**不是完整 M5，也不进入默认发布路径或 release wasm 预算矩阵。**
@@ -11,8 +11,8 @@
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **测试记录（0.13 M1 候选 `e2abcec`，当前）**: Windows `passed=2179` / `ignored=98` / `targets=267`，`--include-ignored` 全量 `include_ignored=2277` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定 `HEAD=e2abcec` / `WORKTREE_DIRTY=0`；M1 收口只改既有 ignored 基准与脚本，未新增测试函数，计数保持不变；Linux 仍引用 0.12 干净树快照，0.13 M1 尚未在 Linux 复跑。
-- **inventory**: **231 binaries / 2268 tests**（sum=2268 == listed=2268）；[test-inventory.txt](evidence/test-inventory.txt)。
+- **测试记录（0.13 M2 工作树，当前）**: Windows `passed=2184` / `ignored=98` / `targets=269`，`--include-ignored` 全量 `include_ignored=2282` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定基于 `23fc7cb` 的 `WORKTREE_DIRTY=23` 工作树；Linux 本阶段已用 WSL/Xvfb 跑 X11 会话专项，但完整 Linux 门禁仍引用 0.12 干净树快照，0.13 M2 尚未在 Linux 全量复跑。
+- **inventory**: **232 binaries / 2273 tests**（sum=2273 == listed=2273）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
@@ -20,7 +20,70 @@
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
-- **下一步（2026-12-07）**: 0.13 M0 / M1 已完成。M1 最终门禁 9/9 PASS，1080p frame 60 帧 × 3 轮 PASS，static/shaped/bidi/atlas 全部接入统一入口，WebGL 体积回收 173,671 B。下一里程碑是 M2 多窗口会话（`WindowId`、运行期开关窗口、窗口级焦点/IME/弹层/DPI 所有权）。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+- **下一步（2026-12-08）**: 0.13 M0 / M1 已完成。M2 核心多窗口会话契约、
+  Win32/X11 `run_session` / `request_focus`、`multi_window` 会话示例和 shell
+  重导出已落盘；Win32 真窗口（3 窗→关中间→开第 4 窗）与 X11 Xvfb（动态开关、
+  A/B 聚焦、20 轮循环）已实测通过。剩余：Win32 焦点/IME/原生弹层/跨 DPI 隔离、
+  跨窗口拖放语义、X11 多层弹层/grab 泄漏指标、示例人工验收和全量平台门禁。
+  0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+
+## 2026-12-07（续一百六十六）：0.13 M2 多窗口会话核心契约落盘（工作树）
+
+- **核心文件**：新增 `crates/y901-runtime/src/session.rs`，并在
+  `crates/y901-runtime/src/lib.rs` 增加 `pub mod session` 与
+  `PlatformRuntime::run_session`；`crates/y901-runtime/src/runtime.rs`
+  增加 `run_loop_with_session` / debug 版本；`crates/y901-runtime/src/window.rs`
+  增加 `WindowBackend::request_focus`。Win32/X11 均新增
+  `SessionSpawner` / `run_session` 与平台聚焦请求，X11 使用 EWMH
+  `_NET_ACTIVE_WINDOW`；`y901-shell` 重导出会话类型，`multi_window` 改为
+  三窗口会话示例；Web 明确返回 unsupported。这些是主代理尚未提交的工作树改动。
+- **会话测试文件**：新增 `crates/y901-runtime/tests/window_session_contract.rs`
+  的会话 Focus/Close 控制用例、`crates/y901-backend-win32/tests/session_runtime.rs`
+  真窗口动态开关/工厂 panic 用例、`crates/y901-backend-x11/tests/session_runtime.rs`
+  空列表/EWMH 编码/真 X 动态开关用例（X11 真窗口用例标 `#[ignore]`）。
+  这些测试已实际执行：Win32 **2 passed**（3 窗、关中间、开第 4 窗、工厂
+  panic）；X11 WSL/Xvfb 动态开关与 A/B 聚焦、20 轮 open/close 全部通过。
+- **窗口身份**：`WindowId` 是从 `1` 开始单调分配的会话内身份，`0` 无效，
+  关闭后不复用；它不是线程下标，也不暴露 `HWND`/`XID`/canvas。
+- **请求模型**：`SessionHandle::open` 先分配 id 并异步入队，实际建窗结果通过
+  `Opened` / `OpenFailed` 观察；`close` / `focus` / `quit` 都是请求，
+  其中关闭仍由目标窗口的 `Host::on_close_request` 否决或批准。`quit` 不是强杀，
+  只向所有当前窗口发送关闭请求，并拒绝后续新开窗。
+- **事件与错误**：`SessionError` 区分 `Closed` / `InvalidWindow` /
+  `Unsupported`；`SessionEvent` 覆盖 `Opened` / `OpenFailed` / `Closed` /
+  `FocusFailed`。共享事件队列上限 256，满时丢最旧事件，应用应只在一个协调点
+  `drain_events`。`FocusFailed` 只表示请求没有送达目标线程，不表示 WM 拒绝聚焦。
+- **初始空列表**：`run_with_spawner` 的 `initial` 为空时直接返回 `Ok(())`，
+  不调用工厂、不产生可继续开窗的 `SessionHandle`；当前必须至少提供一个初始窗口。
+- **工厂与关闭边界**：`SessionWindowFactory` 在目标窗口线程内调用，工厂顺序由
+  后端调度决定；后端必须用会话版循环消费 Close/Focus，并在线程结束（含 panic）
+  时恰好调用一次 `on_exit`。Win32/X11 已按该模型接线，并分别用真实窗口与
+  Xvfb 跑通动态生命周期和聚焦专项。
+- **Web 行为**：`WasmRuntime::run_session` 明确返回单 page/canvas unsupported；
+  多个 `create_runtime_on` 实例不是同一个会话。
+- **实际运行记录**：
+  - `cargo check -p y901-runtime --all-features`
+  - `cargo test -p y901-runtime --lib session`
+  - `cargo check --workspace --all-targets`
+  - `cargo test -p y901-runtime --test window_session_contract`：8 passed
+  - `cargo test -p y901-backend-win32 --test session_runtime`：2 passed，
+    真实窗口，无 `SKIP[ENV]`
+  - `cargo check -p y901-shell --example multi_window`
+  - `cargo check -p y901-backend-web --target wasm32-unknown-unknown --all-targets`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - WSL：`cargo test -p y901-backend-x11 --test session_runtime` → 2 passed /
+    3 ignored；`LIBGL_ALWAYS_SOFTWARE=1 Y901_FORCE_SOFT=1 xvfb-run -a cargo test
+    -p y901-backend-x11 --test session_runtime -- --ignored` → 3 passed（动态
+    开关、A/B 焦点、20 轮循环）；20 轮后 `/proc/self/task` 线程数 8→2。
+- **仍待验证**：Win32 焦点/IME 跨窗口隔离、原生弹层 owner、跨 DPI 与跨窗口
+  拖放；X11 多层弹层 owner、`WM_DELETE_WINDOW`、grab/XID 泄漏指标与真实 WM
+  时序；`multi_window` 人工验收；最终平台门禁和证据归档。动态生命周期与聚焦
+  通过不等于这些深水区已完成。
+- **文档**：新增 [design/multi-window-session.md](design/multi-window-session.md)；
+  同步 [PLAN_0.13.0.md](PLAN_0.13.0.md)、[HANDOFF.md](HANDOFF.md)、
+  [ACCEPTANCE.md](ACCEPTANCE.md) 与 [MIGRATION_0.13.md](MIGRATION_0.13.md)。
+- **工作树**：代码、测试与文档均未 commit / tag / push / publish；当前门禁
+  已通过全量测试和 clippy，剩余隔离性验收后再收口提交。
 
 ## 2026-12-07（续一百六十五）：0.13 M1 完成：static frame / 三轮稳定性 / shaped / atlas（工作树）
 
@@ -77,7 +140,7 @@
 - **实测**：完整 60 帧 D3D11 + Soft PASS（D3D11 full wall p95 6.89–6.95 ms /
   partial 7.27–7.42 ms；Soft full 4.90–4.97 ms / partial 0.058–0.076 ms）；默认
   `perf-gate.ps1 -Offline` PASS（10k hit 1.7 ms / focus 4.2 ms / snapshot
-  15.8 ms；50k 25.7 / 7.5 / 142.9 ms）；计数 2179 passed / 98 ignored /
+  15.8 ms；50k 25.7 / 7.5 / 142.9 ms）；计数 2179 passed / 98 ignored / <!-- counts-exempt -->
   267 targets，include-ignored 2277，inventory 231/2268。<!-- counts-exempt -->
 - **仍未完成**：三轮稳定性与 p95 波动检查、static frame、shaped/bidi 文本
   预算、图集压力/热集重光栅化/上传次数统一入口。
