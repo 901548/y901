@@ -84,7 +84,7 @@ jobs:
       # runner 上按 wasm target 预热依赖，避免把“没缓存”误读成 Web 回归。
       - name: Fetch wasm dependencies for web smoke
         shell: pwsh
-        run: cargo fetch --workspace --target wasm32-unknown-unknown
+        run: cargo fetch --target wasm32-unknown-unknown
       # -SkipGpu：GitHub 的 windows runner 是虚拟机、没有 GPU，D3D 探针会 SKIP。
       # gate 默认不容忍 SKIP（"没跑"不能算"通过"），所以这里显式放行，并在日志里留痕。
       # 退出码：0 = GATE OK；2 = 「通过但不可发布」（这里有 SKIP，属 CI 的预期上限）。
@@ -151,7 +151,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb xauth xdotool fonts-noto-core fonts-noto-color-emoji
+            xvfb xauth xdotool \
+            libegl1 libgles2 libgl1-mesa-dri \
+            fonts-noto-core fonts-noto-color-emoji fonts-noto-cjk
       - name: Install Rust 1.92
         uses: dtolnay/rust-toolchain@master
         with:
@@ -166,6 +168,9 @@ jobs:
         env:
           # 空 = 联网（CI 没有本地 cargo 缓存）
           CARGO_FLAGS: ""
+          # GitHub 托管 runner 没有 GPU；Xvfb 下用 Mesa llvmpipe，
+          # 让 EGL/GLES3 路径仍然得到真实执行而不是 skip。
+          LIBGL_ALWAYS_SOFTWARE: "1"
       - name: Developer kit template (native + wasm)
         run: bash scripts/check-template.sh
         env:
@@ -219,6 +224,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # 真实字体矩阵需要 CJK 与多语言 Noto 面；缺字会导致测试失败，
+      # 不能用“本机没字体”给 shaping 放行。
+      - name: Install shaping test fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fonts-noto-core fonts-noto-color-emoji fonts-noto-cjk
       - name: Install Rust 1.92
         uses: dtolnay/rust-toolchain@master
         with:

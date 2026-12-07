@@ -29,6 +29,8 @@ function Between([string]$text, [string]$start, [string]$end) {
 
 $ci = Read-Text '.github/workflows/ci.yml'
 $windowsGate = Between $ci '  windows-gate:' '  linux-x11:'
+$linuxX11 = Between $ci '  linux-x11:' '  packaging:'
+$textShaping = Between $ci '  text-shaping:' '  a11y-bridge:'
 $semver = Between $ci '- name: cargo semver-checks' '  wasm-shaping-bundle:'
 $zeroC = Between $ci '- name: zero-C guard' '- name:'
 
@@ -43,7 +45,18 @@ Check 'windows gate verifies both wasm-bindgen versions' (
     $windowsGate -match 'expected wasm-bindgen 0\.2\.130'
 )
 Check 'windows gate fetches developer-template dependencies' ($windowsGate -match 'cargo fetch --manifest-path templates/y901-app/Cargo\.toml')
-Check 'windows gate fetches wasm dependencies' ($windowsGate -match 'cargo fetch --workspace --target wasm32-unknown-unknown')
+Check 'windows gate fetches wasm dependencies' (
+    $windowsGate -match 'cargo fetch --target wasm32-unknown-unknown' -and
+    $windowsGate -notmatch 'cargo fetch --workspace'
+)
+Check 'linux gate installs CJK fonts' ($linuxX11 -match 'fonts-noto-cjk')
+Check 'linux gate installs EGL/GLES software runtime' (
+    $linuxX11 -match 'libegl1' -and
+    $linuxX11 -match 'libgles2' -and
+    $linuxX11 -match 'libgl1-mesa-dri'
+)
+Check 'linux gate forces llvmpipe for the no-GPU runner' ($linuxX11 -match 'LIBGL_ALWAYS_SOFTWARE:\s*"1"')
+Check 'shaping job installs CJK fonts' ($textShaping -match 'fonts-noto-cjk')
 
 Check 'semver-checks has no check-semver-bump fallback' ($semver -notmatch 'check-semver-bump\.ps1')
 Check 'semver-checks has explicit audited bootstrap' ($semver -match 'Y901_SEMVER_BOOTSTRAP')
