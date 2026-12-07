@@ -11,7 +11,7 @@
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **测试记录（0.13 M0 工作树，当前）**: Windows `passed=2179` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2276` / `failed=0`；Linux 仍引用 0.12 干净树快照，0.13 M0 尚未在 Linux 复跑。Windows 证据 [numbers.txt](evidence/numbers.txt)。
+- **测试记录（0.13 M0 候选 `460ff36`，当前）**: Windows `passed=2179` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2276` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定 `HEAD=460ff36` / `WORKTREE_DIRTY=0`；Linux 仍引用 0.12 干净树快照，0.13 M0 尚未在 Linux 复跑。
 - **inventory**: **230 binaries / 2267 tests**（sum=2267 == listed=2267）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
@@ -22,7 +22,7 @@
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-07）**: 0.13 计划已落档 [PLAN_0.13.0.md](PLAN_0.13.0.md)，主题为 **Product Performance & Application Shell**：先收口 `FocusError`、图集契约和公开状态，再把 1080p/10k–50k 节点/WebGL 体积变成回归门禁，随后补多窗口会话、少量产品组件和只依赖公开 API 的参考应用。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
 
-## 2026-12-07（续一百六十二）：0.13 M0 契约清债（工作树）
+## 2026-12-07（续一百六十二）：0.13 M0 契约清债（候选 460ff36）
 
 - **FocusError**：`UiTree::set_focus` 改为 `Result<(), FocusError>`，区分
   `NotFound` / `NotFocusable` / `Vetoed`；无障碍动作映射与 Form 聚焦已同步，
@@ -49,7 +49,7 @@
   `cargo test --workspace` 为 **2179 passed / 0 failed / 97 ignored /
   266 targets**，`--include-ignored` 为 **2276 passed / 0 failed**；测试清单
   **230 binaries / 2267 tests**；missing_docs 0、rustdoc clean、文档链接检查通过。
-  工作树未 commit / push。<!-- counts-exempt -->
+  代码已提交为 `460ff36`，干净树数字证据见 [numbers.txt](evidence/numbers.txt)。<!-- counts-exempt -->
 
 ## 2026-12-07（续一百六十一）：0.13 路线图落档（文档）
 

@@ -150,6 +150,7 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 - [x] 全量 Windows 复核 **2179 passed / 0 failed / 97 ignored / 266 targets**，
   `--include-ignored` **2276 passed / 0 failed**；测试清单 **230 binaries /
   2267 tests**，fmt / clippy / missing_docs / rustdoc / doc-links 均通过。
+  干净树证据绑定代码候选 `460ff36`，见 [numbers.txt](evidence/numbers.txt)。
 
 ### M1：渲染与缩放性能门禁（2–3 周）
 
