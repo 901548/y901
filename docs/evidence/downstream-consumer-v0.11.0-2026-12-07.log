@@ -1,0 +1,21 @@
+[consumer] target version: y901 = 0.11.0 (registry, not path)
+manifest: F:\Y901\target\consumer-smoke-release-bd50376c0bf5422487a7d7c4e6be05cb\Cargo.toml
+workspace isolation: [workspace] marker present
+lock source: registry+https://github.com/rust-lang/crates.io-index
+
+command:
+cargo check --offline --manifest-path <consumer>\Cargo.toml
+  with CARGO_TARGET_DIR=F:\Y901\target\consumer-smoke-postrelease-target
+
+    Checking y901-core v0.11.0
+    Checking y901-ui v0.11.0
+    Checking y901-runtime v0.11.0
+    Checking y901-render v0.11.0
+    Checking y901-widgets v0.11.0
+    Checking y901-backend-win32 v0.11.0
+    Checking y901-shell v0.11.0
+    Checking y901 v0.11.0
+    Checking y901_release_consumer v0.1.0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.17s
+
+[consumer] ok: downstream project compiled from the crates.io package

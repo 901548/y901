@@ -1,0 +1,20 @@
+Y901 v0.11.0 crates.io publish record (2026-12-07)
+
+release candidate A: 5d0e91fb598f970fec43a699c8dbc2bd7002551d
+evidence/tag commit B: 60a2be58bc07526c43e62e39a98c84de7836a51d
+annotated tag object: f2f6e40fc38857f1bb92e02a42cb75024371f16d
+workspace version: 0.11.0
+publish mode: real (not dry-run)
+
+publish order:
+y901-core -> y901-ui -> y901-render -> y901-a11y -> y901-widgets ->
+y901-runtime -> y901-extras -> y901-backend-win32 -> y901-backend-x11 ->
+y901-backend-web -> y901-shell -> y901
+
+final publish-run status: PUBLISH: OK（0.11.0）
+post-publication API revalidation: CRATES-IO: OK (12/12); max=0.11.0; yanked=false
+
+This file is an archival summary of the completed publish run. The
+package-by-package stdout was not retained as a separate raw file; the live
+2026-12-07 registry API checks are recorded in
+crates-io-v0.11.0-2026-12-07.log.

@@ -1,0 +1,37 @@
+=== Y901 release readiness disposition (v0.11.0) ===
+
+This is the post-publication archival summary. The completed release run was
+checked on evidence/tag commit B, not on a later docs-only commit.
+
+release candidate A: 5d0e91fb598f970fec43a699c8dbc2bd7002551d
+evidence/tag commit B: 60a2be58bc07526c43e62e39a98c84de7836a51d
+annotated tag v0.11.0 object: f2f6e40fc38857f1bb92e02a42cb75024371f16d
+
+[PASS] cargo fmt --check
+[PASS] workspace / crate / Cargo.lock version consistency
+[PASS] semver discipline
+[PASS] HEAD-bound Windows and Linux numeric evidence
+[PASS] full release gate (strict final line GATE OK)
+[PASS] strict Web smoke
+[PASS] template lifecycle smoke
+[PASS] 12/12 crate packaging
+[PASS] cargo deny check
+[PASS] cargo semver-checks (baseline v0.10.0)
+[PASS] crates.io credentials present (credentials were not printed)
+[PASS] clean worktree at B
+[PASS] annotated tag v0.11.0 points at B
+[PASS] Windows UIA / Linux AT-SPI machine evidence
+[PASS] NVDA machine-audio evidence
+[PASS] Linux 15-step X11 verification (2102 passed / 40 ignored / 266 targets)
+[SKIP] pre-publish crates.io upload check (PrePublish mode)
+[SKIP] human subjective listening (machine evidence is not a substitute)
+
+Final disposition: PASS. No FAIL or BLOCKED item remained.
+
+RustSec note: live advisory fetch was blocked by intermittent GitHub resets.
+The checks used the local cached advisory mirror at
+F:\Y901\target\RustSec-advisory-db.git
+(commit 7720381ba9643c278c87f0a39c94c5e129d1522d, cached 2026-12-05)
+through a one-command GIT_CONFIG_COUNT URL mapping. No global git
+configuration was changed. cargo audit exited 0 and cargo deny reported:
+advisories ok, bans ok, licenses ok, sources ok.

@@ -1,10 +1,11 @@
 # Y901 v0.11.0 发布说明
 
-> **状态：0.11.0 发布候选。** 候选代码提交 `5d0e91f`；Windows 2162 / 97 /
-> 266、`--include-ignored` 2259、Linux 2102 / 40 / 266（15 步全 0）、
-> Win32 UIA 9/9 均在 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` 的干净树取证。
-> 证据提交与 annotated tag `v0.11.0` 随后创建；发布后补 crates.io、docs.rs
-> 与 GitHub Release 结果。`0.10.0` 是上一版。
+> **状态：0.11.0 已发布（2026-12-07）。** 候选代码提交 `5d0e91f`，证据提交
+> `60a2be5`，annotated tag `v0.11.0`（tag object `f2f6e40`）。Windows
+> 2162 / 97 / 266、`--include-ignored` 2259、Linux 2102 / 40 / 266（15 步
+> 全 0）、Win32 UIA 9/9 均在 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` 的干净树
+> 取证。crates.io 12/12 均为 `0.11.0` 且未 yank；docs.rs 12/12 可访问；
+> 下游 consumer 从 registry 编译通过；GitHub Release 已创建。`0.10.0` 是上一版。
 
 ## 重点：Form / FormField 聚合校验
 
@@ -213,7 +214,7 @@ let valid = form.validate_and_apply(&mut tree, |v| {
 - 自定义拖拽控件应覆写 `Widget::pointer_capture_lost()` 清理半完成手势；
   默认实现是 no-op，因此旧代码可以编译，但不会自动获得捕获丢失通知。
 
-发布后可按下述方式使用（当前工作树尚未发布）：
+`0.11.0` 已发布，可直接按下述方式使用：
 
 ```toml
 [dependencies]
@@ -222,7 +223,7 @@ y901 = "0.11.0"
 
 ## 0.12 预备加固与剩余边界
 
-以下两项原计划留到 0.12，现已在当前工作树完成：
+以下两项原计划留到 0.12，已在 `0.11.0` 发布树完成：
 
 - **Win32 同线程窗口重建**：`WM_NCDESTROY` 不再无条件
   `PostQuitMessage(0)`；`PENDING_NCCREATE` 保存 HWND + 生命周期身份，
@@ -265,13 +266,13 @@ AT-SPI 84 passed + 1 doctest
 X11 GPU 4/4，X11 clippy -D warnings PASS
 ```
 
-当前 main（0.12 M1 混合树；同步自 `numbers.txt`）：**2162 passed / 0 failed / 97 ignored / 266 targets**；`--include-ignored` **2259 passed**。
+当前 main（0.12 M1 混合树；同步自 `numbers.txt`）：**2162 passed / 0 failed / 97 ignored / 266 targets**；`--include-ignored` **2259 passed**。该树即 `0.11.0` 发布树。
 
 当前 main Linux（同步自 `linux-numbers.txt`）：**2102 passed / 0 failed / 40 ignored / 266 targets**。
 
 发布树说明：0.11.0 直接包含此前排期的 0.12 M1 文本 shaping / Web IME /
 原生弹层收尾内容；不存在“另有一个更旧的 0.11 快照”。tag、crates.io 与
-本文数字都指当前候选树。
+本文数字都指当前发布树。
 
 证据（全部带 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0`）：
 
@@ -290,16 +291,37 @@ X11 GPU 4/4，X11 clippy -D warnings PASS
 
 ## 发布状态
 
-当前状态是 **工作树 / 待发布**。版本号、提交、tag、crates.io 上传与
-GitHub Release 均未在本文中声明为已完成；版本 bump 已完成。历史最终门禁
-`GATE OK` 与发布就绪自动项全通过见 0.11 快照证据；本轮 gate P1 修复后必须在
-最终 release commit 上重跑，旧证据不能替代修复后复检。`cargo semver-checks`
-基线 `v0.10.0` 通过。2026-12-06 当前 readiness 为 **FAILED / BLOCKED**：
-除提交工作树、创建 annotated `v0.11.0` tag、上传 crates.io 外，gate cached
-audit 与 `cargo deny` 的 GitHub 网络失败、Linux 脏树也仍是阻塞项；详见
-`docs/evidence/release-readiness-2026-12-06.log`。GitHub Release 在 crates.io
-发布后创建。
+`0.11.0` 已于 **2026-12-07** 正式发布。
 
-README 顶部的 v0.11.0 说明链接指向 GitHub `main`，会在 release commit 推送后
-生效；本地文件已存在。当前工作树中的验证数字与门禁结果仍需随 release commit
-一并归档。
+- 候选代码提交 A：`5d0e91fb598f970fec43a699c8dbc2bd7002551d`
+  （`release: prepare Y901 v0.11.0`）；
+- 证据提交 B：`60a2be58bc07526c43e62e39a98c84de7836a51d`
+  （`docs: record Y901 v0.11.0 release evidence`）；
+- annotated tag `v0.11.0` 指向 B，tag object 为
+  `f2f6e40fc38857f1bb92e02a42cb75024371f16d`；
+- crates.io 12/12 均为 `0.11.0`，且 `yanked=false`；
+- docs.rs 12/12 页面返回 HTTP 200；
+- 独立 consumer 使用 registry 依赖 `y901 = "=0.11.0"` 编译通过；
+- GitHub Release
+  [v0.11.0](https://github.com/901548/y901/releases/tag/v0.11.0)
+  已发布，非草稿、非预发布。
+
+发布前在 B 上完成的严格 readiness 没有 FAIL / BLOCKED；仅保留两项 SKIP：
+`PrePublish` 模式下的 crates.io 上传检查（随后由真实发布完成）与人耳主观
+听感（机器语音证据不冒充人耳）。RustSec 在线抓取受 GitHub 间歇重置影响时，
+使用本机缓存镜像
+`F:\Y901\target\RustSec-advisory-db.git`
+（commit `7720381ba9643c278c87f0a39c94c5e129d1522d`，缓存于 2026-12-05）
+通过一次性 `GIT_CONFIG_COUNT` URL 映射完成检查，未修改全局 Git 配置。
+
+发布证据：
+
+- [publish-v0.11.0-2026-12-07.log](evidence/publish-v0.11.0-2026-12-07.log)
+- [crates-io-v0.11.0-2026-12-07.log](evidence/crates-io-v0.11.0-2026-12-07.log)
+- [docsrs-v0.11.0-2026-12-07.log](evidence/docsrs-v0.11.0-2026-12-07.log)
+- [github-release-v0.11.0-2026-12-07.log](evidence/github-release-v0.11.0-2026-12-07.log)
+- [downstream-consumer-v0.11.0-2026-12-07.log](evidence/downstream-consumer-v0.11.0-2026-12-07.log)
+- [release-readiness-v0.11.0-2026-12-07.log](evidence/release-readiness-v0.11.0-2026-12-07.log)
+
+README 顶部的 v0.11.0 说明链接已随发布提交推送到 GitHub `main`，不再指向
+尚未存在的页面。

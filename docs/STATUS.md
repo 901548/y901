@@ -2,11 +2,11 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-07）**: **`0.10.0` 是最新已发布版本**（release commit `93b8f61`，annotated tag `v0.10.0`，tag object `165790dd`，crates.io 12/12 且未 yank；tag 已推送）。**`0.11.0` 候选提交 `5d0e91f` 已创建**，Windows 2162/97/266、include-ignored 2259、Linux 2102/40/266（15 步全 0）、Win32 UIA 9/9 均已在 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` 的干净树取证；证据提交、annotated tag 与 crates.io 发布待完成。发布说明见 [RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md)。
+- **状态（2026-12-07）**: **`0.11.0` 是最新已发布版本**。候选代码提交 A 为 `5d0e91f`，证据提交 B 为 `60a2be5`，annotated tag `v0.11.0`（tag object `f2f6e40`）指向 B 并已推送；crates.io 12/12 均为 `0.11.0` 且未 yank，docs.rs 12/12 可访问，独立 consumer 从 registry 编译通过，GitHub Release 已发布。发布说明见 [RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md)。
 - **FormField（2026-12-04，已随 0.10.0 发布）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
-- **Form 聚合校验（2026-12-04，0.11.0 发布准备中）**: 新增 `y901_widgets::Form` 控制器，按字段顺序汇总校验错误、把文案/无效态写回 `FormField`、聚焦首个可聚焦的无效字段，并提供 `summary` / JSON 报告；不读取具体输入控件，密码原文与业务类型仍留在应用层。
+- **Form 聚合校验（2026-12-04，已随 0.11.0 发布）**: 新增 `y901_widgets::Form` 控制器，按字段顺序汇总校验错误、把文案/无效态写回 `FormField`、聚焦首个可聚焦的无效字段，并提供 `summary` / JSON 报告；不读取具体输入控件，密码原文与业务类型仍留在应用层。
 - **三平台 GPU 场景（2026-12-03，已随 0.10.0 发布）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
-- **tags**: v0.1.0 ~ **v0.10.0**（0.10.0 已发布到 crates.io；v0.9.0 是上一版；**0.11.0 候选 `5d0e91f`** 待 tag）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.11.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
+- **tags**: v0.1.0 ~ **v0.11.0**（0.11.0 已发布到 crates.io；v0.10.0 是上一版；tag 指向证据提交 `60a2be5`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.11.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）（[numbers.txt](evidence/numbers.txt)）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`（[linux-numbers.txt](evidence/linux-numbers.txt)，日志 [linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)）；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`，`real_window` **71 + 2 ignored**，golden **37 passed**，AT-SPI **84 + 1 doctest**，`gpu_scene_x11` **4/4**、`protocol_and_resize` **10/10**。Windows 与 Linux 证据均带 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0`。
 - **inventory**: **230 binaries / 2250 tests**（sum=2250 == listed=2250）；[test-inventory.txt](evidence/test-inventory.txt)，复检 [test-inventory-check-2026-12-06-m5a.log](evidence/test-inventory-check-2026-12-06-m5a.log)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
@@ -14,7 +14,34 @@
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
-- **当前发布（2026-12-04）**: `0.10.0` 已发布，release commit `93b8f61`，annotated tag object `165790dd`，tag `v0.10.0` 已推送；12 个 crate 均返回 `0.10.0` 且 `yanked=false`，GitHub Release 已创建（[release](https://github.com/901548/y901/releases/tag/v0.10.0)）。发布证据 [publish-v0.10.0-2026-12-04.log](evidence/publish-v0.10.0-2026-12-04.log)、[crates-io-v0.10.0-2026-12-04.log](evidence/crates-io-v0.10.0-2026-12-04.log)、[github-release-v0.10.0-2026-12-04.log](evidence/github-release-v0.10.0-2026-12-04.log)。
+- **当前发布（2026-12-07）**: `0.11.0` 已发布，候选代码提交 `5d0e91f`，证据提交 `60a2be5`，annotated tag object `f2f6e40`，tag `v0.11.0` 已推送；12 个 crate 均返回 `0.11.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.11.0)）。发布证据 [publish-v0.11.0-2026-12-07.log](evidence/publish-v0.11.0-2026-12-07.log)、[crates-io-v0.11.0-2026-12-07.log](evidence/crates-io-v0.11.0-2026-12-07.log)、[github-release-v0.11.0-2026-12-07.log](evidence/github-release-v0.11.0-2026-12-07.log)、[downstream-consumer-v0.11.0-2026-12-07.log](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docsrs-v0.11.0-2026-12-07.log](evidence/docsrs-v0.11.0-2026-12-07.log)。
+
+## 2026-12-07：v0.11.0 发布完成
+
+- **发布身份**：候选代码提交 A `5d0e91f`；证据提交 B `60a2be5`
+  （`docs: record Y901 v0.11.0 release evidence`）；annotated tag
+  `v0.11.0` object `f2f6e40` 指向 B。B 已推送 `origin/main`，tag 未移动。
+- **crates.io**：12/12 crate 均为 `0.11.0`，`max_version=0.11.0`，
+  `yanked=false`；真实发布运行最终状态 `PUBLISH: OK（0.11.0）`。
+- **文档与下游**：docs.rs 12/12 页面 HTTP 200；独立 consumer 使用
+  `y901 = "=0.11.0"` 从 registry 解析并编译通过。
+- **GitHub Release**：<https://github.com/901548/y901/releases/tag/v0.11.0>
+  已发布，`isDraft=false`、`isPrerelease=false`，
+  `publishedAt=2026-12-07T01:01:37Z`。
+- **发布就绪**：在 B 上完成的严格 readiness 无 FAIL / BLOCKED；仅保留
+  `PrePublish` 上传检查（随后由真实发布完成）与人耳主观听感两项 SKIP。
+- **网络留痕**：RustSec 在线抓取受 GitHub 间歇重置影响时，使用
+  `F:\Y901\target\RustSec-advisory-db.git` 的本地缓存镜像
+  （commit `7720381ba9643c278c87f0a39c94c5e129d1522d`，缓存于
+  2026-12-05）和一次性 `GIT_CONFIG_COUNT` URL 映射；未修改全局 Git 配置。
+  `cargo audit` 退出 0，`cargo deny check` 为
+  `advisories ok, bans ok, licenses ok, sources ok`。
+- **证据**：[publish](evidence/publish-v0.11.0-2026-12-07.log)、
+  [crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、
+  [docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log)、
+  [GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、
+  [consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、
+  [readiness](evidence/release-readiness-v0.11.0-2026-12-07.log)。
 
 ## 2026-12-06（续一百五十三）：Web ARIA 文本镜像可编辑语义 M5-A（工作树）
 
