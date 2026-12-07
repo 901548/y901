@@ -107,6 +107,12 @@ Check 'sync accepts code-equivalent evidence commits' ($sync -match 'Get-Evidenc
 $linux = Read-Text 'scripts/linux-verify.sh'
 Check 'linux numbers record HEAD' ($linux -match 'echo "HEAD=\$EVIDENCE_HEAD"')
 Check 'linux numbers record WORKTREE_DIRTY' ($linux -match 'echo "WORKTREE_DIRTY=\$EVIDENCE_DIRTY"')
+$wslLinux = Read-Text 'scripts/wsl-linux-verify.ps1'
+Check 'linux verify tees to ignored target log' (
+    $wslLinux -match "\`$liveLogRel = 'target/linux-verify-live\.log'" -and
+    $wslLinux -match 'tee \$liveLogRel')
+Check 'linux verify archives evidence only after run' (
+    $wslLinux -match 'Move-Item -LiteralPath \$liveLogPath -Destination \$logPath -Force')
 
 $readiness = Read-Text 'scripts/check-release-readiness.ps1'
 Check 'readiness enforces head-bound numbers' ($readiness -match 'sync-doc-numbers\.ps1.*-RequireHeadBound')

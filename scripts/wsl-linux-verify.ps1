@@ -68,6 +68,10 @@ if (($probe -join '').Trim() -notmatch 'OK') {
 # 写成 .sh 再让 wsl 执行，是最不容易出错的形态。
 $date = Get-Date -Format 'yyyy-MM-dd'
 $logRel = "docs/evidence/cross-platform/linux-verify-$date.log"
+# tee 必须在测试开始前创建文件；若直接写进 docs/ 的 tracked 日志，
+# linux-verify.sh 统计 WORKTREE_DIRTY 时会把这条日志本身算成修改。
+# 因此先写进被 gitignore 的 target/，测试结束后再归档到正式证据路径。
+$liveLogRel = 'target/linux-verify-live.log'
 $payload = Join-Path $root 'target\wsl-linux-verify.sh'
 New-Item -ItemType Directory -Force -Path (Split-Path $payload -Parent) | Out-Null
 
@@ -84,8 +88,9 @@ $lines = @(
     "export LIBGL_ALWAYS_SOFTWARE=$libgl",
     $target,
     'mkdir -p docs/evidence/cross-platform',
+    'mkdir -p target',
     # 日志同时落盘与显示：让"人看到的"和"归档的"是同一份。
-    "bash scripts/linux-verify.sh 2>&1 | tee $logRel",
+    "bash scripts/linux-verify.sh 2>&1 | tee $liveLogRel",
     # PIPESTATUS[0] 是 linux-verify.sh 的退出码（tee 的退出码没有意义）。
     'exit ${PIPESTATUS[0]}'
 )
@@ -93,14 +98,16 @@ $lines = @(
 
 # ---------- 跑 ----------
 Write-Output "==> WSL: bash scripts/linux-verify.sh（Full=$Full, IsolatedTarget=$IsolatedTarget, LIBGL_ALWAYS_SOFTWARE=$libgl）"
-Write-Output "    日志将写入 $logRel"
+Write-Output "    运行日志先写入 $liveLogRel，结束后归档到 $logRel"
 $wslPayload = $repoWsl + '/target/wsl-linux-verify.sh'
 & wsl -e bash $wslPayload 2>&1 | ForEach-Object { $_ }
 $code = $LASTEXITCODE
 
 # ---------- 汇总 ----------
+$liveLogPath = Join-Path $root $liveLogRel
 $logPath = Join-Path $root $logRel
-if (Test-Path $logPath) {
+if (Test-Path $liveLogPath) {
+    Move-Item -LiteralPath $liveLogPath -Destination $logPath -Force
     $log = Get-Content $logPath
     $steps = $log | Where-Object { $_ -match '^EXIT_[A-Z0-9_]+=(\d+)$' }
     $failed = $steps | Where-Object { $_ -notmatch '=0$' }
@@ -115,7 +122,7 @@ if (Test-Path $logPath) {
     $summary = $log | Select-String -Pattern 'LINUX VERIFY' | Select-Object -Last 1
     if ($summary) { Write-Output ('    ' + $summary.Line.Trim()) }
 } else {
-    Write-Output "[wsl-linux-verify] 没有产出日志：$logRel（说明脚本没跑起来）"
+    Write-Output "[wsl-linux-verify] 没有产出运行日志：$liveLogRel（说明脚本没跑起来；未覆盖已有证据）"
 }
 
 if ($code -ne 0) {
