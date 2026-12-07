@@ -106,7 +106,9 @@ jobs:
               ForEach-Object { $_.Trim() } |
               Where-Object { $_ -ne '' }
           )
-          $final = if ($lines.Count -gt 0) { $lines[$lines.Count - 1] } else { '' }
+          # Git 偶尔会在结论后追加 LF/CRLF 之类的 warning；只认真正的 gate 结论行。
+          $verdicts = @($lines | Where-Object { $_ -match '^GATE (OK|NOT RELEASABLE)' })
+          $final = if ($verdicts.Count -gt 0) { $verdicts[$verdicts.Count - 1] } else { '' }
           if ($code -eq 2 -and $final -match '^GATE NOT RELEASABLE \(SKIP GPU: [1-9][0-9]* tests\)$') {
             Write-Host "::notice::gate: 仅 GPU SKIP，结论 $final；CI 判定成功但不可发布"
             exit 0

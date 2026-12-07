@@ -39,6 +39,10 @@ Check 'windows gate keeps -SkipGpu' ($windowsGate -match '-SkipGpu')
 Check 'windows gate allows software WebGL only for the no-GPU runner' (
     $windowsGate -match 'Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL:\s*"?1"?'
 )
+Check 'windows gate ignores non-verdict trailer lines' (
+    $windowsGate -match '\$verdicts = @\(' -and
+    $windowsGate -match '\^GATE \(OK\|NOT RELEASABLE\)'
+)
 Check 'windows gate installs workspace wasm-bindgen 0.2.129' ($windowsGate -match 'wasm-bindgen-cli@0\.2\.129')
 Check 'windows gate installs template wasm-bindgen 0.2.130' ($windowsGate -match 'wasm-bindgen-cli@0\.2\.130')
 Check 'windows gate exports WASM_BINDGEN for web-smoke' ($windowsGate -match 'WASM_BINDGEN=')

@@ -109,6 +109,8 @@ if (Test-Path -LiteralPath $repoTest) {
 New-Item -ItemType Directory -Force -Path (Join-Path $repoTest 'docs\evidence') | Out-Null
 try {
     & git -C $repoTest init -q
+    # 临时仓库也固定 autocrlf，避免 Windows 上 LF -> CRLF 的 warning 混进 gate 输出。
+    & git -C $repoTest config core.autocrlf false
     & git -C $repoTest config user.email 'evidence-selftest@example.invalid'
     & git -C $repoTest config user.name 'Evidence Selftest'
     [System.IO.File]::WriteAllText((Join-Path $repoTest 'src.txt'), "code`n", [System.Text.UTF8Encoding]::new($false))
