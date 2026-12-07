@@ -19,7 +19,9 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use y901_backend_win32::window::Window;
-use y901_runtime::render_stats::{BackendKind, FrameCounters, RenderStats, Stage, StageId};
+use y901_runtime::render_stats::{
+    BackendKind, Capability, FrameCounters, RenderStats, Stage, StageId,
+};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::Options;
 use y901_ui::layout::LayoutCache;
@@ -34,7 +36,7 @@ const VIEWPORT_PX: u64 = WIDTH as u64 * HEIGHT as u64;
 const TILE_COLS: usize = 12;
 const TILE_ROWS: usize = 8;
 const TILE_COUNT: usize = TILE_COLS * TILE_ROWS;
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 const DEFAULT_FRAMES: usize = 60;
 const DEFAULT_WARMUP: usize = 10;
@@ -299,6 +301,7 @@ impl Widget for PerfScene {
 enum Scenario {
     FullRefresh,
     PartialDirty,
+    StaticFrame,
 }
 
 impl Scenario {
@@ -306,6 +309,7 @@ impl Scenario {
         match self {
             Scenario::FullRefresh => "full_refresh",
             Scenario::PartialDirty => "partial_dirty",
+            Scenario::StaticFrame => "static_frame",
         }
     }
 }
@@ -327,6 +331,12 @@ fn prepare_frame(tree: &mut UiTree, scenario: Scenario, frame_index: usize) {
                 .unwrap_or_else(|| panic!("缺少局部脏区目标 {id}"));
             tile.phase = (tile.phase + 1) % 97;
             tree.invalidate(&id);
+        }
+        Scenario::StaticFrame => {
+            assert!(
+                tree.dirty().is_empty(),
+                "static_frame 必须从无脏区开始；前一个场景未清空脏区"
+            );
         }
     }
 }
@@ -371,26 +381,59 @@ fn take_valid_stats(window: &mut Window, backend: BackendKind) -> RenderStats {
         backend.name()
     );
     assert_eq!(stats.validate(), Ok(()), "RenderStats 自相矛盾");
-    assert!(
-        !stats.counters.frame_skipped,
-        "基准帧被后端跳过：场景没有产生可渲染脏区"
-    );
     stats
 }
 
-fn render_one(window: &mut Window, tree: &mut UiTree) -> (RenderStats, f64) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedFrame {
+    Presented,
+    Skipped,
+}
+
+fn render_one(
+    window: &mut Window,
+    tree: &mut UiTree,
+    expected: ExpectedFrame,
+) -> (RenderStats, f64) {
     let started = Instant::now();
     let outcome = WindowBackend::render(window, tree).expect("WindowBackend::render 失败");
     let wall_us = started.elapsed().as_secs_f64() * 1e6;
-    assert_eq!(
-        outcome,
-        RenderOutcome::Presented,
-        "基准帧必须真正上屏（Presented），不能是 Skipped"
-    );
     let backend = window
         .render_stats_backend()
         .expect("基准要求后端接入 RenderStats");
     let stats = take_valid_stats(window, backend);
+    match expected {
+        ExpectedFrame::Presented => {
+            assert_eq!(
+                outcome,
+                RenderOutcome::Presented,
+                "基准帧必须真正上屏（Presented），不能是 Skipped"
+            );
+            assert!(
+                !stats.counters.frame_skipped,
+                "上屏帧不得标记 frame_skipped"
+            );
+        }
+        ExpectedFrame::Skipped => {
+            assert_eq!(
+                outcome,
+                RenderOutcome::Skipped,
+                "静态帧必须跳过上屏（Skipped）"
+            );
+            assert!(
+                stats.counters.frame_skipped,
+                "跳过帧必须标记 frame_skipped=true"
+            );
+            assert_eq!(stats.counters.damaged_pixels, 0, "跳过帧不得报告受损像素");
+            for id in StageId::ALL {
+                assert!(
+                    stats.stages.get(id).is_none(),
+                    "跳过帧不得有 {} 的测量值（不能把未执行写成 0）",
+                    id.name()
+                );
+            }
+        }
+    }
     (stats, wall_us)
 }
 
@@ -416,10 +459,14 @@ fn run_scenario(
     warmup: usize,
     frames: usize,
 ) -> ScenarioData {
+    let expected = match scenario {
+        Scenario::StaticFrame => ExpectedFrame::Skipped,
+        Scenario::FullRefresh | Scenario::PartialDirty => ExpectedFrame::Presented,
+    };
     for index in 0..warmup {
         prepare_frame(tree, scenario, index);
-        let (stats, _) = render_one(window, tree);
-        // 预热帧也必须真实经过后端；若某帧被跳过，render_one 已经 panic。
+        let (stats, _) = render_one(window, tree, expected);
+        // 预热帧也必须满足本场景的 Presented/Skipped 契约。
         let _ = stats;
     }
 
@@ -427,7 +474,7 @@ fn run_scenario(
     for index in 0..frames {
         prepare_frame(tree, scenario, warmup + index);
         let (dirty_full, dirty_rects, dirty_area) = input_dirty(tree);
-        let (stats, wall_us) = render_one(window, tree);
+        let (stats, wall_us) = render_one(window, tree, expected);
         let stage_sum = stats.backend_stage_sum().as_secs_f64() * 1e6;
         samples.push(FrameSample {
             wall_us,
@@ -567,7 +614,12 @@ fn write_stage_object(out: &mut String, samples: &[FrameSample], id: StageId) {
                 unavailable_reason.get_or_insert(reason);
             }
             Stage::NotApplicable => {
-                out.push_str("\"status\":\"not_applicable\"}");
+                out.push_str("\"status\":\"not_applicable\"");
+                if let Capability::NotApplicable(reason) = sample.stats.backend.capability(id) {
+                    out.push_str(",\"reason\":");
+                    json_escape(reason, out);
+                }
+                out.push('}');
                 return;
             }
         }
@@ -806,12 +858,24 @@ fn human_summary(backend: BackendKind, frames: usize, warmup: usize, scenarios: 
                 .collect(),
         );
         let damaged_ratio = damaged.median / VIEWPORT_PX as f64;
+        let presented = samples
+            .iter()
+            .filter(|s| s.stats.presented || s.stats.stage(StageId::PresentBlocking).is_measured())
+            .count();
+        let skipped = samples.len().saturating_sub(presented);
+        let frame_skipped = samples
+            .iter()
+            .filter(|s| s.stats.counters.frame_skipped)
+            .count();
         eprintln!(
-            "[perf-frame] {} wall_us median={:.0} p95={:.0} p99={:.0} | damaged_px median={:.0} ratio={:.4} | input_dirty_rects median={:.0} input_area median={:.0}",
+            "[perf-frame] {} wall_us median={:.0} p95={:.0} p99={:.0} | presented={} skipped={} frame_skipped={} | damaged_px median={:.0} ratio={:.4} | input_dirty_rects median={:.0} input_area median={:.0}",
             scenario.scenario.name(),
             wall.median,
             wall.p95,
             wall.p99,
+            presented,
+            skipped,
+            frame_skipped,
             damaged.median,
             damaged_ratio,
             summarize(samples.iter().map(|s| s.input_dirty_rects as f64).collect()).median,
@@ -963,6 +1027,9 @@ fn scenario_receipt_emits_real_draws_and_partial_dirty_is_small() {
         partial.texts,
         full.texts
     );
+
+    prepare_frame(&mut tree, Scenario::StaticFrame, 0);
+    assert!(tree.dirty().is_empty(), "静态帧场景不得产生任何脏区");
 }
 
 /// 真实 1920×1080 分阶段基准（ignored；脚本用独立进程跑 D3D11 与 soft）。
@@ -1033,7 +1100,7 @@ fn bench_frame_1080p_full_and_partial() {
 
     // 冷启动帧：真实字形图集上传只会在需要时发生；D3D11 用它做 upload 收据。
     prepare_frame(&mut tree, Scenario::FullRefresh, 0);
-    let (cold, cold_wall_us) = render_one(&mut window, &mut tree);
+    let (cold, cold_wall_us) = render_one(&mut window, &mut tree, ExpectedFrame::Presented);
     assert!(
         cold.counters.damaged_pixels > 0,
         "冷启动帧必须产生实际受损像素"
@@ -1087,14 +1154,45 @@ fn bench_frame_1080p_full_and_partial() {
         warmup,
         frames,
     );
-    let scenarios = vec![full, partial];
+    let static_frame = run_scenario(
+        &mut window,
+        &mut tree,
+        Scenario::StaticFrame,
+        warmup,
+        frames,
+    );
+    let scenarios = vec![full, partial, static_frame];
 
     for scenario in &scenarios {
-        assert!(
-            scenario.cold_receipt.present_blocking,
-            "{} 的首个采样帧必须含 present_blocking",
-            scenario.scenario.name()
-        );
+        match scenario.scenario {
+            Scenario::StaticFrame => {
+                assert!(
+                    !scenario.cold_receipt.present_blocking,
+                    "static_frame 不得报告 present_blocking"
+                );
+                assert!(
+                    scenario
+                        .samples
+                        .iter()
+                        .all(|s| s.stats.counters.frame_skipped),
+                    "static_frame 的每个采样帧都必须标记 frame_skipped"
+                );
+                assert!(
+                    scenario
+                        .samples
+                        .iter()
+                        .all(|s| s.stats.counters.damaged_pixels == 0),
+                    "static_frame 不得报告受损像素"
+                );
+            }
+            Scenario::FullRefresh | Scenario::PartialDirty => {
+                assert!(
+                    scenario.cold_receipt.present_blocking,
+                    "{} 的首个采样帧必须含 present_blocking",
+                    scenario.scenario.name()
+                );
+            }
+        }
         assert!(
             scenario.samples.iter().all(|s| s.stage_sum_le_wall),
             "{} 出现后端阶段之和超过 window.render 墙钟（区间重复计数）",

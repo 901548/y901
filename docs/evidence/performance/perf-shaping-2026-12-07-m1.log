@@ -1,0 +1,46 @@
+﻿=== Y901 shaped/Bidi text benchmark ===
+time      : 2026-12-07T22:46:51.6362763+08:00
+host      : LAPTOP-P940U3JN
+cpu       : 13th Gen Intel(R) Core(TM) i7-13650HX
+os        : Microsoft Windows NT 10.0.26200.0
+rustc     : rustc 1.92.0 (ded5c06cf 2025-12-08)
+cargo     : cargo 1.92.0 (344c4567c 2025-10-21)
+target    : F:\Y901\target\agent-perf-shaping
+mode      : quick=False strict=True
+offline   : yes (--offline)
+jobs      : CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, test-threads=1
+samples   : rounds=21 shaped=5/frame sized=20/frame measure=500/call
+
+=== build release test binary ===
+    Finished `release` profile [optimized] target(s) in 0.18s
+  Executable tests\soft_text_perf.rs (target\agent-perf-shaping\release\deps\soft_text_perf-0d6e5d3c149291d6.exe)
+
+build exit=0
+
+=== run benchmark ===
+
+running 5 tests
+test shaped_text_full_frame_with_clip ... ok
+test shaped_text_full_frame_without_clip ... ok
+test shaped_text_repeated_measure ... ok
+test sized_text_full_frame_with_clip ... ok
+test sized_text_full_frame_without_clip ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.35s
+
+    Finished `release` profile [optimized] target(s) in 0.17s
+     Running tests\soft_text_perf.rs (target\agent-perf-shaping\release\deps\soft_text_perf-0d6e5d3c149291d6.exe)
+[soft-text-perf] shaped_clip: p50=1159.260us/frame p95=1248.160us/frame min=1121.440us/frame max=1401.860us/frame samples=21 drawOps=114 glyphs/frame=7410
+SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"shaped_clip","unit":"us_per_frame","samples":21,"min":1121.440000,"median":1159.260000,"p95":1248.160000,"max":1401.860000,"drawOps":114,"measureOps":0,"glyphsPerFrame":7410,"glyphsPerMeasure":0,"glyphScope":"shaped_layout_glyphs","status":"pass"}
+[soft-text-perf] shaped_no_clip: p50=1194.960us/frame p95=1374.800us/frame min=1104.060us/frame max=1486.360us/frame samples=21 drawOps=114 glyphs/frame=7410
+SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"shaped_no_clip","unit":"us_per_frame","samples":21,"min":1104.060000,"median":1194.960000,"p95":1374.800000,"max":1486.360000,"drawOps":114,"measureOps":0,"glyphsPerFrame":7410,"glyphsPerMeasure":0,"glyphScope":"shaped_layout_glyphs","status":"pass"}
+[soft-text-perf] shaped_repeated_measure: p50=0.165us/measure p95=0.182us/measure min=0.165us/measure max=0.186us/measure samples=21 drawOps=0 glyphs/frame=0
+SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"shaped_repeated_measure","unit":"us_per_measure","samples":21,"min":0.165000,"median":0.165400,"p95":0.182200,"max":0.186200,"drawOps":0,"measureOps":1,"glyphsPerFrame":0,"glyphsPerMeasure":65,"glyphScope":"shaped_layout_glyphs","status":"pass"}
+[soft-text-perf] sized_clip: p50=1219.715us/frame p95=1308.165us/frame min=1173.615us/frame max=1518.255us/frame samples=21 drawOps=114 glyphs/frame=6612
+SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"sized_clip","unit":"us_per_frame","samples":21,"min":1173.615000,"median":1219.715000,"p95":1308.165000,"max":1518.255000,"drawOps":114,"measureOps":0,"glyphsPerFrame":6612,"glyphsPerMeasure":0,"glyphScope":"cell_non_space_chars","status":"pass"}
+[soft-text-perf] sized_no_clip: p50=1192.975us/frame p95=1265.250us/frame min=1169.135us/frame max=1309.870us/frame samples=21 drawOps=114 glyphs/frame=6612
+SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"sized_no_clip","unit":"us_per_frame","samples":21,"min":1169.135000,"median":1192.975000,"p95":1265.250000,"max":1309.870000,"drawOps":114,"measureOps":0,"glyphsPerFrame":6612,"glyphsPerMeasure":0,"glyphScope":"cell_non_space_chars","status":"pass"}
+
+run exit=0
+
+RESULT: PASS（结构 + 严格 p95 预算）

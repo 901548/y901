@@ -221,13 +221,15 @@ GameViewer / ToDesk 两个虚拟显示适配器，窗口实际合成在虚拟显
 
 ## 6. 复现命令
 
-**首选：一条命令跑默认七项**（与 CI 的 perf workflow 同源，输出带 CPU / OS / rustc；
+**首选：一条命令跑默认九项**（与 CI 的 perf workflow 同源，输出带 CPU / OS / rustc；
 不含真实窗口的 1080p frame）：
 
 ```powershell
-powershell -NoProfile -File scripts/perf-gate.ps1          # 7 项，默认强制阈值
+powershell -NoProfile -File scripts/perf-gate.ps1          # 9 项，默认强制阈值
 powershell -NoProfile -File scripts/perf-gate.ps1 -Only grid
 powershell -NoProfile -File scripts/perf-gate.ps1 -Only tree   # 10k/50k 命中/焦点/语义
+powershell -NoProfile -File scripts/perf-gate.ps1 -Only shaping
+powershell -NoProfile -File scripts/perf-gate.ps1 -Only atlas
 powershell -NoProfile -File scripts/perf-gate.ps1 -Only frame -FrameQuick  # 1080p 5 帧
 powershell -NoProfile -File scripts/perf-gate.ps1 -NoEnforce  # 只打数字，不断言
 powershell -NoProfile -File scripts/perf-gate.ps1 -Offline    # 强制只用本地缓存
@@ -271,23 +273,41 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分�
 }
 ```
 
-`-SelfTest` 不启动 cargo，验证 0/1/2 三种退出分类、1080p 子脚本
-pass/fail/dependency 映射与 JSON 往返；故意改错分类或 schema 时自测必须失败，
-CI 在正式性能门禁前固定先跑这一步。
+`-SelfTest` 不启动 cargo，验证 0/1/2 三种退出分类、frame/shaped/atlas
+子脚本 pass/fail/dependency 映射、证据形状与 JSON 往返；故意改错分类或
+schema 时自测必须失败，CI 在正式性能门禁前固定先跑这一步。
 
 **1080p frame（真实窗口，显式运行）**：`-Only frame` 调用
 `scripts/perf-frame-1080p.ps1 -Strict -Only all`，父脚本只消费子脚本的
 per-backend JSON/日志，不复制阈值逻辑。子脚本 `exit 2`（构建/环境/无窗口）在
 汇总里标 `dependency`，不会被读成性能退化。`-FrameQuick` 用 5 帧/2 预热；
-不带它时默认 60 帧/10 预热。2026-12-07 本机完整多轮：
-D3D11 full wall p95 **6.89–6.95 ms** / partial **7.27–7.42 ms**，Soft full
-**4.90–4.97 ms** / partial **0.058–0.076 ms**，`PERF GATE: OK`。
+不带它时默认 60 帧/10 预热。JSON schema v2 含 `static_frame`：无脏区帧必须是
+`Skipped`、`frame_skipped=true`、`damaged_pixels=0`，且阶段保持未测量。
+2026-12-07 本机 **60 帧 × 3 轮** Strict：D3D11 full wall p95
+**8.05–8.43 ms** / partial **8.09–8.34 ms** / static **0.1–0.2 µs**；
+Soft full **5.15–7.57 ms** / partial **0.056–0.127 ms** / static **0.1 µs**；
+最大相对波动 D3D11 **4.57%**、Soft **33.47%**，`PERF FRAME: PASS`。
+稳定性契约：p95 达到 1 ms 时看 `(max-min)/median <= 100%`，亚毫秒场景看
+**500 µs** 绝对抖动上限，避免把计时粒度当成回归。
 
 **10k/50k tree ops**：`tree_ops_bench` 默认包含在 `all` 中，分别对 10k 与 50k
 节点树测 512 次命中、512 步焦点遍历、5/3 轮语义快照与 10/5 轮 revision 快照；
 仅在 `Y901_PERF_GATE=1` 时断言。2026-12-07 release 实测 10k hit **1.7 ms** /
 focus **4.2 ms** / snapshot **14.6–15.8 ms**，50k hit **22.2–25.7 ms** /
 focus **7.5–8.1 ms** / snapshot **142.9–149.8 ms**。
+
+**shaped/bidi text**：`perf-shaping.ps1` 用 `shaping` feature 跑 800×600、
+38 行 × 3 段的整帧文本与重复 measure，解析五条 `SHAPED_TEXT_PERF_JSON`。
+2026-12-07 release 21 轮实测：shaped no clip p95 **1.375 ms**、shaped clip
+**1.248 ms**、重复 measure **0.182 µs**；Strict 预算 **4 ms / 4 ms / 2 µs**。
+`-Quick` 用 5 轮 × 2 帧 / 4 帧 / 100 次 measure，结构门禁不变。
+
+**atlas pressure**：`perf-atlas.ps1` 运行 128×128 图集压力夹具，解析
+`ATLAS_PRESSURE_JSON` schema v3。2026-12-07 默认 112 帧实测 336 次
+`take_dirty`、110 个非空上传批次、422 个更新、648,901 脏像素、
+2,595,604 B 上传、reset 0、热集像素不匹配 0；单帧峰值 1 批 / 5 矩形 /
+67,648 B。预算唯一来源是 `y901_render::atlas_pressure::LIMITS`，脚本只镜像
+并校验，不维护第二套阈值。
 
 单项手动跑（了解每个基准在测什么时用）：
 
@@ -596,16 +616,19 @@ stdout/stderr 文件捕获，完整原始构建/运行输出仍写入日志，r3
   `FrameProfile::new_silent()` 产生，不向浏览器控制台按 2 秒刷屏。
 
 图集压力回归的阈值也收口到 `y901_render::atlas_pressure::LIMITS` 单一来源。
-`ATLAS_PRESSURE_JSON` 从 schema v1 的 camelCase 升级为 **v2 snake_case**，并新增
-与被断言实测字段同名的 `limits` 对象：
+0.12 把 `ATLAS_PRESSURE_JSON` 从 schema v1 的 camelCase 升级为 **v2
+snake_case**，并新增与被断言实测字段同名的 `limits` 对象；0.13 M1 再升到
+**v3**，新增上传批次/字节与 reset 上限：
 
 ```text
-ATLAS_PRESSURE_JSON={"schema_version":2,...,"max_evictions_per_frame":16,
- "limits":{"max_evictions_per_frame":32,...}}
+ATLAS_PRESSURE_JSON={"schema_version":3,...,"upload_batches":110,
+ "max_upload_batches_per_frame":1,
+ "limits":{"max_upload_batches_per_frame":1,
+           "max_upload_bytes_per_frame":81920,"max_reset_batches":0,...}}
 ```
 
 原生 `native_debug` 顶层与 Web `renderer` 对象都报告
-`atlasPressureSchemaVersion=2` / `atlasPressureLimits`。这些阈值只描述
+`atlasPressureSchemaVersion=3` / `atlasPressureLimits`。这些阈值只描述
 128×128 压力夹具的回归门限，不是运行时自适应上限。
 
 证据：
@@ -639,6 +662,26 @@ ATLAS_PRESSURE_JSON={"schema_version":2,...,"max_evictions_per_frame":16,
 
 证据：[`text-alloc-2026-12-06.log`](evidence/text-alloc-2026-12-06.log)、
 [`terminal-render-alloc-2026-12-06.log`](evidence/terminal-render-alloc-2026-12-06.log)。
+
+## 6.6 2026-12-07 0.13 M1：性能门禁收口
+
+M1 的目标不是再刷一次跑分，而是把“单次基准”变成默认会红的门禁。本轮新增
+`static_frame`、跨轮 p95 稳定性、shaped/bidi 文本预算与图集上传计数，全部
+接入 `perf-gate.ps1` 或显式 `-Only frame`。
+
+| 门禁 | 2026-12-07 本机实测 | 预算/契约 | 证据 |
+|---|---|---|---|
+| 1080p D3D11 full / partial | p95 **8.05–8.43 / 8.09–8.34 ms** | full 30 ms / partial 20 ms | [frame 三轮](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds.log) |
+| 1080p Soft full / partial | p95 **5.15–7.57 / 0.056–0.127 ms** | 25 ms / 25 ms | 同上 |
+| 1080p static frame | p95 **0.1–0.2 µs**、presented 0 / skipped 60 | 500 µs、`Skipped`、damage 0 | [stability JSON](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds-stability.json) |
+| 三轮 p95 稳定性 | D3D11 **4.57%**、Soft **33.47%** | 相对 ≤100%；亚毫秒绝对 ≤500 µs | 同上 |
+| shaped no clip / clip | p95 **1.375 / 1.248 ms** | 各 4 ms | [shaping](evidence/performance/perf-shaping-2026-12-07-m1.log) |
+| shaped repeated measure | p95 **0.182 µs** | 2 µs | 同上 |
+| atlas pressure（112 帧） | 110 批 / 422 更新 / 2,595,604 B / reset 0 | 1 批/帧、16 矩形/帧、81,920 B/帧、0 reset | [atlas](evidence/performance/perf-atlas-2026-12-07-m1.log) |
+
+`perf-gate.ps1 -Offline` 默认 9/9 PASS，输出稳定
+`target/perf-gate-summary.json`；四个脚本的 `-SelfTest` 都验证了负向路径
+（预算超限、schema/场景缺失、重复 JSON、0 tests 等），不允许“0 tests PASS”。
 
 ## 7. 优化优先级（本轮结束后）
 

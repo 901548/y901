@@ -1,0 +1,696 @@
+﻿{
+    "schemaVersion":  2,
+    "backend":  "d3d11",
+    "width":  1920,
+    "height":  1080,
+    "frames":  60,
+    "warmup":  10,
+    "measurement":  {
+                        "clock":  "std::time::Instant",
+                        "percentile":  "nearest-rank",
+                        "stageUnit":  "us",
+                        "windowMode":  "fullscreen_fallback",
+                        "fixedViewport":  "Y901_TEST_DPI_SCALE=1.0 + 1920x1080 DIP"
+                    },
+    "allocations":  {
+                        "status":  "unavailable",
+                        "reason":  "计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0"
+                    },
+    "coldStart":  {
+                      "instanceDrawn":  10366,
+                      "atlasUploadBytes":  20524,
+                      "damagedPixels":  2073600,
+                      "presentBlockingMeasured":  true,
+                      "wallUs":  16012.800,
+                      "upload":  {
+                                     "status":  "measured",
+                                     "unit":  "us",
+                                     "value":  744.900
+                                 }
+                  },
+    "scenarios":  {
+                      "full_refresh":  {
+                                           "frames":  60,
+                                           "inputDirty":  {
+                                                              "fullFrames":  60,
+                                                              "rectCount":  {
+                                                                                "samples":  60,
+                                                                                "min":  1.000,
+                                                                                "median":  1.000,
+                                                                                "p95":  1.000,
+                                                                                "p99":  1.000,
+                                                                                "max":  1.000
+                                                                            },
+                                                              "areaPx":  {
+                                                                             "samples":  60,
+                                                                             "min":  2073600.000,
+                                                                             "median":  2073600.000,
+                                                                             "p95":  2073600.000,
+                                                                             "p99":  2073600.000,
+                                                                             "max":  2073600.000
+                                                                         }
+                                                          },
+                                           "backendDirty":  {
+                                                                "damagedPixels":  {
+                                                                                      "samples":  60,
+                                                                                      "min":  2073600.000,
+                                                                                      "median":  2073600.000,
+                                                                                      "p95":  2073600.000,
+                                                                                      "p99":  2073600.000,
+                                                                                      "max":  2073600.000
+                                                                                  },
+                                                                "fullViewportFrames":  60,
+                                                                "areaRatio":  {
+                                                                                  "samples":  60,
+                                                                                  "min":  1.000,
+                                                                                  "median":  1.000,
+                                                                                  "p95":  1.000,
+                                                                                  "p99":  1.000,
+                                                                                  "max":  1.000
+                                                                              }
+                                                            },
+                                           "wallUs":  {
+                                                          "samples":  60,
+                                                          "min":  3251.600,
+                                                          "median":  6917.550,
+                                                          "p95":  8287.000,
+                                                          "p99":  20493.700,
+                                                          "max":  20493.700,
+                                                          "backendStageSumLeWall":  true
+                                                      },
+                                           "stages":  {
+                                                          "event_dispatch":  {
+                                                                                 "status":  "unavailable",
+                                                                                 "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                             },
+                                                          "layout":  {
+                                                                         "status":  "unavailable",
+                                                                         "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                     },
+                                                          "after_frame":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                          },
+                                                          "render_prepare":  {
+                                                                                 "status":  "measured",
+                                                                                 "unit":  "us",
+                                                                                 "samples":  60,
+                                                                                 "min":  0.300,
+                                                                                 "median":  0.700,
+                                                                                 "p95":  1.100,
+                                                                                 "p99":  1.300,
+                                                                                 "max":  1.300,
+                                                                                 "framesWithoutSample":  0
+                                                                             },
+                                                          "command_gen":  {
+                                                                              "status":  "measured",
+                                                                              "unit":  "us",
+                                                                              "samples":  60,
+                                                                              "min":  161.900,
+                                                                              "median":  444.900,
+                                                                              "p95":  542.200,
+                                                                              "p99":  589.400,
+                                                                              "max":  589.400,
+                                                                              "framesWithoutSample":  0
+                                                                          },
+                                                          "cpu_raster":  {
+                                                                             "status":  "not_applicable",
+                                                                             "reason":  "GPU 后端不做 CPU 光栅化"
+                                                                         },
+                                                          "upload":  {
+                                                                         "status":  "unavailable",
+                                                                         "reason":  "本帧未经过该阶段"
+                                                                     },
+                                                          "backend_submit":  {
+                                                                                 "status":  "measured",
+                                                                                 "unit":  "us",
+                                                                                 "samples":  60,
+                                                                                 "min":  40.700,
+                                                                                 "median":  105.800,
+                                                                                 "p95":  155.100,
+                                                                                 "p99":  237.000,
+                                                                                 "max":  237.000,
+                                                                                 "framesWithoutSample":  0
+                                                                             },
+                                                          "pixel_convert":  {
+                                                                                "status":  "not_applicable",
+                                                                                "reason":  "该阶段只在 Web 后端存在"
+                                                                            },
+                                                          "image_alloc":  {
+                                                                              "status":  "not_applicable",
+                                                                              "reason":  "该阶段只在 Web 后端存在"
+                                                                          },
+                                                          "pixel_copy":  {
+                                                                             "status":  "not_applicable",
+                                                                             "reason":  "该阶段只在 Web 后端存在"
+                                                                         },
+                                                          "canvas_blit":  {
+                                                                              "status":  "not_applicable",
+                                                                              "reason":  "该阶段只在 Web 后端存在"
+                                                                          },
+                                                          "present_blocking":  {
+                                                                                   "status":  "measured",
+                                                                                   "unit":  "us",
+                                                                                   "samples":  60,
+                                                                                   "min":  102.000,
+                                                                                   "median":  270.100,
+                                                                                   "p95":  383.900,
+                                                                                   "p99":  1278.700,
+                                                                                   "max":  1278.700,
+                                                                                   "framesWithoutSample":  0
+                                                                               },
+                                                          "after_present":  {
+                                                                                "status":  "unavailable",
+                                                                                "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                            },
+                                                          "gpu_execute":  {
+                                                                              "status":  "measured",
+                                                                              "unit":  "us",
+                                                                              "samples":  60,
+                                                                              "min":  140.288,
+                                                                              "median":  147.456,
+                                                                              "p95":  6104.064,
+                                                                              "p99":  13063.168,
+                                                                              "max":  13063.168,
+                                                                              "framesWithoutSample":  0
+                                                                          },
+                                                          "compositor":  {
+                                                                             "status":  "unavailable",
+                                                                             "reason":  "DWM 合成在 Present 返回后异步发生，无完成回执"
+                                                                         },
+                                                          "total_frame":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"
+                                                                          }
+                                                      },
+                                           "counters":  {
+                                                            "dirty_rect_count":  {
+                                                                                     "samples":  60,
+                                                                                     "min":  1.000,
+                                                                                     "median":  1.000,
+                                                                                     "p95":  1.000,
+                                                                                     "p99":  1.000,
+                                                                                     "max":  1.000
+                                                                                 },
+                                                            "damaged_pixels":  {
+                                                                                   "samples":  60,
+                                                                                   "min":  2073600.000,
+                                                                                   "median":  2073600.000,
+                                                                                   "p95":  2073600.000,
+                                                                                   "p99":  2073600.000,
+                                                                                   "max":  2073600.000
+                                                                               },
+                                                            "instance_pushed":  {
+                                                                                    "samples":  60,
+                                                                                    "min":  10366.000,
+                                                                                    "median":  10366.000,
+                                                                                    "p95":  10366.000,
+                                                                                    "p99":  10366.000,
+                                                                                    "max":  10366.000
+                                                                                },
+                                                            "instance_drawn":  {
+                                                                                   "samples":  60,
+                                                                                   "min":  10366.000,
+                                                                                   "median":  10366.000,
+                                                                                   "p95":  10366.000,
+                                                                                   "p99":  10366.000,
+                                                                                   "max":  10366.000
+                                                                               },
+                                                            "batch_count":  {
+                                                                                "samples":  60,
+                                                                                "min":  1.000,
+                                                                                "median":  1.000,
+                                                                                "p95":  1.000,
+                                                                                "p99":  1.000,
+                                                                                "max":  1.000
+                                                                            },
+                                                            "atlas_upload_bytes":  {
+                                                                                       "samples":  60,
+                                                                                       "min":  0.000,
+                                                                                       "median":  0.000,
+                                                                                       "p95":  0.000,
+                                                                                       "p99":  0.000,
+                                                                                       "max":  0.000
+                                                                                   },
+                                                            "flags":  {
+                                                                          "frame_skipped_frames":  0,
+                                                                          "occluded_frames":  0
+                                                                      }
+                                                        },
+                                           "present":  {
+                                                           "presentedFrames":  60,
+                                                           "skippedFrames":  0,
+                                                           "blocking":  {
+                                                                            "status":  "measured",
+                                                                            "unit":  "us",
+                                                                            "samples":  60,
+                                                                            "min":  102.000,
+                                                                            "median":  270.100,
+                                                                            "p95":  383.900,
+                                                                            "p99":  1278.700,
+                                                                            "max":  1278.700,
+                                                                            "framesWithoutSample":  0
+                                                                        },
+                                                           "compositor":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "DWM 合成在 Present 返回后异步发生，无完成回执"
+                                                                          }
+                                                       },
+                                           "receipt":  {
+                                                           "firstFrameInstanceDrawn":  10366,
+                                                           "firstFrameAtlasUploadBytes":  0,
+                                                           "firstFrameDamagedPixels":  2073600,
+                                                           "firstFramePresentBlockingMeasured":  true,
+                                                           "totalInstanceDrawn":  621960
+                                                       }
+                                       },
+                      "partial_dirty":  {
+                                            "frames":  60,
+                                            "inputDirty":  {
+                                                               "fullFrames":  0,
+                                                               "rectCount":  {
+                                                                                 "samples":  60,
+                                                                                 "min":  1.000,
+                                                                                 "median":  1.000,
+                                                                                 "p95":  1.000,
+                                                                                 "p99":  1.000,
+                                                                                 "max":  1.000
+                                                                             },
+                                                               "areaPx":  {
+                                                                              "samples":  60,
+                                                                              "min":  19119.000,
+                                                                              "median":  19119.000,
+                                                                              "p95":  19119.000,
+                                                                              "p99":  19119.000,
+                                                                              "max":  19119.000
+                                                                          }
+                                                           },
+                                            "backendDirty":  {
+                                                                 "damagedPixels":  {
+                                                                                       "samples":  60,
+                                                                                       "min":  19220.000,
+                                                                                       "median":  19220.000,
+                                                                                       "p95":  19375.000,
+                                                                                       "p99":  19375.000,
+                                                                                       "max":  19375.000
+                                                                                   },
+                                                                 "fullViewportFrames":  0,
+                                                                 "areaRatio":  {
+                                                                                   "samples":  60,
+                                                                                   "min":  0.009,
+                                                                                   "median":  0.009,
+                                                                                   "p95":  0.009,
+                                                                                   "p99":  0.009,
+                                                                                   "max":  0.009
+                                                                               }
+                                                             },
+                                            "wallUs":  {
+                                                           "samples":  60,
+                                                           "min":  6012.500,
+                                                           "median":  6504.750,
+                                                           "p95":  8218.300,
+                                                           "p99":  8432.900,
+                                                           "max":  8432.900,
+                                                           "backendStageSumLeWall":  true
+                                                       },
+                                            "stages":  {
+                                                           "event_dispatch":  {
+                                                                                  "status":  "unavailable",
+                                                                                  "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                              },
+                                                           "layout":  {
+                                                                          "status":  "unavailable",
+                                                                          "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                      },
+                                                           "after_frame":  {
+                                                                               "status":  "unavailable",
+                                                                               "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                           },
+                                                           "render_prepare":  {
+                                                                                  "status":  "measured",
+                                                                                  "unit":  "us",
+                                                                                  "samples":  60,
+                                                                                  "min":  0.800,
+                                                                                  "median":  1.800,
+                                                                                  "p95":  2.500,
+                                                                                  "p99":  3.000,
+                                                                                  "max":  3.000,
+                                                                                  "framesWithoutSample":  0
+                                                                              },
+                                                           "command_gen":  {
+                                                                               "status":  "measured",
+                                                                               "unit":  "us",
+                                                                               "samples":  60,
+                                                                               "min":  5.300,
+                                                                               "median":  12.400,
+                                                                               "p95":  14.900,
+                                                                               "p99":  40.400,
+                                                                               "max":  40.400,
+                                                                               "framesWithoutSample":  0
+                                                                           },
+                                                           "cpu_raster":  {
+                                                                              "status":  "not_applicable",
+                                                                              "reason":  "GPU 后端不做 CPU 光栅化"
+                                                                          },
+                                                           "upload":  {
+                                                                          "status":  "unavailable",
+                                                                          "reason":  "本帧未经过该阶段"
+                                                                      },
+                                                           "backend_submit":  {
+                                                                                  "status":  "measured",
+                                                                                  "unit":  "us",
+                                                                                  "samples":  60,
+                                                                                  "min":  6.200,
+                                                                                  "median":  17.800,
+                                                                                  "p95":  24.400,
+                                                                                  "p99":  27.000,
+                                                                                  "max":  27.000,
+                                                                                  "framesWithoutSample":  0
+                                                                              },
+                                                           "pixel_convert":  {
+                                                                                 "status":  "not_applicable",
+                                                                                 "reason":  "该阶段只在 Web 后端存在"
+                                                                             },
+                                                           "image_alloc":  {
+                                                                               "status":  "not_applicable",
+                                                                               "reason":  "该阶段只在 Web 后端存在"
+                                                                           },
+                                                           "pixel_copy":  {
+                                                                              "status":  "not_applicable",
+                                                                              "reason":  "该阶段只在 Web 后端存在"
+                                                                          },
+                                                           "canvas_blit":  {
+                                                                               "status":  "not_applicable",
+                                                                               "reason":  "该阶段只在 Web 后端存在"
+                                                                           },
+                                                           "present_blocking":  {
+                                                                                    "status":  "measured",
+                                                                                    "unit":  "us",
+                                                                                    "samples":  60,
+                                                                                    "min":  95.100,
+                                                                                    "median":  265.750,
+                                                                                    "p95":  326.200,
+                                                                                    "p99":  349.900,
+                                                                                    "max":  349.900,
+                                                                                    "framesWithoutSample":  0
+                                                                                },
+                                                           "after_present":  {
+                                                                                 "status":  "unavailable",
+                                                                                 "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                             },
+                                                           "gpu_execute":  {
+                                                                               "status":  "measured",
+                                                                               "unit":  "us",
+                                                                               "samples":  60,
+                                                                               "min":  41.984,
+                                                                               "median":  65.024,
+                                                                               "p95":  68.608,
+                                                                               "p99":  71.680,
+                                                                               "max":  71.680,
+                                                                               "framesWithoutSample":  0
+                                                                           },
+                                                           "compositor":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "DWM 合成在 Present 返回后异步发生，无完成回执"
+                                                                          },
+                                                           "total_frame":  {
+                                                                               "status":  "unavailable",
+                                                                               "reason":  "基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"
+                                                                           }
+                                                       },
+                                            "counters":  {
+                                                             "dirty_rect_count":  {
+                                                                                      "samples":  60,
+                                                                                      "min":  1.000,
+                                                                                      "median":  1.000,
+                                                                                      "p95":  1.000,
+                                                                                      "p99":  1.000,
+                                                                                      "max":  1.000
+                                                                                  },
+                                                             "damaged_pixels":  {
+                                                                                    "samples":  60,
+                                                                                    "min":  19220.000,
+                                                                                    "median":  19220.000,
+                                                                                    "p95":  19375.000,
+                                                                                    "p99":  19375.000,
+                                                                                    "max":  19375.000
+                                                                                },
+                                                             "instance_pushed":  {
+                                                                                     "samples":  60,
+                                                                                     "min":  51.000,
+                                                                                     "median":  52.500,
+                                                                                     "p95":  54.000,
+                                                                                     "p99":  54.000,
+                                                                                     "max":  54.000
+                                                                                 },
+                                                             "instance_drawn":  {
+                                                                                    "samples":  60,
+                                                                                    "min":  51.000,
+                                                                                    "median":  52.500,
+                                                                                    "p95":  54.000,
+                                                                                    "p99":  54.000,
+                                                                                    "max":  54.000
+                                                                                },
+                                                             "batch_count":  {
+                                                                                 "samples":  60,
+                                                                                 "min":  1.000,
+                                                                                 "median":  1.000,
+                                                                                 "p95":  1.000,
+                                                                                 "p99":  1.000,
+                                                                                 "max":  1.000
+                                                                             },
+                                                             "atlas_upload_bytes":  {
+                                                                                        "samples":  60,
+                                                                                        "min":  0.000,
+                                                                                        "median":  0.000,
+                                                                                        "p95":  0.000,
+                                                                                        "p99":  0.000,
+                                                                                        "max":  0.000
+                                                                                    },
+                                                             "flags":  {
+                                                                           "frame_skipped_frames":  0,
+                                                                           "occluded_frames":  0
+                                                                       }
+                                                         },
+                                            "present":  {
+                                                            "presentedFrames":  60,
+                                                            "skippedFrames":  0,
+                                                            "blocking":  {
+                                                                             "status":  "measured",
+                                                                             "unit":  "us",
+                                                                             "samples":  60,
+                                                                             "min":  95.100,
+                                                                             "median":  265.750,
+                                                                             "p95":  326.200,
+                                                                             "p99":  349.900,
+                                                                             "max":  349.900,
+                                                                             "framesWithoutSample":  0
+                                                                         },
+                                                            "compositor":  {
+                                                                               "status":  "unavailable",
+                                                                               "reason":  "DWM 合成在 Present 返回后异步发生，无完成回执"
+                                                                           }
+                                                        },
+                                            "receipt":  {
+                                                            "firstFrameInstanceDrawn":  54,
+                                                            "firstFrameAtlasUploadBytes":  0,
+                                                            "firstFrameDamagedPixels":  19375,
+                                                            "firstFramePresentBlockingMeasured":  true,
+                                                            "totalInstanceDrawn":  3150
+                                                        }
+                                        },
+                      "static_frame":  {
+                                           "frames":  60,
+                                           "inputDirty":  {
+                                                              "fullFrames":  0,
+                                                              "rectCount":  {
+                                                                                "samples":  60,
+                                                                                "min":  0.000,
+                                                                                "median":  0.000,
+                                                                                "p95":  0.000,
+                                                                                "p99":  0.000,
+                                                                                "max":  0.000
+                                                                            },
+                                                              "areaPx":  {
+                                                                             "samples":  60,
+                                                                             "min":  0.000,
+                                                                             "median":  0.000,
+                                                                             "p95":  0.000,
+                                                                             "p99":  0.000,
+                                                                             "max":  0.000
+                                                                         }
+                                                          },
+                                           "backendDirty":  {
+                                                                "damagedPixels":  {
+                                                                                      "samples":  60,
+                                                                                      "min":  0.000,
+                                                                                      "median":  0.000,
+                                                                                      "p95":  0.000,
+                                                                                      "p99":  0.000,
+                                                                                      "max":  0.000
+                                                                                  },
+                                                                "fullViewportFrames":  0,
+                                                                "areaRatio":  {
+                                                                                  "samples":  60,
+                                                                                  "min":  0.000,
+                                                                                  "median":  0.000,
+                                                                                  "p95":  0.000,
+                                                                                  "p99":  0.000,
+                                                                                  "max":  0.000
+                                                                              }
+                                                            },
+                                           "wallUs":  {
+                                                          "samples":  60,
+                                                          "min":  0.100,
+                                                          "median":  0.200,
+                                                          "p95":  0.200,
+                                                          "p99":  0.300,
+                                                          "max":  0.300,
+                                                          "backendStageSumLeWall":  true
+                                                      },
+                                           "stages":  {
+                                                          "event_dispatch":  {
+                                                                                 "status":  "unavailable",
+                                                                                 "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                             },
+                                                          "layout":  {
+                                                                         "status":  "unavailable",
+                                                                         "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                     },
+                                                          "after_frame":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                          },
+                                                          "render_prepare":  {
+                                                                                 "status":  "unavailable",
+                                                                                 "reason":  "本帧未经过该阶段"
+                                                                             },
+                                                          "command_gen":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "本帧未经过该阶段"
+                                                                          },
+                                                          "cpu_raster":  {
+                                                                             "status":  "not_applicable",
+                                                                             "reason":  "GPU 后端不做 CPU 光栅化"
+                                                                         },
+                                                          "upload":  {
+                                                                         "status":  "unavailable",
+                                                                         "reason":  "本帧未经过该阶段"
+                                                                     },
+                                                          "backend_submit":  {
+                                                                                 "status":  "unavailable",
+                                                                                 "reason":  "本帧未经过该阶段"
+                                                                             },
+                                                          "pixel_convert":  {
+                                                                                "status":  "not_applicable",
+                                                                                "reason":  "该阶段只在 Web 后端存在"
+                                                                            },
+                                                          "image_alloc":  {
+                                                                              "status":  "not_applicable",
+                                                                              "reason":  "该阶段只在 Web 后端存在"
+                                                                          },
+                                                          "pixel_copy":  {
+                                                                             "status":  "not_applicable",
+                                                                             "reason":  "该阶段只在 Web 后端存在"
+                                                                         },
+                                                          "canvas_blit":  {
+                                                                              "status":  "not_applicable",
+                                                                              "reason":  "该阶段只在 Web 后端存在"
+                                                                          },
+                                                          "present_blocking":  {
+                                                                                   "status":  "unavailable",
+                                                                                   "reason":  "本帧未经过该阶段"
+                                                                               },
+                                                          "after_present":  {
+                                                                                "status":  "unavailable",
+                                                                                "reason":  "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+                                                                            },
+                                                          "gpu_execute":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "本帧未经过该阶段"
+                                                                          },
+                                                          "compositor":  {
+                                                                             "status":  "unavailable",
+                                                                             "reason":  "DWM 合成在 Present 返回后异步发生，无完成回执"
+                                                                         },
+                                                          "total_frame":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"
+                                                                          }
+                                                      },
+                                           "counters":  {
+                                                            "dirty_rect_count":  {
+                                                                                     "samples":  60,
+                                                                                     "min":  0.000,
+                                                                                     "median":  0.000,
+                                                                                     "p95":  0.000,
+                                                                                     "p99":  0.000,
+                                                                                     "max":  0.000
+                                                                                 },
+                                                            "damaged_pixels":  {
+                                                                                   "samples":  60,
+                                                                                   "min":  0.000,
+                                                                                   "median":  0.000,
+                                                                                   "p95":  0.000,
+                                                                                   "p99":  0.000,
+                                                                                   "max":  0.000
+                                                                               },
+                                                            "instance_pushed":  {
+                                                                                    "samples":  60,
+                                                                                    "min":  0.000,
+                                                                                    "median":  0.000,
+                                                                                    "p95":  0.000,
+                                                                                    "p99":  0.000,
+                                                                                    "max":  0.000
+                                                                                },
+                                                            "instance_drawn":  {
+                                                                                   "samples":  60,
+                                                                                   "min":  0.000,
+                                                                                   "median":  0.000,
+                                                                                   "p95":  0.000,
+                                                                                   "p99":  0.000,
+                                                                                   "max":  0.000
+                                                                               },
+                                                            "batch_count":  {
+                                                                                "samples":  60,
+                                                                                "min":  0.000,
+                                                                                "median":  0.000,
+                                                                                "p95":  0.000,
+                                                                                "p99":  0.000,
+                                                                                "max":  0.000
+                                                                            },
+                                                            "atlas_upload_bytes":  {
+                                                                                       "samples":  60,
+                                                                                       "min":  0.000,
+                                                                                       "median":  0.000,
+                                                                                       "p95":  0.000,
+                                                                                       "p99":  0.000,
+                                                                                       "max":  0.000
+                                                                                   },
+                                                            "flags":  {
+                                                                          "frame_skipped_frames":  60,
+                                                                          "occluded_frames":  0
+                                                                      }
+                                                        },
+                                           "present":  {
+                                                           "presentedFrames":  0,
+                                                           "skippedFrames":  60,
+                                                           "blocking":  {
+                                                                            "status":  "unavailable",
+                                                                            "reason":  "本帧未经过该阶段"
+                                                                        },
+                                                           "compositor":  {
+                                                                              "status":  "unavailable",
+                                                                              "reason":  "DWM 合成在 Present 返回后异步发生，无完成回执"
+                                                                          }
+                                                       },
+                                           "receipt":  {
+                                                           "firstFrameInstanceDrawn":  0,
+                                                           "firstFrameAtlasUploadBytes":  0,
+                                                           "firstFrameDamagedPixels":  0,
+                                                           "firstFramePresentBlockingMeasured":  false,
+                                                           "totalInstanceDrawn":  0
+                                                       }
+                                       }
+                  }
+}

@@ -722,7 +722,7 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 | `debug.ticks` / `tickPeriodMs` / `tickElapsedMs` | 已广播 Tick 次数、最近节拍与距下次心跳的累计毫秒；有订阅者时应为 16ms 并持续推进 |
 | `debug.renderStats` | 最近一帧 `RenderStats`：阶段耗时、脏区 / 像素 / 实例 / 批次计数、三态不可用原因 |
 | `debug.profile` | 统计开启时的帧时分布，与原生 `Y901_PROFILE_JSON` 同 schema：`p50_us` / `p95_us` / `p99_us` / `max_us`、`max_frame`；关闭统计为 `null`。`max_frame.present_stage` 在 Web 上是 `canvas_blit` |
-| `renderer.atlasPressureSchemaVersion` / `atlasPressureLimits` | 128×128 图集压力回归的 schema 版本（当前 `2`）与参考阈值；与 `ATLAS_PRESSURE_JSON.limits` 同一来源，不是运行时自适应上限 |
+| `renderer.atlasPressureSchemaVersion` / `atlasPressureLimits` | 128×128 图集压力回归的 schema 版本（当前 `3`）与参考阈值；与 `ATLAS_PRESSURE_JSON.limits` 同一来源，不是运行时自适应上限 |
 | `hostEvents` | 演示 Host 实际收到的事件、命令、文件拖放，以及最近 64 条低频事件 / 命令轨迹（外部 Host 不会自动填这一组） |
 | `fullscreen` | Fullscreen 支持、当前状态与异步拒绝原因 |
 | `runtimes` | 当前页面所有 `runtimeId -> canvasId` |

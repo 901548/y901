@@ -1,0 +1,133 @@
+﻿{
+    "schemaVersion":  1,
+    "kind":  "y901.perf-frame-stability",
+    "generatedAtUtc":  "2026-12-07T14:45:39.5018713Z",
+    "stability":  {
+                      "rounds":  3,
+                      "maxP95Spread":  1,
+                      "maxSmallP95DeltaUs":  500,
+                      "maxSpread":  0.33471274549153662,
+                      "maxSmallDeltaUs":  71.6,
+                      "pass":  true,
+                      "backends":  [
+                                       {
+                                           "backend":  "d3d11",
+                                           "rounds":  3,
+                                           "samples":  3,
+                                           "maxP95Spread":  1,
+                                           "maxSmallP95DeltaUs":  500,
+                                           "maxSpread":  0.045734282611318823,
+                                           "maxSmallDeltaUs":  0.1,
+                                           "pass":  true,
+                                           "scenarios":  {
+                                                             "full_refresh":  {
+                                                                                  "p95Us":  [
+                                                                                                8053.3,
+                                                                                                8432.3,
+                                                                                                8287
+                                                                                            ],
+                                                                                  "minP95Us":  8053.3,
+                                                                                  "medianP95Us":  8287,
+                                                                                  "maxP95Us":  8432.3,
+                                                                                  "deltaUs":  378.99999999999909,
+                                                                                  "spread":  0.045734282611318823,
+                                                                                  "mode":  "relative",
+                                                                                  "pass":  true
+                                                                              },
+                                                             "partial_dirty":  {
+                                                                                   "p95Us":  [
+                                                                                                 8093.7,
+                                                                                                 8342.5,
+                                                                                                 8218.3
+                                                                                             ],
+                                                                                   "minP95Us":  8093.7,
+                                                                                   "medianP95Us":  8218.3,
+                                                                                   "maxP95Us":  8342.5,
+                                                                                   "deltaUs":  248.80000000000018,
+                                                                                   "spread":  0.030273900928415878,
+                                                                                   "mode":  "relative",
+                                                                                   "pass":  true
+                                                                               },
+                                                             "static_frame":  {
+                                                                                  "p95Us":  [
+                                                                                                0.1,
+                                                                                                0.2,
+                                                                                                0.2
+                                                                                            ],
+                                                                                  "minP95Us":  0.1,
+                                                                                  "medianP95Us":  0.2,
+                                                                                  "maxP95Us":  0.2,
+                                                                                  "deltaUs":  0.1,
+                                                                                  "spread":  0.5,
+                                                                                  "mode":  "absolute",
+                                                                                  "pass":  true
+                                                                              }
+                                                         },
+                                           "rawRuns":  [
+                                                           "F:\\Y901\\target\\perf-frame-final-3rounds-r2\\perf-frame-1080p-0.13-m1-3rounds-r2-d3d11-r1.json",
+                                                           "F:\\Y901\\target\\perf-frame-final-3rounds-r2\\perf-frame-1080p-0.13-m1-3rounds-r2-d3d11-r2.json",
+                                                           "F:\\Y901\\target\\perf-frame-final-3rounds-r2\\perf-frame-1080p-0.13-m1-3rounds-r2-d3d11-r3.json"
+                                                       ]
+                                       },
+                                       {
+                                           "backend":  "soft",
+                                           "rounds":  3,
+                                           "samples":  3,
+                                           "maxP95Spread":  1,
+                                           "maxSmallP95DeltaUs":  500,
+                                           "maxSpread":  0.33471274549153662,
+                                           "maxSmallDeltaUs":  71.6,
+                                           "pass":  true,
+                                           "scenarios":  {
+                                                             "full_refresh":  {
+                                                                                  "p95Us":  [
+                                                                                                5149,
+                                                                                                7225.3,
+                                                                                                7567.4
+                                                                                            ],
+                                                                                  "minP95Us":  5149,
+                                                                                  "medianP95Us":  7225.3,
+                                                                                  "maxP95Us":  7567.4,
+                                                                                  "deltaUs":  2418.3999999999996,
+                                                                                  "spread":  0.33471274549153662,
+                                                                                  "mode":  "relative",
+                                                                                  "pass":  true
+                                                                              },
+                                                             "partial_dirty":  {
+                                                                                   "p95Us":  [
+                                                                                                 55.5,
+                                                                                                 127.1,
+                                                                                                 64
+                                                                                             ],
+                                                                                   "minP95Us":  55.5,
+                                                                                   "medianP95Us":  64,
+                                                                                   "maxP95Us":  127.1,
+                                                                                   "deltaUs":  71.6,
+                                                                                   "spread":  1.11875,
+                                                                                   "mode":  "absolute",
+                                                                                   "pass":  true
+                                                                               },
+                                                             "static_frame":  {
+                                                                                  "p95Us":  [
+                                                                                                0.1,
+                                                                                                0.1,
+                                                                                                0.1
+                                                                                            ],
+                                                                                  "minP95Us":  0.1,
+                                                                                  "medianP95Us":  0.1,
+                                                                                  "maxP95Us":  0.1,
+                                                                                  "deltaUs":  0,
+                                                                                  "spread":  0,
+                                                                                  "mode":  "absolute",
+                                                                                  "pass":  true
+                                                                              }
+                                                         },
+                                           "rawRuns":  [
+                                                           "F:\\Y901\\target\\perf-frame-final-3rounds-r2\\perf-frame-1080p-0.13-m1-3rounds-r2-soft-r1.json",
+                                                           "F:\\Y901\\target\\perf-frame-final-3rounds-r2\\perf-frame-1080p-0.13-m1-3rounds-r2-soft-r2.json",
+                                                           "F:\\Y901\\target\\perf-frame-final-3rounds-r2\\perf-frame-1080p-0.13-m1-3rounds-r2-soft-r3.json"
+                                                       ]
+                                       }
+                                   ]
+                  }
+}

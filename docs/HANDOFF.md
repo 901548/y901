@@ -1,10 +1,10 @@
 # 交接文档（HANDOFF）
 
 > 最后更新：**2026-12-07（Asia/Shanghai）** · **`0.12.0` 已发布**（代码候选 `be8634e`，证据/tag 提交 `923b917`，tag object `3924ccad`）；crates.io 12/12、GitHub Release、独立 consumer 与 docs.rs 12/12 均已验证。M1–M4 完成，M5 是默认关闭的实验切片。发布提交 CI 运行 `47808493716` 全绿；Win32 UIA 原生弹层 9/9 PASS。
-> **下一步**：0.13 M0 已提交为 `460ff36` 并通过全量 Windows 门禁；M1 第一刀已提交为
-> `19dda84` / `e2abcec`（1080p frame + 10k/50k tree ops 接入 `perf-gate`；release
-> wasm 去 name 段，WebGL 1,133,002 B）。M1 剩余：三轮 p95 稳定性、静态帧场景、
-> shaped/bidi 文本预算与图集压力统一入口。
+> **下一步**：0.13 M0 已提交为 `460ff36`，M1 已在工作树收口：1080p
+> full/partial/static + 三轮 p95、10k/50k tree ops、shaped/bidi、atlas pressure
+> 全部接入统一性能入口，WebGL 1,133,002 B。默认 `perf-gate.ps1 -Offline`
+> **9/9 PASS**，frame 60 帧 × 3 轮 PASS。下一里程碑是 M2 多窗口会话。
 > 计划见 [PLAN_0.13.0.md](PLAN_0.13.0.md)。
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
@@ -41,6 +41,7 @@
 | 发布结果 | **`0.12.0` 已发布**（代码候选 A `be8634e`、证据/tag 提交 B `923b917`、tag object `3924ccad`；12/12 crate 在 crates.io 为 `0.12.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.12.0)）；独立 consumer 与 docs.rs 12/12 验证通过；发布提交 CI `47808493716` 全绿 | `docs/evidence/publish-v0.12.0-2026-12-07.log`、`docs/evidence/crates-io-v0.12.0-2026-12-07.log`、`docs/evidence/github-release-v0.12.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.12.0-2026-12-07.log`、`docs/evidence/docsrs-v0.12.0-2026-12-07.log`、`docs/evidence/ci-923b917-2026-12-07.log` |
 | 0.13 M0（2026-12-07，候选 `460ff36`） | **契约清债完成**：`set_focus -> Result<(), FocusError>`；`AtlasDelta` 统一图集提交，D3D11 原生与 `RenderBackend::present(Frame)` 共用上传计划；零宽字符 cell/measure/draw/shaped 均 0 推进；shaped `y_offset` 从字体 Y-up 翻转为屏幕 Y-down。全量 Windows 门禁通过（2179/97/266，include-ignored 2276，inventory 230/2267，fmt/clippy/missing_docs/rustdoc/doc-links 全绿） | [numbers.txt](evidence/numbers.txt)、[PLAN_0.13.0.md](PLAN_0.13.0.md)、[MIGRATION_0.13.md](MIGRATION_0.13.md)、[glyph-atlas-contract.md](design/glyph-atlas-contract.md) |
 | 0.13 M1 第一刀（2026-12-07，候选 `e2abcec`） | **性能门禁扩展**：`perf-gate.ps1 -Only frame` 复用 1080p 子脚本的 Strict 预算/JSON，`exit 2` 归环境/dependency；`tree_ops_bench` 为 10k/50k 的命中、512 步焦点、语义快照与 revision 快照提供独立墙钟预算；release wasm-bindgen 去掉 name/producers 段，WebGL bundle **1,306,673 → 1,133,002 B**，预算降到 **1,245,184 B** 并在 `web-smoke` 中硬门禁。完整 60 帧 D3D11/Soft 与默认性能门禁均 PASS；计数 2179/98/267，include-ignored 2277，inventory 231/2268 | `target/perf-gate-summary.json`、[tree_ops_bench.rs](../crates/y901-ui/tests/tree_ops_bench.rs)、[wasm-size-budget.txt](evidence/wasm-size-budget.txt)、[numbers.txt](evidence/numbers.txt) |
+| 0.13 M1 收口（2026-12-07，工作树） | **9/9 默认门禁 PASS**：frame JSON schema v2 新增 static（`Skipped`/damage 0），60 帧 × 3 轮 Strict（D3D11 full/partial p95 8.05–8.43 / 8.09–8.34 ms；Soft full 5.15–7.57 ms / partial 0.056–0.127 ms；最大相对波动 4.57% / 33.47%，亚毫秒用 500 µs 绝对抖动）；shaped/bidi 五场景 p95 1.375 / 1.248 ms、measure 0.182 µs；atlas schema v3 112 帧 110 批 / 422 更新 / 2,595,604 B / reset 0 / 热集重光栅化 0。四个脚本 SelfTest 全 PASS | [perf-gate](evidence/performance/perf-gate-2026-12-07-m1-final.log)、[frame 三轮](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds.log)、[stability](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds-stability.json)、[shaped](evidence/performance/perf-shaping-2026-12-07-m1.log)、[atlas](evidence/performance/perf-atlas-2026-12-07-m1.log) |
 | `0.12.0` 发布执行 | **已完成**：候选提交、证据提交、annotated tag、crates.io 上传、下游 consumer、docs.rs 与 GitHub Release 验证均完成 | `be8634e`、`923b917`、`v0.12.0`、上述发布证据 |
 | `0.11.0` 历史发布结果 | **`0.11.0` 已发布**（候选代码提交 A `5d0e91f`、证据提交/tag B `60a2be5`、tag object `f2f6e40`；12/12 crate 在 crates.io 为 `0.11.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.11.0)）；严格 readiness 无 FAIL / BLOCKED；独立 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.11.0-2026-12-07.log`、`docs/evidence/crates-io-v0.11.0-2026-12-07.log`、`docs/evidence/github-release-v0.11.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.11.0-2026-12-07.log`、`docs/evidence/docsrs-v0.11.0-2026-12-07.log`、`docs/evidence/release-readiness-v0.11.0-2026-12-07.log` |
 | 打包检查 | **12/12 crate 可打包（2026-12-06 当前树复跑）**；`y901-extras` 19 files / 195.3 KiB（压缩 60.6 KiB） | `docs/evidence/packaging-m5a-2026-12-06.log` |
@@ -433,7 +434,7 @@ Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，�
   `ATLAS_PRESSURE_JSON` 升级到 schema v2 snake_case，并输出与实测字段同名的
   `limits`；原生 `native_debug` 顶层 / Web `renderer` 都带
   `atlasPressureSchemaVersion=2` 与 `atlasPressureLimits`。阈值只描述
-  128×128 回归夹具，不是运行时自适应上限。
+  128×128 回归夹具，不是运行时自适应上限（0.13 M1 已升到 v3，见上方收口行）。
 - 验证：`profile` 定向 **3/3**、图集阈值单测 **1/1**、Web debug **2/2**、
   `desktop_debug_probe` **13/13**；release `atlas_pressure` **1/1**（112 帧、
   热集重光栅化 0、单帧驱逐峰值 16、单帧脏区峰值 5、整图重打包 37）；真实

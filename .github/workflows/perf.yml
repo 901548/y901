@@ -60,7 +60,7 @@ jobs:
       #
       # **与本地共用同一个脚本**：这里不再逐个列 cargo 命令，
       # 否则 CI 与本地的"怎么测"会慢慢分叉（哪边加了 `--include-ignored`、哪边忘了 `-p`）。
-      - name: perf-gate.ps1（4 项基准，强制阈值 + JSON）
+      - name: perf-gate.ps1（默认 9 项基准，强制阈值 + JSON）
         shell: pwsh
         run: ./scripts/perf-gate.ps1
 

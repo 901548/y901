@@ -1,6 +1,6 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0 已完成，M1 进行中（2026-12-07）
+> 状态：M0 / M1 已完成，M2 待启动（2026-12-07）
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -200,23 +200,41 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 - WebGL release 包至少回收 64 KiB，否则 M1 不算完成；
 - 性能门禁的负向自检失败路径有日志，不允许“0 tests PASS”。
 
-#### 完成情况（2026-12-07，进行中）
+#### 完成情况（2026-12-07，完成）
 
-- **统一入口**：`perf-gate.ps1` 已接入 1080p frame（`-Only frame`，复用子脚本
-  Strict 预算与 JSON）和 `tree_ops_bench`（10k/50k 命中、焦点、语义快照、
-  revision 快照独立预算）。默认 `all` 含 tree，不含较慢的 frame；frame 显式
-  运行，避免每次快速门禁都起真实窗口。
+- **统一入口**：`perf-gate.ps1` 默认 `all` 现在覆盖 render stats、grid、
+  layout、dirty、soft fill、tree ops、shaped/bidi text 与 atlas pressure；
+  1080p frame 保持显式 `-Only frame`（真实窗口较慢），子脚本 `exit 2` 仍
+  归环境/dependency，不冒充性能退化。
+- **1080p 三场景 + 三轮稳定性**：frame JSON 升到 schema v2，新增
+  `static_frame`；无脏区帧必须是 `RenderOutcome::Skipped`、`frame_skipped=true`、
+  `damaged_pixels=0`，且所有阶段保持未测量。60 帧 × 3 轮 Strict 门禁 PASS：
+  D3D11 full p95 8.05–8.43 ms / partial 8.09–8.34 ms / static 0.1–0.2 µs；
+  Soft full 5.15–7.57 ms / partial 0.056–0.127 ms / static 0.1 µs。相对波动
+  D3D11 最大 **4.57%**、Soft full **33.47%**；亚毫秒场景改用 **500 µs** 绝对
+  抖动上限（Soft partial 实测 71.6 µs），static 不再被 0.1→0.2 µs 的计时粒度
+  误判成“100% 回归”。
+- **shaped/bidi 文本预算**：`soft_text_perf` 五个场景输出稳定
+  `SHAPED_TEXT_PERF_JSON`（sized/shaped × clip、重复 measure）；21 轮实测
+  shaped no clip p95 **1.375 ms**、shaped clip **1.248 ms**、重复 measure
+  **0.182 µs**，Strict 预算分别为 **4 ms / 4 ms / 2 µs**；
+  `perf-shaping.ps1 -SelfTest` 覆盖缺场景、超预算、百分位不单调、drawOps=0、
+  缺字段、重复/缺失 JSON 行。
+- **图集压力/热集/上传次数**：`ATLAS_PRESSURE_JSON` 升到 schema v3，
+  `LIMITS` 增加 `max_upload_batches_per_frame=1`、
+  `max_upload_bytes_per_frame=81_920`、`max_reset_batches=0`；112 帧严格
+  实测 336 次 `take_dirty`、110 个非空上传批次、422 个更新、648,901 脏像素、
+  2,595,604 B 上传、reset 0、热集像素不匹配 0，单帧峰值 1 批 / 5 矩形 /
+  67,648 B。`perf-atlas.ps1 -SelfTest` 覆盖 schema、热集脏区、LIMITS、上传
+  超限、缺/重复 JSON 与 0 tests。
 - **WebGL 体积**：release bindgen 去掉 wasm name/producers 段，WebGL bundle
   **1,306,673 → 1,133,002 B**（回收 **173,671 B**），预算降到
   **1,245,184 B**，留 **112,182 B** headroom；`web-smoke` 构建后强制复查，
   `check-wasm-budgets.ps1 -SelfTest` 覆盖解析与零/负/超限/精确边界。
-- **实测**：完整 60 帧/10 预热 D3D11 + Soft 帧套件 PASS（D3D11 full p95
-  6.89–6.95 ms、partial 7.27–7.42 ms；Soft full 4.90–4.97 ms、partial
-  0.058–0.076 ms）；10k/50k
-  tree ops PASS；默认 `perf-gate.ps1 -Offline` PASS；Windows 计数
-  2179/98/267，include-ignored 2277，inventory 231/2268。
-- **仍未完成**：三轮稳定性与 p95 波动检查、static frame 场景、
-  shaped/bidi 文本预算、图集压力/热集重光栅化/上传次数统一入口。
+- **实测总门禁**：默认 `perf-gate.ps1 -Offline` **9/9 PASS**；frame
+  `-Rounds 3 -Strict` PASS；全部子脚本 `-SelfTest` PASS；默认测试清单仍为
+  2179 passed / 98 ignored / 267 targets（本轮只改既有 ignored 基准与脚本，
+  未新增测试函数）。
 
 ### M2：桌面应用外壳与多窗口会话（3–4 周）
 

@@ -1,0 +1,128 @@
+﻿{
+    "schemaVersion":  1,
+    "kind":  "y901.perf-shaping",
+    "measuredAt":  "2026-12-07T22:46:51.6362763+08:00",
+    "finishedAt":  "2026-12-07T22:46:56.1452332+08:00",
+    "quick":  false,
+    "strict":  true,
+    "offline":  true,
+    "host":  {
+                 "name":  "LAPTOP-P940U3JN",
+                 "cpu":  "13th Gen Intel(R) Core(TM) i7-13650HX",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "rustc":  "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+                 "cargo":  "cargo 1.92.0 (344c4567c 2025-10-21)"
+             },
+    "jsonLineCount":  5,
+    "scenarios":  [
+                      {
+                          "schemaVersion":  1,
+                          "backend":  "soft",
+                          "scenario":  "sized_no_clip",
+                          "unit":  "us_per_frame",
+                          "samples":  21,
+                          "min":  1169.135000,
+                          "median":  1192.975000,
+                          "p95":  1265.250000,
+                          "max":  1309.870000,
+                          "drawOps":  114,
+                          "measureOps":  0,
+                          "glyphsPerFrame":  6612,
+                          "glyphsPerMeasure":  0,
+                          "glyphScope":  "cell_non_space_chars",
+                          "status":  "pass"
+                      },
+                      {
+                          "schemaVersion":  1,
+                          "backend":  "soft",
+                          "scenario":  "sized_clip",
+                          "unit":  "us_per_frame",
+                          "samples":  21,
+                          "min":  1173.615000,
+                          "median":  1219.715000,
+                          "p95":  1308.165000,
+                          "max":  1518.255000,
+                          "drawOps":  114,
+                          "measureOps":  0,
+                          "glyphsPerFrame":  6612,
+                          "glyphsPerMeasure":  0,
+                          "glyphScope":  "cell_non_space_chars",
+                          "status":  "pass"
+                      },
+                      {
+                          "schemaVersion":  1,
+                          "backend":  "soft",
+                          "scenario":  "shaped_no_clip",
+                          "unit":  "us_per_frame",
+                          "samples":  21,
+                          "min":  1104.060000,
+                          "median":  1194.960000,
+                          "p95":  1374.800000,
+                          "max":  1486.360000,
+                          "drawOps":  114,
+                          "measureOps":  0,
+                          "glyphsPerFrame":  7410,
+                          "glyphsPerMeasure":  0,
+                          "glyphScope":  "shaped_layout_glyphs",
+                          "status":  "pass"
+                      },
+                      {
+                          "schemaVersion":  1,
+                          "backend":  "soft",
+                          "scenario":  "shaped_clip",
+                          "unit":  "us_per_frame",
+                          "samples":  21,
+                          "min":  1121.440000,
+                          "median":  1159.260000,
+                          "p95":  1248.160000,
+                          "max":  1401.860000,
+                          "drawOps":  114,
+                          "measureOps":  0,
+                          "glyphsPerFrame":  7410,
+                          "glyphsPerMeasure":  0,
+                          "glyphScope":  "shaped_layout_glyphs",
+                          "status":  "pass"
+                      },
+                      {
+                          "schemaVersion":  1,
+                          "backend":  "soft",
+                          "scenario":  "shaped_repeated_measure",
+                          "unit":  "us_per_measure",
+                          "samples":  21,
+                          "min":  0.165000,
+                          "median":  0.165400,
+                          "p95":  0.182200,
+                          "max":  0.186200,
+                          "drawOps":  0,
+                          "measureOps":  1,
+                          "glyphsPerFrame":  0,
+                          "glyphsPerMeasure":  65,
+                          "glyphScope":  "shaped_layout_glyphs",
+                          "status":  "pass"
+                      }
+                  ],
+    "budgets":  {
+                    "shaped_no_clip":  {
+                                           "metric":  "p95",
+                                           "unit":  "us",
+                                           "limit":  4000
+                                       },
+                    "shaped_clip":  {
+                                        "metric":  "p95",
+                                        "unit":  "us",
+                                        "limit":  4000
+                                    },
+                    "shaped_repeated_measure":  {
+                                                    "metric":  "p95",
+                                                    "unit":  "us",
+                                                    "limit":  2
+                                                }
+                },
+    "overall":  {
+                    "pass":  true,
+                    "failureCount":  0,
+                    "failures":  [
+
+                                 ]
+                }
+}

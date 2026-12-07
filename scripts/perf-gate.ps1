@@ -10,6 +10,8 @@
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -Only grid   # 只跑一项
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -Only stats  # 打印分阶段统计 JSON
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -Only frame -FrameQuick
+#   powershell -NoProfile -File scripts/perf-gate.ps1 -Only shaping
+#   powershell -NoProfile -File scripts/perf-gate.ps1 -Only atlas
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -NoEnforce   # 只测不断言（看数字）
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest    # 只测汇总/失败分类
 #
@@ -24,12 +26,15 @@
 # 所以一律用 `--include-ignored` 而不是 `--ignored`：后者会把非 ignore 的用例过滤掉，
 # 结果是"跑了 0 个用例却 PASS"——那正是本仓库最忌讳的假绿。
 param(
-    [ValidateSet('all', 'grid', 'layout', 'dirty', 'soft', 'stats', 'tree', 'frame', 'frame1080p')]
+    [ValidateSet('all', 'grid', 'layout', 'dirty', 'soft', 'stats', 'tree', 'shaping', 'atlas', 'frame', 'frame1080p')]
     [string]$Only = 'all',
     [switch]$NoEnforce,
     # 1080p frame 子脚本的短跑模式（5 帧/2 预热）；默认 false = 60 帧/10 预热。
     # 只影响显式 `-Only frame` / `-Only frame1080p`，默认 `all` 仍不包含 frame。
     [switch]$FrameQuick,
+    # shaped/bidi 与图集压力子脚本的短跑模式；默认 `all` 会包含两项。
+    [switch]$ShapingQuick,
+    [switch]$AtlasQuick,
     # 强制只用本地缓存（不联网）。
     #
     # 默认**不**强制：本脚本会先试 `--offline`（本地最快），一旦发现是
@@ -112,6 +117,30 @@ function Get-PerfGateFrameOutcome {
     }
 }
 
+function Get-ChildEvidenceCompleteness {
+    param(
+        [object]$Document,
+        [string]$ExpectedKind
+    )
+    if ($null -eq $Document) { return $false }
+    if ([string]$Document.kind -ne $ExpectedKind) { return $false }
+    if ($null -eq $Document.overall -or -not [bool]$Document.overall.pass) { return $false }
+    switch ($ExpectedKind) {
+        'y901.perf-shaping' {
+            return ([int]$Document.jsonLineCount -ge 1 -and @($Document.scenarios).Count -ge 5)
+        }
+        'y901.perf-atlas' {
+            return (
+                [int]$Document.sourceSchemaVersion -eq 3 -and
+                $null -ne $Document.testResult -and
+                [int]$Document.testResult.Passed -ge 1 -and
+                [int]$Document.testResult.Failed -eq 0
+            )
+        }
+        default { return $true }
+    }
+}
+
 function Invoke-PerfGateSelfTest {
     $pass = [pscustomobject]@{ Name = 'pass'; Code = 0; Dependency = $false }
     $performanceFailure = [pscustomobject]@{ Name = 'perf'; Code = 1; Dependency = $false }
@@ -151,6 +180,43 @@ function Invoke-PerfGateSelfTest {
         throw 'self-test: environment/no-GPU exit 2 was misclassified as performance failure'
     }
 
+    $shapedGood = [pscustomobject]@{
+        kind          = 'y901.perf-shaping'
+        jsonLineCount = 5
+        scenarios     = @(1, 2, 3, 4, 5)
+        overall       = [pscustomobject]@{ pass = $true }
+    }
+    $atlasGood = [pscustomobject]@{
+        kind                = 'y901.perf-atlas'
+        sourceSchemaVersion = 3
+        testResult          = [pscustomobject]@{ Passed = 1; Failed = 0 }
+        overall             = [pscustomobject]@{ pass = $true }
+    }
+    if (-not (Get-ChildEvidenceCompleteness -Document $shapedGood -ExpectedKind 'y901.perf-shaping')) {
+        throw 'self-test: complete shaped evidence was rejected'
+    }
+    if (-not (Get-ChildEvidenceCompleteness -Document $atlasGood -ExpectedKind 'y901.perf-atlas')) {
+        throw 'self-test: complete atlas evidence was rejected'
+    }
+    $shapedMissingScenario = [pscustomobject]@{
+        kind          = 'y901.perf-shaping'
+        jsonLineCount = 4
+        scenarios     = @(1, 2, 3, 4)
+        overall       = [pscustomobject]@{ pass = $true }
+    }
+    if (Get-ChildEvidenceCompleteness -Document $shapedMissingScenario -ExpectedKind 'y901.perf-shaping') {
+        throw 'self-test: shaped evidence with missing scenarios was accepted'
+    }
+    $atlasWrongSchema = [pscustomobject]@{
+        kind                = 'y901.perf-atlas'
+        sourceSchemaVersion = 2
+        testResult          = [pscustomobject]@{ Passed = 1; Failed = 0 }
+        overall             = [pscustomobject]@{ pass = $true }
+    }
+    if (Get-ChildEvidenceCompleteness -Document $atlasWrongSchema -ExpectedKind 'y901.perf-atlas') {
+        throw 'self-test: atlas evidence with schema v2 was accepted'
+    }
+
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("y901-perf-gate-selftest-{0}.json" -f [guid]::NewGuid().ToString('N'))
     try {
         $summary = [ordered]@{
@@ -173,7 +239,7 @@ function Invoke-PerfGateSelfTest {
     } finally {
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     }
-    Write-Host '[self-test] PASS: exit 0 / 1 / 2 + frame pass/fail/dependency mapping and JSON round-trip'
+    Write-Host '[self-test] PASS: exit 0 / 1 / 2 + child pass/fail/dependency mapping + evidence shape + JSON round-trip'
 }
 
 if ($SelfTest) {
@@ -330,8 +396,8 @@ function Add-FrameJsonMetrics {
     }
 
     $complete = $true
-    if ($run.schemaVersion -ne 1) {
-        $Metrics.Add("backend=$ExpectedBackend schemaVersion=$($run.schemaVersion) expected=1")
+    if ($run.schemaVersion -ne 2) {
+        $Metrics.Add("backend=$ExpectedBackend schemaVersion=$($run.schemaVersion) expected=2")
         $complete = $false
     }
     if ($run.backend -ne $ExpectedBackend) {
@@ -346,6 +412,12 @@ function Add-FrameJsonMetrics {
         $Metrics.Add("backend=$ExpectedBackend scenarios=missing")
         $complete = $false
     }
+    foreach ($requiredScenario in @('full_refresh', 'partial_dirty', 'static_frame')) {
+        if ($null -eq $run.scenarios.PSObject.Properties[$requiredScenario]) {
+            $Metrics.Add("backend=$ExpectedBackend scenario=$requiredScenario missing")
+            $complete = $false
+        }
+    }
     foreach ($scenarioProperty in $scenarioProperties) {
         $scenario = $scenarioProperty.Value
         $stageP95 = [System.Collections.Generic.List[string]]::new()
@@ -359,9 +431,11 @@ function Add-FrameJsonMetrics {
             }
         }
         $stages = if ($stageP95.Count -gt 0) { $stageP95 -join ',' } else { 'none' }
-        $Metrics.Add(("backend={0} scenario={1} wall_p95_us={2} wall_p99_us={3} stages={4}" -f
+        $Metrics.Add(("backend={0} scenario={1} presented={2} skipped={3} wall_p95_us={4} wall_p99_us={5} stages={6}" -f
             $ExpectedBackend,
             $scenarioProperty.Name,
+            $scenario.present.presentedFrames,
+            $scenario.present.skippedFrames,
             (Format-PerfMetricNumber $scenario.wallUs.p95),
             (Format-PerfMetricNumber $scenario.wallUs.p99),
             $stages))
@@ -389,6 +463,137 @@ function Add-FrameLogMetrics {
     foreach ($line in $interesting) {
         $Metrics.Add("log_line=$($line.Trim())")
     }
+}
+
+function Add-ChildJsonMetrics {
+    param(
+        [string]$Path,
+        [string]$ExpectedKind,
+        [System.Collections.Generic.List[string]]$Metrics
+    )
+    if (-not (Test-Path -LiteralPath $Path)) {
+        $Metrics.Add("kind=$ExpectedKind json=missing path=$Path")
+        return $false
+    }
+    try {
+        $document = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    } catch {
+        $Metrics.Add("kind=$ExpectedKind json=parse-error path=$Path error=$_")
+        return $false
+    }
+
+    $complete = Get-ChildEvidenceCompleteness -Document $document -ExpectedKind $ExpectedKind
+    $Metrics.Add(("kind={0} pass={1} measuredAt={2}" -f
+        $document.kind,
+        $document.overall.pass,
+        $document.measuredAt))
+    if ($ExpectedKind -eq 'y901.perf-shaping') {
+        $Metrics.Add(("jsonLineCount={0} scenarios={1}" -f
+            $document.jsonLineCount,
+            @($document.scenarios).Count))
+        foreach ($scenario in @($document.scenarios)) {
+            $Metrics.Add(("scenario={0} p50_us={1} p95_us={2} drawOps={3} measureOps={4}" -f
+                $scenario.scenario,
+                (Format-PerfMetricNumber $scenario.median),
+                (Format-PerfMetricNumber $scenario.p95),
+                $scenario.drawOps,
+                $scenario.measureOps))
+        }
+    } elseif ($ExpectedKind -eq 'y901.perf-atlas') {
+        $Metrics.Add(("sourceSchemaVersion={0} passed={1} failed={2}" -f
+            $document.sourceSchemaVersion,
+            $document.testResult.Passed,
+            $document.testResult.Failed))
+        $Metrics.Add(("uploads batches={0} reset={1} rects={2} bytes={3} hotPixelMismatches={4} maxDirtyPerFrame={5}" -f
+            $document.atlas.uploadBatches,
+            $document.atlas.resetBatches,
+            $document.atlas.atlasUpdates,
+            $document.atlas.uploadBytes,
+            $document.atlas.hotPixelMismatches,
+            $document.atlas.maxDirtyRectsPerFrame))
+    }
+    return $complete
+}
+
+function Invoke-ChildPerf {
+    param(
+        [string]$Name,
+        [string]$ScriptName,
+        [string]$ExpectedKind,
+        [string]$EvidenceFolder,
+        [switch]$Quick
+    )
+    Write-Host "=== $Name ==="
+    $started = [DateTime]::UtcNow
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $scriptPath = Join-Path $PSScriptRoot $ScriptName
+    $evidenceDir = Join-Path $root "target\$EvidenceFolder"
+    $evidenceName = "$EvidenceFolder-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))"
+    $metrics = [System.Collections.Generic.List[string]]::new()
+    $metrics.Add("quick=$([bool]$Quick) strict=$(-not $NoEnforce)")
+    $metrics.Add("evidenceDir=$evidenceDir")
+    $metrics.Add("evidenceName=$evidenceName")
+
+    $jsonComplete = $false
+    $code = 2
+    $childOutput = ''
+    if (-not (Test-Path -LiteralPath $scriptPath)) {
+        $metrics.Add("dependency_note=missing child script: $scriptPath")
+    } else {
+        $childParams = @{
+            EvidenceDir  = $evidenceDir
+            EvidenceName = $evidenceName
+        }
+        $commandParts = @($scriptPath, '-EvidenceDir', $evidenceDir, '-EvidenceName', $evidenceName)
+        if (-not $NoEnforce) {
+            $childParams.Strict = $true
+            $commandParts += '-Strict'
+        }
+        if ($Quick) {
+            $childParams.Quick = $true
+            $commandParts += '-Quick'
+        }
+        $metrics.Add("command=$($commandParts -join ' ')")
+        try {
+            $childOutput = & $scriptPath @childParams 2>&1 | Out-String
+            $code = [int]$LASTEXITCODE
+        } catch {
+            $childOutput = "HARNESS ERROR: $_"
+            $code = 2
+        }
+
+        $jsonPath = Join-Path $evidenceDir "$evidenceName.json"
+        $jsonComplete = Add-ChildJsonMetrics -Path $jsonPath -ExpectedKind $ExpectedKind -Metrics $metrics
+        Add-FrameLogMetrics -Path (Join-Path $evidenceDir "$evidenceName.log") -Metrics $metrics
+    }
+
+    $outcome = Get-PerfGateFrameOutcome -ChildExitCode $code -JsonComplete $jsonComplete
+    $metrics.Insert(0, "classification=$($outcome.Classification) child_exit=$code jsonComplete=$jsonComplete")
+    if ($code -eq 2) {
+        $metrics.Insert(1, 'dependency_note=exit 2 is environment/harness/build failure; classified as dependency, not performance regression')
+    }
+    if ($outcome.Status -ne 'pass' -and -not [string]::IsNullOrWhiteSpace($childOutput)) {
+        $tail = @($childOutput -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 12)
+        foreach ($line in $tail) {
+            $metrics.Add("child_output=$($line.Trim())")
+        }
+    }
+
+    $stopwatch.Stop()
+    $script:results += [pscustomobject]@{
+        Name       = $Name
+        Kind       = $ExpectedKind
+        Code       = $outcome.Code
+        Dependency = $outcome.Dependency
+        Status     = $outcome.Status
+        StartedUtc = $started.ToString('o')
+        DurationMs = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+        Metrics    = @($metrics)
+    }
+    foreach ($line in $metrics) { Write-Host "  $line" }
+    $label = if ($outcome.Status -eq 'pass') { 'PASS' } elseif ($outcome.Status -eq 'dependency') { 'ERROR' } else { 'FAIL' }
+    Write-Host ("{0,-6} {1}" -f $label, $Name)
+    Write-Host ""
 }
 
 function Invoke-Frame1080p([string]$name) {
@@ -482,8 +687,14 @@ if ($Only -in @('all', 'layout')) { Invoke-Bench 'layout_bench（10k/50k 布局�
 if ($Only -in @('all', 'dirty'))  { Invoke-Bench 'dirty_strategy_bench（脏区合并）' 'y901-render' 'dirty_strategy_bench' }
 if ($Only -in @('all', 'soft'))   { Invoke-Bench 'soft_fill_rate_1280x800（软光栅填充率）' 'y901-backend-win32' 'soft_backend' 'soft_fill_rate' }
 if ($Only -in @('all', 'tree'))   { Invoke-Bench 'tree_ops_bench（10k/50k 命中/焦点/语义）' 'y901-ui' 'tree_ops_bench' }
+if ($Only -in @('all', 'shaping')) {
+    Invoke-ChildPerf 'shaped/bidi text（800x600 整帧绘制 + 重复 measure）' 'perf-shaping.ps1' 'y901.perf-shaping' 'perf-gate-shaping' -Quick:$ShapingQuick
+}
+if ($Only -in @('all', 'atlas')) {
+    Invoke-ChildPerf 'atlas pressure（热集/冷集/上传批次）' 'perf-atlas.ps1' 'y901.perf-atlas' 'perf-gate-atlas' -Quick:$AtlasQuick
+}
 if ($Only -in @('frame', 'frame1080p')) {
-    Invoke-Frame1080p 'frame-1080p（D3D11/Soft full + partial；子脚本 Strict）'
+    Invoke-Frame1080p 'frame-1080p（D3D11/Soft full + partial + static；子脚本 Strict）'
 }
 
 Write-Host "=== 汇总 ==="

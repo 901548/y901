@@ -11,7 +11,7 @@
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **测试记录（0.13 M1 候选 `e2abcec`，当前）**: Windows `passed=2179` / `ignored=98` / `targets=267`，`--include-ignored` 全量 `include_ignored=2277` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定 `HEAD=e2abcec` / `WORKTREE_DIRTY=0`；Linux 仍引用 0.12 干净树快照，0.13 M1 尚未在 Linux 复跑。
+- **测试记录（0.13 M1 候选 `e2abcec`，当前）**: Windows `passed=2179` / `ignored=98` / `targets=267`，`--include-ignored` 全量 `include_ignored=2277` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定 `HEAD=e2abcec` / `WORKTREE_DIRTY=0`；M1 收口只改既有 ignored 基准与脚本，未新增测试函数，计数保持不变；Linux 仍引用 0.12 干净树快照，0.13 M1 尚未在 Linux 复跑。
 - **inventory**: **231 binaries / 2268 tests**（sum=2268 == listed=2268）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
@@ -20,7 +20,43 @@
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
-- **下一步（2026-12-07）**: 0.13 M0 已完成；M1 已把 1080p frame、10k/50k tree ops 与 WebGL 独立体积预算接进门禁（候选 `e2abcec`）。M1 剩余：三轮 p95 稳定性、static frame、shaped/bidi 文本预算、图集压力/热集重光栅化/上传次数统一入口；之后进入 M2 多窗口会话。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+- **下一步（2026-12-07）**: 0.13 M0 / M1 已完成。M1 最终门禁 9/9 PASS，1080p frame 60 帧 × 3 轮 PASS，static/shaped/bidi/atlas 全部接入统一入口，WebGL 体积回收 173,671 B。下一里程碑是 M2 多窗口会话（`WindowId`、运行期开关窗口、窗口级焦点/IME/弹层/DPI 所有权）。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+
+## 2026-12-07（续一百六十五）：0.13 M1 完成：static frame / 三轮稳定性 / shaped / atlas（工作树）
+
+- **统一入口收口**：`perf-gate.ps1` 默认 `all` 从 7 项扩到 **9 项**，新增
+  `shaped/bidi text` 与 `atlas pressure` 两个子门禁；1080p frame 仍显式
+  `-Only frame`，避免默认门禁起真实窗口。父脚本校验子脚本 `kind`、
+  `overall.pass`、schema 与场景数，`exit 2` 继续归环境/dependency。
+- **static frame**：`perf_frame_1080p` JSON 升到 schema v2。无脏区帧必须
+  返回 `Skipped`、`frame_skipped=true`、`damaged_pixels=0`，且所有阶段保持
+  未测量；60 帧 static 实测 D3D11 **0.1–0.2 µs**、Soft **0.1 µs** p95，
+  Strict 预算 **500 µs**。
+- **三轮稳定性**：60 帧 × 3 轮 Strict PASS。D3D11 full p95 **8.05–8.43 ms** /
+  partial **8.09–8.34 ms**，最大相对波动 **4.57%**；Soft full p95
+  **5.15–7.57 ms**，相对波动 **33.47%**；partial **0.056–0.127 ms**，按
+  **500 µs** 绝对抖动上限判定（实测 71.6 µs）。稳定性契约是“达到 1 ms
+  看相对波动 `(max-min)/median <= 100%`，亚毫秒看绝对抖动”，避免计时粒度
+  制造假回归。
+- **shaped/bidi**：`soft_text_perf` 五个场景输出稳定 JSON；21 轮 p95：
+  shaped no clip **1.375 ms**、shaped clip **1.248 ms**、重复 measure
+  **0.182 µs**，Strict 预算 **4 ms / 4 ms / 2 µs**。SelfTest 覆盖缺场景、
+  超预算、百分位不单调、drawOps=0、缺字段、重复/缺失 JSON 行。
+- **atlas**：`ATLAS_PRESSURE_JSON` schema v3；112 帧实测 336 次
+  `take_dirty`、110 个非空批次、422 个更新、648,901 脏像素、2,595,604 B
+  上传、reset 0、热集像素不匹配 0；单帧峰值 1 批 / 5 矩形 / 67,648 B。
+  `LIMITS` 新增上传批次/字节/reset 上限，脚本每次镜像源码常量并拒绝 0 tests。
+- **验收**：`perf-gate.ps1 -Offline` **9/9 PASS**，`perf-frame-1080p.ps1
+  -Strict -Rounds 3` PASS，四个脚本 `-SelfTest` 全 PASS；`cargo test -p
+  y901-render --release` 全绿，`cargo clippy -p y901-render --all-targets
+  --features shaping -D warnings` 与 `cargo fmt --all --check` PASS。
+  证据 [perf-gate 最终](evidence/performance/perf-gate-2026-12-07-m1-final.log)、
+  [frame 三轮](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds.log)、
+  [stability JSON](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds-stability.json)、
+  [shaped](evidence/performance/perf-shaping-2026-12-07-m1.log)、
+  [atlas](evidence/performance/perf-atlas-2026-12-07-m1.log)。
+- **下一步**：进入 M2 多窗口会话；Linux 侧 0.13 M1 尚未复跑，M2 开工前需补
+  Xvfb/X11 回归。
 
 ## 2026-12-07（续一百六十四）：0.13 M1 1080p / tree ops / WebGL 体积门禁（候选 e2abcec）
 
@@ -551,7 +587,7 @@
   `ATLAS_PRESSURE_JSON` 升级为 schema v2 snake_case，并输出同名字段 `limits`。
   原生 `native_debug` 顶层与 Web `renderer` 都报告
   `atlasPressureSchemaVersion=2` / `atlasPressureLimits`。这些是 128×128 压力夹具
-  的回归门限，不是运行时自适应上限。
+  的回归门限，不是运行时自适应上限（0.13 M1 已升到 v3）。
 - **验证**：`profile` 定向 **3/3**、图集阈值单测 **1/1**、Web debug **2/2**、
   `desktop_debug_probe` **13/13**；release `atlas_pressure` 112 帧 PASS
   （热集重光栅化 0、单帧驱逐峰值 16、单帧脏区峰值 5、整图重打包 37）；真实

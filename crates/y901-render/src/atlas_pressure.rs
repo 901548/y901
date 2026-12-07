@@ -13,8 +13,9 @@ use y901_ui::Json;
 
 /// `ATLAS_PRESSURE_JSON` 的 schema 版本。
 ///
-/// v2 起字段名从 camelCase 改为 snake_case，并新增 `limits` 对象。
-pub const ATLAS_PRESSURE_SCHEMA_VERSION: u16 = 2;
+/// v3 新增上传证据：`take_dirty()` 批次数、`AtlasUpdate`/脏矩形数量、
+/// 脏像素与上传字节数，以及热集零上传和整图重建帧的确定性预算。
+pub const ATLAS_PRESSURE_SCHEMA_VERSION: u16 = 3;
 
 /// 图集压力回归的参考阈值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,20 @@ pub struct AtlasPressureLimits {
     pub max_evictions_per_frame: usize,
     /// 单帧允许的图集脏区数。
     pub max_dirty_rects_per_frame: usize,
+    /// 单帧允许的非空上传批次数。
+    ///
+    /// 一次 `take_dirty()` 只要返回 `reset = true` 或至少一个非空
+    /// `AtlasUpdate`，就记作一个上传批次；空队列不计入。
+    pub max_upload_batches_per_frame: usize,
+    /// 单帧允许的图集上传字节数（RGBA，`w * h * 4`）。
+    ///
+    /// `reset = true` 时按整张图集计；否则按所有 `AtlasUpdate` 的面积和计。
+    pub max_upload_bytes_per_frame: u64,
+    /// 整个压力阶段允许的 `reset = true` 批次数。
+    ///
+    /// 当前夹具的整图重建走压缩搬移，只产生一条覆盖整张图集的脏矩形，
+    /// 不会把 `reset_pending` 置位；因此正常压力阶段应为 0。
+    pub max_reset_batches: usize,
     /// 整图重打包帧数在 `frames / 2` 之外额外允许的余量。
     pub full_atlas_dirty_frame_margin: usize,
 }
@@ -46,6 +61,15 @@ impl AtlasPressureLimits {
             .set("max_evictions_per_frame", self.max_evictions_per_frame)
             .set("max_dirty_rects_per_frame", self.max_dirty_rects_per_frame)
             .set(
+                "max_upload_batches_per_frame",
+                self.max_upload_batches_per_frame,
+            )
+            .set(
+                "max_upload_bytes_per_frame",
+                self.max_upload_bytes_per_frame,
+            )
+            .set("max_reset_batches", self.max_reset_batches)
+            .set(
                 "full_atlas_dirty_frame_margin",
                 self.full_atlas_dirty_frame_margin,
             )
@@ -62,6 +86,9 @@ pub const LIMITS: AtlasPressureLimits = AtlasPressureLimits {
     max_after_cold_hot_recovery_rects_per_frame: 0,
     max_evictions_per_frame: 32,
     max_dirty_rects_per_frame: 16,
+    max_upload_batches_per_frame: 1,
+    max_upload_bytes_per_frame: 81_920,
+    max_reset_batches: 0,
     full_atlas_dirty_frame_margin: 16,
 };
 
@@ -77,6 +104,9 @@ mod tests {
             "max_after_cold_hot_recovery_rects_per_frame",
             "max_evictions_per_frame",
             "max_dirty_rects_per_frame",
+            "max_upload_batches_per_frame",
+            "max_upload_bytes_per_frame",
+            "max_reset_batches",
             "full_atlas_dirty_frame_margin",
         ] {
             assert!(
@@ -88,6 +118,20 @@ mod tests {
         assert_eq!(
             json.get("max_evictions_per_frame").and_then(Json::as_f64),
             Some(32.0)
+        );
+        assert_eq!(
+            json.get("max_upload_batches_per_frame")
+                .and_then(Json::as_f64),
+            Some(1.0)
+        );
+        assert_eq!(
+            json.get("max_upload_bytes_per_frame")
+                .and_then(Json::as_f64),
+            Some(81_920.0)
+        );
+        assert_eq!(
+            json.get("max_reset_batches").and_then(Json::as_f64),
+            Some(0.0)
         );
     }
 }

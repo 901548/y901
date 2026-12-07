@@ -1,0 +1,131 @@
+{
+    "schemaVersion":  1,
+    "kind":  "y901.perf-atlas",
+    "measuredAt":  "2026-12-07T22:47:21.4161425+08:00",
+    "host":  {
+                 "cpu":  "13th Gen Intel(R) Core(TM) i7-13650HX",
+                 "gpu":  "GameViewer Virtual Display Adapter; Todesk Virtual Display Adapter; NVIDIA GeForce RTX 4060 Laptop GPU",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "rustc":  "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+                 "cargo":  "cargo 1.92.0 (344c4567c 2025-10-21)"
+             },
+    "mode":  {
+                 "quick":  false,
+                 "strict":  true,
+                 "workload":  "full",
+                 "coldBatch":  4,
+                 "steadyRounds":  3
+             },
+    "budgets":  {
+                    "Name":  "strict",
+                    "ValidateFrameEvidence":  true,
+                    "RequireExactTotals":  true
+                },
+    "sourceSchemaVersion":  3,
+    "limits":  {
+                   "max_hot_phase_rerasterization_rects":  0,
+                   "max_after_cold_hot_recovery_rects_per_frame":  0,
+                   "max_evictions_per_frame":  32,
+                   "max_dirty_rects_per_frame":  16,
+                   "max_upload_batches_per_frame":  1,
+                   "max_upload_bytes_per_frame":  81920,
+                   "max_reset_batches":  0,
+                   "full_atlas_dirty_frame_margin":  16
+               },
+    "testResult":  {
+                       "ResultLines":  1,
+                       "Passed":  1,
+                       "Failed":  0,
+                       "Ignored":  0,
+                       "Measured":  0,
+                       "FilteredOut":  0
+                   },
+    "scenarios":  {
+                      "hot_replay":  {
+                                         "frames":  112,
+                                         "take_dirty_calls":  112,
+                                         "upload_batches":  0,
+                                         "reset_batches":  0,
+                                         "atlas_updates":  0,
+                                         "dirty_rects":  0,
+                                         "dirty_pixels":  0,
+                                         "upload_bytes":  0,
+                                         "full_atlas_updates":  0,
+                                         "full_atlas_upload_batches":  0,
+                                         "max_upload_batches_per_frame":  0,
+                                         "max_dirty_rects_per_frame":  0,
+                                         "max_upload_bytes_per_frame":  0
+                                     },
+                      "cold_insert":  {
+                                          "frames":  112,
+                                          "take_dirty_calls":  112,
+                                          "upload_batches":  110,
+                                          "reset_batches":  0,
+                                          "atlas_updates":  422,
+                                          "dirty_rects":  422,
+                                          "dirty_pixels":  648901,
+                                          "upload_bytes":  2595604,
+                                          "full_atlas_updates":  37,
+                                          "full_atlas_upload_batches":  37,
+                                          "max_upload_batches_per_frame":  1,
+                                          "max_dirty_rects_per_frame":  5,
+                                          "max_upload_bytes_per_frame":  67648
+                                      },
+                      "hot_verify":  {
+                                         "frames":  112,
+                                         "take_dirty_calls":  112,
+                                         "upload_batches":  0,
+                                         "reset_batches":  0,
+                                         "atlas_updates":  0,
+                                         "dirty_rects":  0,
+                                         "dirty_pixels":  0,
+                                         "upload_bytes":  0,
+                                         "full_atlas_updates":  0,
+                                         "full_atlas_upload_batches":  0,
+                                         "max_upload_batches_per_frame":  0,
+                                         "max_dirty_rects_per_frame":  0,
+                                         "max_upload_bytes_per_frame":  0
+                                     },
+                      "frame_total":  {
+                                          "frames":  112,
+                                          "take_dirty_calls":  336,
+                                          "upload_batches":  110,
+                                          "reset_batches":  0,
+                                          "atlas_updates":  422,
+                                          "dirty_rects":  422,
+                                          "dirty_pixels":  648901,
+                                          "upload_bytes":  2595604,
+                                          "full_atlas_updates":  37,
+                                          "full_atlas_upload_batches":  37,
+                                          "max_upload_batches_per_frame":  1,
+                                          "max_dirty_rects_per_frame":  5,
+                                          "max_upload_bytes_per_frame":  67648
+                                      }
+                  },
+    "atlas":  {
+                  "schemaVersion":  3,
+                  "frames":  112,
+                  "hotSlots":  32,
+                  "coldSlots":  112,
+                  "totalEvictions":  112,
+                  "fullAtlasDirtyFrames":  37,
+                  "takeDirtyCalls":  336,
+                  "uploadBatches":  110,
+                  "resetBatches":  0,
+                  "atlasUpdates":  422,
+                  "dirtyPixels":  648901,
+                  "uploadBytes":  2595604,
+                  "maxUploadBatchesPerFrame":  1,
+                  "maxDirtyRectsPerFrame":  5,
+                  "maxUploadBytesPerFrame":  67648,
+                  "hotPixelMismatches":  0,
+                  "frameEvidenceCount":  112
+              },
+    "overall":  {
+                    "pass":  true,
+                    "exitCode":  0,
+                    "failures":  [
+
+                                 ]
+                }
+}
