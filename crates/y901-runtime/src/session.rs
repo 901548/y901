@@ -118,7 +118,8 @@ pub enum SessionEvent {
     FocusFailed {
         /// 窗口身份。
         id: WindowId,
-        /// 失败原因。
+        /// 失败原因。既包括控制动作没有送达窗口线程，也包括窗口线程调用
+        /// 平台聚焦 API 后返回的错误。
         error: String,
     },
 }
@@ -137,8 +138,7 @@ impl SessionHandle {
     /// 返回成功只表示请求已入队；平台建窗结果通过
     /// [`SessionEvent::Opened`] / [`SessionEvent::OpenFailed`] 观察。
     pub fn open(&self, options: Options) -> Result<WindowId, SessionError> {
-        let raw = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let id = WindowId::from_raw(raw).ok_or(SessionError::InvalidWindow(WindowId(raw)))?;
+        let id = self.allocate_id()?;
         self.send(WindowRequest::Open {
             id,
             options: Box::new(options),
@@ -178,6 +178,24 @@ impl SessionHandle {
         self.tx
             .send(SessionMessage::Request(Box::new(request)))
             .map_err(|_| SessionError::Closed)
+    }
+
+    fn allocate_id(&self) -> Result<WindowId, SessionError> {
+        // `fetch_update` 在分配最后一个 u64 id 后把计数器留在 0 作为耗尽哨兵，
+        // 后续调用永久返回 InvalidWindow，不会回绕复用 1..。
+        let raw = self
+            .next_id
+            .fetch_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |current| match current {
+                    0 => None,
+                    u64::MAX => Some(0),
+                    id => Some(id + 1),
+                },
+            )
+            .map_err(|exhausted| SessionError::InvalidWindow(WindowId(exhausted)))?;
+        WindowId::from_raw(raw).ok_or(SessionError::InvalidWindow(WindowId(raw)))
     }
 
     fn record(&self, event: SessionEvent) {
@@ -221,6 +239,12 @@ pub enum WindowControlAction {
 pub trait WindowControlSource {
     /// 取走一个待执行动作；没有时返回 `None`。
     fn poll_control(&mut self) -> Option<WindowControlAction>;
+
+    /// 记录后端聚焦失败；默认实现忽略。
+    ///
+    /// 只有会话接收器会把错误回写成 [`SessionEvent::FocusFailed`]；测试或
+    /// 自定义控制源可以保持无操作。
+    fn record_focus_failure(&mut self, _error: String) {}
 }
 
 struct ControlShared {
@@ -247,7 +271,7 @@ pub(crate) struct WindowControlSender {
 }
 
 impl WindowControlSender {
-    fn pair() -> (Self, WindowControlReceiver) {
+    fn pair(id: WindowId, session: SessionHandle) -> (Self, WindowControlReceiver) {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(ControlShared {
             waker: Mutex::new(None),
@@ -257,7 +281,12 @@ impl WindowControlSender {
                 tx,
                 shared: Arc::clone(&shared),
             },
-            WindowControlReceiver { rx, shared },
+            WindowControlReceiver {
+                rx,
+                shared,
+                id,
+                session,
+            },
         )
     }
 
@@ -272,6 +301,8 @@ impl WindowControlSender {
 pub struct WindowControlReceiver {
     rx: Receiver<WindowControlAction>,
     shared: Arc<ControlShared>,
+    id: WindowId,
+    session: SessionHandle,
 }
 
 impl WindowControlReceiver {
@@ -288,6 +319,11 @@ impl WindowControlReceiver {
 impl WindowControlSource for WindowControlReceiver {
     fn poll_control(&mut self) -> Option<WindowControlAction> {
         self.rx.try_recv().ok()
+    }
+
+    fn record_focus_failure(&mut self, error: String) {
+        self.session
+            .record(SessionEvent::FocusFailed { id: self.id, error });
     }
 }
 
@@ -329,8 +365,7 @@ struct Coordinator<'a, S: SessionSpawner> {
 
 impl<S: SessionSpawner> Coordinator<'_, S> {
     fn alloc_id(&self) -> Result<WindowId, String> {
-        let raw = self.handle.next_id.fetch_add(1, Ordering::SeqCst);
-        WindowId::from_raw(raw).ok_or_else(|| "WindowId 已耗尽".to_string())
+        self.handle.allocate_id().map_err(|error| error.to_string())
     }
 
     fn spawn(&mut self, id: WindowId, options: Options) {
@@ -341,7 +376,7 @@ impl<S: SessionSpawner> Coordinator<'_, S> {
             });
             return;
         }
-        let (control_tx, control_rx) = WindowControlSender::pair();
+        let (control_tx, control_rx) = WindowControlSender::pair(id, self.handle.clone());
         let exit_tx = self.tx.clone();
         let on_exit: Box<dyn FnOnce(Result<(), String>) + Send> = Box::new(move |result| {
             let _ = exit_tx.send(SessionMessage::Exited { id, result });
@@ -603,6 +638,27 @@ mod tests {
     }
 
     #[test]
+    fn window_id_exhaustion_is_sticky_and_never_reuses_ids() {
+        let (tx, _rx) = mpsc::channel();
+        let handle = SessionHandle {
+            tx,
+            next_id: Arc::new(AtomicU64::new(u64::MAX)),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+        };
+
+        let last = handle.open(Options::default()).expect("最后一个 id");
+        assert_eq!(last.get(), u64::MAX);
+        assert!(matches!(
+            handle.open(Options::default()),
+            Err(SessionError::InvalidWindow(id)) if id.get() == 0
+        ));
+        assert!(matches!(
+            handle.open(Options::default()),
+            Err(SessionError::InvalidWindow(id)) if id.get() == 0
+        ));
+    }
+
+    #[test]
     fn dynamic_close_ends_session_and_exposes_events() {
         let (session_tx, session_rx) = mpsc::channel();
         let mut spawner = FakeSpawner {
@@ -635,5 +691,104 @@ mod tests {
             .join()
             .expect("session worker")
             .expect("session should close cleanly");
+    }
+
+    #[test]
+    fn quit_closes_live_windows_and_rejects_late_open() {
+        let (session_tx, session_rx) = mpsc::channel();
+        let mut spawner = FakeSpawner {
+            sessions: session_tx,
+        };
+        let make: SessionWindowFactory = Box::new(|_id, _options, _session| {
+            (
+                Box::new(NoopHost) as Box<dyn Host>,
+                UiTree::new(Box::new(NoopWidget)),
+            )
+        });
+        let worker = std::thread::spawn(move || {
+            run_with_spawner(
+                &mut spawner,
+                vec![Options::default(), Options::default()],
+                make,
+            )
+        });
+        let handle = session_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("fake spawner must publish the session handle");
+
+        handle.quit().expect("quit request");
+        let late = handle
+            .open(Options::default())
+            .expect("late open request must reach the coordinator");
+        worker
+            .join()
+            .expect("session worker")
+            .expect("quit should close both windows cleanly");
+
+        let events = handle.drain_events();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::OpenFailed { id, .. } if *id == late)),
+            "quit 后到达的 open 必须产生 OpenFailed：{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, SessionEvent::Closed { .. }))
+                .count(),
+            2,
+            "quit 必须关闭两个存活窗口：{events:?}"
+        );
+    }
+
+    #[test]
+    fn event_queue_is_bounded_and_drops_oldest() {
+        let (tx, _rx) = mpsc::channel();
+        let handle = SessionHandle {
+            tx,
+            next_id: Arc::new(AtomicU64::new(1)),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+        };
+
+        for raw in 1..=257 {
+            handle.record(SessionEvent::Opened {
+                id: WindowId::from_raw(raw).expect("非零 id"),
+            });
+        }
+        let events = handle.drain_events();
+        assert_eq!(events.len(), 256);
+        assert!(matches!(
+            events.first(),
+            Some(SessionEvent::Opened { id }) if id.get() == 2
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(SessionEvent::Opened { id }) if id.get() == 257
+        ));
+    }
+
+    #[test]
+    fn session_control_receiver_records_focus_failure_with_its_window_id() {
+        let (tx, _rx) = mpsc::channel();
+        let handle = SessionHandle {
+            tx,
+            next_id: Arc::new(AtomicU64::new(1)),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+        };
+        let id = WindowId::from_raw(7).expect("非零 id");
+        let (_control_tx, mut control) = WindowControlSender::pair(id, handle.clone());
+
+        control.record_focus_failure("平台拒绝聚焦".to_string());
+
+        let events = handle.drain_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [SessionEvent::FocusFailed { id: event_id, error }]
+                    if *event_id == id && error == "平台拒绝聚焦"
+            ),
+            "控制源必须把平台错误写成带 WindowId 的 FocusFailed：{events:?}"
+        );
     }
 }

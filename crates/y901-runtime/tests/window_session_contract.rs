@@ -208,6 +208,7 @@ struct MockWindow {
     forced_close: bool,
     after_frame_text: Option<String>,
     focus_calls: usize,
+    focus_error: Option<String>,
 }
 
 impl MockWindow {
@@ -219,6 +220,7 @@ impl MockWindow {
             forced_close: false,
             after_frame_text: None,
             focus_calls: 0,
+            focus_error: None,
         }
     }
 
@@ -230,6 +232,7 @@ impl MockWindow {
             forced_close: false,
             after_frame_text: None,
             focus_calls: 0,
+            focus_error: None,
         }
     }
 }
@@ -275,17 +278,25 @@ impl WindowBackend for MockWindow {
 
     fn request_focus(&mut self) -> Result<(), String> {
         self.focus_calls += 1;
-        Ok(())
+        match self.focus_error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
 struct MockControl {
     actions: VecDeque<WindowControlAction>,
+    focus_failures: Vec<String>,
 }
 
 impl WindowControlSource for MockControl {
     fn poll_control(&mut self) -> Option<WindowControlAction> {
         self.actions.pop_front()
+    }
+
+    fn record_focus_failure(&mut self, error: String) {
+        self.focus_failures.push(error);
     }
 }
 
@@ -298,14 +309,44 @@ fn session_control_focuses_then_injects_one_close_request() {
     let mut window = MockWindow::with_batches([vec![]]);
     let mut control = MockControl {
         actions: VecDeque::from([WindowControlAction::Focus, WindowControlAction::Close]),
+        focus_failures: Vec::new(),
     };
 
     run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
         .expect("控制源注入 Close 后应正常退出");
 
     assert_eq!(window.focus_calls, 1, "Focus 必须真正调用后端");
+    assert!(
+        control.focus_failures.is_empty(),
+        "成功的 Focus 不得生成 FocusFailed"
+    );
     assert_eq!(host.close_calls, 1, "Close 必须合并成一次关闭决策");
     assert_eq!(window.wait_calls, 1, "批准后不得继续等待下一批事件");
+}
+
+#[test]
+fn session_control_reports_backend_focus_failure() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
+    let mut tree = make_tree();
+    let mut window = MockWindow::with_batches([vec![]]);
+    window.focus_error = Some("SetForegroundWindow 被系统拒绝".to_string());
+    let mut control = MockControl {
+        actions: VecDeque::from([WindowControlAction::Focus, WindowControlAction::Close]),
+        focus_failures: Vec::new(),
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("聚焦失败不得中止窗口循环");
+
+    assert_eq!(window.focus_calls, 1);
+    assert_eq!(
+        control.focus_failures,
+        vec!["SetForegroundWindow 被系统拒绝".to_string()],
+        "平台聚焦错误必须回写成会话事件；Close 仍须继续执行"
+    );
+    assert_eq!(host.close_calls, 1);
 }
 
 #[test]

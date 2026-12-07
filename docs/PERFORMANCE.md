@@ -303,7 +303,7 @@ focus **7.5–8.1 ms** / snapshot **142.9–149.8 ms**。
 `-Quick` 用 5 轮 × 2 帧 / 4 帧 / 100 次 measure，结构门禁不变。
 
 **atlas pressure**：`perf-atlas.ps1` 运行 128×128 图集压力夹具，解析
-`ATLAS_PRESSURE_JSON` schema v3。2026-12-07 默认 112 帧实测 336 次
+`ATLAS_PRESSURE_JSON` schema v3。2026-12-08 默认 112 帧实测 336 次
 `take_dirty`、110 个非空上传批次、422 个更新、648,901 脏像素、
 2,595,604 B 上传、reset 0、热集像素不匹配 0；单帧峰值 1 批 / 5 矩形 /
 67,648 B。预算唯一来源是 `y901_render::atlas_pressure::LIMITS`，脚本只镜像

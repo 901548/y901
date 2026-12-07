@@ -843,4 +843,8 @@
 #   default cargo test --workspace --offline
 #     passed 2184, failed 0, ignored 98 / 269 targets
 #   (X11 session_runtime not compiled on Windows; Linux adds its 5 tests.)
-2184
+# Measured at 2026-12-08 (0.13 M2 session hardening):
+#   default cargo test --workspace --offline
+#     passed 2189, failed 0, ignored 98 / 269 targets
+#   (+5: id exhaustion, quit/late-open, event queue bound, focus failure paths)
+2189

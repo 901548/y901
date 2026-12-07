@@ -723,6 +723,7 @@ fn run_loop_inner<W: WindowBackend>(
                     WindowControlAction::Focus => {
                         if let Err(error) = window.request_focus() {
                             eprintln!("[y901] 聚焦窗口失败：{error}");
+                            control.record_focus_failure(error);
                         }
                     }
                 }

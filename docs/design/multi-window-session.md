@@ -51,7 +51,7 @@ pub struct WindowId(u64);
 |---|---|---|---|
 | `open(options)` | `WindowRequest::Open { id, options: Box<Options> }` | 返回新分配的 `WindowId`，只表示请求已入队 | `SessionEvent::Opened` 或 `SessionEvent::OpenFailed` |
 | `close(id)` | `WindowRequest::Close(id)` | `Ok(())` 表示请求已入队；重复关闭不产生新的 `SessionError` | 目标窗口最终以 `SessionEvent::Closed` 结束；Host 可否决 |
-| `focus(id)` | `WindowRequest::Focus(id)` | `Ok(())` 表示请求已入队 | 成功由平台/WM 决定；请求未送达时出现 `SessionEvent::FocusFailed` |
+| `focus(id)` | `WindowRequest::Focus(id)` | `Ok(())` 表示请求已入队 | 成功由平台/WM 决定；请求未送达或平台聚焦 API 失败时出现 `SessionEvent::FocusFailed` |
 | `quit()` | `WindowRequest::Quit` | `Ok(())` 表示请求已入队 | 对所有当前窗口发送关闭请求；不是强制终止 |
 | `drain_events()` | — | 取走共享事件队列 | 只应由一个协调点调用 |
 
@@ -91,7 +91,7 @@ pub struct WindowId(u64);
 | `Opened { id }` | 后端已接受并启动窗口线程；不保证首帧已经提交 |
 | `OpenFailed { id, error }` | 创建平台窗口或启动线程前失败，也用于会话正在退出时拒绝新开窗 |
 | `Closed { id, error }` | 窗口线程结束；`error = None` 表示正常关闭，`Some` 表示平台或宿主错误 |
-| `FocusFailed { id, error }` | 聚焦请求没有送达目标窗口，例如窗口已不存在或控制通道已关闭 |
+| `FocusFailed { id, error }` | 聚焦请求失败：窗口已不存在、控制通道已关闭，或平台聚焦 API 返回错误 |
 
 事件队列有两个明确约束：
 
@@ -99,10 +99,10 @@ pub struct WindowId(u64);
 - 事件是共享队列，不是每个窗口的事件流。多个消费者同时 `drain_events`
   会互相漏掉事件，应用应只在一个协调点消费。
 
-`FocusFailed` **不表示窗口管理器拒绝了聚焦**。它只表示控制动作未能送到目标
-窗口线程。窗口线程调用 `WindowBackend::request_focus` 后的平台错误目前只记录
-到 stderr，不会回写成 `FocusFailed`；这是已知边界，后端接线时应保持或显式扩展
-这一语义。
+`FocusFailed` 同时覆盖两类失败：控制动作没有送到目标窗口线程，以及窗口线程
+调用 `WindowBackend::request_focus` 后平台返回错误。即使平台 API 返回成功，
+窗口管理器仍可能因用户正在操作其他应用或前台锁策略而不授予焦点；这种
+“已请求但未保证”的语义不会伪装成更强的跨平台承诺。
 
 ## 5. 后端责任
 
@@ -184,7 +184,8 @@ Win32 与 X11 的平台细节仍以现有原生弹层和窗口生命周期实现
 - **工厂调用顺序**：工厂在目标窗口线程内调用，但多个窗口的调用先后由后端线程
   调度决定；共享初始化不能假设按 `WindowId` 顺序发生。
 - **焦点由 WM 决定**：`Focus` 只是请求。窗口可能被用户正在操作的其他应用、
-  窗口管理器策略或平台前台锁拒绝；`FocusFailed` 只覆盖请求未送达。
+  窗口管理器策略或平台前台锁拒绝；`FocusFailed` 覆盖请求未送达和平台聚焦
+  API 错误，但不把“平台接受请求”升级为“WM 一定授予焦点”。
 - **事件消费**：共享队列有界且丢最旧事件；应用应只在一个协调点 drain。
 - **异步开窗**：`open` 返回 id 不等于窗口创建成功；需要等待 `Opened` /
   `OpenFailed`。

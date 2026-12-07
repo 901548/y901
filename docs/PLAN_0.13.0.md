@@ -290,7 +290,7 @@ impl SessionHandle {
 - [x] `SessionHandle` 请求模型：`open` / `close` / `focus` / `quit` /
   `drain_events`。
 - [x] `SessionError` 与 `SessionEvent`：区分同步提交失败、异步开窗失败、
-  窗口结束和聚焦请求未送达。
+  窗口结束和聚焦请求失败（含未送达与平台聚焦 API 错误）。
 - [x] `run_with_spawner` 会话协调器：初始窗口、运行期请求、关闭注入、错误聚合、
   最后一个窗口退出后结束。
 - [x] `PlatformRuntime::run_session` 默认契约与
