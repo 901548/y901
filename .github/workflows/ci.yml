@@ -99,7 +99,9 @@ jobs:
           Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL: "1"
         run: |
           New-Item -ItemType Directory -Force -Path target | Out-Null
-          ./scripts/gate.ps1 -Online -SkipGpu -WebSmoke 2>&1 | Tee-Object -FilePath target/gate.log
+          # Write-Host 走 information stream；只用 2>&1 会把门禁输出全部丢掉，
+          # 让下面的 verdict 解析永远读到空文件。必须合并全部流。
+          ./scripts/gate.ps1 -Online -SkipGpu -WebSmoke *>&1 | Tee-Object -FilePath target/gate.log
           $code = $LASTEXITCODE
           if (Test-Path target/gate.log) {
             $lines = @(
