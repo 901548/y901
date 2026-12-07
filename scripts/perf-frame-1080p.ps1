@@ -23,13 +23,21 @@ param(
     [string]$Only = 'all',
     # 证据文件名（不含目录/扩展名）；用于保留同日多轮结果，避免覆盖旧 JSON。
     [ValidatePattern('^[A-Za-z0-9._-]+$')]
-    [string]$EvidenceName = 'perf-frame-1080p-2026-12-06'
+    [string]$EvidenceName = 'perf-frame-1080p-2026-12-06',
+    # 证据目录；默认保持原有 docs 位置。perf-gate 会把它重定向到 target，
+    # 避免自动门禁运行时写入受版本控制的证据目录。
+    [string]$EvidenceDir = 'docs/evidence/performance'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$logRelative = "docs/evidence/performance/$EvidenceName.log"
-$jsonBaseRelative = "docs/evidence/performance/$EvidenceName"
+$evidenceRoot = if ([System.IO.Path]::IsPathRooted($EvidenceDir)) {
+    $EvidenceDir
+} else {
+    Join-Path $root $EvidenceDir
+}
+$logPath = Join-Path $evidenceRoot "$EvidenceName.log"
+$jsonBasePath = Join-Path $evidenceRoot $EvidenceName
 
 $script:LogLines = [System.Collections.Generic.List[string]]::new()
 
@@ -317,10 +325,15 @@ function Test-PerfRun {
                     [double]$partial.stages.command_gen.median, [double]$full.stages.command_gen.median))
             }
         } else {
-            # SoftBackend 的设计就是整窗重绘；输入仍是局部脏区，后端受损面积必须如实是全窗。
+            # SoftBackend 已支持按输入脏区局部重绘：full_refresh 仍须全窗，
+            # partial_dirty 的受损面积必须接近输入脏区，不能悄悄升级成整窗。
+            $fullBackendRatio = [double]$full.backendDirty.areaRatio.median
             $partialBackendRatio = [double]$partial.backendDirty.areaRatio.median
-            if ($partialBackendRatio -lt 0.99) {
-                $failures.Add(("soft partial_dirty backend dirty ratio={0:N4} < 0.9900（与整窗重绘能力表不符）" -f $partialBackendRatio))
+            if ($fullBackendRatio -lt 0.99) {
+                $failures.Add(("soft full_refresh backend dirty ratio={0:N4} < 0.9900" -f $fullBackendRatio))
+            }
+            if ($partialBackendRatio -gt 0.05) {
+                $failures.Add(("soft partial_dirty backend dirty ratio={0:N4} > 0.0500（局部脏区被升级成整窗）" -f $partialBackendRatio))
             }
         }
     }
@@ -437,7 +450,6 @@ foreach ($name in @(
 }
 
 try {
-    $logPath = Join-Path $root $logRelative
     $logDir = Split-Path -Parent $logPath
     New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
@@ -542,7 +554,7 @@ try {
             if ($backendMismatch) {
                 Say ("BACKEND MISMATCH: expected backend={0}, JSON reported backend={1}" -f $backend, $run.backend)
             }
-            $jsonPath = Join-Path $root ("{0}-{1}.json" -f $jsonBaseRelative, $backend)
+            $jsonPath = "{0}-{1}.json" -f $jsonBasePath, $backend
             $run | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $jsonPath -Encoding utf8
             Say ("json     : {0}" -f $jsonPath)
             Write-RunSummary $run
@@ -590,7 +602,6 @@ try {
     foreach ($name in $savedEnv.Keys) {
         [Environment]::SetEnvironmentVariable($name, $savedEnv[$name])
     }
-    $logPath = Join-Path $root $logRelative
     $logDir = Split-Path -Parent $logPath
     if (Test-Path -LiteralPath $logDir) {
         Set-Content -LiteralPath $logPath -Value ($script:LogLines -join [Environment]::NewLine) -Encoding utf8

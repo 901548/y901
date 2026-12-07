@@ -6,9 +6,10 @@
 # 输出里带机器信息，便于把结果贴进文档。
 #
 # 用法：
-#   powershell -NoProfile -File scripts/perf-gate.ps1              # 全部 4 项
+#   powershell -NoProfile -File scripts/perf-gate.ps1              # 默认项（不含 1080p frame）
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -Only grid   # 只跑一项
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -Only stats  # 打印分阶段统计 JSON
+#   powershell -NoProfile -File scripts/perf-gate.ps1 -Only frame -FrameQuick
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -NoEnforce   # 只测不断言（看数字）
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest    # 只测汇总/失败分类
 #
@@ -23,9 +24,12 @@
 # 所以一律用 `--include-ignored` 而不是 `--ignored`：后者会把非 ignore 的用例过滤掉，
 # 结果是"跑了 0 个用例却 PASS"——那正是本仓库最忌讳的假绿。
 param(
-    [ValidateSet('all', 'grid', 'layout', 'dirty', 'soft', 'stats')]
+    [ValidateSet('all', 'grid', 'layout', 'dirty', 'soft', 'stats', 'tree', 'frame', 'frame1080p')]
     [string]$Only = 'all',
     [switch]$NoEnforce,
+    # 1080p frame 子脚本的短跑模式（5 帧/2 预热）；默认 false = 60 帧/10 预热。
+    # 只影响显式 `-Only frame` / `-Only frame1080p`，默认 `all` 仍不包含 frame。
+    [switch]$FrameQuick,
     # 强制只用本地缓存（不联网）。
     #
     # 默认**不**强制：本脚本会先试 `--offline`（本地最快），一旦发现是
@@ -59,6 +63,55 @@ function Get-PerfGateExitCode {
     return 2
 }
 
+function Get-PerfGateFrameOutcome {
+    param(
+        [int]$ChildExitCode,
+        [bool]$JsonComplete
+    )
+    switch ($ChildExitCode) {
+        0 {
+            if ($JsonComplete) {
+                return [pscustomobject]@{
+                    Status         = 'pass'
+                    Code           = 0
+                    Dependency     = $false
+                    Classification = 'pass'
+                }
+            }
+            return [pscustomobject]@{
+                Status         = 'fail'
+                Code           = 1
+                Dependency     = $false
+                Classification = 'child_exit_0_but_json_incomplete'
+            }
+        }
+        1 {
+            return [pscustomobject]@{
+                Status         = 'fail'
+                Code           = 1
+                Dependency     = $false
+                Classification = 'child_exit_1_contract_or_budget_failure'
+            }
+        }
+        2 {
+            return [pscustomobject]@{
+                Status         = 'dependency'
+                Code           = 2
+                Dependency     = $true
+                Classification = 'child_exit_2_environment_harness_or_no_gpu'
+            }
+        }
+        default {
+            return [pscustomobject]@{
+                Status         = 'fail'
+                Code           = 1
+                Dependency     = $false
+                Classification = "unexpected_child_exit_$ChildExitCode"
+            }
+        }
+    }
+}
+
 function Invoke-PerfGateSelfTest {
     $pass = [pscustomobject]@{ Name = 'pass'; Code = 0; Dependency = $false }
     $performanceFailure = [pscustomobject]@{ Name = 'perf'; Code = 1; Dependency = $false }
@@ -76,23 +129,51 @@ function Invoke-PerfGateSelfTest {
         }
     }
 
+    $frameCases = @(
+        @{ Label = 'frame pass'; Exit = 0; Json = $true; Status = 'pass'; Dependency = $false; Overall = 0 },
+        @{ Label = 'frame budget failure'; Exit = 1; Json = $true; Status = 'fail'; Dependency = $false; Overall = 1 },
+        @{ Label = 'frame env/no-GPU dependency'; Exit = 2; Json = $false; Status = 'dependency'; Dependency = $true; Overall = 2 },
+        @{ Label = 'frame exit 0 with missing JSON is contract failure'; Exit = 0; Json = $false; Status = 'fail'; Dependency = $false; Overall = 1 },
+        @{ Label = 'frame unexpected exit is failure'; Exit = 7; Json = $true; Status = 'fail'; Dependency = $false; Overall = 1 }
+    )
+    foreach ($case in $frameCases) {
+        $outcome = Get-PerfGateFrameOutcome -ChildExitCode $case.Exit -JsonComplete $case.Json
+        $actual = Get-PerfGateExitCode -Results @([pscustomobject]@{
+            Code       = $outcome.Code
+            Dependency = $outcome.Dependency
+        })
+        if ($outcome.Status -ne $case.Status -or [bool]$outcome.Dependency -ne [bool]$case.Dependency -or $actual -ne $case.Overall) {
+            throw "self-test: $($case.Label) status=$($outcome.Status) dependency=$($outcome.Dependency) exit=$actual"
+        }
+    }
+    $envOutcome = Get-PerfGateFrameOutcome -ChildExitCode 2 -JsonComplete $false
+    if ($envOutcome.Status -eq 'fail') {
+        throw 'self-test: environment/no-GPU exit 2 was misclassified as performance failure'
+    }
+
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("y901-perf-gate-selftest-{0}.json" -f [guid]::NewGuid().ToString('N'))
     try {
         $summary = [ordered]@{
             schemaVersion = 1
             ok            = $false
             exitCode      = 2
-            results       = @([ordered]@{ name = 'dependency'; status = 'dependency'; code = 1 })
+            results       = @(
+                [ordered]@{ name = 'dependency'; status = 'dependency'; code = 1 },
+                [ordered]@{ name = 'frame'; kind = 'frame-1080p'; status = 'dependency'; code = 2; metrics = @('classification=child_exit_2_environment_harness_or_no_gpu') }
+            )
         }
         [System.IO.File]::WriteAllText($path, (($summary | ConvertTo-Json -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
         $roundTrip = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-        if ($roundTrip.schemaVersion -ne 1 -or $roundTrip.exitCode -ne 2 -or $roundTrip.results[0].status -ne 'dependency') {
+        if ($roundTrip.schemaVersion -ne 1 -or $roundTrip.exitCode -ne 2 -or
+            $roundTrip.results[0].status -ne 'dependency' -or
+            $roundTrip.results[1].kind -ne 'frame-1080p' -or
+            $roundTrip.results[1].status -ne 'dependency') {
             throw 'self-test: JSON round-trip changed the summary contract'
         }
     } finally {
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     }
-    Write-Host '[self-test] PASS: exit 0 / 1 / 2 classification and JSON round-trip'
+    Write-Host '[self-test] PASS: exit 0 / 1 / 2 + frame pass/fail/dependency mapping and JSON round-trip'
 }
 
 if ($SelfTest) {
@@ -225,6 +306,171 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
     Write-Host ""
 }
 
+function Format-PerfMetricNumber {
+    param([object]$Value)
+    if ($null -eq $Value) { return 'missing' }
+    return ([double]$Value).ToString('F1', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Add-FrameJsonMetrics {
+    param(
+        [string]$Path,
+        [string]$ExpectedBackend,
+        [System.Collections.Generic.List[string]]$Metrics
+    )
+    if (-not (Test-Path -LiteralPath $Path)) {
+        $Metrics.Add("backend=$ExpectedBackend json=missing path=$Path")
+        return $false
+    }
+    try {
+        $run = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    } catch {
+        $Metrics.Add("backend=$ExpectedBackend json=parse-error path=$Path error=$_")
+        return $false
+    }
+
+    $complete = $true
+    if ($run.schemaVersion -ne 1) {
+        $Metrics.Add("backend=$ExpectedBackend schemaVersion=$($run.schemaVersion) expected=1")
+        $complete = $false
+    }
+    if ($run.backend -ne $ExpectedBackend) {
+        $Metrics.Add("backend=$ExpectedBackend json_backend=$($run.backend) mismatch")
+        $complete = $false
+    }
+    $windowMode = if ($null -ne $run.measurement) { $run.measurement.windowMode } else { 'missing' }
+    $Metrics.Add("backend=$ExpectedBackend frames=$($run.frames) warmup=$($run.warmup) windowMode=$windowMode")
+
+    $scenarioProperties = @($run.scenarios.PSObject.Properties)
+    if ($scenarioProperties.Count -eq 0) {
+        $Metrics.Add("backend=$ExpectedBackend scenarios=missing")
+        $complete = $false
+    }
+    foreach ($scenarioProperty in $scenarioProperties) {
+        $scenario = $scenarioProperty.Value
+        $stageP95 = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $scenario.stages) {
+            foreach ($stageProperty in @($scenario.stages.PSObject.Properties)) {
+                if ($stageProperty.Value.status -eq 'measured') {
+                    $stageP95.Add(("{0}_p95_us={1}" -f
+                        $stageProperty.Name,
+                        (Format-PerfMetricNumber $stageProperty.Value.p95)))
+                }
+            }
+        }
+        $stages = if ($stageP95.Count -gt 0) { $stageP95 -join ',' } else { 'none' }
+        $Metrics.Add(("backend={0} scenario={1} wall_p95_us={2} wall_p99_us={3} stages={4}" -f
+            $ExpectedBackend,
+            $scenarioProperty.Name,
+            (Format-PerfMetricNumber $scenario.wallUs.p95),
+            (Format-PerfMetricNumber $scenario.wallUs.p99),
+            $stages))
+    }
+    return $complete
+}
+
+function Add-FrameLogMetrics {
+    param(
+        [string]$Path,
+        [System.Collections.Generic.List[string]]$Metrics
+    )
+    $Metrics.Add("log=$Path")
+    if (-not (Test-Path -LiteralPath $Path)) {
+        $Metrics.Add('log=missing')
+        return
+    }
+    $lines = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)
+    $interesting = @($lines | Where-Object {
+        $_ -match '^(RESULT\[|FAIL |MISSING JSON|HARNESS ERROR|PERF FRAME:)'
+    } | Select-Object -Last 24)
+    if ($interesting.Count -eq 0) {
+        $interesting = @($lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 8)
+    }
+    foreach ($line in $interesting) {
+        $Metrics.Add("log_line=$($line.Trim())")
+    }
+}
+
+function Invoke-Frame1080p([string]$name) {
+    Write-Host "=== $name ==="
+    $started = [DateTime]::UtcNow
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $scriptPath = Join-Path $PSScriptRoot 'perf-frame-1080p.ps1'
+    $expectedBackends = @('d3d11', 'soft')
+    $evidenceDir = Join-Path $root 'target\perf-gate-frame'
+    $evidenceName = "perf-gate-frame-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))"
+    $metrics = [System.Collections.Generic.List[string]]::new()
+    $metrics.Add("quick=$([bool]$FrameQuick) strict=$(-not $NoEnforce) backends=$($expectedBackends -join ',')")
+    $metrics.Add("evidenceDir=$evidenceDir")
+    $metrics.Add("evidenceName=$evidenceName")
+
+    $jsonComplete = $false
+    $code = 2
+    $childOutput = ''
+    if (-not (Test-Path -LiteralPath $scriptPath)) {
+        $metrics.Add("dependency_note=missing child script: $scriptPath")
+    } else {
+        $frameParams = @{
+            Only         = 'all'
+            EvidenceDir  = $evidenceDir
+            EvidenceName = $evidenceName
+        }
+        $commandParts = @($scriptPath, '-Only', 'all', '-EvidenceDir', $evidenceDir, '-EvidenceName', $evidenceName)
+        if (-not $NoEnforce) {
+            $frameParams.Strict = $true
+            $commandParts += '-Strict'
+        }
+        if ($FrameQuick) {
+            $frameParams.Quick = $true
+            $commandParts += '-Quick'
+        }
+        $metrics.Add("command=$($commandParts -join ' ')")
+        try {
+            $childOutput = & $scriptPath @frameParams 2>&1 | Out-String
+            $code = [int]$LASTEXITCODE
+        } catch {
+            $childOutput = "HARNESS ERROR: $_"
+            $code = 2
+        }
+
+        $jsonComplete = $true
+        foreach ($backend in $expectedBackends) {
+            $jsonPath = "{0}-{1}.json" -f (Join-Path $evidenceDir $evidenceName), $backend
+            $backendComplete = Add-FrameJsonMetrics -Path $jsonPath -ExpectedBackend $backend -Metrics $metrics
+            if (-not $backendComplete) { $jsonComplete = $false }
+        }
+        Add-FrameLogMetrics -Path (Join-Path $evidenceDir "$evidenceName.log") -Metrics $metrics
+    }
+
+    $outcome = Get-PerfGateFrameOutcome -ChildExitCode $code -JsonComplete $jsonComplete
+    $metrics.Insert(0, "classification=$($outcome.Classification) child_exit=$code jsonComplete=$jsonComplete")
+    if ($code -eq 2) {
+        $metrics.Insert(1, 'dependency_note=exit 2 is environment/harness/no-GPU; classified as dependency, not performance regression')
+    }
+    if ($outcome.Status -ne 'pass' -and -not [string]::IsNullOrWhiteSpace($childOutput)) {
+        $tail = @($childOutput -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 12)
+        foreach ($line in $tail) {
+            $metrics.Add("child_output=$($line.Trim())")
+        }
+    }
+
+    $stopwatch.Stop()
+    $script:results += [pscustomobject]@{
+        Name       = $name
+        Kind       = 'frame-1080p'
+        Code       = $outcome.Code
+        Dependency = $outcome.Dependency
+        Status     = $outcome.Status
+        StartedUtc = $started.ToString('o')
+        DurationMs = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+        Metrics    = @($metrics)
+    }
+    foreach ($line in $metrics) { Write-Host "  $line" }
+    $label = if ($outcome.Status -eq 'pass') { 'PASS' } elseif ($outcome.Status -eq 'dependency') { 'ERROR' } else { 'FAIL' }
+    Write-Host ("{0,-6} {1}" -f $label, $name)
+    Write-Host ""
+}
+
 if ($Only -in @('all', 'stats')) {
     # D3D11 与 `--force-soft` 各跑一次：两条路径的可测阶段不同（能力表不同）。
     Invoke-Stats 'render_stats（D3D11 分阶段统计 JSON）' 'y901-backend-win32' 'render_stats_enabled' 'Y901_RENDER_STATS' '1'
@@ -235,6 +481,10 @@ if ($Only -in @('all', 'grid'))   { Invoke-Bench 'grid_perf（10k 网格布局�
 if ($Only -in @('all', 'layout')) { Invoke-Bench 'layout_bench（10k/50k 布局）' 'y901-ui' 'layout_bench' }
 if ($Only -in @('all', 'dirty'))  { Invoke-Bench 'dirty_strategy_bench（脏区合并）' 'y901-render' 'dirty_strategy_bench' }
 if ($Only -in @('all', 'soft'))   { Invoke-Bench 'soft_fill_rate_1280x800（软光栅填充率）' 'y901-backend-win32' 'soft_backend' 'soft_fill_rate' }
+if ($Only -in @('all', 'tree'))   { Invoke-Bench 'tree_ops_bench（10k/50k 命中/焦点/语义）' 'y901-ui' 'tree_ops_bench' }
+if ($Only -in @('frame', 'frame1080p')) {
+    Invoke-Frame1080p 'frame-1080p（D3D11/Soft full + partial；子脚本 Strict）'
+}
 
 Write-Host "=== 汇总 ==="
 $failed = @($results | Where-Object { $_.Code -ne 0 })
@@ -284,8 +534,8 @@ Write-Host "JSON: $jsonPathFull"
 Pop-Location
 if ($exitCode -ne 0) {
     if ($dependencyErrors -gt 0) {
-        Write-Host "PERF GATE: FAILED —— 其中 $dependencyErrors 项是**依赖下载/网络**问题，不是性能退化。"
-        Write-Host "           先跑一次 `cargo fetch`（或联网）再重试；本脚本默认会自动联网重试。"
+        Write-Host "PERF GATE: FAILED —— 其中 $dependencyErrors 项是**依赖/环境/GPU 不可用**，不是性能退化。"
+        Write-Host "           网络依赖先跑一次 `cargo fetch`；frame dependency 见 JSON metrics 的 dependency_note。"
     } else {
         Write-Host "PERF GATE: FAILED（$($failed.Count) 项）"
     }
