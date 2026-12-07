@@ -129,6 +129,21 @@ $wasm = Join-Path $cargoTargetDir 'wasm32-unknown-unknown\release\y901_shell.was
 $skipLogPath = Join-Path $root 'target\web-smoke-skips.txt'
 Remove-Item -LiteralPath $skipLogPath -Force -ErrorAction SilentlyContinue
 
+# CI 的干净检出没有 `www/fonts/`（运行时字体不入库）。WebGL 图集验收需要真实
+# 字形，否则上下文恢复后没有可重传的字形页，`gpuAtlasUploads` 永远是 0。
+# 保留开发者自己的生产字体；只有缺失时才铺一个入库的 OFL 拉丁字体夹具。
+$fontDir = Join-Path $root 'www\fonts'
+$fontPath = Join-Path $fontDir 'default.ttf'
+$webSmokeFont = Join-Path $root 'www\test-fonts\web-smoke-latin.ttf'
+if (-not (Test-Path -LiteralPath $fontPath)) {
+    if (-not (Test-Path -LiteralPath $webSmokeFont)) {
+        throw "缺少 Web smoke 字体：$fontPath 与测试夹具 $webSmokeFont 都不存在"
+    }
+    New-Item -ItemType Directory -Force -Path $fontDir | Out-Null
+    Copy-Item -LiteralPath $webSmokeFont -Destination $fontPath
+    Write-Output "[web-smoke] 未发现本地字体，使用入库 OFL 测试字体：$webSmokeFont"
+}
+
 function Get-WebSmokeOutcome {
     param(
         [int]$FailCount,
