@@ -633,7 +633,7 @@ $anchoredRules = @(
     },
     @{
         File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN baseline'
-        Pattern = '(?<pre>> 日期：[^·\r\n]+ · 0\.12\.0 候选树（默认 )(?<passed>\d+)(?<mid1> passed / )(?<ignored>\d+)(?<post> ignored，)'
+        Pattern = '(?<pre>> 日期：[^·\r\n]+ · 0\.12\.0 发布树（默认 )(?<passed>\d+)(?<mid1> passed / )(?<ignored>\d+)(?<post> ignored，)'
         Fields = @('passed', 'ignored'); Template = '{pre}{passed}{mid1}{ignored}{post}'
     },
     @{
