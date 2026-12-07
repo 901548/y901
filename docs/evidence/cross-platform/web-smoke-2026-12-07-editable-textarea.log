@@ -1,10 +1,12 @@
-Y901 web editable ARIA mirror smoke
-date=2026-12-07T15:30:11.2999471+08:00
-commit=12407c27035f91848191ff0317488faa6596ecbd
+﻿Y901 web editable ARIA mirror smoke
+date=2026-12-07T16:05:40.1790597+08:00
+commit=f1af0c9defdd6cd2ee568096638d599f4ca1e87c
 profile=release
 
 == cargo build -p y901-shell --target wasm32-unknown-unknown --features web-editable-mirror --release
-    Finished `release` profile [optimized] target(s) in 0.20s
+   Compiling y901-backend-web v0.12.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.12.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 3.95s
 == wasm-bindgen F:\Y901\target\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg-a11y-editable
 == bundle www/pkg-a11y-editable = 1,482,042 B (release)
 [web-editable-smoke] NOTE: experimental bundle is excluded from release budgets.
@@ -50,5 +52,5 @@ profile=release
 [web-editable-smoke] mirror owner=y901-default-1
 [web-editable-smoke] baseline nodes=23
 [web-editable-smoke] multi owners=y901-left-1,y901-right-2
-[web-editable-smoke] textarea='替换\n完成粘贴\n甲-79700cac' single=false
+[web-editable-smoke] textarea='替换\n完成粘贴\n甲-c7ecfadc' single=false
 WEB EDITABLE MIRROR SMOKE: PASS

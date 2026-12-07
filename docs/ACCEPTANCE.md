@@ -2,7 +2,7 @@
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-06：
 默认测试 **2165 passed / 0 failed / 97 ignored**；包含 ignored 的完整运行 **2262 passed / 0 failed**。
-唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-07 的**当前脏树平台快照（不可作发布证据）**：**2105 passed / 0 failed / 40 ignored / 266 targets**；最终仍需干净树由脚本重生成，证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
+唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-07 的**干净树发布证据（HEAD=f1af0c9，WORKTREE_DIRTY=0）**：2105 passed / 0 failed / 40 ignored / 266 targets；证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
 `dlopen` EGL/GLES3 实例化场景与整窗 CPU 回退；Web 的可选 `webgl` 路径不再只是纹理
@@ -153,7 +153,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| Linux 默认测试（`xvfb-run cargo test --workspace`，当前脏树快照） | **2105 passed / 0 failed / 40 ignored**（266 个测试目标；待干净树重生成） |
+| Linux 默认测试（`xvfb-run cargo test --workspace`，干净树 HEAD=f1af0c9） | **2105 passed / 0 failed / 40 ignored / 266 targets**（WORKTREE_DIRTY=0） |
 | Linux x11 `check --all-targets` | exit 0 |
 | Linux x11 `golden` | 37 passed / 0 failed |
 | Linux `xvfb-run real_window` | 71 passed / 0 failed / 2 ignored（含 XDND 四步链路、Leave 不关窗、FocusIn/FocusOut 与失焦按键状态清零、wheel/side buttons、repeat、TARGETS ATOM、X11 原生弹层独立窗口 / 多层栈 / 指针与键盘抓取 / 鼠标与按键回灌 / 两路抓取冲突退避重试与自动恢复 / 失焦关闭 / 资源清理）；证据 [linux-verify-2026-12-06-m5a-fixed.log](evidence/cross-platform/linux-verify-2026-12-06-m5a-fixed.log) |
@@ -173,7 +173,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 > 用例 + 1 条 doctest）。
 > 更早的首次 1031（Web ARIA 接线前）见 git 历史与本文件旧版本。
 
-> Linux 当前机器证据：[`linux-verify-2026-12-06-m5a-fixed.log`](evidence/cross-platform/linux-verify-2026-12-06-m5a-fixed.log)；该日志带 `HEAD=b2f07c1` / `WORKTREE_DIRTY=663` 戳，15 步全 0 且 `SKIP_COUNT=0`。该次运行通过，但来自当前脏树，**不能作为发布证据**；release readiness 仍需在干净工作树重跑并由脚本重新生成数字。下一条及更早记录均为历史对照：
+> Linux 当前机器证据：[`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)；该日志带 `HEAD=f1af0c9` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`。这是当前 0.12 候选的干净树发布证据。下一条及更早记录均为历史对照：
 > 上一轮 [`linux-verify-form-field-nested-2026-12-04.log`](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)、
 > 上一轮 [`linux-verify-disabled-controls-2026-12-04.log`](evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log)、
 > 上一轮 [`linux-verify-slider-input-2026-12-04.log`](evidence/cross-platform/linux-verify-slider-input-2026-12-04.log)、

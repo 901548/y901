@@ -204,6 +204,7 @@ Enter 拒绝、多行 ASCII/Backspace/Enter 单换行/继续输入/Ctrl+A 替换
 与 `dispose()` 清理均 PASS；Playwright 无跨引擎真实 IME composition 原语，该
 子项明确 SKIP，真实组字仍由 Chrome/CDP 覆盖。跨引擎真实 IME composition 与
 真人读屏器走查仍未验收；真实 NVDA 镜像机器双断言已 PASS。证据
+[`web-smoke-2026-12-07-final.log`](evidence/cross-platform/web-smoke-2026-12-07-final.log)、
 [`web-smoke-2026-12-07-editable-mirror.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log)、
 [`web-smoke-2026-12-07-editable-clipboard-undo.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)、
 [`web-smoke-2026-12-07-default-clipboard-normalize.log`](evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log)、

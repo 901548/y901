@@ -1,8 +1,8 @@
 # Y901 v0.12.0 发布说明
 
-> **状态：0.12.0 候选树。** 工作区版本与全部内部 path 依赖 pin 已升到
-> `0.12.0`；本版完成后再提交、推送。尚未创建 `v0.12.0` tag，也未上传
-> crates.io。当前 crates.io 正式版仍是 `0.11.0`。
+> **状态：0.12.0 本地候选树。** 工作区版本与全部内部 path 依赖 pin 已升到
+> `0.12.0`；Windows/Linux 已生成绑定干净树的证据。尚未创建 `v0.12.0` tag，
+> 未上传 crates.io，也尚未推送远端。当前 crates.io 正式版仍是 `0.11.0`。
 
 0.12 的主线不是扩大“终端/GUI 二选一”的话题，而是把通用 GUI 框架从
 “能画、能显示”推进到“复杂文本可用、原生浮层完整、开发者可诊断、性能有门禁”。
@@ -112,10 +112,22 @@ pwsh -NoProfile -File scripts/check-version-consistency.ps1
 pwsh -NoProfile -File scripts/test-ci-static-guards.ps1
 pwsh -NoProfile -File scripts/check-doc-links.ps1
 pwsh -NoProfile -File scripts/check-test-inventory.ps1
-pwsh -NoProfile -File scripts/gate.ps1 -Online -WebSmoke
+pwsh -NoProfile -File scripts/gate.ps1 -Online -WebSmoke -ReleaseEvidence
 pwsh -NoProfile -File scripts/web-editable-smoke.ps1
-pwsh -NoProfile -File scripts/web-cross-browser.ps1
+pwsh -NoProfile -File scripts/web-cross-browser.ps1 -AllowSkip
 ```
+
+本地候选 `f1af0c9` 的已归档证据：
+
+- Windows：`2165 passed / 0 failed / 97 ignored / 266 targets`，
+  `--include-ignored` `2262 passed`，`WORKTREE_DIRTY=0`。
+- Linux：`2105 passed / 0 failed / 40 ignored / 266 targets`，15/15 步
+  `EXIT_0`、`SKIP_COUNT=0`、`WORKTREE_DIRTY=0`。
+- Chrome Web smoke：末行 `WEB SMOKE: PASS`，敏感样例日志扫描通过。
+- 实验可编辑镜像：末行 `WEB EDITABLE MIRROR SMOKE: PASS`。
+- Firefox 159 / WebKit 27.2：`PASS (NON-RELEASE; skipped optional stages)`；
+  跨引擎真实 IME composition、跨引擎真实剪贴板与真人读屏器主观走查仍是
+  明确未验收项。
 
 最终 Windows / Linux 计数、inventory 与证据日期以
 `docs/evidence/numbers.txt`、`docs/evidence/linux-numbers.txt` 和

@@ -190,7 +190,7 @@ foreach ($c in $order) {
 
 | 版本 | 日期 | 结果 | 证据 |
 |---|---|---|---|
-| `0.12.0` | 2026-12-07 | **候选树，尚未发布**：workspace / 12 个内部包 / 模板已统一为 `0.12.0`；未创建 tag、未上传 crates.io | [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)；最终门禁与 HEAD 绑定证据待生成 |
+| `0.12.0` | 2026-12-07 | **本地候选，尚未发布**：workspace / 12 个内部包 / 模板已统一为 `0.12.0`；Windows/Linux 已生成 HEAD 绑定的干净树证据；未创建 tag、未上传 crates.io、未推送远端 | [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)；最终门禁将在推送前重跑 |
 | `0.11.0` | 2026-12-07 | 12 个 crate 全部上传，均未 yank，tag `v0.11.0` 已推送，GitHub Release 已创建；候选代码提交 `5d0e91f`，证据提交 `60a2be5`，tag object `f2f6e40` | registry API 均返回 `0.11.0` 且 `yanked=false`（12/12）；[publish](evidence/publish-v0.11.0-2026-12-07.log)、[API 复核](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)；独立 consumer 从 registry 编译通过；[docs.rs 12/12](evidence/docsrs-v0.11.0-2026-12-07.log)；[readiness](evidence/release-readiness-v0.11.0-2026-12-07.log) |
 | `0.10.0` | 2026-12-04 | 12 个 crate 全部上传，均未 yank，tag `v0.10.0` 已推送，GitHub Release 已创建；release commit `93b8f61`，tag object `165790dd` | registry API 均返回 `0.10.0` 且 `yanked=false`；[publish](evidence/publish-v0.10.0-2026-12-04.log)、[API 复核](evidence/crates-io-v0.10.0-2026-12-04.log)、[GitHub Release](evidence/github-release-v0.10.0-2026-12-04.log)；`check-consumer.ps1 -Version 0.10.0` 通过；docs.rs 200 |
 | `0.8.0` | 2026-12-02 | 12 个 crate 全部上传，均未 yank，tag `v0.8.0` 与 GitHub Release 已创建；包含 Web 多实例、增量光栅、开发者调试面与参数化 action | registry API 均返回 `0.8.0` 且 `yanked=false`；`check-consumer.ps1 -Version 0.8.0` 通过；docs.rs 200 |

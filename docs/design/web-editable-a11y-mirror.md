@@ -32,6 +32,7 @@
 - [`../evidence/ime-b2-axtree-2026-12-06.log`](../evidence/ime-b2-axtree-2026-12-06.log)
 - [`../evidence/cross-platform/a11y-nvda-web-2026-12-06.log`](../evidence/cross-platform/a11y-nvda-web-2026-12-06.log)
 - [`../evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log`](../evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log)
+- [`../evidence/cross-platform/web-smoke-2026-12-07-final.log`](../evidence/cross-platform/web-smoke-2026-12-07-final.log)
 - [`../evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log)
 - [`../evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log)
 - [`../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)

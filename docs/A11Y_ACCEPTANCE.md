@@ -18,6 +18,10 @@
 > `WEB EDITABLE MIRROR SMOKE: PASS`。证据：
 > [`evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)。
 >
+> 默认隐藏代理路径的完整 Chrome smoke 也在 0.12 候选树末行
+> `WEB SMOKE: PASS`；敏感 IME 日志只记录长度字段，不记录样例原文。证据：
+> [`evidence/cross-platform/web-smoke-2026-12-07-final.log`](evidence/cross-platform/web-smoke-2026-12-07-final.log)。
+>
 > **2026-12-06 更新：Web 默认隐藏代理的 NVDA 机器语音验收已通过。**
 >
 > `scripts/nvda-web-smoke.ps1` 启动真实 NVDA 2026.2 与真实非 headless Chrome，
