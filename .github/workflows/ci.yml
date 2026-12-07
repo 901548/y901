@@ -151,6 +151,7 @@ jobs:
           path: |
             target/gate-test.log
             target/gate.log
+            target/web-smoke.log
             target/audit.log
           if-no-files-found: ignore
 
@@ -411,8 +412,7 @@ jobs:
             exit 1
           fi
           echo "baseline=$baseline"
-          # **排除新增 crate**：它们在上一个 tag 里不存在，无从比较（会报 "crate not found"）。
-          cargo semver-checks check-release --workspace --exclude y901-a11y --baseline-rev "$baseline"
+          cargo semver-checks check-release --workspace --baseline-rev "$baseline"
 
   wasm-shaping-bundle:
     name: wasm shaping bundle (web-build + independent budget)

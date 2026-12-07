@@ -266,9 +266,9 @@ AT-SPI 84 passed + 1 doctest
 X11 GPU 4/4，X11 clippy -D warnings PASS
 ```
 
-当前 main（0.12 M1 混合树；同步自 `numbers.txt`）：**2162 passed / 0 failed / 97 ignored / 266 targets**；`--include-ignored` **2259 passed**。该树即 `0.11.0` 发布树。
-
-当前 main Linux（同步自 `linux-numbers.txt`）：**2102 passed / 0 failed / 40 ignored / 266 targets**。
+本文件冻结的是 `0.11.0` 发布树，不再跟随 `main` 的后续计数。0.12.0 候选树
+的当前数字只在 [STATUS.md](STATUS.md)、[HANDOFF.md](HANDOFF.md) 与
+[RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md) 中维护。
 
 发布树说明：0.11.0 直接包含此前排期的 0.12 M1 文本 shaping / Web IME /
 原生弹层收尾内容；不存在“另有一个更旧的 0.11 快照”。tag、crates.io 与

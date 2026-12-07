@@ -633,23 +633,13 @@ $anchoredRules = @(
     },
     @{
         File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN baseline'
-        Pattern = '(?<pre>> 日期：2026-12-05 · 基线：`0\.11\.0` 工作树（默认 )(?<passed>\d+)(?<mid1> passed / )(?<ignored>\d+)(?<post> ignored，)'
+        Pattern = '(?<pre>> 日期：[^·\r\n]+ · 0\.12\.0 候选树（默认 )(?<passed>\d+)(?<mid1> passed / )(?<ignored>\d+)(?<post> ignored，)'
         Fields = @('passed', 'ignored'); Template = '{pre}{passed}{mid1}{ignored}{post}'
     },
     @{
         File = 'docs\PLAN_0.12.0.md'; Name = 'PLAN include-ignored'
         Pattern = '(?<pre>`--include-ignored` )(?<include_ignored>\d+)(?<post> passed；Windows 计数见 )'
         Fields = @('include_ignored'); Template = '{pre}{include_ignored}{post}'
-    },
-    @{
-        File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'RELEASE_NOTES current main'
-        Pattern = '(?<pre>当前 main（0\.12 M1 混合树；同步自 `numbers\.txt`）：\*\*)(?<passed>\d+)(?<mid1> passed / 0 failed / )(?<ignored>\d+)(?<mid2> ignored / )(?<targets>\d+)(?<mid3> targets\*\*；`--include-ignored` \*\*)(?<include_ignored>\d+)(?<post> passed\*\*。)'
-        Fields = @('passed', 'ignored', 'targets', 'include_ignored'); Template = '{pre}{passed}{mid1}{ignored}{mid2}{targets}{mid3}{include_ignored}{post}'
-    },
-    @{
-        File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'RELEASE_NOTES current main Linux'
-        Pattern = '(?<pre>当前 main Linux（同步自 `linux-numbers\.txt`）：\*\*)(?<linux_passed>\d+)(?<mid1> passed / 0 failed / )(?<linux_ignored>\d+)(?<mid2> ignored / )(?<linux_targets>\d+)(?<post> targets\*\*。)'
-        Fields = @('linux_passed', 'linux_ignored', 'linux_targets'); Template = '{pre}{linux_passed}{mid1}{linux_ignored}{mid2}{linux_targets}{post}'
     },
     @{
         File = 'docs\RELEASE_NOTES_v0.11.0.md'; Name = 'release snapshot Windows'

@@ -1,14 +1,21 @@
-<#
+﻿<#
 .SYNOPSIS
   Optional Firefox/WebKit Web smoke using Playwright.
 
 .DESCRIPTION
-  Builds the default, a11y and webgl wasm packages, starts a local static
-  server, then runs scripts/web-playwright-smoke.mjs.
+  Builds the default, a11y, experimental editable-mirror and webgl wasm
+  packages, starts a local static server, then runs
+  scripts/web-playwright-smoke.mjs.
 
   The Playwright runner covers interaction, ARIA/IME, multiline TextArea
   proxy input (append, Enter newline, Ctrl+A replacement, input/textarea
-  focus switching), fullscreen, multi-instance isolation, and optional WebGL2.
+  focus switching), the experimental single/multiline editable ARIA mirror,
+  fullscreen, multi-instance isolation, editable-mirror ownership isolation,
+  and optional WebGL2.
+
+  The editable-mirror stage is experimental (`web-editable-mirror`) and is
+  excluded from the default release wasm budget. Pass -SkipEditableMirror to
+  run only the shipped default/a11y paths.
 
   This is separate from scripts/web-smoke.ps1, which remains the Chrome/CDP
   release evidence path. Playwright is intentionally not a Rust gate
@@ -23,15 +30,21 @@
   Exit codes: 0 = PASS; 2 = optional prerequisite missing (SKIP[ENV], not a
   release pass; a marker is written to target/web-cross-browser-skips.txt).
 
+  -AllowSkip keeps running when a stage is unavailable and reports
+  PASS (NON-RELEASE); it never upgrades skipped stages to a release pass.
+
 .EXAMPLE
   pwsh -File scripts/web-cross-browser.ps1
   pwsh -File scripts/web-cross-browser.ps1 -Browsers firefox
+  pwsh -File scripts/web-cross-browser.ps1 -SkipEditableMirror
   pwsh -File scripts/web-cross-browser.ps1 -SkipBuild -KeepServer
 #>
 [CmdletBinding()]
 param(
     [string]$Browsers = 'firefox,webkit',
     [switch]$SkipBuild,
+    [switch]$SkipEditableMirror,
+    [switch]$AllowSkip,
     [switch]$KeepServer
 )
 
@@ -179,9 +192,16 @@ if ($missing.Count -gt 0) {
 if (-not $SkipBuild) {
     Build-Package '' 'www\pkg'
     Build-Package 'a11y' 'www\pkg-a11y'
+    if (-not $SkipEditableMirror) {
+        Build-Package 'web-editable-mirror' 'www\pkg-a11y-editable'
+    }
     Build-Package 'webgl' 'www\pkg-webgl'
 } else {
-    foreach ($dir in @('www\pkg', 'www\pkg-a11y', 'www\pkg-webgl')) {
+    $packages = @('www\pkg', 'www\pkg-a11y', 'www\pkg-webgl')
+    if (-not $SkipEditableMirror) {
+        $packages += 'www\pkg-a11y-editable'
+    }
+    foreach ($dir in $packages) {
         if (-not (Test-Path -LiteralPath (Join-Path $dir 'y901_shell.js'))) {
             throw "missing $dir/y901_shell.js; rerun without -SkipBuild"
         }
@@ -222,17 +242,37 @@ try {
         'scripts\web-playwright-smoke.mjs',
         "--base-url=http://127.0.0.1:$port",
         "--browsers=$($requested -join ',')",
-        "--output-dir=$outputDir"
+        "--output-dir=$outputDir",
+        "--editable-mirror=$(if ($SkipEditableMirror) { '0' } else { '1' })"
     )
+    if ($AllowSkip) {
+        $nodeArgs += '--allow-skip=1'
+    }
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    & $node @nodeArgs 2>&1
+    $nodeOutput = @(& $node @nodeArgs 2>&1)
     $nodeExit = $LASTEXITCODE
     $ErrorActionPreference = $previous
+    $nodeOutput | ForEach-Object { Write-Output $_ }
+    if ($nodeExit -eq 2) {
+        $detail = @($nodeOutput |
+            Where-Object { $_ -match 'INCOMPLETE\s+skips=' } |
+            Select-Object -Last 1)
+        $reason = if ($detail.Count -gt 0) {
+            $detail[0].ToString().Trim()
+        } else {
+            'Playwright smoke reported INCOMPLETE'
+        }
+        Stop-CrossBrowserSkip $reason
+    }
     if ($nodeExit -ne 0) {
         throw "Playwright smoke failed (exit $nodeExit)"
     }
-    Write-Step 'PASS'
+    if (@($nodeOutput) -match '^\[web-cross-browser\].*: SKIP ') {
+        Write-Step 'PASS (NON-RELEASE; skipped optional stages)'
+    } else {
+        Write-Step 'PASS'
+    }
 } finally {
     if (-not $KeepServer) {
         Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue

@@ -265,7 +265,8 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     }
     // 文本输入镜像节点不是 contenteditable，但它在语义上仍是“可编辑文本”：
     // 真正的编辑焦点由隐藏原生 IME 代理承担。显式写 `aria-readonly=false`
-    // 让 Chrome AXTree 暴露 readonly=false；多行控件再补 `aria-multiline`。
+    // 让 Chrome AXTree 暴露 readonly=false；`aria-multiline` 必须显式给出
+    // true/false，否则 Chrome 会把所有 contenteditable 焦点面都报成多行。
     //
     // 注意：这里只描述控件语义，不把镜像节点变成可聚焦/可编辑 DOM；也不改变
     // 焦点归属。可编辑镜像的完整设计见
@@ -280,9 +281,10 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
             .iter()
             .any(|(name, value)| name == "multiline" && value == "true")
             || matches!(sem.state.get("multiline"), Some(Json::Bool(true)));
-        if multiline {
-            out.push(("aria-multiline".into(), "true".into()));
-        }
+        out.push((
+            "aria-multiline".into(),
+            if multiline { "true" } else { "false" }.into(),
+        ));
     }
     if sem.disabled {
         out.push(("aria-disabled".into(), "true".into()));
@@ -919,7 +921,7 @@ mod tests {
         assert_eq!(a.attr("aria-label"), Some("用户名"));
         assert_eq!(a.attr("aria-valuetext"), None);
         assert_eq!(a.attr("aria-readonly"), Some("false"));
-        assert_eq!(a.attr("aria-multiline"), None);
+        assert_eq!(a.attr("aria-multiline"), Some("false"));
         assert_eq!(a.text, "admin");
     }
 

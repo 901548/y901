@@ -31,6 +31,9 @@ param(
     [string]$Profile = 'dev',
     # 额外重建 www/pkg-a11y，供 a11y.html / a11y-form.html 验收。
     [switch]$A11y,
+    # 额外重建 www/pkg-a11y-editable，供实验性可编辑 ARIA 镜像验收。
+    # 默认关闭；该 bundle 不进入发布硬预算矩阵。
+    [switch]$EditableMirror,
     # 额外重建 www/pkg-shaping，供 Text 2.0 shaping 验收。
     [switch]$Shaping,
     # CI/干净机器没有本地 cargo 缓存时使用；默认离线。
@@ -162,6 +165,48 @@ if ($A11y) {
     $a11ySize = (Get-Item www\pkg-a11y\y901_shell_bg.wasm).Length
 }
 
+if ($EditableMirror) {
+    Write-Output '==> cargo build -p y901-shell --features web-editable-mirror（wasm32）'
+    $editableCargoArgs = @(
+        'build',
+        '-p',
+        'y901-shell',
+        '--target',
+        'wasm32-unknown-unknown',
+        '--features',
+        'web-editable-mirror'
+    ) + $cargoOffline
+    if ($Profile -eq 'release') { $editableCargoArgs += '--release' }
+    $ErrorActionPreference = 'Continue'
+    & cargo @editableCargoArgs 2>&1 | Select-Object -Last 6
+    $editableCargoCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($editableCargoCode -ne 0) {
+        throw "web-editable-mirror cargo build 失败（exit $editableCargoCode）"
+    }
+
+    Write-Output '==> wasm-bindgen -> www\pkg-a11y-editable'
+    $ErrorActionPreference = 'Continue'
+    & $bindgen $wasm --target web --out-dir www\pkg-a11y-editable 2>&1 | Select-Object -Last 3
+    $editableBindgenCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($editableBindgenCode -ne 0) {
+        throw "web-editable-mirror wasm-bindgen 失败（exit $editableBindgenCode）"
+    }
+
+    $editableDts = Get-Content www\pkg-a11y-editable\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
+    $requiredEditableExports = @(
+        'y901_start_a11y_editable',
+        'y901_start_a11y_editable_textarea'
+    )
+    foreach ($fn in $requiredEditableExports) {
+        if ($editableDts -notmatch [regex]::Escape("export function $fn")) {
+            throw "pkg-a11y-editable 缺少入口导出：$fn（见 www\pkg-a11y-editable\y901_shell.d.ts）"
+        }
+    }
+    $editableSize = (Get-Item www\pkg-a11y-editable\y901_shell_bg.wasm).Length
+}
+
 if ($Shaping) {
     Write-Output '==> cargo build -p y901-shell --features shaping（wasm32）'
     $shapingCargoArgs = @(
@@ -205,6 +250,9 @@ Write-Output ("完成：www/pkg 已重建（{0:N0} B wasm，{1}）" -f $size, $P
 if ($A11y) {
     Write-Output ("完成：www/pkg-a11y 已重建（{0:N0} B wasm，{1}）" -f $a11ySize, $Profile)
 }
+if ($EditableMirror) {
+    Write-Output ("完成：www/pkg-a11y-editable 已重建（{0:N0} B wasm，{1}）" -f $editableSize, $Profile)
+}
 if ($Shaping) {
     Write-Output ("完成：www/pkg-shaping 已重建（{0:N0} B wasm，{1}）" -f $shapingSize, $Profile)
 }
@@ -225,6 +273,7 @@ if ($Profile -eq 'release') {
 } else {
     $bundleSizes = @("www/pkg=$size")
     if ($A11y) { $bundleSizes += "www/pkg-a11y=$a11ySize" }
+    if ($EditableMirror) { $bundleSizes += "www/pkg-a11y-editable=$editableSize" }
     if ($Shaping) { $bundleSizes += "www/pkg-shaping=$shapingSize" }
     Write-Output '[web-build] WARNING: dev profile 仅供本地调试，release bundle hard budget 未执行。'
     Write-Output ("[web-build] SKIP_RELEASE_BUDGET: {0}；release 预算见 docs/evidence/wasm-size-budget.txt。" -f ($bundleSizes -join '; '))
@@ -233,6 +282,9 @@ if ($Profile -eq 'release') {
 Write-Output '页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）'
 if ($A11y) {
     Write-Output '无障碍入口：www/a11y.html / www/a11y-form.html'
+}
+if ($EditableMirror) {
+    Write-Output '可编辑镜像入口：www/a11y-editable.html / www/textarea-editable.html'
 }
 if ($Shaping) {
     Write-Output 'Shaping 产物：www/pkg-shaping'

@@ -494,6 +494,14 @@ extern "C" {
     #[wasm_bindgen(method, js_name = "createElement")]
     pub fn create_element(this: &Document, tag: &str) -> Element;
 
+    /// `document.createRange()`。
+    #[wasm_bindgen(method, js_name = "createRange")]
+    pub fn create_range(this: &Document) -> Range;
+
+    /// `document.getSelection()`：可编辑镜像的当前选区。
+    #[wasm_bindgen(method, js_name = "getSelection")]
+    pub fn get_selection(this: &Document) -> Option<Selection>;
+
     /// `document.activeElement`——**调试用**：确认焦点到底在谁身上。
     #[wasm_bindgen(method, getter, js_name = "activeElement")]
     pub fn active_element(this: &Document) -> Option<Element>;
@@ -573,6 +581,10 @@ extern "C" {
     #[wasm_bindgen(method, structural, js_name = "appendChild")]
     pub fn append_child(this: &Element, child: &Element) -> Element;
 
+    /// `parent.insertBefore(child, reference)`：ARIA reconcile 只移动真正错位的节点。
+    #[wasm_bindgen(method, structural, js_name = "insertBefore")]
+    pub fn insert_before(this: &Element, child: &Element, reference: &Element) -> Element;
+
     /// `element.remove()`——从它的父节点上摘掉。
     ///
     /// 用作 `dispose()`：隐藏 `input` 是我们机动插进 `body` 的，
@@ -591,6 +603,25 @@ extern "C" {
     #[wasm_bindgen(method, getter, js_name = "parentElement")]
     pub fn parent_element(this: &Element) -> Option<Element>;
 
+    /// `element.firstElementChild`：ARIA reconcile 直接从元素子节点开始。
+    ///
+    /// 不用 `textContent = ""` 的原因：那会把整棵子树 detach 后再重建，
+    /// 节点身份虽然能复用，但无障碍树仍会经历一次无谓的整层消失。
+    #[wasm_bindgen(method, getter, js_name = "firstElementChild")]
+    pub fn first_element_child(this: &Element) -> Option<Element>;
+
+    /// `element.firstChild`：可编辑镜像写入纯文本后取得唯一文本节点端点。
+    #[wasm_bindgen(method, getter, js_name = "firstChild")]
+    pub fn first_child(this: &Element) -> Option<Node>;
+
+    /// `element.contains(node)`：确认 DOM Selection 端点仍在本镜像节点内。
+    #[wasm_bindgen(method, js_name = "contains")]
+    pub fn contains(this: &Element, other: &Node) -> bool;
+
+    /// `element.nextElementSibling`：与 `firstElementChild` 配合枚举直接子元素。
+    #[wasm_bindgen(method, getter, js_name = "nextElementSibling")]
+    pub fn next_element_sibling(this: &Element) -> Option<Element>;
+
     /// `element.isConnected`：节点是否仍挂在当前 document 上。
     ///
     /// 外部脚本可以整体删除 ARIA 容器或 IME 承接节点。只比较缓存句柄是不够的：
@@ -604,6 +635,13 @@ extern "C" {
     /// 强制重建；否则读屏器会一直看到空容器。
     #[wasm_bindgen(method, js_name = "hasChildNodes")]
     pub fn has_child_nodes(this: &Element) -> bool;
+
+    /// `element.querySelectorAll(selector)`：只读统计镜像节点数量。
+    ///
+    /// reconcile 复用节点后，同指纹帧不需要遍历整棵 JS 子树；查询一次节点数
+    /// 即可发现“外部删掉了某一个镜像节点但内容层仍非空”的损坏。
+    #[wasm_bindgen(method, js_name = "querySelectorAll")]
+    pub fn query_selector_all(this: &Element, selector: &str) -> NodeList;
 
     /// `element.textContent = value`。
     ///
@@ -636,6 +674,18 @@ extern "C" {
     /// 精确到 Y901 自己的画布。
     #[wasm_bindgen(method, structural, js_name = "isSameNode")]
     pub fn is_same_node(this: &Element, other: &Element) -> bool;
+}
+
+/// 浏览器原生 `NodeList`（只读取长度，不把静态列表长期持有）。
+#[wasm_bindgen]
+extern "C" {
+    /// `NodeList`。
+    #[wasm_bindgen(js_name = "NodeList")]
+    pub type NodeList;
+
+    /// `nodeList.length`。
+    #[wasm_bindgen(method, getter)]
+    pub fn length(this: &NodeList) -> u32;
 }
 
 /// `HTMLInputElement`——**隐藏的 IME 承接元素**。
@@ -896,6 +946,107 @@ pub fn user_activation_is_active() -> Option<bool> {
     NAVIGATOR.with(|n| n.user_activation().map(|activation| activation.is_active()))
 }
 
+/// DOM `Node`：`Selection` / `Range` 的端点既可能是元素，也可能是文本节点。
+///
+/// 这里只暴露实验性可编辑镜像需要的端点身份，不引入 web-sys / js-sys。
+#[wasm_bindgen]
+extern "C" {
+    /// DOM `Node`。
+    #[wasm_bindgen(js_name = "Node")]
+    pub type Node;
+
+    /// `node.nodeType`：`3` 表示文本节点。
+    #[wasm_bindgen(method, getter, js_name = "nodeType")]
+    pub fn node_type(this: &Node) -> u16;
+
+    /// `node.nextSibling`：校验可编辑镜像是否只剩一个文本节点。
+    #[wasm_bindgen(method, getter, js_name = "nextSibling")]
+    pub fn next_sibling(this: &Node) -> Option<Node>;
+
+    /// `node.remove()`：清掉容器/非叶语义节点里的页面注入文本。
+    ///
+    /// 真实 DOM 节点（Element / Text / Comment）都实现了 `ChildNode.remove()`；
+    /// 这里按结构调用，不引入 web-sys。
+    #[wasm_bindgen(method, js_name = "remove")]
+    pub fn remove(this: &Node);
+}
+
+/// DOM `Range`：从可编辑元素起点到选区端点求扁平文本长度。
+#[wasm_bindgen]
+extern "C" {
+    /// DOM `Range`。
+    #[wasm_bindgen(js_name = "Range")]
+    pub type Range;
+
+    /// `range.selectNodeContents(node)`。
+    #[wasm_bindgen(method, js_name = "selectNodeContents")]
+    pub fn select_node_contents(this: &Range, node: &Node);
+
+    /// `range.setStart(node, offset)`。
+    #[wasm_bindgen(method, js_name = "setStart")]
+    pub fn set_start(this: &Range, node: &Node, offset: u32);
+
+    /// `range.setEnd(node, offset)`。
+    #[wasm_bindgen(method, js_name = "setEnd")]
+    pub fn set_end(this: &Range, node: &Node, offset: u32);
+
+    /// `range.toString()`：Range 内扁平文本，UTF-16 长度用于选区映射。
+    #[wasm_bindgen(method, js_name = "toString")]
+    pub fn stringify(this: &Range) -> String;
+}
+
+/// DOM `Selection`：`contenteditable` 的唯一选区来源。
+#[wasm_bindgen]
+extern "C" {
+    /// DOM `Selection`。
+    #[wasm_bindgen(js_name = "Selection")]
+    pub type Selection;
+
+    /// `selection.anchorNode`。
+    #[wasm_bindgen(method, getter, js_name = "anchorNode")]
+    pub fn anchor_node(this: &Selection) -> Option<Node>;
+
+    /// `selection.anchorOffset`（UTF-16 码元偏移）。
+    #[wasm_bindgen(method, getter, js_name = "anchorOffset")]
+    pub fn anchor_offset(this: &Selection) -> u32;
+
+    /// `selection.focusNode`。
+    #[wasm_bindgen(method, getter, js_name = "focusNode")]
+    pub fn focus_node(this: &Selection) -> Option<Node>;
+
+    /// `selection.focusOffset`（UTF-16 码元偏移）。
+    #[wasm_bindgen(method, getter, js_name = "focusOffset")]
+    pub fn focus_offset(this: &Selection) -> u32;
+
+    /// `selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset)`。
+    ///
+    /// 一次调用同时设置锚点、活动端与方向，避免 `collapse + extend` 产生中间帧。
+    #[wasm_bindgen(method, js_name = "setBaseAndExtent")]
+    pub fn set_base_and_extent(
+        this: &Selection,
+        anchor: &Node,
+        anchor_offset: u32,
+        focus: &Node,
+        focus_offset: u32,
+    );
+}
+
+/// `InputEvent`：实验性可编辑镜像的纯文本闸门。
+#[wasm_bindgen]
+extern "C" {
+    /// DOM `InputEvent`。
+    #[wasm_bindgen(js_name = "InputEvent")]
+    pub type InputEvent;
+
+    /// `event.inputType`。
+    #[wasm_bindgen(method, getter, js_name = "inputType")]
+    pub fn input_type(this: &InputEvent) -> String;
+
+    /// `event.data`（部分 inputType 为 null）。
+    #[wasm_bindgen(method, getter)]
+    pub fn data(this: &InputEvent) -> Option<String>;
+}
+
 /// `console.log`。
 #[wasm_bindgen]
 extern "C" {
@@ -914,4 +1065,61 @@ extern "C" {
     /// `Date.now()`：毫秒时间戳。
     #[wasm_bindgen(js_namespace = Date, js_name = now)]
     pub fn date_now() -> f64;
+}
+
+/// 微型内联 JS 辅助：MutationObserver 需要对象选项，而本仓库刻意不依赖 js-sys。
+///
+/// 这些函数只做 DOM 适配，不承载业务逻辑：
+/// - 观察 ARIA 语义内容层的任何外部增删、属性/文本改动；
+/// - 断开观察以便框架自身写入不产生回声；
+/// - 清理外部注入的 `aria-*` / `data-y901-*` 属性。
+#[wasm_bindgen(inline_js = r#"
+export function y901_observe_aria_content(node, callback) {
+  const observer = new MutationObserver(() => callback());
+  observer.observe(node, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    characterData: true,
+  });
+  return observer;
+}
+
+export function y901_reobserve_aria_content(observer, node) {
+  observer.observe(node, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    characterData: true,
+  });
+}
+
+export function y901_disconnect_aria_observer(observer) {
+  observer.disconnect();
+}
+
+export function y901_scrub_mirror_attrs(node, allowed) {
+  const keep = new Set(allowed ? allowed.split(" ") : []);
+  for (const name of node.getAttributeNames()) {
+    if (
+      (name.startsWith("aria-") || name.startsWith("data-y901-")) &&
+      !keep.has(name)
+    ) {
+      node.removeAttribute(name);
+    }
+  }
+}
+"#)]
+extern "C" {
+    /// 在语义内容层上安装 MutationObserver；回调只置一个 Rust `Cell<bool>`。
+    pub fn y901_observe_aria_content(node: &Element, callback: &Closure<dyn FnMut()>) -> JsValue;
+
+    /// 断开后重新观察同一个内容层。
+    pub fn y901_reobserve_aria_content(observer: &JsValue, node: &Element);
+
+    /// `observer.disconnect()`；同时丢弃尚未投递的自身写回记录。
+    pub fn y901_disconnect_aria_observer(observer: &JsValue);
+
+    /// 删除不在 `allowed`（空格分隔）中的 `aria-*` / `data-y901-*` 属性。
+    pub fn y901_scrub_mirror_attrs(node: &Element, allowed: &str);
 }

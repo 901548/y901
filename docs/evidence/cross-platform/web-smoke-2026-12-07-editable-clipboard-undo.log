@@ -1,0 +1,54 @@
+Y901 web editable ARIA mirror smoke
+date=2026-12-07T12:59:38.6476103+08:00
+commit=94d6c405d3bbd26fe3a50a421c08ced0b9426dca
+profile=release
+
+== cargo build -p y901-shell --target wasm32-unknown-unknown --features web-editable-mirror --offline --release
+    Finished `release` profile [optimized] target(s) in 0.23s
+== wasm-bindgen F:\Y901\target\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg-a11y-editable
+== bundle www/pkg-a11y-editable = 1,481,906 B (release)
+[web-editable-smoke] NOTE: experimental bundle is excluded from release budgets.
+== probe single: a11y-editable.html [a11y-editable]
+== probe multi: multi-editable.html [a11y-editable-multi]
+== probe textarea: textarea-editable.html [a11y-editable-textarea]
+[web-editable-smoke] single.emailMirror=True
+[web-editable-smoke] single.emailAx=True
+[web-editable-smoke] single.ascii=True
+[web-editable-smoke] single.backspace=True
+[web-editable-smoke] single.unicode=True
+[web-editable-smoke] single.composition=True
+[web-editable-smoke] single.selectAll=True
+[web-editable-smoke] single.clipboard=True
+[web-editable-smoke] single.phone=True
+[web-editable-smoke] single.sensitive=True
+[web-editable-smoke] single.tamperClone=True
+[web-editable-smoke] single.tamperReorder=True
+[web-editable-smoke] single.tamperInjection=True
+[web-editable-smoke] single.tamperRemove=True
+[web-editable-smoke] single.tamperClear=True
+[web-editable-smoke] single.restoredMirror=True
+[web-editable-smoke] single.dispose=True
+[web-editable-smoke] multi.mirrorPair=True
+[web-editable-smoke] multi.leftTyping=True
+[web-editable-smoke] multi.rightTyping=True
+[web-editable-smoke] multi.ownership=True
+[web-editable-smoke] multi.idleIsolation=True
+[web-editable-smoke] multi.disposeRight=True
+[web-editable-smoke] multi.resumeLeft=True
+[web-editable-smoke] textarea.initialMirror=True
+[web-editable-smoke] textarea.initialAx=True
+[web-editable-smoke] textarea.zeroWidth=True
+[web-editable-smoke] textarea.tailSentinel=True
+[web-editable-smoke] textarea.ascii=True
+[web-editable-smoke] textarea.enter=True
+[web-editable-smoke] textarea.composition=True
+[web-editable-smoke] textarea.selectAll=True
+[web-editable-smoke] textarea.clipboard=True
+[web-editable-smoke] textarea.singleLine=True
+[web-editable-smoke] textarea.restore=True
+[web-editable-smoke] textarea.dispose=True
+[web-editable-smoke] mirror owner=y901-default-1
+[web-editable-smoke] baseline nodes=23
+[web-editable-smoke] multi owners=y901-left-1,y901-right-2
+[web-editable-smoke] textarea='替换\n完成粘贴\n甲' single=false
+WEB EDITABLE MIRROR SMOKE: PASS

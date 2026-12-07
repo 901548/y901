@@ -93,11 +93,39 @@ pub fn reset() {
 /// 只在事件确实带文本时覆盖；空串也要登记（用户可能粘贴空内容，此时"读到空"
 /// 与"从没读过"语义不同 —— 前者应当插入失败而不是报错）。
 pub(crate) fn store_pasted(text: String) {
+    let text = normalize_pasted_line_endings(text);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         c.text = Some(text);
         c.from_paste = true;
     });
+}
+
+/// 浏览器 `text/plain` 在 Windows 上通常把换行规范成 CRLF；少数应用还会
+/// 提供 CR 或 Unicode 行/段分隔符。框架文本控件统一使用 LF，因此在进入
+/// 同步剪贴板缓存时做一次边界归一化。
+fn normalize_pasted_line_endings(text: String) -> String {
+    if !text
+        .chars()
+        .any(|ch| matches!(ch, '\r' | '\u{2028}' | '\u{2029}'))
+    {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\u{2028}' | '\u{2029}' => out.push('\n'),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// 把文本写进**系统**剪贴板（尽力而为，失败不影响进程内缓存）。
@@ -172,6 +200,15 @@ mod tests {
             store_pasted("新内容".to_string());
             assert_eq!(get_text().as_deref(), Some("新内容"));
             assert!(last_was_paste(), "来源标记必须切到 paste");
+        });
+    }
+
+    #[test]
+    fn paste_normalizes_platform_line_endings() {
+        with_cache(|| {
+            store_pasted("甲\r\n乙\r丙\u{2028}丁\u{2029}戊".to_string());
+            assert_eq!(get_text().as_deref(), Some("甲\n乙\n丙\n丁\n戊"));
+            assert!(last_was_paste());
         });
     }
 

@@ -12,20 +12,27 @@
 //!   touching `aria.rs` or the browser listeners.
 //!
 //! **Wiring status:** B1 (single-line `TextInput`) and B2 (multiline
-//! `TextArea`) are wired into `lib.rs`. Both proxies mirror the full value and
-//! UTF-16 selection; `ProxyKind` and the UTF-16/snapped-selection helpers below
-//! are on the production path. The `ImeBindingState` owner/epoch/echo state
-//! machine remains a separately tested contract: browser listeners still use
-//! the bridge's own focus/commit bookkeeping, so do not treat every type in
-//! this module as an active routing gate. Real-browser coverage lives in
-//! `scripts/web-smoke.ps1` (`ime` and `textarea` probes).
+//! `TextArea`) are wired into `lib.rs`. Both default proxies mirror the full
+//! value and UTF-16 selection; `ProxyKind` and the UTF-16/snapped-selection
+//! helpers below are on the production path. The experimental
+//! `web-editable-mirror` feature adds `ProxyKind::Mirror` for one non-sensitive
+//! single-line or multiline control, while sensitive and incompatible focus
+//! always fall back to the hidden native proxies. The `ImeBindingState`
+//! owner/epoch/echo state machine remains a separately tested contract:
+//! browser listeners still use the bridge's own focus/commit bookkeeping, so
+//! do not treat every type in this module as an active routing gate.
+//! Real-browser coverage lives in `scripts/web-smoke.ps1` (`ime` and
+//! `textarea` probes) and `scripts/web-editable-smoke.ps1`.
 
 use y901_ui::cluster;
 
 /// The native element kind used by the hidden IME proxy.
 ///
-/// The proxy is visually hidden but remains focusable; it is the only surface
-/// that owns browser focus and IME. The ARIA mirror remains read-only.
+/// The native proxy is visually hidden but remains focusable and owns browser
+/// focus and IME by default. With `web-editable-mirror`, one eligible
+/// non-sensitive single-line or multiline mirror may own focus instead; the
+/// native proxies are then hidden and cleared. Other controls keep the native
+/// path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProxyKind {
     /// Single-line, non-sensitive text.
@@ -34,6 +41,9 @@ pub enum ProxyKind {
     TextArea,
     /// Single-line sensitive text.
     Password,
+    /// Experimental `contenteditable` ARIA mirror for one non-sensitive,
+    /// single-line or multiline text control.
+    Mirror,
 }
 
 impl ProxyKind {
@@ -51,6 +61,59 @@ impl ProxyKind {
     pub fn is_multiline(self) -> bool {
         matches!(self, Self::TextArea)
     }
+
+    /// Whether this is the experimental editable ARIA mirror rather than a
+    /// native hidden `<input>` / `<textarea>` proxy.
+    pub fn is_mirror(self) -> bool {
+        matches!(self, Self::Mirror)
+    }
+}
+
+/// Normalize DOM text from a single-line editable mirror.
+///
+/// `contenteditable` browsers may materialize line breaks as `<br>` or block
+/// children even when the source is logically single-line. The mirror contract
+/// is plain text only, so CR/LF and Unicode line separators become one space.
+/// The widget remains the authority on the resulting text and selection.
+pub fn normalize_mirror_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Normalize DOM text from a multiline editable mirror.
+///
+/// `contenteditable="plaintext-only"` keeps hard line breaks as `\n` when the
+/// mirror uses `white-space: pre-wrap`. Browsers may still canonicalize
+/// CRLF/CR or Unicode line separators, so every hard break is folded to `\n`;
+/// empty lines and a trailing newline are preserved.
+pub fn normalize_mirror_multiline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\u{2028}' | '\u{2029}' => out.push('\n'),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Error returned when a DOM UTF-16 offset cannot be mapped to a byte offset.
@@ -534,14 +597,47 @@ mod tests {
         assert!(!ProxyKind::Input.accepts_newlines());
         assert!(!ProxyKind::Input.is_multiline());
         assert!(!ProxyKind::Input.is_sensitive());
+        assert!(!ProxyKind::Input.is_mirror());
 
         assert!(ProxyKind::TextArea.accepts_newlines());
         assert!(ProxyKind::TextArea.is_multiline());
         assert!(!ProxyKind::TextArea.is_sensitive());
+        assert!(!ProxyKind::TextArea.is_mirror());
 
         assert!(!ProxyKind::Password.accepts_newlines());
         assert!(!ProxyKind::Password.is_multiline());
         assert!(ProxyKind::Password.is_sensitive());
+        assert!(!ProxyKind::Password.is_mirror());
+
+        assert!(!ProxyKind::Mirror.accepts_newlines());
+        assert!(!ProxyKind::Mirror.is_multiline());
+        assert!(!ProxyKind::Mirror.is_sensitive());
+        assert!(ProxyKind::Mirror.is_mirror());
+    }
+
+    #[test]
+    fn mirror_single_line_normalization_collapses_dom_line_breaks() {
+        assert_eq!(super::normalize_mirror_single_line("abc"), "abc");
+        assert_eq!(
+            super::normalize_mirror_single_line("a\r\nb\nc\u{2028}d\u{2029}e"),
+            "a b c d e"
+        );
+        assert_eq!(super::normalize_mirror_single_line("\r\nabc"), "abc");
+        assert_eq!(super::normalize_mirror_single_line("abc\r\n"), "abc");
+        assert_eq!(super::normalize_mirror_single_line("a\n\nb"), "a b");
+        assert_eq!(super::normalize_mirror_single_line(""), "");
+    }
+
+    #[test]
+    fn mirror_multiline_normalization_preserves_hard_breaks_and_empty_lines() {
+        assert_eq!(super::normalize_mirror_multiline("abc"), "abc");
+        assert_eq!(
+            super::normalize_mirror_multiline("a\r\nb\rc\u{2028}d\u{2029}e"),
+            "a\nb\nc\nd\ne"
+        );
+        assert_eq!(super::normalize_mirror_multiline("a\n\nb\n"), "a\n\nb\n");
+        assert_eq!(super::normalize_mirror_multiline("\r\n"), "\n");
+        assert_eq!(super::normalize_mirror_multiline(""), "");
     }
 
     #[test]

@@ -1,0 +1,184 @@
+[web-smoke] wasm-bindgen=C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe version=0.2.129 workspace-lock=0.2.129
+==> cargo build -p y901-shell --release --target wasm32-unknown-unknown --offline
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 3.45s
+==> wasm-bindgen -> www/pkg
+==> cargo build -p y901-shell --release --target wasm32-unknown-unknown --features a11y --offline
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 4.11s
+==> wasm-bindgen -> www/pkg-a11y
+==> cargo build -p y901-shell --release --target wasm32-unknown-unknown --features webgl --offline
+   Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.11.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 3.92s
+==> wasm-bindgen -> www/pkg-webgl
+==> 截图主页面（800x600, dpr=1）
+size=800x600 pixels=480000 non_background=480000 (100.00%)
+top colors: [('12141a', 212232), ('1a1f26', 168767), ('1c1f29', 38987), ('293042', 21416), ('33425c', 18948)]
+VERDICT: PAINTED
+==> smoke.html dpr=2（断言 HiDPI 与 ResizeObserver）
+[web-smoke] 实测 canvas=800x600 dpr=2（CSS 400x300）
+[web-smoke] resize 后 canvas=640x400 RESIZE=OK（CSS 320x200）
+[web-smoke] 剪贴板探针 = PASTED-8731（期望 PASTED-8731）
+==> interaction.html（真实点击 + 键盘输入 + Backspace + Ctrl+C/V）
+[web-smoke] 交互实测 focused=True initial=admin typed=adminZ restored=admin
+[web-smoke] 真实 Ctrl+C/V 实测 copied=admin external=admin clipboardIn=EXTERNAL-901
+[web-smoke] Meta/Space 实测 meta=EXTERNAL-901 space=save
+==> interaction.html（AltGr / Option 单次提交）
+[web-smoke] AltGr 实测 initial='admin' value='admin@' cursor=6 anchor=6 len=6 initialSelUtf8=5/5 initialSelUtf16=5/5 keyDownDelta=0 AltGraph=True
+[web-smoke] AltGr 代理 initial='admin' selection=5/5 value='admin@' selection=6/6 direction=forward
+==> interaction.html（页面外部输入框焦点隔离）
+[web-smoke] 焦点隔离 external=outside->outsideX y901=admin->admin->adminY
+[web-smoke] blur/focus 循环后 active=external-in externalFocused=True
+==> interaction.html（触摸 pointer 事件）
+[web-smoke] 触摸实测 focus=user-in textFocused=True down=1 move=1 up=1
+[web-smoke] pointercancel 实测 delta down=1 move=0 up=1；恢复触摸=1/1/1
+[web-smoke] 双指触摸实测 delta down=1 move=1 up=1（第二根手指应被忽略）
+[web-smoke] pointermove 合并实测 burst=48 hostMoves=1
+==> interaction.html（HiDPI 页模式滚轮）
+[web-smoke] 滚轮实测 delta=1440 canvasH=1200 dpr=2 burst=32 hostWheels=1 burstDelta=76.8000259399414 prevented=True
+==> interaction.html（IME 组字与提交）
+[web-smoke] IME 实测 focused=True initial=admin initialSelUtf8=5/5 initialSelUtf16=5/5 composing=admin preedit=ni committed=admin你 repeat='admin你你'
+[web-smoke] IME 代理 initial='admin' selection=5/5 composing='adminni' committed='admin你' selection=6/6 repeated='admin你你' selection=7/7
+==> textarea.html（多行 IME 组字、换行与全选替换）
+[web-smoke] TextArea 实测 initial='第一行
+第二行' initialProxy=7/7 preedit='ni' inserted='第一行
+第二行你' newline='第一行
+第二行你
+' replaced='替换
+完成' after='tail' back='替换
+完成'
+[web-smoke] TextArea 代理 initialDom=active=y901-ime-multiline,inputHidden=true,textareaHidden=,label=备注 ax=textbox/备注/multiline=True/focused=True/ignored=False mirrorAx=textbox/备注/multiline=True/readonly=False composing='第一行
+第二行ni' after active=y901-ime,textareaHidden=true back active=y901-ime-multiline,inputHidden=true
+==> interaction.html（长按 repeat + keyup）
+[web-smoke] 键盘事件 keyDown=1 keyRepeat=1 keyUp=1 last=down
+==> interaction.html（真实文件拖放元数据）
+[web-smoke] 文件拖放 count=1 files=3 privacy={"eventHasFilesField":false,"snapshotFilesField":false,"eventSentinelLeaked":false,"snapshotSentinelLeaked":false,"bodySentinelLeaked":false,"status":""}
+[web-smoke] 状态行 = 拖入 3 个文件
+==> a11y.html（隐藏 ARIA 镜像 + Chrome AXTree）
+[web-smoke] ARIA DOM role=application nodes=42 user=textbox/用户名/admin focused=True typed=adminZ htmlIds=42/42 active=y901-ime activeDesc=1 valid=True
+[web-smoke] ARIA activeDescendant={"source":"history","target":"y901-a11y-history_u23_r0c0","valid":true}
+[web-smoke] AXTree application=True textbox=True value=adminZ button=True mirrorFocused=False (expected False; real focus is active=y901-ime)
+[web-smoke] 焦点代理 ime=/用户名/ desc=当前值：adminZ value='adminZ'
+[web-smoke] AX 焦点 role=textbox name=用户名 value='adminZ' desc=当前值：adminZ
+[web-smoke] 敏感密码框 role=textbox/密码 sensitive=True mirrorValue='敏感内容已隐藏' focused=True leak=0
+[web-smoke] 敏感焦点代理 ime=密码 desc=敏感内容已隐藏 value='' AX=密码/''/敏感内容已隐藏 mirrorAX='敏感内容已隐藏'
+[web-smoke] 密码 IME 桥 type=password AX预编辑节点=[{"role":"RootWebArea","name":"Y901 a11y ready","value":"","description":"","properties":{"focusable":true,"focused":true,"url":"http://127.0.0.1:8737/a11y.html"}},{"role":"textbox","name":"密码","value":"••","description":"敏感内容已隐藏","properties":{"invalid":"false","focusable":true,"focused":true,"editable":"plaintext","settable":true,"multiline":false,"readonly":false,"required":false}}]
+[web-smoke] 敏感 A->B 预编辑 staleLength=20 cleared='' type=password proxy=secret-note active=y901-ime axLeak=False
+[web-smoke] 敏感多行 TextArea role=textbox/敏感备注 sensitive=True mirrorValue='敏感内容已隐藏' leak=0 AX='敏感内容已隐藏'
+[web-smoke] 非文本焦点代理 save=保存 desc=按钮 value='' AX=保存/''/按钮
+[web-smoke] ARIA 委托激活 id=save dom=y901-a11y-save role=button label=保存 command=save delta=1 active=y901-ime->y901-ime focused=save
+[web-smoke] AX activeDescendant property=activedescendant type=idref idref=y901-a11y-history_u23_r0c0 backend=35 relatedRole=cell
+[web-smoke] AXTree focused=[{"role":"RootWebArea","name":"Y901 a11y ready","value":"","description":"","properties":{"focusable":true,"focused":true,"url":"http://127.0.0.1:8737/a11y.html"}},{"role":"textbox","name":"用户名","value":"adminZ","description":"当前值：adminZ","properties":{"invalid":"false","focusable":true,"focused":true,"editable":"plaintext","settable":true,"multiline":false,"readonly":false,"required":false}}]
+==> a11y-form.html（required / invalid / alert live region）
+[web-smoke] a11y-form DOM role=application nodes=23 wrapped=23/23 textbox=3 group=4 table=1 cell=6 active= activeDesc=1 valid=True
+[web-smoke] a11y-form initial nodes email=textbox/邮箱 phone=textbox/电话 sensitive=textbox/敏感密码 sensitiveGroup=group/True table=table/校验结果 cell=y901-a11y-form-summary_u23_r0c0
+[web-smoke] a11y-form AX app=True/Y901 application textboxes=,邮箱,电话,敏感密码 groups=,邮箱,电话,敏感密码 table=校验结果 cells=6 activeDesc= idref=y901-a11y-form-summary_u23_r0c0 role=cell sensitiveGroup=group/14 desc='敏感内容已隐藏'
+[web-smoke] a11y-form email ime=邮箱/required=true invalid=true proxy=form.email.input desc=请输入邮箱 live='输入无效：请输入邮箱' axFocus=True/True axMirror=True/True
+[web-smoke] a11y-form live role=alert live=assertive atomic=true id=y901-live backend=29 hidden=True direct=True inWrapper=False axBackend=29 axMatch=True axRole=alert axLive=assertive axAtomic=True axText='输入无效：请输入邮箱'
+[web-smoke] a11y-form focus email=y901-ime focused=form.email.input axIme=True axMirrorFocused=False writes=1->1 phone=4->4 again=5 sensitive=6
+[web-smoke] a11y-form phone required=true invalid='' live='' desc=当前值：13800138000
+[web-smoke] a11y-form sensitive required=true invalid=true desc=敏感内容已隐藏 live='输入无效，请检查该字段' axLive='输入无效，请检查该字段' mirror='敏感内容已隐藏' group=group/True groupDesc='敏感内容已隐藏' axGroupDesc='敏感内容已隐藏' error='敏感字段校验失败' leak=0/0/0
+[web-smoke] a11y-form freshness tamper=True removedIme=False clearedLive='' sameNode=True connected=True active=y901-ime/y901-ime activeSameNode=True parent=BODY recoveredProxy=form.email.input live=y901-live/alert/assertive/true/parent=y901-a11y recoveredLive='输入无效：请输入邮箱' recoverySameNode=True recoveryTargetSameNode=True mainWrites=1->2 recoveryWrites=1->1 restore=1 idleProxy=form.email.input idleLive='输入无效：请输入邮箱'
+[web-smoke] a11y-form live-move tamper=True from=y901-a11y/DIV movedParent=BODY sameNode=True parent=y901-a11y/DIV direct=True id=y901-live
+[web-smoke] a11y-form topology-recovery sameContainer=True connected=True parent=BODY sameContent=True contentDirect=True impostorId='' wrappers=1 wrapped=True
+[web-smoke] a11y-form content-recovery sameContainer=True sameContent=True connected=True contentDirect=True wrappers=1 wrapped=True click=y901-ime/y901-a11y-form-summary_u23_r1c0/True
+[web-smoke] a11y-form reconcile seed=True emailSame=True/True emailFocused=true->'' tableSame=True/True row0Same=True row1Same=True selected=true->false/true phoneFocused=true childRemoved=20 childSame=True childOrder=True active=y901-ime
+[web-smoke] a11y-form ime-replacement sameOld=True oldConnected=True oldWasFocused=True activeOld=True activeId=y901-ime owner=y901-default-1 impostorId='' proxy=form.phone.input typed='13800138000'->'138001380009' focused=True
+==> ime-impostor.html（安装事务 / 同 id 抢占拒绝 / 重试）
+[web-smoke] IME 安装事务实测 reject='Y901: Y901: IME 承接节点已被页面同 id 元素占用："y901-ime"' runtime=0 aria=False old-focus=True retry=OK owner=page-owned-901->y901-default-2 typed='13800138000'->'138001380007' aria-nodes=23
+==> a11y.html（Tab / Shift+Tab 焦点遍历）
+[web-smoke] Tab 起点 focus=user-in active=y901-ime
+[web-smoke] Tab step id=pass-in shift=False active=y901-ime mirror=pass-in ime=密码/'敏感内容已隐藏' AX=密码/''
+[web-smoke] Tab step id=port-in shift=False active=y901-ime mirror=port-in ime=端口/'当前值：8080' AX=端口/'8080'
+[web-smoke] Tab step id=secret-note shift=False active=y901-ime mirror=secret-note ime=敏感备注/'敏感内容已隐藏' AX=敏感备注/''
+[web-smoke] Tab step id=port-in shift=True active=y901-ime mirror=port-in ime=端口/'当前值：8080' AX=端口/'8080'
+==> a11y.html（表格方向键导航）
+[web-smoke] Table Tab 路径 = pass-in -> port-in -> secret-note -> cancel -> save -> history
+[web-smoke] Table step key=initial active=y901-ime mirror=history cell=y901-a11y-history_u23_r0c0/2026-11-14 10:32 value=row 0 ime=连接历史/'表格；当前单元格：第 1 行，第 1 列；当前单元格：2026-11-14 10:32' AX=连接历史/'' AXcell=y901-a11y-history_u23_r0c0/cell
+[web-smoke] Table step key=ArrowRight active=y901-ime mirror=history cell=y901-a11y-history_u23_r0c1/成功 value=row 0 ime=连接历史/'表格；当前单元格：第 1 行，第 2 列；当前单元格：成功' AX=连接历史/'' AXcell=y901-a11y-history_u23_r0c1/cell
+[web-smoke] Table step key=ArrowDown active=y901-ime mirror=history cell=y901-a11y-history_u23_r1c1/失败 value=row 1 ime=连接历史/'表格；当前单元格：第 2 行，第 2 列；当前单元格：失败' AX=连接历史/'' AXcell=y901-a11y-history_u23_r1c1/cell
+[web-smoke] Table step key=Home active=y901-ime mirror=history cell=y901-a11y-history_u23_r0c1/成功 value=row 0 ime=连接历史/'表格；当前单元格：第 1 行，第 2 列；当前单元格：成功' AX=连接历史/'' AXcell=y901-a11y-history_u23_r0c1/cell
+[web-smoke] Table step key=End active=y901-ime mirror=history cell=y901-a11y-history_u23_r2c1/成功 value=row 2 ime=连接历史/'表格；当前单元格：第 3 行，第 2 列；当前单元格：成功' AX=连接历史/'' AXcell=y901-a11y-history_u23_r2c1/cell
+==> collections.html（TreeView / ListView 键盘导航）
+[web-smoke] Collections 焦点迁移 = Tab -> files -> Tab -> tasks
+[web-smoke] Tree ARIA activate=files#i0 actions=expand click->collapse click expanded=false->true->false items=4/2 active=y901-ime/y901-ime mirror=files
+[web-smoke] Tree step key=Tab active=y901-ime mirror=files item=// value= items=4 ime=项目文件/'树' AX=/
+[web-smoke] Tree step key=ArrowDown active=y901-ime mirror=files item=y901-a11y-files_u23_i0/src/treeitem value=0 items=4 ime=项目文件/'树；当前树节点：src' AX=y901-a11y-files_u23_i0/treeitem
+[web-smoke] Tree step key=ArrowDown active=y901-ime mirror=files item=y901-a11y-files_u23_i1/main.rs/treeitem value=0.0 items=4 ime=项目文件/'树；当前树节点：main.rs' AX=y901-a11y-files_u23_i1/treeitem
+[web-smoke] Tree step key=ArrowUp active=y901-ime mirror=files item=y901-a11y-files_u23_i0/src/treeitem value=0 items=4 ime=项目文件/'树；当前树节点：src' AX=y901-a11y-files_u23_i0/treeitem
+[web-smoke] Tree step key=ArrowRight active=y901-ime mirror=files item=y901-a11y-files_u23_i1/main.rs/treeitem value=0.0 items=4 ime=项目文件/'树；当前树节点：main.rs' AX=y901-a11y-files_u23_i1/treeitem
+[web-smoke] Tree step key=ArrowLeft active=y901-ime mirror=files item=y901-a11y-files_u23_i0/src/treeitem value=0 items=4 ime=项目文件/'树；当前树节点：src' AX=y901-a11y-files_u23_i0/treeitem
+[web-smoke] Tree step key=ArrowLeft active=y901-ime mirror=files item=y901-a11y-files_u23_i0/src/treeitem value=0 items=2 ime=项目文件/'树；当前树节点：src' AX=y901-a11y-files_u23_i0/treeitem
+[web-smoke] Tree step key=End active=y901-ime mirror=files item=y901-a11y-files_u23_i1/README.md/treeitem value=1 items=2 ime=项目文件/'树；当前树节点：README.md' AX=y901-a11y-files_u23_i1/treeitem
+[web-smoke] Tree step key=Home active=y901-ime mirror=files item=y901-a11y-files_u23_i0/src/treeitem value=0 items=2 ime=项目文件/'树；当前树节点：src' AX=y901-a11y-files_u23_i0/treeitem
+[web-smoke] List step key=Tab active=y901-ime mirror=tasks item=// value= items=4 ime=最近任务/'列表' AX=/
+[web-smoke] List step key=ArrowDown active=y901-ime mirror=tasks item=y901-a11y-tasks_u23_item0/构建成功/listitem value= items=4 ime=最近任务/'列表；当前列表项：构建成功' AX=y901-a11y-tasks_u23_item0/listitem
+[web-smoke] List step key=ArrowDown active=y901-ime mirror=tasks item=y901-a11y-tasks_u23_item1/运行测试/listitem value= items=4 ime=最近任务/'列表；当前列表项：运行测试' AX=y901-a11y-tasks_u23_item1/listitem
+[web-smoke] List step key=End active=y901-ime mirror=tasks item=y901-a11y-tasks_u23_item3/清理缓存/listitem value= items=4 ime=最近任务/'列表；当前列表项：清理缓存' AX=y901-a11y-tasks_u23_item3/listitem
+[web-smoke] List step key=Home active=y901-ime mirror=tasks item=y901-a11y-tasks_u23_item0/构建成功/listitem value= items=4 ime=最近任务/'列表；当前列表项：构建成功' AX=y901-a11y-tasks_u23_item0/listitem
+==> tabs.html（Tabs 键盘导航）
+[web-smoke] Tabs step key=Tab active=y901-ime mirror=views tab=y901-a11y-views_u23_tab0/概览/tab count=3 ime=工作区视图/'标签栏；当前标签页：概览' AX=y901-a11y-views_u23_tab0/tab
+[web-smoke] Tabs step key=ArrowRight active=y901-ime mirror=views tab=y901-a11y-views_u23_tab1/活动/tab count=3 ime=工作区视图/'标签栏；当前标签页：活动' AX=y901-a11y-views_u23_tab1/tab
+[web-smoke] Tabs step key=ArrowRight active=y901-ime mirror=views tab=y901-a11y-views_u23_tab2/设置/tab count=3 ime=工作区视图/'标签栏；当前标签页：设置' AX=y901-a11y-views_u23_tab2/tab
+[web-smoke] Tabs step key=End active=y901-ime mirror=views tab=y901-a11y-views_u23_tab2/设置/tab count=3 ime=工作区视图/'标签栏；当前标签页：设置' AX=y901-a11y-views_u23_tab2/tab
+[web-smoke] Tabs step key=Home active=y901-ime mirror=views tab=y901-a11y-views_u23_tab0/概览/tab count=3 ime=工作区视图/'标签栏；当前标签页：概览' AX=y901-a11y-views_u23_tab0/tab
+[web-smoke] Tabs step key=ArrowLeft active=y901-ime mirror=views tab=y901-a11y-views_u23_tab2/设置/tab count=3 ime=工作区视图/'标签栏；当前标签页：设置' AX=y901-a11y-views_u23_tab2/tab
+[web-smoke] Tabs step key=ArrowRight active=y901-ime mirror=views tab=y901-a11y-views_u23_tab0/概览/tab count=3 ime=工作区视图/'标签栏；当前标签页：概览' AX=y901-a11y-views_u23_tab0/tab
+[web-smoke] Tabs tree-action=missing/invalid rejected select=index:1/redraw target=y901-a11y-views_u23_tab1 label=活动
+==> composites.html（ComboBox / MenuBar 键盘导航）
+[web-smoke] Composites step key=Tab -> combo focus=priority combo=combobox/请选择/expanded=false list=/ menubar= menu=/ status='菜单：未选择' ime=优先级/'组合框；当前值：请选择' AX=,,
+[web-smoke] Composites step key=Enter -> combo list focus=priority-list combo=combobox/请选择/expanded=true list=listbox/低 menubar= menu=/ status='菜单：未选择' ime=优先级/'列表框；当前选项：低' AX=y901-a11y-priority-list_u23_opt0,,
+[web-smoke] Composites step key=ArrowDown -> 中 focus=priority-list combo=combobox/请选择/expanded=true list=listbox/中 menubar= menu=/ status='菜单：未选择' ime=优先级/'列表框；当前选项：中' AX=y901-a11y-priority-list_u23_opt1,,
+[web-smoke] Composites step key=ArrowDown -> 高 focus=priority-list combo=combobox/请选择/expanded=true list=listbox/高 menubar= menu=/ status='菜单：未选择' ime=优先级/'列表框；当前选项：高' AX=y901-a11y-priority-list_u23_opt2,,
+[web-smoke] Composites step key=Enter -> 高 focus=priority combo=combobox/高/expanded=false list=/ menubar= menu=/ status='菜单：未选择' ime=优先级/'组合框；当前值：高' AX=,,
+[web-smoke] Composites step key=Tab -> menubar focus=app-menu combo=combobox/高/expanded=false list=/ menubar=文件 menu=/ status='菜单：未选择' ime=应用菜单/'菜单栏；当前菜单项：文件' AX=,y901-a11y-app-menu_u23_item0,
+[web-smoke] Composites step key=ArrowRight -> 编辑 focus=app-menu combo=combobox/高/expanded=false list=/ menubar=编辑 menu=/ status='菜单：未选择' ime=应用菜单/'菜单栏；当前菜单项：编辑' AX=,y901-a11y-app-menu_u23_item1,
+[web-smoke] Composites step key=Enter -> menu focus=app-menu.menu1 combo=combobox/高/expanded=false list=/ menubar=编辑 menu=编辑/撤销 status='菜单：未选择' ime=编辑/'菜单；当前菜单项：撤销' AX=,y901-a11y-app-menu_u23_item1,y901-a11y-app-menu_u2e_menu1_u23_item0
+[web-smoke] Composites step key=ArrowDown -> 重做 focus=app-menu.menu1 combo=combobox/高/expanded=false list=/ menubar=编辑 menu=编辑/重做 status='菜单：未选择' ime=编辑/'菜单；当前菜单项：重做' AX=,y901-a11y-app-menu_u23_item1,y901-a11y-app-menu_u2e_menu1_u23_item1
+[web-smoke] Composites step key=Enter -> 重做 focus=app-menu combo=combobox/高/expanded=false list=/ menubar=编辑 menu=/ status='菜单：编辑 / 重做' ime=应用菜单/'菜单栏；当前菜单项：编辑' AX=,y901-a11y-app-menu_u23_item1,
+==> overlays.html（ContextMenu / Dialog 键盘与焦点）
+[web-smoke] Overlays step key=RightClick -> menu focus=overlay-context__menu menu=menu/复制 dialog=// status='状态：等待操作' ime=编辑操作/'菜单；当前菜单项：复制' AX=menuitem,
+[web-smoke] Overlays step key=ArrowDown -> 粘贴 focus=overlay-context__menu menu=menu/粘贴 dialog=// status='状态：等待操作' ime=编辑操作/'菜单；当前菜单项：粘贴' AX=menuitem,
+[web-smoke] Overlays step key=Enter -> 粘贴 focus= menu=/ dialog=// status='右键：粘贴' ime=/'' AX=,
+[web-smoke] Overlays step key=RightClick -> reopen focus=overlay-context__menu menu=menu/复制 dialog=// status='右键：粘贴' ime=编辑操作/'菜单；当前菜单项：复制' AX=menuitem,
+[web-smoke] Overlays step key=Escape -> menu closed focus= menu=/ dialog=// status='右键：粘贴' ime=/'' AX=,
+[web-smoke] Overlays step key=Click -> dialog focus=confirm-dialog menu=/ dialog=dialog/true/确定 status='状态：等待操作' ime=确认操作/'对话框；当前按钮：确定' AX=,button
+[web-smoke] Overlays step key=ArrowLeft -> 取消 focus=confirm-dialog menu=/ dialog=dialog/true/取消 status='状态：等待操作' ime=确认操作/'对话框；当前按钮：取消' AX=,button
+[web-smoke] Overlays step key=Tab -> still dialog focus=confirm-dialog menu=/ dialog=dialog/true/取消 status='状态：等待操作' ime=确认操作/'对话框；当前按钮：取消' AX=,button
+[web-smoke] Overlays step key=Outside -> still dialog focus=confirm-dialog menu=/ dialog=dialog/true/取消 status='状态：等待操作' ime=确认操作/'对话框；当前按钮：取消' AX=,button
+[web-smoke] Overlays step key=Escape -> dialog closed focus=open-dialog menu=/ dialog=// status='状态：等待操作' ime=打开对话框/'按钮' AX=,
+[web-smoke] Overlays step key=Click -> dialog again focus=confirm-dialog menu=/ dialog=dialog/true/确定 status='状态：等待操作' ime=确认操作/'对话框；当前按钮：确定' AX=,button
+[web-smoke] Overlays step key=Enter -> 确定 focus=open-dialog menu=/ dialog=// status='对话框：确定' ime=打开对话框/'按钮' AX=,
+[web-smoke] Overlays tree-action=open-dialog:click/overlays.open-dialog invalid=rejected select=index:1/overlays.dialog.ok status='对话框：确定'
+==> fullscreen.html（真实 Fullscreen API）
+[web-smoke] Fullscreen supported=True entered=True exited=True idle='进入全屏必须由用户手势触发（navigator.userActivation.isActive=false）' enter='' exit=''
+==> webgl.html（可选 WebGL2 实例化场景）
+[web-smoke] WebGL2 实测 renderer=webgl2 dpr=1 gpu='Google Inc. (NVIDIA) / ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)' canvas=982x548 first=full idleSkip=+8 gpuFrames=5 instances=157 drawn=157 batches=1 atlasBytes=616 input=full lost=1 restored=1 rebuilds=1 recovered=full text='admin'->'adminZ'
+compare size=982x548 diff_pixels=433583 (80.5713%) significant_pixels=9161 (1.7024%, channel_tol=2) max_channel=218 mean_abs=0.998251
+VERDICT: MATCHES (允许 <= 3.0000% 显著差异像素，单通道容差 2)
+[web-smoke] WebGL2 上下文恢复前后画面一致（允许 <=3% 显著差异，单通道容差 2）
+size=800x600 pixels=480000 non_background=480000 (100.00%)
+top colors: [('121419', 212227), ('191f26', 168765), ('1c1f29', 38987), ('293042', 21410), ('33425c', 18948)]
+VERDICT: PAINTED
+compare size=800x600 diff_pixels=397471 (82.8065%) significant_pixels=9216 (1.9200%, channel_tol=2) max_channel=218 mean_abs=1.096438
+VERDICT: MATCHES (允许 <= 3.0000% 显著差异像素，单通道容差 2)
+[web-smoke] WebGL2 截图与 2D 基线一致（允许 <=3% 显著差异，单通道容差 2）
+==> webgl-batches.html（多纹理批次真实像素对拍）
+[web-smoke] 多纹理批次实测 renderer=webgl2 gpu='Google Inc. (NVIDIA) / ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)' batches=5 expected>=5 drawn=74 text='admin'->'adminZ'
+compare size=800x600 diff_pixels=365879 (76.2248%) significant_pixels=6550 (1.3646%, channel_tol=2) max_channel=215 mean_abs=1.090353
+VERDICT: MATCHES (允许 <= 3.0000% 显著差异像素，单通道容差 2)
+[web-smoke] 多纹理批次 WebGL2 截图与 2D 基线一致（<=3% 显著差异）
+==> multi.html（双 canvas 实例隔离 / 销毁 / 重挂载）
+[web-smoke] 多实例实测 left='admin'->'adminZ' right='admin'->'adminY' aria=41/41 节点 live=y901-live-left/y901-live-right dispose=OK remount='admin'->'adminX' left2-aria=41 节点
+==> 剪贴板降级（非安全上下文 + 权限拒绝）
+[web-smoke] 非安全上下文实测 secure=false clipboard=缺失 execCommand=可用 forced-cache=admin roundtrip=admin/EXTERNAL-INSECURE-901
+[web-smoke] 权限拒绝实测 read/write=denied writeText=1次 sync-fail=0 async-reject=1 unhandled=0 roundtrip=admin/EXTERNAL-DENIED-901
+==> debug.html（开发者统一诊断快照 + 按需帧统计）
+[web-smoke] 开发者调试实测 schema=1 runtime=dev renderer=2d nodes=25 frame=6 total_frame=0us wheel+=1 stats-off-clear=OK stats-on-again=OK runtimes=1 tree=panel:root tree-nodes=25 tree-rows=25 tree-tags=94 tree-query=12/12 tree-filter=OK tree-action=save:click/redraw tree-ui-action=+1 tree-invalid=rejected tree-param=redraw,relayout tree-row=2 tree-args-invalid=rejected tree-ui-param=admin-ui-param trace-cap=64 trace-evict=OK trace-clear=OK
+==> ticks.html（Web Tick 心跳与动画像素变化）
+[web-smoke] Tick 心跳实测 subscribers=2 ticks=22(+16) frames=+16 uploads=+16 period=16ms digest=7b72231d->3f343945
+[web-smoke] PASS: 渲染、HiDPI、ResizeObserver、剪贴板、真实 Ctrl+C/V、点击输入、焦点隔离、单/双指触摸 pointer、单行 IME、多行 TextArea IME 组字/换行/全选替换、keyup/repeat、文件拖放、ARIA 镜像、ARIA 节点激活、表单 required/invalid 与稳定 live region 标记、ARIA 容器/内容层拓扑恢复与委托 click 重装、同 id IME 抢占拒绝、失败安装事务回滚、同实例重试、缓存节点恢复与焦点保留、焦点代理、Tab 遍历、表格 / TreeView / ListView / Tabs / ComboBox / MenuBar / ContextMenu / Dialog 键盘导航、多 canvas/runtime 隔离、非安全上下文剪贴板降级、开发者统一调试快照 / 按需帧统计 / 语义树标签查询、Web Tick 心跳与 Spinner/Skeleton 动画、Fullscreen API、可选 WebGL2 实例化场景与上下文恢复、WebGL2 多纹理批次与 2D 像素对拍 都正确
+WEB SMOKE: PASS

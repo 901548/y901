@@ -550,8 +550,7 @@ if (Get-Command cargo-semver-checks -ErrorAction SilentlyContinue) {
         $BaselineTag = (git describe --tags --abbrev=0 --match 'v[0-9]*' 2>$null)
     }
     if ($BaselineTag) {
-        # **排除新 crate**：它在上个 tag 里不存在，无法比较（实测会报 not found in baseline）。
-        & cargo semver-checks check-release --workspace --exclude y901-a11y --baseline-rev $BaselineTag 2>&1 | Out-Null
+        & cargo semver-checks check-release --workspace --baseline-rev $BaselineTag 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { Record "cargo semver-checks（基线 $BaselineTag）" 'PASS' }
         else { Record 'cargo semver-checks' 'FAIL' 'API 与基线不兼容，确认版本号是否已升 minor/major' }
     } else {

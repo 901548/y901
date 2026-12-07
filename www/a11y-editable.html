@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WASM editable ARIA mirror</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; background: #111; overflow: hidden; }
+    #y901-canvas {
+      display: block;
+      width: 800px;
+      height: 600px;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="800" height="600"></canvas>
+  <script type="module">
+    import init, {
+      y901_clipboard_probe,
+      y901_dispose,
+      y901_event_probe,
+      y901_start_a11y_editable,
+      y901_text_input_probe,
+      y901_tree_probe,
+    } from './pkg-a11y-editable/y901_shell.js?v=a11y-editable-20261207';
+
+    window.y901EditableConfig = Object.freeze({
+      emailId: 'form.email.input',
+      phoneId: 'form.phone.input',
+      sensitiveId: 'form.password.input',
+      emailLabel: '邮箱',
+      phoneLabel: '电话',
+      sensitiveLabel: '敏感密码',
+      phoneValue: '13800138000',
+      sensitiveSecret: 'SENSITIVE_FORM_SECRET_901'
+    });
+
+    try {
+      await init({
+        module_or_path:
+          './pkg-a11y-editable/y901_shell_bg.wasm?v=a11y-editable-20261207'
+      });
+      y901_start_a11y_editable();
+      window.y901ClipboardProbe = y901_clipboard_probe;
+      window.y901TreeProbe = y901_tree_probe;
+      window.y901TextInputProbe = y901_text_input_probe;
+      window.y901EventProbe = y901_event_probe;
+      window.y901Dispose = y901_dispose;
+      document.title = 'Y901 editable mirror ready';
+    } catch (e) {
+      document.title = `Y901 editable mirror FAIL ${e && (e.message || e)}`;
+    }
+  </script>
+</body>
+</html>

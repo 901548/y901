@@ -24,40 +24,49 @@
 //! `display:none` / `visibility:hidden` 会把节点**从无障碍树里移除** —— 那就等于没做。
 //! 上面的写法是"对视觉隐藏但对 AT 可见"的标准做法。
 //!
-//! ## 语义变化才重建整树；未变帧只校验脆弱 DOM
+//! ## 语义变化才 reconcile；未变帧只校验脆弱 DOM
 //!
-//! 增量 diff（节点增删、顺序变化、属性合并）的复杂度远高于收益：整棵树通常只有
-//! 几十到几百个节点，重建一次在毫秒级。**宁可慢一点，也不要"DOM 与画面不一致"**。
+//! 语义指纹相同就不遍历语义树：动画帧里位置/颜色在动、角色/标签/状态通常不动，
+//! 每帧重挂 DOM 会让读屏器看到一棵全新的无障碍树，轻则白做功，重则把当前朗读
+//! 节点冲掉。指纹变化时则按稳定的 scoped DOM id **复用节点**，只更新角色、
+//! 属性、文本和父子顺序；缺失节点才新建，消失节点才删除。
 //!
-//! 但"每帧都重建"并不必要：动画帧里位置/颜色在动、语义（角色/标签/状态）通常不动。
-//! 所以先用 [`y901_a11y::aria::tree_fingerprint`] 比对语义树指纹，相同就不重建语义树 ——
-//! 否则读屏器每 16ms 看到一棵全新的无障碍树，轻则白做功，重则把当前朗读节点冲掉。
+//! 稳定节点身份是可编辑镜像、composition 路由与读屏器导航的前置条件。没有缓存
+//! 命中或外部脚本破坏拓扑时，reconcile 会从现有节点池恢复；只有节点已不可恢复
+//! 才创建替代节点，不会默认清空整棵内容层。
+//!
 //! 外部脚本可能篡改隐藏焦点代理或清空 live region，因此同指纹帧仍会做一次
-//! **只读 freshness 校验**；只有值不一致时才补写。
+//! **只读 freshness 校验**；镜像内容层还会用一次节点计数查询发现单节点丢失，
+//! 只有值或拓扑不一致时才补写。
 //!
 //! ## 已知边界
 //!
-//! - 不接管焦点：`data-y901-focused` 只是标记，不做 `element.focus()`
-//!   （canvas 自己管焦点，两边抢焦点会让输入法错乱）；
+//! - 默认不接管焦点：`data-y901-focused` 只是标记，不做 `element.focus()`
+//!   （canvas 自己管焦点，两边抢焦点会让输入法错乱）。显式启用
+//!   `web-editable-mirror` 后，运行时只会把一个非敏感、启用、未只读且声明
+//!   `set_text` 的 textbox 镜像设为 `contenteditable="plaintext-only"`，并让
+//!   隐藏原生代理退出焦点；单行与多行 `TextArea` 使用同一 DOM Range 协议，
+//!   密码和不兼容焦点仍走默认路径；
 //! - **ARIA 节点可激活**：容器上挂一个不随语义树重建而替换的委托 `click`，
 //!   从命中节点向上找 `[data-y901-id]`，把目标 id 入队；帧首再转成
 //!   `UiEvent::Action` 投给真实控件。普通节点映射 `click`；`treeitem` 若同时
 //!   声明 `expand` / `collapse` 且带 `aria-expanded`，AT 的一次默认激活会先
 //!   选择、再切换展开状态（浏览器 DOM 没有独立的 expand/collapse 事件）。
 //!   不模拟文本编辑，也不把 DOM 焦点搬到镜像节点；
-//! - **焦点代理只写名字/描述/校验状态**：真实焦点属于隐藏的 IME `<input>`。我们同步
-//!   当前 Y901 控件的可访问名字、角色提示、值摘要以及 required/invalid 状态，但
-//!   **不写 `value`、不改 `role`** —— 写 `value` 会让下一次按键接到旧内容后面，改
-//!   `role` 可能破坏输入法。角色提示走 `aria-description` 而不是
-//!   `aria-roledescription`：后者在 Chrome CDP 的 AX 属性里对非 ASCII 文本实测会
-//!   变成乱码；
+//! - **焦点代理只写名字/描述/校验状态**：默认路径的真实焦点属于隐藏 IME
+//!   `<input>` / `<textarea>`。我们同步当前 Y901 控件的可访问名字、角色提示、
+//!   值摘要以及 required/invalid 状态，但 **不写 `value`、不改 `role`** ——
+//!   写 `value` 会让下一次按键接到旧内容后面，改 `role` 可能破坏输入法。角色
+//!   提示走 `aria-description` 而不是 `aria-roledescription`：后者在 Chrome
+//!   CDP 的 AX 属性里对非 ASCII 文本实测会变成乱码。可编辑镜像实验启用时，
+//!   这一代理只保留给回退到隐藏原生代理的控件；
 //! - **只播报校验错误**：容器内有一个永久存在的隐藏 `role="alert"` live region。
 //!   同一 `(focus id, 公告文本)` 只写一次 DOM；焦点切换或 invalid 清除时清空并
 //!   重置，下一次无效可再次播报。敏感节点只播报固定通用文案；
 //! - 不映射文本光标位置（canvas 无此语义）。
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::Closure;
@@ -119,6 +128,12 @@ const ACTIVATABLE_NODE_SELECTOR: &str = "[data-y901-id]";
 
 const FOCUS_PROXY_ID_ATTR: &str = "data-y901-focus-proxy";
 const FOCUS_PROXY_OWNER_ATTR: &str = "data-y901-ime-owner";
+/// Experimental M5-B ownership marker written onto the single focused mirror.
+///
+/// The runtime uses it for active-element checks and to distinguish its own
+/// editable node from same-id page impostors.
+#[cfg(feature = "web-editable-mirror")]
+pub const EDITABLE_OWNER_ATTR: &str = "data-y901-editable-owner";
 const FOCUS_PROXY_ATTRS: [&str; 6] = [
     "aria-label",
     "aria-description",
@@ -452,8 +467,8 @@ fn enqueue_activation(queue: &ActionQueue, target: &str, role: &str, node: &Elem
 
 /// ARIA 容器的委托 click 监听器。
 ///
-/// 容器本身不会在 `publish()` 清空 `textContent` 时被替换，因此监听器可以
-/// 长期存活；节点重建不会丢激活能力。
+/// 容器本身不会随语义节点 reconcile 被替换，因此监听器可以长期存活；
+/// 节点增删/复用都不会丢激活能力。
 struct AriaClickListener {
     target: EventTarget,
     handler: Closure<dyn FnMut(JsValue)>,
@@ -489,7 +504,19 @@ fn install_click_listener(container: &Element, actions: ActionQueue) -> AriaClic
     AriaClickListener { target, handler }
 }
 
-/// ARIA 镜像：持有容器元素，每次推树时重建内容。
+/// 一条已发布的镜像节点缓存。
+///
+/// key 是 scoped DOM id（实例内唯一）；`attrs` 只记录上一帧由语义树写入的
+/// 非保留属性，用来删除已经消失的 `aria-*` / `data-y901-*` 状态，避免
+/// `aria-checked` 之类属性在节点复用后残留。`text` 记录上一帧写入的
+/// `textContent`，用于区分“节点从未有文本”和“文本刚被清空”。
+struct CachedAriaNode {
+    element: Element,
+    attrs: Vec<String>,
+    text: String,
+}
+
+/// ARIA 镜像：持有容器元素，语义变化时稳定复用节点并增量 reconcile。
 pub struct AriaMirror {
     container: Option<Element>,
     /// 只承载语义树镜像节点；live region 是它的兄弟，避免整树重建时被清掉。
@@ -527,6 +554,29 @@ pub struct AriaMirror {
     /// 把读屏器的当前节点冲掉。指纹相同时不重建语义树，只校验焦点代理和
     /// live region 是否仍完整；DOM 已新鲜时不会产生写入。
     last_fingerprint: u64,
+    /// scoped DOM id → 稳定镜像节点。
+    ///
+    /// 句柄即使被外部脚本 detach 也继续持有；下一次 reconcile 会优先把同一
+    /// 节点重新挂回正确父节点，而不是认领同 id 的页面伪造节点。
+    nodes: HashMap<String, CachedAriaNode>,
+    /// 语义内容层的 DOM 变更标记。
+    ///
+    /// MutationObserver 只证明“DOM 被外部动过”，不尝试解释具体变更；下一帧
+    /// 直接走完整 reconcile。框架自己的写回前会 `disconnect()`，既避免回声，
+    /// 也丢弃尚未投递的自身记录。
+    content_dirty: Rc<Cell<bool>>,
+    /// 语义内容层 MutationObserver 句柄（JS 对象，不引入 js-sys）。
+    content_observer: Option<JsValue>,
+    /// `content_dirty` 的宿主闭包；必须与 observer 同寿命。
+    ///
+    /// 放在 observer 之后，结构体自然析构时先断开/丢弃 JS 观察者，再释放闭包。
+    _content_observer_callback: Option<Closure<dyn FnMut()>>,
+    /// M5-B 实验：当前聚焦的、可以成为唯一编辑焦点面的 ARIA 镜像节点。
+    ///
+    /// **不在这里调用 `focus()` 或写 `contenteditable`**；运行时在帧末移动
+    /// 真实焦点、隐藏原生代理，并以同一节点完成 DOM Range 同步。
+    #[cfg(feature = "web-editable-mirror")]
+    editable_focus: Option<Element>,
     /// 最近一次语义帧的焦点代理；同指纹帧复用它，不重新遍历整棵树。
     last_focus_proxy: Option<FocusProxy>,
     /// DOM click 回调只往这里入队，帧首由后端投给 `UiTree`。
@@ -535,6 +585,14 @@ pub struct AriaMirror {
     click_listener: Option<AriaClickListener>,
     /// 同一焦点 + 同一公告文本只写一次 live region。
     announcements: LiveAnnouncementState,
+}
+
+impl Drop for AriaMirror {
+    fn drop(&mut self) {
+        // 兜底所有未走显式 `dispose()` 的销毁路径：先断开观察器并丢弃待投递
+        // 记录，再让字段按声明顺序释放，避免回调闭包先于浏览器通知失效。
+        self.stop_content_observer();
+    }
 }
 
 impl AriaMirror {
@@ -593,6 +651,14 @@ impl AriaMirror {
         container.append_child(&live_region);
         let actions = Rc::new(RefCell::new(ActivationQueue::default()));
         let click_listener = Some(install_click_listener(&container, Rc::clone(&actions)));
+        let content_dirty = Rc::new(Cell::new(false));
+        let content_observer_callback = {
+            let dirty = Rc::clone(&content_dirty);
+            Some(Closure::<dyn FnMut()>::new(move || dirty.set(true)))
+        };
+        let content_observer = content_observer_callback
+            .as_ref()
+            .map(|callback| crate::bindings::y901_observe_aria_content(&content, callback));
         Self {
             container: Some(container),
             content: Some(content),
@@ -605,6 +671,12 @@ impl AriaMirror {
             focus_proxy_had_focus: false,
             published: 0,
             last_fingerprint: 0,
+            nodes: HashMap::new(),
+            content_dirty,
+            _content_observer_callback: content_observer_callback,
+            content_observer,
+            #[cfg(feature = "web-editable-mirror")]
+            editable_focus: None,
             last_focus_proxy: None,
             actions,
             click_listener,
@@ -660,47 +732,63 @@ impl AriaMirror {
         if !self.ensure_topology(doc) {
             return 0;
         }
-        // 外部可能只清空内容层而保留 wrapper；指纹相同也必须在下一帧重建。
-        if self.published > 0
-            && self
-                .content
-                .as_ref()
-                .is_some_and(|content| !content.has_child_nodes())
-        {
-            self.last_fingerprint = 0;
-            self.published = 0;
-        }
         let Some(tree) = to_aria_tree(snapshot) else {
             // 根不可见：容器里不该留任何东西。只在"之前推过"时才写 DOM。
-            if self.published != 0 || self.last_fingerprint != 0 {
-                if let Some(content) = self.content.as_ref() {
-                    content.set_text_content("");
-                }
+            let content_has_nodes = self.content.as_ref().is_some_and(Element::has_child_nodes);
+            if self.published != 0
+                || self.last_fingerprint != 0
+                || content_has_nodes
+                || !self.nodes.is_empty()
+            {
+                self.clear_semantic_content();
                 self.clear_focus_proxy(doc);
                 self.clear_validation_announcement(doc);
-                self.published = 0;
-                self.last_fingerprint = 0;
                 self.last_focus_proxy = None;
             }
             return 0;
         };
         let fingerprint = tree_fingerprint(&tree);
-        if fingerprint == self.last_fingerprint && self.published > 0 {
+        #[cfg(feature = "web-editable-mirror")]
+        let editable_id = editable_mirror_node(&tree).map(|node| node.id.clone());
+        if fingerprint == self.last_fingerprint
+            && self.published > 0
+            && !self.content_dirty.get()
+            && self.mirror_topology_is_fresh(&tree)
+        {
             // 语义没变：不重建整棵树，但外部脚本仍可能删掉 IME 节点或清空
             // live region。这里只做读回比较；DOM 已新鲜时不会产生任何写入。
             self.refresh_fragile_dom(doc);
             return self.published;
         }
-        // 只清语义内容；live region 必须跨重建存活，否则每次错误状态变化都会
-        // 让 AT 看到一个全新的 live region。
-        let count = {
-            let content = self
-                .content
-                .as_ref()
-                .expect("content checked before building the ARIA tree");
-            content.set_text_content("");
-            append_node(doc, content, &tree, &self.container_id)
-        };
+        // 只 reconcile 语义内容；live region 必须跨重建存活，否则每次错误
+        // 状态变化都会让 AT 看到一个全新的 live region。
+        let content = self
+            .content
+            .as_ref()
+            .map(clone_element)
+            .expect("content checked before building the ARIA tree");
+        #[cfg(feature = "web-editable-mirror")]
+        let skip_text_id = editable_id.as_deref();
+        #[cfg(not(feature = "web-editable-mirror"))]
+        let skip_text_id: Option<&str> = None;
+        self.pause_content_observer();
+        let count = reconcile_aria_tree(
+            doc,
+            &content,
+            &tree,
+            &self.container_id,
+            &mut self.nodes,
+            skip_text_id,
+        );
+        self.resume_content_observer();
+        #[cfg(feature = "web-editable-mirror")]
+        {
+            self.editable_focus = editable_id.as_ref().and_then(|id| {
+                self.nodes
+                    .get(&scoped_dom_id(&self.container_id, &dom_id(id)))
+                    .map(|cached| clone_element(&cached.element))
+            });
+        }
         let proxy = self.apply_focus_proxy(doc, &tree);
         self.last_focus_proxy = proxy.clone();
         self.sync_validation_announcement(doc, proxy.as_ref());
@@ -713,7 +801,11 @@ impl AriaMirror {
     ///
     /// 多实例页面里，一个实例销毁不能只把容器留在 DOM；但也不能删别的实例。
     pub fn dispose(&mut self) {
-        // 先摘掉委托监听器，避免容器移除后闭包仍被旧 DOM 引用。
+        // MutationObserver 可能已经排入本任务微队列。先 disconnect() 丢弃待投递
+        // 记录，再释放宿主闭包；否则下面的容器/DOM 拆除会触发
+        // `closure invoked recursively or after being dropped`。
+        self.stop_content_observer();
+        // 再摘掉委托监听器，避免容器移除后闭包仍被旧 DOM 引用。
         self.click_listener = None;
         if let Some(container) = self.container.take() {
             container.remove();
@@ -724,6 +816,11 @@ impl AriaMirror {
         self.focus_proxy_textarea = None;
         self.focus_proxy_had_focus = false;
         self.last_focus_proxy = None;
+        self.nodes.clear();
+        #[cfg(feature = "web-editable-mirror")]
+        {
+            self.editable_focus = None;
+        }
         self.announcements.reset();
         if let Ok(mut queue) = self.actions.try_borrow_mut() {
             queue.actions.clear();
@@ -731,6 +828,104 @@ impl AriaMirror {
         }
         self.published = 0;
         self.last_fingerprint = 0;
+    }
+
+    /// 同步停止语义内容观察，并释放回调闭包。
+    ///
+    /// `disconnect()` 必须在回调闭包 drop 之前执行；单纯把 JS observer 句柄置空
+    /// 不会取消浏览器已排队的通知，GC 时机也晚于本次 wasm 调用。
+    fn stop_content_observer(&mut self) {
+        self.pause_content_observer();
+        self.content_observer = None;
+        self._content_observer_callback = None;
+        self.content_dirty.set(false);
+    }
+
+    /// 清空语义子层并丢弃节点池；不影响长期存活的 live region。
+    fn clear_semantic_content(&mut self) {
+        self.pause_content_observer();
+        if let Some(content) = self.content.as_ref() {
+            content.set_text_content("");
+        }
+        for (_, cached) in self.nodes.drain() {
+            cached.element.remove();
+        }
+        self.resume_content_observer();
+        #[cfg(feature = "web-editable-mirror")]
+        {
+            self.editable_focus = None;
+        }
+        self.published = 0;
+        self.last_fingerprint = 0;
+    }
+
+    /// 暂停语义内容观察，供框架自身同步镜像文本/选区时使用。
+    ///
+    /// `disconnect()` 会丢弃尚未投递的本任务记录；wasm 单线程下暂停窗口内
+    /// 不会插入页面脚本，因此不会漏掉真实外部变更。
+    pub fn pause_content_observer(&self) {
+        let (Some(observer), Some(_)) = (self.content_observer.as_ref(), self.content.as_ref())
+        else {
+            return;
+        };
+        crate::bindings::y901_disconnect_aria_observer(observer);
+    }
+
+    /// 恢复语义内容观察，并把已有写入标记视为框架自身操作。
+    pub fn resume_content_observer(&self) {
+        let (Some(observer), Some(content)) =
+            (self.content_observer.as_ref(), self.content.as_ref())
+        else {
+            return;
+        };
+        crate::bindings::y901_reobserve_aria_content(observer, content);
+        self.content_dirty.set(false);
+    }
+
+    /// Experimental M5-B: current focused mirror node eligible for the single
+    /// editable focus surface, if any.
+    ///
+    /// The returned element is stable because it comes from the reconcile node
+    /// pool. The runtime still owns the decision to move browser focus.
+    #[cfg(feature = "web-editable-mirror")]
+    pub fn editable_focus(&self) -> Option<Element> {
+        self.editable_focus.as_ref().map(clone_element)
+    }
+
+    /// 同指纹帧的超轻量拓扑检查。
+    ///
+    /// 只查询根节点身份与镜像节点总数：正常帧不做 O(n) 属性回读。任一镜像
+    /// 节点被外部删掉/替换而计数不再等于 `published` 时，下一帧会进入稳定
+    /// 节点 reconcile，而不是继续向读屏器暴露残缺树。
+    fn mirror_topology_is_fresh(&self, root: &AriaNode) -> bool {
+        let Some(content) = self.content.as_ref() else {
+            return false;
+        };
+        let root_key = scoped_dom_id(&self.container_id, &dom_id(&root.id));
+        let Some(cached) = self.nodes.get(&root_key) else {
+            return false;
+        };
+        if !cached.element.is_connected()
+            || !cached
+                .element
+                .parent_element()
+                .is_some_and(|parent| parent.is_same_node(content))
+            || cached.element.get_attribute("data-y901-id").as_deref() != Some(root.id.as_str())
+            || cached.element.get_attribute("role").as_deref() != Some(root.role)
+        {
+            return false;
+        }
+        if !content
+            .first_element_child()
+            .is_some_and(|first| first.is_same_node(&cached.element))
+            || cached.element.next_element_sibling().is_some()
+        {
+            return false;
+        }
+        content
+            .query_selector_all(ACTIVATABLE_NODE_SELECTOR)
+            .length() as usize
+            == self.published
     }
 
     fn refresh_fragile_dom(&mut self, doc: &Document) {
@@ -809,6 +1004,12 @@ impl AriaMirror {
         if self.ensure_live_region(doc).is_none() {
             return false;
         }
+        let Some(live_region) = self.live_region.as_ref().map(clone_element) else {
+            return false;
+        };
+        // 容器只允许内容层与 live region 两个直接元素子节点；页面脚本塞进来的
+        // 伪控件会让读屏器看到框架从未发布的语义，必须整层删除。
+        sync_direct_children(&container, &[content, live_region], false);
         // 容器被摘挂或页面替换过整棵子树时，除了恢复节点拓扑，也重装委托
         // click：监听器对象仍在字段里并不等于浏览器仍保留了对它的注册。
         // 同一实例不会因此产生重复监听——赋值前会先 Drop 旧监听并显式
@@ -1109,27 +1310,279 @@ fn scope_idrefs(value: &str, container_id: &str) -> String {
         .join(" ")
 }
 
-fn append_node(doc: &Document, parent: &Element, node: &AriaNode, container_id: &str) -> usize {
-    let el = doc.create_element("div");
-    el.set_attribute("id", &scoped_dom_id(container_id, &dom_id(&node.id)));
-    el.set_attribute("role", node.role);
-    el.set_attribute("data-y901-id", &node.id);
-    for (name, value) in &node.attrs {
-        if IDREF_ATTRS.contains(&name.as_str()) {
-            el.set_attribute(name, &scope_idrefs(value, container_id));
-        } else {
-            el.set_attribute(name, value);
+fn is_reserved_mirror_attr(name: &str) -> bool {
+    matches!(name, "id" | "role" | "data-y901-id")
+}
+
+fn direct_element_children(parent: &Element) -> Vec<Element> {
+    let mut children = Vec::new();
+    let mut current = parent.first_element_child();
+    while let Some(child) = current {
+        current = child.next_element_sibling();
+        children.push(child);
+    }
+    children
+}
+
+fn direct_children_match(parent: &Element, expected: &[Element]) -> bool {
+    let current = direct_element_children(parent);
+    current.len() == expected.len()
+        && current.iter().zip(expected).all(|(current, expected)| {
+            current.is_same_node(expected)
+                && expected
+                    .parent_element()
+                    .is_some_and(|owner| owner.is_same_node(parent))
+        })
+}
+
+/// 只保留 `expected` 中的直接元素，并按期望顺序排列。
+///
+/// 正常的状态-only 语义变化不会触发任何 `appendChild`：顺序已匹配时直接
+/// 返回。只有增删/重排才走移动路径；节点对象仍然保持稳定身份。
+fn remove_foreign_child_nodes(parent: &Element, allow_text: bool) {
+    let mut current = parent.first_child();
+    while let Some(node) = current {
+        let next = node.next_sibling();
+        let keep = match node.node_type() {
+            1 => true,
+            3 => allow_text,
+            _ => false,
+        };
+        if !keep {
+            node.remove();
+        }
+        current = next;
+    }
+}
+
+fn sync_direct_children(parent: &Element, expected: &[Element], allow_text: bool) {
+    remove_foreign_child_nodes(parent, allow_text);
+    let current = direct_element_children(parent);
+    for child in current {
+        if !expected
+            .iter()
+            .any(|expected| expected.is_same_node(&child))
+        {
+            child.remove();
         }
     }
-    // textbox 的可访问值来自文本内容（`aria-valuetext` 对 textbox 无效）。
-    // 这些节点按语义树约定是叶子，先写文本再挂子节点不会丢内容。
-    if !node.text.is_empty() {
-        el.set_text_content(&node.text);
+    if direct_children_match(parent, expected) {
+        return;
     }
-    parent.append_child(&el);
+    // 从尾部向前对齐。只有父节点或“下一个兄弟”不对的节点才移动；插入/删除
+    // 一行不会把后续所有行重新 append 一遍，减少无障碍树抖动。
+    for (index, child) in expected.iter().enumerate().rev() {
+        let parent_matches = child
+            .parent_element()
+            .is_some_and(|owner| owner.is_same_node(parent));
+        match expected.get(index + 1) {
+            Some(next) => {
+                let sibling_matches = child
+                    .next_element_sibling()
+                    .is_some_and(|sibling| sibling.is_same_node(next));
+                if !parent_matches || !sibling_matches {
+                    let _ = parent.insert_before(child, next);
+                }
+            }
+            None => {
+                if !parent_matches || child.next_element_sibling().is_some() {
+                    let _ = parent.append_child(child);
+                }
+            }
+        }
+    }
+}
+
+fn prepare_aria_node(
+    doc: &Document,
+    node: &AriaNode,
+    container_id: &str,
+    nodes: &mut HashMap<String, CachedAriaNode>,
+    desired: &mut HashSet<String>,
+    skip_text_id: Option<&str>,
+) -> Element {
+    let key = scoped_dom_id(container_id, &dom_id(&node.id));
+    desired.insert(key.clone());
+    let (element, previous_attrs, previous_text) = match nodes.get(&key) {
+        Some(cached) => (
+            clone_element(&cached.element),
+            cached.attrs.clone(),
+            cached.text.clone(),
+        ),
+        None => (doc.create_element("div"), Vec::new(), String::new()),
+    };
+    // 同 id 的页面伪造节点不能抢走框架节点。缓存句柄优先；先摘掉抢占者
+    // 的保留 id，再把原节点（以及它承载的属性/监听器）挂回。
+    if let Some(intruder) = doc.get_element_by_id(&key) {
+        if !intruder.is_same_node(&element) {
+            set_or_remove(&intruder, "id", None);
+        }
+    }
+    set_or_remove(&element, "id", Some(key.as_str()));
+    set_or_remove(&element, "role", Some(node.role));
+    set_or_remove(&element, "data-y901-id", Some(node.id.as_str()));
+
+    let mut desired_attrs: Vec<(String, String)> = Vec::new();
+    for (name, value) in &node.attrs {
+        if is_reserved_mirror_attr(name) {
+            continue;
+        }
+        let value = if IDREF_ATTRS.contains(&name.as_str()) {
+            scope_idrefs(value, container_id)
+        } else {
+            value.clone()
+        };
+        if let Some((_, previous)) = desired_attrs
+            .iter_mut()
+            .find(|(previous_name, _)| previous_name == name)
+        {
+            *previous = value;
+        } else {
+            desired_attrs.push((name.clone(), value));
+        }
+    }
+    let desired_names = desired_attrs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<HashSet<_>>();
+    for previous in &previous_attrs {
+        if !desired_names.contains(previous.as_str())
+            && !is_reserved_mirror_attr(previous)
+            && element.get_attribute(previous).is_some()
+        {
+            element.remove_attribute(previous);
+        }
+    }
+    for (name, value) in &desired_attrs {
+        if element.get_attribute(name).as_deref() != Some(value.as_str()) {
+            element.set_attribute(name, value);
+        }
+    }
+    let mut allowed = desired_attrs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    allowed.push_str(" data-y901-id");
+    #[cfg(feature = "web-editable-mirror")]
+    {
+        allowed.push(' ');
+        allowed.push_str(EDITABLE_OWNER_ATTR);
+        // The focused multiline mirror needs `white-space: pre-wrap` so a
+        // text node containing real `\n` keeps hard line breaks. Only the
+        // currently eligible mirror may retain an inline style; all other
+        // mirror nodes still have page-injected styles scrubbed.
+        if skip_text_id == Some(node.id.as_str()) {
+            allowed.push_str(" style");
+            allowed.push(' ');
+            allowed.push_str(crate::editable_mirror::TAIL_SENTINEL_ATTR);
+        }
+    }
+    crate::bindings::y901_scrub_mirror_attrs(&element, &allowed);
+
+    // textbox 的可访问值来自文本内容（`aria-valuetext` 对 textbox 无效）。
+    // 按现有映射文本只出现在叶子；若将来出现“文本 + 子节点”，先写入文本，
+    // 下一阶段会重新挂回期望子节点，不会把子树永久清掉。
+    // The focused editable mirror must not be rewritten during publish: doing
+    // so removes the browser text node and its DOM Range before the runtime can
+    // apply the widget snapshot. Frame-end mirror sync owns text and selection
+    // for this one node.
+    if skip_text_id != Some(node.id.as_str()) {
+        if node.text.is_empty() {
+            let stale_text = if node.children.is_empty() {
+                !previous_text.is_empty() || element.has_child_nodes()
+            } else {
+                !previous_text.is_empty()
+            };
+            if stale_text {
+                element.set_text_content("");
+            }
+        } else {
+            let needs_write = if node.children.is_empty() {
+                element.text_content().as_deref() != Some(node.text.as_str())
+            } else {
+                previous_text != node.text
+            };
+            if needs_write {
+                element.set_text_content(&node.text);
+            }
+        }
+    }
+
+    nodes.insert(
+        key,
+        CachedAriaNode {
+            element: clone_element(&element),
+            attrs: desired_attrs.into_iter().map(|(name, _)| name).collect(),
+            text: node.text.clone(),
+        },
+    );
+    element
+}
+
+fn prepare_aria_subtree(
+    doc: &Document,
+    node: &AriaNode,
+    container_id: &str,
+    nodes: &mut HashMap<String, CachedAriaNode>,
+    desired: &mut HashSet<String>,
+    skip_text_id: Option<&str>,
+) -> usize {
+    prepare_aria_node(doc, node, container_id, nodes, desired, skip_text_id);
     let mut count = 1;
     for child in &node.children {
-        count += append_node(doc, &el, child, container_id);
+        count += prepare_aria_subtree(doc, child, container_id, nodes, desired, skip_text_id);
+    }
+    count
+}
+
+fn sync_aria_children(
+    parent: &Element,
+    node: &AriaNode,
+    container_id: &str,
+    nodes: &HashMap<String, CachedAriaNode>,
+) {
+    let expected = node
+        .children
+        .iter()
+        .filter_map(|child| {
+            nodes
+                .get(&scoped_dom_id(container_id, &dom_id(&child.id)))
+                .map(|cached| clone_element(&cached.element))
+        })
+        .collect::<Vec<_>>();
+    sync_direct_children(parent, &expected, !node.text.is_empty());
+    for (child_node, child_element) in node.children.iter().zip(&expected) {
+        sync_aria_children(child_element, child_node, container_id, nodes);
+    }
+}
+
+fn reconcile_aria_tree(
+    doc: &Document,
+    content: &Element,
+    root: &AriaNode,
+    container_id: &str,
+    nodes: &mut HashMap<String, CachedAriaNode>,
+    skip_text_id: Option<&str>,
+) -> usize {
+    let mut desired = HashSet::new();
+    let count = prepare_aria_subtree(doc, root, container_id, nodes, &mut desired, skip_text_id);
+    let root_element = nodes
+        .get(&scoped_dom_id(container_id, &dom_id(&root.id)))
+        .map(|cached| clone_element(&cached.element))
+        .expect("root prepared before attaching ARIA subtree");
+    sync_direct_children(content, &[clone_element(&root_element)], false);
+    sync_aria_children(&root_element, root, container_id, nodes);
+
+    let stale = nodes
+        .keys()
+        .filter(|key| !desired.contains(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in stale {
+        if let Some(cached) = nodes.remove(&key) {
+            cached.element.remove();
+        }
     }
     count
 }
@@ -1139,6 +1592,31 @@ fn focused_node(node: &AriaNode) -> Option<&AriaNode> {
         return Some(node);
     }
     node.children.iter().find_map(focused_node)
+}
+
+/// M5-B eligibility: one non-sensitive, enabled textbox that can accept a
+/// full-text snapshot through `set_text`.
+///
+/// Password controls never enter this path. Multiline `TextArea` keeps the
+/// same DOM Range protocol but renders the snapshot in a `pre-wrap` single
+/// text node; anything without `set_text` still falls back to the hidden
+/// native proxy.
+#[cfg(feature = "web-editable-mirror")]
+fn editable_mirror_node(root: &AriaNode) -> Option<&AriaNode> {
+    let node = focused_node(root)?;
+    if node.role != "textbox"
+        || node.attr("data-y901-sensitive") == Some("true")
+        || node.attr("aria-disabled") == Some("true")
+        || node.attr("aria-readonly") == Some("true")
+    {
+        return None;
+    }
+    let accepts_text = node.attr("data-y901-actions").is_some_and(|actions| {
+        actions
+            .split_ascii_whitespace()
+            .any(|name| name == "set_text")
+    });
+    accepts_text.then_some(node)
 }
 
 /// 在子树里按 HTML 安全 id 查找节点。
@@ -2041,5 +2519,81 @@ mod tests {
         let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
         assert_eq!(proxy.label.as_deref(), Some("保存"));
         assert_eq!(proxy.description.as_deref(), Some("按钮"));
+    }
+
+    #[cfg(feature = "web-editable-mirror")]
+    #[test]
+    fn editable_mirror_accepts_enabled_single_or_multiline_textbox() {
+        let base = [
+            ("data-y901-focused", "true"),
+            ("data-y901-actions", "click set_text"),
+            ("aria-readonly", "false"),
+        ];
+        assert!(editable_mirror_node(&aria_node("email", "textbox", &base, "admin")).is_some());
+        assert!(editable_mirror_node(&aria_node(
+            "multiline",
+            "textbox",
+            &[
+                ("data-y901-focused", "true"),
+                ("data-y901-actions", "set_text"),
+                ("aria-multiline", "true"),
+            ],
+            "a\nb",
+        ))
+        .is_some());
+
+        for excluded in [
+            aria_node(
+                "secret",
+                "textbox",
+                &[
+                    ("data-y901-focused", "true"),
+                    ("data-y901-actions", "set_text"),
+                    ("data-y901-sensitive", "true"),
+                ],
+                "hidden",
+            ),
+            aria_node(
+                "disabled",
+                "textbox",
+                &[
+                    ("data-y901-focused", "true"),
+                    ("data-y901-actions", "set_text"),
+                    ("aria-disabled", "true"),
+                ],
+                "x",
+            ),
+            aria_node(
+                "readonly",
+                "textbox",
+                &[
+                    ("data-y901-focused", "true"),
+                    ("data-y901-actions", "set_text"),
+                    ("aria-readonly", "true"),
+                ],
+                "x",
+            ),
+            aria_node(
+                "no-set-text",
+                "textbox",
+                &[("data-y901-focused", "true"), ("aria-readonly", "false")],
+                "x",
+            ),
+            aria_node(
+                "button",
+                "button",
+                &[
+                    ("data-y901-focused", "true"),
+                    ("data-y901-actions", "set_text"),
+                ],
+                "x",
+            ),
+        ] {
+            assert!(
+                editable_mirror_node(&excluded).is_none(),
+                "{} 不应进入可编辑镜像",
+                excluded.id
+            );
+        }
     }
 }

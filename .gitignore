@@ -44,6 +44,8 @@ docs/evidence/**/*.pid
 www/pkg/
 # 带 a11y feature 的独立构建（浏览器只验收隐藏 ARIA 镜像时使用）
 www/pkg-a11y/
+# 带 web-editable-mirror feature 的实验构建（M5-B 单行可编辑镜像验收）
+www/pkg-a11y-editable/
 # 带 webgl feature 的独立构建（浏览器验收可选 WebGL2 上屏时使用）
 www/pkg-webgl/
 # 带 shaping feature 的独立构建（Text 2.0 复杂文本验收使用）

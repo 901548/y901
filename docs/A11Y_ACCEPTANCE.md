@@ -1,6 +1,24 @@
 # Y901 无障碍验收清单
 
-> **2026-12-06 更新：Web 真实 NVDA 机器语音验收已通过。**
+> **2026-12-07 更新：Web 真实 NVDA 镜像路径双断言已通过。**
+>
+> `scripts/nvda-web-smoke.ps1 -Mirror` 在真实 NVDA 2026.2 + 真实非 headless
+> Chrome 中打开实验多行镜像页。CDP 键入后 widget、镜像 DOM、AX value 均为
+> `第一行\n第二行nvda镜`；Chrome UIA 对“备注”执行真实 `SetFocus()`，NVDA
+> `speech.speak` 实际出现“备注 / 编辑框 / 多行 … / 镜”；随后只读 CDP
+> 确认无障碍焦点建立后正文未丢，末行 `NVDA_WEB_MIRROR_SMOKE_OK`。默认隐藏代理路径
+> 同日复跑也通过真实 UIA 鼠标点击 + `NVDA+Tab` 读回“当前值：替换 完成”，
+> 末行 `NVDA_WEB_SMOKE_OK`。证据：
+> [`evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log`](evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log)、
+> [`evidence/cross-platform/a11y-nvda-web-2026-12-07.log`](evidence/cross-platform/a11y-nvda-web-2026-12-07.log)。
+>
+> 同日实验镜像另通过真实 Chrome `Ctrl+C` / `Ctrl+V`：单行与多行镜像都只插入
+> 一次外部文本，`Ctrl+Z` / `Ctrl+Y` 由框架撤销栈回写正文、镜像与 AX value；
+> Windows CRLF / CR / U+2028 / U+2029 在剪贴板入口统一为 LF，末行
+> `WEB EDITABLE MIRROR SMOKE: PASS`。证据：
+> [`evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)。
+>
+> **2026-12-06 更新：Web 默认隐藏代理的 NVDA 机器语音验收已通过。**
 >
 > `scripts/nvda-web-smoke.ps1` 启动真实 NVDA 2026.2 与真实非 headless Chrome，
 > 让 Chrome 持有前台焦点，再用现有 CDP 探针驱动 B2 多行 `TextArea` 代理。
@@ -192,13 +210,46 @@ NVDA `speech.speak` 日志：
 `multiline=true`、`focused=true`，以及 `#y901-ime` ↔
 `#y901-ime-multiline` 的往返和选区。
 
+### 可编辑镜像双断言（2026-12-07）
+
+镜像路径使用独立实验产物，默认关闭：
+
+```powershell
+powershell -NoProfile -File scripts/nvda-web-smoke.ps1 -Mirror
+```
+
+脚本自动选择 `www/pkg-a11y-editable`、`textarea-editable.html` 与独立 Chrome
+profile，驱动并断言：
+
+| # | 驱动 | 机器断言 | 实测 |
+|---|---|---|---|
+| 1 | 聚焦“备注”多行镜像，`Ctrl+End` 后键入 `nvda` 与 `镜` | widget、镜像 DOM、Chrome AX value 三方均等于 `第一行\n第二行nvda镜` | PASS |
+| 2 | 隐藏 `<input>` / `<textarea>` 代理 | 两者均 `aria-hidden=true`，AX 焦点不在代理 | PASS |
+| 3 | Chrome UIA 查找 `ControlType.Edit` / 名称“备注”并 `SetFocus()` | `found=true`、`focused=true` | PASS |
+| 4 | NVDA `speech.speak` | 出现“备注”“编辑框”“多行”和键入后的“镜” | PASS |
+| 5 | 只读 CDP `nvda-editable-read` | 焦点建立后 widget、镜像 DOM、AX value 仍一致，末行 `NVDA_WEB_MIRROR_SMOKE_OK` | PASS |
+
+同日默认代理路径复跑：CDP `textarea` 探针后用 UIA `BoundingRectangle` 对
+“备注”执行真实鼠标点击，把 OS 焦点从 Chrome 工具栏送进网页内容；真实
+`NVDA+Tab` 读回“备注 / 编辑框 / 多行 / 当前值：替换 完成”（尾段
+`替换\n`），末行 `NVDA_WEB_SMOKE_OK`。
+
+**边界**：CDP 合成键入本身未稳定产生逐字 speech；镜像播报证据来自键入后
+UIA 真实焦点读回。这里不是 OS 输入法候选窗、Safari/macOS、人耳重音/停顿
+自然度或真人读屏器走查。
+
 **不能据此声称**：
 
 - 人耳主观听感通过；
 - Safari / macOS / VoiceOver 通过；
 - 真实 OS 输入法候选窗已验收；
-- 可编辑 ARIA 镜像已完成。当前可编辑焦点面仍是隐藏原生
-  `<input>` / `<textarea>` 代理，ARIA 镜像仍是只读结构。
+- 可编辑 ARIA 镜像已进入默认发布路径。默认可编辑焦点面仍是隐藏原生
+  `<input>` / `<textarea>` 代理，默认 ARIA 镜像仍是只读结构；只有显式
+  `web-editable-mirror` feature 下的单个非敏感单行 `TextInput` 或多行
+  `TextArea` 已通过 Chrome CDP（含双实例所有权隔离与销毁恢复），Firefox
+  159 / WebKit 27.2 也通过单行/多行 DOM 编辑阶段；真实 NVDA 镜像机器双断言
+  已通过，真实 Chrome 镜像剪贴板与框架撤销/重做也已通过，但跨引擎真实 IME
+  composition、跨引擎真实剪贴板、Safari/macOS 与真人读屏器走查未验。
 
 # 无障碍手工验收清单（10 分钟）
 
@@ -219,7 +270,7 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 |---|---|---|
 | Windows 10/11 | `accesskit_windows`（UIA） | 讲述人：`Win + Ctrl + Enter` |
 | Linux / X11 | `accesskit_unix`（AT-SPI over D-Bus） | Orca：`orca` 或桌面设置里开启 |
-| 浏览器（wasm） | 隐藏 DOM 的 ARIA 镜像 + 隐藏 IME 代理 | 任意浏览器读屏器（**AXTree 与真实 NVDA 机器语音已验；人耳主观听觉未纳入本清单**，见 §5） |
+| 浏览器（wasm） | 隐藏 DOM 的 ARIA 镜像 + 隐藏 IME 代理；实验 `web-editable-mirror` | 任意浏览器读屏器（**AXTree、真实 NVDA 默认代理与实验镜像机器语音均已验；真人走查与人耳主观听觉未纳入本清单**，见 §5） |
 
 启动后应看到标题「Y901 无障碍验收」与若干带标签的控件。
 **控制台会打印一行**说明桥是否启用：没看到 `UIA 桥已启用` / `AT-SPI 桥已启用`
@@ -288,7 +339,7 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 
 - **浏览器 ARIA 镜像**：`scripts/web-smoke.ps1` 已在真实无头 Chrome 中验证隐藏 DOM 与
   `Accessibility.getFullAXTree` 的角色/名字/值、稳定 DOM id、
-  `aria-activedescendant`、IME 桥上的单行/多行非敏感全文/选区代理和只读焦点代理
+  `aria-activedescendant`、IME 桥上的单行/多行非敏感全文/选区代理和默认只读焦点代理
   （`www/a11y.html`）。
   实测表格活动后代是 `idref` 关系，目标 `y901-a11y-history_u23_r0c0` 为 `cell`；
   真实点击“保存”后 AX 焦点为 `button/保存`，描述含“按钮”。
@@ -336,19 +387,40 @@ cargo run -p y901-shell --features a11y --example a11y_demo
   M5-A 已让 textbox 镜像声明 `aria-readonly="false"`、多行节点声明
   `aria-multiline="true"`；真实 Chrome AXTree 断言镜像为 `textbox`、
   `multiline=true`、`readonly=false`、`focused=false`，真实焦点仍在隐藏
-  `#y901-ime-multiline`。这是可编辑**语义**，不是 `contenteditable` 镜像。
+  `#y901-ime-multiline`。这是默认路径的可编辑**语义**，不是 `contenteditable`
+  镜像。显式 `web-editable-mirror` 另行通过真实 Chrome CDP 验证了单个非敏感
+  单行 `TextInput` 或多行 `TextArea` 的
+  `contenteditable="plaintext-only"`、ASCII/Backspace/Unicode/真实
+  composition/全选替换、单行 Enter 禁换行、多行 Enter 单换行、合法 U+200B
+  保留、敏感值零泄漏、DOM 篡改恢复、真实外部 `Ctrl+V` 单次插入与框架
+  `Ctrl+Z` / `Ctrl+Y` 撤销/重做；剪贴板入口把 CRLF / CR / U+2028 / U+2029
+  统一为 LF。双实例页还验证了唯一镜像焦点、owner/文本隔离、right 销毁后 left
+  重新进入并继续输入；证据
+  [`web-smoke-2026-12-07-editable-mirror.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log)、
+  [`web-smoke-2026-12-07-editable-clipboard-undo.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)、
+  [`web-smoke-2026-12-07-default-clipboard-normalize.log`](evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log)、
+  [`web-smoke-2026-12-07-editable-textarea.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log)、
+  [`web-smoke-2026-12-07-full-textarea.log`](evidence/cross-platform/web-smoke-2026-12-07-full-textarea.log)。
+  Firefox 159 / WebKit 27.2 的单/双实例与多行 DOM 编辑阶段也已 PASS
+  （ASCII、Backspace、Unicode `insertText`、Enter 拒绝/多行单换行、全选替换、
+  密码回退、dispose 与 owner/文本隔离）；Playwright 无跨引擎真实 IME
+  composition 原语，该子项 SKIP，真实组字仍由 Chrome/CDP 覆盖。证据
+  [`web-cross-browser-2026-12-07-editable-textarea.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log)。
   Chrome 会把镜像 `div role=textbox` 的 AX value 换行折叠成空格，完整多行正文
   仍以原生 `<textarea>` 代理为准。证据
   [`web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
-  完整角色替换、真正的可编辑镜像与真实 OS 窗口外浮层仍未做；
+  完整角色替换、跨引擎真实 IME composition、跨引擎真实剪贴板与真实 OS 窗口外
+  浮层仍未做；
   Web 仍属 Tier 3，人耳主观听感、Safari/macOS 与真实 OS 输入法候选窗未纳入本清单；
-- **焦点代理边界**：真实焦点始终是隐藏 IME 代理：单行 `<input id="y901-ime">`，
-  多行 `<textarea id="y901-ime-multiline">`。代理只同步当前 Y901 控件的
+- **焦点代理边界**：默认路径真实焦点始终是隐藏 IME 代理：单行 `<input id="y901-ime">`，
+  多行 `<textarea id="y901-ime-multiline">`。显式 `web-editable-mirror` 会把
+  一个合格非敏感单行/多行控件的焦点交给 `contenteditable` 镜像，此时两个
+  原生代理都被隐藏并清空；密码与不兼容焦点仍走原生代理。代理只同步当前 Y901 控件的
   `aria-label` / `aria-description`，**不写原生 value、不改原生 role、不额外
   `element.focus()`**；canvas 与隐藏镜像仍不抢焦点。Web IME B1/B2 另行维护
   非敏感 `TextInput` / `TextArea` 的全文与选区，因此这类字段的原生 AX value
-  等于控件文本；敏感与非文本焦点仍保持空 value。完整角色替换与可编辑 ARIA
-  镜像未做；
+  等于控件文本；敏感与非文本焦点仍保持空 value。Firefox/WebKit 的单行/多行
+  DOM 编辑已验；完整角色替换与跨引擎真实 IME composition 未做；
 - **敏感值出口**：`sensitive=true` 的 textbox 在 ARIA 镜像里只写“敏感内容已隐藏”，
   范围型角色不输出 `aria-valuenow`；焦点代理不读取敏感节点的 text / 数值属性。
   `www/a11y.html` 用真实单行密码 `hunter2` 与多行
@@ -357,7 +429,8 @@ cargo run -p y901-shell --features a11y --example a11y_demo
   `value` / `state("text")` 与命中排版由 6 条控件测试覆盖；
 - **文本光标位置**：ARIA 语义镜像仍不暴露真实光标，输入框只暴露当前值
   （textbox 用文本内容，范围型角色才用 `aria-valuenow` / `aria-valuetext`）；
-  B1/B2 的隐藏 IME DOM 选区是原生输入法接线，不是 ARIA 可编辑镜像；
+  B1/B2 的隐藏 IME DOM 选区是原生输入法接线；实验可编辑镜像使用 DOM Range
+  维护镜像内选区，但尚未把该选区映射成 ARIA 光标语义；
 - **live region 播报调度**：交给读屏器读 `aria-live`，我们不主动控制播报时机；
 - **Windows `active_descendant`**：`accesskit_windows 0.35` 尚未映射该属性。
   Y901 在表格容器的 `description` 中追加“当前单元格：第 N 行，第 M 列”，

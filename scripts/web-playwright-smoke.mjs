@@ -7,6 +7,13 @@
 //   textarea.html    -> multiline IME proxy, append/newline, Ctrl+A replace,
 //                       input/textarea focus switching
 //   multi.html       -> two runtimes on one page with isolated focus/state
+//   a11y-editable.html / multi-editable.html
+//                    -> experimental editable ARIA mirror: DOM focus ownership,
+//                       plaintext-only single/multiline editing, sensitive fallback,
+//                       two-runtime uniqueness and disposal
+//   textarea-editable.html
+//                    -> multiline TextArea editable mirror, trailing-newline
+//                       sentinel and legitimate U+200B preservation
 //   webgl.html       -> optional WebGL2 scene + idle skip + context loss/restore
 //
 // Playwright is an optional local test dependency; the normal Rust gate does
@@ -33,7 +40,13 @@ const browsers = (ARG.get('browsers') ?? 'firefox,webkit')
   .filter(Boolean);
 const outputDir = resolve(ARG.get('output-dir') ?? 'target/web-cross-browser');
 const timeoutMs = Number(ARG.get('timeout-ms') ?? '15000');
+const editableMirrorStage = ARG.get('editable-mirror') !== '0';
+const allowSkip =
+  ARG.get('allow-skip') === '1' ||
+  process.env.Y901_ALLOW_SKIP === '1';
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const uniqueMarker = (prefix) =>
+  `${prefix}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -87,14 +100,19 @@ async function newCheckedPage(browser, name) {
 async function finishPage(checked, screenshotSuffix) {
   const { page, errors, name } = checked;
   try {
-    await page.screenshot({
+    const screenshot = await page.screenshot({
       path: join(outputDir, `${name}-${screenshotSuffix}.png`),
       fullPage: false,
     });
     assert(
+      screenshot.length > 1024,
+      `${name}/${screenshotSuffix} screenshot is empty or truncated (${screenshot.length} bytes)`
+    );
+    assert(
       errors.length === 0,
       `${name} emitted browser errors: ${errors.slice(0, 5).join(' | ')}`
     );
+    return screenshot;
   } finally {
     await page.close();
   }
@@ -308,46 +326,59 @@ async function waitForRendererProbe(page, predicate, label) {
 }
 
 async function canvasStats(page, canvasId) {
-  const stats = await page.evaluate((id) => {
-    const canvas = document.getElementById(id);
-    if (!canvas) return { error: `missing canvas ${id}` };
-    const dpr = window.devicePixelRatio || 1;
-    const expectedWidth = Math.round(canvas.clientWidth * dpr);
-    const expectedHeight = Math.round(canvas.clientHeight * dpr);
-    let context;
-    try {
-      context = canvas.getContext('2d');
-    } catch (error) {
-      return { error: `getContext(2d) threw: ${error}` };
-    }
-    if (!context) return { error: 'canvas has no readable 2D context' };
-    const width = canvas.width;
-    const height = canvas.height;
-    const pixels = context.getImageData(0, 0, width, height).data;
-    let sampled = 0;
-    let nonBackground = 0;
-    for (let offset = 0; offset < pixels.length; offset += 4 * 97) {
-      sampled += 1;
-      const r = pixels[offset];
-      const g = pixels[offset + 1];
-      const b = pixels[offset + 2];
-      if (Math.abs(r - 17) > 5 || Math.abs(g - 17) > 5 || Math.abs(b - 17) > 5) {
-        nonBackground += 1;
+  let stats = null;
+  const deadline = Date.now() + Math.min(timeoutMs, 5000);
+  do {
+    stats = await page.evaluate((id) => {
+      const canvas = document.getElementById(id);
+      if (!canvas) return { error: `missing canvas ${id}` };
+      const dpr = window.devicePixelRatio || 1;
+      const expectedWidth = Math.round(canvas.clientWidth * dpr);
+      const expectedHeight = Math.round(canvas.clientHeight * dpr);
+      let context;
+      try {
+        context = canvas.getContext('2d');
+      } catch (error) {
+        return { error: `getContext(2d) threw: ${error}` };
       }
+      if (!context) return { error: 'canvas has no readable 2D context' };
+      const width = canvas.width;
+      const height = canvas.height;
+      const pixels = context.getImageData(0, 0, width, height).data;
+      let sampled = 0;
+      let nonBackground = 0;
+      for (let offset = 0; offset < pixels.length; offset += 4 * 97) {
+        sampled += 1;
+        const r = pixels[offset];
+        const g = pixels[offset + 1];
+        const b = pixels[offset + 2];
+        if (Math.abs(r - 17) > 5 || Math.abs(g - 17) > 5 || Math.abs(b - 17) > 5) {
+          nonBackground += 1;
+        }
+      }
+      return {
+        width,
+        height,
+        expectedWidth,
+        expectedHeight,
+        clientWidth: canvas.clientWidth,
+        clientHeight: canvas.clientHeight,
+        dpr,
+        sampled,
+        nonBackground,
+        error: '',
+      };
+    }, canvasId);
+    if (
+      !stats.error &&
+      Math.abs(stats.width - stats.expectedWidth) <= 1 &&
+      Math.abs(stats.height - stats.expectedHeight) <= 1 &&
+      stats.nonBackground > 20
+    ) {
+      return stats;
     }
-    return {
-      width,
-      height,
-      expectedWidth,
-      expectedHeight,
-      clientWidth: canvas.clientWidth,
-      clientHeight: canvas.clientHeight,
-      dpr,
-      sampled,
-      nonBackground,
-      error: '',
-    };
-  }, canvasId);
+    await sleep(50);
+  } while (Date.now() < deadline);
   assert(!stats.error, `${canvasId}: ${stats.error}`);
   assert(
     Math.abs(stats.width - stats.expectedWidth) <= 1 &&
@@ -362,19 +393,57 @@ async function canvasStats(page, canvasId) {
   return stats;
 }
 
+async function canvasPixelStats(page, canvasId) {
+  const stats = await page.evaluate((id) => {
+    const source = document.getElementById(id);
+    if (!source) return { error: `missing canvas ${id}` };
+    try {
+      const scratch = document.createElement('canvas');
+      scratch.width = source.width;
+      scratch.height = source.height;
+      const context = scratch.getContext('2d');
+      if (!context) return { error: '2D readback context unavailable' };
+      context.drawImage(source, 0, 0);
+      const pixels = context.getImageData(0, 0, scratch.width, scratch.height).data;
+      let sampled = 0;
+      let nonBackground = 0;
+      for (let offset = 0; offset < pixels.length; offset += 4 * 97) {
+        sampled += 1;
+        if (
+          Math.abs(pixels[offset] - 17) > 5 ||
+          Math.abs(pixels[offset + 1] - 17) > 5 ||
+          Math.abs(pixels[offset + 2] - 17) > 5
+        ) {
+          nonBackground += 1;
+        }
+      }
+      return { sampled, nonBackground, width: scratch.width, height: scratch.height };
+    } catch (error) {
+      return { error: String(error?.message ?? error) };
+    }
+  }, canvasId);
+  assert(!stats.error, `${canvasId} pixel readback failed: ${stats.error}`);
+  assert(
+    stats.nonBackground > 20,
+    `${canvasId} pixel readback looks blank (${stats.nonBackground}/${stats.sampled})`
+  );
+  return stats;
+}
+
 async function clickTreeInput(
   page,
   canvasId,
   tree,
   nodeId = 'user-in',
-  instanceId = null
+  instanceId = null,
+  edgeInset = 4
 ) {
   const node = findNode(tree, nodeId);
   assert(node?.rect, `${nodeId}: missing UI rect`);
   const box = await page.locator(`#${canvasId}`).boundingBox();
   assert(box, `#${canvasId}: missing layout box`);
   const dpr = await page.evaluate(() => window.devicePixelRatio || 1);
-  const x = box.x + (node.rect.x + node.rect.w - 4) / dpr;
+  const x = box.x + (node.rect.x + node.rect.w - edgeInset) / dpr;
   const y = box.y + (node.rect.y + node.rect.h / 2) / dpr;
   await page.mouse.click(x, y);
   await waitForTree(
@@ -404,6 +473,50 @@ async function readFocusSurface(page, containerId, imeId) {
     ({ container, ime }) => {
       const root = document.getElementById(container);
       const imeNode = document.getElementById(ime);
+      const textareaNode = document.getElementById(`${ime}-multiline`);
+      const probeSecrets = ['hunter2', 'multiline-secret-42', 'second-line-9'];
+      const pageSecret = window.y901A11yFormConfig?.sensitiveSecret;
+      if (pageSecret && !probeSecrets.includes(pageSecret)) {
+        probeSecrets.push(pageSecret);
+      }
+      const proxy = (node) => {
+        if (!node) return { exists: false };
+        const value = String(node.value ?? '');
+        return {
+          exists: true,
+          id: node.id || '',
+          type: node.type ?? '',
+          active: document.activeElement === node,
+          ariaHidden: node.getAttribute('aria-hidden') ?? '',
+          label: node.getAttribute('aria-label') ?? '',
+          description: node.getAttribute('aria-description') ?? '',
+          valueLength: value.length,
+          valueEmpty: value === '',
+        };
+      };
+      const scopes = [root, imeNode, textareaNode].filter(Boolean);
+      const leak = {
+        containerText: probeSecrets.some((secret) =>
+          String(root?.textContent ?? '').includes(secret)
+        ),
+        proxyValues: probeSecrets.some((secret) =>
+          scopes.some((node) => String(node.value ?? '').includes(secret))
+        ),
+        attributes: probeSecrets.some((secret) =>
+          scopes.some((node) =>
+            [
+              'aria-label',
+              'aria-description',
+              'aria-roledescription',
+              'aria-valuetext',
+              'data-y901-value',
+              'data-y901-action-args',
+              'value',
+            ].some((name) => String(node.getAttribute(name) ?? '').includes(secret))
+          )
+        ),
+      };
+      leak.any = leak.containerText || leak.proxyValues || leak.attributes;
       const focusedIds = root
         ? [...root.querySelectorAll('[data-y901-focused="true"]')].map(
             (node) => node.id
@@ -414,14 +527,9 @@ async function readFocusSurface(page, containerId, imeId) {
         containerExists: Boolean(root),
         nodeCount: root ? root.querySelectorAll('[aria-hidden], [role]').length : 0,
         focusedIds,
-        ime: imeNode
-          ? {
-              type: imeNode.type ?? '',
-              label: imeNode.getAttribute('aria-label') ?? '',
-              description: imeNode.getAttribute('aria-description') ?? '',
-              role: imeNode.getAttribute('role') ?? '',
-            }
-          : null,
+        ime: proxy(imeNode),
+        textarea: proxy(textareaNode),
+        secretLeak: leak,
       };
     },
     { container: containerId, ime: imeId }
@@ -437,6 +545,189 @@ async function waitForFocusSurface(page, predicate, label, containerId, imeId) {
     await sleep(50);
   }
   throw new Error(`${label} timeout; surface=${JSON.stringify(last)}`);
+}
+
+async function readEditableMirrorState(
+  page,
+  containerId = 'y901-a11y',
+  imeId = 'y901-ime'
+) {
+  return page.evaluate(
+    ({ container, ime }) => {
+      const root = document.getElementById(container);
+      const active = document.activeElement;
+      const isElement = Boolean(active && active.nodeType === 1);
+      const hasTailSentinel = (node) =>
+        Boolean(
+          node &&
+            node.getAttribute('aria-multiline') === 'true' &&
+            node.getAttribute('data-y901-tail-sentinel') === '1'
+        );
+      const visibleText = (node) => {
+        const text = node?.textContent ?? '';
+        return hasTailSentinel(node) && text.endsWith('\u200B')
+          ? text.slice(0, -1)
+          : text;
+      };
+      const owned = Array.from(
+        root?.querySelectorAll('[data-y901-editable-owner]') ?? []
+      ).map((node) => ({
+        id: node.getAttribute('data-y901-id') ?? '',
+        domId: node.id || '',
+        owner: node.getAttribute('data-y901-editable-owner') ?? '',
+        contenteditable: node.getAttribute('contenteditable') ?? '',
+        multiline: node.getAttribute('aria-multiline') ?? '',
+        style: node.getAttribute('style') ?? '',
+        tabindex: node.getAttribute('tabindex') ?? '',
+        tailSentinel: hasTailSentinel(node),
+        text: visibleText(node),
+      }));
+      const contenteditable = Array.from(
+        root?.querySelectorAll('[contenteditable]') ?? []
+      ).map((node) => ({
+        id: node.getAttribute('data-y901-id') ?? '',
+        value: node.getAttribute('contenteditable') ?? '',
+        multiline: node.getAttribute('aria-multiline') ?? '',
+        style: node.getAttribute('style') ?? '',
+      }));
+      const selection = document.getSelection();
+      const stripTailSentinel = hasTailSentinel(active);
+      const offsetOf = (node, offset) => {
+        if (!isElement || !node) return -1;
+        const range = document.createRange();
+        range.selectNodeContents(active);
+        try {
+          range.setEnd(node, offset);
+        } catch {
+          return -1;
+        }
+        const text = range.toString();
+        return stripTailSentinel && text.endsWith('\u200B')
+          ? text.length - 1
+          : text.length;
+      };
+      const proxy = (element) =>
+        element
+          ? {
+              exists: true,
+              id: element.id || '',
+              type: String(element.type || ''),
+              valueLength: String(element.value || '').length,
+              valueEmpty: String(element.value || '') === '',
+              ariaHidden: element.getAttribute('aria-hidden') ?? '',
+              active: document.activeElement === element,
+              insideContainer: Boolean(root?.contains(element)),
+            }
+          : { exists: false };
+      const secret = String(window.y901EditableConfig?.sensitiveSecret ?? '');
+      const sensitiveNodes = [root, document.getElementById(ime), document.getElementById(`${ime}-multiline`)].filter(Boolean);
+      const secretLeak = {
+        configured: secret !== '',
+        containerText:
+          secret !== '' && String(root?.textContent ?? '').includes(secret),
+        proxyValues:
+          secret !== '' &&
+          sensitiveNodes.some((node) => String(node.value ?? '').includes(secret)),
+        attributes:
+          secret !== '' &&
+          sensitiveNodes.some((node) =>
+            [
+              'aria-label',
+              'aria-description',
+              'aria-roledescription',
+              'aria-valuetext',
+              'data-y901-value',
+              'data-y901-action-args',
+              'value',
+            ].some((name) => String(node.getAttribute(name) ?? '').includes(secret))
+          ),
+      };
+      secretLeak.any =
+        secretLeak.containerText || secretLeak.proxyValues || secretLeak.attributes;
+      return {
+        containerExists: Boolean(root),
+        activeTag: isElement ? active.tagName || '' : '',
+        activeId: isElement ? active.id || '' : '',
+        activeRole: isElement ? active.getAttribute('role') ?? '' : '',
+        activeLabel: isElement
+          ? active.getAttribute('aria-label') ?? ''
+          : '',
+        activeY901Id: isElement
+          ? active.getAttribute('data-y901-id') ?? ''
+          : '',
+        activeOwner: isElement
+          ? active.getAttribute('data-y901-editable-owner') ?? ''
+          : '',
+        activeContenteditable: isElement
+          ? active.getAttribute('contenteditable') ?? ''
+          : '',
+        activeMultiline: isElement
+          ? active.getAttribute('aria-multiline') ?? ''
+          : '',
+        activeStyle: isElement ? active.getAttribute('style') ?? '' : '',
+        activeTailSentinel: isElement ? hasTailSentinel(active) : false,
+        activeInsideContainer: Boolean(isElement && root?.contains(active)),
+        activeText: isElement ? visibleText(active) : '',
+        selection: {
+          anchorOffset: selection
+            ? offsetOf(selection.anchorNode, selection.anchorOffset)
+            : -1,
+          focusOffset: selection
+            ? offsetOf(selection.focusNode, selection.focusOffset)
+            : -1,
+          direction: selection?.direction ?? '',
+          collapsed: selection
+            ? selection.anchorNode === selection.focusNode &&
+              selection.anchorOffset === selection.focusOffset
+            : false,
+        },
+        owned,
+        contenteditable,
+        ime: proxy(document.getElementById(ime)),
+        textarea: proxy(document.getElementById(`${ime}-multiline`)),
+        secretLeak,
+      };
+    },
+    { container: containerId, ime: imeId }
+  );
+}
+
+async function waitForEditableMirror(
+  page,
+  predicate,
+  label,
+  containerId = 'y901-a11y',
+  imeId = 'y901-ime'
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readEditableMirrorState(page, containerId, imeId);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${label} timeout; lastError=${lastError || 'none'}; ` +
+      `mirror=${JSON.stringify(last)}`
+  );
+}
+
+function utf16OffsetFromUtf8Byte(text, byteOffset) {
+  let bytes = 0;
+  let offset = 0;
+  for (const ch of text) {
+    if (bytes >= byteOffset) return offset;
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (bytes + size > byteOffset) return offset;
+    bytes += size;
+    offset += ch.length;
+  }
+  return offset;
 }
 
 async function runInteraction(browser, name) {
@@ -537,7 +828,7 @@ async function runInteraction(browser, name) {
     }
   }
 
-  const marker = 'EXTERNAL-901';
+  const marker = uniqueMarker('EXTERNAL');
   await page.evaluate((value) => {
     const external = document.getElementById('external-in');
     external.value = value;
@@ -612,7 +903,13 @@ async function runA11y(browser, name) {
       surface.focusedIds[0] === 'y901-a11y-pass-in' &&
       surface.activeId === 'y901-ime' &&
       surface.ime?.type === 'password' &&
-      surface.ime.description.includes('\u654f\u611f\u5185\u5bb9\u5df2\u9690\u85cf'),
+      surface.ime.description.includes('\u654f\u611f\u5185\u5bb9\u5df2\u9690\u85cf') &&
+      surface.ime.valueEmpty === true &&
+      surface.textarea?.exists === true &&
+      surface.textarea.active === false &&
+      surface.textarea.ariaHidden === 'true' &&
+      surface.textarea.valueEmpty === true &&
+      surface.secretLeak?.any === false,
     'Tab -> password focus + password IME bridge',
     'y901-a11y',
     'y901-ime'
@@ -639,7 +936,13 @@ async function runA11y(browser, name) {
       surface.focusedIds.length === 1 &&
       surface.focusedIds[0] === 'y901-a11y-pass-in' &&
       surface.activeId === 'y901-ime' &&
-      surface.ime?.type === 'password',
+      surface.ime?.type === 'password' &&
+      surface.ime.valueEmpty === true &&
+      surface.textarea?.exists === true &&
+      surface.textarea.active === false &&
+      surface.textarea.ariaHidden === 'true' &&
+      surface.textarea.valueEmpty === true &&
+      surface.secretLeak?.any === false,
     'Shift+Tab -> password focus',
     'y901-a11y',
     'y901-ime'
@@ -729,6 +1032,765 @@ async function runA11y(browser, name) {
     },
   };
   await finishPage(checked, 'a11y');
+  return result;
+}
+
+async function runEditableMirror(browser, name) {
+  const checked = await newCheckedPage(browser, name);
+  const { page } = checked;
+  await openPage(
+    checked,
+    '/a11y-editable.html',
+    'Y901 editable mirror ready',
+    'Y901 editable mirror FAIL',
+    'editable-mirror'
+  );
+  const config = await page.evaluate(() => window.y901EditableConfig ?? null);
+  assert(
+    config?.emailId &&
+      config?.phoneId &&
+      config?.sensitiveId &&
+      config?.emailLabel &&
+      config?.phoneLabel &&
+      config?.sensitiveSecret,
+    `editable mirror config missing: ${JSON.stringify({
+      emailId: Boolean(config?.emailId),
+      phoneId: Boolean(config?.phoneId),
+      sensitiveId: Boolean(config?.sensitiveId),
+      emailLabel: Boolean(config?.emailLabel),
+      phoneLabel: Boolean(config?.phoneLabel),
+      sensitiveSecret: Boolean(config?.sensitiveSecret),
+    })}`
+  );
+  const render = await canvasStats(page, 'y901-canvas');
+  const tree = await waitForTree(
+    page,
+    (next) => {
+      const node = findNode(next, config.emailId);
+      return Boolean(node?.rect && node.rect.w > 0 && node.rect.h > 0);
+    },
+    'editable mirror semantic tree'
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, config.emailId);
+  const emailInitial = await waitForTextInput(
+    page,
+    (state) => state.focused === true,
+    'email TextInput focus',
+    null,
+    config.emailId
+  );
+  const emailMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeInsideContainer &&
+      state.activeY901Id === config.emailId &&
+      state.activeRole === 'textbox' &&
+      state.activeLabel === config.emailLabel &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeOwner !== '' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.ime.exists &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.exists &&
+      state.textarea.active === false &&
+      state.textarea.ariaHidden === 'true' &&
+      state.ime.valueEmpty === true &&
+      state.textarea.valueEmpty === true &&
+      state.secretLeak.any === false,
+    'email editable mirror focus'
+  );
+  assert(
+    emailMirror.activeText === emailInitial.text,
+    `email mirror text mismatch: mirror=${JSON.stringify(
+      emailMirror.activeText
+    )} widget=${JSON.stringify(emailInitial.text)}`
+  );
+
+  await page.keyboard.type('abc');
+  const ascii = await waitForTextInput(
+    page,
+    (state) => state.text === `${emailInitial.text}abc`,
+    'editable mirror ASCII input',
+    null,
+    config.emailId
+  );
+  const asciiMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === ascii.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(ascii.text, ascii.cursor),
+    'editable mirror ASCII sync'
+  );
+
+  await page.keyboard.press('Backspace');
+  const backspaceText = Array.from(ascii.text).slice(0, -1).join('');
+  const backspace = await waitForTextInput(
+    page,
+    (state) => state.text === backspaceText,
+    'editable mirror Backspace',
+    null,
+    config.emailId
+  );
+  const backspaceMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === backspace.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(backspace.text, backspace.cursor),
+    'editable mirror Backspace sync'
+  );
+
+  await page.keyboard.insertText('\u4f60');
+  const unicode = await waitForTextInput(
+    page,
+    (state) => state.text === `${backspace.text}\u4f60`,
+    'editable mirror Unicode insertText',
+    null,
+    config.emailId
+  );
+  const unicodeMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === unicode.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(unicode.text, unicode.cursor),
+    'editable mirror Unicode sync'
+  );
+
+  await page.keyboard.press('Enter');
+  await sleep(250);
+  const enter = await readTextInput(page, null, config.emailId);
+  const enterMirror = await readEditableMirrorState(page);
+  assert(
+    enter.text === unicode.text &&
+      enterMirror.activeText === unicode.text &&
+      !/[\r\n\u2028\u2029]/.test(enterMirror.activeText),
+    `editable mirror accepted a newline: widget=${JSON.stringify(
+      enter.text
+    )} mirror=${JSON.stringify(enterMirror.activeText)}`
+  );
+
+  await page.keyboard.press('Control+A');
+  const selected = await waitForTextInput(
+    page,
+    (state) =>
+      state.anchor === 0 && state.cursor === state.len && state.len > 0,
+    'editable mirror Ctrl+A',
+    null,
+    config.emailId
+  );
+  const selectedMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.selection.anchorOffset === 0 &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(selected.text, selected.len),
+    'editable mirror select-all selection'
+  );
+
+  const replacement = '\u5168\u9009\u66ff\u6362';
+  await page.keyboard.insertText(replacement);
+  const replaced = await waitForTextInput(
+    page,
+    (state) => state.text === replacement,
+    'editable mirror select-all replacement',
+    null,
+    config.emailId
+  );
+  const replacedMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === replaced.text &&
+      state.activeOwner !== '' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    'editable mirror replacement sync'
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, config.phoneId);
+  const phone = await waitForTextInput(
+    page,
+    (state) => state.focused === true,
+    'phone TextInput focus',
+    null,
+    config.phoneId
+  );
+  const phoneMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeInsideContainer &&
+      state.activeY901Id === config.phoneId &&
+      state.activeRole === 'textbox' &&
+      state.activeLabel === config.phoneLabel &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.owned.length === 1 &&
+      state.owned[0].id === config.phoneId &&
+      state.contenteditable.length === 1,
+    'phone editable mirror focus'
+  );
+  assert(
+    phoneMirror.activeText === phone.text &&
+      phoneMirror.activeOwner === emailMirror.activeOwner,
+    `phone mirror mismatch: ${JSON.stringify({
+      mirror: phoneMirror.activeText,
+      widget: phone.text,
+      owner: phoneMirror.activeOwner,
+      emailOwner: emailMirror.activeOwner,
+    })}`
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, config.sensitiveId);
+  const sensitive = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.ime.exists &&
+      state.ime.active === true &&
+      state.ime.type === 'password' &&
+      state.ime.ariaHidden !== 'true' &&
+      state.ime.valueEmpty === true &&
+      state.textarea.exists &&
+      state.textarea.active === false &&
+      state.textarea.ariaHidden === 'true' &&
+      state.textarea.valueEmpty === true &&
+      state.secretLeak.any === false &&
+      state.owned.length === 0 &&
+      state.contenteditable.length === 0,
+    'sensitive password native fallback'
+  );
+  assert(
+    sensitive.secretLeak?.any === false,
+    `sensitive value leaked into the ARIA mirror: ${JSON.stringify(
+      sensitive.secretLeak
+    )}`
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, config.phoneId);
+  const phoneAgain = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeInsideContainer &&
+      state.activeY901Id === config.phoneId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeOwner === phoneMirror.activeOwner &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    'phone mirror after password fallback'
+  );
+  assert(
+    phoneAgain.activeText === phone.text,
+    `phone mirror after fallback changed: ${JSON.stringify(
+      phoneAgain.activeText
+    )} != ${JSON.stringify(phone.text)}`
+  );
+
+  const disposeInvoked = await page.evaluate(() => {
+    if (typeof window.y901Dispose !== 'function') return false;
+    window.y901Dispose();
+    return true;
+  });
+  assert(disposeInvoked, 'editable mirror page did not expose y901Dispose');
+  const disposed = await waitForEditableMirror(
+    page,
+    (state) =>
+      !state.containerExists &&
+      !state.ime.exists &&
+      !state.textarea.exists &&
+      state.owned.length === 0,
+    'editable mirror dispose cleanup'
+  );
+  const canvasStayed = await page.evaluate(
+    () => Boolean(document.getElementById('y901-canvas'))
+  );
+  assert(canvasStayed, 'dispose removed the canvas');
+
+  const result = {
+    canvas: render,
+    email: {
+      role: emailMirror.activeRole,
+      label: emailMirror.activeLabel,
+      owner: emailMirror.activeOwner,
+      initial: emailInitial.text,
+    },
+    ascii: {
+      text: ascii.text,
+      mirrorText: asciiMirror.activeText,
+      focusOffset: asciiMirror.selection.focusOffset,
+    },
+    backspace: {
+      text: backspace.text,
+      mirrorText: backspaceMirror.activeText,
+      focusOffset: backspaceMirror.selection.focusOffset,
+    },
+    unicode: {
+      text: unicode.text,
+      mirrorText: unicodeMirror.activeText,
+      enterText: enterMirror.activeText,
+    },
+    composition: {
+      status: 'SKIP',
+      reason:
+        'Playwright has no cross-engine IME composition primitive; preedit/commit is covered by Chrome/CDP',
+    },
+    selectAll: {
+      anchor: selected.anchor,
+      cursor: selected.cursor,
+      mirrorAnchor: selectedMirror.selection.anchorOffset,
+      mirrorFocus: selectedMirror.selection.focusOffset,
+      text: replaced.text,
+      mirrorText: replacedMirror.activeText,
+    },
+    phone: {
+      text: phone.text,
+      mirrorText: phoneMirror.activeText,
+      owner: phoneMirror.activeOwner,
+      afterFallback: phoneAgain.activeText,
+    },
+    sensitive: {
+      activeId: sensitive.ime.id,
+      type: sensitive.ime.type,
+      proxyValueLength: sensitive.ime.valueLength,
+      proxyValueEmpty: sensitive.ime.valueEmpty,
+      textareaValueLength: sensitive.textarea.valueLength,
+      textareaValueEmpty: sensitive.textarea.valueEmpty,
+      textareaActive: sensitive.textarea.active,
+      textareaAriaHidden: sensitive.textarea.ariaHidden,
+      ownedNodes: sensitive.owned.length,
+      contenteditableNodes: sensitive.contenteditable.length,
+      secretLeak: sensitive.secretLeak,
+    },
+    disposal: {
+      containerExists: disposed.containerExists,
+      imeExists: disposed.ime.exists,
+      textareaExists: disposed.textarea.exists,
+      ownedNodes: disposed.owned.length,
+      canvasStayed,
+    },
+  };
+  await finishPage(checked, 'editable');
+  return result;
+}
+
+async function runEditableTextArea(browser, name) {
+  const checked = await newCheckedPage(browser, name);
+  const { page } = checked;
+  await openPage(
+    checked,
+    '/textarea-editable.html',
+    'Y901 editable textarea ready',
+    'Y901 editable textarea FAIL',
+    'editable-textarea'
+  );
+  const render = await canvasStats(page, 'y901-canvas');
+  const tree = await waitForTree(
+    page,
+    (next) => {
+      const note = findNode(next, 'note-in');
+      const after = findNode(next, 'after-in');
+      return Boolean(
+        note?.rect &&
+          note.rect.w > 0 &&
+          note.rect.h > 0 &&
+          after?.rect &&
+          after.rect.w > 0 &&
+          after.rect.h > 0
+      );
+    },
+    'editable textarea semantic tree'
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, 'note-in');
+  const initial = await waitForTextArea(
+    page,
+    (state) => state.focused === true,
+    'editable textarea initial focus',
+    'note-in'
+  );
+  assert(
+    initial.text === '\u7b2c\u4e00\u884c\n\u7b2c\u4e8c\u884c',
+    `editable textarea initial text mismatch: ${JSON.stringify(initial)}`
+  );
+  const initialMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeInsideContainer &&
+      state.activeY901Id === 'note-in' &&
+      state.activeRole === 'textbox' &&
+      state.activeLabel === '\u5907\u6ce8' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'true' &&
+      /white-space:\s*pre-wrap/.test(state.activeStyle) &&
+      state.activeTailSentinel === false &&
+      state.activeOwner !== '' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.active === false &&
+      state.textarea.ariaHidden === 'true',
+    'editable textarea mirror focus'
+  );
+  assert(
+    initialMirror.activeText === initial.text,
+    `editable textarea mirror mismatch: mirror=${JSON.stringify(
+      initialMirror.activeText
+    )} widget=${JSON.stringify(initial.text)}`
+  );
+
+  await page.keyboard.press('Control+End');
+  const end = await waitForTextArea(
+    page,
+    (state) => state.cursor === state.len && state.len > 0,
+    'editable textarea Ctrl+End',
+    'note-in'
+  );
+  await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(end.text, end.cursor),
+    'editable textarea Ctrl+End selection sync'
+  );
+
+  await page.keyboard.insertText('\u200B');
+  const zeroWidth = await waitForTextArea(
+    page,
+    (state) => state.text === `${end.text}\u200B`,
+    'editable textarea legitimate U+200B',
+    'note-in'
+  );
+  const zeroWidthMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeText === zeroWidth.text &&
+      state.activeTailSentinel === false,
+    'editable textarea legitimate U+200B mirror sync'
+  );
+  await page.keyboard.press('Backspace');
+  const zeroWidthRemoved = await waitForTextArea(
+    page,
+    (state) => state.text === end.text,
+    'editable textarea remove legitimate U+200B',
+    'note-in'
+  );
+  await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeText === zeroWidthRemoved.text &&
+      state.activeTailSentinel === false,
+    'editable textarea remove legitimate U+200B mirror sync'
+  );
+
+  await page.keyboard.type('abc');
+  const ascii = await waitForTextArea(
+    page,
+    (state) => state.text === `${zeroWidthRemoved.text}abc`,
+    'editable textarea ASCII',
+    'note-in'
+  );
+  const asciiMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeText === ascii.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(ascii.text, ascii.cursor),
+    'editable textarea ASCII sync'
+  );
+
+  await page.keyboard.press('Backspace');
+  const backspaceText = Array.from(ascii.text).slice(0, -1).join('');
+  const backspace = await waitForTextArea(
+    page,
+    (state) => state.text === backspaceText,
+    'editable textarea Backspace',
+    'note-in'
+  );
+  await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeText === backspaceText,
+    'editable textarea Backspace sync'
+  );
+  await page.keyboard.type('c');
+  await waitForTextArea(
+    page,
+    (state) => state.text === ascii.text,
+    'editable textarea retype after Backspace',
+    'note-in'
+  );
+
+  await page.keyboard.press('Enter');
+  const expectedEnter = `${ascii.text}\n`;
+  const enter = await waitForTextArea(
+    page,
+    (state) => state.text === expectedEnter && state.cursor === state.len,
+    'editable textarea Enter',
+    'note-in'
+  );
+  const enterMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeText === enter.text &&
+      state.activeTailSentinel === true &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(enter.text, enter.len),
+    'editable textarea Enter sync'
+  );
+  await page.keyboard.type('z');
+  const continued = await waitForTextArea(
+    page,
+    (state) => state.text === `${enter.text}z`,
+    'editable textarea typing after Enter',
+    'note-in'
+  );
+  const continuedMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeText === continued.text &&
+      state.activeTailSentinel === false,
+    'editable textarea typing after Enter sync'
+  );
+
+  await page.keyboard.press('Control+A');
+  const selected = await waitForTextArea(
+    page,
+    (state) =>
+      state.anchor === 0 && state.cursor === state.len && state.len > 0,
+    'editable textarea Ctrl+A',
+    'note-in'
+  );
+  await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.selection.anchorOffset === 0 &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(selected.text, selected.len),
+    'editable textarea select-all sync'
+  );
+  const replacement = '\u66ff\u6362\n\u5b8c\u6210';
+  await page.keyboard.insertText('\u66ff\u6362');
+  await waitForTextArea(
+    page,
+    (state) => state.text === '\u66ff\u6362',
+    'editable textarea replacement prefix',
+    'note-in'
+  );
+  await page.keyboard.press('Enter');
+  await waitForTextArea(
+    page,
+    (state) => state.text === '\u66ff\u6362\n',
+    'editable textarea replacement newline',
+    'note-in'
+  );
+  await page.keyboard.insertText('\u5b8c\u6210');
+  const replaced = await waitForTextArea(
+    page,
+    (state) => state.text === replacement,
+    'editable textarea full replacement',
+    'note-in'
+  );
+  const replacedMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeText === replacement &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.activeTailSentinel === false,
+    'editable textarea replacement sync'
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, 'after-in');
+  const after = await waitForTextInput(
+    page,
+    (state) => state.focused === true,
+    'editable textarea single-line focus',
+    null,
+    'after-in'
+  );
+  const afterMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeInsideContainer &&
+      state.activeY901Id === 'after-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'false' &&
+      state.activeStyle === '' &&
+      state.owned.length === 1 &&
+      state.owned[0].id === 'after-in' &&
+      state.contenteditable.length === 1 &&
+      state.contenteditable[0].id === 'after-in',
+    'editable textarea switch to single-line mirror'
+  );
+  assert(
+    afterMirror.activeText === after.text,
+    `editable textarea single-line mirror mismatch: ${JSON.stringify({
+      mirror: afterMirror.activeText,
+      widget: after.text,
+    })}`
+  );
+  const noteCleaned = await page.evaluate(() => {
+    const node = Array.from(
+      document.getElementById('y901-a11y')?.querySelectorAll('[data-y901-id]') ??
+        []
+    ).find(
+      (candidate) => candidate.getAttribute('data-y901-id') === 'note-in'
+    );
+    return node
+      ? {
+          contenteditable: node.getAttribute('contenteditable'),
+          owner: node.getAttribute('data-y901-editable-owner'),
+          style: node.getAttribute('style'),
+        }
+      : null;
+  });
+  assert(
+    noteCleaned &&
+      noteCleaned.contenteditable === null &&
+      noteCleaned.owner === null &&
+      noteCleaned.style === null,
+    `editable textarea note-in retained editable attrs: ${JSON.stringify(
+      noteCleaned
+    )}`
+  );
+
+  await page.keyboard.press('Enter');
+  await sleep(250);
+  const singleEnter = await readTextInput(page, null, 'after-in');
+  const singleEnterMirror = await readEditableMirrorState(page);
+  assert(
+    singleEnter.text === after.text &&
+      singleEnterMirror.activeText === after.text &&
+      !/[\r\n\u2028\u2029]/.test(singleEnterMirror.activeText),
+    `editable textarea single-line Enter accepted: ${JSON.stringify({
+      widget: singleEnter.text,
+      mirror: singleEnterMirror.activeText,
+    })}`
+  );
+
+  await clickTreeInput(page, 'y901-canvas', tree, 'note-in');
+  const restored = await waitForTextArea(
+    page,
+    (state) => state.focused === true && state.text === replacement,
+    'editable textarea switch back',
+    'note-in'
+  );
+  const restoredMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'note-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'true' &&
+      /white-space:\s*pre-wrap/.test(state.activeStyle) &&
+      state.activeText === replacement &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.activeTailSentinel === false,
+    'editable textarea restore multiline mirror'
+  );
+
+  const disposeInvoked = await page.evaluate(() => {
+    if (typeof window.y901Dispose !== 'function') return false;
+    window.y901Dispose();
+    return true;
+  });
+  assert(
+    disposeInvoked,
+    'editable textarea page did not expose y901Dispose'
+  );
+  const disposed = await waitForEditableMirror(
+    page,
+    (state) =>
+      !state.containerExists &&
+      !state.ime.exists &&
+      !state.textarea.exists &&
+      state.owned.length === 0 &&
+      state.contenteditable.length === 0,
+    'editable textarea dispose cleanup'
+  );
+  const canvasStayed = await page.evaluate(
+    () => Boolean(document.getElementById('y901-canvas'))
+  );
+  assert(canvasStayed, 'editable textarea dispose removed the canvas');
+
+  const result = {
+    canvas: render,
+    initial: {
+      text: initial.text,
+      mirrorText: initialMirror.activeText,
+      style: initialMirror.activeStyle,
+      tailSentinel: initialMirror.activeTailSentinel,
+    },
+    zeroWidth: {
+      text: zeroWidth.text,
+      mirrorText: zeroWidthMirror.activeText,
+      tailSentinel: zeroWidthMirror.activeTailSentinel,
+      removedText: zeroWidthRemoved.text,
+    },
+    ascii: {
+      text: ascii.text,
+      mirrorText: asciiMirror.activeText,
+      cursor: ascii.cursor,
+      backspaceText: backspace.text,
+    },
+    enter: {
+      text: enter.text,
+      mirrorText: enterMirror.activeText,
+      tailSentinel: enterMirror.activeTailSentinel,
+      continuedText: continued.text,
+      continuedMirrorText: continuedMirror.activeText,
+    },
+    composition: {
+      status: 'SKIP',
+      reason:
+        'Playwright has no cross-engine IME composition primitive; textarea preedit/commit remains Chrome/CDP evidence',
+    },
+    selectAll: {
+      anchor: selected.anchor,
+      cursor: selected.cursor,
+      text: replaced.text,
+      mirrorText: replacedMirror.activeText,
+    },
+    singleLine: {
+      text: after.text,
+      mirrorText: afterMirror.activeText,
+      multiline: afterMirror.activeMultiline,
+      style: afterMirror.activeStyle,
+      noteCleaned,
+      enterText: singleEnter.text,
+      enterMirrorText: singleEnterMirror.activeText,
+    },
+    restore: {
+      text: restored.text,
+      mirrorText: restoredMirror.activeText,
+      style: restoredMirror.activeStyle,
+    },
+    disposal: {
+      containerExists: disposed.containerExists,
+      imeExists: disposed.ime.exists,
+      textareaExists: disposed.textarea.exists,
+      ownedNodes: disposed.owned.length,
+      contenteditableNodes: disposed.contenteditable.length,
+      canvasStayed,
+    },
+  };
+  await finishPage(checked, 'editable-textarea');
   return result;
 }
 
@@ -1137,6 +2199,265 @@ async function runMulti(browser, name) {
   return result;
 }
 
+async function runEditableMulti(browser, name) {
+  const checked = await newCheckedPage(browser, name);
+  const { page } = checked;
+  await openPage(
+    checked,
+    '/multi-editable.html',
+    'Y901 multi editable ready',
+    'Y901 multi editable FAIL',
+    'editable-multi'
+  );
+  const ready = await page.evaluate(() => window.y901Multi?.ready === true);
+  assert(ready, 'multi editable page did not report ready');
+
+  const leftTree = await waitForTree(
+    page,
+    (tree) => Boolean(findNode(tree, 'user-in')),
+    'left editable semantic tree',
+    'left'
+  );
+  const rightTree = await waitForTree(
+    page,
+    (tree) => Boolean(findNode(tree, 'user-in')),
+    'right editable semantic tree',
+    'right'
+  );
+  const initialLeft = await waitForMultiText(
+    page,
+    'left',
+    () => true,
+    'left editable initial'
+  );
+  const initialRight = await waitForMultiText(
+    page,
+    'right',
+    () => true,
+    'right editable initial'
+  );
+  const leftCanvas = await canvasStats(page, 'canvas-left');
+  const rightCanvas = await canvasStats(page, 'canvas-right');
+
+  await clickTreeInput(page, 'canvas-left', leftTree, 'user-in', 'left');
+  const leftMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.containerExists &&
+      state.activeInsideContainer &&
+      state.activeY901Id === 'user-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeOwner.includes('left') &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.active === false &&
+      state.textarea.ariaHidden === 'true',
+    'left editable mirror focus',
+    'y901-a11y-left',
+    'y901-ime-left'
+  );
+  assert(
+    leftMirror.activeText === initialLeft.text,
+    `left mirror text mismatch: mirror=${JSON.stringify(
+      leftMirror.activeText
+    )} widget=${JSON.stringify(initialLeft.text)}`
+  );
+  const rightIdle = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.containerExists &&
+      state.owned.length === 0 &&
+      state.contenteditable.length === 0,
+    'right idle while left is focused',
+    'y901-a11y-right',
+    'y901-ime-right'
+  );
+
+  await page.keyboard.type('L');
+  const leftTyped = await waitForMultiText(
+    page,
+    'left',
+    (state) => state.text === `${initialLeft.text}L`,
+    'left editable ASCII input'
+  );
+  await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'user-in' &&
+      state.activeText === leftTyped.text &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    'left editable text sync',
+    'y901-a11y-left',
+    'y901-ime-left'
+  );
+  const rightUntouched = await waitForMultiText(
+    page,
+    'right',
+    (state) => state.text === initialRight.text,
+    'right text isolated from left input'
+  );
+
+  await clickTreeInput(page, 'canvas-right', rightTree, 'user-in', 'right');
+  const rightMirror = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.containerExists &&
+      state.activeInsideContainer &&
+      state.activeY901Id === 'user-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeOwner.includes('right') &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    'right editable mirror focus',
+    'y901-a11y-right',
+    'y901-ime-right'
+  );
+  assert(
+    rightMirror.activeText === initialRight.text,
+    `right mirror text mismatch: mirror=${JSON.stringify(
+      rightMirror.activeText
+    )} widget=${JSON.stringify(initialRight.text)}`
+  );
+  assert(
+    leftMirror.activeOwner !== rightMirror.activeOwner,
+    `left/right editable owners must differ: ${leftMirror.activeOwner}`
+  );
+  const leftIdle = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.owned.length === 0 &&
+      state.contenteditable.length === 0 &&
+      state.activeInsideContainer === false,
+    'left leaves editable surface when right is focused',
+    'y901-a11y-left',
+    'y901-ime-left'
+  );
+
+  await page.keyboard.type('R');
+  const rightTyped = await waitForMultiText(
+    page,
+    'right',
+    (state) => state.text === `${initialRight.text}R`,
+    'right editable ASCII input'
+  );
+  await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'user-in' &&
+      state.activeText === rightTyped.text &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    'right editable text sync',
+    'y901-a11y-right',
+    'y901-ime-right'
+  );
+  const leftStill = await waitForMultiText(
+    page,
+    'left',
+    (state) => state.text === leftTyped.text,
+    'left text isolated from right input'
+  );
+
+  const disposed = await page.evaluate(() =>
+    window.y901Multi.disposeInstance('right')
+  );
+  assert(disposed?.ok, `dispose right failed: ${JSON.stringify(disposed)}`);
+  const rightGone = await waitForEditableMirror(
+    page,
+    (state) =>
+      !state.containerExists && !state.ime.exists && !state.textarea.exists,
+    'right editable runtime dispose',
+    'y901-a11y-right',
+    'y901-ime-right'
+  );
+
+  // 换一个横向落点，避免 TextInput 的 400ms 双击检测把重新进入当成选词。
+  await clickTreeInput(
+    page,
+    'canvas-left',
+    leftTree,
+    'user-in',
+    'left',
+    12
+  );
+  const leftAgain = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeInsideContainer &&
+      state.activeY901Id === 'user-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    'left re-enters editable mirror after right dispose',
+    'y901-a11y-left',
+    'y901-ime-left'
+  );
+  assert(
+    leftAgain.activeText === leftTyped.text,
+    `left mirror changed after right dispose: ${JSON.stringify(
+      leftAgain.activeText
+    )} != ${JSON.stringify(leftTyped.text)}`
+  );
+  await page.keyboard.type('K');
+  const leftFinal = await waitForMultiText(
+    page,
+    'left',
+    (state) => state.text === `${leftTyped.text}K`,
+    'left editable input after right dispose'
+  );
+  await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === 'user-in' &&
+      state.activeText === leftFinal.text &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    'left editable sync after right dispose',
+    'y901-a11y-left',
+    'y901-ime-left'
+  );
+
+  const result = {
+    leftCanvas,
+    rightCanvas,
+    initial: {
+      left: initialLeft.text,
+      right: initialRight.text,
+    },
+    left: {
+      typed: leftTyped.text,
+      mirror: leftMirror.activeText,
+      owner: leftMirror.activeOwner,
+      idleOwned: leftIdle.owned.length,
+      idleContenteditable: leftIdle.contenteditable.length,
+    },
+    right: {
+      typed: rightTyped.text,
+      mirror: rightMirror.activeText,
+      untouchedByLeft: rightUntouched.text,
+      idleOwned: rightIdle.owned.length,
+      idleContenteditable: rightIdle.contenteditable.length,
+      disposed:
+        !rightGone.containerExists && !rightGone.ime.exists,
+    },
+    owners: {
+      left: leftMirror.activeOwner,
+      right: rightMirror.activeOwner,
+      distinct: leftMirror.activeOwner !== rightMirror.activeOwner,
+    },
+    isolation: {
+      leftStill: leftStill.text,
+      leftAgain: leftAgain.activeText,
+      leftFinal: leftFinal.text,
+    },
+  };
+  await finishPage(checked, 'editable-multi');
+  return result;
+}
+
 async function runWebgl(browser, name) {
   const checked = await newCheckedPage(browser, name);
   const { page } = checked;
@@ -1299,6 +2620,7 @@ async function runWebgl(browser, name) {
         `drawn=${changed.gpuDrawnInstances}`
     );
   }
+  const pixels = await canvasPixelStats(page, 'y901-canvas');
 
   const result = {
     status: 'PASS',
@@ -1321,9 +2643,49 @@ async function runWebgl(browser, name) {
     idleUploadDelta: idle.uploadedFrames - ready.uploadedFrames,
     initialValue,
     typedValue: typed.text,
+    pixels,
   };
-  await finishPage(checked, 'webgl-recovered');
+  const screenshot = await finishPage(checked, 'webgl-recovered');
+  assert(
+    screenshot.length > 4096,
+    `WebGL screenshot is unexpectedly small (${screenshot.length} bytes)`
+  );
   return result;
+}
+
+function collectStageSkips(stages) {
+  const skips = [];
+  const add = (stage, reason) => {
+    if (reason) skips.push({ stage, reason });
+  };
+  if (stages.interaction?.clipboardOutbound === 'SKIP') {
+    add(
+      'interaction.clipboard-outbound',
+      stages.interaction.clipboardOutboundReason
+    );
+  }
+  if (stages.editable?.composition?.status === 'SKIP') {
+    add('editable.composition', stages.editable.composition.reason);
+  }
+  if (stages.editableTextarea?.composition?.status === 'SKIP') {
+    add(
+      'editable-textarea.composition',
+      stages.editableTextarea.composition.reason
+    );
+  }
+  if (stages.fullscreen?.status === 'SKIP') {
+    add('fullscreen', stages.fullscreen.reason);
+  }
+  if (stages.fullscreen?.idleCheck === 'SKIP') {
+    add('fullscreen.no-gesture', stages.fullscreen.idleReason);
+  }
+  if (stages.webgl?.status === 'SKIP') {
+    add('webgl', stages.webgl.reason);
+  }
+  if (stages.webgl?.recovery === 'SKIP') {
+    add('webgl.context-recovery', stages.webgl.reason);
+  }
+  return skips;
 }
 
 async function runBrowser(playwright, name) {
@@ -1349,16 +2711,36 @@ async function runBrowser(playwright, name) {
     result.stages.interaction = await runInteraction(browser, name);
     result.stage = 'a11y';
     result.stages.a11y = await runA11y(browser, name);
+    if (editableMirrorStage) {
+      result.stage = 'editable';
+      result.stages.editable = await runEditableMirror(browser, name);
+      result.stage = 'editable-textarea';
+      result.stages.editableTextarea = await runEditableTextArea(
+        browser,
+        name
+      );
+    }
     result.stage = 'textarea';
     result.stages.textarea = await runTextArea(browser, name);
     result.stage = 'fullscreen';
     result.stages.fullscreen = await runFullscreen(browser, name);
     result.stage = 'multi';
     result.stages.multi = await runMulti(browser, name);
+    if (editableMirrorStage) {
+      result.stage = 'editable-multi';
+      result.stages.editableMulti = await runEditableMulti(browser, name);
+    }
     result.stage = 'webgl';
     result.stages.webgl = await runWebgl(browser, name);
 
-    result.status = 'PASS';
+    result.skips = collectStageSkips(result.stages);
+    result.nonRelease = result.skips.length > 0;
+    if (result.skips.length > 0 && !allowSkip) {
+      result.status = 'INCOMPLETE';
+      result.stage = 'skipped';
+    } else {
+      result.status = 'PASS';
+    }
     result.stage = 'done';
   } catch (error) {
     result.error =
@@ -1371,6 +2753,12 @@ async function runBrowser(playwright, name) {
 }
 
 async function summarizeResult(result) {
+  if (result.status === 'INCOMPLETE') {
+    return (
+      `INCOMPLETE skips=${result.skips.map((item) => item.stage).join(',')}` +
+      `${result.nonRelease ? ' (allow-skip)' : ''}`
+    );
+  }
   if (result.status !== 'PASS') {
     return `FAIL stage=${result.stage} error=${result.error.split('\n')[0]}`;
   }
@@ -1379,6 +2767,9 @@ async function summarizeResult(result) {
   const textarea = result.stages.textarea;
   const fullscreen = result.stages.fullscreen;
   const multi = result.stages.multi;
+  const editable = result.stages.editable;
+  const editableTextarea = result.stages.editableTextarea;
+  const editableMulti = result.stages.editableMulti;
   const webgl = result.stages.webgl;
   return (
     `PASS version=${result.version} interaction=${interaction.typed}>${interaction.restored} ` +
@@ -1392,6 +2783,22 @@ async function summarizeResult(result) {
     `${fullscreen.status === 'PASS' ? '/enter+exit' : ''}` +
     `${fullscreen.idleCheck === 'SKIP' ? '(no-gesture:SKIP)' : ''} ` +
     `multi=${multi.leftTyped}/${multi.rightTyped} ` +
+    (editable
+      ? `editable=${editable.ascii.text.length}->` +
+        `${editable.selectAll.text.length}/` +
+        `${editable.sensitive.type} ` +
+        (editableTextarea
+          ? `editableTextarea=${editableTextarea.ascii.text.length}->` +
+            `${editableTextarea.selectAll.text.length}/` +
+            `${editableTextarea.singleLine.multiline}/` +
+            `${editableTextarea.restore.text.length} `
+          : '') +
+        (editableMulti
+          ? `editableMulti=${editableMulti.left.typed}/` +
+            `${editableMulti.right.typed}/` +
+            `owners:${editableMulti.owners.distinct} `
+          : '')
+      : '') +
     `webgl=${webgl.renderer}` +
     `${webgl.gpuFrames ? `/gpu:${webgl.gpuFrames}` : ''}` +
     `${webgl.recovery ? `/recovery:${webgl.recovery}` : ''}`
@@ -1417,6 +2824,27 @@ for (const name of browsers) {
         `${result.stages.textarea.backActiveId} ` +
         `fullscreen=${result.stages.fullscreen.status}` +
         `${result.stages.fullscreen.idleCheck === 'SKIP' ? '(no-gesture:SKIP)' : ''} ` +
+        (result.stages.editable
+          ? `editable=${result.stages.editable.email.role}/` +
+            `${result.stages.editable.ascii.text}/` +
+            `${result.stages.editable.sensitive.type} ` +
+            (result.stages.editableTextarea
+              ? `editableTextarea=` +
+                `${result.stages.editableTextarea.ascii.text.length}/` +
+                `${result.stages.editableTextarea.enter.text.length}/` +
+                `${result.stages.editableTextarea.restore.text.length} ` +
+                `editableTextareaSingle=` +
+                `${result.stages.editableTextarea.singleLine.multiline} ` +
+                `editableTextareaDisposed=` +
+                `${!result.stages.editableTextarea.disposal.containerExists} `
+              : '') +
+            (result.stages.editableMulti
+              ? `editableMultiOwners=` +
+                `${result.stages.editableMulti.owners.distinct} ` +
+                `editableMultiDisposed=` +
+                `${result.stages.editableMulti.right.disposed} `
+              : '')
+          : '') +
       `webglGpuFrames=${result.stages.webgl.gpuFrames ?? 0} ` +
       `webglInstances=${result.stages.webgl.gpuInstances ?? 0} ` +
       `webglBatches=${result.stages.webgl.gpuBatches ?? 0} ` +
@@ -1431,16 +2859,29 @@ for (const name of browsers) {
       );
     }
   }
+  for (const skip of result.skips ?? []) {
+    console.log(
+      `[web-cross-browser] ${name}: SKIP ${skip.stage} - ${skip.reason}`
+    );
+  }
 }
 
-const ok = results.length > 0 && results.every((item) => item.status === 'PASS');
+const failed =
+  results.length === 0 || results.some((item) => item.status === 'FAIL');
+const incomplete = results.some((item) => item.status === 'INCOMPLETE');
+const ok = !failed && !incomplete;
+const releasePass =
+  ok && results.every((item) => item.nonRelease !== true);
 const summary = {
   tool: 'playwright',
   platform: process.platform,
   node: process.version,
   baseUrl,
+  editableMirrorStage,
+  allowSkip,
   browsers: results,
   ok,
+  releasePass,
 };
 await writeFile(
   join(outputDir, 'summary.json'),
@@ -1448,4 +2889,5 @@ await writeFile(
   'utf8'
 );
 console.log(`PLAYWRIGHT_RESULT=${JSON.stringify(summary)}`);
-if (!ok) process.exit(1);
+if (failed) process.exit(1);
+if (incomplete && !allowSkip) process.exit(2);

@@ -1,0 +1,53 @@
+# Web NVDA 镜像机器验收（真实 NVDA + 真实 Chrome + 可编辑镜像）
+# 工具：scripts/nvda-web-smoke.ps1
+# 时间：2026-12-07 12:20:47
+# 耗时：21.1s
+
+## 环境
+NVDA=C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\nvda.exe
+Chrome=C:\Program Files\Google\Chrome\Application\chrome.exe
+config=C:\Users\Lenovo\AppData\Local\Temp\nvda-a11y-config
+page=textarea-editable.html
+mode=nvda-editable-textarea
+bundle=www/pkg-a11y-editable/y901_shell.js
+mirror=True
+profile=F:\Y901\target\chrome-nvda-web-mirror-profile
+
+## 范围与边界
+覆盖：真实 NVDA 进程、真实非 headless Chrome 窗口、实验性 web-editable-mirror 多行 TextArea、CDP ASCII 键入与中文提交、Chrome UIA 对备注的真实 `SetFocus()`、正文 DOM/AX 持久化与 NVDA speech.speak 读回新值。
+边界：CDP 合成键入本身未稳定产生逐字 speech 事件；本验收的播报证据是键入后经 Chrome UIA 对备注执行真实 `SetFocus()` 时，NVDA 对更新值的读回。
+边界：CDP 合成输入不等于真实 OS 输入法候选窗；机器语音事件不等于人耳对重音、停顿、自然度的主观验收；也不是 Safari/macOS 验收。
+边界：语音事件来自 NVDA debug 日志；未使用扬声器回环/ASR。
+
+## CDP 探针
+CDP_RESULT={"id":"note-in","mode":"nvda-editable-textarea","click":{"input":{"id":"note-in","role":"text_input","rect":{"x":30,"y":114,"w":940,"h":200},"focused":false,"label":"备注","value":"第一行\n第二行","description":"","actions":[{"name":"set_text","input":"text"},{"name":"focus","input":"none"}],"props":{"multiline":"true","cursor":"19","anchor":"19","len":"19","wrap":"true","scroll_x":"0.0","lines":"2","focused":"false"},"state":{"text":"第一行\n第二行","multiline":true,"caret":19,"anchor":19},"sensitive":false,"revision":1,"disabled":false,"required":null,"invalid":null,"children":[]},"focusedTree":{"id":"root","role":"panel","rect":{"x":0,"y":0,"w":1000,"h":750},"focused":false,"label":"","value":"","description":"","actions":[],"props":{},"state":null,"sensitive":false,"revision":0,"disabled":false,"required":null,"invalid":null,"children":[{"id":"title","role":"text","rect":{"x":30,"y":30,"w":940,"h":28},"focused":false,"label":"TextArea 多行 IME 代理","value":"TextArea 多行 IME 代理","description":"","actions":[{"name":"set_text","input":"text"},{"name":"set_color","input":"text","arg":"color"}],"props":{},"state":null,"sensitive":false,"revision":0,"disabled":false,"required":null,"invalid":null,"children":[]},{"id":"hint","role":"text","rect":{"x":30,"y":78,"w":940,"h":16},"focused":false,"label":"点击备注框，验证换行、全选替换与单行/多行代理切换","value":"点击备注框，验证换行、全选替换与单行/多行代理切换","description":"","actions":[{"name":"set_text","input":"text"},{"name":"set_color","input":"text","arg":"color"}],"props":{},"state":null,"sensitive":false,"revision":0,"disabled":false,"required":null,"invalid":null,"children":[]},{"id":"note-in","role":"text_input","rect":{"x":30,"y":114,"w":940,"h":200},"focused":true,"label":"备注","value":"第一行\n第二行","description":"","actions":[{"name":"set_text","input":"text"},{"name":"focus","input":"none"}],"props":{"multiline":"true","cursor":"19","anchor":"19","len":"19","wrap":"true","scroll_x":"0.0","lines":"2","focused":"true"},"state":{"text":"第一行\n第二行","multiline":true,"caret":19,"anchor":19},"sensitive":false,"revision":1,"disabled":false,"required":null,"invalid":null,"children":[]},{"id":"after-in","role":"text_input","rect":{"x":30,"y":334,"w":275,"h":40},"focused":false,"label":"切换目标","value":"tail","description":"","actions":[{"name":"set_text","input":"text"},{"name":"focus","input":"none"}],"props":{"multiline":"false","cursor":"4","anchor":"4","len":"4","focused":"false","scroll_x":"0.0"},"state":{"text":"tail","caret":4,"anchor":4},"sensitive":false,"revision":1,"disabled":false,"required":null,"invalid":null,"children":[]}],"popups":[]},"click":{"x":772.8,"y":171.2}},"typed":{"ascii":"nvda","marker":"镜","text":"第一行\n第二行nvda镜","mirrorText":"第一行\n第二行nvda镜","axValue":"第一行\n第二行nvda镜","axDescription":"","mirrorActive":true,"proxyAxFocused":false,"textareaAxFocused":false},"initial":{"text":"第一行\n第二行","mirrorText":"第一行\n第二行","axValue":"第一行\n第二行"},"speechWindowMs":1500}
+
+## UIA 真实焦点 + 只读 CDP
+uiaNote={"found":true,"focused":true,"error":""}
+CDP_RESULT={"id":"note-in","mode":"nvda-editable-read","text":"第一行\n第二行nvda镜","mirrorText":"第一行\n第二行nvda镜","axValue":"第一行\n第二行nvda镜","axName":"备注","axMultiline":true,"mirrorActive":true,"proxyAxFocused":false,"textareaAxFocused":false}
+
+## 镜像双断言
+cdpResult=True
+readbackResult=True
+initialText=True
+widgetChanged=True
+widgetText=True
+mirrorDomText=True
+axValue=True
+uiaFocusEstablished=True
+readbackText=True
+readbackMirrorDomText=True
+readbackAxValue=True
+readbackMirrorFocused=True
+readbackProxyFocusIsolated=True
+mirrorFocused=True
+proxyFocusIsolated=True
+speechMentionsField=True
+speechMentionsTypedMarker=True
+
+## NVDA speech.speak（过滤到 Y901）
+Speaking [CallbackCommand(name=say-all:lineReached), LangChangeCommand ('zh_CN'), '图形', '￼', '\nTextArea 多行 IME 代理\n点击备注框，验证换行、全选替换与单行/多行代理切换\n', CallbackCommand(name=say-all:lineReached), '应用程序', '备注', '编辑框', '第一行 第二行', CallbackCommand(name=say-all:lineReached), 'tail\n', CallbackCommand(name=say-all:lineReached), '￼\n', CallbackCommand(name=say-all:lineReached), '编辑框', '￼']
+Speaking [LangChangeCommand ('zh_CN'), '备注', '编辑框', '多行', CancellableSpeech (still valid), '镜']
+
+## 结果
+NVDA_WEB_MIRROR_SMOKE_OK

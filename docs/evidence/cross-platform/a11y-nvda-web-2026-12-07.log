@@ -1,0 +1,35 @@
+# Web NVDA 机器验收（真实 NVDA + 真实 Chrome 焦点事件）
+# 工具：scripts/nvda-web-smoke.ps1
+# 时间：2026-12-07 12:27:22
+# 耗时：22.0s
+
+## 环境
+NVDA=C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\nvda.exe
+Chrome=C:\Program Files\Google\Chrome\Application\chrome.exe
+config=C:\Users\Lenovo\AppData\Local\Temp\nvda-a11y-config
+page=textarea.html
+mode=textarea
+bundle=www/pkg-a11y/y901_shell.js
+mirror=False
+profile=F:\Y901\target\chrome-nvda-web-profile
+
+## 范围与边界
+覆盖：真实 NVDA 进程、真实非 headless Chrome 窗口、Chrome 焦点事件、Y901 B2 多行 TextArea 代理、CDP 组字/换行/全选替换、UIA 实际鼠标点击与 NVDA+Tab 焦点读回。
+边界：不是人耳对重音、停顿、语音自然度的主观验收；也不是 Safari/macOS 或真实 OS 输入法候选窗验收。
+边界：语音事件来自 NVDA debug 日志；未使用扬声器回环/ASR。
+
+## CDP 探针
+CDP_RESULT={"id":"note-in","rect":{"x":30,"y":114,"w":940,"h":200},"click":{"x":772.8,"y":171.2},"focused":true,"initialText":"第一行\n第二行","initialCursor":19,"initialAnchor":19,"initialProxy":{"type":"textarea","value":"第一行\n第二行","selectionStart":7,"selectionEnd":7,"selectionDirection":"forward","active":true},"initialDom":{"activeId":"y901-ime-multiline","inputHidden":"true","textareaHidden":"","ariaLabel":"备注"},"initialAx":{"found":true,"backendDOMNodeId":11,"ignored":false,"ignoredReasons":[],"role":"textbox","name":"备注","value":"第一行\n第二行","description":"当前值：第一行 第二行","focused":true,"multiline":true,"properties":{"invalid":"false","focusable":true,"focused":true,"editable":"plaintext","settable":true,"multiline":true,"readonly":false,"required":false}},"initialMirrorAx":{"found":true,"backendDOMNodeId":7,"ignored":false,"ignoredReasons":[],"role":"textbox","name":"备注","value":"第一行 第二行","description":"","focused":false,"multiline":true,"properties":{"settable":true,"multiline":true,"readonly":false,"required":false}},"composingText":"第一行\n第二行","composingPreedit":"ni","composingCursor":19,"composingAnchor":19,"composingProxy":{"type":"textarea","value":"第一行\n第二行ni","selectionStart":9,"selectionEnd":9,"selectionDirection":"forward","active":true},"insertedText":"第一行\n第二行你","insertedExpectedText":"第一行\n第二行你","insertedCursor":22,"insertedExpectedCursor":22,"insertedProxy":{"type":"textarea","value":"第一行\n第二行你","selectionStart":8,"selectionEnd":8,"selectionDirection":"forward","active":true},"newlineText":"第一行\n第二行你\n","newlineExpectedText":"第一行\n第二行你\n","newlineCursor":23,"newlineExpectedCursor":23,"newlineProxy":{"type":"textarea","value":"第一行\n第二行你\n","selectionStart":9,"selectionEnd":9,"selectionDirection":"forward","active":true},"selectedProxy":{"type":"textarea","value":"第一行\n第二行你\n","selectionStart":0,"selectionEnd":9,"selectionDirection":"forward","active":true},"replacedText":"替换\n完成","replacedCursor":13,"replacedExpectedCursor":13,"replacedProxy":{"type":"textarea","value":"替换\n完成","selectionStart":5,"selectionEnd":5,"selectionDirection":"forward","active":true},"replacedAx":{"found":true,"backendDOMNodeId":11,"ignored":false,"ignoredReasons":[],"role":"textbox","name":"备注","value":"替换\n完成","description":"当前值：替换 完成","focused":true,"multiline":true,"properties":{"invalid":"false","focusable":true,"focused":true,"editable":"plaintext","settable":true,"multiline":true,"readonly":false,"required":false}},"replacedMirrorAx":{"found":true,"backendDOMNodeId":7,"ignored":false,"ignoredReasons":[],"role":"textbox","name":"备注","value":"替换 完成","description":"","focused":false,"multiline":true,"properties":{"settable":true,"multiline":true,"readonly":false,"required":false}},"afterText":"tail","afterCursorUtf16":4,"afterAnchorUtf16":4,"inputProxy":{"type":"text","value":"tail","selectionStart":4,"selectionEnd":4,"selectionDirection":"forward","active":true},"afterDom":{"activeId":"y901-ime","textareaHidden":"true"},"backText":"替换\n完成","backCursorUtf16":5,"backAnchorUtf16":3,"backProxy":{"type":"textarea","value":"替换\n完成","selectionStart":3,"selectionEnd":5,"selectionDirection":"forward","active":true},"backDom":{"activeId":"y901-ime-multiline","inputHidden":"true"}}
+
+## UIA 实际指针焦点
+uiaClick={"clicked":true,"x":24,"y":886,"error":""}
+
+## 镜像双断言
+不适用（默认隐藏原生代理路径）
+
+## NVDA speech.speak（过滤到 Y901）
+Speaking [CallbackCommand(name=say-all:lineReached), LangChangeCommand ('zh_CN'), '图形', '￼', '\nTextArea 多行 IME 代理\n点击备注框，验证换行、全选替换与单行/多行代理切换\n', CallbackCommand(name=say-all:lineReached), '应用程序', '备注', '编辑框', '第一行 第二行', CallbackCommand(name=say-all:lineReached), 'tail\n', CallbackCommand(name=say-all:lineReached), '￼\n', CallbackCommand(name=say-all:lineReached), '编辑框', '￼']
+Speaking [LangChangeCommand ('zh_CN'), '备注', '编辑框', '多行', '当前值：替换 完成', CancellableSpeech (still valid), '完成 已选择']
+
+## 结果
+NVDA_WEB_SMOKE_OK

@@ -174,6 +174,7 @@ pub fn build_demo_page() -> UiTree {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn build_textarea_demo_page() -> UiTree {
     let theme = Theme::DARK;
+    let clipboard = crate::WidgetClipboard::system();
     let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
     let text_fg = theme.style(Role::TEXT, State::Normal).fg;
     let muted = theme.muted_text_color();
@@ -181,6 +182,7 @@ pub(crate) fn build_textarea_demo_page() -> UiTree {
     let note = TextArea::new("note-in")
         .label("备注")
         .with_text("第一行\n第二行")
+        .with_clipboard(Box::new(clipboard.clone()))
         .flex_item(FlexItem {
             width: Dimension::Flex(1.0),
             height: Dimension::Px(160.0),
@@ -189,6 +191,7 @@ pub(crate) fn build_textarea_demo_page() -> UiTree {
     let after = TextInput::new("after-in")
         .label("切换目标")
         .with_text("tail")
+        .with_clipboard(Box::new(clipboard))
         .flex_item(FlexItem::fixed(220.0, 32.0));
 
     let root = Flex::column("root")
@@ -262,6 +265,7 @@ pub(crate) fn build_a11y_form_demo_page() -> UiTree {
     const SENSITIVE_SECRET: &str = "SENSITIVE_FORM_SECRET_901";
 
     let theme = Theme::DARK;
+    let clipboard = crate::WidgetClipboard::system();
     let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
     let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
     let text_fg = theme.style(Role::TEXT, State::Normal).fg;
@@ -274,6 +278,7 @@ pub(crate) fn build_a11y_form_demo_page() -> UiTree {
         .child(
             TextInput::new("form.email.input")
                 .placeholder("name@example.com")
+                .with_clipboard(Box::new(clipboard.clone()))
                 .widget_style(WidgetStyle::input_field(&theme))
                 .flex_item(FlexItem::fill()),
         );
@@ -283,6 +288,7 @@ pub(crate) fn build_a11y_form_demo_page() -> UiTree {
         .child(
             TextInput::new("form.phone.input")
                 .with_text("13800138000")
+                .with_clipboard(Box::new(clipboard.clone()))
                 .widget_style(WidgetStyle::input_field(&theme))
                 .flex_item(FlexItem::fill()),
         );
@@ -294,6 +300,7 @@ pub(crate) fn build_a11y_form_demo_page() -> UiTree {
             TextInput::new("form.password.input")
                 .password(true)
                 .with_text(SENSITIVE_SECRET)
+                .with_clipboard(Box::new(clipboard))
                 .widget_style(WidgetStyle::input_field(&theme))
                 .flex_item(FlexItem::fill()),
         );

@@ -13,6 +13,7 @@ case, not the framework's identity or default dependency surface.
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
+> [v0.12.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md) ·
 > [v0.11.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md) ·
 > [v0.10.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md) ·
 > [v0.9.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md) ·
@@ -30,12 +31,12 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 
 ## Install
 
-> v0.11.0 is still an unpublished worktree; crates.io currently serves 0.10.0.
-> The snippet below is the intended post-release usage.
+> v0.12.0 is the current source candidate; crates.io serves 0.11.0 until
+> 0.12.0 is published. The snippet below is the intended post-release usage.
 
 ```toml
 [dependencies]
-y901 = "0.11.0"
+y901 = "0.12.0"
 ```
 
 `y901` is the **single entry point**: it re-exports the general-purpose
@@ -43,10 +44,10 @@ implementation crates. Terminal support is an explicit optional extension:
 
 ```toml
 # Option A: enable the facade feature (legacy alias: "extras")
-y901 = { version = "0.11.0", features = ["terminal"] }
+y901 = { version = "0.12.0", features = ["terminal"] }
 
 # Option B: depend on the extension directly
-y901-extras = "0.11.0"
+y901-extras = "0.12.0"
 ```
 
 The default `y901` dependency graph contains **no `y901-extras`, terminal widget,

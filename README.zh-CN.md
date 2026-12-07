@@ -8,22 +8,22 @@ Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型*
 
 ## 安装：只需要一个 crate
 
-> v0.11.0 仍为待发布工作树；crates.io 当前正式版是 0.10.0。
-> 下面片段是发布后的用法。
+> v0.12.0 是当前源码候选；正式上传 crates.io 前，registry 当前版本仍是 0.11.0。
+> 下面片段是 0.12.0 发布后的用法。
 
 ```toml
 [dependencies]
-y901 = "0.11.0"
+y901 = "0.12.0"
 ```
 
 `y901` 是**单一入口**，默认只包含通用 GUI 能力。终端能力是显式可选扩展：
 
 ```toml
 # 方式 A：启用门面 feature（兼容旧名的别名：`extras`）
-y901 = { version = "0.11.0", features = ["terminal"] }
+y901 = { version = "0.12.0", features = ["terminal"] }
 
 # 方式 B：直接依赖扩展 crate
-y901-extras = "0.11.0"
+y901-extras = "0.12.0"
 ```
 
 默认 `y901` 依赖图中**没有** `y901-extras`、终端控件、VT 解析器、PTY、
@@ -217,7 +217,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 2162 passed / 0 failed / 97 ignored（266 个测试目标）
+cargo test --workspace                     # 2165 passed / 0 failed / 97 ignored（266 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
@@ -231,6 +231,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：历史路线图与长期能力方向
 - [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：当前 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）
+- [docs/RELEASE_NOTES_v0.12.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md)：0.12.0 发布说明
 - [docs/RELEASE_NOTES_v0.11.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md)：0.11.0 发布说明
 - [docs/RELEASE_NOTES_v0.10.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.10.0.md)：0.10.0 发布说明
 - [docs/RELEASE_NOTES_v0.9.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.9.0.md)：0.9.0 发布说明

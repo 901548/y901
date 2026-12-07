@@ -287,9 +287,9 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-06 复测）为 2162 项通过、97 项忽略（266 个测试目标）。
-Linux 2026-12-06 记录为 2102 项通过、40 项忽略（266 个测试目标，见 `docs/evidence/linux-numbers.txt`
-与 `docs/evidence/cross-platform/linux-verify-2026-12-06-m5a-fixed.log`）。
+Windows 工作区测试运行记录（2026-12-06 复测）为 2165 项通过、97 项忽略（266 个测试目标）。
+Linux 2026-12-07 当前脏树快照为 2105 项通过、40 项忽略（266 个测试目标，见
+`docs/evidence/linux-numbers.txt` 与 `docs/evidence/cross-platform/linux-verify-2026-12-07.log`）。
 
 绝大多数测试无需窗口/GPU：布局、事件路由、裁剪命中、语义树、`query` 选择器、
 图集打包、revision 语义面哈希都能在 CI 里跑。

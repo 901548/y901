@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-07（Asia/Shanghai）** · `0.11.0` 已发布；crates.io 12/12、docs.rs 12/12、独立 consumer 与 GitHub Release 均已验证。`0.10.0` 是上一版；当前 `main` 只做发布后文档收尾，代码基线以 annotated tag `v0.11.0` 指向的证据提交为准。
+> 最后更新：**2026-12-07（Asia/Shanghai）** · `0.11.0` 是最新已发布版本；当前源码树已完成 `0.12.0` 版本准备，M1–M4 完成，M5 是默认关闭的实验切片。0.12 尚未 tag 或上传 crates.io；本页将在最终门禁通过后作为 0.12.0 交接入口。
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
 > 你就掌握了全部当前情况。
@@ -11,19 +11,22 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | **`0.11.0` 已发布**（候选代码提交 A `5d0e91f`、证据提交 B `60a2be5`、annotated tag object `f2f6e40`、crates.io 12/12）；`0.10.0` 是上一版 | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| 版本 | **`0.11.0` 是最新已发布版本**（候选代码提交 A `5d0e91f`、证据提交 B `60a2be5`、annotated tag object `f2f6e40`、crates.io 12/12）；**当前源码树为 `0.12.0` 候选**，尚未 tag/publish | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| `0.12.0` 版本准备 | workspace version、全部内部 path 依赖 pin、主 `Cargo.lock`、模板 manifest/lock/README 已统一为 **`0.12.0`**；版本一致性门禁已覆盖模板与“path 依赖漏写 version” | [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)、`scripts/check-version-consistency.ps1` |
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据 | `PUBLISH: OK（0.11.0）`；12/12 crate 均为 `max_version=0.11.0` / `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 | [publish](evidence/publish-v0.11.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、[consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log) |
 | 构建产物 / 临时目录 | **只写 `F:\Y901\target*`**：`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份 | `docs/evidence/disk-migration-2026-12-06.log` |
-| Windows 测试 | **2162 passed / 0 failed / 97 ignored / 266 targets**；inventory **230 binaries / 2250 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
-| `--include-ignored` 全量 | **2259 passed / 0 failed / 266 targets**，`INCLUDE_IGNORED=0 SKIPS=0`，marker 不存在 | `docs/evidence/numbers.txt`、`docs/evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log` |
-| Linux（X11 真 X 服务器 + workspace clippy） | **干净树发布证据 PASS（候选 `5d0e91f`）**：最终记录为 **2102 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（real_window **71+2 ignored**；golden **37**；AT-SPI **84+1 doctest**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-06-release.log` |
+| Windows 测试 | **2165 passed / 0 failed / 97 ignored / 266 targets**；inventory **230 binaries / 2253 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
+| `--include-ignored` 全量 | **2262 passed / 0 failed / 266 targets**，`INCLUDE_IGNORED=0 SKIPS=0`，marker 不存在 | `docs/evidence/numbers.txt`、`docs/evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log` |
+| Linux（X11 真 X 服务器 + workspace clippy） | **0.12 候选脏树快照（不可作发布证据）**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=12407c2` / `WORKTREE_DIRTY=74`；将在候选 A 提交后重跑干净树证据 | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
 | 0.11.0 平台证据 | **Windows / Linux / Win32 UIA / cargo-deny 全部 PASS**：Windows 2162/97/266、include-ignored 2259；Linux 2102/40/266（15 步全 0）；Win32 原生弹层 UIA 9/9；`cargo deny check` 使用缓存 advisory 镜像完成，结果为 `advisories ok`。所有平台证据均标 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/numbers.txt`、`linux-numbers.txt`、`a11y-smoke-2026-12-06.log`、`cross-platform/linux-verify-2026-12-06-release.log`、`cargo-deny-online-v0.11.0-2026-12-06.log` |
-| Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS（2026-12-06 B2）**：真实交互、Tab/ARIA、ARIA 节点激活、多行 TextArea 代理追加/换行/全选替换/焦点往返、Fullscreen、多实例，以及 WebGL2 场景丢失/恢复；本次 WebKit 系统剪贴板双向回环也 PASS，但仍是 Windows MiniBrowser，不等于 Safari/macOS 验收 | `docs/evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log`、`web-cross-browser-2026-12-03-tree-aria-final.log` |
+| Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS（2026-12-07 复跑）**：真实交互、Tab/ARIA、ARIA 节点激活、多行 TextArea 代理追加/换行/全选替换/焦点往返、Fullscreen、多实例、实验性可编辑镜像单/双实例与多行 TextArea 阶段，以及 WebGL2 场景丢失/恢复；WebKit 系统剪贴板双向回环 PASS，但仍是 Windows MiniBrowser，不等于 Safari/macOS 验收 | `docs/evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log`、`web-cross-browser-2026-12-07-editable.log`、`web-cross-browser-2026-12-06-ime-b2.log` |
 | Web 完整 Chrome smoke | **M5-A 最终复跑 PASS（2026-12-06）**：日志含完整构建/绑定与全部浏览器阶段，末行 `WEB SMOKE: PASS`。在 B2 多行 TextArea IME / Chrome AXTree 断言基础上，新增镜像 `aria-readonly=false` / `aria-multiline=true` / `focused=false` 与原生代理 `focused=true` 的 AXTree 断言；ARIA 拓扑/内容恢复、同 id IME 抢占拒绝、真实触摸 pointer、文件拖放隐私、Web Tick、Fullscreen、WebGL2、剪贴板降级、开发者调试快照、多实例隔离全部保持 | `docs/evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log`、`web-smoke-2026-12-06-ime-b2-axtree.log`、`web-smoke-2026-12-06-final.log` |
 | Web IME B1 + B2 | **单行与多行非敏感全文/选区代理已接线（2026-12-06，工作树）**：B1 隐藏 `<input>` 维护单行 value + UTF-16 selection；B2 隐藏 `<textarea>` 维护多行全文/选区、组字、换行与全选替换，切焦时先迁焦点再隐藏旧代理。AltGr `admin → admin@`，IME `admin → admin你 → admin你你`（5/5→6/6→7/7）；多行 `第一行\n第二行` 组字 `ni → 你`、换行、`Ctrl+A`、替换 `替换\n完成` 均通过。Chrome AXTree 直接确认多行代理值/`multiline`/焦点；Firefox/WebKit 也通过 DOM 编辑与代理往返。敏感字段与非文本焦点仍不进入全文代理 | `docs/evidence/ime-b2-focused-2026-12-06.log`、`docs/evidence/ime-b2-axtree-2026-12-06.log`、`docs/evidence/cross-platform/web-smoke-2026-12-06-ime-b2-axtree.log`、`docs/evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log` |
 | Web ARIA 文本镜像 M5-A（2026-12-06） | **PASS**：textbox 镜像声明 `aria-readonly=false`、多行声明 `aria-multiline=true`（禁用控件 readonly=true）；真实 Chrome AXTree 同时断言镜像 `textbox/备注/multiline=true/readonly=false/focused=false` 与原生代理 `focused=true`，证明镜像只声明语义、不抢焦点。Chrome 会把镜像 `div role=textbox` 的 AX value 换行折叠为空格，完整正文仍以原生 `<textarea>` 为准。**不是** `contenteditable` 镜像 | `docs/evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log` |
-| Web NVDA 机器语音（2026-12-06） | **PASS（末行 `NVDA_WEB_SMOKE_OK`）**：真实 NVDA 2026.2 + 真实非 headless Chrome，Chrome 持前台焦点；真实 `speech.speak` 日志出现“备注 / 编辑框 / 多行 / 当前值：第一行 第二行你 / 第二行你”“切换目标 / 编辑框 / 当前值：tail / tail”“备注 / 编辑框 / 多行 / 当前值：替换 完成 / 完成 已选择”。CDP 同时保留 AXTree value/`multiline`/`focused` 与 input↔textarea 往返断言。**不是**人耳主观听感、Safari/macOS 或真实 OS 输入法候选窗验收 | `docs/evidence/cross-platform/a11y-nvda-web-2026-12-06.log`、`docs/evidence/cross-platform/a11y-nvda-web-run-2026-12-06.log` |
+| Web ARIA 稳定节点 reconcile（2026-12-07，工作树） | **PASS**：ARIA 镜像改为 scoped DOM id 节点池，语义变化时复用节点、清理旧属性、按需重排/增删，不再清空整棵内容层。真实 Chrome 保存元素对象引用，断言邮箱/表格/行节点在焦点切换、表格选中变化、容器/内容层篡改恢复、单行删除 + 行序颠倒后仍是同一 DOM 对象且顺序复原；旧 `data-y901-focused` 删除、`aria-selected` 转移正确。同指纹帧用根身份 + 节点计数发现单节点丢失。**不启用** `contenteditable`，真实焦点与 IME 协议不变 | `docs/evidence/cross-platform/web-smoke-2026-12-07-aria-reconcile.log` |
+| Web 可编辑 ARIA 镜像 M5-B（2026-12-07，工作树） | **实验 PASS**：feature `web-editable-mirror`（默认关闭）让一个非敏感、启用、未只读、声明 `set_text` 的单行 `TextInput` 或多行 `TextArea` 由 `contenteditable="plaintext-only"` 镜像持有唯一真实焦点；密码和不兼容焦点仍回退隐藏原生代理。真实 Chrome 覆盖单行 ASCII/Backspace/Unicode/真实 composition/Enter 禁换行，多行 Enter 单换行/尾随换行继续输入/composition/全选替换，单/多行镜像切换、合法 U+200B 保留、敏感值零泄漏、DOM 篡改恢复与 `dispose()` 清理；真实外部 `Ctrl+V` 只插入一次，框架 `Ctrl+Z` / `Ctrl+Y` 撤销/重做通过，CRLF/U+2028/U+2029 在剪贴板边界归一化为 LF；Firefox 159 / WebKit 27.2 也通过单/双实例与多行 DOM 编辑阶段（跨引擎真实 IME composition 仍缺）。真实 NVDA 2026.2 对多行镜像完成“键入后正文/AX 变化 + UIA `SetFocus()` 后播报新值”双断言，末行 `NVDA_WEB_MIRROR_SMOKE_OK`。默认 Web smoke 同步复跑 PASS | `docs/evidence/cross-platform/web-smoke-2026-12-07-full-textarea.log`、`web-smoke-2026-12-07-editable-clipboard-undo.log`、`web-cross-browser-2026-12-07-editable-textarea.log`、`web-smoke-2026-12-07-editable-textarea.log`、`a11y-nvda-web-mirror-2026-12-07.log` |
+| Web NVDA 机器语音（2026-12-06 / 2026-12-07） | **PASS**：默认隐藏代理路径末行 `NVDA_WEB_SMOKE_OK`；2026-12-07 用 UIA 实际鼠标点击把 OS 焦点送入网页内容，再以真实 `NVDA+Tab` 读回“备注 / 编辑框 / 多行 / 当前值：替换 完成”（尾段 `替换\n`）。实验镜像 `-Mirror` 路径另经 CDP 键入 `第一行\n第二行nvda镜`、Chrome UIA 对“备注”真实 `SetFocus()`、只读 CDP 回读与 NVDA “镜”播报，末行 `NVDA_WEB_MIRROR_SMOKE_OK`。**不是**人耳主观听感、Safari/macOS 或真实 OS 输入法候选窗验收 | `docs/evidence/cross-platform/a11y-nvda-web-2026-12-07.log`、`a11y-nvda-web-mirror-2026-12-07.log`、`a11y-nvda-web-2026-12-06.log`、`a11y-nvda-web-run-2026-12-06.log` |
 | Web 调试面（2026-12-06 最终树） | **调试专项 PASS**：`debug.html` 的 UI actionTrace（默认关、容量 128、开关/清空）、旧 `hostEvents.trace` 脱敏、`EVENT_SECRET_901` / `COMMAND_SECRET_901` 零泄漏；真实 Chrome CDP 断言 2 条 action、0 payload-like detail；额外字段被“只接受参数”拒绝；模板生命周期 smoke PASS（quit 后 registry=0、rAF 停止、IME 桥删除、canvas 保留） | `docs/evidence/cross-platform/web-debug-action-trace-browser-2026-12-06-strict.log`、`web-smoke-2026-12-06-final.log`、`web-template-smoke-2026-12-06-final.log` |
 | 门禁 `scripts/gate.ps1` | **发布树全量 `GATE OK`**：2162 passed / 0 failed / 97 ignored / 266 targets，inventory 230/2250，clippy 0 warning，像素哈希未变，wasm release artefact 502,069 B，missing_docs 0，rustdoc clean，cargo audit 0 vulnerabilities（7 条允许 warning）；修复了 Web IME 契约的 11 项缺失字段文档。B 上严格 readiness 接受 A 的 HEAD-bound 证据，A..B 无代码路径变化 | `docs/evidence/gate-m5a-2026-12-06-current2.log`、`docs/evidence/cargo-deny-online-v0.11.0-2026-12-06.log`、`docs/evidence/release-readiness-v0.11.0-2026-12-07.log` |
 | 发布就绪（最终 B） | **PASS，无 FAIL / BLOCKED**：fmt、版本一致性、semver、HEAD 绑定数字证据、全量 gate、严格 Web smoke、模板生命周期 smoke、12/12 packaging、cargo deny、semver-checks（基线 `v0.10.0`）、凭据、干净树、annotated tag、UIA/AT-SPI 与 NVDA 机器证据、Linux 15 步验收均通过。仅两项 SKIP：`PrePublish` 模式下的 crates.io 上传检查（随后由真实发布完成）和人耳主观听感 | `docs/evidence/release-readiness-v0.11.0-2026-12-07.log`；较早的 `release-readiness-2026-12-06.log` 仅作历史失败记录 |
@@ -39,7 +42,8 @@
 | 软渲染文字 | sized 整屏：无裁剪 **1.362ms → 0.920ms（−32.5%）**，带裁剪 **1.365ms → 0.924ms（−32.3%）**；shaped **32.880ms → 1.044ms（−96.8%，31.5×）** / **33.525ms → 1.051ms（−96.9%，31.9×）**；单次 shaped 度量 **0.259ms → 0.067µs（约 3,800×）** | `docs/evidence/perf-soft-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-measure-*-single-2026-12-03-runs.log` |
 | Win32 原生弹层 | 实验性首切片：默认窗口内 Overlay 不变；最上层非模态越界浮层使用 owner-owned、不抢焦点、无重复无障碍 HWND 的独立表面，鼠标回灌同一棵树，失焦关闭，失败回退；开启动画一致，真实 `ComboBox` 越界项可点击回写 | `docs/evidence/native-popup-win32-2026-12-03.log` |
 | X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后同时 `GrabPointer` + `GrabKeyboard`，弹层内外鼠标与按键都回灌同一棵树；按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；两路抓取冲突各自按 100ms→2s 退避重试、外部释放后自动恢复，关闭时先释放键盘与指针；主窗口失焦关闭，失败回退窗口内 Overlay；仍无独立键盘焦点与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`、`docs/evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log` |
-| 工作区 / 远端 | 证据提交 B `60a2be5` 已推送 `origin/main`；annotated tag `v0.11.0` 已推送且继续指向 B；发布后只允许追加 `docs/` 收尾提交，不移动 tag | `git log`、`git ls-remote`、`git status`、`git rev-list -n1 v0.11.0` |
+| 工作区 / 远端 | **0.12.0 收口候选树**：本地完成后统一提交并推送；annotated tag `v0.11.0` 继续指向 `60a2be5`。0.12 未创建 tag，也未上传 crates.io | `git log`、`git status`、`git rev-list -n1 v0.11.0` |
+| GitHub CI（2026-12-07） | **运行 `47765946284`（`12407c2`）仍为红**：11/12 job 通过，Windows gate 只有 `web-smoke` 单项失败；`skip.txt.probe` 为故障注入自测预期负例。旧门禁只保留最后 30 行，具体失败项被截断；本机 CI 同环境完整复跑末行 `WEB SMOKE: PASS`。现在门禁会保留完整 `target/web-smoke.log` 并上传 CI artifact。**0.12 推送后必须以新 CI 全绿为准，不能把本机复跑当成远端已修好** | `.github/workflows/ci.yml`、`scripts/gate.ps1`、`target/web-smoke-ci-repro.out.log` |
 
 > **0.11.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
 > consumer 与 GitHub Release 均已验证；严格 readiness 无 FAIL / BLOCKED。
@@ -50,7 +54,13 @@
 > 发布记录见 [CRATES_IO.md](CRATES_IO.md)，最终说明见
 > [RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md)。
 
-> **计数口径**：上方 Windows / `--include-ignored` / Linux 行就是 **0.11.0 发布候选 `5d0e91f`** 的干净树实测值。发布快照为 Windows **2162 passed / 97 ignored / 266 targets**、`--include-ignored` **2259 passed**、Linux **2102 passed / 40 ignored / 266 targets**；见 [`numbers-v0.11.0-release-snapshot.txt`](evidence/numbers-v0.11.0-release-snapshot.txt)。旧 0.11 规划稿里的 1878/243 不再作为 tag 或 crates.io 发布记录。
+> **计数口径**：上方 Windows 与 `--include-ignored` 行跟随当前 0.12 候选树的
+> `numbers.txt`；Linux 行目前仍指向最后一次 **0.11.0 干净树**验证，不能把旧
+> Linux 数字冒充 0.12 新证据。0.11.0 冻结快照为 Windows **2162 passed / 97
+> ignored / 266 targets**、`--include-ignored` **2259 passed**、Linux **2102
+> passed / 40 ignored / 266 targets**；见
+> [`numbers-v0.11.0-release-snapshot.txt`](evidence/numbers-v0.11.0-release-snapshot.txt)。
+> 旧 0.11 规划稿里的 1878/243 不再作为 tag 或 crates.io 发布记录。<!-- counts-exempt -->
 
 > SKIP 留痕：Windows 用 `%TEMP%\y901-test-skips.txt`，X11 用 `target/skip-count.txt`；
 > 完整 `--include-ignored` 轮必须 `SKIP=0`，否则不能作为发布证据。
@@ -82,6 +92,18 @@
 `aria-multiline=true`，并用 Chrome AXTree 证明镜像 `focused=false`、真实焦点
 仍在原生代理；镜像 AX value 的换行会被 Chrome 折叠为空格，完整正文仍以原生
 `<textarea>` 为准。
+2026-12-07 的 M5-B 实验进一步让**一个合格的单行非敏感 `TextInput` 或多行
+`TextArea`** 改由镜像持有唯一焦点：`contenteditable="plaintext-only"`、
+DOM Range → UTF-16 → Y901 UTF-8 grapheme 字节选区，单行拒绝 Enter，多行
+Enter 只产生一个框架换行；真实 composition、全选替换、单/多行切换与 DOM
+篡改恢复均已通过真实 Chrome。多行尾随换行使用带
+`data-y901-tail-sentinel="1"` 标记的 U+200B 哨兵，只剥离生成的那一个，
+用户合法输入的内部或末尾 U+200B 不丢失。密码与不兼容焦点仍回退隐藏原生代理；
+该 feature 默认关闭，不进入发布 wasm 体积矩阵。真实外部 `Ctrl+V` 只插入一次，
+框架 `Ctrl+Z` / `Ctrl+Y` 撤销/重做通过，CRLF/U+2028/U+2029 在剪贴板边界统一为
+LF。Firefox/WebKit 的 DOM 编辑阶段已在 2026-12-07 补齐；真实 NVDA 镜像路径已由
+“正文变化 + 播报”机器双断言验证。跨引擎真实 IME composition、跨引擎真实剪贴板、
+Safari/macOS 与真人读屏器走查仍缺。
 镜像节点还支持由容器委托
 `click` 激活对应的真实控件，`treeitem` 在一次默认激活中额外完成
 `expand` / `collapse`（其他角色不会二次切换），三浏览器均验证命令只发一次且
@@ -150,6 +172,120 @@ Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，�
   `type=password` 单行代理。Firefox/WebKit 的 DOM 编辑与代理切换已验收；真人
   读屏器与真实 OS 输入法候选窗仍未验收。
 
+### 2026-12-07 Web M5-B 镜像粘贴与框架撤销/重做（工作树）
+
+- 真实 `Ctrl+V` 的 `paste` 事件和 `clipboardData` 已到达框架；失败点是实验
+  表单/多行验收页没有给 `TextInput` / `TextArea` 注入
+  `WidgetClipboard::system()`，仍使用 `NullClipboard`。两页现已共享系统剪贴板
+  适配器，单行与多行输入都能从同步 `paste` 缓存插入一次。
+- 多行外部 `text/plain` 在 Windows 上以 CRLF 到达，原先会把 `\r\n` 直接插入
+  控件。`web_clipboard::store_pasted` 现在把 CRLF / CR / U+2028 / U+2029 统一为
+  LF，新增 `paste_normalizes_platform_line_endings` 回归；控件缓冲区继续只使用
+  `\n`。
+- `scripts/web-cdp-probe.mjs` 用页面外临时 textarea + 真实 `Ctrl+C` 种子系统
+  剪贴板，再聚焦镜像发真实 `Ctrl+V`。单行断言
+  `全选替换 → 全选替换PASTE-901 → Ctrl+Z → Ctrl+Y`；多行断言含换行文本只插入
+  一次，镜像 DOM、光标与 Chrome AX value 同步，并完成同一组框架撤销/重做。
+- release 实验 bundle `1,481,906 B`；完整 smoke 末行
+  `WEB EDITABLE MIRROR SMOKE: PASS`，证据
+  [`web-smoke-2026-12-07-editable-clipboard-undo.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)。
+  默认 `scripts/web-smoke.ps1` 同步复跑末行 `WEB SMOKE: PASS`，证据
+  [`web-smoke-2026-12-07-default-clipboard-normalize.log`](evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log)，
+  确认剪贴板换行归一化没有影响隐藏原生代理路径。
+  这是 Chrome/CDP 的真实浏览器剪贴板回环与框架快捷键栈，不是 Firefox/WebKit
+  真实剪贴板、真实 OS 输入法候选窗或真人读屏器走查。
+- 工作树未 commit / tag / push / publish。
+
+### 2026-12-07 Web M5-B 多行 TextArea 与跨浏览器可编辑镜像阶段（工作树）
+
+- `scripts/web-cross-browser.ps1` 默认增建 `web-editable-mirror` 到
+  `www/pkg-a11y-editable`，新增 `-SkipEditableMirror` 与
+  `--editable-mirror=0/1`；`-SkipBuild` 时同时校验实验包。
+- `scripts/web-playwright-smoke.mjs` 新增单实例 `editable` 与双实例
+  `editable-multi` 阶段。单实例断言 `plaintext-only` textbox 焦点、owner、
+  两个原生代理隐藏且 value 为空，覆盖 ASCII、Backspace、Unicode `insertText`、
+  Enter 拒绝换行、Ctrl+A 全选替换、密码回退 `type=password` 零泄漏和
+  `dispose()` 清理。双实例断言同一时刻只有一个可编辑 owner、左右 owner 不同、
+  文本隔离、right 销毁后 left 重新进入并继续输入。
+- 多行阶段打开 `www/textarea-editable.html`：镜像显式写
+  `aria-multiline=true`、`white-space:pre-wrap`，初始 `第一行\n第二行`；
+  覆盖 ASCII、Backspace、Enter 只产生一个换行且新行继续输入、真实
+  composition `ni → 你`、`Ctrl+A` 替换 `替换\n完成`、切到单行
+  `aria-multiline=false` 后 Enter 拒绝、切回多行保持正文与换行、`dispose()`
+  清理。多行尾随换行使用 U+200B caret 哨兵，并用
+  `data-y901-tail-sentinel="1"` 只标记/剥离生成的末尾哨兵；真实 U+200B
+  输入可保留。
+- Firefox **159.0** 与 Playwright WebKit **27.2** 均 PASS；单实例
+  `abc → ab → ab你 → 全选替换`，双实例 `adminL/adminR`、owner
+  `y901-left-1` / `y901-right-2`、right 销毁后 left `adminLK`。多行阶段
+  两端通过 DOM 编辑、Enter 单换行、尾随换行后继续输入、全选替换与恢复。
+- Playwright 没有跨引擎真实 IME composition / 预编辑原语，因此该子项明确
+  `SKIP`，真实组字继续由 Chrome/CDP 的 `Input.imeSetComposition` 覆盖；不能把
+  `insertText` 冒充真实组字。Windows WebKit 仍是 MiniBrowser，不等于
+  Safari/macOS。
+- 证据
+  [`web-cross-browser-2026-12-07-editable-textarea.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log)、
+  [`web-cross-browser-2026-12-07-editable.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)。
+  实验 release wasm 为 `1,479,839 B`；实验产物仍不进入 release budget。
+  工作树未 commit / tag / push / publish。
+
+### 2026-12-07 Web M5-B 单行可编辑镜像基础（工作树）
+
+- 新增 `web-editable-mirror` feature gate（依赖 `a11y`），默认关闭：
+  `y901-backend-web` 增加 `ProxyKind::Mirror` 与
+  `src/editable_mirror.rs`，`y901-shell` 增加
+  `y901_start_a11y_editable()`；独立构建为 `www/pkg-a11y-editable`，
+  不进入 `web-build.ps1` 的默认 release budget。
+- 资格严格限制为：当前焦点是非敏感、启用、未只读、单行、声明 `set_text`
+  的 textbox。进入时镜像写 `contenteditable="plaintext-only"`、
+  `tabindex="-1"`、关闭拼写/自动更正/自动大写，并写
+  `data-y901-editable-owner`；两个隐藏原生代理 `aria-hidden` 且 value 清空。
+  离开时先把焦点迁回对应原生代理（或密码代理），再清理镜像属性。
+- 输入用 DOM Range 读取扁平化 UTF-16 选区，吸附到 Y901 的 UTF-8 grapheme
+  字节边界并形成 `PendingImeEdit`，下一帧交给 `set_text_selection`。框架写回
+  前后暂停/恢复内容 `MutationObserver`；`beforeinput` 拒绝浏览器原生换行插入、
+  `insertFromPaste` / `insertFromDrop`、格式化与浏览器原生 history，保持单行纯
+  文本。纯文本 `Ctrl+V` 由 window `paste` 同步缓存单独接管；真实镜像粘贴与
+  框架撤销/重做已由上方章节补齐。
+- 真实 Chrome：`abc → ab（Backspace）→ ab你（Unicode）→ ab你你（真实
+  composition `ni` 提交“你”）→ 全选替换`；Enter 不产生换行；电话字段仍可
+  镜像聚焦；密码回到 `#y901-ime type=password`、代理 value 为空、镜像/AXTree
+  无明文。同数量克隆替换、纯重排、文本/伪节点/ARIA 属性注入、单节点删除与
+  内容层清空都恢复同一 DOM 节点；`dispose()` 移除镜像属性、ARIA 容器与
+  隐藏 input/textarea。
+- 双实例用 `www/multi-editable.html` + `a11y-editable-multi` 验证：同一时刻
+  只有一个镜像节点带 `contenteditable`，left/right owner token 不同，输入与
+  隐藏代理互不串台；销毁 right 时先断开内容 `MutationObserver` 再拆 DOM，
+  避免排队回调晚于闭包释放，随后 left 可重新聚焦镜像并继续输入。
+- 验证：`cargo test -p y901-backend-web --offline --features a11y`、
+  `--features web-editable-mirror`、clippy `-D warnings`、backend/shell
+  wasm32 feature check、`node --check`、开发与 release 口径
+  `scripts/web-editable-smoke.ps1`（单实例 + 双实例）均 PASS；随后完整
+  `scripts/web-smoke.ps1` 默认隐藏原生代理路径末行 `WEB SMOKE: PASS`。证据
+  [`web-smoke-2026-12-07-editable-mirror.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log)、
+  [`web-smoke-2026-12-07-full.log`](evidence/cross-platform/web-smoke-2026-12-07-full.log)。
+- **边界**：本节记录最初单行切片；多行 `TextArea` 已由上方章节补齐。
+  Chrome/Firefox/WebKit 的 DOM 编辑已验证，但跨引擎真实 IME composition
+  只在 Chrome/CDP 验过；真实 NVDA 镜像机器双断言已由上方 2026-12-07 章节补齐。
+  真实 Chrome 镜像粘贴与框架撤销/重做已由上方章节补齐；人耳听感、镜像内
+  拖放、跨引擎真实剪贴板与真实 OS 输入法候选窗仍未验收。
+  默认发布路径仍是隐藏原生 IME 代理。工作树未 commit / tag / push / publish。
+
+### 2026-12-07 Web ARIA 镜像稳定节点 reconcile（工作树）
+
+- `y901-backend-web::aria` 新增 scoped DOM id → `Element` 节点池。语义指纹
+  变化时只复用/更新节点，删除消失属性与节点，仅在实际重排时移动子节点；
+  live region 继续独立于语义内容。
+- 本节当时只完成稳定节点前置，尚未启用 `contenteditable`；后续 M5-B 单行
+  实验已由上一节接通。默认路径仍使用隐藏原生 `<input>` / `<textarea>` 代理。
+- 真实 Chrome 在 `a11y-form` 中保存节点对象引用并断言：焦点切换、表格选中
+  变化、ARIA 容器/内容层被删除再恢复、删除单个表格行并颠倒行序后，邮箱/
+  表格/行节点仍是同一 DOM 对象，行顺序也恢复；旧 `data-y901-focused` 被删除，
+  `aria-selected` 从 row0 转移到 row1。
+- 验证：Web a11y **155 unit + 9 binding golden**，clippy `-D warnings`、
+  wasm32 a11y check、完整真实 Chrome smoke **PASS**；证据
+  [`web-smoke-2026-12-07-aria-reconcile.log`](evidence/cross-platform/web-smoke-2026-12-07-aria-reconcile.log)。
+
 ### 2026-12-06 Web ARIA 文本镜像可编辑语义（工作树）
 
 - `y901-a11y::aria` 的 `aria_attrs()` 为 `textbox` 输出
@@ -175,6 +311,34 @@ Web 已改为保留帧缓冲：局部脏区先清屏再只重绘相交节点，�
   [`web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
   设计边界见
   [`design/web-editable-a11y-mirror.md`](design/web-editable-a11y-mirror.md)。
+
+### 2026-12-07 Web NVDA 镜像双断言与默认焦点读回（工作树）
+
+- `scripts/web-cdp-probe.mjs` 新增 `nvda-editable-textarea` 与只读
+  `nvda-editable-read`。前者在 `textarea-editable.html` 聚焦“备注”，
+  `Ctrl+End` 后键入 `nvda` 与中文标记 `镜`，返回 widget、镜像 DOM、AX value
+  和隐藏代理焦点状态；后者只读回当前持久化正文。
+- `scripts/nvda-web-smoke.ps1 -Mirror` 自动选择
+  `www/pkg-a11y-editable`、`textarea-editable.html` 与独立 profile。CDP 键入后
+  通过 Chrome UIA 查找 `ControlType.Edit` / 名字“备注”，调用真实
+  `SetFocus()`；PowerShell 同时断言正文变化、镜像 DOM、AX value、UIA
+  `focused=true`、只读 CDP 回读与 `speech.speak` 中的“镜”。
+- 实测 CDP、镜像 DOM、AX value 与只读回读均为
+  `第一行\n第二行nvda镜`；UIA 返回
+  `found=true / focused=true / error=''`；NVDA 实际播报
+  “备注 / 编辑框 / 多行 … / 镜”，末行
+  **`NVDA_WEB_MIRROR_SMOKE_OK`**。
+- 默认路径同时加固：CDP `textarea` 探针后用 UIA
+  `BoundingRectangle` 对“备注”执行一次真实鼠标点击，把 OS 焦点从 Chrome
+  工具栏送进网页内容；再用真实 `NVDA+Tab` 读回
+  “备注 / 编辑框 / 多行 / 当前值：替换 完成”（尾段 `替换\n`），末行
+  **`NVDA_WEB_SMOKE_OK`**。
+- **边界**：CDP 合成键入本身未稳定产生逐字 speech；镜像播报证据是键入后
+  UIA 真实焦点读回。仍不是 OS 输入法候选窗、人耳主观听感、Safari/macOS
+  或真人读屏器走查；实验 feature 仍默认关闭。
+- 证据
+  [`a11y-nvda-web-mirror-2026-12-07.log`](evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log)、
+  [`a11y-nvda-web-2026-12-07.log`](evidence/cross-platform/a11y-nvda-web-2026-12-07.log)。
 
 ### 2026-12-06 Web 真实 NVDA 机器语音验收（工作树）
 
@@ -1616,7 +1780,7 @@ Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已�
 | 文件拖放 | ✅ `WM_DROPFILES` | ❌ | ✅ XDND 四步链路（Enter/Position/Drop/SelectionNotify）+ `XdndLeave` 真窗口集成测试 | ✅ 元数据 e2e（name/size/MIME；浏览器不提供绝对路径） | ❌ |
 | 按键释放 / 长按重复 | ✅ `WM_KEYUP` + bit 30 | ❌ | ✅ `KeyRelease` + pressed bitmap / 真实释放时间识别 repeat | ✅ `keyup` + `KeyboardEvent.repeat` | ❌ |
 | 多窗口 | ✅ `run_many` | ❌ | ✅ `run_many` | ✅ 同页多 canvas / runtime；Web 独立 OS 弹窗仍 ❌ | ❌ |
-| 无障碍 | ✅ UIA + 实机 NVDA 回环/ASR | ❌ | 🟡 AT-SPI（机器可验，**真人听读屏器仍缺**） | 🟡 ARIA 镜像 + 容器委托 click 激活真实控件 + 只读焦点代理 + B1/B2 非敏感单行/多行原生全文代理 + Tab/Shift+Tab 与表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 键盘遍历 + 单/多行敏感值脱敏已过 AXTree；真人读屏器 / 可编辑镜像 / 完整角色替换未做 | ❌ |
+| 无障碍 | ✅ UIA + 实机 NVDA 回环/ASR | ❌ | 🟡 AT-SPI（机器可验，**真人听读屏器仍缺**） | 🟡 ARIA 镜像 + 容器委托 click 激活真实控件 + 只读焦点代理 + B1/B2 非敏感单行/多行原生全文代理 + Tab/Shift+Tab 与表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 键盘遍历 + 单/多行敏感值脱敏已过 AXTree + feature-gated 单行/多行可编辑镜像 Chrome CDP 与 Firefox/WebKit DOM 编辑 PASS + 真实 NVDA 镜像“正文变化 + 播报”机器双断言 PASS；跨引擎真实 IME composition / 真人读屏器走查 / 完整角色替换未做 | ❌ |
 | 弹窗（独立 OS 窗口） | 🟡 实验性原生表面 | ❌ | 🟡 实验性 `override-redirect` 表面 | ❌ | ❌ |
 
 > **2026-12-04 更新**：Win32 与 X11 已各有实验性原生弹层首切片；窗口内 Overlay
@@ -1627,7 +1791,7 @@ Windows 门禁与 Linux 11 步全量复验均已通过。发布说明草稿已�
 
 ---
 
-## 4. 怎么验证（前四条必跑，第⑤条可选）
+## 4. 怎么验证（前四条必跑，第⑤、⑥条可选）
 
 ```powershell
 # 本机磁盘约束：构建和临时产物只能写 F:\Y901\target*
@@ -1653,7 +1817,11 @@ powershell -File scripts/check-release-readiness.ps1    # 期望自动项全 PAS
 powershell -File scripts/check-release-readiness.ps1 -SkipWebSmoke   # 跳过 Web 专项，仅用于非发布检查
 
 # ⑤ 可选跨浏览器（Playwright；不进入 Rust gate）
-powershell -File scripts/web-cross-browser.ps1          # Firefox / WebKit 均 PASS（含 TextArea B2；仍非 Safari 验收）
+powershell -File scripts/web-cross-browser.ps1          # Firefox / WebKit 均 PASS（含 TextArea B2 + 可编辑镜像；仍非 Safari 验收）
+
+# ⑥ 可选真实 NVDA（可见 Chrome + 专用 profile；需本机 NVDA）
+powershell -File scripts/nvda-web-smoke.ps1              # 默认隐藏代理；末行 NVDA_WEB_SMOKE_OK
+powershell -File scripts/nvda-web-smoke.ps1 -Mirror      # 实验镜像；末行 NVDA_WEB_MIRROR_SMOKE_OK
 ```
 
 重出 `www/pkg`（改动 wasm 侧代码之后必须跑，否则画布还是旧逻辑）：
@@ -1726,7 +1894,7 @@ powershell -File scripts/web-build.ps1     # 构建 shell wasm + wasm-bindgen ->
 |---|---|
 | **改 `#[test]` 数量必须同步文档数字** | `scripts/sync-doc-numbers.ps1`（无参=实测并重写 `numbers.txt` + 文档；`-Check`=只校验）。漏了门禁会红，且报错看着像「文档没同步」 |
 | **改测试名/增删测试文件必须刷 inventory** | `powershell -File scripts/check-test-inventory.ps1 -Update`（逐名比对，不是只比总数） |
-| **改手指定的 JS 绑定必须同步 golden** | `crates/y901-backend-web/tests/bindings_golden.rs` 锁 93 个 `js_name` 与 getter/setter/structural 计数；改了要手工更新（**这就是审阅点**） |
+| **改手指定的 JS 绑定必须同步 golden** | `crates/y901-backend-web/tests/bindings_golden.rs` 锁 128 个 `js_name` 与 getter/setter/structural 计数；改了要手工更新（**这就是审阅点**） |
 | wasm-bindgen 外部类型**不实现 `Clone`** | `state.canvas.clone()` 会沿 `Deref` 退化成 `JsValue`（运行时找不到方法）。持有 `JsValue`，用时 `unchecked_ref::<T>()` |
 | **`--dump-dom` 不推进渲染帧** | Chrome 的 dump-dom + virtual-time 下 rAF 与 `ResizeObserver` 都不投递（最小页面实测 `n=0`）。动态尺寸验收必须用真实时间 CDP 探针 |
 | `www/pkg` 是**构建产物**（gitignore） | 改 wasm 侧任何代码后跑 `scripts/web-build.ps1`，否则页面还是旧逻辑 |

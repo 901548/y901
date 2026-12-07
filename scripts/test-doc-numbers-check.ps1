@@ -84,7 +84,6 @@ $cases = @(
     @{ File = 'docs\HANDOFF.md'; Old = "| Windows 测试 | **$passed passed / 0 failed / $ignored ignored / $targets targets**"; New = "| Windows 测试 | **$($passed - 1) passed / 0 failed / $ignored ignored / $targets targets**"; Label = 'HANDOFF 当前 Windows 计数漂移' },
     @{ File = 'docs\HANDOFF.md'; Old = "最终记录为 **$linuxPassed passed / $linuxIgnored ignored / $linuxTargets targets**"; New = "最终记录为 **$($linuxPassed - 1) passed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'HANDOFF 当前 Linux 计数漂移' },
     @{ File = 'docs\PLAN_0.12.0.md'; Old = "``--include-ignored`` $includePassed passed"; New = "``--include-ignored`` $($includePassed - 1) passed"; Label = 'PLAN 当前 include-ignored 计数漂移' },
-    @{ File = 'docs\RELEASE_NOTES_v0.11.0.md'; Old = "当前 main（0.12 M1 混合树；同步自 ``numbers.txt``）：**$passed passed / 0 failed / $ignored ignored / $targets targets**"; New = "当前 main（0.12 M1 混合树；同步自 ``numbers.txt``）：**$($passed - 1) passed / 0 failed / $ignored ignored / $targets targets**"; Label = 'RELEASE_NOTES 当前 main 计数漂移' },
     @{ File = 'docs\RELEASE_NOTES_v0.11.0.md'; Old = "0.11 发布快照（历史）：$snapshotPassed passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; New = "0.11 发布快照（历史）：$($snapshotPassed - 1) passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; Label = '0.11 发布快照被漂移' },
     # 反自伤：这两类"脚本改坏文档"的指纹必须被抓到（A-2）。
     @{ File = 'README.zh-CN.md'; Old = '基线 0xF7455CCE7781A864'; New = "基线 **$passed**xF7455CCE7781A864"; Label = '十六进制基线被当成计数（0x 被吃）' },
@@ -98,10 +97,9 @@ $cases = @(
     # 事故（同步时把 Linux 的 `passed=` 改成了 Windows 的值），而当时 -Check 因为异常值
     # 恰好也落在"允许集合"里而放行 —— 所以必须有一条变异用例钉住"按 Linux 标记切段"的规则。
     #
-    # 锚点**只用代码片段**（`` `passed=<linux 计数>` ``），不写"第二次/第三次复测"这类
-    # 会随文档改写的散文：那种锚点每次改文档就要跟着改，本轮已经因此误报过一次
-    # （gate 报"锚点失效"，看起来像检查器坏了，实际是文档措辞变了）。
-    @{ File = 'docs\STATUS.md'; Old = "``passed=$linuxPassed``"; New = "``passed=$passed``"; Label = 'Linux 段被写入 Windows 计数（混写行切段校验）' }
+    # 锚点必须落在**未标历史**的活跃 Linux 行上；STATUS 顶部的 0.11 快照带
+    # `历史` / `counts-exempt`，会被正确豁免，不能用来验证切段规则。
+    @{ File = 'docs\ACCEPTANCE.md'; Old = "**$linuxPassed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; New = "**$passed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'Linux 段被写入 Windows 计数（混写行切段校验）' }
 )
 
 $failures = 0

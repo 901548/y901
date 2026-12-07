@@ -653,6 +653,37 @@ pub fn y901_start_a11y_form() -> Result<(), JsValue> {
     )
 }
 
+/// **实验性可编辑 ARIA 镜像入口**（feature `web-editable-mirror`）。
+///
+/// 与 `y901_start_a11y_form` 使用同一张表单页：邮箱/电话是非敏感单行输入，
+/// 应进入 `contenteditable` 镜像；敏感密码与多行备注仍必须回到隐藏原生代理。
+#[cfg(feature = "web-editable-mirror")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_editable() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_form_demo_page),
+    )
+}
+
+/// **实验性多行可编辑 ARIA 镜像入口**（feature `web-editable-mirror`）。
+///
+/// 同一页同时提供多行 `TextArea` 与单行 `TextInput`，用于验证多行
+/// `contenteditable="plaintext-only"`、真实换行、全选替换以及单/多行镜像
+/// 焦点切换；敏感字段仍由表单页单独覆盖。
+#[cfg(feature = "web-editable-mirror")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_editable_textarea() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_textarea_demo_page),
+    )
+}
+
 /// **复合集合控件验收入口**：TreeView + ListView 的真实浏览器键盘导航页面。
 ///
 /// `www/collections.html` 用它验证 Tab、方向键、Home/End、ARIA 镜像活动项与

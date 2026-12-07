@@ -73,18 +73,25 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "HTMLTextAreaElement",
     "HtmlCanvasElement",
     "ImageData",
+    "InputEvent",
     "KeyboardEvent",
     "MouseEvent",
     "Navigator",
+    "Node",
+    "NodeList",
     "PointerEvent",
     "Promise",
+    "Range",
     "ResizeObserver",
+    "Selection",
     "Uint8ClampedArray",
     "UserActivation",
     "WheelEvent",
     "activeElement",
     "addEventListener",
     "altKey",
+    "anchorNode",
+    "anchorOffset",
     "appendChild",
     "cancelAnimationFrame",
     "catch",
@@ -95,8 +102,10 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "clipboardData",
     "closest",
     "console.log",
+    "contains",
     "createElement",
     "createImageData",
+    "createRange",
     "ctrlKey",
     "dataTransfer",
     "deltaMode",
@@ -106,6 +115,10 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "execCommand",
     "exitFullscreen",
     "files",
+    "firstChild",
+    "firstElementChild",
+    "focusNode",
+    "focusOffset",
     "fullscreenElement",
     "fullscreenEnabled",
     "getAttribute",
@@ -115,7 +128,10 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "getModifierState",
     "getPropertyPriority",
     "getPropertyValue",
+    "getSelection",
     "hasChildNodes",
+    "inputType",
+    "insertBefore",
     "isActive",
     "isComposing",
     "isConnected",
@@ -125,6 +141,9 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "metaKey",
     "name",
     "navigator",
+    "nextElementSibling",
+    "nextSibling",
+    "nodeType",
     "observe",
     "offsetX",
     "offsetY",
@@ -133,6 +152,7 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "pointerId",
     "preventDefault",
     "putImageData",
+    "querySelectorAll",
     "releasePointerCapture",
     "remove",
     "removeAttribute",
@@ -140,21 +160,26 @@ const EXPECTED_JS_NAMES: &[&str] = &[
     "repeat",
     "requestAnimationFrame",
     "requestFullscreen",
+    "selectNodeContents",
     "selectionDirection",
     "selectionEnd",
     "selectionStart",
     "set",
     "setAttribute",
+    "setBaseAndExtent",
     "setData",
+    "setEnd",
     "setPointerCapture",
     "setProperty",
     "setSelectionRange",
+    "setStart",
     "shiftKey",
     "size",
     "style",
     "tagName",
     "target",
     "textContent",
+    "toString",
     "type",
     "userActivation",
     "window",
@@ -207,17 +232,17 @@ fn binding_attribute_counts_are_stable() {
             .filter(|l| l.contains(pat))
             .count()
     }
-    assert_eq!(count("method, getter"), 60, "getter 数量变了");
+    assert_eq!(count("method, getter"), 72, "getter 数量变了");
     assert_eq!(count("method, setter"), 5, "setter 数量变了");
     assert_eq!(count("constructor"), 3, "constructor 数量变了");
     // 注意：`JsObject::set_prop` 与 `Uint8ClampedArray::set_index` 已删除，
     // 所以 indexing_setter 现在为 0（若未来重新引入，这里会提醒你更新）。
     assert_eq!(count("indexing_setter"), 0, "indexing_setter 数量变了");
-    // 9 = appendChild / remove / textContent(setter) / isSameNode
+    // 10 = appendChild / insertBefore / remove / textContent(setter) / isSameNode
     //     + 2 个 window 级监听目标
     //     + `navigator.clipboard` / `navigator.userActivation`（原型上的 getter）
     //     + `Event.target`（委托 click 先按 JsValue 取，再显式确认元素类型）。
-    assert_eq!(count("structural"), 9, "structural 数量变了");
+    assert_eq!(count("structural"), 10, "structural 数量变了");
     // setProperty 有两个重载（带 priority / 不带），都要保留。
     assert_eq!(
         count("js_name = \"setProperty\""),
@@ -254,6 +279,10 @@ fn dom_type_names_are_pinned() {
         "MouseEvent",
         "WheelEvent",
         "CompositionEvent",
+        "InputEvent",
+        "Node",
+        "Range",
+        "Selection",
         "EventTarget",
         "Element",
         "Document",

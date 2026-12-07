@@ -17,6 +17,41 @@ function Fail($msg) {
     $script:failures++
 }
 
+function Test-InternalPathDeps {
+    param(
+        [string]$Text,
+        [string]$Rel
+    )
+
+    # 内部 path 依赖用行内表时，version 是发布必需字段；漏写会让
+    # `cargo package` 才报错，所以这里直接失败。
+    foreach ($dep in [regex]::Matches($Text, '(?m)^\s*(y901(?:-[\w-]+)?)\s*=\s*\{([^}]*)\}')) {
+        $name = $dep.Groups[1].Value
+        $body = $dep.Groups[2].Value
+        if ($body -notmatch '(?m)\bpath\s*=\s*"') { continue }
+        $ver = [regex]::Match($body, '(?m)\bversion\s*=\s*"([^"]+)"')
+        if (-not $ver.Success) {
+            Fail "${Rel}: 内部依赖 $name 是 path 依赖但漏写 version"
+        } elseif ($ver.Groups[1].Value -ne $version) {
+            Fail "${Rel}: 内部依赖 $name 约束为 $($ver.Groups[1].Value)，应为 $version"
+        }
+    }
+
+    # 独立依赖表（例如 `[dependencies.y901-shell]`）不能用上面的行内表正则覆盖。
+    $tablePattern = '(?ms)^\[(?:target\.[^\]]+\.)?(?:dependencies|dev-dependencies|build-dependencies)\.(y901(?:-[\w-]+)?)\]\s*\r?\n(.*?)(?=^\[|\z)'
+    foreach ($dep in [regex]::Matches($Text, $tablePattern)) {
+        $name = $dep.Groups[1].Value
+        $body = $dep.Groups[2].Value
+        if ($body -notmatch '(?m)^\s*path\s*=\s*"') { continue }
+        $ver = [regex]::Match($body, '(?m)^\s*version\s*=\s*"([^"]+)"')
+        if (-not $ver.Success) {
+            Fail "${Rel}: 内部依赖 $name 是 path 依赖但漏写 version"
+        } elseif ($ver.Groups[1].Value -ne $version) {
+            Fail "${Rel}: 内部依赖 $name 约束为 $($ver.Groups[1].Value)，应为 $version"
+        }
+    }
+}
+
 # 1) 工作区版本
 $workspaceToml = Join-Path $root 'Cargo.toml'
 $text = [System.IO.File]::ReadAllText($workspaceToml, $utf8)
@@ -48,17 +83,19 @@ Get-ChildItem (Join-Path $root 'crates') -Directory | ForEach-Object {
         Fail "${rel}: 缺少 [package]"
     }
 
-    # 内部 path 依赖（y901-*）的 version 约束必须等于工作区版本
-    foreach ($dep in [regex]::Matches($t, '(y901-[\w-]+)\s*=\s*\{[^}]*path\s*=\s*"[^"]+"[^}]*\}')) {
-        $line = $dep.Value
-        $ver = [regex]::Match($line, 'version\s*=\s*"([^"]+)"')
-        if ($ver.Success -and $ver.Groups[1].Value -ne $version) {
-            Fail "${rel}: 内部依赖 $($dep.Groups[1].Value) 约束为 $($ver.Groups[1].Value)，应为 $version"
-        }
-    }
+    Test-InternalPathDeps -Text $t -Rel $rel
 }
 
-# 3) Cargo.lock：所有 y901 / y901-* 包版本必须等于工作区版本
+# 3) 模板 manifest：y901 path 依赖也必须带同版本约束
+$templateManifest = Join-Path $root 'templates\y901-app\Cargo.toml'
+if (-not (Test-Path $templateManifest)) {
+    Fail 'templates/y901-app/Cargo.toml: 模板 manifest 缺失'
+} else {
+    $templateText = [System.IO.File]::ReadAllText($templateManifest, $utf8)
+    Test-InternalPathDeps -Text $templateText -Rel 'templates/y901-app/Cargo.toml'
+}
+
+# 4) Cargo.lock：所有 y901 / y901-* 包版本必须等于工作区版本
 $lockPath = Join-Path $root 'Cargo.lock'
 $lock = [System.IO.File]::ReadAllText($lockPath, $utf8)
 $count = 0
@@ -74,9 +111,30 @@ foreach ($pkg in [regex]::Matches($lock, '(?ms)\[\[package\]\]\r?\nname = "([^"]
 }
 Write-Host "[version] checked $count y901 packages in Cargo.lock"
 
+# 5) 模板锁文件：模板自己的 package 不是发布包，其余 y901 包必须同版本
+$templateLockPath = Join-Path $root 'templates\y901-app\Cargo.lock'
+if (-not (Test-Path $templateLockPath)) {
+    Fail 'templates/y901-app/Cargo.lock: 模板锁文件缺失'
+} else {
+    $templateLock = [System.IO.File]::ReadAllText($templateLockPath, $utf8)
+    $templateCount = 0
+    foreach ($pkg in [regex]::Matches($templateLock, '(?ms)\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"')) {
+        $name = $pkg.Groups[1].Value
+        $ver = $pkg.Groups[2].Value
+        if ($name -eq 'y901-app-template') { continue }
+        if ($name -eq 'y901' -or $name -like 'y901-*') {
+            $templateCount++
+            if ($ver -ne $version) {
+                Fail "templates/y901-app/Cargo.lock: $name 版本 $ver 与工作区 $version 不一致"
+            }
+        }
+    }
+    Write-Host "[version] checked $templateCount y901 packages in template Cargo.lock"
+}
+
 if ($failures -gt 0) {
     Write-Host "[version] $failures 处不一致"
     exit 1
 }
-Write-Host "[version] ok: workspace/crates/lock 版本一致（$version）"
+Write-Host "[version] ok: workspace/crates/template/lock 版本一致（$version）"
 exit 0

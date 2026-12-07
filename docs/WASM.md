@@ -14,7 +14,11 @@
 > 只读焦点代理、
 > 容器委托 `click` 激活真实控件和 Tab/Shift+Tab 焦点遍历，以及表格 / TreeView /
 > ListView / Tabs / ComboBox / MenuBar 的键盘活动项与 Enter 提交；
-> **真实 NVDA 机器语音事件已验，但人耳主观听感、完整角色替换与可编辑镜像仍未做**）。需要产品级
+> 默认 `a11y` 路径是只读镜像；显式 feature `web-editable-mirror` 已提供单行
+> `TextInput` 与多行 `TextArea` 的 `contenteditable` 实验并通过真实 Chrome CDP，
+> Firefox 159 / WebKit 27.2 的 DOM 编辑阶段也已通过。**真实 NVDA 默认代理与实验
+> 镜像的“正文变化 + 播报”机器双断言均已验；人耳主观听感、完整角色替换、跨引擎
+> 真实 IME composition 与真人读屏器走查仍未做**）。需要产品级
 > Web 能力的项目不应选这个后端。分层说明见 [`docs/PLATFORMS.md`](PLATFORMS.md)。
 
 ## 1. 方案概述
@@ -137,15 +141,76 @@ OS 输入法候选窗验收。证据
 [`a11y-nvda-web-2026-12-06.log`](evidence/cross-platform/a11y-nvda-web-2026-12-06.log)、
 [`a11y-nvda-web-run-2026-12-06.log`](evidence/cross-platform/a11y-nvda-web-run-2026-12-06.log)。
 
+**真实 NVDA 镜像双断言（2026-12-07）**：`scripts/web-cdp-probe.mjs` 新增
+`nvda-editable-textarea` 与只读 `nvda-editable-read`。前者在
+`textarea-editable.html` 聚焦“备注”、`Ctrl+End` 后键入 `nvda` 与中文标记
+`镜`；后者不修改页面，只回读 UIA 焦点操作后的正文。`scripts/nvda-web-smoke.ps1
+-Mirror` 自动使用 `www/pkg-a11y-editable`，在 CDP 键入后通过 Chrome UIA 查找
+`ControlType.Edit` / 名称“备注”并调用真实 `SetFocus()`。实测 widget、镜像 DOM、
+Chrome AX value 与只读回读均为 `第一行\n第二行nvda镜`；UIA
+`found=true/focused=true/error=''`；NVDA `speech.speak` 实际出现
+“备注 / 编辑框 / 多行 … / 镜”，末行 `NVDA_WEB_MIRROR_SMOKE_OK`。默认代理路径
+同日改用 UIA `BoundingRectangle` 实际鼠标点击 + 真实 `NVDA+Tab` 读回
+“当前值：替换 完成”，末行 `NVDA_WEB_SMOKE_OK`。CDP 合成键入本身未稳定产生
+逐字 speech；镜像证据来自键入后的真实 UIA 焦点读回。仍不是 OS 输入法候选窗、
+Safari/macOS 或人耳主观听感验收。证据
+[`a11y-nvda-web-mirror-2026-12-07.log`](evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log)、
+[`a11y-nvda-web-2026-12-07.log`](evidence/cross-platform/a11y-nvda-web-2026-12-07.log)。
+
 **ARIA 文本镜像可编辑语义 M5-A（2026-12-06）**：`y901-a11y::aria` 现在为
-`textbox` 镜像写 `aria-readonly="false"`（禁用控件为 `true`），多行控件再写
-`aria-multiline="true"`。真实 Chrome AXTree 断言镜像为 `textbox`、
-`multiline=true`、`readonly=false`、`focused=false`，而真实焦点仍在隐藏
-`#y901-ime-multiline`；初始与全选替换后都保持。**镜像仍是不可聚焦的只读
-DOM，不是 `contenteditable`，不接收输入**。实测 Chrome 会把 `div role=textbox`
-的 AX value 换行折叠为空格，原生 `<textarea>` 保留 `\n`，因此完整多行正文以
-原生代理为准。证据
+`textbox` 镜像写 `aria-readonly="false"`（禁用控件为 `true`），并显式写
+`aria-multiline="true"`（多行）或 `"false"`（单行）。显式 false 是必要的：
+Chrome 对任何 `contenteditable` 焦点面都可能推导出 `multiline=true`，单行实验
+镜像若不写 false 会在 AXTree 中被读成多行。默认路径的真实 Chrome AXTree 断言
+镜像为 `textbox`、正确 `multiline`、`readonly=false`、`focused=false`，而真实
+焦点仍在隐藏 `#y901-ime-multiline`；初始与全选替换后都保持。**默认镜像仍是
+不可聚焦的只读 DOM，不是 `contenteditable`，不接收输入**。实测 Chrome 会把
+`div role=textbox` 的 AX value 换行折叠为空格，原生 `<textarea>` 保留 `\n`，
+因此完整多行正文以原生代理为准。证据
 [`web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
+
+**M5-B 实验性单行/多行可编辑镜像（2026-12-07）**：新增默认关闭的
+`web-editable-mirror` feature。非敏感、启用、未只读、声明 `set_text` 的单行
+`TextInput` 或多行 `TextArea` 会写 `contenteditable="plaintext-only"`、显式
+`aria-multiline`，多行再写 `white-space:pre-wrap`，并由镜像持有唯一真实焦点；
+密码和不兼容焦点仍回退隐藏原生代理。输入通过 DOM Range → UTF-16 → Y901 UTF-8
+grapheme 字节选区形成全文快照，交给 `set_text_selection`；框架写回时暂停内容
+`MutationObserver`。单行把 CR/LF 归一化为空格；多行统一为 `\n`，保留空行与
+末尾换行。多行文本以单文本节点 + `pre-wrap` 渲染；若正文以换行结尾，DOM
+临时追加 U+200B 哨兵并写 `data-y901-tail-sentinel="1"`，捕获时只剥离这一个
+带标记的末尾哨兵，避免误删正文内部或末尾合法输入的 U+200B，同时避免
+Chromium 把尾随换行后的 caret 折回上一行。`beforeinput` 拒绝浏览器段落插入，
+Enter 统一由框架 `KeyDown` 处理，避免双换行；浏览器原生粘贴/拖放、格式化与
+原生 history 仍由实验边界拒绝默认路径——但 `Ctrl+V` 会先由窗口级 `paste` 把
+`text/plain` 同步写入框架剪贴板缓存，再由控件插入一次，拖放/富文本仍不接受。
+
+真实 Chrome 覆盖：单行 ASCII、Backspace、Unicode、真实 composition、全选替换、
+Enter 禁换行、敏感值零泄漏、DOM 克隆/重排/注入/删除/清空恢复与 `dispose()`；
+多行 `第一行\n第二行` 的 ASCII/Backspace、合法 U+200B 输入/删除、Enter 只产生
+一个换行且后续字符落在新行、真实 composition `ni → 你`、`Ctrl+A` 全选后
+`替换` + Enter + `完成`、
+切到单行 `aria-multiline=false` 后 Enter 不换行、切回多行保持正文与换行、
+`dispose()` 清理镜像与两个原生代理。真实外部 `Ctrl+C` / `Ctrl+V` 另验证单行
+与多行镜像只粘贴一次；随后 `Ctrl+Z` / `Ctrl+Y` 由框架撤销栈回写正文、镜像与
+AX value，浏览器原生 history 不执行第二遍。剪贴板入口把 Windows CRLF、CR 与
+U+2028/U+2029 统一为 LF。Chrome AXTree 同时断言多行
+`multiline=true`、单行 `multiline=false`。双实例还覆盖唯一镜像焦点、owner/文本
+隔离、right 销毁后 left 恢复。实验产物 `www/pkg-a11y-editable` 不进入 release
+wasm 预算矩阵。
+
+2026-12-07 的 Playwright 矩阵让 Firefox 159.0 与 WebKit 27.2 通过同一单/双实例
+及多行 DOM 编辑阶段：`plaintext-only` 焦点、单行 ASCII/Backspace/Unicode/
+Enter 拒绝、多行 ASCII/Backspace/Enter 单换行/继续输入/Ctrl+A 替换、密码回退
+与 `dispose()` 清理均 PASS；Playwright 无跨引擎真实 IME composition 原语，该
+子项明确 SKIP，真实组字仍由 Chrome/CDP 覆盖。跨引擎真实 IME composition 与
+真人读屏器走查仍未验收；真实 NVDA 镜像机器双断言已 PASS。证据
+[`web-smoke-2026-12-07-editable-mirror.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log)、
+[`web-smoke-2026-12-07-editable-clipboard-undo.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)、
+[`web-smoke-2026-12-07-default-clipboard-normalize.log`](evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log)、
+[`web-smoke-2026-12-07-editable-textarea.log`](evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log)、
+[`web-smoke-2026-12-07-full-textarea.log`](evidence/cross-platform/web-smoke-2026-12-07-full-textarea.log)、
+[`web-cross-browser-2026-12-07-editable.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)、
+[`web-cross-browser-2026-12-07-editable-textarea.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log)。
 
 **唯一的交叉点**：部分浏览器在 `compositionend` 之后会把同一串回写进 `input.value` 并再发一次
 `input`。用 `last_committed` 记录已提交串，`input` 回调遇到相同串就丢弃（`input.rs` 的输入过滤
@@ -173,10 +238,14 @@ DOM，不是 `contenteditable`，不接收输入**。实测 Chrome 会把 `div r
 
 `y901_backend_web::ime_binding` 的 UTF-16 与字节偏移、选区吸附及 `ProxyKind`
 已接入上面的全文代理；`ImeBindingState` 的 owner/epoch/echo 状态机仍是独立测试
-合同，浏览器监听器继续使用桥自身的焦点/提交记账。**B1/B2 覆盖非敏感 `TextInput` 与
-`TextArea` 的原生隐藏代理；
-它们仍不是可编辑 ARIA 镜像。** 敏感字段、非文本焦点和真实 OS 输入法候选窗
-不在这一代理边界内；证据是 Chrome CDP 组字，不是真人读屏器验收。
+合同，浏览器监听器继续使用桥自身的焦点/提交记账。**B1/B2 默认覆盖非敏感
+`TextInput` 与 `TextArea` 的原生隐藏代理；它们本身不是可编辑 ARIA 镜像。**
+显式启用 `web-editable-mirror` 后，`ProxyKind::Mirror` 会把一个合格单行
+`TextInput` 或多行 `TextArea` 切到可编辑镜像，其余控件仍走原生代理。敏感
+字段与非文本焦点仍不进入可编辑镜像；跨引擎真实 OS 输入法候选窗与真人读屏器
+走查不在已验收边界内。真实 NVDA 镜像机器双断言已验，但它不是 OS 输入法
+候选窗或真人走查。证据是 Chrome CDP 组字、Firefox/WebKit DOM 编辑与 NVDA
+机器语音日志。
 
 **键盘细节（2026-12-01）**：Meta/⌘ 在 DOM 层折叠为 `ctrl`，Cmd+A/C/V/Z 走框架
 快捷键；Space 虽然是单字符，但强制进入 `KeyDown` 并 `preventDefault()`，让按钮 /
@@ -532,7 +601,7 @@ advance 位移且 `missing_glyph=0`，但新增彩色像素为 `0`，因此按�
 | 读（Ctrl+V） | `window` 上 `paste` → `event.clipboardData.getData("text/plain")` → thread-local 缓存 | 事件在 `keydown` **默认动作**里触发，早于框架把 `KeyDown` 派发给控件（要排队到下一帧）⇒ 控件读缓存时内容已就位 |
 | 写（Ctrl+C） | 控件 `set_text` → 临时 `textarea` + `select()` + `document.execCommand("copy")`；失败回退 `navigator.clipboard.writeText`；结束后恢复原焦点 | **必须同步**：`copy` 事件早于控件执行，此刻控件还没有选区文本可交 |
 
-实现：`y901-backend-web::web_clipboard`（缓存 + 同步写 + 5 条宿主机单测），
+实现：`y901-backend-web::web_clipboard`（缓存 + 同步写 + 6 条宿主机单测），
 `y901-shell::clipboard` 的 wasm 分支（`WasmClipboard`）把它接成 `Clipboard` trait。
 
 **真实 Ctrl+C/V 回环（2026-12-01）**：演示页的 wasm 分支现在为用户名 / 密码 / 端口
@@ -733,7 +802,7 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | 开发者调试 | ✅ 2026-12-06：`www/debug.html` + `y901_debug_snapshot_for(id)` 聚合树、渲染器、原始输入、Host 事件、Fullscreen 与最近帧统计；`y901_debug_set_enabled_for(id, on)` 按需采样，关闭即清空旧样本。完整语义树可在页面内按需加载、生成显式标签，并按字符串 / 对象 / 谓词查询；保留原始 JSON。另有容量 64 的低频事件 / Host 命令环形轨迹（`hostEvents.trace` / `traceCapacity` / `traceTotal`），高频 `MouseMove` / `Tick` 不写入，`y901_debug_clear_trace_for(id)` 可按实例清空。UI action trace 默认关闭、容量 128，显式开关/清空；宿主心跳 `UiEvent::Tick` 不写入，避免动画订阅者把真实 action 冲掉。选中节点后可查看并派发其显式 action，走正常 `dispatch_to → drain_commands → Host` 链路；`y901Dev.dispatchTree` 与 `y901_tree_action_for` 会先按 `ActionSpec::validated_args` 做严格 schema 校验（无参只接受 null/空对象、带参恰好一个声明键），再对未知节点 / 未声明动作 / 缺参 / 错类型 / 夹带字段安全拒绝。Chrome smoke 覆盖 schema、runtime 列表、滚轮计数、轨迹容量 / 滚轮事件 / save 命令 / 清空、统计关闭 / 重开、`queryTree` 三种查询、`filterTree` / `role:` 过滤恢复、action 派发的命令增量与非法拒绝，以及 Tabs `select(index)` 与 ContextMenu / Overlay 带参 action。诊断 schema 不是业务稳定 API；外部 Host 不会自动产生 `hostEvents` |
 | 全屏 | ✅ 2026-12-01：`set_fullscreen(true/false)` 走标准 Fullscreen API；进入必须由用户手势触发，无手势/不支持返回明确错误；异步 Promise 拒绝写入实例错误槽，可从 `y901_fullscreen_probe_for(id)` 读取。真实 Chrome smoke 验证无手势拒绝与进入/退出；Firefox 159 与 WebKit 27.2 MiniBrowser 也通过真实点击进入/退出，但这两种 Playwright 环境自动携带瞬时激活，无手势子项明确 SKIP。权限策略 / 非安全上下文 / 真实 Safari 待手验 |
 | `Focus` 事件 | `EventCtx` 的焦点路径生效；`window` 的 `focus`/`blur` 已接线（`should_refocus` 两条件闸门） |
-| 隐藏 ARIA 镜像 | ✅ 2026-11-30 真实 Chrome AXTree：42 个 `[data-y901-id]` 节点，暴露 `application` / `textbox` / `button`、名字「用户名/保存」与动态值 `adminZ`，单/多行敏感值只报固定占位。真实焦点仍在隐藏 IME 代理（单行 `y901-ime`，多行 `y901-ime-multiline`），镜像**不抢焦点**。B1/B2 起非敏感单行/多行代理维护原生 AX value 与完整 UTF-16 选区；这仍不是可编辑镜像。2026-12-02 起容器委托 `click` 可按 `data-y901-id` 激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；2026-12-03 起 `treeitem` 若声明 `expand` / `collapse`，同一次默认激活会先选择再切换展开状态（可见项 **2→4→2**），其他角色不二次切换。真人浏览器读屏器验收、可编辑镜像与完整角色替换仍未做 |
+| 隐藏 ARIA 镜像 | ✅ 默认路径：真实 Chrome AXTree 暴露 `application` / `textbox` / `button`、名字与动态值，单/多行敏感值只报固定占位；非敏感 B1/B2 原生代理维护完整 AX value 与 UTF-16 选区；镜像不抢焦点。2026-12-02 起容器委托 `click` 可激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；2026-12-03 起 `treeitem` 支持一次默认激活中的展开/折叠。2026-12-07 起可选 `web-editable-mirror` 让**一个非敏感单行 `TextInput` 或多行 `TextArea`**的镜像持有唯一焦点，真实 Chrome CDP 覆盖输入、composition、Enter 单换行、全选替换、合法 U+200B 保留、敏感回退、DOM 篡改恢复与 dispose；Firefox 159 / WebKit 27.2 通过单/双实例与多行 DOM 编辑阶段；真实 NVDA 镜像“正文变化 + 播报”机器双断言 PASS；默认 `a11y` 仍只读。跨引擎真实 IME composition、真人读屏器走查与完整角色替换仍未做 |
 | 敏感 IME 桥 | ✅ 2026-12-01：密码控件聚焦时隐藏 input 切 `type=password` 并清空旧值，Chrome AXTree 不暴露组字串。**同源页面脚本仍可读 `.value`**；这是 DOM 语义，不是同源脚本防护 |
 | `keyup` / 长按重复 | ✅ 2026-11-30：`RawEvent::KeyUp` + `KeyDown.repeat`；Web 读 `KeyboardEvent.repeat`，释放事件经焦点与组字闸门。`scripts/web-smoke.ps1` 的 `keys` 模式验证 `keydown → repeat → keyup`。 |
 | Tick 心跳 | ✅ 2026-12-02：rAF 按 `dt` 累加，到期广播 `UiEvent::Tick`；节拍由 `y901_runtime::runtime::tick_period_ms` 与桌面共用（忙 / 有订阅者 16ms，空闲默认 100ms）。`www/ticks.html` + CDP `tick` 验证 250ms 内 Tick / 帧 / 上传持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。 |
@@ -741,7 +810,7 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | 集合 / 标签键盘导航 | ✅ 2026-11-30：真实 Chrome 验证表格 `ArrowRight / ArrowDown / Home / End`、TreeView 展开/折叠与方向键、ListView 方向键与 `Home/End`、Tabs 左右循环与 `Home/End`；活动单元格/树项/列表项/页签、IME 焦点摘要与 Chrome AX `activedescendant` 同步。 |
 | 复合控件键盘导航 | ✅ 2026-12-01：ComboBox 用 `Enter` 打开 `listbox`、`↑/↓` 移动 `option` 高亮、`Enter` 提交并回写值；MenuBar 用 `←/→` 移动菜单、`Enter` 打开 `menu`、`↑/↓` 移动 `menuitem`、`Enter` 提交。弹层打开后焦点进入其中，关闭后还给触发器；隐藏 ARIA 镜像与 Chrome AX `activedescendant` 每步同步。 |
 | 字体格式 | 支持 TTF/OTF 的 outline 字形；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF"。**彩色字形限制**：CBDT/CBLC、sbix、EBLC/EBDT 位图可解码为单色 alpha 剪影，但不还原彩色；COLR/CPAL 与 SVG 彩色字形仍不支持。见 §3.5 的 `color_emoji` 像素回归 |
-| 绑定 golden test | ✅ 已实现（`tests/bindings_golden.rs`，8 条断言锁住 93 个唯一 `js_name` 值、`getter=50` / `structural=9`、WebGL2 入口与九参数 `texSubImage2D`） |
+| 绑定 golden test | ✅ 已实现（`tests/bindings_golden.rs`，9 条断言锁住 128 个唯一 `js_name` 值、`getter=72` / `structural=10`、WebGL2 入口与九参数 `texSubImage2D`） |
 | 拖拽移出画布 | ✅ 2026-11-30 修好（Pointer Capture + `pointercancel` 补 `MouseUp`） |
 | 真实交互 e2e | ✅ 2026-12-01：Chrome 中真实点击 TextInput、键入 `Z`、Backspace，验证页面外部输入框焦点隔离，并走 CDP IME 组字 `ni → 你`；语义树与 TextInput 探针确认焦点、正文、预编辑串。CDP touchStart/Move/End 覆盖单触摸 tap/drag，并验证双指同时按下只产生一套主指针事件；真实 Ctrl+C/V 完成 Y901 ↔ 外部输入框双向回环。Firefox / WebKit 的 Playwright 矩阵另覆盖 `Z`、Unicode、Backspace、Tab/ARIA、多实例，以及当前 WebGL2 实例化场景、空闲零提交与上下文丢失/恢复。OS 输入法候选窗 / 缩放手势 / 移动端惯性仍需手验 |
 | js_sys | 离线环境解析不到，因此 `Object` / `Reflect` 等均未使用，相关能力用手写绑定替代 |
@@ -824,12 +893,12 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input/texta
    （`tree.rs`，用记录型 `RenderCtx`，不需要 GPU）。
 4. **native 不受影响**：`cargo check --workspace --all-targets` 与 `cargo test --workspace` 必须绿。
 5. **绑定 golden test**：已实现（`crates/y901-backend-web/tests/bindings_golden.rs`）。
-   native 下把 `bindings.rs` / `webgl.rs` 当**源码快照**断言：93 个唯一 `js_name` 值（含大小写）、
+   native 下把 `bindings.rs` / `webgl.rs` 当**源码快照**断言：128 个唯一 `js_name` 值（含大小写）、
    `Date.now` 命名空间形态、各属性计数（getter/setter/constructor/indexing_setter/structural）、
    `GLOBAL_WINDOW` 必须是 `thread_local_v2` 静态。改名/删除会直接红。
    另有 1 条专门锁定 `putImageData` 脏区重载的 7 个参数，防止再次出现"native 能编、
    浏览器首次局部刷新才炸"的绑定错误；WebGL2 另有 2 条锁定上下文/类型/入口名与
-   `texSubImage2D` 九实参顺序。当前 binding golden 共 8 条。
+   `texSubImage2D` 九实参顺序。当前 binding golden 共 9 条。
 6. **浏览器端到端冒烟（2026-11-30 首次跑通）**：`scripts/web-smoke.ps1`
    构建 wasm → 起本地静态服务 → Chrome `--headless=new` 截图 → `scripts/png-stats.py`
    统计非背景像素（< 1% 判 BLANK）。另有一条 **HiDPI 断言**：`www/smoke.html` 用固定
@@ -984,18 +1053,29 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input/texta
     以及关闭最后一个浮层后 `tree.focus()` 悬空的问题。
     `scripts/web-smoke.ps1` 现为全量真实 Chrome smoke；上述新增回归与原有
     渲染 / ARIA / 集合 / 复合控件 / 浮层断言在同一次运行中执行。
-15. **Firefox / WebKit 跨浏览器矩阵（2026-12-01，2026-12-06 加入 TextArea B2）**：
+15. **Firefox / WebKit 跨浏览器矩阵（2026-12-01，2026-12-06 加入 TextArea B2，2026-12-07 加入可编辑镜像）**：
     `scripts/web-cross-browser.ps1`
-    自动重建默认 / `a11y` / `webgl` 三个包、起静态服务，再让
+    自动重建默认 / `a11y` / `web-editable-mirror` / `webgl` 四个包、起静态服务，再让
     `scripts/web-playwright-smoke.mjs` 顺序运行 Playwright Firefox 159.0 与
     WebKit 27.2。每端都断言 canvas 非空、真实点击、文本 / Unicode / Backspace、
     Ctrl+C/V、Tab/Shift+Tab、ARIA 镜像、密码 IME 桥、多行 TextArea 隐藏代理
     （追加、Enter 换行、Ctrl+A 替换、input/textarea 往返）、
     Fullscreen 真实点击进入/退出（无手势子项因 Playwright 自动激活而 SKIP）、
     双实例隔离，以及当前 WebGL2 实例化场景的就绪、空闲零提交、真实输入和
-    上下文丢失/恢复。2026-12-06 B2 复跑 Firefox / WebKit 均 PASS，TextArea
-    断言为 `textarea=7->5`、切换 `y901-ime/y901-ime-multiline`，证据见
+    上下文丢失/恢复。2026-12-07 新增实验性可编辑镜像单/双实例与多行
+    `TextArea` 阶段：两端都断言 `contenteditable="plaintext-only"` textbox
+    焦点、两个原生代理隐藏且 value 为空、ASCII/Backspace/Unicode `insertText`、
+    单行 Enter 拒绝/多行 Enter 单换行、合法 U+200B 保留、Ctrl+A 替换、密码回退、
+    dispose，以及双实例 owner/文本隔离和 right 销毁后 left 恢复；单实例结果为
+    `abc → ab → ab你 → 全选替换`，双实例 owner 为 `y901-left-1` /
+    `y901-right-2`，多行结果为 `第一行\n第二行` → 尾随换行继续输入 →
+    `替换\n完成`。Playwright 无跨引擎真实 IME composition
+    原语，该子项 SKIP，真实组字仍由 Chrome/CDP 覆盖。2026-12-06 B2 复跑
+    Firefox / WebKit 均 PASS，TextArea 断言为 `textarea=7->5`、切换
+    `y901-ime/y901-ime-multiline`，证据见
     `docs/evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log`；
+    2026-12-07 可编辑镜像证据见
+    [`web-cross-browser-2026-12-07-editable-textarea.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log)；
     更早基线见
     `docs/evidence/cross-platform/web-cross-browser-2026-12-01.log`。2026-12-02
     追加 ARIA 节点激活断言：两端均为 `ariaActivate=save/1`，最新证据见
@@ -1090,8 +1170,10 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
 - `aria-roledescription` 的非 ASCII 值在 Chrome CDP 的 AX 属性里实测会乱码
   （DOM 属性本身正确），因此焦点代理把角色提示放进已验证的 `aria-description`。
 
-**仍未做**：真实浏览器 + 真人读屏器（NVDA / 讲述人 / VoiceOver / Orca）验收；
-完整角色替换与可编辑镜像；默认激活已覆盖 `click` 与 `treeitem` 的
+**仍未做**：真实浏览器 + 真人读屏器（NVDA / 讲述人 / VoiceOver / Orca）走查；
+完整角色替换、跨引擎真实 IME composition。真实 NVDA 对镜像路径的机器双断言
+已于 2026-12-07 PASS；Firefox/WebKit 的单行 + 多行 DOM 编辑阶段已
+通过；默认激活已覆盖 `click` 与 `treeitem` 的
 `expand` / `collapse`，但文本编辑、独立 focus / scroll 与其它 AT 动作尚未映射；
 窗口外浮层与跨显示器菜单仍需独立 OS 窗口能力。
 `data-y901-focused` 是同步标记，不是标准 ARIA 焦点；
@@ -1101,6 +1183,11 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
 `www/tabs.html`、`www/composites.html` 与 `www/overlays.html`（分别使用
 `y901_start_a11y()` / `y901_start_a11y_form()` / `y901_start_collections()` /
 `y901_start_tabs()` / `y901_start_composites()` / `y901_start_overlays()`）；
+实验可编辑镜像另走 `scripts/web-editable-smoke.ps1`、`www/a11y-editable.html`
+（`y901_start_a11y_editable()`）与 `www/textarea-editable.html`
+（`y901_start_a11y_editable_textarea()`）；
+真实 NVDA 回归走 `scripts/nvda-web-smoke.ps1`（默认代理）与
+`scripts/nvda-web-smoke.ps1 -Mirror`（实验多行镜像）；
 这些探针仅用于验收，不是业务 API。
 
 ## 8. 接口事实摘要

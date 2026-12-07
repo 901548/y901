@@ -48,6 +48,8 @@ fn next_node_owner_token(instance_id: &str) -> String {
 /// 隐藏 DOM 的 ARIA 镜像（feature `a11y`）。
 pub mod aria;
 pub mod bindings;
+#[cfg(feature = "web-editable-mirror")]
+mod editable_mirror;
 pub mod font_engine;
 pub mod frame;
 pub mod ime_binding;
@@ -298,6 +300,18 @@ impl WasmState {
         // 3) 卸掉所有 DOM 监听器。`Listener::drop` 会先显式 removeEventListener，
         //    再释放 Closure；只 clear Vec 不足以保证浏览器删掉回调。
         self.listeners.clear();
+        // MutationObserver 也可能在下方任何镜像属性清理时排队。先暂停，
+        // 既避免把拆除过程记成外部篡改，也保证回调闭包不会晚于释放时机触发。
+        #[cfg(feature = "a11y")]
+        if let Some(mirror) = self.aria.as_ref() {
+            mirror.pause_content_observer();
+        }
+        // 3b) 实验性可编辑镜像：先把镜像节点还原成普通语义节点，避免宿主
+        //     继续把它当 contenteditable；节点本身由 ARIA 容器统一移除。
+        #[cfg(feature = "web-editable-mirror")]
+        if let Some(mirror) = self.ime_editable_last.take() {
+            clear_editable_mirror_attrs(&mirror);
+        }
         // 4) 把隐藏 input 从 DOM 移除，避免页面上积累。
         if let Some(input_js) = self.ime_input.take() {
             let el: &bindings::Element = input_js.unchecked_ref();
@@ -874,6 +888,10 @@ pub struct WasmState {
     /// `ime_value_proxy=false` 时仍保持 `Input`：敏感字段继续走隐藏
     /// `<input type=password>` 的单串兼容路径。
     pub ime_proxy_kind: Rc<std::cell::Cell<crate::ime_binding::ProxyKind>>,
+    /// Experimental M5-B: the mirror node that currently owns the single
+    /// editable focus surface, if the feature is enabled and a compatible
+    /// single-line or multiline textbox is focused.
+    pub ime_editable_last: Rc<RefCell<Option<crate::bindings::Element>>>,
     /// 已注册的 DOM 监听器（**持有它们就是保证它们生效**）。
     ///
     /// P0 阶段为空；P1 起向这里压入。
@@ -1188,6 +1206,7 @@ impl WasmState {
             ime_composing: Rc::new(std::cell::Cell::new(false)),
             ime_value_proxy: Rc::new(std::cell::Cell::new(false)),
             ime_proxy_kind: Rc::new(std::cell::Cell::new(crate::ime_binding::ProxyKind::Input)),
+            ime_editable_last: Rc::new(RefCell::new(None)),
             listeners: Vec::new(),
             resize_observer: None,
             last_frame_ms: 0.0,
@@ -1484,6 +1503,322 @@ fn queue_ime_proxy_edit(
         anchor: selection.anchor(),
         cursor: selection.cursor(),
     });
+    true
+}
+
+#[cfg(feature = "web-editable-mirror")]
+fn editable_mirror_event_target(val: &JsValue, owner: &str) -> Option<bindings::Element> {
+    let event: &bindings::Event = val.unchecked_ref();
+    let target: bindings::Element = event.target().dyn_into().ok()?;
+    (target
+        .get_attribute(crate::aria::EDITABLE_OWNER_ATTR)
+        .as_deref()
+        == Some(owner))
+    .then_some(target)
+}
+
+/// Capture the complete text/selection snapshot of the focused mirror node.
+///
+/// Unlike the native proxy path, `contenteditable` has no `value` property; the
+/// DOM Range is the only authoritative source for deletion, replacement and
+/// composition commits.
+#[cfg(feature = "web-editable-mirror")]
+fn queue_editable_mirror_edit(
+    mirror: &bindings::Element,
+    focus_id: &RefCell<Option<String>>,
+    pending: &RefCell<Option<PendingImeEdit>>,
+) -> bool {
+    let Some(focus_id) = focus_id.borrow().clone() else {
+        return false;
+    };
+    let (text, selection) = crate::editable_mirror::capture(mirror);
+    *pending.borrow_mut() = Some(PendingImeEdit {
+        focus_id,
+        text,
+        anchor: selection.anchor(),
+        cursor: selection.cursor(),
+    });
+    true
+}
+
+/// Plain-text-only gate for the experimental editable mirror.
+///
+/// Paste/drop and rich-text/format commands stay on the framework's clipboard
+/// or are refused. Paragraph/line-break input always belongs to the framework's
+/// `KeyDown Enter` handling, so the browser default is refused even for
+/// multiline `TextArea` mirrors; a multiline `insertText` payload may still
+/// contain newlines for replacements and IME commits.
+#[cfg(feature = "web-editable-mirror")]
+fn editable_beforeinput_is_blocked(input_type: &str, data: Option<&str>, multiline: bool) -> bool {
+    if input_type.starts_with("format")
+        || matches!(
+            input_type,
+            "insertFromPaste" | "insertFromDrop" | "historyUndo" | "historyRedo"
+        )
+    {
+        return true;
+    }
+    if matches!(input_type, "insertParagraph" | "insertLineBreak") {
+        return true;
+    }
+    data.is_some_and(|text| {
+        !multiline
+            && text
+                .chars()
+                .any(|ch| matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
+    })
+}
+
+#[cfg(feature = "web-editable-mirror")]
+fn clear_editable_mirror_attrs(element: &bindings::Element) {
+    for name in [
+        "contenteditable",
+        "tabindex",
+        "style",
+        "spellcheck",
+        "autocapitalize",
+        "autocorrect",
+        "autocomplete",
+        crate::aria::EDITABLE_OWNER_ATTR,
+        crate::editable_mirror::TAIL_SENTINEL_ATTR,
+    ] {
+        if element.get_attribute(name).is_some() {
+            element.remove_attribute(name);
+        }
+    }
+}
+
+#[cfg(feature = "web-editable-mirror")]
+struct EditableMirrorBridge<'a> {
+    canvas: &'a bindings::HtmlCanvasElement,
+    input: Option<&'a JsValue>,
+    textarea: Option<&'a JsValue>,
+    focus_sensitive: &'a Cell<bool>,
+    focus_id: &'a RefCell<Option<String>>,
+    last_committed: &'a RefCell<String>,
+    composing: &'a Cell<bool>,
+    value_proxy: &'a Cell<bool>,
+    proxy_kind: &'a Cell<crate::ime_binding::ProxyKind>,
+    last_mirror: &'a RefCell<Option<bindings::Element>>,
+}
+
+#[cfg(feature = "web-editable-mirror")]
+fn leave_editable_mirror(
+    tree: &UiTree,
+    bridge: &EditableMirrorBridge<'_>,
+    owner: &str,
+    previous: &bindings::Element,
+) {
+    let input_element: Option<&bindings::Element> = bridge.input.map(|value| value.unchecked_ref());
+    let textarea_element: Option<&bindings::Element> =
+        bridge.textarea.map(|value| value.unchecked_ref());
+    let active_ours = focus_is_ours(bridge.canvas, input_element, textarea_element, Some(owner));
+    let previous_active = active_is_element(previous);
+    let snapshot = ime_proxy_snapshot(tree);
+    let sensitive = focused_control_is_sensitive(tree);
+    let target_kind = snapshot
+        .as_ref()
+        .map_or(crate::ime_binding::ProxyKind::Input, |snapshot| {
+            snapshot.kind
+        });
+
+    if let Some(input) = input_element {
+        let input = input.unchecked_ref::<bindings::HtmlInputElement>();
+        input.set_type(if sensitive { "password" } else { "text" });
+        if sensitive {
+            input.set_value("");
+        }
+        if let Some(textarea) = textarea_element {
+            textarea
+                .unchecked_ref::<bindings::HtmlTextAreaElement>()
+                .set_value("");
+        }
+    }
+
+    if snapshot.is_some() {
+        match target_kind {
+            crate::ime_binding::ProxyKind::TextArea => {
+                if let (Some(input), Some(textarea)) = (input_element, textarea_element) {
+                    set_ime_proxy_hidden(input, true);
+                    set_ime_proxy_hidden(textarea, false);
+                }
+            }
+            _ => {
+                if let Some(textarea) = textarea_element {
+                    set_ime_proxy_hidden(textarea, true);
+                }
+                if let Some(input) = input_element {
+                    set_ime_proxy_hidden(input, false);
+                }
+            }
+        }
+    }
+
+    if active_ours || previous_active {
+        if snapshot.is_some() {
+            match target_kind {
+                crate::ime_binding::ProxyKind::TextArea if textarea_element.is_some() => {
+                    if let Some(textarea) = textarea_element {
+                        textarea
+                            .unchecked_ref::<bindings::HtmlTextAreaElement>()
+                            .focus();
+                    }
+                }
+                _ => {
+                    if let Some(input) = input_element {
+                        input.unchecked_ref::<bindings::HtmlInputElement>().focus();
+                    }
+                }
+            }
+        } else if let Some(input) = input_element {
+            set_ime_proxy_hidden(input, false);
+            input.unchecked_ref::<bindings::HtmlInputElement>().focus();
+        }
+    }
+
+    clear_editable_mirror_attrs(previous);
+    bridge.focus_sensitive.set(sensitive);
+    bridge.value_proxy.set(false);
+    bridge.proxy_kind.set(target_kind);
+    bridge.composing.set(false);
+    bridge.last_committed.borrow_mut().clear();
+    bridge.last_mirror.borrow_mut().take();
+}
+
+/// Keep the experimental editable ARIA mirror in sync with framework focus.
+///
+/// Returns `true` only while the mirror is the single editable focus surface.
+/// Falling back to the hidden native proxy is always intentional: sensitive
+/// controls and non-text focus never enter this path.
+#[cfg(feature = "web-editable-mirror")]
+fn sync_editable_mirror(
+    tree: &UiTree,
+    aria: Option<&crate::aria::AriaMirror>,
+    bridge: EditableMirrorBridge<'_>,
+    owner: &str,
+) -> bool {
+    let snapshot = ime_proxy_snapshot(tree).filter(|snapshot| {
+        matches!(
+            snapshot.kind,
+            crate::ime_binding::ProxyKind::Input | crate::ime_binding::ProxyKind::TextArea
+        )
+    });
+    let target = aria
+        .and_then(crate::aria::AriaMirror::editable_focus)
+        .filter(|element| element.is_connected())
+        .filter(|_| snapshot.is_some());
+    let previous = bridge.last_mirror.borrow().as_ref().map(clone_element);
+
+    let Some(target) = target else {
+        if let Some(previous) = previous.as_ref() {
+            leave_editable_mirror(tree, &bridge, owner, previous);
+        }
+        return false;
+    };
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let multiline = snapshot.kind == crate::ime_binding::ProxyKind::TextArea;
+
+    let input_element: Option<&bindings::Element> = bridge.input.map(|value| value.unchecked_ref());
+    let textarea_element: Option<&bindings::Element> =
+        bridge.textarea.map(|value| value.unchecked_ref());
+    let active_ours = focus_is_ours(bridge.canvas, input_element, textarea_element, Some(owner));
+    let previous_active = previous.as_ref().is_some_and(active_is_element);
+
+    // 焦点可能被同页另一个 runtime 的可编辑镜像拿走。此实例的语义树仍把该
+    // 控件标记为 focused，但浏览器真实焦点已不在我们拥有的任何节点上；继续
+    // 保留 contenteditable/owner 会让同一时刻出现两个“可编辑镜像”。这里不
+    // 抢焦点，只退出本实例的镜像面，等用户再次点回本 canvas 时重新进入。
+    if !active_ours && !previous_active {
+        if let Some(previous) = previous.as_ref() {
+            leave_editable_mirror(tree, &bridge, owner, previous);
+        }
+        return false;
+    }
+
+    for (name, value) in [
+        ("contenteditable", "plaintext-only"),
+        ("tabindex", "-1"),
+        ("spellcheck", "false"),
+        ("autocapitalize", "off"),
+        ("autocorrect", "off"),
+        ("autocomplete", "off"),
+        (crate::aria::EDITABLE_OWNER_ATTR, owner),
+    ] {
+        if target.get_attribute(name).as_deref() != Some(value) {
+            target.set_attribute(name, value);
+        }
+    }
+    if multiline {
+        let style = "white-space:pre-wrap";
+        if target.get_attribute("style").as_deref() != Some(style) {
+            target.set_attribute("style", style);
+        }
+    }
+
+    if !active_is_element(&target) && (active_ours || previous_active) {
+        target.focus();
+    }
+
+    if let Some(input) = input_element {
+        let input = input.unchecked_ref::<bindings::HtmlInputElement>();
+        input.set_type("text");
+        input.set_value("");
+    }
+    if let Some(textarea) = textarea_element {
+        textarea
+            .unchecked_ref::<bindings::HtmlTextAreaElement>()
+            .set_value("");
+    }
+
+    let focus_changed = {
+        let mut last_focus = bridge.focus_id.borrow_mut();
+        let changed = last_focus.as_deref() != tree.focus();
+        if changed {
+            *last_focus = tree.focus().map(str::to_string);
+        }
+        changed
+    };
+    if focus_changed
+        || previous
+            .as_ref()
+            .is_some_and(|previous| !previous.is_same_node(&target))
+    {
+        bridge.composing.set(false);
+        bridge.last_committed.borrow_mut().clear();
+    }
+    bridge.focus_sensitive.set(false);
+    bridge.value_proxy.set(true);
+    bridge.proxy_kind.set(crate::ime_binding::ProxyKind::Mirror);
+
+    if let Some(previous) = previous.as_ref() {
+        if !previous.is_same_node(&target) {
+            clear_editable_mirror_attrs(previous);
+        }
+    }
+
+    if let Some(input) = input_element {
+        set_ime_proxy_hidden(input, true);
+    }
+    if let Some(textarea) = textarea_element {
+        set_ime_proxy_hidden(textarea, true);
+    }
+
+    *bridge.last_mirror.borrow_mut() = Some(clone_element(&target));
+
+    if !bridge.composing.get() {
+        if let Some(aria) = aria {
+            aria.pause_content_observer();
+            let _ = crate::editable_mirror::sync_value_and_selection(
+                &target,
+                &snapshot.text,
+                snapshot.anchor,
+                snapshot.cursor,
+            );
+            aria.resume_content_observer();
+        }
+    }
     true
 }
 
@@ -1938,6 +2273,10 @@ fn frame_once(
     dt_ms: f64,
     stats: Option<&mut RenderStats>,
 ) -> Result<(FrameStats, RawEventCounters, Option<RenderStats>), String> {
+    #[cfg(feature = "web-editable-mirror")]
+    let ime_editable_last = Rc::clone(&state.ime_editable_last);
+    #[cfg(feature = "web-editable-mirror")]
+    let editable_owner = state.ime_owner_token.clone();
     // 解构出 `aria` / `aria_doc` 才能与 `tree` 同时借用（两个 cfg 分支只在字段上不同）。
     #[cfg(feature = "a11y")]
     let WasmState {
@@ -2006,21 +2345,50 @@ fn frame_once(
         || result
             .as_ref()
             .map_or(true, |frame| frame.had_work || frame.presented);
-    sync_ime_bridge(
-        tree,
-        ImeDomBridge {
-            input: ime_input.as_ref(),
-            textarea: ime_textarea.as_ref(),
-            focus_sensitive: focus_sensitive.as_ref(),
-            focus_id: ime_focus_id,
-            last_committed: ime_last_committed,
-            composing: ime_composing.as_ref(),
-            value_proxy: ime_value_proxy.as_ref(),
-            proxy_kind: ime_proxy_kind.as_ref(),
-        },
-        refresh_ime,
-    );
-    #[cfg(feature = "a11y")]
+    #[cfg(feature = "web-editable-mirror")]
+    let editable_active = {
+        if result.is_ok() {
+            publish_aria(aria.as_mut(), aria_doc.as_ref(), tree);
+            sync_editable_mirror(
+                tree,
+                aria.as_ref(),
+                EditableMirrorBridge {
+                    canvas,
+                    input: ime_input.as_ref(),
+                    textarea: ime_textarea.as_ref(),
+                    focus_sensitive: focus_sensitive.as_ref(),
+                    focus_id: ime_focus_id,
+                    last_committed: ime_last_committed,
+                    composing: ime_composing.as_ref(),
+                    value_proxy: ime_value_proxy.as_ref(),
+                    proxy_kind: ime_proxy_kind.as_ref(),
+                    last_mirror: &ime_editable_last,
+                },
+                &editable_owner,
+            )
+        } else {
+            false
+        }
+    };
+    #[cfg(not(feature = "web-editable-mirror"))]
+    let editable_active = false;
+    if !editable_active {
+        sync_ime_bridge(
+            tree,
+            ImeDomBridge {
+                input: ime_input.as_ref(),
+                textarea: ime_textarea.as_ref(),
+                focus_sensitive: focus_sensitive.as_ref(),
+                focus_id: ime_focus_id,
+                last_committed: ime_last_committed,
+                composing: ime_composing.as_ref(),
+                value_proxy: ime_value_proxy.as_ref(),
+                proxy_kind: ime_proxy_kind.as_ref(),
+            },
+            refresh_ime,
+        );
+    }
+    #[cfg(all(feature = "a11y", not(feature = "web-editable-mirror")))]
     if result.is_ok() {
         publish_aria(aria.as_mut(), aria_doc.as_ref(), tree);
     }
@@ -2058,11 +2426,17 @@ fn keydown_handler(
     canvas: JsValue,
     ime_input: Option<bindings::Element>,
     ime_textarea: Option<bindings::Element>,
+    editable_owner: Option<String>,
     last_committed: Rc<RefCell<String>>,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
         let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
-        let focus_ours = focus_is_ours(canvas, ime_input.as_ref(), ime_textarea.as_ref());
+        let focus_ours = focus_is_ours(
+            canvas,
+            ime_input.as_ref(),
+            ime_textarea.as_ref(),
+            editable_owner.as_deref(),
+        );
         if focus_ours {
             // 新的按键意味着用户开始下一次输入；上一次 compositionend 的去重标记
             // 不能继续吞掉一个碰巧相同的普通字符。
@@ -2075,6 +2449,18 @@ fn keydown_handler(
         // ③ 它是不是可打印字符（那些由 `input` 事件提交）。
         let code = ke.code();
         let key = ke.key();
+        #[cfg(feature = "web-editable-mirror")]
+        if code == "Enter" {
+            if let Some(owner) = editable_owner.as_deref() {
+                let multiline_mirror = active_editable_mirror(owner).is_some_and(|mirror| {
+                    mirror.get_attribute("aria-multiline").as_deref() == Some("true")
+                });
+                if multiline_mirror {
+                    let ev: &bindings::Event = val.unchecked_ref();
+                    ev.prevent_default();
+                }
+            }
+        }
         // **只看事实**：这次事件是不是组字产生的。不看任何自己维护的标志。
         if !keys::should_send_keydown(
             focus_ours,
@@ -2127,10 +2513,16 @@ fn keyup_handler(
     canvas: JsValue,
     ime_input: Option<bindings::Element>,
     ime_textarea: Option<bindings::Element>,
+    editable_owner: Option<String>,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
         let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
-        let focus_ours = focus_is_ours(canvas, ime_input.as_ref(), ime_textarea.as_ref());
+        let focus_ours = focus_is_ours(
+            canvas,
+            ime_input.as_ref(),
+            ime_textarea.as_ref(),
+            editable_owner.as_deref(),
+        );
         let ke: &bindings::KeyboardEvent = val.unchecked_ref();
         if !keys::should_send_keyup(focus_ours, ke.is_composing()) {
             return;
@@ -2255,6 +2647,18 @@ fn active_is_element(element: &bindings::Element) -> bool {
         .is_some_and(|active| active.is_same_node(element))
 }
 
+#[cfg(feature = "web-editable-mirror")]
+fn active_editable_mirror(owner: &str) -> Option<bindings::Element> {
+    let window = bindings::global_window()?;
+    let doc = window.document()?;
+    let active = doc.active_element()?;
+    (active
+        .get_attribute(crate::aria::EDITABLE_OWNER_ATTR)
+        .as_deref()
+        == Some(owner))
+    .then_some(active)
+}
+
 fn clone_element(element: &bindings::Element) -> bindings::Element {
     let value: JsValue = <bindings::Element as AsRef<JsValue>>::as_ref(element).clone();
     value.unchecked_into()
@@ -2263,12 +2667,19 @@ fn clone_element(element: &bindings::Element) -> bindings::Element {
 fn active_ime_proxy_kind(
     input: &bindings::Element,
     textarea: Option<&bindings::Element>,
+    editable_owner: Option<&str>,
 ) -> Option<crate::ime_binding::ProxyKind> {
     if active_is_element(input) {
         Some(crate::ime_binding::ProxyKind::Input)
     } else if textarea.is_some_and(active_is_element) {
         Some(crate::ime_binding::ProxyKind::TextArea)
     } else {
+        #[cfg(feature = "web-editable-mirror")]
+        if editable_owner.is_some_and(|owner| active_editable_mirror(owner).is_some()) {
+            return Some(crate::ime_binding::ProxyKind::Mirror);
+        }
+        #[cfg(not(feature = "web-editable-mirror"))]
+        let _ = editable_owner;
         None
     }
 }
@@ -2296,6 +2707,7 @@ fn focus_is_ours(
     canvas: &bindings::HtmlCanvasElement,
     ime_input: Option<&bindings::Element>,
     ime_textarea: Option<&bindings::Element>,
+    editable_owner: Option<&str>,
 ) -> bool {
     if ime_input.is_some_and(active_is_element) || ime_textarea.is_some_and(active_is_element) {
         return true;
@@ -2310,7 +2722,16 @@ fn focus_is_ours(
         return false;
     };
     let canvas: &bindings::Element = canvas.unchecked_ref();
-    active.is_same_node(canvas)
+    if active.is_same_node(canvas) {
+        return true;
+    }
+    #[cfg(feature = "web-editable-mirror")]
+    if editable_owner.is_some_and(|owner| active_editable_mirror(owner).is_some()) {
+        return true;
+    }
+    #[cfg(not(feature = "web-editable-mirror"))]
+    let _ = editable_owner;
+    false
 }
 
 /// **同步**把文本写进系统剪贴板：临时 `textarea` + `select()` + `execCommand("copy")`。
@@ -2403,6 +2824,12 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     let ime_composing = Rc::clone(&state.ime_composing);
     let ime_value_proxy = Rc::clone(&state.ime_value_proxy);
     let ime_focus_id = Rc::clone(&state.ime_focus_id);
+    #[cfg(feature = "web-editable-mirror")]
+    let editable_owner: Option<String> = Some(state.ime_owner_token.clone());
+    #[cfg(not(feature = "web-editable-mirror"))]
+    let editable_owner: Option<String> = None;
+    #[cfg(feature = "web-editable-mirror")]
+    let ime_editable_last = Rc::clone(&state.ime_editable_last);
     // **坐标换算所需：UI 树的 y 与 DOM 的 `offsetY` 同为"从顶部往下"。**
     // 换算公式在 `keys::pointer_pos`（带单测），这里只把画布的**设备像素**尺寸与
     // dpr 抓成共享句柄：回调读它们做"CSS 像素 → 设备像素 + 越界钳制"。
@@ -2606,6 +3033,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let ime_input_for_focus = ime_input.clone();
         let ime_textarea_for_focus = ime_textarea.clone();
         let ime_proxy_kind_for_focus = Rc::clone(&state.ime_proxy_kind);
+        #[cfg(feature = "web-editable-mirror")]
+        let editable_mirror_for_focus = Rc::clone(&ime_editable_last);
         let interacted_for = Rc::clone(&interacted_cell);
         let canvas_for_focus = Some(
             canvas_js
@@ -2677,6 +3106,17 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             // 没有 input（极罕见：页面没有 body）时退回 canvas，至少保证英文可用。
             interacted_for.set(true);
             let target = ime_proxy_kind_for_focus.get();
+            #[cfg(feature = "web-editable-mirror")]
+            if target == crate::ime_binding::ProxyKind::Mirror {
+                if let Some(mirror) = editable_mirror_for_focus
+                    .borrow()
+                    .as_ref()
+                    .filter(|mirror| mirror.is_connected())
+                {
+                    mirror.focus();
+                    return;
+                }
+            }
             if target == crate::ime_binding::ProxyKind::TextArea {
                 if let Some(textarea_js) = ime_textarea_for_focus.as_ref() {
                     let textarea: &bindings::HtmlTextAreaElement = textarea_js.unchecked_ref();
@@ -2884,12 +3324,14 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let canvas_for_paste = canvas_js.clone();
         let ime_for_paste = ime_element.as_ref().map(clone_element);
         let ime_textarea_for_paste = ime_textarea_element.as_ref().map(clone_element);
+        let editable_owner_for_paste = editable_owner.clone();
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let canvas: &bindings::HtmlCanvasElement = canvas_for_paste.unchecked_ref();
             if !focus_is_ours(
                 canvas,
                 ime_for_paste.as_ref(),
                 ime_textarea_for_paste.as_ref(),
+                editable_owner_for_paste.as_deref(),
             ) {
                 return; // 页面里别家的输入框：不归我们
             }
@@ -2926,6 +3368,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             canvas_js.clone(),
             ime_element.as_ref().map(clone_element),
             ime_textarea_element.as_ref().map(clone_element),
+            editable_owner.clone(),
             Rc::clone(&last_committed),
         );
         let target: bindings::EventTarget = global_window_target();
@@ -2944,6 +3387,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             canvas_js.clone(),
             ime_element.as_ref().map(clone_element),
             ime_textarea_element.as_ref().map(clone_element),
+            editable_owner.clone(),
         );
         let target: bindings::EventTarget = global_window_target();
         target.add_event_listener("keyup", &handler);
@@ -3008,8 +3452,13 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let ime_textarea_for = textarea_element.as_ref().map(clone_element);
             let composing_for = Rc::clone(&ime_composing);
             let value_proxy_for = Rc::clone(&ime_value_proxy);
+            let editable_owner_for = editable_owner.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
-                let Some(kind) = active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()) else {
+                let Some(kind) = active_ime_proxy_kind(
+                    &ime_for,
+                    ime_textarea_for.as_ref(),
+                    editable_owner_for.as_deref(),
+                ) else {
                     return; // 组字发在别的输入框上：不归我们
                 };
                 composing_for.set(true);
@@ -3040,8 +3489,15 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let evs = Rc::clone(&events);
             let ime_for = clone_element(input_element);
             let ime_textarea_for = textarea_element.as_ref().map(clone_element);
+            let editable_owner_for = editable_owner.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()).is_none() {
+                if active_ime_proxy_kind(
+                    &ime_for,
+                    ime_textarea_for.as_ref(),
+                    editable_owner_for.as_deref(),
+                )
+                .is_none()
+                {
                     return;
                 }
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
@@ -3070,14 +3526,31 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let focus_for = Rc::clone(&ime_focus_id);
             let composing_for = Rc::clone(&ime_composing);
             let value_proxy_for = Rc::clone(&ime_value_proxy);
+            let editable_owner_for = editable_owner.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                let Some(kind) = active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()) else {
+                let Some(kind) = active_ime_proxy_kind(
+                    &ime_for,
+                    ime_textarea_for.as_ref(),
+                    editable_owner_for.as_deref(),
+                ) else {
                     return; // 组字发在别的输入框上：不归我们
                 };
                 composing_for.set(false);
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
                 if value_proxy_for.get() {
-                    if let Some(proxy) =
+                    #[cfg(feature = "web-editable-mirror")]
+                    let mirror_proxy = kind == crate::ime_binding::ProxyKind::Mirror;
+                    #[cfg(not(feature = "web-editable-mirror"))]
+                    let mirror_proxy = false;
+                    if mirror_proxy {
+                        #[cfg(feature = "web-editable-mirror")]
+                        if let Some(mirror) = editable_mirror_event_target(
+                            &val,
+                            editable_owner_for.as_deref().unwrap_or_default(),
+                        ) {
+                            queue_editable_mirror_edit(&mirror, &focus_for, &pending_for);
+                        }
+                    } else if let Some(proxy) =
                         ime_proxy_from_js(&input_for_clear, textarea_for_clear.as_ref(), kind)
                     {
                         queue_ime_proxy_edit(proxy, &focus_for, &pending_for);
@@ -3126,8 +3599,13 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let pending_for = Rc::clone(&pending_ime_edit);
             let focus_for = Rc::clone(&ime_focus_id);
             let value_proxy_for = Rc::clone(&ime_value_proxy);
+            let editable_owner_for = editable_owner.clone();
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                let Some(kind) = active_ime_proxy_kind(&ime_for, ime_textarea_for.as_ref()) else {
+                let Some(kind) = active_ime_proxy_kind(
+                    &ime_for,
+                    ime_textarea_for.as_ref(),
+                    editable_owner_for.as_deref(),
+                ) else {
                     return; // 页面其它元素的 input 事件：不归我们
                 };
                 let ev: &bindings::Event = val.unchecked_ref();
@@ -3135,7 +3613,19 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                     return;
                 }
                 if value_proxy_for.get() {
-                    if let Some(proxy) =
+                    #[cfg(feature = "web-editable-mirror")]
+                    let mirror_proxy = kind == crate::ime_binding::ProxyKind::Mirror;
+                    #[cfg(not(feature = "web-editable-mirror"))]
+                    let mirror_proxy = false;
+                    if mirror_proxy {
+                        #[cfg(feature = "web-editable-mirror")]
+                        if let Some(mirror) = editable_mirror_event_target(
+                            &val,
+                            editable_owner_for.as_deref().unwrap_or_default(),
+                        ) {
+                            queue_editable_mirror_edit(&mirror, &focus_for, &pending_for);
+                        }
+                    } else if let Some(proxy) =
                         ime_proxy_from_js(&input_for_read, textarea_for_read.as_ref(), kind)
                     {
                         queue_ime_proxy_edit(proxy, &focus_for, &pending_for);
@@ -3174,6 +3664,52 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             listeners.push(Listener {
                 target,
                 kind: "input".to_string(),
+                handler,
+            });
+        }
+
+        // ---- experimental editable mirror: plain-text gate ----
+        #[cfg(feature = "web-editable-mirror")]
+        if let Some(owner) = editable_owner.clone() {
+            let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+                let Some(mirror) = editable_mirror_event_target(&val, &owner) else {
+                    return;
+                };
+                let input: &bindings::InputEvent = val.unchecked_ref();
+                let multiline = mirror.get_attribute("aria-multiline").as_deref() == Some("true");
+                if editable_beforeinput_is_blocked(
+                    &input.input_type(),
+                    input.data().as_deref(),
+                    multiline,
+                ) {
+                    let event: &bindings::Event = val.unchecked_ref();
+                    event.prevent_default();
+                }
+            });
+            let target: bindings::EventTarget = global_window_target();
+            target.add_event_listener("beforeinput", &handler);
+            listeners.push(Listener {
+                target,
+                kind: "beforeinput".to_string(),
+                handler,
+            });
+        }
+
+        #[cfg(feature = "web-editable-mirror")]
+        if let Some(owner) = editable_owner.clone() {
+            let last_for = Rc::clone(&last_committed);
+            let composing_for = Rc::clone(&ime_composing);
+            let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+                if editable_mirror_event_target(&val, &owner).is_some() {
+                    last_for.borrow_mut().clear();
+                    composing_for.set(false);
+                }
+            });
+            let target: bindings::EventTarget = global_window_target();
+            target.add_event_listener("focusout", &handler);
+            listeners.push(Listener {
+                target,
+                kind: "focusout".to_string(),
                 handler,
             });
         }
@@ -3267,6 +3803,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let canvas_for_blur = canvas_js.clone();
         let ime_for_blur = ime_element.as_ref().map(clone_element);
         let ime_textarea_for_blur = ime_textarea_element.as_ref().map(clone_element);
+        let editable_owner_for_blur = editable_owner.clone();
         let on_blur = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
             // **看真实焦点，不看"是否交互过"**：用户点了页面外部 input 再切标签，
             // interacted 仍为 true，但焦点早已不属于 Y901，回来时不能抢。
@@ -3275,6 +3812,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 canvas,
                 ime_for_blur.as_ref(),
                 ime_textarea_for_blur.as_ref(),
+                editable_owner_for_blur.as_deref(),
             ));
         });
         let win_js: JsValue = win.clone();
@@ -3288,9 +3826,23 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
 
         let interacted_for = Rc::clone(&interacted_cell);
         let had_focus_for = Rc::clone(&input_had_focus_cell);
+        #[cfg(feature = "web-editable-mirror")]
+        let editable_mirror_for_focus = Rc::clone(&ime_editable_last);
         let on_focus = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
             if keys::should_refocus(interacted_for.get(), had_focus_for.get()) {
-                if proxy_kind_for_focus.get() == crate::ime_binding::ProxyKind::TextArea {
+                let kind = proxy_kind_for_focus.get();
+                #[cfg(feature = "web-editable-mirror")]
+                if kind == crate::ime_binding::ProxyKind::Mirror {
+                    if let Some(mirror) = editable_mirror_for_focus
+                        .borrow()
+                        .as_ref()
+                        .filter(|mirror| mirror.is_connected())
+                    {
+                        mirror.focus();
+                        return;
+                    }
+                }
+                if kind == crate::ime_binding::ProxyKind::TextArea {
                     if let Some(textarea_js) = textarea_js.as_ref() {
                         let textarea: &bindings::HtmlTextAreaElement = textarea_js.unchecked_ref();
                         textarea.focus();
@@ -4371,5 +4923,73 @@ mod tick_timing_tests {
         assert!(!tick_due(f64::NAN, 16));
         assert!(!tick_due(f64::INFINITY, 16));
         assert!(!tick_due(f64::NEG_INFINITY, 16));
+    }
+}
+
+#[cfg(all(test, feature = "web-editable-mirror"))]
+mod editable_mirror_gate_tests {
+    use super::editable_beforeinput_is_blocked;
+
+    #[test]
+    fn mirror_rejects_structural_and_rich_edits() {
+        for input_type in ["insertParagraph", "insertLineBreak"] {
+            assert!(
+                editable_beforeinput_is_blocked(input_type, None, false),
+                "{input_type} 必须被单行纯文本镜像拒绝"
+            );
+            assert!(
+                editable_beforeinput_is_blocked(input_type, None, true),
+                "{input_type} 即使多行也必须交给框架 KeyDown Enter"
+            );
+        }
+        for input_type in [
+            "insertFromPaste",
+            "insertFromDrop",
+            "historyUndo",
+            "historyRedo",
+            "formatBold",
+            "formatItalic",
+            "formatUnderline",
+        ] {
+            assert!(
+                editable_beforeinput_is_blocked(input_type, None, false),
+                "{input_type} 必须被纯文本镜像拒绝"
+            );
+            assert!(
+                editable_beforeinput_is_blocked(input_type, None, true),
+                "{input_type} 即使多行也必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn mirror_allows_plain_edits_but_rejects_newline_payloads() {
+        for input_type in [
+            "insertText",
+            "insertCompositionText",
+            "deleteContentBackward",
+            "deleteContentForward",
+            "deleteByCut",
+            "deleteWordBackward",
+        ] {
+            assert!(
+                !editable_beforeinput_is_blocked(input_type, Some("abc"), false),
+                "{input_type} 是纯文本编辑，不应被拒绝"
+            );
+            assert!(
+                !editable_beforeinput_is_blocked(input_type, Some("abc"), true),
+                "{input_type} 是纯文本编辑，不应被拒绝"
+            );
+        }
+        for payload in ["a\nb", "a\rb", "a\u{2028}b", "a\u{2029}b"] {
+            assert!(
+                editable_beforeinput_is_blocked("insertText", Some(payload), false),
+                "含换行的 insertText 必须被单行镜像拒绝"
+            );
+            assert!(
+                !editable_beforeinput_is_blocked("insertText", Some(payload), true),
+                "多行镜像应接受纯文本换行"
+            );
+        }
     }
 }

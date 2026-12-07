@@ -503,6 +503,7 @@ try {
         $clipboardOut = [string]$probe.clipboardOut
         $externalPasted = [string]$probe.externalPasted
         $clipboardIn = [string]$probe.clipboardIn
+        $clipboardMarker = [string]$probe.marker
         $metaClipboard = [string]$probe.metaClipboard
         $spaceLastCommand = [string]$probe.spaceLastCommand
         Write-Output ("[web-smoke] 交互实测 focused=$focused initial=$initialValue " +
@@ -527,7 +528,7 @@ try {
             Write-Output ("[web-smoke] FAIL: Y901 Ctrl+C 未写入系统剪贴板" +
                 "（缓存=$clipboardOut 外部粘贴=$externalPasted）")
             $fail++
-        } elseif ($clipboardIn -ne 'EXTERNAL-901') {
+        } elseif ($clipboardMarker -eq '' -or $clipboardIn -ne $clipboardMarker) {
             Write-Output "[web-smoke] FAIL: 外部 Ctrl+C 未进入 Y901（实际 $clipboardIn）"
             $fail++
         } elseif ($metaClipboard -ne $clipboardIn) {
@@ -1140,8 +1141,8 @@ try {
         $passwordImeType = [string]$probe.dom.password.imeType
         $passwordCompositionFocused = @($probe.dom.password.compositionFocused)
         $sensitiveSwitch = $probe.dom.sensitiveSwitch
-        $sensitiveSwitchStaleBefore = [string]$sensitiveSwitch.staleValueBefore
-        $sensitiveSwitchValueAfter = [string]$sensitiveSwitch.imeValueAfter
+        $sensitiveSwitchStaleLength = [int]$sensitiveSwitch.staleValueLengthBefore
+        $sensitiveSwitchValueLengthAfter = [int]$sensitiveSwitch.imeValueLengthAfter
         $sensitiveSwitchTypeAfter = [string]$sensitiveSwitch.imeTypeAfter
         $sensitiveSwitchProxyAfter = [string]$sensitiveSwitch.proxyIdAfter
         $sensitiveSwitchActiveAfter = [string]$sensitiveSwitch.activeIdAfter
@@ -1209,8 +1210,8 @@ try {
             "'$passwordFocusValue'/$passwordFocusDescription mirrorAX='$passwordMirrorValue'")
         Write-Output ("[web-smoke] 密码 IME 桥 type=$passwordImeType AX预编辑节点=" +
             ($passwordCompositionFocused | ConvertTo-Json -Compress))
-        Write-Output ("[web-smoke] 敏感 A->B 预编辑 stale='$sensitiveSwitchStaleBefore' " +
-            "cleared='$sensitiveSwitchValueAfter' type=$sensitiveSwitchTypeAfter " +
+        Write-Output ("[web-smoke] 敏感 A->B 预编辑 staleLength=$sensitiveSwitchStaleLength " +
+            "clearedLength=$sensitiveSwitchValueLengthAfter type=$sensitiveSwitchTypeAfter " +
             "proxy=$sensitiveSwitchProxyAfter active=$sensitiveSwitchActiveAfter " +
             "axLeak=$sensitiveSwitchAxLeak")
         Write-Output ("[web-smoke] 敏感多行 TextArea role=$secretNoteRole/$secretNoteLabel " +
@@ -1296,8 +1297,8 @@ try {
             Write-Output ("[web-smoke] FAIL: IME 预编辑串进入了密码框的 Chrome AXTree：" +
                 ($passwordCompositionFocused | ConvertTo-Json -Compress))
             $fail++
-        } elseif ($sensitiveSwitchStaleBefore -ne 'STALE_IME_SECRET_901' -or
-            $sensitiveSwitchValueAfter -ne '' -or
+        } elseif ($sensitiveSwitchStaleLength -lt 1 -or
+            $sensitiveSwitchValueLengthAfter -ne 0 -or
             $sensitiveSwitchTypeAfter -ne 'password' -or
             $sensitiveSwitchProxyAfter -ne 'secret-note' -or
             $sensitiveSwitchActiveAfter -ne 'y901-ime' -or
@@ -1387,8 +1388,6 @@ try {
         $config = $probe.config
         $backendIds = $probe.backendNodeIds
         $activeCellDomId = [string]$config.activeCellDomId
-        $secret = [string]$config.sensitiveSecret
-        $sensitiveError = [string]$config.sensitiveError
         $sensitiveGroupId = [string]$config.sensitiveGroupId
         $sensitivePlaceholder = '敏感内容已隐藏'
         $expectedLiveRegionId = 'y901-live'
@@ -1418,6 +1417,14 @@ try {
         $topologyRecovery = $probe.topologyRecovery
         $contentRecovery = $probe.contentRecovery
         $imeReplacement = $probe.imeReplacement
+        $reconcile = $probe.reconcile
+        $reconcileSeed = $reconcile.seed
+        $reconcileEmail = $reconcile.afterEmailFocus
+        $reconcileRowClick = $reconcile.afterRowClick
+        $reconcilePhone = $reconcile.afterPhoneFocus
+        $reconcileChildTamper = $reconcile.childTamper
+        $reconcileChild = $reconcile.childRecovered.node
+        $reconcileChildSurface = $reconcile.childRecovered.surface
 
         Write-Output ("[web-smoke] a11y-form DOM role=$($initial.role) nodes=$($initial.count) " +
             "wrapped=$($initial.mirror.wrappedNodeCount)/$($initial.count) " +
@@ -1468,7 +1475,8 @@ try {
             "live='$($sensitive.liveRegion.text)' axLive='$($sensitive.axLiveRegion.text)' " +
             "mirror='$($sensitive.mirror.value)' group=$($sensitive.sensitiveGroup.role)/" +
             "$($sensitive.sensitiveGroup.sensitive) groupDesc='$($sensitive.sensitiveGroup.description)' " +
-            "axGroupDesc='$($sensitive.axSensitiveGroup.description)' error='$sensitiveError' " +
+            "axGroupDesc='$($sensitive.axSensitiveGroup.description)' " +
+            "errorConfigured=$([bool]$config.sensitiveErrorConfigured) " +
             "leak=$($sensitive.domSecretLeakCount)/$($sensitive.imeSecretLeakCount)/" +
             "$($sensitive.axSecretLeakCount)")
         Write-Output ("[web-smoke] a11y-form freshness tamper=$($freshnessTamper.ok) " +
@@ -1512,6 +1520,21 @@ try {
             "wrapped=$($contentRecovery.surface.allNodesWrapped) " +
             "click=$($contentRecovery.click.activeId)/" +
             "$($contentRecovery.click.target)/$($contentRecovery.click.rowSelected)")
+        Write-Output ("[web-smoke] a11y-form reconcile " +
+            "seed=$($reconcileSeed.ok) emailSame=" +
+            "$($reconcileEmail.emailSameNode)/$($reconcilePhone.emailSameNode) " +
+            "emailFocused=$($reconcileEmail.emailFocused)->" +
+            "'$($reconcilePhone.emailFocused)' tableSame=" +
+            "$($reconcileRowClick.tableSameNode)/$($reconcilePhone.tableSameNode) " +
+            "row0Same=$($reconcileRowClick.row0SameNode) row1Same=" +
+            "$($reconcileRowClick.row1SameNode) selected=" +
+            "$($reconcileSeed.row0Selected)->$($reconcileRowClick.row0Selected)/" +
+            "$($reconcileRowClick.row1Selected) phoneFocused=" +
+            "$($reconcilePhone.phoneFocused) childRemoved=" +
+            "$($reconcileChildTamper.nodeCountAfter) childSame=" +
+            "$($reconcileChild.row2SameNode) childOrder=" +
+            "$($reconcileChild.orderRestored) active=" +
+            "$($reconcileChildSurface.activeId)")
         Write-Output ("[web-smoke] a11y-form ime-replacement sameOld=$($imeReplacement.node.sameOldNode) " +
             "oldConnected=$($imeReplacement.node.oldConnected) " +
             "oldWasFocused=$($imeReplacement.tamper.oldWasFocused) " +
@@ -1607,8 +1630,55 @@ try {
             Write-Output ("[web-smoke] FAIL: a11y-form 的 live/group backend id 或初始敏感文案泄漏：" +
                 "backend=$liveRegionBackendId/$sensitiveGroupBackendId " +
                 "leak=$($initial.domSecretLeakCount)/$($initial.imeSecretLeakCount)/" +
-                "$($initial.axSecretLeakCount) group='$sensitiveGroupId' " +
-                "error='$sensitiveError'")
+                "$($initial.axSecretLeakCount) group='$sensitiveGroupId'")
+            $fail++
+        }
+        if (-not [bool]$reconcileSeed.ok -or
+            [string]$reconcileSeed.emailFocused -ne '' -or
+            [string]$reconcileSeed.row0Selected -ne 'true' -or
+            -not [bool]$reconcileEmail.emailSameNode -or
+            -not [bool]$reconcileEmail.emailConnected -or
+            -not [bool]$reconcileEmail.emailParentSame -or
+            [string]$reconcileEmail.emailFocused -ne 'true' -or
+            -not [bool]$reconcileEmail.tableSameNode -or
+            -not [bool]$reconcileEmail.row0SameNode -or
+            [string]$reconcileEmail.emailRole -ne 'textbox' -or
+            [string]$reconcileEmail.emailId -ne $config.emailId -or
+            -not [bool]$reconcileRowClick.tableSameNode -or
+            -not [bool]$reconcileRowClick.row0SameNode -or
+            -not [bool]$reconcileRowClick.row1SameNode -or
+            -not [bool]$reconcileRowClick.row0Connected -or
+            -not [bool]$reconcileRowClick.row1Connected -or
+            [string]$reconcileRowClick.row0Selected -ne 'false' -or
+            [string]$reconcileRowClick.row1Selected -ne 'true' -or
+            [string]$reconcileRowClick.row0Role -ne 'row' -or
+            [string]$reconcileRowClick.row1Role -ne 'row' -or
+            -not [bool]$reconcilePhone.emailSameNode -or
+            -not [bool]$reconcilePhone.emailConnected -or
+            -not [bool]$reconcilePhone.emailParentSame -or
+            [string]$reconcilePhone.emailFocused -ne '' -or
+            -not [bool]$reconcilePhone.tableSameNode -or
+            -not [bool]$reconcilePhone.row0SameNode -or
+            [string]$reconcilePhone.phoneFocused -ne 'true' -or
+            -not [bool]$reconcileChildTamper.ok -or
+            [bool]$reconcileChildTamper.row2ConnectedAfterRemove -or
+            [int]$reconcileChildTamper.nodeCountAfter -ge [int]$initial.count -or
+            -not [bool]$reconcileChild.row2SameNode -or
+            -not [bool]$reconcileChild.row2Connected -or
+            -not [bool]$reconcileChild.row2ParentSame -or
+            -not [bool]$reconcileChild.tableSameNode -or
+            -not [bool]$reconcileChild.orderRestored -or
+            [int]$reconcileChildSurface.count -ne [int]$initial.count -or
+            [string]$reconcileChildSurface.activeId -ne 'y901-ime' -or
+            (@($reconcileChild.order) -join ',') -ne
+                (@($reconcileChild.expectedOrder) -join ',')) {
+            Write-Output ("[web-smoke] FAIL: ARIA 节点在语义变化后没有保持同一 DOM 身份/属性清理：" +
+                "seed=$($reconcileSeed | ConvertTo-Json -Compress) " +
+                "email=$($reconcileEmail | ConvertTo-Json -Compress) " +
+                "rowClick=$($reconcileRowClick | ConvertTo-Json -Compress) " +
+                "phone=$($reconcilePhone | ConvertTo-Json -Compress) " +
+                "childTamper=$($reconcileChildTamper | ConvertTo-Json -Compress) " +
+                "child=$($reconcileChild | ConvertTo-Json -Compress)")
             $fail++
         }
         if ($email.ime.proxyId -ne $config.emailId -or
@@ -1874,27 +1944,12 @@ try {
                 "writes=$emailAgainWrites->$($sensitive.observer.textMutations)")
             $fail++
         }
-        $sensitiveErrorLeaked = $false
-        if (-not [string]::IsNullOrEmpty($sensitiveError)) {
-            $sensitiveErrorLeaked = (
-                [string]$sensitive.liveRegion.text -like "*$sensitiveError*" -or
-                [string]$sensitive.axLiveRegion.text -like "*$sensitiveError*" -or
-                [string]$sensitive.sensitiveGroup.description -like "*$sensitiveError*" -or
-                [string]$sensitive.axSensitiveGroup.description -like "*$sensitiveError*"
-            )
-        }
         if ([int]$sensitive.domSecretLeakCount -ne 0 -or
             [int]$sensitive.imeSecretLeakCount -ne 0 -or
-            [int]$sensitive.axSecretLeakCount -ne 0 -or
-            $sensitiveErrorLeaked -or
-            [string]$sensitive.liveRegion.text -like "*$secret*" -or
-            [string]$sensitive.axLiveRegion.text -like "*$secret*" -or
-            [string]$sensitive.mirror.description -like "*$secret*" -or
-            [string]$sensitive.axMirror.description -like "*$secret*" -or
-            [string]$sensitive.ime.value -like "*$secret*") {
+            [int]$sensitive.axSecretLeakCount -ne 0) {
             Write-Output ("[web-smoke] FAIL: 敏感明文泄漏到隐藏 DOM/AX/live region：" +
                 "leak=$($sensitive.domSecretLeakCount)/$($sensitive.imeSecretLeakCount)/" +
-                "$($sensitive.axSecretLeakCount) secret='$secret' error='$sensitiveError' " +
+                "$($sensitive.axSecretLeakCount) " +
                 "live='$($sensitive.liveRegion.text)' axLive='$($sensitive.axLiveRegion.text)'")
             $fail++
         }
@@ -3299,9 +3354,10 @@ try {
             $insecureProblem = "强制写失败后缓存未更新：$($insecure.forcedFailure.cached)"
         } elseif (@($insecure.forcedFailure.asyncProbe.unhandledRejections).Count -gt 0) {
             $insecureProblem = "强制写失败泄漏未处理拒绝：$($insecure.forcedFailure.asyncProbe.unhandledRejections | ConvertTo-Json -Compress)"
-        } elseif ([string]$insecure.roundTrip.clipboardOut -ne 'admin' -or
+        } elseif ([string]$insecure.roundTrip.marker -eq '' -or
+            [string]$insecure.roundTrip.clipboardOut -ne 'admin' -or
             [string]$insecure.roundTrip.externalPasted -ne 'admin' -or
-            [string]$insecure.roundTrip.clipboardIn -ne 'EXTERNAL-INSECURE-901') {
+            [string]$insecure.roundTrip.clipboardIn -ne [string]$insecure.roundTrip.marker) {
             $insecureProblem = "非安全上下文双向回环失败：$($insecure.roundTrip | ConvertTo-Json -Compress)"
         }
         if ($insecureProblem) {
@@ -3309,7 +3365,7 @@ try {
             $fail++
         } else {
             Write-Output ("[web-smoke] 非安全上下文实测 secure=false clipboard=缺失 " +
-                "execCommand=可用 forced-cache=admin roundtrip=admin/EXTERNAL-INSECURE-901")
+                "execCommand=可用 forced-cache=admin roundtrip=admin/$($insecure.roundTrip.marker)")
         }
 
         $denied = Invoke-CdpProbe -Name 'clipboard-denied' `
@@ -3333,9 +3389,10 @@ try {
                 $deniedProblem = "权限拒绝泄漏未处理拒绝：$($denied.forcedFailure.asyncProbe.unhandledRejections | ConvertTo-Json -Compress)"
             } elseif ([string]$denied.forcedFailure.cached -ne 'admin') {
                 $deniedProblem = "权限拒绝后框架缓存未更新：$($denied.forcedFailure.cached)"
-            } elseif ([string]$denied.roundTrip.clipboardOut -ne 'admin' -or
+            } elseif ([string]$denied.roundTrip.marker -eq '' -or
+                [string]$denied.roundTrip.clipboardOut -ne 'admin' -or
                 [string]$denied.roundTrip.externalPasted -ne 'admin' -or
-                [string]$denied.roundTrip.clipboardIn -ne 'EXTERNAL-DENIED-901') {
+                [string]$denied.roundTrip.clipboardIn -ne [string]$denied.roundTrip.marker) {
                 $deniedProblem = "权限拒绝后 execCommand 回环失败：$($denied.roundTrip | ConvertTo-Json -Compress)"
             }
             if ($deniedProblem) {
@@ -3346,7 +3403,7 @@ try {
                     "writeText=$($denied.forcedFailure.asyncProbe.writeTextCalls)次 " +
                     "sync-fail=$($denied.forcedFailure.asyncProbe.writeTextSyncErrors) " +
                     "async-reject=$($denied.forcedFailure.asyncProbe.writeTextRejections) " +
-                    "unhandled=0 roundtrip=admin/EXTERNAL-DENIED-901")
+                    "unhandled=0 roundtrip=admin/$($denied.roundTrip.marker)")
             }
         }
     } catch {

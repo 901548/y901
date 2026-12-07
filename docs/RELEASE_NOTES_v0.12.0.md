@@ -1,0 +1,124 @@
+# Y901 v0.12.0 发布说明
+
+> **状态：0.12.0 候选树。** 工作区版本与全部内部 path 依赖 pin 已升到
+> `0.12.0`；本版完成后再提交、推送。尚未创建 `v0.12.0` tag，也未上传
+> crates.io。当前 crates.io 正式版仍是 `0.11.0`。
+
+0.12 的主线不是扩大“终端/GUI 二选一”的话题，而是把通用 GUI 框架从
+“能画、能显示”推进到“复杂文本可用、原生浮层完整、开发者可诊断、性能有门禁”。
+框架仍然是纯 Rust、零 C/C++ 构建依赖，默认 `y901` 门面不包含终端、PTY 或进程
+启动依赖。
+
+## 重点：Text 2.0
+
+- `TextInput` / `TextArea` 的光标、选区与命中改为 grapheme cluster 边界；
+  shaped 路径使用同一份逻辑字节到视觉 X 的光标表，默认 cell 路径保持原行为。
+- `TextLabel` / `RichText` / `TextArea` 的测量、软换行与绘制消费同一份 shaped
+  布局；补齐 UAX #14 简版折行、CJK 避头尾 v1、bidi 行内顺序和逐 run 字体面回退。
+- emoji ZWJ、肤色修饰符、区域指示符、keycap、emoji tag 与家庭序列不再被
+  Backspace/Delete/caret 从簇内拆开。
+- 缺字不再静默吞掉：`GlyphCoverage` / `coverage_report` / `missing_chars`
+  和 SoftBackend 的缺字日志可用于定位字体覆盖问题。
+- `shaping` 仍是可选 feature；Windows D3D11 默认自研字体引擎，显式
+  `Y901_FONT=legacy` 才回退 DirectWrite。Windows、Linux/X11 与真实 Chrome
+  都有 shaped 控件证据。
+
+## 重点：Native Popup 2.0
+
+- Win32 与 X11 都支持有序原生弹层栈、独立表面、键盘/指针所有权和失败整栈回退。
+- 每个弹层拥有独立无障碍根；Win32 使用 UIA provider，X11 使用独立 AT-SPI root。
+- X11 为每层创建独立 IBus InputContext，并在关闭时显式 `Destroy`；真实
+  IBus 1.5.26 + Xvfb 回归通过。
+- 指针捕获按主树/浮层 owner 分开；关闭弹层会清理 capture 并通知
+  `pointer_capture_lost()`，避免控件残留拖拽态。
+- Web 继续使用窗口内 Overlay，不伪装成独立 OS 窗口。
+
+## 重点：Developer Kit
+
+- `y901-app` 独立模板可在 Windows、Linux/X11 与 WASM 三端构建；模板有自己的
+  `Cargo.lock` 与 `--locked` 检查，不会静默跟随根 workspace 漂移。
+- Web `debug.html` 与桌面 `desktop-debug` feature 提供统一的运行时快照、
+  语义树查询/过滤、按需帧统计、脏区和 action trace。
+- 调试动作参数按 `ActionSpec` 严格校验；额外字段、缺参和错类型在产生命令前
+  整次拒绝，事件/命令敏感值不会进入调试轨迹。
+- 新增平台 runbook、示例索引与最小自定义 Widget 教程。
+
+## 重点：性能与质量门禁
+
+- 1080p 全量/局部帧基准拆开渲染、脏区、上传与 Present；D3D11 与 Soft 两条
+  路径都有 JSON/文本基线和 `-Strict` 预算。
+- Win32 forced-soft partial 只清屏并重绘裁剪后的脏矩形；静态帧零重绘。
+- 图集压力、LRU/驱逐/重光栅化、文本布局分配次数和事件派发分配都有回归守卫。
+- DWM 合成完成回执继续标记为 **Unavailable**；不把 Present 返回冒充合成完成。
+- `scripts/gate.ps1 -WebSmoke` 对真实 Chrome 要求严格末行
+  `WEB SMOKE: PASS`，并追加模板生命周期 smoke；失败时保留完整
+  `target/web-smoke.log` 供 CI artifact 排查。
+
+## Web A11y 2.0：默认关闭的实验切片
+
+`web-editable-mirror` 是 0.12 的实验特性，**默认关闭**，不替换发布路径：
+
+- 一个非敏感、启用、未只读、声明 `set_text` 的单行 `TextInput` 或多行
+  `TextArea` 可以由 `contenteditable="plaintext-only"` ARIA 镜像持有唯一真实焦点；
+  密码和不兼容焦点回退隐藏原生代理。
+- 真实 Chrome 覆盖 ASCII、Backspace、Unicode、composition、Enter 规则、
+  全选替换、单/多行切换、合法 U+200B 保留、敏感值零泄漏、DOM 篡改恢复和
+  `dispose()`。
+- 真实外部 `Ctrl+V` 只插入一次；`Ctrl+Z` / `Ctrl+Y` 使用框架快捷键栈。
+  CRLF、CR、U+2028、U+2029 在剪贴板边界统一为 LF。
+- Firefox 159 与 WebKit 27.2 通过单/双实例及多行 DOM 编辑阶段。
+- 真实 NVDA 2026.2 对多行镜像完成“正文/AX 变化 + UIA `SetFocus()` 后播报”
+  机器双断言；这仍不是人耳主观听感验收。
+- `www/pkg-a11y-editable` 是独立实验产物，不进入 release wasm 预算矩阵。
+
+### 明确边界
+
+- 跨引擎真实 IME composition：**NOT VERIFIED**；Chrome/CDP 组字证据不等于
+  Firefox/WebKit 的真实 OS 输入法候选窗。
+- 跨引擎真实剪贴板：**NOT VERIFIED**。
+- Safari/macOS：**OUT OF SCOPE**。
+- 真人读屏器主观走查：**NOT RUN**；机器 AXTree、UIA 与语音事件不是同一件事。
+- 镜像拖放、完整角色替换：未接入/未完成。
+- 因此本版不得表述为“M5 已全部完成”。默认发布路径仍是隐藏原生 IME 代理。
+
+## 兼容性
+
+- MSRV 保持 Rust `1.92`。
+- 本版是 0.11.0 之后的 minor 版本；公开 API 兼容性由
+  `cargo semver-checks check-release --workspace --baseline-rev v0.11.0`
+  校验。
+- `y901` 仍是单一入口；`y901-extras` 继续承载终端扩展并作为长期维护包。
+- 需要复杂文本时显式启用 `shaping`；需要 Web ARIA 时显式启用 `a11y`；
+  `web-editable-mirror` 只用于实验验收。
+
+```toml
+[dependencies]
+y901 = "0.12.0"
+
+# 可选
+y901 = { version = "0.12.0", features = ["shaping", "a11y"] }
+```
+
+> `0.12.0` 上传 crates.io 前，上面的 registry 版本不可用；请以实际发布状态为准。
+> 仓库路径依赖用户可直接使用当前 workspace。
+
+## 验证
+
+发布前在最终候选树执行：
+
+```powershell
+cargo fmt --all -- --check
+pwsh -NoProfile -File scripts/check-version-consistency.ps1
+pwsh -NoProfile -File scripts/test-ci-static-guards.ps1
+pwsh -NoProfile -File scripts/check-doc-links.ps1
+pwsh -NoProfile -File scripts/check-test-inventory.ps1
+pwsh -NoProfile -File scripts/gate.ps1 -Online -WebSmoke
+pwsh -NoProfile -File scripts/web-editable-smoke.ps1
+pwsh -NoProfile -File scripts/web-cross-browser.ps1
+```
+
+最终 Windows / Linux 计数、inventory 与证据日期以
+`docs/evidence/numbers.txt`、`docs/evidence/linux-numbers.txt` 和
+`docs/evidence/test-inventory.txt` 为准；历史 0.11.0 发布数字继续保留在
+[`numbers-v0.11.0-release-snapshot.txt`](evidence/numbers-v0.11.0-release-snapshot.txt)，
+不得混写成 0.12 当前值。

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Y901 WASM editable textarea mirror</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; background: #111; overflow: hidden; }
+    #y901-canvas {
+      display: block;
+      width: 800px;
+      height: 600px;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="800" height="600"></canvas>
+  <script type="module">
+    import init, {
+      y901_clipboard_probe,
+      y901_dispose,
+      y901_start_a11y_editable_textarea,
+      y901_text_area_probe,
+      y901_text_input_probe,
+      y901_tree_probe,
+    } from './pkg-a11y-editable/y901_shell.js?v=a11y-editable-textarea-20261207';
+
+    try {
+      await init({
+        module_or_path:
+          './pkg-a11y-editable/y901_shell_bg.wasm?v=a11y-editable-textarea-20261207'
+      });
+      y901_start_a11y_editable_textarea();
+      window.y901ClipboardProbe = y901_clipboard_probe;
+      window.y901TreeProbe = y901_tree_probe;
+      window.y901TextAreaProbe = y901_text_area_probe;
+      window.y901TextInputProbe = y901_text_input_probe;
+      window.y901Dispose = y901_dispose;
+      document.title = 'Y901 editable textarea ready';
+    } catch (e) {
+      document.title = `Y901 editable textarea FAIL ${e && (e.message || e)}`;
+    }
+  </script>
+</body>
+</html>

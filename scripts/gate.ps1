@@ -708,10 +708,23 @@ if ($WebSmoke) {
     Step "strict Web smoke (real Chrome; -AllowSkip forbidden)"
     $webArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'web-smoke.ps1'))
     if ($Online) { $webArgs += '-Online' }
-    $webOut = & powershell @webArgs 2>&1 | Out-String
+    $webLog = Join-Path $root 'target\web-smoke.log'
+    $webOut = & powershell @webArgs 2>&1 |
+        Tee-Object -FilePath $webLog |
+        Out-String
     $webCode = $LASTEXITCODE
     if ($webCode -ne 0) {
-        Write-Host (($webOut -split "`r?`n" | Select-Object -Last 30) -join "`n")
+        $webLines = @($webOut -split "`r?`n")
+        $webFacts = @($webLines | Where-Object {
+            $_ -match '\[web-smoke\].*FAIL' -and $_ -notmatch '\[web-smoke\] FAIL: \d+ 项' -or
+            $_ -match '^FAIL:|INCOMPLETE|^VERDICT: (DIFFERS|BLANK)|^error:'
+        })
+        if ($webFacts.Count -gt 0) {
+            Write-Host ($webFacts -join "`n")
+        } else {
+            Write-Host (($webLines | Select-Object -Last 80) -join "`n")
+        }
+        Write-Host "[gate] full Web smoke log: $webLog"
         Fail "web-smoke exited $webCode (SKIP/INCOMPLETE is not a release pass)"
     }
     if ($webOut -notmatch '(?m)^WEB SMOKE: PASS\s*$') {

@@ -47,6 +47,7 @@ Check 'windows gate installs workspace wasm-bindgen 0.2.129' ($windowsGate -matc
 Check 'windows gate installs template wasm-bindgen 0.2.130' ($windowsGate -match 'wasm-bindgen-cli@0\.2\.130')
 Check 'windows gate exports WASM_BINDGEN for web-smoke' ($windowsGate -match 'WASM_BINDGEN=')
 Check 'windows gate exports template WASM_BINDGEN' ($windowsGate -match 'Y901_TEMPLATE_WASM_BINDGEN=')
+Check 'windows gate uploads the full Web smoke log' ($windowsGate -match 'target/web-smoke\.log')
 Check 'windows gate verifies both wasm-bindgen versions' (
     $windowsGate -match 'expected wasm-bindgen 0\.2\.129' -and
     $windowsGate -match 'expected wasm-bindgen 0\.2\.130'
@@ -66,6 +67,7 @@ Check 'linux gate forces llvmpipe for the no-GPU runner' ($linuxX11 -match 'LIBG
 Check 'shaping job installs CJK fonts' ($textShaping -match 'fonts-noto-cjk')
 
 Check 'semver-checks has no check-semver-bump fallback' ($semver -notmatch 'check-semver-bump\.ps1')
+Check 'semver-checks compares every published workspace crate' ($semver -notmatch '--exclude\s+y901-a11y')
 Check 'semver-checks has explicit audited bootstrap' ($semver -match 'Y901_SEMVER_BOOTSTRAP')
 Check 'semver-checks fails when baseline is missing' ($semver -match 'cannot run: no v\* baseline tag' -and $semver -match 'exit 1')
 Check 'semver-checks runs the tool directly' ($semver -match 'cargo semver-checks check-release' -and $semver -notmatch 'if cargo semver-checks')
@@ -87,6 +89,10 @@ Check 'gate 4c comment no longer says workspace is unchecked' ($gate -notmatch '
 Check 'gate 4c keeps workspace all-targets' ($gate -match 'cargo check --workspace --target wasm32-unknown-unknown --all-targets')
 Check 'gate checks git diff exit code' ($gate -match 'git diff --name-only HEAD[\s\S]{0,240}\$LASTEXITCODE[\s\S]{0,240}Fail')
 Check 'gate switches wasm-bindgen for template smoke' ($gate -match 'Y901_TEMPLATE_WASM_BINDGEN')
+Check 'gate preserves the full Web smoke output' (
+    $gate -match 'Tee-Object\s+-FilePath\s+\$webLog' -and
+    $gate -match 'target\\web-smoke\.log'
+)
 
 $inventory = Read-Text 'scripts/check-test-inventory.ps1'
 Check 'inventory checks --list process exit code' ($inventory -match '\$proc\.ExitCode -ne 0')

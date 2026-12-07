@@ -1,8 +1,8 @@
 # Y901 框架验收凭证
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-06：
-默认测试 **2162 passed / 0 failed / 97 ignored**；包含 ignored 的完整运行 **2259 passed / 0 failed**。
-唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-06 的**当前脏树平台快照（不可作发布证据）**：**2102 passed / 0 failed / 40 ignored / 266 targets**；最终仍需干净树由脚本重生成，证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
+默认测试 **2165 passed / 0 failed / 97 ignored**；包含 ignored 的完整运行 **2262 passed / 0 failed**。
+唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-07 的**当前脏树平台快照（不可作发布证据）**：**2105 passed / 0 failed / 40 ignored / 266 targets**；最终仍需干净树由脚本重生成，证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
 `dlopen` EGL/GLES3 实例化场景与整窗 CPU 回退；Web 的可选 `webgl` 路径不再只是纹理
@@ -18,10 +18,10 @@ current 资源或串写别的 surface。Web 的瞬态图集/图片上传失败�
 
 | 口径 | 数量 |
 |---|---|
-| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2162 passed / 0 failed / 97 ignored** |
-| `cargo test --workspace --offline -- --include-ignored` | **2259 passed / 0 failed** |
+| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2165 passed / 0 failed / 97 ignored** |
+| `cargo test --workspace --offline -- --include-ignored` | **2262 passed / 0 failed** |
 
-`include_ignored=2259`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
+`include_ignored=2262`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
 
 `#[ignore]` 用例的构成见下表（总数以 `docs/evidence/numbers.txt` 为准）。
 
@@ -76,8 +76,8 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| 默认测试 | **2162 passed / 0 failed / 97 ignored**（266 个测试目标） |
-| `--include-ignored` | **2259 passed / 0 failed** |
+| 默认测试 | **2165 passed / 0 failed / 97 ignored**（266 个测试目标） |
+| `--include-ignored` | **2262 passed / 0 failed** |
 | Widget ID 全局唯一性 | `UiTree::duplicate_ids()` 同时扫描主树与全部浮层；`add_node` / `insert_node` / `open_popup` / `open_modal_popup` 拒绝主树冲突、浮层冲突与新子树内部重复；关闭浮层后 id 可复用。8 条 `id_conflicts` 回归通过 |
 | Web action Debug 脱敏 | `A11yActionWithArgs` 的 `Debug` 固定把 `args` 输出为 `<redacted>`，`target` / `name` 保持可读；字段、构造器与派发契约不变，1 条回归通过 |
 | Windows 会话生命周期 | `WM_QUERYENDSESSION` 默认放行、应用守卫可同步否决并收到注销/应用关闭标志、关键关机不可否决；`WM_ENDSESSION(TRUE)` 产生 `RawEvent::SessionEnd`，`Host::on_session_end` 后执行最终 Tick/命令收尾；`WM_ENDSESSION(FALSE)` 撤回未消费事件；`WM_QUIT` 前同轮事件会先 drain。`WM_NCDESTROY` 不再污染后续窗口消息队列，HWND 与生命周期身份不匹配时 `try_close` / `close` / `Drop` / 全屏切换都不会触碰复用的新窗口。`wm_session` 14 条 + `wm_close` 6 条 + `window_session_contract` 7 条回归通过 |
@@ -153,7 +153,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| Linux 默认测试（`xvfb-run cargo test --workspace`，当前脏树快照） | **2102 passed / 0 failed / 40 ignored**（266 个测试目标；待干净树重生成） |
+| Linux 默认测试（`xvfb-run cargo test --workspace`，当前脏树快照） | **2105 passed / 0 failed / 40 ignored**（266 个测试目标；待干净树重生成） |
 | Linux x11 `check --all-targets` | exit 0 |
 | Linux x11 `golden` | 37 passed / 0 failed |
 | Linux `xvfb-run real_window` | 71 passed / 0 failed / 2 ignored（含 XDND 四步链路、Leave 不关窗、FocusIn/FocusOut 与失焦按键状态清零、wheel/side buttons、repeat、TARGETS ATOM、X11 原生弹层独立窗口 / 多层栈 / 指针与键盘抓取 / 鼠标与按键回灌 / 两路抓取冲突退避重试与自动恢复 / 失焦关闭 / 资源清理）；证据 [linux-verify-2026-12-06-m5a-fixed.log](evidence/cross-platform/linux-verify-2026-12-06-m5a-fixed.log) |

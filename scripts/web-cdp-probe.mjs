@@ -33,6 +33,19 @@
 //   退出 Fullscreen API，并读取 document.fullscreenElement 与异步拒绝错误。
 // - `multi`：在 multi.html 验证两个 canvas 的输入、IME、事件探针、ARIA 镜像、
 //   重复挂载拒绝、单实例销毁与左 canvas 重挂载互不串台。
+// - `a11y-editable-multi`：在 multi-editable.html 验证两个实例各自最多一个
+//   可编辑镜像焦点面，左右输入、文本、DOM 所有权与销毁互不串台。
+// - `a11y-editable`：在 a11y-editable.html 验证单行镜像的真实焦点、IME、
+//   全选替换、真实 Ctrl+V 单次粘贴与框架 Ctrl+Z/Ctrl+Y。
+// - `a11y-editable-textarea`：在 textarea-editable.html 验证多行 `TextArea`
+//   可编辑镜像的 `aria-multiline` / `pre-wrap`、合法 U+200B 保留、带标记
+//   tail-sentinel、真实 Enter 单换行、含换行替换、真实 Ctrl+V 粘贴与
+//   框架 Ctrl+Z/Ctrl+Y、单行/多行镜像切换与销毁清理。
+// - `nvda-editable-textarea`：真实 NVDA 验收的精简镜像模式。聚焦“备注”后
+//   键入 `nvda` 与中文标记，返回 widget、镜像 DOM、AX value 三方状态，供脚本
+//   同时断言正文变化与 NVDA speech.speak 播报。
+// - `nvda-editable-read`：不修改页面，只读取 NVDA 验收后的镜像/widget/AX
+//   当前状态，供 UIA 真实焦点往返后确认正文仍一致。
 // - `debug`：在 debug.html 验证统一诊断快照、按需帧统计、原始输入计数与
 //   统计开关；同时检查 runtime 列表、渲染器/树/宿主探针聚合，以及可筛选节点树。
 // - `debug-trace`：在 debug.html 验证 UI actionTrace 的默认关闭、显式开启、
@@ -65,6 +78,10 @@ const port = Number(process.argv[2]);
 const urlFragment = process.argv[3] ?? 'smoke.html';
 const timeoutMs = Number(process.argv[4] ?? '15000');
 const mode = process.argv[5] ?? 'title';
+const commandTimeoutMs = Math.max(
+  5000,
+  Number.isFinite(timeoutMs) ? timeoutMs : 15000
+);
 
 if (!Number.isInteger(port) || port <= 0) {
   console.error('CDP_ERROR=invalid debug port');
@@ -76,7 +93,10 @@ if (typeof WebSocket === 'undefined') {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const uniqueMarker = (prefix) =>
+  `${prefix}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
 const diagnostics = [];
+const fatalDiagnostics = [];
 
 async function findPageTarget() {
   const deadline = Date.now() + 10000;
@@ -103,6 +123,22 @@ function connect(webSocketDebuggerUrl) {
     const ws = new WebSocket(webSocketDebuggerUrl);
     const pending = new Map();
     let nextId = 1;
+    let opened = false;
+    let closed = false;
+
+    const failPending = (error) => {
+      for (const entry of pending.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      pending.clear();
+    };
+    const failSocket = (error) => {
+      if (closed) return;
+      closed = true;
+      failPending(error);
+      if (!opened) reject(error);
+    };
 
     ws.addEventListener('message', (event) => {
       let message;
@@ -113,30 +149,56 @@ function connect(webSocketDebuggerUrl) {
       }
       if (message.method === 'Runtime.exceptionThrown') {
         const details = message.params?.exceptionDetails;
-        diagnostics.push(
-          `exception: ${
-            details?.exception?.description ?? details?.text ?? 'unknown'
-          }`
-        );
+        const text = `exception: ${
+          details?.exception?.description ?? details?.text ?? 'unknown'
+        }`;
+        diagnostics.push(text);
+        fatalDiagnostics.push(text);
       } else if (message.method === 'Runtime.consoleAPICalled') {
         const text = (message.params?.args ?? [])
           .map((arg) => arg.value ?? arg.description ?? '')
           .join(' ');
-        diagnostics.push(`console.${message.params?.type ?? 'log'}: ${text}`);
+        const entry = `console.${message.params?.type ?? 'log'}: ${text}`;
+        diagnostics.push(entry);
+        if (message.params?.type === 'error') fatalDiagnostics.push(entry);
       }
       if (!message.id || !pending.has(message.id)) return;
-      const { resolve: done, reject: fail } = pending.get(message.id);
+      const { resolve: done, reject: fail, timer } = pending.get(message.id);
       pending.delete(message.id);
+      if (timer) clearTimeout(timer);
       if (message.error) fail(new Error(message.error.message));
       else done(message.result);
     });
-    ws.addEventListener('error', () => reject(new Error('CDP WebSocket 连接失败')));
+    ws.addEventListener('error', () =>
+      failSocket(new Error('CDP WebSocket 连接失败'))
+    );
+    ws.addEventListener('close', () =>
+      failSocket(new Error('CDP WebSocket 已关闭'))
+    );
     ws.addEventListener('open', () => {
+      if (closed) return;
+      opened = true;
       const send = (method, params = {}) =>
         new Promise((done, fail) => {
+          if (closed || ws.readyState !== WebSocket.OPEN) {
+            fail(new Error('CDP WebSocket 未连接'));
+            return;
+          }
           const id = nextId++;
-          pending.set(id, { resolve: done, reject: fail });
-          ws.send(JSON.stringify({ id, method, params }));
+          const timer = setTimeout(() => {
+            if (pending.delete(id)) {
+              fail(new Error(`CDP 命令超时：${method}（${commandTimeoutMs}ms）`));
+            }
+          }, commandTimeoutMs);
+          timer.unref?.();
+          pending.set(id, { resolve: done, reject: fail, timer });
+          try {
+            ws.send(JSON.stringify({ id, method, params }));
+          } catch (error) {
+            pending.delete(id);
+            clearTimeout(timer);
+            fail(error);
+          }
         });
       resolve({ ws, send });
     });
@@ -286,6 +348,198 @@ async function waitForTextArea(send, id, predicate, description) {
   );
 }
 
+async function readEditableMirrorState(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const container = document.getElementById('y901-a11y');
+      const active = document.activeElement;
+      const isElement = Boolean(active && active.nodeType === 1);
+      const owner = isElement
+        ? active.getAttribute('data-y901-editable-owner') || ''
+        : '';
+      const hasTailSentinel = (node) =>
+        Boolean(
+          node &&
+            node.getAttribute('aria-multiline') === 'true' &&
+            node.getAttribute('data-y901-tail-sentinel') === '1'
+        );
+      const visibleText = (node) => {
+        const text = node?.textContent || '';
+        return hasTailSentinel(node) && text.endsWith('\u200B')
+          ? text.slice(0, -1)
+          : text;
+      };
+      const owned = Array.from(
+        container?.querySelectorAll('[data-y901-editable-owner]') || []
+      ).map((node) => ({
+        id: node.getAttribute('data-y901-id') || '',
+        domId: node.id || '',
+        owner: node.getAttribute('data-y901-editable-owner') || '',
+        contenteditable: node.getAttribute('contenteditable') || '',
+        multiline: node.getAttribute('aria-multiline') || '',
+        style: node.getAttribute('style') || '',
+        tabindex: node.getAttribute('tabindex') || '',
+        tailSentinel: hasTailSentinel(node),
+        text: visibleText(node),
+        rawText: node.textContent || ''
+      }));
+      const contenteditable = Array.from(
+        container?.querySelectorAll('[contenteditable]') || []
+      ).map((node) => ({
+        id: node.getAttribute('data-y901-id') || '',
+        value: node.getAttribute('contenteditable') || '',
+        multiline: node.getAttribute('aria-multiline') || '',
+        style: node.getAttribute('style') || ''
+      }));
+      const selection = document.getSelection();
+      const stripTailSentinel = hasTailSentinel(active);
+      const offsetOf = (node, offset) => {
+        if (!isElement || !node || !container?.contains(node)) return -1;
+        const range = document.createRange();
+        range.selectNodeContents(active);
+        try {
+          range.setEnd(node, offset);
+        } catch {
+          return -1;
+        }
+        const text = range.toString();
+        return stripTailSentinel && text.endsWith('\u200B')
+          ? text.length - 1
+          : text.length;
+      };
+      const anchorOffset = selection
+        ? offsetOf(selection.anchorNode, selection.anchorOffset)
+        : -1;
+      const focusOffset = selection
+        ? offsetOf(selection.focusNode, selection.focusOffset)
+        : -1;
+      const ime = document.getElementById('y901-ime');
+      const textarea = document.getElementById('y901-ime-multiline');
+      const secret = String(
+        window.y901EditableConfig?.sensitiveSecret ?? ''
+      );
+      const proxy = (element) =>
+        element
+          ? {
+              exists: true,
+              id: element.id || '',
+              type: String(element.type || ''),
+              valueLength: String(element.value || '').length,
+              valueEmpty: String(element.value || '') === '',
+              ariaHidden: element.getAttribute('aria-hidden') || '',
+              active: document.activeElement === element,
+              insideA11y: Boolean(container?.contains(element)),
+              tabIndex: element.getAttribute('tabindex') || ''
+            }
+          : { exists: false };
+      const sensitiveNodes = [container, ime, textarea].filter(Boolean);
+      const attributeNames = [
+        'aria-label',
+        'aria-description',
+        'aria-roledescription',
+        'aria-valuetext',
+        'data-y901-action-args',
+        'data-y901-value',
+        'value'
+      ];
+      const secretLeak = {
+        configured: secret !== '',
+        containerText:
+          secret !== '' &&
+          String(container?.textContent || '').includes(secret),
+        proxyValues:
+          secret !== '' &&
+          sensitiveNodes.some((node) =>
+            String(node.value || '').includes(secret)
+          ),
+        attributes:
+          secret !== '' &&
+          sensitiveNodes.some((node) =>
+            attributeNames.some((name) =>
+              String(node.getAttribute(name) || '').includes(secret)
+            )
+          )
+      };
+      secretLeak.any =
+        secretLeak.containerText ||
+        secretLeak.proxyValues ||
+        secretLeak.attributes;
+      return {
+        activeTag: isElement ? active.tagName || '' : '',
+        activeId: isElement ? active.id || '' : '',
+        activeRole: isElement ? active.getAttribute('role') || '' : '',
+        activeOwner: owner,
+        activeContenteditable: isElement
+          ? active.getAttribute('contenteditable') || ''
+          : '',
+        activeMultiline: isElement
+          ? active.getAttribute('aria-multiline') || ''
+          : '',
+        activeStyle: isElement ? active.getAttribute('style') || '' : '',
+        activeTailSentinel: isElement ? hasTailSentinel(active) : false,
+        activeInsideContainer: Boolean(isElement && container?.contains(active)),
+        activeY901Id: isElement
+          ? active.getAttribute('data-y901-id') || ''
+          : '',
+        activeText: isElement ? visibleText(active) : '',
+        activeRawText: isElement ? active.textContent || '' : '',
+        owned,
+        contenteditable,
+        selection: {
+          anchorOffset,
+          focusOffset,
+          direction: selection?.direction || '',
+          collapsed: anchorOffset === focusOffset
+        },
+        ime: proxy(ime),
+        textarea: proxy(textarea),
+        secretLeak
+      };
+    })()`
+  );
+}
+
+async function waitForEditableMirror(send, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readEditableMirrorState(send);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；lastError=${lastError || 'none'}；` +
+      `最后一次镜像=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function waitForDomValue(send, expression, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await evaluate(send, expression);
+      if (predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；lastError=${lastError || 'none'}；` +
+      `最后一次 DOM=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
 function utf16OffsetFromUtf8Byte(text, byteOffset) {
   const encoded = new TextEncoder().encode(String(text ?? ''));
   let end = Math.max(0, Math.min(Number(byteOffset) || 0, encoded.length));
@@ -375,13 +629,13 @@ async function waitForImeProxy(
   );
 }
 
-async function readImeProxyAxNode(send, imeId = 'y901-ime') {
+async function readAxNodeBySelector(send, selector) {
   await send('DOM.enable');
   await send('Accessibility.enable');
   const documentNode = await send('DOM.getDocument', { depth: 1 });
   const found = await send('DOM.querySelector', {
     nodeId: documentNode.root.nodeId,
-    selector: `#${imeId}`,
+    selector,
   });
   if (!found?.nodeId) {
     return {
@@ -449,6 +703,28 @@ async function readImeProxyAxNode(send, imeId = 'y901-ime') {
   };
 }
 
+async function readImeProxyAxNode(send, imeId = 'y901-ime') {
+  return readAxNodeBySelector(send, `#${imeId}`);
+}
+
+async function readMirrorAxNode(send, y901Id) {
+  const domId = await evaluate(
+    send,
+    `(() => {
+      const container = document.getElementById('y901-a11y');
+      const node = Array.from(
+        container?.querySelectorAll('[data-y901-id]') || []
+      ).find(
+        (candidate) =>
+          candidate.getAttribute('data-y901-id') === ${JSON.stringify(y901Id)}
+      );
+      return node?.id || '';
+    })()`
+  );
+  if (!domId) return null;
+  return readAxNodeBySelector(send, `[id=${JSON.stringify(domId)}]`);
+}
+
 function normalizeAxText(value) {
   return String(value ?? '').replace(/\r\n?|\n/g, ' ');
 }
@@ -470,6 +746,25 @@ async function waitForImeProxyAx(send, imeId, predicate, description) {
     `${description} timed out; lastError=${lastError || 'none'}; ` +
       `lastAx=${JSON.stringify(last)}; ` +
       `events=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function waitForMirrorAx(send, y901Id, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readMirrorAxNode(send, y901Id);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} timed out; lastError=${lastError || 'none'}; ` +
+      `lastAx=${JSON.stringify(last)}`
   );
 }
 
@@ -685,6 +980,127 @@ async function focusMultiNode(send, instanceId, canvasId, nodeId) {
     `等待 ${instanceId}.${nodeId} 获得框架焦点`
   );
   return { node, tree: focused, click: { x, y } };
+}
+
+async function focusMultiMirrorNode(
+  send,
+  instanceId,
+  canvasId,
+  nodeId,
+  edgeInset = 4
+) {
+  const tree = await waitForMultiTree(
+    send,
+    instanceId,
+    (candidate) => {
+      const node = findNode(candidate, nodeId);
+      return node && node.rect && node.rect.w > 0 && node.rect.h > 0;
+    },
+    `等待 ${instanceId}.${nodeId} 完成布局`
+  );
+  const node = findNode(tree, nodeId);
+  const canvas = await evaluate(
+    send,
+    `(() => {
+      const r = document.getElementById(${JSON.stringify(canvasId)}).getBoundingClientRect();
+      return { left: r.left, top: r.top, dpr: window.devicePixelRatio };
+    })()`
+  );
+  const x =
+    canvas.left +
+    (node.rect.x + node.rect.w - Math.max(4, edgeInset)) / canvas.dpr;
+  const y = canvas.top + (node.rect.y + node.rect.h / 2) / canvas.dpr;
+  await dispatchClick(send, x, y);
+  const focused = await waitForMultiTree(
+    send,
+    instanceId,
+    (candidate) => findNode(candidate, nodeId)?.focused === true,
+    `等待 ${instanceId}.${nodeId} 获得框架焦点`
+  );
+  return { node, tree: focused, click: { x, y } };
+}
+
+async function readMultiEditableState(send, instanceId) {
+  return evaluate(
+    send,
+    `(() => {
+      const instance = ${JSON.stringify(instanceId)};
+      const container = document.getElementById('y901-a11y-' + instance);
+      const ime = document.getElementById('y901-ime-' + instance);
+      const textarea = document.getElementById(
+        'y901-ime-' + instance + '-multiline'
+      );
+      const active = document.activeElement;
+      const isElement = Boolean(active && active.nodeType === 1);
+      const owned = Array.from(
+        container?.querySelectorAll('[data-y901-editable-owner]') || []
+      ).map((node) => ({
+        id: node.getAttribute('data-y901-id') || '',
+        domId: node.id || '',
+        owner: node.getAttribute('data-y901-editable-owner') || '',
+        text: node.textContent || ''
+      }));
+      const contenteditable = Array.from(
+        container?.querySelectorAll('[contenteditable]') || []
+      ).map((node) => ({
+        id: node.getAttribute('data-y901-id') || '',
+        value: node.getAttribute('contenteditable') || '',
+        text: node.textContent || ''
+      }));
+      const proxy = (element) =>
+        element
+          ? {
+              exists: true,
+              active: document.activeElement === element,
+              type: String(element.type || ''),
+              value: String(element.value || ''),
+              ariaHidden: element.getAttribute('aria-hidden') || ''
+            }
+          : { exists: false, active: false, type: '', value: '', ariaHidden: '' };
+      return {
+        instance,
+        containerExists: Boolean(container),
+        activeTag: isElement ? active.tagName || '' : '',
+        activeId: isElement ? active.id || '' : '',
+        activeOwner: isElement
+          ? active.getAttribute('data-y901-editable-owner') || ''
+          : '',
+        activeY901Id: isElement
+          ? active.getAttribute('data-y901-id') || ''
+          : '',
+        activeText: isElement ? active.textContent || '' : '',
+        activeContenteditable: isElement
+          ? active.getAttribute('contenteditable') || ''
+          : '',
+        activeInsideContainer: Boolean(
+          isElement && container && container.contains(active)
+        ),
+        owned,
+        contenteditable,
+        containerText: container ? container.textContent || '' : '',
+        ime: proxy(ime),
+        textarea: proxy(textarea)
+      };
+    })()`
+  );
+}
+
+async function waitForMultiEditable(
+  send,
+  instanceId,
+  predicate,
+  description
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await readMultiEditableState(send, instanceId);
+    if (last && predicate(last)) return last;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；instance=${instanceId}；最后一次状态=${JSON.stringify(last)}`
+  );
 }
 
 async function waitForMultiA11y(
@@ -975,6 +1391,58 @@ async function dispatchMetaKey(send, key, code, virtualKeyCode) {
   await dispatchModifierKey(send, key, code, virtualKeyCode, 4);
 }
 
+async function copyExternalTextToClipboard(send, text) {
+  const seeded = await evaluate(
+    send,
+    `(() => {
+      let source = document.getElementById('__y901_clipboard_source');
+      if (!source) {
+        source = document.createElement('textarea');
+        source.id = '__y901_clipboard_source';
+        source.setAttribute('aria-hidden', 'true');
+        source.style.cssText =
+          'position:fixed;left:0;top:0;width:1px;height:1px;' +
+          'opacity:0;pointer-events:none;z-index:2147483647;';
+        document.body.appendChild(source);
+      }
+      source.value = ${JSON.stringify(text)};
+      source.focus();
+      source.select();
+      return {
+        value: source.value,
+        focused: document.activeElement === source,
+        selectionStart: source.selectionStart,
+        selectionEnd: source.selectionEnd
+      };
+    })()`
+  );
+  if (
+    !seeded ||
+    seeded.value !== text ||
+    seeded.focused !== true ||
+    seeded.selectionStart !== 0 ||
+    seeded.selectionEnd !== text.length
+  ) {
+    throw new Error(
+      `外部剪贴板种子准备失败：${JSON.stringify(seeded)}`
+    );
+  }
+  await dispatchCtrlKey(send, 'c', 'KeyC', 67);
+  await sleep(120);
+  const removed = await evaluate(
+    send,
+    `(() => {
+      const source = document.getElementById('__y901_clipboard_source');
+      if (!source) return false;
+      source.remove();
+      return true;
+    })()`
+  );
+  if (!removed) {
+    throw new Error('外部剪贴板种子没有清理');
+  }
+}
+
 async function dispatchTab(send, shift = false) {
   const common = {
     key: 'Tab',
@@ -1257,7 +1725,7 @@ async function runClipboardRoundTrip(send, label) {
     `等待 ${label} Y901 复制内容经真实 Ctrl+V 进入外部输入框`
   );
 
-  const marker = `EXTERNAL-${label}-901`;
+  const marker = uniqueMarker(`EXTERNAL-${label}`);
   await evaluate(
     send,
     `(() => {
@@ -1549,7 +2017,7 @@ async function runInteractionMode(send) {
   );
 
   // 反向：外部输入框复制一个唯一标记，再回到 Y901 粘贴。
-  const marker = 'EXTERNAL-901';
+  const marker = uniqueMarker('EXTERNAL');
   await evaluate(
     send,
     `(() => {
@@ -1626,6 +2094,7 @@ async function runInteractionMode(send) {
     clipboardOut: copied,
     externalPasted: externalPasted.value,
     clipboardIn: String(findNode(pastedTree, 'user-in').value ?? ''),
+    marker,
     metaClipboard: metaCopied,
     spaceCommandCount: afterSpace.commandCount,
     spaceLastCommand: afterSpace.lastCommand,
@@ -3255,7 +3724,9 @@ async function readA11ySurface(
     atomic: axPropertyIsTrue(liveRegionProperties.atomic),
     properties: liveRegionProperties,
   };
-  const axSecretLeakCount = (dom.probeSecrets ?? []).filter((secret) =>
+  const axProbeSecrets = dom.probeSecrets ?? [];
+  delete dom.probeSecrets;
+  const axSecretLeakCount = axProbeSecrets.filter((secret) =>
     JSON.stringify(rawAxNodes).includes(secret)
   ).length;
   const activeDescendantOf = (rawNode) => {
@@ -3476,8 +3947,10 @@ async function runA11yMode(send) {
     '等待第二个敏感字段接管 IME 桥'
   );
   const sensitiveSwitch = {
-    staleValueBefore: String(passwordStaleComposition.dom.ime?.value ?? ''),
-    imeValueAfter: String(secretNoteFocused.dom.ime?.value ?? ''),
+    staleValueLengthBefore: String(
+      passwordStaleComposition.dom.ime?.value ?? ''
+    ).length,
+    imeValueLengthAfter: String(secretNoteFocused.dom.ime?.value ?? '').length,
     imeTypeAfter: String(secretNoteFocused.dom.ime?.type ?? ''),
     proxyIdAfter: String(secretNoteFocused.dom.ime?.proxyId ?? ''),
     activeIdAfter: String(secretNoteFocused.dom.activeId ?? ''),
@@ -3705,8 +4178,8 @@ function a11yFormDetail(surface, id) {
   return surface.dom.details.find((node) => node.id === id) ?? null;
 }
 
-// 镜像内容会在语义变化时整体重建，group 的 backendDOMNodeId 因此不是稳定
-// 标识；AX 断言改按角色 + 可访问名字定位当前节点。
+// 镜像节点现在会稳定复用，但 AX 快照仍按角色 + 可访问名字定位；这样测试
+// 关注“当前可访问语义”，不会被无关节点的 backendDOMNodeId 变化掩盖。
 function a11yFormAxGroup(surface, name) {
   return (
     surface.ax.find(
@@ -4110,6 +4583,60 @@ async function runA11yFormMode(send) {
   );
   const initialSurface = await readFormSurface();
   const observerInstall = await installA11yFormObserver(send);
+  // 稳定节点验收：先保存真实 DOM 对象引用，后续只比较对象身份。不能只比
+  // id/role/文本——整树重建也能让这些字段“看起来一样”，却会打断读屏导航。
+  const reconcileSeed = await evaluate(
+    send,
+    `(() => {
+      const container = document.getElementById('y901-a11y');
+      const find = (id) =>
+        Array.from(container?.querySelectorAll('[data-y901-id]') || [])
+          .find((node) => node.getAttribute('data-y901-id') === id) || null;
+      const email = find(${JSON.stringify(emailId)});
+      const table = find(${JSON.stringify(tableId)});
+      const row0 = find('form-summary#r0');
+      const row1 = find('form-summary#r1');
+      const row2 = find('form-summary#r2');
+      if (!container || !email || !table || !row0 || !row1 || !row2) {
+        return {
+          ok: false,
+          hasContainer: Boolean(container),
+          hasEmail: Boolean(email),
+          hasTable: Boolean(table),
+          hasRow0: Boolean(row0),
+          hasRow1: Boolean(row1),
+          hasRow2: Boolean(row2)
+        };
+      }
+      const tableOrder = Array.from(table.children)
+        .map((node) => node.getAttribute('data-y901-id') || '')
+        .filter(Boolean);
+      window.__y901AriaReconcile = {
+        container,
+        email,
+        emailParent: email.parentElement,
+        table,
+        tableOrder,
+        row0,
+        row1,
+        row2
+      };
+      return {
+        ok: true,
+        emailId: email.id || '',
+        tableId: table.id || '',
+        row0Id: row0.id || '',
+        row1Id: row1.id || '',
+        row2Id: row2.id || '',
+        tableOrder,
+        emailFocused: email.getAttribute('data-y901-focused') || '',
+        row0Selected: row0.getAttribute('aria-selected') || ''
+      };
+    })()`
+  );
+  if (!reconcileSeed?.ok) {
+    throw new Error(`a11y-form 稳定节点基线准备失败：${JSON.stringify(reconcileSeed)}`);
+  }
 
   await focusTextInput(send, emailId);
   const emailSurface = await waitFormSurface(
@@ -4128,6 +4655,98 @@ async function runA11yFormMode(send) {
   await sleep(650);
   const emailIdleSurface = await readFormSurface();
   const emailIdleObserver = await readA11yFormObserver(send);
+  const emailReconcile = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaReconcile;
+      if (!state) return null;
+      const container = document.getElementById('y901-a11y');
+      const find = (id) =>
+        Array.from(container?.querySelectorAll('[data-y901-id]') || [])
+          .find((node) => node.getAttribute('data-y901-id') === id) || null;
+      return {
+        emailSameNode: state.email === find(${JSON.stringify(emailId)}),
+        emailConnected: Boolean(state.email?.isConnected),
+        emailParentSame: Boolean(
+          state.emailParent &&
+          state.email.parentElement === state.emailParent
+        ),
+        emailFocused:
+          state.email?.getAttribute('data-y901-focused') || '',
+        tableSameNode: state.table === find(${JSON.stringify(tableId)}),
+        row0SameNode: state.row0 === find('form-summary#r0'),
+        emailRole: state.email?.getAttribute('role') || '',
+        emailId: state.email?.getAttribute('data-y901-id') || ''
+      };
+    })()`
+  );
+  const childTamper = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaReconcile;
+      if (!state) return null;
+      const container = document.getElementById('y901-a11y');
+      state.table.insertBefore(state.row1, state.row0);
+      state.row2.remove();
+      window.__y901AriaChildTamper = {
+        container,
+        table: state.table,
+        row2: state.row2,
+        expectedOrder: state.tableOrder
+      };
+      return {
+        ok: true,
+        row2ConnectedAfterRemove: Boolean(state.row2?.isConnected),
+        nodeCountAfter:
+          container?.querySelectorAll('[data-y901-id]').length || 0,
+        orderAfter: Array.from(state.table.children)
+          .map((node) => node.getAttribute('data-y901-id') || '')
+          .filter(Boolean)
+      };
+    })()`
+  );
+  if (
+    !childTamper?.ok ||
+    childTamper.row2ConnectedAfterRemove ||
+    childTamper.nodeCountAfter >= initialSurface.dom.count
+  ) {
+    throw new Error(
+      `a11y-form 单节点删除/重排篡改准备失败：${JSON.stringify(childTamper)}`
+    );
+  }
+  const childRecoveredSurface = await waitFormSurface(
+    (surface) =>
+      surface.dom.count === initialSurface.dom.count &&
+      surface.dom.details.some((node) => node.id === 'form-summary#r2') &&
+      surface.dom.activeId === 'y901-ime',
+    '等待同指纹帧恢复被删除的单个镜像节点并修正行顺序'
+  );
+  const childReconcile = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaChildTamper;
+      if (!state) return null;
+      const order = Array.from(state.table.children)
+        .map((node) => node.getAttribute('data-y901-id') || '')
+        .filter(Boolean);
+      return {
+        row2SameNode: state.row2 ===
+          Array.from(
+            state.container?.querySelectorAll('[data-y901-id]') || []
+          ).find(
+            (node) =>
+              node.getAttribute('data-y901-id') === 'form-summary#r2'
+          ),
+        row2Connected: Boolean(state.row2?.isConnected),
+        row2ParentSame: state.row2?.parentElement === state.table,
+        tableSameNode: Boolean(state.table?.isConnected),
+        order,
+        expectedOrder: state.expectedOrder,
+        orderRestored:
+          JSON.stringify(order) === JSON.stringify(state.expectedOrder)
+      };
+    })()`
+  );
 
   const freshnessTamper = await evaluate(
     send,
@@ -4582,6 +5201,30 @@ async function runA11yFormMode(send) {
       a11yFormDetail(surface, 'form-summary#r1')?.selected === 'true',
     '等待 ARIA 拓扑恢复后的委托 click 仍能选中表格单元格'
   );
+  const topologyClickReconcile = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaReconcile;
+      if (!state) return null;
+      const container = document.getElementById('y901-a11y');
+      const find = (id) =>
+        Array.from(container?.querySelectorAll('[data-y901-id]') || [])
+          .find((node) => node.getAttribute('data-y901-id') === id) || null;
+      return {
+        tableSameNode: state.table === find(${JSON.stringify(tableId)}),
+        row0SameNode: state.row0 === find('form-summary#r0'),
+        row1SameNode: state.row1 === find('form-summary#r1'),
+        row0Connected: Boolean(state.row0?.isConnected),
+        row1Connected: Boolean(state.row1?.isConnected),
+        row0Selected:
+          state.row0?.getAttribute('aria-selected') || '',
+        row1Selected:
+          state.row1?.getAttribute('aria-selected') || '',
+        row0Role: state.row0?.getAttribute('role') || '',
+        row1Role: state.row1?.getAttribute('role') || ''
+      };
+    })()`
+  );
 
   await focusTextInput(send, phoneId);
   const phoneSurface = await waitFormSurface(
@@ -4600,6 +5243,33 @@ async function runA11yFormMode(send) {
   await sleep(350);
   const phoneIdleSurface = await readFormSurface();
   const phoneIdleObserver = await readA11yFormObserver(send);
+  const phoneReconcile = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901AriaReconcile;
+      if (!state) return null;
+      const container = document.getElementById('y901-a11y');
+      const find = (id) =>
+        Array.from(container?.querySelectorAll('[data-y901-id]') || [])
+          .find((node) => node.getAttribute('data-y901-id') === id) || null;
+      return {
+        emailSameNode: state.email === find(${JSON.stringify(emailId)}),
+        emailConnected: Boolean(state.email?.isConnected),
+        emailParentSame: Boolean(
+          state.emailParent &&
+          state.email.parentElement === state.emailParent
+        ),
+        emailFocused:
+          state.email?.getAttribute('data-y901-focused') || '',
+        tableSameNode: state.table === find(${JSON.stringify(tableId)}),
+        row0SameNode: state.row0 === find('form-summary#r0'),
+        phoneFocused:
+          find(${JSON.stringify(phoneId)})?.getAttribute(
+            'data-y901-focused'
+          ) || ''
+      };
+    })()`
+  );
 
   await focusTextInput(send, emailId);
   const emailAgainSurface = await waitFormSurface(
@@ -4723,12 +5393,12 @@ async function runA11yFormMode(send) {
       emailAnnouncement,
       sensitiveAnnouncement,
       phoneValue,
-      sensitiveError,
+      sensitiveErrorConfigured: sensitiveError !== '',
       sensitiveGroupId,
       tableId,
       tableLabel,
       activeCellDomId,
-      sensitiveSecret: String(config.sensitiveSecret ?? ''),
+      sensitiveSecretConfigured: String(config.sensitiveSecret ?? '') !== '',
     },
     backendNodeIds: backendIds,
     initial: summarizeA11yFormReady(
@@ -4737,6 +5407,20 @@ async function runA11yFormMode(send) {
       sensitiveGroupId,
       sensitiveLabel
     ),
+    reconcile: {
+      seed: reconcileSeed,
+      afterEmailFocus: emailReconcile,
+      afterRowClick: topologyClickReconcile,
+      afterPhoneFocus: phoneReconcile,
+      childTamper,
+      childRecovered: {
+        node: childReconcile,
+        surface: {
+          count: childRecoveredSurface.dom.count,
+          activeId: childRecoveredSurface.dom.activeId,
+        },
+      },
+    },
     observers: {
       install: observerInstall,
       email: emailObserver,
@@ -6800,6 +7484,267 @@ async function runFullscreenMode(send) {
   };
 }
 
+async function runEditableMirrorMultiMode(send) {
+  await Promise.all([
+    waitForMultiTree(
+      send,
+      'left',
+      (tree) => Boolean(findNode(tree, 'user-in')),
+      '等待 left 实例安装可编辑镜像演示树'
+    ),
+    waitForMultiTree(
+      send,
+      'right',
+      (tree) => Boolean(findNode(tree, 'user-in')),
+      '等待 right 实例安装可编辑镜像演示树'
+    ),
+  ]);
+
+  const leftInitial = await waitForMultiTextInput(
+    send,
+    'left',
+    'user-in',
+    () => true,
+    '读取 left 可编辑镜像初始文本'
+  );
+  const rightInitial = await waitForMultiTextInput(
+    send,
+    'right',
+    'user-in',
+    () => true,
+    '读取 right 可编辑镜像初始文本'
+  );
+
+  await focusMultiMirrorNode(send, 'left', 'canvas-left', 'user-in');
+  const leftMirror = await waitForMultiEditable(
+    send,
+    'left',
+    (state) =>
+      state.containerExists &&
+      state.activeInsideContainer &&
+      state.activeY901Id === 'user-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeOwner.includes('left') &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.active === false &&
+      state.textarea.ariaHidden === 'true',
+    '等待 left 单行输入进入可编辑镜像'
+  );
+  if (leftMirror.activeText !== leftInitial.text) {
+    throw new Error(
+      `left 镜像初始文本不一致：mirror=${JSON.stringify(
+        leftMirror.activeText
+      )} widget=${JSON.stringify(leftInitial.text)}`
+    );
+  }
+
+  const rightIdle = await waitForMultiEditable(
+    send,
+    'right',
+    (state) =>
+      state.containerExists &&
+      state.owned.length === 0 &&
+      state.contenteditable.length === 0,
+    '等待 right 在 left 聚焦时保持无可编辑镜像'
+  );
+
+  await dispatchKey(send, {
+    key: 'L',
+    code: 'KeyL',
+    virtualKeyCode: 76,
+    text: 'L',
+  });
+  const leftTyped = await waitForMultiTextInput(
+    send,
+    'left',
+    'user-in',
+    (state) => state.text === `${leftInitial.text}L`,
+    '等待 left 可编辑镜像接收 ASCII 输入'
+  );
+  await waitForMultiEditable(
+    send,
+    'left',
+    (state) =>
+      state.activeY901Id === 'user-in' &&
+      state.activeText === leftTyped.text &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待 left 镜像文本回写'
+  );
+  const rightUntouched = await waitForMultiTextInput(
+    send,
+    'right',
+    'user-in',
+    (state) => state.text === rightInitial.text,
+    '等待 right 文本不受 left 输入影响'
+  );
+
+  await focusMultiMirrorNode(send, 'right', 'canvas-right', 'user-in');
+  const rightMirror = await waitForMultiEditable(
+    send,
+    'right',
+    (state) =>
+      state.containerExists &&
+      state.activeInsideContainer &&
+      state.activeY901Id === 'user-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeOwner.includes('right') &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待 right 单行输入进入可编辑镜像'
+  );
+  if (rightMirror.activeText !== rightInitial.text) {
+    throw new Error(
+      `right 镜像初始文本不一致：mirror=${JSON.stringify(
+        rightMirror.activeText
+      )} widget=${JSON.stringify(rightInitial.text)}`
+    );
+  }
+  if (leftMirror.activeOwner === rightMirror.activeOwner) {
+    throw new Error(
+      `左右镜像所有权标记相同：${leftMirror.activeOwner}`
+    );
+  }
+  const leftIdle = await waitForMultiEditable(
+    send,
+    'left',
+    (state) =>
+      state.owned.length === 0 &&
+      state.contenteditable.length === 0 &&
+      state.activeInsideContainer === false,
+    '等待 left 镜像在 right 聚焦后退出唯一焦点面'
+  );
+
+  await dispatchKey(send, {
+    key: 'R',
+    code: 'KeyR',
+    virtualKeyCode: 82,
+    text: 'R',
+  });
+  const rightTyped = await waitForMultiTextInput(
+    send,
+    'right',
+    'user-in',
+    (state) => state.text === `${rightInitial.text}R`,
+    '等待 right 可编辑镜像接收 ASCII 输入'
+  );
+  await waitForMultiEditable(
+    send,
+    'right',
+    (state) =>
+      state.activeY901Id === 'user-in' &&
+      state.activeText === rightTyped.text &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待 right 镜像文本回写'
+  );
+  const leftStill = await waitForMultiTextInput(
+    send,
+    'left',
+    'user-in',
+    (state) => state.text === leftTyped.text,
+    '等待 left 文本不受 right 输入影响'
+  );
+
+  const disposed = await evaluate(
+    send,
+    `window.y901Multi.disposeInstance('right')`
+  );
+  if (!disposed?.ok) {
+    throw new Error(`销毁 right 实例失败：${JSON.stringify(disposed)}`);
+  }
+  const rightGone = await waitForMultiEditable(
+    send,
+    'right',
+    (state) =>
+      !state.containerExists &&
+      !state.ime.exists &&
+      !state.textarea.exists,
+    '等待 right 镜像、ARIA 容器与 IME 代理销毁'
+  );
+
+  // 第二次点击左实例刻意换一个横向落点：TextInput 的 400ms/4px
+  // 双击检测会选中整词，测试“重新进入镜像”时不应误触该交互。
+  await focusMultiMirrorNode(send, 'left', 'canvas-left', 'user-in', 12);
+  const leftAgain = await waitForMultiEditable(
+    send,
+    'left',
+    (state) =>
+      state.activeInsideContainer &&
+      state.activeY901Id === 'user-in' &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待 right 销毁后 left 可重新进入镜像焦点'
+  );
+  if (leftAgain.activeText !== leftTyped.text) {
+    throw new Error(
+      `left 重新进入镜像后文本不一致：mirror=${JSON.stringify(
+        leftAgain.activeText
+      )} widget=${JSON.stringify(leftTyped.text)} active=${JSON.stringify(
+        leftAgain.active.tag
+      )}#${JSON.stringify(leftAgain.active.id)} owned=${leftAgain.owned.length}`
+    );
+  }
+  await dispatchKey(send, {
+    key: 'K',
+    code: 'KeyK',
+    virtualKeyCode: 75,
+    text: 'K',
+  });
+  const leftFinal = await waitForMultiTextInput(
+    send,
+    'left',
+    'user-in',
+    (state) => state.text === `${leftTyped.text}K`,
+    '等待销毁 right 后 left 继续接收输入'
+  );
+  await waitForMultiEditable(
+    send,
+    'left',
+    (state) =>
+      state.activeText === leftFinal.text &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待 right 销毁后 left 镜像继续同步'
+  );
+
+  return {
+    initial: {
+      left: leftInitial.text,
+      right: rightInitial.text
+    },
+    left: {
+      owner: leftMirror.activeOwner,
+      typed: leftTyped.text,
+      mirror: leftMirror.activeText,
+      idleOwned: leftIdle.owned.length,
+      idleContenteditable: leftIdle.contenteditable.length
+    },
+    right: {
+      typed: rightTyped.text,
+      mirror: rightMirror.activeText,
+      untouchedByLeft: rightUntouched.text,
+      idleOwned: rightIdle.owned.length,
+      idleContenteditable: rightIdle.contenteditable.length,
+      disposed: rightGone.containerExists === false
+    },
+    owners: {
+      left: leftMirror.activeOwner,
+      right: rightMirror.activeOwner,
+      distinct: leftMirror.activeOwner !== rightMirror.activeOwner
+    },
+    isolation: {
+      leftStill: leftStill.text,
+      leftAgain: leftAgain.activeText,
+      leftFinal: leftFinal.text
+    }
+  };
+}
+
 async function runMultiMode(send) {
   await Promise.all([
     waitForMultiTree(
@@ -8449,46 +9394,1814 @@ async function runTemplateLifecycleMode(send) {
   };
 }
 
+async function runEditableMirrorMode(send) {
+  const config = await waitForDomValue(
+    send,
+    `window.y901EditableConfig || null`,
+    (value) => Boolean(value?.emailId && value?.phoneId && value?.sensitiveId),
+    '等待 editable mirror 页面配置'
+  );
+
+  const readyTree = await waitForTree(
+    send,
+    (tree) => {
+      const node = findNode(tree, config.emailId);
+      return node && node.rect && node.rect.w > 0 && node.rect.h > 0;
+    },
+    '等待 editable mirror 页面布局完成'
+  );
+  const emailClick = await focusNode(send, config.emailId);
+  const emailMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeOwner !== '' &&
+      state.activeInsideContainer &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.ariaHidden === 'true' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待邮箱单行输入进入可编辑 ARIA 镜像'
+  );
+  const emailInitial = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.focused === true,
+    '等待邮箱 TextInput 获得框架焦点'
+  );
+  if (emailMirror.activeText !== emailInitial.text) {
+    throw new Error(
+      `邮箱镜像初始文本不一致：mirror=${JSON.stringify(
+        emailMirror.activeText
+      )} widget=${JSON.stringify(emailInitial.text)}`
+    );
+  }
+
+  const emailAx = await waitForMirrorAx(
+    send,
+    config.emailId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.role === 'textbox' &&
+      ax.name === config.emailLabel,
+    '等待邮箱镜像在 Chrome AXTree 中成为焦点 textbox'
+  );
+  const emailProxyAx = await readImeProxyAxNode(send, 'y901-ime');
+  const emailTextareaAx = await readImeProxyAxNode(
+    send,
+    'y901-ime-multiline'
+  );
+  if (
+    (emailProxyAx.found && emailProxyAx.focused) ||
+    (emailTextareaAx.found && emailTextareaAx.focused)
+  ) {
+    throw new Error(
+      `镜像聚焦时隐藏原生代理仍在 AX 焦点：ime=${JSON.stringify(
+        emailProxyAx
+      )} textarea=${JSON.stringify(emailTextareaAx)}`
+    );
+  }
+
+  const typedChars = ['a', 'b', 'c'];
+  let typedState = emailInitial;
+  for (const ch of typedChars) {
+    const expected = `${typedState.text}${ch}`;
+    await dispatchKey(send, {
+      key: ch,
+      code: `Key${ch.toUpperCase()}`,
+      virtualKeyCode: ch.toUpperCase().charCodeAt(0),
+      text: ch,
+    });
+    typedState = await waitForTextInput(
+      send,
+      config.emailId,
+      (state) => state.text === expected,
+      `等待 ASCII ${JSON.stringify(ch)} 进入 TextInput`
+    );
+  }
+  const typedMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === typedState.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(typedState.text, typedState.cursor),
+    '等待镜像文本与光标回写 ASCII 输入'
+  );
+
+  const backspaceText = Array.from(typedState.text).slice(0, -1).join('');
+  await dispatchKey(send, {
+    key: 'Backspace',
+    code: 'Backspace',
+    virtualKeyCode: 8,
+  });
+  const backspaceState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === backspaceText,
+    '等待 Backspace 通过框架删除镜像文本'
+  );
+  const backspaceMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === backspaceState.text,
+    '等待镜像文本与 Backspace 同步'
+  );
+
+  await send('Input.insertText', { text: '你' });
+  const unicodeState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === `${backspaceState.text}你`,
+    '等待 Unicode 文本通过 input 事件进入 TextInput'
+  );
+  const unicodeMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === unicodeState.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(unicodeState.text, unicodeState.cursor),
+    '等待镜像文本与 Unicode 光标同步'
+  );
+
+  await dispatchKey(send, {
+    key: 'Enter',
+    code: 'Enter',
+    virtualKeyCode: 13,
+  });
+  await sleep(250);
+  const enterState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === unicodeState.text,
+    '等待 Enter 被单行镜像拒绝'
+  );
+  const enterMirror = await readEditableMirrorState(send);
+  if (
+    enterMirror.activeText !== unicodeState.text ||
+    /[\r\n\u2028\u2029]/.test(enterMirror.activeText)
+  ) {
+    throw new Error(
+      `Enter 在单行镜像中产生了换行：${JSON.stringify({
+        widget: enterState.text,
+        mirror: enterMirror.activeText,
+      })}`
+    );
+  }
+
+  const compositionStart = utf16OffsetFromUtf8Byte(
+    unicodeState.text,
+    unicodeState.cursor
+  );
+  await send('Input.imeSetComposition', {
+    text: 'ni',
+    selectionStart: 2,
+    selectionEnd: 2,
+    replacementStart: compositionStart,
+    replacementEnd: compositionStart,
+  });
+  const composingState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === unicodeState.text && state.preedit === 'ni',
+    '等待真实 IME 预编辑串进入镜像 TextInput'
+  );
+  const composingMirror = await readEditableMirrorState(send);
+  await send('Input.insertText', { text: '你' });
+  const committedState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) =>
+      state.text === `${unicodeState.text}你` && state.preedit === '',
+    '等待真实 IME 提交文本并清空预编辑'
+  );
+  const committedMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === committedState.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(committedState.text, committedState.cursor),
+    '等待 IME 提交后的镜像文本与选区'
+  );
+
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  const selectedState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) =>
+      state.anchor === 0 && state.cursor === state.len && state.len > 0,
+    '等待 Ctrl+A 在镜像 TextInput 中全选'
+  );
+  const selectedMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.selection.anchorOffset === 0 &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(selectedState.text, selectedState.len),
+    '等待镜像 DOM Selection 全选'
+  );
+  const replacementText = '全选替换';
+  await send('Input.insertText', { text: replacementText });
+  const replacedState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === replacementText,
+    '等待全选替换写入 TextInput'
+  );
+  const replacedMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === replacementText &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待镜像文本与全选替换同步'
+  );
+  const replacedAx = await waitForMirrorAx(
+    send,
+    config.emailId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      normalizeAxText(ax.value) === replacementText,
+    '等待镜像 Chrome AX value 同步全选替换'
+  );
+
+  // 镜像拒绝浏览器原生 paste 的默认富文本路径；Ctrl+V 仍必须走 Y901
+  // 剪贴板缓存，并且只插入一次。随后 Ctrl+Z / Ctrl+Y 必须由框架撤销栈处理，
+  // 不能被 contenteditable 的原生 history 再执行一次。
+  await sleep(850);
+  const pasteMarker = uniqueMarker('PASTE');
+  await copyExternalTextToClipboard(send, pasteMarker);
+  await focusNode(send, config.emailId);
+  await dispatchModifierKey(send, 'End', 'End', 35, 2);
+  await waitForTextInput(
+    send,
+    config.emailId,
+    (state) =>
+      state.focused === true &&
+      state.text === replacementText &&
+      state.cursor === state.len,
+    '等待粘贴前邮箱镜像光标位于文末'
+  );
+  await dispatchCtrlKey(send, 'v', 'KeyV', 86);
+  const pastedText = replacementText + pasteMarker;
+  const pasteState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === pastedText,
+    '等待 Ctrl+V 只把外部文本粘贴进单行镜像一次'
+  );
+  const pasteMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === pastedText &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(pastedText, pasteState.cursor),
+    '等待单行镜像同步 Ctrl+V 粘贴文本与光标'
+  );
+  const pasteAx = await waitForMirrorAx(
+    send,
+    config.emailId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      normalizeAxText(ax.value) === pastedText,
+    '等待单行镜像 AX value 同步 Ctrl+V 粘贴'
+  );
+
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  const undoState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === replacementText,
+    '等待 Ctrl+Z 由框架撤销单行镜像粘贴'
+  );
+  const undoMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === replacementText,
+    '等待单行镜像同步 Ctrl+Z 撤销'
+  );
+  await dispatchCtrlKey(send, 'y', 'KeyY', 89);
+  const redoState = await waitForTextInput(
+    send,
+    config.emailId,
+    (state) => state.text === pastedText,
+    '等待 Ctrl+Y 由框架重做单行镜像粘贴'
+  );
+  const redoMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.emailId &&
+      state.activeText === pastedText &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(pastedText, redoState.cursor),
+    '等待单行镜像同步 Ctrl+Y 重做'
+  );
+
+  const phoneClick = await focusNode(send, config.phoneId);
+  const phoneMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.phoneId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.owned.length === 1 &&
+      state.owned[0].id === config.phoneId &&
+      state.contenteditable.length === 1,
+    '等待邮箱切换到电话后仍使用可编辑镜像'
+  );
+  const phoneState = await waitForTextInput(
+    send,
+    config.phoneId,
+    (state) => state.focused === true,
+    '等待电话 TextInput 获得焦点'
+  );
+  if (phoneMirror.activeText !== phoneState.text) {
+    throw new Error(
+      `电话镜像文本不一致：mirror=${JSON.stringify(
+        phoneMirror.activeText
+      )} widget=${JSON.stringify(phoneState.text)}`
+    );
+  }
+  const phoneAx = await waitForMirrorAx(
+    send,
+    config.phoneId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.name === config.phoneLabel &&
+      normalizeAxText(ax.value) === phoneState.text,
+    '等待电话镜像进入 Chrome AXTree 焦点'
+  );
+
+  const sensitiveClick = await focusNode(send, config.sensitiveId);
+  const sensitiveDom = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.ime.active === true &&
+      state.ime.type === 'password' &&
+      state.ime.ariaHidden !== 'true' &&
+      state.owned.length === 0 &&
+      state.contenteditable.length === 0,
+    '等待敏感密码回到隐藏 type=password 原生代理'
+  );
+  if (!sensitiveDom.ime.valueEmpty || sensitiveDom.secretLeak.any) {
+    throw new Error(
+      `敏感字段泄漏到镜像/隐藏代理：${JSON.stringify({
+        proxyValueLength: sensitiveDom.ime.valueLength,
+        proxyValueEmpty: sensitiveDom.ime.valueEmpty,
+        secretLeak: sensitiveDom.secretLeak,
+      })}`
+    );
+  }
+  const passwordAx = await readImeProxyAxNode(send, 'y901-ime');
+  if (
+    !passwordAx.found ||
+    passwordAx.ignored ||
+    !passwordAx.focused ||
+    passwordAx.value !== ''
+  ) {
+    throw new Error(
+      `敏感密码 AX 不正确：${JSON.stringify(passwordAx)}`
+    );
+  }
+
+  const phoneClickAgain = await focusNode(send, config.phoneId);
+  await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.phoneId &&
+      state.activeContenteditable === 'plaintext-only',
+    '等待从密码返回电话镜像'
+  );
+  const tamperSeed = await evaluate(
+    send,
+    `(() => {
+      const container = document.getElementById('y901-a11y');
+      const content = container?.querySelector(
+        '[data-y901-aria-content="true"]'
+      );
+      const find = (id) =>
+        Array.from(container?.querySelectorAll('[data-y901-id]') || []).find(
+          (node) => node.getAttribute('data-y901-id') === id
+        ) || null;
+      const email = find(${JSON.stringify(config.emailId)});
+      const phone = find(${JSON.stringify(config.phoneId)});
+      const table = find('form-summary');
+      const rows = table
+        ? Array.from(table.children).filter((node) =>
+            String(node.getAttribute('data-y901-id') || '').startsWith(
+              'form-summary#'
+            )
+          )
+        : [];
+      if (!container || !content || !email || !phone || !table || rows.length < 3) {
+        return {
+          ok: false,
+          hasContainer: Boolean(container),
+          hasContent: Boolean(content),
+          hasEmail: Boolean(email),
+          hasPhone: Boolean(phone),
+          hasTable: Boolean(table),
+          rows: rows.length
+        };
+      }
+      window.__y901EditableTamper = {
+        container,
+        content,
+        email,
+        phone,
+        table,
+        rows,
+        tableOrder: Array.from(table.children)
+          .map((node) => node.getAttribute('data-y901-id') || '')
+          .filter(Boolean)
+      };
+      return {
+        ok: true,
+        nodeCount: container.querySelectorAll('[data-y901-id]').length,
+        tableOrder: Array.from(table.children)
+          .map((node) => node.getAttribute('data-y901-id') || '')
+          .filter(Boolean),
+        directChildren: Array.from(container.children).map(
+          (node) => node.id || node.getAttribute('role') || ''
+        )
+      };
+    })()`
+  );
+  if (!tamperSeed?.ok) {
+    throw new Error(`editable mirror 篡改基线失败：${JSON.stringify(tamperSeed)}`);
+  }
+
+  const cloneTamper = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      const clone = state.email.cloneNode(true);
+      clone.setAttribute('data-y901-fake', 'clone');
+      state.email.replaceWith(clone);
+      state.clone = clone;
+      return {
+        originalConnected: state.email.isConnected,
+        cloneConnected: clone.isConnected,
+        nodeCount: state.container.querySelectorAll('[data-y901-id]').length
+      };
+    })()`
+  );
+  if (cloneTamper.originalConnected || !cloneTamper.cloneConnected) {
+    throw new Error(`同数量克隆替换准备失败：${JSON.stringify(cloneTamper)}`);
+  }
+  const cloneRecovered = await waitForDomValue(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      const live = Array.from(
+        state.container.querySelectorAll('[data-y901-id]')
+      ).find(
+        (node) =>
+          node.getAttribute('data-y901-id') ===
+          ${JSON.stringify(config.emailId)}
+      );
+      return {
+        sameNode: live === state.email,
+        originalConnected: state.email.isConnected,
+        cloneConnected: state.clone.isConnected,
+        nodeCount: state.container.querySelectorAll('[data-y901-id]').length
+      };
+    })()`,
+    (value) =>
+      value?.sameNode === true &&
+      value.originalConnected === true &&
+      value.cloneConnected === false &&
+      value.nodeCount === tamperSeed.nodeCount,
+    '等待同数量克隆替换恢复同一邮箱节点'
+  );
+
+  const reorderTamper = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      const [first, second, third] = state.rows;
+      state.table.insertBefore(third, first);
+      state.table.insertBefore(second, third);
+      return {
+        rowsSameNode: state.rows.every((row) => row.isConnected),
+        order: Array.from(state.table.children)
+          .map((node) => node.getAttribute('data-y901-id') || '')
+          .filter(Boolean)
+      };
+    })()`
+  );
+  if (
+    !reorderTamper.rowsSameNode ||
+    reorderTamper.order.join('|') === tamperSeed.tableOrder.join('|')
+  ) {
+    throw new Error(`镜像行重排准备失败：${JSON.stringify(reorderTamper)}`);
+  }
+  const reorderRecovered = await waitForDomValue(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      return {
+        order: Array.from(state.table.children)
+          .map((node) => node.getAttribute('data-y901-id') || '')
+          .filter(Boolean),
+        rowsSameNode: state.rows.every((row) => row.isConnected),
+        rowRefsMatch: state.rows.every(
+          (row, index) => state.table.children[index] === row
+        )
+      };
+    })()`,
+    (value) =>
+      value?.rowsSameNode === true &&
+      value.order.join('|') === tamperSeed.tableOrder.join('|'),
+    '等待纯重排恢复原行顺序'
+  );
+
+  const injectionTamper = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      state.content.appendChild(
+        document.createTextNode('INJECTED_CONTENT_TEXT')
+      );
+      state.table.appendChild(
+        document.createTextNode('INJECTED_TABLE_TEXT')
+      );
+      state.container.appendChild(
+        document.createTextNode('INJECTED_CONTAINER_TEXT')
+      );
+      state.phone.setAttribute('aria-hidden', 'true');
+      state.phone.setAttribute('aria-describedby', 'page-fake');
+      state.phone.setAttribute('data-y901-fake', '1');
+      const fake = document.createElement('div');
+      fake.setAttribute('role', 'button');
+      fake.textContent = 'page fake button';
+      state.container.appendChild(fake);
+      state.fake = fake;
+      return {
+        contentTextNodes: Array.from(state.content.childNodes).filter(
+          (node) => node.nodeType === 3
+        ).length,
+        tableTextNodes: Array.from(state.table.childNodes).filter(
+          (node) => node.nodeType === 3
+        ).length,
+        containerTextNodes: Array.from(state.container.childNodes).filter(
+          (node) => node.nodeType === 3
+        ).length,
+        phoneAriaHidden: state.phone.getAttribute('aria-hidden') || ''
+      };
+    })()`
+  );
+  const injectionRecovered = await waitForDomValue(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      const containerTextNodes = Array.from(state.container.childNodes).filter(
+        (node) => node.nodeType === 3
+      ).length;
+      const directChildren = Array.from(state.container.children);
+      return {
+        contentTextNodes: Array.from(state.content.childNodes).filter(
+          (node) => node.nodeType === 3
+        ).length,
+        tableTextNodes: Array.from(state.table.childNodes).filter(
+          (node) => node.nodeType === 3
+        ).length,
+        containerTextNodes,
+        fakeConnected: state.fake.isConnected,
+        directChildCount: directChildren.length,
+        phoneAriaHidden: state.phone.getAttribute('aria-hidden'),
+        phoneDescribedBy: state.phone.getAttribute('aria-describedby'),
+        phoneFake: state.phone.getAttribute('data-y901-fake'),
+        phoneOwner: state.phone.getAttribute('data-y901-editable-owner') || '',
+        phoneEditable: state.phone.getAttribute('contenteditable') || ''
+      };
+    })()`,
+    (value) =>
+      value?.contentTextNodes === 0 &&
+      value.tableTextNodes === 0 &&
+      value.containerTextNodes === 0 &&
+      value.fakeConnected === false &&
+      value.directChildCount === 2 &&
+      value.phoneAriaHidden === null &&
+      value.phoneDescribedBy === null &&
+      value.phoneFake === null &&
+      value.phoneOwner !== '' &&
+      value.phoneEditable === 'plaintext-only',
+    '等待注入文本/伪节点/外部 ARIA 属性被清理'
+  );
+
+  const removeTamper = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      state.email.remove();
+      return {
+        connected: state.email.isConnected,
+        nodeCount: state.container.querySelectorAll('[data-y901-id]').length
+      };
+    })()`
+  );
+  if (removeTamper.connected) {
+    throw new Error(`单节点删除未生效：${JSON.stringify(removeTamper)}`);
+  }
+  const removeRecovered = await waitForDomValue(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      const live = Array.from(
+        state.container.querySelectorAll('[data-y901-id]')
+      ).find(
+        (node) =>
+          node.getAttribute('data-y901-id') ===
+          ${JSON.stringify(config.emailId)}
+      );
+      return {
+        sameNode: live === state.email,
+        connected: state.email.isConnected,
+        nodeCount: state.container.querySelectorAll('[data-y901-id]').length
+      };
+    })()`,
+    (value) =>
+      value?.sameNode === true &&
+      value.connected === true &&
+      value.nodeCount === tamperSeed.nodeCount,
+    '等待被删除的单个镜像节点恢复'
+  );
+
+  const clearTamper = await evaluate(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      state.content.textContent = '';
+      return {
+        nodeCount: state.container.querySelectorAll('[data-y901-id]').length
+      };
+    })()`
+  );
+  if (clearTamper.nodeCount !== 0) {
+    throw new Error(`清空内容层未生效：${JSON.stringify(clearTamper)}`);
+  }
+  const clearRecovered = await waitForDomValue(
+    send,
+    `(() => {
+      const state = window.__y901EditableTamper;
+      const live = Array.from(
+        state.container.querySelectorAll('[data-y901-id]')
+      );
+      return {
+        nodeCount: live.length,
+        phoneSameNode: live.some((node) => node === state.phone),
+        emailSameNode: live.some((node) => node === state.email),
+        contentConnected: state.content.isConnected
+      };
+    })()`,
+    (value) =>
+      value?.nodeCount === tamperSeed.nodeCount &&
+      value.phoneSameNode === true &&
+      value.emailSameNode === true &&
+      value.contentConnected === true,
+    '等待外部清空内容层后的完整镜像恢复'
+  );
+
+  await focusNode(send, config.phoneId);
+  const restoredMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === config.phoneId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.owned.length === 1,
+    '等待篡改恢复后重新聚焦电话镜像'
+  );
+
+  const disposeInvoked = await evaluate(
+    send,
+    `(() => {
+      if (typeof window.y901Dispose !== 'function') return false;
+      window.y901Dispose();
+      return true;
+    })()`
+  );
+  if (!disposeInvoked) {
+    throw new Error('页面没有暴露 y901_dispose');
+  }
+  const disposed = await waitForDomValue(
+    send,
+    `(() => ({
+      ariaContainerExists: Boolean(document.getElementById('y901-a11y')),
+      imeExists: Boolean(document.getElementById('y901-ime')),
+      textareaExists: Boolean(document.getElementById('y901-ime-multiline')),
+      ownedNodes: Array.from(
+        document.querySelectorAll('[data-y901-editable-owner]')
+      ).length,
+      contenteditableNodes: Array.from(
+        document.querySelectorAll('[contenteditable]')
+      ).length
+    }))()`,
+    (value) =>
+      value?.ariaContainerExists === false &&
+      value.imeExists === false &&
+      value.textareaExists === false &&
+      value.ownedNodes === 0,
+    '等待 dispose 清理镜像/原生代理'
+  );
+
+  return {
+    ids: {
+      email: config.emailId,
+      phone: config.phoneId,
+      sensitive: config.sensitiveId
+    },
+    layout: {
+      emailRect: readyTree ? findNode(readyTree, config.emailId)?.rect : null,
+      emailClick,
+      phoneClick,
+      sensitiveClick,
+      phoneClickAgain
+    },
+    email: {
+      activeTag: emailMirror.activeTag,
+      activeY901Id: emailMirror.activeY901Id,
+      contenteditable: emailMirror.activeContenteditable,
+      owner: emailMirror.activeOwner,
+      proxiesHidden:
+        emailMirror.ime.ariaHidden === 'true' &&
+        emailMirror.textarea.ariaHidden === 'true',
+      ax: {
+        role: emailAx.role,
+        name: emailAx.name,
+        focused: emailAx.focused,
+        value: emailAx.value
+      },
+      proxyAxFocused: emailProxyAx.focused,
+      textareaAxFocused: emailTextareaAx.focused
+    },
+    ascii: {
+      text: typedState.text,
+      mirrorText: typedMirror.activeText,
+      focusOffset: typedMirror.selection.focusOffset
+    },
+    backspace: {
+      text: backspaceState.text,
+      mirrorText: backspaceMirror.activeText
+    },
+    unicode: {
+      text: unicodeState.text,
+      mirrorText: unicodeMirror.activeText,
+      enterText: enterMirror.activeText
+    },
+    composition: {
+      composingText: composingState.text,
+      preedit: composingState.preedit,
+      composingMirrorText: composingMirror.activeText,
+      committedText: committedState.text,
+      committedMirrorText: committedMirror.activeText
+    },
+    selectAll: {
+      anchor: selectedState.anchor,
+      cursor: selectedState.cursor,
+      mirrorAnchor: selectedMirror.selection.anchorOffset,
+      mirrorFocus: selectedMirror.selection.focusOffset,
+      text: replacedState.text,
+      mirrorText: replacedMirror.activeText,
+      axValue: replacedAx.value
+    },
+    clipboard: {
+      marker: pasteMarker,
+      pastedText: pasteState.text,
+      mirrorText: pasteMirror.activeText,
+      axValue: pasteAx.value,
+      undoText: undoState.text,
+      undoMirrorText: undoMirror.activeText,
+      redoText: redoState.text,
+      redoMirrorText: redoMirror.activeText
+    },
+    phone: {
+      text: phoneState.text,
+      mirrorText: phoneMirror.activeText,
+      axName: phoneAx.name,
+      axValue: phoneAx.value
+    },
+    sensitive: {
+      activeId: sensitiveDom.ime.id,
+      type: sensitiveDom.ime.type,
+      ariaHidden: sensitiveDom.ime.ariaHidden,
+      proxyValueLength: sensitiveDom.ime.valueLength,
+      proxyValueEmpty: sensitiveDom.ime.valueEmpty,
+      ownedNodes: sensitiveDom.owned.length,
+      contenteditableNodes: sensitiveDom.contenteditable.length,
+      secretLeak: sensitiveDom.secretLeak,
+      ax: {
+        found: passwordAx.found,
+        ignored: passwordAx.ignored,
+        focused: passwordAx.focused,
+        role: passwordAx.role,
+        name: passwordAx.name,
+        value: passwordAx.value
+      }
+    },
+    tamper: {
+      baseline: tamperSeed,
+      clone: cloneRecovered,
+      reorder: reorderRecovered,
+      injection: {
+        before: injectionTamper,
+        after: injectionRecovered
+      },
+      remove: removeRecovered,
+      clear: clearRecovered,
+      restoredMirror: {
+        activeY901Id: restoredMirror.activeY901Id,
+        owned: restoredMirror.owned.length
+      }
+    },
+    disposal: disposed
+  };
+}
+
+async function runEditableTextAreaMode(send) {
+  const noteId = 'note-in';
+  const afterId = 'after-in';
+  const initialText = '第一行\n第二行';
+  const replacementText = '替换\n完成';
+
+  const readyTree = await waitForTree(
+    send,
+    (tree) => {
+      const note = findNode(tree, noteId);
+      const after = findNode(tree, afterId);
+      return (
+        note &&
+        note.rect &&
+        note.rect.w > 0 &&
+        note.rect.h > 0 &&
+        after &&
+        after.rect &&
+        after.rect.w > 0 &&
+        after.rect.h > 0
+      );
+    },
+    '等待多行 editable textarea 页面布局完成'
+  );
+
+  const noteClick = await focusNode(send, noteId);
+  const initialMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'true' &&
+      /white-space:\s*pre-wrap/.test(state.activeStyle) &&
+      state.activeTailSentinel === false &&
+      state.activeOwner !== '' &&
+      state.activeInsideContainer &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.ariaHidden === 'true' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待多行 TextArea 进入可编辑 ARIA 镜像'
+  );
+  const initialArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.focused === true,
+    '等待多行 TextArea 获得框架焦点'
+  );
+  if (initialArea.text !== initialText) {
+    throw new Error(
+      `多行 TextArea 初始文本不一致：widget=${JSON.stringify(
+        initialArea.text
+      )} expected=${JSON.stringify(initialText)}`
+    );
+  }
+  if (initialMirror.activeText !== initialText) {
+    throw new Error(
+      `多行镜像初始文本不一致：mirror=${JSON.stringify(
+        initialMirror.activeText
+      )} widget=${JSON.stringify(initialArea.text)}`
+    );
+  }
+
+  const initialAx = await waitForMirrorAx(
+    send,
+    noteId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.role === 'textbox' &&
+      ax.name === '备注' &&
+      ax.multiline === true &&
+      normalizeAxText(ax.value) === normalizeAxText(initialText),
+    '等待多行镜像进入 Chrome AXTree 焦点 textbox'
+  );
+  const proxyAx = await readImeProxyAxNode(send, 'y901-ime');
+  const textareaAx = await readImeProxyAxNode(send, 'y901-ime-multiline');
+  if (
+    (proxyAx.found && proxyAx.focused) ||
+    (textareaAx.found && textareaAx.focused)
+  ) {
+    throw new Error(
+      `多行镜像聚焦时隐藏原生代理仍在 AX 焦点：ime=${JSON.stringify(
+        proxyAx
+      )} textarea=${JSON.stringify(textareaAx)}`
+    );
+  }
+
+  await dispatchModifierKey(send, 'End', 'End', 35, 2);
+  const endArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.cursor === state.len && state.len > 0,
+    '等待 Ctrl+End 把 TextArea 光标移到文末'
+  );
+  await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(endArea.text, endArea.cursor),
+    '等待镜像 DOM Selection 跟随 Ctrl+End'
+  );
+
+  await send('Input.insertText', { text: '\u200B' });
+  const zeroWidthArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === `${initialText}\u200B`,
+    '等待合法 U+200B 进入多行 TextArea'
+  );
+  const zeroWidthMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === zeroWidthArea.text &&
+      state.activeTailSentinel === false,
+    '等待多行镜像保留正文末尾的合法 U+200B'
+  );
+  await dispatchKey(send, {
+    key: 'Backspace',
+    code: 'Backspace',
+    virtualKeyCode: 8,
+  });
+  const zeroWidthRemoved = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === initialText,
+    '等待 Backspace 删除合法的 U+200B'
+  );
+  await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === zeroWidthRemoved.text &&
+      state.activeTailSentinel === false,
+    '等待多行镜像同步删除合法 U+200B'
+  );
+
+  let typedArea = zeroWidthRemoved;
+  for (const ch of ['a', 'b', 'c']) {
+    const expected = `${typedArea.text}${ch}`;
+    await dispatchKey(send, {
+      key: ch,
+      code: `Key${ch.toUpperCase()}`,
+      virtualKeyCode: ch.toUpperCase().charCodeAt(0),
+      text: ch,
+    });
+    typedArea = await waitForTextArea(
+      send,
+      noteId,
+      (state) => state.text === expected,
+      `等待 ASCII ${JSON.stringify(ch)} 进入多行 TextArea`
+    );
+  }
+  await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === typedArea.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(typedArea.text, typedArea.cursor),
+    '等待多行镜像同步 ASCII 文本与光标'
+  );
+
+  await dispatchKey(send, {
+    key: 'Backspace',
+    code: 'Backspace',
+    virtualKeyCode: 8,
+  });
+  const backspaceText = Array.from(typedArea.text).slice(0, -1).join('');
+  const backspaceArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === backspaceText,
+    '等待 Backspace 删除多行 TextArea 文本'
+  );
+  await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === backspaceText,
+    '等待多行镜像同步 Backspace'
+  );
+  await dispatchKey(send, {
+    key: 'c',
+    code: 'KeyC',
+    virtualKeyCode: 67,
+    text: 'c',
+  });
+  await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === typedArea.text,
+    '等待 Backspace 后重新输入字符'
+  );
+
+  await dispatchKey(send, {
+    key: 'Enter',
+    code: 'Enter',
+    virtualKeyCode: 13,
+  });
+  await sleep(250);
+  const enterArea = await readTextArea(send, noteId);
+  const expectedEnter = `${typedArea.text}\n`;
+  if (
+    !enterArea ||
+    enterArea.text !== expectedEnter ||
+    enterArea.cursor !== enterArea.len
+  ) {
+    throw new Error(
+      `Enter 在多行镜像中换行次数不正确：widget=${JSON.stringify(
+        enterArea?.text
+      )} expected=${JSON.stringify(
+        expectedEnter
+      )} cursor=${JSON.stringify(
+        enterArea?.cursor
+      )} len=${JSON.stringify(enterArea?.len)}`
+    );
+  }
+  const enterMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === expectedEnter &&
+      state.activeTailSentinel === true &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(expectedEnter, enterArea.len),
+    '等待 Enter 后的多行镜像只包含一个换行且光标在文末'
+  );
+  await dispatchKey(send, {
+    key: 'z',
+    code: 'KeyZ',
+    virtualKeyCode: 90,
+    text: 'z',
+  });
+  await sleep(250);
+  const afterEnterTyped = await readTextArea(send, noteId);
+  if (afterEnterTyped?.text !== `${expectedEnter}z`) {
+    throw new Error(
+      `新行继续输入位置错误：widget=${JSON.stringify(afterEnterTyped)}`
+    );
+  }
+  await sleep(250);
+  const afterZMirror = await readEditableMirrorState(send);
+  const afterZIdOk = afterZMirror.activeY901Id === noteId;
+  const afterZTextOk = afterZMirror.activeText === afterEnterTyped.text;
+  const afterZSentinelOk = afterZMirror.activeTailSentinel === false;
+  if (!(afterZIdOk && afterZTextOk && afterZSentinelOk)) {
+    throw new Error(
+      `新行字符镜像同步错误：widget=${JSON.stringify(
+        afterEnterTyped.text
+      )} mirror=${JSON.stringify(
+        afterZMirror.activeText
+      )} activeId=${JSON.stringify(
+        afterZMirror.activeY901Id
+      )} widgetCodes=${JSON.stringify(
+        Array.from(afterEnterTyped.text).map((ch) => ch.codePointAt(0))
+      )} mirrorCodes=${JSON.stringify(
+        Array.from(afterZMirror.activeText).map((ch) => ch.codePointAt(0))
+      )} checks=${JSON.stringify({
+        afterZIdOk,
+        afterZTextOk,
+        afterZSentinelOk
+      })} noteId=${JSON.stringify(noteId)}`
+    );
+  }
+
+  const compositionStart = utf16OffsetFromUtf8Byte(
+    afterEnterTyped.text,
+    afterEnterTyped.cursor
+  );
+  await send('Input.imeSetComposition', {
+    text: 'ni',
+    selectionStart: 2,
+    selectionEnd: 2,
+    replacementStart: compositionStart,
+    replacementEnd: compositionStart,
+  });
+  const composingArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === afterEnterTyped.text && state.preedit === 'ni',
+    '等待真实 IME 预编辑串进入多行 TextArea'
+  );
+  const composingMirror = await readEditableMirrorState(send);
+  await send('Input.insertText', { text: '你' });
+  const committedArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) =>
+      state.text === `${afterEnterTyped.text}你` && state.preedit === '',
+    '等待真实 IME 提交文本并清空多行 TextArea 预编辑'
+  );
+  const committedMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === committedArea.text &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(committedArea.text, committedArea.cursor),
+    '等待 IME 提交后的多行镜像文本与选区'
+  );
+
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  const selectedArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) =>
+      state.anchor === 0 && state.cursor === state.len && state.len > 0,
+    '等待 Ctrl+A 在多行 TextArea 中全选'
+  );
+  await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.selection.anchorOffset === 0 &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(selectedArea.text, selectedArea.len),
+    '等待多行镜像 DOM Selection 全选'
+  );
+  await send('Input.insertText', { text: '替换' });
+  await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === '替换',
+    '等待全选内容被首段替换'
+  );
+  await dispatchKey(send, {
+    key: 'Enter',
+    code: 'Enter',
+    virtualKeyCode: 13,
+  });
+  await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === '替换\n',
+    '等待全选替换后由框架插入换行'
+  );
+  await send('Input.insertText', { text: '完成' });
+  const replacedArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === replacementText,
+    '等待含换行的全选替换写入多行 TextArea'
+  );
+  const replacedMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === replacementText &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.activeTailSentinel === false,
+    '等待多行镜像文本与含换行的全选替换同步'
+  );
+  const replacedAx = await waitForMirrorAx(
+    send,
+    noteId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.multiline === true &&
+      normalizeAxText(ax.value) === normalizeAxText(replacementText),
+    '等待多行镜像 Chrome AX value 同步全选替换'
+  );
+
+  // 多行镜像同样必须只接受框架剪贴板路径；换行粘贴不能被
+  // contenteditable 默认动作复制成双份，撤销/重做也必须回写镜像。
+  await sleep(850);
+  const pasteMarker = `粘贴\n甲-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+  const pastedText = replacementText + pasteMarker;
+  await copyExternalTextToClipboard(send, pasteMarker);
+  await focusNode(send, noteId);
+  await dispatchModifierKey(send, 'End', 'End', 35, 2);
+  await waitForTextArea(
+    send,
+    noteId,
+    (state) =>
+      state.focused === true &&
+      state.text === replacementText &&
+      state.cursor === state.len,
+    '等待粘贴前多行镜像光标位于文末'
+  );
+  await dispatchCtrlKey(send, 'v', 'KeyV', 86);
+  const pasteArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === pastedText,
+    '等待 Ctrl+V 只把含换行的外部文本粘贴进多行镜像一次'
+  );
+  const pasteMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === pastedText &&
+      state.activeTailSentinel === false &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(pastedText, pasteArea.cursor),
+    '等待多行镜像同步含换行粘贴与光标'
+  );
+  const pasteAx = await waitForMirrorAx(
+    send,
+    noteId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.multiline === true &&
+      normalizeAxText(ax.value) === normalizeAxText(pastedText),
+    '等待多行镜像 AX value 同步含换行粘贴'
+  );
+
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  const undoArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === replacementText,
+    '等待 Ctrl+Z 由框架撤销多行镜像粘贴'
+  );
+  const undoMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === replacementText &&
+      state.activeTailSentinel === false,
+    '等待多行镜像同步 Ctrl+Z 撤销'
+  );
+  await dispatchCtrlKey(send, 'y', 'KeyY', 89);
+  const redoArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === pastedText,
+    '等待 Ctrl+Y 由框架重做多行镜像粘贴'
+  );
+  const redoMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === pastedText &&
+      state.activeTailSentinel === false &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(pastedText, redoArea.cursor),
+    '等待多行镜像同步 Ctrl+Y 重做'
+  );
+
+  const afterClick = await focusNode(send, afterId);
+  const afterMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === afterId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'false' &&
+      state.activeStyle === '' &&
+      state.owned.length === 1 &&
+      state.owned[0].id === afterId &&
+      state.contenteditable.length === 1 &&
+      state.contenteditable[0].id === afterId,
+    '等待多行 TextArea 切换到单行 TextInput 镜像'
+  );
+  const afterState = await waitForTextInput(
+    send,
+    afterId,
+    (state) => state.focused === true,
+    '等待单行 TextInput 获得框架焦点'
+  );
+  if (afterMirror.activeText !== afterState.text) {
+    throw new Error(
+      `单行镜像文本不一致：mirror=${JSON.stringify(
+        afterMirror.activeText
+      )} widget=${JSON.stringify(afterState.text)}`
+    );
+  }
+  const afterAx = await waitForMirrorAx(
+    send,
+    afterId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.role === 'textbox' &&
+      ax.name === '切换目标' &&
+      ax.multiline === false &&
+      normalizeAxText(ax.value) === normalizeAxText(afterState.text),
+    '等待单行镜像进入 Chrome AXTree 焦点 textbox'
+  );
+  const noteCleaned = await evaluate(
+    send,
+    `(() => {
+      const node = Array.from(
+        document.getElementById('y901-a11y')?.querySelectorAll('[data-y901-id]') || []
+      ).find(
+        (candidate) =>
+          candidate.getAttribute('data-y901-id') === ${JSON.stringify(noteId)}
+      );
+      return node
+        ? {
+            contenteditable: node.getAttribute('contenteditable'),
+            owner: node.getAttribute('data-y901-editable-owner'),
+            style: node.getAttribute('style'),
+            multiline: node.getAttribute('aria-multiline')
+          }
+        : null;
+    })()`
+  );
+  if (
+    !noteCleaned ||
+    noteCleaned.contenteditable !== null ||
+    noteCleaned.owner !== null ||
+    noteCleaned.style !== null
+  ) {
+    throw new Error(
+      `离开多行镜像后 note-in 仍残留可编辑属性：${JSON.stringify(noteCleaned)}`
+    );
+  }
+
+  await dispatchKey(send, {
+    key: 'Enter',
+    code: 'Enter',
+    virtualKeyCode: 13,
+  });
+  await sleep(250);
+  const singleEnterState = await readTextInput(send, afterId);
+  const singleEnterMirror = await readEditableMirrorState(send);
+  if (
+    singleEnterState?.text !== afterState.text ||
+    singleEnterMirror.activeText !== afterState.text ||
+    /[\r\n\u2028\u2029]/.test(singleEnterMirror.activeText)
+  ) {
+    throw new Error(
+      `切换后的单行镜像未拒绝 Enter：${JSON.stringify({
+        widget: singleEnterState?.text,
+        mirror: singleEnterMirror.activeText
+      })}`
+    );
+  }
+
+  const noteClickAgain = await focusNode(send, noteId);
+  const restoredArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.focused === true && state.text === pastedText,
+    '等待切回多行 TextArea 后正文保持'
+  );
+  const restoredMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'true' &&
+      /white-space:\s*pre-wrap/.test(state.activeStyle) &&
+      state.activeText === pastedText &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.activeTailSentinel === false,
+    '等待切回多行 TextArea 镜像并保留换行'
+  );
+  const restoredAx = await waitForMirrorAx(
+    send,
+    noteId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.multiline === true &&
+      normalizeAxText(ax.value) === normalizeAxText(pastedText),
+    '等待切回多行镜像后 Chrome AX 焦点与值恢复'
+  );
+
+  const disposeInvoked = await evaluate(
+    send,
+    `(() => {
+      if (typeof window.y901Dispose !== 'function') return false;
+      window.y901Dispose();
+      return true;
+    })()`
+  );
+  if (!disposeInvoked) {
+    throw new Error('页面没有暴露 y901_dispose');
+  }
+  const disposed = await waitForDomValue(
+    send,
+    `(() => ({
+      ariaContainerExists: Boolean(document.getElementById('y901-a11y')),
+      imeExists: Boolean(document.getElementById('y901-ime')),
+      textareaExists: Boolean(document.getElementById('y901-ime-multiline')),
+      ownedNodes: Array.from(
+        document.querySelectorAll('[data-y901-editable-owner]')
+      ).length,
+      contenteditableNodes: Array.from(
+        document.querySelectorAll('[contenteditable]')
+      ).length
+    }))()`,
+    (value) =>
+      value?.ariaContainerExists === false &&
+      value.imeExists === false &&
+      value.textareaExists === false &&
+      value.ownedNodes === 0 &&
+      value.contenteditableNodes === 0,
+    '等待 dispose 清理多行镜像/原生代理'
+  );
+
+  return {
+    ids: { note: noteId, after: afterId },
+    layout: {
+      noteRect: findNode(readyTree, noteId)?.rect,
+      afterRect: findNode(readyTree, afterId)?.rect,
+      noteClick,
+      afterClick,
+      noteClickAgain
+    },
+    initial: {
+      text: initialArea.text,
+      mirrorText: initialMirror.activeText,
+      style: initialMirror.activeStyle,
+      tailSentinel: initialMirror.activeTailSentinel,
+      ax: {
+        role: initialAx.role,
+        name: initialAx.name,
+        focused: initialAx.focused,
+        multiline: initialAx.multiline,
+        value: initialAx.value
+      },
+      proxyAxFocused: proxyAx.focused,
+      textareaAxFocused: textareaAx.focused
+    },
+    zeroWidth: {
+      text: zeroWidthArea.text,
+      mirrorText: zeroWidthMirror.activeText,
+      tailSentinel: zeroWidthMirror.activeTailSentinel,
+      removedText: zeroWidthRemoved.text
+    },
+    ascii: {
+      text: typedArea.text,
+      cursor: typedArea.cursor,
+      backspaceText: backspaceArea.text
+    },
+    enter: {
+      text: enterArea.text,
+      mirrorText: enterMirror.activeText,
+      tailSentinel: enterMirror.activeTailSentinel,
+      continuedText: afterEnterTyped.text
+    },
+    composition: {
+      preedit: composingArea.preedit,
+      composingMirrorText: composingMirror.activeText,
+      committedText: committedArea.text,
+      committedMirrorText: committedMirror.activeText
+    },
+    selectAll: {
+      anchor: selectedArea.anchor,
+      cursor: selectedArea.cursor,
+      text: replacedArea.text,
+      mirrorText: replacedMirror.activeText,
+      axValue: replacedAx.value,
+      axMultiline: replacedAx.multiline
+    },
+    clipboard: {
+      marker: pasteMarker,
+      pastedText: pasteArea.text,
+      mirrorText: pasteMirror.activeText,
+      axValue: pasteAx.value,
+      undoText: undoArea.text,
+      undoMirrorText: undoMirror.activeText,
+      redoText: redoArea.text,
+      redoMirrorText: redoMirror.activeText
+    },
+    singleLine: {
+      text: afterState.text,
+      mirrorText: afterMirror.activeText,
+      style: afterMirror.activeStyle,
+      multiline: afterMirror.activeMultiline,
+      noteCleaned,
+      ax: {
+        name: afterAx.name,
+        multiline: afterAx.multiline,
+        value: afterAx.value
+      },
+      enterText: singleEnterState?.text,
+      enterMirrorText: singleEnterMirror.activeText
+    },
+    restore: {
+      text: restoredArea.text,
+      mirrorText: restoredMirror.activeText,
+      style: restoredMirror.activeStyle,
+      ax: {
+        focused: restoredAx.focused,
+        multiline: restoredAx.multiline,
+        value: restoredAx.value
+      }
+    },
+    disposal: disposed
+  };
+}
+
+async function runNvdaEditableTextAreaMode(send) {
+  const noteId = 'note-in';
+  const initialText = '第一行\n第二行';
+  const asciiText = 'nvda';
+  const typedMarker = '镜';
+  const expectedText = `${initialText}${asciiText}${typedMarker}`;
+
+  await waitForTree(
+    send,
+    (tree) => {
+      const note = findNode(tree, noteId);
+      return note && note.rect && note.rect.w > 0 && note.rect.h > 0;
+    },
+    '等待 NVDA 镜像页面布局完成'
+  );
+
+  const noteClick = await focusNode(send, noteId);
+  const initialMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'true' &&
+      /white-space:\s*pre-wrap/.test(state.activeStyle) &&
+      state.activeTailSentinel === false &&
+      state.activeOwner !== '' &&
+      state.activeInsideContainer &&
+      state.activeText === initialText &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.ariaHidden === 'true' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待多行 TextArea 进入 NVDA 可编辑镜像'
+  );
+  const initialArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.focused === true && state.text === initialText,
+    '等待多行 TextArea 初始状态'
+  );
+  const initialAx = await waitForMirrorAx(
+    send,
+    noteId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.role === 'textbox' &&
+      ax.name === '备注' &&
+      ax.multiline === true &&
+      normalizeAxText(ax.value) === normalizeAxText(initialText),
+    '等待多行镜像进入 NVDA 可见 AX 焦点'
+  );
+  const initialProxyAx = await readImeProxyAxNode(send, 'y901-ime');
+  const initialTextareaAx = await readImeProxyAxNode(
+    send,
+    'y901-ime-multiline'
+  );
+  if (
+    (initialProxyAx.found && initialProxyAx.focused) ||
+    (initialTextareaAx.found && initialTextareaAx.focused)
+  ) {
+    throw new Error(
+      `NVDA 镜像聚焦时隐藏原生代理仍在 AX 焦点：ime=${JSON.stringify(
+        initialProxyAx
+      )} textarea=${JSON.stringify(initialTextareaAx)}`
+    );
+  }
+
+  await dispatchModifierKey(send, 'End', 'End', 35, 2);
+  await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.cursor === state.len && state.len > 0,
+    '等待 Ctrl+End 把 NVDA 镜像光标移到文末'
+  );
+
+  let typedArea = initialArea;
+  for (const ch of asciiText) {
+    const expected = `${typedArea.text}${ch}`;
+    await dispatchKey(send, {
+      key: ch,
+      code: `Key${ch.toUpperCase()}`,
+      virtualKeyCode: ch.toUpperCase().charCodeAt(0),
+      text: ch,
+    });
+    typedArea = await waitForTextArea(
+      send,
+      noteId,
+      (state) => state.text === expected,
+      `等待 NVDA 镜像键入 ASCII ${JSON.stringify(ch)}`
+    );
+  }
+
+  await send('Input.insertText', { text: typedMarker });
+  const finalArea = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.text === expectedText && state.preedit === '',
+    '等待 NVDA 镜像键入中文标记'
+  );
+  const finalMirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeText === expectedText &&
+      state.activeTailSentinel === false &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1 &&
+      state.selection.focusOffset ===
+        utf16OffsetFromUtf8Byte(expectedText, finalArea.len),
+    '等待 NVDA 镜像 DOM 同步键入正文'
+  );
+  const finalAx = await waitForMirrorAx(
+    send,
+    noteId,
+    (ax) =>
+      ax.found &&
+      !ax.ignored &&
+      ax.focused &&
+      ax.role === 'textbox' &&
+      ax.name === '备注' &&
+      ax.multiline === true &&
+      normalizeAxText(ax.value) === normalizeAxText(expectedText),
+    '等待 NVDA 镜像 AX value 同步键入正文'
+  );
+  const finalProxyAx = await readImeProxyAxNode(send, 'y901-ime');
+  const finalTextareaAx = await readImeProxyAxNode(
+    send,
+    'y901-ime-multiline'
+  );
+
+  // Keep the window alive long enough for NVDA to emit its final speech event.
+  await sleep(1500);
+
+  return {
+    id: noteId,
+    mode: 'nvda-editable-textarea',
+    click: noteClick,
+    typed: {
+      ascii: asciiText,
+      marker: typedMarker,
+      text: finalArea.text,
+      mirrorText: finalMirror.activeText,
+      axValue: finalAx.value,
+      axDescription: finalAx.description,
+      mirrorActive: finalMirror.activeY901Id === noteId,
+      proxyAxFocused: finalProxyAx.found && finalProxyAx.focused,
+      textareaAxFocused: finalTextareaAx.found && finalTextareaAx.focused
+    },
+    initial: {
+      text: initialArea.text,
+      mirrorText: initialMirror.activeText,
+      axValue: initialAx.value
+    },
+    speechWindowMs: 1500
+  };
+}
+
+async function runNvdaEditableReadMode(send) {
+  const noteId = 'note-in';
+  await waitForTree(
+    send,
+    (tree) => {
+      const note = findNode(tree, noteId);
+      return note && note.rect && note.rect.w > 0 && note.rect.h > 0;
+    },
+    '等待 NVDA 镜像只读页面布局完成'
+  );
+  const area = await waitForTextArea(
+    send,
+    noteId,
+    (state) => state.focused === true,
+    '等待 UIA 焦点返回多行 TextArea'
+  );
+  const mirror = await waitForEditableMirror(
+    send,
+    (state) =>
+      state.activeY901Id === noteId &&
+      state.activeContenteditable === 'plaintext-only' &&
+      state.activeMultiline === 'true' &&
+      state.ime.active === false &&
+      state.ime.ariaHidden === 'true' &&
+      state.textarea.ariaHidden === 'true' &&
+      state.owned.length === 1 &&
+      state.contenteditable.length === 1,
+    '等待 UIA 焦点返回后的多行可编辑镜像'
+  );
+  const ax = await waitForMirrorAx(
+    send,
+    noteId,
+    (node) => node.found && !node.ignored && node.focused,
+    '等待 UIA 焦点返回后的镜像 AX 焦点'
+  );
+  const proxyAx = await readImeProxyAxNode(send, 'y901-ime');
+  const textareaAx = await readImeProxyAxNode(send, 'y901-ime-multiline');
+
+  return {
+    id: noteId,
+    mode: 'nvda-editable-read',
+    text: area.text,
+    mirrorText: mirror.activeText,
+    axValue: ax.value,
+    axName: ax.name,
+    axMultiline: ax.multiline,
+    mirrorActive: mirror.activeY901Id === noteId,
+    proxyAxFocused: proxyAx.found && proxyAx.focused,
+    textareaAxFocused: textareaAx.found && textareaAx.focused
+  };
+}
+
 async function main() {
   const target = await findPageTarget();
   const { ws, send } = await connect(target.webSocketDebuggerUrl);
-  await send('Runtime.enable');
+  try {
+    await send('Runtime.enable');
 
-  let result;
-  if (mode === 'title') result = await runTitleMode(send);
-  else if (mode === 'interaction') result = await runInteractionMode(send);
-  else if (mode === 'webgl') result = await runWebglMode(send);
-  else if (mode === 'altgr') result = await runAltGrMode(send);
-  else if (mode === 'ime') result = await runImeMode(send);
-  else if (mode === 'textarea') result = await runTextAreaMode(send);
-  else if (mode === 'focus') result = await runFocusMode(send);
-  else if (mode === 'keys') result = await runKeysMode(send);
-  else if (mode === 'touch') result = await runTouchMode(send);
-  else if (mode === 'wheel') result = await runWheelMode(send);
-  else if (mode === 'drop') result = await runDropMode(send);
-  else if (mode === 'a11y') result = await runA11yMode(send);
-  else if (mode === 'a11y-form') result = await runA11yFormMode(send);
-  else if (mode === 'ime-impostor') result = await runImeImpostorMode(send);
-  else if (mode === 'tab') result = await runTabMode(send);
-  else if (mode === 'table') result = await runTableMode(send);
-  else if (mode === 'collections') result = await runCollectionsMode(send);
-  else if (mode === 'tabs') result = await runTabsMode(send);
-  else if (mode === 'composites') result = await runCompositesMode(send);
-  else if (mode === 'overlays') result = await runOverlaysMode(send);
-  else if (mode === 'fullscreen') result = await runFullscreenMode(send);
-  else if (mode === 'multi') result = await runMultiMode(send);
-  else if (mode === 'debug') result = await runDebugMode(send);
-  else if (mode === 'debug-trace') result = await runDebugTraceMode(send);
-  else if (mode === 'tick') result = await runTickMode(send);
-  else if (mode === 'clipboardnonsecure')
-    result = await runClipboardNonSecureMode(send);
-  else if (mode === 'clipboarddenied')
-    result = await runClipboardDeniedMode(send);
-  else if (mode === 'template') result = await runTemplateLifecycleMode(send);
-  else throw new Error(`未知模式：${mode}`);
+    let result;
+    if (mode === 'title') result = await runTitleMode(send);
+    else if (mode === 'interaction') result = await runInteractionMode(send);
+    else if (mode === 'webgl') result = await runWebglMode(send);
+    else if (mode === 'altgr') result = await runAltGrMode(send);
+    else if (mode === 'ime') result = await runImeMode(send);
+    else if (mode === 'textarea') result = await runTextAreaMode(send);
+    else if (mode === 'focus') result = await runFocusMode(send);
+    else if (mode === 'keys') result = await runKeysMode(send);
+    else if (mode === 'touch') result = await runTouchMode(send);
+    else if (mode === 'wheel') result = await runWheelMode(send);
+    else if (mode === 'drop') result = await runDropMode(send);
+    else if (mode === 'a11y') result = await runA11yMode(send);
+    else if (mode === 'a11y-form') result = await runA11yFormMode(send);
+    else if (mode === 'a11y-editable')
+      result = await runEditableMirrorMode(send);
+    else if (mode === 'a11y-editable-multi')
+      result = await runEditableMirrorMultiMode(send);
+    else if (mode === 'a11y-editable-textarea')
+      result = await runEditableTextAreaMode(send);
+    else if (mode === 'nvda-editable-textarea')
+      result = await runNvdaEditableTextAreaMode(send);
+    else if (mode === 'nvda-editable-read')
+      result = await runNvdaEditableReadMode(send);
+    else if (mode === 'ime-impostor') result = await runImeImpostorMode(send);
+    else if (mode === 'tab') result = await runTabMode(send);
+    else if (mode === 'table') result = await runTableMode(send);
+    else if (mode === 'collections') result = await runCollectionsMode(send);
+    else if (mode === 'tabs') result = await runTabsMode(send);
+    else if (mode === 'composites') result = await runCompositesMode(send);
+    else if (mode === 'overlays') result = await runOverlaysMode(send);
+    else if (mode === 'fullscreen') result = await runFullscreenMode(send);
+    else if (mode === 'multi') result = await runMultiMode(send);
+    else if (mode === 'debug') result = await runDebugMode(send);
+    else if (mode === 'debug-trace') result = await runDebugTraceMode(send);
+    else if (mode === 'tick') result = await runTickMode(send);
+    else if (mode === 'clipboardnonsecure')
+      result = await runClipboardNonSecureMode(send);
+    else if (mode === 'clipboarddenied')
+      result = await runClipboardDeniedMode(send);
+    else if (mode === 'template') result = await runTemplateLifecycleMode(send);
+    else throw new Error(`未知模式：${mode}`);
 
-  console.log(`CDP_RESULT=${JSON.stringify(result)}`);
-  ws.close();
+    if (fatalDiagnostics.length > 0) {
+      throw new Error(
+        `页面出现未处理错误：${fatalDiagnostics.slice(0, 5).join(' | ')}`
+      );
+    }
+    console.log(`CDP_RESULT=${JSON.stringify(result)}`);
+  } finally {
+    ws.close();
+  }
 }
 
 main().catch((error) => {

@@ -831,4 +831,8 @@
 #   (The 2154 entry above was an extrapolation from the previous baseline, not a
 #    full-workspace run. This measured value supersedes it; evidence is
 #    docs/evidence/test-workspace-2026-12-06-m5a-default.log.)
-2162
+# Measured at 2026-12-07 (0.12 candidate with default Web editable semantics):
+#   default cargo test --workspace --offline --no-fail-fast
+#     passed 2165, failed 0, ignored 97 / 266 targets
+#   evidence: target/test-workspace-0.12-pre.out.log
+2165
