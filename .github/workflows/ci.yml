@@ -101,11 +101,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path target | Out-Null
           ./scripts/gate.ps1 -Online -SkipGpu -WebSmoke 2>&1 | Tee-Object -FilePath target/gate.log
           $code = $LASTEXITCODE
-          $lines = @(
-            (Get-Content target/gate.log -Raw) -split "`r?`n" |
-              ForEach-Object { $_.Trim() } |
-              Where-Object { $_ -ne '' }
-          )
+          if (Test-Path target/gate.log) {
+            $lines = @(
+              (Get-Content target/gate.log -Raw) -split "`r?`n" |
+                ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -ne '' }
+            )
+          } else {
+            $lines = @()
+          }
           # Git 偶尔会在结论后追加 LF/CRLF 之类的 warning；只认真正的 gate 结论行。
           $verdicts = @($lines | Where-Object { $_ -match '^GATE (OK|NOT RELEASABLE)' })
           $final = if ($verdicts.Count -gt 0) { $verdicts[$verdicts.Count - 1] } else { '' }

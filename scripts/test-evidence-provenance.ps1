@@ -109,7 +109,7 @@ if (Test-Path -LiteralPath $repoTest) {
 New-Item -ItemType Directory -Force -Path (Join-Path $repoTest 'docs\evidence') | Out-Null
 try {
     & git -C $repoTest init -q
-    # 临时仓库也固定 autocrlf，避免 Windows 上 LF -> CRLF 的 warning 混进 gate 输出。
+    # Disable autocrlf so Windows Git does not emit LF/CRLF warnings into gate output.
     & git -C $repoTest config core.autocrlf false
     & git -C $repoTest config user.email 'evidence-selftest@example.invalid'
     & git -C $repoTest config user.name 'Evidence Selftest'
