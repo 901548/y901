@@ -117,13 +117,14 @@ pwsh -NoProfile -File scripts/web-editable-smoke.ps1
 pwsh -NoProfile -File scripts/web-cross-browser.ps1 -AllowSkip
 ```
 
-本地候选 `f1af0c9` 的已归档证据：
+代码候选 `1b81d6a` 的已归档证据：
 
 - Windows：`2165 passed / 0 failed / 97 ignored / 266 targets`，
   `--include-ignored` `2262 passed`，`WORKTREE_DIRTY=0`。
 - Linux：`2105 passed / 0 failed / 40 ignored / 266 targets`，15/15 步
   `EXIT_0`、`SKIP_COUNT=0`、`WORKTREE_DIRTY=0`。
-- Chrome Web smoke：末行 `WEB SMOKE: PASS`，敏感样例日志扫描通过。
+- Chrome Web smoke：末行 `WEB SMOKE: PASS`，敏感样例日志扫描通过；CDP 探针会把
+  目标页置于前台并关闭后台节流，首个 HiDPI 页面超时时会重开浏览器复测一次。
 - 实验可编辑镜像：末行 `WEB EDITABLE MIRROR SMOKE: PASS`。
 - Firefox 159 / WebKit 27.2：`PASS (NON-RELEASE; skipped optional stages)`；
   跨引擎真实 IME composition、跨引擎真实剪贴板与真人读屏器主观走查仍是
