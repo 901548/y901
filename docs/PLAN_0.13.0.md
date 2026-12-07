@@ -240,14 +240,16 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 
 目标：把“能并行打开几个窗口”升级为“应用可以管理窗口生命周期”。
 
-> 状态（2026-12-07）：**核心契约、Win32/X11 动态窗口生命周期与聚焦已验证，
-> 隔离性/示例人工验收/全量门禁进行中**。
+> 状态（2026-12-08）：**核心契约、Win32/X11 动态窗口生命周期、聚焦与
+> 焦点/IME/弹层/DPI 隔离已验证；示例人工验收、跨窗口拖放 payload 与最终
+> 平台门禁仍属后续工作**。
 > `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` /
 > `SessionError`、会话协调器、`run_loop_with_session` 与 Web unsupported
 > 已进入工作树；Win32/X11 的 `run_session` / `request_focus`、平台会话测试、
 > shell 重导出和 `multi_window` 会话示例也已落盘。Win32 真窗口与 X11 Xvfb
-> 已跑通动态开关窗和聚焦；IME/原生弹层/DPI 隔离、跨窗口拖放、示例人工验收
-> 和全量门禁尚未完成，不能把动态生命周期测试当成 M2 完成。
+> 已跑通动态开关窗和聚焦；Win32 焦点/IME/原生弹层 DPI 与 X11 grab/XID/
+> root children 隔离已补真实回归；跨窗口拖放只保留平台级语义，示例人工验收
+> 和全量门禁尚未完成。
 
 #### 契约设计
 
@@ -310,6 +312,16 @@ impl SessionHandle {
   全部收尾，并验证工厂 panic 带 `WindowId` 返回错误。
 - [x] X11 真 X 服务器：WSL + `xvfb-run` 下动态开关窗、A/B 焦点切换与
   **20 轮 open/close** 通过；20 轮后 `/proc/self/task` 线程数 8→2。
+- [x] Win32 隔离：`native_popup_win32` **24 passed**；会话级聚焦优先当前
+  可聚焦原生弹层；IME 按来源 HWND + 单调 epoch 隔离，旧弹层迟到
+  `WM_IME_ENDCOMPOSITION` 不清新焦点；弹层自身 `WM_DPICHANGED` 在渲染阶段
+  重建字体/刷新表面，几何仍由 `UiTree` layer rect 主导。
+- [x] X11 深水区：主窗口 grab 改为帧边界 Ungrab+Sync，冲突后按退避恢复；
+  `real_window` **72 passed / 2 ignored**，`session_runtime --ignored`
+  **3 passed**；每轮关闭后验证主窗 + 原生弹层 XID 消失、root children
+  回基线、grab 可用。
+- [x] 跨窗口拖放边界：Win32 `WM_DROPFILES` 与 X11 XDND 都是平台/窗口级，
+  会话层没有进程内 payload；已在设计文档写明应用层共享模型或 OS 拖放路径。
 - [x] `multi_window` 示例改为三窗口应用会话：主窗口、偏好窗口、检查器，
   支持 `Ctrl+N` / `Ctrl+W` / `Ctrl+Q` 和 `F1` / `F2` 聚焦。
 - [x] Web 明确返回 unsupported；多个 canvas runtime 不冒充同一会话。
@@ -319,15 +331,14 @@ impl SessionHandle {
 
 #### 待完成
 
-- [ ] Win32 隔离验收：焦点和 IME 不串，原生弹层不跨 owner 存活；跨窗口
-  拖放语义必须明确写清进程内/系统级限制。
-- [ ] Win32 DPI/拖放：覆盖每显示器 DPI 变化、跨显示器移动、窗口重建和
-  原生弹层 owner 更新；跨窗口拖放若只能做到进程内 payload，必须写明限制。
-- [ ] X11 深水区：多层弹层 owner、`WM_DELETE_WINDOW` 关闭路径、grab/XID
-  泄漏指标与真实窗口管理器下的 EWMH 时序；多窗口 DPI 只报告 X11 可用信息，
-  不虚构每显示器 DPI。
-- [ ] 每个窗口的焦点、IME 上下文、原生弹层栈、剪贴板、指针捕获和 DPI 状态
-  在真实平台上相互隔离。
+- [ ] Win32 真实输入法/物理跨显示器：当前 IME/DPI 新回归使用合成
+  `WM_IME_*` / `WM_DPICHANGED` 与 forced-soft；真实输入法候选窗、D3D 跨
+  物理显示器仍需硬件环境验证。
+- [ ] X11 真实窗口管理器：Xvfb 下的 grab/XID/root children 已通过，但
+  EWMH 聚焦、真实 WM 装饰/多显示器时序未覆盖；多窗口 DPI 只报告 X11 可用
+  信息，不虚构每显示器协议。
+- [ ] 每个窗口的剪贴板与跨窗口拖放：当前边界是平台级；若后续提供进程内
+  payload，必须单独立契约与测试，不能混入 M2 已完成项。
 - [ ] `multi_window` 人工验收：三窗口、关闭中间偏好窗口、运行期新建/关闭、
   `F1`/`F2` 聚焦和 `Ctrl+Q` 否决路径。
 - [ ] 参考应用人工验收：只依赖公开 API 管理窗口，不直接依赖平台 backend。

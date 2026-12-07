@@ -17,16 +17,16 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, SetCapture, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow,
-    LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, GWL_EXSTYLE, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_ERASEBKGND,
-    WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    IsWindow, LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use y901_runtime::{FontConfig, RawEvent};
@@ -70,6 +70,8 @@ struct PopupOwnerEntry {
     keyboard_focused: bool,
     pointer_grabbed: bool,
     pointer_buttons_down: u8,
+    ime_epoch: u64,
+    pending_dpi: Option<u32>,
 }
 
 /// `HWND` → owner 与键盘焦点状态。
@@ -117,6 +119,8 @@ fn register_owner(popup: HWND, owner: HWND, token: u64) {
                 keyboard_focused: false,
                 pointer_grabbed: false,
                 pointer_buttons_down: 0,
+                ime_epoch: 0,
+                pending_dpi: None,
             },
         );
     });
@@ -216,6 +220,89 @@ fn update_keyboard_focus_state(popup: HWND, owner: HWND, token: u64, focused: bo
             return false;
         }
         entry.keyboard_focused = focused;
+        true
+    })
+}
+
+fn update_ime_epoch_state(popup: HWND, owner: HWND, token: u64, epoch: u64) -> bool {
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return false;
+        };
+        if entry.owner != owner as isize || entry.token != token {
+            return false;
+        }
+        entry.ime_epoch = epoch;
+        true
+    })
+}
+
+/// 把 IME 事实源绑定到本弹层，并把当前 epoch 记进弹层身份表。
+///
+/// 返回 `None` 表示 HWND/token/owner 已失效；调用方不得继续转发 IME。
+pub(crate) fn bind_popup_ime_source(popup: HWND, owner: HWND) -> Option<u64> {
+    let token = window_token(popup);
+    if !registered_identity(popup, owner, token) {
+        return None;
+    }
+    let epoch = crate::window::bind_ime_owner(owner, popup);
+    update_ime_epoch_state(popup, owner, token, epoch).then_some(epoch)
+}
+
+pub(crate) fn clear_popup_ime_source(popup: HWND, owner: HWND) {
+    let token = window_token(popup);
+    if token == 0 || !registered_identity(popup, owner, token) {
+        return;
+    }
+    let _ = crate::window::clear_ime_owner_if_source(owner, popup);
+    update_ime_epoch_state(popup, owner, token, 0);
+}
+
+/// 弹层转发 IME 消息时携带的绑定世代。
+pub(crate) fn ime_epoch_for_window(popup: HWND, owner: HWND) -> Option<u64> {
+    let token = window_token(popup);
+    if !registered_identity(popup, owner, token) {
+        return None;
+    }
+    entry_for(popup, token)
+        .filter(|entry| entry.owner == owner as isize)
+        .map(|entry| entry.ime_epoch)
+}
+
+fn set_pending_dpi(popup: HWND, owner: HWND, dpi: u32) -> bool {
+    let token = window_token(popup);
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return false;
+        };
+        if entry.owner != owner as isize || entry.token != token {
+            return false;
+        }
+        entry.pending_dpi = Some(dpi);
+        true
+    })
+}
+
+fn pending_dpi(popup: HWND, owner: HWND) -> Option<u32> {
+    let token = window_token(popup);
+    if !registered_identity(popup, owner, token) {
+        return None;
+    }
+    entry_for(popup, token)
+        .filter(|entry| entry.owner == owner as isize)
+        .and_then(|entry| entry.pending_dpi)
+}
+
+fn clear_pending_dpi(popup: HWND, owner: HWND) -> bool {
+    let token = window_token(popup);
+    with_owners(|m| {
+        let Some(entry) = m.get_mut(&(popup as isize)) else {
+            return false;
+        };
+        if entry.owner != owner as isize || entry.token != token {
+            return false;
+        }
+        entry.pending_dpi = None;
         true
     })
 }
@@ -594,6 +681,33 @@ unsafe extern "system" fn popup_wndproc(
             }
             0
         }
+        WM_SETFOCUS => {
+            if let Some(owner) = owner_for_window(hwnd) {
+                let _ = bind_popup_ime_source(hwnd, owner);
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            if let Some(owner) = owner_for_window(hwnd) {
+                clear_popup_ime_source(hwnd, owner);
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let Some(owner) = owner_for_window(hwnd) else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            let new_dpi = (wparam as u32) & 0xFFFF;
+            if !set_pending_dpi(hwnd, owner, new_dpi) {
+                return 0;
+            }
+            // 原生弹层的几何由 UiTree 的 layer rect 单一所有；这里不能按
+            // suggested rect 自行缩放，否则下一次 `set_rect` 会把它覆盖回去，
+            // 造成“字体已 1.5x、窗口仍 1.0x”的半状态。只登记 DPI，字体与
+            // 渲染器在 render 阶段提交，尺寸继续跟随树几何。
+            crate::window::request_full_redraw(owner);
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR => {
             if let Some(owner) = owner_for_window(hwnd) {
@@ -729,6 +843,9 @@ unsafe extern "system" fn popup_wndproc(
         }
         WM_NCDESTROY => {
             let token = window_token(hwnd);
+            if let Some(owner) = owner_for_window(hwnd) {
+                clear_popup_ime_source(hwnd, owner);
+            }
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -773,6 +890,9 @@ pub(crate) struct NativePopupSurface {
     soft: Option<y901_render::soft::SoftBackend>,
     size: (u32, u32),
     keyboard_focused: bool,
+    font_family: String,
+    base_font_size: f32,
+    dpi_scale: f32,
     #[cfg(feature = "a11y")]
     a11y: NativePopupA11y,
 }
@@ -823,6 +943,12 @@ impl NativePopupSurface {
         }
         set_window_token(hwnd, token);
         register_owner(hwnd, owner, token);
+        let base_font_size = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            font.size() / dpi_scale
+        } else {
+            font.size()
+        };
+        let font_family = font.family().to_string();
 
         let built = (|| -> Result<Self, String> {
             if soft_mode {
@@ -840,6 +966,9 @@ impl NativePopupSurface {
                     soft: Some(soft),
                     size: (w, h),
                     keyboard_focused: false,
+                    font_family: font_family.clone(),
+                    base_font_size,
+                    dpi_scale,
                     #[cfg(feature = "a11y")]
                     a11y: NativePopupA11y::default(),
                 })
@@ -856,6 +985,9 @@ impl NativePopupSurface {
                     soft: None,
                     size: (w, h),
                     keyboard_focused: false,
+                    font_family,
+                    base_font_size,
+                    dpi_scale,
                     #[cfg(feature = "a11y")]
                     a11y: NativePopupA11y::default(),
                 })
@@ -989,6 +1121,75 @@ impl NativePopupSurface {
             && unsafe { IsWindow(self.hwnd) } != 0
     }
 
+    fn rebuild_font_for_scale(&mut self, scale: f32) -> Result<(), String> {
+        let physical_size = (self.base_font_size * scale).max(1.0);
+        if let Some(d3d) = self.d3d.as_mut() {
+            let font = y901_runtime::FontConfig::new(self.font_family.clone(), physical_size);
+            d3d.set_font(&font)?;
+            d3d.set_dpi_scale(scale);
+        } else if let Some(soft) = self.soft.as_mut() {
+            let (engine, cell) =
+                crate::window::build_soft_font_engine(&self.font_family, physical_size)?;
+            soft.set_font(engine, cell);
+            soft.set_dpi_scale(scale);
+        } else {
+            return Err("native popup has no renderer".into());
+        }
+        self.dpi_scale = scale;
+        Ok(())
+    }
+
+    fn refresh_surface_size(&mut self) -> Result<(), String> {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetClientRect(self.hwnd, &mut rect) } == 0 {
+            return Err("GetClientRect(popup) failed".into());
+        }
+        let w = (rect.right - rect.left).max(1) as u32;
+        let h = (rect.bottom - rect.top).max(1) as u32;
+        if self.size == (w, h) {
+            return Ok(());
+        }
+        let resized = if let Some(d3d) = self.d3d.as_mut() {
+            unsafe { d3d.resize(w, h) }
+        } else if let Some(soft) = self.soft.as_mut() {
+            soft.resize(w, h)
+        } else {
+            false
+        };
+        if !resized {
+            return Err(format!("popup DPI resize failed: {w}x{h}"));
+        }
+        self.size = (w, h);
+        Ok(())
+    }
+
+    /// 消费 wndproc 在 `WM_DPICHANGED` 登记的 DPI，并重建字体/表面。
+    ///
+    /// 失败时保留 pending 并返回 `Err`；当前调用方按既有策略整栈回退，
+    /// 不会把半更新的 DPI 当成功。这里不宣称“下一帧一定还能重试”。
+    pub(crate) fn apply_pending_dpi(&mut self) -> Result<(), String> {
+        let Some(dpi) = pending_dpi(self.hwnd, self.owner) else {
+            return Ok(());
+        };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        if (scale - self.dpi_scale).abs() > 0.001 {
+            self.rebuild_font_for_scale(scale)?;
+        }
+        self.refresh_surface_size()?;
+        let _ = clear_pending_dpi(self.hwnd, self.owner);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn dpi_scale_for_test(&self) -> f32 {
+        self.dpi_scale
+    }
+
     /// 永久失败时同步清掉两侧缓存，避免留下 `keyboard_focused=true`
     /// 但实际没有焦点的半状态。
     fn permanent_focus_error(&mut self, message: impl Into<String>) -> PopupFocusSyncError {
@@ -1090,6 +1291,7 @@ impl NativePopupSurface {
                 let _ = set_no_activate(self.hwnd, owner, self.token, true);
                 return Err(self.permanent_focus_error("原生弹层 owner/token 在同步焦点期间消失"));
             }
+            let _ = bind_popup_ime_source(self.hwnd, owner);
             return Ok(());
         }
 
@@ -1119,6 +1321,8 @@ impl NativePopupSurface {
                 "SetFocus(主窗口) 归还弹层焦点失败".into(),
             )));
         }
+        clear_popup_ime_source(self.hwnd, owner);
+        let _ = crate::window::bind_ime_owner(owner, owner);
         Ok(())
     }
 
@@ -1266,6 +1470,7 @@ impl NativePopupSurface {
                 self.hwnd as isize, self.token
             ));
         }
+        self.apply_pending_dpi()?;
         if popup_render_failure_injected(&self.id) {
             return Err(format!("注入的原生弹层渲染失败：{}", self.id));
         }

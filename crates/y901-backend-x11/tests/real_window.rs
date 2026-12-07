@@ -6868,7 +6868,7 @@ fn native_popup_child_receives_pointer_in_owner_coordinates() {
 }
 
 /// 主窗口按下后进入原生弹层：主连接必须持有真实抓取，Motion/Release
-/// 仍以主窗口客户区坐标回灌同一 UiTree；抬起后抓取必须立即释放。
+/// 仍以主窗口客户区坐标回灌同一 UiTree；抬起后由帧边界同步释放抓取。
 #[test]
 fn main_pointer_grab_routes_drag_across_native_popup() {
     let (_g, mut observer) = connect();
@@ -7014,8 +7014,8 @@ fn main_pointer_grab_routes_drag_across_native_popup() {
     );
     let up = poll_popup_mouse_event(&mut window, target, false);
     assert!(
-        !window.main_pointer_grabbed_for_test(),
-        "MouseUp 后主窗口必须释放跨客户区抓取"
+        window.main_pointer_grabbed_for_test(),
+        "MouseUp 只登记待释放，事件阶段不得清本地 grabbed"
     );
     frame_step(
         &mut window,
@@ -7025,6 +7025,10 @@ fn main_pointer_grab_routes_drag_across_native_popup() {
         std::time::Duration::ZERO,
     )
     .expect("主窗口 MouseUp 帧");
+    assert!(
+        !window.main_pointer_grabbed_for_test(),
+        "after_frame 的 Ungrab+Sync 成功后必须释放跨客户区抓取"
+    );
     assert_eq!(main_probe.ups.get(), 1, "捕获目标必须恰好收到一次 MouseUp");
     assert_eq!(popup_probe.ups.get(), 0, "弹层不得收到主捕获的 MouseUp");
     assert!(
@@ -8033,6 +8037,200 @@ fn direct_render_tree_acks_main_pointer_capture_loss_without_popup() {
     eprintln!("[x11] 无弹层普通主树捕获丢失：直接 render_tree ack 通过");
 }
 
+/// 外部连接占住指针时，主窗口按下只进入退避；外部释放后必须由帧边界恢复
+/// GrabPointer。抬起只登记待释放，Ungrab+Sync 必须等下一次 `after_frame`。
+#[test]
+fn main_pointer_grab_recovers_on_frame_and_releases_after_sync() {
+    let (_g, mut observer) = connect();
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut window = create_window_retry(&d, W, H, "main pointer grab retry");
+    drain_initial_window_events(&mut window);
+    let root = observer.info().root;
+    let origin = observer
+        .translate_coordinates(window.wid, root, 0, 0)
+        .expect("查询主窗口客户区原点");
+    let xtest = xtest_opcode(&mut observer);
+    let press_root = (origin.0 + 20, origin.1 + 20);
+
+    assert_eq!(
+        observer.grab_pointer(window.wid).expect("外部连接占用指针"),
+        PointerGrabStatus::Success,
+        "测试前提：外部连接必须先持有指针"
+    );
+    xtest_motion(&mut observer, xtest, root, press_root.0, press_root.1);
+    xtest_button(
+        &mut observer,
+        xtest,
+        root,
+        true,
+        1,
+        press_root.0,
+        press_root.1,
+    );
+
+    window.inject_main_pointer_event_for_test(RawEvent::MouseDown {
+        x: 20.0,
+        y: 20.0,
+        button: MouseButton::Left,
+        mods: Default::default(),
+    });
+    assert!(
+        !window.main_pointer_grabbed_for_test(),
+        "外部 grab 未释放时主窗口不得误报已取得抓取"
+    );
+
+    let mut tree = UiTree::new(Box::new(CursorTestRoot { rect: Rect::ZERO }));
+    tree.layout(Size::new(W as f32, H as f32), window.soft());
+    let mut host = TestHost;
+    frame_step(
+        &mut window,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::ZERO,
+    )
+    .expect("抓取冲突下的普通帧");
+
+    observer.ungrab_pointer().expect("外部连接释放指针");
+    let errors = observer.sync().expect("同步外部 UngrabPointer");
+    assert!(errors.is_empty(), "UngrabPointer 报错：{errors:?}");
+
+    let mut recovered = false;
+    for _ in 0..100 {
+        frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[],
+            std::time::Duration::from_millis(16),
+        )
+        .expect("抓取恢复帧");
+        if window.main_pointer_grabbed_for_test() {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        recovered,
+        "外部释放后，按住状态下的帧边界必须重试并取得 GrabPointer"
+    );
+
+    // 物理 Up 由 XTest 产生，经已恢复的主 grab 回到主连接；事件阶段只能
+    // 登记待释放，不能清本地 grabbed。
+    xtest_button(
+        &mut observer,
+        xtest,
+        root,
+        false,
+        1,
+        press_root.0,
+        press_root.1,
+    );
+    let mut saw_up = false;
+    for _ in 0..40 {
+        let events = window.poll(50);
+        if events
+            .iter()
+            .any(|event| matches!(event, RawEvent::MouseUp { .. }))
+        {
+            saw_up = true;
+            break;
+        }
+    }
+    assert!(saw_up, "主 grab 期间必须收到物理 MouseUp");
+    assert!(
+        window.main_pointer_grabbed_for_test(),
+        "MouseUp 只能登记待释放，不得在事件阶段清本地 grabbed"
+    );
+    frame_step(
+        &mut window,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::ZERO,
+    )
+    .expect("帧边界释放主抓取");
+    assert!(
+        !window.main_pointer_grabbed_for_test(),
+        "after_frame 的 Ungrab+Sync 成功后必须清本地 grabbed"
+    );
+    assert!(
+        pointer_grab_is_available(&mut observer, window.wid),
+        "主窗口 Up 收尾后指针抓取必须重新可用"
+    );
+
+    // 第二个场景：外部 grab 期间物理 Up 根本到不了本连接。冲突解除后
+    // QueryPointer 必须发现按钮已松开，不能把残留按键位当成仍在拖动。
+    assert_eq!(
+        observer
+            .grab_pointer(window.wid)
+            .expect("外部连接再次占用指针"),
+        PointerGrabStatus::Success,
+        "测试前提：外部连接必须再次持有指针"
+    );
+    xtest_motion(&mut observer, xtest, root, press_root.0, press_root.1);
+    xtest_button(
+        &mut observer,
+        xtest,
+        root,
+        true,
+        1,
+        press_root.0,
+        press_root.1,
+    );
+    window.inject_main_pointer_event_for_test(RawEvent::MouseDown {
+        x: 20.0,
+        y: 20.0,
+        button: MouseButton::Left,
+        mods: Default::default(),
+    });
+    frame_step(
+        &mut window,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::ZERO,
+    )
+    .expect("外部 grab 下的失败帧");
+    assert!(!window.main_pointer_grabbed_for_test());
+
+    // Release 由外部 grab 的 owner 收走；主连接看不到这次 Up。
+    xtest_button(
+        &mut observer,
+        xtest,
+        root,
+        false,
+        1,
+        press_root.0,
+        press_root.1,
+    );
+    observer.ungrab_pointer().expect("外部连接第二次释放指针");
+    let errors = observer.sync().expect("同步第二次 UngrabPointer");
+    assert!(errors.is_empty(), "UngrabPointer 报错：{errors:?}");
+
+    for _ in 0..100 {
+        frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[],
+            std::time::Duration::from_millis(16),
+        )
+        .expect("丢失 Up 后的对账帧");
+        assert!(
+            !window.main_pointer_grabbed_for_test(),
+            "服务器按钮已松开时不得恢复抓取"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        pointer_grab_is_available(&mut observer, window.wid),
+        "丢失 Up 对账后指针抓取必须保持可用"
+    );
+    eprintln!("[x11] 主窗口 grab：外部释放后帧重试 / Up 后检查释放 / 丢失 Up 对账通过");
+}
+
 /// 正常 `frame_step`（没有外部销毁/失焦事件）里，上层在捕获中变隐藏时
 /// 必须由同一帧快照发布 `PopupPointerOwner::Lost`，并完成抓取与手势清理。
 #[test]
@@ -8418,6 +8616,21 @@ fn assert_xid_gone(observer: &mut Connection, wid: u32, label: &str) {
     panic!("{label} 的 XID 0x{wid:X} 仍然有效");
 }
 
+fn wait_for_root_children(observer: &mut Connection, root: u32, expected: &[u32], label: &str) {
+    let mut actual = Vec::new();
+    for _ in 0..100 {
+        actual = observer
+            .query_tree(root)
+            .expect("查询根窗口 children")
+            .children;
+        if actual == expected {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("{label} 后 root children 未回基线：expected={expected:?}, actual={actual:?}");
+}
+
 fn close_test_tree(window: &X11Window) -> UiTree {
     let mut tree = UiTree::new(Box::new(CursorTestRoot { rect: Rect::ZERO }));
     tree.layout(Size::new(W as f32, H as f32), window.soft());
@@ -8534,8 +8747,14 @@ fn forced_close_flag_is_taken_exactly_once() {
 #[test]
 fn wm_delete_window_remains_cancellable() {
     let (_g, mut observer) = connect();
+    let root = observer.info().root;
+    let children_before = observer
+        .query_tree(root)
+        .expect("记录 root children 基线")
+        .children;
     let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
     let mut window = create_window_retry(&d, W, H, "wm delete cancellable");
+    let window_xid = window.wid;
     drain_initial_window_events(&mut window);
 
     let mut tree = close_test_tree(&window);
@@ -8596,7 +8815,22 @@ fn wm_delete_window_remains_cancellable() {
     assert!(approved.close_approved);
     assert!(!approved.forced_close);
     assert_eq!(host.requests, 2, "第二次关闭请求也应询问 Host");
-    eprintln!("[x11] WM_DELETE_WINDOW：先否决后批准，始终不置 forced close");
+
+    // 真实 runtime 批准后会退出循环并 drop/join 窗口；这里用 drop 等价收口，
+    // 验证批准不是“只返回 true”，主窗口资源确实离开 X server。
+    drop(window);
+    assert_xid_gone(&mut observer, window_xid, "WM_DELETE_WINDOW 批准后的主窗口");
+    wait_for_root_children(
+        &mut observer,
+        root,
+        &children_before,
+        "WM_DELETE_WINDOW 批准关闭",
+    );
+    assert!(
+        pointer_grab_is_available(&mut observer, root),
+        "批准关闭并回收窗口后指针抓取必须可用"
+    );
+    eprintln!("[x11] WM_DELETE_WINDOW：先否决后批准；关闭后 XID / root children / grab 均清理");
 }
 
 /// 目标客户端被 KillClient 后，socket 不可恢复；必须走 forced close 而非普通 Close。

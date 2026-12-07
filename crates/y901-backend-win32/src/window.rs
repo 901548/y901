@@ -203,7 +203,7 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -216,10 +216,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENS, IDC_SIZEWE, MSG, PM_REMOVE, QS_ALLINPUT, SW_RESTORE, SW_SHOW, WA_INACTIVE,
     WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_DROPFILES, WM_ENDSESSION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT,
-    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
+    WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -792,6 +792,38 @@ pub(crate) fn request_native_popup_dismiss(owner: HWND) {
     with_shared(owner, (), |shared| shared.dismiss_native_popups = true);
 }
 
+/// 把本 owner 的 IME 事实源重绑到 `source`。
+///
+/// 同一来源幂等；来源变化会推进 epoch 并清掉旧组字。
+pub(crate) fn bind_ime_owner(owner: HWND, source: HWND) -> u64 {
+    with_shared(owner, 0, |shared| shared.ime.bind_source(source))
+}
+
+/// 仅当 IME 事实源仍是 `source` 时清空，避免迟到失焦消息误清新焦点。
+pub(crate) fn clear_ime_owner_if_source(owner: HWND, source: HWND) -> bool {
+    with_shared(owner, false, |shared| shared.ime.clear_source_if(source))
+}
+
+/// 确认消息来源仍是当前 IME 焦点 owner，并在漏掉 WM_SETFOCUS 时按实际
+/// 线程焦点补绑。返回当前 epoch，供弹层转发消息时做二次校验。
+fn ensure_ime_source(owner: HWND, window_hwnd: HWND) -> Option<u64> {
+    let focus = unsafe { GetFocus() };
+    if focus != window_hwnd {
+        return None;
+    }
+    let epoch = with_shared(owner, None, |shared| {
+        if shared.ime.source_hwnd() == Some(window_hwnd) {
+            Some(shared.ime.epoch())
+        } else {
+            Some(shared.ime.bind_source(window_hwnd))
+        }
+    })?;
+    if window_hwnd != owner {
+        crate::popup_surface::bind_popup_ime_source(window_hwnd, owner)?;
+    }
+    Some(epoch)
+}
+
 /// 键盘消息路由到事件队列 owner。
 ///
 /// 原生弹层只借用主窗口的 `CharFilter`，不维护第二份按键去重状态。先取事件
@@ -818,6 +850,18 @@ pub(crate) fn dispatch_ime_message(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let Some(current_epoch) = ensure_ime_source(queue_owner, window_hwnd) else {
+        // 来源已经失去焦点：迟到的 START/COMPOSITION/END 不得触碰新 owner 的组字。
+        return 0;
+    };
+    if window_hwnd != queue_owner {
+        let forwarded_epoch =
+            crate::popup_surface::ime_epoch_for_window(window_hwnd, queue_owner).unwrap_or(0);
+        if forwarded_epoch != current_epoch {
+            // HWND 被复用或焦点已经 A→B→A 切换过；旧消息不得命中新世代。
+            return 0;
+        }
+    }
     let action = with_shared(queue_owner, ImeAction::Unhandled, |shared| unsafe {
         handle_ime_message(window_hwnd, msg, lparam, &mut shared.ime)
     });
@@ -1294,6 +1338,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             request_pointer_capture_lost(hwnd);
             0
         }
+        WM_SETFOCUS => {
+            let _ = bind_ime_owner(hwnd, hwnd);
+            0
+        }
+        WM_KILLFOCUS => {
+            let _ = clear_ime_owner_if_source(hwnd, hwnd);
+            0
+        }
         // **DPI 变化**（拖窗口到另一个显示器）。
         //
         // `wParam`：LOWORD = 新的水平 DPI，HIWORD = 新的垂直 DPI（Windows 实践中两者相等）。
@@ -1647,6 +1699,15 @@ impl NativePopupSurfaceTable {
 
     fn top(&self) -> Option<&NativePopupSurfaceEntry> {
         self.entries.last()
+    }
+
+    /// 当前已落到 OS 的最上层可聚焦原生弹层。
+    fn keyboard_focus_target(&self) -> Option<HWND> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.keyboard_focused() && entry.surface.identity_alive())
+            .map(NativePopupSurfaceEntry::hwnd)
     }
 
     /// 只在层序真正变化时重排；返回是否发生变化。
@@ -2738,6 +2799,31 @@ impl Window {
         self.popup_surfaces
             .top()
             .map(|entry| entry.keyboard_focused())
+    }
+
+    /// 指定原生弹层当前采用的 DPI 缩放比（集成测试/诊断用）。
+    #[doc(hidden)]
+    pub fn popup_dpi_scale_for_test(&self, hwnd: HWND) -> Option<f32> {
+        self.popup_surfaces
+            .entries
+            .iter()
+            .find(|entry| entry.hwnd() == hwnd)
+            .map(|entry| entry.surface.dpi_scale_for_test())
+    }
+
+    /// 当前 IME 来源、epoch、是否组字中，以及组合串（集成测试/诊断用）。
+    #[doc(hidden)]
+    pub fn ime_state_for_test(&self) -> Option<(HWND, u64, bool, String)> {
+        self.with_live_shared(None, |shared| {
+            shared.ime.source_hwnd().map(|source| {
+                (
+                    source,
+                    shared.ime.epoch(),
+                    shared.ime.active,
+                    shared.ime.composing_text(),
+                )
+            })
+        })
     }
 
     /// 当前整张原生表面表，底到顶。
@@ -5866,10 +5952,60 @@ mod device_rebuild_image_tests {
 
 use y901_runtime::window::RenderOutcome;
 
+impl Window {
+    fn keyboard_focus_target(&self) -> HWND {
+        self.popup_surfaces
+            .keyboard_focus_target()
+            .unwrap_or(self.hwnd)
+    }
+
+    fn apply_keyboard_focus_target(&mut self, focus_target: HWND) -> Result<(), String> {
+        unsafe {
+            SetLastError(0);
+        }
+        let previous_focus = unsafe { SetFocus(focus_target) };
+        if previous_focus.is_null() {
+            let error = unsafe { GetLastError() };
+            if error != 0 {
+                return Err(format!(
+                    "SetFocus 被系统拒绝（target=0x{:X}, GetLastError={error}）",
+                    focus_target as isize
+                ));
+            }
+        }
+        let actual = unsafe { GetFocus() };
+        if actual != focus_target {
+            return Err(format!(
+                "SetFocus 后焦点未落到目标（target=0x{:X}, actual=0x{:X}）",
+                focus_target as isize, actual as isize
+            ));
+        }
+        if focus_target == self.hwnd {
+            let _ = bind_ime_owner(self.hwnd, self.hwnd);
+        } else if crate::popup_surface::bind_popup_ime_source(focus_target, self.hwnd).is_none() {
+            return Err(format!(
+                "SetFocus 后原生弹层 IME 身份失效（target=0x{:X}）",
+                focus_target as isize
+            ));
+        }
+        Ok(())
+    }
+
+    /// 供无法取得 Windows 前台激活权限的集成测试复用生产焦点目标逻辑。
+    ///
+    /// 这不放宽 [`WindowBackend::request_focus`] 的前台校验；生产路径仍先要求
+    /// `SetForegroundWindow` 成功。测试只跳过被系统策略拒绝的前台步骤，验证
+    /// 当前弹层不会被主窗口抢走键盘焦点。
+    #[doc(hidden)]
+    pub fn request_keyboard_focus_for_test(&mut self) -> Result<(), String> {
+        self.require_live_own("测试请求键盘焦点")?;
+        self.apply_keyboard_focus_target(self.keyboard_focus_target())
+    }
+}
+
 impl y901_runtime::window::WindowBackend for Window {
     fn request_focus(&mut self) -> Result<(), String> {
         self.require_live_own("请求窗口聚焦")?;
-
         // SAFETY: HWND 已由生命周期身份确认仍属于本对象；三个调用都只在窗口
         // 自己的 UI 线程上执行（run_loop 的会话控制路径）。
         unsafe {
@@ -5890,20 +6026,10 @@ impl y901_runtime::window::WindowBackend for Window {
         }
 
         self.require_live_own("请求窗口聚焦")?;
-        unsafe {
-            SetLastError(0);
-        }
-        let previous_focus = unsafe { SetFocus(self.hwnd) };
-        if previous_focus.is_null() {
-            let error = unsafe { GetLastError() };
-            if error != 0 {
-                return Err(format!(
-                    "SetFocus 被系统拒绝（hwnd=0x{:X}, GetLastError={error}）",
-                    self.hwnd as isize
-                ));
-            }
-        }
-        Ok(())
+        // 前台激活可能派发消息并改变原生表面；必须在恢复前台后重新解析输入
+        // owner。可聚焦原生弹层存在时，Main 只是背景，不能把它从弹层手里抢走。
+        let focus_target = self.keyboard_focus_target();
+        self.apply_keyboard_focus_target(focus_target)
     }
 
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {

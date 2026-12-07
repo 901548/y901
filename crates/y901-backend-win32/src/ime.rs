@@ -69,6 +69,13 @@ pub struct ImeState {
     // 归类：诊断 API —— `caret` 只被 `Y901_IME_DUMP` 读，供 IME 定位排查
     #[allow(dead_code)]
     pub caret: (f32, f32),
+    /// 当前允许驱动这份组字状态的窗口 HWND。
+    ///
+    /// 主窗口与原生弹层共用 owner 的 IME 事实源；必须记录来源，否则旧弹层
+    /// 迟到的 `WM_IME_ENDCOMPOSITION` 会清掉新焦点正在组的内容。
+    source: Option<isize>,
+    /// 焦点来源的单调世代。每次重绑/清空都推进，供迟到消息校验。
+    epoch: u64,
 }
 
 impl ImeState {
@@ -81,6 +88,44 @@ impl ImeState {
     pub fn clear(&mut self) {
         self.composing.clear();
         self.active = false;
+    }
+
+    /// 当前 IME 事实源的 HWND。
+    pub fn source_hwnd(&self) -> Option<HWND> {
+        self.source.map(|source| source as HWND)
+    }
+
+    /// 当前来源世代；0 仅表示尚未绑定过。
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn next_epoch(&self) -> u64 {
+        self.epoch.wrapping_add(1).max(1)
+    }
+
+    /// 把 IME 事实源重绑到 `source`，并清掉上一来源的组字。
+    ///
+    /// 同一来源重复调用是幂等的：不推进 epoch、不清空正在组的内容。
+    pub fn bind_source(&mut self, source: HWND) -> u64 {
+        if self.source == Some(source as isize) {
+            return self.epoch;
+        }
+        self.epoch = self.next_epoch();
+        self.source = Some(source as isize);
+        self.clear();
+        self.epoch
+    }
+
+    /// 仅当当前来源仍是 `source` 时清空；返回是否发生了清空。
+    pub fn clear_source_if(&mut self, source: HWND) -> bool {
+        if self.source != Some(source as isize) {
+            return false;
+        }
+        self.epoch = self.next_epoch();
+        self.source = None;
+        self.clear();
+        true
     }
 }
 
@@ -298,3 +343,41 @@ pub unsafe fn handle_ime_message(
 // 归类：编译见证 —— `_unused` 用来证明若干类型被使用，不是运行路径
 #[allow(dead_code)]
 fn _unused(_: WPARAM, _: LRESULT) {}
+
+#[cfg(test)]
+mod ime_source_tests {
+    use super::ImeState;
+    use windows_sys::Win32::Foundation::HWND;
+
+    fn hwnd(value: usize) -> HWND {
+        value as HWND
+    }
+
+    #[test]
+    fn source_rebind_is_monotonic_and_clears_composition() {
+        let mut state = ImeState::default();
+        assert_eq!(state.epoch(), 0);
+
+        let first = state.bind_source(hwnd(0x101));
+        state.composing.extend_from_slice(&[0x4E2D]);
+        state.active = true;
+        assert_eq!(state.bind_source(hwnd(0x101)), first, "同一来源必须幂等");
+        assert!(state.active, "幂等重绑不得清掉当前组字");
+
+        let second = state.bind_source(hwnd(0x202));
+        assert!(second > first);
+        assert_eq!(state.source_hwnd(), Some(hwnd(0x202)));
+        assert!(!state.active, "焦点交接必须清掉旧来源组字");
+    }
+
+    #[test]
+    fn only_current_source_can_be_cleared() {
+        let mut state = ImeState::default();
+        let first = state.bind_source(hwnd(0x101));
+        assert!(!state.clear_source_if(hwnd(0x202)));
+        assert_eq!(state.epoch(), first);
+        assert!(state.clear_source_if(hwnd(0x101)));
+        assert!(state.epoch() > first);
+        assert_eq!(state.source_hwnd(), None);
+    }
+}

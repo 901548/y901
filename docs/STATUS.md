@@ -11,8 +11,8 @@
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **测试记录（0.13 M2 工作树，当前）**: Windows `passed=2189` / `ignored=98` / `targets=269`，`--include-ignored` 全量 `include_ignored=2287` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt) 绑定基于 `4ef8d24` 的 `WORKTREE_DIRTY=8` 工作树；Linux 本阶段已用 WSL/Xvfb 跑 X11 会话专项，但完整 Linux 门禁仍引用 0.12 干净树快照，0.13 M2 尚未在 Linux 全量复跑。
-- **inventory**: **232 binaries / 2278 tests**（sum=2278 == listed=2278）；[test-inventory.txt](evidence/test-inventory.txt)。
+- **测试记录（0.13 M2 工作树，当前）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt)；本轮先绑定工作树，候选提交后再在干净树重跑并替换为 `WORKTREE_DIRTY=0`。Linux 本阶段已用 WSL/Xvfb 跑 X11 `real_window` 与 `session_runtime` 专项，但完整 Linux 门禁仍引用 0.12 干净树快照，0.13 M2 尚未在 Linux 全量复跑。
+- **inventory**: **232 binaries / 2283 tests**（sum=2283 == listed=2283）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
@@ -22,10 +22,43 @@
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-08）**: 0.13 M0 / M1 已完成。M2 核心多窗口会话契约、
   Win32/X11 `run_session` / `request_focus`、`multi_window` 会话示例和 shell
-  重导出已落盘；Win32 真窗口（3 窗→关中间→开第 4 窗）与 X11 Xvfb（动态开关、
-  A/B 聚焦、20 轮循环）已实测通过。剩余：Win32 焦点/IME/原生弹层/跨 DPI 隔离、
-  跨窗口拖放语义、X11 多层弹层/grab 泄漏指标、示例人工验收和全量平台门禁。
-  0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+  重导出已落盘；Win32 焦点/IME/原生弹层 DPI 隔离与 X11 grab/XID/root
+  children 回归已实测通过。剩余：跨窗口拖放的平台语义已记录但未提供进程内
+  payload、`multi_window` 人工外观走查、完整 Linux 门禁、候选提交后的干净树
+  证据与推送。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+
+## 2026-12-08（续一百六十七）：0.13 M2 X11 grab 与 Win32 焦点/IME/DPI 隔离（工作树）
+
+- **X11 主窗口 grab**：MouseUp 不再直接 Ungrab 后清本地状态，而是登记
+  `main_pointer_release_pending`，由 `after_frame` 的 Ungrab+Sync 成功后再清；
+  新按下取消 pending 并重置退避。外部客户端占用指针导致失败时，帧边界会按
+  20ms→500ms 退避重试，不必等下一次 MouseDown。
+- **X11 验收**：`real_window` **72 passed / 2 ignored**，新增
+  `main_pointer_grab_recovers_on_frame_and_releases_after_sync`；`WM_DELETE_WINDOW`
+  批准关闭后断言主窗口 XID 消失、root children 回基线、grab 可用。
+  `session_runtime --ignored` **3 passed**：20 轮 open/close 每轮创建主窗口 +
+  原生弹层，关闭后验证两个 XID 消失、root children 回基线、grab 可用；线程数
+  45→2。
+- **Win32 焦点**：会话级 `request_focus` 在恢复前台后重新解析输入 owner；
+  当前存在可聚焦原生弹层时 `SetFocus` 落到弹层而不是主窗口，没有弹层才回主窗。
+- **Win32 IME**：`ImeState` 记录来源 HWND 与单调 epoch；主窗/弹层共用 owner
+  事实源，但只有当前来源且 epoch 匹配的 `WM_IME_*` 才能更新组字。旧弹层迟到的
+  `WM_IME_ENDCOMPOSITION` 不再清掉新焦点内容；焦点交接时清空旧组字并重绑。
+- **Win32 弹层 DPI**：原生弹层 wndproc 处理自己的 `WM_DPICHANGED`，只登记
+  pending DPI；几何仍由 `UiTree` layer rect 单一所有，渲染阶段按新 scale
+  重建字体/刷新表面，避免“字体 1.5x、窗口仍 1.0x”的半状态。主窗口 DPI 与
+  弹层 DPI 不再共用创建时快照。
+- **Win32 验收**：`native_popup_win32 --include-ignored --test-threads=1`
+  **24 passed**，含双窗口会话焦点、同 owner 双弹层迟到 IME END、弹层 DPI
+  三条真实窗口用例；`y901-backend-win32 --lib` **164 passed / 2 ignored**。<!-- counts-exempt -->
+- **计数**：Windows 默认 **2191 passed / 0 failed / 101 ignored / 269 targets**，
+  `--include-ignored` **2292 passed / 0 failed**；inventory **232 binaries /<!-- counts-exempt -->
+  2283 tests**。证据 [numbers.txt](evidence/numbers.txt)、
+  [test-inventory.txt](evidence/test-inventory.txt)。
+- **仍缺**：跨窗口拖放只有平台级 HWND/XDND 语义，没有进程内 payload；
+  `multi_window` 人工外观走查、完整 Linux 门禁、候选提交后的干净树证据和推送
+  尚未完成。IME/DPI 新用例使用合成消息与 forced-soft 路径，不等于真实输入法/
+  物理跨显示器验收。
 
 ## 2026-12-07（续一百六十六）：0.13 M2 多窗口会话核心契约落盘（工作树）
 
@@ -6691,7 +6724,7 @@ debug 下 `debug_assert!(request_fits(..))`，release 下 `try_into().unwrap_or(
 | 6 | `.gitignore` 第 37 行是 GBK 非法 UTF-8 | 逐行解码修复为 UTF-8（唯一非法行已还原中文注释） |
 | 7 | 55 行字面 `\uXXXX` 注释 | 解码 `profile.rs` 16 / web `lib.rs` 13 / `bindings.rs` 18 / `keys.rs` 1 / 两个 `.ps1` 6 行；仅保留 STATUS 里作为**示例**的那一处 |
 | 8 | `FRAMEWORK.md` 6 处"浯层"错字 | 全部改回"浮层" |
-| 9 | ACCEPTANCE GPU harness 口径互相矛盾 | 标题改为"GPU 像素验收用例"，并写明三个口径（8 条断言 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=98`）；STATUS 的文档债标为已修 |
+| 9 | ACCEPTANCE GPU harness 口径互相矛盾 | 标题改为"GPU 像素验收用例"，并写明三个口径（8 条断言 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=101`）；STATUS 的文档债标为已修 |
 | 10 | `runtime.rs` 注释与实现脱钩（还在讲"自节流/上一帧呈现耗时"） | 改成 `last_tick` 差值口径，并写明旧 `last_frame_ms` 恒 0 的事故；`profile.rs` 注明 p50/p95 已改为**纯工作耗时**，不能与旧数字直接比 |
 
 **C 批（测试灵敏度）**
@@ -7302,7 +7335,7 @@ cargo test --workspace --no-fail-fast 2>&1 \
   原文称"需要真机的测试只有 `rebuild_reuploads_atlas`"，实际 GPU / D3D11 依赖的 `#[ignore]` 有 **13** 个
   （`snapshot_harness` ×10 + `soft_matches_d3d_within_antialiasing_tolerance` + `pixel_statistics_and_png_baseline` + `rebuild_reuploads_atlas`）。
   需改为 13 个，或直接指向 `ACCEPTANCE.md` 的分类表。
-- ~~**文档债：`docs/ACCEPTANCE.md` 的"7 个 GPU harness"小节与分类表不一致**~~ —— 已修（2026-11-19）：标题改为"GPU 像素验收用例"并写明三个口径（8 条断言用例 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=98`）。
+- ~~**文档债：`docs/ACCEPTANCE.md` 的"7 个 GPU harness"小节与分类表不一致**~~ —— 已修（2026-11-19）：标题改为"GPU 像素验收用例"并写明三个口径（8 条断言用例 / `snapshot_harness` 10 条 `#[ignore]` / 全仓 `ignored=101`）。
   `snapshot_harness` 现有 **10** 个 `#[ignore]`，小节只列 7 个；余下 3 个（`text_label_paints_visible_non_background_pixels`、
   `text_inside_scrollview_is_not_clipped_away`、`rebuild_of_cached_target_does_not_leave_black_areas`）是回归用例而非像素 harness。
   需先澄清"harness"定义，再决定是补进表还是把标题改成"7 个像素对拍 + 3 个回归"。

@@ -108,6 +108,7 @@ $cases = @(
     # 反自伤：这两类"脚本改坏文档"的指纹必须被抓到（A-2）。
     @{ File = 'README.zh-CN.md'; Old = '基线 0xF7455CCE7781A864'; New = "基线 **$passed**xF7455CCE7781A864"; Label = '十六进制基线被当成计数（0x 被吃）' },
     @{ File = 'docs\STATUS.md'; Old = 'vs win32 默认族'; New = "vs win**$passed** 默认族"; Label = '词内数字被当成计数（win32 → win**N**）' },
+    @{ File = 'docs\PERFORMANCE.md'; Old = '2026-12-08 默认'; New = "2026-12-**$passed** 默认"; Label = '日期日段被当成计数（2026-12-**N**）' },
     # Linux 行不再整行豁免：它的数字由 docs/evidence/linux-numbers.txt 校验。
     # 锚点用 ACCEPTANCE 的**当前** Linux 行（未标"历史"）；STATUS 里那条是历史记录，
     # 按文档规范带 `历史` 标记后由豁免规则跳过 —— 所以漂移用例必须打在活跃行上。

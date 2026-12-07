@@ -1,13 +1,15 @@
 # 多窗口应用会话设计（0.13 M2）
 
-> 状态（2026-12-07）：**核心契约、Win32/X11 动态生命周期与聚焦已验证，
-> 隔离性/示例人工验收/全量门禁进行中**。
+> 状态（2026-12-08）：**核心契约、Win32/X11 动态生命周期与聚焦已验证；
+> Win32 焦点/IME/原生弹层 DPI 隔离、X11 grab/XID/root children 已补真实平台
+> 回归；示例人工外观验收与最终发布门禁仍待完成**。
 > `WindowId`、`SessionHandle`、请求/事件/错误类型、会话协调器、
 > `run_loop_with_session` 已进入 `y901-runtime` 工作树；Win32/X11 均已有
 > `run_session` / `request_focus` 与平台会话测试，`multi_window` 已改为
-> 会话示例，Web 已明确返回 unsupported。Win32 真窗口动态生命周期、X11 Xvfb
-> 动态开关/聚焦/20 轮循环已实测通过；IME/弹层/DPI 隔离、示例人工验收与全量
-> 门禁仍待完成。
+> 会话示例，Web 已明确返回 unsupported。Win32 真窗口动态生命周期、
+> `native_popup_win32` 24 条真实窗口用例、X11 Xvfb 动态开关/聚焦/20 轮循环、
+> `real_window` 72 条用例均已实测通过；跨窗口拖放只有平台级语义，没有进程内
+> payload，详见 §10。
 >
 > 权威定义：
 > [`session.rs`](../../crates/y901-runtime/src/session.rs) 与
@@ -128,8 +130,8 @@ pub struct WindowId(u64);
 
 | 平台 | 契约要求 | 当前状态（2026-12-07） |
 |---|---|---|
-| Win32 | 每个窗口独立 HWND/线程；关闭请求复用 `WM_CLOSE -> RawEvent::Close` 的可否决路径；聚焦只做平台请求 | `run_session`、会话窗口线程和 `request_focus` 已落盘；`session_runtime` **2 passed** 覆盖真实 3 窗→关中间→开第 4 窗与工厂 panic；焦点/IME 隔离、原生弹层 owner 与跨 DPI 待完成 |
-| X11 | 每个窗口自带 X11 connection；关闭请求复用 `WM_DELETE_WINDOW -> ClientMessage -> RawEvent::Close`；聚焦请求由 WM/EWMH 决定 | `run_session`、会话工厂、`request_focus`（EWMH `_NET_ACTIVE_WINDOW` + `SetInputFocus` 回退）已落盘；Xvfb 动态开关、A/B 聚焦与 **20 轮** open/close 通过，20 轮后线程数 8→2；XID/grab 专项指标与真实 WM 时序待完成 |
+| Win32 | 每个窗口独立 HWND/线程；关闭请求复用 `WM_CLOSE -> RawEvent::Close` 的可否决路径；聚焦只做平台请求 | `session_runtime` 2 passed；`native_popup_win32` **24 passed**（含双窗口会话聚焦、旧弹层迟到 IME END、弹层自身 `WM_DPICHANGED`）；会话聚焦优先当前可聚焦弹层，IME 按来源 HWND + epoch 隔离，弹层 DPI 在渲染阶段提交 |
+| X11 | 每个窗口自带 X11 connection；关闭请求复用 `WM_DELETE_WINDOW -> ClientMessage -> RawEvent::Close`；聚焦请求由 WM/EWMH 决定 | `real_window` **72 passed / 2 ignored**，`session_runtime --ignored` **3 passed**；20 轮 open/close 每轮验证主窗 + 原生弹层 XID、root children 回基线、grab 可用性；主 grab 释放改为帧边界 Ungrab+Sync，冲突解除后按退避恢复 |
 | Web | 单 page/canvas，多窗口会话明确返回 unsupported，不静默退化为单窗口 | `WasmRuntime::run_session` 已返回明确错误；多个 `create_runtime_on` 实例不是同一个会话 |
 
 Win32 与 X11 的平台细节仍以现有原生弹层和窗口生命周期实现为准；M2 只要求把
@@ -196,10 +198,29 @@ Win32 与 X11 的平台细节仍以现有原生弹层和窗口生命周期实现
 - **线程退出信号**：后端必须保证 `on_exit` 恰好调用一次；否则协调器无法可靠
   判断最后一个窗口是否退出。
 - **Web**：不支持运行期多窗口会话；多个 canvas runtime 不是同一会话。
-- **当前实现拆分**：核心会话契约、Win32/X11 接线、平台会话测试与
-  `multi_window` 示例已在工作树。Win32 真窗口动态生命周期与 X11 Xvfb 动态
-  开关/聚焦/20 轮循环已通过；IME/原生弹层/DPI 隔离、跨窗口拖放、示例人工
-  验收和最终平台门禁尚未完成。动态生命周期测试不能代替隔离性验收。
+- **跨窗口拖放**：Win32 现有拖放是 HWND 级 `WM_DROPFILES`，X11 是每窗口
+  XDND；会话层没有进程内跨窗口 payload。应用若要“把 A 窗口的条目拖到 B
+  窗口”，必须自己维护共享模型/命令，或走操作系统拖放目标；这不是当前
+  `SessionHandle` 的职责，也不会伪装成已支持。
+- **焦点前台限制**：Win32 `request_focus` 仍要求 `SetForegroundWindow`
+  成功；系统前台锁拒绝时产生 `FocusFailed`。聚焦弹层时优先当前
+  `keyboard_focused` 的原生表面，而不是无条件 `SetFocus(main)`。
+- **IME 证据边界**：Win32 新测试用合成 `WM_IME_*` 消息验证来源/世代与迟到
+  消息隔离，没有覆盖真实输入法候选窗、真实组字串或不同 UI 线程交错。
+   A→B→A 快速切焦后，若旧 HWND 的迟到消息晚于新焦点上的新 START 到达，
+   HWND+epoch 无法仅凭消息本身区分新旧世代；当前依赖 Windows 消息队列顺序，
+   这是已知残余风险，不把它写成绝对隔离。
+- **DPI 证据边界**：Win32 新测试用合成 `WM_DPICHANGED` 和 forced-soft
+  路径验证弹层自身 scale/字体刷新，几何仍由 `UiTree` layer rect 单一所有；D3D 跨物理显示器、真实 DPI 迁移
+  仍需硬件环境验证。X11 只报告平台可用的 DPI 信息，不虚构每显示器协议。
+  弹层因外部销毁/重建而重新创建时仍按 owner 当前 scale 初始化；跨显示器后
+  重建会回到 owner scale，完整“每弹层 DPI 继承”留待后续版本。
+- **示例验收**：`multi_window` 的 API 路径已由会话测试覆盖，但“三窗口、
+  关闭中间偏好、运行期新建/关闭、F1/F2、Ctrl+Q 否决”的人工外观走查仍
+  未替代自动化测试。
+- **当前实现拆分**：核心会话契约、Win32/X11 接线、隔离回归与
+  `multi_window` 示例均在当前树。动态生命周期与隔离测试通过不等于真实输入法、
+  跨物理显示器或人工外观验收完成。
 
 ## 11. 验收入口
 

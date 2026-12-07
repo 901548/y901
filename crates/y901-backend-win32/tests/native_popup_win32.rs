@@ -23,20 +23,23 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, ReleaseCapture, SetCapture,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, GetDesktopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    IsWindow, SendMessageW, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, MA_ACTIVATE, MA_NOACTIVATE,
-    OBJID_CLIENT, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_GETOBJECT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    DestroyWindow, GetClientRect, GetDesktopWindow, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, SendMessageW,
+    GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, MA_ACTIVATE, MA_NOACTIVATE, OBJID_CLIENT, WA_INACTIVE,
+    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETOBJECT,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use y901_backend_win32::soft::SoftBackend;
 use y901_backend_win32::window::Window;
 use y901_runtime::runtime::frame_step;
+use y901_runtime::window::WindowBackend;
 use y901_runtime::{Options, RawEvent};
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
@@ -326,6 +329,36 @@ fn window_test_guard() -> MutexGuard<'static, ()> {
     WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 先尝试完整 session focus；被系统前台锁拒绝时，退回共享的窄路径。
+///
+/// `WindowBackend::request_focus` 的生产语义仍要求 `SetForegroundWindow` 成功；
+/// 测试只跳过无法稳定获得的前台激活步骤，继续验证同一份键盘 owner 选择、
+/// `SetFocus` 与 IME 重绑逻辑。
+fn request_focus_with_foreground_permission(window: &mut Window) -> Result<(), String> {
+    let foreground = unsafe { GetForegroundWindow() };
+    let current_thread = unsafe { GetCurrentThreadId() };
+    let foreground_thread = if foreground.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) }
+    };
+    let attached = foreground_thread != 0
+        && foreground_thread != current_thread
+        && unsafe { AttachThreadInput(current_thread, foreground_thread, 1) } != 0;
+    let result = WindowBackend::request_focus(window);
+    if attached {
+        unsafe {
+            AttachThreadInput(current_thread, foreground_thread, 0);
+        }
+    }
+    match result {
+        Err(error) if error.starts_with("SetForegroundWindow 被系统拒绝") => {
+            window.request_keyboard_focus_for_test()
+        }
+        result => result,
+    }
 }
 
 struct EnvFlagGuard {
@@ -2664,5 +2697,276 @@ fn native_popup_owner_loss_and_external_destroy_cancel_drag_once() {
         stats.lost.get(),
         before_destroy + 1,
         "后续稳定帧不得重复触发 pointer_capture_lost"
+    );
+}
+
+#[test]
+#[ignore = "需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1"]
+fn native_popup_session_focus_prefers_popup_and_isolates_windows() {
+    let _serial = window_test_guard();
+    std::env::set_var("Y901_FORCE_SOFT", "1");
+    std::env::set_var("Y901_TEST_DPI_SCALE", "1.0");
+
+    let options_a = Options::new("y901 popup session focus a", W, H).native_popups(true);
+    let mut window_a = Window::create(&options_a).expect("create window A");
+    let mut tree_a = UiTree::new(Box::new(Root { rect: Rect::ZERO }));
+    tree_a.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    window_a.resize(&mut tree_a);
+    let popup_a = open_focusable_native_popup(&mut window_a, &mut tree_a, "session.a");
+    assert_eq!(unsafe { GetFocus() }, popup_a);
+
+    let options_b = Options::new("y901 popup session focus b", W, H).native_popups(true);
+    let mut window_b = Window::create(&options_b).expect("create window B");
+    let mut tree_b = UiTree::new(Box::new(Root { rect: Rect::ZERO }));
+    tree_b.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    window_b.resize(&mut tree_b);
+
+    request_focus_with_foreground_permission(&mut window_b).expect("focus window B");
+    assert_eq!(
+        unsafe { GetFocus() },
+        window_b.hwnd(),
+        "双窗口会话聚焦必须落到 B 的主窗口"
+    );
+    assert!(
+        unsafe { IsWindow(popup_a) } != 0,
+        "聚焦 B 不得销毁 A 的弹层"
+    );
+
+    let popup_b = open_focusable_native_popup(&mut window_b, &mut tree_b, "session.b");
+    assert_eq!(unsafe { GetFocus() }, popup_b);
+    assert!(
+        unsafe { IsWindow(popup_a) } != 0,
+        "打开 B 的弹层不得销毁 A 的弹层"
+    );
+
+    request_focus_with_foreground_permission(&mut window_a).expect("focus window A");
+    assert_eq!(
+        unsafe { GetFocus() },
+        popup_a,
+        "A 会话级聚焦不得把键盘焦点从 A 的当前弹层抢回主窗口"
+    );
+    assert!(
+        unsafe { IsWindow(popup_b) } != 0,
+        "聚焦 A 不得销毁 B 的弹层"
+    );
+
+    request_focus_with_foreground_permission(&mut window_b).expect("focus window B again");
+    assert_eq!(
+        unsafe { GetFocus() },
+        popup_b,
+        "B 会话级聚焦应恢复 B 自己的弹层焦点"
+    );
+
+    window_b.close();
+    window_a.close();
+}
+
+#[test]
+#[ignore = "需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1"]
+fn native_popup_stale_ime_end_does_not_clear_new_focus_or_sibling() {
+    let _serial = window_test_guard();
+    std::env::set_var("Y901_FORCE_SOFT", "1");
+    std::env::set_var("Y901_TEST_DPI_SCALE", "1.0");
+
+    let options = Options::new("y901 popup stale ime", W, H).native_popups(true);
+    let mut window = Window::create(&options).expect("create window");
+    let mut tree = UiTree::new(Box::new(Root { rect: Rect::ZERO }));
+    tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    window.resize(&mut tree);
+
+    let popup_a = open_focusable_native_popup(&mut window, &mut tree, "ime.a");
+    let popup_b = open_focusable_native_popup(&mut window, &mut tree, "ime.b");
+    assert_ne!(popup_a, popup_b);
+    assert_eq!(unsafe { GetFocus() }, popup_b, "顶层可聚焦弹层必须接管焦点");
+    let (source, epoch_b, active, text) = window.ime_state_for_test().expect("IME source");
+    assert_eq!(source, popup_b);
+    assert!(!active);
+    assert!(text.is_empty());
+
+    let _ = window.drain_events();
+    unsafe {
+        SendMessageW(popup_b, WM_IME_STARTCOMPOSITION, 0, 0);
+    }
+    let started = window.drain_events();
+    assert_eq!(
+        started
+            .iter()
+            .filter(|event| matches!(event, RawEvent::Ime { .. }))
+            .count(),
+        1,
+        "当前焦点弹层的 START 必须回灌 owner：{started:?}"
+    );
+    let (source, epoch_after_start, active, _) =
+        window.ime_state_for_test().expect("IME source after start");
+    assert_eq!(source, popup_b);
+    assert_eq!(epoch_after_start, epoch_b);
+    assert!(active, "START 后必须处于组字状态");
+
+    unsafe {
+        SendMessageW(popup_a, WM_IME_ENDCOMPOSITION, 0, 0);
+    }
+    let stale = window.drain_events();
+    assert_eq!(
+        stale
+            .iter()
+            .filter(|event| matches!(event, RawEvent::Ime { .. }))
+            .count(),
+        0,
+        "旧弹层迟到的 END 不得产生 Ime 事件：{stale:?}"
+    );
+    let (source, epoch_after_stale, active, _) = window
+        .ime_state_for_test()
+        .expect("IME source after stale end");
+    assert_eq!(source, popup_b);
+    assert_eq!(epoch_after_stale, epoch_b, "迟到消息不得推进新焦点 epoch");
+    assert!(active, "旧弹层的 END 不得清掉新焦点组字");
+
+    unsafe {
+        SendMessageW(popup_b, WM_IME_ENDCOMPOSITION, 0, 0);
+    }
+    let ended = window.drain_events();
+    assert_eq!(
+        ended
+            .iter()
+            .filter(|event| matches!(event, RawEvent::Ime { .. }))
+            .count(),
+        1,
+        "当前焦点弹层的 END 必须正常回灌：{ended:?}"
+    );
+    let (source, _, active, _) = window.ime_state_for_test().expect("IME source after end");
+    assert_eq!(source, popup_b);
+    assert!(!active);
+
+    assert!(tree.close_popup("ime.a"));
+    tree.invalidate_all();
+    window.render(&mut tree);
+    assert_eq!(
+        unsafe { IsWindow(popup_a) },
+        0,
+        "关闭 A 弹层必须销毁 A 的 HWND"
+    );
+    assert!(unsafe { IsWindow(popup_b) } != 0, "关闭 A 弹层不得销毁 B");
+    assert_eq!(
+        unsafe { GetFocus() },
+        popup_b,
+        "关闭非焦点兄弟弹层不得改变 B 的键盘焦点"
+    );
+    assert_eq!(
+        window.ime_state_for_test().map(|state| state.0),
+        Some(popup_b),
+        "关闭 A 后 IME 来源必须仍是 B"
+    );
+
+    assert!(tree.close_popup("ime.b"));
+    tree.invalidate_all();
+    window.render(&mut tree);
+    assert!(window.native_popup_surfaces_for_test().is_empty());
+}
+
+#[test]
+#[ignore = "需要真实窗口/GDI：cargo test -p y901-backend-win32 --test native_popup_win32 -- --ignored --nocapture --test-threads=1"]
+fn native_popup_dpi_changed_updates_own_scale() {
+    let _serial = window_test_guard();
+    std::env::set_var("Y901_FORCE_SOFT", "1");
+    std::env::set_var("Y901_TEST_DPI_SCALE", "1.0");
+
+    let options = Options::new("y901 popup dpi", W, H).native_popups(true);
+    let mut window = Window::create(&options).expect("create window");
+    let mut tree = UiTree::new(Box::new(Root { rect: Rect::ZERO }));
+    tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    window.resize(&mut tree);
+    let mouse_up = Rc::new(Cell::new(0));
+    assert!(tree.open_popup(
+        Box::new(Menu {
+            id: "dpi.menu",
+            rect: Rect::ZERO,
+            mouse_up,
+        }),
+        Rect::new(40.0, H as f32 - 20.0, 20.0, 10.0),
+    ));
+    window.resize(&mut tree);
+    tree.invalidate_all();
+    window.render(&mut tree);
+
+    let popup = window
+        .native_popup_hwnd_for_test()
+        .expect("native popup before DPI change");
+    assert_eq!(window.popup_dpi_scale_for_test(popup), Some(1.0));
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    assert_ne!(unsafe { GetWindowRect(popup, &mut rect) }, 0);
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+    let suggested = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.left + (width * 3 / 2),
+        bottom: rect.top + (height * 3 / 2),
+    };
+    let dpi = 144u32 | (144u32 << 16);
+    unsafe {
+        SendMessageW(
+            popup,
+            WM_DPICHANGED,
+            dpi as usize,
+            &suggested as *const RECT as isize,
+        );
+    }
+    let mut after_message = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    assert_ne!(unsafe { GetWindowRect(popup, &mut after_message) }, 0);
+    assert_eq!(
+        (
+            after_message.left,
+            after_message.top,
+            after_message.right,
+            after_message.bottom
+        ),
+        (rect.left, rect.top, rect.right, rect.bottom),
+        "弹层几何由 UiTree 单一所有；WM_DPICHANGED 不得自行采用 suggested rect"
+    );
+    assert_eq!(
+        window.popup_dpi_scale_for_test(popup),
+        Some(1.0),
+        "WM_DPICHANGED 只登记 pending，字体/表面在渲染阶段提交"
+    );
+
+    tree.invalidate_all();
+    window.render(&mut tree);
+    assert_eq!(
+        window.popup_dpi_scale_for_test(popup),
+        Some(1.5),
+        "弹层必须消费自己的 WM_DPICHANGED，而不是继续用创建时 scale"
+    );
+    let mut after_render = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    assert_ne!(unsafe { GetWindowRect(popup, &mut after_render) }, 0);
+    assert_eq!(
+        (
+            after_render.left,
+            after_render.top,
+            after_render.right,
+            after_render.bottom
+        ),
+        (rect.left, rect.top, rect.right, rect.bottom),
+        "DPI 字体更新后几何仍必须与树层矩形一致"
+    );
+    assert_eq!(
+        window.native_popup_hwnd_for_test(),
+        Some(popup),
+        "DPI 更新不得重建弹层身份"
     );
 }

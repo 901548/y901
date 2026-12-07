@@ -12,14 +12,15 @@
 > `run_session`/`request_focus`、平台会话测试、`y901-shell` 重导出和
 > `multi_window` 会话示例也已进入工作树，设计见
 > [design/multi-window-session.md](design/multi-window-session.md)。
-> **已验证**：Win32 `session_runtime` 2 passed（3 窗→关中间→开第 4 窗、工厂
-> panic）；X11 WSL/Xvfb 动态开关、A/B 聚焦与 20 轮 open/close 通过（线程数
-> 8→2）；runtime 会话控制契约 8 passed；全仓 check/clippy 通过。
-> 后续按顺序完成：① Win32 焦点/IME/原生弹层 owner/跨 DPI 隔离与跨窗口拖放；
-> ② X11 多层弹层 owner、`WM_DELETE_WINDOW`、grab/XID 泄漏指标与真实 WM 时序；
-> ③ `multi_window` 三窗口/偏好/检查器/运行期新建关闭的人工验收；④ 跑 M2
-> 完整平台门禁并把证据写入 `STATUS`/`ACCEPTANCE`。动态生命周期测试不能代替
-> 隔离性验收。
+> **已验证**：Win32 `session_runtime` 2 passed；`native_popup_win32` 24 passed
+> （含双窗口焦点、旧弹层迟到 IME END、弹层自身 `WM_DPICHANGED`）；
+> X11 `real_window` 72 passed / 2 ignored，`session_runtime --ignored` 3 passed
+> （20 轮 open/close 每轮验证主窗 + 原生弹层 XID、root children、grab）；
+> runtime 会话控制契约 8 passed；全仓 check/clippy 通过。
+> 后续按顺序完成：① 明确记录跨窗口拖放只有平台级 HWND/XDND 语义，不做进程内
+> payload；② `multi_window` 三窗口/偏好/检查器/运行期新建关闭的人工外观验收；
+> ③ 跑 M2 完整 Windows + Linux 门禁；④ 候选提交后在干净树重跑计数证据并推送。
+> 合成 IME/DPI 消息不等于真实输入法或物理跨显示器验收。
 > 计划见 [PLAN_0.13.0.md](PLAN_0.13.0.md)。
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
@@ -36,8 +37,8 @@
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据 | `PUBLISH: OK（0.11.0）`；12/12 crate 均为 `max_version=0.11.0` / `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 | [publish](evidence/publish-v0.11.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、[consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log) |
 | 构建产物 / 临时目录 | **只写 `F:\Y901\target*`**：`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份 | `docs/evidence/disk-migration-2026-12-06.log` |
-| Windows 测试 | **2189 passed / 0 failed / 98 ignored / 269 targets**；inventory **232 binaries / 2278 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
-| `--include-ignored` 全量 | **2287 passed / 0 failed / 269 targets**（2026-12-08 0.13 M2 工作树复测，`HEAD=4ef8d24` + dirty） | `docs/evidence/numbers.txt` |
+| Windows 测试 | **2191 passed / 0 failed / 101 ignored / 269 targets**；inventory **232 binaries / 2283 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
+| `--include-ignored` 全量 | **2292 passed / 0 failed / 269 targets**（2026-12-08 0.13 M2 工作树复测；候选提交后重跑干净树证据） | `docs/evidence/numbers.txt` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **0.12.0 干净树发布证据**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
 | Win32 UIA 原生弹层（0.12 当前 HEAD） | **9/9 PASS**：真实窗口串行验证几何/输入/焦点、独立 UIA 根与 Action 回派、挂载失败保留原生表面、surface-local bounds、三层 z-order/IME、键盘路由、IME 锚点延迟、外部销毁重建与整栈回退；日志带 `HEAD=3c5fec7` / `WORKTREE_DIRTY=0` | `docs/evidence/a11y-smoke-2026-12-07.log` |
 | 0.11.0 平台证据 | **Windows / Linux / Win32 UIA / cargo-deny 全部 PASS**：Windows 2162/97/266、include-ignored 2259；Linux 2102/40/266（15 步全 0）；Win32 原生弹层 UIA 9/9；`cargo deny check` 使用缓存 advisory 镜像完成，结果为 `advisories ok`。所有平台证据均标 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/numbers-v0.11.0-release-snapshot.txt`、`linux-numbers.txt`、`a11y-smoke-2026-12-06.log`、`cross-platform/linux-verify-2026-12-06-release.log`、`cargo-deny-online-v0.11.0-2026-12-06.log` |
@@ -57,6 +58,7 @@
 | 0.13 M0（2026-12-07，候选 `460ff36`） | **契约清债完成**：`set_focus -> Result<(), FocusError>`；`AtlasDelta` 统一图集提交，D3D11 原生与 `RenderBackend::present(Frame)` 共用上传计划；零宽字符 cell/measure/draw/shaped 均 0 推进；shaped `y_offset` 从字体 Y-up 翻转为屏幕 Y-down。全量 Windows 门禁通过（2179/97/266，include-ignored 2276，inventory 230/2267，fmt/clippy/missing_docs/rustdoc/doc-links 全绿） | [numbers.txt](evidence/numbers.txt)、[PLAN_0.13.0.md](PLAN_0.13.0.md)、[MIGRATION_0.13.md](MIGRATION_0.13.md)、[glyph-atlas-contract.md](design/glyph-atlas-contract.md) |
 | 0.13 M1 第一刀（2026-12-07，候选 `e2abcec`） | **性能门禁扩展**：`perf-gate.ps1 -Only frame` 复用 1080p 子脚本的 Strict 预算/JSON，`exit 2` 归环境/dependency；`tree_ops_bench` 为 10k/50k 的命中、512 步焦点、语义快照与 revision 快照提供独立墙钟预算；release wasm-bindgen 去掉 name/producers 段，WebGL bundle **1,306,673 → 1,133,002 B**，预算降到 **1,245,184 B** 并在 `web-smoke` 中硬门禁。完整 60 帧 D3D11/Soft 与默认性能门禁均 PASS；计数 2179/98/267，include-ignored 2277，inventory 231/2268 | `target/perf-gate-summary.json`、[tree_ops_bench.rs](../crates/y901-ui/tests/tree_ops_bench.rs)、[wasm-size-budget.txt](evidence/wasm-size-budget.txt)、[numbers.txt](evidence/numbers.txt) |
 | 0.13 M1 收口（2026-12-07，工作树） | **9/9 默认门禁 PASS**：frame JSON schema v2 新增 static（`Skipped`/damage 0），60 帧 × 3 轮 Strict（D3D11 full/partial p95 8.05–8.43 / 8.09–8.34 ms；Soft full 5.15–7.57 ms / partial 0.056–0.127 ms；最大相对波动 4.57% / 33.47%，亚毫秒用 500 µs 绝对抖动）；shaped/bidi 五场景 p95 1.375 / 1.248 ms、measure 0.182 µs；atlas schema v3 112 帧 110 批 / 422 更新 / 2,595,604 B / reset 0 / 热集重光栅化 0。四个脚本 SelfTest 全 PASS | [perf-gate](evidence/performance/perf-gate-2026-12-07-m1-final.log)、[frame 三轮](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds.log)、[stability](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds-stability.json)、[shaped](evidence/performance/perf-shaping-2026-12-07-m1.log)、[atlas](evidence/performance/perf-atlas-2026-12-07-m1.log) |
+| 0.13 M2 隔离（2026-12-08，工作树） | **X11 grab/XID + Win32 焦点/IME/DPI**：主 grab 改为帧边界 Ungrab+Sync、冲突退避恢复；Win32 会话聚焦优先当前弹层，IME 按来源 HWND + epoch 隔离，弹层处理自己的 `WM_DPICHANGED`。X11 `real_window` 72/2、`session_runtime --ignored` 3/0；Win32 `native_popup_win32` 24/0、`--lib` 164/2。Windows 默认 2191/101/269，include-ignored 2292；inventory 232/2283 | [numbers.txt](evidence/numbers.txt)、[test-inventory.txt](evidence/test-inventory.txt)、[design/multi-window-session.md](design/multi-window-session.md) |
 | `0.12.0` 发布执行 | **已完成**：候选提交、证据提交、annotated tag、crates.io 上传、下游 consumer、docs.rs 与 GitHub Release 验证均完成 | `be8634e`、`923b917`、`v0.12.0`、上述发布证据 |
 | `0.11.0` 历史发布结果 | **`0.11.0` 已发布**（候选代码提交 A `5d0e91f`、证据提交/tag B `60a2be5`、tag object `f2f6e40`；12/12 crate 在 crates.io 为 `0.11.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.11.0)）；严格 readiness 无 FAIL / BLOCKED；独立 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.11.0-2026-12-07.log`、`docs/evidence/crates-io-v0.11.0-2026-12-07.log`、`docs/evidence/github-release-v0.11.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.11.0-2026-12-07.log`、`docs/evidence/docsrs-v0.11.0-2026-12-07.log`、`docs/evidence/release-readiness-v0.11.0-2026-12-07.log` |
 | 打包检查 | **12/12 crate 可打包（2026-12-06 当前树复跑）**；`y901-extras` 19 files / 195.3 KiB（压缩 60.6 KiB） | `docs/evidence/packaging-m5a-2026-12-06.log` |

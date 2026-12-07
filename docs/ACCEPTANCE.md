@@ -1,7 +1,7 @@
 # Y901 框架验收凭证
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-08：
-默认测试 **2189 passed / 0 failed / 98 ignored**；包含 ignored 的完整运行 **2287 passed / 0 failed**。
+默认测试 **2191 passed / 0 failed / 101 ignored**；包含 ignored 的完整运行 **2292 passed / 0 failed**。
 唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-07 的 **0.12.0 干净树发布证据（HEAD=be8634e，WORKTREE_DIRTY=0）**：2105 passed / 0 failed / 40 ignored / 266 targets；证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
@@ -18,10 +18,10 @@ current 资源或串写别的 surface。Web 的瞬态图集/图片上传失败�
 
 | 口径 | 数量 |
 |---|---|
-| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2189 passed / 0 failed / 98 ignored** |
-| `cargo test --workspace --offline -- --include-ignored` | **2287 passed / 0 failed** |
+| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2191 passed / 0 failed / 101 ignored** |
+| `cargo test --workspace --offline -- --include-ignored` | **2292 passed / 0 failed** |
 
-`include_ignored=2287`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
+`include_ignored=2292`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
 
 `#[ignore]` 用例的构成见下表（总数以 `docs/evidence/numbers.txt` 为准）。
 
@@ -39,7 +39,7 @@ current 资源或串写别的 surface。Web 的瞬态图集/图片上传失败�
 
 > **三个口径别混淆**（此前标题只写"8 个/7 个"，与另外两个数互相矛盾）：
 > 本表列的是 **8 条按像素/解析真值断言的用例**；`snapshot_harness.rs` **文件里共 10 条
-> `#[ignore]`**（另有 2 条是纯诊断/确定性自检）；全仓 `ignored=98` 是**所有 crate 的
+> `#[ignore]`**（另有 2 条是纯诊断/确定性自检）；全仓 `ignored=101` 是**所有 crate 的
 > `#[ignore]` 总数**（含性能基准、DirectWrite 对拍、调试探针），不是本表。
 
 
@@ -76,8 +76,8 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| 默认测试 | **2189 passed / 0 failed / 98 ignored**（269 个测试目标） |
-| `--include-ignored` | **2287 passed / 0 failed** |
+| 默认测试 | **2191 passed / 0 failed / 101 ignored**（269 个测试目标） |
+| `--include-ignored` | **2292 passed / 0 failed** |
 | Widget ID 全局唯一性 | `UiTree::duplicate_ids()` 同时扫描主树与全部浮层；`add_node` / `insert_node` / `open_popup` / `open_modal_popup` 拒绝主树冲突、浮层冲突与新子树内部重复；关闭浮层后 id 可复用。8 条 `id_conflicts` 回归通过 |
 | Web action Debug 脱敏 | `A11yActionWithArgs` 的 `Debug` 固定把 `args` 输出为 `<redacted>`，`target` / `name` 保持可读；字段、构造器与派发契约不变，1 条回归通过 |
 | Windows 会话生命周期 | `WM_QUERYENDSESSION` 默认放行、应用守卫可同步否决并收到注销/应用关闭标志、关键关机不可否决；`WM_ENDSESSION(TRUE)` 产生 `RawEvent::SessionEnd`，`Host::on_session_end` 后执行最终 Tick/命令收尾；`WM_ENDSESSION(FALSE)` 撤回未消费事件；`WM_QUIT` 前同轮事件会先 drain。`WM_NCDESTROY` 不再污染后续窗口消息队列，HWND 与生命周期身份不匹配时 `try_close` / `close` / `Drop` / 全屏切换都不会触碰复用的新窗口。`wm_session` 14 条 + `wm_close` 6 条 + `window_session_contract` 8 条回归通过 |
@@ -203,19 +203,20 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 
 `cargo clippy --workspace --all-targets --offline`：**0 error / 0 warning**
 
-## 0.13 M2 多窗口会话（核心与动态生命周期已验证，隔离/人工验收待完成）
+## 0.13 M2 多窗口会话（核心、动态生命周期与隔离已验证，人工/全量门禁待完成）
 
 > 核心 API 已在工作树落盘不等于 M2 完成。以下 `[x]` 只表示对应代码或明确
-> unsupported 路径存在；真窗口、Xvfb、示例人工验收和平台门禁未完成项不打勾。
+> unsupported/隔离路径已验证；示例人工验收和最终平台门禁未完成项不打勾。
 
 | 检查 | 状态 | 说明 |
 |---|---|---|
 | M2 核心 API | [x] 已实现（工作树） | `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` / `SessionError`、会话协调器、`run_loop_with_session` 与 `request_focus` 钩子已落盘；权威定义见 [session.rs](../crates/y901-runtime/src/session.rs)，设计见 [multi-window-session.md](design/multi-window-session.md)。 |
 | Win32 会话接线 | [x] 已实现（工作树） | `Win32Runtime` 已实现 `SessionSpawner` / `run_session` 与平台聚焦请求，每个窗口独立线程；仅代表代码落盘。 |
-| Win32 真窗口 | [x] 动态生命周期已实测 | `cargo test -p y901-backend-win32 --test session_runtime` **2 passed**，无 `SKIP[ENV]`：真实打开 3 窗、关闭中间窗、动态开第 4 窗并全部收尾；工厂 panic 返回带 `WindowId` 的错误。焦点/IME 隔离、原生弹层 owner 与跨 DPI 仍未覆盖。 |
+| Win32 真窗口 | [x] 动态生命周期/焦点/IME/DPI 已实测 | `session_runtime` **2 passed**（3 窗→关中间→开第 4 窗、工厂 panic）；`native_popup_win32 --include-ignored --test-threads=1` **24 passed**：双窗口会话聚焦优先当前弹层、旧弹层迟到 `WM_IME_ENDCOMPOSITION` 不清新焦点、弹层自身 `WM_DPICHANGED` 更新 scale/字体且几何仍由 `UiTree` 单一所有。IME/DPI 仍使用合成消息与 forced-soft，不等同真实输入法/物理跨显示器。 |
 | X11 会话接线 | [x] 已实现（工作树） | `X11Runtime` 已实现 `SessionSpawner` / `run_session`，`request_focus` 使用 EWMH `_NET_ACTIVE_WINDOW` 并回退 `SetInputFocus`；仅代表代码落盘。 |
-| X11 Xvfb | [x] 动态生命周期/聚焦/20 轮已实测 | WSL + `xvfb-run`：动态开关窗、A/B `request_focus` 切换、20 轮 open/close 全部通过；20 轮后 `/proc/self/task` 线程数 8→2。XID/grab 专项泄漏指标、多层弹层 owner 与真实 WM 时序仍未覆盖。 |
-| 平台会话测试代码 | [x] 已执行 | Win32 `session_runtime` 2 passed；X11 普通 2 passed / 3 ignored，`--ignored` 下 3 passed；runtime 会话控制契约 8 passed。 |
+| X11 Xvfb | [x] 动态生命周期/聚焦/20 轮/grab/XID 已实测 | WSL + `xvfb-run`：`real_window` **72 passed / 2 ignored**，新增外部占用指针→帧边界恢复→Up 后 Ungrab+Sync 回归；`WM_DELETE_WINDOW` 批准后主窗 XID 消失、root children 回基线、grab 可用。`session_runtime --ignored` **3 passed**：20 轮每轮创建主窗 + 原生弹层，关闭后两个 XID 消失、root children 回基线、grab 可用；线程数 45→2。真实 WM/EWMH 时序仍未覆盖。 |
+| 平台会话测试代码 | [x] 已执行 | Win32 `session_runtime` 2 passed、`native_popup_win32` 24 passed；X11 普通 2 passed / 3 ignored，`--ignored` 下 3 passed；runtime 会话控制契约 8 passed。 |
+| 跨窗口拖放 | [x] 边界已记录 | Win32 是 HWND 级 `WM_DROPFILES`，X11 是每窗口 XDND；会话层没有进程内跨窗口 payload。应用需共享模型/命令或走 OS 拖放目标；不把平台级语义伪装成会话能力。 |
 | Web unsupported | [x] 已实现 | `WasmRuntime::run_session` 明确返回单 page/canvas unsupported；多个 canvas runtime 不伪装成同一会话。 |
 | `multi_window` 示例代码 | [x] 已改为会话示例（工作树） | 三窗口、偏好窗口、检查器、`Ctrl+N` / `Ctrl+W` / `Ctrl+Q`、`F1` / `F2` 聚焦已落盘。 |
 | `multi_window` 人工验收 | [ ] 待完成 | 需在 Win32/X11 真窗口验证关闭中间窗口、运行期新建/关闭、聚焦与退出否决路径。 |

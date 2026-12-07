@@ -1631,6 +1631,13 @@ impl X11Window {
         self.main_pointer_grabbed
     }
 
+    /// 注入一条主窗口指针事件，供无法穿透外部 grab 的 Xvfb 回归驱动状态机。
+    #[doc(hidden)]
+    pub fn inject_main_pointer_event_for_test(&mut self, raw: RawEvent) {
+        self.note_main_pointer_event(&raw);
+        self.remember_pointer(&raw);
+    }
+
     /// 待消费的捕获丢失请求 `(owner, generation)`；诊断 / 真 X server 测试用。
     #[doc(hidden)]
     pub fn pending_pointer_capture_loss_for_test(&self) -> Option<(&'static str, Option<u64>)> {
@@ -3602,20 +3609,23 @@ impl X11Window {
 
     /// 主连接收到指针按键后维护 active `GrabPointer`。
     ///
-    /// 抓取失败不当作协议错误：焦点仍在，窗口内事件照常；下一个新按下会重试。
+    /// 抓取失败不当作协议错误：焦点仍在，窗口内事件照常；帧边界按退避重试。
     /// 成功后后续 Motion/Release 即使离开主窗口也会回到本连接，再由主树按
     /// 客户区坐标派发。
     fn note_main_pointer_event(&mut self, raw: &RawEvent) {
         self.note_pointer_gesture_boundary(raw);
         match raw {
             RawEvent::MouseDown { button, .. } => {
+                self.main_pointer_release_pending = false;
                 self.main_pointer_buttons |= main_pointer_button_bit(*button);
                 self.ensure_main_pointer_grab();
             }
             RawEvent::MouseUp { button, .. } => {
                 self.main_pointer_buttons &= !main_pointer_button_bit(*button);
                 if self.main_pointer_buttons == 0 {
-                    self.release_main_pointer_grab();
+                    self.main_pointer_release_pending = true;
+                    self.main_pointer_grab_failures = 0;
+                    self.main_pointer_grab_retry_at = None;
                 }
             }
             _ => {}
@@ -3641,19 +3651,31 @@ impl X11Window {
         if let RawEvent::MouseUp { button, .. } = raw {
             self.main_pointer_buttons &= !main_pointer_button_bit(*button);
             if self.main_pointer_buttons == 0 {
-                self.release_main_pointer_grab();
+                self.main_pointer_release_pending = true;
+                self.main_pointer_grab_failures = 0;
+                self.main_pointer_grab_retry_at = None;
             }
         }
     }
 
     fn ensure_main_pointer_grab(&mut self) {
-        if self.main_pointer_grabbed || self.main_pointer_buttons == 0 {
+        if self.main_pointer_grabbed
+            || self.main_pointer_buttons == 0
+            || self.main_pointer_release_pending
+        {
             return;
         }
         let now = std::time::Instant::now();
         if self
             .main_pointer_grab_retry_at
             .is_some_and(|retry_at| now < retry_at)
+        {
+            return;
+        }
+        // 外部 grab 期间物理 Up 可能根本到不了本连接，残留的按键位会让
+        // after_frame 在冲突解除后抓取一个实际已松开的指针。只在失败重试
+        // 路径做一次 QueryPointer 对账，避免每次按下都多一个同步往返。
+        if self.main_pointer_grab_failures > 0 && !self.reconcile_main_pointer_buttons_with_server()
         {
             return;
         }
@@ -3675,6 +3697,29 @@ impl X11Window {
         }
     }
 
+    /// 用服务器当前的按钮掩码校正本地 `main_pointer_buttons`。
+    ///
+    /// 返回 `true` 表示仍有左/中/右键按下（或查询失败需保守重试），
+    /// `false` 表示已确认全部松开并清掉本地手势。
+    fn reconcile_main_pointer_buttons_with_server(&mut self) -> bool {
+        const X_BUTTON1_3_MASK: u16 = (1 << 8) | (1 << 9) | (1 << 10);
+        match self.conn.query_pointer(self.wid) {
+            Ok(pointer) if pointer.mask & X_BUTTON1_3_MASK == 0 => {
+                self.main_pointer_buttons = 0;
+                self.main_pointer_release_pending = false;
+                self.main_pointer_grab_failures = 0;
+                self.main_pointer_grab_retry_at = None;
+                false
+            }
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("[y901] X11 查询指针按钮状态失败，暂不恢复主抓取：{error}");
+                self.defer_main_pointer_grab("QueryPointer failed");
+                false
+            }
+        }
+    }
+
     fn defer_main_pointer_grab(&mut self, reason: &str) {
         self.main_pointer_grab_failures = self.main_pointer_grab_failures.saturating_add(1);
         let shift = (self.main_pointer_grab_failures - 1).min(5);
@@ -3687,22 +3732,6 @@ impl X11Window {
                 "[y901] X11 主窗口未取得指针抓取（{reason}），{}ms 后重试",
                 delay.as_millis()
             );
-        }
-    }
-
-    fn release_main_pointer_grab(&mut self) {
-        if !self.main_pointer_grabbed {
-            return;
-        }
-        if let Err(error) = self.conn.ungrab_pointer() {
-            eprintln!("[y901] X11 释放主窗口指针抓取失败：{error}");
-        } else {
-            // 只有请求成功越过 send+flush 才清本地 grabbed；失败保留身份，
-            // 下一帧/下一次 owner 切换仍可重试。
-            self.main_pointer_grabbed = false;
-            self.main_pointer_release_pending = false;
-            self.main_pointer_grab_failures = 0;
-            self.main_pointer_grab_retry_at = None;
         }
     }
 
@@ -4719,6 +4748,15 @@ impl WindowBackend for X11Window {
             frame = native_popup_frame_for(tree);
         }
         self.reconcile_pointer_source(&frame);
+        // 无弹层或弹层已把指针交还主窗口时，外部冲突解除后不能等到下一次
+        // MouseDown 才恢复抓取；帧边界沿用同一退避重试。
+        if matches!(frame.pointer_owner, Some(PopupPointerOwner::Main) | None)
+            && self.main_pointer_buttons != 0
+            && !self.main_pointer_grabbed
+            && !self.main_pointer_release_pending
+        {
+            self.ensure_main_pointer_grab();
+        }
 
         let current_ime_owner = frame.focus_owner.clone().unwrap_or(PopupFocusOwner::Main);
         let ime_owner_changed = match &self.last_ime_owner {
