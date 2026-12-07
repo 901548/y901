@@ -1,8 +1,9 @@
 # Y901 v0.12.0 发布说明
 
-> **状态：0.12.0 本地候选树。** 工作区版本与全部内部 path 依赖 pin 已升到
-> `0.12.0`；Windows/Linux 已生成绑定干净树的证据。尚未创建 `v0.12.0` tag，
-> 未上传 crates.io，也尚未推送远端。当前 crates.io 正式版仍是 `0.11.0`。
+> **状态：0.12.0 远端候选树。** 工作区版本与全部内部 path 依赖 pin 已升到
+> `0.12.0`；Windows/Linux 已生成绑定 `be8634e` 的干净树证据，候选已推送，
+> CI 运行 `47795192488` 全绿。尚未创建 `v0.12.0` tag，未上传 crates.io。
+> 当前 crates.io 正式版仍是 `0.11.0`。
 
 0.12 的主线不是扩大“终端/GUI 二选一”的话题，而是把通用 GUI 框架从
 “能画、能显示”推进到“复杂文本可用、原生浮层完整、开发者可诊断、性能有门禁”。
@@ -117,7 +118,7 @@ pwsh -NoProfile -File scripts/web-editable-smoke.ps1
 pwsh -NoProfile -File scripts/web-cross-browser.ps1 -AllowSkip
 ```
 
-代码候选 `1b81d6a` 的已归档证据：
+代码候选 `be8634e` 的已归档证据：
 
 - Windows：`2165 passed / 0 failed / 97 ignored / 266 targets`，
   `--include-ignored` `2262 passed`，`WORKTREE_DIRTY=0`。
@@ -125,6 +126,8 @@ pwsh -NoProfile -File scripts/web-cross-browser.ps1 -AllowSkip
   `EXIT_0`、`SKIP_COUNT=0`、`WORKTREE_DIRTY=0`。
 - Chrome Web smoke：末行 `WEB SMOKE: PASS`，敏感样例日志扫描通过；CDP 探针会把
   目标页置于前台并关闭后台节流，首个 HiDPI 页面超时时会重开浏览器复测一次。
+- GitHub CI：运行 `47795192488`（`be8634e`）12/12 job 全绿；gate 结论捕获与
+  模板 wasm-bindgen 选择自测的 CI 环境差异均已修复。
 - 实验可编辑镜像：末行 `WEB EDITABLE MIRROR SMOKE: PASS`。
 - Firefox 159 / WebKit 27.2：`PASS (NON-RELEASE; skipped optional stages)`；
   跨引擎真实 IME composition、跨引擎真实剪贴板与真人读屏器主观走查仍是

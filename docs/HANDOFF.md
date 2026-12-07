@@ -1,6 +1,6 @@
 # 交接文档（HANDOFF）
 
-> 最后更新：**2026-12-07（Asia/Shanghai）** · `0.11.0` 是最新已发布版本；当前源码树已完成 `0.12.0` 候选（代码提交 `9984927`、`1b81d6a`），M1–M4 完成，M5 是默认关闭的实验切片。0.12 尚未 tag 或上传 crates.io；本页在最终门禁通过并推送后作为 0.12.0 交接入口。
+> 最后更新：**2026-12-07（Asia/Shanghai）** · `0.11.0` 是最新已发布版本；当前源码树已完成 `0.12.0` 候选（代码提交 `be8634e`），M1–M4 完成，M5 是默认关闭的实验切片。候选与证据已推送，CI 运行 `47795192488` 全绿；0.12 尚未 tag 或上传 crates.io。
 > 交接人：上一轮 agent · 交接对象：接手的你
 > **这份文档是唯一入口**：读完它 + 跑完 §4 的前四条命令（第⑤条跨浏览器为可选），
 > 你就掌握了全部当前情况。
@@ -11,14 +11,14 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | **`0.11.0` 是最新已发布版本**（候选代码提交 A `5d0e91f`、证据提交 B `60a2be5`、annotated tag object `f2f6e40`、crates.io 12/12）；**当前源码树为 `0.12.0` 候选**（`9984927` + Web CI 稳定性修复 `1b81d6a`），尚未 tag/publish | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| 版本 | **`0.11.0` 是最新已发布版本**（候选代码提交 A `5d0e91f`、证据提交 B `60a2be5`、annotated tag object `f2f6e40`、crates.io 12/12）；**当前源码树为 `0.12.0` 候选**（`be8634e`，含 CI 结论捕获与模板自测修复），尚未 tag/publish | `Cargo.toml`、`Cargo.lock`、crates.io API |
 | `0.12.0` 版本准备 | workspace version、全部内部 path 依赖 pin、主 `Cargo.lock`、模板 manifest/lock/README 已统一为 **`0.12.0`**；版本一致性门禁已覆盖模板与“path 依赖漏写 version” | [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)、`scripts/check-version-consistency.ps1` |
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据 | `PUBLISH: OK（0.11.0）`；12/12 crate 均为 `max_version=0.11.0` / `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 | [publish](evidence/publish-v0.11.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、[consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log) |
 | 构建产物 / 临时目录 | **只写 `F:\Y901\target*`**：`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份 | `docs/evidence/disk-migration-2026-12-06.log` |
 | Windows 测试 | **2165 passed / 0 failed / 97 ignored / 266 targets**；inventory **230 binaries / 2253 tests** | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
 | `--include-ignored` 全量 | **2262 passed / 0 failed / 266 targets**，`INCLUDE_IGNORED=0 SKIPS=0`，marker 不存在 | `docs/evidence/numbers.txt`、`docs/evidence/sync-doc-numbers-v0.11.0-release-2026-12-06.log` |
-| Linux（X11 真 X 服务器 + workspace clippy） | **0.12 候选干净树发布证据**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=1b81d6a` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
+| Linux（X11 真 X 服务器 + workspace clippy） | **0.12 候选干净树发布证据**：最终记录为 **2105 passed / 40 ignored / 266 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=be8634e` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-07.log` |
 | 0.11.0 平台证据 | **Windows / Linux / Win32 UIA / cargo-deny 全部 PASS**：Windows 2162/97/266、include-ignored 2259；Linux 2102/40/266（15 步全 0）；Win32 原生弹层 UIA 9/9；`cargo deny check` 使用缓存 advisory 镜像完成，结果为 `advisories ok`。所有平台证据均标 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/numbers.txt`、`linux-numbers.txt`、`a11y-smoke-2026-12-06.log`、`cross-platform/linux-verify-2026-12-06-release.log`、`cargo-deny-online-v0.11.0-2026-12-06.log` |
 | Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS（2026-12-07 复跑）**：真实交互、Tab/ARIA、ARIA 节点激活、多行 TextArea 代理追加/换行/全选替换/焦点往返、Fullscreen、多实例、实验性可编辑镜像单/双实例与多行 TextArea 阶段，以及 WebGL2 场景丢失/恢复；WebKit 系统剪贴板双向回环 PASS，但仍是 Windows MiniBrowser，不等于 Safari/macOS 验收 | `docs/evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log`、`web-cross-browser-2026-12-07-editable.log`、`web-cross-browser-2026-12-06-ime-b2.log` |
 | Web 完整 Chrome smoke | **0.12 最终复跑 PASS（2026-12-07）**：日志含完整构建/绑定与全部浏览器阶段，末行 `WEB SMOKE: PASS`；敏感 IME 样例改为长度字段，日志扫描无 `STALE_IME_SECRET_901` / `hunter2` / `multiline-secret-42` / `second-line-9`。CDP 探针显式置前目标页并关闭后台节流，HiDPI 首次超时会重开浏览器复测；ARIA 稳定节点 reconcile、拓扑/内容恢复、同 id IME 抢占拒绝、真实触摸 pointer、文件拖放隐私、Web Tick、Fullscreen、WebGL2、剪贴板降级、开发者调试快照、多实例隔离全部保持 | `docs/evidence/cross-platform/web-smoke-2026-12-07-ci-stability-fix.log`、`web-smoke-2026-12-07-final.log`、`web-smoke-2026-12-07-aria-reconcile.log` |
@@ -42,8 +42,8 @@
 | 软渲染文字 | sized 整屏：无裁剪 **1.362ms → 0.920ms（−32.5%）**，带裁剪 **1.365ms → 0.924ms（−32.3%）**；shaped **32.880ms → 1.044ms（−96.8%，31.5×）** / **33.525ms → 1.051ms（−96.9%，31.9×）**；单次 shaped 度量 **0.259ms → 0.067µs（约 3,800×）** | `docs/evidence/perf-soft-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-measure-*-single-2026-12-03-runs.log` |
 | Win32 原生弹层 | 实验性首切片：默认窗口内 Overlay 不变；最上层非模态越界浮层使用 owner-owned、不抢焦点、无重复无障碍 HWND 的独立表面，鼠标回灌同一棵树，失焦关闭，失败回退；开启动画一致，真实 `ComboBox` 越界项可点击回写 | `docs/evidence/native-popup-win32-2026-12-03.log` |
 | X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后同时 `GrabPointer` + `GrabKeyboard`，弹层内外鼠标与按键都回灌同一棵树；按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；两路抓取冲突各自按 100ms→2s 退避重试、外部释放后自动恢复，关闭时先释放键盘与指针；主窗口失焦关闭，失败回退窗口内 Overlay；仍无独立键盘焦点与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`、`docs/evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log` |
-| 工作区 / 远端 | **0.12.0 收口候选树**：本地完成后统一提交并推送；annotated tag `v0.11.0` 继续指向 `60a2be5`。0.12 未创建 tag，也未上传 crates.io | `git log`、`git status`、`git rev-list -n1 v0.11.0` |
-| GitHub CI（2026-12-07） | **运行 `47765946284`（`12407c2`）仍为红**：11/12 job 通过，Windows gate 只有 `web-smoke` 单项失败；`skip.txt.probe` 为故障注入自测预期负例。旧门禁只保留最后 30 行，具体失败项被截断；本机 CI 同环境完整复跑末行 `WEB SMOKE: PASS`。现在门禁会保留完整 `target/web-smoke.log` 并上传 CI artifact。**0.12 推送后必须以新 CI 全绿为准，不能把本机复跑当成远端已修好** | `.github/workflows/ci.yml`、`scripts/gate.ps1`、`target/web-smoke-ci-repro.out.log` |
+| 工作区 / 远端 | **0.12.0 收口候选树**：代码候选 `be8634e` 已推送；证据提交为本次 docs-only 提交；annotated tag `v0.11.0` 继续指向 `60a2be5`。0.12 未创建 tag，也未上传 crates.io | `git log`、`git status`、`git rev-list -n1 v0.11.0` |
+| GitHub CI（2026-12-07） | **运行 `47795192488`（`be8634e`）12/12 job 全绿**。修复链：`1b81d6a` 解决无头 Chrome HiDPI 页面激活竞态；`60c9bf4` 把 gate 捕获从 `2>&1` 改为 `*>&1`，避免 `Write-Host` 结论丢失；`be8634e` 修复模板 wasm-bindgen 选择自测对完整临时路径的误判。旧运行 `47791740547`、`47789306041`、`47781068444` 仅作历史失败对照。 | `.github/workflows/ci.yml`、`scripts/web-template-smoke.ps1`、[CI run](https://github.com/901548/y901/actions/runs/47795192488) |
 
 > **0.11.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
 > consumer 与 GitHub Release 均已验证；严格 readiness 无 FAIL / BLOCKED。
