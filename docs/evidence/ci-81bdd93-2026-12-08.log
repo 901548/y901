@@ -1,0 +1,35 @@
+# Y901 main CI — Win32 caption + workbench walkthrough
+# 2026-12-08
+#
+# Run: 47995000432
+# Commit: 81bdd9307f824e3bc07ed611951d3f5dafe20b42
+# Title: fix(win32): restore window captions and record workbench walkthrough
+# Event: push
+# Status: completed
+# Conclusion: success
+# Created: 2026-12-08T05:32:03Z
+# Updated: 2026-12-08T05:40:46Z
+# Jobs: 11/11 success
+
+## Jobs
+
+- accessibility bridge (windows-latest, windows-uia): success (45s)
+- accessibility bridge (ubuntu-latest, unix-atspi): success (21s)
+- cargo package (12 crates, no publish): success (38s)
+- Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit): success (8m40s)
+- Linux Xvfb (X11 backend + cross-platform crates): success (3m23s)
+- text shaping (rustybuzz + bidi + clusters): success (57s)
+- cargo-deny (advisories / licenses / bans / sources): success (15s)
+- semver guard (breaking `!` commits require minor/major bump): success (16s)
+- cargo-semver-checks (public API vs latest tag): success (1m34s)
+- web ARIA mirror (wasm32 + a11y feature): success (37s)
+- wasm shaping bundle (web-build + independent budget): success (1m30s)
+
+## Notes
+
+- 托管 Windows runner 无硬件 GPU，Windows gate 按 CI 配置使用 `-SkipGpu`；
+  本机未跳过 GPU 的严格门禁见
+  `gate-4db9b22-caption-2026-12-08.log`，最终 `GATE OK`。
+- Linux job 实际执行 `linux-verify.sh`、workbench 与开发者模板；全部成功。
+- 该提交包含 Win32 `WM_NCCREATE` 标题修复、回归测试、文档计数与 Windows
+  三窗口走查证据。

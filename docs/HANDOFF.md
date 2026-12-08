@@ -9,6 +9,8 @@
 > （Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy）。
 > CommandPalette Web ARIA 修复已推送为 `34213a9`，CI `47985615631`
 > **11/11 全绿**。
+> Win32 标题栏修复与 Windows 三窗口走查提交为 `81bdd93`，CI
+> `47995000432` **11/11 全绿**。
 > Windows 三窗口视觉/交互走查已完成（标题栏缺陷已修）；真实输入法、
 > 物理跨显示器与真人读屏仍是剩余手工项。
 > **M2 核心会话 API**：`y901-runtime::session` 已定义
@@ -100,6 +102,7 @@
 | GitHub CI（2026-12-08，0.13 M4） | **`0c7c97f` 的运行 `47978202142` 全绿（11/11 job）**：Windows gate 使用 `-SkipGpu -WebSmoke`，覆盖 workbench fmt/tests/clippy/wasm check 与严格 Web smoke；Linux job 的 `Reference app workbench` 步骤单独执行 workbench tests/clippy。托管 Windows runner 无硬件 GPU，因此仍以本机 `GATE OK` 作为 GPU 证据。 | [CI run](https://github.com/901548/y901/actions/runs/47978202142)、[CI 证据](evidence/ci-0c7c97f-2026-12-08.log) |
 | GitHub CI（2026-12-08，CommandPalette ARIA） | **`34213a9` 的运行 `47985615631` 全绿（11/11 job）**：`web ARIA mirror` job 的 wasm32 + `a11y` 检查通过；Windows gate 覆盖 CommandPalette ARIA 单测、严格 Web smoke 与 workbench Web ARIA DOM 断言；Linux job 的 workbench 步骤通过。托管 runner 的 Windows gate 仍为 `-SkipGpu`，硬件 GPU 证据以本机 `GATE OK` 为准。 | [CI run](https://github.com/901548/y901/actions/runs/47985615631)、[CI 证据](evidence/ci-34213a9-2026-12-08.log) |
 | 本机严格门禁（2026-12-08，Win32 标题回归工作树） | **`GATE OK`**：未传 `-SkipGpu`，`shaped_d3d` 实际通过；`-WebSmoke` 真实 Chrome、模板生命周期与 `-A11ySmoke` 的 Win32 UIA 9/9 全过；2287/101/269，clippy 0 warning，audit 0 vulnerabilities。工作树未提交，不是发布证据。 | [门禁日志](evidence/gate-4db9b22-caption-2026-12-08.log) |
+| GitHub CI（2026-12-08，Win32 标题栏修复） | **`81bdd93` 的运行 `47995000432` 全绿（11/11 job）**：Windows gate、Linux Xvfb/workbench、Web ARIA、wasm shaping、cargo-deny 与 semver 检查全部成功。托管 Windows runner 仍为 `-SkipGpu`；硬件 GPU 证据以本机严格门禁为准。 | [CI run](https://github.com/901548/y901/actions/runs/47995000432)、[CI 证据](evidence/ci-81bdd93-2026-12-08.log) |
 
 > **0.12.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
 > consumer 与 GitHub Release 均已验证；发布提交 CI `47808493716` 全绿。

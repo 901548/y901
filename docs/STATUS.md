@@ -54,6 +54,9 @@
   `-SkipGpu`）通过：D3D 字形探针、真实 Chrome Web smoke、模板生命周期与
   Win32 UIA 9/9 全过；最终 `GATE OK`、0 vulnerabilities。证据
   [gate-4db9b22-caption-2026-12-08.log](evidence/gate-4db9b22-caption-2026-12-08.log)。
+- **CI**：提交 `81bdd93` 的 main CI `47995000432` **11/11 全绿**，包含
+  Windows gate、Linux Xvfb/workbench、Web ARIA、wasm shaping 与 semver
+  检查。证据 [ci-81bdd93-2026-12-08.log](evidence/ci-81bdd93-2026-12-08.log)。
 - **边界**：这是 agent 驱动的截图视觉检查与合成输入，不是人耳听感、真实
   OS 输入法候选窗或物理跨显示器验收。**不打 tag、不发布 0.13。**
 
