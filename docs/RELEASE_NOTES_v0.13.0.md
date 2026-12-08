@@ -1,14 +1,16 @@
 # Y901 v0.13.0 发布说明（发布候选）
 
-> **状态：发布候选，干净树验收完成；本地 annotated tag 已创建，尚未推送 / 发布。**
+> **状态：发布候选，干净树验收完成；本地 annotated tag 已重建，尚未推送 / 发布。**
 >
 > 工作区版本已升至 `0.13.0`，MSRV 保持 Rust `1.92`。M0–M4 的功能与参考应用
 > 自动/本机可执行验收已完成；M4 代码候选为 `0c7c97f`，CommandPalette Web ARIA 修复为 `34213a9`，
 > Win32 标题栏修复为 `81bdd93`。`81bdd93` 的 main CI 运行 `47995000432` 为
-> **11/11 全绿**。0.13.0 代码候选为 `43afdbe`；干净树证据链为
-> `8bd3f4f`（Windows gate + UIA）→ `2355af5`（Windows numbers）→
-> `8e50749`（Linux / 性能 / 打包 / Web / 依赖），全部 `WORKTREE_DIRTY=0`。
-> `v0.13.0` 本地 annotated tag 已创建（尚未推送）；尚无 crates.io 上传、
+> **11/11 全绿**。0.13.0 代码候选为 `9f76037`（修订 2，修复 CI 暴露的
+> PowerShell 5.1 `Decimal` 数字解析问题）；干净树证据链为
+> `d3f5426`（Windows gate + UIA）→ `d0594ca`（Windows numbers）→
+> `ca1b885`（Linux / 性能 / 打包 / Web / 依赖）→ `569ad30`（release checks），
+> 全部 `WORKTREE_DIRTY=0`。
+> `v0.13.0` 本地 annotated tag 已重建（尚未推送）；尚无 crates.io 上传、
 > GitHub Release 或 docs.rs 页面。
 > 本文件不是“已发布”声明。
 >
@@ -16,7 +18,13 @@
 > 四 bundle、版本/MSRV/零 C/deny 与 semver-checks。发布前仍须完成
 > 推送 main/tag、crates.io 12/12、GitHub Release、独立 registry consumer
 > 与 docs.rs 验证。`docs/evidence/numbers.txt` 已绑定
-> `HEAD=8bd3f4f` / `WORKTREE_DIRTY=0`。
+> `HEAD=d3f5426` / `WORKTREE_DIRTY=0`。
+>
+> **候选修订（2026-12-08）**：CI 首次运行在严格 Web smoke 暴露 Windows
+> PowerShell 5.1 的 `ConvertFrom-Json` 会把高精度 JSON 数字解析为 `Decimal`，
+> 旧类型断言只认 `Double/Int/Long`。`9f76037` 已改为接受全部 JSON 数值类型，
+> 并在 gate 中加入 PowerShell 5.1 / pwsh 自检；随后全部干净树证据已重跑并重绑。
+> 旧 tag 与旧证据提交未用于发布。
 
 0.13 的主题是 **Product Performance & Application Shell**。本版没有扩大平台范围，
 重点是把 0.12 已有的控件和渲染能力收成可解释的公开契约、可重复的性能门禁、
@@ -180,12 +188,12 @@ Toast、Table 等组件的已知边界见上节。Web 的 `web-editable-mirror` 
 | Windows M2 干净树 `de38732` | 2191 passed / 101 ignored / 269 targets；include-ignored 2292；Linux 2126 / 44 / 269 | 历史 M2 门禁，非 M4 最终树 |
 | Windows M3 干净树 `9c3435d`/相关候选 | 2269 passed / 101 ignored / 269 targets；include-ignored 2370 | M3 组件阶段 |
 | Linux M3 干净树 `894507f`（历史） | 2204 passed / 44 ignored / 269 targets；15/15 步 `EXIT_0`、`SKIP_COUNT=0` | M3 历史干净树证据 |
-| Linux 发布候选干净树 | 2230 passed / 44 ignored / 269 targets；15/15 步 `EXIT_0`、`SKIP_COUNT=0` | `HEAD=2355af5`、`WORKTREE_DIRTY=0` |
-| Windows 发布候选干净树 | 2305 passed / 101 ignored / 269 targets；include-ignored 2406；inventory 232/2397 | 代码候选 `43afdbe`；`numbers.txt` 绑定 `HEAD=8bd3f4f`、`WORKTREE_DIRTY=0` |
-| Windows 性能门禁（干净树） | 默认 9/9 PASS；1080p 帧 D3D11/Soft 各 60 帧 × 3 轮 Strict PASS；跨轮最大 spread 5.22% / 22.37%（阈值 100%） | 当前本机 RTX 4060 Laptop；`HEAD=8e50749`、`WORKTREE_DIRTY=0` |
-| Web release 四 bundle（干净树） | default 1,062,110 B；a11y 1,265,277 B；shaping 1,779,497 B；WebGL 1,133,851 B，全部在预算内 | 同次 release 构建并独立复查；`HEAD=8e50749` |
-| crates.io 打包预检（干净树） | 12/12 crate 均可打包 | 未上传；`HEAD=8e50749` |
-| API 兼容性（干净树） | `cargo semver-checks` 对 `v0.12.0` exit 0，`no semver update required` | 0.x 的 0.12→0.13 被判为 major change；`HEAD=8e50749` |
+| Linux 发布候选干净树 | 2230 passed / 44 ignored / 269 targets；15/15 步 `EXIT_0`、`SKIP_COUNT=0` | `HEAD=d0594ca`、`WORKTREE_DIRTY=0` |
+| Windows 发布候选干净树 | 2305 passed / 101 ignored / 269 targets；include-ignored 2406；inventory 232/2397 | 代码候选 `9f76037`；`numbers.txt` 绑定 `HEAD=d3f5426`、`WORKTREE_DIRTY=0` |
+| Windows 性能门禁（干净树） | 默认 9/9 PASS；1080p 帧 D3D11/Soft 各 60 帧 × 3 轮 Strict PASS；跨轮最大 spread 2.83% / 28.71%（阈值 100%） | 当前本机 RTX 4060 Laptop；`HEAD=ca1b885`、`WORKTREE_DIRTY=0` |
+| Web release 四 bundle（干净树） | default 1,062,110 B；a11y 1,265,277 B；shaping 1,779,497 B；WebGL 1,133,851 B，全部在预算内 | 同次 release 构建并独立复查；`HEAD=ca1b885` |
+| crates.io 打包预检（干净树） | 12/12 crate 均可打包 | 未上传；`HEAD=ca1b885` |
+| API 兼容性（干净树） | `cargo semver-checks` 对 `v0.12.0` exit 0，`no semver update required` | 0.x 的 0.12→0.13 被判为 major change；`HEAD=ca1b885` |
 | 依赖策略（干净树） | `cargo deny check`：advisories / bans / licenses / sources 全 OK | GitHub 443 不可达时通过本地 `cargo-audit` 缓存镜像完成（`c12b32d`，2026-12-08 09:22 +0100） |
 | Web 跨浏览器出货路径（工作树） | Firefox 159.0 / WebKit 27.2 执行完成；`PASS (NON-RELEASE)`，`releasePass=false` | 唯一跳过 Playwright 无法模拟的 `fullscreen.no-gesture`；WebKit 非 Safari/macOS |
 | Workbench Web 复测（工作树） | 真实 Chrome 单窗口、表格、Ctrl+K 与 ARIA PASS | wasm32 debug，NON-RELEASE |
@@ -193,7 +201,7 @@ Toast、Table 等组件的已知边界见上节。Web 的 `web-editable-mirror` 
 | GitHub CI `81bdd93` | 11/11 success | 含 Windows gate（`-SkipGpu`）、Linux Xvfb、Workbench、Web ARIA、packaging、deny、semver |
 
 关键证据：
-[Windows 本机严格门禁](evidence/gate-43afdbe-web-a11y-2026-12-08.log)、
+[Windows 本机严格门禁](evidence/gate-9f76037-web-a11y-2026-12-08.log)、
 [Win32 UIA](evidence/a11y-smoke-2026-12-08.log)、
 [Linux 15 步](evidence/cross-platform/linux-verify-2026-12-08.log)、
 [CI `81bdd93`](evidence/ci-81bdd93-2026-12-08.log)、
@@ -209,12 +217,12 @@ Toast、Table 等组件的已知边界见上节。Web 的 `web-editable-mirror` 
 [当前数字快照](evidence/numbers.txt)。
 
 托管 Windows runner 没有硬件 GPU，CI 的 Windows gate 使用 `-SkipGpu`；本机严格门禁
-`gate.ps1 -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）在干净候选 `43afdbe` 上输出
+`gate.ps1 -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）在干净候选 `9f76037` 上输出
 `GATE OK`，`WORKTREE_DIRTY=0`。
 
 ## 发布前仍缺
 
-- 推送已创建的 annotated tag `v0.13.0`（指向最终 docs 证据提交），等待 main/tag CI 全绿。
+- 推送已重建的 annotated tag `v0.13.0`（指向最终 docs 证据提交），等待 main/tag CI 全绿。
 - 按 [CRATES_IO.md](CRATES_IO.md) 依次上传 12/12 crate；创建 GitHub Release。
 - 从 registry 构建独立 consumer，验证 docs.rs 12/12 页面可用。
 - 完成剩余手工验收：Win32 真实输入法候选窗、物理跨显示器 DPI；X11 真实
