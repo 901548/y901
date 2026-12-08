@@ -1,15 +1,14 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0–M4 的功能与参考应用自动/本机可执行验收已完成，0.13.0 干净树发布
-> 证据已齐（2026-12-08，修订 3）。代码候选为 `543cb2f`（含 CI 暴露的
-> PowerShell 5.1 `Decimal` 修复、NVDA 滑杆动态步进修复与 release 门禁顺序
-> 修复）；Windows 数字/门禁、Linux、性能、打包、Web 预算、semver-checks 与
-> 在线 advisory 检查分别绑定 `543cb2f` / `8b67733` / `cf800c0` / `4010784` /
-> `519b247` / `4c556de`，全部 `WORKTREE_DIRTY=0`。
-> 工作区版本为 `0.13.0`、MSRV 为 Rust `1.92`。
+> 状态：M0–M4 完成，0.13.0 已于 2026-12-08 发布（12/12 crate、docs.rs、
+> consumer 与 GitHub Release 均验证）。代码候选为 `543cb2f`；Windows 数字/门禁、
+> Linux、性能、打包、Web 预算、semver-checks 与在线 advisory 检查分别绑定
+> `543cb2f` / `8b67733` / `cf800c0` / `4010784` / `519b247` / `4c556de`，
+> 全部 `WORKTREE_DIRTY=0`。当前 `0.13.1` 是仅修复 crates.io README/元数据的
+> 补丁版，不改变 API 或行为；工作区版本为 `0.13.1`，MSRV 仍为 Rust `1.92`。
 > Windows 三窗口视觉/交互走查已完成（截图 + 合成输入，修掉 Win32 标题栏空白）；
-> 真实输入法/物理跨显示器/真人读屏仍为手工项。**`v0.13.0` 本地 annotated
-> tag 已重建、尚未推送；尚未上传 crates.io / docs.rs / GitHub Release。**
+> 真实输入法/物理跨显示器/真人读屏仍为手工项。`v0.13.0` annotated tag 已推送；
+> `0.13.1` 发布准备中。
 > `crates/y901-widgets/src/table.rs` 组件改动已纳入代码候选并通过上述干净树门禁；
 > 当前不再有未决的代码实验。
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
@@ -436,11 +435,12 @@ impl SessionHandle {
 - 新组件不改变默认 `y901` 依赖图，不引入 extras、平台后端或 C/C++ 依赖；
 - 参考应用实际使用四个主组件，不允许“组件做完了但产品不用”。
 
-### M4：参考应用、文档与 0.13 发布准备（完成，发布准备中）
+### M4：参考应用、文档与 0.13 发布准备（完成，0.13.0 已发布）
 
 目标：用真正的应用证明框架，而不是用更多示例证明示例。
 
-> 状态（2026-12-08）：M4 自动与本机验收完成，进入发布准备。
+> 状态（2026-12-08）：M4 自动与本机验收完成，0.13.0 已发布；0.13.1 只做
+> README/元数据热修。
 > `examples/workbench` 已提交并推送（`0c7c97f`）并通过
 > 独立 manifest 的 fmt、9/9 单测、clippy 与 wasm32 check；桌面三窗口会话与
 > Web 单窗口共用业务代码。Linux Xvfb 三个真实 X11 窗口、Workbench Web smoke、
@@ -496,7 +496,7 @@ impl SessionHandle {
 - [x] `MIGRATION_0.13.md` 覆盖 `set_focus`、图集契约、窗口身份/会话 API 和平台边界；
 - [x] `PLAN_0.12.0.md` 在文档入口标为已完成，不再作为当前待办；
 - [x] 新增 `RELEASE_NOTES_v0.13.0.md`，明确 0.13 的 breaking changes、平台边界
-  和尚未发布状态。
+  和发布状态；新增 `RELEASE_NOTES_v0.13.1.md` 记录 README 热修。
 
 #### 发布门禁
 
@@ -540,10 +540,10 @@ impl SessionHandle {
   Web strict smoke、性能门禁与完整测试计数。
 - [x] 把版本一致性、MSRV `1.92`、零 C、`cargo deny`、`cargo semver-checks`
   （基线 `v0.12.0`）与 12/12 packaging 绑定到候选 A 的发布证据。
-- [ ] 用独立 consumer 从 registry 构建参考应用最小骨架（发布后执行）。
+- [x] 用独立 consumer 从 registry 构建参考应用最小骨架（0.13.0 发布后已验证）。
 - [x] 生成只含 `docs/` / 根 README 的证据提交，并创建本地 annotated tag
   `v0.13.0`。
-- [ ] 推送 `main` 与 tag；完成 docs.rs 12/12 与 GitHub Release。
+- [x] 推送 `main` 与 tag；完成 docs.rs 12/12 与 GitHub Release。
 - [x] 确认 `v0.12.0` 不动，且最终数字、路径、版本与 `HANDOFF.md` / `STATUS.md`
   一致。
 
@@ -670,5 +670,5 @@ codex/0.13-m4-workbench
 - 12/12 crate 发布与下游 consumer 验证通过；
 - `HANDOFF.md` / `STATUS.md` 的当前版本、tag、CI、测试数字和证据路径一致。
 
-当前状态是 M0–M4 自动/本机验收完成、发布准备中；上述清单尚未全部满足，
-因此 `0.13.0` 仍不是已发布版本。
+当前状态是 M0–M4 自动/本机验收完成、0.13.0 已发布；0.13.1 仅做 README/元数据
+热修，不重新定义本计划的 API、性能或平台承诺。

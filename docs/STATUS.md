@@ -2,8 +2,8 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-08）**: **`0.12.0` 已发布。** 代码候选 A 为 `be8634e`，证据/tag 提交 B 为 `923b917`；annotated tag `v0.12.0`（tag object `3924ccad`）指向 B 并已推送。12/12 crate 在 crates.io 为 `0.12.0` 且 `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200。Win32 UIA 原生弹层 9/9 PASS，见 [a11y-smoke-2026-12-07.log](evidence/a11y-smoke-2026-12-07.log)。0.12 说明见 [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)。
-- **0.13.0 候选（2026-12-08，修订 3）**: 代码候选 `543cb2f`（含 PowerShell 5.1 `Decimal` 修复、NVDA 滑杆动态步进修复与 release 门禁顺序修复）；干净树证据链 `543cb2f`（Windows numbers）→ `8b67733`（Windows gate + UIA）→ `cf800c0`（Linux）→ `4010784`（性能）→ `519b247`（打包/Web）→ `4c556de`（semver/deny）→ `839bf64`（readiness），全部 `WORKTREE_DIRTY=0`。**本地 annotated tag `v0.13.0` 已重建，尚未推送或上传 crates.io。**
+- **状态（2026-12-08 晚）**: **`0.13.0` 已发布；`0.13.1` 元数据热修发布准备中。** 0.13.0 的 12/12 crate 在 crates.io 且 `yanked=false`，annotated tag `v0.13.0` 已推送，独立 consumer、docs.rs 12/12 与 CI 11/11 均已验证；GitHub Release 尚未创建。发布后发现 crates.io 包内 README 仍是 0.12.0 安装片段和 “not published” 链接，故补发 0.13.1：只改版本/README/文档/锁文件，不改源码、API 或行为。证据见 [RELEASE_NOTES_v0.13.0.md](RELEASE_NOTES_v0.13.0.md)、[publish-v0.13.0](evidence/publish-v0.13.0-2026-12-08.log)、[crates.io](evidence/crates-io-v0.13.0-2026-12-08.log)、[consumer](evidence/downstream-consumer-v0.13.0-2026-12-08.log)、[docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log)。
+- **0.13.0 候选（2026-12-08，修订 3，已发布）**: 代码候选 `543cb2f`（含 PowerShell 5.1 `Decimal` 修复、NVDA 滑杆动态步进修复与 release 门禁顺序修复）；干净树证据链 `543cb2f`（Windows numbers）→ `8b67733`（Windows gate + UIA）→ `cf800c0`（Linux）→ `4010784`（性能）→ `519b247`（打包/Web）→ `4c556de`（semver/deny）→ `839bf64`（readiness），全部 `WORKTREE_DIRTY=0`。annotated tag `v0.13.0` 已推送；12/12 crate 已发布。
 - **Windows 候选计数**: 严格门禁 `GATE OK`，2305 passed / 0 failed / 101 ignored / 269 targets，include-ignored 2406，inventory 232/2397；`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 - **Linux 候选计数**: 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230 passed / 0 failed / 44 ignored / 269 targets；`linux-numbers.txt` 绑定 `HEAD=cf800c0` / `WORKTREE_DIRTY=0`。
 - **FormField（2026-12-04，已随 0.10.0 发布）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
@@ -11,7 +11,7 @@
 - **Web 可编辑 ARIA 镜像 M5-B（0.12 实验切片，默认关闭）**: 新增默认关闭的 `web-editable-mirror` feature，让一个非敏感、启用、未只读、声明 `set_text` 的单行 `TextInput` 或多行 `TextArea` 由 `contenteditable="plaintext-only"` ARIA 镜像持有唯一真实焦点；密码和不兼容焦点仍回退隐藏原生代理。真实 Chrome CDP 覆盖单行 ASCII / Backspace / Unicode / composition / 全选替换 / Enter 禁换行，多行 Enter 单换行 / 尾随换行继续输入 / composition / 全选替换，合法 U+200B 输入与带标记尾随哨兵、单/多行镜像切换、敏感值零泄漏、DOM 篡改恢复与 `dispose()`；真实外部 `Ctrl+V` 只插入一次并可由框架 `Ctrl+Z` / `Ctrl+Y` 撤销/重做，CRLF/U+2028/U+2029 在剪贴板边界统一为 LF。Firefox 159 / WebKit 27.2 的 DOM 编辑、双实例所有权与销毁恢复也已 PASS（跨引擎真实 IME composition 尚缺）。**不是完整 M5，也不进入默认发布路径或 release wasm 预算矩阵。**
 - **真实 NVDA 镜像双断言（0.12 机器证据）**: 真实 NVDA 2026.2 对实验多行镜像完成“键入后正文变化 + 播报”验收：CDP 键入 `第一行\n第二行nvda镜` 后，widget、镜像 DOM 与 AX value 三方一致；Chrome UIA 对“备注”执行真实 `SetFocus()`，NVDA `speech.speak` 出现更新标记“镜”，随后只读 CDP 确认无障碍焦点建立后正文未丢。默认代理路径同步改为 UIA 实际鼠标点击 + NVDA+Tab 读回 `当前值：替换 完成`，末行 `NVDA_WEB_SMOKE_OK`。镜像证据末行 `NVDA_WEB_MIRROR_SMOKE_OK`。**这是机器事件，不是人耳主观听感验收。**
 - **三平台 GPU 场景（2026-12-03，已随 0.10.0 发布）**: `y901-render::GpuScene` 的 96 字节实例流已接到 Windows D3D11、Linux/X11 运行期 EGL/GLES3 与可选 Web WebGL2；字形仍由 CPU 光栅化进共享图集。X11 修复 EGL current context/surface 生命周期并新增连续建窗/双窗口像素隔离回归；Web 无上下文回退 Canvas2D、瞬态图片/图集上传失败可恢复、上下文丢失后重建并重新进入场景。真实 Chrome 多纹理页实测 5 批次 / 74 绘制。详见下方“续一百零九”。
-- **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
+- **tags**: v0.1.0 ~ **v0.13.0**（0.13.0 已发布到 crates.io，tag 指向 `ec14cf3`；0.13.1 是 README 元数据热修，发布准备中）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.13.1`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
 - **测试记录（0.13 M2 干净树候选，历史）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
@@ -26,13 +26,28 @@
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
-- **下一步（2026-12-08）**: 0.13.0 发布候选已冻结（代码 `543cb2f`），干净树
-  证据链 `543cb2f` → `8b67733` → `cf800c0` → `4010784` → `519b247` →
-  `4c556de` → `839bf64` 全部完成，本地
-  annotated tag `v0.13.0` 已重建。剩余：推送 main/tag、crates.io 12/12、GitHub Release、registry
-  consumer 与 docs.rs 12/12。真实输入法/物理跨显示器/真人读屏仍为手工项；
+- **下一步（2026-12-08 晚）**: 提交 0.13.1 候选并重跑 Windows 严格 gate 与
+  Linux 15 步，更新 HEAD 绑定证据；然后发布 crates.io 12/12、验证 consumer
+  与 docs.rs、补建 GitHub Release `v0.13.0` / `v0.13.1`。真实输入法/物理跨显示器/真人读屏仍为手工项；
   跨窗口拖放仍只有平台级载荷语义。0.12 M5 Web 实验项保持默认关闭，
   不作为 0.13 主线承诺。
+
+## 2026-12-08（续一百七十七）：0.13.0 发布完成与 0.13.1 README 热修
+
+- **0.13.0 发布完成**：`v0.13.0` tag 指向 `ec14cf3` 并已推送；12/12 crate
+  在 crates.io 为 `0.13.0` 且 `yanked=false`；独立 consumer 从 registry
+  编译通过；docs.rs 12/12 页面 HTTP 200；发布提交 CI `48052302386` 11/11
+  全绿。证据 [publish](evidence/publish-v0.13.0-2026-12-08.log)、
+  [crates.io](evidence/crates-io-v0.13.0-2026-12-08.log)、
+  [consumer](evidence/downstream-consumer-v0.13.0-2026-12-08.log)、
+  [docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log)、
+  [CI](evidence/ci-ec14cf3-2026-12-08.log)。
+- **发布缺陷**：crates.io 上 `y901 0.13.0` 的 README 仍显示 `y901 = "0.12.0"`，
+  并链接 “0.13 release candidate notes (not published)”。原因是 0.13.0 包在
+  README 最终更新前构建；crates.io 不允许原地修改已发布包。
+- **0.13.1 热修**：工作区版本、12 个 crate 内部 path 约束、模板与 README
+  统一到 `0.13.1`；新增 [RELEASE_NOTES_v0.13.1.md](RELEASE_NOTES_v0.13.1.md)；
+  源码与行为不变，0.13.0 不重发、tag 不移动。
 
 ## 2026-12-08（续一百七十六）：NVDA 滑杆步进修复与 0.13.0 最终发布门禁
 

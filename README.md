@@ -14,7 +14,7 @@ case, not the framework's identity or default dependency surface.
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [0.13 plan](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) ·
 > [0.13 migration](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
-> [0.13 release candidate notes (not published)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) ·
+> [v0.13.1 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
 > [v0.12.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md) ·
 > [v0.11.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md) ·
@@ -34,12 +34,12 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 
 ## Install
 
-> v0.12.0 is published on crates.io (2026-12-07). The snippet below is the
+> v0.13.1 is published on crates.io (2026-12-08). The snippet below is the
 > current registry usage.
 
 ```toml
 [dependencies]
-y901 = "0.12.0"
+y901 = "0.13.1"
 ```
 
 `y901` is the **single entry point**: it re-exports the general-purpose
@@ -47,10 +47,10 @@ implementation crates. Terminal support is an explicit optional extension:
 
 ```toml
 # Option A: enable the facade feature (legacy alias: "extras")
-y901 = { version = "0.12.0", features = ["terminal"] }
+y901 = { version = "0.13.1", features = ["terminal"] }
 
 # Option B: depend on the extension directly
-y901-extras = "0.12.0"
+y901-extras = "0.13.1"
 ```
 
 The default `y901` dependency graph contains **no `y901-extras`, terminal widget,
@@ -231,8 +231,9 @@ It is also the maintained home for terminal support; there is no separate
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) — support tiers and out-of-scope platforms
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) — historical roadmap (2026-11-21); current work is in PLAN_0.13.0.md
 - [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) — active 0.13 plan: contracts, performance, application shell, product components
-- [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) — 0.12 → 0.13 migration (pre-release)
-- [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) — 0.13 release candidate notes (not published)
+- [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) — 0.12 → 0.13 migration
+- [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) — 0.13.1 metadata hotfix notes
+- [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) — 0.13.0 release notes
 - [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)
 - [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md) — current state, gates and evidence (Chinese)
 - [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md) — architecture, component model, rendering contract (Chinese)

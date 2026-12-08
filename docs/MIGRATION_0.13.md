@@ -1,10 +1,11 @@
 # Y901 0.12 → 0.13 迁移说明
 
-> 状态：0.13.0 发布准备中（2026-12-08）。
->
-> 本文只记录会让应用改代码或改变可观察行为的公开变化。版本尚未 tag，也未上传
-> crates.io；发布状态与最终证据以 [RELEASE_NOTES_v0.13.0.md](RELEASE_NOTES_v0.13.0.md)
-> 和 [PLAN_0.13.0.md](PLAN_0.13.0.md) 为准。
+> 状态：0.13.0 已于 2026-12-08 发布；0.13.1 是只修复 README/元数据的补丁版
+> （2026-12-08，发布准备中）。本文只记录会让应用改代码或改变可观察行为的公开变化；
+> 0.13.1 相对 0.13.0 没有 API 或行为变化。发布状态与证据以
+> [RELEASE_NOTES_v0.13.1.md](RELEASE_NOTES_v0.13.1.md)、
+> [RELEASE_NOTES_v0.13.0.md](RELEASE_NOTES_v0.13.0.md) 和
+> [PLAN_0.13.0.md](PLAN_0.13.0.md) 为准。
 
 ## 1. `UiTree::set_focus` 返回 `Result<(), FocusError>`
 
@@ -339,8 +340,11 @@ cargo run -p y901-shell --example product_components
 [RELEASE_NOTES_v0.13.0.md](RELEASE_NOTES_v0.13.0.md) 和
 [PLAN_0.13.0.md](PLAN_0.13.0.md)。
 
-## 8. 发布前复核
+## 8. 发布状态复核
 
-0.13.0 尚未发布。升级前请确认最终发布说明中的干净树测试数字、MSRV、12/12 打包、
-零 C 依赖、`cargo deny`、semver-checks、独立 registry consumer、docs.rs 与 tag
-均已完成；不要把当前开发工作树的 `numbers.txt` 当作最终发布快照。
+0.13.0 已于 2026-12-08 发布：12/12 crate、独立 consumer、docs.rs 与 GitHub
+Release 均已验证。发布后发现 crates.io 包内 README 仍是打包前的 0.12.0 安装片段，
+因此以 0.13.1 做纯元数据热修；0.13.1 不改变源码、API 或行为，已按 0.13 迁移的
+应用可直接替换版本号。最新发布状态与证据见
+[RELEASE_NOTES_v0.13.1.md](RELEASE_NOTES_v0.13.1.md) 和
+[STATUS.md](STATUS.md)。

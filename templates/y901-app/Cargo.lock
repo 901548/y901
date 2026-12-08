@@ -445,7 +445,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "y901"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "y901-backend-web",
  "y901-backend-win32",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "y901-backend-web"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "wasm-bindgen",
  "y901-core",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "y901-backend-win32"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "windows-sys",
  "y901-core",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "y901-backend-x11"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "rustbus",
  "y901-render",
@@ -500,14 +500,14 @@ dependencies = [
 
 [[package]]
 name = "y901-core"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "unicode-width",
 ]
 
 [[package]]
 name = "y901-render"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "png",
  "ttf-parser",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "y901-runtime"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "web-time",
  "y901-ui",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "y901-shell"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "png",
  "wasm-bindgen",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "y901-ui"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "web-time",
  "y901-core",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "y901-widgets"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "png",
  "unicode-bidi",

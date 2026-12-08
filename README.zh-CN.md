@@ -2,7 +2,7 @@
 
 [English README](https://github.com/901548/y901/blob/main/README.md) ·
 [0.12 → 0.13 迁移说明](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
-[0.13 发布候选说明（尚未发布）](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) ·
+[v0.13.1 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 [历史 ROADMAP](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)
 
 纯 Rust、零 C 依赖的跨平台**通用 GUI 框架**，自带 Win32/D3D11、X11/EGL-GLES3 与
@@ -11,21 +11,21 @@ Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型*
 
 ## 安装：只需要一个 crate
 
-> v0.12.0 已于 2026-12-07 发布到 crates.io；下面片段是当前 registry 用法。
+> v0.13.1 已于 2026-12-08 发布到 crates.io；下面片段是当前 registry 用法。
 
 ```toml
 [dependencies]
-y901 = "0.12.0"
+y901 = "0.13.1"
 ```
 
 `y901` 是**单一入口**，默认只包含通用 GUI 能力。终端能力是显式可选扩展：
 
 ```toml
 # 方式 A：启用门面 feature（兼容旧名的别名：`extras`）
-y901 = { version = "0.12.0", features = ["terminal"] }
+y901 = { version = "0.13.1", features = ["terminal"] }
 
 # 方式 B：直接依赖扩展 crate
-y901-extras = "0.12.0"
+y901-extras = "0.13.1"
 ```
 
 默认 `y901` 依赖图中**没有** `y901-extras`、终端控件、VT 解析器、PTY、
@@ -237,8 +237,9 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：历史快照（2026-11-21）；当前计划见 [PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md)
 - [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md)：当前 0.13 开发计划（契约清债 / 性能门禁 / 桌面应用外壳 / 产品组件 / 参考应用）
-- [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md)：0.12 → 0.13 迁移说明（发布准备中）
-- [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md)：0.13 发布候选说明（尚未发布）
+- [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md)：0.12 → 0.13 迁移说明
+- [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md)：0.13.1 元数据热修说明
+- [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md)：0.13.0 发布说明
 - [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：已完成的 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）
 - [docs/RELEASE_NOTES_v0.12.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md)：0.12.0 发布说明
 - [docs/RELEASE_NOTES_v0.11.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md)：0.11.0 发布说明

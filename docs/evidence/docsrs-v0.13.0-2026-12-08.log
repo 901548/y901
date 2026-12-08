@@ -1,0 +1,17 @@
+Y901 v0.13.0 docs.rs verification (2026-12-08)
+url template: https://docs.rs/crate/<name>/0.13.0
+
+[PASS] y901-core status=200 bytes=56306
+[PASS] y901-ui status=200 bytes=56435
+[PASS] y901-render status=200 bytes=58017
+[PASS] y901-a11y status=200 bytes=57338
+[PASS] y901-widgets status=200 bytes=57956
+[PASS] y901-runtime status=200 bytes=56891
+[PASS] y901-extras status=200 bytes=57762
+[PASS] y901-backend-win32 status=200 bytes=58427
+[PASS] y901-backend-x11 status=200 bytes=57548
+[PASS] y901-backend-web status=200 bytes=57929
+[PASS] y901-shell status=200 bytes=59813
+[PASS] y901 status=200 bytes=52425
+
+DOCS-RS: OK (12/12)

@@ -1,6 +1,10 @@
-# Y901 v0.13.0 发布说明（发布候选）
+# Y901 v0.13.0 发布说明
 
-> **状态：发布候选，干净树验收完成；本地 annotated tag 已重建，尚未推送 / 发布。**
+> **状态：已于 2026-12-08 发布。** 12/12 crate 已上传 crates.io，均为
+> `0.13.0` 且未 yank；annotated tag `v0.13.0` 已推送；独立 consumer 从
+> registry 编译通过，docs.rs 12/12 页面可访问。发布提交 CI `48052302386`
+> 为 11/11 全绿。**crates.io 包内 README 是打包前旧版本，已由
+> [v0.13.1 元数据热修](RELEASE_NOTES_v0.13.1.md) 修正；应用请使用 0.13.1。**
 >
 > 工作区版本已升至 `0.13.0`，MSRV 保持 Rust `1.92`。M0–M4 的功能与参考应用
 > 自动/本机可执行验收已完成；M4 代码候选为 `0c7c97f`，CommandPalette Web ARIA 修复为 `34213a9`，
@@ -11,15 +15,14 @@
 > （Windows gate + UIA）→ `cf800c0`（Linux）→ `4010784`（性能）→
 > `519b247`（打包/Web）→ `4c556de`（semver/deny）→ `839bf64`（readiness），
 > 全部 `WORKTREE_DIRTY=0`。
-> `v0.13.0` 本地 annotated tag 已重建（尚未推送）；尚无 crates.io 上传、
-> GitHub Release 或 docs.rs 页面。
-> 本文件不是“已发布”声明。
->
 > 干净树上已重跑 Windows 严格门禁、Linux 15 步、性能、12/12 打包、Web release
-> 四 bundle、版本/MSRV/零 C/deny 与 semver-checks。发布前仍须完成
-> 推送 main/tag、crates.io 12/12、GitHub Release、独立 registry consumer
-> 与 docs.rs 验证。`docs/evidence/numbers.txt` 已绑定
-> `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。
+> 四 bundle、版本/MSRV/零 C/deny 与 semver-checks；`docs/evidence/numbers.txt`
+> 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。发布后验证见
+> [publish](evidence/publish-v0.13.0-2026-12-08.log)、
+> [crates.io](evidence/crates-io-v0.13.0-2026-12-08.log)、
+> [consumer](evidence/downstream-consumer-v0.13.0-2026-12-08.log)、
+> [docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log) 与
+> [CI](evidence/ci-ec14cf3-2026-12-08.log)。
 >
 > **候选修订（2026-12-08）**：CI 首次运行在严格 Web smoke 暴露 Windows
 > PowerShell 5.1 的 `ConvertFrom-Json` 会把高精度 JSON 数字解析为 `Decimal`，
@@ -166,8 +169,8 @@ FormField/TextInput 与 DatePicker。
   是源码级 breaking changes；请按迁移文档逐项处理，不要只升级版本号。
 - `shaping`、`a11y` 等 feature 的启用方式保持不变；`web-editable-mirror` 仍是
   默认关闭的实验切片。
-- 最终 `cargo semver-checks` 对 `v0.12.0` 的发布候选结果尚未归档；发布前必须
-  与 12/12 packaging 一起完成。
+- 最终 `cargo semver-checks` 对 `v0.12.0` 的发布结果已归档：196 checks /
+  196 pass / 57 skip，`no semver update required`；12/12 packaging 同时通过。
 
 ## 平台支持与未承诺边界
 
@@ -225,13 +228,20 @@ Toast、Table 等组件的已知边界见上节。Web 的 `web-editable-mirror` 
 `543cb2f`（证据提交 `8b67733`）上输出
 `GATE OK`，`WORKTREE_DIRTY=0`。
 
-## 发布前仍缺
+## 发布结果
 
-- 推送已重建的 annotated tag `v0.13.0`（指向最终 docs 证据提交），等待 main/tag CI 全绿。
-- 按 [CRATES_IO.md](CRATES_IO.md) 依次上传 12/12 crate；创建 GitHub Release。
-- 从 registry 构建独立 consumer，验证 docs.rs 12/12 页面可用。
-- 完成剩余手工验收：Win32 真实输入法候选窗、物理跨显示器 DPI；X11 真实
-  WM/EWMH 装饰与多显示器时序；真人读屏器主观走查；`multi_window` 人工外观走查。
+- crates.io：12/12 crate 均为 `0.13.0` 且 `yanked=false`；
+  [publish](evidence/publish-v0.13.0-2026-12-08.log)、
+  [registry API](evidence/crates-io-v0.13.0-2026-12-08.log)。
+- 下游 consumer：仓库外工程从 crates.io 解析 `y901 = "0.13.0"` 并编译通过；
+  [consumer](evidence/downstream-consumer-v0.13.0-2026-12-08.log)。
+- docs.rs：12/12 crate 的 `0.13.0` 页面返回 HTTP 200，`y901` builds 显示
+  `All builds succeeded`；[docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log)。
+- GitHub CI：发布提交 `ec14cf3` 的运行 `48052302386` 为 11/11 success；
+  [CI](evidence/ci-ec14cf3-2026-12-08.log)。
+- **已知发布缺陷**：crates.io 包内 README 仍是 0.12.0 安装片段和
+  “not published” 链接；已通过 [v0.13.1](RELEASE_NOTES_v0.13.1.md)
+  重新发布修正，0.13.0 不重发、不移动 tag。
 
-在以上项目完成前，`0.13.0` **不是已发布版本**；不要把它写成 crates.io、docs.rs
-或 GitHub Release 已可用。
+剩余手工验收仍为：Win32 真实输入法候选窗、物理跨显示器 DPI；X11 真实
+WM/EWMH 装饰与多显示器时序；真人读屏器主观走查；`multi_window` 人工外观走查。

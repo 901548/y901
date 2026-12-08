@@ -1,7 +1,7 @@
 # Y901 框架验收凭证
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-08：
-0.13.0 发布候选（代码候选 `543cb2f`；Windows 门禁干净树）默认测试
+0.13.1 元数据热修候选（代码行为同 0.13.0，代码候选 `543cb2f`；Windows 门禁干净树）默认测试
 **2305 passed / 0 failed / 101 ignored**；包含 ignored 的完整运行
 **2406 passed / 0 failed**，inventory **232 binaries / 2397 tests**；`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。

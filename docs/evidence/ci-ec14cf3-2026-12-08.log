@@ -1,0 +1,31 @@
+# Y901 main CI — finalize 0.13.0 release evidence
+# 2026-12-08
+#
+# Run: 48052302386
+# Commit: ec14cf3ecb278f6bd33538c312b07530bc1c9562
+# Title: docs: finalize 0.13.0 release evidence for 543cb2f
+# Event: push
+# Status: completed
+# Conclusion: success
+# Created: 12/08/2026 11:42:10
+# Updated: 12/08/2026 11:52:51
+# Jobs: 11/11 success
+
+## Jobs
+
+- accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi): success (17s)
+- accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia): success (47s)
+- cargo package (12 crates, no publish): success (40s)
+- cargo-deny (advisories / licenses / bans / sources): success (17s)
+- cargo-semver-checks (public API vs latest tag): success (227s)
+- Linux Xvfb (X11 backend + cross-platform crates): success (165s)
+- semver guard (breaking `!` commits require minor/major bump): success (11s)
+- text shaping (rustybuzz + bidi + clusters): success (46s)
+- wasm release bundles (web-build + independent budget): success (134s)
+- web ARIA mirror (wasm32 + a11y feature): success (25s)
+- Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit): success (636s)
+
+## Notes
+
+- 发布提交 ec14cf3 的 main CI 全绿；Windows gate 在托管 runner 上按 -SkipGpu 执行，硬件 GPU 证据以本机严格 gate 为准。
+- tag v0.13.0 的 annotated tag object 指向该提交；crates.io 上传与发布后验证见 publish/crates-io/docsrs/consumer/github-release 证据。
