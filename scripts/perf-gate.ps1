@@ -13,6 +13,7 @@
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -Only shaping
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -Only atlas
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -NoEnforce   # 只测不断言（看数字）
+#   powershell -NoProfile -File scripts/perf-gate.ps1 -SkipGpu     # CI 无 GPU：允许 SKIP[GPU]，结果不可发布
 #   powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest    # 只测汇总/失败分类
 #
 # 退出码：0 = 全部通过；1 = 有代码/性能失败；2 = 只有依赖/网络失败。
@@ -43,6 +44,10 @@ param(
     # 写死 `--offline` 会让 4 项基准一起红，看起来像性能退化 ——
     # 真实发生过一次（Perf gate run 45174360573，全部报 `failed to download`）。
     [switch]$Offline,
+    # CI 的 windows runner 没有硬件 GPU。允许 D3D11 stats 以 SKIP[GPU] 留痕，
+    # 但这不是"通过"：summary 会写 skipped、releaseReady=false，最终行是
+    # `PERF GATE NOT RELEASABLE (SKIP GPU: N)`，只有 CI 包装层可显式接受。
+    [switch]$SkipGpu,
     # 稳定 JSON 摘要路径；相对路径按仓库根目录解析。
     [string]$JsonPath = 'target\perf-gate-summary.json',
     # 只测汇总与失败分类，不跑 cargo。故意把期望退出码写错时自测必须失败。
@@ -150,7 +155,8 @@ function Get-PerfGateStatsOutcome {
         [string]$Output,
         [bool]$HasMeasurementJson,
         [bool]$HasSkipMarker,
-        [bool]$Dependency
+        [bool]$Dependency,
+        [bool]$AllowGpuSkip = $false
     )
 
     $testOutcome = Get-PerfGateCargoTestOutcome `
@@ -162,11 +168,22 @@ function Get-PerfGateStatsOutcome {
     }
     if (-not $HasMeasurementJson) {
         if ($HasSkipMarker) {
+            if (-not $AllowGpuSkip) {
+                return [pscustomobject]@{
+                    Status   = 'fail'
+                    Code     = 1
+                    Dependency = $false
+                    Skipped  = $false
+                    Reason   = 'tests produced no measurement JSON and wrote a SKIP marker; pass -SkipGpu on a GPU-less CI runner'
+                    TestStats = $testOutcome.TestStats
+                }
+            }
             return [pscustomobject]@{
-                Status   = 'dependency'
+                Status   = 'skip'
                 Code     = 2
                 Dependency = $true
-                Reason   = 'tests passed but produced no measurement JSON (skip/environment path)'
+                Skipped  = $true
+                Reason   = 'tests passed but produced no measurement JSON (GPU SKIP allowed by -SkipGpu)'
                 TestStats = $testOutcome.TestStats
             }
         }
@@ -174,6 +191,7 @@ function Get-PerfGateStatsOutcome {
             Status   = 'fail'
             Code     = 1
             Dependency = $false
+            Skipped  = $false
             Reason   = 'tests passed but produced no measurement JSON'
             TestStats = $testOutcome.TestStats
         }
@@ -314,9 +332,16 @@ function Invoke-PerfGateSelfTest {
     if ($statsNoJson.Status -ne 'fail') {
         throw 'self-test: stats without measurement JSON was accepted'
     }
-    $statsSkip = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $true -Dependency $false
-    if ($statsSkip.Status -ne 'dependency') {
-        throw 'self-test: skipped stats was not classified as dependency'
+    $statsSkipDenied = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $true -Dependency $false -AllowGpuSkip $false
+    if ($statsSkipDenied.Status -ne 'fail' -or $statsSkipDenied.Code -ne 1) {
+        throw 'self-test: skipped stats without -SkipGpu was not rejected'
+    }
+    $statsSkip = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $true -Dependency $false -AllowGpuSkip $true
+    if ($statsSkip.Status -ne 'skip') {
+        throw 'self-test: skipped stats with -SkipGpu was not classified as skip'
+    }
+    if (-not $statsSkip.Skipped) {
+        throw 'self-test: allowed GPU skip was not marked as skipped'
     }
     $statsJson = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $true -HasSkipMarker $false -Dependency $false
     if ($statsJson.Status -ne 'pass') {
@@ -508,6 +533,7 @@ function Invoke-Bench([string]$name, [string]$package, [string]$test, [string]$f
         Code        = $testOutcome.Code
         Dependency  = $testOutcome.Dependency
         Status      = $testOutcome.Status
+        Skipped     = $false
         StartedUtc  = $started.ToString('o')
         DurationMs  = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
         Metrics     = $metrics
@@ -540,7 +566,16 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
     $metrics = @()
     if (-not $hasJson) {
         Write-Host "  （没有 JSON 行：本机可能没有可用设备，或用例按约定留痕跳过）"
-        $metrics = @($skip | ForEach-Object { $_.Trim() })
+        if ($hasSkip) {
+            $metrics = @($skip | ForEach-Object { $_.Trim() })
+        } else {
+            $metrics = @(
+                $out -split "`r?`n" |
+                    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                    Select-Object -Last 12 |
+                    ForEach-Object { "output=$($_.Trim())" }
+            )
+        }
         foreach ($l in $metrics) { Write-Host "  $l" }
     } else {
         $metrics = @($json | ForEach-Object { $_.Trim() })
@@ -553,7 +588,8 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
         -Output $out `
         -HasMeasurementJson $hasJson `
         -HasSkipMarker $hasSkip `
-        -Dependency $dependency
+        -Dependency $dependency `
+        -AllowGpuSkip ([bool]$SkipGpu)
     $metrics += "cargo_code=$code measurement_json=$hasJson skip_marker=$hasSkip"
     $metrics += "test_passed=$($statsOutcome.TestStats.Passed) test_failed=$($statsOutcome.TestStats.Failed) test_targets=$($statsOutcome.TestStats.Targets)"
     if ($statsOutcome.Reason) { $metrics += "contract=$($statsOutcome.Reason)" }
@@ -563,6 +599,7 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
         Code       = $statsOutcome.Code
         Dependency = $statsOutcome.Dependency
         Status     = $statsOutcome.Status
+        Skipped    = [bool]$statsOutcome.Skipped
         StartedUtc = $started.ToString('o')
         DurationMs = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
         Metrics    = $metrics
@@ -784,6 +821,7 @@ function Invoke-ChildPerf {
         Code       = $outcome.Code
         Dependency = $outcome.Dependency
         Status     = $outcome.Status
+        Skipped    = $false
         StartedUtc = $started.ToString('o')
         DurationMs = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
         Metrics    = @($metrics)
@@ -864,6 +902,7 @@ function Invoke-Frame1080p([string]$name) {
         Code       = $outcome.Code
         Dependency = $outcome.Dependency
         Status     = $outcome.Status
+        Skipped    = $false
         StartedUtc = $started.ToString('o')
         DurationMs = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
         Metrics    = @($metrics)
@@ -897,10 +936,11 @@ if ($Only -in @('frame', 'frame1080p')) {
 
 Write-Host "=== 汇总 ==="
 $failed = @($results | Where-Object { $_.Code -ne 0 })
+$skipped = @($results | Where-Object { [bool]$_.Skipped }).Count
 $dependencyErrors = @($results | Where-Object { $_.Dependency }).Count
 foreach ($r in $results) {
     # 依赖/网络导致的失败标成 ERROR，不冒充"性能退化"
-    $label = if ($r.Code -eq 0) { 'PASS' } elseif ($r.Dependency) { 'ERROR' } else { 'FAIL' }
+    $label = if ($r.Skipped) { 'SKIP' } elseif ($r.Code -eq 0) { 'PASS' } elseif ($r.Dependency) { 'ERROR' } else { 'FAIL' }
     Write-Host ("{0,-6} {1}" -f $label, $r.Name)
 }
 
@@ -910,6 +950,7 @@ $releaseReady = Get-PerfGateReleaseReady `
     -CurrentDirty $currentDirty `
     -CurrentHead $currentHead `
     -Enforced $enforced
+if ($skipped -gt 0) { $releaseReady = $false }
 $summary = [ordered]@{
     schemaVersion    = 1
     kind             = 'y901.perf-gate'
@@ -927,6 +968,7 @@ $summary = [ordered]@{
     releaseReady    = $releaseReady
     exitCode        = $exitCode
     dependencyErrors = $dependencyErrors
+    skipped         = $skipped
     results         = @($results | ForEach-Object {
         [ordered]@{
             name       = $_.Name
@@ -934,6 +976,7 @@ $summary = [ordered]@{
             status     = $_.Status
             code       = $_.Code
             dependency = $_.Dependency
+            skipped    = [bool]$_.Skipped
             startedUtc = $_.StartedUtc
             durationMs = $_.DurationMs
             metrics    = @($_.Metrics)
@@ -949,6 +992,10 @@ Write-Host "JSON: $jsonPathFull"
 
 Pop-Location
 if ($exitCode -ne 0) {
+    if ($exitCode -eq 2 -and $skipped -gt 0 -and $dependencyErrors -eq $skipped) {
+        Write-Host "PERF GATE NOT RELEASABLE (SKIP GPU: $skipped)"
+        exit 2
+    }
     if ($dependencyErrors -gt 0) {
         Write-Host "PERF GATE: FAILED —— 其中 $dependencyErrors 项是**依赖/环境/GPU 不可用**，不是性能退化。"
         Write-Host "           网络依赖先跑一次 `cargo fetch`；frame dependency 见 JSON metrics 的 dependency_note。"
@@ -960,6 +1007,6 @@ if ($exitCode -ne 0) {
 if ($releaseReady) {
     Write-Host "PERF GATE: OK (release-ready)"
 } else {
-    Write-Host "PERF GATE: OK (NOT release-ready: dirty worktree, unknown HEAD, or -NoEnforce)"
+    Write-Host "PERF GATE: OK (NOT release-ready: dirty worktree, unknown HEAD, -NoEnforce, or GPU skip)"
 }
 exit 0

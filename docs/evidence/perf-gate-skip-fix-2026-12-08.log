@@ -1,0 +1,36 @@
+Y901 Perf gate GPU-skip fix evidence (2026-12-08)
+HEAD=9f796aeb6d7bab8c18a2f3bdf7d1eb273f1ac332
+WORKTREE_DIRTY=9
+
+=== perf-gate.ps1 -SelfTest ===
+[self-test] PASS: exit 0 / 1 / 2 + child mapping + test-count/stats-JSON/release-ready contracts + JSON round-trip
+SELFTEST_EXIT=0
+
+=== perf-gate.ps1 -Only stats -SkipGpu ===
+=== Y901 perf gate ===
+cpu      : 13th Gen Intel(R) Core(TM) i7-13650HX
+os       : Microsoft Windows NT 10.0.26200.0
+rustc    : rustc 1.92.0 (ded5c06cf 2025-12-08)
+enforce  : yes（Y901_PERF_GATE=1）
+clean    : no（not release-ready）
+json     : F:\Y901\target\perf-gate-summary.json
+
+=== render_stats（D3D11 分阶段统计 JSON） ===
+  {"frame":1,"backend":"d3d11","presented":false,"stages":{"event_dispatch":null,"event_dispatch.unavailable":"本帧未经过该阶段",
+
+=== render_stats（--force-soft 分阶段统计 JSON） ===
+  {"frame":2,"backend":"soft","presented":false,"stages":{"event_dispatch":null,"event_dispatch.unavailable":"本帧未经过该阶段","
+
+=== 汇总 ===
+PASS   render_stats（D3D11 分阶段统计 JSON）
+PASS   render_stats（--force-soft 分阶段统计 JSON）
+JSON: F:\Y901\target\perf-gate-summary.json
+PERF GATE: OK (NOT release-ready: dirty worktree, unknown HEAD, -NoEnforce, or GPU skip)
+STATS_EXIT=0
+SUMMARY ok=True releaseReady=False skipped=0 exitCode=0
+
+=== cargo test render_stats_* --no-run --release ===
+    Finished `release` profile [optimized] target(s) in 0.20s
+  Executable tests\render_stats_disabled.rs (target\release\deps\render_stats_disabled-185e08afa9954db9.exe)
+  Executable tests\render_stats_enabled.rs (target\release\deps\render_stats_enabled-e5ef18d977964e6f.exe)
+CARGO_EXIT=0

@@ -60,9 +60,23 @@ jobs:
       #
       # **与本地共用同一个脚本**：这里不再逐个列 cargo 命令，
       # 否则 CI 与本地的"怎么测"会慢慢分叉（哪边加了 `--include-ignored`、哪边忘了 `-p`）。
-      - name: perf-gate.ps1（默认 9 项基准，强制阈值 + JSON）
+      # windows-latest 没有硬件 GPU：-SkipGpu 只允许 D3D11 stats 以 SKIP[GPU]
+      # 留痕跳过；若混入依赖/网络错误，仍然红。退出码 2 + 纯 GPU skip 是
+      # CI 的预期上限（成功但不可发布），与 gate.ps1 的 SKIP GPU 处理一致。
+      - name: perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）
         shell: pwsh
-        run: ./scripts/perf-gate.ps1
+        run: |
+          ./scripts/perf-gate.ps1 -SkipGpu *>&1 | Tee-Object -FilePath target/perf-gate.log
+          $code = $LASTEXITCODE
+          if ($code -eq 0) { exit 0 }
+          if ($code -eq 2 -and (Test-Path target/perf-gate-summary.json)) {
+            $summary = Get-Content target/perf-gate-summary.json -Raw | ConvertFrom-Json
+            if ($summary.skipped -gt 0 -and $summary.dependencyErrors -eq $summary.skipped) {
+              Write-Host "::notice::perf-gate: 仅 GPU SKIP（$($summary.skipped) 项）；CI 判定成功但不可发布"
+              exit 0
+            }
+          }
+          exit $code
 
       - name: Upload perf summary
         if: always()
@@ -87,7 +101,7 @@ jobs:
               Write-Host ("| {0} | {1} | {2:N1} ms |" -f $result.name, $result.status, $result.durationMs) >> $env:GITHUB_STEP_SUMMARY
             }
             Write-Host "" >> $env:GITHUB_STEP_SUMMARY
-            Write-Host ("- exitCode：{0}；dependencyErrors：{1}" -f $summary.exitCode, $summary.dependencyErrors) >> $env:GITHUB_STEP_SUMMARY
+            Write-Host ("- exitCode：{0}；dependencyErrors：{1}；skipped：{2}" -f $summary.exitCode, $summary.dependencyErrors, $summary.skipped) >> $env:GITHUB_STEP_SUMMARY
           } else {
             Write-Host "- 未生成 perf-gate-summary.json" >> $env:GITHUB_STEP_SUMMARY
           }

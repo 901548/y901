@@ -23,7 +23,7 @@ fn skip(reason: &str) {
         .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
     writeln!(f, "SKIP[GPU]: render_stats_disabled {reason}")
         .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
-    eprintln!("[stats-test] 跳过：{reason}");
+    eprintln!("SKIP[GPU]: render_stats_disabled {reason}");
 }
 
 fn window(title: &str, w: u32, h: u32) -> Option<Window> {

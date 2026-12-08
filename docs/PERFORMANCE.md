@@ -233,6 +233,7 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -Only atlas
 powershell -NoProfile -File scripts/perf-gate.ps1 -Only frame -FrameQuick  # 1080p 5 帧
 powershell -NoProfile -File scripts/perf-gate.ps1 -NoEnforce  # 只打数字，不断言
 powershell -NoProfile -File scripts/perf-gate.ps1 -Offline    # 强制只用本地缓存
+powershell -NoProfile -File scripts/perf-gate.ps1 -SkipGpu    # CI 无 GPU：允许 SKIP[GPU]，结果不可发布
 powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分类 / JSON 契约
 ```
 
@@ -245,6 +246,11 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分�
 > `failed to download` —— 看起来像性能回退，实际是 runner 的 registry 缓存是冷的
 > 而脚本写死了 `--offline`。现在 workflow 里先跑一步 `cargo fetch`（带 3 次重试），
 > 网络问题会在那一步单独报错，不会再冒充性能问题。
+>
+> **GPU SKIP 不是 PASS**：`-SkipGpu` 只允许 D3D11 `render_stats` 在没有硬件
+> GPU 的 runner 上以 `SKIP[GPU]` 留痕跳过；summary 会写 `skipped`、
+> `releaseReady=false`，最终行是 `PERF GATE NOT RELEASABLE (SKIP GPU: N)`。
+> CI 包装层只接受"纯 GPU skip"的退出码 2；混入依赖/网络错误仍会红。
 
 每次运行都会写稳定 JSON，默认 `target/perf-gate-summary.json`（CI 作为 artifact
 上传，并在 job summary 中列出每项状态/耗时）：
@@ -259,6 +265,7 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分�
   "ok": true,
   "exitCode": 0,
   "dependencyErrors": 0,
+  "skipped": 0,
   "results": [
     {
       "name": "grid_perf（10k 网格布局；release 预算 6ms）",
@@ -266,6 +273,7 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分�
       "status": "pass",
       "code": 0,
       "dependency": false,
+      "skipped": false,
       "durationMs": 5966.8,
       "metrics": ["[grid-perf] nodes=10000 ... avg=0.701ms worst=0.776ms"]
     }

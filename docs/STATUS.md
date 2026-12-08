@@ -27,8 +27,9 @@
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-08 晚）**: 0.13.1 已发布并通过 crates.io/consumer/docs.rs
-  验证；tag `v0.13.0` / `v0.13.1` 与 GitHub Release 均已创建。本轮收尾为推送
-  `main` 发布提交、观察 CI，并归档 CI 证据。真实输入法/物理跨显示器/真人读屏仍为手工项；
+  验证；tag `v0.13.0` / `v0.13.1`、GitHub Release 与 `main` 均已推送。当前收尾为
+  推送 Perf gate GPU-skip 修复、手动触发 Perf gate 验证并归档 CI 证据。
+  真实输入法/物理跨显示器/真人读屏仍为手工项；
   跨窗口拖放仍只有平台级载荷语义。0.12 M5 Web 实验项保持默认关闭，
   不作为 0.13 主线承诺。
 
@@ -62,6 +63,23 @@
 - **根因修复**：Windows 门禁首次失败暴露 `examples/workbench/Cargo.lock`
   未随 0.13.1 版本升级；`01b0003` 已更新 workbench manifest/lock 并重绑
   Windows/Linux 证据。
+
+## 2026-12-08（续一百八十）：Perf gate 无 GPU 误红修复
+
+- **现象**：定时 `Perf gate` 运行 `48079733414`（`ec14cf3`）在
+  `render_stats（D3D11）` 一项 FAIL。该 runner 只有 Microsoft Hyper-V Video，
+  没有硬件 GPU；测试实际走了跳过路径，但只写 `y901-test-skips.txt`，stderr
+  仍打印旧的 `[stats-test] 跳过`，Perf gate 因此看不到 `SKIP[GPU]`，把
+  “没跑”误判成“没有测量 JSON”。
+- **修复**：`render_stats_enabled.rs` / `render_stats_disabled.rs` 的跳过路径
+  现在同时向 stderr 打印标准 `SKIP[GPU]: ...`；`perf-gate.ps1` 新增
+  `-SkipGpu`，只有显式允许时才把纯 GPU skip 记为 `skipped`（退出码 2，
+  `releaseReady=false`，最终行 `PERF GATE NOT RELEASABLE (SKIP GPU: N)`）。
+  `perf.yml` 只接受“全部依赖错误都是 GPU skip”的退出码 2，混入网络/依赖
+  错误仍然红。
+- **验证**：`perf-gate.ps1 -SelfTest` PASS；本机 `-Only stats -SkipGpu`
+  两条 stats 均 PASS、`skipped=0`；`render_stats_enabled` /
+  `render_stats_disabled` release 测试二进制编译通过。
 
 ## 2026-12-08（续一百七十九）：0.13.1 发布完成
 
