@@ -1,0 +1,162 @@
+# GitHub Actions run 47978202142 — 2026-12-08 (Asia/Shanghai)
+# Commit: 0c7c97f3484d9e6daa98d59e96f97776018d9e75
+# Title: feat(m4): add public-api workbench and fix review findings
+# Result: success (12/12 jobs)
+# URL: https://github.com/901548/y901/actions/runs/47978202142
+
+## gh run view
+
+
+✓ main CI · 47978202142
+Triggered via push about 9 minutes ago
+
+JOBS
+✓ cargo-deny (advisories / licenses / bans / sources) in 18s (ID 147180782074)
+✓ accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia) in 58s (ID 147180782350)
+✓ accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi) in 17s (ID 147180782459)
+✓ Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit) in 9m10s (ID 147180782478)
+✓ Linux Xvfb (X11 backend + cross-platform crates) in 3m32s (ID 147180782514)
+✓ cargo package (12 crates, no publish) in 35s (ID 147180782552)
+✓ semver guard (breaking `!` commits require minor/major bump) in 10s (ID 147180782581)
+✓ cargo-semver-checks (public API vs latest tag) in 1m35s (ID 147180782591)
+✓ text shaping (rustybuzz + bidi + clusters) in 1m20s (ID 147180782602)
+✓ wasm shaping bundle (web-build + independent budget) in 1m42s (ID 147180782674)
+✓ web ARIA mirror (wasm32 + a11y feature) in 39s (ID 147180782693)
+
+ANNOTATIONS
+- gate: 仅 GPU SKIP，结论 GATE NOT RELEASABLE (SKIP GPU: 10 tests)；CI 判定成功但不可发布
+Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit): .github#693
+
+
+For more information about a job, try: gh run view --job=<job-id>
+View this run on GitHub: https://github.com/901548/y901/actions/runs/47978202142
+
+## job/step summary
+
+status=completed conclusion=success headSha=0c7c97f3484d9e6daa98d59e96f97776018d9e75
+[completed/success] cargo-deny (advisories / licenses / bans / sources)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install cargo-deny 0.21.0
+  [completed/success] cargo deny check
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install Rust 1.92
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] cargo test -p y901-a11y
+  [completed/success] zero-C guard
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install Rust 1.92
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] cargo test -p y901-a11y
+  [completed/success] zero-C guard
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install Rust 1.92
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] Install cargo-audit
+  [completed/success] Install wasm-bindgen CLI 0.2.129 (workspace)
+  [completed/success] Save wasm-bindgen 0.2.129 for workspace smoke
+  [completed/success] Install wasm-bindgen CLI 0.2.130 (developer template)
+  [completed/success] Save wasm-bindgen 0.2.130 for template smoke
+  [completed/success] Fetch developer-template dependencies
+  [completed/success] Fetch wasm dependencies for web smoke
+  [completed/success] gate.ps1
+  [completed/success] Windows shaping feature (build + unit tests + clippy)
+  [completed/success] Developer kit template (native + wasm)
+  [completed/skipped] Upload logs on failure
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] Linux Xvfb (X11 backend + cross-platform crates)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install X11 test deps
+  [completed/success] Install Rust 1.92
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] linux-verify.sh
+  [completed/success] Reference app workbench (Linux host)
+  [completed/success] Developer kit template (native + wasm)
+  [completed/skipped] Upload log on failure
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] cargo package (12 crates, no publish)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install Rust 1.92
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] check-packaging.ps1
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] semver guard (breaking `!` commits require minor/major bump)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] check-semver-bump.ps1
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] cargo-semver-checks (public API vs latest tag)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install Rust 1.92
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] Install cargo-semver-checks 0.49.0
+  [completed/success] cargo semver-checks
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] text shaping (rustybuzz + bidi + clusters)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install shaping test fonts
+  [completed/success] Install Rust 1.92
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] cargo test -p y901-render --features shaping
+  [completed/success] shaped RichText / Label widgets
+  [completed/success] zero-C guard under shaping feature
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] wasm shaping bundle (web-build + independent budget)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install Rust 1.92 + wasm32 target
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] Install wasm-bindgen CLI 0.2.129
+  [completed/success] Build www/pkg-shaping and check bundle budget
+  [completed/success] Independently re-check bundle budgets
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+[completed/success] web ARIA mirror (wasm32 + a11y feature)
+  [completed/success] Set up job
+  [completed/success] Run actions/checkout@v7
+  [completed/success] Install Rust 1.92 + wasm32 target
+  [completed/success] Run Swatinem/rust-cache@v2
+  [completed/success] cargo check -p y901-backend-web --features a11y
+  [completed/success] cargo check -p y901-backend-web (default features)
+  [completed/success] cargo test -p y901-a11y
+  [completed/success] cargo check -p y901-shell --features a11y (wasm32)
+  [completed/success] cargo check -p y901 (facade, wasm32)
+  [completed/success] cargo check -p y901 (facade + a11y, wasm32)
+  [completed/success] cargo check -p y901 --features terminal (wasm32)
+  [completed/success] default facade has no terminal or PTY dependency
+  [completed/success] terminal extension remains opt-in
+  [completed/success] Post Run Swatinem/rust-cache@v2
+  [completed/success] Post Run actions/checkout@v7
+  [completed/success] Complete job
+
+RESULT: SUCCESS

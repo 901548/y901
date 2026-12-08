@@ -228,6 +228,7 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | M3 Linux 门禁（2026-12-08，候选 `894507f`） | [x] 已通过 | 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，默认 **2204 passed / 0 failed / 44 ignored / 269 targets**。证据绑定 `HEAD=894507f` / `WORKTREE_DIRTY=0`。Web 复测已由 M4 轮完整 smoke 补做。 |
 | M4 Windows 工作树（2026-12-08，基线 `6a65d1d` + 未提交改动） | [x] 本机通过 | 默认 **2285 / 0 failed / 101 ignored / 269 targets**，`--include-ignored` **2386 / 0 failed**，inventory **232 / 2377**；workbench 独立 manifest 9/9 单测、fmt、clippy、wasm32 check 通过。计数不是干净树发布证据。<!-- counts-exempt --> |
 | M4 Linux/Web（2026-12-08，工作树） | [x] 通过 | Linux Xvfb 三个真实 X11 窗口（1080x720 / 460x320 / 460x420），SoftBackend + MIT-SHM，截图非黑屏；Workbench Web smoke 的 Ctrl+K 打开/关闭与 canvas 像素断言通过；完整 Web smoke 末行 `WEB SMOKE: PASS`，WebGL wasm 1,133,829 / 1,245,184 B。证据 [Linux](evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log)、[Workbench Web](evidence/cross-platform/workbench-web-smoke-2026-12-08.log)、[完整 Web](evidence/cross-platform/web-smoke-2026-12-08.log) |
+| M4 推送与 CI（2026-12-08，`0c7c97f`） | [x] 通过 | main CI `47978202142` **12/12 job 全绿**；Windows gate 使用 `-SkipGpu -WebSmoke`，Linux job 的 `Reference app workbench` 步骤成功。托管 runner 无硬件 GPU，GPU 证据仍以本机 `GATE OK` 为准。证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log) |
 | M4 Windows 三窗口纯视觉人工走查 | [ ] 待完成 | 自动化单测、Linux Xvfb 与 Web 已过；Windows 三个窗口的实际视觉/交互仍需要人工走查。真实输入法、物理跨显示器与真人读屏另列手工项。 |
 
 ## 2026-12-06 验收增量

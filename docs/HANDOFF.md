@@ -5,8 +5,9 @@
 > main CI `47964110529` 11/11 全绿。M4 参考应用与审查修复已在工作树完成
 > 本机验收：Windows 2285/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
 > 完整 Web smoke（末行 `WEB SMOKE: PASS`）全部通过，workbench 已接入
-> gate/CI；接下来提交并推送 M4 并观察 CI。Windows 三窗口纯视觉人工走查、
-> 真实输入法与物理跨显示器仍是剩余手工项。
+> gate/CI。M4 已推送：最终提交 `0c7c97f`，main CI `47978202142` 12/12 全绿
+> （Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy）。
+> Windows 三窗口纯视觉人工走查、真实输入法与物理跨显示器仍是剩余手工项。
 > **M2 核心会话 API**：`y901-runtime::session` 已定义
 > `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` /
 > `SessionError` 与协调器，`PlatformRuntime::run_session`、
@@ -31,8 +32,8 @@
 > 三个真实 X11 窗口、Workbench Web smoke、完整 Web smoke 均 PASS；文档与
 > gate/CI 接入已完成。**Windows 三窗口纯视觉人工走查仍未做**；不打 tag、
 > 不发布 0.13。
-> 后续：① 提交并推送 M4，观察 CI；② Windows 三窗口纯视觉人工走查；
-> ③ `multi_window` 人工外观走查、真实输入法与物理跨显示器硬件验收仍保留。
+> 后续：① Windows 三窗口纯视觉人工走查；② `multi_window` 人工外观走查、
+> 真实输入法与物理跨显示器硬件验收；③ 0.13 发布准备（tag/release 尚未开始）。
 > 跨窗口拖放只有平台级 HWND/XDND 语义，不做进程内 payload；合成 IME/DPI
 > 消息不等于真实输入法或物理跨显示器验收。
 > 计划见 [PLAN_0.13.0.md](PLAN_0.13.0.md)。
@@ -75,7 +76,7 @@
 | 0.13 M1 收口（2026-12-07，工作树） | **9/9 默认门禁 PASS**：frame JSON schema v2 新增 static（`Skipped`/damage 0），60 帧 × 3 轮 Strict（D3D11 full/partial p95 8.05–8.43 / 8.09–8.34 ms；Soft full 5.15–7.57 ms / partial 0.056–0.127 ms；最大相对波动 4.57% / 33.47%，亚毫秒用 500 µs 绝对抖动）；shaped/bidi 五场景 p95 1.375 / 1.248 ms、measure 0.182 µs；atlas schema v3 112 帧 110 批 / 422 更新 / 2,595,604 B / reset 0 / 热集重光栅化 0。四个脚本 SelfTest 全 PASS | [perf-gate](evidence/performance/perf-gate-2026-12-07-m1-final.log)、[frame 三轮](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds.log)、[stability](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds-stability.json)、[shaped](evidence/performance/perf-shaping-2026-12-07-m1.log)、[atlas](evidence/performance/perf-atlas-2026-12-07-m1.log) |
 | 0.13 M2 隔离候选（2026-12-08，`de38732`） | **X11 grab/XID + Win32 焦点/IME/DPI + 双平台门禁**：主 grab 改为帧边界 Ungrab+Sync、冲突退避恢复；Win32 会话聚焦优先当前弹层，IME 按来源 HWND + epoch 隔离，弹层处理自己的 `WM_DPICHANGED`。X11 `real_window` 72/2、`session_runtime --ignored` 3/0；Win32 `native_popup_win32` 24/0、`--lib` 164/2。Windows 完整门禁 `GATE OK`（2191/101/269，include-ignored 2292，inventory 232/2283）；Linux 15/15 `EXIT_0`、`SKIP_COUNT=0`（2126/44/269）。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0` | [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)、[test-inventory.txt](evidence/test-inventory.txt)、[Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)、[design/multi-window-session.md](design/multi-window-session.md) |
 | 0.13 M3 产品组件（2026-12-08，候选 `9c3435d`，历史） | **四个主组件 + 综合示例**：CommandPalette 15、ToastQueue 18、DatePicker 23、可编辑 Table 60 条聚焦测试通过；Windows 干净树 2269/101/269、include-ignored 2370；Linux 15/15 步 2204/44/269；根级/facade prelude 导出已接入；DatePicker 仅按需 Tick，Toast 空队列不拦截点击。综合示例 `cargo run -p y901-shell --example product_components` 编译通过。M3 已推送（最终 `6a65d1d`，CI `47964110529` 全绿）；Web 复测已由 M4 轮完整 smoke 补做 | `crates/y901-widgets/src/{command_palette,toast,date_picker,table}.rs`、`crates/y901-shell/examples/product_components.rs`、[PLAN_0.13.0.md](PLAN_0.13.0.md) |
-| 0.13 M4 参考应用（2026-12-08，工作树验收完成） | **独立 workbench 工程**：只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口；CommandPalette + 可编辑 Table + Toast + FormField/TextInput/DatePicker；共享模型，检查器仅 `Host::idle` 轮询。独立 manifest 上 fmt、9/9 单测、clippy `-D warnings`、wasm32 check 通过；Linux Xvfb 三窗口与 Workbench Web smoke 通过；完整 Web smoke PASS；gate/CI 已接入。**Windows 三窗口纯视觉人工走查仍未做**，不打 tag、不发布 0.13 | [examples/workbench](../examples/workbench/README.md)、[STATUS.md](STATUS.md)、上述 Linux/Web 证据 |
+| 0.13 M4 参考应用（2026-12-08，`0c7c97f`） | **独立 workbench 工程**：只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口；CommandPalette + 可编辑 Table + Toast + FormField/TextInput/DatePicker；共享模型，检查器仅 `Host::idle` 轮询。独立 manifest 上 fmt、9/9 单测、clippy `-D warnings`、wasm32 check 通过；Linux Xvfb 三窗口与 Workbench Web smoke 通过；完整 Web smoke PASS；gate/CI 已接入并推送，main CI `47978202142` **12/12 全绿**。**Windows 三窗口纯视觉人工走查仍未做**，不打 tag、不发布 0.13 | [examples/workbench](../examples/workbench/README.md)、[CI 证据](evidence/ci-0c7c97f-2026-12-08.log)、上述 Linux/Web 证据 |
 | `0.12.0` 发布执行 | **已完成**：候选提交、证据提交、annotated tag、crates.io 上传、下游 consumer、docs.rs 与 GitHub Release 验证均完成 | `be8634e`、`923b917`、`v0.12.0`、上述发布证据 |
 | `0.11.0` 历史发布结果 | **`0.11.0` 已发布**（候选代码提交 A `5d0e91f`、证据提交/tag B `60a2be5`、tag object `f2f6e40`；12/12 crate 在 crates.io 为 `0.11.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.11.0)）；严格 readiness 无 FAIL / BLOCKED；独立 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.11.0-2026-12-07.log`、`docs/evidence/crates-io-v0.11.0-2026-12-07.log`、`docs/evidence/github-release-v0.11.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.11.0-2026-12-07.log`、`docs/evidence/docsrs-v0.11.0-2026-12-07.log`、`docs/evidence/release-readiness-v0.11.0-2026-12-07.log` |
 | 打包检查 | **12/12 crate 可打包（2026-12-06 当前树复跑）**；`y901-extras` 19 files / 195.3 KiB（压缩 60.6 KiB） | `docs/evidence/packaging-m5a-2026-12-06.log` |
@@ -88,6 +89,7 @@
 | X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后同时 `GrabPointer` + `GrabKeyboard`，弹层内外鼠标与按键都回灌同一棵树；按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；两路抓取冲突各自按 100ms→2s 退避重试、外部释放后自动恢复，关闭时先释放键盘与指针；主窗口失焦关闭，失败回退窗口内 Overlay；仍无独立键盘焦点与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`、`docs/evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log` |
 | 工作区 / 远端 | **0.12.0 已发布并推送**：代码候选 `be8634e`、证据/tag 提交 `923b917`；annotated tag `v0.12.0` 指向 `923b917` 并保持不动；发布记录由后续 docs-only 提交更新 `main` | `git log`、`git status`、`git rev-list -n1 v0.12.0` |
 | GitHub CI（2026-12-07） | **发布提交 `923b917` 的运行 `47808493716` 全绿（11/11 job）**；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 证据，本机严格门禁为 `GATE OK`。 | [CI run](https://github.com/901548/y901/actions/runs/47808493716)、[发布提交 CI 证据](evidence/ci-923b917-2026-12-07.log) |
+| GitHub CI（2026-12-08，0.13 M4） | **`0c7c97f` 的运行 `47978202142` 全绿（12/12 job）**：Windows gate 使用 `-SkipGpu -WebSmoke`，覆盖 workbench fmt/tests/clippy/wasm check 与严格 Web smoke；Linux job 的 `Reference app workbench` 步骤单独执行 workbench tests/clippy。托管 Windows runner 无硬件 GPU，因此仍以本机 `GATE OK` 作为 GPU 证据。 | [CI run](https://github.com/901548/y901/actions/runs/47978202142)、[CI 证据](evidence/ci-0c7c97f-2026-12-08.log) |
 
 > **0.12.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
 > consumer 与 GitHub Release 均已验证；发布提交 CI `47808493716` 全绿。

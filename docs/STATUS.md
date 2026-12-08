@@ -14,7 +14,7 @@
 - **测试记录（0.13 M2 干净树候选，历史）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
 - **测试记录（0.13 M4 工作树，当前）**: Windows `passed=2285` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2386` / `failed=0`；较 M2 净增 94 条（M3 78 + M4 16）。Windows 计数来自 `HEAD=6a65d1d` 的未提交工作树，不是干净树发布证据；Linux 最新全量仍为 0.13 M3 干净树 `894507f`：`passed=2204` / `ignored=44` / `targets=269`，15/15 步全 `EXIT_0`、`SKIP_COUNT=0`。
 - **M3 产品组件（2026-12-08，候选 `9c3435d`，历史）**: `CommandPalette`、`ToastQueue`、`DatePicker` 和可编辑 `Table` 已加入 `y901-widgets`，并从根级与 `y901::prelude` 导出；综合示例 `cargo run -p y901-shell --example product_components` 实际串联四者。聚焦测试：CommandPalette 15、Toast 18、DatePicker 23、Table 60 全通过。DatePicker 改为按需 Tick；Toast 空队列不再拦截底层点击。M3 的 Web 复测已由 M4 轮完整 Web smoke 补做；已知边界见下方“续一百六十八”。
-- **M4 参考应用（2026-12-08，工作树验收完成）**: 新增独立工程 `examples/workbench`，只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口降级，组合 CommandPalette/Table/Toast/DatePicker。独立 manifest 上 `fmt`、9/9 单测、`clippy -D warnings` 与 wasm32 `cargo check` 通过；Linux Xvfb 三个真实 X11 窗口启动通过，Workbench Web smoke 与完整 Web smoke 均 PASS，workbench 已接入 `gate.ps1` / CI。Windows 三窗口纯视觉人工走查仍是剩余手工项；不打 tag、不发布 0.13。<!-- counts-exempt -->
+- **M4 参考应用（2026-12-08，已推送）**: 新增独立工程 `examples/workbench`，只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口降级，组合 CommandPalette/Table/Toast/DatePicker。独立 manifest 上 `fmt`、9/9 单测、`clippy -D warnings` 与 wasm32 `cargo check` 通过；Linux Xvfb 三个真实 X11 窗口启动通过，Workbench Web smoke 与完整 Web smoke 均 PASS，workbench 已接入 `gate.ps1` / CI。最终提交 `0c7c97f`，main CI `47978202142` **12/12 全绿**（Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy），证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。Windows 三窗口纯视觉人工走查仍是剩余手工项；不打 tag、不发布 0.13。<!-- counts-exempt -->
 - **inventory**: **232 binaries / 2377 tests**（sum=2377 == listed=2377）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
@@ -27,11 +27,12 @@
   `6a65d1d`，CI `47964110529` 全绿）。M4 参考应用与审查修复已在工作树完成
   本机验收：Windows 2285/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
   完整 Web smoke（WebGL wasm 1,133,829 B）全部通过，workbench 已接入
-  gate/CI。接下来提交并推送 M4，观察 main CI；Windows 三窗口纯视觉人工走查、
-  真实输入法/物理跨显示器与真人读屏仍保留为手工项。跨窗口拖放仍只有平台级
-  载荷语义。0.12 M5 Web 实验项保持默认关闭，不作为 0.13 主线承诺。
+  gate/CI。M4 已推送（`0c7c97f`），main CI `47978202142` 12/12 全绿；
+  下一步进入 0.13 发布准备时仍需完成 Windows 三窗口纯视觉人工走查，并保留
+  真实输入法/物理跨显示器与真人读屏为手工项。跨窗口拖放仍只有平台级载荷语义。
+  0.12 M5 Web 实验项保持默认关闭，不作为 0.13 主线承诺。
 
-## 2026-12-08（续一百六十九）：0.13 M4 参考应用工作树验收
+## 2026-12-08（续一百六十九）：0.13 M4 参考应用（最终 `0c7c97f`）
 
 - **独立工程**：`examples/workbench` 自带 `[workspace]`，只直接依赖
   `y901 = { path = "../../crates/y901", version = "0.13.0" }`；wasm32 额外
@@ -64,8 +65,15 @@
 - **门禁接入**：`gate.ps1` 在独立 manifest 上执行 fmt / 9 条单测 / clippy /
   wasm32 check；CI 的 Linux job 也执行 workbench tests 与 clippy。生成物
   `examples/workbench/web/pkg/` 已加入 `.gitignore`，不入库。
+- **提交与 CI**：M4 代码、审查修复、文档与证据合并为 `0c7c97f` 并推送；
+  main CI `47978202142` **12/12 job 全绿**。Windows gate 在托管 runner 上按
+  `-SkipGpu -WebSmoke` 通过，Linux job 的 `Reference app workbench` 步骤
+  成功。证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。
 - **剩余手工项**：Windows 三窗口纯视觉人工走查、真实输入法、物理跨显示器与
   真人读屏验收。**不打 tag、不发布 0.13**；其余自动与本机可执行验收已完成。
+- **已知 P2**：`CommandPalette` 的 Web ARIA 仍是 dialog 承载 query/value，
+  选项尚未包在 listbox 父节点下，`aria-activedescendant` 也挂在 dialog 上；
+  键盘与语义测试已过，但这轮不扩 ARIA 结构，留作后续独立改动。
 
 ## 2026-12-08（续一百六十八）：0.13 M3 四个产品组件（候选 `9c3435d`）
 

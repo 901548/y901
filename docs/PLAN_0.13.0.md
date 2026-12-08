@@ -1,9 +1,8 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0 / M1 / M2 / M3 已完成并推送；M4 参考应用与审查修复已在工作树
-> 完成自动与本机验收（Linux Xvfb 三窗口、Workbench Web smoke、完整 Web
-> smoke、gate/CI 接入）。Windows 三窗口纯视觉人工走查仍为剩余手工项；
-> 不打 tag、不发布 0.13（2026-12-08）。
+> 状态：M0 / M1 / M2 / M3 / M4 参考应用均已提交并推送；M4 最终提交
+> `0c7c97f`，main CI `47978202142` 12/12 全绿。Windows 三窗口纯视觉人工
+> 走查仍为剩余手工项；不打 tag、不发布 0.13（2026-12-08）。
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -383,7 +382,8 @@ impl SessionHandle {
 
 - `CommandPalette`：15 条单元测试；键盘/鼠标选择、过滤、无结果态、禁用项、
   虚拟 OPTION、焦点归还和 Win32 空格输入均已覆盖。快捷键打开仍由应用层
-  处理，示例用 `Host::event` 演示 `Ctrl+K`。
+  处理，示例用 `Host::event` 演示 `Ctrl+K`。已知 P2：Web ARIA 仍由 dialog
+  承载 query/value，选项尚未包在 listbox 父节点下；留作后续独立改动。
 - `ToastQueue`：18 条单元测试；队列/可见上限、超时、手动关闭、动作按钮、
   ALERT 虚拟语义和无泄漏定时器已覆盖。命中矩形改为可见卡片并集，空队列
   不再拦截底层点击；多卡片间隙仍属于并集包围盒，精确逐卡片命中断层需要
@@ -427,11 +427,11 @@ impl SessionHandle {
 
 目标：用真正的应用证明框架，而不是用更多示例证明示例。
 
-> 状态（2026-12-08）：`examples/workbench` 已在工作树落地并通过独立
-> manifest 的 fmt、9/9 单测、clippy 与 wasm32 check；桌面三窗口会话与 Web
-> 单窗口共用业务代码。Linux Xvfb 三个真实 X11 窗口、Workbench Web smoke、
-> 完整 Web smoke 与 gate/CI 接入均已完成。**Windows 三窗口纯视觉人工走查
-> 尚未执行；不打 tag、不发布 0.13。**
+> 状态（2026-12-08）：`examples/workbench` 已提交并推送（`0c7c97f`）并通过
+> 独立 manifest 的 fmt、9/9 单测、clippy 与 wasm32 check；桌面三窗口会话与
+> Web 单窗口共用业务代码。Linux Xvfb 三个真实 X11 窗口、Workbench Web smoke、
+> 完整 Web smoke、gate/CI 接入与 main CI `47978202142` 12/12 全绿均已完成。
+> **Windows 三窗口纯视觉人工走查尚未执行；不打 tag、不发布 0.13。**
 
 #### 参考应用
 
@@ -462,6 +462,7 @@ impl SessionHandle {
   1,245,184 B）。
 - [x] 将 workbench 接入 `gate.ps1` / CI，并更新示例索引、Quickstart、架构指南、
   `WASM.md` 与文档证据。
+- [x] 提交并推送 `0c7c97f`；main CI `47978202142` 12/12 全绿。
 - [ ] Windows 三窗口纯视觉人工走查（真实输入法、物理跨显示器与真人读屏仍为
   独立手工项）。
 
