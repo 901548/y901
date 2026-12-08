@@ -1,0 +1,50 @@
+# Y901 工作台 Windows 三窗口视觉/交互走查 — 2026-12-08
+# Base HEAD: 4db9b224e7e5b425b3746248bf9b4dbf89878124
+# Worktree: 标题栏修复未提交；截图与该走查使用修复后的本地构建
+# Host: Windows 11 家庭版 中文版 build 26200；125% DPI
+# Binary: F:\Y901\target\workbench\debug\y901-workbench.exe
+# Result: PASS（截图视觉检查 + 合成鼠标/键盘输入；非真人听感验收）
+
+## 窗口
+
+- 主窗口：标题 `Y901 工作台`，DWM 可见框 1352x939 物理像素（1080x720 DIP）
+- 检查器：标题 `任务检查器`，DWM 可见框 577x564 物理像素（460x420 DIP）
+- 偏好设置：标题 `偏好设置`，DWM 可见框 577x439 物理像素（460x320 DIP）
+- 修复前三个窗口标题栏均为空白；`WM_NCCREATE` 直接返回 1，跳过了
+  `DefWindowProcW` 对 `CREATESTRUCTW.lpszName` 的默认写入。
+
+## 交互序列
+
+1. 点击主窗口 `命令面板 Ctrl+K`：面板打开，显示 8 条命令，首项选中。
+2. 点击 `新建任务`：对话框打开，任务名称获得焦点，截止日期为 `2026-12-31`。
+3. 空名称点击 `保存`：对话框保留，字段显示 `请输入任务名称`，右下角出现
+   `保存失败：请检查输入`。
+4. 输入 `Visual walkthrough`，Tab 到 `保存` 后 Enter：任务落表，主表从 4 行
+   变为 5 行，状态栏 `已保存任务；自动保存开启`，通知 `已保存：Visual walkthrough`。
+5. 主窗口按 `F1`：前台窗口切换为 `任务检查器`。
+6. 在偏好设置中关闭 `自动保存`：偏好状态变为 `自动保存：关闭`，检查器同步
+   显示 `自动保存：关闭` 与最新选中任务。
+7. 关闭偏好设置；点击主窗口 `关闭检查器`：检查器 HWND 消失。
+8. 重开检查器补充复验：另起一次干净进程（默认 4 条基准任务），先在偏好设置
+   关闭 `自动保存`，关闭偏好，点击 `关闭检查器`，再点击 `检查器` 重建。重建
+   后的检查器保持 `自动保存：关闭`，位置 `第 1 / 4 条`，共享模型的选中任务
+   仍可读取；截图 `workbench-windows-inspector-reopened-2026-12-08.png`。
+
+## 回归
+
+- `window_caption_uses_options_title`：创建 forced-soft 窗口后读取
+  `GetWindowTextW`，断言等于 `Options::title()`。
+- `cargo test -p y901-backend-win32 --lib`：165 passed / 0 failed / 2 ignored。
+- `cargo clippy -p y901-backend-win32 --all-targets -- -D warnings`：通过。
+- `cargo test --manifest-path examples/workbench/Cargo.toml`：9 passed。
+
+## 截图
+
+- [主窗口](workbench-windows-main-2026-12-08.png)
+- [任务检查器](workbench-windows-inspector-2026-12-08.png)
+- [偏好设置](workbench-windows-preferences-2026-12-08.png)
+- [命令面板](workbench-windows-palette-2026-12-08.png)
+- [空名称校验](workbench-windows-dialog-invalid-2026-12-08.png)
+- [保存成功](workbench-windows-saved-2026-12-08.png)
+- [偏好关闭后的检查器](workbench-windows-prefs-off-inspector-2026-12-08.png)
+- [重开的检查器](workbench-windows-inspector-reopened-2026-12-08.png)

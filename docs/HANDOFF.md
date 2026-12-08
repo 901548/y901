@@ -3,13 +3,14 @@
 > 最后更新：**2026-12-08（Asia/Shanghai）** · **`0.12.0` 已发布**（代码候选 `be8634e`，证据/tag 提交 `923b917`，tag object `3924ccad`）；crates.io 12/12、GitHub Release、独立 consumer 与 docs.rs 12/12 均已验证。M1–M4 完成，M5 是默认关闭的实验切片。发布提交 CI 运行 `47808493716` 全绿；Win32 UIA 原生弹层 9/9 PASS。
 > **下一步**：0.13 M0–M3 已提交并推送。M3 收口提交为 `6a65d1d`，
 > main CI `47964110529` 11/11 全绿。M4 参考应用与审查修复已完成并推送
-> 本机验收：Windows 2286/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
+> 本机验收：Windows 2287/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
 > 完整 Web smoke（末行 `WEB SMOKE: PASS`）全部通过，workbench 已接入
 > gate/CI。M4 已推送：最终提交 `0c7c97f`，main CI `47978202142` 11/11 全绿
 > （Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy）。
 > CommandPalette Web ARIA 修复已推送为 `34213a9`，CI `47985615631`
 > **11/11 全绿**。
-> Windows 三窗口纯视觉人工走查、真实输入法与物理跨显示器仍是剩余手工项。
+> Windows 三窗口视觉/交互走查已完成（标题栏缺陷已修）；真实输入法、
+> 物理跨显示器与真人读屏仍是剩余手工项。
 > **M2 核心会话 API**：`y901-runtime::session` 已定义
 > `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` /
 > `SessionError` 与协调器，`PlatformRuntime::run_session`、
@@ -57,8 +58,8 @@
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据 | `PUBLISH: OK（0.11.0）`；12/12 crate 均为 `max_version=0.11.0` / `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 | [publish](evidence/publish-v0.11.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、[consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log) |
 | 构建产物 / 临时目录 | **只写 `F:\Y901\target*`**：`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份 | `docs/evidence/disk-migration-2026-12-06.log` |
-| Windows 测试 | **2286 passed / 0 failed / 101 ignored / 269 targets**；inventory **232 binaries / 2378 tests**（2026-12-08 0.13 M4 + ARIA 工作树；`HEAD=7f0679b`，工作树未提交，不是干净树发布证据） | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
-| `--include-ignored` 全量 | **2387 passed / 0 failed / 269 targets**（2026-12-08 0.13 M4 + ARIA 工作树；`HEAD=7f0679b`，工作树未提交） | `docs/evidence/numbers.txt` |
+| Windows 测试 | **2287 passed / 0 failed / 101 ignored / 269 targets**；inventory **232 binaries / 2379 tests**（2026-12-08 0.13 M4 + ARIA + Win32 标题回归工作树；`HEAD=4db9b22`，工作树未提交，不是干净树发布证据） | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
+| `--include-ignored` 全量 | **2388 passed / 0 failed / 269 targets**（2026-12-08 0.13 M4 + ARIA + Win32 标题回归工作树；`HEAD=4db9b22`，工作树未提交） | `docs/evidence/numbers.txt` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **0.13 M3 干净树证据（`894507f`）**：最终记录为 **2204 passed / 44 ignored / 269 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；`real_window` **72+2 ignored**；`session_runtime --ignored` **3/0**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=894507f` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-08.log` |
 | Linux/Web M4 参考应用（2026-12-08 工作树） | **PASS**：Xvfb 下三个真实 X11 窗口（1080x720 / 460x320 / 460x420，首帧约 265.8 / 359.8 / 410.1 ms，SoftBackend + MIT-SHM，截图非黑屏）；Workbench Web smoke 的 `paletteOpenedByCtrlK` / `paletteClosedByCtrlK` 均为 true；完整 Web smoke 末行 `WEB SMOKE: PASS`，WebGL wasm 1,133,829 / 1,245,184 B | [Linux 日志](evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log)、[截图](evidence/cross-platform/workbench-linux-xvfb-2026-12-08.png)、[Workbench Web](evidence/cross-platform/workbench-web-smoke-2026-12-08.log)、[完整 Web](evidence/cross-platform/web-smoke-2026-12-08.log) |
 | CommandPalette Web ARIA（2026-12-08，`34213a9`） | **PASS**：workbench 开启 `a11y` feature 后，真实 Chrome DOM 为 `dialog > textbox#search + listbox#listbox > option`；`listboxParent=workbench.palette`、`dialogActive=""`、`listboxActive=…#item0`、`directOptions=0`、`listboxOptions=4`；main CI `47985615631` **11/11 全绿** | [浏览器证据](evidence/cross-platform/workbench-web-smoke-2026-12-08-palette-aria.log)、[CI 证据](evidence/ci-34213a9-2026-12-08.log) |
@@ -82,7 +83,8 @@
 | 0.13 M1 收口（2026-12-07，工作树） | **9/9 默认门禁 PASS**：frame JSON schema v2 新增 static（`Skipped`/damage 0），60 帧 × 3 轮 Strict（D3D11 full/partial p95 8.05–8.43 / 8.09–8.34 ms；Soft full 5.15–7.57 ms / partial 0.056–0.127 ms；最大相对波动 4.57% / 33.47%，亚毫秒用 500 µs 绝对抖动）；shaped/bidi 五场景 p95 1.375 / 1.248 ms、measure 0.182 µs；atlas schema v3 112 帧 110 批 / 422 更新 / 2,595,604 B / reset 0 / 热集重光栅化 0。四个脚本 SelfTest 全 PASS | [perf-gate](evidence/performance/perf-gate-2026-12-07-m1-final.log)、[frame 三轮](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds.log)、[stability](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds-stability.json)、[shaped](evidence/performance/perf-shaping-2026-12-07-m1.log)、[atlas](evidence/performance/perf-atlas-2026-12-07-m1.log) |
 | 0.13 M2 隔离候选（2026-12-08，`de38732`） | **X11 grab/XID + Win32 焦点/IME/DPI + 双平台门禁**：主 grab 改为帧边界 Ungrab+Sync、冲突退避恢复；Win32 会话聚焦优先当前弹层，IME 按来源 HWND + epoch 隔离，弹层处理自己的 `WM_DPICHANGED`。X11 `real_window` 72/2、`session_runtime --ignored` 3/0；Win32 `native_popup_win32` 24/0、`--lib` 164/2。Windows 完整门禁 `GATE OK`（2191/101/269，include-ignored 2292，inventory 232/2283）；Linux 15/15 `EXIT_0`、`SKIP_COUNT=0`（2126/44/269）。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0` | [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)、[test-inventory.txt](evidence/test-inventory.txt)、[Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)、[design/multi-window-session.md](design/multi-window-session.md) |
 | 0.13 M3 产品组件（2026-12-08，候选 `9c3435d`，历史） | **四个主组件 + 综合示例**：CommandPalette 15、ToastQueue 18、DatePicker 23、可编辑 Table 60 条聚焦测试通过；Windows 干净树 2269/101/269、include-ignored 2370；Linux 15/15 步 2204/44/269；根级/facade prelude 导出已接入；DatePicker 仅按需 Tick，Toast 空队列不拦截点击。综合示例 `cargo run -p y901-shell --example product_components` 编译通过。M3 已推送（最终 `6a65d1d`，CI `47964110529` 全绿）；Web 复测已由 M4 轮完整 smoke 补做 | `crates/y901-widgets/src/{command_palette,toast,date_picker,table}.rs`、`crates/y901-shell/examples/product_components.rs`、[PLAN_0.13.0.md](PLAN_0.13.0.md) |
-| 0.13 M4 参考应用（2026-12-08，`0c7c97f`） | **独立 workbench 工程**：只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口；CommandPalette + 可编辑 Table + Toast + FormField/TextInput/DatePicker；共享模型，检查器仅 `Host::idle` 轮询。独立 manifest 上 fmt、9/9 单测、clippy `-D warnings`、wasm32 check 通过；Linux Xvfb 三窗口与 Workbench Web smoke 通过；完整 Web smoke PASS；gate/CI 已接入并推送，main CI `47978202142` **11/11 全绿**。**Windows 三窗口纯视觉人工走查仍未做**，不打 tag、不发布 0.13 | [examples/workbench](../examples/workbench/README.md)、[CI 证据](evidence/ci-0c7c97f-2026-12-08.log)、上述 Linux/Web 证据 |
+| 0.13 M4 参考应用（2026-12-08，`0c7c97f`） | **独立 workbench 工程**：只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口；CommandPalette + 可编辑 Table + Toast + FormField/TextInput/DatePicker；共享模型，检查器仅 `Host::idle` 轮询。独立 manifest 上 fmt、9/9 单测、clippy `-D warnings`、wasm32 check 通过；Linux Xvfb 三窗口与 Workbench Web smoke 通过；完整 Web smoke PASS；gate/CI 已接入并推送，main CI `47978202142` **11/11 全绿**。**Windows 三窗口视觉/交互走查已完成**；真实输入法/物理跨显示器/真人读屏仍为手工项。不打 tag、不发布 0.13 | [examples/workbench](../examples/workbench/README.md)、[CI 证据](evidence/ci-0c7c97f-2026-12-08.log)、上述 Linux/Web 证据 |
+| Windows 三窗口视觉/交互走查（2026-12-08，工作树） | **PASS**：Windows 11 build 26200 / 125% DPI 下三个窗口标题栏、排版与交互正常；命令面板、空名称校验、保存任务、F1 聚焦、关闭/重开检查器、偏好开关与检查器同步均通过。走查发现标题栏空白的 `WM_NCCREATE` 缺陷并修复，新增 `window_caption_uses_options_title` 回归；后端 lib **165 passed / 2 ignored** | [走查证据](evidence/cross-platform/workbench-windows-visual-2026-12-08.log)、[主窗口截图](evidence/cross-platform/workbench-windows-main-2026-12-08.png)、[命令面板截图](evidence/cross-platform/workbench-windows-palette-2026-12-08.png) |
 | `0.12.0` 发布执行 | **已完成**：候选提交、证据提交、annotated tag、crates.io 上传、下游 consumer、docs.rs 与 GitHub Release 验证均完成 | `be8634e`、`923b917`、`v0.12.0`、上述发布证据 |
 | `0.11.0` 历史发布结果 | **`0.11.0` 已发布**（候选代码提交 A `5d0e91f`、证据提交/tag B `60a2be5`、tag object `f2f6e40`；12/12 crate 在 crates.io 为 `0.11.0` 且未 yank；[GitHub Release](https://github.com/901548/y901/releases/tag/v0.11.0)）；严格 readiness 无 FAIL / BLOCKED；独立 consumer 与 docs.rs 验证通过 | `docs/evidence/publish-v0.11.0-2026-12-07.log`、`docs/evidence/crates-io-v0.11.0-2026-12-07.log`、`docs/evidence/github-release-v0.11.0-2026-12-07.log`、`docs/evidence/downstream-consumer-v0.11.0-2026-12-07.log`、`docs/evidence/docsrs-v0.11.0-2026-12-07.log`、`docs/evidence/release-readiness-v0.11.0-2026-12-07.log` |
 | 打包检查 | **12/12 crate 可打包（2026-12-06 当前树复跑）**；`y901-extras` 19 files / 195.3 KiB（压缩 60.6 KiB） | `docs/evidence/packaging-m5a-2026-12-06.log` |
@@ -97,6 +99,7 @@
 | GitHub CI（2026-12-07） | **发布提交 `923b917` 的运行 `47808493716` 全绿（11/11 job）**；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 证据，本机严格门禁为 `GATE OK`。 | [CI run](https://github.com/901548/y901/actions/runs/47808493716)、[发布提交 CI 证据](evidence/ci-923b917-2026-12-07.log) |
 | GitHub CI（2026-12-08，0.13 M4） | **`0c7c97f` 的运行 `47978202142` 全绿（11/11 job）**：Windows gate 使用 `-SkipGpu -WebSmoke`，覆盖 workbench fmt/tests/clippy/wasm check 与严格 Web smoke；Linux job 的 `Reference app workbench` 步骤单独执行 workbench tests/clippy。托管 Windows runner 无硬件 GPU，因此仍以本机 `GATE OK` 作为 GPU 证据。 | [CI run](https://github.com/901548/y901/actions/runs/47978202142)、[CI 证据](evidence/ci-0c7c97f-2026-12-08.log) |
 | GitHub CI（2026-12-08，CommandPalette ARIA） | **`34213a9` 的运行 `47985615631` 全绿（11/11 job）**：`web ARIA mirror` job 的 wasm32 + `a11y` 检查通过；Windows gate 覆盖 CommandPalette ARIA 单测、严格 Web smoke 与 workbench Web ARIA DOM 断言；Linux job 的 workbench 步骤通过。托管 runner 的 Windows gate 仍为 `-SkipGpu`，硬件 GPU 证据以本机 `GATE OK` 为准。 | [CI run](https://github.com/901548/y901/actions/runs/47985615631)、[CI 证据](evidence/ci-34213a9-2026-12-08.log) |
+| 本机严格门禁（2026-12-08，Win32 标题回归工作树） | **`GATE OK`**：未传 `-SkipGpu`，`shaped_d3d` 实际通过；`-WebSmoke` 真实 Chrome、模板生命周期与 `-A11ySmoke` 的 Win32 UIA 9/9 全过；2287/101/269，clippy 0 warning，audit 0 vulnerabilities。工作树未提交，不是发布证据。 | [门禁日志](evidence/gate-4db9b22-caption-2026-12-08.log) |
 
 > **0.12.0 发布完成（2026-12-07）**：crates.io 12/12、docs.rs 12/12、独立
 > consumer 与 GitHub Release 均已验证；发布提交 CI `47808493716` 全绿。
@@ -112,9 +115,9 @@
 > 发布记录见 [CRATES_IO.md](CRATES_IO.md)，最终说明见
 > [RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md)。
 
-> **计数口径**：Windows 当前为 **0.13 M4 + ARIA 工作树（`HEAD=7f0679b`，
-> 工作树未提交）** 2286/101/269（include-ignored 2387，
-> inventory 232/2378）；Linux 最新全量为 M3 干净树 `894507f`
+> **计数口径**：Windows 当前为 **0.13 M4 + ARIA + Win32 标题回归工作树
+> （`HEAD=4db9b22`，工作树未提交）** 2287/101/269（include-ignored 2388，
+> inventory 232/2379）；Linux 最新全量为 M3 干净树 `894507f`
 > 2204/44/269（15/15、`SKIP_COUNT=0`）。M4 Linux 只做了三窗口 Xvfb 参考应用
 > 验收，不能与 Linux 全量计数混写；Web 完整 smoke 已在 M4 工作树 PASS。
 > 0.12.0 历史冻结快照为 Windows **2165 passed / 97 ignored / 266 targets**、

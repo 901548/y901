@@ -1,0 +1,67 @@
+# Y901 full local gate — Win32 caption + workbench walkthrough
+# 2026-12-08
+#
+# Host: Windows 11 家庭版 中文版 build 26200；125% DPI；交互桌面
+# HEAD: 4db9b224e7e5b425b3746248bf9b4dbf89878124
+# Worktree: dirty（标题栏修复、文档与走查证据尚未提交；非发布证据）
+# Command: pwsh -NoProfile -File scripts/gate.ps1 -WebSmoke -A11ySmoke
+# Env: CARGO_TARGET_DIR=F:\Y901\target; TEMP=TMP=F:\Y901\target\tmp
+# GPU: 未传 -SkipGpu；D3D 探针实际运行
+# Result: GATE OK / exit 0
+
+[gate] ok: rustc 1.92.0 (ded5c06cf 2025-12-08)
+[gate] ok: fmt clean
+[gate] ok: script encodings safe
+[gate] passed=2287 failed=0 baseline=2287
+[gate] ok: 2287 tests (>= baseline 2287), 0 failed
+[inv] ok: 232 binaries match test-inventory.txt (parse check: sum=2379 == listed=2379)
+[gate] ok: test inventory matches
+[gate] ok: every SKIP print also records the marker file
+[gate] ok: gate guardrails self-tested
+[gate] ok: markdown links resolve
+[gate] ok: crate README links are absolute
+[gate] ok: exit 0, 0 warnings
+[gate] ok: workbench running=9 passed=9 ignored=0
+[gate] ok: workbench fmt / tests / clippy
+[gate] ok: y901-backend-win32 --lib (shaping) running=175 passed=173 ignored=2
+[gate] ok: text_m1_matrix running=13 passed=13 ignored=0
+[gate] ok: shaped_text_label running=2 passed=2 ignored=0
+[gate] ok: shaped_text_input running=1 passed=1 ignored=0
+[gate] ok: shaped_text_area running=1 passed=1 ignored=0
+[gate] ok: shaped_bidi_controls running=9 passed=9 ignored=0
+[gate] ok: forced_soft_fallback running=1 passed=1 ignored=0
+[gate] ok: shaped_d3d running=1 passed=1 ignored=0
+[gate] ok: shaping check, Win32 unit/forced-soft/D3D, shell/widgets shaped matrix pass
+[gate] ok: app_demo_pixels running=1 passed=1 ignored=0
+[gate] ok: hash matches committed baseline
+[gate] ok: wasm32 workspace --all-targets check
+[gate] ok: workbench wasm32 check
+[gate] ok: wasm32 test code compiles (backend-web --tests --no-run)
+[gate] ok: wasm release artefact 508,827 B (budget 1,048,576 B)
+[gate] ok: strict Web smoke passed
+[gate] ok: template lifecycle smoke passed
+[a11y-smoke] PASS: native_popup_window_geometry_input_focus_and_cleanup (2s)
+[a11y-smoke] PASS: native_popup_a11y_independent_root_and_action_roundtrip (1s)
+[a11y-smoke] PASS: native_popup_a11y_mount_failure_keeps_native_surface (1s)
+[a11y-smoke] PASS: native_popup_a11y_bounds_are_surface_local (1s)
+[a11y-smoke] PASS: native_popup_three_layers_z_order_focus_ime_and_incremental_close (1s)
+[a11y-smoke] PASS: native_popup_keyboard_focus_and_ime_route_to_owner (1s)
+[a11y-smoke] PASS: native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready (1s)
+[a11y-smoke] PASS: native_popup_external_destroy_rebuilds_at_most_once_then_falls_back (1s)
+[a11y-smoke] PASS: native_popup_external_destroy_rebuilds_only_the_lost_layer_once (1s)
+[a11y-smoke] SUMMARY passed=9 failed=0 selected=9
+[gate] ok: Win32 native popup A11y smoke passed
+[gate] ok: 0 missing docs
+[gate] ok: rustdoc clean
+[version] ok: workspace/crates/template/lock 版本一致（0.13.0）
+[arch] ok: 12 crates, 41 internal production edges match the block policy
+[gate] ok: doc numbers in sync (dev: unbound evidence allowed)
+[mutate] ok: 15 条变异全部被抓到，且干净状态下不误报
+[gate] ok: doc-number checker catches injected drift
+[gate] ok: 0 vulnerabilities
+
+[gate] WARN: 本次改动含平台代码，Windows 绿灯不代表 Linux 能编：
+  - crates/y901-backend-win32/src/window.rs
+
+GATE OK
+GATE_EXIT_CODE=0

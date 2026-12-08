@@ -865,4 +865,8 @@
 #   default cargo test --workspace
 #     passed 2286, failed 0, ignored 101 / 269 targets
 #   (+1: new listbox/dialog/accesskit hierarchy integration test)
-2286
+# Measured at 2026-12-08 (Win32 caption regression):
+#   default cargo test --workspace
+#     passed 2287, failed 0, ignored 101 / 269 targets
+#   (+1: WM_NCCREATE default title regression)
+2287

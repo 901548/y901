@@ -1312,7 +1312,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 stack.borrow_mut().push((hwnd, lifecycle));
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, hwnd as isize);
-            1
+            // WM_NCCREATE 的默认处理会把 CREATESTRUCTW.lpszName 写进窗口标题。
+            // 直接返回 1 会跳过它，导致任务栏/标题栏标题为空。
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
             let w = (lparam as u32) & 0xFFFF;
@@ -4177,6 +4179,32 @@ mod key_filter_tests {
         assert_eq!(duplicate_char_for_vk(0x09), Some('\t'));
         assert_eq!(duplicate_char_for_vk(0x20), Some(' '));
         assert_eq!(duplicate_char_for_vk(0x41), None);
+    }
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::{Options, Window};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+
+    #[test]
+    fn window_caption_uses_options_title() {
+        let options = Options::new("Y901 标题回归", 220, 140);
+        let window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+
+        // SAFETY: hwnd 来自仍然存活的 Window；查询只读窗口标题，不转移所有权。
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        assert!(len > 0, "WM_NCCREATE 默认处理丢失后标题长度应为 0");
+
+        let mut buffer = vec![0u16; len as usize + 1];
+        // SAFETY: buffer 容量足够，hwnd 生命周期由 window 保证。
+        let copied = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        assert_eq!(copied, len);
+        assert_eq!(
+            String::from_utf16_lossy(&buffer[..copied as usize]),
+            options.title()
+        );
     }
 }
 
