@@ -288,8 +288,8 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
 Windows 工作区测试运行记录（2026-12-08 M3 轮）为 2269 项通过、101 项忽略（269 个测试目标）。
-Linux 2026-12-08 干净树证据（HEAD=de38732）为 2126 项通过、44 项忽略（269 个测试目标，见
-`docs/evidence/linux-numbers.txt` 与 `docs/evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log`）。
+Linux 2026-12-08 M3 干净树证据（HEAD=894507f）为 2204 项通过、44 项忽略（269 个测试目标，见
+`docs/evidence/linux-numbers.txt` 与 `docs/evidence/cross-platform/linux-verify-2026-12-08.log`）。
 
 绝大多数测试无需窗口/GPU：布局、事件路由、裁剪命中、语义树、`query` 选择器、
 图集打包、revision 语义面哈希都能在 CI 里跑。

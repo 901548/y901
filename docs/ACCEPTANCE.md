@@ -2,7 +2,7 @@
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-08：
 默认测试 **2269 passed / 0 failed / 101 ignored**；包含 ignored 的完整运行 **2370 passed / 0 failed**。
-唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-08 的 **0.13 M2 干净树证据（HEAD=de38732，WORKTREE_DIRTY=0）**：2126 passed / 0 failed / 44 ignored / 269 targets；证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
+唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。Linux 行是 2026-12-08 的 **0.13 M3 干净树证据（HEAD=894507f，WORKTREE_DIRTY=0）**：2204 passed / 0 failed / 44 ignored / 269 targets；证据见下方当前日志及 [linux-numbers.txt](evidence/linux-numbers.txt)。
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
 `dlopen` EGL/GLES3 实例化场景与整窗 CPU 回退；Web 的可选 `webgl` 路径不再只是纹理
@@ -158,10 +158,10 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| Linux 默认测试（`xvfb-run cargo test --workspace`，干净树 HEAD=de38732） | **2126 passed / 0 failed / 44 ignored / 269 targets**（WORKTREE_DIRTY=0） |
+| Linux 默认测试（`xvfb-run cargo test --workspace`，M3 干净树 HEAD=894507f） | **2204 passed / 0 failed / 44 ignored / 269 targets**（WORKTREE_DIRTY=0） |
 | Linux x11 `check --all-targets` | exit 0 |
 | Linux x11 `golden` | 37 passed / 0 failed |
-| Linux `xvfb-run real_window` | 72 passed / 0 failed / 2 ignored（含 XDND 四步链路、Leave 不关窗、FocusIn/FocusOut 与失焦按键状态清零、wheel/side buttons、repeat、TARGETS ATOM、X11 原生弹层独立窗口 / 多层栈 / 指针与键盘抓取 / 鼠标与按键回灌 / 两路抓取冲突退避重试与自动恢复 / 失焦关闭 / 资源清理 / 帧边界 Ungrab+Sync / 丢失 MouseUp 对账）；证据 [linux-verify-2026-12-08-m2-isolation.log](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log) |
+| Linux `xvfb-run real_window` | 72 passed / 0 failed / 2 ignored（含 XDND 四步链路、Leave 不关窗、FocusIn/FocusOut 与失焦按键状态清零、wheel/side buttons、repeat、TARGETS ATOM、X11 原生弹层独立窗口 / 多层栈 / 指针与键盘抓取 / 鼠标与按键回灌 / 两路抓取冲突退避重试与自动恢复 / 失焦关闭 / 资源清理 / 帧边界 Ungrab+Sync / 丢失 MouseUp 对账）；证据 [linux-verify-2026-12-08.log](evidence/cross-platform/linux-verify-2026-12-08.log) |
 | Linux X11 原生弹层专项 | 独立 `override-redirect` 窗口，`TranslateCoordinates` 位置无漂移，打开后同时持有 `GrabPointer` 与 `GrabKeyboard`；弹层内外 ButtonPress/Release 坐标回灌正确，合成 `KeyPress('a')` / `KeyRelease('a')` 回灌为主窗口 `KeyDown` / `KeyUp`，按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；任一路抓取冲突时继续显示并跳过对应全局抓取，按 100ms→2s 退避重试，外部释放后两路自动恢复，主窗口失焦关闭，关闭后两路抓取释放且窗口资源清理；证据 [linux-x11-native-popup-keyboard-2026-12-04.log](evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log)、[linux-x11-native-popup-grab-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log)、[linux-verify-focus-key-reset-2026-12-04.log](evidence/cross-platform/linux-verify-focus-key-reset-2026-12-04.log) |
 | Linux X11 GPU 场景 | `gpu_scene_x11` **4 passed / 0 failed**（弹层合入后复验）、`protocol_and_resize` **10 passed / 0 failed**；llvmpipe + Xvfb 下覆盖多纹理批次、真实提交到达 X server、连续重建 5 个窗口与双窗口像素隔离；GPU 证据 [linux-x11-native-popup-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-gpu-2026-12-03.log)，`protocol/resize` 见 [linux-x11-tree-aria-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-tree-aria-gpu-2026-12-03.log) |
 | X11 IBus InputContext 显式销毁 | 真实 IBus 1.5.26 + libpinyin + Xvfb：两个独立弹层 context 各自获得不同对象路径，FocusIn / FocusOut 后通过 `org.freedesktop.IBus.Service.Destroy` 显式销毁；真实 IBus 定向 **1/1**、X11 lib **156/156**、真实 X11 弹层 IME **8/8**、完整 `real_window` **72 passed / 2 ignored**、clippy `-D warnings` 通过。证据 [linux-ibus-destroy-2026-12-06.log](evidence/linux-ibus-destroy-2026-12-06.log)、[完整 real_window](evidence/cross-platform/linux-x11-real-window-ibus-destroy-2026-12-06.log) | <!-- counts-exempt -->
@@ -180,7 +180,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 > 用例 + 1 条 doctest）。
 > 更早的首次 1031（Web ARIA 接线前）见 git 历史与本文件旧版本。
 
-> Linux 当前机器证据：[`linux-verify-2026-12-08-m2-isolation.log`](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)；该日志带 `HEAD=de38732` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`。这是 0.13 M2 隔离验收的干净树证据。上一轮 0.12.0 发布证据为 [`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)。更早记录均为历史对照：
+> Linux 当前机器证据：[`linux-verify-2026-12-08.log`](evidence/cross-platform/linux-verify-2026-12-08.log)；该日志带 `HEAD=894507f` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`。这是 0.13 M3 的干净树证据。上一轮 M2 证据为 [`linux-verify-2026-12-08-m2-isolation.log`](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)，0.12.0 发布证据为 [`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)。更早记录均为历史对照：
 > 上一轮 [`linux-verify-form-field-nested-2026-12-04.log`](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)、
 > 上一轮 [`linux-verify-disabled-controls-2026-12-04.log`](evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log)、
 > 上一轮 [`linux-verify-slider-input-2026-12-04.log`](evidence/cross-platform/linux-verify-slider-input-2026-12-04.log)、
@@ -222,8 +222,9 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | Web unsupported | [x] 已实现 | `WasmRuntime::run_session` 明确返回单 page/canvas unsupported；多个 canvas runtime 不伪装成同一会话。 |
 | `multi_window` 示例代码 | [x] 已改为会话示例（工作树） | 三窗口、偏好窗口、检查器、`Ctrl+N` / `Ctrl+W` / `Ctrl+Q`、`F1` / `F2` 聚焦已落盘。 |
 | `multi_window` 人工验收 | [ ] 待完成 | 需在 Win32/X11 真窗口验证关闭中间窗口、运行期新建/关闭、聚焦与退出否决路径。 |
-| 平台门禁与证据 | [x] 已通过 | Windows 完整门禁 `GATE OK`（2191/101/269，include-ignored 2292，inventory 232/2283）；Linux 15/15 步 `EXIT_0`、`SKIP_COUNT=0`（2126/44/269）。两份干净树证据均绑定代码候选 `de38732` / `WORKTREE_DIRTY=0`；证据 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-08-m2-isolation.log](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。 |
-| M3 Windows 门禁（2026-12-08，候选 `9c3435d`） | [x] 已通过 | 默认 **2269 passed / 0 failed / 101 ignored / 269 targets**，`--include-ignored` **2370 passed / 0 failed**；inventory **232 binaries / 2361 tests**。证据绑定 `HEAD=9c3435d` / `WORKTREE_DIRTY=0`。Linux/Web 复测仍待补，不能把本行当作三平台 M3 结论。 |
+| 平台门禁与证据（0.13 M2 历史） | [x] 已通过 | Windows 完整门禁 `GATE OK`（2191/101/269，include-ignored 2292，inventory 232/2283）；Linux 15/15 步 `EXIT_0`、`SKIP_COUNT=0`（2126/44/269）。两份干净树证据均绑定代码候选 `de38732` / `WORKTREE_DIRTY=0`；证据 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-08-m2-isolation.log](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。 |
+| M3 Windows 门禁（2026-12-08，候选 `9c3435d`） | [x] 已通过 | 默认 **2269 passed / 0 failed / 101 ignored / 269 targets**，`--include-ignored` **2370 passed / 0 failed**；inventory **232 binaries / 2361 tests**。证据绑定 `HEAD=9c3435d` / `WORKTREE_DIRTY=0`。 | <!-- counts-exempt -->
+| M3 Linux 门禁（2026-12-08，候选 `894507f`） | [x] 已通过 | 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，默认 **2204 passed / 0 failed / 44 ignored / 269 targets**。证据绑定 `HEAD=894507f` / `WORKTREE_DIRTY=0`。Web 复测仍待补。 |
 
 ## 2026-12-06 验收增量
 

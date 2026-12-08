@@ -12,8 +12,8 @@
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
 - **测试记录（0.13 M2 干净树候选，历史）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
-- **测试记录（0.13 M3 默认轮，当前）**: Windows `passed=2269` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2370` / `failed=0`；较 M2 净增 78 条（CommandPalette 15、Toast 18、DatePicker 23、可编辑 Table 22）。Windows 证据已绑定候选 `9c3435d` / `WORKTREE_DIRTY=0`；Linux 复测待补，最近干净树仍为 M2 的 `passed=2126` / `ignored=44` / `targets=269`。
-- **M3 产品组件（2026-12-08，工作树）**: `CommandPalette`、`ToastQueue`、`DatePicker` 和可编辑 `Table` 已加入 `y901-widgets`，并从根级与 `y901::prelude` 导出；综合示例 `cargo run -p y901-shell --example product_components` 实际串联四者。聚焦测试：CommandPalette 15、Toast 18、DatePicker 23、Table 60 全通过。DatePicker 改为按需 Tick；Toast 空队列不再拦截底层点击。完整干净树门禁、Linux/Web 复测和 M3 提交尚未完成；已知边界见下方“续一百六十八”。
+- **测试记录（0.13 M3 默认轮，当前）**: Windows `passed=2269` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2370` / `failed=0`；较 M2 净增 78 条（CommandPalette 15、Toast 18、DatePicker 23、可编辑 Table 22）。Windows 证据绑定候选 `9c3435d` / `WORKTREE_DIRTY=0`；Linux 证据绑定 `894507f` / `WORKTREE_DIRTY=0`，`passed=2204` / `ignored=44` / `targets=269`，15/15 步全 `EXIT_0`、`SKIP_COUNT=0`。
+- **M3 产品组件（2026-12-08，候选 `9c3435d`）**: `CommandPalette`、`ToastQueue`、`DatePicker` 和可编辑 `Table` 已加入 `y901-widgets`，并从根级与 `y901::prelude` 导出；综合示例 `cargo run -p y901-shell --example product_components` 实际串联四者。聚焦测试：CommandPalette 15、Toast 18、DatePicker 23、Table 60 全通过。DatePicker 改为按需 Tick；Toast 空队列不再拦截底层点击。Windows/Linux 干净树门禁均已通过，Web 复测待补；已知边界见下方“续一百六十八”。
 - **inventory**: **232 binaries / 2361 tests**（sum=2361 == listed=2361）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
@@ -60,8 +60,7 @@
 - **已知边界**：`ToastQueue` 多卡片间隙仍落在并集包围盒内；程序化
   `Table::commit_cell_edit()` 不发命令；Tab 提交后只移动活动格、不自动进入编辑；
   过滤隐藏正在编辑行时 Tab 无法推导下一可见格；未实现双击进入编辑；窄列错误
-  文字可能被裁剪。Windows 干净树默认轮与 include-ignored 已通过；Linux/Web
-  复测尚未执行。
+  文字可能被裁剪。Windows 与 Linux 干净树门禁均已通过；Web 复测尚未执行。
 
 ## 2026-12-08（续一百六十七）：0.13 M2 X11 grab 与 Win32 焦点/IME/DPI 隔离（候选 `de38732`）
 
@@ -92,8 +91,8 @@
   2283 tests**。证据 [numbers.txt](evidence/numbers.txt)、
   [test-inventory.txt](evidence/test-inventory.txt)。
 - **Linux 全量验收**：WSL2 + Xvfb + llvmpipe 在干净树候选 `de38732`
-  上跑完 15/15 步 `EXIT_0`、`SKIP_COUNT=0`；Linux workspace **2126 passed /
-  44 ignored / 269 targets**，`real_window` **72+2 ignored**，
+  上跑完 15/15 步 `EXIT_0`、`SKIP_COUNT=0`；Linux workspace **2126 passed / <!-- counts-exempt -->
+  44 ignored / 269 targets**，`real_window` **72+2 ignored**，<!-- counts-exempt -->
   `session_runtime --ignored` **3/0**。证据
   [linux-numbers.txt](evidence/linux-numbers.txt)、
   [linux-verify-2026-12-08-m2-isolation.log](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
