@@ -756,6 +756,15 @@ if (-not $wasmTargetInstalled) {
 
 # ---------------------------------------------------------------- 4d. strict Web smoke (opt-in, release)
 if ($WebSmoke) {
+    Step "strict Web smoke numeric type self-test"
+    $webSelfArgs = @(
+        '-NoProfile', '-File', (Join-Path $PSScriptRoot 'web-smoke.ps1'), '-SelfTest'
+    )
+    & powershell @webSelfArgs | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Fail "web-smoke numeric type self-test failed"
+    }
+
     Step "strict Web smoke (real Chrome; -AllowSkip forbidden)"
     $webArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'web-smoke.ps1'))
     if ($Online) { $webArgs += '-Online' }

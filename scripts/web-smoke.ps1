@@ -113,12 +113,57 @@ param(
     [switch]$KeepServer,
     [switch]$AllowSoftwareWebgl,
     [switch]$AllowSkip,
+    [switch]$SelfTest,
     # 默认离线；仅显式 -Online 时去掉 cargo --offline。
     [switch]$Online
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+# Windows PowerShell 5.1 的 ConvertFrom-Json 会把高精度小数解析成 Decimal，
+# PowerShell 7 则解析成 Double。两者都是合法 JSON 数字，不能只认其中一种。
+function Test-Y901JsonNumber {
+    param([object]$Value)
+    return $Value -is [byte] -or $Value -is [sbyte] -or
+        $Value -is [int16] -or $Value -is [uint16] -or
+        $Value -is [int] -or $Value -is [uint32] -or
+        $Value -is [long] -or $Value -is [uint64] -or
+        $Value -is [single] -or $Value -is [double] -or
+        $Value -is [decimal]
+}
+
+if ($SelfTest) {
+    $cases = @(
+        @{ Name = 'int'; Value = [int]7900; Want = $true },
+        @{ Name = 'long'; Value = [long]7900; Want = $true },
+        @{ Name = 'double'; Value = [double]7900.000000000001; Want = $true },
+        @{ Name = 'decimal'; Value = [decimal]7900.000000000001; Want = $true },
+        @{ Name = 'single'; Value = [single]7900.5; Want = $true },
+        @{ Name = 'string'; Value = '7900'; Want = $false },
+        @{ Name = 'null'; Value = $null; Want = $false },
+        @{ Name = 'bool'; Value = $true; Want = $false }
+    )
+    $bad = @()
+    foreach ($case in $cases) {
+        $got = Test-Y901JsonNumber $case.Value
+        if ($got -ne $case.Want) {
+            $bad += "$($case.Name): want $($case.Want) got $got"
+        }
+    }
+    $parsed = '{"total_frame":7900.000000000001}' | ConvertFrom-Json
+    if (-not (Test-Y901JsonNumber $parsed.total_frame)) {
+        $bad += "ConvertFrom-Json: $($parsed.total_frame.GetType().FullName)"
+    }
+    if ($bad.Count -gt 0) {
+        Write-Output "[web-smoke] SELFTEST FAIL: $($bad -join '; ')"
+        exit 1
+    }
+    Write-Output ("[web-smoke] SELFTEST PASS ($($PSVersionTable.PSVersion), " +
+        "ConvertFrom-Json -> $($parsed.total_frame.GetType().Name))")
+    exit 0
+}
+
 $cargoOffline = if ($Online) { @() } else { @('--offline') }
 $cargoTargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
     Join-Path $root 'target'
@@ -3473,8 +3518,7 @@ try {
             $debugProblem = "调试快照没有语义树节点：$($debugSnap.nodeCount)"
         } elseif (-not [bool]$debugSnap.statsEnabled -or -not [bool]$debugSnap.statsAvailable) {
             $debugProblem = '调试页没有交付按需帧统计'
-        } elseif (-not ($debugSnap.totalFrameUs -is [double] -or $debugSnap.totalFrameUs -is [int] -or
-            $debugSnap.totalFrameUs -is [long])) {
+        } elseif (-not (Test-Y901JsonNumber $debugSnap.totalFrameUs)) {
             $debugProblem = "缺少 total_frame 阶段：$($debugSnap.totalFrameUs)"
         } elseif ([int]$debugSnap.frameSequence -le 0) {
             $debugProblem = "帧序号没有推进：$($debugSnap.frameSequence)"
