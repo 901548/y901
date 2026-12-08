@@ -1,10 +1,11 @@
 # Y901 0.13 开发路线图
 
 > 状态：M0–M4 的功能与参考应用自动/本机可执行验收已完成，0.13.0 干净树发布
-> 证据已齐（2026-12-08，修订 2）。代码候选为 `9f76037`（修复 CI 暴露的
-> PowerShell 5.1 `Decimal` 数字解析问题）；Windows 门禁/数字、Linux、
-> 性能、打包、Web 预算、semver-checks 与在线 advisory 检查分别绑定
-> `d3f5426` / `d0594ca` / `ca1b885` / `569ad30`，全部 `WORKTREE_DIRTY=0`。
+> 证据已齐（2026-12-08，修订 3）。代码候选为 `543cb2f`（含 CI 暴露的
+> PowerShell 5.1 `Decimal` 修复、NVDA 滑杆动态步进修复与 release 门禁顺序
+> 修复）；Windows 数字/门禁、Linux、性能、打包、Web 预算、semver-checks 与
+> 在线 advisory 检查分别绑定 `543cb2f` / `8b67733` / `cf800c0` / `4010784` /
+> `519b247` / `4c556de`，全部 `WORKTREE_DIRTY=0`。
 > 工作区版本为 `0.13.0`、MSRV 为 Rust `1.92`。
 > Windows 三窗口视觉/交互走查已完成（截图 + 合成输入，修掉 Win32 标题栏空白）；
 > 真实输入法/物理跨显示器/真人读屏仍为手工项。**`v0.13.0` 本地 annotated

@@ -287,10 +287,10 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-08 0.13.0 发布候选干净树，代码候选 `9f76037`，
-`numbers.txt` 绑定 `HEAD=d3f5426` / `WORKTREE_DIRTY=0`）为 2305 项通过、101 项忽略（269 个测试目标）。
+Windows 工作区测试运行记录（2026-12-08 0.13.0 发布候选干净树，代码候选 `543cb2f`，
+`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`）为 2305 项通过、101 项忽略（269 个测试目标）。
 inventory 为 232 binaries / 2397 tests。<!-- counts-exempt -->
-Linux 2026-12-08 发布候选干净树证据（HEAD=d0594ca，WORKTREE_DIRTY=0）为 2230 项通过、44 项忽略
+Linux 2026-12-08 发布候选干净树证据（HEAD=cf800c0，WORKTREE_DIRTY=0）为 2230 项通过、44 项忽略
 （269 个测试目标，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，见 `docs/evidence/linux-numbers.txt` 与
 `docs/evidence/cross-platform/linux-verify-2026-12-08.log`）；M3 干净树 894507f 的
 2204/44/269 是历史快照。

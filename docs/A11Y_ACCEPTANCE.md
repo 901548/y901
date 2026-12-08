@@ -43,6 +43,13 @@
 > 的换行会被 Chrome 折叠为空格，完整正文仍以原生代理为准。证据
 > [`evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log`](evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
 >
+> **2026-12-08 更新：0.13.0 NVDA 音频/ASR 复验通过。** 真实 NVDA 2026.2 +
+> OneCore `MSTTS_V110_zhCN_HuihuiM` 驱动 `a11y_demo`，默认 Realtek 扬声器
+> WASAPI 回环录制 118 s，`non_silent=True`；滑杆按 UIA `SmallChange=0.01`
+> 动态验收 `0.75→0.76`，数值框 `42→43→44`，树节点 `配置→网络`，末行
+> `NVDA_AUDIO_SMOKE_OK`。WAV sha256 见证据日志。
+> 证据：[`evidence/cross-platform/a11y-nvda-audio-windows-2026-12-08.log`](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-08.log)。
+>
 > **2026-12-01 更新：UIA 动作与 NVDA 语音事件已机器取证。**
 >
 > - UIA 动作 smoke 在 `a11y_demo` 上验证：焦点进入按钮后树仍为 39 个后代；
