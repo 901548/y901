@@ -12,6 +12,14 @@
 //! [`Toast::action`] 配置的命令优先于队列级命令，但使用相同参数；命令在
 //! 通知被移除之前发出。超时过期只移除通知，不额外发命令。
 //!
+//! 队列存在可见按钮时可进入 Tab 焦点顺序：默认选中最新的可操作通知的
+//! 第一个按钮（关闭优先，其次动作）。焦点在队列上时：
+//! - 左右键在当前通知的“关闭 / 动作”按钮间移动；
+//! - 上下键在当前可见通知间移动，并尽量保留按钮类型；
+//! - Enter / Space 激活当前按钮；
+//! - Delete / Escape 关闭当前通知；
+//! - Tab / Shift+Tab 不拦截，继续走框架焦点遍历。
+//!
 //! 测试可通过 [`ToastQueue::expire_at`] 注入时间点，不依赖 sleep。
 
 use std::ops::Range;
@@ -19,9 +27,9 @@ use std::time::Duration;
 
 use web_time::Instant;
 use y901_ui::{
-    wrap, Color, Command, Constraints, Cursor, EventCtx, EventResult, FlexItem, Json, LiveRegion,
-    NodeInfo, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent,
-    Widget,
+    wrap, Color, Command, Constraints, Cursor, EventCtx, EventResult, FlexItem, Json, Key,
+    LiveRegion, NodeInfo, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics,
+    TextStyle, UiEvent, Widget,
 };
 
 /// 默认自动过期时间。
@@ -247,10 +255,16 @@ struct ToastLayout {
     text_y: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonHit {
     Dismiss,
     Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToastSelection {
+    toast: ToastId,
+    button: ButtonHit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,7 +276,7 @@ enum VirtualPart {
 
 /// 一个带超时、动作与实时区域语义的通知队列。
 ///
-/// 容器本身不可聚焦，通知出现不会抢走键盘焦点。
+/// 容器在存在可见关闭/动作按钮时可聚焦；通知出现不会抢走键盘焦点。
 pub struct ToastQueue {
     id: String,
     items: Vec<Toast>,
@@ -275,6 +289,10 @@ pub struct ToastQueue {
     /// 当前可见卡片的并集；无可见卡片时为 [`Rect::ZERO`]。
     rect: Rect,
     scale: f32,
+    /// 框架焦点是否落在队列上；只由 `Focus(bool)` 更新。
+    focused: bool,
+    /// 键盘当前选中的虚拟按钮。
+    selection: Option<ToastSelection>,
 }
 
 impl ToastQueue {
@@ -290,6 +308,8 @@ impl ToastQueue {
             area: Rect::ZERO,
             rect: Rect::ZERO,
             scale: 1.0,
+            focused: false,
+            selection: None,
         }
     }
 
@@ -306,6 +326,7 @@ impl ToastQueue {
     pub fn max_visible(mut self, max_visible: usize) -> Self {
         self.max_visible = max_visible;
         self.refresh_hit_rect();
+        self.ensure_selection();
         self
     }
 
@@ -337,6 +358,7 @@ impl ToastQueue {
         self.items.push(toast);
         self.layouts.push(ToastLayout::default());
         self.enforce_queue_limit();
+        self.ensure_selection();
         id
     }
 
@@ -353,6 +375,7 @@ impl ToastQueue {
         self.items.clear();
         self.layouts.clear();
         self.rect = Rect::ZERO;
+        self.selection = None;
     }
 
     /// 保留的通知总数，包含因 `max_visible` 未显示的项。
@@ -409,11 +432,20 @@ impl ToastQueue {
         if index >= self.items.len() {
             return None;
         }
+        let removed_selected = self.selection.as_ref().is_some_and(|selection| {
+            self.items
+                .get(index)
+                .is_some_and(|toast| toast.id == selection.toast)
+        });
         if index < self.layouts.len() {
             self.layouts.remove(index);
         }
         let removed = self.items.remove(index);
+        if removed_selected {
+            self.selection = None;
+        }
         self.refresh_hit_rect();
+        self.ensure_selection();
         Some(removed)
     }
 
@@ -505,12 +537,14 @@ impl ToastQueue {
             .resize_with(self.items.len(), ToastLayout::default);
         self.rect = Rect::ZERO;
         if self.area.is_empty() || self.items.is_empty() {
+            self.ensure_selection();
             return;
         }
         self.scale = safe_scale(metrics.scale());
         let margin = MARGIN * self.scale;
         let width = (CARD_W * self.scale).min((self.area.w - margin * 2.0).max(0.0));
         if width <= 0.0 {
+            self.ensure_selection();
             return;
         }
         let x = self.area.right() - margin - width;
@@ -524,6 +558,7 @@ impl ToastQueue {
             bottom = self.layouts[index].card.y - GAP * self.scale;
         }
         self.refresh_hit_rect();
+        self.ensure_selection();
     }
 
     fn virtual_parts(&self, target: &str) -> Option<(usize, VirtualPart)> {
@@ -540,6 +575,238 @@ impl ToastQueue {
             }
         }
         None
+    }
+
+    fn button_rect(&self, index: usize, button: ButtonHit) -> Option<Rect> {
+        let layout = self.layouts.get(index)?;
+        if layout.card.is_empty() {
+            return None;
+        }
+        match button {
+            ButtonHit::Dismiss => layout.dismiss,
+            ButtonHit::Action => layout.action,
+        }
+    }
+
+    fn first_visible_button(&self, index: usize) -> Option<ButtonHit> {
+        if self.button_rect(index, ButtonHit::Dismiss).is_some() {
+            Some(ButtonHit::Dismiss)
+        } else if self.button_rect(index, ButtonHit::Action).is_some() {
+            Some(ButtonHit::Action)
+        } else {
+            None
+        }
+    }
+
+    fn button_in_preferred_order(&self, index: usize, preferred: ButtonHit) -> Option<ButtonHit> {
+        if self.button_rect(index, preferred).is_some() {
+            Some(preferred)
+        } else {
+            self.first_visible_button(index)
+        }
+    }
+
+    fn has_visible_button(&self) -> bool {
+        self.visible_range()
+            .any(|index| self.first_visible_button(index).is_some())
+    }
+
+    fn virtual_button_id(&self, index: usize, button: ButtonHit) -> Option<String> {
+        let toast = self.items.get(index)?;
+        let suffix = match button {
+            ButtonHit::Dismiss => "dismiss",
+            ButtonHit::Action => "action",
+        };
+        Some(format!("{}#toast-{}#{}", self.id, toast.id, suffix))
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let selection = self.selection.as_ref()?;
+        let index = self
+            .items
+            .iter()
+            .position(|toast| toast.id == selection.toast)?;
+        self.button_rect(index, selection.button)?;
+        Some(index)
+    }
+
+    fn selected_virtual_button_id(&self) -> Option<String> {
+        if !self.focused {
+            return None;
+        }
+        let index = self.selected_index()?;
+        let button = self.selection.as_ref()?.button;
+        self.virtual_button_id(index, button)
+    }
+
+    fn focused_button_rect(&self) -> Option<Rect> {
+        if !self.focused {
+            return None;
+        }
+        let index = self.selected_index()?;
+        let button = self.selection.as_ref()?.button;
+        self.button_rect(index, button)
+    }
+
+    fn default_selection(&self) -> Option<ToastSelection> {
+        for index in self.visible_range().rev() {
+            let Some(button) = self.first_visible_button(index) else {
+                continue;
+            };
+            let Some(toast) = self.items.get(index) else {
+                continue;
+            };
+            return Some(ToastSelection {
+                toast: toast.id.clone(),
+                button,
+            });
+        }
+        None
+    }
+
+    fn ensure_selection(&mut self) {
+        if !self.focused {
+            return;
+        }
+        if let Some(selection) = self.selection.clone() {
+            if let Some(index) = self
+                .items
+                .iter()
+                .position(|toast| toast.id == selection.toast)
+            {
+                if self.button_rect(index, selection.button).is_some() {
+                    return;
+                }
+                if let Some(button) = self.first_visible_button(index) {
+                    self.selection = Some(ToastSelection {
+                        toast: selection.toast,
+                        button,
+                    });
+                    return;
+                }
+            }
+        }
+        self.selection = self.default_selection();
+    }
+
+    fn move_button(&mut self, forward: bool) -> bool {
+        self.ensure_selection();
+        let Some(index) = self.selected_index() else {
+            return false;
+        };
+        let Some(selection) = self.selection.as_ref() else {
+            return false;
+        };
+        let has_dismiss = self.button_rect(index, ButtonHit::Dismiss).is_some();
+        let has_action = self.button_rect(index, ButtonHit::Action).is_some();
+        if !has_dismiss || !has_action {
+            return false;
+        }
+        let next = match (selection.button, forward) {
+            (ButtonHit::Dismiss, true) => ButtonHit::Action,
+            (ButtonHit::Action, false) => ButtonHit::Dismiss,
+            _ => return false,
+        };
+        let Some(toast) = self.items.get(index) else {
+            return false;
+        };
+        self.selection = Some(ToastSelection {
+            toast: toast.id.clone(),
+            button: next,
+        });
+        true
+    }
+
+    fn move_toast(&mut self, delta: isize) -> bool {
+        self.ensure_selection();
+        let Some(index) = self.selected_index() else {
+            return false;
+        };
+        let Some(selection) = self.selection.as_ref() else {
+            return false;
+        };
+        let preferred = selection.button;
+        let range = self.visible_range();
+        let mut next = index as isize + delta;
+        while next >= range.start as isize && next < range.end as isize {
+            let next_index = next as usize;
+            if let Some(button) = self.button_in_preferred_order(next_index, preferred) {
+                let Some(toast) = self.items.get(next_index) else {
+                    return false;
+                };
+                self.selection = Some(ToastSelection {
+                    toast: toast.id.clone(),
+                    button,
+                });
+                return true;
+            }
+            next += delta;
+        }
+        false
+    }
+
+    fn activate_selected(&mut self, ctx: &mut EventCtx) -> EventResult {
+        self.ensure_selection();
+        let Some(index) = self.selected_index() else {
+            return EventResult::Ignored;
+        };
+        let Some(button) = self.selection.as_ref().map(|selection| selection.button) else {
+            return EventResult::Ignored;
+        };
+        let changed = match button {
+            ButtonHit::Dismiss => self.emit_dismiss(ctx, index),
+            ButtonHit::Action => self.emit_action(ctx, index),
+        };
+        if changed {
+            self.ensure_selection();
+            EventResult::Relayout
+        } else {
+            EventResult::Ignored
+        }
+    }
+
+    fn dismiss_selected(&mut self, ctx: &mut EventCtx) -> EventResult {
+        self.ensure_selection();
+        let Some(index) = self.selected_index() else {
+            return EventResult::Ignored;
+        };
+        if self.emit_dismiss(ctx, index) {
+            self.ensure_selection();
+            EventResult::Relayout
+        } else {
+            EventResult::Ignored
+        }
+    }
+
+    fn handle_key(&mut self, ctx: &mut EventCtx, key: Key) -> EventResult {
+        if !self.focused {
+            return EventResult::Ignored;
+        }
+        let moved = match key {
+            Key::Left => self.move_button(false),
+            Key::Right => self.move_button(true),
+            Key::Up => self.move_toast(-1),
+            Key::Down => self.move_toast(1),
+            Key::Enter | Key::Char(' ') => return self.activate_selected(ctx),
+            Key::Delete | Key::Escape => return self.dismiss_selected(ctx),
+            _ => return EventResult::Ignored,
+        };
+        if moved {
+            EventResult::Redraw
+        } else {
+            EventResult::Handled
+        }
+    }
+
+    fn handle_key_repeat(&mut self, ctx: &mut EventCtx, key: Key) -> EventResult {
+        if !self.focused {
+            return EventResult::Ignored;
+        }
+        match key {
+            Key::Left | Key::Right | Key::Up | Key::Down => self.handle_key(ctx, key),
+            Key::Enter | Key::Char(' ') | Key::Delete | Key::Escape => EventResult::Handled,
+            _ => EventResult::Ignored,
+        }
     }
 }
 
@@ -640,7 +907,7 @@ impl Widget for ToastQueue {
     }
 
     fn focusable(&self) -> bool {
-        false
+        self.has_visible_button()
     }
 
     fn flex(&self) -> FlexItem {
@@ -692,6 +959,22 @@ impl Widget for ToastQueue {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         match event {
+            UiEvent::Focus(focused) => {
+                let changed = self.focused != *focused;
+                self.focused = *focused;
+                if *focused {
+                    self.ensure_selection();
+                } else {
+                    self.selection = None;
+                }
+                if changed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::Key { key, .. } => self.handle_key(ctx, *key),
+            UiEvent::KeyRepeat { key, .. } => self.handle_key_repeat(ctx, *key),
             UiEvent::Tick => {
                 if self.expire_at(Instant::now()) {
                     EventResult::Relayout
@@ -755,6 +1038,8 @@ impl Widget for ToastQueue {
         let button_style = TextStyle::fg(button_fg);
         let border = ctx.theme().divider_color();
         let panel_bg = ctx.theme().style(Role::PANEL, State::Hovered).bg;
+        let focus_color = ctx.theme().style(Role::TEXT, State::Focused).fg;
+        let focused_rect = self.focused_button_rect();
 
         ctx.push_clip(self.rect);
         for index in self.visible_range() {
@@ -805,21 +1090,29 @@ impl Widget for ToastQueue {
                     &muted_style,
                 );
             }
+            if let Some(rect) = focused_rect {
+                ctx.stroke_round_rect(rect, focus_color, 2.0 * scale, 5.0 * scale);
+            }
             ctx.pop_clip();
         }
         ctx.pop_clip();
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut semantics = Semantics::default()
             .exposed(true)
             .label("通知")
             .state("count", self.len() as u32)
-            .state("visible", self.visible_count() as u32)
+            .state("visible", self.visible_count() as u32);
+        if let Some(id) = self.selected_virtual_button_id() {
+            semantics = semantics.active_descendant(id);
+        }
+        semantics
     }
 
     fn a11y_virtual_children(&self) -> Vec<NodeInfo> {
         let mut out = Vec::new();
+        let selected = self.selected_virtual_button_id();
         for index in self.visible_range() {
             let Some(toast) = self.items.get(index) else {
                 continue;
@@ -833,21 +1126,25 @@ impl Widget for ToastQueue {
             let alert_id = format!("{}#toast-{}", self.id, toast.id);
             let mut children = Vec::new();
             if let Some(rect) = layout.dismiss {
+                let id = format!("{alert_id}#dismiss");
                 children.push(virtual_button(
-                    format!("{alert_id}#dismiss"),
+                    id.clone(),
                     "关闭",
                     "dismiss",
                     &toast.id,
                     rect,
+                    selected.as_deref() == Some(id.as_str()),
                 ));
             }
             if let (Some(action), Some(rect)) = (toast.action.as_ref(), layout.action) {
+                let id = format!("{alert_id}#action");
                 children.push(virtual_button(
-                    format!("{alert_id}#action"),
+                    id.clone(),
                     action.label(),
                     "action",
                     &toast.id,
                     rect,
+                    selected.as_deref() == Some(id.as_str()),
                 ));
             }
             out.push(NodeInfo {
@@ -895,15 +1192,23 @@ impl Widget for ToastQueue {
     }
 }
 
-fn virtual_button(id: String, label: &str, action: &str, toast: &str, rect: Rect) -> NodeInfo {
+fn virtual_button(
+    id: String,
+    label: &str,
+    action: &str,
+    toast: &str,
+    rect: Rect,
+    focused: bool,
+) -> NodeInfo {
     NodeInfo {
         id,
         role: Role::BUTTON,
         rect,
-        focused: false,
+        focused,
         semantics: Semantics::default()
             .exposed(true)
             .label(label)
+            .focused(focused)
             .action("click")
             .action(action)
             .prop("toast", toast)
@@ -953,6 +1258,105 @@ mod tests {
         let mut tree = UiTree::new(Box::new(root));
         tree.layout(Size::new(640.0, 480.0), &Metrics);
         tree
+    }
+
+    fn key_event(key: Key) -> UiEvent {
+        UiEvent::Key {
+            key,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn keyboard_tree(toasts: Vec<Toast>) -> UiTree {
+        let input = crate::TextInput::new("input");
+        let after = crate::Button::new("after", "After").on_click("after.click", Json::obj());
+        let mut queue = ToastQueue::new("toast");
+        for toast in toasts {
+            queue.push(toast);
+        }
+        let root = y901_ui::Stack::new("root")
+            .push(Box::new(input))
+            .push(Box::new(after))
+            .push(Box::new(queue));
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(640.0, 480.0), &Metrics);
+        assert!(tree.set_focus(Some("input".to_string())).is_ok());
+        tree
+    }
+
+    fn tab_to_toast(tree: &mut UiTree) {
+        assert_eq!(tree.focus(), Some("input"));
+        let _ = tree.dispatch(&key_event(Key::Tab));
+        assert_eq!(tree.focus(), Some("after"));
+        let _ = tree.dispatch(&key_event(Key::Tab));
+        assert_eq!(tree.focus(), Some("toast"));
+    }
+
+    fn assert_keyboard_selection(queue: &ToastQueue, expected: &str) {
+        assert_eq!(
+            queue.semantics().active_descendant.as_deref(),
+            Some(expected),
+            "队列的 active_descendant 应与当前键盘按钮一致"
+        );
+        let mut focused = Vec::new();
+        let mut selected_rect = None;
+        for alert in queue.a11y_virtual_children() {
+            for button in alert.children {
+                assert_eq!(
+                    button.focused, button.semantics.focused,
+                    "虚拟按钮的 focused 字段与语义必须一致"
+                );
+                if button.focused {
+                    focused.push(button.id.clone());
+                    selected_rect = Some(button.rect);
+                }
+            }
+        }
+        assert_eq!(focused, vec![expected.to_string()]);
+        assert_eq!(queue.focused_button_rect(), selected_rect);
+    }
+
+    fn rect_overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    #[derive(Default)]
+    struct FocusRecorder {
+        fills: Vec<(Rect, Color)>,
+    }
+
+    impl TextMetrics for FocusRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for FocusRecorder {
+        fn size(&self) -> Size {
+            Size::new(640.0, 480.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color));
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
     }
 
     fn click(queue: &mut ToastQueue, pos: Pos) -> (EventResult, EventCtx) {
@@ -1191,7 +1595,7 @@ mod tests {
         );
         arrange(&mut queue);
         assert_eq!(queue.role(), Role::PANEL);
-        assert!(!queue.focusable());
+        assert!(queue.focusable());
         let nodes = queue.a11y_virtual_children();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].role, Role::ALERT);
@@ -1266,5 +1670,181 @@ mod tests {
         arrange(&mut queue);
         assert!(queue.layouts[0].dismiss.is_none());
         assert!(queue.a11y_virtual_children()[0].children.is_empty());
+    }
+
+    #[test]
+    fn real_tree_tab_focus_and_keyboard_navigation_track_active_descendant() {
+        let mut tree = keyboard_tree(vec![
+            Toast::new("a")
+                .message("first")
+                .no_timeout()
+                .action_default("Retry"),
+            Toast::new("b")
+                .message("second")
+                .no_timeout()
+                .action_default("Open"),
+        ]);
+
+        tab_to_toast(&mut tree);
+        let queue = tree
+            .node_as_mut::<ToastQueue>("toast")
+            .expect("toast queue");
+        assert!(queue.focused);
+        assert_keyboard_selection(queue, "toast#toast-b#dismiss");
+
+        let _ = tree.dispatch(&key_event(Key::Right));
+        assert_keyboard_selection(
+            tree.node_as_mut::<ToastQueue>("toast")
+                .expect("toast queue"),
+            "toast#toast-b#action",
+        );
+
+        let _ = tree.dispatch(&key_event(Key::Left));
+        assert_keyboard_selection(
+            tree.node_as_mut::<ToastQueue>("toast")
+                .expect("toast queue"),
+            "toast#toast-b#dismiss",
+        );
+
+        let _ = tree.dispatch(&key_event(Key::Up));
+        assert_keyboard_selection(
+            tree.node_as_mut::<ToastQueue>("toast")
+                .expect("toast queue"),
+            "toast#toast-a#dismiss",
+        );
+
+        let _ = tree.dispatch(&key_event(Key::Down));
+        assert_keyboard_selection(
+            tree.node_as_mut::<ToastQueue>("toast")
+                .expect("toast queue"),
+            "toast#toast-b#dismiss",
+        );
+
+        let _ = tree.dispatch(&key_event(Key::Tab));
+        assert_eq!(tree.focus(), Some("input"), "普通 Tab 不应被 Toast 吞掉");
+        assert!(tree
+            .find("toast")
+            .expect("toast queue")
+            .semantics()
+            .active_descendant
+            .is_none());
+    }
+
+    #[test]
+    fn real_tree_enter_space_activate_and_delete_escape_close() {
+        let mut tree = keyboard_tree(vec![
+            Toast::new("a")
+                .message("first")
+                .no_timeout()
+                .action("Retry", Command::app("toast.retry", Json::Null)),
+            Toast::new("b")
+                .message("second")
+                .no_timeout()
+                .action("Open", Command::app("toast.open", Json::Null)),
+        ]);
+        tab_to_toast(&mut tree);
+
+        let _ = tree.dispatch(&key_event(Key::Char(' ')));
+        let commands = tree.drain_commands();
+        assert_eq!(commands.len(), 1);
+        let (name, args) = app_command(&commands[0]);
+        assert_eq!(name, "toast.dismiss");
+        assert_eq!(args.get("toast").and_then(Json::as_str), Some("b"));
+        assert_keyboard_selection(
+            tree.node_as_mut::<ToastQueue>("toast")
+                .expect("toast queue"),
+            "toast#toast-a#dismiss",
+        );
+        tree.layout(Size::new(640.0, 480.0), &Metrics);
+
+        let _ = tree.dispatch(&key_event(Key::Right));
+        let _ = tree.dispatch(&key_event(Key::Enter));
+        let commands = tree.drain_commands();
+        assert_eq!(commands.len(), 1);
+        let (name, args) = app_command(&commands[0]);
+        assert_eq!(name, "toast.retry");
+        assert_eq!(args.get("toast").and_then(Json::as_str), Some("a"));
+        assert_eq!(args.get("action").and_then(Json::as_str), Some("Retry"));
+        assert!(tree
+            .node_as_mut::<ToastQueue>("toast")
+            .expect("toast queue")
+            .is_empty());
+
+        let mut tree = keyboard_tree(vec![
+            Toast::new("a").message("first").no_timeout(),
+            Toast::new("b").message("second").no_timeout(),
+        ]);
+        tab_to_toast(&mut tree);
+        let _ = tree.dispatch(&key_event(Key::Escape));
+        let commands = tree.drain_commands();
+        assert_eq!(commands.len(), 1);
+        let (name, args) = app_command(&commands[0]);
+        assert_eq!(name, "toast.dismiss");
+        assert_eq!(args.get("toast").and_then(Json::as_str), Some("b"));
+        tree.layout(Size::new(640.0, 480.0), &Metrics);
+
+        let _ = tree.dispatch(&key_event(Key::Delete));
+        let commands = tree.drain_commands();
+        assert_eq!(commands.len(), 1);
+        let (name, args) = app_command(&commands[0]);
+        assert_eq!(name, "toast.dismiss");
+        assert_eq!(args.get("toast").and_then(Json::as_str), Some("a"));
+        assert!(tree
+            .node_as_mut::<ToastQueue>("toast")
+            .expect("toast queue")
+            .is_empty());
+    }
+
+    #[test]
+    fn real_tree_tab_skips_toast_without_visible_buttons() {
+        let mut tree = keyboard_tree(vec![Toast::new("a")
+            .message("no actions")
+            .no_timeout()
+            .manual_close(false)]);
+        assert!(!tree.find("toast").expect("toast queue").focusable());
+        assert_eq!(tree.focus_order_len(), 2, "无按钮 Toast 不应进入 Tab 顺序");
+
+        let _ = tree.dispatch(&key_event(Key::Tab));
+        assert_eq!(tree.focus(), Some("after"));
+        let _ = tree.dispatch(&key_event(Key::Tab));
+        assert_eq!(tree.focus(), Some("input"));
+    }
+
+    #[test]
+    fn real_tree_focus_ring_matches_active_descendant() {
+        let mut tree = keyboard_tree(vec![
+            Toast::new("a")
+                .message("first")
+                .no_timeout()
+                .action_default("Retry"),
+            Toast::new("b")
+                .message("second")
+                .no_timeout()
+                .action_default("Open"),
+        ]);
+        tab_to_toast(&mut tree);
+        let target = tree
+            .node_as_mut::<ToastQueue>("toast")
+            .expect("toast queue")
+            .focused_button_rect()
+            .expect("focused button rect");
+        assert_keyboard_selection(
+            tree.node_as_mut::<ToastQueue>("toast")
+                .expect("toast queue"),
+            "toast#toast-b#dismiss",
+        );
+
+        let mut recorder = FocusRecorder::default();
+        tree.node_as_mut::<ToastQueue>("toast")
+            .expect("toast queue")
+            .render(&mut recorder);
+        let focus_color = y901_ui::Theme::DARK.style(Role::TEXT, State::Focused).fg;
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|(rect, color)| { *color == focus_color && rect_overlaps(*rect, target) }),
+            "当前 active_descendant 的按钮应收到可见焦点环"
+        );
     }
 }

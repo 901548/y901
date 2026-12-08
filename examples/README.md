@@ -6,6 +6,17 @@
 
 所有命令都在仓库根目录执行。
 
+## 参考应用
+
+| 示例 | 命令 | 重点 |
+|---|---|---|
+| `workbench` | `cargo run --manifest-path examples/workbench/Cargo.toml` | 独立 Cargo 工程，只依赖 `y901` 公开 API；三窗口会话 + CommandPalette/Table/Toast/DatePicker |
+
+`examples/workbench` 不是内部测试示例，而是可复制成新项目的参考应用：
+桌面三个窗口、Web 单窗口降级、共享业务模型与运行期开/关/聚焦窗口。
+构建、快捷键与 Web 步骤见
+[`examples/workbench/README.md`](workbench/README.md)。
+
 ## 最小入口
 
 | 示例 | 命令 | 重点 |

@@ -42,6 +42,8 @@ docs/evidence/**/*.pid
 !**/examples/assets/*.png
 # wasm-pack 构建产物（用 wasm-pack build crates/y901-shell --target web --out-dir ../../www/pkg 重新生成）
 www/pkg/
+# 独立 workbench 的 wasm-pack 产物（在 examples/workbench 内重建）
+examples/workbench/web/pkg/
 # 带 a11y feature 的独立构建（浏览器只验收隐藏 ARIA 镜像时使用）
 www/pkg-a11y/
 # 带 web-editable-mirror feature 的实验构建（M5-B 单行可编辑镜像验收）

@@ -872,6 +872,13 @@ rAF、断开 `ResizeObserver`、摘监听器、移除自己的隐藏 input/texta
 `--all-targets` 编译，不声明浏览器多窗口支持。多 canvas/多 runtime 是另一项能力，
 不能当作 OS 多窗口。
 
+**参考应用（`examples/workbench`）**：它是独立 Cargo 工程，不进入根
+workspace 的 wasm `--all-targets` 口径，因此门禁单独执行
+`cargo check --manifest-path examples/workbench/Cargo.toml --target
+wasm32-unknown-unknown`。Web 入口不调用 `run_session`，而是复用主工作区构建
+函数后走单窗口 `.run(...)`；多窗口按钮在该路径隐藏。构建与静态服务步骤见
+[`examples/workbench/README.md`](../examples/workbench/README.md)。
+
 ## 5. 测试与验证策略
 
 1. **`hash-gate`**：桌面软后端的帧哈希必须等于基线 `0xF7455CCE7781A864`（`Y901_TEST_DPI_SCALE=1.0`）。

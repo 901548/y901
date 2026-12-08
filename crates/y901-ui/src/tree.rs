@@ -2368,6 +2368,7 @@ impl UiTree {
         if self.in_focus_change {
             return Err(FocusError::Vetoed); // 焦点事件里再改焦点：直接拒绝，防重入
         }
+        self.normalize_modal_root();
         // 模态浮层不在主树里，不能依赖 `modal_root`。存在模态浮层时，
         // 任何主树或其他浮层上的焦点请求都必须拒绝，否则会把焦点抢回背景，
         // 而键盘派发仍只允许模态层，形成“模态打开但键盘失效”的状态。
@@ -2415,6 +2416,26 @@ impl UiTree {
             }
         }
         self.apply_focus_change(id)
+    }
+
+    /// 清理已经关闭/不再是模态的旧 `modal_root`。
+    ///
+    /// 场景：`CommandPalette::close_in_event()` 先把 `open=false`，再在同一
+    /// 事件里请求归还焦点；下一次 `layout()` 才会重建 `modal_root`。如果这里
+    /// 继续拿旧路径做门禁，`set_focus(editor)` 会被已关闭的面板以 `Vetoed`
+    /// 拒绝，焦点永久卡在不可见控件上。
+    ///
+    /// 只在作用域已失效时清理并重建焦点顺序；正常模态态没有额外开销。
+    fn normalize_modal_root(&mut self) {
+        let Some(scope) = self.modal_root.clone() else {
+            return;
+        };
+        let live = self.path_is_open(&scope)
+            && self.node_at_ref(&scope).is_some_and(|node| node.is_modal());
+        if !live {
+            self.modal_root = None;
+            self.rebuild_focus_order();
+        }
     }
 
     /// 真正改焦点：给旧节点发 `Focus(false)`、给新节点发 `Focus(true)`。

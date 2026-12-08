@@ -287,9 +287,15 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-08 M3 轮）为 2269 项通过、101 项忽略（269 个测试目标）。
+Windows 工作区测试运行记录（2026-12-08 M4 工作树，`HEAD=6a65d1d`，工作树未提交）
+为 2285 项通过、101 项忽略（269 个测试目标）。
+inventory 为 232 binaries / 2377 tests，不是干净树发布证据。<!-- counts-exempt -->
 Linux 2026-12-08 M3 干净树证据（HEAD=894507f）为 2204 项通过、44 项忽略（269 个测试目标，见
 `docs/evidence/linux-numbers.txt` 与 `docs/evidence/cross-platform/linux-verify-2026-12-08.log`）。
+M4 参考应用另在 Linux Xvfb 上启动三个真实 X11 窗口，并通过 Workbench Web smoke 与完整
+`web-smoke.ps1`（末行 `WEB SMOKE: PASS`）；证据见
+`docs/evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log`、
+`workbench-web-smoke-2026-12-08.log` 与 `web-smoke-2026-12-08.log`。
 
 绝大多数测试无需窗口/GPU：布局、事件路由、裁剪命中、语义树、`query` 选择器、
 图集打包、revision 语义面哈希都能在 CI 里跑。
@@ -1223,6 +1229,48 @@ let table = Table::new("tasks")
   提交路径会发。Tab 提交后只移动活动格，不自动进入下一格编辑。
 - 过滤隐藏正在编辑的数据行时，Tab 无法推导下一可见格；尚未实现双击进入编辑。
 - 窄列中的校验错误文字可能被裁剪，输入本身不会丢失。
+
+### M4 参考应用：`examples/workbench` 与窗口会话
+
+`examples/workbench` 是独立 Cargo 工程（不加入根 workspace），只直接依赖
+`y901` 门面。它的用途是证明公开 API 能组合成长期维护的应用，而不是再加一套
+组件展示页：
+
+- **桌面**：一次 `run_session` 打开主工作区、检查器和偏好设置三个窗口；
+  `SessionHandle` 负责运行期 `open` / `close` / `focus` / `quit`，窗口身份是
+  稳定的 `WindowId`，不是线程下标；
+- **Web**：复用同一个主工作区构建函数，降级为单窗口 `.run(...)`；
+- **业务边界**：三个窗口共享应用模型，检查器只在 `Host::idle` 读取快照；
+  跨窗口通信由应用层显式定义，不依赖框架内部通道；
+- **组件组合**：`CommandPalette`、可编辑 `Table`、`ToastQueue`、
+  `FormField` + `TextInput` + `DatePicker` 都通过 `Command` 表达意图。
+
+窗口工厂的形状如下（每个窗口线程调用一次，用来创建自己的 `Host` 和
+`UiTree`）：
+
+```rust
+let make: SessionWindowFactory = Box::new(move |id, options, session| {
+    let host = MyHost::new(id, session);
+    let tree = build_window(options.title());
+    (Box::new(host), tree)
+});
+y901::create_runtime().run_session(initial_options, make)?;
+```
+
+完整源码、快捷键、Web 构建与已知限制见
+[`examples/workbench/README.md`](../examples/workbench/README.md)。发布门禁把
+它当作公开 API 回归：`cargo test` / `clippy` / `fmt` 与 wasm32 `cargo check`
+都在独立 manifest 上执行；如果参考应用必须使用 `pub(crate)`、内部 crate 或
+测试钩子才能编译，说明公开契约还没有收口。
+
+组件质量线同样以参考应用为落点：新增产品组件至少要有键盘路径、语义、禁用态、
+主题/缩放行为、示例和可失败测试；只在画廊里“看起来能用”不算完成。
+
+2026-12-08 工作树验收：独立 manifest 上 fmt、9/9 单测、clippy `-D warnings`
+与 wasm32 check 通过；Linux Xvfb 启动 `Y901 工作台` / `偏好设置` /
+`任务检查器` 三个真实 X11 窗口；Workbench Web smoke 验证首帧语义、canvas
+像素与 Ctrl+K 面板开关；完整 Web smoke 通过。Windows 三窗口纯视觉人工走查、
+真实输入法/物理跨显示器和真人读屏仍是手工项；M4 未打 tag、未发布 0.13。
 
 ## 19. 语义色常量
 

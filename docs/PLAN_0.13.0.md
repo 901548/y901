@@ -1,7 +1,9 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0 / M1 已完成；M2 核心契约、Win32/X11 隔离与双平台门禁已验证，
-> 示例人工外观与真实硬件输入法/DPI 验收待完成（2026-12-08）
+> 状态：M0 / M1 / M2 / M3 已完成并推送；M4 参考应用与审查修复已在工作树
+> 完成自动与本机验收（Linux Xvfb 三窗口、Workbench Web smoke、完整 Web
+> smoke、gate/CI 接入）。Windows 三窗口纯视觉人工走查仍为剩余手工项；
+> 不打 tag、不发布 0.13（2026-12-08）。
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -395,8 +397,8 @@ impl SessionHandle {
   不自动进入下一格编辑；过滤隐藏正在编辑行时 Tab 无法推导下一可见格；
   尚未实现双击进入编辑；窄列中的校验错误文字可能被裁剪。
 
-以上为 Windows/Linux 干净树候选与聚焦测试结果；Web 复测和后续 M4
-参考应用验收仍待完成。
+以上为 Windows/Linux 干净树候选与聚焦测试结果；M3 的 Web 复测已由 M4 轮
+完整 Web smoke 补做。
 
 可选拉伸项（不阻塞 0.13 发布）：`Accordion`、简单 `DockLayout` 或应用状态栏。
 若拉伸项会迫使 `tree.rs`、`Table` 或焦点契约大改，直接移到 0.14。
@@ -425,6 +427,12 @@ impl SessionHandle {
 
 目标：用真正的应用证明框架，而不是用更多示例证明示例。
 
+> 状态（2026-12-08）：`examples/workbench` 已在工作树落地并通过独立
+> manifest 的 fmt、9/9 单测、clippy 与 wasm32 check；桌面三窗口会话与 Web
+> 单窗口共用业务代码。Linux Xvfb 三个真实 X11 窗口、Workbench Web smoke、
+> 完整 Web smoke 与 gate/CI 接入均已完成。**Windows 三窗口纯视觉人工走查
+> 尚未执行；不打 tag、不发布 0.13。**
+
 #### 参考应用
 
 新增 `examples/workbench`（名称可调整），只通过 `y901` 门面使用公开 API：
@@ -436,6 +444,26 @@ impl SessionHandle {
 - `DatePicker` 和 Form 校验组成一个编辑对话框；
 - Windows 和 Linux 使用同一业务代码，Web 提供单窗口降级版本；
 - 不直接使用 `y901-internal`、`pub(crate)` 或测试钩子绕过公开 API。
+
+#### 完成情况（2026-12-08，自动与本机验收完成）
+
+- [x] 独立 Cargo 工程 `examples/workbench`，自带 `[workspace]`，只直接依赖
+  `y901`；`cargo tree` 与源码扫描未发现内部 crate / `pub(crate)` / 测试钩子。
+- [x] 桌面三窗口：主工作区、检查器、偏好设置；`run_session` + 稳定
+  `WindowId`，支持运行期开/关/聚焦和整会话退出。
+- [x] Web 单窗口降级，复用 `build_main_workspace`，`wasm_bindgen` 暴露
+  `start()`。
+- [x] 组合 `CommandPalette`、可编辑 `Table`、`ToastQueue`、`FormField` +
+  `TextInput` + `DatePicker`；检查器只通过 `Host::idle` 读取共享模型。
+- [x] 独立 manifest 上 fmt、9/9 单测、`clippy --all-targets -D warnings`、
+  wasm32 `cargo check` 全部通过；新增程序化关闭命令面板的焦点归还测试。
+- [x] Linux Xvfb 三个真实 X11 窗口启动；Workbench Web smoke PASS；完整
+  `web-smoke.ps1` 末行 `WEB SMOKE: PASS`（WebGL wasm 1,133,829 /
+  1,245,184 B）。
+- [x] 将 workbench 接入 `gate.ps1` / CI，并更新示例索引、Quickstart、架构指南、
+  `WASM.md` 与文档证据。
+- [ ] Windows 三窗口纯视觉人工走查（真实输入法、物理跨显示器与真人读屏仍为
+  独立手工项）。
 
 #### 文档
 

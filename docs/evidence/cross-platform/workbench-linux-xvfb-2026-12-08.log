@@ -1,0 +1,44 @@
+# Workbench Linux Xvfb real-window smoke — 2026-12-08 (Asia/Shanghai)
+# Command: WSL2 Ubuntu-22.04 + Xvfb :101 + cargo run --manifest-path examples/workbench/Cargo.toml
+# Environment: LIBGL_ALWAYS_SOFTWARE=1; X11 SoftBackend + MIT-SHM; IBus unavailable -> IME off
+# Git: HEAD=6a65d1d0a8cfb02301d01c3cac49cd0882c19302 WORKTREE_DIRTY=28
+# Result: three real X11 windows created; screenshot non-black; first-frame 265.8 / 359.8 / 410.1 ms
+
+## application stdout
+
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（460x420，共享内存 772800字节）
+[y901] MIT-SHM 已启用（460x320，共享内存 588800字节）
+[y901] MIT-SHM 已启用（1080x720，共享内存 3110400字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:101 逻辑 460x420（物理 460x420，scale=1.00），字形引擎=自研 TTF
+[y901] X11 后端就绪：display=:101 逻辑 460x320（物理 460x320，scale=1.00），字形引擎=自研 TTF
+[y901] X11 后端就绪：display=:101 逻辑 1080x720（物理 1080x720，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 不可用（WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1），回退 SoftBackend + MIT-SHM
+[y901] first frame ready in 295.0ms
+[y901] X11 GPU 不可用（WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1），回退 SoftBackend + MIT-SHM
+[y901] first frame ready in 372.5ms
+[y901] X11 GPU 不可用（WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer=D3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)）；请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1），回退 SoftBackend + MIT-SHM
+[y901] first frame ready in 463.1ms
+
+## xwininfo -root -tree
+
+
+xwininfo: Window id: 0x42f (the root window) (has no name)
+
+  Root window id: 0x42f (the root window) (has no name)
+  Parent window id: 0x0 (none)
+     3 children:
+     0x600001 "Y901 工作台": ()  1080x720+0+0  +0+0
+     0x400001 "偏好设置": ()  460x320+0+0  +0+0
+     0x200001 "任务检查器": ()  460x420+0+0  +0+0
+
+
+RESULT: PASS (Y901 工作台 1080x720; 偏好设置 460x320; 任务检查器 460x420)

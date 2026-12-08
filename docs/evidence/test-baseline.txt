@@ -856,4 +856,9 @@
 #   default cargo test --workspace --offline
 #     passed 2269, failed 0, ignored 101 / 269 targets
 #   (+78: CommandPalette 15, Toast 18, DatePicker 23, editable Table 22)
-2269
+# Measured at 2026-12-08 (0.13 M4 workbench + review fixes):
+#   default cargo test --workspace --offline
+#     passed 2285, failed 0, ignored 101 / 269 targets
+#   (+16: CommandPalette real-tree focus 3, Table P1/P2 7, Toast keyboard 4,
+#    DatePicker/a11y grid-sort mapping 3)
+2285

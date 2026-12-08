@@ -695,7 +695,7 @@ impl Widget for DatePicker {
                     _ => EventResult::Ignored,
                 }
             }
-            UiEvent::Action { name, .. } if name == "select" => {
+            UiEvent::Action { name, .. } if name == "select" || name == "click" => {
                 ctx.request_focus(self.id.clone());
                 if self.request_open_now(ctx) {
                     EventResult::Redraw
@@ -1362,30 +1362,12 @@ impl Widget for Calendar {
         let Some(layout) = self.layout() else {
             return Vec::new();
         };
-        let mut children = Vec::with_capacity(2 + GRID_COLS + GRID_ROWS * GRID_COLS);
-
-        let title_rect = Rect::new(
-            self.rect.x + layout.pad,
-            self.rect.y + layout.pad,
-            (self.rect.w - layout.pad * 2.0).max(0.0),
-            layout.header_h,
-        );
-        children.push(y901_ui::NodeInfo {
-            id: format!("{}#title", self.id),
-            role: Role::TEXT,
-            rect: title_rect,
-            focused: false,
-            semantics: Semantics::default()
-                .exposed(true)
-                .label(self.month_title())
-                .value(self.month_title()),
-            active_descendant: None,
-            children: Vec::new(),
-        });
+        let mut children = Vec::with_capacity(1 + GRID_ROWS);
 
         let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+        let mut weekday_children = Vec::with_capacity(GRID_COLS);
         for (column, weekday) in weekdays.iter().enumerate() {
-            children.push(y901_ui::NodeInfo {
+            weekday_children.push(y901_ui::NodeInfo {
                 id: format!("{}#weekday-{column}", self.id),
                 role: Role::COLUMN_HEADER,
                 rect: Rect::new(
@@ -1403,29 +1385,69 @@ impl Widget for Calendar {
                 children: Vec::new(),
             });
         }
-
-        for (index, maybe_date) in self.grid_dates().into_iter().enumerate() {
-            let Some(date) = maybe_date else {
-                continue;
-            };
-            let mut semantics = Semantics::default()
+        let weekday_rect = Rect::new(
+            self.rect.x + layout.pad,
+            self.rect.y + layout.pad + layout.header_h,
+            layout.cell_w * GRID_COLS as f32,
+            layout.weekday_h,
+        );
+        children.push(y901_ui::NodeInfo {
+            id: format!("{}#weekday-row", self.id),
+            role: Role::ROW,
+            rect: weekday_rect,
+            focused: false,
+            semantics: Semantics::default()
                 .exposed(true)
-                .label(date.format())
-                .value(date.format())
-                .selected(self.selected == Some(date))
-                .disabled(!self.within_bounds(date))
-                .action("select");
-            if date == self.active {
-                semantics = semantics.state("highlighted", true);
+                .prop("row", "0")
+                .prop("header", "true"),
+            active_descendant: None,
+            children: weekday_children,
+        });
+
+        let dates = self.grid_dates();
+        for row in 0..GRID_ROWS {
+            let mut cells = Vec::with_capacity(GRID_COLS);
+            let mut row_rect: Option<Rect> = None;
+            for column in 0..GRID_COLS {
+                let index = row * GRID_COLS + column;
+                let Some(date) = dates.get(index).copied().flatten() else {
+                    continue;
+                };
+                let mut semantics = Semantics::default()
+                    .exposed(true)
+                    .label(date.format())
+                    .value(date.format())
+                    .selected(self.selected == Some(date))
+                    .disabled(!self.within_bounds(date))
+                    .action("select");
+                if date == self.active {
+                    semantics = semantics.state("highlighted", true);
+                }
+                let rect = self.day_rect(index, layout);
+                row_rect = Some(row_rect.map_or(rect, |union| union.union(rect)));
+                cells.push(y901_ui::NodeInfo {
+                    id: self.day_id(date),
+                    role: Role::CELL,
+                    rect,
+                    focused: false,
+                    semantics,
+                    active_descendant: None,
+                    children: Vec::new(),
+                });
+            }
+            if cells.is_empty() {
+                continue;
             }
             children.push(y901_ui::NodeInfo {
-                id: self.day_id(date),
-                role: Role::CELL,
-                rect: self.day_rect(index, layout),
+                id: format!("{}#row-{row}", self.id),
+                role: Role::ROW,
+                rect: row_rect.unwrap_or(Rect::ZERO),
                 focused: false,
-                semantics,
+                semantics: Semantics::default()
+                    .exposed(true)
+                    .prop("row", (row + 1).to_string()),
                 active_descendant: None,
-                children: Vec::new(),
+                children: cells,
             });
         }
 
@@ -1539,6 +1561,21 @@ mod tests {
 
     fn date(year: i32, month: u32, day: u32) -> Date {
         Date::new(year, month, day).expect("测试日期本身必须合法")
+    }
+
+    fn find_virtual_node<'a>(
+        nodes: &'a [y901_ui::NodeInfo],
+        id: &str,
+    ) -> Option<&'a y901_ui::NodeInfo> {
+        for node in nodes {
+            if node.id == id {
+                return Some(node);
+            }
+            if let Some(found) = find_virtual_node(&node.children, id) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     fn arrange_picker(picker: &mut DatePicker) {
@@ -1775,9 +1812,13 @@ mod tests {
     }
 
     #[test]
-    fn click_enter_and_space_open_popup() {
+    fn click_action_enter_and_space_open_popup() {
         let events = vec![
             left_click(Pos::new(20.0, 10.0)),
+            UiEvent::Action {
+                name: "click".to_string(),
+                args: y901_ui::json::Json::Null,
+            },
             key(Key::Enter),
             key(Key::Char(' ')),
         ];
@@ -2070,11 +2111,8 @@ mod tests {
         assert!(ctx.close_popup_requests.is_empty());
 
         let target = popup.day_id(date(2024, 2, 21));
-        let cell = popup
-            .a11y_virtual_children()
-            .into_iter()
-            .find(|node| node.id == target)
-            .expect("越界日期仍应作为禁用格暴露");
+        let children = popup.a11y_virtual_children();
+        let cell = find_virtual_node(&children, &target).expect("越界日期仍应作为禁用格暴露");
         assert!(cell.semantics.disabled);
     }
 
@@ -2110,18 +2148,33 @@ mod tests {
         let children = popup.a11y_virtual_children();
         assert_eq!(
             children.len(),
-            1 + GRID_COLS + GRID_ROWS * GRID_COLS,
-            "月标题 + 星期头 + 42 个日期格"
+            1 + GRID_ROWS,
+            "星期行 + 6 个日期行；月标题由 grid 的 label/value 承载"
         );
-        assert!(children.iter().any(|node| node.id == "cal#title"));
-        assert!(children
+        assert!(
+            !children.iter().any(|node| node.id == "cal#title"),
+            "title 不该破坏 grid -> row -> columnheader/cell 结构"
+        );
+        let weekday_row =
+            find_virtual_node(&children, "cal#weekday-row").expect("星期头必须位于独立 row 下");
+        assert_eq!(weekday_row.role, Role::ROW);
+        assert!(weekday_row
+            .semantics
+            .props
+            .iter()
+            .any(|(key, value)| key == "row" && value == "0"));
+        assert!(weekday_row
+            .children
             .iter()
             .any(|node| node.role == Role::COLUMN_HEADER && node.semantics.label == "一"));
-        let cell = children
-            .iter()
-            .find(|node| node.id == active_id)
-            .expect("活动日期必须是真实虚拟子节点");
+        let cell = find_virtual_node(&children, &active_id).expect("活动日期必须嵌套在日期行中");
         assert_eq!(cell.role, Role::CELL);
+        assert!(
+            children.iter().any(|row| {
+                row.role == Role::ROW && row.children.iter().any(|child| child.id == active_id)
+            }),
+            "日期格必须直接隶属于某一行"
+        );
         assert_eq!(cell.semantics.value, "2024-02-15");
         assert_eq!(cell.semantics.selected, Some(true));
         assert!(!cell.semantics.disabled);

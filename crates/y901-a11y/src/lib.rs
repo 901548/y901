@@ -45,7 +45,8 @@ pub use accesskit;
 use std::collections::HashMap;
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Node, NodeId, Role, Toggled, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Node, NodeId, Role, SortDirection, Toggled, TreeInfo,
+    TreeUpdate,
 };
 use aria::SENSITIVE_VALUE_PLACEHOLDER;
 pub use aria::{aria_role, to_aria_tree, AriaNode};
@@ -284,6 +285,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "splitter" => Role::Splitter,
         "menu_item" => Role::MenuItem,
         "table" => Role::Table,
+        "grid" => Role::Grid,
         "row" => Role::Row,
         "cell" => Role::Cell,
         "column_header" => Role::ColumnHeader,
@@ -356,6 +358,15 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     }
     if let Some(step) = sem.value_step {
         node.set_numeric_value_step(step);
+    }
+    if let Some(direction) = aria::normalized_sort_direction(sem) {
+        match direction {
+            "ascending" => node.set_sort_direction(SortDirection::Ascending),
+            "descending" => node.set_sort_direction(SortDirection::Descending),
+            // `aria-sort="none"` 的等价物是"没有排序方向"；AccessKit 的 Other
+            // 表示升/降序之外的某种排序，不等于未排序。
+            _ => {}
+        }
     }
     if sem.modal == Some(true) {
         node.set_modal();
@@ -645,7 +656,26 @@ mod tests {
         assert_eq!(map_role(UiRole("alert")), Role::Alert);
         assert_eq!(map_role(UiRole("listbox")), Role::ListBox);
         assert_eq!(map_role(UiRole("option")), Role::ListBoxOption);
+        assert_eq!(map_role(UiRole("grid")), Role::Grid);
+        assert_eq!(map_role(UiRole("column_header")), Role::ColumnHeader);
         assert_eq!(map_role(UiRole("form_field")), Role::Group);
+    }
+
+    #[test]
+    fn column_header_sort_state_reaches_accesskit() {
+        let mut root = node("root", "window");
+        let mut header = node("h", "column_header");
+        header.semantics = header.semantics.state("sort", "desc");
+        root.children.push(header);
+
+        let update = to_tree_update(root);
+        let node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::ColumnHeader)
+            .map(|(_, n)| n)
+            .expect("column header");
+        assert_eq!(node.sort_direction(), Some(SortDirection::Descending));
     }
 
     #[test]

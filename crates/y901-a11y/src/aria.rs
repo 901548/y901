@@ -156,8 +156,10 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "menu_bar" => "menubar",
         "menu_item" => "menuitem",
         "table" => "table",
+        "grid" => "grid",
         "row" => "row",
         "cell" => "cell",
+        "column_header" => "columnheader",
         "tree" => "tree",
         "tree_item" => "treeitem",
         "tab_list" => "tablist",
@@ -316,6 +318,11 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
         out.push(("aria-valuemin".into(), min.to_string()));
         out.push(("aria-valuemax".into(), max.to_string()));
     }
+    if role == "columnheader" {
+        if let Some(direction) = normalized_sort_direction(sem) {
+            out.push(("aria-sort".into(), direction.into()));
+        }
+    }
     match sem.live {
         LiveRegion::Off => {}
         LiveRegion::Polite => out.push(("aria-live".into(), "polite".into())),
@@ -343,6 +350,19 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
         out.push((ACTION_ARGS_ATTR.into(), args));
     }
     out
+}
+
+/// 从 `state["sort"]` 读取并规范化列排序方向。
+///
+/// 同时接受 `asc` / `desc` 两个短别名，统一输出 WAI-ARIA 的
+/// `ascending` / `descending` / `none`。未知值不猜，直接省略属性。
+pub(crate) fn normalized_sort_direction(sem: &Semantics) -> Option<&'static str> {
+    match sem.state.get("sort")?.as_str()? {
+        "ascending" | "asc" => Some("ascending"),
+        "descending" | "desc" => Some("descending"),
+        "none" => Some("none"),
+        _ => None,
+    }
 }
 
 /// 递归把语义树映射成 ARIA 节点树。
@@ -509,6 +529,8 @@ mod tests {
         assert_eq!(aria_role(Role("tab")), "tab");
         assert_eq!(aria_role(Role("listbox")), "listbox");
         assert_eq!(aria_role(Role("option")), "option");
+        assert_eq!(aria_role(Role("grid")), "grid");
+        assert_eq!(aria_role(Role("column_header")), "columnheader");
         assert_eq!(aria_role(Role::FORM_FIELD), "group");
     }
 
@@ -559,6 +581,34 @@ mod tests {
         assert_eq!(a.attr("aria-selected"), Some("true"));
         assert_eq!(a.attr("aria-level"), Some("2"));
         assert_eq!(a.attr("aria-live"), Some("polite"));
+    }
+
+    #[test]
+    fn column_header_sort_state_maps_to_aria_sort() {
+        let ascending = node("score", "column_header");
+        let ascending = to_aria_tree(&NodeInfo {
+            semantics: ascending.semantics.state("sort", "asc"),
+            ..ascending
+        })
+        .expect("tree");
+        assert_eq!(ascending.role, "columnheader");
+        assert_eq!(ascending.attr("aria-sort"), Some("ascending"));
+
+        let descending = node("score", "column_header");
+        let descending = to_aria_tree(&NodeInfo {
+            semantics: descending.semantics.state("sort", "descending"),
+            ..descending
+        })
+        .expect("tree");
+        assert_eq!(descending.attr("aria-sort"), Some("descending"));
+
+        let unknown = node("score", "column_header");
+        let unknown = to_aria_tree(&NodeInfo {
+            semantics: unknown.semantics.state("sort", "sideways"),
+            ..unknown
+        })
+        .expect("tree");
+        assert_eq!(unknown.attr("aria-sort"), None, "未知排序方向不能猜");
     }
 
     #[test]

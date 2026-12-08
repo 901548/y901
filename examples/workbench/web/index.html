@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Y901 工作台</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #0e0e14;
+    }
+
+    #y901-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      background: #0e0e14;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="960" height="680"></canvas>
+  <script type="module">
+    import init, * as workbench from './pkg/y901_workbench.js';
+
+    // 只读调试桥：开发者可在 DevTools/自动化里读取语义树与渲染统计。
+    // 它不修改业务状态，也不是新窗口/多窗口能力的替代品。
+    window.y901Workbench = workbench;
+    window.y901TreeProbe = () => workbench.y901_tree_probe();
+    window.y901DebugSnapshot = () => workbench.y901_debug_snapshot();
+    window.y901RendererProbe = () => workbench.y901_renderer_probe();
+    window.y901EventProbe = () => workbench.y901_event_probe();
+
+    async function boot() {
+      await init({ module_or_path: './pkg/y901_workbench_bg.wasm' });
+      workbench.start();
+      window.y901WorkbenchReady = true;
+    }
+
+    boot().catch((error) => {
+      console.error('[y901 workbench] 启动失败', error);
+    });
+  </script>
+</body>
+</html>

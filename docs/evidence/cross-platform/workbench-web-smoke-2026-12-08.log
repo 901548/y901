@@ -1,0 +1,26 @@
+# Workbench Web smoke — 2026-12-08 (Asia/Shanghai)
+# Command: pwsh -NoProfile -File scripts/workbench-web-smoke.ps1
+# Host: Windows; Chrome headless; wasm32 debug + wasm-pack fallback
+# Git: HEAD=6a65d1d0a8cfb02301d01c3cac49cd0882c19302 WORKTREE_DIRTY=27
+
+## stdout
+
+[workbench-smoke] build wasm32 ...
+[workbench-smoke] wasm-bindgen CLI 未安装，回退 wasm-pack ...
+CDP_RESULT={"mode":"workbench","title":"Y901 工作台","canvas":{"width":1182,"height":648,"sampled":109420,"colors":6,"nonBackground":23285},"requiredIds":["workbench.root","workbench.table","workbench.palette","workbench.toasts","workbench.dialog"],"paletteOpenedByCtrlK":true,"paletteClosedByCtrlK":true,"renderer":"2d"}
+WORKBENCH_WEB_PROBE_EXIT=0
+WORKBENCH_WEB_RESULT={"mode":"workbench","title":"Y901 工作台","canvas":{"width":1182,"height":648,"sampled":109420,"colors":6,"nonBackground":23285},"requiredIds":["workbench.root","workbench.table","workbench.palette","workbench.toasts","workbench.dialog"],"paletteOpenedByCtrlK":true,"paletteClosedByCtrlK":true,"renderer":"2d"}
+[workbench-smoke] PASS
+
+## stderr
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.18s
+[INFO]: Checking for the Wasm target...
+[INFO]: Compiling to Wasm...
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.16s
+[INFO]: Installing wasm-bindgen...
+[INFO]: License key is set in Cargo.toml but no LICENSE file(s) were found; Please add the LICENSE file(s) to your project directory
+[INFO]: :-) Done in 0.88s
+[INFO]: :-) Your wasm pkg is ready to publish at F:\Y901\examples\workbench\web\pkg.
+
+RESULT: PASS (paletteOpenedByCtrlK=true, paletteClosedByCtrlK=true)

@@ -84,6 +84,7 @@ cargo run -p y901-shell --example table         # table multi-select, multi-sort
 cargo run -p y901-shell --example list_view     # virtual list, multi-select and live row filtering
 cargo run -p y901-shell --example alert         # four alert variants
 cargo run -p y901-shell --example form_field    # field layout + aggregated form validation
+cargo run --manifest-path examples/workbench/Cargo.toml  # three-window reference app (run_session + product components)
 cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/Devanagari/emoji/bidi shaped text
 ```
 

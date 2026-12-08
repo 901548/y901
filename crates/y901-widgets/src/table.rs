@@ -1140,7 +1140,10 @@ impl Table {
         // 新：flex_weight=3 > 0 → 按 93/126 压缩 → 总宽 = 93
         // ```
         let total: f32 = out.iter().map(|(_, w)| *w).sum();
-        if total > avail && total > 0.0 && (flex_weight > 0.0 || has_manual_width) {
+        if total > avail
+            && total > 0.0
+            && (flex_weight > 0.0 || has_manual_width || percent_total > 0.0)
+        {
             let k = avail / total;
             for (_, w) in out.iter_mut() {
                 *w *= k;
@@ -1473,6 +1476,13 @@ impl Table {
         self.normalize_selection();
         if self.hovered_row.is_some_and(|row| !self.row_visible(row)) {
             self.hovered_row = None;
+        }
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| !self.row_visible(edit.row))
+        {
+            self.edit = None;
         }
         true
     }
@@ -1810,7 +1820,7 @@ impl Table {
             let edit = self.edit.as_ref()?;
             (edit.row, edit.column, edit.text.clone())
         };
-        if row >= self.rows.len() || column >= self.columns.len() {
+        if row >= self.rows.len() || column >= self.columns.len() || !self.row_visible(row) {
             self.edit = None;
             return None;
         }
@@ -1971,6 +1981,12 @@ impl Widget for Table {
     /// 与 `scroll_selected_into_view` 永远不会被调用（模块文档承诺的键盘导航是死的）。
     fn focusable(&self) -> bool {
         true
+    }
+    /// 编辑态下由表格自己处理 Tab/Shift+Tab：提交当前格并移动到下一格。
+    ///
+    /// 非编辑态仍交给框架做焦点遍历，避免形成键盘陷阱。
+    fn wants_tab(&self) -> bool {
+        self.edit.is_some()
     }
     fn cache_key(&self) -> Option<u64> {
         Some(self.key)
@@ -2518,6 +2534,15 @@ impl Widget for Table {
                     .get(ci)
                     .map(|c| c.title.clone())
                     .unwrap_or_default();
+                let sort_state = self
+                    .sort_keys
+                    .iter()
+                    .find(|(column, _)| *column == ci)
+                    .map(|(_, order)| match order {
+                        SortOrder::Ascending => "ascending",
+                        SortOrder::Descending => "descending",
+                    })
+                    .unwrap_or("none");
                 heads.push(y901_ui::NodeInfo {
                     id: format!("{}#hc{}", self.id, ci),
                     role: Role::COLUMN_HEADER,
@@ -2526,6 +2551,7 @@ impl Widget for Table {
                     semantics: Semantics::default()
                         .exposed(true)
                         .label(title)
+                        .state("sort", sort_state)
                         .action("sort_column"),
                     active_descendant: None,
                     children: Vec::new(),
@@ -2562,6 +2588,7 @@ impl Widget for Table {
                     .action("select_cell");
                 if let Some(edit) = edit {
                     csem = csem
+                        .label(edit.text.clone())
                         .value(edit.text.clone())
                         .state("editing", true)
                         .state("invalid", edit.error.is_some())
@@ -2974,7 +3001,7 @@ fn draw_editing_cell(
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::Color;
+    use y901_ui::{Color, UiTree};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -4214,6 +4241,43 @@ mod tests {
         t
     }
 
+    fn ui_tree_with_table(table: Table) -> UiTree {
+        let mut tree = UiTree::new(Box::new(table));
+        tree.layout(Size::new(300.0, 160.0), &Metrics);
+        tree.set_focus(Some("t".to_string()))
+            .expect("Table 应能成为焦点节点");
+        tree
+    }
+
+    fn table_mut(tree: &mut UiTree) -> &mut Table {
+        tree.find_mut("t")
+            .and_then(|widget| widget.as_any_mut())
+            .and_then(|widget| widget.downcast_mut::<Table>())
+            .expect("树中应存在 Table")
+    }
+
+    fn percent_column(title: &str, percent: f32) -> TableColumn {
+        let mut column = TableColumn::flex(title);
+        column.width = Dimension::Percent(percent);
+        column
+    }
+
+    fn header_sort_state(t: &Table) -> String {
+        let row = t
+            .a11y_virtual_children()
+            .into_iter()
+            .next()
+            .expect("应导出表头行");
+        let header = row.children.into_iter().next().expect("应导出列标题");
+        header
+            .semantics
+            .state
+            .get("sort")
+            .and_then(|value| value.as_str())
+            .expect("列标题应报告排序状态")
+            .to_string()
+    }
+
     fn select_cell(t: &mut Table, row: usize, column: usize) {
         assert!(t.select(Some(row)));
         t.active_col = column;
@@ -4815,5 +4879,185 @@ mod tests {
         assert_eq!(t.rows[0][1], "one!");
         assert!(!t.is_editing());
         assert_eq!(t.editing_text(), None);
+    }
+
+    #[test]
+    fn table_tab_in_real_tree_commits_and_keeps_focus() {
+        let mut tree = ui_tree_with_table(editable_table(vec![
+            vec!["a0".into(), "a1".into()],
+            vec!["b0".into(), "b1".into()],
+        ]));
+        assert!(!tree.find("t").expect("应找到 Table").wants_tab());
+        assert!(table_mut(&mut tree).begin_cell_edit(0, 0));
+        assert!(tree.find("t").expect("应找到 Table").wants_tab());
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::Text("X".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: y901_ui::Key::Tab,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Relayout
+        );
+
+        let table = table_mut(&mut tree);
+        assert_eq!(table.rows[0][0], "a0X");
+        assert!(!table.is_editing());
+        assert_eq!(table.selected_index(), Some(0));
+        assert_eq!(table.active_col_effective(), 1);
+        assert_eq!(tree.focus(), Some("t"), "Tab 必须留在表格内移动单元格");
+    }
+
+    #[test]
+    fn table_shift_tab_in_real_tree_commits_and_moves_backward() {
+        let mut tree = ui_tree_with_table(editable_table(vec![
+            vec!["a0".into(), "a1".into()],
+            vec!["b0".into(), "b1".into()],
+        ]));
+        assert!(table_mut(&mut tree).begin_cell_edit(1, 1));
+        assert_eq!(
+            tree.dispatch(&UiEvent::Text("Y".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: y901_ui::Key::Tab,
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            }),
+            EventResult::Relayout
+        );
+
+        let table = table_mut(&mut tree);
+        assert_eq!(table.rows[1][1], "b1Y");
+        assert!(!table.is_editing());
+        assert_eq!(table.selected_index(), Some(1));
+        assert_eq!(table.active_col_effective(), 0);
+        assert_eq!(tree.focus(), Some("t"));
+    }
+
+    #[test]
+    fn table_tab_validator_failure_stays_in_edit() {
+        let mut tree = ui_tree_with_table(
+            editable_table(vec![vec!["a0".into(), "a1".into()]])
+                .cell_validator(|_| Err("必须保留".into())),
+        );
+        assert!(table_mut(&mut tree).begin_cell_edit(0, 0));
+        assert_eq!(
+            tree.dispatch(&UiEvent::Text("X".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: y901_ui::Key::Tab,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Redraw
+        );
+
+        let table = table_mut(&mut tree);
+        assert!(table.is_editing());
+        assert_eq!(table.editing_cell(), Some((0, 0)));
+        assert_eq!(table.editing_text(), Some("a0X"));
+        assert_eq!(table.edit_error(), Some("必须保留"));
+        assert_eq!(table.rows[0][0], "a0");
+        assert_eq!(tree.focus(), Some("t"), "校验失败时焦点不得离开表格");
+    }
+
+    #[test]
+    fn table_filter_hiding_edit_row_cancels_without_writeback() {
+        let mut t = editable_table(vec![
+            vec!["a0".into(), "a1".into()],
+            vec!["b0".into(), "b1".into()],
+        ]);
+        arrange(&mut t, 300.0, 160.0);
+        assert!(t.begin_cell_edit(0, 0));
+        t.edit.as_mut().expect("编辑态").text = "stale".into();
+
+        assert!(t.set_visible_rows([1]));
+        assert!(!t.is_editing(), "过滤隐藏编辑行时必须取消编辑");
+        assert!(!t.commit_cell_edit());
+        assert_eq!(t.rows[0][0], "a0", "隐藏行不得被写回");
+
+        // 直接注入一个过期编辑状态，验证提交守卫本身也检查可见性，
+        // 而不是只依赖过滤入口清理。
+        t.edit = Some(TableCellEdit {
+            row: 0,
+            column: 0,
+            cursor: 5,
+            text: "stale".into(),
+            preedit: String::new(),
+            error: None,
+        });
+        assert!(!t.commit_cell_edit());
+        assert!(!t.is_editing(), "拒绝隐藏行后也必须退出编辑态");
+        assert_eq!(t.rows[0][0], "a0");
+    }
+
+    #[test]
+    fn table_percent_columns_compress_to_available_width() {
+        for percent in [100.0, 60.0] {
+            let mut t = Table::new("t")
+                .column(percent_column("a", percent))
+                .column(percent_column("b", percent));
+            arrange(&mut t, 200.0, 100.0);
+            let columns = t.column_layout();
+            assert_eq!(columns.len(), 2);
+            let total = columns.iter().map(|(_, width)| *width).sum::<f32>();
+            let right = columns[1].0 + columns[1].1;
+            assert!(
+                total <= t.inner.w + 0.01,
+                "Percent({percent}) + Percent({percent}) 总宽 {total} 超过 {}",
+                t.inner.w
+            );
+            assert!(
+                right <= t.inner.right() + 0.01,
+                "Percent({percent}) + Percent({percent}) 第二列右边界 {right} 超过 {}",
+                t.inner.right()
+            );
+        }
+    }
+
+    #[test]
+    fn table_editing_cell_aria_label_uses_current_buffer() {
+        let mut t = editable_table(vec![vec!["a0".into(), "a1".into()]]);
+        arrange(&mut t, 300.0, 100.0);
+        assert!(t.begin_cell_edit(0, 0));
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        edit_text(&mut t, &mut ctx, "X");
+
+        let row = t
+            .a11y_virtual_children()
+            .into_iter()
+            .find(|node| node.id == "t#r0")
+            .expect("应导出编辑行");
+        let cell = row
+            .children
+            .into_iter()
+            .find(|node| node.id == "t#r0c0")
+            .expect("应导出编辑格");
+        assert_eq!(cell.semantics.label, "a0X");
+        assert_eq!(cell.semantics.value, "a0X");
+    }
+
+    #[test]
+    fn table_column_header_semantics_report_sort_state() {
+        let mut t = editable_table(vec![vec!["a0".into(), "a1".into()]]);
+        arrange(&mut t, 300.0, 100.0);
+        assert_eq!(header_sort_state(&t), "none");
+
+        assert!(t.sort_by(0, SortOrder::Ascending));
+        assert_eq!(header_sort_state(&t), "ascending");
+
+        assert!(t.sort_by(0, SortOrder::Descending));
+        assert_eq!(header_sort_state(&t), "descending");
+
+        assert!(t.clear_sort());
+        assert_eq!(header_sort_state(&t), "none");
     }
 }

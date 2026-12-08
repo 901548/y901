@@ -26,7 +26,7 @@ Add the single entry crate:
 ```toml
 # Cargo.toml
 [dependencies]
-y901 = "0.5.1"
+y901 = "0.12.0"
 ```
 
 > Working inside this repository instead? Use a path dependency:
@@ -80,12 +80,7 @@ fn build() -> UiTree {
 }
 
 fn main() -> Result<(), String> {
-    let options = Options {
-        title: "Y901 · hello".to_string(),
-        width: 520,
-        height: 220,
-        ..Default::default()
-    };
+    let options = Options::new("Y901 · hello", 520, 220);
     // Platform selection happens inside `create_runtime()`:
     // application code contains no `#[cfg(target_os)]`.
     y901::create_runtime().run(Box::new(DemoHost { clicks: 0 }), Box::new(build), options)
@@ -105,6 +100,9 @@ clicks. The loop redraws only what changed.
 
 - Component gallery (from a checkout of this repository):
   `cargo run -p y901-shell --example static_page`, then try `table`, `alert`, `tree`.
+- Three-window reference app (public `y901` API only):
+  `cargo run --manifest-path examples/workbench/Cargo.toml`; it combines
+  `run_session`, `CommandPalette`, editable `Table`, `ToastQueue` and `DatePicker`.
 - Learn the widget model: `docs/FRAMEWORK_GUIDE.md` (component development guide) and
   `docs/FRAMEWORK.md` (architecture).
 - Check the support matrix before choosing a platform: `docs/PLATFORMS.md`.

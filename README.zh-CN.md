@@ -90,6 +90,7 @@ cargo run -p y901-shell --example product_components  # M3：命令面板 + 通�
 cargo run -p y901-shell --example list_view       # 虚拟列表 + 多选 + 实时行过滤
 cargo run -p y901-shell --example alert           # 四种 Alert
 cargo run -p y901-shell --example form_field      # 字段布局 + 表单聚合校验
+cargo run --manifest-path examples/workbench/Cargo.toml  # 三窗口参考应用：run_session + 产品组件
 cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/Devanagari/emoji/bidi shaped 文本
 ```
 
@@ -217,7 +218,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 2269 passed / 0 failed / 101 ignored（269 个测试目标）
+cargo test --workspace                     # 2285 passed / 0 failed / 101 ignored（269 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```

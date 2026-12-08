@@ -186,6 +186,14 @@ jobs:
           # GitHub 托管 runner 没有 GPU；Xvfb 下用 Mesa llvmpipe，
           # 让 EGL/GLES3 路径仍然得到真实执行而不是 skip。
           LIBGL_ALWAYS_SOFTWARE: "1"
+      - name: Reference app workbench (Linux host)
+        run: |
+          cargo test --manifest-path examples/workbench/Cargo.toml --locked
+          cargo clippy --manifest-path examples/workbench/Cargo.toml --all-targets -- -D warnings
+        env:
+          # 独立 manifest 的 target 与根 workspace 分开，避免 Windows/Linux
+          # host rlib 混写；Linux runner 同时覆盖 X11 后端下的 public-API 编译。
+          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-workbench-target
       - name: Developer kit template (native + wasm)
         run: bash scripts/check-template.sh
         env:

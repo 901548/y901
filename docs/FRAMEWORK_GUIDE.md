@@ -238,6 +238,14 @@ fn main() {
 }
 ```
 
+真实应用不要把事件循环抄一遍：桌面多窗口用
+`y901::create_runtime().run_session(initial, factory)`，单窗口用 `.run(...)`。
+`SessionHandle` 的 `open` / `close` / `focus` / `quit` 只在事件队列里请求动作，
+平台建窗失败通过 `SessionEvent` 异步回报；Web 固定为单 canvas，会返回
+unsupported。完整可运行骨架见
+[`examples/workbench`](../examples/workbench/README.md)：三窗口共享业务状态，
+检查器只在 `Host::idle` 读取快照，不使用框架内部通道。
+
 ## 8. 常见坑
 
 | 现象 | 原因 |
@@ -599,9 +607,9 @@ Semantics::default()
 以下行为在 CI 与当前开发机上**无法验证**（虚拟显卡拒绝 D3D11 设备创建，
 `D3D11CreateDeviceAndSwapChain` 返回 `0x80070005`），需要用户在真实 GPU 环境跑一次：
 
-1. `Options { theme: Some(Theme::LIGHT), .. }` → 窗口真的变亮
+1. `Options::new("...", 800, 600).theme(Some(Theme::LIGHT))` → 窗口真的变亮
    （不只是 `D3dBackend.theme` 字段变了）。
-2. `Options { font: Some(FontConfig { family: "JetBrains Mono".into(), size: 20.0 }), .. }`
+2. `Options::new("...", 800, 600).font(Some(FontConfig { family: "JetBrains Mono".into(), size: 20.0 }))`
    → 字号真的变大，`cell_width ≈ 10.0`。
 3. 终端里按 Enter → 命令只执行一次（控制键去重生效；此前是双写）。
 4. 终端里按 Tab → shell 补全生效，且**不切换焦点**。

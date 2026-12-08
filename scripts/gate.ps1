@@ -605,6 +605,35 @@ if ($warnCount -gt 0) {
 }
 Write-Host "[gate] ok: exit 0, 0 warnings"
 
+# ---------------------------------------------------------------- 3c. reference app
+#
+# `examples/workbench` 是独立 Cargo 工程，不进入根 workspace 的
+# `cargo test --workspace` / `cargo clippy --workspace`。如果只在 CI 里单独
+# 编译，它就不会保护“公开 API 还能不能组合成应用”这条发布契约。
+Step "workbench reference app (independent manifest: fmt / tests / clippy)"
+$workbenchManifest = Join-Path $root 'examples\workbench\Cargo.toml'
+if (-not (Test-Path -LiteralPath $workbenchManifest)) {
+    Fail "workbench manifest missing: $workbenchManifest"
+}
+$workbenchFmt = & cargo fmt --manifest-path $workbenchManifest --check 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) {
+    Write-Host $workbenchFmt
+    Fail "workbench fmt check failed"
+}
+$workbenchTests = & cargo test --manifest-path $workbenchManifest --locked @script:cargoOffline 2>&1 | Out-String
+$workbenchTestCode = $LASTEXITCODE
+if ($workbenchTestCode -ne 0) {
+    Write-Host $workbenchTests
+    Fail "workbench tests exited $workbenchTestCode"
+}
+Assert-TestRan "workbench" $workbenchTests
+$workbenchClippy = & cargo clippy --manifest-path $workbenchManifest --all-targets @script:cargoOffline -- -D warnings 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) {
+    Write-Host $workbenchClippy
+    Fail "workbench clippy failed (public-API reference app must stay warning-free)"
+}
+Write-Host "[gate] ok: workbench fmt / tests / clippy"
+
 # ---------------------------------------------------------------- 3d. shaping feature
 #
 # 默认 workspace 门禁不启用 `shaping`；如果只靠 Linux/Web job，Windows 的
@@ -663,6 +692,15 @@ if (-not $wasmTargetInstalled) {
         Fail "wasm32 workspace --all-targets check failed (exit $wasmAllCode): examples/tests contain native-only APIs"
     }
     Write-Host "[gate] ok: wasm32 workspace --all-targets check"
+
+    # 参考应用自带 workspace，不在上面的 `--workspace` 口径里；单独验证
+    # 公开 API 在 wasm32 上仍能构建 Web 单窗口路径。
+    $workbenchWasm = & cargo check --manifest-path $workbenchManifest --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host $workbenchWasm
+        Fail "workbench wasm32 check failed (public-API Web fallback no longer builds)"
+    }
+    Write-Host "[gate] ok: workbench wasm32 check"
 
     # 覆盖"用户直接依赖的两个 crate"的 wasm 编译（伞 crate + shell），而不只是 backend-web：
     # 这样一旦有人往 y901 / y901-shell 的库代码里加了 std::fs 这类 wasm 不可用 API，门禁立刻红。

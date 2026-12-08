@@ -928,8 +928,9 @@ fn finite_extent(max: f32, min: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TextInput;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::Modifiers;
+    use y901_ui::{FocusError, Modifiers, Stack, UiTree};
 
     const W: f32 = 800.0;
     const H: f32 = 600.0;
@@ -1212,6 +1213,72 @@ mod tests {
         );
         assert!(!palette.is_open());
         assert_eq!(close_ctx.focus_request.as_deref(), Some("editor"));
+    }
+
+    fn open_palette_tree() -> UiTree {
+        let editor = TextInput::new("editor");
+        let mut palette = sample();
+        palette.set_return_focus("editor");
+        let root = Stack::new("root")
+            .push(Box::new(editor))
+            .push(Box::new(palette));
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(W, H), &Metrics);
+        assert!(tree.set_focus(Some("editor".to_string())).is_ok());
+        let palette = tree
+            .node_as_mut::<CommandPalette>("palette")
+            .expect("palette node");
+        palette.open();
+        tree.mark_layout_dirty("palette");
+        tree.request_layout();
+        tree.layout(Size::new(W, H), &Metrics);
+        assert_eq!(
+            tree.set_focus(Some("editor".to_string())),
+            Err(FocusError::Vetoed),
+            "打开的面板必须构成真实模态作用域"
+        );
+        assert!(tree.set_focus(Some("palette".to_string())).is_ok());
+        tree
+    }
+
+    fn assert_palette_closed_and_focus_restored(mut tree: UiTree) {
+        tree.layout(Size::new(W, H), &Metrics);
+        assert!(!tree.find("palette").expect("palette node").is_open());
+        assert_eq!(tree.focus(), Some("editor"));
+    }
+
+    #[test]
+    fn real_tree_escape_returns_focus_after_modal_scope_rebuild() {
+        let mut tree = open_palette_tree();
+        let event = UiEvent::Key {
+            key: Key::Escape,
+            modifiers: Default::default(),
+        };
+        assert!(tree.dispatch(&event).needs_relayout());
+        assert_palette_closed_and_focus_restored(tree);
+    }
+
+    #[test]
+    fn real_tree_enter_returns_focus_after_executing_command() {
+        let mut tree = open_palette_tree();
+        let event = UiEvent::Key {
+            key: Key::Enter,
+            modifiers: Default::default(),
+        };
+        assert!(tree.dispatch(&event).needs_relayout());
+        assert_palette_closed_and_focus_restored(tree);
+    }
+
+    #[test]
+    fn real_tree_backdrop_click_returns_focus() {
+        let mut tree = open_palette_tree();
+        let event = UiEvent::MouseUp {
+            pos: Pos::new(2.0, 2.0),
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        };
+        assert!(tree.dispatch(&event).needs_relayout());
+        assert_palette_closed_and_focus_restored(tree);
     }
 
     #[test]

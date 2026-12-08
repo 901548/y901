@@ -1,0 +1,21 @@
+[package]
+name = "y901-workbench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Y901 0.13 M4 参考应用：多窗口任务工作台"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/901548/y901"
+
+# 参考应用是独立工程，不加入框架根 workspace，方便直接复制成新项目。
+[workspace]
+resolver = "2"
+
+[dependencies]
+y901 = { path = "../../crates/y901", version = "0.13.0" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+[lib]
+crate-type = ["cdylib", "rlib"]

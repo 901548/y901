@@ -62,6 +62,8 @@
 // - `template`：在独立 `y901-app` 模板页验证 `create_runtime()` 的单实例登记、
 //   Quit 命令在 Host 借用期间请求销毁时的延迟收尾（microtask）、IME 移除与
 //   注册表清空；防止“临时 Box 析构后 rAF 停摆”和“销毁静默失败”回归。
+// - `workbench`：在 `examples/workbench` 的 Web 单窗口降级页验证真实首帧、
+//   核心语义节点、canvas 非空像素，以及 Ctrl+K 打开/关闭命令面板和焦点归还。
 //
 // 为什么不用 `--dump-dom`：Chrome 的 dump-dom + virtual-time-budget 不会推进
 // requestAnimationFrame，也不会投递 ResizeObserver 回调（最小页面反证 rAF=0）。
@@ -11144,6 +11146,140 @@ async function runNvdaEditableReadMode(send) {
   };
 }
 
+async function runWorkbenchMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  let lastReady = false;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      lastReady = Boolean(
+        await evaluate(send, 'window.y901WorkbenchReady === true')
+      );
+      if (lastReady) break;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  if (!lastReady) {
+    throw new Error(
+      `工作台 Web 入口未就绪：${lastError || 'y901WorkbenchReady 未置位'}；` +
+        `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+    );
+  }
+
+  const requiredIds = [
+    'workbench.root',
+    'workbench.table',
+    'workbench.palette',
+    'workbench.toasts',
+    'workbench.dialog'
+  ];
+  const tree = await waitForTree(
+    send,
+    (root) => requiredIds.every((id) => findNode(root, id)),
+    '工作台首帧语义树'
+  );
+  const missing = requiredIds.filter((id) => !findNode(tree, id));
+  if (missing.length > 0) {
+    throw new Error(`工作台缺少语义节点：${missing.join(', ')}`);
+  }
+
+  const pixelExpression = `(() => {
+    const canvas = document.getElementById('y901-canvas');
+    if (!canvas) return { error: 'missing canvas' };
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { error: 'missing 2d context' };
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const base = [data[0], data[1], data[2], data[3]];
+    const colors = new Set();
+    let nonBackground = 0;
+    let sampled = 0;
+    for (let i = 0; i < data.length; i += 4 * 7) {
+      sampled++;
+      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+      if (colors.size < 64) colors.add(key);
+      if (
+        Math.abs(data[i] - base[0]) > 8 ||
+        Math.abs(data[i + 1] - base[1]) > 8 ||
+        Math.abs(data[i + 2] - base[2]) > 8 ||
+        Math.abs(data[i + 3] - base[3]) > 8
+      ) {
+        nonBackground++;
+      }
+    }
+    return {
+      width: canvas.width,
+      height: canvas.height,
+      sampled,
+      colors: colors.size,
+      nonBackground
+    };
+  })()`;
+  let pixels = null;
+  while (Date.now() < deadline) {
+    pixels = await evaluate(send, pixelExpression);
+    if (
+      pixels &&
+      pixels.width > 0 &&
+      pixels.height > 0 &&
+      pixels.colors >= 4 &&
+      pixels.nonBackground >= 50
+    ) {
+      break;
+    }
+    await sleep(50);
+  }
+  if (pixels?.error) throw new Error(`工作台 canvas 读取失败：${pixels.error}`);
+  if (!(pixels.width > 0) || !(pixels.height > 0)) {
+    throw new Error(`工作台 canvas 尺寸无效：${JSON.stringify(pixels)}`);
+  }
+  if (pixels.colors < 4 || pixels.nonBackground < 50) {
+    throw new Error(`工作台 canvas 未出现真实界面像素：${JSON.stringify(pixels)}`);
+  }
+
+  // Web 键盘闸门只接受焦点属于本 runtime（canvas 或隐藏 IME 代理）的按键；
+  // 先真实点击表格，再发 Ctrl+K，避免在 body 焦点上误判为“不抢页面按键”。
+  await dispatchClick(send, 600, 300);
+  await sleep(100);
+  await dispatchCtrlKey(send, 'k', 'KeyK', 75);
+  await waitForTree(
+    send,
+    (root) => findNode(root, 'workbench.palette')?.focused === true,
+    'Ctrl+K 打开命令面板'
+  );
+
+  await dispatchCtrlKey(send, 'k', 'KeyK', 75);
+  await waitForTree(
+    send,
+    (root) => findNode(root, 'workbench.palette')?.focused !== true,
+    'Ctrl+K 关闭命令面板并归还焦点'
+  );
+
+  const runtime = await evaluate(
+    send,
+    `(() => {
+      const raw = window.y901RendererProbe?.();
+      return raw ? JSON.parse(raw) : null;
+    })()`
+  );
+  return {
+    mode: 'workbench',
+    title: await evaluate(send, 'document.title'),
+    canvas: {
+      width: pixels.width,
+      height: pixels.height,
+      sampled: pixels.sampled,
+      colors: pixels.colors,
+      nonBackground: pixels.nonBackground
+    },
+    requiredIds,
+    paletteOpenedByCtrlK: true,
+    paletteClosedByCtrlK: true,
+    renderer: runtime?.renderer ?? runtime ?? null
+  };
+}
+
 async function main() {
   const target = await findPageTarget();
   const { ws, send } = await connect(target.webSocketDebuggerUrl);
@@ -11192,6 +11328,7 @@ async function main() {
     else if (mode === 'clipboarddenied')
       result = await runClipboardDeniedMode(send);
     else if (mode === 'template') result = await runTemplateLifecycleMode(send);
+    else if (mode === 'workbench') result = await runWorkbenchMode(send);
     else throw new Error(`未知模式：${mode}`);
 
     if (fatalDiagnostics.length > 0) {
