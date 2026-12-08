@@ -821,6 +821,25 @@ if ($WebSmoke) {
     Write-Host "[gate] NOTICE: strict Web smoke not run (pass -WebSmoke for release-grade browser verification)"
 }
 
+# ---------------------------------------------------------------- doc numbers (input tree must still be clean)
+# 为什么在 A11y smoke 之前：a11y-smoke.ps1 会重写受跟踪的
+# docs/evidence/a11y-smoke-YYYY-MM-DD.log。若把数字校验放在它后面，-ReleaseEvidence
+# 会把门禁自己生成的证据当成"工作树不干净"，形成必然失败的死循环。
+$docNumberMode = if ($ReleaseEvidence) { 'release: HEAD-bound + clean tree' } else { 'dev: unbound evidence allowed' }
+Step "doc numbers match docs/evidence/numbers.txt ($docNumberMode)"
+$docNumberArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'sync-doc-numbers.ps1'), '-Check')
+if ($ReleaseEvidence) { $docNumberArgs += '-RequireHeadBound' }
+& powershell @docNumberArgs | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    if ($ReleaseEvidence) {
+        Write-Host "[gate] HINT: commit/freeze the final tree, rerun tests and Linux verify, then regenerate docs/evidence/numbers.txt and linux-numbers.txt"
+    } else {
+        Write-Host "[gate] HINT: run 'pwsh -File scripts/sync-doc-numbers.ps1' to fix doc numbers"
+    }
+    Fail "doc numbers out of sync or not release-bound"
+}
+Write-Host "[gate] ok: doc numbers in sync ($docNumberMode)"
+
 # ---------------------------------------------------------------- 4e. native popup A11y smoke (opt-in)
 if ($A11ySmoke) {
     Step "Win32 native popup A11y smoke (real window/UIA; opt-in)"
@@ -900,22 +919,6 @@ if ($LASTEXITCODE -ne 0) {
     Fail "block dependency violation (see docs/ARCHITECTURE_BLOCKS.md)"
 }
 Write-Host "[gate] ok: block dependencies match the architecture policy"
-
-# ---------------------------------------------------------------- doc numbers (appended)
-$docNumberMode = if ($ReleaseEvidence) { 'release: HEAD-bound + clean tree' } else { 'dev: unbound evidence allowed' }
-Step "doc numbers match docs/evidence/numbers.txt ($docNumberMode)"
-$docNumberArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'sync-doc-numbers.ps1'), '-Check')
-if ($ReleaseEvidence) { $docNumberArgs += '-RequireHeadBound' }
-& powershell @docNumberArgs | Out-Host
-if ($LASTEXITCODE -ne 0) {
-    if ($ReleaseEvidence) {
-        Write-Host "[gate] HINT: commit/freeze the final tree, rerun tests and Linux verify, then regenerate docs/evidence/numbers.txt and linux-numbers.txt"
-    } else {
-        Write-Host "[gate] HINT: run 'pwsh -File scripts/sync-doc-numbers.ps1' to fix doc numbers"
-    }
-    Fail "doc numbers out of sync or not release-bound"
-}
-Write-Host "[gate] ok: doc numbers in sync ($docNumberMode)"
 
 # ---------------------------------------------------------------- doc-number checker self-test
 # 为什么门禁要跑"检查器的检查"：本轮之前 `-Check` 只认加粗写法，README 里非加粗的
