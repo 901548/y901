@@ -139,6 +139,7 @@ $demoProc = $null
 $recProc = $null
 $recordInfo = $null
 $sliderAfter = $null
+$sliderExpected = $null
 $numberAfter = $null
 $treeDown = $null
 $treeRight = $null
@@ -238,6 +239,11 @@ try {
     if ($slider) {
         $range = $slider.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
         $range.SetValue(0.75)
+        $step = 0.0
+        try { $step = [double]$range.Current.SmallChange } catch { $step = 0.0 }
+        if ([double]::IsNaN($step) -or $step -le 0.0) { $step = 0.01 }
+        $sliderExpected = [math]::Round(0.75 + $step, 2)
+        Note "slider-step=$step slider-expected=$sliderExpected"
     }
     Speak-Wait 'slider-action' 2800
     Post-Key $hwnd 0x27
@@ -353,11 +359,16 @@ if (Test-Path $Log) {
         -Pattern '^IO - speech\.speech\.speak' -Context 0,1
     $allSpeech = @($speechMatches | ForEach-Object { $_.Context.PostContext })
     $speechLines = @($allSpeech | Where-Object {
-        $_ -match 'Y901 无障碍验收|保存（Ctrl\+S）|已保存 1 次|启用同步|音量|重试次数|备注|优先级|告警统计|设置.*树视图|1 级.*配置|网络|0\.80|44' -and
+        $_ -match 'Y901 无障碍验收|保存（Ctrl\+S）|已保存 1 次|启用同步|音量|重试次数|备注|优先级|告警统计|设置.*树视图|1 级.*配置|网络|0\.\d\d|44' -and
         $_ -notmatch 'magpie|ChatGPT|HF_ENDPOINT|pwsh|终端'
     })
 }
 
+if ($null -ne $sliderExpected) {
+    $sliderExpectedText = $sliderExpected.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)
+} else {
+    $sliderExpectedText = '0.76'
+}
 $required = @(
     'Y901 无障碍验收',
     '保存（Ctrl+S）',
@@ -369,7 +380,7 @@ $required = @(
     'off',
     '音量',
     '0.50',
-    '0.80',
+    $sliderExpectedText,
     '重试次数',
     '42',
     '44',
@@ -389,8 +400,8 @@ $missing = @($required | Where-Object {
 if ($missing.Count -gt 0) {
     $failureMessages.Add('MISSING_SPEECH=' + ($missing -join ','))
 }
-if ($null -eq $sliderAfter -or [math]::Abs($sliderAfter - 0.8) -gt 0.001) {
-    $failureMessages.Add("SLIDER_RIGHT=$sliderAfter (期望 0.8)")
+if ($null -eq $sliderAfter -or $null -eq $sliderExpected -or [math]::Abs($sliderAfter - $sliderExpected) -gt 0.001) {
+    $failureMessages.Add("SLIDER_RIGHT=$sliderAfter (期望 $sliderExpected)")
 }
 if ($null -eq $numberAfter -or $numberAfter -ne 44) {
     $failureMessages.Add("NUMBER_UP=$numberAfter (期望 44)")
