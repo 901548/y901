@@ -1,11 +1,11 @@
 # DO NOT EDIT - regenerate with: pwsh -File scripts/sync-doc-numbers.ps1
 # HEAD / WORKTREE_DIRTY bind this file to the checkout that produced the counts.
-HEAD=de38732a487f9be4a928d0fccdc4d73b589649e8
-WORKTREE_DIRTY=0
-passed=2191
+HEAD=2e8e8356254626fa32460177d4380bc1f9a1dcf6
+WORKTREE_DIRTY=1
+passed=2269
 ignored=101
 # targets = number of test binaries ('test result:' lines in the default run)
 targets=269
 # include_ignored = observed passed count from a full --include-ignored run
-include_ignored=2292
-baseline=2191
+include_ignored=2370
+baseline=2269

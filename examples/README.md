@@ -14,6 +14,7 @@
 | shell hello | `cargo run -p y901-shell --example hello` | 直接使用 `y901-shell` |
 | shell hello world | `cargo run -p y901-shell --example hello_world` | 最小窗口 + 运行时生命周期 |
 | 端到端 demo | `cargo run -p y901-shell --example app_demo` | 组合页面和真实事件路径 |
+| M3 产品组件综合 | `cargo run -p y901-shell --example product_components` | CommandPalette + Toast + DatePicker + 可编辑 Table |
 
 ## 最小自定义 Widget
 

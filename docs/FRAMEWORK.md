@@ -287,7 +287,7 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-08 复测）为 2191 项通过、101 项忽略（269 个测试目标）。
+Windows 工作区测试运行记录（2026-12-08 M3 轮）为 2269 项通过、101 项忽略（269 个测试目标）。
 Linux 2026-12-08 干净树证据（HEAD=de38732）为 2126 项通过、44 项忽略（269 个测试目标，见
 `docs/evidence/linux-numbers.txt` 与 `docs/evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log`）。
 
@@ -814,6 +814,10 @@ let list = ListView::new("chat", 24.0)
 | `Table` | `.command(Command)` | 行选中：`args = {"row": usize, "rows": [usize], "selected_count": usize}`（`row` = 活动行，`rows` = 完整选择集合） |
 | `Table` | `.sort_command(Command)` | 排序：`args = {"column": isize, "descending": 0/1, "sort_keys": [{"column": usize, "descending": 0/1}, ...]}`（`column=-1` / 空数组 = 取消排序） |
 | `Table` | `.column_resize_command(Command)` | 列宽：`args = {"column": usize, "width": f64, "next_width": f64}`（逻辑像素） |
+| `Table` | `.edit_command(Command)` | 单元格提交成功：`args = {"row": usize, "column": usize, "old": String, "new": String}` |
+| `CommandPalette` | `.command(Command)` | 选中命令：`args = {"id": String, "query": String}` |
+| `ToastQueue` | `.command(Command)` | 队列级默认动作：`args = {"toast": ToastId, "action": String}` |
+| `DatePicker` | `.change_command(Command)` | 用户提交日期：`args = {"date": "YYYY-MM-DD"}` |
 | `EmptyState` | `.action(label, Command)` | `args = null` |
 | `ErrorState` | `.action(label, Command)` | `args = null` |
 | `ComboBox` | `.on_change(fn(usize))` / `.change_command(Command)` | 选中项变化：`args = {"index": usize}`；`.command()` 是历史兼容别名 |
@@ -1148,6 +1152,77 @@ let count = table.selection_len();
 无障碍虚拟行现在通过 `Semantics::selected` 报真实选中状态，容器语义新增
 `selected_count` 与 `multi_select`。选择命令保留 `row` 兼容字段，并新增
 `rows` 数组与 `selected_count`，业务一次就能拿到完整集合。
+
+### M3 产品组件：CommandPalette / Toast / DatePicker / 可编辑 Table
+
+四个组件都只通过 `Command` 表达意图，应用在 `Host::command` 里统一分派。
+完整可运行组合见
+`crates/y901-shell/examples/product_components.rs`。
+
+```rust
+use y901_ui::{Command, json::Json};
+use y901_widgets::{
+    CommandPalette, Date, DatePicker, PaletteCommand, Table, TableColumn, Toast, ToastKind,
+    ToastQueue,
+};
+
+// 命令面板是 Stack 覆盖层；打开/关闭后需要重排并显式设焦点。
+let palette = CommandPalette::new("palette")
+    .label("命令面板")
+    .commands(vec![
+        PaletteCommand::new("app.new", "新建").keyword("new"),
+        PaletteCommand::new("app.date", "打开日期选择"),
+    ])
+    .command(Command::app("app.palette", Json::Null));
+
+// 通知队列不抢焦点；超时由 Tick 驱动，不创建后台定时器。
+let toasts = ToastQueue::new("toasts")
+    .command(Command::app("app.toast-event", Json::Null));
+let mut success = Toast::with_message("saved", "保存成功")
+    .kind(ToastKind::Success)
+    .no_timeout();
+
+// 日期选择器使用平台无关的公历算法；越界写入会被拒绝并保留旧值。
+let picker = DatePicker::new("due")
+    .label("截止日期")
+    .value(Date::new(2026, 12, 31))
+    .min_date(Date::new(2026, 1, 1))
+    .max_date(Date::new(2027, 12, 31))
+    .change_command(Command::app("app.due", Json::Null));
+
+// 可编辑表格：Enter/F2 进入，Enter 提交，Esc 取消；校验失败保留输入。
+let table = Table::new("tasks")
+    .column(TableColumn::flex("任务"))
+    .column(TableColumn::fixed("状态", 110.0))
+    .editable(true)
+    .edit_command(Command::app("app.edit", Json::Null))
+    .cell_validator(|text| {
+        if text.trim().is_empty() {
+            Err("不能为空".into())
+        } else {
+            Ok(())
+        }
+    });
+```
+
+应用层打开命令面板时，先保存当前焦点再调用 `open()`，随后
+`tree.request_layout()` / `tree.invalidate_all()` 并
+`tree.set_focus(Some("palette".into()))`。面板的 `Esc` / `Enter` 关闭路径
+会把焦点归还给捕获的目标。示例中的 `Ctrl+K` 由 `Host::event` 处理，因为
+全局快捷键属于应用策略，不属于组件状态机。
+
+通知队列的 `wants_tick()` 只在该队列存在超时项时为真；日期选择器只在
+打开、挂起打开/关闭或待吸收弹层值时订阅 Tick，静止组件不会让窗口永久
+按 16ms 心跳。
+
+已知边界（0.13 M3 工作树）：
+
+- `ToastQueue` 的命中矩形是可见卡片并集，卡片之间的空隙仍落在包围盒内；
+  精确逐卡片穿透需要框架提供多命中矩形或真实子节点。
+- 程序化 `Table::commit_cell_edit()` 没有 `EventCtx`，不会发命令；键盘/IME
+  提交路径会发。Tab 提交后只移动活动格，不自动进入下一格编辑。
+- 过滤隐藏正在编辑的数据行时，Tab 无法推导下一可见格；尚未实现双击进入编辑。
+- 窄列中的校验错误文字可能被裁剪，输入本身不会丢失。
 
 ## 19. 语义色常量
 

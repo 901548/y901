@@ -65,11 +65,11 @@ fn main() -> Result<(), String> {
 | 类别 | 组件 |
 |---|---|
 | 基础输入 | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
-| 表单组合 | `FormField`（标签 / 帮助 / 错误语义）+ `Form`（有序校验、错误汇总、首个无效字段聚焦） |
+| 表单组合 | `FormField`（标签 / 帮助 / 错误语义）+ `Form`（有序校验、错误汇总、首个无效字段聚焦）+ `DatePicker` |
 | 容器/布局 | `Flex`（含 `radius`/`border`）`Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
-| 数据展示 | `Table` `ListView` `TreeView` `Image` `RichText` `TextLabel` |
-| 反馈/状态 | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` |
-| 导航/浮层 | `Menu` `Dialog` `ContextMenu` `Tooltip` |
+| 数据展示 | `Table`（含可编辑单元格）`ListView` `TreeView` `Image` `RichText` `TextLabel` |
+| 反馈/状态 | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` `ToastQueue` |
+| 导航/浮层 | `CommandPalette` `Menu` `Dialog` `ContextMenu` `Tooltip` |
 
 ## 快速开始
 
@@ -86,6 +86,7 @@ cargo run --example hello -p y901
 # 组件画廊（在 y901-shell 里，所以要 -p）
 cargo run -p y901-shell --example static_page     # 一屏静态页面：排版/颜色/圆角
 cargo run -p y901-shell --example table           # 多列表格 + 多选 + 多键排序 + 列宽拖拽 + 行过滤
+cargo run -p y901-shell --example product_components  # M3：命令面板 + 通知 + 日期选择 + 可编辑表格
 cargo run -p y901-shell --example list_view       # 虚拟列表 + 多选 + 实时行过滤
 cargo run -p y901-shell --example alert           # 四种 Alert
 cargo run -p y901-shell --example form_field      # 字段布局 + 表单聚合校验
@@ -216,7 +217,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 2191 passed / 0 failed / 101 ignored（269 个测试目标）
+cargo test --workspace                     # 2269 passed / 0 failed / 101 ignored（269 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```

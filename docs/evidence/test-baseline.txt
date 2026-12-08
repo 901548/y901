@@ -852,4 +852,8 @@
 #     passed 2191, failed 0, ignored 101 / 269 targets
 #   (+2 default: X11 frame-retry grab regression, Win32 IME source/epoch unit tests;
 #    ignored +3: Win32 real-window focus/IME/DPI cases)
-2191
+# Measured at 2026-12-08 (0.13 M3 CommandPalette/Toast/DatePicker/editable Table):
+#   default cargo test --workspace --offline
+#     passed 2269, failed 0, ignored 101 / 269 targets
+#   (+78: CommandPalette 15, Toast 18, DatePicker 23, editable Table 22)
+2269

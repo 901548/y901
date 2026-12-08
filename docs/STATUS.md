@@ -11,8 +11,10 @@
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **测试记录（0.13 M2 干净树候选，当前）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
-- **inventory**: **232 binaries / 2283 tests**（sum=2283 == listed=2283）；[test-inventory.txt](evidence/test-inventory.txt)。
+- **测试记录（0.13 M2 干净树候选，历史）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
+- **测试记录（0.13 M3 默认轮，当前）**: Windows `passed=2269` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2370` / `failed=0`；较 M2 净增 78 条（CommandPalette 15、Toast 18、DatePicker 23、可编辑 Table 22）。当前证据绑定工作树 HEAD `2e8e835` / `WORKTREE_DIRTY=1`；干净树候选与 Linux 复测待补。Linux 最近干净树仍为 M2 的 `passed=2126` / `ignored=44` / `targets=269`。
+- **M3 产品组件（2026-12-08，工作树）**: `CommandPalette`、`ToastQueue`、`DatePicker` 和可编辑 `Table` 已加入 `y901-widgets`，并从根级与 `y901::prelude` 导出；综合示例 `cargo run -p y901-shell --example product_components` 实际串联四者。聚焦测试：CommandPalette 15、Toast 18、DatePicker 23、Table 60 全通过。DatePicker 改为按需 Tick；Toast 空队列不再拦截底层点击。完整干净树门禁、Linux/Web 复测和 M3 提交尚未完成；已知边界见下方“续一百六十八”。
+- **inventory**: **232 binaries / 2361 tests**（sum=2361 == listed=2361）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
@@ -20,13 +22,45 @@
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
-- **下一步（2026-12-08）**: 0.13 M0 / M1 已完成。M2 核心多窗口会话契约、
-  Win32/X11 `run_session` / `request_focus`、`multi_window` 会话示例和 shell
-  重导出已落盘；Win32 焦点/IME/原生弹层 DPI 隔离与 X11 grab/XID/root
-  children 回归已实测通过；Windows 完整 `GATE OK` 与 Linux 15/15 步验收均已
-  在干净树候选 `de38732` 上通过。剩余：跨窗口拖放的平台语义已记录但未提供
-  进程内 payload、`multi_window` 人工外观走查、真实输入法/物理跨显示器硬件
-  验收与推送。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+- **下一步（2026-12-08）**: 0.13 M0 / M1 / M2 已完成并推送。M3 四个产品组件
+  已在工作树实现并通过聚焦测试，下一步是格式化、widgets/facade 文档门禁、
+  完整 Windows 干净树门禁、Linux 15 步复测与 Web smoke；通过后再提交 M3 并
+  进入 M4 参考应用。跨窗口拖放仍只有平台级载荷语义，`multi_window` 人工外观
+  走查、真实输入法/物理跨显示器硬件验收保留为后续项。0.12 M5 Web 实验项
+  仍保持默认关闭，不作为 0.13 主线承诺。
+
+## 2026-12-08（续一百六十八）：0.13 M3 四个产品组件（工作树）
+
+- **入口与导出**：新增 `command_palette.rs`、`toast.rs`、`date_picker.rs`，并扩展
+  `table.rs`；`y901-widgets` 根级与 `y901::prelude` 导出
+  `CommandPalette` / `PaletteCommand`、`Toast` / `ToastAction` / `ToastKind` /
+  `ToastQueue`、`Date` / `DatePicker`、`Table`。`CommandPalette` 补了
+  `as_any_mut`，应用可通过 `tree.node_as_mut::<CommandPalette>` 打开/关闭。
+- **CommandPalette**：全屏 `Stack` 覆盖层；过滤匹配标题/id/keyword，上下/Page/
+  Home/End/Enter/Esc/Text/Compose 和鼠标选择；禁用项不可执行；虚拟 OPTION 与
+  焦点归还；命令参数 `{"id", "query"}`。Win32 空格现在通过 `Key::Char(' ')`
+  进入查询。**15 条通过**。
+- **ToastQueue**：队列上限 8、可见上限 3、默认 5s 超时，支持手动关闭、动作按钮、
+  队列级默认命令、ALERT/dismiss/action 虚拟语义；无后台定时器，超时由 Tick
+  消费。命中矩形改为可见卡片并集，空队列为 `Rect::ZERO`，不再挡住底层控件。
+  **18 条通过**。
+- **DatePicker**：纯 Rust 公历 `Date`（解析/格式化/加减天月/闰年），最小/最大
+  边界、弹层日历键盘导航、程序化 open/close、越界写入拒绝并保留旧值、
+  COMBOBOX + grid/CELL 语义。`wants_tick()` 收紧为
+  `pending_open || pending_close || open || shared.is_some()`，静止控件不再永久
+  16ms 心跳。**23 条通过**。
+- **可编辑 Table**：`editable(true)` / `edit_command` / `cell_validator` /
+  `begin_cell_edit` / `commit_cell_edit` / `cancel_cell_edit` / `edit_state`；
+  Enter/F2 进入，Enter/Tab 提交，Esc 取消；校验失败保留输入与编辑态；IME
+  缓冲、虚拟滚动状态保持、提交命令 `{"row","column","old","new"}` 均有测试。
+  **table 过滤测试 60 条通过**（含 2 条 text_area 命中）。
+- **综合示例**：`crates/y901-shell/examples/product_components.rs` 使用四个组件，
+  `Ctrl+K` 由 `Host::event` 打开命令面板，按钮/表格/日期/通知事件都走
+  `Host::command`；`cargo check -p y901-shell --example product_components` 通过。
+- **已知边界**：`ToastQueue` 多卡片间隙仍落在并集包围盒内；程序化
+  `Table::commit_cell_edit()` 不发命令；Tab 提交后只移动活动格、不自动进入编辑；
+  过滤隐藏正在编辑行时 Tab 无法推导下一可见格；未实现双击进入编辑；窄列错误
+  文字可能被裁剪。完整干净树门禁与 Linux/Web 复测尚未执行。
 
 ## 2026-12-08（续一百六十七）：0.13 M2 X11 grab 与 Win32 焦点/IME/DPI 隔离（候选 `de38732`）
 
@@ -52,7 +86,7 @@
 - **Win32 验收**：`native_popup_win32 --include-ignored --test-threads=1`
   **24 passed**，含双窗口会话焦点、同 owner 双弹层迟到 IME END、弹层 DPI
   三条真实窗口用例；`y901-backend-win32 --lib` **164 passed / 2 ignored**。<!-- counts-exempt -->
-- **计数**：Windows 默认 **2191 passed / 0 failed / 101 ignored / 269 targets**，
+- **计数**：Windows 默认 **2191 passed / 0 failed / 101 ignored / 269 targets**，<!-- counts-exempt -->
   `--include-ignored` **2292 passed / 0 failed**；inventory **232 binaries /<!-- counts-exempt -->
   2283 tests**。证据 [numbers.txt](evidence/numbers.txt)、
   [test-inventory.txt](evidence/test-inventory.txt)。

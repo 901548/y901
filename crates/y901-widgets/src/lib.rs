@@ -13,8 +13,12 @@
 //! - [`TextLabel`]：只显示文字
 //! - [`TextInput`]：单行输入（含 IME / 选区 / 剪贴板抽象）
 //! - [`Form`]/[`FormField`]：表单聚合校验与字段包装
+//! - [`DatePicker`]：公历日期弹层选择与最小/最大边界
+//! - [`Table`]：数据表格（排序、过滤、多选、列宽拖拽与可编辑单元格）
 //! - [`ScrollView`]：滚动容器（局部重绘友好）
 //! - [`ListView`]：通用虚拟列表（行内容由回调提供）
+//! - [`CommandPalette`]：键盘优先的应用命令检索与执行覆盖层
+//! - [`ToastQueue`]：带超时、动作与 live region 语义的通知队列
 //! - [`StyledText`]：富文本（段落 + 代码块）
 //! - [`Flex`]/[`Stack`]：布局（在 `y901_ui` 里）
 //! - [`Menu`]/[`Dialog`]：浮层内容（挂载交 `UiTree::popups`）
@@ -28,7 +32,9 @@ pub mod badge;
 pub mod button;
 pub mod checkbox;
 pub mod combo_box;
+pub mod command_palette;
 pub mod context_menu;
+pub mod date_picker;
 pub mod empty_state;
 pub mod error_state;
 pub mod form;
@@ -56,6 +62,7 @@ pub mod table;
 pub mod tabs;
 pub mod text_area;
 pub mod text_input;
+pub mod toast;
 pub mod tooltip;
 pub mod tree_view;
 mod triangle;
@@ -64,7 +71,9 @@ pub use badge::{Badge, BadgeKind};
 pub use button::Button;
 pub use checkbox::Checkbox;
 pub use combo_box::ComboBox;
+pub use command_palette::{CommandPalette, PaletteCommand};
 pub use context_menu::ContextMenu;
+pub use date_picker::{Date, DatePicker};
 pub use image::Image;
 pub use label::{parse_color, TextLabel};
 pub use list::VerticalList;
@@ -118,7 +127,11 @@ pub use menu_bar::{MenuBar, MenuEntry};
 pub use number_input::NumberInput;
 pub use spinner::Spinner;
 pub use switch::Switch;
-pub use table::{SortOrder, Table, TableColumn};
+pub use table::{CellEditState, SortOrder, Table, TableCellEdit, TableColumn};
+pub use toast::{
+    Toast, ToastAction, ToastId, ToastKind, ToastQueue, DEFAULT_MAX_QUEUE, DEFAULT_MAX_VISIBLE,
+    DEFAULT_TIMEOUT,
+};
 /// 常用控件的 glob 导入入口：`use y901_widgets::prelude::*;`。
 ///
 /// 为什么单独一个 prelude 而不是让用户 `use y901_widgets::*`：
@@ -126,7 +139,8 @@ pub use table::{SortOrder, Table, TableColumn};
 /// 也塞进作用域，容易与业务自己的同名类型撞车。这里只放"画界面几乎必用"的那批。
 pub mod prelude {
     pub use crate::{
-        Badge, Button, Checkbox, ComboBox, Form, FormField, Image, ProgressBar, RadioGroup,
-        ScrollView, Slider, Spinner, Switch, Tabs, TextInput, TextLabel, Tooltip, VerticalList,
+        Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, Form, FormField,
+        Image, ProgressBar, RadioGroup, ScrollView, Slider, Spinner, Switch, Table, Tabs,
+        TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
     };
 }

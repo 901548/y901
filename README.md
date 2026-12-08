@@ -109,11 +109,11 @@ cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/
 | Category | Widgets |
 |---|---|
 | Input | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
-| Form | `FormField` (label/help/error semantics) + `Form` (ordered validation, error summary, first-invalid focus) |
+| Form | `FormField` (label/help/error semantics) + `Form` (ordered validation, error summary, first-invalid focus) + `DatePicker` |
 | Layout | `Flex` (with `radius`/`border`) `Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
-| Data | `Table` `ListView` `TreeView` `Image` `RichText` `TextLabel` |
-| Feedback | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` |
-| Navigation | `Menu` `Dialog` `ContextMenu` `Tooltip` |
+| Data | `Table` (editable cells) `ListView` `TreeView` `Image` `RichText` `TextLabel` |
+| Feedback | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` `ToastQueue` |
+| Navigation | `CommandPalette` `Menu` `Dialog` `ContextMenu` `Tooltip` |
 
 ## Known limitations
 

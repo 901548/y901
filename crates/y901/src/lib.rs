@@ -122,9 +122,9 @@ pub mod prelude {
     pub use crate::runtime::{Host, Options, PlatformRuntime};
     pub use crate::ui::{Color, Constraints, Pos, Rect, Size, TextStyle, UiEvent, UiTree, Widget};
     pub use crate::widgets::{
-        Badge, Button, Checkbox, ComboBox, Form, FormField, Image, ProgressBar, RadioGroup,
-        ScrollView, Slider, Spinner, Switch, Tabs, TextArea, TextInput, TextLabel, Tooltip,
-        VerticalList,
+        Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, Form, FormField,
+        Image, ProgressBar, RadioGroup, ScrollView, Slider, Spinner, Switch, Table, Tabs, TextArea,
+        TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
     };
 }
 
@@ -154,6 +154,11 @@ mod tests {
         assert!(form
             .validate(|v| v.required("prelude.form", "", ""))
             .is_valid());
+        // M3 产品组件也必须能从门面 prelude 直接使用。
+        let _ = CommandPalette::new("prelude.palette");
+        let _ = DatePicker::new("prelude.date").value(Date::new(2026, 12, 8));
+        let _ = Table::new("prelude.table").column(y901_widgets::TableColumn::flex("名称"));
+        let _ = ToastQueue::new("prelude.toasts");
     }
 
     /// **模块别名必须指向同一个 crate**：`y901::ui` 与 `y901_ui` 是同一套类型。
