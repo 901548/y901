@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "kind": "y901.perf-frame-stability",
-  "generatedAtUtc": "2026-12-08T09:15:02.7640474Z",
+  "generatedAtUtc": "2026-12-08T10:10:52.1624030Z",
   "stability": {
     "rounds": 3,
     "maxP95Spread": 1.0,
     "maxSmallP95DeltaUs": 500.0,
-    "maxSpread": 0.22370988467090755,
-    "maxSmallDeltaUs": 44.49999999999999,
+    "maxSpread": 0.28705427043634957,
+    "maxSmallDeltaUs": 46.1,
     "pass": true,
     "backends": [
       {
@@ -16,35 +16,35 @@
         "samples": 3,
         "maxP95Spread": 1.0,
         "maxSmallP95DeltaUs": 500.0,
-        "maxSpread": 0.052151073781198674,
-        "maxSmallDeltaUs": 0.0,
+        "maxSpread": 0.028313872587573247,
+        "maxSmallDeltaUs": 0.1,
         "pass": true,
         "scenarios": {
           "full_refresh": {
             "p95Us": [
-              6909.2,
-              7164.5,
-              6909.1
+              8224.3,
+              8147.3,
+              8045.1
             ],
-            "minP95Us": 6909.1,
-            "medianP95Us": 6909.2,
-            "maxP95Us": 7164.5,
-            "deltaUs": 255.39999999999964,
-            "spread": 0.03696520581253975,
+            "minP95Us": 8045.1,
+            "medianP95Us": 8147.3,
+            "maxP95Us": 8224.3,
+            "deltaUs": 179.1999999999989,
+            "spread": 0.021995016754016532,
             "mode": "relative",
             "pass": true
           },
           "partial_dirty": {
             "p95Us": [
-              6930.4,
-              7301.7,
-              7119.7
+              8264.5,
+              8367.8,
+              8133.8
             ],
-            "minP95Us": 6930.4,
-            "medianP95Us": 7119.7,
-            "maxP95Us": 7301.7,
-            "deltaUs": 371.3000000000002,
-            "spread": 0.052151073781198674,
+            "minP95Us": 8133.8,
+            "medianP95Us": 8264.5,
+            "maxP95Us": 8367.8,
+            "deltaUs": 233.9999999999991,
+            "spread": 0.028313872587573247,
             "mode": "relative",
             "pass": true
           },
@@ -52,21 +52,21 @@
             "p95Us": [
               0.1,
               0.1,
-              0.1
+              0.2
             ],
             "minP95Us": 0.1,
             "medianP95Us": 0.1,
-            "maxP95Us": 0.1,
-            "deltaUs": 0.0,
-            "spread": 0.0,
+            "maxP95Us": 0.2,
+            "deltaUs": 0.1,
+            "spread": 1.0,
             "mode": "absolute",
             "pass": true
           }
         },
         "rawRuns": [
-          "F:\\Y901\\docs\\evidence\\performance\\perf-frame-1080p-2026-12-08-0.13-release-d3d11-r1.json",
-          "F:\\Y901\\docs\\evidence\\performance\\perf-frame-1080p-2026-12-08-0.13-release-d3d11-r2.json",
-          "F:\\Y901\\docs\\evidence\\performance\\perf-frame-1080p-2026-12-08-0.13-release-d3d11-r3.json"
+          "F:\\Y901\\target\\perf-frame-evidence-a2\\perf-frame-1080p-2026-12-08-0.13-release-d3d11-r1.json",
+          "F:\\Y901\\target\\perf-frame-evidence-a2\\perf-frame-1080p-2026-12-08-0.13-release-d3d11-r2.json",
+          "F:\\Y901\\target\\perf-frame-evidence-a2\\perf-frame-1080p-2026-12-08-0.13-release-d3d11-r3.json"
         ]
       },
       {
@@ -75,35 +75,35 @@
         "samples": 3,
         "maxP95Spread": 1.0,
         "maxSmallP95DeltaUs": 500.0,
-        "maxSpread": 0.22370988467090755,
-        "maxSmallDeltaUs": 44.49999999999999,
+        "maxSpread": 0.28705427043634957,
+        "maxSmallDeltaUs": 46.1,
         "pass": true,
         "scenarios": {
           "full_refresh": {
             "p95Us": [
-              6303.7,
-              7355.2,
-              5945.0
+              5322.6,
+              7265.9,
+              6769.8
             ],
-            "minP95Us": 5945.0,
-            "medianP95Us": 6303.7,
-            "maxP95Us": 7355.2,
-            "deltaUs": 1410.1999999999998,
-            "spread": 0.22370988467090755,
+            "minP95Us": 5322.6,
+            "medianP95Us": 6769.8,
+            "maxP95Us": 7265.9,
+            "deltaUs": 1943.2999999999993,
+            "spread": 0.28705427043634957,
             "mode": "relative",
             "pass": true
           },
           "partial_dirty": {
             "p95Us": [
-              56.6,
-              60.8,
-              101.1
+              65.4,
+              107.7,
+              61.6
             ],
-            "minP95Us": 56.6,
-            "medianP95Us": 60.8,
-            "maxP95Us": 101.1,
-            "deltaUs": 44.49999999999999,
-            "spread": 0.731907894736842,
+            "minP95Us": 61.6,
+            "medianP95Us": 65.4,
+            "maxP95Us": 107.7,
+            "deltaUs": 46.1,
+            "spread": 0.7048929663608562,
             "mode": "absolute",
             "pass": true
           },
@@ -123,9 +123,9 @@
           }
         },
         "rawRuns": [
-          "F:\\Y901\\docs\\evidence\\performance\\perf-frame-1080p-2026-12-08-0.13-release-soft-r1.json",
-          "F:\\Y901\\docs\\evidence\\performance\\perf-frame-1080p-2026-12-08-0.13-release-soft-r2.json",
-          "F:\\Y901\\docs\\evidence\\performance\\perf-frame-1080p-2026-12-08-0.13-release-soft-r3.json"
+          "F:\\Y901\\target\\perf-frame-evidence-a2\\perf-frame-1080p-2026-12-08-0.13-release-soft-r1.json",
+          "F:\\Y901\\target\\perf-frame-evidence-a2\\perf-frame-1080p-2026-12-08-0.13-release-soft-r2.json",
+          "F:\\Y901\\target\\perf-frame-evidence-a2\\perf-frame-1080p-2026-12-08-0.13-release-soft-r3.json"
         ]
       }
     ]

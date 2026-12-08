@@ -1,7 +1,7 @@
 # Y901 0.13.0 release evidence
 # 2026-12-08 Asia/Shanghai
 # HEAD: 
-8e50749375cb5b8b245beb5223244f95da9ed5f3
+ca1b885320ffef25c15e1bdaa3490ecb5dc6380a
 # Worktree: clean at start (WORKTREE_DIRTY=0)
 # Command: 
 cargo semver-checks check-release --workspace --baseline-rev v0.12.0
@@ -9,146 +9,146 @@ cargo semver-checks check-release --workspace --baseline-rev v0.12.0
 
      Cloning v0.12.0
     Building y901 v0.13.0 (current)
-       Built [   1.055s] (current)
+       Built [   0.390s] (current)
      Parsing y901 v0.13.0 (current)
-      Parsed [   0.006s] (current)
+      Parsed [   0.008s] (current)
     Building y901 v0.12.0 (baseline)
-       Built [   1.121s] (baseline)
+       Built [   3.317s] (baseline)
      Parsing y901 v0.12.0 (baseline)
       Parsed [   0.004s] (baseline)
     Checking y901 v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   8.068s] y901
+    Finished [   9.406s] y901
     Building y901-a11y v0.13.0 (current)
-       Built [   0.758s] (current)
+       Built [   0.251s] (current)
      Parsing y901-a11y v0.13.0 (current)
-      Parsed [   0.004s] (current)
+      Parsed [   0.007s] (current)
     Building y901-a11y v0.12.0 (baseline)
-       Built [   0.745s] (baseline)
+       Built [   0.696s] (baseline)
      Parsing y901-a11y v0.12.0 (baseline)
       Parsed [   0.003s] (baseline)
     Checking y901-a11y v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   5.308s] y901-a11y
+    Finished [   4.968s] y901-a11y
     Building y901-backend-web v0.13.0 (current)
-       Built [   1.147s] (current)
+       Built [   0.258s] (current)
      Parsing y901-backend-web v0.13.0 (current)
-      Parsed [   0.016s] (current)
+      Parsed [   0.022s] (current)
     Building y901-backend-web v0.12.0 (baseline)
-       Built [   1.148s] (baseline)
+       Built [   1.507s] (baseline)
      Parsing y901-backend-web v0.12.0 (baseline)
-      Parsed [   0.016s] (baseline)
+      Parsed [   0.015s] (baseline)
     Checking y901-backend-web v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   5.011s] y901-backend-web
+    Finished [   4.327s] y901-backend-web
     Building y901-backend-win32 v0.13.0 (current)
-       Built [   1.091s] (current)
+       Built [   0.281s] (current)
      Parsing y901-backend-win32 v0.13.0 (current)
-      Parsed [   0.010s] (current)
+      Parsed [   0.017s] (current)
     Building y901-backend-win32 v0.12.0 (baseline)
-       Built [   1.085s] (baseline)
+       Built [   1.165s] (baseline)
      Parsing y901-backend-win32 v0.12.0 (baseline)
-      Parsed [   0.010s] (baseline)
+      Parsed [   0.009s] (baseline)
     Checking y901-backend-win32 v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   5.152s] y901-backend-win32
+    Finished [   4.320s] y901-backend-win32
     Building y901-backend-x11 v0.13.0 (current)
-       Built [   0.584s] (current)
+       Built [   0.286s] (current)
      Parsing y901-backend-x11 v0.13.0 (current)
-      Parsed [   0.003s] (current)
+      Parsed [   0.009s] (current)
     Building y901-backend-x11 v0.12.0 (baseline)
-       Built [   0.591s] (baseline)
+       Built [   0.706s] (baseline)
      Parsing y901-backend-x11 v0.12.0 (baseline)
-      Parsed [   0.003s] (baseline)
+      Parsed [   0.004s] (baseline)
     Checking y901-backend-x11 v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   5.013s] y901-backend-x11
+    Finished [   4.964s] y901-backend-x11
     Building y901-core v0.13.0 (current)
-       Built [   0.480s] (current)
+       Built [   0.190s] (current)
      Parsing y901-core v0.13.0 (current)
-      Parsed [   0.001s] (current)
+      Parsed [   0.005s] (current)
     Building y901-core v0.12.0 (baseline)
-       Built [   0.454s] (baseline)
+       Built [   0.449s] (baseline)
      Parsing y901-core v0.12.0 (baseline)
       Parsed [   0.001s] (baseline)
     Checking y901-core v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   2.532s] y901-core
+    Finished [   2.130s] y901-core
     Building y901-extras v0.13.0 (current)
-       Built [   0.675s] (current)
+       Built [   0.254s] (current)
      Parsing y901-extras v0.13.0 (current)
       Parsed [   0.003s] (current)
     Building y901-extras v0.12.0 (baseline)
-       Built [   0.666s] (baseline)
+       Built [   0.610s] (baseline)
      Parsing y901-extras v0.12.0 (baseline)
       Parsed [   0.003s] (baseline)
     Checking y901-extras v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   3.901s] y901-extras
+    Finished [   3.372s] y901-extras
     Building y901-render v0.13.0 (current)
-       Built [   0.673s] (current)
+       Built [   0.237s] (current)
      Parsing y901-render v0.13.0 (current)
       Parsed [   0.006s] (current)
     Building y901-render v0.12.0 (baseline)
-       Built [   0.742s] (baseline)
+       Built [   0.631s] (baseline)
      Parsing y901-render v0.12.0 (baseline)
       Parsed [   0.005s] (baseline)
     Checking y901-render v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   4.037s] y901-render
+    Finished [   5.186s] y901-render
     Building y901-runtime v0.13.0 (current)
-       Built [   0.548s] (current)
+       Built [   0.195s] (current)
      Parsing y901-runtime v0.13.0 (current)
-      Parsed [   0.004s] (current)
+      Parsed [   0.005s] (current)
     Building y901-runtime v0.12.0 (baseline)
-       Built [   0.515s] (baseline)
+       Built [   0.532s] (baseline)
      Parsing y901-runtime v0.12.0 (baseline)
       Parsed [   0.004s] (baseline)
     Checking y901-runtime v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   3.719s] y901-runtime
+    Finished [   3.376s] y901-runtime
     Building y901-shell v0.13.0 (current)
-       Built [   0.907s] (current)
+       Built [   0.323s] (current)
      Parsing y901-shell v0.13.0 (current)
-      Parsed [   0.003s] (current)
+      Parsed [   0.004s] (current)
     Building y901-shell v0.12.0 (baseline)
-       Built [   0.901s] (baseline)
+       Built [   1.416s] (baseline)
      Parsing y901-shell v0.12.0 (baseline)
       Parsed [   0.003s] (baseline)
     Checking y901-shell v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   7.182s] y901-shell
+    Finished [   6.179s] y901-shell
     Building y901-ui v0.13.0 (current)
-       Built [   0.646s] (current)
+       Built [   0.188s] (current)
      Parsing y901-ui v0.13.0 (current)
-      Parsed [   0.011s] (current)
+      Parsed [   0.010s] (current)
     Building y901-ui v0.12.0 (baseline)
-       Built [   0.632s] (baseline)
+       Built [   0.665s] (baseline)
      Parsing y901-ui v0.12.0 (baseline)
-      Parsed [   0.009s] (baseline)
+      Parsed [   0.010s] (baseline)
     Checking y901-ui v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   3.895s] y901-ui
+    Finished [   3.407s] y901-ui
     Building y901-widgets v0.13.0 (current)
-       Built [   0.779s] (current)
+       Built [   0.222s] (current)
      Parsing y901-widgets v0.13.0 (current)
-      Parsed [   0.011s] (current)
+      Parsed [   0.012s] (current)
     Building y901-widgets v0.12.0 (baseline)
-       Built [   0.705s] (baseline)
+       Built [   0.730s] (baseline)
      Parsing y901-widgets v0.12.0 (baseline)
       Parsed [   0.008s] (baseline)
     Checking y901-widgets v0.12.0 -> v0.13.0 (major change)
      Checked [   0.000s] 0 checks: 0 pass, 253 skip
      Summary no semver update required
-    Finished [   4.211s] y901-widgets
+    Finished [   3.621s] y901-widgets

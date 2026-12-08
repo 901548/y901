@@ -1,7 +1,7 @@
 # Y901 0.13.0 release evidence
 # 2026-12-08 Asia/Shanghai
 # HEAD: 
-8e50749375cb5b8b245beb5223244f95da9ed5f3
+ca1b885320ffef25c15e1bdaa3490ecb5dc6380a
 # Worktree: clean at start (WORKTREE_DIRTY=0)
 # Command: 
 scripts/check-packaging.ps1
