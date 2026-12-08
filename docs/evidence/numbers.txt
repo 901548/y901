@@ -1,6 +1,6 @@
 # DO NOT EDIT - regenerate with: pwsh -File scripts/sync-doc-numbers.ps1
 # HEAD / WORKTREE_DIRTY bind this file to the checkout that produced the counts.
-HEAD=c30cdb619ed837c7098416a694e475ec047a4182
+HEAD=01b0003cae8bad5a5651a932fbdded99504a1537
 WORKTREE_DIRTY=0
 passed=2305
 ignored=101
