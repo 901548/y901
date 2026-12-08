@@ -57,31 +57,40 @@ pub mod debug {
     };
 }
 
-use y901_runtime::PlatformRuntime;
-#[cfg(all(
-    not(any(target_os = "windows", target_os = "linux")),
-    not(target_arch = "wasm32")
-))]
-use y901_runtime::{Host, Options};
-#[cfg(all(
-    not(any(target_os = "windows", target_os = "linux")),
-    not(target_arch = "wasm32")
-))]
+use y901_runtime::{Host, Options, PlatformRuntime};
 use y901_ui::UiTree;
 
 /// 创建当前平台的运行时。
 ///
 /// 返回：一个 `Box<dyn PlatformRuntime>`——业务只需调 `.run(...)`。
-/// 副作用：无（真正的窗口在 `run` 里创建）。
+///
+/// 兼容性：该入口保留历史签名，不会因为 wasm 初始化失败而 panic；失败会在
+/// 随后的 `.run(...)` / `.run_session(...)` 中以 `Err` 返回。需要尽早在创建
+/// 阶段处理错误时，使用 [`try_create_runtime`]。
+///
+/// 副作用：原生平台无（真正的窗口在 `run` 里创建）；wasm 会在创建时登记默认
+/// runtime。
 pub fn create_runtime() -> Box<dyn PlatformRuntime> {
+    match try_create_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => Box::new(RuntimeInitError { error }),
+    }
+}
+
+/// 尝试创建当前平台的运行时。
+///
+/// 与 [`create_runtime`] 的区别：wasm 的槽位预留、canvas 查找和 runtime
+/// 登记错误会在这里以 `Err` 返回，调用方无需依赖 panic 或等到 `.run(...)`
+/// 才知道初始化失败。原生平台当前没有可恢复的创建错误，因此返回 `Ok`。
+pub fn try_create_runtime() -> Result<Box<dyn PlatformRuntime>, String> {
     #[cfg(target_os = "windows")]
     {
-        Box::new(y901_backend_win32::runtime::Win32Runtime)
+        Ok(Box::new(y901_backend_win32::runtime::Win32Runtime))
     }
 
     #[cfg(target_os = "linux")]
     {
-        Box::new(y901_backend_x11::runtime::X11Runtime)
+        Ok(Box::new(y901_backend_x11::runtime::X11Runtime))
     }
 
     // **wasm32**：从页面约定 id 取 canvas（见 `docs/WASM.md` §3.2），再建浏览器运行时。
@@ -90,15 +99,13 @@ pub fn create_runtime() -> Box<dyn PlatformRuntime> {
         // 旧单实例入口也必须登记到统一注册表：rAF 闭包只持弱引用，
         // 若不登记，`run()` 返回后临时 `Box<dyn PlatformRuntime>` 一析构，
         // 下一次 rAF 就 upgrade 失败，模板页面会停在首帧。
-        let reservation = crate::wasm_entry::reserve_runtime_slot("default", "y901-canvas")
-            .expect("Y901: 默认 canvas 已被另一个 runtime 占用");
-        let runtime = web_runtime("y901-canvas", "").expect("Y901: 创建默认浏览器运行时失败");
+        let reservation = crate::wasm_entry::reserve_runtime_slot("default", "y901-canvas")?;
+        let runtime = web_runtime("y901-canvas", "")?;
         crate::wasm_entry::register_external_runtime(
             reservation,
             std::rc::Rc::clone(&runtime.state),
-        )
-        .expect("Y901: 登记默认浏览器运行时失败");
-        Box::new(runtime)
+        )?;
+        Ok(Box::new(runtime))
     }
 
     #[cfg(all(
@@ -106,7 +113,31 @@ pub fn create_runtime() -> Box<dyn PlatformRuntime> {
         not(target_arch = "wasm32")
     ))]
     {
-        Box::new(UnsupportedRuntime)
+        Ok(Box::new(UnsupportedRuntime))
+    }
+}
+
+/// 兼容入口的错误载体：把初始化错误延迟到已有的 `run` / `run_session` 返回。
+struct RuntimeInitError {
+    error: String,
+}
+
+impl PlatformRuntime for RuntimeInitError {
+    fn run(
+        &mut self,
+        _host: Box<dyn Host>,
+        _build: Box<dyn FnOnce() -> UiTree>,
+        _options: Options,
+    ) -> Result<(), String> {
+        Err(self.error.clone())
+    }
+
+    fn run_session(
+        &mut self,
+        _initial: Vec<Options>,
+        _make: y901_runtime::session::SessionWindowFactory,
+    ) -> Result<(), String> {
+        Err(self.error.clone())
     }
 }
 
@@ -181,5 +212,57 @@ impl PlatformRuntime for UnsupportedRuntime {
             std::env::consts::OS,
             std::env::consts::ARCH
         ))
+    }
+}
+
+#[cfg(test)]
+mod runtime_init_tests {
+    use super::*;
+    use y901_ui::{Command, Flex};
+
+    struct NoopHost;
+
+    impl Host for NoopHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn init_error_runtime_returns_error_from_run() {
+        let mut runtime = RuntimeInitError {
+            error: "Y901: runtime id 已存在：\"default\"".to_string(),
+        };
+        let result = runtime.run(
+            Box::new(NoopHost),
+            Box::new(|| UiTree::new(Box::new(Flex::column("root")))),
+            Options::default(),
+        );
+        assert_eq!(
+            result,
+            Err("Y901: runtime id 已存在：\"default\"".to_string())
+        );
+    }
+
+    #[test]
+    fn init_error_runtime_returns_error_from_run_session() {
+        let mut runtime = RuntimeInitError {
+            error: "Y901: canvas 已挂载 runtime：\"y901-canvas\"".to_string(),
+        };
+        let result = runtime.run_session(
+            Vec::new(),
+            Box::new(|_id, _options, _session| unreachable!()),
+        );
+        assert_eq!(
+            result,
+            Err("Y901: canvas 已挂载 runtime：\"y901-canvas\"".to_string())
+        );
+    }
+
+    #[test]
+    fn try_create_runtime_is_ok_on_native_targets() {
+        assert!(try_create_runtime().is_ok());
     }
 }

@@ -647,7 +647,10 @@ unsafe extern "system" fn popup_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_NCCREATE => 1,
+        // 默认处理会消费 `CREATESTRUCTW.lpszName` 并建立标准窗口非客户区状态。
+        // 生产弹层标题为空且使用 `WS_POPUP`（没有标题栏），但仍不能伪造
+        // “已成功创建”的返回值；与主窗口保持同一条默认处理路径。
+        WM_NCCREATE => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_GETOBJECT => 0,
         WM_MOUSEACTIVATE => mouse_activate_result(effective_keyboard_focused(hwnd)),
         // 外部 WM_CLOSE（Alt+F4、任务栏关闭、显式 SendMessage）不能交给
@@ -1508,17 +1511,21 @@ impl Drop for NativePopupSurface {
                 crate::window::release_pointer_capture_intentionally(self.owner);
             }
             let _ = self.set_keyboard_focused(self.owner, false);
-            // 释放焦点期间 `SetWindowPos`/`SetFocus` 可能派发消息，外部
-            // 销毁/复用仍可能发生；销毁前必须重新确认身份，且不能提前
-            // unregister（WM_NCDESTROY 才是成功销毁的注销点）。
-            if self.identity_alive() {
-                #[cfg(feature = "a11y")]
-                self.release_a11y_before_destroy();
-                let _ = destroy_registered_popup(self.hwnd, self.owner, self.token, "弹层 Drop");
-            }
+        }
+        // 渲染器必须先于 HWND 释放：D3D 交换链/soft 帧缓冲的析构不得依赖
+        // 已 DestroyWindow 的句柄。即使窗口身份已失效，这里也要无条件清空。
+        #[cfg(feature = "a11y")]
+        if self.identity_alive() {
+            self.release_a11y_before_destroy();
         }
         self.d3d = None;
         self.soft = None;
+        // 释放焦点/渲染器期间可能派发消息，外部销毁或 HWND 复用仍可能发生；
+        // 销毁前必须再次确认身份，且不能提前 unregister（WM_NCDESTROY 才是
+        // 成功销毁的注销点）。
+        if self.identity_alive() {
+            let _ = destroy_registered_popup(self.hwnd, self.owner, self.token, "弹层 Drop");
+        }
     }
 }
 
@@ -1526,15 +1533,21 @@ impl Drop for NativePopupSurface {
 mod tests {
     use super::{
         activation_target_is_internal, destroy_registered_popup, entry_for, mouse_activate_result,
-        mouse_activation_decision, next_popup_token, register_owner, unregister_owner_if_token,
-        with_owners, POPUP_SET_RECT_FLAGS, POPUP_STYLE_REFRESH_FLAGS,
+        mouse_activation_decision, next_popup_token, popup_class_ready, register_owner,
+        unregister_owner_if_token, wide, with_owners, NativePopupSurface, POPUP_SET_RECT_FLAGS,
+        POPUP_STYLE_REFRESH_FLAGS,
     };
+    use crate::window::Window;
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowTextLengthW, GetWindowTextW, IsWindow,
         MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_POPUP,
     };
+    use y901_runtime::{FontConfig, Options};
+    use y901_ui::{theme::Theme, Rect};
 
     static OWNER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1656,5 +1669,94 @@ mod tests {
             "实际焦点不在弹层时不能返回 MA_ACTIVATE"
         );
         assert!(!mouse_activation_decision(false, false, popup, popup));
+    }
+
+    /// 生产弹层故意使用空标题 + `WS_POPUP`（不需要标题栏）；但 wndproc 仍必须
+    /// 走默认 `WM_NCCREATE`，不能用裸 `return 1` 跳过 `CREATESTRUCTW.lpszName`。
+    /// 这里用真实窗口类传非空标题，直接证明默认处理确实建立了窗口标题。
+    #[test]
+    fn popup_nccreate_default_proc_applies_nonempty_title() {
+        let _guard = OWNER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(popup_class_ready(), "弹层窗口类必须可注册");
+        let expected = "Y901 原生弹层标题回归";
+
+        // SAFETY: 使用当前模块的窗口类创建真实 HWND；所有指针在调用期间有效，
+        // 测试结束前显式 DestroyWindow。
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            assert!(!instance.is_null(), "GetModuleHandleW 失败");
+            let class_name = wide("Y901PopupSurfaceClass");
+            let title = wide(expected);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW(popup title probe) 失败");
+
+            let len = GetWindowTextLengthW(hwnd);
+            assert!(len > 0, "WM_NCCREATE 绕过默认处理后标题长度应为 0");
+            let mut buffer = vec![0u16; len as usize + 1];
+            let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+            assert_eq!(copied, len);
+            assert_eq!(
+                String::from_utf16_lossy(&buffer[..copied as usize]),
+                expected
+            );
+
+            assert_ne!(DestroyWindow(hwnd), 0, "销毁标题探针窗口失败");
+            assert_eq!(IsWindow(hwnd), 0);
+        }
+    }
+
+    /// Drop 必须先把 D3D/soft 渲染器释放，再 DestroyWindow；从外部可观察的结果
+    /// 是 HWND 消失且 owner registry 按 token 回收。渲染器内存泄漏没有进程级
+    /// allocator 计数，无法在单测中量化。
+    #[test]
+    fn popup_drop_reclaims_window_and_owner_registry() {
+        let _guard = OWNER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let owner_options = Options::new("popup drop owner", 320, 200);
+        let owner = Window::create_forced_soft(&owner_options).expect("forced-soft owner");
+        let popup = NativePopupSurface::open(
+            owner.hwnd(),
+            "popup-drop-regression".to_string(),
+            Rect::new(10.0, 10.0, 120.0, 80.0),
+            true,
+            FontConfig::default(),
+            owner.handle().scale(),
+            Theme::DARK,
+        )
+        .expect("forced-soft 原生弹层应可创建");
+        let hwnd = popup.hwnd();
+        let token = popup.token_for_test();
+        assert!(popup.identity_alive(), "弹层刚创建后身份必须有效");
+        assert!(
+            entry_for(hwnd, token).is_some(),
+            "弹层创建后必须有 owner registry 表项"
+        );
+
+        drop(popup);
+
+        // SAFETY: 只查询先前创建、现已由 Drop 销毁的句柄；不转移所有权。
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0, "Drop 后弹层 HWND 必须消失");
+        assert!(
+            entry_for(hwnd, token).is_none(),
+            "WM_NCDESTROY 必须按 token 回收 owner registry"
+        );
+        // SAFETY: owner 仍在作用域内，查询只读。
+        assert_ne!(
+            unsafe { IsWindow(owner.hwnd()) },
+            0,
+            "弹层 Drop 不得销毁 owner"
+        );
     }
 }

@@ -2,6 +2,10 @@
 //!
 //! 目的：给 `LayoutCache` 的键类型重构（String → u64）提供可对比的数字。
 //! 用法：`cargo test -p y901-ui --release --test layout_bench -- --ignored --nocapture`
+//!
+//! 2026-12-08 实测（`nodes=11111`，20 轮）：release `avg=919.5us / worst=1401.9us`，
+//! debug `avg=9548.0us / worst=13471.5us`。门禁只在 `Y901_PERF_GATE=1` 时启用，
+//! release 上限 20 ms、debug 上限 100 ms；这是数量级回归上限，不是精确性能基线。
 
 use std::time::Instant;
 
@@ -109,6 +113,23 @@ fn layout_10k_full_relayout() {
         }
     }
     let avg = total / rounds as f64;
-    eprintln!("[bench] nodes={nodes} rounds={rounds} avg={avg:.1}us worst={worst:.1}us");
-    assert!(avg > 0.0);
+    let avg_ms = avg / 1000.0;
+    let limit_ms = if cfg!(debug_assertions) { 100.0 } else { 20.0 };
+    let gate_enabled = std::env::var("Y901_PERF_GATE").as_deref() == Ok("1");
+    eprintln!(
+        "[bench] nodes={nodes} rounds={rounds} avg={avg:.1}us worst={worst:.1}us \
+         avg_limit={limit_ms:.1}ms gate={}",
+        if gate_enabled { "on" } else { "off" }
+    );
+    if gate_enabled {
+        assert!(
+            avg_ms <= limit_ms,
+            "10k 布局全量重排超时：{avg_ms:.3}ms > {limit_ms:.1}ms（说明布局退化了）"
+        );
+    } else if avg_ms > limit_ms {
+        eprintln!(
+            "[bench] 注意：{avg_ms:.3}ms 超过 {limit_ms:.1}ms 预算，\
+             未设 Y901_PERF_GATE=1 故不算失败"
+        );
+    }
 }

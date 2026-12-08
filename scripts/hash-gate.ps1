@@ -21,6 +21,7 @@
 # 用法：
 #   pwsh -File scripts/hash-gate.ps1            # 对比基线；**基线缺失则失败**（exit 3）
 #   pwsh -File scripts/hash-gate.ps1 -Update    # 用当前结果覆盖基线（改动了渲染且确认无误后）
+#   pwsh -File scripts/hash-gate.ps1 -SelfTest  # 只测解析/判定逻辑，不跑 cargo
 #
 # 为什么不再硬编码 `0xF38B9C1AB8A877E2`：
 #   `font_3c_pixels` 用 `CreateWindowExW(..., options.width, options.height, WS_OVERLAPPEDWINDOW)` 创建窗口，
@@ -34,11 +35,149 @@
 param(
     [switch]$Update,
     # 允许'没有 GPU'时跳过（只由 gate.ps1 -SkipGpu 传入；单独跑时默认不允许）。
-    [switch]$AllowNoGpu
+    [switch]$AllowNoGpu,
+    # 只测解析/判定逻辑，不运行 cargo。
+    [switch]$SelfTest
 )
 
 # cargo 会向 stderr 写进度信息，`Stop` 会把它当成致命错误 → 这里必须放宽。
 $ErrorActionPreference = 'Continue'
+
+function Get-HashGateTestStats {
+    param([string]$Output)
+
+    $passed = 0
+    $failed = 0
+    $targets = 0
+    foreach ($m in [regex]::Matches($Output, 'test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed')) {
+        $passed += [int]$m.Groups[1].Value
+        $failed += [int]$m.Groups[2].Value
+        $targets++
+    }
+    return [pscustomobject]@{
+        Passed  = $passed
+        Failed  = $failed
+        Targets = $targets
+    }
+}
+
+function Get-HashGateSkipLine {
+    param([string]$Output)
+
+    return (($Output -split "`n") |
+        Where-Object { $_ -match '^\s*SKIP\[GPU\]:\s+font_3c_pixels(?:\s+.*)?\s*$' } |
+        Select-Object -First 1)
+}
+
+function Get-HashGateOutcome {
+    param(
+        [int]$CargoExitCode,
+        [string]$Output,
+        [bool]$AllowNoGpu
+    )
+
+    $stats = Get-HashGateTestStats -Output $Output
+    $skipLine = Get-HashGateSkipLine -Output $Output
+    if ($CargoExitCode -ne 0) {
+        return [pscustomobject]@{
+            Kind     = 'fail'
+            Reason   = "cargo exited $CargoExitCode"
+            TestStats = $stats
+            SkipLine = $skipLine
+        }
+    }
+    if ($stats.Targets -lt 1 -or $stats.Passed -lt 1) {
+        return [pscustomobject]@{
+            Kind     = 'fail'
+            Reason   = "test result contained zero tests (passed=$($stats.Passed), targets=$($stats.Targets))"
+            TestStats = $stats
+            SkipLine = $skipLine
+        }
+    }
+    if ($stats.Failed -ne 0) {
+        return [pscustomobject]@{
+            Kind     = 'fail'
+            Reason   = "test result contained failures (failed=$($stats.Failed))"
+            TestStats = $stats
+            SkipLine = $skipLine
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($skipLine)) {
+        if (-not $AllowNoGpu) {
+            return [pscustomobject]@{
+                Kind     = 'fail'
+                Reason   = 'exact GPU skip marker requires -AllowNoGpu'
+                TestStats = $stats
+                SkipLine = $skipLine
+            }
+        }
+        return [pscustomobject]@{
+            Kind     = 'skip'
+            Reason   = 'exact GPU skip marker'
+            TestStats = $stats
+            SkipLine = $skipLine
+        }
+    }
+    return [pscustomobject]@{
+        Kind     = 'run'
+        Reason   = ''
+        TestStats = $stats
+        SkipLine = ''
+    }
+}
+
+function Invoke-HashGateSelfTest {
+    $normal = "running 2 tests`ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`n"
+    $zero = "running 0 tests`ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`n"
+    $failed = "running 2 tests`ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out`n"
+    $exactSkip = "running 2 tests`ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`nSKIP[GPU]: font_3c_pixels no D3D11 device`n"
+    $inexactSkip = "running 1 test`ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`nSKIP[GPU]: other_test no D3D11 device`n"
+
+    $cases = @(
+        @{ Name = 'normal run'; Exit = 0; Output = $normal; Allow = $false; Kind = 'run'; Reason = '' },
+        @{ Name = 'zero tests'; Exit = 0; Output = $zero; Allow = $false; Kind = 'fail'; Reason = 'zero tests' },
+        @{ Name = 'failed test'; Exit = 0; Output = $failed; Allow = $false; Kind = 'fail'; Reason = 'failures' },
+        @{ Name = 'cargo failure'; Exit = 1; Output = $normal; Allow = $false; Kind = 'fail'; Reason = 'cargo exited 1' },
+        @{ Name = 'exact GPU skip with opt-in'; Exit = 0; Output = $exactSkip; Allow = $true; Kind = 'skip'; Reason = 'exact GPU skip' },
+        @{ Name = 'exact GPU skip without opt-in'; Exit = 0; Output = $exactSkip; Allow = $false; Kind = 'fail'; Reason = 'requires -AllowNoGpu' },
+        @{ Name = 'cargo failure cannot be hidden by exact skip'; Exit = 1; Output = $exactSkip; Allow = $true; Kind = 'fail'; Reason = 'cargo exited 1' },
+        @{ Name = 'inexact skip is not recognized'; Exit = 0; Output = $inexactSkip; Allow = $true; Kind = 'run'; Reason = '' }
+    )
+
+    $failures = 0
+    foreach ($case in $cases) {
+        $outcome = Get-HashGateOutcome -CargoExitCode $case.Exit -Output $case.Output -AllowNoGpu:$case.Allow
+        $ok = ($outcome.Kind -eq $case.Kind)
+        if ($case.Reason -and $outcome.Reason -notmatch [regex]::Escape($case.Reason)) { $ok = $false }
+        if ($ok) {
+            Write-Host "[hash-gate] self-test ok: $($case.Name)"
+        } else {
+            Write-Host "[hash-gate] self-test FAIL: $($case.Name) kind=$($outcome.Kind) reason=$($outcome.Reason)"
+            $failures++
+        }
+    }
+    $stats = Get-HashGateTestStats -Output $normal
+    if ($stats.Passed -ne 2 -or $stats.Failed -ne 0 -or $stats.Targets -ne 1) {
+        Write-Host "[hash-gate] self-test FAIL: test result parser"
+        $failures++
+    } else {
+        Write-Host '[hash-gate] self-test ok: test result parser'
+    }
+    if ($failures -gt 0) {
+        throw "$failures hash-gate self-test case(s) failed"
+    }
+}
+
+if ($SelfTest) {
+    try {
+        Invoke-HashGateSelfTest
+        exit 0
+    } catch {
+        Write-Host "[hash-gate] SELF-TEST: FAIL ($($_.Exception.Message))"
+        exit 1
+    }
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 # 离线/在线：CI 上必须联网（`$env:Y901_ONLINE=1` 由 scripts/gate.ps1 -Online 设置），
 # 本机默认离线（依赖已在缓存里，避免每次跑都摸网络）。
@@ -52,6 +191,19 @@ Write-Host '[hash-gate] 运行 font_3c_pixels ...'
 $env:Y901_TEST_DPI_SCALE = '1.0'
 $hashArgs = @('test', '-p', 'y901-backend-win32', '--test', 'font_3c_pixels') + $cargoOffline + @('--', '--ignored', '--nocapture')
 $out = & cargo @hashArgs 2>&1 | Out-String
+$cargoCode = $LASTEXITCODE
+$outcome = Get-HashGateOutcome -CargoExitCode $cargoCode -Output $out -AllowNoGpu:$AllowNoGpu
+Write-Host ("[hash-gate] cargo/test：passed={0} failed={1} targets={2}" -f
+    $outcome.TestStats.Passed, $outcome.TestStats.Failed, $outcome.TestStats.Targets)
+if ($outcome.Kind -eq 'fail') {
+    Write-Host "[hash-gate] 失败：$($outcome.Reason)"
+    Write-Host $out
+    exit 1
+}
+if ($outcome.Kind -eq 'skip') {
+    Write-Host "[hash-gate] SKIP：$($outcome.SkipLine.Trim())（无 GPU，本轮**没有**校验像素哈希；cargo/tests 已通过）"
+    exit 0
+}
 
 # **只匹配 ASCII 锚点**：Rust 测试输出是 UTF-8，而 Windows PowerShell 5.1 在
 # 中文系统上会按 GBK 解码原生进程输出。此前用 "FNV 哈希 = …" / "场景 …" 解析，
@@ -61,16 +213,7 @@ $hashLine = ($out -split "`n" | Where-Object { $_ -match 'FNV[^\r\n]*?(0x[0-9A-F
 $sceneLine = ($out -split "`n" | Where-Object { $_ -match '\[3c\][^\r\n]*?(\d+)x(\d+)' } | Select-Object -First 1)
 
 if (-not $hashLine -or -not $sceneLine) {
-    # 没有 GPU 时 font_3c_pixels 会打 `SKIP[GPU]: …` 并返回（而不是 panic）。
-    # 必须区分"这台机器没设备"和"渲染坏了"：
-    #   传了 -AllowNoGpu（gate.ps1 在 -SkipGpu 时透传）→ 报 SKIP、退出 0，且明确说没校验；
-    #   否则 → 仍然失败（"没跑"绝不能冒充"通过"）。
-    $skipLine = ($out -split "`n" | Where-Object { $_ -match 'SKIP\[GPU\]:' } | Select-Object -First 1)
-    if ($skipLine -and $AllowNoGpu) {
-        Write-Host "[hash-gate] SKIP：$($skipLine.Trim())（无 GPU，本轮**没有**校验像素哈希）"
-        exit 0
-    }
-    Write-Host '[hash-gate] 失败：未从输出中解析到哈希/尺寸'
+    Write-Host '[hash-gate] 失败：cargo/test 已通过，但未从输出中解析到哈希/尺寸（或 GPU skip 标记不精确）'
     Write-Host $out
     exit 1
 }

@@ -101,7 +101,7 @@ $cases = @(
     @{ File = 'docs\ACCEPTANCE.md'; Old = "| **$passed passed / 0 failed / $ignored ignored** |"; New = "| **$($passed - 1) passed / 0 failed / $ignored ignored** |"; Label = '表格内的 passed 漂移' },
     @{ File = 'docs\FRAMEWORK.md'; Old = "$passed 项通过、$ignored 项忽略（$targets 个测试目标）"; New = "$passed 项通过、$ignored 项忽略（$($targets - 1) 个测试目标）"; Label = 'FRAMEWORK 目标数漂移' },
     @{ File = 'docs\HANDOFF.md'; Old = "| Windows 测试 | **$passed passed / 0 failed / $ignored ignored / $targets targets**"; New = "| Windows 测试 | **$($passed - 1) passed / 0 failed / $ignored ignored / $targets targets**"; Label = 'HANDOFF 当前 Windows 计数漂移' },
-    @{ File = 'docs\HANDOFF.md'; Old = "最终记录为 **$linuxPassed passed / $linuxIgnored ignored / $linuxTargets targets**"; New = "最终记录为 **$($linuxPassed - 1) passed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'HANDOFF 当前 Linux 计数漂移' },
+    @{ File = 'docs\HANDOFF.md'; Old = "全量记录为 **$linuxPassed passed / $linuxIgnored ignored / $linuxTargets targets**"; New = "全量记录为 **$($linuxPassed - 1) passed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'HANDOFF 当前 Linux 计数漂移' },
     @{ File = 'docs\PLAN_0.12.0.md'; Old = "0.12.0 发布树归档快照（默认 $snapshot012Passed passed / $snapshot012Ignored ignored"; New = "0.12.0 发布树归档快照（默认 $($snapshot012Passed - 1) passed / $snapshot012Ignored ignored"; Label = 'PLAN 0.12 发布快照 Windows 计数漂移' },
     @{ File = 'docs\PLAN_0.12.0.md'; Old = "``--include-ignored`` $snapshot012Include passed"; New = "``--include-ignored`` $($snapshot012Include - 1) passed"; Label = 'PLAN 0.12 发布快照 include-ignored 漂移' },
     @{ File = 'docs\RELEASE_NOTES_v0.11.0.md'; Old = "0.11 发布快照（历史）：$snapshotPassed passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; New = "0.11 发布快照（历史）：$($snapshotPassed - 1) passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; Label = '0.11 发布快照被漂移' },
@@ -113,14 +113,14 @@ $cases = @(
     # 锚点用 ACCEPTANCE 的**当前** Linux 行（未标"历史"）；STATUS 里那条是历史记录，
     # 按文档规范带 `历史` 标记后由豁免规则跳过 —— 所以漂移用例必须打在活跃行上。
     # 数字从 linux-numbers.txt 现读，避免文档数字变动后锚点失效。
-    @{ File = 'docs\ACCEPTANCE.md'; Old = "，默认 **$linuxPassed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; New = "，默认 **$($linuxPassed - 1) passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; Label = "Linux 计数漂移（$linuxPassed → $($linuxPassed - 1)）" },
+    @{ File = 'docs\ACCEPTANCE.md'; Old = "为 **$linuxPassed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; New = "为 **$($linuxPassed - 1) passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; Label = "Linux 计数漂移（$linuxPassed → $($linuxPassed - 1)）" },
     # **同一条行里混写两台机器**：Windows 数字被写进 Linux 段。这是脚本曾经真实制造的
     # 事故（同步时把 Linux 的 `passed=` 改成了 Windows 的值），而当时 -Check 因为异常值
     # 恰好也落在"允许集合"里而放行 —— 所以必须有一条变异用例钉住"按 Linux 标记切段"的规则。
     #
     # 锚点必须落在**未标历史**的活跃 Linux 行上；STATUS 顶部的 0.11 快照带
     # `历史` / `counts-exempt`，会被正确豁免，不能用来验证切段规则。
-    @{ File = 'docs\ACCEPTANCE.md'; Old = "，默认 **$linuxPassed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; New = "，默认 **$passed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'Linux 段被写入 Windows 计数（混写行切段校验）' }
+    @{ File = 'docs\ACCEPTANCE.md'; Old = "为 **$linuxPassed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; New = "为 **$passed passed / 0 failed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'Linux 段被写入 Windows 计数（混写行切段校验）' }
 )
 
 $failures = 0

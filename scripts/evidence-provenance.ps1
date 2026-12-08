@@ -28,6 +28,7 @@ function Test-EvidenceHeadBinding {
     param(
         [hashtable]$Fields = @{},
         [string]$CurrentHead = '',
+        [int]$CurrentDirty = -1,
         [string[]]$AcceptedHeads = @(),
         [switch]$RequireHeadBound
     )
@@ -53,6 +54,11 @@ function Test-EvidenceHeadBinding {
         $problems += 'missing WORKTREE_DIRTY='
     } elseif ($dirty -ne 0) {
         $problems += "WORKTREE_DIRTY=$dirty (release requires 0)"
+    }
+    if ($CurrentDirty -ge 0 -and $CurrentDirty -ne 0) {
+        $problems += "current WORKTREE_DIRTY=$CurrentDirty (release requires 0)"
+    } elseif ($RequireHeadBound -and $CurrentDirty -lt 0) {
+        $problems += 'missing current WORKTREE_DIRTY='
     }
     $bound = ($problems.Count -eq 0)
     return [pscustomobject]@{

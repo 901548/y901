@@ -1,0 +1,202 @@
+{
+  "schemaVersion": 1,
+  "kind": "y901.perf-gate",
+  "generatedAtUtc": "2026-12-08T07:44:18.5363228Z",
+  "head": "38f281a1dcde97f96c7e20585fa1b1ea2587b566",
+  "worktreeDirty": 41,
+  "worktreeClean": false,
+  "machine": "13th Gen Intel(R) Core(TM) i7-13650HX",
+  "os": "Microsoft Windows NT 10.0.26200.0",
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+  "enforce": true,
+  "only": "all",
+  "offlineOnly": true,
+  "ok": true,
+  "releaseReady": false,
+  "exitCode": 0,
+  "dependencyErrors": 0,
+  "results": [
+    {
+      "name": "render_stats（D3D11 分阶段统计 JSON）",
+      "kind": "stats",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:10.2420504Z",
+      "durationMs": 12580.4,
+      "metrics": [
+        "{\"frame\":1,\"backend\":\"d3d11\",\"presented\":false,\"stages\":{\"event_dispatch\":null,\"event_dispatch.unavailable\":\"本帧未经过该阶段\",\"layout\":null,\"layout.unavailable\":\"本帧未经过该阶段\",\"after_frame\":null,\"after_frame.unavailable\":\"本帧未经过该阶段\",\"render_prepare\":6.7,\"command_gen\":105.69999999999999,\"cpu_raster\":null,\"cpu_raster.not_applicable\":true,\"upload\":506.90000000000003,\"backend_submit\":224,\"pixel_convert\":null,\"pixel_convert.not_applicable\":true,\"image_alloc\":null,\"image_alloc.not_applicable\":true,\"pixel_copy\":null,\"pixel_copy.not_applicable\":true,\"canvas_blit\":null,\"canvas_blit.not_applicable\":true,\"present_blocking\":947.1,\"after_present\":null,\"after_present.unavailable\":\"本帧未经过该阶段\",\"gpu_execute\":54.272,\"compositor\":null,\"compositor.unavailable\":\"DWM 合成在 Present 返回后异步发生，无完成回执\",\"total_frame\":null,\"total_frame.unavailable\":\"本帧未经过该阶段\"},\"counters\":{\"dirty_rects\":1,\"damaged_pixels\":157500,\"instance_pushed\":35,\"instance_drawn\":35,\"batches\":1,\"atlas_bytes\":10196,\"skipped\":false,\"occluded\":false}}",
+        "cargo_code=0 measurement_json=True skip_marker=False",
+        "test_passed=2 test_failed=0 test_targets=1"
+      ]
+    },
+    {
+      "name": "render_stats（--force-soft 分阶段统计 JSON）",
+      "kind": "stats",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:22.8541480Z",
+      "durationMs": 2137.8,
+      "metrics": [
+        "{\"frame\":2,\"backend\":\"soft\",\"presented\":false,\"stages\":{\"event_dispatch\":null,\"event_dispatch.unavailable\":\"本帧未经过该阶段\",\"layout\":null,\"layout.unavailable\":\"本帧未经过该阶段\",\"after_frame\":null,\"after_frame.unavailable\":\"本帧未经过该阶段\",\"render_prepare\":null,\"render_prepare.unavailable\":\"本帧未经过该阶段\",\"command_gen\":null,\"command_gen.unavailable\":\"软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）\",\"cpu_raster\":null,\"cpu_raster.unavailable\":\"本帧未经过该阶段\",\"upload\":null,\"upload.unavailable\":\"本帧未经过该阶段\",\"backend_submit\":null,\"backend_submit.not_applicable\":true,\"pixel_convert\":null,\"pixel_convert.not_applicable\":true,\"image_alloc\":null,\"image_alloc.not_applicable\":true,\"pixel_copy\":null,\"pixel_copy.not_applicable\":true,\"canvas_blit\":null,\"canvas_blit.not_applicable\":true,\"present_blocking\":null,\"present_blocking.unavailable\":\"本帧未经过该阶段\",\"after_present\":null,\"after_present.unavailable\":\"本帧未经过该阶段\",\"gpu_execute\":null,\"gpu_execute.not_applicable\":true,\"compositor\":null,\"compositor.unavailable\":\"DWM 合成在 GDI blit 返回后异步发生，无完成回执\",\"total_frame\":null,\"total_frame.unavailable\":\"本帧未经过该阶段\"},\"counters\":{\"dirty_rects\":0,\"damaged_pixels\":0,\"instance_pushed\":0,\"instance_drawn\":0,\"batches\":0,\"atlas_bytes\":0,\"skipped\":true,\"occluded\":false}}",
+        "cargo_code=0 measurement_json=True skip_marker=False",
+        "test_passed=3 test_failed=0 test_targets=1"
+      ]
+    },
+    {
+      "name": "grid_perf（10k 网格布局；release 预算 6ms）",
+      "kind": "cargo-test",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:24.9955068Z",
+      "durationMs": 1215.4,
+      "metrics": [
+        "[grid-perf] placements=10000 1.981ms",
+        "test grid_place_10k_batch ... ok",
+        "[grid-perf] nodes=10000 spanning=50 avg=0.721ms worst=0.878ms",
+        "test grid_layout_10k_with_spans ... ok",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "cargo_code=0",
+        "test_passed=2 test_failed=0 test_targets=1"
+      ]
+    },
+    {
+      "name": "layout_bench（10k 布局；release 预算 20ms）",
+      "kind": "cargo-test",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:26.2115033Z",
+      "durationMs": 532.5,
+      "metrics": [
+        "[bench] nodes=11111 rounds=20 avg=808.8us worst=1256.3us avg_limit=20.0ms gate=on",
+        "test layout_10k_full_relayout ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s",
+        "cargo_code=0",
+        "test_passed=1 test_failed=0 test_targets=1"
+      ]
+    },
+    {
+      "name": "dirty_strategy_bench（脏区合并）",
+      "kind": "cargo-test",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:26.7445036Z",
+      "durationMs": 1276.5,
+      "metrics": [
+        "AI 流式           66000 |     1         4300 |    1         4300 |    6         3900 |     6         3900",
+        "终端滚屏            76800 |     1       103780 |    2         4040 |    2         4040 |     2         4040",
+        "多控件             38400 |     1        80180 |    8         2720 |    8         2720 |     8         2720",
+        "角落相贴             2000 |     1        50150 |    1        50150 |    2          300 |     2          300",
+        "光标闪烁              128 |     1          106 |    1          106 |    1          106 |     1          106",
+        "[H2] 角落相贴：current 过度覆盖 = 500.5x",
+        "[calib] scissor push+pop: 2.6 ns/次 => c_switch = 0.0026 us",
+        "[calib] 满屏 fill_rect: 193.1 us/帧 (2073600 px) => c_pixel = 0.0931 ns/px",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "cargo_code=0",
+        "test_passed=3 test_failed=0 test_targets=1"
+      ]
+    },
+    {
+      "name": "soft_fill_rate_1280x800（软光栅填充率）",
+      "kind": "cargo-test",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:28.0216890Z",
+      "durationMs": 1760.6,
+      "metrics": [
+        "[soft] fill_rect 1280x800: 0.09 ms",
+        "[soft] gradient 1280x800: 0.09 ms",
+        "[soft] round_rect 400x300 (SDF): 0.09 ms",
+        "[soft] text 40x55 chars 1280x800: 0.46 ms",
+        "test soft_fill_rate_1280x800 ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.01s",
+        "cargo_code=0",
+        "test_passed=1 test_failed=0 test_targets=1"
+      ]
+    },
+    {
+      "name": "tree_ops_bench（10k/50k 命中/焦点/语义）",
+      "kind": "cargo-test",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:29.7827215Z",
+      "durationMs": 7672.1,
+      "metrics": [
+        "[tree-ops] nodes=10000 widgets=10001 focus_order=10000 hit_queries=512 hit_us=1676.1 hit_avg_us=3.27 focus_steps=512 focus_us=4281.9 focus_avg_us=8.36 semantics_rounds=5 semantics_us=15509.1 semantics_worst_us=15910.1 rev_rounds=10 rev_us=618.3 rev_worst_us=673.2",
+        "[tree-ops] budget nodes=10000 hit_us<=10000 focus_us<=25000 semantics_avg_us<=80000 semantics_worst_us<=90000 rev_avg_us<=4000 rev_worst_us<=5000 debug_scale=20",
+        "[tree-ops] nodes=50000 widgets=50001 focus_order=50000 hit_queries=512 hit_us=15901.2 hit_avg_us=31.06 focus_steps=512 focus_us=4626.0 focus_avg_us=9.04 semantics_rounds=3 semantics_us=80185.6 semantics_worst_us=80878.2 rev_rounds=5 rev_us=4202.2 rev_worst_us=4606.8",
+        "[tree-ops] budget nodes=50000 hit_us<=120000 focus_us<=40000 semantics_avg_us<=700000 semantics_worst_us<=750000 rev_avg_us<=30000 rev_worst_us<=45000 debug_scale=20",
+        "test tree_ops_10k_50k_budgets ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.38s",
+        "cargo_code=0",
+        "test_passed=1 test_failed=0 test_targets=1"
+      ]
+    },
+    {
+      "name": "shaped/bidi text（800x600 整帧绘制 + 重复 measure）",
+      "kind": "y901.perf-shaping",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:43:37.4606666Z",
+      "durationMs": 25168.8,
+      "metrics": [
+        "classification=pass child_exit=0 jsonComplete=True",
+        "quick=False strict=True",
+        "evidenceDir=F:\\Y901\\target\\perf-gate-shaping",
+        "evidenceName=perf-gate-shaping-20261208-074337-461",
+        "command=F:\\Y901\\scripts\\perf-shaping.ps1 -EvidenceDir F:\\Y901\\target\\perf-gate-shaping -EvidenceName perf-gate-shaping-20261208-074337-461 -Strict",
+        "kind=y901.perf-shaping pass=True measuredAt=2026/12/8 15:43:37",
+        "jsonLineCount=5 scenarios=5",
+        "scenario=sized_no_clip p50_us=1205.5 p95_us=1236.6 drawOps=114 measureOps=0",
+        "scenario=sized_clip p50_us=1211.2 p95_us=1230.2 drawOps=114 measureOps=0",
+        "scenario=shaped_no_clip p50_us=1180.9 p95_us=1282.5 drawOps=114 measureOps=0",
+        "scenario=shaped_clip p50_us=1166.6 p95_us=1240.0 drawOps=114 measureOps=0",
+        "scenario=shaped_repeated_measure p50_us=0.2 p95_us=0.2 drawOps=0 measureOps=1",
+        "log=F:\\Y901\\target\\perf-gate-shaping\\perf-gate-shaping-20261208-074337-461.log",
+        "log_line=[soft-text-perf] shaped_repeated_measure: p50=0.166us/measure p95=0.181us/measure min=0.166us/measure max=0.196us/measure samples=21 drawOps=0 glyphs/frame=0",
+        "log_line=SHAPED_TEXT_PERF_JSON={\"schemaVersion\":1,\"backend\":\"soft\",\"scenario\":\"shaped_repeated_measure\",\"unit\":\"us_per_measure\",\"samples\":21,\"min\":0.165600,\"median\":0.165800,\"p95\":0.181000,\"max\":0.195800,\"drawOps\":0,\"measureOps\":1,\"glyphsPerFrame\":0,\"glyphsPerMeasure\":65,\"glyphScope\":\"shaped_layout_glyphs\",\"status\":\"pass\"}",
+        "log_line=[soft-text-perf] sized_clip: p50=1211.200us/frame p95=1230.230us/frame min=1184.505us/frame max=1232.170us/frame samples=21 drawOps=114 glyphs/frame=6612",
+        "log_line=SHAPED_TEXT_PERF_JSON={\"schemaVersion\":1,\"backend\":\"soft\",\"scenario\":\"sized_clip\",\"unit\":\"us_per_frame\",\"samples\":21,\"min\":1184.505000,\"median\":1211.200000,\"p95\":1230.230000,\"max\":1232.170000,\"drawOps\":114,\"measureOps\":0,\"glyphsPerFrame\":6612,\"glyphsPerMeasure\":0,\"glyphScope\":\"cell_non_space_chars\",\"status\":\"pass\"}",
+        "log_line=[soft-text-perf] sized_no_clip: p50=1205.510us/frame p95=1236.610us/frame min=1175.895us/frame max=1256.020us/frame samples=21 drawOps=114 glyphs/frame=6612",
+        "log_line=SHAPED_TEXT_PERF_JSON={\"schemaVersion\":1,\"backend\":\"soft\",\"scenario\":\"sized_no_clip\",\"unit\":\"us_per_frame\",\"samples\":21,\"min\":1175.895000,\"median\":1205.510000,\"p95\":1236.610000,\"max\":1256.020000,\"drawOps\":114,\"measureOps\":0,\"glyphsPerFrame\":6612,\"glyphsPerMeasure\":0,\"glyphScope\":\"cell_non_space_chars\",\"status\":\"pass\"}",
+        "log_line=run exit=0",
+        "log_line=RESULT: PASS（结构 + 严格 p95 预算）"
+      ]
+    },
+    {
+      "name": "atlas pressure（热集/冷集/上传批次）",
+      "kind": "y901.perf-atlas",
+      "status": "pass",
+      "code": 0,
+      "dependency": false,
+      "startedUtc": "2026-12-08T07:44:02.6322484Z",
+      "durationMs": 15898.4,
+      "metrics": [
+        "classification=pass child_exit=0 jsonComplete=True",
+        "quick=False strict=True",
+        "evidenceDir=F:\\Y901\\target\\perf-gate-atlas",
+        "evidenceName=perf-gate-atlas-20261208-074402-632",
+        "command=F:\\Y901\\scripts\\perf-atlas.ps1 -EvidenceDir F:\\Y901\\target\\perf-gate-atlas -EvidenceName perf-gate-atlas-20261208-074402-632 -Strict",
+        "kind=y901.perf-atlas pass=True measuredAt=2026/12/8 15:44:18",
+        "sourceSchemaVersion=3 passed=1 failed=0",
+        "uploads batches=110 reset=0 rects=422 bytes=2595604 hotPixelMismatches=0 maxDirtyPerFrame=5",
+        "log=F:\\Y901\\target\\perf-gate-atlas\\perf-gate-atlas-20261208-074402-632.log",
+        "log_line=run exit  : 0",
+        "log_line=tests     : resultLines=1 passed=1 failed=0 ignored=0 filtered=0",
+        "log_line=evidence  : frames=112 hot_slots=32 cold_slots=112 evictions=112 fullAtlasFrames=37",
+        "log_line=uploads   : calls=336 batches=110 reset=0 rects=422 pixels=648901 bytes=2595604",
+        "log_line=peaks     : batches/frame=1 dirty/frame=5 bytes/frame=67648 evictions/frame=16",
+        "log_line=cold      : batches=110 rects=422 bytes=2595604 maxBytes/frame=67648",
+        "log_line==== summary ===",
+        "log_line=PERF ATLAS: PASS"
+      ]
+    }
+  ]
+}

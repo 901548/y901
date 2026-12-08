@@ -213,6 +213,13 @@ Enter 拒绝、多行 ASCII/Backspace/Enter 单换行/继续输入/Ctrl+A 替换
 [`web-cross-browser-2026-12-07-editable.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)、
 [`web-cross-browser-2026-12-07-editable-textarea.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log)。
 
+> **证据口径**：`web-cross-browser-2026-12-07-editable.log` 是 0.11 旧日志，末尾的裸
+> `PASS` 不再算发布级通过；同一份 JSON 明确写着
+> `editable.composition.status=SKIP`。当前口径以
+> `web-cross-browser-2026-12-07-editable-textarea.log` 的
+> `PASS (NON-RELEASE; skipped optional stages)` 为准，且 `releasePass` 仍为
+> `false`；两者都不证明跨引擎真实 IME composition 或真人读屏器验收。
+
 **唯一的交叉点**：部分浏览器在 `compositionend` 之后会把同一串回写进 `input.value` 并再发一次
 `input`。用 `last_committed` 记录已提交串，`input` 回调遇到相同串就丢弃（`input.rs` 的输入过滤
 是其中的纯判定，带单测）。
@@ -878,6 +885,13 @@ workspace 的 wasm `--all-targets` 口径，因此门禁单独执行
 wasm32-unknown-unknown`。Web 入口不调用 `run_session`，而是复用主工作区构建
 函数后走单窗口 `.run(...)`；多窗口按钮在该路径隐藏。构建与静态服务步骤见
 [`examples/workbench/README.md`](../examples/workbench/README.md)。
+
+> **体积口径**：`scripts/workbench-web-smoke.ps1` 构建的是 wasm32 `debug`
+> （回退路径使用 `wasm-pack --dev`），当前
+> `examples/workbench/web/pkg/y901_workbench_bg.wasm` 约 4.6 MB；该目录被
+> `.gitignore` 忽略，且脚本不调用 `check-wasm-budgets.ps1`。因此 4.6 MB 只能
+> 作为调试产物记录，**不是发布体积超预算证据**。发布体积仍只看
+> `www/pkg*` 的 release bundle 检查。
 
 ## 5. 测试与验证策略
 

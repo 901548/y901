@@ -287,11 +287,13 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-08 M4 + ARIA + Win32 标题回归工作树，`HEAD=4db9b22`，工作树未提交）
-为 2287 项通过、101 项忽略（269 个测试目标）。
-inventory 为 232 binaries / 2379 tests，不是干净树发布证据。<!-- counts-exempt -->
-Linux 2026-12-08 M3 干净树证据（HEAD=894507f）为 2204 项通过、44 项忽略（269 个测试目标，见
-`docs/evidence/linux-numbers.txt` 与 `docs/evidence/cross-platform/linux-verify-2026-12-08.log`）。
+Windows 工作区测试运行记录（2026-12-08 0.13.0 发布阻塞质量修复工作树，`HEAD=38f281a`，工作树未提交）
+为 2305 项通过、101 项忽略（269 个测试目标）。
+inventory 为 232 binaries / 2397 tests，不是干净树发布证据。<!-- counts-exempt -->
+Linux 2026-12-08 当前工作树证据（HEAD=38f281a，WORKTREE_DIRTY=46）为 2230 项通过、44 项忽略
+（269 个测试目标，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，见 `docs/evidence/linux-numbers.txt` 与
+`docs/evidence/cross-platform/linux-verify-2026-12-08-0.13-quality.log`）；M3 干净树 894507f 的
+2204/44/269 是历史快照，不是当前树证据。
 M4 参考应用另在 Linux Xvfb 上启动三个真实 X11 窗口，并通过 Workbench Web smoke 与完整
 `web-smoke.ps1`（末行 `WEB SMOKE: PASS`）；证据见
 `docs/evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log`、
@@ -1226,13 +1228,14 @@ let table = Table::new("tasks")
 打开、挂起打开/关闭或待吸收弹层值时订阅 Tick，静止组件不会让窗口永久
 按 16ms 心跳。
 
-已知边界（0.13 M3 候选）：
+已知边界（0.13 当前）：
 
 - `ToastQueue` 的命中矩形是可见卡片并集，卡片之间的空隙仍落在包围盒内；
   精确逐卡片穿透需要框架提供多命中矩形或真实子节点。
 - 程序化 `Table::commit_cell_edit()` 没有 `EventCtx`，不会发命令；键盘/IME
   提交路径会发。Tab 提交后只移动活动格，不自动进入下一格编辑。
-- 过滤隐藏正在编辑的数据行时，Tab 无法推导下一可见格；尚未实现双击进入编辑。
+- 过滤后 Tab 焦点恢复已修复；双击进入编辑已实现（400ms 同格推断，不读取系统
+  双击间隔，也不按字符定位）。
 - 窄列中的校验错误文字可能被裁剪，输入本身不会丢失。
 
 ### M4 参考应用：`examples/workbench` 与窗口会话

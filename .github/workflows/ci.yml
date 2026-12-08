@@ -425,7 +425,7 @@ jobs:
           cargo semver-checks check-release --workspace --baseline-rev "$baseline"
 
   wasm-shaping-bundle:
-    name: wasm shaping bundle (web-build + independent budget)
+    name: wasm release bundles (web-build + independent budget)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -439,11 +439,11 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@0.2.129
-      - name: Build www/pkg-shaping and check bundle budget
+      - name: Build default/a11y/shaping/webgl bundles and check budgets
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/y901-wasm-shaping-target
-        run: ./scripts/web-build.ps1 -Profile release -Shaping -Online
-      - name: Independently re-check bundle budgets
+        run: ./scripts/web-build.ps1 -Profile release -A11y -Shaping -WebGl -Online
+      - name: Independently re-check all release bundle budgets
         shell: pwsh
-        run: ./scripts/check-wasm-budgets.ps1 -RequiredBundle default,shaping
+        run: ./scripts/check-wasm-budgets.ps1 -RequiredBundle 'default,a11y,shaping,webgl'

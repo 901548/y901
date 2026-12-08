@@ -42,6 +42,15 @@ function Test-WasmBudgetValue([long]$Bytes, [long]$Budget) {
     return ($Budget -gt 0 -and $Bytes -gt 0 -and $Bytes -le $Budget)
 }
 
+function Get-WasmBundleNames([string[]]$Values) {
+    return @(
+        $Values |
+            ForEach-Object { $_ -split ',' } |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -ne '' }
+    )
+}
+
 if ($SelfTest) {
     $script:failures = 0
     function Check([string]$name, [bool]$ok) {
@@ -56,6 +65,14 @@ if ($SelfTest) {
     Check 'negative budget rejected' (-not (Test-WasmBudgetValue -Bytes 10 -Budget -1))
     Check 'over budget rejected' (-not (Test-WasmBudgetValue -Bytes 101 -Budget 100))
     Check 'exact budget accepted' (Test-WasmBudgetValue -Bytes 100 -Budget 100)
+    $matrix = @(Get-WasmBundleNames -Values @('default,a11y,shaping,webgl'))
+    Check 'release bundle matrix parsed' (
+        $matrix.Count -eq 4 -and ($matrix -join ',') -eq 'default,a11y,shaping,webgl'
+    )
+    $trimmed = @(Get-WasmBundleNames -Values @('default, a11y', '', ' webgl '))
+    Check 'bundle list trims entries and drops blanks' (
+        $trimmed.Count -eq 3 -and ($trimmed -join ',') -eq 'default,a11y,webgl'
+    )
 
     $tmp = [System.IO.Path]::GetTempFileName()
     try {
@@ -74,7 +91,7 @@ if ($SelfTest) {
         Write-Host "[wasm-budget] self-test FAILED: $script:failures check(s)"
         exit 1
     }
-    Write-Host '[wasm-budget] SELF-TEST: PASS (parser + zero/negative/over/exact budget)'
+    Write-Host '[wasm-budget] SELF-TEST: PASS (bundle list + parser + zero/negative/over/exact budget)'
     exit 0
 }
 
@@ -87,16 +104,12 @@ $artifacts = @{
 }
 
 $budgets = Read-WasmBudget $budgetFile
-$requested = @(
-    $RequiredBundle |
-        ForEach-Object { $_ -split ',' } |
-        ForEach-Object { $_.Trim() } |
-        Where-Object { $_ -ne '' }
-)
+$requested = @(Get-WasmBundleNames -Values $RequiredBundle)
 if ($requested.Count -eq 0) {
     Write-Host '[wasm-budget] FAIL: -RequiredBundle is empty'
     exit 1
 }
+Write-Host "[wasm-budget] required: $($requested -join ', ')"
 
 $failures = 0
 foreach ($name in $requested) {

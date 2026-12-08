@@ -33,6 +33,8 @@ $linuxX11 = Between $ci '  linux-x11:' '  packaging:'
 $textShaping = Between $ci '  text-shaping:' '  a11y-bridge:'
 $semver = Between $ci '- name: cargo semver-checks' '  wasm-shaping-bundle:'
 $zeroC = Between $ci '- name: zero-C guard' '- name:'
+$wasmJobStart = $ci.IndexOf('  wasm-shaping-bundle:', [System.StringComparison]::Ordinal)
+$wasmJob = if ($wasmJobStart -ge 0) { $ci.Substring($wasmJobStart) } else { '' }
 
 Check 'windows gate runs strict Web smoke' ($windowsGate -match '-WebSmoke')
 Check 'windows gate keeps -SkipGpu' ($windowsGate -match '-SkipGpu')
@@ -76,6 +78,31 @@ Check 'semver-checks fails when baseline is missing' ($semver -match 'cannot run
 Check 'semver-checks runs the tool directly' ($semver -match 'cargo semver-checks check-release' -and $semver -notmatch 'if cargo semver-checks')
 Check 'semver-checks enables pipefail' ($semver -match 'set -euo pipefail')
 
+$webBuild = Read-Text 'scripts/web-build.ps1'
+$wasmBudget = Read-Text 'scripts/check-wasm-budgets.ps1'
+Check 'CI builds default/a11y/shaping/webgl in one wasm snapshot' (
+    $wasmJob -match 'web-build\.ps1 -Profile release -A11y -Shaping -WebGl'
+)
+Check 'CI independently re-checks all four release bundle budgets' (
+    $wasmJob -match 'check-wasm-budgets\.ps1 -RequiredBundle [^\r\n]*default,a11y,shaping,webgl'
+)
+Check 'web-build exposes the WebGl release bundle' (
+    $webBuild -match '\[switch\]\$WebGl' -and
+    $webBuild.Contains('www\pkg-webgl')
+)
+Check 'web-build includes webgl in the release budget set' (
+    $webBuild -match '\$requiredBundles \+= ''webgl'''
+)
+Check 'wasm budget knows every release bundle artifact' (
+    $wasmBudget -match '(?m)^\s*a11y\s+= @\{' -and
+    $wasmBudget -match '(?m)^\s*shaping\s+= @\{' -and
+    $wasmBudget -match '(?m)^\s*webgl\s+= @\{'
+)
+Check 'wasm budget fails explicitly when a required artifact is missing' (
+    $wasmBudget -match 'artifact missing:' -and
+    $wasmBudget -match '\$failures\+\+'
+)
+
 $semverGuard = Read-Text 'scripts/check-semver-bump.ps1'
 Check 'semver-guard requires explicit bootstrap when no tag exists' (
     $semverGuard -match 'Y901_SEMVER_BOOTSTRAP' -and
@@ -106,6 +133,42 @@ Check 'numbers writer records HEAD' ($sync -match '"HEAD=\$currentHead"')
 Check 'numbers writer records WORKTREE_DIRTY' ($sync -match '"WORKTREE_DIRTY=\$currentDirty"')
 Check 'sync has strict head-bound check' ($sync -match '-RequireHeadBound')
 Check 'sync accepts code-equivalent evidence commits' ($sync -match 'Get-EvidenceAcceptedHeads')
+Check 'sync passes current dirty to both head bindings' (
+    @([regex]::Matches($sync, '-CurrentDirty \$currentDirty')).Count -ge 2
+)
+
+$hashGate = Read-Text 'scripts/hash-gate.ps1'
+Check 'hash gate checks cargo exit code' ($hashGate -match '\$LASTEXITCODE')
+Check 'hash gate parses test result counts' ($hashGate -match 'test result:\s+\w+')
+Check 'hash gate requires exact font_3c_pixels GPU skip' (
+    $hashGate -match 'SKIP\[GPU\]:\s+font_3c_pixels'
+)
+Check 'hash gate self-test is wired into gate' (
+    $gate -match 'hash-gate\.ps1.*-SelfTest'
+)
+$hashFailGateIndex = $hashGate.IndexOf("if (`$outcome.Kind -eq 'fail')")
+$hashUpdateIndex = $hashGate.IndexOf('if ($Update)')
+Check 'hash gate rejects failed runs before Update' (
+    $hashFailGateIndex -ge 0 -and $hashUpdateIndex -gt $hashFailGateIndex
+)
+
+$perfGate = Read-Text 'scripts/perf-gate.ps1'
+Check 'perf gate parses test result counts' ($perfGate -match 'Get-PerfGateTestStats')
+Check 'perf gate rejects stats without measurement JSON' ($perfGate -match 'HasMeasurementJson')
+Check 'perf summary records clean/release-ready' (
+    $perfGate -match 'worktreeClean' -and $perfGate -match 'releaseReady'
+)
+$layoutBench = Read-Text 'crates/y901-ui/tests/layout_bench.rs'
+Check 'layout bench asserts only for exact Y901_PERF_GATE=1' (
+    $layoutBench -match 'Y901_PERF_GATE[\s\S]{0,80}Ok\("1"\)'
+)
+Check 'layout bench has an enforced average-time budget' (
+    $layoutBench -match 'avg_limit=' -and
+    $layoutBench -match 'avg_ms <= limit_ms'
+)
+Check 'perf gate -NoEnforce clears inherited Y901_PERF_GATE' (
+    $perfGate -match 'Remove-Item Env:Y901_PERF_GATE'
+)
 
 $linux = Read-Text 'scripts/linux-verify.sh'
 Check 'linux numbers record HEAD' ($linux -match 'echo "HEAD=\$EVIDENCE_HEAD"')

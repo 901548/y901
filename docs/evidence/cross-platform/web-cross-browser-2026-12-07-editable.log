@@ -1,3 +1,8 @@
+# EVIDENCE STATUS: NON-RELEASE / OBSOLETE FINAL VERDICT.
+# This log contains editable.composition.status=SKIP, but the historical
+# final line says bare PASS. Do not cite it as a release pass; use the
+# editable-textarea log's PASS (NON-RELEASE; skipped optional stages)
+# with releasePass=false.
 [web-cross-browser] Playwright module: F:\nodejs\node_cache\_npx\41b79885fbdb2a18\node_modules\playwright\index.mjs
 [web-cross-browser] cargo build -p y901-shell --release --target wasm32-unknown-unknown --offline
    Compiling y901-backend-web v0.11.0 (F:\Y901\crates\y901-backend-web)

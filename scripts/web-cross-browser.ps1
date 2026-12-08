@@ -33,6 +33,11 @@
   -AllowSkip keeps running when a stage is unavailable and reports
   PASS (NON-RELEASE); it never upgrades skipped stages to a release pass.
 
+  Historical note: `web-cross-browser-2026-12-07-editable.log` contains a
+  bare final PASS although its JSON marks editable.composition as SKIP.
+  Treat that log as non-release/obsolete; only `releasePass=true` is a
+  release-grade cross-browser result.
+
 .EXAMPLE
   pwsh -File scripts/web-cross-browser.ps1
   pwsh -File scripts/web-cross-browser.ps1 -Browsers firefox

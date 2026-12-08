@@ -13,6 +13,7 @@ function New-Case {
         [string]$Name,
         [string]$Text,
         [switch]$Require,
+        [int]$CurrentDirty = -1,
         [string[]]$AcceptedHeads = @(),
         [bool]$ExpectedOk,
         [bool]$ExpectedBound,
@@ -25,6 +26,7 @@ function New-Case {
         $result = Test-EvidenceHeadBinding `
             -Fields $fields `
             -CurrentHead $nowHead `
+            -CurrentDirty $CurrentDirty `
             -AcceptedHeads $AcceptedHeads `
             -RequireHeadBound:$Require
         $problemText = @($result.Problems) -join '; '
@@ -47,6 +49,7 @@ $cases = @(
         Name = 'current HEAD + clean tree is release-grade'
         Text = "HEAD=$nowHead`nWORKTREE_DIRTY=0`npassed=2082`n"
         Require = $true
+        CurrentDirty = 0
         ExpectedOk = $true
         ExpectedBound = $true
         ExpectedProblem = ''
@@ -55,6 +58,7 @@ $cases = @(
         Name = 'old HEAD is rejected when head binding is required'
         Text = "HEAD=$oldHead`nWORKTREE_DIRTY=0`npassed=2082`n"
         Require = $true
+        CurrentDirty = 0
         ExpectedOk = $false
         ExpectedBound = $false
         ExpectedProblem = 'does not match current'
@@ -63,6 +67,7 @@ $cases = @(
         Name = 'code-equivalent evidence commit is accepted in release mode'
         Text = "HEAD=$oldHead`nWORKTREE_DIRTY=0`npassed=2082`n"
         Require = $true
+        CurrentDirty = 0
         AcceptedHeads = @($oldHead)
         ExpectedOk = $true
         ExpectedBound = $true
@@ -72,6 +77,7 @@ $cases = @(
         Name = 'missing HEAD is rejected when head binding is required'
         Text = "WORKTREE_DIRTY=0`npassed=2082`n"
         Require = $true
+        CurrentDirty = 0
         ExpectedOk = $false
         ExpectedBound = $false
         ExpectedProblem = 'missing HEAD='
@@ -80,9 +86,37 @@ $cases = @(
         Name = 'dirty evidence is rejected when head binding is required'
         Text = "HEAD=$nowHead`nWORKTREE_DIRTY=3`npassed=2082`n"
         Require = $true
+        CurrentDirty = 0
         ExpectedOk = $false
         ExpectedBound = $false
         ExpectedProblem = 'WORKTREE_DIRTY=3'
+    },
+    @{
+        Name = 'current dirty tree is rejected even when evidence says clean'
+        Text = "HEAD=$nowHead`nWORKTREE_DIRTY=0`npassed=2082`n"
+        Require = $true
+        CurrentDirty = 2
+        ExpectedOk = $false
+        ExpectedBound = $false
+        ExpectedProblem = 'current WORKTREE_DIRTY=2'
+    },
+    @{
+        Name = 'release mode rejects unknown current dirty state'
+        Text = "HEAD=$nowHead`nWORKTREE_DIRTY=0`npassed=2082`n"
+        Require = $true
+        CurrentDirty = -1
+        ExpectedOk = $false
+        ExpectedBound = $false
+        ExpectedProblem = 'missing current WORKTREE_DIRTY='
+    },
+    @{
+        Name = 'non-release check reports current dirty tree as unbound'
+        Text = "HEAD=$nowHead`nWORKTREE_DIRTY=0`npassed=2082`n"
+        Require = $false
+        CurrentDirty = 2
+        ExpectedOk = $true
+        ExpectedBound = $false
+        ExpectedProblem = 'current WORKTREE_DIRTY=2'
     },
     @{
         Name = 'legacy unbound evidence is allowed only outside release mode'

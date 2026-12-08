@@ -1,0 +1,21 @@
+# Y901 crates.io packaging preflight
+# 2026-12-08 Asia/Shanghai
+# HEAD: 38f281a1dcde97f96c7e20585fa1b1ea2587b566
+# Worktree: dirty (non-release development snapshot; WORKTREE_DIRTY=48 before packaging)
+# Command: pwsh -NoProfile -File scripts/check-packaging.ps1
+# Result: 12/12 crates package successfully
+
+[pkg] ok   y901-core            files=8    34.8KiB (compressed 13.0KiB)
+[pkg] ok   y901-ui              files=85   1.3MiB (compressed 336.8KiB)
+[pkg] ok   y901-render          files=66   767.9KiB (compressed 227.9KiB)
+[pkg] ok   y901-a11y            files=10   173.1KiB (compressed 50.5KiB)
+[pkg] ok   y901-widgets         files=115  1.9MiB (compressed 475.0KiB)
+[pkg] ok   y901-runtime         files=19   370.5KiB (compressed 100.7KiB)
+[pkg] ok   y901-extras          files=19   197.4KiB (compressed 61.0KiB)
+[pkg] ok   y901-backend-win32   files=49   1.3MiB (compressed 348.5KiB)
+[pkg] ok   y901-backend-x11     files=34   1.1MiB (compressed 291.2KiB)
+[pkg] ok   y901-backend-web     files=18   568.1KiB (compressed 154.3KiB)
+[pkg] ok   y901-shell           files=58   494.7KiB (compressed 132.5KiB)
+[pkg] ok   y901                 files=7    78.4KiB (compressed 25.9KiB)
+
+[pkg] 全部 12 个 crate 均可打包

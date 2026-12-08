@@ -1,0 +1,40 @@
+wasm-bindgen: C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-06a9b89f25ab66ba\wasm-bindgen.exe (version 0.2.129, workspace lock 0.2.129)
+==> cargo build -p y901-shell --target wasm32-unknown-unknown --release
+   Compiling y901-backend-web v0.13.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.13.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 3.59s
+==> wasm-bindgen F:\Y901\target\wasm32-unknown-unknown\release\y901_shell.wasm -> www\pkg
+==> cargo build -p y901-shell --features a11y（wasm32）
+   Compiling y901-backend-web v0.13.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.13.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 4.15s
+==> wasm-bindgen -> www\pkg-a11y
+==> cargo build -p y901-shell --features shaping（wasm32）
+   Compiling ttf-parser v0.25.1
+   Compiling rustybuzz v0.20.1
+   Compiling y901-render v0.13.0 (F:\Y901\crates\y901-render)
+   Compiling y901-backend-web v0.13.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.13.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 9.43s
+==> wasm-bindgen -> www\pkg-shaping
+==> cargo build -p y901-shell --features webgl（wasm32）
+   Compiling y901-backend-web v0.13.0 (F:\Y901\crates\y901-backend-web)
+   Compiling y901-shell v0.13.0 (F:\Y901\crates\y901-shell)
+    Finished `release` profile [optimized] target(s) in 3.88s
+==> wasm-bindgen -> www\pkg-webgl
+
+完成：www/pkg 已重建（1,062,110 B wasm，release）
+完成：www/pkg-a11y 已重建（1,265,277 B wasm，release）
+完成：www/pkg-shaping 已重建（1,779,497 B wasm，release）
+完成：www/pkg-webgl 已重建（1,133,851 B wasm，release）
+[wasm-budget] required: default, a11y, shaping, webgl
+[wasm-budget] PASS: www/pkg = 1,062,110 B / budget 1,310,720 B (default)
+[wasm-budget] PASS: www/pkg-a11y = 1,265,277 B / budget 1,572,864 B (a11y)
+[wasm-budget] PASS: www/pkg-shaping = 1,779,497 B / budget 2,097,152 B (shaping)
+[wasm-budget] PASS: www/pkg-webgl = 1,133,851 B / budget 1,245,184 B (webgl)
+[wasm-budget] OK: all required wasm artifacts are within budget
+完成：release wasm budget 检查通过（default, a11y, shaping, webgl）
+页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）
+无障碍入口：www/a11y.html / www/a11y-form.html
+Shaping 产物：www/pkg-shaping
+WebGL 产物：www/pkg-webgl

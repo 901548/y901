@@ -4,6 +4,8 @@
 //! 绝不触碰 `UiTree` / `Host`。这样窗口层可以被任何宿主复用，
 //! 也让"事件翻译"成为可单测的纯函数（见 `y901_runtime::translate`）。
 
+#[cfg(test)]
+use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -272,6 +274,8 @@ thread_local! {
 #[derive(Clone)]
 pub struct WakeHandle {
     hwnd: HWND,
+    /// 与本窗口共享的生命周期身份；用于在窗口销毁/句柄复用后拒绝投递。
+    lifecycle: Arc<WindowLifecycle>,
 }
 
 // SAFETY: `PostMessageW` 是线程安全的；HWND 在窗口存活期间有效，
@@ -280,17 +284,29 @@ unsafe impl Send for WakeHandle {}
 unsafe impl Sync for WakeHandle {}
 
 impl WakeHandle {
+    /// 句柄仍属于创建它时的那个存活窗口。
+    fn owns_live_window(&self) -> bool {
+        !self.hwnd.is_null()
+            && !self.lifecycle.destroyed.load(Ordering::SeqCst)
+            && with_own_shared(self.hwnd, &self.lifecycle, false, |_| true)
+    }
+
     /// 唤醒主循环（可在任意线程调用）。
     ///
     /// 原理：往窗口投一条 `WM_NULL`，`MsgWaitForMultipleObjectsEx` 会立刻返回。
     /// 副作用：主循环跑一帧（若无脏区则立刻回到等待）。
     /// 失败：窗口已销毁时静默忽略。
     pub fn wake(&self) {
-        if !self.hwnd.is_null() {
-            // SAFETY: 句柄来自 Window::create；wndproc 对 WM_NULL 走 DefWindowProc。
-            unsafe {
-                PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            }
+        if !self.owns_live_window() {
+            return;
+        }
+        // SAFETY: 句柄来自 Window::create，且刚按生命周期身份确认仍属于本窗口；
+        // wndproc 对 WM_NULL 走 DefWindowProc。
+        //
+        // 注意：校验与 PostMessageW 之间仍存在极窄的销毁窗口；这里消除的是
+        // “窗口已销毁后继续拿旧句柄投递”的常见错误，不是跨线程原子销毁协议。
+        unsafe {
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
         }
     }
 }
@@ -414,6 +430,9 @@ static TABLE: Mutex<Option<std::collections::HashMap<isize, WindowShared>>> = Mu
 static WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_FAIL_NEXT_DESTROY: AtomicBool = AtomicBool::new(false);
+/// 只让指定 HWND 的下一次 `set_font` 失败，避免测试间互相污染。
+#[cfg(test)]
+static TEST_FAIL_NEXT_SET_FONT_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 最近一次客户区尺寸。
 static CLASS_READY: OnceLock<bool> = OnceLock::new();
 
@@ -1059,6 +1078,13 @@ fn is_duplicate_char(last_vk: u32, c: char) -> bool {
 #[doc(hidden)]
 pub struct CharFilter {
     last_vk: u32,
+    /// 上一个尚未配对的 UTF-16 高代理项。
+    ///
+    /// Windows 的 Unicode `WM_CHAR` 按 UTF-16 code unit 投递；非 BMP 字符会
+    /// 先来一个 `D800..=DBFF`，再来一个 `DC00..=DFFF`。这里显式缓存高代理，
+    /// 低代理到达时合并成一个 `char`；孤立代理项则丢弃（不是合法 Unicode
+    /// 标量值）。如果下一个 `WM_CHAR` 不是低代理，旧高代理会被丢弃。
+    pending_high_surrogate: Option<u16>,
 }
 
 /// 键盘消息 → 平台事件（纯函数，**可单测**）。
@@ -1106,14 +1132,22 @@ pub fn handle_wm_msg(
         }),
 
         WM_CHAR => {
-            let c = char::from_u32(wparam as u32)?;
-            // Ctrl+A/C/V/Z 等会伴随 WM_CHAR(0x01..=0x1A)。它们是控制字符，
-            // 不能沿 ASCII 文本通路插入正文；KeyDown 已把快捷键交给组件。
-            if c.is_control() {
-                filter.on_char(c);
+            let unit = wparam as u32;
+            if unit > u16::MAX as u32 {
+                // WM_CHAR 的 wParam 是 UTF-16 code unit；超出 16 位只可能来自
+                // 测试注入或错误的调用方。它仍必须消费掉前一条 WM_KEYDOWN 的
+                // 去重状态，否则下一次合法空格会被误判为重复。
+                filter.consume_invalid_char();
                 return None;
             }
-            filter.on_char(c).map(|c| RawEvent::Char { c })
+            let c = filter.on_char_unit(unit as u16)?;
+            // Ctrl+A/C/V/Z 等会伴随 WM_CHAR(0x01..=0x1A)。它们是控制字符，
+            // 不能沿 ASCII 文本通路插入正文；KeyDown 已把快捷键交给组件。
+            // 代理对在 `on_char_unit` 内合并；单独的高/低代理项不会到这里。
+            if c.is_control() {
+                return None;
+            }
+            Some(RawEvent::Char { c })
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => Some(RawEvent::MouseDown {
             x: mx,
@@ -1156,13 +1190,48 @@ impl CharFilter {
     /// 处理一次 `WM_CHAR`：返回 `Some(c)` 表示应当投递，`None` 表示丢弃。
     ///
     /// 无论是否丢弃，键码都会被清空（`WM_CHAR` 只跟随一个 `WM_KEYDOWN`）。
+    #[cfg(test)]
     fn on_char(&mut self, c: char) -> Option<char> {
         let vk = std::mem::take(&mut self.last_vk);
+        // 直接收到完整字符（例如 IME/测试注入）时，任何未配对的高代理都作废。
+        self.pending_high_surrogate = None;
         if is_duplicate_char(vk, c) {
             None
         } else {
             Some(c)
         }
+    }
+
+    /// 处理一个 UTF-16 code unit；无论是否产出字符，都会消费 `last_vk`。
+    ///
+    /// 高代理项只缓存不产出；低代理项与缓存的高代理合并。孤立低代理、
+    /// 高代理后跟非低代理等非法序列按“丢弃坏单元，保留后续合法字符”处理。
+    fn on_char_unit(&mut self, unit: u16) -> Option<char> {
+        let vk = std::mem::take(&mut self.last_vk);
+
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high_surrogate = Some(unit);
+            return None;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            let high = self.pending_high_surrogate.take()?;
+            return char::decode_utf16([high, unit]).next()?.ok();
+        }
+
+        // 非代理单元意味着上一条高代理永远不会配对；丢掉它再处理当前字符。
+        self.pending_high_surrogate = None;
+        let c = char::from_u32(unit as u32)?;
+        if is_duplicate_char(vk, c) {
+            None
+        } else {
+            Some(c)
+        }
+    }
+
+    /// 消费一条无法解析的 `WM_CHAR`：清空按键去重与未配对代理状态。
+    fn consume_invalid_char(&mut self) {
+        self.last_vk = 0;
+        self.pending_high_surrogate = None;
     }
 }
 
@@ -1210,15 +1279,104 @@ fn scale_from_dpi(dpi: u32) -> f32 {
 /// 客户区 = `round(DIP × scale)`。若这里用系统 DPI 而字形/布局用被覆盖的 scale，
 /// 门禁在 150% 机器上会拿到 600×330 的客户区，哈希基线与所有按尺寸断言的用例一起失效。
 fn create_time_dpi_scale() -> f32 {
-    if let Some(s) = std::env::var("Y901_TEST_DPI_SCALE")
+    forced_dpi_scale().unwrap_or_else(|| {
+        // SAFETY：`GetDpiForSystem` 是无参只读查询，无前置条件。
+        scale_from_dpi(unsafe { GetDpiForSystem() })
+    })
+}
+
+/// `Y901_TEST_DPI_SCALE` 的显式覆盖值（仅测试/门禁使用）。
+fn forced_dpi_scale() -> Option<f32> {
+    std::env::var("Y901_TEST_DPI_SCALE")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|s| s.is_finite() && *s > 0.0)
-    {
-        return s;
+}
+
+/// DIP 客户区尺寸 → 物理像素客户区尺寸。
+fn client_size_from_dip(width_dip: u32, height_dip: u32, scale: f32) -> (u32, u32) {
+    (
+        ((width_dip as f32) * scale).round().max(1.0) as u32,
+        ((height_dip as f32) * scale).round().max(1.0) as u32,
+    )
+}
+
+/// 按指定 DPI 反算“客户区为给定物理尺寸”所需的外框尺寸。
+fn outer_size_for_client(client_w: u32, client_h: u32, dpi: u32) -> (i32, i32) {
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: client_w.min(i32::MAX as u32) as i32,
+        bottom: client_h.min(i32::MAX as u32) as i32,
+    };
+    // SAFETY：纯计算，不接触窗口句柄；参数为固定窗口样式与调用方给出的 DPI。
+    unsafe {
+        AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi.max(1));
     }
-    // SAFETY：`GetDpiForSystem` 是无参只读查询，无前置条件。
-    scale_from_dpi(unsafe { GetDpiForSystem() })
+    (
+        (frame.right - frame.left).max(1),
+        (frame.bottom - frame.top).max(1),
+    )
+}
+
+/// ShowWindow 后按真实窗口 DPI 反算外框，确保客户区回到 `desired`。
+///
+/// 输入：`hwnd`（已 ShowWindow）、目标物理客户区尺寸、当前窗口 DPI。
+/// 返回：校准后的实际 `GetClientRect` 尺寸。
+/// 失败：取客户区或 `SetWindowPos` 失败；调用方应终止建窗，不能把
+/// “未知的客户区”留给布局层。
+unsafe fn refresh_client_viewport(
+    hwnd: HWND,
+    desired: (u32, u32),
+    dpi: u32,
+) -> Result<(u32, u32), String> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetClientRect(hwnd, &mut rect) == 0 {
+        return Err("ShowWindow 后 GetClientRect 失败".to_string());
+    }
+    let current = (
+        (rect.right - rect.left).max(1) as u32,
+        (rect.bottom - rect.top).max(1) as u32,
+    );
+    if current == desired {
+        return Ok(current);
+    }
+
+    let (win_w, win_h) = outer_size_for_client(desired.0, desired.1, dpi);
+    if SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        win_w,
+        win_h,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+    ) == 0
+    {
+        return Err(format!(
+            "ShowWindow 后校准客户区失败（目标={}x{}，当前={}x{}）",
+            desired.0, desired.1, current.0, current.1
+        ));
+    }
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetClientRect(hwnd, &mut rect) == 0 {
+        return Err("校准客户区后 GetClientRect 失败".to_string());
+    }
+    Ok((
+        (rect.right - rect.left).max(1) as u32,
+        (rect.bottom - rect.top).max(1) as u32,
+    ))
 }
 
 /// **构造软渲染用的字形引擎**（`Y901_FORCE_SOFT=1` 时走这个后端）。
@@ -2066,7 +2224,8 @@ pub struct Window {
     ///
     /// 为何要存：`set_font` 收**逻辑字号**、内部乘它得物理字号；
     /// 否则“启动时乘、运行期改字号不乘”会让 125% 下的字号突然变小。
-    /// 由 `create_inner` 初始化，**仅 `WM_DPICHANGED` 处理中更新**。
+    /// 由 `create_inner` 初始化；ShowWindow 后可能校准一次，运行期由
+    /// `WM_DPICHANGED` 处理更新。
     dpi_scale: f32,
     /// 按 `NativePopupStack.layers` 底到顶保存的原生表面表。
     ///
@@ -2123,7 +2282,7 @@ impl Window {
 
     /// 单元测试专用的 forced-soft 构造入口，避免用进程级环境变量污染并行测试。
     #[cfg(test)]
-    fn create_forced_soft(options: &Options) -> Result<Self, String> {
+    pub(crate) fn create_forced_soft(options: &Options) -> Result<Self, String> {
         // SAFETY：调用方与 `Window::create` 一样必须在 GUI 线程且借用有效。
         unsafe { Self::create_inner(options, Some(true)) }
     }
@@ -2303,7 +2462,7 @@ impl Window {
                 bottom: 0,
             };
             let _ = GetClientRect(hwnd, &mut rect);
-            let viewport = (
+            let mut viewport = (
                 (rect.right - rect.left).max(1) as u32,
                 (rect.bottom - rect.top).max(1) as u32,
             );
@@ -2320,28 +2479,15 @@ impl Window {
             // 而且此时 `hwnd` 已存在（L766 创建），可用**窗口级** DPI。
             //
             // SAFETY：`GetDpiForWindow` 只读查询，参数是刚创建成功的有效 HWND。
-            let dpi_scale = {
-                // **测试/诊断覆盖**：`Y901_TEST_DPI_SCALE=1.0` 可强制固定缩放。
-                //
-                // 为何需要：像素哈希门禁（`font_3c_pixels`）画的是**文字**，
-                // 而字号自 `75af5b1` 起乘了 DPI 缩放 → **同一代码在 96/120 DPI 会算出不同哈希**。
-                // 门禁应只报"渲染回归"，不应因换显示器而报警。
-                let forced = std::env::var("Y901_TEST_DPI_SCALE")
-                    .ok()
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .filter(|s| s.is_finite() && *s > 0.0);
-                match forced {
-                    Some(s) => s,
-                    None => {
-                        let dpi = unsafe { GetDpiForWindow(hwnd) };
-                        if dpi == 0 {
-                            1.0
-                        } else {
-                            dpi as f32 / 96.0
-                        }
-                    }
-                }
-            };
+            // **测试/诊断覆盖**：`Y901_TEST_DPI_SCALE=1.0` 可强制固定缩放。
+            //
+            // 为何需要：像素哈希门禁（`font_3c_pixels`）画的是**文字**，
+            // 而字号自 `75af5b1` 起乘了 DPI 缩放 → **同一代码在 96/120 DPI 会算出不同哈希**。
+            // 门禁应只报"渲染回归"，不应因换显示器而报警。
+            let dpi_scale = forced_dpi_scale().unwrap_or_else(|| {
+                // SAFETY：`GetDpiForWindow` 只读查询，参数是刚创建成功的有效 HWND。
+                scale_from_dpi(unsafe { GetDpiForWindow(hwnd) })
+            });
             // **保留逻辑字号与族名**：`WM_DPICHANGED` 重建引擎时要用它们。
             let font_cfg = options.font_ref().cloned().unwrap_or_default();
             let base_font_size = font_cfg.size();
@@ -2362,7 +2508,7 @@ impl Window {
                 .unwrap_or_else(|| std::env::var_os("Y901_FORCE_SOFT").is_some());
             let soft_font_engine =
                 forced_soft_engine_name(std::env::var("Y901_FONT").ok().as_deref());
-            let soft = if force_soft {
+            let mut soft = if force_soft {
                 Some({
                     let (engine, cell) = build_soft_font_engine(font.family(), font.size())?;
                     let mut soft = y901_render::soft::SoftBackend::new(
@@ -2383,7 +2529,7 @@ impl Window {
             if force_soft {
                 eprintln!("[y901] 纯 CPU 渲染后端已启用（Y901_FORCE_SOFT）：不创建 D3D11 设备");
             }
-            let backend = if force_soft {
+            let mut backend = if force_soft {
                 None
             } else {
                 Some({
@@ -2404,6 +2550,37 @@ impl Window {
             ));
 
             ShowWindow(hwnd, SW_SHOW);
+
+            // ShowWindow 可能把窗口落到非系统 DPI 的显示器：创建时按系统 DPI
+            // 反算的外框，到这里客户区就可能不是 `Options` 的 DIP 尺寸。
+            // 以窗口真实 DPI 重新反算一次，并让 backend 直接按最终客户区初始化
+            // 尺寸（布局尚未开始，不需要 tree）。
+            let dpi_after = GetDpiForWindow(hwnd);
+            let dpi_for_frame = if dpi_after == 0 {
+                GetDpiForSystem()
+            } else {
+                dpi_after
+            };
+            let scale_after = forced_dpi_scale().unwrap_or_else(|| scale_from_dpi(dpi_after));
+            let desired = client_size_from_dip(options.width(), options.height(), scale_after);
+            let viewport_after = refresh_client_viewport(hwnd, desired, dpi_for_frame)?;
+            if viewport_after != viewport {
+                if let Some(backend) = backend.as_mut() {
+                    unsafe {
+                        // SAFETY: 同一 GUI 线程、刚创建且尚无外部引用；尺寸 > 0。
+                        backend.resize(viewport_after.0, viewport_after.1);
+                    }
+                }
+                if let Some(soft) = soft.as_mut() {
+                    soft.resize(viewport_after.0, viewport_after.1);
+                }
+                viewport = viewport_after;
+            }
+            // `pump()` 每轮会用 `shared.size` 覆盖 `viewport`；这里同步成最终
+            // 客户区，避免首帧又被 ShowWindow 前的旧 WM_SIZE 值打回去。
+            with_own_shared(hwnd, &lifecycle, (), |shared| {
+                shared.size = viewport;
+            });
 
             let mut win = Self {
                 hwnd,
@@ -2442,21 +2619,13 @@ impl Window {
             if fullscreen {
                 win.set_fullscreen(true)?;
             }
-            // **ShowWindow 后的 DPI 校准**（本轮修复）：
-            //
-            // 创建时（`CreateWindowExW` 之后立即）取的 DPI 可能还是**系统 DPI**（常为 96），
-            // 因为窗口尚未落到目标显示器。`ShowWindow` 后才能拿到真实值。
-            // 实证：同一 exe 两次运行引擎 ascent 分别为 13.75（1.0）与 17.19（1.25）。
-            //
-            // `Y901_TEST_DPI_SCALE` 优先级最高（门禁可复现）→ 设了就跳过校准。
-            if std::env::var_os("Y901_TEST_DPI_SCALE").is_none() {
-                let dpi_after = GetDpiForWindow(hwnd);
-                let scale_after = scale_from_dpi(dpi_after);
-                if (scale_after - win.dpi_scale).abs() > 0.01 {
-                    // 此时尚未调用过 `tree.layout()`（由调用方在 `create` 之后做），
-                    // 所以**不需要重排**：起始布局就会用正确的 scale。
-                    win.apply_dpi(scale_after)?;
-                }
+            // 字体/后端 scale 在 ShowWindow 前初始化；若真实 DPI 与创建期不同，
+            // 用同一条 `apply_dpi` 路径重建。客户区已在上面的 ShowWindow 校准
+            // 中按最终 DPI 调整，因此这里只负责字号与图集。
+            if (scale_after - win.dpi_scale).abs() > 0.01 {
+                // 此时尚未调用过 `tree.layout()`（由调用方在 `create` 之后做），
+                // 所以**不需要重排**：起始布局就会用正确的 scale。
+                win.apply_dpi(scale_after)?;
             }
             Ok(win)
         })();
@@ -2657,6 +2826,13 @@ impl Window {
     /// 为何放在这里而不是调用方：这是**唯一的字体切换入口**，
     /// 放在这里才能保证“所有路径都乘一次、且只乘一次”。
     pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
+        #[cfg(test)]
+        if TEST_FAIL_NEXT_SET_FONT_HWND
+            .compare_exchange(self.hwnd as isize, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err("注入的下一次 set_font 失败".to_string());
+        }
         let physical = y901_runtime::FontConfig::new(
             font.family(),
             physical_font_size(font.size(), self.dpi_scale),
@@ -2714,21 +2890,36 @@ impl Window {
 
     /// **应用一个新的 DPI 缩放比**：重建字体引擎 + 同步两个后端的 scale。
     ///
-    /// 返回：`Ok(())` = 已应用；`Err` = 字体重建失败（此时 `dpi_scale` 已写入，
-    /// 但引擎仍是旧的 —— 调用方应报错且不要声称已生效）。
+    /// 返回：`Ok(())` = 字体与两个后端的 scale 均已提交；`Err` = 字体重建失败，
+    /// `dpi_scale` 与后端 scale 都已回滚到调用前的值，旧引擎仍可用。
     /// 副作用：图集将在下一帧整张重传；**重排由调用方做**（需 `tree`）。
     fn apply_dpi(&mut self, scale: f32) -> Result<(), String> {
+        let previous = self.dpi_scale;
         self.dpi_scale = scale;
         // `set_font` 收**逻辑字号**并内部乘 `dpi_scale`。
         let font = y901_runtime::FontConfig::new(self.font_family.clone(), self.base_font_size);
-        Window::set_font(self, &font)?;
+        if let Err(err) = Window::set_font(self, &font) {
+            self.dpi_scale = previous;
+            self.sync_backend_dpi_scale(previous);
+            return Err(format!(
+                "DPI 字体切换失败，已回滚到 scale={previous}: {err}"
+            ));
+        }
+        self.sync_backend_dpi_scale(scale);
+        Ok(())
+    }
+
+    /// 把窗口级 DPI scale 同步到当前实际使用的渲染后端。
+    ///
+    /// 两个 setter 当前都不可失败；`apply_dpi` 在字体提交成功后才调用它，
+    /// 失败回滚时则用它把可能先行写入的后端 scale 拉回旧值。
+    fn sync_backend_dpi_scale(&mut self, scale: f32) {
         if let Some(b) = self.backend.as_mut() {
             b.set_dpi_scale(scale);
         }
         if let Some(soft) = self.soft.as_mut() {
             soft.set_dpi_scale(scale);
         }
-        Ok(())
     }
 
     /// 原始 `HWND`。
@@ -2943,16 +3134,14 @@ impl Window {
 
     /// 窗口句柄的**平台无关包装**（业务与组件只能拿到这个）。
     pub fn handle(&self) -> y901_runtime::WindowHandle {
-        // **真实 DPI**：优先按窗口所在显示器取（`GetDpiForWindow`），拿不到再退回 1.0。
-        // 与 `TextMetrics::scale()` 不同，这里**有 HWND**，所以用窗口级 DPI（多显示器混合 DPI 时更准）。
-        // SAFETY：`GetDpiForWindow` 只读查询，参数是有效的 HWND（本结构持有，窗口存活时有效）。
-        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) };
-        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        // 用窗口自己维护的有效 scale：正常路径它来自 `GetDpiForWindow`，
+        // 测试门禁下则来自 `Y901_TEST_DPI_SCALE`。这样 `handle().size()` 与
+        // `viewport()` 永远描述同一个客户区，且与布局/字体使用同一比例。
         y901_runtime::WindowHandle::new(
             y901_runtime::gfx::PlatformWindowHandle::Win32(self.hwnd),
             self.viewport.0,
             self.viewport.1,
-            scale,
+            self.dpi_scale,
         )
     }
 
@@ -3854,6 +4043,7 @@ impl Window {
             } else {
                 self.hwnd
             },
+            lifecycle: Arc::clone(&self.lifecycle),
         }
     }
 
@@ -4184,7 +4374,7 @@ mod key_filter_tests {
 
 #[cfg(test)]
 mod caption_tests {
-    use super::{Options, Window};
+    use super::{client_size_from_dip, Options, Window};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
 
     #[test]
@@ -4204,6 +4394,21 @@ mod caption_tests {
         assert_eq!(
             String::from_utf16_lossy(&buffer[..copied as usize]),
             options.title()
+        );
+
+        // 创建/显示后的客户区必须与 `Options` 的 DIP 尺寸和有效 scale 对齐；
+        // `handle()` 与 `viewport()` 必须报告同一个物理客户区。
+        let expected =
+            client_size_from_dip(options.width(), options.height(), window.handle().scale());
+        assert_eq!(
+            window.viewport(),
+            expected,
+            "ShowWindow 后客户区必须回到 round(DIP × scale)"
+        );
+        assert_eq!(
+            window.handle().size(),
+            window.viewport(),
+            "WindowHandle 尺寸必须与 viewport 一致"
         );
     }
 }
@@ -4240,7 +4445,8 @@ mod repaint_request_tests {
 mod lifecycle_lookup_tests {
     use super::{
         cleanup_partial_window, destroy_window_hwnd, take_shared_if_lifecycle, with_own_shared,
-        with_table, DestroyHwndOutcome, WindowLifecycle, WindowShared, TEST_FAIL_NEXT_DESTROY,
+        with_table, DestroyHwndOutcome, WakeHandle, WindowLifecycle, WindowShared,
+        TEST_FAIL_NEXT_DESTROY,
     };
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
@@ -4286,6 +4492,29 @@ mod lifecycle_lookup_tests {
             "匹配生命周期才允许认领"
         );
         assert!(!with_table(|map| map.contains_key(&fake)));
+    }
+
+    /// WakeHandle 不能只凭裸 HWND 唤醒复用后的新窗口。
+    #[test]
+    fn wake_handle_rejects_reused_or_destroyed_window() {
+        let fake = 0x5A5F_usize as isize;
+        let old = Arc::new(WindowLifecycle::new());
+        let new = Arc::new(WindowLifecycle::new());
+        seed_shared(fake, &new);
+
+        let wake = WakeHandle {
+            hwnd: fake as *mut core::ffi::c_void,
+            lifecycle: Arc::clone(&old),
+        };
+        assert!(
+            !wake.owns_live_window(),
+            "旧生命周期不得命中复用后的新窗口表项"
+        );
+
+        old.destroyed.store(true, Ordering::SeqCst);
+        assert!(!wake.owns_live_window(), "已销毁窗口不得再被唤醒");
+
+        drop_fake(fake);
     }
 
     /// 身份不匹配时 `destroy_window_hwnd` 不得触碰 HWND；只能把旧对象
@@ -4510,6 +4739,48 @@ mod wndproc_sequence_tests {
     fn invalid_codepoint_is_dropped() {
         let mut f = CharFilter::default();
         assert!(handle_wm_msg(WM_CHAR, 0xD800, 0, Modifiers::default(), &mut f).is_none());
+    }
+
+    /// 回归：非法/不完整代理项也必须消费前一条 `WM_KEYDOWN` 的去重状态。
+    ///
+    /// 触发条件：空格按下（`WM_KEYDOWN(' ')`）后收到非法 `WM_CHAR`，再收到
+    /// 真正的空格 `WM_CHAR(' ')`。旧实现会在 `?` 处提前返回，留下
+    /// `last_vk = VK_SPACE`，把下一次合法空格误判为重复并吞掉。
+    #[test]
+    fn invalid_wm_char_consumes_pending_key_state() {
+        let mut f = CharFilter::default();
+        assert!(matches!(
+            handle_wm_msg(WM_KEYDOWN, 0x20, 0, Modifiers::default(), &mut f),
+            Some(RawEvent::KeyDown { .. })
+        ));
+        assert!(
+            handle_wm_msg(WM_CHAR, 0xD800, 0, Modifiers::default(), &mut f).is_none(),
+            "高代理项单独到达时不得产出事件"
+        );
+        assert!(
+            matches!(
+                handle_wm_msg(WM_CHAR, 0x20, 0, Modifiers::default(), &mut f),
+                Some(RawEvent::Char { c: ' ' })
+            ),
+            "非法 WM_CHAR 必须消费 last_vk，下一次合法空格仍要投递"
+        );
+    }
+
+    /// 代理对策略：高代理缓存、低代理合并；孤立低代理丢弃。
+    #[test]
+    fn surrogate_pair_combines_to_scalar_value() {
+        let mut f = CharFilter::default();
+        assert!(handle_wm_msg(WM_CHAR, 0xD83D, 0, Modifiers::default(), &mut f).is_none());
+        assert!(matches!(
+            handle_wm_msg(WM_CHAR, 0xDE00, 0, Modifiers::default(), &mut f),
+            Some(RawEvent::Char { c: '😀' })
+        ));
+
+        let mut f = CharFilter::default();
+        assert!(
+            handle_wm_msg(WM_CHAR, 0xDE00, 0, Modifiers::default(), &mut f).is_none(),
+            "孤立低代理不是合法标量值"
+        );
     }
 }
 
@@ -6231,7 +6502,8 @@ impl y901_runtime::window::WindowBackend for Window {
                     self.resize(tree);
                     tree.invalidate_all();
                 }
-                // **Err 不 panic、不静默**：报错后保持旧引擎（画面仍可用，只是字号未变）。
+                // **Err 不 panic、不静默**：apply_dpi 已回滚 scale/字体，
+                // 画面仍可用，只是本次 DPI 变化未生效。
                 Err(err) => eprintln!("[y901] DPI 变化后重建字体失败: {err}"),
             }
         }
@@ -6647,6 +6919,158 @@ mod scale_from_dpi_tests {
     #[test]
     fn dpi_zero_falls_back_to_one() {
         assert_eq!(scale_from_dpi(0), 1.0);
+    }
+}
+
+/// ShowWindow 后的客户区重算（无需真窗口，直接验证 DPI 反算公式）。
+#[cfg(test)]
+mod show_window_dpi_tests {
+    use super::{client_size_from_dip, outer_size_for_client};
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+    fn non_client_delta(dpi: u32) -> (i32, i32) {
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        // SAFETY：纯计算，不接触窗口句柄。
+        unsafe {
+            AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
+        }
+        (
+            (frame.right - frame.left) - 100,
+            (frame.bottom - frame.top) - 100,
+        )
+    }
+
+    fn client_from_outer(outer: (i32, i32), dpi: u32) -> (i32, i32) {
+        let (dx, dy) = non_client_delta(dpi);
+        (outer.0 - dx, outer.1 - dy)
+    }
+
+    #[test]
+    fn dip_client_size_uses_effective_scale() {
+        assert_eq!(client_size_from_dip(800, 600, 1.0), (800, 600));
+        assert_eq!(client_size_from_dip(800, 600, 1.25), (1000, 750));
+        assert_eq!(client_size_from_dip(801, 601, 1.25), (1001, 751));
+        assert_eq!(client_size_from_dip(0, 0, 1.25), (1, 1));
+    }
+
+    /// 回归：按系统 DPI 反算的外框落到 125% 显示器后客户区会偏小。
+    /// 必须用窗口真实 DPI 再反算一次，才能让物理客户区 = round(DIP × scale)。
+    #[test]
+    fn stale_system_dpi_outer_is_corrected_with_window_dpi() {
+        let desired = client_size_from_dip(800, 600, 1.25);
+        let stale_outer = outer_size_for_client(desired.0, desired.1, 96);
+        let stale_client = client_from_outer(stale_outer, 120);
+        assert_ne!(
+            stale_client,
+            (desired.0 as i32, desired.1 as i32),
+            "前置条件：96 DPI 外框在 120 DPI 下必须产生错误的客户区"
+        );
+
+        let corrected_outer = outer_size_for_client(desired.0, desired.1, 120);
+        assert_eq!(
+            client_from_outer(corrected_outer, 120),
+            (1000, 750),
+            "按窗口实际 DPI 反算后客户区必须精确回到 DIP 目标"
+        );
+    }
+
+    #[test]
+    fn same_dpi_outer_round_trips() {
+        let desired = client_size_from_dip(640, 320, 1.5);
+        let outer = outer_size_for_client(desired.0, desired.1, 144);
+        assert_eq!(
+            client_from_outer(outer, 144),
+            (desired.0 as i32, desired.1 as i32)
+        );
+    }
+}
+
+/// DPI 变更的事务边界：字体重建失败时不得留下“新 scale + 旧字体”的半状态。
+#[cfg(test)]
+mod apply_dpi_transaction_tests {
+    use super::{physical_font_size, Options, Window, TEST_FAIL_NEXT_SET_FONT_HWND};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn failed_font_rebuild_rolls_back_scale_font_and_backend() {
+        let options = Options::new("apply_dpi rollback", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+
+        let old_scale = window.dpi_scale;
+        let old_backend_scale = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .dpi_scale();
+        let old_font_size = window.popup_font.size();
+        let old_engine = window.active_font_engine_name();
+        let old_viewport = window.viewport();
+        assert!(
+            (old_backend_scale - old_scale).abs() < 1e-6,
+            "前置条件：窗口与后端 scale 应一致"
+        );
+
+        TEST_FAIL_NEXT_SET_FONT_HWND.store(window.hwnd() as isize, Ordering::SeqCst);
+        let new_scale = old_scale + 0.25;
+        let error = window
+            .apply_dpi(new_scale)
+            .expect_err("注入 set_font 失败后 apply_dpi 必须返回 Err");
+        assert!(
+            error.contains("已回滚"),
+            "错误必须明确说明已回滚，实际：{error}"
+        );
+        assert_eq!(
+            TEST_FAIL_NEXT_SET_FONT_HWND.swap(0, Ordering::SeqCst),
+            0,
+            "注入必须恰好被目标窗口消费一次"
+        );
+
+        assert_eq!(window.dpi_scale, old_scale, "窗口 scale 必须回滚");
+        assert_eq!(window.handle().scale(), old_scale, "handle scale 必须一致");
+        assert_eq!(
+            window
+                .soft
+                .as_ref()
+                .expect("forced-soft 必须有 soft 后端")
+                .dpi_scale(),
+            old_backend_scale,
+            "后端 scale 必须回滚"
+        );
+        assert_eq!(window.popup_font.size(), old_font_size, "旧字体必须保留");
+        assert_eq!(
+            window.active_font_engine_name(),
+            old_engine,
+            "失败路径不得切换字体引擎"
+        );
+        assert_eq!(window.viewport(), old_viewport, "失败路径不得改客户区");
+
+        // 同一个窗口在注入消费后必须能正常提交，证明回滚没有卡死重试状态。
+        window
+            .apply_dpi(new_scale)
+            .expect("移除注入后 apply_dpi 应成功");
+        assert_eq!(window.dpi_scale, new_scale);
+        assert_eq!(window.handle().scale(), new_scale);
+        assert_eq!(
+            window
+                .soft
+                .as_ref()
+                .expect("forced-soft 必须有 soft 后端")
+                .dpi_scale(),
+            new_scale
+        );
+        assert!(
+            (window.popup_font.size() - physical_font_size(window.base_font_size, new_scale)).abs()
+                < 1e-4,
+            "提交后字体物理字号必须与窗口 scale 一致"
+        );
+        assert_eq!(window.viewport(), old_viewport);
     }
 }
 

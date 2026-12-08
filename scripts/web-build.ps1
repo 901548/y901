@@ -21,6 +21,7 @@
   pwsh scripts/web-build.ps1 -Profile release
   pwsh scripts/web-build.ps1 -Profile release -A11y
   pwsh scripts/web-build.ps1 -Profile release -Shaping
+  pwsh scripts/web-build.ps1 -Profile release -A11y -Shaping -WebGl
   pwsh scripts/web-build.ps1 -Profile release -Shaping -Online
 #>
 [CmdletBinding()]
@@ -36,6 +37,8 @@ param(
     [switch]$EditableMirror,
     # 额外重建 www/pkg-shaping，供 Text 2.0 shaping 验收。
     [switch]$Shaping,
+    # 额外重建 www/pkg-webgl；CI 用它把四个 release bundle 放在同一产物快照检查。
+    [switch]$WebGl,
     # CI/干净机器没有本地 cargo 缓存时使用；默认离线。
     [switch]$Online
 )
@@ -253,6 +256,44 @@ if ($Shaping) {
     $shapingSize = (Get-Item www\pkg-shaping\y901_shell_bg.wasm).Length
 }
 
+if ($WebGl) {
+    Write-Output '==> cargo build -p y901-shell --features webgl（wasm32）'
+    $webglCargoArgs = @(
+        'build',
+        '-p',
+        'y901-shell',
+        '--target',
+        'wasm32-unknown-unknown',
+        '--features',
+        'webgl'
+    ) + $cargoOffline
+    if ($Profile -eq 'release') { $webglCargoArgs += '--release' }
+    $ErrorActionPreference = 'Continue'
+    & cargo @webglCargoArgs 2>&1 | Select-Object -Last 6
+    $webglCargoCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($webglCargoCode -ne 0) {
+        throw "webgl cargo build 失败（exit $webglCargoCode）"
+    }
+
+    Write-Output '==> wasm-bindgen -> www\pkg-webgl'
+    $ErrorActionPreference = 'Continue'
+    & $bindgen $wasm --target web --out-dir www\pkg-webgl @bindgenStripArgs 2>&1 | Select-Object -Last 3
+    $webglBindgenCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($webglBindgenCode -ne 0) {
+        throw "webgl wasm-bindgen 失败（exit $webglBindgenCode）"
+    }
+
+    $webglDts = Get-Content www\pkg-webgl\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
+    foreach ($fn in $requiredExports) {
+        if ($webglDts -notmatch [regex]::Escape("export function $fn")) {
+            throw "pkg-webgl 缺少入口导出：$fn（见 www\pkg-webgl\y901_shell.d.ts）"
+        }
+    }
+    $webglSize = (Get-Item www\pkg-webgl\y901_shell_bg.wasm).Length
+}
+
 Write-Output ''
 Write-Output ("完成：www/pkg 已重建（{0:N0} B wasm，{1}）" -f $size, $Profile)
 if ($A11y) {
@@ -264,11 +305,15 @@ if ($EditableMirror) {
 if ($Shaping) {
     Write-Output ("完成：www/pkg-shaping 已重建（{0:N0} B wasm，{1}）" -f $shapingSize, $Profile)
 }
+if ($WebGl) {
+    Write-Output ("完成：www/pkg-webgl 已重建（{0:N0} B wasm，{1}）" -f $webglSize, $Profile)
+}
 
 if ($Profile -eq 'release') {
     $requiredBundles = @('default')
     if ($A11y) { $requiredBundles += 'a11y' }
     if ($Shaping) { $requiredBundles += 'shaping' }
+    if ($WebGl) { $requiredBundles += 'webgl' }
     $budgetRunner = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
     # Passing a PowerShell array to `pwsh -File` does not bind all elements to a
     # [string[]] parameter: the second element becomes a positional argument (and
@@ -283,9 +328,10 @@ if ($Profile -eq 'release') {
     if ($A11y) { $bundleSizes += "www/pkg-a11y=$a11ySize" }
     if ($EditableMirror) { $bundleSizes += "www/pkg-a11y-editable=$editableSize" }
     if ($Shaping) { $bundleSizes += "www/pkg-shaping=$shapingSize" }
+    if ($WebGl) { $bundleSizes += "www/pkg-webgl=$webglSize" }
     Write-Output '[web-build] WARNING: dev profile 仅供本地调试，release bundle hard budget 未执行。'
     Write-Output ("[web-build] SKIP_RELEASE_BUDGET: {0}；release 预算见 docs/evidence/wasm-size-budget.txt。" -f ($bundleSizes -join '; '))
-    Write-Output '[web-build] 发布/CI 必须使用 -Profile release；届时默认及启用的 A11y/Shaping bundle 都会硬门禁。'
+    Write-Output '[web-build] 发布/CI 必须使用 -Profile release；届时默认及启用的 A11y/Shaping/WebGL bundle 都会硬门禁。'
 }
 Write-Output '页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）'
 if ($A11y) {
@@ -296,5 +342,8 @@ if ($EditableMirror) {
 }
 if ($Shaping) {
     Write-Output 'Shaping 产物：www/pkg-shaping'
+}
+if ($WebGl) {
+    Write-Output 'WebGL 产物：www/pkg-webgl'
 }
 exit 0

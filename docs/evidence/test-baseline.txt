@@ -869,4 +869,10 @@
 #   default cargo test --workspace
 #     passed 2287, failed 0, ignored 101 / 269 targets
 #   (+1: WM_NCCREATE default title regression)
-2287
+# Measured at 2026-12-08 (0.13.0 release-blocking quality fixes):
+#   default cargo test --workspace
+#     passed 2305, failed 0, ignored 101 / 269 targets
+#   include-ignored passed 2406
+#   (+18: Table editing/ARIA/clip 6, Win32 DPI/IME/waker/popup 9,
+#    y901-shell runtime init 3)
+2305

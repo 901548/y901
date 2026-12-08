@@ -1,4 +1,7 @@
 # Workbench Web smoke — 2026-12-08 (Asia/Shanghai)
+# EVIDENCE STATUS: NON-RELEASE. wasm32 debug / wasm-pack --dev artifact.
+# The 4.6 MB y901_workbench_bg.wasm is a debug artifact under an ignored
+# examples/workbench/web/pkg directory and is not a release size measurement.
 # Command: pwsh -NoProfile -File scripts/workbench-web-smoke.ps1
 # Host: Windows; Chrome headless; wasm32 debug + wasm-pack fallback
 # Git: HEAD=6a65d1d0a8cfb02301d01c3cac49cd0882c19302 WORKTREE_DIRTY=27

@@ -221,10 +221,18 @@ $manifest = Join-Path $templateRoot 'Cargo.toml'
 $webRoot = Join-Path $templateRoot 'web'
 $pkgRoot = Join-Path $webRoot 'pkg'
 $oldTarget = $env:CARGO_TARGET_DIR
-$env:CARGO_TARGET_DIR = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-    Join-Path $root 'target/template-web-smoke'
+$baseTarget = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    Join-Path $root 'target'
 } else {
     [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+}
+# 模板是独立 Cargo 工程：即使外层设置了 CARGO_TARGET_DIR，也必须再隔离一层。
+# 与主 workspace 共用 target 时会出现多份 y901-runtime / y901-ui rlib，
+# 表现为 Host / UiTree 跨实例类型不匹配（E0271/E0277/E0308）。
+$env:CARGO_TARGET_DIR = if ((Split-Path $baseTarget -Leaf) -eq 'template-web-smoke') {
+    $baseTarget
+} else {
+    Join-Path $baseTarget 'template-web-smoke'
 }
 $server = $null
 $chromeProc = $null
@@ -289,7 +297,8 @@ try {
         Where-Object { $_ -like 'CDP_RESULT=*' } | Select-Object -Last 1)
     if (-not $probeLine) { Fail "CDP 探针没有返回 CDP_RESULT —— $($probeOut.Trim())" }
     $result = $probeLine.Substring('CDP_RESULT='.Length) | ConvertFrom-Json
-    if (-not $result.quitHandled -or -not $result.imeGone -or
+    if (-not $result.duplicateStartRejected -or -not $result.quitHandled -or
+        -not $result.imeGone -or
         -not $result.imeMultilineGone -or
         -not $result.canvasStayed -or [int]$result.runtimesAfter -ne 0) {
         Fail "模板生命周期断言失败：$($probeLine)"
@@ -297,6 +306,7 @@ try {
     Write-Output (
         "[template-smoke] PASS runtime=$($result.runtimeId) " +
         "canvas=$($result.canvasId) runtimesAfter=$($result.runtimesAfter) " +
+        "duplicateStartRejected=$($result.duplicateStartRejected) " +
         "imeGone=$($result.imeGone) imeMultilineGone=$($result.imeMultilineGone) " +
         "canvasStayed=$($result.canvasStayed)"
     )

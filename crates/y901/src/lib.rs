@@ -98,8 +98,16 @@ pub use y901_backend_x11 as backend;
 /// 这是启动一个 Y901 应用的唯一入口：返回的 `Box<dyn PlatformRuntime>` 只需要
 /// `.run(host, build, options)`，业务代码不出现任何平台 `cfg`。
 ///
-/// 未实现的平台不会 panic，而是返回一个"运行即报错"的实现在 `run` 时给出明确提示。
+/// 未实现的平台、以及浏览器入口的初始化失败都不会 panic；错误会在已有的
+/// `.run(...)` / `.run_session(...)` 返回。需要在创建阶段立即处理错误时用
+/// [`try_create_runtime`]。
 pub use y901_shell::create_runtime;
+
+/// 尝试创建**当前平台**的运行时，并在创建阶段返回初始化错误。
+///
+/// 该入口不改变 [`create_runtime`] 的历史签名；原生平台当前返回 `Ok`，
+/// wasm 的 canvas 查找、槽位预留和 runtime 登记错误会直接返回 `Err`。
+pub use y901_shell::try_create_runtime;
 
 /// 浏览器多实例入口：把指定 canvas 挂成独立 runtime。
 ///

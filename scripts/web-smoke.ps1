@@ -1388,6 +1388,34 @@ try {
         $fail++
     }
 
+    # ---- 8a-lazy) ARIA 在 body 晚到后必须惰性补建 ----
+    Write-Output '==> a11y.html（body 延迟后的 ARIA 惰性重试）'
+    try {
+        $a11yUrl = "http://127.0.0.1:$port/a11y.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-lazy' -Url $a11yUrl `
+            -UrlFragment 'a11y.html' -Scale '1' -Mode 'a11y-lazy'
+        if (-not [bool]$probe.bodyGone -or -not [bool]$probe.bodyReady -or
+            [bool]$probe.ariaBefore -or -not [bool]$probe.ariaAfter -or
+            [string]$probe.role -ne 'application' -or [int]$probe.nodes -le 0 -or
+            -not [bool]$probe.imeInput -or -not [bool]$probe.imeTextarea -or
+            [int]$probe.imeInputCount -ne 1 -or [int]$probe.imeTextareaCount -ne 1 -or
+            [string]$probe.imeInputTag -ne 'INPUT' -or
+            [string]$probe.imeTextareaTag -ne 'TEXTAREA' -or [bool]$probe.focusStolen) {
+            Write-Output "[web-smoke] FAIL: ARIA 惰性重试断言失败：$($probe | ConvertTo-Json -Compress)"
+            $fail++
+        } else {
+            Write-Output (
+                "[web-smoke] ARIA lazy retry role=$($probe.role) nodes=$($probe.nodes) " +
+                "before=$($probe.ariaBefore) after=$($probe.ariaAfter) " +
+                "ime=$($probe.imeInput)/$($probe.imeTextarea) " +
+                "focusStolen=$($probe.focusStolen)"
+            )
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
     # ---- 8b) a11y-form：required / invalid 焦点代理 + alert live region ----
     Write-Output '==> a11y-form.html（required / invalid / alert live region）'
     try {

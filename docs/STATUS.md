@@ -12,10 +12,10 @@
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
 - **测试记录（0.13 M2 干净树候选，历史）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
-- **测试记录（0.13 M4 工作树，当前）**: Windows `passed=2287` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2388` / `failed=0`；较 M2 净增 96 条（M3 78 + M4 16 + CommandPalette ARIA 1 + Win32 标题回归 1）。Windows 计数来自 `HEAD=4db9b22` 的未提交工作树，不是干净树发布证据；Linux 最新全量仍为 0.13 M3 干净树 `894507f`：`passed=2204` / `ignored=44` / `targets=269`，15/15 步全 `EXIT_0`、`SKIP_COUNT=0`。
+- **测试记录（0.13 M4 工作树，当前）**: Windows `passed=2305` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2406` / `failed=0`；较 M2 净增 96 条（M3 78 + M4 16 + CommandPalette ARIA 1 + Win32 标题回归 1）。Windows 计数来自 `HEAD=38f281a` 的未提交工作树，不是干净树发布证据；Linux 当前工作树全量为 `passed=2230` / `ignored=44` / `targets=269`，15/15 步全 `EXIT_0`、`SKIP_COUNT=0`，同样不是干净树发布证据。
 - **M3 产品组件（2026-12-08，候选 `9c3435d`，历史）**: `CommandPalette`、`ToastQueue`、`DatePicker` 和可编辑 `Table` 已加入 `y901-widgets`，并从根级与 `y901::prelude` 导出；综合示例 `cargo run -p y901-shell --example product_components` 实际串联四者。聚焦测试：CommandPalette 15、Toast 18、DatePicker 23、Table 60 全通过。DatePicker 改为按需 Tick；Toast 空队列不再拦截底层点击。M3 的 Web 复测已由 M4 轮完整 Web smoke 补做；已知边界见下方“续一百六十八”。
 - **M4 参考应用（2026-12-08，已推送）**: 新增独立工程 `examples/workbench`，只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口降级，组合 CommandPalette/Table/Toast/DatePicker。独立 manifest 上 `fmt`、9/9 单测、`clippy -D warnings` 与 wasm32 `cargo check` 通过；Linux Xvfb 三个真实 X11 窗口启动通过，Workbench Web smoke 与完整 Web smoke 均 PASS，workbench 已接入 `gate.ps1` / CI。最终提交 `0c7c97f`，main CI `47978202142` **11/11 全绿**（Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy），证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。Windows 三窗口视觉/交互走查已在本轮完成；真实输入法/物理跨显示器/真人读屏仍是手工项。不打 tag、不发布 0.13。<!-- counts-exempt -->
-- **inventory**: **232 binaries / 2379 tests**（sum=2379 == listed=2379）；[test-inventory.txt](evidence/test-inventory.txt)。
+- **inventory**: **232 binaries / 2397 tests**（sum=2397 == listed=2397）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
@@ -25,7 +25,7 @@
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-08）**: 0.13 M0–M3 已完成、提交并推送（M3 最终
   `6a65d1d`，CI `47964110529` 全绿）。M4 参考应用与审查修复已完成并推送，
-  本机验收：Windows 2287/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
+  本机验收：Windows 2305/101/269、Linux 15/15 步 2230/44/269、Xvfb 三窗口、Workbench Web smoke、
   完整 Web smoke（WebGL wasm 1,133,829 B）全部通过，workbench 已接入
   gate/CI。M4 已推送（`0c7c97f`），main CI `47978202142` 11/11 全绿；
   CommandPalette Web ARIA 修复已推送（`34213a9`），CI `47985615631` 11/11 全绿；
@@ -47,13 +47,44 @@
   新增 `window_caption_uses_options_title`，用 `GetWindowTextW` 锁住
   `Options::title()`。
 - **验证**：`y901-backend-win32 --lib` 单测全过（2 ignored）；
-  全量默认 **2287 passed / 0 failed / 101 ignored / 269 targets**，
-  `--include-ignored` **2388 passed / 0 failed**；inventory
-  **232 binaries / 2379 tests**。fmt 与 clippy `-D warnings` 通过。
+  全量默认 **2305 passed / 0 failed / 101 ignored / 269 targets**，
+  `--include-ignored` **2406 passed / 0 failed**；inventory
+  **232 binaries / 2397 tests**。fmt 与 clippy `-D warnings` 通过。
 - **本机严格门禁**：`scripts/gate.ps1 -WebSmoke -A11ySmoke`（未传
   `-SkipGpu`）通过：D3D 字形探针、真实 Chrome Web smoke、模板生命周期与
   Win32 UIA 9/9 全过；最终 `GATE OK`、0 vulnerabilities。证据
-  [gate-4db9b22-caption-2026-12-08.log](evidence/gate-4db9b22-caption-2026-12-08.log)。
+  [gate-38f281a-web-a11y-2026-12-08.log](evidence/gate-38f281a-web-a11y-2026-12-08.log)。
+- **性能与 Web 体积（2026-12-08，当前工作树）**：默认 `perf-gate.ps1 -Offline`
+  **9/9 PASS**；1080p 帧 D3D11/Soft 各 60 帧 × 3 轮 Strict 全过，跨轮最大波动
+  **1.84% / 1.38%**。四个 release bundle 同次构建并独立复查预算：
+  `www/pkg` **1,062,110 B**、`pkg-a11y` **1,265,277 B**、`pkg-shaping`
+  **1,779,497 B**、`pkg-webgl` **1,133,851 B**，`[wasm-budget] OK`。证据
+  [perf-gate](evidence/performance/perf-gate-2026-12-08-0.13-quality.log)、
+  [frame 三轮](evidence/performance/perf-frame-1080p-2026-12-08-0.13-quality-3rounds.log)、
+  [stability](evidence/performance/perf-frame-1080p-2026-12-08-0.13-quality-3rounds-stability.json)、
+  [Web release 构建与预算](evidence/wasm-budgets-2026-12-08-0.13-quality.log)。
+- **打包预检（2026-12-08，当前工作树）**：`check-packaging.ps1` 按依赖顺序验证
+  **12/12** crate 均可打包，未上传 crates.io。证据
+  [packaging-0.13-quality-2026-12-08.log](evidence/packaging-0.13-quality-2026-12-08.log)。
+- **API 兼容性（2026-12-08，当前工作树）**：`cargo semver-checks` 以 `v0.12.0`
+  为基线，0.x 的 0.12→0.13 被判为 major change，输出
+  `no semver update required`，exit 0。证据
+  [semver-checks-v0.12.0-2026-12-08-0.13-quality.log](evidence/semver-checks-v0.12.0-2026-12-08-0.13-quality.log)。
+- **依赖策略（2026-12-08，当前工作树）**：GitHub advisory 拉取先前两次被网络
+  重置；随后在线 `cargo deny check` 成功更新并检查：
+  `advisories ok, bans ok, licenses ok, sources ok`。证据
+  [cargo-deny-online-2026-12-08-0.13-quality.log](evidence/cargo-deny-online-2026-12-08-0.13-quality.log)
+  （离线缓存日志保留为
+  [cargo-deny-2026-12-08-0.13-quality.log](evidence/cargo-deny-2026-12-08-0.13-quality.log)）。
+- **跨浏览器出货路径（2026-12-08，当前工作树）**：Firefox 159.0 与 WebKit 27.2
+  的默认/a11y/WebGL2 阶段全部执行，输出 `PASS (NON-RELEASE; skipped optional
+  stages)`；唯一跳过为 Playwright 无法模拟的 `fullscreen.no-gesture`，
+  `releasePass=false`。证据
+  [web-cross-browser-2026-12-08-0.13-quality.log](evidence/cross-platform/web-cross-browser-2026-12-08-0.13-quality.log)。
+- **Workbench Web 复测（2026-12-08，当前工作树）**：真实 Chrome 中单窗口布局、
+  表格、Ctrl+K 命令面板与 ARIA 结构全部 PASS；wasm32 debug + wasm-pack 回退，
+  仅作 NON-RELEASE 组合验证。证据
+  [workbench-web-smoke-2026-12-08-0.13-quality.log](evidence/cross-platform/workbench-web-smoke-2026-12-08-0.13-quality.log)。
 - **CI**：提交 `81bdd93` 的 main CI `47995000432` **11/11 全绿**，包含
   Windows gate、Linux Xvfb/workbench、Web ARIA、wasm shaping 与 semver
   检查。证据 [ci-81bdd93-2026-12-08.log](evidence/ci-81bdd93-2026-12-08.log)。
@@ -73,8 +104,8 @@
 - **平台边界**：托管 Windows runner 无硬件 GPU，gate 仍标注
   `GATE NOT RELEASABLE (SKIP GPU: 10 tests)`；本机带 GPU 的严格门禁已输出
   `GATE OK`，GPU 证据不依赖托管 runner。
-- **剩余手工项**：Windows 三窗口纯视觉走查、真实输入法、物理跨显示器与真人
-  读屏听感。**不打 tag、不发布 0.13。**
+- **剩余手工项**：真实输入法、物理跨显示器与真人读屏听感。**不打 tag、
+  不发布 0.13。**
 
 ## 2026-12-08（续一百七十）：0.13 CommandPalette Web ARIA 结构修复
 
@@ -139,8 +170,8 @@
   main CI `47978202142` **11/11 job 全绿**。Windows gate 在托管 runner 上按
   `-SkipGpu -WebSmoke` 通过，Linux job 的 `Reference app workbench` 步骤
   成功。证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。
-- **剩余手工项**：Windows 三窗口纯视觉人工走查、真实输入法、物理跨显示器与
-  真人读屏验收。**不打 tag、不发布 0.13**；其余自动与本机可执行验收已完成。
+- **剩余手工项**：真实输入法、物理跨显示器与真人读屏验收。**不打 tag、
+  不发布 0.13**；其余自动与本机可执行验收已完成。
 - **已修复 P2（2026-12-08）**：`CommandPalette` 的 Web/AccessKit 结构已改为
   dialog > 虚拟 textbox 查询框 + listbox；option 嵌在 listbox 下，
   `aria-activedescendant` 由 listbox 承载。Web 焦点代理会从嵌套 listbox
@@ -175,7 +206,7 @@
 - **综合示例**：`crates/y901-shell/examples/product_components.rs` 使用四个组件，
   `Ctrl+K` 由 `Host::event` 打开命令面板，按钮/表格/日期/通知事件都走
   `Host::command`；`cargo check -p y901-shell --example product_components` 通过。
-- **已知边界**：`ToastQueue` 多卡片间隙仍落在并集包围盒内；程序化
+- **已知边界（M3 候选时）**：`ToastQueue` 多卡片间隙仍落在并集包围盒内；程序化
   `Table::commit_cell_edit()` 不发命令；Tab 提交后只移动活动格、不自动进入编辑；
   过滤隐藏正在编辑行时 Tab 无法推导下一可见格；未实现双击进入编辑；窄列错误
   文字可能被裁剪。Windows 与 Linux 干净树门禁均已通过；Web 复测尚未执行。
@@ -570,7 +601,11 @@
   `Input.imeSetComposition` 路径覆盖；不能把 DOM `insertText` 冒充真实组字。
 - **体积（当时）**：release 实验 wasm `1,475,700 B`；默认 `www/pkg` 为
   `1,210,871 B`。实验产物独立构建，不进入 release budget。
-- **证据**：[`web-cross-browser-2026-12-07-editable.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)。
+- **证据（NON-RELEASE / 历史）**：`web-cross-browser-2026-12-07-editable.log`
+  的 `editable.composition.status=SKIP`，末尾裸 `PASS` 不能作为发布通过；
+  发布口径只认 `web-cross-browser-2026-12-07-editable-textarea.log` 的
+  `PASS (NON-RELEASE; skipped optional stages)` 且 `releasePass=false`。
+  [`web-cross-browser-2026-12-07-editable.log`](evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)。
 - **边界**：Windows Playwright WebKit 仍是 MiniBrowser，不等于 Safari/macOS；
   多行 `TextArea` 可编辑镜像、跨引擎真实 IME composition、真实 NVDA 对镜像
   路径的“键入后正文变化 + 播报”双断言（已在续一百五十九完成）与人耳主观

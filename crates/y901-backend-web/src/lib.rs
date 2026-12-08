@@ -1168,7 +1168,8 @@ impl WasmState {
             let _ = gpu_theme;
             None
         };
-        // **ARIA 镜像在这里建一次**：容器要复用（见字段注释）；没有 body 就整体关掉。
+        // **先尝试建 ARIA 镜像**：容器要复用（见字段注释）；没有 body 时先关掉，
+        // 由 `ensure_aria()` 在后续帧重试，避免早于 body 启动的页面永久失去镜像。
         #[cfg(feature = "a11y")]
         let (aria, aria_doc) = match crate::aria::init(
             &crate::aria::container_id_for(instance_id),
@@ -1222,6 +1223,27 @@ impl WasmState {
             raf_handle: Rc::new(std::cell::Cell::new(0)),
             disposed: false,
         })
+    }
+
+    /// 在 `document.body` 可用后惰性补建 ARIA 镜像。
+    ///
+    /// 构造函数可能早于 body 解析完成；此时 `aria::init` 返回 `None`。保持
+    /// `aria` 为空并在每帧开头重试，既不会让页面启动失败，也不会永久丢失
+    /// 无障碍镜像。已经成功初始化时是零分配空操作。
+    #[cfg(feature = "a11y")]
+    fn ensure_aria(&mut self) {
+        if self.aria.is_some() && self.aria_doc.is_some() {
+            return;
+        }
+        let Some((mirror, doc)) = crate::aria::init(
+            &crate::aria::container_id_for(&self.instance_id),
+            &self.ime_id,
+            &self.ime_owner_token,
+        ) else {
+            return;
+        };
+        self.aria = Some(mirror);
+        self.aria_doc = Some(doc);
     }
 }
 
@@ -2273,6 +2295,13 @@ fn frame_once(
     dt_ms: f64,
     stats: Option<&mut RenderStats>,
 ) -> Result<(FrameStats, RawEventCounters, Option<RenderStats>), String> {
+    #[cfg(feature = "a11y")]
+    state.ensure_aria();
+    // body 晚到时 `install()` 只装载树、不注册监听器；这里在首帧及后续帧
+    // 惰性补建隐藏 IME 与监听器。`listeners` 非空后由函数头部守卫保证不再重入。
+    if state.listeners.is_empty() && state.tree.is_some() {
+        install_listeners(state)?;
+    }
     #[cfg(feature = "web-editable-mirror")]
     let ime_editable_last = Rc::clone(&state.ime_editable_last);
     #[cfg(feature = "web-editable-mirror")]
@@ -2793,9 +2822,22 @@ fn global_window_target() -> bindings::EventTarget {
 /// 2. **`wheel` 必须 `{ passive: false }`**：被动监听器里 `preventDefault()` 无效且控制台报警。
 /// 3. **用 `unchecked_ref` 而不是 `dyn_into`**：监听器是按事件名注册的，类型已知，
 ///    再做一次 `instanceof` 只会让每次鼠标移动多一実 JS 往返。
+fn document_body_ready() -> bool {
+    bindings::global_window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.body())
+        .is_some()
+}
+
 fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 幂等守卫：重复 `install()` 不能把同一事件注册两遍（否则一次移动产生两个事件）。
     if !state.listeners.is_empty() {
+        return Ok(());
+    }
+    // IME 桥和很多监听器都捕获隐藏 input/textarea。body 尚未解析时先完整
+    // 推迟安装，避免留下“监听器存在但 IME 永远为 None”的半初始化状态；
+    // 帧入口会在 body 可用后重试。
+    if !document_body_ready() {
         return Ok(());
     }
     let ime_id = state.ime_id.clone();

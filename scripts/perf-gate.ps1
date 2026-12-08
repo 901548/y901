@@ -18,9 +18,10 @@
 # 退出码：0 = 全部通过；1 = 有代码/性能失败；2 = 只有依赖/网络失败。
 # 每次运行都会写稳定 JSON（默认 target/perf-gate-summary.json）。
 #
-# **默认强制阈值**：`grid_perf` 的墙钟断言只有在 `Y901_PERF_GATE=1` 时生效，
+# **默认强制阈值**：墙钟断言只有在 `Y901_PERF_GATE=1` 时生效（`0`/空值表示关闭），
 # 而共享 CI runner 的墙钟不可靠 —— 所以本脚本**默认设 Y901_PERF_GATE=1**
-# （这是"想当门禁"的语义），要纯粹看数字就加 `-NoEnforce`。
+# （这是"想当门禁"的语义）。要纯粹看数字就加 `-NoEnforce`；它会移除继承的
+# `Y901_PERF_GATE`，确保子进程不会因父 shell 的残留值继续断言。
 #
 # 每个基准的"是否 #[ignore]"不同（grid_perf 是普通测试，其余有的是 ignore），
 # 所以一律用 `--include-ignored` 而不是 `--ignored`：后者会把非 ignore 的用例过滤掉，
@@ -51,7 +52,11 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 
-if (-not $NoEnforce) { $env:Y901_PERF_GATE = '1' }
+if ($NoEnforce) {
+    Remove-Item Env:Y901_PERF_GATE -ErrorAction SilentlyContinue
+} else {
+    $env:Y901_PERF_GATE = '1'
+}
 
 $jsonPathFull = if ([System.IO.Path]::IsPathRooted($JsonPath)) {
     $JsonPath
@@ -66,6 +71,130 @@ function Get-PerfGateExitCode {
     $codeFailures = @($failed | Where-Object { -not [bool]$_.Dependency })
     if ($codeFailures.Count -gt 0) { return 1 }
     return 2
+}
+
+function Get-PerfGateTestStats {
+    param([string]$Output)
+
+    $passed = 0
+    $failed = 0
+    $targets = 0
+    foreach ($m in [regex]::Matches($Output, 'test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed')) {
+        $passed += [int]$m.Groups[1].Value
+        $failed += [int]$m.Groups[2].Value
+        $targets++
+    }
+    return [pscustomobject]@{
+        Passed  = $passed
+        Failed  = $failed
+        Targets = $targets
+    }
+}
+
+function Get-PerfGateCargoTestOutcome {
+    param(
+        [int]$CargoExitCode,
+        [string]$Output,
+        [bool]$Dependency
+    )
+
+    $stats = Get-PerfGateTestStats -Output $Output
+    if ($CargoExitCode -ne 0) {
+        if ($Dependency) {
+            return [pscustomobject]@{
+                Status   = 'dependency'
+                Code     = 2
+                Dependency = $true
+                Reason   = 'cargo failure matched the dependency/network classifier'
+                TestStats = $stats
+            }
+        }
+        return [pscustomobject]@{
+            Status   = 'fail'
+            Code     = 1
+            Dependency = $false
+            Reason   = "cargo exited $CargoExitCode"
+            TestStats = $stats
+        }
+    }
+    if ($stats.Targets -lt 1 -or $stats.Passed -lt 1) {
+        return [pscustomobject]@{
+            Status   = 'fail'
+            Code     = 1
+            Dependency = $false
+            Reason   = "test result contained zero tests (passed=$($stats.Passed), targets=$($stats.Targets))"
+            TestStats = $stats
+        }
+    }
+    if ($stats.Failed -ne 0) {
+        return [pscustomobject]@{
+            Status   = 'fail'
+            Code     = 1
+            Dependency = $false
+            Reason   = "test result contained failures (failed=$($stats.Failed))"
+            TestStats = $stats
+        }
+    }
+    return [pscustomobject]@{
+        Status   = 'pass'
+        Code     = 0
+        Dependency = $false
+        Reason   = ''
+        TestStats = $stats
+    }
+}
+
+function Get-PerfGateStatsOutcome {
+    param(
+        [int]$CargoExitCode,
+        [string]$Output,
+        [bool]$HasMeasurementJson,
+        [bool]$HasSkipMarker,
+        [bool]$Dependency
+    )
+
+    $testOutcome = Get-PerfGateCargoTestOutcome `
+        -CargoExitCode $CargoExitCode `
+        -Output $Output `
+        -Dependency $Dependency
+    if ($testOutcome.Status -ne 'pass') {
+        return $testOutcome
+    }
+    if (-not $HasMeasurementJson) {
+        if ($HasSkipMarker) {
+            return [pscustomobject]@{
+                Status   = 'dependency'
+                Code     = 2
+                Dependency = $true
+                Reason   = 'tests passed but produced no measurement JSON (skip/environment path)'
+                TestStats = $testOutcome.TestStats
+            }
+        }
+        return [pscustomobject]@{
+            Status   = 'fail'
+            Code     = 1
+            Dependency = $false
+            Reason   = 'tests passed but produced no measurement JSON'
+            TestStats = $testOutcome.TestStats
+        }
+    }
+    return $testOutcome
+}
+
+function Get-PerfGateReleaseReady {
+    param(
+        [int]$ExitCode,
+        [int]$CurrentDirty,
+        [string]$CurrentHead,
+        [bool]$Enforced
+    )
+
+    return (
+        $ExitCode -eq 0 -and
+        $CurrentDirty -eq 0 -and
+        -not [string]::IsNullOrWhiteSpace($CurrentHead) -and
+        $Enforced
+    )
 }
 
 function Get-PerfGateFrameOutcome {
@@ -158,6 +287,54 @@ function Invoke-PerfGateSelfTest {
         }
     }
 
+    $perfPassOutput = "running 2 tests`ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`n"
+    $perfZeroOutput = "running 0 tests`ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`n"
+    $perfFailedOutput = "running 2 tests`ntest result: FAILED. 1 passed; 1 failed; 0 ignored`n"
+    $perfStats = Get-PerfGateTestStats -Output $perfPassOutput
+    if ($perfStats.Passed -ne 2 -or $perfStats.Failed -ne 0 -or $perfStats.Targets -ne 1) {
+        throw 'self-test: perf test result parser'
+    }
+    $passOutcome = Get-PerfGateCargoTestOutcome -CargoExitCode 0 -Output $perfPassOutput -Dependency $false
+    if ($passOutcome.Status -ne 'pass' -or $passOutcome.Code -ne 0) {
+        throw 'self-test: valid perf test output was rejected'
+    }
+    $zeroOutcome = Get-PerfGateCargoTestOutcome -CargoExitCode 0 -Output $perfZeroOutput -Dependency $false
+    if ($zeroOutcome.Status -ne 'fail' -or $zeroOutcome.Code -ne 1) {
+        throw 'self-test: zero-test perf output was accepted'
+    }
+    $failedOutcome = Get-PerfGateCargoTestOutcome -CargoExitCode 0 -Output $perfFailedOutput -Dependency $false
+    if ($failedOutcome.Status -ne 'fail') {
+        throw 'self-test: failed perf test result was accepted'
+    }
+    $dependencyOutcome = Get-PerfGateCargoTestOutcome -CargoExitCode 1 -Output 'failed to download dependency' -Dependency $true
+    if ($dependencyOutcome.Status -ne 'dependency' -or $dependencyOutcome.Code -ne 2) {
+        throw 'self-test: dependency failure was not classified'
+    }
+    $statsNoJson = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $false -Dependency $false
+    if ($statsNoJson.Status -ne 'fail') {
+        throw 'self-test: stats without measurement JSON was accepted'
+    }
+    $statsSkip = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $true -Dependency $false
+    if ($statsSkip.Status -ne 'dependency') {
+        throw 'self-test: skipped stats was not classified as dependency'
+    }
+    $statsJson = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $true -HasSkipMarker $false -Dependency $false
+    if ($statsJson.Status -ne 'pass') {
+        throw 'self-test: stats with measurement JSON was rejected'
+    }
+    if (-not (Get-PerfGateReleaseReady -ExitCode 0 -CurrentDirty 0 -CurrentHead 'abc' -Enforced $true)) {
+        throw 'self-test: clean enforced run was not release-ready'
+    }
+    if (Get-PerfGateReleaseReady -ExitCode 0 -CurrentDirty 1 -CurrentHead 'abc' -Enforced $true) {
+        throw 'self-test: dirty run was marked release-ready'
+    }
+    if (Get-PerfGateReleaseReady -ExitCode 0 -CurrentDirty 0 -CurrentHead 'abc' -Enforced $false) {
+        throw 'self-test: NoEnforce run was marked release-ready'
+    }
+    if (Get-PerfGateReleaseReady -ExitCode 1 -CurrentDirty 0 -CurrentHead 'abc' -Enforced $true) {
+        throw 'self-test: failed run was marked release-ready'
+    }
+
     $frameCases = @(
         @{ Label = 'frame pass'; Exit = 0; Json = $true; Status = 'pass'; Dependency = $false; Overall = 0 },
         @{ Label = 'frame budget failure'; Exit = 1; Json = $true; Status = 'fail'; Dependency = $false; Overall = 1 },
@@ -222,6 +399,8 @@ function Invoke-PerfGateSelfTest {
         $summary = [ordered]@{
             schemaVersion = 1
             ok            = $false
+            worktreeClean = $false
+            releaseReady  = $false
             exitCode      = 2
             results       = @(
                 [ordered]@{ name = 'dependency'; status = 'dependency'; code = 1 },
@@ -231,6 +410,7 @@ function Invoke-PerfGateSelfTest {
         [System.IO.File]::WriteAllText($path, (($summary | ConvertTo-Json -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
         $roundTrip = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
         if ($roundTrip.schemaVersion -ne 1 -or $roundTrip.exitCode -ne 2 -or
+            $roundTrip.worktreeClean -ne $false -or $roundTrip.releaseReady -ne $false -or
             $roundTrip.results[0].status -ne 'dependency' -or
             $roundTrip.results[1].kind -ne 'frame-1080p' -or
             $roundTrip.results[1].status -ne 'dependency') {
@@ -239,7 +419,7 @@ function Invoke-PerfGateSelfTest {
     } finally {
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     }
-    Write-Host '[self-test] PASS: exit 0 / 1 / 2 + child pass/fail/dependency mapping + evidence shape + JSON round-trip'
+    Write-Host '[self-test] PASS: exit 0 / 1 / 2 + child mapping + test-count/stats-JSON/release-ready contracts + JSON round-trip'
 }
 
 if ($SelfTest) {
@@ -262,11 +442,14 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
     $currentHead = ((& git rev-parse HEAD 2>$null) -join '').Trim()
     $currentDirty = @(& git status --porcelain 2>$null).Count
 }
+$worktreeClean = ($currentDirty -eq 0)
+$enforced = (-not $NoEnforce)
 Write-Host "=== Y901 perf gate ==="
 Write-Host "cpu      : $machine"
 Write-Host "os       : $([System.Environment]::OSVersion.VersionString)"
 Write-Host "rustc    : $rustcVersion"
-Write-Host "enforce  : $(if ($NoEnforce) { 'no（只测数字）' } else { 'yes（Y901_PERF_GATE=1）' })"
+Write-Host "enforce  : $(if ($NoEnforce) { 'no（只测数字；已清除 Y901_PERF_GATE）' } else { 'yes（Y901_PERF_GATE=1）' })"
+Write-Host "clean    : $(if ($worktreeClean) { 'yes' } else { 'no（not release-ready）' })"
 Write-Host "json     : $jsonPathFull"
 Write-Host ""
 
@@ -315,12 +498,16 @@ function Invoke-Bench([string]$name, [string]$package, [string]$test, [string]$f
     }
     $stopwatch.Stop()
     $dependency = ($code -ne 0 -and $out -match $networkPattern)
+    $testOutcome = Get-PerfGateCargoTestOutcome -CargoExitCode $code -Output $out -Dependency $dependency
+    $metrics += "cargo_code=$code"
+    $metrics += "test_passed=$($testOutcome.TestStats.Passed) test_failed=$($testOutcome.TestStats.Failed) test_targets=$($testOutcome.TestStats.Targets)"
+    if ($testOutcome.Reason) { $metrics += "contract=$($testOutcome.Reason)" }
     $script:results += [pscustomobject]@{
         Name        = $name
         Kind        = 'cargo-test'
-        Code        = $code
-        Dependency  = $dependency
-        Status      = if ($code -eq 0) { 'pass' } elseif ($dependency) { 'dependency' } else { 'fail' }
+        Code        = $testOutcome.Code
+        Dependency  = $testOutcome.Dependency
+        Status      = $testOutcome.Status
         StartedUtc  = $started.ToString('o')
         DurationMs  = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
         Metrics     = $metrics
@@ -331,8 +518,8 @@ function Invoke-Bench([string]$name, [string]$package, [string]$test, [string]$f
 # 分阶段统计（RenderStats）：**不是阈值基准**，而是把"一帧的各阶段耗时"打成 JSON 行，
 # 便于贴进 docs/PERFORMANCE.md 或跨机器比较。因此：
 # - 用 `--nocapture` 抓 eprintln 出的 JSON 行；
-# - **不做通过/失败判定**（阈值会随机器漂移，硬编码只会制造假红）；
-# - 仍然记录退出码：连测试都跑不起来（无 D3D11 设备时用例会留痕跳过）要能看出来。
+# - 不设墙钟阈值（阈值会随机器漂移，硬编码只会制造假红）；
+# - 没有测量 JSON、或 cargo/test 契约不通过时**不得算 PASS**。
 function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$envName, [string]$envValue) {
     Write-Host "=== $name ==="
     $started = [DateTime]::UtcNow
@@ -346,11 +533,13 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
         [Environment]::SetEnvironmentVariable($envName, $prev)
     }
     # JSON 行以 `{` 开头、`"frame"` 打头（render_stats::write_json 的固定形状）。
-    $json = ($out -split "`n") | Where-Object { $_ -match '^\s*\{\s*"frame"' }
+    $json = @(($out -split "`n") | Where-Object { $_ -match '^\s*\{\s*"frame"' })
+    $skip = @(($out -split "`n") | Where-Object { $_ -match 'SKIP\[(GPU|ENV)\]:' })
+    $hasJson = ($json.Count -gt 0)
+    $hasSkip = ($skip.Count -gt 0)
     $metrics = @()
-    if ($json.Count -eq 0) {
+    if (-not $hasJson) {
         Write-Host "  （没有 JSON 行：本机可能没有可用设备，或用例按约定留痕跳过）"
-        $skip = ($out -split "`n") | Where-Object { $_ -match 'SKIP\[(GPU|ENV)\]:' }
         $metrics = @($skip | ForEach-Object { $_.Trim() })
         foreach ($l in $metrics) { Write-Host "  $l" }
     } else {
@@ -359,12 +548,21 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
     }
     $stopwatch.Stop()
     $dependency = ($code -ne 0 -and $out -match $networkPattern)
+    $statsOutcome = Get-PerfGateStatsOutcome `
+        -CargoExitCode $code `
+        -Output $out `
+        -HasMeasurementJson $hasJson `
+        -HasSkipMarker $hasSkip `
+        -Dependency $dependency
+    $metrics += "cargo_code=$code measurement_json=$hasJson skip_marker=$hasSkip"
+    $metrics += "test_passed=$($statsOutcome.TestStats.Passed) test_failed=$($statsOutcome.TestStats.Failed) test_targets=$($statsOutcome.TestStats.Targets)"
+    if ($statsOutcome.Reason) { $metrics += "contract=$($statsOutcome.Reason)" }
     $script:results += [pscustomobject]@{
         Name       = $name
         Kind       = 'stats'
-        Code       = $code
-        Dependency = $dependency
-        Status     = if ($code -eq 0) { 'pass' } elseif ($dependency) { 'dependency' } else { 'fail' }
+        Code       = $statsOutcome.Code
+        Dependency = $statsOutcome.Dependency
+        Status     = $statsOutcome.Status
         StartedUtc = $started.ToString('o')
         DurationMs = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
         Metrics    = $metrics
@@ -683,7 +881,7 @@ if ($Only -in @('all', 'stats')) {
 }
 
 if ($Only -in @('all', 'grid'))   { Invoke-Bench 'grid_perf（10k 网格布局；release 预算 6ms）' 'y901-ui' 'grid_perf' }
-if ($Only -in @('all', 'layout')) { Invoke-Bench 'layout_bench（10k/50k 布局）' 'y901-ui' 'layout_bench' }
+if ($Only -in @('all', 'layout')) { Invoke-Bench 'layout_bench（10k 布局；release 预算 20ms）' 'y901-ui' 'layout_bench' }
 if ($Only -in @('all', 'dirty'))  { Invoke-Bench 'dirty_strategy_bench（脏区合并）' 'y901-render' 'dirty_strategy_bench' }
 if ($Only -in @('all', 'soft'))   { Invoke-Bench 'soft_fill_rate_1280x800（软光栅填充率）' 'y901-backend-win32' 'soft_backend' 'soft_fill_rate' }
 if ($Only -in @('all', 'tree'))   { Invoke-Bench 'tree_ops_bench（10k/50k 命中/焦点/语义）' 'y901-ui' 'tree_ops_bench' }
@@ -707,19 +905,26 @@ foreach ($r in $results) {
 }
 
 $exitCode = Get-PerfGateExitCode -Results $results
+$releaseReady = Get-PerfGateReleaseReady `
+    -ExitCode $exitCode `
+    -CurrentDirty $currentDirty `
+    -CurrentHead $currentHead `
+    -Enforced $enforced
 $summary = [ordered]@{
     schemaVersion    = 1
     kind             = 'y901.perf-gate'
     generatedAtUtc   = [DateTime]::UtcNow.ToString('o')
     head             = $currentHead
     worktreeDirty    = $currentDirty
+    worktreeClean    = $worktreeClean
     machine         = $machine
     os              = [System.Environment]::OSVersion.VersionString
     rustc           = $rustcVersion
-    enforce         = (-not $NoEnforce)
+    enforce         = $enforced
     only            = $Only
     offlineOnly     = [bool]$Offline
     ok              = ($exitCode -eq 0)
+    releaseReady    = $releaseReady
     exitCode        = $exitCode
     dependencyErrors = $dependencyErrors
     results         = @($results | ForEach-Object {
@@ -752,5 +957,9 @@ if ($exitCode -ne 0) {
     }
     exit $exitCode
 }
-Write-Host "PERF GATE: OK"
+if ($releaseReady) {
+    Write-Host "PERF GATE: OK (release-ready)"
+} else {
+    Write-Host "PERF GATE: OK (NOT release-ready: dirty worktree, unknown HEAD, or -NoEnforce)"
+}
 exit 0

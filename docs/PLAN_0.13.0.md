@@ -1,10 +1,16 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0 / M1 / M2 / M3 / M4 参考应用均已提交并推送；M4 最终提交
-> `0c7c97f`，main CI `47978202142` 11/11 全绿；CommandPalette Web ARIA
-> 修复提交 `34213a9`，CI `47985615631` 11/11 全绿。Windows 三窗口视觉/交互
-> 走查已完成（截图 + 合成输入，修掉 Win32 标题栏空白）；
-> 真实输入法/物理跨显示器/真人读屏仍为手工项；不打 tag、不发布 0.13（2026-12-08）。
+> 状态：M0–M4 的功能与参考应用自动/本机可执行验收已完成，0.13.0 进入**发布准备**
+> （2026-12-08）。M4 参考应用提交为 `0c7c97f`，CommandPalette Web ARIA
+> 修复为 `34213a9`，Win32 标题栏修复为 `81bdd93`；`81bdd93` 的 main CI
+> `47995000432` **11/11 全绿**。当前 HEAD `38f281a` 只追加文档记录，
+> 工作区版本为 `0.13.0`、MSRV 为 Rust `1.92`。
+> Windows 三窗口视觉/交互走查已完成（截图 + 合成输入，修掉 Win32 标题栏空白）；
+> 真实输入法/物理跨显示器/真人读屏仍为手工项。**尚未打 `v0.13.0` tag、
+> 尚未上传 crates.io / docs.rs / GitHub Release。**
+> 除本发布文档改动外，当前工作树还保留一处未提交的
+> `crates/y901-widgets/src/table.rs` 组件实验；它不在发布文档写集内，发布前必须
+> 决定纳入并补证据，或清理后再生成最终候选。
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -62,7 +68,7 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 |---|---|---|
 | API 失败语义 | `UiTree::set_focus` 返回 `bool`，无法区分 NotFound / NotFocusable / Vetoed | M0 改为 `Result<(), FocusError>`，RPC 映射明确错误码 |
 | 图集契约 | D3D11 由 `TextEngine::sync_atlas()` 内部更新并忽略 `Frame.atlas_updates`，其他后端从 Frame 更新 | M0 统一“唯一图集更新来源”，用 parity 测试锁住 |
-| 公开可变状态 | `Pending.dead` 是 `pub`，调用方可误踢健康连接 | M0 改私有字段 + 只读访问器 + 测试专用构造 |
+| 公开可变状态 | 0.12 文档把 `Pending.dead` 写成公开可变字段；0.13 复核确认当前源码没有连接层，旧 TODO 失效 | 归档旧 TODO；若未来重新引入则私有字段 + 只读访问器 + 测试专用构造 |
 | 零宽字符 | cell 路径跳过，文本绘制 `span.max(1)` 会推进一格 | M0/M1 统一宽度推进规则，保留防死循环保护 |
 | 垂直字形补偿 | `glyph_offset` 只处理水平居中 | M1 先审计真实字体，再补垂直补偿与像素回归 |
 | 性能回归 | 已有 1080p、布局、图集、分配基准，但分散在不同脚本/测试 | M1 建立统一 recurring budget、分阶段 JSON 和负向自检 |
@@ -102,8 +108,9 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
         Vetoed,
     }
     ```
-  - `UiTree::set_focus` 改为返回 `Result<(), FocusError>`；释放焦点
-    `set_focus(None)` 始终成功。
+  - `UiTree::set_focus` 改为返回 `Result<(), FocusError>`；没有旧焦点时
+    `set_focus(None)` 返回 `Ok(())`，但旧焦点拒绝失焦时仍返回
+    `Err(FocusError::Vetoed)`。
   - 更新 Tab 遍历、模态聚焦、Form 校验聚焦、RPC `focus`、示例和全部测试调用点；
     RPC 分别映射 404 / 400 / 409，不再统一输出 “focus vetoed”。
   - 不保留“旧 bool API + 新 Result API”两套入口；在 `MIGRATION_0.13.md` 给出迁移片段。
@@ -152,8 +159,8 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 - [x] shaped `y_offset` 已从字体 Y-up 翻转为屏幕 Y-down；`glyph_top` 无需改动。
 - [x] `Pending.dead` 旧 TODO 已确认失效并归档为历史说明。
 - [x] 全量 Windows 复核 **2179 passed / 0 failed / 97 ignored / 266 targets**，
-  `--include-ignored` **2277 passed / 0 failed**；测试清单 **231 binaries /
-  2268 tests**，fmt / clippy / missing_docs / rustdoc / doc-links 均通过。
+  `--include-ignored` **2276 passed / 0 failed**；测试清单 **230 binaries /
+  2267 tests**，fmt / clippy / missing_docs / rustdoc / doc-links 均通过。
   干净树证据绑定代码候选 `460ff36`，见 [numbers.txt](evidence/numbers.txt)。
 
 ### M1：渲染与缩放性能门禁（2–3 周）
@@ -395,11 +402,12 @@ impl SessionHandle {
 - `DatePicker`：23 条单元测试；公历解析/格式化、最小/最大、跨月/跨年导航、
   弹层提交、禁用/无效态和 COMBOBOX + grid/CELL 语义已覆盖。`wants_tick`
   仅在打开、挂起请求或待吸收共享值时订阅，静止控件不产生永久心跳。
-- `Table` 可编辑单元格：`table` 过滤测试 60 条通过；进入/提交/取消、
+- `Table` 可编辑单元格：`table` 过滤测试 73 条通过；进入/提交/取消、
   校验失败保留输入、Tab/Shift+Tab 移动、IME 缓冲和虚拟滚动状态保持已覆盖。
   已知边界：程序化 `commit_cell_edit()` 不发命令；Tab 提交后只移动活动格，
-  不自动进入下一格编辑；过滤隐藏正在编辑行时 Tab 无法推导下一可见格；
-  尚未实现双击进入编辑；窄列中的校验错误文字可能被裁剪。
+  不自动进入下一格编辑；过滤后 Tab 焦点恢复已修复；双击进入编辑已实现
+  （400ms 同格推断，不读取系统双击间隔，也不按字符定位）；窄列中的校验
+  错误文字可能被裁剪。
 
 以上为 Windows/Linux 干净树候选与聚焦测试结果；M3 的 Web 复测已由 M4 轮
 完整 Web smoke 补做。
@@ -427,18 +435,22 @@ impl SessionHandle {
 - 新组件不改变默认 `y901` 依赖图，不引入 extras、平台后端或 C/C++ 依赖；
 - 参考应用实际使用四个主组件，不允许“组件做完了但产品不用”。
 
-### M4：参考应用、文档与 0.13 发布（1–2 周）
+### M4：参考应用、文档与 0.13 发布准备（完成，发布准备中）
 
 目标：用真正的应用证明框架，而不是用更多示例证明示例。
 
-> 状态（2026-12-08）：`examples/workbench` 已提交并推送（`0c7c97f`）并通过
+> 状态（2026-12-08）：M4 自动与本机验收完成，进入发布准备。
+> `examples/workbench` 已提交并推送（`0c7c97f`）并通过
 > 独立 manifest 的 fmt、9/9 单测、clippy 与 wasm32 check；桌面三窗口会话与
 > Web 单窗口共用业务代码。Linux Xvfb 三个真实 X11 窗口、Workbench Web smoke、
 > 完整 Web smoke、gate/CI 接入与 main CI `47978202142` 11/11 全绿均已完成。
 > CommandPalette Web ARIA 层级修复随后提交为 `34213a9`，CI `47985615631`
 > **11/11 全绿**。
 > Windows 三窗口视觉/交互走查已完成，并修复 `WM_NCCREATE` 丢失窗口标题的
-> 缺陷；真实输入法/物理跨显示器/真人读屏仍未验收。不打 tag、不发布 0.13。
+> 缺陷。当前未提交工作树已完成 Windows 严格 gate（2305/101/269）、Linux
+> 15/15 步全量（2230/44/269）、性能门禁（默认 9/9、1080p 三轮）和四个
+> release Web bundle 预算复审。真实输入法/物理跨显示器/真人读屏仍未验收。
+> **不打 tag、不发布 0.13。**
 
 #### 参考应用
 
@@ -477,12 +489,13 @@ impl SessionHandle {
 
 #### 文档
 
-- `QUICKSTART.md` 增加“从模板到三窗口应用”的下一跳；
-- `FRAMEWORK.md` / `FRAMEWORK_GUIDE.md` 增加窗口会话、性能诊断和组件质量线；
-- `WASM.md` 更新单窗口边界与 Web 体积预算；
-- 新增 `MIGRATION_0.13.md`，至少覆盖 `set_focus`、窗口身份和图集后端契约；
-- `PLAN_0.12.0.md` 在文档入口标为已完成，不再作为当前待办；
-- 发布说明明确 0.13 的 breaking changes 和没有承诺的 Web/M5 能力。
+- [x] `QUICKSTART.md` 增加“从模板到三窗口应用”的下一跳；
+- [x] `FRAMEWORK.md` / `FRAMEWORK_GUIDE.md` 增加窗口会话、性能诊断和组件质量线；
+- [x] `WASM.md` 更新单窗口边界与 Web 体积预算；
+- [x] `MIGRATION_0.13.md` 覆盖 `set_focus`、图集契约、窗口身份/会话 API 和平台边界；
+- [x] `PLAN_0.12.0.md` 在文档入口标为已完成，不再作为当前待办；
+- [x] 新增 `RELEASE_NOTES_v0.13.0.md`，明确 0.13 的 breaking changes、平台边界
+  和尚未发布状态。
 
 #### 发布门禁
 
@@ -493,6 +506,58 @@ impl SessionHandle {
 - 独立 consumer 从 registry 构建参考应用最小骨架；
 - docs.rs 12/12、GitHub Release、annotated tag `v0.13.0` 完成；
 - `v0.12.0` tag 不动、不重发 0.12.0。
+
+#### 发布准备状态（2026-12-08）
+
+已完成并可作为当前候选的开发证据：
+
+- [x] M0–M3 的契约、组件与历史干净树门禁；
+- [x] M4 Workbench 独立 manifest：fmt、9/9 单测、clippy `-D warnings`、
+  wasm32 check；
+- [x] Linux Xvfb 三窗口、Workbench Web smoke、完整 Web smoke（末行
+  `WEB SMOKE: PASS`）；
+- [x] Windows 三窗口视觉/交互走查与 Win32 标题栏回归；
+- [x] Windows 严格门禁 `GATE OK`（2305/101/269），真实 Chrome Web smoke、
+  模板生命周期与 Win32 UIA 9/9 全过；
+- [x] Linux 15/15 步全量 `EXIT_0`、`SKIP_COUNT=0`（2230/44/269）；
+- [x] 性能门禁默认 9/9 PASS，1080p D3D11/Soft 各 60 帧 × 3 轮 Strict PASS；
+- [x] 四个 release Web bundle 同次构建并通过独立预算（default/a11y/shaping/webgl）；
+- [x] `check-packaging.ps1` 预检 12/12 crate 均可打包（未上传 registry）；
+- [x] `cargo semver-checks` 以 `v0.12.0` 为基线 exit 0（0.x minor 视作 major change）；
+- [x] `cargo deny --offline check`：advisories / bans / licenses / sources 全 OK；
+- [x] Firefox/WebKit 出货路径 smoke 执行完成（`PASS (NON-RELEASE)`，
+  唯一 SKIP 为 Playwright 无法模拟的 `fullscreen.no-gesture`）；
+- [x] Workbench Web 单窗口复测 PASS（debug wasm，NON-RELEASE，不进入体积预算）；
+- [x] `81bdd93` main CI 11/11：Windows gate（`-SkipGpu`）、Linux Xvfb/workbench、
+  Web ARIA、wasm shaping、cargo package、cargo-deny、semver 检查。
+
+发布前仍必须完成：
+
+- [ ] 审查并提交当前工作树，形成唯一干净代码候选 A；不能把脏树直接作为候选，
+  也不能在脏树上打 tag。
+- [ ] 在最终干净代码候选 A 上重跑 Windows 严格 gate（不跳过 GPU）、Linux 15 步、
+  Web strict smoke、性能门禁与完整测试计数。
+- [ ] 把版本一致性、MSRV `1.92`、零 C、`cargo deny`、`cargo semver-checks`
+  （基线 `v0.12.0`）与 12/12 packaging 绑定到候选 A 的发布证据。
+- [ ] 用独立 consumer 从 registry 构建参考应用最小骨架。
+- [ ] 生成只含 `docs/` / 根 README 的证据提交 B；完成 annotated tag
+  `v0.13.0`、docs.rs 12/12 与 GitHub Release。
+- [ ] 确认 `v0.12.0` 不动，且最终数字、路径、版本与 `HANDOFF.md` / `STATUS.md`
+  一致。
+
+#### 剩余手工验收项
+
+以下项目不阻塞代码合并和自动门禁，但在发布说明中必须保持“未验收”，不能写成
+平台已经全覆盖：
+
+- [ ] Win32 真实输入法候选窗、真实 IME 组合与焦点切换；
+- [ ] Win32 物理跨显示器 DPI 迁移（当前弹层 DPI 回归使用合成
+  `WM_DPICHANGED`）；
+- [ ] X11 真实 WM/EWMH 装饰、真实输入焦点与多显示器时序；
+- [ ] 真人读屏器/听感走查（机器 AXTree、UIA、NVDA speech 事件不等于主观验收）；
+- [ ] `multi_window` 人工外观走查与运行期开关窗交互；
+- [ ] 每窗口剪贴板、进程内跨窗口 drag payload；当前只有平台级 HWND/XDND 语义，
+  若未来承诺必须单独立契约和测试。
 
 ## 4. 依赖与合并顺序
 
@@ -552,7 +617,7 @@ codex/0.13-m4-workbench
    所有日志写入 `docs/evidence/performance/`，标明 HEAD 和脏树状态。
 4. 为 `FocusError`、atlas parity、零宽字符写失败测试；先红后绿。
 5. 写两页设计记录：`docs/design/glyph-atlas-contract.md` 和
-   `docs/design/window-session-contract.md`。
+   `docs/design/multi-window-session.md`。
 6. 复盘一次“去掉修复就变红”的负向自检，确认性能门禁不会假绿。
 
 ## 7. 风险与应对
@@ -581,6 +646,8 @@ codex/0.13-m4-workbench
 
 ## 9. 相关文档
 
+- [0.13 发布说明（候选）](RELEASE_NOTES_v0.13.0.md)
+- [0.12 → 0.13 迁移说明](MIGRATION_0.13.md)
 - [0.12 发布说明](RELEASE_NOTES_v0.12.0.md)
 - [0.12 已完成计划](PLAN_0.12.0.md)
 - [架构分块与依赖白名单](ARCHITECTURE_BLOCKS.md)
@@ -592,7 +659,7 @@ codex/0.13-m4-workbench
 
 ## 10. 完成定义
 
-0.13.0 完成必须同时满足：
+0.13.0 发布完成必须同时满足：
 
 - M0、M1、M2、M3 的验收项全部勾选，M4 发布证据归档；
 - Windows、Linux、Web 的行为边界与 0.13 文档一致，没有“测试通过但能力未接线”；
@@ -600,3 +667,6 @@ codex/0.13-m4-workbench
 - 性能门禁能复跑、能变红、能区分网络问题；
 - 12/12 crate 发布与下游 consumer 验证通过；
 - `HANDOFF.md` / `STATUS.md` 的当前版本、tag、CI、测试数字和证据路径一致。
+
+当前状态是 M0–M4 自动/本机验收完成、发布准备中；上述清单尚未全部满足，
+因此 `0.13.0` 仍不是已发布版本。

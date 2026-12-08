@@ -5,7 +5,12 @@
 .DESCRIPTION
   构建独立 workbench 工程的 wasm32 产物，用 wasm-bindgen（或 wasm-pack
   回退）生成 web/pkg，再启动本地静态服务器与 headless Chrome。CDP 探针验证
-  首帧语义树、canvas 真实像素，以及 Ctrl+K 打开/关闭命令面板和焦点归还。
+  首帧语义树、canvas 真实像素、单窗口工具栏不存在，以及 Ctrl+K 打开/关闭
+  命令面板和焦点归还。
+
+  这是 NON-RELEASE 调试冒烟：构建是 wasm32 debug（wasm-pack 回退使用 --dev），
+  产物约 4.6 MB，目录被 .gitignore 忽略，且不调用 check-wasm-budgets.ps1。
+  它不能作为 release wasm 体积证据，也不参与发布预算判定。
 
 .EXAMPLE
   pwsh -NoProfile -File scripts/workbench-web-smoke.ps1
@@ -49,7 +54,8 @@ try {
         if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
             $env:CARGO_TARGET_DIR = Join-Path $root 'target\workbench-web'
         }
-        Write-Host '[workbench-smoke] build wasm32 ...'
+        # 仅调试产物：release 体积由 scripts/check-wasm-budgets.ps1 单独检查。
+        Write-Host '[workbench-smoke] build wasm32 (debug; non-release size) ...'
         & cargo build --manifest-path $manifest --locked --target wasm32-unknown-unknown --features a11y
         if ($LASTEXITCODE -ne 0) { throw "workbench wasm32 build exited $LASTEXITCODE" }
 
@@ -78,6 +84,7 @@ try {
             # [package]，必须在独立示例目录内执行，否则会报 missing field `package`。
             Push-Location (Join-Path $root 'examples\workbench')
             try {
+                # --dev 产物保留 name/debug 信息，不能拿来和 release bundle budget 比较。
                 & $wasmPack build --dev --target web --out-dir web/pkg --no-typescript --features a11y
                 if ($LASTEXITCODE -ne 0) { throw "wasm-pack exited $LASTEXITCODE" }
             } finally {
@@ -124,6 +131,11 @@ try {
             Where-Object { $_ -like 'CDP_RESULT=*' } |
             Select-Object -Last 1)
         if (-not $line) { throw 'workbench Web CDP 探针没有返回 CDP_RESULT' }
+        $result = $line.Substring('CDP_RESULT='.Length) | ConvertFrom-Json
+        if (-not ($result.PSObject.Properties.Name -contains 'windowToolbarPresent') -or
+            [bool]$result.windowToolbarPresent) {
+            throw 'workbench Web 入口出现了多窗口工具栏；show_window_controls 必须为 false'
+        }
         Write-Output "WORKBENCH_WEB_RESULT=$($line.Substring('CDP_RESULT='.Length))"
         Write-Output '[workbench-smoke] PASS'
     } finally {

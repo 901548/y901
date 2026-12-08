@@ -61,7 +61,10 @@
 //   并完成真实双向回环。
 // - `template`：在独立 `y901-app` 模板页验证 `create_runtime()` 的单实例登记、
 //   Quit 命令在 Host 借用期间请求销毁时的延迟收尾（microtask）、IME 移除与
-//   注册表清空；防止“临时 Box 析构后 rAF 停摆”和“销毁静默失败”回归。
+//   注册表清空、重复 create_runtime() 返回可处理错误；防止“临时 Box
+//   析构后 rAF 停摆”、“销毁静默失败”和初始化 trap 回归。
+// - `a11y-lazy`：在 a11y.html 上先销毁 runtime，再在无 body 的页面里重建
+//   runtime，随后补回 body；断言下一帧惰性创建 #y901-a11y，而不是永久关闭。
 // - `workbench`：在 `examples/workbench` 的 Web 单窗口降级页验证真实首帧、
 //   核心语义节点、canvas 非空像素，以及 Ctrl+K 打开/关闭命令面板和焦点归还。
 //
@@ -9323,6 +9326,29 @@ async function runTemplateLifecycleMode(send) {
     throw new Error('模板启动后没有创建默认 IME 桥（install 未完成）');
   }
 
+  // 第二次调用 create_runtime() 必须返回可处理错误，而不是 wasm trap。
+  // 模板的 start() 会把 create_runtime().run(...) 的 Err 映射成 JS 异常。
+  const duplicateStart = await evaluate(
+    send,
+    `(async () => {
+      const module = await import('./pkg/y901_app_template.js');
+      try {
+        await module.start();
+        return { rejected: false, message: '' };
+      } catch (error) {
+        return { rejected: true, message: String(error?.message || error) };
+      }
+    })()`
+  );
+  if (
+    !duplicateStart?.rejected ||
+    !/已存在|占用|runtime id|canvas 已挂载/i.test(duplicateStart.message)
+  ) {
+    throw new Error(
+      `模板重复 create_runtime() 没有返回可处理错误：${JSON.stringify(duplicateStart)}`
+    );
+  }
+
   const outcome = await evaluate(
     send,
     `(async () => {
@@ -9392,8 +9418,103 @@ async function runTemplateLifecycleMode(send) {
     canvasStayed: outcome.canvasStayed,
     runtimesAfter: outcome.runtimes.length,
     quitHandled: outcome.report.handled,
+    duplicateStartRejected: duplicateStart.rejected,
+    duplicateStartMessage: duplicateStart.message,
     title: outcome.title
   };
+}
+
+async function runA11yLazyMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  let ready = false;
+  while (Date.now() < deadline) {
+    ready = await evaluate(
+      send,
+      `document.title === 'Y901 a11y ready' &&
+       Boolean(document.getElementById('y901-a11y'))`
+    );
+    if (ready) break;
+    await sleep(50);
+  }
+  if (!ready) {
+    throw new Error(
+      `a11y.html 未完成首轮启动：title/ARIA 未就绪（${diagnostics.slice(-4).join(' | ') || 'none'}）`
+    );
+  }
+
+  const result = await evaluate(
+    send,
+    `(async () => {
+      const module = await import('./pkg-a11y/y901_shell.js?v=gpu-scene-20261203');
+      module.y901_dispose();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      const canvas = document.getElementById('y901-canvas');
+      if (!canvas) throw new Error('缺少 y901-canvas');
+      // 把 canvas 移到 documentElement，随后删掉 body：这模拟 wasm 在 body
+      // 尚未解析时启动，同时保留 canvas 供 getElementById 查找。
+      document.documentElement.appendChild(canvas);
+      if (document.body) document.body.remove();
+      const bodyGone = document.body === null;
+      const ariaBefore = Boolean(document.getElementById('y901-a11y'));
+
+      module.y901_start_a11y();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const body = document.createElement('body');
+      document.documentElement.appendChild(body);
+      const bodyReady = document.body === body;
+
+      const until = performance.now() + 5000;
+      while (
+        (!document.getElementById('y901-a11y') ||
+          !document.getElementById('y901-ime') ||
+          !document.getElementById('y901-ime-multiline')) &&
+        performance.now() < until
+      ) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      const container = document.getElementById('y901-a11y');
+      const ime = document.getElementById('y901-ime');
+      const textarea = document.getElementById('y901-ime-multiline');
+      const active = document.activeElement;
+      return {
+        bodyGone,
+        bodyReady,
+        ariaBefore,
+        ariaAfter: Boolean(container),
+        role: container?.getAttribute('role') || '',
+        nodes: container
+          ? container.querySelectorAll('[data-y901-id]').length
+          : 0,
+        imeInput: Boolean(ime),
+        imeTextarea: Boolean(textarea),
+        imeInputCount: document.querySelectorAll('#y901-ime').length,
+        imeTextareaCount: document.querySelectorAll('#y901-ime-multiline').length,
+        imeInputTag: ime?.tagName || '',
+        imeTextareaTag: textarea?.tagName || '',
+        focusStolen: active === ime || active === textarea
+      };
+    })()`
+  );
+
+  if (
+    !result.bodyGone ||
+    !result.bodyReady ||
+    result.ariaBefore ||
+    !result.ariaAfter ||
+    result.role !== 'application' ||
+    !(result.nodes > 0) ||
+    !result.imeInput ||
+    !result.imeTextarea ||
+    result.imeInputCount !== 1 ||
+    result.imeTextareaCount !== 1 ||
+    result.imeInputTag !== 'INPUT' ||
+    result.imeTextareaTag !== 'TEXTAREA' ||
+    result.focusStolen
+  ) {
+    throw new Error(`ARIA 惰性重试断言失败：${JSON.stringify(result)}`);
+  }
+  return { mode: 'a11y-lazy', ...result };
 }
 
 async function runEditableMirrorMode(send) {
@@ -11184,6 +11305,11 @@ async function runWorkbenchMode(send) {
   if (missing.length > 0) {
     throw new Error(`工作台缺少语义节点：${missing.join(', ')}`);
   }
+  if (findNode(tree, 'workbench.window-toolbar')) {
+    throw new Error(
+      '工作台 Web 入口不应出现多窗口工具栏（show_window_controls 必须为 false）'
+    );
+  }
 
   const pixelExpression = `(() => {
     const canvas = document.getElementById('y901-canvas');
@@ -11328,6 +11454,7 @@ async function runWorkbenchMode(send) {
       nonBackground: pixels.nonBackground
     },
     requiredIds,
+    windowToolbarPresent: false,
     paletteOpenedByCtrlK: true,
     paletteClosedByCtrlK: true,
     paletteAria,
@@ -11383,6 +11510,7 @@ async function main() {
     else if (mode === 'clipboarddenied')
       result = await runClipboardDeniedMode(send);
     else if (mode === 'template') result = await runTemplateLifecycleMode(send);
+    else if (mode === 'a11y-lazy') result = await runA11yLazyMode(send);
     else if (mode === 'workbench') result = await runWorkbenchMode(send);
     else throw new Error(`未知模式：${mode}`);
 

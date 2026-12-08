@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "kind": "y901.perf-frame-stability",
+  "generatedAtUtc": "2026-12-08T07:45:21.1660422Z",
+  "stability": {
+    "rounds": 3,
+    "maxP95Spread": 1.0,
+    "maxSmallP95DeltaUs": 500.0,
+    "maxSpread": 0.018392672477470777,
+    "maxSmallDeltaUs": 35.2,
+    "pass": true,
+    "backends": [
+      {
+        "backend": "d3d11",
+        "rounds": 3,
+        "samples": 3,
+        "maxP95Spread": 1.0,
+        "maxSmallP95DeltaUs": 500.0,
+        "maxSpread": 0.018392672477470777,
+        "maxSmallDeltaUs": 0.0,
+        "pass": true,
+        "scenarios": {
+          "full_refresh": {
+            "p95Us": [
+              7888.6,
+              7903.5,
+              7893.1
+            ],
+            "minP95Us": 7888.6,
+            "medianP95Us": 7893.1,
+            "maxP95Us": 7903.5,
+            "deltaUs": 14.899999999999636,
+            "spread": 0.0018877247215922305,
+            "mode": "relative",
+            "pass": true
+          },
+          "partial_dirty": {
+            "p95Us": [
+              8072.5,
+              8221.9,
+              8122.8
+            ],
+            "minP95Us": 8072.5,
+            "medianP95Us": 8122.8,
+            "maxP95Us": 8221.9,
+            "deltaUs": 149.39999999999964,
+            "spread": 0.018392672477470777,
+            "mode": "relative",
+            "pass": true
+          },
+          "static_frame": {
+            "p95Us": [
+              0.1,
+              0.1,
+              0.1
+            ],
+            "minP95Us": 0.1,
+            "medianP95Us": 0.1,
+            "maxP95Us": 0.1,
+            "deltaUs": 0.0,
+            "spread": 0.0,
+            "mode": "absolute",
+            "pass": true
+          }
+        },
+        "rawRuns": [
+          "F:\\Y901\\target\\perf-frame-1080p\\perf-frame-1080p-38f281a-2026-12-08-d3d11-r1.json",
+          "F:\\Y901\\target\\perf-frame-1080p\\perf-frame-1080p-38f281a-2026-12-08-d3d11-r2.json",
+          "F:\\Y901\\target\\perf-frame-1080p\\perf-frame-1080p-38f281a-2026-12-08-d3d11-r3.json"
+        ]
+      },
+      {
+        "backend": "soft",
+        "rounds": 3,
+        "samples": 3,
+        "maxP95Spread": 1.0,
+        "maxSmallP95DeltaUs": 500.0,
+        "maxSpread": 0.01384949107291854,
+        "maxSmallDeltaUs": 35.2,
+        "pass": true,
+        "scenarios": {
+          "full_refresh": {
+            "p95Us": [
+              5393.7,
+              5416.1,
+              5341.4
+            ],
+            "minP95Us": 5341.4,
+            "medianP95Us": 5393.7,
+            "maxP95Us": 5416.1,
+            "deltaUs": 74.70000000000073,
+            "spread": 0.01384949107291854,
+            "mode": "relative",
+            "pass": true
+          },
+          "partial_dirty": {
+            "p95Us": [
+              101.5,
+              105.4,
+              70.2
+            ],
+            "minP95Us": 70.2,
+            "medianP95Us": 101.5,
+            "maxP95Us": 105.4,
+            "deltaUs": 35.2,
+            "spread": 0.3467980295566503,
+            "mode": "absolute",
+            "pass": true
+          },
+          "static_frame": {
+            "p95Us": [
+              0.1,
+              0.1,
+              0.1
+            ],
+            "minP95Us": 0.1,
+            "medianP95Us": 0.1,
+            "maxP95Us": 0.1,
+            "deltaUs": 0.0,
+            "spread": 0.0,
+            "mode": "absolute",
+            "pass": true
+          }
+        },
+        "rawRuns": [
+          "F:\\Y901\\target\\perf-frame-1080p\\perf-frame-1080p-38f281a-2026-12-08-soft-r1.json",
+          "F:\\Y901\\target\\perf-frame-1080p\\perf-frame-1080p-38f281a-2026-12-08-soft-r2.json",
+          "F:\\Y901\\target\\perf-frame-1080p\\perf-frame-1080p-38f281a-2026-12-08-soft-r3.json"
+        ]
+      }
+    ]
+  }
+}

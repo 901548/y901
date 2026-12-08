@@ -153,6 +153,7 @@ if ($Check) {
     $numbersProv = Test-EvidenceHeadBinding `
         -Fields $numbersFields `
         -CurrentHead $currentHead `
+        -CurrentDirty $currentDirty `
         -AcceptedHeads $numbersAcceptedHeads `
         -RequireHeadBound:$RequireHeadBound
     $numbersProblems = @($numbersProv.Problems) -join '; '
@@ -180,6 +181,7 @@ if ($Check) {
         $linuxProv = Test-EvidenceHeadBinding `
             -Fields $linuxFields `
             -CurrentHead $currentHead `
+            -CurrentDirty $currentDirty `
             -AcceptedHeads $linuxAcceptedHeads `
             -RequireHeadBound:$RequireHeadBound
         $linuxProblems = @($linuxProv.Problems) -join '; '
@@ -649,6 +651,11 @@ $anchoredRules = @(
     @{
         File = 'docs\HANDOFF.md'; Name = 'HANDOFF Linux'
         Pattern = '(?<pre>\| Linux（X11 真 X 服务器 \+ workspace clippy） \| [^\r\n]*?\*\*)(?<linux_passed>\d+)(?<mid1> passed / )(?<linux_ignored>\d+)(?<mid2> ignored / )(?<linux_targets>\d+)(?<post> targets\*\*)'
+        Fields = @('linux_passed', 'linux_ignored', 'linux_targets'); Template = '{pre}{linux_passed}{mid1}{linux_ignored}{mid2}{linux_targets}{post}'
+    },
+    @{
+        File = 'docs\ACCEPTANCE.md'; Name = 'ACCEPTANCE Linux'
+        Pattern = '(?<pre>Linux 当前工作树（[^）]*）为 \*\*)(?<linux_passed>\d+)(?<mid1> passed / 0 failed / )(?<linux_ignored>\d+)(?<mid2> ignored / )(?<linux_targets>\d+)(?<post> targets\*\*)'
         Fields = @('linux_passed', 'linux_ignored', 'linux_targets'); Template = '{pre}{linux_passed}{mid1}{linux_ignored}{mid2}{linux_targets}{post}'
     },
     @{

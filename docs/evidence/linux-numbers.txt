@@ -7,8 +7,8 @@
 # 生成：在 Linux 上 bash scripts/linux-verify.sh（默认会跑全量 workspace 测试）
 # 会把结果写回仓库里的这个文件，随后把文件带回 Windows 提交。
 # 发布证据必须带当前 HEAD 且 WORKTREE_DIRTY=0；旧文件只作非发布参考。
-HEAD=894507f430eb1bcaa7a4659d64631d04fa553e66
-WORKTREE_DIRTY=0
-passed=2204
+HEAD=38f281a1dcde97f96c7e20585fa1b1ea2587b566
+WORKTREE_DIRTY=46
+passed=2230
 ignored=44
 targets=269

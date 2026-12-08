@@ -38,7 +38,7 @@
 - [`../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)
 - [`../evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log`](../evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log)
 - [`../evidence/cross-platform/web-smoke-2026-12-07-full.log`](../evidence/cross-platform/web-smoke-2026-12-07-full.log)
-- [`../evidence/cross-platform/web-cross-browser-2026-12-07-editable.log`](../evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)
+- [`../evidence/cross-platform/web-cross-browser-2026-12-07-editable.log`](../evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)（NON-RELEASE；composition=SKIP，末尾裸 `PASS` 不作发布证据）
 - [`../evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log`](../evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log)
 - [`../evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log`](../evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log)
 

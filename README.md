@@ -13,6 +13,8 @@ case, not the framework's identity or default dependency surface.
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [0.13 plan](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) ·
+> [0.13 migration](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
+> [0.13 release candidate notes (not published)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
 > [v0.12.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md) ·
 > [v0.11.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.11.0.md) ·
@@ -227,8 +229,10 @@ It is also the maintained home for terminal support; there is no separate
 
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) — install, first window, next steps
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) — support tiers and out-of-scope platforms
-- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) — plan for shaping, accessibility, API stability, components
+- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) — historical roadmap (2026-11-21); current work is in PLAN_0.13.0.md
 - [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) — active 0.13 plan: contracts, performance, application shell, product components
+- [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) — 0.12 → 0.13 migration (pre-release)
+- [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) — 0.13 release candidate notes (not published)
 - [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)
 - [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md) — current state, gates and evidence (Chinese)
 - [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md) — architecture, component model, rendering contract (Chinese)

@@ -524,6 +524,10 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     Fail "evidence provenance self-test failed"
 }
+& powershell -NoProfile -File (Join-Path $PSScriptRoot 'hash-gate.ps1') -SelfTest | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Fail "hash gate self-test failed"
+}
 & powershell -NoProfile -File (Join-Path $PSScriptRoot 'test-release-readiness-a11y.ps1') | Out-Host
 if ($LASTEXITCODE -ne 0) {
     Fail "release-readiness a11y evidence self-test failed"
@@ -612,6 +616,7 @@ Write-Host "[gate] ok: exit 0, 0 warnings"
 # 编译，它就不会保护“公开 API 还能不能组合成应用”这条发布契约。
 Step "workbench reference app (independent manifest: fmt / tests / clippy)"
 $workbenchManifest = Join-Path $root 'examples\workbench\Cargo.toml'
+$workbenchTarget = Join-Path $root 'target\workbench-gate'
 if (-not (Test-Path -LiteralPath $workbenchManifest)) {
     Fail "workbench manifest missing: $workbenchManifest"
 }
@@ -620,14 +625,18 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host $workbenchFmt
     Fail "workbench fmt check failed"
 }
-$workbenchTests = & cargo test --manifest-path $workbenchManifest --locked @script:cargoOffline 2>&1 | Out-String
+# 独立 manifest 必须用独立 target：与主 workspace 共用 target 时，两个依赖图会
+# 产出多个 y901-runtime rlib，rustc 可能把 y901 与 y901-shell 的实例混用
+# （E0308: two different versions of crate y901_runtime）。CI 的 Linux 步骤
+# 已经隔离 target，这里补上 Windows 门禁的同口径。
+$workbenchTests = & cargo test --manifest-path $workbenchManifest --locked --target-dir $workbenchTarget @script:cargoOffline 2>&1 | Out-String
 $workbenchTestCode = $LASTEXITCODE
 if ($workbenchTestCode -ne 0) {
     Write-Host $workbenchTests
     Fail "workbench tests exited $workbenchTestCode"
 }
 Assert-TestRan "workbench" $workbenchTests
-$workbenchClippy = & cargo clippy --manifest-path $workbenchManifest --all-targets @script:cargoOffline -- -D warnings 2>&1 | Out-String
+$workbenchClippy = & cargo clippy --manifest-path $workbenchManifest --all-targets --target-dir $workbenchTarget @script:cargoOffline -- -D warnings 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {
     Write-Host $workbenchClippy
     Fail "workbench clippy failed (public-API reference app must stay warning-free)"
@@ -695,7 +704,7 @@ if (-not $wasmTargetInstalled) {
 
     # 参考应用自带 workspace，不在上面的 `--workspace` 口径里；单独验证
     # 公开 API 在 wasm32 上仍能构建 Web 单窗口路径。
-    $workbenchWasm = & cargo check --manifest-path $workbenchManifest --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
+    $workbenchWasm = & cargo check --manifest-path $workbenchManifest --target wasm32-unknown-unknown --target-dir $workbenchTarget @script:cargoOffline 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) {
         Write-Host $workbenchWasm
         Fail "workbench wasm32 check failed (public-API Web fallback no longer builds)"
