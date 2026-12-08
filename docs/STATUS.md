@@ -2,7 +2,7 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
-- **状态（2026-12-08 晚）**: **`0.13.0` 已发布；`0.13.1` 元数据热修发布准备中。** 0.13.0 的 12/12 crate 在 crates.io 且 `yanked=false`，annotated tag `v0.13.0` 已推送，独立 consumer、docs.rs 12/12 与 CI 11/11 均已验证；GitHub Release 尚未创建。发布后发现 crates.io 包内 README 仍是 0.12.0 安装片段和 “not published” 链接，故补发 0.13.1：只改版本/README/文档/锁文件，不改源码、API 或行为。证据见 [RELEASE_NOTES_v0.13.0.md](RELEASE_NOTES_v0.13.0.md)、[publish-v0.13.0](evidence/publish-v0.13.0-2026-12-08.log)、[crates.io](evidence/crates-io-v0.13.0-2026-12-08.log)、[consumer](evidence/downstream-consumer-v0.13.0-2026-12-08.log)、[docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log)。
+- **状态（2026-12-08 晚）**: **`0.13.0` 已发布；`0.13.1` 元数据热修本地严格门禁通过，待 tag/readiness/发布。** 0.13.0 的 12/12 crate 在 crates.io 且 `yanked=false`，annotated tag `v0.13.0` 已推送，独立 consumer、docs.rs 12/12 与 CI 11/11 均已验证；GitHub Release 尚未创建。发布后发现 crates.io 包内 README 仍是 0.12.0 安装片段和 “not published” 链接，故补发 0.13.1：只改版本/README/文档/锁文件，不改源码、API 或行为。0.13.1 已在代码候选 `01b0003` 上通过 `GATE OK`（干净树 `7bbf409`）与 Linux 15 步（`HEAD=4faa752`）。证据见 [RELEASE_NOTES_v0.13.0.md](RELEASE_NOTES_v0.13.0.md)、[publish-v0.13.0](evidence/publish-v0.13.0-2026-12-08.log)、[crates.io](evidence/crates-io-v0.13.0-2026-12-08.log)、[consumer](evidence/downstream-consumer-v0.13.0-2026-12-08.log)、[docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log)、[0.13.1 gate](evidence/gate-0.13.1-2026-12-08.log)。
 - **0.13.0 候选（2026-12-08，修订 3，已发布）**: 代码候选 `543cb2f`（含 PowerShell 5.1 `Decimal` 修复、NVDA 滑杆动态步进修复与 release 门禁顺序修复）；干净树证据链 `543cb2f`（Windows numbers）→ `8b67733`（Windows gate + UIA）→ `cf800c0`（Linux）→ `4010784`（性能）→ `519b247`（打包/Web）→ `4c556de`（semver/deny）→ `839bf64`（readiness），全部 `WORKTREE_DIRTY=0`。annotated tag `v0.13.0` 已推送；12/12 crate 已发布。
 - **Windows 候选计数**: 严格门禁 `GATE OK`，2305 passed / 0 failed / 101 ignored / 269 targets，include-ignored 2406，inventory 232/2397；`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 - **Linux 候选计数**: 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230 passed / 0 failed / 44 ignored / 269 targets；`linux-numbers.txt` 绑定 `HEAD=cf800c0` / `WORKTREE_DIRTY=0`。
@@ -26,9 +26,9 @@
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
-- **下一步（2026-12-08 晚）**: 提交 0.13.1 候选并重跑 Windows 严格 gate 与
-  Linux 15 步，更新 HEAD 绑定证据；然后发布 crates.io 12/12、验证 consumer
-  与 docs.rs、补建 GitHub Release `v0.13.0` / `v0.13.1`。真实输入法/物理跨显示器/真人读屏仍为手工项；
+- **下一步（2026-12-08 晚）**: 0.13.1 本地严格 gate 与 Linux 15 步已完成；
+  接下来创建 annotated tag `v0.13.1`、跑 readiness、发布 crates.io 12/12、
+  验证 consumer 与 docs.rs、补建 GitHub Release `v0.13.0` / `v0.13.1`。真实输入法/物理跨显示器/真人读屏仍为手工项；
   跨窗口拖放仍只有平台级载荷语义。0.12 M5 Web 实验项保持默认关闭，
   不作为 0.13 主线承诺。
 
@@ -48,6 +48,20 @@
 - **0.13.1 热修**：工作区版本、12 个 crate 内部 path 约束、模板与 README
   统一到 `0.13.1`；新增 [RELEASE_NOTES_v0.13.1.md](RELEASE_NOTES_v0.13.1.md)；
   源码与行为不变，0.13.0 不重发、tag 不移动。
+
+## 2026-12-08（续一百七十八）：0.13.1 本地严格门禁与 Linux 全量通过
+
+- **Windows 严格门禁**：代码候选 `01b0003`，干净树 `7bbf409`；
+  `gate.ps1 -ReleaseEvidence -Online -WebSmoke -A11ySmoke` 输出 **`GATE OK`**，
+  `shaped_d3d` 实际通过，真实 Chrome Web smoke、模板生命周期、Win32 UIA
+  9/9、workbench 9/9、clippy 0 warning、audit 0 vulnerabilities。
+  证据 [gate-0.13.1-2026-12-08.log](evidence/gate-0.13.1-2026-12-08.log)。
+- **Linux 全量**：干净树 `4faa752`，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，
+  2230 passed / 44 ignored / 269 targets。<!-- counts-exempt -->
+  证据 [linux-verify-2026-12-08-0.13.1.log](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)。
+- **根因修复**：Windows 门禁首次失败暴露 `examples/workbench/Cargo.lock`
+  未随 0.13.1 版本升级；`01b0003` 已更新 workbench manifest/lock 并重绑
+  Windows/Linux 证据。
 
 ## 2026-12-08（续一百七十六）：NVDA 滑杆步进修复与 0.13.0 最终发布门禁
 

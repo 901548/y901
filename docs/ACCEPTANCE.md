@@ -1,11 +1,11 @@
 # Y901 框架验收凭证
 
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-08：
-0.13.1 元数据热修候选（代码行为同 0.13.0，代码候选 `543cb2f`；Windows 门禁干净树）默认测试
+0.13.1 元数据热修候选（代码行为同 0.13.0，代码候选 `01b0003`；Windows 门禁干净树 `7bbf409`）默认测试
 **2305 passed / 0 failed / 101 ignored**；包含 ignored 的完整运行
-**2406 passed / 0 failed**，inventory **232 binaries / 2397 tests**；`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
+**2406 passed / 0 failed**，inventory **232 binaries / 2397 tests**；`numbers.txt` 绑定 `HEAD=01b0003` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。
-Linux 当前工作树（发布候选，`HEAD=cf800c0`，`WORKTREE_DIRTY=0`）为 **2230 passed / 0 failed / 44 ignored / 269 targets**，15/15 步 `EXIT_0`、`SKIP_COUNT=0`；证据见 [linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08.log)。
+Linux 当前工作树（0.13.1 元数据热修，`HEAD=4faa752`，`WORKTREE_DIRTY=0`）为 **2230 passed / 0 failed / 44 ignored / 269 targets**，15/15 步 `EXIT_0`、`SKIP_COUNT=0`；证据见 [linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)。
 M3 干净树 `894507f` 的 2204/44/269 是历史快照。<!-- counts-exempt -->
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
@@ -185,7 +185,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 > 用例 + 1 条 doctest）。
 > 更早的首次 1031（Web ARIA 接线前）见 git 历史与本文件旧版本。
 
-> Linux 当前机器证据：[`linux-verify-2026-12-08.log`](evidence/cross-platform/linux-verify-2026-12-08.log)；该日志带 `HEAD=cf800c0` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`，全量 **2230 passed / 44 ignored / 269 targets**，是 0.13.0 发布候选的干净树证据。M3 历史干净树证据（2204/44/269）记录在历史文档与 git 历史中；上一轮 M2 证据为 [`linux-verify-2026-12-08-m2-isolation.log`](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)，0.12.0 发布证据为 [`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)。更早记录均为历史对照：
+> Linux 当前机器证据：[`linux-verify-2026-12-08-0.13.1.log`](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)；该日志带 `HEAD=4faa752` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`，全量 **2230 passed / 44 ignored / 269 targets**，是 0.13.1 元数据热修的干净树证据。0.13.0 的对应日志为 [`linux-verify-2026-12-08.log`](evidence/cross-platform/linux-verify-2026-12-08.log)（`HEAD=cf800c0`）。M3 历史干净树证据（2204/44/269）记录在历史文档与 git 历史中；上一轮 M2 证据为 [`linux-verify-2026-12-08-m2-isolation.log`](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)，0.12.0 发布证据为 [`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)。更早记录均为历史对照：
 > 上一轮 [`linux-verify-form-field-nested-2026-12-04.log`](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)、
 > 上一轮 [`linux-verify-disabled-controls-2026-12-04.log`](evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log)、
 > 上一轮 [`linux-verify-slider-input-2026-12-04.log`](evidence/cross-platform/linux-verify-slider-input-2026-12-04.log)、
@@ -232,6 +232,8 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | M3 Linux 门禁（2026-12-08，候选 `894507f`，历史） | [x] 已通过 | 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，默认 **2204 passed / 0 failed / 44 ignored / 269 targets**。证据绑定 `HEAD=894507f` / `WORKTREE_DIRTY=0`。Web 复测已由 M4 轮完整 smoke 补做。 |
 | M4 + ARIA Windows 工作树（2026-12-08，基线 `7f0679b` + 未提交改动，代码随后提交为 `34213a9`） | [x] 本机通过 | 默认 **2286 / 0 failed / 101 ignored / 269 targets**，`--include-ignored` **2387 / 0 failed**，inventory **232 / 2378**；workbench 独立 manifest 9/9 单测、fmt、clippy、wasm32 check 与 a11y Web smoke 通过。计数不是干净树发布证据。<!-- counts-exempt --> |
 | M4 Linux/Web（2026-12-08，工作树） | [x] 通过 | Linux Xvfb 三个真实 X11 窗口（1080x720 / 460x320 / 460x420），SoftBackend + MIT-SHM，截图非黑屏；Workbench Web smoke 的 Ctrl+K 打开/关闭与 canvas 像素断言通过；完整 Web smoke 末行 `WEB SMOKE: PASS`，WebGL wasm 1,133,829 / 1,245,184 B。证据 [Linux](evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log)、[Workbench Web](evidence/cross-platform/workbench-web-smoke-2026-12-08.log)、[完整 Web](evidence/cross-platform/web-smoke-2026-12-08.log) |
+| 0.13.1 严格门禁（2026-12-08，干净树 `HEAD=7bbf409`，代码候选 `01b0003`） | [x] 本机通过 | `gate.ps1 -ReleaseEvidence -Online -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）输出 **`GATE OK`**：2305 passed / 0 failed / 101 ignored / 269 targets，inventory 232/2397，`shaped_d3d` 实际通过，真实 Chrome Web smoke、模板生命周期与 Win32 UIA 9/9 全过，clippy 0 warning，audit 0 vulnerabilities。`WORKTREE_DIRTY=0`。证据 [严格门禁日志](evidence/gate-0.13.1-2026-12-08.log)、[UIA 日志](evidence/a11y-smoke-2026-12-08-0.13.1.log)。<!-- counts-exempt --> |
+| 0.13.1 Linux 全量（2026-12-08，干净树 `HEAD=4faa752`） | [x] 通过 | `scripts/linux-verify.sh` 15/15 步 `EXIT_0`、`SKIP_COUNT=0`：**2230 passed / 0 failed / 44 ignored / 269 targets**；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest、workspace clippy 0 warning。`WORKTREE_DIRTY=0`。证据 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)、[linux-numbers.txt](evidence/linux-numbers.txt)。 |
 | 0.13.0 收尾 Linux 全量（2026-12-08，干净树 `HEAD=cf800c0`） | [x] 通过 | `scripts/linux-verify.sh` 15/15 步 `EXIT_0`、`SKIP_COUNT=0`：**2230 passed / 0 failed / 44 ignored / 269 targets**；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest、workspace clippy 0 warning。`WORKTREE_DIRTY=0`。证据 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08.log)、[linux-numbers.txt](evidence/linux-numbers.txt)。 |
 | M4 推送与 CI（2026-12-08，`0c7c97f`） | [x] 通过 | main CI `47978202142` **11/11 job 全绿**；Windows gate 使用 `-SkipGpu -WebSmoke`，Linux job 的 `Reference app workbench` 步骤成功。托管 runner 无硬件 GPU，GPU 证据仍以本机 `GATE OK` 为准。证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log) |
 | CommandPalette ARIA 推送与 CI（2026-12-08，`34213a9`） | [x] 通过 | main CI `47985615631` **11/11 job 全绿**；`web ARIA mirror` job 覆盖 wasm32 + `a11y`，Windows gate 覆盖新增 ARIA 单测、严格 Web smoke 与 workbench DOM 断言。托管 Windows gate 仍为 `-SkipGpu`，GPU 证据以本机 `GATE OK` 为准。证据 [ci-34213a9-2026-12-08.log](evidence/ci-34213a9-2026-12-08.log) |
