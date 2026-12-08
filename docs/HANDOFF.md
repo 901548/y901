@@ -7,9 +7,9 @@
 > Windows 严格门禁 `GATE OK`（2305/101/269，include-ignored 2406，inventory
 > 232/2397），Linux 15/15 步 `EXIT_0`（2230/44/269，`SKIP_COUNT=0`），
 > 性能门禁 9/9 + 1080p 三轮 Strict，12/12 打包、Web 四 bundle 预算、
-> semver-checks 与在线 advisory 检查均通过。**尚未**创建 `v0.13.0` tag、
-> 推送、上传 crates.io 或发布 GitHub Release；下一步是最终 docs 提交、
-> annotated tag、发布与 docs.rs/consumer 验证。真实输入法候选窗、物理
+> semver-checks 与在线 advisory 检查均通过。**本地 annotated tag `v0.13.0`
+> 已创建**（指向最终 docs 证据提交），**尚未**推送、上传 crates.io 或发布
+> GitHub Release；下一步是推送 main/tag、发布与 docs.rs/consumer 验证。真实输入法候选窗、物理
 > 跨显示器与真人读屏仍是手工项。
 > **M2 核心会话 API**：`y901-runtime::session` 已定义
 > `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` /
@@ -39,7 +39,7 @@
 > listbox，option 嵌在 listbox，`aria-activedescendant` 由 listbox 承载；
 > workbench `a11y` feature 与真实 Chrome DOM 断言已接入。
 > 后续：① 真实输入法、物理跨显示器与真人读屏硬件验收；② 0.13 发布准备
-> （tag/release 尚未开始）。
+> （tag 已本地创建，release 尚未开始）。
 > 跨窗口拖放只有平台级 HWND/XDND 语义，不做进程内 payload；合成 IME/DPI
 > 消息不等于真实输入法或物理跨显示器验收。
 > 计划见 [PLAN_0.13.0.md](PLAN_0.13.0.md)。

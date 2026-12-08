@@ -3,7 +3,7 @@
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
 - **状态（2026-12-08）**: **`0.12.0` 已发布。** 代码候选 A 为 `be8634e`，证据/tag 提交 B 为 `923b917`；annotated tag `v0.12.0`（tag object `3924ccad`）指向 B 并已推送。12/12 crate 在 crates.io 为 `0.12.0` 且 `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200。Win32 UIA 原生弹层 9/9 PASS，见 [a11y-smoke-2026-12-07.log](evidence/a11y-smoke-2026-12-07.log)。0.12 说明见 [RELEASE_NOTES_v0.12.0.md](RELEASE_NOTES_v0.12.0.md)。
-- **0.13.0 候选（2026-12-08）**: 代码候选 `43afdbe` 已冻结；干净树证据链 `8bd3f4f`（Windows gate + UIA）→ `2355af5`（Windows numbers）→ `8e50749`（Linux/性能/打包/Web/依赖），全部 `WORKTREE_DIRTY=0`。**尚未打 tag、推送或上传 crates.io。**
+- **0.13.0 候选（2026-12-08）**: 代码候选 `43afdbe` 已冻结；干净树证据链 `8bd3f4f`（Windows gate + UIA）→ `2355af5`（Windows numbers）→ `8e50749`（Linux/性能/打包/Web/依赖），全部 `WORKTREE_DIRTY=0`。**本地 annotated tag `v0.13.0` 已创建，尚未推送或上传 crates.io。**
 - **Windows 候选计数**: 严格门禁 `GATE OK`，2305 passed / 0 failed / 101 ignored / 269 targets，include-ignored 2406，inventory 232/2397；`numbers.txt` 绑定 `HEAD=8bd3f4f` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 - **Linux 候选计数**: 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230 passed / 0 failed / 44 ignored / 269 targets；`linux-numbers.txt` 绑定 `HEAD=2355af5` / `WORKTREE_DIRTY=0`。
 - **FormField（2026-12-04，已随 0.10.0 发布）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
@@ -27,11 +27,23 @@
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-08）**: 0.13.0 发布候选已冻结（代码 `43afdbe`），干净树
-  证据链 `8bd3f4f` → `2355af5` → `8e50749` 全部完成。剩余：最终 docs 提交、
-  annotated tag `v0.13.0`、推送、crates.io 12/12、GitHub Release、registry
+  证据链 `8bd3f4f` → `2355af5` → `8e50749` 全部完成，本地 annotated tag
+  `v0.13.0` 已创建。剩余：推送 main/tag、crates.io 12/12、GitHub Release、registry
   consumer 与 docs.rs 12/12。真实输入法/物理跨显示器/真人读屏仍为手工项；
   跨窗口拖放仍只有平台级载荷语义。0.12 M5 Web 实验项保持默认关闭，
   不作为 0.13 主线承诺。
+
+## 2026-12-08（续一百七十四）：0.13.0 本地 tag 与最终就绪日志
+
+- **本地 tag**：annotated tag `v0.13.0` 已创建，指向最终 docs 证据提交；
+  **尚未推送**。
+- **就绪检查**：干净树运行发布就绪脚本，自动项全部 PASS，tag 检查 PASS；
+  仅 SKIP crates.io 上传复核（预发布模式）与人耳主观听感。末行
+  `RELEASE READINESS: 自动项全部通过；仍有 0 项需要人工/授权（见上）`，
+  退出码 0。日志归档为
+  [release-readiness-v0.13.0-2026-12-08.log](evidence/release-readiness-v0.13.0-2026-12-08.log)。
+- **边界**：未 push、未上传 crates.io、未创建 GitHub Release；
+  0.13.0 仍不是已发布版本。
 
 ## 2026-12-08（续一百七十三）：0.13.0 发布候选干净树证据
 
@@ -52,7 +64,7 @@
   `check-packaging.ps1` 12/12；Web release 四 bundle 均在上限内；
   `cargo semver-checks` 对 `v0.12.0` exit 0；`cargo deny check` 在线模式
   通过（GitHub 443 不可达时映射到本地 `cargo-audit` 缓存 `c12b32d`）。
-- **边界**：尚未创建或推送 `v0.13.0` tag，未上传 crates.io，未发布
+- **边界**：本地 annotated tag `v0.13.0` 已创建但尚未推送，未上传 crates.io，未发布
   GitHub Release，docs.rs 与 registry consumer 尚未验证。跨浏览器与
   Workbench Web 日志仍绑定旧的开发工作树，只作 NON-RELEASE 参考。
 

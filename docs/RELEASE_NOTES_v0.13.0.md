@@ -1,6 +1,6 @@
 # Y901 v0.13.0 发布说明（发布候选）
 
-> **状态：发布候选，干净树验收完成；尚未打 tag / 发布。**
+> **状态：发布候选，干净树验收完成；本地 annotated tag 已创建，尚未推送 / 发布。**
 >
 > 工作区版本已升至 `0.13.0`，MSRV 保持 Rust `1.92`。M0–M4 的功能与参考应用
 > 自动/本机可执行验收已完成；M4 代码候选为 `0c7c97f`，CommandPalette Web ARIA 修复为 `34213a9`，
@@ -8,12 +8,13 @@
 > **11/11 全绿**。0.13.0 代码候选为 `43afdbe`；干净树证据链为
 > `8bd3f4f`（Windows gate + UIA）→ `2355af5`（Windows numbers）→
 > `8e50749`（Linux / 性能 / 打包 / Web / 依赖），全部 `WORKTREE_DIRTY=0`。
-> 尚无 `v0.13.0` tag、crates.io 上传、GitHub Release 或 docs.rs 页面。
+> `v0.13.0` 本地 annotated tag 已创建（尚未推送）；尚无 crates.io 上传、
+> GitHub Release 或 docs.rs 页面。
 > 本文件不是“已发布”声明。
 >
 > 干净树上已重跑 Windows 严格门禁、Linux 15 步、性能、12/12 打包、Web release
 > 四 bundle、版本/MSRV/零 C/deny 与 semver-checks。发布前仍须完成
-> annotated tag、推送、crates.io 12/12、GitHub Release、独立 registry consumer
+> 推送 main/tag、crates.io 12/12、GitHub Release、独立 registry consumer
 > 与 docs.rs 验证。`docs/evidence/numbers.txt` 已绑定
 > `HEAD=8bd3f4f` / `WORKTREE_DIRTY=0`。
 
@@ -213,7 +214,7 @@ Toast、Table 等组件的已知边界见上节。Web 的 `web-editable-mirror` 
 
 ## 发布前仍缺
 
-- 创建并推送 annotated tag `v0.13.0`（指向最终 docs 证据提交），等待 main/tag CI 全绿。
+- 推送已创建的 annotated tag `v0.13.0`（指向最终 docs 证据提交），等待 main/tag CI 全绿。
 - 按 [CRATES_IO.md](CRATES_IO.md) 依次上传 12/12 crate；创建 GitHub Release。
 - 从 registry 构建独立 consumer，验证 docs.rs 12/12 页面可用。
 - 完成剩余手工验收：Win32 真实输入法候选窗、物理跨显示器 DPI；X11 真实

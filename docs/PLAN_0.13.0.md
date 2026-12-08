@@ -6,8 +6,8 @@
 > `43afdbe` / `8bd3f4f` / `2355af5` / `8e50749`，全部 `WORKTREE_DIRTY=0`。
 > 工作区版本为 `0.13.0`、MSRV 为 Rust `1.92`。
 > Windows 三窗口视觉/交互走查已完成（截图 + 合成输入，修掉 Win32 标题栏空白）；
-> 真实输入法/物理跨显示器/真人读屏仍为手工项。**尚未打 `v0.13.0` tag、
-> 尚未上传 crates.io / docs.rs / GitHub Release。**
+> 真实输入法/物理跨显示器/真人读屏仍为手工项。**`v0.13.0` 本地 annotated
+> tag 已创建、尚未推送；尚未上传 crates.io / docs.rs / GitHub Release。**
 > `crates/y901-widgets/src/table.rs` 组件改动已纳入代码候选并通过上述干净树门禁；
 > 当前不再有未决的代码实验。
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
@@ -532,16 +532,17 @@ impl SessionHandle {
 
 发布前仍必须完成：
 
-- [ ] 审查并提交当前工作树，形成唯一干净代码候选 A；不能把脏树直接作为候选，
+- [x] 审查并提交当前工作树，形成唯一干净代码候选 A；不能把脏树直接作为候选，
   也不能在脏树上打 tag。
-- [ ] 在最终干净代码候选 A 上重跑 Windows 严格 gate（不跳过 GPU）、Linux 15 步、
+- [x] 在最终干净代码候选 A 上重跑 Windows 严格 gate（不跳过 GPU）、Linux 15 步、
   Web strict smoke、性能门禁与完整测试计数。
-- [ ] 把版本一致性、MSRV `1.92`、零 C、`cargo deny`、`cargo semver-checks`
+- [x] 把版本一致性、MSRV `1.92`、零 C、`cargo deny`、`cargo semver-checks`
   （基线 `v0.12.0`）与 12/12 packaging 绑定到候选 A 的发布证据。
-- [ ] 用独立 consumer 从 registry 构建参考应用最小骨架。
-- [ ] 生成只含 `docs/` / 根 README 的证据提交 B；完成 annotated tag
-  `v0.13.0`、docs.rs 12/12 与 GitHub Release。
-- [ ] 确认 `v0.12.0` 不动，且最终数字、路径、版本与 `HANDOFF.md` / `STATUS.md`
+- [ ] 用独立 consumer 从 registry 构建参考应用最小骨架（发布后执行）。
+- [x] 生成只含 `docs/` / 根 README 的证据提交，并创建本地 annotated tag
+  `v0.13.0`。
+- [ ] 推送 `main` 与 tag；完成 docs.rs 12/12 与 GitHub Release。
+- [x] 确认 `v0.12.0` 不动，且最终数字、路径、版本与 `HANDOFF.md` / `STATUS.md`
   一致。
 
 #### 剩余手工验收项
