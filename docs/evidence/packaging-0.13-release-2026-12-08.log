@@ -1,10 +1,8 @@
 # Y901 0.13.0 release evidence
 # 2026-12-08 Asia/Shanghai
-# HEAD: 
-ca1b885320ffef25c15e1bdaa3490ecb5dc6380a
+# HEAD: eab29f5
 # Worktree: clean at start (WORKTREE_DIRTY=0)
-# Command: 
-scripts/check-packaging.ps1
+# Command: scripts/check-packaging.ps1
 # Result: PASS
 
 [pkg] ok   y901-core            files=8    34.8KiB (compressed 13.0KiB)
