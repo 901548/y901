@@ -287,13 +287,13 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-08 0.13.0 发布阻塞质量修复工作树，`HEAD=38f281a`，工作树未提交）
-为 2305 项通过、101 项忽略（269 个测试目标）。
-inventory 为 232 binaries / 2397 tests，不是干净树发布证据。<!-- counts-exempt -->
-Linux 2026-12-08 当前工作树证据（HEAD=38f281a，WORKTREE_DIRTY=46）为 2230 项通过、44 项忽略
+Windows 工作区测试运行记录（2026-12-08 0.13.0 发布候选干净树，代码候选 `43afdbe`，
+`numbers.txt` 绑定 `HEAD=8bd3f4f` / `WORKTREE_DIRTY=0`）为 2305 项通过、101 项忽略（269 个测试目标）。
+inventory 为 232 binaries / 2397 tests。<!-- counts-exempt -->
+Linux 2026-12-08 发布候选干净树证据（HEAD=2355af5，WORKTREE_DIRTY=0）为 2230 项通过、44 项忽略
 （269 个测试目标，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，见 `docs/evidence/linux-numbers.txt` 与
-`docs/evidence/cross-platform/linux-verify-2026-12-08-0.13-quality.log`）；M3 干净树 894507f 的
-2204/44/269 是历史快照，不是当前树证据。
+`docs/evidence/cross-platform/linux-verify-2026-12-08.log`）；M3 干净树 894507f 的
+2204/44/269 是历史快照。
 M4 参考应用另在 Linux Xvfb 上启动三个真实 X11 窗口，并通过 Workbench Web smoke 与完整
 `web-smoke.ps1`（末行 `WEB SMOKE: PASS`）；证据见
 `docs/evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log`、

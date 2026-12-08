@@ -1,18 +1,21 @@
 # Y901 v0.13.0 发布说明（发布候选）
 
-> **状态：发布准备中，尚未发布。**
+> **状态：发布候选，干净树验收完成；尚未打 tag / 发布。**
 >
 > 工作区版本已升至 `0.13.0`，MSRV 保持 Rust `1.92`。M0–M4 的功能与参考应用
 > 自动/本机可执行验收已完成；M4 代码候选为 `0c7c97f`，CommandPalette Web ARIA 修复为 `34213a9`，
 > Win32 标题栏修复为 `81bdd93`。`81bdd93` 的 main CI 运行 `47995000432` 为
-> **11/11 全绿**。当前 HEAD `38f281a` 的提交本身只追加文档记录；工作树另有
-> 未提交的 0.13.0 发布阻塞质量修复。尚无 `v0.13.0` tag、crates.io 上传、
-> GitHub Release 或 docs.rs 页面。本文件不是“已发布”声明。
+> **11/11 全绿**。0.13.0 代码候选为 `43afdbe`；干净树证据链为
+> `8bd3f4f`（Windows gate + UIA）→ `2355af5`（Windows numbers）→
+> `8e50749`（Linux / 性能 / 打包 / Web / 依赖），全部 `WORKTREE_DIRTY=0`。
+> 尚无 `v0.13.0` tag、crates.io 上传、GitHub Release 或 docs.rs 页面。
+> 本文件不是“已发布”声明。
 >
-> 发布前仍须在最终干净候选树上重跑门禁、12/12 打包、版本/MSRV/零 C/deny/
-> semver-checks、独立 registry consumer，并完成 tag 与 Release。当前
-> `docs/evidence/numbers.txt` 是 `HEAD=38f281a`、`WORKTREE_DIRTY=37` 的开发快照，
-> 不能当作最终发布证据。
+> 干净树上已重跑 Windows 严格门禁、Linux 15 步、性能、12/12 打包、Web release
+> 四 bundle、版本/MSRV/零 C/deny 与 semver-checks。发布前仍须完成
+> annotated tag、推送、crates.io 12/12、GitHub Release、独立 registry consumer
+> 与 docs.rs 验证。`docs/evidence/numbers.txt` 已绑定
+> `HEAD=8bd3f4f` / `WORKTREE_DIRTY=0`。
 
 0.13 的主题是 **Product Performance & Application Shell**。本版没有扩大平台范围，
 重点是把 0.12 已有的控件和渲染能力收成可解释的公开契约、可重复的性能门禁、
@@ -176,47 +179,43 @@ Toast、Table 等组件的已知边界见上节。Web 的 `web-editable-mirror` 
 | Windows M2 干净树 `de38732` | 2191 passed / 101 ignored / 269 targets；include-ignored 2292；Linux 2126 / 44 / 269 | 历史 M2 门禁，非 M4 最终树 |
 | Windows M3 干净树 `9c3435d`/相关候选 | 2269 passed / 101 ignored / 269 targets；include-ignored 2370 | M3 组件阶段 |
 | Linux M3 干净树 `894507f`（历史） | 2204 passed / 44 ignored / 269 targets；15/15 步 `EXIT_0`、`SKIP_COUNT=0` | M3 历史干净树证据 |
-| Linux 当前工作树 | 2230 passed / 44 ignored / 269 targets；15/15 步 `EXIT_0`、`SKIP_COUNT=0` | `HEAD=38f281a`、`WORKTREE_DIRTY=46`，仅开发快照 |
-| Windows 本机工作树 | 2305 passed / 101 ignored / 269 targets；include-ignored 2406；inventory 232/2397 | `HEAD=38f281a`，仅开发快照（numbers 生成时 `WORKTREE_DIRTY=37`） |
-| Windows 性能门禁（工作树） | 默认 9/9 PASS；1080p 帧 D3D11/Soft 各 60 帧 × 3 轮 Strict PASS；跨轮最大波动 1.84% / 1.38% | 当前本机 RTX 4060 Laptop；仅开发快照 |
-| Web release 四 bundle（工作树） | default 1,062,110 B；a11y 1,265,277 B；shaping 1,779,497 B；WebGL 1,133,851 B，全部在预算内 | 同次 release 构建并独立复查 |
-| crates.io 打包预检（工作树） | 12/12 crate 均可打包 | 未上传；仅开发快照 |
-| API 兼容性（工作树） | `cargo semver-checks` 对 `v0.12.0` exit 0，`no semver update required` | 0.x 的 0.12→0.13 被判为 major change；仅开发快照 |
-| 依赖策略（工作树） | `cargo deny --offline check`：advisories / bans / licenses / sources 全 OK | 在线 advisory 拉取被 GitHub 重置；使用本地缓存，仅开发快照 |
+| Linux 发布候选干净树 | 2230 passed / 44 ignored / 269 targets；15/15 步 `EXIT_0`、`SKIP_COUNT=0` | `HEAD=2355af5`、`WORKTREE_DIRTY=0` |
+| Windows 发布候选干净树 | 2305 passed / 101 ignored / 269 targets；include-ignored 2406；inventory 232/2397 | 代码候选 `43afdbe`；`numbers.txt` 绑定 `HEAD=8bd3f4f`、`WORKTREE_DIRTY=0` |
+| Windows 性能门禁（干净树） | 默认 9/9 PASS；1080p 帧 D3D11/Soft 各 60 帧 × 3 轮 Strict PASS；跨轮最大 spread 5.22% / 22.37%（阈值 100%） | 当前本机 RTX 4060 Laptop；`HEAD=8e50749`、`WORKTREE_DIRTY=0` |
+| Web release 四 bundle（干净树） | default 1,062,110 B；a11y 1,265,277 B；shaping 1,779,497 B；WebGL 1,133,851 B，全部在预算内 | 同次 release 构建并独立复查；`HEAD=8e50749` |
+| crates.io 打包预检（干净树） | 12/12 crate 均可打包 | 未上传；`HEAD=8e50749` |
+| API 兼容性（干净树） | `cargo semver-checks` 对 `v0.12.0` exit 0，`no semver update required` | 0.x 的 0.12→0.13 被判为 major change；`HEAD=8e50749` |
+| 依赖策略（干净树） | `cargo deny check`：advisories / bans / licenses / sources 全 OK | GitHub 443 不可达时通过本地 `cargo-audit` 缓存镜像完成（`c12b32d`，2026-12-08 09:22 +0100） |
 | Web 跨浏览器出货路径（工作树） | Firefox 159.0 / WebKit 27.2 执行完成；`PASS (NON-RELEASE)`，`releasePass=false` | 唯一跳过 Playwright 无法模拟的 `fullscreen.no-gesture`；WebKit 非 Safari/macOS |
 | Workbench Web 复测（工作树） | 真实 Chrome 单窗口、表格、Ctrl+K 与 ARIA PASS | wasm32 debug，NON-RELEASE |
 | Win32 UIA 原生弹层 | 9/9 PASS | 当前本机真实窗口 smoke |
 | GitHub CI `81bdd93` | 11/11 success | 含 Windows gate（`-SkipGpu`）、Linux Xvfb、Workbench、Web ARIA、packaging、deny、semver |
 
 关键证据：
-[Windows 本机严格门禁](evidence/gate-38f281a-web-a11y-2026-12-08.log)、
+[Windows 本机严格门禁](evidence/gate-43afdbe-web-a11y-2026-12-08.log)、
 [Win32 UIA](evidence/a11y-smoke-2026-12-08.log)、
-[Linux 15 步](evidence/cross-platform/linux-verify-2026-12-08-0.13-quality.log)、
+[Linux 15 步](evidence/cross-platform/linux-verify-2026-12-08.log)、
 [CI `81bdd93`](evidence/ci-81bdd93-2026-12-08.log)、
-[性能门禁](evidence/performance/perf-gate-2026-12-08-0.13-quality.log)、
-[1080p 三轮](evidence/performance/perf-frame-1080p-2026-12-08-0.13-quality-3rounds.log)、
-[Web release 体积](evidence/wasm-budgets-2026-12-08-0.13-quality.log)、
-[12/12 打包预检](evidence/packaging-0.13-quality-2026-12-08.log)、
-[semver-checks](evidence/semver-checks-v0.12.0-2026-12-08-0.13-quality.log)、
-[cargo-deny](evidence/cargo-deny-2026-12-08-0.13-quality.log)、
+[性能门禁](evidence/performance/perf-gate-2026-12-08-0.13-release.log)、
+[1080p 三轮](evidence/performance/perf-frame-1080p-2026-12-08-0.13-release.log)、
+[Web release 体积](evidence/wasm-budgets-2026-12-08-0.13-release.log)、
+[12/12 打包预检](evidence/packaging-0.13-release-2026-12-08.log)、
+[semver-checks](evidence/semver-checks-v0.12.0-2026-12-08-0.13-release.log)、
+[cargo-deny](evidence/cargo-deny-online-mirror-2026-12-08-0.13-release.log)、
 [跨浏览器](evidence/cross-platform/web-cross-browser-2026-12-08-0.13-quality.log)、
 [Workbench Web](evidence/cross-platform/workbench-web-smoke-2026-12-08-0.13-quality.log)、
 [测试清单](evidence/test-inventory.txt)、
 [当前数字快照](evidence/numbers.txt)。
 
 托管 Windows runner 没有硬件 GPU，CI 的 Windows gate 使用 `-SkipGpu`；本机严格门禁
-`gate.ps1 -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）输出 `GATE OK`，但绑定在
-`HEAD=38f281a` 的未提交工作树上，发布前必须在新候选树重跑。
+`gate.ps1 -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）在干净候选 `43afdbe` 上输出
+`GATE OK`，`WORKTREE_DIRTY=0`。
 
 ## 发布前仍缺
 
-- 在最终干净候选树上重跑 Windows 严格 gate、Linux 15 步、完整 Web smoke、性能
-  门禁与 12/12 打包；把证据绑定到唯一代码候选。
-- 复核版本一致性、MSRV `1.92`、零 C 依赖、`cargo deny` 与对 `v0.12.0` 的
-  semver-checks；从 registry 构建独立 consumer。
-- 完成 docs.rs 12/12、annotated tag `v0.13.0`、GitHub Release 与发布后验证。
-- 清除或明确处置当前工作树中未提交的非文档改动；准备独立的证据提交 B，确保
-  tag 不指向脏树。
+- 创建并推送 annotated tag `v0.13.0`（指向最终 docs 证据提交），等待 main/tag CI 全绿。
+- 按 [CRATES_IO.md](CRATES_IO.md) 依次上传 12/12 crate；创建 GitHub Release。
+- 从 registry 构建独立 consumer，验证 docs.rs 12/12 页面可用。
 - 完成剩余手工验收：Win32 真实输入法候选窗、物理跨显示器 DPI；X11 真实
   WM/EWMH 装饰与多显示器时序；真人读屏器主观走查；`multi_window` 人工外观走查。
 

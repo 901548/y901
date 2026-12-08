@@ -1,0 +1,23 @@
+# Y901 0.13.0 release evidence
+# 2026-12-08 Asia/Shanghai
+# HEAD: 
+8e50749375cb5b8b245beb5223244f95da9ed5f3
+# Worktree: clean at start (WORKTREE_DIRTY=0)
+# Command: 
+scripts/check-packaging.ps1
+# Result: PASS
+
+[pkg] ok   y901-core            files=8    34.8KiB (compressed 13.0KiB)
+[pkg] ok   y901-ui              files=85   1.3MiB (compressed 336.8KiB)
+[pkg] ok   y901-render          files=66   767.9KiB (compressed 227.9KiB)
+[pkg] ok   y901-a11y            files=10   173.0KiB (compressed 50.5KiB)
+[pkg] ok   y901-widgets         files=115  1.9MiB (compressed 475.0KiB)
+[pkg] ok   y901-runtime         files=19   370.5KiB (compressed 100.7KiB)
+[pkg] ok   y901-extras          files=19   197.3KiB (compressed 61.0KiB)
+[pkg] ok   y901-backend-win32   files=49   1.3MiB (compressed 348.4KiB)
+[pkg] ok   y901-backend-x11     files=34   1.1MiB (compressed 291.1KiB)
+[pkg] ok   y901-backend-web     files=18   568.1KiB (compressed 154.3KiB)
+[pkg] ok   y901-shell           files=58   494.7KiB (compressed 132.5KiB)
+[pkg] ok   y901                 files=7    78.4KiB (compressed 25.9KiB)
+
+[pkg] 全部 12 个 crate 均可打包

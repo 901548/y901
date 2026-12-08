@@ -1,16 +1,15 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0–M4 的功能与参考应用自动/本机可执行验收已完成，0.13.0 进入**发布准备**
-> （2026-12-08）。M4 参考应用提交为 `0c7c97f`，CommandPalette Web ARIA
-> 修复为 `34213a9`，Win32 标题栏修复为 `81bdd93`；`81bdd93` 的 main CI
-> `47995000432` **11/11 全绿**。当前 HEAD `38f281a` 只追加文档记录，
+> 状态：M0–M4 的功能与参考应用自动/本机可执行验收已完成，0.13.0 干净树发布
+> 证据已齐（2026-12-08）。代码候选为 `43afdbe`；Windows 门禁/数字、Linux、
+> 性能、打包、Web 预算、semver-checks 与在线 advisory 检查分别绑定
+> `43afdbe` / `8bd3f4f` / `2355af5` / `8e50749`，全部 `WORKTREE_DIRTY=0`。
 > 工作区版本为 `0.13.0`、MSRV 为 Rust `1.92`。
 > Windows 三窗口视觉/交互走查已完成（截图 + 合成输入，修掉 Win32 标题栏空白）；
 > 真实输入法/物理跨显示器/真人读屏仍为手工项。**尚未打 `v0.13.0` tag、
 > 尚未上传 crates.io / docs.rs / GitHub Release。**
-> 除本发布文档改动外，当前工作树还保留一处未提交的
-> `crates/y901-widgets/src/table.rs` 组件实验；它不在发布文档写集内，发布前必须
-> 决定纳入并补证据，或清理后再生成最终候选。
+> `crates/y901-widgets/src/table.rs` 组件改动已纳入代码候选并通过上述干净树门禁；
+> 当前不再有未决的代码实验。
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**

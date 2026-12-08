@@ -1,0 +1,126 @@
+# Y901 0.13.0 release evidence
+# 2026-12-08 Asia/Shanghai
+# HEAD: 
+8e50749375cb5b8b245beb5223244f95da9ed5f3
+# Worktree: clean at start (WORKTREE_DIRTY=0)
+# Command: 
+cargo deny check (online; canonical advisory URL served from local cache)
+# Note: github.com:443 was unreachable at run time; git url.insteadOf mapped the canonical RustSec URL to C:\Users\Lenovo\.cargo\advisory-db at commit c12b32d (2026-12-08 09:22:59 +0100), refreshed by cargo-audit in the same gate run. No advisory data was fabricated or skipped.
+# Result: PASS
+
+warning[yanked]: detected yanked crate (try `cargo update -p pin-project-lite`)
+   ┌─ F:\Y901/Cargo.lock:78:1
+   │
+78 │ pin-project-lite 0.2.17 registry+https://github.com/rust-lang/crates.io-index
+   │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ yanked version
+   │
+   ├ pin-project-lite v0.2.17
+     ├── async-broadcast v0.7.2
+     │   └── zbus v5.19.0
+     │       ├── accesskit_unix v0.24.1
+     │       │   └── y901-a11y v0.13.0
+     │       │       ├── y901 v0.13.0
+     │       │       ├── y901-backend-web v0.13.0
+     │       │       │   ├── y901 v0.13.0 (*)
+     │       │       │   └── y901-shell v0.13.0
+     │       │       │       └── y901 v0.13.0 (*)
+     │       │       ├── y901-backend-win32 v0.13.0
+     │       │       │   ├── y901 v0.13.0 (*)
+     │       │       │   └── y901-shell v0.13.0 (*)
+     │       │       ├── y901-backend-x11 v0.13.0
+     │       │       │   ├── y901 v0.13.0 (*)
+     │       │       │   └── y901-shell v0.13.0 (*)
+     │       │       └── (dev) y901-widgets v0.13.0
+     │       │           ├── y901 v0.13.0 (*)
+     │       │           ├── (dev) y901-backend-win32 v0.13.0 (*)
+     │       │           ├── (dev) y901-extras v0.13.0
+     │       │           │   └── y901 v0.13.0 (*)
+     │       │           ├── (dev) y901-runtime v0.13.0
+     │       │           │   ├── y901 v0.13.0 (*)
+     │       │           │   ├── y901-backend-web v0.13.0 (*)
+     │       │           │   ├── y901-backend-win32 v0.13.0 (*)
+     │       │           │   ├── y901-backend-x11 v0.13.0 (*)
+     │       │           │   └── y901-shell v0.13.0 (*)
+     │       │           └── y901-shell v0.13.0 (*)
+     │       ├── atspi-common v0.13.0
+     │       │   ├── accesskit_atspi_common v0.21.1
+     │       │   │   └── accesskit_unix v0.24.1 (*)
+     │       │   ├── atspi v0.29.0
+     │       │   │   └── accesskit_unix v0.24.1 (*)
+     │       │   └── atspi-proxies v0.13.0
+     │       │       └── atspi v0.29.0 (*)
+     │       └── atspi-proxies v0.13.0 (*)
+     ├── async-channel v2.5.0
+     │   ├── accesskit_unix v0.24.1 (*)
+     │   ├── async-process v2.5.0
+     │   │   └── zbus v5.19.0 (*)
+     │   └── blocking v1.7.0
+     │       ├── async-process v2.5.0 (*)
+     │       └── zbus v5.19.0 (*)
+     ├── async-executor v1.14.1
+     │   ├── accesskit_unix v0.24.1 (*)
+     │   └── zbus v5.19.0 (*)
+     ├── async-lock v3.5.0
+     │   ├── async-process v2.5.0 (*)
+     │   ├── async-signal v0.2.14
+     │   │   └── async-process v2.5.0 (*)
+     │   └── zbus v5.19.0 (*)
+     ├── event-listener v5.4.2
+     │   ├── async-broadcast v0.7.2 (*)
+     │   ├── async-lock v3.5.0 (*)
+     │   ├── async-process v2.5.0 (*)
+     │   ├── event-listener-strategy v0.5.4
+     │   │   ├── async-broadcast v0.7.2 (*)
+     │   │   ├── async-channel v2.5.0 (*)
+     │   │   └── async-lock v3.5.0 (*)
+     │   └── zbus v5.19.0 (*)
+     ├── event-listener-strategy v0.5.4 (*)
+     ├── futures-lite v2.6.1
+     │   ├── accesskit_unix v0.24.1 (*)
+     │   ├── async-executor v1.14.1 (*)
+     │   ├── async-io v2.6.0
+     │   │   ├── async-process v2.5.0 (*)
+     │   │   ├── async-signal v0.2.14 (*)
+     │   │   └── zbus v5.19.0 (*)
+     │   ├── async-process v2.5.0 (*)
+     │   ├── blocking v1.7.0 (*)
+     │   └── zbus v5.19.0 (*)
+     ├── futures-util v0.3.34
+     │   ├── accesskit_unix v0.24.1 (*)
+     │   └── js-sys v0.3.106
+     │       └── web-time v1.1.0
+     │           ├── y901-runtime v0.13.0 (*)
+     │           ├── (dev) y901-shell v0.13.0 (*)
+     │           ├── y901-ui v0.13.0
+     │           │   ├── y901 v0.13.0 (*)
+     │           │   ├── y901-a11y v0.13.0 (*)
+     │           │   ├── y901-backend-web v0.13.0 (*)
+     │           │   ├── y901-backend-win32 v0.13.0 (*)
+     │           │   ├── y901-backend-x11 v0.13.0 (*)
+     │           │   ├── y901-extras v0.13.0 (*)
+     │           │   ├── y901-render v0.13.0
+     │           │   │   ├── y901 v0.13.0 (*)
+     │           │   │   ├── y901-backend-web v0.13.0 (*)
+     │           │   │   ├── y901-backend-win32 v0.13.0 (*)
+     │           │   │   ├── y901-backend-x11 v0.13.0 (*)
+     │           │   │   ├── (dev) y901-extras v0.13.0 (*)
+     │           │   │   ├── y901-shell v0.13.0 (*)
+     │           │   │   └── y901-widgets v0.13.0 (*)
+     │           │   ├── y901-runtime v0.13.0 (*)
+     │           │   ├── y901-shell v0.13.0 (*)
+     │           │   └── y901-widgets v0.13.0 (*)
+     │           └── y901-widgets v0.13.0 (*)
+     ├── ordered-stream v0.2.0
+     │   └── zbus v5.19.0 (*)
+     ├── polling v3.11.0
+     │   └── async-io v2.6.0 (*)
+     └── tracing v0.1.44
+         └── zbus v5.19.0 (*)
+
+warning[advisory-not-detected]: advisory was not encountered
+   ┌─ F:\Y901\deny.toml:29:6
+   │
+29 │     "RUSTSEC-2017-0008",
+   │      ━━━━━━━━━━━━━━━━━ no crate matched advisory criteria
+
+advisories ok, bans ok, licenses ok, sources ok

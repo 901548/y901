@@ -227,8 +227,9 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
 
 > 上面 `cargo test` 那行的数字由 `scripts/sync-doc-numbers.ps1` 生成并校验，**不要手改**；
-> 当前值是 `docs/evidence/numbers.txt` 的开发快照（`HEAD=38f281a`、`WORKTREE_DIRTY=37`），
-> **不是干净树发布证据**。发布前必须在最终干净候选树上重跑并重新生成。
+> 当前值绑定 0.13.0 发布候选的干净树证据（`numbers.txt` 记录 `HEAD=8bd3f4f`、
+> `WORKTREE_DIRTY=0`；代码候选为 `43afdbe`）。发布前仍须完成 annotated tag、
+> crates.io 上传与 docs.rs/consumer 验证。
 
 ## 文档
 

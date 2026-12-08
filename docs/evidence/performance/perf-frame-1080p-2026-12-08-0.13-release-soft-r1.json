@@ -1,0 +1,667 @@
+{
+  "schemaVersion": 2,
+  "backend": "soft",
+  "width": 1920,
+  "height": 1080,
+  "frames": 60,
+  "warmup": 10,
+  "measurement": {
+    "clock": "std::time::Instant",
+    "percentile": "nearest-rank",
+    "stageUnit": "us",
+    "windowMode": "fullscreen_fallback",
+    "fixedViewport": "Y901_TEST_DPI_SCALE=1.0 + 1920x1080 DIP"
+  },
+  "allocations": {
+    "status": "unavailable",
+    "reason": "计时进程不安装计数分配器：仓库现有计数分配器是独立测试二进制（y901-ui perf_alloc / y901-widgets text_perf_audit），其固定开销会污染阶段样本；本字段不把不可用写成 0"
+  },
+  "coldStart": {
+    "instanceDrawn": 0,
+    "atlasUploadBytes": 0,
+    "damagedPixels": 2073600,
+    "presentBlockingMeasured": true,
+    "wallUs": 7477.1,
+    "upload": {
+      "status": "unavailable",
+      "reason": "冷启动帧未经过 upload 阶段"
+    }
+  },
+  "scenarios": {
+    "full_refresh": {
+      "frames": 60,
+      "inputDirty": {
+        "fullFrames": 60,
+        "rectCount": {
+          "samples": 60,
+          "min": 1.0,
+          "median": 1.0,
+          "p95": 1.0,
+          "p99": 1.0,
+          "max": 1.0
+        },
+        "areaPx": {
+          "samples": 60,
+          "min": 2073600.0,
+          "median": 2073600.0,
+          "p95": 2073600.0,
+          "p99": 2073600.0,
+          "max": 2073600.0
+        }
+      },
+      "backendDirty": {
+        "damagedPixels": {
+          "samples": 60,
+          "min": 2073600.0,
+          "median": 2073600.0,
+          "p95": 2073600.0,
+          "p99": 2073600.0,
+          "max": 2073600.0
+        },
+        "fullViewportFrames": 60,
+        "areaRatio": {
+          "samples": 60,
+          "min": 1.0,
+          "median": 1.0,
+          "p95": 1.0,
+          "p99": 1.0,
+          "max": 1.0
+        }
+      },
+      "wallUs": {
+        "samples": 60,
+        "min": 4059.4,
+        "median": 4555.4,
+        "p95": 6303.7,
+        "p99": 8278.2,
+        "max": 8278.2,
+        "backendStageSumLeWall": true
+      },
+      "stages": {
+        "event_dispatch": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "layout": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "after_frame": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "render_prepare": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 177.3,
+          "median": 256.5,
+          "p95": 498.0,
+          "p99": 638.2,
+          "max": 638.2,
+          "framesWithoutSample": 0
+        },
+        "command_gen": {
+          "status": "unavailable",
+          "reason": "软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）"
+        },
+        "cpu_raster": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 3411.9,
+          "median": 3651.5,
+          "p95": 4521.3,
+          "p99": 6765.2,
+          "max": 6765.2,
+          "framesWithoutSample": 0
+        },
+        "upload": {
+          "status": "unavailable",
+          "reason": "本帧未经过该阶段"
+        },
+        "backend_submit": {
+          "status": "not_applicable",
+          "reason": "CPU 后端没有独立的 GPU 提交阶段"
+        },
+        "pixel_convert": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "image_alloc": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "pixel_copy": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "canvas_blit": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "present_blocking": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 310.2,
+          "median": 608.4,
+          "p95": 1661.1,
+          "p99": 2668.5,
+          "max": 2668.5,
+          "framesWithoutSample": 0
+        },
+        "after_present": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "gpu_execute": {
+          "status": "not_applicable",
+          "reason": "CPU 光栅化后端没有 GPU 执行阶段"
+        },
+        "compositor": {
+          "status": "unavailable",
+          "reason": "DWM 合成在 GDI blit 返回后异步发生，无完成回执"
+        },
+        "total_frame": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"
+        }
+      },
+      "counters": {
+        "dirty_rect_count": {
+          "samples": 60,
+          "min": 1.0,
+          "median": 1.0,
+          "p95": 1.0,
+          "p99": 1.0,
+          "max": 1.0
+        },
+        "damaged_pixels": {
+          "samples": 60,
+          "min": 2073600.0,
+          "median": 2073600.0,
+          "p95": 2073600.0,
+          "p99": 2073600.0,
+          "max": 2073600.0
+        },
+        "instance_pushed": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "instance_drawn": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "batch_count": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "atlas_upload_bytes": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "flags": {
+          "frame_skipped_frames": 0,
+          "occluded_frames": 0
+        }
+      },
+      "present": {
+        "presentedFrames": 60,
+        "skippedFrames": 0,
+        "blocking": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 310.2,
+          "median": 608.4,
+          "p95": 1661.1,
+          "p99": 2668.5,
+          "max": 2668.5,
+          "framesWithoutSample": 0
+        },
+        "compositor": {
+          "status": "unavailable",
+          "reason": "DWM 合成在 GDI blit 返回后异步发生，无完成回执"
+        }
+      },
+      "receipt": {
+        "firstFrameInstanceDrawn": 0,
+        "firstFrameAtlasUploadBytes": 0,
+        "firstFrameDamagedPixels": 2073600,
+        "firstFramePresentBlockingMeasured": true,
+        "totalInstanceDrawn": 0
+      }
+    },
+    "partial_dirty": {
+      "frames": 60,
+      "inputDirty": {
+        "fullFrames": 0,
+        "rectCount": {
+          "samples": 60,
+          "min": 1.0,
+          "median": 1.0,
+          "p95": 1.0,
+          "p99": 1.0,
+          "max": 1.0
+        },
+        "areaPx": {
+          "samples": 60,
+          "min": 19119.0,
+          "median": 19119.0,
+          "p95": 19119.0,
+          "p99": 19119.0,
+          "max": 19119.0
+        }
+      },
+      "backendDirty": {
+        "damagedPixels": {
+          "samples": 60,
+          "min": 19220.0,
+          "median": 19220.0,
+          "p95": 19375.0,
+          "p99": 19375.0,
+          "max": 19375.0
+        },
+        "fullViewportFrames": 0,
+        "areaRatio": {
+          "samples": 60,
+          "min": 0.009,
+          "median": 0.009,
+          "p95": 0.009,
+          "p99": 0.009,
+          "max": 0.009
+        }
+      },
+      "wallUs": {
+        "samples": 60,
+        "min": 49.1,
+        "median": 50.8,
+        "p95": 56.6,
+        "p99": 77.1,
+        "max": 77.1,
+        "backendStageSumLeWall": true
+      },
+      "stages": {
+        "event_dispatch": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "layout": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "after_frame": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "render_prepare": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 2.7,
+          "median": 3.45,
+          "p95": 4.5,
+          "p99": 9.3,
+          "max": 9.3,
+          "framesWithoutSample": 0
+        },
+        "command_gen": {
+          "status": "unavailable",
+          "reason": "软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）"
+        },
+        "cpu_raster": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 27.1,
+          "median": 28.4,
+          "p95": 30.0,
+          "p99": 30.8,
+          "max": 30.8,
+          "framesWithoutSample": 0
+        },
+        "upload": {
+          "status": "unavailable",
+          "reason": "本帧未经过该阶段"
+        },
+        "backend_submit": {
+          "status": "not_applicable",
+          "reason": "CPU 后端没有独立的 GPU 提交阶段"
+        },
+        "pixel_convert": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "image_alloc": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "pixel_copy": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "canvas_blit": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "present_blocking": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 18.2,
+          "median": 18.6,
+          "p95": 19.9,
+          "p99": 45.6,
+          "max": 45.6,
+          "framesWithoutSample": 0
+        },
+        "after_present": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "gpu_execute": {
+          "status": "not_applicable",
+          "reason": "CPU 光栅化后端没有 GPU 执行阶段"
+        },
+        "compositor": {
+          "status": "unavailable",
+          "reason": "DWM 合成在 GDI blit 返回后异步发生，无完成回执"
+        },
+        "total_frame": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"
+        }
+      },
+      "counters": {
+        "dirty_rect_count": {
+          "samples": 60,
+          "min": 1.0,
+          "median": 1.0,
+          "p95": 1.0,
+          "p99": 1.0,
+          "max": 1.0
+        },
+        "damaged_pixels": {
+          "samples": 60,
+          "min": 19220.0,
+          "median": 19220.0,
+          "p95": 19375.0,
+          "p99": 19375.0,
+          "max": 19375.0
+        },
+        "instance_pushed": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "instance_drawn": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "batch_count": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "atlas_upload_bytes": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "flags": {
+          "frame_skipped_frames": 0,
+          "occluded_frames": 0
+        }
+      },
+      "present": {
+        "presentedFrames": 60,
+        "skippedFrames": 0,
+        "blocking": {
+          "status": "measured",
+          "unit": "us",
+          "samples": 60,
+          "min": 18.2,
+          "median": 18.6,
+          "p95": 19.9,
+          "p99": 45.6,
+          "max": 45.6,
+          "framesWithoutSample": 0
+        },
+        "compositor": {
+          "status": "unavailable",
+          "reason": "DWM 合成在 GDI blit 返回后异步发生，无完成回执"
+        }
+      },
+      "receipt": {
+        "firstFrameInstanceDrawn": 0,
+        "firstFrameAtlasUploadBytes": 0,
+        "firstFrameDamagedPixels": 19375,
+        "firstFramePresentBlockingMeasured": true,
+        "totalInstanceDrawn": 0
+      }
+    },
+    "static_frame": {
+      "frames": 60,
+      "inputDirty": {
+        "fullFrames": 0,
+        "rectCount": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "areaPx": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        }
+      },
+      "backendDirty": {
+        "damagedPixels": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "fullViewportFrames": 0,
+        "areaRatio": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        }
+      },
+      "wallUs": {
+        "samples": 60,
+        "min": 0.0,
+        "median": 0.1,
+        "p95": 0.1,
+        "p99": 0.1,
+        "max": 0.1,
+        "backendStageSumLeWall": true
+      },
+      "stages": {
+        "event_dispatch": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "layout": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "after_frame": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "render_prepare": {
+          "status": "unavailable",
+          "reason": "本帧未经过该阶段"
+        },
+        "command_gen": {
+          "status": "unavailable",
+          "reason": "软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）"
+        },
+        "cpu_raster": {
+          "status": "unavailable",
+          "reason": "本帧未经过该阶段"
+        },
+        "upload": {
+          "status": "unavailable",
+          "reason": "本帧未经过该阶段"
+        },
+        "backend_submit": {
+          "status": "not_applicable",
+          "reason": "CPU 后端没有独立的 GPU 提交阶段"
+        },
+        "pixel_convert": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "image_alloc": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "pixel_copy": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "canvas_blit": {
+          "status": "not_applicable",
+          "reason": "该阶段只在 Web 后端存在"
+        },
+        "present_blocking": {
+          "status": "unavailable",
+          "reason": "本帧未经过该阶段"
+        },
+        "after_present": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，不经过 Runtime 调度"
+        },
+        "gpu_execute": {
+          "status": "not_applicable",
+          "reason": "CPU 光栅化后端没有 GPU 执行阶段"
+        },
+        "compositor": {
+          "status": "unavailable",
+          "reason": "DWM 合成在 GDI blit 返回后异步发生，无完成回执"
+        },
+        "total_frame": {
+          "status": "unavailable",
+          "reason": "基准直接调用 WindowBackend::render，未经过 Runtime 的 total_frame 打点；请读 wall_us"
+        }
+      },
+      "counters": {
+        "dirty_rect_count": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "damaged_pixels": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "instance_pushed": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "instance_drawn": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "batch_count": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "atlas_upload_bytes": {
+          "samples": 60,
+          "min": 0.0,
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "flags": {
+          "frame_skipped_frames": 60,
+          "occluded_frames": 0
+        }
+      },
+      "present": {
+        "presentedFrames": 0,
+        "skippedFrames": 60,
+        "blocking": {
+          "status": "unavailable",
+          "reason": "本帧未经过该阶段"
+        },
+        "compositor": {
+          "status": "unavailable",
+          "reason": "DWM 合成在 GDI blit 返回后异步发生，无完成回执"
+        }
+      },
+      "receipt": {
+        "firstFrameInstanceDrawn": 0,
+        "firstFrameAtlasUploadBytes": 0,
+        "firstFrameDamagedPixels": 0,
+        "firstFramePresentBlockingMeasured": false,
+        "totalInstanceDrawn": 0
+      }
+    }
+  }
+}
