@@ -1,0 +1,163 @@
+# GitHub Actions run 47985615631 — 2026-12-08 (Asia/Shanghai)
+# Commit: 34213a9525b753cf1f24700036c5c3caf45cc857
+# Title: fix(a11y): nest command palette options under listbox
+# Result: success (11/11 jobs)
+# URL: https://github.com/901548/y901/actions/runs/47985615631
+# Note: Windows gate uses -SkipGpu on the hosted runner (SKIP GPU: 10 tests);
+#       local hardware-GPU evidence remains GATE OK.
+
+## gh run view
+
+✓ main CI · 47985615631
+Triggered via push about 12 minutes ago
+
+JOBS
+✓ wasm shaping bundle (web-build + independent budget) in 1m14s (ID 147205214557)
+✓ accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi) in 21s (ID 147205214807)
+✓ text shaping (rustybuzz + bidi + clusters) in 45s (ID 147205214828)
+✓ web ARIA mirror (wasm32 + a11y feature) in 28s (ID 147205214835)
+✓ cargo-deny (advisories / licenses / bans / sources) in 14s (ID 147205214865)
+✓ semver guard (breaking `!` commits require minor/major bump) in 7s (ID 147205214927)
+✓ Linux Xvfb (X11 backend + cross-platform crates) in 2m36s (ID 147205214952)
+✓ accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia) in 44s (ID 147205214961)
+✓ cargo package (12 crates, no publish) in 36s (ID 147205214987)
+✓ cargo-semver-checks (public API vs latest tag) in 2m11s (ID 147205215014)
+✓ Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit) in 10m57s (ID 147205215086)
+
+ANNOTATIONS
+- gate: 仅 GPU SKIP，结论 GATE NOT RELEASABLE (SKIP GPU: 10 tests)；CI 判定成功但不可发布
+Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit): .github#693
+
+
+For more information about a job, try: gh run view --job=<job-id>
+View this run on GitHub: https://github.com/901548/y901/actions/runs/47985615631
+
+## job/step summary
+
+status=completed conclusion=success headSha=34213a9525b753cf1f24700036c5c3caf45cc857
+[success] wasm shaping bundle (web-build + independent budget)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install Rust 1.92 + wasm32 target
+  [success] Run Swatinem/rust-cache@v2
+  [success] Install wasm-bindgen CLI 0.2.129
+  [success] Build www/pkg-shaping and check bundle budget
+  [success] Independently re-check bundle budgets
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install Rust 1.92
+  [success] Run Swatinem/rust-cache@v2
+  [success] cargo test -p y901-a11y
+  [success] zero-C guard
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] text shaping (rustybuzz + bidi + clusters)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install shaping test fonts
+  [success] Install Rust 1.92
+  [success] Run Swatinem/rust-cache@v2
+  [success] cargo test -p y901-render --features shaping
+  [success] shaped RichText / Label widgets
+  [success] zero-C guard under shaping feature
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] web ARIA mirror (wasm32 + a11y feature)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install Rust 1.92 + wasm32 target
+  [success] Run Swatinem/rust-cache@v2
+  [success] cargo check -p y901-backend-web --features a11y
+  [success] cargo check -p y901-backend-web (default features)
+  [success] cargo test -p y901-a11y
+  [success] cargo check -p y901-shell --features a11y (wasm32)
+  [success] cargo check -p y901 (facade, wasm32)
+  [success] cargo check -p y901 (facade + a11y, wasm32)
+  [success] cargo check -p y901 --features terminal (wasm32)
+  [success] default facade has no terminal or PTY dependency
+  [success] terminal extension remains opt-in
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] cargo-deny (advisories / licenses / bans / sources)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install cargo-deny 0.21.0
+  [success] cargo deny check
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] semver guard (breaking `!` commits require minor/major bump)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] check-semver-bump.ps1
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] Linux Xvfb (X11 backend + cross-platform crates)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install X11 test deps
+  [success] Install Rust 1.92
+  [success] Run Swatinem/rust-cache@v2
+  [success] linux-verify.sh
+  [success] Reference app workbench (Linux host)
+  [success] Developer kit template (native + wasm)
+  [skipped] Upload log on failure
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install Rust 1.92
+  [success] Run Swatinem/rust-cache@v2
+  [success] cargo test -p y901-a11y
+  [success] zero-C guard
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] cargo package (12 crates, no publish)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install Rust 1.92
+  [success] Run Swatinem/rust-cache@v2
+  [success] check-packaging.ps1
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] cargo-semver-checks (public API vs latest tag)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install Rust 1.92
+  [success] Run Swatinem/rust-cache@v2
+  [success] Install cargo-semver-checks 0.49.0
+  [success] cargo semver-checks
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+[success] Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit)
+  [success] Set up job
+  [success] Run actions/checkout@v7
+  [success] Install Rust 1.92
+  [success] Run Swatinem/rust-cache@v2
+  [success] Install cargo-audit
+  [success] Install wasm-bindgen CLI 0.2.129 (workspace)
+  [success] Save wasm-bindgen 0.2.129 for workspace smoke
+  [success] Install wasm-bindgen CLI 0.2.130 (developer template)
+  [success] Save wasm-bindgen 0.2.130 for template smoke
+  [success] Fetch developer-template dependencies
+  [success] Fetch wasm dependencies for web smoke
+  [success] gate.ps1
+  [success] Windows shaping feature (build + unit tests + clippy)
+  [success] Developer kit template (native + wasm)
+  [skipped] Upload logs on failure
+  [success] Post Run Swatinem/rust-cache@v2
+  [success] Post Run actions/checkout@v7
+  [success] Complete job
+
+RESULT: SUCCESS

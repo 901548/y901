@@ -14,7 +14,7 @@
 - **测试记录（0.13 M2 干净树候选，历史）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
 - **测试记录（0.13 M4 工作树，当前）**: Windows `passed=2286` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2387` / `failed=0`；较 M2 净增 95 条（M3 78 + M4 16 + CommandPalette ARIA 1）。Windows 计数来自 `HEAD=7f0679b` 的未提交工作树，不是干净树发布证据；Linux 最新全量仍为 0.13 M3 干净树 `894507f`：`passed=2204` / `ignored=44` / `targets=269`，15/15 步全 `EXIT_0`、`SKIP_COUNT=0`。
 - **M3 产品组件（2026-12-08，候选 `9c3435d`，历史）**: `CommandPalette`、`ToastQueue`、`DatePicker` 和可编辑 `Table` 已加入 `y901-widgets`，并从根级与 `y901::prelude` 导出；综合示例 `cargo run -p y901-shell --example product_components` 实际串联四者。聚焦测试：CommandPalette 15、Toast 18、DatePicker 23、Table 60 全通过。DatePicker 改为按需 Tick；Toast 空队列不再拦截底层点击。M3 的 Web 复测已由 M4 轮完整 Web smoke 补做；已知边界见下方“续一百六十八”。
-- **M4 参考应用（2026-12-08，已推送）**: 新增独立工程 `examples/workbench`，只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口降级，组合 CommandPalette/Table/Toast/DatePicker。独立 manifest 上 `fmt`、9/9 单测、`clippy -D warnings` 与 wasm32 `cargo check` 通过；Linux Xvfb 三个真实 X11 窗口启动通过，Workbench Web smoke 与完整 Web smoke 均 PASS，workbench 已接入 `gate.ps1` / CI。最终提交 `0c7c97f`，main CI `47978202142` **12/12 全绿**（Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy），证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。Windows 三窗口纯视觉人工走查仍是剩余手工项；不打 tag、不发布 0.13。<!-- counts-exempt -->
+- **M4 参考应用（2026-12-08，已推送）**: 新增独立工程 `examples/workbench`，只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口降级，组合 CommandPalette/Table/Toast/DatePicker。独立 manifest 上 `fmt`、9/9 单测、`clippy -D warnings` 与 wasm32 `cargo check` 通过；Linux Xvfb 三个真实 X11 窗口启动通过，Workbench Web smoke 与完整 Web smoke 均 PASS，workbench 已接入 `gate.ps1` / CI。最终提交 `0c7c97f`，main CI `47978202142` **11/11 全绿**（Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy），证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。Windows 三窗口纯视觉人工走查仍是剩余手工项；不打 tag、不发布 0.13。<!-- counts-exempt -->
 - **inventory**: **232 binaries / 2378 tests**（sum=2378 == listed=2378）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
@@ -24,13 +24,30 @@
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-08）**: 0.13 M0–M3 已完成、提交并推送（M3 最终
-  `6a65d1d`，CI `47964110529` 全绿）。M4 参考应用与审查修复已在工作树完成
+  `6a65d1d`，CI `47964110529` 全绿）。M4 参考应用与审查修复已完成并推送，
   本机验收：Windows 2286/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
   完整 Web smoke（WebGL wasm 1,133,829 B）全部通过，workbench 已接入
-  gate/CI。M4 已推送（`0c7c97f`），main CI `47978202142` 12/12 全绿；
+  gate/CI。M4 已推送（`0c7c97f`），main CI `47978202142` 11/11 全绿；
+  CommandPalette Web ARIA 修复已推送（`34213a9`），CI `47985615631` 11/11 全绿；
   下一步进入 0.13 发布准备时仍需完成 Windows 三窗口纯视觉人工走查，并保留
   真实输入法/物理跨显示器与真人读屏为手工项。跨窗口拖放仍只有平台级载荷语义。
   0.12 M5 Web 实验项保持默认关闭，不作为 0.13 主线承诺。
+
+## 2026-12-08（续一百七十一）：CommandPalette ARIA 修复 CI 通过
+
+- **提交与 CI**：ARIA 层级修复提交 `34213a9`（`fix(a11y): nest command
+  palette options under listbox`）已推送；main CI `47985615631` **11/11 job
+  全绿**。`web ARIA mirror` job 覆盖 wasm32 + `a11y` 检查，Windows gate
+  覆盖新增单测、严格 Web smoke 与 workbench DOM 断言，Linux job 的
+  workbench 步骤通过。证据
+  [ci-34213a9-2026-12-08.log](evidence/ci-34213a9-2026-12-08.log)。
+- **计数纠正**：此前文档把 M4 的运行 `47978202142` 写成了 12/12 job；GitHub
+  实际返回 11 个 job，现已统一更正为 **11/11**（CI 证据文件同步修正）。
+- **平台边界**：托管 Windows runner 无硬件 GPU，gate 仍标注
+  `GATE NOT RELEASABLE (SKIP GPU: 10 tests)`；本机带 GPU 的严格门禁已输出
+  `GATE OK`，GPU 证据不依赖托管 runner。
+- **剩余手工项**：Windows 三窗口纯视觉走查、真实输入法、物理跨显示器与真人
+  读屏听感。**不打 tag、不发布 0.13。**
 
 ## 2026-12-08（续一百七十）：0.13 CommandPalette Web ARIA 结构修复
 
@@ -92,7 +109,7 @@
   wasm32 check；CI 的 Linux job 也执行 workbench tests 与 clippy。生成物
   `examples/workbench/web/pkg/` 已加入 `.gitignore`，不入库。
 - **提交与 CI**：M4 代码、审查修复、文档与证据合并为 `0c7c97f` 并推送；
-  main CI `47978202142` **12/12 job 全绿**。Windows gate 在托管 runner 上按
+  main CI `47978202142` **11/11 job 全绿**。Windows gate 在托管 runner 上按
   `-SkipGpu -WebSmoke` 通过，Linux job 的 `Reference app workbench` 步骤
   成功。证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。
 - **剩余手工项**：Windows 三窗口纯视觉人工走查、真实输入法、物理跨显示器与

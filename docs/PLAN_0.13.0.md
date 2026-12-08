@@ -1,8 +1,9 @@
 # Y901 0.13 开发路线图
 
 > 状态：M0 / M1 / M2 / M3 / M4 参考应用均已提交并推送；M4 最终提交
-> `0c7c97f`，main CI `47978202142` 12/12 全绿。Windows 三窗口纯视觉人工
-> 走查仍为剩余手工项；不打 tag、不发布 0.13（2026-12-08）。
+> `0c7c97f`，main CI `47978202142` 11/11 全绿；CommandPalette Web ARIA
+> 修复提交 `34213a9`，CI `47985615631` 11/11 全绿。Windows 三窗口纯视觉
+> 人工走查仍为剩余手工项；不打 tag、不发布 0.13（2026-12-08）。
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -432,7 +433,9 @@ impl SessionHandle {
 > 状态（2026-12-08）：`examples/workbench` 已提交并推送（`0c7c97f`）并通过
 > 独立 manifest 的 fmt、9/9 单测、clippy 与 wasm32 check；桌面三窗口会话与
 > Web 单窗口共用业务代码。Linux Xvfb 三个真实 X11 窗口、Workbench Web smoke、
-> 完整 Web smoke、gate/CI 接入与 main CI `47978202142` 12/12 全绿均已完成。
+> 完整 Web smoke、gate/CI 接入与 main CI `47978202142` 11/11 全绿均已完成。
+> CommandPalette Web ARIA 层级修复随后提交为 `34213a9`，CI `47985615631`
+> **11/11 全绿**。
 > **Windows 三窗口纯视觉人工走查尚未执行；不打 tag、不发布 0.13。**
 
 #### 参考应用
@@ -464,7 +467,9 @@ impl SessionHandle {
   1,245,184 B）。
 - [x] 将 workbench 接入 `gate.ps1` / CI，并更新示例索引、Quickstart、架构指南、
   `WASM.md` 与文档证据。
-- [x] 提交并推送 `0c7c97f`；main CI `47978202142` 12/12 全绿。
+- [x] 提交并推送 `0c7c97f`；main CI `47978202142` 11/11 全绿。
+- [x] 修复 CommandPalette Web ARIA 层级（`34213a9`），真实 Chrome DOM
+  断言与 main CI `47985615631` 11/11 全绿。
 - [ ] Windows 三窗口纯视觉人工走查（真实输入法、物理跨显示器与真人读屏仍为
   独立手工项）。
 
