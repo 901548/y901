@@ -1,10 +1,8 @@
 # Y901 0.13.0 release evidence
 # 2026-12-08 Asia/Shanghai
-# HEAD: 
-ca1b885320ffef25c15e1bdaa3490ecb5dc6380a
+# HEAD: 4c556de
 # Worktree: clean at start (WORKTREE_DIRTY=0)
-# Command: 
-cargo deny check (online; canonical advisory URL served from local cache)
+# Command: cargo deny check (online; canonical advisory URL served from local cache)
 # Note: github.com:443 was unreachable at run time; git url.insteadOf mapped the canonical RustSec URL to C:\Users\Lenovo\.cargo\advisory-db. No advisory data was fabricated or skipped.
 # Result: PASS
 
