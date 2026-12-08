@@ -1,0 +1,760 @@
+Y901 Perf gate CI evidence (2026-12-08)
+run=48083550132
+head=69cea1cc55b5128d689e2cbd7b01ba564b5061d3
+event=workflow_dispatch
+conclusion=success
+expected=only D3D11 render_stats SKIP[GPU]; all other 8 benchmarks PASS
+
+Perf (Y901_PERF_GATE=1)	Set up job	﻿2026-12-08T14:37:13.4515571Z Current runner version: '2.338.2'
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4569056Z ##[group]Runner Image Provisioner
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4569922Z Hosted Compute Agent
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4570555Z Version: 20261111.635
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4571189Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4571940Z Build Date: 2026-11-11T01:49:01Z
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4572550Z Worker ID: {d2f50171-30d1-4f5f-9dc3-aa232396b74e}
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4573179Z Region: eastus
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4573706Z Cloud: Azure
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4574186Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4575577Z ##[group]Operating System
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4576218Z Microsoft Windows Server 2025
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4576822Z 10.0.26100
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4577362Z Datacenter
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4577831Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4578399Z ##[group]Runner Image
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4578968Z Image: windows-2025-vs2026
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4579508Z Version: 20261129.326.1
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4580657Z Included Software: https://github.com/actions/runner-images/blob/win25-vs2026/20261129.326/images/windows/Windows2025-VS2026-Readme.md
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4583236Z Image Release: https://github.com/actions/runner-images/releases/tag/win25-vs2026%2F20261129.326
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4584742Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4586815Z ##[group]GITHUB_TOKEN Permissions
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4589267Z Contents: read
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4589843Z Metadata: read
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4590410Z Packages: read
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4590913Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4592992Z Secret source: Actions
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4593912Z Cache mode: write
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4594572Z Prepare workflow directory
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.4991633Z Prepare all required actions
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.5064004Z Getting action download info
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.6840024Z Download action repository 'actions/checkout@v7' (SHA:3d3c42e5aac5ba805825da76410c181273ba90b1)
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.8141786Z Download action repository 'dtolnay/rust-toolchain@master' (SHA:df2a88e9fe4098bad09cb42c3dec7187f15861fc)
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:13.8997675Z Download action repository 'Swatinem/rust-cache@v2' (SHA:d1527c8f67ef9af357290475d4af4b0fab8f12e0)
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:14.0749628Z Download action repository 'actions/upload-artifact@v4' (SHA:ea165f8d65b6e75b540449e92b4886f43607fa02)
+Perf (Y901_PERF_GATE=1)	Set up job	2026-12-08T14:37:14.4787910Z Complete job name: Perf (Y901_PERF_GATE=1)
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	﻿2026-12-08T14:37:14.6392614Z ##[group]Run actions/checkout@v7
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6393667Z with:
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6394075Z   repository: 901548/y901
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6397852Z   token: ***
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6398245Z   ssh-strict: true
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6398655Z   ssh-user: git
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6399066Z   persist-credentials: true
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6399510Z   clean: true
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6399909Z   sparse-checkout-cone-mode: true
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6400383Z   fetch-depth: 1
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6400770Z   fetch-tags: false
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6401165Z   show-progress: true
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6401554Z   lfs: false
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6401941Z   submodules: false
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6402367Z   set-safe-directory: true
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6402827Z   allow-unsafe-pr-checkout: false
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6403509Z env:
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6403892Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6404320Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.6404710Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.7881633Z Syncing repository: 901548/y901
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.7883534Z ##[group]Getting Git version info
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.7884157Z Working directory is 'D:\a\y901\y901'
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:14.8742107Z [command]"C:\Program Files\Git\bin\git.exe" version
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.1886455Z git version 2.56.1.windows.1
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.1933251Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.1947247Z Temporarily overriding HOME='D:\a\_temp\060e10ad-5179-466f-b1f8-6f9620e8afda' before making global git config changes
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.1949048Z Adding repository directory to the temporary git global config as a safe directory
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.1956542Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\y901\y901
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.2667080Z Deleting the contents of 'D:\a\y901\y901'
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.2672939Z ##[group]Determining repository object format
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.2674685Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.2676554Z ##[group]Initializing the repository
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.2683415Z [command]"C:\Program Files\Git\bin\git.exe" init D:\a\y901\y901
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.3592141Z Initialized empty Git repository in D:/a/y901/y901/.git/
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.3637473Z [command]"C:\Program Files\Git\bin\git.exe" remote add origin https://github.com/901548/y901
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.4278556Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.4280181Z ##[group]Disabling automatic garbage collection
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.4287535Z [command]"C:\Program Files\Git\bin\git.exe" config --local gc.auto 0
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.4712342Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.4716002Z ##[group]Setting up auth
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.4718351Z Removing SSH command configuration
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.4724750Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:15.5287856Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:17.0197738Z Removing HTTP extra header
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:17.0207232Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:17.0595584Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:17.6008440Z Removing includeIf entries pointing to credentials config files
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:17.6023391Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:17.6405614Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.1932853Z [command]"C:\Program Files\Git\bin\git.exe" config --file D:\a\_temp\git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config http.https://github.com/.extraheader "AUTHORIZATION: basic ***"
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.2322891Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:D:/a/y901/y901/.git.path D:\a\_temp\git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.2778857Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:D:/a/y901/y901/.git/worktrees/*.path D:\a\_temp\git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.3216420Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.3597081Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.3976806Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.3977264Z ##[group]Fetching the repository
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:18.3988514Z [command]"C:\Program Files\Git\bin\git.exe" -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +69cea1cc55b5128d689e2cbd7b01ba564b5061d3:refs/remotes/origin/main
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.8788153Z From https://github.com/901548/y901
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.8789417Z  * [new ref]         69cea1cc55b5128d689e2cbd7b01ba564b5061d3 -> origin/main
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.8861628Z [command]"C:\Program Files\Git\bin\git.exe" branch --list --remote origin/main
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.9296527Z   origin/main
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.9337779Z [command]"C:\Program Files\Git\bin\git.exe" rev-parse refs/remotes/origin/main
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.9721953Z 69cea1cc55b5128d689e2cbd7b01ba564b5061d3
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.9753358Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.9754044Z ##[group]Determining the checkout info
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.9754561Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:19.9762337Z [command]"C:\Program Files\Git\bin\git.exe" sparse-checkout disable
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.0281788Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset-all extensions.worktreeConfig
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.0658890Z ##[group]Checking out the ref
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.0667727Z [command]"C:\Program Files\Git\bin\git.exe" checkout --progress --force -B main refs/remotes/origin/main
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.6150161Z Switched to a new branch 'main'
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.6171825Z branch 'main' set up to track 'origin/main'.
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.6227710Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.6758305Z [command]"C:\Program Files\Git\bin\git.exe" log -1 --format=%H
+Perf (Y901_PERF_GATE=1)	Run actions/checkout@v7	2026-12-08T14:37:20.7477912Z 69cea1cc55b5128d689e2cbd7b01ba564b5061d3
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	﻿2026-12-08T14:37:20.8091324Z ##[group]Run dtolnay/rust-toolchain@master
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8091683Z with:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8091875Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8092062Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8092232Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8092443Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8092624Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8160604Z ##[start-action display=Parse toolchain version;id=__dtolnay_rust-toolchain.parse]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8332485Z ##[group]Run if [[ -z $toolchain ]]; then
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8332853Z ^[[36;1mif [[ -z $toolchain ]]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8333384Z ^[[36;1m  # GitHub does not enforce `required: true` inputs itself. https://github.com/actions/runner/issues/1070^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8334043Z ^[[36;1m  echo "'toolchain' is a required input" >&2^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8334486Z ^[[36;1m  exit 1^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8334797Z ^[[36;1melif [[ $toolchain =~ ^stable' '[0-9]+' '(year|month|week|day)s?' 'ago$ ]]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8335221Z ^[[36;1m  if [[ Windows == macOS ]]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8335783Z ^[[36;1m    echo "toolchain=1.$((($(date -v-$(sed 's/stable \([0-9]*\) \(.\).*/\1\2/' <<< $toolchain) +%s)/60/60/24-16569)/7/6))" >> $GITHUB_OUTPUT^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8336272Z ^[[36;1m  else^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8336866Z ^[[36;1m    echo "toolchain=1.$((($(date --date "${toolchain#stable }" +%s)/60/60/24-16569)/7/6))" >> $GITHUB_OUTPUT^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8337309Z ^[[36;1m  fi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8337586Z ^[[36;1melif [[ $toolchain =~ ^stable' 'minus' '[0-9]+' 'releases?$ ]]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8338099Z ^[[36;1m  echo "toolchain=1.$((($(date +%s)/60/60/24-16569)/7/6-${toolchain//[^0-9]/}))" >> $GITHUB_OUTPUT^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8338539Z ^[[36;1melif [[ $toolchain =~ ^1\.[0-9]+$ ]]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8339051Z ^[[36;1m  echo "toolchain=1.$((i=${toolchain#1.}, c=($(date +%s)/60/60/24-16569)/7/6, i+9*i*(10*i<=c)+90*i*(100*i<=c)))" >> $GITHUB_OUTPUT^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8339537Z ^[[36;1melse^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8339713Z ^[[36;1m  delimiter=EOF^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8339998Z ^[[36;1m  while [[ $toolchain == *$delimiter* ]]; do delimiter+=_; done^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8340507Z ^[[36;1m  printf 'toolchain<<%s\n%s\n%s\n' "$delimiter" "$toolchain" "$delimiter" >> $GITHUB_OUTPUT^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8340941Z ^[[36;1mfi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8361374Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8361777Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8361961Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8362167Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8362348Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:20.8362576Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0124731Z ##[end-action id=__dtolnay_rust-toolchain.parse;outcome=success;conclusion=success;duration_ms=196]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0129278Z ##[start-action display=Set $CARGO_HOME;id=__dtolnay_rust-toolchain.__run]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0282086Z ##[group]Run echo CARGO_HOME=${CARGO_HOME:-"$USERPROFILE\.cargo"} >> $GITHUB_ENV
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0282778Z ^[[36;1mecho CARGO_HOME=${CARGO_HOME:-"$USERPROFILE\.cargo"} >> $GITHUB_ENV^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0298372Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0298762Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0298928Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0299128Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0299297Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0710535Z ##[end-action id=__dtolnay_rust-toolchain.__run;outcome=success;conclusion=success;duration_ms=58]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0713191Z ##[start-action display=Install rustup if needed;id=__dtolnay_rust-toolchain.__run_2]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0724385Z ##[end-action id=__dtolnay_rust-toolchain.__run_2;outcome=skipped;conclusion=skipped;duration_ms=0]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0726630Z ##[start-action display=Install rustup if needed on windows;id=__dtolnay_rust-toolchain.__run_3]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0863647Z ##[group]Run if ! command -v rustup &>/dev/null; then
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0864017Z ^[[36;1mif ! command -v rustup &>/dev/null; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0866541Z ^[[36;1m  curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://win.rustup.rs/x86_64 --output 'D:\a\_temp\rustup-init.exe'^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0867400Z ^[[36;1m  'D:\a\_temp\rustup-init.exe' --default-toolchain none --no-modify-path -y^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0867833Z ^[[36;1m  echo "$CARGO_HOME\bin" >> $GITHUB_PATH^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0868093Z ^[[36;1mfi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0883400Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0883779Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0883953Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0884157Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0884365Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.0884615Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1394064Z ##[end-action id=__dtolnay_rust-toolchain.__run_3;outcome=success;conclusion=success;duration_ms=66]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1410652Z ##[start-action display=rustup toolchain install 1.92.0;id=__dtolnay_rust-toolchain.__run_4]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1537631Z ##[group]Run set -f  # split targets and components on commas and whitespace, without glob expansion
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1538301Z ^[[36;1mset -f  # split targets and components on commas and whitespace, without glob expansion^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1538719Z ^[[36;1mflags=()^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1538975Z ^[[36;1mfor t in ${targets//,/ }; do flags+=(--target "$t"); done^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1539372Z ^[[36;1mfor c in ${components//,/ }; do flags+=(--component "$c"); done^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1539879Z ^[[36;1mif [[ $toolchain == nightly && -n $components ]]; then flags+=(--allow-downgrade); fi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1540293Z ^[[36;1mlog=$(mktemp)^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1540506Z ^[[36;1mtrap 'rm -f "$log"' EXIT^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1540740Z ^[[36;1mfor attempt in 1 2 3 4 5; do^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1541293Z ^[[36;1m  if rustup toolchain install "$toolchain" "${flags[@]}" --profile minimal --no-self-update --force-non-host 2>&1 | tee "$log"; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1541880Z ^[[36;1m    break^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1542057Z ^[[36;1m  else^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1542233Z ^[[36;1m    status=$?^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1542417Z ^[[36;1m  fi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1542684Z ^[[36;1m  if [[ $attempt == 5 ]] || ! grep -Fq 'checksum failed for ' "$log" \^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1543225Z ^[[36;1m      || ! grep -Fq 'this is likely due to an ongoing update of the official release server' "$log"; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1543678Z ^[[36;1m    exit "$status"^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1543881Z ^[[36;1m  fi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1544211Z ^[[36;1m  echo "Retrying rustup toolchain install in 30 seconds (retry $attempt of 4)" >&2^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1544631Z ^[[36;1m  sleep 30^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1544821Z ^[[36;1mdone^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1559849Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1560427Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1560613Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1560821Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1561030Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1561281Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1561451Z   targets: 
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1561609Z   components: 
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1561787Z   RUSTUP_PERMIT_COPY_RENAME: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.1561997Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:21.9100735Z info: syncing channel updates for 1.92.0-x86_64-pc-windows-msvc
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:22.4170930Z info: latest update on 2025-12-11 for version 1.92.0 (ded5c06cf 2025-12-08)
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:22.4171662Z info: downloading 3 components
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.5716473Z 
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6034660Z   1.92.0-x86_64-pc-windows-msvc installed - rustc 1.92.0 (ded5c06cf 2025-12-08)
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6035321Z 
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6422176Z ##[end-action id=__dtolnay_rust-toolchain.__run_4;outcome=success;conclusion=success;duration_ms=10501]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6429195Z ##[start-action display=rustup default 1.92.0;id=__dtolnay_rust-toolchain.__run_5]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6602103Z ##[group]Run rustup default "$toolchain" --force-non-host
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6602510Z ^[[36;1mrustup default "$toolchain" --force-non-host^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6618312Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6618709Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6618884Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6619094Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6619298Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6619556Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.6619740Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7364748Z info: using existing install for 1.92.0-x86_64-pc-windows-msvc
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7432916Z info: default toolchain set to 1.92.0-x86_64-pc-windows-msvc
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7433269Z 
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7646466Z   1.92.0-x86_64-pc-windows-msvc unchanged - rustc 1.92.0 (ded5c06cf 2025-12-08)
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7647008Z 
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7651299Z info: note that the toolchain '1.92.0-x86_64-pc-windows-msvc' is currently in use (overridden by 'D:\a\y901\y901\rust-toolchain.toml')
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7731316Z ##[end-action id=__dtolnay_rust-toolchain.__run_5;outcome=success;conclusion=success;duration_ms=129]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7735151Z ##[start-action display=Create cachekey;id=__dtolnay_rust-toolchain.rustc-version]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7867872Z ##[group]Run DATE=$(rustc +"$toolchain" --version --verbose | sed -ne 's/^commit-date: \(20[0-9][0-9]\)-\([01][0-9]\)-\([0-3][0-9]\)$/\1\2\3/p')
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7868747Z ^[[36;1mDATE=$(rustc +"$toolchain" --version --verbose | sed -ne 's/^commit-date: \(20[0-9][0-9]\)-\([01][0-9]\)-\([0-3][0-9]\)$/\1\2\3/p')^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7869422Z ^[[36;1mHASH=$(rustc +"$toolchain" --version --verbose | sed -ne 's/^commit-hash: //p')^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7869927Z ^[[36;1mecho "cachekey=$(echo $DATE$HASH | head -c12)" >> $GITHUB_OUTPUT^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7885833Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7886270Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7886443Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7886661Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7886869Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7887125Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:31.7887312Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5627553Z ##[end-action id=__dtolnay_rust-toolchain.rustc-version;outcome=success;conclusion=success;duration_ms=789]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5631417Z ##[start-action display=Disable incremental compilation;id=__dtolnay_rust-toolchain.__run_6]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5812520Z ##[group]Run if [ -z "${CARGO_INCREMENTAL+set}" ]; then
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5812908Z ^[[36;1mif [ -z "${CARGO_INCREMENTAL+set}" ]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5813212Z ^[[36;1m  echo CARGO_INCREMENTAL=0 >> $GITHUB_ENV^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5813469Z ^[[36;1mfi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5828369Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5829641Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5829824Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5830041Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5830255Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.5830516Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6247186Z ##[end-action id=__dtolnay_rust-toolchain.__run_6;outcome=success;conclusion=success;duration_ms=61]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6249539Z ##[start-action display=Enable colors in Cargo output;id=__dtolnay_rust-toolchain.__run_7]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6390238Z ##[group]Run if [ -z "${CARGO_TERM_COLOR+set}" ]; then
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6390610Z ^[[36;1mif [ -z "${CARGO_TERM_COLOR+set}" ]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6390925Z ^[[36;1m  echo CARGO_TERM_COLOR=always >> $GITHUB_ENV^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6391195Z ^[[36;1mfi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6407205Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6407598Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6407768Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6408173Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6408380Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6408632Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6408836Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6833275Z ##[end-action id=__dtolnay_rust-toolchain.__run_7;outcome=success;conclusion=success;duration_ms=58]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6836799Z ##[start-action display=Enable Cargo sparse registry;id=__dtolnay_rust-toolchain.__run_8]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6977268Z ##[group]Run # implemented in 1.66, stabilized in 1.68, made default in 1.70
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6978329Z ^[[36;1m# implemented in 1.66, stabilized in 1.68, made default in 1.70^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6979000Z ^[[36;1mif [ -z "${CARGO_REGISTRIES_CRATES_IO_PROTOCOL+set}" -o -f "D:\a\_temp"/.implicit_cargo_registries_crates_io_protocol ]; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6979705Z ^[[36;1m  if rustc +"$toolchain" --version --verbose | grep -q '^release: 1\.6[89]\.'; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6980275Z ^[[36;1m    touch "D:\a\_temp"/.implicit_cargo_registries_crates_io_protocol || true^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6980771Z ^[[36;1m    echo CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse >> $GITHUB_ENV^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6981287Z ^[[36;1m  elif rustc +"$toolchain" --version --verbose | grep -q '^release: 1\.6[67]\.'; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6981807Z ^[[36;1m    touch "D:\a\_temp"/.implicit_cargo_registries_crates_io_protocol || true^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6982262Z ^[[36;1m    echo CARGO_REGISTRIES_CRATES_IO_PROTOCOL=git >> $GITHUB_ENV^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6982589Z ^[[36;1m  fi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.6982753Z ^[[36;1mfi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7008834Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7009235Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7009404Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7009613Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7009817Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7010085Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7010289Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.7010477Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8776348Z ##[end-action id=__dtolnay_rust-toolchain.__run_8;outcome=success;conclusion=success;duration_ms=193]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8780358Z ##[start-action display=Work around spurious network errors in curl 8.0;id=__dtolnay_rust-toolchain.__run_9]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8926297Z ##[group]Run # https://rust-lang.zulipchat.com/#narrow/stream/246057-t-cargo/topic/timeout.20investigation
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8927231Z ^[[36;1m# https://rust-lang.zulipchat.com/#narrow/stream/246057-t-cargo/topic/timeout.20investigation^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8927847Z ^[[36;1mif rustc +"$toolchain" --version --verbose | grep -q '^release: 1\.7[01]\.'; then^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8928320Z ^[[36;1m  echo CARGO_HTTP_MULTIPLEXING=false >> $GITHUB_ENV^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8928607Z ^[[36;1mfi^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8945170Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8945754Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8945927Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8946156Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8946364Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8946617Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8946807Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:32.8946984Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0047278Z ##[end-action id=__dtolnay_rust-toolchain.__run_9;outcome=success;conclusion=success;duration_ms=126]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0052048Z ##[start-action display=rustc +1.92.0 --version --verbose;id=__dtolnay_rust-toolchain.__run_10]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0187890Z ##[group]Run rustc +"$toolchain" --version --verbose
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0188243Z ^[[36;1mrustc +"$toolchain" --version --verbose^[[0m
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0203950Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0204336Z env:
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0204513Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0204730Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0204949Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0205375Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0205564Z   toolchain: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.0205736Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1136962Z rustc 1.92.0 (ded5c06cf 2025-12-08)
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1137496Z binary: rustc
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1137913Z commit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1138440Z commit-date: 2025-12-08
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1138802Z host: x86_64-pc-windows-msvc
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1139163Z release: 1.92.0
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1140248Z LLVM version: 21.1.3
+Perf (Y901_PERF_GATE=1)	Install Rust 1.92	2026-12-08T14:37:33.1278165Z ##[end-action id=__dtolnay_rust-toolchain.__run_10;outcome=success;conclusion=success;duration_ms=122]
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	﻿2026-12-08T14:37:33.1530730Z ##[group]Run Swatinem/rust-cache@v2
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1531078Z with:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1531267Z   prefix-key: v0-rust
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1531483Z   add-job-id-key: true
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1531716Z   add-rust-environment-hash-key: true
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1531988Z   cache-targets: true
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1532193Z   cache-all-crates: false
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1532418Z   cache-workspace-crates: false
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1532641Z   save-if: true
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1532821Z   cache-provider: github
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1533020Z   cache-bin: true
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1533198Z   lookup-only: false
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1533391Z   cmd-format: {0}
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1533563Z env:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1533725Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1533931Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1534135Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1534386Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:33.1534574Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9145588Z ##[group]Cache Configuration
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9146473Z Cache Provider:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9146832Z     github
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9147114Z Workspaces:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9147361Z     D:\a\y901\y901
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9147661Z Cache Paths:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9147979Z     C:\Users\runneradmin\.cargo\bin
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9148444Z     C:\Users\runneradmin\.cargo\.crates.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9148951Z     C:\Users\runneradmin\.cargo\.crates2.json
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9149440Z     C:\Users\runneradmin\.cargo\registry
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9149884Z     C:\Users\runneradmin\.cargo\git
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9150292Z     D:\a\y901\y901\target
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9150634Z Restore Key:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9150956Z     v0-rust-perf-Windows_NT-x64-2e06a10b
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9151377Z Cache Key:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9151702Z     v0-rust-perf-Windows_NT-x64-2e06a10b-1916740c
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9152163Z .. Prefix:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9152458Z   - v0-rust-perf-Windows_NT-x64
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9153244Z .. Environment considered:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9153617Z   - Rust Versions:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9154118Z     - 1.100.1 x86_64-pc-windows-msvc 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9154951Z     - 1.92.0 x86_64-pc-windows-msvc ded5c06cf21d2b93bffd5d884aa6e96934ee4234
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9156131Z   - CARGO_HOME
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9156456Z   - CARGO_INCREMENTAL
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9156791Z   - CARGO_TERM_COLOR
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9157118Z .. Lockfiles considered:
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9157474Z   - D:\a\y901\y901\Cargo.lock
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9157883Z   - D:\a\y901\y901\crates\y901-a11y\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9158400Z   - D:\a\y901\y901\crates\y901-backend-web\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9158948Z   - D:\a\y901\y901\crates\y901-backend-win32\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9159473Z   - D:\a\y901\y901\crates\y901-backend-x11\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9159973Z   - D:\a\y901\y901\crates\y901-core\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9160476Z   - D:\a\y901\y901\crates\y901-extras\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9160993Z   - D:\a\y901\y901\crates\y901-render\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9161496Z   - D:\a\y901\y901\crates\y901-runtime\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9162004Z   - D:\a\y901\y901\crates\y901-shell\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9162435Z   - D:\a\y901\y901\crates\y901-ui\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9162891Z   - D:\a\y901\y901\crates\y901-widgets\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9163357Z   - D:\a\y901\y901\crates\y901\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9163799Z   - D:\a\y901\y901\rust-toolchain.toml
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9164528Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9164705Z 
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:37.9164827Z ... Restoring cache ...
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:38.1352835Z Cache hit for restore-key: v0-rust-perf-Windows_NT-x64-2e06a10b-7d166f75
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:38.9203583Z Received 71131072 of 71131072 (100.0%), 97.9 MBs/sec
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:38.9207774Z Cache Size: ~68 MB (71131072 B)
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:38.9277035Z [command]"C:\Program Files\Git\usr\bin\tar.exe" -xf D:/a/_temp/e2a0d9f3-0c2a-457e-9139-7d6ec0a1802e/cache.tzst -P -C D:/a/y901/y901 --force-local --use-compress-program "zstd -d"
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:41.9832074Z Cache restored successfully
+Perf (Y901_PERF_GATE=1)	Run Swatinem/rust-cache@v2	2026-12-08T14:37:41.9878935Z Restored from cache key "v0-rust-perf-Windows_NT-x64-2e06a10b-7d166f75" full match: false.
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	﻿2026-12-08T14:37:42.0336123Z ##[group]Run for ($i = 1; $i -le 3; $i++) {
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0336547Z ^[[36;1mfor ($i = 1; $i -le 3; $i++) {^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0336821Z ^[[36;1m  cargo fetch --locked^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0337204Z ^[[36;1m  if ($LASTEXITCODE -eq 0) { Write-Host "cargo fetch ok (attempt $i)"; exit 0 }^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0337662Z ^[[36;1m  Write-Host "cargo fetch 失败（第 $i 次），10s 后重试"^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0337975Z ^[[36;1m  Start-Sleep -Seconds 10^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0338209Z ^[[36;1m}^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0338468Z ^[[36;1mWrite-Host "::error::cargo fetch 连续 3 次失败：这是网络/依赖问题，不是性能退化"^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0338789Z ^[[36;1mexit 1^[[0m
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0939783Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0940213Z env:
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0940423Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0940675Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0940920Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0941258Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0941540Z   CACHE_ON_FAILURE: false
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.0941781Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:42.6590270Z ^[[1m^[[92m    Updating^[[0m crates.io index
+Perf (Y901_PERF_GATE=1)	cargo fetch（预热依赖，失败会单独报错）	2026-12-08T14:37:58.2630098Z cargo fetch ok (attempt 1)
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	﻿2026-12-08T14:37:58.3063522Z ##[group]Run ./scripts/perf-gate.ps1 -SelfTest
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3064251Z ^[[36;1m./scripts/perf-gate.ps1 -SelfTest^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3157600Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3158356Z env:
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3158784Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3159264Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3159712Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3160355Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3160813Z   CACHE_ON_FAILURE: false
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.3161287Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	perf-gate self-test（失败分类 + JSON 契约）	2026-12-08T14:37:58.9765392Z [self-test] PASS: exit 0 / 1 / 2 + child mapping + test-count/stats-JSON/release-ready contracts + JSON round-trip
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	﻿2026-12-08T14:37:59.0524705Z ##[group]Run ./scripts/perf-gate.ps1 -SkipGpu *>&1 | Tee-Object -FilePath target/perf-gate.log
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0525929Z ^[[36;1m./scripts/perf-gate.ps1 -SkipGpu *>&1 | Tee-Object -FilePath target/perf-gate.log^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0526733Z ^[[36;1m$code = $LASTEXITCODE^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0527208Z ^[[36;1mif ($code -eq 0) { exit 0 }^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0527855Z ^[[36;1mif ($code -eq 2 -and (Test-Path target/perf-gate-summary.json)) {^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0528771Z ^[[36;1m  $summary = Get-Content target/perf-gate-summary.json -Raw | ConvertFrom-Json^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0529795Z ^[[36;1m  if ($summary.skipped -gt 0 -and $summary.dependencyErrors -eq $summary.skipped) {^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0530834Z ^[[36;1m    Write-Host "::notice::perf-gate: 仅 GPU SKIP（$($summary.skipped) 项）；CI 判定成功但不可发布"^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0531574Z ^[[36;1m    exit 0^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0531885Z ^[[36;1m  }^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0532156Z ^[[36;1m}^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0532431Z ^[[36;1mexit $code^[[0m
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0619284Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0619833Z env:
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0620061Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0620275Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0620486Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0620735Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0620933Z   CACHE_ON_FAILURE: false
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:37:59.0621135Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.1940544Z === Y901 perf gate ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.1953106Z cpu      : AMD EPYC 7763 64-Core Processor                
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.1967575Z os       : Microsoft Windows NT 10.0.26100.0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.1973803Z rustc    : rustc 1.92.0 (ded5c06cf 2025-12-08)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.1979940Z enforce  : yes（Y901_PERF_GATE=1）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.1985988Z clean    : yes
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.2000393Z json     : D:\a\y901\y901\target\perf-gate-summary.json
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.2006175Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:01.2130823Z === render_stats（D3D11 分阶段统计 JSON） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:29.7847367Z   （没有 JSON 行：本机可能没有可用设备，或用例按约定留痕跳过）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:29.7873303Z   SKIP[GPU]: render_stats_enabled take_render_stats 返回 None（这台机器上 D3D 没跑起来）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:29.7876716Z   SKIP[GPU]: render_stats_enabled 首帧没有统计（D3D 未跑起来）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:29.8369022Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:29.8376745Z === render_stats（--force-soft 分阶段统计 JSON） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:32.3122474Z   {"frame":2,"backend":"soft","presented":false,"stages":{"event_dispatch":null,"event_dispatch.unavailable":"本帧未经过该阶段","layout":null,"layout.unavailable":"本帧未经过该阶段","after_frame":null,"after_frame.unavailable":"本帧未经过该阶段","render_prepare":null,"render_prepare.unavailable":"本帧未经过该阶段","command_gen":null,"command_gen.unavailable":"软渲染在同一调用里生成命令并写像素，无法分离（拆开即为伪造数据）","cpu_raster":null,"cpu_raster.unavailable":"本帧未经过该阶段","upload":null,"upload.unavailable":"本帧未经过该阶段","backend_submit":null,"backend_submit.not_applicable":true,"pixel_convert":null,"pixel_convert.not_applicable":true,"image_alloc":null,"image_alloc.not_applicable":true,"pixel_copy":null,"pixel_copy.not_applicable":true,"canvas_blit":null,"canvas_blit.not_applicable":true,"present_blocking":null,"present_blocking.unavailable":"本帧未经过该阶段","after_present":null,"after_present.unavailable":"本帧未经过该阶段","gpu_execute":null,"gpu_execute.not_applicable":true,"compositor":null,"compositor.unavailable":"DWM 合成在 GDI blit 返回后异步发生，无完成回执","total_frame":null,"total_frame.unavailable":"本帧未经过该阶段"},"counters":{"dirty_rects":0,"damaged_pixels":0,"instance_pushed":0,"instance_drawn":0,"batches":0,"atlas_bytes":0,"skipped":true,"occluded":false}}
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:32.3149587Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:32.3203883Z === grid_perf（10k 网格布局；release 预算 6ms） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:33.4610473Z   [grid-perf] placements=10000 3.707ms
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:33.4613530Z   test grid_place_10k_batch ... ok
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:33.4616906Z   [grid-perf] nodes=10000 spanning=50 avg=1.419ms worst=1.512ms
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:33.4620359Z   test grid_layout_10k_with_spans ... ok
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:33.4624633Z   test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:33.4632291Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:33.4636851Z === layout_bench（10k 布局；release 预算 20ms） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:35.2824851Z   [bench] nodes=11111 rounds=20 avg=1783.7us worst=3031.0us avg_limit=20.0ms gate=on
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:35.2827721Z   test layout_10k_full_relayout ... ok
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:35.2831157Z   test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:35.2838474Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:35.2842654Z === dirty_strategy_bench（脏区合并） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4009432Z   AI 流式           66000 |     1         4300 |    1         4300 |    6         3900 |     6         3900
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4011500Z   终端滚屏            76800 |     1       103780 |    2         4040 |    2         4040 |     2         4040
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4014139Z   多控件             38400 |     1        80180 |    8         2720 |    8         2720 |     8         2720
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4018447Z   角落相贴             2000 |     1        50150 |    1        50150 |    2          300 |     2          300
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4021156Z   光标闪烁              128 |     1          106 |    1          106 |    1          106 |     1          106
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4023732Z   [H2] 角落相贴：current 过度覆盖 = 500.5x
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4027510Z   [calib] scissor push+pop: 4.6 ns/次 => c_switch = 0.0046 us
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4030342Z   [calib] 满屏 fill_rect: 178.6 us/帧 (2073600 px) => c_pixel = 0.0861 ns/px
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4034227Z   test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4041279Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:36.4045776Z === soft_fill_rate_1280x800（软光栅填充率） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0953483Z   [soft] fill_rect 1280x800: 0.10 ms
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0955603Z   [soft] gradient 1280x800: 0.09 ms
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0958421Z   [soft] round_rect 400x300 (SDF): 0.11 ms
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0961446Z   [soft] text 40x55 chars 1280x800: 0.93 ms
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0964360Z   test soft_fill_rate_1280x800 ... ok
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0967213Z   test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.02s
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0974308Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:38.0978853Z === tree_ops_bench（10k/50k 命中/焦点/语义） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9025931Z   [tree-ops] nodes=10000 widgets=10001 focus_order=10000 hit_queries=512 hit_us=3707.8 hit_avg_us=7.24 focus_steps=512 focus_us=7495.3 focus_avg_us=14.64 semantics_rounds=5 semantics_us=25485.6 semantics_worst_us=26180.3 rev_rounds=10 rev_us=1440.2 rev_worst_us=1465.2
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9028543Z   [tree-ops] budget nodes=10000 hit_us<=10000 focus_us<=25000 semantics_avg_us<=80000 semantics_worst_us<=90000 rev_avg_us<=4000 rev_worst_us<=5000 debug_scale=20
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9031021Z   [tree-ops] nodes=50000 widgets=50001 focus_order=50000 hit_queries=512 hit_us=20577.4 hit_avg_us=40.19 focus_steps=512 focus_us=7379.5 focus_avg_us=14.41 semantics_rounds=3 semantics_us=132788.8 semantics_worst_us=135135.7 rev_rounds=5 rev_us=9671.8 rev_worst_us=10719.6
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9033180Z   [tree-ops] budget nodes=50000 hit_us<=120000 focus_us<=40000 semantics_avg_us<=700000 semantics_worst_us<=750000 rev_avg_us<=30000 rev_worst_us<=45000 debug_scale=20
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9035493Z   test tree_ops_10k_50k_budgets ... ok
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9037151Z   test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.71s
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9057110Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:50.9133392Z === shaped/bidi text（800x600 整帧绘制 + 重复 measure） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0958264Z === Y901 shaped/Bidi text benchmark ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0962577Z time      : 2026-12-08T14:38:50.9531065+00:00
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0965810Z host      : runnervmadfh8
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0969519Z cpu       : AMD EPYC 7763 64-Core Processor                
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0973099Z os        : Microsoft Windows NT 10.0.26100.0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0977113Z rustc     : rustc 1.92.0 (ded5c06cf 2025-12-08)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0981172Z cargo     : cargo 1.92.0 (344c4567c 2025-10-21)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0984531Z target    : D:\a\y901\y901\target\agent-perf-shaping
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0988298Z mode      : quick=False strict=True
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0991583Z offline   : yes (--offline)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0995089Z jobs      : CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, test-threads=1
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.0998247Z samples   : rounds=21 shaped=5/frame sized=20/frame measure=500/call
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.1000918Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:38:52.1004239Z === build release test binary ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:27.4624006Z build exit=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:27.4626601Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:27.4631643Z === run benchmark ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.4384030Z run exit=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.4386369Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.4927368Z RESULT: PASS（结构 + 严格 p95 预算）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5179495Z log       : D:\a\y901\y901\target\perf-gate-shaping\perf-gate-shaping-20261208-143850-914.log
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5182154Z json      : D:\a\y901\y901\target\perf-gate-shaping\perf-gate-shaping-20261208-143850-914.json
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5656106Z   classification=pass child_exit=0 jsonComplete=True
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5657771Z   quick=False strict=True
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5660281Z   evidenceDir=D:\a\y901\y901\target\perf-gate-shaping
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5663038Z   evidenceName=perf-gate-shaping-20261208-143850-914
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5666140Z   command=D:\a\y901\y901\scripts\perf-shaping.ps1 -EvidenceDir D:\a\y901\y901\target\perf-gate-shaping -EvidenceName perf-gate-shaping-20261208-143850-914 -Strict
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5668167Z   kind=y901.perf-shaping pass=True measuredAt=12/8/2026 2:38:50 PM
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5670350Z   jsonLineCount=5 scenarios=5
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5673031Z   scenario=sized_no_clip p50_us=2192.7 p95_us=2443.7 drawOps=114 measureOps=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5675455Z   scenario=sized_clip p50_us=2207.0 p95_us=2251.6 drawOps=114 measureOps=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5677629Z   scenario=shaped_no_clip p50_us=2190.3 p95_us=2243.6 drawOps=114 measureOps=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5679964Z   scenario=shaped_clip p50_us=2200.4 p95_us=2282.9 drawOps=114 measureOps=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5682197Z   scenario=shaped_repeated_measure p50_us=0.3 p95_us=0.3 drawOps=0 measureOps=1
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5684507Z   log=D:\a\y901\y901\target\perf-gate-shaping\perf-gate-shaping-20261208-143850-914.log
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5688234Z   log_line=[soft-text-perf] shaped_repeated_measure: p50=0.267us/measure p95=0.269us/measure min=0.267us/measure max=0.346us/measure samples=21 drawOps=0 glyphs/frame=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5691465Z   log_line=SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"shaped_repeated_measure","unit":"us_per_measure","samples":21,"min":0.266600,"median":0.267400,"p95":0.269200,"max":0.345800,"drawOps":0,"measureOps":1,"glyphsPerFrame":0,"glyphsPerMeasure":65,"glyphScope":"shaped_layout_glyphs","status":"pass"}
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5693776Z   log_line=[soft-text-perf] sized_clip: p50=2207.000us/frame p95=2251.560us/frame min=2194.340us/frame max=2618.010us/frame samples=21 drawOps=114 glyphs/frame=6612
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5696670Z   log_line=SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"sized_clip","unit":"us_per_frame","samples":21,"min":2194.340000,"median":2207.000000,"p95":2251.560000,"max":2618.010000,"drawOps":114,"measureOps":0,"glyphsPerFrame":6612,"glyphsPerMeasure":0,"glyphScope":"cell_non_space_chars","status":"pass"}
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5699472Z   log_line=[soft-text-perf] sized_no_clip: p50=2192.695us/frame p95=2443.685us/frame min=2181.860us/frame max=2681.810us/frame samples=21 drawOps=114 glyphs/frame=6612
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5702509Z   log_line=SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"sized_no_clip","unit":"us_per_frame","samples":21,"min":2181.860000,"median":2192.695000,"p95":2443.685000,"max":2681.810000,"drawOps":114,"measureOps":0,"glyphsPerFrame":6612,"glyphsPerMeasure":0,"glyphScope":"cell_non_space_chars","status":"pass"}
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5705559Z   log_line=run exit=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5706618Z   log_line=RESULT: PASS（结构 + 严格 p95 预算）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5710428Z PASS   shaped/bidi text（800x600 整帧绘制 + 重复 measure）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5712346Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:31.5717604Z === atlas pressure（热集/冷集/上传批次） ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.7962222Z === Y901 atlas pressure gate ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.7964976Z time      : 2026-12-08T14:39:32.7961203+00:00
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.7968158Z cpu       : AMD EPYC 7763 64-Core Processor                
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.7972673Z gpu       : Microsoft Hyper-V Video
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.7975568Z os        : Microsoft Windows NT 10.0.26100.0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.7978225Z rustc     : rustc 1.92.0 (ded5c06cf 2025-12-08)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.7981027Z cargo     : cargo 1.92.0 (344c4567c 2025-10-21)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.8104728Z source    : schema=3 limits=max_hot_phase_rerasterization_rects=0, max_after_cold_hot_recovery_rects_per_frame=0, max_evictions_per_frame=32, max_dirty_rects_per_frame=16, max_upload_batches_per_frame=1, max_upload_bytes_per_frame=81920, max_reset_batches=0, full_atlas_dirty_frame_margin=16
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.8122149Z mode      : quick=False strict=True workload=full coldBatch=4 steadyRounds=3
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.8124964Z offline   : yes (--offline)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.8128176Z jobs      : CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, test-threads=1
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.8131608Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.8158559Z === run atlas_pressure ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:32.8161694Z command   : cargo test -p y901-render --test atlas_pressure --release --offline -- --nocapture --test-threads=1
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.6845580Z run exit  : 0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.6954040Z tests     : resultLines=1 passed=1 failed=0 ignored=0 filtered=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.7136201Z evidence  : frames=112 hot_slots=32 cold_slots=112 evictions=112 fullAtlasFrames=37
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.7168911Z uploads   : calls=336 batches=110 reset=0 rects=422 pixels=648901 bytes=2595604
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.7172187Z peaks     : batches/frame=1 dirty/frame=5 bytes/frame=67648 evictions/frame=16
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.7180676Z cold      : batches=110 rects=422 bytes=2595604 maxBytes/frame=67648
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9507503Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9510920Z === summary ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9514236Z PERF ATLAS: PASS
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9674680Z log       : D:\a\y901\y901\target\perf-gate-atlas\perf-gate-atlas-20261208-143931-571.log
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9677040Z json      : D:\a\y901\y901\target\perf-gate-atlas\perf-gate-atlas-20261208-143931-571.json
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9762648Z   classification=pass child_exit=0 jsonComplete=True
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9765049Z   quick=False strict=True
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9767988Z   evidenceDir=D:\a\y901\y901\target\perf-gate-atlas
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9770766Z   evidenceName=perf-gate-atlas-20261208-143931-571
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9774274Z   command=D:\a\y901\y901\scripts\perf-atlas.ps1 -EvidenceDir D:\a\y901\y901\target\perf-gate-atlas -EvidenceName perf-gate-atlas-20261208-143931-571 -Strict
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9776166Z   kind=y901.perf-atlas pass=True measuredAt=12/8/2026 2:39:55 PM
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9779292Z   sourceSchemaVersion=3 passed=1 failed=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9782060Z   uploads batches=110 reset=0 rects=422 bytes=2595604 hotPixelMismatches=0 maxDirtyPerFrame=5
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9784837Z   log=D:\a\y901\y901\target\perf-gate-atlas\perf-gate-atlas-20261208-143931-571.log
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9787458Z   log_line=run exit  : 0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9790078Z   log_line=tests     : resultLines=1 passed=1 failed=0 ignored=0 filtered=0
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9794304Z   log_line=evidence  : frames=112 hot_slots=32 cold_slots=112 evictions=112 fullAtlasFrames=37
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9796714Z   log_line=uploads   : calls=336 batches=110 reset=0 rects=422 pixels=648901 bytes=2595604
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9799250Z   log_line=peaks     : batches/frame=1 dirty/frame=5 bytes/frame=67648 evictions/frame=16
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9801643Z   log_line=cold      : batches=110 rects=422 bytes=2595604 maxBytes/frame=67648
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9804009Z   log_line==== summary ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9806684Z   log_line=PERF ATLAS: PASS
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9809370Z PASS   atlas pressure（热集/冷集/上传批次）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9811057Z 
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9814176Z === 汇总 ===
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9828980Z SKIP   render_stats（D3D11 分阶段统计 JSON）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9832178Z PASS   render_stats（--force-soft 分阶段统计 JSON）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9834281Z PASS   grid_perf（10k 网格布局；release 预算 6ms）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9836524Z PASS   layout_bench（10k 布局；release 预算 20ms）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9838885Z PASS   dirty_strategy_bench（脏区合并）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9841277Z PASS   soft_fill_rate_1280x800（软光栅填充率）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9843642Z PASS   tree_ops_bench（10k/50k 命中/焦点/语义）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9846055Z PASS   shaped/bidi text（800x600 整帧绘制 + 重复 measure）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9848265Z PASS   atlas pressure（热集/冷集/上传批次）
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9931961Z JSON: D:\a\y901\y901\target\perf-gate-summary.json
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:55.9944150Z PERF GATE NOT RELEASABLE (SKIP GPU: 1)
+Perf (Y901_PERF_GATE=1)	perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）	2026-12-08T14:39:56.0014583Z ##[notice]perf-gate: 仅 GPU SKIP（1 项）；CI 判定成功但不可发布
+Perf (Y901_PERF_GATE=1)	Upload perf summary	﻿2026-12-08T14:39:56.0434339Z ##[group]Run actions/upload-artifact@v4
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0434712Z with:
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0434916Z   name: perf-gate-summary
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0435174Z   path: target/perf-gate-summary.json
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0435453Z   if-no-files-found: warn
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0435680Z   compression-level: 6
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0435882Z   overwrite: false
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0436086Z   include-hidden-files: false
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0436322Z env:
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0436498Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0436705Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0436924Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0437195Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0437403Z   CACHE_ON_FAILURE: false
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.0437608Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.2429549Z (node:8604) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.2430354Z (Use `node --trace-deprecation ...` to show where the warning was created)
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.2480990Z With the provided path, there will be 1 file uploaded
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.2486071Z Artifact name is valid!
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.2488310Z Root directory input is valid!
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.5523801Z Beginning upload of artifact content to blob storage
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.5818830Z (node:8604) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.6032346Z Uploaded bytes 3861
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.6185244Z Finished uploading artifact content to blob storage!
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.6187360Z SHA256 digest of uploaded artifact zip is 7c0bfff3a86078d76c11e20b8bc324e7d3f9e73612a0f0c30e15cf246b37c5a7
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:56.6189375Z Finalizing artifact upload
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:57.0066626Z Artifact perf-gate-summary.zip successfully finalized. Artifact ID 16178601825
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:57.0067939Z Artifact perf-gate-summary has been successfully uploaded! Final size is 3861 bytes. Artifact ID is 16178601825
+Perf (Y901_PERF_GATE=1)	Upload perf summary	2026-12-08T14:39:57.0077204Z Artifact download URL: https://github.com/901548/y901/actions/runs/48083550132/artifacts/16178601825
+Perf (Y901_PERF_GATE=1)	Summary	﻿2026-12-08T14:39:57.0361377Z ##[group]Run Write-Host "### Perf gate" >> $env:GITHUB_STEP_SUMMARY
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0361951Z ^[[36;1mWrite-Host "### Perf gate" >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0362359Z ^[[36;1mWrite-Host "" >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0362722Z ^[[36;1mif (Test-Path target/perf-gate-summary.json) {^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0363197Z ^[[36;1m  $summary = Get-Content target/perf-gate-summary.json -Raw | ConvertFrom-Json^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0363754Z ^[[36;1m  Write-Host "| 项 | 状态 | 耗时 |" >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0364216Z ^[[36;1m  Write-Host "|---|---|---:|" >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0364825Z ^[[36;1m  foreach ($result in $summary.results) {^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0365392Z ^[[36;1m    Write-Host ("| {0} | {1} | {2:N1} ms |" -f $result.name, $result.status, $result.durationMs) >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0365905Z ^[[36;1m  }^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0366136Z ^[[36;1m  Write-Host "" >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0366926Z ^[[36;1m  Write-Host ("- exitCode：{0}；dependencyErrors：{1}；skipped：{2}" -f $summary.exitCode, $summary.dependencyErrors, $summary.skipped) >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0367618Z ^[[36;1m} else {^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0367946Z ^[[36;1m  Write-Host "- 未生成 perf-gate-summary.json" >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0368317Z ^[[36;1m}^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0368581Z ^[[36;1mWrite-Host "- 结论：success" >> $env:GITHUB_STEP_SUMMARY^[[0m
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0437688Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0438454Z env:
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0438659Z   CARGO_TERM_COLOR: always
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0438886Z   Y901_PERF_GATE: 1
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0439106Z   CARGO_HOME: C:\Users\runneradmin\.cargo
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0439382Z   CARGO_INCREMENTAL: 0
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0439585Z   CACHE_ON_FAILURE: false
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.0439813Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.3887153Z ### Perf gate
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.3901066Z 
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4261626Z | 项 | 状态 | 耗时 |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4273289Z |---|---|---:|
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4314820Z | render_stats（D3D11 分阶段统计 JSON） | skip | 28,574.3 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4324211Z | render_stats（--force-soft 分阶段统计 JSON） | pass | 2,473.5 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4332594Z | grid_perf（10k 网格布局；release 预算 6ms） | pass | 1,142.1 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4341294Z | layout_bench（10k 布局；release 预算 20ms） | pass | 1,819.4 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4350543Z | dirty_strategy_bench（脏区合并） | pass | 1,119.1 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4359110Z | soft_fill_rate_1280x800（软光栅填充率） | pass | 1,692.2 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4368106Z | tree_ops_bench（10k/50k 命中/焦点/语义） | pass | 12,805.9 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4376674Z | shaped/bidi text（800x600 整帧绘制 + 重复 measure） | pass | 40,651.2 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4385658Z | atlas pressure（热集/冷集/上传批次） | pass | 24,404.1 ms |
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4393838Z 
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4421149Z - exitCode：2；dependencyErrors：1；skipped：1
+Perf (Y901_PERF_GATE=1)	Summary	2026-12-08T14:39:57.4431204Z - 结论：success
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	﻿2026-12-08T14:39:57.5097169Z Post job cleanup.
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6603592Z ##[group]Cache Configuration
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6604547Z Cache Provider:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6604883Z     github
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6605197Z Workspaces:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6605502Z     D:\a\y901\y901
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6605822Z Cache Paths:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6606168Z     C:\Users\runneradmin\.cargo\bin
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6606644Z     C:\Users\runneradmin\.cargo\.crates.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6607181Z     C:\Users\runneradmin\.cargo\.crates2.json
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6607684Z     C:\Users\runneradmin\.cargo\registry
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6609252Z     C:\Users\runneradmin\.cargo\git
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6609955Z     D:\a\y901\y901\target
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6610336Z Restore Key:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6610689Z     v0-rust-perf-Windows_NT-x64-2e06a10b
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6611134Z Cache Key:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6611510Z     v0-rust-perf-Windows_NT-x64-2e06a10b-1916740c
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6612001Z .. Prefix:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6612321Z   - v0-rust-perf-Windows_NT-x64
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6613148Z .. Environment considered:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6613532Z   - Rust Versions:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6614128Z     - 1.100.1 x86_64-pc-windows-msvc 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6614971Z     - 1.92.0 x86_64-pc-windows-msvc ded5c06cf21d2b93bffd5d884aa6e96934ee4234
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6615613Z   - CARGO_HOME
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6615933Z   - CARGO_INCREMENTAL
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6616277Z   - CARGO_TERM_COLOR
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6616635Z .. Lockfiles considered:
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6617026Z   - D:\a\y901\y901\Cargo.lock
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6617458Z   - D:\a\y901\y901\crates\y901-a11y\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6618031Z   - D:\a\y901\y901\crates\y901-backend-web\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6618962Z   - D:\a\y901\y901\crates\y901-backend-win32\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6619541Z   - D:\a\y901\y901\crates\y901-backend-x11\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6620061Z   - D:\a\y901\y901\crates\y901-core\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6620586Z   - D:\a\y901\y901\crates\y901-extras\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6621134Z   - D:\a\y901\y901\crates\y901-render\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6621698Z   - D:\a\y901\y901\crates\y901-runtime\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6622257Z   - D:\a\y901\y901\crates\y901-shell\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6622779Z   - D:\a\y901\y901\crates\y901-ui\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6623306Z   - D:\a\y901\y901\crates\y901-widgets\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6623832Z   - D:\a\y901\y901\crates\y901\Cargo.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6624307Z   - D:\a\y901\y901\rust-toolchain.toml
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6625157Z ##[endgroup]
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.6636293Z 
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:57.9698878Z ... Cleaning D:\a\y901\y901\target ...
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:39:58.0394792Z ... Cleaning cargo registry (cache-all-crates: false) ...
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:40:01.6300652Z ... Cleaning cargo/bin ...
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:40:01.6380657Z ... Cleaning cargo git cache ...
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:40:01.6386859Z ... Saving cache ...
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:40:01.7472225Z [command]"C:\Program Files\Git\usr\bin\tar.exe" --posix -cf cache.tzst --exclude cache.tzst -P -C D:/a/y901/y901 --files-from manifest.txt --force-local --use-compress-program "zstd -T0"
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:40:04.1041799Z Sent 70713344 of 84880456 (83.3%), 67.5 MBs/sec
+Perf (Y901_PERF_GATE=1)	Post Run Swatinem/rust-cache@v2	2026-12-08T14:40:04.7069570Z Sent 84880456 of 84880456 (100.0%), 50.5 MBs/sec
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	﻿2026-12-08T14:40:04.8243729Z Post job cleanup.
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.0294979Z [command]"C:\Program Files\Git\bin\git.exe" version
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.0649421Z git version 2.56.1.windows.1
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.0730818Z Temporarily overriding HOME='D:\a\_temp\975baaea-5bbc-44dc-8f17-c7be66268fd1' before making global git config changes
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.0732145Z Adding repository directory to the temporary git global config as a safe directory
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.0742827Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\y901\y901
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.1157017Z Removing SSH command configuration
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.1170012Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.1592684Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.7338738Z Removing HTTP extra header
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.7348871Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:05.7740970Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.3422300Z Removing includeIf entries pointing to credentials config files
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.3435315Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.3781696Z includeif.gitdir:D:/a/y901/y901/.git.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.3782365Z includeif.gitdir:D:/a/y901/y901/.git/worktrees/*.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.3783010Z includeif.gitdir:/github/workspace/.git.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.3783920Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.3826640Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:D:/a/y901/y901/.git.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.4173697Z D:\a\_temp\git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.4225912Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:D:/a/y901/y901/.git.path D\:\\a\\_temp\\git\-credentials\-cb6b1986\-ec40\-4c78\-849f\-48b2e0c4a608\.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.4634038Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:D:/a/y901/y901/.git/worktrees/*.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.4985556Z D:\a\_temp\git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.5029753Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:D:/a/y901/y901/.git/worktrees/*.path D\:\\a\\_temp\\git\-credentials\-cb6b1986\-ec40\-4c78\-849f\-48b2e0c4a608\.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.5419505Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:/github/workspace/.git.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.5767527Z /github/runner_temp/git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.5812271Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-cb6b1986\-ec40\-4c78\-849f\-48b2e0c4a608\.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.6209754Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.6557186Z /github/runner_temp/git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.6598669Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-cb6b1986\-ec40\-4c78\-849f\-48b2e0c4a608\.config
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:06.6974760Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+Perf (Y901_PERF_GATE=1)	Post Run actions/checkout@v7	2026-12-08T14:40:07.2368851Z Removing credentials config 'D:\a\_temp\git-credentials-cb6b1986-ec40-4c78-849f-48b2e0c4a608.config'
+Perf (Y901_PERF_GATE=1)	Complete job	﻿2026-12-08T14:40:07.2568966Z Cleaning up orphan processes
+Perf (Y901_PERF_GATE=1)	Complete job	2026-12-08T14:40:07.2918502Z Terminate orphan process: pid (1480) (vctip)
+Perf (Y901_PERF_GATE=1)	Complete job	2026-12-08T14:40:07.2996167Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/upload-artifact@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

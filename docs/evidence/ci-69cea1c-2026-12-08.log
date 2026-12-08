@@ -1,0 +1,101 @@
+Y901 CI evidence (2026-12-08)
+run=48083529810
+head=69cea1cc55b5128d689e2cbd7b01ba564b5061d3
+event=push
+conclusion=success
+url=https://github.com/901548/y901/actions/runs/48083529810
+
+jobs:
+  cargo-semver-checks (public API vs latest tag): success
+  accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi): success
+  Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit): success
+  semver guard (breaking `!` commits require minor/major bump): success
+  accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia): success
+  text shaping (rustybuzz + bidi + clusters): success
+  cargo package (12 crates, no publish): success
+  web ARIA mirror (wasm32 + a11y feature): success
+  cargo-deny (advisories / licenses / bans / sources): success
+  wasm release bundles (web-build + independent budget): success
+  Linux Xvfb (X11 backend + cross-platform crates): success
+
+key log lines:
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:09.0598005Z ^[[1m^[[92m   Compiling^[[0m fdeflate v0.3.7
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:09.5427974Z ^[[1m^[[92m   Compiling^[[0m thiserror v1.0.69
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:09.7147796Z ^[[1m^[[92m   Compiling^[[0m bitflags v2.13.2
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:09.8357993Z ^[[1m^[[92m   Compiling^[[0m png v0.18.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:11.4283377Z ^[[1m^[[92m   Compiling^[[0m thiserror-impl v1.0.69
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:11.9926054Z ^[[1m^[[92m   Compiling^[[0m pin-utils v0.1.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:12.0253789Z ^[[1m^[[92m   Compiling^[[0m bitflags v1.3.2
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:12.0598645Z ^[[1m^[[92m   Compiling^[[0m unicode-bidi v0.3.18
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:12.3191531Z ^[[1m^[[92m   Compiling^[[0m nix v0.26.4
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:12.7178073Z ^[[1m^[[92m   Compiling^[[0m unicode-script v0.5.9
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:12.7655828Z ^[[1m^[[92m   Compiling^[[0m ttf-parser v0.25.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:13.0488688Z ^[[1m^[[92m   Compiling^[[0m y901-runtime v0.13.1 (/home/runner/work/y901/y901/crates/y901-runtime)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:13.8240512Z ^[[1m^[[92m   Compiling^[[0m rustbus_derive v0.5.0
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:13.9718245Z ^[[1m^[[92m   Compiling^[[0m y901-render v0.13.1 (/home/runner/work/y901/y901/crates/y901-render)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:14.3718514Z ^[[1m^[[92m   Compiling^[[0m y901-widgets v0.13.1 (/home/runner/work/y901/y901/crates/y901-widgets)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:15.7234703Z ^[[1m^[[92m   Compiling^[[0m rustbus v0.19.3
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:16.6226196Z ^[[1m^[[92m   Compiling^[[0m y901-backend-x11 v0.13.1 (/home/runner/work/y901/y901/crates/y901-backend-x11)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:18.8558874Z ^[[1m^[[92m   Compiling^[[0m y901-shell v0.13.1 (/home/runner/work/y901/y901/crates/y901-shell)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.2401565Z ^[[1m^[[92m   Compiling^[[0m y901 v0.13.1 (/home/runner/work/y901/y901/crates/y901)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.2623340Z ^[[1m^[[92m   Compiling^[[0m y901-workbench v0.1.0 (/home/runner/work/y901/y901/examples/workbench)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8729909Z ^[[1m^[[92m    Finished^[[0m `test` profile [unoptimized + debuginfo] target(s) in 12.39s
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8778080Z ^[[1m^[[92m     Running^[[0m unittests src/lib.rs (/home/runner/work/_temp/y901-workbench-target/debug/deps/y901_workbench-268ce335bedb2b87)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8790605Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8790956Z running 9 tests
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8797631Z test model::tests::cell_edit_updates_model_and_rejects_invalid_values ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8804975Z test model::tests::default_state_has_stable_data ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8805808Z test model::tests::date_validation_rejects_missing_invalid_and_out_of_range ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8807123Z ^[[1m^[[92m     Running^[[0m unittests src/main.rs (/home/runner/work/_temp/y901-workbench-target/debug/deps/y901_workbench-b2b1cfe2c6613493)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8807874Z test model::tests::save_task_validates_before_mutating ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8808313Z test ui::tests::inspector_polls_shared_state_in_idle ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8808750Z test ui::tests::closing_palette_programmatically_restores_focus ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8809240Z test ui::tests::main_tree_contains_product_components_and_dialog_fields ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8809716Z test ui::tests::preferences_switch_writes_shared_auto_save ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8810126Z test ui::tests::three_windows_share_default_model ... ok
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8810362Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8810617Z test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8810960Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8815670Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8815857Z running 0 tests
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8816099Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8816654Z test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8817097Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.8818470Z ^[[1m^[[92m   Doc-tests^[[0m y901_workbench
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.9135720Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.9136223Z running 0 tests
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.9136662Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.9137119Z test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:19.9137564Z 
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.0252352Z ^[[1m^[[92m    Checking^[[0m cfg-if v1.0.5
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.0253283Z ^[[1m^[[92m    Checking^[[0m simd-adler32 v0.3.10
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.0254636Z ^[[1m^[[92m    Checking^[[0m adler2 v2.0.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.0277189Z ^[[1m^[[92m    Checking^[[0m unicode-width v0.2.3
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.0545851Z ^[[1m^[[92m    Checking^[[0m crc32fast v1.5.6
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.0767824Z ^[[1m^[[92m    Checking^[[0m web-time v1.1.0
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.1050997Z ^[[1m^[[92m    Checking^[[0m bitflags v2.13.2
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.1204311Z ^[[1m^[[92m    Checking^[[0m miniz_oxide v0.9.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.1382331Z ^[[1m^[[92m    Checking^[[0m y901-core v0.13.1 (/home/runner/work/y901/y901/crates/y901-core)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.1657906Z ^[[1m^[[92m    Checking^[[0m miniz_oxide v0.8.9
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.1969520Z ^[[1m^[[92m    Checking^[[0m fdeflate v0.3.7
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.1997904Z ^[[1m^[[92m    Checking^[[0m y901-ui v0.13.1 (/home/runner/work/y901/y901/crates/y901-ui)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.4328370Z ^[[1m^[[92m    Checking^[[0m memoffset v0.7.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.4607923Z ^[[1m^[[92m    Checking^[[0m libc v0.2.191
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.5057926Z ^[[1m^[[92m    Checking^[[0m flate2 v1.1.11
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.5439493Z ^[[1m^[[92m    Checking^[[0m pin-utils v0.1.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.5685372Z ^[[1m^[[92m    Checking^[[0m bitflags v1.3.2
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.6028073Z ^[[1m^[[92m    Checking^[[0m unicode-bidi v0.3.18
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.8238108Z ^[[1m^[[92m    Checking^[[0m png v0.18.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.8777992Z ^[[1m^[[92m    Checking^[[0m thiserror v1.0.69
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:20.9167007Z ^[[1m^[[92m    Checking^[[0m ttf-parser v0.25.1
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:21.3807917Z ^[[1m^[[92m    Checking^[[0m unicode-script v0.5.9
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:21.6263870Z ^[[1m^[[92m    Checking^[[0m y901-runtime v0.13.1 (/home/runner/work/y901/y901/crates/y901-runtime)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:21.6518269Z ^[[1m^[[92m    Checking^[[0m y901-widgets v0.13.1 (/home/runner/work/y901/y901/crates/y901-widgets)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:21.9492777Z ^[[1m^[[92m    Checking^[[0m y901-render v0.13.1 (/home/runner/work/y901/y901/crates/y901-render)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:22.2074306Z ^[[1m^[[92m    Checking^[[0m nix v0.26.4
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:24.0737098Z ^[[1m^[[92m    Checking^[[0m rustbus v0.19.3
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:24.5627834Z ^[[1m^[[92m    Checking^[[0m y901-backend-x11 v0.13.1 (/home/runner/work/y901/y901/crates/y901-backend-x11)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:25.2573743Z ^[[1m^[[92m    Checking^[[0m y901-shell v0.13.1 (/home/runner/work/y901/y901/crates/y901-shell)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:25.3233052Z ^[[1m^[[92m    Checking^[[0m y901 v0.13.1 (/home/runner/work/y901/y901/crates/y901)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:25.3437437Z ^[[1m^[[92m    Checking^[[0m y901-workbench v0.1.0 (/home/runner/work/y901/y901/examples/workbench)
+Linux Xvfb (X11 backend + cross-platform crates)	Reference app workbench (Linux host)	2026-12-08T14:40:25.5778794Z ^[[1m^[[92m    Finished^[[0m `dev` profile [unoptimized + debuginfo] target(s) in 5.63s

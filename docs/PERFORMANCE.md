@@ -251,6 +251,8 @@ powershell -NoProfile -File scripts/perf-gate.ps1 -SelfTest   # 只测失败分�
 > GPU 的 runner 上以 `SKIP[GPU]` 留痕跳过；summary 会写 `skipped`、
 > `releaseReady=false`，最终行是 `PERF GATE NOT RELEASABLE (SKIP GPU: N)`。
 > CI 包装层只接受"纯 GPU skip"的退出码 2；混入依赖/网络错误仍会红。
+> 2026-12-08 手动 run `48083550132` 在无 GPU runner 上已验证：1 项 SKIP、
+> 其余 8 项 PASS，workflow 判成功但明确不可发布。
 
 每次运行都会写稳定 JSON，默认 `target/perf-gate-summary.json`（CI 作为 artifact
 上传，并在 job summary 中列出每项状态/耗时）：

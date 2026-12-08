@@ -27,8 +27,9 @@
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
 - **下一步（2026-12-08 晚）**: 0.13.1 已发布并通过 crates.io/consumer/docs.rs
-  验证；tag `v0.13.0` / `v0.13.1`、GitHub Release 与 `main` 均已推送。当前收尾为
-  推送 Perf gate GPU-skip 修复、手动触发 Perf gate 验证并归档 CI 证据。
+  验证；tag `v0.13.0` / `v0.13.1`、GitHub Release 与 `main` 均已推送；
+  Perf gate GPU-skip 修复已通过手动 Perf gate 与 main CI。当前只剩证据提交的
+  最终 docs-only CI 观察，随后进入下一阶段规划。
   真实输入法/物理跨显示器/真人读屏仍为手工项；
   跨窗口拖放仍只有平台级载荷语义。0.12 M5 Web 实验项保持默认关闭，
   不作为 0.13 主线承诺。
@@ -80,6 +81,15 @@
 - **验证**：`perf-gate.ps1 -SelfTest` PASS；本机 `-Only stats -SkipGpu`
   两条 stats 均 PASS、`skipped=0`；`render_stats_enabled` /
   `render_stats_disabled` release 测试二进制编译通过。
+- **CI 验证**：推送后手动触发 Perf gate run `48083550132`（`69cea1c`）在
+  无 GPU runner 上成功结束：`render_stats（D3D11）` 为 `skip`，其余 8 项
+  PASS，`skipped=1` / `releaseReady=false` / `exitCode=2`；workflow 包装层
+  输出 `仅 GPU SKIP（1 项）；CI 判定成功但不可发布`。证据
+  [CI 日志](evidence/ci-perf-gate-48083550132-2026-12-08.log)、
+  [summary](evidence/performance/perf-gate-summary-48083550132-2026-12-08.json)。
+- **推送 CI**：`69cea1c` 的 main CI run `48083529810` **11/11 job 全绿**，
+  覆盖 Windows gate、Linux Xvfb、shaping、Web/ARIA、打包、deny、semver
+  与 wasm release 预算。证据 [CI 日志](evidence/ci-69cea1c-2026-12-08.log)。
 
 ## 2026-12-08（续一百七十九）：0.13.1 发布完成
 
