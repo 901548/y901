@@ -21,11 +21,11 @@
     "atlasUploadBytes": 20524,
     "damagedPixels": 2073600,
     "presentBlockingMeasured": true,
-    "wallUs": 18671.1,
+    "wallUs": 19466.1,
     "upload": {
       "status": "measured",
       "unit": "us",
-      "value": 701.9
+      "value": 669.5
     }
   },
   "scenarios": {
@@ -71,11 +71,11 @@
       },
       "wallUs": {
         "samples": 60,
-        "min": 3042.7,
-        "median": 6600.2,
-        "p95": 8224.3,
-        "p99": 34772.8,
-        "max": 34772.8,
+        "min": 3085.3,
+        "median": 6608.7,
+        "p95": 8132.3,
+        "p99": 41795.4,
+        "max": 41795.4,
         "backendStageSumLeWall": true
       },
       "stages": {
@@ -95,9 +95,9 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 0.2,
-          "median": 0.5,
-          "p95": 0.8,
+          "min": 0.1,
+          "median": 0.3,
+          "p95": 0.7,
           "p99": 0.9,
           "max": 0.9,
           "framesWithoutSample": 0
@@ -106,11 +106,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 169.8,
-          "median": 186.0,
-          "p95": 239.5,
-          "p99": 385.5,
-          "max": 385.5,
+          "min": 162.8,
+          "median": 187.8,
+          "p95": 310.8,
+          "p99": 432.3,
+          "max": 432.3,
           "framesWithoutSample": 0
         },
         "cpu_raster": {
@@ -125,11 +125,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 34.1,
-          "median": 49.2,
-          "p95": 63.4,
-          "p99": 89.6,
-          "max": 89.6,
+          "min": 31.5,
+          "median": 44.0,
+          "p95": 61.5,
+          "p99": 67.8,
+          "max": 67.8,
           "framesWithoutSample": 0
         },
         "pixel_convert": {
@@ -152,11 +152,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 91.5,
-          "median": 174.85,
-          "p95": 248.2,
-          "p99": 805.3,
-          "max": 805.3,
+          "min": 54.9,
+          "median": 161.6,
+          "p95": 344.3,
+          "p99": 1735.8,
+          "max": 1735.8,
           "framesWithoutSample": 0
         },
         "after_present": {
@@ -168,10 +168,10 @@
           "unit": "us",
           "samples": 60,
           "min": 140.288,
-          "median": 147.456,
-          "p95": 6097.92,
-          "p99": 11810.816,
-          "max": 11810.816,
+          "median": 147.968,
+          "p95": 6111.232,
+          "p99": 13115.392,
+          "max": 13115.392,
           "framesWithoutSample": 0
         },
         "compositor": {
@@ -244,11 +244,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 91.5,
-          "median": 174.85,
-          "p95": 248.2,
-          "p99": 805.3,
-          "max": 805.3,
+          "min": 54.9,
+          "median": 161.6,
+          "p95": 344.3,
+          "p99": 1735.8,
+          "max": 1735.8,
           "framesWithoutSample": 0
         },
         "compositor": {
@@ -306,11 +306,11 @@
       },
       "wallUs": {
         "samples": 60,
-        "min": 5865.7,
-        "median": 6605.0,
-        "p95": 8264.5,
-        "p99": 8586.5,
-        "max": 8586.5,
+        "min": 5880.3,
+        "median": 6594.9,
+        "p95": 8204.9,
+        "p99": 8344.5,
+        "max": 8344.5,
         "backendStageSumLeWall": true
       },
       "stages": {
@@ -331,10 +331,10 @@
           "unit": "us",
           "samples": 60,
           "min": 0.5,
-          "median": 0.7,
-          "p95": 1.5,
-          "p99": 2.0,
-          "max": 2.0,
+          "median": 1.3,
+          "p95": 2.0,
+          "p99": 2.6,
+          "max": 2.6,
           "framesWithoutSample": 0
         },
         "command_gen": {
@@ -342,10 +342,10 @@
           "unit": "us",
           "samples": 60,
           "min": 4.3,
-          "median": 5.55,
-          "p95": 9.2,
-          "p99": 11.8,
-          "max": 11.8,
+          "median": 8.65,
+          "p95": 14.9,
+          "p99": 19.5,
+          "max": 19.5,
           "framesWithoutSample": 0
         },
         "cpu_raster": {
@@ -360,11 +360,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 6.0,
-          "median": 8.7,
-          "p95": 17.0,
-          "p99": 29.2,
-          "max": 29.2,
+          "min": 6.3,
+          "median": 13.8,
+          "p95": 24.3,
+          "p99": 36.7,
+          "max": 36.7,
           "framesWithoutSample": 0
         },
         "pixel_convert": {
@@ -387,11 +387,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 71.3,
-          "median": 159.75,
-          "p95": 255.8,
-          "p99": 347.8,
-          "max": 347.8,
+          "min": 63.1,
+          "median": 174.9,
+          "p95": 278.6,
+          "p99": 323.3,
+          "max": 323.3,
           "framesWithoutSample": 0
         },
         "after_present": {
@@ -402,11 +402,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 63.488,
+          "min": 64.512,
           "median": 65.536,
-          "p95": 68.608,
-          "p99": 71.68,
-          "max": 71.68,
+          "p95": 67.584,
+          "p99": 68.608,
+          "max": 68.608,
           "framesWithoutSample": 0
         },
         "compositor": {
@@ -479,11 +479,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 71.3,
-          "median": 159.75,
-          "p95": 255.8,
-          "p99": 347.8,
-          "max": 347.8,
+          "min": 63.1,
+          "median": 174.9,
+          "p95": 278.6,
+          "p99": 323.3,
+          "max": 323.3,
           "framesWithoutSample": 0
         },
         "compositor": {
@@ -541,11 +541,11 @@
       },
       "wallUs": {
         "samples": 60,
-        "min": 0.0,
+        "min": 0.1,
         "median": 0.1,
-        "p95": 0.1,
-        "p99": 0.1,
-        "max": 0.1,
+        "p95": 0.2,
+        "p99": 0.2,
+        "max": 0.2,
         "backendStageSumLeWall": true
       },
       "stages": {

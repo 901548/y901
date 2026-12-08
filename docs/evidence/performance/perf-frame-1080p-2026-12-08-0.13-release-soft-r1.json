@@ -21,7 +21,7 @@
     "atlasUploadBytes": 0,
     "damagedPixels": 2073600,
     "presentBlockingMeasured": true,
-    "wallUs": 7863.3,
+    "wallUs": 7452.7,
     "upload": {
       "status": "unavailable",
       "reason": "冷启动帧未经过 upload 阶段"
@@ -70,11 +70,11 @@
       },
       "wallUs": {
         "samples": 60,
-        "min": 3972.0,
-        "median": 4501.4,
-        "p95": 5322.6,
-        "p99": 5939.0,
-        "max": 5939.0,
+        "min": 3907.8,
+        "median": 4291.25,
+        "p95": 7060.0,
+        "p99": 7269.6,
+        "max": 7269.6,
         "backendStageSumLeWall": true
       },
       "stages": {
@@ -94,11 +94,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 184.1,
-          "median": 224.45,
-          "p95": 333.7,
-          "p99": 454.6,
-          "max": 454.6,
+          "min": 182.1,
+          "median": 199.3,
+          "p95": 272.6,
+          "p99": 327.1,
+          "max": 327.1,
           "framesWithoutSample": 0
         },
         "command_gen": {
@@ -109,11 +109,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 3398.1,
-          "median": 3580.5,
-          "p95": 4215.2,
-          "p99": 5043.8,
-          "max": 5043.8,
+          "min": 3382.3,
+          "median": 3565.25,
+          "p95": 3715.1,
+          "p99": 4313.5,
+          "max": 4313.5,
           "framesWithoutSample": 0
         },
         "upload": {
@@ -144,11 +144,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 355.3,
-          "median": 595.95,
-          "p95": 1070.0,
-          "p99": 1744.0,
-          "max": 1744.0,
+          "min": 328.6,
+          "median": 506.1,
+          "p95": 3272.0,
+          "p99": 3337.2,
+          "max": 3337.2,
           "framesWithoutSample": 0
         },
         "after_present": {
@@ -229,11 +229,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 355.3,
-          "median": 595.95,
-          "p95": 1070.0,
-          "p99": 1744.0,
-          "max": 1744.0,
+          "min": 328.6,
+          "median": 506.1,
+          "p95": 3272.0,
+          "p99": 3337.2,
+          "max": 3337.2,
           "framesWithoutSample": 0
         },
         "compositor": {
@@ -291,11 +291,11 @@
       },
       "wallUs": {
         "samples": 60,
-        "min": 50.0,
-        "median": 51.95,
-        "p95": 65.4,
-        "p99": 93.7,
-        "max": 93.7,
+        "min": 50.6,
+        "median": 52.0,
+        "p95": 56.9,
+        "p99": 70.4,
+        "max": 70.4,
         "backendStageSumLeWall": true
       },
       "stages": {
@@ -315,11 +315,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 2.6,
-          "median": 3.4,
-          "p95": 7.7,
-          "p99": 34.5,
-          "max": 34.5,
+          "min": 2.5,
+          "median": 2.85,
+          "p95": 3.1,
+          "p99": 3.2,
+          "max": 3.2,
           "framesWithoutSample": 0
         },
         "command_gen": {
@@ -330,11 +330,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 27.5,
-          "median": 28.75,
-          "p95": 31.3,
-          "p99": 47.7,
-          "max": 47.7,
+          "min": 28.5,
+          "median": 29.35,
+          "p95": 30.5,
+          "p99": 35.0,
+          "max": 35.0,
           "framesWithoutSample": 0
         },
         "upload": {
@@ -365,11 +365,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 18.3,
+          "min": 18.9,
           "median": 19.3,
-          "p95": 30.4,
-          "p99": 41.4,
-          "max": 41.4,
+          "p95": 23.6,
+          "p99": 38.4,
+          "max": 38.4,
           "framesWithoutSample": 0
         },
         "after_present": {
@@ -450,11 +450,11 @@
           "status": "measured",
           "unit": "us",
           "samples": 60,
-          "min": 18.3,
+          "min": 18.9,
           "median": 19.3,
-          "p95": 30.4,
-          "p99": 41.4,
-          "max": 41.4,
+          "p95": 23.6,
+          "p99": 38.4,
+          "max": 38.4,
           "framesWithoutSample": 0
         },
         "compositor": {
