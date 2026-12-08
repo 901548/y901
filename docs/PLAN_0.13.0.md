@@ -1,6 +1,7 @@
 # Y901 0.13 开发路线图
 
-> 状态：M0 / M1 已完成，M2 核心契约、Win32/X11 接线与示例已落盘，平台验收进行中（2026-12-07）
+> 状态：M0 / M1 已完成；M2 核心契约、Win32/X11 隔离与双平台门禁已验证，
+> 示例人工外观与真实硬件输入法/DPI 验收待完成（2026-12-08）
 > 起点：0.12.0 已发布（代码候选 `be8634e`、证据/tag 提交 `923b917`、
 > tag object `3924ccad`），工作树干净，`main` 由 docs-only 提交维护。
 > 主题：**Product Performance & Application Shell**
@@ -240,16 +241,17 @@ Tooltip 和 Popover。0.13 不需要再证明“控件数量”，而要证明�
 
 目标：把“能并行打开几个窗口”升级为“应用可以管理窗口生命周期”。
 
-> 状态（2026-12-08）：**核心契约、Win32/X11 动态窗口生命周期、聚焦与
-> 焦点/IME/弹层/DPI 隔离已验证；示例人工验收、跨窗口拖放 payload 与最终
-> 平台门禁仍属后续工作**。
+> 状态（2026-12-08）：**核心契约、Win32/X11 动态窗口生命周期、聚焦、
+> 焦点/IME/弹层/DPI 隔离及 Windows/Linux 全量门禁已验证；示例人工外观、
+> 真实输入法/物理跨显示器与跨窗口拖放 payload 仍属后续工作**。
 > `WindowId` / `SessionHandle` / `WindowRequest` / `SessionEvent` /
 > `SessionError`、会话协调器、`run_loop_with_session` 与 Web unsupported
 > 已进入工作树；Win32/X11 的 `run_session` / `request_focus`、平台会话测试、
 > shell 重导出和 `multi_window` 会话示例也已落盘。Win32 真窗口与 X11 Xvfb
 > 已跑通动态开关窗和聚焦；Win32 焦点/IME/原生弹层 DPI 与 X11 grab/XID/
-> root children 隔离已补真实回归；跨窗口拖放只保留平台级语义，示例人工验收
-> 和全量门禁尚未完成。
+> root children 隔离已补真实回归。干净树候选 `de38732` 上 Windows 完整门禁
+> 与 Linux 15/15 步验收均已通过；跨窗口拖放只保留平台级语义，示例人工外观
+> 与真实硬件输入法/DPI 验收尚未完成。
 
 #### 契约设计
 
@@ -342,8 +344,12 @@ impl SessionHandle {
 - [ ] `multi_window` 人工验收：三窗口、关闭中间偏好窗口、运行期新建/关闭、
   `F1`/`F2` 聚焦和 `Ctrl+Q` 否决路径。
 - [ ] 参考应用人工验收：只依赖公开 API 管理窗口，不直接依赖平台 backend。
-- [ ] 平台门禁与证据：记录 Win32/X11/Web 的行为差异；未跑过的真窗口和
-  Xvfb 项不得打勾。
+- [x] 平台门禁与证据（2026-12-08，`de38732`）：Windows 完整 `GATE OK`
+  （2191/101/269，include-ignored 2292，inventory 232/2283）；Linux
+  15/15 步 `EXIT_0`、`SKIP_COUNT=0`（2126/44/269）。证据
+  [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)、
+  [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
+  Win32/X11/Web 的行为边界已在设计文档记录；未覆盖项保留在“待完成”。
 
 #### 验收
 

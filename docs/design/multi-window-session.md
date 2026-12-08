@@ -2,13 +2,16 @@
 
 > 状态（2026-12-08）：**核心契约、Win32/X11 动态生命周期与聚焦已验证；
 > Win32 焦点/IME/原生弹层 DPI 隔离、X11 grab/XID/root children 已补真实平台
-> 回归；示例人工外观验收与最终发布门禁仍待完成**。
+> 回归；干净树候选 `de38732` 的 Windows 完整门禁与 Linux 15/15 步验收均已
+> 通过。示例人工外观、真实硬件输入法/DPI 与跨窗口拖放 payload 仍待完成**。
 > `WindowId`、`SessionHandle`、请求/事件/错误类型、会话协调器、
 > `run_loop_with_session` 已进入 `y901-runtime` 工作树；Win32/X11 均已有
 > `run_session` / `request_focus` 与平台会话测试，`multi_window` 已改为
 > 会话示例，Web 已明确返回 unsupported。Win32 真窗口动态生命周期、
 > `native_popup_win32` 24 条真实窗口用例、X11 Xvfb 动态开关/聚焦/20 轮循环、
-> `real_window` 72 条用例均已实测通过；跨窗口拖放只有平台级语义，没有进程内
+> `real_window` 72 条用例均已实测通过；Linux 全量 2126/44/269、15/15 步
+> `EXIT_0`、`SKIP_COUNT=0`，Windows 完整门禁 2191/101/269，两份证据均绑定
+> `HEAD=de38732` / `WORKTREE_DIRTY=0`。跨窗口拖放只有平台级语义，没有进程内
 > payload，详见 §10。
 >
 > 权威定义：

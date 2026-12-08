@@ -11,7 +11,7 @@
 - **tags**: v0.1.0 ~ **v0.12.0**（0.12.0 已发布到 crates.io；v0.11.0 是上一版；tag 指向证据提交 `923b917`）；历史版本说明见 `RELEASE_NOTES_v0.2.1.md` ~ `v0.12.0`；**crates.io 发布手册见 [docs/CRATES_IO.md](CRATES_IO.md)**。
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
-- **测试记录（0.13 M2 工作树，当前）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`，证据 [numbers.txt](evidence/numbers.txt)；本轮先绑定工作树，候选提交后再在干净树重跑并替换为 `WORKTREE_DIRTY=0`。Linux 本阶段已用 WSL/Xvfb 跑 X11 `real_window` 与 `session_runtime` 专项，但完整 Linux 门禁仍引用 0.12 干净树快照，0.13 M2 尚未在 Linux 全量复跑。
+- **测试记录（0.13 M2 干净树候选，当前）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
 - **inventory**: **232 binaries / 2283 tests**（sum=2283 == listed=2283）；[test-inventory.txt](evidence/test-inventory.txt)。
 - **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
@@ -23,11 +23,12 @@
 - **下一步（2026-12-08）**: 0.13 M0 / M1 已完成。M2 核心多窗口会话契约、
   Win32/X11 `run_session` / `request_focus`、`multi_window` 会话示例和 shell
   重导出已落盘；Win32 焦点/IME/原生弹层 DPI 隔离与 X11 grab/XID/root
-  children 回归已实测通过。剩余：跨窗口拖放的平台语义已记录但未提供进程内
-  payload、`multi_window` 人工外观走查、完整 Linux 门禁、候选提交后的干净树
-  证据与推送。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
+  children 回归已实测通过；Windows 完整 `GATE OK` 与 Linux 15/15 步验收均已
+  在干净树候选 `de38732` 上通过。剩余：跨窗口拖放的平台语义已记录但未提供
+  进程内 payload、`multi_window` 人工外观走查、真实输入法/物理跨显示器硬件
+  验收与推送。0.12 M5 Web 实验项仍保持默认关闭，不作为 0.13 主线承诺。
 
-## 2026-12-08（续一百六十七）：0.13 M2 X11 grab 与 Win32 焦点/IME/DPI 隔离（工作树）
+## 2026-12-08（续一百六十七）：0.13 M2 X11 grab 与 Win32 焦点/IME/DPI 隔离（候选 `de38732`）
 
 - **X11 主窗口 grab**：MouseUp 不再直接 Ungrab 后清本地状态，而是登记
   `main_pointer_release_pending`，由 `after_frame` 的 Ungrab+Sync 成功后再清；
@@ -55,9 +56,17 @@
   `--include-ignored` **2292 passed / 0 failed**；inventory **232 binaries /<!-- counts-exempt -->
   2283 tests**。证据 [numbers.txt](evidence/numbers.txt)、
   [test-inventory.txt](evidence/test-inventory.txt)。
+- **Linux 全量验收**：WSL2 + Xvfb + llvmpipe 在干净树候选 `de38732`
+  上跑完 15/15 步 `EXIT_0`、`SKIP_COUNT=0`；Linux workspace **2126 passed /
+  44 ignored / 269 targets**，`real_window` **72+2 ignored**，
+  `session_runtime --ignored` **3/0**。证据
+  [linux-numbers.txt](evidence/linux-numbers.txt)、
+  [linux-verify-2026-12-08-m2-isolation.log](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
+- **干净树证据**：Windows 与 Linux 两份计数均绑定 `HEAD=de38732` /
+  `WORKTREE_DIRTY=0`；提交 A 只含实现/测试/文档，证据 B 随后单独提交。
 - **仍缺**：跨窗口拖放只有平台级 HWND/XDND 语义，没有进程内 payload；
-  `multi_window` 人工外观走查、完整 Linux 门禁、候选提交后的干净树证据和推送
-  尚未完成。IME/DPI 新用例使用合成消息与 forced-soft 路径，不等于真实输入法/
+  `multi_window` 人工外观走查、真实输入法/物理跨显示器硬件验收和推送尚未
+  完成。IME/DPI 新用例使用合成消息与 forced-soft 路径，不等于真实输入法/
   物理跨显示器验收。
 
 ## 2026-12-07（续一百六十六）：0.13 M2 多窗口会话核心契约落盘（工作树）
