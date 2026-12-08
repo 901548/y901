@@ -383,6 +383,11 @@ cargo run -p y901-shell --features a11y --example a11y_demo
   Tab 不能逃出模态框，外部点击不误关，`Esc` 关闭后焦点回到触发按钮，
   Enter 提交后 Host 收到 `overlays.dialog.ok`。每步核对 IME 代理描述与
   Chrome AX 的 modal / activedescendant 目标角色和名字。
+  0.13 M4 的 `CommandPalette` 另在 `examples/workbench` Web 页验收：
+  dialog 直接子节点只有虚拟 `textbox` 查询框与 `listbox`，`option` 嵌在
+  listbox 下，`aria-activedescendant` 由 listbox 承载；真实 Chrome DOM 断言
+  `directOptions=0`、`listboxOptions=4`，证据
+  [`workbench-web-smoke-2026-12-08-palette-aria.log`](evidence/cross-platform/workbench-web-smoke-2026-12-08-palette-aria.log)。
   这补上了 Web 集合、标签、复合控件与浮层的机器证据；
   另外 `scripts/nvda-web-smoke.ps1` 已让真实 NVDA 2026.2 对真实非 headless
   Chrome 中的多行代理产生语音事件（`NVDA_WEB_SMOKE_OK`），覆盖“备注 / 编辑框 /

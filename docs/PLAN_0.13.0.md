@@ -382,8 +382,10 @@ impl SessionHandle {
 
 - `CommandPalette`：15 条单元测试；键盘/鼠标选择、过滤、无结果态、禁用项、
   虚拟 OPTION、焦点归还和 Win32 空格输入均已覆盖。快捷键打开仍由应用层
-  处理，示例用 `Host::event` 演示 `Ctrl+K`。已知 P2：Web ARIA 仍由 dialog
-  承载 query/value，选项尚未包在 listbox 父节点下；留作后续独立改动。
+  处理，示例用 `Host::event` 演示 `Ctrl+K`。Web ARIA 层级已修正为
+  dialog > textbox 查询框 + listbox；option 嵌在 listbox 下，
+  `aria-activedescendant` 由 listbox 承载。`examples/workbench` 的 `a11y`
+  feature 与 `scripts/workbench-web-smoke.ps1` 已加入真实 Chrome DOM 断言。
 - `ToastQueue`：18 条单元测试；队列/可见上限、超时、手动关闭、动作按钮、
   ALERT 虚拟语义和无泄漏定时器已覆盖。命中矩形改为可见卡片并集，空队列
   不再拦截底层点击；多卡片间隙仍属于并集包围盒，精确逐卡片命中断层需要

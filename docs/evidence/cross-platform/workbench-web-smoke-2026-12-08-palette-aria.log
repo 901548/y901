@@ -1,0 +1,18 @@
+[workbench-smoke] build wasm32 ...
+   Compiling y901-widgets v0.13.0 (F:\Y901\crates\y901-widgets)
+   Compiling y901-shell v0.13.0 (F:\Y901\crates\y901-shell)
+   Compiling y901 v0.13.0 (F:\Y901\crates\y901)
+   Compiling y901-workbench v0.1.0 (F:\Y901\examples\workbench)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.49s
+[workbench-smoke] wasm-bindgen CLI 未安装，回退 wasm-pack ...
+[INFO]: Checking for the Wasm target...
+[INFO]: Compiling to Wasm...
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.20s
+[INFO]: Installing wasm-bindgen...
+[INFO]: License key is set in Cargo.toml but no LICENSE file(s) were found; Please add the LICENSE file(s) to your project directory
+[INFO]: :-) Done in 0.92s
+[INFO]: :-) Your wasm pkg is ready to publish at F:\Y901\examples\workbench\web\pkg.
+CDP_RESULT={"mode":"workbench","title":"Y901 工作台","canvas":{"width":1182,"height":648,"sampled":109420,"colors":6,"nonBackground":23285},"requiredIds":["workbench.root","workbench.table","workbench.palette","workbench.toasts","workbench.dialog"],"paletteOpenedByCtrlK":true,"paletteClosedByCtrlK":true,"paletteAria":{"dialogRole":"dialog","searchRole":"textbox","listboxRole":"listbox","listboxParent":"workbench.palette","dialogActive":"","listboxActive":"y901-a11y-workbench_u2e_palette_u23_item0","directOptions":0,"listboxOptions":4},"renderer":"2d"}
+WORKBENCH_WEB_PROBE_EXIT=0
+WORKBENCH_WEB_RESULT={"mode":"workbench","title":"Y901 工作台","canvas":{"width":1182,"height":648,"sampled":109420,"colors":6,"nonBackground":23285},"requiredIds":["workbench.root","workbench.table","workbench.palette","workbench.toasts","workbench.dialog"],"paletteOpenedByCtrlK":true,"paletteClosedByCtrlK":true,"paletteAria":{"dialogRole":"dialog","searchRole":"textbox","listboxRole":"listbox","listboxParent":"workbench.palette","dialogActive":"","listboxActive":"y901-a11y-workbench_u2e_palette_u23_item0","directOptions":0,"listboxOptions":4},"renderer":"2d"}
+[workbench-smoke] PASS

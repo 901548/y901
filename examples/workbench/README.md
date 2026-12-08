@@ -49,7 +49,7 @@ rustup target add wasm32-unknown-unknown
 
 ```powershell
 cd examples/workbench
-wasm-pack build --target web --out-dir web/pkg
+wasm-pack build --target web --out-dir web/pkg --features a11y
 python -m http.server 8080 --directory web
 ```
 
@@ -59,10 +59,14 @@ python -m http.server 8080 --directory web
 
 ```powershell
 cd examples/workbench
-cargo build --target wasm32-unknown-unknown
+cargo build --target wasm32-unknown-unknown --features a11y
 wasm-bindgen --target web --out-dir web/pkg `
   target/wasm32-unknown-unknown/debug/y901_workbench.wasm
 ```
+
+`a11y` 特征会安装隐藏的 ARIA 镜像，浏览器读屏器与
+`scripts/workbench-web-smoke.ps1` 的结构断言依赖它；不带该特征时 canvas
+仍可正常渲染，但辅助技术读不到 UI 语义。
 
 ## 已知限制
 

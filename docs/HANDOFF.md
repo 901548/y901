@@ -3,7 +3,7 @@
 > 最后更新：**2026-12-08（Asia/Shanghai）** · **`0.12.0` 已发布**（代码候选 `be8634e`，证据/tag 提交 `923b917`，tag object `3924ccad`）；crates.io 12/12、GitHub Release、独立 consumer 与 docs.rs 12/12 均已验证。M1–M4 完成，M5 是默认关闭的实验切片。发布提交 CI 运行 `47808493716` 全绿；Win32 UIA 原生弹层 9/9 PASS。
 > **下一步**：0.13 M0–M3 已提交并推送。M3 收口提交为 `6a65d1d`，
 > main CI `47964110529` 11/11 全绿。M4 参考应用与审查修复已在工作树完成
-> 本机验收：Windows 2285/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
+> 本机验收：Windows 2286/101/269、Linux Xvfb 三窗口、Workbench Web smoke、
 > 完整 Web smoke（末行 `WEB SMOKE: PASS`）全部通过，workbench 已接入
 > gate/CI。M4 已推送：最终提交 `0c7c97f`，main CI `47978202142` 12/12 全绿
 > （Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy）。
@@ -32,6 +32,9 @@
 > 三个真实 X11 窗口、Workbench Web smoke、完整 Web smoke 均 PASS；文档与
 > gate/CI 接入已完成。**Windows 三窗口纯视觉人工走查仍未做**；不打 tag、
 > 不发布 0.13。
+> **CommandPalette Web ARIA 已修**：dialog 下改为虚拟 textbox 查询框 +
+> listbox，option 嵌在 listbox，`aria-activedescendant` 由 listbox 承载；
+> workbench `a11y` feature 与真实 Chrome DOM 断言已接入。
 > 后续：① Windows 三窗口纯视觉人工走查；② `multi_window` 人工外观走查、
 > 真实输入法与物理跨显示器硬件验收；③ 0.13 发布准备（tag/release 尚未开始）。
 > 跨窗口拖放只有平台级 HWND/XDND 语义，不做进程内 payload；合成 IME/DPI
@@ -52,10 +55,11 @@
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据 | `PUBLISH: OK（0.11.0）`；12/12 crate 均为 `max_version=0.11.0` / `yanked=false`；GitHub Release 已发布；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 | [publish](evidence/publish-v0.11.0-2026-12-07.log)、[crates.io](evidence/crates-io-v0.11.0-2026-12-07.log)、[GitHub Release](evidence/github-release-v0.11.0-2026-12-07.log)、[consumer](evidence/downstream-consumer-v0.11.0-2026-12-07.log)、[docs.rs](evidence/docsrs-v0.11.0-2026-12-07.log) |
 | 构建产物 / 临时目录 | **只写 `F:\Y901\target*`**：`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份 | `docs/evidence/disk-migration-2026-12-06.log` |
-| Windows 测试 | **2285 passed / 0 failed / 101 ignored / 269 targets**；inventory **232 binaries / 2377 tests**（2026-12-08 0.13 M4 工作树；`HEAD=6a65d1d`，工作树未提交，不是干净树发布证据） | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
-| `--include-ignored` 全量 | **2386 passed / 0 failed / 269 targets**（2026-12-08 0.13 M4 工作树；`HEAD=6a65d1d`，工作树未提交） | `docs/evidence/numbers.txt` |
+| Windows 测试 | **2286 passed / 0 failed / 101 ignored / 269 targets**；inventory **232 binaries / 2378 tests**（2026-12-08 0.13 M4 + ARIA 工作树；`HEAD=7f0679b`，工作树未提交，不是干净树发布证据） | `docs/evidence/numbers.txt`、`docs/evidence/test-inventory.txt` |
+| `--include-ignored` 全量 | **2387 passed / 0 failed / 269 targets**（2026-12-08 0.13 M4 + ARIA 工作树；`HEAD=7f0679b`，工作树未提交） | `docs/evidence/numbers.txt` |
 | Linux（X11 真 X 服务器 + workspace clippy） | **0.13 M3 干净树证据（`894507f`）**：最终记录为 **2204 passed / 44 ignored / 269 targets**，15 步全 EXIT_0、`SKIP_COUNT=0`（golden **37**；`real_window` **72+2 ignored**；`session_runtime --ignored` **3/0**；X11 GPU **4/4**；protocol-resize **10/10**）；日志带 `HEAD=894507f` / `WORKTREE_DIRTY=0` | `docs/evidence/linux-numbers.txt`、`docs/evidence/cross-platform/linux-verify-2026-12-08.log` |
 | Linux/Web M4 参考应用（2026-12-08 工作树） | **PASS**：Xvfb 下三个真实 X11 窗口（1080x720 / 460x320 / 460x420，首帧约 265.8 / 359.8 / 410.1 ms，SoftBackend + MIT-SHM，截图非黑屏）；Workbench Web smoke 的 `paletteOpenedByCtrlK` / `paletteClosedByCtrlK` 均为 true；完整 Web smoke 末行 `WEB SMOKE: PASS`，WebGL wasm 1,133,829 / 1,245,184 B | [Linux 日志](evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log)、[截图](evidence/cross-platform/workbench-linux-xvfb-2026-12-08.png)、[Workbench Web](evidence/cross-platform/workbench-web-smoke-2026-12-08.log)、[完整 Web](evidence/cross-platform/web-smoke-2026-12-08.log) |
+| CommandPalette Web ARIA（2026-12-08 工作树） | **PASS**：workbench 开启 `a11y` feature 后，真实 Chrome DOM 为 `dialog > textbox#search + listbox#listbox > option`；`listboxParent=workbench.palette`、`dialogActive=""`、`listboxActive=…#item0`、`directOptions=0`、`listboxOptions=4` | [证据](evidence/cross-platform/workbench-web-smoke-2026-12-08-palette-aria.log) |
 | Win32 UIA 原生弹层（0.12 当前 HEAD） | **9/9 PASS**：真实窗口串行验证几何/输入/焦点、独立 UIA 根与 Action 回派、挂载失败保留原生表面、surface-local bounds、三层 z-order/IME、键盘路由、IME 锚点延迟、外部销毁重建与整栈回退；日志带 `HEAD=3c5fec7` / `WORKTREE_DIRTY=0` | `docs/evidence/a11y-smoke-2026-12-07.log` |
 | 0.11.0 平台证据 | **Windows / Linux / Win32 UIA / cargo-deny 全部 PASS**：Windows 2162/97/266、include-ignored 2259；Linux 2102/40/266（15 步全 0）；Win32 原生弹层 UIA 9/9；`cargo deny check` 使用缓存 advisory 镜像完成，结果为 `advisories ok`。所有平台证据均标 `HEAD=5d0e91f` / `WORKTREE_DIRTY=0` | `docs/evidence/numbers-v0.11.0-release-snapshot.txt`、`linux-numbers.txt`、`a11y-smoke-2026-12-06.log`、`cross-platform/linux-verify-2026-12-06-release.log`、`cargo-deny-online-v0.11.0-2026-12-06.log` |
 | Web 跨浏览器 | **Firefox 159.0 与 WebKit 27.2 均 PASS（2026-12-07 复跑）**：真实交互、Tab/ARIA、ARIA 节点激活、多行 TextArea 代理追加/换行/全选替换/焦点往返、Fullscreen、多实例、实验性可编辑镜像单/双实例与多行 TextArea 阶段，以及 WebGL2 场景丢失/恢复；WebKit 系统剪贴板双向回环 PASS，但仍是 Windows MiniBrowser，不等于 Safari/macOS 验收 | `docs/evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log`、`web-cross-browser-2026-12-07-editable.log`、`web-cross-browser-2026-12-06-ime-b2.log` |
@@ -105,9 +109,9 @@
 > 发布记录见 [CRATES_IO.md](CRATES_IO.md)，最终说明见
 > [RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md)。
 
-> **计数口径**：Windows 当前为 **0.13 M4 工作树（`HEAD=6a65d1d`，
-> 工作树未提交）** 2285/101/269（include-ignored 2386，
-> inventory 232/2377）；Linux 最新全量为 M3 干净树 `894507f`
+> **计数口径**：Windows 当前为 **0.13 M4 + ARIA 工作树（`HEAD=7f0679b`，
+> 工作树未提交）** 2286/101/269（include-ignored 2387，
+> inventory 232/2378）；Linux 最新全量为 M3 干净树 `894507f`
 > 2204/44/269（15/15、`SKIP_COUNT=0`）。M4 Linux 只做了三窗口 Xvfb 参考应用
 > 验收，不能与 Linux 全量计数混写；Web 完整 smoke 已在 M4 工作树 PASS。
 > 0.12.0 历史冻结快照为 Windows **2165 passed / 97 ignored / 266 targets**、

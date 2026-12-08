@@ -861,4 +861,8 @@
 #     passed 2285, failed 0, ignored 101 / 269 targets
 #   (+16: CommandPalette real-tree focus 3, Table P1/P2 7, Toast keyboard 4,
 #    DatePicker/a11y grid-sort mapping 3)
-2285
+# Measured at 2026-12-08 (0.13 CommandPalette Web ARIA structure fix):
+#   default cargo test --workspace
+#     passed 2286, failed 0, ignored 101 / 269 targets
+#   (+1: new listbox/dialog/accesskit hierarchy integration test)
+2286

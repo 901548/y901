@@ -475,6 +475,25 @@ impl CommandPalette {
         format!("{}#item{filtered_index}", self.id)
     }
 
+    /// 查询输入框的虚拟无障碍节点 id。
+    fn search_id(&self) -> String {
+        format!("{}#search", self.id)
+    }
+
+    /// 结果列表框的虚拟无障碍节点 id。
+    fn listbox_id(&self) -> String {
+        format!("{}#listbox", self.id)
+    }
+
+    /// 查询框的可访问名称。
+    fn search_label(&self) -> String {
+        if self.label.is_empty() {
+            "搜索命令".to_string()
+        } else {
+            format!("{}搜索", self.label)
+        }
+    }
+
     /// 解析当前可见的虚拟命令项 id。
     fn filtered_index_from_virtual(&self, target: &str) -> Option<usize> {
         if !self.open {
@@ -804,18 +823,12 @@ impl Widget for CommandPalette {
         let mut semantics = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
-            .value(self.query.clone())
             .modal(self.open)
             .state("open", self.open)
             .state("results", self.filtered.len())
             .prop("commands", self.commands.len().to_string());
         if self.open && self.filtered.is_empty() {
             semantics = semantics.description("无匹配命令");
-        }
-        if let Some(index) = self.highlight {
-            if self.visible_range().contains(&index) {
-                semantics = semantics.active_descendant(self.virtual_item_id(index));
-            }
         }
         if self.open && !self.filtered.is_empty() {
             semantics = semantics.action_spec_named("select", InputKind::Number, "index");
@@ -827,42 +840,91 @@ impl Widget for CommandPalette {
         if !self.open {
             return Vec::new();
         }
-        self.visible_range()
-            .filter_map(|filtered_index| {
-                let command = self
-                    .filtered
-                    .get(filtered_index)
-                    .and_then(|command_index| self.commands.get(*command_index))?;
-                let highlighted = self.highlight == Some(filtered_index);
-                let mut semantics = Semantics::default()
-                    .exposed(true)
-                    .label(command.title.clone())
-                    .action("select")
-                    .selected(highlighted)
-                    .disabled(command.disabled)
-                    .state("highlighted", highlighted)
-                    .prop("command_id", command.id.clone());
-                if let Some(shortcut) = command.shortcut.as_ref() {
-                    semantics = semantics
-                        .description(shortcut.clone())
-                        .prop("shortcut", shortcut.clone());
-                }
-                Some(NodeInfo {
-                    id: self.virtual_item_id(filtered_index),
-                    role: Role::OPTION,
-                    rect: self.item_rect(filtered_index),
-                    focused: false,
-                    semantics,
-                    active_descendant: None,
-                    children: Vec::new(),
-                })
-            })
-            .collect()
+
+        let mut options = Vec::with_capacity(self.visible_range().len());
+        for filtered_index in self.visible_range() {
+            let Some(command) = self
+                .filtered
+                .get(filtered_index)
+                .and_then(|command_index| self.commands.get(*command_index))
+            else {
+                continue;
+            };
+            let highlighted = self.highlight == Some(filtered_index);
+            let mut semantics = Semantics::default()
+                .exposed(true)
+                .label(command.title.clone())
+                .action("select")
+                .selected(highlighted)
+                .disabled(command.disabled)
+                .state("highlighted", highlighted)
+                .prop("command_id", command.id.clone());
+            if let Some(shortcut) = command.shortcut.as_ref() {
+                semantics = semantics
+                    .description(shortcut.clone())
+                    .prop("shortcut", shortcut.clone());
+            }
+            options.push(NodeInfo {
+                id: self.virtual_item_id(filtered_index),
+                role: Role::OPTION,
+                rect: self.item_rect(filtered_index),
+                focused: false,
+                semantics,
+                active_descendant: None,
+                children: Vec::new(),
+            });
+        }
+
+        let search = NodeInfo {
+            id: self.search_id(),
+            role: Role::TEXT_INPUT,
+            rect: self.query_rect(),
+            focused: false,
+            semantics: Semantics::default()
+                .exposed(true)
+                .label(self.search_label())
+                .value(self.query.clone())
+                .action("focus")
+                .prop("placeholder", self.placeholder.clone())
+                .state("preedit", self.preedit.clone()),
+            active_descendant: None,
+            children: Vec::new(),
+        };
+
+        let mut listbox = Semantics::default()
+            .exposed(true)
+            .label("命令列表")
+            .state("results", self.filtered.len())
+            .prop("items", options.len().to_string());
+        if self.filtered.is_empty() {
+            listbox = listbox.description("无匹配命令");
+        }
+        if let Some(index) = self.highlight {
+            if self.visible_range().contains(&index) {
+                listbox = listbox.active_descendant(self.virtual_item_id(index));
+            }
+        }
+        let list = NodeInfo {
+            id: self.listbox_id(),
+            role: Role::LISTBOX,
+            rect: self.list_rect(),
+            focused: false,
+            semantics: listbox,
+            active_descendant: None,
+            children: options,
+        };
+
+        vec![search, list]
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
-        self.filtered_index_from_virtual(target)
-            .map(|_| self.id.clone())
+        if !self.open {
+            return None;
+        }
+        let known = target == self.search_id()
+            || target == self.listbox_id()
+            || self.filtered_index_from_virtual(target).is_some();
+        known.then(|| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
@@ -1103,7 +1165,15 @@ mod tests {
         assert!(palette.active_command().is_none());
         assert!(palette.filtered_commands().is_empty());
         assert_eq!(palette.semantics().description, "无匹配命令");
-        assert!(palette.a11y_virtual_children().is_empty());
+        let children = palette.a11y_virtual_children();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].role, Role::TEXT_INPUT);
+        assert_eq!(children[0].semantics.value, "does-not-exist");
+        let listbox = &children[1];
+        assert_eq!(listbox.role, Role::LISTBOX);
+        assert!(listbox.children.is_empty());
+        assert_eq!(listbox.semantics.description, "无匹配命令");
+        assert!(listbox.semantics.active_descendant.is_none());
     }
 
     #[test]
@@ -1421,16 +1491,34 @@ mod tests {
         let semantics = palette.semantics();
         assert_eq!(semantics.label, "命令面板");
         assert_eq!(semantics.value, "");
+        assert!(semantics.active_descendant.is_none());
         assert_eq!(semantics.modal, Some(true));
-        let active_id = semantics
+
+        // dialog 下只放查询框和结果列表；option 必须是 listbox 的子节点，
+        // 否则 Web ARIA 镜像会因 option 缺少合法父角色而被读屏器忽略。
+        let children = palette.a11y_virtual_children();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].id, "palette#search");
+        assert_eq!(children[0].role, Role::TEXT_INPUT);
+        assert_eq!(children[0].semantics.label, "命令面板搜索");
+        assert_eq!(children[0].semantics.value, "");
+        assert_eq!(children[0].rect, palette.query_rect());
+
+        let listbox = &children[1];
+        assert_eq!(listbox.id, "palette#listbox");
+        assert_eq!(listbox.role, Role::LISTBOX);
+        assert_eq!(listbox.semantics.label, "命令列表");
+        assert_eq!(listbox.rect, palette.list_rect());
+        let active_id = listbox
+            .semantics
             .active_descendant
             .clone()
             .expect("active descendant");
         assert_eq!(active_id, "palette#item0");
 
-        let children = palette.a11y_virtual_children();
-        assert_eq!(children.len(), palette.visible_range().len());
-        let first = &children[0];
+        let options = &listbox.children;
+        assert_eq!(options.len(), palette.visible_range().len());
+        let first = &options[0];
         assert_eq!(first.id, active_id);
         assert_eq!(first.role, Role::OPTION);
         assert!(first
@@ -1447,7 +1535,20 @@ mod tests {
                 .and_then(Json::as_bool),
             Some(true)
         );
-        assert!(children.iter().all(|child| !child.semantics.disabled));
+        assert!(options.iter().all(|child| !child.semantics.disabled));
+
+        assert_eq!(
+            palette.a11y_virtual_parent("palette#search").as_deref(),
+            Some("palette")
+        );
+        assert_eq!(
+            palette.a11y_virtual_parent("palette#listbox").as_deref(),
+            Some("palette")
+        );
+        assert_eq!(
+            palette.a11y_virtual_parent(&active_id).as_deref(),
+            Some("palette")
+        );
 
         let translated = palette
             .a11y_virtual_event(
@@ -1476,7 +1577,8 @@ mod tests {
         .disabled(true)]);
         palette.open();
         arrange(&mut palette);
-        let child = &palette.a11y_virtual_children()[0];
+        let children = palette.a11y_virtual_children();
+        let child = &children[1].children[0];
         assert!(child.semantics.disabled);
         assert!(child
             .semantics
@@ -1524,6 +1626,7 @@ mod tests {
             mouse_up(&mut palette, &mut ctx, Pos::new(10.0, 10.0)),
             EventResult::Ignored
         );
+        assert!(palette.a11y_virtual_children().is_empty());
 
         let mut recorder = Recorder::default();
         palette.render(&mut recorder);

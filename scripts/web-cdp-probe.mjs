@@ -11249,6 +11249,60 @@ async function runWorkbenchMode(send) {
     'Ctrl+K 打开命令面板'
   );
 
+  const paletteAriaExpression = `(() => {
+    const byY901Id = (id) =>
+      document.querySelector('[data-y901-id="' + id + '"]');
+    const dialog = byY901Id('workbench.palette');
+    const search = byY901Id('workbench.palette#search');
+    const listbox = byY901Id('workbench.palette#listbox');
+    return {
+      dialogRole: dialog?.getAttribute('role') || '',
+      searchRole: search?.getAttribute('role') || '',
+      listboxRole: listbox?.getAttribute('role') || '',
+      listboxParent: listbox?.parentElement?.getAttribute('data-y901-id') || '',
+      dialogActive: dialog?.getAttribute('aria-activedescendant') || '',
+      listboxActive: listbox?.getAttribute('aria-activedescendant') || '',
+      directOptions: dialog
+        ? dialog.querySelectorAll(':scope > [role="option"]').length
+        : -1,
+      listboxOptions: listbox
+        ? listbox.querySelectorAll(':scope > [role="option"]').length
+        : -1
+    };
+  })()`;
+  let paletteAria = null;
+  while (Date.now() < deadline) {
+    paletteAria = await evaluate(send, paletteAriaExpression);
+    if (
+      paletteAria?.dialogRole === 'dialog' &&
+      paletteAria?.searchRole === 'textbox' &&
+      paletteAria?.listboxRole === 'listbox' &&
+      paletteAria?.listboxParent === 'workbench.palette' &&
+      paletteAria?.dialogActive === '' &&
+      paletteAria?.listboxActive !== '' &&
+      paletteAria?.directOptions === 0 &&
+      paletteAria?.listboxOptions > 0
+    ) {
+      break;
+    }
+    await sleep(50);
+  }
+  if (
+    !paletteAria ||
+    paletteAria.dialogRole !== 'dialog' ||
+    paletteAria.searchRole !== 'textbox' ||
+    paletteAria.listboxRole !== 'listbox' ||
+    paletteAria.listboxParent !== 'workbench.palette' ||
+    paletteAria.dialogActive !== '' ||
+    paletteAria.listboxActive === '' ||
+    paletteAria.directOptions !== 0 ||
+    !(paletteAria.listboxOptions > 0)
+  ) {
+    throw new Error(
+      `命令面板 Web ARIA 结构不正确：${JSON.stringify(paletteAria)}`
+    );
+  }
+
   await dispatchCtrlKey(send, 'k', 'KeyK', 75);
   await waitForTree(
     send,
@@ -11276,6 +11330,7 @@ async function runWorkbenchMode(send) {
     requiredIds,
     paletteOpenedByCtrlK: true,
     paletteClosedByCtrlK: true,
+    paletteAria,
     renderer: runtime?.renderer ?? runtime ?? null
   };
 }

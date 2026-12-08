@@ -18,8 +18,8 @@ use y901_a11y::accesskit::{Action as AkAction, Role as AkRole};
 use y901_a11y::to_tree_update_with_map;
 use y901_ui::{Flex, Role, Size, TextMetrics, TextStyle, Theme, UiTree};
 use y901_widgets::{
-    Alert, AlertKind, Button, Checkbox, NumberInput, Slider, Switch, TextInput, TextLabel,
-    VerticalList,
+    Alert, AlertKind, Button, Checkbox, CommandPalette, NumberInput, PaletteCommand, Slider,
+    Switch, TextInput, TextLabel, VerticalList,
 };
 
 struct Mono;
@@ -890,6 +890,99 @@ fn combo_box_keyboard_exposes_listbox_option_and_active_descendant() {
         .expect("活动选项");
     assert_eq!(option.role(), Ak::ListBoxOption);
     assert_eq!(option.label(), Some("中"), "↓ 后应高亮第二项");
+}
+
+/// 命令面板的 Web/AccessKit 结构：dialog 直接子节点只有查询框与 listbox，
+/// option 必须嵌在 listbox 下；活动后代也由 listbox 承载。
+///
+/// 结构错了不会让组件崩溃，但 Chrome/NVDA 会把缺少 listbox 父级的 option
+/// 直接忽略；这条测试钉住层级，避免以后又退回 dialog 直挂 option。
+#[test]
+fn command_palette_nests_options_under_listbox_and_keeps_active_descendant() {
+    let mut tree = UiTree::new(Box::new(
+        Flex::column("root").push(Box::new(
+            CommandPalette::new("palette")
+                .label("命令面板")
+                .commands(vec![
+                    PaletteCommand::new("file.new", "新建文件"),
+                    PaletteCommand::new("file.open", "打开文件"),
+                ]),
+        )),
+    ));
+    tree.layout(Size::new(560.0, 420.0), &Mono);
+    tree.node_as_mut::<CommandPalette>("palette")
+        .expect("palette node")
+        .open();
+    tree.mark_layout_dirty("palette");
+    tree.request_layout();
+    tree.layout(Size::new(560.0, 420.0), &Mono);
+    assert!(tree.set_focus(Some("palette".to_string())).is_ok());
+
+    let root = tree.snapshot();
+    let dialog = root.find("palette").expect("palette dialog");
+    assert_eq!(dialog.role, Role("dialog"));
+    assert!(dialog.active_descendant.is_none());
+    assert!(dialog.semantics.active_descendant.is_none());
+    assert!(dialog
+        .children
+        .iter()
+        .all(|child| child.role != Role::OPTION));
+
+    let search = dialog
+        .children
+        .iter()
+        .find(|child| child.id == "palette#search")
+        .expect("查询框虚拟节点");
+    assert_eq!(search.role, Role::TEXT_INPUT);
+    assert_eq!(search.semantics.label, "命令面板搜索");
+    assert_eq!(search.semantics.value, "");
+
+    let listbox = dialog
+        .children
+        .iter()
+        .find(|child| child.id == "palette#listbox")
+        .expect("结果列表虚拟节点");
+    assert_eq!(listbox.role, Role::LISTBOX);
+    let active = listbox
+        .semantics
+        .active_descendant
+        .as_deref()
+        .expect("listbox 应报活动选项");
+    assert_eq!(active, "palette#item0");
+    assert!(listbox
+        .children
+        .iter()
+        .all(|child| child.role == Role::OPTION));
+    assert!(listbox.children.iter().any(|child| child.id == active));
+
+    let (update, _) = to_tree_update_with_map(tree.snapshot());
+    let dialog_ak = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == AkRole::Dialog)
+        .map(|(_, node)| node)
+        .expect("AccessKit dialog");
+    assert!(
+        dialog_ak.active_descendant().is_none(),
+        "活动后代应下沉到 listbox，不再挂在 dialog 上"
+    );
+    let listbox_ak = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == AkRole::ListBox)
+        .map(|(_, node)| node)
+        .expect("AccessKit listbox");
+    assert_eq!(listbox_ak.label(), Some("命令列表"));
+    let active_ak = listbox_ak
+        .active_descendant()
+        .expect("AccessKit listbox 应报活动选项");
+    let option_ak = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == active_ak)
+        .expect("活动选项必须存在于同一棵无障碍树");
+    assert_eq!(option_ak.1.role(), AkRole::ListBoxOption);
+    assert_eq!(option_ak.1.label(), Some("新建文件"));
 }
 
 /// 菜单栏标题与下拉菜单项都要进入无障碍树，并报 `menuitem` / `menu`。

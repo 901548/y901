@@ -1634,10 +1634,38 @@ fn find_by_dom_id<'a>(node: &'a AriaNode, target: &str) -> Option<&'a AriaNode> 
 /// 只沿**子节点**找：活动后代按定义属于当前复合控件，不能把镜像里别处的
 /// 同名目标误当成当前项。
 fn active_descendant(node: &AriaNode) -> Option<&AriaNode> {
-    let target = node.attr("aria-activedescendant")?;
-    node.children
-        .iter()
-        .find_map(|child| find_by_dom_id(child, target))
+    if let Some(target) = node.attr("aria-activedescendant") {
+        if let Some(found) = node
+            .children
+            .iter()
+            .find_map(|child| find_by_dom_id(child, target))
+        {
+            return Some(found);
+        }
+    }
+    // 复合对话框可能把活动后代下沉到 listbox / grid 等子容器
+    // （CommandPalette 就是 dialog > listbox > option）。焦点仍在 dialog 上，
+    // 但读屏代理应当继续播报子容器里的当前项。
+    if node.role == "dialog" {
+        node.children.iter().find_map(active_descendant)
+    } else {
+        None
+    }
+}
+
+/// 焦点是对话框时，查询文本可能位于其内部的虚拟搜索框中。
+///
+/// 只读取非敏感 textbox；敏感节点连长度都不猜。
+fn nested_text_value(node: &AriaNode) -> Option<&str> {
+    node.children.iter().find_map(|child| {
+        if child.attr("data-y901-sensitive") == Some("true") {
+            return None;
+        }
+        if child.role == "textbox" && !child.text.is_empty() {
+            return Some(child.text.as_str());
+        }
+        nested_text_value(child)
+    })
 }
 
 fn active_descendant_prefix(role: &str) -> &'static str {
@@ -1739,13 +1767,18 @@ fn focus_proxy_for_tree(root: &AriaNode) -> Option<FocusProxy> {
         if let Some(active) = active_descendant_phrase(node) {
             parts.push(active);
         }
-        let value = if node.role == "textbox" {
+        let direct_value = if node.role == "textbox" {
             node.text.as_str()
         } else {
             node.attr("aria-valuetext")
                 .or_else(|| node.attr("aria-valuenow"))
                 .or_else(|| node.attr("data-y901-value"))
                 .unwrap_or("")
+        };
+        let value = if direct_value.is_empty() && node.role == "dialog" {
+            nested_text_value(node).unwrap_or("")
+        } else {
+            direct_value
         };
         if !value.is_empty() {
             parts.push(format!("当前值：{value}"));
@@ -2381,6 +2414,75 @@ mod tests {
         let proxy = focus_proxy_for_tree(&dialog).expect("focused proxy");
         assert_eq!(proxy.label.as_deref(), Some("确认操作"));
         assert_eq!(proxy.description.as_deref(), Some("对话框；当前按钮：确定"));
+    }
+
+    #[test]
+    fn focus_proxy_summarizes_nested_command_palette_listbox_and_query() {
+        let option = aria_node("palette#item1", "option", &[("aria-label", "打开文件")], "");
+        let listbox = AriaNode {
+            id: "palette#listbox".into(),
+            role: "listbox",
+            attrs: vec![
+                ("aria-label".into(), "命令列表".into()),
+                ("aria-activedescendant".into(), dom_id("palette#item1")),
+            ],
+            text: String::new(),
+            children: vec![option],
+        };
+        let search = aria_node(
+            "palette#search",
+            "textbox",
+            &[("aria-label", "命令面板搜索")],
+            "git",
+        );
+        let dialog = AriaNode {
+            id: "palette".into(),
+            role: "dialog",
+            attrs: vec![
+                ("aria-label".into(), "命令面板".into()),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![search, listbox],
+        };
+
+        let proxy = focus_proxy_for_tree(&dialog).expect("focused proxy");
+        assert_eq!(proxy.label.as_deref(), Some("命令面板"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("对话框；当前选项：打开文件；当前值：git")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_skips_sensitive_nested_textbox_value() {
+        let search = aria_node(
+            "palette#search",
+            "textbox",
+            &[
+                ("aria-label", "命令面板搜索"),
+                ("data-y901-sensitive", "true"),
+            ],
+            "绝密",
+        );
+        let dialog = AriaNode {
+            id: "palette".into(),
+            role: "dialog",
+            attrs: vec![
+                ("aria-label".into(), "命令面板".into()),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![search],
+        };
+
+        let proxy = focus_proxy_for_tree(&dialog).expect("focused proxy");
+        assert_eq!(proxy.description.as_deref(), Some("对话框"));
+        assert!(!proxy
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("绝密"));
     }
 
     #[test]

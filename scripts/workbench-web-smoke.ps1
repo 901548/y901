@@ -50,7 +50,7 @@ try {
             $env:CARGO_TARGET_DIR = Join-Path $root 'target\workbench-web'
         }
         Write-Host '[workbench-smoke] build wasm32 ...'
-        & cargo build --manifest-path $manifest --locked --target wasm32-unknown-unknown
+        & cargo build --manifest-path $manifest --locked --target wasm32-unknown-unknown --features a11y
         if ($LASTEXITCODE -ne 0) { throw "workbench wasm32 build exited $LASTEXITCODE" }
 
         $wasm = Join-Path $env:CARGO_TARGET_DIR 'wasm32-unknown-unknown\debug\y901_workbench.wasm'
@@ -78,7 +78,7 @@ try {
             # [package]，必须在独立示例目录内执行，否则会报 missing field `package`。
             Push-Location (Join-Path $root 'examples\workbench')
             try {
-                & $wasmPack build --dev --target web --out-dir web/pkg --no-typescript
+                & $wasmPack build --dev --target web --out-dir web/pkg --no-typescript --features a11y
                 if ($LASTEXITCODE -ne 0) { throw "wasm-pack exited $LASTEXITCODE" }
             } finally {
                 Pop-Location

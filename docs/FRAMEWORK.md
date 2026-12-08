@@ -287,9 +287,9 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-08 M4 工作树，`HEAD=6a65d1d`，工作树未提交）
-为 2285 项通过、101 项忽略（269 个测试目标）。
-inventory 为 232 binaries / 2377 tests，不是干净树发布证据。<!-- counts-exempt -->
+Windows 工作区测试运行记录（2026-12-08 M4 + ARIA 工作树，`HEAD=7f0679b`，工作树未提交）
+为 2286 项通过、101 项忽略（269 个测试目标）。
+inventory 为 232 binaries / 2378 tests，不是干净树发布证据。<!-- counts-exempt -->
 Linux 2026-12-08 M3 干净树证据（HEAD=894507f）为 2204 项通过、44 项忽略（269 个测试目标，见
 `docs/evidence/linux-numbers.txt` 与 `docs/evidence/cross-platform/linux-verify-2026-12-08.log`）。
 M4 参考应用另在 Linux Xvfb 上启动三个真实 X11 窗口，并通过 Workbench Web smoke 与完整
@@ -1216,6 +1216,11 @@ let table = Table::new("tasks")
 `tree.set_focus(Some("palette".into()))`。面板的 `Esc` / `Enter` 关闭路径
 会把焦点归还给捕获的目标。示例中的 `Ctrl+K` 由 `Host::event` 处理，因为
 全局快捷键属于应用策略，不属于组件状态机。
+
+无障碍结构为 `dialog > text_input(#search) + listbox(#listbox) > option`；
+查询值在 searchbox，`active_descendant` 在 listbox。`examples/workbench` 的
+`a11y` feature 会安装浏览器 ARIA 镜像，供
+`scripts/workbench-web-smoke.ps1` 断言真实 DOM 层级。
 
 通知队列的 `wants_tick()` 只在该队列存在超时项时为真；日期选择器只在
 打开、挂起打开/关闭或待吸收弹层值时订阅 Tick，静止组件不会让窗口永久

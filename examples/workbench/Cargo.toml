@@ -17,5 +17,10 @@ y901 = { path = "../../crates/y901", version = "0.13.0" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 
+[features]
+default = []
+# Web 无障碍镜像：smoke 与读屏器演示用它验证真实 ARIA DOM。
+a11y = ["y901/a11y"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
