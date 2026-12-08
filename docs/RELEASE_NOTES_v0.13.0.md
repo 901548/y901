@@ -2,7 +2,7 @@
 
 > **状态：已于 2026-12-08 发布。** 12/12 crate 已上传 crates.io，均为
 > `0.13.0` 且未 yank；annotated tag `v0.13.0` 已推送；独立 consumer 从
-> registry 编译通过，docs.rs 12/12 页面可访问。发布提交 CI `48052302386`
+> registry 编译通过，docs.rs 12/12 页面可访问，GitHub Release 已创建。发布提交 CI `48052302386`
 > 为 11/11 全绿。**crates.io 包内 README 是打包前旧版本，已由
 > [v0.13.1 元数据热修](RELEASE_NOTES_v0.13.1.md) 修正；应用请使用 0.13.1。**
 >
@@ -239,6 +239,9 @@ Toast、Table 等组件的已知边界见上节。Web 的 `web-editable-mirror` 
   `All builds succeeded`；[docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log)。
 - GitHub CI：发布提交 `ec14cf3` 的运行 `48052302386` 为 11/11 success；
   [CI](evidence/ci-ec14cf3-2026-12-08.log)。
+- GitHub Release：`v0.13.0` 已创建，验证为非 draft/prerelease；
+  [GitHub Release](https://github.com/901548/y901/releases/tag/v0.13.0)、
+  [证据](evidence/github-release-v0.13.1-2026-12-08.log)。
 - **已知发布缺陷**：crates.io 包内 README 仍是 0.12.0 安装片段和
   “not published” 链接；已通过 [v0.13.1](RELEASE_NOTES_v0.13.1.md)
   重新发布修正，0.13.0 不重发、不移动 tag。

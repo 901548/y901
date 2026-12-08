@@ -229,7 +229,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 > 上面 `cargo test` 那行的数字由 `scripts/sync-doc-numbers.ps1` 生成并校验，**不要手改**；
 > 当前值绑定 0.13.1 元数据热修的干净树证据（`numbers.txt` 记录 `HEAD=01b0003`、
 > `WORKTREE_DIRTY=0`；代码候选为 `01b0003`，Windows 严格门禁干净树 `7bbf409`）。
-> 0.13.1 尚未发布；发布前仍须创建 tag、完成 crates.io 上传与 docs.rs/consumer 验证。
+> 0.13.1 已发布；12/12 crate、crates.io README、consumer 与 docs.rs 12/12 均已验证。
 
 ## 文档
 

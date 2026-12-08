@@ -1,0 +1,2 @@
+[consumer] 目标版本：y901 = 0.13.1（registry，非 path）
+[consumer] ok: 下游工程用 crates.io 上的 y901 0.13.1 编译通过

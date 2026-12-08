@@ -1,0 +1,6 @@
+[OK] crates.io y901 0.13.1 README HTTP=200
+[OK] contains 0.13.1 version text=True
+[OK] contains y901 = 0.13.1 install snippet=True
+[OK] contains old 0.12.0 install snippet=False
+[OK] contains unpublished/RC text=False
+README_BYTES=24186

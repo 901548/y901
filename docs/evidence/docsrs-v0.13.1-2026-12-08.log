@@ -1,0 +1,12 @@
+[OK] y901-core 0.13.1 docs HTTP=200 bytes=12681 builds=All builds succeeded
+[OK] y901-ui 0.13.1 docs HTTP=200 bytes=50740 builds=All builds succeeded
+[OK] y901-render 0.13.1 docs HTTP=200 bytes=20508 builds=All builds succeeded
+[OK] y901-a11y 0.13.1 docs HTTP=200 bytes=17467 builds=All builds succeeded
+[OK] y901-widgets 0.13.1 docs HTTP=200 bytes=87874 builds=All builds succeeded
+[OK] y901-runtime 0.13.1 docs HTTP=200 bytes=67628 builds=All builds succeeded
+[OK] y901-extras 0.13.1 docs HTTP=200 bytes=14068 builds=All builds succeeded
+[OK] y901-backend-win32 0.13.1 docs HTTP=200 bytes=13616 builds=All builds succeeded
+[OK] y901-backend-x11 0.13.1 docs HTTP=200 bytes=78550 builds=All builds succeeded
+[OK] y901-backend-web 0.13.1 docs HTTP=200 bytes=20016 builds=All builds succeeded
+[OK] y901-shell 0.13.1 docs HTTP=200 bytes=15527 builds=All builds succeeded
+[OK] y901 0.13.1 docs HTTP=200 bytes=17198 builds=All builds succeeded
