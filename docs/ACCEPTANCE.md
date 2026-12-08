@@ -223,6 +223,7 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | `multi_window` 示例代码 | [x] 已改为会话示例（工作树） | 三窗口、偏好窗口、检查器、`Ctrl+N` / `Ctrl+W` / `Ctrl+Q`、`F1` / `F2` 聚焦已落盘。 |
 | `multi_window` 人工验收 | [ ] 待完成 | 需在 Win32/X11 真窗口验证关闭中间窗口、运行期新建/关闭、聚焦与退出否决路径。 |
 | 平台门禁与证据 | [x] 已通过 | Windows 完整门禁 `GATE OK`（2191/101/269，include-ignored 2292，inventory 232/2283）；Linux 15/15 步 `EXIT_0`、`SKIP_COUNT=0`（2126/44/269）。两份干净树证据均绑定代码候选 `de38732` / `WORKTREE_DIRTY=0`；证据 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-08-m2-isolation.log](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。 |
+| M3 Windows 门禁（2026-12-08，候选 `9c3435d`） | [x] 已通过 | 默认 **2269 passed / 0 failed / 101 ignored / 269 targets**，`--include-ignored` **2370 passed / 0 failed**；inventory **232 binaries / 2361 tests**。证据绑定 `HEAD=9c3435d` / `WORKTREE_DIRTY=0`。Linux/Web 复测仍待补，不能把本行当作三平台 M3 结论。 |
 
 ## 2026-12-06 验收增量
 
