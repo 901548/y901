@@ -1557,6 +1557,21 @@ impl<'a> ImeProxyElement<'a> {
     }
 }
 
+/// 读取 hidden proxy 当前选区的文本。
+///
+/// `start` / `end` 是 DOM 的 UTF-16 code-unit offset。浏览器允许反向选区，
+/// 因此先归一化端点；转换到 UTF-8 字节后按 grapheme 边界 snapped，空选区
+/// 或两端落在同一 grapheme 内时返回 `None`。
+fn selected_proxy_text(value: &str, start: u32, end: u32) -> Option<String> {
+    let (start, end) = (start.min(end) as usize, start.max(end) as usize);
+    let start = crate::ime_binding::utf16_to_byte_snapped(value, start);
+    let end = crate::ime_binding::utf16_to_byte_snapped(value, end);
+    if start == end {
+        return None;
+    }
+    value.get(start..end).map(str::to_owned)
+}
+
 fn ime_proxy_from_js<'a>(
     input: &'a JsValue,
     textarea: Option<&'a JsValue>,
@@ -3601,7 +3616,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         });
     }
 
-    // ---- 剪贴板：paste（窗口级，只在焦点属于我们时接管）----
+    // ---- 剪贴板：paste / cut（窗口级，只在焦点属于我们时接管）----
     //
     // 为什么只监听 `paste`、不监听 `copy`：
     // 浏览器的 `copy` 事件在 `keydown` 的**默认动作**里触发，**早于**框架把
@@ -3642,6 +3657,60 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         listeners.push(Listener {
             target,
             kind: "paste".to_string(),
+            handler,
+        });
+    }
+
+    // ---- 剪贴板：cut（原生删除前抓取选区并同步内部缓存）----
+    //
+    // `cut` 在 keydown 默认动作中触发，时序位于浏览器删除选区之前，因此此时
+    // 隐藏代理仍保留完整 value 与 selection。此监听只处理原生 input/textarea
+    // 代理：contenteditable mirror 的 Range 语义不同，本次明确不接入。
+    //
+    // 先登记内部同步缓存，再通过 `ClipboardEvent.clipboardData.setData` 写
+    // 纯文本；这是事件 API 的同步写路径，不依赖 Promise/权限。**不调用
+    // preventDefault**：原生 cut 仍负责删除选区并触发 input 全量快照。
+    if let (Some(input_js), Some(input_element)) = (ime_input.as_ref(), ime_element.as_ref()) {
+        let input_for_cut = input_js.clone();
+        let textarea_for_cut = ime_textarea.clone();
+        let ime_for_cut = clone_element(input_element);
+        let ime_textarea_for_cut = ime_textarea_element.as_ref().map(clone_element);
+        let editable_owner_for_cut = editable_owner.clone();
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let Some(kind) = active_ime_proxy_kind(
+                &ime_for_cut,
+                ime_textarea_for_cut.as_ref(),
+                editable_owner_for_cut.as_deref(),
+            ) else {
+                return;
+            };
+            if !matches!(
+                kind,
+                crate::ime_binding::ProxyKind::Input | crate::ime_binding::ProxyKind::TextArea
+            ) {
+                return;
+            }
+            let Some(proxy) = ime_proxy_from_js(&input_for_cut, textarea_for_cut.as_ref(), kind)
+            else {
+                return;
+            };
+            let start = proxy.selection_start().unwrap_or(0);
+            let end = proxy.selection_end().unwrap_or(start);
+            let Some(text) = selected_proxy_text(&proxy.value(), start, end) else {
+                return;
+            };
+
+            crate::web_clipboard::store_cut(text.clone());
+            let ce: &bindings::ClipboardEvent = val.unchecked_ref();
+            if let Some(dt) = ce.clipboard_data() {
+                dt.set_data(crate::web_clipboard::MIME_TEXT, &text);
+            }
+        });
+        let target: bindings::EventTarget = global_window_target();
+        target.add_event_listener("cut", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "cut".to_string(),
             handler,
         });
     }
@@ -5046,6 +5115,36 @@ mod pointer_move_coalescing_tests {
                 RawEvent::MouseMove { x: 5.0, y: 6.0 },
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_selection_tests {
+    use super::selected_proxy_text;
+
+    #[test]
+    fn ascii_selection_uses_utf16_offsets() {
+        assert_eq!(selected_proxy_text("admin", 1, 4).as_deref(), Some("dmi"));
+    }
+
+    #[test]
+    fn reversed_selection_is_normalized() {
+        assert_eq!(selected_proxy_text("admin", 4, 1).as_deref(), Some("dmi"));
+    }
+
+    #[test]
+    fn emoji_surrogate_pair_selection_stays_whole() {
+        assert_eq!(selected_proxy_text("a😀b", 1, 3).as_deref(), Some("😀"));
+    }
+
+    #[test]
+    fn empty_selection_returns_none() {
+        assert_eq!(selected_proxy_text("admin", 2, 2), None);
+    }
+
+    #[test]
+    fn out_of_range_selection_is_clamped() {
+        assert_eq!(selected_proxy_text("abc", 1, 99).as_deref(), Some("bc"));
     }
 }
 

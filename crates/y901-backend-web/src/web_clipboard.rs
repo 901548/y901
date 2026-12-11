@@ -101,6 +101,20 @@ pub(crate) fn store_pasted(text: String) {
     });
 }
 
+/// `cut` 事件到达：登记即将由浏览器删除的选区文本。
+///
+/// `cut` 事件自身负责写系统剪贴板，因此这里只更新同步缓存，不能再次调用
+/// `write_out`。选区文本仍按粘贴边界规则归一化，保证随后框架 `Ctrl+V`
+/// 读到的内容与 `paste` 路径一致。
+pub(crate) fn store_cut(text: String) {
+    let text = normalize_pasted_line_endings(text);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.text = Some(text);
+        c.from_paste = false;
+    });
+}
+
 /// 浏览器 `text/plain` 在 Windows 上通常把换行规范成 CRLF；少数应用还会
 /// 提供 CR 或 Unicode 行/段分隔符。框架文本控件统一使用 LF，因此在进入
 /// 同步剪贴板缓存时做一次边界归一化。
@@ -209,6 +223,19 @@ mod tests {
             store_pasted("甲\r\n乙\r丙\u{2028}丁\u{2029}戊".to_string());
             assert_eq!(get_text().as_deref(), Some("甲\n乙\n丙\n丁\n戊"));
             assert!(last_was_paste());
+        });
+    }
+
+    #[test]
+    fn cut_normalizes_platform_line_endings_and_clears_paste_flag() {
+        with_cache(|| {
+            store_pasted("旧的外部内容".to_string());
+            assert!(last_was_paste());
+
+            store_cut("甲\r\n乙\r丙\u{2028}丁\u{2029}戊".to_string());
+
+            assert_eq!(get_text().as_deref(), Some("甲\n乙\n丙\n丁\n戊"));
+            assert!(!last_was_paste(), "cut 不是 paste，来源标记必须清空");
         });
     }
 

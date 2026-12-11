@@ -3,6 +3,23 @@
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
 - **当前快照（2026-12-11，0.14 发布候选，NON-RELEASE）**: Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**；真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；整合门禁 `gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**；`perf-gate.ps1 -Offline` **9/9 PASS**。计数证据绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，不是发布证据；不得 commit/tag/push/publish。在线快速 readiness 的 fmt、版本、semver、semver-checks、`cargo deny`、凭据与 UIA/AT-SPI 机器取证 PASS；剩余 4 个 BLOCKED（脏树、tag、crates.io 上传、Linux 干净树绑定）与 3 个 FAIL（NVDA、Safari、Win32 IME）。<!-- counts-exempt -->
+- **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: Web 文本编辑 Ctrl+X
+  双路径修复。默认隐藏全文代理下，浏览器原生 cut 会删除选区并触发 `input`
+  全量快照，但 `TextInput` 未实现 Ctrl+X，框架剪贴板缓存不更新，随后 Ctrl+V
+  失败。Web 后端新增窗口级 `cut` 监听：在原生删除前读取 active
+  input/textarea 的 UTF-16 选区，`store_cut` 归一化换行并更新同步缓存，再用
+  `ClipboardEvent.clipboardData.setData("text/plain")` 写纯文本；不
+  `preventDefault`，原生 cut 负责删除。监听只处理 `Input` / `TextArea`
+  代理，实验 contenteditable mirror 暂不接入。`selected_proxy_text` 处理
+  反向选区、代理对与越界钳制并新增 5 个单测；`web_clipboard` 新增
+  `store_cut` 单测。`y901-backend-web --lib` **128 passed**，<!-- counts-exempt -->
+  `y901-widgets --lib` **450 passed / 1 ignored**；backend-web all-targets<!-- counts-exempt -->
+  clippy `-D warnings`、fmt、`node --check`、`git diff --check` PASS。
+  严格真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2 smoke（无
+  `-AllowSkip`）exit 0，末行 `WEB SMOKE: PASS`；实际字段
+  `Q=adminQ undoQ=admin redoQ=adminQ backspace=admin replace=K
+  undoReplace=admin cut='' cutClipboard=admin pasteAfterCut=admin`。
+  `0.14.0` 仍 NON-RELEASE，不 tag、不发布。<!-- counts-exempt -->
 - **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: Web 键盘可用性修复：
   `UiTree` 新增 `TabRoute { Leave, Widget, Traverse }` 与
   `tab_route(shift, ctrl, pending_steps)`；`tab_consumed` 现为
@@ -27,8 +44,8 @@
   真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2 严格 smoke（无 `-AllowSkip`）
   exit 0，末行 `WEB SMOKE: PASS`，输出无 FAIL/SKIP 汇总。20c 实际行：
   `[web-smoke] Tab exit target=user-in exit=btn-refresh tree-focus=cleared path=pass-in->port-in->cancel->save->history last=history repeat=port-in->cancel->save keyRepeat=+2 rapid=save->btn-refresh rapidMs=2 reenter=y901-ime-dev tab-order=user-in->pass-in nav=unprevented host-keydown+0 popstate=1`
-  本轮聚焦实测：`y901-ui --lib` **230 passed**、`y901-backend-web --lib`
-  **122 passed**、`y901-widgets --lib` **450 passed / 1 ignored**、
+  本轮聚焦实测：`y901-ui --lib` **230 passed**、`y901-backend-web --lib`<!-- counts-exempt -->
+  **122 passed**、`y901-widgets --lib` **450 passed / 1 ignored**、<!-- counts-exempt -->
   `y901-shell --lib` **26 passed**。新入口 `scripts/web-tab-exit-probe.ps1`
   输出 `TAB_EXIT_PROBE_EXIT` / `TAB_EXIT_RESULT`；严格 `scripts/web-smoke.ps1`
   已接入 20c，不允许 SKIP。当前仍为 `0.14.0` NON-RELEASE：未 tag、未上传
@@ -44,7 +61,7 @@
   `scripts/web-smoke.ps1` 新增 20b 接入主严格 smoke，不再只是独立脚本。本轮聚焦实测：
   `y901-ui --lib shortcut` **18 passed**，
   `y901-runtime --lib --features desktop-debug diagnostic::tests` **13 passed**，
-  `y901-backend-web --lib` **111 passed**，
+  `y901-backend-web --lib` **111 passed**，<!-- counts-exempt -->
   `y901-shell --lib web_debug` **10 passed**；四 crate `--all-targets -D warnings`
   clippy PASS，workspace 与 wasm32 `--all-targets` check PASS，fmt / `node --check` /
   `git diff --check` PASS。严格 `scripts/web-smoke.ps1` 为 **`WEB SMOKE: PASS`**，

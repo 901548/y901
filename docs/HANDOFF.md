@@ -74,9 +74,27 @@
 > `TAB_EXIT_RESULT`；严格 `scripts/web-smoke.ps1` 已接入 20c 且不允许 SKIP。
 > 本次运行使用真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2，输出无 FAIL/SKIP
 > 汇总（脚本只在有失败时打印 FAIL 计数；PASS 行未带 NON-RELEASE/skips 字样）。
-> 审计后续项：Tab 出口与修饰导航键已修复，文本编辑原生/框架双路径、
-> Safari Meta/repeat 覆盖仍待验证。`0.14.0` 仍为候选/NON-RELEASE，未 tag、
-> 未上传 crates.io，本轮不改变发布判定；代码可提交，但不得据此 tag 或发布。
+> 审计后续项：Tab 出口与修饰导航键已修复，文本编辑原生/框架双路径已在
+> 下一段补齐 Ctrl+X；Safari Meta/repeat 覆盖仍待验证。`0.14.0` 仍为候选/
+> NON-RELEASE，未 tag、未上传 crates.io，本轮不改变发布判定；代码可提交，
+> 但不得据此 tag 或发布。
+> **Web 文本编辑 Ctrl+X 双路径修复（2026-12-11，同一候选工作树，NON-RELEASE）**：
+> 默认隐藏全文代理下，Ctrl+X 过去只触发浏览器原生删除，`TextInput` 未实现
+> Ctrl+X，框架剪贴板缓存不更新，随后 Ctrl+V 读不到内容。Web 后端新增窗口级
+> `cut` 监听：在原生删除前读取 active input/textarea 的 UTF-16 选区，
+> `store_cut` 归一化 CRLF/Unicode 行分隔符并更新同步缓存，再用
+> `ClipboardEvent.clipboardData.setData("text/plain")` 写纯文本（同步事件 API，
+> 不依赖 Promise/权限）；不 `preventDefault`，原生 cut 继续删除并触发 `input`
+> 全量快照，避免框架与原生各删一次。监听只处理 `Input` / `TextArea` 代理，
+> 实验 contenteditable mirror 的 Range 剪切暂不接入；`TextArea` 既有 Ctrl+X
+> 与该全量快照幂等。`backend-web --lib` **128 passed**（新增 5 个选区 helper
+> 单测与 1 个 `store_cut` 单测），`widgets --lib` **450 passed / 1 ignored**；
+> backend-web all-targets clippy `-D warnings`、fmt、`node --check` 与
+> `git diff --check` PASS。严格真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2
+> smoke（无 `-AllowSkip`）exit 0，末行 `WEB SMOKE: PASS`；实际字段：
+> `[web-smoke] 文本编辑双路径 Q=adminQ undoQ=admin redoQ=adminQ backspace=admin replace=K undoReplace=admin cut='' cutClipboard=admin pasteAfterCut=admin`。
+> 审计后续项：文本编辑双路径已补齐 Ctrl+X 剪切回环；Safari Meta/repeat 覆盖
+> 与真实 OS IME 仍待验证。`0.14.0` 仍 NON-RELEASE，不 tag、不发布。
 > 以下 2026-12-10 记录是上一轮本地验收，保留为历史。
 > **上一轮本地验收（2026-12-10，0.14 发布候选，NON-RELEASE）**：
 > Web/Safari 证据链已收紧：`check-safari-evidence.mjs --require-release` 要求

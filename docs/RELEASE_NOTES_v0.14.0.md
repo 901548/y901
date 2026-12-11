@@ -95,6 +95,13 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   WebGL2 上 exit 0，末行 `WEB SMOKE: PASS`；20c 覆盖 `repeat` 与快速双 Tab 投影，
   已真实 PASS。仍为 `0.14.0` NON-RELEASE；该修复仍是候选工作树证据，不改变发布
   判定。
+- Web 文本编辑 Ctrl+X 双路径修复：默认隐藏全文代理下，窗口级 `cut` 监听在
+  浏览器删除选区前读取 UTF-16 selection，更新框架同步剪贴板缓存，并通过
+  `ClipboardEvent.clipboardData.setData("text/plain")` 同步写纯文本；不阻止
+  原生删除，随后 `input` 全量快照回写控件，避免二次删除。`TextInput` 不新增
+  Ctrl+X 分支；`TextArea` 既有路径与该快照幂等。严格 smoke 的
+  `cut='' / cutClipboard=admin / pasteAfterCut=admin` 已在真实 Chrome +
+  NVIDIA RTX 4060 WebGL2 上 PASS。
 - `check-release-readiness.ps1` 现在校验 NVDA、Win32 IME 与 Safari 证据的
   provenance、哈希、PNG chunk/CRC 与语义摘要；缺字段或绑定旧工作树直接 FAIL，
   环境 SKIP 显示 BLOCKED 而不是 PASS。

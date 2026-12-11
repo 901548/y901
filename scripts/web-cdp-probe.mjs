@@ -311,8 +311,8 @@ async function readTextInput(send, id) {
   return raw ? JSON.parse(raw) : null;
 }
 
-async function waitForTextInput(send, id, predicate, description) {
-  const deadline = Date.now() + timeoutMs;
+async function waitForTextInput(send, id, predicate, description, timeout = null) {
+  const deadline = Date.now() + (timeout ?? timeoutMs);
   let last = null;
   let lastError = '';
   while (Date.now() < deadline) {
@@ -2027,6 +2027,122 @@ async function runInteractionMode(send) {
     '等待 Backspace 删除字符'
   );
 
+  // ---- 默认隐藏代理：原生/框架文本编辑双路径 ----
+  // 这些键必须由浏览器原生编辑动作与框架缓冲区协同完成，不能出现双插入、
+  // 双删除或撤销/重做丢失。
+  const waitUserInput = (predicate, description) =>
+    waitForTextInput(send, 'user-in', predicate, description, 2500);
+  const expectUserInputText = async (expected, description) => {
+    const state = await waitUserInput(
+      (candidate) =>
+        candidate.focused === true && candidate.text === expected,
+      description
+    );
+    return String(state.text ?? '');
+  };
+
+  await dispatchKey(send, {
+    key: 'Q',
+    code: 'KeyQ',
+    virtualKeyCode: 81,
+    text: 'Q',
+  });
+  const qTypedValue = await expectUserInputText(
+    'adminQ',
+    '键入 Q 后 TextInput 应精确为 adminQ'
+  );
+
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  const undoQValue = await expectUserInputText(
+    'admin',
+    'Ctrl+Z 后 TextInput 应精确回到 admin'
+  );
+
+  await dispatchCtrlKey(send, 'y', 'KeyY', 89);
+  const redoQValue = await expectUserInputText(
+    'adminQ',
+    'Ctrl+Y 后 TextInput 应精确回到 adminQ'
+  );
+
+  await dispatchKey(send, {
+    key: 'Backspace',
+    code: 'Backspace',
+    virtualKeyCode: 8,
+  });
+  const backspaceQValue = await expectUserInputText(
+    'admin',
+    '重做后 Backspace 应精确回到 admin'
+  );
+
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await waitUserInput(
+    (state) =>
+      state.focused === true &&
+      state.text === 'admin' &&
+      state.anchor === 0 &&
+      state.cursor === state.len,
+    'Ctrl+A 后应选中完整 admin'
+  );
+  await dispatchKey(send, {
+    key: 'K',
+    code: 'KeyK',
+    virtualKeyCode: 75,
+    text: 'K',
+  });
+  const selectAllReplaceValue = await expectUserInputText(
+    'K',
+    'Ctrl+A 后键入 K 应只替换为 K'
+  );
+
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  const selectAllReplaceUndoValue = await expectUserInputText(
+    'admin',
+    '全选替换后 Ctrl+Z 应精确回到 admin'
+  );
+
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await waitUserInput(
+    (state) =>
+      state.focused === true &&
+      state.text === 'admin' &&
+      state.anchor === 0 &&
+      state.cursor === state.len,
+    '剪切前 Ctrl+A 应选中完整 admin'
+  );
+  const clipboardBeforeCut = await readClipboardProbe(send);
+  await dispatchCtrlKey(send, 'x', 'KeyX', 88);
+  const cutValue = await expectUserInputText(
+    '',
+    'Ctrl+X 后 TextInput 应为空'
+  );
+  const cutClipboardValue = await readClipboardProbe(send);
+
+  await dispatchCtrlKey(send, 'v', 'KeyV', 86);
+  const pasteAfterCutValue = await expectUserInputText(
+    'admin',
+    'Ctrl+X 后 Ctrl+V 应精确恢复一次 admin'
+  );
+  const textEditingDualPath = {
+    initialValue,
+    qTypedValue,
+    undoQValue,
+    redoQValue,
+    backspaceQValue,
+    selectAllReplaceValue,
+    selectAllReplaceUndoValue,
+    clipboardBeforeCut,
+    cutValue,
+    cutClipboardValue,
+    pasteAfterCutValue,
+  };
+  if (cutClipboardValue !== initialValue) {
+    throw new Error(
+      `Ctrl+X 未把原文写入 Y901 剪贴板缓存：${JSON.stringify(
+        textEditingDualPath
+      )}`
+    );
+  }
+
   // ---- 真实 Ctrl+C / Ctrl+V 回环 ----
   // 先让 Y901 自己复制全部文本；再用真实 Ctrl+V 粘到页面外部输入框，
   // 证明浏览器默认 copy/paste 确实接到了系统剪贴板（而不是只改 Rust 缓存）。
@@ -2132,6 +2248,16 @@ async function runInteractionMode(send) {
     initialValue,
     typedValue,
     restoredValue: String(findNode(restoredTree, 'user-in').value ?? ''),
+    qTypedValue,
+    undoQValue,
+    redoQValue,
+    backspaceQValue,
+    selectAllReplaceValue,
+    selectAllReplaceUndoValue,
+    clipboardBeforeCut,
+    cutValue,
+    cutClipboardValue,
+    pasteAfterCutValue,
     clipboardOut: copied,
     externalPasted: externalPasted.value,
     clipboardIn: String(findNode(pastedTree, 'user-in').value ?? ''),

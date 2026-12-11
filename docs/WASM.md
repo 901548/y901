@@ -708,9 +708,19 @@ advance 位移且 `missing_glyph=0`，但新增彩色像素为 `0`，因此按�
 |---|---|---|
 | 读（Ctrl+V） | `window` 上 `paste` → `event.clipboardData.getData("text/plain")` → thread-local 缓存 | 事件在 `keydown` **默认动作**里触发，早于框架把 `KeyDown` 派发给控件（要排队到下一帧）⇒ 控件读缓存时内容已就位 |
 | 写（Ctrl+C） | 控件 `set_text` → 临时 `textarea` + `select()` + `document.execCommand("copy")`；失败回退 `navigator.clipboard.writeText`；结束后恢复原焦点 | **必须同步**：`copy` 事件早于控件执行，此刻控件还没有选区文本可交 |
+| 剪切（Ctrl+X） | `window` 上 `cut` → 删除前读取隐藏代理选区 → `store_cut` 更新同步缓存 + `event.clipboardData.setData("text/plain")`；不 `preventDefault` | `cut` 在 `keydown` 默认动作中、浏览器删除选区之前触发；原生 cut 负责删除并触发 `input` 全量快照，避免二次删除 |
 
-实现：`y901-backend-web::web_clipboard`（缓存 + 同步写 + 6 条宿主机单测），
+实现：`y901-backend-web::web_clipboard`（缓存 + 同步写 + 7 条宿主机单测），
 `y901-shell::clipboard` 的 wasm 分支（`WasmClipboard`）把它接成 `Clipboard` trait。
+
+**Ctrl+X 双路径（2026-12-11）**：默认完整值代理下，Ctrl+X 由浏览器原生 cut
+删除隐藏代理选区；窗口级 `cut` 监听在删除前按 UTF-16 selection 读取选中文本，
+先更新框架同步缓存，再通过 `ClipboardEvent.clipboardData.setData("text/plain")`
+写纯文本。`setData` 是事件 API 的同步路径，不依赖 Promise 或权限；不调用
+`preventDefault`，原生 cut 继续删除并触发 `input` 全量快照，因此不会出现
+框架与原生各删一次。监听只处理 `Input` / `TextArea` 代理；实验
+`contenteditable` mirror 的 Range 剪切暂不接入。严格 smoke 的
+`cut='' / cutClipboard=admin / pasteAfterCut=admin` 已在真实 Chrome 通过。
 
 **真实 Ctrl+C/V 回环（2026-12-01）**：演示页的 wasm 分支现在为用户名 / 密码 / 端口
 三个 `TextInput` 注入同一个 `WidgetClipboard::system()`；此前它们仍是默认
@@ -767,7 +777,9 @@ Firefox `gpuFrames=5`、WebKit `gpuFrames=4`，真实输入后图集与绘制实
 
 **验收**：`www/smoke.html` 合成 `paste` 事件后调 `y901_clipboard_probe()` 回读缓存，
 `scripts/web-smoke.ps1` 断言其等于 `PASTED-8731`；`interaction.html` 再用真实
-Ctrl+C/V 做 Y901 ↔ 外部输入框的双向回环。两条链路都已在无头 Chrome 里跑通。
+Ctrl+C/V 做 Y901 ↔ 外部输入框的双向回环，并覆盖 Ctrl+X → Ctrl+V 的选区剪切
+恢复（`cut='' / cutClipboard=admin / pasteAfterCut=admin`）。三条链路都已在
+真实 Chrome 里跑通。
 
 ### 3.7 开发者调试（2026-12-02）
 

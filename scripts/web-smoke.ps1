@@ -842,6 +842,15 @@ try {
         $initialValue = [string]$probe.initialValue
         $typedValue = [string]$probe.typedValue
         $restoredValue = [string]$probe.restoredValue
+        $qTypedValue = [string]$probe.qTypedValue
+        $undoQValue = [string]$probe.undoQValue
+        $redoQValue = [string]$probe.redoQValue
+        $backspaceQValue = [string]$probe.backspaceQValue
+        $selectAllReplaceValue = [string]$probe.selectAllReplaceValue
+        $selectAllReplaceUndoValue = [string]$probe.selectAllReplaceUndoValue
+        $cutValue = [string]$probe.cutValue
+        $cutClipboardValue = [string]$probe.cutClipboardValue
+        $pasteAfterCutValue = [string]$probe.pasteAfterCutValue
         $clipboardOut = [string]$probe.clipboardOut
         $externalPasted = [string]$probe.externalPasted
         $clipboardIn = [string]$probe.clipboardIn
@@ -850,6 +859,11 @@ try {
         $spaceLastCommand = [string]$probe.spaceLastCommand
         Write-Output ("[web-smoke] 交互实测 focused=$focused initial=$initialValue " +
             "typed=$typedValue restored=$restoredValue")
+        Write-Output ("[web-smoke] 文本编辑双路径 Q=$qTypedValue " +
+            "undoQ=$undoQValue redoQ=$redoQValue backspace=$backspaceQValue " +
+            "replace=$selectAllReplaceValue undoReplace=$selectAllReplaceUndoValue " +
+            "cut='$cutValue' cutClipboard=$cutClipboardValue " +
+            "pasteAfterCut=$pasteAfterCutValue")
         Write-Output ("[web-smoke] 真实 Ctrl+C/V 实测 copied=$clipboardOut " +
             "external=$externalPasted clipboardIn=$clipboardIn")
         Write-Output ("[web-smoke] Meta/Space 实测 meta=$metaClipboard " +
@@ -865,6 +879,37 @@ try {
             $fail++
         } elseif ($restoredValue -ne 'admin') {
             Write-Output "[web-smoke] FAIL: Backspace 后应恢复 admin，实际 $restoredValue"
+            $fail++
+        } elseif ($null -eq $probe.qTypedValue -or $qTypedValue -ne 'adminQ') {
+            Write-Output "[web-smoke] FAIL: 键入 Q 后应为 adminQ，实际 $qTypedValue"
+            $fail++
+        } elseif ($null -eq $probe.undoQValue -or $undoQValue -ne 'admin') {
+            Write-Output "[web-smoke] FAIL: Ctrl+Z 后应精确回到 admin，实际 $undoQValue"
+            $fail++
+        } elseif ($null -eq $probe.redoQValue -or $redoQValue -ne 'adminQ') {
+            Write-Output "[web-smoke] FAIL: Ctrl+Y 后应精确回到 adminQ，实际 $redoQValue"
+            $fail++
+        } elseif ($null -eq $probe.backspaceQValue -or $backspaceQValue -ne 'admin') {
+            Write-Output "[web-smoke] FAIL: 重做后 Backspace 应回到 admin，实际 $backspaceQValue"
+            $fail++
+        } elseif ($null -eq $probe.selectAllReplaceValue -or
+            $selectAllReplaceValue -ne 'K') {
+            Write-Output "[web-smoke] FAIL: Ctrl+A 后键入 K 应精确为 K，实际 $selectAllReplaceValue"
+            $fail++
+        } elseif ($null -eq $probe.selectAllReplaceUndoValue -or
+            $selectAllReplaceUndoValue -ne 'admin') {
+            Write-Output "[web-smoke] FAIL: 全选替换后 Ctrl+Z 应回到 admin，实际 $selectAllReplaceUndoValue"
+            $fail++
+        } elseif ($null -eq $probe.cutValue -or $cutValue -ne '') {
+            Write-Output "[web-smoke] FAIL: Ctrl+X 后值应为空，实际 '$cutValue'"
+            $fail++
+        } elseif ($null -eq $probe.cutClipboardValue -or
+            $cutClipboardValue -ne 'admin') {
+            Write-Output "[web-smoke] FAIL: Ctrl+X 剪贴板缓存应为 admin，实际 $cutClipboardValue"
+            $fail++
+        } elseif ($null -eq $probe.pasteAfterCutValue -or
+            $pasteAfterCutValue -ne 'admin') {
+            Write-Output "[web-smoke] FAIL: Ctrl+X 后 Ctrl+V 应精确恢复 admin，实际 $pasteAfterCutValue"
             $fail++
         } elseif ($clipboardOut -ne 'admin' -or $externalPasted -ne 'admin') {
             Write-Output ("[web-smoke] FAIL: Y901 Ctrl+C 未写入系统剪贴板" +
