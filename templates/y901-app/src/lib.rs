@@ -89,7 +89,7 @@ fn build() -> UiTree {
                 .flex_item(FlexItem::height(36.0)),
         ));
     let mut tree = UiTree::new(Box::new(root));
-    tree.set_focus(Some("name".to_string()));
+    let _ = tree.set_focus(Some("name".to_string()));
     tree
 }
 

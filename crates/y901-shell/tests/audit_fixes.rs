@@ -29,6 +29,7 @@ fn ime_commit_becomes_text_not_compose() {
         &RawEvent::Ime {
             text: "ni".into(),
             composition: true,
+            epoch: 0,
         },
         Size::new(100.0, 100.0),
     )
@@ -42,6 +43,7 @@ fn ime_commit_becomes_text_not_compose() {
         &RawEvent::Ime {
             text: "你".into(),
             composition: false,
+            epoch: 0,
         },
         Size::new(100.0, 100.0),
     )

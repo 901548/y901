@@ -593,6 +593,7 @@ fn decode_configure_notify() {
     assert_eq!(
         got,
         X11Event::ConfigureNotify {
+            sequence: 0,
             event: 0x00A0_0001,
             window: 0x00A0_0001,
             above_sibling: 0,

@@ -29,6 +29,7 @@ use y901_backend_x11::window::{CreateArgs, X11Window};
 use y901_backend_x11::X11Event;
 use y901_runtime::window::WindowBackend;
 use y901_runtime::Presenter;
+use y901_runtime::WindowAttributes;
 use y901_ui::{Color, Flex, Size, UiTree};
 
 static SERVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -492,6 +493,147 @@ fn duplicate_configure_notify_is_deduped() {
     );
     assert_eq!(win.size(), (360, 240));
     eprintln!("[proto] 重复 ConfigureNotify 去重 ✓（跳变 {transitions:?}）");
+}
+
+#[test]
+fn consecutive_constraint_updates_use_the_latest_requested_size() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = display();
+    let Some(mut win) = create_window(&d, W, H, "y901-attribute-consecutive") else {
+        return;
+    };
+
+    // 第一次更新请求放大到 480×300。此时 ConfigureNotify 还在连接队列里，
+    // `win.size()` 仍是旧的 320×200；第二次 clear_min_size 不能按旧尺寸再发
+    // 一条 320×200 的 ConfigureWindow，把第一次请求覆盖掉。
+    win.apply_window_attributes(WindowAttributes::new().with_min_size(480, 300))
+        .expect("第一次尺寸约束更新必须成功");
+    win.apply_window_attributes(WindowAttributes::new().clear_min_size())
+        .expect("立即清除约束必须成功");
+
+    let mut last = (W as u32, H as u32);
+    for _ in 0..40 {
+        for event in win.wait_events(20).unwrap_or_default() {
+            if let y901_runtime::RawEvent::Resize { w, h } = event {
+                last = (w, h);
+            }
+        }
+        if win.size() == (480, 300) {
+            break;
+        }
+    }
+
+    assert_eq!(
+        win.size(),
+        (480, 300),
+        "连续更新必须以最近请求的尺寸为基准；最后一次 Resize={last:?}"
+    );
+    eprintln!("[proto] 连续属性更新使用最新请求尺寸 ✓");
+}
+
+#[test]
+fn ewmh_position_and_size_are_one_moveresize_message() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = display();
+    let Some(mut observer) = connect(&d) else {
+        return;
+    };
+    let root = observer.info().root;
+    let supported = intern(&mut observer, b"_NET_SUPPORTED");
+
+    // 真实 WM 已经发布了 _NET_SUPPORTED 时不能改写它；这条测试只针对
+    // 裸 Xvfb。真实 WM 下的 EWMH 时序留给 WM 验收清单。
+    if let Ok((format, data)) = observer.get_property_all(root, supported, 4, false, 1 << 20) {
+        if format == 32 && !data.is_empty() {
+            eprintln!("[SKIP] 当前 X server 已有 _NET_SUPPORTED（真实 WM），不修改根窗口属性");
+            return;
+        }
+    }
+
+    let moveresize = intern(&mut observer, b"_NET_MOVERESIZE_WINDOW");
+    set_property(
+        &mut observer,
+        root,
+        supported,
+        4, // ATOM
+        32,
+        &moveresize.to_le_bytes(),
+    );
+
+    // ChangeWindowAttributes(root, CWEventMask, SubstructureNotifyMask)。
+    // 只选通知位，不抢 WM 的 redirect 位。
+    let mut select_root = [0u8; 16];
+    select_root[0] = 2; // ChangeWindowAttributes
+    select_root[2..4].copy_from_slice(&4u16.to_le_bytes());
+    select_root[4..8].copy_from_slice(&root.to_le_bytes());
+    select_root[8..12].copy_from_slice(&0x800u32.to_le_bytes()); // CWEventMask
+    select_root[12..16].copy_from_slice(&(1u32 << 20).to_le_bytes()); // SubstructureNotify
+    observer
+        .send(&select_root)
+        .expect("选择 root SubstructureNotify");
+    observer.flush().expect("flush ChangeWindowAttributes");
+    let errors = observer.sync().expect("sync ChangeWindowAttributes");
+    assert!(errors.is_empty(), "ChangeWindowAttributes 报错：{errors:?}");
+
+    let Some(mut win) = create_window(&d, W, H, "y901-attribute-ewmh") else {
+        set_property(&mut observer, root, supported, 4, 32, &[]);
+        return;
+    };
+    let wid = win.wid;
+    let origin_before = observer
+        .translate_coordinates(wid, root, 0, 0)
+        .expect("读取更新前原点");
+
+    win.apply_window_attributes(
+        WindowAttributes::new()
+            .with_position(64, 48)
+            .with_min_size(400, 300),
+    )
+    .expect("EWMH 属性更新必须成功");
+
+    let mut message = None;
+    for _ in 0..40 {
+        let Ok(packet) = observer.next_packet(50) else {
+            continue;
+        };
+        if packet[0] & 0x7F == y901_backend_x11::event_code::CLIENT_MESSAGE
+            && u32::from_le_bytes([packet[8], packet[9], packet[10], packet[11]]) == moveresize
+        {
+            message = Some(packet);
+            break;
+        }
+    }
+    set_property(&mut observer, root, supported, 4, 32, &[]);
+
+    let message = message.expect("必须收到 _NET_MOVERESIZE_WINDOW ClientMessage");
+    let word = |offset: usize| {
+        u32::from_le_bytes([
+            message[offset],
+            message[offset + 1],
+            message[offset + 2],
+            message[offset + 3],
+        ])
+    };
+    let flags = word(12);
+    assert_ne!(flags & (1 << 8), 0, "data[0] 必须声明 x 存在");
+    assert_ne!(flags & (1 << 9), 0, "data[0] 必须声明 y 存在");
+    assert_ne!(flags & (1 << 10), 0, "data[0] 必须声明 width 存在");
+    assert_ne!(flags & (1 << 11), 0, "data[0] 必须声明 height 存在");
+    assert_eq!(word(16) as i32, 64);
+    assert_eq!(word(20) as i32, 48);
+    assert_eq!(word(24), 400);
+    assert_eq!(word(28), 300);
+
+    // 裸 Xvfb 没有 WM 消费 ClientMessage：若实现又拆发了一条 ConfigureWindow，
+    // 这里会看到位置已经变化。单条 EWMH 消息不应产生 core 几何副作用。
+    assert_eq!(
+        observer
+            .translate_coordinates(wid, root, 0, 0)
+            .expect("读取更新后原点"),
+        origin_before,
+        "EWMH 路径不得再拆发 ConfigureWindow"
+    );
+    eprintln!("[proto] EWMH move+resize 单消息 ✓");
 }
 
 #[test]

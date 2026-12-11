@@ -28,7 +28,7 @@ pub const TITLE_INPUT_ID: &str = "workbench.dialog.title";
 pub const DUE_FIELD_ID: &str = "workbench.dialog.due-field";
 /// 截止日期选择器。
 pub const DUE_PICKER_ID: &str = "workbench.dialog.due";
-/// 主窗口底部状态文字。
+/// 主窗口底部状态栏。
 pub const STATUS_ID: &str = "workbench.status";
 
 /// 检查器中的任务标题。
@@ -46,6 +46,8 @@ pub const INSPECTOR_POSITION_ID: &str = "inspector.position";
 pub const PREF_SWITCH_ID: &str = "preferences.auto-save";
 /// 偏好设置中的状态文字。
 pub const PREF_STATUS_ID: &str = "preferences.status";
+/// 偏好设置中的可折叠帮助区。
+pub const PREF_HELP_ID: &str = "preferences.help";
 
 /// 新建任务（打开空白对话框）。
 pub const CMD_NEW_TASK: &str = "workbench.task.new";

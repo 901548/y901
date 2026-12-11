@@ -314,6 +314,14 @@ fn menu_bar_clears_open_state_on_outside_click() {
     let mut ctx = EventCtx::new(None, Size::new(400.0, 28.0));
     let _ = bar.event(
         &mut ctx,
+        &UiEvent::MouseDown {
+            pos: Pos::new(5.0, 5.0),
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        },
+    );
+    let _ = bar.event(
+        &mut ctx,
         &UiEvent::MouseUp {
             pos: Pos::new(5.0, 5.0),
             button: MouseButton::Left,

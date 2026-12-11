@@ -57,8 +57,23 @@ impl RenderCtx for Null {
     fn pop_clip(&mut self) {}
 }
 
+fn input_tree_with(widget: TextInput) -> UiTree {
+    let root = Flex::column("root").push(Box::new(widget));
+    let mut tree = UiTree::new(Box::new(root));
+    tree.layout(Size::new(400.0, 120.0), &Mono);
+    let _ = tree.set_focus(Some("ed".to_string()));
+    tree.dispatch(&UiEvent::Focus(true));
+    tree.layout(Size::new(400.0, 120.0), &Mono);
+    tree.render(&mut Null);
+    tree
+}
+
 fn input_tree(initial: &str) -> UiTree {
-    let root = Flex::column("root").push(Box::new(TextInput::new("ed").with_text(initial)));
+    input_tree_with(TextInput::new("ed").with_text(initial))
+}
+
+fn area_tree_with(widget: TextArea) -> UiTree {
+    let root = Flex::column("root").push(Box::new(widget));
     let mut tree = UiTree::new(Box::new(root));
     tree.layout(Size::new(400.0, 120.0), &Mono);
     let _ = tree.set_focus(Some("ed".to_string()));
@@ -69,14 +84,7 @@ fn input_tree(initial: &str) -> UiTree {
 }
 
 fn area_tree(initial: &str) -> UiTree {
-    let root = Flex::column("root").push(Box::new(TextArea::new("ed").with_text(initial)));
-    let mut tree = UiTree::new(Box::new(root));
-    tree.layout(Size::new(400.0, 120.0), &Mono);
-    let _ = tree.set_focus(Some("ed".to_string()));
-    tree.dispatch(&UiEvent::Focus(true));
-    tree.layout(Size::new(400.0, 120.0), &Mono);
-    tree.render(&mut Null);
-    tree
+    area_tree_with(TextArea::new("ed").with_text(initial))
 }
 
 fn input_text(tree: &mut UiTree) -> String {
@@ -133,6 +141,19 @@ fn editor_cursor(tree: &mut UiTree) -> usize {
 fn editor_selection(tree: &mut UiTree) -> Option<(usize, usize)> {
     tree.node_as_mut::<TextInput>("ed")
         .and_then(|w| w.selection())
+}
+
+fn left_click(tree: &mut UiTree, pos: Pos) {
+    tree.dispatch(&UiEvent::MouseDown {
+        pos,
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+    });
+    tree.dispatch(&UiEvent::MouseUp {
+        pos,
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+    });
 }
 
 // ---------- 撤销 / 重做 ----------
@@ -317,6 +338,158 @@ fn double_click_selects_the_word_under_the_pointer() {
         "beta",
         "选中的必须是 beta，实得 {:?}",
         &"alpha beta gamma"[start..end]
+    );
+}
+
+#[test]
+fn text_input_double_click_uses_platform_window_and_zero_disables_word_selection() {
+    let mut tree = input_tree("alpha beta gamma");
+    tree.set_double_click_window(Duration::ZERO);
+    let rect = tree.rect_of("ed").expect("输入框有矩形");
+    let click = Pos::new(rect.x + 64.0, rect.y + rect.h * 0.5);
+
+    for _ in 0..2 {
+        tree.dispatch(&UiEvent::MouseDown {
+            pos: click,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        tree.dispatch(&UiEvent::MouseUp {
+            pos: click,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+    }
+
+    assert_eq!(
+        editor_selection(&mut tree),
+        None,
+        "树级双击间隔为零时，TextInput 不得选中整词"
+    );
+    assert!(tree
+        .node_as_mut::<TextInput>("ed")
+        .expect("输入框存在")
+        .get_double_click_window()
+        .is_zero());
+}
+
+#[test]
+fn text_area_double_click_uses_platform_window_and_zero_disables_word_selection() {
+    let mut tree = area_tree("alpha beta gamma");
+    tree.set_double_click_window(Duration::ZERO);
+    let rect = tree.rect_of("ed").expect("编辑框有矩形");
+    let click = Pos::new(rect.x + 64.0, rect.y + rect.h * 0.5);
+
+    for _ in 0..2 {
+        tree.dispatch(&UiEvent::MouseDown {
+            pos: click,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+    }
+
+    let area = tree.node_as_mut::<TextArea>("ed").expect("编辑框存在");
+    assert_eq!(
+        area.selection(),
+        None,
+        "树级双击间隔为零时，TextArea 不得选中整词"
+    );
+    assert!(area.get_double_click_window().is_zero());
+}
+
+#[test]
+fn text_input_platform_double_click_window_controls_word_selection() {
+    let mut tree = input_tree("alpha beta gamma");
+    tree.set_double_click_window(Duration::from_millis(1));
+    let rect = tree.rect_of("ed").expect("输入框有矩形");
+    let click = Pos::new(rect.x + 64.0, rect.y + rect.h * 0.5);
+
+    left_click(&mut tree, click);
+    std::thread::sleep(Duration::from_millis(10));
+    left_click(&mut tree, click);
+
+    assert_eq!(
+        editor_selection(&mut tree),
+        None,
+        "第二次按下已超出树级 1ms 窗口，不得选中整词"
+    );
+    assert_eq!(
+        tree.node_as_mut::<TextInput>("ed")
+            .expect("输入框存在")
+            .get_double_click_window(),
+        Duration::from_millis(1),
+        "未显式覆盖时必须采用树级非零窗口"
+    );
+}
+
+#[test]
+fn text_input_explicit_double_click_window_overrides_tree_value() {
+    let widget = TextInput::new("ed")
+        .with_text("alpha beta gamma")
+        .double_click_window(Duration::from_secs(10));
+    let mut tree = input_tree_with(widget);
+    tree.set_double_click_window(Duration::ZERO);
+    let rect = tree.rect_of("ed").expect("输入框有矩形");
+    let click = Pos::new(rect.x + 64.0, rect.y + rect.h * 0.5);
+
+    left_click(&mut tree, click);
+    left_click(&mut tree, click);
+
+    let (start, end) = editor_selection(&mut tree).expect("显式 10s 窗口应允许双击选词");
+    assert_eq!(&"alpha beta gamma"[start..end], "beta");
+    assert_eq!(
+        tree.node_as_mut::<TextInput>("ed")
+            .expect("输入框存在")
+            .get_double_click_window(),
+        Duration::from_secs(10),
+        "控件显式窗口必须优先于树级零值"
+    );
+}
+
+#[test]
+fn text_area_platform_double_click_window_controls_word_selection() {
+    let mut tree = area_tree("alpha beta gamma");
+    tree.set_double_click_window(Duration::from_millis(1));
+    let rect = tree.rect_of("ed").expect("编辑框有矩形");
+    let click = Pos::new(rect.x + 64.0, rect.y + rect.h * 0.5);
+
+    left_click(&mut tree, click);
+    std::thread::sleep(Duration::from_millis(10));
+    left_click(&mut tree, click);
+
+    let area = tree.node_as_mut::<TextArea>("ed").expect("编辑框存在");
+    assert_eq!(
+        area.selection(),
+        None,
+        "第二次按下已超出树级 1ms 窗口，不得选中整词"
+    );
+    assert_eq!(
+        area.get_double_click_window(),
+        Duration::from_millis(1),
+        "未显式覆盖时必须采用树级非零窗口"
+    );
+}
+
+#[test]
+fn text_area_explicit_double_click_window_overrides_tree_value() {
+    let widget = TextArea::new("ed")
+        .with_text("alpha beta gamma")
+        .double_click_window(Duration::from_secs(10));
+    let mut tree = area_tree_with(widget);
+    tree.set_double_click_window(Duration::ZERO);
+    let rect = tree.rect_of("ed").expect("编辑框有矩形");
+    let click = Pos::new(rect.x + 64.0, rect.y + rect.h * 0.5);
+
+    left_click(&mut tree, click);
+    left_click(&mut tree, click);
+
+    let area = tree.node_as_mut::<TextArea>("ed").expect("编辑框存在");
+    let (start, end) = area.selection().expect("显式 10s 窗口应允许双击选词");
+    assert_eq!(&"alpha beta gamma"[start..end], "beta");
+    assert_eq!(
+        area.get_double_click_window(),
+        Duration::from_secs(10),
+        "控件显式窗口必须优先于树级零值"
     );
 }
 

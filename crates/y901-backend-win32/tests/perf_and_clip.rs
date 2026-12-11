@@ -5,6 +5,18 @@
 //! 本机无 GPU，无法实测帧时间，所以用结构断言守住两个修复点，
 //! 并用 `clip_quad` 的单元测试证明"越界字形会被裁掉"。
 
+/// 从 `start` 开始最多取 `max_len` 字节，并保证结束位置是 UTF-8 字符边界。
+///
+/// 源码里有大量中文注释；直接 `start..start + N` 会随注释增量把切片端点
+/// 落进多字节字符，导致结构断言以 panic 失败，而不是报告真实漂移。
+fn source_window(src: &str, start: usize, max_len: usize) -> &str {
+    let mut end = (start + max_len).min(src.len());
+    while end > start && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    &src[start..end]
+}
+
 #[test]
 fn runtime_idles_when_nothing_to_do() {
     // 主循环必须休眠，否则空闲时 100% CPU 空转。
@@ -83,7 +95,7 @@ fn runtime_idles_when_nothing_to_do() {
     let budget_start = common
         .find("fn busy_wait_ms(")
         .expect("run_loop 必须有帧预算补偿函数 busy_wait_ms");
-    let budget = &common[budget_start..(budget_start + 260).min(common.len())];
+    let budget = source_window(common, budget_start, 260);
     assert!(
         budget.contains("saturating_sub"),
         "busy_wait_ms 必须从 16ms 预算里减去已耗时，实测：{budget}"
@@ -94,10 +106,10 @@ fn runtime_idles_when_nothing_to_do() {
     let tick_start = common
         .find("let tick_period")
         .expect("run_loop 必须计算 tick_period");
-    let tick_expr = &common[tick_start..(tick_start + 400).min(common.len())];
+    let tick_expr = source_window(common, tick_start, 400);
     assert!(
-        tick_expr.contains("tick_subscribers"),
-        "tick_period 的忙档必须包含 tick_subscribers，实测：{tick_expr}"
+        tick_expr.contains("tick_subscriber_budget"),
+        "tick_period 的忙档必须包含 tick_subscriber_budget，实测：{tick_expr}"
     );
     assert!(
         tick_expr.contains("tick_period_ms"),

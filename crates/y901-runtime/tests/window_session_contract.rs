@@ -6,7 +6,7 @@
 //! 3. Host 否决后 `run_loop` 继续，直到后续请求被批准；
 //! 4. `run_many` 的每个窗口只消费自己的事件，命令只投递给自己的 Host。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,7 @@ use y901_runtime::{Host, Options, PlatformRuntime, RawEvent, SessionEndInfo, Win
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
     Command, Constraints, EventCtx, EventResult, Json, Rect, Semantics, Size, TextMetrics,
-    TextStyle, UiEvent, UiTree, Widget,
+    TextStyle, UiEvent, UiTask, UiTree, Widget,
 };
 
 struct Mono;
@@ -205,10 +205,16 @@ struct MockWindow {
     viewport: (u32, u32),
     batches: VecDeque<Vec<RawEvent>>,
     wait_calls: usize,
+    wait_ms_seen: Vec<u32>,
     forced_close: bool,
     after_frame_text: Option<String>,
+    render_error: Option<String>,
     focus_calls: usize,
     focus_error: Option<String>,
+    update_calls: usize,
+    last_attributes: Option<y901_runtime::WindowAttributes>,
+    update_error: Option<String>,
+    update_panic: bool,
 }
 
 impl MockWindow {
@@ -217,10 +223,16 @@ impl MockWindow {
             viewport: (320, 200),
             batches: VecDeque::new(),
             wait_calls: 0,
+            wait_ms_seen: Vec::new(),
             forced_close: false,
             after_frame_text: None,
+            render_error: None,
             focus_calls: 0,
             focus_error: None,
+            update_calls: 0,
+            last_attributes: None,
+            update_error: None,
+            update_panic: false,
         }
     }
 
@@ -229,17 +241,24 @@ impl MockWindow {
             viewport: (320, 200),
             batches: batches.into_iter().collect(),
             wait_calls: 0,
+            wait_ms_seen: Vec::new(),
             forced_close: false,
             after_frame_text: None,
+            render_error: None,
             focus_calls: 0,
             focus_error: None,
+            update_calls: 0,
+            last_attributes: None,
+            update_error: None,
+            update_panic: false,
         }
     }
 }
 
 impl WindowBackend for MockWindow {
-    fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+    fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>> {
         self.wait_calls += 1;
+        self.wait_ms_seen.push(wait_ms);
         Some(
             self.batches
                 .pop_front()
@@ -273,7 +292,10 @@ impl WindowBackend for MockWindow {
     }
 
     fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
-        Ok(RenderOutcome::Skipped)
+        match self.render_error.take() {
+            Some(error) => Err(error),
+            None => Ok(RenderOutcome::Skipped),
+        }
     }
 
     fn request_focus(&mut self) -> Result<(), String> {
@@ -283,11 +305,27 @@ impl WindowBackend for MockWindow {
             None => Ok(()),
         }
     }
+
+    fn apply_window_attributes(
+        &mut self,
+        attributes: y901_runtime::WindowAttributes,
+    ) -> Result<(), String> {
+        self.update_calls += 1;
+        self.last_attributes = Some(attributes);
+        assert!(!self.update_panic, "模拟窗口属性更新后端 panic");
+        match self.update_error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 struct MockControl {
     actions: VecDeque<WindowControlAction>,
     focus_failures: Vec<String>,
+    update_successes: Vec<u64>,
+    update_failures: Vec<(u64, String)>,
+    close_vetoes: usize,
 }
 
 impl WindowControlSource for MockControl {
@@ -298,6 +336,73 @@ impl WindowControlSource for MockControl {
     fn record_focus_failure(&mut self, error: String) {
         self.focus_failures.push(error);
     }
+
+    fn record_window_update_success(&mut self, token: u64) {
+        self.update_successes.push(token);
+    }
+
+    fn record_window_update_failure_with_token(&mut self, token: u64, error: String) {
+        self.update_failures.push((token, error));
+    }
+
+    fn record_close_vetoed(&mut self) {
+        self.close_vetoes += 1;
+    }
+}
+
+struct DelayedControl {
+    actions: VecDeque<WindowControlAction>,
+    first_poll_delay: Option<std::time::Duration>,
+}
+
+impl WindowControlSource for DelayedControl {
+    fn poll_control(&mut self) -> Option<WindowControlAction> {
+        if let Some(delay) = self.first_poll_delay.take() {
+            std::thread::sleep(delay);
+            return None;
+        }
+        self.actions.pop_front()
+    }
+
+    fn record_focus_failure(&mut self, _error: String) {}
+
+    fn record_window_update_success(&mut self, _token: u64) {}
+
+    fn record_window_update_failure_with_token(&mut self, _token: u64, _error: String) {}
+
+    fn record_close_vetoed(&mut self) {}
+}
+
+#[test]
+fn slow_control_poll_does_not_delay_timer_deadline() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
+    let mut tree = make_tree();
+    tree.schedule_task(UiTask::app_after(
+        std::time::Duration::from_millis(5),
+        "timer-fired",
+        Json::Null,
+    ));
+
+    let mut window = MockWindow::with_batches([vec![], vec![]]);
+    let mut control = DelayedControl {
+        actions: VecDeque::from([WindowControlAction::Close]),
+        first_poll_delay: Some(std::time::Duration::from_millis(50)),
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("控制源最终请求关闭，会话应正常退出");
+
+    assert_eq!(
+        window.wait_ms_seen.first().copied(),
+        Some(0),
+        "控制处理已经超过 5ms timer deadline 时，首次等待必须为 0"
+    );
+    assert!(
+        commands.borrow().iter().any(|name| name == "timer-fired"),
+        "timer 必须在首轮等待后立即派发，不能被慢控制操作推迟"
+    );
 }
 
 #[test]
@@ -305,11 +410,14 @@ fn session_control_focuses_then_injects_one_close_request() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let commands = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
-    let mut tree = make_tree();
+    let mut tree = make_tree_with_cleanup_tick();
     let mut window = MockWindow::with_batches([vec![]]);
     let mut control = MockControl {
         actions: VecDeque::from([WindowControlAction::Focus, WindowControlAction::Close]),
         focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
     };
 
     run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
@@ -322,6 +430,130 @@ fn session_control_focuses_then_injects_one_close_request() {
     );
     assert_eq!(host.close_calls, 1, "Close 必须合并成一次关闭决策");
     assert_eq!(window.wait_calls, 1, "批准后不得继续等待下一批事件");
+    assert_eq!(
+        window.wait_ms_seen,
+        vec![0],
+        "控制 Close 到达后，本轮必须先非阻塞取事件"
+    );
+}
+
+#[test]
+fn session_control_abort_finishes_without_asking_host_or_waiting_for_events() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), []);
+    let mut tree = make_tree_with_cleanup_tick();
+    let mut window = MockWindow::idle();
+    let mut control = MockControl {
+        actions: VecDeque::from([WindowControlAction::Abort]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("Abort 是不可否决的内部控制动作，应正常退出");
+
+    assert_eq!(host.close_calls, 0, "Abort 不得调用 Host::on_close_request");
+    assert_eq!(window.wait_calls, 0, "Abort 必须在等待下一批事件前退出");
+    assert!(
+        window.wait_ms_seen.is_empty(),
+        "Abort 不得用任何 wait_ms 进入事件等待"
+    );
+    assert_eq!(control.close_vetoes, 0, "Abort 不得记录 CloseVetoed");
+    assert_eq!(
+        &*commands.borrow(),
+        &["tick-cleanup".to_string()],
+        "Abort 仍须执行确定性最终 Tick 收尾"
+    );
+}
+
+#[test]
+fn close_and_abort_in_one_control_batch_prefers_abort_without_side_effects() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
+    let mut tree = make_tree_with_cleanup_tick();
+    let mut window = MockWindow::idle();
+    let mut control = MockControl {
+        actions: VecDeque::from([WindowControlAction::Close, WindowControlAction::Abort]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("同批 Abort 必须优先于 Close");
+
+    assert_eq!(host.close_calls, 0, "Abort 优先时不得询问 Host");
+    assert_eq!(window.wait_calls, 0, "Abort 优先时不得进入事件等待");
+    assert_eq!(control.close_vetoes, 0);
+    assert_eq!(
+        &*commands.borrow(),
+        &["tick-cleanup".to_string()],
+        "Abort 仍须执行最终 Tick 清理"
+    );
+}
+
+#[test]
+fn abort_reports_window_updates_that_will_not_be_applied() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), []);
+    let mut tree = make_tree();
+    let mut window = MockWindow::idle();
+    let mut control = MockControl {
+        actions: VecDeque::from([
+            WindowControlAction::ApplyWindowAttributes {
+                attributes: y901_runtime::WindowAttributes::new().with_max_size(800, 600),
+                token: 9,
+            },
+            WindowControlAction::Abort,
+        ]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("Abort 必须结束会话");
+
+    assert_eq!(window.update_calls, 0, "Abort 优先时不得执行属性更新");
+    assert_eq!(
+        control.update_failures,
+        vec![(9, "会话已中止，属性更新未应用".to_string())],
+        "不会再执行的属性更新必须回写失败"
+    );
+    assert!(control.update_successes.is_empty());
+}
+
+#[test]
+fn abort_reports_focus_requests_that_will_not_be_applied() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), []);
+    let mut tree = make_tree();
+    let mut window = MockWindow::idle();
+    let mut control = MockControl {
+        actions: VecDeque::from([WindowControlAction::Focus, WindowControlAction::Abort]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("Abort 必须结束会话");
+
+    assert_eq!(window.focus_calls, 0, "Abort 优先时不得执行 Focus");
+    assert_eq!(
+        control.focus_failures,
+        vec!["会话已中止，聚焦请求未执行".to_string()],
+        "不会再执行的 Focus 必须回写失败"
+    );
 }
 
 #[test]
@@ -335,6 +567,9 @@ fn session_control_reports_backend_focus_failure() {
     let mut control = MockControl {
         actions: VecDeque::from([WindowControlAction::Focus, WindowControlAction::Close]),
         focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
     };
 
     run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
@@ -347,6 +582,111 @@ fn session_control_reports_backend_focus_failure() {
         "平台聚焦错误必须回写成会话事件；Close 仍须继续执行"
     );
     assert_eq!(host.close_calls, 1);
+}
+
+#[test]
+fn session_control_applies_window_attributes_before_close() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
+    let mut tree = make_tree();
+    let mut window = MockWindow::with_batches([vec![]]);
+    let attributes = y901_runtime::WindowAttributes::new()
+        .with_position(-30, 40)
+        .with_min_size(320, 200)
+        .with_resizable(false);
+    let mut control = MockControl {
+        actions: VecDeque::from([
+            WindowControlAction::ApplyWindowAttributes {
+                attributes,
+                token: 1,
+            },
+            WindowControlAction::Close,
+        ]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("属性更新成功后 Close 应继续执行");
+
+    assert_eq!(window.update_calls, 1);
+    assert_eq!(window.last_attributes, Some(attributes));
+    assert_eq!(control.update_successes, vec![1]);
+    assert!(control.update_failures.is_empty());
+    assert_eq!(host.close_calls, 1);
+}
+
+#[test]
+fn session_control_reports_window_attribute_failure_and_continues() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
+    let mut tree = make_tree();
+    let mut window = MockWindow::with_batches([vec![]]);
+    window.update_error = Some("平台拒绝窗口属性".to_string());
+    let mut control = MockControl {
+        actions: VecDeque::from([
+            WindowControlAction::ApplyWindowAttributes {
+                attributes: y901_runtime::WindowAttributes::new().with_max_size(800, 600),
+                token: 2,
+            },
+            WindowControlAction::Close,
+        ]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
+
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("属性更新失败不得终止循环");
+
+    assert_eq!(window.update_calls, 1);
+    assert_eq!(
+        control.update_failures,
+        vec![(2, "平台拒绝窗口属性".to_string())]
+    );
+    assert_eq!(host.close_calls, 1, "失败后仍须继续处理后续控制动作");
+}
+
+#[test]
+fn backend_panic_reports_window_update_failure_before_unwinding() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), [true]);
+    let mut tree = make_tree_with_cleanup_tick();
+    let mut window = MockWindow::idle();
+    window.update_panic = true;
+    let mut control = MockControl {
+        actions: VecDeque::from([WindowControlAction::ApplyWindowAttributes {
+            attributes: y901_runtime::WindowAttributes::new().with_max_size(800, 600),
+            token: 3,
+        }]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = run_loop_with_session(&mut window, &mut tree, &mut host, &mut control);
+    }));
+
+    assert!(result.is_err(), "后端 panic 不得被运行时吞掉");
+    assert_eq!(
+        control.update_failures,
+        vec![(3, "窗口属性更新后端发生 panic".to_string())],
+        "panic 展开前必须回写失败 token"
+    );
+    assert!(control.update_successes.is_empty());
+    assert_eq!(
+        &*commands.borrow(),
+        &["tick-cleanup".to_string()],
+        "属性更新 panic 展开前仍必须执行 Host 的最终 Tick 清理"
+    );
 }
 
 #[test]
@@ -443,14 +783,26 @@ fn vetoed_close_keeps_run_loop_alive_until_a_later_request_is_approved() {
     );
     let mut tree = make_tree();
     let mut window = MockWindow::with_batches([
-        vec![RawEvent::Close],
+        vec![],
         vec![RawEvent::Char { c: 'b' }],
         vec![RawEvent::Close],
     ]);
+    let mut control = MockControl {
+        actions: VecDeque::from([WindowControlAction::Close]),
+        focus_failures: Vec::new(),
+        update_successes: Vec::new(),
+        update_failures: Vec::new(),
+        close_vetoes: 0,
+    };
 
-    run_loop(&mut window, &mut tree, &mut host).expect("最终批准关闭后应正常退出");
+    run_loop_with_session(&mut window, &mut tree, &mut host, &mut control)
+        .expect("最终批准关闭后应正常退出");
 
     assert_eq!(host.close_calls, 2, "两次独立关闭请求都要询问 Host");
+    assert_eq!(
+        control.close_vetoes, 1,
+        "session control 必须记录第一次 Host 否决"
+    );
     assert_eq!(
         host.commands_at_close,
         vec![0, 1],
@@ -467,6 +819,11 @@ fn vetoed_close_keeps_run_loop_alive_until_a_later_request_is_approved() {
         "否决后的命令处理不得停止"
     );
     assert_eq!(window.wait_calls, 3, "批准关闭后必须停止事件循环");
+    assert_eq!(
+        &window.wait_ms_seen[..2],
+        &[0, 0],
+        "控制 Close 被否决后，本轮与下一轮都必须非阻塞等待"
+    );
 }
 
 /// 批准关闭后，after_frame 等后续阶段产生的命令以及最终 Tick 的清理命令
@@ -493,6 +850,35 @@ fn approved_close_drains_late_commands_and_final_tick() {
         "退出前必须处理 after_frame 产生的命令和最终 Tick 的清理命令"
     );
     assert_eq!(window.wait_calls, 1, "批准后不得再进入下一轮事件等待");
+}
+
+/// 普通 render 致命错误也必须走最终清理，不能跳过 PTY/后台任务的收尾命令。
+#[test]
+fn fatal_render_error_runs_final_cleanup_tick() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordingHost::new(Rc::clone(&seen), Rc::clone(&commands), []);
+    let mut tree = make_tree_with_cleanup_tick();
+    let mut window = MockWindow::idle();
+    window.render_error = Some("D3D device lost".to_string());
+
+    let error = match frame_step(
+        &mut window,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::ZERO,
+    ) {
+        Ok(_) => panic!("render 致命错误必须向上返回"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error, "D3D device lost");
+    assert_eq!(
+        &*commands.borrow(),
+        &["tick-cleanup".to_string()],
+        "render 出错也必须投递最终 Tick 清理命令"
+    );
 }
 
 /// 强制终止不经过 `on_close_request`：同批普通事件仍要分发，
@@ -574,6 +960,67 @@ fn session_end_notifies_host_and_runs_deterministic_cleanup() {
         &*commands.borrow(),
         &["x".to_string(), "tick-cleanup".to_string()],
         "会话结束前必须处理同批命令与最终 Tick 清理命令"
+    );
+}
+
+struct WaitNoneWindow;
+
+impl WindowBackend for WaitNoneWindow {
+    fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+        None
+    }
+
+    fn viewport(&self) -> (u32, u32) {
+        (320, 200)
+    }
+
+    fn relayout(&mut self, _tree: &mut UiTree) {}
+
+    fn set_theme(&mut self, _theme: y901_ui::theme::Theme) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+        Ok(RenderOutcome::Skipped)
+    }
+}
+
+struct PanicCleanupHost {
+    attempts: Rc<Cell<u32>>,
+}
+
+impl Host for PanicCleanupHost {
+    fn idle(&mut self, _tree: &mut UiTree) {}
+
+    fn command(&mut self, _tree: &mut UiTree, _command: Command) -> bool {
+        self.attempts.set(self.attempts.get() + 1);
+        panic!("cleanup command panic");
+    }
+}
+
+#[test]
+fn termination_cleanup_panic_is_not_replayed_by_panic_boundary() {
+    let attempts = Rc::new(Cell::new(0));
+    let mut tree = make_tree_with_cleanup_tick();
+    let mut window = WaitNoneWindow;
+    let mut host = PanicCleanupHost {
+        attempts: Rc::clone(&attempts),
+    };
+
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = run_loop(&mut window, &mut tree, &mut host);
+    }))
+    .expect_err("清理命令 panic 必须向上传播");
+
+    assert_eq!(
+        payload.downcast_ref::<&str>().copied(),
+        Some("cleanup command panic"),
+        "原始清理 panic 不得被替换"
+    );
+    assert_eq!(
+        attempts.get(),
+        1,
+        "最终清理只允许尝试一次，panic 边界不得重放 Tick 和清理命令"
     );
 }
 

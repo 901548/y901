@@ -48,6 +48,13 @@ python3 -m http.server 8000 --directory web
 
 打开 `http://127.0.0.1:8000/`。Windows 上可用
 `python -m http.server 8000 --directory web`。`web/pkg/` 是生成物，不应提交。
+需要框架调试导出时，可显式启用模板的 `devtools` feature：
+
+```bash
+wasm-pack build --target web --out-dir web/pkg -- --features devtools
+```
+
+生产构建不要开启该 feature。
 
 ## 检查
 
@@ -85,13 +92,13 @@ PowerShell 脚本加 `-Online`，或给 shell 脚本设置 `ONLINE=1`。
 模板默认使用仓库内 path 依赖：
 
 ```toml
-y901 = { path = "../../crates/y901", version = "0.13.1" }
+y901 = { path = "../../crates/y901", version = "0.14.0" }
 ```
 
 复制到独立项目或发布后，把这一行换成当前 crates.io 版本：
 
 ```toml
-y901 = "0.13.1"
+y901 = "0.14.0"
 ```
 
 `wasm-bindgen` 只用于 wasm 入口，继续保留在目标条件依赖中：

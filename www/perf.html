@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <title>Y901 web perf booting</title>
+  <style>
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #111;
+    }
+    #y901-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      background: #111;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="y901-canvas" width="800" height="600" aria-hidden="true"></canvas>
+  <script type="module">
+    // 独立性能页：复用 ticks 场景的真实 Spinner / Skeleton 连续动画。
+    // 页面 API 只在测试窗口内开启 debug stats，生产页面不加载本文件。
+    const INSTANCE_ID = 'ticks';
+    const cacheTag = 'web-perf-20261209';
+    const params = new URLSearchParams(location.search);
+    const requestedRenderer = params.get('renderer') === 'webgl' ? 'webgl' : '2d';
+    if (params.has('renderer') &&
+        params.get('renderer') !== '2d' &&
+        params.get('renderer') !== 'webgl') {
+      throw new Error(`不支持的 renderer：${params.get('renderer')}`);
+    }
+    const pkgDir = requestedRenderer === 'webgl' ? './pkg-webgl' : './pkg';
+    const canvas = document.getElementById('y901-canvas');
+    let wasm = null;
+    let fontFixtureLoaded = false;
+    let fontFixtureError = '';
+
+    function parseJson(text, label) {
+      try {
+        return JSON.parse(text);
+      } catch (error) {
+        throw new Error(`${label} 返回非法 JSON：${error && (error.message || error)}`);
+      }
+    }
+
+    function readSnapshot() {
+      if (!wasm) throw new Error('wasm 尚未就绪');
+      return parseJson(wasm.y901_debug_snapshot_for(INSTANCE_ID), 'debug snapshot');
+    }
+
+    function readRendererProbe() {
+      if (!wasm) throw new Error('wasm 尚未就绪');
+      return parseJson(
+        wasm.y901_renderer_probe_for(INSTANCE_ID),
+        'renderer probe'
+      );
+    }
+
+    function readCanvasState() {
+      const rect = canvas.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      return {
+        width: canvas.width,
+        height: canvas.height,
+        clientWidth: canvas.clientWidth,
+        clientHeight: canvas.clientHeight,
+        rectWidth: rect.width,
+        rectHeight: rect.height,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        outerWidth: window.outerWidth,
+        outerHeight: window.outerHeight,
+        visualWidth: viewport ? viewport.width : null,
+        visualHeight: viewport ? viewport.height : null,
+        screenWidth: window.screen.width,
+        screenHeight: window.screen.height,
+        devicePixelRatio: window.devicePixelRatio,
+        visibilityState: document.visibilityState,
+        hidden: document.hidden,
+        hasFocus: document.hasFocus(),
+      };
+    }
+
+    function readWebglInfo() {
+      if (requestedRenderer !== 'webgl') return null;
+      try {
+        const gl = canvas.getContext('webgl2');
+        if (!gl) return { available: false, error: 'canvas 没有 WebGL2 上下文' };
+        const debug = gl.getExtension('WEBGL_debug_renderer_info');
+        return {
+          available: true,
+          vendor: gl.getParameter(gl.VENDOR),
+          renderer: gl.getParameter(gl.RENDERER),
+          version: gl.getParameter(gl.VERSION),
+          shadingLanguageVersion: gl.getParameter(gl.SHADING_LANGUAGE_VERSION),
+          unmaskedVendor: debug
+            ? gl.getParameter(debug.UNMASKED_VENDOR_WEBGL)
+            : null,
+          unmaskedRenderer: debug
+            ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)
+            : null,
+        };
+      } catch (error) {
+        return {
+          available: false,
+          error: String(error && (error.message || error)),
+        };
+      }
+    }
+
+    function waitFrames(count, timeoutMs = 120000) {
+      const total = Number(count);
+      if (!Number.isInteger(total) || total < 0) {
+        return Promise.reject(new Error(`waitFrames 需要非负整数，收到 ${count}`));
+      }
+      if (total === 0) return Promise.resolve({ frames: 0, elapsedMs: 0 });
+      return new Promise((resolve, reject) => {
+        const started = performance.now();
+        let seen = 0;
+        let finished = false;
+        const fail = (error) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          reject(error);
+        };
+        const timer = setTimeout(() => {
+          fail(new Error(
+            `等待 ${total} 帧超时（已等 ${seen} 帧 / ${timeoutMs}ms）`
+          ));
+        }, timeoutMs);
+        const tick = () => {
+          if (finished) return;
+          if (document.visibilityState !== 'visible' || document.hidden) {
+            fail(new Error('等待帧期间页面进入后台或 hidden 状态'));
+            return;
+          }
+          seen += 1;
+          if (seen >= total) {
+            finished = true;
+            clearTimeout(timer);
+            resolve({ frames: seen, elapsedMs: performance.now() - started });
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+    }
+
+    async function waitUntil(predicate, timeoutMs, label) {
+      const started = performance.now();
+      while (performance.now() - started <= timeoutMs) {
+        const value = predicate();
+        if (value) return value;
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      throw new Error(`${label} 超时（${timeoutMs}ms）`);
+    }
+
+    function counters(probe) {
+      const names = [
+        'uploadedFrames',
+        'presentCalls',
+        'renderCalls',
+        'skippedFrames',
+        'gpuFrames',
+        'gpuInstances',
+        'gpuDrawnInstances',
+        'gpuBatches',
+        'gpuAtlasBytes',
+        'gpuAtlasUploads',
+      ];
+      const result = {};
+      for (const name of names) {
+        if (Number.isFinite(probe[name])) result[name] = probe[name];
+      }
+      return result;
+    }
+
+    const api = {
+      ready: false,
+      error: '',
+      requestedRenderer,
+      fontFixtureLoaded,
+      fontFixtureError,
+      waitFrames,
+      getState() {
+        return {
+          ready: api.ready,
+          error: api.error,
+          requestedRenderer,
+          canvas: readCanvasState(),
+        };
+      },
+      async beginMeasurement() {
+        if (!api.ready || !wasm) throw new Error('性能页尚未就绪');
+
+        // 关键口径：关闭统计会丢弃旧 profile；重启后 profile 必须从 0 开始。
+        // 两次探针都发生在同一个 JS task 内，不会夹带 rAF 帧。
+        wasm.y901_debug_set_enabled_for(INSTANCE_ID, false);
+        const disabledFrame = await waitFrames(2, 10000);
+        const beforeSnapshot = readSnapshot();
+        const beforeProbe = readRendererProbe();
+        const beforeDebug = beforeSnapshot.debug;
+        if (!beforeDebug || beforeDebug.statsEnabled !== false) {
+          throw new Error('关闭 stats 后快照仍显示 statsEnabled=true');
+        }
+        if (beforeDebug.profile !== null || beforeDebug.renderStats !== null) {
+          throw new Error('关闭 stats 后旧 profile/renderStats 未清空');
+        }
+
+        const startedAt = performance.now();
+        wasm.y901_debug_set_enabled_for(INSTANCE_ID, true);
+        const clearedSnapshot = readSnapshot();
+        const clearedDebug = clearedSnapshot.debug;
+        if (!clearedDebug || clearedDebug.statsEnabled !== true) {
+          throw new Error('重开 stats 后快照未显示 statsEnabled=true');
+        }
+        if (!clearedDebug.profile || clearedDebug.profile.samples !== 0 ||
+            clearedDebug.profile.window_frames !== 0) {
+          throw new Error(
+            `重开 stats 后 profile 未归零：${JSON.stringify(clearedDebug.profile)}`
+          );
+        }
+        return {
+          startedAt,
+          statsDisabledFrames: disabledFrame.frames,
+          debugFrames: beforeDebug.frames,
+          ticks: beforeDebug.ticks,
+          probe: counters(beforeProbe),
+          clearedProfileSamples: clearedDebug.profile.samples,
+          clearedWindowFrames: clearedDebug.profile.window_frames,
+        };
+      },
+      async captureMeasurement(before) {
+        if (!before) throw new Error('captureMeasurement 缺少 beginMeasurement 结果');
+        const snapshot = readSnapshot();
+        const probe = readRendererProbe();
+        const debug = snapshot.debug;
+        if (!debug || debug.statsEnabled !== true || !debug.profile) {
+          throw new Error('采集时 debug.profile 不可用');
+        }
+        const afterCounters = counters(probe);
+        const beforeCounters = before.probe || {};
+        const delta = {};
+        for (const [name, value] of Object.entries(afterCounters)) {
+          const prior = beforeCounters[name];
+          delta[name] = Number.isFinite(prior) ? value - prior : null;
+        }
+        return {
+          wallMs: performance.now() - before.startedAt,
+          before,
+          debugFramesAfter: debug.frames,
+          debugTicksAfter: debug.ticks,
+          profile: debug.profile,
+          renderStats: debug.renderStats,
+          lastFrame: debug.lastFrame,
+          renderer: probe.renderer,
+          rendererProbe: probe,
+          countersBefore: beforeCounters,
+          countersAfter: afterCounters,
+          countersDelta: delta,
+          canvas: readCanvasState(),
+          webgl: readWebglInfo(),
+          userAgent: navigator.userAgent,
+          secureContext: window.isSecureContext,
+          fontFixtureLoaded,
+          fontFixtureError,
+        };
+      },
+    };
+    window.y901Perf = api;
+
+    async function boot() {
+      const mod = await import(`${pkgDir}/y901_shell.js?v=${cacheTag}`);
+      await mod.default({
+        module_or_path: `${pkgDir}/y901_shell_bg.wasm?v=${cacheTag}`,
+      });
+      wasm = mod;
+      wasm.y901_start_ticks();
+      wasm.y901_debug_set_enabled_for(INSTANCE_ID, true);
+
+      // 小型 OFL 字体夹具让纹理工序进入真实字形路径，同时避免 19 MiB 默认字体
+      // 把启动和首轮采样拖长。字体只加载一次，且有独立 warmup。
+      try {
+        const response = await fetch(`./test-fonts/web-smoke-latin.ttf?v=${cacheTag}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        wasm.y901_font_loaded_for(
+          INSTANCE_ID,
+          new Uint8Array(await response.arrayBuffer())
+        );
+        fontFixtureLoaded = true;
+        api.fontFixtureLoaded = true;
+        await waitFrames(2, 10000);
+      } catch (error) {
+        fontFixtureError = String(error && (error.message || error));
+        api.fontFixtureError = fontFixtureError;
+        console.warn('[y901-perf] 字体夹具加载失败，继续使用零字形占位：', error);
+      }
+
+      const targetDpr = window.devicePixelRatio;
+      await waitUntil(() => {
+        const probe = readRendererProbe();
+        const state = readCanvasState();
+        return probe.uploadedFrames > 0 &&
+          state.clientWidth === state.innerWidth &&
+          state.clientHeight === state.innerHeight &&
+          state.width === Math.round(state.innerWidth * targetDpr) &&
+          state.height === Math.round(state.innerHeight * targetDpr) &&
+          probe;
+      }, 30000, '等待首帧、画布尺寸与 ResizeObserver 稳定');
+
+      const probe = readRendererProbe();
+      const snapshot = readSnapshot();
+      if (!snapshot.debug || snapshot.debug.statsEnabled !== true) {
+        throw new Error('性能页没有成功开启 debug stats');
+      }
+      api.ready = true;
+      document.title =
+        `Y901 PERF READY renderer=${probe.renderer} ` +
+        `${canvas.width}x${canvas.height}`;
+    }
+
+    boot().catch((error) => {
+      const message = String(error && (error.message || error));
+      api.error = message;
+      document.title = `Y901 PERF FAIL ${message}`;
+      console.error('[y901-perf] 初始化失败：', error);
+    });
+  </script>
+</body>
+</html>

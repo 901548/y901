@@ -22,8 +22,8 @@ use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, RawEvent};
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
-    Color, Constraints, Pos, Rect, RenderCtx, Semantics, Size, TextMetrics, TextStyle, UiTree,
-    Widget,
+    Color, Command, Constraints, Json, Pos, Rect, RenderCtx, Semantics, Size, TextMetrics,
+    TextStyle, UiTask, UiTree, Widget,
 };
 
 struct Mono;
@@ -322,4 +322,216 @@ fn idle_frames_never_paint() {
         assert!(!stats.forced_close);
     }
     assert_eq!(win.renders.get(), renders, "空闲帧期间后端不应被要求渲染");
+}
+
+struct IdleScheduler {
+    scheduled: bool,
+    hits: Rc<Cell<u32>>,
+}
+
+impl Host for IdleScheduler {
+    fn idle(&mut self, tree: &mut UiTree) {
+        if !self.scheduled {
+            tree.schedule_task(UiTask::app_after(
+                std::time::Duration::from_millis(50),
+                "scheduled",
+                Json::Null,
+            ));
+            self.scheduled = true;
+        }
+    }
+
+    fn command(&mut self, _tree: &mut UiTree, cmd: Command) -> bool {
+        if matches!(&cmd, Command::App { name, .. } if name == "scheduled") {
+            self.hits.set(self.hits.get() + 1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[test]
+fn task_scheduled_by_host_idle_ignores_the_same_frames_dt() {
+    let (mut tree, mut win, _) = make();
+    let hits = Rc::new(Cell::new(0));
+    let mut host = IdleScheduler {
+        scheduled: false,
+        hits: Rc::clone(&hits),
+    };
+
+    let first = frame_step(
+        &mut win,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::from_millis(100),
+    )
+    .expect("first frame_step");
+    assert!(!first.close_requested);
+    assert_eq!(hits.get(), 0, "本帧 100ms 不能提前扣减刚调度的 50ms 任务");
+    assert_eq!(
+        tree.next_timer_remaining(),
+        Some(std::time::Duration::from_millis(50))
+    );
+    assert_eq!(
+        tree.next_timer_wait_after(std::time::Duration::from_millis(100)),
+        Some(std::time::Duration::ZERO),
+        "帧结束且 elapsed 已超过任务 delay 时，主循环必须立即唤醒而不是再等完整 delay"
+    );
+
+    let second = frame_step(
+        &mut win,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::from_millis(51),
+    )
+    .expect("second frame_step");
+    assert_eq!(hits.get(), 1);
+    assert!(second.had_work);
+}
+
+struct CancellingAppBatch {
+    token: Option<y901_ui::CancelToken>,
+    scheduled: bool,
+    hits: Rc<Cell<u32>>,
+}
+
+impl Host for CancellingAppBatch {
+    fn idle(&mut self, tree: &mut UiTree) {
+        if self.scheduled {
+            return;
+        }
+        let token = y901_ui::CancelToken::new();
+        tree.schedule_task(
+            UiTask::app_after(std::time::Duration::ZERO, "first", Json::Null)
+                .with_cancel_token(token.clone()),
+        );
+        tree.schedule_task(
+            UiTask::app_after(std::time::Duration::ZERO, "second", Json::Null)
+                .with_cancel_token(token.clone()),
+        );
+        self.token = Some(token);
+        self.scheduled = true;
+    }
+
+    fn command(&mut self, _tree: &mut UiTree, cmd: Command) -> bool {
+        if matches!(&cmd, Command::App { name, .. } if name == "first") {
+            if let Some(token) = &self.token {
+                token.cancel();
+            }
+        }
+        if matches!(&cmd, Command::App { name, .. } if name == "first" || name == "second") {
+            self.hits.set(self.hits.get() + 1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[test]
+fn cancelling_during_app_command_dispatch_stops_the_rest_of_the_due_batch() {
+    let (mut tree, mut win, _) = make();
+    let hits = Rc::new(Cell::new(0));
+    let mut host = CancellingAppBatch {
+        token: None,
+        scheduled: false,
+        hits: Rc::clone(&hits),
+    };
+
+    let stats = frame_step(
+        &mut win,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::ZERO,
+    )
+    .expect("frame_step");
+
+    assert!(stats.had_work);
+    assert_eq!(
+        hits.get(),
+        1,
+        "Host 处理第一个任务时取消共享 token，后一个同批任务不得执行"
+    );
+    assert!(host
+        .token
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled()));
+}
+
+struct CancelTimerAppBatch {
+    second: Option<y901_ui::Timer>,
+    scheduled: bool,
+    hits: Rc<Cell<u32>>,
+}
+
+impl Host for CancelTimerAppBatch {
+    fn idle(&mut self, tree: &mut UiTree) {
+        if self.scheduled {
+            return;
+        }
+        tree.schedule_task(UiTask::app_after(
+            std::time::Duration::ZERO,
+            "first",
+            Json::Null,
+        ));
+        self.second = Some(tree.schedule_task(UiTask::app_after(
+            std::time::Duration::ZERO,
+            "second",
+            Json::Null,
+        )));
+        self.scheduled = true;
+    }
+
+    fn command(&mut self, tree: &mut UiTree, cmd: Command) -> bool {
+        if matches!(&cmd, Command::App { name, .. } if name == "first") {
+            if let Some(second) = self.second.take() {
+                assert!(
+                    !tree.cancel_timer(&second),
+                    "due 批次中的 Timer 已不在 timers 队列，返回 false 是预期"
+                );
+                assert!(
+                    second.is_cancelled(),
+                    "cancel_timer 必须在 due/pending 阶段也标记任务取消"
+                );
+            }
+            self.hits.set(self.hits.get() + 1);
+            return true;
+        }
+        if matches!(&cmd, Command::App { name, .. } if name == "second") {
+            self.hits.set(self.hits.get() + 1);
+            return true;
+        }
+        false
+    }
+}
+
+#[test]
+fn cancel_timer_stops_a_due_sibling_after_it_left_the_timer_queue() {
+    let (mut tree, mut win, _) = make();
+    let hits = Rc::new(Cell::new(0));
+    let mut host = CancelTimerAppBatch {
+        second: None,
+        scheduled: false,
+        hits: Rc::clone(&hits),
+    };
+
+    let stats = frame_step(
+        &mut win,
+        &mut tree,
+        &mut host,
+        &[],
+        std::time::Duration::ZERO,
+    )
+    .expect("frame_step");
+
+    assert!(stats.had_work);
+    assert_eq!(
+        hits.get(),
+        1,
+        "第一个 due app 命令取消第二个 Timer 后，第二个命令不得执行"
+    );
 }

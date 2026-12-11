@@ -26,6 +26,24 @@ const H: u16 = 240;
 
 static SERVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 真实窗口管理器完成 reparent/map 前，客户窗口会短暂处于不可绘制状态。
+/// `GetImage` 对不可绘制窗口返回 `BadMatch`，因此读像素前必须等到地图完成。
+fn wait_for_viewable(d: &str, wid: u32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut c = Connection::connect(d).expect("连接观察窗口");
+    loop {
+        match c.get_window_attributes(wid) {
+            Ok(attributes) if attributes.map_state == 2 => return,
+            Ok(_) => {}
+            Err(error) => panic!("等待窗口 0x{wid:X} 可绘制时失去窗口：{error}"),
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("等待窗口 0x{wid:X} 进入 Viewable 状态超时");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn skip(reason: &str) {
     use std::io::Write as _;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/skip-count.txt");
@@ -232,6 +250,7 @@ fn egl_gles3_scene_submits_frames_and_reaches_the_x_server() {
     let Some(mut win) = create_window(&d) else {
         return;
     };
+    wait_for_viewable(&d, win.wid);
 
     let mut tree = build();
     win.relayout(&mut tree);
@@ -397,6 +416,7 @@ fn egl_gles3_draws_multiple_texture_batches_with_the_right_geometry() {
     let Some(mut win) = create_window(&d) else {
         return;
     };
+    wait_for_viewable(&d, win.wid);
 
     let mut tree = UiTree::new(Box::new(ImageBatchLeaf {
         id: "image-batches",
@@ -471,6 +491,7 @@ fn egl_gles3_survives_sequential_window_recreation() {
         let Some(mut win) = create_window(&d) else {
             return;
         };
+        wait_for_viewable(&d, win.wid);
         let mut tree = build();
         win.relayout(&mut tree);
         let outcome = win.render(&mut tree).expect("重复建窗 render");
@@ -508,6 +529,8 @@ fn egl_gles3_two_windows_do_not_render_into_each_others_surfaces() {
     let Some(mut b) = create_window(&d) else {
         return;
     };
+    wait_for_viewable(&d, a.wid);
+    wait_for_viewable(&d, b.wid);
     // 两个窗口默认同位置，B 会完全遮住 A；XGetImage 对不可见窗口可能读到黑。
     // 把 B 移到右侧，让两个位置都有真实可读回的画面（Xvfb 无 WM，直接生效）。
     {

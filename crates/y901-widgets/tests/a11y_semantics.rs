@@ -1050,6 +1050,86 @@ fn menu_bar_and_popup_menu_expose_items_and_active_descendant() {
         "活动菜单项必须存在于本次树里"
     );
 }
+
+/// 关闭态菜单不能在基础树里泄漏虚拟项或活动后代；打开后两者应恢复。
+#[test]
+fn closed_menu_snapshot_has_no_items_or_active_descendant() {
+    use y901_widgets::Menu;
+
+    let menu = Menu::new("menu").items(vec!["新建".into(), "打开".into()]);
+    let mut tree = UiTree::new(Box::new(menu));
+    tree.layout(Size::new(400.0, 300.0), &Mono);
+
+    let closed = tree.snapshot();
+    assert!(
+        closed.find("menu#item0").is_none() && closed.find("menu#item1").is_none(),
+        "关闭菜单不得把虚拟菜单项导出到无障碍树"
+    );
+    let menu_node = closed.find("menu").expect("菜单容器仍在树中");
+    assert!(
+        menu_node.active_descendant.is_none() && menu_node.semantics.active_descendant.is_none(),
+        "关闭菜单不得声明活动后代"
+    );
+
+    tree.node_as_mut::<Menu>("menu")
+        .expect("菜单应可下转型")
+        .open();
+    let opened = tree.snapshot();
+    assert!(opened.find("menu#item0").is_some());
+    assert_eq!(
+        opened
+            .find("menu")
+            .expect("菜单容器")
+            .active_descendant
+            .as_deref(),
+        Some("menu#item0")
+    );
+}
+
+/// **缩短/清空菜单项后，键盘光标必须收敛到真实节点**。
+///
+/// `Menu::items()` 允许替换列表而不重置打开态。旧实现只替换 `Vec`，
+/// 若光标原来停在第 3 项，缩成 1 项后 `active_descendant` 仍会生成
+/// 不存在的 `#item3`，平台无障碍层会拿到悬空引用。
+#[test]
+fn menu_items_shrink_clamps_highlight_and_removes_dangling_active_descendant() {
+    use y901_ui::{EventCtx, Key, Modifiers, UiEvent, Widget};
+    use y901_widgets::Menu;
+
+    let mut menu = Menu::new("menu").items(vec![
+        "新建".into(),
+        "打开".into(),
+        "保存".into(),
+        "退出".into(),
+    ]);
+    menu.open();
+    let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+    for _ in 0..3 {
+        let _ = menu.event(
+            &mut ctx,
+            &UiEvent::Key {
+                key: Key::Down,
+                modifiers: Modifiers::default(),
+            },
+        );
+    }
+    assert_eq!(menu.highlighted(), 3);
+
+    menu = menu.items(vec!["只剩一项".into()]);
+    assert_eq!(menu.highlighted(), 0, "光标必须收敛到新的最后一项");
+    assert_eq!(
+        menu.semantics().active_descendant.as_deref(),
+        Some("menu#item0"),
+        "active_descendant 必须指向仍然存在的菜单项"
+    );
+
+    menu = menu.items(Vec::new());
+    assert_eq!(menu.highlighted(), 0);
+    assert!(
+        menu.semantics().active_descendant.is_none(),
+        "空菜单不得生成 active_descendant"
+    );
+}
 /// **第二波角色修正**：下拉框/进度条/单选组/菜单/菜单栏 都要报真实语义角色。
 ///
 /// 与 0.5.0 修的那批同源：`Role` 同时当"主题色槽"用，于是这些组件只能报

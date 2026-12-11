@@ -253,8 +253,11 @@ fn backend_render_reports_skipped_when_clean() {
     let policy = &policy[..end];
 
     assert!(
-        policy.contains("let retry_pending = self.soft_present_retry.retry_at.is_some();"),
-        "policy 入口必须先读取 pending retry"
+        policy.contains("let resize_pending = self.pending_backend_resize.is_some();")
+            && policy.contains(
+                "let retry_pending = self.soft_present_retry.retry_at.is_some() || resize_pending;"
+            ),
+        "policy 入口必须先读取软件上屏与交换链 resize 两类 pending retry"
     );
     assert!(
         policy.contains("return Ok(RenderOutcome::RetryScheduled { after });"),

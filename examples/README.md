@@ -99,11 +99,13 @@ impl Widget for StatusCard {
 | 示例 | 命令 | 重点 |
 |---|---|---|
 | 静态页面 | `cargo run -p y901-shell --example static_page` | 排版、颜色、圆角、设置页 |
+| 组件全家桶 | `cargo run -p y901-shell --example component_gallery` | MenuBar、SplitView、RadioGroup、TooltipHost、ScrollView、ContextMenu |
 | 表单字段 | `cargo run -p y901-shell --example form_field` | `FormField` + 聚合校验 |
 | 表格 | `cargo run -p y901-shell --example table` | 多选、多键排序、列宽、过滤 |
 | 列表 | `cargo run -p y901-shell --example list_view` | 虚拟列表、多选、实时过滤 |
 | 树 | `cargo run -p y901-shell --example tree_view` | 层级导航、虚拟化、键盘操作 |
 | 计数器 | `cargo run -p y901-shell --example counter` | Host 状态与 `Command::App` |
+| 一次性任务 | `cargo run -p y901-shell --example ui_task` | `Timer` / `UiTask` 启动、取消与到期命令 |
 | 文本区 | `cargo run -p y901-shell --example text_area` | 多行编辑与光标 |
 | 图片 | `cargo run -p y901-shell --example image_gallery` | PNG/纹理路径 |
 | 多窗口 | `cargo run -p y901-shell --example multi_window` | `run_many` |
@@ -123,7 +125,9 @@ impl Widget for StatusCard {
 |---|---|---|
 | shaped 文本 | `cargo run -p y901-shell --features shaping --example text_i18n` | Arabic/Hebrew/Devanagari/emoji/bidi |
 | 无障碍 demo | `cargo run -p y901-shell --features a11y --example a11y_demo` | 语义树桥接 |
+| IME 双文本框验收 | `cargo run -p y901-shell --features a11y --example ime_acceptance` | 两个单行 `TextInput`，供 Win32 真实微软拼音 A→B 切焦矩阵使用 |
 | 原生调试 probe | `cargo run -p y901-shell --features desktop-debug --example native_debug -- --stats` | `DebugProbe` 统一快照；需桌面会话，见 [runbook](../docs/runbooks/win32-debug.md) |
+| 原生 Inspector overlay | `cargo run -p y901-shell --example native_inspector --features devtools` | F12 打开业务树外 overlay；F2 或右上角 `Export JSON` 导出脱敏诊断包（示例同时写文件并复制剪贴板）；最近帧 p99/慢帧/阶段三态/阶段占比/最近 action 脱敏摘要；关闭无分配、Close/SessionEnd 复位；Win32 真实窗口、X11 Xvfb/llvmpipe 与 Chrome 28 阶段 PASS，不是真实 WM/物理 GPU 验收；见 [runbook](../docs/runbooks/win32-debug.md) |
 | 哈希基准 | `cargo run -p y901-ui --example hash_bench` | 内部基准，不是普通 UI 示例 |
 
 Web 验收页面位于 [`www/`](../www/)，由 `scripts/web-build.ps1` 重建 `www/pkg`。

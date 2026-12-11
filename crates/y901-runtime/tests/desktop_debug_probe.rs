@@ -13,6 +13,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use y901_runtime::debug::{DebugError, DebugNodeOrigin, DebugProbe, DebugQueryError};
+use y901_runtime::diagnostic::{bundle_from_snapshot_json, DiagnosticMeta};
 use y901_runtime::render_stats::{self, BackendKind, RenderStats, StageId};
 use y901_runtime::runtime::{run_loop, run_loop_with_debug};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
@@ -657,7 +658,10 @@ fn snapshots_are_pull_based_and_disabled_stats_add_no_sampling_overhead() {
     let first = probe
         .snapshot(Duration::from_secs(2))
         .expect("帧边界应发布第一份快照");
-    assert_eq!(first.schema_version, 1);
+    assert_eq!(
+        first.schema_version,
+        y901_runtime::DEBUG_SNAPSHOT_SCHEMA_VERSION
+    );
     assert_eq!(first.backend, Some(BackendKind::Soft));
     assert!(first.frame_id > 0);
     assert_eq!(
@@ -791,6 +795,61 @@ fn forced_render_stats_follow_the_probe_and_are_visible_in_snapshot() {
 }
 
 #[test]
+fn diagnostic_profile_stage_names_are_allowlisted_in_bundles() {
+    const PRESENT_SECRET: &str = "PRESENT_STAGE_SECRET_INTEGRATION_901";
+    const SLOWEST_SECRET: &str = "SLOWEST_STAGE_SECRET_INTEGRATION_901";
+
+    let valid = Json::obj().set(
+        "debug",
+        Json::obj().set(
+            "profile",
+            Json::obj().set(
+                "max_frame",
+                Json::obj()
+                    .set("present_stage", "layout")
+                    .set("slowest_stage", "pixel_copy"),
+            ),
+        ),
+    );
+    let valid_bundle = bundle_from_snapshot_json(&valid, DiagnosticMeta::default());
+    let valid_max_frame = obj(obj(obj(&valid_bundle, "debug"), "profile"), "max_frame");
+    assert_eq!(
+        valid_max_frame.get("present_stage").and_then(Json::as_str),
+        Some("layout")
+    );
+    assert_eq!(
+        valid_max_frame.get("slowest_stage").and_then(Json::as_str),
+        Some("pixel_copy")
+    );
+
+    let invalid = Json::obj().set(
+        "debug",
+        Json::obj().set(
+            "profile",
+            Json::obj().set(
+                "max_frame",
+                Json::obj()
+                    .set("present_stage", PRESENT_SECRET)
+                    .set("slowest_stage", SLOWEST_SECRET),
+            ),
+        ),
+    );
+    let bundle = bundle_from_snapshot_json(&invalid, DiagnosticMeta::default());
+    let max_frame = obj(obj(obj(&bundle, "debug"), "profile"), "max_frame");
+    assert_eq!(max_frame.get("present_stage"), Some(&Json::Null));
+    assert_eq!(max_frame.get("slowest_stage"), Some(&Json::Null));
+    let dump = bundle.dump();
+    assert!(
+        !dump.contains(PRESENT_SECRET),
+        "present stage leaked: {dump}"
+    );
+    assert!(
+        !dump.contains(SLOWEST_SECRET),
+        "slowest stage leaked: {dump}"
+    );
+}
+
+#[test]
 fn snapshot_from_ui_thread_is_rejected_as_reentrant() {
     let probe = DebugProbe::new();
     let result = Arc::new(Mutex::new(None));
@@ -892,7 +951,10 @@ fn debug_request_wakes_an_idle_backend_before_short_timeout() {
         .snapshot(Duration::from_millis(80))
         .expect("<100ms 快照请求必须被 wake 立刻唤醒，而不是等平台空闲超时");
     let elapsed = started.elapsed();
-    assert_eq!(snapshot.schema_version, 1);
+    assert_eq!(
+        snapshot.schema_version,
+        y901_runtime::DEBUG_SNAPSHOT_SCHEMA_VERSION
+    );
     assert!(
         elapsed < Duration::from_millis(100),
         "<100ms 快照实际耗时 {elapsed:?}"

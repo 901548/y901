@@ -68,6 +68,44 @@ wasm-bindgen --target web --out-dir web/pkg `
 `scripts/workbench-web-smoke.ps1` 的结构断言依赖它；不带该特征时 canvas
 仍可正常渲染，但辅助技术读不到 UI 语义。
 
+### Release 体积门禁
+
+上面的 `web/pkg` 是开发/冒烟产物，不能用来判断发布体积。发布口径使用独立脚本，
+从仓库根目录执行：
+
+```powershell
+pwsh -NoProfile -File scripts/workbench-web-build.ps1
+```
+
+脚本会：
+
+- 用 `examples/workbench/Cargo.lock` 选择版本完全匹配的 `wasm-bindgen`；
+- 构建 wasm32 **release + `a11y`**；
+- 用 `wasm-bindgen` 生成 `web/pkg-release`，并去掉 name/producers 段；
+- 按 `docs/evidence/wasm-size-budget.txt` 的 `bundle_budget_workbench` 硬门禁；
+- 失败时非零退出，不能被 debug 冒烟的 4.6 MB 产物掩盖。
+
+当前 release 产物约 **1.41 MB**，独立预算 **1,835,008 B**。CI 的
+`wasm-shaping-bundle` job 会构建并独立复查该预算；本地发布证据门禁使用
+`scripts/gate.ps1 -ReleaseEvidence` 时也会执行同一路径。
+
+发布包的交互验收与体积检查使用同一个 `web/pkg-release`，不会退回 debug 包：
+
+```powershell
+pwsh -NoProfile -File scripts/workbench-web-smoke.ps1 -Profile release -SkipBuild
+```
+
+该模式加载 `index.html?profile=release`，只读真实 `#y901-a11y` DOM、canvas
+像素和 Ctrl+K 键盘路径；它不调用 `y901_tree_probe*` / `y901_debug_*` /
+renderer probe，并断言这些 devtools 导出和页面调试桥都不存在。debug 路径仍使用
+`web/pkg` 与语义树探针。实测证据见
+[workbench release smoke](../../docs/evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)。
+
+发布就绪检查中，`gate.ps1 -WebSmoke -ReleaseEvidence` 会先构建该 release 包，
+再直接执行上面这条 smoke，并要求 `target/workbench-web-release-smoke.log` 非空
+且包含 release / PASS 标记；`check-release-readiness.ps1 -PrePublish` 会为该标记
+单列 PASS/FAIL，不接受“没跑”或退回 debug 包。
+
 ## 已知限制
 
 - Web 是单窗口降级：浏览器没有桌面式多窗口会话，主窗口会隐藏多窗口按钮；

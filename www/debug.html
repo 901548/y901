@@ -151,6 +151,12 @@
       overflow-wrap: anywhere;
     }
 
+    .privacy-note {
+      flex-basis: 100%;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
     .pill {
       display: inline-block;
       padding: 1px 7px;
@@ -537,14 +543,17 @@
       <button id="btn-refresh" class="primary" type="button">刷新快照</button>
       <button id="btn-stats" type="button">关闭帧统计</button>
       <button id="btn-trace-clear" type="button">清空 trace</button>
-      <button id="btn-copy" type="button">复制 JSON</button>
-      <button id="btn-download" type="button">下载 JSON</button>
+      <button id="btn-copy" type="button">复制脱敏包</button>
+      <button id="btn-download" type="button">下载脱敏包</button>
       <button id="btn-tree" type="button">节点树</button>
       <button id="btn-remount" type="button">销毁并重挂载</button>
       <label class="toggle" for="chk-live">
         <input id="chk-live" type="checkbox">
         自动刷新（500ms，可选）
       </label>
+      <span class="privacy-note">
+        复制 / 下载输出统一脱敏诊断包：不含文本、IME、剪贴板、文件路径或 action 参数。
+      </span>
     </div>
 
     <div id="status" class="status">正在初始化 wasm 与演示界面…</div>
@@ -692,6 +701,7 @@
     import init, {
       y901_debug_clear_action_trace_for,
       y901_debug_clear_trace_for,
+      y901_debug_bundle_for,
       y901_debug_runtimes,
       y901_debug_set_action_trace_enabled_for,
       y901_debug_set_enabled_for,
@@ -1659,10 +1669,17 @@
     }
 
     async function copySnapshot() {
-      const textValue = JSON.stringify(lastSnapshot ?? {}, null, 2);
+      let bundle;
+      try {
+        bundle = JSON.parse(y901_debug_bundle_for(RUNTIME_ID));
+      } catch (error) {
+        showFailure(error);
+        return;
+      }
+      const textValue = JSON.stringify(bundle, null, 2);
       try {
         await navigator.clipboard.writeText(textValue);
-        setStatus('完整 JSON 已复制到剪贴板。');
+        setStatus('脱敏诊断包已复制到剪贴板。');
       } catch {
         const area = document.createElement('textarea');
         area.value = textValue;
@@ -1672,29 +1689,37 @@
         area.select();
         document.execCommand('copy');
         area.remove();
-        setStatus('完整 JSON 已通过 execCommand 复制。');
+        setStatus('脱敏诊断包已通过 execCommand 复制。');
       }
     }
 
     function downloadSnapshot() {
+      let bundle;
+      try {
+        bundle = JSON.parse(y901_debug_bundle_for(RUNTIME_ID));
+      } catch (error) {
+        showFailure(error);
+        return;
+      }
       const blob = new Blob(
-        [JSON.stringify(lastSnapshot ?? {}, null, 2)],
+        [JSON.stringify(bundle, null, 2)],
         { type: 'application/json' },
       );
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `y901-debug-${lastSnapshot?.debug?.frames ?? 'snapshot'}.json`;
+      anchor.download = `y901-diagnostic-${bundle.snapshot?.frameId ?? bundle.frame?.id ?? 'snapshot'}.json`;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setStatus('快照 JSON 已触发下载。');
+      setStatus('脱敏诊断包已触发下载。');
     }
 
     window.y901Dev = {
       ready: false,
       snapshot: () => JSON.parse(y901_debug_snapshot_for(RUNTIME_ID)),
+      bundle: () => JSON.parse(y901_debug_bundle_for(RUNTIME_ID)),
       runtimes: () => JSON.parse(y901_debug_runtimes()),
       tree: () => JSON.parse(y901_tree_probe_for(RUNTIME_ID)),
       treeView: () => {

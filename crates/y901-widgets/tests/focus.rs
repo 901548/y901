@@ -169,6 +169,12 @@ fn compose_reports_ime_candidate_position() {
     let _ = tree.set_focus(Some("a".to_string()));
 
     assert!(tree.take_pending_ime().is_none(), "初始没有请求");
+    let anchor = tree.focused_ime_anchor().expect("聚焦后应有持续 IME 锚点");
+    assert!(
+        (anchor.x - 24.0).abs() < 0.01,
+        "文本 ab 的插入符应在 padding + 2 个字符宽度处，实际 {}",
+        anchor.x
+    );
 
     tree.dispatch_to("a", &UiEvent::Compose("nihao".to_string()));
 

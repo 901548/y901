@@ -60,6 +60,11 @@ name = "native_debug"
 path = "examples/native_debug.rs"
 required-features = ["desktop-debug"]
 
+[[example]]
+name = "native_inspector"
+path = "examples/native_inspector.rs"
+required-features = ["desktop-debug"]
+
 [features]
 default = []
 # 复杂文本 shaping（阿拉伯/希伯来/印度语系等）。转发到通用渲染层：

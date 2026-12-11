@@ -15,8 +15,9 @@ use y901::ui::{
     State, Theme, UiEvent, UiTree,
 };
 use y901::widgets::{
-    Button, CommandPalette, DatePicker, Dialog, FormField, PaletteCommand, Switch, Table,
-    TableColumn, TextInput, TextLabel, Toast, ToastKind, ToastQueue,
+    Accordion, AccordionSection, Button, CommandPalette, DatePicker, Dialog, FormField,
+    PaletteCommand, StatusBar, StatusBarSide, Switch, Table, TableColumn, TextInput, TextLabel,
+    Toast, ToastKind, ToastQueue,
 };
 
 use crate::ids::*;
@@ -102,6 +103,7 @@ impl SharedApp {
 }
 
 /// 更新文字标签；文字真的变化时才标脏。
+#[cfg(not(target_arch = "wasm32"))]
 fn set_label(tree: &mut UiTree, id: &str, text: impl Into<String>) -> bool {
     let text = text.into();
     let Some(label) = tree.node_as_mut::<TextLabel>(id) else {
@@ -375,20 +377,11 @@ pub fn build_main_workspace(state: &AppState, show_window_controls: bool) -> UiT
                 .push(Box::new(task_table(state))),
         ))
         .push(Box::new(
-            Flex::row("workbench.footer")
-                .gap(12.0)
-                .align(Align::Center)
-                .push(Box::new(
-                    TextLabel::new(STATUS_ID, "就绪：Ctrl+K 打开命令面板，Ctrl+N 新建任务")
-                        .flex_item(FlexItem::fill()),
-                ))
-                .push(Box::new(
-                    TextLabel::new(
-                        "workbench.table-hint",
-                        "Table：Enter/F2 编辑 · 检查器读取共享选中任务",
-                    )
-                    .color(muted),
-                )),
+            StatusBar::new(STATUS_ID)
+                .label("工作台状态栏")
+                .left("就绪：Ctrl+K 打开命令面板，Ctrl+N 新建任务")
+                .right("Enter 编辑 · F1 检查器 · F2 偏好设置")
+                .right("检查器读取共享选中任务"),
         ));
 
     let palette = CommandPalette::new(PALETTE_ID)
@@ -479,6 +472,21 @@ pub fn build_preferences_window(state: &AppState) -> UiTree {
         ))
         .push(Box::new(switch));
 
+    let help = Accordion::new(
+        PREF_HELP_ID,
+        vec![
+            AccordionSection::with_content(
+                "键盘与焦点",
+                "Tab / Shift+Tab 移动焦点，Enter 或空格切换控件。\nCtrl+K 打开命令面板；F1 / F2 聚焦检查器或偏好设置。",
+            ),
+            AccordionSection::with_content(
+                "数据与窗口",
+                "自动保存写入三窗口共享模型。\n表格编辑、检查器和偏好设置会读取同一份任务状态。",
+            ),
+        ],
+    )
+    .label("偏好设置帮助");
+
     let root = Flex::column("preferences.root")
         .background(bg)
         .padding(Edges::all(22.0))
@@ -498,6 +506,7 @@ pub fn build_preferences_window(state: &AppState) -> UiTree {
             .flex_item(FlexItem::height(24.0)),
         ))
         .push(Box::new(switch_row))
+        .push(Box::new(help))
         .push(Box::new(
             TextLabel::new(
                 PREF_STATUS_ID,
@@ -646,7 +655,14 @@ impl MainHost {
     }
 
     fn set_status(&self, tree: &mut UiTree, text: impl Into<String>) {
-        set_label(tree, STATUS_ID, text);
+        let Some(status) = tree.node_as_mut::<StatusBar>(STATUS_ID) else {
+            return;
+        };
+        if status.set_item_text(StatusBarSide::Left, 0, text) {
+            tree.mark_layout_dirty(STATUS_ID);
+            tree.request_layout();
+            tree.invalidate(STATUS_ID);
+        }
     }
 
     fn push_toast(&mut self, tree: &mut UiTree, kind: ToastKind, message: impl Into<String>) {
@@ -1299,9 +1315,10 @@ mod tests {
     #[test]
     fn main_tree_contains_product_components_and_dialog_fields() {
         let state = AppState::default();
-        let tree = build_main_workspace(&state, true);
+        let mut tree = build_main_workspace(&state, true);
         for id in [
             TABLE_ID,
+            STATUS_ID,
             PALETTE_ID,
             TOASTS_ID,
             DIALOG_ID,
@@ -1319,6 +1336,23 @@ mod tests {
         assert_eq!(
             tree.find(DUE_FIELD_ID).expect("due field").role().0,
             "form_field"
+        );
+        assert_eq!(tree.find(STATUS_ID).expect("status bar").role().0, "status");
+        let mut has_status_bar = false;
+        let mut status_hint = None;
+        tree.with_node_mut(STATUS_ID, &mut |node| {
+            let status = node
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<StatusBar>());
+            has_status_bar = status.is_some();
+            status_hint = status
+                .and_then(|status| status.right_items().first())
+                .map(|item| item.text.clone());
+        });
+        assert!(has_status_bar);
+        assert_eq!(
+            status_hint.as_deref(),
+            Some("Enter 编辑 · F1 检查器 · F2 偏好设置")
         );
     }
 
@@ -1374,6 +1408,20 @@ mod tests {
         let shared = SharedApp::new(AppState::default());
         let mut tree = build_preferences_window(&shared.snapshot());
         assert_eq!(switch_checked(&tree), Some(true));
+        assert_eq!(
+            tree.find(PREF_HELP_ID).expect("preferences help").role().0,
+            "panel"
+        );
+        let mut help_summary = None;
+        tree.with_node_mut(PREF_HELP_ID, &mut |node| {
+            if let Some(accordion) = node
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<Accordion>())
+            {
+                help_summary = Some((accordion.sections().len(), accordion.open_count()));
+            }
+        });
+        assert_eq!(help_summary, Some((2, 1)));
 
         let mut host = PreferencesHost {
             shared: shared.clone(),

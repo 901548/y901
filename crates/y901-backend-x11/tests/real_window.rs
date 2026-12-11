@@ -28,7 +28,7 @@ use y901_backend_x11::window::{CreateArgs, CursorShape, X11Window};
 use y901_backend_x11::X11Event;
 use y901_runtime::runtime::frame_step;
 use y901_runtime::window::WindowBackend;
-use y901_runtime::{EventSource, Host, Presenter, RawEvent};
+use y901_runtime::{EventSource, Host, Presenter, RawEvent, WindowAttributes};
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
     Color, Command, Constraints, Cursor, EventPhase, EventResult, MouseButton, PopupFocusOwner,
@@ -110,6 +110,21 @@ fn set_input_focus(sender: &mut Connection, wid: u32) {
     sender.flush().expect("flush SetInputFocus");
     let errors = sender.sync().expect("sync SetInputFocus");
     assert!(errors.is_empty(), "SetInputFocus 报错：{errors:?}");
+}
+
+fn wait_for_viewable(sender: &mut Connection, wid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match sender.get_window_attributes(wid) {
+            Ok(attributes) if attributes.map_state == 2 => return,
+            Ok(_) => {}
+            Err(error) => panic!("等待窗口 0x{wid:X} 可绘制时失去窗口：{error}"),
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("等待窗口 0x{wid:X} 进入 Viewable 状态超时");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn send_key_press(sender: &mut Connection, wid: u32, keycode: u8) {
@@ -315,11 +330,13 @@ fn create_map_and_paint_a_solid_red_window() {
     }))
     .expect("发 CreateWindow");
     c.send(&encode_map_window(wid)).expect("发 MapWindow");
-    c.send(&encode_set_input_focus(wid, 2, 0))
-        .expect("发 SetInputFocus");
     c.flush().expect("flush");
     let errs = c.sync().expect("sync");
     assert!(errs.is_empty(), "CreateWindow/MapWindow 报错：{errs:?}");
+    // 有 WM 时 MapWindow 只进 MapRequest；客户窗口要等 reparent/map 完成才
+    // 进入 Viewable。旧测试在这里紧跟 SetInputFocus，会在 Openbox 尚未完成
+    // reparent 时拿到 BadMatch。
+    wait_for_viewable(&mut c, wid);
     eprintln!("[x11] 窗口 0x{wid:X} 已创建并映射");
 
     // 3) 等 Expose（说明服务器已经把窗口真的显示出来了）
@@ -565,6 +582,112 @@ fn window_implements_event_source_and_presenter() {
     assert!(!got.is_empty(), "poll 应至少拿到 Expose/Resize");
 }
 
+/// `Presenter::present` 只接受与当前客户区完全一致的尺寸。
+///
+/// 旧实现把超大尺寸裁到客户区后仍返回成功，调用方无法发现帧与 viewport
+/// 已经不一致；这里用一个“只小一像素”的尺寸，确保旧实现会静默成功。
+#[test]
+fn presenter_rejects_buffer_size_mismatch() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut w = create_window_retry(&d, 200, 120, "present-size-mismatch");
+    let pixels = vec![0u8; 200 * 120 * 4];
+
+    let error = w
+        .present(&pixels, 199, 120)
+        .expect_err("宽度不一致必须失败，不能静默裁剪");
+    assert!(error.contains("不一致"), "错误应说明尺寸不一致：{error}");
+    assert_eq!(w.size(), (200, 120), "失败不能修改本地尺寸");
+
+    let error = w
+        .present(&pixels, 200, 119)
+        .expect_err("高度不一致必须失败，不能静默裁剪");
+    assert!(error.contains("不一致"), "错误应说明尺寸不一致：{error}");
+
+    w.present(&pixels, 200, 120)
+        .expect("尺寸一致时仍应正常上屏");
+}
+
+/// `Presenter::resize` 拒绝 0 与 u16 溢出，且失败不推进本地尺寸。
+#[test]
+fn presenter_resize_rejects_zero_and_overflow() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut w = create_window_retry(&d, 200, 120, "present-resize-invalid");
+    let original = w.size();
+
+    assert!(w.resize(0, 120).is_err(), "0 宽必须拒绝");
+    assert!(w.resize(200, 0).is_err(), "0 高必须拒绝");
+    assert!(
+        w.resize(u32::from(u16::MAX) + 1, 120).is_err(),
+        "宽度溢出必须拒绝"
+    );
+    assert!(
+        w.resize(200, u32::from(u16::MAX) + 1).is_err(),
+        "高度溢出必须拒绝"
+    );
+    assert_eq!(w.size(), original, "所有非法请求都不得推进本地尺寸");
+
+    let _ = w.poll(20);
+    w.resize(240, 160)
+        .expect("合法 resize 必须同时更新 X11 drawable");
+    assert_eq!(w.size(), (240, 160));
+    assert_eq!((w.soft().width(), w.soft().height()), (240, 160));
+    w.present(&vec![0u8; 240 * 160 * 4], 240, 160)
+        .expect("新尺寸上屏应成功");
+
+    let mut probe = Connection::connect(&d).expect("连接几何探针");
+    let (_, pixels) = probe
+        .get_image(w.wid, 0, 0, 240, 160)
+        .expect("合法 resize 后 drawable 必须已是 240x160");
+    assert_eq!(pixels.len(), 240 * 160 * 4);
+}
+
+/// `Presenter::resize` 不仅要改 drawable，还要把固定尺寸窗口的
+/// `WM_NORMAL_HINTS` 同步到新客户区；否则后续 WM 仍会按旧 min=max 夹取。
+#[test]
+fn presenter_resize_updates_fixed_window_size_hints() {
+    let _g = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut w = create_window_retry(&d, 200, 120, "present-resize-hints");
+    w.apply_window_attributes(WindowAttributes::new().with_resizable(false))
+        .expect("先设置固定尺寸约束");
+    w.resize(240, 160)
+        .expect("合法 resize 必须同时更新 drawable 与尺寸提示");
+    assert_eq!(w.size(), (240, 160));
+
+    let mut probe = Connection::connect(&d).expect("连接属性探针");
+    let property = intern_atom(&mut probe, b"WM_NORMAL_HINTS");
+    let (format, data) = probe
+        .get_property(w.wid, property, 0, 0, 18, false)
+        .expect("读取 WM_NORMAL_HINTS");
+    assert_eq!(format, 32, "WM_NORMAL_HINTS 必须是 32 位数组");
+    assert!(
+        data.len() >= 9 * 4,
+        "尺寸提示至少包含 flags/current/min/max"
+    );
+    let word = |index: usize| {
+        u32::from_le_bytes(
+            data[index * 4..index * 4 + 4]
+                .try_into()
+                .expect("4 字节属性项"),
+        )
+    };
+    const PMIN_SIZE: u32 = 1 << 4;
+    const PMAX_SIZE: u32 = 1 << 5;
+    assert_eq!(word(0) & (PMIN_SIZE | PMAX_SIZE), PMIN_SIZE | PMAX_SIZE);
+    assert_eq!(
+        (word(5), word(6)),
+        (240, 160),
+        "min_size 必须随 resize 更新"
+    );
+    assert_eq!(
+        (word(7), word(8)),
+        (240, 160),
+        "max_size 必须随 resize 更新"
+    );
+}
+
 /// 验收：**键盘输入能路到上层**。
 ///
 /// 做法：另开一个连接，用 `SendEvent` 把一个**真实格式的 KeyPress 事件**
@@ -669,34 +792,81 @@ fn synth_button_event(
     ev
 }
 
-/// 构造一个合法的 MotionNotify（root-x/y 在 20/22，event-x/y 在 24/26）。
-fn synth_motion_event(window: u32, event_x: i16, event_y: i16) -> [u8; 32] {
-    let mut ev = [0u8; 32];
-    ev[0] = y901_backend_x11::event_code::MOTION_NOTIFY;
-    ev[12..16].copy_from_slice(&window.to_le_bytes());
-    ev[20..22].copy_from_slice(&(event_x as u16).to_le_bytes());
-    ev[22..24].copy_from_slice(&(event_y as u16).to_le_bytes());
-    ev[24..26].copy_from_slice(&(event_x as u16).to_le_bytes());
-    ev[26..28].copy_from_slice(&(event_y as u16).to_le_bytes());
-    ev[30] = 1; // same-screen
-    ev
-}
-
 fn configure_window(
     sender: &mut Connection,
     wid: u32,
     values: &[(ConfigureMask, u32)],
 ) -> (i16, i16) {
-    sender
-        .send(&encode_configure_window(wid, values))
-        .expect("发送 ConfigureWindow");
+    let root = sender.info().root;
+    let before = sender
+        .translate_coordinates(wid, root, 0, 0)
+        .expect("查询 ConfigureWindow 前客户区原点");
+    let wm_check = intern_atom(sender, b"_NET_SUPPORTING_WM_CHECK");
+    let has_wm = sender
+        .get_property_all(root, wm_check, 0, false, 1024)
+        .map(|(_, data)| data.chunks_exact(4).any(|word| word != [0, 0, 0, 0]))
+        .unwrap_or(false);
+
+    if has_wm {
+        let atom = intern_atom(sender, b"_NET_MOVERESIZE_WINDOW");
+        let mut flags = 10u32 | (1 << 12); // StaticGravity | source=application
+        let (mut x, mut y, mut w, mut h) = (0u32, 0u32, 0u32, 0u32);
+        for (mask, value) in values {
+            match mask {
+                ConfigureMask::X => {
+                    flags |= 1 << 8;
+                    x = *value;
+                }
+                ConfigureMask::Y => {
+                    flags |= 1 << 9;
+                    y = *value;
+                }
+                ConfigureMask::Width => {
+                    flags |= 1 << 10;
+                    w = *value;
+                }
+                ConfigureMask::Height => {
+                    flags |= 1 << 11;
+                    h = *value;
+                }
+                _ => panic!("该测试 helper 只支持 EWMH 的 X/Y/Width/Height：{mask:?}"),
+            }
+        }
+        let event = y901_backend_x11::encode::client_message_event(wid, atom, [flags, x, y, w, h]);
+        sender
+            .send(&encode_send_event(root, (1 << 20) | (1 << 19), &event))
+            .expect("发送 _NET_MOVERESIZE_WINDOW");
+    } else {
+        sender
+            .send(&encode_configure_window(wid, values))
+            .expect("发送 ConfigureWindow");
+    }
     sender.flush().expect("flush ConfigureWindow");
     let errors = sender.sync().expect("sync ConfigureWindow");
     assert!(errors.is_empty(), "ConfigureWindow 报错：{errors:?}");
-    let root = sender.info().root;
-    sender
-        .translate_coordinates(wid, root, 0, 0)
-        .expect("查询 ConfigureWindow 后的客户区原点")
+
+    let has_position = values
+        .iter()
+        .any(|(mask, _)| matches!(mask, ConfigureMask::X | ConfigureMask::Y));
+    if !has_position {
+        return sender
+            .translate_coordinates(wid, root, 0, 0)
+            .expect("查询 ConfigureWindow 后的客户区原点");
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let now = sender
+            .translate_coordinates(wid, root, 0, 0)
+            .expect("查询 ConfigureWindow 后的客户区原点");
+        if now != before {
+            return now;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("等待 WM 移动窗口超时：原点仍为 {before:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// UnmapWindow：opcode 10，length=2（含请求头），窗口 ID 在字节 4-7。
@@ -792,6 +962,56 @@ fn xtest_button(
         x,
         y,
     );
+}
+
+/// XTest 按键状态属于整个 X server，不会随窗口/连接销毁而复位。
+/// 使用独立连接在 Drop 中释放，保证断言失败时也不会把按键泄漏给后续测试。
+struct HeldXTestButton {
+    display: String,
+    opcode: u8,
+    root: u32,
+    button: u8,
+    x: i16,
+    y: i16,
+}
+
+impl HeldXTestButton {
+    fn press(
+        display: &str,
+        sender: &mut Connection,
+        opcode: u8,
+        root: u32,
+        button: u8,
+        x: i16,
+        y: i16,
+    ) -> Self {
+        xtest_button(sender, opcode, root, true, button, x, y);
+        Self {
+            display: display.to_string(),
+            opcode,
+            root,
+            button,
+            x,
+            y,
+        }
+    }
+}
+
+impl Drop for HeldXTestButton {
+    fn drop(&mut self) {
+        let Ok(mut sender) = Connection::connect(&self.display) else {
+            return;
+        };
+        xtest_button(
+            &mut sender,
+            self.opcode,
+            self.root,
+            false,
+            self.button,
+            self.x,
+            self.y,
+        );
+    }
 }
 
 fn poll_mouse_move(window: &mut X11Window, expected: Pos) -> Vec<RawEvent> {
@@ -982,12 +1202,12 @@ fn focus_in_and_out_update_ime_state_without_raw_events() {
     for _ in 0..20 {
         let _ = w.poll(10);
     }
-    assert!(!w.ime_focused(), "新窗口在收到 FocusIn 前不应声明 IME 焦点");
 
     let mut sender = Connection::connect(&d).expect("发送端连接");
-    let root = sender.info().root;
 
-    set_input_focus(&mut sender, w.wid);
+    // 真实 WM 可能在 MapWindow 后立即给新窗口焦点；不能用“刚建窗必须无焦点”
+    // 作为前置。这里统一走公开的 EWMH 聚焦路径，再验证 FocusIn 语义。
+    focus_main_window_ime(&mut w, &mut sender);
     let mut unexpected = Vec::new();
     for _ in 0..50 {
         for event in w.poll(20) {
@@ -1025,7 +1245,7 @@ fn focus_in_and_out_update_ime_state_without_raw_events() {
     }
     assert_eq!(first_repeat, Some(false), "首次按下必须是 repeat=false");
 
-    set_input_focus(&mut sender, root);
+    let stealer = focus_external_window(&d, &mut sender, "focus external");
     let mut unexpected = Vec::new();
     for _ in 0..50 {
         for event in w.poll(20) {
@@ -1043,14 +1263,8 @@ fn focus_in_and_out_update_ime_state_without_raw_events() {
         "FocusOut 不应变成 RawEvent：{unexpected:?}"
     );
 
-    set_input_focus(&mut sender, w.wid);
-    for _ in 0..50 {
-        let _ = w.poll(20);
-        if w.ime_focused() {
-            break;
-        }
-    }
-    assert!(w.ime_focused(), "重新聚焦后应恢复 IME 焦点");
+    drop(stealer);
+    focus_main_window_ime(&mut w, &mut sender);
 
     send_key_press(&mut sender, w.wid, kc);
     let mut second_repeat = None;
@@ -1070,6 +1284,58 @@ fn focus_in_and_out_update_ime_state_without_raw_events() {
         "失焦前的按下状态不能泄漏到重新聚焦后的第一次按键"
     );
     eprintln!("[x11] FocusIn/FocusOut → IME 焦点状态切换通过（未泄漏 RawEvent）");
+}
+
+/// WM 可能在 IME 安装前就把输入焦点给窗口；此后不会再有新的 FocusIn。
+/// `set_ime` 必须查询服务器当前焦点并补一次 `focus_in`，热替换也要先结束旧
+/// 上下文再激活新上下文，不能停在 `ime_focused=false`。
+#[test]
+fn ime_installed_after_focus_restores_focus_without_a_new_focus_event() {
+    let (_g, mut observer) = connect();
+    let d = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
+    let mut window = create_window_retry(&d, 240, 160, "late ime focus");
+    drain_initial_window_events(&mut window);
+
+    focus_main_window_ime(&mut window, &mut observer);
+    assert!(
+        window.ime_focused(),
+        "前置：窗口应在安装 IME 前已获得 X input focus"
+    );
+    drain_initial_window_events(&mut window);
+
+    let first = RecordingIme::default();
+    let first_events = Arc::clone(&first.focus_events);
+    window.set_ime(Box::new(first));
+    assert!(window.ime_focused(), "安装 IME 后必须立即恢复焦点状态");
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        vec![true],
+        "安装 IME 必须补一次 focus_in，不能等待新的 FocusIn"
+    );
+
+    let second = RecordingIme::default();
+    let second_events = Arc::clone(&second.focus_events);
+    window.set_ime(Box::new(second));
+    assert!(window.ime_focused(), "热替换 IME 后必须保持焦点状态");
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        vec![true, false],
+        "热替换前必须结束旧上下文"
+    );
+    assert_eq!(
+        *second_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        vec![true],
+        "新上下文必须在已聚焦窗口上立即 focus_in"
+    );
+
+    drain_initial_window_events(&mut window);
+    assert!(window.ime_focused(), "后续空轮询不得清掉 IME 焦点");
 }
 
 /// `SendEvent` 的字节布局（纯逻辑，不连服务器）。
@@ -1892,6 +2158,11 @@ fn xdnd_four_step_chain_yields_file_drop() {
 
     let mut source = Connection::connect(&d).expect("连接拖放源");
     let info = source.info().clone();
+    let root = info.root;
+    wait_for_viewable(&mut source, target.wid);
+    let target_origin = source
+        .translate_coordinates(target.wid, root, 0, 0)
+        .expect("查询 XDND 目标窗口根坐标");
     let source_wid = info.resource_id_base | 0x40;
     source
         .send(&encode_create_window(&CreateWindowArgs {
@@ -1948,12 +2219,19 @@ fn xdnd_four_step_chain_yields_file_drop() {
             target.wid, 0, &enter_ev,
         ))
         .expect("发 XdndEnter");
+    let position_root = (target_origin.0 + 10, target_origin.1 + 20);
     let position_ev = y901_backend_x11::encode::client_message_event(
         target.wid,
         position,
         // data[2] 低 16 位 = 根坐标 x，高 16 位 = 根坐标 y。
-        // 这里故意用 (10,20) 而非只有 x=10，确保实现真的解析了两个半字。
-        [source_wid, 0, 10 | (20 << 16), 0, 0],
+        // 目标窗口在真实 WM 下会被重父化到 frame，不能假设客户区在根原点。
+        [
+            source_wid,
+            0,
+            (position_root.0 as u16 as u32) | ((position_root.1 as u16 as u32) << 16),
+            0,
+            0,
+        ],
     );
     source
         .send(&y901_backend_x11::encode::encode_send_event(
@@ -3103,19 +3381,19 @@ fn after_frame_uses_last_pointer_for_the_system_cursor() {
     let mut tree = UiTree::new(Box::new(CursorTestRoot { rect: Rect::ZERO }));
     tree.layout(Size::new(W as f32, H as f32), window.soft());
     let mut host = TestHost;
+    let root = sender.info().root;
+    let origin = sender
+        .translate_coordinates(window.wid, root, 0, 0)
+        .expect("查询客户区原点");
 
-    const POINTER_MOTION_MASK: u32 = 1 << 6;
     for (x, y, expected) in [
         (W / 4, H / 2, CursorShape::Text),
         (W * 3 / 4, H / 2, CursorShape::Pointer),
     ] {
-        let event = synth_motion_event(window.wid, x as i16, y as i16);
-        sender
-            .send(&encode_send_event(window.wid, POINTER_MOTION_MASK, &event))
-            .expect("发送 MotionNotify");
-        sender.flush().expect("flush MotionNotify");
-        let errors = sender.sync().expect("sync MotionNotify");
-        assert!(errors.is_empty(), "MotionNotify 报错：{errors:?}");
+        // 真实 WM 会在重父化后设置 `pointer_refresh_pending`，`after_frame`
+        // 必须用服务器真实指针位置。若这里只发合成 MotionNotify，下一次
+        // QueryPointer 会把测试坐标覆盖掉。
+        warp_pointer(&mut sender, root, origin.0 + x as i16, origin.1 + y as i16);
 
         let mut received = false;
         for _ in 0..20 {
@@ -3314,15 +3592,57 @@ fn two_native_ime_popups(window: &X11Window) -> UiTree {
     tree
 }
 
-fn focus_main_window_ime(window: &mut X11Window, observer: &mut Connection) {
-    set_input_focus(observer, window.wid);
-    for _ in 0..20 {
-        let _ = window.poll(20);
-        if window.ime_focused() {
-            return;
+fn focus_main_window_ime(window: &mut X11Window, _observer: &mut Connection) {
+    // 裸 Xvfb 没有 WM，`SetInputFocus` 足够；Openbox 等真实 WM 会维护自己的
+    // active window，直接改焦点可能被策略改回。走产品公开的 `request_focus`
+    // （EWMH `_NET_ACTIVE_WINDOW` + SetInputFocus 回退）才符合两种环境。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut last_error = String::new();
+    loop {
+        match window.request_focus() {
+            Ok(()) => {
+                for _ in 0..10 {
+                    let _ = window.poll(20);
+                    if window.ime_focused() {
+                        return;
+                    }
+                }
+            }
+            Err(error) => last_error = error,
         }
+        if std::time::Instant::now() >= deadline {
+            panic!("主窗口未取得 IME 焦点：{last_error}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("主窗口未取得 IME 焦点");
+}
+
+/// 用第二个受管窗口制造真实的外部失焦。
+///
+/// Openbox 等 WM 不把 root 当作可激活的普通应用窗口；直接 `SetInputFocus(root)`
+/// 会被 WM 的 last-focus 策略改回。第二个客户窗口能同时覆盖裸 Xvfb 和真实 WM。
+fn focus_external_window(display: &str, observer: &mut Connection, title: &str) -> X11Window {
+    let mut other = create_window_retry(display, 80, 60, title);
+    drain_initial_window_events(&mut other);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let last_error = match other.request_focus() {
+            Ok(()) => {
+                let focus = observer
+                    .get_input_focus()
+                    .expect("查询外部窗口 input focus");
+                if focus.focus == other.wid {
+                    return other;
+                }
+                format!("焦点仍为 0x{:X}", focus.focus)
+            }
+            Err(error) => error,
+        };
+        if std::time::Instant::now() >= deadline {
+            panic!("外部窗口未取得焦点：{last_error}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn recording_popup_soft_factory(
@@ -3788,16 +4108,7 @@ fn native_popup_ime_owner_change_resets_without_global_focus_loss() {
     let resets = Arc::clone(&recording.resets);
     let focus_events = Arc::clone(&recording.focus_events);
     window.set_ime(Box::new(recording));
-    set_input_focus(&mut observer, window.wid);
-    let mut focused = false;
-    for _ in 0..20 {
-        let _ = window.poll(20);
-        if window.ime_focused() {
-            focused = true;
-            break;
-        }
-    }
-    assert!(focused, "前置条件：主窗口必须先获得 IBus 焦点");
+    focus_main_window_ime(&mut window, &mut observer);
     focus_events
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -4025,6 +4336,7 @@ fn native_popup_ime_keys_and_events_never_cross_layers() {
             RawEvent::Ime {
                 text,
                 composition: false,
+                ..
             } => Some(text.as_str()),
             _ => None,
         })
@@ -4098,6 +4410,7 @@ fn native_popup_ime_keys_and_events_never_cross_layers() {
             RawEvent::Ime {
                 text,
                 composition: false,
+                ..
             } => Some(text.as_str()),
             _ => None,
         })
@@ -4156,7 +4469,8 @@ fn native_popup_ime_contexts_are_released_on_close_and_destroy() {
             event,
             RawEvent::Ime {
                 text,
-                composition: false
+                composition: false,
+                ..
             } if text == "STALE_ON_CLOSE"
         )),
         "关闭后旧 context 的 Commit 不得复活"
@@ -4277,7 +4591,8 @@ fn native_popup_ime_context_failure_does_not_fall_back_to_main() {
             event,
             RawEvent::Ime {
                 text,
-                composition: false
+                composition: false,
+                ..
             } if text == "BASE_STILL_WORKS"
         )),
         "一个 context 创建失败不得影响其它弹层"
@@ -4301,15 +4616,17 @@ fn stationary_pointer_cursor_tracks_native_popup_coverage() {
     tree.layout(Size::new(W as f32, H as f32), window.soft());
     let mut host = TestHost;
 
-    const POINTER_MOTION_MASK: u32 = 1 << 6;
+    let root = sender.info().root;
+    let origin = sender
+        .translate_coordinates(window.wid, root, 0, 0)
+        .expect("查询客户区原点");
     let (px, py) = (60, 170);
-    let motion = synth_motion_event(window.wid, px, py);
-    sender
-        .send(&encode_send_event(window.wid, POINTER_MOTION_MASK, &motion))
-        .expect("发送 MotionNotify");
-    sender.flush().expect("flush MotionNotify");
-    let errors = sender.sync().expect("sync MotionNotify");
-    assert!(errors.is_empty(), "MotionNotify 报错：{errors:?}");
+    warp_pointer(
+        &mut sender,
+        root,
+        origin.0 + px as i16,
+        origin.1 + py as i16,
+    );
     let mut received = false;
     for _ in 0..20 {
         if window.poll(50).iter().any(|event| {
@@ -5999,16 +6316,7 @@ fn native_popup_keyboard_focus_follows_tree_and_retains_main_focus_out() {
     let recording = RecordingIme::default();
     let focus_events = Arc::clone(&recording.focus_events);
     window.set_ime(Box::new(recording));
-    set_input_focus(&mut observer, window.wid);
-    let mut main_focused = false;
-    for _ in 0..20 {
-        let _ = window.poll(20);
-        if window.ime_focused() {
-            main_focused = true;
-            break;
-        }
-    }
-    assert!(main_focused, "前置条件：主窗口应先取得 IME 焦点");
+    focus_main_window_ime(&mut window, &mut observer);
     focus_events
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -6131,16 +6439,7 @@ fn native_popup_external_focus_after_popup_owns_focus_closes_surface() {
     let recording = RecordingIme::default();
     let focus_events = Arc::clone(&recording.focus_events);
     window.set_ime(Box::new(recording));
-    set_input_focus(&mut observer, window.wid);
-    let mut main_focused = false;
-    for _ in 0..20 {
-        let _ = window.poll(20);
-        if window.ime_focused() {
-            main_focused = true;
-            break;
-        }
-    }
-    assert!(main_focused, "前置条件：主窗口应先取得 IME 焦点");
+    focus_main_window_ime(&mut window, &mut observer);
     focus_events
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -6217,8 +6516,7 @@ fn native_popup_external_focus_after_popup_owns_focus_closes_surface() {
         Some("popup.external-focus")
     );
 
-    let root = observer.info().root;
-    set_input_focus(&mut observer, root);
+    let _stealer = focus_external_window(&d, &mut observer, "popup external focus stealer");
 
     let mut dismissed = false;
     for _ in 0..20 {
@@ -6587,17 +6885,10 @@ fn native_popup_opens_routes_mouse_and_cleans_up() {
     }
     assert!(key_up, "弹层释放必须回灌为主窗口 KeyUp('a')");
 
-    // 主窗口先拿到焦点，再切给 root，真实 X server 会依次投递 FocusIn / FocusOut。
+    // 主窗口先拿到焦点，再交给另一个受管窗口，真实 X server 会依次投递 FocusIn / FocusOut。
     // `after_frame` 只关闭离开主窗口的原生浮层，不误伤仍在窗口内的 Overlay。
-    let root = observer.info().root;
-    for wid in [window.wid, root] {
-        observer
-            .send(&encode_set_input_focus(wid, 2, 0))
-            .expect("发 SetInputFocus");
-        observer.flush().expect("flush SetInputFocus");
-        let errors = observer.sync().expect("sync SetInputFocus");
-        assert!(errors.is_empty(), "SetInputFocus 报错：{errors:?}");
-    }
+    window.request_focus().expect("主窗口应取得焦点");
+    let _stealer = focus_external_window(&d, &mut observer, "popup cleans up stealer");
     let mut host = TestHost;
     for _ in 0..20 {
         let _ = window.poll(20);
@@ -7365,7 +7656,7 @@ fn external_focus_loss_cancels_popup_pointer_gesture_once() {
         .translate_coordinates(window.wid, root, 0, 0)
         .expect("查询主窗口客户区原点");
     let xtest = xtest_opcode(&mut observer);
-    set_input_focus(&mut observer, window.wid);
+    focus_main_window_ime(&mut window, &mut observer);
     std::thread::sleep(std::time::Duration::from_millis(10));
     drain_initial_window_events(&mut window);
 
@@ -7421,7 +7712,7 @@ fn external_focus_loss_cancels_popup_pointer_gesture_once() {
     .expect("失焦前 MouseDown 帧");
     assert!(window.native_popup_pointer_grabbed_for_test());
 
-    set_input_focus(&mut observer, root);
+    let stealer = focus_external_window(&d, &mut observer, "drag external focus");
     std::thread::sleep(std::time::Duration::from_millis(10));
     for _ in 0..10 {
         let _ = window.poll(10);
@@ -7462,8 +7753,13 @@ fn external_focus_loss_cancels_popup_pointer_gesture_once() {
     let _ = window.poll(50);
     assert_eq!(popup_probe.ups.get(), 0, "清理物理按键不得投递给树");
 
-    set_input_focus(&mut observer, window.wid);
+    focus_main_window_ime(&mut window, &mut observer);
     std::thread::sleep(std::time::Duration::from_millis(10));
+    drain_initial_window_events(&mut window);
+    // 辅助窗口在裸 Xvfb 中默认落在 (0,0)，在 Openbox 下也可能被 WM 放到与
+    // 主窗口重叠的位置；只要它还映射着，后续 XTest 点击就可能命中它。失焦
+    // 场景已经成立，这里取消映射，确保新手势回到主窗口。
+    unmap_window(&mut observer, stealer.wid);
     drain_initial_window_events(&mut window);
     xtest_motion(&mut observer, xtest, root, origin.0 + 12, origin.1 + 14);
     xtest_button(
@@ -8292,11 +8588,11 @@ fn frame_step_driven_lost_snapshot_releases_capture_and_gesture_once() {
         origin.0 + press.x as i16,
         origin.1 + press.y as i16,
     );
-    xtest_button(
+    let _held = HeldXTestButton::press(
+        &d,
         &mut observer,
         xtest,
         root,
-        true,
         1,
         origin.0 + press.x as i16,
         origin.1 + press.y as i16,
@@ -8424,11 +8720,11 @@ fn external_unmap_falls_back_whole_native_stack_and_clears_pointer_once() {
         origin.0 + press.x as i16,
         origin.1 + press.y as i16,
     );
-    xtest_button(
+    let _held = HeldXTestButton::press(
+        &d,
         &mut observer,
         xtest,
         root,
-        true,
         1,
         origin.0 + press.x as i16,
         origin.1 + press.y as i16,
@@ -8739,6 +9035,32 @@ fn forced_close_flag_is_taken_exactly_once() {
     assert!(
         !window.take_forced_close(),
         "take_forced_close 取走一次后必须清标记"
+    );
+    let error = window
+        .apply_window_attributes(WindowAttributes::new().with_min_size(400, 300))
+        .expect_err("取走 forced_close 通知后，终止态仍必须拒绝属性更新");
+    assert!(
+        error.contains("已终止"),
+        "必须返回稳定的终止态错误，而不是再次向死窗口发请求：{error}"
+    );
+    assert!(
+        window.poll(0).is_empty(),
+        "终止态下 EventSource::poll 不得再次读取连接"
+    );
+    assert!(
+        window
+            .wait_events(0)
+            .expect("终止态 wait_events 仍返回 Some（已结束，不是超时）")
+            .is_empty(),
+        "终止态下 wait_events 不得产生新事件"
+    );
+    let mut tree = close_test_tree(&window);
+    let error = window
+        .render(&mut tree)
+        .expect_err("终止态下不得再尝试渲染/上屏");
+    assert!(
+        error.contains("已终止"),
+        "渲染入口必须返回稳定的终止态错误：{error}"
     );
     eprintln!("[x11] take_forced_close 首次 true、再次 false");
 }

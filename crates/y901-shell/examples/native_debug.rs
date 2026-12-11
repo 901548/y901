@@ -21,6 +21,7 @@ mod native_debug {
     use std::time::{Duration, Instant};
 
     use y901_runtime::debug::{DebugProbe, DebugSnapshot};
+    use y901_runtime::DEBUG_SNAPSHOT_SCHEMA_VERSION;
     use y901_runtime::{Host, Options};
     use y901_shell::create_runtime;
     use y901_ui::{
@@ -219,10 +220,10 @@ mod native_debug {
             let snapshot = probe
                 .snapshot(remaining)
                 .map_err(|error| format!("debug snapshot 失败：{error}"))?;
-            if snapshot.schema_version != 1 {
+            if snapshot.schema_version != DEBUG_SNAPSHOT_SCHEMA_VERSION {
                 return Err(format!(
-                    "debug snapshot schemaVersion={}，期望 1",
-                    snapshot.schema_version
+                    "debug snapshot schemaVersion={}，期望 {DEBUG_SNAPSHOT_SCHEMA_VERSION}",
+                    snapshot.schema_version,
                 ));
             }
             if snapshot.backend.is_none() {
