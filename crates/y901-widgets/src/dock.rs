@@ -2,18 +2,23 @@
 //!
 //! 与 [`crate::SplitView`] 的差别：一个容器同时管理四块区域，适合编辑器、
 //! 调试器和工具面板。侧栏/底栏使用像素尺寸，中心区域吃剩余空间；1px 分隔条
-//! 可拖拽，焦点在容器上时也可用方向键调整。
+//! 可拖拽，焦点在容器上时也可用方向键调整，`F6` / `Shift+F6` 在多个分隔条
+//! 之间切换。尺寸可通过 [`DockLayout::state`] / [`DockLayout::apply_state`]
+//! 做应用级持久化，也可由外部动作或 [`DockLayout::reset_widths`] 重置。
 //!
 //! 底栏横跨整宽；这不是完整的可拖拽标签/浮层 Dock 管理器，只提供稳定的
 //! 四区布局底座。
 
 use y901_ui::{
-    Constraints, Cursor, Edges, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, State, TextMetrics, UiEvent, Widget,
+    json::Json, Constraints, Cursor, Edges, EventCtx, EventResult, FlexItem, InputKind, Key,
+    Modifiers, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, UiEvent, Widget,
 };
 
 const DIVIDER: f32 = 1.0;
 const HIT_SLOP: f32 = 4.0;
+const DEFAULT_LEFT_WIDTH: f32 = 240.0;
+const DEFAULT_RIGHT_WIDTH: f32 = 280.0;
+const DEFAULT_BOTTOM_HEIGHT: f32 = 160.0;
 const DEFAULT_MIN_CENTER: f32 = 240.0;
 const DEFAULT_MIN_PANEL: f32 = 80.0;
 const KEY_STEP: f32 = 16.0;
@@ -24,20 +29,121 @@ const SLOT_RIGHT: usize = 2;
 const SLOT_BOTTOM: usize = 3;
 const SLOT_COUNT: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DockSide {
+fn sanitize_size(px: f32) -> f32 {
+    if px.is_finite() {
+        px.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// 可调整尺寸的停靠区域。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DockSide {
+    /// 左侧栏。
     Left,
+    /// 右侧栏。
     Right,
+    /// 底部横栏。
     Bottom,
 }
 
 impl DockSide {
-    fn label(self) -> &'static str {
+    /// 稳定的语义名称（`"left"` / `"right"` / `"bottom"`）。
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Left => "left",
             Self::Right => "right",
             Self::Bottom => "bottom",
         }
+    }
+}
+
+/// [`DockLayout`] 的尺寸快照（逻辑像素）。
+///
+/// 只保存使用方请求的尺寸，不包含容器矩形；恢复时仍会按当前容器、中心区
+/// 最小宽度和面板最小尺寸重新夹紧。应用可以把它映射到自己的配置/JSON，
+/// 框架本身不强制序列化格式。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockState {
+    left_width: f32,
+    right_width: f32,
+    bottom_height: f32,
+}
+
+impl Default for DockState {
+    fn default() -> Self {
+        Self {
+            left_width: DEFAULT_LEFT_WIDTH,
+            right_width: DEFAULT_RIGHT_WIDTH,
+            bottom_height: DEFAULT_BOTTOM_HEIGHT,
+        }
+    }
+}
+
+impl DockState {
+    /// 用三个区域的逻辑像素尺寸构造快照。
+    pub const fn new(left_width: f32, right_width: f32, bottom_height: f32) -> Self {
+        Self {
+            left_width,
+            right_width,
+            bottom_height,
+        }
+    }
+
+    /// 左栏请求宽度。
+    pub const fn left_width(self) -> f32 {
+        self.left_width
+    }
+
+    /// 右栏请求宽度。
+    pub const fn right_width(self) -> f32 {
+        self.right_width
+    }
+
+    /// 底栏请求高度。
+    pub const fn bottom_height(self) -> f32 {
+        self.bottom_height
+    }
+
+    /// 按区域读取请求尺寸。
+    pub const fn width(self, side: DockSide) -> f32 {
+        match side {
+            DockSide::Left => self.left_width,
+            DockSide::Right => self.right_width,
+            DockSide::Bottom => self.bottom_height,
+        }
+    }
+
+    /// 按区域写入请求尺寸；负值夹到 0，`NaN` / `Infinity` 会被拒绝。
+    ///
+    /// 返回 `true` 表示值已变化。
+    pub fn set_width(&mut self, side: DockSide, width: f32) -> bool {
+        if !width.is_finite() {
+            return false;
+        }
+        let width = width.max(0.0);
+        let slot = match side {
+            DockSide::Left => &mut self.left_width,
+            DockSide::Right => &mut self.right_width,
+            DockSide::Bottom => &mut self.bottom_height,
+        };
+        if (*slot - width).abs() < 1e-6 {
+            return false;
+        }
+        *slot = width;
+        true
+    }
+
+    /// 三个请求尺寸 `(left, right, bottom)`。
+    pub const fn widths(self) -> (f32, f32, f32) {
+        (self.left_width, self.right_width, self.bottom_height)
+    }
+
+    fn is_finite(self) -> bool {
+        self.left_width.is_finite()
+            && self.right_width.is_finite()
+            && self.bottom_height.is_finite()
     }
 }
 
@@ -73,6 +179,7 @@ pub struct DockLayout {
     left_width: f32,
     right_width: f32,
     bottom_height: f32,
+    defaults: DockState,
     min_center: f32,
     min_panel: f32,
     rect: Rect,
@@ -97,9 +204,10 @@ impl DockLayout {
             label: String::new(),
             kids: vec![center],
             slots,
-            left_width: 240.0,
-            right_width: 280.0,
-            bottom_height: 160.0,
+            left_width: DEFAULT_LEFT_WIDTH,
+            right_width: DEFAULT_RIGHT_WIDTH,
+            bottom_height: DEFAULT_BOTTOM_HEIGHT,
+            defaults: DockState::default(),
             min_center: DEFAULT_MIN_CENTER,
             min_panel: DEFAULT_MIN_PANEL,
             rect: Rect::ZERO,
@@ -115,21 +223,24 @@ impl DockLayout {
     /// 添加/替换左侧面板；`width` 是逻辑像素，实际会受中心区最小宽度约束。
     pub fn left(mut self, widget: Box<dyn Widget>, width: f32) -> Self {
         self.insert_slot(SLOT_LEFT, widget);
-        self.left_width = width.max(0.0);
+        self.left_width = sanitize_size(width);
+        self.defaults.left_width = self.left_width;
         self
     }
 
     /// 添加/替换右侧面板；`width` 是逻辑像素。
     pub fn right(mut self, widget: Box<dyn Widget>, width: f32) -> Self {
         self.insert_slot(SLOT_RIGHT, widget);
-        self.right_width = width.max(0.0);
+        self.right_width = sanitize_size(width);
+        self.defaults.right_width = self.right_width;
         self
     }
 
     /// 添加/替换底部横栏；`height` 是逻辑像素，横跨整宽。
     pub fn bottom(mut self, widget: Box<dyn Widget>, height: f32) -> Self {
         self.insert_slot(SLOT_BOTTOM, widget);
-        self.bottom_height = height.max(0.0);
+        self.bottom_height = sanitize_size(height);
+        self.defaults.bottom_height = self.bottom_height;
         self
     }
 
@@ -139,16 +250,46 @@ impl DockLayout {
         self
     }
 
+    /// 运行时更新无障碍名称；返回 `true` 表示文字已变化。
+    pub fn set_label(&mut self, text: impl Into<String>) -> bool {
+        let text = text.into();
+        if self.label == text {
+            return false;
+        }
+        self.label = text;
+        true
+    }
+
     /// 中心区最小宽度（逻辑像素；负数夹到 0）。
     pub fn min_center(mut self, px: f32) -> Self {
-        self.min_center = px.max(0.0);
+        self.min_center = sanitize_size(px);
         self
+    }
+
+    /// 运行时更新中心区最小宽度；返回 `true` 表示值已变化。
+    pub fn set_min_center(&mut self, px: f32) -> bool {
+        let px = sanitize_size(px);
+        if (self.min_center - px).abs() < 1e-6 {
+            return false;
+        }
+        self.min_center = px;
+        true
     }
 
     /// 侧栏/底栏拖拽时的最小尺寸（逻辑像素；负数夹到 0）。
     pub fn min_panel(mut self, px: f32) -> Self {
-        self.min_panel = px.max(0.0);
+        self.min_panel = sanitize_size(px);
         self
+    }
+
+    /// 运行时更新面板最小尺寸；返回 `true` 表示值已变化。
+    pub fn set_min_panel(&mut self, px: f32) -> bool {
+        let px = sanitize_size(px);
+        if (self.min_panel - px).abs() < 1e-6 {
+            return false;
+        }
+        self.min_panel = px;
+        true
     }
 
     /// 设置 flex 伸缩参数。
@@ -177,6 +318,62 @@ impl DockLayout {
         (self.left_width, self.right_width, self.bottom_height)
     }
 
+    /// 当前请求尺寸快照，可用于持久化布局。
+    pub fn state(&self) -> DockState {
+        DockState::new(self.left_width, self.right_width, self.bottom_height)
+    }
+
+    /// 恢复一份尺寸快照；非法（`NaN` / `Infinity`）快照会被整体拒绝。
+    ///
+    /// 返回 `true` 表示至少一个请求尺寸已变化。运行时调用方仍需主动请求
+    /// 重新布局，规则与 [`Self::set_left_width`] 相同。
+    pub fn apply_state(&mut self, state: DockState) -> bool {
+        if !state.is_finite() {
+            return false;
+        }
+        let mut changed = false;
+        for side in [DockSide::Left, DockSide::Right, DockSide::Bottom] {
+            changed |= self.set_width(side, state.width(side));
+        }
+        changed
+    }
+
+    /// 恢复到构建时通过 `left` / `right` / `bottom` 设置的默认尺寸。
+    ///
+    /// 未显式设置的一侧使用框架默认值（左 240、右 280、底 160）。
+    pub fn reset_widths(&mut self) -> bool {
+        self.apply_state(self.defaults)
+    }
+
+    /// 读取某一区域的请求尺寸。
+    pub const fn width(&self, side: DockSide) -> f32 {
+        match side {
+            DockSide::Left => self.left_width,
+            DockSide::Right => self.right_width,
+            DockSide::Bottom => self.bottom_height,
+        }
+    }
+
+    /// 设置某一区域的请求尺寸。
+    ///
+    /// 返回 `true` 表示值已变化；运行时调用方必须主动请求重新布局。
+    pub fn set_width(&mut self, side: DockSide, width: f32) -> bool {
+        if !width.is_finite() {
+            return false;
+        }
+        let next = self.clamp_side(side, width);
+        self.apply_width(side, next)
+    }
+
+    /// 某一区域的矩形；未挂载或尚未布局时返回 `None`。
+    pub const fn side_rect(&self, side: DockSide) -> Option<Rect> {
+        match side {
+            DockSide::Left => self.layout.left,
+            DockSide::Right => self.layout.right,
+            DockSide::Bottom => self.layout.bottom,
+        }
+    }
+
     /// 左栏矩形；未挂载或尚未布局时返回 `None`。
     pub fn left_rect(&self) -> Option<Rect> {
         self.layout.left
@@ -203,20 +400,17 @@ impl DockLayout {
     /// （`mark_layout_dirty` / `request_layout` / `invalidate`），否则下一帧
     /// 仍使用旧矩形。
     pub fn set_left_width(&mut self, width: f32) -> bool {
-        let next = self.clamp_side(DockSide::Left, width);
-        self.apply_width(DockSide::Left, next)
+        self.set_width(DockSide::Left, width)
     }
 
     /// 设置右栏宽度；运行时调用方同样需要主动请求重新布局。
     pub fn set_right_width(&mut self, width: f32) -> bool {
-        let next = self.clamp_side(DockSide::Right, width);
-        self.apply_width(DockSide::Right, next)
+        self.set_width(DockSide::Right, width)
     }
 
     /// 设置底栏高度；运行时调用方同样需要主动请求重新布局。
     pub fn set_bottom_height(&mut self, height: f32) -> bool {
-        let next = self.clamp_side(DockSide::Bottom, height);
-        self.apply_width(DockSide::Bottom, next)
+        self.set_width(DockSide::Bottom, height)
     }
 
     fn insert_slot(&mut self, slot: usize, widget: Box<dyn Widget>) {
@@ -255,6 +449,30 @@ impl DockLayout {
         } else {
             None
         }
+    }
+
+    fn cycle_divider(&mut self, backwards: bool) -> bool {
+        let sides: Vec<DockSide> = [DockSide::Left, DockSide::Right, DockSide::Bottom]
+            .into_iter()
+            .filter(|side| self.side_present(*side))
+            .collect();
+        if sides.len() < 2 {
+            return false;
+        }
+        let current = self
+            .active
+            .and_then(|active| sides.iter().position(|side| *side == active))
+            .unwrap_or(0);
+        let next = if backwards {
+            (current + sides.len() - 1) % sides.len()
+        } else {
+            (current + 1) % sides.len()
+        };
+        if self.active == Some(sides[next]) {
+            return false;
+        }
+        self.active = Some(sides[next]);
+        true
     }
 
     fn stored_width(&self, side: DockSide) -> f32 {
@@ -624,8 +842,18 @@ impl Widget for DockLayout {
                 EventResult::Handled
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers }
-                if *modifiers == Modifiers::default() && self.focused =>
+                if self.focused =>
             {
+                if *key == Key::Function(6) && !modifiers.ctrl && !modifiers.alt {
+                    return if self.cycle_divider(modifiers.shift) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    };
+                }
+                if *modifiers != Modifiers::default() {
+                    return EventResult::Ignored;
+                }
                 let Some(side) = self.active.or_else(|| self.first_divider()) else {
                     return EventResult::Ignored;
                 };
@@ -646,6 +874,41 @@ impl Widget for DockLayout {
                     return EventResult::Ignored;
                 };
                 if self.apply_width(side, target.clamp(min, max)) {
+                    EventResult::Relayout
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::Action { name, args }
+                if matches!(
+                    name.as_str(),
+                    "set_left_width" | "set_right_width" | "set_bottom_height"
+                ) =>
+            {
+                let side = match name.as_str() {
+                    "set_left_width" => DockSide::Left,
+                    "set_right_width" => DockSide::Right,
+                    _ => DockSide::Bottom,
+                };
+                let Some(width) = args.get("value").and_then(Json::as_f64) else {
+                    return EventResult::Ignored;
+                };
+                if !width.is_finite() {
+                    return EventResult::Ignored;
+                }
+                let changed = self.set_width(side, width as f32);
+                let active_changed = self.active != Some(side);
+                self.active = Some(side);
+                if changed {
+                    EventResult::Relayout
+                } else if active_changed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::Action { name, .. } if name == "reset_widths" => {
+                if self.reset_widths() {
                     EventResult::Relayout
                 } else {
                     EventResult::Ignored
@@ -693,7 +956,12 @@ impl Widget for DockLayout {
             .state("right_width", self.right_width)
             .state("bottom_height", self.bottom_height)
             .state("min_center", self.min_center)
-            .state("dragging", self.drag.is_some());
+            .state("min_panel", self.min_panel)
+            .state("dragging", self.drag.is_some())
+            .action_spec_named("set_left_width", InputKind::Number, "value")
+            .action_spec_named("set_right_width", InputKind::Number, "value")
+            .action_spec_named("set_bottom_height", InputKind::Number, "value")
+            .action("reset_widths");
         if let Some(side) = self.active {
             sem = sem.state("active_side", side.label());
         }
@@ -872,5 +1140,128 @@ mod tests {
         };
         assert!(matches!(dock.event(&mut ctx, &key), EventResult::Relayout));
         assert_eq!(dock.widths().0, 216.0);
+    }
+
+    #[test]
+    fn state_round_trips_and_reset_uses_builder_defaults() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let (bottom, _) = Probe::new("bottom");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .right(Box::new(right), 240.0)
+            .bottom(Box::new(bottom), 100.0);
+        arrange_dock(&mut dock, 1000.0, 600.0);
+
+        let saved = dock.state();
+        assert_eq!(saved.widths(), (200.0, 240.0, 100.0));
+        assert!(dock.set_width(DockSide::Left, 320.0));
+        assert!(dock.set_width(DockSide::Right, 300.0));
+        assert!(dock.set_width(DockSide::Bottom, 140.0));
+        assert!(dock.apply_state(saved));
+        assert_eq!(dock.widths(), (200.0, 240.0, 100.0));
+
+        assert!(dock.set_width(DockSide::Left, 360.0));
+        assert!(dock.reset_widths());
+        assert_eq!(dock.widths(), (200.0, 240.0, 100.0));
+        assert!(!dock.reset_widths());
+    }
+
+    #[test]
+    fn state_rejects_non_finite_values() {
+        let (center, _) = Probe::new("center");
+        let mut dock = DockLayout::new("dock", Box::new(center));
+        let before = dock.state();
+
+        let mut state = DockState::new(f32::NAN, 240.0, 120.0);
+        assert!(!state.set_width(DockSide::Left, f32::INFINITY));
+        assert!(state.set_width(DockSide::Left, -10.0));
+        assert_eq!(state.left_width(), 0.0);
+        assert!(!dock.apply_state(DockState::new(f32::NAN, 240.0, 120.0)));
+        assert_eq!(dock.state(), before);
+        assert!(!dock.set_width(DockSide::Right, f32::INFINITY));
+    }
+
+    #[test]
+    fn actions_set_widths_and_reset() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .right(Box::new(right), 240.0);
+        arrange_dock(&mut dock, 1000.0, 600.0);
+
+        let semantics = dock.semantics();
+        let actions: Vec<_> = semantics.actions.iter().map(|a| a.name.as_str()).collect();
+        assert!(actions.contains(&"set_left_width"));
+        assert!(actions.contains(&"set_right_width"));
+        assert!(actions.contains(&"set_bottom_height"));
+        assert!(actions.contains(&"reset_widths"));
+
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 600.0));
+        let set = UiEvent::Action {
+            name: "set_right_width".to_string(),
+            args: Json::obj().set("value", 320.0),
+        };
+        assert!(matches!(dock.event(&mut ctx, &set), EventResult::Relayout));
+        assert_eq!(dock.width(DockSide::Right), 320.0);
+        assert_eq!(dock.active, Some(DockSide::Right));
+
+        let invalid = UiEvent::Action {
+            name: "set_left_width".to_string(),
+            args: Json::obj().set("value", f64::NAN),
+        };
+        assert!(matches!(
+            dock.event(&mut ctx, &invalid),
+            EventResult::Ignored
+        ));
+        assert_eq!(dock.width(DockSide::Left), 200.0);
+
+        let reset = UiEvent::Action {
+            name: "reset_widths".to_string(),
+            args: Json::Null,
+        };
+        assert!(matches!(
+            dock.event(&mut ctx, &reset),
+            EventResult::Relayout
+        ));
+        assert_eq!(dock.widths(), (200.0, 240.0, 160.0));
+    }
+
+    #[test]
+    fn f6_cycles_between_present_dividers() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .right(Box::new(right), 240.0);
+        arrange_dock(&mut dock, 1000.0, 600.0);
+
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 600.0));
+        dock.event(&mut ctx, &UiEvent::Focus(true));
+        assert_eq!(dock.active, Some(DockSide::Left));
+
+        let next = UiEvent::Key {
+            key: Key::Function(6),
+            modifiers: Modifiers::default(),
+        };
+        assert!(matches!(dock.event(&mut ctx, &next), EventResult::Redraw));
+        assert_eq!(dock.active, Some(DockSide::Right));
+
+        let previous = UiEvent::Key {
+            key: Key::Function(6),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        };
+        assert!(matches!(
+            dock.event(&mut ctx, &previous),
+            EventResult::Redraw
+        ));
+        assert_eq!(dock.active, Some(DockSide::Left));
     }
 }
