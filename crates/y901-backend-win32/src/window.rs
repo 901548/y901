@@ -6796,19 +6796,7 @@ mod present_sync_tests {
                 // 门禁看不到这行，于是"没跑"会被当成"通过"（gate 会把 3 条用例算进
                 // passed，而它们一个断言都没执行）。写在临时目录的标记文件里，
                 // 门禁启动前删除、跑完数行数 —— 与 `tests/d3d_*.rs` 同一口径。
-                let path = std::env::temp_dir().join("y901-test-skips.txt");
-                use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
-                writeln!(
-                    f,
-                    "SKIP[GPU]: window sync assertions: no D3D11 device ({e})"
-                )
-                .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
-                eprintln!("SKIP[GPU]: no D3D11 device ({e})");
+                note_gpu_skip(&format!("no D3D11 device ({e})"));
                 return None;
             }
         };
@@ -6819,6 +6807,47 @@ mod present_sync_tests {
         tree.invalidate_all();
         window.render(&mut tree);
         Some((window, tree))
+    }
+
+    fn note_gpu_skip(reason: &str) {
+        let path = std::env::temp_dir().join("y901-test-skips.txt");
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+        writeln!(f, "SKIP[GPU]: window sync assertions: {reason}")
+            .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+        eprintln!("SKIP[GPU]: window sync assertions: {reason}");
+    }
+
+    /// 驱动一帧并只返回本次新增的 present sync 记录。
+    ///
+    /// CI 的虚拟 GPU 在首帧就可能设备丢失并安排 16ms 退避；退避未到期时
+    /// `render_with_policy` 会按契约直接返回 `RetryScheduled`，**不会进入后端
+    /// present**，此时 sync 日志为空。先等退避到期再驱动；若仍没有新记录，
+    /// 说明当前环境没有可用的 D3D 呈现路径，按仓库约定记 SKIP[GPU]，
+    /// 而不是把环境缺能力误报成 sync 参数回归。
+    fn render_and_collect_sync(
+        window: &mut Window,
+        tree: &mut UiTree,
+        sync_interval: u32,
+    ) -> Option<Vec<u32>> {
+        if let Some(after) = window.soft_present_retry.remaining() {
+            std::thread::sleep(after + Duration::from_millis(1));
+        }
+        let before = window.take_present_sync_log().len();
+        tree.invalidate_all();
+        let outcome = window.render_with_policy(tree, sync_interval);
+        let log = window.take_present_sync_log();
+        if log.len() <= before {
+            note_gpu_skip(&format!(
+                "present not reached (sync={sync_interval}, outcome={outcome:?})"
+            ));
+            return None;
+        }
+        Some(log[before..].to_vec())
     }
 
     fn setup_forced_soft() -> (Window, UiTree) {
@@ -7142,11 +7171,9 @@ mod present_sync_tests {
         let Some((mut window, mut tree)) = setup() else {
             return;
         };
-        let before = window.take_present_sync_log().len();
-        tree.invalidate_all();
-        window.render(&mut tree);
-        let log = window.take_present_sync_log();
-        let tail = &log[before.min(log.len())..];
+        let Some(tail) = render_and_collect_sync(&mut window, &mut tree, 1) else {
+            return;
+        };
         assert_eq!(tail.last(), Some(&1), "render 应传 sync=1，实测 {tail:?}");
     }
 
@@ -7156,11 +7183,9 @@ mod present_sync_tests {
         let Some((mut window, mut tree)) = setup() else {
             return;
         };
-        let before = window.take_present_sync_log().len();
-        tree.invalidate_all();
-        window.render_with_sync(&mut tree, 0);
-        let log = window.take_present_sync_log();
-        let tail = &log[before.min(log.len())..];
+        let Some(tail) = render_and_collect_sync(&mut window, &mut tree, 0) else {
+            return;
+        };
         assert_eq!(
             tail.last(),
             Some(&0),
@@ -7174,11 +7199,9 @@ mod present_sync_tests {
         let Some((mut window, mut tree)) = setup() else {
             return;
         };
-        let before = window.take_present_sync_log().len();
-        tree.invalidate_all();
-        window.render_with_sync(&mut tree, 2);
-        let log = window.take_present_sync_log();
-        let tail = &log[before.min(log.len())..];
+        let Some(tail) = render_and_collect_sync(&mut window, &mut tree, 2) else {
+            return;
+        };
         assert_eq!(
             tail.last(),
             Some(&2),
