@@ -69,6 +69,30 @@ impl Key {
     }
 }
 
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Char(' ') => f.write_str("Space"),
+            Self::Char(c) => write!(f, "{c}"),
+            Self::Enter => f.write_str("Enter"),
+            Self::Escape => f.write_str("Esc"),
+            Self::Backspace => f.write_str("Backspace"),
+            Self::Tab => f.write_str("Tab"),
+            Self::Delete => f.write_str("Delete"),
+            Self::Up => f.write_str("Up"),
+            Self::Down => f.write_str("Down"),
+            Self::Left => f.write_str("Left"),
+            Self::Right => f.write_str("Right"),
+            Self::Home => f.write_str("Home"),
+            Self::End => f.write_str("End"),
+            Self::PageUp => f.write_str("PageUp"),
+            Self::PageDown => f.write_str("PageDown"),
+            Self::Function(n) => write!(f, "F{n}"),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// 修饰键状态。用结构体而不是位标志：组件读 `mods.ctrl` 比读掩码直观。
 pub struct Modifiers {

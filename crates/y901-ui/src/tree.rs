@@ -1429,6 +1429,29 @@ impl UiTree {
         &self.shortcuts
     }
 
+    /// 列出注册表中争夺同一键位的绑定对。
+    ///
+    /// 只做只读检查，不改变派发顺序（仍按注册顺序取第一条匹配项）。
+    /// 应用可在启动时调用并记录警告；Inspector 也会用它显示冲突数量。
+    pub fn shortcut_conflicts(&self) -> Vec<crate::shortcut::ShortcutConflict> {
+        let mut conflicts = Vec::new();
+        for first in 0..self.shortcuts.len() {
+            for second in (first + 1)..self.shortcuts.len() {
+                let a = &self.shortcuts[first];
+                let b = &self.shortcuts[second];
+                if a.conflicts_with(b) {
+                    conflicts.push(crate::shortcut::ShortcutConflict {
+                        first,
+                        second,
+                        key: a.key(),
+                        modifiers: a.modifiers(),
+                    });
+                }
+            }
+        }
+        conflicts
+    }
+
     /// 当前焦点控件未消费时，尝试把事件匹配成一条快捷键命令。
     fn dispatch_shortcut(&mut self, event: &UiEvent) -> bool {
         let Some(command) = self
@@ -8315,5 +8338,50 @@ mod shortcut_dispatch_tests {
         assert!(matches!(result, EventResult::Handled));
         assert!(saw_enter.get());
         assert!(tree.drain_commands().is_empty());
+    }
+
+    #[test]
+    fn shortcut_conflicts_report_indices_without_changing_dispatch_order() {
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::ctrl(
+            Key::Char('s'),
+            Command::app("save", Json::Null),
+        ));
+        tree.add_shortcut(Shortcut::ctrl(
+            Key::Char('S'),
+            Command::app("save-as", Json::Null),
+        ));
+        tree.add_shortcut(Shortcut::ctrl_shift(
+            Key::Char('s'),
+            Command::app("save-all", Json::Null),
+        ));
+
+        let conflicts = tree.shortcut_conflicts();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!((conflicts[0].first, conflicts[0].second), (0, 1));
+        assert_eq!(conflicts[0].key, Key::Char('s'));
+        assert_eq!(
+            conflicts[0].modifiers,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            }
+        );
+
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        let result = tree.dispatch(&event(
+            Key::Char('s'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+        assert!(matches!(result, EventResult::Handled));
+        assert_eq!(
+            tree.drain_commands(),
+            vec![Command::app("save", Json::Null)]
+        );
     }
 }

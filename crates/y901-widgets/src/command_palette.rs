@@ -8,8 +8,8 @@ use std::ops::Range;
 
 use y901_ui::{
     Color, Command, Constraints, EventCtx, EventResult, FlexItem, InputKind, Json, Key,
-    MouseButton, NodeInfo, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics,
-    TextStyle, UiEvent, Widget,
+    MouseButton, NodeInfo, Pos, Rect, RenderCtx, Role, Semantics, Shortcut, Size, State,
+    TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 面板最大宽度（逻辑像素）。
@@ -78,6 +78,15 @@ impl PaletteCommand {
     /// 设置右侧显示的快捷键提示。
     pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
         self.shortcut = Some(shortcut.into());
+        self
+    }
+
+    /// 直接用应用级 [`Shortcut`] 设置右侧提示。
+    ///
+    /// 提示只负责显示，不会在组件内部注册或处理按键；该动作仍应由
+    /// `UiTree::add_shortcut` 绑定到同一个命令。
+    pub fn binding(mut self, shortcut: &Shortcut) -> Self {
+        self.shortcut = Some(shortcut.to_string());
         self
     }
 
@@ -1153,6 +1162,13 @@ mod tests {
             PaletteCommand::new("tool.log", "Git 日志").keyword("history"),
             PaletteCommand::new("edit.undo", "撤销").shortcut("Ctrl+Z"),
         ])
+    }
+
+    #[test]
+    fn binding_reuses_shortcut_display() {
+        let binding = Shortcut::ctrl_shift(Key::Char('s'), Command::app("save", Json::Null));
+        let command = PaletteCommand::new("save", "保存").binding(&binding);
+        assert_eq!(command.shortcut.as_deref(), Some("Ctrl+Shift+S"));
     }
 
     fn app_command(ctx: &EventCtx) -> (&str, &Json) {

@@ -70,7 +70,7 @@ pub use invalidate::{InvalidationHandle, PendingInvalidation};
 pub use json::Json;
 pub use layout::{flex_arrange, flex_measure, layout_tree, Flex, Stack};
 pub use query::{run as query_nodes, Query};
-pub use shortcut::Shortcut;
+pub use shortcut::{Shortcut, ShortcutConflict};
 pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
 pub use theme::{State, Style, Theme};

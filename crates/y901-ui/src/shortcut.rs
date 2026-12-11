@@ -117,8 +117,20 @@ impl Shortcut {
         }
     }
 
+    /// 两条绑定是否争夺同一个按键。
+    ///
+    /// 修饰键必须完全一致；ASCII 字母按大小写不敏感比较，与
+    /// [`Self::matches`] 的判定口径一致。`Key::Unknown` 永远不算冲突。
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        self.modifiers == other.modifiers && self.key_matches(other.key)
+    }
+
     fn matches_parts(&self, key: Key, modifiers: Modifiers) -> bool {
-        if self.key == Key::Unknown || key == Key::Unknown || self.modifiers != modifiers {
+        self.modifiers == modifiers && self.key_matches(key)
+    }
+
+    fn key_matches(&self, key: Key) -> bool {
+        if self.key == Key::Unknown || key == Key::Unknown {
             return false;
         }
         if self.key == key {
@@ -131,6 +143,51 @@ impl Shortcut {
             _ => false,
         }
     }
+}
+
+impl std::fmt::Display for Shortcut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut first = true;
+        for (pressed, label) in [
+            (self.modifiers.ctrl, "Ctrl"),
+            (self.modifiers.shift, "Shift"),
+            (self.modifiers.alt, "Alt"),
+        ] {
+            if pressed {
+                if !first {
+                    f.write_str("+")?;
+                }
+                f.write_str(label)?;
+                first = false;
+            }
+        }
+        if !first {
+            f.write_str("+")?;
+        }
+        match self.key {
+            Key::Char(c) if c.is_ascii_alphabetic() => {
+                write!(f, "{}", c.to_ascii_uppercase())
+            }
+            key => write!(f, "{key}"),
+        }
+    }
+}
+
+/// 注册表里两条争夺同一键位的绑定。
+///
+/// [`ShortcutConflict`] 只描述事实，不会修改注册表：树的派发规则仍是
+/// **按注册顺序取第一条匹配项**。应用可在启动时读取
+/// [`crate::UiTree::shortcut_conflicts`] 并用它输出日志或开发者警告。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutConflict {
+    /// 较早注册的绑定下标。
+    pub first: usize,
+    /// 较晚注册的绑定下标。
+    pub second: usize,
+    /// 发生冲突的按键（取自较早注册的绑定）。
+    pub key: Key,
+    /// 发生冲突的修饰键（取自较早注册的绑定）。
+    pub modifiers: Modifiers,
 }
 
 #[cfg(test)]
@@ -208,5 +265,36 @@ mod tests {
             key: Key::Unknown,
             modifiers: Modifiers::default(),
         }));
+    }
+
+    #[test]
+    fn display_uses_stable_human_labels() {
+        let all = Shortcut::new(
+            Key::Char('s'),
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: true,
+            },
+            save(),
+        );
+        assert_eq!(all.to_string(), "Ctrl+Shift+Alt+S");
+        assert_eq!(Shortcut::plain(Key::Enter, save()).to_string(), "Enter");
+        assert_eq!(Shortcut::plain(Key::Function(4), save()).to_string(), "F4");
+        assert_eq!(
+            Shortcut::ctrl(Key::Char(' '), save()).to_string(),
+            "Ctrl+Space"
+        );
+    }
+
+    #[test]
+    fn conflicts_require_same_modifiers_and_trigger() {
+        let ctrl_s = Shortcut::ctrl(Key::Char('s'), save());
+        let ctrl_upper_s = Shortcut::ctrl(Key::Char('S'), save());
+        let ctrl_shift_s = Shortcut::ctrl_shift(Key::Char('S'), save());
+        assert!(ctrl_s.conflicts_with(&ctrl_upper_s));
+        assert!(!ctrl_s.conflicts_with(&ctrl_shift_s));
+        assert!(!Shortcut::plain(Key::Unknown, save())
+            .conflicts_with(&Shortcut::plain(Key::Unknown, save())));
     }
 }

@@ -601,8 +601,18 @@ impl Inspector {
 
         let detail_area = detail_area(panel);
         let detail = self.detail_lines(tree, frame, viewport);
+        let shortcuts = tree.shortcuts().len();
+        let conflicts = tree.shortcut_conflicts().len();
+        let binding_status = if conflicts == 0 {
+            format!("{shortcuts} shortcuts")
+        } else {
+            format!(
+                "{shortcuts} shortcuts, {conflicts} conflict{}",
+                if conflicts == 1 { "" } else { "s" }
+            )
+        };
         let header = format!(
-            "Y901 Inspector   {} toggle / {} export / Esc close",
+            "Y901 Inspector   {} toggle / {} export / Esc close   {binding_status}",
             key_name(self.options.shortcut),
             key_name(self.options.export_shortcut)
         );
