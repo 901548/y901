@@ -3259,6 +3259,28 @@ mod tests {
     }
 
     #[test]
+    fn cut_copies_selection_deletes_it_and_undo_restores_it() {
+        let mut area = TextArea::new("a")
+            .with_clipboard(Box::new(crate::text_input::MemoryClipboard::default()));
+        area.set_text("hello\nworld");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_selection(0, 5); // "hello"
+
+        let result = ctrl_key(&mut area, Key::Char('x'));
+        assert!(result.needs_redraw(), "有选区时 Ctrl+X 应重画");
+        assert_eq!(area.text(), "\nworld");
+        assert_eq!(area.clipboard.get().as_deref(), Some("hello"));
+        assert_eq!(area.buffer.undo_depth(), 1, "Ctrl+X 必须记录一次撤销");
+
+        let result = ctrl_key(&mut area, Key::Char('z'));
+        assert!(result.needs_redraw(), "Ctrl+Z 应恢复被剪切的正文");
+        assert_eq!(area.text(), "hello\nworld");
+        assert_eq!(area.buffer.undo_depth(), 0);
+        assert!(area.buffer.can_redo(), "撤销剪切后应可重做");
+    }
+
+    #[test]
     fn disabled_area_ignores_events() {
         let mut area = TextArea::new("a").disabled(true);
         mount(&mut area, 240.0, 100.0);

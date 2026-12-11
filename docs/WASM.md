@@ -256,8 +256,11 @@ Enter 拒绝、多行 ASCII/Backspace/Enter 单换行/继续输入/Ctrl+A 替换
 机器语音日志。
 
 **键盘细节（2026-12-01，2026-12-11 修订）**：Meta/⌘ 在 DOM 层折叠为 `ctrl`，
-Cmd+A/C/V/X/Z/Y 在非文本编辑焦点下走框架快捷键；文本编辑控件中这些组合保留
-浏览器原生编辑动作。Space 虽然是单字符，仍强制进入 `KeyDown`；作为按钮 / 复选框
+Cmd+A/C/V/X/Z/Y 在非文本编辑焦点下走框架快捷键；文本编辑控件中
+Ctrl+A/C/V 与 Backspace/Delete 保留浏览器原生动作，Ctrl/Cmd+X 与 Z/Y
+阻止浏览器原生动作：
+剪切只由框架执行一次“复制选区 + 删除 + 一次撤销”，撤销/重做只执行框架栈。
+Space 虽然是单字符，仍强制进入 `KeyDown`；作为按钮 / 复选框
 激活键时，只有 UiTree 当前有焦点才同步 `preventDefault()`，无框架焦点时保留页面
 默认滚动 / 激活行为。AltGr / macOS Option 的可打印字符只由 `input` 提交，
 避免双写。`compositionend` 的去重标记只消费一次：下一个真实相同字符仍能进入。
@@ -270,9 +273,15 @@ Y901 已接管键盘（DOM 焦点属于本实例）时生效：
 
 - **阻止并转发**：命中已注册快捷键的首次 `Key` 与 `KeyRepeat`；自动重复是否真正
   派发命令仍由 `Shortcut::repeat` 决定，默认动作不能借长按重复绕开。
-- **放行但仍转发**：文本编辑控件中的 Ctrl+A/C/V/X/Z/Y 与
-  Ctrl+Backspace/Delete 优先保留浏览器原生剪贴板/撤销/按词删除，即使应用注册了
-  相同组合也不抢；Ctrl+V 必须让 `paste` 到达隐藏代理后才有剪贴板缓存。
+- **阻止并转发**：文本编辑控件中的 Ctrl/Cmd+Z/Y。浏览器原生 undo/redo 会先改
+  隐藏代理并产生 input 快照，随后框架又执行自己的撤销栈，实际消费两步历史；
+  因此这里必须阻止默认，只让 `TextInput` / `TextArea` 的框架栈执行。
+- **阻止并转发**：文本编辑控件中的 Ctrl/Cmd+X。`TextInput` / `TextArea`
+  统一执行复制选区、删除与一次撤销记录；若放行原生 `cut`，浏览器和框架会各删
+  一次、各写一次剪贴板，选区偏差时还可能产生第二条历史。
+- **放行但仍转发**：文本编辑控件中的 Ctrl+A/C/V 与 Ctrl+Backspace/Delete
+  优先保留浏览器原生剪贴板/按词删除，即使应用注册了相同组合也不抢；Ctrl+V
+  必须让 `paste` 到达隐藏代理后才有剪贴板缓存。
 - **放行且不转发**：未注册的 `Alt+Left/Right` 与
   `Ctrl+PageUp/PageDown` 完整交给浏览器，避免控件与后退/前进或标签切换各执行
   一次。已注册的同一组合仍走上一类快捷键分支；浏览器接管范围只含这些精确修饰键
@@ -292,7 +301,17 @@ Y901 已接管键盘（DOM 焦点属于本实例）时生效：
   行为；DOM 焦点在页面其它输入框时整套闸门不生效。
 
 `crates/y901-backend-web/src/keys.rs` 的宿主机单测覆盖首次/重复快捷键、无焦点导航、
-有焦点激活、文本编辑例外、`Ctrl+Home/End` 角色边界、修饰导航不转发与 Tab 路由。
+有焦点激活、文本编辑例外、Ctrl/Cmd+Z/Y 阻止默认并转发、
+`Ctrl+Home/End` 角色边界、修饰导航不转发与 Tab 路由。
+
+**同帧全文快照顺序（2026-12-11）**：浏览器保证 DOM `input` 早于同一批后续
+`keydown`，但 `RawEvent::KeyDown` 到下一帧才派发。`keydown_handler` 因此先用
+`try_borrow_mut` 同步消费 pending 全文快照，再依据最新正文/选区做默认动作闸门并
+入队 KeyDown；借用冲突时安全放弃，由帧后 `apply_pending_ime_edit` 兜底。全量快照
+入队时会清除尚未派发的旧 `RawEvent::Ime { composition:true }`，防止提交后的
+preedit 回挂。已知非阻塞边界：同一 DOM 批内若在两个控制键之间插入快照，当前仍以
+最后一次快照为准，较早排队的控制键可能看到更新后的正文；真实用户逐次按键通常
+各自成批，严格 smoke 覆盖 Q+V、Q+A+C、Q+Z/Y 这些常见同批序列。
 
 **文件拖放（2026-11-30 接入）**：canvas 的 `dragenter` / `dragover` 只调用
 `preventDefault()` 声明合法落点；`drop` 读取 `DataTransfer.files`，把
@@ -708,19 +727,21 @@ advance 位移且 `missing_glyph=0`，但新增彩色像素为 `0`，因此按�
 |---|---|---|
 | 读（Ctrl+V） | `window` 上 `paste` → `event.clipboardData.getData("text/plain")` → thread-local 缓存 | 事件在 `keydown` **默认动作**里触发，早于框架把 `KeyDown` 派发给控件（要排队到下一帧）⇒ 控件读缓存时内容已就位 |
 | 写（Ctrl+C） | 控件 `set_text` → 临时 `textarea` + `select()` + `document.execCommand("copy")`；失败回退 `navigator.clipboard.writeText`；结束后恢复原焦点 | **必须同步**：`copy` 事件早于控件执行，此刻控件还没有选区文本可交 |
-| 剪切（Ctrl+X） | `window` 上 `cut` → 删除前读取隐藏代理选区 → `store_cut` 更新同步缓存 + `event.clipboardData.setData("text/plain")`；不 `preventDefault` | `cut` 在 `keydown` 默认动作中、浏览器删除选区之前触发；原生 cut 负责删除并触发 `input` 全量快照，避免二次删除 |
+| 剪切（Ctrl+X） | 键盘路径：`keydown` 阻止默认，`TextInput` / `TextArea` 的框架分支复制选区、删除并记录一次撤销，`set_text` 同步写缓存与系统剪贴板。非键盘路径：`window` 上 `cut` → 删除前读取隐藏代理选区 → `store_cut` 更新缓存 + `clipboardData.setData("text/plain")`，不阻止原生删除 | 键盘路径只执行一次删除/写剪贴板；右键菜单等原生 cut 仍由浏览器删除并触发 `input` 全量快照 |
 
 实现：`y901-backend-web::web_clipboard`（缓存 + 同步写 + 7 条宿主机单测），
 `y901-shell::clipboard` 的 wasm 分支（`WasmClipboard`）把它接成 `Clipboard` trait。
 
-**Ctrl+X 双路径（2026-12-11）**：默认完整值代理下，Ctrl+X 由浏览器原生 cut
-删除隐藏代理选区；窗口级 `cut` 监听在删除前按 UTF-16 selection 读取选中文本，
-先更新框架同步缓存，再通过 `ClipboardEvent.clipboardData.setData("text/plain")`
-写纯文本。`setData` 是事件 API 的同步路径，不依赖 Promise 或权限；不调用
-`preventDefault`，原生 cut 继续删除并触发 `input` 全量快照，因此不会出现
-框架与原生各删一次。监听只处理 `Input` / `TextArea` 代理；实验
-`contenteditable` mirror 的 Range 剪切暂不接入。严格 smoke 的
-`cut='' / cutClipboard=admin / pasteAfterCut=admin` 已在真实 Chrome 通过。
+**Ctrl+X 单一路由（2026-12-11）**：复核发现“原生 cut + 框架 Ctrl+X”仍有两套
+删除与剪贴板写入逻辑，普通路径最终文本一致，但缓冲与 DOM 选区有偏差时可能出现
+第二条历史或重复回调。现在文本编辑焦点下 Ctrl/Cmd+X 与 Z/Y 一样
+`prevent_default=true, forward=true`，由 `TextInput` / `TextArea` 唯一执行
+“复制选区 + 删除 + 记录一次撤销”；`WasmClipboard::set_text` 同时更新同步缓存并
+尽力写系统剪贴板。窗口级 `cut` 监听保留，仅服务右键菜单等非键盘原生路径：它在
+删除前按 UTF-16 selection 读取选中文本，更新缓存后通过
+`ClipboardEvent.clipboardData.setData("text/plain")` 写纯文本，不阻止原生删除。
+严格 smoke 的 `cut='' / cutClipboard=admin / pasteAfterCut=admin` 已在真实
+Chrome 通过。
 
 **真实 Ctrl+C/V 回环（2026-12-01）**：演示页的 wasm 分支现在为用户名 / 密码 / 端口
 三个 `TextInput` 注入同一个 `WidgetClipboard::system()`；此前它们仍是默认
@@ -1207,7 +1228,9 @@ wasm32-unknown-unknown`。Web 入口不调用 `run_session`，而是复用主工
    Y901，点回来后仍能继续接收字符。`textarea` 模式另在 `www/textarea.html` 上
    验证多行隐藏 textarea：组字 `ni`、提交 `你`、插入换行、`Ctrl+A` 全选替换，
    逐项核对 TextArea 探针、代理 value/selection 以及单行/多行代理的
-   `aria-hidden` 切换。证据
+    `aria-hidden` 切换。全选替换还会在同页创建一个普通 DOM `<textarea>` 做
+    `Input.insertText` 对照；普通控件与 Y901 代理都必须折叠到文末，探针不再用
+    `ArrowRight` 规范选区，避免掩盖真实回归。证据
    [web-smoke-2026-12-06-ime-b2.log](evidence/cross-platform/web-smoke-2026-12-06-ime-b2.log)。
    `ime` 模式再用 `Input.imeSetComposition("ni")` 确认预编辑串进入控件，
    提交 `你` 后确认正文为 `admin你` 且预编辑串清空；探针是

@@ -779,6 +779,16 @@ impl TextInput {
                     }
                     return EventResult::Handled;
                 }
+                Key::Char('x') | Key::Char('X') => {
+                    if let Some(text) = self.buffer.selected_text() {
+                        let owned = text.to_string();
+                        self.clipboard.set(&owned);
+                        self.buffer.delete_selection();
+                        self.touch_text();
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Handled;
+                }
                 Key::Char('v') | Key::Char('V') => {
                     if let Some(text) = self.clipboard.get() {
                         self.buffer.insert_str(&text);
@@ -1646,7 +1656,7 @@ mod tests {
         let _ = widget.event(&mut c, &UiEvent::Focus(true));
     }
 
-    fn ctrl_key(w: &mut TextInput, ctx: &mut EventCtx, key: Key, shift: bool) {
+    fn ctrl_key(w: &mut TextInput, ctx: &mut EventCtx, key: Key, shift: bool) -> EventResult {
         w.event(
             ctx,
             &UiEvent::Key {
@@ -1657,7 +1667,7 @@ mod tests {
                     ..Modifiers::default()
                 },
             },
-        );
+        )
     }
 
     #[test]
@@ -2197,6 +2207,28 @@ mod tests {
             },
         );
         assert_eq!(w.text(), "hello worldhello");
+    }
+
+    #[test]
+    fn cut_copies_selection_and_undo_restores_it() {
+        let mut w = TextInput::new("i")
+            .with_text("hello world")
+            .with_clipboard(Box::new(MemoryClipboard::default()));
+        mount_focused(&mut w);
+        let mut c = ctx();
+
+        ctrl_key(&mut w, &mut c, Key::Char('a'), false);
+        let r = ctrl_key(&mut w, &mut c, Key::Char('x'), false);
+        assert!(r.needs_redraw(), "有选区时 Ctrl+X 应重画");
+        assert_eq!(w.text(), "");
+        assert_eq!(w.clipboard.get().as_deref(), Some("hello world"));
+        assert_eq!(w.buffer().undo_depth(), 1, "Ctrl+X 必须记录一次撤销");
+
+        let r = ctrl_key(&mut w, &mut c, Key::Char('z'), false);
+        assert!(r.needs_redraw(), "Ctrl+Z 应恢复被剪切的正文");
+        assert_eq!(w.text(), "hello world");
+        assert_eq!(w.buffer().undo_depth(), 0);
+        assert!(w.buffer().can_redo(), "撤销剪切后应可重做");
     }
 
     // ---------- 渲染 ----------

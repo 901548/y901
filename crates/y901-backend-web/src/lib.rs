@@ -1599,6 +1599,7 @@ fn queue_ime_proxy_edit(
     proxy: ImeProxyElement<'_>,
     focus_id: &RefCell<Option<String>>,
     pending: &RefCell<Option<PendingImeEdit>>,
+    events: &RefCell<VecDeque<RawEvent>>,
 ) -> bool {
     let Some(focus_id) = focus_id.borrow().clone() else {
         return false;
@@ -1621,6 +1622,17 @@ fn queue_ime_proxy_edit(
         text,
         anchor: selection.anchor(),
         cursor: selection.cursor(),
+    });
+    // 全量快照已经包含提交后的权威全文；同批尚未派发的旧 preedit 事件不能
+    // 再在快照之后把已清空的预编辑串挂回来。
+    events.borrow_mut().retain(|event| {
+        !matches!(
+            event,
+            RawEvent::Ime {
+                composition: true,
+                ..
+            }
+        )
     });
     true
 }
@@ -1646,6 +1658,7 @@ fn queue_editable_mirror_edit(
     mirror: &bindings::Element,
     focus_id: &RefCell<Option<String>>,
     pending: &RefCell<Option<PendingImeEdit>>,
+    events: &RefCell<VecDeque<RawEvent>>,
 ) -> bool {
     let Some(focus_id) = focus_id.borrow().clone() else {
         return false;
@@ -1656,6 +1669,16 @@ fn queue_editable_mirror_edit(
         text,
         anchor: selection.anchor(),
         cursor: selection.cursor(),
+    });
+    // 与原生代理相同：提交后的 full-value snapshot 必须淘汰旧 preedit 事件。
+    events.borrow_mut().retain(|event| {
+        !matches!(
+            event,
+            RawEvent::Ime {
+                composition: true,
+                ..
+            }
+        )
     });
     true
 }
@@ -2473,6 +2496,7 @@ fn frame_once(
     let dt = std::time::Duration::from_millis(dt_ms.max(0.0) as u64);
     let result = frame_step_with_stats(&mut window, tree, host, &evs, dt, stats);
     reset_pending_tab_steps(pending_tab_steps);
+    // keydown 到达时已同步消费更早的 input 快照；这里兜底纯 input/IME 批次。
     let pending_applied = apply_pending_ime_edit(tree, pending_ime_edit);
     let refresh_ime = pending_applied
         || result
@@ -2676,6 +2700,17 @@ fn keydown_handler(
             },
         ) {
             return;
+        }
+        // 浏览器保证 DOM 的 input 快照先于当前 keydown。此处同步落树后，
+        // Ctrl+A/C/V/Z 才能看到最新文本与选区；若帧内合成事件重入导致借用
+        // 冲突，则保持原行为，把 pending 留给帧后 apply。
+        if let Some(state) = state.upgrade() {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                let pending = Rc::clone(&state.pending_ime_edit);
+                if let Some(tree) = state.tree.as_mut() {
+                    apply_pending_ime_edit(tree, &pending);
+                }
+            }
         }
         let mods =
             keys::mods_from_event(ke.ctrl_key(), ke.shift_key(), ke.alt_key(), ke.meta_key());
@@ -3668,8 +3703,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 代理：contenteditable mirror 的 Range 语义不同，本次明确不接入。
     //
     // 先登记内部同步缓存，再通过 `ClipboardEvent.clipboardData.setData` 写
-    // 纯文本；这是事件 API 的同步写路径，不依赖 Promise/权限。**不调用
-    // preventDefault**：原生 cut 仍负责删除选区并触发 input 全量快照。
+    // 纯文本；这是事件 API 的同步写路径，不依赖 Promise/权限。键盘 Ctrl+X
+    // 已由 keydown 闸门阻止默认动作并交给 TextInput/TextArea，因此这里只
+    // 服务右键菜单等非键盘原生 cut；**不调用 preventDefault**，让该原生
+    // 路径继续删除选区并触发 input 全量快照。
     if let (Some(input_js), Some(input_element)) = (ime_input.as_ref(), ime_element.as_ref()) {
         let input_for_cut = input_js.clone();
         let textarea_for_cut = ime_textarea.clone();
@@ -3968,12 +4005,12 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                             &val,
                             editable_owner_for.as_deref().unwrap_or_default(),
                         ) {
-                            queue_editable_mirror_edit(&mirror, &focus_for, &pending_for);
+                            queue_editable_mirror_edit(&mirror, &focus_for, &pending_for, &evs);
                         }
                     } else if let Some(proxy) =
                         ime_proxy_from_js(&input_for_clear, textarea_for_clear.as_ref(), kind)
                     {
-                        queue_ime_proxy_edit(proxy, &focus_for, &pending_for);
+                        queue_ime_proxy_edit(proxy, &focus_for, &pending_for, &evs);
                     }
                     // 全量快照路径不依赖旧版单串去重标记。
                     last_for.borrow_mut().clear();
@@ -4044,12 +4081,12 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                             &val,
                             editable_owner_for.as_deref().unwrap_or_default(),
                         ) {
-                            queue_editable_mirror_edit(&mirror, &focus_for, &pending_for);
+                            queue_editable_mirror_edit(&mirror, &focus_for, &pending_for, &evs);
                         }
                     } else if let Some(proxy) =
                         ime_proxy_from_js(&input_for_read, textarea_for_read.as_ref(), kind)
                     {
-                        queue_ime_proxy_edit(proxy, &focus_for, &pending_for);
+                        queue_ime_proxy_edit(proxy, &focus_for, &pending_for, &evs);
                     }
                     last_for.borrow_mut().clear();
                     return;

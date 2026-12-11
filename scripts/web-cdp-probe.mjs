@@ -2027,7 +2027,7 @@ async function runInteractionMode(send) {
     '等待 Backspace 删除字符'
   );
 
-  // ---- 默认隐藏代理：原生/框架文本编辑双路径 ----
+  // ---- 默认隐藏代理：文本编辑键盘链路（原生 + 框架单一路由） ----
   // 这些键必须由浏览器原生编辑动作与框架缓冲区协同完成，不能出现双插入、
   // 双删除或撤销/重做丢失。
   const waitUserInput = (predicate, description) =>
@@ -2142,6 +2142,80 @@ async function runInteractionMode(send) {
       )}`
     );
   }
+
+  // ---- 同帧批处理：DOM input 快照必须先于同批 keydown 生效 ----
+  // dispatchKey / dispatchCtrlKey 之间不等待语义树；只在一整批结束后等稳定。
+  const focusUserInputAtEnd = async (expectedText, description) => {
+    await focusTextInput(send, 'user-in');
+    await dispatchModifierKey(send, 'End', 'End', 35, 2);
+    await waitUserInput(
+      (state) =>
+        state.focused === true &&
+        state.text === expectedText &&
+        state.anchor === state.len &&
+        state.cursor === state.len,
+      description
+    );
+  };
+
+  await copyExternalTextToClipboard(send, 'RACED');
+  await focusUserInputAtEnd('admin', 'RACED 批处理前应聚焦 admin 文末');
+  await dispatchKey(send, {
+    key: 'Q',
+    code: 'KeyQ',
+    virtualKeyCode: 81,
+    text: 'Q',
+  });
+  await dispatchCtrlKey(send, 'v', 'KeyV', 86);
+  const batchPasteValue = await expectUserInputText(
+    'adminQRACED',
+    '同帧 Q+Ctrl+V 应得到 adminQRACED'
+  );
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  const batchPasteUndoValue = await expectUserInputText(
+    'adminQ',
+    '同帧粘贴后 Ctrl+Z 应只撤销粘贴'
+  );
+  await dispatchCtrlKey(send, 'y', 'KeyY', 89);
+  const batchPasteRedoValue = await expectUserInputText(
+    'adminQRACED',
+    '同帧粘贴后 Ctrl+Y 应重做粘贴'
+  );
+
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  await expectUserInputText(
+    'adminQ',
+    'COPYRACE 前第一次撤销应回到 adminQ'
+  );
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  await expectUserInputText('admin', 'COPYRACE 前第二次撤销应回到 admin');
+
+  await copyExternalTextToClipboard(send, 'COPYRACE');
+  await focusUserInputAtEnd('admin', 'COPYRACE 批处理前应聚焦 admin 文末');
+  await dispatchKey(send, {
+    key: 'Q',
+    code: 'KeyQ',
+    virtualKeyCode: 81,
+    text: 'Q',
+  });
+  // 输入 Q 后 caret 折叠在文末；真实 copy 必须先把同批文本全选，否则浏览器
+  // 标准 Ctrl+C 没有选区、不会写入任何内容。
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await dispatchCtrlKey(send, 'c', 'KeyC', 67);
+  await expectUserInputText(
+    'adminQ',
+    '同帧 Q+Ctrl+C 后 TextInput 应为 adminQ'
+  );
+  const batchCopyClipboard = await waitForClipboard(
+    send,
+    (value) => value === 'adminQ',
+    '等待同帧 Q+Ctrl+A+Ctrl+C 把 adminQ 写入剪贴板缓存'
+  );
+  await dispatchCtrlKey(send, 'z', 'KeyZ', 90);
+  const batchCopyUndoValue = await expectUserInputText(
+    'admin',
+    '同帧复制后 Ctrl+Z 应回到 admin'
+  );
 
   // ---- 真实 Ctrl+C / Ctrl+V 回环 ----
   // 先让 Y901 自己复制全部文本；再用真实 Ctrl+V 粘到页面外部输入框，
@@ -2258,6 +2332,11 @@ async function runInteractionMode(send) {
     cutValue,
     cutClipboardValue,
     pasteAfterCutValue,
+    batchPasteValue,
+    batchPasteUndoValue,
+    batchPasteRedoValue,
+    batchCopyClipboard,
+    batchCopyUndoValue,
     clipboardOut: copied,
     externalPasted: externalPasted.value,
     clipboardIn: String(findNode(pastedTree, 'user-in').value ?? ''),
@@ -2680,9 +2759,72 @@ async function runImeMode(send) {
   };
 }
 
+async function probeCdpTextareaInsert(send, text) {
+  const controlId = 'y901-cdp-insert-control';
+  const before = await evaluate(
+    send,
+    `(() => {
+      const el = document.createElement('textarea');
+      el.id = ${JSON.stringify(controlId)};
+      el.style.cssText =
+        'position:fixed;opacity:0;left:0;top:0;width:1px;height:1px;border:0;padding:0;';
+      el.value = 'control';
+      document.body.appendChild(el);
+      el.focus();
+      el.select();
+      return {
+        active: document.activeElement === el,
+        value: el.value,
+        selectionStart: el.selectionStart,
+        selectionEnd: el.selectionEnd
+      };
+    })()`
+  );
+  if (
+    before?.active !== true ||
+    before.selectionStart !== 0 ||
+    before.selectionEnd !== before.value.length
+  ) {
+    throw new Error(
+      `CDP textarea 对照未建立全选：${JSON.stringify(before)}`
+    );
+  }
+
+  await send('Input.insertText', { text });
+  const after = await evaluate(
+    send,
+    `(() => {
+      const el = document.getElementById(${JSON.stringify(controlId)});
+      if (!el) return null;
+      const state = {
+        value: el.value,
+        selectionStart: el.selectionStart,
+        selectionEnd: el.selectionEnd,
+        selectionDirection: String(el.selectionDirection || '')
+      };
+      el.remove();
+      return state;
+    })()`
+  );
+  if (!after) throw new Error('CDP textarea 对照节点丢失');
+  const retainedSelection =
+    after.selectionStart === 0 && after.selectionEnd === after.value.length;
+  const collapsedAtEnd =
+    after.selectionStart === after.value.length &&
+    after.selectionEnd === after.value.length;
+  if (!retainedSelection && !collapsedAtEnd) {
+    throw new Error(
+      `CDP textarea 对照出现未知选区：${JSON.stringify(after)}`
+    );
+  }
+  return { before, after, retainedSelection, collapsedAtEnd };
+}
+
 async function runTextAreaMode(send) {
   const id = 'note-in';
   const multilineId = 'y901-ime-multiline';
+  const replacement = '替换\n完成';
+  const cdpInsertControl = await probeCdpTextareaInsert(send, replacement);
   const { input, focusedTree, click } = await focusNode(send, id);
   const initial = await waitForTextArea(
     send,
@@ -2843,12 +2985,25 @@ async function runTextAreaMode(send) {
     '等待 Ctrl+A 选中 TextArea 全文',
     multilineId
   );
-  const replacement = '替换\n完成';
   const replacementCursor = utf8OffsetFromUtf16(
     replacement,
     replacement.length
   );
   await send('Input.insertText', { text: replacement });
+  const rawReplacementProxy = await readImeProxy(send, multilineId);
+  const rawSelectionRetained =
+    Number(rawReplacementProxy.selectionStart) === 0 &&
+    Number(rawReplacementProxy.selectionEnd) ===
+      String(rawReplacementProxy.value ?? '').length;
+  if (rawSelectionRetained !== cdpInsertControl.retainedSelection) {
+    throw new Error(
+      'TextArea 全选替换的 CDP 选区行为与普通 textarea 对照不一致：' +
+        JSON.stringify({ cdpInsertControl, rawReplacementProxy })
+    );
+  }
+  // 不再用 ArrowRight“规范”CDP 合成选区：同页普通 textarea 对照证明当前
+  // Chrome 的 Input.insertText 会在替换全选后折叠到文末；若框架代理与对照
+  // 不一致就直接失败，避免方向键掩盖真实的选区回归。
   const replaced = await waitForTextArea(
     send,
     id,
@@ -2973,6 +3128,8 @@ async function runTextAreaMode(send) {
     replacedText: replaced.text,
     replacedCursor: replaced.cursor,
     replacedExpectedCursor: replacementCursor,
+    cdpInsertControl,
+    rawReplacementProxy,
     replacedProxy,
     replacedAx,
     replacedMirrorAx,

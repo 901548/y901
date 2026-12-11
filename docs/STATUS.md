@@ -3,10 +3,31 @@
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
 - **当前快照（2026-12-11，0.14 发布候选，NON-RELEASE）**: Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**；真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；整合门禁 `gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**；`perf-gate.ps1 -Offline` **9/9 PASS**。计数证据绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，不是发布证据；不得 commit/tag/push/publish。在线快速 readiness 的 fmt、版本、semver、semver-checks、`cargo deny`、凭据与 UIA/AT-SPI 机器取证 PASS；剩余 4 个 BLOCKED（脏树、tag、crates.io 上传、Linux 干净树绑定）与 3 个 FAIL（NVDA、Safari、Win32 IME）。<!-- counts-exempt -->
+- **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: Web 文本编辑撤销与同帧
+  快照收尾。文本编辑焦点下 Ctrl/Cmd+Z/Y 改为阻止浏览器默认并转发，只执行框架
+  undo/redo 栈，避免隐藏代理快照和框架栈各消费一步历史；Ctrl+A/C/V 与
+  Backspace/Delete 仍保留原生动作。Ctrl/Cmd+X 也改为阻止默认并转发：剪切由
+  `TextInput` / `TextArea` 唯一执行“复制选区 + 删除 + 记录一次撤销”，避免原生
+  cut 与框架各删一次、各写一次剪贴板；窗口级 `cut` 监听只保留给右键菜单等
+  非键盘原生路径。`keydown_handler` 在入队 KeyDown 前同步消费更早的 pending
+  全文快照，借用冲突则留给帧后；全量快照会淘汰旧 composition preedit 事件，
+  避免提交后回挂。聚焦测试
+  `y901-backend-web --lib` **131 passed**、<!-- counts-exempt -->
+  `y901-widgets --lib` **452 passed / 1 ignored**；backend-web all-targets<!-- counts-exempt -->
+  clippy `-D warnings`、`web-editable-mirror` check、fmt、`node --check` PASS。
+  严格真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2 smoke exit 0，末行
+  `WEB SMOKE: PASS`；新增同帧字段
+  `paste=adminQRACED undoPaste=adminQ redoPaste=adminQRACED copyClipboard=adminQ undoCopy=admin`。
+  TextArea 全选替换新增同页普通 DOM `textarea` 对照
+  （`cdpInsertSelection=False/True rawReplacement=5/5`），已删除原先用
+  `ArrowRight` 规范化 CDP 合成选区的步骤，替换后直接断言 cursor/anchor。
+  已知非阻塞边界：同一 DOM 批内两个控制键之间插入文本快照时，以最后一次快照
+  为准；真实逐次按键通常各自成批，Safari Meta/repeat 与真实 OS IME 仍待验证。
+  `0.14.0` 仍 NON-RELEASE，不 tag、不发布。<!-- counts-exempt -->
 - **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: Web 文本编辑 Ctrl+X
-  双路径修复。默认隐藏全文代理下，浏览器原生 cut 会删除选区并触发 `input`
-  全量快照，但 `TextInput` 未实现 Ctrl+X，框架剪贴板缓存不更新，随后 Ctrl+V
-  失败。Web 后端新增窗口级 `cut` 监听：在原生删除前读取 active
+  初始双路径修复（随后由上方单一路由取代）。默认隐藏全文代理下，浏览器原生
+  cut 会删除选区并触发 `input` 全量快照，但 `TextInput` 未实现 Ctrl+X，框架
+  剪贴板缓存不更新，随后 Ctrl+V 失败。Web 后端新增窗口级 `cut` 监听：在原生删除前读取 active
   input/textarea 的 UTF-16 选区，`store_cut` 归一化换行并更新同步缓存，再用
   `ClipboardEvent.clipboardData.setData("text/plain")` 写纯文本；不
   `preventDefault`，原生 cut 负责删除。监听只处理 `Input` / `TextArea`

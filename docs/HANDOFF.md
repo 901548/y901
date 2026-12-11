@@ -57,7 +57,8 @@
 > `Vetoed`，阻止默认动作并保持 DOM 焦点；成功才移除未派发 Tab、`canvas.focus()`，
 > 随后校验 `activeElement`。Web `keydown` 仍为
 > `KeydownGate { prevent_default, forward }` 三元闸门：注册快捷键阻止并转发，
-> 文本编辑 Ctrl+A/C/V/X/Z/Y/Backspace/Delete 放行仍转发，未注册
+> 文本编辑 Ctrl+A/C/V/X/Backspace/Delete 最初放行仍转发；Ctrl+Z/Y 随后改为
+> 阻止默认并转发（见下段），未注册
 > Alt+Left/Right 与 Ctrl+PageUp/PageDown 放行且不转发。隐藏 IME 代理改为
 > `tabindex="-1"`，canvas 重新获焦时转交当前代理，Tab 出口时先清框架焦点再把
 > DOM 焦点放回 canvas。`Ctrl+Home/End` 仅在文本编辑角色阻止默认动作；
@@ -78,7 +79,7 @@
 > 下一段补齐 Ctrl+X；Safari Meta/repeat 覆盖仍待验证。`0.14.0` 仍为候选/
 > NON-RELEASE，未 tag、未上传 crates.io，本轮不改变发布判定；代码可提交，
 > 但不得据此 tag 或发布。
-> **Web 文本编辑 Ctrl+X 双路径修复（2026-12-11，同一候选工作树，NON-RELEASE）**：
+> **Web 文本编辑 Ctrl+X 双路径修复（2026-12-11 历史方案，已由后文单一路由取代）**：
 > 默认隐藏全文代理下，Ctrl+X 过去只触发浏览器原生删除，`TextInput` 未实现
 > Ctrl+X，框架剪贴板缓存不更新，随后 Ctrl+V 读不到内容。Web 后端新增窗口级
 > `cut` 监听：在原生删除前读取 active input/textarea 的 UTF-16 选区，
@@ -95,6 +96,44 @@
 > `[web-smoke] 文本编辑双路径 Q=adminQ undoQ=admin redoQ=adminQ backspace=admin replace=K undoReplace=admin cut='' cutClipboard=admin pasteAfterCut=admin`。
 > 审计后续项：文本编辑双路径已补齐 Ctrl+X 剪切回环；Safari Meta/repeat 覆盖
 > 与真实 OS IME 仍待验证。`0.14.0` 仍 NON-RELEASE，不 tag、不发布。
+> **Web 文本编辑撤销与同帧快照收尾（2026-12-11，同一候选工作树，NON-RELEASE）**：
+> 文本编辑焦点下 Ctrl/Cmd+Z/Y 现在 `prevent_default=true, forward=true`：
+> 浏览器原生 undo/redo 会先改隐藏代理并产生全文快照，随后框架又执行一次自己的
+> 撤销栈，实际消费两步历史；阻止默认后只由 `TextInput` / `TextArea` 的框架栈
+> 执行。Ctrl+A/C/V 与 Backspace/Delete 仍保留原生默认动作，Ctrl+V 继续依赖
+> `paste` 事件同步剪贴板；Ctrl+X 当时仍依赖原生 cut，随后在下段改为框架单一路由。
+> `keydown_handler` 在入队 `RawEvent::KeyDown` 前用 `try_borrow_mut` 同步消费更早的
+> pending 全文快照，借用冲突时安全留给帧后 apply；这样同帧 `Q → Ctrl+V`、
+> `Q → Ctrl+A → Ctrl+C` 和 `Q → Ctrl+Z` 都能看到最新正文与选区。帧后
+> `apply_pending_ime_edit` 保留为纯 input/IME 批次兜底。全量快照入队时同时淘汰
+> 尚未派发的旧 `RawEvent::Ime { composition:true }`，避免提交后的 preedit 回挂。
+> `TextInput` 补上桌面 Ctrl+X：复制选区、删除、记录一次撤销；当时认为 Web 原生
+> cut 与该分支因同一选区、同一全文快照而幂等，下段复核后已改为单一路由。
+> 本轮聚焦测试 `y901-backend-web --lib` **130 passed**、
+> `y901-widgets --lib` **451 passed / 1 ignored**；backend-web all-targets clippy
+> `-D warnings`、`web-editable-mirror` check、fmt、`node --check` 与
+> `git diff --check` PASS。严格真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2
+> smoke（无 `-AllowSkip`）exit 0，末行 `WEB SMOKE: PASS`；新增同帧字段：
+> `[web-smoke] 同帧批处理 paste=adminQRACED undoPaste=adminQ redoPaste=adminQRACED copyClipboard=adminQ undoCopy=admin`。
+> 已知非阻塞边界：同一 DOM 批内若在两个控制键之间插入文本快照，当前仍以最后
+> 一次快照为准，较早排队的控制键可能看到更新后的正文；真实用户逐次按键通常
+> 每个事件独立成批，现有同帧回归覆盖常见粘贴/复制/撤销序列。Safari Meta/repeat
+> 与真实 OS IME 仍待验证。`0.14.0` 仍 NON-RELEASE，不 tag、不发布。
+> **Web 键盘 Ctrl+X 单一路由收尾（2026-12-11，同一候选工作树，NON-RELEASE）**：
+> 复核确认“原生 cut + 框架 Ctrl+X”仍有两次删除逻辑和两次剪贴板写入：普通路径
+> 最终文本一致，但缓冲与 DOM 选区一旦有偏差，可能产生第二条历史或重复回调。
+> 现在文本编辑焦点下 Ctrl/Cmd+X 与 Z/Y 一样 `prevent_default=true, forward=true`，
+> 由 `TextInput` / `TextArea` 唯一执行复制选区、删除、记录一次撤销；窗口级
+> `cut` 监听保留，仅服务右键菜单等非键盘原生路径。`backend-web --lib`
+> **131 passed**、`widgets --lib` **452 passed / 1 ignored**（新增 TextArea
+> 剪切/撤销单测）；严格真实 Chrome +
+> NVIDIA RTX 4060 Laptop GPU WebGL2 smoke（无 `-AllowSkip`）exit 0，末行
+> `WEB SMOKE: PASS`，字段 `cut='' / cutClipboard=admin / pasteAfterCut=admin`。
+> TextArea 全选替换另加同页普通 DOM `textarea` 对照：普通控件与 Y901 代理都在
+> `Input.insertText` 后折叠到文末（`cdpInsertSelection=False/True`,
+> `rawReplacement=5/5`）。原先用 `ArrowRight` 规范合成选区的步骤已删除，替换后
+> 直接断言 cursor/anchor，避免方向键掩盖真实选区回归。
+> `0.14.0` 仍 NON-RELEASE，不 tag、不发布。
 > 以下 2026-12-10 记录是上一轮本地验收，保留为历史。
 > **上一轮本地验收（2026-12-10，0.14 发布候选，NON-RELEASE）**：
 > Web/Safari 证据链已收紧：`check-safari-evidence.mjs --require-release` 要求

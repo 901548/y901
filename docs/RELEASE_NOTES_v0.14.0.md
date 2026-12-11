@@ -87,7 +87,8 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   DOM 焦点，成功才移除未派发 Tab、把焦点放回 canvas 并校验 `activeElement`。
   Web `keydown` 仍用 `KeydownGate { prevent_default, forward }`：未注册
   Alt+Left/Right 与 Ctrl+PageUp/PageDown 不阻止也不转发，文本编辑
-  Ctrl+A/C/V/X/Z/Y/Backspace/Delete 保留原生动作；隐藏 IME 代理为
+  Ctrl+A/C/V/Backspace/Delete 保留原生动作；Ctrl/Cmd+X/Z/Y 阻止原生
+  cut/undo/redo 并转发框架栈，避免双执行；隐藏 IME 代理为
   `tabindex="-1"`，canvas 重新获焦时转交当前代理。验收入口：
   `scripts/web-tab-exit-probe.ps1` 输出 `TAB_EXIT_PROBE_EXIT` /
   `TAB_EXIT_RESULT`，严格 `scripts/web-smoke.ps1` 的 20c 不允许 SKIP。无
@@ -95,13 +96,24 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   WebGL2 上 exit 0，末行 `WEB SMOKE: PASS`；20c 覆盖 `repeat` 与快速双 Tab 投影，
   已真实 PASS。仍为 `0.14.0` NON-RELEASE；该修复仍是候选工作树证据，不改变发布
   判定。
-- Web 文本编辑 Ctrl+X 双路径修复：默认隐藏全文代理下，窗口级 `cut` 监听在
-  浏览器删除选区前读取 UTF-16 selection，更新框架同步剪贴板缓存，并通过
-  `ClipboardEvent.clipboardData.setData("text/plain")` 同步写纯文本；不阻止
-  原生删除，随后 `input` 全量快照回写控件，避免二次删除。`TextInput` 不新增
-  Ctrl+X 分支；`TextArea` 既有路径与该快照幂等。严格 smoke 的
+- Web 文本编辑 Ctrl+X 单一路由修复：复核发现“原生 cut + 框架 Ctrl+X”仍有
+  两套删除与剪贴板写入逻辑，缓冲与 DOM 选区偏差时可能出现第二条历史或重复
+  回调。文本编辑焦点下 Ctrl/Cmd+X 现在阻止原生 cut，由 `TextInput` /
+  `TextArea` 唯一执行复制选区、删除和一次撤销记录；窗口级 `cut` 监听仅保留
+  给右键菜单等非键盘原生路径。严格 smoke 的
   `cut='' / cutClipboard=admin / pasteAfterCut=admin` 已在真实 Chrome +
-  NVIDIA RTX 4060 WebGL2 上 PASS。
+  NVIDIA RTX 4060 WebGL2 上 PASS。TextArea 全选替换另加同页普通 DOM
+  `textarea` 对照，证明 `Input.insertText` 会折叠选区；原先的 `ArrowRight`
+  规范化步骤已删除，替换后直接断言光标与选区。
+- Web 文本编辑撤销与同帧快照收尾：文本编辑焦点下 Ctrl/Cmd+Z/Y 阻止浏览器
+  原生 undo/redo，只转发框架撤销栈；`keydown_handler` 在排入 KeyDown 前同步
+  消费更早的 pending 全文快照，帧后 apply 作为纯 input/IME 批次兜底；全量快照
+  入队时淘汰旧 composition preedit 事件。同帧 `Q → Ctrl+V`、
+  `Q → Ctrl+A → Ctrl+C`、`Q → Ctrl+Z` 与 Ctrl+Y 重做已在真实 Chrome 严格
+  smoke 中通过。`y901-backend-web --lib` **131 passed**，
+  `y901-widgets --lib` **452 passed / 1 ignored**。同一 DOM 批内两个控制键之间
+  插入快照时仍以最后一次快照为准，真实逐次按键通常各自成批；Safari
+  Meta/repeat 与真实 OS IME 仍未验收。
 - `check-release-readiness.ps1` 现在校验 NVDA、Win32 IME 与 Safari 证据的
   provenance、哈希、PNG chunk/CRC 与语义摘要；缺字段或绑定旧工作树直接 FAIL，
   环境 SKIP 显示 BLOCKED 而不是 PASS。

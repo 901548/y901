@@ -296,7 +296,10 @@ pub(crate) struct KeyDefaultPolicy {
 /// 固定优先级如下：
 ///
 /// 1. 非 `Key` / `KeyRepeat`：不阻止、不转发；
-/// 2. 文本编辑手势：不阻止、转发，保留原生剪贴板/撤销链路；
+/// 2. 文本编辑手势：Ctrl+A/C/V 与 Backspace/Delete 不阻止、转发，保留原生
+///    剪贴板/按词删除；Ctrl/Cmd+X 与 Ctrl/Cmd+Z/Y 阻止默认、转发。剪切只由
+///    框架执行一次“复制 + 删除 + 撤销记录”，撤销/重做只由框架栈执行，避免
+///    浏览器原生动作与框架各执行一次；
 /// 3. 命中已注册快捷键：阻止、转发。快捷键按**键位 + 修饰键**判断，
 ///    `Key` 与 `KeyRepeat` 使用同一口径；自动重复是否产生命令仍由
 ///    `Shortcut::repeat` 在 dispatch 层决定；
@@ -329,9 +332,32 @@ pub(crate) fn keydown_gate(
     };
 
     // 文本编辑手势先于快捷键匹配：即使应用注册了 Ctrl+C/V/X/Z，
-    // 焦点在文本控件时也不能把浏览器原生剪贴板/撤销链路拦掉。
-    // 框架会先让 TextInput/TextArea 消费已实现的手势；未实现的
-    // Ctrl+Backspace/Delete 仍保留系统原生按词删除。
+    // 焦点在文本控件时也必须走控件协议，而不是应用级命令。
+    // Ctrl+C/V/A 仍保留浏览器原生链路；剪贴板读取依赖 paste 事件同步缓存。
+    // 撤销/重做例外：框架持有自己的 undo 栈，浏览器原生 undo/redo 会先改
+    // hidden proxy 并产生全文快照，随后框架再执行一次，消费两步历史。因此
+    // Z/Y 必须阻止默认动作，只把 KeyDown 转发给 TextInput/TextArea。
+    if policy.text_editing && is_text_history_gesture(key, mods) {
+        return KeydownGate {
+            prevent_default: true,
+            forward: true,
+        };
+    }
+
+    // 剪切同理：TextInput/TextArea 已在框架内实现“复制选区 + 删除 + 记一次
+    // 撤销”。若继续放行原生 cut，浏览器与框架会各删一次、各写一次剪贴板；
+    // 缓冲与 DOM 选区一旦有偏差还可能产生第二条历史。让框架成为唯一权威路径，
+    // 窗口级 cut 监听只服务右键菜单等非键盘原生 cut。
+    if policy.text_editing && is_text_cut_gesture(key, mods) {
+        return KeydownGate {
+            prevent_default: true,
+            forward: true,
+        };
+    }
+
+    // 其余 A/C/V/Backspace/Delete 继续保留浏览器原生动作：Ctrl+V 依赖
+    // paste 事件同步剪贴板，Ctrl+C 依赖原生 copy，Ctrl+A 依赖原生全选。
+    // 未实现的 Ctrl+Backspace/Delete 也仍保留系统原生按词删除。
     if policy.text_editing && is_text_editing_gesture(key, mods) {
         return KeydownGate {
             prevent_default: false,
@@ -444,10 +470,16 @@ fn is_text_editing_gesture(key: Key, mods: Modifiers) -> bool {
     }
     matches!(
         key,
-        Key::Char('a' | 'A' | 'c' | 'C' | 'v' | 'V' | 'x' | 'X' | 'z' | 'Z' | 'y' | 'Y')
-            | Key::Backspace
-            | Key::Delete
+        Key::Char('a' | 'A' | 'c' | 'C' | 'v' | 'V') | Key::Backspace | Key::Delete
     )
+}
+
+fn is_text_cut_gesture(key: Key, mods: Modifiers) -> bool {
+    mods.ctrl && matches!(key, Key::Char('x' | 'X'))
+}
+
+fn is_text_history_gesture(key: Key, mods: Modifiers) -> bool {
+    mods.ctrl && matches!(key, Key::Char('z' | 'Z' | 'y' | 'Y'))
 }
 
 /// `compositionend` 已经提交过 `committed` 时，紧随的 `input` 是否应丢弃。
@@ -1247,14 +1279,33 @@ mod tests {
             Key::Char('a'),
             Key::Char('c'),
             Key::Char('v'),
-            Key::Char('x'),
-            Key::Char('z'),
-            Key::Char('y'),
             Key::Backspace,
             Key::Delete,
         ] {
             for event in [key_event(key, ctrl_mods()), repeat_event(key, ctrl_mods())] {
                 assert_gate(&event, &shortcuts, editing, false, true);
+            }
+        }
+        for event in [
+            key_event(Key::Char('x'), ctrl_mods()),
+            repeat_event(Key::Char('x'), ctrl_mods()),
+        ] {
+            assert_gate(&event, &shortcuts, editing, true, true);
+        }
+
+        let ctrl_shift_mods = mods_from_event(true, true, false, false);
+        let meta_mods = mods_from_event(false, false, false, true);
+        let meta_shift_mods = mods_from_event(false, true, false, true);
+        for key in [
+            Key::Char('z'),
+            Key::Char('Z'),
+            Key::Char('y'),
+            Key::Char('Y'),
+        ] {
+            for modifiers in [ctrl_mods(), ctrl_shift_mods, meta_mods, meta_shift_mods] {
+                for event in [key_event(key, modifiers), repeat_event(key, modifiers)] {
+                    assert_gate(&event, &shortcuts, editing, true, true);
+                }
             }
         }
 
@@ -1265,6 +1316,67 @@ mod tests {
             repeat_event(Key::Char('s'), ctrl_mods()),
         ] {
             assert_gate(&event, &[save_shortcut()], editing, true, true);
+        }
+    }
+
+    #[test]
+    fn text_history_gestures_prevent_native_undo_and_still_forward() {
+        let editing = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+            ..KeyDefaultPolicy::default()
+        };
+        let ctrl_shift_mods = mods_from_event(true, true, false, false);
+        let meta_mods = mods_from_event(false, false, false, true);
+        let meta_shift_mods = mods_from_event(false, true, false, true);
+        for key in [
+            Key::Char('z'),
+            Key::Char('Z'),
+            Key::Char('y'),
+            Key::Char('Y'),
+        ] {
+            for modifiers in [ctrl_mods(), ctrl_shift_mods, meta_mods, meta_shift_mods] {
+                for event in [key_event(key, modifiers), repeat_event(key, modifiers)] {
+                    assert_gate(&event, &[], editing, true, true);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_history_text_editing_gestures_keep_native_defaults() {
+        let editing = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+            ..KeyDefaultPolicy::default()
+        };
+        for key in [
+            Key::Char('a'),
+            Key::Char('c'),
+            Key::Char('v'),
+            Key::Backspace,
+            Key::Delete,
+        ] {
+            for event in [key_event(key, ctrl_mods()), repeat_event(key, ctrl_mods())] {
+                assert_gate(&event, &[], editing, false, true);
+            }
+        }
+    }
+
+    #[test]
+    fn text_cut_gesture_prevents_native_cut_and_still_forwards() {
+        let editing = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+            ..KeyDefaultPolicy::default()
+        };
+        let meta_mods = mods_from_event(false, false, false, true);
+        for key in [Key::Char('x'), Key::Char('X')] {
+            for modifiers in [ctrl_mods(), meta_mods] {
+                for event in [key_event(key, modifiers), repeat_event(key, modifiers)] {
+                    assert_gate(&event, &[], editing, true, true);
+                }
+            }
         }
     }
 

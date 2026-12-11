@@ -851,6 +851,11 @@ try {
         $cutValue = [string]$probe.cutValue
         $cutClipboardValue = [string]$probe.cutClipboardValue
         $pasteAfterCutValue = [string]$probe.pasteAfterCutValue
+        $batchPasteValue = [string]$probe.batchPasteValue
+        $batchPasteUndoValue = [string]$probe.batchPasteUndoValue
+        $batchPasteRedoValue = [string]$probe.batchPasteRedoValue
+        $batchCopyClipboard = [string]$probe.batchCopyClipboard
+        $batchCopyUndoValue = [string]$probe.batchCopyUndoValue
         $clipboardOut = [string]$probe.clipboardOut
         $externalPasted = [string]$probe.externalPasted
         $clipboardIn = [string]$probe.clipboardIn
@@ -859,11 +864,14 @@ try {
         $spaceLastCommand = [string]$probe.spaceLastCommand
         Write-Output ("[web-smoke] 交互实测 focused=$focused initial=$initialValue " +
             "typed=$typedValue restored=$restoredValue")
-        Write-Output ("[web-smoke] 文本编辑双路径 Q=$qTypedValue " +
+        Write-Output ("[web-smoke] 文本编辑链路 Q=$qTypedValue " +
             "undoQ=$undoQValue redoQ=$redoQValue backspace=$backspaceQValue " +
             "replace=$selectAllReplaceValue undoReplace=$selectAllReplaceUndoValue " +
             "cut='$cutValue' cutClipboard=$cutClipboardValue " +
             "pasteAfterCut=$pasteAfterCutValue")
+        Write-Output ("[web-smoke] 同帧批处理 paste=$batchPasteValue " +
+            "undoPaste=$batchPasteUndoValue redoPaste=$batchPasteRedoValue " +
+            "copyClipboard=$batchCopyClipboard undoCopy=$batchCopyUndoValue")
         Write-Output ("[web-smoke] 真实 Ctrl+C/V 实测 copied=$clipboardOut " +
             "external=$externalPasted clipboardIn=$clipboardIn")
         Write-Output ("[web-smoke] Meta/Space 实测 meta=$metaClipboard " +
@@ -910,6 +918,26 @@ try {
         } elseif ($null -eq $probe.pasteAfterCutValue -or
             $pasteAfterCutValue -ne 'admin') {
             Write-Output "[web-smoke] FAIL: Ctrl+X 后 Ctrl+V 应精确恢复 admin，实际 $pasteAfterCutValue"
+            $fail++
+        } elseif ($null -eq $probe.batchPasteValue -or
+            $batchPasteValue -ne 'adminQRACED') {
+            Write-Output "[web-smoke] FAIL: 同帧 Q+Ctrl+V 应为 adminQRACED，实际 $batchPasteValue"
+            $fail++
+        } elseif ($null -eq $probe.batchPasteUndoValue -or
+            $batchPasteUndoValue -ne 'adminQ') {
+            Write-Output "[web-smoke] FAIL: 同帧粘贴后 Ctrl+Z 应为 adminQ，实际 $batchPasteUndoValue"
+            $fail++
+        } elseif ($null -eq $probe.batchPasteRedoValue -or
+            $batchPasteRedoValue -ne 'adminQRACED') {
+            Write-Output "[web-smoke] FAIL: 同帧粘贴后 Ctrl+Y 应为 adminQRACED，实际 $batchPasteRedoValue"
+            $fail++
+        } elseif ($null -eq $probe.batchCopyClipboard -or
+            $batchCopyClipboard -ne 'adminQ') {
+            Write-Output "[web-smoke] FAIL: 同帧 Q+Ctrl+C 剪贴板应为 adminQ，实际 $batchCopyClipboard"
+            $fail++
+        } elseif ($null -eq $probe.batchCopyUndoValue -or
+            $batchCopyUndoValue -ne 'admin') {
+            Write-Output "[web-smoke] FAIL: 同帧复制后 Ctrl+Z 应为 admin，实际 $batchCopyUndoValue"
             $fail++
         } elseif ($clipboardOut -ne 'admin' -or $externalPasted -ne 'admin') {
             Write-Output ("[web-smoke] FAIL: Y901 Ctrl+C 未写入系统剪贴板" +
@@ -1258,6 +1286,8 @@ try {
         $replacedText = [string]$probe.replacedText
         $replacedCursor = [int]$probe.replacedCursor
         $replacedExpectedCursor = [int]$probe.replacedExpectedCursor
+        $cdpInsertControl = $probe.cdpInsertControl
+        $rawReplacementProxy = $probe.rawReplacementProxy
         $replacedProxy = $probe.replacedProxy
         $replacedAx = $probe.replacedAx
         $replacedMirrorAx = $probe.replacedMirrorAx
@@ -1286,6 +1316,10 @@ try {
             "mirrorAx=$([string]$initialMirrorAx.role)/$([string]$initialMirrorAx.name)/" +
             "multiline=$([string]$initialMirrorAx.multiline)/readonly=$([string]$initialMirrorAx.properties.readonly) " +
             "composing='$([string]$composingProxy.value)' " +
+            "cdpInsertSelection=$([bool]$cdpInsertControl.retainedSelection)/" +
+            "$([bool]$cdpInsertControl.collapsedAtEnd) " +
+            "rawReplacement=$([int]$rawReplacementProxy.selectionStart)/" +
+            "$([int]$rawReplacementProxy.selectionEnd) " +
             "after active=$([string]$afterDom.activeId),textareaHidden=$([string]$afterDom.textareaHidden) " +
             "back active=$([string]$backDom.activeId),inputHidden=$([string]$backDom.inputHidden)")
 
