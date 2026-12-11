@@ -335,12 +335,15 @@ Web 焦点代理解析 `aria-activedescendant`，在焦点节点的子树内找�
   `y901-a11y-left-*`，IDREF 只在本容器内解析；
 - 每个实例独立持有事件队列、UI 树、rAF、IME、ARIA 镜像、Fullscreen 异步错误槽；
   浏览器剪贴板是 document 级共享资源；
-- 按实例探针：`y901_tree_probe_for` / `y901_text_input_probe_for` /
-  `y901_event_probe_for` / `y901_renderer_probe_for` /
+- 按实例探针：`y901_text_input_probe_for` / `y901_event_probe_for` /
+  `y901_renderer_probe_for` /
   `y901_fullscreen_probe_for` / `y901_set_fullscreen_for` /
   `y901_font_loaded_for` / `y901_font_fallback_loaded`（默认实例） /
   `y901_font_fallback_loaded_for`（按实例）；开发者 action 诊断入口为
   `y901_tree_action_for(instance_id, node_id, action_name, args_json)`；
+- `y901_tree_probe*` / `y901_tree_action_for` / `y901_debug_*` 属于
+  `devtools` feature，只存在于测试/调试构建。发布构建默认不导出这些入口，
+  `scripts/web-build.ps1 -Profile release` 会硬断言它们不存在。
 - 生命周期：`y901_dispose_instance(id)` 只拆一个实例并保留 canvas；
   `y901_dispose()` 拆当前页面全部实例。拆到最后一个实例时才重置剪贴板缓存。
 
@@ -514,8 +517,10 @@ face 被重复 push。
 `MyFontEngine`，再按加载顺序重新 push 全部已缓存回退。主字体与回退共用同一套
 `set_font` / 清布局缓存 / 重排 / 全量失效流程，避免布局与绘制度量分叉。
 
-Text 2.0 的 shaping 验收包用 `pwsh scripts/web-build.ps1 -Profile release -Shaping`
-生成到 `www/pkg-shaping`；默认 `www/pkg` 不携带 `shaping` feature。构建脚本会尊重
+Text 2.0 的 shaping 验收包用
+`pwsh scripts/web-build.ps1 -Profile release -Shaping -DevTools` 生成到
+`www/pkg-shaping`；`www/shaped.html` 依赖语义树调试导出，所以验收包必须同时开
+`devtools`。默认 `www/pkg` 不携带 `shaping` feature。构建脚本会尊重
 `CARGO_TARGET_DIR`，多代理或 CI 可用独立 target 目录隔离构建缓存。
 
 发布级体积门禁有两套**不可混用**的口径：
@@ -525,18 +530,25 @@ Text 2.0 的 shaping 验收包用 `pwsh scripts/web-build.ps1 -Profile release -
   `baseline` 检查；
 - **用户下载的 wasm-bindgen bundle**：`www/pkg*` 下的 `y901_shell_bg.wasm`，由
   `scripts/check-wasm-budgets.ps1` 按 `bundle_budget_default` / `bundle_budget_a11y` /
-  `bundle_budget_shaping` / `bundle_budget_webgl` 分别检查。只有
+  `bundle_budget_shaping` / `bundle_budget_webgl` 分别检查。参考应用的
+  `examples/workbench/web/pkg-release/y901_workbench_bg.wasm` 使用同一脚本的
+  `bundle_budget_workbench`，不能与主应用四个 bundle 共用预算。只有
   `scripts/web-build.ps1 -Profile release` 会在构建结束自动调用该检查并硬失败；
   默认 `dev` 仅供本地调试，会报告实际大小并打印 `SKIP_RELEASE_BUDGET` 警告，
   不套用 release 预算，因此不能作为发布证据。CI 的 `wasm-shaping-bundle` job
-  使用 release 路径，并另外独立复查 `default,shaping`，避免只在构建脚本内部
+  使用 release 路径，并另外独立复查 `default,a11y,shaping,webgl`，避免只在构建脚本内部
   打印而无声通过。`web-smoke.ps1` 在构建 `www/pkg-webgl` 后也会强制检查
   `webgl` 预算；release bindgen 统一加 `--remove-name-section` /
   `--remove-producers-section`（dev 保留 name 段），2026-12-07 WebGL 从
   1,306,673 B 降到 **1,133,002 B**，预算 **1,245,184 B**；默认 `www/pkg`
   同轮 1,213,275 → **1,058,993 B**。
-  `check-wasm-budgets.ps1 -SelfTest` 覆盖解析与零/负/超限/精确边界，gate 每次
-  都跑这一步。
+  `scripts/workbench-web-build.ps1` 使用 Workbench 自己的 `Cargo.lock`、
+  release + `a11y` 和相同的 name/producers strip，再调用
+  `check-wasm-budgets.ps1 -RequiredBundle workbench`。2026-12-09 初次实测
+  1,413,367 B；本轮收紧 devtools probe/export 隔离后为
+  **1,405,074 / 1,835,008 B**。CI 的 `wasm-shaping-bundle` job 与
+  `gate.ps1 -ReleaseEvidence` 都会执行该检查。`check-wasm-budgets.ps1 -SelfTest`
+  覆盖解析、已知 artifact 与零/负/超限/精确边界，gate 每次都跑这一步。
 
 `www/fonts/` 按仓库规则不入库。跑 `pwsh scripts/web-shaping-smoke.ps1` 前，需要把
 主字体放到 `www/fonts/default.ttf`，并从
@@ -682,13 +694,20 @@ Web 端是给框架开发者用的，不只是验收截图。`www/debug.html` �
 完整构建、smoke 与常见故障见 [`runbooks/web.md`](runbooks/web.md)。
 
 ```powershell
-pwsh -NoProfile -File scripts/web-build.ps1 -Profile release
+# 调试页与树/action 探针需要 devtools；该产物不能作为发布包。
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -DevTools
 python -m http.server 8080 --directory www
 # 浏览器打开 http://127.0.0.1:8080/debug.html
+
+# 发布构建：默认不包含 y901_tree_probe* / y901_debug_*，并执行体积预算。
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile release
 ```
 
+`devtools` 是开发诊断面的唯一开关：原生 `DebugProbe` 与 Web 调试导出都由它控制。
+普通业务页面不应依赖调试导出；需要自动化探针时请单独构建测试包。
+
 页面固定挂载 runtime `dev` / canvas `dev-canvas`，默认开启按需阶段统计，并提供
-刷新、复制 / 下载 JSON、关闭统计、销毁并重挂载按钮。语义树检查器按需加载
+刷新、复制 / 下载脱敏诊断包、关闭统计、销毁并重挂载按钮。语义树检查器按需加载
 完整节点树（`y901_tree_probe_for(id)` → `UiTree::snapshot_json()`），并为每个
 节点生成显式标签：`id:` / `role:` / `action:` / `state:` / `prop:` / `flag:`，
 以及 `@focused` / `@disabled`。过滤框支持空格分隔 AND、`#id`、`role:button`、
@@ -701,6 +720,7 @@ JSON 参数框与最近一次派发结果；无参 action 直接点按钮，带�
 
 ```js
 const s = JSON.parse(y901_debug_snapshot_for('dev'));
+const b = JSON.parse(y901_debug_bundle_for('dev')); // 脱敏诊断包
 console.log(s.debug.lastFrame, s.debug.renderStats);
 y901_debug_set_enabled_for('dev', false); // 恢复零采样开销
 y901_debug_runtimes();                    // 当前页面全部 runtime/canvas 映射
@@ -728,7 +748,7 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 | `debug.input` | 自启动以来 DOM 监听器成功排入 `RawEvent` 队列的累计计数 |
 | `debug.ticks` / `tickPeriodMs` / `tickElapsedMs` | 已广播 Tick 次数、最近节拍与距下次心跳的累计毫秒；有订阅者时应为 16ms 并持续推进 |
 | `debug.renderStats` | 最近一帧 `RenderStats`：阶段耗时、脏区 / 像素 / 实例 / 批次计数、三态不可用原因 |
-| `debug.profile` | 统计开启时的帧时分布，与原生 `Y901_PROFILE_JSON` 同 schema：`p50_us` / `p95_us` / `p99_us` / `max_us`、`max_frame`；关闭统计为 `null`。`max_frame.present_stage` 在 Web 上是 `canvas_blit` |
+| `debug.profile` | 统计开启时的帧工作耗时分布，与原生 `Y901_PROFILE_JSON` 同 schema。`p50_us` / `p95_us` / `p99_us` 来自最近 4096 个样本，`window_frames` 是累计/报告窗口帧数，不是样本环大小。`long_frame_threshold_us` 固定为 `16700`，`long_frames` / `long_frame_ratio_ppm` 统计当前样本环中的长帧；空窗口时 `long_frames`、`long_frame_ratio_ppm`、分位数与 `max_us`、`max_frame` 均为 `null`。`max_frame` 含 `total_frame`、`present_stage` / `present_stage_us`、`slowest_stage` / `slowest_stage_us`；没有可分离阶段时 `slowest_stage=null` 并带 `slowest_stage.unavailable`，不伪造 0。Web 的 `present_stage` 是 `canvas_blit`；关闭统计时 `debug.profile` 为 `null`。超过 4096 帧后 `max_frame` 可能来自已淘汰旧帧，不能与当前环分位数视为同一窗口 |
 | `renderer.atlasPressureSchemaVersion` / `atlasPressureLimits` | 128×128 图集压力回归的 schema 版本（当前 `3`）与参考阈值；与 `ATLAS_PRESSURE_JSON.limits` 同一来源，不是运行时自适应上限 |
 | `hostEvents` | 演示 Host 实际收到的事件、命令、文件拖放，以及最近 64 条低频事件 / 命令轨迹（外部 Host 不会自动填这一组） |
 | `fullscreen` | Fullscreen 支持、当前状态与异步拒绝原因 |
@@ -737,6 +757,17 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 `y901Dev.tree()` **不在** `schemaVersion=1` 快照内：它每次调用都按需返回
 `y901_tree_probe_for(id)` 的完整语义树，页面检查器与 Console 共用这份原始 JSON；
 自动刷新只读统一快照，不会每 500ms 重新序列化大树。
+
+**脱敏诊断包（`devtools`）**：`y901_debug_bundle()` / `y901_debug_bundle_for(id)`
+与桌面 `DebugProbe::bundle_json` 使用同一 allowlist 和根字段：
+`schemaVersion`、`generator`、`app`、`snapshot`、`privacy`、`frame`、`debug`、
+`tree`、`renderStats`、`actionTrace`。Web 适配只把 `debug.lastFrame` /
+`debug.renderStats` 映射到根级；`tree.actionTrace` 仍按安全字段提升到根级。
+`privacy` 中 `textIncluded`、`clipboardIncluded`、`imeTextIncluded`、
+`filePathsIncluded` 固定为 `false`，`inputTextRecorded` 由诊断构建如实标记为
+`false`；未知字段、错误自由文本、action 参数和输入正文不会进入包。页面
+“复制脱敏包 / 下载脱敏包”按钮调用该
+入口；原始 `y901_debug_snapshot_for` 快照仍只用于页内检查，不应作为上报包。
 
 `y901Dev.queryTree(query)` 接受字符串、对象或谓词；对象支持 id / role / label /
 value / focused / disabled / action / state / prop / tag 字段，谓词可直接检查原始
@@ -890,8 +921,27 @@ wasm32-unknown-unknown`。Web 入口不调用 `run_session`，而是复用主工
 > （回退路径使用 `wasm-pack --dev`），当前
 > `examples/workbench/web/pkg/y901_workbench_bg.wasm` 约 4.6 MB；该目录被
 > `.gitignore` 忽略，且脚本不调用 `check-wasm-budgets.ps1`。因此 4.6 MB 只能
-> 作为调试产物记录，**不是发布体积超预算证据**。发布体积仍只看
-> `www/pkg*` 的 release bundle 检查。
+> 作为调试产物记录，**不是发布体积超预算证据**。Workbench 的发布体积由
+> `scripts/workbench-web-build.ps1` 单独构建 `web/pkg-release`（release +
+> `a11y`、workbench lock 匹配的 wasm-bindgen、去掉 name/producers 段），并按
+> `bundle_budget_workbench` 硬门禁；2026-12-09 初次实测 1,413,367 B，
+> 本轮收紧 probe/export 隔离后为 **1,405,074 / 1,835,008 B**。
+> 该检查已接入 CI 的 `wasm-shaping-bundle` job 和 `gate.ps1 -ReleaseEvidence`。
+> 2026-12-10 又在同一 `web/pkg-release` 上补了真实 Chrome release smoke：
+> `index.html?profile=release` 的五个核心 ARIA DOM 节点、canvas 像素、单窗口工具栏
+> 不存在、Ctrl+K 打开/关闭/焦点归还全部通过；探针只读 DOM，不调用
+> `y901_tree_probe*` / `y901_debug_*` / renderer probe，并反向断言这些 devtools
+> 导出与页面调试桥不存在。CI 已接入
+> `scripts/workbench-web-smoke.ps1 -Profile release -SkipBuild`，静态守卫锁定该口径。
+> 本地 `gate.ps1 -WebSmoke -ReleaseEvidence` 会在 release 构建后复用同一产物执行
+> smoke，日志写到 `target/workbench-web-release-smoke.log`；PrePublish readiness
+> 要求 gate 明示该步 PASS。
+> 原生 Safari 另由 `.github/workflows/safari.yml` 在 `macos-15-intel` 上通过
+> Apple `safaridriver` 执行 `scripts/web-safari-smoke.mjs`，检查 release ARIA、
+> canvas、Ctrl+K 与焦点归还；该入口没有 SKIP。2026-12-10 仅完成探针
+> `--self-test`，尚未取得 macOS CI 证据，不能写成 Safari 已通过。
+> 体积证据 [wasm-budget-workbench-2026-12-09.log](evidence/wasm-budget-workbench-2026-12-09.log)；
+> 交互证据 [workbench-web-release-smoke-2026-12-10.log](evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)。
 
 ## 5. 测试与验证策略
 

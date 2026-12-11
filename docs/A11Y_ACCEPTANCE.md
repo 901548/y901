@@ -1,5 +1,46 @@
 # Y901 无障碍验收清单
 
+> **2026-12-10 更新：当前 0.14 工作树 Win32/UIA smoke 9/9 PASS。**
+> `scripts/a11y-smoke.ps1` 在真实交互桌面上依次跑完 9 个原生弹层用例，
+> 覆盖 UIA 独立根、动作回派、弹层局部 bounds、三层 z-order、焦点/IME 路由、
+> 外部销毁重建与整栈回退；证据
+> [`evidence/a11y-smoke-2026-12-10.log`](evidence/a11y-smoke-2026-12-10.log)。
+>
+> 2026-12-10 解锁后已重跑真实 NVDA 音频/ASR 并得到功能层 **PASS**：交互桌面预检为
+> `Default`、无 `LockApp`/`LogonUI`；真实 NVDA 2026.2 驱动 36 个 UIA 后代，
+> 默认 Realtek 扬声器回环 118 s（48 kHz / 双声道，peak≈0.971、RMS≈0.047、
+> `non_silent=True`），Whisper `large-v3-turbo` 在 CUDA/float16 下识别为中文
+> （probability=1，17 段），末行 `NVDA_AUDIO_SMOKE_OK`。证据
+> [`evidence/cross-platform/a11y-nvda-audio-windows-2026-12-10.log`](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-10.log)。
+> 但该归档产生于 provenance 加固前，缺少 `HEAD`、`WORKTREE_DIRTY`、
+> `SCRIPT_SHA256`、`NVDA_SHA256`、`DEMO_SHA256` 与 WAV `sha256`；当前证据还
+> 必须写入 `SCRIPT_PATH`、`NVDA_PATH`、`DEMO_PATH`，严格
+> `check-release-readiness.ps1` 会对这些路径指向的实际文件重新计算 SHA-256 并
+> 与日志逐项比对，同时要求 `wav=` 指向的本机 WAV 真实存在且 SHA-256 匹配。
+> 必须在干净工作树重跑并生成新日志/WAV 后，才能勾选发布项，不能手工补旧文件。
+> 此前锁屏运行留下的
+> `NVDA_AUDIO_SMOKE_FAILED` 记录已被本次通过日志覆盖；这仍是机器语音/ASR
+> 证据，不是人耳对重音、停顿与自然度的主观验收。
+>
+> 已新增共享预检
+> [`scripts/interactive-desktop-preflight.ps1`](../scripts/interactive-desktop-preflight.ps1)：
+> 同会话发现 `LockApp`/`LogonUI`、`OpenInputDesktop` 失败或输入桌面不是
+> `Default` 时，音频与 Web 两个 NVDA 脚本会在构建、启动 NVDA、启动 Chrome
+> 或录音之前清理旧 PASS/WAV/ASR/证据 JSON，写入带 `HEAD`、脏树与脚本哈希的
+> `NVDA_AUDIO_SMOKE_SKIP` 证据，并以 0 退出；环境 SKIP 不会保留旧 PASS。
+> 后续复跑仍应使用
+> `powershell -NoProfile -File scripts/nvda-a11y-audio-smoke.ps1 -Asr` 并取得
+> 新的 `NVDA_AUDIO_SMOKE_OK`；发布级检查只接受当前干净树的新证据。
+>
+> Win32 微软拼音验收复用同一预检：锁屏、安全桌面、微软拼音 TIP 未安装或输入法
+> 未启用时，`scripts/win32-ime-acceptance.ps1` 会先清理旧日志/结果/截图，再写入
+> `win32-ime-skip.json`（含 `HEAD`、`WORKTREE_DIRTY`、脚本 SHA-256 与
+> `scriptPath`）并退出 0；成功结果还写入 `executablePath`，readiness 会重算
+> 两个实际文件的 SHA-256，缺失或不匹配均 FAIL。
+> 该文件只表示环境未执行；有效且绑定当前干净树的 SKIP 在
+> `check-release-readiness.ps1` 中显示为 **BLOCKED**，缺字段或 HEAD/脏树不符
+> 仍是 FAIL，绝不会当作 `WIN32_IME_SMOKE_OK` 通过。
+>
 > **2026-12-07 更新：Web 真实 NVDA 镜像路径双断言已通过。**
 >
 > `scripts/nvda-web-smoke.ps1 -Mirror` 在真实 NVDA 2026.2 + 真实非 headless
@@ -159,9 +200,15 @@ python -m pip install soundcard faster-whisper
 powershell -NoProfile -File scripts/nvda-a11y-audio-smoke.ps1 -Asr
 ```
 
+脚本启动前会检查真实交互桌面。锁屏或安全桌面下会先清理同名旧 PASS/WAV/ASR
+证据，再快速输出带 provenance 的 `SKIP[ENV]` 并退出 0；这不是读屏通过，
+必须先解锁桌面再复跑。
+
 脚本会把证据写到
 `docs/evidence/cross-platform/a11y-nvda-audio-<日期>.log`，WAV 留在
 `target/nvda-a11y-audio-smoke.wav`（不提交，避免把十几 MB 音频塞进仓库）。
+发布级 readiness 会读取日志里的 `wav=` 路径并核对实际文件 SHA-256；只在日志
+里写哈希、WAV 缺失或内容不符都不会通过。
 
 | # | 实测（NVDA 的真实 speech/音频） | 结论 |
 |---|---|---|
@@ -203,7 +250,8 @@ powershell -NoProfile -File scripts/nvda-web-smoke.ps1
 
 前置：
 
-- `www/pkg-a11y` 已由 `scripts/web-build.ps1 -A11y` 生成；
+- `www/pkg-a11y` 已由 `scripts/web-build.ps1 -A11y -DevTools` 生成
+  （`textarea.html` 的自动化探针需要 `devtools`）；
 - 本机安装 NVDA 与 Chrome（脚本也接受 Edge）；
 - 允许短暂打开一个可见 Chrome 窗口；测试结束会关闭仅使用专用 profile 的进程；
 - 脚本要求 NVDA debug 日志出现 `NVDA initialized`，并把 Chrome 强制带到前台。
@@ -474,7 +522,7 @@ cargo run -p y901-shell --features a11y --example a11y_demo
 于是"只在 feature 后 + 只在 unix + 验收脚本又不带"三条路都不经过它，
 属于最典型的"代码在、但没人编译"。
 
-当前 `linux-verify.sh` 共 15 步，其中与本验收直接相关的两步是：
+当前 `linux-verify.sh` 共 16 步，其中与本验收直接相关的两步是：
 
 ```bash
 run A11Y_ATSPI       cargo test  -p y901-a11y --features unix-atspi   # 历史口径：59 个单测 + 1 doctest；当前数量以 linux-numbers.txt / 日志为准
@@ -483,7 +531,7 @@ run CHECK_X11_A11Y   cargo check -p y901-backend-x11 --features a11y --all-targe
 
 这两步证明的是：**树能构造、能推、映射正确、unix 分支能编译**。
 2026-12-01 的 Linux 11 步复验是历史口径；其中 `A11Y_ATSPI` 为 59 passed /
-0 failed + 1 doctest，不等同于当前 15 步脚本或当前候选的最终计数。
+0 failed + 1 doctest，不等同于当前 16 步脚本或当前候选的最终计数。
 它们**不能**证明 Orca 真的念得对 —— 那需要真实 D-Bus 会话 + 读屏器，仍是人工项
 （第 3 节清单里的 Linux 一列）。
 ## 8. Linux Orca 手工验收：可照着敲的步骤（2026-11-29 补）

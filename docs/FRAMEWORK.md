@@ -287,11 +287,17 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 工作区测试运行记录（2026-12-08 0.13.0 发布候选干净树，代码候选 `543cb2f`，
-`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`）为 2305 项通过、101 项忽略（269 个测试目标）。
-inventory 为 232 binaries / 2397 tests。<!-- counts-exempt -->
-Linux 2026-12-08 发布候选干净树证据（HEAD=cf800c0，WORKTREE_DIRTY=0）为 2230 项通过、44 项忽略
-（269 个测试目标，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，见 `docs/evidence/linux-numbers.txt` 与
+Windows 0.14 开发工作树测试快照（2026-12-11，NON-RELEASE）为
+2527 项通过、101 项忽略（271 个测试目标）；`--include-ignored` 实测
+`include_ignored=2628`。`numbers.txt` 绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，
+不能作为发布证据。inventory 为 233 binaries / 2619 tests。<!-- counts-exempt -->
+Linux 0.14 开发工作树测试快照（2026-12-11，`HEAD=717fddd`，`WORKTREE_DIRTY=187`，
+NON-RELEASE；Xvfb + llvmpipe 直接全量 workspace 测试）为 2445 项通过、48 项忽略<!-- counts-exempt -->
+（271 个测试目标）；`real_window` 76 passed / 2 ignored。2026-12-11 已跑
+`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，
+`SKIP_COUNT=0`。<!-- counts-exempt -->
+Linux 2026-12-08 发布候选干净树证据（HEAD=cf800c0，WORKTREE_DIRTY=0）为 2230 项通过、44 项忽略<!-- counts-exempt -->
+（269 个测试目标，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，见 `docs/evidence/linux-numbers.txt` 与<!-- counts-exempt -->
 `docs/evidence/cross-platform/linux-verify-2026-12-08.log`）；M3 干净树 894507f 的
 2204/44/269 是历史快照。
 M4 参考应用另在 Linux Xvfb 上启动三个真实 X11 窗口，并通过 Workbench Web smoke 与完整
@@ -1228,15 +1234,29 @@ let table = Table::new("tasks")
 打开、挂起打开/关闭或待吸收弹层值时订阅 Tick，静止组件不会让窗口永久
 按 16ms 心跳。
 
-已知边界（0.13 当前）：
+已知边界与当前语义：
 
 - `ToastQueue` 的命中矩形是可见卡片并集，卡片之间的空隙仍落在包围盒内；
   精确逐卡片穿透需要框架提供多命中矩形或真实子节点。
-- 程序化 `Table::commit_cell_edit()` 没有 `EventCtx`，不会发命令；键盘/IME
-  提交路径会发。Tab 提交后只移动活动格，不自动进入下一格编辑。
-- 过滤后 Tab 焦点恢复已修复；双击进入编辑已实现（400ms 同格推断，不读取系统
-  双击间隔，也不按字符定位）。
-- 窄列中的校验错误文字可能被裁剪，输入本身不会丢失。
+- `Table::commit_cell_edit_with_command()` 会把 `edit_command` 放进待发送队列：
+  下一次事件派发自动发出，非事件循环调用方也可用
+  `Table::take_pending_commands()` 主动取走。`commit_cell_edit()` 保持无命令的
+  纯数据提交语义。程序化填充缓冲用 `Table::set_editing_text()`。
+- 编辑态 Tab/Shift+Tab 提交当前格后直接进入下一格/上一格编辑；最后一格提交后
+  退出编辑，把 Tab 交还框架焦点遍历。
+- 过滤后 Tab 焦点恢复已修复；双击进入编辑已实现（同格推断，不按字符定位）。
+  Win32 Runtime 读取 `GetDoubleClickTime`，X11 Runtime 读取 XSettings
+  `Net/DoubleClickTime`，并通过 `UiTree::set_double_click_window` 注入
+  `EventCtx`；`Table`、`TextInput` 与 `TextArea` 未显式覆盖时跟随平台值，
+  Web 或读取失败时回退 400ms。三者都可用 `double_click_window(Duration)` 显式覆盖，
+  `Duration::ZERO` 禁用双击进入编辑/选词。
+  桌面运行时只在窗口启动时读取一次系统值；运行中系统设置变化时，应用需再次调用
+  `set_double_click_window`。控件在下一次事件派发后采用新值，因此设置后立即读取
+  控件级 getter 仍可能看到旧值。控件显式值与树级值相等时按“最大间隔”包含边界。
+- 窄列中的校验错误文字不再硬裁切：空间不足时只画红色 `!`，完整说明仍由
+  `Table::edit_error()` 与无障碍描述提供。
+- 普通单元格与表头文字严格裁剪到各自列；超长内容不会跨列绘制，框架不自动
+  添加省略号。
 
 ### M4 参考应用：`examples/workbench` 与窗口会话
 
@@ -1270,6 +1290,9 @@ y901::create_runtime().run_session(initial_options, make)?;
 它当作公开 API 回归：`cargo test` / `clippy` / `fmt` 与 wasm32 `cargo check`
 都在独立 manifest 上执行；如果参考应用必须使用 `pub(crate)`、内部 crate 或
 测试钩子才能编译，说明公开契约还没有收口。
+`scripts/workbench-web-build.ps1` 另建 release + `a11y` 的
+`web/pkg-release`，按 `bundle_budget_workbench` 检查真实下载体积；debug smoke
+产物不能替代这条预算。
 
 组件质量线同样以参考应用为落点：新增产品组件至少要有键盘路径、语义、禁用态、
 主题/缩放行为、示例和可失败测试；只在画廊里“看起来能用”不算完成。

@@ -1,0 +1,73 @@
+{
+    "mode":  "win32-ime-acceptance",
+    "timestampUtc":  "2026-12-10T07:15:59.5202151Z",
+    "os":  "Windows 10 Home China 25H2 build 26200.9711",
+    "sessionId":  1,
+    "dpi":  120,
+    "ime":  {
+                "name":  "Microsoft Pinyin",
+                "clsid":  "{E7EA138E-69F8-11D7-A6EA-00065B844310}",
+                "version":  "10.0.26100.9278 (WinBuild.160101.0800)",
+                "tips":  [
+                             "0804:{E7EA138E-69F8-11D7-A6EA-00065B844310}{E7EA138F-69F8-11D7-A6EA-00065B844311}",
+                             "0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}"
+                         ]
+            },
+    "activation":  [
+                       true,
+                       true,
+                       {
+                           "Label":  "current",
+                           "Steps":  [
+
+                                     ]
+                       }
+                   ],
+    "checks":  {
+                   "candidateVisible":  true,
+                   "candidateBoundToTarget":  true,
+                   "candidateNearInput":  true,
+                   "preeditNotCommitted":  true,
+                   "focusSwitchClearedPreedit":  true,
+                   "focusRoundTripClean":  true,
+                   "compositionAfterRoundTrip":  true,
+                   "candidateFollowsCaret":  true,
+                   "selectAllReplacement":  true,
+                   "backspaceSingleCommit":  true
+               },
+    "values":  {
+                   "afterSwitch":  "",
+                   "afterSwitchB":  "",
+                   "afterReturn":  "",
+                   "afterReturnB":  "",
+                   "afterRoundTrip":  "世界",
+                   "final":  "你"
+               },
+    "candidate":  {
+                      "className":  "SoPY_Comp",
+                      "processId":  3976,
+                      "processName":  "ime_acceptance",
+                      "threadId":  40508,
+                      "ownerHwnd":  0,
+                      "targetProcessId":  3976,
+                      "targetThreadId":  40508,
+                      "boundToTarget":  true,
+                      "initial":  {
+                                      "left":  190,
+                                      "top":  425,
+                                      "right":  589,
+                                      "bottom":  521
+                                  },
+                      "moved":  {
+                                    "left":  230,
+                                    "top":  425,
+                                    "right":  629,
+                                    "bottom":  521
+                                },
+                      "deltaX":  40
+                  },
+    "screenshots":  {
+                        "preeditBytes":  26660,
+                        "committedBytes":  23268
+                    }
+}

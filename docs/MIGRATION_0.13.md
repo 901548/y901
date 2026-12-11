@@ -232,6 +232,9 @@ pub enum SessionEvent {
     OpenFailed { id: WindowId, error: String },
     Closed { id: WindowId, error: Option<String> },
     FocusFailed { id: WindowId, error: String },
+    // 0.14 新增
+    Ended { error: Option<String> },
+    CloseVetoed { id: WindowId },
 }
 
 impl SessionHandle {
@@ -242,6 +245,10 @@ impl SessionHandle {
     pub fn drain_events(&self) -> Vec<SessionEvent>;
 }
 ```
+
+`Ended` 与 `CloseVetoed` 是 0.14 API 变更。下游如果对 `SessionEvent` 做穷尽
+`match`，升级后必须新增这两个分支，否则会编译失败；不要用
+`_ => {}` 把新增的生命周期事件静默吞掉。
 
 `SessionHandle` 可克隆；克隆共享请求通道、id 分配器和事件队列。工厂类型为：
 
@@ -269,8 +276,9 @@ fn run_session(
   `SessionEvent::Opened`，失败看 `SessionEvent::OpenFailed`。`Opened` 表示窗口线程
   已接受，不承诺首帧已经呈现。
 - `close` 只提交请求；目标窗口的 `Host::on_close_request` 仍可否决。重复关闭同一
-  id 是幂等的。目标已关闭或不存在时不要假设会同步报错，最终以 `Closed` 事件或
-  会话返回为准。
+  id 不会额外报错，但会再次提交关闭请求并可能重复触发关闭/否决相关副作用；
+  它不是完整的幂等操作。目标已关闭或不存在时不要假设会同步报错，最终以
+  `Closed` 事件或会话返回为准。
 - `focus` 只提交焦点请求；目标不存在、控制通道已关闭或平台聚焦 API 失败会产生
   `SessionEvent::FocusFailed`。
 - `quit` 是向所有窗口发送关闭请求，不是强制终止；窗口仍可否决。会话进入退出后
@@ -279,8 +287,10 @@ fn run_session(
   共享。应用应只在一个协调点调用 `drain_events()`；多个窗口同时消费会让彼此漏事件。
 - 所有窗口关闭后 `run_session` 返回；某个窗口错误不会提前杀死其他窗口，错误会在
   最终 `Result` 中聚合。
-- `initial` 不能为空。空列表直接返回 `Ok(())`，不会产生可继续开窗的句柄；需要
-  启动时无窗口的模型必须等后续 API。
+- 0.13 的 Win32/X11 旧 `run_session` 中 `initial` 不能为空；空列表直接返回
+  `Ok(())`，不会产生可继续开窗的句柄。0.14 起需要空启动时使用
+  `PlatformRuntime::run_session_with_handle`，其回调必须同步提交 `open` 或
+  `quit`，不能等待 `Opened` / `OpenFailed` 事件。
 
 ### 5.3 平台差异
 

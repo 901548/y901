@@ -240,7 +240,8 @@ $profilePath = Join-Path $env:TEMP ("y901-template-chrome-" + [guid]::NewGuid().
 
 try {
     $templateBuildArgs = @(
-        'build', '--manifest-path', $manifest, '--release', '--target', 'wasm32-unknown-unknown'
+        'build', '--manifest-path', $manifest, '--release', '--target', 'wasm32-unknown-unknown',
+        '--features', 'devtools'
     ) + $cargoOffline
     Write-Output "==> cargo $($templateBuildArgs -join ' ')"
     # cargo 把进度写到 stderr；Windows PowerShell 5.1 在 Stop 下会把它当成

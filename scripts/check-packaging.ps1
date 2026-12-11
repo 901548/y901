@@ -41,11 +41,17 @@ $order = @(
 
 $tmp = Join-Path $root 'target\pkg-check'
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+# `cargo package` runs a verification build for each packaged tarball.  Keep
+# that build out of the workspace target: it otherwise writes unhashed rlibs
+# into target\debug\deps, and a later example can link a different copy of an
+# internal crate than the one used by the workspace.
+$previousTargetDir = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
 # 本机默认离线（依赖都在缓存里）；`cargo package` 仍需要解析索引，
 # 所以没网又没缓存时会失败 —— 那时加 -Online 或先 `cargo fetch`。
 if ($Online) { $pkgFlags = @() } else { $pkgFlags = @('--offline') }
 $failed = @()
 try {
+    $env:CARGO_TARGET_DIR = Join-Path $tmp 'target'
     for ($i = 0; $i -lt $order.Count; $i++) {
         $crate = $order[$i]
         # 给"在它之前"的 crate 打 patch（严格说只需它的传递依赖，超集也能用）。
@@ -64,7 +70,9 @@ try {
 
         # 显式拼参数数组再 splat：PowerShell 5.1 在"混合字面参数 + @变量"时会把
         # `--offline` 拆坏（实测报 `unexpected argument '-'`）。
-        $cargoArgs = @('package', '-p', $crate, '--allow-dirty', '--no-verify', '--config', $cfg) + $pkgFlags
+        # Do not use --no-verify: cargo package must compile the packaged
+        # tarball so broken re-exports/features fail here, not after publish.
+        $cargoArgs = @('package', '-p', $crate, '--allow-dirty', '--config', $cfg) + $pkgFlags
         $out = & cargo @cargoArgs 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0) {
             # 包体可能以 KiB/MiB 为单位；只匹配 KiB 会让大包统计列静默变成空白。
@@ -86,6 +94,12 @@ try {
     }
 }
 finally {
+    if ([string]::IsNullOrEmpty($previousTargetDir)) {
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:CARGO_TARGET_DIR = $previousTargetDir
+    }
     if (-not $KeepArtifacts) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
     Pop-Location
 }

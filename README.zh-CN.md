@@ -1,7 +1,10 @@
 # Y901（中文说明）
 
 [English README](https://github.com/901548/y901/blob/main/README.md) ·
+[0.14 开发计划](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) ·
+[0.13 → 0.14 迁移说明（开发中）](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
 [0.12 → 0.13 迁移说明](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
+[v0.14.0 发布说明（候选）](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
 [v0.13.1 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 [历史 ROADMAP](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)
 
@@ -11,21 +14,22 @@ Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型*
 
 ## 安装：只需要一个 crate
 
-> v0.13.1 已于 2026-12-08 发布到 crates.io；下面片段是当前 registry 用法。
+> v0.13.1 是当前 crates.io 上已发布版本（2026-12-08）；0.14.0 正在发布准备中，
+> 下面片段对应即将发布的 registry 用法。
 
 ```toml
 [dependencies]
-y901 = "0.13.1"
+y901 = "0.14.0"
 ```
 
 `y901` 是**单一入口**，默认只包含通用 GUI 能力。终端能力是显式可选扩展：
 
 ```toml
 # 方式 A：启用门面 feature（兼容旧名的别名：`extras`）
-y901 = { version = "0.13.1", features = ["terminal"] }
+y901 = { version = "0.14.0", features = ["terminal"] }
 
 # 方式 B：直接依赖扩展 crate
-y901-extras = "0.13.1"
+y901-extras = "0.14.0"
 ```
 
 默认 `y901` 依赖图中**没有** `y901-extras`、终端控件、VT 解析器、PTY、
@@ -67,12 +71,12 @@ fn main() -> Result<(), String> {
 
 | 类别 | 组件 |
 |---|---|
-| 基础输入 | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
+| 基础输入 | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` `NumberInput` `ComboBox` |
 | 表单组合 | `FormField`（标签 / 帮助 / 错误语义）+ `Form`（有序校验、错误汇总、首个无效字段聚焦）+ `DatePicker` |
 | 容器/布局 | `Flex`（含 `radius`/`border`）`Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
 | 数据展示 | `Table`（含可编辑单元格）`ListView` `TreeView` `Image` `RichText` `TextLabel` |
-| 反馈/状态 | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` `ToastQueue` |
-| 导航/浮层 | `CommandPalette` `Menu` `Dialog` `ContextMenu` `Tooltip` |
+| 反馈/状态 | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` `ToastQueue` `Badge` `Skeleton` |
+| 导航/浮层 | `CommandPalette` `Menu` `MenuBar` `Dialog` `ContextMenu` `Tooltip` `Popover` |
 
 ## 快速开始
 
@@ -93,11 +97,12 @@ cargo run -p y901-shell --example product_components  # M3：命令面板 + 通�
 cargo run -p y901-shell --example list_view       # 虚拟列表 + 多选 + 实时行过滤
 cargo run -p y901-shell --example alert           # 四种 Alert
 cargo run -p y901-shell --example form_field      # 字段布局 + 表单聚合校验
+cargo run -p y901-shell --example component_gallery  # MenuBar / SplitView / ScrollView / ContextMenu / Tooltip / RadioGroup
 cargo run --manifest-path examples/workbench/Cargo.toml  # 三窗口参考应用：run_session + 产品组件
 cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/Devanagari/emoji/bidi shaped 文本
 ```
 
-> 为什么画廊要 `-p y901-shell`：workspace 默认成员是单一入口 `y901`，而 25 个示例
+> 为什么画廊要 `-p y901-shell`：workspace 默认成员是单一入口 `y901`，而 30 个示例
 > 都在应用壳 crate 里（`crates/y901-shell/examples/`）。`cargo run --example static_page`
 > 不带 `-p` 只会找 `y901` 自己的 examples。
 
@@ -110,6 +115,8 @@ cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/
 - **浏览器诊断**：`www/debug.html` 提供树 / 渲染器 / 输入 / Host 的统一快照、
   有界 action trace、语义树查询与严格参数校验后的 action 派发。构建与排障见
   [Web runbook](https://github.com/901548/y901/blob/main/docs/runbooks/web.md)。
+  调试页必须用 `scripts/web-build.ps1 -Profile release -DevTools` 构建；生产
+  release 默认不导出 `y901_tree_probe*` / `y901_debug_*`。
 - **Web 无障碍**：启用 `a11y` feature 后发布隐藏 ARIA 镜像。自动 smoke 覆盖
   AX 角色 / 名字 / 值、IME 焦点代理与表单 live region freshness；专用表单页是
   `www/a11y-form.html`。真人读屏器验收仍是独立清单，见
@@ -140,7 +147,7 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 - **国际文字：shaped 控件路径部分可用，需显式开启**。默认构建仍是原来的 cell 管线
   （逐字符查 cmap 字形 + 等宽格排布）。`shaping` feature（默认关；门面写
-  `y901 = { version = "0.11", features = ["shaping"] }`）才加入 rustybuzz shaping、
+  `y901 = { version = "0.14.0", features = ["shaping"] }`）才加入 rustybuzz shaping、
   Unicode 双向文本（P2/P3 方向判定 + 视觉重排）、字素簇切分与平台回退字体链
   （Windows：Segoe UI/Tahoma/YaHei/SimSun/Nirmala；Linux：DejaVu/Noto 等）。
   `SoftBackend` / `GpuCanvas` 的 shaped 绘制、量宽与 `TextInput` / `TextArea`
@@ -221,23 +228,28 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 2305 passed / 0 failed / 101 ignored（269 个测试目标）
+cargo test --workspace                     # 2527 passed / 0 failed / 101 ignored（271 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
 
 > 上面 `cargo test` 那行的数字由 `scripts/sync-doc-numbers.ps1` 生成并校验，**不要手改**；
-> 当前值绑定 0.13.1 元数据热修的干净树证据（`numbers.txt` 记录 `HEAD=01b0003`、
-> `WORKTREE_DIRTY=0`；代码候选为 `01b0003`，Windows 严格门禁干净树 `7bbf409`）。
+> 当前值绑定 0.14 开发工作树（`numbers.txt` 记录 `HEAD=717fddd`、
+> `WORKTREE_DIRTY=187`），是 NON-RELEASE 验证数据，不是干净树发布门禁证据。
 > 0.13.1 已发布；12/12 crate、crates.io README、consumer 与 docs.rs 12/12 均已验证。
 
 ## 文档
 
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md)：5 分钟上手（英文）
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md)：平台分层与出范围声明（英文）
-- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：历史快照（2026-11-21）；当前计划见 [PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md)
-- [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md)：当前 0.13 开发计划（契约清债 / 性能门禁 / 桌面应用外壳 / 产品组件 / 参考应用）
+- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)：历史快照（2026-11-21）；当前计划见 [PLAN_0.14.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md)
+- [docs/PLAN_0.14.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md)：当前 0.14 开发计划（开发者工具 / 真实设备验证 / Web 发布门禁）
+- [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md)：已完成的 0.13 开发计划（归档）
+- [docs/COMPONENT_CATALOG.md](https://github.com/901548/y901/blob/main/docs/COMPONENT_CATALOG.md)：组件目录、示例与 feature 矩阵
+- [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md)：定时任务、状态栏、折叠分组与应用状态更新
+- [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md)：0.13 → 0.14 迁移说明（开发工作树，未发布）
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md)：0.12 → 0.13 迁移说明
+- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md)：0.14.0 发布说明（候选）
 - [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md)：0.13.1 元数据热修说明
 - [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md)：0.13.0 发布说明
 - [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：已完成的 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）

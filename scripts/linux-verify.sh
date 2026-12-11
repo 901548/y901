@@ -10,7 +10,8 @@
 #   SKIP_SLOW=1 scripts/linux-verify.sh             # 跳过 ui/widgets 全量（只跑 x11 专项）
 #   ALLOW_TEST_SKIP=1 scripts/linux-verify.sh       # 仅本地排查：允许 SKIP 标记
 #
-# 退出码：0 = 全部通过；1 = 有失败（会逐项打印 EXIT_*）。
+# 退出码：0 = 全部通过；1 = 有失败（会逐项打印 EXIT_*）；
+#         2 = 有失败或降级（INCOMPLETE；不能当作发布通过）。
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -49,6 +50,12 @@ CARGO_FLAGS="${CARGO_FLAGS:-}"
 case "$CARGO_FLAGS" in
     *--offline*) : ;;
     *) export Y901_ONLINE=1 ;;
+esac
+# 验证期间不允许 cargo 重写 Cargo.lock；否则测试前记录的 dirty=0 会和
+# 最终树不一致，Linux 证据就会绑定到错误的输入状态。
+case " $CARGO_FLAGS " in
+    *" --locked "*) : ;;
+    *) CARGO_FLAGS="$CARGO_FLAGS --locked" ;;
 esac
 SLOW="${SKIP_SLOW:-0}"
 FAILED=0
@@ -143,6 +150,12 @@ run GOLDEN cargo test -p y901-backend-x11 --test golden $CARGO_FLAGS
 if command -v xvfb-run >/dev/null 2>&1; then
     run REAL_WINDOW xvfb-run -a -s "-screen 0 1280x800x24" \
         cargo test -p y901-backend-x11 --test real_window $CARGO_FLAGS
+    # 真实会话建窗/关闭的宿主只有标了 #[ignore] 才会稳定跑；不能只把它放在
+    # 手工 Openbox 脚本里，否则 CI 会一直漏掉 Abort、close veto 汇总与
+    # 20 轮窗口生命周期这些只在真实 X server 上成立的回归。
+    run SESSION_IGNORED xvfb-run -a -s "-screen 0 1280x800x24" \
+        cargo test -p y901-backend-x11 --test session_runtime $CARGO_FLAGS -- \
+        --include-ignored --test-threads=1
     # 真实 X11 窗口 + SoftBackend shaped 文本：不能只测 render 层的纯函数。
     run SHAPED_X11 xvfb-run -a -s "-screen 0 1280x800x24" \
         cargo test -p y901-backend-x11 --features shaping --test shaped_x11 $CARGO_FLAGS
@@ -156,11 +169,12 @@ if command -v xvfb-run >/dev/null 2>&1; then
 else
     echo "[linux-verify] WARN: 没有 xvfb-run，跳过 real_window（结果不能算通过）"
     RESULTS+=("REAL_WINDOW=SKIP")
+    RESULTS+=("SESSION_IGNORED=SKIP")
     RESULTS+=("SHAPED_X11=SKIP")
     FAILED=1
 fi
 
-# 3b) clippy（Linux target）：Windows 门禁的 clippy 只 lint 宿主 target，
+# 3c) clippy（Linux target）：Windows 门禁的 clippy 只 lint 宿主 target，
 #     `#[cfg(unix)]` 代码在那边**根本不参与编译**，因此可以带着 lint 债长期存在。
 #     v0.2.3 实测就积了 6 条（redundant_guards / needless_return / never_loop /
 #     manual_div_ceil / manual_contains / double_ended_iterator_last），已全部修掉。
@@ -223,6 +237,11 @@ if [ "${SKIP_FULL:-0}" != "1" ]; then
             echo "[linux-verify] FAIL: FULL_WORKSPACE produced no observable test results (passed=$PASSED targets=$TARGETS)"
             FAILED=1
         else
+        POST_DIRTY=$(git status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')
+        if [ "$POST_DIRTY" != "$EVIDENCE_DIRTY" ]; then
+            echo "[linux-verify] FAIL: verification changed the worktree (before=$EVIDENCE_DIRTY after=$POST_DIRTY); refusing to write release evidence"
+            FAILED=1
+        else
         NUMBERS=docs/evidence/linux-numbers.txt
         mkdir -p "$(dirname "$NUMBERS")"
         {
@@ -243,6 +262,7 @@ if [ "${SKIP_FULL:-0}" != "1" ]; then
         } >"$NUMBERS"
         echo "[linux-verify] wrote $NUMBERS (passed=$PASSED ignored=$IGNORED targets=$TARGETS)"
         echo "[linux-verify] REMINDER: copy this file back to the Windows checkout and commit it."
+        fi
         fi
     fi
 else

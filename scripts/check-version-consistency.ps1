@@ -11,6 +11,7 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $failures = 0
+$expectedLockNames = [System.Collections.Generic.List[string]]::new()
 
 function Fail($msg) {
     Write-Host "[version] FAIL: $msg"
@@ -71,6 +72,8 @@ Get-ChildItem (Join-Path $root 'crates') -Directory | ForEach-Object {
 
     $pkg = [regex]::Match($t, '(?ms)^\[package\](.*?)(?:^\[|\z)')
     if ($pkg.Success) {
+        $pkgName = [regex]::Match($pkg.Groups[1].Value, '(?m)^\s*name\s*=\s*"([^"]+)"').Groups[1].Value
+        if ($pkgName) { $expectedLockNames.Add($pkgName) }
         $own = [regex]::Match($pkg.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"')
         if ($own.Success) {
             if ($own.Groups[1].Value -ne $version) {
@@ -94,19 +97,33 @@ if (-not (Test-Path $templateManifest)) {
     $templateText = [System.IO.File]::ReadAllText($templateManifest, $utf8)
     Test-InternalPathDeps -Text $templateText -Rel 'templates/y901-app/Cargo.toml'
 }
+$workbenchManifest = Join-Path $root 'examples\workbench\Cargo.toml'
+if (-not (Test-Path $workbenchManifest)) {
+    Fail 'examples/workbench/Cargo.toml: 参考应用 manifest 缺失'
+} else {
+    $workbenchText = [System.IO.File]::ReadAllText($workbenchManifest, $utf8)
+    Test-InternalPathDeps -Text $workbenchText -Rel 'examples/workbench/Cargo.toml'
+}
 
 # 4) Cargo.lock：所有 y901 / y901-* 包版本必须等于工作区版本
 $lockPath = Join-Path $root 'Cargo.lock'
 $lock = [System.IO.File]::ReadAllText($lockPath, $utf8)
 $count = 0
+$lockNames = @{}
 foreach ($pkg in [regex]::Matches($lock, '(?ms)\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"')) {
     $name = $pkg.Groups[1].Value
     $ver = $pkg.Groups[2].Value
     if ($name -eq 'y901' -or $name -like 'y901-*') {
         $count++
+        $lockNames[$name] = $true
         if ($ver -ne $version) {
             Fail "Cargo.lock: $name 版本 $ver 与工作区 $version 不一致"
         }
+    }
+}
+foreach ($name in $expectedLockNames) {
+    if (-not $lockNames.ContainsKey($name)) {
+        Fail "Cargo.lock: 缺少 workspace crate $name"
     }
 }
 Write-Host "[version] checked $count y901 packages in Cargo.lock"
@@ -130,6 +147,27 @@ if (-not (Test-Path $templateLockPath)) {
         }
     }
     Write-Host "[version] checked $templateCount y901 packages in template Cargo.lock"
+}
+
+# 6) Workbench 独立锁文件：所有 y901 包必须同版本
+$workbenchLockPath = Join-Path $root 'examples\workbench\Cargo.lock'
+if (-not (Test-Path $workbenchLockPath)) {
+    Fail 'examples/workbench/Cargo.lock: 参考应用锁文件缺失'
+} else {
+    $workbenchLock = [System.IO.File]::ReadAllText($workbenchLockPath, $utf8)
+    $workbenchCount = 0
+    foreach ($pkg in [regex]::Matches($workbenchLock, '(?ms)\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"')) {
+        $name = $pkg.Groups[1].Value
+        $ver = $pkg.Groups[2].Value
+        if ($name -eq 'y901-workbench') { continue }
+        if ($name -eq 'y901' -or $name -like 'y901-*') {
+            $workbenchCount++
+            if ($ver -ne $version) {
+                Fail "examples/workbench/Cargo.lock: $name 版本 $ver 与工作区 $version 不一致"
+            }
+        }
+    }
+    Write-Host "[version] checked $workbenchCount y901 packages in workbench Cargo.lock"
 }
 
 if ($failures -gt 0) {

@@ -1,0 +1,113 @@
+name: Safari Web
+
+# Native Safari release acceptance.
+#
+# Playwright WebKit is useful, but it is not Safari. This job runs Apple's
+# real safaridriver against the production Workbench bundle on a macOS Intel
+# image whose Safari 27.2 WebDriver session creation is known to work.
+# The Apple Silicon `macos-26` image is also viable; this Intel image is pinned
+# so a future Safari update cannot silently turn the gate into a SKIP.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: safari-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  safari-workbench:
+    name: Safari workbench release (native safaridriver)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify native Safari runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          if [ "$arch" != "x86_64" ]; then
+            echo "::error::expected macos-15-intel x86_64 runner, got $arch"
+            exit 1
+          fi
+          sw_vers
+          /usr/bin/safaridriver --version
+
+      - name: Install Rust 1.92 + wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen CLI 0.2.130
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+
+      - name: Enable Safari WebDriver
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo /usr/bin/safaridriver --enable
+          /usr/bin/safaridriver --version
+
+      - name: Build Workbench release bundle
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-safari-target
+        run: |
+          set -euo pipefail
+          cargo build \
+            --manifest-path examples/workbench/Cargo.toml \
+            --locked \
+            --release \
+            --target wasm32-unknown-unknown \
+            --features a11y
+          wasm-bindgen \
+            "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/y901_workbench.wasm" \
+            --target web \
+            --out-dir examples/workbench/web/pkg-release \
+            --no-typescript \
+            --remove-name-section \
+            --remove-producers-section
+
+      - name: Native Safari release smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/web-safari-smoke.mjs \
+            --start-driver \
+            --driver-command /usr/bin/safaridriver \
+            --commit "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output-dir target/web-safari
+
+      - name: Verify Safari evidence contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/check-safari-evidence.mjs \
+            --require-release \
+            --max-age-hours 24 \
+            --dir target/web-safari \
+            --expected-head "$GITHUB_SHA"
+
+      - name: Upload Safari evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: safari-web-evidence
+          path: |
+            target/web-safari/
+          if-no-files-found: warn

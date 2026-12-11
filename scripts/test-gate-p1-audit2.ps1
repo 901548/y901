@@ -113,6 +113,7 @@ Expect-Throws 'tests: missing graph is rejected' { Assert-TestRan 'none' $noTest
 Expect-Throws 'tests: zero-test target is rejected' { Assert-TestRan 'zero' $zeroTest }
 
 Import-Function $gate 'Get-GateOutcome'
+Import-Function $gate 'Get-GateNotReleasable'
 Import-Function $gate 'Test-CiGateExit2Allowed'
 Import-Function $gate 'Get-SkipMarkerSummary'
 Import-Function $gate 'Test-Wasm32TargetInstalled'
@@ -122,11 +123,22 @@ Import-Function $gate 'Get-TestBaselineMismatch'
 
 $wasm = Get-GateOutcome -NotReleasable @('SKIP WEB/WASM') -AuditStale $false -AuditCacheDays $null
 $gpu = Get-GateOutcome -NotReleasable @('SKIP GPU: 2 tests') -AuditStale $false -AuditCacheDays $null
+$softwareReasons = @(Get-GateNotReleasable `
+    -SkipTest $false `
+    -SkipAudit $false `
+    -GpuSkipped 2 `
+    -WasmSkipped $false `
+    -WebSmokeNonRelease 'SOFTWARE WEBGL: Web smoke non-release')
+$software = Get-GateOutcome -NotReleasable $softwareReasons -AuditStale $false -AuditCacheDays $null
 $stale = Get-GateOutcome -NotReleasable @() -AuditStale $true -AuditCacheDays $null
 $cached = Get-GateOutcome -NotReleasable @() -AuditStale $false -AuditCacheDays 2.0
 $ok = Get-GateOutcome -NotReleasable @() -AuditStale $false -AuditCacheDays $null
 Check 'gate: wasm skip exits 2' ([int]$wasm.ExitCode -eq 2) $wasm.Message
 Check 'CI verdict: GPU-only exit 2 passes' (Test-CiGateExit2Allowed -ExitCode 2 -Output $gpu.Message)
+Check 'CI verdict: GPU + explicit software-WebGL exit 2 passes' (
+    $software.Message -match 'SOFTWARE WEBGL: Web smoke non-release' -and
+    (Test-CiGateExit2Allowed -ExitCode 2 -Output $software.Message)
+) $software.Message
 Check 'CI verdict: web/wasm exit 2 fails' (-not (Test-CiGateExit2Allowed -ExitCode 2 -Output $wasm.Message))
 Check 'CI verdict: trailing mixed reasons fail' (-not (Test-CiGateExit2Allowed -ExitCode 2 -Output ($gpu.Message + '; SKIP ENV: 1')))
 Check 'CI verdict: trailing cargo output after GPU verdict fails' (
@@ -203,6 +215,7 @@ EXIT_CHECK_X11=0
 EXIT_CHECK_X11_SHAPING=0
 EXIT_GOLDEN=0
 EXIT_REAL_WINDOW=0
+EXIT_SESSION_IGNORED=0
 EXIT_SHAPED_X11=0
 EXIT_SHAPED_WIDGETS=0
 EXIT_CLIPPY_X11=0
@@ -244,6 +257,7 @@ EXIT_CHECK_X11=0
 EXIT_CHECK_X11_SHAPING=0
 EXIT_GOLDEN=0
 EXIT_REAL_WINDOW=0
+EXIT_SESSION_IGNORED=0
 EXIT_SHAPED_X11=0
 EXIT_SHAPED_WIDGETS=0
 EXIT_CLIPPY_X11=0
@@ -258,7 +272,7 @@ EXIT_FULL_WORKSPACE=0
 SKIP_COUNT=0
 LINUX VERIFY: OK
 '@
-$linuxMissingExit = $linuxOk -replace '(?m)^EXIT_STROKE=0\r?\n', ''
+$linuxMissingExit = $linuxOk -replace '(?m)^EXIT_SESSION_IGNORED=0\r?\n', ''
 $linuxDuplicateExit = $linuxOk -replace '(?m)^EXIT_GOLDEN=0$', "EXIT_GOLDEN=0`nEXIT_GOLDEN=0"
 Check 'Linux evidence: final OK accepted' ((Test-LinuxEvidenceText $linuxOk).Ok)
 Check 'Linux evidence: FAILED rejected' (-not (Test-LinuxEvidenceText $linuxFailed).Ok)

@@ -1,0 +1,665 @@
+[x11-openbox] repo=/mnt/f/Y901
+[x11-openbox] date_utc=2026-12-10T01:06:14Z
+[x11-openbox] head=717fddd dirty=135
+[x11-openbox] display=:99
+[x11-openbox] display_mode=xvfb
+[x11-openbox] wm_check=0x20000e
+[x11-openbox] openbox_version="3.6.1" source=_OB_VERSION(root)
+[x11-openbox] software_gl=1 llvmpipe=expected
+[x11-openbox] NOTE: Xvfb + Openbox + llvmpipe; not a physical desktop or physical GPU
+[x11-openbox] full X11 backend suite...
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling simd-adler32 v0.3.10
+   Compiling cfg-if v1.0.5
+   Compiling crc32fast v1.5.2
+   Compiling adler2 v2.0.1
+   Compiling autocfg v1.5.1
+   Compiling unicode-width v0.2.3
+   Compiling libc v0.2.191
+   Compiling syn v1.0.109
+   Compiling thiserror v1.0.69
+   Compiling web-time v1.1.0
+   Compiling bitflags v1.3.2
+   Compiling bitflags v2.13.2
+   Compiling pin-utils v0.1.1
+   Compiling unicode-bidi v0.3.18
+   Compiling ttf-parser v0.25.1
+   Compiling unicode-script v0.5.9
+   Compiling y901-core v0.13.1 (/mnt/f/Y901/crates/y901-core)
+   Compiling miniz_oxide v0.9.1
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling memoffset v0.7.1
+   Compiling y901-ui v0.13.1 (/mnt/f/Y901/crates/y901-ui)
+   Compiling flate2 v1.1.10
+   Compiling png v0.18.1
+   Compiling syn v2.0.119
+   Compiling y901-runtime v0.13.1 (/mnt/f/Y901/crates/y901-runtime)
+   Compiling y901-render v0.13.1 (/mnt/f/Y901/crates/y901-render)
+   Compiling nix v0.26.4
+   Compiling rustbus_derive v0.5.0
+   Compiling thiserror-impl v1.0.69
+   Compiling rustbus v0.19.3
+   Compiling y901-backend-x11 v0.13.1 (/mnt/f/Y901/crates/y901-backend-x11)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.02s
+     Running unittests src/lib.rs (/tmp/y901-target/debug/deps/y901_backend_x11-c0c0db114972b866)
+
+running 158 tests
+test conn::blocking_resume_tests::blocking_timeout_keeps_bytes_already_taken_from_rx ... ok
+test conn::blocking_resume_tests::blocking_timeout_then_eof_is_a_distinct_error ... ok
+test conn::blocking_resume_tests::poll_events_eof_during_reply_extra_is_an_error ... ok
+test conn::blocking_resume_tests::poll_events_finishes_partial_reply_extra_before_parsing_next_packet ... ok
+test conn::blocking_resume_tests::reply_event_reply_boundaries_are_respected ... ok
+test conn::blocking_resume_tests::reply_extra_split_across_arrivals_resumes_correctly ... ok
+test conn::blocking_resume_tests::try_next_packet_is_bounded_under_slow_drip ... ok
+test conn::blocking_resume_tests::try_next_packet_zero_wait_returns_immediately ... ok
+test conn::deadline_and_generic_event_tests::blocking_head_read_respects_total_deadline_under_slow_drip ... ok
+test conn::deadline_and_generic_event_tests::blocking_tail_read_respects_total_deadline_under_slow_drip ... ok
+test conn::deadline_and_generic_event_tests::generic_event_eof_during_extra_is_an_error ... ok
+test conn::deadline_and_generic_event_tests::generic_event_extra_is_drained_before_next_event ... ok
+test conn::deadline_and_generic_event_tests::generic_event_extra_split_does_not_leak_into_event ... ok
+test conn::deadline_and_generic_event_tests::generic_event_without_extra_is_readable ... ok
+test conn::deadline_and_generic_event_tests::poll_events_delivers_and_clears_pending_on_success ... ok
+test conn::deadline_and_generic_event_tests::poll_events_keeps_pending_events_when_it_errors ... ok
+test conn::deadline_and_generic_event_tests::put_image_rejects_a_row_wider_than_one_request ... ok
+test conn::deadline_and_generic_event_tests::read_packet_returns_generic_event_payload_for_future_support ... ok
+test conn::deadline_and_generic_event_tests::try_next_packet_deadline_covers_reply_extra_and_keeps_event_once ... ok
+test conn::property_paging_tests::any_property_type_accepts_consistent_pages ... ok
+test conn::property_paging_tests::any_property_type_rejects_type_change_on_later_page ... ok
+test conn::property_paging_tests::bytes_after_inconsistent_with_accumulated_length_is_rejected ... ok
+test conn::property_paging_tests::data_longer_than_probe_length_is_rejected ... ok
+test conn::property_paging_tests::delete_is_issued_once_after_all_data_is_read ... ok
+test conn::property_paging_tests::delete_not_effective_is_reported_honestly ... ok
+test conn::property_paging_tests::delete_page_type_change_is_reported ... ok
+test conn::property_paging_tests::delete_readback_mismatch_is_reported ... ok
+test conn::property_paging_tests::empty_page_while_bytes_remain_is_rejected ... ok
+test conn::property_paging_tests::empty_property_with_delete_issues_a_delete_page ... ok
+test conn::property_paging_tests::empty_property_without_delete_makes_one_call ... ok
+test conn::property_paging_tests::format_change_on_later_page_is_rejected ... ok
+test conn::property_paging_tests::oversized_property_is_rejected_before_reading_data ... ok
+test conn::property_paging_tests::page_cap_is_enforced ... ok
+test conn::property_paging_tests::partial_pages_with_delete_still_read_everything_then_delete ... ok
+test conn::property_paging_tests::probe_type_mismatch_is_rejected ... ok
+test conn::property_paging_tests::short_total_is_rejected_by_final_length_check ... ok
+test conn::property_paging_tests::two_pages_are_joined_and_offset_is_in_4_byte_units ... ok
+test conn::property_paging_tests::type_change_on_later_page_is_rejected ... ok
+test conn::read_path_tests::back_to_back_packets_are_delivered_in_order_without_duplicates ... ok
+test conn::read_path_tests::blocking_reply_read_consumes_buffered_partial_head ... ok
+test conn::read_path_tests::half_packet_then_rest_plus_next_full_packet ... ok
+test conn::read_path_tests::next_packet_timeout_keeps_partial_bytes ... ok
+test conn::read_path_tests::next_packet_zero_timeout_is_not_an_einval ... ok
+test conn::read_path_tests::packet_split_across_three_writes ... ok
+test conn::read_path_tests::partial_packet_is_preserved_and_completed_later ... ok
+test conn::read_path_tests::poll_events_tolerates_partial_packet_without_desync ... ok
+test conn::read_path_tests::try_next_packet_returns_none_without_error_when_no_data ... ok
+test conn::tests::poll_events_drains_reply_extra_data ... ok
+test conn::tests::poll_events_keeps_stream_aligned_for_plain_reply ... ok
+test decode::tests::focus_events_preserve_direction_and_window ... ok
+test decode::tests::selection_notify_fields_match_the_x11_layout ... ok
+test decode::tests::unmap_notify_preserves_event_and_window ... ok
+test encode::configure_window_tests::configure_geometry_sorting_and_length_are_unchanged ... ok
+test encode::configure_window_tests::configure_stack_mode_and_sibling_are_mask_sorted ... ok
+test encode::configure_window_tests::configure_stack_mode_only_has_exact_layout ... ok
+test encode::configure_window_tests::stack_mode_values_match_x11_protocol ... ok
+test encode::length_guard_tests::change_property_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::create_glyph_cursor_layout_is_exact ... ok
+test encode::length_guard_tests::get_window_attributes_layout_is_exact ... ok
+test encode::length_guard_tests::grab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::grab_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::intern_atom_field_layout_is_consistent ... ok
+test encode::length_guard_tests::max_request_bytes_matches_protocol_limit ... ok
+test encode::length_guard_tests::over_limit_request_panics_in_debug - should panic ... ok
+test encode::length_guard_tests::put_image_length_field_saturates_exactly_at_limit ... ok
+test encode::length_guard_tests::query_pointer_layout_is_exact ... ok
+test encode::length_guard_tests::query_tree_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_keyboard_layout_is_exact ... ok
+test encode::length_guard_tests::ungrab_pointer_layout_is_exact ... ok
+test gpu::gl::tests::scene_draw_counts_batches_without_collecting_a_vec ... ok
+test ime::ibus::tests::empty_text_is_none ... ok
+test ime::ibus::tests::extracts_text_from_ibus_object ... ok
+test ime::ibus::tests::real_ibus_contexts_are_independent_when_required ... ok
+test ime::tests::drain_dedups_consecutive_identical_preedit ... ok
+test ime::tests::no_ime_forwards_every_key ... ok
+test popup_surface::tests::dimension_clamps_to_protocol_range ... ok
+test popup_surface::tests::grab_registration_is_scoped_to_the_surface_token ... ok
+test popup_surface::tests::popup_point_maps_back_to_owner_coordinates ... ok
+test popup_surface::tests::popup_window_selects_focus_change_events ... ok
+test popup_surface::tests::real_popup_pointer_requires_owner_origin ... ok
+test popup_surface::tests::surface_tokens_are_process_unique ... ok
+test popup_surface::tests::ungrab_failure_keeps_grab_registration_for_retry ... ok
+test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
+test runtime::options_tests::native_popup_option_is_applied_to_the_runtime_tree ... ok
+test runtime::options_tests::platform_double_click_window_is_injected_into_the_runtime_tree ... ok
+test runtime::panic_payload_tests::window_thread_panic_payloads_are_preserved ... ok
+test shm::tests::allocate_write_and_release ... ok
+test shm::tests::zero_size_is_clamped_not_a_panic ... ok
+test window::configure_decision_tests::duplicate_size_is_deduped ... ok
+test window::configure_decision_tests::new_size_produces_resize_event ... ok
+test window::configure_decision_tests::pending_size_clears_on_post_request_clamped_size ... ok
+test window::configure_decision_tests::pending_size_clears_on_target ... ok
+test window::configure_decision_tests::pending_size_survives_pre_request_configure_notify ... ok
+test window::configure_decision_tests::stale_marker_only_matches_once ... ok
+test window::configure_decision_tests::stale_size_is_consumed_and_ignored ... ok
+test window::configure_decision_tests::zero_size_is_ignored ... ok
+test window::dpi_scale_tests::malformed_xsettings_is_rejected ... ok
+test window::dpi_scale_tests::parses_xft_dpi_from_resource_manager ... ok
+test window::dpi_scale_tests::parses_xsettings_dpi_and_scaling_factor ... ok
+test window::dpi_scale_tests::screen_mm_drives_dpi_scale ... ok
+test window::dpi_scale_tests::single_randr_output_refines_mm_estimate_but_multi_output_does_not_guess ... ok
+test window::dpi_scale_tests::snapping_uses_desktop_scale_steps ... ok
+test window::dpi_scale_tests::string_entries_advance_by_padded_length ... ok
+test window::dpi_scale_tests::xft_dpi_precedes_screen_mm_and_retains_fractional_scale ... ok
+test window::dpi_scale_tests::xsettings_double_click_time_ignores_zero_and_absurd_values ... ok
+test window::dpi_scale_tests::xsettings_precedes_xft_and_mm_but_env_wins ... ok
+test window::dpi_scale_tests::xsettings_scale_takes_max_and_ignores_garbage ... ok
+test window::native_popup_plan_tests::absent_stack_is_noop ... ok
+test window::native_popup_plan_tests::contiguous_native_suffix_becomes_all_surfaces ... ok
+test window::native_popup_plan_tests::duplicate_popup_id_fails_closed ... ok
+test window::native_popup_plan_tests::empty_diagnostic_stack_has_no_surface ... ok
+test window::native_popup_plan_tests::invalid_z_index_fails_closed ... ok
+test window::native_popup_plan_tests::modal_takes_priority_over_a_native_top ... ok
+test window::native_popup_plan_tests::more_than_the_maximum_number_of_layers_fails_closed ... ok
+test window::native_popup_plan_tests::multi_layer_native_suffix_is_ordered_from_bottom_to_top ... ok
+test window::native_popup_plan_tests::multi_layer_native_suffix_is_supported ... ok
+test window::native_popup_plan_tests::non_contiguous_native_suffix_fails_closed ... ok
+test window::native_popup_plan_tests::stack_without_a_native_layer_keeps_its_generation ... ok
+test window::native_popup_plan_tests::transition_ime_requires_matching_focus_owner_and_surface_generation ... ok
+test window::native_popup_plan_tests::unchanged_selection_preserves_generation ... ok
+test window::pointer_capture_loss_tests::old_source_epoch_never_clears_new_gesture ... ok
+test window::pointer_capture_loss_tests::owner_switch_invalidates_pending_popup_loss ... ok
+test window::pointer_capture_loss_tests::stale_ui_epoch_or_new_valid_capture_is_rejected ... ok
+test window::pointer_capture_loss_tests::ui_loss_epoch_is_independent_of_native_popup_owner ... ok
+test window::popup_focus_restore_tests::keyboard_release_error_does_not_hide_pointer_error ... ok
+test window::popup_focus_restore_tests::main_or_external_focus_clears_without_stealing ... ok
+test window::popup_focus_restore_tests::query_failure_retains_pending_for_cross_frame_retry ... ok
+test window::popup_focus_restore_tests::root_or_none_requests_main_focus ... ok
+test window::popup_focus_restore_tests::set_failure_retains_pending_and_success_clears_it ... ok
+test window::window_attribute_tests::explicit_clear_removes_position_and_size_hints ... ok
+test window::window_attribute_tests::non_resizable_clamps_to_limits_before_freezing_current_size ... ok
+test window::window_attribute_tests::partial_attribute_failure_discards_the_previous_snapshot ... ok
+test window::window_attribute_tests::partial_attribute_failure_without_geometry_keeps_existing_pending ... ok
+test window::window_attribute_tests::physical_size_overflow_is_rejected_instead_of_clamped ... ok
+test window::window_attribute_tests::position_transport_prefers_ewmh_and_has_configure_fallback ... ok
+test window::window_attribute_tests::runtime_position_rejects_i16_overflow_and_accepts_negative_coordinates ... ok
+test xauth::tests::family_local_matches_known_hostname ... ok
+test xauth::tests::family_wild_matches_any_hostname ... ok
+test xauth::tests::non_cookie_entries_are_skipped ... ok
+test xauth::tests::parses_multiple_entries_without_padding ... ok
+test xauth::tests::truncated_tail_is_ignored ... ok
+test xdnd::tests::accepts_localhost_host_form ... ok
+test xdnd::tests::enter_reports_source_version_and_type_list_flag ... ok
+test xdnd::tests::enter_without_type_list_keeps_inline_types ... ok
+test xdnd::tests::finished_failure_sets_zero ... ok
+test xdnd::tests::finished_reports_success_and_action ... ok
+test xdnd::tests::garbage_input_yields_nothing_and_never_panics ... ok
+test xdnd::tests::inline_types_drop_zero_slots ... ok
+test xdnd::tests::parses_crlf_separated_file_uris ... ok
+test xdnd::tests::parses_with_lf_only_and_comments ... ok
+test xdnd::tests::percent_decode_handles_utf8_and_plus ... ok
+test xdnd::tests::percent_decode_keeps_invalid_sequences ... ok
+test xdnd::tests::rejects_remote_hosts_and_non_file_uris ... ok
+test xdnd::tests::status_encodes_accept_and_rect ... ok
+test xdnd::tests::status_reject_clears_accept_flag ... ok
+test xdnd::tests::status_without_rect_only_sets_accept_flag ... ok
+test xdnd::tests::supports_uri_list_matches_exact_atom ... ok
+
+test result: ok. 158 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.34s
+
+     Running tests/encode_invariants.rs (/tmp/y901-target/debug/deps/encode_invariants-94e0006f9562fb69)
+
+running 3 tests
+test every_small_request_has_a_consistent_length_field ... ok
+test oversized_payloads_are_rejected_not_wrapped ... ok
+test put_image_length_matches_payload ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/golden.rs (/tmp/y901-target/debug/deps/golden-b4c9549b51569570)
+
+running 37 tests
+test change_property_format32_divides_bytes_to_items ... ok
+test change_property_format8_counts_items_not_bytes ... ok
+test create_glyph_cursor_is_32_bytes ... ok
+test create_window_sorts_values_by_mask_bit ... ok
+test create_window_value_mask_and_list_order ... ok
+test create_window_without_values_has_no_value_list ... ok
+test decode_button_press ... ok
+test decode_client_message_delete_window ... ok
+test decode_configure_notify ... ok
+test decode_expose ... ok
+test decode_key_press_and_release ... ok
+test decode_masks_synthetic_bit ... ok
+test decode_motion_notify ... ok
+test decode_short_buffer_is_an_error_not_a_panic ... ok
+test decode_unknown_event_is_preserved ... ok
+test get_input_focus_forces_a_round_trip ... ok
+test get_selection_owner_is_exactly_8_bytes ... ok
+test intern_atom_pads_name_to_4_bytes ... ok
+test intern_atom_with_aligned_name_has_no_padding ... ok
+test keymap_lookup_respects_first_keycode_and_columns ... ok
+test keysym_ascii_maps_to_char ... ok
+test map_window_is_exactly_8_bytes ... ok
+test modifier_keysyms_are_not_characters ... ok
+test no_operation_packet ... ok
+test open_font_pads_name ... ok
+test pad4_aligns_upward ... ok
+test put_image_data_is_padded_to_4_bytes ... ok
+test put_image_length_field_caps_single_request_at_256kb ... ok
+test put_image_zpixmap_stride_and_length ... ok
+test randr_output_geometry_selects_the_containing_monitor ... ok
+test randr_reply_parsers_decode_physical_output_data ... ok
+test randr_request_encoders_match_wire_layout ... ok
+test setup_request_layout ... ok
+test setup_request_without_auth_has_no_padding ... ok
+test special_keysyms_map_to_function_keys ... ok
+test translate_coordinates_request_matches_the_protocol_layout ... ok
+test x11_state_bits_map_to_modifiers ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/gpu_scene_x11.rs (/tmp/y901-target/debug/deps/gpu_scene_x11-dd2248f25af479fe)
+
+running 4 tests
+test egl_gles3_draws_multiple_texture_batches_with_the_right_geometry ... ok
+test egl_gles3_scene_submits_frames_and_reaches_the_x_server ... ok
+test egl_gles3_survives_sequential_window_recreation ... ok
+test egl_gles3_two_windows_do_not_render_into_each_others_surfaces ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+
+     Running tests/multi_window.rs (/tmp/y901-target/debug/deps/multi_window-3265a9dc8075b4a7)
+
+running 2 tests
+test fullscreen_state_is_per_window_not_process_wide ... ok
+test two_windows_receive_their_own_events ... ignored, 需要 X server + xdotool（向指定窗口注入按键）
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/protocol_and_resize.rs (/tmp/y901-target/debug/deps/protocol_and_resize-c0b00e9801781f5f)
+
+running 12 tests
+test configure_notify_updates_size_and_frame_buffer ... ok
+test consecutive_constraint_updates_use_the_latest_requested_size ... ok
+test duplicate_configure_notify_is_deduped ... ok
+test ewmh_position_and_size_are_one_moveresize_message ... ok
+test expose_after_resize_reports_current_size ... ok
+test get_property_all_handles_16_and_32_bit_formats ... ok
+test get_property_all_handles_missing_and_empty_property ... ok
+test get_property_all_reads_large_property_completely ... ok
+test get_property_all_rejects_oversized_property_explicitly ... ok
+test get_property_single_page_reports_truncation_instead_of_returning_half ... ok
+test present_after_resize_paints_the_new_area ... ok
+test real_connection_nonblocking_poll_is_not_an_error ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.60s
+
+     Running tests/real_window.rs (/tmp/y901-target/debug/deps/real_window-2c73b24791ec656d)
+
+running 75 tests
+test after_frame_routes_ime_candidate_to_root_coordinates ... ok
+test after_frame_uses_last_pointer_for_the_system_cursor ... ok
+test benchmark_shm_vs_putimage_1080p ... ok
+test clipboard_roundtrip_through_selection_protocol ... ok
+test clipboard_targets_property_uses_atom_type ... ok
+test clipboard_timeout_is_within_600ms ... ok
+test concurrent_connections_probe ... ignored, 探针：实测 Xvfb 并发连接 4 个会 RST 1 个，此行为已记录（见下方数据）
+test create_map_and_paint_a_solid_red_window ... ok
+test cursor_shapes_are_created_and_applied ... ok
+test direct_render_tree_acks_main_pointer_capture_loss_without_popup ... ok
+test dpi_scale_prefers_explicit_env_over_xft ... ok
+test external_destroy_forces_close_without_asking_host ... ok
+test external_focus_loss_cancels_popup_pointer_gesture_once ... ok
+test external_popup_destroy_cancels_pointer_gesture_once ... ok
+test external_unmap_falls_back_whole_native_stack_and_clears_pointer_once ... ok
+test fallback_overlay_discards_stale_ime_and_uses_owner_coordinates ... ok
+test focus_in_and_out_update_ime_state_without_raw_events ... ok
+test forced_close_flag_is_taken_exactly_once ... ok
+test frame_step_driven_lost_snapshot_releases_capture_and_gesture_once ... ok
+test handshake_reports_screen_and_visual ... ok
+test held_key_marks_auto_repeat ... ok
+test ime_in_native_popup_follows_owner_move_and_resize ... ok
+test ime_installed_after_focus_restores_focus_without_a_new_focus_event ... ok
+test keyboard_input_reaches_the_ui_layer ... ok
+test keyboard_mapping_covers_ascii ... ok
+test main_pointer_capture_loss_without_popup_is_acked_by_frame_step ... ok
+test main_pointer_grab_recovers_on_frame_and_releases_after_sync ... ok
+test main_pointer_grab_routes_drag_across_native_popup ... ok
+test native_popup_child_receives_pointer_in_owner_coordinates ... ok
+test native_popup_close_discards_stale_pending_ime ... ok
+test native_popup_close_does_not_use_cached_host_ime ... ok
+test native_popup_close_keeps_same_frame_focus_ime ... ok
+test native_popup_degrades_when_pointer_and_keyboard_are_grabbed ... ok
+test native_popup_external_focus_after_popup_owns_focus_closes_surface ... ok
+test native_popup_focus_owner_external_destroy_fallback_restores_main_focus ... ok
+test native_popup_focus_restore_retries_at_frame_boundary_without_render ... ok
+test native_popup_ime_after_main_move_before_surface_rerender_uses_fresh_origin ... ok
+test native_popup_ime_context_failure_does_not_fall_back_to_main ... ok
+test native_popup_ime_contexts_are_per_layer_and_follow_focus ... ok
+test native_popup_ime_contexts_are_released_on_close_and_destroy ... ok
+test native_popup_ime_keys_and_events_never_cross_layers ... ok
+test native_popup_ime_lower_overlay_owner_ignores_native_top ... ok
+test native_popup_ime_owner_change_resets_without_global_focus_loss ... ok
+test native_popup_ime_uses_owner_local_anchor_without_host_cache ... ok
+test native_popup_keyboard_focus_follows_tree_and_retains_main_focus_out ... ok
+test native_popup_open_and_ime_anchor_same_frame_defers_pending_until_surface_ready ... ok
+test native_popup_opens_routes_mouse_and_cleans_up ... ok
+test native_popup_stack_modal_falls_back_and_can_restore ... ok
+test native_popup_stack_p1b_external_destroy_rebuilds_only_lost_layer_once ... ok
+test native_popup_stack_p1b_manages_three_surfaces_with_distinct_owners ... ok
+test native_popup_stack_p1b_second_surface_create_failure_rolls_back_whole_stack ... ok
+test native_popup_stack_single_clipped_layer_keeps_lower_overlay ... ok
+test native_popup_surface_rebuilds_with_a_new_token_after_external_destroy ... ok
+test native_popup_transition_discards_ime_from_non_focus_owner_inside_focus_rect ... ok
+test native_popup_without_focusable_content_keeps_main_keyboard_focus ... ok
+test native_popup_z_order_owns_capture_and_releases_on_close ... ok
+test popup_pointer_grab_drags_back_to_main_and_clears_once ... ok
+test probe_cursor_font ... ignored, 调试
+test put_image_requires_chunking_for_hd_sizes ... ok
+test randr_active_output_dpi_query_is_safe_on_xvfb ... ok
+test reads_xft_dpi_from_root_resource_manager ... ok
+test reads_xsettings_through_selection_protocol ... ok
+test runtime_scale_change_rebuilds_open_native_popup ... ok
+test runtime_scale_change_rebuilds_soft_backend ... ok
+test send_event_packet_layout ... ok
+test shm_and_fallback_produce_identical_pixels ... ok
+test stale_old_owner_pointer_events_are_dropped_after_owner_switch ... ok
+test stationary_pointer_cursor_tracks_native_popup_coverage ... ok
+test stationary_pointer_is_recomputed_after_window_move ... ok
+test unrecoverable_connection_error_forces_close ... ok
+test wheel_and_side_buttons_map_without_spurious_mouse_events ... ok
+test window_implements_event_source_and_presenter ... ok
+test wm_delete_window_remains_cancellable ... ok
+test xdnd_four_step_chain_yields_file_drop ... ok
+test xdnd_leave_and_unrelated_client_messages_do_not_close_window ... ok
+
+test result: ok. 73 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 11.32s
+
+     Running tests/render_stats_x11.rs (/tmp/y901-target/debug/deps/render_stats_x11-27a98c291e2c9ab5)
+
+running 2 tests
+test skipped_frame_reports_no_stages_and_does_not_leak ... ok
+test x11_reports_measurable_stages_and_never_fakes_the_others ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/render_stats_x11_disabled.rs (/tmp/y901-target/debug/deps/render_stats_x11_disabled-c10cae45b2c9440e)
+
+running 1 test
+test disabled_stats_stay_none_and_do_not_change_rendering ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/session_runtime.rs (/tmp/y901-target/debug/deps/session_runtime-6b030b33ee052f01)
+
+running 6 tests
+test empty_initial_run_session_with_handle_opens_and_closes_window ... ignored, 需要 X server；用 xvfb-run -a cargo test -p y901-backend-x11 --test session_runtime -- --ignored 运行
+test empty_session_is_a_noop_without_starting_a_window_or_x_server ... ok
+test net_active_window_event_matches_ewmh_application_request ... ok
+test request_focus_switches_x11_input_focus ... ignored, 需要 X server + xdotool；用 xvfb-run -a cargo test ... -- --ignored 运行
+test session_dynamically_opens_and_closes_windows ... ignored, 需要 X server；用 xvfb-run -a cargo test ... -- --ignored 运行
+test session_survives_twenty_open_close_cycles ... ignored, 需要 X server；用 xvfb-run -a cargo test ... -- --ignored 运行
+
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/shaped_x11.rs (/tmp/y901-target/debug/deps/shaped_x11-993729a4c75337e8)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests y901_backend_x11
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[x11-openbox] ignored session/window-manager suite...
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.74s
+     Running tests/session_runtime.rs (/tmp/y901-target/debug/deps/session_runtime-6b030b33ee052f01)
+
+running 4 tests
+test empty_initial_run_session_with_handle_opens_and_closes_window ... [y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 320x200（物理 320x200，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+ok
+test request_focus_switches_x11_input_focus ... [y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] MIT-SHM 已启用（240x160，共享内存 153600字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+ok
+test session_dynamically_opens_and_closes_windows ... [y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（320x200，共享内存 256000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 320x200（物理 320x200，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（280x180，共享内存 201600字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 280x180（物理 280x180，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] first frame ready in 88.8ms
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+ok
+test session_survives_twenty_open_close_cycles ... [session] root children 基线：[2097245, 2097232, 2097233, 2097234, 2097235, 2097236, 2097239, 2097243, 2097246, 2097248, 2097166]
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（260x160，共享内存 166400字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 260x160（物理 260x160，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 111.9ms
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（240x150，共享内存 144000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 240x150（物理 240x150，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 137.0ms
+[session] 第 0 轮：main=0xC00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（241x151，共享内存 145564字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 241x151（物理 241x151，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 128.1ms
+[session] 第 1 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（242x152，共享内存 147136字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 242x152（物理 242x152，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 122.6ms
+[session] 第 2 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（243x153，共享内存 148716字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 243x153（物理 243x153，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 122.6ms
+[session] 第 3 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（244x154，共享内存 150304字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 244x154（物理 244x154，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 122.7ms
+[session] 第 4 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（245x155，共享内存 151900字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 245x155（物理 245x155，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 113.0ms
+[session] 第 5 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（246x156，共享内存 153504字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 246x156（物理 246x156，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 127.6ms
+[session] 第 6 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（247x157，共享内存 155116字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 247x157（物理 247x157，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 124.4ms
+[session] 第 7 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（248x158，共享内存 156736字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 248x158（物理 248x158，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 117.3ms
+[session] 第 8 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（249x159，共享内存 158364字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 249x159（物理 249x159，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 126.0ms
+[session] 第 9 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（250x160，共享内存 160000字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 250x160（物理 250x160，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 122.9ms
+[session] 第 10 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（251x161，共享内存 161644字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 251x161（物理 251x161，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 122.1ms
+[session] 第 11 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（252x162，共享内存 163296字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 252x162（物理 252x162，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 116.7ms
+[session] 第 12 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（253x163，共享内存 164956字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 253x163（物理 253x163，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 111.9ms
+[session] 第 13 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（254x164，共享内存 166624字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 254x164（物理 254x164，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 110.5ms
+[session] 第 14 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（255x165，共享内存 168300字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 255x165（物理 255x165，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 113.4ms
+[session] 第 15 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（256x166，共享内存 169984字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 256x166（物理 256x166，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 107.1ms
+[session] 第 16 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（257x167，共享内存 171676字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 257x167（物理 257x167，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 117.7ms
+[session] 第 17 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（258x168，共享内存 173376字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 258x168（物理 258x168，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 114.9ms
+[session] 第 18 轮：main=0xA00001 popup=0xE00001 均已回收
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] MIT-SHM 已启用（259x169，共享内存 175084字节）
+[y901] 光标形状已就绪：箭头 / I 型 / 手型
+[y901] X11 后端就绪：display=:99 逻辑 259x169（物理 259x169，scale=1.00），字形引擎=自研 TTF
+[y901] IBus 不可用（IBus 地址解析失败（(null)）：Address not found），IME 已关闭：英文输入行为不变
+[y901] X11 GPU 已启用：EGL 1.5 / OpenGL ES 3.2 Mesa 23.2.1-1ubuntu3.1~22.04.4 / GLSL OpenGL ES GLSL ES 3.20 / llvmpipe (LLVM 15.0.7, 256 bits)（Mesa）
+[y901] 已注册 8 个回退字体面（复杂文本用）
+[y901] X11 原生弹层独立 IME 创建失败（session-runtime-popup）：IBus 地址解析失败（(null)）：Address not found
+[y901] first frame ready in 113.5ms
+[session] 第 19 轮：main=0xA00001 popup=0xE00001 均已回收
+[session] 20 轮后线程数：before=45 after=2
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 4.19s
+
+[x11-openbox] PASS (NON-RELEASE; Xvfb + Openbox + llvmpipe)

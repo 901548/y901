@@ -114,7 +114,10 @@ pwsh -NoProfile -File scripts/gate.ps1 -A11ySmoke
 9. `native_popup_external_destroy_rebuilds_only_the_lost_layer_once`：多层中只重建丢失的那一层，其余层身份保持不变。
 
 证据默认写入 `docs/evidence/a11y-smoke-YYYY-MM-DD.log`；PASS 的最后一行是
-`A11Y SMOKE: PASS`，SKIP 的最后一行是 `A11Y SMOKE: SKIP`。2026-12-06 本机 9/9 PASS
+`A11Y SMOKE: PASS`，SKIP 的最后一行是 `A11Y SMOKE: SKIP`。带
+`-ReleaseEvidence` 的 gate 改用 `target/a11y-smoke-release.log`，避免在干净树
+校验后改写受跟踪证据；发布前归档到 `docs/evidence/` 的日志必须来自独立干净树
+取证。2026-12-06 本机 9/9 PASS
 的运行记录见 [a11y-smoke-2026-12-06.log](../evidence/a11y-smoke-2026-12-06.log)；
 `-SelfTestSkip` 只验证 SKIP 分支，不能当作 A11y 证据。
 

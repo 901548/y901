@@ -12,6 +12,9 @@
 # 用法：
 #   powershell -NoProfile -File scripts/nvda-a11y-audio-smoke.ps1 -Asr
 #
+# 若当前桌面已锁定或处于安全桌面，脚本会立即输出 SKIP[ENV] 并以 0 退出；
+# 这种情况没有执行 UIA/语音验收，不能当作读屏通过证据。
+#
 # 说明：音频只留在 target/，不提交进 docs/；证据日志记录路径/hash/统计。
 param(
     [string]$Nvda = '',
@@ -29,7 +32,36 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'interactive-desktop-preflight.ps1')
 $actions = [System.Collections.Generic.List[string]]::new()
+
+$currentHead = ''
+$currentDirty = -1
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $currentHead = ((& git -C $root rev-parse HEAD 2>$null) -join '').Trim()
+    if ($LASTEXITCODE -ne 0) { $currentHead = '' }
+    $dirtyEntries = @(& git -C $root status --porcelain 2>$null)
+    if ($LASTEXITCODE -eq 0) { $currentDirty = $dirtyEntries.Count }
+}
+$scriptHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
+
+function Write-NvdaEvidence([string]$Text) {
+    $evidenceDir = Split-Path -Parent $EvidenceOut
+    if ($evidenceDir) { New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null }
+    [System.IO.File]::WriteAllText(
+        $EvidenceOut,
+        $Text,
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+}
+
+# Remove prior PASS/SKIP evidence before any prerequisite or desktop check can
+# exit. Otherwise a skipped run leaves an older success log as the newest file.
+foreach ($path in @($Log, $Wav, $RecordLog, $AsrOut, $EvidenceOut)) {
+    if ($path -and (Test-Path -LiteralPath $path)) {
+        Remove-Item -LiteralPath $path -Force
+    }
+}
 
 if (-not $Nvda) {
     $nvdaCandidates = @(
@@ -119,6 +151,26 @@ if (-not $NoAudio) {
     }
 }
 
+$desktopState = Get-Y901InteractiveDesktopState
+if (-not $desktopState.Available) {
+    $skipEvidence = @(
+        '# NVDA 实机音频验收：环境 SKIP',
+        '# 工具：scripts/nvda-a11y-audio-smoke.ps1',
+        '',
+        '## 来源',
+        "HEAD=$currentHead",
+        "WORKTREE_DIRTY=$currentDirty",
+        "SCRIPT_SHA256=$scriptHash",
+        ('generated_at=' + (Get-Date).ToString('o')),
+        '',
+        '## 结果',
+        "skip_reason=$($desktopState.Reason)",
+        'NVDA_AUDIO_SMOKE_SKIP'
+    ) -join "`n"
+    Write-NvdaEvidence $skipEvidence
+    Stop-Y901EnvSkip -Source 'nvda-a11y-audio-smoke' -Reason $desktopState.Reason
+}
+
 if (-not $SkipBuild) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -128,10 +180,8 @@ if (-not $SkipBuild) {
     if ($buildCode -ne 0) { throw 'a11y_demo 构建失败' }
 }
 if (-not (Test-Path $Demo)) { throw "找不到示例：$Demo" }
-
-foreach ($path in @($Log, $Wav, $RecordLog, $AsrOut)) {
-    if (Test-Path $path) { Remove-Item -LiteralPath $path -Force }
-}
+$nvdaHash = (Get-FileHash -LiteralPath $Nvda -Algorithm SHA256).Hash
+$demoHash = (Get-FileHash -LiteralPath $Demo -Algorithm SHA256).Hash
 New-Item -ItemType Directory -Force -Path $Config | Out-Null
 
 $nvdaProc = $null
@@ -499,11 +549,25 @@ $scope = @(
     '边界：初始告警在窗口首次出现时未自动播报；UIA 树有名字。Polite 状态行已实际播报。',
     '边界：不是人耳对重音、停顿、语音自然度的主观验收。'
 ) -join "`n"
+$scriptEvidencePath = [System.IO.Path]::GetFullPath($PSCommandPath)
+$nvdaEvidencePath = [System.IO.Path]::GetFullPath($Nvda)
+$demoEvidencePath = [System.IO.Path]::GetFullPath($Demo)
 $evidenceHeader = @(
     '# NVDA 2026.2 实机音频验收（真实语音事件 + 扬声器回环）',
     '# 工具：scripts/nvda-a11y-audio-smoke.ps1',
     '# 目标：target/debug/examples/a11y_demo.exe（--features a11y）',
     ('# 时间：' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')),
+    '',
+    '## 来源',
+    "HEAD=$currentHead",
+    "WORKTREE_DIRTY=$currentDirty",
+    "SCRIPT_SHA256=$scriptHash",
+    "NVDA_SHA256=$nvdaHash",
+    "DEMO_SHA256=$demoHash",
+    "SCRIPT_PATH=$scriptEvidencePath",
+    "NVDA_PATH=$nvdaEvidencePath",
+    "DEMO_PATH=$demoEvidencePath",
+    ('generated_at=' + (Get-Date).ToString('o')),
     '',
     '## 环境',
     "NVDA=$Nvda",
@@ -531,13 +595,7 @@ $evidenceHeader = @(
     ($failureMessages -join "`n")
 ) -join "`n"
 
-$evidenceDir = Split-Path -Parent $EvidenceOut
-if ($evidenceDir) { New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null }
-[System.IO.File]::WriteAllText(
-    $EvidenceOut,
-    $evidenceHeader,
-    (New-Object System.Text.UTF8Encoding($false))
-)
+Write-NvdaEvidence $evidenceHeader
 
 Write-Host ''
 Write-Host "evidence=$EvidenceOut"

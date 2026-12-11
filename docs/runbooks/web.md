@@ -77,7 +77,10 @@ bash scripts/check-template.sh
 仓库已有的 Web 验收使用真实 Chrome、CDP 和 `www/` 页面：
 
 ```powershell
+# 发布包：无调试导出，执行 wasm 体积门禁。
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile release
+# 调试包：www/debug.html、语义树/action 探针和所有 smoke fixture 需要它。
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -DevTools
 pwsh -NoProfile -File scripts/web-smoke.ps1
 ```
 
@@ -87,18 +90,232 @@ pwsh -NoProfile -File scripts/web-smoke.ps1
 `-Profile release`，默认及启用的 `-A11y` / `-Shaping` 产物都会经过
 `check-wasm-budgets.ps1` 硬门禁。模板的 `wasm-pack` 构建是独立的 `web/pkg`，
 不要与 `www/pkg` 混用。
+
+参考应用 `examples/workbench` 的 Web release 体积也不能用它的 debug smoke
+产物判断。单独执行：
+
+```powershell
+pwsh -NoProfile -File scripts/workbench-web-build.ps1
+```
+
+该脚本用 Workbench 自己的 `Cargo.lock` 选择 `wasm-bindgen`，构建
+release + `a11y` 到 `examples/workbench/web/pkg-release`，去掉 name/producers
+段后检查 `bundle_budget_workbench`（当前实测 **1,405,074 / 1,835,008 B**，
+renderer/event/tree/debug/clipboard/text probe 在 release JS/WASM 中均不存在）。
+CI 的 `wasm-shaping-bundle` job 会构建并独立复查；`gate.ps1 -ReleaseEvidence`
+也会执行同一路径。它和 `scripts/workbench-web-smoke.ps1` 的 debug 4.6 MB 产物
+是两条不同口径。
+
+release 包的真实浏览器交互验收直接复用该产物：
+
+```powershell
+pwsh -NoProfile -File scripts/workbench-web-smoke.ps1 -Profile release -SkipBuild
+```
+
+它从 `index.html?profile=release` 加载 `web/pkg-release`，通过真实 ARIA DOM /
+canvas / Ctrl+K 验证首帧、命令面板和焦点归还；不调用语义树、debug snapshot 或
+renderer 探针，并要求 devtools 导出与页面调试桥都不存在。CI 的
+`wasm-shaping-bundle` job 在独立预算复查后执行这一步。证据
+[workbench-web-release-smoke-2026-12-10.log](../evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)。
+
+本地发布门禁同时覆盖该步骤：
+
+```powershell
+pwsh -NoProfile -File scripts/gate.ps1 -WebSmoke -ReleaseEvidence
+```
+
+`gate.ps1` 在 release 构建后执行 `-Profile release -SkipBuild`，完整日志固定为
+`target/workbench-web-release-smoke.log`，缺少 release/PASS 标记直接失败。
+`check-release-readiness.ps1 -PrePublish` 会单列 Workbench release smoke 的
+PASS/FAIL，不能由主 Web smoke 或 debug workbench smoke 代替。
+
+`-DevTools` 会显式启用 `y901/devtools`，让 `www/debug.html` 与 Web smoke 的
+`y901_tree_probe*` / `y901_debug_*` 可用；该模式打印 `SKIP_RELEASE_BUDGET`，
+不能作为发布证据。生产 release 路径会反向断言这些导出不存在。
 `web-template-smoke.ps1` 会按模板自己的 `Cargo.lock` 选择匹配版本的
 `wasm-bindgen`，构建模板 wasm，启动静态服务器与 headless Chrome，验证默认
 runtime 注册、`quit` 后 registry 清空、rAF 停止且 `#y901-ime` 被删除。
 
-发布门禁同时覆盖两套 Web 证据：
+发布门禁可覆盖 Web smoke/模板生命周期与强制 Web perf：
 
 ```powershell
+# 推荐组合：严格 Web smoke + 强制 2D/WebGL perf
+pwsh -NoProfile -File scripts/gate.ps1 -WebSmoke -WebPerf
+
+# 仅 Web smoke
 pwsh -NoProfile -File scripts/gate.ps1 -WebSmoke
 ```
 
-该模式严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加模板生命周期 smoke
-的 `[template-smoke] PASS`；不会把缺少浏览器或 wasm 工具当成通过。
+`-WebSmoke` 严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加模板生命周期
+smoke 的 `[template-smoke] PASS`；不会把缺少浏览器或 wasm 工具当成通过。
+`-ReleaseEvidence` 只接受严格 `WEB SMOKE: PASS`。普通无 GPU CI 若显式设置
+`Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL=1`，smoke 必须输出
+`WEB SMOKE: PASS (NON-RELEASE; ... WebGL 非硬件渲染 ...)`；gate 只在这种情况下
+接受软件 WebGL，并把最终结论写成
+`GATE NOT RELEASABLE (SKIP GPU: ...; SOFTWARE WEBGL: Web smoke non-release)`。
+缺少显式许可、没有软件 WebGL 说明或 `-ReleaseEvidence` 模式下出现该标记都会失败。
+`-WebPerf` 是 **opt-in、默认关闭**，要求已有 `www/pkg*` DevTools 产物和系统
+Chrome；`gate.ps1` 会在 Web smoke 之后以 `-SkipBuild -Enforce` 调用
+`web-perf.ps1`，覆盖 800x600/1920x1080 的 2D/WebGL 路径。缺少前置、预算失败，
+或输出中没有 `[web-perf] overall: PASS (enforce=True)` 时都会显式 `FAIL`，不会
+静默 SKIP。建议与 `-WebSmoke` 一起运行。
+
+### 3.1 跨浏览器矩阵（自动矩阵 PASS，M2 仍 NON-RELEASE）
+
+```powershell
+pwsh -NoProfile -File scripts/web-cross-browser.ps1 -Browsers chromium,firefox,webkit
+```
+
+该矩阵使用 Playwright 驱动系统 Chrome、Firefox 与 WebKit MiniBrowser；Playwright
+是可选依赖，不进入 Rust gate。2026-12-09 的本轮结果为：
+
+- Chrome **158.0.8127.91**（系统 channel）、Firefox **159.0**、WebKit
+  **27.2** MiniBrowser 均真实启动 **9 阶段、0 FAIL**；
+- 三端 JSON 均为 `PASS`、`releasePass=true`、`skips=[]`；分组 SKIP 文件
+  `SKIP_TOTAL=0`；
+- `editable.composition` / `editable-textarea.composition` 由 DOM
+  `CompositionEvent` 合成验证，`fullscreen.no-gesture` 在
+  `navigator.userActivation.isActive=false` 后验证。
+
+自动矩阵通过不等于 M2 发布通过：synthetic DOM composition 不是真实 OS IME，
+WebKit MiniBrowser 不是 Safari/macOS；真实 Safari、OS 输入法、物理 GPU 与
+[手工验收](web-manual-acceptance.md) 仍需单独执行。
+
+### 3.1.1 原生 Safari release 门禁（已接入 CI，尚未取得运行证据）
+
+`scripts/web-safari-smoke.mjs` 直接通过 W3C WebDriver 驱动 Apple 的
+`/usr/bin/safaridriver`，加载 `examples/workbench/web` 的 release 构建，检查：
+
+- 五个核心 ARIA 节点存在，且单窗口工具栏不存在；
+- release bundle 不暴露 `y901_tree_probe*` / `y901_tree_action*` /
+  `y901_debug_*` / `y901_renderer_probe*` / `y901_event_probe*` /
+  `y901_clipboard_probe*` / `y901_text_input_probe*` / `y901_text_area_probe*`
+  调试导出或页面桥；
+- canvas 出现真实、非空且多色的界面像素；
+- 真实点击 canvas 后，Ctrl+K 打开命令面板，`dialog > textbox + listbox > option`
+  ARIA 结构正确，再按 Ctrl+K 关闭并把焦点归还给打开前控件。
+
+入口是 `.github/workflows/safari.yml`，固定使用 `macos-15-intel`。该镜像上的
+Safari 27.2 原生 WebDriver 会话已验证可用；`macos-26-intel` 当前存在
+Safari 27.2 更新后无法创建空 WebDriver 会话的 upstream 回归，不能作为门禁。
+Apple Silicon 的 `macos-26` 也是备选，但本仓库暂不依赖隐式镜像标签。
+
+本地自检（任何平台，不需要 Safari）：
+
+```bash
+node scripts/web-safari-smoke.mjs --self-test
+```
+
+自检除了静态服务器与结果判定，还会启动一个无依赖的 mock W3C WebDriver，
+完整跑一遍会话创建、execute/sync、canvas 点击、Ctrl+K 动作、截图与 DELETE
+清理；另有一条“会话创建失败必须非零退出并写失败 JSON”的负向用例。它证明的是
+探针协议链和失败边界，不证明真实 Safari。
+
+macOS 实跑：
+
+```bash
+sudo /usr/bin/safaridriver --enable
+COMMIT="$(git rev-parse HEAD)"
+node scripts/web-safari-smoke.mjs --start-driver \
+  --driver-command /usr/bin/safaridriver \
+  --commit "$COMMIT" \
+  --run-id "local-$(date +%s)" \
+  --run-attempt 1 \
+  --output-dir target/web-safari
+node scripts/check-safari-evidence.mjs \
+  --dir target/web-safari \
+  --expected-head "$COMMIT"
+```
+
+该入口**没有 SKIP 模式**：Safari 会话创建失败、ARIA 不匹配、canvas 为空或
+焦点未归还都会非零退出。真实运行必须提供 40 位 commit（`--commit` 或
+`GITHUB_SHA`）、非空 run id 与 run attempt；失败（包括 provenance 不满足）
+会在清理旧证据后写出 `safari-workbench-failure.json` 并返回非零。
+`--allow-non-release-session` 只供自检里的 mock 会话使用，不能产出被证据
+校验器接受的发布证据。截至 2026-12-10，本机只完成探针 `--self-test`；
+尚未取得 macOS CI 的 `SAFARI_SMOKE_RESULT` 与截图，因此 Safari/macOS 仍是
+`NOT RUN`，不能写成发布通过。
+
+macOS workflow 在 smoke 之后调用 `scripts/check-safari-evidence.mjs
+--require-release` 检查证据契约：`safari-workbench-result.json` 必须是
+`profile=release` / `executionSource=github-actions` / `browserName` 为 Safari
+（大小写不敏感），`debugSurfaceAbsent`、`focusReturned` 与 Ctrl+K 开合标记必须
+为真；`commit` 必须是 40 位十六进制并匹配当前 HEAD（`--expected-head`），
+`runId` / `runAttempt` 必须是非零十进制 GitHub run 标识，并且 `--require-release`
+模式要求 `--expected-run-id` / `--expected-run-attempt` 必填（可由
+`GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` 提供），再与 result JSON 逐项比对；
+`generatedAt` 必须是 24 小时内的有效时间戳。
+`browserVersion` 必须是数值 Safari 版本且不得来自 mock，`platformName` 必须
+报告 macOS，失败标记不得残留；两张
+`safari-workbench-*.png` 必须是结构完整的 PNG（IHDR/IDAT/IEND、chunk CRC），
+尺寸至少 320x200，且 `screenshots.initial/final` 的字节数、宽高与 SHA-256
+必须同时匹配实际文件；两张截图尺寸必须一致。result JSON 还须包含五个核心
+ARIA 节点及其预期 `role`（`application`/`table`/`dialog`/`group`/`dialog`）、
+`aria-hidden` 不得为真，以及 release 调试面、palette/listbox、canvas 像素与
+焦点链的原始摘要，校验器会重算这些断言。smoke 每次启动前会清理旧结果，避免
+上一次的成功 JSON 被当成本次证据。
+
+该契约本身可在任何平台自检，包括 Chrome/mock、缺图、非 PNG、CRC 损坏、
+哈希/尺寸不符、run id/attempt 缺失或不匹配、ARIA 节点缺失、错误 role、
+aria-hidden 节点、调试导出泄漏与陈旧失败标记等负向用例：
+
+```bash
+node scripts/check-safari-evidence.mjs --self-test
+```
+
+只有契约检查通过后，artifact 才可作为 Safari 发布证据候选。
+`check-release-readiness.ps1` 也会从 `target/web-safari`、
+`target/safari-web-evidence` 或 `docs/evidence/cross-platform/safari-web-evidence`
+寻找 `safari-workbench-result.json`，并以当前 HEAD 运行同一 checker 的
+`--require-release --max-age-hours 24` 模式，同时传入显式的 run id/attempt；
+本机若拿不到 run 身份必须传 `-ExpectedRunId` / `-ExpectedRunAttempt`，否则
+readiness 直接 FAIL。本机 smoke 的 `executionSource=local` 结果不能冒充发布
+证据，缺少 CI artifact 时 readiness 直接报 FAIL，而不是把 CI job 的绿色当成
+Safari 验收。
+
+### 3.2 Web 帧性能
+
+说明与完整采样口径见 [web-perf.md](web-perf.md)。入口和默认采集命令为：
+
+```powershell
+pwsh -NoProfile -File scripts/web-perf.ps1
+```
+
+性能页 `www/perf.html` 使用开发者导出读取 `debug.profile`；脚本
+`scripts/web-perf.ps1` 固定 Chrome `158` headless、`dpr=1`、
+`visibility=visible`、`900 samples`。下表是更早已验证的 900 样本
+`-Enforce` 结果；当前工作树的 `target/web-perf/summary.json` 是后续
+600 帧 `COLLECTED` 采样（仅 2D 组合），不能用于复核该表。发布前需重新
+执行 `-Enforce` 并归档 summary/raw 证据。
+
+| 场景 | renderer | p95 | p99 | max |
+|---|---|---:|---:|---:|
+| 800×600 | 2D | 3.40 ms | 3.50 ms | 4.00 ms |
+| 800×600 | WebGL | 0.20 ms | 0.30 ms | 0.60 ms |
+| 1920×1080 | 2D | 10.30 ms | 11.30 ms | 11.60 ms |
+| 1920×1080 | WebGL | 0.20 ms | 0.30 ms | 0.80 ms |
+
+2D/WebGL 四组均 `budget_within=true`，WebGL 侧 p95 均 `<=0.30 ms`。WebGL
+读数是 GPU 异步工作耗时，不能直接等同真实帧率。默认模式是 `COLLECTED`；
+`powershell.exe` 5.1 实跑 `-Enforce` 已通过（退出码 0、
+`overall_status=PASS`），也可通过 `gate.ps1 -WebPerf` 接入门禁。
+
+边界：headless 不等同可见窗口；自动性能只覆盖 Chrome，Firefox/Safari 未纳入
+perf 门禁；WebGL 软件渲染会被拒绝；长帧字段
+`long_frame_threshold_us`、`long_frames`、`long_frame_ratio_ppm` 已导出，
+完整口径见 [web-perf.md](web-perf.md)；`p50=0` 包含无工作 rAF
+的帧，不能解释为“每帧都有零耗时工作”。
+
+### 3.3 手动验收（M2 必需，当前未执行）
+
+真实 OS 中文输入法、真实 Safari/macOS、可见窗口中的物理 GPU 和真实桌面窗口
+管理器仍不能由当前自动矩阵证明。统一登记表、执行步骤、证据模板和
+`releasePass` 判定见
+**[web-manual-acceptance.md](web-manual-acceptance.md)**。
+
+截至 2026-12-09，该表中的必需项均为 `NOT RUN`（未执行），因此即使 Chrome
+`web-smoke` 与强制 Web perf 已通过，也不得把 M2 写成发布通过；WebKit
+MiniBrowser、CDP 合成组字和 headless GPU 读数都不能替代这些人工行。
 
 ## 4. 日志和证据
 
@@ -119,6 +336,10 @@ pwsh -NoProfile -File scripts/web-smoke.ps1 2>&1 | Tee-Object -FilePath $log
 失败时保留完整浏览器/CDP 输出，不要只看最后一个 `PASS`。
 
 ## 5. 调试快照 / action trace
+
+这一节所有 Web 调试 API 都要求用 `-DevTools` 构建的 `www/pkg*`。默认生产包故意
+不导出 `y901_tree_probe*` / `y901_tree_action_for` / `y901_debug_*`；页面报
+“不是函数”时先检查构建模式，不要通过放宽发布包来绕过。
 
 - 语义树、焦点和控件 value：在页面脚本（或 [www/debug.html](../../www/debug.html)
   这类已把模块导出挂到 `window` 的调试页）调用 `y901_tree_probe()`；多实例页面用

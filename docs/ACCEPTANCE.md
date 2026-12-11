@@ -1,12 +1,40 @@
 # Y901 框架验收凭证
 
-本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows 数字口径最近更新于 2026-12-08：
-0.13.1 元数据热修候选（代码行为同 0.13.0，代码候选 `01b0003`；Windows 门禁干净树 `7bbf409`）默认测试
-**2305 passed / 0 failed / 101 ignored**；包含 ignored 的完整运行
-**2406 passed / 0 failed**，inventory **232 binaries / 2397 tests**；`numbers.txt` 绑定 `HEAD=01b0003` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
+本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows/Linux/Web 最新快照更新于 2026-12-11：
+0.14 开发工作树（`HEAD=717fddd` 之后的未提交 NON-RELEASE 改动）默认测试
+**2527 passed / 0 failed / 101 ignored / 271 targets**；包含 ignored 的完整运行
+**2628 passed / 0 failed**，inventory **233 binaries / 2619 tests**；`numbers.txt` 绑定<!-- counts-exempt -->
+`HEAD=717fddd` / `WORKTREE_DIRTY=187`，不能作为发布证据。<!-- counts-exempt -->
 唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。
-Linux 当前工作树（0.13.1 元数据热修，`HEAD=4faa752`，`WORKTREE_DIRTY=0`）为 **2230 passed / 0 failed / 44 ignored / 269 targets**，15/15 步 `EXIT_0`、`SKIP_COUNT=0`；证据见 [linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)。
+Linux 当前工作树（0.14 NON-RELEASE，`HEAD=717fddd`，`WORKTREE_DIRTY=187`，2026-12-11 Xvfb + llvmpipe 直接全量 workspace 测试）为 **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 passed / 2 ignored**；`scripts/linux-verify.sh` 本轮 **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，`SKIP_COUNT=0`。真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；证据见 [linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-11.log](evidence/cross-platform/linux-verify-2026-12-11.log)、[web-smoke-2026-12-11.log](evidence/cross-platform/web-smoke-2026-12-11.log)。
 M3 干净树 `894507f` 的 2204/44/269 是历史快照。<!-- counts-exempt -->
+
+2026-12-10 的 X11/Web 修复追加复验（同一脏工作树，当时 **173** 个脏条目；该项为
+历史记录，`numbers.txt` 已由 2026-12-11 快照重写）：真实 `xvfb-run` 下 X11 全量
+**301 passed / 0 failed / 7 ignored**<!-- counts-exempt -->
+（`real_window` **73 passed / 2 ignored**）；Win32 lib **193 passed / 2 ignored**；<!-- counts-exempt -->
+`cargo check --workspace --all-targets` 与 `y901-ui`/`y901-widgets`/`y901-a11y`
+全部通过；真实 Chrome 严格 Web smoke 末行 `WEB SMOKE: PASS`，Workbench release
+smoke `PASS`，release bundle **1,405,074 / 1,835,008 B** 且无调试导出。以上仍不是
+发布证据。<!-- counts-exempt -->
+
+追加 M3 会话生命周期复验（同一脏工作树，NON-RELEASE）：Win32 lib
+**195 passed / 2 ignored**、`session_runtime` **7 passed / 0 failed**；<!-- counts-exempt -->
+X11 lib **169 passed / 0 failed**、`session_runtime --include-ignored` 在<!-- counts-exempt -->
+真实 Xvfb 下 **9 passed / 0 failed**。<!-- counts-exempt --> 新增覆盖 Win32 旧空入口 no-op、
+Win32/X11 单窗口与双窗口 close veto 汇总，以及两端 `on_exit` 一次性守卫。
+本轮又补了协调器 Abort 路径的平台 `on_exit` 恰好一次计数（Win32/X11 各一条）。
+同一轮还修复了 gate 检查与入队分离的退出竞态、协调器 `finish` 的未退出窗口
+`Abort` 收尾，以及属性更新 panic 前的最终 Tick/命令清理；
+`window_session_contract` **16 passed**。Linux `linux-verify.sh` 已将
+`session_runtime --include-ignored` 纳入第 16 步，私有 Xvfb 下 **9 passed / 0 failed**。
+这些仍是聚焦回归，不替代全量或发布证据。<!-- counts-exempt -->
+
+> 2026-12-10 的 NVDA 音频/ASR 与 Win32 微软拼音归档产生于 provenance 加固前，
+> 当前严格 `check-release-readiness.ps1` 会分别因缺少 HEAD/脚本/NVDA/demo/WAV
+> 哈希和 IME result provenance 而 FAIL；发布模式还要求 NVDA 日志中的本机 WAV
+> 存在且实际 SHA-256 匹配。它们是功能层真机结果，不是发布证据；必须在干净树
+> 重跑并生成新日期文件。
 
 2026-12-03 三平台 GPU 适配后，Windows 继续使用 D3D11 实例化场景；X11 新增运行期
 `dlopen` EGL/GLES3 实例化场景与整窗 CPU 回退；Web 的可选 `webgl` 路径不再只是纹理
@@ -22,10 +50,10 @@ current 资源或串写别的 surface。Web 的瞬态图集/图片上传失败�
 
 | 口径 | 数量 |
 |---|---|
-| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2305 passed / 0 failed / 101 ignored** |
-| `cargo test --workspace --offline -- --include-ignored` | **2406 passed / 0 failed** |
+| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2527 passed / 0 failed / 101 ignored** |
+| `cargo test --workspace --offline -- --include-ignored` | **2628 passed / 0 failed** |
 
-`include_ignored=2406`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
+`include_ignored=2628`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
 
 `#[ignore]` 用例的构成见下表（总数以 `docs/evidence/numbers.txt` 为准）。
 
@@ -80,8 +108,8 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| 默认测试 | **2305 passed / 0 failed / 101 ignored**（269 个测试目标） |
-| `--include-ignored` | **2406 passed / 0 failed** |
+| 默认测试 | **2527 passed / 0 failed / 101 ignored**（271 个测试目标） |
+| `--include-ignored` | **2628 passed / 0 failed** |
 | CommandPalette Web ARIA | dialog 直接子节点只有 textbox 查询框与 listbox；option 嵌在 listbox 下，`aria-activedescendant` 由 listbox 承载；workbench 真实 Chrome DOM 断言 `directOptions=0` / `listboxOptions=4`；`y901-backend-web --features a11y` 与 `y901-a11y` 单测全过；提交 `34213a9` 的 main CI `47985615631` **11/11 全绿** |
 | Widget ID 全局唯一性 | `UiTree::duplicate_ids()` 同时扫描主树与全部浮层；`add_node` / `insert_node` / `open_popup` / `open_modal_popup` 拒绝主树冲突、浮层冲突与新子树内部重复；关闭浮层后 id 可复用。8 条 `id_conflicts` 回归通过 |
 | Web action Debug 脱敏 | `A11yActionWithArgs` 的 `Debug` 固定把 `args` 输出为 `<redacted>`，`target` / `name` 保持可读；字段、构造器与派发契约不变，1 条回归通过 |
@@ -140,8 +168,14 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 | 图集压力 schema v2（2026-12-06） | **PASS**：`ATLAS_PRESSURE_JSON` 使用 snake_case schema v2，`limits` 与实测字段同名；阈值单一来源 `y901_render::atlas_pressure::LIMITS`；128×128 夹具 112 帧、热集重光栅化 0、单帧驱逐峰值 16、单帧脏区峰值 5、整图重打包 37 帧。证据 [atlas-pressure-2026-12-06-schema2.log](evidence/performance/atlas-pressure-2026-12-06-schema2.log) | <!-- counts-exempt -->
 | Web release bundle（2026-12-06 M5-A） | `www/pkg` **1,210,753 / 1,310,720 B**、`pkg-a11y` **1,433,796 / 1,572,864 B**、`pkg-shaping` **1,873,569 / 2,097,152 B**、`pkg-webgl` **1,302,167 / 1,310,720 B**，`[wasm-budget] PASS`。证据 [wasm-budgets-2026-12-06-m5a.log](evidence/wasm-budgets-2026-12-06-m5a.log) | <!-- counts-exempt -->
 | Web release bundle（2026-12-07 M1） | **PASS**：release bindgen 去掉 wasm name/producers 段（dev 保留 name），`www/pkg-webgl` 从 1,306,673 B 降到 **1,133,002 / 1,245,184 B**（回收 **173,671 B**），默认 `www/pkg` 1,213,275 → **1,058,993 B**；`web-smoke` 产出 WebGL 后强制复查预算，`check-wasm-budgets.ps1 -SelfTest` 覆盖解析与零/负/超限/精确边界。证据 [wasm-budgets-2026-12-07-m1.log](evidence/wasm-budgets-2026-12-07-m1.log)、[web-build-release-2026-12-07-m1.log](evidence/web-build-release-2026-12-07-m1.log) | <!-- counts-exempt -->
+| Workbench release Web bundle（2026-12-09 初次，2026-12-10 当前复验） | **NON-RELEASE PASS**：`scripts/workbench-web-build.ps1` 按 Workbench 自己的 `Cargo.lock` 选择 wasm-bindgen，构建 release + `a11y` 到 `web/pkg-release`，去掉 name/producers 段并检查 `bundle_budget_workbench`。初次实测 1,413,367 B；本轮收紧 probe/export 隔离后为 **1,405,074 / 1,835,008 B**，`[wasm-budget] PASS`，JS/WASM 均不含 renderer/event/tree/debug/clipboard/text probe。CI `wasm-shaping-bundle` 与 `gate.ps1 -ReleaseEvidence` 已接入。debug smoke 的 4.6 MB 不是发布体积证据。证据 [workbench wasm budget](evidence/wasm-budget-workbench-2026-12-09.log)、[release smoke](evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)。 | <!-- counts-exempt -->
+| Workbench release Web smoke（2026-12-10，工作树） | **NON-RELEASE PASS**：真实 Chrome 加载 `index.html?profile=release` 的 `web/pkg-release`，五个核心 ARIA DOM 节点、canvas 真实像素、单窗口工具栏不存在、Ctrl+K 打开/关闭与焦点归还全部通过。`workbench-release` 探针不调用树 / debug snapshot / renderer 探针，并断言 `y901_tree_probe*`、`y901_debug_*` 与页面调试桥均不存在；CI `wasm-shaping-bundle` 与静态守卫已锁定 `-Profile release -SkipBuild`。本地 `gate.ps1 -WebSmoke -ReleaseEvidence` 复用同一产物并固定日志 `target/workbench-web-release-smoke.log`，PrePublish readiness 缺 PASS 标记即失败。2026-12-10 本机以 `-SkipGpu` 实跑时已输出 `[gate] ok: Workbench release Web smoke passed`；整门禁仅因工作树未冻结、numbers 无法绑定 `WORKTREE_DIRTY=0` 而停止，不能作为发布证据。debug 与 release 两条 smoke 均 PASS。证据 [workbench release smoke](evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)。 | <!-- counts-exempt -->
+| 原生 Safari release 门禁（2026-12-10，工作树） | **NOT RUN**：`.github/workflows/safari.yml` 与 `scripts/web-safari-smoke.mjs` 固定 `macos-15-intel`，通过 Apple `safaridriver` 加载 Workbench release，验证核心 ARIA、release 无调试导出、canvas 像素、Ctrl+K 与焦点归还；没有 SKIP 分支。`check-safari-evidence.mjs --require-release` 还要求当前 HEAD、GitHub Actions 数值 run/attempt、24 小时时效和两张真实 PNG（完整 chunk/CRC、尺寸、哈希、非纯色）；探针/契约 `--self-test` 全绿，但尚未取得 macOS CI artifact，因此 Safari/macOS 不能作为发布通过。 | <!-- counts-exempt -->
+| NVDA 音频/ASR（2026-12-10，工作树） | **NON-RELEASE / 待新证据**：功能层曾得到真实 NVDA 2026.2 + 默认扬声器回环 + Whisper 中文识别 PASS，末行 `NVDA_AUDIO_SMOKE_OK`；但归档缺少 `HEAD`、`WORKTREE_DIRTY`、脚本/NVDA/demo/WAV 哈希。严格 readiness 现在会拒绝，发布模式还要求 `wav=` 指向的本机 WAV 存在且实际 SHA-256 匹配；必须在干净树重跑 `scripts/nvda-a11y-audio-smoke.ps1 -Asr`。 | [音频证据（仅功能层）](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-10.log) |
+| Win32 微软拼音真机（2026-12-10，工作树） | **NON-RELEASE / 待新证据**：真实 `SendInput` 驱动微软拼音的十项 checks、候选窗 PID/TID 与截图均曾通过，末行 `WIN32_IME_SMOKE_OK`；但归档 result JSON 缺少 `provenance.head`、`worktreeDirty`、`scriptSha256`、`executableSha256`，严格 readiness 现在会拒绝。必须在干净树重跑 `scripts/win32-ime-acceptance.ps1`。 | [结果 JSON（仅功能层）](evidence/cross-platform/win32-ime-result-2026-12-10.json) |
 | 1080p frame + tree ops（2026-12-07 M1） | **PASS**：`perf-gate.ps1 -Only frame` 完整 60 帧 D3D11/Soft 均 PASS（D3D11 full p95 6.89–6.95 ms / partial 7.27–7.42 ms；Soft full 4.90–4.97 ms / partial 0.058–0.076 ms）；默认 `perf-gate.ps1 -Offline` 含 10k/50k tree ops 全绿（10k hit 1.7 ms / focus 4.2 ms / snapshot 14.6–15.8 ms；50k 22.2–25.7 / 7.5–8.1 / 142.9–149.8 ms）。证据 [perf-gate-2026-12-07-m1.log](evidence/performance/perf-gate-2026-12-07-m1.log)、[perf-gate-frame-1080p-2026-12-07-m1.log](evidence/performance/perf-gate-frame-1080p-2026-12-07-m1.log) | <!-- counts-exempt -->
 | 0.13 M1 性能门禁收口（2026-12-07） | **PASS**：默认 `perf-gate.ps1 -Offline` **9/9**（新增 shaped/bidi 与 atlas）；frame 60 帧 × 3 轮 Strict PASS，D3D11 full/partial p95 8.05–8.43 / 8.09–8.34 ms、Soft full 5.15–7.57 ms / partial 0.056–0.127 ms、static 0.1–0.2 µs；三轮最大相对波动 D3D11 **4.57%**、Soft **33.47%**，亚毫秒场景用 500 µs 绝对抖动；shaped p95 no clip **1.375 ms** / clip **1.248 ms** / measure **0.182 µs**；atlas 112 帧 reset 0、热集重光栅化 0、上传峰值 1 批 / 5 矩形 / 67,648 B。证据 [perf-gate-final](evidence/performance/perf-gate-2026-12-07-m1-final.log)、[frame-3rounds](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds.log)、[stability](evidence/performance/perf-frame-1080p-2026-12-07-m1-3rounds-stability.json)、[shaping](evidence/performance/perf-shaping-2026-12-07-m1.log)、[atlas](evidence/performance/perf-atlas-2026-12-07-m1.log) | <!-- counts-exempt -->
+| 0.14 本地性能门禁（2026-12-10，工作树） | **NON-RELEASE PASS**：默认 `perf-gate.ps1 -Offline` **9/9 PASS**，summary `ok=true`、`releaseReady=false`；shaped/bidi 五场景 p95 约 **1.18–1.21 ms**，重复 measure p95 **0.175 µs**；atlas pressure 112 帧 **0 reload / 热集重光栅化 0**，上传峰值 **1 批 / 5 矩形 / 67,648 B**。工作树 `WORKTREE_DIRTY=173`，发布前必须在干净树重跑。证据 [perf-gate](evidence/performance/perf-gate-2026-12-10-0.14-candidate.log)、[summary](evidence/performance/perf-gate-summary-2026-12-10-0.14-candidate.json)。 | <!-- counts-exempt -->
 | 2026-12-03 最终 Chrome smoke 证据 | [web-smoke-tree-aria-final-2026-12-03.log](evidence/cross-platform/web-smoke-tree-aria-final-2026-12-03.log) |
 | 2026-12-04 变化事件 Web 回归 | **PASS（21 步）**：Tabs 键盘 / `Home` / `End` 与 ARIA 活动页签、ARIA 节点委托激活、焦点代理、Web Tick、WebGL2 场景与上下文恢复；证据 [web-smoke-change-events-2026-12-04.log](evidence/cross-platform/web-smoke-change-events-2026-12-04.log) |
 | 2026-12-04 表单禁用态 Web 回归 | **PASS（21 步）**：禁用态相关的 Tab / ARIA 路径、Web Tick、WebGL2 场景、剪贴板降级与开发者调试接口；证据 [web-smoke-disabled-controls-2026-12-04.log](evidence/cross-platform/web-smoke-disabled-controls-2026-12-04.log) |
@@ -167,11 +201,13 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 | Linux x11 `check --all-targets` | exit 0 |
 | Linux x11 `golden` | 37 passed / 0 failed |
 | Linux `xvfb-run real_window` | 72 passed / 0 failed / 2 ignored（含 XDND 四步链路、Leave 不关窗、FocusIn/FocusOut 与失焦按键状态清零、wheel/side buttons、repeat、TARGETS ATOM、X11 原生弹层独立窗口 / 多层栈 / 指针与键盘抓取 / 鼠标与按键回灌 / 两路抓取冲突退避重试与自动恢复 / 失焦关闭 / 资源清理 / 帧边界 Ungrab+Sync / 丢失 MouseUp 对账）；证据 [linux-verify-2026-12-08.log](evidence/cross-platform/linux-verify-2026-12-08.log) |
+| Xvfb + Openbox 3.6.1（2026-12-10，工作树 NON-RELEASE） | **PASS**：私有 Xvfb + Openbox + llvmpipe，默认套件 **293 passed / 0 failed / 7 ignored**，`session_runtime --ignored` **4 passed**（20 轮开关窗口），`real_window` **73 passed / 2 ignored**，GPU 场景 **4 passed**、`protocol_and_resize` **12 passed**；末行 `[x11-openbox] PASS (NON-RELEASE; Xvfb + Openbox + llvmpipe)`。覆盖 EWMH 聚焦、WM 装饰/重定位、关闭、XID/grab/root children 生命周期。**不是物理桌面或物理 GPU 证据**；证据 [x11-openbox-2026-12-10.log](evidence/cross-platform/x11-openbox-2026-12-10.log) | <!-- counts-exempt -->
+| X11 本轮修复复验（2026-12-10，bare Xvfb） | **PASS（NON-RELEASE）**：`xvfb-run -a cargo test -p y901-backend-x11 -- --test-threads=1` 为 **301 passed / 0 failed / 7 ignored**，其中 `real_window` **73 passed / 2 ignored**、golden **37**、GPU **4**、protocol/resize **12**。覆盖帧边界 IME 世代、双原生弹层独立 context、旧 `FocusOut` 不误清新 owner、剪贴板 deadline、IBus detach 与 XDND 映射顺序。**不是物理桌面/GPU 证据**。 | <!-- counts-exempt -->
 | Linux X11 原生弹层专项 | 独立 `override-redirect` 窗口，`TranslateCoordinates` 位置无漂移，打开后同时持有 `GrabPointer` 与 `GrabKeyboard`；弹层内外 ButtonPress/Release 坐标回灌正确，合成 `KeyPress('a')` / `KeyRelease('a')` 回灌为主窗口 `KeyDown` / `KeyUp`，按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；任一路抓取冲突时继续显示并跳过对应全局抓取，按 100ms→2s 退避重试，外部释放后两路自动恢复，主窗口失焦关闭，关闭后两路抓取释放且窗口资源清理；证据 [linux-x11-native-popup-keyboard-2026-12-04.log](evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log)、[linux-x11-native-popup-grab-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-grab-2026-12-03.log)、[linux-verify-focus-key-reset-2026-12-04.log](evidence/cross-platform/linux-verify-focus-key-reset-2026-12-04.log) |
 | Linux X11 GPU 场景 | `gpu_scene_x11` **4 passed / 0 failed**（弹层合入后复验）、`protocol_and_resize` **10 passed / 0 failed**；llvmpipe + Xvfb 下覆盖多纹理批次、真实提交到达 X server、连续重建 5 个窗口与双窗口像素隔离；GPU 证据 [linux-x11-native-popup-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-native-popup-gpu-2026-12-03.log)，`protocol/resize` 见 [linux-x11-tree-aria-gpu-2026-12-03.log](evidence/cross-platform/linux-x11-tree-aria-gpu-2026-12-03.log) |
 | X11 IBus InputContext 显式销毁 | 真实 IBus 1.5.26 + libpinyin + Xvfb：两个独立弹层 context 各自获得不同对象路径，FocusIn / FocusOut 后通过 `org.freedesktop.IBus.Service.Destroy` 显式销毁；真实 IBus 定向 **1/1**、X11 lib **156/156**、真实 X11 弹层 IME **8/8**、完整 `real_window` **72 passed / 2 ignored**、clippy `-D warnings` 通过。证据 [linux-ibus-destroy-2026-12-06.log](evidence/linux-ibus-destroy-2026-12-06.log)、[完整 real_window](evidence/cross-platform/linux-x11-real-window-ibus-destroy-2026-12-06.log) | <!-- counts-exempt -->
 | Linux x11 `clippy --all-targets -- -D warnings` | exit 0（补上 Windows 门禁看不到的 `#[cfg(unix)]` 代码） |
-| Linux `render stroke_round_aa` / `extras sgr_reverse` / `ui+widgets` / `full workspace` | 全部 exit 0（脚本汇总 15/15） |
+| Linux `render stroke_round_aa` / `extras sgr_reverse` / `ui+widgets` / `full workspace` | 全部 exit 0（脚本汇总 16/16） |
 | Linux `y901-render --features shaping --lib` 定向 | **142 passed / 0 failed / 1 ignored**；覆盖 shaped 布局缓存、LUT 键、字形贴图与 SIMD/标量逐像素对拍，证据 [linux-shaping-glyphcache-2026-12-03.log](evidence/cross-platform/linux-shaping-glyphcache-2026-12-03.log) | <!-- counts-exempt -->
 
 > 该表当前值来自 2026-12-08 0.13 M2 完整 15 步全量复测（`HEAD=de38732`，
@@ -185,7 +221,7 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 > 用例 + 1 条 doctest）。
 > 更早的首次 1031（Web ARIA 接线前）见 git 历史与本文件旧版本。
 
-> Linux 当前机器证据：[`linux-verify-2026-12-08-0.13.1.log`](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)；该日志带 `HEAD=4faa752` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`，全量 **2230 passed / 44 ignored / 269 targets**，是 0.13.1 元数据热修的干净树证据。0.13.0 的对应日志为 [`linux-verify-2026-12-08.log`](evidence/cross-platform/linux-verify-2026-12-08.log)（`HEAD=cf800c0`）。M3 历史干净树证据（2204/44/269）记录在历史文档与 git 历史中；上一轮 M2 证据为 [`linux-verify-2026-12-08-m2-isolation.log`](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)，0.12.0 发布证据为 [`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)。更早记录均为历史对照：
+> Linux 历史机器证据：[`linux-verify-2026-12-08-0.13.1.log`](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)；该日志带 `HEAD=4faa752` / `WORKTREE_DIRTY=0` 戳，15 步全 0 且 `SKIP_COUNT=0`，全量 **2230 passed / 44 ignored / 269 targets**，是 0.13.1 元数据热修的干净树证据。0.13.0 的对应日志为 [`linux-verify-2026-12-08.log`](evidence/cross-platform/linux-verify-2026-12-08.log)（`HEAD=cf800c0`）。M3 历史干净树证据（2204/44/269）记录在历史文档与 git 历史中；上一轮 M2 证据为 [`linux-verify-2026-12-08-m2-isolation.log`](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)，0.12.0 发布证据为 [`linux-verify-2026-12-07.log`](evidence/cross-platform/linux-verify-2026-12-07.log)。更早记录均为历史对照：<!-- counts-exempt -->
 > 上一轮 [`linux-verify-form-field-nested-2026-12-04.log`](evidence/cross-platform/linux-verify-form-field-nested-2026-12-04.log)、
 > 上一轮 [`linux-verify-disabled-controls-2026-12-04.log`](evidence/cross-platform/linux-verify-disabled-controls-2026-12-04.log)、
 > 上一轮 [`linux-verify-slider-input-2026-12-04.log`](evidence/cross-platform/linux-verify-slider-input-2026-12-04.log)、
@@ -221,7 +257,7 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | Win32 会话接线 | [x] 已实现（工作树） | `Win32Runtime` 已实现 `SessionSpawner` / `run_session` 与平台聚焦请求，每个窗口独立线程；仅代表代码落盘。 |
 | Win32 真窗口 | [x] 动态生命周期/焦点/IME/DPI 已实测 | `session_runtime` **2 passed**（3 窗→关中间→开第 4 窗、工厂 panic）；`native_popup_win32 --include-ignored --test-threads=1` **24 passed**：双窗口会话聚焦优先当前弹层、旧弹层迟到 `WM_IME_ENDCOMPOSITION` 不清新焦点、弹层自身 `WM_DPICHANGED` 更新 scale/字体且几何仍由 `UiTree` 单一所有。IME/DPI 仍使用合成消息与 forced-soft，不等同真实输入法/物理跨显示器。 |
 | X11 会话接线 | [x] 已实现（工作树） | `X11Runtime` 已实现 `SessionSpawner` / `run_session`，`request_focus` 使用 EWMH `_NET_ACTIVE_WINDOW` 并回退 `SetInputFocus`；仅代表代码落盘。 |
-| X11 Xvfb | [x] 动态生命周期/聚焦/20 轮/grab/XID 已实测 | WSL + `xvfb-run`：`real_window` **72 passed / 2 ignored**，新增外部占用指针→帧边界恢复→Up 后 Ungrab+Sync 回归；`WM_DELETE_WINDOW` 批准后主窗 XID 消失、root children 回基线、grab 可用。`session_runtime --ignored` **3 passed**：20 轮每轮创建主窗 + 原生弹层，关闭后两个 XID 消失、root children 回基线、grab 可用；线程数 45→2。真实 WM/EWMH 时序仍未覆盖。 |
+| X11 Xvfb | [x] 动态生命周期/聚焦/20 轮/grab/XID 已实测 | WSL + `xvfb-run`：`real_window` **72 passed / 2 ignored**，新增外部占用指针→帧边界恢复→Up 后 Ungrab+Sync 回归；`WM_DELETE_WINDOW` 批准后主窗 XID 消失、root children 回基线、grab 可用。`session_runtime --ignored` **3 passed**：20 轮每轮创建主窗 + 原生弹层，关闭后两个 XID 消失、root children 回基线、grab 可用；线程数 45→2。该历史行未覆盖真实 WM/EWMH；2026-12-10 已由 Xvfb + Openbox 自动套件补验，完整桌面 WM 仍未覆盖。 |
 | 平台会话测试代码 | [x] 已执行 | Win32 `session_runtime` 2 passed、`native_popup_win32` 24 passed；X11 普通 2 passed / 3 ignored，`--ignored` 下 3 passed；runtime 会话控制契约 8 passed。 |
 | 跨窗口拖放 | [x] 边界已记录 | Win32 是 HWND 级 `WM_DROPFILES`，X11 是每窗口 XDND；会话层没有进程内跨窗口 payload。应用需共享模型/命令或走 OS 拖放目标；不把平台级语义伪装成会话能力。 |
 | Web unsupported | [x] 已实现 | `WasmRuntime::run_session` 明确返回单 page/canvas unsupported；多个 canvas runtime 不伪装成同一会话。 |
@@ -233,10 +269,10 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | M4 + ARIA Windows 工作树（2026-12-08，基线 `7f0679b` + 未提交改动，代码随后提交为 `34213a9`） | [x] 本机通过 | 默认 **2286 / 0 failed / 101 ignored / 269 targets**，`--include-ignored` **2387 / 0 failed**，inventory **232 / 2378**；workbench 独立 manifest 9/9 单测、fmt、clippy、wasm32 check 与 a11y Web smoke 通过。计数不是干净树发布证据。<!-- counts-exempt --> |
 | M4 Linux/Web（2026-12-08，工作树） | [x] 通过 | Linux Xvfb 三个真实 X11 窗口（1080x720 / 460x320 / 460x420），SoftBackend + MIT-SHM，截图非黑屏；Workbench Web smoke 的 Ctrl+K 打开/关闭与 canvas 像素断言通过；完整 Web smoke 末行 `WEB SMOKE: PASS`，WebGL wasm 1,133,829 / 1,245,184 B。证据 [Linux](evidence/cross-platform/workbench-linux-xvfb-2026-12-08.log)、[Workbench Web](evidence/cross-platform/workbench-web-smoke-2026-12-08.log)、[完整 Web](evidence/cross-platform/web-smoke-2026-12-08.log) |
 | 0.13.1 严格门禁（2026-12-08，干净树 `HEAD=7bbf409`，代码候选 `01b0003`） | [x] 本机通过 | `gate.ps1 -ReleaseEvidence -Online -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）输出 **`GATE OK`**：2305 passed / 0 failed / 101 ignored / 269 targets，inventory 232/2397，`shaped_d3d` 实际通过，真实 Chrome Web smoke、模板生命周期与 Win32 UIA 9/9 全过，clippy 0 warning，audit 0 vulnerabilities。`WORKTREE_DIRTY=0`。证据 [严格门禁日志](evidence/gate-0.13.1-2026-12-08.log)、[UIA 日志](evidence/a11y-smoke-2026-12-08-0.13.1.log)。<!-- counts-exempt --> |
-| 0.13.1 Linux 全量（2026-12-08，干净树 `HEAD=4faa752`） | [x] 通过 | `scripts/linux-verify.sh` 15/15 步 `EXIT_0`、`SKIP_COUNT=0`：**2230 passed / 0 failed / 44 ignored / 269 targets**；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest、workspace clippy 0 warning。`WORKTREE_DIRTY=0`。证据 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)、[linux-numbers.txt](evidence/linux-numbers.txt)。 |
+| 0.13.1 Linux 全量（2026-12-08，干净树 `HEAD=4faa752`，历史） | [x] 通过 | `scripts/linux-verify.sh` 15/15 步 `EXIT_0`、`SKIP_COUNT=0`：**2230 passed / 0 failed / 44 ignored / 269 targets**；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest、workspace clippy 0 warning。`WORKTREE_DIRTY=0`。证据 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-0.13.1.log)、[linux-numbers.txt](evidence/linux-numbers.txt)。<!-- counts-exempt --> |
 | 0.13.1 发布结果（2026-12-08） | [x] 已发布 | 12/12 crate 在 crates.io 为 `0.13.1` 且 `yanked=false`；README 已确认显示 `y901 = "0.13.1"` 且无 “not published”；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200 且 `All builds succeeded`。证据 [publish](evidence/publish-v0.13.1-2026-12-08.log)、[README](evidence/crates-io-readme-v0.13.1-2026-12-08.log)、[consumer](evidence/downstream-consumer-v0.13.1-2026-12-08.log)、[docs.rs](evidence/docsrs-v0.13.1-2026-12-08.log)。 |
 | 0.13.0 / 0.13.1 GitHub Release（2026-12-08） | [x] 已创建 | 两个 Release 均验证 `draft=false`、`prerelease=false`：[v0.13.0](https://github.com/901548/y901/releases/tag/v0.13.0)、[v0.13.1](https://github.com/901548/y901/releases/tag/v0.13.1)。证据 [github-release](evidence/github-release-v0.13.1-2026-12-08.log)。 |
-| 0.13.0 收尾 Linux 全量（2026-12-08，干净树 `HEAD=cf800c0`） | [x] 通过 | `scripts/linux-verify.sh` 15/15 步 `EXIT_0`、`SKIP_COUNT=0`：**2230 passed / 0 failed / 44 ignored / 269 targets**；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest、workspace clippy 0 warning。`WORKTREE_DIRTY=0`。证据 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08.log)、[linux-numbers.txt](evidence/linux-numbers.txt)。 |
+| 0.13.0 收尾 Linux 全量（2026-12-08，干净树 `HEAD=cf800c0`，历史） | [x] 通过 | `scripts/linux-verify.sh` 15/15 步 `EXIT_0`、`SKIP_COUNT=0`：**2230 passed / 0 failed / 44 ignored / 269 targets**；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest、workspace clippy 0 warning。`WORKTREE_DIRTY=0`。证据 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08.log)、[linux-numbers.txt](evidence/linux-numbers.txt)。<!-- counts-exempt --> |
 | M4 推送与 CI（2026-12-08，`0c7c97f`） | [x] 通过 | main CI `47978202142` **11/11 job 全绿**；Windows gate 使用 `-SkipGpu -WebSmoke`，Linux job 的 `Reference app workbench` 步骤成功。托管 runner 无硬件 GPU，GPU 证据仍以本机 `GATE OK` 为准。证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log) |
 | CommandPalette ARIA 推送与 CI（2026-12-08，`34213a9`） | [x] 通过 | main CI `47985615631` **11/11 job 全绿**；`web ARIA mirror` job 覆盖 wasm32 + `a11y`，Windows gate 覆盖新增 ARIA 单测、严格 Web smoke 与 workbench DOM 断言。托管 Windows gate 仍为 `-SkipGpu`，GPU 证据以本机 `GATE OK` 为准。证据 [ci-34213a9-2026-12-08.log](evidence/ci-34213a9-2026-12-08.log) |
 | M4 Windows 三窗口视觉/交互走查 | [x] 已通过 | Windows 11 build 26200 / 125% DPI 下三个真实窗口截图检查，命令面板、空名称校验、保存、F1 聚焦、关闭/重开检查器、偏好开关联动均通过。走查发现标题栏空白并修复：`WM_NCCREATE` 现在调用 `DefWindowProcW`，新增 `window_caption_uses_options_title` 回归（后端 lib 165 passed / 2 ignored）。证据 [走查日志](evidence/cross-platform/workbench-windows-visual-2026-12-08.log)。真实输入法、物理跨显示器与真人读屏仍为手工项。<!-- counts-exempt --> |
@@ -247,8 +283,51 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | 0.13.0 收尾打包预检（2026-12-08，干净树 `HEAD=eab29f5`） | [x] 通过 | `check-packaging.ps1` 按依赖顺序验证 **12/12** crate 均可打包；未上传 crates.io。证据 [打包预检](evidence/packaging-0.13-release-2026-12-08.log)。 |
 | 0.13.0 收尾 API 兼容性（2026-12-08，干净树 `HEAD=4c556de`） | [x] 通过 | `cargo semver-checks check-release --workspace --baseline-rev v0.12.0` exit 0；**196 checks / 196 pass / 57 skip**，输出 `no semver update required`。证据 [semver-checks](evidence/semver-checks-v0.12.0-2026-12-08-0.13-release.log)。 |
 | 0.13.0 收尾依赖策略（2026-12-08，干净树 `HEAD=4c556de`） | [x] 在线模式通过 | GitHub 443 当时不可达；通过 git `url.insteadOf` 把规范 RustSec URL 映射到本地 `cargo-audit` 缓存（commit `c12b32d`，2026-12-08 09:22 +0100），`cargo deny check` 输出 `advisories ok, bans ok, licenses ok, sources ok`。未伪造或跳过 advisory 数据。证据 [cargo-deny 在线镜像](evidence/cargo-deny-online-mirror-2026-12-08-0.13-release.log)。 |
+| 0.14 自动 Web 矩阵（2026-12-09，工作树） | [x] NON-RELEASE | Chrome **158.0.8127.91**（系统 channel）、Firefox **159.0**、WebKit **27.2** MiniBrowser 均真实启动 **9 阶段、0 FAIL、`skips=[]`**，矩阵 `releasePass=true`；composition 由 DOM `CompositionEvent` 合成验证，`fullscreen.no-gesture` 在用户激活失效后验证。WebKit 不是 Safari/macOS，synthetic composition 不是真实 OS IME；真实 IME、Safari、物理 GPU 与手工验收行仍未完成，因此 M2 仍为 NON-RELEASE。证据 [跨浏览器日志](evidence/cross-platform/web-cross-browser-2026-12-09.log)。 |
+| 0.14 下游 consumer（2026-12-10，工作树） | [x] NON-RELEASE | 独立 path consumer 的 5 项检查通过；首次实跑抓到 `WindowRequest::Update` 缺少内部 `token`，修复 `scripts/check-consumer.ps1` 后重跑通过。`check-packaging.ps1 -Online` 12/12 可打包；CI packaging job 已接入 local path consumer，尚无 CI 实跑证据。工作树为脏树，不能作为发布证据。 |
+| 0.14 打包构建隔离（2026-12-10，工作树） | [x] NON-RELEASE | `check-packaging.ps1` 将 `cargo package` 验证构建固定到独立 `target\pkg-check\target`，并在 finally 中恢复调用方 `CARGO_TARGET_DIR`；12/12 打包通过后根 `target\debug\deps` 的无哈希 rlib 时间戳与 SHA-256 未变，`cargo test -p y901 --example hello --no-run` 恢复通过。静态 CI 守卫已锁定该隔离契约。 |
+| 0.14 本地严格门禁与模板（2026-12-10，工作树） | [x] NON-RELEASE | 未传 `-SkipGpu` 的 `gate.ps1` 输出 `GATE OK`；`shaped_d3d`、`font_3c_pixels` 实跑，工作区测试 2486 passed / 0 failed，clippy 0 warning，audit 0 vulnerabilities；`check-template.ps1 -Online -SelfTest` native + wasm 与负向自检全部通过。工作树仍有 173 个脏条目，不能作为发布证据。<!-- counts-exempt --> |
 | 0.13.0 跨浏览器出货路径（2026-12-08，工作树） | [x] NON-RELEASE | Firefox 159.0 与 WebKit 27.2 的默认/a11y/WebGL2 阶段全部执行；输出 `PASS (NON-RELEASE; skipped optional stages)`，唯一跳过为 Playwright 无法模拟的 `fullscreen.no-gesture`，JSON `releasePass=false`。WebKit 是 Windows MiniBrowser，不是 Safari/macOS。证据 [跨浏览器日志](evidence/cross-platform/web-cross-browser-2026-12-08-0.13-quality.log)。 |
 | 0.13.0 Workbench Web 复测（2026-12-08，工作树） | [x] NON-RELEASE | 真实 Chrome 中 canvas 像素、必需语义节点、单窗口工具栏不存在、Ctrl+K 打开/关闭与焦点归还、CommandPalette `dialog > textbox + listbox > option` ARIA 全部通过。wasm32 debug + wasm-pack 回退，不是 release 体积证据。证据 [Workbench Web](evidence/cross-platform/workbench-web-smoke-2026-12-08-0.13-quality.log)。 |
+
+## 2026-12-10 验收增量
+
+### Win32：真实微软拼音候选窗与同 HWND 切焦
+
+`scripts/win32-ime-acceptance.ps1` 在**普通交互桌面**中用真实鼠标点击和
+真实 `SendInput` 驱动微软拼音，不使用合成 `WM_IME_*`、也不提供 mock PASS
+分支。当前机器：Windows 10 Home China 25H2 build 26200.9711、Session 1、
+DPI 120、微软拼音 `{E7EA138E-69F8-11D7-A6EA-00065B844310}` 版本
+`10.0.26100.9278`。实跑末行 `WIN32_IME_SMOKE_OK`。
+
+断言全部通过：`SoPY_Comp` 候选窗真实可见且靠近输入框（距离 60.9px）；
+候选窗与目标 `ime_acceptance` 同 PID、同 UI 线程（`boundToTarget=true`），
+不会把全局同名窗口当成目标候选；
+预编辑不进入 UIA `Value`；从“备注”切到“补充备注”时候选窗 `1 → 0`，
+且两个 `TextInput` 的 UIA Value 都为空；返回“备注”后预编辑为空；
+A→B→A 后提交“世界”；候选窗随插入符移动
+`deltaX=40`；`Ctrl+A` 替换为“你好”；Backspace 删除一个已提交字符。
+结果 JSON 的 `candidate.className` 为 `SoPY_Comp`，`candidate.processId` /
+`threadId` 分别等于目标值，当前代码复验截图分别为 26,660 B 与 23,268 B。
+
+产品侧补了同 HWND 控件切焦的 TSF 收口：端到端观察中，微软拼音可能接受
+`ImmNotifyIME(NI_COMPOSITIONSTR, CPS_CANCEL)` 但保留 `SoPY_Comp` 候选 UI，
+因此 Win32 后端同时执行取消请求、同线程 `SetFocus(NULL)` →
+`SetFocus(target)`、IME 世代推进与镜像清空。脚本尚未隔离各调用的独立因果贡献；
+焦点恢复失败会留待下一事件/帧重试。runtime 还会在分发前丢弃旧 IME 世代的
+原始事件。`Table` 编辑单元格补了 `ime_anchor()` 回归，并在切换编辑格时清掉
+旧渲染锚点。候选定位现在只有 `ImmSetCandidateWindow` 实际成功才缓存；失败
+会清缓存并在下一帧重试，不再把被拒绝的坐标当作已应用。
+
+证据：[验收日志](evidence/cross-platform/win32-ime-acceptance-2026-12-10.log)、
+[结果 JSON](evidence/cross-platform/win32-ime-result-2026-12-10.json)、
+[预编辑截图](evidence/cross-platform/win32-ime-preedit-2026-12-10.png)、
+[提交截图](evidence/cross-platform/win32-ime-committed-2026-12-10.png)。
+该 PASS 仅覆盖上述单显示器 Win32 环境；**不是** Web OS IME、Safari/macOS、
+物理多显示器、完整桌面 WM 或真人读屏器证据。A→B 的 B 是专用
+`ime_acceptance` 示例中的第二个单行 `TextInput`“补充备注”；切焦后同时断言
+A、B 的 UIA Value 都为空，已覆盖“旧组合串不落入另一个文本控件”的真机路径。
+0.14 仍为 NON-RELEASE。
 
 ## 2026-12-06 验收增量
 

@@ -51,6 +51,15 @@ function Get-WasmBundleNames([string[]]$Values) {
     )
 }
 
+$artifacts = @{
+    cdylib    = @{ Path = 'target\wasm32-unknown-unknown\release\y901_backend_web.wasm'; Key = 'budget'; Label = 'release cdylib' }
+    default   = @{ Path = 'www\pkg\y901_shell_bg.wasm'; Key = 'bundle_budget_default'; Label = 'www/pkg' }
+    a11y      = @{ Path = 'www\pkg-a11y\y901_shell_bg.wasm'; Key = 'bundle_budget_a11y'; Label = 'www/pkg-a11y' }
+    shaping   = @{ Path = 'www\pkg-shaping\y901_shell_bg.wasm'; Key = 'bundle_budget_shaping'; Label = 'www/pkg-shaping' }
+    webgl     = @{ Path = 'www\pkg-webgl\y901_shell_bg.wasm'; Key = 'bundle_budget_webgl'; Label = 'www/pkg-webgl' }
+    workbench = @{ Path = 'examples\workbench\web\pkg-release\y901_workbench_bg.wasm'; Key = 'bundle_budget_workbench'; Label = 'workbench release bundle' }
+}
+
 if ($SelfTest) {
     $script:failures = 0
     function Check([string]$name, [bool]$ok) {
@@ -65,13 +74,17 @@ if ($SelfTest) {
     Check 'negative budget rejected' (-not (Test-WasmBudgetValue -Bytes 10 -Budget -1))
     Check 'over budget rejected' (-not (Test-WasmBudgetValue -Bytes 101 -Budget 100))
     Check 'exact budget accepted' (Test-WasmBudgetValue -Bytes 100 -Budget 100)
-    $matrix = @(Get-WasmBundleNames -Values @('default,a11y,shaping,webgl'))
+    $matrix = @(Get-WasmBundleNames -Values @('default,a11y,shaping,webgl,workbench'))
     Check 'release bundle matrix parsed' (
-        $matrix.Count -eq 4 -and ($matrix -join ',') -eq 'default,a11y,shaping,webgl'
+        $matrix.Count -eq 5 -and ($matrix -join ',') -eq 'default,a11y,shaping,webgl,workbench'
     )
     $trimmed = @(Get-WasmBundleNames -Values @('default, a11y', '', ' webgl '))
     Check 'bundle list trims entries and drops blanks' (
         $trimmed.Count -eq 3 -and ($trimmed -join ',') -eq 'default,a11y,webgl'
+    )
+    Check 'workbench bundle is a known artifact' (
+        $artifacts.ContainsKey('workbench') -and
+        $artifacts['workbench'].Key -eq 'bundle_budget_workbench'
     )
 
     $tmp = [System.IO.Path]::GetTempFileName()
@@ -91,16 +104,8 @@ if ($SelfTest) {
         Write-Host "[wasm-budget] self-test FAILED: $script:failures check(s)"
         exit 1
     }
-    Write-Host '[wasm-budget] SELF-TEST: PASS (bundle list + parser + zero/negative/over/exact budget)'
+    Write-Host '[wasm-budget] SELF-TEST: PASS (bundle list + workbench registration + parser + zero/negative/over/exact budget)'
     exit 0
-}
-
-$artifacts = @{
-    cdylib  = @{ Path = 'target\wasm32-unknown-unknown\release\y901_backend_web.wasm'; Key = 'budget'; Label = 'release cdylib' }
-    default = @{ Path = 'www\pkg\y901_shell_bg.wasm'; Key = 'bundle_budget_default'; Label = 'www/pkg' }
-    a11y    = @{ Path = 'www\pkg-a11y\y901_shell_bg.wasm'; Key = 'bundle_budget_a11y'; Label = 'www/pkg-a11y' }
-    shaping = @{ Path = 'www\pkg-shaping\y901_shell_bg.wasm'; Key = 'bundle_budget_shaping'; Label = 'www/pkg-shaping' }
-    webgl   = @{ Path = 'www\pkg-webgl\y901_shell_bg.wasm'; Key = 'bundle_budget_webgl'; Label = 'www/pkg-webgl' }
 }
 
 $budgets = Read-WasmBudget $budgetFile

@@ -12,8 +12,11 @@ case, not the framework's identity or default dependency surface.
 
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
-> [0.13 plan](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) ·
+> [0.14 plan](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) ·
+> [0.13 → 0.14 migration (in progress)](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
+> [0.13 plan (archive)](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) ·
 > [0.13 migration](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
+> [v0.14.0 notes (release candidate)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
 > [v0.13.1 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
 > [v0.12.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md) ·
@@ -34,12 +37,13 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 
 ## Install
 
-> v0.13.1 is published on crates.io (2026-12-08). The snippet below is the
-> current registry usage.
+> v0.13.1 is the latest published release on crates.io (2026-12-08).
+> 0.14.0 is in release preparation; the snippet below is the registry usage
+> for the pending release.
 
 ```toml
 [dependencies]
-y901 = "0.13.1"
+y901 = "0.14.0"
 ```
 
 `y901` is the **single entry point**: it re-exports the general-purpose
@@ -47,10 +51,10 @@ implementation crates. Terminal support is an explicit optional extension:
 
 ```toml
 # Option A: enable the facade feature (legacy alias: "extras")
-y901 = { version = "0.13.1", features = ["terminal"] }
+y901 = { version = "0.14.0", features = ["terminal"] }
 
 # Option B: depend on the extension directly
-y901-extras = "0.13.1"
+y901-extras = "0.14.0"
 ```
 
 The default `y901` dependency graph contains **no `y901-extras`, terminal widget,
@@ -86,6 +90,7 @@ cargo run -p y901-shell --example table         # table multi-select, multi-sort
 cargo run -p y901-shell --example list_view     # virtual list, multi-select and live row filtering
 cargo run -p y901-shell --example alert         # four alert variants
 cargo run -p y901-shell --example form_field    # field layout + aggregated form validation
+cargo run -p y901-shell --example component_gallery  # menu bar / split / scroll / context menu / tooltip / radio group
 cargo run --manifest-path examples/workbench/Cargo.toml  # three-window reference app (run_session + product components)
 cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/Devanagari/emoji/bidi shaped text
 ```
@@ -101,6 +106,8 @@ cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/
   snapshot, bounded action traces, semantic-tree queries and schema-validated action
   dispatch. Build and troubleshooting steps are in the
   [Web runbook](https://github.com/901548/y901/blob/main/docs/runbooks/web.md).
+  Build the fixture with `scripts/web-build.ps1 -Profile release -DevTools`; production
+  release intentionally omits `y901_tree_probe*` / `y901_debug_*`.
 - **Web accessibility:** enable the `a11y` feature for the hidden ARIA mirror. The Web
   smoke covers AX roles, names, values, the IME focus proxy and form live-region
   freshness; `www/a11y-form.html` is the dedicated form fixture. Human screen-reader
@@ -111,19 +118,19 @@ cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/
 
 | Category | Widgets |
 |---|---|
-| Input | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` |
+| Input | `Button` `TextInput` `TextArea` `Checkbox` `RadioGroup` `Switch` `Slider` `NumberInput` `ComboBox` |
 | Form | `FormField` (label/help/error semantics) + `Form` (ordered validation, error summary, first-invalid focus) + `DatePicker` |
 | Layout | `Flex` (with `radius`/`border`) `Grid` `Stack` `ScrollView` `SplitView` `Tabs` |
 | Data | `Table` (editable cells) `ListView` `TreeView` `Image` `RichText` `TextLabel` |
-| Feedback | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` `ToastQueue` |
-| Navigation | `CommandPalette` `Menu` `Dialog` `ContextMenu` `Tooltip` |
+| Feedback | `Spinner` `ProgressBar` `EmptyState` `ErrorState` `Alert` `ToastQueue` `Badge` `Skeleton` |
+| Navigation | `CommandPalette` `Menu` `MenuBar` `Dialog` `ContextMenu` `Tooltip` `Popover` |
 
 ## Known limitations
 
 - **International text: shaped widget paths are partially usable, opt-in.** The default
   build keeps the original cell pipeline — one cmap glyph per character, laid out on the
   monospace cell grid. The `shaping` feature (off by default; use
-  `y901 = { version = "0.11", features = ["shaping"] }`) adds a rustybuzz shaping pass,
+  `y901 = { version = "0.14.0", features = ["shaping"] }`) adds a rustybuzz shaping pass,
   Unicode bidi (P2/P3 direction + visual reordering), grapheme-cluster segmentation and a
   platform fallback font chain (Windows: Segoe UI/Tahoma/YaHei/SimSun/Nirmala; Linux:
   DejaVu/Noto). `SoftBackend` / `GpuCanvas` shaped drawing and measurement, plus
@@ -229,9 +236,14 @@ It is also the maintained home for terminal support; there is no separate
 
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) — install, first window, next steps
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) — support tiers and out-of-scope platforms
-- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) — historical roadmap (2026-11-21); current work is in PLAN_0.13.0.md
-- [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) — active 0.13 plan: contracts, performance, application shell, product components
+- [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) — historical roadmap (2026-11-21); current work is in PLAN_0.14.0.md
+- [docs/PLAN_0.14.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) — active 0.14 plan: developer tools, real-device validation, Web release gate
+- [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) — completed 0.13 plan (archive)
+- [docs/COMPONENT_CATALOG.md](https://github.com/901548/y901/blob/main/docs/COMPONENT_CATALOG.md) — widget catalog, examples and feature matrix
+- [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md) — app patterns: timers, status bars, accordions and invalidation
+- [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) — 0.13 → 0.14 migration (development tree, unreleased)
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) — 0.12 → 0.13 migration
+- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) — 0.14.0 release candidate notes
 - [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) — 0.13.1 metadata hotfix notes
 - [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) — 0.13.0 release notes
 - [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)

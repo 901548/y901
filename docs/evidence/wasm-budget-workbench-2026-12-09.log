@@ -1,0 +1,16 @@
+# Workbench release Web wasm budget
+DATE=2026-12-09
+HEAD=717fddd1d31204888127170fc4d78822a39c7bd3
+WORKTREE_DIRTY=116
+PROFILE=release+a11y
+BUNDLE=examples/workbench/web/pkg-release/y901_workbench_bg.wasm
+[workbench-web] wasm-bindgen C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-f05731ca79317434\wasm-bindgen.exe (version 0.2.130, workbench lock 0.2.130)
+[workbench-web] build wasm32 release + a11y -> F:\Y901\target\workbench-web-release
+[workbench-web] cargo build finished
+[workbench-web] wasm-bindgen -> F:\Y901\examples\workbench\web\pkg-release
+[workbench-web] release bundle = 1,413,367 B
+[wasm-budget] required: workbench
+[wasm-budget] PASS: workbench release bundle = 1,413,367 B / budget 1,835,008 B (workbench)
+[wasm-budget] OK: all required wasm artifacts are within budget
+[workbench-web] PASS: release bundle is within its independent budget
+EXIT_CODE=0

@@ -491,6 +491,18 @@ foreach ($f in $docFiles) {
         $x = [regex]::Replace($x, '\*\*(\d+)\*\*(\s*)passed', { param($m) "**$passed**$($m.Groups[2].Value)passed" })
         $x = [regex]::Replace($x, '\*\*(\d+)\*\*(\s*)failed', { param($m) "**$failed**$($m.Groups[2].Value)failed" })
         $x = [regex]::Replace($x, '\*\*(\d+)\*\*(\s*)ignored', { param($m) "**$ignored**$($m.Groups[2].Value)ignored" })
+        # 摘要常把三个字段放进同一组加粗：`**N passed / M ignored / K targets**`。
+        # 上面的“数字单独加粗”规则匹配不到这种形式，导致 sync 跑完 -Check 仍报 stale。
+        $x = [regex]::Replace(
+            $x,
+            '默认\s*\*\*(\d+)\s+passed\s*/\s*(\d+)\s+ignored\s*/\s*(\d+)\s+targets\*\*',
+            { param($m) "默认 **$passed passed / $ignored ignored / $targets targets**" }
+        )
+        $x = [regex]::Replace(
+            $x,
+            '(--include-ignored`?\s*\*\*)(\d+)(\s+passed\*\*)',
+            { param($m) "$($m.Groups[1].Value)$includePassed$($m.Groups[3].Value)" }
+        )
         $x
     })
     # **派生表述**也要能自动改写，否则每次计数变化都要手工对齐。

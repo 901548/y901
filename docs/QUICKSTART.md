@@ -26,7 +26,7 @@ Add the single entry crate:
 ```toml
 # Cargo.toml
 [dependencies]
-y901 = "0.12.0"
+y901 = "0.14.0"
 ```
 
 > Working inside this repository instead? Use a path dependency:
@@ -105,8 +105,11 @@ clicks. The loop redraws only what changed.
   `run_session`, `CommandPalette`, editable `Table`, `ToastQueue` and `DatePicker`.
 - Learn the widget model: `docs/FRAMEWORK_GUIDE.md` (component development guide) and
   `docs/FRAMEWORK.md` (architecture).
+- Copy the app-level patterns for timers, status bars and accordions from
+  `docs/COOKBOOK.md`.
 - Check the support matrix before choosing a platform: `docs/PLATFORMS.md`.
-- Current gaps and their plan: `docs/ROADMAP.md`.
+- Component catalog and feature matrix: `docs/COMPONENT_CATALOG.md`.
+- Current plan: `docs/PLAN_0.14.0.md`; historical roadmap: `docs/ROADMAP.md`.
 
 ## Troubleshooting
 
@@ -115,4 +118,4 @@ clicks. The loop redraws only what changed.
 | `DISPLAY 未设置` / `DISPLAY is not set` | No X server reachable. Run inside an X session, or use `xvfb-run -a cargo run` for a headless smoke test. |
 | Window opens but the exe fails to start on a clean Windows machine | The VC++ runtime is missing; install the redistributable or build with the GNU toolchain. |
 | Text is misaligned with a proportional font | The cell model assumes monospace. Keep the default `NSimSun`, or use a monospace family. |
-| Arabic/Indic text renders in isolated glyphs | Expected: there is no shaping engine yet (see README "Known limitations"). |
+| Arabic/Indic text renders in isolated glyphs | Enable the opt-in `shaping` feature; the default build keeps the monospace cell pipeline (see README "Known limitations"). |

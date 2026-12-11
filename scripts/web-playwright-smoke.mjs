@@ -22,10 +22,22 @@
 // Usage:
 //   node scripts/web-playwright-smoke.mjs --base-url=http://127.0.0.1:9000 \
 //     --browsers=firefox,webkit --output-dir=target/web-cross-browser
+//     --bundle-root=www --expected-bundle-hash=<sha256>
+//   Add --chromium-channel=chrome to launch stable Google Chrome through
+//   Playwright's system channel instead of the bundled Chromium build.
 
 import { mkdir, writeFile } from 'node:fs/promises';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { computeBundleHash } from './bundle-hash.mjs';
 
 const ARG = new Map();
 for (const raw of process.argv.slice(2)) {
@@ -41,15 +53,135 @@ const browsers = (ARG.get('browsers') ?? 'firefox,webkit')
 const outputDir = resolve(ARG.get('output-dir') ?? 'target/web-cross-browser');
 const timeoutMs = Number(ARG.get('timeout-ms') ?? '15000');
 const editableMirrorStage = ARG.get('editable-mirror') !== '0';
+const chromiumChannel = (ARG.get('chromium-channel') ?? '').trim();
 const allowSkip =
   ARG.get('allow-skip') === '1' ||
   process.env.Y901_ALLOW_SKIP === '1';
+const bundleRoot = (ARG.get('bundle-root') ?? '').trim();
+const expectedBundleHash = (ARG.get('expected-bundle-hash') ?? '')
+  .trim()
+  .toLowerCase();
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const uniqueMarker = (prefix) =>
   `${prefix}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function bindBundle(rootPath, expectedHash) {
+  const resolvedRoot = rootPath ? resolve(rootPath) : '';
+  const expected = String(expectedHash ?? '').trim().toLowerCase();
+  if (!resolvedRoot || !existsSync(resolvedRoot)) {
+    return {
+      root: resolvedRoot,
+      expectedHash: expected,
+      actualHash: '',
+      files: 0,
+      bound: false,
+      error: 'bundle root is missing',
+    };
+  }
+  try {
+    const computed = computeBundleHash(resolvedRoot);
+    return {
+      root: resolvedRoot,
+      expectedHash: expected,
+      actualHash: computed.hash,
+      files: computed.files,
+      bound:
+        /^[0-9a-f]{64}$/.test(expected) && computed.hash === expected,
+      error: '',
+    };
+  } catch (error) {
+    return {
+      root: resolvedRoot,
+      expectedHash: expected,
+      actualHash: '',
+      files: 0,
+      bound: false,
+      error: error?.message ?? String(error),
+    };
+  }
+}
+
+function runBundleSelfTest() {
+  const root = mkdtempSync(join(tmpdir(), 'y901-playwright-bundle-'));
+  const failures = [];
+  const check = (name, condition) => {
+    if (condition) {
+      console.log(`[web-cross-browser] bundle self-test ok: ${name}`);
+    } else {
+      failures.push(name);
+    }
+  };
+  try {
+    mkdirSync(join(root, 'pkg', 'snippets', 'a'), { recursive: true });
+    writeFileSync(join(root, 'interaction.html'), '<!doctype html>\n');
+    writeFileSync(join(root, 'pkg', 'y901_shell.js'), 'export {};\n');
+    writeFileSync(join(root, 'pkg', 'snippets', 'a', 'inline0.js'), 'a\n');
+    const initial = computeBundleHash(root);
+    const accepted = bindBundle(root, initial.hash);
+    check('expected hash matches recomputed bundle', accepted.bound === true);
+    check(
+      'wrong expected hash is rejected',
+      bindBundle(root, '0'.repeat(64)).bound === false
+    );
+    check(
+      'missing expected hash is rejected',
+      bindBundle(root, '').bound === false
+    );
+    writeFileSync(join(root, 'pkg', 'snippets', 'a', 'inline0.js'), 'b\n');
+    const changedSnippet = computeBundleHash(root);
+    check(
+      'recursive hash covers snippets',
+      changedSnippet.hash !== initial.hash
+    );
+    check(
+      'stale expected hash after snippet change is rejected',
+      bindBundle(root, initial.hash).bound === false
+    );
+    writeFileSync(join(root, 'interaction.html'), '<!doctype html><p>x</p>\n');
+    const changedPage = computeBundleHash(root);
+    check(
+      'recursive hash covers www pages',
+      changedPage.hash !== changedSnippet.hash
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  if (failures.length > 0) {
+    console.error(
+      `[web-cross-browser] bundle self-test FAIL: ${failures.join(', ')}`
+    );
+    process.exit(1);
+  }
+  console.log('[web-cross-browser] BUNDLE SELF-TEST PASS');
+  process.exit(0);
+}
+
+if (ARG.get('self-test') === '1') {
+  runBundleSelfTest();
+}
+
+function browserImplementation(name) {
+  if (name === 'webkit') return 'WebKit/MiniBrowser (not Safari)';
+  if (name === 'chromium') {
+    return chromiumChannel === 'chrome'
+      ? 'Google Chrome (system channel)'
+      : 'Playwright Chromium (bundled)';
+  }
+  if (name === 'firefox') return 'Playwright Firefox';
+  return name;
+}
+
+function browserLaunchMode(name) {
+  if (name === 'chromium') {
+    return chromiumChannel === 'chrome'
+      ? 'system-channel-chrome'
+      : 'bundled-chromium';
+  }
+  return 'playwright-bundled';
 }
 
 function findNode(node, id) {
@@ -89,6 +221,11 @@ async function loadPlaywright() {
 
 async function newCheckedPage(browser, name) {
   const page = await browser.newPage({ viewport: { width: 1200, height: 760 } });
+  // Chrome requests /favicon.ico even when the acceptance page has no icon;
+  // answer it here so a browser-only 404 does not mask real page errors.
+  await page.route('**/favicon.ico', (route) =>
+    route.fulfill({ status: 204, body: '' })
+  );
   const errors = [];
   page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
   page.on('console', (message) => {
@@ -717,6 +854,93 @@ async function waitForEditableMirror(
   );
 }
 
+// Playwright has no cross-engine native IME primitive. This DOM-level check
+// dispatches the same composition boundary events the backend listens for and
+// asserts preedit/commit state; physical OS IME candidate UI remains manual.
+async function runDomComposition(
+  page,
+  { id, multiline, preedit, commit, label }
+) {
+  const before = await readEditableMirrorState(page);
+  assert(
+    before.activeY901Id === id && before.activeOwner !== '',
+    `${label}: editable mirror is not the active DOM focus surface`
+  );
+  const initial = before.activeText;
+
+  const dispatch = (type, text, data) =>
+    page.evaluate(
+      ({ type, text, data }) => {
+        const mirror = document.activeElement;
+        if (
+          !mirror ||
+          !mirror.hasAttribute('data-y901-editable-owner')
+        ) {
+          throw new Error('editable mirror is no longer the active element');
+        }
+        if (text !== null) {
+          mirror.textContent = text;
+          const node = mirror.firstChild;
+          if (!node) {
+            throw new Error('editable mirror has no text node');
+          }
+          const range = document.createRange();
+          range.setStart(node, Math.min(text.length, node.textContent.length));
+          range.collapse(true);
+          const selection = document.getSelection();
+          if (!selection) {
+            throw new Error('document selection is unavailable');
+          }
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        return mirror.dispatchEvent(
+          new CompositionEvent(type, {
+            bubbles: true,
+            data,
+          })
+        );
+      },
+      { type, text, data }
+    );
+
+  const wait = (predicate, message) =>
+    multiline
+      ? waitForTextArea(page, predicate, message, id)
+      : waitForTextInput(page, predicate, message, null, id);
+
+  await dispatch('compositionstart', null, '');
+  await dispatch('compositionupdate', `${initial}${preedit}`, preedit);
+  const composing = await wait(
+    (state) => state.text === initial && state.preedit === preedit,
+    `${label}: preedit`
+  );
+
+  await dispatch('compositionend', `${initial}${commit}`, commit);
+  const committed = await wait(
+    (state) => state.text === `${initial}${commit}` && state.preedit === '',
+    `${label}: commit`
+  );
+  const after = await waitForEditableMirror(
+    page,
+    (state) =>
+      state.activeY901Id === id &&
+      state.activeText === `${initial}${commit}`,
+    `${label}: mirror commit`
+  );
+
+  return {
+    status: 'PASS',
+    source: 'synthetic DOM CompositionEvent',
+    initial,
+    preedit: composing.preedit,
+    composingText: composing.text,
+    text: committed.text,
+    mirrorText: after.activeText,
+    cursor: committed.cursor,
+  };
+}
+
 function utf16OffsetFromUtf8Byte(text, byteOffset) {
   let bytes = 0;
   let offset = 0;
@@ -1216,6 +1440,14 @@ async function runEditableMirror(browser, name) {
     'editable mirror replacement sync'
   );
 
+  const composition = await runDomComposition(page, {
+    id: config.emailId,
+    multiline: false,
+    preedit: 'ni',
+    commit: '\u4f60',
+    label: 'editable composition',
+  });
+
   await clickTreeInput(page, 'y901-canvas', tree, config.phoneId);
   const phone = await waitForTextInput(
     page,
@@ -1335,11 +1567,7 @@ async function runEditableMirror(browser, name) {
       mirrorText: unicodeMirror.activeText,
       enterText: enterMirror.activeText,
     },
-    composition: {
-      status: 'SKIP',
-      reason:
-        'Playwright has no cross-engine IME composition primitive; preedit/commit is covered by Chrome/CDP',
-    },
+    composition,
     selectAll: {
       anchor: selected.anchor,
       cursor: selected.cursor,
@@ -1705,6 +1933,14 @@ async function runEditableTextArea(browser, name) {
     'editable textarea restore multiline mirror'
   );
 
+  const composition = await runDomComposition(page, {
+    id: 'note-in',
+    multiline: true,
+    preedit: 'ni',
+    commit: '\u4f60',
+    label: 'editable textarea composition',
+  });
+
   const disposeInvoked = await page.evaluate(() => {
     if (typeof window.y901Dispose !== 'function') return false;
     window.y901Dispose();
@@ -1756,11 +1992,7 @@ async function runEditableTextArea(browser, name) {
       continuedText: continued.text,
       continuedMirrorText: continuedMirror.activeText,
     },
-    composition: {
-      status: 'SKIP',
-      reason:
-        'Playwright has no cross-engine IME composition primitive; textarea preedit/commit remains Chrome/CDP evidence',
-    },
+    composition,
     selectAll: {
       anchor: selected.anchor,
       cursor: selected.cursor,
@@ -2018,10 +2250,9 @@ async function runFullscreen(browser, name) {
     return result;
   }
 
-  // Playwright's page.evaluate carries transient user activation in these
-  // headless builds, so it cannot reproduce the no-gesture rejection covered
-  // by the Chrome/CDP smoke. Do not turn that environment difference into a
-  // false framework failure; record it as an explicit SKIP on the sub-check.
+  // page.evaluate itself refreshes transient activation in these headless
+  // builds. Schedule the no-gesture call inside a page timer instead; once
+  // activation expires, the backend sees the same state a real idle page does.
   const activation = await page.evaluate(() => {
     const state = navigator.userActivation;
     return {
@@ -2029,6 +2260,53 @@ async function runFullscreen(browser, name) {
       active: state ? state.isActive === true : null,
     };
   });
+
+  const noGesture = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          const state = navigator.userActivation;
+          let error = '';
+          try {
+            window.y901SetFullscreen(true);
+          } catch (caught) {
+            error = String(caught?.message ?? caught);
+          }
+          resolve({
+            supported: document.fullscreenEnabled === true,
+            activation: {
+              present: Boolean(state),
+              active: state ? state.isActive === true : null,
+            },
+            error,
+            probe: JSON.parse(window.y901FullscreenProbe()),
+          });
+        }, 6500);
+      })
+  );
+  assert(
+    noGesture.supported,
+    'document.fullscreenEnabled must stay true for the no-gesture check'
+  );
+  assert(
+    noGesture.activation.present === true &&
+      noGesture.activation.active === false,
+    `fullscreen timer must run after activation expires: ${JSON.stringify(
+      noGesture.activation
+    )}`
+  );
+  assert(
+    noGesture.error.includes('手势'),
+    `fullscreen no-gesture call should be rejected: ${JSON.stringify(
+      noGesture
+    )}`
+  );
+  assert(
+    noGesture.probe.supported === true &&
+      noGesture.probe.active === false &&
+      noGesture.probe.error === '',
+    `fullscreen no-gesture state changed: ${JSON.stringify(noGesture.probe)}`
+  );
 
   await page.click('#fs-enter');
   const entered = await waitForFullscreen(
@@ -2062,9 +2340,8 @@ async function runFullscreen(browser, name) {
   const result = {
     status: 'PASS',
     supported: true,
-    idleCheck: 'SKIP',
-    idleReason:
-      'Playwright page.evaluate carries transient user activation; no-gesture rejection is covered by Chrome/CDP',
+    idleCheck: 'PASS',
+    noGesture,
     activation,
     entered: true,
     exited: true,
@@ -2692,6 +2969,9 @@ async function runBrowser(playwright, name) {
   const started = Date.now();
   const result = {
     name,
+    implementation: browserImplementation(name),
+    launchMode: browserLaunchMode(name),
+    channel: name === 'chromium' ? chromiumChannel : '',
     status: 'FAIL',
     version: '',
     stage: 'launch',
@@ -2704,7 +2984,15 @@ async function runBrowser(playwright, name) {
       typeof playwright[name]?.launch === 'function',
       `Playwright does not expose browser '${name}'`
     );
-    browser = await playwright[name].launch({ headless: true });
+    const launchOptions = { headless: true };
+    if (name === 'chromium' && chromiumChannel) {
+      assert(
+        chromiumChannel === 'chrome',
+        `unsupported Chromium channel '${chromiumChannel}'; expected chrome`
+      );
+      launchOptions.channel = chromiumChannel;
+    }
+    browser = await playwright[name].launch(launchOptions);
     result.version = browser.version();
 
     result.stage = 'interaction';
@@ -2755,12 +3043,16 @@ async function runBrowser(playwright, name) {
 async function summarizeResult(result) {
   if (result.status === 'INCOMPLETE') {
     return (
-      `INCOMPLETE skips=${result.skips.map((item) => item.stage).join(',')}` +
-      `${result.nonRelease ? ' (allow-skip)' : ''}`
+      `INCOMPLETE implementation=${result.implementation} ` +
+      `skips=${result.skips.map((item) => item.stage).join(',')}` +
+      `${allowSkip ? ' (allow-skip)' : ' (non-release)'}`
     );
   }
   if (result.status !== 'PASS') {
-    return `FAIL stage=${result.stage} error=${result.error.split('\n')[0]}`;
+    return (
+      `FAIL implementation=${result.implementation} stage=${result.stage} ` +
+      `error=${result.error.split('\n')[0]}`
+    );
   }
   const interaction = result.stages.interaction;
   const a11y = result.stages.a11y;
@@ -2772,7 +3064,8 @@ async function summarizeResult(result) {
   const editableMulti = result.stages.editableMulti;
   const webgl = result.stages.webgl;
   return (
-    `PASS version=${result.version} interaction=${interaction.typed}>${interaction.restored} ` +
+    `PASS implementation=${result.implementation} version=${result.version} ` +
+    `interaction=${interaction.typed}>${interaction.restored} ` +
     `unicode=${interaction.unicodeTyped} clipboard=${interaction.clipboardOutbound}/` +
     `${interaction.clipboardIn} tab=${a11y.initialFocus}>${a11y.passwordFocus}>` +
     `${a11y.portFocus}>${a11y.shiftTabFocus} passwordIme=${a11y.passwordImeType} ` +
@@ -2870,15 +3163,28 @@ const failed =
   results.length === 0 || results.some((item) => item.status === 'FAIL');
 const incomplete = results.some((item) => item.status === 'INCOMPLETE');
 const ok = !failed && !incomplete;
+const bundle = bindBundle(bundleRoot, expectedBundleHash);
+const bundleBound = bundle.bound;
 const releasePass =
-  ok && results.every((item) => item.nonRelease !== true);
+  ok &&
+  results.every((item) => item.nonRelease !== true) &&
+  bundleBound;
 const summary = {
   tool: 'playwright',
   platform: process.platform,
   node: process.version,
   baseUrl,
+  chromiumChannel,
   editableMirrorStage,
   allowSkip,
+  bundle: {
+    root: bundle.root,
+    expectedHash: bundle.expectedHash,
+    hash: bundle.actualHash,
+    files: bundle.files,
+    bound: bundleBound,
+    error: bundle.error,
+  },
   browsers: results,
   ok,
   releasePass,

@@ -73,7 +73,7 @@ try {
     $profileName = if ($Dev) { 'debug' } else { 'release' }
     $buildArgs = @(
         'build', '-p', 'y901-shell', '--target', 'wasm32-unknown-unknown',
-        '--features', 'web-editable-mirror'
+        '--features', 'web-editable-mirror,devtools'
     ) + $cargoOffline
     if (-not $Dev) { $buildArgs += '--release' }
 

@@ -1,0 +1,21 @@
+# Workbench release Web smoke (real Chrome)
+DATE=2026-12-10
+HEAD=717fddd1d31204888127170fc4d78822a39c7bd3
+WORKTREE_DIRTY=135
+PROFILE=release
+
+[workbench-smoke] build release bundle with independent budget ...
+[workbench-web] wasm-bindgen C:\Users\Lenovo\AppData\Local\.wasm-pack\wasm-bindgen-f05731ca79317434\wasm-bindgen.exe (version 0.2.130, workbench lock 0.2.130)
+[workbench-web] build wasm32 release + a11y -> F:\Y901\target\workbench-web-release
+[workbench-web] cargo build finished
+[workbench-web] wasm-bindgen -> F:\Y901\examples\workbench\web\pkg-release
+[workbench-web] release bundle = 1,413,644 B
+[wasm-budget] required: workbench
+[wasm-budget] PASS: workbench release bundle = 1,413,644 B / budget 1,835,008 B (workbench)
+[wasm-budget] OK: all required wasm artifacts are within budget
+[workbench-web] PASS: release bundle is within its independent budget
+CDP_RESULT={"mode":"workbench-release","profile":"release","title":"Y901 工作台","canvas":{"width":1182,"height":648,"sampled":109420,"colors":7,"nonBackground":23432},"requiredIds":["workbench.root","workbench.table","workbench.palette","workbench.toasts","workbench.dialog"],"windowToolbarPresent":false,"debugExportsAbsent":true,"debugBridgesAbsent":true,"paletteOpenedByCtrlK":true,"paletteClosedByCtrlK":true,"focusReturned":true,"focusBeforePaletteActive":{"id":"y901-ime","tag":"INPUT","inA11y":false},"focusAfterPaletteActive":{"id":"y901-ime","tag":"INPUT","inA11y":false},"focusBeforePalette":[],"focusAfterPalette":["workbench.table"],"paletteAria":{"dialogRole":"dialog","searchRole":"textbox","listboxRole":"listbox","listboxParent":"workbench.palette","dialogActive":"","listboxActive":"y901-a11y-workbench_u2e_palette_u23_item0","directOptions":0,"listboxOptions":4}}
+WORKBENCH_WEB_PROBE_EXIT=0
+WORKBENCH_WEB_RESULT={"mode":"workbench-release","profile":"release","title":"Y901 工作台","canvas":{"width":1182,"height":648,"sampled":109420,"colors":7,"nonBackground":23432},"requiredIds":["workbench.root","workbench.table","workbench.palette","workbench.toasts","workbench.dialog"],"windowToolbarPresent":false,"debugExportsAbsent":true,"debugBridgesAbsent":true,"paletteOpenedByCtrlK":true,"paletteClosedByCtrlK":true,"focusReturned":true,"focusBeforePaletteActive":{"id":"y901-ime","tag":"INPUT","inA11y":false},"focusAfterPaletteActive":{"id":"y901-ime","tag":"INPUT","inA11y":false},"focusBeforePalette":[],"focusAfterPalette":["workbench.table"],"paletteAria":{"dialogRole":"dialog","searchRole":"textbox","listboxRole":"listbox","listboxParent":"workbench.palette","dialogActive":"","listboxActive":"y901-a11y-workbench_u2e_palette_u23_item0","directOptions":0,"listboxOptions":4}}
+[workbench-smoke] profile=release
+[workbench-smoke] PASS

@@ -6,12 +6,20 @@
 
 function Get-WorkspaceWasmBindgenVersion {
     param(
-        [Parameter(Mandatory = $true)][string]$Root
+        [Parameter(Mandatory = $true)][string]$Root,
+        # Optional second Cargo.lock for independent examples. The default
+        # remains the root workspace lock, so existing callers keep the same
+        # contract.
+        [string]$LockPath = ''
     )
 
-    $lockPath = Join-Path $Root 'Cargo.lock'
+    $lockPath = if ([string]::IsNullOrWhiteSpace($LockPath)) {
+        Join-Path $Root 'Cargo.lock'
+    } else {
+        [IO.Path]::GetFullPath($LockPath)
+    }
     if (-not (Test-Path -LiteralPath $lockPath)) {
-        throw "workspace Cargo.lock 不存在：$lockPath"
+        throw "Cargo.lock 不存在：$lockPath"
     }
     $match = Select-String -LiteralPath $lockPath -Pattern '^name = "wasm-bindgen"$' -Context 0, 2 |
         Select-Object -First 1
@@ -46,10 +54,11 @@ function Get-WasmBindgenCliVersion {
 function Resolve-WorkspaceWasmBindgen {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
-        [string]$ExplicitPath = ''
+        [string]$ExplicitPath = '',
+        [string]$LockPath = ''
     )
 
-    $lock = Get-WorkspaceWasmBindgenVersion -Root $Root
+    $lock = Get-WorkspaceWasmBindgenVersion -Root $Root -LockPath $LockPath
     $expected = [string]$lock.Version
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {

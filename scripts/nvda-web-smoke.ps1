@@ -30,6 +30,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+. (Join-Path $PSScriptRoot 'interactive-desktop-preflight.ps1')
 $runToken = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
     [guid]::NewGuid().ToString('N').Substring(0, 8)
 
@@ -59,6 +60,11 @@ if (-not $Chrome) {
 }
 if (-not $Chrome) { throw '找不到 Chrome/Edge：用 -Chrome <path> 指定浏览器' }
 
+$desktopState = Get-Y901InteractiveDesktopState
+if (-not $desktopState.Available) {
+    Stop-Y901EnvSkip -Source 'nvda-web-smoke' -Reason $desktopState.Reason
+}
+
 $python = (Get-Command python -ErrorAction SilentlyContinue).Source
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $python) { throw '需要 Python 启动静态服务器' }
@@ -77,9 +83,9 @@ $bundleDir = if ($Mirror) { 'pkg-a11y-editable' } else { 'pkg-a11y' }
 $bundlePath = Join-Path $root "www\$bundleDir\y901_shell.js"
 if (-not (Test-Path -LiteralPath $bundlePath)) {
     if ($Mirror) {
-        throw "缺少 www/$bundleDir；先运行 scripts/web-build.ps1 -EditableMirror 或 scripts/web-editable-smoke.ps1"
+        throw "缺少 www/$bundleDir；先运行 scripts/web-build.ps1 -EditableMirror -DevTools 或 scripts/web-editable-smoke.ps1"
     }
-    throw '缺少 www/pkg-a11y；先运行 scripts/web-build.ps1 -A11y'
+    throw '缺少 www/pkg-a11y；先运行 scripts/web-build.ps1 -A11y -DevTools'
 }
 
 $profileKind = if ($Mirror) { 'mirror' } else { 'native' }

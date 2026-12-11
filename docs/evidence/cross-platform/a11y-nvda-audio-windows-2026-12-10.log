@@ -1,0 +1,127 @@
+# NVDA 2026.2 实机音频验收（真实语音事件 + 扬声器回环）
+# 工具：scripts/nvda-a11y-audio-smoke.ps1
+# 目标：target/debug/examples/a11y_demo.exe（--features a11y）
+# 时间：2026-12-10 11:52:07
+
+## 环境
+NVDA=C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\nvda.exe
+config=C:\Users\Lenovo\AppData\Local\Temp\nvda-a11y-config
+voice=HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_zhCN_HuihuiM
+descendants=36
+
+## 范围与边界
+覆盖：真实 NVDA 进程、UIA 动作、默认扬声器 WASAPI 回环、NVDA speech.speak 事件。
+覆盖：标题/按钮/状态行/复选框/开关/滑杆/数值框/文本框/组合框/表格/树及树节点/Tab 顺序。
+边界：静态列表容器不是键盘焦点目标；UIA 树有 List + 项名，但本轮音频不声称完成浏览模式逐项朗读。
+边界：初始告警在窗口首次出现时未自动播报；UIA 树有名字。Polite 状态行已实际播报。
+边界：不是人耳对重音、停顿、语音自然度的主观验收。
+
+## UIA 动作
+recording=started
+window=Y901 无障碍验收 descendants=36
+wait=window
+focus=save-button
+wait=save-action
+focus=checkbox
+wait=checkbox-action
+focus=switch
+wait=switch-action
+focus=slider
+slider-step=0.00999999977648258 slider-expected=0.76
+wait=slider-action
+wait=slider-right
+slider-after-right=0.76
+focus=number-input
+wait=number-action
+wait=number-up
+number-after-up=44
+focus=edit
+wait=edit-action
+list-present=True focusable=False
+focus=combo
+focus=table
+focus=tree
+tree-focus=设置 type=ControlType.Tree
+wait=tree-down
+tree-down-focus=配置 type=ControlType.TreeItem
+wait=tree-right
+tree-right-focus=网络 type=ControlType.TreeItem
+alert-present=True focusable=False
+focus=tab-order-start
+tab-0=启用同步|CheckBox
+tab-1=启用同步|Button
+tab-2=音量|Slider
+tab-3=重试次数|Edit
+tab-4=备注|Edit
+tab-5=优先级|ComboBox
+tab-6=告警统计|Table
+tab-7=网络|TreeItem
+tab-8=保存（Ctrl+S）|Button
+status=已保存 1 次
+
+## NVDA speech.speak（过滤到 Y901）
+Speaking [LangChangeCommand ('zh_CN'), 'Y901 无障碍验收', '窗口', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '保存（Ctrl+S）', '按钮', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '已保存 1 次']
+Speaking [LangChangeCommand ('zh_CN'), '启用同步', '复选框', '未选中', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '启用同步', '切换按钮', 'on', '已按下', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '音量', '滑块', '0.50', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '0.75']
+Speaking [LangChangeCommand ('zh_CN'), '0.76']
+Speaking [LangChangeCommand ('zh_CN'), '重试次数', '编辑框', '42', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '44']
+Speaking [LangChangeCommand ('zh_CN'), '备注', '编辑框', '可编辑文本', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '优先级', '组合框', '请选择', '已折叠', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '告警统计', '表格', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '设置', '树视图', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '1 级', '配置', '已展开', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '网络', '1 级', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '保存（Ctrl+S）', '按钮', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '启用同步', '复选框', '已选中', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '启用同步', '切换按钮', 'off', '未按下', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '音量', '滑块', '0.76', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '重试次数', '编辑框', '44', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '备注', '编辑框', '可编辑文本', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '优先级', '组合框', '请选择', '已折叠', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '告警统计', '表格', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '设置', '树视图', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '网络', '1 级', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '保存（Ctrl+S）', '按钮', CancellableSpeech (still valid)]
+
+## 音频回环
+speaker=扬声器 (Realtek(R) Audio)
+samplerate=48000
+seconds=118.0
+frames=5664000
+channels=2
+peak=0.970931887626648
+rms=0.04724771466736626
+non_silent=True
+wav=F:\Y901\target\nvda-a11y-audio-smoke.wav
+sha256=E12CF02E23F8512226C96CCDDD92063BBD862C725F3E8D91E0206B673DEF61E9
+
+## ASR
+model=large-v3-turbo device=cuda compute_type=float16
+language=zh probability=1
+json=F:\Y901\target\nvda-a11y-audio-smoke-asr.json
+
+[0.00-44.06] GPT 窗口 CHED GPT 区域 框架 F Y901 无障碍验收窗口 保存） 按钮 已保存 1 次 启用同步 复选框 未选中 已选中 启用同步 切换按钮 ON 已按下 未按下 OFF 音量 滑块 0.50 0.75 0.76 重试次数 编辑框 42 43 44 备注 编辑框 可编辑文本
+[44.06-51.06] A 1 优先级组合矿情选择已至告警统计表格
+[51.06-53.28] 设置数式图
+[53.28-56.01] 一级配置已展开
+[56.01-57.40] 网络一级
+[57.40-59.38] 保存
+[59.38-61.86] 启用同步复选矿已
+[61.86-63.66] 启用同步切换按钮
+[63.66-65.54] 音量滑快0.76
+[65.54-66.42] 重视次数
+[66.42-67.36] 编辑矿4
+[67.36-68.68] 备注编辑矿可
+[68.68-72.44] 编辑优先级组合矿情选告警统计表格
+[72.44-74.43] 设置数式图
+[74.43-75.07] 保存
+[75.07-76.66] Ctrl加S
+[76.66-77.57] 按钮
+
+## 结果
+NVDA_AUDIO_SMOKE_OK

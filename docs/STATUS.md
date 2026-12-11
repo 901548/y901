@@ -2,10 +2,262 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
+- **当前快照（2026-12-11，0.14 发布候选，NON-RELEASE）**: Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**；真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；整合门禁 `gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**；`perf-gate.ps1 -Offline` **9/9 PASS**。计数证据绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，不是发布证据；不得 commit/tag/push/publish。在线快速 readiness 的 fmt、版本、semver、semver-checks、`cargo deny`、凭据与 UIA/AT-SPI 机器取证 PASS；剩余 4 个 BLOCKED（脏树、tag、crates.io 上传、Linux 干净树绑定）与 3 个 FAIL（NVDA、Safari、Win32 IME）。<!-- counts-exempt -->
+- **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: 软渲染直通 alpha
+  source-over 在透明目标改为严格预乘合成，补齐不透明快路径、透明目标保留与
+  半透明叠半透明 3 项像素回归；不透明目标热路径不变。复验 Linux 16/16 步
+  `EXIT_0`、`SKIP_COUNT=0`，整棵工作树 `gate.ps1 -WebSmoke -Online`
+  **`GATE OK`**（真实 Chrome 严格 Web smoke `PASS`、在线 audit 0 漏洞），
+  `perf-gate.ps1 -Offline` 9 项 PASS，打包 12/12、独立 path consumer 5/5。
+  readiness 仍因脏树、未创建 tag、未上传 crates.io 与外部设备证据而
+  NON-RELEASE；不得 commit/tag/push/publish。<!-- counts-exempt -->
+- **增量（2026-12-10，0.14 发布候选，NON-RELEASE）**: `run_loop` 帧循环 panic
+  收尾。每轮循环现在有 `catch_unwind` 边界；Host/后端/诊断回调 panic 时先
+  `tree.end_frame()` + `finish_termination`，把清理命令送达 Host，再恢复原始
+  payload；收尾二次 panic 被吞掉，避免 abort。窗口属性 panic 不再本地重复
+  收尾，统一交给外层边界。回归
+  `host_panic_still_runs_final_tick_cleanup_before_unwinding` 与
+  `backend_panic_reports_window_update_failure_before_unwinding`，以及
+  `backend_wait_panic_preserves_payload_even_when_cleanup_panics`；runtime
+  **99 passed**、会话契约 **16 passed**、workspace/fmt/runtime clippy 全绿。<!-- counts-exempt -->
+  当前仍是 `WORKTREE_DIRTY=176` 的非发布快照；不得 commit/tag/push/publish。<!-- counts-exempt -->
+- **增量（2026-12-10，0.14 发布候选，NON-RELEASE）**: 控制接收端退出竞态收口。
+  `WindowControlSender::send` 与 `WindowControlReceiver::drop` 共用 `accepting`
+  闸门，Drop 先关闭接受并排空队列；迟到的 focus/属性更新不再静默丢失，
+  分别记录 `FocusFailed` / `WindowUpdateFailed`。回归 runtime lib **97 passed**、<!-- counts-exempt -->
+  `window_session_contract` **16 passed**、workspace `--all-targets`、fmt、
+  runtime clippy 与全部静态守卫通过。发布 gate 的 `-ReleaseEvidence -A11ySmoke`
+  证据改写到 `target/a11y-smoke-release.log`，不再弄脏干净树。当前仍是
+  `WORKTREE_DIRTY=176` 的非发布快照；不得 commit/tag/push/publish。<!-- counts-exempt -->
+- **增量（2026-12-10，0.14 发布候选，NON-RELEASE）**: 本地默认性能门禁
+  `perf-gate.ps1 -Offline` **9/9 PASS**，summary 为
+  `kind=y901.perf-gate ok=true releaseReady=false`；其中 shaped/bidi 五场景
+  p95 约 **1.18–1.21 ms**、重复 measure p95 **0.175 µs**，atlas pressure
+  112 帧 **0 reload / 热集重光栅化 0 / 上传峰值 1 批、5 矩形、67,648 B**。
+  该结果来自当前 `WORKTREE_DIRTY=173` 的工作树，不能替代干净树发布证据。
+  证据 [perf-gate 日志](evidence/performance/perf-gate-2026-12-10-0.14-candidate.log)、
+  [summary](evidence/performance/perf-gate-summary-2026-12-10-0.14-candidate.json)。
+  2026-12-10 23:07 电池供电复跑为 8/9，仅 shaped p95 4.05–4.47ms 超预算
+  （`% Processor Performance` 约 60%，同机插电时 1.17–1.21ms）；属环境限频，
+  不作为发布证据，不调整预算。
+  不得 commit/tag/push/publish。<!-- counts-exempt -->
+- **增量（2026-12-10，0.14 发布候选，NON-RELEASE）**: 发布卫生与下游 consumer
+  门禁收口。根/Workbench 锁文件把已 yank 的 `serde 1.0.229`、
+  `serde_core` / `serde_derive 1.0.229`、`pin-project-lite 0.2.17` 升到兼容的
+  `1.0.230` / `0.2.19`；删除 `deny.toml` 中已不存在的
+  `RUSTSEC-2017-0008` 豁免。`cargo deny --offline check` 输出
+  `advisories ok, bans ok, licenses ok, sources ok`，不再出现 yank 提示。
+  全量测试仍为 **2527 passed / 0 failed / 101 ignored / 271 targets**；
+  `check-packaging.ps1 -Online` **12/12** crate 可打包。独立 path consumer
+  首次实跑抓到 `WindowRequest::Update` 测试代码缺少内部 `token`，修复后
+  **5/5** 检查通过；CI packaging job 已接入 local path consumer，静态守卫
+  通过。`cargo package` 的验证构建现在使用独立 `target\pkg-check\target`，
+  避免无哈希 rlib 污染工作区 `target\debug\deps` 并导致示例链接到不同实例；
+  根 target 的时间戳/SHA-256 已实测未变。随后本机以未传 `-SkipGpu` 的完整
+  `gate.ps1` 复验 `GATE OK`（`shaped_d3d` 与 `font_3c_pixels` 实跑），
+  `check-template.ps1 -Online -SelfTest` 通过。当前工作树仍为脏树，这些结果不是发布证据；不得
+  commit/tag/push/publish。<!-- counts-exempt -->
+- **增量（2026-12-10，0.14 发布候选，NON-RELEASE）**: M3 会话生命周期硬化。
+  Win32 增加 `SessionExitGuard`，与 X11 一样保证窗口线程正常返回、创建失败、
+  panic 收尾时 `on_exit` 恰好一次；两端新增守卫单测。真实平台回归补了
+  Win32 旧 `run_session(Vec::new())` no-op、Win32/X11 单窗口 close veto、
+  双窗口 close veto 汇总，以及 X11 新入口实跑。聚焦结果：Win32 lib
+  **195 passed / 2 ignored**，`session_runtime` **7 passed / 0 failed**；<!-- counts-exempt -->
+  X11 lib **169 passed / 0 failed**，`session_runtime --include-ignored`<!-- counts-exempt -->
+  在真实 Xvfb 下 **9 passed / 0 failed**。<!-- counts-exempt --> 这些是同一脏工作树的聚焦回归，
+  不是全量或发布证据；X11 ignored 套件已接入 `linux-verify.sh` 第 16 步，
+  平台级 Abort/on_exit 计数已由 Win32/X11 `session_runtime` 各补一条回归，
+  外部设备证据仍未完成。不得 commit/tag/push/publish。<!-- counts-exempt -->
+- **增量（2026-12-10，0.14 发布候选，NON-RELEASE）**: Web/Safari 证据门禁与
+  X11 焦点边界收口。Safari checker 新增 `--require-release`、当前 HEAD、
+  强制绑定的数值 `runId`/`runAttempt`（readiness 必须显式传参或继承 CI 环境）、
+  24 小时时效、真实 PNG chunk/CRC/非纯色与 required-node role/aria-hidden 校验；
+  Workbench release 构建继续把 renderer/event/tree/debug/clipboard/text probes
+  全部挡在 `devtools` 后，并同步扫描 JS/WASM 导出。X11 在 `after_frame`
+  帧边界观察焦点身份，捕获 idle/动画/命令造成的 IME 世代变化；剪贴板统一
+  500ms deadline，IBus Drop 改为 detach，`XdndAware` 在映射前写入。另一个
+  真实缺陷是旧连接迟到的 `FocusOut` 会误清已经接管的新 IME 上下文：现在先
+  查询最终 X input focus，忽略 `GrabKeyboard` 瞬态回弹，只清理实际失焦来源。
+  本轮复验：真实 `xvfb-run` 下 X11 套件 **301 passed / 0 failed / 7 ignored**<!-- counts-exempt -->
+  （含 `real_window` **73 passed / 2 ignored**、golden **37**、GPU **4**、
+  protocol/resize **12**）；Win32 lib **193 passed / 2 ignored**；<!-- counts-exempt -->
+  `y901-ui` / `y901-widgets` / `y901-a11y` 全部目标通过；
+  `cargo check --workspace --all-targets` 通过。真实 Chrome 严格 Web smoke
+  末行 `WEB SMOKE: PASS`，Workbench release smoke `PASS`，release bundle
+  **1,405,074 / 1,835,008 B**，无调试导出。Safari/IME/NVDA 自检与静态守卫
+  全绿，但没有任何 macOS CI Safari artifact；`check-release-readiness.ps1`
+  仍为 FAILED：脏工作树、tag/上传未完成、NVDA 与 Win32 IME 旧证据缺严格
+  provenance、Safari 未运行、Linux 证据不绑定干净树；readiness 的离线运行仍
+  显示 deny BLOCKED，但独立的在线与离线 `cargo deny check` 已通过。<!-- counts-exempt -->
+- **增量（2026-12-10，0.14 发布候选，NON-RELEASE）**: 工作区版本、全部内部
+  path 依赖约束、根/模板/Workbench 锁文件已统一为 **`0.14.0`**；README、
+  中文 README、Quickstart 与模板 README 的安装片段同步更新，并新增
+  [RELEASE_NOTES_v0.14.0.md](RELEASE_NOTES_v0.14.0.md)（候选状态）。crates.io
+  上最新已发布版本仍是 `0.13.1`，**未上传 `0.14.0`、未创建 tag**。本轮同时
+  复跑 `y901-ui` / `y901-widgets` / `y901-a11y` 的全部测试目标，均通过；
+  这些结果仍绑定脏工作树，不是发布证据。发布前必须在干净树重跑 semver、
+  deny、Windows/Linux 门禁、NVDA/IME/Safari 证据、打包、consumer 与 docs.rs。
+- **增量（2026-12-10，0.14 M3，NON-RELEASE）**: Win32 真实微软拼音真机
+  验收在当前代码上复验 **PASS**。`scripts/win32-ime-acceptance.ps1` 在普通交互 Session 1、
+  DPI 120、微软拼音 `10.0.26100.9278` 下用真实鼠标点击与 `SendInput` 验证
+  `SoPY_Comp` 候选窗可见/靠近（60.9px）、预编辑不提交、A→B 切焦候选窗
+  `1→0`、A→B→A 后预编辑为空、提交“世界”、候选跟随 `deltaX=40`、
+  Ctrl+A 替换与 Backspace；末行 `WIN32_IME_SMOKE_OK`。产品侧同 HWND 切焦
+  在 `ImmNotifyIME` 后再以同线程 `SetFocus(NULL)` → `SetFocus(target)`
+  收起 TSF 候选 UI；`SetFocus` 恢复失败会保留 pending 并在下一事件/帧重试。
+  runtime 现在给 IME 事件带平台单调世代，分发前丢弃旧世代事件，并在每条
+  事件后立即执行后端焦点收口，避免旧组合串落入刚获得焦点的新控件。`Table`
+  开始新单元格编辑时会清掉旧 IME 渲染锚点。候选定位改为只有
+  `ImmSetCandidateWindow` 实际成功才缓存，失败时下一帧自动重试，不再把失败
+  坐标记成已应用。候选窗现在严格绑定目标 PID 与 UI 线程，实测
+  `SoPY_Comp` 与 `ime_acceptance` 同进程同线程（owner=0），不会把全局同名
+  窗口当成目标候选。生产代码中的正文 trace 已全部移除并加静态守卫。复验截图
+  为 26,660 B / 23,268 B，当前工作树为 `WORKTREE_DIRTY=149`。
+  证据 [验收日志](evidence/cross-platform/win32-ime-acceptance-2026-12-10.log)、
+  [结果 JSON](evidence/cross-platform/win32-ime-result-2026-12-10.json)、
+  [预编辑截图](evidence/cross-platform/win32-ime-preedit-2026-12-10.png)、
+  [提交截图](evidence/cross-platform/win32-ime-committed-2026-12-10.png)。
+  A→B 的 B 现在是专用 `ime_acceptance` 示例中的第二个单行 `TextInput`；切焦后
+  同时断言 A、B 的 UIA Value 都为空，覆盖旧组合串不落入另一个文本控件的真机
+  路径。该结果**不是** Web OS IME、Safari/macOS、物理多显示器、完整桌面 WM
+  或真人读屏证据，工作树仍不可发布。归档 result JSON/日志/截图产生于
+  provenance 加固前：result 缺少 `provenance.head`、`worktreeDirty`、
+  `scriptSha256`、`executableSha256`，严格 readiness 现在会正确判 FAIL；
+  发布前必须在干净树重跑脚本并生成新日期证据，不能手工补旧文件。<!-- counts-exempt -->
+- **最终回归（2026-12-10，0.14 NON-RELEASE）**: Windows 默认 **2486 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2587 passed**；Linux 16/16 步 `EXIT_0`、`SKIP_COUNT=0`：**2412 passed / 48 ignored / 271 targets**，`real_window` **73 passed / 2 ignored**；Xvfb + Openbox 默认套件仍为 **293 passed / 7 ignored**，`real_window` **73 + 2 ignored**。当前工作树补跑了真实 Chrome 严格 Web smoke（末行 `WEB SMOKE: PASS`）与 Workbench release smoke（`PASS`，release wasm **1,413,644 / 1,835,008 B**）。两处测试基础设施问题已修复：裸 Xvfb 下外部焦点辅助窗口遮挡主窗口，以及 Workbench smoke 未等待静态服务就绪。证据 [Linux 16 步](evidence/cross-platform/linux-verify-2026-12-10.log)、[Web smoke](evidence/cross-platform/web-smoke-2026-12-10.log)、[Workbench release smoke](evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)、[Xvfb + Openbox](evidence/cross-platform/x11-openbox-2026-12-10.log)。全部绑定脏工作树，不是发布证据。<!-- counts-exempt -->
+- **发布门禁（2026-12-10，NON-RELEASE）**: `check-release-readiness.ps1` 已把
+  NVDA 音频/ASR、Win32 微软拼音与 Safari/macOS 证据纳入严格校验：NVDA 要求
+  HEAD/干净树、脚本/NVDA/demo/WAV 哈希、`wav=` 实际文件 SHA-256 与 ASR 片段；
+  IME 要求 result provenance、十项 checks、候选窗 PID/TID 与截图
+  bytes/SHA-256；Safari 要求真实
+  `safari-workbench-result.json` 并由独立 checker 绑定当前 commit。当前三项
+  均因缺少新证据而 FAIL，不能用旧 PASS 日志或 CI job 绿色替代。
+- **增量（2026-12-10，0.14 M2，NON-RELEASE）**: 新增原生 Safari release 门禁
+  `.github/workflows/safari.yml` 与 `scripts/web-safari-smoke.mjs`。入口固定
+  `macos-15-intel`，通过 Apple `safaridriver` 加载 Workbench release，检查五个
+  ARIA 节点、release 无调试导出、canvas 真实像素、Ctrl+K 命令面板与焦点归还；
+  没有 SKIP 分支，Safari 会话缺失即失败。真实运行强制 40 位 commit、run id
+  与 run attempt，失败（含 provenance 不满足）也会写出 failure JSON。探针本机
+  `--self-test` 已通过；自检
+  还内置无依赖 mock W3C WebDriver，完整覆盖会话、脚本执行、Ctrl+K、截图、
+  DELETE 清理和“会话创建失败必须非零退出”的负向路径，并把 mock 证据送入
+  契约校验器确认其因 mock 版本号被拒绝。新增
+  `scripts/check-safari-evidence.mjs`：校验 result JSON 的 release/Safari/
+  调试面/焦点/Ctrl+K 标记，要求 commit 匹配 `GITHUB_SHA`、有效时间戳、数值
+  Safari 版本与 macOS 平台，并对两张截图做完整 PNG chunk/CRC、最小尺寸、宽高
+  与 SHA-256 校验；ARIA 节点、release 调试面、palette、canvas 与焦点链摘要
+  也会被重算，残留失败标记会被拒绝；其 `--self-test` 覆盖 Chrome、mock、
+  commit 缺失/不匹配、未知版本、非 macOS、坏时间戳、缺图、坏图、CRC/哈希/
+  尺寸不符、节点缺失与调试泄漏等负向用例。smoke 每次启动前清理旧证据。
+  尚未取得 macOS CI 的 `SAFARI_SMOKE_RESULT` 与截图，所以 Safari/macOS 仍是
+  `NOT RUN`，不能写成发布通过。
+- **增量（2026-12-10，0.14 M3，NON-RELEASE）**: X11 真实窗口管理器自动套件
+  已在私有 **Xvfb + Openbox 3.6.1 + llvmpipe** 下 **PASS**。默认 X11 后端套件
+  **293 passed / 0 failed / 7 ignored**（`real_window` **73 passed / 2 ignored**、<!-- counts-exempt -->
+  `gpu_scene_x11` **4 passed**、`protocol_and_resize` **12 passed**），
+  `session_runtime --ignored` **4 passed**（含 20 轮开关窗口、XID/root children
+  回基线、线程 45→2）。脚本默认强制独立 Xvfb、轮询 `_NET_SUPPORTING_WM_CHECK`
+  与 `_OB_VERSION`，带证据日志时禁止复用现有 `DISPLAY`；末行
+  `[x11-openbox] PASS (NON-RELEASE; Xvfb + Openbox + llvmpipe)`。期间修复了
+  X11 `set_ime()` 在安装前已收到 FocusIn 时未同步 `ime_focused` 的产品缺口，
+  以及测试中 WM-aware 移动/缩放、真实外部失焦、服务器指针移动、XDND 根坐标
+  换算和 XTest 按键泄漏。证据
+  [x11-openbox-2026-12-10.log](evidence/cross-platform/x11-openbox-2026-12-10.log)。
+  **这不是物理桌面或物理 GPU 证据**；完整桌面 WM、真实 OS IME、物理多显示器
+  与真人读屏仍未完成，工作树仍不可发布。
+- **增量（2026-12-10，0.14 M3，NON-RELEASE）**: 当前工作树 Win32/UIA
+  原生弹层 smoke **9/9 PASS**，证据
+  [a11y-smoke-2026-12-10.log](evidence/a11y-smoke-2026-12-10.log)。随后尝试真实
+  NVDA 音频/ASR 时桌面一度锁屏（`LockApp`/`LogonUI`、Tab 焦点落到锁屏界面、
+  回环 `peak=0`、ASR 0 段），该次日志明确为
+  `NVDA_AUDIO_SMOKE_FAILED`，不能当作读屏通过。解锁后已在同一工作树重跑
+  **PASS**：预检为 `Default` 输入桌面，真实 NVDA 2026.2 驱动 36 个 UIA 后代，
+  默认 Realtek 扬声器回环 118 s（peak≈0.971、RMS≈0.047、`non_silent=True`），
+  Whisper `large-v3-turbo` 识别中文 17 段（probability=1），末行
+  `NVDA_AUDIO_SMOKE_OK`；证据
+  [a11y-nvda-audio-windows-2026-12-10.log](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-10.log)。
+  该证据仍是机器语音/ASR，不是人耳主观听感验收。已新增共享
+  `scripts/interactive-desktop-preflight.ps1`，音频与 Web NVDA 脚本在锁屏/
+  安全桌面下会先清理旧 PASS/WAV/ASR/证据 JSON，再写带 HEAD、脏树与脚本哈希的
+  `NVDA_AUDIO_SMOKE_SKIP` provenance 并退出 0，不启动 NVDA、Chrome 或录音；
+  静态守卫已锁定该顺序。归档 PASS 日志产生于 provenance 加固前，缺少
+  `HEAD`、`WORKTREE_DIRTY`、脚本/NVDA/demo/WAV 哈希，严格 readiness 现在会
+  FAIL；发布模式还要求 `wav=` 指向的本机 WAV 存在且实际 SHA-256 匹配。
+  发布前必须用 `scripts/nvda-a11y-audio-smoke.ps1 -Asr` 在干净树重取。
+- **增量（2026-12-10，0.14 M2，NON-RELEASE）**: Workbench release Web 真实 Chrome
+  smoke 已补齐。`scripts/workbench-web-smoke.ps1 -Profile release` 加载
+  `index.html?profile=release` / `web/pkg-release`，由新增 `workbench-release`
+  CDP 模式验证五个核心 ARIA DOM 节点、canvas 像素、单窗口工具栏不存在、Ctrl+K
+  打开/关闭与焦点归还。该模式不调用 `y901_tree_probe*` / `y901_debug_*` /
+  renderer probe，并反向断言 devtools 导出与页面调试桥不存在；CI
+  `wasm-shaping-bundle` 已执行 `-Profile release -SkipBuild`，静态守卫锁定口径。
+  本地 `gate.ps1 -WebSmoke -ReleaseEvidence` 也已在 release 构建后复用该产物，
+  固定写入 `target/workbench-web-release-smoke.log`；PrePublish readiness
+  缺少该 PASS 标记即失败。2026-12-10 已在本机实跑
+  `gate.ps1 -WebSmoke -ReleaseEvidence -SkipGpu`，输出
+  `[gate] ok: Workbench release Web smoke passed`；整门禁随后只因工作树未冻结、
+  numbers 不能绑定 `WORKTREE_DIRTY=0` 而停止，符合当前 NON-RELEASE 预期。
+  debug 与 release 两条 smoke 均 PASS。证据
+  [workbench-web-release-smoke-2026-12-10.log](evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)。
+- **增量（2026-12-09，0.14 M2，NON-RELEASE）**: Workbench release Web 体积门禁已补齐。
+  新增 `scripts/workbench-web-build.ps1`，按 `examples/workbench/Cargo.lock` 选择
+  wasm-bindgen，构建 wasm32 release + `a11y` 到独立 `web/pkg-release`，去掉
+  name/producers 段后检查 `bundle_budget_workbench`。2026-12-09 初次实测
+  1,413,367 B，2026-12-10 复测 **1,413,644 / 1,835,008 B**，`[wasm-budget] PASS`；CI 的
+  `wasm-shaping-bundle` job 与 `gate.ps1 -ReleaseEvidence` 均已接入。
+  `workbench-web-smoke.ps1` 的 debug 4.6 MB 仍只作调试记录，不能作为发布体积证据。
+  证据 [wasm-budget-workbench-2026-12-09.log](evidence/wasm-budget-workbench-2026-12-09.log)。
+- **增量（2026-12-09，0.14 开发中，NON-RELEASE）**: MenuBar 菜单状态机已收口：
+  仅左键在同一标题按下并抬起后打开，右键/中键与跨标题拖放不触发；切换标题先
+  关闭旧 popup，`Esc`/外部强制回焦会协调真实浮层，RPC 索引严格拒绝非整数与
+  越界值。ContextMenu `select` 同时严格校验索引并关闭已打开浮层。Table 正文与
+  表头文字已裁剪到各自列，宽列校验错误不再覆盖编辑缓冲；系统双击间隔由 Win32
+  `GetDoubleClickTime`、X11 `Net/DoubleClickTime` 注入 `UiTree`，Web 保持
+  400ms 兜底且控件显式值优先。`TextInput` / `TextArea` 的双击选词也已接入
+  同一平台值；失焦与整体换文本会清理双击候选，比较边界与 Table 统一。验证：
+  widgets lib **424 passed / 1 ignored**、`text_editing` **16 passed**、<!-- counts-exempt -->
+  widgets `--all-targets` 全绿、fmt/clippy/diff check<!-- counts-exempt -->
+  通过；PowerShell 5.1 严格 Web smoke **`WEB SMOKE: PASS`**（退出码 0），证据
+  [web-smoke-2026-12-09-ps51-final.log](evidence/cross-platform/web-smoke-2026-12-09-ps51-final.log)。
+  当前工作树仍为脏树，不能作为发布证据。
+- **状态（2026-12-09，0.14 开发中）**: 发布版本仍为 **`0.13.1`**；0.14 改动位于
+  `main@717fddd` 之后的未提交工作树，**NON-RELEASE，版本号未升级**。已完成
+  `devtools`/诊断包隔离、原生 Inspector、Chrome Web 性能强制基线、空 initial
+  多窗口会话 API、`Timer`/`UiTask`/`CancelToken`、`StatusBar`/`Accordion`，以及
+  窗口位置/最小最大尺寸/可缩放性的启动期与运行期更新。Inspector header 已有
+  `Export JSON` 按钮，与 F2 共用导出请求，示例 sink 同时写文件并复制系统剪贴板。
+  Win32/X11 已接线，Web
+  明确 unsupported，平台失败通过 `SessionEvent::WindowUpdateFailed` 回写。
+  运行期窗口更新现在维护每个窗口的 confirmed/pending 快照，平台成功后才推进
+  confirmed，失败只回滚对应 pending；X11 部分失败会失效原点并标记几何不确定，
+  Win32 在 ShowWindow 后按最终 DPI 重算客户区与启动位置。
+  全量 workspace 默认 **2527 passed / 101 ignored / 271 targets**，
+  `--include-ignored` **2613 passed**；inventory **233 binaries / 2604 tests**。<!-- counts-exempt -->
+  聚焦回归：Runtime lib **99**、Win32 lib **195 + 2 ignored**、workbench<!-- counts-exempt -->
+  **9**、widgets lib **425 + 1 ignored**、`text_editing` **16**；wasm32 全量检查、workspace clippy、<!-- counts-exempt -->
+  Workbench 与 Web 严格 smoke 均通过；本机 `gate.ps1 -WebSmoke` 输出
+  `GATE OK`，`shaped_d3d`、模板 smoke、像素
+  哈希、rustdoc 与在线 audit 0 vulnerabilities 全过；脏工作树
+  仍使该结论不能作为发布证据。另行补跑 Win32 A11y smoke 全部 PASS；强制 Web 帧性能门禁 `PASS (enforce=True)`
+   （2D + WebGL，800x600 / 1920x1080，3 轮 600 帧，无长帧）。Linux/Xvfb 直接
+   全量 workspace 测试（2026-12-11，Xvfb + llvmpipe；`scripts/linux-verify.sh`
+   16/16 步 `EXIT_0`、`SKIP_COUNT=0`、末行 `LINUX VERIFY: OK`）：
+   Linux 全量结果 **2445 passed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**。
+   M2 自动跨浏览器矩阵 `releasePass=true`、`skips=[]`，但
+  synthetic DOM composition 不是真实 OS IME；Safari/macOS、真实 IME、完整桌面 WM、
+  物理 GPU/多显示器与真人读屏仍未完成。X11 运行期尺寸 pending 已加事件序列
+  栅栏，WM 夹取/忽略后不再永久停在目标尺寸；完整 X11 crate 与 clippy 全绿。
+  **SemVer 审计**：版本仍为 `0.13.1` 时，对 `v0.13.1` 的 semver-checks 会按
+  同版本兼容检查失败；失败项严格对应 0.14 已声明的 runtime/session 枚举与
+  X11 `ConfigureNotify.sequence` 变化。临时副本统一改为 `0.14.0` 后识别为
+  pre-1.0 major change 并 exit 0；发布前必须先 bump 再重跑，不得用
+  `--release-type major` 跳过检查。详见 [MIGRATION_0.14.md](MIGRATION_0.14.md) §9。
+  `H:\backup` 当前可用；构建/临时目录
+  仍固定在 `F:\Y901\target*`。当前计数绑定脏工作树，不能作为发布证据。
 - **状态（2026-12-08 晚）**: **`0.13.0` 与 `0.13.1` 均已发布。** 0.13.0 的 12/12 crate 在 crates.io 且 `yanked=false`；0.13.1 元数据热修的 12/12 crate 也均为 `0.13.1` 且未 yank，crates.io 包内 README 已验证为 0.13.1 安装片段，不再有 “not published”。独立 consumer 从 registry 编译通过，docs.rs 12/12 页面可用；annotated tag `v0.13.0` / `v0.13.1` 均已创建并推送。GitHub Release `v0.13.0` 与 `v0.13.1` 均已创建，验证为非 draft/prerelease。0.13.1 只改版本/README/文档/锁文件，不改源码、API 或行为；Windows 严格 gate `GATE OK`（干净树 `7bbf409`），Linux 15 步全绿（`HEAD=4faa752`），readiness exit 0。证据见 [publish-v0.13.1](evidence/publish-v0.13.1-2026-12-08.log)、[crates.io](evidence/crates-io-v0.13.1-2026-12-08.log)、[README](evidence/crates-io-readme-v0.13.1-2026-12-08.log)、[consumer](evidence/downstream-consumer-v0.13.1-2026-12-08.log)、[docs.rs](evidence/docsrs-v0.13.1-2026-12-08.log)、[readiness](evidence/release-readiness-v0.13.1-2026-12-08.log)、[GitHub Release](evidence/github-release-v0.13.1-2026-12-08.log)。
 - **0.13.0 候选（2026-12-08，修订 3，已发布）**: 代码候选 `543cb2f`（含 PowerShell 5.1 `Decimal` 修复、NVDA 滑杆动态步进修复与 release 门禁顺序修复）；干净树证据链 `543cb2f`（Windows numbers）→ `8b67733`（Windows gate + UIA）→ `cf800c0`（Linux）→ `4010784`（性能）→ `519b247`（打包/Web）→ `4c556de`（semver/deny）→ `839bf64`（readiness），全部 `WORKTREE_DIRTY=0`。annotated tag `v0.13.0` 已推送；12/12 crate 已发布。
 - **Windows 候选计数**: 严格门禁 `GATE OK`，2305 passed / 0 failed / 101 ignored / 269 targets，include-ignored 2406，inventory 232/2397；`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
-- **Linux 候选计数**: 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230 passed / 0 failed / 44 ignored / 269 targets；`linux-numbers.txt` 绑定 `HEAD=cf800c0` / `WORKTREE_DIRTY=0`。
+- **Linux 候选计数（历史快照）**: 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230 passed / 0 failed / 44 ignored / 269 targets；`linux-numbers.txt` 绑定 `HEAD=cf800c0` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 - **FormField（2026-12-04，已随 0.10.0 发布）**: 新增表单字段包装，统一标签 / 帮助 / 错误 / 必填 / 无效态，并把 `required` / `invalid` 投影到首个可聚焦后代（可穿过 `Flex` 等容器）、AccessKit、ARIA 与 `snapshot_json()`；示例 `cargo run -p y901-shell --example form_field`。
 - **Form 聚合校验（2026-12-04，已随 0.11.0 发布）**: 新增 `y901_widgets::Form` 控制器，按字段顺序汇总校验错误、把文案/无效态写回 `FormField`、聚焦首个可聚焦的无效字段，并提供 `summary` / JSON 报告；不读取具体输入控件，密码原文与业务类型仍留在应用层。
 - **Web 可编辑 ARIA 镜像 M5-B（0.12 实验切片，默认关闭）**: 新增默认关闭的 `web-editable-mirror` feature，让一个非敏感、启用、未只读、声明 `set_text` 的单行 `TextInput` 或多行 `TextArea` 由 `contenteditable="plaintext-only"` ARIA 镜像持有唯一真实焦点；密码和不兼容焦点仍回退隐藏原生代理。真实 Chrome CDP 覆盖单行 ASCII / Backspace / Unicode / composition / 全选替换 / Enter 禁换行，多行 Enter 单换行 / 尾随换行继续输入 / composition / 全选替换，合法 U+200B 输入与带标记尾随哨兵、单/多行镜像切换、敏感值零泄漏、DOM 篡改恢复与 `dispose()`；真实外部 `Ctrl+V` 只插入一次并可由框架 `Ctrl+Z` / `Ctrl+Y` 撤销/重做，CRLF/U+2028/U+2029 在剪贴板边界统一为 LF。Firefox 159 / WebKit 27.2 的 DOM 编辑、双实例所有权与销毁恢复也已 PASS（跨引擎真实 IME composition 尚缺）。**不是完整 M5，也不进入默认发布路径或 release wasm 预算矩阵。**
@@ -15,24 +267,24 @@
 - **测试记录（0.11.0 发布快照，历史）**: Windows **2026-12-06 干净树** `passed=2162` / `ignored=97` / `targets=266`；`--include-ignored` 全量 `include_ignored=2259` / `failed=0` / `SKIPS=0`（含 GPU 用例，本机 150% DPI）。Linux **2026-12-06 干净树发布证据（候选 `5d0e91f`）** `passed=2102` / `ignored=40` / `targets=266`；15 步 X11 / XDND / AT-SPI / workspace clippy 全部 `EXIT_0`、`SKIP_COUNT=0`。证据 [numbers-v0.11.0-release-snapshot.txt](evidence/numbers-v0.11.0-release-snapshot.txt)、[linux-verify-2026-12-06-release.log](evidence/cross-platform/linux-verify-2026-12-06-release.log)。<!-- counts-exempt -->
 - **测试记录（0.12.0 干净树发布快照，历史）**: Windows `passed=2165` / `ignored=97` / `targets=266`，`--include-ignored` 全量 `include_ignored=2262` / `failed=0`；Linux `passed=2105` / `ignored=40` / `targets=266`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份计数均绑定 `HEAD=be8634e` / `WORKTREE_DIRTY=0`，证据 [numbers-v0.12.0-release-snapshot.txt](evidence/numbers-v0.12.0-release-snapshot.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [linux-verify-2026-12-07.log](evidence/cross-platform/linux-verify-2026-12-07.log)。
 - **测试记录（0.13 M2 干净树候选，历史）**: Windows `passed=2191` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2292` / `failed=0`；Linux `passed=2126` / `ignored=44` / `targets=269`，15 步全 `EXIT_0`、`SKIP_COUNT=0`。两份证据均绑定 `HEAD=de38732` / `WORKTREE_DIRTY=0`，见 [numbers.txt](evidence/numbers.txt)、[linux-numbers.txt](evidence/linux-numbers.txt) 与 [Linux 15 步日志](evidence/cross-platform/linux-verify-2026-12-08-m2-isolation.log)。
-- **测试记录（0.13.0 发布候选，干净树）**: Windows `passed=2305` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2406` / `failed=0`；inventory 232/2397。代码候选 `543cb2f`；`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。Linux `passed=2230` / `ignored=44` / `targets=269`，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，绑定 `HEAD=cf800c0` / `WORKTREE_DIRTY=0`。发布仍待 tag/上传。
+- **测试记录（0.13.0 发布候选，干净树，历史）**: Windows `passed=2305` / `ignored=101` / `targets=269`，`--include-ignored` 全量 `include_ignored=2406` / `failed=0`；inventory 232/2397。代码候选 `543cb2f`；`numbers.txt` 绑定 `HEAD=543cb2f` / `WORKTREE_DIRTY=0`。Linux `passed=2230` / `ignored=44` / `targets=269`，15/15 步 `EXIT_0`、`SKIP_COUNT=0`，绑定 `HEAD=cf800c0` / `WORKTREE_DIRTY=0`。发布仍待 tag/上传。<!-- counts-exempt -->
 - **M3 产品组件（2026-12-08，候选 `9c3435d`，历史）**: `CommandPalette`、`ToastQueue`、`DatePicker` 和可编辑 `Table` 已加入 `y901-widgets`，并从根级与 `y901::prelude` 导出；综合示例 `cargo run -p y901-shell --example product_components` 实际串联四者。聚焦测试：CommandPalette 15、Toast 18、DatePicker 23、Table 60 全通过。DatePicker 改为按需 Tick；Toast 空队列不再拦截底层点击。M3 的 Web 复测已由 M4 轮完整 Web smoke 补做；已知边界见下方“续一百六十八”。
 - **M4 参考应用（2026-12-08，已推送）**: 新增独立工程 `examples/workbench`，只直接依赖 `y901` 公开 API；桌面三窗口 `run_session`，Web 单窗口降级，组合 CommandPalette/Table/Toast/DatePicker。独立 manifest 上 `fmt`、9/9 单测、`clippy -D warnings` 与 wasm32 `cargo check` 通过；Linux Xvfb 三个真实 X11 窗口启动通过，Workbench Web smoke 与完整 Web smoke 均 PASS，workbench 已接入 `gate.ps1` / CI。最终提交 `0c7c97f`，main CI `47978202142` **11/11 全绿**（Windows gate 含严格 Web smoke，Linux job 含 workbench tests/clippy），证据 [ci-0c7c97f-2026-12-08.log](evidence/ci-0c7c97f-2026-12-08.log)。Windows 三窗口视觉/交互走查已在本轮完成；真实输入法/物理跨显示器/真人读屏仍是手工项。不打 tag、不发布 0.13。<!-- counts-exempt -->
-- **inventory**: **232 binaries / 2397 tests**（sum=2397 == listed=2397）；[test-inventory.txt](evidence/test-inventory.txt)。
-- **构建产物 / 磁盘（2026-12-06）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；**2026-12-06 复核 `H:` 盘当前不存在，备份路径不可访问，C/D 原目录也均不存在**。源码与仓库证据没有移动；不要再扫描或迁移其他盘，待 `H:` 恢复后再核验备份。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
+- **inventory（当前 0.14 工作树，NON-RELEASE）**: **233 binaries / 2619 tests**
+  （sum=2619 == listed=2619）；[test-inventory.txt](evidence/test-inventory.txt)。
+- **构建产物 / 磁盘（2026-12-06，历史）**: 后续构建与临时目录固定到 `F:\Y901\target*`（`CARGO_TARGET_DIR=F:\Y901\target`、`TEMP=TMP=F:\Y901\target\tmp`）。历史误落到 `C:\Y901-target`（23,758 files / 5.28 GiB）与 `D:\Y901-target`（47,134 files / 13.01 GiB）的产物，迁移日志记录当时已分别移到 `H:\backup\Y901-target-C` / `H:\backup\Y901-target-D`；2026-12-06 曾复核 `H:` 不可用，**2026-12-09 复核 `H:\backup` 已可用**。源码与仓库证据没有移动；不要再扫描或迁移其他盘。证据 [disk-migration-2026-12-06.log](evidence/disk-migration-2026-12-06.log)。
 - **门禁**: `scripts/gate.ps1`（MSRV / **fmt** / 测试计数 / **test-inventory** / clippy / 像素哈希 / missing_docs / **doc 数字** / audit）；发布严格证据检查使用 `-ReleaseEvidence`，强制证据绑定 `WORKTREE_DIRTY=0` 且与当前代码树一致（允许证据提交与候选提交之间仅 `docs/`、根 README 差异）；CI 另有 Linux Xvfb、打包校验与 `cargo deny check`（`deny.toml`）
 - **clippy**: 0 警告（JSON 口径，先查退出码）
 - **哈希基线**: `docs/evidence/hash-baseline.txt` = `0xF7455CCE7781A864` / `400x220`
 - **SAFETY 覆盖：**96 个调用点 / 96 覆盖 / 0 缺口**（v0.1.14 起）；历史：v0.1.13 前 **96 / 93 / 3**
 - **当前发布（2026-12-07）**: `0.12.0` 已发布，候选代码提交 `be8634e`，证据提交 `923b917`，annotated tag object `3924ccad`，tag `v0.12.0` 已推送；12 个 crate 均返回 `0.12.0` 且 `yanked=false`，GitHub Release 已发布（[release](https://github.com/901548/y901/releases/tag/v0.12.0)）。发布证据 [publish-v0.12.0-2026-12-07.log](evidence/publish-v0.12.0-2026-12-07.log)、[crates-io-v0.12.0-2026-12-07.log](evidence/crates-io-v0.12.0-2026-12-07.log)、[github-release-v0.12.0-2026-12-07.log](evidence/github-release-v0.12.0-2026-12-07.log)、[downstream-consumer-v0.12.0-2026-12-07.log](evidence/downstream-consumer-v0.12.0-2026-12-07.log)、[docsrs-v0.12.0-2026-12-07.log](evidence/docsrs-v0.12.0-2026-12-07.log)。
 - **GitHub CI（2026-12-07，0.12 发布）**: 发布提交 `923b917` 的运行 `47808493716` 全部 job 成功（11/11，证据 [ci-923b917-2026-12-07.log](evidence/ci-923b917-2026-12-07.log)）；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 发布证据；本机带 GPU 的严格门禁已输出 `GATE OK`。**0.12.0 已发布。**
-- **下一步（2026-12-08 晚）**: 0.13.1 已发布并通过 crates.io/consumer/docs.rs
-  验证；tag `v0.13.0` / `v0.13.1`、GitHub Release 与 `main` 均已推送；
-  Perf gate GPU-skip 修复已通过手动 Perf gate 与 main CI。当前只剩证据提交的
-  最终 docs-only CI 观察，随后进入下一阶段规划。
-  真实输入法/物理跨显示器/真人读屏仍为手工项；
-  跨窗口拖放仍只有平台级载荷语义。0.12 M5 Web 实验项保持默认关闭，
-  不作为 0.13 主线承诺。
+- **下一步（2026-12-09）**: 0.14 已完成 Windows/Linux/Web 本机回归与计数同步，
+  自动跨浏览器矩阵 `releasePass=true`、`skips=[]`；semver 的同版本失败已确认
+  是“版本尚未 bump”的预期信号，临时 `0.14.0` 副本通过。下一步整理发布证据并在
+  干净树复跑严格门禁，再评估 0.14 发布候选。真实 OS IME、Safari/macOS、
+  完整桌面 WM、物理 GPU/多显示器与真人读屏仍是发布阻塞项。
+  跨窗口拖放仍只有平台级载荷语义；0.12 M5 Web 实验项保持默认关闭。
 
 ## 2026-12-08（续一百七十七）：0.13.0 发布完成与 0.13.1 README 热修
 
@@ -122,7 +374,7 @@
   `HEAD=4010784`；打包/Web `HEAD=519b247`；semver/deny `HEAD=4c556de`；
   readiness `HEAD=839bf64`。全部 `WORKTREE_DIRTY=0`。
 - **结果**：`GATE OK` 2305/101/269（include-ignored 2406，inventory 232/2397）；<!-- counts-exempt -->
-  Linux 15/15 `EXIT_0`、`SKIP_COUNT=0`（2230/44/269）；性能 9/9，1080p 三轮
+  Linux 15/15 `EXIT_0`、`SKIP_COUNT=0`（2230/44/269）；性能 9/9，1080p 三轮<!-- counts-exempt -->
   spread 2.46% / 23.09%；12/12 打包；四个 Web bundle 在预算内；
   semver-checks 196/196 pass；`cargo deny` 四项全 ok；NVDA 音频/ASR
   `NVDA_AUDIO_SMOKE_OK`；readiness 自动项全部 PASS，仅剩发布与人工听感。
@@ -142,8 +394,8 @@
 - **新证据链**：`d3f5426`（Windows gate + Win32 UIA）→ `d0594ca`
   （Windows numbers）→ `ca1b885`（Linux / 性能 / 打包 / Web / 依赖）→
   `569ad30`（release checks），全部 `WORKTREE_DIRTY=0`。
-- **结果**：Windows `GATE OK` 2305/101/269（include-ignored 2406，inventory
-  232/2397）；Linux 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230/44/269；
+- **结果（历史快照）**：Windows `GATE OK` 2305/101/269（include-ignored 2406，inventory<!-- counts-exempt -->
+  232/2397）；Linux 15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230/44/269；<!-- counts-exempt -->
   性能门禁 9/9，1080p 三轮 spread 2.83% / 28.71%；12/12 打包；四个 Web
   bundle 与 semver/deny 全部通过。
 - **边界**：旧 tag/证据提交未用于发布；本地 tag 将在最终 docs 提交上重建，
@@ -169,12 +421,12 @@
   （Windows numbers）→ `8e50749`（Linux / 性能 / 打包 / Web / 依赖）。
   每一份证据均在干净树启动并记录 `WORKTREE_DIRTY=0`；提交之间只改
   `docs/` 与根 README。
-- **Windows**：`gate.ps1 -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）输出
-  `GATE OK`：2305 passed / 0 failed / 101 ignored / 269 targets，
+- **Windows（历史快照）**：`gate.ps1 -WebSmoke -A11ySmoke`（未传 `-SkipGpu`）输出
+  `GATE OK`：2305 passed / 0 failed / 101 ignored / 269 targets，<!-- counts-exempt -->
   include-ignored 2406，inventory 232/2397，clippy 0 warning，audit<!-- counts-exempt -->
   0 vulnerabilities；真实 Chrome Web smoke、模板生命周期与 UIA 9/9 全过。
-- **Linux**：15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230 passed / 44 ignored /
-  269 targets；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest。
+- **Linux（历史快照）**：15/15 步 `EXIT_0`、`SKIP_COUNT=0`，2230 passed / 44 ignored /<!-- counts-exempt -->
+  269 targets；golden 37、`real_window` 72+2 ignored、AT-SPI 86+1 doctest。<!-- counts-exempt -->
 - **性能/发布检查**：`perf-gate.ps1 -Offline` 9/9；1080p D3D11/Soft 各
   60 帧 × 3 轮 Strict PASS（跨轮最大 spread 5.22% / 22.37%，阈值 100%）；
   `check-packaging.ps1` 12/12；Web release 四 bundle 均在上限内；
@@ -197,9 +449,9 @@
   `CREATESTRUCTW.lpszName` 的默认写入。现在调用默认处理并保留创建成功语义；
   新增 `window_caption_uses_options_title`，用 `GetWindowTextW` 锁住
   `Options::title()`。
-- **验证**：`y901-backend-win32 --lib` 单测全过（2 ignored）；
-  全量默认 **2305 passed / 0 failed / 101 ignored / 269 targets**，
-  `--include-ignored` **2406 passed / 0 failed**；inventory
+- **验证（历史快照）**：`y901-backend-win32 --lib` 单测全过（2 ignored）；
+  全量默认 **2305 passed / 0 failed / 101 ignored / 269 targets**，<!-- counts-exempt -->
+  `--include-ignored` **2406 passed / 0 failed**；inventory<!-- counts-exempt -->
   **232 binaries / 2397 tests**。fmt 与 clippy `-D warnings` 通过。
 - **本机严格门禁**：`scripts/gate.ps1 -WebSmoke -A11ySmoke`（未传
   `-SkipGpu`）通过：D3D 字形探针、真实 Chrome Web smoke、模板生命周期与

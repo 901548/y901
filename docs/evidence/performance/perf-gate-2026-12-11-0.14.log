@@ -1,0 +1,156 @@
+=== Y901 perf gate ===
+cpu      : 13th Gen Intel(R) Core(TM) i7-13650HX
+os       : Microsoft Windows NT 10.0.26200.0
+rustc    : rustc 1.92.0 (ded5c06cf 2025-12-08)
+enforce  : yes（Y901_PERF_GATE=1）
+clean    : no（not release-ready）
+json     : F:\Y901\target\perf-gate-summary.json
+
+=== render_stats（D3D11 分阶段统计 JSON） ===
+  {"frame":1,"backend":"d3d11","presented":false,"stages":{"event_dispatch":null,"event_dispatch.unavailable":"鏈抚鏈粡杩囪闃舵","layout":null,"layout.unavailable":"鏈抚鏈粡杩囪闃舵","after_frame":null,"after_frame.unavailable":"鏈抚鏈粡杩囪闃舵","render_prepare":3.5,"command_gen":103.7,"cpu_raster":null,"cpu_raster.not_applicable":true,"upload":644.2,"backend_submit":222.4,"pixel_convert":null,"pixel_convert.not_applicable":true,"image_alloc":null,"image_alloc.not_applicable":true,"pixel_copy":null,"pixel_copy.not_applicable":true,"canvas_blit":null,"canvas_blit.not_applicable":true,"present_blocking":772.6,"after_present":null,"after_present.unavailable":"鏈抚鏈粡杩囪闃舵","gpu_execute":54.272,"compositor":null,"compositor.unavailable":"DWM 鍚堟垚鍦?Present 杩斿洖鍚庡紓姝ュ彂鐢燂紝鏃犲畬鎴愬洖鎵?,"total_frame":null,"total_frame.unavailable":"鏈抚鏈粡杩囪闃舵"},"counters":{"dirty_rects":1,"damaged_pixels":157500,"instance_pushed":35,"instance_drawn":35,"batches":1,"atlas_bytes":10196,"skipped":false,"occluded":false}}
+
+=== render_stats（--force-soft 分阶段统计 JSON） ===
+  {"frame":2,"backend":"soft","presented":false,"stages":{"event_dispatch":null,"event_dispatch.unavailable":"鏈抚鏈粡杩囪闃舵","layout":null,"layout.unavailable":"鏈抚鏈粡杩囪闃舵","after_frame":null,"after_frame.unavailable":"鏈抚鏈粡杩囪闃舵","render_prepare":null,"render_prepare.unavailable":"鏈抚鏈粡杩囪闃舵","command_gen":null,"command_gen.unavailable":"杞覆鏌撳湪鍚屼竴璋冪敤閲岀敓鎴愬懡浠ゅ苟鍐欏儚绱狅紝鏃犳硶鍒嗙锛堟媶寮�鍗充负浼�犳暟鎹級","cpu_raster":null,"cpu_raster.unavailable":"鏈抚鏈粡杩囪闃舵","upload":null,"upload.unavailable":"鏈抚鏈粡杩囪闃舵","backend_submit":null,"backend_submit.not_applicable":true,"pixel_convert":null,"pixel_convert.not_applicable":true,"image_alloc":null,"image_alloc.not_applicable":true,"pixel_copy":null,"pixel_copy.not_applicable":true,"canvas_blit":null,"canvas_blit.not_applicable":true,"present_blocking":null,"present_blocking.unavailable":"鏈抚鏈粡杩囪闃舵","after_present":null,"after_present.unavailable":"鏈抚鏈粡杩囪闃舵","gpu_execute":null,"gpu_execute.not_applicable":true,"compositor":null,"compositor.unavailable":"DWM 鍚堟垚鍦?GDI blit 杩斿洖鍚庡紓姝ュ彂鐢燂紝鏃犲畬鎴愬洖鎵?,"total_frame":null,"total_frame.unavailable":"鏈抚鏈粡杩囪闃舵"},"counters":{"dirty_rects":0,"damaged_pixels":0,"instance_pushed":0,"instance_drawn":0,"batches":0,"atlas_bytes":0,"skipped":true,"occluded":false}}
+
+=== grid_perf（10k 网格布局；release 预算 6ms） ===
+  [grid-perf] placements=10000 2.250ms
+  test grid_place_10k_batch ... ok
+  [grid-perf] nodes=10000 spanning=50 avg=0.740ms worst=0.863ms
+  test grid_layout_10k_with_spans ... ok
+  test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+=== layout_bench（10k 布局；release 预算 20ms） ===
+  [bench] nodes=11111 rounds=20 avg=766.7us worst=1109.6us avg_limit=20.0ms gate=on
+  test layout_10k_full_relayout ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+=== dirty_strategy_bench（脏区合并） ===
+  AI 娴佸紡           66000 |     1         4300 |    1         4300 |    6         3900 |     6         3900
+  缁堢婊氬睆            76800 |     1       103780 |    2         4040 |    2         4040 |     2         4040
+  澶氭帶浠?            38400 |     1        80180 |    8         2720 |    8         2720 |     8         2720
+  瑙掕惤鐩歌创             2000 |     1        50150 |    1        50150 |    2          300 |     2          300
+  鍏夋爣闂儊              128 |     1          106 |    1          106 |    1          106 |     1          106
+  [H2] 瑙掕惤鐩歌创锛歝urrent 杩囧害瑕嗙洊 = 500.5x
+  [calib] scissor push+pop: 2.0 ns/娆?=> c_switch = 0.0020 us
+  [calib] 婊″睆 fill_rect: 200.6 us/甯?(2073600 px) => c_pixel = 0.0967 ns/px
+  test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+=== soft_fill_rate_1280x800（软光栅填充率） ===
+  [soft] fill_rect 1280x800: 0.09 ms
+  [soft] gradient 1280x800: 0.09 ms
+  [soft] round_rect 400x300 (SDF): 0.17 ms
+  [soft] text 40x55 chars 1280x800: 0.46 ms
+  test soft_fill_rate_1280x800 ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.02s
+
+=== tree_ops_bench（10k/50k 命中/焦点/语义） ===
+  [tree-ops] nodes=10000 widgets=10001 focus_order=10000 hit_queries=512 hit_us=1751.7 hit_avg_us=3.42 focus_steps=512 focus_us=4543.6 focus_avg_us=8.87 semantics_rounds=5 semantics_us=16689.1 semantics_worst_us=17427.2 rev_rounds=10 rev_us=667.7 rev_worst_us=805.4
+  [tree-ops] budget nodes=10000 hit_us<=10000 focus_us<=25000 semantics_avg_us<=80000 semantics_worst_us<=90000 rev_avg_us<=4000 rev_worst_us<=5000 debug_scale=20
+  [tree-ops] nodes=50000 widgets=50001 focus_order=50000 hit_queries=512 hit_us=30971.7 hit_avg_us=60.49 focus_steps=512 focus_us=6583.7 focus_avg_us=12.86 semantics_rounds=3 semantics_us=145471.4 semantics_worst_us=152405.9 rev_rounds=5 rev_us=11139.4 rev_worst_us=13444.1
+  [tree-ops] budget nodes=50000 hit_us<=120000 focus_us<=40000 semantics_avg_us<=700000 semantics_worst_us<=750000 rev_avg_us<=30000 rev_worst_us<=45000 debug_scale=20
+  test tree_ops_10k_50k_budgets ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.37s
+
+=== shaped/bidi text（800x600 整帧绘制 + 重复 measure） ===
+=== Y901 shaped/Bidi text benchmark ===
+time      : 2026-12-11T11:59:27.1738957+08:00
+host      : LAPTOP-P940U3JN
+cpu       : 13th Gen Intel(R) Core(TM) i7-13650HX
+os        : Microsoft Windows NT 10.0.26200.0
+rustc     : rustc 1.92.0 (ded5c06cf 2025-12-08)
+cargo     : cargo 1.92.0 (344c4567c 2025-10-21)
+target    : F:\Y901\target\agent-perf-shaping
+mode      : quick=False strict=True
+offline   : yes (--offline)
+jobs      : CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, test-threads=1
+samples   : rounds=21 shaped=5/frame sized=20/frame measure=500/call
+
+=== build release test binary ===
+build exit=0
+
+=== run benchmark ===
+run exit=0
+
+RESULT: PASS（结构 + 严格 p95 预算）
+log       : F:\Y901\target\perf-gate-shaping\perf-gate-shaping-20261211-035927-133.log
+json      : F:\Y901\target\perf-gate-shaping\perf-gate-shaping-20261211-035927-133.json
+  classification=pass child_exit=0 jsonComplete=True
+  quick=False strict=True
+  evidenceDir=F:\Y901\target\perf-gate-shaping
+  evidenceName=perf-gate-shaping-20261211-035927-133
+  command=F:\Y901\scripts\perf-shaping.ps1 -EvidenceDir F:\Y901\target\perf-gate-shaping -EvidenceName perf-gate-shaping-20261211-035927-133 -Strict
+  kind=y901.perf-shaping pass=True measuredAt=2026/12/11 11:59:27
+  jsonLineCount=5 scenarios=5
+  scenario=sized_no_clip p50_us=1172.4 p95_us=1191.8 drawOps=114 measureOps=0
+  scenario=sized_clip p50_us=1204.1 p95_us=1286.7 drawOps=114 measureOps=0
+  scenario=shaped_no_clip p50_us=1204.7 p95_us=1250.5 drawOps=114 measureOps=0
+  scenario=shaped_clip p50_us=1209.2 p95_us=1310.8 drawOps=114 measureOps=0
+  scenario=shaped_repeated_measure p50_us=0.2 p95_us=0.2 drawOps=0 measureOps=1
+  log=F:\Y901\target\perf-gate-shaping\perf-gate-shaping-20261211-035927-133.log
+  log_line=[soft-text-perf] shaped_repeated_measure: p50=0.190us/measure p95=0.192us/measure min=0.182us/measure max=0.205us/measure samples=21 drawOps=0 glyphs/frame=0
+  log_line=SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"shaped_repeated_measure","unit":"us_per_measure","samples":21,"min":0.181600,"median":0.189800,"p95":0.192000,"max":0.205200,"drawOps":0,"measureOps":1,"glyphsPerFrame":0,"glyphsPerMeasure":65,"glyphScope":"shaped_layout_glyphs","status":"pass"}
+  log_line=[soft-text-perf] sized_clip: p50=1204.080us/frame p95=1286.730us/frame min=1183.675us/frame max=1298.190us/frame samples=21 drawOps=114 glyphs/frame=6612
+  log_line=SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"sized_clip","unit":"us_per_frame","samples":21,"min":1183.675000,"median":1204.080000,"p95":1286.730000,"max":1298.190000,"drawOps":114,"measureOps":0,"glyphsPerFrame":6612,"glyphsPerMeasure":0,"glyphScope":"cell_non_space_chars","status":"pass"}
+  log_line=[soft-text-perf] sized_no_clip: p50=1172.445us/frame p95=1191.785us/frame min=1151.130us/frame max=1235.135us/frame samples=21 drawOps=114 glyphs/frame=6612
+  log_line=SHAPED_TEXT_PERF_JSON={"schemaVersion":1,"backend":"soft","scenario":"sized_no_clip","unit":"us_per_frame","samples":21,"min":1151.130000,"median":1172.445000,"p95":1191.785000,"max":1235.135000,"drawOps":114,"measureOps":0,"glyphsPerFrame":6612,"glyphsPerMeasure":0,"glyphScope":"cell_non_space_chars","status":"pass"}
+  log_line=run exit=0
+  log_line=RESULT: PASS（结构 + 严格 p95 预算）
+PASS   shaped/bidi text（800x600 整帧绘制 + 重复 measure）
+
+=== atlas pressure（热集/冷集/上传批次） ===
+=== Y901 atlas pressure gate ===
+time      : 2026-12-11T11:59:37.9318275+08:00
+cpu       : 13th Gen Intel(R) Core(TM) i7-13650HX
+gpu       : GameViewer Virtual Display Adapter; Todesk Virtual Display Adapter; NVIDIA GeForce RTX 4060 Laptop GPU
+os        : Microsoft Windows NT 10.0.26200.0
+rustc     : rustc 1.92.0 (ded5c06cf 2025-12-08)
+cargo     : cargo 1.92.0 (344c4567c 2025-10-21)
+source    : schema=3 limits=max_hot_phase_rerasterization_rects=0, max_after_cold_hot_recovery_rects_per_frame=0, max_evictions_per_frame=32, max_dirty_rects_per_frame=16, max_upload_batches_per_frame=1, max_upload_bytes_per_frame=81920, max_reset_batches=0, full_atlas_dirty_frame_margin=16
+mode      : quick=False strict=True workload=full coldBatch=4 steadyRounds=3
+offline   : yes (--offline)
+jobs      : CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2, test-threads=1
+
+=== run atlas_pressure ===
+command   : cargo test -p y901-render --test atlas_pressure --release --offline -- --nocapture --test-threads=1
+run exit  : 0
+tests     : resultLines=1 passed=1 failed=0 ignored=0 filtered=0
+evidence  : frames=112 hot_slots=32 cold_slots=112 evictions=112 fullAtlasFrames=37
+uploads   : calls=336 batches=110 reset=0 rects=422 pixels=648901 bytes=2595604
+peaks     : batches/frame=1 dirty/frame=5 bytes/frame=67648 evictions/frame=16
+cold      : batches=110 rects=422 bytes=2595604 maxBytes/frame=67648
+
+=== summary ===
+PERF ATLAS: PASS
+log       : F:\Y901\target\perf-gate-atlas\perf-gate-atlas-20261211-035936-644.log
+json      : F:\Y901\target\perf-gate-atlas\perf-gate-atlas-20261211-035936-644.json
+  classification=pass child_exit=0 jsonComplete=True
+  quick=False strict=True
+  evidenceDir=F:\Y901\target\perf-gate-atlas
+  evidenceName=perf-gate-atlas-20261211-035936-644
+  command=F:\Y901\scripts\perf-atlas.ps1 -EvidenceDir F:\Y901\target\perf-gate-atlas -EvidenceName perf-gate-atlas-20261211-035936-644 -Strict
+  kind=y901.perf-atlas pass=True measuredAt=2026/12/11 11:59:42
+  sourceSchemaVersion=3 passed=1 failed=0
+  uploads batches=110 reset=0 rects=422 bytes=2595604 hotPixelMismatches=0 maxDirtyPerFrame=5
+  log=F:\Y901\target\perf-gate-atlas\perf-gate-atlas-20261211-035936-644.log
+  log_line=run exit  : 0
+  log_line=tests     : resultLines=1 passed=1 failed=0 ignored=0 filtered=0
+  log_line=evidence  : frames=112 hot_slots=32 cold_slots=112 evictions=112 fullAtlasFrames=37
+  log_line=uploads   : calls=336 batches=110 reset=0 rects=422 pixels=648901 bytes=2595604
+  log_line=peaks     : batches/frame=1 dirty/frame=5 bytes/frame=67648 evictions/frame=16
+  log_line=cold      : batches=110 rects=422 bytes=2595604 maxBytes/frame=67648
+  log_line==== summary ===
+  log_line=PERF ATLAS: PASS
+PASS   atlas pressure（热集/冷集/上传批次）
+
+=== 汇总 ===
+PASS   render_stats（D3D11 分阶段统计 JSON）
+PASS   render_stats（--force-soft 分阶段统计 JSON）
+PASS   grid_perf（10k 网格布局；release 预算 6ms）
+PASS   layout_bench（10k 布局；release 预算 20ms）
+PASS   dirty_strategy_bench（脏区合并）
+PASS   soft_fill_rate_1280x800（软光栅填充率）
+PASS   tree_ops_bench（10k/50k 命中/焦点/语义）
+PASS   shaped/bidi text（800x600 整帧绘制 + 重复 measure）
+PASS   atlas pressure（热集/冷集/上传批次）
+JSON: F:\Y901\target\perf-gate-summary.json
+PERF GATE: OK (NOT release-ready: dirty worktree, unknown HEAD, -NoEnforce, or GPU skip)

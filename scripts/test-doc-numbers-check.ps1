@@ -101,7 +101,7 @@ $cases = @(
     @{ File = 'docs\ACCEPTANCE.md'; Old = "| **$passed passed / 0 failed / $ignored ignored** |"; New = "| **$($passed - 1) passed / 0 failed / $ignored ignored** |"; Label = '表格内的 passed 漂移' },
     @{ File = 'docs\FRAMEWORK.md'; Old = "$passed 项通过、$ignored 项忽略（$targets 个测试目标）"; New = "$passed 项通过、$ignored 项忽略（$($targets - 1) 个测试目标）"; Label = 'FRAMEWORK 目标数漂移' },
     @{ File = 'docs\HANDOFF.md'; Old = "| Windows 测试 | **$passed passed / 0 failed / $ignored ignored / $targets targets**"; New = "| Windows 测试 | **$($passed - 1) passed / 0 failed / $ignored ignored / $targets targets**"; Label = 'HANDOFF 当前 Windows 计数漂移' },
-    @{ File = 'docs\HANDOFF.md'; Old = "全量记录为 **$linuxPassed passed / $linuxIgnored ignored / $linuxTargets targets**"; New = "全量记录为 **$($linuxPassed - 1) passed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'HANDOFF 当前 Linux 计数漂移' },
+    @{ File = 'docs\HANDOFF.md'; Old = "全量 **$linuxPassed passed / $linuxIgnored ignored / $linuxTargets targets**"; New = "全量 **$($linuxPassed - 1) passed / $linuxIgnored ignored / $linuxTargets targets**"; Label = 'HANDOFF 当前 Linux 计数漂移' },
     @{ File = 'docs\PLAN_0.12.0.md'; Old = "0.12.0 发布树归档快照（默认 $snapshot012Passed passed / $snapshot012Ignored ignored"; New = "0.12.0 发布树归档快照（默认 $($snapshot012Passed - 1) passed / $snapshot012Ignored ignored"; Label = 'PLAN 0.12 发布快照 Windows 计数漂移' },
     @{ File = 'docs\PLAN_0.12.0.md'; Old = "``--include-ignored`` $snapshot012Include passed"; New = "``--include-ignored`` $($snapshot012Include - 1) passed"; Label = 'PLAN 0.12 发布快照 include-ignored 漂移' },
     @{ File = 'docs\RELEASE_NOTES_v0.11.0.md'; Old = "0.11 发布快照（历史）：$snapshotPassed passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; New = "0.11 发布快照（历史）：$($snapshotPassed - 1) passed / 0 failed / $snapshotIgnored ignored / $snapshotTargets targets"; Label = '0.11 发布快照被漂移' },
@@ -128,7 +128,7 @@ foreach ($c in $cases) {
     $path = Join-Path $root $c.File
     $orig = [System.IO.File]::ReadAllText($path)
     if (([regex]::Matches($orig, [regex]::Escape($c.Old))).Count -ne 1) {
-        Write-Host "[mutate] FAIL: 锚点失效（$($c.File) 里找不到唯一匹配）—— 文档改写过就更新本脚本"
+        Write-Host "[mutate] FAIL: 锚点失效（$($c.File)，$($c.Label)：找不到唯一匹配）—— 文档改写过就更新本脚本"
         $failures++
         continue
     }

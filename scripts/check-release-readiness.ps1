@@ -10,9 +10,11 @@
 #   powershell -NoProfile -File scripts/check-release-readiness.ps1 -Online     # CI/无本地缓存；发布前建议显式使用
 #   powershell -NoProfile -File scripts/check-release-readiness.ps1 -Online -RequireReady
 #   powershell -NoProfile -File scripts/check-release-readiness.ps1 -Online -RequireReady -PrePublish
+#     （严格发布：gate 自动带 -WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence）
 #
 # 退出码：0 = 自动项全绿（人工项仍会列出）；1 = 有自动项失败；
-#         2 = 明确跳过了发布必需检查（例如 -SkipGate）或 -RequireReady 下仍有 BLOCKED。
+#         2 = 明确跳过了发布必需检查（例如 -SkipGate），或 -RequireReady / -PrePublish
+#             严格模式下仍有 BLOCKED。
 # **它不会发布任何东西**，也不打 tag、不推送。
 param(
     [switch]$SkipGate,
@@ -22,7 +24,11 @@ param(
     [switch]$Online,
     [switch]$RequireReady,
     [switch]$PrePublish,
-    [string]$BaselineTag = ''
+    [string]$BaselineTag = '',
+    # GitHub run identity. Defaults come from CI; local release checks must
+    # either inherit them or pass these explicitly.
+    [string]$ExpectedRunId = $env:GITHUB_RUN_ID,
+    [string]$ExpectedRunAttempt = $env:GITHUB_RUN_ATTEMPT
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -84,6 +90,16 @@ function Test-GateReleaseOutput {
     return [pscustomobject]@{
         Ok     = $true
         Reason = ''
+    }
+}
+
+function Test-PrePublishGateEvidence {
+    param([string]$Output)
+    return [pscustomobject]@{
+        A11yPass    = [bool]($Output -match '(?m)^\[a11y-smoke\] A11Y SMOKE: PASS\s*$')
+        A11ySkip    = [bool]($Output -match '(?m)^\[a11y-smoke\] A11Y SMOKE: SKIP\s*$')
+        WorkbenchPass = [bool]($Output -match '(?m)^\[gate\] ok: Workbench release Web smoke passed\s*$')
+        WebPerfPass = [bool]($Output -match '(?m)^\[web-perf\] overall: PASS \(enforce=True\)\s*$')
     }
 }
 
@@ -201,6 +217,7 @@ function Test-LinuxEvidenceText {
         'CHECK_X11_SHAPING',
         'GOLDEN',
         'REAL_WINDOW',
+        'SESSION_IGNORED',
         'SHAPED_X11',
         'SHAPED_WIDGETS',
         'CLIPPY_X11',
@@ -306,6 +323,802 @@ function Test-A11yMachineEvidenceHead {
     }
 }
 
+function Test-NvdaAudioEvidence {
+    param(
+        [string]$Text,
+        [string]$ExpectedHead,
+        [string[]]$AcceptedHeads = @(),
+        [switch]$RequireHeadBinding,
+        [datetime]$NowUtc = [datetime]::UtcNow
+    )
+
+    $binding = Test-A11yMachineEvidenceHead `
+        -Text $Text `
+        -ExpectedHead $ExpectedHead `
+        -AcceptedHeads $AcceptedHeads
+    $resultOk = $Text -match '(?m)^NVDA_AUDIO_SMOKE_OK\s*$'
+    $silenceOk = $Text -match '(?m)^non_silent=True\s*$'
+    # 发布时间只认证据自己写入的 generated_at；缺失或不可解析直接失败，
+    # 不能退回文件 mtime，否则拷贝/checkout 会伪造新鲜度。
+    $generatedMatches = [regex]::Matches(
+        $Text,
+        '(?m)^\s*generated_at=(.+?)\s*$'
+    )
+    $generatedAt = $null
+    $timestampOk = $false
+    if ($generatedMatches.Count -eq 1) {
+        $parsedGenerated = [datetime]::MinValue
+        if ([datetime]::TryParse(
+                $generatedMatches[0].Groups[1].Value.Trim(),
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                [System.Globalization.DateTimeStyles]::RoundtripKind,
+                [ref]$parsedGenerated)) {
+            $generatedAt = $parsedGenerated.ToUniversalTime()
+            $timestampOk = $true
+        }
+    }
+    $ageDays = $null
+    $future = $false
+    $fresh = $false
+    if ($timestampOk) {
+        $rawAge = ($NowUtc.ToUniversalTime() - $generatedAt).TotalDays
+        $ageDays = [math]::Max($rawAge, 0.0)
+        $future = $rawAge -lt (-5.0 / (24.0 * 60.0))
+        $fresh = (-not $future) -and ($rawAge -le 7.0)
+    }
+    $wavHash = [regex]::Match($Text, '(?m)^sha256=([0-9A-Fa-f]{64})\s*$').Groups[1].Value
+    $scriptHash = [regex]::Match($Text, '(?m)^SCRIPT_SHA256=([0-9A-Fa-f]{64})\s*$').Groups[1].Value
+    $nvdaHash = [regex]::Match($Text, '(?m)^NVDA_SHA256=([0-9A-Fa-f]{64})\s*$').Groups[1].Value
+    $demoHash = [regex]::Match($Text, '(?m)^DEMO_SHA256=([0-9A-Fa-f]{64})\s*$').Groups[1].Value
+    $wavPath = [regex]::Match($Text, '(?m)^wav=(.+?)\s*$').Groups[1].Value
+    $scriptPath = [regex]::Match($Text, '(?m)^SCRIPT_PATH=(.+?)\s*$').Groups[1].Value.Trim()
+    $nvdaPath = [regex]::Match($Text, '(?m)^NVDA_PATH=(.+?)\s*$').Groups[1].Value.Trim()
+    $demoPath = [regex]::Match($Text, '(?m)^DEMO_PATH=(.+?)\s*$').Groups[1].Value.Trim()
+    $wavHashMatches = $null
+    if ($wavHash -and $wavPath -and (Test-Path -LiteralPath $wavPath)) {
+        $actualWavHash = (Get-FileHash -LiteralPath $wavPath -Algorithm SHA256).Hash
+        $wavHashMatches = $actualWavHash -eq $wavHash
+    }
+    $scriptHashMatches = $null
+    if ($scriptHash -and $scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        $scriptHashMatches = (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash -eq $scriptHash
+    }
+    $nvdaHashMatches = $null
+    if ($nvdaHash -and $nvdaPath -and (Test-Path -LiteralPath $nvdaPath -PathType Leaf)) {
+        $nvdaHashMatches = (Get-FileHash -LiteralPath $nvdaPath -Algorithm SHA256).Hash -eq $nvdaHash
+    }
+    $demoHashMatches = $null
+    if ($demoHash -and $demoPath -and (Test-Path -LiteralPath $demoPath -PathType Leaf)) {
+        $demoHashMatches = (Get-FileHash -LiteralPath $demoPath -Algorithm SHA256).Hash -eq $demoHash
+    }
+    $hashOk = -not [string]::IsNullOrWhiteSpace($wavHash) -and
+        -not [string]::IsNullOrWhiteSpace($scriptHash) -and
+        -not [string]::IsNullOrWhiteSpace($nvdaHash) -and
+        -not [string]::IsNullOrWhiteSpace($demoHash) -and
+        ($scriptHashMatches -eq $true) -and
+        ($nvdaHashMatches -eq $true) -and
+        ($demoHashMatches -eq $true) -and
+        ($null -eq $wavHashMatches -or $wavHashMatches)
+    $wavOk = (-not $RequireHeadBinding) -or ($wavHashMatches -eq $true)
+    $asrSection = [regex]::Match(
+        $Text,
+        '(?ms)^## ASR\s*(.*?)(?=^## |\z)'
+    ).Groups[1].Value
+    $asrOk = $asrSection -match '(?m)^model=' -and
+        $asrSection -match '(?m)^json=' -and
+        $asrSection -match '(?m)^\[\d+(?:\.\d+)?-\d+(?:\.\d+)?\]'
+    $headOk = (-not $RequireHeadBinding) -or $binding.Ok
+    return [pscustomobject]@{
+        Ok              = $resultOk -and $silenceOk -and $hashOk -and $wavOk -and $asrOk -and $headOk -and $timestampOk -and $fresh
+        HeadOk          = $binding.Ok
+        Head            = $binding.Head
+        Dirty           = $binding.Dirty
+        TimestampOk     = $timestampOk
+        GeneratedAt     = $generatedAt
+        AgeDays         = $ageDays
+        Future          = $future
+        Fresh           = $fresh
+        ResultOk        = $resultOk
+        SilenceOk       = $silenceOk
+        HashOk          = $hashOk
+        WavOk           = $wavOk
+        WavHashMatches  = $wavHashMatches
+        ScriptHashMatches = $scriptHashMatches
+        NvdaHashMatches = $nvdaHashMatches
+        DemoHashMatches = $demoHashMatches
+        AsrOk           = $asrOk
+    }
+}
+
+function Get-PngCrc32 {
+    param(
+        [byte[]]$Bytes,
+        [int]$Offset,
+        [int]$Count
+    )
+
+    [uint32]$crc = [uint32]::MaxValue
+    $end = $Offset + $Count
+    for ($i = $Offset; $i -lt $end; $i++) {
+        $crc = [uint32]($crc -bxor [uint32]$Bytes[$i])
+        for ($bit = 0; $bit -lt 8; $bit++) {
+            if (($crc -band 1) -ne 0) {
+                $crc = [uint32](([uint32]3988292384) -bxor ($crc -shr 1))
+            } else {
+                $crc = [uint32]($crc -shr 1)
+            }
+        }
+    }
+    return [uint32]($crc -bxor [uint32]::MaxValue)
+}
+
+function Get-PngEvidenceHeader {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or
+        -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+    } catch {
+        return $null
+    }
+    if ($bytes.Length -lt 45) {
+        return $null
+    }
+    $signature = @(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+    for ($i = 0; $i -lt $signature.Count; $i++) {
+        if ($bytes[$i] -ne $signature[$i]) {
+            return $null
+        }
+    }
+
+    $offset = 8
+    $width = [uint32]0
+    $height = [uint32]0
+    $bitDepth = 0
+    $colorType = 0
+    $interlace = 0
+    $sawIhdr = $false
+    $sawIdat = $false
+    $sawIend = $false
+    while (($offset + 12) -le $bytes.Length) {
+        $chunkLength =
+            ([uint32]$bytes[$offset] -shl 24) -bor
+            ([uint32]$bytes[$offset + 1] -shl 16) -bor
+            ([uint32]$bytes[$offset + 2] -shl 8) -bor
+            [uint32]$bytes[$offset + 3]
+        if (([int64]$offset + 12 + [int64]$chunkLength) -gt $bytes.Length) {
+            return $null
+        }
+        $chunkType = [System.Text.Encoding]::ASCII.GetString($bytes, $offset + 4, 4)
+        $crcOffset = $offset + 8 + [int]$chunkLength
+        $expectedCrc =
+            ([uint32]$bytes[$crcOffset] -shl 24) -bor
+            ([uint32]$bytes[$crcOffset + 1] -shl 16) -bor
+            ([uint32]$bytes[$crcOffset + 2] -shl 8) -bor
+            [uint32]$bytes[$crcOffset + 3]
+        $actualCrc = Get-PngCrc32 `
+            -Bytes $bytes `
+            -Offset ($offset + 4) `
+            -Count (4 + [int]$chunkLength)
+        if ([uint32]$actualCrc -ne [uint32]$expectedCrc) {
+            return $null
+        }
+
+        if (-not $sawIhdr) {
+            $ihdrType = $chunkType
+            if ($chunkLength -ne 13 -or $ihdrType -ne 'IHDR') {
+                return $null
+            }
+            $width =
+                ([uint32]$bytes[$offset + 8] -shl 24) -bor
+                ([uint32]$bytes[$offset + 9] -shl 16) -bor
+                ([uint32]$bytes[$offset + 10] -shl 8) -bor
+                [uint32]$bytes[$offset + 11]
+            $height =
+                ([uint32]$bytes[$offset + 12] -shl 24) -bor
+                ([uint32]$bytes[$offset + 13] -shl 16) -bor
+                ([uint32]$bytes[$offset + 14] -shl 8) -bor
+                [uint32]$bytes[$offset + 15]
+            if ($width -lt 1 -or $width -gt 10000 -or $height -lt 1 -or $height -gt 10000) {
+                return $null
+            }
+            $bitDepth = [int]$bytes[$offset + 16]
+            $colorType = [int]$bytes[$offset + 17]
+            $interlace = [int]$bytes[$offset + 20]
+            # Only the 8-bit RGB/RGBA, non-interlaced subset is accepted for
+            # IME screenshots. This is what System.Drawing writes and keeps
+            # the pixel decoder below unambiguous.
+            if ($bitDepth -ne 8 -or
+                ($colorType -ne 2 -and $colorType -ne 6) -or
+                $interlace -ne 0) {
+                return $null
+            }
+            $sawIhdr = $true
+        } elseif ($chunkType -eq 'IHDR') {
+            return $null
+        }
+
+        if ($chunkType -eq 'IDAT') {
+            $sawIdat = $true
+        }
+
+        if ($chunkType -eq 'IEND') {
+            $iendLength = $chunkLength
+            $iendType = $chunkType
+            if ($iendLength -ne 0 -or $iendType -ne 'IEND') {
+                return $null
+            }
+            $offset += 12 + [int]$chunkLength
+            $sawIend = $true
+            break
+        }
+        $offset += 12 + [int]$chunkLength
+    }
+    if (-not $sawIhdr -or -not $sawIdat -or -not $sawIend -or $offset -ne $bytes.Length) {
+        return $null
+    }
+
+    return [pscustomobject]@{
+        Width     = [int]$width
+        Height    = [int]$height
+        Bytes     = $bytes.Length
+        HasIdat   = $sawIdat
+        BitDepth  = $bitDepth
+        ColorType = $colorType
+        Interlace = $interlace
+    }
+}
+
+function Get-PngPixelStats {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or
+        -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    try {
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+        $image = [System.Drawing.Image]::FromFile($Path)
+        try {
+            $bitmap = [System.Drawing.Bitmap]$image
+            $width = [int]$bitmap.Width
+            $height = [int]$bitmap.Height
+            if ($width -lt 1 -or $height -lt 1) {
+                return $null
+            }
+            # A fixed grid keeps preedit/committed samples directly comparable
+            # even when the captured rectangles have different dimensions.
+            $stride = 4
+            $colors = @{}
+            $samples = New-Object 'System.Collections.Generic.List[object]'
+            for ($y = 0; $y -lt $height; $y += $stride) {
+                for ($x = 0; $x -lt $width; $x += $stride) {
+                    $argb = [int]$bitmap.GetPixel($x, $y).ToArgb()
+                    $colors[$argb] = $true
+                    $samples.Add([pscustomobject]@{
+                        X    = $x
+                        Y    = $y
+                        Argb = $argb
+                    })
+                }
+            }
+            return [pscustomobject]@{
+                Width          = $width
+                Height         = $height
+                DistinctColors = $colors.Count
+                Samples        = $samples
+            }
+        } finally {
+            $image.Dispose()
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Compare-PngPixelStats {
+    param(
+        [object]$Left,
+        [object]$Right
+    )
+
+    if ($null -eq $Left -or $null -eq $Right) {
+        return $null
+    }
+    $rightMap = @{}
+    foreach ($sample in $Right.Samples) {
+        $rightMap[('{0},{1}' -f $sample.X, $sample.Y)] = $sample.Argb
+    }
+    $common = 0
+    $different = 0
+    foreach ($sample in $Left.Samples) {
+        $key = '{0},{1}' -f $sample.X, $sample.Y
+        if (-not $rightMap.ContainsKey($key)) {
+            continue
+        }
+        $common++
+        if ([int]$rightMap[$key] -ne [int]$sample.Argb) {
+            $different++
+        }
+    }
+    return [pscustomobject]@{
+        Common    = $common
+        Different = $different
+    }
+}
+
+function Test-Win32ImeEvidence {
+    param(
+        [object]$Result,
+        [string]$EvidenceText,
+        [string]$ExpectedHead,
+        [string[]]$AcceptedHeads = @(),
+        [switch]$RequireHeadBinding,
+        [string]$PreeditPath = '',
+        [string]$CommittedPath = ''
+    )
+
+    if ($null -eq $Result) {
+        return [pscustomobject]@{ Ok = $false; HeadOk = $false; Reason = 'result JSON missing' }
+    }
+    $prov = $Result.provenance
+    $head = [string]$prov.head
+    $dirtyText = [string]$prov.worktreeDirty
+    $dirty = if ($dirtyText -match '^\d+$') { [int]$dirtyText } else { -1 }
+    $accepted = @($AcceptedHeads | ForEach-Object { ([string]$_).Trim() })
+    $headMatches = (-not [string]::IsNullOrWhiteSpace($head)) -and
+        (-not [string]::IsNullOrWhiteSpace($ExpectedHead)) -and
+        (($head -eq $ExpectedHead.Trim()) -or ($accepted -contains $head))
+    $headOk = $headMatches -and ($dirty -eq 0)
+    $scriptHash = ([string]$prov.scriptSha256).ToUpperInvariant()
+    $executableHash = ([string]$prov.executableSha256).ToUpperInvariant()
+    $scriptPath = ([string]$prov.scriptPath).Trim()
+    $executablePath = ([string]$prov.executablePath).Trim()
+    $scriptHashMatches = $null
+    if ($scriptHash -match '^[0-9A-F]{64}$' -and
+        $scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        $scriptHashMatches =
+            (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash -eq $scriptHash
+    }
+    $executableHashMatches = $null
+    if ($executableHash -match '^[0-9A-F]{64}$' -and
+        $executablePath -and (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
+        $executableHashMatches =
+            (Get-FileHash -LiteralPath $executablePath -Algorithm SHA256).Hash -eq $executableHash
+    }
+    $hashOk = ($scriptHashMatches -eq $true) -and ($executableHashMatches -eq $true)
+    $requiredChecks = @(
+        'candidateVisible',
+        'candidateBoundToTarget',
+        'candidateNearInput',
+        'preeditNotCommitted',
+        'focusSwitchClearedPreedit',
+        'focusRoundTripClean',
+        'compositionAfterRoundTrip',
+        'candidateFollowsCaret',
+        'selectAllReplacement',
+        'backspaceSingleCommit'
+    )
+    $checksOk = $true
+    foreach ($name in $requiredChecks) {
+        if ($Result.checks.$name -ne $true) { $checksOk = $false }
+    }
+    # 四个 ID 必须是 >0 的十进制整数；否则 $null -eq $null 会让缺字段的证据通过。
+    $candidateFieldsOk = $true
+    foreach ($candidateField in @('processId', 'threadId', 'targetProcessId', 'targetThreadId')) {
+        $candidateValue = [string]$Result.candidate.$candidateField
+        if ($candidateValue -notmatch '^\d+$' -or [int64]$candidateValue -le 0) {
+            $candidateFieldsOk = $false
+        }
+    }
+    $candidateOk = $candidateFieldsOk -and
+        $Result.candidate.boundToTarget -eq $true -and
+        [int64]$Result.candidate.processId -eq [int64]$Result.candidate.targetProcessId -and
+        [int64]$Result.candidate.threadId -eq [int64]$Result.candidate.targetThreadId
+    $shotOk = $true
+    $preeditStats = $null
+    $committedStats = $null
+    foreach ($entry in @(
+        @{ Object = $Result.screenshots.preedit; Path = $PreeditPath; Label = 'preedit' },
+        @{ Object = $Result.screenshots.committed; Path = $CommittedPath; Label = 'committed' }
+    )) {
+        $shot = $entry.Object
+        if ($null -eq $shot -or
+            [int]$shot.bytes -le 0 -or
+            [int]$shot.width -le 0 -or
+            [int]$shot.height -le 0 -or
+            ([string]$shot.sha256) -notmatch '^[0-9A-Fa-f]{64}$' -or
+            [string]::IsNullOrWhiteSpace($entry.Path) -or
+            -not (Test-Path -LiteralPath $entry.Path)) {
+            $shotOk = $false
+            continue
+        }
+        $actualBytes = (Get-Item -LiteralPath $entry.Path).Length
+        $actualHash = (Get-FileHash -LiteralPath $entry.Path -Algorithm SHA256).Hash
+        $actualPng = Get-PngEvidenceHeader -Path $entry.Path
+        if ($actualBytes -ne [int]$shot.bytes -or
+            $actualHash -ne [string]$shot.sha256 -or
+            $null -eq $actualPng -or
+            $actualPng.Width -ne [int]$shot.width -or
+            $actualPng.Height -ne [int]$shot.height -or
+            -not $actualPng.HasIdat) {
+            $shotOk = $false
+            continue
+        }
+        $stats = Get-PngPixelStats -Path $entry.Path
+        if ($entry.Label -eq 'preedit') {
+            $preeditStats = $stats
+        } else {
+            $committedStats = $stats
+        }
+        if ($null -eq $stats -or
+            $stats.Width -ne [int]$shot.width -or
+            $stats.Height -ne [int]$shot.height -or
+            $stats.Width -lt 32 -or
+            $stats.Height -lt 16 -or
+            $stats.DistinctColors -lt 3) {
+            $shotOk = $false
+        }
+    }
+    $pixelDiff = Compare-PngPixelStats -Left $preeditStats -Right $committedStats
+    if ($null -eq $pixelDiff -or
+        $pixelDiff.Common -lt 16 -or
+        $pixelDiff.Different -lt [Math]::Max(4, [int]($pixelDiff.Common * 0.01))) {
+        $shotOk = $false
+    }
+    $markerOk = $EvidenceText.TrimEnd().EndsWith(
+        'WIN32_IME_SMOKE_OK',
+        [System.StringComparison]::Ordinal
+    )
+    $commonPixels = 0
+    $differentPixels = 0
+    if ($null -ne $pixelDiff) {
+        $commonPixels = $pixelDiff.Common
+        $differentPixels = $pixelDiff.Different
+    }
+    $modeOk = [string]$Result.mode -eq 'win32-ime-acceptance'
+    $headGate = (-not $RequireHeadBinding) -or $headOk
+    return [pscustomobject]@{
+        Ok         = $modeOk -and $headGate -and $hashOk -and $checksOk -and $candidateOk -and $shotOk -and $markerOk
+        HeadOk     = $headOk
+        Head       = $head
+        Dirty      = $dirty
+        HashOk     = $hashOk
+        ScriptHashMatches = $scriptHashMatches
+        ExecutableHashMatches = $executableHashMatches
+        ChecksOk   = $checksOk
+        CandidateOk = $candidateOk
+        ScreenshotOk = $shotOk
+        ScreenshotCommonPixels = $commonPixels
+        ScreenshotDifferentPixels = $differentPixels
+        MarkerOk   = $markerOk
+        ModeOk     = $modeOk
+    }
+}
+
+function Test-Win32ImeSkipEvidence {
+    param(
+        [object]$Result,
+        [string]$ExpectedHead,
+        [string[]]$AcceptedHeads = @(),
+        [switch]$RequireHeadBinding
+    )
+
+    if ($null -eq $Result) {
+        return [pscustomobject]@{
+            Ok = $false
+            HeadOk = $false
+            ModeOk = $false
+            StatusOk = $false
+            ReasonOk = $false
+            HashOk = $false
+        }
+    }
+    $prov = $Result.provenance
+    $head = [string]$prov.head
+    $dirtyText = [string]$prov.worktreeDirty
+    $dirty = if ($dirtyText -match '^\d+$') { [int]$dirtyText } else { -1 }
+    $accepted = @($AcceptedHeads | ForEach-Object { ([string]$_).Trim() })
+    $headMatches = (-not [string]::IsNullOrWhiteSpace($head)) -and
+        (-not [string]::IsNullOrWhiteSpace($ExpectedHead)) -and
+        (($head -eq $ExpectedHead.Trim()) -or ($accepted -contains $head))
+    $headOk = $headMatches -and ($dirty -eq 0)
+    $modeOk = [string]$Result.mode -eq 'win32-ime-skip'
+    $statusOk = [string]$Result.status -eq 'SKIP'
+    $reasonOk = -not [string]::IsNullOrWhiteSpace([string]$Result.reason)
+    $scriptHash = ([string]$prov.scriptSha256).ToUpperInvariant()
+    $scriptPath = ([string]$prov.scriptPath).Trim()
+    $scriptHashMatches = $null
+    if ($scriptHash -match '^[0-9A-F]{64}$' -and
+        $scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        $scriptHashMatches =
+            (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash -eq $scriptHash
+    }
+    $hashOk = $scriptHashMatches -eq $true
+    $headGate = (-not $RequireHeadBinding) -or $headOk
+    return [pscustomobject]@{
+        Ok       = $modeOk -and $statusOk -and $reasonOk -and $hashOk -and $headGate
+        HeadOk   = $headOk
+        Head     = $head
+        Dirty    = $dirty
+        ModeOk   = $modeOk
+        StatusOk = $statusOk
+        ReasonOk = $reasonOk
+        HashOk   = $hashOk
+        ScriptHashMatches = $scriptHashMatches
+    }
+}
+
+function Get-EvidenceAgeInfo {
+    param(
+        [object]$Result,
+        [datetime]$FileTimeUtc,
+        [datetime]$NowUtc
+    )
+
+    # 优先使用证据自己记录的时间；只有解析失败才退回文件 mtime，避免拷贝/
+    # checkout 重置 mtime 后把旧证据当成“新鲜”。
+    $stamp = $null
+    $source = 'mtime'
+    foreach ($text in @(
+        [string]$Result.timestampUtc,
+        [string]$Result.provenance.generatedAtUtc
+    )) {
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $parsed = [datetime]::MinValue
+        if ([datetime]::TryParse(
+                $text,
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                [System.Globalization.DateTimeStyles]::RoundtripKind,
+                [ref]$parsed)) {
+            $stamp = $parsed.ToUniversalTime()
+            $source = 'embedded'
+            break
+        }
+    }
+    if ($null -eq $stamp) {
+        $stamp = $FileTimeUtc.ToUniversalTime()
+    }
+    $rawAge = ($NowUtc.ToUniversalTime() - $stamp).TotalDays
+    $futureSkewDays = 5.0 / (24.0 * 60.0)
+    $future = $rawAge -lt (-1.0 * $futureSkewDays)
+    return [pscustomobject]@{
+        TimestampUtc = $stamp
+        RawAgeDays   = $rawAge
+        AgeDays      = [math]::Max($rawAge, 0.0)
+        Source       = $source
+        Future       = $future
+        Fresh        = (-not $future) -and ($rawAge -le 7.0)
+    }
+}
+
+function Get-Win32ImeCompanionPaths {
+    param([System.IO.FileInfo]$File)
+
+    $dir = $File.DirectoryName
+    $match = [regex]::Match($File.Name, '^win32-ime-result-(\d{4}-\d{2}-\d{2})\.json$')
+    if ($match.Success) {
+        $date = $match.Groups[1].Value
+        return [pscustomobject]@{
+            Archived  = $true
+            Log       = Join-Path $dir "win32-ime-acceptance-$date.log"
+            Preedit   = Join-Path $dir "win32-ime-preedit-$date.png"
+            Committed = Join-Path $dir "win32-ime-committed-$date.png"
+        }
+    }
+    return [pscustomobject]@{
+        Archived  = $false
+        Log       = Join-Path $dir 'win32-ime-acceptance.log'
+        Preedit   = Join-Path $dir 'win32-ime-preedit.png'
+        Committed = Join-Path $dir 'win32-ime-committed.png'
+    }
+}
+
+function Get-Win32ImeResultFiles {
+    param([string]$Root)
+
+    $files = @(
+        Get-ChildItem (Join-Path $Root 'docs\evidence\cross-platform') `
+            -Filter 'win32-ime-result-*.json' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^win32-ime-result-\d{4}-\d{2}-\d{2}\.json$' }
+    )
+    $working = Join-Path $Root 'target\win32-ime\win32-ime-result.json'
+    if (Test-Path -LiteralPath $working -PathType Leaf) {
+        $files += Get-Item -LiteralPath $working
+    }
+    return @($files)
+}
+
+function Select-Win32ImeEvidence {
+    param(
+        [object[]]$ResultFiles = @(),
+        [object[]]$SkipFiles = @(),
+        [string]$ExpectedHead = '',
+        [string[]]$AcceptedHeads = @(),
+        [datetime]$NowUtc = [datetime]::UtcNow,
+        [switch]$RequireHeadBinding
+    )
+
+    $candidates = @()
+    foreach ($file in @($ResultFiles)) {
+        if ($null -eq $file) { continue }
+        $paths = Get-Win32ImeCompanionPaths -File $file
+        $logText = if (Test-Path -LiteralPath $paths.Log -PathType Leaf) {
+            Get-Content -LiteralPath $paths.Log -Raw -Encoding UTF8
+        } else {
+            ''
+        }
+        $parsed = $null
+        try {
+            $parsed = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 |
+                ConvertFrom-Json
+        } catch {}
+        $age = Get-EvidenceAgeInfo -Result $parsed -FileTimeUtc $file.LastWriteTimeUtc -NowUtc $NowUtc
+        $verdict = Test-Win32ImeEvidence `
+            -Result $parsed `
+            -EvidenceText $logText `
+            -ExpectedHead $ExpectedHead `
+            -AcceptedHeads $AcceptedHeads `
+            -RequireHeadBinding:$RequireHeadBinding `
+            -PreeditPath $paths.Preedit `
+            -CommittedPath $paths.Committed
+        $candidates += [pscustomobject]@{
+            File      = $file
+            Name      = $file.Name
+            Archived  = [bool]$paths.Archived
+            Result    = $parsed
+            Age       = $age
+            Verdict   = $verdict
+            ValidPass = [bool]($verdict.Ok -and $age.Fresh)
+        }
+    }
+
+    # PASS-FIRST: 新鲜有效的 PASS 永远优先；只有不存在时才回退到 SKIP。
+    $validPass = @($candidates | Where-Object { $_.ValidPass })
+    if ($validPass.Count -gt 0) {
+        $best = @(
+            $validPass |
+                Sort-Object `
+                    @{ Expression = { $_.Age.TimestampUtc }; Descending = $true },
+                    @{ Expression = { $_.Archived }; Descending = $true }
+        )[0]
+        return [pscustomobject]@{
+            Status     = 'PASS'
+            Kind       = 'PASS'
+            Name       = $best.Name
+            Archived   = $best.Archived
+            Age        = $best.Age
+            Verdict    = $best.Verdict
+            SkipReason = ''
+            Reason     = ''
+        }
+    }
+
+    # SKIP-FALLBACK: 没有有效 PASS 时才看环境 SKIP；它只产生 BLOCKED/FAIL。
+    $skipCandidates = @()
+    foreach ($file in @($SkipFiles)) {
+        if ($null -eq $file) { continue }
+        $parsed = $null
+        try {
+            $parsed = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 |
+                ConvertFrom-Json
+        } catch {}
+        $age = Get-EvidenceAgeInfo -Result $parsed -FileTimeUtc $file.LastWriteTimeUtc -NowUtc $NowUtc
+        $verdict = Test-Win32ImeSkipEvidence `
+            -Result $parsed `
+            -ExpectedHead $ExpectedHead `
+            -AcceptedHeads $AcceptedHeads `
+            -RequireHeadBinding:$RequireHeadBinding
+        $skipCandidates += [pscustomobject]@{
+            File    = $file
+            Name    = $file.Name
+            Result  = $parsed
+            Age     = $age
+            Verdict = $verdict
+        }
+    }
+    if ($skipCandidates.Count -gt 0) {
+        $skip = @(
+            $skipCandidates |
+                Sort-Object @{ Expression = { $_.Age.TimestampUtc }; Descending = $true }
+        )[0]
+        if ($skip.Age.Fresh -and $skip.Verdict.Ok) {
+            return [pscustomobject]@{
+                Status     = 'BLOCKED'
+                Kind       = 'SKIP'
+                Name       = $skip.Name
+                Archived   = $true
+                Age        = $skip.Age
+                Verdict    = $skip.Verdict
+                SkipReason = [string]$skip.Result.reason
+                Reason     = ''
+            }
+        }
+        $missing = @()
+        if (-not $skip.Verdict.ModeOk) { $missing += 'mode' }
+        if (-not $skip.Verdict.StatusOk) { $missing += 'status' }
+        if (-not $skip.Verdict.ReasonOk) { $missing += 'reason' }
+        if (-not $skip.Verdict.HashOk) { $missing += '脚本 hash' }
+        if ($skip.Age.Future) { $missing += '时间戳在未来' }
+        elseif (-not $skip.Age.Fresh) { $missing += '超过 7 天' }
+        if ($missing.Count -eq 0) {
+            return [pscustomobject]@{
+                Status     = 'FAIL'
+                Kind       = 'SKIP'
+                Name       = $skip.Name
+                Archived   = $true
+                Age        = $skip.Age
+                Verdict    = $skip.Verdict
+                SkipReason = ''
+                Reason     = ("{0} 未绑定当前 HEAD 或 WORKTREE_DIRTY!=0；发布前必须在干净树重取" -f $skip.Name)
+            }
+        }
+        return [pscustomobject]@{
+            Status     = 'FAIL'
+            Kind       = 'SKIP'
+            Name       = $skip.Name
+            Archived   = $true
+            Age        = $skip.Age
+            Verdict    = $skip.Verdict
+            SkipReason = ''
+            Reason     = ("IME SKIP 证据不完整：{0}；跑 scripts/win32-ime-acceptance.ps1" -f ($missing -join '、'))
+        }
+    }
+
+    if ($candidates.Count -gt 0) {
+        $newest = @(
+            $candidates |
+                Sort-Object @{ Expression = { $_.Age.TimestampUtc }; Descending = $true }
+        )[0]
+        $verdict = $newest.Verdict
+        $missing = @()
+        if (-not $verdict.ModeOk) { $missing += 'mode' }
+        if (-not $verdict.HashOk) { $missing += '脚本/构建 hash' }
+        if (-not $verdict.ChecksOk) { $missing += '十项 checks' }
+        if (-not $verdict.CandidateOk) { $missing += '候选窗 PID/TID' }
+        if (-not $verdict.ScreenshotOk) { $missing += '截图 bytes/SHA-256' }
+        if (-not $verdict.MarkerOk) { $missing += 'WIN32_IME_SMOKE_OK' }
+        if ($newest.Age.Future) { $missing += '时间戳在未来' }
+        elseif (-not $newest.Age.Fresh) { $missing += '超过 7 天' }
+        if ($missing.Count -eq 0) {
+            return [pscustomobject]@{
+                Status     = 'FAIL'
+                Kind       = 'PASS'
+                Name       = $newest.Name
+                Archived   = $newest.Archived
+                Age        = $newest.Age
+                Verdict    = $verdict
+                SkipReason = ''
+                Reason     = ("{0} 未绑定当前 HEAD 或 WORKTREE_DIRTY!=0；发布前必须重取" -f $newest.Name)
+            }
+        }
+        return [pscustomobject]@{
+            Status     = 'FAIL'
+            Kind       = 'PASS'
+            Name       = $newest.Name
+            Archived   = $newest.Archived
+            Age        = $newest.Age
+            Verdict    = $verdict
+            SkipReason = ''
+            Reason     = ("IME 证据不完整：{0}；跑 scripts/win32-ime-acceptance.ps1" -f ($missing -join '、'))
+        }
+    }
+
+    return [pscustomobject]@{
+        Status     = 'FAIL'
+        Kind       = 'MISSING'
+        Name       = ''
+        Archived   = $false
+        Age        = (Get-EvidenceAgeInfo -Result $null -FileTimeUtc ([datetime]::UtcNow) -NowUtc $NowUtc)
+        Verdict    = $null
+        SkipReason = ''
+        Reason     = '没有 win32-ime-result-*.json；跑 scripts/win32-ime-acceptance.ps1'
+    }
+}
+
 function Select-A11yMachineEvidence {
     param(
         [object[]]$Candidates = @(),
@@ -404,7 +1217,7 @@ function Get-ReadinessOutcome {
         return [pscustomobject]@{
             ExitCode = 2
             Status   = 'BLOCKED'
-            Message  = "RELEASE READINESS: BLOCKED（$BlockedCount 项必须人工/凭据/证据完成，-RequireReady 不接受）"
+            Message  = "RELEASE READINESS: BLOCKED（$BlockedCount 项必须人工/凭据/证据完成，严格模式不接受）"
         }
     }
     return [pscustomobject]@{ ExitCode = 0; Status = 'PASS'; Message = '' }
@@ -480,6 +1293,8 @@ if ($RequireReady -or $PrePublish) {
 
 Write-Host ''
 Write-Host '--- 全量门禁 ---'
+$gateVerdict = $null
+$gateOut = ''
 if ($SkipGate) {
     Record 'scripts/gate.ps1' 'SKIP' '-SkipGate（发布前必须真跑一次）' -Critical
 } else {
@@ -490,6 +1305,12 @@ if ($SkipGate) {
     }
     if ($RequireReady -or $PrePublish) {
         $gateArgs += '-ReleaseEvidence'
+    }
+    if ($PrePublish) {
+        # 发布级 readiness 必须把 opt-in 的 A11y / WebPerf 也纳入同一次 gate；
+        # gate 内部固定先跑 WebSmoke、再跑 WebPerf，这里只负责开关。
+        $gateArgs += '-A11ySmoke'
+        $gateArgs += '-WebPerf'
     }
     $gateOut = & powershell @gateArgs 2>&1 | Out-String
     $gateCode = $LASTEXITCODE
@@ -509,6 +1330,34 @@ if ($SkipWebSmoke) {
     Record '严格 Web smoke（真实 Chrome + 模板生命周期）' 'FAIL' 'gate 失败；查看 gate 输出中的 Web smoke 段'
 } else {
     Record '严格 Web smoke（真实 Chrome + 模板生命周期）' 'PASS' '由 gate.ps1 -WebSmoke 执行'
+}
+
+if ($PrePublish) {
+    if ($SkipGate) {
+        Record 'A11y smoke（PrePublish）' 'SKIP' '-SkipGate 未执行 gate；发布前必须真跑' -Critical
+        Record 'Workbench release Web smoke（PrePublish）' 'SKIP' '-SkipGate 未执行 gate；发布前必须真跑' -Critical
+        Record 'Web perf -Enforce（PrePublish）' 'SKIP' '-SkipGate 未执行 gate；发布前必须真跑' -Critical
+    } else {
+        $prePublishEvidence = Test-PrePublishGateEvidence -Output $gateOut
+        $gateFailureNote = if (-not $gateVerdict.Ok) { '（gate 已失败，主 FAIL 见上）' } else { '' }
+        if ($prePublishEvidence.A11yPass) {
+            Record 'A11y smoke（PrePublish）' 'PASS' 'gate 输出含 [a11y-smoke] A11Y SMOKE: PASS'
+        } elseif ($prePublishEvidence.A11ySkip) {
+            Record 'A11y smoke（PrePublish）' 'FAIL' ("gate 输出为 A11Y SMOKE: SKIP；PrePublish 不接受环境跳过{0}" -f $gateFailureNote)
+        } else {
+            Record 'A11y smoke（PrePublish）' 'FAIL' ("gate 输出缺少 [a11y-smoke] A11Y SMOKE: PASS{0}" -f $gateFailureNote)
+        }
+        if ($prePublishEvidence.WorkbenchPass) {
+            Record 'Workbench release Web smoke（PrePublish）' 'PASS' 'gate 输出含 [gate] ok: Workbench release Web smoke passed'
+        } else {
+            Record 'Workbench release Web smoke（PrePublish）' 'FAIL' ("gate 输出缺少 Workbench release Web smoke PASS 标记{0}" -f $gateFailureNote)
+        }
+        if ($prePublishEvidence.WebPerfPass) {
+            Record 'Web perf -Enforce（PrePublish）' 'PASS' 'gate 输出含 [web-perf] overall: PASS (enforce=True)'
+        } else {
+            Record 'Web perf -Enforce（PrePublish）' 'FAIL' ("gate 输出缺少 [web-perf] overall: PASS (enforce=True){0}" -f $gateFailureNote)
+        }
+    }
 }
 
 Write-Host ''
@@ -701,23 +1550,180 @@ if ($a11ySelection.Reason -eq 'fresh') {
 }
 
 # 实机播报：真实 NVDA + UIA 动作 + 默认扬声器 WASAPI 回环 + 可选 ASR。
-# 只认带 OK、非静音和 WAV hash 的专用证据；普通 speech.speak 日志不算。
+# 只认带 OK、非静音和 WAV hash 的专用证据；严格发布模式还要求 WAV 文件
+# 实际存在且哈希匹配。普通 speech.speak 日志不算。
 $nvdaAudioLogs = @(Get-ChildItem (Join-Path $root 'docs\evidence\cross-platform') -Filter 'a11y-nvda-audio-*.log' -File -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending)
 if ($nvdaAudioLogs.Count -gt 0) {
     $audioEvidence = $nvdaAudioLogs[0]
-    $audioAge = ((Get-Date) - $audioEvidence.LastWriteTime).TotalDays
     $audioText = Get-Content -LiteralPath $audioEvidence.FullName -Raw -Encoding UTF8
-    if ($audioAge -le 7 -and
-        $audioText -match 'NVDA_AUDIO_SMOKE_OK' -and
-        $audioText -match 'non_silent=True' -and
-        $audioText -match 'sha256=[0-9A-Fa-f]{64}') {
-        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'PASS' ("{0}（{1:N1} 天前）" -f $audioEvidence.Name, $audioAge)
+    $audioHeads = @()
+    foreach ($log in $nvdaAudioLogs) {
+        $logText = Get-Content -LiteralPath $log.FullName -Raw -Encoding UTF8
+        $m = [regex]::Match($logText, '(?m)^\s*HEAD\s*=\s*([0-9A-Fa-f]{7,40})\s*$')
+        if ($m.Success) { $audioHeads += $m.Groups[1].Value }
+    }
+    $audioAcceptedHeads = Get-EvidenceAcceptedHeads `
+        -CurrentHead $headCommit `
+        -EvidenceHeads $audioHeads `
+        -Root $root
+    $audioVerdict = Test-NvdaAudioEvidence `
+        -Text $audioText `
+        -ExpectedHead $headCommit `
+        -AcceptedHeads $audioAcceptedHeads `
+        -RequireHeadBinding:$strictEvidence `
+        -NowUtc ([datetime]::UtcNow)
+    if ($audioVerdict.Ok) {
+        $bindingNote = if ($strictEvidence) { 'HEAD 已绑定、WORKTREE_DIRTY=0' } else { '非发布：未强制 HEAD 绑定' }
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'PASS' (
+            "{0}（{1:N1} 天前）：WAV/脚本/NVDA/demo hashes + ASR；{2}" -f
+                $audioEvidence.Name, $audioVerdict.AgeDays, $bindingNote
+        )
+    } elseif (-not $audioVerdict.HeadOk) {
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'FAIL' (
+            "{0} 未绑定当前 HEAD 或 WORKTREE_DIRTY!=0；发布前必须重取" -f $audioEvidence.Name
+        )
+    } elseif (-not $audioVerdict.TimestampOk) {
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'FAIL' (
+            "{0} 缺少可解析的 generated_at；不能回退文件 mtime，发布前必须重取" -f $audioEvidence.Name
+        )
+    } elseif ($audioVerdict.Future) {
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'FAIL' (
+            "{0} 的 generated_at 位于未来；发布前必须重取" -f $audioEvidence.Name
+        )
+    } elseif (-not $audioVerdict.Fresh) {
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'FAIL' (
+            "{0} 的 generated_at 超过 7 天；发布前必须重取" -f $audioEvidence.Name
+        )
     } else {
-        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'FAIL' '音频证据不完整或超过 7 天：跑 scripts/nvda-a11y-audio-smoke.ps1 -Asr'
+        $missing = @()
+        if (-not $audioVerdict.ResultOk) { $missing += 'OK 标记' }
+        if (-not $audioVerdict.SilenceOk) { $missing += 'non_silent' }
+        if (-not $audioVerdict.HashOk) { $missing += '脚本/NVDA/demo/WAV hash' }
+        if (-not $audioVerdict.AsrOk) { $missing += 'ASR 段' }
+        if ($strictEvidence -and $null -eq $audioVerdict.WavHashMatches) {
+            $missing += '发布模式要求本机 WAV 文件存在且可校验'
+        } elseif ($audioVerdict.WavHashMatches -eq $false) {
+            $missing += 'WAV 实际 hash 不符'
+        }
+        Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'FAIL' (
+            "音频证据不完整：{0}；跑 scripts/nvda-a11y-audio-smoke.ps1 -Asr" -f ($missing -join '、')
+        )
     }
 } else {
     Record '讲述人/NVDA 实机播报（扬声器回环 + ASR）' 'FAIL' '没有 a11y-nvda-audio-*.log：跑 scripts/nvda-a11y-audio-smoke.ps1 -Asr'
+}
+
+# Safari/macOS 证据必须进入 readiness，不能只看 CI job 颜色。优先读取
+# 本机 target 或下载后的 artifact 目录，并用独立 checker 复核 commit 绑定、
+# 数值 Safari 版本、macOS 平台、ARIA/canvas/焦点与 PNG CRC/尺寸/哈希。
+$safariEvidenceDirs = @(
+    (Join-Path $root 'target\web-safari'),
+    (Join-Path $root 'target\safari-web-evidence'),
+    (Join-Path $root 'docs\evidence\cross-platform\safari-web-evidence')
+)
+$safariEvidenceDir = $safariEvidenceDirs |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_ 'safari-workbench-result.json') } |
+    Select-Object -First 1
+if (-not $safariEvidenceDir) {
+    Record 'Safari/macOS release evidence' 'FAIL' (
+        '没有 safari-workbench-result.json：下载 safari-web-evidence artifact 或运行 .github/workflows/safari.yml'
+    )
+} elseif (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Record 'Safari/macOS release evidence' 'FAIL' '找不到 node，无法运行 check-safari-evidence.mjs'
+} elseif (
+    ([string]$ExpectedRunId).Trim() -notmatch '^[1-9][0-9]*$' -or
+    ([string]$ExpectedRunAttempt).Trim() -notmatch '^[1-9][0-9]*$'
+) {
+    Record 'Safari/macOS release evidence' 'FAIL' (
+        '缺少可验证的 GitHub run 身份：设置 GITHUB_RUN_ID/GITHUB_RUN_ATTEMPT，' +
+        '或显式传 -ExpectedRunId/-ExpectedRunAttempt；不能复用同 commit 的任意历史 run'
+    )
+} else {
+    $safariChecker = Join-Path $PSScriptRoot 'check-safari-evidence.mjs'
+    $safariRunId = ([string]$ExpectedRunId).Trim()
+    $safariRunAttempt = ([string]$ExpectedRunAttempt).Trim()
+    $safariOut = & node $safariChecker `
+        --require-release `
+        --max-age-hours 24 `
+        --dir $safariEvidenceDir `
+        --repo-root $root `
+        --bundle-root (Join-Path $root 'examples\workbench\web') `
+        --expected-head $headCommit `
+        --expected-run-id $safariRunId `
+        --expected-run-attempt $safariRunAttempt 2>&1 | Out-String
+    $safariCode = $LASTEXITCODE
+    if ($safariCode -eq 0) {
+        Record 'Safari/macOS release evidence' 'PASS' (
+            "$safariEvidenceDir：run=$safariRunId/$safariRunAttempt、commit 绑定、" +
+            'git WORKTREE_DIRTY=0、bundle 哈希与源码树一致、' +
+            'Safari/macOS、ARIA/canvas/焦点与 PNG 哈希通过'
+        )
+    } else {
+        $tail = (($safariOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5) -join ' | ')
+        Record 'Safari/macOS release evidence' 'FAIL' $tail
+    }
+}
+
+# Win32 微软拼音真机证据：结果 JSON、日志、两张 PNG 必须形成闭合集合。
+# 只认有 HEAD/脏树、脚本/构建哈希、十项 checks、候选窗 PID/TID 与截图
+# bytes/SHA-256 的证据；旧结果缺任一字段直接 FAIL。环境 SKIP 单独识别，
+# 只用于证明“当前桌面确实没跑成”，永远不会被当成 PASS。
+# 选择顺序是 PASS-FIRST：先在所有结果 JSON 中找新鲜有效的 PASS，只有
+# 一个都没有时才回退到 SKIP。target/win32-ime 的本地 PASS 也算数，但会
+# 在输出里标注“未归档”。
+$imeEvidenceDir = Join-Path $root 'docs\evidence\cross-platform'
+$imeResultFiles = @(Get-Win32ImeResultFiles -Root $root)
+$imeSkipDirs = @(
+    $imeEvidenceDir,
+    (Join-Path $root 'target\win32-ime')
+)
+$imeSkipFiles = @(
+    foreach ($dir in $imeSkipDirs) {
+        Get-ChildItem $dir -Filter 'win32-ime-skip*.json' -File -ErrorAction SilentlyContinue
+    }
+)
+$imeEvidenceHeads = @()
+foreach ($imeFile in @($imeResultFiles + $imeSkipFiles)) {
+    $imeParsed = $null
+    try {
+        $imeParsed = Get-Content -LiteralPath $imeFile.FullName -Raw -Encoding UTF8 |
+            ConvertFrom-Json
+    } catch {}
+    if ($null -ne $imeParsed) {
+        $imeEvidenceHeads += [string]$imeParsed.provenance.head
+    }
+}
+$imeAcceptedHeads = Get-EvidenceAcceptedHeads `
+    -CurrentHead $headCommit `
+    -EvidenceHeads $imeEvidenceHeads `
+    -Root $root
+$imeDecision = Select-Win32ImeEvidence `
+    -ResultFiles $imeResultFiles `
+    -SkipFiles $imeSkipFiles `
+    -ExpectedHead $headCommit `
+    -AcceptedHeads $imeAcceptedHeads `
+    -NowUtc ([datetime]::UtcNow) `
+    -RequireHeadBinding:$strictEvidence
+$imeRow = 'Win32 微软拼音真机（结果 JSON + 截图哈希）'
+if ($imeDecision.Status -eq 'PASS') {
+    $bindingNote = if ($strictEvidence) { 'HEAD 已绑定、WORKTREE_DIRTY=0' } else { '非发布：未强制 HEAD 绑定' }
+    $archiveNote = if ($imeDecision.Archived) {
+        '已归档'
+    } else {
+        '未归档（target/win32-ime，发布前需归档到 docs/evidence/cross-platform）'
+    }
+    Record $imeRow 'PASS' (
+        "{0}（{1:N1} 天前，时间源 {2}）：十项 checks、候选窗 PID/TID、脚本/构建与截图 hashes；{3}；{4}" -f
+            $imeDecision.Name, $imeDecision.Age.AgeDays, $imeDecision.Age.Source, $bindingNote, $archiveNote
+    )
+} elseif ($imeDecision.Status -eq 'BLOCKED') {
+    Record $imeRow 'BLOCKED' (
+        "{0}（{1:N1} 天前，时间源 {2}）：环境 SKIP「{3}」；不是验收通过，必须在可交互桌面重跑" -f
+            $imeDecision.Name, $imeDecision.Age.AgeDays, $imeDecision.Age.Source, [string]$imeDecision.SkipReason
+    )
+} else {
+    Record $imeRow 'FAIL' $imeDecision.Reason
 }
 Record '人耳主观听感（重音/停顿/自然度）' 'SKIP' 'ASR + 回环不冒充人耳；需要时由人复听同一段 WAV'
 
@@ -760,7 +1766,7 @@ foreach ($group in ($results | Group-Object Status | Sort-Object Name)) {
 $fails = @($results | Where-Object { $_.Status -eq 'FAIL' })
 $blocked = @($results | Where-Object { $_.Status -eq 'BLOCKED' })
 Write-Host ''
-$outcome = Get-ReadinessOutcome -FailCount $fails.Count -CriticalSkipCount $criticalSkips -BlockedCount $blocked.Count -RequireReady ([bool]$RequireReady)
+$outcome = Get-ReadinessOutcome -FailCount $fails.Count -CriticalSkipCount $criticalSkips -BlockedCount $blocked.Count -RequireReady ([bool]($RequireReady -or $PrePublish))
 if ($outcome.ExitCode -ne 0) {
     Write-Host $outcome.Message
     Pop-Location

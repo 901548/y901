@@ -2,6 +2,13 @@
 
 > 只记录**需要解释**的依赖。普通依赖见各 `Cargo.toml`。
 > 审计方式：`scripts/gate.ps1` 的第 6 步（`cargo audit`）。
+>
+> **2026-12-10 锁文件卫生**：根锁文件与 Workbench 锁文件已把已 yank 的
+> `serde 1.0.229` / `serde_core` / `serde_derive` 升到 `1.0.230`，
+> `pin-project-lite 0.2.17` 升到 `0.2.19`（均为兼容补丁升级）。
+> `deny.toml` 中已不存在的 `RUSTSEC-2017-0008` 豁免已删除；
+> `cargo deny --offline check` 输出 `advisories ok, bans ok, licenses ok,
+> sources ok`。在线 advisory DB 刷新仍受 GitHub 网络影响，发布前需重跑在线检查。
 
 ## `ttf-parser 0.25.1` —— unmaintained
 

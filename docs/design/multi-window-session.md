@@ -1,13 +1,16 @@
 # 多窗口应用会话设计（0.13 M2）
 
-> 状态（2026-12-08）：**核心契约、Win32/X11 动态生命周期与聚焦已验证；
+> 状态（2026-12-09）：**核心契约、Win32/X11 动态生命周期与聚焦已验证；
 > Win32 焦点/IME/原生弹层 DPI 隔离、X11 grab/XID/root children 已补真实平台
 > 回归；干净树候选 `de38732` 的 Windows 完整门禁与 Linux 15/15 步验收均已
 > 通过。示例人工外观、真实硬件输入法/DPI 与跨窗口拖放 payload 仍待完成**。
 > `WindowId`、`SessionHandle`、请求/事件/错误类型、会话协调器、
 > `run_loop_with_session` 已进入 `y901-runtime` 工作树；Win32/X11 均已有
-> `run_session` / `request_focus` 与平台会话测试，`multi_window` 已改为
-> 会话示例，Web 已明确返回 unsupported。Win32 真窗口动态生命周期、
+> `run_session` / `run_session_with_handle` / `request_focus` 与平台会话测试，
+> `multi_window` 已改为会话示例，Web 已明确返回 unsupported。0.14 M3 新增
+> 空 initial 会话入口和 `Ended` / `CloseVetoed` / 丢事件计数；旧
+> Win32/X11 的 `run_session(Vec::new())` 仍保持 no-op。Win32 空 initial 真窗契约测试已通过，
+> X11 新入口已接线并通过测试目标编译，尚未在本机 X11 会话复验。Win32 真窗口动态生命周期、
 > `native_popup_win32` 24 条真实窗口用例、X11 Xvfb 动态开关/聚焦/20 轮循环、
 > `real_window` 72 条用例均已实测通过；Linux 全量 2126/44/269、15/15 步
 > `EXIT_0`、`SKIP_COUNT=0`，Windows 完整门禁 2191/101/269，两份证据均绑定
@@ -16,7 +19,8 @@
 >
 > 权威定义：
 > [`session.rs`](../../crates/y901-runtime/src/session.rs) 与
-> [`PlatformRuntime::run_session`](../../crates/y901-runtime/src/lib.rs)。
+> [`PlatformRuntime::run_session`](../../crates/y901-runtime/src/lib.rs) /
+> [`run_session_with_handle`](../../crates/y901-runtime/src/lib.rs)。
 
 ## 1. 目标与边界
 
@@ -55,8 +59,9 @@ pub struct WindowId(u64);
 | 方法 | 请求 | 立即结果 | 后续观察 |
 |---|---|---|---|
 | `open(options)` | `WindowRequest::Open { id, options: Box<Options> }` | 返回新分配的 `WindowId`，只表示请求已入队 | `SessionEvent::Opened` 或 `SessionEvent::OpenFailed` |
-| `close(id)` | `WindowRequest::Close(id)` | `Ok(())` 表示请求已入队；重复关闭不产生新的 `SessionError` | 目标窗口最终以 `SessionEvent::Closed` 结束；Host 可否决 |
+| `close(id)` | `WindowRequest::Close(id)` | `Ok(())` 表示请求已入队；重复调用不额外报错，但可能重复提交关闭副作用，不是完整幂等 | 成功送达后目标窗口最终以 `SessionEvent::Closed` 结束，Host 可否决；未送达时产生 `SessionEvent::CloseFailed` |
 | `focus(id)` | `WindowRequest::Focus(id)` | `Ok(())` 表示请求已入队 | 成功由平台/WM 决定；请求未送达或平台聚焦 API 失败时出现 `SessionEvent::FocusFailed` |
+| `update_window(id, attributes)` | `WindowRequest::Update { id, attributes, token }` | 参数和“已确认 + pending”投影会在同步阶段校验；`Ok(())` 只表示请求已入队 | 平台成功后推进该 token 的 pending；失败时回滚对应 pending 并产生 `SessionEvent::WindowUpdateFailed` |
 | `quit()` | `WindowRequest::Quit` | `Ok(())` 表示请求已入队 | 对所有当前窗口发送关闭请求；不是强制终止 |
 | `drain_events()` | — | 取走共享事件队列 | 只应由一个协调点调用 |
 
@@ -96,11 +101,16 @@ pub struct WindowId(u64);
 | `Opened { id }` | 后端已接受并启动窗口线程；不保证首帧已经提交 |
 | `OpenFailed { id, error }` | 创建平台窗口或启动线程前失败，也用于会话正在退出时拒绝新开窗 |
 | `Closed { id, error }` | 窗口线程结束；`error = None` 表示正常关闭，`Some` 表示平台或宿主错误 |
+| `CloseFailed { id, error }` | 关闭请求没有送达：窗口不存在/已关闭，或控制接收端已断开 |
 | `FocusFailed { id, error }` | 聚焦请求失败：窗口已不存在、控制通道已关闭，或平台聚焦 API 返回错误 |
+| `WindowUpdateFailed { id, error }` | 窗口属性更新未送达或平台应用失败；对应 pending 会话快照会回滚，不自动回滚已经部分生效的平台状态 |
+| `CloseVetoed { id }` | Host 否决了关闭请求；窗口仍保持存活 |
+| `Ended { error }` | 所有窗口线程 join 后会话恰好记录一次；`error = None` 表示正常结束 |
 
-事件队列有两个明确约束：
+事件队列有三个明确约束：
 
 - 容量为 `256`，满时丢弃最旧事件；
+- 累计丢弃数量通过 `SessionHandle::dropped_events()` 查询，不会把缺口伪装成完整事件流；
 - 事件是共享队列，不是每个窗口的事件流。多个消费者同时 `drain_events`
   会互相漏掉事件，应用应只在一个协调点消费。
 
@@ -116,8 +126,14 @@ pub struct WindowId(u64);
 1. 为目标 `WindowId` 创建平台窗口；
 2. 在**目标窗口线程内**调用一次 `SessionWindowFactory`，取得该窗口自己的
    `(Host, UiTree)`；
-3. 使用 `WindowControlReceiver` 接收 `Close` / `Focus` 动作，并注册 waker，
-   使协调器能打断阻塞等待；
+3. 使用 `WindowControlReceiver` 接收 `Close` / `Focus` /
+   `ApplyWindowAttributes { attributes, token }` / 内部 `Abort` 动作，并注册
+   waker，使协调器能打断阻塞等待；属性动作成功后调用
+   `record_window_update_success(token)`，失败调用
+   `record_window_update_failure_with_token(token, error)`，不能丢弃 token；
+   `Abort` 不可否决、不调用
+   `Host::on_close_request`、不是平台 `SessionEnd`、不产生 `CloseVetoed`，用于
+   callback panic 或协调器强制收尾；
 4. 用 `run_loop_with_session`（有桌面诊断时用 debug 版本）运行窗口循环；普通
    `run_loop` 不消费会话控制动作；
 5. 线程结束（包括 panic 路径）时恰好调用一次 `on_exit`，让协调器观察到
@@ -131,7 +147,7 @@ pub struct WindowId(u64);
 
 下表区分**契约要求**与**当前工作树状态**：
 
-| 平台 | 契约要求 | 当前状态（2026-12-07） |
+| 平台 | 契约要求 | 当前状态（2026-12-09） |
 |---|---|---|
 | Win32 | 每个窗口独立 HWND/线程；关闭请求复用 `WM_CLOSE -> RawEvent::Close` 的可否决路径；聚焦只做平台请求 | `session_runtime` 2 passed；`native_popup_win32` **24 passed**（含双窗口会话聚焦、旧弹层迟到 IME END、弹层自身 `WM_DPICHANGED`）；会话聚焦优先当前可聚焦弹层，IME 按来源 HWND + epoch 隔离，弹层 DPI 在渲染阶段提交 |
 | X11 | 每个窗口自带 X11 connection；关闭请求复用 `WM_DELETE_WINDOW -> ClientMessage -> RawEvent::Close`；聚焦请求由 WM/EWMH 决定 | `real_window` **72 passed / 2 ignored**，`session_runtime --ignored` **3 passed**；20 轮 open/close 每轮验证主窗 + 原生弹层 XID、root children 回基线、grab 可用性；主 grab 释放改为帧边界 Ungrab+Sync，冲突解除后按退避恢复 |
@@ -159,15 +175,18 @@ Win32 与 X11 的平台细节仍以现有原生弹层和窗口生命周期实现
 
 ## 8. 初始空列表语义
 
-`run_session` / `run_with_spawner` 的 `initial` 为空时：
+两个入口的空 `initial` 语义不同：
 
-- 立即返回 `Ok(())`；
-- 不调用窗口工厂；
-- 不创建可用的 `SessionHandle`；
-- 因而不存在“先启动空会话、之后由应用开窗”的能力。
-
-需要空启动的应用必须在后续版本引入持有协调器的句柄；当前 M2 契约要求至少
-提供一个初始窗口。
+- Win32/X11 的旧 `run_session`（及其底层 `run_with_spawner`）：`initial` 为空时
+  立即返回 `Ok(())`，不调用窗口工厂，也不创建可用的 `SessionHandle`；这是
+  Win32/X11 的兼容行为。
+- `PlatformRuntime::run_session_with_handle`：即使 `initial` 为空也进入会话循环，
+  并在初始窗口请求提交后调用一次 `on_ready(SessionHandle)`。回调内只能同步
+  提交请求，**禁止等待 `Opened` / `OpenFailed` 等事件**：协调器此时阻塞在回调
+  里，`open` 后等待 `Opened` 会自锁。空 `initial` 的回调必须同步提交 `open`
+  或 `quit`；若回调不提交任何请求，协调器会在回调返回后关闭 open gate、排空
+  已排队请求（没有则立即正常结束），不会留下一个不可用的空会话。不能依赖
+  另一个线程异步 open 来保活；回调拿到的初始窗口请求结果仍通过事件异步观察。
 
 ## 9. 与 `run_many` 的区别
 

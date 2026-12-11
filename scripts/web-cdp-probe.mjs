@@ -67,6 +67,8 @@
 //   runtime，随后补回 body；断言下一帧惰性创建 #y901-a11y，而不是永久关闭。
 // - `workbench`：在 `examples/workbench` 的 Web 单窗口降级页验证真实首帧、
 //   核心语义节点、canvas 非空像素，以及 Ctrl+K 打开/关闭命令面板和焦点归还。
+// - `workbench-release`：同一路径的生产 release 验收，只读真实 ARIA DOM /
+//   canvas / 键盘交互，并断言 devtools 导出没有进入发布 bundle。
 //
 // 为什么不用 `--dump-dom`：Chrome 的 dump-dom + virtual-time-budget 不会推进
 // requestAnimationFrame，也不会投递 ResizeObserver 回调（最小页面反证 rAF=0）。
@@ -11267,7 +11269,99 @@ async function runNvdaEditableReadMode(send) {
   };
 }
 
-async function runWorkbenchMode(send) {
+const WORKBENCH_REQUIRED_IDS = [
+  'workbench.root',
+  'workbench.table',
+  'workbench.palette',
+  'workbench.toasts',
+  'workbench.dialog'
+];
+const WORKBENCH_DEBUG_EXPORTS = [
+  'y901_clipboard_probe',
+  'y901_renderer_probe',
+  'y901_renderer_probe_for',
+  'y901_event_probe',
+  'y901_event_probe_for',
+  'y901_tree_probe',
+  'y901_tree_probe_for',
+  'y901_tree_action_for',
+  'y901_debug_snapshot',
+  'y901_debug_snapshot_for',
+  'y901_debug_bundle',
+  'y901_debug_bundle_for',
+  'y901_text_input_probe',
+  'y901_text_input_probe_for',
+  'y901_text_area_probe',
+  'y901_text_area_probe_for'
+];
+const WORKBENCH_PIXEL_EXPRESSION = `(() => {
+  const canvas = document.getElementById('y901-canvas');
+  if (!canvas) return { error: 'missing canvas' };
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { error: 'missing 2d context' };
+  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  const base = [data[0], data[1], data[2], data[3]];
+  const colors = new Set();
+  let nonBackground = 0;
+  let sampled = 0;
+  for (let i = 0; i < data.length; i += 4 * 7) {
+    sampled++;
+    const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+    if (colors.size < 64) colors.add(key);
+    if (
+      Math.abs(data[i] - base[0]) > 8 ||
+      Math.abs(data[i + 1] - base[1]) > 8 ||
+      Math.abs(data[i + 2] - base[2]) > 8 ||
+      Math.abs(data[i + 3] - base[3]) > 8
+    ) {
+      nonBackground++;
+    }
+  }
+  return {
+    width: canvas.width,
+    height: canvas.height,
+    sampled,
+    colors: colors.size,
+    nonBackground
+  };
+})()`;
+const WORKBENCH_PALETTE_ARIA_EXPRESSION = `(() => {
+  const byY901Id = (id) =>
+    document.querySelector('[data-y901-id="' + id + '"]');
+  const dialog = byY901Id('workbench.palette');
+  const search = byY901Id('workbench.palette#search');
+  const listbox = byY901Id('workbench.palette#listbox');
+  return {
+    dialogRole: dialog?.getAttribute('role') || '',
+    searchRole: search?.getAttribute('role') || '',
+    listboxRole: listbox?.getAttribute('role') || '',
+    listboxParent: listbox?.parentElement?.getAttribute('data-y901-id') || '',
+    dialogActive: dialog?.getAttribute('aria-activedescendant') || '',
+    listboxActive: listbox?.getAttribute('aria-activedescendant') || '',
+    directOptions: dialog
+      ? dialog.querySelectorAll(':scope > [role="option"]').length
+      : -1,
+    listboxOptions: listbox
+      ? listbox.querySelectorAll(':scope > [role="option"]').length
+      : -1
+  };
+})()`;
+
+function workbenchPaletteAriaOk(state) {
+  return Boolean(
+    state &&
+      state.dialogRole === 'dialog' &&
+      state.searchRole === 'textbox' &&
+      state.listboxRole === 'listbox' &&
+      state.listboxParent === 'workbench.palette' &&
+      state.dialogActive === '' &&
+      state.listboxActive !== '' &&
+      state.directOptions === 0 &&
+      state.listboxOptions > 0
+  );
+}
+
+async function waitForWorkbenchReady(send) {
   const deadline = Date.now() + timeoutMs;
   let lastReady = false;
   let lastError = '';
@@ -11288,63 +11382,12 @@ async function runWorkbenchMode(send) {
         `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
     );
   }
+}
 
-  const requiredIds = [
-    'workbench.root',
-    'workbench.table',
-    'workbench.palette',
-    'workbench.toasts',
-    'workbench.dialog'
-  ];
-  const tree = await waitForTree(
-    send,
-    (root) => requiredIds.every((id) => findNode(root, id)),
-    '工作台首帧语义树'
-  );
-  const missing = requiredIds.filter((id) => !findNode(tree, id));
-  if (missing.length > 0) {
-    throw new Error(`工作台缺少语义节点：${missing.join(', ')}`);
-  }
-  if (findNode(tree, 'workbench.window-toolbar')) {
-    throw new Error(
-      '工作台 Web 入口不应出现多窗口工具栏（show_window_controls 必须为 false）'
-    );
-  }
-
-  const pixelExpression = `(() => {
-    const canvas = document.getElementById('y901-canvas');
-    if (!canvas) return { error: 'missing canvas' };
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return { error: 'missing 2d context' };
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    const base = [data[0], data[1], data[2], data[3]];
-    const colors = new Set();
-    let nonBackground = 0;
-    let sampled = 0;
-    for (let i = 0; i < data.length; i += 4 * 7) {
-      sampled++;
-      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-      if (colors.size < 64) colors.add(key);
-      if (
-        Math.abs(data[i] - base[0]) > 8 ||
-        Math.abs(data[i + 1] - base[1]) > 8 ||
-        Math.abs(data[i + 2] - base[2]) > 8 ||
-        Math.abs(data[i + 3] - base[3]) > 8
-      ) {
-        nonBackground++;
-      }
-    }
-    return {
-      width: canvas.width,
-      height: canvas.height,
-      sampled,
-      colors: colors.size,
-      nonBackground
-    };
-  })()`;
+async function waitForWorkbenchPixels(send, deadline = Date.now() + timeoutMs) {
   let pixels = null;
   while (Date.now() < deadline) {
-    pixels = await evaluate(send, pixelExpression);
+    pixels = await evaluate(send, WORKBENCH_PIXEL_EXPRESSION);
     if (
       pixels &&
       pixels.width > 0 &&
@@ -11363,6 +11406,119 @@ async function runWorkbenchMode(send) {
   if (pixels.colors < 4 || pixels.nonBackground < 50) {
     throw new Error(`工作台 canvas 未出现真实界面像素：${JSON.stringify(pixels)}`);
   }
+  return pixels;
+}
+
+async function readWorkbenchDom(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const root = document.getElementById('y901-a11y');
+      const requiredIds = ${JSON.stringify(WORKBENCH_REQUIRED_IDS)};
+      const byId = (id) =>
+        root?.querySelector('[data-y901-id="' + id + '"]') || null;
+      const nodes = {};
+      const missing = [];
+      for (const id of requiredIds) {
+        const node = byId(id);
+        if (!node) {
+          missing.push(id);
+          nodes[id] = { found: false };
+          continue;
+        }
+        nodes[id] = {
+          found: true,
+          role: node.getAttribute('role') || '',
+          focused: node.getAttribute('data-y901-focused') === 'true',
+          ariaHidden: node.getAttribute('aria-hidden') || ''
+        };
+      }
+      return {
+        containerFound: Boolean(root),
+        missing,
+        nodes,
+        windowToolbarPresent: Boolean(byId('workbench.window-toolbar')),
+        activeElement: {
+          id: document.activeElement?.id || '',
+          tag: document.activeElement?.tagName || '',
+          inA11y: Boolean(root?.contains(document.activeElement))
+        },
+        runtimeFocus: (() => {
+          const active = document.activeElement;
+          const canvas = document.getElementById('y901-canvas');
+          const id = active?.id || '';
+          return (
+            active === canvas ||
+            id === 'y901-ime' ||
+            id.startsWith('y901-ime-') ||
+            Boolean(active?.hasAttribute?.('data-y901-focus-proxy')) ||
+            Boolean(active?.hasAttribute?.('data-y901-editable-owner'))
+          );
+        })(),
+        focusedIds: Array.from(
+          root?.querySelectorAll('[data-y901-focused="true"]') || []
+        ).map((node) => node.getAttribute('data-y901-id') || '')
+      };
+    })()`
+  );
+}
+
+async function waitForWorkbenchDom(
+  send,
+  predicate,
+  description,
+  deadline = Date.now() + timeoutMs
+) {
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await readWorkbenchDom(send);
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；lastError=${lastError || 'none'}；` +
+      `最后一次 ARIA DOM=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function waitForWorkbenchPaletteAria(send, deadline = Date.now() + timeoutMs) {
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await evaluate(send, WORKBENCH_PALETTE_ARIA_EXPRESSION);
+    if (workbenchPaletteAriaOk(last)) return last;
+    await sleep(50);
+  }
+  throw new Error(
+    `命令面板 Web ARIA 结构不正确：${JSON.stringify(last)}`
+  );
+}
+
+async function runWorkbenchMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  await waitForWorkbenchReady(send);
+
+  const tree = await waitForTree(
+    send,
+    (root) => WORKBENCH_REQUIRED_IDS.every((id) => findNode(root, id)),
+    '工作台首帧语义树'
+  );
+  const missing = WORKBENCH_REQUIRED_IDS.filter((id) => !findNode(tree, id));
+  if (missing.length > 0) {
+    throw new Error(`工作台缺少语义节点：${missing.join(', ')}`);
+  }
+  if (findNode(tree, 'workbench.window-toolbar')) {
+    throw new Error(
+      '工作台 Web 入口不应出现多窗口工具栏（show_window_controls 必须为 false）'
+    );
+  }
+
+  const pixels = await waitForWorkbenchPixels(send, deadline);
 
   // Web 键盘闸门只接受焦点属于本 runtime（canvas 或隐藏 IME 代理）的按键；
   // 先真实点击表格，再发 Ctrl+K，避免在 body 焦点上误判为“不抢页面按键”。
@@ -11375,59 +11531,7 @@ async function runWorkbenchMode(send) {
     'Ctrl+K 打开命令面板'
   );
 
-  const paletteAriaExpression = `(() => {
-    const byY901Id = (id) =>
-      document.querySelector('[data-y901-id="' + id + '"]');
-    const dialog = byY901Id('workbench.palette');
-    const search = byY901Id('workbench.palette#search');
-    const listbox = byY901Id('workbench.palette#listbox');
-    return {
-      dialogRole: dialog?.getAttribute('role') || '',
-      searchRole: search?.getAttribute('role') || '',
-      listboxRole: listbox?.getAttribute('role') || '',
-      listboxParent: listbox?.parentElement?.getAttribute('data-y901-id') || '',
-      dialogActive: dialog?.getAttribute('aria-activedescendant') || '',
-      listboxActive: listbox?.getAttribute('aria-activedescendant') || '',
-      directOptions: dialog
-        ? dialog.querySelectorAll(':scope > [role="option"]').length
-        : -1,
-      listboxOptions: listbox
-        ? listbox.querySelectorAll(':scope > [role="option"]').length
-        : -1
-    };
-  })()`;
-  let paletteAria = null;
-  while (Date.now() < deadline) {
-    paletteAria = await evaluate(send, paletteAriaExpression);
-    if (
-      paletteAria?.dialogRole === 'dialog' &&
-      paletteAria?.searchRole === 'textbox' &&
-      paletteAria?.listboxRole === 'listbox' &&
-      paletteAria?.listboxParent === 'workbench.palette' &&
-      paletteAria?.dialogActive === '' &&
-      paletteAria?.listboxActive !== '' &&
-      paletteAria?.directOptions === 0 &&
-      paletteAria?.listboxOptions > 0
-    ) {
-      break;
-    }
-    await sleep(50);
-  }
-  if (
-    !paletteAria ||
-    paletteAria.dialogRole !== 'dialog' ||
-    paletteAria.searchRole !== 'textbox' ||
-    paletteAria.listboxRole !== 'listbox' ||
-    paletteAria.listboxParent !== 'workbench.palette' ||
-    paletteAria.dialogActive !== '' ||
-    paletteAria.listboxActive === '' ||
-    paletteAria.directOptions !== 0 ||
-    !(paletteAria.listboxOptions > 0)
-  ) {
-    throw new Error(
-      `命令面板 Web ARIA 结构不正确：${JSON.stringify(paletteAria)}`
-    );
-  }
+  const paletteAria = await waitForWorkbenchPaletteAria(send, deadline);
 
   await dispatchCtrlKey(send, 'k', 'KeyK', 75);
   await waitForTree(
@@ -11453,12 +11557,158 @@ async function runWorkbenchMode(send) {
       colors: pixels.colors,
       nonBackground: pixels.nonBackground
     },
-    requiredIds,
+    requiredIds: WORKBENCH_REQUIRED_IDS,
     windowToolbarPresent: false,
     paletteOpenedByCtrlK: true,
     paletteClosedByCtrlK: true,
     paletteAria,
     renderer: runtime?.renderer ?? runtime ?? null
+  };
+}
+
+async function runWorkbenchReleaseMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  await waitForWorkbenchReady(send);
+
+  const initialDom = await waitForWorkbenchDom(
+    send,
+    (state) => state.containerFound && state.missing.length === 0,
+    '工作台首帧 ARIA DOM',
+    deadline
+  );
+  if (initialDom.windowToolbarPresent) {
+    throw new Error(
+      '工作台 Web release 不应出现多窗口工具栏（show_window_controls 必须为 false）'
+    );
+  }
+
+  const releaseSurface = await evaluate(
+    send,
+    `(() => {
+      const module = window.y901Workbench;
+      const names = ${JSON.stringify(WORKBENCH_DEBUG_EXPORTS)};
+      const exports = {};
+      for (const name of names) {
+        exports[name] = typeof module?.[name];
+      }
+      return {
+        modulePresent: Boolean(module),
+        exports,
+        debugNamespaceExports: Object.keys(module || {}).filter(
+          (name) =>
+            name.startsWith('y901_debug_') ||
+            name.startsWith('y901_renderer_probe') ||
+            name.startsWith('y901_event_probe') ||
+            name.startsWith('y901_tree_probe') ||
+            name.startsWith('y901_tree_action') ||
+            name.startsWith('y901_clipboard_probe') ||
+            name.startsWith('y901_text_input_probe') ||
+            name.startsWith('y901_text_area_probe')
+        ),
+        treeBridge: typeof window.y901TreeProbe,
+        snapshotBridge: typeof window.y901DebugSnapshot,
+        bundleBridge: typeof window.y901DebugBundle,
+        rendererBridge: typeof window.y901RendererProbe,
+        eventBridge: typeof window.y901EventProbe
+      };
+    })()`
+  );
+  if (!releaseSurface?.modulePresent) {
+    throw new Error('工作台 release 没有暴露 wasm 模块命名空间');
+  }
+  const leakedExports = Object.entries(releaseSurface.exports ?? {})
+    .filter(([, type]) => type !== 'undefined')
+    .map(([name, type]) => `${name}:${type}`);
+  if (leakedExports.length > 0) {
+    throw new Error(
+      `工作台 release 泄漏 devtools 导出：${leakedExports.join(', ')}`
+    );
+  }
+  if ((releaseSurface.debugNamespaceExports ?? []).length > 0) {
+    throw new Error(
+      `工作台 release 泄漏 devtools 命名空间导出：${releaseSurface.debugNamespaceExports.join(', ')}`
+    );
+  }
+  const leakedBridges = [
+    ['y901TreeProbe', releaseSurface.treeBridge],
+    ['y901DebugSnapshot', releaseSurface.snapshotBridge],
+    ['y901DebugBundle', releaseSurface.bundleBridge],
+    ['y901RendererProbe', releaseSurface.rendererBridge],
+    ['y901EventProbe', releaseSurface.eventBridge]
+  ]
+    .filter(([, type]) => type !== 'undefined')
+    .map(([name, type]) => `${name}:${type}`);
+  if (leakedBridges.length > 0) {
+    throw new Error(
+      `工作台 release 页面仍挂载调试桥：${leakedBridges.join(', ')}`
+    );
+  }
+
+  const pixels = await waitForWorkbenchPixels(send, deadline);
+
+  await dispatchClick(send, 600, 300);
+  const focusedBeforePalette = await waitForWorkbenchDom(
+    send,
+    (state) => state.runtimeFocus,
+    '点击任务表格后获得 runtime 键盘焦点',
+    deadline
+  );
+
+  await dispatchCtrlKey(send, 'k', 'KeyK', 75);
+  await waitForWorkbenchDom(
+    send,
+    (state) => state.nodes['workbench.palette']?.focused === true,
+    'Ctrl+K 打开命令面板',
+    deadline
+  );
+  const paletteAria = await waitForWorkbenchPaletteAria(send, deadline);
+
+  await dispatchCtrlKey(send, 'k', 'KeyK', 75);
+  const closedDom = await waitForWorkbenchDom(
+    send,
+    (state) =>
+      state.nodes['workbench.palette']?.focused !== true &&
+      state.runtimeFocus,
+    'Ctrl+K 关闭命令面板并归还焦点',
+    deadline
+  );
+  const focusReturned =
+    closedDom.runtimeFocus &&
+    (focusedBeforePalette.focusedIds.length === 0 ||
+      focusedBeforePalette.focusedIds.every((id) =>
+        closedDom.focusedIds.includes(id)
+      ));
+  if (!focusReturned) {
+    throw new Error(
+      `命令面板关闭后焦点未归还：before=${JSON.stringify(
+        focusedBeforePalette.focusedIds
+      )} after=${JSON.stringify(closedDom.focusedIds)}`
+    );
+  }
+
+  return {
+    mode: 'workbench-release',
+    profile: 'release',
+    title: await evaluate(send, 'document.title'),
+    canvas: {
+      width: pixels.width,
+      height: pixels.height,
+      sampled: pixels.sampled,
+      colors: pixels.colors,
+      nonBackground: pixels.nonBackground
+    },
+    requiredIds: WORKBENCH_REQUIRED_IDS,
+    windowToolbarPresent: false,
+    debugExportsAbsent: true,
+    debugBridgesAbsent: true,
+    paletteOpenedByCtrlK: true,
+    paletteClosedByCtrlK: true,
+    focusReturned,
+    focusBeforePaletteActive: focusedBeforePalette.activeElement,
+    focusAfterPaletteActive: closedDom.activeElement,
+    focusBeforePalette: focusedBeforePalette.focusedIds,
+    focusAfterPalette: closedDom.focusedIds,
+    paletteAria
   };
 }
 
@@ -11512,6 +11762,8 @@ async function main() {
     else if (mode === 'template') result = await runTemplateLifecycleMode(send);
     else if (mode === 'a11y-lazy') result = await runA11yLazyMode(send);
     else if (mode === 'workbench') result = await runWorkbenchMode(send);
+    else if (mode === 'workbench-release')
+      result = await runWorkbenchReleaseMode(send);
     else throw new Error(`未知模式：${mode}`);
 
     if (fatalDiagnostics.length > 0) {

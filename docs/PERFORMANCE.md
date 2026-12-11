@@ -602,20 +602,41 @@ stdout/stderr 文件捕获，完整原始构建/运行输出仍写入日志，r3
 
 ```json
 {"schema_version":1,"samples":20,"window_frames":20,
+ "long_frame_threshold_us":16700,"long_frames":2,
+ "long_frame_ratio_ppm":100000,
  "p50_us":465,"p95_us":1076,"p99_us":11905,"max_us":11905,
  "max_frame":{"had_work":false,"need_layout":false,"presented":true,
   "total_frame":11905,"present_stage":null,"present_stage_us":null,
-  "present_stage.unavailable":"后端未上报可分离的上屏等价阶段"}}
+  "present_stage.unavailable":"后端未上报可分离的上屏等价阶段",
+  "slowest_stage":"layout","slowest_stage_us":3180}}
 ```
 
 口径规则：
 
-- `p50_us` / `p95_us` / `p99_us` / `max_us` 是**当前报告窗口**的帧工作耗时；
+- `p50_us` / `p95_us` / `p99_us` 来自最近 4096 个样本的环形窗口，不是
+  `window_frames`，也不是“当前 2 秒”的独立分位数；
+- `window_frames` 是自 profile 启动或上次 `report()` 以来的累计/报告窗口
+  帧数，不是样本环大小；silent Web profile 不调用 `report()`，它会持续增长；
+- `max_us` 与 `max_frame` 在桌面 `report()` 输出后重置；silent Web profile
+  不重置，因此其 max 归因会随运行持续累计；
+- `long_frame_threshold_us` 固定为 `16700` 微秒；`long_frames` 与
+  `long_frame_ratio_ppm` 描述**当前 4096 样本环**里严格大于阈值的工作耗时帧；
+  空窗口时两者为 `null`，不伪造 0；
+- “长帧”只表示 wasm/原生侧帧工作超阈值，不包含等待下一帧的空闲时间，
+  不等于 rAF 掉帧、显示器刷新缺失或端到端交互延迟；
 - `max_frame.total_frame` 与 `RenderStats.stages.total_frame` 同名同义；
 - `present_stage` 只在后端真实上报上屏等价阶段时出现：原生为
   `present_blocking`，Web 为 `canvas_blit`；没有可用阶段时输出 `null` 与
   `present_stage.unavailable` 原因，**不写 0**；
 - `max_frame` 为空窗口时是 `null`，分位数同样为 `null`，不伪造样本。
+- 超过 4096 帧后，`max_us/max_frame` 可能仍指向已被环淘汰的旧帧；它们不能
+  与当前环的 p50/p95/p99 当作同一窗口。桌面 `report()` 后、下一次 `record`
+  前还可能暂时出现 `samples > 0` 但 `max_frame = null`。当前 Web 门禁的
+  600–1200 帧采样不触发该边界，但长时间 debug 会触发。
+- `max_frame.slowest_stage` / `slowest_stage_us` 只来自该最慢帧真实上报的
+  可分离阶段，排除 `total_frame`、`gpu_execute`、`compositor`；没有
+  `RenderStats` 或没有可分离阶段时输出 `null` 与
+  `slowest_stage.unavailable` 原因，不用 present 或整帧耗时冒充。
 
 同一 schema 已接入两套调试入口：
 

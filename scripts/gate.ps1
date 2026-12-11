@@ -13,6 +13,7 @@
 #   pwsh -File scripts/gate.ps1 -ShapingOnly   # only the Windows shaping matrix
 #   pwsh -File scripts/gate.ps1 -SkipAudit      # offline only; NOT a release gate
 #   pwsh -File scripts/gate.ps1 -WebSmoke       # include strict Chrome web/template smoke
+#   pwsh -File scripts/gate.ps1 -WebPerf        # include enforced 2D/WebGL frame-performance gate
 #   pwsh -File scripts/gate.ps1 -A11ySmoke      # include real Win32 native-popup UIA smoke
 #   pwsh -File scripts/gate.ps1 -ReleaseEvidence # require HEAD-bound, clean-tree evidence
 
@@ -27,6 +28,9 @@ param(
     # 显式加入真实 Chrome Web smoke（禁止 -AllowSkip）与模板生命周期 smoke。
     # 默认不开：本地快速门禁不应强制安装 wasm-bindgen/Chrome；发布前必须显式打开。
     [switch]$WebSmoke,
+    # 显式加入 Web 帧性能门禁（2D + WebGL，-Enforce）。默认关闭；需要已有
+    # DevTools wasm 产物与系统 Chrome，缺失前置直接 FAIL，不静默 SKIP。
+    [switch]$WebPerf,
     # 显式加入 Win32 原生弹层 A11y 真实窗口/UIA smoke。默认不开；无交互桌面时
     # scripts/a11y-smoke.ps1 会明确 SKIP 并 exit 0，避免 headless gate 假红。
     [switch]$A11ySmoke,
@@ -142,7 +146,8 @@ function Get-GateNotReleasable {
         [bool]$SkipTest,
         [bool]$SkipAudit,
         [int]$GpuSkipped,
-        [bool]$WasmSkipped
+        [bool]$WasmSkipped,
+        [string]$WebSmokeNonRelease = ''
     )
     $items = @()
     if ($SkipTest)  { $items += "SKIP TEST" }
@@ -150,6 +155,9 @@ function Get-GateNotReleasable {
     if ($GpuSkipped -gt 0) { $items += "SKIP GPU: $GpuSkipped tests" }
     if ($WasmSkipped) {
         $items += "SKIP WEB/WASM: wasm32 target not installed; WEB/WASM 未验证"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($WebSmokeNonRelease)) {
+        $items += $WebSmokeNonRelease
     }
     return $items
 }
@@ -196,9 +204,10 @@ function Test-CiGateExit2Allowed {
             Where-Object { $_ -ne '' }
     )
     $finalLine = if ($lines.Count -gt 0) { $lines[$lines.Count - 1] } else { '' }
-    # Only a single, explicitly GPU-only skip may be downgraded to CI success.
-    # Every other "not releasable" reason remains a CI failure.
-    return $finalLine -match '^GATE NOT RELEASABLE \(SKIP GPU: [1-9][0-9]* tests\)$'
+    # CI may downgrade exactly two environment-only limits: the no-GPU runner
+    # and an explicitly allowed software-WebGL runner. Every other
+    # "not releasable" reason remains a CI failure, and both still block release.
+    return $finalLine -match '^GATE NOT RELEASABLE \(SKIP GPU: [1-9][0-9]* tests(?:; SOFTWARE WEBGL: Web smoke non-release)?\)$'
 }
 
 function Get-TestBaselineMismatch {
@@ -516,6 +525,10 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     Fail "wasm bundle budget self-test failed"
 }
+& powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-doc-truth.ps1') -SelfTest | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Fail "documentation truth self-test failed"
+}
 & powershell -NoProfile -File (Join-Path $PSScriptRoot 'test-gate-p1-audit2.ps1') | Out-Host
 if ($LASTEXITCODE -ne 0) {
     Fail "gate guardrail fault-injection self-test failed"
@@ -711,6 +724,36 @@ if (-not $wasmTargetInstalled) {
     }
     Write-Host "[gate] ok: workbench wasm32 check"
 
+    # 发布证据模式额外构建 Workbench 的真实 release Web 包。debug smoke
+    # (`workbench-web-smoke.ps1`) 约 4.6 MB，不能代替发布体积检查；这里使用
+    # 独立 manifest 的 workbench lock、release + a11y 与独立预算。
+    if ($ReleaseEvidence) {
+        Step "Workbench release Web bundle budget"
+        $workbenchWebArgs = @(
+            '-NoProfile',
+            '-File',
+            (Join-Path $PSScriptRoot 'workbench-web-build.ps1')
+        )
+        if ($Online) { $workbenchWebArgs += '-Online' }
+        $savedWorkbenchTarget = $env:CARGO_TARGET_DIR
+        try {
+            $env:CARGO_TARGET_DIR = Join-Path $root 'target\workbench-web-release'
+            $workbenchWebOut = & powershell @workbenchWebArgs 2>&1 | Out-String
+            $workbenchWebCode = $LASTEXITCODE
+        } finally {
+            $env:CARGO_TARGET_DIR = $savedWorkbenchTarget
+        }
+        if ($workbenchWebCode -ne 0) {
+            Write-Host $workbenchWebOut
+            Fail "Workbench release Web bundle build/budget failed (exit $workbenchWebCode)"
+        }
+        if ($workbenchWebOut -notmatch '\[workbench-web\] PASS') {
+            Write-Host $workbenchWebOut
+            Fail "Workbench release Web bundle did not print its PASS marker"
+        }
+        Write-Host "[gate] ok: Workbench release Web bundle budget"
+    }
+
     # 覆盖"用户直接依赖的两个 crate"的 wasm 编译（伞 crate + shell），而不只是 backend-web：
     # 这样一旦有人往 y901 / y901-shell 的库代码里加了 std::fs 这类 wasm 不可用 API，门禁立刻红。
     $wasmOut = & cargo check -p y901 -p y901-shell -p y901-backend-web --target wasm32-unknown-unknown @script:cargoOffline 2>&1 | Out-String
@@ -755,6 +798,7 @@ if (-not $wasmTargetInstalled) {
 }
 
 # ---------------------------------------------------------------- 4d. strict Web smoke (opt-in, release)
+$webSmokeNonRelease = ''
 if ($WebSmoke) {
     Step "strict Web smoke numeric type self-test"
     $webSelfArgs = @(
@@ -787,10 +831,23 @@ if ($WebSmoke) {
         Write-Host "[gate] full Web smoke log: $webLog"
         Fail "web-smoke exited $webCode (SKIP/INCOMPLETE is not a release pass)"
     }
-    if ($webOut -notmatch '(?m)^WEB SMOKE: PASS\s*$') {
-        Fail "web-smoke did not print the strict 'WEB SMOKE: PASS' marker"
+    if ($webOut -match '(?m)^WEB SMOKE: PASS\s*$') {
+        Write-Host "[gate] ok: strict Web smoke passed"
+    } elseif ($webOut -match '(?m)^WEB SMOKE: PASS \(NON-RELEASE;') {
+        if ($ReleaseEvidence) {
+            Fail "web-smoke passed only as NON-RELEASE; -ReleaseEvidence requires hardware WebGL and strict 'WEB SMOKE: PASS'"
+        }
+        if ($env:Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL -ne '1') {
+            Fail "web-smoke emitted a NON-RELEASE marker without explicit software-WebGL permission"
+        }
+        if ($webOut -notmatch 'WebGL 非硬件渲染') {
+            Fail "web-smoke NON-RELEASE marker is not explained by software WebGL"
+        }
+        $webSmokeNonRelease = 'SOFTWARE WEBGL: Web smoke non-release'
+        Write-Host "[gate] WARNING: Web smoke passed as NON-RELEASE because this runner has software WebGL"
+    } else {
+        Fail "web-smoke did not print either strict 'WEB SMOKE: PASS' or the explicit NON-RELEASE software-WebGL marker"
     }
-    Write-Host "[gate] ok: strict Web smoke passed"
 
     Step "y901-app template lifecycle smoke (create_runtime + deferred dispose)"
     # 模板自己的 Cargo.lock 可能与主 workspace 使用不同的 wasm-bindgen 版本；
@@ -817,9 +874,95 @@ if ($WebSmoke) {
         Fail "web-template-smoke did not print its PASS marker"
     }
     Write-Host "[gate] ok: template lifecycle smoke passed"
+
+    # Release evidence 模式下，上面已经构建了 Workbench 的 web/pkg-release。
+    # 这里直接在同一个产物上跑真实 Chrome release smoke，禁止退回 debug pkg，
+    # 也不重新构建。普通 -WebSmoke 没有 release 包，不能静默跑 debug 代替。
+    if ($ReleaseEvidence) {
+        Step "Workbench release Web smoke (real Chrome; no devtools exports)"
+        $workbenchSmokeArgs = @(
+            '-NoProfile',
+            '-File',
+            (Join-Path $PSScriptRoot 'workbench-web-smoke.ps1'),
+            '-Profile', 'release',
+            '-SkipBuild'
+        )
+        $workbenchSmokeLog = Join-Path $root 'target\workbench-web-release-smoke.log'
+        $workbenchSmokeOut = & powershell @workbenchSmokeArgs *>&1 |
+            Tee-Object -FilePath $workbenchSmokeLog |
+            Out-String
+        $workbenchSmokeCode = $LASTEXITCODE
+        Write-Host $workbenchSmokeOut
+        if (-not (Test-Path -LiteralPath $workbenchSmokeLog) -or
+            (Get-Item -LiteralPath $workbenchSmokeLog).Length -le 0) {
+            Fail "Workbench release Web smoke did not leave a non-empty log at $workbenchSmokeLog"
+        }
+        if ($workbenchSmokeCode -ne 0) {
+            Write-Host "[gate] full Workbench release Web smoke log: $workbenchSmokeLog"
+            Fail "workbench release Web smoke exited $workbenchSmokeCode"
+        }
+        if ($workbenchSmokeOut -notmatch '(?m)^\[workbench-smoke\] profile=release\s*$' -or
+            $workbenchSmokeOut -notmatch '(?m)^\[workbench-smoke\] PASS\s*$') {
+            Write-Host "[gate] full Workbench release Web smoke log: $workbenchSmokeLog"
+            Fail "Workbench release Web smoke exited 0 without its release/PASS markers"
+        }
+        Write-Host "[gate] full Workbench release Web smoke log: $workbenchSmokeLog"
+        Write-Host "[gate] ok: Workbench release Web smoke passed"
+    }
 } else {
     Write-Host "[gate] NOTICE: strict Web smoke not run (pass -WebSmoke for release-grade browser verification)"
 }
+
+# ---------------------------------------------------------------- 4e. Web frame performance (opt-in, enforced)
+if ($WebPerf) {
+    Step "Web frame performance (enforced; 2D + WebGL)"
+    $webPerfScript = Join-Path $PSScriptRoot 'web-perf.ps1'
+    if (-not (Test-Path -LiteralPath $webPerfScript)) {
+        Fail "web-perf.ps1 is missing: $webPerfScript"
+    }
+    $webPerfArgs = @(
+        '-NoProfile', '-File', $webPerfScript,
+        '-Sizes', '800x600,1920x1080',
+        '-Frames', '600',
+        '-WarmupFrames', '120',
+        '-Runs', '3',
+        '-SkipBuild',
+        '-Renderers', '2d,webgl',
+        '-Enforce'
+    )
+    $webPerfLog = Join-Path $root 'target\web-perf.log'
+    # 合并所有 PowerShell 流，避免 Write-Host / warning / error 被管道包装吞掉；
+    # Tee 保留完整记录，退出码必须来自子 PowerShell 进程。
+    $webPerfOut = & powershell @webPerfArgs *>&1 |
+        Tee-Object -FilePath $webPerfLog |
+        Out-String
+    $webPerfCode = $LASTEXITCODE
+    Write-Host $webPerfOut
+    if (-not (Test-Path -LiteralPath $webPerfLog) -or
+        (Get-Item -LiteralPath $webPerfLog).Length -le 0) {
+        Fail "web-perf did not leave a non-empty log at $webPerfLog"
+    }
+    if ($webPerfCode -ne 0) {
+        Write-Host "[gate] full Web perf log: $webPerfLog"
+        Fail "web-perf exited $webPerfCode under -Enforce (missing Chrome/artifacts or budget failure is not a pass)"
+    }
+    if ($webPerfOut -notmatch '(?m)^\[web-perf\] overall: PASS \(enforce=True\)\s*$') {
+        Write-Host "[gate] full Web perf log: $webPerfLog"
+        Fail "web-perf exited 0 without its enforced PASS marker"
+    }
+    Write-Host "[gate] full Web perf log: $webPerfLog"
+    Write-Host "[gate] ok: enforced Web frame performance passed (2D + WebGL)"
+} else {
+    Write-Host "[gate] NOTICE: enforced Web frame performance not run (pass -WebPerf with existing DevTools wasm artefacts)"
+}
+
+# ---------------------------------------------------------------- documentation truth
+Step "documentation truth (version / example count / component catalog)"
+& powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-doc-truth.ps1') | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Fail "README / QUICKSTART / COMPONENT_CATALOG are out of date"
+}
+Write-Host "[gate] ok: documentation truth matches source"
 
 # ---------------------------------------------------------------- doc numbers (input tree must still be clean)
 # 为什么在 A11y smoke 之前：a11y-smoke.ps1 会重写受跟踪的
@@ -849,9 +992,21 @@ if ($A11ySmoke) {
         '-TimeoutSec', '300'
     )
     if ($Online) { $a11yArgs += '-Online' }
+    # Release evidence must not rewrite a tracked docs/evidence log after the
+    # clean-tree/doc-number check above. Keep this run in target; the release
+    # workflow archives a separate HEAD-bound a11y log before tagging.
+    $a11yEvidenceOut = ''
+    if ($ReleaseEvidence) {
+        $a11yEvidenceOut = Join-Path $root 'target\a11y-smoke-release.log'
+        Remove-Item -LiteralPath $a11yEvidenceOut -ErrorAction SilentlyContinue
+        $a11yArgs += @('-EvidenceOut', $a11yEvidenceOut)
+    }
     $a11yOut = & powershell @a11yArgs 2>&1 | Out-String
     $a11yCode = $LASTEXITCODE
     $a11yOut | Write-Host
+    if ($a11yEvidenceOut) {
+        Write-Host "[gate] A11y smoke evidence: $a11yEvidenceOut"
+    }
     if ($a11yCode -ne 0) {
         Fail "a11y-smoke exited $a11yCode (real Win32/UIA verification failed)"
     }
@@ -860,6 +1015,9 @@ if ($A11ySmoke) {
         Fail "a11y-smoke exited 0 without a PASS or SKIP marker"
     }
     if ($a11yOut -match '(?m)^\[a11y-smoke\] A11Y SMOKE: SKIP\s*$') {
+        if ($ReleaseEvidence) {
+            Fail "a11y-smoke was skipped; -ReleaseEvidence requires a real A11Y SMOKE: PASS"
+        }
         Write-Host "[gate] WARNING: A11y smoke was not run because the environment is unavailable"
     } else {
         Write-Host "[gate] ok: Win32 native popup A11y smoke passed"
@@ -1009,7 +1167,8 @@ $notReleasable = @(Get-GateNotReleasable `
     -SkipTest ([bool]$SkipTest) `
     -SkipAudit ([bool]$SkipAudit) `
     -GpuSkipped $script:gpuSkipped `
-    -WasmSkipped ([bool]$script:wasmSkipped))
+    -WasmSkipped ([bool]$script:wasmSkipped) `
+    -WebSmokeNonRelease $webSmokeNonRelease)
 
 # ---------------------------------------------------------------- platform-change warning
 # 为何只 WARN 不硬失败：本 gate 跑在 Windows 上，`#[cfg(unix)]` 代码在这里**根本不编译**

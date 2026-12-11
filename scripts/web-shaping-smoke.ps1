@@ -93,7 +93,7 @@ if (-not (Test-NonEmptyFile -Path $pkgJs) -or
     -not (Test-NonEmptyFile -Path $pkgWasm)) {
     Write-Fail (
         'pkg-shaping 尚未构建或缺少 www/pkg-shaping/y901_shell.js / ' +
-        'y901_shell_bg.wasm。请先构建 www/pkg-shaping（y901-shell --features shaping）；' +
+        'y901_shell_bg.wasm。请先运行 scripts/web-build.ps1 -Profile release -Shaping -DevTools；' +
         '本脚本不会回退到旧 pkg。'
     )
     exit 1
@@ -153,7 +153,10 @@ $requiredExports = @(
     'y901_start',
     'y901_font_loaded_for',
     'y901_font_fallback_loaded',
-    'y901_font_fallback_loaded_for'
+    'y901_font_fallback_loaded_for',
+    'y901_tree_probe_for',
+    'y901_tree_action_for',
+    'y901_renderer_probe_for'
 )
 $missingExports = @(
     $requiredExports |
@@ -161,8 +164,8 @@ $missingExports = @(
 )
 if ($missingExports.Count -gt 0) {
     Write-Fail (
-        "pkg-shaping 缺少 0.12 M1 API 导出：$($missingExports -join '、')。" +
-        '请用 shaping feature 重新构建 www/pkg-shaping。'
+        "pkg-shaping 缺少 shaping/devtools API 导出：$($missingExports -join '、')。" +
+        '请运行 scripts/web-build.ps1 -Profile release -Shaping -DevTools 重新构建。'
     )
     exit 1
 }

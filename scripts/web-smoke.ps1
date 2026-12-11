@@ -7,7 +7,8 @@
   DOM / canvas / rAF 的行为从来没在浏览器里被检查过。
 
   二十二步，每步都在本脚本里，失败即 EXIT 1：
-    1. `cargo build -p y901-shell --target wasm32-unknown-unknown --release` + `wasm-bindgen`；
+    1. `cargo build -p y901-shell --target wasm32-unknown-unknown --release --features devtools`
+       + `wasm-bindgen`（smoke 页面依赖调试探针；生产包默认不含这些导出）；
     2. `python -m http.server` 起在 www/，Chrome `--headless=new --screenshot` 抓图，
        用 `target/pngstats.py` 统计非背景像素（< 1% 判为 BLANK）；
     3. 打开 `www/smoke.html`（CSS 固定 400×300），用 `--force-device-scale-factor=2`
@@ -92,7 +93,10 @@
         查询与 filterTree / role: 过滤均命中，过滤清空后恢复；选中 save 节点
         后能列出并点击 click action，API 与页面按钮都只让 Host 收到一次 save
         命令，非法节点 / 未声明 action 被安全拒绝且不产生命令。该 API 是
-        开发诊断面，不作为业务稳定契约。
+        开发诊断面，不作为业务稳定契约；页面实际包装调用
+        `y901_debug_bundle_for` 生成诊断包，必须满足 schema=1、
+        `privacy.textIncluded=false`、存在 `app.inspectorOpen`，且业务文本
+        哨兵不进入序列化 JSON。
     21. 打开 ticks.html，验证 Web rAF 循环会按统一节拍广播 `UiEvent::Tick`：
         debug.ticks / frames / uploadedFrames 在 250ms 内持续增长，有订阅者时
         tickPeriodMs=16；Spinner 与 Skeleton 的 canvas 像素 FNV 摘要必须变化。
@@ -212,6 +216,9 @@ if (-not $allowSoftwareWebgl -and
     $env:Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL -match '^(?i:1|true|yes|on)$') {
     $allowSoftwareWebgl = $true
 }
+if ($allowSoftwareWebgl) {
+    Write-Output '[web-smoke] WARNING: 已允许软件/未知 WebGL；本次结果只能标记为非发布级'
+}
 
 # 证据日志统一 UTF-8：Windows 默认代码页会让 png-stats.py 的中文 VERDICT 行
 # 在 Tee-Object 里变成 U+FFFD。这里同时约束 PowerShell 解码与 Python 自身输出。
@@ -252,7 +259,8 @@ $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 
 $webBuildArgs = @(
-    'build', '-p', 'y901-shell', '--release', '--target', 'wasm32-unknown-unknown'
+    'build', '-p', 'y901-shell', '--release', '--target', 'wasm32-unknown-unknown',
+    '--features', 'devtools'
 ) + $cargoOffline
 Write-Output "==> cargo $($webBuildArgs -join ' ')"
 & cargo @webBuildArgs 2>&1 | Select-Object -Last 3
@@ -265,7 +273,7 @@ if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "wasm-bindge
 
 $a11yBuildArgs = @(
     'build', '-p', 'y901-shell', '--release', '--target', 'wasm32-unknown-unknown',
-    '--features', 'a11y'
+    '--features', 'a11y,devtools'
 ) + $cargoOffline
 Write-Output "==> cargo $($a11yBuildArgs -join ' ')"
 & cargo @a11yBuildArgs 2>&1 | Select-Object -Last 3
@@ -278,7 +286,7 @@ if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "a11y wasm-b
 
 $webglBuildArgs = @(
     'build', '-p', 'y901-shell', '--release', '--target', 'wasm32-unknown-unknown',
-    '--features', 'webgl'
+    '--features', 'webgl,devtools'
 ) + $cargoOffline
 Write-Output "==> cargo $($webglBuildArgs -join ' ')"
 & cargo @webglBuildArgs 2>&1 | Select-Object -Last 3
@@ -288,6 +296,32 @@ if ($code -ne 0) { $ErrorActionPreference = $prevEap; throw "webgl cargo build �
 Write-Output '==> wasm-bindgen -> www/pkg-webgl'
 & $bindgen $wasm --target web --out-dir 'www\pkg-webgl' --remove-name-section --remove-producers-section 2>&1 | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = $prevEap; throw "webgl wasm-bindgen 失败" }
+
+function Assert-SmokeDevToolsExports {
+    param(
+        [string]$DtsPath,
+        [string]$Label
+    )
+    $dts = Get-Content -LiteralPath $DtsPath -Raw
+    foreach ($fn in @(
+            'y901_tree_probe',
+            'y901_tree_probe_for',
+            'y901_tree_action_for',
+            'y901_debug_snapshot',
+            'y901_debug_snapshot_for',
+            'y901_debug_bundle',
+            'y901_debug_bundle_for',
+            'y901_debug_runtimes'
+        )) {
+        if ($dts -notmatch [regex]::Escape("export function $fn")) {
+            $ErrorActionPreference = $prevEap
+            throw "$Label 缺少 smoke 调试导出：$fn"
+        }
+    }
+}
+Assert-SmokeDevToolsExports -DtsPath 'www\pkg\y901_shell.d.ts' -Label 'www\pkg'
+Assert-SmokeDevToolsExports -DtsPath 'www\pkg-a11y\y901_shell.d.ts' -Label 'www\pkg-a11y'
+Assert-SmokeDevToolsExports -DtsPath 'www\pkg-webgl\y901_shell.d.ts' -Label 'www\pkg-webgl'
 
 # WebGL 是独立预算：默认/a11y 由 web-build 检查，WebGL 只在 smoke 路径构建。
 $budgetRunner = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
@@ -329,6 +363,187 @@ function Invoke-Chrome {
     & $chrome @args 2>&1 | Out-String
 }
 
+function Invoke-CdpDebugBundleProbe {
+    param(
+        [Parameter(Mandatory)][int]$DebugPort,
+        [Parameter(Mandatory)][string]$UrlFragment
+    )
+    $fragmentBase64 = [Convert]::ToBase64String(
+        [Text.Encoding]::UTF8.GetBytes($UrlFragment))
+    $bundleScript = @'
+import process from 'node:process';
+
+const port = __DEBUG_PORT__;
+const fragment = Buffer.from('__URL_FRAGMENT_B64__', 'base64').toString('utf8');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function findTarget() {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+      if (response.ok) {
+        const targets = await response.json();
+        const target = targets.find(
+          (entry) => entry.type === 'page' && entry.url.includes(fragment)
+        );
+        if (target) return target;
+      }
+    } catch {
+      // Chrome 可能还在启动，继续等待。
+    }
+    await sleep(100);
+  }
+  throw new Error(`没有找到 URL 含 ${fragment} 的页面目标`);
+}
+
+function connect(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const pending = new Map();
+    let nextId = 1;
+    let opened = false;
+    const failPending = (error) => {
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      pending.clear();
+    };
+    ws.addEventListener('message', (event) => {
+      let message;
+      try {
+        message = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      clearTimeout(entry.timer);
+      if (message.error) entry.reject(new Error(message.error.message));
+      else entry.resolve(message.result);
+    });
+    ws.addEventListener('error', () => {
+      const error = new Error('CDP WebSocket 连接失败');
+      failPending(error);
+      if (!opened) reject(error);
+    });
+    ws.addEventListener('close', () => {
+      const error = new Error('CDP WebSocket 已关闭');
+      failPending(error);
+      if (!opened) reject(error);
+    });
+    ws.addEventListener('open', () => {
+      opened = true;
+      resolve({
+        close: () => ws.close(),
+        send: (method, params = {}) =>
+          new Promise((done, fail) => {
+            const id = nextId++;
+            const timer = setTimeout(() => {
+              pending.delete(id);
+              fail(new Error(`CDP 命令超时：${method}`));
+            }, 10000);
+            pending.set(id, { resolve: done, reject: fail, timer });
+            ws.send(JSON.stringify({ id, method, params }));
+          }),
+      });
+    });
+  });
+}
+
+async function main() {
+  const target = await findTarget();
+  const cdp = await connect(target.webSocketDebuggerUrl);
+  try {
+    const evaluate = async (expression) => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      });
+      if (result.exceptionDetails) {
+        throw new Error(
+          result.exceptionDetails.exception?.description ??
+            result.exceptionDetails.text ??
+            'Runtime.evaluate 抛异常'
+        );
+      }
+      return result.result?.value;
+    };
+
+    const deadline = Date.now() + 10000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      const state = await evaluate(`(() => {
+        const api = window.y901Dev;
+        return {
+          ready: Boolean(api?.ready),
+          hasBundle: typeof api?.bundle === 'function'
+        };
+      })()`);
+      ready = Boolean(state?.ready && state?.hasBundle);
+      if (ready) break;
+      await sleep(100);
+    }
+    if (!ready) throw new Error('debug.html 的 y901Dev.bundle 未就绪');
+
+    const result = await evaluate(`(async () => {
+      const api = window.y901Dev;
+      const secret = 'Y901_BUNDLE_SECRET_901';
+      const report = api.dispatchTree('user-in', 'set_text', { text: secret });
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const find = (node, id) => {
+        if (!node || typeof node !== 'object') return null;
+        if (node.id === id) return node;
+        for (const child of Array.isArray(node.children) ? node.children : []) {
+          const hit = find(child, id);
+          if (hit) return hit;
+        }
+        for (const popup of Array.isArray(node.popups) ? node.popups : []) {
+          const hit = find(popup, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const treeValue = String(find(api.tree(), 'user-in')?.value ?? '');
+      const bundle = api.bundle();
+      return {
+        report,
+        secret,
+        treeValue,
+        bundle,
+        serialized: JSON.stringify(bundle)
+      };
+    })()`);
+    process.stdout.write(`CDP_BUNDLE_RESULT=${JSON.stringify(result)}\n`);
+  } finally {
+    cdp.close();
+  }
+}
+
+main().catch((error) => {
+  console.error(`CDP_BUNDLE_ERROR=${error.message}`);
+  process.exit(1);
+});
+'@
+    $bundleScript = $bundleScript.Replace('__DEBUG_PORT__', [string]$DebugPort)
+    $bundleScript = $bundleScript.Replace('__URL_FRAGMENT_B64__', $fragmentBase64)
+
+    $probeOut = & $node '--input-type=module' '-e' $bundleScript 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "调试诊断包 CDP 探针失败 —— $($probeOut.Trim())"
+    }
+    $probeLine = ($probeOut -split "`r?`n" |
+        Where-Object { $_ -like 'CDP_BUNDLE_RESULT=*' } |
+        Select-Object -Last 1)
+    if (-not $probeLine) {
+        throw "调试诊断包 CDP 探针没有返回结果 —— $($probeOut.Trim())"
+    }
+    return $probeLine.Substring('CDP_BUNDLE_RESULT='.Length) | ConvertFrom-Json
+}
+
 function Invoke-CdpProbe {
     param(
         [Parameter(Mandatory)][string]$Name,
@@ -338,6 +553,7 @@ function Invoke-CdpProbe {
         [string]$Mode = 'title',
         [int]$TimeoutMs = 15000,
         [switch]$NoDisableGpu,
+        [switch]$AssertDebugBundle,
         [string[]]$ExtraArgs = @()
     )
     $targetRoot = [IO.Path]::GetFullPath((Join-Path $root 'target'))
@@ -388,7 +604,56 @@ function Invoke-CdpProbe {
         if (-not $probeLine) {
             throw "CDP 探针没有返回结果 —— $($probeOut.Trim())"
         }
-        return $probeLine.Substring('CDP_RESULT='.Length) | ConvertFrom-Json
+        $result = $probeLine.Substring('CDP_RESULT='.Length) | ConvertFrom-Json
+        if ($AssertDebugBundle) {
+            $bundleProbe = Invoke-CdpDebugBundleProbe -DebugPort $debugPort `
+                -UrlFragment $UrlFragment
+            if (-not [bool]$bundleProbe.report.ok -or
+                [string]$bundleProbe.treeValue -cne [string]$bundleProbe.secret) {
+                throw ("诊断包哨兵没有真实进入业务树：" +
+                    "report=$($bundleProbe.report | ConvertTo-Json -Compress) " +
+                    "treeValue=$($bundleProbe.treeValue)")
+            }
+            $bundle = $bundleProbe.bundle
+            if ([int]$bundle.schemaVersion -ne 1) {
+                throw "诊断包 schemaVersion 错误：$($bundle.schemaVersion)"
+            }
+            if ($null -eq $bundle.privacy) {
+                throw '诊断包缺少 privacy 对象'
+            }
+            $privacyKeys = @($bundle.privacy.PSObject.Properties.Name)
+            if ($privacyKeys -notcontains 'textIncluded' -or
+                $bundle.privacy.textIncluded -isnot [bool] -or
+                $bundle.privacy.textIncluded -ne $false) {
+                throw ("诊断包 privacy.textIncluded 必须为 false：" +
+                    "$($bundle.privacy.textIncluded)")
+            }
+            if ($null -eq $bundle.app) {
+                throw '诊断包缺少 app 对象'
+            }
+            $appKeys = @($bundle.app.PSObject.Properties.Name)
+            if ($appKeys -notcontains 'inspectorOpen' -or
+                $bundle.app.inspectorOpen -isnot [bool]) {
+                throw ("诊断包缺少布尔 app.inspectorOpen：" +
+                    "$($bundle.app | ConvertTo-Json -Compress)")
+            }
+            $serialized = [string]$bundleProbe.serialized
+            $secret = [string]$bundleProbe.secret
+            if ($serialized.Contains($secret)) {
+                throw "诊断包泄漏业务文本哨兵：$secret"
+            }
+            $result | Add-Member -NotePropertyName bundleSchemaVersion `
+                -NotePropertyValue ([int]$bundle.schemaVersion)
+            $result | Add-Member -NotePropertyName bundleTextIncluded `
+                -NotePropertyValue ([bool]$bundle.privacy.textIncluded)
+            $result | Add-Member -NotePropertyName bundleInspectorOpenPresent `
+                -NotePropertyValue ($appKeys -contains 'inspectorOpen')
+            $result | Add-Member -NotePropertyName bundleInspectorOpen `
+                -NotePropertyValue ([bool]$bundle.app.inspectorOpen)
+            $result | Add-Member -NotePropertyName bundleSecretAbsent `
+                -NotePropertyValue (-not $serialized.Contains($secret))
+        }
+        return $result
     } finally {
         Stop-Process -Id $chromeProc.Id -Force -ErrorAction SilentlyContinue
     }
@@ -481,6 +746,7 @@ $fail = 0
 $webglSkipReason = ''
 $fullscreenSkipReason = ''
 $clipboardPermissionSkipReason = ''
+$nonReleaseReasons = @()
 $dom = $null
 $m = $null
 try {
@@ -3083,6 +3349,9 @@ try {
         $gpuAtlasBytesTotal = [int64]$probe.gpuAtlasBytesTotal
         $gpuCheck = Get-WebGlRendererCheck -Probe $probe -Label 'webgl.html' `
             -AllowSoftware $allowSoftwareWebgl
+        if ($gpuCheck.Software) {
+            $nonReleaseReasons += "webgl.html WebGL 非硬件渲染：$($gpuCheck.Vendor) / $($gpuCheck.Renderer)"
+        }
 
         if (-not $webglFeature) {
             Write-Output '[web-smoke] FAIL: webgl 包没有启用 webgl feature'
@@ -3230,6 +3499,9 @@ try {
         $batchTyped = [string]$batchProbe.typedValue
         $batchGpuCheck = Get-WebGlRendererCheck -Probe $batchProbe `
             -Label 'webgl-batches.html' -AllowSoftware $allowSoftwareWebgl
+        if ($batchGpuCheck.Software) {
+            $nonReleaseReasons += "webgl-batches.html WebGL 非硬件渲染：$($batchGpuCheck.Vendor) / $($batchGpuCheck.Renderer)"
+        }
 
         if ($batchRenderer -ne 'webgl2') {
             Write-Output "[web-smoke] FAIL: 多纹理批次页渲染器不是 webgl2：$batchRenderer"
@@ -3506,7 +3778,8 @@ try {
     try {
         $debugSnap = Invoke-CdpProbe -Name 'debug' `
             -Url "http://127.0.0.1:$port/debug.html" `
-            -UrlFragment 'debug.html' -Scale '1' -Mode 'debug' -TimeoutMs 20000
+            -UrlFragment 'debug.html' -Scale '1' -Mode 'debug' -TimeoutMs 20000 `
+            -AssertDebugBundle
         $debugProblem = ''
         if ([int]$debugSnap.schemaVersion -ne 1) {
             $debugProblem = "调试快照 schema 错误：$($debugSnap.schemaVersion)"
@@ -3603,7 +3876,11 @@ try {
                 "tree-param=$($debugSnap.treeTextAction),$($debugSnap.treeTableAction) " +
                 "tree-row=$($debugSnap.treeTableSelected) tree-args-invalid=rejected " +
                 "tree-ui-param=$($debugSnap.treeUiTextValue) " +
-                "trace-cap=$($debugSnap.traceCapacity) trace-evict=OK trace-clear=OK")
+                "trace-cap=$($debugSnap.traceCapacity) trace-evict=OK trace-clear=OK " +
+                "bundle-schema=$($debugSnap.bundleSchemaVersion) " +
+                "bundle-text-included=$($debugSnap.bundleTextIncluded) " +
+                "bundle-inspector-open=$($debugSnap.bundleInspectorOpen) " +
+                "bundle-secret-absent=$($debugSnap.bundleSecretAbsent)")
         }
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
@@ -3685,6 +3962,7 @@ if (-not $fullscreenSkipReason) { $capabilities += "Fullscreen API" }
   if (-not $webglSkipReason) { $capabilities += "可选 WebGL2 实例化场景与上下文恢复" }
   if (-not $webglSkipReason) { $capabilities += "WebGL2 多纹理批次与 2D 像素对拍" }
 $capabilityText = $capabilities -join "、"
+$nonReleaseText = @($skipText + $nonReleaseReasons) | Where-Object { $_ }
 if ($outcome.ExitCode -eq 1) {
     Write-Output "[web-smoke] FAIL: $fail 项"
     exit 1
@@ -3692,9 +3970,9 @@ if ($outcome.ExitCode -eq 1) {
     Write-Output "[web-smoke] INCOMPLETE: $capabilityText；$($skipText -join '；')"
     Write-Output "WEB SMOKE: INCOMPLETE（skips=$($skipText.Count)，见 $skipLogPath；发布前必须消除必要能力 SKIP）"
     exit 2
-} elseif ($skipText.Count -gt 0) {
-    Write-Output "[web-smoke] PASS (NON-RELEASE): $capabilityText；$($skipText -join '；')"
-    Write-Output "WEB SMOKE: PASS (NON-RELEASE; skips=$($skipText.Count); $skipLogPath)"
+} elseif ($nonReleaseText.Count -gt 0) {
+    Write-Output "[web-smoke] PASS (NON-RELEASE): $capabilityText；$($nonReleaseText -join '；')"
+    Write-Output "WEB SMOKE: PASS (NON-RELEASE; skips=$($skipText.Count); nonrelease=$($nonReleaseReasons.Count); $skipLogPath)"
 } else {
     Write-Output "[web-smoke] PASS: $capabilityText 都正确"
     Write-Output 'WEB SMOKE: PASS'

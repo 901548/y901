@@ -9,7 +9,7 @@
 | 已登录 crates.io | `cargo login` 一次（token 存在 `~/.cargo/credentials.toml`），或设 `CARGO_REGISTRY_TOKEN` |
 | 工作区干净 | `git status --short` 无输出（`cargo publish` 默认要求干净工作树） |
 | 版本一致 | `powershell -File scripts/check-version-consistency.ps1` → `ok` |
-| 门禁全绿 | `powershell -File scripts/gate.ps1` → `GATE OK` |
+| 门禁全绿 | `powershell -File scripts/gate.ps1 -Online -WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence` → `GATE OK` |
 | Linux 侧绿 | `bash scripts/linux-verify.sh` → `LINUX VERIFY: OK` |
 | 已打 tag | `git tag -a vX.Y.Z`（tag 必须指向最终证据提交；代码候选与证据提交的顺序见 §1.1） |
 | crate 名可用 | 新 crate 先查 `https://crates.io/api/v1/crates/<name>`（404 = 可用；**要带 User-Agent 头**，否则 403 会让人误判为"已存在"） |
@@ -25,7 +25,11 @@
 把下面这些检查串起来，并**明确分出"能自动检查的"与"只能由人/凭据决定的"**：
 
 ```powershell
-powershell -NoProfile -File scripts/check-release-readiness.ps1
+powershell -NoProfile -File scripts/check-release-readiness.ps1 -Online -RequireReady -PrePublish
+# ↑ 发布严格命令；-PrePublish 会给 gate 追加
+#   -WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence，并复核
+#   A11Y SMOKE: PASS 与 [web-perf] overall: PASS (enforce=True)。
+#   A11Y SKIP 或标记缺失都算 FAIL；汇总会单列两行 PrePublish 证据。
 # 快速版（跳过全量门禁与打包；只用于诊断，最终结果为 INCOMPLETE / exit 2）：
 powershell -NoProfile -File scripts/check-release-readiness.ps1 -SkipGate -SkipPackaging
 ```
@@ -49,7 +53,12 @@ powershell -NoProfile -File scripts/check-release-readiness.ps1 -SkipGate -SkipP
 3. 只提交证据与文档，得到 `B`（`A..B` 不得包含 `crates/`、`scripts/`、
    `Cargo.*`、`templates/`、`www/` 等代码变更）。
 4. 在 `B` 上创建 annotated tag `vX.Y.Z`，再运行
-   `check-release-readiness.ps1 -Online -RequireReady -PrePublish`。
+   `check-release-readiness.ps1 -Online -RequireReady -PrePublish`；该命令会自动把
+   `-WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence` 传给 gate，并强制复核
+   `A11Y SMOKE: PASS` 与 `[web-perf] overall: PASS (enforce=True)`。gate 在
+   `-ReleaseEvidence` 下把本次 A11y smoke 日志写到
+   `target/a11y-smoke-release.log`，不会在干净树校验后重写受跟踪的
+   `docs/evidence/a11y-smoke-*.log`；后者必须来自步骤 2 并单独提交。
 
 readiness 接受 `HEAD=A` 的条件是：`A` 是当前 `B` 的祖先，且
 `git diff --name-only A..B` 只包含 `docs/`、`README.md`、
@@ -60,7 +69,7 @@ readiness 接受 `HEAD=A` 的条件是：`A` 是当前 `B` 的祖先，且
 
 ```powershell
 cargo fmt --all -- --check
-powershell -NoProfile -File scripts/gate.ps1          # 必须 GATE OK
+powershell -NoProfile -File scripts/gate.ps1 -Online -WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence   # 必须 GATE OK
 powershell -NoProfile -File scripts/check-version-consistency.ps1
 powershell -NoProfile -File scripts/check-semver-bump.ps1   # 破坏性提交必须升 minor
 cargo deny check                                      # deny.toml：公告/许可/来源/重复版本
@@ -136,7 +145,8 @@ powershell -NoProfile -File scripts/publish-crates.ps1 -Proxy http://127.0.0.1:7
 真发布还有两道强制关卡（`-DryRun` 不受影响）：
 
 - `HEAD` 必须正好是 annotated tag `v<workspace version>`；不是该 tag 的提交直接拒绝发布。
-- 默认先运行 `scripts/gate.ps1 -Online`，门禁失败则拒绝发布。
+- 默认先运行 `check-release-readiness.ps1 -Online -RequireReady -PrePublish`，其中
+  gate 自动带 `-WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence`；门禁失败则拒绝发布。
 - `-SkipChecks` 只能用于 `-DryRun` 演练；真发布会被脚本直接拒绝。
 
 手工等价流程（脚本挂了时照这个来）：
