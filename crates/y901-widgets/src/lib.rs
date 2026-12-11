@@ -20,6 +20,7 @@
 //! - [`CommandPalette`]：键盘优先的应用命令检索与执行覆盖层
 //! - [`ToastQueue`]：带超时、动作与 live region 语义的通知队列
 //! - [`StyledText`]：富文本（段落 + 代码块）
+//! - [`DockLayout`]：左/中/右/底四区停靠容器（可拖拽分隔条）
 //! - [`Flex`]/[`Stack`]：布局（在 `y901_ui` 里）
 //! - [`Menu`]/[`Dialog`]：浮层内容（挂载交 `UiTree::popups`）
 //!
@@ -36,6 +37,7 @@ pub mod combo_box;
 pub mod command_palette;
 pub mod context_menu;
 pub mod date_picker;
+pub mod dock;
 pub mod empty_state;
 pub mod error_state;
 pub mod form;
@@ -77,6 +79,7 @@ pub use combo_box::ComboBox;
 pub use command_palette::{CommandPalette, PaletteCommand};
 pub use context_menu::ContextMenu;
 pub use date_picker::{Date, DatePicker};
+pub use dock::DockLayout;
 pub use image::Image;
 pub use label::{parse_color, TextLabel};
 pub use list::VerticalList;
