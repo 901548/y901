@@ -31,9 +31,6 @@
 
 # GitHub Linguist：Y901 的公开 Languages 统计只反映 Rust 框架源码。
 # 脚本、Web 夹具、模板、示例、文档和证据仍完整保留在仓库中，但不参与
-# GitHub 语言百分比。vendored 与 detectable 同时声明，避免后台统计只识别
-# 其中一种覆盖方式。
-* linguist-vendored
-*.rs -linguist-vendored
+# GitHub 语言百分比。只保留 .rs 为 detectable，其余全部排除。
 * linguist-detectable=false
 *.rs linguist-detectable=true
