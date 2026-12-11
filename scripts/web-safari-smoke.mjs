@@ -309,7 +309,9 @@ async function waitForDriver(client, deadline, driver) {
 
 async function executeScript(client, sessionId, script) {
   return client.request('POST', `/session/${sessionId}/execute/sync`, {
-    script,
+    // W3C WebDriver wraps `script` in a function body; a bare IIFE expression
+    // evaluates but returns null. SafariDriver follows the spec strictly.
+    script: `return (${script});`,
     args: [],
   });
 }
