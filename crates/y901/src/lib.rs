@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! y901 = "0.9.0"
+//! y901 = "0.14.0"
 //! ```
 //!
 //! ```no_run
@@ -62,7 +62,7 @@ pub use y901_core as core;
 /// `terminal`（或兼容别名 `extras`）feature：
 ///
 /// ```toml
-/// y901 = { version = "0.9.0", features = ["terminal"] }
+/// y901 = { version = "0.14.0", features = ["terminal"] }
 /// ```
 #[cfg(feature = "terminal")]
 pub use y901_extras as terminal;
