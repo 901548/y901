@@ -11,6 +11,9 @@ use crate::{opcode, pad4, push_padded, put_u16, put_u32, PROTOCOL_MAJOR, PROTOCO
 /// wire 编码一样，避免把本切片的实现细节扩散到公共模块。
 const QUERY_TREE_OPCODE: u8 = 15;
 
+/// `GetWindowAttributes` 的 core 协议 opcode。
+const GET_WINDOW_ATTRIBUTES_OPCODE: u8 = 3;
+
 /// 窗口类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowClass {
@@ -495,6 +498,19 @@ pub fn encode_destroy_window(wid: u32) -> Vec<u8> {
 pub fn encode_query_tree(wid: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);
     out.push(QUERY_TREE_OPCODE);
+    out.push(0);
+    put_u16(&mut out, 2);
+    put_u32(&mut out, wid);
+    out
+}
+
+/// 编码 `GetWindowAttributes`（opcode 3）。固定 8 字节。
+///
+/// 窗口管理器测试必须区分应用窗口与 WM 自己创建的 frame/辅助窗口。
+/// `override_redirect` 是这里最关键的回读字段：原生弹层为 true，普通主窗口为 false。
+pub fn encode_get_window_attributes(wid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(GET_WINDOW_ATTRIBUTES_OPCODE);
     out.push(0);
     put_u16(&mut out, 2);
     put_u32(&mut out, wid);
@@ -1232,6 +1248,16 @@ mod length_guard_tests {
         assert_eq!(pkt[0], QUERY_TREE_OPCODE);
         assert_eq!(&pkt[2..4], &[2, 0]);
         assert_eq!(&pkt[4..8], &[0x44, 0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn get_window_attributes_layout_is_exact() {
+        let pkt = encode_get_window_attributes(0x1234_5678);
+        assert_eq!(pkt.len(), 8);
+        assert_eq!(pkt[0], GET_WINDOW_ATTRIBUTES_OPCODE);
+        assert_eq!(pkt[1], 0);
+        assert_eq!(&pkt[2..4], &[2, 0], "length = 2");
+        assert_eq!(&pkt[4..8], &[0x78, 0x56, 0x34, 0x12], "window");
     }
 
     /// `CreateGlyphCursor` 的顺序容易写反：mask font 在 source char 之前。

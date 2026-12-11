@@ -1138,12 +1138,14 @@ impl D3dBackend {
             return Err("模拟 present 失败（Y901_SIMULATE_PRESENT_FAIL）".to_string());
         }
 
-        if self.gfx.is_empty() {
+        if self.gfx.needs_rebuild() {
             if let Err(err) = self.gfx.rebuild(hwnd, width, height) {
                 // **首次建设备失败就是真失败**：没有后备路径，上层必须知道。
                 self.stats = None;
                 return Err(format!("初始化 D3D11 设备失败：{err}"));
             }
+            self.size = (width, height);
+            self.viewport = Size::new(width as f32, height as f32);
         }
 
         // ---- ① 图集提交 + 上传（`Some(bytes)` 才表示本阶段真的执行了）----
@@ -1249,7 +1251,7 @@ impl D3dBackend {
         if hr < 0 {
             // 设备丢失已在上面尝试重建；能到这里说明重建后仍失败。
             self.stats = None;
-            return Err(format!("Present 失败：0x{:08X}", hr as u32));
+            return Err(format!("D3D 渲染/上屏失败：0x{:08X}", hr as u32));
         }
         // `Ok(visible)`：`true` = 已上屏且未被遮挡；`false` = 已上屏但被遮挡（DXGI_STATUS_OCCLUDED）。
         let visible = !Gfx::is_occluded(hr);
@@ -1264,28 +1266,65 @@ impl D3dBackend {
         self.present_sync_log.lock().unwrap().clone()
     }
 
-    /// 记录新的客户区尺寸并尝试同步交换链。
+    /// 尝试同步交换链尺寸。
+    ///
+    /// 返回三态：
+    /// - `Ok(false)`：目标尺寸与当前一致；
+    /// - `Ok(true)`：交换链与自持 RT 已重建（调用方必须整窗重绘）；
+    /// - `Err`：重建失败，本对象仍保留旧的 `size` / `viewport`，可再次重试。
     ///
     /// # Safety
     ///
-    /// 调用者必须保证：
-    /// - `width`、`height` 大于 0（0 尺寸会让 `ResizeBuffers` 失败）；
-    /// - 同线程调用，且此刻没有外部代码持有本后端的 back buffer 引用。
-    ///
-    /// 违反会导致：`ResizeBuffers` 返回 `DXGI_ERROR_INVALID_CALL`；
-    /// 本方法只打印错误并保留旧尺寸，不会 panic。
-    /// 调整交换链与自持 RT 尺寸。
-    ///
-    /// 返回：`true` = 自持 RT 被重建（**内容丢失，调用方必须整窗重绘**）。
-    /// # Safety
-    ///
-    /// 只能在**拥有该窗口的 GUI 线程**调用；`width`/`height` 必须 > 0 且不超过设备最大纹理尺寸。
-    /// 违反后果：跨线程重建交换链会拿到属于另一线程的 HWND，`Present` 持续失败（黑屏）；
-    /// 零尺寸会让后备缓冲创建失败，而本函数只返回 `false`，调用方很容易忽略。
-    pub unsafe fn resize(&mut self, width: u32, height: u32) -> bool {
+    /// 只能在拥有该窗口的 GUI 线程调用；`width`/`height` 必须大于 0。
+    pub unsafe fn try_resize(&mut self, width: u32, height: u32) -> Result<bool, String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "交换链 resize 尺寸必须大于 0，收到 {width}x{height}"
+            ));
+        }
+        // 同尺寸也要先确认核心资源完整；上一次重建在 atlas 阶段失败时，
+        // `Gfx::resize` 的“尺寸没变”不能掩盖坏状态。
+        if self.gfx.needs_rebuild() {
+            self.rebuild_gfx_resources(width, height)?;
+            return Ok(true);
+        }
+        let rebuilt = match self.gfx.resize_typed(width, height) {
+            Ok(rebuilt) => rebuilt,
+            Err(err) if err.is_device_lost() || err.needs_rebuild() => {
+                eprintln!("[y901] resize 检测到设备丢失/资源不完整：{err}，开始整套重建");
+                self.rebuild_gfx_resources(width, height)?;
+                return Ok(true);
+            }
+            Err(err) => return Err(format!("交换链 resize 失败：{err}")),
+        };
+        let metadata_changed = self.size != (width, height);
+        if rebuilt || metadata_changed {
+            self.viewport = Size::new(width as f32, height as f32);
+            self.size = (width, height);
+        }
+        // Gfx 已确认目标尺寸时，即使交换链无需重建，也要把可能漂移的元数据
+        // 同步回来，并要求调用方重绘一次。
+        Ok(rebuilt || metadata_changed)
+    }
+
+    /// 整套重建并发布新的尺寸/图集。失败时保留旧元数据，调用方继续持有 pending。
+    unsafe fn rebuild_gfx_resources(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.gfx.rebuild(self.hwnd, width, height)?;
+        self.gfx
+            .update_atlas(self.text.atlas(), self.text.atlas_size(), true, &[])?;
+        let _ = self.text.take_dirty();
+        self.size = (width, height);
         self.viewport = Size::new(width as f32, height as f32);
-        // 交换链尺寸更新交给 present 前的 rebuild 路径；这里只记尺寸。
-        match self.gfx.resize(width, height) {
+        Ok(())
+    }
+
+    /// 旧 bool 兼容入口，仅供仍以 `bool` 判断的调用点使用。
+    ///
+    /// 新代码应使用 [`Self::try_resize`]；窗口主路径必须能看到 `Err`，不能再
+    /// 把“重建失败”和“尺寸未变”压成同一个 `false`。
+    #[doc(hidden)]
+    pub unsafe fn resize(&mut self, width: u32, height: u32) -> bool {
+        match self.try_resize(width, height) {
             Ok(rebuilt) => rebuilt,
             Err(err) => {
                 eprintln!("[y901] swapchain resize failed: {err}");
@@ -1832,36 +1871,12 @@ impl y901_runtime::gfx::RenderBackend for D3dBackend {
 
     fn rebuild(&mut self, width: u32, height: u32) -> Result<(), String> {
         // SAFETY: hwnd 由 create 时保存，仍然有效（调用方负责窗口生命周期）。
-        unsafe { self.gfx.rebuild(self.hwnd, width, height) }?;
-        self.size = (width, height);
-        self.viewport = Size::new(width as f32, height as f32);
-        // 图集纹理随设备一起丢失：必须全量重传，否则后续 present 采样空纹理 → 整屏缺字。
-        // SAFETY: 同上；reset=true 表示整张重传。
-        unsafe {
-            self.gfx
-                .update_atlas(self.text.atlas(), self.text.atlas_size(), true, &[])
-        }
-        .map_err(|err| format!("rebuild 后图集重传失败: {err}"))?;
-        // 全量重传已经覆盖当前图集内容；清掉 pending dirty，避免下一次 present
-        // 再把同一张图集完整上传一遍。
-        let _ = self.text.take_dirty();
-        Ok(())
+        unsafe { self.rebuild_gfx_resources(width, height) }
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         // SAFETY: 同 rebuild；尺寸来自当前客户区。
-        let rebuilt = unsafe { D3dBackend::resize(self, width, height) };
-        if !rebuilt && self.size != (width, height) {
-            // **区分 false 的两种含义**：
-            // `D3dBackend::resize` 返回 `false` 时，**尺寸没变**与**重建失败**都是 false ——
-            // 它的签名无法区分这两种情况。
-            // 这里用"尺寸是否真的变了"做一次**外部判断**：
-            // 尺寸没变 → false 是正常的"无需重建"；
-            // 尺寸变了却仍 false → 重建失败，必须可见。
-            eprintln!("[y901] D3dBackend::resize 失败：尺寸已变为 {width}x{height} 但交换链未重建");
-        }
-        self.size = (width, height);
-        Ok(())
+        unsafe { self.try_resize(width, height) }.map(|_| ())
     }
 
     fn present(&mut self, frame: &y901_runtime::gfx::Frame) -> Result<(), String> {
@@ -2861,7 +2876,7 @@ mod rebuild_atlas_tests {
 
 #[cfg(test)]
 mod rebuild_source_tests {
-    /// 结构测试：`rebuild` 方法体里必须调用 `update_atlas`。
+    /// 结构测试：`rebuild` 必须委托给会全量重传图集的统一重建路径。
     ///
     /// 为什么不是行为测试：真实 rebuild 需要 GPU 设备，CI/无显卡环境跑不了。
     /// 这条测试是"误删防线"：有人删掉重传逻辑时它会红。
@@ -2869,21 +2884,28 @@ mod rebuild_source_tests {
     #[test]
     fn rebuild_calls_update_atlas() {
         let src = include_str!("mod.rs");
-        let start = src.find("fn rebuild(&mut self").expect("rebuild 方法存在");
-        // 方法体到下一个同级方法（4 空格缩进的 `fn `）为止
-        let rest = &src[start..];
-        let end = rest[1..]
-            .find("\n    fn ")
-            .map(|i| i + 1)
-            .unwrap_or(rest.len());
-        let body = &rest[..end];
+        let body_of = |header: &str| -> &str {
+            let start = src.find(header).expect("目标方法存在");
+            let rest = &src[start..];
+            let end = rest[1..]
+                .find("\n    fn ")
+                .map(|i| i + 1)
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let body = body_of("fn rebuild(&mut self");
         assert!(
-            body.contains("update_atlas"),
-            "rebuild 必须重传图集，否则设备重建后整屏缺字：\n{body}"
+            body.contains("rebuild_gfx_resources"),
+            "rebuild 必须走统一重建路径，body:\n{body}"
+        );
+        let helper = body_of("unsafe fn rebuild_gfx_resources");
+        assert!(
+            helper.contains("update_atlas"),
+            "统一重建路径必须重传图集，否则设备重建后整屏缺字：\n{helper}"
         );
         assert!(
-            body.contains("true"),
-            "重传时必须 reset=true（全量重传），body:\n{body}"
+            helper.contains("true"),
+            "重传时必须 reset=true（全量重传），body:\n{helper}"
         );
     }
 }

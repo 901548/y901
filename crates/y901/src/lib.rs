@@ -127,12 +127,19 @@ pub use y901_shell::create_runtime_on;
 /// 引用它会让 `y901` 自己发不出去（实测报 `unresolved import crates::widgets::prelude`）。
 /// 逐项列只用各版本都有的根 re-export，更稳。
 pub mod prelude {
-    pub use crate::runtime::{Host, Options, PlatformRuntime};
-    pub use crate::ui::{Color, Constraints, Pos, Rect, Size, TextStyle, UiEvent, UiTree, Widget};
+    pub use crate::runtime::{
+        Host, Options, PlatformRuntime, WindowAttributes, WindowPosition, WindowSize,
+    };
+    pub use crate::ui::{
+        CancelToken, Color, Constraints, Pos, Rect, Size, TextStyle, Timer, UiEvent, UiTask,
+        UiTree, Widget,
+    };
     pub use crate::widgets::{
-        Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, Form, FormField,
-        Image, ProgressBar, RadioGroup, ScrollView, Slider, Spinner, Switch, Table, Tabs, TextArea,
-        TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
+        Accordion, AccordionMode, AccordionSection, Badge, Button, Checkbox, ComboBox,
+        CommandPalette, Date, DatePicker, Form, FormField, Image, ProgressBar, RadioGroup,
+        ScrollView, Slider, Spinner, StatusBar, StatusBarItem, StatusBarSide, Switch, Table, Tabs,
+        TextArea, TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip,
+        VerticalList,
     };
 }
 
@@ -167,6 +174,14 @@ mod tests {
         let _ = DatePicker::new("prelude.date").value(Date::new(2026, 12, 8));
         let _ = Table::new("prelude.table").column(y901_widgets::TableColumn::flex("名称"));
         let _ = ToastQueue::new("prelude.toasts");
+        let _ = StatusBar::new("prelude.status")
+            .left(StatusBarItem::new("就绪"))
+            .right("UTF-8");
+        let _ = Accordion::new(
+            "prelude.accordion",
+            vec![AccordionSection::with_content("帮助", "键盘与焦点")],
+        )
+        .mode(AccordionMode::Multiple);
     }
 
     /// **模块别名必须指向同一个 crate**：`y901::ui` 与 `y901_ui` 是同一套类型。

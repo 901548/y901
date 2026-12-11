@@ -305,6 +305,8 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "image" => Role::Image,
         "alert" => Role::Alert,
         "form_field" => Role::Group,
+        "group" => Role::Group,
+        "status" => Role::Status,
         // 语义色槽位（`Role` 被复用为主题键）不应出现在语义树里；落到 Unknown。
         _ => Role::Unknown,
     }
@@ -377,18 +379,38 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     if sem.invalid == Some(true) {
         node.set_invalid(accesskit::Invalid::True);
     }
-    // 值：有 value 才设，避免把空串当成"值就是空"（读屏器会念"空"）。
+    // 值：有 value 才设；但可编辑文本控件即使为空也必须导出空串。
+    //
+    // AccessKit 的 Windows UIA 适配器只在 node.value() 为 Some 时暴露
+    // ValuePattern。空 TextInput 若完全不设 value，UIA 会认为它不支持
+    // ValuePattern，读屏器既读不到"当前为空"，自动化也无法在清空后继续读值。
+    // 静态文本（Label）仍保持"空值 = 没有值"，避免读屏器念出无意义的"空"。
     //
     // `sensitive` 是**所有无障碍出口共用的最后一道脱敏**：控件自己可能已经
     // 打码，但自定义控件未必。AccessKit 是 Windows/Linux 的默认通道，若这里
     // 直接写原文，UIA / AT-SPI 仍会把密码/令牌读出去。范围值只保留 min/max/step
     // （结构与可操作性需要），当前值一律不给数字，改给固定占位文本。
-    if !sem.value.is_empty() {
+    let text_value_role = matches!(
+        node.role(),
+        Role::TextInput
+            | Role::MultilineTextInput
+            | Role::PasswordInput
+            | Role::ComboBox
+            | Role::EditableComboBox
+    );
+    if !sem.value.is_empty() || text_value_role {
         if sem.sensitive {
-            node.set_value(SENSITIVE_VALUE_PLACEHOLDER.to_string());
+            // 空密码框导出空串而不是占位符；占位符表示"有值但已脱敏"。
+            if sem.value.is_empty() {
+                node.set_value(String::new());
+            } else {
+                node.set_value(SENSITIVE_VALUE_PLACEHOLDER.to_string());
+            }
         } else {
-            if let Ok(numeric) = sem.value.trim().parse::<f64>() {
-                node.set_numeric_value(numeric);
+            if !sem.value.is_empty() {
+                if let Ok(numeric) = sem.value.trim().parse::<f64>() {
+                    node.set_numeric_value(numeric);
+                }
             }
             node.set_value(sem.value.clone());
         }
@@ -659,6 +681,8 @@ mod tests {
         assert_eq!(map_role(UiRole("grid")), Role::Grid);
         assert_eq!(map_role(UiRole("column_header")), Role::ColumnHeader);
         assert_eq!(map_role(UiRole("form_field")), Role::Group);
+        assert_eq!(map_role(UiRole::GROUP), Role::Group);
+        assert_eq!(map_role(UiRole::STATUS), Role::Status);
     }
 
     #[test]
@@ -1458,5 +1482,62 @@ mod tests {
             .expect("滑杆");
         assert_eq!(slider.value(), Some("0.5"));
         assert_eq!(slider.numeric_value(), Some(0.5));
+    }
+
+    #[test]
+    fn empty_text_input_still_exposes_an_empty_value() {
+        let mut root = node("root", "window");
+        let mut input = node("input", "text_input");
+        input.semantics = input.semantics.exposed(true).label("备注");
+        root.children.push(input);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let input = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("input"))
+            .map(|(_, n)| n)
+            .expect("空文本框节点");
+        assert_eq!(
+            input.value(),
+            Some(""),
+            "空 TextInput 必须保留 ValuePattern"
+        );
+        assert_eq!(input.numeric_value(), None);
+    }
+
+    #[test]
+    fn empty_static_label_does_not_expose_a_value() {
+        let mut root = node("root", "window");
+        let mut label = node("label", "text");
+        label.semantics = label.semantics.exposed(true).label("说明");
+        root.children.push(label);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let label = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("label"))
+            .map(|(_, n)| n)
+            .expect("静态文本节点");
+        assert_eq!(label.value(), None, "静态文本的空值不应伪装成可编辑值");
+    }
+
+    #[test]
+    fn empty_sensitive_input_does_not_expose_the_mask_placeholder() {
+        let mut root = node("root", "window");
+        let mut input = node("pw", "text_input");
+        input.semantics = input.semantics.exposed(true).sensitive(true);
+        root.children.push(input);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let input = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("pw"))
+            .map(|(_, n)| n)
+            .expect("空密码框节点");
+        assert_eq!(input.value(), Some(""));
+        assert!(!format!("{update:?}").contains(SENSITIVE_VALUE_PLACEHOLDER));
     }
 }

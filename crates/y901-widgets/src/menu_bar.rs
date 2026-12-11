@@ -71,6 +71,11 @@ pub struct MenuBar {
     opened: Option<usize>,
     /// `opened` 对应 `Menu` 的打开态共享单元；析构也会写成 `false`。
     opened_state: Option<Rc<Cell<bool>>>,
+    /// 左键按在哪个标题上；松开时必须命中同一标题才开菜单。
+    ///
+    /// 没有这一项时，`MouseUp` 单独到达也会打开菜单，从别处拖进标题栏松手
+    /// 也会被误当成点击。右键/中键则完全不应进入菜单打开路径。
+    pressed_title: Option<usize>,
     scale: f32,
 }
 
@@ -87,6 +92,7 @@ impl MenuBar {
             active: None,
             opened: None,
             opened_state: None,
+            pressed_title: None,
             scale: 1.0,
         }
     }
@@ -132,7 +138,7 @@ impl MenuBar {
     ///
     /// 返回：`true` = 确实清掉了（需要重绘）。
     pub fn clear_open_state(&mut self) -> bool {
-        if self.opened.is_none() && self.active.is_none() {
+        if self.opened.is_none() && self.opened_state.is_none() && self.active.is_none() {
             return false;
         }
         self.opened = None;
@@ -183,15 +189,58 @@ impl MenuBar {
             .position(|r| pos.x >= r.x && pos.x < r.right())
     }
 
-    fn open_menu(&mut self, ctx: &mut EventCtx, index: usize) {
+    fn popup_id(&self, index: usize) -> String {
+        format!("{}.menu{index}", self.id)
+    }
+
+    /// 打开态共享单元是否仍报告该浮层存活。
+    fn opened_is_alive(&self) -> bool {
+        self.opened_state.as_ref().is_some_and(|state| state.get())
+    }
+
+    /// 清理已经由外部关闭的浮层状态；返回是否改变了绘制/语义状态。
+    fn reconcile_opened(&mut self) -> bool {
+        if self.opened.is_some() && !self.opened_is_alive() {
+            self.opened = None;
+            self.opened_state = None;
+            return true;
+        }
+        false
+    }
+
+    /// 关闭当前打开的浮层（如果有），并同步清掉菜单栏自己的状态。
+    fn close_opened_popup(&mut self, ctx: &mut EventCtx) {
+        if let Some(index) = self.opened {
+            if self.opened_is_alive() {
+                ctx.request_close_popup(self.popup_id(index));
+            }
+        }
+        self.opened = None;
+        self.opened_state = None;
+    }
+
+    /// 打开菜单；同一标题已打开时幂等，切换标题时先关闭旧浮层。
+    ///
+    /// 返回 `true` 表示菜单栏视觉状态需要重绘。
+    fn open_menu(&mut self, ctx: &mut EventCtx, index: usize) -> bool {
         let Some(entry) = self.entries.get(index) else {
-            return;
+            return false;
         };
-        let menu_id = format!("{}.menu{index}", self.id);
+        if self.opened == Some(index) && self.opened_is_alive() {
+            self.active = Some(index);
+            return false;
+        }
+        let menu_id = self.popup_id(index);
         let items = entry.items.clone();
         let action = entry.action.clone();
         let title = entry.title.clone();
         let anchor = self.title_rects().get(index).copied().unwrap_or(self.rect);
+        // `UiTree` 按 id 拒绝重复 popup。若不先关闭旧菜单，切换标题会留下
+        // 旧浮层；重复打开同一标题则新 watcher 会被丢弃并在 drop 时写成
+        // false，导致菜单栏再也无法跟踪真正存活的旧浮层。
+        if self.opened.is_some() {
+            self.close_opened_popup(ctx);
+        }
         let opened_state = Rc::new(Cell::new(true));
         let watch = opened_state.clone();
         ctx.request_popup(
@@ -210,6 +259,7 @@ impl MenuBar {
         self.opened = Some(index);
         self.opened_state = Some(opened_state);
         self.active = Some(index);
+        true
     }
 }
 
@@ -259,11 +309,16 @@ impl Widget for MenuBar {
         self.rect = rect;
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed_title = None;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
-        match event {
+        let reconciled = self.reconcile_opened();
+        let result = match event {
             UiEvent::MouseMove { pos } => {
                 let was = self.hovered;
                 self.hovered = self.title_at(*pos);
@@ -273,51 +328,85 @@ impl Widget for MenuBar {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { pos, .. } => {
+            UiEvent::MouseDown { pos, button, .. } => {
+                if *button != y901_ui::MouseButton::Left {
+                    self.pressed_title = None;
+                    return EventResult::Ignored;
+                }
                 if let Some(index) = self.title_at(*pos) {
                     ctx.request_focus(self.id.clone());
-                    self.open_menu(ctx, index);
-                    return EventResult::Redraw;
+                    self.pressed_title = Some(index);
+                    EventResult::Handled
+                } else {
+                    self.pressed_title = None;
+                    if self.clear_open_state() {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
                 }
-                // 点在标题之外：浮层多半已经被框架关掉了，标题高亮要跟着清
-                if self.clear_open_state() {
-                    return EventResult::Redraw;
+            }
+            UiEvent::MouseUp { pos, button, .. } => {
+                if *button != y901_ui::MouseButton::Left {
+                    self.pressed_title = None;
+                    return EventResult::Ignored;
                 }
-                EventResult::Ignored
+                let pressed = self.pressed_title.take();
+                if let Some(index) = pressed.filter(|index| self.title_at(*pos) == Some(*index)) {
+                    ctx.request_focus(self.id.clone());
+                    if self.open_menu(ctx, index) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    }
+                } else if self.clear_open_state() {
+                    // 点在标题之外，或按下/抬起不在同一标题：清掉按下态。
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
             }
             UiEvent::Focus(true) => {
                 if self.opened.is_some() {
-                    let still_open = self
-                        .opened_state
-                        .as_ref()
-                        .map(|state| state.get())
-                        .unwrap_or(false);
-                    if !still_open {
+                    if self.opened_is_alive() {
+                        // 浮层还活着时不要在这里发关闭请求：切换到另一个菜单
+                        // 会在旧浮层归还焦点后、新浮层真正挂载前经过此处。
+                        // 让 active 与 opened 对齐；若外部强行把焦点留在菜单栏
+                        // 并继续按键，下面的键盘分支会先收起浮层再处理按键。
+                        self.active = self.opened;
+                        EventResult::Ignored
+                    } else {
                         // 浮层已关闭，焦点被框架还给菜单栏：清"按下"态，
                         // 但保留 active，让键盘用户继续从原标题左右移动。
                         self.opened = None;
                         self.opened_state = None;
-                        return EventResult::Redraw;
+                        EventResult::Redraw
                     }
-                    return EventResult::Ignored;
-                }
-                if self.active.is_none() {
+                } else if self.active.is_none() {
                     self.active = Some(0);
-                    return EventResult::Redraw;
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
                 }
-                EventResult::Ignored
             }
             UiEvent::Focus(false) => {
                 // 打开菜单时焦点会移入浮层。此时不能清 `active`/`opened`，
                 // 否则菜单栏的按下态与当前标题会立即丢失。
+                self.pressed_title = None;
                 if self.opened.is_none() {
                     self.active = None;
-                    return EventResult::Redraw;
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
                 }
-                EventResult::Ignored
             }
             UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => {
                 let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                // 菜单栏自己拿到按键而浮层仍存活，说明焦点被外部强行移回。
+                // 先关掉浮层，避免两个控件同时解释同一串左右/回车。
+                if self.opened_is_alive() {
+                    self.close_opened_popup(ctx);
+                }
                 let n = self.entries.len();
                 if n == 0 {
                     return EventResult::Ignored;
@@ -341,23 +430,30 @@ impl Widget for MenuBar {
                         EventResult::Redraw
                     }
                     Key::Escape => {
+                        self.close_opened_popup(ctx);
                         self.active = None;
-                        self.opened = None;
                         EventResult::Redraw
                     }
                     _ => EventResult::Ignored,
                 }
             }
             UiEvent::Action { name, args } if name == "open" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.entries.len() {
+                let Some(index) = crate::action_arg_index(args, self.entries.len()) else {
                     return EventResult::Ignored;
-                }
+                };
                 ctx.request_focus(self.id.clone());
-                self.open_menu(ctx, index as usize);
-                EventResult::Redraw
+                if self.open_menu(ctx, index) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
             }
             _ => EventResult::Ignored,
+        };
+        if reconciled && !result.is_handled() {
+            EventResult::Redraw
+        } else {
+            result
         }
     }
 
@@ -553,8 +649,14 @@ mod tests {
         let mut tree = UiTree::new(Box::new(bar()));
         tree.layout(Size::new(400.0, 300.0), &Metrics);
         let r = tree.rect_of("bar").expect("bar 已布局");
+        let pos = Pos::new(r.x + 10.0, r.y + 10.0);
+        let _ = tree.dispatch(&UiEvent::MouseDown {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
+        });
         let _ = tree.dispatch(&UiEvent::MouseUp {
-            pos: Pos::new(r.x + 10.0, r.y + 10.0),
+            pos,
             button: y901_ui::MouseButton::Left,
             modifiers: Default::default(),
         });
@@ -563,6 +665,97 @@ mod tests {
             tree.popup_rect("bar.menu0").is_some(),
             "浮层 id 应是 bar.menu0"
         );
+    }
+
+    #[test]
+    fn only_left_press_and_release_on_the_same_title_opens_a_menu() {
+        let mut tree = UiTree::new(Box::new(bar()));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let r = tree.rect_of("bar").expect("bar 已布局");
+        let first = Pos::new(r.x + 10.0, r.y + 10.0);
+        let second = Pos::new(r.x + 80.0, r.y + 10.0);
+
+        for button in [y901_ui::MouseButton::Right, y901_ui::MouseButton::Middle] {
+            let _ = tree.dispatch(&UiEvent::MouseDown {
+                pos: first,
+                button,
+                modifiers: Default::default(),
+            });
+            let _ = tree.dispatch(&UiEvent::MouseUp {
+                pos: first,
+                button,
+                modifiers: Default::default(),
+            });
+            assert!(!tree.has_popup(), "{button:?} 不应打开菜单");
+        }
+
+        let _ = tree.dispatch(&UiEvent::MouseDown {
+            pos: first,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        let _ = tree.dispatch(&UiEvent::MouseUp {
+            pos: second,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        assert!(!tree.has_popup(), "按下/抬起不在同一标题时不应打开菜单");
+    }
+
+    #[test]
+    fn opening_another_title_replaces_the_existing_popup() {
+        let mut tree = UiTree::new(Box::new(bar()));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let open = |index: usize| UiEvent::Action {
+            name: "open".to_string(),
+            args: y901_ui::Json::obj().set("index", index),
+        };
+
+        assert_eq!(tree.dispatch_to("bar", &open(0)), EventResult::Redraw);
+        assert_eq!(tree.popups().len(), 1);
+        assert!(tree.popup_rect("bar.menu0").is_some());
+
+        assert_eq!(tree.dispatch_to("bar", &open(1)), EventResult::Redraw);
+        assert_eq!(tree.popups().len(), 1, "切换菜单不得叠加浮层");
+        assert!(tree.popup_rect("bar.menu0").is_none());
+        assert!(tree.popup_rect("bar.menu1").is_some());
+    }
+
+    #[test]
+    fn escape_on_the_bar_closes_the_real_popup() {
+        let mut tree = UiTree::new(Box::new(bar()));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let _ = tree.dispatch_to(
+            "bar",
+            &UiEvent::Action {
+                name: "open".to_string(),
+                args: y901_ui::Json::obj().set("index", 1),
+            },
+        );
+        assert!(tree.popup_rect("bar.menu1").is_some());
+
+        let _ = tree.dispatch_to(
+            "bar",
+            &UiEvent::Key {
+                key: Key::Escape,
+                modifiers: y901_ui::Modifiers::default(),
+            },
+        );
+        assert!(!tree.has_popup(), "菜单栏收到 Esc 必须关闭真实浮层");
+    }
+
+    #[test]
+    fn open_action_rejects_non_integer_indices() {
+        let mut tree = UiTree::new(Box::new(bar()));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        for index in [f64::NAN, f64::INFINITY, 0.5, 1.9, -1.0, 3.0] {
+            let event = UiEvent::Action {
+                name: "open".to_string(),
+                args: y901_ui::Json::obj().set("index", index),
+            };
+            let _ = tree.dispatch_to("bar", &event);
+            assert!(!tree.has_popup(), "非法索引 {index} 不得打开菜单");
+        }
     }
 
     #[test]

@@ -50,6 +50,8 @@ pub mod signal;
 pub mod state;
 pub mod text;
 pub mod theme;
+/// 一次性 UI 任务、相对定时器与取消令牌。
+pub mod timer;
 pub mod tree;
 pub mod widget;
 /// 折行（按可用宽度把一段文字切成多行）。
@@ -69,15 +71,17 @@ pub use query::{run as query_nodes, Query};
 pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
 pub use theme::{State, Style, Theme};
+pub use timer::{CancelToken, Timer, UiTask};
 pub use tree::{
-    hash_semantics, DirtyRegion, FocusError, NativePopupLayer, NativePopupStack,
+    hash_semantics, DebugInspectNode, DirtyRegion, FocusError, NativePopupLayer, NativePopupStack,
     NativePopupSurface, NodeInfo, PopupFocusOwner, PopupHosting, PopupImeAnchor, PopupPointerOwner,
-    UiTree,
+    UiTree, DEBUG_INSPECT_MAX_NODES,
 };
 pub use widget::MountCtx;
 pub use widget::{
     ink_margin_for, ActionSpec, Align, Axis, Axis2, Constraints, Cursor, Dimension, EventCtx,
     FlexItem, InputKind, Justify, LiveRegion, RenderCtx, Role, Semantics, ShapedLineMetrics,
-    TextCaret, TextDirection, TextMetrics, Widget, AA_SAMPLES, GRADIENT_STEPS,
+    TextCaret, TextDirection, TextMetrics, Widget, AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW,
+    GRADIENT_STEPS,
 };
 pub use wrap::{wrap, WrappedLine};

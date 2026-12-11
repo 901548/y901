@@ -8,11 +8,13 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use y901_render::{soft::SoftBackend, GpuCanvas};
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{EventSource, FontConfig, Host, Presenter, RawEvent, Waker};
+use y901_runtime::{WindowAttributes, WindowSize};
 use y901_ui::theme::Theme;
 use y901_ui::tree::{NativePopupLayer, NativePopupStack, MAX_NATIVE_POPUP_LAYERS};
 use y901_ui::{
@@ -22,8 +24,8 @@ use y901_ui::{
 
 use crate::conn::Connection;
 use crate::encode::{
-    encode_create_gc, encode_create_window, encode_map_window, CreateWindowArgs, GcMask, ValueMask,
-    WindowClass,
+    encode_change_property, encode_configure_window, encode_create_gc, encode_create_window,
+    encode_map_window, ConfigureMask, CreateWindowArgs, GcMask, PropMode, ValueMask, WindowClass,
 };
 use crate::gpu::X11GpuBackend;
 use crate::ime::{ImeClient, KeyOutcome};
@@ -62,6 +64,71 @@ enum ImeTarget {
     Main,
     Popup(String),
     Unavailable,
+}
+
+/// 判定 IME 事件是否属于当前焦点事实源的身份。
+///
+/// X11 的 IBus 连接没有明确的 XID 级 focus object；同一个 InputContext 会在
+/// 多个控件之间复用。因此除了 owner（主窗口/哪个原生弹层）外，还要把框架
+/// 焦点 id 纳入身份，才能在同一批事件中识别“焦点切换后的迟到 Commit”。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImeFocusIdentity {
+    focus: Option<String>,
+    owner: PopupFocusOwner,
+}
+
+/// X11 IME 事件的单调世代。
+///
+/// 初始值为 1，避免 `RawEvent::Ime` 的 0（无版本）语义。身份第一次被观测时
+/// 只建立基线，真正的焦点/owner 变化才推进世代。
+#[derive(Debug)]
+struct ImeEpochState {
+    current: u64,
+    observed: Option<ImeFocusIdentity>,
+}
+
+impl ImeEpochState {
+    fn new() -> Self {
+        Self {
+            current: 1,
+            observed: None,
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.current
+    }
+
+    fn advance(&mut self) -> u64 {
+        self.current = self.current.wrapping_add(1).max(1);
+        self.current
+    }
+
+    /// 观察一帧事件后的焦点身份；返回是否发生了真实变化。
+    fn observe(&mut self, identity: ImeFocusIdentity) -> bool {
+        match &self.observed {
+            Some(previous) if previous == &identity => false,
+            Some(_) => {
+                self.observed = Some(identity);
+                self.advance();
+                true
+            }
+            None => {
+                self.observed = Some(identity);
+                false
+            }
+        }
+    }
+
+    fn accepts(&self, epoch: u64, terminated: bool) -> bool {
+        !terminated && epoch == self.current
+    }
+}
+
+/// `after_frame` 的帧边界观察：idle/动画/命令可能已改变聚焦控件，但没有
+/// 新的平台事件可供 `after_event` 捕获。返回 `true` 表示身份已变化。
+fn observe_ime_focus_after_frame(state: &mut ImeEpochState, identity: ImeFocusIdentity) -> bool {
+    state.observe(identity)
 }
 
 /// 指针事件的物理来源。弹层来源带 generation，旧表面同号新表面不能复用路由。
@@ -473,6 +540,56 @@ fn native_popup_frame_for(tree: &mut UiTree) -> NativePopupFrame {
     }
 }
 
+/// 供 `after_event` 建立 IME 世代身份的快照。
+///
+/// `native_popup_stack` 的失败闭合（`None`）按主窗口处理；否则这里会把一个
+/// 无法托管的弹层误判成 owner 变化，造成不必要的 Reset。真正的原生 owner
+/// 只在树发布了合法栈时才会出现在快照里。
+fn ime_focus_identity(tree: &mut UiTree) -> ImeFocusIdentity {
+    let focus = tree.focus().map(str::to_owned);
+    let owner = tree
+        .native_popup_stack()
+        .map(|stack| stack.focus_owner)
+        .unwrap_or(PopupFocusOwner::Main);
+    ImeFocusIdentity { focus, owner }
+}
+
+/// 已请求、但尚未被 `ConfigureNotify` 确认的客户区尺寸。
+///
+/// `floor_sequence` 是发出几何请求时的 X11 序列号。请求前排队的事件序列号
+/// 一定早于它；只有序列号不早于该栅栏的 `ConfigureNotify` 才能证明服务器/WM
+/// 已经处理过这次请求，即使最终尺寸被夹取或忽略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingClientSize {
+    target: (u16, u16),
+    floor_sequence: u16,
+}
+
+/// 记录一次**可能已部分下发**的属性更新失败。
+///
+/// X11 请求没有事务边界：属性写入和几何请求可能一前一后分别被服务器接受。
+/// 失败后不能再假设旧属性仍完整、也不能继续基于旧尺寸做下一次夹取。这里保留
+/// 最近一次**尝试**的快照，并明确标记其不确定性；若几何请求已尝试发出，则
+/// pending 目标也切到这次请求，避免后续增量更新退回更旧的 `width/height`。
+fn record_window_attribute_apply_failure(
+    attributes: &mut WindowAttributes,
+    attributes_unknown: &mut bool,
+    owner_origin: &mut Option<(i16, i16)>,
+    pending_client_size: &mut Option<PendingClientSize>,
+    attempted_attributes: WindowAttributes,
+    attempted_size: Option<((u16, u16), u16)>,
+) {
+    *attributes = attempted_attributes;
+    *attributes_unknown = true;
+    *owner_origin = None;
+    if let Some((target, floor_sequence)) = attempted_size {
+        *pending_client_size = Some(PendingClientSize {
+            target,
+            floor_sequence,
+        });
+    }
+}
+
 /// 一个已创建并显示的 X11 窗口。
 pub struct X11Window {
     conn: Connection,
@@ -488,6 +605,12 @@ pub struct X11Window {
     gc: u32,
     width: u16,
     height: u16,
+    /// 已经发给 X server、但尚未由 `ConfigureNotify` 确认的客户区尺寸。
+    ///
+    /// 连续属性更新必须基于这个尺寸夹取；直接读 `width/height` 会把刚请求的
+    /// 新尺寸当成旧状态，例如先提高 min_size、立刻 clear_min_size 会把窗口
+    /// 又改回更新前的大小。真实渲染/视口仍只使用已确认的 `width/height`。
+    pending_client_size: Option<PendingClientSize>,
     depth: u8,
     keymap: Keymap,
     /// `WM_PROTOCOLS` 原子：只有它承载的 ClientMessage 才允许触发关窗。
@@ -502,6 +625,12 @@ pub struct X11Window {
     /// 允许应用否决一个已经不可能继续渲染的窗口。由
     /// [`WindowBackend::take_forced_close`] 一次性取走。
     forced_close: bool,
+    /// 后端已经不可恢复地终止。
+    ///
+    /// 与 `forced_close` 分开：后者是交给 runtime 的**一次性通知位**，取走后
+    /// 必须清零；终止态本身不能随取走而消失，否则后续属性更新/聚焦会再次
+    /// 触碰已销毁的 XID 或断开的连接。
+    terminated: bool,
     /// MIT-SHM：有则走共享内存，没有则回退到分块 PutImage
     shm: Option<ShmState>,
     /// 预创建的光标形状（`None` = 服务器没有 cursor 字体，保持默认）
@@ -525,6 +654,9 @@ pub struct X11Window {
     gpu_last_batches: u32,
     /// 上屏用的像素暂存（`Present` 要 `&mut self`，不能同时借用 `soft`）。
     frame: Vec<u8>,
+    /// 当前帧的 Inspector overlay；仅桌面调试构建保存，主树渲染之后绘制。
+    #[cfg(feature = "desktop-debug")]
+    inspector_overlay: Option<y901_runtime::inspector::InspectorOverlay>,
     /// **分阶段统计收集器**（`Y901_RENDER_STATS` 开启且本帧有渲染时才有值）。
     ///
     /// 规则（开关、复用、取走语义、CPU 后端没有的量写 0）都在
@@ -550,6 +682,8 @@ pub struct X11Window {
     popup_ime_isolated: bool,
     /// 当前正在接收按键/候选/事件的上下文。
     active_ime_target: ImeTarget,
+    /// IME 事件世代；焦点控件或 native owner 变化时推进。
+    ime_epoch: ImeEpochState,
     /// 最近一次鼠标事件的位置；`after_frame` 据此向 `UiTree` 查询系统光标。
     ///
     /// 不在消费后清空：控件/布局可能在指针静止时变化，下一帧仍需重新判定光标。
@@ -630,6 +764,24 @@ pub struct X11Window {
     rescale: Option<RescaleFactory>,
     /// 当前生效的缩放比（用于判断"是否真的变了"）。
     dpi_scale: f32,
+    /// 最近一次运行期缩放在 X server 确认阶段失败的原因。
+    ///
+    /// 失败时本地继续使用旧缩放；下一次轮询会重试，因此这里保留诊断而不停止跟随。
+    scale_error: Option<String>,
+    /// 配置请求已发出但连接无法确认结果；此时本地与服务器状态可能分叉。
+    ///
+    /// 置位后后端会请求强制关闭，绝不再用旧的本地尺寸继续渲染。
+    state_uncertain: bool,
+    /// 测试注入：只替换本次 ConfigureWindow 的目标 XID，回滚仍使用真实窗口。
+    #[cfg(test)]
+    scale_configure_wid_override: Option<u32>,
+    /// 当前累积窗口属性；运行期更新以增量合并。
+    window_attributes: WindowAttributes,
+    /// 最近一次属性更新可能只被 X server 部分接受，快照不能当作精确状态。
+    ///
+    /// 下一次更新会继续基于最近一次请求全量重写 `WM_NORMAL_HINTS`；该标记
+    /// 只用于禁止把旧快照当成“已经确认”。成功完成一次属性应用后清除。
+    window_attributes_unknown: bool,
     /// 用同一套字体/DPI 配方创建弹层软光栅器（由 runtime 注入）。
     soft_factory: Option<SoftFactory>,
     /// 当前原生弹层表面表，从底到顶。
@@ -1013,13 +1165,15 @@ pub fn read_xft_dpi(conn: &mut crate::conn::Connection, root: u32) -> Option<f32
         .flatten()
 }
 
-/// XSettings 里与缩放相关的两项原始值（整数语义由 [`parse_xsettings`] 负责换算）。
+/// XSettings 里与缩放/交互偏好相关的原始值（整数语义由 [`parse_xsettings`] 负责换算）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct XSettingsValues {
     /// `Xft/DPI`，单位是 **DPI**（协议里存的是 `dpi × 1024`，这里已除回）。
     pub xft_dpi: Option<f32>,
     /// `Gdk/WindowScalingFactor`（GNOME 的整数缩放档：1 / 2 / 3）。
     pub scaling_factor: Option<f32>,
+    /// `Net/DoubleClickTime`（毫秒；0 或异常值视为未配置）。
+    pub double_click_time_ms: Option<u32>,
 }
 
 impl XSettingsValues {
@@ -1044,6 +1198,13 @@ impl XSettingsValues {
             (None, None) => None,
         }
     }
+
+    /// 双击判定间隔；`0` 与异常大值回退为 `None`。
+    pub fn double_click_window(&self) -> Option<Duration> {
+        self.double_click_time_ms
+            .filter(|ms| (1..=10_000).contains(ms))
+            .map(|ms| Duration::from_millis(ms as u64))
+    }
 }
 
 /// 解析 XSettings 的 `_XSETTINGS_SETTINGS` 二进制块（freedesktop 规范）。
@@ -1065,7 +1226,7 @@ impl XSettingsValues {
 ///
 /// 返回 `None` 表示"整块不可解析"（字节序不对 / 截断 / 头部不完整）。
 /// 单个条目的类型不认识时**跳过该条目**而不是整块失败 —— 桌面可能加新键，
-/// 我们只关心 `Xft/DPI` 与 `Gdk/WindowScalingFactor`。
+/// 我们只消费缩放与双击时间相关的已知键。
 pub fn parse_xsettings(data: &[u8]) -> Option<XSettingsValues> {
     if data.len() < 12 {
         return None;
@@ -1082,6 +1243,7 @@ pub fn parse_xsettings(data: &[u8]) -> Option<XSettingsValues> {
     let mut out = XSettingsValues {
         xft_dpi: None,
         scaling_factor: None,
+        double_click_time_ms: None,
     };
     let mut off = 12usize;
     for _ in 0..n {
@@ -1117,6 +1279,9 @@ pub fn parse_xsettings(data: &[u8]) -> Option<XSettingsValues> {
             b"Gdk/WindowScalingFactor" if kind == 0 => {
                 out.scaling_factor = Some(rd_u32(value_start)? as f32);
             }
+            b"Net/DoubleClickTime" if kind == 0 => {
+                out.double_click_time_ms = Some(rd_u32(value_start)?);
+            }
             _ => {}
         }
     }
@@ -1128,7 +1293,323 @@ fn pad4_len(n: usize) -> usize {
     n.div_ceil(4) * 4
 }
 
-/// 读桌面设置服务（XSettings）里的缩放相关键。
+// ICCCM `XSizeHints.flags`。
+const X_HINT_US_POSITION: u32 = 1 << 0;
+const X_HINT_PPOSITION: u32 = 1 << 2;
+const X_HINT_PMIN_SIZE: u32 = 1 << 4;
+const X_HINT_PMAX_SIZE: u32 = 1 << 5;
+
+/// `_NET_MOVERESIZE_WINDOW` 的 x/y 标志与 source indication。
+const NET_MOVERESIZE_STATIC_GRAVITY: u32 = 10;
+const NET_MOVERESIZE_X: u32 = 1 << 8;
+const NET_MOVERESIZE_Y: u32 = 1 << 9;
+const NET_MOVERESIZE_WIDTH: u32 = 1 << 10;
+const NET_MOVERESIZE_HEIGHT: u32 = 1 << 11;
+const NET_MOVERESIZE_SOURCE_APPLICATION: u32 = 1 << 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PositionTransport {
+    NetMoveResizeWindow,
+    ConfigureWindow,
+}
+
+fn select_position_transport(net_wm_supported: bool) -> PositionTransport {
+    if net_wm_supported {
+        PositionTransport::NetMoveResizeWindow
+    } else {
+        PositionTransport::ConfigureWindow
+    }
+}
+
+/// 编码 `_NET_MOVERESIZE_WINDOW` 的 data[5]。
+///
+/// EWMH 允许把位置和尺寸放在同一条 ClientMessage 中；有 WM 时不要再额外发
+/// 一条 ConfigureWindow，否则 move 与 resize 会被 WM/服务器分别调度，属性
+/// 更新在观察者看来就不是一个几何动作。无 WM 的回退仍由调用方合并成一条
+/// ConfigureWindow。
+fn net_moveresize_data(position: Option<(i16, i16)>, size: Option<(u32, u32)>) -> [u32; 5] {
+    let mut flags = NET_MOVERESIZE_STATIC_GRAVITY | NET_MOVERESIZE_SOURCE_APPLICATION;
+    let (mut x, mut y, mut width, mut height) = (0u32, 0u32, 0u32, 0u32);
+    if let Some((position_x, position_y)) = position {
+        flags |= NET_MOVERESIZE_X | NET_MOVERESIZE_Y;
+        x = position_x as i32 as u32;
+        y = position_y as i32 as u32;
+    }
+    if let Some((size_width, size_height)) = size {
+        flags |= NET_MOVERESIZE_WIDTH | NET_MOVERESIZE_HEIGHT;
+        width = size_width;
+        height = size_height;
+    }
+    [flags, x, y, width, height]
+}
+
+fn supported_atom(data: &[u8], atom: u32) -> bool {
+    data.chunks_exact(4)
+        .any(|entry| u32::from_le_bytes(entry.try_into().expect("4-byte chunk")) == atom)
+}
+
+fn x11_dip_coord(value: i32, scale: f32) -> Result<i32, String> {
+    let physical = (value as f64 * scale as f64).round();
+    if !physical.is_finite() || physical < i32::MIN as f64 || physical > i32::MAX as f64 {
+        return Err(format!(
+            "窗口坐标 {value} DIP 在 scale={scale} 下超出 X11 像素范围"
+        ));
+    }
+    Ok(physical as i32)
+}
+
+fn x11_position_i16(
+    position: y901_runtime::WindowPosition,
+    scale: f32,
+) -> Result<(i16, i16), String> {
+    let x = x11_dip_coord(position.x(), scale)?;
+    let y = x11_dip_coord(position.y(), scale)?;
+    Ok((
+        i16::try_from(x).map_err(|_| format!("窗口 x={x} 超出 X11 i16 坐标范围"))?,
+        i16::try_from(y).map_err(|_| format!("窗口 y={y} 超出 X11 i16 坐标范围"))?,
+    ))
+}
+
+/// DIP 客户区尺寸 → X11 CARD16 物理尺寸；溢出直接报错，绝不静默 clamp。
+pub(crate) fn x11_dip_size(size: WindowSize, scale: f32) -> Result<(u16, u16), String> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!(
+            "窗口尺寸 {}x{} DIP 的缩放比 {scale} 非法（必须是有限正数）",
+            size.width(),
+            size.height()
+        ));
+    }
+    let width = (size.width() as f64 * scale as f64).round();
+    let height = (size.height() as f64 * scale as f64).round();
+    if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+        return Err(format!(
+            "窗口尺寸 {}x{} DIP 在 scale={scale} 下换算出的物理尺寸非法",
+            size.width(),
+            size.height()
+        ));
+    }
+    if width > u16::MAX as f64 || height > u16::MAX as f64 {
+        return Err(format!(
+            "窗口尺寸 {}x{} DIP 在 scale={scale} 下换算为 {width:.0}x{height:.0} 像素，\
+             超过 X11 窗口尺寸上限 {}x{}（u16::MAX）；请减小 DIP 尺寸或缩放比",
+            size.width(),
+            size.height(),
+            u16::MAX,
+            u16::MAX
+        ));
+    }
+    Ok((width as u16, height as u16))
+}
+
+fn constrained_client_size(
+    attributes: WindowAttributes,
+    current_w: u32,
+    current_h: u32,
+    scale: f32,
+) -> Result<(u16, u16), String> {
+    let min = attributes
+        .min_size()
+        .map(|size| x11_dip_size(size, scale))
+        .transpose()?;
+    let max = attributes
+        .max_size()
+        .map(|size| x11_dip_size(size, scale))
+        .transpose()?;
+    let mut width = if current_w == 0 {
+        1
+    } else {
+        u16::try_from(current_w).map_err(|_| {
+            format!(
+                "当前窗口宽度 {current_w} 像素超过 X11 窗口尺寸上限 {}（u16::MAX）",
+                u16::MAX
+            )
+        })?
+    };
+    let mut height = if current_h == 0 {
+        1
+    } else {
+        u16::try_from(current_h).map_err(|_| {
+            format!(
+                "当前窗口高度 {current_h} 像素超过 X11 窗口尺寸上限 {}（u16::MAX）",
+                u16::MAX
+            )
+        })?
+    };
+    if let Some((min_w, min_h)) = min {
+        width = width.max(min_w);
+        height = height.max(min_h);
+    }
+    if let Some((max_w, max_h)) = max {
+        width = width.min(max_w);
+        height = height.min(max_h);
+    }
+    Ok((width, height))
+}
+
+fn scaled_physical_size(current: (u16, u16), ratio: f32) -> Result<(u16, u16), String> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(format!("缩放后尺寸的缩放比 {ratio} 非法（必须是有限正数）"));
+    }
+    let width = (current.0 as f64 * ratio as f64).round();
+    let height = (current.1 as f64 * ratio as f64).round();
+    if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+        return Err(format!(
+            "缩放后的窗口物理尺寸非法：{}x{} × {ratio}",
+            current.0, current.1
+        ));
+    }
+    if width > u16::MAX as f64 || height > u16::MAX as f64 {
+        return Err(format!(
+            "缩放后的窗口物理尺寸 {width:.0}x{height:.0} 超过 X11 上限 {}x{}（u16::MAX）",
+            u16::MAX,
+            u16::MAX
+        ));
+    }
+    Ok((width as u16, height as u16))
+}
+
+/// 只把本事务发出的 ConfigureWindow/ChangeProperty 错误归因给缩放提交。
+///
+/// `sync()` 返回的是“本轮 GetInputFocus 回复之前的所有错误”，其中可能包含
+/// 更早请求的异步错误；这些旧错误必须走普通轮询错误路径，不能回滚缩放。
+fn partition_scale_sync_errors(
+    errors: Vec<crate::conn::X11Error>,
+    floor_sequence: u16,
+) -> (Vec<crate::conn::X11Error>, Vec<crate::conn::X11Error>) {
+    errors.into_iter().partition(|error| {
+        crate::decode::sequence_at_or_after(error.sequence, floor_sequence)
+            && matches!(
+                error.major_opcode,
+                crate::opcode::CONFIGURE_WINDOW | crate::opcode::CHANGE_PROPERTY
+            )
+    })
+}
+
+fn net_wm_supports(conn: &mut Connection, root: u32, atom: u32) -> bool {
+    let Ok(supported) = intern(conn, b"_NET_SUPPORTED") else {
+        return false;
+    };
+    match conn.get_property_all(root, supported, 0, false, 1 << 20) {
+        Ok((32, data)) => supported_atom(&data, atom),
+        _ => false,
+    }
+}
+
+/// 构造 ICCCM `WM_NORMAL_HINTS` / `WM_SIZE_HINTS` 的 18×CARD32 负载。
+fn x11_size_hints_payload(
+    attributes: WindowAttributes,
+    current_w: u32,
+    current_h: u32,
+    scale: f32,
+) -> Result<Vec<u8>, String> {
+    if current_w > u16::MAX as u32 || current_h > u16::MAX as u32 {
+        return Err(format!(
+            "窗口当前尺寸 {current_w}x{current_h} 像素超过 X11 窗口尺寸上限 {}（u16::MAX）",
+            u16::MAX
+        ));
+    }
+    let mut flags = 0u32;
+    let mut x = 0i32;
+    let mut y = 0i32;
+    let mut min = (0u16, 0u16);
+    let mut max = (0u16, 0u16);
+
+    if let Some(position) = attributes.position() {
+        flags |= X_HINT_US_POSITION | X_HINT_PPOSITION;
+        x = x11_dip_coord(position.x(), scale)?;
+        y = x11_dip_coord(position.y(), scale)?;
+    }
+
+    if attributes.resizable() == Some(false) {
+        // ICCCM 没有独立的 resizable 标志；固定当前客户区即可阻止用户缩放。
+        min = (current_w.max(1) as u16, current_h.max(1) as u16);
+        max = min;
+        flags |= X_HINT_PMIN_SIZE | X_HINT_PMAX_SIZE;
+    } else {
+        if let Some(size) = attributes.min_size() {
+            min = x11_dip_size(size, scale)?;
+            flags |= X_HINT_PMIN_SIZE;
+        }
+        if let Some(size) = attributes.max_size() {
+            max = x11_dip_size(size, scale)?;
+            flags |= X_HINT_PMAX_SIZE;
+        }
+    }
+
+    let fields = [
+        flags as i32,
+        x,
+        y,
+        current_w.min(i32::MAX as u32) as i32,
+        current_h.min(i32::MAX as u32) as i32,
+        min.0 as i32,
+        min.1 as i32,
+        max.0 as i32,
+        max.1 as i32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut out = Vec::with_capacity(fields.len() * 4);
+    for field in fields {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn encode_x11_size_hints(
+    conn: &mut Connection,
+    wid: u32,
+    attributes: WindowAttributes,
+    current_w: u32,
+    current_h: u32,
+    scale: f32,
+) -> Result<Option<Vec<u8>>, String> {
+    if attributes.is_empty() {
+        return Ok(None);
+    }
+    let property = intern(conn, b"WM_NORMAL_HINTS")?;
+    let type_atom = intern(conn, b"WM_SIZE_HINTS")?;
+    let payload = x11_size_hints_payload(attributes, current_w, current_h, scale)?;
+    Ok(Some(encode_change_property(
+        wid,
+        property,
+        type_atom,
+        32,
+        PropMode::Replace,
+        &payload,
+    )))
+}
+
+fn send_x11_size_hints(
+    conn: &mut Connection,
+    wid: u32,
+    attributes: WindowAttributes,
+    current_w: u32,
+    current_h: u32,
+    scale: f32,
+) -> Result<(), String> {
+    if let Some(packet) = encode_x11_size_hints(conn, wid, attributes, current_w, current_h, scale)?
+    {
+        conn.send(&packet)?;
+    }
+    Ok(())
+}
+
+fn x11_startup_position(attributes: WindowAttributes, scale: f32) -> Result<(i16, i16), String> {
+    let Some(position) = attributes.position() else {
+        return Ok((0, 0));
+    };
+    x11_position_i16(position, scale)
+}
+
+/// 读桌面设置服务（XSettings）里的缩放与双击时间键。
 ///
 /// 协议路径：`_XSETTINGS_S<screen>` 这个 selection 的 owner 就是设置管理器窗口，
 /// 键值二进制块在它的 `_XSETTINGS_SETTINGS` 属性上。
@@ -1171,6 +1652,25 @@ impl X11Window {
     /// 为何写在这里：本函数在 `#[cfg(unix)]` 下，Windows 编译机**看不到**调用点，
     /// 改签名时极容易漏改测试里的那一处（已发生一次）。
     pub fn create(args: CreateArgs<'_>) -> Result<Self, String> {
+        Self::create_with_attributes(args, WindowAttributes::default(), 1.0)
+    }
+
+    /// 建窗时同时应用启动期属性。
+    ///
+    /// `scale` 来自 runtime 的 DPI 探测；属性中的 DIP 会在映射窗口**之前**
+    /// 转成 X11 像素并写入 `WM_NORMAL_HINTS`，让窗口管理器首次布局就使用
+    /// 正确的位置/尺寸约束。
+    pub fn create_with_attributes(
+        args: CreateArgs<'_>,
+        window_attributes: WindowAttributes,
+        scale: f32,
+    ) -> Result<Self, String> {
+        window_attributes.validate()?;
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         let CreateArgs {
             display,
             width,
@@ -1188,6 +1688,7 @@ impl X11Window {
         let base = info.resource_id_base;
         let wid = base | 0x01;
         let gc = base | 0x02;
+        let (create_x, create_y) = x11_startup_position(window_attributes, scale)?;
 
         const VALUES: &[(ValueMask, u32)] = &[
             (ValueMask::BackPixel, 0x0000_0000),
@@ -1201,8 +1702,8 @@ impl X11Window {
         conn.send(&encode_create_window(&CreateWindowArgs {
             wid,
             parent: info.root,
-            x: 0,
-            y: 0,
+            x: create_x,
+            y: create_y,
             width,
             height,
             border_width: 0,
@@ -1211,6 +1712,14 @@ impl X11Window {
             values: VALUES,
         }))?;
         conn.send(&encode_change_title(wid, name_atom, utf8_atom, title))?;
+        send_x11_size_hints(
+            &mut conn,
+            wid,
+            window_attributes,
+            width as u32,
+            height as u32,
+            scale,
+        )?;
         // **注册 `WM_PROTOCOLS = [WM_DELETE_WINDOW]`**。
         //
         // 为何必需：不注册时，用户点窗口的 × 之后，WM（如 metacity）
@@ -1236,6 +1745,27 @@ impl X11Window {
             conn.flush()?;
             (wm_protocols, wm_delete_window)
         };
+
+        // **XDND 声明必须在 MapWindow 之前**：拖放源会在窗口刚出现时读取
+        // `XdndAware`，映射后才设置会让第一次拖放被误判为不支持。请求在
+        // 同一连接上按序处理，因此先 flush 属性再发 MapWindow 即可建立顺序。
+        let xdnd_atoms = XdndAtoms::intern(&mut conn);
+        if let Some(atoms) = xdnd_atoms {
+            let version = crate::xdnd::XDND_VERSION;
+            // 属性类型是 ATOM(4)、format 32，值 = 协议版本（规范 §XdndAware）。
+            let bytes = version.to_le_bytes();
+            if let Err(e) = conn.send(&crate::encode::encode_change_property(
+                wid,
+                atoms.aware,
+                4, // ATOM
+                32,
+                crate::encode::PropMode::Replace,
+                &bytes,
+            )) {
+                eprintln!("[y901] X11 拖放声明失败（XdndAware 写不进去）：{e}");
+            }
+            conn.flush()?;
+        }
 
         conn.send(&encode_map_window(wid))?;
 
@@ -1309,25 +1839,6 @@ impl X11Window {
         };
         let cursor_applied = cursors.as_ref().map(|_| CursorShape::Default);
 
-        // **XDND 声明放在构造前**：`XdndAware` 是窗口属性，越早设越好 ——
-        // 文件管理器在窗口刚映射时就会探测它，晚一拍会让第一次拖放被拒。
-        let xdnd_atoms = XdndAtoms::intern(&mut conn);
-        if let Some(atoms) = xdnd_atoms {
-            let version = crate::xdnd::XDND_VERSION;
-            // 属性类型是 ATOM(4)、format 32，值 = 协议版本（规范 §XdndAware）。
-            let bytes = version.to_le_bytes();
-            if let Err(e) = conn.send(&crate::encode::encode_change_property(
-                wid,
-                atoms.aware,
-                4, // ATOM
-                32,
-                crate::encode::PropMode::Replace,
-                &bytes,
-            )) {
-                eprintln!("[y901] X11 拖放声明失败（XdndAware 写不进去）：{e}");
-            }
-        }
-
         Ok(Self {
             conn,
             display_name: display.to_string(),
@@ -1337,12 +1848,14 @@ impl X11Window {
             gc,
             width,
             height,
+            pending_client_size: None,
             depth: info.root_depth,
             keymap,
             wm_protocols,
             wm_delete_window,
             woken: Arc::new(AtomicBool::new(false)),
             forced_close: false,
+            terminated: false,
             shm,
             cursors,
             cursor_now: CursorShape::Default,
@@ -1355,11 +1868,19 @@ impl X11Window {
             gpu_last_instances: 0,
             gpu_last_batches: 0,
             frame: Vec::new(),
+            #[cfg(feature = "desktop-debug")]
+            inspector_overlay: None,
             stats: y901_runtime::render_stats::Collector::new(BackendKind::X11),
             fullscreen,
             want_exit_fs: std::cell::Cell::new(false),
             rescale: None,
-            dpi_scale: 1.0,
+            dpi_scale: scale,
+            scale_error: None,
+            state_uncertain: false,
+            #[cfg(test)]
+            scale_configure_wid_override: None,
+            window_attributes,
+            window_attributes_unknown: false,
             soft_factory: None,
             popup_surfaces: PopupSurfaceTable::default(),
             popup_applied_generation: None,
@@ -1382,6 +1903,7 @@ impl X11Window {
             popup_ime_factory: None,
             popup_ime_isolated: false,
             active_ime_target: ImeTarget::Main,
+            ime_epoch: ImeEpochState::new(),
             last_pointer: None,
             main_pointer_grabbed: false,
             main_pointer_buttons: 0,
@@ -2081,6 +2603,9 @@ impl X11Window {
             // 活动上下文已随表面 Drop。先进入 Unavailable，等下一帧按树 owner
             // 决定恢复主窗口还是重建后的弹层，不能直接把旧事件交给主上下文。
             self.active_ime_target = ImeTarget::Unavailable;
+            // 表面身份已经失效。即使同一轮 X11 poll 已经把旧上下文的 Commit
+            // 放进输出队列，runtime 也必须按新世代把它丢掉。
+            self.ime_epoch.advance();
         }
         self.popup_applied_id = self
             .popup_surfaces
@@ -2219,22 +2744,23 @@ impl X11Window {
     /// 弹层用独立连接设置焦点，因此主窗口只看到自己的 FocusOut；必须做一次
     /// `GetInputFocus` 才能区分“焦点进入本弹层”和“切到其他应用/根窗口”。
     fn input_focus_stays_in_window_checked(&mut self) -> Result<bool, String> {
-        let state = self.conn.get_input_focus()?;
-        Ok(state.focus == self.wid
-            || self
-                .popup_surfaces
-                .iter()
-                .any(|entry| entry.surface.wid() == state.focus))
+        Ok(self.input_focus_target_checked()?.is_some())
     }
 
-    fn input_focus_stays_in_window(&mut self) -> bool {
-        match self.input_focus_stays_in_window_checked() {
-            Ok(stays_inside) => stays_inside,
-            Err(error) => {
-                eprintln!("[y901] X11 查询 input focus 失败：{error}");
-                false
-            }
+    /// 查询当前 X input focus 对应的 IME 上下文来源。
+    ///
+    /// `None` 表示焦点已经离开本窗口；`Some(Main/Popup)` 用于区分一次
+    /// FocusOut 是真正离开该上下文，还是 grab/瞬态焦点回弹造成的旧事件。
+    fn input_focus_target_checked(&mut self) -> Result<Option<ImeTarget>, String> {
+        let state = self.conn.get_input_focus()?;
+        if state.focus == self.wid {
+            return Ok(Some(ImeTarget::Main));
         }
+        Ok(self
+            .popup_surfaces
+            .iter()
+            .find(|entry| entry.surface.wid() == state.focus)
+            .map(|entry| ImeTarget::Popup(entry.id().to_string())))
     }
 
     /// 向窗口管理器发送 EWMH `_NET_ACTIVE_WINDOW`，并同步检出协议错误。
@@ -2316,6 +2842,8 @@ impl X11Window {
             self.focus_out_active_ime();
             self.ime_focused = false;
         }
+        // 窗口级失焦后，旧上下文的已排队文本不能再插入。
+        self.ime_epoch.advance();
         // 外部失焦收不到 KeyRelease，清掉按下位，避免回来后首次按键被误判 repeat。
         self.pressed_keys.fill(false);
         self.last_release = None;
@@ -2328,10 +2856,175 @@ impl X11Window {
         self.dpi_scale
     }
 
+    /// 最近一次运行期缩放更新失败原因；成功或检测到无需更新后清空。
+    #[doc(hidden)]
+    pub fn last_scale_error(&self) -> Option<&str> {
+        self.scale_error.as_deref()
+    }
+
+    /// 配置请求结果是否已无法确认（测试/诊断用）。
+    #[doc(hidden)]
+    pub fn state_uncertain_for_test(&self) -> bool {
+        self.state_uncertain
+    }
+
+    /// 最近一次属性更新是否可能只被 X server 部分接受（诊断/测试用）。
+    #[doc(hidden)]
+    pub fn window_attributes_unknown_for_test(&self) -> bool {
+        self.window_attributes_unknown
+    }
+
+    /// 应用一次窗口属性增量。
+    pub fn apply_window_attributes_runtime(
+        &mut self,
+        update: WindowAttributes,
+    ) -> Result<(), String> {
+        if self.terminated {
+            return Err("窗口已终止，无法更新属性".to_string());
+        }
+        update.validate()?;
+        let merged = self.window_attributes.merged(update);
+        merged.validate()?;
+
+        // 连续更新在 X server 回 ConfigureNotify 之前发生时，必须以最近一次
+        // **已请求**的尺寸为基准，而不是仍停在旧值的 width/height。
+        let current = self
+            .pending_client_size
+            .map(|pending| pending.target)
+            .unwrap_or((self.width, self.height));
+        let (target_w, target_h) =
+            constrained_client_size(merged, current.0 as u32, current.1 as u32, self.dpi_scale)?;
+        let target = (target_w, target_h);
+        let size_changed = target != current;
+        let payload =
+            x11_size_hints_payload(merged, target_w as u32, target_h as u32, self.dpi_scale)?;
+        let position = if update.position().is_some() {
+            merged
+                .position()
+                .map(|position| x11_position_i16(position, self.dpi_scale))
+                .transpose()?
+        } else {
+            None
+        };
+
+        // 先完成所有可失败的 atom/属性换算，再发出任何会改变窗口状态的请求。
+        // X11 没有多请求事务；但它至少不能出现“已经移动窗口后才发现参数非法”。
+        let property = intern(&mut self.conn, b"WM_NORMAL_HINTS")?;
+        let type_atom = intern(&mut self.conn, b"WM_SIZE_HINTS")?;
+        let mut net_request = None;
+        if let Some((x, y)) = position {
+            if let Ok(atom) = intern(&mut self.conn, b"_NET_MOVERESIZE_WINDOW") {
+                if select_position_transport(net_wm_supports(&mut self.conn, self.root, atom))
+                    == PositionTransport::NetMoveResizeWindow
+                {
+                    // 有 WM 时把 move+resize 合并为一条 EWMH 消息，避免位置和
+                    // 尺寸被两个独立请求分别调度。无 WM 时下面的 ConfigureWindow
+                    // 同样会把所有变更字段放进同一条 core 请求。
+                    let size = size_changed.then_some((target_w as u32, target_h as u32));
+                    let event = crate::encode::client_message_event(
+                        self.wid,
+                        atom,
+                        net_moveresize_data(Some((x, y)), size),
+                    );
+                    net_request = Some(crate::encode::encode_send_event(
+                        self.root,
+                        (1 << 20) | (1 << 19),
+                        &event,
+                    ));
+                }
+            }
+        }
+
+        let property_request = encode_change_property(
+            self.wid,
+            property,
+            type_atom,
+            32,
+            PropMode::Replace,
+            &payload,
+        );
+        // EWMH 成功接管几何时不再发 ConfigureWindow；否则把位置和尺寸合并成
+        // 一条 core 请求。这样两种传输路径下都不会把 move 和 resize 拆开。
+        let configure = if net_request.is_none() {
+            let mut configure = Vec::new();
+            if let Some((x, y)) = position {
+                configure.push((ConfigureMask::X, x as i32 as u32));
+                configure.push((ConfigureMask::Y, y as i32 as u32));
+            }
+            if size_changed {
+                configure.push((ConfigureMask::Width, target_w as u32));
+                configure.push((ConfigureMask::Height, target_h as u32));
+            }
+            (!configure.is_empty()).then(|| encode_configure_window(self.wid, &configure))
+        } else {
+            None
+        };
+
+        // 从第一批写入开始，X11 就可能已经部分接受；先丢原点缓存。即使随后
+        // send/flush/sync 失败，后续浮层坐标也不会继续用可能已移动的旧原点。
+        self.owner_origin = None;
+        let mut geometry_sequence = None;
+        let apply_result = (|| -> Result<(), String> {
+            self.conn.send(&property_request)?;
+            if let Some(request) = net_request.as_deref().or(configure.as_deref()) {
+                self.conn.send(request)?;
+                geometry_sequence = Some(self.conn.sequence());
+            }
+            self.conn.flush()?;
+            let errors = self.conn.sync()?;
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{errors:?}"))
+            }
+        })();
+
+        match apply_result {
+            Ok(()) => {
+                self.window_attributes = merged;
+                self.window_attributes_unknown = false;
+                if size_changed {
+                    self.pending_client_size = Some(PendingClientSize {
+                        target,
+                        floor_sequence: geometry_sequence
+                            .expect("size_changed implies a geometry request"),
+                    });
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let attempted_size = size_changed.then(|| {
+                    // 几何请求写失败时没有递增序列号；使用下一个序列号作为保守
+                    // 栅栏，避免请求前排队的事件被误当成“已处理本次请求”。
+                    let floor_sequence =
+                        geometry_sequence.unwrap_or_else(|| self.conn.sequence().wrapping_add(1));
+                    (target, floor_sequence)
+                });
+                record_window_attribute_apply_failure(
+                    &mut self.window_attributes,
+                    &mut self.window_attributes_unknown,
+                    &mut self.owner_origin,
+                    &mut self.pending_client_size,
+                    merged,
+                    attempted_size,
+                );
+                Err(format!(
+                    "应用 X11 窗口属性失败：{error}\
+                     （X11 请求非事务性，可能已部分应用；本地快照已标记为不确定）"
+                ))
+            }
+        }
+    }
+
     /// 检查桌面设置是否改了缩放；改了就地重建。
     ///
     /// 返回 `Some((w, h))` 表示**窗口客户区已按新缩放调整**，调用方应据此重排
     /// （`wait_events` 会把它并成一个 `RawEvent::Resize`）。
+    ///
+    /// 更新顺序是：先在局部构造新软后端；随后发送 `ConfigureWindow` 并用
+    /// `sync()` 确认 X server 接受；只有两步都成功后才提交本地尺寸/缩放。
+    /// 失败时保留旧软后端、旧尺寸和旧缩放，不产生 `Resize`，并恢复重建工厂
+    /// 供下一轮轮询重试。
     ///
     /// 为什么是"轮询"而不是 `PropertyNotify`：XSettings 的键值在别人窗口的属性上，
     /// 要订阅它的变化得给陌生窗口选 `PropertyChangeMask` 并新增 `PropertyNotify`
@@ -2340,6 +3033,7 @@ impl X11Window {
     pub fn refresh_scale_now(&mut self) -> Option<(u16, u16)> {
         // 先把闭包**取出来**：否则 `self.rescale` 的可变借用会与 `self.conn` 冲突。
         let mut factory = self.rescale.take()?;
+        self.scale_error = None;
         let info = self.conn.info().clone();
         let xsettings = read_xsettings(&mut self.conn, 0);
         let xft_dpi = read_xft_dpi(&mut self.conn, info.root);
@@ -2352,54 +3046,212 @@ impl X11Window {
         let old_scale = self.dpi_scale;
         let (old_w, old_h) = (self.width, self.height);
         let ratio = new_scale / old_scale;
-        let nw = ((self.width as f32 * ratio).round() as i64).clamp(1, u16::MAX as i64) as u16;
-        let nh = ((self.height as f32 * ratio).round() as i64).clamp(1, u16::MAX as i64) as u16;
-        match factory(new_scale) {
-            Ok(soft) => {
-                self.soft = soft;
-                self.dpi_scale = new_scale;
-                // 已有弹层用的是旧缩放下的字体引擎；必须先销毁，让 render 阶段
-                // 用新 dpi_scale 重新走 soft_factory。只 resize 缓冲会让字号/度量错位。
-                self.drop_all_native_popup_surfaces();
-                self.popup_applied_generation = None;
-                self.popup_applied_id = None;
-                self.pointer_refresh_pending = true;
-                if let Some(gpu) = self.gpu.as_mut() {
-                    // 新字体引擎的图集内容与旧纹理无关；主题/视口也按新配方同步。
-                    let theme = *self.soft.theme();
-                    gpu.set_theme(theme);
-                    gpu.set_viewport(nw as u32, nh as u32);
-                    gpu.mark_font_rebuilt();
-                }
-                // 尺寸变了 → 旧共享内存段与新缓冲不匹配。**先让服务端 detach 再丢弃**，
-                // 然后立刻按新尺寸建一段新的：否则后面每一帧都退化成分块 PutImage
-                // （画面正确，但改一次缩放就永久丢掉 SHM 快路径，白白慢了）。
-                self.rebuild_shm(nw, nh);
-                // 记住旧尺寸：接下来可能还会收到**旧尺寸**的 ConfigureNotify，必须忽略一次。
-                self.stale_configure.set(Some((old_w, old_h)));
-                self.width = nw;
-                self.height = nh;
-                let pkt = crate::encode::encode_configure_window(
-                    self.wid,
-                    &[
-                        (crate::encode::ConfigureMask::Width, nw as u32),
-                        (crate::encode::ConfigureMask::Height, nh as u32),
-                    ],
-                );
-                if let Err(e) = self.conn.send(&pkt).and_then(|()| self.conn.flush()) {
-                    eprintln!("[y901] 缩放后调整窗口尺寸失败：{e}（继续用新缓冲）");
-                }
-                eprintln!(
-                    "[y901] X11 缩放变化：{old_scale:.2} → {new_scale:.2}，客户区 → {nw}x{nh}"
-                );
-                self.rescale = Some(factory);
-                Some((nw, nh))
+        let (nw, nh) = match scaled_physical_size((old_w, old_h), ratio) {
+            Ok(size) => size,
+            Err(error) => {
+                return self
+                    .fail_scale_update(factory, format!("缩放变化后的窗口尺寸不可用：{error}"));
             }
-            Err(e) => {
-                // 重建失败就**放弃跟随**（保留旧缩放与旧缓冲），而不是每秒重试刷日志。
-                eprintln!("[y901] 缩放变化后重建光栅器失败：{e}（保持 {old_scale:.2}）");
-                None
+        };
+        let old_hints = match encode_x11_size_hints(
+            &mut self.conn,
+            self.wid,
+            self.window_attributes,
+            old_w as u32,
+            old_h as u32,
+            old_scale,
+        ) {
+            Ok(packet) => packet,
+            Err(error) => {
+                return self
+                    .fail_scale_update(factory, format!("缩放前校验窗口尺寸约束失败：{error}"));
             }
+        };
+        let new_hints = match encode_x11_size_hints(
+            &mut self.conn,
+            self.wid,
+            self.window_attributes,
+            nw as u32,
+            nh as u32,
+            new_scale,
+        ) {
+            Ok(packet) => packet,
+            Err(error) => {
+                return self
+                    .fail_scale_update(factory, format!("缩放后窗口尺寸约束不可用：{error}"));
+            }
+        };
+        let soft = match factory(new_scale) {
+            Ok(soft) => soft,
+            Err(error) => {
+                return self
+                    .fail_scale_update(factory, format!("缩放变化后重建光栅器失败：{error}"));
+            }
+        };
+        if soft.width() != nw as u32 || soft.height() != nh as u32 {
+            let error = format!(
+                "缩放工厂返回的缓冲尺寸 {}x{} 与目标客户区 {nw}x{nh} 不一致",
+                soft.width(),
+                soft.height()
+            );
+            drop(soft);
+            return self.fail_scale_update(factory, error);
+        }
+
+        #[cfg(test)]
+        let configure_wid = self.scale_configure_wid_override.take().unwrap_or(self.wid);
+        #[cfg(not(test))]
+        let configure_wid = self.wid;
+        let pkt = crate::encode::encode_configure_window(
+            configure_wid,
+            &[
+                (crate::encode::ConfigureMask::Width, nw as u32),
+                (crate::encode::ConfigureMask::Height, nh as u32),
+            ],
+        );
+        let floor_sequence = self.conn.sequence().wrapping_add(1);
+        // 先更新 WM_NORMAL_HINTS，再发 ConfigureWindow：窗口管理器会按
+        // ConfigureRequest 到达时的当前约束判断请求。若反过来，固定尺寸或
+        // 旧 max_size 会把这次缩放后的尺寸先夹回旧值，后面的提示更新也不会
+        // 自动补一次 resize。
+        if let Some(hints) = new_hints.as_deref() {
+            if let Err(error) = self.conn.send(hints) {
+                return self.fail_scale_update_uncertain(
+                    factory,
+                    format!("缩放后发送窗口尺寸约束失败，连接状态不确定：{error}"),
+                );
+            }
+        }
+        if let Err(error) = self.conn.send(&pkt) {
+            return self.fail_scale_update_uncertain(
+                factory,
+                format!("缩放后发送窗口尺寸请求失败，连接状态不确定：{error}"),
+            );
+        }
+        if let Err(error) = self.conn.flush() {
+            return self.fail_scale_update_uncertain(
+                factory,
+                format!("缩放请求 flush 失败，连接状态不确定：{error}"),
+            );
+        }
+        let sync_errors = match self.conn.sync() {
+            Ok(errors) => errors,
+            Err(error) => {
+                return self.fail_scale_update_uncertain(
+                    factory,
+                    format!("缩放后无法确认 X server 最新窗口状态：{error}"),
+                );
+            }
+        };
+        let (transaction_errors, unrelated_errors) =
+            partition_scale_sync_errors(sync_errors, floor_sequence);
+        self.note_main_poll_errors(&unrelated_errors);
+        if !transaction_errors.is_empty() {
+            let mut error =
+                format!("缩放后 X server 拒绝窗口尺寸/约束请求：{transaction_errors:?}");
+            if let Err(rollback_error) =
+                self.rollback_scale_configure(old_w, old_h, old_hints.as_deref())
+            {
+                error.push_str("；回滚旧尺寸失败：");
+                error.push_str(&rollback_error);
+                return self.fail_scale_update_uncertain(factory, error);
+            }
+            return self.fail_scale_update(factory, error);
+        }
+
+        // X server 已确认 ConfigureWindow；从这里开始才提交本地状态。
+        self.soft = soft;
+        self.dpi_scale = new_scale;
+        // 已有弹层用的是旧缩放下的字体引擎；必须先销毁，让 render 阶段
+        // 用新 dpi_scale 重新走 soft_factory。只 resize 缓冲会让字号/度量错位。
+        self.drop_all_native_popup_surfaces();
+        self.popup_applied_generation = None;
+        self.popup_applied_id = None;
+        self.pointer_refresh_pending = true;
+        if let Some(gpu) = self.gpu.as_mut() {
+            // 新字体引擎的图集内容与旧纹理无关；主题/视口也按新配方同步。
+            let theme = *self.soft.theme();
+            gpu.set_theme(theme);
+            gpu.set_viewport(nw as u32, nh as u32);
+            gpu.mark_font_rebuilt();
+        }
+        // 尺寸变了 → 旧共享内存段与新缓冲不匹配。**先让服务端 detach 再丢弃**，
+        // 然后立刻按新尺寸建一段新的：否则后面每一帧都退化成分块 PutImage
+        // （画面正确，但改一次缩放就永久丢掉 SHM 快路径，白白慢了）。
+        self.rebuild_shm(nw, nh);
+        // 记住旧尺寸：接下来可能还会收到**旧尺寸**的 ConfigureNotify，必须忽略一次。
+        self.stale_configure.set(Some((old_w, old_h)));
+        // 缩放比例变化后，旧的“已请求尺寸”属于旧物理 pixel 口径。
+        self.pending_client_size = None;
+        self.width = nw;
+        self.height = nh;
+        self.rescale = Some(factory);
+        eprintln!("[y901] X11 缩放变化：{old_scale:.2} → {new_scale:.2}，客户区 → {nw}x{nh}");
+        Some((nw, nh))
+    }
+
+    fn fail_scale_update(&mut self, factory: RescaleFactory, error: String) -> Option<(u16, u16)> {
+        self.scale_error = Some(error.clone());
+        // 失败后仍保留工厂：下一次 DPI 轮询继续尝试，而不是永久停在旧缩放。
+        self.rescale = Some(factory);
+        eprintln!(
+            "[y901] X11 缩放更新失败：{error}（保持 {:.2} 与旧缓冲）",
+            self.dpi_scale
+        );
+        None
+    }
+
+    fn fail_scale_update_uncertain(
+        &mut self,
+        factory: RescaleFactory,
+        error: String,
+    ) -> Option<(u16, u16)> {
+        self.scale_error = Some(error.clone());
+        self.rescale = Some(factory);
+        self.mark_state_uncertain(&error);
+        None
+    }
+
+    /// 请求可能已部分到达服务器、又无法同步确认时，禁止继续使用本地旧状态。
+    fn mark_state_uncertain(&mut self, error: &str) {
+        self.state_uncertain = true;
+        self.forced_close = true;
+        self.terminated = true;
+        eprintln!("[y901] X11 窗口状态不确定：{error}（已请求安全关闭）");
+    }
+
+    /// `ConfigureWindow` 已发出但同步阶段发现 X11 错误时，尽力把客户区恢复到旧尺寸。
+    ///
+    /// 本地状态始终保持在旧口径；这里只降低“服务器实际尺寸已变但本地未提交”的窗口期。
+    fn rollback_scale_configure(
+        &mut self,
+        old_w: u16,
+        old_h: u16,
+        old_hints: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let packet = crate::encode::encode_configure_window(
+            self.wid,
+            &[
+                (crate::encode::ConfigureMask::Width, old_w as u32),
+                (crate::encode::ConfigureMask::Height, old_h as u32),
+            ],
+        );
+        let floor_sequence = self.conn.sequence().wrapping_add(1);
+        // 回滚也必须先恢复旧约束：否则当前仍生效的新 min/max（尤其固定尺寸）
+        // 会先把旧尺寸的 ConfigureWindow 夹回去。
+        if let Some(hints) = old_hints {
+            self.conn.send(hints)?;
+        }
+        self.conn.send(&packet)?;
+        self.conn.flush()?;
+        let errors = self.conn.sync()?;
+        let (transaction_errors, unrelated_errors) =
+            partition_scale_sync_errors(errors, floor_sequence);
+        self.note_main_poll_errors(&unrelated_errors);
+        if transaction_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("X server 返回 {transaction_errors:?}"))
         }
     }
 
@@ -2453,6 +3305,14 @@ impl X11Window {
         self.ime_focused = false;
         self.last_ime_owner = None;
         self.active_ime_target = ImeTarget::Main;
+        self.ime_epoch.advance();
+        // 窗口可能在 IME 安装前就已经获得 FocusIn（WM 自动聚焦，或运行时热替换
+        // IME）。此后不会凭空再收到一次 FocusIn；若当前 X input focus 仍属于本
+        // 窗口/其原生弹层，必须立刻补一次 focus_in，否则 IME 会一直以为失焦。
+        if self.input_focus_stays_in_window_checked().unwrap_or(false) {
+            self.focus_in_active_ime();
+            self.ime_focused = true;
+        }
     }
 
     /// 安装原生弹层独立 IME 上下文工厂。
@@ -2580,6 +3440,42 @@ impl X11Window {
         }
     }
 
+    /// 同一 InputContext 内的控件焦点变化：取消旧组字并丢掉已排队文本，
+    /// 但不发送 FocusOut/FocusIn。窗口级焦点由 Focus 事件路径单独管理。
+    fn reset_ime_after_focus_change(&mut self) {
+        let target = self.active_ime_target.clone();
+        self.reset_ime_target_after_focus_change(&target);
+    }
+
+    /// 焦点事件只允许清理**事件来源**的上下文。
+    ///
+    /// 原生弹层在 render 阶段可能已经切换了 `active_ime_target`，而主连接或
+    /// 旧弹层连接中的 FocusOut 仍会在下一次 poll 才被读到。若此时按当前
+    /// target 清理，就会把新 owner 刚到达的 Commit/Preedit 一并丢掉。
+    fn reset_ime_source_after_focus_change(&mut self, source: &ImeTarget) {
+        let target = if self.popup_ime_isolated {
+            source.clone()
+        } else {
+            ImeTarget::Main
+        };
+        self.reset_ime_target_after_focus_change(&target);
+    }
+
+    fn reset_ime_target_after_focus_change(&mut self, target: &ImeTarget) {
+        self.discard_ime_target_events(target);
+        match target {
+            ImeTarget::Main => self.ime.reset(),
+            ImeTarget::Popup(id) => {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Some(ime) = entry.ime.as_mut() {
+                        ime.reset();
+                    }
+                }
+            }
+            ImeTarget::Unavailable => {}
+        }
+    }
+
     /// owner 切换是单点状态机：旧上下文先 FocusOut，新上下文先清旧队列再
     /// FocusIn。稳定帧完全无操作，避免重复 Reset/Focus。
     fn set_active_ime_target(&mut self, target: ImeTarget) {
@@ -2594,6 +3490,9 @@ impl X11Window {
             self.focus_out_active_ime();
         }
         self.active_ime_target = target;
+        // 新旧 owner 的事件绝不能共享世代，尤其是旧弹层上下文在 Drop 前已经
+        // 投递到 channel 的 Commit/Preedit。
+        self.ime_epoch.advance();
         if self.ime_focused {
             self.focus_in_active_ime();
         }
@@ -2609,16 +3508,17 @@ impl X11Window {
     /// 非隔离兼容模式沿用 M1 单上下文；隔离模式下非活动上下文的事件
     /// 保留在各自队列中，切回时先丢弃，绝不跨层提交。
     fn push_active_ime_events(&mut self, out: &mut Vec<RawEvent>) {
+        let epoch = self.ime_epoch.current();
         if !self.popup_ime_isolated {
-            push_ime_events(&mut self.ime, out);
+            push_ime_events(&mut self.ime, out, epoch);
             return;
         }
         match &self.active_ime_target {
-            ImeTarget::Main => push_ime_events(&mut self.ime, out),
+            ImeTarget::Main => push_ime_events(&mut self.ime, out, epoch),
             ImeTarget::Popup(id) => {
                 if let Some(entry) = self.popup_surfaces.find_mut(id) {
                     if let Some(ime) = entry.ime.as_mut() {
-                        push_ime_events(ime, out);
+                        push_ime_events(ime, out, epoch);
                     }
                 }
             }
@@ -2755,6 +3655,9 @@ impl X11Window {
     /// 它只看返回的 `RenderOutcome`；而"该不该跳过"的判定留在这个函数里。
     /// 两条渲染路径都必须有这个守卫，否则空帧也会推一帧 PutImage。
     pub fn render_tree(&mut self, tree: &mut UiTree) -> Result<(), String> {
+        if self.terminated {
+            return Err("窗口已终止，无法渲染".to_string());
+        }
         // 帧边界**先**建立：先统计（本帧是否有渲染由后面的 early-return 决定）。
         self.stats.begin_frame();
         if self.popup_failed {
@@ -2851,9 +3754,16 @@ impl X11Window {
         self.stats.set_dirty(dirty_rects, w as u64 * h as u64);
 
         let t_command = self.stats.mark();
+        #[cfg(feature = "desktop-debug")]
+        let inspector_overlay = self.inspector_overlay.clone();
         {
             let mut canvas = GpuCanvas::new(&mut self.soft, gpu.scene_mut());
             tree.render(&mut canvas);
+            // 必须画在主树之后、提交之前，保证 Inspector 位于业务内容之上。
+            #[cfg(feature = "desktop-debug")]
+            if let Some(overlay) = inspector_overlay.as_ref() {
+                y901_runtime::inspector::paint(&mut canvas, overlay);
+            }
         }
         self.stats.record(StageId::CommandGen, t_command);
 
@@ -2886,6 +3796,11 @@ impl X11Window {
         self.stats.record(StageId::RenderPrepare, t_prepare);
         let t_raster = self.stats.mark();
         tree.render(&mut self.soft);
+        // 先叠加 Inspector，再拷贝像素上屏；不得影响上面的 dirty/skip 判定。
+        #[cfg(feature = "desktop-debug")]
+        if let Some(overlay) = self.inspector_overlay.clone() {
+            y901_runtime::inspector::paint(&mut self.soft, &overlay);
+        }
         self.stats.record(StageId::CpuRaster, t_raster);
         // Present 需要 `&mut self`，而像素在 `self.soft` 里：先拷到暂存再上屏。
         let (w, h) = (self.soft.width(), self.soft.height());
@@ -3018,6 +3933,31 @@ impl X11Window {
         }
         (false, Some(incoming))
     }
+
+    /// 更新属性请求发出后，`ConfigureNotify` 对 pending 目标尺寸的确认。
+    ///
+    /// 请求前排队的事件序列号早于 `floor_sequence`，不能拿来覆盖最近一次
+    /// 请求；序列号不早于栅栏的事件则说明服务器/WM 已经处理过这次请求，
+    /// 即使最终尺寸被夹取或忽略，也应接受真实尺寸并把 pending 清掉。0 尺寸
+    /// 仍然忽略（极小化不能把帧缓冲缩成 0）。
+    fn pending_client_size_after_configure(
+        pending: Option<PendingClientSize>,
+        incoming: (u16, u16),
+        sequence: u16,
+    ) -> Option<PendingClientSize> {
+        let pending = pending?;
+        if incoming.0 == 0 || incoming.1 == 0 {
+            return Some(pending);
+        }
+        if incoming == pending.target {
+            return None;
+        }
+        if crate::decode::sequence_at_or_after(sequence, pending.floor_sequence) {
+            return None;
+        }
+        Some(pending)
+    }
+
     /// **处理 XDND 拖放事件**（见 [`crate::xdnd`] 的模块文档：四步握手）。
     ///
     /// 什么时候返回 `Consumed`：只回执、不产生框架事件（Enter/Position/Drop）；
@@ -3344,11 +4284,24 @@ impl X11Window {
                 w: self.width as u32,
                 h: self.height as u32,
             },
-            X11Event::ConfigureNotify { width, height, .. } => {
+            X11Event::ConfigureNotify {
+                sequence,
+                width,
+                height,
+                ..
+            } => {
                 // **先失效原点缓存，再判断尺寸**：WM 拖动窗口时 ConfigureNotify
                 // 往往只改 x/y、尺寸不变；`configure_decision` 会提前返回 None，
                 // 若把清理放在后面，原生弹层/IME 会继续用旧根坐标。
                 self.owner_origin = None;
+                // 不能把任意 ConfigureNotify 都当成最近一次尺寸请求的确认：
+                // 请求发出前排队的旧尺寸事件可能在两次连续属性更新之间到达。
+                // 序列号过栅栏后，无论目标、夹取还是忽略，都以真实尺寸收口。
+                self.pending_client_size = Self::pending_client_size_after_configure(
+                    self.pending_client_size,
+                    (*width, *height),
+                    *sequence,
+                );
                 // 指针不会因窗口移动自动产生 MotionNotify。这里只标脏，
                 // after_frame 再发 QueryPointer，避免在事件热路径里做同步往返。
                 self.pointer_refresh_pending = true;
@@ -3442,6 +4395,7 @@ impl X11Window {
                     eprintln!("[y901] X11 主窗口已被外部销毁，标记 forced close");
                     self.forced_close = true;
                 }
+                self.terminated = true;
                 return None;
             }
             X11Event::ClientMessage {
@@ -4172,10 +5126,10 @@ impl X11Window {
 
 impl EventSource for X11Window {
     fn poll(&mut self, timeout_ms: u32) -> Vec<RawEvent> {
-        // 兼容旧 EventSource 调用方：forced close 一旦置位，不再碰连接，
+        // 兼容旧 EventSource 调用方：终止态一旦建立，不再碰连接，
         // 也不重复产出任何普通事件。调用方仍需通过
         // `WindowBackend::take_forced_close` 读取并消费该状态。
-        if self.forced_close {
+        if self.terminated {
             return Vec::new();
         }
         // 为什么用"短轮询 + 标志：没有 `poll(2)` 就无法同时等 socket 与自管管道；
@@ -4197,19 +5151,40 @@ impl EventSource for X11Window {
                                 if !self.ime_focused {
                                     self.focus_in_active_ime();
                                     self.ime_focused = true;
+                                    // 重新获得窗口焦点时，旧焦点期间的排队事件
+                                    // 不能在新焦点建立后补交。
+                                    self.ime_epoch.advance();
                                 }
                             } else {
-                                let focus_stays_inside = self.input_focus_stays_in_window();
+                                let focus_target = self.input_focus_target_checked();
                                 // 焦点进入本窗口的弹层时不关闭弹层，也不结束 IME
                                 // 组字；只有焦点真的去了外部窗口/根窗口才按原策略
                                 // 关闭原生弹层。
-                                if focus_stays_inside {
-                                    // 失焦期间收不到 KeyRelease（Alt-Tab、原生弹层关闭等），
-                                    // 即使只是内部转移，也要清掉按下位。
-                                    self.pressed_keys.fill(false);
-                                    self.last_release = None;
-                                } else {
-                                    self.request_native_popup_dismiss_on_external_focus_loss();
+                                match focus_target {
+                                    Ok(Some(target)) => {
+                                        // 主窗口 -> 本窗口原生弹层：旧主上下文的
+                                        // 已排队 Commit/Preedit 必须失效。真正的
+                                        // owner 切换会在 after_frame 的
+                                        // set_active_ime_target 中完成。
+                                        if target != ImeTarget::Main {
+                                            self.reset_ime_source_after_focus_change(
+                                                &ImeTarget::Main,
+                                            );
+                                            self.ime_epoch.advance();
+                                        }
+                                        // 失焦期间收不到 KeyRelease（Alt-Tab、
+                                        // 原生弹层关闭等），即使只是内部转移，
+                                        // 也要清掉按下位。
+                                        self.pressed_keys.fill(false);
+                                        self.last_release = None;
+                                    }
+                                    Ok(None) => {
+                                        self.request_native_popup_dismiss_on_external_focus_loss();
+                                    }
+                                    Err(error) => {
+                                        eprintln!("[y901] X11 查询 input focus 失败：{error}");
+                                        self.request_native_popup_dismiss_on_external_focus_loss();
+                                    }
                                 }
                             }
                             continue;
@@ -4269,8 +5244,6 @@ impl EventSource for X11Window {
                         // 更不能在超时循环里把已经不可恢复的窗口伪装成“暂时没事件”。
                         return out;
                     }
-                    // 把 IME 侧已到达的事件（非阻塞 try_recv）并入本轮事件流
-                    self.push_active_ime_events(&mut out);
                     // 原生弹层是独立连接：主连接空闲时也必须轮询**整张表**，
                     // 否则下层弹层的事件会在栈顶表面存在时永远进不了主树。
                     // 先复制 id，避免持有表项借用后还要调用会修改表的注销逻辑。
@@ -4280,6 +5253,7 @@ impl EventSource for X11Window {
                         .map(|entry| entry.id().to_string())
                         .collect();
                     let mut popup_focus_out = false;
+                    let mut popup_active_focus_out_ids = Vec::new();
                     let mut popup_pointer_lost: Option<(String, u64)> = None;
                     let mut popup_unmapped: Option<(String, u64)> = None;
                     let owner_origin = match self.current_owner_origin() {
@@ -4349,6 +5323,9 @@ impl EventSource for X11Window {
                                     }
                                 }
                                 popup_focus_out |= focus_out;
+                                if focus_out && keyboard_active_before {
+                                    popup_active_focus_out_ids.push(popup_id.clone());
+                                }
                                 if let Some(identity) = destroyed {
                                     if pointer_active_before {
                                         popup_pointer_lost =
@@ -4441,12 +5418,43 @@ impl EventSource for X11Window {
                         self.popup_applied_generation = None;
                         self.popup_applied_id = None;
                     }
-                    if popup_focus_out && !self.input_focus_stays_in_window() {
+                    if popup_focus_out {
                         // 任一 popup 先失焦后，主连接复核焦点去向。
                         // FocusOut -> Main/本窗口内任一 popup 属于内部转移；
                         // root、PointerRoot、None 或其它窗口才是外部失焦。
-                        self.request_native_popup_dismiss_on_external_focus_loss();
+                        match self.input_focus_target_checked() {
+                            Ok(Some(target)) => {
+                                // 弹层间或 Popup -> Main 的内部切换同样要让旧
+                                // 上下文的迟到 Commit/Preedit 失效；只能清理实际
+                                // 发出 FocusOut、且最终没有重新获得焦点的上下文。
+                                // GrabKeyboard/瞬态焦点回弹也可能产生 FocusOut，
+                                // 最终焦点仍在该层时不能误清它的已排队文本。
+                                let mut reset_any = false;
+                                for id in &popup_active_focus_out_ids {
+                                    let source = ImeTarget::Popup(id.clone());
+                                    if target != source {
+                                        self.reset_ime_source_after_focus_change(&source);
+                                        reset_any = true;
+                                    }
+                                }
+                                if reset_any {
+                                    self.ime_epoch.advance();
+                                }
+                            }
+                            Ok(None) => {
+                                self.request_native_popup_dismiss_on_external_focus_loss();
+                            }
+                            Err(error) => {
+                                eprintln!("[y901] X11 查询 input focus 失败：{error}");
+                                self.request_native_popup_dismiss_on_external_focus_loss();
+                            }
+                        }
                     }
+                    // IME 事件必须最后并入：本批主窗口/原生弹层的焦点切换
+                    // 已经先写进 `out`，runtime 会逐条 after_event 推进 epoch，
+                    // 再把这里携带旧 epoch 的 Commit/Preedit 丢掉。若提前 drain，
+                    // 弹层 FocusOut 会排在旧 Commit 之后，世代栅栏无法生效。
+                    self.push_active_ime_events(&mut out);
                     if !out.is_empty() || timeout_ms == 0 || std::time::Instant::now() >= deadline {
                         return out;
                     }
@@ -4469,11 +5477,12 @@ impl EventSource for X11Window {
                         // 配置错误：只报一次，不退出。
                         // 留在这里是为了让 bug 可见（否则又回到"静默空转"）。
                         eprintln!("[y901] X11 轮询配置错误（非断线）：{msg}");
-                    } else if !self.forced_close {
+                    } else if !self.terminated {
                         eprintln!(
                             "[y901] X11 连接已不可用：{msg}（标记 forced close，不询问 Host）"
                         );
                         self.forced_close = true;
+                        self.terminated = true;
                     }
                     return out;
                 }
@@ -4500,26 +5509,152 @@ impl EventSource for X11Window {
 ///
 /// 为何放在这里而不在 `map_event`：IME 事件不来自 X11 事件序列，
 /// 而来自 IBus 信号线程，它们只能在“每轮轮询结尾”统一并入。
-fn push_ime_events(ime: &mut Box<dyn crate::ime::ImeClient>, out: &mut Vec<RawEvent>) {
+fn push_ime_events(ime: &mut Box<dyn crate::ime::ImeClient>, out: &mut Vec<RawEvent>, epoch: u64) {
     for ev in ime.take_events() {
         let (text, composition) = match ev {
             crate::ime::ImeEvent::Preedit(t) => (t, true),
             crate::ime::ImeEvent::Commit(t) => (t, false),
         };
-        out.push(RawEvent::Ime { text, composition });
+        out.push(RawEvent::Ime {
+            text,
+            composition,
+            epoch,
+        });
     }
 }
 
 impl Presenter for X11Window {
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
-        self.width = width.max(1).min(u16::MAX as u32) as u16;
-        self.height = height.max(1).min(u16::MAX as u32) as u16;
+        if self.terminated {
+            return Err("窗口已终止，无法调整尺寸".to_string());
+        }
+        let width =
+            u16::try_from(width).map_err(|_| format!("X11 呈现宽度 {width} 超过 u16::MAX"))?;
+        let height =
+            u16::try_from(height).map_err(|_| format!("X11 呈现高度 {height} 超过 u16::MAX"))?;
+        if width == 0 || height == 0 {
+            return Err(format!("X11 呈现尺寸不能为 0：请求 {width}x{height}"));
+        }
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
+
+        let (old_w, old_h) = (self.width, self.height);
+        let old_hints = encode_x11_size_hints(
+            &mut self.conn,
+            self.wid,
+            self.window_attributes,
+            old_w as u32,
+            old_h as u32,
+            self.dpi_scale,
+        )
+        .map_err(|error| format!("校验旧窗口尺寸约束失败：{error}"))?;
+        let new_hints = encode_x11_size_hints(
+            &mut self.conn,
+            self.wid,
+            self.window_attributes,
+            width as u32,
+            height as u32,
+            self.dpi_scale,
+        )
+        .map_err(|error| format!("校验新窗口尺寸约束失败：{error}"))?;
+        let packet = crate::encode::encode_configure_window(
+            self.wid,
+            &[
+                (crate::encode::ConfigureMask::Width, width as u32),
+                (crate::encode::ConfigureMask::Height, height as u32),
+            ],
+        );
+        let floor_sequence = self.conn.sequence().wrapping_add(1);
+        // 与 DPI 更新同一顺序：先让服务器更新约束，再请求几何。固定尺寸窗口
+        // 若先发 ConfigureWindow，会被旧 min=max 夹回原大小。
+        if let Some(hints) = new_hints.as_deref() {
+            if let Err(error) = self.conn.send(hints) {
+                let error = format!("发送窗口尺寸约束失败，连接状态不确定：{error}");
+                self.mark_state_uncertain(&error);
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.conn.send(&packet) {
+            let error = format!("发送窗口尺寸请求失败，连接状态不确定：{error}");
+            self.mark_state_uncertain(&error);
+            return Err(error);
+        }
+        if let Err(error) = self.conn.flush() {
+            let error = format!("窗口尺寸请求 flush 失败，连接状态不确定：{error}");
+            self.mark_state_uncertain(&error);
+            return Err(error);
+        }
+        let sync_errors = match self.conn.sync() {
+            Ok(errors) => errors,
+            Err(error) => {
+                let error = format!("无法确认 X server 最新窗口状态：{error}");
+                self.mark_state_uncertain(&error);
+                return Err(error);
+            }
+        };
+        let (transaction_errors, unrelated_errors) =
+            partition_scale_sync_errors(sync_errors, floor_sequence);
+        self.note_main_poll_errors(&unrelated_errors);
+        if !transaction_errors.is_empty() {
+            let mut error = format!("X server 拒绝窗口尺寸/约束请求：{transaction_errors:?}");
+            if let Err(rollback_error) =
+                self.rollback_scale_configure(old_w, old_h, old_hints.as_deref())
+            {
+                error.push_str("；回滚旧尺寸失败：");
+                error.push_str(&rollback_error);
+                self.mark_state_uncertain(&error);
+            }
+            return Err(error);
+        }
+
+        if !self.soft.resize(width as u32, height as u32) {
+            let mut error =
+                format!("X server 已调整到 {width}x{height}，但软后端拒绝重建同尺寸缓冲");
+            if let Err(rollback_error) =
+                self.rollback_scale_configure(old_w, old_h, old_hints.as_deref())
+            {
+                error.push_str("；回滚旧尺寸失败：");
+                error.push_str(&rollback_error);
+                self.mark_state_uncertain(&error);
+            }
+            return Err(error);
+        }
+
+        self.rebuild_shm(width, height);
+        self.owner_origin = None;
+        self.pointer_refresh_pending = true;
+        self.stale_configure.set(Some((old_w, old_h)));
+        self.pending_client_size = None;
+        self.width = width;
+        self.height = height;
+        if self.gpu.is_some() {
+            let result = self
+                .gpu
+                .as_mut()
+                .expect("gpu checked above")
+                .resize_surface(width as u32, height as u32);
+            if let Err(error) = result {
+                eprintln!("[y901] X11 GPU surface resize 失败（{error}），回退 SoftBackend");
+                self.gpu_error = Some(error);
+                self.gpu = None;
+            }
+        }
         Ok(())
     }
 
     fn present(&mut self, pixels: &[u8], width: u32, height: u32) -> Result<(), String> {
-        let w = width.min(self.width as u32) as u16;
-        let h = height.min(self.height as u32) as u16;
+        if self.terminated {
+            return Err("窗口已终止，无法上屏".to_string());
+        }
+        if width != self.width as u32 || height != self.height as u32 {
+            return Err(format!(
+                "X11 present 尺寸 {width}x{height} 与当前客户区 {}x{} 不一致，拒绝静默裁剪",
+                self.width, self.height
+            ));
+        }
+        let w = width as u16;
+        let h = height as u16;
 
         // 优先走共享内存：一次 memcpy + 一个 40 字节请求
         if let Some(state) = self.shm.as_mut() {
@@ -4565,9 +5700,36 @@ impl WindowBackend for X11Window {
         Some(<Self as EventSource>::waker(self))
     }
 
+    fn after_event(&mut self, tree: &mut UiTree) {
+        if self.terminated || self.forced_close {
+            return;
+        }
+        let identity = ime_focus_identity(tree);
+        if self.ime_epoch.observe(identity) {
+            // 事件已经被 runtime 派发，旧组合必须在这里取消；同一批事件尾部的
+            // IME Commit 会在分发前按旧 epoch 被拒绝。
+            self.reset_ime_after_focus_change();
+        }
+    }
+
+    fn ime_event_is_current(&self, epoch: u64) -> bool {
+        // epoch 0 仍由 runtime 当作“无版本后端”处理；X11 现在总会写入非零
+        // 世代，只有窗口身份仍存活且世代完全一致才接受。
+        self.ime_epoch
+            .accepts(epoch, self.terminated || self.forced_close)
+    }
+
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    fn set_inspector_overlay(
+        &mut self,
+        overlay: Option<y901_runtime::inspector::InspectorOverlay>,
+    ) {
+        self.inspector_overlay = overlay;
+    }
+
     fn request_focus(&mut self) -> Result<(), String> {
-        if self.forced_close {
-            return Err("窗口已关闭，无法请求聚焦".to_string());
+        if self.terminated {
+            return Err("窗口已终止，无法请求聚焦".to_string());
         }
 
         let ewmh = self.request_net_active_window();
@@ -4604,10 +5766,14 @@ impl WindowBackend for X11Window {
         Err(error)
     }
 
+    fn apply_window_attributes(&mut self, attributes: WindowAttributes) -> Result<(), String> {
+        self.apply_window_attributes_runtime(attributes)
+    }
+
     /// 语义：可阻塞至多 `wait_ms`；可否决关闭走 `RawEvent::Close`，
     /// 不可恢复终止通过 [`Self::take_forced_close`] 单独交付。
     fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>> {
-        if self.forced_close {
+        if self.terminated {
             return Some(Vec::new());
         }
         // 原生弹层在独立连接上；主窗口空闲等待时也必须按短切片轮询它，
@@ -4648,6 +5814,8 @@ impl WindowBackend for X11Window {
     }
 
     fn take_forced_close(&mut self) -> bool {
+        // 只取走一次性通知位；`terminated` 是后端内部的终止态，必须保留，
+        // 这样 runtime 消费通知后，迟到的属性更新/聚焦不会再次触碰死窗口。
         std::mem::take(&mut self.forced_close)
     }
 
@@ -4655,8 +5823,15 @@ impl WindowBackend for X11Window {
         (self.width as u32, self.height as u32)
     }
 
+    fn dpi_scale(&self) -> f32 {
+        self.dpi_scale
+    }
+
     /// 语义：先把光栅器尺寸对齐窗口，再按新视口整树重排并全量失效。
     fn relayout(&mut self, tree: &mut UiTree) {
+        if self.terminated {
+            return;
+        }
         let (w, h) = self.size();
         // 尺寸变化可能伴随客户区原点变化；下一次同步弹层时重查。
         self.owner_origin = None;
@@ -4704,6 +5879,9 @@ impl WindowBackend for X11Window {
     ///
     /// 只发 ClientMessage，边框/几何由 WM 恢复。无 WM 时消息被忽略（不报错）。
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
+        if self.terminated {
+            return Err("窗口已终止，无法切换全屏".to_string());
+        }
         if self.fullscreen == on {
             return Ok(()); // 状态机：不重复发
         }
@@ -4714,6 +5892,9 @@ impl WindowBackend for X11Window {
     }
 
     fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
+        if self.terminated {
+            return Err("窗口已终止，无法切换主题".to_string());
+        }
         self.soft.set_theme(theme)?;
         for entry in self.popup_surfaces.iter_mut() {
             entry.surface.set_theme(theme)?;
@@ -4726,6 +5907,9 @@ impl WindowBackend for X11Window {
 
     /// 渲染前消费平台待办：关闭失焦的原生弹层、定位 IME、更新系统光标。
     fn after_frame(&mut self, tree: &mut UiTree, host: &mut dyn Host) {
+        if self.terminated {
+            return;
+        }
         // 平台丢失/owner 切换时旧 grab 的 Ungrab+Sync 可能暂时失败。保持
         // main_pointer_grabbed 与按键位，不跨帧遗忘；确认成功后才清状态。
         if self.main_pointer_release_pending
@@ -4747,6 +5931,13 @@ impl WindowBackend for X11Window {
             // 同帧快照。
             frame = native_popup_frame_for(tree);
         }
+        // 命令、idle、动画和本帧的 dismiss 都可能改变控件焦点而不产生新的
+        // 平台事件；after_event 看不到这种变化，必须在帧边界再观察一次。
+        let ime_identity_changed =
+            observe_ime_focus_after_frame(&mut self.ime_epoch, ime_focus_identity(tree));
+        if ime_identity_changed {
+            self.reset_ime_after_focus_change();
+        }
         self.reconcile_pointer_source(&frame);
         // 无弹层或弹层已把指针交还主窗口时，外部冲突解除后不能等到下一次
         // MouseDown 才恢复抓取；帧边界沿用同一退避重试。
@@ -4765,12 +5956,20 @@ impl WindowBackend for X11Window {
             None => current_ime_owner != PopupFocusOwner::Main,
         };
         let ime_target = self.ime_target_for_frame(&frame);
+        let epoch_before_target_sync = self.ime_epoch.current();
         if self.popup_ime_isolated {
             self.sync_ime_target_for_frame(&frame);
-        } else if ime_owner_changed && self.ime_focused {
-            // IBus 的 focus object 是全局 InputContext，不能绑定 XID。
-            // owner 切换时用 Reset 取消旧控件组合态，但保持全局 FocusIn。
-            self.ime.reset();
+        }
+        if ime_owner_changed
+            && !ime_identity_changed
+            && self.ime_epoch.current() == epoch_before_target_sync
+        {
+            // owner 变化但没有改变实际 InputContext（单上下文兼容模式，或
+            // owner 仍映射到 Main）时，仍要取消旧控件组合态并推进世代。
+            // 隔离模式下若 target 已切换，set_active_ime_target 已完成
+            // Reset/FocusOut 和世代推进，不再重复清理新上下文。
+            self.reset_ime_after_focus_change();
+            self.ime_epoch.advance();
         }
         self.last_ime_owner = Some(current_ime_owner);
         let requested_ids: Vec<String> = match &frame.plan {
@@ -5119,7 +6318,7 @@ mod dpi_scale_tests {
 
     // ---------------- XSettings ----------------
 
-    use super::{dpi_scale_with_xsettings, parse_xsettings, XSettingsValues};
+    use super::{dpi_scale_with_xsettings, parse_xsettings, Duration, XSettingsValues};
 
     /// 拼一个 XSettings 整数条目（名字补齐到 4；值 4 字节）。
     fn int_entry(name: &str, value: u32) -> Vec<u8> {
@@ -5166,12 +6365,26 @@ mod dpi_scale_tests {
             string_entry("Net/ThemeName", "Adwaita"),
             int_entry("Xft/DPI", 192 * 1024),
             int_entry("Gdk/WindowScalingFactor", 2),
+            int_entry("Net/DoubleClickTime", 500),
             int_entry("Gtk/FontName", 0),
         ]);
         let v = parse_xsettings(&data).expect("应能解析");
         assert_eq!(v.xft_dpi, Some(192.0));
         assert_eq!(v.scaling_factor, Some(2.0));
+        assert_eq!(v.double_click_time_ms, Some(500));
+        assert_eq!(v.double_click_window(), Some(Duration::from_millis(500)));
         assert_eq!(v.scale(), Some(2.0));
+    }
+
+    #[test]
+    fn xsettings_double_click_time_ignores_zero_and_absurd_values() {
+        let zero =
+            parse_xsettings(&blob(&[int_entry("Net/DoubleClickTime", 0)])).expect("应能解析零值");
+        assert_eq!(zero.double_click_window(), None);
+
+        let absurd = parse_xsettings(&blob(&[int_entry("Net/DoubleClickTime", 10_001)]))
+            .expect("应能解析异常大值");
+        assert_eq!(absurd.double_click_window(), None);
     }
 
     /// 字符串条目的长度补齐若算错，后面所有键都会错位 —— 这条专门盯着它。
@@ -5219,23 +6432,27 @@ mod dpi_scale_tests {
         let only_dpi = XSettingsValues {
             xft_dpi: Some(144.0),
             scaling_factor: None,
+            double_click_time_ms: None,
         };
         assert_eq!(only_dpi.scale(), Some(1.5));
         let only_factor = XSettingsValues {
             xft_dpi: None,
             scaling_factor: Some(2.0),
+            double_click_time_ms: None,
         };
         assert_eq!(only_factor.scale(), Some(2.0));
         // 两者冲突时取 max：桌面只更新了一个值时不会把 2 倍读成 1 倍
         let conflict = XSettingsValues {
             xft_dpi: Some(96.0),
             scaling_factor: Some(2.0),
+            double_click_time_ms: None,
         };
         assert_eq!(conflict.scale(), Some(2.0));
         // 越界/NaN 全部忽略
         let garbage = XSettingsValues {
             xft_dpi: Some(f32::NAN),
             scaling_factor: Some(99.0),
+            double_click_time_ms: None,
         };
         assert_eq!(garbage.scale(), None);
     }
@@ -5249,6 +6466,7 @@ mod dpi_scale_tests {
         let xs = XSettingsValues {
             xft_dpi: Some(192.0),
             scaling_factor: None,
+            double_click_time_ms: None,
         };
         // XSettings(2.0) > Xft.dpi(1.5) > mm(1.0)
         assert_eq!(
@@ -5333,7 +6551,7 @@ mod dpi_scale_tests {
 /// 过期尺寸、重复尺寸、0 尺寸。
 #[cfg(test)]
 mod configure_decision_tests {
-    use super::X11Window;
+    use super::{PendingClientSize, X11Window};
 
     #[test]
     fn new_size_produces_resize_event() {
@@ -5389,6 +6607,624 @@ mod configure_decision_tests {
         assert_eq!(
             X11Window::configure_decision((320, 200), None, (320, 0)),
             (false, None)
+        );
+    }
+
+    #[test]
+    fn pending_size_survives_pre_request_configure_notify() {
+        let pending = PendingClientSize {
+            target: (480, 300),
+            floor_sequence: 10,
+        };
+        // 第一次属性更新请求 480×300 后，事件队列里仍可能排着请求前的
+        // 320×200。它的序列号早于栅栏，不能让下一次更新重新以旧尺寸为基准。
+        assert_eq!(
+            X11Window::pending_client_size_after_configure(Some(pending), (320, 200), 9),
+            Some(pending)
+        );
+        // 极小化产生的 0 尺寸即使晚于请求也不能覆盖目标。
+        assert_eq!(
+            X11Window::pending_client_size_after_configure(Some(pending), (0, 0), 12),
+            Some(pending)
+        );
+    }
+
+    #[test]
+    fn pending_size_clears_on_post_request_clamped_size() {
+        let pending = PendingClientSize {
+            target: (480, 300),
+            floor_sequence: 10,
+        };
+        // WM 把 480×300 夹到 400×300，但事件序列号已过栅栏：必须接受
+        // 真实尺寸，不能让 pending 永久停在不可达的目标上。
+        assert_eq!(
+            X11Window::pending_client_size_after_configure(Some(pending), (400, 300), 10),
+            None
+        );
+        // WM 完全忽略尺寸请求时，请求后的同尺寸事件同样结束 pending。
+        assert_eq!(
+            X11Window::pending_client_size_after_configure(Some(pending), (320, 200), 11),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_size_clears_on_target() {
+        let pending = PendingClientSize {
+            target: (480, 300),
+            floor_sequence: 10,
+        };
+        assert_eq!(
+            X11Window::pending_client_size_after_configure(Some(pending), (480, 300), 10),
+            None
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod runtime_scale_update_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const BASE_W: u16 = 240;
+    const BASE_H: u16 = 160;
+    /// `RESOURCE_MANAGER`/`Xft.dpi` 属于整个根窗口（进程间共享）；
+    /// 多个用例并行读取/改写时会互相看到对方的临时值，必须串行化。
+    static ROOT_RESOURCE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn soft_for(width: u16, height: u16, size: f32) -> SoftBackend {
+        let (cw, ch) = y901_render::cell_metrics_for(size);
+        let cell = Size::new(cw, ch);
+        let path = y901_render::default_test_font_path();
+        let engine = y901_render::MyFontEngine::new(
+            y901_render::load_font(&path).expect("字体可读"),
+            size,
+            cell,
+        )
+        .expect("字形引擎");
+        SoftBackend::new(width as u32, height as u32, Box::new(engine), cell, None)
+            .expect("软光栅器")
+    }
+
+    fn create_window(display: &str, title: &str) -> X11Window {
+        X11Window::create(CreateArgs {
+            display,
+            width: BASE_W,
+            height: BASE_H,
+            title,
+            soft: soft_for(BASE_W, BASE_H, 15.0),
+            fullscreen: false,
+        })
+        .expect("建窗")
+    }
+
+    fn intern_atom(conn: &mut Connection, name: &[u8]) -> u32 {
+        conn.send(&crate::encode_intern_atom(name, false))
+            .expect("发送 InternAtom");
+        conn.flush().expect("flush InternAtom");
+        conn.read_reply_u32().expect("读取 InternAtom 响应")
+    }
+
+    fn set_root_resource(conn: &mut Connection, root: u32, atom: u32, value: &[u8]) {
+        conn.send(&crate::encode_change_property(
+            root,
+            atom,
+            31,
+            8,
+            crate::encode::PropMode::Replace,
+            value,
+        ))
+        .expect("发送 RESOURCE_MANAGER");
+        conn.flush().expect("flush RESOURCE_MANAGER");
+        let errors = conn.sync().expect("同步 RESOURCE_MANAGER");
+        assert!(errors.is_empty(), "设置根属性失败：{errors:?}");
+    }
+
+    /// ConfigureWindow 在 `sync()` 阶段失败时，必须保留旧软后端/尺寸/缩放；
+    /// 工厂也要恢复，下一轮 DPI 轮询才能继续重试。
+    #[test]
+    fn configure_failure_keeps_state_and_retries_factory() {
+        if std::env::var_os("Y901_X11_SCALE").is_some() || std::env::var_os("Y901_DPI").is_some() {
+            eprintln!("[scale-test] 跳过：显式缩放环境变量已设置");
+            return;
+        }
+        let Ok(display) = std::env::var("DISPLAY") else {
+            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+            return;
+        };
+        let _root_resource = ROOT_RESOURCE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let mut window = create_window(&display, "scale rollback");
+        let mut root_conn = Connection::connect(&display).expect("连接根窗口");
+        let info = root_conn.info().clone();
+        let property = intern_atom(&mut root_conn, b"RESOURCE_MANAGER");
+        let backup = root_conn
+            .get_property(info.root, property, 31, 0, 1 << 14, false)
+            .ok()
+            .map(|(_, data)| data);
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&factory_calls);
+        window.set_rescale_factory(
+            1.0,
+            Box::new(move |scale| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(soft_for(
+                    (BASE_W as f32 * scale).round() as u16,
+                    (BASE_H as f32 * scale).round() as u16,
+                    15.0 * scale,
+                ))
+            }),
+        );
+
+        // 只让本次 ConfigureWindow 指向本客户端 ID 空间内未分配的 XID：
+        // 服务器会返回真实 BadWindow，而回滚仍能发往真实窗口。
+        window.scale_configure_wid_override = Some(window.conn.info().resource_id_base | 0x3f);
+        set_root_resource(&mut root_conn, info.root, property, b"Xft.dpi: 144\n");
+
+        assert_eq!(window.refresh_scale_now(), None);
+        assert_eq!(window.size(), (BASE_W, BASE_H));
+        assert!((window.dpi_scale() - 1.0).abs() < 0.001);
+        assert_eq!(
+            (window.soft().width(), window.soft().height()),
+            (BASE_W as u32, BASE_H as u32)
+        );
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            window.last_scale_error().is_some(),
+            "失败必须留下可查询诊断"
+        );
+
+        // 改到另一个缩放并走 wait_events：工厂恢复后这次应成功提交，
+        // 同时验证失败路径没有吞掉第二次 Resize。
+        set_root_resource(&mut root_conn, info.root, property, b"Xft.dpi: 192\n");
+        window.last_dpi_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let events = window.wait_events(0).expect("窗口应仍存活");
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            2,
+            "失败后必须恢复 rescale 工厂并允许下一轮重试"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| { matches!(event, RawEvent::Resize { w: 480, h: 320 }) }),
+            "重试成功后应合成 480x320 的 Resize：{events:?}"
+        );
+        assert_eq!(window.size(), (480, 320));
+        assert_eq!((window.soft().width(), window.soft().height()), (480, 320));
+
+        set_root_resource(
+            &mut root_conn,
+            info.root,
+            property,
+            backup.as_deref().unwrap_or(b""),
+        );
+        window
+            .present(&vec![0u8; 480 * 320 * 4], 480, 320)
+            .expect("重试成功后真实窗口仍可上屏");
+    }
+
+    #[test]
+    fn scale_sync_errors_are_partitioned_by_request_sequence_and_opcode() {
+        let older = crate::conn::X11Error {
+            code: 3,
+            sequence: 10,
+            bad_value: 1,
+            minor_opcode: 0,
+            major_opcode: crate::opcode::CONFIGURE_WINDOW,
+        };
+        let configure = crate::conn::X11Error {
+            sequence: 11,
+            ..older
+        };
+        let hints = crate::conn::X11Error {
+            sequence: 12,
+            major_opcode: crate::opcode::CHANGE_PROPERTY,
+            ..older
+        };
+        let focus = crate::conn::X11Error {
+            sequence: 13,
+            major_opcode: 43,
+            ..older
+        };
+        let (transaction, unrelated) =
+            partition_scale_sync_errors(vec![older, configure, hints, focus], 11);
+        assert_eq!(transaction, vec![configure, hints]);
+        assert_eq!(unrelated, vec![older, focus]);
+    }
+
+    #[test]
+    fn size_hint_conversion_failure_aborts_before_configure() {
+        if std::env::var_os("Y901_X11_SCALE").is_some() || std::env::var_os("Y901_DPI").is_some() {
+            eprintln!("[scale-test] 跳过：显式缩放环境变量已设置");
+            return;
+        }
+        let Ok(display) = std::env::var("DISPLAY") else {
+            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+            return;
+        };
+        let _root_resource = ROOT_RESOURCE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let mut window = create_window(&display, "scale hints");
+        let mut root_conn = Connection::connect(&display).expect("连接根窗口");
+        let info = root_conn.info().clone();
+        let property = intern_atom(&mut root_conn, b"RESOURCE_MANAGER");
+        let backup = root_conn
+            .get_property(info.root, property, 31, 0, 1 << 14, false)
+            .ok()
+            .map(|(_, data)| data);
+        window.window_attributes = WindowAttributes::new().with_max_size(40_000, 10_000);
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&factory_calls);
+        window.set_rescale_factory(
+            1.0,
+            Box::new(move |scale| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(soft_for(
+                    (BASE_W as f32 * scale).round() as u16,
+                    (BASE_H as f32 * scale).round() as u16,
+                    15.0 * scale,
+                ))
+            }),
+        );
+
+        set_root_resource(&mut root_conn, info.root, property, b"Xft.dpi: 192\n");
+        assert_eq!(window.refresh_scale_now(), None);
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            0,
+            "尺寸约束换算失败必须在构造新软后端/发送 ConfigureWindow 之前发生"
+        );
+        assert_eq!(window.size(), (BASE_W, BASE_H));
+        assert!((window.dpi_scale() - 1.0).abs() < 0.001);
+        assert_eq!(
+            (window.soft().width(), window.soft().height()),
+            (BASE_W as u32, BASE_H as u32)
+        );
+        assert!(
+            window
+                .last_scale_error()
+                .is_some_and(|error| error.contains("尺寸约束")),
+            "应保留尺寸约束失败诊断：{:?}",
+            window.last_scale_error()
+        );
+
+        set_root_resource(
+            &mut root_conn,
+            info.root,
+            property,
+            backup.as_deref().unwrap_or(b""),
+        );
+    }
+
+    #[test]
+    fn uncertain_state_requests_forced_close() {
+        let Ok(display) = std::env::var("DISPLAY") else {
+            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+            return;
+        };
+        let mut window = create_window(&display, "uncertain state");
+        window.mark_state_uncertain("测试注入");
+        assert!(window.state_uncertain_for_test());
+        assert!(window.terminated);
+        assert!(window.take_forced_close());
+    }
+}
+
+#[cfg(test)]
+mod ime_epoch_tests {
+    use super::{observe_ime_focus_after_frame, ImeEpochState, ImeFocusIdentity};
+    use y901_runtime::RawEvent;
+    use y901_ui::PopupFocusOwner;
+
+    fn identity(focus: &str, owner: PopupFocusOwner) -> ImeFocusIdentity {
+        ImeFocusIdentity {
+            focus: Some(focus.to_string()),
+            owner,
+        }
+    }
+
+    fn accepted_text(events: &[RawEvent], state: &ImeEpochState) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| {
+                let RawEvent::Ime { text, epoch, .. } = event else {
+                    return None;
+                };
+                state.accepts(*epoch, false).then(|| text.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn same_batch_focus_switch_discards_old_commit() {
+        let mut state = ImeEpochState::new();
+        let old = identity("first", PopupFocusOwner::Main);
+        assert!(!state.observe(old), "首次观测只建立基线");
+        let old_epoch = state.current();
+
+        assert!(state.observe(identity("second", PopupFocusOwner::Main)));
+        let new_epoch = state.current();
+        assert!(new_epoch > old_epoch);
+
+        let events = [
+            RawEvent::Ime {
+                text: "stale".to_string(),
+                composition: false,
+                epoch: old_epoch,
+            },
+            RawEvent::Ime {
+                text: "current".to_string(),
+                composition: false,
+                epoch: new_epoch,
+            },
+        ];
+        assert_eq!(
+            accepted_text(&events, &state),
+            vec!["current".to_string()],
+            "焦点切换前排队的 Commit 必须在分发前被拒绝"
+        );
+    }
+
+    #[test]
+    fn popup_owner_change_advances_epoch_even_with_same_focus_id() {
+        let mut state = ImeEpochState::new();
+        let main = identity("editor", PopupFocusOwner::Main);
+        assert!(!state.observe(main));
+        let main_epoch = state.current();
+
+        let popup = identity("editor", PopupFocusOwner::Popup("native-menu".to_string()));
+        assert!(state.observe(popup.clone()));
+        let popup_epoch = state.current();
+        assert!(popup_epoch > main_epoch);
+        assert!(!state.accepts(main_epoch, false));
+        assert!(state.accepts(popup_epoch, false));
+
+        assert!(state.observe(identity("editor", PopupFocusOwner::Main)));
+        let back_to_main = state.current();
+        assert!(back_to_main > popup_epoch);
+        assert!(!state.accepts(popup_epoch, false));
+        assert!(state.accepts(back_to_main, false));
+    }
+
+    #[test]
+    fn terminated_window_rejects_even_current_epoch() {
+        let mut state = ImeEpochState::new();
+        state.observe(identity("editor", PopupFocusOwner::Main));
+        let epoch = state.current();
+        assert!(state.accepts(epoch, false));
+        assert!(
+            !state.accepts(epoch, true),
+            "已失效窗口不能接受任何 IME 文本"
+        );
+    }
+
+    #[test]
+    fn idle_focus_change_between_frames_invalidates_old_epoch() {
+        let mut state = ImeEpochState::new();
+        assert!(!observe_ime_focus_after_frame(
+            &mut state,
+            identity("editor", PopupFocusOwner::Main)
+        ));
+        let old_epoch = state.current();
+
+        assert!(observe_ime_focus_after_frame(
+            &mut state,
+            identity("search", PopupFocusOwner::Main)
+        ));
+        let new_epoch = state.current();
+
+        assert!(new_epoch > old_epoch);
+        assert!(
+            !state.accepts(old_epoch, false),
+            "idle/动画/命令改变焦点后，下一轮旧 Commit 必须按旧 epoch 丢弃"
+        );
+        assert!(state.accepts(new_epoch, false));
+    }
+}
+
+#[cfg(test)]
+mod window_attribute_tests {
+    use super::{
+        constrained_client_size, net_moveresize_data, record_window_attribute_apply_failure,
+        scaled_physical_size, select_position_transport, supported_atom, x11_dip_size,
+        x11_position_i16, x11_size_hints_payload, PendingClientSize, PositionTransport,
+        X_HINT_PMAX_SIZE, X_HINT_PMIN_SIZE, X_HINT_PPOSITION, X_HINT_US_POSITION,
+    };
+    use y901_runtime::{WindowAttributes, WindowPosition, WindowSize};
+
+    fn hint_word(payload: &[u8], index: usize) -> i32 {
+        i32::from_le_bytes(
+            payload[index * 4..index * 4 + 4]
+                .try_into()
+                .expect("CARD32"),
+        )
+    }
+
+    #[test]
+    fn runtime_position_rejects_i16_overflow_and_accepts_negative_coordinates() {
+        assert_eq!(
+            x11_position_i16(WindowPosition::new(-120, 80), 1.25).unwrap(),
+            (-150, 100)
+        );
+        let error = x11_position_i16(WindowPosition::new(40_000, 0), 1.0)
+            .expect_err("超出 i16 的位置必须在发请求前失败");
+        assert!(error.contains("i16"), "{error}");
+    }
+
+    #[test]
+    fn physical_size_overflow_is_rejected_instead_of_clamped() {
+        assert_eq!(
+            x11_dip_size(WindowSize::new(u16::MAX as u32, 1), 1.0).unwrap(),
+            (u16::MAX, 1),
+            "恰好 65535 必须允许"
+        );
+        let error = x11_dip_size(WindowSize::new(u16::MAX as u32 + 1, 1), 1.0)
+            .expect_err("65536 像素必须失败，不能静默 clamp");
+        assert!(error.contains("DIP"), "{error}");
+        assert!(error.contains("65535") || error.contains("u16"), "{error}");
+
+        let scaled =
+            x11_dip_size(WindowSize::new(32_768, 100), 2.0).expect_err("缩放后 65536 像素必须失败");
+        assert!(scaled.contains("65536"), "{scaled}");
+
+        let current = constrained_client_size(WindowAttributes::new(), u16::MAX as u32 + 1, 1, 1.0)
+            .expect_err("当前尺寸溢出必须在发请求前失败");
+        assert!(current.contains("u16"), "{current}");
+
+        let hints = x11_size_hints_payload(
+            WindowAttributes::new().with_max_size(70_000, 100),
+            320,
+            200,
+            1.0,
+        )
+        .expect_err("属性中的超限 DIP 尺寸必须在上屏前失败");
+        assert!(hints.contains("DIP"), "{hints}");
+
+        assert_eq!(scaled_physical_size((320, 200), 2.0).unwrap(), (640, 400));
+        let scaled = scaled_physical_size((32_768, 200), 2.0)
+            .expect_err("运行时缩放后的物理尺寸同样不能 clip 到 u16::MAX");
+        assert!(
+            scaled.contains("65536") && scaled.contains("u16"),
+            "{scaled}"
+        );
+    }
+
+    #[test]
+    fn partial_attribute_failure_discards_the_previous_snapshot() {
+        let previous = WindowAttributes::new().with_min_size(320, 200);
+        let attempted = previous.merged(WindowAttributes::new().with_min_size(480, 300));
+        let mut attributes = previous;
+        let mut unknown = false;
+        let mut owner_origin = Some((12, -8));
+        let mut pending = Some(PendingClientSize {
+            target: (320, 200),
+            floor_sequence: 7,
+        });
+
+        record_window_attribute_apply_failure(
+            &mut attributes,
+            &mut unknown,
+            &mut owner_origin,
+            &mut pending,
+            attempted,
+            Some(((480, 300), 42)),
+        );
+
+        assert_eq!(attributes, attempted, "不能继续把旧属性当已确认状态");
+        assert!(unknown, "部分失败后必须明确标记快照不确定");
+        assert_eq!(owner_origin, None, "部分移动后不得复用旧窗口原点");
+        assert_eq!(
+            pending,
+            Some(PendingClientSize {
+                target: (480, 300),
+                floor_sequence: 42,
+            }),
+            "后续几何夹取应基于最近一次尝试，而不是旧尺寸"
+        );
+    }
+
+    #[test]
+    fn partial_attribute_failure_without_geometry_keeps_existing_pending() {
+        let previous = WindowAttributes::new().with_min_size(320, 200);
+        let mut attributes = previous;
+        let mut unknown = false;
+        let mut owner_origin = Some((3, 4));
+        let mut pending = Some(PendingClientSize {
+            target: (480, 300),
+            floor_sequence: 11,
+        });
+
+        record_window_attribute_apply_failure(
+            &mut attributes,
+            &mut unknown,
+            &mut owner_origin,
+            &mut pending,
+            previous.merged(WindowAttributes::new().with_position(20, 30)),
+            None,
+        );
+
+        assert!(unknown);
+        assert_eq!(owner_origin, None);
+        assert_eq!(
+            pending,
+            Some(PendingClientSize {
+                target: (480, 300),
+                floor_sequence: 11,
+            }),
+            "未尝试几何更新时不得清掉已有的 pending 目标"
+        );
+    }
+
+    #[test]
+    fn position_transport_prefers_ewmh_and_has_configure_fallback() {
+        assert_eq!(
+            select_position_transport(true),
+            PositionTransport::NetMoveResizeWindow
+        );
+        assert_eq!(
+            select_position_transport(false),
+            PositionTransport::ConfigureWindow
+        );
+        let data = net_moveresize_data(Some((-7, 9)), Some((640, 480)));
+        assert_eq!(
+            data[0],
+            10 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12)
+        );
+        assert_eq!(data[1] as i32, -7);
+        assert_eq!(data[2], 9);
+        assert_eq!(data[3], 640);
+        assert_eq!(data[4], 480);
+        let position_only = net_moveresize_data(Some((-7, 9)), None);
+        assert_eq!(position_only[0], 10 | (1 << 8) | (1 << 9) | (1 << 12));
+        assert_eq!(&position_only[3..], &[0, 0]);
+        assert!(supported_atom(&[1, 0, 0, 0, 42, 0, 0, 0], 42));
+        assert!(!supported_atom(&[1, 0, 0, 0], 42));
+    }
+
+    #[test]
+    fn non_resizable_clamps_to_limits_before_freezing_current_size() {
+        let attributes = WindowAttributes::new()
+            .with_min_size(320, 200)
+            .with_max_size(640, 480)
+            .with_resizable(false);
+        let target = constrained_client_size(attributes, 200, 100, 1.0).unwrap();
+        assert_eq!(target, (320, 200));
+        let payload =
+            x11_size_hints_payload(attributes, target.0 as u32, target.1 as u32, 1.0).unwrap();
+        let flags = hint_word(&payload, 0) as u32;
+        assert_eq!(flags & (X_HINT_PMIN_SIZE | X_HINT_PMAX_SIZE), 0x30);
+        assert_eq!(hint_word(&payload, 5), 320);
+        assert_eq!(hint_word(&payload, 6), 200);
+        assert_eq!(hint_word(&payload, 7), 320);
+        assert_eq!(hint_word(&payload, 8), 200);
+    }
+
+    #[test]
+    fn explicit_clear_removes_position_and_size_hints() {
+        let attributes = WindowAttributes::new()
+            .with_position(10, 20)
+            .with_min_size(320, 200)
+            .with_max_size(640, 480)
+            .merged(
+                WindowAttributes::new()
+                    .clear_position()
+                    .clear_min_size()
+                    .clear_max_size(),
+            );
+        let payload = x11_size_hints_payload(attributes, 400, 300, 1.0).unwrap();
+        let flags = hint_word(&payload, 0) as u32;
+        assert_eq!(
+            flags & (X_HINT_US_POSITION | X_HINT_PPOSITION | X_HINT_PMIN_SIZE | X_HINT_PMAX_SIZE),
+            0,
+            "清除后重写 WM_NORMAL_HINTS 必须真正移除旧约束"
         );
     }
 }

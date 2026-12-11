@@ -4,8 +4,6 @@
 //! 绝不触碰 `UiTree` / `Host`。这样窗口层可以被任何宿主复用，
 //! 也让"事件翻译"成为可单测的纯函数（见 `y901_runtime::translate`）。
 
-#[cfg(test)]
-use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -210,29 +208,34 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IsWindow,
-    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL,
-    ENDSESSION_LOGOFF, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENS, IDC_SIZEWE, MSG, PM_REMOVE, QS_ALLINPUT, SW_RESTORE, SW_SHOW, WA_INACTIVE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, ENDSESSION_LOGOFF, GWLP_USERDATA,
+    HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MINMAXINFO, MSG,
+    PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WA_INACTIVE,
     WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ENDSESSION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
     WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_POPUP, WS_VISIBLE,
 };
 
-use y901_runtime::{Options, RawEvent, SessionEndGuard, SessionEndInfo};
+use y901_runtime::{
+    Options, RawEvent, SessionEndGuard, SessionEndInfo, WindowAttributes, WindowPosition,
+    WindowSize,
+};
 use y901_ui::tree::MAX_NATIVE_POPUP_LAYERS;
 use y901_ui::{
     Cursor, Key, Modifiers, MouseButton, NativePopupStack, PopupFocusOwner, PopupHosting,
-    PopupImeAnchor, PopupPointerOwner, Pos, Rect, Size, UiTree,
+    PopupImeAnchor, PopupPointerOwner, Pos, Rect, Role, Size, UiTree, Widget,
 };
 
 use crate::backend::D3dBackend;
@@ -391,6 +394,8 @@ struct WindowShared {
     ///
     /// 与其它窗口状态一样按 `HWND` 分桶；多窗口各自持有自己的策略。
     session_end_guard: Option<SessionEndGuard>,
+    /// 当前窗口属性；`WM_GETMINMAXINFO` 在消息回调里直接读取。
+    window_attributes: WindowAttributes,
 }
 
 impl WindowShared {
@@ -412,6 +417,7 @@ impl WindowShared {
             suppress_pointer_capture_lost: false,
             ime: ImeState::default(),
             session_end_guard: None,
+            window_attributes: WindowAttributes::default(),
         }
     }
 }
@@ -430,9 +436,91 @@ static TABLE: Mutex<Option<std::collections::HashMap<isize, WindowShared>>> = Mu
 static WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_FAIL_NEXT_DESTROY: AtomicBool = AtomicBool::new(false);
-/// 只让指定 HWND 的下一次 `set_font` 失败，避免测试间互相污染。
+/// 待注入失败的目标窗口。用多槽而不是单个 HWND：同一测试二进制的多个用例
+/// 会并行创建窗口，单槽会被后写入的目标覆盖，导致注入偶发失效。
 #[cfg(test)]
-static TEST_FAIL_NEXT_SET_FONT_HWND: AtomicIsize = AtomicIsize::new(0);
+static TEST_FAIL_NEXT_SET_FONT_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// 待注入失败的目标窗口（运行期位置 SetWindowPos）。
+#[cfg(test)]
+static TEST_FAIL_NEXT_POSITION_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// 待注入失败的目标窗口（运行期尺寸 SetWindowPos）。
+#[cfg(test)]
+static TEST_FAIL_NEXT_SIZE_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+#[cfg(test)]
+const FULLSCREEN_FAIL_STYLE: u8 = 1;
+#[cfg(test)]
+const FULLSCREEN_FAIL_POSITION: u8 = 2;
+#[cfg(test)]
+const FULLSCREEN_FAIL_MONITOR: u8 = 3;
+#[cfg(test)]
+const FULLSCREEN_FAIL_MOVE: u8 = 4;
+/// 只让指定 HWND 的全屏事务在指定阶段失败。
+#[cfg(test)]
+static TEST_FAIL_NEXT_FULLSCREEN_STEPS: Mutex<Vec<(isize, u8)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn with_test_failure_targets<R>(
+    targets: &Mutex<Vec<isize>>,
+    f: impl FnOnce(&mut Vec<isize>) -> R,
+) -> R {
+    let mut guard = targets.lock().unwrap_or_else(|error| error.into_inner());
+    f(&mut guard)
+}
+
+#[cfg(test)]
+fn inject_test_failure(targets: &Mutex<Vec<isize>>, hwnd: HWND) {
+    with_test_failure_targets(targets, |targets| targets.push(hwnd as isize));
+}
+
+#[cfg(test)]
+fn take_test_failure(targets: &Mutex<Vec<isize>>, hwnd: HWND) -> bool {
+    with_test_failure_targets(targets, |targets| {
+        let Some(index) = targets.iter().position(|&target| target == hwnd as isize) else {
+            return false;
+        };
+        targets.swap_remove(index);
+        true
+    })
+}
+
+#[cfg(test)]
+fn test_failure_pending(targets: &Mutex<Vec<isize>>, hwnd: HWND) -> bool {
+    with_test_failure_targets(targets, |targets| targets.contains(&(hwnd as isize)))
+}
+
+#[cfg(test)]
+fn inject_fullscreen_failure(hwnd: HWND, step: u8) {
+    let mut guard = TEST_FAIL_NEXT_FULLSCREEN_STEPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    guard.push((hwnd as isize, step));
+}
+
+#[cfg(test)]
+fn fullscreen_failure_injected(hwnd: HWND, step: u8) -> bool {
+    let mut guard = TEST_FAIL_NEXT_FULLSCREEN_STEPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(index) = guard
+        .iter()
+        .position(|&(target, expected)| target == hwnd as isize && expected == step)
+    else {
+        return false;
+    };
+    guard.swap_remove(index);
+    true
+}
+
+#[cfg(test)]
+fn fullscreen_failure_pending(hwnd: HWND, step: u8) -> bool {
+    let guard = TEST_FAIL_NEXT_FULLSCREEN_STEPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    guard
+        .iter()
+        .any(|&(target, expected)| target == hwnd as isize && expected == step)
+}
+
 /// 最近一次客户区尺寸。
 static CLASS_READY: OnceLock<bool> = OnceLock::new();
 
@@ -888,19 +976,31 @@ pub(crate) fn dispatch_ime_message(
         ImeAction::Unhandled => unsafe { DefWindowProcW(window_hwnd, msg, wparam, lparam) },
         ImeAction::Redraw => {
             // 不能在 with_shared 闭包里再次取 TABLE 锁。
-            let text = with_shared(queue_owner, String::new(), |shared| {
-                shared.ime.composing_text()
+            let (text, epoch) = with_shared(queue_owner, (String::new(), 0), |shared| {
+                (shared.ime.composing_text(), shared.ime.epoch())
             });
-            let composition = !text.is_empty();
-            push(queue_owner, RawEvent::Ime { text, composition });
+            // `Redraw` 也可能携带空串（START/END、删掉最后一个拼音字符）。
+            // 空串必须仍然走 `Compose("")` 清掉预编辑，不能降级成
+            // `Text("")`，否则控件会把一次清空误当成文本提交。
+            let composition = true;
+            push(
+                queue_owner,
+                RawEvent::Ime {
+                    text,
+                    composition,
+                    epoch,
+                },
+            );
             0
         }
         ImeAction::Commit(text) => {
+            let epoch = with_shared(queue_owner, 0, |shared| shared.ime.epoch());
             push(
                 queue_owner,
                 RawEvent::Ime {
                     text,
                     composition: false,
+                    epoch,
                 },
             );
             0
@@ -1301,8 +1401,256 @@ fn client_size_from_dip(width_dip: u32, height_dip: u32, scale: f32) -> (u32, u3
     )
 }
 
+/// 把启动期客户区物理尺寸夹到窗口属性约束内。
+fn client_size_within_attributes(
+    desired: (u32, u32),
+    attributes: WindowAttributes,
+    scale: f32,
+) -> Result<(u32, u32), String> {
+    let min = attributes
+        .min_size()
+        .map(|size| dip_size_to_px(size, scale))
+        .transpose()?;
+    let max = attributes
+        .max_size()
+        .map(|size| dip_size_to_px(size, scale))
+        .transpose()?;
+    let mut width = desired.0.max(1);
+    let mut height = desired.1.max(1);
+    if let Some((min_w, min_h)) = min {
+        width = width.max(min_w);
+        height = height.max(min_h);
+    }
+    if let Some((max_w, max_h)) = max {
+        width = width.min(max_w);
+        height = height.min(max_h);
+    }
+    Ok((width.max(1), height.max(1)))
+}
+
+/// 根据可缩放性设置 `WS_THICKFRAME` / `WS_MAXIMIZEBOX`。
+///
+/// 只改这两个位：关闭交互式缩放时仍保留最小化与普通标题栏行为，也不碰
+/// 全屏保存/恢复使用的其它样式位。
+fn style_with_resizable(style: u32, resizable: bool) -> u32 {
+    let resize_bits = WS_THICKFRAME | WS_MAXIMIZEBOX;
+    if resizable {
+        style | resize_bits
+    } else {
+        style & !resize_bits
+    }
+}
+
+/// DIP 坐标 → 物理像素；失败表示值超出 Win32 `i32` 坐标范围。
+fn dip_coord_to_px(value: i32, scale: f32) -> Result<i32, String> {
+    let physical = (value as f64 * scale as f64).round();
+    if !physical.is_finite() || physical < i32::MIN as f64 || physical > i32::MAX as f64 {
+        return Err(format!(
+            "窗口坐标 {value} DIP 在 scale={scale} 下超出 Win32 像素范围"
+        ));
+    }
+    Ok(physical as i32)
+}
+
+/// 启动期位置换算。
+///
+/// 始终从原始 DIP 坐标和当前（最终）窗口 scale 计算，不能把创建期已经
+/// 换算过的物理坐标再次缩放，否则跨 DPI 显示器会叠加偏移。
+fn startup_position_px(position: WindowPosition, scale: f32) -> Result<(i32, i32), String> {
+    Ok((
+        dip_coord_to_px(position.x(), scale)?,
+        dip_coord_to_px(position.y(), scale)?,
+    ))
+}
+
+/// DIP 客户区尺寸 → 物理像素；上限按 Win32 `i32` 尺寸字段校验。
+fn dip_size_to_px(size: WindowSize, scale: f32) -> Result<(u32, u32), String> {
+    let width = (size.width() as f64 * scale as f64).round();
+    let height = (size.height() as f64 * scale as f64).round();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < 1.0
+        || height < 1.0
+        || width > i32::MAX as f64
+        || height > i32::MAX as f64
+    {
+        return Err(format!(
+            "窗口尺寸 {}x{} DIP 在 scale={scale} 下超出 Win32 像素范围",
+            size.width(),
+            size.height()
+        ));
+    }
+    Ok((width as u32, height as u32))
+}
+
+/// 当前窗口样式。
+fn window_style(hwnd: HWND) -> u32 {
+    // SAFETY：只读查询；调用点都持有本线程创建的 HWND。
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+}
+
+fn replace_window_style_checked(hwnd: HWND, style: isize) -> Result<isize, String> {
+    // SAFETY：调用者持有本线程创建的 HWND；只写窗口样式。
+    unsafe {
+        SetLastError(0);
+        let previous = SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        if previous == 0 {
+            let error = GetLastError();
+            if error != 0 {
+                return Err(format!(
+                    "SetWindowLongPtrW(GWL_STYLE) 失败（hwnd=0x{:X}, GetLastError={error}）",
+                    hwnd as isize
+                ));
+            }
+        }
+        // 注入点在真实 SetWindowLongPtrW 及其错误检查之后：测试失败路径
+        // 不再绕过平台调用，避免掩盖返回值检查缺失。
+        #[cfg(test)]
+        if fullscreen_failure_injected(hwnd, FULLSCREEN_FAIL_STYLE) {
+            return Err(format!(
+                "注入的全屏样式更新失败（hwnd=0x{:X}）",
+                hwnd as isize
+            ));
+        }
+        Ok(previous)
+    }
+}
+
+fn refresh_window_frame_checked(hwnd: HWND) -> Result<(), String> {
+    // SAFETY：调用者持有本线程创建的 HWND；只刷新非客户区。
+    let changed = unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        )
+    } != 0;
+    if !changed {
+        return Err(format!(
+            "SetWindowPos(SWP_FRAMECHANGED) 失败（hwnd=0x{:X}）",
+            hwnd as isize
+        ));
+    }
+    #[cfg(test)]
+    if fullscreen_failure_injected(hwnd, FULLSCREEN_FAIL_POSITION) {
+        return Err(format!(
+            "注入的全屏边框刷新失败（hwnd=0x{:X}）",
+            hwnd as isize
+        ));
+    }
+    Ok(())
+}
+
+fn move_window_checked(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Result<(), String> {
+    // SAFETY：调用者持有本线程创建的 HWND；参数来自显示器或已保存的窗口矩形。
+    if unsafe { MoveWindow(hwnd, x, y, w, h, 1) } == 0 {
+        return Err(format!(
+            "MoveWindow({x},{y},{w},{h}) 失败（hwnd=0x{:X}）",
+            hwnd as isize
+        ));
+    }
+    #[cfg(test)]
+    if fullscreen_failure_injected(hwnd, FULLSCREEN_FAIL_MOVE) {
+        return Err(format!(
+            "注入的全屏矩形更新失败（hwnd=0x{:X}）",
+            hwnd as isize
+        ));
+    }
+    Ok(())
+}
+
+fn restore_window_snapshot(hwnd: HWND, style: isize, rect: (i32, i32, i32, i32)) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Err(error) = replace_window_style_checked(hwnd, style) {
+        errors.push(error);
+    }
+    if let Err(error) = refresh_window_frame_checked(hwnd) {
+        errors.push(error);
+    }
+    if let Err(error) = move_window_checked(hwnd, rect.0, rect.1, rect.2, rect.3) {
+        errors.push(error);
+    }
+    errors
+}
+
+/// 当前窗口 DPI 缩放；测试环境变量仍可固定比例。
+fn window_dpi_scale(hwnd: HWND) -> f32 {
+    forced_dpi_scale().unwrap_or_else(|| {
+        // SAFETY：只读查询；HWND 匹配时 GetDpiForWindow 返回 0 时按 100% 处理。
+        scale_from_dpi(unsafe { GetDpiForWindow(hwnd) })
+    })
+}
+
+/// 已换算为 Win32 外框尺寸的一个 tracking 边界。
+type TrackingSize = Option<(i32, i32)>;
+
+/// `WM_GETMINMAXINFO` 使用的 tracking 尺寸。
+///
+/// Win32 的 min/max tracking size 是**外框**尺寸，而公开 API 的约束描述
+/// **客户区**，所以这里必须按当前样式与 DPI 反算。
+fn minmax_tracking_sizes(
+    attributes: WindowAttributes,
+    dpi: u32,
+    style: u32,
+) -> (TrackingSize, TrackingSize) {
+    let scale = scale_from_dpi(dpi);
+    let convert = |size: Option<WindowSize>| {
+        size.and_then(|size| {
+            let (w, h) = dip_size_to_px(size, scale).ok()?;
+            Some(outer_size_for_client_style(w, h, dpi.max(1), style))
+        })
+    };
+    (
+        convert(attributes.min_size()),
+        convert(attributes.max_size()),
+    )
+}
+
+/// 把客户区 DIP 约束写入 Win32 `MINMAXINFO`。
+fn apply_minmax_info(info: &mut MINMAXINFO, attributes: WindowAttributes, dpi: u32, style: u32) {
+    let (min, max) = minmax_tracking_sizes(attributes, dpi, style);
+    if let Some((w, h)) = min {
+        info.ptMinTrackSize.x = w;
+        info.ptMinTrackSize.y = h;
+    }
+    if let Some((w, h)) = max {
+        info.ptMaxTrackSize.x = w;
+        info.ptMaxTrackSize.y = h;
+        // ptMaxTrackSize 只限制用户拖拽；SW_MAXIMIZE 走 ptMaxSize/ptMaxPosition。
+        // 系统给出的默认值通常等于工作区，先按默认工作区收敛，再在剩余空间内居中。
+        let available_w = if info.ptMaxSize.x > 0 {
+            info.ptMaxSize.x.min(w)
+        } else {
+            w
+        };
+        let available_h = if info.ptMaxSize.y > 0 {
+            info.ptMaxSize.y.min(h)
+        } else {
+            h
+        };
+        if available_w < info.ptMaxSize.x || info.ptMaxSize.x <= 0 {
+            info.ptMaxPosition.x += (info.ptMaxSize.x.max(available_w) - available_w) / 2;
+            info.ptMaxSize.x = available_w;
+        }
+        if available_h < info.ptMaxSize.y || info.ptMaxSize.y <= 0 {
+            info.ptMaxPosition.y += (info.ptMaxSize.y.max(available_h) - available_h) / 2;
+            info.ptMaxSize.y = available_h;
+        }
+    }
+}
+
 /// 按指定 DPI 反算“客户区为给定物理尺寸”所需的外框尺寸。
+#[cfg(test)]
 fn outer_size_for_client(client_w: u32, client_h: u32, dpi: u32) -> (i32, i32) {
+    outer_size_for_client_style(client_w, client_h, dpi, WS_OVERLAPPEDWINDOW)
+}
+
+/// 同 [`outer_size_for_client`]，但使用窗口当前样式位。
+fn outer_size_for_client_style(client_w: u32, client_h: u32, dpi: u32, style: u32) -> (i32, i32) {
     let mut frame = RECT {
         left: 0,
         top: 0,
@@ -1311,7 +1659,7 @@ fn outer_size_for_client(client_w: u32, client_h: u32, dpi: u32) -> (i32, i32) {
     };
     // SAFETY：纯计算，不接触窗口句柄；参数为固定窗口样式与调用方给出的 DPI。
     unsafe {
-        AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi.max(1));
+        AdjustWindowRectExForDpi(&mut frame, style, 0, 0, dpi.max(1));
     }
     (
         (frame.right - frame.left).max(1),
@@ -1347,7 +1695,11 @@ unsafe fn refresh_client_viewport(
         return Ok(current);
     }
 
-    let (win_w, win_h) = outer_size_for_client(desired.0, desired.1, dpi);
+    let style = window_style(hwnd);
+    if style == 0 {
+        return Err("ShowWindow 后读取窗口样式失败".to_string());
+    }
+    let (win_w, win_h) = outer_size_for_client_style(desired.0, desired.1, dpi, style);
     if SetWindowPos(
         hwnd,
         std::ptr::null_mut(),
@@ -1474,9 +1826,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 直接返回 1 会跳过它，导致任务栏/标题栏标题为空。
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_GETMINMAXINFO => {
+            let info = lparam as *mut MINMAXINFO;
+            if !info.is_null() {
+                let attributes = with_shared(hwnd, WindowAttributes::default(), |shared| {
+                    shared.window_attributes
+                });
+                let dpi = (window_dpi_scale(hwnd) * 96.0).round().max(1.0) as u32;
+                apply_minmax_info(&mut *info, attributes, dpi, window_style(hwnd));
+            }
+            0
+        }
         WM_SIZE => {
             let w = (lparam as u32) & 0xFFFF;
             let h = ((lparam as u32) >> 16) & 0xFFFF;
+            // 最小化时系统会发 `WM_SIZE(SIZE_MINIMIZED, 0, 0)`。这不是可渲染
+            // 客户区，不能推进 viewport，更不能制造一个永远重试的 0×0 resize。
+            // 恢复时系统还会再发一次真实的 `SIZE_RESTORED/MAXIMIZED`。
+            if wparam as u32 == SIZE_MINIMIZED || w == 0 || h == 0 {
+                return 0;
+            }
             with_shared(hwnd, (), |shared| shared.size = (w, h));
             push(hwnd, RawEvent::Resize { w, h });
             0
@@ -2145,6 +2514,66 @@ fn plan_popup_ime_target(
     }
 }
 
+/// 语义角色是否属于会驱动 IME 组字的文本类控件。
+///
+/// 角色是静态语义（与当前 `focused` 状态无关），所以切焦后仍可按旧焦点 id
+/// 反查。表控件只在进入单元格编辑时发布 IME 锚点，但角色本身仍按文本类处理。
+fn role_is_ime_text(role: Role) -> bool {
+    role == Role::TEXT_INPUT || role == Role::COMBOBOX || role == Role::TABLE
+}
+
+/// 仅用于按 id 在浮层控件树里递归查找；主树走 `UiTree::find`。
+fn find_widget_in<'a>(node: &'a dyn Widget, id: &str) -> Option<&'a dyn Widget> {
+    if node.id() == id {
+        return Some(node);
+    }
+    node.children()
+        .iter()
+        .find_map(|child| find_widget_in(child.as_ref(), id))
+}
+
+/// 旧焦点控件是否属于文本类角色。
+///
+/// 控件可能已经从树/浮层移除；此时返回 `false`，由 `ime_active` 兜底。
+fn widget_is_ime_text(tree: &UiTree, id: &str) -> bool {
+    if let Some(widget) = tree.find(id) {
+        return role_is_ime_text(widget.role());
+    }
+    tree.popups()
+        .iter()
+        .filter(|popup| popup.widget().is_open())
+        .any(|popup| {
+            find_widget_in(popup.widget(), id).is_some_and(|widget| role_is_ime_text(widget.role()))
+        })
+}
+
+/// 切焦时是否需要一次 `SetFocus(NULL)` + 恢复的“焦点环”。
+///
+/// - `pending`：上一轮恢复失败，必须继续重试；
+/// - `old_focus_is_text`：旧焦点是文本类角色，TSF 自绘候选窗可能仍留在屏幕上；
+/// - `ime_active`：取消前框架仍记录着组字态（IMM 兼容层不一定能清掉 TSF 候选窗）。
+///
+/// 三者都为 `false` 时只推进世代并清 IME 锚点，不做焦点环（例如按钮→按钮）。
+fn needs_ime_focus_cycle(pending: bool, old_focus_is_text: bool, ime_active: bool) -> bool {
+    pending || old_focus_is_text || ime_active
+}
+
+/// 同一焦点 id 时是否可以直接跳过切焦处理。
+///
+/// **pending 时不能跳过**：A→B 恢复失败后焦点回到 A，`last_ime_focus` 仍是 A；
+/// 若按 id 相等提前返回，就不会再重试 `SetFocus`，键盘焦点可能永久为空。
+fn should_skip_ime_focus_change(same_focus: bool, restore_pending: bool) -> bool {
+    same_focus && !restore_pending
+}
+
+/// 纯判定 IME 事件世代是否仍有效。
+///
+/// 窗口身份失效时一律拒绝；`epoch == 0` 表示无世代，只在窗口存活时接受。
+/// 旧实现把 `epoch == 0` 直接当有效，窗口销毁后仍会放行迟到事件。
+fn ime_event_epoch_is_current(epoch: u64, live: bool, current_epoch: u64) -> bool {
+    live && (epoch == 0 || epoch == current_epoch)
+}
+
 /// 一帧原生弹层快照中与 IME 有关的身份信息。
 struct NativePopupImeSnapshot {
     plan: NativePopupSyncPlan,
@@ -2199,6 +2628,11 @@ pub struct Window {
     /// 软件 GDI 上屏的有限重试状态。失败帧会保留整窗脏区，按 16/32/64ms
     /// 退避；成功或达到阈值后清零/升级。
     soft_present_retry: SoftPresentRetry,
+    /// D3D 交换链重建失败的目标尺寸。
+    ///
+    /// 保留该值后由下一帧再次调用 `try_resize`；在成功前不渲染旧布局，
+    /// 避免“逻辑尺寸已变、GPU 仍是旧交换链”的半状态上屏。
+    pending_backend_resize: Option<(u32, u32)>,
     viewport: (u32, u32),
     /// 最近一次 `SetCursor` 事件里的鼠标位置；
     /// 事件消费发生在 `wait_events` 内部，所以在这里记一下，
@@ -2227,6 +2661,8 @@ pub struct Window {
     /// 由 `create_inner` 初始化；ShowWindow 后可能校准一次，运行期由
     /// `WM_DPICHANGED` 处理更新。
     dpi_scale: f32,
+    /// 当前累积窗口属性；会话更新以增量方式合并到这里。
+    window_attributes: WindowAttributes,
     /// 按 `NativePopupStack.layers` 底到顶保存的原生表面表。
     ///
     /// 空表表示当前整栈由主窗口 Overlay 绘制；任何部分失败都会清空整表并
@@ -2240,12 +2676,31 @@ pub struct Window {
     last_requested_native_popup_ids: Vec<String>,
     /// 最近一次实际提交的 IME 目标（HWND + owner-local 坐标），诊断用。
     last_ime_target: Option<(HWND, f32, f32)>,
+    /// 最近一次实际提交的 IME 屏幕坐标；客户区坐标相同但窗口移动时仍需重提。
+    last_ime_screen_target: Option<(HWND, i32, i32)>,
     /// 实际提交 IME 目标的次数；用于证明过渡/关闭帧没有重放旧坐标。
     ime_target_applications: u64,
+    /// 上一帧的框架焦点 id。
+    ///
+    /// 同一个 HWND 内从 A 输入框切到 B 时，Win32 不会触发 `WM_KILLFOCUS`，
+    /// 系统 IME 的自绘候选窗也不会自行关闭。后端靠这份快照识别框架内部焦点
+    /// 变化，并显式取消旧组合。
+    last_ime_focus: Option<String>,
+    /// IME 切焦时曾主动摘除键盘焦点，但恢复尚未成功。
+    ///
+    /// 只在 `SetFocus(NULL)` 已执行且 `SetFocus(target)` 失败时置位；后续
+    /// 事件/帧会继续重试恢复，不能把“当前焦点为空”误判成无需处理。
+    ime_focus_restore_pending: bool,
     /// 当前主题副本，供新建原生弹层时的离屏渲染器使用。
     popup_theme: y901_ui::theme::Theme,
     /// 当前**物理字号**字体副本，供新建原生弹层时的离屏渲染器使用。
     popup_font: y901_runtime::FontConfig,
+    /// 本帧 Inspector overlay；仅桌面调试构建存在。
+    ///
+    /// 由 runtime 每帧通过 `WindowBackend::set_inspector_overlay` 更新。窗口只
+    /// 保存数据，在主业务树渲染之后、上屏之前交给 `inspector::paint` 绘制。
+    #[cfg(feature = "desktop-debug")]
+    inspector_overlay: Option<y901_runtime::inspector::InspectorOverlay>,
     /// **UIA 无障碍桥**（feature `a11y`）。
     ///
     /// 必须在 `ShowWindow` **之前**建立（`accesskit_windows` 的硬约束），
@@ -2300,6 +2755,8 @@ impl Window {
         force_soft_override: Option<bool>,
     ) -> Result<Self, String> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let initial_attributes = options.window_attributes();
+        initial_attributes.validate()?;
 
         // `Options.width/height` 是**客户区尺寸，单位 DIP**（逻辑像素）。
         //
@@ -2314,15 +2771,25 @@ impl Window {
         // 现在用 AdjustWindowRectExForDpi 反算：**客户区恒为调用者说的大小 × scale**。
         let dpi = GetDpiForSystem();
         let scale = create_time_dpi_scale();
-        let client_w = ((options.width() as f32) * scale).round().max(1.0) as i32;
-        let client_h = ((options.height() as f32) * scale).round().max(1.0) as i32;
+        let initial_resizable = initial_attributes.resizable().unwrap_or(true);
+        let style = style_with_resizable(WS_OVERLAPPEDWINDOW, initial_resizable);
+        let (initial_width, initial_height) =
+            initial_attributes.constrain_size(options.width(), options.height());
+        if let Some(size) = initial_attributes.min_size() {
+            dip_size_to_px(size, scale)?;
+        }
+        if let Some(size) = initial_attributes.max_size() {
+            dip_size_to_px(size, scale)?;
+        }
+        let client_w = ((initial_width as f32) * scale).round().max(1.0) as i32;
+        let client_h = ((initial_height as f32) * scale).round().max(1.0) as i32;
         let mut frame = RECT {
             left: 0,
             top: 0,
             right: client_w,
             bottom: client_h,
         };
-        AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
+        AdjustWindowRectExForDpi(&mut frame, style, 0, 0, dpi);
         let win_w = (frame.right - frame.left).max(1);
         let win_h = (frame.bottom - frame.top).max(1);
 
@@ -2363,15 +2830,19 @@ impl Window {
         // **先创建普通窗口，需要全屏再切换**：
         // 这样 `set_fullscreen(true)` 能保存到**真实的"进全屏前"样式与 rect**。
         // 若直接用 `WS_POPUP` 创建，退出全屏时就只能重建一个几何。
-        let style = WS_OVERLAPPEDWINDOW;
+        let start_position = initial_attributes.position();
+        let (create_x, create_y) = match start_position {
+            Some(position) => startup_position_px(position, scale)?,
+            None => (CW_USEDEFAULT, CW_USEDEFAULT),
+        };
         let nccreate_depth = PENDING_NCCREATE.with(|stack| stack.borrow().len());
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            create_x,
+            create_y,
             win_w,
             win_h,
             std::ptr::null_mut(),
@@ -2425,6 +2896,7 @@ impl Window {
         // 生命周期身份查表，不能再裸按 HWND 命中复用后的新表项。
         let installed = with_own_shared(hwnd, &lifecycle, false, |shared| {
             shared.session_end_guard = options.session_end_guard_ref().cloned();
+            shared.window_attributes = initial_attributes;
             shared.counted = true;
             true
         });
@@ -2561,14 +3033,49 @@ impl Window {
             } else {
                 dpi_after
             };
-            let scale_after = forced_dpi_scale().unwrap_or_else(|| scale_from_dpi(dpi_after));
-            let desired = client_size_from_dip(options.width(), options.height(), scale_after);
+            let scale_after = forced_dpi_scale().unwrap_or_else(|| scale_from_dpi(dpi_for_frame));
+            let desired = client_size_within_attributes(
+                client_size_from_dip(options.width(), options.height(), scale_after),
+                initial_attributes,
+                scale_after,
+            )?;
+            if let Some(position) = start_position {
+                let (final_x, final_y) = startup_position_px(position, scale_after)?;
+                // ShowWindow 后窗口已经落到真实显示器；位置必须从原始 DIP 按
+                // 最终窗口 DPI 重新应用，不能基于创建期物理坐标做增量偏移。
+                let positioned = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        final_x,
+                        final_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                } != 0;
+                if !positioned {
+                    return Err(format!(
+                        "ShowWindow 后按最终 DPI 设置窗口位置失败（position={}x{} DIP，scale={scale_after}，hwnd=0x{:X}）",
+                        position.x(),
+                        position.y(),
+                        hwnd as isize
+                    ));
+                }
+            }
             let viewport_after = refresh_client_viewport(hwnd, desired, dpi_for_frame)?;
             if viewport_after != viewport {
                 if let Some(backend) = backend.as_mut() {
                     unsafe {
                         // SAFETY: 同一 GUI 线程、刚创建且尚无外部引用；尺寸 > 0。
-                        backend.resize(viewport_after.0, viewport_after.1);
+                        backend
+                            .try_resize(viewport_after.0, viewport_after.1)
+                            .map_err(|err| {
+                                format!(
+                                    "ShowWindow 后交换链 resize 失败（{}x{}）：{err}",
+                                    viewport_after.0, viewport_after.1
+                                )
+                            })?;
                     }
                 }
                 if let Some(soft) = soft.as_mut() {
@@ -2592,6 +3099,7 @@ impl Window {
                     y901_runtime::render_stats::BackendKind::Soft,
                 ),
                 soft_present_retry: SoftPresentRetry::default(),
+                pending_backend_resize: None,
                 viewport,
                 pending_cursor: None,
                 forced_close: false,
@@ -2601,13 +3109,19 @@ impl Window {
                 base_font_size,
                 font_family,
                 dpi_scale,
+                window_attributes: initial_attributes,
                 popup_surfaces: NativePopupSurfaceTable::default(),
                 native_popup_rebuild_credits: std::collections::HashSet::new(),
                 last_requested_native_popup_ids: Vec::new(),
                 last_ime_target: None,
+                last_ime_screen_target: None,
                 ime_target_applications: 0,
+                last_ime_focus: None,
+                ime_focus_restore_pending: false,
                 popup_theme: theme,
                 popup_font: font.clone(),
+                #[cfg(feature = "desktop-debug")]
+                inspector_overlay: None,
                 #[cfg(feature = "a11y")]
                 a11y,
                 #[cfg(feature = "a11y")]
@@ -2665,6 +3179,386 @@ impl Window {
         }
     }
 
+    /// 把当前客户区尺寸夹到累积属性约束内。
+    ///
+    /// 返回 `true` 表示发出了尺寸调整；实际 `viewport` 更新仍由下一轮
+    /// `WM_SIZE` 驱动，确保所有后端走同一条重排路径。
+    fn enforce_window_size_constraints_for(
+        &self,
+        attributes: WindowAttributes,
+    ) -> Result<bool, String> {
+        self.enforce_window_size_constraints_inner(attributes, !self.fullscreen)
+    }
+
+    /// 退出全屏事务中的尺寸约束：此时逻辑状态仍为 fullscreen=true，
+    /// 但窗口样式已经恢复成普通窗口，必须按 windowed 规则检查。
+    fn enforce_window_size_constraints_after_fullscreen_exit(&self) -> Result<bool, String> {
+        self.enforce_window_size_constraints_inner(self.window_attributes, true)
+    }
+
+    fn enforce_window_size_constraints_inner(
+        &self,
+        attributes: WindowAttributes,
+        windowed: bool,
+    ) -> Result<bool, String> {
+        if !windowed {
+            return Ok(false);
+        }
+        if attributes.min_size().is_none() && attributes.max_size().is_none() {
+            return Ok(false);
+        }
+
+        let min = attributes
+            .min_size()
+            .map(|size| dip_size_to_px(size, self.dpi_scale))
+            .transpose()?;
+        let max = attributes
+            .max_size()
+            .map(|size| dip_size_to_px(size, self.dpi_scale))
+            .transpose()?;
+
+        let mut client = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY：只读当前本线程窗口客户区。
+        if unsafe { GetClientRect(self.hwnd, &mut client) } == 0 {
+            return Err(format!(
+                "读取窗口客户区失败（hwnd=0x{:X}）",
+                self.hwnd as isize
+            ));
+        }
+        let current_w = (client.right - client.left).max(1) as u32;
+        let current_h = (client.bottom - client.top).max(1) as u32;
+        let mut target_w = current_w;
+        let mut target_h = current_h;
+        if let Some((w, h)) = min {
+            target_w = target_w.max(w);
+            target_h = target_h.max(h);
+        }
+        if let Some((w, h)) = max {
+            target_w = target_w.min(w);
+            target_h = target_h.min(h);
+        }
+        target_w = target_w.max(1);
+        target_h = target_h.max(1);
+        if (target_w, target_h) == (current_w, current_h) {
+            return Ok(false);
+        }
+
+        let style = window_style(self.hwnd);
+        let dpi = (self.dpi_scale * 96.0).round().max(1.0) as u32;
+        let (outer_w, outer_h) = outer_size_for_client_style(target_w, target_h, dpi, style);
+        // SAFETY：只改外框尺寸，保持位置与 z-order；不抢焦点。
+        let changed = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                outer_w,
+                outer_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } != 0;
+        if !changed {
+            return Err(format!(
+                "应用窗口尺寸约束失败（hwnd=0x{:X}）",
+                self.hwnd as isize
+            ));
+        }
+        // 注入点放在真实 SetWindowPos 及其返回值检查之后：删掉上面的
+        // `if !changed` 检查时，这个失败测试仍会走到真实调用并暴露问题。
+        #[cfg(test)]
+        if take_test_failure(&TEST_FAIL_NEXT_SIZE_HWNDS, self.hwnd) {
+            return Err("注入的下一次窗口尺寸更新失败".to_string());
+        }
+        let mut actual = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SetWindowPos 返回成功不等于客户区真的落在新约束内：如果
+        // WM_GETMINMAXINFO 仍看到旧缓存，系统会静默夹回旧边界。
+        if unsafe { GetClientRect(self.hwnd, &mut actual) } == 0 {
+            return Err(format!(
+                "应用窗口尺寸约束后读取客户区失败（hwnd=0x{:X}）",
+                self.hwnd as isize
+            ));
+        }
+        let actual_w = (actual.right - actual.left).max(1) as u32;
+        let actual_h = (actual.bottom - actual.top).max(1) as u32;
+        let violates_min = min.is_some_and(|(w, h)| actual_w < w || actual_h < h);
+        let violates_max = max.is_some_and(|(w, h)| actual_w > w || actual_h > h);
+        if violates_min || violates_max {
+            return Err(format!(
+                "应用窗口尺寸约束后客户区仍越界（target={}x{}，actual={}x{}，min={:?}，max={:?}，hwnd=0x{:X}）",
+                target_w,
+                target_h,
+                actual_w,
+                actual_h,
+                min,
+                max,
+                self.hwnd as isize
+            ));
+        }
+        Ok(true)
+    }
+
+    fn apply_window_attributes_impl(&mut self, update: WindowAttributes) -> Result<(), String> {
+        self.require_live_own("更新窗口属性")?;
+        update.validate()?;
+        let merged = self.window_attributes.merged(update);
+        merged.validate()?;
+
+        // 先完成所有可能失败的 DIP→物理换算，避免样式已改、坐标却非法。
+        if let Some(position) = merged.position() {
+            dip_coord_to_px(position.x(), self.dpi_scale)?;
+            dip_coord_to_px(position.y(), self.dpi_scale)?;
+        }
+        if let Some(size) = merged.min_size() {
+            dip_size_to_px(size, self.dpi_scale)?;
+        }
+        if let Some(size) = merged.max_size() {
+            dip_size_to_px(size, self.dpi_scale)?;
+        }
+
+        let original_style = window_style(self.hwnd);
+        if original_style == 0 {
+            return Err(format!(
+                "读取窗口样式失败（hwnd=0x{:X}）",
+                self.hwnd as isize
+            ));
+        }
+        let original_saved_style = self.saved_style;
+        let mut original_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(self.hwnd, &mut original_rect) } == 0 {
+            return Err(format!(
+                "读取窗口矩形失败（hwnd=0x{:X}）",
+                self.hwnd as isize
+            ));
+        }
+        let original_rect = (
+            original_rect.left,
+            original_rect.top,
+            original_rect.right - original_rect.left,
+            original_rect.bottom - original_rect.top,
+        );
+        let was_zoomed = unsafe { IsZoomed(self.hwnd) } != 0;
+        // WM_GETMINMAXINFO 可能由下面的 SetWindowLongPtrW/SetWindowPos 同步派发。
+        // 必须先把本次 merged 约束事务性发布到共享表，否则尺寸夹取会读到旧
+        // min/max；失败时在回滚平台之前恢复旧缓存。
+        let Some(original_shared_attributes) = self.with_live_shared(None, |shared| {
+            Some(std::mem::replace(&mut shared.window_attributes, merged))
+        }) else {
+            return Err(format!(
+                "发布窗口属性前窗口生命周期身份已失效（hwnd=0x{:X}, generation={}）",
+                self.hwnd as isize, self.lifecycle.generation
+            ));
+        };
+        let mut style_changed = false;
+        let mut resized = false;
+        let platform_result =
+            self.apply_window_attributes_platform(update, merged, &mut style_changed, &mut resized);
+        if let Err(error) = platform_result {
+            let mut rollback_errors = Vec::new();
+            if !self.with_live_shared(false, |shared| {
+                shared.window_attributes = original_shared_attributes;
+                true
+            }) {
+                rollback_errors.push(format!(
+                    "恢复共享窗口属性缓存失败（hwnd=0x{:X}）",
+                    self.hwnd as isize
+                ));
+            }
+            rollback_errors.extend(self.rollback_window_attributes_platform(
+                original_style,
+                original_saved_style,
+                original_rect,
+                was_zoomed,
+            ));
+            if rollback_errors.is_empty() {
+                return Err(format!("{error}；已回滚窗口属性"));
+            }
+            return Err(format!(
+                "{error}；回滚窗口属性时仍有错误：{}",
+                rollback_errors.join("；")
+            ));
+        }
+
+        self.window_attributes = merged;
+        if style_changed || resized {
+            request_full_redraw(self.hwnd);
+        }
+        self.require_live_own("更新窗口属性")?;
+        Ok(())
+    }
+
+    fn apply_window_attributes_platform(
+        &mut self,
+        update: WindowAttributes,
+        merged: WindowAttributes,
+        style_changed: &mut bool,
+        resized: &mut bool,
+    ) -> Result<(), String> {
+        if let Some(resizable) = update.resizable() {
+            if self.fullscreen {
+                self.saved_style = style_with_resizable(
+                    if self.saved_style != 0 {
+                        self.saved_style as u32
+                    } else {
+                        WS_OVERLAPPEDWINDOW
+                    },
+                    resizable,
+                ) as isize;
+            } else {
+                if !resizable && unsafe { IsZoomed(self.hwnd) } != 0 {
+                    unsafe {
+                        ShowWindow(self.hwnd, SW_RESTORE);
+                    }
+                }
+                let current_style = window_style(self.hwnd);
+                let next_style = style_with_resizable(current_style, resizable);
+                if next_style != current_style {
+                    // SAFETY：同一 GUI 线程、本对象拥有的 HWND；仅改样式位。
+                    let previous =
+                        unsafe { SetWindowLongPtrW(self.hwnd, GWL_STYLE, next_style as isize) };
+                    if previous == 0 {
+                        return Err(format!(
+                            "设置窗口样式失败（hwnd=0x{:X}）",
+                            self.hwnd as isize
+                        ));
+                    }
+                    *style_changed = true;
+                    // SAFETY：同一 GUI 线程、本对象拥有的 HWND；只重算非客户区。
+                    let changed = unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_FRAMECHANGED
+                                | SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE,
+                        )
+                    } != 0;
+                    if !changed {
+                        return Err(format!(
+                            "刷新窗口边框失败（hwnd=0x{:X}）",
+                            self.hwnd as isize
+                        ));
+                    }
+                }
+            }
+        }
+
+        if update.position().is_some() {
+            if let Some(position) = merged.position() {
+                let x = dip_coord_to_px(position.x(), self.dpi_scale)?;
+                let y = dip_coord_to_px(position.y(), self.dpi_scale)?;
+                // SAFETY：只移动外框，保持尺寸、z-order 与焦点。
+                let moved = unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                } != 0;
+                if !moved {
+                    return Err(format!(
+                        "设置窗口位置失败（hwnd=0x{:X}）",
+                        self.hwnd as isize
+                    ));
+                }
+                // 注入点放在真实 SetWindowPos 及返回值检查之后（见尺寸约束的说明）。
+                #[cfg(test)]
+                if take_test_failure(&TEST_FAIL_NEXT_POSITION_HWNDS, self.hwnd) {
+                    return Err("注入的下一次窗口位置更新失败".to_string());
+                }
+            }
+        }
+
+        *resized = self.enforce_window_size_constraints_for(merged)?;
+        Ok(())
+    }
+
+    fn rollback_window_attributes_platform(
+        &mut self,
+        original_style: u32,
+        original_saved_style: isize,
+        original_rect: (i32, i32, i32, i32),
+        was_zoomed: bool,
+    ) -> Vec<String> {
+        self.saved_style = original_saved_style;
+        let mut errors = Vec::new();
+        if window_style(self.hwnd) != original_style {
+            let previous =
+                unsafe { SetWindowLongPtrW(self.hwnd, GWL_STYLE, original_style as isize) };
+            if previous == 0 {
+                errors.push(format!(
+                    "恢复窗口样式失败（hwnd=0x{:X}）",
+                    self.hwnd as isize
+                ));
+            }
+            let changed = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            } != 0;
+            if !changed {
+                errors.push(format!(
+                    "恢复窗口边框失败（hwnd=0x{:X}）",
+                    self.hwnd as isize
+                ));
+            }
+        }
+        let changed = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                std::ptr::null_mut(),
+                original_rect.0,
+                original_rect.1,
+                original_rect.2,
+                original_rect.3,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } != 0;
+        if !changed {
+            errors.push(format!(
+                "恢复窗口矩形失败（hwnd=0x{:X}）",
+                self.hwnd as isize
+            ));
+        }
+        if was_zoomed && unsafe { IsZoomed(self.hwnd) } == 0 {
+            unsafe {
+                ShowWindow(self.hwnd, SW_MAXIMIZE);
+            }
+        }
+        errors
+    }
+
     /// 运行时切换 borderless fullscreen。
     ///
     /// 进全屏：保存 `GWL_STYLE` 与 `GetWindowRect`，改为 `WS_POPUP | WS_VISIBLE`，
@@ -2682,45 +3576,52 @@ impl Window {
         if self.fullscreen == on {
             return Ok(()); // 状态机：不重复切换
         }
-        // SAFETY：下面全部只使用本实例的合法 `hwnd`；
-        // `MONITORINFO.cbSize` 按结构体实际大小填写。
-        unsafe {
-            if on {
-                // 保存当前状态（`SetWindowLongPtrW` 的返回值就是旧样式）
-                // 提取当前样式：`SetWindowLongPtrW` 同时是读取器（传相同值返回旧值）。
-                let old = SetWindowLongPtrW(self.hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW as isize);
-                self.saved_style = old;
-                let mut rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                let gr_ok = GetWindowRect(self.hwnd, &mut rect) != 0;
-                self.saved_rect = if gr_ok {
-                    Some((
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                    ))
-                } else {
-                    None
-                };
-
-                SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
-                SetWindowPos(
-                    self.hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-                );
-
-                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
+        let mut constraints_resized = false;
+        if on {
+            // 只读当前样式，不再先写一份默认样式：非可缩放窗口也必须在
+            // 进全屏前保存它真实的 `WS_THICKFRAME` / `WS_MAXIMIZEBOX` 状态。
+            unsafe {
+                SetLastError(0);
+            }
+            let original_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) };
+            if original_style == 0 {
+                let error = unsafe { GetLastError() };
+                if error != 0 {
+                    return Err(format!(
+                        "进入全屏前读取窗口样式失败（hwnd=0x{:X}, GetLastError={error}）",
+                        self.hwnd as isize
+                    ));
+                }
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+                return Err(format!(
+                    "进入全屏前读取窗口矩形失败（hwnd=0x{:X}）",
+                    self.hwnd as isize
+                ));
+            }
+            let original_rect = (
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+            let switched = (|| -> Result<(), String> {
+                replace_window_style_checked(self.hwnd, (WS_POPUP | WS_VISIBLE) as isize)?;
+                refresh_window_frame_checked(self.hwnd)?;
+                let mon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                if mon.is_null() {
+                    return Err(format!(
+                        "MonitorFromWindow 返回空句柄（hwnd=0x{:X}）",
+                        self.hwnd as isize
+                    ));
+                }
+                let mut monitor = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     rcMonitor: RECT {
                         left: 0,
@@ -2736,62 +3637,122 @@ impl Window {
                     },
                     dwFlags: 0,
                 };
-                if GetMonitorInfoW(mon, &mut mi) != 0 {
-                    let r = mi.rcMonitor;
-                    MoveWindow(
-                        self.hwnd,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        1,
-                    );
-                    let mut q = RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    if GetWindowRect(self.hwnd, &mut q) != 0 {}
+                if unsafe { GetMonitorInfoW(mon, &mut monitor) } == 0 {
+                    return Err(format!(
+                        "GetMonitorInfoW 失败（hwnd=0x{:X}）",
+                        self.hwnd as isize
+                    ));
                 }
-            } else {
-                // `SetWindowLongPtrW` 返回 0 既可能是“旧样式本就是 0”也可能是失败，
-                // 所以用 `saved_style != 0` 做兜底：拿不到就用普通窗口样式。
-                let style = if self.saved_style != 0 {
-                    self.saved_style
-                } else {
-                    WS_OVERLAPPEDWINDOW as isize
-                };
-                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
-                SetWindowPos(
+                // 注入点放在真实 MonitorFromWindow/GetMonitorInfoW 返回检查之后：
+                // 删掉平台调用或返回值检查时，测试不会在调用前短路而掩盖问题。
+                #[cfg(test)]
+                if fullscreen_failure_injected(self.hwnd, FULLSCREEN_FAIL_MONITOR) {
+                    return Err(format!(
+                        "注入的全屏显示器查询失败（hwnd=0x{:X}）",
+                        self.hwnd as isize
+                    ));
+                }
+                let target = monitor.rcMonitor;
+                move_window_checked(
                     self.hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-                );
-
-                if let Some((x, y, w, h)) = self.saved_rect {
-                    MoveWindow(self.hwnd, x, y, w, h, 1);
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                )
+            })();
+            if let Err(error) = switched {
+                let rollback = restore_window_snapshot(self.hwnd, original_style, original_rect);
+                return Err(if rollback.is_empty() {
+                    format!("进入全屏失败：{error}；已恢复原窗口状态")
                 } else {
-                    // **不能用 `CW_USEDEFAULT`**：它只对 `CreateWindowExW` 有效，
-                    // 传给 `MoveWindow` 会得到巨大负坐标（实测窗口变成 -127x0）。
-                    let (w, h) = self.viewport;
-                    MoveWindow(self.hwnd, 100, 100, w as i32, h as i32, 1);
+                    format!(
+                        "进入全屏失败：{error}；恢复原窗口状态也失败：{}",
+                        rollback.join("；")
+                    )
+                });
+            }
+            self.saved_style = original_style;
+            self.saved_rect = Some(original_rect);
+        } else {
+            // 退出失败时必须尽量回到切换前的全屏快照；状态只在全部成功后才翻转。
+            unsafe {
+                SetLastError(0);
+            }
+            let fullscreen_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) };
+            if fullscreen_style == 0 {
+                let error = unsafe { GetLastError() };
+                if error != 0 {
+                    return Err(format!(
+                        "退出全屏前读取窗口样式失败（hwnd=0x{:X}, GetLastError={error}）",
+                        self.hwnd as isize
+                    ));
                 }
-                let mut q = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                if GetWindowRect(self.hwnd, &mut q) != 0 {}
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+                return Err(format!(
+                    "退出全屏前读取窗口矩形失败（hwnd=0x{:X}）",
+                    self.hwnd as isize
+                ));
+            }
+            let fullscreen_rect = (
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+            let style = if self.saved_style != 0 {
+                self.saved_style
+            } else {
+                WS_OVERLAPPEDWINDOW as isize
+            };
+            let target_rect = self.saved_rect.unwrap_or_else(|| {
+                // **不能用 `CW_USEDEFAULT`**：它只对 `CreateWindowExW` 有效，
+                // 传给 `MoveWindow` 会得到巨大负坐标（实测窗口变成 -127x0）。
+                let (w, h) = self.viewport;
+                (100, 100, w.max(1) as i32, h.max(1) as i32)
+            });
+            let switched = (|| -> Result<bool, String> {
+                replace_window_style_checked(self.hwnd, style)?;
+                refresh_window_frame_checked(self.hwnd)?;
+                move_window_checked(
+                    self.hwnd,
+                    target_rect.0,
+                    target_rect.1,
+                    target_rect.2,
+                    target_rect.3,
+                )?;
+                // 约束应用属于退出全屏事务的一部分：失败时回到全屏快照，
+                // 不得先提交 fullscreen=false 留下不可重试的半状态。
+                self.enforce_window_size_constraints_after_fullscreen_exit()
+            })();
+            match switched {
+                Ok(resized) => constraints_resized = resized,
+                Err(error) => {
+                    let rollback =
+                        restore_window_snapshot(self.hwnd, fullscreen_style, fullscreen_rect);
+                    return Err(if rollback.is_empty() {
+                        format!("退出全屏失败：{error}；已恢复全屏状态")
+                    } else {
+                        format!(
+                            "退出全屏失败：{error}；恢复全屏状态也失败：{}",
+                            rollback.join("；")
+                        )
+                    });
+                }
             }
         }
         self.fullscreen = on;
         self.with_live_shared((), |shared| shared.fullscreen = on);
+        if constraints_resized {
+            request_full_redraw(self.hwnd);
+        }
         Ok(())
     }
 
@@ -2827,10 +3788,7 @@ impl Window {
     /// 放在这里才能保证“所有路径都乘一次、且只乘一次”。
     pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
         #[cfg(test)]
-        if TEST_FAIL_NEXT_SET_FONT_HWND
-            .compare_exchange(self.hwnd as isize, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
+        if take_test_failure(&TEST_FAIL_NEXT_SET_FONT_HWNDS, self.hwnd) {
             return Err("注入的下一次 set_font 失败".to_string());
         }
         let physical = y901_runtime::FontConfig::new(
@@ -2907,6 +3865,38 @@ impl Window {
         }
         self.sync_backend_dpi_scale(scale);
         Ok(())
+    }
+
+    /// 消费 `WM_DPICHANGED` 留下的 DPI；失败时把值放回 pending 并请求下一帧重试。
+    fn consume_pending_dpi(&mut self, tree: &mut UiTree) -> Result<(), String> {
+        let Some(dpi) = self.with_live_shared(None, |shared| shared.pending_dpi.take()) else {
+            return Ok(());
+        };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        match self.apply_dpi(scale) {
+            Ok(()) => {
+                // 重建后字形图集为空 → 必须整窗重排 + 重绘。
+                self.resize(tree);
+                tree.invalidate_all();
+                Ok(())
+            }
+            Err(err) => {
+                // 同一时刻最多只有一个 GUI 线程；若期间出现了更新的 DPI，不能
+                // 用旧值覆盖它。否则恢复本次值，确保下一次 after_frame 会重试。
+                let retained = self.with_live_shared(None, |shared| {
+                    if shared.pending_dpi.is_none() {
+                        shared.pending_dpi = Some(dpi);
+                    }
+                    shared.pending_dpi
+                });
+                tree.invalidate_all();
+                crate::window::request_full_redraw(self.hwnd);
+                Err(format!(
+                    "{err}；已保留 pending DPI {:?} 并请求下一帧重试",
+                    retained
+                ))
+            }
+        }
     }
 
     /// 把窗口级 DPI scale 同步到当前实际使用的渲染后端。
@@ -3212,8 +4202,11 @@ impl Window {
                 }
             }
         }
-        // 尺寸可能在本轮变化
-        self.viewport = self.with_live_shared((0, 0), |shared| shared.size);
+        // 尺寸可能在本轮变化；忽略尚未初始化或被最小化污染的 (0,0)。
+        let (w, h) = self.with_live_shared((0, 0), |shared| shared.size);
+        if w > 0 && h > 0 {
+            self.viewport = (w, h);
+        }
         true
     }
 
@@ -3313,7 +4306,8 @@ impl Window {
         tree: &mut UiTree,
         sync_interval: u32,
     ) -> Result<RenderOutcome, String> {
-        let retry_pending = self.soft_present_retry.retry_at.is_some();
+        let resize_pending = self.pending_backend_resize.is_some();
+        let retry_pending = self.soft_present_retry.retry_at.is_some() || resize_pending;
         if retry_pending && !self.soft_present_retry.due() {
             let after = self.soft_present_retry.remaining().unwrap_or_default();
             return Ok(RenderOutcome::RetryScheduled { after });
@@ -3384,6 +4378,7 @@ impl Window {
             // `sync_native_popup`/`gdi_present` 触碰新窗口。
             return Ok(());
         }
+        self.retry_pending_backend_resize(tree)?;
         // 直接 `render`（测试/宿主路径）可能不经过 `after_frame`。树内失效
         // capture 必须在任何渲染/表面同步前收口，否则本帧会继续按旧 owner
         // 抓取，并把 `Lost` 永久留在树里。
@@ -3409,6 +4404,10 @@ impl Window {
             self.sync_native_popup(tree, false);
             return Ok(());
         }
+        // 先克隆本帧 overlay，避免后续 `soft`/`backend` 的可变借用在绘制阶段与
+        // `self.inspector_overlay` 冲突。`None` 时下列分支没有额外绘制开销。
+        #[cfg(feature = "desktop-debug")]
+        let inspector_overlay = self.inspector_overlay.clone();
         if self.soft.is_some() {
             use y901_runtime::render_stats as rs;
             // 必须在 `tree.render` 之前快照：render 会清空脏区。
@@ -3460,6 +4459,10 @@ impl Window {
 
             let t_raster = rs::mark(on);
             tree.render(soft);
+            #[cfg(feature = "desktop-debug")]
+            if let Some(overlay) = &inspector_overlay {
+                y901_runtime::inspector::paint(soft, overlay);
+            }
             self.soft_stats.record(rs::StageId::CpuRaster, t_raster);
 
             // GDI 的 `StretchDIBits` 就是软路径的"上屏"，它本身是阻塞调用。
@@ -3531,6 +4534,10 @@ impl Window {
             // **语义是混合的**：含实例生成 + 图片纹理上传 + 字形按需光栅化 + 纹理引用计数。
             let t_command = backend.stats_mark();
             tree.render(backend);
+            #[cfg(feature = "desktop-debug")]
+            if let Some(overlay) = &inspector_overlay {
+                y901_runtime::inspector::paint(backend, overlay);
+            }
             backend.stats_record(y901_runtime::render_stats::StageId::CommandGen, t_command);
             let (w, h) = self.viewport;
             // SAFETY：`backend` 与 `self.hwnd` 都来自同一个 `Window`，`w`/`h` 取自当前客户区；
@@ -3539,9 +4546,13 @@ impl Window {
             unsafe {
                 // **上屏失败要传上去**（设备丢失且重建失败 = 这个窗口已无法正常渲染）。
                 // `Ok(visible)` 的 `false` 只表示"被遮挡"，**不是失败**，不应影响控制流。
-                let _visible = backend
-                    .present(self.hwnd, w, h, sync_interval)
-                    .map_err(RenderInnerError::Fatal)?;
+                if let Err(error) = backend.present(self.hwnd, w, h, sync_interval) {
+                    tree.invalidate_all();
+                    crate::window::request_full_redraw(self.hwnd);
+                    return Err(RenderInnerError::TransientPresent(format!(
+                        "D3D 渲染/上屏失败：{error}；已保留整窗脏区等待重试"
+                    )));
+                }
             }
         }
         self.sync_native_popup(tree, true);
@@ -3952,8 +4963,12 @@ impl Window {
         if self
             .last_ime_target
             .is_some_and(|(target, _, _)| target == hwnd)
+            || self
+                .last_ime_screen_target
+                .is_some_and(|(target, _, _)| target == hwnd)
         {
             self.last_ime_target = None;
+            self.last_ime_screen_target = None;
         }
     }
 
@@ -4067,6 +5082,11 @@ impl Window {
             return;
         }
         let (w, h) = self.viewport;
+        if w == 0 || h == 0 {
+            // 最小化帧没有可渲染客户区；不更新 pending、不发起后端 resize。
+            // 恢复时新的 WM_SIZE 会推进 viewport 并重新布局。
+            return;
+        }
         if let Some(soft) = self.soft.as_mut() {
             let rebuilt = soft.resize(w, h);
             tree.layout(Size::new(w as f32, h as f32), soft);
@@ -4078,16 +5098,69 @@ impl Window {
         if let Some(backend) = self.backend.as_mut() {
             let target_rebuilt = unsafe {
                 // SAFETY: backend 由本窗口创建，hwnd 仍有效；w/h 来自当前客户区。
-                backend.resize(w, h)
+                backend.try_resize(w, h)
             };
-            tree.layout(Size::new(w as f32, h as f32), backend);
-            // **尺寸变了 = 自持 RT 被重建 = 内容全部丢失**。
-            // 必须整窗重绘：否则只有脏区被清画，其余保持未初始化
-            // → blit 出一片**纯黑**（alpha=0）。这是"代码明明画了，屏幕却黑"的典型来源。
-            if target_rebuilt {
-                tree.invalidate_all();
+            match target_rebuilt {
+                Ok(rebuilt) => {
+                    self.pending_backend_resize = None;
+                    tree.layout(Size::new(w as f32, h as f32), backend);
+                    // **尺寸变了 = 自持 RT 被重建 = 内容全部丢失**。
+                    // 必须整窗重绘：否则只有脏区被清画，其余保持未初始化
+                    // → blit 出一片**纯黑**（alpha=0）。
+                    if rebuilt {
+                        tree.invalidate_all();
+                    }
+                }
+                Err(err) => {
+                    // 后端仍保留旧交换链/旧尺寸。先保留整窗脏区，下一帧在
+                    // render 入口重试 resize；失败期间不得用新布局去上屏。
+                    self.pending_backend_resize = Some((w, h));
+                    tree.invalidate_all();
+                    crate::window::request_full_redraw(self.hwnd);
+                    let failures = self.soft_present_retry.consecutive_failures.max(1);
+                    self.soft_present_retry.consecutive_failures = failures;
+                    self.soft_present_retry.retry_at =
+                        Some(Instant::now() + soft_present_retry_delay(failures));
+                    eprintln!(
+                        "[y901] 交换链 resize 失败（{w}x{h}）：{err}；保留旧布局与脏区，将重试"
+                    );
+                }
             }
         }
+    }
+
+    /// 在展示任何新布局前重试上次失败的交换链 resize。
+    fn retry_pending_backend_resize(&mut self, tree: &mut UiTree) -> Result<(), RenderInnerError> {
+        let Some((w, h)) = self.pending_backend_resize else {
+            return Ok(());
+        };
+        if w == 0 || h == 0 {
+            self.pending_backend_resize = None;
+            return Ok(());
+        }
+        let Some(backend) = self.backend.as_mut() else {
+            self.pending_backend_resize = None;
+            return Ok(());
+        };
+        match unsafe {
+            // SAFETY: backend 由本窗口创建，hwnd 仍有效；尺寸来自待处理的 WM_SIZE。
+            backend.try_resize(w, h)
+        } {
+            Ok(_) => {
+                self.pending_backend_resize = None;
+                tree.layout(Size::new(w as f32, h as f32), backend);
+                tree.invalidate_all();
+                crate::window::request_full_redraw(self.hwnd);
+            }
+            Err(err) => {
+                tree.invalidate_all();
+                crate::window::request_full_redraw(self.hwnd);
+                return Err(RenderInnerError::TransientPresent(format!(
+                    "交换链 resize 仍失败（{w}x{h}）：{err}；已保留整窗脏区并继续重试"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 测试专用：把客户区改成指定尺寸并重排（不走 WM_SIZE）。
@@ -4143,13 +5216,87 @@ impl Window {
         if hwnd == self.hwnd && !self.is_live_own() {
             return;
         }
+        let (screen_x, screen_y) = unsafe { crate::ime::composition_screen_position(hwnd, x, y) };
+        if self.last_ime_screen_target == Some((hwnd, screen_x, screen_y)) {
+            return;
+        }
         // SAFETY：`hwnd` 已确认存活；主窗口还有 lifecycle 身份校验，弹层则由
         // `popup_surface` 唯一持有。函数只读取两个坐标值，不持有裸指针。
-        unsafe {
-            crate::ime::set_composition_position(hwnd, x, y);
+        let applied = unsafe { crate::ime::try_set_composition_position(hwnd, x, y) };
+        if let Some((applied_screen_x, applied_screen_y)) = applied {
+            self.last_ime_target = Some((hwnd, x, y));
+            self.last_ime_screen_target = Some((hwnd, applied_screen_x, applied_screen_y));
+            self.ime_target_applications = self.ime_target_applications.wrapping_add(1);
+        } else {
+            // 不缓存失败坐标，并清掉旧缓存：下一帧同一 anchor 会再次提交。
+            self.last_ime_target = None;
+            self.last_ime_screen_target = None;
         }
-        self.last_ime_target = Some((hwnd, x, y));
-        self.ime_target_applications = self.ime_target_applications.wrapping_add(1);
+    }
+
+    /// 框架内部焦点变化时取消系统 IME 组合。
+    ///
+    /// 这条路径处理的是**同一个顶层 HWND** 内的控件切换。窗口级失焦仍走
+    /// `WM_KILLFOCUS` + `clear_ime_owner_if_source`，两者不能互相替代。
+    ///
+    /// 不是每次控件切焦都需要 `SetFocus(NULL)`/恢复：按钮→按钮这类非文本切换
+    /// 只需清框架状态并推进世代。只有旧焦点是文本类角色、取消前仍有组字，
+    /// 或上一轮恢复失败（pending）时才做焦点环。
+    fn cancel_ime_on_focus_change(&mut self, tree: &UiTree) {
+        let focus = tree.focus();
+        let same_focus = self.last_ime_focus.as_deref() == focus;
+        if should_skip_ime_focus_change(same_focus, self.ime_focus_restore_pending) {
+            return;
+        }
+        let Some(old_focus) = self.last_ime_focus.as_deref() else {
+            // 首次观察焦点：没有“旧焦点”，只记录，不取消。
+            self.last_ime_focus = focus.map(str::to_owned);
+            return;
+        };
+        let old_focus_is_text = widget_is_ime_text(tree, old_focus);
+        let ime_active = self.with_live_shared(false, |shared| shared.ime.active);
+        let needs_cycle = needs_ime_focus_cycle(
+            self.ime_focus_restore_pending,
+            old_focus_is_text,
+            ime_active,
+        );
+        let target = self.keyboard_focus_target();
+        let restore = if needs_cycle {
+            // SAFETY：目标 HWND 来自当前存活主窗口或已应用原生弹层，本函数在
+            // 窗口自己的 UI 线程、after_event/after_frame 中调用。
+            let _accepted = unsafe { crate::ime::cancel_composition(target) };
+            // 微软拼音走 TSF 时，IMM32 兼容层的 CPS_CANCEL 只清组合串，自绘的
+            // `SoPY_Comp` 候选窗仍会留在屏幕上。自定义控件共用同一个 HWND，系统
+            // 看不到"控件级"焦点变化；这里做一次同线程的键盘焦点摘除/恢复，让
+            // TSF 收到真实失焦并收起候选 UI，再把焦点还给当前 HWND。
+            if self.ime_focus_restore_pending || unsafe { GetFocus() } == target {
+                self.ime_focus_restore_pending = true;
+                unsafe {
+                    SetFocus(std::ptr::null_mut());
+                }
+                if unsafe { GetFocus() }.is_null() {
+                    self.apply_keyboard_focus_target(target)
+                } else {
+                    Err("SetFocus(NULL) 后焦点仍未摘除".to_string())
+                }
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        with_shared(self.hwnd, (), |shared| shared.ime.invalidate_focus());
+        self.last_ime_target = None;
+        self.last_ime_screen_target = None;
+        match restore {
+            Ok(()) => {
+                self.ime_focus_restore_pending = false;
+                self.last_ime_focus = focus.map(str::to_owned);
+            }
+            Err(err) => {
+                eprintln!("[y901] IME 切焦后恢复键盘焦点失败（下一帧重试）：{err}");
+            }
+        }
     }
 
     /// 在原生弹层模式下消费 `NativePopupStack.ime_anchor`。
@@ -6302,14 +7449,23 @@ impl Window {
     }
 }
 
+/// 聚焦前只恢复最小化窗口；最大化窗口必须保持最大化。
+fn restore_window_for_focus(hwnd: HWND) {
+    // SAFETY: 调用方在窗口自己的 UI 线程上传入仍由当前生命周期确认的 HWND。
+    // IsIconic 只查询状态；仅当窗口确实最小化时才调用 ShowWindow。
+    if unsafe { IsIconic(hwnd) } != 0 {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+}
+
 impl y901_runtime::window::WindowBackend for Window {
     fn request_focus(&mut self) -> Result<(), String> {
         self.require_live_own("请求窗口聚焦")?;
-        // SAFETY: HWND 已由生命周期身份确认仍属于本对象；三个调用都只在窗口
+        // SAFETY: HWND 已由生命周期身份确认仍属于本对象；恢复动作只在窗口
         // 自己的 UI 线程上执行（run_loop 的会话控制路径）。
-        unsafe {
-            ShowWindow(self.hwnd, SW_RESTORE);
-        }
+        restore_window_for_focus(self.hwnd);
         self.require_live_own("请求窗口聚焦")?;
 
         unsafe {
@@ -6329,6 +7485,10 @@ impl y901_runtime::window::WindowBackend for Window {
         // owner。可聚焦原生弹层存在时，Main 只是背景，不能把它从弹层手里抢走。
         let focus_target = self.keyboard_focus_target();
         self.apply_keyboard_focus_target(focus_target)
+    }
+
+    fn apply_window_attributes(&mut self, attributes: WindowAttributes) -> Result<(), String> {
+        self.apply_window_attributes_impl(attributes)
     }
 
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
@@ -6399,6 +7559,10 @@ impl y901_runtime::window::WindowBackend for Window {
         self.viewport
     }
 
+    fn dpi_scale(&self) -> f32 {
+        self.dpi_scale
+    }
+
     fn relayout(&mut self, tree: &mut UiTree) {
         self.resize(tree);
     }
@@ -6444,6 +7608,19 @@ impl y901_runtime::window::WindowBackend for Window {
         Window::set_font(self, font)
     }
 
+    fn after_event(&mut self, tree: &mut UiTree) {
+        if self.is_live_own() {
+            self.cancel_ime_on_focus_change(tree);
+        }
+    }
+
+    fn ime_event_is_current(&self, epoch: u64) -> bool {
+        // 先确认窗口身份；身份失效时不能把任何事件（包括 epoch == 0）当成有效。
+        let live = self.is_live_own();
+        let current_epoch = self.with_live_shared(0, |shared| shared.ime.epoch());
+        ime_event_epoch_is_current(epoch, live, current_epoch)
+    }
+
     /// 渲染前的平台收尾：IME 定位、字体请求、重绘请求、光标形状、**快照请求**。
     ///
     /// ⚠️ **副作用**：`host.take_snapshot_request()` 为真时会调 `tree.invalidate_all()`，
@@ -6471,6 +7648,7 @@ impl y901_runtime::window::WindowBackend for Window {
             std::mem::replace(&mut shared.dismiss_native_popups, false)
         });
         let dismissed = dismiss_native_popups && tree.close_native_popups() > 0;
+        self.cancel_ime_on_focus_change(tree);
         if tree.popup_hosting() == PopupHosting::NativeWhenClipped {
             self.apply_pending_ime_for_native_stack(tree, host, dismissed);
         } else {
@@ -6492,20 +7670,8 @@ impl y901_runtime::window::WindowBackend for Window {
         // ---- **DPI 变化消费**（WM_DPICHANGED 写入的标记）----
         //
         // `take()` 后置 None → **只在真正变化的那一帧重建**，不会每帧重建。
-        let pending_dpi = self.with_live_shared(None, |s| s.pending_dpi.take());
-        if let Some(dpi) = pending_dpi {
-            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-            // 复用 `apply_dpi`（与 ShowWindow 后的首次校准同一条路径）。
-            match self.apply_dpi(scale) {
-                Ok(()) => {
-                    // 重建后字形图集为空 → 必须整窗重排 + 重绘。
-                    self.resize(tree);
-                    tree.invalidate_all();
-                }
-                // **Err 不 panic、不静默**：apply_dpi 已回滚 scale/字体，
-                // 画面仍可用，只是本次 DPI 变化未生效。
-                Err(err) => eprintln!("[y901] DPI 变化后重建字体失败: {err}"),
-            }
+        if let Err(err) = self.consume_pending_dpi(tree) {
+            eprintln!("[y901] DPI 变化后重建字体失败: {err}");
         }
         if self.take_repaint_request() {
             if self.soft_present_retry.consecutive_failures > 0 {
@@ -6569,6 +7735,15 @@ impl y901_runtime::window::WindowBackend for Window {
             return true;
         }
         false
+    }
+
+    /// 保存 runtime 产出的本帧 Inspector overlay；`None` 表示关闭。
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    fn set_inspector_overlay(
+        &mut self,
+        overlay: Option<y901_runtime::inspector::InspectorOverlay>,
+    ) {
+        self.inspector_overlay = overlay;
     }
 
     /// 取走后端本帧统计（取走语义；未接入/关闭统计时 `None`）。
@@ -6992,11 +8167,664 @@ mod show_window_dpi_tests {
     }
 }
 
+#[cfg(test)]
+mod window_attribute_tests {
+    use super::{
+        apply_minmax_info, dip_coord_to_px, dip_size_to_px, fullscreen_failure_pending,
+        inject_fullscreen_failure, inject_test_failure, minmax_tracking_sizes, move_window_checked,
+        outer_size_for_client, outer_size_for_client_style, refresh_client_viewport,
+        refresh_window_frame_checked, restore_window_for_focus, startup_position_px,
+        style_with_resizable, test_failure_pending, window_style, Window, WindowAttributes,
+        WindowSize, FULLSCREEN_FAIL_MONITOR, FULLSCREEN_FAIL_POSITION,
+        TEST_FAIL_NEXT_POSITION_HWNDS, TEST_FAIL_NEXT_SIZE_HWNDS,
+    };
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, IsIconic, IsZoomed, SendMessageW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, GWL_STYLE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        WM_GETMINMAXINFO, WM_SIZE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MINMAXINFO, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME, WS_VISIBLE,
+    };
+    use y901_runtime::{Options, WindowPosition};
+
+    fn client_size(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert_ne!(GetClientRect(hwnd, &mut rect), 0);
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    fn outer_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32, i32, i32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+        }
+        (
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        )
+    }
+
+    fn query_minmax_info(hwnd: windows_sys::Win32::Foundation::HWND) -> MINMAXINFO {
+        let mut info: MINMAXINFO = unsafe { std::mem::zeroed() };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                &mut info as *mut MINMAXINFO as isize,
+            );
+        }
+        info
+    }
+
+    #[test]
+    fn resizable_style_only_touches_thickframe_and_maximizebox() {
+        let base = WS_OVERLAPPEDWINDOW;
+        let fixed = style_with_resizable(base, false);
+        assert_eq!(fixed & WS_THICKFRAME, 0);
+        assert_eq!(fixed & WS_MAXIMIZEBOX, 0);
+        assert_eq!(
+            fixed & (WS_MINIMIZEBOX | WS_SYSMENU),
+            base & (WS_MINIMIZEBOX | WS_SYSMENU),
+            "最小化/系统菜单不属于交互式缩放，不能被误删"
+        );
+        assert_eq!(style_with_resizable(fixed, true), base);
+    }
+
+    #[test]
+    fn refresh_client_viewport_uses_current_style_metrics() {
+        let options = Options::new("fixed viewport refresh", 320, 200).resizable(false);
+        let window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        let desired = (520, 360);
+        let dpi = (window.dpi_scale * 96.0).round().max(1.0) as u32;
+        // 标准 WS_OVERLAPPEDWINDOW 与去掉 WS_THICKFRAME 的样式在某些 Windows
+        // 主题下会得到相同的非客户区尺寸；使用有明确边框差异的 popup 样式，
+        // 才能让回归真正依赖 `window_style(hwnd)` 的读取结果。
+        let popup_style = WS_POPUP | WS_VISIBLE;
+        unsafe {
+            assert_ne!(
+                SetWindowLongPtrW(hwnd, GWL_STYLE, popup_style as isize),
+                0,
+                "测试前置：切换窗口样式失败"
+            );
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                ),
+                0,
+                "测试前置：刷新窗口边框失败"
+            );
+        }
+        let actual_style = window_style(hwnd);
+        assert_eq!(
+            actual_style & (WS_POPUP | WS_VISIBLE),
+            popup_style,
+            "测试前置：窗口样式必须已切换为 popup"
+        );
+        let popup_outer = outer_size_for_client_style(desired.0, desired.1, dpi, actual_style);
+        let scalable_outer = outer_size_for_client(desired.0, desired.1, dpi);
+        assert_ne!(
+            popup_outer, scalable_outer,
+            "前置条件：popup 样式的非客户区必须与 WS_OVERLAPPEDWINDOW 不同"
+        );
+
+        let actual =
+            unsafe { refresh_client_viewport(hwnd, desired, dpi) }.expect("校准当前样式客户区");
+        assert_eq!(
+            actual, desired,
+            "客户区校准必须使用窗口当前样式反算外框，不能回到固定的 WS_OVERLAPPEDWINDOW"
+        );
+    }
+
+    #[test]
+    fn startup_position_rebases_from_original_dip_on_final_dpi() {
+        let position = WindowPosition::new(120, -80);
+        let system_dpi_px = startup_position_px(position, 1.25).expect("系统 DPI 位置");
+        let final_dpi_px = startup_position_px(position, 1.5).expect("最终 DPI 位置");
+        assert_eq!(system_dpi_px, (150, -100));
+        assert_eq!(final_dpi_px, (180, -120));
+
+        let double_scaled = (
+            dip_coord_to_px(system_dpi_px.0, 1.5).expect("x"),
+            dip_coord_to_px(system_dpi_px.1, 1.5).expect("y"),
+        );
+        assert_eq!(double_scaled, (225, -150));
+        assert_ne!(
+            final_dpi_px, double_scaled,
+            "最终位置必须从原始 DIP 重算，不能把创建期物理坐标再缩放一次"
+        );
+    }
+
+    #[test]
+    fn dip_conversion_rounds_and_rejects_overflow() {
+        assert_eq!(dip_coord_to_px(-120, 1.25).unwrap(), -150);
+        assert_eq!(dip_coord_to_px(121, 1.25).unwrap(), 151);
+        assert!(dip_coord_to_px(i32::MAX, 2.0).is_err());
+        assert_eq!(
+            dip_size_to_px(WindowSize::new(801, 601), 1.25).unwrap(),
+            (1001, 751)
+        );
+        assert!(dip_size_to_px(WindowSize::new(0, 10), 1.0).is_err());
+        assert!(dip_size_to_px(WindowSize::new(u32::MAX, 10), 1.0).is_err());
+    }
+
+    #[test]
+    fn minmax_hints_convert_client_limits_to_outer_tracking_sizes() {
+        let attributes = WindowAttributes::new()
+            .with_min_size(320, 200)
+            .with_max_size(800, 600);
+        let style = style_with_resizable(WS_OVERLAPPEDWINDOW, false);
+        let (min, max) = minmax_tracking_sizes(attributes, 144, style);
+        let expected_min = outer_size_for_client_style(480, 300, 144, style);
+        let expected_max = outer_size_for_client_style(1200, 900, 144, style);
+        assert_eq!(min, Some(expected_min));
+        assert_eq!(max, Some(expected_max));
+        assert!(expected_min.0 > 480 && expected_min.1 > 300);
+    }
+
+    #[test]
+    fn minmax_info_updates_only_configured_tracking_fields() {
+        let mut info: MINMAXINFO = unsafe { std::mem::zeroed() };
+        info.ptMaxSize.x = 111;
+        info.ptMaxPosition.y = 222;
+        let attributes = WindowAttributes::new().with_min_size(300, 180);
+        apply_minmax_info(&mut info, attributes, 96, WS_OVERLAPPEDWINDOW);
+        let (expected, _) = minmax_tracking_sizes(attributes, 96, WS_OVERLAPPEDWINDOW);
+        let expected = expected.expect("min tracking size");
+        assert_eq!((info.ptMinTrackSize.x, info.ptMinTrackSize.y), expected);
+        assert_eq!(info.ptMaxSize.x, 111, "未配置的默认字段必须保留");
+        assert_eq!(info.ptMaxPosition.y, 222, "未配置的默认字段必须保留");
+        assert_eq!((info.ptMaxTrackSize.x, info.ptMaxTrackSize.y), (0, 0));
+    }
+
+    #[test]
+    fn max_size_caps_maximized_window_and_centers_it_in_work_area() {
+        let mut info: MINMAXINFO = unsafe { std::mem::zeroed() };
+        info.ptMaxSize.x = 1920;
+        info.ptMaxSize.y = 1080;
+        info.ptMaxPosition.x = -8;
+        info.ptMaxPosition.y = -8;
+        let attributes = WindowAttributes::new().with_max_size(800, 600);
+        let style = WS_OVERLAPPEDWINDOW;
+        apply_minmax_info(&mut info, attributes, 96, style);
+        let expected = outer_size_for_client_style(800, 600, 96, style);
+        assert_eq!((info.ptMaxTrackSize.x, info.ptMaxTrackSize.y), expected);
+        assert_eq!((info.ptMaxSize.x, info.ptMaxSize.y), expected);
+        assert_eq!(info.ptMaxPosition.x, -8 + (1920 - expected.0) / 2);
+        assert_eq!(info.ptMaxPosition.y, -8 + (1080 - expected.1) / 2);
+    }
+
+    #[test]
+    fn runtime_constraint_expansion_is_published_before_resize() {
+        let options = Options::new("window attributes publish order", 300, 220)
+            .min_size(280, 200)
+            .max_size(320, 240)
+            .resizable(false);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        let scale = window.dpi_scale;
+        let old_shared = window.with_live_shared(WindowAttributes::default(), |shared| {
+            shared.window_attributes
+        });
+        assert_eq!(old_shared.max_size(), Some(WindowSize::new(320, 240)));
+
+        let update = WindowAttributes::new()
+            .with_position(140, 120)
+            .with_min_size(360, 280)
+            .with_max_size(600, 480)
+            .with_resizable(true);
+        window
+            .apply_window_attributes_impl(update)
+            .expect("扩展 min/max 的运行期更新");
+
+        let committed = window.window_attributes;
+        assert_eq!(committed, old_shared.merged(update));
+        assert_eq!(
+            window.with_live_shared(WindowAttributes::default(), |shared| {
+                shared.window_attributes
+            }),
+            committed,
+            "平台调用期间 WM_GETMINMAXINFO 必须已经能读到 merged 约束"
+        );
+
+        let (client_w, client_h) = client_size(hwnd);
+        let min = dip_size_to_px(WindowSize::new(360, 280), scale).expect("min");
+        let max = dip_size_to_px(WindowSize::new(600, 480), scale).expect("max");
+        assert!(
+            client_w >= min.0 as i32 && client_h >= min.1 as i32,
+            "扩大后的 min 必须真实到达，不能被旧 max 静默夹回：client={client_w}x{client_h}, min={min:?}"
+        );
+        assert!(
+            client_w <= max.0 as i32 && client_h <= max.1 as i32,
+            "扩大后的 max 必须保持一致：client={client_w}x{client_h}, max={max:?}"
+        );
+
+        let style = window_style(hwnd);
+        let dpi = (scale * 96.0).round().max(1.0) as u32;
+        let (expected_min, expected_max) = minmax_tracking_sizes(committed, dpi, style);
+        let info = query_minmax_info(hwnd);
+        let expected_min = expected_min.expect("min tracking size");
+        let expected_max = expected_max.expect("max tracking size");
+        assert_eq!((info.ptMinTrackSize.x, info.ptMinTrackSize.y), expected_min);
+        assert_eq!((info.ptMaxTrackSize.x, info.ptMaxTrackSize.y), expected_max);
+
+        let outer = outer_rect(hwnd);
+        assert_eq!(
+            (outer.0, outer.1),
+            (
+                (140.0 * scale).round() as i32,
+                (120.0 * scale).round() as i32
+            ),
+            "运行期位置更新必须与约束更新一起提交"
+        );
+    }
+
+    #[test]
+    fn real_window_applies_style_position_and_size_limits() {
+        let options = Options::new("window attributes", 200, 150)
+            .position(180, 140)
+            .min_size(300, 180)
+            .max_size(900, 700)
+            .resizable(false);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let scale = window.dpi_scale;
+        assert_eq!(
+            window_style(window.hwnd()) & (WS_THICKFRAME | WS_MAXIMIZEBOX),
+            0,
+            "启动期 resizable=false 必须直接建出不可缩放样式"
+        );
+
+        let mut client = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert_ne!(GetClientRect(window.hwnd(), &mut client), 0);
+        }
+        let initial_client = (client.right - client.left, client.bottom - client.top);
+        let initial_min = dip_size_to_px(WindowSize::new(300, 180), scale).expect("initial min");
+        assert!(
+            initial_client.0 >= initial_min.0 as i32 && initial_client.1 >= initial_min.1 as i32,
+            "启动期客户区必须夹到 min_size：{initial_client:?} vs {initial_min:?}"
+        );
+
+        let mut outer = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert_ne!(GetWindowRect(window.hwnd(), &mut outer), 0);
+        }
+        assert_eq!(
+            (outer.left, outer.top),
+            (
+                (180.0 * scale).round() as i32,
+                (140.0 * scale).round() as i32
+            ),
+            "启动期位置必须按 DIP→物理像素应用"
+        );
+
+        window
+            .apply_window_attributes_impl(
+                WindowAttributes::new()
+                    .with_position(260, 190)
+                    .with_min_size(400, 300)
+                    .with_max_size(1200, 900)
+                    .with_resizable(true),
+            )
+            .expect("运行期属性更新");
+        assert_ne!(
+            window_style(window.hwnd()) & WS_THICKFRAME,
+            0,
+            "resizable=true 必须恢复可拖拽边框"
+        );
+        assert_ne!(
+            window_style(window.hwnd()) & WS_MAXIMIZEBOX,
+            0,
+            "resizable=true 必须恢复最大化按钮"
+        );
+
+        client = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert_ne!(GetClientRect(window.hwnd(), &mut client), 0);
+            assert_ne!(GetWindowRect(window.hwnd(), &mut outer), 0);
+        }
+        let client_size = (client.right - client.left, client.bottom - client.top);
+        let min = dip_size_to_px(WindowSize::new(400, 300), scale).expect("min");
+        assert!(
+            client_size.0 >= min.0 as i32 && client_size.1 >= min.1 as i32,
+            "提高 min_size 后当前客户区必须立即被夹到约束内：{client_size:?} vs {min:?}"
+        );
+        assert_eq!(
+            (outer.left, outer.top),
+            (
+                (260.0 * scale).round() as i32,
+                (190.0 * scale).round() as i32
+            ),
+            "运行期位置必须按 DIP→物理像素应用"
+        );
+
+        window
+            .apply_window_attributes_impl(WindowAttributes::new().with_resizable(false))
+            .expect("关闭可缩放");
+        assert_eq!(
+            window_style(window.hwnd()) & (WS_THICKFRAME | WS_MAXIMIZEBOX),
+            0
+        );
+
+        window
+            .apply_window_attributes_impl(
+                WindowAttributes::new()
+                    .clear_position()
+                    .clear_min_size()
+                    .clear_max_size(),
+            )
+            .expect("显式清除窗口属性");
+        assert_eq!(window.window_attributes.position(), None);
+        assert_eq!(window.window_attributes.min_size(), None);
+        assert_eq!(window.window_attributes.max_size(), None);
+        assert_eq!(window.window_attributes.resizable(), Some(false));
+        let shared = window.with_live_shared(WindowAttributes::default(), |shared| {
+            shared.window_attributes
+        });
+        assert_eq!(shared.position(), None);
+        assert_eq!(shared.min_size(), None);
+        assert_eq!(shared.max_size(), None);
+        assert_eq!(shared.resizable(), Some(false), "共享状态必须同步清除约束");
+    }
+
+    #[test]
+    fn failed_runtime_update_rolls_back_platform_state_and_cache() {
+        let options = Options::new("window attributes rollback", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let original_style = window_style(window.hwnd());
+        let original_attributes = window.window_attributes;
+        let original_shared_attributes = window
+            .with_live_shared(WindowAttributes::default(), |shared| {
+                shared.window_attributes
+            });
+        let original_outer = outer_rect(window.hwnd());
+        inject_test_failure(&TEST_FAIL_NEXT_POSITION_HWNDS, window.hwnd());
+
+        let error = window
+            .apply_window_attributes_impl(
+                WindowAttributes::new()
+                    .with_position(60, 70)
+                    .with_min_size(500, 400)
+                    .with_resizable(false),
+            )
+            .expect_err("注入的位置更新失败必须返回 Err");
+        assert!(error.contains("已回滚窗口属性"), "{error}");
+        assert_eq!(
+            window.window_attributes, original_attributes,
+            "平台失败不得提交新缓存"
+        );
+        assert_eq!(
+            window_style(window.hwnd()) & (WS_THICKFRAME | WS_MAXIMIZEBOX),
+            original_style & (WS_THICKFRAME | WS_MAXIMIZEBOX),
+            "样式必须回滚"
+        );
+        assert_eq!(
+            window.with_live_shared(WindowAttributes::default(), |shared| {
+                shared.window_attributes
+            }),
+            original_shared_attributes,
+            "平台失败时共享缓存也必须先恢复到旧约束"
+        );
+        assert_eq!(outer_rect(window.hwnd()), original_outer, "外框必须回滚");
+        assert!(
+            !test_failure_pending(&TEST_FAIL_NEXT_POSITION_HWNDS, window.hwnd()),
+            "失败注入必须恰好被消费一次"
+        );
+    }
+
+    #[test]
+    fn failed_size_application_rolls_back_style_position_and_cache() {
+        let options = Options::new("window attributes size rollback", 320, 200).position(80, 90);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let original_style = window_style(window.hwnd());
+        let original_attributes = window.window_attributes;
+        let original_shared_attributes = window
+            .with_live_shared(WindowAttributes::default(), |shared| {
+                shared.window_attributes
+            });
+        let original_outer = outer_rect(window.hwnd());
+        inject_test_failure(&TEST_FAIL_NEXT_SIZE_HWNDS, window.hwnd());
+
+        let error = window
+            .apply_window_attributes_impl(
+                WindowAttributes::new()
+                    .with_position(200, 160)
+                    .with_min_size(600, 450)
+                    .with_max_size(900, 700)
+                    .with_resizable(false),
+            )
+            .expect_err("注入的尺寸更新失败必须返回 Err");
+        assert!(error.contains("已回滚窗口属性"), "{error}");
+        assert_eq!(
+            window.with_live_shared(WindowAttributes::default(), |shared| {
+                shared.window_attributes
+            }),
+            original_shared_attributes,
+            "尺寸阶段失败后共享缓存必须恢复"
+        );
+        assert_eq!(window.window_attributes, original_attributes);
+        assert_eq!(
+            window_style(window.hwnd()) & (WS_THICKFRAME | WS_MAXIMIZEBOX),
+            original_style & (WS_THICKFRAME | WS_MAXIMIZEBOX),
+            "尺寸阶段失败后样式必须恢复"
+        );
+        assert_eq!(
+            outer_rect(window.hwnd()),
+            original_outer,
+            "尺寸阶段失败后位置和尺寸必须恢复"
+        );
+        assert!(
+            !test_failure_pending(&TEST_FAIL_NEXT_SIZE_HWNDS, window.hwnd()),
+            "尺寸失败注入必须恰好被消费一次"
+        );
+    }
+
+    #[test]
+    fn focus_restore_preserves_maximized_window_and_restores_minimized_one() {
+        let options = Options::new("focus restore", 320, 200);
+        let window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+
+        unsafe {
+            ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        assert_ne!(unsafe { IsZoomed(hwnd) }, 0, "前置条件：窗口已最大化");
+        restore_window_for_focus(hwnd);
+        assert_ne!(
+            unsafe { IsZoomed(hwnd) },
+            0,
+            "聚焦不得把最大化窗口恢复成普通窗口"
+        );
+
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        assert_ne!(unsafe { IsIconic(hwnd) }, 0, "前置条件：窗口已最小化");
+        restore_window_for_focus(hwnd);
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0, "聚焦仍必须恢复最小化窗口");
+    }
+
+    #[test]
+    fn minimized_zero_size_does_not_advance_viewport_or_pending_resize() {
+        let options = Options::new("minimized zero size", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        let original_size = window.with_live_shared((0, 0), |shared| shared.size);
+        let original_viewport = window.viewport;
+        assert_ne!(original_size, (0, 0), "前置条件：窗口已有真实客户区");
+        window.with_live_shared((), |shared| shared.queue.clear());
+
+        unsafe {
+            SendMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED as usize, 0);
+        }
+        assert_eq!(
+            window.with_live_shared((0, 0), |shared| shared.size),
+            original_size,
+            "最小化 WM_SIZE(0,0) 不得覆盖最近一次真实客户区"
+        );
+        assert!(
+            window.with_live_shared(true, |shared| shared.queue.is_empty()),
+            "最小化占位尺寸不得进入 Resize 事件队列"
+        );
+        assert!(window.pump(), "窗口应保持存活");
+        assert_eq!(window.viewport, original_viewport, "pump 不得采用 0×0");
+        assert_eq!(window.pending_backend_resize, None, "不得产生待重试 resize");
+    }
+
+    #[test]
+    fn failed_fullscreen_platform_call_rolls_back_style_rect_and_state() {
+        let options = Options::new("fullscreen rollback", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        let original_style = window_style(hwnd);
+        let original_outer = outer_rect(hwnd);
+
+        inject_fullscreen_failure(hwnd, FULLSCREEN_FAIL_POSITION);
+        let error = window
+            .set_fullscreen(true)
+            .expect_err("注入的 SetWindowPos 失败必须返回 Err");
+        assert!(error.contains("已恢复原窗口状态"), "{error}");
+        assert!(!window.fullscreen, "失败不得翻转 fullscreen 状态");
+        assert!(
+            !window.with_live_shared(true, |shared| shared.fullscreen),
+            "失败不得翻转共享 fullscreen 状态"
+        );
+        assert_eq!(window_style(hwnd), original_style, "窗口样式必须回滚");
+        assert_eq!(outer_rect(hwnd), original_outer, "窗口矩形必须回滚");
+        assert!(
+            !fullscreen_failure_pending(hwnd, FULLSCREEN_FAIL_POSITION),
+            "失败注入必须恰好被消费一次"
+        );
+    }
+
+    #[test]
+    fn failed_fullscreen_monitor_query_rolls_back_style_rect_and_state() {
+        let options = Options::new("fullscreen monitor rollback", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        let original_style = window_style(hwnd);
+        let original_outer = outer_rect(hwnd);
+
+        inject_fullscreen_failure(hwnd, FULLSCREEN_FAIL_MONITOR);
+        let error = window
+            .set_fullscreen(true)
+            .expect_err("注入的显示器查询失败必须返回 Err");
+        assert!(error.contains("已恢复原窗口状态"), "{error}");
+        assert!(!window.fullscreen, "失败不得翻转 fullscreen 状态");
+        assert_eq!(window_style(hwnd), original_style, "窗口样式必须回滚");
+        assert_eq!(outer_rect(hwnd), original_outer, "窗口矩形必须回滚");
+        assert!(
+            !fullscreen_failure_pending(hwnd, FULLSCREEN_FAIL_MONITOR),
+            "失败注入必须恰好被消费一次"
+        );
+    }
+
+    #[test]
+    fn win32_movement_helpers_return_real_call_failures() {
+        let invalid = std::ptr::null_mut();
+        assert!(
+            move_window_checked(invalid, 0, 0, 1, 1).is_err(),
+            "MoveWindow 对无效 HWND 的真实失败必须返回 Err"
+        );
+        assert!(
+            refresh_window_frame_checked(invalid).is_err(),
+            "SetWindowPos 对无效 HWND 的真实失败必须返回 Err"
+        );
+    }
+
+    #[test]
+    fn failed_fullscreen_exit_constraints_keep_fullscreen_state_and_retry() {
+        let options = Options::new("fullscreen exit constraints", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        window.set_fullscreen(true).expect("进入全屏应成功");
+        let hwnd = window.hwnd();
+        let fullscreen_style = window_style(hwnd);
+        let fullscreen_outer = outer_rect(hwnd);
+        // 模拟“窗口逻辑属性已更新，但恢复出来的普通窗口矩形仍违反新约束”。
+        // 不能同时写共享表：WM_GETMINMAXINFO 会在 MoveWindow 阶段提前夹住尺寸，
+        // 让本用例根本走不到退出事务里的约束应用。
+        window.window_attributes = WindowAttributes::new().with_min_size(600, 450);
+
+        inject_test_failure(&TEST_FAIL_NEXT_SIZE_HWNDS, hwnd);
+        let error = window
+            .set_fullscreen(false)
+            .expect_err("退出全屏时注入的约束失败必须返回 Err");
+        assert!(error.contains("已恢复全屏状态"), "{error}");
+        assert!(window.fullscreen, "约束失败后不得提交 fullscreen=false");
+        assert!(
+            window.with_live_shared(false, |shared| shared.fullscreen),
+            "共享状态也不得先翻转"
+        );
+        assert_eq!(window_style(hwnd), fullscreen_style, "必须回滚到全屏样式");
+        assert_eq!(outer_rect(hwnd), fullscreen_outer, "必须回滚到全屏矩形");
+        assert!(
+            !test_failure_pending(&TEST_FAIL_NEXT_SIZE_HWNDS, hwnd),
+            "失败注入必须恰好消费一次"
+        );
+
+        window
+            .set_fullscreen(false)
+            .expect("注入移除后退出全屏应成功");
+        assert!(!window.fullscreen);
+        assert!(!window.with_live_shared(true, |shared| shared.fullscreen));
+        let (client_w, client_h) = client_size(hwnd);
+        assert!(
+            client_w >= 600 && client_h >= 450,
+            "退出成功后最小尺寸约束必须已应用，实际 {client_w}x{client_h}"
+        );
+    }
+}
+
 /// DPI 变更的事务边界：字体重建失败时不得留下“新 scale + 旧字体”的半状态。
 #[cfg(test)]
 mod apply_dpi_transaction_tests {
-    use super::{physical_font_size, Options, Window, TEST_FAIL_NEXT_SET_FONT_HWND};
-    use std::sync::atomic::Ordering;
+    use super::{
+        inject_test_failure, physical_font_size, test_failure_pending, Options, Window,
+        TEST_FAIL_NEXT_SET_FONT_HWNDS,
+    };
+    use y901_ui::layout::Flex;
+    use y901_ui::UiTree;
 
     #[test]
     fn failed_font_rebuild_rolls_back_scale_font_and_backend() {
@@ -7017,7 +8845,7 @@ mod apply_dpi_transaction_tests {
             "前置条件：窗口与后端 scale 应一致"
         );
 
-        TEST_FAIL_NEXT_SET_FONT_HWND.store(window.hwnd() as isize, Ordering::SeqCst);
+        inject_test_failure(&TEST_FAIL_NEXT_SET_FONT_HWNDS, window.hwnd());
         let new_scale = old_scale + 0.25;
         let error = window
             .apply_dpi(new_scale)
@@ -7026,9 +8854,8 @@ mod apply_dpi_transaction_tests {
             error.contains("已回滚"),
             "错误必须明确说明已回滚，实际：{error}"
         );
-        assert_eq!(
-            TEST_FAIL_NEXT_SET_FONT_HWND.swap(0, Ordering::SeqCst),
-            0,
+        assert!(
+            !test_failure_pending(&TEST_FAIL_NEXT_SET_FONT_HWNDS, window.hwnd()),
             "注入必须恰好被目标窗口消费一次"
         );
 
@@ -7071,6 +8898,49 @@ mod apply_dpi_transaction_tests {
             "提交后字体物理字号必须与窗口 scale 一致"
         );
         assert_eq!(window.viewport(), old_viewport);
+    }
+
+    #[test]
+    fn failed_pending_dpi_is_retained_and_retried_next_frame() {
+        let options = Options::new("pending dpi retry", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let mut tree = UiTree::new(Box::new(Flex::column("pending-dpi-root")));
+        window.resize(&mut tree);
+        let _ = window.take_repaint_request();
+
+        let old_scale = window.dpi_scale;
+        let target_dpi = 144;
+        window.with_live_shared((), |shared| {
+            shared.pending_dpi = Some(target_dpi);
+        });
+        inject_test_failure(&TEST_FAIL_NEXT_SET_FONT_HWNDS, window.hwnd());
+
+        let error = window
+            .consume_pending_dpi(&mut tree)
+            .expect_err("注入字体失败后 pending DPI 必须保留");
+        assert!(error.contains("pending DPI"), "{error}");
+        assert!(
+            !test_failure_pending(&TEST_FAIL_NEXT_SET_FONT_HWNDS, window.hwnd()),
+            "失败注入必须恰好被消费一次"
+        );
+        assert_eq!(
+            window.with_live_shared(None, |shared| shared.pending_dpi),
+            Some(target_dpi),
+            "失败后不得丢弃本次 DPI"
+        );
+        assert_eq!(window.dpi_scale, old_scale, "失败帧仍使用旧 scale");
+        assert!(tree.dirty().is_full(), "失败后必须整窗重绘以触发重试");
+        assert!(window.take_repaint_request(), "失败后必须请求下一帧");
+
+        window
+            .consume_pending_dpi(&mut tree)
+            .expect("移除注入后应成功应用保留的 DPI");
+        assert_eq!(
+            window.with_live_shared(None, |shared| shared.pending_dpi),
+            None,
+            "成功后必须清掉 pending DPI"
+        );
+        assert!((window.dpi_scale - 1.5).abs() < 1e-6);
     }
 }
 
@@ -7660,5 +9530,65 @@ mod soft_font_engine_tests {
             engine.face_for(fallback_only).is_some_and(|face| face > 0),
             "缺少的字符必须已经能路由到回退字体面"
         );
+    }
+}
+
+#[cfg(test)]
+mod ime_focus_cycle_tests {
+    use super::{
+        ime_event_epoch_is_current, needs_ime_focus_cycle, role_is_ime_text,
+        should_skip_ime_focus_change,
+    };
+    use y901_ui::Role;
+
+    #[test]
+    fn skip_only_when_focus_is_unchanged_and_no_restore_is_pending() {
+        assert!(should_skip_ime_focus_change(true, false));
+        assert!(
+            !should_skip_ime_focus_change(true, true),
+            "pending 时必须重试，不能因焦点 id 相同而跳过"
+        );
+        assert!(!should_skip_ime_focus_change(false, false));
+        assert!(!should_skip_ime_focus_change(false, true));
+    }
+
+    #[test]
+    fn focus_cycle_is_needed_for_pending_text_or_active_composition() {
+        assert!(needs_ime_focus_cycle(true, false, false));
+        assert!(needs_ime_focus_cycle(false, true, false));
+        assert!(needs_ime_focus_cycle(false, false, true));
+        assert!(needs_ime_focus_cycle(true, true, true));
+        assert!(
+            !needs_ime_focus_cycle(false, false, false),
+            "按钮→按钮等非文本切焦不得做 SetFocus(NULL) 焦点环"
+        );
+    }
+
+    #[test]
+    fn text_roles_are_the_ime_capable_ones() {
+        for role in [Role::TEXT_INPUT, Role::COMBOBOX, Role::TABLE] {
+            assert!(role_is_ime_text(role), "{role:?} 必须按文本类处理");
+        }
+        for role in [
+            Role::BUTTON,
+            Role::TEXT,
+            Role::LIST_ITEM,
+            Role::MENU_ITEM,
+            Role::CHECKBOX,
+        ] {
+            assert!(!role_is_ime_text(role), "{role:?} 不应触发 IME 焦点环");
+        }
+    }
+
+    #[test]
+    fn dead_window_rejects_every_epoch_including_unversioned() {
+        assert!(ime_event_epoch_is_current(0, true, 0));
+        assert!(ime_event_epoch_is_current(7, true, 7));
+        assert!(!ime_event_epoch_is_current(7, true, 6));
+        assert!(
+            !ime_event_epoch_is_current(0, false, 0),
+            "窗口失效时 epoch==0 也不得放行"
+        );
+        assert!(!ime_event_epoch_is_current(7, false, 7));
     }
 }

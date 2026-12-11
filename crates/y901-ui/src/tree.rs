@@ -4,15 +4,17 @@
 //! 拿到的矩形与语义与实际渲染完全一致（同一棵树算出来的）。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use crate::fasthash::{fast_map, FastMap};
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 use crate::event::{EventPhase, MouseButton, PointerCapture};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Pos, Rect, Size};
 use crate::widget::{
     ActionSpec, EventCtx, InputKind, RenderCtx, Role, Semantics, TextMetrics, Widget,
+    DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 对外暴露的节点快照。RPC 的 `get_tree` 直接序列化它。
@@ -136,6 +138,49 @@ impl DebugNodeRef {
             .set("sensitive", self.sensitive)
             .set("origin", origin)
     }
+}
+
+/// Inspector 单次导出的最大节点数。
+///
+/// Inspector 在 UI 线程按需生成；限制上限可以避免一条调试快捷键在超大树上
+/// 造成无法预期的帧停顿。超过上限时只返回前序遍历的前缀。
+pub const DEBUG_INSPECT_MAX_NODES: usize = 4096;
+
+/// Inspector 使用的扁平节点信息。
+///
+/// 与 [`DebugNodeRef`] 的区别：
+/// - 保留 `parent`，调用方可以重建父链；
+/// - 补充 `focusable`、`open`、`clip` 与 `visible_rect`，用于解释“为什么点不到”；
+/// - `label` 只用于开发面板显示，敏感节点固定为 `<redacted>`，不导出 value /
+///   description / state / props。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugInspectNode {
+    /// 节点 id。
+    pub id: String,
+    /// 节点角色名。
+    pub role: String,
+    /// 脱敏后的标签；敏感节点固定为 `<redacted>`。
+    pub label: String,
+    /// 布局矩形。
+    pub rect: Rect,
+    /// 与祖先/自身 clip 和视口相交后的可见矩形。
+    pub visible_rect: Rect,
+    /// 节点自身声明的裁剪矩形。
+    pub clip: Option<Rect>,
+    /// 相对主树或浮层根节点的深度。
+    pub depth: u16,
+    /// 父节点 id；主树根和浮层根为 `None`。
+    pub parent: Option<String>,
+    /// 是否持有键盘焦点。
+    pub focused: bool,
+    /// 是否可接受键盘焦点。
+    pub focusable: bool,
+    /// 当前是否处于打开状态。
+    pub open: bool,
+    /// 是否标记为敏感。
+    pub sensitive: bool,
+    /// 节点来自主树还是某个打开浮层。
+    pub origin: DebugNodeOrigin,
 }
 
 /// 下一个可表示的 `f32`（朝 +∞ 走一格）。
@@ -619,6 +664,38 @@ struct DebugTraceEntry {
     focus_after: Option<String>,
 }
 
+/// 一条脱敏的 action/event trace 摘要。
+///
+/// 只暴露 Inspector 时间线需要的字段；`target`、动作参数、文本与语义值都不包含。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugTraceEntrySummary {
+    /// 环形 trace 内的递增序号。
+    pub sequence: u64,
+    /// 事件类别。
+    pub category: &'static str,
+    /// 可选动作名。
+    pub action_name: Option<String>,
+    /// 本次事件是否改变焦点。
+    pub focus_changed: bool,
+    /// 本次事件产生的命令数量。
+    pub command_count: usize,
+}
+
+/// `UiTree::debug_trace_summary` 的只读结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DebugTraceSummary {
+    /// trace 是否启用。
+    pub enabled: bool,
+    /// 环形缓冲容量；未启用时为 0。
+    pub capacity: usize,
+    /// 当前缓冲条目总数（不受 `limit` 影响）。
+    pub entry_count: usize,
+    /// 因容量上限丢弃的条目数。
+    pub dropped: u64,
+    /// 最近 `limit` 条，按时间从旧到新排列。
+    pub entries: Vec<DebugTraceEntrySummary>,
+}
+
 #[derive(Debug)]
 struct DebugTraceState {
     entries: VecDeque<DebugTraceEntry>,
@@ -681,6 +758,70 @@ impl std::fmt::Display for FocusError {
 
 impl std::error::Error for FocusError {}
 
+/// Runtime-facing command with its timer cancellation guard still attached.
+///
+/// This exists so the event loop can check cancellation immediately before each
+/// `Host::command` call. Dispatching a whole batch first would allow the first
+/// command to cancel a shared token while later commands from the same due batch
+/// still execute.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct DrainedCommand {
+    command: crate::command::Command,
+    cancel: Option<TaskCancellation>,
+}
+
+impl DrainedCommand {
+    /// Whether the originating task was cancelled after it became due.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(TaskCancellation::is_cancelled)
+    }
+
+    /// Consume the wrapper and return the application command.
+    pub fn into_command(self) -> crate::command::Command {
+        self.command
+    }
+}
+
+#[derive(Debug)]
+struct PendingCommand {
+    command: crate::command::Command,
+    cancel: Option<TaskCancellation>,
+}
+
+impl PendingCommand {
+    fn untracked(command: crate::command::Command) -> Self {
+        Self {
+            command,
+            cancel: None,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(TaskCancellation::is_cancelled)
+    }
+}
+
+#[derive(Debug)]
+struct TaskCancellation {
+    cancel: crate::timer::CancelToken,
+    shared_cancel: Option<crate::timer::CancelToken>,
+}
+
+impl TaskCancellation {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self
+                .shared_cancel
+                .as_ref()
+                .is_some_and(crate::timer::CancelToken::is_cancelled)
+    }
+}
+
 /// UI 树：持有根节点、索引、焦点、脏区、浮层与动画。**所有状态变更都从这里发起**，组件本身不持有跨帧状态。
 pub struct UiTree {
     /// 待释放的纹理（卸载时收集，下一帧渲染时交给后端）。
@@ -690,6 +831,11 @@ pub struct UiTree {
     /// 为何要存：事件分发（`event` / `send_focus`）拿不到 `metrics`，
     /// 但命中测试需要与绘制同一个尺寸。存在这里后拷贝进 `EventCtx`。
     scale: f32,
+    /// 平台双击判定间隔。
+    ///
+    /// 桌面运行时从系统设置读取后注入；没有平台值的宿主继续使用
+    /// [`DEFAULT_DOUBLE_CLICK_WINDOW`]。事件分发时拷贝进 `EventCtx`。
+    double_click_window: Duration,
     /// **树级墨迹边距**（像素）：按 `TextStyle::default()`（16px）算出的兜底值。
     ///
     /// 只用于"拿不到节点"的脏区路径（`invalidate_rect` / 广播矩形 / 尚未布局的节点）。
@@ -705,6 +851,31 @@ pub struct UiTree {
     tick_subscribers: usize,
     /// 活动中的动画（key → 动画）。**同 key 重新设置即打断旧动画**。
     animations: Vec<ActiveAnim>,
+    /// 由共享帧时钟推进的一次性任务。
+    timers: Vec<crate::timer::ScheduledTask>,
+    /// 下一个定时任务 id。
+    next_timer_id: u64,
+    /// 本树的 Timer 所有权标记。两棵树即使从同一起点生成相同 id，也不能
+    /// 通过对方返回的 Timer 句柄取消本树任务。
+    timer_owner: Arc<()>,
+    /// 当前是否处在 runtime 标记的事件处理帧内。
+    ///
+    /// 直接调用 `tick_animations` 的库调用方不会被这个状态影响；只有 runtime
+    /// 在消化一批事件前调用 [`Self::begin_frame`] 后，期间新调度的非零延迟任务
+    /// 才跳过本帧 `dt`。
+    timer_frame_active: bool,
+    /// 当前事件帧的起点。任务调度时据此记录帧内偏移；下一帧推进只扣
+    /// `dt - schedule_offset`。
+    timer_frame_started_at: Option<Instant>,
+    /// 当前事件帧序号。每次 [`Self::begin_frame`] 递增；任务记录调度时的序号，
+    /// 从而在本帧 `tick_animations` 之后仍能保持“尚未开始计时”。
+    timer_frame_seq: u64,
+    /// 最近一次帧时钟推进的时间点。
+    ///
+    /// `begin_frame` 写入当前帧起点；直接调用 `tick_animations` 的嵌入方由
+    /// `tick_animations` 写入。这样即使任务在帧边界之外调度，也只需要从调度
+    /// 时刻开始扣减时间，而不是把调度前已经流逝的 `dt` 一并算进去。
+    timer_last_tick_at: Option<Instant>,
     root: Box<dyn Widget>,
     /// Overlay 层的浮层（按开启顺序，后开的在上）。
     popups: Vec<Popup>,
@@ -732,7 +903,7 @@ pub struct UiTree {
     /// 上一轮索引表的**备用缓冲**（布局末尾与 `nodes` 交换，零分配）。
     spare: FastMap<u64, NodeData>,
     /// 组件在本轮分发中产生的命令，等待 `drain_commands` 处理。
-    pending: Vec<crate::command::Command>,
+    pending: Vec<PendingCommand>,
     /// 布局记忆化 + 脏传播。
     cache: crate::layout::LayoutCache,
     /// 本帧待重绘区域。
@@ -842,13 +1013,45 @@ impl UiTree {
         &mut self.animations[last].anim
     }
 
-    /// 推进所有动画一帧。
+    /// 标记一帧事件处理的开始。
     ///
-    /// 返回：`true` = 还有活动动画（主循环应保持快节奏）；
-    /// `false` = 已全部完成（**主循环可以回到休眠节奏，不占 CPU**）。
+    /// runtime 在消化一批原始事件前调用它。这样事件回调、Host idle 或组件命令
+    /// 在本帧新调度的非零延迟任务不会被本帧的 `dt` 提前扣减；任务仍会在下一帧
+    /// 按完整延迟进入计时，`next_timer_wait_after` 也不会让主循环提前唤醒。
     ///
-    /// 副作用：每个未完成动画会标脏它的节点；完成项被移除并触发回调。
+    /// 直接调用 [`Self::tick_animations`] 的调用方无需调用本方法；未标记时
+    /// 保持原有的“按传入 `dt` 累积”语义。
+    pub fn begin_frame(&mut self) {
+        self.timer_frame_active = true;
+        self.timer_frame_started_at = Some(Instant::now());
+        self.timer_last_tick_at = self.timer_frame_started_at;
+        self.timer_frame_seq = self.timer_frame_seq.wrapping_add(1);
+    }
+
+    /// 标记一帧事件处理的结束。
+    ///
+    /// runtime 在每帧所有退出路径（正常、关闭、错误）都必须调用它。清理后，
+    /// 本帧调度的任务不再依赖下一次 `begin_frame` 才能开始计时；直接调用
+    /// `tick_animations` 的库调用方也不会因为遗漏下一次帧边界而永久卡住。
+    pub fn end_frame(&mut self) {
+        self.timer_frame_active = false;
+        self.timer_frame_started_at = None;
+    }
+
+    /// 推进定时任务与所有动画一帧。
+    ///
+    /// 返回：`true` = 还有活动动画或本帧有任务到期；`false` = 本帧没有
+    /// 动画/任务工作。**尚未到期的定时任务不算 `true`**；主循环应通过
+    /// [`Self::next_timer_remaining`] 安排到最近 deadline 的唤醒，而不是
+    /// 因远期任务持续按 16ms 空转。
+    ///
+    /// 副作用：到期任务会被派发；每个未完成动画会标脏它的节点；
+    /// 完成项被移除并触发回调。
     pub fn tick_animations(&mut self, dt: std::time::Duration) -> bool {
+        if !self.timer_frame_active {
+            self.timer_last_tick_at = Some(Instant::now());
+        }
+        let timer_work = self.advance_timers(dt);
         // 先推进所有动画（不碰 self 的其他字段，避免借用冲突）
         let mut dirty_nodes: Vec<String> = Vec::new();
         // **popup 动画需要全帧重绘**：
@@ -902,7 +1105,181 @@ impl UiTree {
             // 弹层完成帧必须**整窗重绘**：遮罩层与弹层覆盖的区域可能不在任何局部脏区内。
             self.invalidate_all();
         }
-        still_running
+        still_running || timer_work
+    }
+
+    /// 调度一个一次性任务，由后续 [`Self::tick_animations`] 的相对时间推进。
+    ///
+    /// 任务到期时：`Command::Node` 变成目标节点的 `UiEvent::Action`；
+    /// `Command::App` 进入 [`Self::drain_commands`] 队列。目标节点不存在时
+    /// 该节点任务被丢弃，不产生 panic。
+    pub fn schedule_task(&mut self, task: crate::timer::UiTask) -> crate::timer::Timer {
+        let id = self.next_timer_id.max(1);
+        self.next_timer_id = self.next_timer_id.saturating_add(1);
+        let (command, remaining, cancel, shared_cancel) = task.into_parts();
+        let (scheduled_frame, schedule_offset) = if remaining.is_zero() {
+            (None, std::time::Duration::ZERO)
+        } else {
+            let tick_at = if self.timer_frame_active {
+                self.timer_frame_started_at.or(self.timer_last_tick_at)
+            } else {
+                self.timer_last_tick_at
+            };
+            let offset = tick_at
+                .map(|started| Instant::now().saturating_duration_since(started))
+                .unwrap_or_default();
+            let scheduled_frame = self.timer_frame_active.then_some(self.timer_frame_seq);
+            (scheduled_frame, offset)
+        };
+        let timer = crate::timer::Timer::new(
+            id,
+            Arc::clone(&self.timer_owner),
+            cancel.clone(),
+            shared_cancel.clone(),
+        );
+        self.timers.push(crate::timer::ScheduledTask {
+            id,
+            remaining,
+            command,
+            cancel,
+            shared_cancel,
+            schedule_offset,
+            scheduled_frame,
+        });
+        timer
+    }
+
+    /// 取消并立即移除一个尚未到期的任务。
+    ///
+    /// 返回 `true` 表示该 id 仍在队列中；已经触发或因目标缺失等原因被移除
+    /// 的任务返回 `false`。注意：尚未触发但已到 deadline 的任务仍可能返回
+    /// `true`，直到下一次 `tick_animations` 派发它。
+    pub fn cancel_timer(&mut self, timer: &crate::timer::Timer) -> bool {
+        if !Arc::ptr_eq(&self.timer_owner, timer.owner()) {
+            return false;
+        }
+        let before = self.timers.len();
+        let id = timer.id();
+        self.timers.retain(|task| task.id != id);
+        let removed = self.timers.len() != before;
+        // Due tasks are moved out of `self.timers` before their batch is
+        // dispatched (or drained into `pending`). In that window `retain`
+        // cannot find them, but cancellation must still be visible to the
+        // due-loop / DrainedCommand checks through the shared task token.
+        timer.cancel();
+        removed
+    }
+
+    /// 尚未取消的定时任务数量。
+    pub fn pending_timer_count(&self) -> usize {
+        self.timers
+            .iter()
+            .filter(|task| !task.is_cancelled())
+            .count()
+    }
+
+    /// 是否存在尚未取消的定时任务。
+    pub fn has_pending_timers(&self) -> bool {
+        self.timers.iter().any(|task| !task.is_cancelled())
+    }
+
+    /// 最近一个未取消定时任务的剩余时间。
+    ///
+    /// 返回 `None` 表示当前没有待执行任务。桌面事件循环用它把空闲等待
+    /// 夹到最近 deadline；远期任务因此只唤醒一次，不会持续进入 16ms 档。
+    pub fn next_timer_remaining(&self) -> Option<std::time::Duration> {
+        self.timers
+            .iter()
+            .filter(|task| !task.is_cancelled())
+            .map(|task| task.remaining)
+            .min()
+    }
+
+    /// 最近任务在已经过去 `elapsed` 后的实际剩余等待时间。
+    ///
+    /// `next_timer_remaining` 是上一次 `tick_animations` 后的相对值；事件循环
+    /// 可能在本帧工作结束后才读取它。对已经被帧时钟推进过的任务，等待值应
+    /// 扣掉这段已流逝时间。当前帧仍在 active 时，本帧刚调度的任务必须保留
+    /// 完整 delay；`end_frame` 之后，则只扣除调度之后的那部分流逝时间，
+    /// 避免把上一帧调度前的等待也计入，同时不丢失调度后已经过的时间。
+    pub fn next_timer_wait_after(
+        &self,
+        elapsed: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        self.timers
+            .iter()
+            .filter(|task| !task.is_cancelled())
+            .map(|task| {
+                if self.timer_frame_active && task.scheduled_frame == Some(self.timer_frame_seq) {
+                    task.remaining
+                } else {
+                    task.remaining
+                        .saturating_sub(elapsed.saturating_sub(task.schedule_offset))
+                }
+            })
+            .min()
+    }
+
+    fn advance_timers(&mut self, dt: std::time::Duration) -> bool {
+        if self.timers.is_empty() {
+            return false;
+        }
+        let mut due = Vec::new();
+        let mut kept = Vec::with_capacity(self.timers.len());
+        for mut task in std::mem::take(&mut self.timers) {
+            if task.is_cancelled() {
+                continue;
+            }
+            if self.timer_frame_active && task.scheduled_frame == Some(self.timer_frame_seq) {
+                kept.push(task);
+                continue;
+            }
+            task.scheduled_frame = None;
+            let effective_dt = dt.saturating_sub(task.schedule_offset);
+            task.schedule_offset = std::time::Duration::ZERO;
+            task.remaining = task.remaining.saturating_sub(effective_dt);
+            if task.remaining.is_zero() {
+                due.push(task);
+            } else {
+                kept.push(task);
+            }
+        }
+        self.timers = kept;
+        let mut worked = false;
+        for task in due {
+            // A previous callback in this same due batch may have cancelled a
+            // shared token. Re-check immediately before dispatching each item.
+            if task.is_cancelled() {
+                continue;
+            }
+            let crate::timer::ScheduledTask {
+                command,
+                cancel,
+                shared_cancel,
+                ..
+            } = task;
+            match command {
+                crate::command::Command::Node {
+                    target,
+                    action,
+                    args,
+                } => {
+                    let _ = self.dispatch_to(&target, &UiEvent::Action { name: action, args });
+                    worked = true;
+                }
+                command => {
+                    self.pending.push(PendingCommand {
+                        command,
+                        cancel: Some(TaskCancellation {
+                            cancel,
+                            shared_cancel,
+                        }),
+                    });
+                    worked = true;
+                }
+            }
+        }
+        worked
     }
 
     /// 挂一个"完成回调"到已存在的动画上。
@@ -939,8 +1316,16 @@ impl UiTree {
         let mut this = Self {
             tick_subscribers: 0,
             animations: Vec::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
+            timer_owner: Arc::new(()),
+            timer_frame_active: false,
+            timer_frame_started_at: None,
+            timer_frame_seq: 0,
+            timer_last_tick_at: None,
             pending_texture_releases: Vec::new(),
             scale: 1.0,
+            double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
             ink_margin: 0.0,
             root,
             popups: Vec::new(),
@@ -1001,6 +1386,19 @@ impl UiTree {
             this.pending_semantic.insert(id);
         }
         this
+    }
+
+    /// 设置平台双击判定间隔。
+    ///
+    /// `Duration::ZERO` 表示禁用所有依赖双击的组件手势。桌面运行时应在建树后、
+    /// 首次事件分发前调用；应用显式设置的控件级间隔仍优先于该值。
+    pub fn set_double_click_window(&mut self, window: Duration) {
+        self.double_click_window = window;
+    }
+
+    /// 当前平台双击判定间隔。
+    pub fn double_click_window(&self) -> Duration {
+        self.double_click_window
     }
 
     /// 当前鼠标悬停的节点 id（最近一次 `MouseMove` 命中且未被移除的结果）。
@@ -1572,6 +1970,10 @@ impl UiTree {
     ///
     /// 主树找不到时会继续搜索浮层，顺序与 [`UiTree::node_semantics`] 一致；
     /// 用于测试、诊断与需要按类型更新浮层内控件的控制器。类型不对返回 `None`。
+    ///
+    /// 注意：直接修改返回的控件**不会**自动标脏或请求布局。几何可能变化时调用
+    /// [`UiTree::mark_layout_dirty`] + [`UiTree::request_layout`]，随后用
+    /// [`UiTree::invalidate`] 标脏；只影响像素时至少调用 `invalidate`。
     pub fn node_as_mut<T: 'static>(&mut self, id: &str) -> Option<&mut T> {
         if let Some(path) = self.find_path(id) {
             let node = self.node_at_mut(&path)?;
@@ -2978,6 +3380,16 @@ impl UiTree {
         self.pending_ime.take()
     }
 
+    /// 当前焦点控件按插入符计算的 IME 锚点（不消费显式 pending）。
+    ///
+    /// 这是给"TSF 输入法不发送组合串"准备的持续回退；`take_pending_ime`
+    /// 仍保持"只有组件显式请求才返回、取走即清空"的旧契约。
+    pub fn focused_ime_anchor(&self) -> Option<Pos> {
+        let path = self.focus_path.as_ref()?;
+        self.node_at_ref(path)
+            .and_then(|widget| widget.ime_anchor())
+    }
+
     /// Tab 遍历：把焦点移到下一个（delta = ±1）可聚焦节点，边界处循环。
     pub fn focus_next(&mut self, delta: i32) -> bool {
         if self.focus_order.is_empty() {
@@ -3479,12 +3891,14 @@ impl UiTree {
         self.nodes.reserve(node_hint);
         self.paint_order.clear();
         self.paint_order.reserve(node_hint);
+        self.focus_order.clear();
         self.modal_root = None;
 
         // 把输出目标打包：既避免过多参数，也明确"它们是一起写的"
         struct Outputs<'a> {
             nodes: &'a mut FastMap<u64, NodeData>,
             order: &'a mut Vec<PaintEntry>,
+            focus_order: &'a mut Vec<Vec<usize>>,
             modal_root: &'a mut Option<Vec<usize>>,
             default_ink: f32,
             metrics: &'a dyn TextMetrics,
@@ -3533,6 +3947,9 @@ impl UiTree {
             if node.is_modal() {
                 *out.modal_root = Some(path.clone());
             }
+            if node.focusable() && !node.is_disabled() {
+                out.focus_order.push(path.clone());
+            }
 
             out.order.push(PaintEntry {
                 parent: parent_entry,
@@ -3571,25 +3988,28 @@ impl UiTree {
         let mut outputs = Outputs {
             nodes: &mut self.nodes,
             order: &mut self.paint_order,
+            focus_order: &mut self.focus_order,
             modal_root: &mut self.modal_root,
             default_ink: ink_default,
             metrics,
         };
         walk(self.root.as_ref(), &mut path, None, None, &mut outputs);
 
-        self.rebuild_focus_order();
+        // 焦点顺序与索引共用同一趟前序遍历。若存在模态作用域，只保留最后
+        // 一个模态子树内的路径 —— 与原先"从 modal_root 重新走一遍"完全等价。
+        if let Some(scope) = self.modal_root.as_ref() {
+            self.focus_order.retain(|path| path.starts_with(scope));
+        }
         // **重解析索引路径缓存**：路径存的是子索引序列，任何同层增删都会让它
         // 指向别的节点（`focus()` / capture 仍报旧 id，事件却发给邻居）。
         // 结构变化必然让布局不再跳过，所以在这里统一重算一次是零额外开销。
         self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
         self.refresh_capture_after_layout();
     }
-    /// 前序遍历一遍，收集所有 focusable 节点；Modal 存在时只看它子树。
+
+    /// 独立重建焦点顺序；仅用于模态作用域失效时的低频修复路径。
     fn rebuild_focus_order(&mut self) {
         fn walk(node: &dyn Widget, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
-            // 关闭节点整棵子树跳过：与 `rebuild_indices` / `render_pass` / `cursor_at`
-            // 完全同构。少这一条会让"关闭的 Dialog 里的 TextInput"进入 Tab 遍历——
-            // 表现为焦点跑到看不见的控件上（点不到、画不出，却能拿到键盘）。
             if !node.is_open() {
                 return;
             }
@@ -4316,6 +4736,7 @@ impl UiTree {
         });
         let mut ctx = EventCtx::new(focus, self.viewport);
         ctx.scale = self.scale;
+        ctx.double_click_window = self.double_click_window;
         ctx
     }
 
@@ -5125,16 +5546,23 @@ impl UiTree {
             // 这个结果 —— 不标脏的话控件状态变了、屏幕却不刷新。
             self.invalidate(&target);
         }
-        self.pending.append(&mut ctx.commands);
+        self.pending.extend(
+            std::mem::take(&mut ctx.commands)
+                .into_iter()
+                .map(PendingCommand::untracked),
+        );
 
-        // 组件请求的 IME 候选窗位置：留给应用层下一帧落实
-        if ctx.ime_candidate.is_some() {
-            self.pending_ime = ctx.ime_candidate;
+        // 组件请求的 IME 候选窗位置：留给应用层下一帧落实。
+        // 文本提交/失焦会显式清除旧请求；不能把“没有新请求”误当成保留旧坐标。
+        if let Some(pos) = ctx.ime_candidate {
+            self.pending_ime = Some(pos);
             self.pending_ime_owner = Some(
                 self.popup_id_owning_target(&target)
                     .map(|id| PopupFocusOwner::Popup(id.to_string()))
                     .unwrap_or(PopupFocusOwner::Main),
             );
+        } else if ctx.ime_candidate_cleared {
+            self.clear_pending_ime();
         }
 
         if followups {
@@ -5255,34 +5683,204 @@ impl UiTree {
     /// 返回的只有 App 级命令。Node 级命令可能级联产生新命令，
     /// 这里用固定轮数上限防止组件互相触发形成死循环。
     pub fn drain_commands(&mut self) -> Vec<crate::command::Command> {
+        self.drain_commands_for_runtime()
+            .into_iter()
+            .filter(|command| !command.is_cancelled())
+            .map(DrainedCommand::into_command)
+            .collect()
+    }
+
+    /// Like [`Self::drain_commands`], but keeps each timer command's
+    /// cancellation guard attached until the runtime is ready to dispatch it.
+    ///
+    /// This is intentionally runtime-facing rather than general API: a Host can
+    /// cancel a shared token while handling one command, so cancellation must be
+    /// re-checked immediately before every subsequent `Host::command` call.
+    #[doc(hidden)]
+    pub fn drain_commands_for_runtime(&mut self) -> Vec<DrainedCommand> {
         let mut app_commands = Vec::new();
         for _round in 0..8 {
             if self.pending.is_empty() {
                 break;
             }
             let batch = std::mem::take(&mut self.pending);
-            let mut deferred = Vec::new();
-            for cmd in batch {
-                match cmd {
+            for pending in batch {
+                if pending.is_cancelled() {
+                    continue;
+                }
+                match pending.command {
                     crate::command::Command::Node {
                         target,
                         action,
                         args,
                     } => {
-                        deferred.push(crate::command::Command::Node {
-                            target: target.clone(),
-                            action: action.clone(),
-                            args: args.clone(),
-                        });
                         let _ = self.dispatch_to(&target, &UiEvent::Action { name: action, args });
                     }
-                    other => app_commands.push(other),
+                    command => app_commands.push(DrainedCommand {
+                        command,
+                        cancel: pending.cancel,
+                    }),
                 }
             }
-            // Node 命令已经投递过，不要重复处理
-            deferred.clear();
         }
         app_commands
+    }
+
+    /// 导出 Inspector 使用的扁平控件树。
+    ///
+    /// 遍历顺序与 [`Self::debug_query_nodes`] 一致：主树前序，随后按打开浮层的
+    /// z-order 从底到顶。关闭节点及其整棵子树会被跳过。返回的节点带父 id，
+    /// 调用方可以据此重建父链，而不必再次全树搜索。
+    ///
+    /// `label` 复用语义树快照的脱敏规则：敏感节点固定为 `<redacted>`；
+    /// value / description / state / props 永远不会进入本结果。
+    ///
+    /// 本方法只读，不修改焦点、脏区、布局请求、IME 候选点或浮层 generation。
+    pub fn debug_inspect_nodes(&self, limit: usize) -> Vec<DebugInspectNode> {
+        #[allow(clippy::too_many_arguments)]
+        fn walk<'a>(
+            node: &'a dyn Widget,
+            focus: Option<&str>,
+            origin: &DebugNodeOrigin,
+            depth: u16,
+            parent: Option<&str>,
+            ancestors: &mut Vec<&'a dyn Widget>,
+            rect_override: Option<Rect>,
+            inherited_clip: Option<Rect>,
+            viewport: Rect,
+            limit: usize,
+            out: &mut Vec<DebugInspectNode>,
+        ) {
+            if out.len() >= limit || !node.is_open() {
+                return;
+            }
+            let mut semantics = decorate_semantics(node.id(), node.semantics(), ancestors);
+            let sensitive = semantics.sensitive;
+            let label = if sensitive {
+                "<redacted>".to_string()
+            } else {
+                semantics.label.clone()
+            };
+            // 不保留 value/description/state/props 的副本，离开本帧后它们随
+            // `semantics` 一起释放。
+            semantics.label.clear();
+            semantics.value.clear();
+            semantics.description.clear();
+            semantics.state = crate::json::Json::Null;
+            semantics.props.clear();
+
+            let rect = rect_override.unwrap_or_else(|| node.rect());
+            let clip = node.clip();
+            // 与 `rebuild_indices` 同构：祖先 clip、自身 clip、逐子 clip 都参与
+            // 可见性计算，否则嵌套滚动容器里的节点会被误报为可见。
+            let effective_clip = match (inherited_clip, clip) {
+                (Some(a), Some(b)) => Some(a.intersect(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let visible_rect = rect
+                .intersect(effective_clip.unwrap_or(viewport))
+                .intersect(viewport);
+            out.push(DebugInspectNode {
+                id: node.id().to_string(),
+                role: node.role().as_str().to_string(),
+                label,
+                rect,
+                visible_rect,
+                clip,
+                depth,
+                parent: parent.map(str::to_string),
+                focused: focus == Some(node.id()),
+                focusable: node.focusable(),
+                open: true,
+                sensitive,
+                origin: origin.clone(),
+            });
+            if out.len() >= limit {
+                return;
+            }
+
+            ancestors.push(node);
+            for child in node.children() {
+                let child_rect = child.rect();
+                let extra = node
+                    .children_clip(child_rect)
+                    .map(|clip| clip.intersect(rect));
+                let child_inherited = match (effective_clip, extra) {
+                    (Some(a), Some(b)) => Some(a.intersect(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                walk(
+                    child.as_ref(),
+                    focus,
+                    origin,
+                    depth.saturating_add(1),
+                    Some(node.id()),
+                    ancestors,
+                    None,
+                    child_inherited,
+                    viewport,
+                    limit,
+                    out,
+                );
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            ancestors.pop();
+        }
+
+        let limit = limit.min(DEBUG_INSPECT_MAX_NODES);
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        let viewport = Rect::new(0.0, 0.0, self.viewport.w.max(0.0), self.viewport.h.max(0.0));
+        let focus = self.focus.as_deref();
+        walk(
+            self.root.as_ref(),
+            focus,
+            &DebugNodeOrigin::Main,
+            0,
+            None,
+            &mut Vec::new(),
+            None,
+            None,
+            viewport,
+            limit,
+            &mut out,
+        );
+        for (z_index, popup) in self
+            .popups
+            .iter()
+            .filter(|popup| popup.widget.is_open())
+            .enumerate()
+        {
+            if out.len() >= limit {
+                break;
+            }
+            let origin = DebugNodeOrigin::Popup {
+                id: popup.id.clone(),
+                z_index: z_index as u32,
+            };
+            walk(
+                popup.widget.as_ref(),
+                focus,
+                &origin,
+                0,
+                None,
+                &mut Vec::new(),
+                Some(popup.rect),
+                None,
+                viewport,
+                limit,
+                &mut out,
+            );
+        }
+        out
     }
 
     /// 在完整控件树上执行只读调试查询。
@@ -5617,6 +6215,40 @@ impl UiTree {
             .set("entryCount", state.entries.len())
             .set("dropped", state.dropped)
             .set("entries", Json::Arr(entries))
+    }
+
+    /// 返回最近 `limit` 条脱敏 action/event 摘要。
+    ///
+    /// 这是只读 API，不启停 trace、不改变序号或 dropped；未启用时返回空摘要。
+    /// 摘要不包含 `target`、动作 args、Text/Composition 内容或任何 Semantics
+    /// label/value/description，供 Inspector 时间线按需调用，不进入 dispatch 热路径。
+    pub fn debug_trace_summary(&self, limit: usize) -> DebugTraceSummary {
+        let Some(state) = self.debug_trace.as_ref() else {
+            return DebugTraceSummary::default();
+        };
+        let start = state
+            .entries
+            .len()
+            .saturating_sub(limit.min(state.entries.len()));
+        let entries = state
+            .entries
+            .iter()
+            .skip(start)
+            .map(|entry| DebugTraceEntrySummary {
+                sequence: entry.sequence,
+                category: entry.category,
+                action_name: entry.action_name.clone(),
+                focus_changed: entry.focus_before.as_deref() != entry.focus_after.as_deref(),
+                command_count: entry.command_count,
+            })
+            .collect();
+        DebugTraceSummary {
+            enabled: true,
+            capacity: state.capacity,
+            entry_count: state.entries.len(),
+            dropped: state.dropped,
+            entries,
+        }
     }
 
     fn record_debug_trace(
@@ -7061,6 +7693,8 @@ mod debug_query_tests {
         value: String,
         sensitive: bool,
         open: bool,
+        clip: Option<Rect>,
+        child_clip: Option<Rect>,
     }
 
     impl Node {
@@ -7073,12 +7707,24 @@ mod debug_query_tests {
                 value: String::new(),
                 sensitive: false,
                 open: true,
+                clip: None,
+                child_clip: None,
             }
         }
 
         fn secret(mut self, value: &str) -> Self {
             self.value = value.to_string();
             self.sensitive = true;
+            self
+        }
+
+        fn clip_to(mut self, clip: Rect) -> Self {
+            self.clip = Some(clip);
+            self
+        }
+
+        fn child_clip(mut self, clip: Rect) -> Self {
+            self.child_clip = Some(clip);
             self
         }
     }
@@ -7135,6 +7781,14 @@ mod debug_query_tests {
 
         fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
             Some(&mut self.kids)
+        }
+
+        fn children_clip(&self, _cell_rect: Rect) -> Option<Rect> {
+            self.child_clip
+        }
+
+        fn clip(&self) -> Option<Rect> {
+            self.clip
         }
 
         fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -7278,6 +7932,108 @@ mod debug_query_tests {
             node_index_before,
             "查询不得重建节点索引表"
         );
+    }
+
+    #[test]
+    fn debug_inspect_exports_parents_visibility_and_redaction_without_mutation() {
+        let sensitive = Node::new("main-sensitive", Vec::new()).secret("INSPECT_SECRET");
+        let root = Node::new("main", vec![Box::new(sensitive)]);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = Metrics;
+        tree.layout(Size::new(320.0, 200.0), &metrics);
+
+        let popup = Node::new(
+            "popup-a",
+            vec![Box::new(Node::new("popup-a-child", Vec::new()))],
+        );
+        assert!(tree.open_popup(Box::new(popup), Rect::new(20.0, 30.0, 120.0, 60.0)));
+        tree.layout(Size::new(320.0, 200.0), &metrics);
+        assert!(tree.set_focus(Some("main-sensitive".to_string())).is_ok());
+
+        let before = tree.debug_snapshot_json().dump();
+        let nodes = tree.debug_inspect_nodes(16);
+        let after = tree.debug_snapshot_json().dump();
+        assert_eq!(before, after, "Inspector 导出必须只读");
+
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["main", "main-sensitive", "popup-a", "popup-a-child"]
+        );
+
+        let root_node = &nodes[0];
+        assert_eq!(root_node.depth, 0);
+        assert_eq!(root_node.parent, None);
+        assert_eq!(root_node.origin, DebugNodeOrigin::Main);
+        assert!(root_node.open);
+        assert_eq!(root_node.visible_rect, root_node.rect);
+
+        let secret = &nodes[1];
+        assert_eq!(secret.parent.as_deref(), Some("main"));
+        assert_eq!(secret.depth, 1);
+        assert!(secret.focused);
+        assert!(secret.focusable);
+        assert!(secret.sensitive);
+        assert_eq!(secret.label, "<redacted>");
+        assert!(
+            !format!("{secret:?}").contains("INSPECT_SECRET"),
+            "脱敏节点不得旁路携带真实值"
+        );
+
+        let popup_root = &nodes[2];
+        assert_eq!(popup_root.rect.x, 20.0);
+        assert!(popup_root.rect.y >= 30.0);
+        assert_eq!(popup_root.rect.w, 120.0);
+        assert!(popup_root.rect.h > 0.0);
+        assert_eq!(
+            popup_root.origin,
+            DebugNodeOrigin::Popup {
+                id: "popup-a".to_string(),
+                z_index: 0
+            }
+        );
+        assert_eq!(nodes[3].parent.as_deref(), Some("popup-a"));
+        assert_eq!(nodes[3].depth, 1);
+
+        assert!(tree.debug_inspect_nodes(0).is_empty());
+        assert_eq!(tree.debug_inspect_nodes(2).len(), 2);
+    }
+
+    #[test]
+    fn debug_inspect_accumulates_ancestor_and_child_clips() {
+        let clipped_leaf = Node::new("clipped-leaf", Vec::new());
+        let scroll = Node::new("scroll", vec![Box::new(clipped_leaf)])
+            .clip_to(Rect::new(8.0, 8.0, 96.0, 20.0));
+        let cell_leaf = Node::new("cell-leaf", Vec::new());
+        let cell = Node::new("cell-parent", vec![Box::new(cell_leaf)])
+            .child_clip(Rect::new(8.0, 32.0, 40.0, 20.0));
+        let root = Node::new("root", vec![Box::new(scroll), Box::new(cell)]);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = Metrics;
+        tree.layout(Size::new(320.0, 200.0), &metrics);
+
+        let nodes = tree.debug_inspect_nodes(16);
+        let by_id = |id: &str| {
+            nodes
+                .iter()
+                .find(|node| node.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+
+        let scroll = by_id("scroll");
+        assert_eq!(scroll.clip, Some(Rect::new(8.0, 8.0, 96.0, 20.0)));
+        assert_eq!(scroll.visible_rect, Rect::new(8.0, 8.0, 96.0, 20.0));
+
+        // 叶子自身 rect 是 16..304；祖先 scroll 的 clip 把它截到 16..104。
+        let clipped_leaf = by_id("clipped-leaf");
+        assert_eq!(clipped_leaf.rect, Rect::new(16.0, 16.0, 288.0, 20.0));
+        assert_eq!(clipped_leaf.visible_rect, Rect::new(16.0, 16.0, 88.0, 12.0));
+
+        // Grid 风格逐子裁切同样必须进入可见矩形。
+        let cell_leaf = by_id("cell-leaf");
+        assert_eq!(cell_leaf.visible_rect, Rect::new(16.0, 40.0, 32.0, 12.0));
     }
 
     #[test]

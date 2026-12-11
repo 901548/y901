@@ -27,13 +27,14 @@ use y901_runtime::session::{
     run_with_spawner, SessionHandle, SessionSpawner, SessionWindowFactory, WindowControlReceiver,
     WindowControlSource,
 };
-use y901_runtime::{EventSource, Host, Options, PlatformRuntime};
+use y901_runtime::{EventSource, Host, Options, PlatformRuntime, WindowSize};
 use y901_ui::{PopupHosting, Size, UiTree};
 
 use crate::window::X11Window;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 #[cfg(feature = "desktop-debug")]
 fn mark_debug_ui_thread(
@@ -212,17 +213,27 @@ fn build_soft(
 ///
 /// 为什么放在建树之后、首帧布局之前：`set_popup_hosting` 会请求重新布局并
 /// 整窗失效；先设好策略，首次布局就会按“可越出窗口”的原生弹层语义计算。
-fn apply_ui_options(tree: &mut UiTree, options: &Options) {
+fn apply_ui_options(tree: &mut UiTree, options: &Options, double_click_window: Option<Duration>) {
     if options.native_popups_enabled() {
         tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
     }
+    if let Some(window) = double_click_window {
+        tree.set_double_click_window(window);
+    }
+}
+
+/// 启动期平台窗口与随后要注入 `UiTree` 的系统偏好。
+struct ConfiguredWindow {
+    window: X11Window,
+    double_click_window: Option<Duration>,
 }
 
 /// 建立并初始化一个 X11 主窗口。
 ///
 /// 普通 `run` 与会话窗口线程共用这条路径，确保 DPI、字体、IBus、原生弹层与
 /// 运行期缩放配方不会在两条入口之间漂移。
-fn create_configured_window(options: &Options) -> Result<X11Window, String> {
+fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, String> {
+    options.window_attributes().validate()?;
     let display = std::env::var("DISPLAY").unwrap_or_default();
     if display.is_empty() {
         return Err("DISPLAY 未设置：请在 X 会话或 Xvfb 下运行（如 xvfb-run -a）".to_string());
@@ -232,10 +243,12 @@ fn create_configured_window(options: &Options) -> Result<X11Window, String> {
     // `Xft.dpi`（Xresources）→ XRandR 活动输出物理 DPI → 屏幕毫米尺寸，按优先级推 `scale`。
     // 为什么先探再建窗：软后端要用**物理**尺寸分配缓冲、字形引擎要用**物理**字号；
     // 这两者都得在 `X11Window::create` 之前就定下来（它只接收已建好的 soft）。
+    let mut double_click_window = None;
     let dpi_scale = match crate::conn::Connection::connect(&display) {
         Ok(mut conn) => {
             let info = conn.info().clone();
             let xsettings = crate::window::read_xsettings(&mut conn, 0);
+            double_click_window = xsettings.and_then(|x| x.double_click_window());
             let xft_dpi = crate::window::read_xft_dpi(&mut conn, info.root);
             // 只是**查询**：没有 XRandR / 老版本 / 无活动输出都返回空，不影响旧路径。
             let outputs = conn.active_output_dpis().unwrap_or_default();
@@ -260,28 +273,35 @@ fn create_configured_window(options: &Options) -> Result<X11Window, String> {
             1.0
         }
     };
-    let width = ((options.width() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
-    let height = ((options.height() as f32 * dpi_scale).round() as u32).clamp(1, u16::MAX as u32);
+    let (initial_width, initial_height) = options
+        .window_attributes()
+        .constrain_size(options.width(), options.height());
+    let configured_size = WindowSize::new(initial_width, initial_height);
+    let (width, height) = crate::window::x11_dip_size(configured_size, dpi_scale)?;
 
     // 字形引擎：Linux 上只有自研引擎（没有 DirectWrite）。
     // 字号同样要乘 `dpi_scale`：引擎按**物理像素**光栅化，逻辑字号由 UI 层消费。
     let font = options.font_ref().cloned().unwrap_or_default();
     let soft = build_soft(
-        width,
-        height,
+        width as u32,
+        height as u32,
         dpi_scale,
         &font,
         options.theme_ref().cloned(),
     )?;
 
-    let mut window = X11Window::create(crate::window::CreateArgs {
-        display: &display,
-        width: width as u16,
-        height: height as u16,
-        title: options.title(),
-        soft,
-        fullscreen: options.fullscreen_enabled(),
-    })?;
+    let mut window = X11Window::create_with_attributes(
+        crate::window::CreateArgs {
+            display: &display,
+            width,
+            height,
+            title: options.title(),
+            soft,
+            fullscreen: options.fullscreen_enabled(),
+        },
+        options.window_attributes(),
+        dpi_scale,
+    )?;
 
     // 原生弹层需要独立表面的软光栅器；字体/主题/DPI 必须与主窗口一致，
     // 否则同一棵树在主窗口与弹层里会画成两种字号或两套配色。
@@ -296,22 +316,21 @@ fn create_configured_window(options: &Options) -> Result<X11Window, String> {
     // **运行期跟随桌面缩放**：把"按新缩放建一份软后端"的配方交给窗口。
     // 不注入时窗口根本不查设置（默认零开销）；注入后每秒最多查一次。
     {
-        let logical = (options.width() as f32, options.height() as f32);
+        let logical = configured_size;
         let font = font.clone();
         let theme = options.theme_ref().cloned();
         window.set_rescale_factory(
             dpi_scale,
             Box::new(move |scale: f32| {
-                let w = ((logical.0 * scale).round() as u32).clamp(1, u16::MAX as u32);
-                let h = ((logical.1 * scale).round() as u32).clamp(1, u16::MAX as u32);
-                build_soft(w, h, scale, &font, theme)
+                let (w, h) = crate::window::x11_dip_size(logical, scale)?;
+                build_soft(w as u32, h as u32, scale, &font, theme)
             }),
         );
     }
     eprintln!(
         "[y901] X11 后端就绪：display={display} 逻辑 {}x{}（物理 {width}x{height}，scale={dpi_scale:.2}），字形引擎=自研 TTF",
-        options.width(),
-        options.height()
+        configured_size.width(),
+        configured_size.height()
     );
 
     // **IBus 输入法（M1）**：连接失败就降级为 `NoIme`——
@@ -335,7 +354,10 @@ fn create_configured_window(options: &Options) -> Result<X11Window, String> {
             .map(|ime| Box::new(ime) as Box<dyn crate::ime::ImeClient>)
     }));
 
-    Ok(window)
+    Ok(ConfiguredWindow {
+        window,
+        double_click_window,
+    })
 }
 
 /// 走普通事件循环；仅当本窗口绑定了 `desktop-debug` probe 时走调试入口。
@@ -349,10 +371,21 @@ fn run_window_loop(
     #[cfg(feature = "desktop-debug")]
     if let Some(probe) = options.debug_probe_ref() {
         return match control {
-            Some(control) => y901_runtime::runtime::run_loop_with_debug_and_session(
-                window, tree, host, probe, control,
+            Some(control) => y901_runtime::runtime::run_loop_with_debug_and_session_options(
+                window,
+                tree,
+                host,
+                probe,
+                options.inspector_options(),
+                control,
             ),
-            None => y901_runtime::runtime::run_loop_with_debug(window, tree, host, probe),
+            None => y901_runtime::runtime::run_loop_with_debug_options(
+                window,
+                tree,
+                host,
+                probe,
+                options.inspector_options(),
+            ),
         };
     }
     #[cfg(not(feature = "desktop-debug"))]
@@ -374,7 +407,10 @@ fn run_session_window(
     #[cfg(feature = "desktop-debug")]
     let _debug_startup = mark_debug_ui_thread(&options)?;
 
-    let mut window = create_configured_window(&options)?;
+    let ConfiguredWindow {
+        mut window,
+        double_click_window,
+    } = create_configured_window(&options)?;
     let (mut host, mut tree) = {
         let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard(id, options.clone(), session)
@@ -384,7 +420,7 @@ fn run_session_window(
     host.attach_waker(Arc::clone(&waker));
     control.set_waker(waker);
 
-    apply_ui_options(&mut tree, &options);
+    apply_ui_options(&mut tree, &options, double_click_window);
     let (sw, sh) = (window.soft().width(), window.soft().height());
     tree.layout(Size::new(sw as f32, sh as f32), window.soft_mut());
 
@@ -399,6 +435,27 @@ fn run_session_window(
 
 /// 保证会话窗口线程结束时 `on_exit` 恰好调用一次（含 panic unwind）。
 type SessionExitCallback = Box<dyn FnOnce(Result<(), String>) + Send>;
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "非字符串 panic payload".to_string()
+    }
+}
+
+/// 把窗口线程的 panic payload 转成可传递的错误，而不是只留下泛化文本。
+fn catch_window_thread<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(payload) => Err(format!(
+            "窗口线程 panic：{}",
+            panic_payload_message(payload.as_ref())
+        )),
+    }
+}
 
 struct SessionExitGuard {
     on_exit: Option<SessionExitCallback>,
@@ -438,7 +495,8 @@ impl SessionSpawner for X11Runtime {
             .name(format!("y901-x11-session-{}", id.get()))
             .spawn(move || {
                 let mut exit = SessionExitGuard::new(on_exit);
-                let result = run_session_window(id, options, session, make, control);
+                let result =
+                    catch_window_thread(|| run_session_window(id, options, session, make, control));
                 exit.finish(result.clone());
                 result
             })
@@ -459,13 +517,16 @@ impl PlatformRuntime for X11Runtime {
         let _debug_startup = mark_debug_ui_thread(&options)?;
 
         let started = std::time::Instant::now();
-        let mut window = create_configured_window(&options)?;
+        let ConfiguredWindow {
+            mut window,
+            double_click_window,
+        } = create_configured_window(&options)?;
 
         host.attach_waker(window.waker());
 
         // 建树：按光栅器的真实尺寸排版（字体 cell 决定行列数）
         let mut tree = build();
-        apply_ui_options(&mut tree, &options);
+        apply_ui_options(&mut tree, &options, double_click_window);
         let (sw, sh) = (window.soft().width(), window.soft().height());
         tree.layout(Size::new(sw as f32, sh as f32), window.soft_mut());
 
@@ -516,21 +577,23 @@ impl PlatformRuntime for X11Runtime {
                 let make = std::sync::Arc::clone(&make);
                 let order = Arc::clone(&factory_order);
                 // 带上窗口序号，供 join 时拼错误信息
-                let handle = std::thread::spawn(move || -> Result<(), String> {
-                    // 线程 panic 或提前退出时，ticket 在 drop 中标记该索引已跳过，
-                    // 避免后续窗口永远等待一个不会进入工厂的序号。
-                    let ticket = order.ticket(i);
-                    #[cfg(feature = "desktop-debug")]
-                    let _debug_startup = mark_debug_ui_thread(&options)?;
-                    let turn = ticket.wait_for_turn();
-                    let (host, tree) = {
-                        let mut guard = make.lock().unwrap_or_else(|e| e.into_inner());
-                        guard(i)
-                    };
-                    drop(turn);
-                    // `X11Runtime` 是零字节结构体：每线程自建一个即可。
-                    let mut rt = X11Runtime;
-                    rt.run(host, Box::new(move || tree), options)
+                let handle = std::thread::spawn(move || {
+                    catch_window_thread(|| -> Result<(), String> {
+                        // 线程 panic 或提前退出时，ticket 在 drop 中标记该索引已跳过，
+                        // 避免后续窗口永远等待一个不会进入工厂的序号。
+                        let ticket = order.ticket(i);
+                        #[cfg(feature = "desktop-debug")]
+                        let _debug_startup = mark_debug_ui_thread(&options)?;
+                        let turn = ticket.wait_for_turn();
+                        let (host, tree) = {
+                            let mut guard = make.lock().unwrap_or_else(|e| e.into_inner());
+                            guard(i)
+                        };
+                        drop(turn);
+                        // `X11Runtime` 是零字节结构体：每线程自建一个即可。
+                        let mut rt = X11Runtime;
+                        rt.run(host, Box::new(move || tree), options)
+                    })
                 });
                 (i, handle)
             })
@@ -542,7 +605,10 @@ impl PlatformRuntime for X11Runtime {
             match h.join() {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => errors.push(format!("窗口 {i}: {e}")),
-                Err(_) => errors.push(format!("窗口 {i}: 建窗线程 panic")),
+                Err(payload) => errors.push(format!(
+                    "窗口 {i}: 建窗线程 panic：{}",
+                    panic_payload_message(payload.as_ref())
+                )),
             }
         }
         if errors.is_empty() {
@@ -559,6 +625,65 @@ impl PlatformRuntime for X11Runtime {
     ) -> Result<(), String> {
         run_with_spawner(self, initial, make)
     }
+
+    fn run_session_with_handle(
+        &mut self,
+        initial: Vec<Options>,
+        make: SessionWindowFactory,
+        on_ready: Box<dyn FnOnce(SessionHandle)>,
+    ) -> Result<(), String> {
+        y901_runtime::run_session_with_handle_spawner(self, initial, make, on_ready)
+    }
+}
+
+#[cfg(test)]
+mod session_exit_guard_tests {
+    use super::SessionExitGuard;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn finish_and_drop_call_on_exit_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls_for_exit = Arc::clone(&calls);
+        let seen_for_exit = Arc::clone(&seen);
+        let mut guard = SessionExitGuard::new(Box::new(move |result| {
+            calls_for_exit.fetch_add(1, Ordering::SeqCst);
+            seen_for_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(result);
+        }));
+
+        guard.finish(Ok(()));
+        guard.finish(Err("second result must be ignored".to_string()));
+        drop(guard);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "退出回调必须恰好一次");
+        assert_eq!(
+            &*seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &vec![Ok(())]
+        );
+    }
+
+    #[test]
+    fn drop_without_finish_reports_failure_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_exit = Arc::clone(&calls);
+        {
+            let _guard = SessionExitGuard::new(Box::new(move |result| {
+                assert_eq!(result, Err("窗口线程 panic".to_string()));
+                calls_for_exit.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "未显式 finish 的退出路径也必须回报一次"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -571,7 +696,7 @@ mod options_tests {
     fn native_popup_option_is_applied_to_the_runtime_tree() {
         let mut tree = UiTree::new(Box::new(Flex::column("options-root")));
 
-        apply_ui_options(&mut tree, &Options::new("default", 320, 200));
+        apply_ui_options(&mut tree, &Options::new("default", 320, 200), None);
         assert_eq!(
             tree.popup_hosting(),
             PopupHosting::InWindow,
@@ -581,11 +706,64 @@ mod options_tests {
         apply_ui_options(
             &mut tree,
             &Options::new("native", 320, 200).native_popups(true),
+            None,
         );
         assert_eq!(
             tree.popup_hosting(),
             PopupHosting::NativeWhenClipped,
             "X11 Runtime 入口必须真正启用原生弹层选项"
+        );
+    }
+
+    #[test]
+    fn platform_double_click_window_is_injected_into_the_runtime_tree() {
+        let mut tree = UiTree::new(Box::new(Flex::column("double-click-root")));
+        apply_ui_options(
+            &mut tree,
+            &Options::new("default", 320, 200),
+            Some(std::time::Duration::from_millis(550)),
+        );
+
+        assert_eq!(
+            tree.double_click_window(),
+            std::time::Duration::from_millis(550),
+            "X11 Runtime 必须把 XSettings 双击间隔注入 UiTree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod panic_payload_tests {
+    use super::catch_window_thread;
+
+    #[test]
+    fn window_thread_panic_payloads_are_preserved() {
+        let static_payload = catch_window_thread(|| -> Result<(), String> {
+            panic!("payload-marker");
+        })
+        .expect_err("panic 必须转成错误");
+        assert!(
+            static_payload.contains("窗口线程 panic"),
+            "{static_payload}"
+        );
+        assert!(
+            static_payload.contains("payload-marker"),
+            "{static_payload}"
+        );
+
+        let owned_payload = catch_window_thread(|| -> Result<(), String> {
+            std::panic::panic_any(String::from("owned-marker"));
+        })
+        .expect_err("String payload 必须转成错误");
+        assert!(owned_payload.contains("owned-marker"), "{owned_payload}");
+
+        let opaque_payload = catch_window_thread(|| -> Result<(), String> {
+            std::panic::panic_any(7u32);
+        })
+        .expect_err("非字符串 payload 也必须收口");
+        assert!(
+            opaque_payload.contains("非字符串 panic payload"),
+            "{opaque_payload}"
         );
     }
 }

@@ -30,6 +30,13 @@ const CFS_POINT: u32 = 0x0002;
 /// 结果是候选窗根本不动（输入法候选框永远停在屏幕左上角/默认位置）。
 const CFS_CANDIDATEPOS: u32 = 0x0008;
 
+/// `ImmNotifyIME` 动作：取消当前组合串。
+const NI_COMPOSITIONSTR: u32 = 0x0015;
+/// `NI_COMPOSITIONSTR` 的子动作：丢弃尚未提交的组字。
+const CPS_CANCEL: u32 = 0x0004;
+/// `ImmNotifyIME` 动作：关闭候选列表。
+const NI_CLOSECANDIDATE: u32 = 0x0011;
+
 #[link(name = "imm32")]
 unsafe extern "system" {
     fn ImmGetContext(hwnd: HWND) -> *mut c_void;
@@ -37,6 +44,7 @@ unsafe extern "system" {
     fn ImmGetCompositionStringW(himc: *mut c_void, index: u32, buf: *mut c_void, len: u32) -> i32;
     fn ImmSetCompositionWindow(himc: *mut c_void, form: *const CompositionForm) -> i32;
     fn ImmSetCandidateWindow(himc: *mut c_void, form: *const CandidateForm) -> i32;
+    fn ImmNotifyIME(himc: *mut c_void, action: u32, index: u32, value: u32) -> i32;
 }
 
 #[repr(C)]
@@ -88,6 +96,15 @@ impl ImeState {
     pub fn clear(&mut self) {
         self.composing.clear();
         self.active = false;
+    }
+
+    /// 同一个 IME 来源内发生控件焦点切换。
+    ///
+    /// 保留 HWND 事实源，但推进世代并清空预编辑；这样同批队列里尚未分发的
+    /// 旧 `RawEvent::Ime` 会被 runtime 按世代丢弃，不会落到新焦点控件。
+    pub fn invalidate_focus(&mut self) {
+        self.epoch = self.next_epoch();
+        self.clear();
     }
 
     /// 当前 IME 事实源的 HWND。
@@ -204,25 +221,91 @@ fn ime_forms(client: POINT, screen: POINT) -> (CompositionForm, CandidateForm) {
 /// 违反会导致：`ImmGetContext` 返回空指针（本函数已判空返回，安全），
 /// 或把候选窗钉到错误位置；不会造成内存不安全。
 pub unsafe fn set_composition_position(hwnd: HWND, x: f32, y: f32) {
+    let _ = try_set_composition_position(hwnd, x, y);
+}
+
+/// 尝试把候选窗/组合窗钉到光标处，并报告系统是否接受了本次定位。
+///
+/// 与 [`set_composition_position`] 的区别：本函数保留每一步的返回值，供调用方
+/// 决定是否缓存“同一 HWND、同一坐标已应用”。`ImmGetContext` 在窗口失焦、IME
+/// 被禁用或跨线程调用时可能返回空指针；此时不应把坐标记成已应用，否则下一帧
+/// 会错误跳过重试，候选窗会留在旧位置。
+///
+/// 返回 `Some((screen_x, screen_y))` 表示系统接受了候选窗定位，并给出本次实际
+/// 使用的屏幕坐标；候选窗定位失败时返回 `None`，调用方应保留未应用状态以便
+/// 下一帧重试。组合窗定位是尽力而为，不参与成功判定；坐标换算失败时仍会退化
+/// 为客户区坐标，不会返回失败。
+///
+/// # Safety
+///
+/// 约束与 [`set_composition_position`] 相同。
+pub unsafe fn try_set_composition_position(hwnd: HWND, x: f32, y: f32) -> Option<(i32, i32)> {
     let himc = ImmGetContext(hwnd);
     if himc.is_null() {
-        return;
+        return None;
     }
     let client = POINT {
         x: x as i32,
         y: y as i32,
     };
-    let mut screen = client;
-    // 候选窗要屏幕坐标：ClientToScreen 原地转换，失败时退回客户区坐标
-    //（位置略偏，但总比不动强）。
+    let (screen_x, screen_y) = composition_screen_position(hwnd, x, y);
+    let screen = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    let (composition, candidate) = ime_forms(client, screen);
+    let _ = ImmSetCompositionWindow(himc, &composition);
+    let candidate_ok = ImmSetCandidateWindow(himc, &candidate) != 0;
+    ImmReleaseContext(hwnd, himc);
+    candidate_ok.then_some((screen_x, screen_y))
+}
+
+/// 把客户区候选点换算为屏幕坐标。
+///
+/// 这是候选窗缓存的身份键：窗口移动后客户区坐标可能不变，但屏幕坐标会变，
+/// 必须重新提交给 IMM。`ClientToScreen` 失败时退回输入值，保持与旧路径一致的
+/// “尽量不动也不报错”行为。
+///
+/// # Safety
+///
+/// `hwnd` 必须有效且调用发生在该窗口的 UI 线程上。
+pub unsafe fn composition_screen_position(hwnd: HWND, x: f32, y: f32) -> (i32, i32) {
+    let mut screen = POINT {
+        x: x as i32,
+        y: y as i32,
+    };
     let ok = windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut screen);
     if ok == 0 {
-        screen = client;
+        (x as i32, y as i32)
+    } else {
+        (screen.x, screen.y)
     }
-    let (composition, candidate) = ime_forms(client, screen);
-    ImmSetCompositionWindow(himc, &composition);
-    ImmSetCandidateWindow(himc, &candidate);
+}
+
+/// 取消当前窗口上的系统 IME 组合。
+///
+/// 自定义控件在**同一个 HWND** 内切换键盘焦点时，Win32 不会自动结束输入法
+/// 组合：微软拼音的 `SoPY_Comp` 候选窗会继续停留在旧插入符旁，随后在另一个
+/// 控件里输入时还会复用旧组合。框架必须在内部焦点变化时显式通知 IMM/TSF。
+///
+/// 返回 `true` 表示系统接受取消请求；没有 IMM 上下文或输入法拒绝时返回
+/// `false`。调用方仍应清掉自己的预编辑镜像，不能把返回值当成焦点切换的
+/// 成败依据。
+///
+/// # Safety
+///
+/// `hwnd` 必须有效、未销毁，且调用发生在创建该窗口的 UI 线程上。
+/// `ImmGetContext` 的上下文按线程绑定；跨线程调用只会静默返回空指针或
+/// 操作错误的输入法上下文，不会造成内存不安全。
+pub unsafe fn cancel_composition(hwnd: HWND) -> bool {
+    let himc = ImmGetContext(hwnd);
+    if himc.is_null() {
+        return false;
+    }
+    let cancelled = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0) != 0;
+    let candidate_closed = ImmNotifyIME(himc, NI_CLOSECANDIDATE, 0, 0) != 0;
     ImmReleaseContext(hwnd, himc);
+    cancelled || candidate_closed
 }
 
 #[cfg(test)]
@@ -346,7 +429,7 @@ fn _unused(_: WPARAM, _: LRESULT) {}
 
 #[cfg(test)]
 mod ime_source_tests {
-    use super::ImeState;
+    use super::{handle_ime_message, ImeAction, ImeState, WM_IME_ENDCOMPOSITION};
     use windows_sys::Win32::Foundation::HWND;
 
     fn hwnd(value: usize) -> HWND {
@@ -379,5 +462,35 @@ mod ime_source_tests {
         assert!(state.clear_source_if(hwnd(0x101)));
         assert!(state.epoch() > first);
         assert_eq!(state.source_hwnd(), None);
+    }
+
+    #[test]
+    fn focus_change_advances_epoch_without_rebinding_source() {
+        let mut state = ImeState::default();
+        let source = hwnd(0x101);
+        let first = state.bind_source(source);
+        state.composing.extend_from_slice(&[0x4E2D]);
+        state.active = true;
+
+        state.invalidate_focus();
+
+        assert!(state.epoch() > first);
+        assert_eq!(state.source_hwnd(), Some(source));
+        assert!(!state.active);
+        assert!(state.composing.is_empty());
+    }
+
+    #[test]
+    fn end_composition_requests_redraw_with_empty_composition() {
+        let mut state = ImeState::default();
+        state.composing.extend_from_slice(&[0x4E2D]);
+        state.active = true;
+
+        let action =
+            unsafe { handle_ime_message(hwnd(0x101), WM_IME_ENDCOMPOSITION, 0, &mut state) };
+
+        assert_eq!(action, ImeAction::Redraw);
+        assert!(state.composing.is_empty());
+        assert!(!state.active);
     }
 }

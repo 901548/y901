@@ -7,6 +7,306 @@ use crate::{FontConfig, RawEvent};
 use y901_ui::theme::Theme;
 use y901_ui::UiTree;
 
+/// 窗口外框左上角位置，单位 DIP。
+///
+/// 坐标相对虚拟桌面；多显示器环境允许负值。后端按目标窗口当前 DPI
+/// 换算成物理像素。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowPosition {
+    x: i32,
+    y: i32,
+}
+
+impl WindowPosition {
+    /// 新建位置。
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+
+    /// 水平坐标（DIP）。
+    pub const fn x(self) -> i32 {
+        self.x
+    }
+
+    /// 垂直坐标（DIP）。
+    pub const fn y(self) -> i32 {
+        self.y
+    }
+}
+
+/// 窗口客户区尺寸，单位 DIP。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowSize {
+    width: u32,
+    height: u32,
+}
+
+impl WindowSize {
+    /// 新建尺寸。零尺寸不合法，应在应用属性前用
+    /// [`WindowAttributes::validate`] 检查。
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    /// 客户区宽度（DIP）。
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// 客户区高度（DIP）。
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+}
+
+/// 一次窗口属性更新。
+///
+/// 所有字段都是**可选增量更新**：`None` 表示保留当前值；需要移除已保存的
+/// 位置/尺寸约束时使用 [`Self::clear_position`]、[`Self::clear_min_size`] 或
+/// [`Self::clear_max_size`]。位置是窗口外框左上角，最小/最大尺寸与
+/// [`crate::Options::width`] / [`crate::Options::height`] 一样指客户区，单位均为
+/// DIP。后端使用当前窗口 DPI 转成物理像素。
+///
+/// `resizable = false` 表示禁止用户交互式缩放；不阻止应用通过 API 调整窗口。
+/// 浏览器没有桌面窗口属性，因此 Web 后端会明确返回 unsupported。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowAttributes {
+    position: Option<WindowPosition>,
+    min_size: Option<WindowSize>,
+    max_size: Option<WindowSize>,
+    resizable: Option<bool>,
+    clear_position: bool,
+    clear_min_size: bool,
+    clear_max_size: bool,
+}
+
+impl WindowAttributes {
+    /// 空更新：所有字段均为 `None`。
+    pub const fn new() -> Self {
+        Self {
+            position: None,
+            min_size: None,
+            max_size: None,
+            resizable: None,
+            clear_position: false,
+            clear_min_size: false,
+            clear_max_size: false,
+        }
+    }
+
+    /// 设置外框左上角位置（DIP）。
+    pub const fn with_position(mut self, x: i32, y: i32) -> Self {
+        self.position = Some(WindowPosition::new(x, y));
+        self.clear_position = false;
+        self
+    }
+
+    /// 设置最小客户区尺寸（DIP）。
+    pub const fn with_min_size(mut self, width: u32, height: u32) -> Self {
+        self.min_size = Some(WindowSize::new(width, height));
+        self.clear_min_size = false;
+        self
+    }
+
+    /// 设置最大客户区尺寸（DIP）。
+    pub const fn with_max_size(mut self, width: u32, height: u32) -> Self {
+        self.max_size = Some(WindowSize::new(width, height));
+        self.clear_max_size = false;
+        self
+    }
+
+    /// 设置是否允许用户交互式缩放。
+    pub const fn with_resizable(mut self, resizable: bool) -> Self {
+        self.resizable = Some(resizable);
+        self
+    }
+
+    /// 直接设置位置增量；`None` 表示本次不改。移除已保存位置请用
+    /// [`Self::clear_position`]。
+    pub const fn set_position(mut self, position: Option<WindowPosition>) -> Self {
+        self.position = position;
+        if position.is_some() {
+            self.clear_position = false;
+        }
+        self
+    }
+
+    /// 直接设置最小尺寸增量；`None` 表示本次不改。移除约束请用
+    /// [`Self::clear_min_size`]。
+    pub const fn set_min_size(mut self, size: Option<WindowSize>) -> Self {
+        self.min_size = size;
+        if size.is_some() {
+            self.clear_min_size = false;
+        }
+        self
+    }
+
+    /// 直接设置最大尺寸增量；`None` 表示本次不改。移除约束请用
+    /// [`Self::clear_max_size`]。
+    pub const fn set_max_size(mut self, size: Option<WindowSize>) -> Self {
+        self.max_size = size;
+        if size.is_some() {
+            self.clear_max_size = false;
+        }
+        self
+    }
+
+    /// 直接设置缩放策略增量；`None` 表示本次不改。
+    pub const fn set_resizable(mut self, resizable: Option<bool>) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    /// 显式清除已保存的位置，不再应用位置值。
+    ///
+    /// 这与 `set_position(None)` 不同：后者表示“本次不修改”。
+    pub const fn clear_position(mut self) -> Self {
+        self.position = None;
+        self.clear_position = true;
+        self
+    }
+
+    /// 显式清除最小尺寸约束。
+    pub const fn clear_min_size(mut self) -> Self {
+        self.min_size = None;
+        self.clear_min_size = true;
+        self
+    }
+
+    /// 显式清除最大尺寸约束。
+    pub const fn clear_max_size(mut self) -> Self {
+        self.max_size = None;
+        self.clear_max_size = true;
+        self
+    }
+
+    /// 当前/增量位置。
+    pub const fn position(self) -> Option<WindowPosition> {
+        self.position
+    }
+
+    /// 当前/增量最小客户区尺寸。
+    pub const fn min_size(self) -> Option<WindowSize> {
+        self.min_size
+    }
+
+    /// 当前/增量最大客户区尺寸。
+    pub const fn max_size(self) -> Option<WindowSize> {
+        self.max_size
+    }
+
+    /// 当前/增量缩放策略。
+    pub const fn resizable(self) -> Option<bool> {
+        self.resizable
+    }
+
+    /// 本次更新是否要求清除位置。
+    pub const fn clears_position(self) -> bool {
+        self.clear_position
+    }
+
+    /// 本次更新是否要求清除最小尺寸。
+    pub const fn clears_min_size(self) -> bool {
+        self.clear_min_size
+    }
+
+    /// 本次更新是否要求清除最大尺寸。
+    pub const fn clears_max_size(self) -> bool {
+        self.clear_max_size
+    }
+
+    /// 是否没有任何更新。
+    pub const fn is_empty(self) -> bool {
+        self.position.is_none()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.resizable.is_none()
+            && !self.clear_position
+            && !self.clear_min_size
+            && !self.clear_max_size
+    }
+
+    /// 把一次增量更新叠加到当前属性上。
+    pub const fn merged(self, update: Self) -> Self {
+        Self {
+            position: match update.position {
+                Some(position) => Some(position),
+                None if update.clear_position => None,
+                None => self.position,
+            },
+            min_size: match update.min_size {
+                Some(size) => Some(size),
+                None if update.clear_min_size => None,
+                None => self.min_size,
+            },
+            max_size: match update.max_size {
+                Some(size) => Some(size),
+                None if update.clear_max_size => None,
+                None => self.max_size,
+            },
+            resizable: match update.resizable {
+                Some(resizable) => Some(resizable),
+                None => self.resizable,
+            },
+            clear_position: false,
+            clear_min_size: false,
+            clear_max_size: false,
+        }
+    }
+
+    /// 把期望客户区尺寸夹到当前 min/max 约束内，单位保持 DIP。
+    ///
+    /// 未设置对应约束时保持原值；零宽高按 1 处理。调用方应先
+    /// [`WindowAttributes::validate`]，否则同时存在的 min/max 仍可能非法。
+    pub const fn constrain_size(self, width: u32, height: u32) -> (u32, u32) {
+        let mut width = if width == 0 { 1 } else { width };
+        let mut height = if height == 0 { 1 } else { height };
+        if let Some(min) = self.min_size {
+            width = if width < min.width { min.width } else { width };
+            height = if height < min.height {
+                min.height
+            } else {
+                height
+            };
+        }
+        if let Some(max) = self.max_size {
+            width = if width > max.width { max.width } else { width };
+            height = if height > max.height {
+                max.height
+            } else {
+                height
+            };
+        }
+        (width, height)
+    }
+
+    /// 校验跨平台可表达的属性约束。
+    ///
+    /// 拒绝零尺寸，以及任一轴上的 `min_size > max_size`。位置允许负值，
+    /// 因为多显示器桌面可以位于主屏左侧或上方。
+    pub fn validate(self) -> Result<(), String> {
+        if let Some(size) = self.min_size {
+            if size.width == 0 || size.height == 0 {
+                return Err("window min_size 的宽高必须大于 0".to_string());
+            }
+        }
+        if let Some(size) = self.max_size {
+            if size.width == 0 || size.height == 0 {
+                return Err("window max_size 的宽高必须大于 0".to_string());
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_size, self.max_size) {
+            if min.width > max.width || min.height > max.height {
+                return Err(format!(
+                    "window min_size {}x{} 必须小于等于 max_size {}x{}",
+                    min.width, min.height, max.width, max.height
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 一次 `render` 调用的结果。
 ///
 /// 用于让 `run_loop` 知道本帧是否真的提交了像素，
@@ -72,8 +372,30 @@ pub trait WindowBackend {
         false
     }
 
+    /// 分发一个普通原始事件之后的后端钩子。
+    ///
+    /// Win32 用它把“控件焦点已变化”的 IME 取消动作提前到事件边界，而不是
+    /// 等到同批事件全部处理完的 `after_frame`。默认空实现。
+    fn after_event(&mut self, _tree: &mut UiTree) {}
+
+    /// 判断一个带世代的 IME 原始事件是否仍然有效。
+    ///
+    /// 默认接受所有事件；只有能够证明世代的后端才应覆盖。`epoch == 0`
+    /// 始终按无版本事件处理，供 Web/X11 等尚未接入该机制的路径使用。
+    fn ime_event_is_current(&self, _epoch: u64) -> bool {
+        true
+    }
+
     /// 当前逻辑视口尺寸（客户区，单位：逻辑像素）。
     fn viewport(&self) -> (u32, u32);
+
+    /// 当前窗口的 DPI 缩放（逻辑像素 → 物理像素）。
+    ///
+    /// 默认 `1.0`；真实后端应返回最近一次平台 DPI 事件的缩放值。诊断包用它
+    /// 解释布局与像素坐标的差异。
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
 
     /// 重新布局：把新尺寸告知后端并让整棵树按新视口重排。
     ///
@@ -131,6 +453,15 @@ pub trait WindowBackend {
         Err("request_focus: 该后端不支持运行期聚焦".to_string())
     }
 
+    /// 应用一次窗口属性增量更新。
+    ///
+    /// `None` 字段表示保留当前值。位置/尺寸单位为 DIP，后端按当前窗口 DPI
+    /// 换算。成功返回表示平台请求已提交；失败必须返回可读错误，runtime 会将
+    /// 它记录为会话事件，不能 panic。默认实现明确返回 unsupported。
+    fn apply_window_attributes(&mut self, _attributes: WindowAttributes) -> Result<(), String> {
+        Err("apply_window_attributes: 该后端不支持运行期窗口属性".to_string())
+    }
+
     /// **渲染之前**的后端收尾：IME 定位、字体请求、重绘请求、光标形状、快照**请求**。
     ///
     /// 这里**可以修改 `tree`**（例如 `invalidate_all()`），因为它跑在渲染之前——
@@ -179,6 +510,14 @@ pub trait WindowBackend {
         false
     }
 
+    /// 更新本帧 Inspector overlay（仅 `desktop-debug` 原生构建）。
+    ///
+    /// `None` 表示关闭；后端必须在下一次绘制时清掉旧 overlay 像素。后端只需
+    /// 保存数据，并在主树渲染之后调用 [`crate::inspector::paint`]。默认空实现
+    /// 让 Web、测试替身和未接线的平台无需改动即可编译。
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    fn set_inspector_overlay(&mut self, _overlay: Option<crate::inspector::InspectorOverlay>) {}
+
     /// 取走**上一帧**的分阶段统计；`None` = 没有可用统计（默认）。
     ///
     /// 语义是"取走"：调用方每帧最多取一次，第二次调用必然得到 `None`，
@@ -187,5 +526,111 @@ pub trait WindowBackend {
     /// 默认实现返回 `None` —— 这是**可选能力**，已有后端与测试替身无需修改即可编译。
     fn take_render_stats(&mut self) -> Option<crate::render_stats::RenderStats> {
         None
+    }
+}
+
+#[cfg(test)]
+mod window_attributes_tests {
+    use super::{WindowAttributes, WindowPosition, WindowSize};
+    use crate::Options;
+
+    #[test]
+    fn attributes_merge_only_present_fields() {
+        let base = WindowAttributes::new()
+            .with_position(20, 30)
+            .with_min_size(320, 200)
+            .with_resizable(true);
+        let update = WindowAttributes::new()
+            .with_max_size(1600, 1000)
+            .with_resizable(false);
+        let merged = base.merged(update);
+        assert_eq!(merged.position(), Some(WindowPosition::new(20, 30)));
+        assert_eq!(merged.min_size(), Some(WindowSize::new(320, 200)));
+        assert_eq!(merged.max_size(), Some(WindowSize::new(1600, 1000)));
+        assert_eq!(merged.resizable(), Some(false));
+        assert!(!merged.is_empty());
+    }
+
+    #[test]
+    fn explicit_clear_is_distinct_from_none_and_consumed_by_merge() {
+        let base = WindowAttributes::new()
+            .with_position(20, 30)
+            .with_min_size(320, 200)
+            .with_max_size(800, 600);
+        let clear = WindowAttributes::new()
+            .clear_position()
+            .clear_min_size()
+            .clear_max_size();
+        assert!(!clear.is_empty());
+        assert!(clear.clears_position());
+        assert!(clear.clears_min_size());
+        assert!(clear.clears_max_size());
+
+        let unchanged = base.merged(
+            WindowAttributes::new()
+                .set_position(None)
+                .set_min_size(None)
+                .set_max_size(None),
+        );
+        assert_eq!(unchanged, base, "None 仍表示本次不修改");
+
+        let merged = base.merged(clear);
+        assert_eq!(merged.position(), None);
+        assert_eq!(merged.min_size(), None);
+        assert_eq!(merged.max_size(), None);
+        assert!(!merged.clears_position());
+        assert!(!merged.clears_min_size());
+        assert!(!merged.clears_max_size());
+        assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn validation_rejects_zero_and_inverted_sizes() {
+        assert!(WindowAttributes::new()
+            .with_min_size(0, 200)
+            .validate()
+            .is_err());
+        assert!(WindowAttributes::new()
+            .with_max_size(800, 0)
+            .validate()
+            .is_err());
+        let error = WindowAttributes::new()
+            .with_min_size(900, 200)
+            .with_max_size(800, 600)
+            .validate()
+            .expect_err("min > max must fail");
+        assert!(error.contains("min_size"), "{error}");
+        assert!(WindowAttributes::new()
+            .with_position(-300, -200)
+            .with_min_size(320, 200)
+            .with_max_size(800, 600)
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn startup_size_is_clamped_to_min_and_max() {
+        let bounded = WindowAttributes::new()
+            .with_min_size(320, 200)
+            .with_max_size(800, 600);
+        assert_eq!(bounded.constrain_size(100, 100), (320, 200));
+        assert_eq!(bounded.constrain_size(640, 480), (640, 480));
+        assert_eq!(bounded.constrain_size(1200, 900), (800, 600));
+        assert_eq!(WindowAttributes::new().constrain_size(0, 0), (1, 1));
+    }
+
+    #[test]
+    fn options_builders_feed_startup_attributes() {
+        let options = Options::new("attrs", 640, 480)
+            .position(-100, 80)
+            .min_size(320, 200)
+            .max_size(1600, 1200)
+            .resizable(false);
+        let attributes = options.window_attributes();
+        assert_eq!(attributes.position(), Some(WindowPosition::new(-100, 80)));
+        assert_eq!(attributes.min_size(), Some(WindowSize::new(320, 200)));
+        assert_eq!(attributes.max_size(), Some(WindowSize::new(1600, 1200)));
+        assert_eq!(attributes.resizable(), Some(false));
+        attributes.validate().expect("builder output must be valid");
     }
 }

@@ -25,11 +25,27 @@ pub mod gfx;
 #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
 pub mod debug;
 
+/// 统一诊断包的脱敏导出。
+///
+/// 从桌面 `DebugSnapshot` 或 Web 统一快照 JSON 逐项 allowlist 重建一份可对外
+/// 提交的 JSON，不复制控件文本、输入内容、剪贴板、IME、路径或 action 参数。
+/// Web 仅需纯 JSON 函数，因此本模块不绑定桌面目标。
+pub mod diagnostic;
+
+/// 原生桌面 Inspector overlay（feature `desktop-debug`）。
+///
+/// Inspector 与业务树隔离：关闭时不遍历树；打开后由后端在主树之后绘制，
+/// 不进入业务命中、焦点或无障碍树。
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+pub mod inspector;
+
 /// 平台后端之间**逐段同构**的事件循环骨架（原 y901-backend-common::runtime）。
 pub mod runtime;
 
 /// 事件循环需要的最小窗口抽象（原 y901-backend-common::window）。
 pub mod window;
+
+pub use window::{WindowAttributes, WindowPosition, WindowSize};
 
 /// 应用会话与运行期多窗口管理。
 pub mod session;
@@ -41,6 +57,11 @@ pub mod render_stats;
 
 /// 帧时直方图（`Y901_PROFILE`）与 Web debug `profile` 的共享 schema。
 pub use runtime::profile;
+
+/// 桌面 `DebugProbe` 与 Web `debug_*` 统一诊断快照的 schema 版本。
+///
+/// 两边必须从同一常量生成 `schemaVersion`；升级诊断字段时只改这里。
+pub const DEBUG_SNAPSHOT_SCHEMA_VERSION: u16 = 1;
 
 /// 业务侧回调：App 与 Demo 实现它。
 ///
@@ -209,8 +230,15 @@ pub trait Host {
     fn on_snapshot(&mut self, _pixels: &[u8], _width: u32, _height: u32) {}
 
     /// 组件请求把 IME 候选窗钉到某处时调用。
-    fn ime_position(&mut self, _tree: &mut UiTree) -> Option<(f32, f32)> {
-        None
+    ///
+    /// 默认实现直接消费 `UiTree` 里控件（`TextInput` / `TextArea` / `Table`）
+    /// 在组字事件中提交的主窗口客户区锚点。应用可以覆盖它来做坐标变换；
+    /// 但**不要返回 `None` 后假装组件会自己定位**——Win32/X11 后端只会在
+    /// 这里拿到坐标后调用平台 IME API，返回 `None` 会让候选窗落在屏幕角落。
+    fn ime_position(&mut self, tree: &mut UiTree) -> Option<(f32, f32)> {
+        tree.take_pending_ime()
+            .or_else(|| tree.focused_ime_anchor())
+            .map(|pos| (pos.x, pos.y))
     }
 }
 
@@ -300,8 +328,11 @@ pub trait PlatformRuntime {
     /// `initial` 是启动时的窗口列表；之后应用可以保存
     /// [`session::SessionHandle`] 并调用 `open` / `close` / `focus` / `quit`。
     /// 所有窗口关闭后返回。默认实现返回
-    /// [`session::SessionError::Unsupported`] 对应的错误文本；当前
-    /// Win32 与 X11 覆写该方法，Web 明确保持单 canvas。
+    /// [`session::SessionError::Unsupported`] 对应的错误文本；当前 Win32 与 X11
+    /// 覆写该方法，Web 明确保持单 canvas。Win32/X11 的旧入口在 `initial` 为空时
+    /// 保持兼容行为：立即返回 `Ok(())`，不调用窗口工厂，也不创建可用句柄；
+    /// 其他后端仍返回 unsupported。需要从空窗口启动时请改用
+    /// [`PlatformRuntime::run_session_with_handle`]。
     ///
     /// 与 [`PlatformRuntime::run_many`] 不同，会话模式允许在运行期改变窗口集合，
     /// 因此 `WindowId` 是公开身份，窗口线程下标不再是身份。
@@ -313,6 +344,45 @@ pub trait PlatformRuntime {
         let _ = (initial, make);
         Err("run_session: 当前后端不支持运行期多窗口会话".to_string())
     }
+
+    /// 运行一个可动态管理窗口的应用会话，并把已创建的句柄交给调用方。
+    ///
+    /// `on_ready` 在初始窗口请求提交后于协调器线程同步执行一次；即使 `initial`
+    /// 为空也会调用。回调内只能同步提交请求，禁止等待 [`session::SessionEvent`]
+    /// （尤其 `Opened` / `OpenFailed`）：协调器此时阻塞在回调里，等待事件会自锁。
+    /// 空 `initial` 的回调必须同步发起 `open` 或 `quit`；否则回调返回后会话会
+    /// 关闭 open gate、排空已入队请求，并在没有存活窗口时立即正常结束。异步
+    /// `open` 不提供保活保证。成功返回只表示会话已经结束，窗口级结果通过
+    /// [`session::SessionEvent`] 观察。
+    ///
+    /// 默认实现返回 unsupported 错误；Win32 与 X11 覆写该方法。Web 仍固定为
+    /// 单 page/canvas，不提供多窗口会话。
+    fn run_session_with_handle(
+        &mut self,
+        initial: Vec<Options>,
+        make: crate::session::SessionWindowFactory,
+        on_ready: Box<dyn FnOnce(crate::session::SessionHandle)>,
+    ) -> Result<(), String> {
+        let _ = (initial, make, on_ready);
+        Err("run_session_with_handle: 当前后端不支持运行期多窗口会话".to_string())
+    }
+}
+
+/// 后端实现 `PlatformRuntime::run_session_with_handle` 的内部桥接。
+///
+/// `run_with_spawner_with_handle` 位于 `session` 模块并保持 crate 内可见；后端
+/// 通过本函数接入同一套协调器，不复制会话生命周期逻辑。业务代码应使用
+/// [`PlatformRuntime::run_session_with_handle`]，不要直接调用本函数。
+#[doc(hidden)]
+pub fn run_session_with_handle_spawner<S: crate::session::SessionSpawner>(
+    spawner: &mut S,
+    initial: Vec<Options>,
+    make: crate::session::SessionWindowFactory,
+    on_ready: Box<dyn FnOnce(crate::session::SessionHandle)>,
+) -> Result<(), String> {
+    crate::session::run_with_spawner_with_handle(spawner, initial, make, move |handle| {
+        on_ready(handle)
+    })
 }
 
 /// 不透明的窗口句柄：**业务与组件永远不接触 `HWND`/`XID`/`NSWindow*`**。
@@ -414,8 +484,12 @@ pub struct Options {
     native_popups: bool,
     /// 会话结束查询守卫（Win32 `WM_QUERYENDSESSION`）。
     session_end_guard: Option<SessionEndGuard>,
+    /// 启动期窗口属性；未显式设置时保持平台默认。
+    window_attributes: WindowAttributes,
     #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
     debug_probe: Option<crate::debug::DebugProbe>,
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    inspector: crate::inspector::InspectorOptions,
 }
 
 /// 字体配置：族名 + 逻辑像素字号。
@@ -535,6 +609,41 @@ impl Options {
         self
     }
 
+    /// 设置窗口外框左上角位置（DIP）。
+    ///
+    /// 多显示器桌面允许负坐标；后端按当前窗口 DPI 换算为物理像素。
+    pub fn position(mut self, x: i32, y: i32) -> Self {
+        self.window_attributes = self.window_attributes.with_position(x, y);
+        self
+    }
+
+    /// 设置最小客户区尺寸（DIP）。
+    pub fn min_size(mut self, width: u32, height: u32) -> Self {
+        self.window_attributes = self.window_attributes.with_min_size(width, height);
+        self
+    }
+
+    /// 设置最大客户区尺寸（DIP）。
+    pub fn max_size(mut self, width: u32, height: u32) -> Self {
+        self.window_attributes = self.window_attributes.with_max_size(width, height);
+        self
+    }
+
+    /// 设置是否允许用户交互式缩放。
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.window_attributes = self.window_attributes.with_resizable(resizable);
+        self
+    }
+
+    /// 一次性替换全部启动期窗口属性。
+    ///
+    /// 名称用 `with_` 前缀是因为 Rust 不支持同名不同参数的重载；无参访问器
+    /// [`Options::window_attributes`] 保留同名查询语义。
+    pub fn with_window_attributes(mut self, attributes: WindowAttributes) -> Self {
+        self.window_attributes = attributes;
+        self
+    }
+
     /// 安装会话结束查询守卫。
     ///
     /// 平台在询问能否结束当前登录会话时会**同步**调用该闭包；返回 `false` 可否决。
@@ -556,6 +665,17 @@ impl Options {
     #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
     pub fn debug_probe(mut self, probe: crate::debug::DebugProbe) -> Self {
         self.debug_probe = Some(probe);
+        self
+    }
+
+    /// 配置原生 Inspector overlay。
+    ///
+    /// Inspector 只有在同时绑定 [`Options::debug_probe`] 时才会启用。默认开启，
+    /// 快捷键 F12；可用 [`crate::inspector::InspectorOptions::disabled`] 关闭，
+    /// 或换用其他快捷键。关闭状态不遍历树，也不产生常驻帧开销。
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    pub fn inspector(mut self, inspector: crate::inspector::InspectorOptions) -> Self {
+        self.inspector = inspector;
         self
     }
 
@@ -597,6 +717,11 @@ impl Options {
         self.native_popups
     }
 
+    /// 启动期窗口属性。所有字段都是可选的平台默认增量。
+    pub fn window_attributes(&self) -> WindowAttributes {
+        self.window_attributes
+    }
+
     /// 会话结束查询守卫。
     pub fn session_end_guard_ref(&self) -> Option<&SessionEndGuard> {
         self.session_end_guard.as_ref()
@@ -606,6 +731,12 @@ impl Options {
     #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
     pub fn debug_probe_ref(&self) -> Option<&crate::debug::DebugProbe> {
         self.debug_probe.as_ref()
+    }
+
+    /// 当前 Inspector 配置（仅 feature `desktop-debug`）。
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    pub fn inspector_options(&self) -> crate::inspector::InspectorOptions {
+        self.inspector
     }
 }
 
@@ -620,8 +751,11 @@ impl Default for Options {
             fullscreen: false,
             native_popups: false,
             session_end_guard: None,
+            window_attributes: WindowAttributes::default(),
             #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
             debug_probe: None,
+            #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+            inspector: crate::inspector::InspectorOptions::default(),
         }
     }
 }
@@ -714,6 +848,12 @@ pub enum RawEvent {
         text: String,
         /// `true` = 预编辑（只画不提交）；`false` = 已提交（应当进入文本输入）。
         composition: bool,
+        /// 平台 IME 事实源的单调世代。
+        ///
+        /// `0` 表示该后端不区分世代；非零值由后端在 IME 焦点/来源变化时推进。
+        /// runtime 会在分发前丢弃与当前世代不一致的迟到事件，避免旧组合串
+        /// 落入刚获得焦点的新控件。
+        epoch: u64,
     },
     /// 客户区尺寸变化。
     Resize {
@@ -796,7 +936,9 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
         }),
         RawEvent::Char { c } => Some(UiEvent::Text(c.to_string())),
         // 组合中 → Compose（不插入正文）；提交 → Text（插入正文）
-        RawEvent::Ime { text, composition } => {
+        RawEvent::Ime {
+            text, composition, ..
+        } => {
             if *composition {
                 Some(UiEvent::Compose(text.clone()))
             } else {
@@ -860,6 +1002,32 @@ mod tests {
             Size::new(1.0, 1.0),
         )
         .is_none());
+    }
+
+    struct DefaultImeHost;
+    impl Host for DefaultImeHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn default_host_uses_focused_widget_ime_anchor() {
+        let mut tree = UiTree::new(Box::new(y901_widgets::TextInput::new("ime").label("备注")));
+        tree.set_focus(Some("ime".to_string()))
+            .expect("文本框应可聚焦");
+
+        let mut host = DefaultImeHost;
+        let first = host
+            .ime_position(&mut tree)
+            .expect("聚焦文本框后默认 Host 必须给出 IME 锚点");
+        let second = host.ime_position(&mut tree);
+        assert_eq!(
+            second,
+            Some(first),
+            "插入符不变时默认 Host 必须返回稳定锚点"
+        );
     }
 
     #[test]

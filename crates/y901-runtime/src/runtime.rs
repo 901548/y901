@@ -20,6 +20,8 @@
 #[path = "profile.rs"]
 pub mod profile;
 
+use std::cell::Cell;
+
 use web_time::Instant;
 
 use crate::{translate, Host, RawEvent};
@@ -75,11 +77,55 @@ pub fn tick_period_ms(had_work: bool, presented: bool, tick_subscribers: usize) 
     }
 }
 
+/// Number of independent reasons the frame clock must stay on the fast path.
+///
+/// Widgets that subscribe to `UiEvent::Tick` need the fast frame path even when
+/// the last frame did not present pixels. Timers are deadline-driven instead:
+/// the event loop waits until [`UiTree::next_timer_remaining`], so a far-future
+/// task must not keep the runtime in a 16 ms polling loop.
+pub fn tick_subscriber_budget(tree: &UiTree) -> usize {
+    tree.tick_subscribers()
+}
+
+/// Convert a timer deadline to the event-loop wait in milliseconds.
+fn timer_wait_ms(remaining: Option<std::time::Duration>) -> u32 {
+    remaining
+        .map(|duration| {
+            // 向上取整：0.1ms 的任务若被截成 0 会让事件循环在同一 tick 内
+            // 反复空转，直到下一毫秒的时钟采样才推进。
+            let millis = duration.as_nanos().div_ceil(1_000_000);
+            millis.min(u32::MAX as u128) as u32
+        })
+        .unwrap_or(u32::MAX)
+}
+
 /// Remaining portion of a 16 ms busy-frame budget, rounded down to wait granularity.
 fn busy_wait_ms(frame_elapsed: std::time::Duration) -> u32 {
     std::time::Duration::from_millis(16)
         .saturating_sub(frame_elapsed)
         .as_millis() as u32
+}
+
+/// Select the next event-loop wait budget.
+///
+/// Both the animation frame budget and the next Tick deadline are hard upper
+/// bounds: a busy frame must not sleep through a due Tick, and a timer deadline
+/// must still win when it is earlier than either.
+fn frame_wait_ms(
+    force_zero: bool,
+    busy: bool,
+    busy_budget_ms: u32,
+    idle_ms: u32,
+    tick_due_ms: u32,
+    next_timer_ms: u32,
+) -> u32 {
+    if force_zero {
+        0
+    } else if busy {
+        busy_budget_ms.min(tick_due_ms).min(next_timer_ms)
+    } else {
+        idle_ms.min(tick_due_ms).min(next_timer_ms)
+    }
 }
 
 /// 毫秒取整。
@@ -117,12 +163,15 @@ const HOST_COMMAND_DRAIN_ROUNDS: usize = 8;
 /// 把当前队列中的命令全部交给 Host，包括 `host.command` 新产生的命令。
 fn drain_commands_to_host(tree: &mut UiTree, host: &mut dyn Host) {
     for _ in 0..HOST_COMMAND_DRAIN_ROUNDS {
-        let commands = tree.drain_commands();
+        let commands = tree.drain_commands_for_runtime();
         if commands.is_empty() {
             return;
         }
         for command in commands {
-            let _ = host.command(tree, command);
+            if command.is_cancelled() {
+                continue;
+            }
+            let _ = host.command(tree, command.into_command());
         }
     }
 }
@@ -135,6 +184,51 @@ fn finish_termination(tree: &mut UiTree, host: &mut dyn Host) {
     drain_commands_to_host(tree, host);
     let _ = tree.dispatch(&UiEvent::Tick);
     drain_commands_to_host(tree, host);
+}
+
+/// 一次事件循环生命周期内只允许尝试一次确定性终止收尾。
+///
+/// 收尾路径可能先处理 Host 队列，再派发最终 Tick；若 Host 在某个清理命令
+/// 中 panic，外层 panic 边界不能再次重放整段收尾，否则同一条清理命令会被
+/// 执行多次。独立调用 `frame_step` 时每次调用拥有自己的标志；`run_loop`
+/// 的 Abort、强制终止、正常关闭和 panic 恢复共享同一个标志。
+struct TerminationOnce(Cell<bool>);
+
+impl TerminationOnce {
+    fn new() -> Self {
+        Self(Cell::new(false))
+    }
+
+    fn finish(&self, tree: &mut UiTree, host: &mut dyn Host) {
+        if self.0.replace(true) {
+            return;
+        }
+        finish_termination(tree, host);
+    }
+}
+
+/// 单轮事件循环的结果。
+enum LoopAction {
+    Continue,
+    Exit,
+}
+
+/// Host 或后端在事件循环内 panic 时，先执行确定性收尾，再恢复原始 panic。
+///
+/// 收尾本身也可能 panic（Host 已被破坏，或最终 Tick 的清理再次失败）。第二次
+/// panic 必须被吞掉：否则 `resume_unwind` 之前就会因二次 panic 直接 abort，
+/// 原始 panic 和调用方的错误上下文都会丢失。
+fn finish_after_panic(
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    payload: Box<dyn std::any::Any + Send>,
+    termination: &TerminationOnce,
+) -> ! {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tree.end_frame();
+        termination.finish(tree, host);
+    }));
+    std::panic::resume_unwind(payload);
 }
 
 /// 由统计构造 profile 的归因信息。
@@ -227,6 +321,34 @@ pub fn frame_step_with_stats<W: WindowBackend>(
     dt: std::time::Duration,
     stats: Option<&mut RenderStats>,
 ) -> Result<FrameStats, String> {
+    let termination = TerminationOnce::new();
+    frame_step_with_stats_inner(window, tree, host, events, dt, stats, &termination)
+}
+
+fn frame_step_with_stats_inner<W: WindowBackend>(
+    window: &mut W,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    events: &[RawEvent],
+    dt: std::time::Duration,
+    stats: Option<&mut RenderStats>,
+    termination: &TerminationOnce,
+) -> Result<FrameStats, String> {
+    tree.begin_frame();
+    let result = frame_step_inner(window, tree, host, events, dt, stats, termination);
+    tree.end_frame();
+    result
+}
+
+fn frame_step_inner<W: WindowBackend>(
+    window: &mut W,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    events: &[RawEvent],
+    dt: std::time::Duration,
+    stats: Option<&mut RenderStats>,
+    termination: &TerminationOnce,
+) -> Result<FrameStats, String> {
     let mut stats = stats;
     let (w, h) = window.viewport();
     let viewport = Size::new(w as f32, h as f32);
@@ -239,6 +361,11 @@ pub fn frame_step_with_stats<W: WindowBackend>(
     // 统计关闭时 `mark(false)` 返回 `None`，**不读时钟**。
     let t_events = render_stats::mark(stats.is_some());
     for raw in events {
+        if let RawEvent::Ime { epoch, .. } = raw {
+            if *epoch != 0 && !window.ime_event_is_current(*epoch) {
+                continue;
+            }
+        }
         match raw {
             RawEvent::Close => {
                 close_requested = true;
@@ -255,13 +382,13 @@ pub fn frame_step_with_stats<W: WindowBackend>(
         had_work = true;
         if let Some(ev) = translate(raw, viewport) {
             // Host 先处理；已处理则不再往下分发。
-            if host.event(tree, &ev).is_handled() {
-                continue;
-            }
-            if tree.dispatch(&ev).needs_relayout() {
+            if !host.event(tree, &ev).is_handled() && tree.dispatch(&ev).needs_relayout() {
                 need_layout = true;
             }
         }
+        // 焦点可能已被这一条指针/键盘事件改变；先让后端取消旧 IME 组合并
+        // 推进世代，再处理同批后续的迟到 IME 事件。
+        window.after_event(tree);
     }
 
     // ---- 2. 命令 + 空闲回调 ----
@@ -284,7 +411,7 @@ pub fn frame_step_with_stats<W: WindowBackend>(
         // 先让 Host 做最终持久化/停机，再执行与 forced-close 相同的确定性收尾。
         host.on_session_end(tree, info);
         drain_commands_to_host(tree, host);
-        finish_termination(tree, host);
+        termination.finish(tree, host);
         return Ok(FrameStats {
             had_work,
             need_layout: false,
@@ -305,7 +432,7 @@ pub fn frame_step_with_stats<W: WindowBackend>(
     if forced_close {
         // 后端已不可恢复：普通事件和 Host 状态已更新，但不再调用平台渲染钩子。
         // 最终 Tick 与清理命令仍要执行，确保 PTY/异步任务有机会收尾。
-        finish_termination(tree, host);
+        termination.finish(tree, host);
         return Ok(FrameStats {
             had_work,
             need_layout: false,
@@ -348,11 +475,10 @@ pub fn frame_step_with_stats<W: WindowBackend>(
     let outcome = match window.render(tree) {
         Ok(outcome) => outcome,
         Err(error) => {
-            // 已批准的关闭不能在收集错误时跳过清理命令；窗口即将销毁，
-            // 但这些命令可能负责 flush / 关闭 PTY / 停后台任务。
-            if close_approved {
-                finish_termination(tree, host);
-            }
+            // 致命渲染错误同样会导致窗口循环退出。无论关闭是否已批准，
+            // 都必须处理命令与最终 Tick：它们可能负责 flush / 关闭 PTY /
+            // 停后台任务，不能随 UiTree 一起销毁。
+            termination.finish(tree, host);
             return Err(error);
         }
     };
@@ -376,7 +502,7 @@ pub fn frame_step_with_stats<W: WindowBackend>(
     if close_approved {
         // 本帧 after_frame/render/after_present 产生的命令 + 最终 Tick 清理命令
         // 必须在 run_loop 退出前处理完。X11 与 Win32 都走这同一条路径。
-        finish_termination(tree, host);
+        termination.finish(tree, host);
     }
 
     Ok(FrameStats {
@@ -404,6 +530,11 @@ type OptionalDebugProbe<'a> = Option<&'a crate::debug::DebugProbe>;
 type OptionalDebugProbe<'a> = Option<&'a ()>;
 
 #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+type InspectorRunOptions = Option<crate::inspector::InspectorOptions>;
+#[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
+type InspectorRunOptions = Option<()>;
+
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
 struct DebugDetachGuard<'a> {
     probe: &'a crate::debug::DebugProbe,
 }
@@ -416,25 +547,53 @@ impl Drop for DebugDetachGuard<'_> {
 }
 
 #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-fn apply_debug_controls<W: WindowBackend>(
-    window: &mut W,
+fn apply_debug_controls(
     tree: &mut UiTree,
     probe: &crate::debug::DebugProbe,
     previous: &mut Option<crate::debug::DebugControls>,
 ) -> crate::debug::DebugControls {
     let controls = probe.controls();
     let old = *previous;
-    if old.is_some_and(|value| value.frame_stats) != controls.frame_stats {
-        let _ = window.set_forced_render_stats(controls.frame_stats);
-    }
-    if old.is_some_and(|value| value.action_trace) != controls.action_trace {
-        tree.debug_set_trace_enabled(controls.action_trace);
-    }
     if old.map_or(0, |value| value.clear_trace_seq) != controls.clear_trace_seq {
         tree.debug_clear_trace();
     }
     *previous = Some(controls);
     controls
+}
+
+/// Apply `probe.action_trace || inspector_open` without letting either owner
+/// turn the other one off.
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+fn apply_effective_action_trace(
+    tree: &mut UiTree,
+    base_enabled: bool,
+    probe_action_trace: bool,
+    inspector_open: bool,
+    applied: &mut Option<bool>,
+) {
+    let effective = base_enabled || probe_action_trace || inspector_open;
+    if *applied != Some(effective) {
+        tree.debug_set_trace_enabled(effective);
+        *applied = Some(effective);
+    }
+}
+
+/// 把 DebugProbe 与 Inspector 的控制位合成一个有效值，并仅在变化时落到后端。
+///
+/// 不直接把 Inspector 的状态写进 DebugProbe；关闭 Inspector 后有效值自然
+/// 回到 probe 原值，所以不会覆盖或清除用户原本的 `frame_stats` 设置。
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+fn apply_effective_render_stats<W: WindowBackend>(
+    window: &mut W,
+    probe_frame_stats: bool,
+    inspector_open: bool,
+    applied: &mut Option<bool>,
+) {
+    let effective = probe_frame_stats || inspector_open;
+    if *applied != Some(effective) {
+        let _ = window.set_forced_render_stats(effective);
+        *applied = Some(effective);
+    }
 }
 
 #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
@@ -467,7 +626,7 @@ fn debug_snapshot_json(
         .map(|kind| Json::from(kind.name()))
         .unwrap_or(Json::Null);
     Json::obj()
-        .set("schemaVersion", 1u16)
+        .set("schemaVersion", crate::DEBUG_SNAPSHOT_SCHEMA_VERSION)
         .set("backend", backend)
         .set(
             "viewport",
@@ -510,13 +669,37 @@ fn debug_snapshot_json(
         )
 }
 
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+fn inspector_frame_from(
+    frame_id: u64,
+    elapsed_us: u64,
+    backend: Option<String>,
+    had_work: bool,
+    need_layout: bool,
+    presented: bool,
+    stats: Option<&RenderStats>,
+    actions: Vec<crate::inspector::TimelineAction>,
+) -> crate::inspector::InspectorFrameInfo {
+    crate::inspector::InspectorFrameInfo {
+        frame_id,
+        elapsed_us,
+        backend,
+        had_work,
+        need_layout,
+        presented,
+        stages: crate::inspector::TimelineStages::from_render_stats(stats),
+        actions,
+    }
+}
+
 /// 跑事件循环直到窗口要求退出（见下面的文档）。
 pub fn run_loop<W: WindowBackend>(
     window: &mut W,
     tree: &mut UiTree,
     host: &mut dyn Host,
 ) -> Result<(), String> {
-    run_loop_inner(window, tree, host, None, None)
+    run_loop_inner(window, tree, host, None, None, None)
 }
 
 /// 跑会话窗口循环：在普通循环上增加 Close/Focus 控制动作。
@@ -528,7 +711,7 @@ pub fn run_loop_with_session<W: WindowBackend>(
     host: &mut dyn Host,
     control: &mut dyn WindowControlSource,
 ) -> Result<(), String> {
-    run_loop_inner(window, tree, host, None, Some(control))
+    run_loop_inner(window, tree, host, None, None, Some(control))
 }
 
 /// 跑事件循环，并在每个真实帧边界维护一个桌面诊断 probe。
@@ -542,7 +725,26 @@ pub fn run_loop_with_debug<W: WindowBackend>(
     host: &mut dyn Host,
     probe: &crate::debug::DebugProbe,
 ) -> Result<(), String> {
-    run_loop_inner(window, tree, host, Some(probe), None)
+    run_loop_inner(
+        window,
+        tree,
+        host,
+        Some(probe),
+        Some(crate::inspector::InspectorOptions::default()),
+        None,
+    )
+}
+
+/// 跑事件循环，并使用应用配置的 Inspector 选项。
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+pub fn run_loop_with_debug_options<W: WindowBackend>(
+    window: &mut W,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    probe: &crate::debug::DebugProbe,
+    inspector: crate::inspector::InspectorOptions,
+) -> Result<(), String> {
+    run_loop_inner(window, tree, host, Some(probe), Some(inspector), None)
 }
 
 /// 同时维护桌面诊断 probe 与会话控制。
@@ -554,7 +756,34 @@ pub fn run_loop_with_debug_and_session<W: WindowBackend>(
     probe: &crate::debug::DebugProbe,
     control: &mut dyn WindowControlSource,
 ) -> Result<(), String> {
-    run_loop_inner(window, tree, host, Some(probe), Some(control))
+    run_loop_inner(
+        window,
+        tree,
+        host,
+        Some(probe),
+        Some(crate::inspector::InspectorOptions::default()),
+        Some(control),
+    )
+}
+
+/// 同时维护 Inspector 配置、桌面诊断 probe 与会话控制。
+#[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+pub fn run_loop_with_debug_and_session_options<W: WindowBackend>(
+    window: &mut W,
+    tree: &mut UiTree,
+    host: &mut dyn Host,
+    probe: &crate::debug::DebugProbe,
+    inspector: crate::inspector::InspectorOptions,
+    control: &mut dyn WindowControlSource,
+) -> Result<(), String> {
+    run_loop_inner(
+        window,
+        tree,
+        host,
+        Some(probe),
+        Some(inspector),
+        Some(control),
+    )
 }
 
 fn run_loop_inner<W: WindowBackend>(
@@ -562,10 +791,11 @@ fn run_loop_inner<W: WindowBackend>(
     tree: &mut UiTree,
     host: &mut dyn Host,
     debug_probe: OptionalDebugProbe<'_>,
+    inspector_options: InspectorRunOptions,
     mut session_control: Option<&mut dyn WindowControlSource>,
 ) -> Result<(), String> {
     #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
-    let _ = debug_probe;
+    let _ = (debug_probe, inspector_options);
 
     #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
     let _debug_guard = if let Some(probe) = debug_probe {
@@ -592,9 +822,35 @@ fn run_loop_inner<W: WindowBackend>(
     #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
     let mut debug_last_controls: Option<crate::debug::DebugControls> = None;
     #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    let mut applied_forced_render_stats: Option<bool> = Some(false);
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    let mut applied_action_trace: Option<bool> = None;
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
     if let Some(probe) = debug_probe {
-        debug_controls = apply_debug_controls(window, tree, probe, &mut debug_last_controls);
+        debug_controls = apply_debug_controls(tree, probe, &mut debug_last_controls);
     }
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    let mut inspector =
+        debug_probe.and_then(|_| inspector_options.map(crate::inspector::Inspector::new));
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    let mut inspector_frame = crate::inspector::InspectorFrameInfo::default();
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    let action_trace_base = tree.debug_trace_enabled();
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    apply_effective_action_trace(
+        tree,
+        action_trace_base,
+        debug_controls.action_trace,
+        false,
+        &mut applied_action_trace,
+    );
+    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+    apply_effective_render_stats(
+        window,
+        debug_controls.frame_stats,
+        false,
+        &mut applied_forced_render_stats,
+    );
 
     let started = Instant::now();
     let profile_env = std::env::var_os("Y901_PROFILE").is_some();
@@ -626,7 +882,7 @@ fn run_loop_inner<W: WindowBackend>(
     let mut was_busy = false;
     // 上一帧的时间点：既供动画 `dt`，也用于**帧预算补偿**。
     //
-    // 忙档的等待 = `16ms − (loop_start − last_tick)`，也就是"上一帧工作已经花掉多少，
+    // 忙档的等待 = `16ms − (now − last_tick)`，也就是"上一帧工作已经花掉多少，
     // 这一帧只补剩下的差额"。为什么不再需要"猜后端是否自节流"：
     //   - D3D11 的 `Present(1)` 会阻塞到 vsync，上一帧工作耗时本身就 ≈ 16ms，
     //     差额自然趋近 0 —— 不需要额外的自节流标志；
@@ -638,252 +894,484 @@ fn run_loop_inner<W: WindowBackend>(
     let mut last_tick_at = Instant::now();
     // 无障碍树的空闲刷新节拍：应用不重绘时也要让"后来才启动的读屏器"拿到树。
     let mut last_a11y_refresh = Instant::now();
+    // 控制 Close 注入后，本轮以及下一轮都必须立刻取事件。Host 可能在
+    // 本轮否决关闭，但后续输入/再次关闭不能被先前算出的长等待拖住。
+    let mut control_zero_wait_rounds = 0u8;
+    let termination = TerminationOnce::new();
 
     loop {
-        let loop_start = Instant::now();
-        #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-        if let Some(probe) = debug_probe {
-            debug_controls = apply_debug_controls(window, tree, probe, &mut debug_last_controls);
-        }
-        #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-        let debug_frame_stats = debug_controls.frame_stats;
-        #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
-        let debug_frame_stats = false;
-        // `Y901_PROFILE` 是进程级显式开关；probe 的帧统计开关也按需打开
-        // 同一份分布，但不向 stderr 打印。关闭 probe 统计时立即丢弃缓冲，
-        // 保持普通路径的零采样成本。
-        #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-        let probe_profile = debug_probe.is_some() && debug_frame_stats;
-        #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
-        let probe_profile = false;
-        if !profile_env {
-            if probe_profile {
-                if profiler.is_none() {
-                    profiler = Some(profile::FrameProfile::new_silent());
+        let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<LoopAction, String> {
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                if let Some(probe) = debug_probe {
+                    debug_controls = apply_debug_controls(tree, probe, &mut debug_last_controls);
                 }
-            } else {
-                profiler = None;
-            }
-        }
-        let stats_requested = render_stats::enabled() || debug_frame_stats;
-        if stats_requested {
-            if !stats_backend_checked {
-                stats_backend = window.render_stats_backend();
-                stats_backend_checked = true;
-            }
-            if frame_stats.is_none() {
-                frame_stats = stats_backend.map(|backend| RenderStats::new(0, backend));
-            }
-        } else {
-            frame_stats = None;
-        }
-        // ---- 1. 事件 ----
-        // **帧预算**：忙档不再 `wait=0`（那会让软后端空转烧 CPU），而是 16ms ≈ 60fps；
-        // 闲档取 `min(idle_wait, 距下次 Tick 到期)`，让空闲动画也能按节拍出帧。
-        //
-        // **订阅者也必须算忙**：Tick 刚标脏时 `was_busy` 仍是上一次帧的结果（false），
-        // 若这里按空闲 100ms 等待，Spinner 会被拖到约 10fps。
-        let tick_subscribers = tree.tick_subscribers();
-        let busy = was_busy || tick_subscribers > 0;
-        let tick_due_ms = {
-            let period =
-                std::time::Duration::from_millis(
-                    tick_period_ms(busy, false, tick_subscribers) as u64
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                let debug_frame_stats = debug_controls.frame_stats;
+                #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
+                let debug_frame_stats = false;
+                // `Y901_PROFILE` 是进程级显式开关；probe 的帧统计开关也按需打开
+                // 同一份分布，但不向 stderr 打印。关闭 probe 统计时立即丢弃缓冲，
+                // 保持普通路径的零采样成本。
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                let probe_profile = debug_probe.is_some() && debug_frame_stats;
+                #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
+                let probe_profile = false;
+                if !profile_env {
+                    if probe_profile {
+                        if profiler.is_none() {
+                            profiler = Some(profile::FrameProfile::new_silent());
+                        }
+                    } else {
+                        profiler = None;
+                    }
+                }
+                // 控制队列必须在计算 wait 之前完整拉取：否则 Close/Abort 到达时，
+                // 本轮仍可能按旧的 idle/busy wait 进入阻塞。先收完整批，确保同一批
+                // Close + Abort 中的 Abort 能优先执行，且不产生任何控制副作用。
+                let mut control_actions = Vec::new();
+                let mut control_close = false;
+                // 本轮实际注入为 RawEvent::Close 的控制动作 token；Host 否决时
+                // 必须原样回传，普通 Close 与 quit Close 才能被正确区分。
+                let mut control_close_tokens = Vec::new();
+                if let Some(control) = session_control.as_deref_mut() {
+                    while let Some((action, close_token)) = control.poll_control_with_token() {
+                        if matches!(action, WindowControlAction::Close) {
+                            if let Some(token) = close_token {
+                                control_close_tokens.push(token);
+                            }
+                        }
+                        control_actions.push(action);
+                    }
+                    if control_actions
+                        .iter()
+                        .any(|action| matches!(action, WindowControlAction::Abort))
+                    {
+                        // Abort 是会话内部不可否决的终止动作：不询问 Host，也不冒充
+                        // 平台 SessionEnd；只执行与正常退出相同的确定性命令/Tick 收尾。
+                        // 已排队但不会再执行的属性更新必须回写失败，不能留下永远等不到
+                        // 结果的 pending token。
+                        for action in &control_actions {
+                            match action {
+                                WindowControlAction::ApplyWindowAttributes { token, .. } => {
+                                    control.record_window_update_failure_with_token(
+                                        *token,
+                                        "会话已中止，属性更新未应用".to_string(),
+                                    );
+                                }
+                                WindowControlAction::Focus => {
+                                    control.record_focus_failure(
+                                        "会话已中止，聚焦请求未执行".to_string(),
+                                    );
+                                }
+                                WindowControlAction::Close | WindowControlAction::Abort => {}
+                            }
+                        }
+                        termination.finish(tree, host);
+                        return Ok(LoopAction::Exit);
+                    }
+                    for action in control_actions {
+                        match action {
+                            WindowControlAction::Close => control_close = true,
+                            WindowControlAction::Focus => {
+                                if let Err(error) = window.request_focus() {
+                                    eprintln!("[y901] 聚焦窗口失败：{error}");
+                                    control.record_focus_failure(error);
+                                }
+                            }
+                            WindowControlAction::ApplyWindowAttributes { attributes, token } => {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        window.apply_window_attributes(attributes)
+                                    }));
+                                match result {
+                                    Ok(Ok(())) => control.record_window_update_success(token),
+                                    Ok(Err(error)) => {
+                                        eprintln!("[y901] 更新窗口属性失败：{error}");
+                                        control
+                                            .record_window_update_failure_with_token(token, error);
+                                    }
+                                    Err(payload) => {
+                                        control.record_window_update_failure_with_token(
+                                            token,
+                                            "窗口属性更新后端发生 panic".to_string(),
+                                        );
+                                        // 不在本分支直接收尾：整个帧循环已有 panic 边界，
+                                        // 会在恢复原始 panic 前统一执行最终 Tick/命令清理。
+                                        std::panic::resume_unwind(payload);
+                                    }
+                                }
+                            }
+                            WindowControlAction::Abort => {
+                                unreachable!("Abort 已在副作用前优先处理")
+                            }
+                        }
+                    }
+                    if control_close {
+                        control_zero_wait_rounds = 2;
+                    }
+                }
+                // ---- 1. 事件 ----
+                // **帧预算**：忙档不再 `wait=0`（那会让软后端空转烧 CPU），而是 16ms ≈ 60fps；
+                // 闲档取 `min(idle_wait, 距下次 Tick 到期)`，让空闲动画也能按节拍出帧。
+                //
+                // **订阅者也必须算忙**：Tick 刚标脏时 `was_busy` 仍是上一次帧的结果（false），
+                // 若这里按空闲 100ms 等待，Spinner 会被拖到约 10fps。
+                let tick_subscribers = tick_subscriber_budget(tree);
+                let busy = was_busy || tick_subscribers > 0;
+                let tick_due_ms = {
+                    let period = std::time::Duration::from_millis(tick_period_ms(
+                        busy,
+                        false,
+                        tick_subscribers,
+                    ) as u64);
+                    period
+                        .checked_sub(last_tick_at.elapsed())
+                        .map(|d| d.as_millis() as u32)
+                        .unwrap_or(0)
+                };
+                let idle_ms = idle_wait_ms();
+                // 控制队列处理、属性更新和焦点请求都属于本帧已经发生的工作。
+                // 必须在这一步之后重新取样，否则 timer 会把这段时间误当成尚未流逝：
+                // 慢控制操作会让等待值偏大，进而推迟真实 deadline；忙档也会多睡。
+                let now = Instant::now();
+                let elapsed_since_last_tick = now.saturating_duration_since(last_tick);
+                let next_timer_wait_ms =
+                    timer_wait_ms(tree.next_timer_wait_after(elapsed_since_last_tick));
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                let debug_pending = debug_probe.is_some_and(|probe| probe.has_pending_work());
+                #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
+                let debug_pending = false;
+                let busy_budget_ms = busy_wait_ms(now.saturating_duration_since(last_tick));
+                let wait_ms = frame_wait_ms(
+                    // 控制 Close 已注入（或刚刚被 Host 否决）或调试队列仍有工作：
+                    // 本轮立即取回后续事件，不进入睡眠。调试 pending 的剩余请求
+                    // 也必须立刻在下一帧继续，不能睡满 idle / 30s。
+                    control_zero_wait_rounds > 0 || debug_pending,
+                    busy,
+                    busy_budget_ms,
+                    idle_ms,
+                    tick_due_ms,
+                    next_timer_wait_ms,
                 );
-            period
-                .checked_sub(last_tick_at.elapsed())
-                .map(|d| d.as_millis() as u32)
-                .unwrap_or(0)
-        };
-        let idle_ms = idle_wait_ms();
-        #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-        let debug_pending = debug_probe.is_some_and(|probe| probe.has_pending_work());
-        #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
-        let debug_pending = false;
-        let wait_ms = if debug_pending {
-            // 本帧只执行了预算内的只读请求；剩余请求必须立刻在下一帧继续，
-            // 不能再按空闲等待睡满 100ms（或 Y901_IDLE_WAIT_MS=0 的 30s）。
-            0
-        } else if busy {
-            // **帧预算补偿**：16ms 是"帧周期上限"，不是"固定睡眠" ——
-            // 若本帧已经花了该花的时间（布局 + 绘制 + 呈现），就只补足差额。
-            // 否则"固定 16ms 睡 + 5~8ms 工作"会把帧周期拉到 21~24ms（≈40fps）。
-            busy_wait_ms(loop_start.saturating_duration_since(last_tick))
-        } else {
-            idle_ms.min(tick_due_ms)
-        };
-        let mut control_events = Vec::new();
-        if let Some(control) = session_control.as_deref_mut() {
-            while let Some(action) = control.poll_control() {
-                match action {
-                    WindowControlAction::Close => {
-                        control_events.push(RawEvent::Close);
-                        break;
-                    }
-                    WindowControlAction::Focus => {
-                        if let Err(error) = window.request_focus() {
-                            eprintln!("[y901] 聚焦窗口失败：{error}");
-                            control.record_focus_failure(error);
+                let Some(mut raws) = window.wait_events(wait_ms) else {
+                    // `None` 是旧后端的强制终止表达：不可否决，但仍执行最终 Tick
+                    // 与命令清理，不能把 PTY / 后台任务的收尾命令丢掉。
+                    termination.finish(tree, host);
+                    return Ok(LoopAction::Exit);
+                };
+                control_zero_wait_rounds = control_zero_wait_rounds.saturating_sub(1);
+                let mut control_events = if control_close {
+                    vec![RawEvent::Close]
+                } else {
+                    Vec::new()
+                };
+                raws.append(&mut control_events);
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                if let Some(inspector) = inspector.as_mut() {
+                    let viewport = window.viewport();
+                    let changed = inspector.handle_events(&mut raws, tree, viewport);
+                    if inspector.take_export_request() {
+                        if let Some(probe) = debug_probe {
+                            probe.request_diagnostic_bundle();
                         }
                     }
+                    let overlay = inspector.prepare_overlay(tree, viewport, &inspector_frame);
+                    let open = inspector.is_open();
+                    window.set_inspector_overlay(overlay);
+                    if changed || open {
+                        // Inspector 画在业务画面之上；它打开时常驻刷新，关闭或选择变化时
+                        // 也要整窗重绘一次，确保旧 overlay 像素被业务树覆盖掉。
+                        tree.invalidate_all();
+                    }
                 }
-            }
-        }
-        let Some(mut raws) = window.wait_events(wait_ms) else {
-            // `None` 是旧后端的强制终止表达：不可否决，但仍执行最终 Tick
-            // 与命令清理，不能把 PTY / 后台任务的收尾命令丢掉。
-            finish_termination(tree, host);
-            return Ok(());
-        };
-        raws.append(&mut control_events);
-        let tick_now = Instant::now();
-        let dt = tick_now.saturating_duration_since(last_tick);
-        // Do not count event-wait time against the work budget or present_ms.
-        let work_start = Instant::now();
-        observed_frame_id = observed_frame_id.wrapping_add(1);
-        // ---- 1..6. 一帧的通用部分（与 wasm 共用）----
-        // 每帧先重置：上一帧的阶段/计数器不得残留（跨帧污染会让 p99 完全失真）。
-        if let Some(s) = frame_stats.as_mut() {
-            frame_id = frame_id.wrapping_add(1);
-            s.reset_for_next_frame(frame_id);
-        }
-        let stats = frame_step_with_stats(
-            window,
-            tree,
-            host,
-            &raws,
-            dt,
-            frame_stats.as_mut().map(|s| &mut *s),
-        )?;
-        let (had_work, need_layout, presented) =
-            (stats.had_work, stats.need_layout, stats.presented);
-        if stats.close_approved || stats.forced_close {
-            return Ok(());
-        }
-        last_tick = tick_now;
-        // 空闲帧：按 `A11Y_REFRESH` 间隔把无障碍树再推一次。
-        //
-        // 只在"本帧没画东西"时做：有渲染的帧本来就推送过了（`after_frame` 里）。
-        // 代价：没有读屏器连接时 `update_if_active` 是空操作；有连接时是一次快照推送，
-        // 每 500ms 一次，对 UI 线程可忽略。
-        if !presented && last_a11y_refresh.elapsed() >= A11Y_REFRESH {
-            last_a11y_refresh = Instant::now();
-            window.refresh_a11y(tree);
-        }
-        if !first_frame_done {
-            first_frame_done = true;
-            eprintln!(
-                "[y901] first frame ready in {:.1}ms",
-                started.elapsed().as_secs_f64() * 1e3
-            );
-        }
-
-        // ---- 7. 统计 ----
-        // 口径：`work_start` 在 `wait_events` **之后**取，所以等待时间不计入。
-        let frame_elapsed = work_start.elapsed();
-
-        // 分阶段统计：先取走后端上报（每帧最多一次，第二次必然是 None），
-        // 再补 runtime 自己的阶段，最后算 `total_frame`。
-        //
-        // 关闭统计时 `frame_stats` 是 `None`，**不会调用 `take_render_stats()`**，
-        // 后端因此也不会做任何统计相关的构造/分配。
-        let mut backend_present_us = None;
-        if let Some(s) = frame_stats.as_mut() {
-            let backend = window.take_render_stats();
-            let merged = s.merge_backend(backend);
-            #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-            {
-                last_stats_merged = merged;
-            }
-            #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
-            let _ = merged;
-            s.presented = presented;
-            s.stages.set(StageId::TotalFrame, frame_elapsed);
-            backend_present_us = s
-                .stages
-                .get(StageId::PresentBlocking)
-                .or_else(|| s.stages.get(StageId::Upload))
-                .map(|d| d.as_micros() as u64);
-            if render_stats::enabled() {
-                let mut line = String::with_capacity(640);
-                s.write_json(&mut line);
-                eprintln!("[stats] {line}");
-            }
-        }
-        #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-        if frame_stats.is_none() {
-            last_stats_merged = false;
-        }
-
-        if let Some(p) = profiler.as_mut() {
-            let mut meta = frame_meta_from(frame_elapsed, frame_stats.as_ref());
-            // 后端未提供 `present_blocking` 时保持 `None`（**不拿 total 顶替**）。
-            debug_assert_eq!(meta.present_us, backend_present_us);
-            meta.had_work = had_work;
-            meta.need_layout = need_layout;
-            meta.presented = presented;
-            p.record(frame_elapsed.as_micros() as u64, meta);
-        }
-
-        #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
-        if let Some(probe) = debug_probe {
-            if probe.has_pending_work() {
-                // 请求可能是在本帧中途到达的；在序列化前再应用一次控制，
-                // 让“开 trace + 立刻抓快照”看到一致状态。
-                debug_controls =
-                    apply_debug_controls(window, tree, probe, &mut debug_last_controls);
-                if let Some(served_bound) = probe.pending_snapshot_request() {
-                    let backend = stats_backend.or_else(|| window.render_stats_backend());
-                    let json = debug_snapshot_json(
-                        tree,
-                        backend,
-                        window.viewport(),
-                        observed_frame_id,
-                        &stats,
-                        frame_elapsed,
-                        frame_stats.as_ref(),
-                        last_stats_merged,
-                        debug_controls,
-                        profiler.as_ref(),
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                let inspector_open = inspector
+                    .as_ref()
+                    .is_some_and(crate::inspector::Inspector::is_open);
+                #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
+                let inspector_open = false;
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                apply_effective_action_trace(
+                    tree,
+                    action_trace_base,
+                    debug_controls.action_trace,
+                    inspector_open,
+                    &mut applied_action_trace,
+                );
+                // Inspector 打开时必须让它拿到同一帧的结构化阶段数据；否则 overlay
+                // 只能显示“统计未启用”。关闭时仍保持原有零采样路径。
+                let stats_requested =
+                    render_stats::enabled() || debug_frame_stats || inspector_open;
+                if stats_requested {
+                    if !stats_backend_checked {
+                        stats_backend = window.render_stats_backend();
+                        stats_backend_checked = true;
+                    }
+                    if frame_stats.is_none() {
+                        frame_stats = stats_backend.map(|backend| RenderStats::new(0, backend));
+                    }
+                } else {
+                    frame_stats = None;
+                }
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                apply_effective_render_stats(
+                    window,
+                    debug_controls.frame_stats,
+                    inspector_open,
+                    &mut applied_forced_render_stats,
+                );
+                let tick_now = Instant::now();
+                let dt = tick_now.saturating_duration_since(last_tick);
+                // Do not count event-wait time against the work budget or present_ms.
+                let work_start = Instant::now();
+                observed_frame_id = observed_frame_id.wrapping_add(1);
+                // ---- 1..6. 一帧的通用部分（与 wasm 共用）----
+                // 每帧先重置：上一帧的阶段/计数器不得残留（跨帧污染会让 p99 完全失真）。
+                if let Some(s) = frame_stats.as_mut() {
+                    frame_id = frame_id.wrapping_add(1);
+                    s.reset_for_next_frame(frame_id);
+                }
+                let stats = frame_step_with_stats_inner(
+                    window,
+                    tree,
+                    host,
+                    &raws,
+                    dt,
+                    frame_stats.as_mut().map(|s| &mut *s),
+                    &termination,
+                )?;
+                let (had_work, need_layout, presented) =
+                    (stats.had_work, stats.need_layout, stats.presented);
+                if stats.close_requested && !stats.close_approved && !stats.forced_close {
+                    if let Some(control) = session_control.as_deref_mut() {
+                        control.record_close_vetoed_with_tokens(&control_close_tokens);
+                    }
+                }
+                if stats.close_approved || stats.forced_close {
+                    return Ok(LoopAction::Exit);
+                }
+                last_tick = tick_now;
+                // 空闲帧：按 `A11Y_REFRESH` 间隔把无障碍树再推一次。
+                //
+                // 只在"本帧没画东西"时做：有渲染的帧本来就推送过了（`after_frame` 里）。
+                // 代价：没有读屏器连接时 `update_if_active` 是空操作；有连接时是一次快照推送，
+                // 每 500ms 一次，对 UI 线程可忽略。
+                if !presented && last_a11y_refresh.elapsed() >= A11Y_REFRESH {
+                    last_a11y_refresh = Instant::now();
+                    window.refresh_a11y(tree);
+                }
+                if !first_frame_done {
+                    first_frame_done = true;
+                    eprintln!(
+                        "[y901] first frame ready in {:.1}ms",
+                        started.elapsed().as_secs_f64() * 1e3
                     );
-                    probe.publish_snapshot(served_bound, observed_frame_id, backend, json);
                 }
-                for request in probe.take_pending_reads() {
-                    let id = request.id();
-                    let result = match request {
-                        crate::debug::DebugReadRequest::Tree(_) => {
-                            crate::debug::DebugReadResult::Tree(tree.snapshot_json())
-                        }
-                        crate::debug::DebugReadRequest::Query { query, limit, .. } => {
-                            crate::debug::DebugReadResult::Query(
-                                tree.debug_query_nodes(&query, limit),
-                            )
-                        }
-                    };
-                    probe.publish_read(id, result);
+
+                // ---- 7. 统计 ----
+                // 口径：`work_start` 在 `wait_events` **之后**取，所以等待时间不计入。
+                let frame_elapsed = work_start.elapsed();
+
+                // 分阶段统计：先取走后端上报（每帧最多一次，第二次必然是 None），
+                // 再补 runtime 自己的阶段，最后算 `total_frame`。
+                //
+                // 关闭统计时 `frame_stats` 是 `None`，**不会调用 `take_render_stats()`**，
+                // 后端因此也不会做任何统计相关的构造/分配。
+                let mut backend_present_us = None;
+                if let Some(s) = frame_stats.as_mut() {
+                    let backend = window.take_render_stats();
+                    let merged = s.merge_backend(backend);
+                    #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                    {
+                        last_stats_merged = merged;
+                    }
+                    #[cfg(not(all(feature = "desktop-debug", not(target_arch = "wasm32"))))]
+                    let _ = merged;
+                    s.presented = presented;
+                    s.stages.set(StageId::TotalFrame, frame_elapsed);
+                    backend_present_us = s
+                        .stages
+                        .get(StageId::PresentBlocking)
+                        .or_else(|| s.stages.get(StageId::Upload))
+                        .map(|d| d.as_micros() as u64);
+                    if render_stats::enabled() {
+                        let mut line = String::with_capacity(640);
+                        s.write_json(&mut line);
+                        eprintln!("[stats] {line}");
+                    }
                 }
-            }
-        }
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                if frame_stats.is_none() {
+                    last_stats_merged = false;
+                }
 
-        was_busy = had_work || presented;
+                if let Some(p) = profiler.as_mut() {
+                    let mut meta = frame_meta_from(frame_elapsed, frame_stats.as_ref());
+                    // 后端未提供 `present_blocking` 时保持 `None`（**不拿 total 顶替**）。
+                    debug_assert_eq!(meta.present_us, backend_present_us);
+                    meta.had_work = had_work;
+                    meta.need_layout = need_layout;
+                    meta.presented = presented;
+                    p.record_with_stats(
+                        frame_elapsed.as_micros() as u64,
+                        meta,
+                        frame_stats.as_ref(),
+                    );
+                }
 
-        // ---- 8. Tick 节拍 ----
-        //
-        // **不再依赖 `RenderOutcome::Skipped`**：旧写法只在"本帧没干活"
-        // 且"当前帧被跳过"时才发 Tick，而只要窗口持续
-        // Presented（例如有任何东西在标脏），Skipped 就永远不会出现
-        // —— 于是 `wants_tick()` 组件（Spinner/Skeleton/ComboBox）永远收不到心跳。
-        //
-        // 现在按时间节拍发：有工作（16ms ≈ 60fps）；空闲（`idle_wait_ms`）。
-        // **`wants_tick` 订阅者也算忙**：否则闲置的 Spinner/Skeleton 只能 10fps。
-        let tick_period = std::time::Duration::from_millis(tick_period_ms(
-            had_work,
-            presented,
-            tree.tick_subscribers(),
-        ) as u64);
-        if last_tick_at.elapsed() >= tick_period {
-            let _ = tree.dispatch(&UiEvent::Tick);
-            last_tick_at = Instant::now();
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                if let Some(inspector) = inspector.as_mut() {
+                    if inspector.is_open() {
+                        let backend = stats_backend
+                            .or_else(|| window.render_stats_backend())
+                            .map(|backend| backend.name().to_string());
+                        let action_limit = inspector.recent_action_limit();
+                        let actions = if action_limit == 0 {
+                            Vec::new()
+                        } else {
+                            tree.debug_trace_summary(action_limit)
+                                .entries
+                                .into_iter()
+                                .map(|entry| crate::inspector::TimelineAction {
+                                    sequence: entry.sequence,
+                                    category: entry.category,
+                                    action_name: entry.action_name,
+                                    focus_changed: entry.focus_changed,
+                                    command_count: entry.command_count,
+                                })
+                                .collect()
+                        };
+                        inspector_frame = inspector_frame_from(
+                            observed_frame_id,
+                            frame_elapsed.as_micros() as u64,
+                            backend,
+                            had_work,
+                            need_layout,
+                            presented,
+                            frame_stats.as_ref(),
+                            actions,
+                        );
+                        inspector.observe_frame(inspector_frame.clone());
+                    }
+                }
+
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                if let Some(probe) = debug_probe {
+                    if probe.has_pending_work() {
+                        // 请求可能是在本帧中途到达的；在序列化前再应用一次控制，
+                        // 让“开 trace + 立刻抓快照”看到一致状态。
+                        debug_controls =
+                            apply_debug_controls(tree, probe, &mut debug_last_controls);
+                        apply_effective_action_trace(
+                            tree,
+                            action_trace_base,
+                            debug_controls.action_trace,
+                            inspector_open,
+                            &mut applied_action_trace,
+                        );
+                        apply_effective_render_stats(
+                            window,
+                            debug_controls.frame_stats,
+                            inspector_open,
+                            &mut applied_forced_render_stats,
+                        );
+                        if let Some(served_bound) = probe.pending_snapshot_request() {
+                            let backend = stats_backend.or_else(|| window.render_stats_backend());
+                            let json = debug_snapshot_json(
+                                tree,
+                                backend,
+                                window.viewport(),
+                                observed_frame_id,
+                                &stats,
+                                frame_elapsed,
+                                frame_stats.as_ref(),
+                                last_stats_merged,
+                                debug_controls,
+                                profiler.as_ref(),
+                            );
+                            probe.publish_snapshot(served_bound, observed_frame_id, backend, json);
+                        }
+                        for request in probe.take_pending_reads() {
+                            let id = request.id();
+                            let result = match request {
+                                crate::debug::DebugReadRequest::Tree(_) => {
+                                    crate::debug::DebugReadResult::Tree(tree.snapshot_json())
+                                }
+                                crate::debug::DebugReadRequest::Query { query, limit, .. } => {
+                                    crate::debug::DebugReadResult::Query(
+                                        tree.debug_query_nodes(&query, limit),
+                                    )
+                                }
+                            };
+                            probe.publish_read(id, result);
+                        }
+                    }
+                }
+
+                #[cfg(all(feature = "desktop-debug", not(target_arch = "wasm32")))]
+                if let Some(probe) = debug_probe {
+                    if probe.take_diagnostic_bundle_request() {
+                        let backend = stats_backend.or_else(|| window.render_stats_backend());
+                        let json = debug_snapshot_json(
+                            tree,
+                            backend,
+                            window.viewport(),
+                            observed_frame_id,
+                            &stats,
+                            frame_elapsed,
+                            frame_stats.as_ref(),
+                            last_stats_merged,
+                            debug_controls,
+                            profiler.as_ref(),
+                        );
+                        let snapshot = crate::debug::DebugSnapshot {
+                            schema_version: crate::DEBUG_SNAPSHOT_SCHEMA_VERSION,
+                            generation: probe.next_diagnostic_generation(),
+                            frame_id: observed_frame_id,
+                            backend,
+                            json,
+                        };
+                        let meta = crate::diagnostic::DiagnosticMeta {
+                            dpi_scale: window.dpi_scale(),
+                            inspector_open: inspector
+                                .as_ref()
+                                .is_some_and(crate::inspector::Inspector::is_open),
+                            ..crate::diagnostic::DiagnosticMeta::default()
+                        };
+                        let bundle = crate::diagnostic::bundle_json(&snapshot, meta);
+                        probe.publish_diagnostic_bundle(bundle);
+                    }
+                }
+
+                was_busy = had_work || presented;
+
+                // ---- 8. Tick 节拍 ----
+                //
+                // **不再依赖 `RenderOutcome::Skipped`**：旧写法只在"本帧没干活"
+                // 且"当前帧被跳过"时才发 Tick，而只要窗口持续
+                // Presented（例如有任何东西在标脏），Skipped 就永远不会出现
+                // —— 于是 `wants_tick()` 组件（Spinner/Skeleton/ComboBox）永远收不到心跳。
+                //
+                // 现在按时间节拍发：有工作（16ms ≈ 60fps）；空闲（`idle_wait_ms`）。
+                // **`wants_tick` 订阅者也算忙**：否则闲置的 Spinner/Skeleton 只能 10fps。
+                let tick_period = std::time::Duration::from_millis(tick_period_ms(
+                    had_work,
+                    presented,
+                    tick_subscriber_budget(tree),
+                ) as u64);
+                if last_tick_at.elapsed() >= tick_period {
+                    let _ = tree.dispatch(&UiEvent::Tick);
+                    last_tick_at = Instant::now();
+                }
+                Ok(LoopAction::Continue)
+            },
+        ));
+        match frame {
+            Ok(Ok(LoopAction::Continue)) => {}
+            Ok(Ok(LoopAction::Exit)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Err(payload) => finish_after_panic(tree, host, payload, &termination),
         }
     }
 }
@@ -936,6 +1424,21 @@ mod guard_tests {
     }
 
     #[test]
+    fn frame_wait_respects_tick_and_timer_deadlines() {
+        use super::frame_wait_ms;
+
+        assert_eq!(frame_wait_ms(false, true, 15, 100, 0, 10), 0);
+        assert_eq!(frame_wait_ms(false, true, 15, 100, 3, 10), 3);
+        assert_eq!(frame_wait_ms(false, true, 15, 100, 20, 7), 7);
+        assert_eq!(frame_wait_ms(false, true, 15, 100, 20, u32::MAX), 15);
+        assert_eq!(frame_wait_ms(false, false, 15, 100, 0, 10), 0);
+        assert_eq!(frame_wait_ms(false, false, 15, 100, 8, 7), 7);
+        assert_eq!(frame_wait_ms(false, false, 15, 100, 8, u32::MAX), 8);
+        assert_eq!(frame_wait_ms(true, true, 15, 100, 8, 7), 0);
+        assert_eq!(frame_wait_ms(true, false, 15, 100, 8, 7), 0);
+    }
+
+    #[test]
     fn elapsed_ms_reports_the_supplied_frame_duration() {
         use super::elapsed_ms;
         use std::time::Duration;
@@ -959,5 +1462,593 @@ mod guard_tests {
         use super::{idle_wait_ms, tick_period_ms};
 
         assert_eq!(tick_period_ms(false, false, 0), idle_wait_ms());
+    }
+
+    #[test]
+    fn pending_ui_task_is_deadline_driven_not_fast_tick() {
+        use super::{tick_subscriber_budget, timer_wait_ms};
+        use std::time::Duration;
+        use y901_ui::{Flex, Json, UiTask, UiTree};
+
+        let mut tree = UiTree::new(Box::new(Flex::column("root")));
+        assert_eq!(tick_subscriber_budget(&tree), 0);
+        let timer = tree.schedule_task(UiTask::app_after(
+            Duration::from_secs(60 * 60),
+            "tick",
+            Json::Null,
+        ));
+        assert_eq!(tick_subscriber_budget(&tree), 0);
+        let remaining = tree.next_timer_remaining().expect("timer deadline");
+        assert!(remaining > Duration::from_secs(59 * 60));
+        assert_eq!(timer_wait_ms(Some(remaining)), 60 * 60 * 1000);
+        assert_eq!(timer_wait_ms(Some(Duration::ZERO)), 0);
+        assert_eq!(timer_wait_ms(Some(Duration::from_nanos(1))), 1);
+        assert_eq!(timer_wait_ms(Some(Duration::from_micros(1_500))), 2);
+        assert_eq!(timer_wait_ms(None), u32::MAX);
+        assert!(tree.cancel_timer(&timer));
+        assert_eq!(tick_subscriber_budget(&tree), 0);
+        assert_eq!(tree.next_timer_remaining(), None);
+    }
+
+    #[test]
+    fn stale_ime_events_are_dropped_before_focus_dispatch() {
+        use super::frame_step;
+        use crate::window::{RenderOutcome, WindowBackend};
+        use crate::{EventResult, Host, RawEvent};
+        use std::time::Duration;
+        use y901_ui::theme::Theme;
+        use y901_ui::{Command, Flex, UiEvent, UiTree};
+
+        struct EpochWindow {
+            epoch: u64,
+            after_events: usize,
+        }
+
+        impl WindowBackend for EpochWindow {
+            fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+                None
+            }
+
+            fn viewport(&self) -> (u32, u32) {
+                (100, 100)
+            }
+
+            fn relayout(&mut self, _tree: &mut UiTree) {}
+
+            fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+                Ok(RenderOutcome::Skipped)
+            }
+
+            fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn after_event(&mut self, _tree: &mut UiTree) {
+                self.after_events += 1;
+            }
+
+            fn ime_event_is_current(&self, epoch: u64) -> bool {
+                epoch == 0 || epoch == self.epoch
+            }
+        }
+
+        #[derive(Default)]
+        struct CaptureHost {
+            texts: Vec<String>,
+        }
+
+        impl Host for CaptureHost {
+            fn idle(&mut self, _tree: &mut UiTree) {}
+            fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+                false
+            }
+            fn event(&mut self, _tree: &mut UiTree, ev: &UiEvent) -> EventResult {
+                if let UiEvent::Compose(text) = ev {
+                    self.texts.push(text.clone());
+                }
+                EventResult::Handled
+            }
+        }
+
+        let mut window = EpochWindow {
+            epoch: 2,
+            after_events: 0,
+        };
+        let mut tree = UiTree::new(Box::new(Flex::column("root")));
+        let mut host = CaptureHost::default();
+        let events = [
+            RawEvent::Ime {
+                text: "stale".into(),
+                composition: true,
+                epoch: 1,
+            },
+            RawEvent::Ime {
+                text: "current".into(),
+                composition: true,
+                epoch: 2,
+            },
+        ];
+
+        frame_step(&mut window, &mut tree, &mut host, &events, Duration::ZERO)
+            .expect("stale IME filter frame");
+
+        assert_eq!(
+            host.texts,
+            ["current"],
+            "旧 IME 世代必须在 Host/控件派发前被丢弃"
+        );
+        assert_eq!(window.after_events, 1, "被过滤的事件不应冒充已分发事件");
+    }
+
+    #[test]
+    fn host_panic_still_runs_final_tick_cleanup_before_unwinding() {
+        use super::run_loop;
+        use crate::window::{RenderOutcome, WindowBackend};
+        use crate::{EventResult, Host, RawEvent};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use y901_ui::layout::LayoutCache;
+        use y901_ui::theme::Theme;
+        use y901_ui::{
+            Command, Constraints, EventCtx, Json, Rect, RenderCtx, Semantics, Size, TextMetrics,
+            UiEvent, UiTree, Widget,
+        };
+
+        struct CleanupWidget {
+            id: &'static str,
+            rect: Rect,
+        }
+
+        impl Widget for CleanupWidget {
+            fn id(&self) -> &str {
+                self.id
+            }
+
+            fn measure(
+                &mut self,
+                _metrics: &dyn TextMetrics,
+                constraints: Constraints,
+                _cache: &mut LayoutCache,
+            ) -> Size {
+                constraints.constrain(Size::new(10.0, 10.0))
+            }
+
+            fn arrange(
+                &mut self,
+                rect: Rect,
+                _metrics: &dyn TextMetrics,
+                _cache: &mut LayoutCache,
+            ) {
+                self.rect = rect;
+            }
+
+            fn rect(&self) -> Rect {
+                self.rect
+            }
+
+            fn children(&self) -> &[Box<dyn Widget>] {
+                &[]
+            }
+
+            fn wants_tick(&self) -> bool {
+                true
+            }
+
+            fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+                if matches!(event, UiEvent::Tick) {
+                    ctx.emit_app("cleanup", Json::Null);
+                }
+                EventResult::Ignored
+            }
+
+            fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+            fn semantics(&self) -> Semantics {
+                Semantics::default()
+            }
+        }
+
+        struct OneEventWindow {
+            emitted: bool,
+        }
+
+        impl WindowBackend for OneEventWindow {
+            fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+                if self.emitted {
+                    None
+                } else {
+                    self.emitted = true;
+                    Some(vec![RawEvent::MouseMove { x: 1.0, y: 1.0 }])
+                }
+            }
+
+            fn viewport(&self) -> (u32, u32) {
+                (100, 100)
+            }
+
+            fn relayout(&mut self, _tree: &mut UiTree) {}
+
+            fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+                Ok(RenderOutcome::Skipped)
+            }
+
+            fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct PanicHost {
+            commands: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Host for PanicHost {
+            fn idle(&mut self, _tree: &mut UiTree) {}
+
+            fn event(&mut self, _tree: &mut UiTree, _event: &UiEvent) -> EventResult {
+                panic!("host event panic");
+            }
+
+            fn command(&mut self, _tree: &mut UiTree, command: Command) -> bool {
+                if let Command::App { name, .. } = command {
+                    self.commands.borrow_mut().push(name);
+                }
+                true
+            }
+        }
+
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let mut tree = UiTree::new(Box::new(CleanupWidget {
+            id: "root",
+            rect: Rect::ZERO,
+        }));
+        let mut window = OneEventWindow { emitted: false };
+        let mut host = PanicHost {
+            commands: Rc::clone(&commands),
+        };
+
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_loop(&mut window, &mut tree, &mut host);
+        }))
+        .expect_err("Host::event panic 必须继续向上传播");
+
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("host event panic"),
+            "原始 panic payload 不能被收尾过程替换"
+        );
+        assert_eq!(
+            commands.borrow().as_slice(),
+            ["cleanup"],
+            "panic 收尾必须执行最终 Tick，并把清理命令交给 Host"
+        );
+    }
+
+    #[test]
+    fn backend_wait_panic_preserves_payload_even_when_cleanup_panics() {
+        use super::run_loop;
+        use crate::window::{RenderOutcome, WindowBackend};
+        use crate::{Host, RawEvent};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use y901_ui::layout::LayoutCache;
+        use y901_ui::theme::Theme;
+        use y901_ui::{
+            Command, Constraints, EventCtx, Json, Rect, RenderCtx, Semantics, Size, TextMetrics,
+            UiEvent, UiTree, Widget,
+        };
+
+        struct CleanupWidget {
+            id: &'static str,
+            rect: Rect,
+        }
+
+        impl Widget for CleanupWidget {
+            fn id(&self) -> &str {
+                self.id
+            }
+
+            fn measure(
+                &mut self,
+                _metrics: &dyn TextMetrics,
+                constraints: Constraints,
+                _cache: &mut LayoutCache,
+            ) -> Size {
+                constraints.constrain(Size::new(10.0, 10.0))
+            }
+
+            fn arrange(
+                &mut self,
+                rect: Rect,
+                _metrics: &dyn TextMetrics,
+                _cache: &mut LayoutCache,
+            ) {
+                self.rect = rect;
+            }
+
+            fn rect(&self) -> Rect {
+                self.rect
+            }
+
+            fn children(&self) -> &[Box<dyn Widget>] {
+                &[]
+            }
+
+            fn wants_tick(&self) -> bool {
+                true
+            }
+
+            fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> crate::EventResult {
+                if matches!(event, UiEvent::Tick) {
+                    ctx.emit_app("cleanup", Json::Null);
+                }
+                crate::EventResult::Ignored
+            }
+
+            fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+            fn semantics(&self) -> Semantics {
+                Semantics::default()
+            }
+        }
+
+        struct WaitPanicWindow;
+
+        impl WindowBackend for WaitPanicWindow {
+            fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+                panic!("backend wait panic");
+            }
+
+            fn viewport(&self) -> (u32, u32) {
+                (100, 100)
+            }
+
+            fn relayout(&mut self, _tree: &mut UiTree) {}
+
+            fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+                Ok(RenderOutcome::Skipped)
+            }
+
+            fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct CleanupPanicHost {
+            attempts: Rc<Cell<u32>>,
+        }
+
+        impl Host for CleanupPanicHost {
+            fn idle(&mut self, _tree: &mut UiTree) {}
+
+            fn command(&mut self, _tree: &mut UiTree, _command: Command) -> bool {
+                self.attempts.set(self.attempts.get() + 1);
+                panic!("cleanup command panic");
+            }
+        }
+
+        let attempts = Rc::new(Cell::new(0));
+        let mut tree = UiTree::new(Box::new(CleanupWidget {
+            id: "root",
+            rect: Rect::ZERO,
+        }));
+        let mut window = WaitPanicWindow;
+        let mut host = CleanupPanicHost {
+            attempts: Rc::clone(&attempts),
+        };
+
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_loop(&mut window, &mut tree, &mut host);
+        }))
+        .expect_err("backend wait panic 必须继续向上传播");
+
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("backend wait panic"),
+            "收尾阶段再次 panic 不得替换原始 payload"
+        );
+        assert_eq!(
+            attempts.get(),
+            1,
+            "panic 收尾必须尝试交付最终 Tick 的清理命令，且只执行一次"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "desktop-debug", not(target_arch = "wasm32")))]
+mod inspector_frame_tests {
+    use super::inspector_frame_from;
+    use crate::inspector::{TimelineAction, TimelineStages};
+    use crate::render_stats::{BackendKind, RenderStats, Stage, StageId};
+    use std::time::Duration;
+    use y901_ui::{Flex, Json, UiEvent, UiTree};
+
+    #[test]
+    fn inspector_frame_carries_one_frames_stage_states_and_action_summary() {
+        let mut stats = RenderStats::new(42, BackendKind::D3d11);
+        stats
+            .stages
+            .set(StageId::EventDispatch, Duration::from_micros(111));
+        stats.stages.set(StageId::Layout, Duration::from_micros(22));
+        stats
+            .stages
+            .set(StageId::CommandGen, Duration::from_micros(33));
+        stats
+            .stages
+            .set(StageId::PresentBlocking, Duration::from_micros(44));
+        stats
+            .stages
+            .set(StageId::TotalFrame, Duration::from_micros(222));
+        let action = TimelineAction {
+            sequence: 3,
+            category: "action",
+            action_name: Some("save".to_string()),
+            focus_changed: false,
+            command_count: 1,
+        };
+
+        let frame = inspector_frame_from(
+            42,
+            222,
+            Some("d3d11".to_string()),
+            true,
+            true,
+            true,
+            Some(&stats),
+            vec![action.clone()],
+        );
+        assert_eq!(frame.frame_id, 42);
+        assert_eq!(frame.elapsed_us, 222);
+        assert_eq!(frame.backend.as_deref(), Some("d3d11"));
+        assert!(frame.had_work && frame.need_layout && frame.presented);
+        assert!(matches!(frame.stages.event, Stage::Measured(_)));
+        assert!(matches!(frame.stages.layout, Stage::Measured(_)));
+        assert!(matches!(frame.stages.command, Stage::Measured(_)));
+        assert!(matches!(frame.stages.present, Stage::Measured(_)));
+        assert!(matches!(frame.stages.total, Stage::Measured(_)));
+        assert_eq!(frame.actions, vec![action]);
+
+        let unavailable = TimelineStages::from_render_stats(None);
+        assert!(matches!(unavailable.event, Stage::Unavailable(_)));
+        assert!(!unavailable.event.is_measured());
+    }
+
+    #[test]
+    fn action_trace_summary_is_limited_redacted_and_read_only() {
+        let mut tree = UiTree::new(Box::new(Flex::column("main")));
+        tree.debug_set_trace_enabled(true);
+        for index in 0..4 {
+            let args = Json::obj().set("secretArg", format!("TRACE_SECRET_{index}"));
+            let _ = tree.dispatch_to(
+                "main",
+                &UiEvent::Action {
+                    name: format!("act-{index}"),
+                    args,
+                },
+            );
+        }
+        let all = tree.debug_trace_summary(10);
+        assert!(all.enabled);
+        assert_eq!(all.entry_count, 4);
+        assert_eq!(all.entries.len(), 4);
+        assert_eq!(all.entries[0].action_name.as_deref(), Some("act-0"));
+        assert_eq!(all.entries[3].action_name.as_deref(), Some("act-3"));
+        assert!(tree.debug_trace_enabled(), "读取摘要不得改变 trace 状态");
+
+        let limited = tree.debug_trace_summary(2);
+        assert_eq!(limited.entries.len(), 2);
+        assert_eq!(limited.entries[0].sequence, 3);
+        assert_eq!(limited.entries[1].sequence, 4);
+        let debug = format!("{limited:?}");
+        assert!(!debug.contains("TRACE_SECRET_"), "摘要不得携带动作 args");
+
+        let disabled = UiTree::new(Box::new(Flex::column("main")));
+        let summary = disabled.debug_trace_summary(4);
+        assert!(!summary.enabled);
+        assert_eq!(summary.capacity, 0);
+        assert!(summary.entries.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "desktop-debug", not(target_arch = "wasm32")))]
+mod effective_stats_tests {
+    use super::{apply_effective_action_trace, apply_effective_render_stats};
+    use crate::window::{RenderOutcome, WindowBackend};
+    use crate::RawEvent;
+    use y901_ui::theme::Theme;
+    use y901_ui::UiTree;
+
+    #[derive(Default)]
+    struct StatsWindow {
+        forced_calls: Vec<bool>,
+    }
+
+    impl WindowBackend for StatsWindow {
+        fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+            None
+        }
+
+        fn viewport(&self) -> (u32, u32) {
+            (1, 1)
+        }
+
+        fn relayout(&mut self, _tree: &mut UiTree) {}
+
+        fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+            Ok(RenderOutcome::Skipped)
+        }
+
+        fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_forced_render_stats(&mut self, enabled: bool) -> bool {
+            self.forced_calls.push(enabled);
+            true
+        }
+    }
+
+    #[test]
+    fn inspector_open_forces_stats_without_clobbering_probe_state() {
+        let mut window = StatsWindow::default();
+        let mut applied = Some(false);
+
+        apply_effective_render_stats(&mut window, false, false, &mut applied);
+        apply_effective_render_stats(&mut window, false, false, &mut applied);
+        assert!(window.forced_calls.is_empty());
+
+        apply_effective_render_stats(&mut window, false, true, &mut applied);
+        apply_effective_render_stats(&mut window, false, true, &mut applied);
+        assert_eq!(window.forced_calls, vec![true]);
+
+        // probe 在 Inspector 打开期间改成 true，不重复下发；关闭后仍保留 probe 的 true。
+        apply_effective_render_stats(&mut window, true, true, &mut applied);
+        apply_effective_render_stats(&mut window, true, false, &mut applied);
+        assert_eq!(window.forced_calls, vec![true]);
+
+        // 只有 probe 也关闭时，有效值才回到 false。
+        apply_effective_render_stats(&mut window, false, false, &mut applied);
+        assert_eq!(window.forced_calls, vec![true, false]);
+    }
+
+    #[test]
+    fn inspector_open_forces_action_trace_without_clobbering_probe_state() {
+        let mut tree = UiTree::new(Box::new(y901_ui::Flex::column("root")));
+        let mut applied = None;
+
+        apply_effective_action_trace(&mut tree, false, false, false, &mut applied);
+        assert!(!tree.debug_trace_enabled());
+
+        apply_effective_action_trace(&mut tree, false, false, true, &mut applied);
+        assert!(tree.debug_trace_enabled());
+
+        apply_effective_action_trace(&mut tree, false, true, true, &mut applied);
+        assert!(tree.debug_trace_enabled());
+
+        apply_effective_action_trace(&mut tree, false, true, false, &mut applied);
+        assert!(
+            tree.debug_trace_enabled(),
+            "Inspector 关闭不得覆盖 probe 的 trace 开关"
+        );
+
+        apply_effective_action_trace(&mut tree, false, false, false, &mut applied);
+        assert!(!tree.debug_trace_enabled());
+    }
+
+    #[test]
+    fn pre_enabled_external_trace_survives_runtime_ownership() {
+        let mut tree = UiTree::new(Box::new(y901_ui::Flex::column("root")));
+        tree.debug_set_trace_enabled(true);
+        let base = tree.debug_trace_enabled();
+        let mut applied = None;
+
+        apply_effective_action_trace(&mut tree, base, false, false, &mut applied);
+        assert!(tree.debug_trace_enabled());
+
+        apply_effective_action_trace(&mut tree, base, false, true, &mut applied);
+        apply_effective_action_trace(&mut tree, base, false, false, &mut applied);
+        assert!(
+            tree.debug_trace_enabled(),
+            "runtime 关闭 Inspector 后必须恢复外部预先开启的 trace"
+        );
     }
 }

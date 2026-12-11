@@ -11,7 +11,7 @@ keywords = ["gui", "application", "desktop", "windowing"]
 categories = ["gui"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
-y901-backend-win32 = { path = "../y901-backend-win32", version = "0.13.1" }
+y901-backend-win32 = { path = "../y901-backend-win32", version = "0.14.0" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
@@ -21,25 +21,25 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-y901-backend-x11 = { path = "../y901-backend-x11", version = "0.13.1" }
+y901-backend-x11 = { path = "../y901-backend-x11", version = "0.14.0" }
 
 [dependencies]
-y901-runtime = { path = "../y901-runtime", version = "0.13.1" }
+y901-runtime = { path = "../y901-runtime", version = "0.14.0" }
 # 截图编码（纯 Rust）
 png = "0.18"
-y901-ui = { path = "../y901-ui", version = "0.13.1" }
-y901-render = { path = "../y901-render", version = "0.13.1" }
-y901-widgets = { path = "../y901-widgets", version = "0.13.1" }
+y901-ui = { path = "../y901-ui", version = "0.14.0" }
+y901-render = { path = "../y901-render", version = "0.14.0" }
+y901-widgets = { path = "../y901-widgets", version = "0.14.0" }
 
 # **仅 wasm32**：浏览器后端。桌面构建完全不依赖它。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # version 必须写：crates.io 打包要求所有依赖都有版本约束（path 会被剥掉）。
 # 少了它 `cargo publish -p y901-shell` 会直接失败：
 #   "all dependencies must have a version requirement specified when packaging"
-y901-backend-web = { path = "../y901-backend-web", version = "0.13.1" }
-y901-runtime = { path = "../y901-runtime", version = "0.13.1" }
-y901-ui = { path = "../y901-ui", version = "0.13.1" }
-y901-render = { path = "../y901-render", version = "0.13.1" }
+y901-backend-web = { path = "../y901-backend-web", version = "0.14.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.14.0" }
+y901-ui = { path = "../y901-ui", version = "0.14.0" }
+y901-render = { path = "../y901-render", version = "0.14.0" }
 wasm-bindgen = "0.2"
 
 # wasm-pack 需要 cdylib 才能产出 .wasm；rlib 保留给桌面示例与测试链接。
@@ -58,6 +58,11 @@ required-features = ["shaping"]
 [[example]]
 name = "native_debug"
 path = "examples/native_debug.rs"
+required-features = ["desktop-debug"]
+
+[[example]]
+name = "native_inspector"
+path = "examples/native_inspector.rs"
 required-features = ["desktop-debug"]
 
 [features]
@@ -85,6 +90,9 @@ desktop-debug = [
     "y901-backend-win32/desktop-debug",
     "y901-backend-x11/desktop-debug",
 ]
+# 伞形开发者工具入口：原生 DebugProbe + Web 调试导出。
+# 生产 release 不应启用；Web 测试/调试构建必须显式开启。
+devtools = ["desktop-debug"]
 
 [dev-dependencies]
 # Examples tick subscriptions with the same clock type as UiTree. Native keeps

@@ -25,7 +25,7 @@ use y901_ui::text::TextBuffer;
 use y901_ui::{
     Color, Command, Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key,
     Modifiers, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextCaret, TextMetrics,
-    TextStyle, UiEvent, Widget,
+    TextStyle, UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 use crate::text_input::{Clipboard, NullClipboard};
@@ -244,6 +244,10 @@ pub struct TextArea {
     goal_x: Option<f32>,
     /// 上一次左键按下的时间与位置：用于识别**双击**（选词）。
     last_click: Option<(Instant, Pos)>,
+    /// 双击选词的最大间隔；未显式设置时跟随 `EventCtx` 中的平台值。
+    double_click_window: Duration,
+    /// `true` = 应用显式设置过间隔，平台注入值不得覆盖。
+    double_click_window_explicit: bool,
     placeholder: Option<String>,
     /// 期望可视行数（只影响 `measure` 的默认高度）。
     rows: usize,
@@ -336,6 +340,8 @@ impl TextArea {
             gutter_anchor: None,
             goal_x: None,
             last_click: None,
+            double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
+            double_click_window_explicit: false,
             placeholder: None,
             rows: DEFAULT_ROWS,
             needs_relayout: true,
@@ -634,6 +640,28 @@ impl TextArea {
         self
     }
 
+    /// 设置双击选词的最大间隔。
+    ///
+    /// 未调用本方法时，控件跟随 `UiTree::set_double_click_window` 注入的平台值；
+    /// 平台未提供时使用 400ms 兜底。调用本方法后，该值优先于平台值。
+    /// `Duration::ZERO` 等价于禁用双击选词。
+    ///
+    /// 桌面运行时只在窗口启动时读取一次系统设置；系统值运行中变化时，应用需
+    /// 再次调用 `UiTree::set_double_click_window`。控件在下一次收到事件后采用新值，
+    /// 因此刚改完树级值、尚未派发事件时，[`Self::get_double_click_window`] 仍可能是旧值。
+    pub fn double_click_window(mut self, window: Duration) -> Self {
+        self.double_click_window = window;
+        self.double_click_window_explicit = true;
+        self
+    }
+
+    /// 当前双击选词判定间隔。
+    ///
+    /// 未显式覆盖时，该值在控件处理下一次事件时从树级平台值同步。
+    pub fn get_double_click_window(&self) -> Duration {
+        self.double_click_window
+    }
+
     /// 运行时切换密码模式。
     ///
     /// 这会立即 bump revision 并标记重新软换行；调用方仍需 `invalidate(id)`，
@@ -665,15 +693,22 @@ impl TextArea {
     }
 
     /// 设文本（光标移到末尾）。
+    ///
+    /// 整体替换会清掉旧文本上的双击判定，避免在平台双击窗口内点到同一位置时，
+    /// 第一次点击被误判成双击并选中新文本中的词。
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.buffer = TextBuffer::from_text(text);
+        self.preedit.clear();
+        self.dragging = false;
+        self.gutter_anchor = None;
+        self.goal_x = None;
+        self.last_click = None;
         self.touch_text();
     }
 
     /// 清空。
     pub fn clear(&mut self) {
-        self.buffer = TextBuffer::new();
-        self.touch_text();
+        self.set_text("");
     }
 
     /// 当前文本（含换行符）。
@@ -1210,17 +1245,25 @@ impl TextArea {
     }
 
     /// 把屏幕坐标（客户端坐标）映射成字节偏移。
-    /// 这次按下是否算**双击**（与上一次按下同位置、间隔 < 400ms）。
+    /// 这次按下是否算**双击**（与上一次按下同位置、间隔在平台窗口内）。
     ///
     /// 位置容差 4 逻辑像素：真实双击时手会抖一两个像素，要求严格相等几乎永不成立。
     fn is_double_click(&self, pos: Pos) -> bool {
-        const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
         const TOLERANCE: f32 = 4.0;
         match self.last_click {
-            Some((at, prev)) if at.elapsed() < DOUBLE_CLICK => {
+            Some((at, prev))
+                if !self.double_click_window.is_zero()
+                    && at.elapsed() <= self.double_click_window =>
+            {
                 (prev.x - pos.x).abs() <= TOLERANCE && (prev.y - pos.y).abs() <= TOLERANCE
             }
             _ => false,
+        }
+    }
+    /// 未显式覆盖时跟随树级平台双击间隔。
+    fn sync_double_click_window(&mut self, ctx: &EventCtx) {
+        if !self.double_click_window_explicit {
+            self.double_click_window = ctx.double_click_window();
         }
     }
     fn byte_at_screen(&self, pos: Pos) -> usize {
@@ -1711,6 +1754,7 @@ impl Widget for TextArea {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        self.sync_double_click_window(ctx);
         let epoch = self.text_epoch;
         // 事件主体放在一次性闭包里：这样 `return` 仍只结束本次处理，
         // 而文本真的变化后可以在外层统一回调 / 发命令。
@@ -1724,6 +1768,11 @@ impl Widget for TextArea {
             self.relayout_cached();
             match event {
                 UiEvent::Focus(on) => {
+                    if !*on {
+                        self.last_click = None;
+                        self.preedit.clear();
+                        ctx.clear_ime_candidate();
+                    }
                     self.focused = *on;
                     self.caret_visible = *on;
                     self.last_blink = Instant::now();
@@ -1793,8 +1842,19 @@ impl Widget for TextArea {
                     if !self.focused {
                         return EventResult::Ignored;
                     }
+                    if text.is_empty() {
+                        let had_preedit = !self.preedit.is_empty();
+                        self.preedit.clear();
+                        ctx.clear_ime_candidate();
+                        return if had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        };
+                    }
                     // 提交即消费预编辑串（否则候选串会叠在正文上重复显示）。
                     self.preedit.clear();
+                    ctx.clear_ime_candidate();
                     self.buffer.insert_str(text);
                     self.touch_text();
                     EventResult::Redraw
@@ -1805,6 +1865,7 @@ impl Widget for TextArea {
                         return EventResult::Ignored;
                     }
                     let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                    ctx.clear_ime_candidate();
                     self.handle_key(ctx, *key, *modifiers, repeat)
                 }
 
@@ -1878,8 +1939,7 @@ impl Widget for TextArea {
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
-                        self.buffer = TextBuffer::from_text(text);
-                        self.touch_text();
+                        self.set_text(text);
                         EventResult::Redraw
                     }
                     "focus" => {
@@ -1914,6 +1974,7 @@ impl Widget for TextArea {
                         let selection_before = (self.buffer.anchor(), self.buffer.cursor());
                         let had_preedit = !self.preedit.is_empty();
                         self.preedit.clear();
+                        ctx.clear_ime_candidate();
                         let text_changed = self.buffer.replace_text(text, anchor, cursor);
                         let selection_changed =
                             selection_before != (self.buffer.anchor(), self.buffer.cursor());
@@ -2177,6 +2238,17 @@ impl Widget for TextArea {
             .state("anchor", self.buffer.anchor())
             .disabled(self.disabled)
             .sensitive(self.password)
+    }
+
+    fn ime_anchor(&self) -> Option<Pos> {
+        if !self.focused {
+            return None;
+        }
+        let index = self.line_index_of_byte(self.buffer.cursor());
+        let text_left = self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
+        let x = text_left + self.x_in_line(index, self.buffer.cursor()) - self.scroll_x;
+        let y = self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
+        Some(Pos::new(x, y + self.line_h))
     }
 }
 
@@ -3099,6 +3171,39 @@ mod tests {
         area.event(&mut c, &UiEvent::Text("你好".into()));
         assert_eq!(area.text(), "你好");
         assert!(area.preedit().is_empty(), "提交后必须清空预编辑串");
+    }
+
+    #[test]
+    fn empty_text_commit_only_clears_preedit() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_for = Rc::clone(&calls);
+        let mut area = TextArea::new("a")
+            .with_text("已有")
+            .on_change(move |_| calls_for.set(calls_for.get() + 1));
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Compose("ni".into()));
+        assert_eq!(area.preedit(), "ni");
+        let before = area.revision();
+
+        let result = area.event(&mut c, &UiEvent::Text(String::new()));
+        assert_eq!(result, EventResult::Redraw, "清掉可见预编辑需要重绘");
+        assert_eq!(area.text(), "已有", "空提交不得改动正文");
+        assert_eq!(area.revision(), before, "空提交不得让 revision 增长");
+        assert_eq!(calls.get(), 0, "空提交不得触发 on_change");
+        assert!(area.preedit().is_empty(), "空提交必须清掉预编辑串");
+
+        let result = area.event(&mut c, &UiEvent::Text(String::new()));
+        assert_eq!(
+            result,
+            EventResult::Ignored,
+            "无预编辑的空提交必须是无副作用 no-op"
+        );
+        assert_eq!(area.text(), "已有");
+        assert_eq!(area.revision(), before);
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]
@@ -4266,7 +4371,18 @@ mod tests {
             .on_change(move |_| *counter.borrow_mut() += 1);
         mount(&mut area, 240.0, 120.0);
         focus(&mut area);
+        area.preedit = "ni".into();
+        area.dragging = true;
+        area.gutter_anchor = Some((0, 1));
+        area.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
         area.set_text("external");
+        assert!(area.preedit.is_empty(), "整体替换必须清掉旧 IME 组合串");
+        assert!(!area.dragging, "整体替换必须结束旧拖拽态");
+        assert!(area.gutter_anchor.is_none(), "整体替换必须清掉旧行号槽锚点");
+        assert!(
+            area.last_click.is_none(),
+            "程序化整体替换必须清掉旧文本上的双击判定"
+        );
 
         let mut c = ctx();
         area.event(
@@ -4277,5 +4393,53 @@ mod tests {
             },
         );
         assert_eq!(*calls.borrow(), 0, "应用回写文本不应产生伪变更事件");
+
+        area.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "set_text".into(),
+                args: Json::obj().set("text", "rpc"),
+            },
+        );
+        assert!(
+            area.last_click.is_none(),
+            "RPC set_text 同样必须清掉旧文本上的双击判定"
+        );
+
+        area.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
+        area.preedit = "ni".into();
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Focus(false));
+        assert!(area.preedit.is_empty(), "失焦必须清掉 IME 组合串");
+        assert!(
+            area.last_click.is_none(),
+            "失焦后不得保留上一次点击的双击判定"
+        );
+    }
+
+    #[test]
+    fn double_click_window_follows_tree_and_explicit_override_wins() {
+        let mut area = TextArea::new("editor");
+        assert_eq!(area.get_double_click_window(), DEFAULT_DOUBLE_CLICK_WINDOW);
+
+        let mut c = ctx();
+        c.double_click_window = Duration::ZERO;
+        area.event(&mut c, &UiEvent::Tick);
+        assert!(
+            area.get_double_click_window().is_zero(),
+            "未显式覆盖时应跟随树级平台值"
+        );
+
+        let mut explicit = TextArea::new("explicit").double_click_window(Duration::from_secs(10));
+        let mut c = ctx();
+        c.double_click_window = Duration::ZERO;
+        explicit.event(&mut c, &UiEvent::Tick);
+        assert_eq!(
+            explicit.get_double_click_window(),
+            Duration::from_secs(10),
+            "控件显式间隔必须优先于平台值"
+        );
     }
 }

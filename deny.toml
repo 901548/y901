@@ -9,9 +9,7 @@ all-features = true
 [advisories]
 # Do not fail on these known, documented maintenance advisories. They are
 # accepted warnings under the current policy, not claims that the crates are
-# safe or advisories are resolved. Re-evaluate before removing either ignore.
-# RUSTSEC-2017-0008: serial 0.4.0, required by portable-pty 0.8.1; see
-# docs/DEPENDENCIES.md (upgrade portable-pty and validate its PTY API first).
+# safe or advisories are resolved. Re-evaluate before removing any ignore.
 # RUSTSEC-2026-0192: ttf-parser 0.25.1 is unmaintained, not a known vuln;
 # see docs/DEPENDENCIES.md for attack surface and re-evaluation conditions.
 # RUSTSEC-2026-0441: pin-utils 0.1.1 is a macro-only transitive dependency of
@@ -26,7 +24,6 @@ all-features = true
 # the alternative is hand-writing AT-SPI over our own D-Bus client. Re-evaluate
 # when zbus moves off the archived zvariant. See docs/DEPENDENCIES.md.
 ignore = [
-    "RUSTSEC-2017-0008",
     "RUSTSEC-2026-0192",
     "RUSTSEC-2026-0206",
     "RUSTSEC-2026-0370",

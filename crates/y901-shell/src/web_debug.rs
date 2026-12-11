@@ -4,6 +4,7 @@
 //! `focusOrderLen`、`tickSubscribers`、`dirtyFull`、`dirtyRects` 等既有兼容字段。
 //! 本模块只做 JSON 合并，不执行布局、渲染或事件派发，因此可在主机测试中验证。
 
+use y901_runtime::diagnostic::{bundle_from_snapshot_json, DiagnosticMeta};
 use y901_ui::{Command, Json, Key, Modifiers, UiEvent, UiTree};
 
 /// Legacy host trace 的事件元数据。
@@ -134,6 +135,7 @@ fn args_shape(args: &Json) -> String {
 }
 
 /// 把 Web 兼容字段合并进 `UiTree` 的只读调试快照。
+#[cfg_attr(not(feature = "devtools"), allow(dead_code))]
 pub(crate) fn tree_summary_with_compat(tree: &UiTree) -> Json {
     let snapshot = tree.debug_snapshot_json();
     let dirty = tree.dirty();
@@ -148,7 +150,77 @@ pub(crate) fn tree_summary_with_compat(tree: &UiTree) -> Json {
     merge_object_fields(snapshot, compatibility)
 }
 
+/// 把 Web 统一快照转换成与原生共用的脱敏诊断包。
+///
+/// Web 的 `debug.lastFrame` / `debug.renderStats` 位于 `debug` 下；共享
+/// allowlist 使用原生快照的根级 `frame` / `renderStats`。这里只做形状映射，
+/// 字段选择和敏感字段剔除仍由 [`bundle_from_snapshot_json`] 完成。
+#[cfg_attr(not(feature = "devtools"), allow(dead_code))]
+pub(crate) fn diagnostic_bundle_json(snapshot: &Json, meta: DiagnosticMeta<'_>) -> Json {
+    let debug = snapshot.get("debug");
+    let last_frame = debug.and_then(|debug| debug.get("lastFrame"));
+    let render_stats = debug
+        .and_then(|debug| debug.get("renderStats"))
+        .cloned()
+        .unwrap_or(Json::Null);
+    let frame = web_frame_json(last_frame);
+    let frame_id = frame.get("id").cloned().unwrap_or(Json::Null);
+    let backend = snapshot
+        .get("renderer")
+        .and_then(|renderer| renderer.get("renderer"))
+        .cloned()
+        .or_else(|| snapshot.get("backend").cloned())
+        .unwrap_or(Json::Null);
+    let source = Json::obj()
+        .set("backend", backend)
+        .set("frameId", frame_id)
+        .set("frame", frame)
+        .set("debug", debug.cloned().unwrap_or_else(Json::obj))
+        .set(
+            "tree",
+            snapshot.get("tree").cloned().unwrap_or_else(Json::obj),
+        )
+        .set("renderStats", render_stats);
+    bundle_from_snapshot_json(&source, meta)
+}
+
+fn web_frame_json(source: Option<&Json>) -> Json {
+    let Some(source) = source else {
+        return Json::obj();
+    };
+    let number = |key: &str| {
+        source
+            .get(key)
+            .and_then(Json::as_f64)
+            .map(Json::Num)
+            .unwrap_or(Json::Null)
+    };
+    let boolean = |key: &str| {
+        source
+            .get(key)
+            .and_then(Json::as_bool)
+            .map(Json::Bool)
+            .unwrap_or(Json::Null)
+    };
+    Json::obj()
+        .set("id", number("sequence"))
+        .set(
+            "elapsedUs",
+            source
+                .get("dtMs")
+                .and_then(Json::as_f64)
+                .filter(|value| value.is_finite())
+                .map(|value| Json::Num(value * 1_000.0))
+                .unwrap_or(Json::Null),
+        )
+        .set("hadWork", boolean("hadWork"))
+        .set("needLayout", boolean("needLayout"))
+        .set("presented", boolean("presented"))
+        .set("closeRequested", boolean("closeRequested"))
+}
+
 /// 合并两个对象；同名键原位替换，绝不追加重复键。
+#[cfg_attr(not(feature = "devtools"), allow(dead_code))]
 fn merge_object_fields(base: Json, overlay: Json) -> Json {
     let Json::Obj(mut merged) = base else {
         return overlay;
@@ -492,5 +564,184 @@ mod tests {
                 "legacy host trace leaked {secret}: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn web_diagnostic_bundle_maps_schema_and_redacts_secrets() {
+        const SECRET: &str = "WEB_BUNDLE_SECRET_901";
+        let tree = Json::obj()
+            .set("schemaVersion", 1u16)
+            .set("nodeCount", 2u32)
+            .set("focus", "save")
+            .set(
+                "viewport",
+                Json::obj().set("width", 320u32).set("height", 200u32),
+            )
+            .set(
+                "actionTrace",
+                Json::obj()
+                    .set("enabled", true)
+                    .set("capacity", 128u32)
+                    .set("entryCount", 1u32)
+                    .set("dropped", 0u64)
+                    .set(
+                        "entries",
+                        Json::Arr(vec![Json::obj()
+                            .set("sequence", 1u64)
+                            .set("category", "event")
+                            .set("target", "save")
+                            .set("actionName", "click")
+                            .set(
+                                "result",
+                                Json::obj()
+                                    .set("handled", true)
+                                    .set("redraw", true)
+                                    .set("relayout", false),
+                            )
+                            .set("commandCount", 1u32)
+                            .set("focusBefore", "save")
+                            .set("focusAfter", "save")
+                            .set("focusChanged", false)
+                            .set("args", Json::obj().set("secret", SECRET))
+                            .set("label", SECRET)]),
+                    )
+                    .set("path", SECRET),
+            )
+            .set("label", SECRET)
+            .set("unknown", Json::obj().set("secret", SECRET));
+        let snapshot = Json::obj()
+            .set("schemaVersion", 1u16)
+            .set(
+                "debug",
+                Json::obj()
+                    .set("statsEnabled", true)
+                    .set("statsAvailable", true)
+                    .set("actionTraceEnabled", true)
+                    .set(
+                        "profile",
+                        Json::obj()
+                            .set("p50_us", 100u32)
+                            .set("p99_us", 300u32)
+                            .set("path", SECRET),
+                    )
+                    .set(
+                        "lastFrame",
+                        Json::obj()
+                            .set("sequence", 7u64)
+                            .set("dtMs", 16.0f64)
+                            .set("hadWork", true)
+                            .set("needLayout", false)
+                            .set("presented", true)
+                            .set("closeRequested", false)
+                            .set("error", SECRET)
+                            .set("input", Json::obj().set("lastKind", SECRET)),
+                    )
+                    .set(
+                        "renderStats",
+                        Json::obj()
+                            .set("frame", 7u64)
+                            .set("backend", "2d")
+                            .set("presented", true)
+                            .set(
+                                "stages",
+                                Json::obj()
+                                    .set("event_dispatch", 10.0f64)
+                                    .set("total_frame", 16000.0f64)
+                                    .set("upload.unavailable", SECRET),
+                            )
+                            .set(
+                                "counters",
+                                Json::obj().set("batches", 1u32).set("path", SECRET),
+                            ),
+                    ),
+            )
+            .set("tree", tree)
+            .set(
+                "renderer",
+                Json::obj().set("renderer", "2d").set("dpr", 1.25f64),
+            )
+            .set("instance", Json::obj().set("imeId", SECRET))
+            .set("hostEvents", Json::obj().set("lastCommand", SECRET))
+            .set("unknownRoot", Json::obj().set("secret", SECRET));
+        let meta = DiagnosticMeta {
+            app_version: "0.14.0-web",
+            os: "web",
+            arch: "wasm32",
+            dpi_scale: 1.25,
+            inspector_open: false,
+            input_text_recorded: false,
+        };
+
+        let bundle = diagnostic_bundle_json(&snapshot, meta);
+        for key in [
+            "schemaVersion",
+            "generator",
+            "app",
+            "snapshot",
+            "privacy",
+            "frame",
+            "debug",
+            "tree",
+            "renderStats",
+            "actionTrace",
+        ] {
+            assert!(bundle.get(key).is_some(), "missing bundle field {key}");
+        }
+        assert_eq!(
+            bundle.get("schemaVersion").and_then(Json::as_f64),
+            Some(1.0)
+        );
+        let app = object(&bundle, "app");
+        assert_eq!(app.get("os").and_then(Json::as_str), Some("web"));
+        assert_eq!(app.get("arch").and_then(Json::as_str), Some("wasm32"));
+        assert_eq!(app.get("dpiScale").and_then(Json::as_f64), Some(1.25));
+
+        let privacy = object(&bundle, "privacy");
+        for key in [
+            "textIncluded",
+            "clipboardIncluded",
+            "imeTextIncluded",
+            "filePathsIncluded",
+            "inputTextRecorded",
+        ] {
+            assert_eq!(
+                privacy.get(key).and_then(Json::as_bool),
+                Some(false),
+                "privacy flag {key} must be false"
+            );
+        }
+
+        let frame = object(&bundle, "frame");
+        assert_eq!(frame.get("id").and_then(Json::as_f64), Some(7.0));
+        assert_eq!(frame.get("elapsedUs").and_then(Json::as_f64), Some(16000.0));
+        assert_eq!(frame.get("hadWork").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            frame.get("closeRequested").and_then(Json::as_bool),
+            Some(false)
+        );
+        let snapshot_meta = object(&bundle, "snapshot");
+        assert_eq!(
+            snapshot_meta.get("frameId").and_then(Json::as_f64),
+            Some(7.0)
+        );
+        assert_eq!(
+            snapshot_meta.get("backend").and_then(Json::as_str),
+            Some("2d")
+        );
+
+        let trace = object(&bundle, "actionTrace");
+        assert_eq!(trace.get("enabled").and_then(Json::as_bool), Some(true));
+        let Json::Arr(entries) = trace.get("entries").expect("trace entries") else {
+            panic!("actionTrace.entries must be an array");
+        };
+        assert_eq!(
+            entries[0].get("actionName").and_then(Json::as_str),
+            Some("click")
+        );
+        assert!(
+            !bundle.dump().contains(SECRET),
+            "web diagnostic bundle leaked secret: {}",
+            bundle.dump()
+        );
     }
 }

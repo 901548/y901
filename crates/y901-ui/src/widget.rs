@@ -7,6 +7,13 @@
 use crate::color::{Color, TextStyle};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Edges, Pos, Rect, Size};
+use web_time::Duration;
+
+/// 平台未提供双击时间时的通用兜底（400ms）。
+///
+/// 桌面运行时会在读取系统设置后通过 [`crate::UiTree::set_double_click_window`]
+/// 注入真实值；Web 或无法查询平台设置的宿主继续使用该默认值。
+pub const DEFAULT_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 /// 文本行的基础方向。
 ///
@@ -161,6 +168,10 @@ impl Role {
     pub const TOOLTIP: Role = Role("tooltip");
     /// 表单字段包装（读屏器按“分组”播报，随后进入真正的输入控件）。
     pub const FORM_FIELD: Role = Role("form_field");
+    /// 通用分组容器（读屏器按“分组”播报，不暗示表单语义）。
+    pub const GROUP: Role = Role("group");
+    /// 状态栏或状态摘要（读屏器作为 polite live region 播报）。
+    pub const STATUS: Role = Role("status");
 
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {
@@ -1147,6 +1158,12 @@ pub struct EventCtx {
     /// 请求把 IME 候选窗钉在某个屏幕坐标（组件算好光标位置后填）。
     #[doc(hidden)]
     pub ime_candidate: Option<Pos>,
+    /// 本次分发是否显式失效了旧的 IME 候选锚点。
+    ///
+    /// `ime_candidate=None` 也可能是“本事件与 IME 无关”，不能据此清树里的
+    /// pending；只有组件明确调用 [`EventCtx::clear_ime_candidate`] 才置位。
+    #[doc(hidden)]
+    pub(crate) ime_candidate_cleared: bool,
     /// 本次分发中组件提交的浮层请求（分发结束后由 `UiTree` 统一挂载）。
     #[doc(hidden)]
     pub popup_requests: Vec<PopupRequest>,
@@ -1166,6 +1183,11 @@ pub struct EventCtx {
     ///
     /// 由 `UiTree` 在 `layout()` 时从 `metrics.scale()` 写入，分发前拷贝到每个 ctx。
     pub scale: f32,
+    /// 平台双击判定间隔（同一位置两次按下/抬起的最大间隔）。
+    ///
+    /// 由 [`crate::UiTree::set_double_click_window`] 注入；组件应优先使用该值，
+    /// 只有显式配置了自身语义时才覆盖。`Duration::ZERO` 表示禁用双击手势。
+    pub double_click_window: Duration,
 }
 
 impl EventCtx {
@@ -1186,17 +1208,30 @@ impl EventCtx {
             pointer_capture: None,
             focus_vetoed: false,
             ime_candidate: None,
+            ime_candidate_cleared: false,
             popup_requests: Vec::new(),
             close_popup_requests: Vec::new(),
             anim_requests: Vec::new(),
             // 默认 1.0：测试与非布局路径行为不变；真实值由 `UiTree` 在 `layout()` 后写入。
             scale: 1.0,
+            double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
         }
     }
 
     /// 请求把 IME 候选窗钉到这个屏幕坐标（由应用层落实）。
     pub fn set_ime_candidate(&mut self, pos: Pos) {
         self.ime_candidate = Some(pos);
+        self.ime_candidate_cleared = false;
+    }
+
+    /// 显式失效上一次 IME 候选锚点。
+    ///
+    /// 文本提交、光标移动或失焦后，旧候选坐标已经不再对应插入符。组件必须
+    /// 调用本方法，`UiTree` 才会清掉尚未被应用层取走的 `pending_ime`；
+    /// 仅让 `ime_candidate=None` 表示“本事件没有新的定位请求”，不会清旧值。
+    pub fn clear_ime_candidate(&mut self) {
+        self.ime_candidate = None;
+        self.ime_candidate_cleared = true;
     }
 
     /// 拒绝本次焦点变更（只能在 `UiEvent::Focus` 的处理中调用）。
@@ -1231,6 +1266,11 @@ impl EventCtx {
     /// 保证与 `render` 用的 `ctx.scale()`（同一 trait 方法）**一致**。
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// 当前平台双击判定间隔。
+    pub fn double_click_window(&self) -> Duration {
+        self.double_click_window
     }
 
     /// 当前是否处于目标阶段。
@@ -1956,6 +1996,16 @@ pub trait Widget {
         false
     }
 
+    /// 当前 IME 候选窗锚点（主窗口客户区像素坐标）。
+    ///
+    /// 默认 `None`。可编辑控件在持有焦点时应返回插入符附近的位置；平台后端
+    /// 会在没有显式 `Compose` 请求时用它持续校准候选窗。微软拼音等 TSF
+    /// 输入法可能只发送最终 `WM_CHAR`、不产生 `WM_IME_COMPOSITION`，没有这条
+    /// 回退时候选窗会落在屏幕角落。
+    fn ime_anchor(&self) -> Option<Pos> {
+        None
+    }
+
     /// 语义版本：组件自己维护的单调计数器，状态变化时 +1。
     ///
     /// 返回：当前版本；`0` 表示组件不自己维护。
@@ -2452,5 +2502,18 @@ mod event_ctx_scale_tests {
         let mut ctx = EventCtx::new(None, Size::new(100.0, 100.0));
         ctx.scale = 1.25;
         assert_eq!(ctx.scale(), 1.25);
+    }
+
+    /// **平台未注入时使用统一兜底值**，且 `EventCtx` 可被树覆盖。
+    #[test]
+    fn event_ctx_double_click_window_defaults_and_is_settable() {
+        let mut ctx = EventCtx::new(None, Size::new(100.0, 100.0));
+        assert_eq!(
+            ctx.double_click_window(),
+            DEFAULT_DOUBLE_CLICK_WINDOW,
+            "默认双击间隔必须与 Table 等控件的兜底值一致"
+        );
+        ctx.double_click_window = Duration::ZERO;
+        assert!(ctx.double_click_window().is_zero());
     }
 }

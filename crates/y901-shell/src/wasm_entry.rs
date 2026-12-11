@@ -69,6 +69,7 @@ struct RuntimeEntry {
     canvas_id: String,
     state: Rc<RefCell<WasmState>>,
     /// 只记录经过 Host 的框架事件。每个实例独立，避免多 canvas 串计数。
+    #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
     probe: Rc<RefCell<EventProbeState>>,
     /// 主字体与回退字体的原始字节；主字体重载时重放整条回退链。
     fonts: RefCell<FontLoadState>,
@@ -303,6 +304,7 @@ fn drain_or_defer_disposals() {
     }
 }
 
+#[cfg_attr(not(feature = "devtools"), allow(dead_code))]
 #[derive(Debug)]
 struct EventProbeState {
     key_down: u32,
@@ -396,10 +398,12 @@ impl EventProbeState {
         });
     }
 
+    #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
     fn clear_trace(&mut self) {
         self.trace.clear();
     }
 
+    #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
     fn trace_json(&self) -> Json {
         Json::Arr(self.trace.iter().map(TraceEntry::to_json).collect())
     }
@@ -412,6 +416,7 @@ fn command_name(cmd: &Command) -> &str {
     }
 }
 
+#[cfg(feature = "devtools")]
 fn event_result_name(result: EventResult) -> &'static str {
     match result {
         EventResult::Ignored => "ignored",
@@ -796,6 +801,7 @@ fn start_with(
 /// 从而在**无头浏览器**里验证整条链路（见 `scripts/web-smoke.ps1` 的 CLIP 断言）。
 ///
 /// 不是给业务用的 API：业务应当走 `y901_shell::system_clipboard()`（同一份缓存）。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_clipboard_probe() -> Option<String> {
     y901_backend_web::web_clipboard::get_text()
@@ -808,12 +814,14 @@ pub fn y901_clipboard_probe() -> Option<String> {
 /// 这个探针只读 `UiTree::snapshot_json()`，不修改状态。
 ///
 /// 不是业务 API；页面自动化用完后不应依赖它。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_tree_probe() -> Result<String, JsValue> {
     tree_probe(None)
 }
 
 /// 按实例读取语义树。多 canvas 验收必须用这个入口，避免读到"第一个实例"。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_tree_probe_for(instance_id: &str) -> Result<String, JsValue> {
     tree_probe(Some(instance_id))
@@ -829,6 +837,7 @@ pub fn y901_tree_probe_for(instance_id: &str) -> Result<String, JsValue> {
 /// 返回 JSON 形状：`{ ok, nodeId, action, result, handled, commands,
 /// commandCountBefore, commandCountAfter, lastCommand, error }`。
 /// 这是诊断 API，不是业务稳定契约。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_tree_action_for(
     instance_id: &str,
@@ -941,6 +950,7 @@ pub fn y901_tree_action_for(
     .dump())
 }
 
+#[cfg(feature = "devtools")]
 fn parse_action_args(args_json: &str) -> Result<Json, String> {
     let text = args_json.trim();
     if text.is_empty() {
@@ -949,6 +959,7 @@ fn parse_action_args(args_json: &str) -> Result<Json, String> {
     Json::parse(text).map_err(|error| format!("action 参数不是合法 JSON：{error}"))
 }
 
+#[cfg(feature = "devtools")]
 #[allow(clippy::too_many_arguments)]
 fn tree_action_report(
     node_id: &str,
@@ -982,11 +993,13 @@ fn tree_action_report(
         .set("error", error)
 }
 
+#[cfg(feature = "devtools")]
 fn tree_probe(instance_id: Option<&str>) -> Result<String, JsValue> {
     let entry = selected_runtime(instance_id)?;
     Ok(tree_probe_json(&entry)?.dump())
 }
 
+#[cfg(feature = "devtools")]
 fn tree_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
     let s = entry
         .state
@@ -1010,22 +1023,26 @@ fn tree_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
 ///（`webglSceneReady` / `webglSceneError` / `webglSceneDisabled` / `gpuFrames` /
 /// `gpuInstances` / `gpuDrawnInstances` / `gpuBatches` / `gpuAtlasBytes`）与上下文状态（`webglContextLost` /
 /// `webglLostEvents` / `webglRestoredEvents` / `webglRebuilds`）。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_renderer_probe() -> Result<String, JsValue> {
     renderer_probe(None)
 }
 
 /// 按实例读取渲染器/上传状态。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_renderer_probe_for(instance_id: &str) -> Result<String, JsValue> {
     renderer_probe(Some(instance_id))
 }
 
+#[cfg(feature = "devtools")]
 fn renderer_probe(instance_id: Option<&str>) -> Result<String, JsValue> {
     let entry = selected_runtime(instance_id)?;
     Ok(renderer_probe_json(&entry)?.dump())
 }
 
+#[cfg(feature = "devtools")]
 fn renderer_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
     use y901_backend_web::present::UploadPlan;
 
@@ -1159,22 +1176,26 @@ fn fullscreen_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
 /// `trace` 是脱敏后的宿主事件/命令元数据：不包含 action/command args、
 /// Text/Composition 内容或可打印 Char；需要 UI 层的目标/结果/焦点元数据时
 /// 使用独立的 UI action trace API。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_event_probe() -> Result<String, JsValue> {
     event_probe(None)
 }
 
 /// 按实例读取经过 Host 的事件计数。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_event_probe_for(instance_id: &str) -> Result<String, JsValue> {
     event_probe(Some(instance_id))
 }
 
+#[cfg(feature = "devtools")]
 fn event_probe(instance_id: Option<&str>) -> Result<String, JsValue> {
     let entry = selected_runtime(instance_id)?;
     Ok(event_probe_json(&entry)?.dump())
 }
 
+#[cfg(feature = "devtools")]
 fn event_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
     let (focus, focus_order_len) = {
         let state = entry
@@ -1222,17 +1243,20 @@ fn event_probe_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
 /// 关闭状态只保留轻量的帧观测与原始输入累计；打开后才每帧采集
 /// `RenderStats`。该 API 面向框架开发调试，schema 与字段名可能随版本调整，
 /// 不是业务稳定接口。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_set_enabled(on: bool) -> Result<(), JsValue> {
     set_debug_enabled(None, on)
 }
 
 /// 按实例开关开发者分阶段采样。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_set_enabled_for(instance_id: &str, on: bool) -> Result<(), JsValue> {
     set_debug_enabled(Some(instance_id), on)
 }
 
+#[cfg(feature = "devtools")]
 fn set_debug_enabled(instance_id: Option<&str>, on: bool) -> Result<(), JsValue> {
     let entry = selected_runtime(instance_id)?;
     let mut s = entry
@@ -1248,17 +1272,20 @@ fn set_debug_enabled(instance_id: Option<&str>, on: bool) -> Result<(), JsValue>
 /// 底层调用 `UiTree::debug_set_trace_enabled`。trace 默认关闭；开启后只记录
 /// 事件类别、目标、结果 flags、命令数量和前后焦点，不记录 Text/Composition
 /// 内容、action args 或 Semantics value/description。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_set_action_trace_enabled(on: bool) -> Result<(), JsValue> {
     set_action_trace_enabled(None, on)
 }
 
 /// 按实例开关 UI action/event trace。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_set_action_trace_enabled_for(instance_id: &str, on: bool) -> Result<(), JsValue> {
     set_action_trace_enabled(Some(instance_id), on)
 }
 
+#[cfg(feature = "devtools")]
 fn set_action_trace_enabled(instance_id: Option<&str>, on: bool) -> Result<(), JsValue> {
     let entry = selected_runtime(instance_id)?;
     let mut s = entry
@@ -1276,17 +1303,20 @@ fn set_action_trace_enabled(instance_id: Option<&str>, on: bool) -> Result<(), J
 /// **开发者调试入口**：清空默认实例的 UI action/event trace。
 ///
 /// 只清 trace，不改布局、焦点、脏区或 pending 命令。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_clear_action_trace() -> Result<(), JsValue> {
     clear_action_trace(None)
 }
 
 /// 按实例清空 UI action/event trace。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_clear_action_trace_for(instance_id: &str) -> Result<(), JsValue> {
     clear_action_trace(Some(instance_id))
 }
 
+#[cfg(feature = "devtools")]
 fn clear_action_trace(instance_id: Option<&str>) -> Result<(), JsValue> {
     let entry = selected_runtime(instance_id)?;
     let mut s = entry
@@ -1307,22 +1337,26 @@ fn clear_action_trace(instance_id: Option<&str>) -> Result<(), JsValue> {
 /// 事件探针、Fullscreen 状态，以及按需开启的最近一帧分阶段统计。`tree` 同时
 /// 保留 Web 兼容字段和 `UiTree::debug_snapshot_json()` 的通用诊断字段。
 /// 这是诊断 API，不承诺业务兼容性。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_snapshot() -> Result<String, JsValue> {
     debug_snapshot(None)
 }
 
 /// 按实例返回统一诊断快照。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_snapshot_for(instance_id: &str) -> Result<String, JsValue> {
     debug_snapshot(Some(instance_id))
 }
 
+#[cfg(feature = "devtools")]
 fn debug_snapshot(instance_id: Option<&str>) -> Result<String, JsValue> {
     let entry = selected_runtime(instance_id)?;
     Ok(debug_snapshot_json(&entry)?.dump())
 }
 
+#[cfg(feature = "devtools")]
 fn debug_snapshot_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
     let instance = instance_summary_json(entry)?;
     let tree = tree_summary_json(entry)?;
@@ -1341,7 +1375,7 @@ fn debug_snapshot_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
             .set("tickElapsedMs", s.tick_elapsed_ms)
     };
     Ok(Json::obj()
-        .set("schemaVersion", 1u16)
+        .set("schemaVersion", y901_runtime::DEBUG_SNAPSHOT_SCHEMA_VERSION)
         .set("instance", instance)
         .set("tree", tree)
         .set("renderer", renderer)
@@ -1351,6 +1385,44 @@ fn debug_snapshot_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .set("runtimes", runtimes_json()))
 }
 
+/// **开发者调试入口**：返回默认实例的脱敏诊断包。
+///
+/// 与原生 `DebugProbe::bundle_json` 使用同一 allowlist 和根字段；不包含
+/// 文本 / IME / 剪贴板 / 文件路径 / action 参数。
+#[cfg(feature = "devtools")]
+#[wasm_bindgen]
+pub fn y901_debug_bundle() -> Result<String, JsValue> {
+    debug_bundle(None)
+}
+
+/// 按实例返回脱敏诊断包。
+#[cfg(feature = "devtools")]
+#[wasm_bindgen]
+pub fn y901_debug_bundle_for(instance_id: &str) -> Result<String, JsValue> {
+    debug_bundle(Some(instance_id))
+}
+
+#[cfg(feature = "devtools")]
+fn debug_bundle(instance_id: Option<&str>) -> Result<String, JsValue> {
+    let entry = selected_runtime(instance_id)?;
+    let snapshot = debug_snapshot_json(&entry)?;
+    let dpi_scale = snapshot
+        .get("renderer")
+        .and_then(|renderer| renderer.get("dpr"))
+        .and_then(Json::as_f64)
+        .unwrap_or(1.0) as f32;
+    let meta = y901_runtime::diagnostic::DiagnosticMeta {
+        app_version: env!("CARGO_PKG_VERSION"),
+        os: "web",
+        arch: "wasm32",
+        dpi_scale,
+        inspector_open: false,
+        input_text_recorded: false,
+    };
+    Ok(crate::web_debug::diagnostic_bundle_json(&snapshot, meta).dump())
+}
+
+#[cfg(feature = "devtools")]
 fn instance_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
     let s = entry
         .state
@@ -1370,6 +1442,7 @@ fn instance_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
         .set("ariaEnabled", aria_enabled))
 }
 
+#[cfg(feature = "devtools")]
 fn tree_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
     let s = entry
         .state
@@ -1386,6 +1459,7 @@ fn tree_summary_json(entry: &RuntimeEntry) -> Result<Json, JsValue> {
 ///
 /// 只返回稳定的 id / canvas 映射，便于调试页切换实例；不读取 UI 树，
 /// 因此不会与正在执行的帧争用 `RefCell`。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_runtimes() -> String {
     runtimes_json().dump()
@@ -1395,17 +1469,20 @@ pub fn y901_debug_runtimes() -> String {
 ///
 /// 只清 `hostEvents.trace`，不触碰 UI action trace、累计计数、最近命令或语义树。
 /// 用于复现问题时划一条新的旧宿主轨迹时间线。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_clear_trace() -> Result<(), JsValue> {
     clear_debug_trace(None)
 }
 
 /// 按实例清空最近事件 / 命令轨迹。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_debug_clear_trace_for(instance_id: &str) -> Result<(), JsValue> {
     clear_debug_trace(Some(instance_id))
 }
 
+#[cfg(feature = "devtools")]
 fn clear_debug_trace(instance_id: Option<&str>) -> Result<(), JsValue> {
     let entry = selected_runtime(instance_id)?;
     let mut probe = entry
@@ -1416,6 +1493,7 @@ fn clear_debug_trace(instance_id: Option<&str>) -> Result<(), JsValue> {
     Ok(())
 }
 
+#[cfg(feature = "devtools")]
 fn runtimes_json() -> Json {
     RUNTIMES.with(|slot| {
         Json::Arr(
@@ -1436,29 +1514,34 @@ fn runtimes_json() -> Json {
 /// 语义树只导出已提交的 `value`，看不到组字中的 `preedit`。真实 IME e2e 必须
 /// 同时证明两件事：组字时正文不变、预编辑串出现在控件里；提交后正文更新、
 /// 预编辑串清空。这个函数只读，不派发事件，也不修改控件。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_text_input_probe(id: &str) -> Result<String, JsValue> {
     text_input_probe(None, id)
 }
 
 /// 按实例读取 `TextInput` 的正文、预编辑串和焦点状态。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_text_input_probe_for(instance_id: &str, id: &str) -> Result<String, JsValue> {
     text_input_probe(Some(instance_id), id)
 }
 
 /// **验收用探针**：读取指定 `TextArea` 的正文、预编辑串与焦点状态。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_text_area_probe(id: &str) -> Result<String, JsValue> {
     text_area_probe(None, id)
 }
 
 /// 按实例读取 `TextArea` 的正文、预编辑串和焦点状态。
+#[cfg(feature = "devtools")]
 #[wasm_bindgen]
 pub fn y901_text_area_probe_for(instance_id: &str, id: &str) -> Result<String, JsValue> {
     text_area_probe(Some(instance_id), id)
 }
 
+#[cfg(feature = "devtools")]
 fn text_input_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsValue> {
     let entry = selected_runtime(instance_id)?;
     let mut s = entry
@@ -1483,6 +1566,7 @@ fn text_input_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsVal
         .dump())
 }
 
+#[cfg(feature = "devtools")]
 fn text_area_probe(instance_id: Option<&str>, id: &str) -> Result<String, JsValue> {
     let entry = selected_runtime(instance_id)?;
     let mut s = entry

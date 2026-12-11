@@ -46,6 +46,9 @@ const CAPS: u32 = 1 | 2;
 
 /// 一次 IBus 连接调用的超时（信号轮询也用这个粒度，保证主循环不被卡住）。
 const POLL_MS: u64 = 10;
+/// 关闭/焦点控制调用的短超时。它们都是 best-effort，不能把 UI 线程或
+/// worker 拖进完整的两秒 D-Bus 等待。
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 主线程 → 连接线程的命令。
 enum Cmd {
@@ -127,11 +130,27 @@ impl IbusIme {
         let _ = self.tx.send(cmd);
     }
 
+    #[cfg(test)]
     fn shutdown(&mut self, reply: Option<SyncSender<bool>>) {
-        let _ = self.tx.send(Cmd::Shutdown { reply });
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if self.tx.send(Cmd::Shutdown { reply }).is_err() {
+            drop(thread);
+            return;
         }
+        let _ = thread.join();
+    }
+
+    /// Drop 专用：请求 worker 清理，但不在 UI 线程等待。
+    fn shutdown_detached(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let _ = self.tx.send(Cmd::Shutdown { reply: None });
+        // JoinHandle 被 drop 后线程 detach。worker 仍拥有自己的 RpcConn，
+        // 收到 Shutdown 并完成短超时清理后由线程自身释放连接。
+        drop(thread);
     }
 
     #[cfg(test)]
@@ -146,9 +165,7 @@ impl IbusIme {
 
 impl Drop for IbusIme {
     fn drop(&mut self) {
-        // 先显式销毁 InputContext，再 join worker 并关闭连接。销毁失败不阻止
-        // 连接回收；IBus 不可用时仍由连接关闭兜底。
-        self.shutdown(None);
+        self.shutdown_detached();
     }
 }
 
@@ -281,6 +298,27 @@ fn call_simple(
     dest: &str,
     build: impl FnOnce(&mut MarshalledMessage),
 ) -> Result<Vec<Param<'static, 'static>>, String> {
+    call_simple_with_timeout(
+        conn,
+        member,
+        path,
+        iface,
+        dest,
+        Duration::from_secs(2),
+        build,
+    )
+}
+
+/// 与 [`call_simple`] 相同，但允许调用方指定等待上限。
+fn call_simple_with_timeout(
+    conn: &mut RpcConn,
+    member: &str,
+    path: &str,
+    iface: &str,
+    dest: &str,
+    timeout: Duration,
+    build: impl FnOnce(&mut MarshalledMessage),
+) -> Result<Vec<Param<'static, 'static>>, String> {
     let mut msg = MessageBuilder::new()
         .call(member)
         .on(path)
@@ -294,7 +332,7 @@ fn call_simple(
         .write_all()
         .map_err(|(_, e)| format!("{member} 写入失败（无法 Display 已丢弃 context）：{e}"))?;
     let reply = conn
-        .wait_response(serial, Timeout::Duration(Duration::from_secs(2)))
+        .wait_response(serial, Timeout::Duration(timeout))
         .map_err(|e| format!("{member} 无回复：{e}"))?;
     let parsed = reply
         .unmarshall_all()
@@ -393,18 +431,35 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                     let _ = call_simple(&mut conn, "FocusIn", &ctx_path, IFACE, SERVICE, |_| {});
                 }
                 Cmd::FocusOut => {
-                    let _ = call_simple(&mut conn, "FocusOut", &ctx_path, IFACE, SERVICE, |_| {});
+                    let _ = call_simple_with_timeout(
+                        &mut conn,
+                        "FocusOut",
+                        &ctx_path,
+                        IFACE,
+                        SERVICE,
+                        CONTROL_TIMEOUT,
+                        |_| {},
+                    );
                 }
                 Cmd::Reset => {
-                    let _ = call_simple(&mut conn, "Reset", &ctx_path, IFACE, SERVICE, |_| {});
+                    let _ = call_simple_with_timeout(
+                        &mut conn,
+                        "Reset",
+                        &ctx_path,
+                        IFACE,
+                        SERVICE,
+                        CONTROL_TIMEOUT,
+                        |_| {},
+                    );
                 }
                 Cmd::Shutdown { reply } => {
-                    let destroyed = call_simple(
+                    let destroyed = call_simple_with_timeout(
                         &mut conn,
                         "Destroy",
                         &ctx_path,
                         SERVICE_IFACE,
                         SERVICE,
+                        CONTROL_TIMEOUT,
                         |_| {},
                     )
                     .is_ok();

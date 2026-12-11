@@ -25,6 +25,8 @@ pub enum X11Event {
     },
     /// 窗口尺寸/位置变化
     ConfigureNotify {
+        /// 事件序列号（用于区分请求前排队的旧事件与请求后的真实结果）
+        sequence: u16,
         /// 事件接收窗口
         event: u32,
         /// 发生变化的窗口
@@ -214,6 +216,7 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
             count: ev16(16),
         },
         event_code::CONFIGURE_NOTIFY => X11Event::ConfigureNotify {
+            sequence,
             event: ev(4),
             window: ev(8),
             above_sibling: ev(12),

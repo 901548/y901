@@ -1292,6 +1292,13 @@ impl NativePopupSurface {
                 // 报成成功，也不能把焦点留给一个不再受控的 HWND。
                 self.keyboard_focused = false;
                 let _ = set_no_activate(self.hwnd, owner, self.token, true);
+                // owner 仍存活时 best-effort 归还键盘焦点；弹层之后会被丢弃，
+                // 不能让焦点停在一个 OWNERS 已不认识的 HWND 上。
+                if unsafe { IsWindow(owner) } != 0 {
+                    unsafe {
+                        SetFocus(owner);
+                    }
+                }
                 return Err(self.permanent_focus_error("原生弹层 owner/token 在同步焦点期间消失"));
             }
             let _ = bind_popup_ime_source(self.hwnd, owner);

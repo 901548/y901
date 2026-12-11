@@ -159,9 +159,12 @@ impl Menu {
 
     /// 设置菜单项（顺序即显示顺序）。
     ///
-    /// 返回：自身。副作用：无（不重置 `highlighted` 与 `open`）。
+    /// 返回：自身。副作用：清空 `hover`，并把 `highlighted` 收敛到仍然存在的
+    /// 最后一项；不会重置 `open`。
     pub fn items(mut self, items: Vec<String>) -> Self {
         self.items = items;
+        self.hover = None;
+        self.highlighted = self.highlighted.min(self.items.len().saturating_sub(1));
         self
     }
 
@@ -220,6 +223,7 @@ impl Menu {
     pub fn open(&mut self) {
         self.open = true;
         self.highlighted = 0;
+        self.hover = None;
         if let Some(state) = self.open_state.as_ref() {
             state.set(true);
         }
@@ -230,7 +234,7 @@ impl Menu {
     /// 返回：`0..items.len()`；菜单为空时恒为 0。副作用：无。
     /// 注意：它是"键盘光标"不是"选中项"——选中要通过命令发给应用层。
     pub fn highlighted(&self) -> usize {
-        self.highlighted
+        self.highlighted.min(self.items.len().saturating_sub(1))
     }
 
     /// 关闭菜单，并清掉悬停态。
@@ -341,8 +345,14 @@ impl Widget for Menu {
         match event {
             // 语义动作：外部工具不需要坐标，直接选第 index 项
             UiEvent::Action { name, args } if name == "select" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.items.len() {
+                let Some(index) = args.get("index").and_then(|v| v.as_f64()) else {
+                    return EventResult::Ignored;
+                };
+                if !index.is_finite()
+                    || index.fract() != 0.0
+                    || index < 0.0
+                    || index >= self.items.len() as f64
+                {
                     return EventResult::Ignored;
                 }
                 let i = index as usize;
@@ -362,9 +372,9 @@ impl Widget for Menu {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown { pos, button, .. } => {
                 let scale = ctx.scale();
-                if self.panel.contains(*pos) {
+                if *button == y901_ui::MouseButton::Left && self.panel.contains(*pos) {
                     if let Some(i) =
                         (0..self.items.len()).find(|i| self.item_rect(*i, scale).contains(*pos))
                     {
@@ -445,13 +455,17 @@ impl Widget for Menu {
             .action_spec_named("select", y901_ui::InputKind::Number, "index")
             .state("open", self.open)
             .state("items", self.items.len() as u32);
-        if !self.items.is_empty() {
-            sem = sem.active_descendant(format!("{}#item{}", self.id, self.highlighted));
+        if let (true, Some(last)) = (self.open, self.items.len().checked_sub(1)) {
+            let active = self.highlighted.min(last);
+            sem = sem.active_descendant(format!("{}#item{}", self.id, active));
         }
         sem
     }
 
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        if !self.open {
+            return Vec::new();
+        }
         (0..self.items.len())
             .map(|i| {
                 let mut sem = y901_ui::Semantics::default()
@@ -476,10 +490,16 @@ impl Widget for Menu {
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        if !self.open {
+            return None;
+        }
         self.virtual_item(target).map(|_| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if !self.open {
+            return None;
+        }
         let index = self.virtual_item(target)?;
         match event {
             UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
@@ -1111,4 +1131,88 @@ impl Dialog {
 /// 便捷构造：菜单项命令。
 pub fn menu_command(menu: &str, open: bool) -> Command {
     Command::node(menu, if open { "open" } else { "close" }, Json::obj())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_ui::Modifiers;
+
+    fn event_menu() -> Menu {
+        let mut menu = Menu::new("menu").items(vec!["A".to_string(), "B".to_string()]);
+        menu.rect = Rect::new(0.0, 0.0, 220.0, 100.0);
+        menu.panel = Rect::new(0.0, 0.0, 220.0, 90.0);
+        menu.cached_scale = 1.0;
+        menu.open();
+        menu
+    }
+
+    #[test]
+    fn right_click_closes_without_committing_a_menu_item() {
+        let mut menu = event_menu();
+        let rect = menu.item_rect(0, 1.0);
+        let pos = Pos::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        let mut ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+
+        assert_eq!(
+            menu.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Relayout
+        );
+        assert!(!menu.is_open());
+        assert!(
+            ctx.commands.is_empty(),
+            "非左键只能关闭菜单，不得执行菜单项命令"
+        );
+    }
+
+    #[test]
+    fn select_action_rejects_non_finite_and_fractional_indices() {
+        for value in [f64::NAN, f64::INFINITY, 0.5] {
+            let mut menu = event_menu();
+            let mut ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+            let result = menu.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: Json::obj().set("index", value),
+                },
+            );
+            assert_eq!(result, EventResult::Ignored, "非法索引 {value:?} 必须拒绝");
+            assert!(menu.is_open(), "非法索引不得关闭菜单");
+            assert!(ctx.commands.is_empty(), "非法索引不得发命令");
+        }
+    }
+
+    #[test]
+    fn open_clears_stale_hover() {
+        let mut menu = event_menu();
+        menu.hover = Some(1);
+        menu.highlighted = 1;
+
+        menu.open();
+
+        assert_eq!(menu.hover, None);
+        assert_eq!(menu.highlighted(), 0);
+    }
+
+    #[test]
+    fn closed_menu_has_no_virtual_items_or_active_descendant() {
+        let mut menu = Menu::new("menu").items(vec!["A".to_string(), "B".to_string()]);
+        assert!(menu.a11y_virtual_children().is_empty());
+        assert!(menu.semantics().active_descendant.is_none());
+
+        menu.open();
+        assert_eq!(menu.a11y_virtual_children().len(), 2);
+        assert_eq!(
+            menu.semantics().active_descendant.as_deref(),
+            Some("menu#item0")
+        );
+    }
 }

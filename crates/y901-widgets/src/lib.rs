@@ -27,6 +27,7 @@
 //! [`Stack`]: y901_ui::Stack
 
 #![deny(missing_docs)]
+pub mod accordion;
 pub mod alert;
 pub mod badge;
 pub mod button;
@@ -56,6 +57,7 @@ pub mod slider;
 pub mod spinner;
 pub mod split;
 mod state_layout;
+pub mod status_bar;
 pub mod style;
 pub mod switch;
 pub mod table;
@@ -67,6 +69,7 @@ pub mod tooltip;
 pub mod tree_view;
 mod triangle;
 
+pub use accordion::{Accordion, AccordionMode, AccordionSection};
 pub use badge::{Badge, BadgeKind};
 pub use button::Button;
 pub use checkbox::Checkbox;
@@ -87,6 +90,7 @@ pub use scroll::{ScrollView, Scrollbar};
 pub use skeleton::{Skeleton, SkeletonShape};
 pub use slider::Slider;
 pub use split::SplitView;
+pub use status_bar::{StatusBar, StatusBarItem, StatusBarSide};
 pub use style::WidgetStyle;
 pub use tabs::Tabs;
 pub use text_area::TextArea;
@@ -118,6 +122,23 @@ pub(crate) fn action_arg_usize(args: &y901_ui::json::Json, key: &str, fallback: 
         .unwrap_or(fallback)
 }
 
+/// 从动作参数里取一个严格有效的集合索引。
+///
+/// 与 [`action_arg_usize`] 不同，这里不接受小数、NaN、Infinity 或越界值：
+/// 无障碍/调试动作要么精确命中一个元素，要么整条动作被忽略，不能靠 `as usize`
+/// 静默截断到错误下标。
+pub(crate) fn action_arg_integer(args: &y901_ui::json::Json, key: &str) -> Option<usize> {
+    let value = args.get(key)?.as_f64()?;
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > usize::MAX as f64 {
+        return None;
+    }
+    Some(value as usize)
+}
+
+pub(crate) fn action_arg_index(args: &y901_ui::json::Json, len: usize) -> Option<usize> {
+    action_arg_integer(args, "index").filter(|index| *index < len)
+}
+
 pub use alert::{Alert, AlertKind};
 pub use empty_state::EmptyState;
 pub use error_state::ErrorState;
@@ -139,8 +160,9 @@ pub use toast::{
 /// 也塞进作用域，容易与业务自己的同名类型撞车。这里只放"画界面几乎必用"的那批。
 pub mod prelude {
     pub use crate::{
-        Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, Form, FormField,
-        Image, ProgressBar, RadioGroup, ScrollView, Slider, Spinner, Switch, Table, Tabs,
-        TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
+        Accordion, Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, Form,
+        FormField, Image, ProgressBar, RadioGroup, ScrollView, Slider, Spinner, StatusBar, Switch,
+        Table, Tabs, TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip,
+        VerticalList,
     };
 }

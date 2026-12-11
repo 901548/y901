@@ -100,12 +100,13 @@ impl Widget for ContextMenu {
                 let Some(cb) = self.on_select.as_ref() else {
                     return EventResult::Ignored;
                 };
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.items.len() {
+                let Some(index) = crate::action_arg_index(args, self.items.len()) else {
                     return EventResult::Ignored;
-                }
-                let index = index as usize;
+                };
                 cb(index, &self.items[index]);
+                // 菜单项的真实点击会关闭浮层；无障碍/RPC 的 select 必须与点击
+                // 保持同一可观察结果，否则回调执行后菜单仍留在屏幕上。
+                ctx.request_close_popup(self.menu_id());
                 return EventResult::Handled;
             }
         }
@@ -155,7 +156,7 @@ impl Widget for ContextMenu {
             .prop("items", self.items.len().to_string());
         // 只有配置了回调，`select` 才有可观察效果；否则不要把空契约暴露给外部工具。
         // 右键菜单弹出后的选项仍由 `Menu` 自己提供 select 动作。
-        if self.on_select.is_some() {
+        if self.on_select.is_some() && !self.items.is_empty() {
             sem = sem.action_spec_named("select", y901_ui::InputKind::Number, "index");
         }
         sem
@@ -327,6 +328,11 @@ mod tests {
             bare.semantics().actions.is_empty(),
             "没有回调时不应暴露一个必然空转的 select"
         );
+        let empty = ContextMenu::new("empty", Vec::new()).on_select(|_, _| {});
+        assert!(
+            empty.semantics().actions.is_empty(),
+            "空菜单不应暴露永远无法命中的 select"
+        );
 
         let picked = StdRc::new(Cell::new(None::<usize>));
         let seen = picked.clone();
@@ -339,11 +345,8 @@ mod tests {
             name: "select".to_string(),
             args: y901_ui::Json::obj().set("index", 1),
         };
-        assert_eq!(
-            tree.dispatch_to("ctx", &action),
-            EventResult::Handled,
-            "声明的 select 动作必须被执行"
-        );
+        let result = tree.dispatch_to("ctx", &action);
+        assert!(result.is_handled(), "声明的 select 动作必须被执行");
         assert_eq!(picked.get(), Some(1), "回调应收到被选中的索引");
 
         let invalid = UiEvent::Action {
@@ -356,5 +359,55 @@ mod tests {
             "越界索引不能被静默接受"
         );
         assert_eq!(picked.get(), Some(1), "越界索引不应再次触发回调");
+    }
+
+    #[test]
+    fn select_action_rejects_non_integer_indices() {
+        let hits = StdRc::new(Cell::new(0));
+        let seen = hits.clone();
+        let menu = ContextMenu::new("ctx", vec!["复制".into(), "粘贴".into()])
+            .on_select(move |_index, _label| seen.set(seen.get() + 1));
+        let mut tree = UiTree::new(Box::new(menu));
+        tree.layout(Size::new(W as f32, H as f32), &soft());
+
+        for index in [f64::NAN, f64::INFINITY, 0.5, 1.9, -1.0, 2.0] {
+            let action = UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", index),
+            };
+            assert_eq!(
+                tree.dispatch_to("ctx", &action),
+                EventResult::Ignored,
+                "非法索引 {index} 不得触发回调"
+            );
+        }
+        assert_eq!(hits.get(), 0);
+    }
+
+    #[test]
+    fn select_action_closes_an_open_context_menu() {
+        let hits = StdRc::new(Cell::new(0));
+        let seen = hits.clone();
+        let menu = ContextMenu::new("ctx", vec!["复制".into(), "粘贴".into()])
+            .on_select(move |_index, _label| seen.set(seen.get() + 1));
+        let mut tree = UiTree::new(Box::new(menu));
+        let soft = soft();
+        tree.layout(Size::new(W as f32, H as f32), &soft);
+        tree.dispatch(&right_click(Pos::new(40.0, 40.0)));
+        assert_eq!(tree.popups().len(), 1);
+
+        let action = UiEvent::Action {
+            name: "select".to_string(),
+            args: y901_ui::Json::obj().set("index", 1),
+        };
+        assert!(
+            tree.dispatch_to("ctx", &action).is_handled(),
+            "select 动作必须被处理"
+        );
+        assert_eq!(hits.get(), 1);
+        assert!(
+            tree.popups().is_empty(),
+            "无障碍 select 与真实点击应关闭菜单"
+        );
     }
 }

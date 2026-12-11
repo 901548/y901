@@ -161,6 +161,38 @@ fn scissor_test_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("Y901_SCISSOR_TEST").is_some())
 }
 
+/// 校验真实 `Map` 返回值，并把空映射指针也收敛成明确失败。
+///
+/// 独立成小函数是为了让“失败必须中止本帧”和“设备丢失 HRESULT 不得被折叠”
+/// 有可执行的纯逻辑回归，不依赖真实 D3D 设备。
+fn checked_map_result(
+    hr: Hresult,
+    mapped: MappedSubresource,
+) -> Result<MappedSubresource, Hresult> {
+    if hr < 0 {
+        Err(hr)
+    } else if mapped.data.is_null() {
+        Err(HRESULT_E_FAIL)
+    } else {
+        Ok(mapped)
+    }
+}
+
+/// 保留 `ResizeBuffers` 的原始 HRESULT，供上层识别设备丢失。
+fn checked_resize_result(hr: Hresult) -> Result<(), Hresult> {
+    if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(())
+    }
+}
+
+fn fail_frame(force_full: &mut bool, stage: &str, hr: Hresult) -> Hresult {
+    eprintln!("[y901] {stage} 失败（hr=0x{:08X}），本帧不提交", hr as u32);
+    *force_full = true;
+    hr
+}
+
 /// 渲染自检开关（进程级缓存）：`Y901_SNAPSHOT`。
 fn snapshot_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -449,6 +481,11 @@ const D3D11_QUERY_TIMESTAMP: u32 = 2;
 const D3D11_QUERY_TIMESTAMP_DISJOINT: u32 = 3;
 /// `S_FALSE`：查询结果尚未就绪（不是失败，需要继续轮询）。
 const HRESULT_S_FALSE: Hresult = 1;
+/// `E_FAIL`：内部渲染状态不完整或资源不可用。
+///
+/// 不能用 0（`S_OK`）表示失败：上层只把负 HRESULT 当成错误，否则会把
+/// “没有真正 Present”的帧误判为成功并丢掉脏区。
+const HRESULT_E_FAIL: Hresult = 0x8000_4005u32 as i32;
 /// 诊断模式下等待 GPU 查询结果的上限，避免设备挂起时卡死 UI 线程。
 const GPU_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -467,6 +504,57 @@ const D3D11_COLOR_WRITE_ENABLE_ALL: u8 = 0xF;
 const DXGI_STATUS_OCCLUDED: u32 = 0x087A_0001;
 const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
 const DXGI_ERROR_DEVICE_RESET: u32 = 0x887A_0007;
+
+/// crate 内部的 GPU 错误。
+///
+/// `Hresult` 变体保留驱动返回码，D3dBackend 才能在 `Map` / `ResizeBuffers`
+/// 失败时识别 `DEVICE_REMOVED` / `DEVICE_RESET` 并走整套重建；公开 API 仍然
+/// 以字符串错误返回，避免破坏既有签名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GfxError {
+    Hresult { hr: Hresult, message: String },
+    RebuildRequired(String),
+    Message(String),
+}
+
+impl GfxError {
+    fn hresult(context: &str, hr: Hresult) -> Self {
+        Self::Hresult {
+            hr,
+            message: format!("{context}: 0x{:08X}", hr as u32),
+        }
+    }
+
+    fn message(message: impl Into<String>) -> Self {
+        Self::Message(message.into())
+    }
+
+    fn rebuild_required(message: impl Into<String>) -> Self {
+        Self::RebuildRequired(message.into())
+    }
+
+    pub(crate) fn is_device_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Hresult { hr, .. }
+                if matches!(*hr as u32, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
+        )
+    }
+
+    pub(crate) fn needs_rebuild(&self) -> bool {
+        matches!(self, Self::RebuildRequired(_))
+    }
+}
+
+impl std::fmt::Display for GfxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hresult { message, .. }
+            | Self::RebuildRequired(message)
+            | Self::Message(message) => f.write_str(message),
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1445,9 +1533,9 @@ impl Context {
     ///
     /// `buffer` 必须是 `D3D11_USAGE_DYNAMIC` 且带 `CPU_ACCESS_WRITE`；
     /// **`D3D11_MAP_WRITE_DISCARD` 之后旧内容视为未定义**，读到的将是垃圾。
-    /// 违反后果：对非 DYNAMIC buffer 调用会失败并返回 `None`（本函数已处理）；
-    /// 若把 `Some` 里的指针当成「只写了前半段、后半段仍是旧数据」来用，会读到任意内容。
-    unsafe fn map_discard(&self, buffer: &Buffer) -> Option<MappedSubresource> {
+    /// 违反后果：对非 DYNAMIC buffer 调用会失败并返回原始 HRESULT（本函数已处理）；
+    /// 若把成功结果里的指针当成「只写了前半段、后半段仍是旧数据」来用，会读到任意内容。
+    unsafe fn map_discard(&self, buffer: &Buffer) -> Result<MappedSubresource, Hresult> {
         let table = vtbl::<ContextVtbl>(self.as_ptr());
         let mut mapped: MappedSubresource = std::mem::zeroed();
         let hr = (table.map)(
@@ -1458,7 +1546,7 @@ impl Context {
             0,
             &mut mapped,
         );
-        (hr >= 0 && !mapped.data.is_null()).then_some(mapped)
+        checked_map_result(hr, mapped)
     }
 
     /// # Safety
@@ -1624,27 +1712,24 @@ impl SwapChain {
     ///
     /// `self` 必须是**本线程独占**的 immediate context（D3D11 context 非线程安全，不得跨线程调用）；
     /// 传入的资源必须由同一设备创建且尚未释放；`Map` 得到的指针只在配对的 `Unmap` 之前有效。
-    unsafe fn back_buffer(&self, index: u32) -> Result<Texture, String> {
+    unsafe fn back_buffer(&self, index: u32) -> Result<Texture, GfxError> {
         let table = vtbl::<SwapChainVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.get_buffer)(self.as_ptr(), index, &IID_ID3D11TEXTURE2D, &mut raw);
         if hr < 0 {
-            return Err(format!("GetBuffer failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("GetBuffer failed", hr));
         }
-        Texture::from_raw(raw).ok_or_else(|| "GetBuffer returned null".into())
+        Texture::from_raw(raw).ok_or_else(|| GfxError::message("GetBuffer returned null"))
     }
 
     /// # Safety
     ///
     /// `self` 必须是**本线程独占**的 immediate context（D3D11 context 非线程安全，不得跨线程调用）；
     /// 传入的资源必须由同一设备创建且尚未释放；`Map` 得到的指针只在配对的 `Unmap` 之前有效。
-    unsafe fn resize_buffers(&self, width: u32, height: u32) -> Result<(), String> {
+    unsafe fn resize_buffers(&self, width: u32, height: u32) -> Result<(), GfxError> {
         let table = vtbl::<SwapChainVtbl>(self.as_ptr());
         let hr = (table.resize_buffers)(self.as_ptr(), 0, width, height, 0, 0);
-        if hr < 0 {
-            return Err(format!("ResizeBuffers failed: 0x{:08X}", hr as u32));
-        }
-        Ok(())
+        checked_resize_result(hr).map_err(|hr| GfxError::hresult("ResizeBuffers failed", hr))
     }
 
     /// # Safety
@@ -2066,7 +2151,7 @@ unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, String> {
 /// 输入：上下文/管线/图集/目标、实例、脏矩形、是否整窗。
 /// 副作用：**只**在 `rect` 内清屏（整窗时用 `ClearRenderTargetView`，
 /// 局部时画一个同色背景 quad），并用 scissor 限制后续 draw。
-/// 失败：无返回值；scissor 必须提前开启（`scissor_enable = 1`）。
+/// 失败：`Map(DISCARD)` 失败时返回负 HRESULT；scissor 必须提前开启（`scissor_enable = 1`）。
 #[allow(clippy::too_many_arguments)] // 纯内部函数，参数就是渲染所需的最小集合
 /// # Safety
 ///
@@ -2086,7 +2171,7 @@ unsafe fn draw_scene(
     is_full: bool,
     w: f32,
     h: f32,
-) {
+) -> Result<(), Hresult> {
     context.set_render_target(Some(&cached.rtv));
     context.set_viewport(w, h);
     context.set_pipeline(pipeline);
@@ -2109,14 +2194,13 @@ unsafe fn draw_scene(
             [0.0, 0.0, 0.0, 0.0],
             [0.02, 0.02, 0.03, 1.0],
         );
-        if let Some(mapped) = context.map_discard(&pipeline.blit_buffer) {
-            std::ptr::copy_nonoverlapping(
-                &bg as *const Instance as *const u8,
-                mapped.data as *mut u8,
-                INSTANCE_SIZE,
-            );
-            context.unmap(&pipeline.blit_buffer);
-        }
+        let mapped = context.map_discard(&pipeline.blit_buffer)?;
+        std::ptr::copy_nonoverlapping(
+            &bg as *const Instance as *const u8,
+            mapped.data as *mut u8,
+            INSTANCE_SIZE,
+        );
+        context.unmap(&pipeline.blit_buffer);
         let buffers = [pipeline.blit_buffer.as_ptr()];
         let strides = [INSTANCE_SIZE as u32];
         let offsets = [0u32];
@@ -2195,6 +2279,7 @@ unsafe fn draw_scene(
             }
         }
     }
+    Ok(())
 }
 
 /// 把自持 RT 整张 blit 到交换链后备缓冲。
@@ -2207,7 +2292,7 @@ unsafe fn draw_scene(
 ///
 /// 内部编排：`cached.rtv` 与 swapchain 后备缓冲的**尺寸必须一致**，且调用时 `cached` 已完整绘制过一帧。
 /// 违反后果：尺寸不一致时只有重叠区域被绘制，其余区域保持上一帧内容 —— 表现为“画面撕裂/残留”，
-/// 且不会有任何错误码。
+/// 且 Map 失败会由返回值明确报告。
 unsafe fn blit_cached(
     context: &Context,
     pipeline: &Pipeline,
@@ -2216,7 +2301,7 @@ unsafe fn blit_cached(
     rtv: &RenderTarget,
     w: f32,
     h: f32,
-) {
+) -> Result<(), Hresult> {
     context.set_render_target(Some(rtv));
     context.set_viewport(w, h);
     // **必须把 scissor 复位成整窗**：局部重绘时上一阶段把 scissor 限制在脏区内，
@@ -2228,20 +2313,19 @@ unsafe fn blit_cached(
         right: w as i32,
         bottom: h as i32,
     });
-    if let Some(mapped) = context.map_discard(&pipeline.blit_buffer) {
-        let blit = Instance::solid(
-            [0.0, 0.0],
-            [w, h],
-            [0.0, 0.0, 1.0, 1.0],
-            [1.0, 1.0, 1.0, 1.0],
-        );
-        std::ptr::copy_nonoverlapping(
-            &blit as *const Instance as *const u8,
-            mapped.data as *mut u8,
-            INSTANCE_SIZE,
-        );
-        context.unmap(&pipeline.blit_buffer);
-    }
+    let mapped = context.map_discard(&pipeline.blit_buffer)?;
+    let blit = Instance::solid(
+        [0.0, 0.0],
+        [w, h],
+        [0.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    std::ptr::copy_nonoverlapping(
+        &blit as *const Instance as *const u8,
+        mapped.data as *mut u8,
+        INSTANCE_SIZE,
+    );
+    context.unmap(&pipeline.blit_buffer);
     let buffers = [pipeline.blit_buffer.as_ptr()];
     let strides = [INSTANCE_SIZE as u32];
     let offsets = [0u32];
@@ -2257,6 +2341,7 @@ unsafe fn blit_cached(
     context.set_ps_texture(&cached.srv, &atlas.sampler);
     context.set_ps_shader(&pipeline.blit_ps);
     context.draw_instances(1, 0);
+    Ok(())
 }
 
 /// 一张图片纹理及其 CPU 阴影。
@@ -2670,6 +2755,26 @@ impl Gfx {
     ///
     /// 违反会导致：旧指针悬垂，后续提交命令时访问已释放的 COM 对象（未定义行为）。
     pub unsafe fn rebuild(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<(), String> {
+        self.rebuild_typed(hwnd, width, height)
+            .map_err(|error| error.to_string())
+    }
+
+    /// `rebuild` 的类型化实现；只有全部核心资源构造成功后才发布。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Gfx::rebuild`]。
+    pub(crate) unsafe fn rebuild_typed(
+        &mut self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GfxError> {
+        if width == 0 || height == 0 {
+            return Err(GfxError::message(format!(
+                "重建尺寸必须大于 0，收到 {width}x{height}"
+            )));
+        }
         // **所有"由设备创建的对象"都必须在这里一起丢掉**，否则重建之后仍会拿
         // 旧设备的 COM 指针去绑定新上下文：D3D11 在 release 下不报错、只是画不出来，
         // 在 debug layer 下会直接报 DEVICE_MISMATCH，还可能把新设备再踢一次。
@@ -2700,8 +2805,9 @@ impl Gfx {
         // 新设备/新自持 RT 的内容全部未初始化；下一帧不得只刷新旧脏区。
         self.force_full = true;
 
-        let (device, context, swap_chain) = create_device_and_swap_chain(hwnd, width, height)?;
-        let pipeline = create_pipeline(&device)?;
+        let (device, context, swap_chain) =
+            create_device_and_swap_chain(hwnd, width, height).map_err(GfxError::message)?;
+        let pipeline = create_pipeline(&device).map_err(GfxError::message)?;
         // 查询创建失败**不阻断重建**：默认渲染不受影响，只是统计里
         // `gpu_execute` 会以“查询不可用”交付，绝不写 0。
         let gpu_timer = match GpuTimer::new(&device) {
@@ -2712,8 +2818,14 @@ impl Gfx {
             }
         };
         let texture = swap_chain.back_buffer(0)?;
-        let rtv = device.create_render_target(&texture)?;
+        let rtv = device
+            .create_render_target(&texture)
+            .map_err(GfxError::message)?;
+        // 图集也属于新设备。必须在发布任何字段之前构造成功，否则
+        // `device: Some / atlas: None` 会被 `is_ready()` 之外的历史代码误判为已初始化。
+        let atlas = Self::build_atlas_for(&device, &self.atlas_data, self.atlas_size)?;
 
+        // 所有核心资源都已构造成功，以下才是唯一的发布点。
         self.pipeline = Some(pipeline);
         self.rtv = Some(rtv);
         self.swap_chain = Some(swap_chain);
@@ -2722,8 +2834,10 @@ impl Gfx {
         self.gpu_timer = gpu_timer;
         self.width = width;
         self.height = height;
+        self.atlas = atlas;
+        self.cached = None;
+        self.force_full = true;
 
-        self.create_atlas()?;
         if images > 0 {
             self.restore_pending_images();
             let restored = self
@@ -2740,22 +2854,34 @@ impl Gfx {
         Ok(())
     }
 
+    /// 从 CPU 侧图集数据构造 GPU 资源。
+    ///
     /// # Safety
     ///
-    /// 只在**拥有该 HWND 的线程**上、且 `Gfx` 已完成初始化后调用：
-    /// 内部直接解引用 vtable 与裸指针（交换链/设备/上下文），外部无法伪造这些前置条件。
-    unsafe fn create_atlas(&mut self) -> Result<(), String> {
-        self.atlas = None;
-        if self.atlas_data.is_empty() || self.atlas_size == 0 {
-            return Ok(());
+    /// `device` 必须是本线程、未释放且由当前交换链使用的设备；`data` 必须至少包含
+    /// `size × size × 4` 字节。
+    unsafe fn build_atlas_for(
+        device: &Device,
+        data: &[u8],
+        size: u32,
+    ) -> Result<Option<Atlas>, GfxError> {
+        if size == 0 {
+            return Ok(None);
         }
-        let Some(device) = self.device.as_ref() else {
-            return Ok(());
-        };
+        let need = (size as usize)
+            .checked_mul(size as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| GfxError::message("字形图集尺寸溢出"))?;
+        if data.len() < need {
+            return Err(GfxError::message(format!(
+                "字形图集像素不足：{} < {need}",
+                data.len()
+            )));
+        }
 
         let desc = Texture2DDesc {
-            width: self.atlas_size,
-            height: self.atlas_size,
+            width: size,
+            height: size,
             mip_levels: 1,
             array_size: 1,
             // RGBA：ClearType 3 通道覆盖率 + 1 字节对齐
@@ -2770,16 +2896,39 @@ impl Gfx {
             cpu_access_flags: 0,
             misc_flags: 0,
         };
-        let data = rgba_atlas_subresource(&self.atlas_data, self.atlas_size);
+        let subresource = rgba_atlas_subresource(data, size);
 
-        let texture = device.create_texture_2d(&desc, &data)?;
-        let srv = device.create_shader_resource_view(&texture)?;
-        let sampler = device.create_sampler_state()?;
-        self.atlas = Some(Atlas {
+        let texture = device
+            .create_texture_2d(&desc, &subresource)
+            .map_err(GfxError::message)?;
+        let srv = device
+            .create_shader_resource_view(&texture)
+            .map_err(GfxError::message)?;
+        let sampler = device.create_sampler_state().map_err(GfxError::message)?;
+        Ok(Some(Atlas {
             texture,
             srv,
             sampler,
-        });
+        }))
+    }
+
+    /// # Safety
+    ///
+    /// 只在**拥有该 HWND 的线程**上、且 `Gfx` 已完成初始化后调用：
+    /// 内部直接解引用 vtable 与裸指针（交换链/设备/上下文），外部无法伪造这些前置条件。
+    unsafe fn create_atlas(&mut self) -> Result<(), GfxError> {
+        self.atlas = None;
+        if self.atlas_size == 0 {
+            return Ok(());
+        }
+        let atlas = {
+            let device = self
+                .device
+                .as_ref()
+                .ok_or_else(|| GfxError::rebuild_required("gfx is not initialized"))?;
+            Self::build_atlas_for(device, &self.atlas_data, self.atlas_size)?
+        };
+        self.atlas = atlas;
         Ok(())
     }
 
@@ -2820,7 +2969,7 @@ impl Gfx {
         // 少了这一步，PS 会采样未绑定的 SRV，得到随机值 —— 满屏白噪点。
         if self.atlas.is_none() || size_changed {
             self.atlas = None;
-            return self.create_atlas();
+            return self.create_atlas().map_err(|error| error.to_string());
         }
 
         let (Some(atlas), Some(context)) = (self.atlas.as_ref(), self.context.as_ref()) else {
@@ -2870,23 +3019,75 @@ impl Gfx {
     /// 违反后果：超尺寸重建失败（返回 `Err`）；旧资源未释放就重建会让它们指向已失效的缓冲，
     /// 表现为设备丢失恢复后花屏或 `Present` 持续失败。
     pub unsafe fn resize(&mut self, width: u32, height: u32) -> Result<bool, String> {
-        if width == 0 || height == 0 || (width == self.width && height == self.height) {
-            return Ok(false);
+        self.resize_typed(width, height)
+            .map_err(|error| error.to_string())
+    }
+
+    /// `resize` 的类型化实现。设备丢失 / 核心资源不完整时保留原始错误原因，
+    /// 让 D3dBackend 决定是否重建。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Gfx::resize`]。
+    pub(crate) unsafe fn resize_typed(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, GfxError> {
+        if width == 0 || height == 0 {
+            return Err(GfxError::message(format!(
+                "resize 尺寸必须大于 0，收到 {width}x{height}"
+            )));
+        }
+        if width == self.width && height == self.height {
+            if self.is_ready() {
+                return Ok(false);
+            }
+            self.force_full = true;
+            return Err(GfxError::rebuild_required(
+                "同尺寸 resize 时 GPU 核心资源不完整，必须整套重建",
+            ));
+        }
+        if !self.is_ready() {
+            self.force_full = true;
+            return Err(GfxError::rebuild_required(
+                "GPU 核心资源不完整，resize 前必须整套重建",
+            ));
         }
         let (Some(swap_chain), Some(context), Some(device)) = (
             self.swap_chain.as_ref(),
             self.context.as_ref(),
             self.device.as_ref(),
         ) else {
-            return Err("gfx is not initialized".to_string());
+            self.force_full = true;
+            return Err(GfxError::rebuild_required("gfx is not initialized"));
         };
 
         context.set_render_target(None);
         self.rtv = None;
+        self.cached = None;
+        self.force_full = true;
 
-        swap_chain.resize_buffers(width, height)?;
-        let texture = swap_chain.back_buffer(0)?;
-        self.rtv = Some(device.create_render_target(&texture)?);
+        // 只有交换链与 RTV 都重建成功后才提交 width/height。失败时保留旧尺寸，
+        // 下一次 resize 会用同一目标重试；否则逻辑尺寸会领先于 GPU 资源。
+        let rebuilt_rtv = (|| -> Result<RenderTarget, GfxError> {
+            swap_chain.resize_buffers(width, height)?;
+            let texture = swap_chain.back_buffer(0)?;
+            device
+                .create_render_target(&texture)
+                .map_err(GfxError::message)
+        })();
+        let rtv = match rebuilt_rtv {
+            Ok(rtv) => rtv,
+            Err(err) => {
+                eprintln!(
+                    "[y901] swapchain resize 失败（保留 {}x{} 旧尺寸，下一帧重试）：{err}",
+                    self.width, self.height
+                );
+                return Err(err);
+            }
+        };
+        self.rtv = Some(rtv);
 
         self.width = width;
         self.height = height;
@@ -3221,20 +3422,39 @@ impl Gfx {
         // 把 # Safety 里"图集已同步"的承诺在 debug 构建下变成可执行断言。
         debug_assert!(
             render_preconditions_ok(
-                self.atlas.is_some() || self.atlas_data.is_empty(),
+                self.atlas.is_some() || self.atlas_size == 0,
                 self.width,
                 self.height,
             ),
             "render 前置条件不满足：图集未同步（有数据但无纹理）或尺寸为 0"
         );
+        let missing_state = if self.pipeline.is_none() {
+            Some("pipeline")
+        } else if self.rtv.is_none() {
+            Some("back-buffer RTV")
+        } else if self.context.is_none() {
+            Some("context")
+        } else if self.swap_chain.is_none() {
+            Some("swapchain")
+        } else if self.atlas.is_none() {
+            Some("atlas")
+        } else {
+            None
+        };
+        if let Some(missing) = missing_state {
+            eprintln!("[y901] render 失败：缺少 {missing}，本帧不提交");
+            self.force_full = true;
+            return HRESULT_E_FAIL;
+        }
         // 自持 RT：UI 先画到它上面。没有它就无法做"只更新脏区"
         // （`FLIP_DISCARD` 的后备缓冲内容在 Present 后失效）。
         if let Err(err) = self.ensure_cached() {
             eprintln!("[y901] cached RT 创建失败: {err}");
-            return 0;
+            self.force_full = true;
+            return HRESULT_E_FAIL;
         }
-        // **先保证容量够**：不够就扩容（issue #7）。失败时退化为旧的截断行为，
-        // 但下面仍会打印告警，不会静默。
+        // **先保证容量够**：不够就扩容（issue #7）；扩容失败时本帧拒绝提交，
+        // 保留脏区等待下一帧重试，绝不静默截断实例。
         let capacity_ok = self.ensure_instance_capacity(instances.len());
         // 扩容刚失败时 `capacity_ok=false`，此时容量仍是旧值 —— 这里读的就是
         // **真实缓冲容量**，`count` 由它夹紧，绝不会超出映射区。
@@ -3250,10 +3470,14 @@ impl Gfx {
             self.swap_chain.as_ref(),
             self.cached.as_ref(),
         ) else {
-            return 0;
+            eprintln!("[y901] render 失败：GPU 状态在提交准备期间失效");
+            self.force_full = true;
+            return HRESULT_E_FAIL;
         };
         let Some(atlas) = self.atlas.as_ref() else {
-            return 0;
+            eprintln!("[y901] render 失败：atlas 在提交准备期间失效");
+            self.force_full = true;
+            return HRESULT_E_FAIL;
         };
 
         let (w, h) = (self.width as f32, self.height as f32);
@@ -3269,30 +3493,35 @@ impl Gfx {
         }
         // **绝不静默丢实例**：以前超出容量的部分直接被 `min()` 截掉，
         // 画面上表现为"后半帧的控件整体消失"，且没有任何日志可查（排查代价极高）。
-        // 现在先尝试**扩容**（issue #7）；只有扩容失败才截断，并且一定打印告警。
+        // 现在先尝试**扩容**（issue #7）；扩容失败则本帧显式失败并保留脏区。
         if instances.len() > count {
             eprintln!(
-                "[y901] 实例数 {} 超过缓冲容量 {}（扩容{}），本帧丢弃 {} 个实例（画面可能缺内容）。",
+                "[y901] 实例数 {} 超过缓冲容量 {}（扩容{}），本帧拒绝提交（将保留脏区重试）。",
                 instances.len(),
                 capacity,
-                if capacity_ok { "成功" } else { "失败" },
-                instances.len() - count
+                if capacity_ok { "成功" } else { "失败" }
             );
+            self.force_full = true;
+            return HRESULT_E_FAIL;
         }
         if count > 0 {
-            match context.map_discard(&pipeline.instance_buffer) {
-                Some(mapped) => {
-                    std::ptr::copy_nonoverlapping(
-                        instances.as_ptr() as *const u8,
-                        mapped.data as *mut u8,
-                        count * INSTANCE_SIZE,
+            let mapped = match context.map_discard(&pipeline.instance_buffer) {
+                Ok(mapped) => mapped,
+                Err(hr) => {
+                    eprintln!(
+                        "[y901] map_discard 失败：实例缓冲不可写（hr=0x{:08X}），本帧不提交",
+                        hr as u32
                     );
-                    context.unmap(&pipeline.instance_buffer);
+                    self.force_full = true;
+                    return hr;
                 }
-                None => eprintln!(
-                    "[y901] map_discard 失败：实例缓冲不可写（设备可能丢失，下一帧将重建）"
-                ),
-            }
+            };
+            std::ptr::copy_nonoverlapping(
+                instances.as_ptr() as *const u8,
+                mapped.data as *mut u8,
+                count * INSTANCE_SIZE,
+            );
+            context.unmap(&pipeline.instance_buffer);
         }
 
         // ---- 阶段 A：把 UI 画进自持 RT（scissor 限制在脏区） ----
@@ -3339,7 +3568,7 @@ impl Gfx {
                     && rect.top == 0
                     && rect.right >= w as i32
                     && rect.bottom >= h as i32;
-                draw_scene(
+                if let Err(hr) = draw_scene(
                     context,
                     pipeline,
                     atlas,
@@ -3352,27 +3581,31 @@ impl Gfx {
                     is_full,
                     w,
                     h,
-                );
+                ) {
+                    return fail_frame(&mut self.force_full, "draw_scene", hr);
+                }
             }
-        } else {
-            draw_scene(
-                context,
-                pipeline,
-                atlas,
-                cached,
-                instances,
-                count,
-                batches,
-                &self.images,
-                full,
-                true,
-                w,
-                h,
-            );
+        } else if let Err(hr) = draw_scene(
+            context,
+            pipeline,
+            atlas,
+            cached,
+            instances,
+            count,
+            batches,
+            &self.images,
+            full,
+            true,
+            w,
+            h,
+        ) {
+            return fail_frame(&mut self.force_full, "draw_scene", hr);
         }
 
         // ---- 阶段 B：自持 RT → 后备缓冲 ----
-        blit_cached(context, pipeline, cached, atlas, rtv, w, h);
+        if let Err(hr) = blit_cached(context, pipeline, cached, atlas, rtv, w, h) {
+            return fail_frame(&mut self.force_full, "blit_cached", hr);
+        }
         // 只排队 End，不在这里阻塞；读取放到 submit 计时收口之后。
         if gpu_started {
             if let Some(timer) = gpu_timer {
@@ -3393,7 +3626,7 @@ impl Gfx {
                     &pipeline.constant_buffer,
                     globals.as_ptr() as *const c_void,
                 );
-                draw_scene(
+                if let Err(hr) = draw_scene(
                     context,
                     pipeline,
                     atlas,
@@ -3406,8 +3639,12 @@ impl Gfx {
                     true,
                     w,
                     h,
-                );
-                blit_cached(context, pipeline, cached, atlas, rtv, w, h);
+                ) {
+                    return fail_frame(&mut self.force_full, "gamma draw_scene", hr);
+                }
+                if let Err(hr) = blit_cached(context, pipeline, cached, atlas, rtv, w, h) {
+                    return fail_frame(&mut self.force_full, "gamma blit_cached", hr);
+                }
                 if let Some((mean, bright)) = self.read_back_stats() {
                     eprintln!("[gamma] gamma={g:.4} mean_luma={mean:.4} bright={bright:.2}%");
                 }
@@ -3418,7 +3655,7 @@ impl Gfx {
                 &pipeline.constant_buffer,
                 globals.as_ptr() as *const c_void,
             );
-            draw_scene(
+            if let Err(hr) = draw_scene(
                 context,
                 pipeline,
                 atlas,
@@ -3431,8 +3668,12 @@ impl Gfx {
                 true,
                 w,
                 h,
-            );
-            blit_cached(context, pipeline, cached, atlas, rtv, w, h);
+            ) {
+                return fail_frame(&mut self.force_full, "gamma restore draw_scene", hr);
+            }
+            if let Err(hr) = blit_cached(context, pipeline, cached, atlas, rtv, w, h) {
+                return fail_frame(&mut self.force_full, "gamma restore blit_cached", hr);
+            }
         }
 
         // ---- scissor 等价性自检（`Y901_SCISSOR_TEST=1`） ----
@@ -3447,7 +3688,7 @@ impl Gfx {
                 right: (w as i32 / 4).max(1),
                 bottom: (h as i32 / 4).max(1),
             };
-            draw_scene(
+            if let Err(hr) = draw_scene(
                 context,
                 pipeline,
                 atlas,
@@ -3460,8 +3701,12 @@ impl Gfx {
                 false,
                 w,
                 h,
-            );
-            blit_cached(context, pipeline, cached, atlas, rtv, w, h);
+            ) {
+                return fail_frame(&mut self.force_full, "scissor draw_scene", hr);
+            }
+            if let Err(hr) = blit_cached(context, pipeline, cached, atlas, rtv, w, h) {
+                return fail_frame(&mut self.force_full, "scissor blit_cached", hr);
+            }
             let after = self.read_back_hash();
             match (before, after) {
                 (Some(a), Some(b)) => eprintln!(
@@ -3471,7 +3716,7 @@ impl Gfx {
                 _ => eprintln!("[scissor] 回读失败"),
             }
             // 自检会破坏画面：立刻用整帧重画一次恢复
-            draw_scene(
+            if let Err(hr) = draw_scene(
                 context,
                 pipeline,
                 atlas,
@@ -3484,8 +3729,12 @@ impl Gfx {
                 true,
                 w,
                 h,
-            );
-            blit_cached(context, pipeline, cached, atlas, rtv, w, h);
+            ) {
+                return fail_frame(&mut self.force_full, "scissor restore draw_scene", hr);
+            }
+            if let Err(hr) = blit_cached(context, pipeline, cached, atlas, rtv, w, h) {
+                return fail_frame(&mut self.force_full, "scissor restore blit_cached", hr);
+            }
         }
 
         // ---- 快照验证（`Y901_SNAPSHOT=1` 时启用） ----
@@ -3498,7 +3747,7 @@ impl Gfx {
             // 重画一遍（同一份实例数据）。**必须走同一个 draw_scene**：
             // 旧实现直接 `draw_instances(count, 0)`，不经过批次循环，
             // 含图片的帧会被"图集着色器画图片实例"污染，hash 必然不等 —— 假红。
-            draw_scene(
+            if let Err(hr) = draw_scene(
                 context,
                 pipeline,
                 atlas,
@@ -3511,8 +3760,12 @@ impl Gfx {
                 true,
                 w,
                 h,
-            );
-            blit_cached(context, pipeline, cached, atlas, rtv, w, h);
+            ) {
+                return fail_frame(&mut self.force_full, "snapshot draw_scene", hr);
+            }
+            if let Err(hr) = blit_cached(context, pipeline, cached, atlas, rtv, w, h) {
+                return fail_frame(&mut self.force_full, "snapshot blit_cached", hr);
+            }
             let h2 = self.read_back_hash();
             match (h1, h2) {
                 (Some(a), Some(b)) => eprintln!(
@@ -3824,9 +4077,28 @@ impl Gfx {
         Ok(())
     }
 
-    /// 是否尚未初始化（创建失败或设备丢失后为 true，调用方据此走重建路径）。
+    /// 核心 GPU 资源是否完整可用。
+    ///
+    /// `cached` 是懒创建的，不算核心资源；`atlas` 只在有图集数据时才是必需项。
+    pub fn is_ready(&self) -> bool {
+        let core = self.device.is_some()
+            && self.context.is_some()
+            && self.swap_chain.is_some()
+            && self.pipeline.is_some()
+            && self.rtv.is_some()
+            && self.width > 0
+            && self.height > 0;
+        core && (self.atlas_size == 0 || self.atlas.is_some())
+    }
+
+    /// 是否需要整套重建（创建失败、部分重建失败或设备丢失后为 true）。
+    pub fn needs_rebuild(&self) -> bool {
+        !self.is_ready()
+    }
+
+    /// 兼容旧调用点；语义已收紧为“核心资源不完整即 true”。
     pub fn is_empty(&self) -> bool {
-        self.device.is_none()
+        self.needs_rebuild()
     }
 
     /// GPU 侧图集纹理是否已创建。
@@ -4209,6 +4481,241 @@ mod render_guard_tests {
 }
 
 #[cfg(test)]
+mod render_failure_tests {
+    use super::{
+        checked_map_result, checked_resize_result, fail_frame, Buffer, Context, ContextVtbl,
+        Device, DeviceVtbl, Gfx, GfxError, Hresult, MappedSubresource, SubresourceData, SwapChain,
+        SwapChainVtbl, Texture2DDesc, DXGI_ERROR_DEVICE_REMOVED, HRESULT_E_FAIL,
+    };
+    use std::ffi::c_void;
+    use std::ptr;
+
+    fn uninitialized_gfx() -> Gfx {
+        Gfx {
+            atlas: None,
+            atlas_data: Vec::new(),
+            atlas_size: 0,
+            pipeline: None,
+            rtv: None,
+            swap_chain: None,
+            context: None,
+            device: None,
+            width: 320,
+            height: 200,
+            cached: None,
+            dirty: Some(vec![super::RectI32 {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            }]),
+            frames: 0,
+            force_full: false,
+            snapshot_requested: false,
+            snapshot: None,
+            images: std::collections::HashMap::new(),
+            next_image: 0,
+            images_pending_restore: false,
+            gpu_timer: None,
+        }
+    }
+
+    /// 只给测试用的 COM 对象骨架：第一个字段必须是 vtable 指针。
+    #[repr(C)]
+    struct MockCom {
+        vtbl: *const usize,
+    }
+
+    fn dummy_slot() {}
+
+    unsafe extern "system" fn mock_release(_: *mut c_void) -> u32 {
+        0
+    }
+
+    /// 按目标 vtable 的实际字节布局分配槽位；只覆盖需要调用的函数。
+    ///
+    /// 这不是在模拟完整的 D3D ABI，而是让测试真正走到 `vtbl::<T>` 和
+    /// 函数指针调用路径，而不是只测外部抽出的纯逻辑辅助函数。
+    fn mock_vtable<T>(overrides: &[(usize, usize)]) -> (MockCom, Vec<usize>) {
+        let word = std::mem::size_of::<usize>();
+        assert_eq!(std::mem::size_of::<T>() % word, 0);
+        let mut words = vec![dummy_slot as usize; std::mem::size_of::<T>() / word];
+        // COM 的 Release 固定在第 3 个槽；测试对象 drop 时必须可回收。
+        words[2] = mock_release as usize;
+        for &(offset, function) in overrides {
+            words[offset / word] = function;
+        }
+        let object = MockCom {
+            vtbl: words.as_ptr(),
+        };
+        (object, words)
+    }
+
+    fn mock_unknown_object() -> (MockCom, Vec<usize>) {
+        mock_vtable::<[usize; 3]>(&[])
+    }
+
+    #[test]
+    fn missing_gpu_state_fails_closed_and_preserves_dirty_work() {
+        let mut gfx = uninitialized_gfx();
+        let hr = unsafe { gfx.render_batched_timed(&[], &[], 0, None) };
+        assert_eq!(hr, HRESULT_E_FAIL, "内部渲染失败不得伪装成 S_OK");
+        assert!(gfx.force_full, "失败后下一帧必须整窗重绘");
+        assert_eq!(
+            gfx.dirty.as_ref().map(Vec::len),
+            Some(1),
+            "失败不得消费待重绘区域"
+        );
+    }
+
+    #[test]
+    fn map_failure_is_an_explicit_error() {
+        match checked_map_result(0, MappedSubresource::default()) {
+            Err(hr) => assert_eq!(hr, HRESULT_E_FAIL),
+            Ok(_) => panic!("Map 失败不能返回成功"),
+        }
+    }
+
+    #[test]
+    fn map_failure_preserves_device_lost_hresult() {
+        let mapped = MappedSubresource {
+            data: std::ptr::dangling_mut::<std::ffi::c_void>(),
+            row_pitch: 16,
+            depth_pitch: 0,
+        };
+        match checked_map_result(DXGI_ERROR_DEVICE_REMOVED as i32, mapped) {
+            Err(hr) => assert_eq!(hr as u32, DXGI_ERROR_DEVICE_REMOVED),
+            Ok(_) => panic!("设备丢失不能让 Map 返回成功"),
+        }
+        assert!(GfxError::hresult("Map", DXGI_ERROR_DEVICE_REMOVED as i32).is_device_lost());
+    }
+
+    #[test]
+    fn resize_buffers_failure_preserves_original_hresult() {
+        match checked_resize_result(DXGI_ERROR_DEVICE_REMOVED as i32) {
+            Err(hr) => assert_eq!(hr as u32, DXGI_ERROR_DEVICE_REMOVED),
+            Ok(()) => panic!("ResizeBuffers 的设备丢失不能被折叠成成功"),
+        }
+    }
+
+    #[test]
+    fn context_map_discard_real_vtable_call_preserves_driver_hresult() {
+        unsafe extern "system" fn map_device_removed(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            _: u32,
+            mapped: *mut MappedSubresource,
+        ) -> Hresult {
+            if !mapped.is_null() {
+                (*mapped).data = ptr::null_mut();
+            }
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut context_object, _context_vtable) = mock_vtable::<ContextVtbl>(&[(
+            std::mem::offset_of!(ContextVtbl, map),
+            map_device_removed as usize,
+        )]);
+        let (mut buffer_object, _buffer_vtable) = mock_unknown_object();
+        let context =
+            unsafe { Context::from_raw(&mut context_object as *mut MockCom as *mut c_void) }
+                .expect("mock context");
+        let buffer = unsafe { Buffer::from_raw(&mut buffer_object as *mut MockCom as *mut c_void) }
+            .expect("mock buffer");
+
+        match unsafe { context.map_discard(&buffer) } {
+            Err(hr) => assert_eq!(hr as u32, DXGI_ERROR_DEVICE_REMOVED),
+            Ok(_) => panic!("Map 真实调用失败不能返回成功"),
+        }
+    }
+
+    #[test]
+    fn swapchain_resize_real_vtable_call_preserves_device_lost() {
+        unsafe extern "system" fn resize_device_removed(
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) -> Hresult {
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut chain_object, _chain_vtable) = mock_vtable::<SwapChainVtbl>(&[(
+            std::mem::offset_of!(SwapChainVtbl, resize_buffers),
+            resize_device_removed as usize,
+        )]);
+        let chain =
+            unsafe { SwapChain::from_raw(&mut chain_object as *mut MockCom as *mut c_void) }
+                .expect("mock swapchain");
+        match unsafe { chain.resize_buffers(640, 480) } {
+            Err(error) => assert!(
+                error.is_device_lost(),
+                "ResizeBuffers 的设备丢失必须保留为可重建错误：{error}"
+            ),
+            Ok(()) => panic!("真实 ResizeBuffers 失败不能返回成功"),
+        }
+    }
+
+    #[test]
+    fn atlas_create_real_vtable_call_fails_without_publishing_partial_atlas() {
+        unsafe extern "system" fn create_texture_device_removed(
+            _: *mut c_void,
+            _: *const Texture2DDesc,
+            _: *const SubresourceData,
+            out: *mut *mut c_void,
+        ) -> Hresult {
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut device_object, _device_vtable) = mock_vtable::<DeviceVtbl>(&[(
+            std::mem::offset_of!(DeviceVtbl, create_texture_2d),
+            create_texture_device_removed as usize,
+        )]);
+        let device = unsafe { Device::from_raw(&mut device_object as *mut MockCom as *mut c_void) }
+            .expect("mock device");
+        let mut gfx = uninitialized_gfx();
+        gfx.atlas_size = 2;
+        gfx.atlas_data = vec![0x5A; 2 * 2 * 4];
+        gfx.device = Some(device);
+
+        let error = unsafe { gfx.create_atlas() }.expect_err("真实 CreateTexture2D 失败必须上报");
+        assert!(
+            error.to_string().contains("CreateTexture2D"),
+            "错误必须来自真实 CreateTexture2D 路径：{error}"
+        );
+        assert!(gfx.atlas.is_none(), "失败时不得发布半成品图集");
+    }
+
+    #[test]
+    fn failed_stage_requests_a_full_redraw() {
+        let mut force_full = false;
+        let hr = fail_frame(&mut force_full, "blit_cached", HRESULT_E_FAIL);
+        assert_eq!(hr, HRESULT_E_FAIL);
+        assert!(force_full, "失败帧必须安排整窗重绘，不能丢掉重试机会");
+    }
+
+    #[test]
+    fn resize_failure_keeps_old_dimensions_and_requests_full_redraw() {
+        let mut gfx = uninitialized_gfx();
+        let error = unsafe { gfx.resize(640, 480) }.expect_err("未初始化 Gfx 必须拒绝 resize");
+        assert!(error.contains("核心资源"), "{error}");
+        assert_eq!((gfx.width, gfx.height), (320, 200), "失败不得推进尺寸");
+        assert!(gfx.force_full, "失败后必须安排整窗重绘/重试");
+        assert!(gfx.needs_rebuild(), "核心资源缺失时必须要求重建");
+        let error = unsafe { gfx.resize(320, 200) }.expect_err("同尺寸但核心资源缺失不得返回成功");
+        assert!(error.contains("重建"), "{error}");
+        assert_eq!((gfx.width, gfx.height), (320, 200), "失败不得推进尺寸");
+    }
+}
+
+#[cfg(test)]
 mod pipeline_capacity_tests {
     /// **容量必须在建管线时初始化**（且只在 `Pipeline` 里）。
     ///
@@ -4265,8 +4772,8 @@ mod device_object_lifetime_tests {
     fn rebuild_resets_every_device_owned_field() {
         let src = include_str!("d3d11.rs");
         let start = src
-            .find("pub unsafe fn rebuild(&mut self, hwnd: HWND")
-            .expect("Gfx::rebuild 存在");
+            .find("pub(crate) unsafe fn rebuild_typed(")
+            .expect("Gfx::rebuild_typed 存在");
         let rest = &src[start..];
         let end = rest[1..]
             .find("\n    /// # Safety")
@@ -4301,8 +4808,18 @@ mod device_object_lifetime_tests {
         );
         // 图集要由 CPU 侧数据重建（不是清空了事）。
         assert!(
-            body.contains("self.create_atlas()"),
+            body.contains("Self::build_atlas_for"),
             "rebuild 必须从 CPU 侧图集数据重建纹理，否则整屏缺字"
+        );
+        let atlas_created = body
+            .find("Self::build_atlas_for")
+            .expect("rebuild 必须先构造图集");
+        let first_publish = body
+            .find("self.pipeline = Some(pipeline)")
+            .expect("rebuild 必须发布 pipeline");
+        assert!(
+            atlas_created < first_publish,
+            "所有核心资源（含图集）必须在第一次发布前构造完成"
         );
         assert!(
             body.contains("self.restore_pending_images()"),

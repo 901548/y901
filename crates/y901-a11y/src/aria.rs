@@ -173,7 +173,8 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "combobox" => "combobox",
         "image" => "img",
         "alert" => "alert",
-        "form_field" => "group",
+        "form_field" | "group" => "group",
+        "status" => "status",
         // 未知角色落到 "generic"：ARIA 里没有 "unknown"，generic 是最保守的选择。
         _ => "generic",
     }
@@ -532,6 +533,8 @@ mod tests {
         assert_eq!(aria_role(Role("grid")), "grid");
         assert_eq!(aria_role(Role("column_header")), "columnheader");
         assert_eq!(aria_role(Role::FORM_FIELD), "group");
+        assert_eq!(aria_role(Role::GROUP), "group");
+        assert_eq!(aria_role(Role::STATUS), "status");
     }
 
     #[test]

@@ -22,6 +22,14 @@
 //! 预编辑串，绝不写入 `rows`。提交命令参数为
 //! `{"row": 数据下标, "column": 列下标, "old": 旧值, "new": 新值}`。
 //!
+//! 程序化编辑（[`Table::begin_cell_edit`]、[`Table::set_editing_text`]、
+//! [`Table::commit_cell_edit`] / [`Table::commit_cell_edit_with_command`]、
+//! [`Table::sort_by`] 等）只修改控件自身状态，拿不到 `UiTree`。调用方在返回
+//! `true` 或写回数据后必须按变化类型执行：
+//! - 仅编辑态/选择/像素变化：`tree.invalidate(id)`；
+//! - 排序或行数据变化导致尺寸/顺序变化：`tree.mark_layout_dirty(id)`、
+//!   `tree.request_layout()`，然后再 `tree.invalidate(id)`。
+//!
 //! ## 多选
 //!
 //! `multi_select(true)` 开启后：单击替换选择，`Ctrl+单击` 切换单行，
@@ -75,6 +83,7 @@ use y901_ui::widget::{Dimension, FlexItem};
 use y901_ui::{
     Align, Constraints, Cursor, EventCtx, EventPhase, EventResult, InputKind, Modifiers, Pos, Rect,
     RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 一列的定义。
@@ -267,9 +276,6 @@ const DEFAULT_COL_MIN_W: f32 = 24.0;
 const RESIZE_HIT_SLOP: f32 = 4.0;
 /// 键盘调整列宽时每次的步长（逻辑像素）。
 const RESIZE_KEY_STEP: f32 = 8.0;
-/// 两次单元格点击进入双击判定的最大间隔。
-const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
-
 /// 正在拖拽的列宽边界。
 #[derive(Clone, Copy, Debug)]
 struct ColumnResize {
@@ -284,12 +290,32 @@ struct ColumnResize {
     moved: bool,
 }
 
+/// 一次左键按下的可提交目标。
+///
+/// `MouseUp` 只有在同一手势仍停在同一目标上时才提交，防止从其他控件按下后
+/// 在表格上抬手造成“点击穿透”。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TablePressTarget {
+    Header { column: usize },
+    Row { row: usize, column: Option<usize> },
+}
+
 /// 一次成功提交携带的命令参数。
 struct CommittedEdit {
     row: usize,
     column: usize,
     old: String,
     new: String,
+}
+
+impl CommittedEdit {
+    fn args(&self) -> y901_ui::json::Json {
+        y901_ui::json::Json::obj()
+            .set("row", self.row as i32)
+            .set("column", self.column as i32)
+            .set("old", self.old.clone())
+            .set("new", self.new.clone())
+    }
 }
 
 /// 多列数据表格。
@@ -344,8 +370,16 @@ pub struct Table {
     edit_command: Option<y901_ui::Command>,
     /// 提交前验证编辑缓冲的回调。
     cell_validator: Option<CellValidator>,
+    /// 程序化提交排队、等待下一次事件派发或 `take_pending_commands` 取走的命令。
+    pending_commands: Vec<y901_ui::Command>,
     /// 当前编辑状态；数据下标不随排序/过滤变化。
     edit: Option<TableCellEdit>,
+    /// 最近一帧渲染编辑单元格时算出的插入符锚点。
+    ///
+    /// 事件里的 `Compose` 只能覆盖发送组合串的输入法；微软拼音等 TSF 输入法
+    /// 可能不发送 `WM_IME_COMPOSITION`，平台后端需要从焦点控件持续取锚点。
+    /// 缓存在这里避免在 `Widget::ime_anchor(&self)` 里重复做文本 shaping。
+    last_ime_anchor: Option<Pos>,
     /// 整个控件的矩形（含表头）。
     viewport: Rect,
     /// 行区域矩形（表头之下、滚动条之左）。
@@ -361,6 +395,10 @@ pub struct Table {
     hovered_header: Option<usize>,
     /// 上一次左键点击的可见单元格与时间（双击进入编辑）。
     last_cell_click: Option<(Instant, usize, usize)>,
+    /// 双击同一可见单元格的最大间隔。应用可注入平台鼠标设置。
+    double_click_window: Duration,
+    /// `true` = 应用显式设置过间隔，平台注入值不得覆盖。
+    double_click_window_explicit: bool,
     /// 竖向滚动偏移（像素，作用在行区域上）。
     offset: f32,
     /// 是否显示滚动条（内容高于行区域时）。
@@ -375,6 +413,8 @@ pub struct Table {
     bar_style: Option<crate::style::WidgetStyle>,
     /// 正在拖拽的列边界。
     resize_drag: Option<ColumnResize>,
+    /// 左键按下的表头/行目标；`MouseUp` 必须命中同一目标才提交。
+    pressed: Option<TablePressTarget>,
     /// 最近一次安排时可见的整行数（PageUp/PageDown 用）。
     page_rows: usize,
 }
@@ -411,8 +451,7 @@ impl Table {
             None
         };
         let display = display?;
-        self.visible_range()
-            .contains(&display)
+        (self.visible_range().contains(&display) && self.display_row_intersects_inner(display))
             .then_some((display, col))
     }
 
@@ -461,7 +500,9 @@ impl Table {
             editable: false,
             edit_command: None,
             cell_validator: None,
+            pending_commands: Vec::new(),
             edit: None,
+            last_ime_anchor: None,
             viewport: Rect::ZERO,
             inner: Rect::ZERO,
             item: FlexItem::default(),
@@ -470,6 +511,8 @@ impl Table {
             hovered_row: None,
             hovered_header: None,
             last_cell_click: None,
+            double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
+            double_click_window_explicit: false,
             offset: 0.0,
             show_bar: false,
             bar_rect: Rect::ZERO,
@@ -479,6 +522,7 @@ impl Table {
             bar_dragging: false,
             bar_style: None,
             resize_drag: None,
+            pressed: None,
             page_rows: 1,
         }
     }
@@ -500,6 +544,7 @@ impl Table {
         self.order_dirty = true;
         self.selected = self.selected.filter(|i| *i < self.rows.len());
         self.anchor = self.anchor.filter(|i| *i < self.rows.len());
+        self.invalidate_ime_anchor();
         self
     }
 
@@ -524,6 +569,7 @@ impl Table {
         self.selection.retain(|row| *row < self.rows.len());
         self.anchor = self.anchor.filter(|row| *row < self.rows.len());
         self.normalize_selection();
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -656,6 +702,7 @@ impl Table {
             self.selection = self.selected.into_iter().collect();
             self.anchor = self.selected;
         }
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -771,6 +818,22 @@ impl Table {
         self.editable
     }
 
+    /// 设置双击进入编辑的最大间隔。
+    ///
+    /// 未调用本方法时，控件跟随 `UiTree::set_double_click_window` 注入的平台值；
+    /// 平台未提供时使用 400ms 兜底。调用本方法后，该值优先于平台值。
+    /// `Duration::ZERO` 等价于禁用双击进入编辑。
+    pub fn double_click_window(mut self, window: Duration) -> Self {
+        self.double_click_window = window;
+        self.double_click_window_explicit = true;
+        self
+    }
+
+    /// 当前双击判定间隔。
+    pub fn get_double_click_window(&self) -> Duration {
+        self.double_click_window
+    }
+
     /// 单元格提交成功后发出的命令。
     ///
     /// 参数为 `{"row": 数据下标, "column": 列下标, "old": 旧值, "new": 新值}`。
@@ -817,6 +880,9 @@ impl Table {
             .unwrap_or_default();
         self.active_col = column;
         let _ = self.select(Some(row));
+        self.last_cell_click = None;
+        // 编辑目标已变化；旧单元格的渲染缓存不能先于下一帧新锚点被读取。
+        self.last_ime_anchor = None;
         self.edit = Some(TableCellEdit {
             row,
             column,
@@ -836,9 +902,31 @@ impl Table {
         self.try_commit_cell_edit().is_some()
     }
 
+    /// 程序化提交，并把配置好的 [`Table::edit_command`] 放进待发送队列。
+    ///
+    /// 下一次事件派发会自动发出队列中的命令；不在事件循环里的应用也可以调用
+    /// [`Table::take_pending_commands`] 立即取走并交给自己的命令分发器。
+    /// 与 [`Table::commit_cell_edit`] 相同，验证失败时不写回、不发命令。
+    pub fn commit_cell_edit_with_command(&mut self) -> bool {
+        let Some(committed) = self.try_commit_cell_edit() else {
+            return false;
+        };
+        if let Some(command) = self.edit_command.as_ref() {
+            self.pending_commands
+                .push(crate::command_with_args(command, committed.args()));
+        }
+        true
+    }
+
+    /// 取走程序化提交排队的命令。
+    pub fn take_pending_commands(&mut self) -> Vec<y901_ui::Command> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
     /// 取消当前编辑并丢弃缓冲；没有编辑时无副作用。
     pub fn cancel_cell_edit(&mut self) {
         self.edit = None;
+        self.last_cell_click = None;
     }
 
     /// 当前是否处于单元格编辑态。
@@ -859,6 +947,22 @@ impl Table {
     /// 当前编辑光标（UTF-8 字节偏移）；不在编辑态时返回 `None`。
     pub fn editing_cursor(&self) -> Option<usize> {
         self.edit.as_ref().map(|edit| edit.cursor)
+    }
+
+    /// 直接替换编辑缓冲（不含 IME 预编辑串），光标移到末尾并清除旧错误。
+    ///
+    /// 返回 `false` 表示当前不在编辑态。用于应用侧编辑器、测试或从外部数据源
+    /// 程序化填充单元格。
+    pub fn set_editing_text(&mut self, text: impl Into<String>) -> bool {
+        let Some(edit) = self.edit.as_mut() else {
+            return false;
+        };
+        edit.text = text.into();
+        edit.cursor = edit.text.len();
+        edit.preedit.clear();
+        edit.error = None;
+        self.invalidate_ime_anchor();
+        true
     }
 
     /// 当前 IME 预编辑串；不在编辑态时返回 `None`。
@@ -888,6 +992,7 @@ impl Table {
         self.sort_keys = next;
         self.order_dirty = true;
         self.offset = 0.0;
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -922,6 +1027,9 @@ impl Table {
             self.offset = 0.0;
             changed = true;
         }
+        if changed {
+            self.invalidate_ime_anchor();
+        }
         changed
     }
 
@@ -951,6 +1059,7 @@ impl Table {
         self.sort_keys = next;
         self.order_dirty = true;
         self.offset = 0.0;
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -1182,6 +1291,15 @@ impl Table {
         )
     }
 
+    /// 行矩形是否在真实行区域内占有正面积。
+    ///
+    /// `visible_range()` 会多取一行作为 overscan；渲染会按矩形再过滤。无障碍
+    /// 导出和活动格判定也必须使用同一几何标准，否则会暴露完全位于视口外的行。
+    fn display_row_intersects_inner(&self, display: usize) -> bool {
+        let rect = self.display_row_rect(display);
+        rect.bottom() > self.inner.y && rect.y < self.inner.bottom()
+    }
+
     /// 解析合成单元格 id（`<id>#r<display>c<column>`）。
     fn virtual_cell(&self, target: &str) -> Option<(usize, usize)> {
         let rest = target.strip_prefix(self.id.as_str())?.strip_prefix("#r")?;
@@ -1369,6 +1487,7 @@ impl Table {
         if changed {
             self.column_widths[drag.boundary] = Some(left);
             self.column_widths[drag.boundary + 1] = Some(right);
+            self.invalidate_ime_anchor();
         }
         changed
     }
@@ -1386,6 +1505,18 @@ impl Table {
         self.order.get(display).copied()
     }
 
+    /// 左键落点对应的可提交目标。
+    fn press_target_at(&self, pos: Pos) -> Option<TablePressTarget> {
+        if let Some(column) = self.header_at(pos) {
+            return Some(TablePressTarget::Header { column });
+        }
+        let row = self.row_at(pos)?;
+        Some(TablePressTarget::Row {
+            row,
+            column: self.column_at(pos),
+        })
+    }
+
     /// 命中测试：返回点击位置对应的列下标（不含表头与滚动条）。
     fn column_at(&self, pos: Pos) -> Option<usize> {
         if !self.inner.contains(pos) {
@@ -1396,8 +1527,63 @@ impl Table {
             .position(|(x, w)| pos.x >= *x && pos.x < *x + *w)
     }
 
+    /// 提交一次已验证落在同一单元格上的左键点击。
+    fn commit_row_pointer_click(
+        &mut self,
+        ctx: &mut EventCtx,
+        idx: usize,
+        column: Option<usize>,
+        modifiers: Modifiers,
+    ) -> EventResult {
+        // 编辑态点击另一格时先提交当前格。验证失败则保持旧格的编辑态/选择，
+        // 不把键盘焦点视觉上移走后再把后续输入写回旧格。
+        let switching_cell = self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.row != idx || column != Some(edit.column));
+        if switching_cell && self.commit_cell_edit_with_ctx(ctx).is_none() {
+            return EventResult::Redraw;
+        }
+        let active_changed = column.is_some_and(|column| column != self.active_col);
+        if let Some(column) = column {
+            self.active_col = column;
+        }
+        let double_click = if let Some(column) = column {
+            let now = Instant::now();
+            let is_double = self.last_cell_click.is_some_and(|(at, row, col)| {
+                row == idx
+                    && col == column
+                    && !self.double_click_window.is_zero()
+                    && now.duration_since(at) <= self.double_click_window
+            });
+            self.last_cell_click = Some((now, idx, column));
+            is_double
+        } else {
+            false
+        };
+        let changed = self.apply_pointer_selection(idx, modifiers);
+        let editing = double_click
+            && self.editable
+            && self.edit.is_none()
+            && column.is_some_and(|column| self.begin_cell_edit(idx, column));
+        self.emit_select(ctx, idx);
+        if changed || active_changed || editing {
+            EventResult::Redraw
+        } else {
+            EventResult::Handled
+        }
+    }
+
+    /// 未显式覆盖时，从平台事件上下文同步双击间隔。
+    fn sync_double_click_window(&mut self, ctx: &EventCtx) {
+        if !self.double_click_window_explicit {
+            self.double_click_window = ctx.double_click_window();
+        }
+    }
+
     /// 重建显示顺序（排序 + 稳定比较）。
     fn rebuild_order(&mut self) {
+        self.invalidate_ime_anchor();
         let n = self.rows.len();
         let mut order = std::mem::take(&mut self.order);
         order.clear();
@@ -1448,7 +1634,17 @@ impl Table {
             return false;
         }
         self.offset = v;
+        self.invalidate_ime_anchor();
         true
+    }
+
+    /// 使上一帧缓存的 IME 锚点失效。
+    ///
+    /// `Widget::ime_anchor(&self)` 不能重新 shaping，只能返回最后一次 render 的
+    /// 结果。任何会影响单元格坐标的状态变化都必须先清掉它，否则候选窗会在下一帧
+    /// 前继续钉在旧光标处。
+    fn invalidate_ime_anchor(&mut self) {
+        self.last_ime_anchor = None;
     }
 
     /// 全部可见的掩码归一化为 `None`，避免“名义上过滤、实际全显示”的状态
@@ -1473,6 +1669,7 @@ impl Table {
         };
         self.order_dirty = true;
         self.offset = 0.0;
+        self.invalidate_ime_anchor();
         if self.selected.is_some_and(|row| !self.row_visible(row)) {
             self.selected = None;
         }
@@ -1667,6 +1864,7 @@ impl Table {
         }
         self.order_dirty = true;
         self.offset = 0.0;
+        self.invalidate_ime_anchor();
     }
 
     fn emit_select(&self, ctx: &mut EventCtx, data_index: usize) {
@@ -1752,6 +1950,7 @@ impl Table {
         edit.cursor += text.len();
         edit.preedit.clear();
         edit.error = None;
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -1771,6 +1970,7 @@ impl Table {
         edit.cursor = prev;
         edit.preedit.clear();
         edit.error = None;
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -1789,6 +1989,7 @@ impl Table {
         edit.text.replace_range(edit.cursor..next, "");
         edit.preedit.clear();
         edit.error = None;
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -1816,6 +2017,7 @@ impl Table {
             return false;
         }
         edit.cursor = next;
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -1827,6 +2029,7 @@ impl Table {
             return false;
         }
         edit.preedit = text;
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -1868,29 +2071,28 @@ impl Table {
 
     fn commit_cell_edit_with_ctx(&mut self, ctx: &mut EventCtx) -> Option<CommittedEdit> {
         let committed = self.try_commit_cell_edit()?;
+        ctx.clear_ime_candidate();
         if let Some(command) = self.edit_command.as_ref() {
-            let args = y901_ui::json::Json::obj()
-                .set("row", committed.row as i32)
-                .set("column", committed.column as i32)
-                .set("old", committed.old.clone())
-                .set("new", committed.new.clone());
-            ctx.emit_command(crate::command_with_args(command, args));
+            ctx.emit_command(crate::command_with_args(command, committed.args()));
         }
         Some(committed)
     }
 
-    fn move_after_commit(&mut self, row: usize, column: usize, forward: bool) -> bool {
+    fn move_after_commit(
+        &mut self,
+        row: usize,
+        column: usize,
+        forward: bool,
+    ) -> Option<(usize, usize)> {
         let ncols = self.columns.len();
         if ncols == 0 || self.visible_count == 0 {
-            return false;
+            return None;
         }
         self.ensure_order();
-        let Some(display) = self.display_of(row) else {
-            return false;
-        };
+        let display = self.display_of(row)?;
         let total = self.visible_count.saturating_mul(ncols);
         if total == 0 {
-            return false;
+            return None;
         }
         let current = display.saturating_mul(ncols).saturating_add(column);
         let next = if forward {
@@ -1899,16 +2101,14 @@ impl Table {
             current.saturating_sub(1)
         };
         if next == current {
-            return false;
+            return None;
         }
         let next_display = next / ncols;
         let next_column = next % ncols;
-        let Some(&next_row) = self.order.get(next_display) else {
-            return false;
-        };
+        let next_row = *self.order.get(next_display)?;
         self.active_col = next_column;
         self.select(Some(next_row));
-        true
+        Some((next_row, next_column))
     }
 
     fn handle_edit_key(
@@ -1922,6 +2122,7 @@ impl Table {
         if repeat && !key.is_repeatable() {
             return EventResult::Handled;
         }
+        ctx.clear_ime_candidate();
         match key {
             Key::Enter => {
                 if self.commit_cell_edit_with_ctx(ctx).is_some() {
@@ -1935,7 +2136,11 @@ impl Table {
                     return EventResult::Handled;
                 };
                 if self.commit_cell_edit_with_ctx(ctx).is_some() {
-                    self.move_after_commit(row, column, !modifiers.shift);
+                    if let Some((row, column)) =
+                        self.move_after_commit(row, column, !modifiers.shift)
+                    {
+                        let _ = self.begin_cell_edit(row, column);
+                    }
                     EventResult::Relayout
                 } else {
                     EventResult::Redraw
@@ -1976,18 +2181,6 @@ impl Table {
             _ => EventResult::Handled,
         }
     }
-
-    fn edit_cell_rect(&mut self) -> Option<Rect> {
-        let (row, column) = self.editing_cell()?;
-        self.ensure_order();
-        let display = self.display_of(row)?;
-        if !self.visible_range().contains(&display) {
-            return None;
-        }
-        let (x, width) = *self.column_layout().get(column)?;
-        let row_rect = self.display_row_rect(display);
-        Some(Rect::new(x, row_rect.y, width, row_rect.h))
-    }
 }
 
 impl Widget for Table {
@@ -2026,6 +2219,9 @@ impl Widget for Table {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
+        if self.scale != m.scale() {
+            self.invalidate_ime_anchor();
+        }
         self.scale = m.scale();
         self.ensure_order();
         // **小表按内容高度、大表按可用高度**：这样 v0.2.x 的"表格自然撑开"
@@ -2042,6 +2238,7 @@ impl Widget for Table {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.ensure_order();
+        self.invalidate_ime_anchor();
         self.viewport = rect;
         let header_h = HEADER_H * self.scale;
         let rows_h = (rect.h - header_h).max(0.0);
@@ -2091,16 +2288,25 @@ impl Widget for Table {
     fn pointer_capture_lost(&mut self) {
         self.bar_dragging = false;
         self.resize_drag = None;
+        self.pressed = None;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
+        self.sync_double_click_window(ctx);
+        for command in std::mem::take(&mut self.pending_commands) {
+            ctx.emit_command(command);
+        }
         self.ensure_order();
         // 顺序即优先级：滚动条 → 列宽边界 → 表头 → 行。
         match event {
-            UiEvent::MouseDown { pos, .. } if self.bar_visible && self.bar_rect.contains(*pos) => {
+            UiEvent::MouseDown { pos, button, .. }
+                if self.bar_visible
+                    && self.bar_rect.contains(*pos)
+                    && *button == y901_ui::MouseButton::Left =>
+            {
                 ctx.set_pointer_capture(self.id.clone());
                 self.bar_dragging = true;
                 let ratio = self.bar_ratio_at(pos.y) - self.bar_thumb_ratio * 0.5;
@@ -2111,25 +2317,33 @@ impl Widget for Table {
                 }
             }
             UiEvent::MouseDown { pos, button, .. } if *button == y901_ui::MouseButton::Left => {
-                let Some(boundary) = self.resize_boundary_at(*pos) else {
+                if let Some(boundary) = self.resize_boundary_at(*pos) {
+                    let cols = self.column_layout();
+                    let Some((_, left_px)) = cols.get(boundary).copied() else {
+                        return EventResult::Ignored;
+                    };
+                    let Some((_, right_px)) = cols.get(boundary + 1).copied() else {
+                        return EventResult::Ignored;
+                    };
+                    let scale = self.scale.max(f32::EPSILON);
+                    self.pressed = None;
+                    self.resize_drag = Some(ColumnResize {
+                        boundary,
+                        start_x: pos.x,
+                        left_width: left_px / scale,
+                        right_width: right_px / scale,
+                        moved: false,
+                    });
+                    ctx.set_pointer_capture(self.id.clone());
+                    return EventResult::Handled;
+                }
+                let Some(target) = self.press_target_at(*pos) else {
+                    self.pressed = None;
                     return EventResult::Ignored;
                 };
-                let cols = self.column_layout();
-                let Some((_, left_px)) = cols.get(boundary).copied() else {
-                    return EventResult::Ignored;
-                };
-                let Some((_, right_px)) = cols.get(boundary + 1).copied() else {
-                    return EventResult::Ignored;
-                };
-                let scale = self.scale.max(f32::EPSILON);
-                self.resize_drag = Some(ColumnResize {
-                    boundary,
-                    start_x: pos.x,
-                    left_width: left_px / scale,
-                    right_width: right_px / scale,
-                    moved: false,
-                });
+                ctx.request_focus(self.id.clone());
                 ctx.set_pointer_capture(self.id.clone());
+                self.pressed = Some(target);
                 EventResult::Handled
             }
             UiEvent::MouseMove { pos } if self.resize_drag.is_some() => {
@@ -2192,43 +2406,30 @@ impl Widget for Table {
                 pos,
                 button,
                 modifiers,
-            } if *button == y901_ui::MouseButton::Left => {
-                if let Some(column) = self.header_at(*pos) {
-                    self.cycle_sort(column, self.multi_sort);
-                    self.emit_sort(ctx);
-                    return EventResult::Relayout;
+            } if self.pressed.is_some() => {
+                let press = self.pressed.take().expect("pressed 已在守卫中检查");
+                ctx.release_pointer_capture();
+                if *button != y901_ui::MouseButton::Left {
+                    return EventResult::Handled;
                 }
-                if let Some(idx) = self.row_at(*pos) {
-                    let column = self.column_at(*pos);
-                    let active_changed = column.is_some_and(|column| column != self.active_col);
-                    if let Some(column) = column {
-                        self.active_col = column;
+                match press {
+                    TablePressTarget::Header { column } => {
+                        if self.header_at(*pos) == Some(column) {
+                            self.cycle_sort(column, self.multi_sort);
+                            self.emit_sort(ctx);
+                            EventResult::Relayout
+                        } else {
+                            EventResult::Handled
+                        }
                     }
-                    let double_click = if let Some(column) = column {
-                        let now = Instant::now();
-                        let is_double = self.last_cell_click.is_some_and(|(at, row, col)| {
-                            row == idx
-                                && col == column
-                                && now.duration_since(at) <= DOUBLE_CLICK_WINDOW
-                        });
-                        self.last_cell_click = Some((now, idx, column));
-                        is_double
-                    } else {
-                        false
-                    };
-                    let changed = self.apply_pointer_selection(idx, *modifiers);
-                    let editing = double_click
-                        && self.editable
-                        && self.edit.is_none()
-                        && column.is_some_and(|column| self.begin_cell_edit(idx, column));
-                    self.emit_select(ctx, idx);
-                    return if changed || active_changed || editing {
-                        EventResult::Redraw
-                    } else {
-                        EventResult::Handled
-                    };
+                    TablePressTarget::Row { row, column } => {
+                        if self.row_at(*pos) == Some(row) && self.column_at(*pos) == column {
+                            self.commit_row_pointer_click(ctx, row, column, *modifiers)
+                        } else {
+                            EventResult::Handled
+                        }
+                    }
                 }
-                EventResult::Handled
             }
             UiEvent::Wheel { pos, delta, .. } => {
                 if !self.viewport.contains(*pos) {
@@ -2251,6 +2452,7 @@ impl Widget for Table {
                 }
                 if self.edit.is_some() {
                     return if self.insert_edit_text(text) {
+                        ctx.clear_ime_candidate();
                         EventResult::Redraw
                     } else {
                         EventResult::Handled
@@ -2264,30 +2466,40 @@ impl Widget for Table {
                     return EventResult::Ignored;
                 }
                 self.insert_edit_text(text);
+                ctx.clear_ime_candidate();
                 EventResult::Redraw
             }
             UiEvent::Compose(text) => {
                 if self.edit.is_none() {
                     return EventResult::Ignored;
                 }
+                let anchor = self.last_ime_anchor;
                 if !self.set_edit_preedit(text.clone()) {
                     return EventResult::Handled;
                 }
-                if let Some(rect) = self.edit_cell_rect() {
-                    ctx.set_ime_candidate(Pos::new(rect.x, rect.bottom()));
+                if let Some(anchor) = anchor {
+                    // 只使用上一帧渲染确认过的正确插入符坐标；没有缓存时让
+                    // `focused_ime_anchor()` 在本帧 render 后接管，避免候选窗
+                    // 先跳到单元格左边缘再回跳。
+                    ctx.set_ime_candidate(anchor);
                 }
                 EventResult::Redraw
             }
-            UiEvent::Focus(false)
-                if self
+            UiEvent::Focus(false) if self.edit.is_some() => {
+                let had_preedit = self
                     .edit
                     .as_ref()
-                    .is_some_and(|edit| !edit.preedit.is_empty()) =>
-            {
+                    .is_some_and(|edit| !edit.preedit.is_empty());
                 if let Some(edit) = self.edit.as_mut() {
                     edit.preedit.clear();
                 }
-                EventResult::Redraw
+                self.invalidate_ime_anchor();
+                ctx.clear_ime_candidate();
+                if had_preedit {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 use y901_ui::Key;
@@ -2474,8 +2686,10 @@ impl Widget for Table {
                 }
             }
             UiEvent::Action { name, args } if name == "sort" => {
-                let col = args.get("column").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if col < 0.0 || col as usize >= self.columns.len() {
+                let Some(col) = crate::action_arg_integer(args, "column") else {
+                    return EventResult::Ignored;
+                };
+                if col >= self.columns.len() {
                     return EventResult::Ignored;
                 }
                 let desc = args
@@ -2488,28 +2702,28 @@ impl Widget for Table {
                 } else {
                     SortOrder::Ascending
                 };
-                if self.sort_by(col as usize, order) {
+                if self.sort_by(col, order) {
                     EventResult::Relayout
                 } else {
                     EventResult::Handled
                 }
             }
             UiEvent::Action { name, args } if name == "select_row" => {
-                let row = args.get("row").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if row < 0.0 || !self.row_visible(row as usize) {
+                let Some(row) = crate::action_arg_integer(args, "row") else {
+                    return EventResult::Ignored;
+                };
+                if !self.row_visible(row) {
                     return EventResult::Ignored;
                 }
-                let row = row as usize;
                 self.select(Some(row));
                 self.emit_select(ctx, row);
                 EventResult::Relayout
             }
             UiEvent::Action { name, args } if name == "sort_column" => {
-                let col = args.get("column").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if col < 0.0
-                    || col as usize >= self.columns.len()
-                    || !self.columns[col as usize].sortable
-                {
+                let Some(col) = crate::action_arg_integer(args, "column") else {
+                    return EventResult::Ignored;
+                };
+                if col >= self.columns.len() || !self.columns[col].sortable {
                     return EventResult::Ignored;
                 }
                 if self.selected.is_none() && self.visible_count > 0 {
@@ -2517,29 +2731,27 @@ impl Widget for Table {
                         let _ = self.select(Some(first));
                     }
                 }
-                self.active_col = col as usize;
+                self.active_col = col;
                 let additive = args
                     .get("additive")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(self.multi_sort);
-                self.cycle_sort(col as usize, additive);
+                self.cycle_sort(col, additive);
                 self.emit_sort(ctx);
                 EventResult::Relayout
             }
             UiEvent::Action { name, args } if name == "select_cell" => {
-                let row = args.get("row").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                let col = args.get("column").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if row < 0.0
-                    || row as usize >= self.rows.len()
-                    || !self.row_visible(row as usize)
-                    || col < 0.0
-                    || col as usize >= self.columns.len()
-                {
+                let Some(row) = crate::action_arg_integer(args, "row") else {
+                    return EventResult::Ignored;
+                };
+                let Some(col) = crate::action_arg_integer(args, "column") else {
+                    return EventResult::Ignored;
+                };
+                if row >= self.rows.len() || !self.row_visible(row) || col >= self.columns.len() {
                     return EventResult::Ignored;
                 }
-                let row = row as usize;
                 self.select(Some(row));
-                self.active_col = col as usize;
+                self.active_col = col;
                 self.emit_select(ctx, row);
                 EventResult::Relayout
             }
@@ -2553,7 +2765,7 @@ impl Widget for Table {
     /// 每次 a11y 推送变成 O(总行数)，而读屏器此刻能触及的也只是可见的那几十行。
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
         use y901_ui::{Role, Semantics};
-        if self.columns.is_empty() || self.rows.is_empty() || self.inner.h <= 0.0 {
+        if self.columns.is_empty() || self.inner.h <= 0.0 {
             return Vec::new();
         }
         let cols = self.column_layout();
@@ -2579,16 +2791,19 @@ impl Widget for Table {
                         SortOrder::Descending => "descending",
                     })
                     .unwrap_or("none");
+                let mut sem = Semantics::default()
+                    .exposed(true)
+                    .label(title)
+                    .state("sort", sort_state);
+                if self.columns.get(ci).is_some_and(|column| column.sortable) {
+                    sem = sem.action("sort_column");
+                }
                 heads.push(y901_ui::NodeInfo {
                     id: format!("{}#hc{}", self.id, ci),
                     role: Role::COLUMN_HEADER,
                     rect: y901_ui::Rect::new(*cx, hy, *cw, hh),
                     focused: false,
-                    semantics: Semantics::default()
-                        .exposed(true)
-                        .label(title)
-                        .state("sort", sort_state)
-                        .action("sort_column"),
+                    semantics: sem,
                     active_descendant: None,
                     children: Vec::new(),
                 });
@@ -2611,6 +2826,9 @@ impl Widget for Table {
                 continue;
             };
             let rrect = self.display_row_rect(display);
+            if !self.display_row_intersects_inner(display) {
+                continue;
+            }
             let mut cells = Vec::with_capacity(cols.len());
             for (ci, (cx, cw)) in cols.iter().enumerate() {
                 let text = row.get(ci).cloned().unwrap_or_default();
@@ -2711,6 +2929,7 @@ impl Widget for Table {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         if self.viewport.w <= 0.0 || self.viewport.h <= 0.0 {
+            self.last_ime_anchor = None;
             return;
         }
         self.ensure_order();
@@ -2740,6 +2959,7 @@ impl Widget for Table {
         ctx.fill_rect(self.inner, row_bg);
         let cols = self.column_layout();
         let range = self.visible_range();
+        let mut rendered_ime_anchor = None;
         for display in range {
             let Some(&data) = self.order.get(display) else {
                 continue;
@@ -2769,7 +2989,9 @@ impl Widget for Table {
                         .as_ref()
                         .filter(|edit| edit.row == data && edit.column == i)
                     {
-                        draw_editing_cell(ctx, col, edit, x, row_rect.y, w, row_rect.h, self.scale);
+                        rendered_ime_anchor = Some(draw_editing_cell(
+                            ctx, col, edit, x, row_rect.y, w, row_rect.h, self.scale,
+                        ));
                     } else {
                         let text = cells.get(i).map(String::as_str).unwrap_or("");
                         draw_cell(
@@ -2779,6 +3001,7 @@ impl Widget for Table {
                 }
             }
         }
+        self.last_ime_anchor = rendered_ime_anchor;
 
         // ---- 表头（固定）
         let header = self.header_rect();
@@ -2789,12 +3012,17 @@ impl Widget for Table {
             let Some((x, w)) = cols.get(i).copied() else {
                 break;
             };
+            if w <= 0.0 || header.h <= 0.0 {
+                continue;
+            }
             let sort_rank = self.sort_keys.iter().position(|(column, _)| *column == i);
             let style = if sort_rank.is_some() {
                 &active_style
             } else {
                 &header_style
             };
+            let cell = Rect::new(x, header.y, w, header.h);
+            ctx.push_clip(cell);
             // 标题只画文字；**排序指示用几何三角**画在文字右侧。
             // （以前是把 `▲/▼` 拼进标题字符串 —— 字体缺字时标记静默消失，排序状态就看不出来了。）
             let label = col.title.clone();
@@ -2826,6 +3054,7 @@ impl Widget for Table {
             }
             // 表头底部分隔线（1px，固定 DPI 缩放后仍为 1 物理像素附近）
             ctx.fill_rect(Rect::new(x, header.bottom() - 1.0, w, 1.0), sep);
+            ctx.pop_clip();
         }
 
         ctx.pop_clip();
@@ -2917,6 +3146,11 @@ impl Widget for Table {
         }
         s
     }
+
+    fn ime_anchor(&self) -> Option<Pos> {
+        self.edit.as_ref()?;
+        self.last_ime_anchor
+    }
 }
 
 /// 单元格比较：两侧都是数字时比数值，否则比小写字典序。
@@ -2940,9 +3174,11 @@ fn draw_cell(
     style: &TextStyle,
     scale: f32,
 ) {
-    if text.is_empty() {
+    if text.is_empty() || w <= 0.0 || h <= 0.0 {
         return;
     }
+    let cell = Rect::new(x, y, w, h);
+    ctx.push_clip(cell);
     let tw = ctx.measure_text(text, style).w;
     let tx = match col.align {
         Align::Center => x + (w - tw) * 0.5,
@@ -2951,6 +3187,7 @@ fn draw_cell(
     };
     let ty = y + (h - ctx.line_height(style)) * 0.5;
     ctx.draw_text(Pos::new(tx, ty), text, style);
+    ctx.pop_clip();
 }
 
 /// 画编辑单元格：缓冲、IME 预编辑、光标、焦点/错误描边与错误文字。
@@ -2964,7 +3201,7 @@ fn draw_editing_cell(
     w: f32,
     h: f32,
     scale: f32,
-) {
+) -> Pos {
     let (background, border, caret, error_color, text_color, muted) = {
         let theme = ctx.theme();
         (
@@ -2986,13 +3223,49 @@ fn draw_editing_cell(
     let text_style = TextStyle::fg(text_color);
     let preedit_style = TextStyle::fg(muted);
     let error_style = TextStyle::fg(error_color);
+    let error_line_height = ctx.line_height(&error_style);
+    let error_view = edit.error.as_deref().and_then(|error| {
+        if error.is_empty() {
+            return None;
+        }
+        let error_width = ctx.measure_text(error, &error_style).w;
+        let available = (w - CELL_PAD * scale * 2.0).max(0.0);
+        // 宽列也要给编辑缓冲留出独立的一行；行高不够时统一退化为 `!`，
+        // 完整说明仍由 `edit_error()` / 语义描述提供。
+        let show_full = error_width <= available && h >= error_line_height * 2.0;
+        let label = if show_full { error } else { "!" };
+        let label_width = if show_full {
+            error_width
+        } else {
+            ctx.measure_text(label, &error_style).w
+        };
+        Some((label, label_width, show_full))
+    });
+    let badge_reserve = error_view
+        .as_ref()
+        .filter(|(_, _, show_full)| !show_full)
+        .map(|(_, width, _)| width + CELL_PAD * scale)
+        .unwrap_or(0.0);
+    let text_area = Rect::new(x, y, (w - badge_reserve).max(0.0), h);
+    if badge_reserve > 0.0 {
+        ctx.push_clip(text_area);
+    }
     let display_width = ctx.measure_text(&display, &text_style).w;
     let text_x = match col.align {
-        Align::Center => x + (w - display_width) * 0.5,
-        Align::End => x + w - CELL_PAD * scale - display_width,
+        Align::Center => x + (text_area.w - display_width) * 0.5,
+        Align::End => text_area.right() - CELL_PAD * scale - display_width,
         _ => x + CELL_PAD * scale,
     };
-    let text_y = y + (h - ctx.line_height(&text_style)) * 0.5;
+    let text_line_height = ctx.line_height(&text_style);
+    let text_y = if error_view
+        .as_ref()
+        .is_some_and(|(_, _, show_full)| *show_full)
+    {
+        let text_area_height = (h - error_line_height).max(0.0);
+        y + (text_area_height - text_line_height).max(0.0) * 0.5
+    } else {
+        y + (h - text_line_height) * 0.5
+    };
     let before_width = ctx.measure_text(before, &text_style).w;
     let preedit_width = ctx.measure_text(&edit.preedit, &preedit_style).w;
     ctx.draw_text(Pos::new(text_x, text_y), before, &text_style);
@@ -3010,6 +3283,7 @@ fn draw_editing_cell(
     );
 
     let caret_x = text_x + before_width;
+    let caret_bottom = y + h;
     ctx.fill_rect(
         Rect::new(
             caret_x,
@@ -3019,18 +3293,19 @@ fn draw_editing_cell(
         ),
         caret,
     );
-    if let Some(error) = edit.error.as_deref() {
+    if badge_reserve > 0.0 {
+        ctx.pop_clip();
+    }
+    if let Some((label, label_width, _)) = error_view {
         ctx.stroke_rect(cell, error_color, 1.0);
-        if !error.is_empty() {
-            let error_width = ctx.measure_text(error, &error_style).w;
-            let error_x = (cell.right() - CELL_PAD * scale - error_width).max(cell.x);
-            let error_y = cell.bottom() - ctx.line_height(&error_style);
-            ctx.draw_text(Pos::new(error_x, error_y), error, &error_style);
-        }
+        let error_x = (cell.right() - CELL_PAD * scale - label_width).max(cell.x);
+        let error_y = cell.bottom() - error_line_height;
+        ctx.draw_text(Pos::new(error_x, error_y), label, &error_style);
     } else {
         ctx.stroke_rect(cell, border, 1.0);
     }
     ctx.pop_clip();
+    Pos::new(caret_x, caret_bottom)
 }
 
 #[cfg(test)]
@@ -3057,6 +3332,7 @@ mod tests {
         fills: Vec<Rect>,
         strokes: Vec<Rect>,
         texts: Vec<String>,
+        text_origins: Vec<Pos>,
         text_clips: Vec<Option<Rect>>,
         clip_stack: Vec<Rect>,
     }
@@ -3083,8 +3359,9 @@ mod tests {
         fn stroke_rect(&mut self, rect: Rect, _color: Color, _width: f32) {
             self.strokes.push(rect);
         }
-        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
             self.texts.push(text.to_string());
+            self.text_origins.push(origin);
             self.text_clips.push(self.clip_stack.last().copied());
             0.0
         }
@@ -3179,10 +3456,19 @@ mod tests {
         );
 
         let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+        let click = Pos::new(x, row1.y + row1.h * 0.5);
+        t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: click,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
         t.event(
             &mut ctx,
             &UiEvent::MouseUp {
-                pos: Pos::new(x, row1.y + row1.h * 0.5),
+                pos: click,
                 button: y901_ui::MouseButton::Left,
                 modifiers: Default::default(),
             },
@@ -3313,16 +3599,7 @@ mod tests {
             .row(vec!["y".into(), "2".into()]);
         arrange(&mut t, 200.0, 120.0);
         let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
-        let click = |t: &mut Table, ctx: &mut EventCtx, x: f32| {
-            t.event(
-                ctx,
-                &UiEvent::MouseUp {
-                    pos: Pos::new(x, 10.0),
-                    button: y901_ui::MouseButton::Left,
-                    modifiers: Default::default(),
-                },
-            )
-        };
+        let click = |t: &mut Table, ctx: &mut EventCtx, x: f32| click_header(t, ctx, x);
 
         click(&mut t, &mut ctx, 50.0);
         assert_eq!(t.sort_keys(), &[(0, SortOrder::Ascending)]);
@@ -3356,14 +3633,7 @@ mod tests {
         arrange(&mut t, 200.0, 120.0);
         let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
         for x in [50.0, 150.0] {
-            t.event(
-                &mut ctx,
-                &UiEvent::MouseUp {
-                    pos: Pos::new(x, 10.0),
-                    button: y901_ui::MouseButton::Left,
-                    modifiers: Default::default(),
-                },
-            );
+            click_header(&mut t, &mut ctx, x);
         }
         let Some(y901_ui::Command::App { name, args }) = ctx.commands.last() else {
             panic!("多键排序必须发出 sort_command");
@@ -3659,14 +3929,7 @@ mod tests {
             Some(0)
         );
         let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
-        t.event(
-            &mut ctx,
-            &UiEvent::MouseUp {
-                pos: Pos::new(header.x + 5.0, header.y + 5.0),
-                button: y901_ui::MouseButton::Left,
-                modifiers: Default::default(),
-            },
-        );
+        click_header(&mut t, &mut ctx, header.x + 5.0);
         assert_eq!(t.sort_state(), Some((0, SortOrder::Ascending)));
         assert_eq!(names(&mut t), vec!["a", "b"]);
     }
@@ -4014,12 +4277,49 @@ mod tests {
         modifiers: Modifiers,
     ) -> EventResult {
         let row = t.display_row_rect(display);
+        let pos = Pos::new(row.x + 4.0, row.y + row.h * 0.5);
+        let down = t.event(
+            ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                modifiers,
+            },
+        );
+        assert!(
+            down.is_handled(),
+            "行内左键按下必须建立可提交手势：{down:?}"
+        );
         t.event(
             ctx,
             &UiEvent::MouseUp {
-                pos: Pos::new(row.x + 4.0, row.y + row.h * 0.5),
+                pos,
                 button: y901_ui::MouseButton::Left,
                 modifiers,
+            },
+        )
+    }
+
+    fn click_header(t: &mut Table, ctx: &mut EventCtx, x: f32) -> EventResult {
+        let pos = Pos::new(x, HEADER_H * 0.5);
+        let down = t.event(
+            ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(
+            down.is_handled(),
+            "可排序列标题按下必须建立可提交手势：{down:?}"
+        );
+        t.event(
+            ctx,
+            &UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
             },
         )
     }
@@ -4483,6 +4783,245 @@ mod tests {
     }
 
     #[test]
+    fn clicking_another_cell_commits_the_current_edit_before_switching() {
+        let mut tree =
+            ui_tree_with_table(editable_table(vec![vec!["left".into(), "right".into()]]));
+        {
+            let table = table_mut(&mut tree);
+            assert!(table.begin_cell_edit(0, 0));
+            assert!(table.set_editing_text("committed"));
+        }
+
+        let pos = table_cell_center(&mut tree, 0, 1);
+        let _ = left_click(&mut tree, pos);
+        {
+            let table = table_mut(&mut tree);
+            assert_eq!(table.rows[0][0], "committed");
+            assert!(!table.is_editing(), "切换单元格前必须先提交旧编辑");
+            assert_eq!(table.selected_index(), Some(0));
+            assert_eq!(table.active_col_effective(), 1);
+        }
+
+        let _ = tree.dispatch(&UiEvent::Text("right-edit".into()));
+        let _ = tree.dispatch(&UiEvent::Key {
+            key: y901_ui::Key::Enter,
+            modifiers: Modifiers::default(),
+        });
+        let table = table_mut(&mut tree);
+        assert_eq!(table.rows[0][0], "committed", "旧格不得再接收后续输入");
+        assert_eq!(table.rows[0][1], "right-edit");
+    }
+
+    #[test]
+    fn clicking_another_cell_keeps_edit_when_validation_fails() {
+        let mut t =
+            editable_table(vec![vec!["left".into(), "right".into()]]).cell_validator(|value| {
+                if value == "invalid" {
+                    Err("保留当前编辑".into())
+                } else {
+                    Ok(())
+                }
+            });
+        select_cell(&mut t, 0, 0);
+        arrange(&mut t, 300.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 120.0));
+        assert!(t.begin_cell_edit(0, 0));
+        assert!(t.set_editing_text("invalid"));
+
+        let row = t.display_row_rect(0);
+        let (x, width) = t.column_layout()[1];
+        let pos = Pos::new(x + width * 0.5, row.y + row.h * 0.5);
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+
+        assert!(t.is_editing(), "验证失败时不得退出旧格编辑态");
+        assert_eq!(t.editing_cell(), Some((0, 0)));
+        assert_eq!(t.selected_index(), Some(0));
+        assert_eq!(t.active_col_effective(), 0);
+        assert_eq!(t.edit_error(), Some("保留当前编辑"));
+        assert_eq!(t.rows[0][0], "left");
+        assert!(
+            !ctx.commands.iter().any(|command| matches!(
+                command,
+                y901_ui::Command::App { name, .. } if name == "edited"
+            )),
+            "验证失败不得发提交命令"
+        );
+    }
+
+    #[test]
+    fn ime_anchor_tracks_cell_caret_after_render() {
+        let mut t = editable_table(vec![vec!["name".into(), "one".into()]]);
+        select_cell(&mut t, 0, 1);
+        arrange(&mut t, 300.0, 100.0);
+        assert!(t.begin_cell_edit(0, 1));
+
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let end = t.ime_anchor().expect("编辑单元格渲染后必须发布 IME 锚点");
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        edit_key(&mut t, &mut ctx, y901_ui::Key::Home, Modifiers::default());
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let home = t.ime_anchor().expect("光标移到行首后仍应发布 IME 锚点");
+        assert!(
+            home.x < end.x,
+            "IME 锚点必须跟随单元格插入符：home={} end={}",
+            home.x,
+            end.x
+        );
+
+        edit_key(&mut t, &mut ctx, y901_ui::Key::Escape, Modifiers::default());
+        assert!(t.ime_anchor().is_none(), "退出编辑后不得残留旧锚点");
+        assert!(t.begin_cell_edit(0, 0));
+        assert!(
+            t.ime_anchor().is_none(),
+            "新编辑单元格在重新渲染前不得复用旧单元格锚点"
+        );
+    }
+
+    #[test]
+    fn ime_anchor_invalidates_on_edit_navigation_scroll_and_sort() {
+        let rows = (0..20)
+            .map(|i| vec![format!("r{i:02}"), format!("v{i:02}")])
+            .collect();
+        let mut t = editable_table(rows);
+        arrange(&mut t, 300.0, 120.0);
+        select_cell(&mut t, 0, 1);
+        assert!(t.begin_cell_edit(0, 1));
+
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let initial = t.ime_anchor().expect("首次渲染必须发布 IME 锚点");
+
+        assert!(t.set_editing_text("changed"));
+        assert!(
+            t.ime_anchor().is_none(),
+            "程序化改文本后、重渲染前不得返回旧插入符坐标"
+        );
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        assert!(t.ime_anchor().is_some());
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 120.0));
+        edit_key(&mut t, &mut ctx, y901_ui::Key::Home, Modifiers::default());
+        assert!(
+            t.ime_anchor().is_none(),
+            "移动编辑光标后、重渲染前不得返回旧插入符坐标"
+        );
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        assert!(t.ime_anchor().is_some());
+
+        assert!(t.set_offset(4.0), "测试表格必须有可滚动空间");
+        assert!(
+            t.ime_anchor().is_none(),
+            "滚动后、重渲染前不得返回旧单元格坐标"
+        );
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let scrolled = t.ime_anchor().expect("编辑行仍在视口内时必须重建锚点");
+        assert!(
+            scrolled.y < initial.y,
+            "锚点必须随滚动上移：initial={} scrolled={}",
+            initial.y,
+            scrolled.y
+        );
+
+        assert!(t.sort_by(0, SortOrder::Ascending));
+        assert!(
+            t.ime_anchor().is_none(),
+            "排序改变显示位置后、重渲染前不得复用旧锚点"
+        );
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let rendered_anchor = t.ime_anchor().expect("排序重绘后必须发布 IME 锚点");
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 120.0));
+        t.event(&mut ctx, &UiEvent::Compose("ni".into()));
+        assert_eq!(
+            ctx.ime_candidate,
+            Some(rendered_anchor),
+            "组字事件必须复用渲染确认过的插入符锚点"
+        );
+        let column_left = t.column_layout()[1].0;
+        assert!(
+            ctx.ime_candidate.expect("候选锚点").x > column_left,
+            "候选窗不得先跳到单元格左边缘"
+        );
+        assert!(
+            t.ime_anchor().is_none(),
+            "组字串变化后不得把系统候选窗继续钉在旧插入符"
+        );
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        assert!(t.ime_anchor().is_some());
+        t.event(&mut ctx, &UiEvent::Focus(false));
+        assert!(t.ime_anchor().is_none(), "失焦清空组字串后不得保留旧锚点");
+    }
+
+    #[test]
+    fn ime_text_commit_and_blur_clear_tree_pending_candidate() {
+        let mut tree = ui_tree_with_table(editable_table(vec![vec!["name".into(), "one".into()]]));
+        {
+            let table = table_mut(&mut tree);
+            assert!(table.begin_cell_edit(0, 1));
+        }
+        let mut recorder = RectRecorder::default();
+        tree.render(&mut recorder);
+
+        tree.dispatch(&UiEvent::Compose("ni".into()));
+        assert!(
+            tree.take_pending_ime().is_some(),
+            "组字事件必须产生候选窗请求"
+        );
+        tree.dispatch(&UiEvent::Compose("ni".into()));
+        tree.dispatch(&UiEvent::Text("你".into()));
+        assert_eq!(
+            tree.take_pending_ime(),
+            None,
+            "提交单元格文本后必须清掉提交前的候选窗坐标"
+        );
+
+        let mut recorder = RectRecorder::default();
+        tree.render(&mut recorder);
+        tree.dispatch(&UiEvent::Compose("ma".into()));
+        assert!(
+            tree.take_pending_ime().is_some(),
+            "再次组字必须产生候选窗请求"
+        );
+
+        let mut recorder = RectRecorder::default();
+        tree.render(&mut recorder);
+        tree.dispatch(&UiEvent::Compose("mb".into()));
+        tree.dispatch(&UiEvent::Focus(false));
+        assert_eq!(
+            tree.take_pending_ime(),
+            None,
+            "失焦后必须清掉尚未消费的候选窗坐标"
+        );
+        assert!(
+            table_mut(&mut tree).ime_anchor().is_none(),
+            "失焦后不得继续返回旧插入符锚点"
+        );
+    }
+
+    #[test]
     fn escape_cancels_without_writing_rows() {
         let mut t = editable_table(vec![vec!["name".into(), "old".into()]]);
         select_cell(&mut t, 0, 1);
@@ -4590,7 +5129,9 @@ mod tests {
             EventResult::Relayout
         );
         assert_eq!(t.rows[0][0], "A");
-        assert!(!t.is_editing());
+        assert!(t.is_editing(), "Tab 提交后应直接进入下一格编辑");
+        assert_eq!(t.editing_cell(), Some((0, 1)));
+        assert_eq!(t.editing_text(), Some("one"));
         assert_eq!(t.selected_index(), Some(0));
         assert_eq!(t.active_col_effective(), 1);
         let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
@@ -4620,7 +5161,9 @@ mod tests {
             EventResult::Relayout
         );
         assert_eq!(t.rows[1][1], "TWO");
-        assert!(!t.is_editing());
+        assert!(t.is_editing(), "Shift+Tab 提交后应直接进入上一格编辑");
+        assert_eq!(t.editing_cell(), Some((1, 0)));
+        assert_eq!(t.editing_text(), Some("b"));
         assert_eq!(t.selected_index(), Some(1), "行优先回退到本行上一格");
         assert_eq!(t.active_col_effective(), 0);
     }
@@ -4854,10 +5397,10 @@ mod tests {
 
         edit_key(&mut t, &mut ctx, y901_ui::Key::Tab, Modifiers::default());
         assert_eq!(t.rows[0][0], "A");
-        assert!(!t.is_editing());
+        assert!(t.is_editing(), "普通 Tab 提交后继续编辑下一格");
+        assert_eq!(t.editing_cell(), Some((0, 1)));
         assert_eq!(t.active_col_effective(), 1);
 
-        assert!(t.begin_cell_edit(0, 1));
         edit_text(&mut t, &mut ctx, "!");
         assert_eq!(
             edit_key_repeat(&mut t, &mut ctx, y901_ui::Key::Enter, Modifiers::default()),
@@ -4928,10 +5471,90 @@ mod tests {
         t.render(&mut recorder);
         assert!(recorder.texts.iter().any(|text| text == "bad"));
         assert!(recorder.texts.iter().any(|text| text == "required"));
+        let body = recorder
+            .texts
+            .iter()
+            .position(|text| text == "bad")
+            .expect("编辑缓冲应被绘制");
+        let error = recorder
+            .texts
+            .iter()
+            .position(|text| text == "required")
+            .expect("宽列应显示完整错误文本");
+        assert!(
+            recorder.text_origins[error].y >= recorder.text_origins[body].y + 14.0,
+            "完整错误文本必须位于编辑缓冲下方，不能覆盖输入内容"
+        );
+        assert_eq!(
+            recorder.text_clips[body],
+            Some(Rect::new(120.0, HEADER_H, 120.0, ROW_H))
+        );
+        assert_eq!(
+            recorder.text_clips[error],
+            Some(Rect::new(120.0, HEADER_H, 120.0, ROW_H))
+        );
         assert!(recorder
             .strokes
             .iter()
             .any(|rect| *rect == Rect::new(120.0, HEADER_H, 120.0, ROW_H)));
+    }
+
+    #[test]
+    fn long_cell_and_header_text_are_clipped_to_their_columns() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("very-long-header", 40.0))
+            .column(TableColumn::fixed("two", 40.0));
+        t.set_rows(vec![vec![
+            "abcdefghijklmnopqrstuvwxyz".into(),
+            "second".into(),
+        ]]);
+        arrange(&mut t, 120.0, 100.0);
+
+        let columns = t.column_layout();
+        let row = t.display_row_rect(0);
+        let body_cell = Rect::new(columns[0].0, row.y, columns[0].1, row.h);
+        let header_cell = Rect::new(columns[0].0, row.y - HEADER_H, columns[0].1, HEADER_H);
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+
+        let body = recorder
+            .texts
+            .iter()
+            .position(|text| text == "abcdefghijklmnopqrstuvwxyz")
+            .expect("长正文应被绘制");
+        assert_eq!(
+            recorder.text_clips[body],
+            Some(body_cell),
+            "正文必须裁剪到自己的列，而不是只裁到整个 viewport"
+        );
+
+        let header = recorder
+            .texts
+            .iter()
+            .position(|text| text == "very-long-header")
+            .expect("长表头应被绘制");
+        assert_eq!(
+            recorder.text_clips[header],
+            Some(header_cell),
+            "表头文字必须裁剪到自己的列"
+        );
+        assert!(recorder.clip_stack.is_empty(), "渲染结束必须平衡 push/pop");
+    }
+
+    #[test]
+    fn zero_width_column_does_not_draw_cell_or_header_text() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("hidden", 0.0))
+            .column(TableColumn::fixed("shown", 80.0));
+        t.set_rows(vec![vec!["hidden-cell".into(), "visible".into()]]);
+        arrange(&mut t, 120.0, 100.0);
+
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        assert!(!recorder.texts.iter().any(|text| text == "hidden"));
+        assert!(!recorder.texts.iter().any(|text| text == "hidden-cell"));
+        assert!(recorder.texts.iter().any(|text| text == "visible"));
+        assert!(recorder.clip_stack.is_empty(), "渲染结束必须平衡 push/pop");
     }
 
     #[test]
@@ -4954,6 +5577,73 @@ mod tests {
         assert_eq!(t.rows[0][1], "one!");
         assert!(!t.is_editing());
         assert_eq!(t.editing_text(), None);
+    }
+
+    #[test]
+    fn programmatic_commit_queues_the_configured_command() {
+        let mut t = editable_table(vec![vec!["name".into(), "one".into()]]);
+        assert!(t.begin_cell_edit(0, 1));
+        assert!(t.set_editing_text("two"));
+        assert_eq!(t.editing_text(), Some("two"));
+        assert_eq!(t.editing_cursor(), Some(3));
+        assert!(t.commit_cell_edit_with_command());
+        assert_eq!(t.rows[0][1], "two");
+        assert!(!t.is_editing());
+
+        let commands = t.take_pending_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            y901_ui::Command::App { name, args } => {
+                assert_eq!(name, "edited");
+                assert_eq!(args.get("row").and_then(|v| v.as_f64()), Some(0.0));
+                assert_eq!(args.get("column").and_then(|v| v.as_f64()), Some(1.0));
+                assert_eq!(args.get("old").and_then(|v| v.as_str()), Some("one"));
+                assert_eq!(args.get("new").and_then(|v| v.as_str()), Some("two"));
+            }
+            other => panic!("期望 App 命令，得到 {other:?}"),
+        }
+        assert!(t.take_pending_commands().is_empty());
+    }
+
+    #[test]
+    fn queued_programmatic_commit_command_flushes_on_next_event() {
+        let mut t = editable_table(vec![vec!["name".into(), "one".into()]]);
+        assert!(t.begin_cell_edit(0, 1));
+        assert!(t.set_editing_text("two"));
+        assert!(t.commit_cell_edit_with_command());
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseMove {
+                pos: Pos::new(-10.0, -10.0),
+            },
+        );
+        assert_eq!(ctx.commands.len(), 1);
+        assert!(t.take_pending_commands().is_empty());
+    }
+
+    #[test]
+    fn editing_text_replacement_clears_old_validation_error() {
+        let mut t =
+            editable_table(vec![vec!["name".into(), "one".into()]]).cell_validator(|text| {
+                if text == "bad" {
+                    Err("bad value".into())
+                } else {
+                    Ok(())
+                }
+            });
+        assert!(t.begin_cell_edit(0, 1));
+        assert!(t.set_editing_text("bad"));
+        assert!(!t.commit_cell_edit());
+        assert_eq!(t.edit_error(), Some("bad value"));
+
+        assert!(t.set_editing_text("good"));
+        assert_eq!(t.edit_error(), None);
+        assert_eq!(t.editing_text(), Some("good"));
+        assert_eq!(t.editing_cursor(), Some(4));
+        assert!(t.commit_cell_edit());
+        assert_eq!(t.rows[0][1], "good");
     }
 
     #[test]
@@ -4980,7 +5670,9 @@ mod tests {
 
         let table = table_mut(&mut tree);
         assert_eq!(table.rows[0][0], "a0X");
-        assert!(!table.is_editing());
+        assert!(table.is_editing(), "Tab 提交后应直接进入下一格编辑");
+        assert_eq!(table.editing_cell(), Some((0, 1)));
+        assert_eq!(table.editing_text(), Some("a1"));
         assert_eq!(table.selected_index(), Some(0));
         assert_eq!(table.active_col_effective(), 1);
         assert_eq!(tree.focus(), Some("t"), "Tab 必须留在表格内移动单元格");
@@ -5010,9 +5702,34 @@ mod tests {
 
         let table = table_mut(&mut tree);
         assert_eq!(table.rows[1][1], "b1Y");
-        assert!(!table.is_editing());
+        assert!(table.is_editing(), "Shift+Tab 提交后应直接进入上一格编辑");
+        assert_eq!(table.editing_cell(), Some((1, 0)));
+        assert_eq!(table.editing_text(), Some("b0"));
         assert_eq!(table.selected_index(), Some(1));
         assert_eq!(table.active_col_effective(), 0);
+        assert_eq!(tree.focus(), Some("t"));
+    }
+
+    #[test]
+    fn table_tab_on_last_cell_commits_without_entering_another_edit() {
+        let mut tree = ui_tree_with_table(editable_table(vec![vec!["a0".into(), "a1".into()]]));
+        assert!(table_mut(&mut tree).begin_cell_edit(0, 1));
+        assert_eq!(
+            tree.dispatch(&UiEvent::Text("Z".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: y901_ui::Key::Tab,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Relayout
+        );
+
+        let table = table_mut(&mut tree);
+        assert_eq!(table.rows[0][1], "a1Z");
+        assert!(!table.is_editing());
+        assert!(!tree.find("t").expect("应找到 Table").wants_tab());
         assert_eq!(tree.focus(), Some("t"));
     }
 
@@ -5164,6 +5881,230 @@ mod tests {
     }
 
     #[test]
+    fn table_mouse_down_focuses_and_enables_keyboard_without_prefocus() {
+        let mut tree = UiTree::new(Box::new(
+            y901_ui::Flex::column("root")
+                .push(Box::new(editable_table(vec![
+                    vec!["a0".into(), "a1".into()],
+                    vec!["b0".into(), "b1".into()],
+                ])))
+                .push(Box::new(crate::Button::new("after", "后一项"))),
+        ));
+        tree.layout(Size::new(300.0, 200.0), &Metrics);
+        tree.set_focus(Some("after".to_string()))
+            .expect("Button 应能成为初始焦点");
+        assert_eq!(tree.focus(), Some("after"));
+
+        let pos = table_cell_center(&mut tree, 0, 0);
+        let _ = tree.dispatch(&UiEvent::MouseDown {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(
+            tree.focus(),
+            Some("t"),
+            "表格左键按下必须立即请求焦点，而不是等 MouseUp 或应用自行 set_focus"
+        );
+        let _ = tree.dispatch(&UiEvent::MouseUp {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(table_mut(&mut tree).selected_index(), Some(0));
+
+        let _ = tree.dispatch(&UiEvent::Key {
+            key: y901_ui::Key::Right,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(
+            table_mut(&mut tree).active_col_effective(),
+            1,
+            "点击取得焦点后方向键必须直接作用于表格"
+        );
+    }
+
+    #[test]
+    fn table_pointer_commits_only_the_matching_pressed_cell() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .row(vec!["r0a".into(), "r0b".into()])
+            .row(vec!["r1a".into(), "r1b".into()]);
+        arrange(&mut t, 200.0, 160.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 160.0));
+        let p0 = Pos::new(4.0, t.display_row_rect(0).y + ROW_H * 0.5);
+        let p1 = Pos::new(4.0, t.display_row_rect(1).y + ROW_H * 0.5);
+
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: p0,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(
+            t.selected_index(),
+            None,
+            "没有 MouseDown 的孤立 MouseUp 不得提交点击"
+        );
+
+        let down = t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: p0,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(down.is_handled());
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: p1,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(
+            t.selected_index(),
+            None,
+            "按下第 0 行、在第 1 行抬手不得选中第 1 行"
+        );
+
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: p0,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: p0,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(t.selected_index(), Some(0));
+    }
+
+    #[test]
+    fn table_header_commits_only_the_matching_pressed_column() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .row(vec!["1".into(), "2".into()]);
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        let p0 = Pos::new(50.0, HEADER_H * 0.5);
+        let p1 = Pos::new(150.0, HEADER_H * 0.5);
+
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: p0,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: p1,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(t.sort_state(), None, "跨列抬手不得触发排序");
+
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: p0,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let _ = t.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: p0,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(t.sort_state(), Some((0, SortOrder::Ascending)));
+    }
+
+    #[test]
+    fn table_a11y_exports_only_rows_that_intersect_the_viewport() {
+        let mut t = Table::new("t").column(TableColumn::fixed("a", 100.0));
+        for index in 0..6 {
+            t = t.row(vec![format!("r{index}")]);
+        }
+        arrange(&mut t, 200.0, HEADER_H + 4.0 * ROW_H);
+        assert_eq!(t.visible_range(), 0..5, "visible_range 保留 overscan 行");
+
+        let children = t.a11y_virtual_children();
+        assert!(children.iter().any(|node| node.id == "t#r3"));
+        assert!(
+            children.iter().all(|node| node.id != "t#r4"),
+            "第 5 行从视口底边开始、像素面积为 0，不得进入无障碍树"
+        );
+
+        t.selected = Some(4);
+        t.active_col = 0;
+        assert!(t.active_cell_position().is_none());
+        assert!(t.semantics().active_descendant.is_none());
+    }
+
+    #[test]
+    fn table_a11y_keeps_headers_for_zero_rows_and_drops_non_sortable_action() {
+        let mut empty = Table::new("empty")
+            .column(TableColumn::fixed("名称", 100.0))
+            .column(TableColumn::fixed("数量", 100.0));
+        arrange(&mut empty, 200.0, 100.0);
+        let children = empty.a11y_virtual_children();
+        let header = children
+            .iter()
+            .find(|node| node.id == "empty#hdr")
+            .expect("零行表仍应导出表头行");
+        assert_eq!(header.children.len(), 2);
+        assert!(children.iter().all(|node| !node.id.starts_with("empty#r")));
+
+        let mut fixed = Table::new("fixed")
+            .column(TableColumn::fixed("不可排序", 100.0).not_sortable())
+            .column(TableColumn::fixed("可排序", 100.0))
+            .row(vec!["a".into(), "b".into()]);
+        arrange(&mut fixed, 200.0, 100.0);
+        let headers = fixed
+            .a11y_virtual_children()
+            .into_iter()
+            .find(|node| node.id == "fixed#hdr")
+            .expect("表头行");
+        assert!(
+            headers.children[0]
+                .semantics
+                .actions
+                .iter()
+                .all(|action| action.name != "sort_column"),
+            "not_sortable 列不得声明虚假的 sort_column 动作"
+        );
+        assert!(
+            headers.children[1]
+                .semantics
+                .actions
+                .iter()
+                .any(|action| action.name == "sort_column"),
+            "可排序列仍应保留 sort_column 动作"
+        );
+    }
+
+    #[test]
     fn table_double_click_visible_editable_cell_starts_edit_in_real_tree() {
         let mut tree = ui_tree_with_table(editable_table(vec![
             vec!["a0".into(), "a1".into()],
@@ -5183,6 +6124,53 @@ mod tests {
     }
 
     #[test]
+    fn table_double_click_timestamp_resets_after_edit_commit() {
+        let mut tree = ui_tree_with_table(editable_table(vec![vec!["a0".into(), "a1".into()]]));
+        let pos = table_cell_center(&mut tree, 0, 1);
+
+        assert_eq!(left_click(&mut tree, pos), EventResult::Redraw);
+        assert_eq!(left_click(&mut tree, pos), EventResult::Redraw);
+        let table = table_mut(&mut tree);
+        assert!(table.is_editing());
+        assert!(table.set_editing_text("done"));
+        assert!(table.commit_cell_edit());
+
+        let _ = left_click(&mut tree, pos);
+        assert!(
+            !table_mut(&mut tree).is_editing(),
+            "提交后紧接的单击不应复用上一轮双击时间戳"
+        );
+    }
+
+    #[test]
+    fn table_scrollbar_ignores_non_left_mouse_down() {
+        let mut table = Table::new("t").column(TableColumn::fixed("c", 100.0));
+        for row in 0..20 {
+            table = table.row(vec![format!("row-{row}")]);
+        }
+        arrange(&mut table, 200.0, 80.0);
+        assert!(table.bar_visible, "测试前置条件：必须出现滚动条");
+        let pos = Pos::new(
+            table.bar_rect.x + table.bar_rect.w * 0.5,
+            table.bar_rect.y + table.bar_rect.h * 0.5,
+        );
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+
+        assert_eq!(
+            table.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(!table.bar_dragging, "非左键不得启动滚动条拖动");
+    }
+
+    #[test]
     fn table_double_click_non_editable_cell_does_not_edit() {
         let mut tree = ui_tree_with_table(
             Table::new("t")
@@ -5194,6 +6182,57 @@ mod tests {
         assert_eq!(left_click(&mut tree, pos), EventResult::Redraw);
         assert_eq!(left_click(&mut tree, pos), EventResult::Handled);
         assert!(!table_mut(&mut tree).is_editing());
+    }
+
+    #[test]
+    fn table_double_click_window_is_injectable_and_zero_disables_editing() {
+        let table = editable_table(vec![vec!["a0".into(), "a1".into()]])
+            .double_click_window(Duration::ZERO);
+        assert!(table.get_double_click_window().is_zero());
+        let mut tree = ui_tree_with_table(table);
+        let pos = table_cell_center(&mut tree, 0, 1);
+
+        assert_eq!(left_click(&mut tree, pos), EventResult::Redraw);
+        assert_eq!(left_click(&mut tree, pos), EventResult::Handled);
+        assert!(
+            !table_mut(&mut tree).is_editing(),
+            "Duration::ZERO 必须禁用双击进入编辑"
+        );
+    }
+
+    #[test]
+    fn table_follows_tree_double_click_window_without_explicit_override() {
+        let mut tree = ui_tree_with_table(editable_table(vec![vec!["a0".into(), "a1".into()]]));
+        tree.set_double_click_window(Duration::ZERO);
+        let pos = table_cell_center(&mut tree, 0, 1);
+
+        let _ = left_click(&mut tree, pos);
+        let _ = left_click(&mut tree, pos);
+        assert!(
+            !table_mut(&mut tree).is_editing(),
+            "控件未显式覆盖时应采用树级平台双击间隔"
+        );
+        assert!(table_mut(&mut tree).get_double_click_window().is_zero());
+    }
+
+    #[test]
+    fn table_explicit_double_click_window_overrides_tree_value() {
+        let table = editable_table(vec![vec!["a0".into(), "a1".into()]])
+            .double_click_window(Duration::from_secs(10));
+        let mut tree = ui_tree_with_table(table);
+        tree.set_double_click_window(Duration::ZERO);
+        let pos = table_cell_center(&mut tree, 0, 1);
+
+        let _ = left_click(&mut tree, pos);
+        let _ = left_click(&mut tree, pos);
+        assert!(
+            table_mut(&mut tree).is_editing(),
+            "控件显式间隔必须优先于树级平台值"
+        );
+        assert_eq!(
+            table_mut(&mut tree).get_double_click_window(),
+            Duration::from_secs(10)
+        );
     }
 
     #[test]
@@ -5254,6 +6293,50 @@ mod tests {
     }
 
     #[test]
+    fn table_numeric_actions_reject_fraction_and_non_finite_values() {
+        let mut tree = ui_tree_with_table(editable_table(vec![
+            vec!["a".into(), "A".into()],
+            vec!["b".into(), "B".into()],
+        ]));
+        {
+            let table = table_mut(&mut tree);
+            assert!(table.select(Some(0)));
+            table.active_col = 0;
+            assert_eq!(table.sort_state(), None);
+        }
+
+        let invalid = [
+            ("select_row", y901_ui::json::Json::obj().set("row", 1.5_f64)),
+            (
+                "select_cell",
+                y901_ui::json::Json::obj()
+                    .set("row", 0_i32)
+                    .set("column", 1.5_f64),
+            ),
+            ("sort", y901_ui::json::Json::obj().set("column", 0.5_f64)),
+            (
+                "sort_column",
+                y901_ui::json::Json::obj().set("column", f64::NAN),
+            ),
+        ];
+        for (name, args) in invalid {
+            assert_eq!(
+                tree.dispatch(&UiEvent::Action {
+                    name: name.to_string(),
+                    args,
+                }),
+                EventResult::Ignored,
+                "{name} 必须拒绝非整数/非有限参数"
+            );
+        }
+
+        let table = table_mut(&mut tree);
+        assert_eq!(table.selected_index(), Some(0));
+        assert_eq!(table.active_col_effective(), 0);
+        assert_eq!(table.sort_state(), None);
+    }
+
+    #[test]
     fn table_filter_hiding_edit_row_releases_tab_focus_in_real_tree() {
         let mut tree = ui_tree_with_table_and_button(editable_table(vec![
             vec!["a0".into(), "a1".into()],
@@ -5281,7 +6364,7 @@ mod tests {
     }
 
     #[test]
-    fn table_narrow_edit_error_text_is_clipped_to_cell() {
+    fn table_narrow_edit_error_uses_compact_badge() {
         let mut t = Table::new("t")
             .column(TableColumn::fixed("value", 20.0))
             .editable(true)
@@ -5296,16 +6379,20 @@ mod tests {
         let cell = Rect::new(x, row.y, width, row.h);
         let mut recorder = RectRecorder::default();
         t.render(&mut recorder);
+        assert_eq!(t.edit_error(), Some("错误文本非常长"));
+        assert!(
+            !recorder.texts.iter().any(|text| text == "错误文本非常长"),
+            "窄列不应绘制会被裁成半截的完整错误文本"
+        );
         let error = recorder
             .texts
             .iter()
-            .position(|text| text == "错误文本非常长")
-            .expect("错误文本应被绘制");
-        assert!(recorder.texts[error].chars().count() as f32 * 7.0 > cell.w);
+            .position(|text| text == "!")
+            .expect("窄列错误应退化为紧凑标记");
         assert_eq!(
             recorder.text_clips[error],
             Some(cell),
-            "窄列错误文本必须使用单元格矩形作为绘制裁剪"
+            "紧凑错误标记仍必须裁剪到单元格内"
         );
         assert!(recorder.clip_stack.is_empty(), "渲染结束必须平衡 push/pop");
     }

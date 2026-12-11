@@ -72,6 +72,19 @@ pub struct QueryTreeState {
     pub children: Vec<u32>,
 }
 
+/// `GetWindowAttributes` 的应答中测试与诊断需要的字段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowAttributesState {
+    /// X11 窗口类：1 = InputOutput，2 = InputOnly。
+    pub class: u16,
+    /// 映射状态：0 = Unmapped，1 = Unviewable，2 = Viewable。
+    pub map_state: u8,
+    /// 是否绕过窗口管理器。
+    pub override_redirect: bool,
+    /// 窗口使用的 visual。
+    pub visual: u32,
+}
+
 /// `GrabPointer` 的服务端完成状态。
 ///
 /// 与 X11 错误包不同，这些状态是**正常响应**：例如另一个客户端已经持有指针抓取时，
@@ -807,12 +820,56 @@ impl Connection {
         delete_after: bool,
         max_bytes: usize,
     ) -> Result<(u8, Vec<u8>), String> {
+        self.get_property_all_with_deadline(
+            window,
+            property,
+            type_atom,
+            delete_after,
+            None,
+            max_bytes,
+        )
+    }
+
+    /// 与 [`Connection::get_property_all`] 相同，但所有分页读取共享 `deadline`。
+    ///
+    /// 剪贴板在 `SelectionNotify` 后还要读属性；默认的 5 秒回复超时会突破
+    /// 调用方声明的 500ms 总预算。每一页开始前把连接超时夹到剩余预算，
+    /// 超时返回错误，已读字节由连接层保留以便调用方续读。
+    pub fn get_property_all_until(
+        &mut self,
+        window: u32,
+        property: u32,
+        type_atom: u32,
+        delete_after: bool,
+        deadline: Instant,
+        max_bytes: usize,
+    ) -> Result<(u8, Vec<u8>), String> {
+        self.get_property_all_with_deadline(
+            window,
+            property,
+            type_atom,
+            delete_after,
+            Some(deadline),
+            max_bytes,
+        )
+    }
+
+    fn get_property_all_with_deadline(
+        &mut self,
+        window: u32,
+        property: u32,
+        type_atom: u32,
+        delete_after: bool,
+        deadline: Option<Instant>,
+        max_bytes: usize,
+    ) -> Result<(u8, Vec<u8>), String> {
         // 逻辑在 `collect_property_all`（可被测试替身驱动，覆盖续页分支）。
         let mut src = ConnPropertySource {
             conn: self,
             window,
             property,
             type_atom,
+            deadline,
         };
         collect_property_all(&mut src, type_atom, delete_after, max_bytes)
     }
@@ -894,6 +951,29 @@ impl Connection {
             root: u32::from_le_bytes([head[8], head[9], head[10], head[11]]),
             parent: u32::from_le_bytes([head[12], head[13], head[14], head[15]]),
             children,
+        })
+    }
+
+    /// 查询窗口 class、map-state、override-redirect 与 visual。
+    ///
+    /// 真实窗口管理器会把普通顶层窗口重父化到 frame 中，并创建大量 WM 私有窗口。
+    /// 自动化测试因此不能把“根窗口子节点数量”当成“应用窗口数量”；这里提供
+    /// 协议级的属性回读，以便区分普通窗口、override-redirect 原生弹层和 WM frame。
+    pub fn get_window_attributes(&mut self, window: u32) -> Result<WindowAttributesState, String> {
+        self.send(&crate::encode::encode_get_window_attributes(window))?;
+        self.flush()?;
+        let (head, extra) = self.read_reply_packet()?;
+        if extra.len() < 12 {
+            return Err(format!(
+                "GetWindowAttributes 应答附加数据不足：需要 12 字节，实际 {} 字节",
+                extra.len()
+            ));
+        }
+        Ok(WindowAttributesState {
+            class: u16::from_le_bytes([head[12], head[13]]),
+            map_state: head[26],
+            override_redirect: head[27] != 0,
+            visual: u32::from_le_bytes([head[8], head[9], head[10], head[11]]),
         })
     }
 
@@ -1757,6 +1837,7 @@ struct ConnPropertySource<'a> {
     window: u32,
     property: u32,
     type_atom: u32,
+    deadline: Option<Instant>,
 }
 
 impl PropertySource for ConnPropertySource<'_> {
@@ -1766,14 +1847,24 @@ impl PropertySource for ConnPropertySource<'_> {
         length_units: u32,
         delete: bool,
     ) -> Result<PropertyPage, String> {
-        let (format, data, bytes_after, type_atom) = self.conn.get_property_page(
+        let original_timeout = self.conn.reply_timeout;
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("GetProperty 读取超过调用方 deadline".to_string());
+            }
+            self.conn.reply_timeout = original_timeout.min(remaining.max(Duration::from_millis(1)));
+        }
+        let result = self.conn.get_property_page(
             self.window,
             self.property,
             self.type_atom,
             offset_units,
             length_units,
             delete,
-        )?;
+        );
+        self.conn.reply_timeout = original_timeout;
+        let (format, data, bytes_after, type_atom) = result?;
         Ok(PropertyPage {
             format,
             type_atom,
@@ -2995,6 +3086,39 @@ mod deadline_and_generic_event_tests {
         assert_eq!(h2, head, "包头不得重复消费");
         assert_eq!(got, extra, "附加数据必须逐字节恢复");
         assert_eq!(c.pending_reply_extra_bytes(), 0);
+    }
+
+    #[test]
+    fn get_property_all_until_uses_caller_deadline_and_restores_connection_timeout() {
+        let (mut c, _peer) = conn_from(UnixStream::pair().expect("pair"));
+        let original = Duration::from_secs(5);
+        c.set_reply_timeout_for_test(original);
+
+        let started = Instant::now();
+        let err = c
+            .get_property_all_until(
+                1,
+                2,
+                0,
+                true,
+                Instant::now() + Duration::from_millis(80),
+                1 << 20,
+            )
+            .expect_err("没有回复时必须按调用方 deadline 超时");
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("超时") || err.contains("deadline"),
+            "错误必须说明超时/截止时间：{err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "应实际等待接近 deadline，实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "不得退回默认 5 秒 reply_timeout，实际 {elapsed:?}"
+        );
+        assert_eq!(c.reply_timeout, original, "临时收紧的连接超时必须恢复");
     }
 
     // ---- B1 / B2：try_next_packet 的总时限覆盖附加数据 ----

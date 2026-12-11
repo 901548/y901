@@ -39,9 +39,10 @@ pub use widget_clipboard::WidgetClipboard;
 /// 运行期多窗口应用会话 API。
 ///
 /// 桌面后端可通过 [`PlatformRuntime::run_session`] 启动一组窗口，并由
-/// [`SessionHandle`] 在运行期新建、关闭或聚焦窗口。Web 后端固定为单页面、
-/// 单 canvas，不提供桌面式的多窗口会话；在 Web 上调用 `run_session` 会返回
-/// [`SessionError::Unsupported`] 对应的错误。
+/// [`SessionHandle`] 在运行期新建、关闭或聚焦窗口；需要从空会话开始并取得
+/// 句柄时使用 [`PlatformRuntime::run_session_with_handle`]。Web 后端固定为
+/// 单页面、单 canvas，不提供桌面式的多窗口会话；在 Web 上调用任一会话入口
+/// 会返回 [`SessionError::Unsupported`] 对应的错误。
 pub use y901_runtime::session::{
     SessionError, SessionEvent, SessionHandle, WindowId, WindowRequest,
 };
@@ -54,7 +55,10 @@ pub use y901_runtime::session::{
 pub mod debug {
     pub use y901_runtime::debug::{
         DebugError, DebugNodeOrigin, DebugNodeRef, DebugProbe, DebugQueryError, DebugSnapshot,
+        DiagnosticSink,
     };
+    pub use y901_runtime::diagnostic::{bundle_json as diagnostic_bundle_json, DiagnosticMeta};
+    pub use y901_runtime::inspector::InspectorOptions;
 }
 
 use y901_runtime::{Host, Options, PlatformRuntime};
@@ -136,6 +140,15 @@ impl PlatformRuntime for RuntimeInitError {
         &mut self,
         _initial: Vec<Options>,
         _make: y901_runtime::session::SessionWindowFactory,
+    ) -> Result<(), String> {
+        Err(self.error.clone())
+    }
+
+    fn run_session_with_handle(
+        &mut self,
+        _initial: Vec<Options>,
+        _make: y901_runtime::session::SessionWindowFactory,
+        _on_ready: Box<dyn FnOnce(SessionHandle)>,
     ) -> Result<(), String> {
         Err(self.error.clone())
     }
@@ -254,6 +267,22 @@ mod runtime_init_tests {
         let result = runtime.run_session(
             Vec::new(),
             Box::new(|_id, _options, _session| unreachable!()),
+        );
+        assert_eq!(
+            result,
+            Err("Y901: canvas 已挂载 runtime：\"y901-canvas\"".to_string())
+        );
+    }
+
+    #[test]
+    fn init_error_runtime_returns_error_from_run_session_with_handle() {
+        let mut runtime = RuntimeInitError {
+            error: "Y901: canvas 已挂载 runtime：\"y901-canvas\"".to_string(),
+        };
+        let result = runtime.run_session_with_handle(
+            Vec::new(),
+            Box::new(|_id, _options, _session| unreachable!()),
+            Box::new(|_session| unreachable!("初始化失败时不得调用 on_ready")),
         );
         assert_eq!(
             result,

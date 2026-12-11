@@ -42,20 +42,14 @@ fn pack(c: Color, cov: f32, opacity: f32) -> Px {
 
 /// Source-over 合成（**按直通 alpha 存储**）。
 ///
-/// 公式：`out_c = (src_c * sa + dst_c * (1 - sa))`，`out_a = sa + da * (1 - sa)`。
+/// 不透明目标（`da == 255`）走原来的无除法快路径：
+/// `out_c = (src_c*sa + dst_c*(1-sa))`，`out_a = 255`。软后端正常上屏路径
+/// 每帧都由 `clear()` 填成不透明清屏色，因此文字/图形的像素基线与性能不变。
 ///
-/// # 已知限制（诚实标注，未修）
-///
-/// 严格的 source-over 在 `dst_c` 上还要乘 `da`、并对结果除以 `out_a`：
+/// 半透明目标走严格直通 alpha source-over：
+/// `out_a = sa + da*(1-sa)`，
 /// `out_c = (src_c*sa + dst_c*da*(1-sa)) / out_a`。
-/// 本函数省略了这两步 —— 当 `da == 255` 时两者**恒等**（`out_a == 255`，
-/// 乘/除 1 都不变），而软后端的帧缓冲每帧都由 `clear()` 填成不透明清屏色，
-/// 所以正常渲染路径上 `da` 恒为 255、结果正确。
-///
-/// 何时会错：把一个半透明像素画到**已经半透明**的缓冲上（例如将来做离屏合成）。
-/// 那时颜色会偏亮、alpha 偏大。修它要按像素做一次除法，会动到整屏填充率
-/// （当前整屏文字 1.24ms），所以在没有离屏合成需求前**保持现状并显式记录**，
-/// 而不是偷偷改公式让像素基线漂移。
+/// 这段只在离屏/半透明合成时进入，用整数分子分母一次除法，避免整屏快路径退化。
 #[inline]
 fn blend(dst: Px, src: Px) -> Px {
     let sa = (src >> 24) & 0xff;
@@ -66,13 +60,52 @@ fn blend(dst: Px, src: Px) -> Px {
         return src;
     }
     let inv = 255 - sa;
+    let da = (dst >> 24) & 0xff;
+    if da != 255 {
+        // out_a = sa + da*inv/255；这里把颜色与 alpha 同乘 255 消去分母：
+        //   out_c = (src*sa*255 + dst*da*inv) / (sa*255 + da*inv)
+        // denom 最大 65025、分子最大 16.6M，u32 足够。
+        let denom = sa * 255 + da * inv;
+        if denom == 0 {
+            return 0;
+        }
+        let a = (denom + 127) / 255;
+        let rb = |shift: u32| -> u32 {
+            let s = (src >> shift) & 0xff;
+            let d = (dst >> shift) & 0xff;
+            (s * sa * 255 + d * da * inv + denom / 2) / denom
+        };
+        return (a << 24) | (rb(16) << 16) | (rb(8) << 8) | rb(0);
+    }
     let rb = |shift: u32| -> u32 {
         let s = (src >> shift) & 0xff;
         let d = (dst >> shift) & 0xff;
         (s * sa + d * inv + 127) / 255
     };
-    let a = sa + ((dst >> 24) & 0xff) * inv / 255;
+    let a = sa + da * inv / 255;
     (a << 24) | (rb(16) << 16) | (rb(8) << 8) | rb(0)
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::blend;
+
+    #[test]
+    fn opaque_destination_keeps_the_fast_path_pixels() {
+        // 保持既有像素基线：不透明底仍走无除法公式。
+        assert_eq!(blend(0xFF10_2030, 0x8040_A0B0), 0xFF28_6070);
+    }
+
+    #[test]
+    fn transparent_destination_preserves_the_source_exactly() {
+        assert_eq!(blend(0x0000_0000, 0x8040_2010), 0x8040_2010);
+    }
+
+    #[test]
+    fn translucent_over_translucent_uses_straight_alpha_source_over() {
+        // 手工按 out_c = (s*sa + d*da*(1-sa)) / out_a 逐项算出的期望值。
+        assert_eq!(blend(0x8040_6080, 0x80C0_2040), 0xC095_3555);
+    }
 }
 
 /// 圆角矩形的 SDF：`q = |p - center| - half + r`，`d = min(max(qx,qy),0)+|max(q,0)|-r`。

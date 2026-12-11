@@ -131,6 +131,11 @@ pub struct CommandPalette {
     rect: Rect,
     /// 居中面板矩形。
     panel: Rect,
+    /// 最近一次渲染查询框时得到的 IME 候选锚点。
+    ///
+    /// 查询文本变化后必须失效；`Widget::ime_anchor` 和 `Compose` 事件都只使用
+    /// 已经由渲染确认过的坐标，避免候选窗先跳到面板左边缘再回跳。
+    last_ime_anchor: Option<Pos>,
     scale: f32,
 }
 
@@ -153,6 +158,7 @@ impl CommandPalette {
             captured_return_focus: None,
             rect: Rect::ZERO,
             panel: Rect::ZERO,
+            last_ime_anchor: None,
             scale: 1.0,
         };
         palette.rebuild_filter(true);
@@ -200,6 +206,7 @@ impl CommandPalette {
         self.open = true;
         self.query.clear();
         self.preedit.clear();
+        self.last_ime_anchor = None;
         self.captured_return_focus = None;
         self.rebuild_filter(true);
     }
@@ -211,6 +218,7 @@ impl CommandPalette {
     pub fn close(&mut self) {
         self.open = false;
         self.preedit.clear();
+        self.last_ime_anchor = None;
     }
 
     /// 面板当前是否打开。
@@ -229,6 +237,7 @@ impl CommandPalette {
     pub fn set_query(&mut self, query: impl Into<String>) {
         self.query = query.into();
         self.preedit.clear();
+        self.last_ime_anchor = None;
         self.rebuild_filter(true);
     }
 
@@ -445,6 +454,8 @@ impl CommandPalette {
             .map(str::to_string);
         self.open = false;
         self.preedit.clear();
+        self.last_ime_anchor = None;
+        ctx.clear_ime_candidate();
         if let Some(target) = target {
             ctx.request_focus(target);
         }
@@ -556,6 +567,7 @@ impl Widget for CommandPalette {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.last_ime_anchor = None;
         self.scale = normalize_scale(metrics.scale());
         let scale = self.ui_scale();
         let margin = PANEL_MARGIN * scale;
@@ -602,13 +614,19 @@ impl Widget for CommandPalette {
                 }
                 EventResult::Handled
             }
+            UiEvent::Focus(false) => {
+                let had_preedit = !self.preedit.is_empty();
+                self.preedit.clear();
+                self.last_ime_anchor = None;
+                ctx.clear_ime_candidate();
+                if had_preedit {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
             UiEvent::Action { name, args } if name == "select" => {
-                let index = args
-                    .get("index")
-                    .and_then(Json::as_f64)
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .map(|value| value as usize);
-                let Some(index) = index.filter(|index| *index < self.filtered.len()) else {
+                let Some(index) = crate::action_arg_index(args, self.filtered.len()) else {
                     return EventResult::Handled;
                 };
                 let changed = self.set_highlight(index);
@@ -647,6 +665,8 @@ impl Widget for CommandPalette {
                     Key::Backspace => {
                         if self.query.pop().is_some() {
                             self.preedit.clear();
+                            self.last_ime_anchor = None;
+                            ctx.clear_ime_candidate();
                             self.rebuild_filter(true);
                             EventResult::Relayout
                         } else {
@@ -658,6 +678,8 @@ impl Widget for CommandPalette {
                     {
                         self.query.push(*character);
                         self.preedit.clear();
+                        self.last_ime_anchor = None;
+                        ctx.clear_ime_candidate();
                         self.rebuild_filter(true);
                         EventResult::Relayout
                     }
@@ -670,6 +692,8 @@ impl Widget for CommandPalette {
                 }
                 self.query.push_str(text);
                 self.preedit.clear();
+                self.last_ime_anchor = None;
+                ctx.clear_ime_candidate();
                 self.rebuild_filter(true);
                 EventResult::Relayout
             }
@@ -677,7 +701,12 @@ impl Widget for CommandPalette {
                 if self.preedit == *text {
                     return EventResult::Handled;
                 }
+                let anchor = self.last_ime_anchor;
                 self.preedit = text.clone();
+                self.last_ime_anchor = None;
+                if let Some(anchor) = anchor {
+                    ctx.set_ime_candidate(anchor);
+                }
                 EventResult::Redraw
             }
             UiEvent::MouseUp {
@@ -712,6 +741,7 @@ impl Widget for CommandPalette {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         if !self.open || self.rect.w <= 0.0 || self.rect.h <= 0.0 {
+            self.last_ime_anchor = None;
             return;
         }
         let scale = self.ui_scale();
@@ -751,6 +781,7 @@ impl Widget for CommandPalette {
         let line_h = ctx.line_height(&TextStyle::fg(text_fg));
         let text_y = query.y + ((query.h - line_h) * 0.5).max(0.0);
         let text_x = query.x + ITEM_PAD * scale;
+        let mut caret_x = text_x;
         ctx.push_clip(query);
         if self.query.is_empty() && self.preedit.is_empty() {
             ctx.draw_text(
@@ -768,8 +799,11 @@ impl Widget for CommandPalette {
                 let preedit_style = TextStyle::fg(text_fg).underline();
                 ctx.draw_text(Pos::new(x, text_y), &self.preedit, &preedit_style);
             }
+            caret_x = x;
         }
         ctx.pop_clip();
+        let max_x = (query.right() - ITEM_PAD * scale).max(text_x);
+        self.last_ime_anchor = Some(Pos::new(caret_x.clamp(text_x, max_x), text_y + line_h));
 
         let list = self.list_rect();
         if self.filtered.is_empty() {
@@ -834,6 +868,14 @@ impl Widget for CommandPalette {
             semantics = semantics.action_spec_named("select", InputKind::Number, "index");
         }
         semantics
+    }
+
+    fn ime_anchor(&self) -> Option<Pos> {
+        if self.open {
+            self.last_ime_anchor
+        } else {
+            None
+        }
     }
 
     fn a11y_virtual_children(&self) -> Vec<NodeInfo> {
@@ -1428,6 +1470,139 @@ mod tests {
             EventResult::Relayout
         );
         assert_eq!(palette.query(), "gi");
+    }
+
+    #[test]
+    fn select_action_rejects_fraction_non_finite_and_out_of_range_indexes() {
+        let mut palette = sample();
+        palette.open();
+        arrange(&mut palette);
+        let before = palette.highlighted();
+        let mut ctx = ctx();
+
+        for value in [0.5_f64, -1.0, f64::NAN, f64::INFINITY, 99.0] {
+            assert_eq!(
+                palette.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "select".to_string(),
+                        args: Json::obj().set("index", value),
+                    },
+                ),
+                EventResult::Handled
+            );
+            assert!(palette.is_open(), "无效索引不得执行命令或关闭面板：{value}");
+            assert!(ctx.commands.is_empty());
+            assert_eq!(palette.highlighted(), before);
+        }
+    }
+
+    #[test]
+    fn compose_uses_rendered_caret_anchor_instead_of_query_left_edge() {
+        let mut palette = sample();
+        palette.open();
+        palette.set_query("git");
+        arrange(&mut palette);
+        let mut recorder = Recorder::default();
+        palette.render(&mut recorder);
+        let anchor = palette.ime_anchor().expect("查询框渲染后必须发布 IME 锚点");
+        assert!(anchor.x > palette.query_rect().x);
+
+        let mut ctx = ctx();
+        assert_eq!(
+            palette.event(&mut ctx, &UiEvent::Compose("提交".to_string())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            ctx.ime_candidate,
+            Some(anchor),
+            "组字事件必须复用上一帧的插入符坐标"
+        );
+        assert!(
+            palette.ime_anchor().is_none(),
+            "查询框内容变化后必须等待下一帧重新校准"
+        );
+
+        let mut recorder = Recorder::default();
+        palette.render(&mut recorder);
+        assert!(palette.ime_anchor().is_some());
+        palette.close();
+        assert!(palette.ime_anchor().is_none(), "关闭后不得残留 IME 锚点");
+    }
+
+    #[test]
+    fn real_tree_exposes_command_palette_ime_anchor_and_pending_candidate() {
+        let mut palette = sample();
+        palette.open();
+        let mut tree = UiTree::new(Box::new(palette));
+        tree.layout(Size::new(W, H), &Metrics);
+        tree.set_focus(Some("palette".to_string()))
+            .expect("打开的命令面板应可聚焦");
+
+        let mut recorder = Recorder::default();
+        tree.render(&mut recorder);
+        let anchor = tree
+            .focused_ime_anchor()
+            .expect("真实树中渲染后必须能查询到命令面板 IME 锚点");
+
+        tree.dispatch(&UiEvent::Compose("重新".to_string()));
+        assert_eq!(
+            tree.take_pending_ime(),
+            Some(anchor),
+            "真实事件分发必须把候选窗请求钉到查询框插入符"
+        );
+
+        let mut recorder = Recorder::default();
+        tree.render(&mut recorder);
+        assert!(
+            tree.focused_ime_anchor().is_some(),
+            "组字串重绘后应重新发布持续 IME 锚点"
+        );
+
+        tree.dispatch(&UiEvent::Compose("提交".to_string()));
+        assert!(
+            tree.take_pending_ime().is_some(),
+            "重新组字后必须产生新的候选窗请求"
+        );
+        tree.dispatch(&UiEvent::Text("提交".to_string()));
+        assert_eq!(
+            tree.take_pending_ime(),
+            None,
+            "提交查询文本后必须清掉提交前的候选窗坐标"
+        );
+    }
+
+    #[test]
+    fn blur_clears_preedit_ime_anchor_and_pending_candidate() {
+        let mut palette = sample();
+        palette.open();
+        arrange(&mut palette);
+        let mut recorder = Recorder::default();
+        palette.render(&mut recorder);
+        assert!(palette.ime_anchor().is_some());
+
+        let mut compose_ctx = ctx();
+        assert_eq!(
+            palette.event(&mut compose_ctx, &UiEvent::Compose("ni".to_string())),
+            EventResult::Redraw
+        );
+        assert_eq!(palette.preedit(), "ni");
+        assert!(compose_ctx.ime_candidate.is_some());
+
+        let mut blur_ctx = ctx();
+        assert_eq!(
+            palette.event(&mut blur_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(palette.preedit().is_empty(), "失焦必须清空组字串");
+        assert!(
+            palette.ime_anchor().is_none(),
+            "失焦后不得继续发布旧插入符锚点"
+        );
+        assert!(
+            blur_ctx.ime_candidate.is_none(),
+            "失焦不得提交新的候选窗位置"
+        );
     }
 
     #[test]

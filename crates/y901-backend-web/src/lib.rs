@@ -964,6 +964,16 @@ pub struct WasmWindow<'a> {
     pub fullscreen_error: &'a FullscreenErrorSlot,
 }
 
+fn apply_web_window_attributes(attributes: y901_runtime::WindowAttributes) -> Result<(), String> {
+    if attributes.is_empty() {
+        return Ok(());
+    }
+    Err(
+        "apply_window_attributes: Web 后端是单 canvas，不支持桌面窗口位置/尺寸约束/可缩放性"
+            .to_string(),
+    )
+}
+
 impl WindowBackend for WasmWindow<'_> {
     /// **非阻塞**：wasm 不使用 `run_loop`，本方法只被 `frame_step` 之外的路径调用。
     /// 按约定**永远返回 `Some`**（`None` 在桌面表示"窗口被关闭"）。
@@ -1117,6 +1127,13 @@ impl WindowBackend for WasmWindow<'_> {
     /// 给 mock / 旧后端的占位，不能让 Web 调用方误以为已经全屏。
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
         set_fullscreen_with_slot(self.canvas, on, self.fullscreen_error)
+    }
+
+    fn apply_window_attributes(
+        &mut self,
+        attributes: y901_runtime::WindowAttributes,
+    ) -> Result<(), String> {
+        apply_web_window_attributes(attributes)
     }
 
     /// 本后端的分阶段统计种类（Web = Canvas2D / WebGL2 场景混合路径）。
@@ -2216,7 +2233,7 @@ fn run_frame(state: &mut WasmState, dt_ms: f64) -> Result<FrameStats, String> {
                     .get(StageId::CanvasBlit)
                     .map(|duration| duration.as_micros() as u64);
                 if let Some((profile, total)) = state.debug.profile.as_mut().zip(total) {
-                    profile.record(
+                    profile.record_with_stats(
                         total.as_micros() as u64,
                         FrameMeta {
                             had_work: frame.had_work,
@@ -2226,6 +2243,7 @@ fn run_frame(state: &mut WasmState, dt_ms: f64) -> Result<FrameStats, String> {
                             present_stage: present_us.map(|_| StageId::CanvasBlit.name()),
                             presented: frame.presented,
                         },
+                        Some(&*stats),
                     );
                 }
                 state.debug.last_render_stats = Some(*stats);
@@ -2274,7 +2292,7 @@ fn advance_tick(state: &mut WasmState, dt_ms: f64, frame: &FrameStats) {
     let period_ms = y901_runtime::runtime::tick_period_ms(
         frame.had_work,
         frame.presented,
-        tree.tick_subscribers(),
+        y901_runtime::runtime::tick_subscriber_budget(tree),
     );
     state.last_tick_period_ms = period_ms;
     state.tick_elapsed_ms += dt_ms.max(0.0);
@@ -3516,6 +3534,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text: String::new(),
                     composition: true,
+                    epoch: 0,
                 });
             });
             let target: bindings::EventTarget = global_window_target();
@@ -3546,6 +3565,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text: ce.data(),
                     composition: true,
+                    epoch: 0,
                 });
             });
             let target: bindings::EventTarget = global_window_target();
@@ -3612,6 +3632,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                     evs.borrow_mut().push_back(RawEvent::Ime {
                         text,
                         composition: false,
+                        epoch: 0,
                     });
                 } else {
                     last_for.borrow_mut().clear();
@@ -3699,6 +3720,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text,
                     composition: false,
+                    epoch: 0,
                 });
             });
             let target: bindings::EventTarget = global_window_target();
@@ -4049,6 +4071,19 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
         &mut self,
         _initial: Vec<y901_runtime::Options>,
         _make: y901_runtime::session::SessionWindowFactory,
+    ) -> Result<(), String> {
+        Err(
+            "run_session: Web 后端是单 page/canvas，不支持运行期多窗口；\
+             请用 create_runtime_on 为每个 canvas 建立独立 runtime"
+                .to_string(),
+        )
+    }
+
+    fn run_session_with_handle(
+        &mut self,
+        _initial: Vec<y901_runtime::Options>,
+        _make: y901_runtime::session::SessionWindowFactory,
+        _on_ready: Box<dyn FnOnce(y901_runtime::session::SessionHandle)>,
     ) -> Result<(), String> {
         Err(
             "run_session: Web 后端是单 page/canvas，不支持运行期多窗口；\
@@ -4872,6 +4907,7 @@ mod debug_tests {
             RawEvent::Ime {
                 text: "ni".to_string(),
                 composition: true,
+                epoch: 0,
             },
             RawEvent::MouseMove { x: 1.0, y: 2.0 },
             RawEvent::MouseDown {
@@ -5049,5 +5085,19 @@ mod editable_mirror_gate_tests {
                 "多行镜像应接受纯文本换行"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod window_attribute_tests {
+    use super::apply_web_window_attributes;
+    use y901_runtime::WindowAttributes;
+
+    #[test]
+    fn empty_attributes_are_a_successful_noop_but_real_changes_are_unsupported() {
+        apply_web_window_attributes(WindowAttributes::new()).expect("空更新必须成功");
+        let error = apply_web_window_attributes(WindowAttributes::new().with_min_size(320, 200))
+            .expect_err("Web 必须明确拒绝桌面窗口属性");
+        assert!(error.contains("单 canvas"), "{error}");
     }
 }

@@ -201,7 +201,7 @@ impl Theme {
     /// | 语义角色 | 视觉槽位 |
     /// |---|---|
     /// | `switch` / `slider` / `checkbox` | `button` |
-    /// | `alert` | `panel` |
+    /// | `alert` / `group` / `status` | `panel` |
     pub const fn slot(role: Role) -> usize {
         let name = role.0;
         // 语义别名先查（"读屏器念对"与"配色不变"两件事都要成立）。
@@ -212,7 +212,7 @@ impl Theme {
         {
             return 1; // button 槽
         }
-        if str_eq(name, "alert") {
+        if str_eq(name, "alert") || str_eq(name, "group") || str_eq(name, "status") {
             return 0; // panel 槽
         }
         if str_eq(name, "table")
@@ -293,7 +293,7 @@ impl Theme {
         if name == "switch" || name == "slider" || name == "checkbox" {
             return 1;
         }
-        if name == "alert" {
+        if name == "alert" || name == "group" || name == "status" {
             return 0;
         }
         if name == "table"

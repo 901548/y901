@@ -20,6 +20,15 @@ use crate::render_stats::BackendKind;
 
 pub use y901_ui::tree::{DebugNodeOrigin, DebugNodeRef};
 
+/// 诊断包接收器。
+///
+/// runtime 只把已经过 [`crate::diagnostic::bundle_json`] allowlist 重建的 JSON
+/// 交给它；不会传原始 `UiTree`、控件文本、IME/剪贴板内容或文件路径。
+///
+/// 回调在 UI 线程的帧边界执行，必须短小、非阻塞。需要写文件或上报网络的
+/// 调用方应先入队，再由自己的后台线程处理。
+pub type DiagnosticSink = Arc<dyn Fn(Json) + Send + Sync + 'static>;
+
 /// 一次统一诊断快照。
 ///
 /// `json` 是诊断 schema，包含 `tree` 摘要、最近完成帧元数据与可选
@@ -171,6 +180,28 @@ struct State {
     executing_reads: HashSet<u64>,
     cancelled_reads: HashSet<u64>,
     read_results: HashMap<u64, DebugReadResult>,
+    diagnostic_sink: Option<DiagnosticSink>,
+    bundle_requested: bool,
+    last_bundle: Option<Json>,
+}
+
+struct DetachCleanup {
+    waker: Option<Arc<dyn crate::Waker>>,
+    diagnostic_sink: Option<DiagnosticSink>,
+    last_bundle: Option<Json>,
+}
+
+impl DetachCleanup {
+    fn release(self) {
+        let Self {
+            waker,
+            diagnostic_sink,
+            last_bundle,
+        } = self;
+        drop(waker);
+        drop(diagnostic_sink);
+        drop(last_bundle);
+    }
 }
 
 impl State {
@@ -194,6 +225,9 @@ impl State {
             executing_reads: HashSet::new(),
             cancelled_reads: HashSet::new(),
             read_results: HashMap::new(),
+            diagnostic_sink: None,
+            bundle_requested: false,
+            last_bundle: None,
         }
     }
 }
@@ -274,6 +308,83 @@ impl DebugProbe {
         let mut state = self.lock();
         if !state.closed {
             state.clear_trace_seq = state.clear_trace_seq.wrapping_add(1);
+        }
+    }
+
+    /// 设置或清除诊断包接收器。
+    ///
+    /// 接收器保存的是脱敏后的 `Json`，由 Inspector 的导出快捷键或
+    /// [`DebugProbe::request_diagnostic_bundle`] 触发。传 `None` 可取消；
+    /// probe detach 时接收器会被释放。
+    pub fn set_diagnostic_sink(&self, sink: Option<DiagnosticSink>) {
+        let old = {
+            let mut state = self.lock();
+            if state.closed {
+                // probe 已关闭时，新 sink 也必须移到锁外析构：回调析构可能重入。
+                sink
+            } else {
+                std::mem::replace(&mut state.diagnostic_sink, sink)
+            }
+        };
+        drop(old);
+    }
+
+    /// 请求在一个帧边界生成并投递一份脱敏诊断包。
+    ///
+    /// 返回 `false` 表示 probe 已关闭。请求会唤醒空闲事件循环；同一帧的多次
+    /// 请求会合并成一次。没有设置接收器时，包仍会保存在 probe 中，可用
+    /// [`DebugProbe::take_diagnostic_bundle`] 取走。
+    pub fn request_diagnostic_bundle(&self) -> bool {
+        let mut state = self.lock();
+        if state.closed {
+            return false;
+        }
+        state.bundle_requested = true;
+        drop(state);
+        self.wake_event_loop();
+        true
+    }
+
+    /// 取走最近一次生成的诊断包。
+    ///
+    /// 语义是“取走”：第二次调用返回 `None`。没有接收器或接收器尚未被
+    /// UI 线程执行时也返回 `None`；probe detach 后始终返回 `None`。
+    pub fn take_diagnostic_bundle(&self) -> Option<Json> {
+        self.lock().last_bundle.take()
+    }
+
+    pub(crate) fn take_diagnostic_bundle_request(&self) -> bool {
+        let mut state = self.lock();
+        if state.closed {
+            return false;
+        }
+        std::mem::take(&mut state.bundle_requested)
+    }
+
+    /// 为一次帧边界诊断包采集分配快照序号。
+    ///
+    /// 诊断包与 [`Self::snapshot`] 共用同一单调 generation；诊断包不经过
+    /// `publish_snapshot` 的等待者合并路径，因此必须显式推进，不能固定写 0。
+    pub(crate) fn next_diagnostic_generation(&self) -> u64 {
+        let mut state = self.lock();
+        if !state.closed {
+            state.generation = state.generation.wrapping_add(1);
+        }
+        state.generation
+    }
+
+    pub(crate) fn publish_diagnostic_bundle(&self, bundle: Json) {
+        let sink = {
+            let mut state = self.lock();
+            if state.closed {
+                return;
+            }
+            state.last_bundle = Some(bundle.clone());
+            state.diagnostic_sink.clone()
+        };
+        // 回调必须在锁外执行：接收器可能反过来调用 probe，持锁会死锁。
+        if let Some(sink) = sink {
+            sink(bundle);
         }
     }
 
@@ -513,7 +624,9 @@ impl DebugProbe {
             if state.closed {
                 (Some(waker), false)
             } else {
-                let pending = state.pending_request.is_some() || !state.pending_reads.is_empty();
+                let pending = state.pending_request.is_some()
+                    || !state.pending_reads.is_empty()
+                    || state.bundle_requested;
                 (state.waker.replace(waker), pending)
             }
         };
@@ -587,13 +700,14 @@ impl DebugProbe {
         Ok(())
     }
 
-    /// 解除绑定、清空上一份摘要并唤醒全部等待者。
+    /// 解除绑定、清空快照与诊断缓存并唤醒全部等待者。
     pub(crate) fn detach(&self) {
-        let waker = {
+        let cleanup = {
             let mut state = self.lock();
             Self::detach_locked(&mut state)
         };
-        drop(waker);
+        // 锁外释放：waker / sink 的 Drop 可能反过来调用 probe。
+        cleanup.release();
         self.inner.changed.notify_all();
     }
 
@@ -602,19 +716,18 @@ impl DebugProbe {
     /// 若 `attach()` 已成功，guard 不得抢先关闭 probe，否则主循环刚启动
     /// 就会变成 Closed。真正的生命周期由 runtime 的 detach guard 负责。
     fn detach_if_unattached(&self) {
-        let waker = {
+        let cleanup = {
             let mut state = self.lock();
             if state.closed || state.attached {
                 return;
             }
             Self::detach_locked(&mut state)
         };
-        drop(waker);
+        cleanup.release();
         self.inner.changed.notify_all();
     }
 
-    fn detach_locked(state: &mut State) -> Option<Arc<dyn crate::Waker>> {
-        let waker = state.waker.take();
+    fn detach_locked(state: &mut State) -> DetachCleanup {
         state.attached = false;
         state.closed = true;
         state.ui_thread = None;
@@ -625,7 +738,12 @@ impl DebugProbe {
         state.executing_reads.clear();
         state.cancelled_reads.clear();
         state.read_results.clear();
-        waker
+        state.bundle_requested = false;
+        DetachCleanup {
+            waker: state.waker.take(),
+            diagnostic_sink: state.diagnostic_sink.take(),
+            last_bundle: state.last_bundle.take(),
+        }
     }
 
     /// 读取当前控制状态；由 UI 线程在帧边界调用。
@@ -657,7 +775,7 @@ impl DebugProbe {
     /// 是否有快照、树或查询请求需要在本帧边界执行。
     pub(crate) fn has_pending_work(&self) -> bool {
         let state = self.lock();
-        state.pending_request.is_some() || !state.pending_reads.is_empty()
+        state.pending_request.is_some() || !state.pending_reads.is_empty() || state.bundle_requested
     }
 
     /// 取走本帧要执行的树级只读请求，并将它们标记为 in-flight。
@@ -724,7 +842,7 @@ impl DebugProbe {
         state.generation = state.generation.wrapping_add(1);
         state.served_request = state.served_request.max(served);
         state.last_snapshot = Some(DebugSnapshot {
-            schema_version: 1,
+            schema_version: crate::DEBUG_SNAPSHOT_SCHEMA_VERSION,
             generation: state.generation,
             frame_id,
             backend,
@@ -752,6 +870,125 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
+    use std::sync::Mutex;
+
+    #[test]
+    fn diagnostic_bundle_request_is_coalesced_and_sink_receives_sanitized_json() {
+        let probe = DebugProbe::new();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        probe.set_diagnostic_sink(Some(Arc::new({
+            let received = Arc::clone(&received);
+            move |json| received.lock().unwrap().push(json)
+        })));
+
+        assert!(probe.request_diagnostic_bundle());
+        assert!(probe.request_diagnostic_bundle());
+        assert!(probe.take_diagnostic_bundle_request());
+        assert!(!probe.take_diagnostic_bundle_request());
+        assert!(probe.take_diagnostic_bundle().is_none());
+
+        let json = Json::obj()
+            .set("schemaVersion", crate::DEBUG_SNAPSHOT_SCHEMA_VERSION)
+            .set("privacy", Json::obj().set("textIncluded", false));
+        probe.publish_diagnostic_bundle(json.clone());
+
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(
+            received.lock().unwrap()[0].dump(),
+            json.dump(),
+            "sink must receive the exact allowlisted bundle"
+        );
+        assert_eq!(
+            probe.take_diagnostic_bundle().map(|bundle| bundle.dump()),
+            Some(json.dump())
+        );
+        assert!(probe.take_diagnostic_bundle().is_none());
+    }
+
+    #[test]
+    fn detach_clears_diagnostic_state_and_drops_sink_outside_lock() {
+        struct ReentrantDropSink {
+            probe: DebugProbe,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for ReentrantDropSink {
+            fn drop(&mut self) {
+                let _ = self.probe.take_diagnostic_bundle();
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let probe = DebugProbe::new();
+        assert!(probe.attach().is_ok());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let sink_drop = ReentrantDropSink {
+            probe: probe.clone(),
+            dropped: Arc::clone(&dropped),
+        };
+        probe.set_diagnostic_sink(Some(Arc::new(move |_| {
+            std::hint::black_box(&sink_drop);
+        })));
+        assert!(probe.request_diagnostic_bundle());
+        probe.publish_diagnostic_bundle(Json::obj().set("secret", "stale-bundle"));
+
+        let (tx, rx) = mpsc::channel();
+        let detacher = probe.clone();
+        let handle = std::thread::spawn(move || {
+            detacher.detach();
+            tx.send(()).expect("send detach result");
+        });
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("diagnostic sink must drop outside lock");
+        handle.join().expect("detacher");
+
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(probe.take_diagnostic_bundle().is_none());
+        let state = probe.lock();
+        assert!(!state.bundle_requested);
+        assert!(state.diagnostic_sink.is_none());
+        assert!(state.last_bundle.is_none());
+    }
+
+    #[test]
+    fn replacing_diagnostic_sink_drops_old_sink_outside_lock() {
+        struct ReentrantDropSink {
+            probe: DebugProbe,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for ReentrantDropSink {
+            fn drop(&mut self) {
+                // 若 sink 在 state 锁内析构，这里会死锁。
+                let _ = self.probe.controls();
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let probe = DebugProbe::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_guard = ReentrantDropSink {
+            probe: probe.clone(),
+            dropped: Arc::clone(&dropped),
+        };
+        let first: DiagnosticSink = Arc::new(move |_| {
+            std::hint::black_box(&drop_guard);
+        });
+        probe.set_diagnostic_sink(Some(first));
+
+        let (tx, rx) = mpsc::channel();
+        let replacer = probe.clone();
+        std::thread::spawn(move || {
+            let replacement: DiagnosticSink = Arc::new(|_| {});
+            replacer.set_diagnostic_sink(Some(replacement));
+            tx.send(()).expect("send replacement result");
+        });
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("替换诊断 sink 不得在锁内 drop");
+        assert!(dropped.load(Ordering::SeqCst));
+
+        probe.detach();
+    }
 
     #[test]
     fn duplicate_attach_is_rejected_and_detach_is_terminal() {
@@ -989,6 +1226,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn diagnostic_bundle_request_is_pending_work_and_wakes_new_waker() {
+        let probe = DebugProbe::new();
+        assert!(probe.attach().is_ok());
+        assert!(!probe.has_pending_work());
+
+        assert!(probe.request_diagnostic_bundle());
+        assert!(
+            probe.has_pending_work(),
+            "诊断包请求必须让事件循环立即回到帧边界"
+        );
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        probe.set_waker(Arc::new(CountingWaker(Arc::clone(&wakes))));
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "注入 waker 时已有诊断包请求也必须主动唤醒"
+        );
+
+        assert!(probe.take_diagnostic_bundle_request());
+        assert!(!probe.has_pending_work());
+        probe.detach();
+    }
+
     struct ReentrantDropWaker {
         probe: DebugProbe,
         dropped: Arc<AtomicBool>,
@@ -1127,6 +1388,18 @@ mod tests {
         assert_eq!(s2.generation, 1);
         assert_eq!(s1.frame_id, 7);
         assert_eq!(s2.frame_id, 7);
+    }
+
+    #[test]
+    fn diagnostic_generation_advances_without_waiters() {
+        let probe = DebugProbe::new();
+        assert_eq!(probe.next_diagnostic_generation(), 1);
+        assert_eq!(probe.next_diagnostic_generation(), 2);
+        assert_eq!(
+            probe.lock().generation,
+            2,
+            "诊断包采集也必须推进统一的快照序号"
+        );
     }
 
     #[test]

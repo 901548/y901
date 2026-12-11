@@ -14,7 +14,7 @@ use y901_ui::text::TextBuffer;
 use y901_ui::{
     cluster_boundaries, Color, Command, Constraints, Dimension, Edges, EventCtx, EventResult,
     FlexItem, Json, Key, Modifiers, Pos, Rect, RenderCtx, Role, Semantics, Size, State,
-    TextMetrics, TextStyle, UiEvent, Widget,
+    TextMetrics, TextStyle, UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 光标闪烁周期。
@@ -116,6 +116,8 @@ pub struct TextInput {
     scroll_x: f32,
     /// 最近一次 arrange 得到的内容宽度。
     inner_w: f32,
+    /// 最近一次布局的行高（物理像素）；IME 候选锚点必须与文字同一 DPI。
+    line_h: f32,
 
     focused: bool,
     /// 外部注入的控件样式（`None` = 走主题）。
@@ -131,10 +133,11 @@ pub struct TextInput {
     caret_visible: bool,
     last_blink: Instant,
     /// 上一次左键按下的时间与位置：用于识别**双击**（选词）。
-    ///
-    /// 为什么不用系统双击消息：三个后端（Win32/X11/Web）都得各自翻译一遍，
-    /// 而"时间 + 距离"这两个量在任何后端都拿得到，判定逻辑只写一份。
     last_click: Option<(Instant, Pos)>,
+    /// 双击选词的最大间隔；未显式设置时跟随 `EventCtx` 中的平台值。
+    double_click_window: Duration,
+    /// `true` = 应用显式设置过间隔，平台注入值不得覆盖。
+    double_click_window_explicit: bool,
 
     /// IME 预编辑串：画成覆盖层，不进 buffer。
     preedit: String,
@@ -191,6 +194,7 @@ impl TextInput {
             wide_w: 16.0,
             scroll_x: 0.0,
             inner_w: 0.0,
+            line_h: 16.0,
             focused: false,
             widget_style: None,
             dragging: false,
@@ -198,6 +202,8 @@ impl TextInput {
             caret_visible: true,
             last_blink: Instant::now(),
             last_click: None,
+            double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
+            double_click_window_explicit: false,
             preedit: String::new(),
             clipboard: Box::new(NullClipboard),
             version: 0,
@@ -228,6 +234,28 @@ impl TextInput {
     pub fn password(mut self, on: bool) -> Self {
         self.password = on;
         self
+    }
+
+    /// 设置双击选词的最大间隔。
+    ///
+    /// 未调用本方法时，控件跟随 `UiTree::set_double_click_window` 注入的平台值；
+    /// 平台未提供时使用 400ms 兜底。调用本方法后，该值优先于平台值。
+    /// `Duration::ZERO` 等价于禁用双击选词。
+    ///
+    /// 桌面运行时只在窗口启动时读取一次系统设置；系统值运行中变化时，应用需
+    /// 再次调用 `UiTree::set_double_click_window`。控件在下一次收到事件后采用新值，
+    /// 因此刚改完树级值、尚未派发事件时，[`Self::get_double_click_window`] 仍可能是旧值。
+    pub fn double_click_window(mut self, window: Duration) -> Self {
+        self.double_click_window = window;
+        self.double_click_window_explicit = true;
+        self
+    }
+
+    /// 当前双击选词判定间隔。
+    ///
+    /// 未显式覆盖时，该值在控件处理下一次事件时从树级平台值同步。
+    pub fn get_double_click_window(&self) -> Duration {
+        self.double_click_window
     }
 
     /// 运行时开关密码模式（**不自动标脏**：调用方随后必须 `invalidate(id)`，
@@ -694,17 +722,26 @@ impl TextInput {
         self.scroll_x = self.scroll_x.clamp(0.0, max_scroll);
     }
 
-    /// 这次按下是否算**双击**（与上一次按下同位置、间隔 < 400ms）。
+    /// 这次按下是否算**双击**（与上一次按下同位置、间隔在平台窗口内）。
     ///
     /// 位置容差 4 逻辑像素：真实双击时手会抖一两个像素，严格相等几乎永远不成立。
     fn is_double_click(&self, pos: Pos) -> bool {
-        const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
         const TOLERANCE: f32 = 4.0;
         match self.last_click {
-            Some((at, prev)) if at.elapsed() < DOUBLE_CLICK => {
+            Some((at, prev))
+                if !self.double_click_window.is_zero()
+                    && at.elapsed() <= self.double_click_window =>
+            {
                 (prev.x - pos.x).abs() <= TOLERANCE && (prev.y - pos.y).abs() <= TOLERANCE
             }
             _ => false,
+        }
+    }
+
+    /// 未显式覆盖时跟随树级平台双击间隔。
+    fn sync_double_click_window(&mut self, ctx: &EventCtx) {
+        if !self.double_click_window_explicit {
+            self.double_click_window = ctx.double_click_window();
         }
     }
 
@@ -939,6 +976,7 @@ impl Widget for TextInput {
 
         self.ui_scale = metrics.scale();
         let line_h = metrics.line_height(&self.style);
+        self.line_h = line_h;
         let pad = self.padding_scaled(metrics.scale());
         let padding_h = pad.horizontal();
         let padding_v = pad.vertical();
@@ -974,6 +1012,7 @@ impl Widget for TextInput {
     ) {
         self.rect = rect;
         self.ui_scale = metrics.scale();
+        self.line_h = metrics.line_height(&self.style);
         self.inner_w = (rect.w - self.padding_scaled(metrics.scale()).horizontal()).max(0.0);
         self.layout_from_metrics(metrics);
         self.ensure_caret_visible();
@@ -994,6 +1033,7 @@ impl Widget for TextInput {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        self.sync_double_click_window(ctx);
         let epoch = self.text_epoch;
         // 事件主体放在一次性闭包里：这样 `return` 仍只结束本次处理，
         // 而文本真的变化后可以在外层统一回调 / 发命令。
@@ -1008,6 +1048,8 @@ impl Widget for TextInput {
                 self.caret_visible = false;
                 self.last_blink = Instant::now();
                 self.preedit.clear();
+                ctx.clear_ime_candidate();
+                self.last_click = None;
                 return if was_focused || had_preedit {
                     EventResult::Redraw
                 } else {
@@ -1093,10 +1135,21 @@ impl Widget for TextInput {
                     if !self.focused {
                         return EventResult::Ignored;
                     }
+                    if text.is_empty() {
+                        let had_preedit = !self.preedit.is_empty();
+                        self.preedit.clear();
+                        ctx.clear_ime_candidate();
+                        return if had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        };
+                    }
                     // **提交即消费预编辑串**：`Compose` 只写 `preedit`，`Text` 才写 `buffer`。
                     // 若不清，上一次 `compositionupdate` 的字串会继续被画在游标处，
                     // 看上去就像"多出一个字"。
                     self.preedit.clear();
+                    ctx.clear_ime_candidate();
                     self.buffer.insert_str(text);
                     self.touch_text();
                     // **布局不变**：宽度已由父级锁死（见 `measure`），
@@ -1109,6 +1162,7 @@ impl Widget for TextInput {
                         return EventResult::Ignored;
                     }
                     let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                    ctx.clear_ime_candidate();
                     self.handle_key(ctx, *key, *modifiers, repeat)
                 }
 
@@ -1124,7 +1178,7 @@ impl Widget for TextInput {
                         + self.x_of_byte(self.buffer.cursor())
                         - self.scroll_x;
                     let caret_y = self.rect.y + self.padding_scaled(self.ui_scale).top;
-                    ctx.set_ime_candidate(Pos::new(caret_x, caret_y + 16.0));
+                    ctx.set_ime_candidate(Pos::new(caret_x, caret_y + self.line_h));
                     EventResult::Redraw
                 }
 
@@ -1174,6 +1228,7 @@ impl Widget for TextInput {
                             .to_string();
                         // 插入是新的文本提交，旧组合串不能继续叠在游标上。
                         self.preedit.clear();
+                        ctx.clear_ime_candidate();
                         self.buffer.insert_str(&text);
                         self.touch_text();
                         EventResult::Redraw
@@ -1192,6 +1247,7 @@ impl Widget for TextInput {
                         let selection_before = (self.buffer.anchor(), self.buffer.cursor());
                         let had_preedit = !self.preedit.is_empty();
                         self.preedit.clear();
+                        ctx.clear_ime_candidate();
                         let text_changed = self.buffer.replace_text(text, anchor, cursor);
                         let selection_changed =
                             selection_before != (self.buffer.anchor(), self.buffer.cursor());
@@ -1415,6 +1471,17 @@ impl Widget for TextInput {
         sem
     }
 
+    fn ime_anchor(&self) -> Option<Pos> {
+        if !self.focused {
+            return None;
+        }
+        let padding = self.padding_scaled(self.ui_scale);
+        let caret_x =
+            self.rect.x + padding.left + self.x_of_byte(self.buffer.cursor()) - self.scroll_x;
+        let caret_y = self.rect.y + padding.top;
+        Some(Pos::new(caret_x, caret_y + self.line_h))
+    }
+
     fn padding(&self) -> Edges {
         self.padding
     }
@@ -1431,7 +1498,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Axis, EventPhase, MouseButton, ShapedLineMetrics, TextCaret};
+    use y901_ui::{Axis, EventPhase, MouseButton, ShapedLineMetrics, TextCaret, UiTree};
 
     /// 等宽度量：ASCII 8px，CJK 16px。
     struct Mono;
@@ -1552,6 +1619,41 @@ mod tests {
         mount(widget);
         let mut c = ctx();
         let _ = widget.event(&mut c, &UiEvent::Focus(true));
+    }
+
+    #[test]
+    fn ime_anchor_uses_the_scaled_line_height() {
+        struct ScaledMono;
+
+        impl TextMetrics for ScaledMono {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 16.0, 32.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                32.0
+            }
+            fn scale(&self) -> f32 {
+                2.0
+            }
+        }
+
+        let mut input = TextInput::new("scaled.ime");
+        let mut cache = LayoutCache::new();
+        input.measure(
+            &ScaledMono,
+            Constraints::loose(Size::new(480.0, 48.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 480.0, 48.0), &ScaledMono, &mut cache);
+        let mut c = ctx();
+        let _ = input.event(&mut c, &UiEvent::Focus(true));
+
+        let anchor = input.ime_anchor().expect("聚焦后应有 IME 锚点");
+        assert_eq!(anchor.x, 16.0, "padding.left 必须按 DPI 缩放");
+        assert_eq!(
+            anchor.y, 40.0,
+            "锚点应在 padding.top(8) + 缩放后行高(32) 处，而不是固定 16px"
+        );
     }
 
     #[test]
@@ -2239,22 +2341,82 @@ mod tests {
     }
 
     #[test]
+    fn text_commit_clears_tree_pending_ime_candidate() {
+        let mut tree = UiTree::new(Box::new(TextInput::new("ime.tree")));
+        tree.layout(Size::new(240.0, 24.0), &Mono);
+        tree.set_focus(Some("ime.tree".to_string()))
+            .expect("文本框应可聚焦");
+
+        tree.dispatch(&UiEvent::Compose("ni".into()));
+        assert!(
+            tree.take_pending_ime().is_some(),
+            "组字事件必须产生候选窗请求"
+        );
+
+        tree.dispatch(&UiEvent::Compose("ni".into()));
+        tree.dispatch(&UiEvent::Text("你".into()));
+        assert_eq!(
+            tree.take_pending_ime(),
+            None,
+            "提交后不得把提交前的候选窗坐标留给下一帧"
+        );
+    }
+
+    #[test]
+    fn empty_text_commit_only_clears_preedit() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_for = Rc::clone(&calls);
+        let mut input = TextInput::new("t")
+            .with_text("已有")
+            .on_change(move |_| calls_for.set(calls_for.get() + 1));
+        mount_focused(&mut input);
+
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Compose("ni".into()));
+        assert_eq!(input.preedit(), "ni");
+        let before = input.revision();
+
+        let result = input.event(&mut c, &UiEvent::Text(String::new()));
+        assert_eq!(result, EventResult::Redraw, "清掉可见预编辑需要重绘");
+        assert_eq!(input.text(), "已有", "空提交不得改动正文");
+        assert_eq!(input.revision(), before, "空提交不得让 revision 增长");
+        assert_eq!(calls.get(), 0, "空提交不得触发 on_change");
+        assert!(input.preedit().is_empty(), "空提交必须清掉预编辑串");
+
+        let result = input.event(&mut c, &UiEvent::Text(String::new()));
+        assert_eq!(
+            result,
+            EventResult::Ignored,
+            "无预编辑的空提交必须是无副作用 no-op"
+        );
+        assert_eq!(input.text(), "已有");
+        assert_eq!(input.revision(), before);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
     fn focus_loss_clears_preedit_even_when_disabled() {
         let mut input = TextInput::new("t").with_text("abc");
         mount_focused(&mut input);
         let mut c = ctx();
         input.event(&mut c, &UiEvent::Compose("nihao".into()));
         assert_eq!(input.preedit(), "nihao");
+        input.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
 
         let mut c = ctx();
         let result = input.event(&mut c, &UiEvent::Focus(false));
         assert_eq!(result, EventResult::Redraw);
         assert!(!input.is_focused());
         assert!(input.preedit().is_empty(), "失焦不得保留 IME 组合串");
+        assert!(
+            input.last_click.is_none(),
+            "失焦后不得保留上一次点击的双击判定"
+        );
 
         let mut disabled = TextInput::new("d").with_text("abc").disabled(true);
         disabled.focused = true;
         disabled.preedit = "遗留".into();
+        disabled.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
         let mut c = ctx();
         let result = disabled.event(&mut c, &UiEvent::Focus(false));
         assert_eq!(result, EventResult::Redraw);
@@ -2262,6 +2424,10 @@ mod tests {
         assert!(
             disabled.preedit().is_empty(),
             "禁用状态收到迟到的失焦也必须清理组合串"
+        );
+        assert!(
+            disabled.last_click.is_none(),
+            "禁用状态收到迟到的失焦也必须清理双击判定"
         );
     }
 
@@ -2346,6 +2512,30 @@ mod tests {
         assert!(!result.needs_redraw(), "同文本同选区必须是无副作用 no-op");
         assert_eq!(input.selection(), Some((0, 7)));
         assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn double_click_window_follows_tree_and_explicit_override_wins() {
+        let mut input = TextInput::new("input");
+        assert_eq!(input.get_double_click_window(), DEFAULT_DOUBLE_CLICK_WINDOW);
+
+        let mut c = ctx();
+        c.double_click_window = Duration::ZERO;
+        input.event(&mut c, &UiEvent::Tick);
+        assert!(
+            input.get_double_click_window().is_zero(),
+            "未显式覆盖时应跟随树级平台值"
+        );
+
+        let mut explicit = TextInput::new("explicit").double_click_window(Duration::from_secs(10));
+        let mut c = ctx();
+        c.double_click_window = Duration::ZERO;
+        explicit.event(&mut c, &UiEvent::Tick);
+        assert_eq!(
+            explicit.get_double_click_window(),
+            Duration::from_secs(10),
+            "控件显式间隔必须优先于平台值"
+        );
     }
 
     #[test]
