@@ -18,7 +18,7 @@
 //! 3. **`Meta`（⌘/Win）在 DOM 层折叠成 ctrl**：框架没有 meta 位，
 //!    而 macOS 的 Cmd+A/C/V/Z 必须走与 Ctrl 相同的组件协议。
 
-use y901_ui::{Key, Modifiers, MouseButton};
+use y901_ui::{Key, Modifiers, MouseButton, Shortcut, UiEvent};
 
 /// `KeyboardEvent.code` + `KeyboardEvent.key` → [`Key`]。
 ///
@@ -254,6 +254,102 @@ pub fn should_send_keydown(
     true
 }
 
+/// 判断一次已经确定要进入框架的键盘事件是否应调用
+/// `KeyboardEvent.preventDefault()`。
+///
+/// 浏览器默认动作发生在 `keydown` 返回后，而框架把事件排到下一帧才
+/// `UiTree::dispatch()`；因此这里只能依据 **UiTree 当前可同步读取的事实**
+///（已注册快捷键、是否有框架焦点、焦点是否为文本编辑控件），不能读取
+/// 下一次 dispatch 的 `EventResult`。判定遵循三条边界：
+///
+/// 1. 只有确定会由框架接管、且浏览器默认动作会与框架冲突的键才阻止：
+///    Tab、有焦点时的导航/激活键，以及命中注册表的快捷键；
+/// 2. 快捷键命中按**键位 + 修饰键**判断，`Key` 与 `KeyRepeat` 使用同一口径。
+///    自动重复是否产生命令仍由 `Shortcut::repeat` 在 dispatch 层决定，不能
+///    让长按重复泄漏浏览器保存页等默认动作；
+/// 3. 文本编辑控件中的剪切/粘贴/撤销等组合保留浏览器原生动作。尤其
+///    `Ctrl+V` 必须让浏览器先发 `paste`，隐藏代理才能把系统剪贴板写进缓存；
+///    提前 `preventDefault()` 会让粘贴永久失效。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyDefaultPolicy {
+    /// UiTree 当前是否有框架焦点。
+    pub has_focus: bool,
+    /// 当前焦点是否为文本编辑控件（`Role::TEXT_INPUT`）。
+    pub text_editing: bool,
+}
+
+/// 同步判定 `keydown` 是否需要阻止浏览器默认动作。
+pub(crate) fn should_prevent_default(
+    event: &UiEvent,
+    shortcuts: &[Shortcut],
+    policy: KeyDefaultPolicy,
+) -> bool {
+    let (key, mods) = match event {
+        UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
+            (*key, *modifiers)
+        }
+        _ => return false,
+    };
+
+    // 文本编辑手势先于快捷键匹配：即使应用注册了 Ctrl+C/V/X/Z，
+    // 焦点在文本控件时也不能把浏览器原生剪贴板/撤销链路拦掉。
+    // 框架会先让 TextInput/TextArea 消费已实现的手势；未实现的
+    // Ctrl+Backspace/Delete 仍保留系统原生按词删除。
+    if policy.text_editing && is_text_editing_gesture(key, mods) {
+        return false;
+    }
+
+    // 默认动作只看键位是否绑定；即使这是 KeyRepeat，也不能交给
+    // `Shortcut::matches` 的 repeat 门禁，否则默认 `repeat=false` 的
+    // Ctrl+S 在长按时会重新打开浏览器保存页。命令派发仍有独立门禁。
+    let binding_event = UiEvent::Key {
+        key,
+        modifiers: mods,
+    };
+    if shortcuts
+        .iter()
+        .any(|shortcut| shortcut.matches(&binding_event))
+    {
+        return true;
+    }
+
+    // Tab/Shift+Tab 是 UiTree 的焦点遍历入口，无论当前是否有控件焦点
+    // 都由框架消费；不阻止会让隐藏代理失焦，后续按键全部丢给页面。
+    if key == Key::Tab {
+        return true;
+    }
+
+    if !policy.has_focus {
+        return false;
+    }
+    matches!(
+        key,
+        Key::Char(' ')
+            | Key::Backspace
+            | Key::Delete
+            | Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+    )
+}
+
+fn is_text_editing_gesture(key: Key, mods: Modifiers) -> bool {
+    if !mods.ctrl {
+        return false;
+    }
+    matches!(
+        key,
+        Key::Char('a' | 'A' | 'c' | 'C' | 'v' | 'V' | 'x' | 'X' | 'z' | 'Z' | 'y' | 'Y')
+            | Key::Backspace
+            | Key::Delete
+    )
+}
+
 /// `compositionend` 已经提交过 `committed` 时，紧随的 `input` 是否应丢弃。
 ///
 /// 浏览器可能先发 compositionend、再为同一个值发 input。只吞"非空且完全相等"
@@ -332,6 +428,7 @@ fn single_printable_char(key: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use y901_ui::{Command, Json};
 
     fn mods(ctrl: bool, alt: bool, meta: bool, alt_graph: bool) -> KeydownModifiers {
         KeydownModifiers {
@@ -753,6 +850,173 @@ mod tests {
             true,
             mods(true, false, false, false)
         ));
+    }
+
+    // ---- should_prevent_default（DOM 默认动作闸门）----
+
+    fn ctrl_mods() -> Modifiers {
+        mods_from_event(true, false, false, false)
+    }
+
+    fn save_shortcut() -> Shortcut {
+        Shortcut::ctrl(Key::Char('s'), Command::app("save", Json::Null))
+    }
+
+    fn focused() -> KeyDefaultPolicy {
+        KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: false,
+        }
+    }
+
+    fn key_event(key: Key, mods: Modifiers) -> UiEvent {
+        UiEvent::Key {
+            key,
+            modifiers: mods,
+        }
+    }
+
+    fn repeat_event(key: Key, mods: Modifiers) -> UiEvent {
+        UiEvent::KeyRepeat {
+            key,
+            modifiers: mods,
+        }
+    }
+
+    #[test]
+    fn unhandled_shortcut_and_navigation_keep_native_page_behavior() {
+        let shortcuts = [save_shortcut()];
+        assert!(!should_prevent_default(
+            &key_event(Key::Char('k'), ctrl_mods()),
+            &shortcuts,
+            KeyDefaultPolicy::default()
+        ));
+        assert!(!should_prevent_default(
+            &key_event(Key::Char('k'), ctrl_mods()),
+            &shortcuts,
+            focused()
+        ));
+        assert!(!should_prevent_default(
+            &key_event(Key::Char('s'), ctrl_mods()),
+            &[],
+            focused()
+        ));
+        for key in [
+            Key::Char(' '),
+            Key::Backspace,
+            Key::Delete,
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ] {
+            assert!(
+                !should_prevent_default(
+                    &key_event(key, Modifiers::default()),
+                    &shortcuts,
+                    KeyDefaultPolicy::default()
+                ),
+                "{key:?} without focus must keep the browser default"
+            );
+        }
+    }
+
+    #[test]
+    fn registered_shortcuts_and_focused_navigation_prevent_default() {
+        let shortcuts = [save_shortcut()];
+        assert!(should_prevent_default(
+            &key_event(Key::Char('s'), ctrl_mods()),
+            &shortcuts,
+            KeyDefaultPolicy::default()
+        ));
+        assert!(should_prevent_default(
+            &key_event(Key::Down, Modifiers::default()),
+            &[],
+            focused()
+        ));
+        assert!(should_prevent_default(
+            &key_event(Key::Char(' '), Modifiers::default()),
+            &[],
+            focused()
+        ));
+        assert!(should_prevent_default(
+            &key_event(Key::Tab, Modifiers::default()),
+            &[],
+            KeyDefaultPolicy::default()
+        ));
+        assert!(should_prevent_default(
+            &key_event(Key::Tab, mods_from_event(false, true, false, false)),
+            &[],
+            KeyDefaultPolicy::default()
+        ));
+    }
+
+    #[test]
+    fn registered_shortcut_blocks_default_on_first_and_repeat_keydown() {
+        let shortcuts = [save_shortcut()];
+        let first = key_event(Key::Char('s'), ctrl_mods());
+        let repeat = repeat_event(Key::Char('s'), ctrl_mods());
+
+        assert!(should_prevent_default(
+            &first,
+            &shortcuts,
+            KeyDefaultPolicy::default()
+        ));
+        assert!(should_prevent_default(
+            &repeat,
+            &shortcuts,
+            KeyDefaultPolicy::default()
+        ));
+
+        // 默认动作跟随键位注册；命令派发仍尊重 Shortcut::repeat(false)。
+        assert!(shortcuts[0].matches(&first));
+        assert!(!shortcuts[0].matches(&repeat));
+    }
+
+    #[test]
+    fn text_editing_gestures_are_not_stolen_by_global_shortcuts() {
+        let shortcuts = [
+            Shortcut::ctrl(Key::Char('c'), Command::app("copy", Json::Null)),
+            Shortcut::ctrl(Key::Char('v'), Command::app("paste", Json::Null)),
+            Shortcut::ctrl(Key::Char('x'), Command::app("cut", Json::Null)),
+        ];
+        let editing = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+        };
+        for key in [
+            Key::Char('a'),
+            Key::Char('c'),
+            Key::Char('v'),
+            Key::Char('x'),
+            Key::Char('z'),
+            Key::Char('y'),
+            Key::Backspace,
+            Key::Delete,
+        ] {
+            assert!(
+                !should_prevent_default(&key_event(key, ctrl_mods()), &shortcuts, editing)
+                    && !should_prevent_default(
+                        &repeat_event(key, ctrl_mods()),
+                        &shortcuts,
+                        editing
+                    ),
+                "text editing gesture {key:?} must keep its native default"
+            );
+        }
+
+        // 保存不是文本编辑手势：文本框聚焦时仍应阻止浏览器保存页面，
+        // 让焦点控件忽略后由全局快捷键接管。
+        for event in [
+            key_event(Key::Char('s'), ctrl_mods()),
+            repeat_event(Key::Char('s'), ctrl_mods()),
+        ] {
+            assert!(should_prevent_default(&event, &[save_shortcut()], editing));
+        }
     }
 
     // ---- should_send_keyup（释放语义）----

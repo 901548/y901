@@ -1940,7 +1940,10 @@ async function focusNode(send, id) {
   const canvas = await evaluate(
     send,
     `(() => {
-      const r = document.getElementById('y901-canvas').getBoundingClientRect();
+      const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
+      const canvas = document.getElementById(canvasId) ||
+        document.getElementById('y901-canvas');
+      const r = canvas.getBoundingClientRect();
       return { left: r.left, top: r.top, dpr: window.devicePixelRatio };
     })()`
   );
@@ -9061,6 +9064,318 @@ async function runDebugTraceMode(send) {
     throw new Error(`UI action trace 关闭后状态不对：${JSON.stringify(disabled)}`);
   }
 
+  // ---- Shortcuts 快照 / DOM 卡片 ----
+  // debug.html 没有像 interaction.html 那样把 y901_tree_probe 暴露到
+  // window；这里补一个只读桥，复用同一套真实点击/焦点辅助函数。
+  const shortcutsState = await evaluate(
+    send,
+    `(async () => {
+      if (typeof window.y901TreeProbe !== 'function') {
+        window.y901TreeProbe = () => JSON.stringify(window.y901Dev.tree());
+      }
+      window.__y901ProbeCanvasId = 'dev-canvas';
+      await window.y901Dev.refresh({ announce: false });
+      const snapshot = window.y901Dev.snapshot();
+      const tree = snapshot?.tree ?? {};
+      const shortcuts = Array.isArray(tree.shortcuts) ? tree.shortcuts : null;
+      const conflicts = Array.isArray(tree.shortcutConflicts)
+        ? tree.shortcutConflicts
+        : null;
+      const list = document.getElementById('shortcut-list');
+      const rows = list ? Array.from(list.querySelectorAll('.trace-row')) : [];
+      return {
+        hasShortcutsArray: Array.isArray(tree.shortcuts),
+        hasConflictsArray: Array.isArray(tree.shortcutConflicts),
+        shortcuts,
+        conflicts,
+        listExists: Boolean(list),
+        listText: list ? list.textContent : null,
+        rowCount: rows.length,
+        rowTags: rows.map((row) =>
+          Array.from(row.children).map((child) => child.tagName)
+        ),
+        countText: document.getElementById('v-shortcut-count')?.textContent ?? null,
+        conflictText: document.getElementById('v-shortcut-conflicts')?.textContent ?? null,
+        repeatText: document.getElementById('v-shortcut-repeat')?.textContent ?? null,
+        pillText: document.getElementById('shortcut-pill')?.textContent ?? null,
+        injectedElements: list
+          ? list.querySelectorAll('script,img,iframe,object,embed').length
+          : -1
+      };
+    })()`
+  );
+  if (!shortcutsState?.hasShortcutsArray || !shortcutsState?.hasConflictsArray) {
+    throw new Error(`快捷键调试快照字段不是数组：${JSON.stringify(shortcutsState)}`);
+  }
+  const shortcutEntries = shortcutsState.shortcuts;
+  const shortcutConflicts = shortcutsState.conflicts;
+  const hasSave = shortcutEntries.some(
+    (entry) => entry?.binding === 'Ctrl+S' && entry?.command?.name === 'save'
+  );
+  const hasSaveAs = shortcutEntries.some(
+    (entry) => entry?.binding === 'Ctrl+Shift+S' &&
+      entry?.command?.name === 'save-as'
+  );
+  if (!hasSave || !hasSaveAs) {
+    throw new Error(
+      `快捷键快照缺少 Ctrl+S / Ctrl+Shift+S：${JSON.stringify(shortcutEntries)}`
+    );
+  }
+  const shortcutArgsLeaked = shortcutEntries.some((entry) =>
+    Object.prototype.hasOwnProperty.call(entry?.command ?? {}, 'args')
+  );
+  if (shortcutArgsLeaked) {
+    throw new Error(`快捷键快照泄漏命令参数：${JSON.stringify(shortcutEntries)}`);
+  }
+  if (!shortcutsState.listExists) {
+    throw new Error('缺少 Shortcuts DOM 卡片列表');
+  }
+  if (shortcutsState.countText !== String(shortcutEntries.length) ||
+      shortcutsState.conflictText !== String(shortcutConflicts.length)) {
+    throw new Error(
+      `Shortcuts 卡片计数与快照不一致：${JSON.stringify({
+        countText: shortcutsState.countText,
+        conflictText: shortcutsState.conflictText,
+        shortcuts: shortcutEntries.length,
+        conflicts: shortcutConflicts.length
+      })}`
+    );
+  }
+  const shortcutDomText = String(shortcutsState.listText ?? '');
+  if (!shortcutDomText.includes('Ctrl+S') ||
+      !shortcutDomText.includes('Ctrl+Shift+S') ||
+      !shortcutDomText.includes('app:save') ||
+      !shortcutDomText.includes('app:save-as')) {
+    throw new Error(`Shortcuts 卡片未按文本呈现绑定：${shortcutDomText}`);
+  }
+  const shortcutRowsAreTextOnly = shortcutsState.rowTags.every(
+    (tags) => tags.length === 3 && tags.every((tag) => tag === 'SPAN')
+  );
+  if (!shortcutRowsAreTextOnly || shortcutsState.injectedElements !== 0) {
+    throw new Error(
+      `Shortcuts 卡片存在非文本节点：${JSON.stringify({
+        rowTags: shortcutsState.rowTags,
+        injectedElements: shortcutsState.injectedElements
+      })}`
+    );
+  }
+
+  // ---- 真实 Chrome keydown 默认动作闸门 ----
+  // 框架的 window keydown 监听器先注册；这个探针后注册在同一个 window 冒泡
+  // 阶段，因此读到的是框架处理后的 defaultPrevented。
+  const keyFocus = await evaluate(
+    send,
+    `(() => {
+      window.__y901ShortcutDiag = [];
+      if (!window.__y901ShortcutProbeInstalled) {
+        window.__y901ShortcutProbeInstalled = true;
+        window.addEventListener('keydown', (event) => {
+          window.__y901ShortcutDiag.push({
+            key: event.key,
+            code: event.code,
+            ctrl: event.ctrlKey,
+            shift: event.shiftKey,
+            repeat: event.repeat,
+            defaultPrevented: event.defaultPrevented,
+            activeId: document.activeElement?.id || '',
+            activeTag: document.activeElement?.tagName || ''
+          });
+        });
+      }
+      const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
+      const canvas = document.getElementById(canvasId);
+      canvas.focus();
+      return {
+        focused: document.activeElement === canvas,
+        activeId: document.activeElement?.id || '',
+        activeTag: document.activeElement?.tagName || ''
+      };
+    })()`
+  );
+  if (!keyFocus?.focused) {
+    throw new Error(`canvas 无法获得键盘焦点：${JSON.stringify(keyFocus)}`);
+  }
+
+  const saveCommon = {
+    key: 's',
+    code: 'KeyS',
+    modifiers: 2,
+    windowsVirtualKeyCode: 83,
+    nativeVirtualKeyCode: 83
+  };
+  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...saveCommon });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...saveCommon });
+  await sleep(60);
+  const saveDiag = await evaluate(
+    send,
+    `window.__y901ShortcutDiag.slice()`
+  );
+  const saveEvents = saveDiag.filter(
+    (entry) => entry.code === 'KeyS' && entry.ctrl && !entry.shift
+  );
+  const saveFirst = saveEvents.filter((entry) => entry.repeat === false).at(-1);
+  if (!saveFirst || saveFirst.defaultPrevented !== true) {
+    throw new Error(
+      `已注册 Ctrl+S 未阻止浏览器默认动作：${JSON.stringify(saveEvents)}`
+    );
+  }
+
+  await evaluate(
+    send,
+    `(() => {
+      const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
+      document.getElementById(canvasId).focus();
+      return document.activeElement?.id || '';
+    })()`
+  );
+  const unregisteredCommon = {
+    key: 'k',
+    code: 'KeyK',
+    modifiers: 2,
+    windowsVirtualKeyCode: 75,
+    nativeVirtualKeyCode: 75
+  };
+  await send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    ...unregisteredCommon
+  });
+  await send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    ...unregisteredCommon
+  });
+  await sleep(60);
+  const unregisteredDiag = await evaluate(
+    send,
+    `window.__y901ShortcutDiag.slice()`
+  );
+  const unregisteredEvents = unregisteredDiag.filter(
+    (entry) => entry.code === 'KeyK' && entry.ctrl && !entry.shift
+  );
+  const unregisteredFirst = unregisteredEvents
+    .filter((entry) => entry.repeat === false)
+    .at(-1);
+  if (!unregisteredFirst || unregisteredFirst.defaultPrevented !== false) {
+    throw new Error(
+      `未注册 Ctrl+K 不应阻止浏览器默认动作：${JSON.stringify(unregisteredEvents)}`
+    );
+  }
+
+  await evaluate(
+    send,
+    `(() => {
+      const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
+      document.getElementById(canvasId).focus();
+      return document.activeElement?.id || '';
+    })()`
+  );
+  const repeatDiagStart = await evaluate(
+    send,
+    `window.__y901ShortcutDiag.length`
+  );
+  await send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    autoRepeat: false,
+    ...saveCommon
+  });
+  await send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    autoRepeat: true,
+    ...saveCommon
+  });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...saveCommon });
+  await sleep(60);
+  const repeatDiag = await evaluate(
+    send,
+    `window.__y901ShortcutDiag.slice(${Number(repeatDiagStart)})`
+  );
+  const repeatEvents = repeatDiag.filter(
+    (entry) => entry.code === 'KeyS' && entry.ctrl && !entry.shift
+  );
+  const repeatedSave = repeatEvents.find((entry) => entry.repeat === true);
+  if (!repeatedSave || repeatedSave.defaultPrevented !== true) {
+    throw new Error(
+      `长按 repeat 的 Ctrl+S 未阻止浏览器默认动作：${JSON.stringify(repeatEvents)}`
+    );
+  }
+
+  // 文本编辑控件中的 Ctrl+V 必须保留浏览器原生 paste 链路。
+  await focusTextInput(send, 'user-in');
+  const textFocus = await evaluate(
+    send,
+    `(() => {
+      const active = document.activeElement;
+      const focusId = window.y901Dev.snapshot().tree?.focus ?? null;
+      return {
+        activeId: active?.id || '',
+        activeTag: active?.tagName || '',
+        focusId
+      };
+    })()`
+  );
+  if (textFocus?.focusId !== 'user-in' ||
+      !['INPUT', 'TEXTAREA'].includes(textFocus?.activeTag)) {
+    throw new Error(`文本输入焦点未建立：${JSON.stringify(textFocus)}`);
+  }
+  const pasteDiagStart = await evaluate(
+    send,
+    `window.__y901ShortcutDiag.length`
+  );
+  const pasteCommon = {
+    key: 'v',
+    code: 'KeyV',
+    modifiers: 2,
+    windowsVirtualKeyCode: 86,
+    nativeVirtualKeyCode: 86
+  };
+  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...pasteCommon });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...pasteCommon });
+  await sleep(80);
+  const pasteDiag = await evaluate(
+    send,
+    `window.__y901ShortcutDiag.slice(${Number(pasteDiagStart)})`
+  );
+  let pasteEvents = pasteDiag.filter(
+    (entry) => entry.code === 'KeyV' && entry.ctrl && !entry.shift
+  );
+  let pasteInjection = 'cdp-rawKeyDown';
+  if (!pasteEvents.length) {
+    // Chrome 会把可编辑焦点下的 Ctrl+V 当作编辑命令，rawKeyDown 可能
+    // 只走到浏览器 paste 链路而不派发页面 keydown；改用同一 DOM keydown
+    // 注入，直接验证框架的 defaultPrevented 决策。
+    const synthetic = await evaluate(
+      send,
+      `(() => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'v',
+          code: 'KeyV',
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true
+        });
+        window.dispatchEvent(event);
+        const last = window.__y901ShortcutDiag.at(-1) ?? null;
+        return { defaultPrevented: event.defaultPrevented, last };
+      })()`
+    );
+    if (!synthetic?.last ||
+        synthetic.last.code !== 'KeyV' ||
+        synthetic.last.ctrl !== true ||
+        synthetic.last.defaultPrevented !== false ||
+        synthetic.defaultPrevented !== false) {
+      throw new Error(
+        `文本输入 Ctrl+V 合成 keydown 未被框架正确放行：${JSON.stringify(synthetic)}`
+      );
+    }
+    pasteEvents = [synthetic.last];
+    pasteInjection = 'synthetic-keydown';
+  }
+  const pasteFirst = pasteEvents.filter((entry) => entry.repeat === false).at(-1);
+  if (!pasteFirst || pasteFirst.defaultPrevented !== false) {
+    throw new Error(
+      `文本输入 Ctrl+V 不应阻止浏览器 paste：${JSON.stringify(pasteEvents)}`
+    );
+  }
+
   const runtimeErrors = diagnostics.filter((entry) =>
     entry.startsWith('exception:')
   );
@@ -9105,6 +9420,30 @@ async function runDebugTraceMode(send) {
       enabled: disabled.enabled,
       capacity: Number(disabled.capacity),
       entryCount: Number(disabled.entryCount)
+    },
+    shortcuts: {
+      registered: shortcutEntries.length,
+      conflicts: shortcutConflicts.length,
+      bindings: shortcutEntries.map((entry) => String(entry.binding ?? '')),
+      commandArgsLeaked: shortcutArgsLeaked,
+      domCountMatches:
+        shortcutsState.countText === String(shortcutEntries.length) &&
+        shortcutsState.conflictText === String(shortcutConflicts.length),
+      domRows: shortcutsState.rowCount,
+      domTextOnly:
+        shortcutRowsAreTextOnly && shortcutsState.injectedElements === 0
+    },
+    defaultActionGate: {
+      savePrevented: saveFirst.defaultPrevented,
+      unregisteredPrevented: unregisteredFirst.defaultPrevented,
+      repeatedSave: {
+        seen: Boolean(repeatedSave),
+        defaultPrevented: repeatedSave?.defaultPrevented ?? null,
+        repeatFlags: repeatEvents.map((entry) => entry.repeat)
+      },
+      textPastePrevented: pasteFirst.defaultPrevented,
+      textPasteInjection: pasteInjection,
+      textFocus
     },
     strictArgs: {
       overflowRejected: dispatched.overflow.ok === false,

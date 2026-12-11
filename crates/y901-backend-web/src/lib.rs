@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -931,6 +931,14 @@ pub struct WasmState {
     pub raf: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>,
     /// **已排队的 rAF 句柄**（0 = 没有），`dispose()` 靠它取消尚未执行的帧。
     pub raf_handle: Rc<std::cell::Cell<i32>>,
+    /// 弱自引用，仅供 DOM keydown 回调同步读取当前的快捷键/焦点策略。
+    ///
+    /// 不能从 DOM 回调直接捕获 `Rc<RefCell<WasmState>>`：安装监听器时
+    /// 只有 `&mut WasmState`，而强自引用会形成环。`WasmRuntime` 在包装成
+    /// `Rc` 后写入弱引用，回调每次按键时 `upgrade()`；帧正在借用状态
+    /// 时自然失败，判定退回“不阻止默认动作”，不会 panic。
+    #[doc(hidden)]
+    pub(crate) self_ref: Weak<RefCell<WasmState>>,
     /// `dispose()` 已执行；之后即使调用方仍持有 `WasmRuntime`，也不得再调度帧。
     pub disposed: bool,
 }
@@ -1238,6 +1246,7 @@ impl WasmState {
             aria_doc,
             raf: Rc::new(RefCell::new(None::<Closure<dyn FnMut(f64)>>)),
             raf_handle: Rc::new(std::cell::Cell::new(0)),
+            self_ref: Weak::new(),
             disposed: false,
         })
     }
@@ -2132,9 +2141,9 @@ impl WasmRuntime {
     /// 同一页面挂多个 canvas 时必须使用不同 id；每个实例拥有独立的
     /// IME 元素、事件缓冲、焦点路由、ARIA 容器与 rAF 生命周期。
     pub fn new_with_id(canvas: HtmlCanvasElement, instance_id: &str) -> Result<Self, String> {
-        Ok(Self {
-            state: Rc::new(RefCell::new(WasmState::new_with_id(canvas, instance_id)?)),
-        })
+        let state = Rc::new(RefCell::new(WasmState::new_with_id(canvas, instance_id)?));
+        state.borrow_mut().self_ref = Rc::downgrade(&state);
+        Ok(Self { state })
     }
 
     /// 把 `host` 与建好的 `tree` 装进状态，准备出帧。
@@ -2443,31 +2452,42 @@ fn frame_once(
     result.map(|frame| (frame, input, backend_stats))
 }
 
-/// **keydown 处理器。**
+/// 同步判定一次 keydown 是否需要阻止浏览器默认动作。
 ///
-/// 抽成函数的理由：需要一个 `Closure`，而回调里不能借用 `WasmState`。
+/// 只读取 UiTree 当前可同步获知的事实（快捷键表、焦点、文本编辑角色）。
+/// `KeyRepeat` 与首次 `Key` 使用同一键位口径；自动重复是否产生命令仍由
+/// `Shortcut::repeat` 在下一帧的 dispatch 层决定。
+fn keydown_should_prevent_default(state: &WasmState, event: &UiEvent) -> bool {
+    let Some(tree) = state.tree.as_ref() else {
+        return false;
+    };
+    let focus = tree.focus();
+    let text_editing = match focus.and_then(|id| tree.find(id)) {
+        // 主树焦点走 `Widget::role()`，不复制 semantics 里的正文。
+        Some(widget) => widget.role() == y901_ui::Role::TEXT_INPUT,
+        // 浮层内焦点不在 `UiTree::find` 的主树路径里，只能走含浮层的
+        // `node_semantics` 兜底；此路径按键频率低，复制语义可接受。
+        None => focus
+            .and_then(|id| tree.node_semantics(id))
+            .is_some_and(|semantics| semantics.role == y901_ui::Role::TEXT_INPUT),
+    };
+    keys::should_prevent_default(
+        event,
+        tree.shortcuts(),
+        keys::KeyDefaultPolicy {
+            has_focus: focus.is_some(),
+            text_editing,
+        },
+    )
+}
+
+/// **window 级统一 keydown 处理器。**
 ///
-/// **一次按键只发一个事件**：可打印字符（无 ctrl/alt）只发 `Char`；否则发 `KeyDown`。
-/// 两条都发会让 `TextInput` 插两次（`aaddmmiinn`）。
-/// **keydown 处理器：只管控制键。**
-///
-/// **字符输入已经不在这里发了**——那一切交给隐藏 `<input>` 的 `input` 事件。
-/// 原因：keydown 无法区分"用户真按了一个字符键"与"输入法提交后的幻影按键"，
-/// 之前靠 `keyCode == 229` 与 60ms 时间窗口去猜，既会重复也会误吞。
-/// `input` 事件由浏览器在"文本真正进入元素"时统一触发，天然不会重复。
-///
-/// 这里只剩两件事：把**非打印键**翻译成 `RawEvent::KeyDown`，以及阻止浏览器默认行为。
-/// **window 级统一 keydown 处理器**（重构核心）。
-///
-/// 旧实现把 `keydown` 同时挂在 canvas 与隐藏 input 上，并用自己的
-/// `Cell<bool> composing` 挡住组字期按键：
-/// - 焦点在两个元素之间流转时，事件只会到其中一个；
-/// - 浏览器不保证发 `compositionend`，标志一卡死就把**所有按键永久吞掉**。
-///
-/// 现在只有**一个**监听器，挂在 `window` 上（事件必然经过），靠两件事实判断：
-/// ① `document.activeElement` 是不是我们自己的元素（canvas 或隐藏 input）；
-/// ② 这次事件本身是不是组字产生的（`event.isComposing`）。
-/// 判断逻辑在纯函数 `keys::should_send_keydown` 里（带单测），这里只做取值与投递。
+/// 字符输入交给隐藏 `<input>` 的 `input` 事件；这里只把非打印键翻译成
+/// `RawEvent::KeyDown`，并在同步可判定时阻止会与框架冲突的浏览器默认动作。
+/// 单监听器挂在 `window` 上（事件必然经过），靠 `document.activeElement`
+/// 是否属于本实例、以及 `event.isComposing` 判断事件归属，具体口径见
+/// `keys::should_send_keydown`（带单测）。
 fn keydown_handler(
     events: Rc<RefCell<VecDeque<RawEvent>>>,
     canvas: JsValue,
@@ -2475,6 +2495,7 @@ fn keydown_handler(
     ime_textarea: Option<bindings::Element>,
     editable_owner: Option<String>,
     last_committed: Rc<RefCell<String>>,
+    state: Weak<RefCell<WasmState>>,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
         let canvas: &bindings::HtmlCanvasElement = canvas.unchecked_ref();
@@ -2525,29 +2546,42 @@ fn keydown_handler(
         }
         let mods =
             keys::mods_from_event(ke.ctrl_key(), ke.shift_key(), ke.alt_key(), ke.meta_key());
-        if let Some(k) = keys::key_from_dom(&code, &key) {
-            events.borrow_mut().push_back(RawEvent::KeyDown {
+        let repeat = ke.repeat();
+        let Some(k) = keys::key_from_dom(&code, &key) else {
+            return;
+        };
+        // 默认动作判定与命令派发共用同一个键位事实；`repeat` 只影响
+        // `RawEvent`/dispatch，不参与“是否阻止浏览器默认动作”。
+        let ui_event = if repeat {
+            UiEvent::KeyRepeat {
                 key: k,
-                mods,
-                repeat: ke.repeat(),
-            });
-        }
-        // 阻止浏览器默认：Tab 跳焦点、空格滚动、Backspace 返回上一页、
-        // 方向键/翻页键滚动页面。**Backspace 尤其重要**：不阻止就会跳转。
-        if matches!(
-            code.as_str(),
-            "Tab"
-                | "Space"
-                | "Backspace"
-                | "ArrowUp"
-                | "ArrowDown"
-                | "ArrowLeft"
-                | "ArrowRight"
-                | "Home"
-                | "End"
-                | "PageUp"
-                | "PageDown"
-        ) {
+                modifiers: mods,
+            }
+        } else {
+            UiEvent::Key {
+                key: k,
+                modifiers: mods,
+            }
+        };
+        events.borrow_mut().push_back(RawEvent::KeyDown {
+            key: k,
+            mods,
+            repeat,
+        });
+        // 浏览器默认动作在 keydown 返回后立即执行，而 RawEvent 要到下一帧
+        // 才 dispatch；因此这里只依据 UiTree 当前可同步读取的快捷键/焦点
+        // 状态决定是否阻止。未命中快捷键且没有框架焦点的普通键必须保留
+        // 页面原生行为（滚动、浏览器快捷键等）。
+        let prevent_default = state
+            .upgrade()
+            .and_then(|state| {
+                state
+                    .try_borrow()
+                    .ok()
+                    .map(|state| keydown_should_prevent_default(&state, &ui_event))
+            })
+            .unwrap_or(false);
+        if prevent_default {
             let ev: &bindings::Event = val.unchecked_ref();
             ev.prevent_default();
         }
@@ -3430,6 +3464,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             ime_textarea_element.as_ref().map(clone_element),
             editable_owner.clone(),
             Rc::clone(&last_committed),
+            state.self_ref.clone(),
         );
         let target: bindings::EventTarget = global_window_target();
         target.add_event_listener("keydown", &handler);

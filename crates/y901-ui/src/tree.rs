@@ -6366,6 +6366,14 @@ impl UiTree {
     /// `actionTrace` 始终是只读字段；只有显式调用
     /// [`Self::debug_set_trace_enabled`] 后才会分配缓冲并记录条目。默认关闭
     /// 时普通 `dispatch` 的分配与状态写入不变。
+    ///
+    /// `shortcuts` 按注册顺序导出
+    /// `{ index, binding, key, modifiers, repeat, command }`；`modifiers` 使用
+    /// 固定小写顺序 `ctrl+shift+alt`（无修饰键时为空串），`binding` 使用同一
+    /// 顺序的展示标签（如 `Ctrl+Shift+Alt+P`）。`shortcutConflicts` 按
+    /// first、second 下标升序导出，`binding` / `firstBinding` 都指向较早注册的
+    /// 绑定。命令对象只含身份字段（`name` 或 `target`/`action`），参数不进入
+    /// 调试快照，避免把应用数据带进诊断面。
     /// 后端接线只需在控制面显式调用本方法，不应每帧自动序列化。
     pub fn debug_snapshot_json(&self) -> crate::json::Json {
         use crate::json::Json;
@@ -6389,6 +6397,28 @@ impl UiTree {
             PopupPointerOwner::Main => Json::obj().set("kind", "main"),
             PopupPointerOwner::Popup(id) => Json::obj().set("kind", "popup").set("id", id.clone()),
             PopupPointerOwner::Lost => Json::obj().set("kind", "lost"),
+        };
+        let modifiers_label = |modifiers: crate::event::Modifiers| {
+            let mut labels = Vec::new();
+            if modifiers.ctrl {
+                labels.push("ctrl");
+            }
+            if modifiers.shift {
+                labels.push("shift");
+            }
+            if modifiers.alt {
+                labels.push("alt");
+            }
+            labels.join("+")
+        };
+        let command_json = |command: &crate::command::Command| match command {
+            crate::command::Command::Node { target, action, .. } => Json::obj()
+                .set("kind", "node")
+                .set("target", target.clone())
+                .set("action", action.clone()),
+            crate::command::Command::App { name, .. } => {
+                Json::obj().set("kind", "app").set("name", name.clone())
+            }
         };
 
         let viewport = self.viewport();
@@ -6437,6 +6467,39 @@ impl UiTree {
         );
         let (revision_count, revision_max, revision_nonzero) =
             self.debug_semantic_revision_summary();
+        let shortcuts = Json::Arr(
+            self.shortcuts
+                .iter()
+                .enumerate()
+                .map(|(index, shortcut)| {
+                    Json::obj()
+                        .set("index", index)
+                        .set("binding", shortcut.to_string())
+                        .set("key", shortcut.key().to_string())
+                        .set("modifiers", modifiers_label(shortcut.modifiers()))
+                        .set("repeat", shortcut.repeats())
+                        .set("command", command_json(shortcut.command()))
+                })
+                .collect(),
+        );
+        let shortcut_conflicts = self.shortcut_conflicts();
+        let shortcut_conflicts = Json::Arr(
+            shortcut_conflicts
+                .iter()
+                .map(|conflict| {
+                    let first = &self.shortcuts[conflict.first];
+                    let second = &self.shortcuts[conflict.second];
+                    Json::obj()
+                        .set("first", conflict.first)
+                        .set("second", conflict.second)
+                        .set("binding", first.to_string())
+                        .set("firstBinding", first.to_string())
+                        .set("secondBinding", second.to_string())
+                        .set("key", conflict.key.to_string())
+                        .set("modifiers", modifiers_label(conflict.modifiers))
+                })
+                .collect(),
+        );
 
         Json::obj()
             .set("schemaVersion", 1u16)
@@ -6492,6 +6555,8 @@ impl UiTree {
                     ),
             )
             .set("actionTrace", self.debug_trace_json())
+            .set("shortcuts", shortcuts)
+            .set("shortcutConflicts", shortcut_conflicts)
             .set(
                 "duplicateIds",
                 Json::Arr(self.duplicate_ids().into_iter().map(Json::from).collect()),
@@ -8383,5 +8448,173 @@ mod shortcut_dispatch_tests {
             tree.drain_commands(),
             vec![Command::app("save", Json::Null)]
         );
+    }
+
+    #[test]
+    fn debug_snapshot_exposes_shortcuts_without_command_args() {
+        const SECRET: &str = "SHORTCUT_ARGS_SECRET_901";
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::ctrl(
+            Key::Char('s'),
+            Command::app("save", Json::obj().set("secret", SECRET)),
+        ));
+        tree.add_shortcut(
+            Shortcut::ctrl(
+                Key::Char('S'),
+                Command::node("editor", "commit", Json::obj().set("secret", SECRET)),
+            )
+            .repeat(true),
+        );
+
+        let snapshot = tree.debug_snapshot_json();
+        assert!(
+            !snapshot.dump().contains(SECRET),
+            "调试快照不得导出快捷键命令参数"
+        );
+        let Json::Arr(shortcuts) = snapshot.get("shortcuts").expect("shortcuts") else {
+            panic!("shortcuts 必须是数组");
+        };
+        assert_eq!(shortcuts.len(), 2);
+        assert_eq!(
+            shortcuts[0].get("binding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(
+            shortcuts[0].get("modifiers").and_then(Json::as_str),
+            Some("ctrl")
+        );
+        assert_eq!(
+            shortcuts[0].get("repeat").and_then(Json::as_bool),
+            Some(false)
+        );
+        let app_command = shortcuts[0].get("command").expect("app command");
+        assert_eq!(app_command.get("kind").and_then(Json::as_str), Some("app"));
+        assert_eq!(app_command.get("name").and_then(Json::as_str), Some("save"));
+        assert!(app_command.get("args").is_none());
+
+        assert_eq!(
+            shortcuts[1].get("repeat").and_then(Json::as_bool),
+            Some(true)
+        );
+        let node_command = shortcuts[1].get("command").expect("node command");
+        assert_eq!(
+            node_command.get("kind").and_then(Json::as_str),
+            Some("node")
+        );
+        assert_eq!(
+            node_command.get("target").and_then(Json::as_str),
+            Some("editor")
+        );
+        assert_eq!(
+            node_command.get("action").and_then(Json::as_str),
+            Some("commit")
+        );
+        assert!(node_command.get("args").is_none());
+
+        let Json::Arr(conflicts) = snapshot.get("shortcutConflicts").expect("conflicts") else {
+            panic!("shortcutConflicts 必须是数组");
+        };
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].get("first").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(conflicts[0].get("second").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(
+            conflicts[0].get("firstBinding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(
+            conflicts[0].get("secondBinding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(
+            conflicts[0].get("binding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(conflicts[0].get("key").and_then(Json::as_str), Some("s"));
+        assert_eq!(
+            conflicts[0].get("modifiers").and_then(Json::as_str),
+            Some("ctrl")
+        );
+        assert_eq!(
+            snapshot.get("schemaVersion").and_then(Json::as_f64),
+            Some(1.0)
+        );
+
+        let shortcuts_before = tree.shortcuts().to_vec();
+        assert_eq!(tree.debug_snapshot_json().dump(), snapshot.dump());
+        assert_eq!(tree.shortcuts(), shortcuts_before.as_slice());
+    }
+
+    #[test]
+    fn debug_snapshot_shortcuts_are_empty_and_stable_for_new_tree() {
+        let tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+
+        let first = tree.debug_snapshot_json();
+        let second = tree.debug_snapshot_json();
+        assert_eq!(first.dump(), second.dump(), "重复调用必须产生稳定快照");
+        assert_eq!(first.get("schemaVersion").and_then(Json::as_f64), Some(1.0));
+
+        let Json::Arr(shortcuts) = first.get("shortcuts").expect("shortcuts") else {
+            panic!("shortcuts 必须是数组");
+        };
+        assert!(shortcuts.is_empty());
+        let Json::Arr(conflicts) = first.get("shortcutConflicts").expect("shortcutConflicts")
+        else {
+            panic!("shortcutConflicts 必须是数组");
+        };
+        assert!(conflicts.is_empty());
+    }
+
+    #[test]
+    fn debug_snapshot_orders_multi_modifiers_without_false_conflicts() {
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::new(
+            Key::Char('p'),
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: true,
+            },
+            Command::app("palette", Json::Null),
+        ));
+        tree.add_shortcut(Shortcut::ctrl_shift(
+            Key::Char('p'),
+            Command::app("print", Json::Null),
+        ));
+
+        let snapshot = tree.debug_snapshot_json();
+        let Json::Arr(shortcuts) = snapshot.get("shortcuts").expect("shortcuts") else {
+            panic!("shortcuts 必须是数组");
+        };
+        assert_eq!(shortcuts.len(), 2);
+        assert_eq!(
+            shortcuts[0].get("binding").and_then(Json::as_str),
+            Some("Ctrl+Shift+Alt+P")
+        );
+        assert_eq!(
+            shortcuts[0].get("modifiers").and_then(Json::as_str),
+            Some("ctrl+shift+alt")
+        );
+        assert_eq!(
+            shortcuts[1].get("binding").and_then(Json::as_str),
+            Some("Ctrl+Shift+P")
+        );
+        assert_eq!(
+            shortcuts[1].get("modifiers").and_then(Json::as_str),
+            Some("ctrl+shift")
+        );
+
+        let Json::Arr(conflicts) = snapshot
+            .get("shortcutConflicts")
+            .expect("shortcutConflicts")
+        else {
+            panic!("shortcutConflicts 必须是数组");
+        };
+        assert!(conflicts.is_empty(), "修饰键不同的绑定不能被报告为冲突");
     }
 }

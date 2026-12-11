@@ -298,6 +298,7 @@
     .trace-row .body { min-width: 0; overflow-wrap: anywhere; }
     .trace-row .detail { color: var(--muted); }
     .trace-row.command .cat { color: var(--ok); }
+    .trace-row.conflict .cat { color: var(--warn); }
 
     .tree-tools {
       display: flex;
@@ -599,6 +600,17 @@
         </div>
       </article>
       <article class="card">
+        <div class="card-title"><span>Shortcuts</span><span id="shortcut-pill" class="pill">—</span></div>
+        <div class="kv">
+          <span class="k">registered</span><span id="v-shortcut-count" class="v">—</span>
+          <span class="k">conflicts</span><span id="v-shortcut-conflicts" class="v">—</span>
+          <span class="k">repeat</span><span id="v-shortcut-repeat" class="v">—</span>
+        </div>
+        <div id="shortcut-list" class="trace-list">
+          <div class="empty">未注册快捷键。</div>
+        </div>
+      </article>
+      <article class="card">
         <div class="card-title"><span>Raw input</span><span id="input-pill" class="pill">—</span></div>
         <div class="kv">
           <span class="k">total</span><span id="v-input-total" class="v">—</span>
@@ -721,6 +733,7 @@
 
     // 最小调试入口：初始化完成后可在 Console 直接执行
     // JSON.stringify(JSON.parse(y901_debug_snapshot()), null, 2)
+    // JSON.stringify(JSON.parse(y901_debug_snapshot()).tree.shortcuts, null, 2)
     // UI action/event trace 默认关闭；页面控件可开启/清空，开启后查看：
     // JSON.stringify(JSON.parse(y901_debug_snapshot()).tree.actionTrace, null, 2)
     window.y901_debug_snapshot = y901_debug_snapshot;
@@ -942,6 +955,124 @@
         body.append(name, detail);
         row.append(seq, cat, body);
         list.append(row);
+      }
+    }
+
+    function shortcutCommandLabel(command) {
+      if (!command || typeof command !== 'object') return '—';
+      if (command.kind === 'app') return `app:${command.name || '—'}`;
+      if (command.kind === 'node') {
+        return `node:${command.target || '—'}/${command.action || '—'}`;
+      }
+      return '—';
+    }
+
+    function shortcutBindingLabel(entry) {
+      if (!entry || typeof entry !== 'object') return '—';
+      if (typeof entry.binding === 'string' && entry.binding) return entry.binding;
+      const key = typeof entry.key === 'string' ? entry.key : '';
+      const modifiers = typeof entry.modifiers === 'string' ? entry.modifiers : '';
+      if (modifiers && key) return `${modifiers}+${key}`;
+      return key || '—';
+    }
+
+    function renderShortcuts(tree) {
+      const list = $('shortcut-list');
+      list.replaceChildren();
+      const treeState = tree && typeof tree === 'object' ? tree : {};
+      const shortcuts = (Array.isArray(treeState.shortcuts) ? treeState.shortcuts : [])
+        .filter((entry) => entry && typeof entry === 'object');
+      const conflicts = (Array.isArray(treeState.shortcutConflicts)
+        ? treeState.shortcutConflicts
+        : []).filter((entry) => entry && typeof entry === 'object');
+      const repeatCount = shortcuts.filter((entry) => entry.repeat === true).length;
+      text('v-shortcut-count', shortcuts.length);
+      text('v-shortcut-conflicts', conflicts.length);
+      text('v-shortcut-repeat', repeatCount);
+      const pillParts = [];
+      if (shortcuts.length) pillParts.push(`${shortcuts.length} bindings`);
+      if (conflicts.length) pillParts.push(`${conflicts.length} conflicts`);
+      pill(
+        'shortcut-pill',
+        pillParts.length ? pillParts.join(' · ') : 'none',
+        conflicts.length ? 'warn' : shortcuts.length ? 'ok' : '',
+      );
+      if (!shortcuts.length && !conflicts.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '未注册快捷键。';
+        list.append(empty);
+        return;
+      }
+
+      const conflicted = new Set();
+      for (const conflict of conflicts) {
+        if (Number.isInteger(conflict.first)) conflicted.add(conflict.first);
+        if (Number.isInteger(conflict.second)) conflicted.add(conflict.second);
+      }
+      for (const entry of shortcuts.slice(0, 12)) {
+        const row = document.createElement('div');
+        row.className = 'trace-row';
+        if (conflicted.has(entry.index)) row.classList.add('conflict');
+        const seq = document.createElement('span');
+        seq.className = 'seq';
+        seq.textContent = Number.isInteger(entry.index) ? `#${entry.index}` : '—';
+        const binding = document.createElement('span');
+        binding.className = 'cat';
+        binding.textContent = shortcutBindingLabel(entry);
+        const body = document.createElement('span');
+        body.className = 'body';
+        const command = document.createElement('span');
+        command.textContent = shortcutCommandLabel(entry.command);
+        const detail = document.createElement('span');
+        detail.className = 'detail';
+        const meta = [];
+        if (entry.repeat === true) meta.push('repeat');
+        if (entry.modifiers) meta.push(`mods=${entry.modifiers}`);
+        if (entry.key) meta.push(`key=${entry.key}`);
+        detail.textContent = meta.length ? ` · ${meta.join(' · ')}` : '';
+        body.append(command, detail);
+        row.append(seq, binding, body);
+        list.append(row);
+      }
+      for (const conflict of conflicts.slice(0, 8)) {
+        const row = document.createElement('div');
+        row.className = 'trace-row conflict';
+        const seq = document.createElement('span');
+        seq.className = 'seq';
+        seq.textContent = '!';
+        const binding = document.createElement('span');
+        binding.className = 'cat';
+        binding.textContent = shortcutBindingLabel(conflict);
+        const body = document.createElement('span');
+        body.className = 'body';
+        const command = document.createElement('span');
+        command.textContent = `#${conflict.first ?? '—'} ↔ #${conflict.second ?? '—'}`;
+        const detail = document.createElement('span');
+        detail.className = 'detail';
+        const firstBinding = typeof conflict.firstBinding === 'string'
+          ? conflict.firstBinding
+          : '';
+        const secondBinding = typeof conflict.secondBinding === 'string'
+          ? conflict.secondBinding
+          : '';
+        detail.textContent = firstBinding && firstBinding === secondBinding
+          ? ' · duplicate binding'
+          : ` · ${firstBinding || '—'} ↔ ${secondBinding || '—'}`;
+        body.append(command, detail);
+        row.append(seq, binding, body);
+        list.append(row);
+      }
+      const omittedBindings = Math.max(0, shortcuts.length - 12);
+      const omittedConflicts = Math.max(0, conflicts.length - 8);
+      if (omittedBindings || omittedConflicts) {
+        const note = document.createElement('div');
+        note.className = 'empty';
+        const parts = [];
+        if (omittedBindings) parts.push(`${omittedBindings} 条绑定`);
+        if (omittedConflicts) parts.push(`${omittedConflicts} 对冲突`);
+        note.textContent = `列表已截断：另有 ${parts.join('、')}未显示；完整数据见原始快照。`;
+        list.append(note);
       }
     }
 
@@ -1524,6 +1655,7 @@
       pill('host-pill', host.commandCount ? 'host active' : 'host idle', '');
       renderTrace(host);
       renderUiTrace(tree);
+      renderShortcuts(tree);
 
       text('v-dirty', counters.dirty_rects);
       text('v-damaged', counters.damaged_pixels);

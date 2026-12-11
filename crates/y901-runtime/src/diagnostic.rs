@@ -71,6 +71,18 @@ const ACTION_CATEGORIES: &[&str] = &[
     "event",
 ];
 
+/// 快捷键修饰键的规范字符串；顺序固定为 Ctrl、Shift、Alt。
+const SHORTCUT_MODIFIERS: &[&str] = &[
+    "",
+    "ctrl",
+    "shift",
+    "alt",
+    "ctrl+shift",
+    "ctrl+alt",
+    "shift+alt",
+    "ctrl+shift+alt",
+];
+
 /// 诊断包中由调用方提供的环境信息。
 ///
 /// 这些字段来自宿主而非业务树，因此不会经过树语义的 allowlist；调用方仍应
@@ -436,6 +448,14 @@ fn tree_json(source: Option<&Json>) -> Json {
             native_stack_json(source.and_then(|source| source.get("nativeStack"))),
         )
         .set(
+            "shortcuts",
+            shortcuts_json(source.and_then(|source| source.get("shortcuts"))),
+        )
+        .set(
+            "shortcutConflicts",
+            shortcut_conflicts_json(source.and_then(|source| source.get("shortcutConflicts"))),
+        )
+        .set(
             "duplicateIds",
             duplicate_ids_json(source.and_then(|source| source.get("duplicateIds"))),
         )
@@ -624,6 +644,67 @@ fn action_entry_json(source: &Json) -> Json {
         .set("focusBefore", str_field(Some(source), "focusBefore"))
         .set("focusAfter", str_field(Some(source), "focusAfter"))
         .set("focusChanged", bool_field(Some(source), "focusChanged"))
+}
+
+fn shortcuts_json(source: Option<&Json>) -> Json {
+    Json::Arr(
+        array(source)
+            .iter()
+            .filter_map(|shortcut| as_object(Some(shortcut)).map(shortcut_json))
+            .collect(),
+    )
+}
+
+fn shortcut_json(source: &Json) -> Json {
+    Json::obj()
+        .set("index", num_field(Some(source), "index"))
+        .set("binding", str_field(Some(source), "binding"))
+        .set("key", str_field(Some(source), "key"))
+        .set(
+            "modifiers",
+            allowed_str_field(Some(source), "modifiers", SHORTCUT_MODIFIERS),
+        )
+        .set("repeat", bool_field(Some(source), "repeat"))
+        .set("command", shortcut_command_json(source.get("command")))
+}
+
+fn shortcut_command_json(source: Option<&Json>) -> Json {
+    let Some(source) = as_object(source) else {
+        return Json::Null;
+    };
+    match source.get("kind").and_then(Json::as_str) {
+        Some("app") => Json::obj()
+            .set("kind", "app")
+            .set("name", str_field(Some(source), "name")),
+        Some("node") => Json::obj()
+            .set("kind", "node")
+            .set("target", str_field(Some(source), "target"))
+            .set("action", str_field(Some(source), "action")),
+        _ => Json::Null,
+    }
+}
+
+fn shortcut_conflicts_json(source: Option<&Json>) -> Json {
+    Json::Arr(
+        array(source)
+            .iter()
+            .filter_map(|conflict| as_object(Some(conflict)).map(shortcut_conflict_json))
+            .collect(),
+    )
+}
+
+fn shortcut_conflict_json(source: &Json) -> Json {
+    Json::obj()
+        .set("first", num_field(Some(source), "first"))
+        .set("second", num_field(Some(source), "second"))
+        .set("binding", str_field(Some(source), "binding"))
+        .set("firstBinding", str_field(Some(source), "firstBinding"))
+        .set("secondBinding", str_field(Some(source), "secondBinding"))
+        .set("key", str_field(Some(source), "key"))
+        .set(
+            "modifiers",
+            allowed_str_field(Some(source), "modifiers", SHORTCUT_MODIFIERS),
+        )
 }
 
 fn action_result_json(source: Option<&Json>) -> Json {
@@ -826,6 +907,55 @@ mod tests {
                         Json::obj().set("kind", "popup").set("id", "popup:1"),
                     )
                     .set("label", SECRET),
+            )
+            .set(
+                "shortcuts",
+                Json::Arr(vec![
+                    Json::obj()
+                        .set("index", 0u32)
+                        .set("binding", "Ctrl+S")
+                        .set("key", "s")
+                        .set("modifiers", "ctrl")
+                        .set("repeat", false)
+                        .set(
+                            "command",
+                            Json::obj()
+                                .set("kind", "app")
+                                .set("name", "save")
+                                .set("args", secret_object())
+                                .set("label", SECRET),
+                        )
+                        .set("label", SECRET),
+                    Json::obj()
+                        .set("index", 1u32)
+                        .set("binding", "Ctrl+S")
+                        .set("key", "s")
+                        .set("modifiers", "ctrl")
+                        .set("repeat", true)
+                        .set(
+                            "command",
+                            Json::obj()
+                                .set("kind", "node")
+                                .set("target", "editor")
+                                .set("action", "commit")
+                                .set("args", secret_object())
+                                .set("path", SECRET),
+                        )
+                        .set("path", SECRET),
+                ]),
+            )
+            .set(
+                "shortcutConflicts",
+                Json::Arr(vec![Json::obj()
+                    .set("first", 0u32)
+                    .set("second", 1u32)
+                    .set("binding", "Ctrl+S")
+                    .set("firstBinding", "Ctrl+S")
+                    .set("secondBinding", "Ctrl+S")
+                    .set("key", "s")
+                    .set("modifiers", "ctrl")
+                    .set("args", secret_object())
+                    .set("label", SECRET)]),
             )
             .set(
                 "duplicateIds",
@@ -1178,6 +1308,8 @@ mod tests {
                 "dirty",
                 "popups",
                 "nativeStack",
+                "shortcuts",
+                "shortcutConflicts",
                 "duplicateIds",
                 "semanticRevision",
             ],
@@ -1213,6 +1345,40 @@ mod tests {
             at(&bundle, &["tree", "semanticRevision", "max"]).as_f64(),
             Some(9.0)
         );
+
+        let shortcut = match at(&bundle, &["tree", "shortcuts"]) {
+            Json::Arr(shortcuts) => shortcuts.first().expect("one shortcut"),
+            other => panic!("shortcuts must be an array, got {}", other.dump()),
+        };
+        assert_key_set(
+            shortcut,
+            &["index", "binding", "key", "modifiers", "repeat", "command"],
+        );
+        assert_eq!(at(shortcut, &["binding"]).as_str(), Some("Ctrl+S"));
+        assert_eq!(at(shortcut, &["modifiers"]).as_str(), Some("ctrl"));
+        assert_eq!(at(shortcut, &["repeat"]).as_bool(), Some(false));
+        assert_key_set(at(shortcut, &["command"]), &["kind", "name"]);
+        assert_eq!(at(shortcut, &["command", "kind"]).as_str(), Some("app"));
+        assert_eq!(at(shortcut, &["command", "name"]).as_str(), Some("save"));
+
+        let conflict = match at(&bundle, &["tree", "shortcutConflicts"]) {
+            Json::Arr(conflicts) => conflicts.first().expect("one shortcut conflict"),
+            other => panic!("shortcutConflicts must be an array, got {}", other.dump()),
+        };
+        assert_key_set(
+            conflict,
+            &[
+                "first",
+                "second",
+                "binding",
+                "firstBinding",
+                "secondBinding",
+                "key",
+                "modifiers",
+            ],
+        );
+        assert_eq!(at(conflict, &["first"]).as_f64(), Some(0.0));
+        assert_eq!(at(conflict, &["second"]).as_f64(), Some(1.0));
 
         let popup = match at(&bundle, &["tree", "popups"]) {
             Json::Arr(popups) => popups.first().expect("one popup"),
@@ -1479,6 +1645,234 @@ mod tests {
             other => panic!("entries must be an array, got {}", other.dump()),
         };
         assert_eq!(at(entry, &["category"]).as_str(), Some("event"));
+    }
+
+    #[test]
+    fn shortcut_fields_are_rebuilt_from_allowlists() {
+        const SHORTCUT_SECRET: &str = "SHORTCUT_ARGS_SECRET_901";
+        let secret = || {
+            Json::obj()
+                .set("value", SHORTCUT_SECRET)
+                .set("path", SHORTCUT_SECRET)
+        };
+        let source = Json::obj().set(
+            "tree",
+            Json::obj()
+                .set(
+                    "shortcuts",
+                    Json::Arr(vec![
+                        Json::obj()
+                            .set("index", 0u32)
+                            .set("binding", "Ctrl+S")
+                            .set("key", "s")
+                            .set("modifiers", "ctrl")
+                            .set("repeat", false)
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "app")
+                                    .set("name", "save")
+                                    .set("args", secret())
+                                    .set("label", SHORTCUT_SECRET),
+                            )
+                            .set("args", secret())
+                            .set("path", SHORTCUT_SECRET),
+                        Json::obj()
+                            .set("index", 1u32)
+                            .set("binding", "Shift+F1")
+                            .set("key", "F1")
+                            .set("modifiers", "shift")
+                            .set("repeat", true)
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "node")
+                                    .set("target", "editor")
+                                    .set("action", "commit")
+                                    .set("args", secret()),
+                            ),
+                        Json::obj()
+                            .set("index", 2u32)
+                            .set("binding", "Ctrl+O")
+                            .set("key", "o")
+                            .set("modifiers", "ctrl")
+                            .set("repeat", false)
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "shell")
+                                    .set("name", "open")
+                                    .set("args", secret()),
+                            ),
+                        Json::obj()
+                            .set("index", 3u32)
+                            .set("binding", "Hyper+K")
+                            .set("key", "k")
+                            .set("modifiers", "hyper")
+                            .set("repeat", "yes")
+                            .set(
+                                "command",
+                                Json::obj().set("kind", "app").set("name", "palette"),
+                            ),
+                        Json::obj()
+                            .set("index", Json::Str(SHORTCUT_SECRET.to_string()))
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("name", "save")
+                                    .set("args", secret())
+                                    .set("label", SHORTCUT_SECRET),
+                            )
+                            .set("unknown", secret()),
+                        Json::obj()
+                            .set("index", 5u32)
+                            .set("binding", "Ctrl+P")
+                            .set("key", "p")
+                            .set("modifiers", "ctrl")
+                            .set("command", Json::Str(SHORTCUT_SECRET.to_string())),
+                        Json::Str(SHORTCUT_SECRET.to_string()),
+                        Json::Null,
+                    ]),
+                )
+                .set(
+                    "shortcutConflicts",
+                    Json::Arr(vec![
+                        Json::obj()
+                            .set("first", 0u32)
+                            .set("second", 1u32)
+                            .set("binding", "Ctrl+S")
+                            .set("firstBinding", "Ctrl+S")
+                            .set("secondBinding", "Ctrl+S")
+                            .set("key", "s")
+                            .set("modifiers", "ctrl")
+                            .set("args", secret())
+                            .set("path", SHORTCUT_SECRET),
+                        Json::obj()
+                            .set("first", 0u32)
+                            .set("second", 2u32)
+                            .set("modifiers", "hyper")
+                            .set("command", Json::obj().set("args", secret())),
+                        Json::Str(SHORTCUT_SECRET.to_string()),
+                        Json::Null,
+                    ]),
+                ),
+        );
+
+        let bundle = bundle_from_snapshot_json(&source, meta(false));
+        assert!(
+            !bundle.dump().contains(SHORTCUT_SECRET),
+            "快捷键命令参数或未知字段泄漏：{}",
+            bundle.dump()
+        );
+        assert_no_forbidden_keys(&bundle);
+
+        let shortcuts = match at(&bundle, &["tree", "shortcuts"]) {
+            Json::Arr(shortcuts) => shortcuts,
+            other => panic!("shortcuts must be an array, got {}", other.dump()),
+        };
+        assert_eq!(shortcuts.len(), 6, "非对象条目必须被丢弃");
+        for shortcut in shortcuts {
+            assert_key_set(
+                shortcut,
+                &["index", "binding", "key", "modifiers", "repeat", "command"],
+            );
+        }
+
+        assert_key_set(at(&shortcuts[0], &["command"]), &["kind", "name"]);
+        assert_eq!(
+            at(&shortcuts[0], &["command", "kind"]).as_str(),
+            Some("app")
+        );
+        assert_eq!(
+            at(&shortcuts[0], &["command", "name"]).as_str(),
+            Some("save")
+        );
+
+        assert_key_set(
+            at(&shortcuts[1], &["command"]),
+            &["kind", "target", "action"],
+        );
+        assert_eq!(
+            at(&shortcuts[1], &["command", "kind"]).as_str(),
+            Some("node")
+        );
+        assert_eq!(
+            at(&shortcuts[1], &["command", "target"]).as_str(),
+            Some("editor")
+        );
+        assert_eq!(
+            at(&shortcuts[1], &["command", "action"]).as_str(),
+            Some("commit")
+        );
+
+        assert_eq!(
+            at(&shortcuts[2], &["command"]),
+            &Json::Null,
+            "未知 command kind 必须拒绝"
+        );
+        assert_eq!(
+            at(&shortcuts[3], &["modifiers"]),
+            &Json::Null,
+            "未知 modifiers 必须拒绝"
+        );
+        assert_eq!(at(&shortcuts[3], &["repeat"]), &Json::Null);
+
+        assert_eq!(at(&shortcuts[4], &["index"]), &Json::Null);
+        assert_eq!(at(&shortcuts[4], &["binding"]), &Json::Null);
+        assert_eq!(
+            at(&shortcuts[4], &["command"]),
+            &Json::Null,
+            "缺少 kind 的 command 必须拒绝"
+        );
+        assert_eq!(
+            at(&shortcuts[5], &["command"]),
+            &Json::Null,
+            "非对象 command 必须拒绝"
+        );
+
+        let conflicts = match at(&bundle, &["tree", "shortcutConflicts"]) {
+            Json::Arr(conflicts) => conflicts,
+            other => panic!("shortcutConflicts must be an array, got {}", other.dump()),
+        };
+        assert_eq!(conflicts.len(), 2, "非对象冲突条目必须被丢弃");
+        assert_key_set(
+            &conflicts[0],
+            &[
+                "first",
+                "second",
+                "binding",
+                "firstBinding",
+                "secondBinding",
+                "key",
+                "modifiers",
+            ],
+        );
+        assert_eq!(
+            at(&conflicts[1], &["modifiers"]),
+            &Json::Null,
+            "冲突条目也必须过滤未知 modifiers"
+        );
+
+        for empty_tree in [
+            Json::obj()
+                .set("shortcuts", Json::Null)
+                .set("shortcutConflicts", Json::Num(3.0)),
+            Json::obj()
+                .set("shortcuts", Json::Str(SHORTCUT_SECRET.to_string()))
+                .set("shortcutConflicts", Json::obj().set("args", secret())),
+        ] {
+            let bundle =
+                bundle_from_snapshot_json(&Json::obj().set("tree", empty_tree), meta(false));
+            match at(&bundle, &["tree", "shortcuts"]) {
+                Json::Arr(shortcuts) => assert!(shortcuts.is_empty()),
+                other => panic!("shortcuts must stay an array, got {}", other.dump()),
+            }
+            match at(&bundle, &["tree", "shortcutConflicts"]) {
+                Json::Arr(conflicts) => assert!(conflicts.is_empty()),
+                other => panic!("shortcutConflicts must stay an array, got {}", other.dump()),
+            }
+            assert!(!bundle.dump().contains(SHORTCUT_SECRET));
+        }
     }
 
     #[test]

@@ -255,10 +255,29 @@ Enter 拒绝、多行 ASCII/Backspace/Enter 单换行/继续输入/Ctrl+A 替换
 候选窗或真人走查。证据是 Chrome CDP 组字、Firefox/WebKit DOM 编辑与 NVDA
 机器语音日志。
 
-**键盘细节（2026-12-01）**：Meta/⌘ 在 DOM 层折叠为 `ctrl`，Cmd+A/C/V/Z 走框架
-快捷键；Space 虽然是单字符，但强制进入 `KeyDown` 并 `preventDefault()`，让按钮 /
-复选框可被键盘激活；AltGr / macOS Option 的可打印字符只由 `input` 提交，避免双写。
-`compositionend` 的去重标记只消费一次：下一个真实相同字符仍能进入。
+**键盘细节（2026-12-01，2026-12-11 修订）**：Meta/⌘ 在 DOM 层折叠为 `ctrl`，
+Cmd+A/C/V/X/Z/Y 在非文本编辑焦点下走框架快捷键；文本编辑控件中这些组合保留
+浏览器原生编辑动作。Space 虽然是单字符，仍强制进入 `KeyDown`；作为按钮 / 复选框
+激活键时，只有 UiTree 当前有焦点才同步 `preventDefault()`，无框架焦点时保留页面
+默认滚动 / 激活行为。AltGr / macOS Option 的可打印字符只由 `input` 提交，
+避免双写。`compositionend` 的去重标记只消费一次：下一个真实相同字符仍能进入。
+
+**浏览器默认动作边界（2026-12-11）**：`keydown` 的默认动作在事件返回后立即执行，
+而 `RawEvent` 要到下一帧才 dispatch，因此 `y901_backend_web::keys::should_prevent_default`
+只依据 UiTree 当前可同步读取的快捷键表、焦点与文本编辑角色做闸门。以下边界均在
+Y901 已接管键盘（DOM 焦点属于本实例）时生效：
+
+- 命中注册快捷键的首次 `Key` 与 `KeyRepeat` 都阻止浏览器默认动作；自动重复是否
+  真正派发命令仍由 `Shortcut::repeat` 决定，默认动作不能借长按重复绕开。
+- 文本编辑控件中的 Ctrl+A/C/V/X/Z/Y 与 Ctrl+Backspace/Delete 优先保留浏览器原生
+  动作，即使应用注册了相同组合也不抢；Ctrl+V 必须让 `paste` 到达隐藏代理后才有
+  剪贴板缓存。
+- Tab/Shift+Tab 始终拦截；UiTree 有焦点时方向键、Home/End、PageUp/PageDown、
+  Space、Backspace/Delete 也拦截。未命中注册快捷键且 UiTree 无焦点时，这些非 Tab
+  键保留页面默认滚动等行为；DOM 焦点在页面其它输入框时整套闸门不生效。
+
+`crates/y901-backend-web/src/keys.rs` 的 4 条宿主机单测覆盖首次/重复快捷键、
+无焦点导航、有焦点激活与文本编辑例外分支。
 
 **文件拖放（2026-11-30 接入）**：canvas 的 `dragenter` / `dragover` 只调用
 `preventDefault()` 声明合法落点；`drop` 读取 `DataTransfer.files`，把
@@ -294,9 +313,10 @@ canvas 上设了 `tabindex="0"` 与 `outline: none`。`window` 的 `focus`/`blur
 再点回 canvas 键入 `Y`，Y901 恢复为 `adminY`。这验证了 window 级监听器不会误处理
 页面其它输入框的事件，也验证了离开后再回来的焦点恢复路径。
 
-**框架内 Tab / Shift+Tab（2026-11-30）**：焦点属于本实例时，`keydown` 把 Tab 翻译成
-`UiEvent::Key` 并 `preventDefault()`，浏览器不会把真实焦点从 `y901-ime` 带走；
-`UiTree` 按现有焦点序列移动焦点。真实 Chrome 实测正向
+**Tab / Shift+Tab（2026-11-30，2026-12-11 修订）**：Y901 接管键盘（DOM 焦点属于
+本实例）后，`keydown` 对 Tab/Shift+Tab 始终 `preventDefault()`，浏览器不会把真实
+焦点从 `y901-ime` 带走；`UiEvent::Key` 交由 `UiTree` 处理，未声明自行处理 Tab 的
+焦点控件按现有焦点序列移动。真实 Chrome 实测正向
 `user-in → pass-in → port-in → secret-note`，再 `Shift+Tab` 回到 `port-in`；
 每步隐藏 ARIA 镜像只有一个 `data-y901-focused=true`，IME 代理与 Chrome AX 焦点同步。
 首轮真机验收发现 `UiTree::set_focus` 未把旧/新节点标脏，导致无控件事件时可整帧
@@ -742,7 +762,7 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 | 字段 | 内容 |
 |---|---|
 | `instance` | runtime / canvas / DOM 实例 id、IME id、树与 host 是否安装、ARIA 是否启用 |
-| `tree` | 节点数、焦点、Tab 顺序长度、viewport、当前脏区标志、`tickSubscribers` 订阅者数 |
+| `tree` | 节点数、焦点、Tab 顺序长度、viewport、当前脏区标志、`tickSubscribers` 订阅者数与快捷键诊断数据：`shortcuts`、`shortcutConflicts` |
 | `renderer` | `webgl2` / `2d` / `none`、最近上屏计划、上传帧数、canvas 尺寸与 dpr；启用 `webgl` 时另有场景就绪/禁用/错误、`gpuFrames` / `gpuInstances` / `gpuDrawnInstances` / `gpuBatches` / `gpuAtlasBytes`，以及 WebGL 上下文丢失/恢复/重建计数 |
 | `debug.lastFrame` | 帧序号、rAF `dt`、是否有工作 / 重排 / 上屏、关窗请求、本帧错误、本帧原始输入计数 |
 | `debug.input` | 自启动以来 DOM 监听器成功排入 `RawEvent` 队列的累计计数 |
@@ -753,6 +773,16 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 | `hostEvents` | 演示 Host 实际收到的事件、命令、文件拖放，以及最近 64 条低频事件 / 命令轨迹（外部 Host 不会自动填这一组） |
 | `fullscreen` | Fullscreen 支持、当前状态与异步拒绝原因 |
 | `runtimes` | 当前页面所有 `runtimeId -> canvasId` |
+
+`tree.shortcuts` 每项只暴露诊断索引 `index`、绑定标签 `binding`、`key`、
+`modifiers`、`repeat`，以及命令身份 `command`：应用命令为
+`{ kind: "app", name }`，节点命令为 `{ kind: "node", target, action }`。
+`shortcutConflicts` 每项暴露冲突双方的索引 `first` / `second`、完整绑定
+`binding`、两侧绑定 `firstBinding` / `secondBinding` 及 `key` / `modifiers`。
+**命令参数（`Command::args`）不会进入 `shortcuts` 或诊断包**，因此这些字段不能
+还原业务数据；索引只用于定位当前注册表，不是跨版本稳定的公开 API。`debug.html`
+的 Shortcuts 卡片只渲染前 12 条绑定和前 8 对冲突，超出部分会明确提示，完整数组
+仍保留在该快照的 `tree.shortcuts` / `tree.shortcutConflicts` 中。
 
 `y901Dev.tree()` **不在** `schemaVersion=1` 快照内：它每次调用都按需返回
 `y901_tree_probe_for(id)` 的完整语义树，页面检查器与 Console 共用这份原始 JSON；
@@ -851,7 +881,7 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | 敏感 IME 桥 | ✅ 2026-12-01：密码控件聚焦时隐藏 input 切 `type=password` 并清空旧值，Chrome AXTree 不暴露组字串。**同源页面脚本仍可读 `.value`**；这是 DOM 语义，不是同源脚本防护 |
 | `keyup` / 长按重复 | ✅ 2026-11-30：`RawEvent::KeyUp` + `KeyDown.repeat`；Web 读 `KeyboardEvent.repeat`，释放事件经焦点与组字闸门。`scripts/web-smoke.ps1` 的 `keys` 模式验证 `keydown → repeat → keyup`。 |
 | Tick 心跳 | ✅ 2026-12-02：rAF 按 `dt` 累加，到期广播 `UiEvent::Tick`；节拍由 `y901_runtime::runtime::tick_period_ms` 与桌面共用（忙 / 有订阅者 16ms，空闲默认 100ms）。`www/ticks.html` + CDP `tick` 验证 250ms 内 Tick / 帧 / 上传持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。 |
-| Tab / Shift+Tab | ✅ 2026-11-30：keydown 拦截浏览器默认焦点跳转，`UiTree` 在框架内遍历；真实 Chrome 验证 `user-in → pass-in → port-in → secret-note → port-in`，每步 `active=y901-ime`、ARIA 镜像焦点唯一。 |
+| Tab / Shift+Tab | ✅ 2026-11-30，2026-12-11 修订：Y901 接管键盘时，keydown 始终拦截浏览器默认焦点跳转，`UiTree` 在框架内遍历；真实 Chrome 验证 `user-in → pass-in → port-in → secret-note → port-in`，每步 `active=y901-ime`、ARIA 镜像焦点唯一。 |
 | 集合 / 标签键盘导航 | ✅ 2026-11-30：真实 Chrome 验证表格 `ArrowRight / ArrowDown / Home / End`、TreeView 展开/折叠与方向键、ListView 方向键与 `Home/End`、Tabs 左右循环与 `Home/End`；活动单元格/树项/列表项/页签、IME 焦点摘要与 Chrome AX `activedescendant` 同步。 |
 | 复合控件键盘导航 | ✅ 2026-12-01：ComboBox 用 `Enter` 打开 `listbox`、`↑/↓` 移动 `option` 高亮、`Enter` 提交并回写值；MenuBar 用 `←/→` 移动菜单、`Enter` 打开 `menu`、`↑/↓` 移动 `menuitem`、`Enter` 提交。弹层打开后焦点进入其中，关闭后还给触发器；隐藏 ARIA 镜像与 Chrome AX `activedescendant` 每步同步。 |
 | 字体格式 | 支持 TTF/OTF 的 outline 字形；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF"。**彩色字形限制**：CBDT/CBLC、sbix、EBLC/EBDT 位图可解码为单色 alpha 剪影，但不还原彩色；COLR/CPAL 与 SVG 彩色字形仍不支持。见 §3.5 的 `color_emoji` 像素回归 |
@@ -1225,7 +1255,8 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
   验收页用真实单行密码 `hunter2` 与多行密码 `multiline-secret-42` /
   `second-line-9` 实测：隐藏 DOM 泄漏计数 0，AX 镜像值、AX 焦点值与焦点描述
   都只出现占位文本。
-- **键盘焦点遍历**：Tab / Shift+Tab 由框架处理并阻止浏览器默认跳转。实测
+- **键盘焦点遍历**：Y901 接管键盘时，Tab / Shift+Tab 始终由框架拦截浏览器默认
+  跳转；有框架焦点时按焦点序列遍历。实测
   `user-in → pass-in → port-in → secret-note → port-in`，每一步真实焦点都留在
   `y901-ime`，ARIA 镜像唯一焦点、IME 代理与 AX 焦点同步。首轮发现并修复了
   `UiTree::set_focus` 未标脏导致的整帧 `Skipped` / ARIA 镜像滞后。

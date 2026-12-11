@@ -6,7 +6,9 @@
 
 use y901_ui::theme::Theme;
 use y901_ui::widget::Dimension;
-use y901_ui::{Align, Color, Edges, Flex, FlexItem, Json, Justify, Role, State, UiTree};
+use y901_ui::{
+    Align, Color, Command, Edges, Flex, FlexItem, Json, Justify, Key, Role, Shortcut, State, UiTree,
+};
 use y901_widgets::style::WidgetStyle;
 use y901_widgets::table::{Table, TableColumn};
 #[cfg(target_arch = "wasm32")]
@@ -163,7 +165,16 @@ pub fn build_demo_page() -> UiTree {
                 .color(muted),
         ));
 
-    UiTree::new(Box::new(root))
+    let mut tree = UiTree::new(Box::new(root));
+    tree.add_shortcut(Shortcut::ctrl(
+        Key::Char('s'),
+        Command::app("save", Json::Null),
+    ));
+    tree.add_shortcut(Shortcut::ctrl_shift(
+        Key::Char('s'),
+        Command::app("save-as", Json::Null),
+    ));
+    tree
 }
 
 /// **多行 Web IME 代理验收页**：真实 `TextArea` + 单行切换目标。

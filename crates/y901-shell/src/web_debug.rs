@@ -241,7 +241,9 @@ fn merge_object_fields(base: Json, overlay: Json) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_ui::{Flex, FlexItem, PopupHosting, Rect, Size, TextMetrics, TextStyle, UiEvent};
+    use y901_ui::{
+        Flex, FlexItem, PopupHosting, Rect, Shortcut, Size, TextMetrics, TextStyle, UiEvent,
+    };
     use y901_widgets::Button;
 
     struct Mono;
@@ -310,6 +312,8 @@ mod tests {
             "popups",
             "nativeStack",
             "actionTrace",
+            "shortcuts",
+            "shortcutConflicts",
             "duplicateIds",
             "semanticRevision",
             "viewport",
@@ -457,6 +461,114 @@ mod tests {
         assert_eq!(first.get("dirty"), tree_before.get("dirty"));
         assert_eq!(first.get("popups"), tree_before.get("popups"));
         assert_eq!(first.get("nativeStack"), tree_before.get("nativeStack"));
+    }
+
+    #[test]
+    fn web_tree_summary_preserves_shortcuts_and_redacts_command_args() {
+        const SECRET: &str = "WEB_SHORTCUT_SECRET_901";
+        let mut tree = sample_tree();
+        tree.add_shortcut(Shortcut::ctrl(
+            Key::Char('s'),
+            Command::app("save", Json::obj().set("secret", SECRET)),
+        ));
+        tree.add_shortcut(
+            Shortcut::ctrl(
+                Key::Char('S'),
+                Command::node("editor", "commit", Json::obj().set("secret", SECRET)),
+            )
+            .repeat(true),
+        );
+        tree.add_shortcut(Shortcut::ctrl_shift(
+            Key::Char('s'),
+            Command::app("save-as", Json::obj().set("secret", SECRET)),
+        ));
+
+        let first = tree_summary_with_compat(&tree);
+        let second = tree_summary_with_compat(&tree);
+        assert_eq!(first, second, "重复读取 Web 摘要必须稳定");
+        assert!(
+            !first.dump().contains(SECRET),
+            "Web 摘要不得导出快捷键命令参数：{}",
+            first.dump()
+        );
+
+        let Json::Arr(shortcuts) = first.get("shortcuts").expect("shortcuts") else {
+            panic!("shortcuts must be an array: {}", first.dump());
+        };
+        assert_eq!(shortcuts.len(), 3);
+        assert_eq!(shortcuts[0].get("index").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(
+            shortcuts[0].get("binding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(shortcuts[0].get("key").and_then(Json::as_str), Some("s"));
+        assert_eq!(
+            shortcuts[0].get("modifiers").and_then(Json::as_str),
+            Some("ctrl")
+        );
+        assert_eq!(
+            shortcuts[0].get("repeat").and_then(Json::as_bool),
+            Some(false)
+        );
+        let app_command = shortcuts[0].get("command").expect("app command");
+        assert_eq!(app_command.get("kind").and_then(Json::as_str), Some("app"));
+        assert_eq!(app_command.get("name").and_then(Json::as_str), Some("save"));
+        assert!(app_command.get("args").is_none());
+
+        assert_eq!(
+            shortcuts[1].get("repeat").and_then(Json::as_bool),
+            Some(true)
+        );
+        let node_command = shortcuts[1].get("command").expect("node command");
+        assert_eq!(
+            node_command.get("kind").and_then(Json::as_str),
+            Some("node")
+        );
+        assert_eq!(
+            node_command.get("target").and_then(Json::as_str),
+            Some("editor")
+        );
+        assert_eq!(
+            node_command.get("action").and_then(Json::as_str),
+            Some("commit")
+        );
+        assert!(node_command.get("args").is_none());
+
+        assert_eq!(
+            shortcuts[2].get("binding").and_then(Json::as_str),
+            Some("Ctrl+Shift+S")
+        );
+        assert_eq!(
+            shortcuts[2].get("modifiers").and_then(Json::as_str),
+            Some("ctrl+shift")
+        );
+        let shift_command = shortcuts[2].get("command").expect("shift command");
+        assert_eq!(
+            shift_command.get("name").and_then(Json::as_str),
+            Some("save-as")
+        );
+        assert!(shift_command.get("args").is_none());
+
+        let Json::Arr(conflicts) = first.get("shortcutConflicts").expect("shortcutConflicts")
+        else {
+            panic!("shortcutConflicts must be an array: {}", first.dump());
+        };
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].get("first").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(conflicts[0].get("second").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(
+            conflicts[0].get("binding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(
+            conflicts[0].get("firstBinding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(
+            conflicts[0].get("secondBinding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert!(conflicts[0].get("args").is_none());
     }
 
     #[test]
