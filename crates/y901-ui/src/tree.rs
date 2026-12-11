@@ -892,6 +892,8 @@ pub struct UiTree {
     /// 失效捕获 epoch；每次出现新的失效捕获才递增，重复查询保持稳定。
     pointer_capture_loss_epoch: u64,
     focus: Option<String>,
+    /// 应用级快捷键注册表；焦点控件未消费的键盘事件按注册顺序匹配。
+    shortcuts: Vec<crate::shortcut::Shortcut>,
     viewport: Size,
     /// **节点索引表**：`缓存键 → (矩形, 墨迹边距)`。
     ///
@@ -1336,6 +1338,7 @@ impl UiTree {
             pending_pointer_capture_loss: None,
             pointer_capture_loss_epoch: 0,
             focus: None,
+            shortcuts: Vec::new(),
             viewport: Size::ZERO,
             nodes: fast_map(),
             spare: fast_map(),
@@ -1399,6 +1402,45 @@ impl UiTree {
     /// 当前平台双击判定间隔。
     pub fn double_click_window(&self) -> Duration {
         self.double_click_window
+    }
+
+    /// 替换应用级快捷键注册表。
+    ///
+    /// 键盘事件先交给当前焦点控件；控件返回 `Ignored` 后，树按注册顺序取
+    /// **第一条**匹配的快捷键，把它的 [`crate::Command`] 放入待处理队列。
+    /// 因此 `Ctrl+C` 等编辑手势不会被全局绑定抢走，应用动作也能在任意
+    /// 焦点下生效。
+    pub fn set_shortcuts(&mut self, shortcuts: Vec<crate::shortcut::Shortcut>) {
+        self.shortcuts = shortcuts;
+    }
+
+    /// 追加一条快捷键；同一按键的多条绑定按注册顺序优先。
+    pub fn add_shortcut(&mut self, shortcut: crate::shortcut::Shortcut) {
+        self.shortcuts.push(shortcut);
+    }
+
+    /// 清空全部快捷键。
+    pub fn clear_shortcuts(&mut self) {
+        self.shortcuts.clear();
+    }
+
+    /// 当前快捷键注册表。
+    pub fn shortcuts(&self) -> &[crate::shortcut::Shortcut] {
+        &self.shortcuts
+    }
+
+    /// 当前焦点控件未消费时，尝试把事件匹配成一条快捷键命令。
+    fn dispatch_shortcut(&mut self, event: &UiEvent) -> bool {
+        let Some(command) = self
+            .shortcuts
+            .iter()
+            .find(|shortcut| shortcut.matches(event))
+            .map(|shortcut| shortcut.command().clone())
+        else {
+            return false;
+        };
+        self.pending.push(PendingCommand::untracked(command));
+        true
     }
 
     /// 当前鼠标悬停的节点 id（最近一次 `MouseMove` 命中且未被移除的结果）。
@@ -5244,6 +5286,15 @@ impl UiTree {
             self.pointer_button = None;
         }
 
+        // 快捷键是焦点控件的兜底：编辑/导航手势先由控件消费，只有它明确
+        // 返回 `Ignored` 才让应用级绑定接管。这样 `Ctrl+C` 不会在文本框里
+        // 触发“创建副本”，而 `Ctrl+S` 在任何焦点下都能保存。
+        let result = if !result.is_handled() && self.dispatch_shortcut(event) {
+            EventResult::Handled
+        } else {
+            result
+        };
+
         // 有明确目标（普通路径 / 浮层焦点）的脏区已在 `finish_dispatch`
         // 里按目标落实；这里只补广播事件：它没有单一 target，要用广播期间
         // 收集到的矩形逐块标脏。之前这里 `invalidate_all()`，于是"终端每帧
@@ -8139,5 +8190,130 @@ mod debug_query_tests {
         let rect = popups[0].get("rect").expect("popup rect");
         assert_eq!(rect.get("w").and_then(Json::as_f64), Some(0.0));
         assert_eq!(rect.get("h").and_then(Json::as_f64), Some(0.0));
+    }
+}
+
+#[cfg(test)]
+mod shortcut_dispatch_tests {
+    use super::*;
+    use crate::json::Json;
+    use crate::shortcut::Shortcut;
+    use crate::{Command, Constraints, Key, Modifiers};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct KeyProbe {
+        saw_enter: Rc<Cell<bool>>,
+    }
+
+    impl Widget for KeyProbe {
+        fn id(&self) -> &str {
+            "probe"
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut crate::layout::LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(120.0, 32.0))
+        }
+
+        fn arrange(
+            &mut self,
+            _rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut crate::layout::LayoutCache,
+        ) {
+        }
+
+        fn rect(&self) -> Rect {
+            Rect::new(0.0, 0.0, 120.0, 32.0)
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if matches!(
+                event,
+                UiEvent::Key {
+                    key: Key::Enter,
+                    ..
+                }
+            ) {
+                self.saw_enter.set(true);
+                EventResult::Handled
+            } else {
+                EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    fn event(key: Key, modifiers: Modifiers) -> UiEvent {
+        UiEvent::Key { key, modifiers }
+    }
+
+    #[test]
+    fn unconsumed_key_triggers_registered_shortcut() {
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        let command = || Command::app("save", Json::Null);
+        tree.add_shortcut(Shortcut::ctrl(Key::Char('s'), command()));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        let result = tree.dispatch(&event(
+            Key::Char('s'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+        assert!(matches!(result, EventResult::Handled));
+        assert_eq!(tree.drain_commands(), vec![command()]);
+    }
+
+    #[test]
+    fn focused_control_consumes_before_shortcut() {
+        let saw_enter = Rc::new(Cell::new(false));
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::clone(&saw_enter),
+        }));
+        tree.add_shortcut(Shortcut::plain(
+            Key::Enter,
+            Command::app("fallback", Json::Null),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        assert!(tree.set_focus(Some("probe".to_string())).is_ok());
+
+        let result = tree.dispatch(&event(Key::Enter, Modifiers::default()));
+        assert!(matches!(result, EventResult::Handled));
+        assert!(saw_enter.get());
+        assert!(tree.drain_commands().is_empty());
     }
 }

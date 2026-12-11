@@ -46,6 +46,8 @@ pub mod invalidate;
 pub mod json;
 pub mod layout;
 pub mod query;
+/// 应用级快捷键绑定与匹配。
+pub mod shortcut;
 pub mod signal;
 pub mod state;
 pub mod text;
@@ -68,6 +70,7 @@ pub use invalidate::{InvalidationHandle, PendingInvalidation};
 pub use json::Json;
 pub use layout::{flex_arrange, flex_measure, layout_tree, Flex, Stack};
 pub use query::{run as query_nodes, Query};
+pub use shortcut::Shortcut;
 pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
 pub use theme::{State, Style, Theme};
