@@ -8299,6 +8299,57 @@ async function readDebugState(send) {
   );
 }
 
+async function waitForUiActionTrace(send, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      last = await evaluate(
+        send,
+        `window.y901Dev?.snapshot?.().tree?.actionTrace ?? null`
+      );
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      lastError = error?.message ?? String(error);
+    }
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；lastError=${lastError || 'none'}；` +
+      `最后一次 actionTrace=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function readUiTraceRows(send) {
+  return evaluate(
+    send,
+    `(async () => {
+      await window.y901Dev.refresh({ announce: false });
+      const list = document.getElementById('ui-trace');
+      const rows = list ? Array.from(list.querySelectorAll('.trace-row')) : [];
+      return {
+        listExists: Boolean(list),
+        rows: rows.map((row) => ({
+          text: row.textContent || '',
+          tags: Array.from(row.children).map((child) => child.tagName)
+        })),
+        injectedElements: list
+          ? list.querySelectorAll('script,img,iframe,object,embed').length
+          : -1
+      };
+    })()`
+  );
+}
+
+function jsonHasKey(value, key) {
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some((item) => jsonHasKey(item, key));
+  if (Object.prototype.hasOwnProperty.call(value, key)) return true;
+  return Object.values(value).some((item) => jsonHasKey(item, key));
+}
+
 async function runDebugMode(send) {
   const deadline = Date.now() + timeoutMs;
   let state = null;
@@ -9165,7 +9216,7 @@ async function runDebugTraceMode(send) {
   // 阶段，因此读到的是框架处理后的 defaultPrevented。
   const keyFocus = await evaluate(
     send,
-    `(() => {
+    `(async () => {
       window.__y901ShortcutDiag = [];
       if (!window.__y901ShortcutProbeInstalled) {
         window.__y901ShortcutProbeInstalled = true;
@@ -9182,18 +9233,33 @@ async function runDebugTraceMode(send) {
           });
         });
       }
+      window.y901Dev.setUiTraceEnabled(true);
       const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
       const canvas = document.getElementById(canvasId);
       canvas.focus();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      window.y901Dev.clearUiTrace();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const trace = window.y901Dev.snapshot().tree?.actionTrace ?? null;
       return {
         focused: document.activeElement === canvas,
         activeId: document.activeElement?.id || '',
-        activeTag: document.activeElement?.tagName || ''
+        activeTag: document.activeElement?.tagName || '',
+        traceEnabled: trace?.enabled === true,
+        traceEntryCount: Number(trace?.entryCount ?? -1),
+        traceEntries: Array.isArray(trace?.entries) ? trace.entries.length : -1
       };
     })()`
   );
   if (!keyFocus?.focused) {
     throw new Error(`canvas 无法获得键盘焦点：${JSON.stringify(keyFocus)}`);
+  }
+  if (!keyFocus.traceEnabled ||
+      Number(keyFocus.traceEntryCount) !== 0 ||
+      Number(keyFocus.traceEntries) !== 0) {
+    throw new Error(
+      `UI shortcut trace 重新开启/清空失败：${JSON.stringify(keyFocus)}`
+    );
   }
 
   const saveCommon = {
@@ -9217,6 +9283,62 @@ async function runDebugTraceMode(send) {
   if (!saveFirst || saveFirst.defaultPrevented !== true) {
     throw new Error(
       `已注册 Ctrl+S 未阻止浏览器默认动作：${JSON.stringify(saveEvents)}`
+    );
+  }
+
+  const saveKeyTrace = await waitForUiActionTrace(
+    send,
+    (trace) =>
+      Array.isArray(trace.entries) &&
+      trace.entries.some((entry) => entry.category === 'key'),
+    '等待真实 Ctrl+S key 进入 UI actionTrace'
+  );
+  const saveShortcutEntry = (saveKeyTrace.entries ?? []).find(
+    (entry) =>
+      entry.category === 'key' &&
+      entry.shortcut?.binding === 'Ctrl+S' &&
+      entry.shortcut?.dispatched === true &&
+      entry.shortcut?.suppressedReason === null &&
+      entry.shortcut?.command?.kind === 'app' &&
+      entry.shortcut?.command?.name === 'save'
+  );
+  if (!saveShortcutEntry) {
+    throw new Error(
+      `Ctrl+S actionTrace shortcut 字段未集成或断言不符：${JSON.stringify(saveKeyTrace)}`
+    );
+  }
+  const saveShortcutCommandHasArgs = Object.prototype.hasOwnProperty.call(
+    saveShortcutEntry.shortcut.command,
+    'args'
+  );
+  const saveShortcutTraceText = JSON.stringify(saveKeyTrace);
+  if (saveShortcutCommandHasArgs ||
+      jsonHasKey(saveKeyTrace, 'args') ||
+      saveShortcutTraceText.includes('"args"')) {
+    throw new Error(
+      `Ctrl+S actionTrace 泄漏 command args：${saveShortcutTraceText}`
+    );
+  }
+  const saveShortcutDom = await readUiTraceRows(send);
+  const saveShortcutRowsAreTextOnly =
+    Array.isArray(saveShortcutDom?.rows) &&
+    saveShortcutDom.rows.length > 0 &&
+    saveShortcutDom.rows.every(
+      (row) =>
+        Array.isArray(row.tags) &&
+        row.tags.length === 3 &&
+        row.tags.every((tag) => tag === 'SPAN')
+    );
+  const saveShortcutRow = (saveShortcutDom?.rows ?? []).find(
+    (row) =>
+      String(row.text).includes('shortcut Ctrl+S · dispatched · app:save')
+  );
+  if (!saveShortcutDom?.listExists ||
+      !saveShortcutRow ||
+      !saveShortcutRowsAreTextOnly ||
+      saveShortcutDom.injectedElements !== 0) {
+    throw new Error(
+      `UI actionTrace DOM 未安全展示 Ctrl+S：${JSON.stringify(saveShortcutDom)}`
     );
   }
 
@@ -9260,14 +9382,37 @@ async function runDebugTraceMode(send) {
     );
   }
 
-  await evaluate(
+  const repeatTraceStart = await evaluate(
     send,
-    `(() => {
+    `(async () => {
+      window.y901Dev.setUiTraceEnabled(true);
       const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
-      document.getElementById(canvasId).focus();
-      return document.activeElement?.id || '';
+      const canvas = document.getElementById(canvasId);
+      canvas.focus();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      window.y901Dev.clearUiTrace();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const snapshot = window.y901Dev.snapshot();
+      const trace = snapshot.tree?.actionTrace ?? null;
+      return {
+        focused: document.activeElement === canvas,
+        activeId: document.activeElement?.id || '',
+        traceEnabled: trace?.enabled === true,
+        traceEntryCount: Number(trace?.entryCount ?? -1),
+        traceEntries: Array.isArray(trace?.entries) ? trace.entries.length : -1,
+        commandCount: Number(snapshot.hostEvents?.commandCount ?? -1)
+      };
     })()`
   );
+  if (!repeatTraceStart?.focused ||
+      !repeatTraceStart.traceEnabled ||
+      Number(repeatTraceStart.traceEntryCount) !== 0 ||
+      Number(repeatTraceStart.traceEntries) !== 0 ||
+      Number(repeatTraceStart.commandCount) < 0) {
+    throw new Error(
+      `repeat 测试 canvas/UI trace 状态不对：${JSON.stringify(repeatTraceStart)}`
+    );
+  }
   const repeatDiagStart = await evaluate(
     send,
     `window.__y901ShortcutDiag.length`
@@ -9295,6 +9440,89 @@ async function runDebugTraceMode(send) {
   if (!repeatedSave || repeatedSave.defaultPrevented !== true) {
     throw new Error(
       `长按 repeat 的 Ctrl+S 未阻止浏览器默认动作：${JSON.stringify(repeatEvents)}`
+    );
+  }
+
+  const repeatKeyTrace = await waitForUiActionTrace(
+    send,
+    (trace) =>
+      Array.isArray(trace.entries) &&
+      trace.entries.some((entry) => entry.category === 'keyRepeat'),
+    '等待真实 Ctrl+S KeyRepeat 进入 UI actionTrace'
+  );
+  const repeatEntries = Array.isArray(repeatKeyTrace.entries)
+    ? repeatKeyTrace.entries
+    : [];
+  const repeatDispatchEntry = repeatEntries.find(
+    (entry) =>
+      entry.category === 'key' &&
+      entry.shortcut?.binding === 'Ctrl+S' &&
+      entry.shortcut?.dispatched === true &&
+      entry.shortcut?.suppressedReason === null
+  );
+  const repeatShortcutEntry = repeatEntries.find(
+    (entry) =>
+      entry.category === 'keyRepeat' &&
+      entry.shortcut?.binding === 'Ctrl+S' &&
+      entry.shortcut?.dispatched === false &&
+      entry.shortcut?.suppressedReason === 'repeatDisabled'
+  );
+  if (!repeatDispatchEntry || !repeatShortcutEntry) {
+    throw new Error(
+      `Ctrl+S repeat actionTrace shortcut 字段未集成或断言不符：${JSON.stringify(repeatKeyTrace)}`
+    );
+  }
+  await sleep(80);
+  const repeatCommandCountAfter = await evaluate(
+    send,
+    `window.y901Dev.snapshot().hostEvents?.commandCount ?? null`
+  );
+  if (typeof repeatCommandCountAfter !== 'number') {
+    throw new Error(
+      `无法读取 repeat 前后 Host 命令计数：${JSON.stringify(repeatCommandCountAfter)}`
+    );
+  }
+  const repeatCommandDelta =
+    repeatCommandCountAfter - Number(repeatTraceStart.commandCount);
+  if (repeatCommandDelta !== 1) {
+    throw new Error(
+      `Ctrl+S repeat 未抑制重复 save 命令：${JSON.stringify({
+        before: repeatTraceStart.commandCount,
+        after: repeatCommandCountAfter,
+        delta: repeatCommandDelta,
+        trace: repeatKeyTrace
+      })}`
+    );
+  }
+  const repeatShortcutDom = await readUiTraceRows(send);
+  const repeatShortcutRowsAreTextOnly =
+    Array.isArray(repeatShortcutDom?.rows) &&
+    repeatShortcutDom.rows.length > 0 &&
+    repeatShortcutDom.rows.every(
+      (row) =>
+        Array.isArray(row.tags) &&
+        row.tags.length === 3 &&
+        row.tags.every((tag) => tag === 'SPAN')
+    );
+  const repeatShortcutRow = (repeatShortcutDom?.rows ?? []).find(
+    (row) =>
+      String(row.text).includes(
+        'shortcut Ctrl+S · suppressed(repeatDisabled) · app:save'
+      )
+  );
+  if (!repeatShortcutDom?.listExists ||
+      !repeatShortcutRow ||
+      !repeatShortcutRowsAreTextOnly ||
+      repeatShortcutDom.injectedElements !== 0) {
+    throw new Error(
+      `UI actionTrace DOM 未安全展示 repeat 抑制：${JSON.stringify(repeatShortcutDom)}`
+    );
+  }
+  const repeatShortcutTraceText = JSON.stringify(repeatKeyTrace);
+  if (jsonHasKey(repeatKeyTrace, 'args') ||
+      repeatShortcutTraceText.includes('"args"')) {
+    throw new Error(
+      `Ctrl+S repeat actionTrace 泄漏 command args：${repeatShortcutTraceText}`
     );
   }
 
@@ -9432,6 +9660,40 @@ async function runDebugTraceMode(send) {
       domRows: shortcutsState.rowCount,
       domTextOnly:
         shortcutRowsAreTextOnly && shortcutsState.injectedElements === 0
+    },
+    shortcutTrace: {
+      enabled: repeatKeyTrace.enabled === true,
+      save: {
+        sequence: saveShortcutEntry.sequence,
+        category: saveShortcutEntry.category,
+        binding: saveShortcutEntry.shortcut.binding,
+        repeat: saveShortcutEntry.shortcut.repeat,
+        dispatched: saveShortcutEntry.shortcut.dispatched,
+        suppressedReason: saveShortcutEntry.shortcut.suppressedReason,
+        commandKind: saveShortcutEntry.shortcut.command.kind,
+        commandName: saveShortcutEntry.shortcut.command.name,
+        commandHasArgs: saveShortcutCommandHasArgs,
+        domText: saveShortcutRow.text
+      },
+      repeat: {
+        dispatchSequence: repeatDispatchEntry.sequence,
+        sequence: repeatShortcutEntry.sequence,
+        category: repeatShortcutEntry.category,
+        binding: repeatShortcutEntry.shortcut.binding,
+        repeat: repeatShortcutEntry.shortcut.repeat,
+        dispatched: repeatShortcutEntry.shortcut.dispatched,
+        suppressedReason: repeatShortcutEntry.shortcut.suppressedReason,
+        commandCountBefore: Number(repeatTraceStart.commandCount),
+        commandCountAfter: repeatCommandCountAfter,
+        commandDelta: repeatCommandDelta,
+        domText: repeatShortcutRow.text
+      },
+      argsLeaked: false,
+      domRowsTextOnly:
+        saveShortcutRowsAreTextOnly &&
+        repeatShortcutRowsAreTextOnly &&
+        saveShortcutDom.injectedElements === 0 &&
+        repeatShortcutDom.injectedElements === 0
     },
     defaultActionGate: {
       savePrevented: saveFirst.defaultPrevented,

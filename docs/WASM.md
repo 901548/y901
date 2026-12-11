@@ -763,6 +763,7 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 |---|---|
 | `instance` | runtime / canvas / DOM 实例 id、IME id、树与 host 是否安装、ARIA 是否启用 |
 | `tree` | 节点数、焦点、Tab 顺序长度、viewport、当前脏区标志、`tickSubscribers` 订阅者数与快捷键诊断数据：`shortcuts`、`shortcutConflicts` |
+| `tree.actionTrace` | action/event trace 状态与 `entries`：`enabled`、`capacity`、`entryCount`、`dropped`；默认关闭且不分配缓冲。每条 entry 的 `shortcut` 始终存在，形状与语义见下文 |
 | `renderer` | `webgl2` / `2d` / `none`、最近上屏计划、上传帧数、canvas 尺寸与 dpr；启用 `webgl` 时另有场景就绪/禁用/错误、`gpuFrames` / `gpuInstances` / `gpuDrawnInstances` / `gpuBatches` / `gpuAtlasBytes`，以及 WebGL 上下文丢失/恢复/重建计数 |
 | `debug.lastFrame` | 帧序号、rAF `dt`、是否有工作 / 重排 / 上屏、关窗请求、本帧错误、本帧原始输入计数 |
 | `debug.input` | 自启动以来 DOM 监听器成功排入 `RawEvent` 队列的累计计数 |
@@ -783,6 +784,11 @@ y901Dev.clearTrace();                    // 清空轨迹，保留累计计数
 还原业务数据；索引只用于定位当前注册表，不是跨版本稳定的公开 API。`debug.html`
 的 Shortcuts 卡片只渲染前 12 条绑定和前 8 对冲突，超出部分会明确提示，完整数组
 仍保留在该快照的 `tree.shortcuts` / `tree.shortcutConflicts` 中。
+
+`tree.actionTrace.entries[].shortcut` **始终存在**，为 `null` 或快捷键兜底诊断对象。
+`index` 只用于与同一时刻的注册表对照；注册表增删或重排后，历史条目中的索引可能
+失效或指向另一条绑定，不是跨版本、跨会话稳定的公开 API。详细语义、命令白名单与
+隐私边界见下文“UI action/event trace”。
 
 `y901Dev.tree()` **不在** `schemaVersion=1` 快照内：它每次调用都按需返回
 `y901_tree_probe_for(id)` 的完整语义树，页面检查器与 Console 共用这份原始 JSON；
@@ -818,14 +824,64 @@ wheel、mouse down / up、enter / leave、focus、resize、语义树 action，�
 `command/save`；连续派发 `capacity + 12` 次合法 action 后轨迹仍稳定在 64 条，
 最早条目被淘汰且 `seq` 连续单调；最后在清空后长度为 0。
 
-**UI action/event trace（2026-12-06）**：统一快照的 `tree.actionTrace` 是另一条
-独立的、容量 128 的环形轨迹，默认关闭（`enabled=false`、`capacity=0`），显式调用
-`y901_debug_set_action_trace_enabled(true)` / `..._for(instanceId, true)` 后才分配
-缓冲。记录项只含递增 `seq`、事件类别、目标控件 id、命中的 action 名、结果 flags
+**UI action/event trace（2026-12-06，2026-12-11 修订）**：统一快照的
+`tree.actionTrace` 是另一条
+独立的、容量 128 的环形轨迹，默认关闭（`enabled=false`、`capacity=0`），只有显式
+调用 `y901_debug_set_action_trace_enabled(true)` / `..._for(instanceId, true)` 后才
+分配缓冲并采集。关闭时不产生 entries，也不把快捷键诊断成本带入正常派发路径。
+记录项只含递增 `seq`、事件类别、目标控件 id、命中的 action 名、结果 flags
 与语义脱敏后的元数据，不保存 action 参数、text/compose 字符、命令 payload 或
 `Semantics` value/description。宿主心跳 `UiEvent::Tick` 不写入该 trace：有动画
 订阅者时 Tick 每 16ms 到达一次，128 条缓冲会在约 2 秒内把真实输入/action
 冲掉；心跳请改看 `debug.ticks` / `tree.tickSubscribers`。
+
+每条 entry 的 `shortcut` 字段始终存在，形状为 `null` 或：
+
+```text
+{
+  index: number,
+  binding: string,
+  repeat: boolean,
+  dispatched: boolean,
+  suppressedReason: null | "repeatDisabled",
+  command: null | { kind: "app", name } | { kind: "node", target, action }
+}
+```
+
+`repeat` 表示该绑定是否允许长按重复，`dispatched` 表示本次是否派发命令；
+`suppressedReason` 仅在抑制时非 `null`。
+
+- `null`：该条目没有快捷键兜底结果，例如事件被焦点控件消费、没有快捷键，或未走到
+  兜底。trace 关闭时不记录 entries；开启后只有经过快捷键兜底才可能得到非 `null`
+  的 `shortcut`。
+- `Key` 命中并派发命令：`dispatched=true`，`suppressedReason=null`。
+- `KeyRepeat` 命中 `repeat=true` 的绑定：`dispatched=true`；`index` 为实际选中的
+  绑定。
+- `KeyRepeat` 键位匹配、但所有匹配绑定都不允许 repeat：`dispatched=false`，
+  `suppressedReason="repeatDisabled"`；`index` 指向第一条键位匹配绑定。
+- 快捷键派发顺序不变，仍按注册顺序第一匹配；trace 只记录结果，不改变命中或派发
+  语义。
+
+`index` 是事件发生时注册表顺序中的诊断索引，不是持久或稳定的业务标识。注册表
+增删、重排或跨版本后，历史 entry 中的索引可能失效或指向另一条绑定，不能用于
+跨会话关联，也不能把历史 entry 与之后获取的 `tree.shortcuts` 按索引直接关联。
+`binding` 与 `command` 同样只用于诊断，不是业务稳定 API。
+
+`shortcut.command` 只含身份字段，与 `tree.shortcuts.command` 使用同一白名单：
+应用命令为 `{ kind: "app", name }`，节点命令为
+`{ kind: "node", target, action }`。**`Command::args` 绝不进入该字段**，也不会进入
+脱敏诊断包；桌面与 Web 共用该诊断包 allowlist，已同步 `shortcut` 字段。输入正文、
+composition、剪贴板、文件路径及 `Semantics`
+value/description 同样不在 action trace 的采集范围内。Web debug 的 UI trace 卡片
+以 `textContent` 纯文本展示命中/抑制，例如
+`shortcut Ctrl+S · dispatched · app:save` 与
+`shortcut Ctrl+S · suppressed(repeatDisabled) · app:save`。该路径已由主严格
+smoke 20b 覆盖：`scripts/web-cdp-probe.mjs` 的 `debug-trace` 在真实 Chrome 中发送
+Ctrl+S 与 autoRepeat，`scripts/web-smoke.ps1` 将 20b 接入主严格 smoke；实测
+`WEB SMOKE: PASS`、`FAIL_COUNT=0`、`SKIP_COUNT=0`（真实 Chrome + NVIDIA RTX 4060
+WebGL2）。20b 证明的是事件层取消/派发与命令计数，不冒充真实 OS IME 或浏览器
+保存页完成。
+
 `y901_debug_clear_action_trace()` /
 `..._for(instanceId)` 只重置该轨迹的序号与 dropped 计数，不关闭采样、不清语义树；
 再次关闭采样会释放缓冲。旧 `hostEvents.trace` 已收窄为 metadata-only（detail 不再

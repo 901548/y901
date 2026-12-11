@@ -109,9 +109,19 @@ impl Shortcut {
     /// `UiEvent::KeyRepeat` 只有在 [`Self::repeat`] 开启时才匹配。
     pub fn matches(&self, event: &UiEvent) -> bool {
         match event {
-            UiEvent::Key { key, modifiers } => self.matches_parts(*key, *modifiers),
-            UiEvent::KeyRepeat { key, modifiers } => {
-                self.allow_repeat && self.matches_parts(*key, *modifiers)
+            UiEvent::Key { .. } => self.matches_trigger(event),
+            UiEvent::KeyRepeat { .. } => self.allow_repeat && self.matches_trigger(event),
+            _ => false,
+        }
+    }
+
+    /// 键位与修饰键是否匹配，忽略 [`Self::repeat`] 门控。
+    ///
+    /// 仅供 action trace 解释 `KeyRepeat` 为何被重复抑制，不参与实际派发。
+    pub(crate) fn matches_trigger(&self, event: &UiEvent) -> bool {
+        match event {
+            UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
+                self.matches_parts(*key, *modifiers)
             }
             _ => false,
         }

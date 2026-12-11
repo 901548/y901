@@ -18,6 +18,9 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
 - 新增常驻桌面 Inspector，覆盖控件树、rect、焦点、命中链、脏区与事件
   时间线，并可导出 JSON；与 Web debug snapshot、`RenderStats`、action trace
   共用版本化诊断 schema。
+- Web debug 的 action trace 增加快捷键结果诊断：每条 entry 的 `shortcut` 以纯文本
+  呈现命中或 `repeatDisabled` 抑制，命令字段沿用身份白名单，不包含 `Command::args`；
+  `debug-trace` 与 20b 已接入真实 Chrome 主严格 smoke，验证事件层派发/取消与命令计数。
 - `UiTree` 新增只读 `debug_inspect_nodes` / `debug_query_nodes` 查询路径，
   对敏感控件文本做脱敏，查询本身不修改焦点、脏区或浮层状态。
 - 增加一键脱敏诊断包（版本、后端、DPI、焦点、渲染统计与最近 trace），

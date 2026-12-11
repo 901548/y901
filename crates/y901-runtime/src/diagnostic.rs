@@ -83,6 +83,9 @@ const SHORTCUT_MODIFIERS: &[&str] = &[
     "ctrl+shift+alt",
 ];
 
+/// `actionTrace.entries[*].shortcut.suppressedReason` 的稳定原因。
+const SHORTCUT_SUPPRESSED_REASONS: &[&str] = &["repeatDisabled"];
+
 /// 诊断包中由调用方提供的环境信息。
 ///
 /// 这些字段来自宿主而非业务树，因此不会经过树语义的 allowlist；调用方仍应
@@ -644,6 +647,27 @@ fn action_entry_json(source: &Json) -> Json {
         .set("focusBefore", str_field(Some(source), "focusBefore"))
         .set("focusAfter", str_field(Some(source), "focusAfter"))
         .set("focusChanged", bool_field(Some(source), "focusChanged"))
+        .set("shortcut", action_shortcut_json(source.get("shortcut")))
+}
+
+fn action_shortcut_json(source: Option<&Json>) -> Json {
+    let Some(source) = as_object(source) else {
+        return Json::Null;
+    };
+    Json::obj()
+        .set("index", num_field(Some(source), "index"))
+        .set("binding", str_field(Some(source), "binding"))
+        .set("repeat", bool_field(Some(source), "repeat"))
+        .set("dispatched", bool_field(Some(source), "dispatched"))
+        .set(
+            "suppressedReason",
+            allowed_str_field(
+                Some(source),
+                "suppressedReason",
+                SHORTCUT_SUPPRESSED_REASONS,
+            ),
+        )
+        .set("command", shortcut_command_json(source.get("command")))
 }
 
 fn shortcuts_json(source: Option<&Json>) -> Json {
@@ -840,6 +864,25 @@ mod tests {
                     .set("focusBefore", "node:before")
                     .set("focusAfter", "node:focus")
                     .set("focusChanged", true)
+                    .set(
+                        "shortcut",
+                        Json::obj()
+                            .set("index", 3u32)
+                            .set("binding", "Ctrl+Enter")
+                            .set("repeat", false)
+                            .set("dispatched", true)
+                            .set("suppressedReason", Json::Null)
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "app")
+                                    .set("name", "save")
+                                    .set("args", secret_object())
+                                    .set("label", SECRET),
+                            )
+                            .set("args", secret_object())
+                            .set("path", SECRET),
+                    )
                     .set("args", Json::obj().set("secret", SECRET))
                     .set("label", SECRET)
                     .set("path", SECRET)]),
@@ -1485,6 +1528,7 @@ mod tests {
                 "focusBefore",
                 "focusAfter",
                 "focusChanged",
+                "shortcut",
             ],
         );
         assert_key_set(at(entry, &["result"]), &["handled", "redraw", "relayout"]);
@@ -1497,6 +1541,26 @@ mod tests {
         assert_eq!(at(entry, &["result", "handled"]).as_bool(), Some(true));
         assert_eq!(at(entry, &["result", "redraw"]).as_bool(), Some(true));
         assert_eq!(at(entry, &["result", "relayout"]).as_bool(), Some(false));
+        let shortcut = at(entry, &["shortcut"]);
+        assert_key_set(
+            shortcut,
+            &[
+                "index",
+                "binding",
+                "repeat",
+                "dispatched",
+                "suppressedReason",
+                "command",
+            ],
+        );
+        assert_eq!(at(shortcut, &["index"]).as_f64(), Some(3.0));
+        assert_eq!(at(shortcut, &["binding"]).as_str(), Some("Ctrl+Enter"));
+        assert_eq!(at(shortcut, &["repeat"]).as_bool(), Some(false));
+        assert_eq!(at(shortcut, &["dispatched"]).as_bool(), Some(true));
+        assert_eq!(at(shortcut, &["suppressedReason"]), &Json::Null);
+        assert_key_set(at(shortcut, &["command"]), &["kind", "name"]);
+        assert_eq!(at(shortcut, &["command", "kind"]).as_str(), Some("app"));
+        assert_eq!(at(shortcut, &["command", "name"]).as_str(), Some("save"));
 
         assert_no_secret(&bundle);
         assert_no_forbidden_keys(&bundle);
@@ -1876,6 +1940,160 @@ mod tests {
     }
 
     #[test]
+    fn action_shortcut_is_rebuilt_without_leaking_arguments() {
+        const SHORTCUT_KEYS: &[&str] = &[
+            "index",
+            "binding",
+            "repeat",
+            "dispatched",
+            "suppressedReason",
+            "command",
+        ];
+        let source = Json::obj().set(
+            "actionTrace",
+            Json::obj().set("enabled", true).set(
+                "entries",
+                Json::Arr(vec![
+                    Json::obj().set("shortcut", Json::Null),
+                    Json::obj().set(
+                        "shortcut",
+                        Json::obj()
+                            .set("index", Json::Str(SECRET.to_string()))
+                            .set("binding", secret_object())
+                            .set("repeat", "yes")
+                            .set("dispatched", 1u32)
+                            .set("suppressedReason", SECRET)
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "app")
+                                    .set("name", "save")
+                                    .set("args", secret_object())
+                                    .set("path", SECRET),
+                            )
+                            .set("args", secret_object())
+                            .set("secret", SECRET),
+                    ),
+                    Json::obj().set(
+                        "shortcut",
+                        Json::obj()
+                            .set("index", 1u32)
+                            .set("binding", "Ctrl+R")
+                            .set("repeat", true)
+                            .set("dispatched", false)
+                            .set("suppressedReason", "repeatDisabled")
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "shell")
+                                    .set("name", "open")
+                                    .set("args", secret_object()),
+                            ),
+                    ),
+                    Json::obj().set(
+                        "shortcut",
+                        Json::obj()
+                            .set("index", 2u32)
+                            .set("binding", "Ctrl+O")
+                            .set("repeat", false)
+                            .set("dispatched", false)
+                            .set("suppressedReason", Json::Null)
+                            .set("command", Json::Str(SECRET.to_string())),
+                    ),
+                    Json::obj().set(
+                        "shortcut",
+                        Json::obj()
+                            .set("index", 3u32)
+                            .set("binding", "Shift+F1")
+                            .set("repeat", false)
+                            .set("dispatched", true)
+                            .set("suppressedReason", Json::Null)
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "node")
+                                    .set("target", "node:editor")
+                                    .set("action", "commit")
+                                    .set("args", secret_object())
+                                    .set("label", SECRET),
+                            ),
+                    ),
+                    Json::obj().set("shortcut", SECRET),
+                    Json::obj().set(
+                        "shortcut",
+                        Json::obj()
+                            .set("index", 5u32)
+                            .set("binding", "Ctrl+P")
+                            .set("repeat", false)
+                            .set("dispatched", true)
+                            .set("suppressedReason", "repeatDisabled")
+                            .set(
+                                "command",
+                                Json::obj()
+                                    .set("kind", "app")
+                                    .set("name", secret_object())
+                                    .set("args", secret_object()),
+                            ),
+                    ),
+                    Json::obj(),
+                ]),
+            ),
+        );
+
+        let bundle = bundle_from_snapshot_json(&source, meta(false));
+        let entries = match at(&bundle, &["actionTrace", "entries"]) {
+            Json::Arr(entries) => entries,
+            other => panic!("entries must be an array, got {}", other.dump()),
+        };
+        assert_eq!(entries.len(), 8);
+        for index in [1, 2, 3, 4, 6] {
+            assert_key_set(at(&entries[index], &["shortcut"]), SHORTCUT_KEYS);
+        }
+
+        assert_eq!(at(&entries[0], &["shortcut"]), &Json::Null);
+        let malformed = at(&entries[1], &["shortcut"]);
+        assert_eq!(at(malformed, &["index"]), &Json::Null);
+        assert_eq!(at(malformed, &["binding"]), &Json::Null);
+        assert_eq!(at(malformed, &["repeat"]), &Json::Null);
+        assert_eq!(at(malformed, &["dispatched"]), &Json::Null);
+        assert_eq!(at(malformed, &["suppressedReason"]), &Json::Null);
+        assert_key_set(at(malformed, &["command"]), &["kind", "name"]);
+        assert_eq!(at(malformed, &["command", "kind"]).as_str(), Some("app"));
+        assert_eq!(at(malformed, &["command", "name"]).as_str(), Some("save"));
+
+        assert_eq!(
+            at(&entries[2], &["shortcut", "suppressedReason"]).as_str(),
+            Some("repeatDisabled")
+        );
+        assert_eq!(
+            at(&entries[2], &["shortcut", "command"]),
+            &Json::Null,
+            "未知 command kind 必须拒绝"
+        );
+        assert_eq!(
+            at(&entries[3], &["shortcut", "command"]),
+            &Json::Null,
+            "非对象 command 必须拒绝"
+        );
+
+        let node = at(&entries[4], &["shortcut", "command"]);
+        assert_key_set(node, &["kind", "target", "action"]);
+        assert_eq!(at(node, &["kind"]).as_str(), Some("node"));
+        assert_eq!(at(node, &["target"]).as_str(), Some("node:editor"));
+        assert_eq!(at(node, &["action"]).as_str(), Some("commit"));
+
+        assert_eq!(at(&entries[5], &["shortcut"]), &Json::Null);
+        let invalid_name = at(&entries[6], &["shortcut", "command"]);
+        assert_key_set(invalid_name, &["kind", "name"]);
+        assert_eq!(at(invalid_name, &["kind"]).as_str(), Some("app"));
+        assert_eq!(at(invalid_name, &["name"]), &Json::Null);
+        assert_eq!(at(&entries[7], &["shortcut"]), &Json::Null);
+
+        assert_no_secret(&bundle);
+        assert_no_forbidden_keys(&bundle);
+    }
+
+    #[test]
     fn diagnostic_profile_preserves_web_snapshot_nullable_fields() {
         let snapshot = DebugSnapshot {
             schema_version: 1,
@@ -2184,6 +2402,7 @@ mod tests {
                         "focusBefore",
                         "focusAfter",
                         "focusChanged",
+                        "shortcut",
                     ],
                 );
                 assert_eq!(at(&entries[0], &["sequence"]).as_f64(), Some(7.0));

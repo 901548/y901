@@ -6,7 +6,7 @@
   这是 Web 端**第一个真正的端到端验证**。此前只有"wasm32 能编译"与"宿主机纯函数单测"，
   DOM / canvas / rAF 的行为从来没在浏览器里被检查过。
 
-  二十二步，每步都在本脚本里，失败即 EXIT 1：
+  二十三步，每步都在本脚本里，失败即 EXIT 1：
     1. `cargo build -p y901-shell --target wasm32-unknown-unknown --release --features devtools`
        + `wasm-bindgen`（smoke 页面依赖调试探针；生产包默认不含这些导出）；
     2. `python -m http.server` 起在 www/，Chrome `--headless=new --screenshot` 抓图，
@@ -97,6 +97,11 @@
         `y901_debug_bundle_for` 生成诊断包，必须满足 schema=1、
         `privacy.textIncluded=false`、存在 `app.inspectorOpen`，且业务文本
         哨兵不进入序列化 JSON。
+    20b. 再次打开 debug.html，以真实 Chrome Ctrl+S 与 autoRepeat keydown
+        验证 UI actionTrace 的 shortcut：保存绑定命中且命令身份无 args，
+        KeyRepeat 明确记录 repeatDisabled 且不重复派发 save；同步断言
+        DOM 行仅含文本、actionTrace JSON 无 args，并保持既有默认动作闸门
+        （注册 Ctrl+S 阻止、未注册 Ctrl+K 放行、repeat 阻止、Ctrl+V 放行）。
     21. 打开 ticks.html，验证 Web rAF 循环会按统一节拍广播 `UiEvent::Tick`：
         debug.ticks / frames / uploadedFrames 在 250ms 内持续增长，有订阅者时
         tickPeriodMs=16；Spinner 与 Skeleton 的 canvas 像素 FNV 摘要必须变化。
@@ -3881,6 +3886,94 @@ try {
                 "bundle-text-included=$($debugSnap.bundleTextIncluded) " +
                 "bundle-inspector-open=$($debugSnap.bundleInspectorOpen) " +
                 "bundle-secret-absent=$($debugSnap.bundleSecretAbsent)")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 20b) 真实快捷键 actionTrace：Ctrl+S 命中 / repeat 抑制 / 默认动作闸门 ----
+    Write-Output '==> debug.html（真实 Ctrl+S shortcut actionTrace）'
+    try {
+        $shortcutSnap = Invoke-CdpProbe -Name 'debug-trace' `
+            -Url "http://127.0.0.1:$port/debug.html" `
+            -UrlFragment 'debug.html' -Scale '1' -Mode 'debug-trace' -TimeoutMs 45000
+        $shortcutTrace = $shortcutSnap.shortcutTrace
+        $saveShortcut = $shortcutTrace.save
+        $repeatShortcut = $shortcutTrace.repeat
+        $shortcutGate = $shortcutSnap.defaultActionGate
+        $shortcutProblem = ''
+        if ($null -eq $shortcutTrace) {
+            $shortcutProblem = '缺少 shortcutTrace 结果小节'
+        } elseif ($shortcutTrace.enabled -isnot [bool] -or
+            -not [bool]$shortcutTrace.enabled) {
+            $shortcutProblem = "shortcutTrace.enabled 应为 true，实际：$($shortcutTrace.enabled)"
+        } elseif ([string]$saveShortcut.binding -cne 'Ctrl+S') {
+            $shortcutProblem = "shortcut save.binding 应为 Ctrl+S，实际：$($saveShortcut.binding)"
+        } elseif ($saveShortcut.dispatched -isnot [bool] -or
+            -not [bool]$saveShortcut.dispatched) {
+            $shortcutProblem = "shortcut save.dispatched 应为 true，实际：$($saveShortcut.dispatched)"
+        } elseif ($null -ne $saveShortcut.suppressedReason) {
+            $shortcutProblem = "shortcut save.suppressedReason 应为 null，实际：$($saveShortcut.suppressedReason)"
+        } elseif ([string]$saveShortcut.commandName -cne 'save') {
+            $shortcutProblem = "shortcut save.commandName 应为 save，实际：$($saveShortcut.commandName)"
+        } elseif ($saveShortcut.commandHasArgs -isnot [bool] -or
+            [bool]$saveShortcut.commandHasArgs) {
+            $shortcutProblem = "shortcut save.commandHasArgs 应为 false，实际：$($saveShortcut.commandHasArgs)"
+        } elseif ([string]$repeatShortcut.category -cne 'keyRepeat') {
+            $shortcutProblem = "shortcut repeat.category 应为 keyRepeat，实际：$($repeatShortcut.category)"
+        } elseif ($repeatShortcut.dispatched -isnot [bool] -or
+            [bool]$repeatShortcut.dispatched) {
+            $shortcutProblem = "shortcut repeat.dispatched 应为 false，实际：$($repeatShortcut.dispatched)"
+        } elseif ([string]$repeatShortcut.suppressedReason -cne 'repeatDisabled') {
+            $shortcutProblem = ("shortcut repeat.suppressedReason 应为 repeatDisabled，" +
+                "实际：$($repeatShortcut.suppressedReason)")
+        } elseif (-not (Test-Y901JsonNumber $repeatShortcut.commandDelta) -or
+            [int]$repeatShortcut.commandDelta -ne 1) {
+            $shortcutProblem = "shortcut repeat.commandDelta 应为 1，实际：$($repeatShortcut.commandDelta)"
+        } elseif ($shortcutTrace.argsLeaked -isnot [bool] -or
+            [bool]$shortcutTrace.argsLeaked) {
+            $shortcutProblem = "shortcutTrace.argsLeaked 应为 false，实际：$($shortcutTrace.argsLeaked)"
+        } elseif ($shortcutTrace.domRowsTextOnly -isnot [bool] -or
+            -not [bool]$shortcutTrace.domRowsTextOnly) {
+            $shortcutProblem = ("shortcutTrace.domRowsTextOnly 应为 true，" +
+                "实际：$($shortcutTrace.domRowsTextOnly)")
+        } elseif ($shortcutGate.savePrevented -isnot [bool] -or
+            -not [bool]$shortcutGate.savePrevented) {
+            $shortcutProblem = "defaultActionGate.savePrevented 应为 true，实际：$($shortcutGate.savePrevented)"
+        } elseif ($shortcutGate.unregisteredPrevented -isnot [bool] -or
+            [bool]$shortcutGate.unregisteredPrevented) {
+            $shortcutProblem = ("defaultActionGate.unregisteredPrevented 应为 false，" +
+                "实际：$($shortcutGate.unregisteredPrevented)")
+        } elseif ($shortcutGate.repeatedSave.seen -isnot [bool] -or
+            -not [bool]$shortcutGate.repeatedSave.seen) {
+            $shortcutProblem = ("defaultActionGate.repeatedSave.seen 应为 true，" +
+                "实际：$($shortcutGate.repeatedSave.seen)")
+        } elseif ($shortcutGate.repeatedSave.defaultPrevented -isnot [bool] -or
+            -not [bool]$shortcutGate.repeatedSave.defaultPrevented) {
+            $shortcutProblem = ("defaultActionGate.repeatedSave.defaultPrevented 应为 true，" +
+                "实际：$($shortcutGate.repeatedSave.defaultPrevented)")
+        } elseif ($shortcutGate.textPastePrevented -isnot [bool] -or
+            [bool]$shortcutGate.textPastePrevented) {
+            $shortcutProblem = ("defaultActionGate.textPastePrevented 应为 false，" +
+                "实际：$($shortcutGate.textPastePrevented)")
+        }
+        if ($shortcutProblem) {
+            Write-Output "[web-smoke] FAIL: $shortcutProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] shortcut trace Ctrl+S binding=$($saveShortcut.binding) " +
+                "dispatched=$([bool]$saveShortcut.dispatched) " +
+                "repeat=$([string]$repeatShortcut.category) " +
+                "suppressed=$([string]$repeatShortcut.suppressedReason) " +
+                "command-delta=$($repeatShortcut.commandDelta) " +
+                "args-leaked=$([bool]$shortcutTrace.argsLeaked) " +
+                "dom-text-only=$([bool]$shortcutTrace.domRowsTextOnly) " +
+                "gate=save:$([bool]$shortcutGate.savePrevented)," +
+                "unregistered:$([bool]$shortcutGate.unregisteredPrevented)," +
+                "repeat:$([bool]$shortcutGate.repeatedSave.seen)/" +
+                "$([bool]$shortcutGate.repeatedSave.defaultPrevented)," +
+                "paste:$([bool]$shortcutGate.textPastePrevented)")
         }
     } catch {
         Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"

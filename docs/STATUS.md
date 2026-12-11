@@ -3,6 +3,27 @@
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
 - **当前快照（2026-12-11，0.14 发布候选，NON-RELEASE）**: Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**；真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；整合门禁 `gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**；`perf-gate.ps1 -Offline` **9/9 PASS**。计数证据绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，不是发布证据；不得 commit/tag/push/publish。在线快速 readiness 的 fmt、版本、semver、semver-checks、`cargo deny`、凭据与 UIA/AT-SPI 机器取证 PASS；剩余 4 个 BLOCKED（脏树、tag、crates.io 上传、Linux 干净树绑定）与 3 个 FAIL（NVDA、Safari、Win32 IME）。<!-- counts-exempt -->
+- **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: UiTree action trace 每条
+  entry 新增始终存在的 `shortcut`（`null` 或
+  `index` / `binding` / `repeat` / `dispatched` / `suppressedReason` / `command`）。
+  命令只含身份字段，绝不包含 `Command::args`；桌面/Web 共用诊断包 allowlist 已同步。
+  `www/debug.html` 以 `textContent` 纯文本显示
+  `shortcut Ctrl+S · dispatched · app:save` 与
+  `shortcut Ctrl+S · suppressed(repeatDisabled) · app:save`；
+  `scripts/web-cdp-probe.mjs` 的 `debug-trace` 覆盖真实 Chrome Ctrl+S 与 autoRepeat，
+  `scripts/web-smoke.ps1` 新增 20b 接入主严格 smoke，不再只是独立脚本。本轮聚焦实测：
+  `y901-ui --lib shortcut` **18 passed**，
+  `y901-runtime --lib --features desktop-debug diagnostic::tests` **13 passed**，
+  `y901-backend-web --lib` **111 passed**，
+  `y901-shell --lib web_debug` **10 passed**；四 crate `--all-targets -D warnings`
+  clippy PASS，workspace 与 wasm32 `--all-targets` check PASS，fmt / `node --check` /
+  `git diff --check` PASS。严格 `scripts/web-smoke.ps1` 为 **`WEB SMOKE: PASS`**，
+  **`FAIL_COUNT=0`**、**`SKIP_COUNT=0`**（真实 Chrome + NVIDIA RTX 4060 WebGL2）；
+  20b 行：`[web-smoke] shortcut trace Ctrl+S binding=Ctrl+S dispatched=True repeat=keyRepeat suppressed=repeatDisabled command-delta=1 args-leaked=False dom-text-only=True gate=save:True,unregistered:False,repeat:True/True,paste:False`。
+  该 smoke 证明事件层取消/派发与命令计数，不冒充真实 OS IME 或浏览器保存页完成。
+  当前仍为 `0.14.0` NON-RELEASE：未 tag、未上传 crates.io，本轮不改变发布判定；
+  Tab 键盘出口、带修饰导航键过度拦截、文本编辑双路径、Safari 快捷键覆盖与真实 OS
+  IME 等审计后续项仍未解决。<!-- counts-exempt -->
 - **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: 软渲染直通 alpha
   source-over 在透明目标改为严格预乘合成，补齐不透明快路径、透明目标保留与
   半透明叠半透明 3 项像素回归；不透明目标热路径不变。复验 Linux 16/16 步

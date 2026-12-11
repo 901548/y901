@@ -662,6 +662,38 @@ struct DebugTraceEntry {
     command_count: usize,
     focus_before: Option<String>,
     focus_after: Option<String>,
+    shortcut: Option<DebugShortcutTrace>,
+}
+
+/// 快捷键兜底阶段写入 trace 的轻量记录；不持有命令，避免复制 `Command::args`。
+#[derive(Clone, Copy, Debug)]
+struct ShortcutDispatch {
+    index: usize,
+    dispatched: bool,
+    suppressed_reason: Option<ShortcutSuppression>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShortcutSuppression {
+    RepeatDisabled,
+}
+
+impl ShortcutSuppression {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RepeatDisabled => "repeatDisabled",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DebugShortcutTrace {
+    index: usize,
+    binding: String,
+    repeat: bool,
+    dispatched: bool,
+    suppressed_reason: Option<&'static str>,
+    command: crate::json::Json,
 }
 
 /// 一条脱敏的 action/event trace 摘要。
@@ -1453,15 +1485,46 @@ impl UiTree {
     }
 
     /// 当前焦点控件未消费时，尝试把事件匹配成一条快捷键命令。
-    fn dispatch_shortcut(&mut self, event: &UiEvent) -> bool {
-        let Some(command) = self
+    fn dispatch_shortcut(
+        &mut self,
+        event: &UiEvent,
+        trace: Option<&mut Option<ShortcutDispatch>>,
+    ) -> bool {
+        let Some((index, shortcut)) = self
             .shortcuts
             .iter()
-            .find(|shortcut| shortcut.matches(event))
-            .map(|shortcut| shortcut.command().clone())
+            .enumerate()
+            .find(|(_, shortcut)| shortcut.matches(event))
         else {
+            let Some(trace) = trace else {
+                return false;
+            };
+            if !matches!(event, UiEvent::KeyRepeat { .. }) {
+                return false;
+            }
+            let Some((index, _)) = self
+                .shortcuts
+                .iter()
+                .enumerate()
+                .find(|(_, shortcut)| !shortcut.repeats() && shortcut.matches_trigger(event))
+            else {
+                return false;
+            };
+            *trace = Some(ShortcutDispatch {
+                index,
+                dispatched: false,
+                suppressed_reason: Some(ShortcutSuppression::RepeatDisabled),
+            });
             return false;
         };
+        if let Some(trace) = trace {
+            *trace = Some(ShortcutDispatch {
+                index,
+                dispatched: true,
+                suppressed_reason: None,
+            });
+        }
+        let command = shortcut.command().clone();
         self.pending.push(PendingCommand::untracked(command));
         true
     }
@@ -4964,17 +5027,28 @@ impl UiTree {
     /// 路径只解析一次，派发沿路径递归一趟，每个节点只访问一次。
     pub fn dispatch(&mut self, event: &UiEvent) -> EventResult {
         if self.debug_trace.is_none() || !debug_trace_captures(event) {
-            return self.dispatch_impl(event);
+            return self.dispatch_impl(event, None);
         }
         let focus_before = self.focus.clone();
         let commands_before = self.pending.len();
+        let mut shortcut_dispatch = None;
         self.target_buf.clear();
-        let result = self.dispatch_impl(event);
-        self.record_debug_trace(event, focus_before, commands_before, result);
+        let result = self.dispatch_impl(event, Some(&mut shortcut_dispatch));
+        self.record_debug_trace(
+            event,
+            focus_before,
+            commands_before,
+            result,
+            shortcut_dispatch,
+        );
         result
     }
 
-    fn dispatch_impl(&mut self, event: &UiEvent) -> EventResult {
+    fn dispatch_impl(
+        &mut self,
+        event: &UiEvent,
+        shortcut_dispatch: Option<&mut Option<ShortcutDispatch>>,
+    ) -> EventResult {
         // `is_open=false` 的浮层可能还没等到显式 close 请求；输入入口先把它
         // 按正常关闭路径拆掉，焦点、capture 与原生表面都不会继续悬挂。
         self.sweep_closed_popups();
@@ -5312,7 +5386,7 @@ impl UiTree {
         // 快捷键是焦点控件的兜底：编辑/导航手势先由控件消费，只有它明确
         // 返回 `Ignored` 才让应用级绑定接管。这样 `Ctrl+C` 不会在文本框里
         // 触发“创建副本”，而 `Ctrl+S` 在任何焦点下都能保存。
-        let result = if !result.is_handled() && self.dispatch_shortcut(event) {
+        let result = if !result.is_handled() && self.dispatch_shortcut(event, shortcut_dispatch) {
             EventResult::Handled
         } else {
             result
@@ -5475,7 +5549,7 @@ impl UiTree {
         let commands_before = self.pending.len();
         self.target_buf.clear();
         let result = self.dispatch_to_impl(id, event);
-        self.record_debug_trace(event, focus_before, commands_before, result);
+        self.record_debug_trace(event, focus_before, commands_before, result, None);
         result
     }
 
@@ -6237,9 +6311,9 @@ impl UiTree {
     /// 返回只读 action/event trace JSON。
     ///
     /// 关闭时 `entries` 恒为空，`capacity` 为 0。启用后每条记录只含事件类别、
-    /// 目标 id、可选 action 名、结果 flags、命令数量与前后焦点；不会记录
-    /// Text/Composition 内容、动作 args 或任何 Semantics value/description，
-    /// 也不记录宿主心跳 `UiEvent::Tick`。
+    /// 目标 id、可选 action 名、结果 flags、命令数量、前后焦点与快捷键命中
+    /// 诊断；快捷键命令只保留身份字段，不会记录 Text/Composition 内容、动作
+    /// args 或任何 Semantics value/description，也不记录宿主心跳 `UiEvent::Tick`。
     pub fn debug_trace_json(&self) -> crate::json::Json {
         use crate::json::Json;
 
@@ -6280,6 +6354,25 @@ impl UiTree {
                     .set(
                         "focusChanged",
                         entry.focus_before.as_deref() != entry.focus_after.as_deref(),
+                    )
+                    .set(
+                        "shortcut",
+                        match &entry.shortcut {
+                            Some(shortcut) => Json::obj()
+                                .set("index", shortcut.index)
+                                .set("binding", shortcut.binding.clone())
+                                .set("repeat", shortcut.repeat)
+                                .set("dispatched", shortcut.dispatched)
+                                .set(
+                                    "suppressedReason",
+                                    shortcut
+                                        .suppressed_reason
+                                        .map(Json::from)
+                                        .unwrap_or(Json::Null),
+                                )
+                                .set("command", shortcut.command.clone()),
+                            None => Json::Null,
+                        },
                     )
             })
             .collect();
@@ -6331,12 +6424,24 @@ impl UiTree {
         focus_before: Option<String>,
         commands_before: usize,
         result: EventResult,
+        shortcut: Option<ShortcutDispatch>,
     ) {
         let target = (!self.target_buf.is_empty()).then(|| self.target_buf.clone());
         let action_name = match event {
             UiEvent::Action { name, .. } => Some(name.clone()),
             _ => None,
         };
+        let shortcut = shortcut.and_then(|dispatch| {
+            let shortcut = self.shortcuts.get(dispatch.index)?;
+            Some(DebugShortcutTrace {
+                index: dispatch.index,
+                binding: shortcut.to_string(),
+                repeat: shortcut.repeats(),
+                dispatched: dispatch.dispatched,
+                suppressed_reason: dispatch.suppressed_reason.map(ShortcutSuppression::as_str),
+                command: command_identity_json(shortcut.command()),
+            })
+        });
         let entry = DebugTraceEntry {
             sequence: 0,
             category: debug_event_category(event),
@@ -6346,6 +6451,7 @@ impl UiTree {
             command_count: self.pending.len().saturating_sub(commands_before),
             focus_before,
             focus_after: self.focus.clone(),
+            shortcut,
         };
         if let Some(state) = self.debug_trace.as_mut() {
             state.push(entry);
@@ -6373,7 +6479,8 @@ impl UiTree {
     /// 顺序的展示标签（如 `Ctrl+Shift+Alt+P`）。`shortcutConflicts` 按
     /// first、second 下标升序导出，`binding` / `firstBinding` 都指向较早注册的
     /// 绑定。命令对象只含身份字段（`name` 或 `target`/`action`），参数不进入
-    /// 调试快照，避免把应用数据带进诊断面。
+    /// 调试快照，避免把应用数据带进诊断面。`actionTrace.entries[*].shortcut`
+    /// 使用同一脱敏命令身份，未走到快捷键兜底时为 `null`。
     /// 后端接线只需在控制面显式调用本方法，不应每帧自动序列化。
     pub fn debug_snapshot_json(&self) -> crate::json::Json {
         use crate::json::Json;
@@ -6411,16 +6518,6 @@ impl UiTree {
             }
             labels.join("+")
         };
-        let command_json = |command: &crate::command::Command| match command {
-            crate::command::Command::Node { target, action, .. } => Json::obj()
-                .set("kind", "node")
-                .set("target", target.clone())
-                .set("action", action.clone()),
-            crate::command::Command::App { name, .. } => {
-                Json::obj().set("kind", "app").set("name", name.clone())
-            }
-        };
-
         let viewport = self.viewport();
         let dirty = self.dirty();
         let dirty_area = if dirty.is_full() {
@@ -6478,7 +6575,7 @@ impl UiTree {
                         .set("key", shortcut.key().to_string())
                         .set("modifiers", modifiers_label(shortcut.modifiers()))
                         .set("repeat", shortcut.repeats())
-                        .set("command", command_json(shortcut.command()))
+                        .set("command", command_identity_json(shortcut.command()))
                 })
                 .collect(),
         );
@@ -6731,6 +6828,21 @@ fn debug_event_category(event: &UiEvent) -> &'static str {
 /// MouseMove 虽然高频但由用户驱动，仍保留用于排查命中/悬停问题。
 fn debug_trace_captures(event: &UiEvent) -> bool {
     !matches!(event, UiEvent::Tick)
+}
+
+/// 命令的脱敏身份投影；绝不包含 `Command::args`。
+fn command_identity_json(command: &crate::command::Command) -> crate::json::Json {
+    use crate::json::Json;
+
+    match command {
+        crate::command::Command::Node { target, action, .. } => Json::obj()
+            .set("kind", "node")
+            .set("target", target.clone())
+            .set("action", action.clone()),
+        crate::command::Command::App { name, .. } => {
+            Json::obj().set("kind", "app").set("name", name.clone())
+        }
+    }
 }
 
 /// 依次应用直接父节点与更远祖先的语义装饰。
@@ -8364,6 +8476,252 @@ mod shortcut_dispatch_tests {
 
     fn event(key: Key, modifiers: Modifiers) -> UiEvent {
         UiEvent::Key { key, modifiers }
+    }
+
+    fn key_repeat(key: Key, modifiers: Modifiers) -> UiEvent {
+        UiEvent::KeyRepeat { key, modifiers }
+    }
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn latest_trace_entry(tree: &UiTree) -> Json {
+        let snapshot = tree.debug_snapshot_json();
+        let action_trace = snapshot.get("actionTrace").expect("actionTrace");
+        let Json::Arr(entries) = action_trace.get("entries").expect("entries") else {
+            panic!("actionTrace.entries 必须是数组");
+        };
+        entries.last().cloned().expect("至少应有一条 trace")
+    }
+
+    fn latest_shortcut_trace(tree: &UiTree) -> Json {
+        latest_trace_entry(tree)
+            .get("shortcut")
+            .expect("每条 trace 都必须有 shortcut 字段")
+            .clone()
+    }
+
+    #[test]
+    fn trace_shortcut_records_dispatched_app_without_args() {
+        const SECRET: &str = "TRACE_SHORTCUT_ARGS_SECRET_901";
+        let args = Json::obj().set("secret", SECRET);
+        let command = Command::app("save", args.clone());
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::ctrl(Key::Char('s'), command.clone()));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree.debug_set_trace_enabled(true);
+
+        let result = tree.dispatch(&event(Key::Char('s'), ctrl()));
+        assert!(matches!(result, EventResult::Handled));
+
+        let snapshot = tree.debug_snapshot_json();
+        assert!(
+            !snapshot.dump().contains(SECRET),
+            "action trace 与 shortcuts 都不得导出命令参数"
+        );
+        let Json::Arr(entries) = snapshot
+            .get("actionTrace")
+            .and_then(|trace| trace.get("entries"))
+            .expect("actionTrace.entries")
+        else {
+            panic!("actionTrace.entries 必须是数组");
+        };
+        let entry = entries.last().expect("快捷键事件应写入 trace");
+        assert_eq!(entry.get("commandCount").and_then(Json::as_f64), Some(1.0));
+        let shortcut = entry.get("shortcut").expect("shortcut");
+        assert_eq!(shortcut.get("index").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(
+            shortcut.get("binding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(shortcut.get("repeat").and_then(Json::as_bool), Some(false));
+        assert_eq!(
+            shortcut.get("dispatched").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(shortcut.get("suppressedReason"), Some(&Json::Null));
+        let trace_command = shortcut.get("command").expect("command identity");
+        assert_eq!(
+            trace_command.get("kind").and_then(Json::as_str),
+            Some("app")
+        );
+        assert_eq!(
+            trace_command.get("name").and_then(Json::as_str),
+            Some("save")
+        );
+        assert!(trace_command.get("args").is_none());
+        assert!(
+            !shortcut.dump().contains(SECRET),
+            "shortcut trace 不得携带命令参数"
+        );
+
+        assert_eq!(tree.drain_commands(), vec![command]);
+    }
+
+    #[test]
+    fn trace_shortcut_reports_key_repeat_suppressed_by_default() {
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::ctrl(
+            Key::Char('s'),
+            Command::app("save", Json::Null),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree.debug_set_trace_enabled(true);
+
+        assert!(matches!(
+            tree.dispatch(&event(Key::Char('s'), ctrl())),
+            EventResult::Handled
+        ));
+        assert_eq!(tree.drain_commands().len(), 1);
+
+        let result = tree.dispatch(&key_repeat(Key::Char('s'), ctrl()));
+        assert!(!result.is_handled());
+        assert!(
+            tree.drain_commands().is_empty(),
+            "repeat=false 不得重复派发"
+        );
+
+        let shortcut = latest_shortcut_trace(&tree);
+        assert_eq!(shortcut.get("index").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(
+            shortcut.get("binding").and_then(Json::as_str),
+            Some("Ctrl+S")
+        );
+        assert_eq!(shortcut.get("repeat").and_then(Json::as_bool), Some(false));
+        assert_eq!(
+            shortcut.get("dispatched").and_then(Json::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            shortcut.get("suppressedReason").and_then(Json::as_str),
+            Some("repeatDisabled")
+        );
+        assert_eq!(
+            shortcut
+                .get("command")
+                .and_then(|command| command.get("name"))
+                .and_then(Json::as_str),
+            Some("save")
+        );
+    }
+
+    #[test]
+    fn trace_shortcut_reports_repeat_enabled_dispatch() {
+        let command = Command::app("increment", Json::Null);
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::ctrl(Key::Char('s'), command.clone()).repeat(true));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree.debug_set_trace_enabled(true);
+
+        let result = tree.dispatch(&key_repeat(Key::Char('s'), ctrl()));
+        assert!(matches!(result, EventResult::Handled));
+        assert_eq!(tree.drain_commands(), vec![command]);
+
+        let shortcut = latest_shortcut_trace(&tree);
+        assert_eq!(shortcut.get("index").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(shortcut.get("repeat").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            shortcut.get("dispatched").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(shortcut.get("suppressedReason"), Some(&Json::Null));
+    }
+
+    #[test]
+    fn trace_shortcut_key_repeat_skips_earlier_repeat_disabled_binding() {
+        let repeat_command = Command::app("repeat-save", Json::Null);
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::ctrl(
+            Key::Char('s'),
+            Command::app("single-save", Json::Null),
+        ));
+        tree.add_shortcut(Shortcut::ctrl(Key::Char('S'), repeat_command.clone()).repeat(true));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree.debug_set_trace_enabled(true);
+
+        assert!(matches!(
+            tree.dispatch(&key_repeat(Key::Char('s'), ctrl())),
+            EventResult::Handled
+        ));
+        assert_eq!(tree.drain_commands(), vec![repeat_command]);
+
+        let shortcut = latest_shortcut_trace(&tree);
+        assert_eq!(shortcut.get("index").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(shortcut.get("repeat").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            shortcut.get("dispatched").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            shortcut
+                .get("command")
+                .and_then(|command| command.get("name"))
+                .and_then(Json::as_str),
+            Some("repeat-save")
+        );
+    }
+
+    #[test]
+    fn trace_disabled_keeps_shortcut_dispatch_and_collects_nothing() {
+        let command = Command::app("save", Json::Null);
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::new(Cell::new(false)),
+        }));
+        tree.add_shortcut(Shortcut::ctrl(Key::Char('s'), command.clone()));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert!(matches!(
+            tree.dispatch(&event(Key::Char('s'), ctrl())),
+            EventResult::Handled
+        ));
+        assert_eq!(tree.drain_commands(), vec![command]);
+
+        assert!(!tree
+            .dispatch(&key_repeat(Key::Char('s'), ctrl()))
+            .is_handled());
+        assert!(tree.drain_commands().is_empty());
+
+        let trace = tree.debug_trace_json();
+        assert_eq!(trace.get("enabled").and_then(Json::as_bool), Some(false));
+        let Json::Arr(entries) = trace.get("entries").expect("entries") else {
+            panic!("entries 必须是数组");
+        };
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn trace_shortcut_is_null_when_control_consumes_event() {
+        let saw_enter = Rc::new(Cell::new(false));
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            saw_enter: Rc::clone(&saw_enter),
+        }));
+        tree.add_shortcut(Shortcut::plain(
+            Key::Enter,
+            Command::app("fallback", Json::Null),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        assert!(tree.set_focus(Some("probe".to_string())).is_ok());
+        tree.debug_set_trace_enabled(true);
+
+        assert!(matches!(
+            tree.dispatch(&event(Key::Enter, Modifiers::default())),
+            EventResult::Handled
+        ));
+        assert!(saw_enter.get());
+        assert!(tree.drain_commands().is_empty());
+        assert_eq!(latest_shortcut_trace(&tree), Json::Null);
     }
 
     #[test]

@@ -25,6 +25,24 @@
 > **2524 passed**、Linux **2442 passed**；随后软渲染直通 alpha source-over
 > 在透明目标改用严格公式并保留不透明快路径，新增 3 项像素回归后 Windows
 > **2527 passed**、Linux **2445 passed**，`linux-verify.sh` **16/16 步 OK**。
+> **快捷键 action trace 收口（2026-12-11，同一候选工作树，NON-RELEASE）**：
+> `UiTree` action trace 每条 entry 新增始终存在的 `shortcut`（`null` 或
+> `index` / `binding` / `repeat` / `dispatched` / `suppressedReason` / `command`）；
+> 命令只含身份字段，绝不包含 `Command::args`，桌面/Web 共用诊断包 allowlist 已同步。
+> `www/debug.html` 以 `textContent` 显示
+> `shortcut Ctrl+S · dispatched · app:save` 与
+> `shortcut Ctrl+S · suppressed(repeatDisabled) · app:save`；
+> `scripts/web-cdp-probe.mjs` 的 `debug-trace` 覆盖真实 Chrome Ctrl+S 与 autoRepeat，
+> `scripts/web-smoke.ps1` 已将 20b 接入主严格 smoke。本轮聚焦实测：`y901-ui`
+> shortcut **18 passed**、`y901-runtime` diagnostic **13 passed**、
+> `y901-backend-web` lib **111 passed**、`y901-shell` web_debug **10 passed**；
+> 四 crate all-targets clippy（`-D warnings`）、workspace/wasm32 all-targets check、fmt、
+> `node --check` 与 `git diff --check` 均 PASS。真实 Chrome + NVIDIA RTX 4060
+> WebGL2 的严格 smoke 为 **`WEB SMOKE: PASS`**（`FAIL_COUNT=0`、`SKIP_COUNT=0`）；
+> 20b 证明的是事件层取消/派发与命令计数，不冒充真实 OS IME 或浏览器保存页完成。
+> 审计后续项仍未解决：Tab 键盘出口、带修饰导航键过度拦截、文本编辑双路径、
+> Safari 快捷键覆盖与真实 OS IME；`0.14.0` 仍为候选/NON-RELEASE，未 tag、未上传
+> crates.io，本轮不改变发布判定；代码可提交，但不得据此 tag 或发布。
 > 以下 2026-12-10 记录是上一轮本地验收，保留为历史。
 > **上一轮本地验收（2026-12-10，0.14 发布候选，NON-RELEASE）**：
 > Web/Safari 证据链已收紧：`check-safari-evidence.mjs --require-release` 要求

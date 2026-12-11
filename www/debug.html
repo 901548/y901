@@ -899,6 +899,31 @@
       }
     }
 
+    function actionTraceShortcutLabel(shortcut) {
+      if (!shortcut || typeof shortcut !== 'object') return '';
+      const binding = typeof shortcut.binding === 'string' && shortcut.binding
+        ? shortcut.binding
+        : '—';
+      const parts = [`shortcut ${binding}`];
+      if (shortcut.dispatched === true) {
+        parts.push('dispatched');
+      } else if (typeof shortcut.suppressedReason === 'string' &&
+          shortcut.suppressedReason) {
+        parts.push(`suppressed(${shortcut.suppressedReason})`);
+      } else {
+        parts.push('not dispatched');
+      }
+      const command = shortcut.command;
+      if (command && typeof command === 'object') {
+        if (command.kind === 'app') {
+          parts.push(`app:${command.name || '—'}`);
+        } else if (command.kind === 'node') {
+          parts.push(`${command.target || '—'}:${command.action || '—'}`);
+        }
+      }
+      return parts.join(' · ');
+    }
+
     function renderUiTrace(tree) {
       const list = $('ui-trace');
       list.replaceChildren();
@@ -953,6 +978,13 @@
         }
         detail.textContent = ` · ${parts.join(' · ')}`;
         body.append(name, detail);
+        const shortcutLabel = actionTraceShortcutLabel(entry.shortcut);
+        if (shortcutLabel) {
+          const shortcut = document.createElement('span');
+          shortcut.className = 'detail';
+          shortcut.textContent = ` · ${shortcutLabel}`;
+          body.append(shortcut);
+        }
         row.append(seq, cat, body);
         list.append(row);
       }
