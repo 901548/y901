@@ -40,9 +40,43 @@
 > `node --check` 与 `git diff --check` 均 PASS。真实 Chrome + NVIDIA RTX 4060
 > WebGL2 的严格 smoke 为 **`WEB SMOKE: PASS`**（`FAIL_COUNT=0`、`SKIP_COUNT=0`）；
 > 20b 证明的是事件层取消/派发与命令计数，不冒充真实 OS IME 或浏览器保存页完成。
-> 审计后续项仍未解决：Tab 键盘出口、带修饰导航键过度拦截、文本编辑双路径、
-> Safari 快捷键覆盖与真实 OS IME；`0.14.0` 仍为候选/NON-RELEASE，未 tag、未上传
-> crates.io，本轮不改变发布判定；代码可提交，但不得据此 tag 或发布。
+> **Web 键盘可用性修复（2026-12-11，同一候选工作树，NON-RELEASE）**：
+> `UiTree` 新增 `TabRoute { Leave, Widget, Traverse }` 与
+> `tab_route(shift, ctrl, pending_steps)`；`tab_consumed` 现在是
+> `tab_route(...) != Leave` 的兼容包装。未被 `Widget` 分支接管的普通
+> Tab/Shift+Tab 在树内或非模态浮层内非边界位置 `Traverse`，到边界 `Leave`；
+> 浮层内焦点只在浮层内遍历，不跳主树。
+> 单 `TextArea` 开启 `tab_indents` 时，`Ctrl+Tab` 若没有不同目标返回 `Leave`，
+> 不再形成键盘陷阱。`UiEvent::Key` 与 `KeyRepeat` 共用同一路由；modal 只认
+> live/open 状态，已关闭或陈旧的 modal 不拦截 Tab。
+> `UiTree::tab_wrap` 默认 `true`，Web `install` 调用 `set_tab_wrap(false)`，
+> 边界不回绕。
+> Web 用 `pending_tab_steps` 投影同帧尚未 dispatch 的 Tab：从倒数第二项 `save`
+> 快速连按两次时，第一次 Traverse 到 `history`，第二次按投影直接 `Leave` 到
+> `btn-refresh`，不回绕 `user-in`。`Leave` 时先 `set_focus(None)`；若返回
+> `Vetoed`，阻止默认动作并保持 DOM 焦点；成功才移除未派发 Tab、`canvas.focus()`，
+> 随后校验 `activeElement`。Web `keydown` 仍为
+> `KeydownGate { prevent_default, forward }` 三元闸门：注册快捷键阻止并转发，
+> 文本编辑 Ctrl+A/C/V/X/Z/Y/Backspace/Delete 放行仍转发，未注册
+> Alt+Left/Right 与 Ctrl+PageUp/PageDown 放行且不转发。隐藏 IME 代理改为
+> `tabindex="-1"`，canvas 重新获焦时转交当前代理，Tab 出口时先清框架焦点再把
+> DOM 焦点放回 canvas。`Ctrl+Home/End` 仅在文本编辑角色阻止默认动作；
+> `TextInput` 与 `NumberInput` 已实现文首/文末与 Shift 扩选，`NumberInput`
+> 编辑缓冲改用 `TextBuffer`，支持光标、Delete 与选区绘制。严格 smoke（无
+> `-AllowSkip`，真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2）exit 0，末行
+> `WEB SMOKE: PASS`。20c 实际行：
+> `[web-smoke] Tab exit target=user-in exit=btn-refresh tree-focus=cleared path=pass-in->port-in->cancel->save->history last=history repeat=port-in->cancel->save keyRepeat=+2 rapid=save->btn-refresh rapidMs=2 reenter=y901-ime-dev tab-order=user-in->pass-in nav=unprevented host-keydown+0 popstate=1`
+> 本轮聚焦测试 `y901-ui --lib` **230 passed**、`y901-backend-web --lib`
+> **122 passed**、`y901-widgets --lib` **450 passed / 1 ignored**、
+> `y901-shell --lib` **26 passed**；backend-web all-targets、wasm32 check、
+> clippy `-D warnings`、`web-editable-mirror` check、fmt 与 `node --check` 通过。
+> 新入口 `scripts/web-tab-exit-probe.ps1` 输出 `TAB_EXIT_PROBE_EXIT` /
+> `TAB_EXIT_RESULT`；严格 `scripts/web-smoke.ps1` 已接入 20c 且不允许 SKIP。
+> 本次运行使用真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2，输出无 FAIL/SKIP
+> 汇总（脚本只在有失败时打印 FAIL 计数；PASS 行未带 NON-RELEASE/skips 字样）。
+> 审计后续项：Tab 出口与修饰导航键已修复，文本编辑原生/框架双路径、
+> Safari Meta/repeat 覆盖仍待验证。`0.14.0` 仍为候选/NON-RELEASE，未 tag、
+> 未上传 crates.io，本轮不改变发布判定；代码可提交，但不得据此 tag 或发布。
 > 以下 2026-12-10 记录是上一轮本地验收，保留为历史。
 > **上一轮本地验收（2026-12-10，0.14 发布候选，NON-RELEASE）**：
 > Web/Safari 证据链已收紧：`check-safari-evidence.mjs --require-release` 要求

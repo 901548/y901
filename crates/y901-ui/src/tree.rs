@@ -790,6 +790,17 @@ impl std::fmt::Display for FocusError {
 
 impl std::error::Error for FocusError {}
 
+/// 一次 Tab 键的框架路由结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabRoute {
+    /// 放行浏览器默认 Tab（焦点离开 canvas）。
+    Leave,
+    /// 把 Tab 交给当前焦点控件（`wants_tab()`）。
+    Widget,
+    /// 由框架在树内移动焦点。
+    Traverse,
+}
+
 /// Runtime-facing command with its timer cancellation guard still attached.
 ///
 /// This exists so the event loop can check cancellation immediately before each
@@ -978,6 +989,8 @@ pub struct UiTree {
     flushing_popup_ops: bool,
     /// Tab 遍历顺序（前序、只含 focusable，受 Modal 作用域限制）。
     focus_order: Vec<Vec<usize>>,
+    /// Tab 到边界时是否回绕。默认 `true`；Web 安装时置 `false`。
+    tab_wrap: bool,
     /// 语义订阅（RPC push）。
     subscriptions: Vec<Subscription>,
     /// 响应式失效队列（Signal 变化 → 节点标脏）。
@@ -1395,6 +1408,7 @@ impl UiTree {
             deferred_popup_requests: Vec::new(),
             flushing_popup_ops: false,
             focus_order: Vec::new(),
+            tab_wrap: true,
             subscriptions: Vec::new(),
             invalidation_queue: crate::signal::Invalidation::new(),
             external: crate::invalidate::InvalidationHandle::new(),
@@ -1986,6 +2000,23 @@ impl UiTree {
                 }
             }
         } as usize;
+        let target = ids[next].clone();
+        self.set_focus(Some(target)).is_ok()
+    }
+
+    /// 在非模态（或当前顶层）浮层内移动焦点，绝不落到主树。
+    fn focus_next_in_popup(&mut self, index: usize, delta: i32) -> bool {
+        let Some(popup) = self.popups.get(index) else {
+            return false;
+        };
+        let ids = Self::popup_focus_ids(popup);
+        let cur = self
+            .focus
+            .as_deref()
+            .and_then(|focus| ids.iter().position(|id| id == focus));
+        let Some(next) = Self::stepped_index(ids.len(), cur, delta, self.tab_wrap) else {
+            return false;
+        };
         let target = ids[next].clone();
         self.set_focus(Some(target)).is_ok()
     }
@@ -3518,33 +3549,133 @@ impl UiTree {
             .and_then(|widget| widget.ime_anchor())
     }
 
-    /// Tab 遍历：把焦点移到下一个（delta = ±1）可聚焦节点，边界处循环。
+    /// Tab 遍历：把焦点移动 `delta` 个可聚焦节点。
+    ///
+    /// `tab_wrap` 为 `true`（默认）时在边界回绕；`false` 时到边界返回 `false`。
     pub fn focus_next(&mut self, delta: i32) -> bool {
-        if self.focus_order.is_empty() {
-            return false;
-        }
         let cur = self
             .focus_path
             .as_ref()
             .and_then(|p| self.focus_order.iter().position(|q| q == p));
-
-        let len = self.focus_order.len() as i32;
-        let next = match cur {
-            Some(i) => (i as i32 + delta).rem_euclid(len),
-            None => {
-                if delta >= 0 {
-                    0
-                } else {
-                    len - 1
-                }
-            }
-        } as usize;
+        let Some(next) = Self::stepped_index(self.focus_order.len(), cur, delta, self.tab_wrap)
+        else {
+            return false;
+        };
 
         let path = self.focus_order[next].clone();
         let Some(id) = self.node_at_ref(&path).map(|n| n.id().to_string()) else {
             return false;
         };
         self.set_focus(Some(id)).is_ok()
+    }
+
+    /// Shift+Tab 遍历；等价于 [`Self::focus_next`]`(-1)`。
+    pub fn focus_prev(&mut self) -> bool {
+        self.focus_next(-1)
+    }
+
+    /// 设置 Tab 到边界时是否回绕。默认 `true`。
+    pub fn set_tab_wrap(&mut self, wrap: bool) {
+        self.tab_wrap = wrap;
+    }
+
+    fn stepped_index(len: usize, current: Option<usize>, delta: i32, wrap: bool) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        match current {
+            Some(index) => {
+                let target = index as i64 + delta as i64;
+                if wrap {
+                    Some(target.rem_euclid(len as i64) as usize)
+                } else {
+                    (0..len as i64).contains(&target).then_some(target as usize)
+                }
+            }
+            None => Some(if delta >= 0 { 0 } else { len - 1 }),
+        }
+    }
+
+    fn projected_index(len: usize, current: Option<usize>, steps: i64) -> Option<usize> {
+        if len == 0 || steps == 0 {
+            return None;
+        }
+        match current {
+            Some(index) => {
+                let target = index as i64 + steps;
+                (0..len as i64).contains(&target).then_some(target as usize)
+            }
+            None => Some(if steps > 0 { 0 } else { len - 1 }),
+        }
+    }
+
+    /// 同步判定一次 Tab 的框架路由。
+    ///
+    /// `pending_steps` 是本次事件前已排队、尚未 dispatch 的净 Tab 步数：
+    /// `+1` 表示一次 Tab，`-1` 表示一次 Shift+Tab；本次方向再由 `shift` 叠加。
+    pub fn tab_route(&self, shift: bool, ctrl: bool, pending_steps: i32) -> TabRoute {
+        let modal = self.live_modal_root().is_some() || self.top_modal_popup_index().is_some();
+        if modal && !ctrl {
+            return TabRoute::Traverse;
+        }
+        if !ctrl
+            && self
+                .focus
+                .as_deref()
+                .and_then(|id| self.find_any(id))
+                .is_some_and(|node| node.wants_tab())
+        {
+            return TabRoute::Widget;
+        }
+
+        let steps = pending_steps as i64 + if shift { -1 } else { 1 };
+        if self.tab_target_differs(steps) {
+            TabRoute::Traverse
+        } else {
+            TabRoute::Leave
+        }
+    }
+
+    fn tab_target_differs(&self, steps: i64) -> bool {
+        let popup_index = self.top_modal_popup_index().or_else(|| {
+            self.focus
+                .as_deref()
+                .and_then(|id| self.open_popup_index_of(id))
+        });
+        if let Some(index) = popup_index {
+            let ids = Self::popup_focus_ids(&self.popups[index]);
+            let current = self
+                .focus
+                .as_deref()
+                .and_then(|focus| ids.iter().position(|id| id == focus));
+            let Some(target) = Self::projected_index(ids.len(), current, steps) else {
+                return false;
+            };
+            return current.is_some()
+                || self.focus.as_deref() != ids.get(target).map(String::as_str);
+        }
+
+        let current = self
+            .focus_path
+            .as_ref()
+            .and_then(|path| self.focus_order.iter().position(|order| order == path));
+        let Some(target) = Self::projected_index(self.focus_order.len(), current, steps) else {
+            return false;
+        };
+        if current.is_some() {
+            return true;
+        }
+        self.node_at_ref(&self.focus_order[target])
+            .map(|node| node.id())
+            != self.focus.as_deref()
+    }
+
+    /// Web 后端同步判定一次 Tab 是否应由 UiTree 消费。
+    ///
+    /// true = 后端必须 preventDefault 并把事件送进树；
+    /// false = 后端必须放行浏览器默认 Tab（离开 canvas），且不得派发。
+    pub fn tab_consumed(&self, shift: bool, ctrl: bool) -> bool {
+        self.tab_route(shift, ctrl, 0) != TabRoute::Leave
     }
 
     /// 当前 Tab 顺序（测试 / 调试用）。
@@ -4523,9 +4654,17 @@ impl UiTree {
         }
         self.path_buf = path;
     }
-    /// 当前 Modal 作用域（根到 Modal 节点的路径）。
+    /// 当前**仍然有效**的 Modal 作用域（根到 Modal 节点的路径）。
+    ///
+    /// 已关闭或不再是 Modal 的旧路径视为 `None`，避免把 stale 状态当成键盘陷阱。
     pub fn modal_scope(&self) -> Option<&[usize]> {
-        self.modal_root.as_deref()
+        self.live_modal_root()
+    }
+
+    fn live_modal_root(&self) -> Option<&[usize]> {
+        let scope = self.modal_root.as_deref()?;
+        (self.path_is_open(scope) && self.node_at_ref(scope).is_some_and(|node| node.is_modal()))
+            .then_some(scope)
     }
 
     /// 按 id 取矩形（来自最近一次 layout）。
@@ -5085,10 +5224,18 @@ impl UiTree {
                 UiEvent::Key {
                     key: crate::event::Key::Tab,
                     modifiers,
+                }
+                | UiEvent::KeyRepeat {
+                    key: crate::event::Key::Tab,
+                    modifiers,
                 } => {
                     let delta = if modifiers.shift { -1 } else { 1 };
-                    let _ = self.focus_next_in_modal(delta);
-                    return EventResult::Handled;
+                    let moved = self.focus_next_in_modal(delta);
+                    return if moved {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    };
                 }
                 UiEvent::Key {
                     key: crate::event::Key::Escape,
@@ -5180,24 +5327,37 @@ impl UiTree {
         // Tab / Shift+Tab：**焦点组件声明要自己处理时放行**，否则走焦点遍历。
         // 终端用它做 shell 补全；`TextArea` 在显式开启 `tab_indents(true)` 时用它做缩进。
         //
-        // **`Ctrl+Tab` 永远走焦点遍历**（不看 `wants_tab`）：这是"组件吃掉了 Tab"时
-        // 唯一的键盘出路。没有这条，开了缩进的编辑器会变成**键盘陷阱** ——
-        // 键盘用户进了文本框就再也出不来（只能点鼠标），那是无障碍缺陷。
-        if let UiEvent::Key {
-            key: crate::event::Key::Tab,
-            modifiers,
-        } = event
-        {
+        // `Ctrl+Tab` 不看 `wants_tab`；是否真的 Traverse 由 `tab_route` 判定，
+        // 没有其它目标时放行浏览器默认 Tab，避免单控件陷阱。
+        let tab_mods = match event {
+            UiEvent::Key {
+                key: crate::event::Key::Tab,
+                modifiers,
+            }
+            | UiEvent::KeyRepeat {
+                key: crate::event::Key::Tab,
+                modifiers,
+            } => Some(*modifiers),
+            _ => None,
+        };
+        if let Some(modifiers) = tab_mods {
             let wants = !modifiers.ctrl
                 && self
                     .focus
                     .as_deref()
-                    .and_then(|id| self.find(id))
+                    .and_then(|id| self.find_any(id))
                     .map(|n| n.wants_tab())
                     .unwrap_or(false);
             if !wants {
                 let delta = if modifiers.shift { -1 } else { 1 };
-                let moved = self.focus_next(delta);
+                let popup = self
+                    .focus
+                    .as_deref()
+                    .and_then(|id| self.open_popup_index_of(id));
+                let moved = match popup {
+                    Some(index) => self.focus_next_in_popup(index, delta),
+                    None => self.focus_next(delta),
+                };
                 return if moved {
                     EventResult::Redraw
                 } else {
@@ -7915,6 +8075,7 @@ mod dirty_clip_tests {
 #[cfg(test)]
 mod debug_query_tests {
     use super::*;
+    use crate::event::{Key, Modifiers};
     use crate::json::Json;
     use crate::layout::LayoutCache;
     use crate::query::Query;
@@ -7946,6 +8107,9 @@ mod debug_query_tests {
         open: bool,
         clip: Option<Rect>,
         child_clip: Option<Rect>,
+        focusable: bool,
+        wants_tab: bool,
+        modal: bool,
     }
 
     impl Node {
@@ -7960,6 +8124,9 @@ mod debug_query_tests {
                 open: true,
                 clip: None,
                 child_clip: None,
+                focusable: true,
+                wants_tab: false,
+                modal: false,
             }
         }
 
@@ -7978,6 +8145,21 @@ mod debug_query_tests {
             self.child_clip = Some(clip);
             self
         }
+
+        fn not_focusable(mut self) -> Self {
+            self.focusable = false;
+            self
+        }
+
+        fn wants_tab_on(mut self) -> Self {
+            self.wants_tab = true;
+            self
+        }
+
+        fn modal_scope(mut self) -> Self {
+            self.modal = true;
+            self
+        }
     }
 
     impl Widget for Node {
@@ -7986,7 +8168,15 @@ mod debug_query_tests {
         }
 
         fn focusable(&self) -> bool {
-            true
+            self.focusable
+        }
+
+        fn wants_tab(&self) -> bool {
+            self.wants_tab
+        }
+
+        fn is_modal(&self) -> bool {
+            self.modal
         }
 
         fn is_open(&self) -> bool {
@@ -8057,6 +8247,43 @@ mod debug_query_tests {
                 .value(self.value.clone())
                 .sensitive(self.sensitive)
                 .exposed(true)
+        }
+    }
+
+    fn focus_tree(ids: &[&str]) -> UiTree {
+        let kids = ids
+            .iter()
+            .map(|id| Box::new(Node::new(id, Vec::new())) as Box<dyn Widget>)
+            .collect();
+        let root = Node::new("root", kids);
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree
+    }
+
+    fn focus_id(tree: &mut UiTree, id: &str) {
+        assert!(
+            tree.set_focus(Some(id.to_string())).is_ok(),
+            "set_focus({id}) failed"
+        );
+    }
+
+    fn tab_event(repeat: bool, shift: bool, ctrl: bool) -> UiEvent {
+        let modifiers = Modifiers {
+            shift,
+            ctrl,
+            ..Modifiers::default()
+        };
+        if repeat {
+            UiEvent::KeyRepeat {
+                key: Key::Tab,
+                modifiers,
+            }
+        } else {
+            UiEvent::Key {
+                key: Key::Tab,
+                modifiers,
+            }
         }
     }
 
@@ -8390,6 +8617,272 @@ mod debug_query_tests {
         let rect = popups[0].get("rect").expect("popup rect");
         assert_eq!(rect.get("w").and_then(Json::as_f64), Some(0.0));
         assert_eq!(rect.get("h").and_then(Json::as_f64), Some(0.0));
+    }
+
+    #[test]
+    fn tab_consumed_without_focusable_items_is_false() {
+        let root = Node::new("root", Vec::new()).not_focusable();
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert_eq!(tree.focus_order_len(), 0);
+        assert!(tree.focus().is_none());
+        assert!(!tree.tab_consumed(false, false));
+        assert!(!tree.tab_consumed(true, false));
+    }
+
+    #[test]
+    fn tab_consumed_with_focusable_items_but_no_focus_is_true() {
+        let tree = focus_tree(&["first", "last"]);
+
+        assert!(tree.focus().is_none());
+        assert!(tree.focus_order_len() > 0);
+        assert!(tree.tab_consumed(false, false));
+        assert!(tree.tab_consumed(true, false));
+    }
+
+    #[test]
+    fn tab_consumed_only_releases_tab_at_focus_order_edges() {
+        let mut tree = focus_tree(&["first", "middle", "last"]);
+        assert_eq!(tree.focus_order_len(), 4);
+
+        focus_id(&mut tree, "root");
+        assert!(!tree.tab_consumed(true, false));
+        assert!(tree.tab_consumed(false, false));
+
+        focus_id(&mut tree, "middle");
+        assert!(tree.tab_consumed(false, false));
+        assert!(tree.tab_consumed(true, false));
+
+        focus_id(&mut tree, "last");
+        assert!(!tree.tab_consumed(false, false));
+        assert!(tree.tab_consumed(true, false));
+    }
+
+    #[test]
+    fn ctrl_tab_only_traverses_with_a_different_target() {
+        let mut tree = focus_tree(&["first", "middle", "last"]);
+
+        focus_id(&mut tree, "root");
+        assert_eq!(tree.tab_route(true, true, 0), TabRoute::Leave);
+
+        focus_id(&mut tree, "middle");
+        assert_eq!(tree.tab_route(false, true, 0), TabRoute::Traverse);
+
+        focus_id(&mut tree, "last");
+        assert_eq!(tree.tab_route(false, true, 0), TabRoute::Leave);
+    }
+
+    #[test]
+    fn tab_consumed_respects_focused_widget_wants_tab() {
+        let root = Node::new(
+            "root",
+            vec![
+                Box::new(Node::new("first", Vec::new())),
+                Box::new(Node::new("last", Vec::new()).wants_tab_on()),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        focus_id(&mut tree, "last");
+
+        // “last + Tab”本应放行，但焦点控件声明自己消费 Tab。
+        assert!(tree.tab_consumed(false, false));
+        assert!(tree.tab_consumed(true, false));
+    }
+
+    #[test]
+    fn tab_consumed_modal_popup_is_true() {
+        let mut tree = focus_tree(&["main"]);
+        assert!(tree.open_modal_popup(
+            Box::new(Node::new(
+                "modal",
+                vec![Box::new(Node::new("modal-child", Vec::new()))],
+            )),
+            Rect::new(20.0, 20.0, 200.0, 120.0),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert!(tree.modal_popup().is_some());
+        assert!(tree.tab_consumed(false, false));
+        assert!(tree.tab_consumed(true, false));
+    }
+
+    #[test]
+    fn tab_consumed_modal_root_is_true() {
+        let root = Node::new(
+            "modal-root",
+            vec![Box::new(Node::new("modal-child", Vec::new()))],
+        )
+        .modal_scope();
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert!(tree.modal_root.is_some());
+        assert!(tree.tab_consumed(false, false));
+        assert!(tree.tab_consumed(true, false));
+    }
+
+    #[test]
+    fn tab_route_and_dispatch_keep_non_modal_popup_focus_inside_popup() {
+        let mut tree = focus_tree(&["main"]);
+        assert!(tree.open_popup(
+            Box::new(Node::new(
+                "popup",
+                vec![
+                    Box::new(Node::new("popup-a", Vec::new())),
+                    Box::new(Node::new("popup-b", Vec::new())),
+                ],
+            )),
+            Rect::new(20.0, 20.0, 120.0, 80.0),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert_eq!(tree.focus(), Some("popup"));
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Traverse);
+        assert_eq!(tree.tab_route(false, true, 0), TabRoute::Traverse);
+
+        tree.dispatch(&tab_event(false, false, false));
+        assert_eq!(tree.focus(), Some("popup-a"));
+        tree.dispatch(&tab_event(false, false, false));
+        assert_eq!(tree.focus(), Some("popup-b"));
+        tree.dispatch(&tab_event(false, true, false));
+        assert_eq!(tree.focus(), Some("popup-a"));
+    }
+
+    #[test]
+    fn ctrl_tab_with_single_wants_tab_widget_leaves() {
+        let root = Node::new(
+            "root",
+            vec![Box::new(Node::new("editor", Vec::new()).wants_tab_on())],
+        )
+        .not_focusable();
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        focus_id(&mut tree, "editor");
+
+        assert_eq!(tree.tab_route(false, true, 0), TabRoute::Leave);
+        assert_eq!(tree.tab_route(true, true, 0), TabRoute::Leave);
+        assert!(!tree.tab_consumed(false, true));
+    }
+
+    #[test]
+    fn ctrl_tab_with_single_popup_item_leaves() {
+        let mut tree = focus_tree(&["main"]);
+        assert!(tree.open_popup(
+            Box::new(Node::new("popup", Vec::new())),
+            Rect::new(20.0, 20.0, 120.0, 80.0),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert_eq!(tree.focus(), Some("popup"));
+        assert_eq!(tree.tab_route(false, true, 0), TabRoute::Leave);
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Leave);
+    }
+
+    #[test]
+    fn popup_focused_widget_wants_tab_routes_to_widget() {
+        let mut tree = focus_tree(&["main"]);
+        assert!(tree.open_popup(
+            Box::new(Node::new("popup", Vec::new()).wants_tab_on()),
+            Rect::new(20.0, 20.0, 120.0, 80.0),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert_eq!(tree.focus(), Some("popup"));
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Widget);
+    }
+
+    #[test]
+    fn keyrepeat_tab_dispatch_moves_focus() {
+        let mut tree = focus_tree(&["first", "last"]);
+        focus_id(&mut tree, "first");
+
+        tree.dispatch(&tab_event(true, false, false));
+        assert_eq!(tree.focus(), Some("last"));
+
+        tree.dispatch(&tab_event(true, true, false));
+        assert_eq!(tree.focus(), Some("first"));
+    }
+
+    #[test]
+    fn keyrepeat_tab_dispatch_moves_focus_inside_modal() {
+        let mut tree = focus_tree(&["main"]);
+        assert!(tree.open_modal_popup(
+            Box::new(
+                Node::new(
+                    "modal",
+                    vec![
+                        Box::new(Node::new("modal-a", Vec::new())),
+                        Box::new(Node::new("modal-b", Vec::new())),
+                    ],
+                )
+                .not_focusable(),
+            ),
+            Rect::new(20.0, 20.0, 200.0, 120.0),
+        ));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert_eq!(tree.focus(), Some("modal-a"));
+        tree.dispatch(&tab_event(true, false, false));
+        assert_eq!(tree.focus(), Some("modal-b"));
+    }
+
+    #[test]
+    fn tab_route_projects_pending_steps_without_wrapping() {
+        let mut tree = focus_tree(&["first", "middle", "last"]);
+        focus_id(&mut tree, "root");
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Traverse);
+        assert_eq!(tree.tab_route(false, false, 1), TabRoute::Traverse);
+        assert_eq!(tree.tab_route(false, false, 2), TabRoute::Traverse);
+        assert_eq!(tree.tab_route(false, false, 3), TabRoute::Leave);
+
+        focus_id(&mut tree, "last");
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Leave);
+        assert_eq!(tree.tab_route(true, false, 0), TabRoute::Traverse);
+        assert_eq!(tree.tab_route(true, false, -1), TabRoute::Traverse);
+        assert_eq!(tree.tab_route(true, false, -2), TabRoute::Traverse);
+        assert_eq!(tree.tab_route(true, false, -3), TabRoute::Leave);
+
+        // 同帧第二次 Tab：第一次投影后已在末项，第二次不得回绕到首项。
+        let mut two = focus_tree(&["first", "last"]);
+        focus_id(&mut two, "first");
+        assert_eq!(two.tab_route(false, false, 0), TabRoute::Traverse);
+        assert_eq!(two.tab_route(false, false, 1), TabRoute::Leave);
+    }
+
+    #[test]
+    fn tab_wrap_false_stops_at_edges_and_true_wraps() {
+        let mut tree = focus_tree(&["first", "last"]);
+        tree.set_tab_wrap(false);
+
+        focus_id(&mut tree, "root");
+        assert!(!tree.focus_prev());
+        assert_eq!(tree.focus(), Some("root"));
+
+        focus_id(&mut tree, "last");
+        assert!(!tree.focus_next(1));
+        assert_eq!(tree.focus(), Some("last"));
+
+        tree.set_tab_wrap(true);
+        assert!(tree.focus_next(1));
+        assert_eq!(tree.focus(), Some("root"));
+    }
+
+    #[test]
+    fn stale_modal_root_is_not_a_keyboard_trap() {
+        let mut tree = focus_tree(&["first", "last"]);
+        focus_id(&mut tree, "last");
+
+        tree.modal_root = Some(vec![0]);
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Leave);
+
+        let first = tree.node_as_mut::<Node>("first").expect("first node");
+        first.modal = true;
+        first.open = false;
+        tree.modal_root = Some(vec![0]);
+        assert!(tree.modal_scope().is_none());
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Leave);
     }
 }
 

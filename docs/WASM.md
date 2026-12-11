@@ -263,21 +263,36 @@ Cmd+A/C/V/X/Z/Y 在非文本编辑焦点下走框架快捷键；文本编辑控�
 避免双写。`compositionend` 的去重标记只消费一次：下一个真实相同字符仍能进入。
 
 **浏览器默认动作边界（2026-12-11）**：`keydown` 的默认动作在事件返回后立即执行，
-而 `RawEvent` 要到下一帧才 dispatch，因此 `y901_backend_web::keys::should_prevent_default`
-只依据 UiTree 当前可同步读取的快捷键表、焦点与文本编辑角色做闸门。以下边界均在
+而 `RawEvent` 要到下一帧才 dispatch，因此同步闸门只能依据 UiTree 当前可读取的
+快捷键表、焦点、文本编辑角色与 Tab 消费结果。`crates/y901-backend-web/src/keys.rs`
+的 `KeydownGate { prevent_default, forward }` 把结果明确分成三种组合；以下边界均在
 Y901 已接管键盘（DOM 焦点属于本实例）时生效：
 
-- 命中注册快捷键的首次 `Key` 与 `KeyRepeat` 都阻止浏览器默认动作；自动重复是否
-  真正派发命令仍由 `Shortcut::repeat` 决定，默认动作不能借长按重复绕开。
-- 文本编辑控件中的 Ctrl+A/C/V/X/Z/Y 与 Ctrl+Backspace/Delete 优先保留浏览器原生
-  动作，即使应用注册了相同组合也不抢；Ctrl+V 必须让 `paste` 到达隐藏代理后才有
-  剪贴板缓存。
-- Tab/Shift+Tab 始终拦截；UiTree 有焦点时方向键、Home/End、PageUp/PageDown、
-  Space、Backspace/Delete 也拦截。未命中注册快捷键且 UiTree 无焦点时，这些非 Tab
-  键保留页面默认滚动等行为；DOM 焦点在页面其它输入框时整套闸门不生效。
+- **阻止并转发**：命中已注册快捷键的首次 `Key` 与 `KeyRepeat`；自动重复是否真正
+  派发命令仍由 `Shortcut::repeat` 决定，默认动作不能借长按重复绕开。
+- **放行但仍转发**：文本编辑控件中的 Ctrl+A/C/V/X/Z/Y 与
+  Ctrl+Backspace/Delete 优先保留浏览器原生剪贴板/撤销/按词删除，即使应用注册了
+  相同组合也不抢；Ctrl+V 必须让 `paste` 到达隐藏代理后才有剪贴板缓存。
+- **放行且不转发**：未注册的 `Alt+Left/Right` 与
+  `Ctrl+PageUp/PageDown` 完整交给浏览器，避免控件与后退/前进或标签切换各执行
+  一次。已注册的同一组合仍走上一类快捷键分支；浏览器接管范围只含这些精确修饰键
+  组合，不扩大到其它 `Alt`/`Ctrl` 组合。
+- 未被已注册快捷键（含显式注册的 Tab/Shift+Tab）接管时，Tab/Shift+Tab 由
+  `UiTree::tab_route(shift, ctrl, pending_steps)` 得到 `Leave` / `Widget` /
+  `Traverse`。只有 `Widget` 与 `Traverse` 阻止默认动作并转发；`Leave` 不阻止也
+  不转发。`tab_consumed` 只是 `tab_route(...) != Leave` 的兼容包装；详见下一段
+  “Tab / Shift+Tab 与出口契约”。
+- `Ctrl+Home/End` 仅在文本编辑角色（`Role::TEXT_INPUT`）下阻止默认动作；
+  焦点在按钮、列表等未实现该语义的角色时放行，避免按键无响应。`TextInput`、
+  `TextArea` 与 `NumberInput` 均实现文首/文末；本轮 `TextInput`、`NumberInput`
+  补齐 Shift 扩选，`NumberInput` 的编辑缓冲改为 `TextBuffer`，支持光标、Delete
+  与选区绘制。
+- 其它键保持既有语义：UiTree 有焦点时方向键、Home/End、PageUp/PageDown、Space、
+  Backspace/Delete 拦截；未命中注册快捷键且 UiTree 无焦点时保留页面默认滚动等
+  行为；DOM 焦点在页面其它输入框时整套闸门不生效。
 
-`crates/y901-backend-web/src/keys.rs` 的 4 条宿主机单测覆盖首次/重复快捷键、
-无焦点导航、有焦点激活与文本编辑例外分支。
+`crates/y901-backend-web/src/keys.rs` 的宿主机单测覆盖首次/重复快捷键、无焦点导航、
+有焦点激活、文本编辑例外、`Ctrl+Home/End` 角色边界、修饰导航不转发与 Tab 路由。
 
 **文件拖放（2026-11-30 接入）**：canvas 的 `dragenter` / `dragover` 只调用
 `preventDefault()` 声明合法落点；`drop` 读取 `DataTransfer.files`，把
@@ -313,13 +328,60 @@ canvas 上设了 `tabindex="0"` 与 `outline: none`。`window` 的 `focus`/`blur
 再点回 canvas 键入 `Y`，Y901 恢复为 `adminY`。这验证了 window 级监听器不会误处理
 页面其它输入框的事件，也验证了离开后再回来的焦点恢复路径。
 
-**Tab / Shift+Tab（2026-11-30，2026-12-11 修订）**：Y901 接管键盘（DOM 焦点属于
-本实例）后，`keydown` 对 Tab/Shift+Tab 始终 `preventDefault()`，浏览器不会把真实
-焦点从 `y901-ime` 带走；`UiEvent::Key` 交由 `UiTree` 处理，未声明自行处理 Tab 的
-焦点控件按现有焦点序列移动。真实 Chrome 实测正向
-`user-in → pass-in → port-in → secret-note`，再 `Shift+Tab` 回到 `port-in`；
-每步隐藏 ARIA 镜像只有一个 `data-y901-focused=true`，IME 代理与 Chrome AX 焦点同步。
-首轮真机验收发现 `UiTree::set_focus` 未把旧/新节点标脏，导致无控件事件时可整帧
+**Tab / Shift+Tab 与出口契约（2026-11-30，2026-12-11 修订）**：Y901 接管键盘
+（DOM 焦点属于本实例）后，Tab 在未被已注册快捷键分支接管时不再用单一布尔闸门
+判断，而是由
+`UiTree::tab_route(shift, ctrl, pending_steps)` 返回
+`TabRoute { Leave, Widget, Traverse }`
+（`crates/y901-ui/src/tree.rs:795`、`:3616`）。`tab_consumed` 现在只是
+`tab_route(...) != Leave` 的兼容包装（`:3677`）。
+
+- **`Leave`**：树没有不同目标可去。Web 不 `preventDefault()`、不把事件送入
+  UiTree，完整交给浏览器页面顺序焦点。
+- **`Widget`**：非 modal、焦点控件声明 `wants_tab()` 且不是 Ctrl+Tab；仍由 Web
+  消费并转发，但树焦点不移动，也不增加 Tab 投影步数。
+- **`Traverse`**：树内或当前浮层内存在不同目标；Web 阻止默认动作并转发，由框架
+  移动焦点。模态打开且未按 Ctrl 时，Tab 直接走 `Traverse`（live/open modal root
+  或 top modal popup）；已关闭或陈旧的 modal 不拦截。
+- **边界与回绕**：未被 `Widget` 分支接管的普通 Tab/Shift+Tab 在非边界
+  `Traverse`，在首/末项边界 `Leave`。`UiTree.tab_wrap` 默认 `true` 供桌面回绕；
+  Web `install` 调用 `set_tab_wrap(false)`，因此到边界不会回绕。
+  `UiEvent::Key` 与 `KeyRepeat` 使用同一路由。
+- **浮层**：焦点在非模态浮层时按该浮层的焦点 id 投影，Tab/Shift+Tab 只在浮层内
+  遍历，不会跳回主树或越过浮层边界。
+- **Ctrl+Tab**：和其它 Tab 一样按 `tab_target_differs` 判断是否存在不同目标。单
+  `TextArea` 开启 `tab_indents` 且浮层/树内没有第二个目标时，`Ctrl+Tab` 返回
+  `Leave`，浏览器按其原生 Ctrl+Tab 语义处理，框架不再形成键盘陷阱；只有存在
+  不同目标时才 `Traverse`。
+- **同帧投影**：Web 的 `pending_tab_steps` 记录同帧已判定但尚未 dispatch 的净
+  Tab 步数。`Traverse` 时 `+1/-1`，`Widget` 不改变；从倒数第二项 `save` 快速连按
+  两次时，第一次投影到 `history`，第二次按 `pending=1` 直接 `Leave` 到
+  `btn-refresh`，不会因树还停在 `save` 而回绕 `user-in`。
+- **Web 出口事务**：`Leave` 时先 `set_focus(None)`。若返回 `Vetoed`（或清焦点
+  失败），调用 `preventDefault()` 保持当前 DOM 焦点；成功后移除尚未派发的 Tab、
+  清空投影、`canvas.focus()`，并校验 `activeElement` 确实落到 canvas。浏览器随后
+  的默认 Tab 从 canvas 在页面中的实际位置继续，而不是从 body 末尾的隐藏代理开始。
+- **焦点往返**：canvas 保持 `tabindex="0"`，隐藏 IME `<input>` / `<textarea>` 均为
+  `tabindex="-1"`：只允许程序化聚焦，不成为页面 Tab 停靠点。Tab 从页面重新进入
+  canvas 时，canvas `focus` 监听器把 DOM 焦点转交给当前代理（Mirror 优先，其次
+  TextArea，其次 input），让可打印输入继续落到 `input` / composition 事件；Tab
+  出口那一次用抑制标记避免监听器又把焦点抢回代理
+  （`crates/y901-backend-web/src/lib.rs:2219`、`:2705`、`:3048`、`:3556`）。
+
+真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2 的验收分两路：
+`scripts/web-tab-exit-probe.ps1` 是独立探针（dev+devtools 包）；
+严格 `scripts/web-smoke.ps1`（无 `-AllowSkip`）使用 release+devtools 包，
+已真实 PASS：exit 0，末行 `WEB SMOKE: PASS`。20c 实际行：
+`[web-smoke] Tab exit target=user-in exit=btn-refresh tree-focus=cleared path=pass-in->port-in->cancel->save->history last=history repeat=port-in->cancel->save keyRepeat=+2 rapid=save->btn-refresh rapidMs=2 reenter=y901-ime-dev tab-order=user-in->pass-in nav=unprevented host-keydown+0 popstate=1`
+
+独立探针还覆盖 Shift+Tab 回到 IME 代理且不恢复旧焦点、再次 Tab 依次进入
+`user-in` / `pass-in`，以及未注册 Alt+Left 与 Ctrl+PageUp 的
+`defaultPrevented=false`、`hostEvents.keyDown` 增量 0 与 Alt+Left 同页
+`popstate`。入口为 `scripts/web-tab-exit-probe.ps1`，输出
+`TAB_EXIT_PROBE_EXIT` / `TAB_EXIT_RESULT`。树内 Tab 序列仍由既有正向
+`user-in → pass-in → port-in → secret-note` 与 Shift+Tab 回归覆盖；每步隐藏 ARIA
+镜像只有一个 `data-y901-focused=true`，IME 代理与 Chrome AX 焦点同步。首轮真机
+验收发现 `UiTree::set_focus` 未把旧/新节点标脏，导致无控件事件时可整帧
 `Skipped`、ARIA 镜像停旧；已在框架层修复并加回归测试。
 
 **表格方向键与当前单元格（2026-11-30）**：焦点到 `Table` 后，
@@ -937,7 +999,7 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | 敏感 IME 桥 | ✅ 2026-12-01：密码控件聚焦时隐藏 input 切 `type=password` 并清空旧值，Chrome AXTree 不暴露组字串。**同源页面脚本仍可读 `.value`**；这是 DOM 语义，不是同源脚本防护 |
 | `keyup` / 长按重复 | ✅ 2026-11-30：`RawEvent::KeyUp` + `KeyDown.repeat`；Web 读 `KeyboardEvent.repeat`，释放事件经焦点与组字闸门。`scripts/web-smoke.ps1` 的 `keys` 模式验证 `keydown → repeat → keyup`。 |
 | Tick 心跳 | ✅ 2026-12-02：rAF 按 `dt` 累加，到期广播 `UiEvent::Tick`；节拍由 `y901_runtime::runtime::tick_period_ms` 与桌面共用（忙 / 有订阅者 16ms，空闲默认 100ms）。`www/ticks.html` + CDP `tick` 验证 250ms 内 Tick / 帧 / 上传持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。 |
-| Tab / Shift+Tab | ✅ 2026-11-30，2026-12-11 修订：Y901 接管键盘时，keydown 始终拦截浏览器默认焦点跳转，`UiTree` 在框架内遍历；真实 Chrome 验证 `user-in → pass-in → port-in → secret-note → port-in`，每步 `active=y901-ime`、ARIA 镜像焦点唯一。 |
+| Tab / Shift+Tab | ✅ 2026-11-30，2026-12-11 修订：`UiTree::tab_route` 返回 `Leave` / `Widget` / `Traverse`；未被 `wants_tab` 接管的普通 Tab 非边界遍历、边界放行浏览器，非模态浮层内只在浮层内遍历，单 `TextArea` 的 `Ctrl+Tab` 无不同目标时 `Leave`。Web 设 `tab_wrap=false` 且用 `pending_tab_steps` 处理同帧快速 Tab；`Key` / `KeyRepeat`、live/open modal 与 Vetoed 出口均有回归。严格 Chrome 20c 覆盖 `save` 快速双 Tab 直达 `btn-refresh`；树内序列 `user-in → pass-in → port-in → secret-note → port-in` 仍通过。 |
 | 集合 / 标签键盘导航 | ✅ 2026-11-30：真实 Chrome 验证表格 `ArrowRight / ArrowDown / Home / End`、TreeView 展开/折叠与方向键、ListView 方向键与 `Home/End`、Tabs 左右循环与 `Home/End`；活动单元格/树项/列表项/页签、IME 焦点摘要与 Chrome AX `activedescendant` 同步。 |
 | 复合控件键盘导航 | ✅ 2026-12-01：ComboBox 用 `Enter` 打开 `listbox`、`↑/↓` 移动 `option` 高亮、`Enter` 提交并回写值；MenuBar 用 `←/→` 移动菜单、`Enter` 打开 `menu`、`↑/↓` 移动 `menuitem`、`Enter` 提交。弹层打开后焦点进入其中，关闭后还给触发器；隐藏 ARIA 镜像与 Chrome AX `activedescendant` 每步同步。 |
 | 字体格式 | 支持 TTF/OTF 的 outline 字形；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF"。**彩色字形限制**：CBDT/CBLC、sbix、EBLC/EBDT 位图可解码为单色 alpha 剪影，但不还原彩色；COLR/CPAL 与 SVG 彩色字形仍不支持。见 §3.5 的 `color_emoji` 像素回归 |
@@ -1183,6 +1245,10 @@ wasm32-unknown-unknown`。Web 入口不调用 `run_session`，而是复用主工
    value；本页单行 `port-in` 的隐藏 IME 与 AX value 都是 `8080`，密码 `pass-in`
    与多行敏感 `secret-note` 的 AX value 仍为空。敏感控件
    描述与镜像值只含“敏感内容已隐藏”且明文泄漏计数为 0。这是 smoke 的第十步。
+   2026-12-11 的 20c 另覆盖边界 `Leave`、同帧快速双 Tab 的
+   `pending_tab_steps` 投影、`KeyRepeat`、Shift+Tab 回入与未注册 Alt/Ctrl
+   导航组合；backend-web 单测另覆盖 Vetoed 时保持 DOM 焦点。真实 Chrome 中
+   `save → history → btn-refresh` 的投影不再回绕 `user-in`。
 10. **表格方向键 e2e（2026-11-30）**：CDP `table` 模式沿真实 Tab 序列
     `user-in → pass-in → port-in → secret-note → cancel → save → history` 到表格，
     再发送 `ArrowRight / ArrowDown / Home / End`。每步断言活动单元格 id 与文本、
@@ -1311,10 +1377,14 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
   验收页用真实单行密码 `hunter2` 与多行密码 `multiline-secret-42` /
   `second-line-9` 实测：隐藏 DOM 泄漏计数 0，AX 镜像值、AX 焦点值与焦点描述
   都只出现占位文本。
-- **键盘焦点遍历**：Y901 接管键盘时，Tab / Shift+Tab 始终由框架拦截浏览器默认
-  跳转；有框架焦点时按焦点序列遍历。实测
+- **键盘焦点遍历**：Y901 接管键盘时，Tab / Shift+Tab 由
+  `UiTree::tab_route` 分流：非边界 `Traverse`，到边界 `Leave`，焦点控件可
+  `Widget`。非模态浮层只在自身焦点集合内遍历；单 `TextArea` 的 `Ctrl+Tab`
+  没有不同目标时放行浏览器，不再形成键盘陷阱。Web 边界不回绕，并用
+  `pending_tab_steps` 处理同帧快速 Tab；`KeyRepeat` 走同一路由。实测
   `user-in → pass-in → port-in → secret-note → port-in`，每一步真实焦点都留在
-  `y901-ime`，ARIA 镜像唯一焦点、IME 代理与 AX 焦点同步。首轮发现并修复了
+  `y901-ime`，ARIA 镜像唯一焦点、IME 代理与 AX 焦点同步。20c 另验证快速双 Tab
+  从 `save` 投影到 `history` 后直接离开到 `btn-refresh`。首轮发现并修复了
   `UiTree::set_focus` 未标脏导致的整帧 `Skipped` / ARIA 镜像滞后。
 - **表格键盘活动单元格**：表格有可访问名称“连接历史”；方向键 / Home / End 后，
   焦点代理会报“表格；当前单元格：…”，Chrome AX `activedescendant` 同步指向活动

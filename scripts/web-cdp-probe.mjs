@@ -21,6 +21,11 @@
 //   新 IME 用新的所有权标记接管，并验证真实键入进入 TextInput。
 // - `tab`：从真实点击后的 TextInput 出发，验证 Tab / Shift+Tab 在 Y901 控件间遍历，
 //   且浏览器默认动作不会把焦点带离 IME 桥；同步检查 ARIA 镜像焦点与代理摘要。
+// - `tab-exit`：在 debug.html 从真实点击的 user-in 出发，连续 Tab 记录语义树
+//   焦点路径；验证最后一项放行浏览器默认动作离开 canvas、语义树清空焦点；
+//   Shift+Tab 重新进入只回到 IME 代理而不恢复旧焦点；再次 Tab 从实际树顺序
+//   首项继续。随后验证未注册的 Alt+Left / Ctrl+PageUp 不 preventDefault、
+//   不进入 UiTree，Alt+Left 确实触发同页 popstate。
 // - `table`：Tab 到表格后用方向键 / Home / End 导航，验证活动单元格、焦点代理与
 //   Chrome AXTree 的 `aria-activedescendant` 同步移动。
 // - `collections`：在专用验收页验证 TreeView / ListView 的 Tab、方向键、
@@ -1450,7 +1455,12 @@ async function copyExternalTextToClipboard(send, text) {
   }
 }
 
-async function dispatchTab(send, shift = false) {
+async function dispatchTabEvent(
+  send,
+  type,
+  shift = false,
+  autoRepeat = false
+) {
   const common = {
     key: 'Tab',
     code: 'Tab',
@@ -1458,8 +1468,29 @@ async function dispatchTab(send, shift = false) {
     nativeVirtualKeyCode: 9,
     modifiers: shift ? 8 : 0,
   };
-  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...common });
-  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...common });
+  const event = { type, ...common };
+  if (type === 'rawKeyDown') event.autoRepeat = autoRepeat;
+  await send('Input.dispatchKeyEvent', event);
+}
+
+async function dispatchTab(send, shift = false) {
+  await dispatchTabEvent(send, 'rawKeyDown', shift, false);
+  await dispatchTabEvent(send, 'keyUp', shift, false);
+}
+
+async function waitForAnimationFrames(send, count = 2) {
+  await evaluate(
+    send,
+    `new Promise((resolve) => {
+      let remaining = ${Number(count)};
+      const tick = () => {
+        remaining -= 1;
+        if (remaining <= 0) resolve(true);
+        else requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    })`
+  );
 }
 
 async function readExternalInput(send) {
@@ -6003,6 +6034,783 @@ async function runTabMode(send) {
   };
 }
 
+const TAB_EXIT_KNOWN_FOCUSABLE_IDS = new Set([
+  'user-in',
+  'pass-in',
+  'port-in',
+  'secret-note',
+  'cancel',
+  'save',
+  'history',
+]);
+
+const TAB_EXIT_FOCUSABLE_ROLES = new Set([
+  'text_input',
+  'textarea',
+  'button',
+  'checkbox',
+  'radio',
+  'switch',
+  'slider',
+  'combobox',
+  'listbox',
+  'list_view',
+  'tree',
+  'tree_view',
+  'table',
+  'tab_list',
+  'menu_bar',
+  'date_picker',
+  'number_input',
+  'splitter',
+  'scroll',
+  'accordion',
+]);
+
+function walkTreeNodes(node, visit) {
+  if (!node || typeof node !== 'object') return;
+  visit(node);
+  for (const child of Array.isArray(node.children) ? node.children : []) {
+    walkTreeNodes(child, visit);
+  }
+  for (const popup of Array.isArray(node.popups) ? node.popups : []) {
+    walkTreeNodes(popup, visit);
+  }
+}
+
+function collectFocusedNodeIds(tree) {
+  const ids = [];
+  walkTreeNodes(tree, (node) => {
+    if (node.focused === true) ids.push(String(node.id || ''));
+  });
+  return ids;
+}
+
+function collectFocusableTreeNodes(tree) {
+  const nodes = [];
+  walkTreeNodes(tree, (node) => {
+    if (node.disabled === true) return;
+    const id = String(node.id || '');
+    const role = String(node.role || '');
+    if (TAB_EXIT_KNOWN_FOCUSABLE_IDS.has(id) ||
+        TAB_EXIT_FOCUSABLE_ROLES.has(role)) {
+      nodes.push(node);
+    }
+  });
+  return nodes;
+}
+
+async function readTabExitFocusState(send) {
+  return evaluate(
+    send,
+    `(() => {
+      const active = document.activeElement;
+      const canvasId = window.__y901ProbeCanvasId || 'dev-canvas';
+      const canvas = document.getElementById(canvasId);
+      let tree = null;
+      let treeError = '';
+      try {
+        tree = window.y901Dev && typeof window.y901Dev.tree === 'function'
+          ? window.y901Dev.tree()
+          : null;
+      } catch (error) {
+        treeError = String(error && (error.message || error));
+      }
+      const focusedIds = [];
+      const walk = (node) => {
+        if (!node || typeof node !== 'object') return;
+        if (node.focused === true) focusedIds.push(String(node.id || ''));
+        for (const child of Array.isArray(node.children) ? node.children : []) {
+          walk(child);
+        }
+        for (const popup of Array.isArray(node.popups) ? node.popups : []) {
+          walk(popup);
+        }
+      };
+      walk(tree);
+      return {
+        activeId: String(active?.id || ''),
+        activeTag: String(active?.tagName || ''),
+        activeIsCanvas: Boolean(canvas && active === canvas),
+        activeIsIme: Boolean(active && String(active.id || '').startsWith('y901-ime')),
+        treeAvailable: Boolean(tree),
+        treeError,
+        // y901Dev.tree() 是 UiTree::snapshot_json()，没有顶层 focus 字段；
+        // 焦点事实只在节点 focused 标志上。
+        treeFocus: focusedIds.length === 1 ? focusedIds[0] : '',
+        focusedIds,
+        focusedCount: focusedIds.length
+      };
+    })()`
+  );
+}
+
+async function waitForTabExitFocus(send, predicate, description) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await readTabExitFocusState(send);
+    if (last && predicate(last)) return last;
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；最后一次焦点状态=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+function isCanvasExternalButton(state, expectedImeId) {
+  return Boolean(
+    state &&
+    state.activeIsCanvas === false &&
+    state.activeTag === 'BUTTON' &&
+    state.activeId !== '' &&
+    state.activeId !== expectedImeId &&
+    state.activeId !== 'dev-canvas'
+  );
+}
+
+async function waitForTabExitStep(
+  send,
+  previousId,
+  expectedImeId,
+  description
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await readTabExitFocusState(send);
+    const treeReady = last?.treeAvailable === true;
+    const exited = Boolean(
+      treeReady &&
+      isCanvasExternalButton(last, expectedImeId) &&
+      last.treeFocus === '' &&
+      last.focusedCount === 0
+    );
+    const inside = Boolean(
+      treeReady &&
+      last.activeId === expectedImeId &&
+      last.treeFocus !== '' &&
+      last.treeFocus !== previousId &&
+      last.focusedCount === 1 &&
+      last.focusedIds.length === 1
+    );
+    if (inside || exited) return { ...last, inside, exited };
+    await sleep(50);
+  }
+  throw new Error(
+    `${description} 超时；previousId=${previousId}；` +
+      `最后一次焦点状态=${JSON.stringify(last)}；` +
+      `浏览器事件=${diagnostics.slice(-4).join(' | ') || 'none'}`
+  );
+}
+
+async function dispatchNavigationKey(
+  send,
+  type,
+  { key, code, virtualKeyCode, modifiers }
+) {
+  const common = {
+    key,
+    code,
+    modifiers,
+    windowsVirtualKeyCode: virtualKeyCode,
+    nativeVirtualKeyCode: virtualKeyCode,
+  };
+  await send('Input.dispatchKeyEvent', { type, ...common });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...common });
+}
+
+async function readTabExitNavRecorder(send) {
+  return evaluate(
+    send,
+    `(() => ({
+      events: Array.isArray(window.__y901TabExitNav)
+        ? window.__y901TabExitNav.slice()
+        : [],
+      popstateCount: Number(window.__y901TabExitPopstate || 0)
+    }))()`
+  );
+}
+
+async function sendTabExitNavWithFallback(send, spec, expectPopstate) {
+  const before = await readTabExitNavRecorder(send);
+  const injections = [];
+  const matches = (entry) =>
+    entry.key === spec.key &&
+    (spec.key === 'ArrowLeft' ? entry.altKey === true : entry.ctrlKey === true);
+  const readDelta = async () => {
+    const current = await readTabExitNavRecorder(send);
+    return {
+      current,
+      events: current.events.slice(before.events.length).filter(matches),
+      popstateDelta: current.popstateCount - before.popstateCount,
+    };
+  };
+
+  await dispatchNavigationKey(send, 'rawKeyDown', spec);
+  injections.push('rawKeyDown');
+  await sleep(100);
+  let observed = await readDelta();
+  const needsFallback = observed.events.length === 0
+    ? (expectPopstate ? observed.popstateDelta < 1 : true)
+    : (expectPopstate && observed.popstateDelta < 1);
+  if (needsFallback) {
+    // rawKeyDown 在部分 Chrome/平台组合下不会触发浏览器默认动作；改用
+    // keyDown 重发同一物理键，仍由真实 CDP 输入路径完成验收。
+    await dispatchNavigationKey(send, 'keyDown', spec);
+    injections.push('keyDown');
+    await sleep(100);
+    observed = await readDelta();
+  }
+
+  return {
+    injections,
+    events: observed.events,
+    popstateDelta: observed.popstateDelta,
+    recorder: observed.current,
+  };
+}
+
+async function runTabExitMode(send) {
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  let lastIssue = '';
+  while (Date.now() < deadline) {
+    state = await readDebugState(send);
+    if (state?.ready && state?.snapshot?.tree?.nodeCount > 0) break;
+    lastIssue = state?.error || state?.snapshot?.debug?.lastFrame?.error || '';
+    await sleep(100);
+  }
+  if (!state?.ready || !state.snapshot) {
+    throw new Error(
+      `tab-exit 页面未就绪：${lastIssue || state?.title || 'unknown'}`
+    );
+  }
+  const expectedImeId = String(state.snapshot.instance?.imeId || 'y901-ime');
+  await evaluate(
+    send,
+    `(async () => {
+      window.y901TreeProbe = () => JSON.stringify(window.y901Dev.tree());
+      window.__y901ProbeCanvasId = 'dev-canvas';
+      await window.y901Dev.refresh({ announce: false });
+      return true;
+    })()`
+  );
+
+  const initialTree = await waitForTree(
+    send,
+    (tree) => collectFocusableTreeNodes(tree).length >= 2,
+    '等待 debug.html 语义树发布可聚焦控件'
+  );
+  const initialFocusables = collectFocusableTreeNodes(initialTree);
+  const textInputs = initialFocusables.filter(
+    (node) =>
+      String(node.role || '') === 'text_input' &&
+      node.disabled !== true &&
+      node.rect &&
+      Number(node.rect.w) > 0 &&
+      Number(node.rect.h) > 0
+  );
+  const startNode =
+    textInputs.find((node) => String(node.id || '') === 'user-in') ??
+    textInputs[0] ??
+    null;
+  const startId = String(startNode?.id || '');
+  if (!startId) {
+    throw new Error(
+      `找不到可点击的已知 TextInput 起点：${JSON.stringify(
+        initialFocusables.map((node) => `${node.id}:${node.role}`)
+      )}`
+    );
+  }
+
+  await focusNode(send, startId);
+  const clicked = await waitForTabExitFocus(
+    send,
+    (candidate) =>
+      candidate.treeAvailable === true &&
+      candidate.activeId === expectedImeId &&
+      candidate.treeFocus === startId &&
+      candidate.focusedCount === 1,
+    `点击 ${startId} 后等待 IME 代理与树焦点同步`
+  );
+
+  const loopTree = await readTree(send);
+  const focusables = collectFocusableTreeNodes(loopTree);
+  const focusableOrder = focusables.map((node) => String(node.id || ''));
+  const lastFocusableId = String(focusableOrder.at(-1) || '');
+  if (focusables.length < 1 || !lastFocusableId) {
+    throw new Error(
+      `点击 ${startId} 后找不到可聚焦顺序：${JSON.stringify(focusableOrder)}`
+    );
+  }
+
+  const maxTabs = focusables.length + 4;
+  const tabPath = [];
+  let lastInsideId = startId;
+  let currentId = startId;
+  let exitState = null;
+  for (let index = 0; index < maxTabs; index++) {
+    await dispatchTab(send, false);
+    const step = await waitForTabExitStep(
+      send,
+      currentId,
+      expectedImeId,
+      `第 ${index + 1} 次 Tab 后等待树焦点前进或浏览器离开 Y901`
+    );
+    if (step.exited) {
+      exitState = step;
+      break;
+    }
+    const nextId = String(step.focusedIds[0] || step.treeFocus || '');
+    if (!nextId || nextId === currentId) {
+      throw new Error(
+        `Tab 焦点没有前进：current=${currentId} next=${nextId}`
+      );
+    }
+    tabPath.push(nextId);
+    lastInsideId = nextId;
+    currentId = nextId;
+  }
+  if (!exitState) {
+    throw new Error(
+      `Tab 在边界回绕，未离开 canvas；` +
+        `start=${startId} path=${JSON.stringify(tabPath)} ` +
+        `focusables=${JSON.stringify(focusableOrder)}`
+    );
+  }
+  if (!isCanvasExternalButton(exitState, expectedImeId) ||
+      exitState.focusedCount !== 0 ||
+      exitState.treeFocus !== '') {
+    throw new Error(
+      `Tab 离开后焦点不在 canvas 外按钮：${JSON.stringify(exitState)}`
+    );
+  }
+  if (tabPath.length < 1 ||
+      tabPath.at(-1) !== lastInsideId ||
+      lastInsideId !== lastFocusableId) {
+    throw new Error(
+      `Tab 退出前最后一项不匹配：path=${JSON.stringify(tabPath)} ` +
+        `lastInside=${lastInsideId} lastFocusable=${lastFocusableId}`
+    );
+  }
+
+  await dispatchTab(send, true);
+  const reenterState = await waitForTabExitFocus(
+    send,
+    (candidate) =>
+      candidate.treeAvailable === true &&
+      candidate.activeId === expectedImeId &&
+      candidate.treeFocus === '' &&
+      candidate.focusedCount === 0,
+    'Shift+Tab 应回到 IME 代理，且不恢复旧树焦点'
+  );
+
+  const treeAtReenter = await readTree(send);
+  const reenterCandidates = collectFocusableTreeNodes(treeAtReenter);
+  if (reenterCandidates.length < 2) {
+    throw new Error(
+      `重新进入后可聚焦控件不足：${JSON.stringify(
+        reenterCandidates.map((node) => node.id)
+      )}`
+    );
+  }
+  const expectedFirst = String(reenterCandidates[0].id || '');
+  const expectedSecond = String(reenterCandidates[1].id || '');
+  if (!expectedFirst || !expectedSecond || expectedFirst === expectedSecond) {
+    throw new Error(
+      `重新进入后的 Tab 顺序无效：${expectedFirst}/${expectedSecond}`
+    );
+  }
+
+  await dispatchTab(send, false);
+  const firstState = await waitForTabExitFocus(
+    send,
+    (candidate) =>
+      candidate.treeAvailable === true &&
+      candidate.activeId === expectedImeId &&
+      candidate.treeFocus === expectedFirst &&
+      candidate.focusedCount === 1 &&
+      candidate.focusedIds.length === 1 &&
+      candidate.focusedIds[0] === expectedFirst,
+    `Tab 应进入树顺序首项 ${expectedFirst}`
+  );
+
+  await dispatchTab(send, false);
+  const secondState = await waitForTabExitFocus(
+    send,
+    (candidate) =>
+      candidate.treeAvailable === true &&
+      candidate.activeId === expectedImeId &&
+      candidate.treeFocus === expectedSecond &&
+      candidate.focusedCount === 1 &&
+      candidate.focusedIds.length === 1 &&
+      candidate.focusedIds[0] === expectedSecond,
+    `第二次 Tab 应进入树顺序第二项 ${expectedSecond}`
+  );
+  if (firstState.activeId !== expectedImeId ||
+      secondState.activeId !== expectedImeId) {
+    throw new Error(
+      `树内 Tab 时浏览器焦点离开了 IME 代理：` +
+        `first=${firstState.activeId} second=${secondState.activeId}`
+    );
+  }
+
+  const treeBeforeNav = await readTree(send);
+  const focusedBeforeNav = collectFocusedNodeIds(treeBeforeNav);
+  if (focusedBeforeNav.length !== 1 ||
+      focusedBeforeNav[0] !== expectedSecond) {
+    throw new Error(
+      `导航键前树焦点不是 ${expectedSecond}：${JSON.stringify(
+        focusedBeforeNav
+      )}`
+    );
+  }
+  const valueBeforeNav = String(
+    findNode(treeBeforeNav, expectedSecond)?.value ?? ''
+  );
+  const beforeFocusState = await readTabExitFocusState(send);
+  if (beforeFocusState.activeId !== expectedImeId) {
+    throw new Error(
+      `导航键前浏览器焦点不在 IME 代理：${beforeFocusState.activeId}`
+    );
+  }
+
+  const setup = await evaluate(
+    send,
+    `(() => {
+      if (typeof window.__y901TabExitCleanup === 'function') {
+        window.__y901TabExitCleanup();
+      }
+      history.pushState({}, '', location.href);
+      window.__y901TabExitNav = [];
+      window.__y901TabExitPopstate = 0;
+      const onKeyDown = (event) => {
+        window.__y901TabExitNav.push({
+          key: event.key,
+          altKey: event.altKey,
+          ctrlKey: event.ctrlKey,
+          defaultPrevented: event.defaultPrevented,
+          activeId: document.activeElement?.id || ''
+        });
+      };
+      const onPopState = () => {
+        window.__y901TabExitPopstate += 1;
+      };
+      window.addEventListener('keydown', onKeyDown, false);
+      window.addEventListener('popstate', onPopState, false);
+      window.__y901TabExitCleanup = () => {
+        window.removeEventListener('keydown', onKeyDown, false);
+        window.removeEventListener('popstate', onPopState, false);
+      };
+      return { href: location.href, popstate: window.__y901TabExitPopstate };
+    })()`
+  );
+  await sleep(100);
+  const hostKeyDownBefore = Number(
+    await evaluate(send, `window.y901Dev.snapshot().hostEvents.keyDown`)
+  );
+
+  const altNav = await sendTabExitNavWithFallback(
+    send,
+    {
+      key: 'ArrowLeft',
+      code: 'ArrowLeft',
+      virtualKeyCode: 37,
+      modifiers: 1,
+    },
+    true
+  );
+  const ctrlNav = await sendTabExitNavWithFallback(
+    send,
+    {
+      key: 'PageUp',
+      code: 'PageUp',
+      virtualKeyCode: 33,
+      modifiers: 2,
+    },
+    false
+  );
+  await sleep(150);
+
+  const recorder = await readTabExitNavRecorder(send);
+  const altEvents = recorder.events.filter(
+    (entry) => entry.key === 'ArrowLeft' && entry.altKey === true
+  );
+  const ctrlEvents = recorder.events.filter(
+    (entry) => entry.key === 'PageUp' && entry.ctrlKey === true
+  );
+  const altEvent = altEvents.at(-1) ?? null;
+  const ctrlEvent = ctrlEvents.at(-1) ?? null;
+  if (!altEvent || !ctrlEvent) {
+    throw new Error(
+      `修饰导航键没有到达真实 DOM keydown：${JSON.stringify({
+        events: recorder.events,
+        alt: altNav,
+        ctrl: ctrlNav,
+      })}`
+    );
+  }
+  if (altEvents.some((entry) => entry.defaultPrevented !== false) ||
+      ctrlEvents.some((entry) => entry.defaultPrevented !== false)) {
+    throw new Error(
+      `修饰导航键被框架 preventDefault：${JSON.stringify({
+        altEvents,
+        ctrlEvents,
+        altEvent,
+        ctrlEvent,
+      })}`
+    );
+  }
+  if (recorder.popstateCount < 1) {
+    throw new Error(
+      `Alt+Left 没有触发浏览器 popstate：${JSON.stringify({
+        popstateCount: recorder.popstateCount,
+        alt: altNav,
+        ctrl: ctrlNav,
+      })}`
+    );
+  }
+
+  const hostKeyDownAfter = Number(
+    await evaluate(send, `window.y901Dev.snapshot().hostEvents.keyDown`)
+  );
+  const hostKeyDownDelta = hostKeyDownAfter - hostKeyDownBefore;
+
+  const treeAfterNav = await readTree(send);
+  const focusedAfterNav = collectFocusedNodeIds(treeAfterNav);
+  const valueAfterNav = String(
+    findNode(treeAfterNav, expectedSecond)?.value ?? ''
+  );
+  if (hostKeyDownDelta !== 0) {
+    throw new Error(
+      `修饰导航键进入了 UiTree：hostEvents.keyDown +${hostKeyDownDelta}`
+    );
+  }
+  if (focusedAfterNav.length !== 1 ||
+      focusedAfterNav[0] !== expectedSecond) {
+    throw new Error(
+      `修饰导航键改变了树焦点：before=${JSON.stringify(
+        focusedBeforeNav
+      )} after=${JSON.stringify(focusedAfterNav)}`
+    );
+  }
+  if (valueAfterNav !== valueBeforeNav) {
+    throw new Error(
+      `修饰导航键改变了焦点值：before=${JSON.stringify(
+        valueBeforeNav
+      )} after=${JSON.stringify(valueAfterNav)}`
+    );
+  }
+
+  // 同一次物理按住产生的 Tab KeyRepeat 必须持续推进 UiTree 焦点。
+  const autoRepeatStartId = expectedSecond;
+  const autoRepeatTargetId = 'save';
+  const autoRepeatStartIndex = focusableOrder.indexOf(autoRepeatStartId);
+  const autoRepeatTargetIndex = focusableOrder.indexOf(autoRepeatTargetId);
+  if (autoRepeatTargetIndex < 0 ||
+      autoRepeatTargetIndex !== focusableOrder.length - 2) {
+    throw new Error(
+      `autoRepeat Tab 目标 ${autoRepeatTargetId} 不是倒数第二项：` +
+        `order=${JSON.stringify(focusableOrder)}`
+    );
+  }
+  if (autoRepeatStartIndex < 0 ||
+      autoRepeatTargetIndex <= autoRepeatStartIndex) {
+    throw new Error(
+      `autoRepeat Tab 起点 ${autoRepeatStartId} 不在目标之前：` +
+        `order=${JSON.stringify(focusableOrder)}`
+    );
+  }
+  const autoRepeatExpectedPath = focusableOrder.slice(
+    autoRepeatStartIndex + 1,
+    autoRepeatTargetIndex + 1
+  );
+  if (autoRepeatExpectedPath.length < 3) {
+    throw new Error(
+      `autoRepeat Tab 路径不足以验证连续重复：` +
+        `path=${JSON.stringify(autoRepeatExpectedPath)}`
+    );
+  }
+  const autoRepeatHostBefore = await evaluate(
+    send,
+    `(() => {
+      const events = window.y901Dev.snapshot().hostEvents;
+      return {
+        keyDown: Number(events.keyDown),
+        keyRepeat: Number(events.keyRepeat)
+      };
+    })()`
+  );
+
+  await dispatchTabEvent(send, 'rawKeyDown', false, false);
+  const autoRepeatPath = [];
+  const autoRepeatActiveIds = [];
+  let autoRepeatPreviousId = autoRepeatStartId;
+  for (let index = 0; index < autoRepeatExpectedPath.length; index++) {
+    if (index > 0) {
+      await dispatchTabEvent(send, 'rawKeyDown', false, true);
+    }
+    const step = await waitForTabExitStep(
+      send,
+      autoRepeatPreviousId,
+      expectedImeId,
+      `autoRepeat Tab 第 ${index + 1} 步应移动焦点`
+    );
+    if (step.exited) {
+      throw new Error(
+        `autoRepeat Tab 提前离开 canvas：` +
+          `path=${JSON.stringify(autoRepeatPath)} state=${JSON.stringify(step)}`
+      );
+    }
+    const nextId = String(step.focusedIds[0] || step.treeFocus || '');
+    if (nextId !== autoRepeatExpectedPath[index]) {
+      throw new Error(
+        `autoRepeat Tab 焦点顺序不对：` +
+          `expected=${autoRepeatExpectedPath[index]} actual=${nextId} ` +
+          `path=${JSON.stringify(autoRepeatPath)}`
+      );
+    }
+    if (step.activeId !== expectedImeId) {
+      throw new Error(
+        `autoRepeat Tab 时浏览器焦点离开 IME 代理：` +
+          `${step.activeId} != ${expectedImeId}`
+      );
+    }
+    autoRepeatPath.push(nextId);
+    autoRepeatActiveIds.push(step.activeId);
+    autoRepeatPreviousId = nextId;
+  }
+  await dispatchTabEvent(send, 'keyUp', false, false);
+
+  const autoRepeatHostAfter = await evaluate(
+    send,
+    `(() => {
+      const events = window.y901Dev.snapshot().hostEvents;
+      return {
+        keyDown: Number(events.keyDown),
+        keyRepeat: Number(events.keyRepeat)
+      };
+    })()`
+  );
+  const autoRepeatHostKeyDownDelta =
+    Number(autoRepeatHostAfter.keyDown) - Number(autoRepeatHostBefore.keyDown);
+  const autoRepeatHostKeyRepeatDelta =
+    Number(autoRepeatHostAfter.keyRepeat) -
+    Number(autoRepeatHostBefore.keyRepeat);
+  if (autoRepeatHostKeyDownDelta !== 1) {
+    throw new Error(
+      `autoRepeat Tab 首按未进入 Host：keyDown +${autoRepeatHostKeyDownDelta}`
+    );
+  }
+  if (autoRepeatHostKeyRepeatDelta !== autoRepeatExpectedPath.length - 1) {
+    throw new Error(
+      `autoRepeat Tab 重复次数与焦点步进不一致：` +
+        `keyRepeat +${autoRepeatHostKeyRepeatDelta} ` +
+        `path=${JSON.stringify(autoRepeatExpectedPath)}`
+    );
+  }
+  if (autoRepeatPreviousId !== autoRepeatTargetId) {
+    throw new Error(
+      `autoRepeat Tab 未到达 ${autoRepeatTargetId}：${autoRepeatPreviousId}`
+    );
+  }
+
+  // 从倒数第二项连续快速发两次 Tab：第一下到末项，第二下必须直接离开，
+  // 不能让已排队的第二次事件在下一帧把焦点回绕到首项。
+  const rapidStartId = autoRepeatPreviousId;
+  const rapidBefore = await readTabExitFocusState(send);
+  if (rapidBefore.activeId !== expectedImeId ||
+      rapidBefore.treeFocus !== rapidStartId ||
+      rapidBefore.focusedCount !== 1) {
+    throw new Error(
+      `快速双 Tab 起点状态不对：${JSON.stringify(rapidBefore)}`
+    );
+  }
+  const rapidDispatchStarted = Date.now();
+  await dispatchTab(send, false);
+  await dispatchTab(send, false);
+  const rapidDispatchMs = Date.now() - rapidDispatchStarted;
+  await waitForAnimationFrames(send, 2);
+  const rapidAfter = await readTabExitFocusState(send);
+
+  if (rapidAfter.activeId === expectedImeId && rapidAfter.treeFocus !== '') {
+    throw new Error(
+      `从 ${rapidStartId} 快速双击 Tab 回绕到 ${rapidAfter.treeFocus}：` +
+        `${JSON.stringify(rapidAfter)} dispatchMs=${rapidDispatchMs}`
+    );
+  }
+  if (!isCanvasExternalButton(rapidAfter, expectedImeId) ||
+      rapidAfter.focusedCount !== 0 ||
+      rapidAfter.treeFocus !== '') {
+    throw new Error(
+      `从 ${rapidStartId} 快速双击 Tab 未离开 canvas：` +
+        `${JSON.stringify(rapidAfter)} dispatchMs=${rapidDispatchMs}`
+    );
+  }
+  if (rapidAfter.activeId !== exitState.activeId) {
+    throw new Error(
+      `快速双击 Tab 退出目标错误：` +
+        `${rapidAfter.activeId} != ${exitState.activeId}`
+    );
+  }
+
+  return {
+    mode: 'tab-exit',
+    expectedImeId,
+    targetId: startId,
+    startId,
+    clickActiveId: clicked.activeId,
+    exitActiveId: exitState.activeId,
+    exitActiveTag: exitState.activeTag,
+    treeFocusAfterExit: exitState.treeFocus,
+    treeFocusedCountAfterExit: exitState.focusedCount,
+    treeFocusedIdsAfterExit: exitState.focusedIds,
+    focusableOrder,
+    lastFocusableId,
+    tabPath,
+    lastInsideId,
+    reenterActiveId: reenterState.activeId,
+    treeFocusAfterReenter: reenterState.treeFocus,
+    treeFocusedCountAfterReenter: reenterState.focusedCount,
+    firstId: firstState.focusedIds[0],
+    secondId: secondState.focusedIds[0],
+    treeFocusAfterFirst: firstState.treeFocus,
+    treeFocusAfterSecond: secondState.treeFocus,
+    navEvents: [altEvent, ctrlEvent],
+    navInjection: {
+      alt: altNav.injections,
+      ctrl: ctrlNav.injections,
+    },
+    hostKeyDownBefore,
+    hostKeyDownAfter,
+    hostKeyDownDelta,
+    popstateCount: recorder.popstateCount,
+    treeFocusBeforeNav: focusedBeforeNav[0],
+    treeFocusAfterNav: focusedAfterNav[0],
+    valueBeforeNav,
+    valueAfterNav,
+    setupHref: setup.href,
+    autoRepeatStartId,
+    autoRepeatTargetId,
+    autoRepeatPath,
+    autoRepeatRepeatPath: autoRepeatPath.slice(1),
+    autoRepeatActiveIds,
+    autoRepeatHostKeyDownDelta,
+    autoRepeatHostKeyRepeatDelta,
+    rapidStartId,
+    rapidDispatchMs,
+    rapidExpectedExitActiveId: exitState.activeId,
+    rapidExitActiveId: rapidAfter.activeId,
+    rapidExitActiveTag: rapidAfter.activeTag,
+    rapidTreeFocusAfterExit: rapidAfter.treeFocus,
+    rapidTreeFocusedCountAfterExit: rapidAfter.focusedCount,
+    rapidPass: true,
+    pass: true,
+  };
+}
+
 async function runTableMode(send) {
   await waitForA11ySurface(
     send,
@@ -8946,6 +9754,26 @@ async function runDebugTraceMode(send) {
       `debug-trace 页面未就绪：${lastIssue || state?.title || 'unknown'}`
     );
   }
+  const expectedImeId = String(state.snapshot.instance?.imeId || 'y901-ime');
+  const activeIsY901FocusSource = `(active, canvas) => {
+    if (!active) return false;
+    if (active === canvas) return true;
+    const imeId = ${JSON.stringify(expectedImeId)};
+    const activeId = String(active.id || '');
+    if (activeId === imeId || activeId.startsWith(imeId + '-')) return true;
+    const editableOwner = String(
+      active.getAttribute?.('data-y901-editable-owner') || ''
+    );
+    if (editableOwner) {
+      const ime = document.getElementById(imeId);
+      const instanceOwner = String(
+        ime?.getAttribute?.('data-y901-ime-owner') || ''
+      );
+      return instanceOwner ? editableOwner === instanceOwner : true;
+    }
+    const contenteditable = active.getAttribute?.('contenteditable');
+    return contenteditable !== null && contenteditable !== 'false';
+  }`;
 
   const initial = await evaluate(
     send,
@@ -9236,15 +10064,20 @@ async function runDebugTraceMode(send) {
       window.y901Dev.setUiTraceEnabled(true);
       const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
       const canvas = document.getElementById(canvasId);
+      const activeIsY901Focus = ${activeIsY901FocusSource};
       canvas.focus();
       await new Promise((resolve) => setTimeout(resolve, 80));
       window.y901Dev.clearUiTrace();
       await new Promise((resolve) => setTimeout(resolve, 80));
       const trace = window.y901Dev.snapshot().tree?.actionTrace ?? null;
+      const active = document.activeElement;
       return {
-        focused: document.activeElement === canvas,
-        activeId: document.activeElement?.id || '',
-        activeTag: document.activeElement?.tagName || '',
+        focused: activeIsY901Focus(active, canvas),
+        activeIsCanvas: active === canvas,
+        activeId: active?.id || '',
+        activeTag: active?.tagName || '',
+        activeOwner: active?.getAttribute?.('data-y901-editable-owner') || '',
+        activeContenteditable: active?.getAttribute?.('contenteditable') || '',
         traceEnabled: trace?.enabled === true,
         traceEntryCount: Number(trace?.entryCount ?? -1),
         traceEntries: Array.isArray(trace?.entries) ? trace.entries.length : -1
@@ -9252,7 +10085,9 @@ async function runDebugTraceMode(send) {
     })()`
   );
   if (!keyFocus?.focused) {
-    throw new Error(`canvas 无法获得键盘焦点：${JSON.stringify(keyFocus)}`);
+    throw new Error(
+      `canvas/IME 代理未获得键盘焦点：${JSON.stringify(keyFocus)}`
+    );
   }
   if (!keyFocus.traceEnabled ||
       Number(keyFocus.traceEntryCount) !== 0 ||
@@ -9388,15 +10223,21 @@ async function runDebugTraceMode(send) {
       window.y901Dev.setUiTraceEnabled(true);
       const canvasId = window.__y901ProbeCanvasId || 'y901-canvas';
       const canvas = document.getElementById(canvasId);
+      const activeIsY901Focus = ${activeIsY901FocusSource};
       canvas.focus();
       await new Promise((resolve) => setTimeout(resolve, 80));
       window.y901Dev.clearUiTrace();
       await new Promise((resolve) => setTimeout(resolve, 80));
       const snapshot = window.y901Dev.snapshot();
       const trace = snapshot.tree?.actionTrace ?? null;
+      const active = document.activeElement;
       return {
-        focused: document.activeElement === canvas,
-        activeId: document.activeElement?.id || '',
+        focused: activeIsY901Focus(active, canvas),
+        activeIsCanvas: active === canvas,
+        activeId: active?.id || '',
+        activeTag: active?.tagName || '',
+        activeOwner: active?.getAttribute?.('data-y901-editable-owner') || '',
+        activeContenteditable: active?.getAttribute?.('contenteditable') || '',
         traceEnabled: trace?.enabled === true,
         traceEntryCount: Number(trace?.entryCount ?? -1),
         traceEntries: Array.isArray(trace?.entries) ? trace.entries.length : -1,
@@ -9404,8 +10245,12 @@ async function runDebugTraceMode(send) {
       };
     })()`
   );
-  if (!repeatTraceStart?.focused ||
-      !repeatTraceStart.traceEnabled ||
+  if (!repeatTraceStart?.focused) {
+    throw new Error(
+      `repeat 测试 canvas/IME 代理未获得键盘焦点：${JSON.stringify(repeatTraceStart)}`
+    );
+  }
+  if (!repeatTraceStart.traceEnabled ||
       Number(repeatTraceStart.traceEntryCount) !== 0 ||
       Number(repeatTraceStart.traceEntries) !== 0 ||
       Number(repeatTraceStart.commandCount) < 0) {
@@ -9719,7 +10564,8 @@ async function runDebugTraceMode(send) {
       commandSentinelLeaked: false,
       payloadLikeHostDetails: wirePayloadDetails(active.hostTrace)
     },
-    runtimeErrors
+    runtimeErrors,
+    pass: true
   };
 }
 
@@ -12346,6 +13192,7 @@ async function main() {
       result = await runNvdaEditableReadMode(send);
     else if (mode === 'ime-impostor') result = await runImeImpostorMode(send);
     else if (mode === 'tab') result = await runTabMode(send);
+    else if (mode === 'tab-exit') result = await runTabExitMode(send);
     else if (mode === 'table') result = await runTableMode(send);
     else if (mode === 'collections') result = await runCollectionsMode(send);
     else if (mode === 'tabs') result = await runTabsMode(send);

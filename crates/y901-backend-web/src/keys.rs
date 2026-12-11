@@ -254,41 +254,78 @@ pub fn should_send_keydown(
     true
 }
 
-/// 判断一次已经确定要进入框架的键盘事件是否应调用
-/// `KeyboardEvent.preventDefault()`。
+/// 一次 Web `keydown` 的同步路由结果。
 ///
-/// 浏览器默认动作发生在 `keydown` 返回后，而框架把事件排到下一帧才
-/// `UiTree::dispatch()`；因此这里只能依据 **UiTree 当前可同步读取的事实**
-///（已注册快捷键、是否有框架焦点、焦点是否为文本编辑控件），不能读取
-/// 下一次 dispatch 的 `EventResult`。判定遵循三条边界：
+/// 两个布尔值共同决定后续动作，不能只依据其中一个：
+/// - [`Self::prevent_default`]：是否调用 `KeyboardEvent.preventDefault()`；
+/// - [`Self::forward`]：是否把事件排入队列、交给下一帧的 `UiTree`。
 ///
-/// 1. 只有确定会由框架接管、且浏览器默认动作会与框架冲突的键才阻止：
-///    Tab、有焦点时的导航/激活键，以及命中注册表的快捷键；
-/// 2. 快捷键命中按**键位 + 修饰键**判断，`Key` 与 `KeyRepeat` 使用同一口径。
-///    自动重复是否产生命令仍由 `Shortcut::repeat` 在 dispatch 层决定，不能
-///    让长按重复泄漏浏览器保存页等默认动作；
-/// 3. 文本编辑控件中的剪切/粘贴/撤销等组合保留浏览器原生动作。尤其
-///    `Ctrl+V` 必须让浏览器先发 `paste`，隐藏代理才能把系统剪贴板写进缓存；
-///    提前 `preventDefault()` 会让粘贴永久失效。
+/// `{ prevent_default: false, forward: false }` 表示浏览器独占该组合，
+/// UiTree 不应再看到它。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeydownGate {
+    /// 是否阻止浏览器默认动作。
+    pub prevent_default: bool,
+    /// 是否把事件送入 UiTree。
+    pub forward: bool,
+}
+
+/// 同步判定 keydown 时可读取的 UiTree 事实。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyDefaultPolicy {
     /// UiTree 当前是否有框架焦点。
     pub has_focus: bool,
     /// 当前焦点是否为文本编辑控件（`Role::TEXT_INPUT`）。
+    ///
+    /// 该角色已实现 `Ctrl+Home/End` 的文首/文末语义；只有这种焦点下
+    /// 才阻止这两个组合的浏览器默认动作。
     pub text_editing: bool,
+    /// `UiTree::tab_consumed(shift, ctrl)` 的结果：树是否消费本次 Tab。
+    ///
+    /// 未消费时 Tab 必须完整留给浏览器焦点遍历；消费时才阻止默认动作并转发。
+    pub tab_consumed: bool,
 }
 
-/// 同步判定 `keydown` 是否需要阻止浏览器默认动作。
-pub(crate) fn should_prevent_default(
+/// 判定一次已通过 `should_send_keydown` 的 keydown 应如何路由。
+///
+/// 浏览器默认动作发生在 `keydown` 返回后，而框架把事件排到下一帧才
+/// `UiTree::dispatch()`；因此这里只能依据 **UiTree 当前可同步读取的事实**
+///（快捷键表、焦点、文本编辑角色、Tab 是否被消费），不能读取下一次
+/// dispatch 的 `EventResult`。
+///
+/// 固定优先级如下：
+///
+/// 1. 非 `Key` / `KeyRepeat`：不阻止、不转发；
+/// 2. 文本编辑手势：不阻止、转发，保留原生剪贴板/撤销链路；
+/// 3. 命中已注册快捷键：阻止、转发。快捷键按**键位 + 修饰键**判断，
+///    `Key` 与 `KeyRepeat` 使用同一口径；自动重复是否产生命令仍由
+///    `Shortcut::repeat` 在 dispatch 层决定；
+/// 4. 未注册快捷键的浏览器语义导航组合（`Alt+Left/Right`、
+///    `Ctrl+PageUp/PageDown`）：不阻止、**不转发**；
+/// 5. Tab：完全跟随 `policy.tab_consumed`；
+/// 6. 无框架焦点：不阻止、转发；
+/// 7. 既有导航/激活键：阻止、转发。`Ctrl+Home/End` 只有在文本编辑
+///    角色（`TextInput` / `TextArea` / `NumberInput` 已实现文首/文末
+///    语义）下才阻止；其他角色放行浏览器默认动作，避免吞掉未实现的键；
+/// 8. 其他：不阻止、转发。
+///
+/// 第 4 类的 `forward=false` 与 `prevent_default=false` 同等重要：若仍把
+/// 事件送入 UiTree，控件可能在浏览器执行后退/前进或切换标签之前先处理同一
+/// 组合，造成双动作。快捷键检查必须先于该类，这样用户显式注册的
+/// `Alt+Left` 等绑定可以覆盖浏览器默认，而不是被静默吞掉。
+///
+/// 浏览器接管范围只包含上述精确组合；不扩大到 Alt+其他键，也不为
+/// macOS 的 `Cmd+Left/Right` 行首/行尾语义新增分支（框架尚未实现）。
+pub(crate) fn keydown_gate(
     event: &UiEvent,
     shortcuts: &[Shortcut],
     policy: KeyDefaultPolicy,
-) -> bool {
+) -> KeydownGate {
     let (key, mods) = match event {
         UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
             (*key, *modifiers)
         }
-        _ => return false,
+        _ => return KeydownGate::default(),
     };
 
     // 文本编辑手势先于快捷键匹配：即使应用注册了 Ctrl+C/V/X/Z，
@@ -296,7 +333,10 @@ pub(crate) fn should_prevent_default(
     // 框架会先让 TextInput/TextArea 消费已实现的手势；未实现的
     // Ctrl+Backspace/Delete 仍保留系统原生按词删除。
     if policy.text_editing && is_text_editing_gesture(key, mods) {
-        return false;
+        return KeydownGate {
+            prevent_default: false,
+            forward: true,
+        };
     }
 
     // 默认动作只看键位是否绑定；即使这是 KeyRepeat，也不能交给
@@ -310,19 +350,35 @@ pub(crate) fn should_prevent_default(
         .iter()
         .any(|shortcut| shortcut.matches(&binding_event))
     {
-        return true;
+        return KeydownGate {
+            prevent_default: true,
+            forward: true,
+        };
     }
 
-    // Tab/Shift+Tab 是 UiTree 的焦点遍历入口，无论当前是否有控件焦点
-    // 都由框架消费；不阻止会让隐藏代理失焦，后续按键全部丢给页面。
+    // 浏览器后退/前进与标签切换必须完整交给浏览器：阻止默认会让导航失效，
+    // 继续转发又可能让控件与浏览器各执行一次。
+    if is_browser_semantic_navigation(key, mods) {
+        return KeydownGate::default();
+    }
+
+    // Tab/Shift+Tab 是否由树消费必须同步读取；未消费时连转发也要关闭，
+    // 否则控件会在浏览器焦点遍历之外再处理一次。
     if key == Key::Tab {
-        return true;
+        return KeydownGate {
+            prevent_default: policy.tab_consumed,
+            forward: policy.tab_consumed,
+        };
     }
 
     if !policy.has_focus {
-        return false;
+        return KeydownGate {
+            prevent_default: false,
+            forward: true,
+        };
     }
-    matches!(
+
+    if matches!(
         key,
         Key::Char(' ')
             | Key::Backspace
@@ -335,7 +391,51 @@ pub(crate) fn should_prevent_default(
             | Key::End
             | Key::PageUp
             | Key::PageDown
-    )
+    ) {
+        // Ctrl+Home/End 的“文首/文末”语义只有文本编辑控件实现。焦点在
+        // 按钮/列表等角色上时，阻止默认动作只会让按键变成无响应；放行浏览器
+        // 默认滚动更符合“未实现就不拦截”的边界。
+        if is_text_document_edge(key, mods) && !policy.text_editing {
+            return KeydownGate {
+                prevent_default: false,
+                forward: true,
+            };
+        }
+        return KeydownGate {
+            prevent_default: true,
+            forward: true,
+        };
+    }
+
+    KeydownGate {
+        prevent_default: false,
+        forward: true,
+    }
+}
+
+/// 兼容包装：只返回 [`KeydownGate::prevent_default`]。
+///
+/// 新调用点应使用 [`keydown_gate`]，以便同时决定是否转发事件。
+#[allow(dead_code)]
+pub(crate) fn should_prevent_default(
+    event: &UiEvent,
+    shortcuts: &[Shortcut],
+    policy: KeyDefaultPolicy,
+) -> bool {
+    keydown_gate(event, shortcuts, policy).prevent_default
+}
+
+/// 浏览器原生语义组合；必须使用精确修饰键，避免扩大接管范围。
+fn is_browser_semantic_navigation(key: Key, mods: Modifiers) -> bool {
+    match key {
+        Key::Left | Key::Right => mods.alt && !mods.ctrl && !mods.shift,
+        Key::PageUp | Key::PageDown => mods.ctrl && !mods.alt && !mods.shift,
+        _ => false,
+    }
+}
+
+fn is_text_document_edge(key: Key, mods: Modifiers) -> bool {
+    mods.ctrl && matches!(key, Key::Home | Key::End)
 }
 
 fn is_text_editing_gesture(key: Key, mods: Modifiers) -> bool {
@@ -852,10 +952,14 @@ mod tests {
         ));
     }
 
-    // ---- should_prevent_default（DOM 默认动作闸门）----
+    // ---- keydown_gate（DOM 默认动作 / UiTree 转发闸门）----
 
     fn ctrl_mods() -> Modifiers {
         mods_from_event(true, false, false, false)
+    }
+
+    fn alt_mods() -> Modifiers {
+        mods_from_event(false, false, true, false)
     }
 
     fn save_shortcut() -> Shortcut {
@@ -865,7 +969,7 @@ mod tests {
     fn focused() -> KeyDefaultPolicy {
         KeyDefaultPolicy {
             has_focus: true,
-            text_editing: false,
+            ..KeyDefaultPolicy::default()
         }
     }
 
@@ -883,24 +987,65 @@ mod tests {
         }
     }
 
+    fn assert_gate(
+        event: &UiEvent,
+        shortcuts: &[Shortcut],
+        policy: KeyDefaultPolicy,
+        prevent_default: bool,
+        forward: bool,
+    ) {
+        assert_eq!(
+            keydown_gate(event, shortcuts, policy),
+            KeydownGate {
+                prevent_default,
+                forward,
+            },
+            "event={event:?}, policy={policy:?}"
+        );
+    }
+
     #[test]
-    fn unhandled_shortcut_and_navigation_keep_native_page_behavior() {
+    fn non_key_events_are_neither_forwarded_nor_prevented() {
+        let keyup = UiEvent::KeyUp {
+            key: Key::Left,
+            modifiers: Modifiers::default(),
+        };
+        assert_gate(&keyup, &[], focused(), false, false);
+        assert_gate(&UiEvent::Text("x".into()), &[], focused(), false, false);
+    }
+
+    #[test]
+    fn unregistered_keys_forward_without_preventing_default() {
         let shortcuts = [save_shortcut()];
-        assert!(!should_prevent_default(
+        assert_gate(
             &key_event(Key::Char('k'), ctrl_mods()),
             &shortcuts,
-            KeyDefaultPolicy::default()
-        ));
-        assert!(!should_prevent_default(
+            KeyDefaultPolicy::default(),
+            false,
+            true,
+        );
+        assert_gate(
             &key_event(Key::Char('k'), ctrl_mods()),
             &shortcuts,
-            focused()
-        ));
-        assert!(!should_prevent_default(
+            focused(),
+            false,
+            true,
+        );
+        assert_gate(
             &key_event(Key::Char('s'), ctrl_mods()),
             &[],
-            focused()
-        ));
+            focused(),
+            false,
+            true,
+        );
+        assert_gate(
+            &key_event(Key::Char('k'), Modifiers::default()),
+            &shortcuts,
+            focused(),
+            false,
+            true,
+        );
+
         for key in [
             Key::Char(' '),
             Key::Backspace,
@@ -914,45 +1059,81 @@ mod tests {
             Key::PageUp,
             Key::PageDown,
         ] {
-            assert!(
-                !should_prevent_default(
-                    &key_event(key, Modifiers::default()),
-                    &shortcuts,
-                    KeyDefaultPolicy::default()
-                ),
-                "{key:?} without focus must keep the browser default"
+            assert_gate(
+                &key_event(key, Modifiers::default()),
+                &shortcuts,
+                KeyDefaultPolicy::default(),
+                false,
+                true,
             );
         }
     }
 
     #[test]
-    fn registered_shortcuts_and_focused_navigation_prevent_default() {
-        let shortcuts = [save_shortcut()];
-        assert!(should_prevent_default(
+    fn registered_shortcuts_and_focused_navigation_prevent_and_forward() {
+        assert_gate(
             &key_event(Key::Char('s'), ctrl_mods()),
-            &shortcuts,
-            KeyDefaultPolicy::default()
-        ));
-        assert!(should_prevent_default(
-            &key_event(Key::Down, Modifiers::default()),
-            &[],
-            focused()
-        ));
-        assert!(should_prevent_default(
-            &key_event(Key::Char(' '), Modifiers::default()),
-            &[],
-            focused()
-        ));
-        assert!(should_prevent_default(
-            &key_event(Key::Tab, Modifiers::default()),
-            &[],
-            KeyDefaultPolicy::default()
-        ));
-        assert!(should_prevent_default(
-            &key_event(Key::Tab, mods_from_event(false, true, false, false)),
-            &[],
-            KeyDefaultPolicy::default()
-        ));
+            &[save_shortcut()],
+            KeyDefaultPolicy::default(),
+            true,
+            true,
+        );
+
+        for key in [
+            Key::Char(' '),
+            Key::Backspace,
+            Key::Delete,
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ] {
+            assert_gate(
+                &key_event(key, Modifiers::default()),
+                &[],
+                focused(),
+                true,
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_home_end_only_prevent_default_for_text_editing() {
+        let non_text = focused();
+        let editing = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+            ..KeyDefaultPolicy::default()
+        };
+        let ctrl_shift = mods_from_event(true, true, false, false);
+
+        for key in [Key::Home, Key::End] {
+            for modifiers in [ctrl_mods(), ctrl_shift] {
+                for event in [key_event(key, modifiers), repeat_event(key, modifiers)] {
+                    // 非文本角色没有文首/文末语义：不能吞掉浏览器滚动。
+                    assert_gate(&event, &[], non_text, false, true);
+                    // 文本编辑控件已实现该语义：阻止默认并交给下一帧处理。
+                    assert_gate(&event, &[], editing, true, true);
+                }
+            }
+        }
+
+        // 显式注册的快捷键仍优先于“未实现语义就放行”的兜底。
+        assert_gate(
+            &key_event(Key::Home, ctrl_mods()),
+            &[Shortcut::ctrl(
+                Key::Home,
+                Command::app("go-start", Json::Null),
+            )],
+            non_text,
+            true,
+            true,
+        );
     }
 
     #[test]
@@ -961,20 +1142,93 @@ mod tests {
         let first = key_event(Key::Char('s'), ctrl_mods());
         let repeat = repeat_event(Key::Char('s'), ctrl_mods());
 
-        assert!(should_prevent_default(
-            &first,
-            &shortcuts,
-            KeyDefaultPolicy::default()
-        ));
-        assert!(should_prevent_default(
-            &repeat,
-            &shortcuts,
-            KeyDefaultPolicy::default()
-        ));
+        assert_gate(&first, &shortcuts, KeyDefaultPolicy::default(), true, true);
+        assert_gate(&repeat, &shortcuts, KeyDefaultPolicy::default(), true, true);
 
         // 默认动作跟随键位注册；命令派发仍尊重 Shortcut::repeat(false)。
         assert!(shortcuts[0].matches(&first));
         assert!(!shortcuts[0].matches(&repeat));
+    }
+
+    #[test]
+    fn browser_navigation_combos_are_left_entirely_to_browser() {
+        let combos = [
+            (Key::Left, alt_mods()),
+            (Key::Right, alt_mods()),
+            (Key::PageUp, ctrl_mods()),
+            (Key::PageDown, ctrl_mods()),
+        ];
+        let policies = [
+            KeyDefaultPolicy {
+                has_focus: true,
+                ..KeyDefaultPolicy::default()
+            },
+            KeyDefaultPolicy {
+                has_focus: true,
+                text_editing: true,
+                ..KeyDefaultPolicy::default()
+            },
+        ];
+
+        for (key, modifiers) in combos {
+            for policy in policies {
+                for event in [key_event(key, modifiers), repeat_event(key, modifiers)] {
+                    assert_gate(&event, &[], policy, false, false);
+                }
+            }
+        }
+
+        // 只接管清单中的键位；Alt+其他键仍按普通按键转发。
+        assert_gate(
+            &key_event(Key::Up, alt_mods()),
+            &[],
+            KeyDefaultPolicy::default(),
+            false,
+            true,
+        );
+    }
+
+    #[test]
+    fn registered_alt_left_shortcut_overrides_browser_navigation() {
+        let shortcuts = [Shortcut::alt(
+            Key::Left,
+            Command::app("navigate-back", Json::Null),
+        )];
+
+        for event in [
+            key_event(Key::Left, alt_mods()),
+            repeat_event(Key::Left, alt_mods()),
+        ] {
+            assert_gate(&event, &shortcuts, focused(), true, true);
+        }
+    }
+
+    #[test]
+    fn tab_gate_follows_tree_consumption_for_first_and_repeat_keydown() {
+        let unconsumed = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+            tab_consumed: false,
+        };
+        let consumed = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+            tab_consumed: true,
+        };
+
+        for modifiers in [
+            Modifiers::default(),
+            mods_from_event(false, true, false, false),
+            ctrl_mods(),
+        ] {
+            for event in [
+                key_event(Key::Tab, modifiers),
+                repeat_event(Key::Tab, modifiers),
+            ] {
+                assert_gate(&event, &[], unconsumed, false, false);
+                assert_gate(&event, &[], consumed, true, true);
+            }
+        }
     }
 
     #[test]
@@ -987,6 +1241,7 @@ mod tests {
         let editing = KeyDefaultPolicy {
             has_focus: true,
             text_editing: true,
+            ..KeyDefaultPolicy::default()
         };
         for key in [
             Key::Char('a'),
@@ -998,15 +1253,9 @@ mod tests {
             Key::Backspace,
             Key::Delete,
         ] {
-            assert!(
-                !should_prevent_default(&key_event(key, ctrl_mods()), &shortcuts, editing)
-                    && !should_prevent_default(
-                        &repeat_event(key, ctrl_mods()),
-                        &shortcuts,
-                        editing
-                    ),
-                "text editing gesture {key:?} must keep its native default"
-            );
+            for event in [key_event(key, ctrl_mods()), repeat_event(key, ctrl_mods())] {
+                assert_gate(&event, &shortcuts, editing, false, true);
+            }
         }
 
         // 保存不是文本编辑手势：文本框聚焦时仍应阻止浏览器保存页面，
@@ -1015,8 +1264,21 @@ mod tests {
             key_event(Key::Char('s'), ctrl_mods()),
             repeat_event(Key::Char('s'), ctrl_mods()),
         ] {
-            assert!(should_prevent_default(&event, &[save_shortcut()], editing));
+            assert_gate(&event, &[save_shortcut()], editing, true, true);
         }
+    }
+
+    #[test]
+    fn should_prevent_default_remains_a_thin_gate_wrapper() {
+        let event = key_event(Key::Char('s'), ctrl_mods());
+        let shortcuts = [save_shortcut()];
+        let policy = focused();
+        let gate = keydown_gate(&event, &shortcuts, policy);
+
+        assert_eq!(
+            should_prevent_default(&event, &shortcuts, policy),
+            gate.prevent_default
+        );
     }
 
     // ---- should_send_keyup（释放语义）----

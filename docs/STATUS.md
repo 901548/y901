@@ -3,6 +3,36 @@
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
 - **当前快照（2026-12-11，0.14 发布候选，NON-RELEASE）**: Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**；真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；整合门禁 `gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**；`perf-gate.ps1 -Offline` **9/9 PASS**。计数证据绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，不是发布证据；不得 commit/tag/push/publish。在线快速 readiness 的 fmt、版本、semver、semver-checks、`cargo deny`、凭据与 UIA/AT-SPI 机器取证 PASS；剩余 4 个 BLOCKED（脏树、tag、crates.io 上传、Linux 干净树绑定）与 3 个 FAIL（NVDA、Safari、Win32 IME）。<!-- counts-exempt -->
+- **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: Web 键盘可用性修复：
+  `UiTree` 新增 `TabRoute { Leave, Widget, Traverse }` 与
+  `tab_route(shift, ctrl, pending_steps)`；`tab_consumed` 现为
+  `tab_route(...) != Leave` 的兼容包装。未被 `Widget` 分支接管的普通
+  Tab/Shift+Tab 在树内或非模态浮层内非边界位置 `Traverse`，到边界 `Leave`；
+  浮层内焦点只在浮层内遍历。单 `TextArea` 开启 `tab_indents` 时，`Ctrl+Tab`
+  若没有不同目标返回 `Leave`，不再键盘陷阱。
+  `UiEvent::Key` 与 `KeyRepeat` 共用同一路由；modal 只认 live/open 状态。
+  `UiTree::tab_wrap` 默认 `true`，Web `install` 调用 `set_tab_wrap(false)`，
+  边界不回绕。
+  Web 用 `pending_tab_steps` 投影同帧未派发 Tab：从倒数第二项 `save` 快速连按
+  两次，第一次 Traverse 到 `history`，第二次直接 `Leave` 到 `btn-refresh`，
+  不回绕 `user-in`。`Leave` 时先 `set_focus(None)`；Vetoed 则 `preventDefault()`
+  保持 DOM 焦点；成功才移除未派发 Tab、`canvas.focus()` 并校验 `activeElement`。
+  Web `KeydownGate { prevent_default, forward }` 对已注册快捷键“阻止并转发”、
+  文本编辑 Ctrl+A/C/V/X/Z/Y/Backspace/Delete“放行仍转发”、未注册
+  Alt+Left/Right 与 Ctrl+PageUp/PageDown“放行且不转发”；`Ctrl+Home/End` 仅在
+  文本编辑角色阻止默认。隐藏 IME input/textarea 为 `tabindex="-1"`，canvas
+  重新获焦时把焦点转交给当前代理（Mirror 优先，其次 TextArea，其次 input）。
+  `TextInput` 与 `NumberInput` 已实现 Ctrl+Home/End 文首/文末与 Shift 扩选；
+  `NumberInput` 编辑缓冲改用 `TextBuffer`，支持光标、Delete 与选区绘制。
+  真实 Chrome + NVIDIA RTX 4060 Laptop GPU WebGL2 严格 smoke（无 `-AllowSkip`）
+  exit 0，末行 `WEB SMOKE: PASS`，输出无 FAIL/SKIP 汇总。20c 实际行：
+  `[web-smoke] Tab exit target=user-in exit=btn-refresh tree-focus=cleared path=pass-in->port-in->cancel->save->history last=history repeat=port-in->cancel->save keyRepeat=+2 rapid=save->btn-refresh rapidMs=2 reenter=y901-ime-dev tab-order=user-in->pass-in nav=unprevented host-keydown+0 popstate=1`
+  本轮聚焦实测：`y901-ui --lib` **230 passed**、`y901-backend-web --lib`
+  **122 passed**、`y901-widgets --lib` **450 passed / 1 ignored**、
+  `y901-shell --lib` **26 passed**。新入口 `scripts/web-tab-exit-probe.ps1`
+  输出 `TAB_EXIT_PROBE_EXIT` / `TAB_EXIT_RESULT`；严格 `scripts/web-smoke.ps1`
+  已接入 20c，不允许 SKIP。当前仍为 `0.14.0` NON-RELEASE：未 tag、未上传
+  crates.io，本轮不改变发布判定。<!-- counts-exempt -->
 - **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: UiTree action trace 每条
   entry 新增始终存在的 `shortcut`（`null` 或
   `index` / `binding` / `repeat` / `dispatched` / `suppressedReason` / `command`）。
@@ -22,8 +52,8 @@
   20b 行：`[web-smoke] shortcut trace Ctrl+S binding=Ctrl+S dispatched=True repeat=keyRepeat suppressed=repeatDisabled command-delta=1 args-leaked=False dom-text-only=True gate=save:True,unregistered:False,repeat:True/True,paste:False`。
   该 smoke 证明事件层取消/派发与命令计数，不冒充真实 OS IME 或浏览器保存页完成。
   当前仍为 `0.14.0` NON-RELEASE：未 tag、未上传 crates.io，本轮不改变发布判定；
-  Tab 键盘出口、带修饰导航键过度拦截、文本编辑双路径、Safari 快捷键覆盖与真实 OS
-  IME 等审计后续项仍未解决。<!-- counts-exempt -->
+  文本编辑原生/框架双路径、Safari Meta/repeat 覆盖与真实 OS IME 等审计后续项
+  仍待验证。<!-- counts-exempt -->
 - **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: 软渲染直通 alpha
   source-over 在透明目标改为严格预乘合成，补齐不透明快路径、透明目标保留与
   半透明叠半透明 3 项像素回归；不透明目标热路径不变。复验 Linux 16/16 步
@@ -6320,7 +6350,7 @@ PLAN 批次 5 的最后一项。当初挂起的理由写的是"要先定 Tab 属
 |---|---|
 | **默认不接管**，要显式 `tab_indents(true)` | `Tab` 是键盘用户在大界面里移动的主要手段，组件不能随便吃掉 |
 | 插**空格**（对齐到下一个制表位），不插 `\t` | `TextBuffer` 逐字符量宽，`\t` 没有"跨到下一个制表位"的语义，插进去会画歪 |
-| **`Ctrl+Tab` 永远走焦点遍历**（框架保证，不看 `wants_tab`） | 否则开了缩进的编辑器就是**键盘陷阱**：进了文本框再也出不来 |
+| **`Ctrl+Tab` 不能被缩进吃掉**（框架保证有出口，不看 `wants_tab` 的缩进分支） | 否则开了缩进的编辑器就是**键盘陷阱**：进了文本框再也出不来；2026-12-11 起由 `tab_route` 判定，有不同目标才 `Traverse`，否则 `Leave` |
 
 第三条是本轮**框架侧**的改动（`y901-ui/src/tree.rs`）。这不是锦上添花 ——
 "组件能吃掉 Tab"和"键盘用户永远出得去"必须同时成立，否则那个能力就是无障碍缺陷。
@@ -6335,7 +6365,9 @@ PLAN 批次 5 的最后一项。当初挂起的理由写的是"要先定 Tab 属
 ### 验证
 
 `tab_indent`（4 条）：默认 Tab 切焦点且不动正文；开启后 Tab 补到制表位、Shift+Tab 只吃空格；
-制表位**按显示列**算（第 2 列按 Tab 只补 2 个；中文占 2 列同理）；**`Ctrl+Tab` 必须切走焦点**。
+制表位**按显示列**算（第 2 列按 Tab 只补 2 个；中文占 2 列同理）；**`Ctrl+Tab`
+不能被缩进吃掉**。当前语义由 `tab_route` 决定：存在不同目标时 `Traverse`，
+单 `TextArea` 这类没有其它目标的场景返回 `Leave`。
 
 变异验证：
 

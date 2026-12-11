@@ -57,6 +57,9 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
 - `TextInput` / `TextArea` 在失焦或整体替换文本时清理 IME 组合串与双击候选；
   空提交只清预编辑串，不产生伪变更事件；密码框空值仍导出 UIA ValuePattern，
   但绝不导出明文或掩码占位。
+- `NumberInput` 编辑缓冲改用 `TextBuffer`，支持光标、Delete 与选区绘制；
+  `TextInput` / `NumberInput` 补齐 Ctrl+Home/End 文首/文末与 Shift 扩选。
+  Web `keydown` 只在文本编辑角色阻止 Ctrl+Home/End 默认动作。
 - `MenuBar` 只接受左键同标题按下/抬起，切换标题先关闭旧浮层；`ContextMenu`
   与无访问动作严格校验索引。`Group` / `Status` 语义角色与主题槽位已补齐。
 
@@ -72,6 +75,26 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
 - 新增原生 Safari release 门禁：`macos-15-intel` + `safaridriver` 加载
   Workbench release，检查 ARIA、无调试导出、canvas 像素、Ctrl+K 与焦点归还；
   无 SKIP 分支，缺少会话即失败。证据 JSON 与截图由独立 checker 校验。
+- Web 键盘可用性修复：`UiTree` 新增 `TabRoute { Leave, Widget, Traverse }` 与
+  `tab_route(shift, ctrl, pending_steps)`，`tab_consumed` 改为
+  `tab_route(...) != Leave` 的兼容包装。未被 `Widget` 分支接管的普通
+  Tab/Shift+Tab 在树内非边界遍历、到边界放行浏览器；非模态浮层内只在浮层内
+  遍历；单 `TextArea` 的 `Ctrl+Tab` 无不同目标时 `Leave`，不再键盘陷阱。
+  `Key` 与 `KeyRepeat` 同路由，modal 只认 live/open 状态。`tab_wrap` 默认
+  `true`，Web 安装设 `false`，并用
+  `pending_tab_steps` 投影同帧快速 Tab：从倒数第二项 `save` 连续两次 Tab 直接离开到
+  `btn-refresh`，不回绕 `user-in`。`Leave` 先清框架焦点，Vetoed 时阻止默认并保持
+  DOM 焦点，成功才移除未派发 Tab、把焦点放回 canvas 并校验 `activeElement`。
+  Web `keydown` 仍用 `KeydownGate { prevent_default, forward }`：未注册
+  Alt+Left/Right 与 Ctrl+PageUp/PageDown 不阻止也不转发，文本编辑
+  Ctrl+A/C/V/X/Z/Y/Backspace/Delete 保留原生动作；隐藏 IME 代理为
+  `tabindex="-1"`，canvas 重新获焦时转交当前代理。验收入口：
+  `scripts/web-tab-exit-probe.ps1` 输出 `TAB_EXIT_PROBE_EXIT` /
+  `TAB_EXIT_RESULT`，严格 `scripts/web-smoke.ps1` 的 20c 不允许 SKIP。无
+  `-AllowSkip` 的严格 web-smoke 已在真实 Chrome + NVIDIA RTX 4060 Laptop GPU
+  WebGL2 上 exit 0，末行 `WEB SMOKE: PASS`；20c 覆盖 `repeat` 与快速双 Tab 投影，
+  已真实 PASS。仍为 `0.14.0` NON-RELEASE；该修复仍是候选工作树证据，不改变发布
+  判定。
 - `check-release-readiness.ps1` 现在校验 NVDA、Win32 IME 与 Safari 证据的
   provenance、哈希、PNG chunk/CRC 与语义摘要；缺字段或绑定旧工作树直接 FAIL，
   环境 SKIP 显示 BLOCKED 而不是 PASS。

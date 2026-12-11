@@ -2594,7 +2594,8 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{MouseButton, ShapedLineMetrics, TextCaret};
+    use y901_ui::tree::TabRoute;
+    use y901_ui::{MouseButton, ShapedLineMetrics, TextCaret, UiTree};
 
     /// 等宽度量：ASCII 8px、CJK 16px、行高 16px（与 TextInput 的测试口径一致）。
     struct Mono;
@@ -3058,6 +3059,22 @@ mod tests {
         ctrl_key(&mut area, Key::Home);
         assert_eq!(area.selection(), None, "Ctrl+Home 应折叠选区到文首");
         assert_eq!(area.cursor(), 0);
+    }
+
+    #[test]
+    fn ctrl_tab_escapes_a_single_tab_indenting_text_area() {
+        let mut tree = UiTree::new(Box::new(TextArea::new("editor").tab_indents(true)));
+        tree.layout(Size::new(240.0, 120.0), &Mono);
+        assert!(tree.set_focus(Some("editor".to_string())).is_ok());
+
+        // 普通 Tab 交给控件自己缩进；Ctrl+Tab 永远按焦点遍历判定。
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Widget);
+        assert_eq!(
+            tree.tab_route(false, true, 0),
+            TabRoute::Leave,
+            "单一 wants_tab 控件不能成为键盘陷阱"
+        );
+        assert_eq!(tree.tab_route(true, true, 0), TabRoute::Leave);
     }
 
     #[test]

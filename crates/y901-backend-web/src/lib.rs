@@ -18,7 +18,10 @@ use y901_runtime::render_stats::{self, BackendKind, RenderStats, StageId};
 use y901_runtime::runtime::frame_step_with_stats;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, RawEvent};
-use y901_ui::{DroppedFile, Json, Modifiers, MouseButton, Semantics, Size, UiEvent, UiTree};
+use y901_ui::tree::TabRoute;
+use y901_ui::{
+    DroppedFile, FocusError, Json, Key, Modifiers, MouseButton, Semantics, Size, UiEvent, UiTree,
+};
 
 thread_local! {
     /// 每个浏览器 runtime 的 IME/ARIA 节点所有权序号。
@@ -125,6 +128,51 @@ fn push_wheel(
         }
     }
     queue.push_back(RawEvent::Wheel { x, y, delta, mods });
+}
+
+/// Tab 真正离开 canvas 前，撤掉同一帧里尚未派发的 Tab 按键。
+///
+/// 浏览器一帧可能收到多次 keydown；前面的 Tab 已按 `Traverse` 入队，后面
+/// 一次按投影到边界后决定 `Leave`。若不清队列，树会在焦点离开后又执行前面
+/// 的遍历，把用户带回第一个控件。
+fn remove_pending_tab_keydowns(events: &mut VecDeque<RawEvent>) {
+    events.retain(|event| !matches!(event, RawEvent::KeyDown { key: Key::Tab, .. }));
+}
+
+/// 派发帧结束时清空 Tab 投影步数。
+fn reset_pending_tab_steps(steps: &Cell<i32>) {
+    steps.set(0);
+}
+
+/// 读取一次 Tab 的路由，并在 `Traverse` 时把本步投影计入 `pending`。
+///
+/// `pending` 是同一帧内已经同步判定、但尚未 dispatch 的净 Tab 步数。
+/// 同一帧连续按 Tab 时，第二次必须基于这个投影值判断是否已到边界；否则
+/// 树还停在旧焦点上，会把已到边界的那一次误判成还能继续遍历。
+fn tab_consumed_and_advance_pending(
+    tree: &UiTree,
+    shift: bool,
+    ctrl: bool,
+    pending: &Cell<i32>,
+) -> bool {
+    match tree.tab_route(shift, ctrl, pending.get()) {
+        TabRoute::Traverse => {
+            let delta = if shift { -1 } else { 1 };
+            pending.set(pending.get().saturating_add(delta));
+            true
+        }
+        TabRoute::Widget => true,
+        TabRoute::Leave => false,
+    }
+}
+
+/// `set_focus(None)` 成功才允许浏览器从 canvas 继续顺序焦点。
+///
+/// `FocusError::Vetoed`（或其他失败）表示旧控件/焦点事务拒绝了焦点清空；
+/// 此时必须保留 DOM 焦点并阻止 Tab 默认动作，否则会出现“框架仍说有焦点、
+/// 浏览器已经把焦点移走”的分裂状态。
+fn tab_exit_after_clear_focus(result: &Result<(), FocusError>) -> bool {
+    result.is_ok()
 }
 
 /// 一个 Fullscreen 异步错误槽。
@@ -826,6 +874,12 @@ pub struct WasmState {
     /// 若不在下一帧强制标脏，`frame_step` 会直接跳过渲染，恢复后的画布会一直空白。
     /// DOM 事件回调拿不到 `WasmState`，因此同样只置标志，由 `apply_pending` 消费。
     pub pending_redraw: Rc<std::cell::Cell<bool>>,
+    /// 当前帧内已投影的 Tab 步数。
+    ///
+    /// Web keydown 同步到达、下一帧才 dispatch；同一帧内多次 Tab 必须按
+    /// 尚未派发的步数继续投影，否则第二次 Tab 会按旧焦点误判为还能遍历。
+    /// `frame_step` 派发完本帧事件后清零。
+    pub pending_tab_steps: Cell<i32>,
     /// **当前画布高度**（用于 DOM 坐标→UI 坐标的越界钳制）。
     ///
     /// **为何不在回调里直接读 `canvas.height()`**：回调拿不到 `WasmState`；
@@ -936,7 +990,8 @@ pub struct WasmState {
     /// 不能从 DOM 回调直接捕获 `Rc<RefCell<WasmState>>`：安装监听器时
     /// 只有 `&mut WasmState`，而强自引用会形成环。`WasmRuntime` 在包装成
     /// `Rc` 后写入弱引用，回调每次按键时 `upgrade()`；帧正在借用状态
-    /// 时自然失败，判定退回“不阻止默认动作”，不会 panic。
+    /// 时自然失败，判定退回安全缓存：普通键不阻止默认但仍入队，Tab 则
+    /// 保守地阻止浏览器默认并留在框架内遍历，不会 panic。
     #[doc(hidden)]
     pub(crate) self_ref: Weak<RefCell<WasmState>>,
     /// `dispose()` 已执行；之后即使调用方仍持有 `WasmRuntime`，也不得再调度帧。
@@ -1221,6 +1276,7 @@ impl WasmState {
             dpr: Rc::new(std::cell::Cell::new(1.0)),
             pending_resize: Rc::new(std::cell::Cell::new(false)),
             pending_redraw: Rc::new(std::cell::Cell::new(false)),
+            pending_tab_steps: Cell::new(0),
             pending_cursor: Rc::new(std::cell::Cell::new(None)),
             ime_input: None,
             ime_textarea: None,
@@ -2149,7 +2205,7 @@ impl WasmRuntime {
     /// 把 `host` 与建好的 `tree` 装进状态，准备出帧。
     ///
     /// 这里**只做装载**：rAF 循环的调度器留到下一次提交（见 `docs/WASM.md` S1-b 拆分）。
-    pub fn install(&mut self, host: Box<dyn Host>, tree: UiTree) -> Result<(), String> {
+    pub fn install(&mut self, host: Box<dyn Host>, mut tree: UiTree) -> Result<(), String> {
         let mut state = self
             .state
             .try_borrow_mut()
@@ -2158,6 +2214,9 @@ impl WasmRuntime {
             return Err("WasmRuntime 已销毁，不能重新 install".to_string());
         }
         state.host = Some(host);
+        // Web 的 Tab 出口交给浏览器顺序焦点：树内到边界必须 `Leave`，
+        // 不能在 dispatch 时回绕到第一个控件。
+        tree.set_tab_wrap(false);
         state.tree = Some(tree);
 
         // **首次布局**：桌面在 `run_loop` 前有 `window.resize(&mut tree)`，
@@ -2353,6 +2412,7 @@ fn frame_once(
         ime_composing,
         ime_value_proxy,
         ime_proxy_kind,
+        pending_tab_steps,
         aria,
         aria_doc,
         ..
@@ -2376,6 +2436,7 @@ fn frame_once(
         ime_composing,
         ime_value_proxy,
         ime_proxy_kind,
+        pending_tab_steps,
         ..
     } = state;
     let tree = tree.as_mut().ok_or("tree 尚未安装")?;
@@ -2396,6 +2457,7 @@ fn frame_once(
     input.record_frame(&evs);
     let dt = std::time::Duration::from_millis(dt_ms.max(0.0) as u64);
     let result = frame_step_with_stats(&mut window, tree, host, &evs, dt, stats);
+    reset_pending_tab_steps(pending_tab_steps);
     let pending_applied = apply_pending_ime_edit(tree, pending_ime_edit);
     let refresh_ime = pending_applied
         || result
@@ -2452,14 +2514,34 @@ fn frame_once(
     result.map(|frame| (frame, input, backend_stats))
 }
 
-/// 同步判定一次 keydown 是否需要阻止浏览器默认动作。
+/// 同步判定一次 keydown 应阻止默认动作还是送入 UiTree。
 ///
-/// 只读取 UiTree 当前可同步获知的事实（快捷键表、焦点、文本编辑角色）。
-/// `KeyRepeat` 与首次 `Key` 使用同一键位口径；自动重复是否产生命令仍由
-/// `Shortcut::repeat` 在下一帧的 dispatch 层决定。
-fn keydown_should_prevent_default(state: &WasmState, event: &UiEvent) -> bool {
+/// 只读取 UiTree 当前可同步获知的事实（快捷键表、焦点、文本编辑角色、
+/// Tab 路由）。`KeyRepeat` 与首次 `Key` 使用同一键位口径；自动重复是否
+/// 产生命令仍由 `Shortcut::repeat` 在下一帧的 dispatch 层决定。
+///
+/// Tab 还要叠加同一帧内尚未 dispatch 的投影步数：
+/// - `Traverse`：消费并 `+1/-1`；
+/// - `Widget`：消费，但不改投影（焦点在控件内部，不移动树焦点）；
+/// - `Leave`：不消费，交给浏览器。
+///
+/// 已注册快捷键优先于 Tab 路由。先以 `tab_consumed=false` 探一次纯闸门：
+/// 若它已被快捷键（或未来新增的前置分支）接管，就不再调用 `tab_route`，
+/// 避免把一次快捷键误记成焦点遍历步数。
+fn keydown_gate_for_state(state: &WasmState, event: &UiEvent) -> keys::KeydownGate {
     let Some(tree) = state.tree.as_ref() else {
-        return false;
+        return keydown_gate_fallback(event);
+    };
+    let (is_tab, shift, ctrl) = match event {
+        UiEvent::Key {
+            key: Key::Tab,
+            modifiers,
+        }
+        | UiEvent::KeyRepeat {
+            key: Key::Tab,
+            modifiers,
+        } => (true, modifiers.shift, modifiers.ctrl),
+        _ => (false, false, false),
     };
     let focus = tree.focus();
     let text_editing = match focus.and_then(|id| tree.find(id)) {
@@ -2471,14 +2553,48 @@ fn keydown_should_prevent_default(state: &WasmState, event: &UiEvent) -> bool {
             .and_then(|id| tree.node_semantics(id))
             .is_some_and(|semantics| semantics.role == y901_ui::Role::TEXT_INPUT),
     };
-    keys::should_prevent_default(
+    let policy = keys::KeyDefaultPolicy {
+        has_focus: focus.is_some(),
+        text_editing,
+        tab_consumed: false,
+    };
+    if !is_tab {
+        return keys::keydown_gate(event, tree.shortcuts(), policy);
+    }
+
+    let before_tab = keys::keydown_gate(event, tree.shortcuts(), policy);
+    if before_tab != keys::KeydownGate::default() {
+        return before_tab;
+    }
+
+    let tab_consumed =
+        tab_consumed_and_advance_pending(tree, shift, ctrl, &state.pending_tab_steps);
+    keys::keydown_gate(
         event,
         tree.shortcuts(),
         keys::KeyDefaultPolicy {
-            has_focus: focus.is_some(),
-            text_editing,
+            tab_consumed,
+            ..policy
         },
     )
+}
+
+/// UiTree 不可用时的保守回退：普通键仍入队但不阻止默认动作；Tab 保持在
+/// 框架内遍历，避免浏览器默认动作与已入队事件各执行一次。
+fn keydown_gate_fallback(event: &UiEvent) -> keys::KeydownGate {
+    match event {
+        UiEvent::Key { key: Key::Tab, .. } | UiEvent::KeyRepeat { key: Key::Tab, .. } => {
+            keys::KeydownGate {
+                prevent_default: true,
+                forward: true,
+            }
+        }
+        UiEvent::Key { .. } | UiEvent::KeyRepeat { .. } => keys::KeydownGate {
+            prevent_default: false,
+            forward: true,
+        },
+        _ => keys::KeydownGate::default(),
+    }
 }
 
 /// **window 级统一 keydown 处理器。**
@@ -2488,6 +2604,7 @@ fn keydown_should_prevent_default(state: &WasmState, event: &UiEvent) -> bool {
 /// 单监听器挂在 `window` 上（事件必然经过），靠 `document.activeElement`
 /// 是否属于本实例、以及 `event.isComposing` 判断事件归属，具体口径见
 /// `keys::should_send_keydown`（带单测）。
+#[allow(clippy::too_many_arguments)] // 监听器参数都是需长期持有的共享句柄，拆包只会隐藏所有权。
 fn keydown_handler(
     events: Rc<RefCell<VecDeque<RawEvent>>>,
     canvas: JsValue,
@@ -2495,6 +2612,7 @@ fn keydown_handler(
     ime_textarea: Option<bindings::Element>,
     editable_owner: Option<String>,
     last_committed: Rc<RefCell<String>>,
+    suppress_canvas_refocus: Rc<Cell<bool>>,
     state: Weak<RefCell<WasmState>>,
 ) -> Closure<dyn FnMut(JsValue)> {
     Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
@@ -2563,25 +2681,95 @@ fn keydown_handler(
                 modifiers: mods,
             }
         };
-        events.borrow_mut().push_back(RawEvent::KeyDown {
-            key: k,
-            mods,
-            repeat,
-        });
         // 浏览器默认动作在 keydown 返回后立即执行，而 RawEvent 要到下一帧
         // 才 dispatch；因此这里只依据 UiTree 当前可同步读取的快捷键/焦点
         // 状态决定是否阻止。未命中快捷键且没有框架焦点的普通键必须保留
         // 页面原生行为（滚动、浏览器快捷键等）。
-        let prevent_default = state
+        let gate = state
             .upgrade()
             .and_then(|state| {
                 state
                     .try_borrow()
                     .ok()
-                    .map(|state| keydown_should_prevent_default(&state, &ui_event))
+                    .map(|state| keydown_gate_for_state(&state, &ui_event))
             })
-            .unwrap_or(false);
-        if prevent_default {
+            .unwrap_or_else(|| keydown_gate_fallback(&ui_event));
+
+        if !gate.forward {
+            if k != Key::Tab {
+                // 浏览器语义组合（Alt+Left/Right、Ctrl+PageUp/Down）不能先让
+                // 控件处理一遍，否则浏览器导航与框架动作会各执行一次。
+                return;
+            }
+
+            // 非模态 Tab 出口分两步：
+            //
+            // 1. 先清框架焦点。`set_focus(None)` 会走 `Focus(false)`，焦点守卫
+            //    仍可否决；被拒绝时不能让浏览器把 DOM 焦点移走，否则框架会停在
+            //    “旧控件仍聚焦、真实键盘焦点已离开”的分裂状态。
+            // 2. 成功清焦点后撤掉同帧尚未派发的 Tab（它们已经不该执行），再把
+            //    DOM 焦点放回 canvas。浏览器随后的默认 Tab 动作会从 canvas
+            //    **所在位置**继续顺序焦点；若从 body 末尾的隐藏代理继续，会跳到
+            //    页面最后而不是 canvas 的下一个元素。
+            let focus_cleared = state.upgrade().and_then(|state| {
+                let mut state = state.try_borrow_mut().ok()?;
+                let result = state.tree.as_mut().map(|tree| tree.set_focus(None));
+                if result.as_ref().is_some_and(Result::is_ok) {
+                    reset_pending_tab_steps(&state.pending_tab_steps);
+                }
+                result
+            });
+            match focus_cleared {
+                Some(result) if tab_exit_after_clear_focus(&result) => {
+                    remove_pending_tab_keydowns(&mut events.borrow_mut());
+                }
+                // 焦点被 veto（或任何清焦点失败）：阻止 Tab 默认动作并保持
+                // 当前 DOM 焦点，不碰 canvas。
+                Some(_) => {
+                    let ev: &bindings::Event = val.unchecked_ref();
+                    ev.prevent_default();
+                    return;
+                }
+                // 同步闸门之后状态/树突然不可借用：按旧安全回退处理，
+                // 宁可这枚 Tab 暂时留在框架内，也不要浏览器默认与队列双执行。
+                None => {
+                    events.borrow_mut().push_back(RawEvent::KeyDown {
+                        key: k,
+                        mods,
+                        repeat,
+                    });
+                    let ev: &bindings::Event = val.unchecked_ref();
+                    ev.prevent_default();
+                    return;
+                }
+            }
+
+            let canvas_node: &bindings::Element = canvas.unchecked_ref();
+            if active_is_element(canvas_node) {
+                // 已经是 canvas：不需要补 focus，也不能留下陈旧的抑制位。
+                suppress_canvas_refocus.set(false);
+            } else {
+                // 这次 `canvas.focus()` 只用于给浏览器一个顺序焦点起点；
+                // canvas focus 监听器看到抑制位后必须直接返回，不能再把焦点
+                // 抢回隐藏代理。
+                suppress_canvas_refocus.set(true);
+                canvas.focus();
+                if !active_is_element(canvas_node) {
+                    // focus 失败（例如节点被拔出或浏览器拒绝）：抑制位没有
+                    // 对应的 focus 事件来消费，必须主动清掉，避免下一次真实
+                    // 进入 canvas 时被误放行。
+                    suppress_canvas_refocus.set(false);
+                }
+            }
+            return;
+        }
+
+        events.borrow_mut().push_back(RawEvent::KeyDown {
+            key: k,
+            mods,
+            repeat,
+        });
+        if gate.prevent_default {
             let ev: &bindings::Event = val.unchecked_ref();
             ev.prevent_default();
         }
@@ -2903,6 +3091,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // wasm-bindgen 的外部类型本身就是 `JsValue` 的包装；clippy 提示这里无需 `.into()`。
     let canvas_js: JsValue = state.canvas.clone();
     let events = Rc::clone(&state.events);
+    // Tab 出口从 canvas 放行一次：keydown 里先 `canvas.focus()`，随后浏览器
+    // 的默认动作继续移动焦点；canvas focus 监听器看到这一位时不能又把焦点
+    // 抢回隐藏代理。除了 Tab 出口，任何其他 canvas 获焦都应按当前代理转交。
+    let suppress_canvas_refocus = Rc::new(Cell::new(false));
     // **IME 共享状态**（三处共用：keydown、input、composition）：
     //
     // - `composing`：正在拼音组字。组字期间的 `keydown` 与 `input` 都**不能**当成用户输入。
@@ -2971,6 +3163,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         // **一个固定 id**：事件归属同时校验实际节点身份和所有权标记，不能用 id 猜。
         element.set_attribute("id", &ime_id);
         element.set_attribute(NODE_OWNER_ATTR, &state.ime_owner_token);
+        // 隐藏代理只接受程序化焦点，不能成为页面顺序 Tab 的停靠点。否则
+        // Tab 到 canvas 时会被转给 body 末尾的代理，下一次 Tab 也从中继续，
+        // 页面顺序会被彻底打乱。
+        element.set_attribute("tabindex", "-1");
         element.set_attribute("type", "text");
         element.set_attribute("autocomplete", "off");
         element.set_attribute("autocapitalize", "off");
@@ -3010,6 +3206,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         );
         element.set_attribute("id", &state.ime_multiline_id);
         element.set_attribute(NODE_OWNER_ATTR, &state.ime_owner_token);
+        // 与单行代理相同：可被脚本聚焦，但不进入页面顺序 Tab 顺序。
+        element.set_attribute("tabindex", "-1");
         element.set_attribute("autocomplete", "off");
         element.set_attribute("autocapitalize", "off");
         element.set_attribute("spellcheck", "false");
@@ -3464,6 +3662,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             ime_textarea_element.as_ref().map(clone_element),
             editable_owner.clone(),
             Rc::clone(&last_committed),
+            Rc::clone(&suppress_canvas_refocus),
             state.self_ref.clone(),
         );
         let target: bindings::EventTarget = global_window_target();
@@ -3471,6 +3670,61 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         listeners.push(Listener {
             target,
             kind: "keydown".to_string(),
+            handler,
+        });
+    }
+
+    // ---- canvas focus：Tab 重新进入后把焦点转给隐藏 IME 代理 ----
+    //
+    // canvas 的 `tabindex="0"` 让它能重新进入页面顺序焦点。浏览器把焦点交给
+    // canvas 后，可打印字符仍必须落到当前隐藏代理的 `input` 事件上，否则用户
+    // Tab 回来虽然按方向键有反应，却打不出字。
+    {
+        let suppress_for_focus = Rc::clone(&suppress_canvas_refocus);
+        let input_for_focus = ime_input.clone();
+        let textarea_for_focus = ime_textarea.clone();
+        let proxy_kind_for_focus = Rc::clone(&state.ime_proxy_kind);
+        #[cfg(feature = "web-editable-mirror")]
+        let editable_mirror_for_focus = Rc::clone(&ime_editable_last);
+
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
+            // Tab 出口专用的同步放行：这次 canvas 获焦只是为了给浏览器一个
+            // 正确的顺序焦点起点，不能再把焦点转回代理。
+            if suppress_for_focus.replace(false) {
+                return;
+            }
+
+            let kind = proxy_kind_for_focus.get();
+            #[cfg(feature = "web-editable-mirror")]
+            if kind == crate::ime_binding::ProxyKind::Mirror {
+                if let Some(mirror) = editable_mirror_for_focus
+                    .borrow()
+                    .as_ref()
+                    .filter(|mirror| mirror.is_connected())
+                {
+                    mirror.focus();
+                    return;
+                }
+            }
+            if kind == crate::ime_binding::ProxyKind::TextArea {
+                if let Some(textarea_js) = textarea_for_focus.as_ref() {
+                    let textarea: &bindings::HtmlTextAreaElement = textarea_js.unchecked_ref();
+                    textarea.focus();
+                } else if let Some(input_js) = input_for_focus.as_ref() {
+                    let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
+                    input.focus();
+                }
+            } else if let Some(input_js) = input_for_focus.as_ref() {
+                let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
+                input.focus();
+            }
+            // 没有可用代理时保持 canvas 焦点，至少方向键/快捷键仍可用。
+        });
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        target.add_event_listener("focus", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "focus".to_string(),
             handler,
         });
     }
@@ -4792,6 +5046,258 @@ mod pointer_move_coalescing_tests {
                 RawEvent::MouseMove { x: 5.0, y: 6.0 },
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_queue_tests {
+    use super::remove_pending_tab_keydowns;
+    use std::collections::VecDeque;
+    use y901_runtime::RawEvent;
+    use y901_ui::{Key, Modifiers};
+
+    #[test]
+    fn tab_leave_removes_only_pending_tab_keydowns() {
+        let mut queue = VecDeque::from([
+            RawEvent::KeyDown {
+                key: Key::Tab,
+                mods: Modifiers::default(),
+                repeat: false,
+            },
+            RawEvent::MouseMove { x: 1.0, y: 2.0 },
+            RawEvent::KeyDown {
+                key: Key::Tab,
+                mods: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                repeat: true,
+            },
+            RawEvent::KeyDown {
+                key: Key::Enter,
+                mods: Modifiers::default(),
+                repeat: false,
+            },
+        ]);
+
+        remove_pending_tab_keydowns(&mut queue);
+
+        assert_eq!(
+            queue.into_iter().collect::<Vec<_>>(),
+            vec![
+                RawEvent::MouseMove { x: 1.0, y: 2.0 },
+                RawEvent::KeyDown {
+                    key: Key::Enter,
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tab_route_tests {
+    use super::{
+        reset_pending_tab_steps, tab_consumed_and_advance_pending, tab_exit_after_clear_focus,
+    };
+    use std::cell::Cell;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::tree::TabRoute;
+    use y901_ui::{
+        Constraints, EventCtx, EventResult, Flex, FocusError, Rect, RenderCtx, Semantics, Size,
+        TextMetrics, UiEvent, UiTree, Widget,
+    };
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &y901_ui::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &y901_ui::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct TabProbe {
+        id: &'static str,
+        wants_tab: bool,
+        veto_blur: bool,
+        rect: Rect,
+    }
+
+    impl TabProbe {
+        fn new(id: &'static str) -> Self {
+            Self {
+                id,
+                wants_tab: false,
+                veto_blur: false,
+                rect: Rect::ZERO,
+            }
+        }
+
+        fn wants_tab(mut self) -> Self {
+            self.wants_tab = true;
+            self
+        }
+
+        fn veto_blur(mut self) -> Self {
+            self.veto_blur = true;
+            self
+        }
+    }
+
+    impl Widget for TabProbe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(80.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn wants_tab(&self) -> bool {
+            self.wants_tab
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if self.veto_blur && matches!(event, UiEvent::Focus(false)) {
+                ctx.veto_focus();
+            }
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    fn tree_with(probes: Vec<TabProbe>) -> UiTree {
+        let mut root = Flex::column("root");
+        for probe in probes {
+            root = root.push(Box::new(probe));
+        }
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree
+    }
+
+    #[test]
+    fn pending_steps_advance_on_traverse_and_stop_at_edge() {
+        let mut tree = tree_with(vec![
+            TabProbe::new("first"),
+            TabProbe::new("middle"),
+            TabProbe::new("last"),
+        ]);
+        assert!(tree.set_focus(Some("first".to_string())).is_ok());
+        let pending = Cell::new(0);
+
+        assert!(tab_consumed_and_advance_pending(
+            &tree, false, false, &pending
+        ));
+        assert_eq!(pending.get(), 1, "第一次 Tab 应投影一步");
+
+        // 同一帧第二次 Tab 还没 dispatch：必须按 pending=1 继续投影。
+        assert!(tab_consumed_and_advance_pending(
+            &tree, false, false, &pending
+        ));
+        assert_eq!(pending.get(), 2, "第二次 Tab 应累加到两步");
+
+        assert!(
+            !tab_consumed_and_advance_pending(&tree, false, false, &pending),
+            "投影到最后一个之后必须 Leave"
+        );
+        assert_eq!(pending.get(), 2, "Leave 不再增加投影步数");
+
+        reset_pending_tab_steps(&pending);
+        assert_eq!(pending.get(), 0, "帧派发后投影必须清零");
+
+        assert!(tree.set_focus(Some("last".to_string())).is_ok());
+        assert!(tab_consumed_and_advance_pending(
+            &tree, true, false, &pending
+        ));
+        assert_eq!(pending.get(), -1, "Shift+Tab 应投影 -1");
+        assert!(tab_consumed_and_advance_pending(
+            &tree, true, false, &pending
+        ));
+        assert_eq!(pending.get(), -2, "第二次 Shift+Tab 继续累加 -1");
+        assert!(
+            !tab_consumed_and_advance_pending(&tree, true, false, &pending),
+            "投影到首项之后必须 Leave"
+        );
+        assert_eq!(pending.get(), -2, "Leave 不改变负向投影");
+    }
+
+    #[test]
+    fn widget_tab_is_consumed_without_advancing_projection() {
+        let mut tree = tree_with(vec![TabProbe::new("editor").wants_tab()]);
+        assert!(tree.set_focus(Some("editor".to_string())).is_ok());
+        let pending = Cell::new(0);
+
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Widget);
+        assert!(tab_consumed_and_advance_pending(
+            &tree, false, false, &pending
+        ));
+        assert_eq!(pending.get(), 0, "控件自己消费 Tab 不移动树焦点");
+    }
+
+    #[test]
+    fn ctrl_tab_single_wants_tab_widget_leaves_and_does_not_trap() {
+        let mut tree = tree_with(vec![TabProbe::new("editor").wants_tab()]);
+        assert!(tree.set_focus(Some("editor".to_string())).is_ok());
+        let pending = Cell::new(0);
+
+        assert_eq!(tree.tab_route(false, true, 0), TabRoute::Leave);
+        assert!(
+            !tab_consumed_and_advance_pending(&tree, false, true, &pending),
+            "Ctrl+Tab 必须能离开单一 wants_tab 控件"
+        );
+        assert_eq!(pending.get(), 0);
+    }
+
+    #[test]
+    fn leave_veto_keeps_focus_and_normal_clear_allows_exit() {
+        let mut vetoing = tree_with(vec![TabProbe::new("locked").veto_blur()]);
+        assert!(vetoing.set_focus(Some("locked".to_string())).is_ok());
+        let result = vetoing.set_focus(None);
+        assert_eq!(result, Err(FocusError::Vetoed));
+        assert!(
+            !tab_exit_after_clear_focus(&result),
+            "veto 后必须阻止 Tab 默认动作并保留 DOM 焦点"
+        );
+        assert_eq!(vetoing.focus(), Some("locked"));
+
+        let mut normal = tree_with(vec![TabProbe::new("unlocked")]);
+        assert!(normal.set_focus(Some("unlocked".to_string())).is_ok());
+        let result = normal.set_focus(None);
+        assert_eq!(result, Ok(()));
+        assert!(tab_exit_after_clear_focus(&result));
+        assert_eq!(normal.focus(), None);
     }
 }
 

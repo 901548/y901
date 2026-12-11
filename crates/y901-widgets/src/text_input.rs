@@ -822,6 +822,31 @@ impl TextInput {
                     }
                     return EventResult::Handled;
                 }
+                // Ctrl+Home/End：跳到缓冲文首/文末（Shift 扩展选区）。
+                // 单行的普通 Home/End 是**视觉**行首/行尾（bidi 下可能不是
+                // 逻辑首尾）；带 Ctrl 的版本按用户预期固定走文档边界。
+                Key::Home => {
+                    let target = 0;
+                    if mods.shift {
+                        let anchor = self.buffer.anchor();
+                        self.buffer.set_selection(anchor, target);
+                    } else {
+                        self.buffer.set_cursor(target);
+                    }
+                    self.caret_visible = true;
+                    return EventResult::Redraw;
+                }
+                Key::End => {
+                    let target = self.buffer.len_bytes();
+                    if mods.shift {
+                        let anchor = self.buffer.anchor();
+                        self.buffer.set_selection(anchor, target);
+                    } else {
+                        self.buffer.set_cursor(target);
+                    }
+                    self.caret_visible = true;
+                    return EventResult::Redraw;
+                }
                 _ => return EventResult::Ignored,
             }
         }
@@ -1621,6 +1646,20 @@ mod tests {
         let _ = widget.event(&mut c, &UiEvent::Focus(true));
     }
 
+    fn ctrl_key(w: &mut TextInput, ctx: &mut EventCtx, key: Key, shift: bool) {
+        w.event(
+            ctx,
+            &UiEvent::Key {
+                key,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    shift,
+                    ..Modifiers::default()
+                },
+            },
+        );
+    }
+
     #[test]
     fn ime_anchor_uses_the_scaled_line_height() {
         struct ScaledMono;
@@ -2021,6 +2060,34 @@ mod tests {
         );
         assert_eq!(w.text(), "bc中");
         assert_eq!(w.cursor(), 0);
+    }
+
+    #[test]
+    fn ctrl_home_end_jump_to_document_bounds_and_extend_selection() {
+        let mut w = TextInput::new("i").with_text("abc中");
+        mount_focused(&mut w);
+        let mut c = ctx();
+
+        ctrl_key(&mut w, &mut c, Key::Home, false);
+        assert_eq!(w.cursor(), 0, "Ctrl+Home 应到文首");
+        ctrl_key(&mut w, &mut c, Key::End, false);
+        assert_eq!(w.cursor(), 6, "Ctrl+End 应到文末");
+        assert_eq!(w.selection(), None);
+
+        ctrl_key(&mut w, &mut c, Key::Home, false);
+        ctrl_key(&mut w, &mut c, Key::End, true);
+        assert_eq!(w.selection(), Some((0, 6)), "Ctrl+Shift+End 应扩选到文末");
+        ctrl_key(&mut w, &mut c, Key::Home, true);
+        assert_eq!(
+            w.selection(),
+            None,
+            "锚点已在文首时 Ctrl+Shift+Home 折叠选区"
+        );
+
+        // 反向扩选也要生效：从文末把锚点留在文末，光标移到文首。
+        ctrl_key(&mut w, &mut c, Key::End, false);
+        ctrl_key(&mut w, &mut c, Key::Home, true);
+        assert_eq!(w.selection(), Some((0, 6)));
     }
 
     #[test]

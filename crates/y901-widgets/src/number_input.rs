@@ -13,6 +13,8 @@
 //! |---|---|
 //! | 数字 / `-` / `.` | 追加到编辑缓冲（越界字符直接忽略） |
 //! | Backspace | 删一个字符 |
+//! | ← / → | 移动编辑光标 |
+//! | Home / End / Ctrl+Home / Ctrl+End | 跳到缓冲文首/文末（Shift 扩展选区） |
 //! | ↑ / ↓ | 按 `step` 加减（`Shift` × 10） |
 //! | 滚轮 | 按 `step` 加减（正数向上；`Shift` × 10） |
 //! | Enter | 提交（解析 → 钳制 → 规范化 → 发命令） |
@@ -24,9 +26,10 @@
 //! 单独收到确认事件。命令参数均为 `{"value": f64}`。
 
 use y901_ui::widget::FlexItem;
+use y901_ui::TextBuffer;
 use y901_ui::{
-    Constraints, EventCtx, EventPhase, EventResult, InputKind, Key, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventPhase, EventResult, InputKind, Key, Pos, Rect, RenderCtx,
+    Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 数值变化 / 提交回调的统一签名。
@@ -54,7 +57,11 @@ pub struct NumberInput {
     /// 已提交值。
     value: f64,
     /// 编辑缓冲（聚焦时用它渲染；`None` = 不在编辑态）。
-    buffer: Option<String>,
+    ///
+    /// 用 [`TextBuffer`] 而不是 `String`：`Home/End` / `Ctrl+Home/End`
+    /// 需要真实的光标与 Shift 选区；数值框只接受很少的字符，但光标语义
+    /// 应与单行文本输入一致。
+    buffer: Option<TextBuffer>,
     /// 是否持有焦点。
     focused: bool,
     /// 步进值（↑↓ 的粒度）。
@@ -227,7 +234,10 @@ impl NumberInput {
         } else if self.focused {
             // 框架焦点仍在同 id 时，set_disabled(false) 的调用方通常不会
             // （也无法）再触发一次 Focus(true)；把编辑缓冲恢复到当前值。
-            self.buffer = Some(format!("{:.*}", self.decimals, self.value));
+            self.buffer = Some(TextBuffer::from_text(format!(
+                "{:.*}",
+                self.decimals, self.value
+            )));
         }
         true
     }
@@ -291,7 +301,7 @@ impl NumberInput {
     /// 展示用文本（编辑态用缓冲，否则用格式化后的值）。
     fn display_text(&self) -> String {
         match &self.buffer {
-            Some(b) => b.clone(),
+            Some(b) => b.text().to_string(),
             None => format!("{:.*}", self.decimals, self.value),
         }
     }
@@ -301,7 +311,7 @@ impl NumberInput {
         let Some(raw) = self.buffer.take() else {
             return CommitOutcome::NoBuffer;
         };
-        let trimmed = raw.trim();
+        let trimmed = raw.text().trim();
         // 空串 / 只有符号 / 只有点：视为非法输入，恢复旧值，不改数据。
         let parsed = trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
         let Some(v) = parsed else {
@@ -343,25 +353,48 @@ impl NumberInput {
         }
     }
 
-    /// 在缓冲里追加一个字符（只接受数字 / 一个点 / 前导负号）。
+    /// 当前编辑缓冲；没有时用已提交值初始化，光标落在末尾。
+    fn ensure_buffer(&mut self) -> &mut TextBuffer {
+        self.buffer.get_or_insert_with(|| {
+            TextBuffer::from_text(format!("{:.*}", self.decimals, self.value))
+        })
+    }
+
+    /// 把光标/选区移到缓冲首尾。`extend` = Shift 扩展选区。
+    fn move_document_edge(&mut self, end: bool, extend: bool) -> bool {
+        let buf = self.ensure_buffer();
+        let target = if end { buf.len_bytes() } else { 0 };
+        let before = (buf.anchor(), buf.cursor());
+        if extend {
+            let anchor = buf.anchor();
+            buf.set_selection(anchor, target);
+        } else {
+            buf.set_cursor(target);
+        }
+        before != (buf.anchor(), buf.cursor())
+    }
+
+    /// 在光标处插入字符（只接受数字 / 一个点 / 前导负号）。
     fn push_char(&mut self, ch: char) -> bool {
-        let buf = self
-            .buffer
-            .get_or_insert_with(|| format!("{:.*}", self.decimals, self.value));
+        let decimals = self.decimals;
+        let buf = self.ensure_buffer();
+        let text = buf.text().to_string();
         match ch {
-            '0'..='9' => buf.push(ch),
-            '.' if self.decimals > 0 && !buf.contains('.') => buf.push('.'),
+            '0'..='9' => buf.insert_char(ch),
+            '.' if decimals > 0 && !text.contains('.') => buf.insert_char(ch),
             // **负号**：缓冲在聚焦时会被预填成当前值（例如 "0"），若只允许"空缓冲"
             // 才能输入负号，用户永远打不出负数（`-5` 变成 `05`）。
             // 规则：缓冲为空、或只有一个 '0'、或已经全是前导零时，把负号放到最前面。
-            '-' if buf.is_empty() || buf.chars().all(|c| c == '0' || c == '-') => {
-                if let Some(rest) = buf.strip_prefix('-') {
-                    *buf = rest.to_string();
-                } else if buf.trim_start_matches('0').is_empty() {
-                    buf.insert(0, '-');
+            '-' if text.is_empty() || text.chars().all(|c| c == '0' || c == '-') => {
+                let next = if let Some(rest) = text.strip_prefix('-') {
+                    rest.to_string()
+                } else if text.trim_start_matches('0').is_empty() {
+                    format!("-{text}")
                 } else {
                     return false;
-                }
+                };
+                let end = next.len();
+                buf.replace_text(next, end, end);
             }
             _ => return false,
         }
@@ -375,6 +408,7 @@ impl NumberInput {
         // 否则应用会先收到中间值、再收到最终值。
         let base = match self.buffer.take() {
             Some(raw) => raw
+                .text()
                 .trim()
                 .parse::<f64>()
                 .ok()
@@ -507,7 +541,10 @@ impl Widget for NumberInput {
             UiEvent::Focus(true) => {
                 // 首次获焦时预填当前值；重复 Focus(true) 不能覆盖用户正在编辑的缓冲。
                 if !self.focused {
-                    self.buffer = Some(format!("{:.*}", self.decimals, self.value));
+                    self.buffer = Some(TextBuffer::from_text(format!(
+                        "{:.*}",
+                        self.decimals, self.value
+                    )));
                 }
                 self.focused = true;
                 EventResult::Ignored
@@ -536,11 +573,47 @@ impl Widget for NumberInput {
                 match key {
                     Key::Backspace => {
                         if let Some(buf) = self.buffer.as_mut() {
-                            if buf.pop().is_some() {
+                            if buf.backspace() {
                                 return EventResult::Redraw;
                             }
                         }
                         EventResult::Handled
+                    }
+                    Key::Delete => {
+                        if let Some(buf) = self.buffer.as_mut() {
+                            if buf.delete_forward() {
+                                return EventResult::Redraw;
+                            }
+                        }
+                        EventResult::Handled
+                    }
+                    Key::Left | Key::Right => {
+                        let moved = if matches!(key, Key::Left) {
+                            self.ensure_buffer().move_left(modifiers.shift)
+                        } else {
+                            self.ensure_buffer().move_right(modifiers.shift)
+                        };
+                        if moved {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
+                    }
+                    // 单行数值框的普通 Home/End 与 Ctrl+Home/End 都是
+                    // 缓冲文首/文末；Shift 扩展选区（与 TextInput/TextArea 一致）。
+                    Key::Home => {
+                        if self.move_document_edge(false, modifiers.shift) {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
+                    }
+                    Key::End => {
+                        if self.move_document_edge(true, modifiers.shift) {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
                     }
                     Key::Enter => {
                         match self.commit_buffer() {
@@ -641,10 +714,27 @@ impl Widget for NumberInput {
             (self.rect.w - pad * 2.0).max(0.0),
             self.rect.h,
         ));
-        ctx.draw_text(Pos::new(self.rect.x + pad, ty), &text, &style);
+        let origin_x = self.rect.x + pad;
+        if let Some(buffer) = self.buffer.as_ref() {
+            if let Some((start, end)) = buffer.selection() {
+                let x0 = ctx.measure_text(&text[..start], &style).w;
+                let x1 = ctx.measure_text(&text[..end], &style).w;
+                ctx.fill_rect(
+                    Rect::new(origin_x + x0, ty, (x1 - x0).max(0.0), line_h),
+                    Color::rgba(0.24, 0.45, 0.75, 0.55),
+                );
+            }
+        }
+        ctx.draw_text(Pos::new(origin_x, ty), &text, &style);
         if self.focused && !self.disabled {
-            let w = ctx.measure_text(&text, &style).w;
-            let caret_x = (self.rect.x + pad + w).min(self.rect.right() - pad);
+            let caret_byte = self
+                .buffer
+                .as_ref()
+                .map_or(text.len(), |buffer| buffer.cursor());
+            let w = ctx
+                .measure_text(&text[..caret_byte.min(text.len())], &style)
+                .w;
+            let caret_x = (origin_x + w).min(self.rect.right() - pad);
             ctx.fill_rect(Rect::new(caret_x, ty, 1.0, line_h), fg);
         }
         ctx.pop_clip();
@@ -734,6 +824,24 @@ mod tests {
         );
     }
 
+    fn ctrl_key(w: &mut NumberInput, ctx: &mut EventCtx, k: Key, shift: bool) {
+        w.event(
+            ctx,
+            &UiEvent::Key {
+                key: k,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    shift,
+                    ..Modifiers::default()
+                },
+            },
+        );
+    }
+
+    fn buf_text(w: &NumberInput) -> Option<&str> {
+        w.buffer.as_ref().map(TextBuffer::text)
+    }
+
     fn wheel(
         w: &mut NumberInput,
         ctx: &mut EventCtx,
@@ -815,6 +923,40 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_home_end_edit_buffer_edges_and_extend_selection() {
+        let mut w = NumberInput::new("n", 123.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        assert_eq!(buf_text(&w), Some("123"));
+
+        ctrl_key(&mut w, &mut ctx, Key::Home, false);
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::cursor), Some(0));
+
+        ctrl_key(&mut w, &mut ctx, Key::End, true);
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((0, 3)),
+            "Ctrl+Shift+End 应扩展选区到文末"
+        );
+
+        // 折叠选区后在文首插入，证明 Ctrl+Home 不是无响应。
+        ctrl_key(&mut w, &mut ctx, Key::Home, false);
+        w.event(&mut ctx, &UiEvent::Text("9".into()));
+        assert_eq!(buf_text(&w), Some("9123"));
+        key(&mut w, &mut ctx, Key::Enter);
+        assert_eq!(w.value(), 9123.0);
+
+        // 另一端：Ctrl+End 把光标放到文末，输入追加而不是插到中间。
+        let mut w = NumberInput::new("m", 120.0);
+        focus(&mut w, &mut ctx);
+        ctrl_key(&mut w, &mut ctx, Key::Home, false);
+        ctrl_key(&mut w, &mut ctx, Key::End, false);
+        w.event(&mut ctx, &UiEvent::Text("9".into()));
+        key(&mut w, &mut ctx, Key::Enter);
+        assert_eq!(w.value(), 1209.0);
+    }
+
+    #[test]
     fn only_valid_characters_are_accepted() {
         let mut w = NumberInput::new("n", 0.0).decimals(1);
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
@@ -824,7 +966,7 @@ mod tests {
             key(&mut w, &mut ctx, Key::Backspace);
         }
         w.event(&mut ctx, &UiEvent::Text("abc1.5.".to_string()));
-        let buf = w.buffer.clone().unwrap();
+        let buf = w.buffer.as_ref().unwrap().text();
         assert_eq!(buf, "1.5", "字母与第二个小数点被忽略");
         // 整数模式不接受小数点
         let mut int = NumberInput::new("i", 0.0);
@@ -834,7 +976,7 @@ mod tests {
             key(&mut int, &mut ctx2, Key::Backspace);
         }
         int.event(&mut ctx2, &UiEvent::Text("1.5".to_string()));
-        assert_eq!(int.buffer.clone().unwrap(), "15", "小数点为 0 时不接受点");
+        assert_eq!(buf_text(&int), Some("15"), "小数点为 0 时不接受点");
     }
 
     #[test]
@@ -915,7 +1057,7 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
         focus(&mut w, &mut ctx);
         w.event(&mut ctx, &UiEvent::Text("9".to_string()));
-        assert_eq!(w.buffer.as_deref(), Some("09"));
+        assert_eq!(buf_text(&w), Some("09"));
 
         let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
         assert_eq!(
@@ -1101,7 +1243,7 @@ mod tests {
 
         // 清空缓冲后 Enter：非法输入不能冒充有效确认。
         key(&mut w, &mut ctx, Key::Backspace);
-        assert_eq!(w.buffer.as_deref(), Some(""));
+        assert_eq!(buf_text(&w), Some(""));
         let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
         key(&mut w, &mut c, Key::Enter);
         assert_eq!(w.value(), 3.0);
@@ -1113,7 +1255,7 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
         focus(&mut w, &mut ctx);
         w.event(&mut ctx, &UiEvent::Text("9".to_string()));
-        assert_eq!(w.buffer.as_deref(), Some("39"));
+        assert_eq!(buf_text(&w), Some("39"));
         let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
         key(&mut w, &mut c, Key::Escape);
         assert_eq!(w.value(), 3.0);
@@ -1132,7 +1274,7 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
         focus(&mut w, &mut ctx);
         w.event(&mut ctx, &UiEvent::Text("9".to_string()));
-        assert_eq!(w.buffer.as_deref(), Some("09"));
+        assert_eq!(buf_text(&w), Some("09"));
 
         let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
         key(&mut w, &mut c, Key::Up);
@@ -1205,7 +1347,7 @@ mod tests {
 
         w.event(&mut ctx, &UiEvent::Focus(true));
         assert!(w.focused);
-        assert_eq!(w.buffer.as_deref(), Some("7"));
+        assert_eq!(buf_text(&w), Some("7"));
     }
 
     #[test]
@@ -1219,7 +1361,7 @@ mod tests {
         focus(&mut w, &mut ctx);
         assert!(w.focused);
         w.event(&mut ctx, &UiEvent::Text("9".to_string()));
-        assert_eq!(w.buffer.as_deref(), Some("59"));
+        assert_eq!(buf_text(&w), Some("59"));
         assert_eq!(w.display_text(), "59");
 
         assert!(w.set_disabled(true));
@@ -1252,7 +1394,7 @@ mod tests {
         // 重新启用后从已提交值开始，且不依赖同 id set_focus 重发 Focus(true)。
         assert!(w.set_disabled(false));
         assert!(w.focused, "框架焦点未移走时，重新启用后镜像仍应一致");
-        assert_eq!(w.buffer.as_deref(), Some("5"));
+        assert_eq!(buf_text(&w), Some("5"));
         assert_eq!(w.value(), 5.0);
         let mut c = EventCtx::new(None, Size::new(200.0, 100.0));
         w.event(&mut c, &UiEvent::Text("7".to_string()));

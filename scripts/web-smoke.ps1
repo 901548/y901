@@ -102,6 +102,15 @@
         KeyRepeat 明确记录 repeatDisabled 且不重复派发 save；同步断言
         DOM 行仅含文本、actionTrace JSON 无 args，并保持既有默认动作闸门
         （注册 Ctrl+S 阻止、未注册 Ctrl+K 放行、repeat 阻止、Ctrl+V 放行）。
+    20c. 打开 debug.html，从 user-in 连续 Tab 并记录语义树焦点路径：最后一项
+        再 Tab 必须离开 Y901 到 canvas 外的真实 DOM 按钮，且语义树清空焦点；
+        Shift+Tab 回到 IME 代理但不恢复旧焦点；再次 Tab 从实际树顺序首项开始，
+        第二项继续前进。从第二项起用 autoRepeat Tab 连续走到倒数第二项 save，
+        并用 hostEvents.keyRepeat 增量证明重复键确实 dispatch；再从 save 连续
+        快速发两次 Tab，断言直接离开且不回绕首项。随后发真实 Alt+Left /
+        Ctrl+PageUp，断言不被
+        preventDefault、不进入 UiTree（hostEvents.keyDown 不增），Alt+Left
+        确实触发同页 popstate。该验收失败必须是严格 smoke FAIL，不允许 SKIP。
     21. 打开 ticks.html，验证 Web rAF 循环会按统一节拍广播 `UiEvent::Tick`：
         debug.ticks / frames / uploadedFrames 在 250ms 内持续增长，有订阅者时
         tickPeriodMs=16；Spinner 与 Skeleton 的 canvas 像素 FNV 摘要必须变化。
@@ -3980,6 +3989,206 @@ try {
         $fail++
     }
 
+    # ---- 20c) Tab 离开 canvas + 修饰导航键不被吞 ----
+    Write-Output '==> debug.html（Tab 离开 canvas + 修饰导航键）'
+    try {
+        $tabExit = Invoke-CdpProbe -Name 'tab-exit' `
+            -Url "http://127.0.0.1:$port/debug.html" `
+            -UrlFragment 'debug.html' -Scale '1' -Mode 'tab-exit' -TimeoutMs 45000
+        $tabExitProblem = ''
+        $navEvents = @()
+        $tabPath = @()
+        $focusableOrder = @()
+        $autoRepeatPath = @()
+        $autoRepeatActiveIds = @()
+        if ($null -ne $tabExit -and $null -ne $tabExit.navEvents) {
+            $navEvents = @($tabExit.navEvents)
+        }
+        if ($null -ne $tabExit -and $null -ne $tabExit.tabPath) {
+            $tabPath = @($tabExit.tabPath)
+        }
+        if ($null -ne $tabExit -and $null -ne $tabExit.focusableOrder) {
+            $focusableOrder = @($tabExit.focusableOrder)
+        }
+        if ($null -ne $tabExit -and $null -ne $tabExit.autoRepeatPath) {
+            $autoRepeatPath = @($tabExit.autoRepeatPath)
+        }
+        if ($null -ne $tabExit -and $null -ne $tabExit.autoRepeatActiveIds) {
+            $autoRepeatActiveIds = @($tabExit.autoRepeatActiveIds)
+        }
+        $autoRepeatExpectedPath = @()
+        $autoRepeatStartIndex = -1
+        $saveIndex = -1
+        for ($i = 0; $i -lt $focusableOrder.Count; $i++) {
+            $focusableId = [string]$focusableOrder[$i]
+            if ($null -ne $tabExit -and
+                $focusableId -ceq [string]$tabExit.autoRepeatStartId) {
+                $autoRepeatStartIndex = $i
+            }
+            if ($focusableId -ceq 'save') { $saveIndex = $i }
+        }
+        if ($autoRepeatStartIndex -ge 0 -and $saveIndex -ge 0) {
+            for ($i = $autoRepeatStartIndex + 1; $i -le $saveIndex; $i++) {
+                $autoRepeatExpectedPath += [string]$focusableOrder[$i]
+            }
+        }
+        $altNav = $null
+        $ctrlNav = $null
+        foreach ($navEvent in $navEvents) {
+            if ($null -eq $navEvent) { continue }
+            if ([string]$navEvent.key -ceq 'ArrowLeft' -and [bool]$navEvent.altKey) {
+                $altNav = $navEvent
+            } elseif ([string]$navEvent.key -ceq 'PageUp' -and [bool]$navEvent.ctrlKey) {
+                $ctrlNav = $navEvent
+            }
+        }
+        if ($null -eq $tabExit) {
+            $tabExitProblem = 'tab-exit 探针没有返回结果'
+        } elseif ([string]$tabExit.mode -cne 'tab-exit') {
+            $tabExitProblem = "tab-exit mode 错误：$($tabExit.mode)"
+        } elseif ($tabExit.pass -isnot [bool] -or -not [bool]$tabExit.pass) {
+            $tabExitProblem = "tab-exit pass 应为 true，实际：$($tabExit.pass)"
+        } elseif ([string]::IsNullOrWhiteSpace([string]$tabExit.targetId)) {
+            $tabExitProblem = 'tab-exit 没有真实点击起点'
+        } elseif ($tabPath.Count -lt 1) {
+            $tabExitProblem = 'tab-exit tabPath 为空'
+        } elseif ([string]::IsNullOrWhiteSpace([string]$tabExit.lastInsideId)) {
+            $tabExitProblem = 'tab-exit 没有记录 lastInsideId'
+        } elseif ([string]$tabPath[$tabPath.Count - 1] -cne [string]$tabExit.lastInsideId) {
+            $tabExitProblem = ("tabPath 最后一项不是 lastInsideId：" +
+                "last=$($tabPath[$tabPath.Count - 1]) " +
+                "lastInside=$($tabExit.lastInsideId)")
+        } elseif ([string]$tabExit.lastInsideId -cne [string]$tabExit.lastFocusableId) {
+            $tabExitProblem = ("lastInsideId 不是实际最后可聚焦项：" +
+                "$($tabExit.lastInsideId) != $($tabExit.lastFocusableId)")
+        } elseif ($focusableOrder.Count -lt 1 -or
+            [string]$focusableOrder[$focusableOrder.Count - 1] -cne [string]$tabExit.lastInsideId) {
+            $tabExitProblem = ("实际可聚焦顺序最后一项与 lastInsideId 不一致：" +
+                "order=$($focusableOrder -join ',') " +
+                "lastInside=$($tabExit.lastInsideId)")
+        } elseif ([string]$tabExit.autoRepeatStartId -cne [string]$tabExit.secondId) {
+            $tabExitProblem = ("autoRepeat Tab 起点不是 secondId：" +
+                "$($tabExit.autoRepeatStartId) != $($tabExit.secondId)")
+        } elseif ([string]$tabExit.autoRepeatTargetId -cne 'save' -or
+            $saveIndex -ne ($focusableOrder.Count - 2)) {
+            $tabExitProblem = ("autoRepeat Tab 目标 save 不是实际倒数第二项：" +
+                "target=$($tabExit.autoRepeatTargetId) index=$saveIndex " +
+                "order=$($focusableOrder -join ',')")
+        } elseif ($autoRepeatExpectedPath.Count -lt 3 -or
+            ($autoRepeatPath -join ',') -ne ($autoRepeatExpectedPath -join ',')) {
+            $tabExitProblem = ("autoRepeat Tab 路径不正确：" +
+                "actual=$($autoRepeatPath -join ',') " +
+                "expected=$($autoRepeatExpectedPath -join ',')")
+        } elseif ($autoRepeatActiveIds.Count -ne $autoRepeatPath.Count -or
+            @($autoRepeatActiveIds | Where-Object {
+                [string]$_ -cne [string]$tabExit.expectedImeId
+            }).Count -ne 0) {
+            $tabExitProblem = ("autoRepeat Tab 时浏览器焦点离开 IME 代理：" +
+                "active=$($autoRepeatActiveIds -join ',')")
+        } elseif (-not (Test-Y901JsonNumber $tabExit.autoRepeatHostKeyDownDelta) -or
+            [int]$tabExit.autoRepeatHostKeyDownDelta -ne 1) {
+            $tabExitProblem = ("autoRepeat Tab 首按未进入 Host：keyDown +" +
+                "$($tabExit.autoRepeatHostKeyDownDelta)")
+        } elseif (-not (Test-Y901JsonNumber $tabExit.autoRepeatHostKeyRepeatDelta) -or
+            [int]$tabExit.autoRepeatHostKeyRepeatDelta -ne ($autoRepeatPath.Count - 1)) {
+            $tabExitProblem = ("autoRepeat Tab KeyRepeat 次数与路径不一致：" +
+                "keyRepeat=+$($tabExit.autoRepeatHostKeyRepeatDelta) " +
+                "path=$($autoRepeatPath -join ',')")
+        } elseif ([string]$tabExit.rapidStartId -cne 'save') {
+            $tabExitProblem = "快速双 Tab 起点不是 save：$($tabExit.rapidStartId)"
+        } elseif (-not (Test-Y901JsonNumber $tabExit.rapidDispatchMs)) {
+            $tabExitProblem = "快速双 Tab 没有记录派发耗时"
+        } elseif ($tabExit.rapidPass -isnot [bool] -or -not [bool]$tabExit.rapidPass) {
+            $tabExitProblem = "快速双 Tab rapidPass 应为 true，实际：$($tabExit.rapidPass)"
+        } elseif ([string]$tabExit.rapidExitActiveId -cne [string]$tabExit.exitActiveId -or
+            [string]$tabExit.rapidExpectedExitActiveId -cne [string]$tabExit.exitActiveId -or
+            [string]$tabExit.rapidExitActiveTag -cne 'BUTTON') {
+            $tabExitProblem = ("快速双 Tab 退出目标错误：" +
+                "rapid=$($tabExit.rapidExitActiveId)/$($tabExit.rapidExitActiveTag) " +
+                "expected=$($tabExit.exitActiveId)")
+        } elseif ([int]$tabExit.rapidTreeFocusedCountAfterExit -ne 0 -or
+            -not [string]::IsNullOrEmpty([string]$tabExit.rapidTreeFocusAfterExit)) {
+            $tabExitProblem = ("快速双 Tab 后语义树焦点未清空：" +
+                "focus=$($tabExit.rapidTreeFocusAfterExit) " +
+                "count=$($tabExit.rapidTreeFocusedCountAfterExit)")
+        } elseif ([string]::IsNullOrWhiteSpace([string]$tabExit.exitActiveId) -or
+            [string]$tabExit.exitActiveId -ceq [string]$tabExit.expectedImeId -or
+            [string]$tabExit.exitActiveId -ceq 'dev-canvas' -or
+            [string]$tabExit.exitActiveTag -cne 'BUTTON') {
+            $tabExitProblem = ("Tab 离开后焦点不在 canvas 外按钮：" +
+                "id=$($tabExit.exitActiveId) tag=$($tabExit.exitActiveTag)")
+        } elseif ([int]$tabExit.treeFocusedCountAfterExit -ne 0 -or
+            -not [string]::IsNullOrEmpty([string]$tabExit.treeFocusAfterExit)) {
+            $tabExitProblem = ("Tab 离开后语义树焦点未清空：" +
+                "focus=$($tabExit.treeFocusAfterExit) " +
+                "count=$($tabExit.treeFocusedCountAfterExit)")
+        } elseif ([string]$tabExit.reenterActiveId -cne [string]$tabExit.expectedImeId) {
+            $tabExitProblem = ("Shift+Tab 未回到 IME 代理：" +
+                "$($tabExit.reenterActiveId) != $($tabExit.expectedImeId)")
+        } elseif ([int]$tabExit.treeFocusedCountAfterReenter -ne 0 -or
+            -not [string]::IsNullOrEmpty([string]$tabExit.treeFocusAfterReenter)) {
+            $tabExitProblem = ("Shift+Tab 重新进入后恢复了旧树焦点：" +
+                "focus=$($tabExit.treeFocusAfterReenter) " +
+                "count=$($tabExit.treeFocusedCountAfterReenter)")
+        } elseif ([string]::IsNullOrWhiteSpace([string]$tabExit.firstId) -or
+            [string]::IsNullOrWhiteSpace([string]$tabExit.secondId) -or
+            [string]$tabExit.firstId -ceq [string]$tabExit.secondId) {
+            $tabExitProblem = ("重新进入后的 Tab 顺序无效：" +
+                "first=$($tabExit.firstId) second=$($tabExit.secondId)")
+        } elseif ([string]$tabExit.treeFocusAfterFirst -cne [string]$tabExit.firstId) {
+            $tabExitProblem = ("第一次 Tab 未进入实际树首项：" +
+                "$($tabExit.treeFocusAfterFirst) != $($tabExit.firstId)")
+        } elseif ([string]$tabExit.treeFocusAfterSecond -cne [string]$tabExit.secondId) {
+            $tabExitProblem = ("第二次 Tab 未进入实际树第二项：" +
+                "$($tabExit.treeFocusAfterSecond) != $($tabExit.secondId)")
+        } elseif ([string]$tabExit.treeFocusBeforeNav -cne [string]$tabExit.secondId) {
+            $tabExitProblem = ("修饰导航键前焦点不是树第二项：" +
+                "$($tabExit.treeFocusBeforeNav) != $($tabExit.secondId)")
+        } elseif ($navEvents.Count -ne 2 -or $null -eq $altNav -or $null -eq $ctrlNav) {
+            $tabExitProblem = ("navEvents 缺少 Alt+Left / Ctrl+PageUp：" +
+                "$($tabExit.navEvents | ConvertTo-Json -Compress)")
+        } elseif ($altNav.defaultPrevented -isnot [bool] -or
+            [bool]$altNav.defaultPrevented -or
+            $ctrlNav.defaultPrevented -isnot [bool] -or
+            [bool]$ctrlNav.defaultPrevented) {
+            $tabExitProblem = ("修饰导航键被 preventDefault：" +
+                "alt=$($altNav.defaultPrevented) ctrl=$($ctrlNav.defaultPrevented)")
+        } elseif (-not (Test-Y901JsonNumber $tabExit.hostKeyDownDelta) -or
+            [int]$tabExit.hostKeyDownDelta -ne 0) {
+            $tabExitProblem = ("修饰导航键进入了 UiTree：hostEvents.keyDown +" +
+                "$($tabExit.hostKeyDownDelta)")
+        } elseif (-not (Test-Y901JsonNumber $tabExit.popstateCount) -or
+            [int]$tabExit.popstateCount -lt 1) {
+            $tabExitProblem = ("Alt+Left 没有触发同页 popstate：" +
+                "$($tabExit.popstateCount)")
+        } elseif ([string]$tabExit.treeFocusBeforeNav -cne [string]$tabExit.treeFocusAfterNav) {
+            $tabExitProblem = ("修饰导航键改变了树焦点：" +
+                "$($tabExit.treeFocusBeforeNav) -> $($tabExit.treeFocusAfterNav)")
+        } elseif ([string]$tabExit.valueBeforeNav -cne [string]$tabExit.valueAfterNav) {
+            $tabExitProblem = ("修饰导航键改变了焦点值：" +
+                "$($tabExit.valueBeforeNav) -> $($tabExit.valueAfterNav)")
+        }
+        if ($tabExitProblem) {
+            Write-Output "[web-smoke] FAIL: $tabExitProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] Tab exit target=$($tabExit.targetId) " +
+                "exit=$($tabExit.exitActiveId) tree-focus=cleared " +
+                "path=$($tabPath -join '->') last=$($tabExit.lastInsideId) " +
+                "repeat=$($autoRepeatPath -join '->') " +
+                "keyRepeat=+$($tabExit.autoRepeatHostKeyRepeatDelta) " +
+                "rapid=$($tabExit.rapidStartId)->$($tabExit.rapidExitActiveId) " +
+                "rapidMs=$($tabExit.rapidDispatchMs) " +
+                "reenter=$($tabExit.reenterActiveId) " +
+                "tab-order=$($tabExit.firstId)->$($tabExit.secondId) " +
+                "nav=unprevented host-keydown+$($tabExit.hostKeyDownDelta) " +
+                "popstate=$($tabExit.popstateCount)")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
     # ---- 21) Web Tick 心跳：Spinner / Skeleton 持续动画与上屏 ----
     Write-Output '==> ticks.html（Web Tick 心跳与动画像素变化）'
     try {
@@ -4048,7 +4257,8 @@ $capabilities = @("渲染、HiDPI、ResizeObserver、剪贴板、真实 Ctrl+C/V
     "keyup/repeat、文件拖放、ARIA 镜像、ARIA 节点激活、" +
     "表单 required/invalid 与稳定 live region 标记、ARIA 容器/内容层拓扑恢复与委托 click 重装、" +
     "同 id IME 抢占拒绝、失败安装事务回滚、同实例重试、缓存节点恢复与焦点保留、" +
-    "焦点代理、Tab 遍历、表格 / TreeView / ListView / Tabs / ComboBox / MenuBar / " +
+    "焦点代理、Tab 遍历、Tab 出口与 Alt+Left/Ctrl+PageUp 浏览器导航放行、" +
+    "表格 / TreeView / ListView / Tabs / ComboBox / MenuBar / " +
     "ContextMenu / Dialog 键盘导航、多 canvas/runtime 隔离、非安全上下文剪贴板降级、" +
     "开发者统一调试快照 / 按需帧统计 / 语义树标签查询、Web Tick 心跳与 Spinner/Skeleton 动画")
 if (-not $fullscreenSkipReason) { $capabilities += "Fullscreen API" }
