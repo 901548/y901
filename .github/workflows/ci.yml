@@ -1,13 +1,15 @@
 name: CI
 
-# 七块门禁，任一红都不算通过：
-#   windows-gate : 完整 scripts/gate.ps1（MSRV/fmt/计数/inventory/clippy/像素哈希/
-#                  missing_docs/版本一致/doc 数字/audit）—— 与本地发布前跑的是同一份脚本
-#   linux-x11    : scripts/linux-verify.sh 八步（Xvfb 真窗口 + cfg(unix) 代码 + Linux clippy）
+# 框架仓库门禁，任一红都不算通过：
+#   windows-gate : fmt / workspace clippy / `--lib` 单测 / wasm32 源码检查 / audit
+#   linux-x11    : cfg(unix) 源码编译 + clippy + Xvfb 下的 `--lib` 单测
 #   packaging    : scripts/check-packaging.ps1（12 个 crate 逐个 `cargo package`，不发布）
 #   dependency-policy : cargo-deny 校验 deny.toml（安全公告 / 许可 / 来源 / 重复版本）
 #   semver-guard : `!` 破坏性提交必须对应 minor/major 升级（scripts/check-semver-bump.ps1）
 #   semver-checks: 公开 API 与最近 tag 的签名级兼容性（cargo-semver-checks）
+#
+# 集成测试、示例、模板与浏览器验收资产不在本仓库提交；它们的完整门禁
+# 由外部验收流水线负责，本工作流只保证框架源码自身可编译、可单测、可发布。
 #
 # 为什么 CI 要联网：本机脚本默认加 `--offline`（依赖已在缓存）；runner 是干净环境。
 # scripts/*.ps1 统一读 `Y901_ONLINE=1` / `gate.ps1 -Online` 来去掉 `--offline`。
@@ -30,7 +32,7 @@ env:
 
 jobs:
   windows-gate:
-    name: Windows gate (fmt / clippy / tests / pixel hash / doc numbers / audit)
+    name: Windows framework gate (fmt / clippy / lib tests / wasm / audit)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -47,104 +49,29 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      # web-smoke.ps1 按主 Cargo.lock 需要 0.2.129；模板 Cargo.lock 需要
-      # 0.2.130。两个版本都装，并在 gate 跑模板 smoke 时临时切换。
-      - name: Install wasm-bindgen CLI 0.2.129 (workspace)
-        uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-bindgen-cli@0.2.129
-      - name: Save wasm-bindgen 0.2.129 for workspace smoke
+      # 仓库策略：CI 只验证框架源码本身。集成测试、示例、模板与浏览器
+      # 验收资产不在本仓库提交，因此这里只跑 `--lib` 单元测试与源码检查。
+      - name: Framework format / clippy / unit tests / wasm / audit
         shell: pwsh
         run: |
-          $source = (Get-Command wasm-bindgen -ErrorAction Stop).Source
-          $version = ((& $source --version 2>&1) -join '').Trim()
-          if ($version -ne 'wasm-bindgen 0.2.129') { throw "expected wasm-bindgen 0.2.129, got '$version'" }
-          $bindgen = Join-Path $env:RUNNER_TEMP 'wasm-bindgen-0.2.129.exe'
-          Copy-Item -LiteralPath $source -Destination $bindgen -Force
-          "WASM_BINDGEN=$bindgen" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Install wasm-bindgen CLI 0.2.130 (developer template)
-        uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-bindgen-cli@0.2.130
-      - name: Save wasm-bindgen 0.2.130 for template smoke
-        shell: pwsh
-        run: |
-          $source = (Get-Command wasm-bindgen -ErrorAction Stop).Source
-          $version = ((& $source --version 2>&1) -join '').Trim()
-          if ($version -ne 'wasm-bindgen 0.2.130') { throw "expected wasm-bindgen 0.2.130, got '$version'" }
-          $bindgen = Join-Path $env:RUNNER_TEMP 'wasm-bindgen-0.2.130.exe'
-          Copy-Item -LiteralPath $source -Destination $bindgen -Force
-          "Y901_TEMPLATE_WASM_BINDGEN=$bindgen" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      # web-template-smoke.ps1 对独立模板使用 --offline；先在线填充模板的
-      # Cargo.lock 依赖，否则干净 runner 上会在门禁里假红。
-      - name: Fetch developer-template dependencies
-        shell: pwsh
-        run: cargo fetch --manifest-path templates/y901-app/Cargo.toml
-      # web-smoke.ps1 目前对主 workspace 也使用 --offline；先在 CI 的干净
-      # runner 上按 wasm target 预热依赖，避免把“没缓存”误读成 Web 回归。
-      - name: Fetch wasm dependencies for web smoke
-        shell: pwsh
-        run: cargo fetch --target wasm32-unknown-unknown
-      # -SkipGpu：GitHub 的 windows runner 是虚拟机、没有 GPU，D3D 探针会 SKIP。
-      # gate 默认不容忍 SKIP（"没跑"不能算"通过"），所以这里显式放行，并在日志里留痕。
-      # 退出码：0 = GATE OK；2 = 「通过但不可发布」（这里有 SKIP，属 CI 的预期上限）。
-      # 其它非 0 一律视为失败 —— 不能把"门禁红了"读成"环境限制"。
-      #
-      # GitHub 的 Windows runner 没有 GPU，Chrome 会回退到 SwiftShader。
-      # WebGL2 的功能路径（图集上传、上下文丢失/恢复、2D 像素对拍）仍可验证，
-      # 但这里不能冒充硬件渲染；只在 CI 显式允许软件 WebGL，本地门禁仍拒绝。
-      - name: gate.ps1
-        shell: pwsh
-        env:
-          Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL: "1"
-        run: |
-          New-Item -ItemType Directory -Force -Path target | Out-Null
-          # Write-Host 走 information stream；只用 2>&1 会把门禁输出全部丢掉，
-          # 让下面的 verdict 解析永远读到空文件。必须合并全部流。
-          ./scripts/gate.ps1 -Online -SkipGpu -WebSmoke *>&1 | Tee-Object -FilePath target/gate.log
-          $code = $LASTEXITCODE
-          if (Test-Path target/gate.log) {
-            $lines = @(
-              (Get-Content target/gate.log -Raw) -split "`r?`n" |
-                ForEach-Object { $_.Trim() } |
-                Where-Object { $_ -ne '' }
-            )
-          } else {
-            $lines = @()
-          }
-          # Git 偶尔会在结论后追加 LF/CRLF 之类的 warning；只认真正的 gate 结论行。
-          $verdicts = @($lines | Where-Object { $_ -match '^GATE (OK|NOT RELEASABLE)' })
-          $final = if ($verdicts.Count -gt 0) { $verdicts[$verdicts.Count - 1] } else { '' }
-          if ($code -eq 2 -and $final -match '^GATE NOT RELEASABLE \(SKIP GPU: [1-9][0-9]* tests\)$') {
-            Write-Host "::notice::gate: 仅 GPU SKIP，结论 $final；CI 判定成功但不可发布"
-            exit 0
-          }
-          if ($code -eq 2) {
-            Write-Host "::error::gate 不可发布且不是单一 GPU SKIP：$final"
-            exit 2
-          }
-          if ($code -eq 0 -and $final -ne 'GATE OK') {
-            Write-Host "::error::gate 成功退出但不是严格 GATE OK：$final"
-            exit 1
-          }
-          exit $code
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --lib -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --workspace --target wasm32-unknown-unknown --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # 默认门禁不启用 `shaping` feature；这里单独编译并跑 Windows 自研字形引擎
-      # 与 D3D11 shaped 布局单测，避免 "复杂文本" 只在 Linux/Web 上被验证。
-      - name: Windows shaping feature (build + unit tests + clippy)
+      # 的 `--lib` 单测，避免复杂文本路径只在 Linux/Web 上被验证。
+      - name: Windows shaping feature (build + lib tests + clippy)
         shell: pwsh
         run: |
           cargo test -p y901-backend-win32 --features shaping --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p y901-shell --features shaping --test shaped_text_label
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p y901-shell --features shaping --test text_m1_matrix
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy -p y901-backend-win32 -p y901-shell --features y901-backend-win32/shaping,y901-shell/shaping --all-targets -- -D warnings
-      - name: Developer kit template (native + wasm)
-        shell: pwsh
-        run: ./scripts/check-template.ps1 -Online -SelfTest
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-template-target-windows
+          cargo clippy -p y901-backend-win32 --features shaping --lib -- -D warnings
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
@@ -174,33 +101,23 @@ jobs:
         with:
           toolchain: "1.92.0"
           components: clippy
-          # scripts/check-template.sh also checks the browser-facing crate on
-          # the Linux runner, so the wasm target must be present here too.
+          # 保持与 Windows 框架门禁相同的 target 集合；后续增加 wasm 检查
+          # 时不需要再改 runner 安装步骤。
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: linux-verify.sh
-        run: bash scripts/linux-verify.sh
+      # 只验证框架源码与 `--lib` 单元测试；集成测试、Workbench 与模板
+      # 不在本仓库提交，由外部的完整验收流水线负责。
+      - name: Framework check + lib tests (Xvfb)
         env:
-          # 空 = 联网（CI 没有本地 cargo 缓存）
-          CARGO_FLAGS: ""
-          # GitHub 托管 runner 没有 GPU；Xvfb 下用 Mesa llvmpipe，
-          # 让 EGL/GLES3 路径仍然得到真实执行而不是 skip。
           LIBGL_ALWAYS_SOFTWARE: "1"
-      - name: Reference app workbench (Linux host)
         run: |
-          cargo test --manifest-path examples/workbench/Cargo.toml --locked
-          cargo clippy --manifest-path examples/workbench/Cargo.toml --all-targets -- -D warnings
-        env:
-          # 独立 manifest 的 target 与根 workspace 分开，避免 Windows/Linux
-          # host rlib 混写；Linux runner 同时覆盖 X11 后端下的 public-API 编译。
-          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-workbench-target
-      - name: Developer kit template (native + wasm)
-        run: bash scripts/check-template.sh
-        env:
-          # CI runners start without a cargo registry cache.
-          Y901_ONLINE: "1"
-          SELF_TEST: "1"
-          CARGO_TARGET_DIR: ${{ runner.temp }}/y901-template-target
+          set -euo pipefail
+          cargo check --workspace --lib
+          cargo clippy --workspace --lib -- -D warnings
+          xvfb-run -a -s "-screen 0 1280x800x24" cargo test --workspace --lib
+          cargo check -p y901-backend-x11 --features shaping --lib
+          cargo check -p y901-backend-x11 --features a11y --lib
+          cargo check -p y901-a11y --features unix-atspi --lib
       - name: Upload log on failure
         if: failure()
         uses: actions/upload-artifact@v7
