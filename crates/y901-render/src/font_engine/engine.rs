@@ -96,7 +96,7 @@ pub struct MyFontEngine {
     /// `char → advance（字体单位）` 的**无锁直映射缓存**。
     ///
     /// `advance(&self)` 不能写普通字段；用 `RefCell` 会让引擎变成 `!Sync`，
-    /// 属于 0.9.0 不该引入的自动 trait 变化。这里用 `AtomicU64` 打包
+    /// 属于早期 API 不该引入的自动 trait 变化。这里用 `AtomicU64` 打包
     /// `(char + 1, f32 bits)`：高 32 位为 0 表示空槽，低 32 位 `u32::MAX`
     /// 表示"该字符在主字体里没有 advance"。碰撞时覆盖，仍保持正确。
     advance_cache: [AtomicU64; ADVANCE_CACHE_SLOTS],
