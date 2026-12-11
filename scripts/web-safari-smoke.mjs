@@ -255,12 +255,12 @@ function startSafariDriver(command, port) {
 }
 
 function createWebDriver(baseUrl) {
-  async function request(method, path, body) {
+  async function request(method, path, body, requestTimeoutMs = 15000) {
     const response = await fetch(`${baseUrl}${path}`, {
       method,
       headers: body === undefined ? undefined : { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(requestTimeoutMs),
     });
     const text = await response.text();
     let parsed = null;
@@ -1239,13 +1239,19 @@ async function run() {
     server = await createStaticServer(root);
     driver = startDriver ? startSafariDriver(driverCommand, driverPort) : null;
     await waitForDriver(client, Date.now() + timeoutMs, driver);
-    const session = await client.request('POST', '/session', {
-      capabilities: {
-        alwaysMatch: {
-          browserName: 'safari',
+    // Safari cold start can legitimately take longer than an ordinary command.
+    const session = await client.request(
+      'POST',
+      '/session',
+      {
+        capabilities: {
+          alwaysMatch: {
+            browserName: 'safari',
+          },
         },
       },
-    });
+      Math.max(timeoutMs, 60000)
+    );
     sessionId = session?.sessionId ?? '';
     assert(sessionId, 'Safari WebDriver returned no sessionId');
     const browserName = String(
@@ -1285,7 +1291,12 @@ async function run() {
     }
 
     const pageUrl = new URL(pagePath, `http://127.0.0.1:${server.port}/`).href;
-    await client.request('POST', `/session/${sessionId}/url`, { url: pageUrl });
+    await client.request(
+      'POST',
+      `/session/${sessionId}/url`,
+      { url: pageUrl },
+      timeoutMs
+    );
 
     const ready = await waitFor(
       'Workbench release ready',
