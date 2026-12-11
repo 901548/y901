@@ -28,3 +28,9 @@
 # 标记文件用 LF，避免 `git diff` 把整行当变更加重噪声。
 *.log text eol=lf
 *.txt text eol=lf
+
+# GitHub Linguist：Y901 的公开 Languages 统计只反映 Rust 框架源码。
+# 脚本、Web 夹具、模板、示例、文档和证据仍完整保留在仓库中，但不参与
+# GitHub 语言百分比。以后新增的任何非 Rust 辅助文件也会自动继承该规则。
+* linguist-vendored
+*.rs -linguist-vendored
