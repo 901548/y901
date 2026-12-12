@@ -15,8 +15,11 @@
 > **45 passed**，`TextArea` 聚焦 **75 passed / 1 ignored**，`no_c_deps`
 > **1 passed**；隐藏桌面 `cargo test --workspace` **2723 passed / 0 failed /
 > 101 ignored / 275 targets**；`y901-ui` + `y901-widgets` all-targets clippy
-> `-D warnings`、fmt check、`git diff --check` PASS。本轮未 commit / tag /
-> push；0.14.0 仍为候选。
+> `-D warnings`、fmt check、`git diff --check` PASS。本轮已按“只提交框架
+> 源码/文档/工具，不提交测试与示例”整理为 3 个本地提交（`136c7da`、
+> `a598bca`、`01707d0`）；提交后隐藏桌面 `cargo test --workspace --lib`
+> **1630 passed / 0 failed / 4 ignored**、workspace lib clippy 与 wasm32
+> check PASS。未 tag / push / publish；0.14.0 仍为候选。
 >
 > **Grid Auto 轨道 min-content 压缩（2026-12-12，同一候选工作树，NON-RELEASE）**：
 > `Grid` 的 `Auto` 列在列总宽超过容器时，按各轨道的可压缩量从 max-content
