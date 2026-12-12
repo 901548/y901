@@ -290,7 +290,7 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 Windows 0.14 干净候选树测试快照（2026-12-12）为
 2713 项通过、101 项忽略（271 个测试目标）；`--include-ignored` 实测
 `include_ignored=2814`。`numbers.txt` 绑定 `HEAD=8f064ce` / `WORKTREE_DIRTY=0`。
-inventory 为 233 binaries / 2619 tests。<!-- counts-exempt -->
+inventory 为 233 binaries / 2804 tests。<!-- counts-exempt -->
 Linux 0.14 干净候选树测试快照（2026-12-12，`HEAD=7bc7b73`，`WORKTREE_DIRTY=0`；
 Xvfb + llvmpipe 直接全量 workspace 测试）为 2631 项通过、48 项忽略<!-- counts-exempt -->
 （271 个测试目标）；`real_window` 76 passed / 2 ignored。2026-12-11 已跑

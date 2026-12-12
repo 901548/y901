@@ -192,7 +192,7 @@ Win32/UIA、真实 Chrome Web smoke、Workbench release smoke、fmt/clippy、
 48 ignored / 271 targets**（`HEAD=7bc7b73`、`WORKTREE_DIRTY=0`），
 `scripts/linux-verify.sh` **16/16 步 `EXIT_0`**；`gate.ps1 -WebSmoke -Online`
 返回 **`GATE OK`**，真实 Chrome 严格 smoke 末行 **`WEB SMOKE: PASS`**
-（真实 GPU WebGL2）；inventory 为 **233 binaries / 2619 tests**，
+（真实 GPU WebGL2）；inventory 为 **233 binaries / 2804 tests**，
 `perf-gate.ps1 -Offline` **9/9 PASS**
 （[summary](evidence/performance/perf-gate-summary-2026-12-11-0.14.json)、
 [log](evidence/performance/perf-gate-2026-12-11-0.14.log)）。

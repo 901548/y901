@@ -3,7 +3,7 @@
 本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows/Linux/Web 最新快照更新于 2026-12-12：
 0.14 干净候选树（`HEAD=8f064ce`，`WORKTREE_DIRTY=0`）默认测试
 **2713 passed / 0 failed / 101 ignored / 271 targets**；包含 ignored 的完整运行
-**2814 passed / 0 failed**，inventory **233 binaries / 2619 tests**；`numbers.txt` 绑定<!-- counts-exempt -->
+**2814 passed / 0 failed**，inventory **233 binaries / 2804 tests**；`numbers.txt` 绑定<!-- counts-exempt -->
 `HEAD=8f064ce` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。
 Linux 当前工作树（干净候选树，0.14，`HEAD=7bc7b73`，`WORKTREE_DIRTY=0`，2026-12-12 Xvfb + llvmpipe 直接全量 workspace 测试）为 **2631 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 passed / 2 ignored**；`scripts/linux-verify.sh` 本轮 **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，`SKIP_COUNT=0`。真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；证据见 [linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-11.log](evidence/cross-platform/linux-verify-2026-12-11.log)、[web-smoke-2026-12-11.log](evidence/cross-platform/web-smoke-2026-12-11.log)。
