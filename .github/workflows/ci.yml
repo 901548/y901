@@ -8,8 +8,9 @@ name: CI
 #   semver-guard : `!` 破坏性提交必须对应 minor/major 升级（scripts/check-semver-bump.ps1）
 #   semver-checks: 公开 API 与最近 tag 的签名级兼容性（cargo-semver-checks）
 #
-# 集成测试、示例、模板与浏览器验收资产不在本仓库提交；它们的完整门禁
-# 由外部验收流水线负责，本工作流只保证框架源码自身可编译、可单测、可发布。
+# 集成测试、示例、模板与浏览器验收资产不进入本工作流的默认门禁；它们的
+# 完整验收由 `scripts/gate.ps1` 和手动 release 流水线负责，本工作流只保证
+# 框架源码自身可编译、可单测、可发布。
 #
 # 为什么 CI 要联网：本机脚本默认加 `--offline`（依赖已在缓存）；runner 是干净环境。
 # scripts/*.ps1 统一读 `Y901_ONLINE=1` / `gate.ps1 -Online` 来去掉 `--offline`。
@@ -29,6 +30,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # 静态守卫读取此值；改动工作流范围时必须同步改成 full，否则反向断言会失败。
+  Y901_CI_SCOPE: framework-only
 
 jobs:
   windows-gate:
@@ -49,8 +52,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      # 仓库策略：CI 只验证框架源码本身。集成测试、示例、模板与浏览器
-      # 验收资产不在本仓库提交，因此这里只跑 `--lib` 单元测试与源码检查。
+      # 仓库策略：CI 只验证框架源码本身。examples / templates / 浏览器验收
+      # 资产即使被仓库跟踪，也不进入默认门禁；这里只跑 `--lib` 单元测试与
+      # 源码检查，完整验收由 `scripts/gate.ps1` 和手动 release 流程负责。
       - name: Framework format / clippy / unit tests / wasm / audit
         shell: pwsh
         run: |
@@ -72,18 +76,6 @@ jobs:
           cargo test -p y901-backend-win32 --features shaping --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy -p y901-backend-win32 --features shaping --lib -- -D warnings
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: gate-logs
-          path: |
-            target/gate-test.log
-            target/gate.log
-            target/web-smoke.log
-            target/audit.log
-          if-no-files-found: ignore
-
   linux-x11:
     name: Linux Xvfb (X11 backend + cross-platform crates)
     runs-on: ubuntu-latest
@@ -105,8 +97,9 @@ jobs:
           # 时不需要再改 runner 安装步骤。
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      # 只验证框架源码与 `--lib` 单元测试；集成测试、Workbench 与模板
-      # 不在本仓库提交，由外部的完整验收流水线负责。
+      # 只验证框架源码与 `--lib` 单元测试；examples / templates / Workbench
+      # 与浏览器验收即使被跟踪，也不进入默认 CI，由 gate.ps1 和手动 release
+      # 流程负责。
       - name: Framework check + lib tests (Xvfb)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"

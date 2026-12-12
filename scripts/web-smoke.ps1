@@ -139,6 +139,13 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+# The smoke bundles must use the same size-oriented release profile as the
+# production web build, otherwise the budget check measures a debug-only
+# artefact instead of what users download.
+if ([string]::IsNullOrWhiteSpace($env:CARGO_PROFILE_RELEASE_OPT_LEVEL)) {
+    $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 'z'
+}
+
 # Windows PowerShell 5.1 的 ConvertFrom-Json 会把高精度小数解析成 Decimal，
 # PowerShell 7 则解析成 Double。两者都是合法 JSON 数字，不能只认其中一种。
 function Test-Y901JsonNumber {

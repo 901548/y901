@@ -19,6 +19,22 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
     }
 }
 
+$ci = Read-Text '.github/workflows/ci.yml'
+$ciScopeMatch = [regex]::Match(
+    $ci,
+    '(?m)^\s*Y901_CI_SCOPE:\s*"?([A-Za-z0-9_-]+)"?\s*$'
+)
+$ciScope = $ciScopeMatch.Groups[1].Value
+$frameworkOnlyCi = $ciScope -eq 'framework-only'
+
+function CheckIntegration([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($frameworkOnlyCi) {
+        Write-Host "[ci-static] policy-skip: $name（Y901_CI_SCOPE=framework-only；由 gate.ps1/release 流水线覆盖）"
+        return
+    }
+    Check $name $ok $detail
+}
+
 function Between([string]$text, [string]$start, [string]$end) {
     $i = $text.IndexOf($start, [System.StringComparison]::Ordinal)
     if ($i -lt 0) { return '' }
@@ -27,7 +43,6 @@ function Between([string]$text, [string]$start, [string]$end) {
     return $text.Substring($i, $j - $i)
 }
 
-$ci = Read-Text '.github/workflows/ci.yml'
 $windowsGate = Between $ci '  windows-gate:' '  linux-x11:'
 $linuxX11 = Between $ci '  linux-x11:' '  packaging:'
 $packaging = Between $ci '  packaging:' '  dependency-policy:'
@@ -43,40 +58,62 @@ $zeroC = Between $ci '- name: zero-C guard' '- name:'
 $wasmJobStart = $ci.IndexOf('  wasm-shaping-bundle:', [System.StringComparison]::Ordinal)
 $wasmJob = if ($wasmJobStart -ge 0) { $ci.Substring($wasmJobStart) } else { '' }
 
-Check 'windows gate runs strict Web smoke' ($windowsGate -match '-WebSmoke')
-Check 'windows gate keeps -SkipGpu' ($windowsGate -match '-SkipGpu')
-Check 'windows gate allows software WebGL only for the no-GPU runner' (
+Check 'CI declares an explicit scope' ($ciScope -eq 'framework-only' -or $ciScope -eq 'full')
+Check 'CI declares the framework-only gate policy' $frameworkOnlyCi
+CheckIntegration 'windows gate runs strict Web smoke' ($windowsGate -match '-WebSmoke')
+CheckIntegration 'windows gate keeps -SkipGpu' ($windowsGate -match '-SkipGpu')
+CheckIntegration 'windows gate allows software WebGL only for the no-GPU runner' (
     $windowsGate -match 'Y901_WEB_SMOKE_ALLOW_SOFTWARE_WEBGL:\s*"?1"?'
 )
-Check 'windows gate accepts only GPU/software-WebGL non-release reasons' (
+CheckIntegration 'windows gate accepts only GPU/software-WebGL non-release reasons' (
     $windowsGate -match 'SKIP GPU: \[1-9\]\[0-9\]\* tests' -and
     $windowsGate -match 'SOFTWARE WEBGL: Web smoke non-release' -and
     $windowsGate -match 'CI 判定成功但不可发布'
 )
-Check 'windows gate ignores non-verdict trailer lines' (
+CheckIntegration 'windows gate ignores non-verdict trailer lines' (
     $windowsGate -match '\$verdicts = @\(' -and
     $windowsGate -match '\^GATE \(OK\|NOT RELEASABLE\)'
 )
-Check 'windows gate captures the Write-Host information stream' (
+CheckIntegration 'windows gate captures the Write-Host information stream' (
     $windowsGate -match '\*>&1\s*\|\s*Tee-Object'
 )
-Check 'windows gate installs workspace wasm-bindgen 0.2.129' ($windowsGate -match 'wasm-bindgen-cli@0\.2\.129')
-Check 'windows gate installs template wasm-bindgen 0.2.130' ($windowsGate -match 'wasm-bindgen-cli@0\.2\.130')
-Check 'windows gate exports WASM_BINDGEN for web-smoke' ($windowsGate -match 'WASM_BINDGEN=')
-Check 'windows gate exports template WASM_BINDGEN' ($windowsGate -match 'Y901_TEMPLATE_WASM_BINDGEN=')
-Check 'windows gate uploads the full Web smoke log' ($windowsGate -match 'target/web-smoke\.log')
-Check 'windows gate uploads the Workbench release smoke log' (
+CheckIntegration 'windows gate installs workspace wasm-bindgen 0.2.129' ($windowsGate -match 'wasm-bindgen-cli@0\.2\.129')
+CheckIntegration 'windows gate installs template wasm-bindgen 0.2.130' ($windowsGate -match 'wasm-bindgen-cli@0\.2\.130')
+CheckIntegration 'windows gate exports WASM_BINDGEN for web-smoke' ($windowsGate -match 'WASM_BINDGEN=')
+CheckIntegration 'windows gate exports template WASM_BINDGEN' ($windowsGate -match 'Y901_TEMPLATE_WASM_BINDGEN=')
+CheckIntegration 'windows gate uploads the full Web smoke log' (
+    $windowsGate -match 'target/web-smoke\.log' -and
+    $windowsGate -match '-WebSmoke'
+)
+CheckIntegration 'windows gate uploads the Workbench release smoke log' (
     $windowsGate -match 'target/workbench-web-release-smoke\.log'
 )
-Check 'windows gate verifies both wasm-bindgen versions' (
+CheckIntegration 'windows gate verifies both wasm-bindgen versions' (
     $windowsGate -match 'expected wasm-bindgen 0\.2\.129' -and
     $windowsGate -match 'expected wasm-bindgen 0\.2\.130'
 )
-Check 'windows gate fetches developer-template dependencies' ($windowsGate -match 'cargo fetch --manifest-path templates/y901-app/Cargo\.toml')
-Check 'windows gate fetches wasm dependencies' (
+CheckIntegration 'windows gate fetches developer-template dependencies' ($windowsGate -match 'cargo fetch --manifest-path templates/y901-app/Cargo\.toml')
+CheckIntegration 'windows gate fetches wasm dependencies' (
     $windowsGate -match 'cargo fetch --target wasm32-unknown-unknown' -and
     $windowsGate -notmatch 'cargo fetch --workspace'
 )
+if ($frameworkOnlyCi) {
+    Check 'framework-only CI does not invoke the full gate' (
+        $windowsGate -notmatch '(?m)^\s*\./scripts/gate\.ps1'
+    )
+    Check 'framework-only CI has no Web smoke step or artifact' (
+        $ci -notmatch '(?i)-WebSmoke|web-smoke\.ps1|target/web-smoke\.log'
+    )
+    Check 'framework-only CI has no Workbench release step' (
+        $ci -notmatch '(?i)workbench-web-(?:build|smoke)\.ps1'
+    )
+    Check 'framework-only CI has no template wasm-bindgen' (
+        $ci -notmatch 'wasm-bindgen-cli@0\.2\.130'
+    )
+    Check 'framework-only packaging job has no consumer smoke' (
+        $packaging -notmatch 'check-consumer\.ps1'
+    )
+}
 Check 'linux gate installs CJK fonts' ($linuxX11 -match 'fonts-noto-cjk')
 Check 'linux gate installs EGL/GLES software runtime' (
     $linuxX11 -match 'libegl1' -and
@@ -85,10 +122,20 @@ Check 'linux gate installs EGL/GLES software runtime' (
 )
 Check 'linux gate forces llvmpipe for the no-GPU runner' ($linuxX11 -match 'LIBGL_ALWAYS_SOFTWARE:\s*"1"')
 Check 'shaping job installs CJK fonts' ($textShaping -match 'fonts-noto-cjk')
-Check 'packaging job compiles a separate path consumer' (
+CheckIntegration 'packaging job compiles a separate path consumer' (
     $packaging -match 'check-consumer\.ps1' -and
     $packaging -match '-PathRoot' -and
     $packaging -match '-WorkDir'
+)
+$consumerWorkflow = Read-Text '.github/workflows/consumer.yml'
+Check 'consumer workflow compiles a published crate' (
+    $consumerWorkflow -match 'check-consumer\.ps1' -and
+    $consumerWorkflow -notmatch '(?i)-PathRoot' -and
+    $consumerWorkflow -notmatch '(?i)-Offline' -and
+    $consumerWorkflow -match 'workflow_dispatch:' -and
+    $consumerWorkflow -match 'schedule:' -and
+    $consumerWorkflow -match 'windows-latest' -and
+    $consumerWorkflow -match 'ubuntu-latest'
 )
 Check 'packaging verifies packaged tarballs instead of --no-verify' (
     $packagingArgsLine -ne '' -and
@@ -130,16 +177,16 @@ Check 'CI builds default/a11y/shaping/webgl in one wasm snapshot' (
 Check 'CI independently re-checks all four release bundle budgets' (
     $wasmJob -match 'check-wasm-budgets\.ps1 -RequiredBundle [^\r\n]*default,a11y,shaping,webgl'
 )
-Check 'CI builds the Workbench release Web bundle' (
+CheckIntegration 'CI builds the Workbench release Web bundle' (
     $wasmJob -match 'workbench-web-build\.ps1\s+-Online'
 )
-Check 'CI installs the Workbench wasm-bindgen 0.2.130' (
+CheckIntegration 'CI installs the Workbench wasm-bindgen 0.2.130' (
     $wasmJob -match 'wasm-bindgen-cli@0\.2\.130'
 )
-Check 'CI independently re-checks the Workbench release budget' (
+CheckIntegration 'CI independently re-checks the Workbench release budget' (
     $wasmJob -match 'check-wasm-budgets\.ps1 -RequiredBundle workbench'
 )
-Check 'CI runs Workbench release Web smoke without rebuilding' (
+CheckIntegration 'CI runs Workbench release Web smoke without rebuilding' (
     $wasmJob -match 'workbench-web-smoke\.ps1 -Profile release -SkipBuild'
 )
 Check 'Workbench Web build resolves the independent Cargo.lock' (
@@ -386,8 +433,10 @@ Check 'gate requires Workbench release profile/PASS markers' (
 )
 Check 'gate checks git diff exit code' ($gate -match 'git diff --name-only HEAD[\s\S]{0,240}\$LASTEXITCODE[\s\S]{0,240}Fail')
 Check 'gate switches wasm-bindgen for template smoke' ($gate -match 'Y901_TEMPLATE_WASM_BINDGEN')
-Check 'CI and gate share the environment-only exit-2 contract' (
-    $gate.Contains('(?:; SOFTWARE WEBGL: Web smoke non-release)?') -and
+Check 'gate keeps the environment-only exit-2 contract' (
+    $gate.Contains('(?:; SOFTWARE WEBGL: Web smoke non-release)?')
+)
+CheckIntegration 'CI and gate share the environment-only exit-2 contract' (
     $windowsGate.Contains('(?:; SOFTWARE WEBGL: Web smoke non-release)?')
 )
 Check 'gate preserves the full Web smoke output' (

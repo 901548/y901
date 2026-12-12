@@ -2824,6 +2824,13 @@ async function runTextAreaMode(send) {
   const id = 'note-in';
   const multilineId = 'y901-ime-multiline';
   const replacement = '替换\n完成';
+  // Chrome 的调试目标在导航开始时就已存在，此时 document.body 可能尚未解析。
+  // 页面在 wasm 初始化完成后才改标题，先等这个信号再插入 CDP 对照节点。
+  await waitForTitle(
+    send,
+    'Y901 textarea ready',
+    '等待 TextArea 页面初始化'
+  );
   const cdpInsertControl = await probeCdpTextareaInsert(send, replacement);
   const { input, focusedTree, click } = await focusNode(send, id);
   const initial = await waitForTextArea(

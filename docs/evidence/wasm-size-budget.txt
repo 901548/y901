@@ -15,7 +15,10 @@ baseline=489759
 # 2026-12-07 M1：release bindgen 统一去掉 wasm name/producers 段（dev 保留 name）；
 # release 重建 WebGL 实测 1,306,673 B -> 1,133,002 B（回收 173,671 B）。
 # 同轮默认 pkg 重建 1,213,275 B -> 1,058,993 B（回收 154,282 B）；a11y/shaping 待重建。
-# WebGL 预算按计划降到 1,245,184 B，保留 112,182 B headroom。
+# 2026-12-12：wasm release 默认 opt-level=z（显式环境变量仍可覆盖），实测
+# default=1,010,395；a11y=1,175,332；shaping=1,550,394；webgl=1,065,999。
+# 四包均通过独立 bundle 预算；WebGL 从 opt-level=3 的 1,309,731 B 回收 243,732 B。
+# WebGL 预算 1,245,184 B；当前 1,065,999 B，保留 179,185 B headroom。
 bundle_budget_default=1310720
 bundle_budget_a11y=1572864
 bundle_budget_shaping=2097152
@@ -24,7 +27,7 @@ bundle_budget_webgl=1245184
 # www/pkg* 的默认应用预算。2026-12-09 在 rustc 1.92.0 下实测
 # examples/workbench/web/pkg-release/y901_workbench_bg.wasm = 1,413,367 B
 # 2026-12-10 当前构建复测：
-# examples/workbench/web/pkg-release/y901_workbench_bg.wasm = 1,413,644 B
-# （release + a11y，bindgen 去掉 name/producers 段）。预算 1,835,008 B
-# 保留约 29.8% headroom，和默认/a11y 主包的正常增长余量同量级。
+# examples/workbench/web/pkg-release/y901_workbench_bg.wasm = 1,405,074 B
+# （release + a11y，bindgen 去掉 name/producers 段）。预算 1,835,008 B，
+# 保留 429,934 B（约 23.4%）headroom。
 bundle_budget_workbench=1835008

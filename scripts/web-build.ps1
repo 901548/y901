@@ -50,6 +50,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+# Browser bundles compete on download size, not native release throughput.
+# Keep native release at its default optimization while making every wasm
+# release build size-oriented. An explicit caller override still wins.
+if ([string]::IsNullOrWhiteSpace($env:CARGO_PROFILE_RELEASE_OPT_LEVEL)) {
+    $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 'z'
+}
+
 $cargoOffline = if ($Online -or $env:Y901_ONLINE -eq '1') { @() } else { @('--offline') }
 $cargoTargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
     Join-Path $root 'target'

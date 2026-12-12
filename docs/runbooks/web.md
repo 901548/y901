@@ -102,9 +102,9 @@ pwsh -NoProfile -File scripts/workbench-web-build.ps1
 release + `a11y` 到 `examples/workbench/web/pkg-release`，去掉 name/producers
 段后检查 `bundle_budget_workbench`（当前实测 **1,405,074 / 1,835,008 B**，
 renderer/event/tree/debug/clipboard/text probe 在 release JS/WASM 中均不存在）。
-CI 的 `wasm-shaping-bundle` job 会构建并独立复查；`gate.ps1 -ReleaseEvidence`
-也会执行同一路径。它和 `scripts/workbench-web-smoke.ps1` 的 debug 4.6 MB 产物
-是两条不同口径。
+`gate.ps1 -ReleaseEvidence` 会执行同一路径；默认框架 CI 的
+`wasm-shaping-bundle` 不包含 Workbench。它和
+`scripts/workbench-web-smoke.ps1` 的 debug 4.6 MB 产物是两条不同口径。
 
 release 包的真实浏览器交互验收直接复用该产物：
 
@@ -114,8 +114,9 @@ pwsh -NoProfile -File scripts/workbench-web-smoke.ps1 -Profile release -SkipBuil
 
 它从 `index.html?profile=release` 加载 `web/pkg-release`，通过真实 ARIA DOM /
 canvas / Ctrl+K 验证首帧、命令面板和焦点归还；不调用语义树、debug snapshot 或
-renderer 探针，并要求 devtools 导出与页面调试桥都不存在。CI 的
-`wasm-shaping-bundle` job 在独立预算复查后执行这一步。证据
+renderer 探针，并要求 devtools 导出与页面调试桥都不存在。
+`gate.ps1 -WebSmoke -ReleaseEvidence` 在独立预算复查后执行这一步；默认框架
+CI 不包含 Workbench。证据
 [workbench-web-release-smoke-2026-12-10.log](../evidence/cross-platform/workbench-web-release-smoke-2026-12-10.log)。
 
 本地发布门禁同时覆盖该步骤：
