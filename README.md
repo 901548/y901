@@ -7,8 +7,10 @@
 
 A pure-Rust, zero-C cross-platform **general-purpose GUI framework** with its own
 Win32/D3D11, X11/EGL-GLES3 and Web/WebGL2 backends. It uses retained-mode widgets and a
-**monospace cell text model** (`0.5em × 1em`); terminal-style tools are one use
-case, not the framework's identity or default dependency surface.
+backend-neutral text pipeline: the compatibility `CellGridEngine` keeps the
+`0.5em × 1em` contract for terminal-style tools, while `ProportionalEngine` produces
+shaped, bidi-aware line boxes when the optional `shaping` feature is enabled. Terminal
+support is one use case, not the framework's identity or default dependency surface.
 
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
@@ -127,30 +129,40 @@ cargo run -p y901-shell --features shaping --example text_i18n  # Arabic/Hebrew/
 
 ## Known limitations
 
-- **International text: shaped widget paths are partially usable, opt-in.** The default
-  build keeps the original cell pipeline — one cmap glyph per character, laid out on the
-  monospace cell grid. The `shaping` feature (off by default; use
+- **International text: true shaping is opt-in.** `TextLabel`, `Button`, `TextInput` and
+  `TextArea` consume the `TextLayoutEngine` line-box contract; `Table` and `TreeView`
+  use shaped advances and directional drawing for their single-line cells/rows;
+  `RichText` keeps its span-aware pipeline but uses paragraph-level bidi without
+  re-parsing each wrapped line. No migrated widget assumes a fixed cell for text
+  geometry. Without the `shaping` feature, the built-in backends still report cell
+  advances (`0.5em × 1em`, `NSimSun` by default), so line boxes stay compatible but
+  text remains monospaced. The
+  `shaping` feature (off by default; use
   `y901 = { version = "0.14.0", features = ["shaping"] }`) adds a rustybuzz shaping pass,
   Unicode bidi (P2/P3 direction + visual reordering), grapheme-cluster segmentation and a
   platform fallback font chain (Windows: Segoe UI/Tahoma/YaHei/SimSun/Nirmala; Linux:
   DejaVu/Noto). `SoftBackend` / `GpuCanvas` shaped drawing and measurement, plus
   `TextInput` / `TextArea` caret, selection, hit-testing and `TextArea` soft wrapping,
-  now consume the same shaped layout; Windows soft and D3D11 paths share it, while
+  consume the same shaped layout; Windows soft and D3D11 paths share it, while
   `Y901_FONT=legacy` explicitly falls back to DirectWrite. Whole-cluster font-face
   selection, simplified CJK kinsoku and emoji ZWJ handling are tested. Still **not**
   implemented: hyphenation, justification, exhaustive script-by-script typographic
   validation, and color glyph painting beyond a monochrome alpha silhouette (COLR/CPAL
-  and SVG layers are not expanded). CJK renders because Han/Kana/Hangul mostly fit the "one wide glyph per
-  two cells" contract — that is not full complex-text support.
+  and SVG layers are not expanded). CJK participates through the fallback chain with
+  real glyph advances when shaping is enabled; this is still not a claim of exhaustive
+  complex-text support.
 - **Accessibility: semantics tree + AccessKit bridge.** `Widget::semantics` exposes roles,
   labels, values, actions and state; the optional `y901-a11y` crate (facade feature `a11y`)
   maps that to AccessKit, with Windows UIA and Linux AT-SPI adapters behind features.
   Windows native UIA has been exercised with real NVDA and captured speech; Linux AT-SPI
   and the Web ARIA mirror have automated tree/keyboard coverage, but real screen-reader
   acceptance on Linux and Web is still pending.
-- **Monospace-only text model.** `cell_metrics_for` always derives cells at
-  `0.5em × 1em`; the default font is `NSimSun`. `FontConfig::modern()` switches to
-  `Microsoft YaHei UI`, but proportional fonts are visual experiments only.
+- **Proportional typography is not the default yet.** `cell_metrics_for` still derives
+  `0.5em × 1em` cells for the compatibility pipeline, and the default font remains
+  `NSimSun`. `FontConfig::modern()` selects `Microsoft YaHei UI`, but callers must also
+  enable `shaping` to get proportional advances, bidi and grapheme-correct caret
+  movement. The contract, cache rules and current gaps are documented in
+  [docs/TEXT_PIPELINE.md](https://github.com/901548/y901/blob/main/docs/TEXT_PIPELINE.md).
 - **macOS and Wayland are out of scope.** Wayland users run through XWayland.
 - **Browser backend (Tier 3).** Multiple canvases/runtimes per page (`create_runtime_on`),
   persistent framebuffer with dirty-rectangle clear/repaint and `putImageData`
@@ -240,6 +252,7 @@ It is also the maintained home for terminal support; there is no separate
 - [docs/PLAN_0.14.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) — active 0.14 plan: developer tools, real-device validation, Web release gate
 - [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) — completed 0.13 plan (archive)
 - [docs/COMPONENT_CATALOG.md](https://github.com/901548/y901/blob/main/docs/COMPONENT_CATALOG.md) — widget catalog, examples and feature matrix
+- [docs/TEXT_PIPELINE.md](https://github.com/901548/y901/blob/main/docs/TEXT_PIPELINE.md) — line-box contract, shaping, caching, cluster mapping and cross-backend rules
 - [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md) — app patterns: timers, status bars, accordions and invalidation
 - [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) — 0.13 → 0.14 migration (development tree, unreleased)
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) — 0.12 → 0.13 migration

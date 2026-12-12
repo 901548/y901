@@ -9,8 +9,10 @@
 [历史 ROADMAP](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)
 
 纯 Rust、零 C 依赖的跨平台**通用 GUI 框架**，自带 Win32/D3D11、X11/EGL-GLES3 与
-Web/WebGL2 后端。它采用 retained-mode 控件与**等宽 cell 文本模型**（`0.5em × 1em`）；终端类
-工具只是使用场景之一，不是框架身份，也不在默认依赖图里。
+Web/WebGL2 后端。它采用 retained-mode 控件与**后端无关的文本管线**：兼容策略
+`CellGridEngine` 为终端类工具保留 `0.5em × 1em` 单元格契约，可选的 `shaping`
+feature 则用 `ProportionalEngine` 产出经 shaping、bidi 重排的行盒。终端能力只是
+使用场景之一，不是框架身份，也不在默认依赖图里。
 
 ## 安装：只需要一个 crate
 
@@ -145,8 +147,12 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ## 已知限制
 
-- **国际文字：shaped 控件路径部分可用，需显式开启**。默认构建仍是原来的 cell 管线
-  （逐字符查 cmap 字形 + 等宽格排布）。`shaping` feature（默认关；门面写
+- **国际文字：真正的 shaping 仍需显式开启**。`TextLabel`、`Button`、`TextInput`
+  与 `TextArea` 消费 `TextLayoutEngine` 行盒契约；`Table` 与 `TreeView` 的单行
+  单元格/行使用 shaped 推进与方向化绘制；`RichText` 保留跨样式 span 管线，但
+  改用段落级 bidi，不再对每条折行重新解析。已迁移控件都不再假设固定单元格。
+  未启用 `shaping` 时，内置后端仍报告 cell advance（默认 `0.5em × 1em`、`NSimSun`），
+  因此行盒兼容但文字仍是等宽排布。`shaping` feature（默认关；门面写
   `y901 = { version = "0.14.0", features = ["shaping"] }`）才加入 rustybuzz shaping、
   Unicode 双向文本（P2/P3 方向判定 + 视觉重排）、字素簇切分与平台回退字体链
   （Windows：Segoe UI/Tahoma/YaHei/SimSun/Nirmala；Linux：DejaVu/Noto 等）。
@@ -155,9 +161,8 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
   软路径与 D3D11 路径共用该布局，`Y901_FONT=legacy` 才显式回退 DirectWrite。
   整簇字体面选择、简化 CJK 避头尾与 emoji ZWJ 处理均已有测试。CBDT/sbix 等内嵌
   位图可回退为单色 alpha 剪影，但尚不还原彩色；COLR/CPAL 与 SVG 彩色层未展开。
-  **仍未做**：连字符断词、两端对齐，以及逐语言穷尽的排版校验。
-  CJK 能正常显示，是因为汉字/假名/谚文大多能落进“整字 2 格、宽 1 em”的等宽格契约，
-  **不代表已支持完整复杂排版**。
+  **仍未做**：连字符断词、两端对齐，以及逐语言穷尽的排版校验。启用 shaping 后
+  CJK 走平台回退链与真实字形 advance，但这仍不是“完整复杂排版已验证”的声明。
 - **无障碍：语义树 + AccessKit / ARIA 桥**。`Widget::semantics` 已是完整语义模型，另有可选的 `y901-a11y` crate（facade 的 `a11y` feature）把它映射成 AccessKit；Windows UIA / Linux AT-SPI 已接到原生后端，Web 则用隐藏 ARIA 镜像。Windows 原生侧已用真实 NVDA 2026.2 做过“UIA 动作 + 默认扬声器回环 + Whisper ASR”验收（标题、按钮、状态行、复选框、开关、滑杆方向键、数值框、文本框、组合框、表格、树与 Tab 顺序）；静态列表的浏览模式逐项朗读、初始 assertive 告警时序与人耳主观听感仍未声称。Web 已在真实 Chrome AXTree 中验证镜像节点、稳定 DOM id、`aria-activedescendant`、IME 焦点代理、Tab/Shift+Tab 遍历，以及表格 / TreeView / ListView / Tabs / ComboBox / MenuBar 的方向键、Enter 提交与活动项摘要。**尚未做**：Web 真人读屏器验收；Web 的完整角色替换与可编辑镜像。
 - **macOS 与 Wayland 后端未实现**；Wayland 用户走 XWayland。
 - **Web 后端是 Tier 3**：同页可挂多个 canvas/runtime（`create_runtime_on`），两级缓存 +
@@ -200,9 +205,11 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
   但**仍未做真人浏览器读屏器验收、完整角色替换与可编辑镜像**。默认门面与可选的
   `y901-extras` 都能构建 `wasm32`；`TerminalWidget` 可用，但 `attach_shell`
   会返回错误 —— 浏览器里没有进程可 fork。
-- **文本模型要求等宽字体**：`cell_metrics_for` 固定按 `0.5em × 1em` 出 cell。
-  默认字体 `NSimSun`（等宽、中英文齐全）。`FontConfig::modern()` 可切到
-  `Microsoft YaHei UI`，但**只建议做视觉试验**——比例字体按固定步进排布会字距不均。
+- **比例排版尚未成为默认路径**：`cell_metrics_for` 仍为兼容管线固定按
+  `0.5em × 1em` 出 cell，默认字体仍是 `NSimSun`。`FontConfig::modern()` 只负责
+  选择 `Microsoft YaHei UI`；要得到比例 advance、bidi 与按字素簇移动的光标，
+  还必须启用 `shaping`。契约、缓存规则与当前缺口见
+  [docs/TEXT_PIPELINE.md](https://github.com/901548/y901/blob/main/docs/TEXT_PIPELINE.md)。
 - **组件内无法启动动画**：`UiTree::animate(..)` 在树侧，`EventCtx` 没有入口；
   因此 `Switch` 的滑块是即时移动（滚动/弹层动画不受影响）。
 - **Grid + Image 组合整帧空白**：已在 v0.2.1 修复（`draw_instances` 的
@@ -246,6 +253,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/PLAN_0.14.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md)：当前 0.14 开发计划（开发者工具 / 真实设备验证 / Web 发布门禁）
 - [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md)：已完成的 0.13 开发计划（归档）
 - [docs/COMPONENT_CATALOG.md](https://github.com/901548/y901/blob/main/docs/COMPONENT_CATALOG.md)：组件目录、示例与 feature 矩阵
+- [docs/TEXT_PIPELINE.md](https://github.com/901548/y901/blob/main/docs/TEXT_PIPELINE.md)：行盒契约、shaping、缓存、簇映射与三端一致性规则
 - [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md)：定时任务、状态栏、折叠分组与应用状态更新
 - [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md)：0.13 → 0.14 迁移说明（开发工作树，未发布）
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md)：0.12 → 0.13 迁移说明

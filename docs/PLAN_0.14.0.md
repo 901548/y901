@@ -215,14 +215,15 @@
 >   `examples/workbench/Cargo.lock` 匹配的 wasm-bindgen 构建 release + `a11y`
 >   到独立 `web/pkg-release`，去掉 name/producers 段并按
 >   `bundle_budget_workbench` 硬门禁。2026-12-09 初次实测 1,413,367 B，
->   2026-12-10 复测 **1,413,644 / 1,835,008 B**；CI `wasm-shaping-bundle` job 与
->   `gate.ps1 -ReleaseEvidence` 均已接入，debug smoke 约 4.6 MB 仍只作调试记录。
+>   2026-12-10 复测 **1,405,074 / 1,835,008 B**；`gate.ps1 -ReleaseEvidence`
+>   已接入；默认框架 CI 的 `wasm-shaping-bundle` 不包含 Workbench。debug smoke
+>   约 4.6 MB 仍只作调试记录。
 > - **Workbench release smoke**：2026-12-10 新增 `workbench-release` CDP 模式，
 >   直接在 `web/pkg-release` 上验证真实 ARIA DOM、canvas 像素、单窗口工具栏、
 >   Ctrl+K 命令面板与焦点归还；不调用树/快照/renderer 探针，并断言
->   `y901_tree_probe*` / `y901_debug_*` 及页面调试桥均未进入发布包。CI 与静态
->   守卫已锁定 `-Profile release -SkipBuild` 路径，debug 与 release 两条 smoke
->   均为 PASS。2026-12-10 又接入本地 `gate.ps1 -WebSmoke -ReleaseEvidence`：
+>   `y901_tree_probe*` / `y901_debug_*` 及页面调试桥均未进入发布包。静态守卫与
+>   `gate.ps1 -WebSmoke -ReleaseEvidence` 已锁定 `-Profile release -SkipBuild`
+>   路径，debug 与 release 两条 smoke 均为 PASS；默认框架 CI 不包含 Workbench。
 >   构建 release 包后复用同一产物 smoke，固定日志
 >   `target/workbench-web-release-smoke.log`，PrePublish readiness 要求显式
 >   PASS 行。本机 `-SkipGpu` 实跑已确认
@@ -281,7 +282,7 @@ WebDriver，覆盖会话、Ctrl+K、截图、DELETE 清理、非 Safari capabili
 校验，并重算 ARIA 节点、release 调试面、palette、canvas 与焦点链摘要；workflow
 仍会校验真实 Safari 的 result JSON 与截图。
 但仍未取得 macOS CI 的 `SAFARI_SMOKE_RESULT` 与截图。Workbench release 体积
-预算已进入 CI 与发布证据门禁（1,413,644 / 1,835,008 B），但 M2 仍不可发布，
+预算已进入发布证据门禁（1,405,074 / 1,835,008 B），但 M2 仍不可发布，
 上述验收项均不勾选为发布通过。
 
 ### M3：真实设备与平台加固（P1，2 周，允许部分人工）

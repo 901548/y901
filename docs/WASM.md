@@ -605,6 +605,9 @@ Tick 订阅者时 16ms（约 60fps），完全空闲时用 `Y901_IDLE_WAIT_MS`�
 
 就绪前先出一帧**零字形占位**（`WasmFontEngine`），不阻塞首帧。解析失败会打印
 `[y901] 字体解析失败（N 字节）：<reason>`，而不是静默失败。
+构造 `WasmState` 时还会打印一次 `[y901][warning]` 日志，明确提示“字体尚未加载、当前字形
+不可见”，并给出 `y901_font_loaded(_for)` / 回退字体入口；页面不应把首帧空白误判为
+渲染管线故障。
 
 回退字体通过 `y901_font_fallback_loaded(bytes)`（默认实例）或
 `y901_font_fallback_loaded_for(instance_id, bytes)` 按实例安装。回退可以早于或晚于
@@ -640,15 +643,21 @@ Text 2.0 的 shaping 验收包用
   使用 release 路径，并另外独立复查 `default,a11y,shaping,webgl`，避免只在构建脚本内部
   打印而无声通过。`web-smoke.ps1` 在构建 `www/pkg-webgl` 后也会强制检查
   `webgl` 预算；release bindgen 统一加 `--remove-name-section` /
-  `--remove-producers-section`（dev 保留 name 段），2026-12-07 WebGL 从
-  1,306,673 B 降到 **1,133,002 B**，预算 **1,245,184 B**；默认 `www/pkg`
-  同轮 1,213,275 → **1,058,993 B**。
+  `--remove-producers-section`（dev 保留 name 段）。2026-12-12 起，
+  `web-build.ps1` / `web-smoke.ps1` 在调用方未显式设置
+  `CARGO_PROFILE_RELEASE_OPT_LEVEL` 时使用 `opt-level=z`，显式设置仍然优先。
+  2026-12-12 同轮 release 实测：default **1,010,395 B**（预算 1,310,720）、
+  a11y **1,175,332 B**（预算 1,572,864）、shaping **1,550,394 B**
+  （预算 2,097,152）、webgl **1,065,999 B**（预算 1,245,184）。
+  四个包均通过独立预算检查；WebGL 相比 `opt-level=3` 的 1,309,731 B
+  回收 244,541 B，回到 `webgl` 预算内。
   `scripts/workbench-web-build.ps1` 使用 Workbench 自己的 `Cargo.lock`、
   release + `a11y` 和相同的 name/producers strip，再调用
   `check-wasm-budgets.ps1 -RequiredBundle workbench`。2026-12-09 初次实测
   1,413,367 B；本轮收紧 devtools probe/export 隔离后为
-  **1,405,074 / 1,835,008 B**。CI 的 `wasm-shaping-bundle` job 与
-  `gate.ps1 -ReleaseEvidence` 都会执行该检查。`check-wasm-budgets.ps1 -SelfTest`
+  **1,405,074 / 1,835,008 B**。`gate.ps1 -ReleaseEvidence` 会执行该检查；
+  默认框架 CI 的 `wasm-shaping-bundle` 只构建并复核四个主 bundle，不包含
+  Workbench。`check-wasm-budgets.ps1 -SelfTest`
   覆盖解析、已知 artifact 与零/负/超限/精确边界，gate 每次都跑这一步。
 
 `www/fonts/` 按仓库规则不入库。跑 `pwsh scripts/web-shaping-smoke.ps1` 前，需要把
@@ -1107,13 +1116,15 @@ wasm32-unknown-unknown`。Web 入口不调用 `run_session`，而是复用主工
 > `a11y`、workbench lock 匹配的 wasm-bindgen、去掉 name/producers 段），并按
 > `bundle_budget_workbench` 硬门禁；2026-12-09 初次实测 1,413,367 B，
 > 本轮收紧 probe/export 隔离后为 **1,405,074 / 1,835,008 B**。
-> 该检查已接入 CI 的 `wasm-shaping-bundle` job 和 `gate.ps1 -ReleaseEvidence`。
+> `gate.ps1 -ReleaseEvidence` 和手动 release 流程已接入该检查；默认框架 CI
+> 的 `wasm-shaping-bundle` 不包含 Workbench。
 > 2026-12-10 又在同一 `web/pkg-release` 上补了真实 Chrome release smoke：
 > `index.html?profile=release` 的五个核心 ARIA DOM 节点、canvas 像素、单窗口工具栏
 > 不存在、Ctrl+K 打开/关闭/焦点归还全部通过；探针只读 DOM，不调用
 > `y901_tree_probe*` / `y901_debug_*` / renderer probe，并反向断言这些 devtools
-> 导出与页面调试桥不存在。CI 已接入
-> `scripts/workbench-web-smoke.ps1 -Profile release -SkipBuild`，静态守卫锁定该口径。
+> 导出与页面调试桥不存在。`gate.ps1 -WebSmoke -ReleaseEvidence` 已接入
+> `scripts/workbench-web-smoke.ps1 -Profile release -SkipBuild`，静态守卫锁定
+> 该口径；默认框架 CI 不包含 Workbench，不能写成 CI 已覆盖。
 > 本地 `gate.ps1 -WebSmoke -ReleaseEvidence` 会在 release 构建后复用同一产物执行
 > smoke，日志写到 `target/workbench-web-release-smoke.log`；PrePublish readiness
 > 要求 gate 明示该步 PASS。

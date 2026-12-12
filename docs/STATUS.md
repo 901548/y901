@@ -2,6 +2,27 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
+- **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: `TextInput` / `TextArea`
+  普通 `Left` / `Right` 在 shaped RTL / 混合 bidi 行按视觉 caret X 导航；
+  `shape_line_runs_with_caret_stops()` 保留 run 边界双 caret，编辑器保存视觉
+  亲和性，重复 X 按方向稳定取逻辑偏移。`Home` / `End` 与软换行跨行仍按视觉
+  端点；纯 LTR、cell、密码与 `Ctrl+Left/Right` 按词移动保持原语义。新增纯 RTL、
+  混合 bidi、重复 X、Shift 扩选、软换行与 emoji ZWJ 回归。验证：`y901-ui`
+  **300 passed**，`widgets` **488 passed / 1 ignored**，隐藏桌面
+  `cargo test --workspace` **2723 passed / 0 failed / 101 ignored / 275 targets**，
+  all-targets clippy `-D warnings`、fmt、`git diff --check` PASS。当前工作树仍为
+  候选，不得据此 tag 或发布。<!-- counts-exempt -->
+- **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: `Grid` 的 `Auto` 列
+  在容器变窄时从 max-content 按可压缩量比例收缩到子项真实 min-content。
+  `Fixed` 列保持固定，跨格内容仍按最长路撑开；`Fraction` 仍按剩余空间分配，
+  跨格时受最长路下限约束。
+  所有 `Auto` 触底后仍超宽则保留溢出由外层裁切，不把文本压成零宽。压缩只在
+  列总宽超限时测量 min-content，宽裕布局零额外成本；`measure`、`arrange`、
+  `height_for_width` 与跨格约束共用同一路径。新增 6 项轨道几何回归与 1 项真实
+  `TextLabel` 窄容器集成测试。验证：`y901-ui --lib` **299 passed / 0 failed**，
+  `grid_text_compress` **1 passed**，隐藏桌面 `cargo test --workspace`
+  **2716 passed / 0 failed / 101 ignored / 275 targets**，`y901-ui --all-targets` clippy
+  `-D warnings` PASS。当前工作树仍为候选，不得据此 tag 或发布。<!-- counts-exempt -->
 - **当前快照（2026-12-11，0.14 发布候选，NON-RELEASE）**: Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**；真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；整合门禁 `gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**；`perf-gate.ps1 -Offline` **9/9 PASS**。计数证据绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，不是发布证据；不得 commit/tag/push/publish。在线快速 readiness 的 fmt、版本、semver、semver-checks、`cargo deny`、凭据与 UIA/AT-SPI 机器取证 PASS；剩余 4 个 BLOCKED（脏树、tag、crates.io 上传、Linux 干净树绑定）与 3 个 FAIL（NVDA、Safari、Win32 IME）。<!-- counts-exempt -->
 - **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: Web 文本编辑撤销与同帧
   快照收尾。文本编辑焦点下 Ctrl/Cmd+Z/Y 改为阻止浏览器默认并转发，只执行框架
@@ -278,8 +299,9 @@
   `index.html?profile=release` / `web/pkg-release`，由新增 `workbench-release`
   CDP 模式验证五个核心 ARIA DOM 节点、canvas 像素、单窗口工具栏不存在、Ctrl+K
   打开/关闭与焦点归还。该模式不调用 `y901_tree_probe*` / `y901_debug_*` /
-  renderer probe，并反向断言 devtools 导出与页面调试桥不存在；CI
-  `wasm-shaping-bundle` 已执行 `-Profile release -SkipBuild`，静态守卫锁定口径。
+  renderer probe，并反向断言 devtools 导出与页面调试桥不存在；默认框架 CI
+  不包含 Workbench，`gate.ps1 -WebSmoke -ReleaseEvidence` 已执行
+  `-Profile release -SkipBuild`，静态守卫锁定口径。
   本地 `gate.ps1 -WebSmoke -ReleaseEvidence` 也已在 release 构建后复用该产物，
   固定写入 `target/workbench-web-release-smoke.log`；PrePublish readiness
   缺少该 PASS 标记即失败。2026-12-10 已在本机实跑
@@ -292,8 +314,9 @@
   新增 `scripts/workbench-web-build.ps1`，按 `examples/workbench/Cargo.lock` 选择
   wasm-bindgen，构建 wasm32 release + `a11y` 到独立 `web/pkg-release`，去掉
   name/producers 段后检查 `bundle_budget_workbench`。2026-12-09 初次实测
-  1,413,367 B，2026-12-10 复测 **1,413,644 / 1,835,008 B**，`[wasm-budget] PASS`；CI 的
-  `wasm-shaping-bundle` job 与 `gate.ps1 -ReleaseEvidence` 均已接入。
+  1,413,367 B，2026-12-10 复测 **1,405,074 / 1,835,008 B**，`[wasm-budget] PASS`；
+  `gate.ps1 -ReleaseEvidence` 已接入；默认框架 CI 的 `wasm-shaping-bundle`
+  不包含 Workbench。
   `workbench-web-smoke.ps1` 的 debug 4.6 MB 仍只作调试记录，不能作为发布体积证据。
   证据 [wasm-budget-workbench-2026-12-09.log](evidence/wasm-budget-workbench-2026-12-09.log)。
 - **增量（2026-12-09，0.14 开发中，NON-RELEASE）**: MenuBar 菜单状态机已收口：

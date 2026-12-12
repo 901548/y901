@@ -263,14 +263,40 @@ let editor_window = editor.get_double_click_window();
 - `Table` 双击进入编辑、`TextInput` / `TextArea` 双击选词优先使用控件显式间隔；
   未显式设置时使用 Runtime 注入的平台间隔，Web 或平台读取失败时回退 400ms。
 
-## 5. `Menu` 状态一致性
+## 5. 文本管线：行盒契约与可选 `shaping`
+
+0.14 把控件内部的文本测量收敛到 `y901_ui::TextLayoutEngine`。默认构建仍走
+`CellGridEngine`，像素基线与 0.13 一致：
+
+- `CellGridEngine` 保留 `0.5em × 1em` 单元格与既有 `TextMetrics` 语义，
+  终端类控件与未启用 shaping 的后端继续使用；
+- `ProportionalEngine` 使用后端真实 shaped advance，提供 UAX #14 断行、
+  UAX #29 字素簇、段落级 Bidi P2/P3、视觉 run 与 LRU 行盒缓存；
+  比例路径由 `shaping` feature 启用：
+  `y901 = { version = "0.14.0", features = ["shaping"] }`；
+- `TextLabel` / `Button` / `TextInput` / `TextArea` 直接消费 `LaidOutText`
+  行盒；`Table` / `TreeView` 使用 shaped advance 与方向化单行绘制；
+  `RichText` 保留跨样式 span 切行，但方向解析与 shaping 来自段落级 Bidi；
+- 自定义控件应通过 `TextLayoutEngine::{layout, measure, caret_position,
+  cluster_at, selection_rects, baseline_offset}` 取得几何，不再假设
+  “字符数 × 单元格宽”；
+- `TextMetrics` 新增 `baseline_offset`、`font_revision`、
+  `shaped_line_full` 与 `shaped_line_full_directional`，均带默认实现；
+  现有测试替身与后端无需立即修改，真实字体后端应覆盖后两者以进入比例路径；
+- shaped RTL / 混合 bidi 行的普通 `Left` / `Right` 按视觉 caret X 移动，
+  `Home` / `End` 到视觉行端点；`Ctrl+Left/Right` 仍按逻辑词边界；
+- 当前仍不支持连字符断词、两端对齐、彩色字形展开与逐脚本穷尽校验。
+  完整契约、缓存键与跨端比较 schema 见
+  [TEXT_PIPELINE.md](TEXT_PIPELINE.md)。
+
+## 6. `Menu` 状态一致性
 
 `Menu::items()` 替换列表时会清空悬停态，并把 `highlighted` 收敛到仍然存在的
 最后一项。列表清空后不再生成 `active_descendant`，避免无障碍树出现悬空的
 `#itemN`。0.14 之前若依赖缩短列表后保留旧下标，需要改为读取
 `Menu::highlighted()` 的新值。
 
-## 6. 开发者诊断面默认关闭
+## 7. 开发者诊断面默认关闭
 
 0.14 将调试入口与生产构建隔离：
 
@@ -290,7 +316,7 @@ let editor_window = editor.get_double_click_window();
 如果测试或调试页此前依赖默认 wasm 构建里的探针，升级后需要显式启用 `devtools`。
 生产发布不得启用该 feature。
 
-## 7. Profile JSON 的新增字段
+## 8. Profile JSON 的新增字段
 
 `FrameProfile` 的既有字段保持兼容，新增：
 
@@ -336,7 +362,7 @@ RawEvent::Ime {
 - `Table::begin_cell_edit` 会清空上一单元格的 IME 渲染锚点，切换编辑格后不
   复用旧坐标。锚点仍由上一帧 render 产生，新格第一帧存在既有的一帧延迟。
 
-## 8. Consumer 矩阵
+## 9. Consumer 矩阵
 
 `scripts/check-consumer.ps1` 现在默认检查：
 
@@ -359,7 +385,7 @@ pwsh -NoProfile -File scripts/check-consumer.ps1 `
   -PathRoot F:\Y901 -WorkDir F:\Y901\target-consumer-matrix -Offline
 ```
 
-## 9. SemVer 审计与发布顺序
+## 10. SemVer 审计与发布顺序
 
 本仓库遵循预-1.0 约定：`0.13.1 -> 0.14.0` 是允许破坏的 minor，而不是 patch。
 当前工作树已声明 `0.14.0`；用 `v0.13.1` 做基线运行
@@ -388,7 +414,7 @@ change 并 exit 0；只有实际运行日志才算证据。不得用
 `--release-type major` 冒充发布证据；该参数会跳过全部 253 项检查，只能用于
 人工确认“本版本已整体允许破坏”的边界，不能证明兼容性。
 
-## 10. 发布状态
+## 11. 发布状态
 
 0.14 尚未发布，工作区版本号已升为 `0.14.0`。Safari/macOS、Web 真实 OS IME、完整
 桌面 WM、物理 GPU/多显示器与真人读屏仍未完成；Win32 微软拼音已有当前代码

@@ -60,6 +60,7 @@ cargo run --manifest-path examples/workbench/Cargo.toml
 | `tree_view` | `TreeView` / `TreeItem` | `tree_view` | 树展开/折叠、键盘活动项 |
 | `scroll` | `ScrollView` / `Scrollbar` | `component_gallery` / `list_view` | 局部滚动与滚动条 |
 | `split` | `SplitView` | `component_gallery` | 可拖拽两栏分隔布局 |
+| `dock` | `DockLayout` / `DockState` / `DockSide` | — | 左/中/右/底四区停靠、拖拽分隔条与键盘调整 |
 | `tabs` | `Tabs` | `static_page` / `a11y_demo` | 标签栏、键盘循环与活动页签 |
 | `accordion` | `Accordion` / `AccordionSection` / `AccordionMode` | `workbench` | 单开/多开、键盘导航、禁用节与 expanded 语义 |
 | `overlay` | `Dialog` / `Menu` | `static_page` / `popover` | 浮层内容；挂载由 `UiTree::popups` 负责 |
@@ -105,6 +106,8 @@ cargo run --manifest-path examples/workbench/Cargo.toml
 - `Form` / `FormField`：`form_field`；
 - `Dialog` / `DatePicker` / `ToastQueue` / `CommandPalette`：
   `product_components` 与 `examples/workbench`。
+- `DockLayout`：暂无独立示例，四区布局、拖拽分隔条、状态快照与键盘循环由
+  `dock` 组件测试覆盖。
 
 `RadioGroup`、`MenuBar`、`ContextMenu`、`Tooltip`、`ScrollView` 与
 `SplitView` 由 `component_gallery` 同时覆盖；其中菜单浮层、tooltip 与右键菜单

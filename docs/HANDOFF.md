@@ -1,5 +1,82 @@
 # 交接文档（HANDOFF）
 
+> **Bidi 光标视觉左右移动（2026-12-12，同一候选工作树，NON-RELEASE）**：
+> `TextInput` / `TextArea` 的普通 `Left` / `Right` 在 shaped RTL 或混合 bidi
+> 行上改为按视觉 caret X 选择相邻停靠点，不再直接按逻辑字节前后移动。
+> `shape_line_runs_with_caret_stops()` 保留 bidi run 边界上同一逻辑偏移的两个
+> 视觉位置；行盒 `carets` 继续按偏移去重，命中/选区契约不变。编辑器记录最后
+> 一次视觉落点作为边界亲和性，重复 X 按方向取更小/更大逻辑偏移。`Home` /
+> `End` 继续走视觉端点；跨软换行时 `Left` 到上一可视行视觉右端、`Right`
+> 到下一可视行视觉左端。纯 LTR、cell、密码与 `Ctrl+Left/Right` 按词移动保持
+> 原语义。新增纯 RTL、混合 bidi、重复 X、Shift 扩选、软换行跨行与 emoji ZWJ
+> 簇边界回归。
+> 验证：`y901-ui` **300 passed**，`widgets` **488 passed / 1 ignored**，
+> `widgets --features shaping` **488 passed / 1 ignored**，`TextInput` 聚焦
+> **45 passed**，`TextArea` 聚焦 **75 passed / 1 ignored**，`no_c_deps`
+> **1 passed**；隐藏桌面 `cargo test --workspace` **2723 passed / 0 failed /
+> 101 ignored / 275 targets**；`y901-ui` + `y901-widgets` all-targets clippy
+> `-D warnings`、fmt check、`git diff --check` PASS。本轮未 commit / tag /
+> push；0.14.0 仍为候选。
+>
+> **Grid Auto 轨道 min-content 压缩（2026-12-12，同一候选工作树，NON-RELEASE）**：
+> `Grid` 的 `Auto` 列在列总宽超过容器时，按各轨道的可压缩量从 max-content
+> 比例收缩到子项真实 `min_content_size().w`。`Fixed` 列不压缩（跨格最长路仍可
+> 撑开），`Fraction` 仍按剩余空间分配、跨格时受最长路下限约束；所有 `Auto`
+> 触底后仍放不下则保留溢出，
+> 由外层裁切，不会把文本压成零宽。压缩只在需要时测量 min-content，宽裕布局
+> 不增加排版成本；`measure`、`arrange`、`height_for_width` 与跨格约束走同一
+> 解析路径。新增 6 项轨道几何回归与 1 项真实 `TextLabel` 窄容器集成测试。
+> 验证：`y901-ui --lib` **299 passed / 0 failed**，`grid_text_compress`
+> **1 passed**；`widgets --features shaping --lib` **482 passed / 1 ignored**，
+> Win32 shaping lib **220 passed / 2 ignored**，`no_c_deps` **1 passed**；
+> 隐藏桌面 `cargo test --workspace` **2716 passed / 0 failed / 101 ignored /
+> 275 targets**；
+> `cargo clippy -p y901-ui -p y901-widgets --all-targets -D warnings` PASS。
+> 本轮未 commit / tag / push；0.14.0 仍为候选，发布剩余风险不变。
+>
+> **单行输入 / 代码块分隔符收口（2026-12-12，同一候选工作树，NON-RELEASE）**：
+> `TextInput` 的所有入口（初始化、`set_text`、`insert_text`、粘贴、IME、
+> `set_text_selection`、字符键）现在都把完整 Unicode 段落分隔符集合以及
+> VT/FF 强制断行归一化为一个空格；CRLF 只产生一个空格，
+> UTF-8 字节 offset / 选区快照同步重映射，
+> 不再让 `U+0085`、`U+2028`、`U+2029` 等把 Bidi 切出第二个段落并吞掉后续文本。
+> `StyledText::push_code` 与 `append_code_text` 统一使用
+> `paragraph_ranges()`：支持同一组分隔符，尾随分隔符保留一个空尾行，
+> 流式追加不会把下一段拼进上一行；私有 `code_pending_cr` 记住孤立 CR，
+> 使跨分片 CRLF（`"a\r"` + `"\nb"`）仍只产生一个换行，空追加保持该状态。
+> 同一归一化已下沉到 `y901-widgets::single_line_text`，`Table` 单元格编辑器
+> （`set_editing_text`、直接键入、IME 预编辑）与 `CommandPalette` 查询/预编辑
+> 全部复用；`NumberInput` 明确拒绝所有行分隔符，只接受数值字符。
+> 新增 Windows 后台测试工具 `scripts/run-hidden.ps1`：私有 Win32 Desktop +
+> `CreateProcess(lpDesktop=...)` + Idle 优先级 + 1 个 Cargo job / 2 个测试线程 +
+> 后台日志，实测子进程桌面名不在用户桌面，Win32 窗口事件测试与
+> `y901-widgets --lib`、全 workspace 与 Chrome headless DOM 均通过；
+> 不切换用户虚拟桌面、不产生任务栏按钮。
+> 新增 NEL/FS/GS/RS/U+2028/U+2029、offset/snapshot、字符键归一化、
+> 渲染命中、代码块一致性与 Table/CommandPalette/NumberInput 入口测试。
+> 验证：`y901-widgets --lib` **482 passed / 1 ignored**；隐藏桌面后台
+> `cargo test --workspace` **2709 passed / 0 failed / 101 ignored / 274 targets**；
+> workspace all-targets clippy `-D warnings`、fmt check、静态 CI 守卫、
+> wasm32 all-targets check PASS。
+> 另补齐 `COMPONENT_CATALOG.md` 的 `dock` 条目，`check-doc-truth`
+> **OK: version=0.14.0 examples=30 widgets=40**，`check-doc-links` OK。
+> 本轮未 commit / tag / push；0.14.0 仍为候选，发布剩余风险不变。
+>
+> **文本折行语义修复（2026-12-12，同一候选工作树，NON-RELEASE）**：
+> `ProportionalEngine` 新增公开 `WrapProbeStrategy`，默认 `Linear` 保留旧
+> “首次溢出即停止”语义；`Exponential` 仅在调用方确认前缀宽度单调后显式启用，
+> 候选探测为 O(log k)，但每次探测仍按前缀 shaping。策略已进入布局缓存键。
+> 字素回退搜索上界钳到第一个强制机会，不再跨过 U+000B/U+000C 等强制断点。
+> 段落分隔符补齐 `U+001C..=U+001E` 与 `U+0085`，`TextBuffer`、`wrap`、
+> `ProportionalEngine` 使用同一集合；CRLF 的 LF 位置仍归属上一行。
+> 验证：`y901-ui --lib` **293 passed**；`cargo test --workspace` PASS；
+> clippy `-D warnings`、wasm32 workspace all-targets check、`cargo fmt --check`、
+> `git diff --check`、静态 CI 守卫与 wasm 预算自检 PASS。真实 Chrome + NVIDIA
+> RTX 4060 WebGL2 严格 smoke 末行 **`WEB SMOKE: PASS`**。release bundle 实测
+> default **1,010,395 B**、a11y **1,175,332 B**、shaping **1,550,394 B**、
+> webgl **1,065,999 B**，四套预算全过。本轮未 commit / tag / push；0.14.0
+> 仍是候选，Safari/NVDA/Win32 真机证据仍是发布剩余风险。
+>
 > **最新本地测试快照（2026-12-11，0.14 发布候选，NON-RELEASE）**：
 > Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，
 > `--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace
@@ -350,8 +427,9 @@
 > `scripts/workbench-web-build.ps1`，按 `examples/workbench/Cargo.lock` 选择
 > wasm-bindgen，构建 release + `a11y` 到独立 `web/pkg-release`，去掉
 > name/producers 段并检查 `bundle_budget_workbench`。2026-12-09 初次实测
-> 1,413,367 B，2026-12-10 复测 **1,413,644 / 1,835,008 B**；CI 的 `wasm-shaping-bundle` job 与
-> `gate.ps1 -ReleaseEvidence` 均已接入。`workbench-web-smoke.ps1` 的 debug
+> 1,413,367 B，2026-12-10 复测 **1,405,074 / 1,835,008 B**；
+> `gate.ps1 -ReleaseEvidence` 已接入；默认框架 CI 的 `wasm-shaping-bundle`
+> 不包含 Workbench。`workbench-web-smoke.ps1` 的 debug
 > 4.6 MB 产物仍只作调试记录，不是发布体积证据；证据
 > [wasm-budget-workbench-2026-12-09.log](evidence/wasm-budget-workbench-2026-12-09.log)。
 > **Workbench release Web smoke（2026-12-10，NON-RELEASE）**：新增
@@ -359,9 +437,9 @@
 > 加载 `web/pkg-release`，只读 `#y901-a11y` DOM / canvas / Ctrl+K。五个核心
 > ARIA 节点、真实像素、单窗口工具栏不存在、命令面板打开/关闭与焦点归还均通过；
 > 探针不调用 `y901_tree_probe*` / `y901_debug_*` / renderer probe，并反向断言
-> devtools 导出与页面调试桥不存在。CI 的 `wasm-shaping-bundle` job 已执行
-> `workbench-web-smoke.ps1 -Profile release -SkipBuild`，静态守卫锁定 release
-> 模式与无调试面；本地 `gate.ps1 -WebSmoke -ReleaseEvidence` 会在 release
+> devtools 导出与页面调试桥不存在。本地 `gate.ps1 -WebSmoke -ReleaseEvidence`
+> 已执行 `workbench-web-smoke.ps1 -Profile release -SkipBuild`，静态守卫锁定
+> release 模式与无调试面；默认框架 CI 不包含 Workbench。`gate.ps1` 会在 release
 > 构建后复用同一产物执行 smoke，日志固定为
 > `target/workbench-web-release-smoke.log`，PrePublish readiness 缺该 PASS
 > 标记即失败。2026-12-10 已在本机实跑

@@ -136,6 +136,30 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   X11 根窗口 `Xft.dpi` 用例串行化。新增 12 项回归（D3D11 HRESULT/重建、
   close-veto 顺序、全屏/最小化/移动失败事务），另新增 3 项软渲染 alpha 回归。
 
+## 主线六：比例文本管线与 bidi 光标
+
+- 新增 `TextLayoutEngine` 行盒契约与 `CellGridEngine` 兼容策略。默认构建继续
+  使用 `0.5em × 1em` 单元格与既有像素基线；终端路径保留，不因比例排版上线而
+  删除或改变语义。
+- 新增 `ProportionalEngine`（`shaping` feature）：rustybuzz 整形、UAX #14
+  断行、UAX #29 字素簇、段落级 Bidi P2/P3 与视觉 run、`line_height` 策略与
+  LRU 行盒缓存；后端提供真实 shaped advance 后，kerning、连字与 RTL /
+  复杂脚本重排进入控件几何。
+- `TextLabel` / `Button` / `TextInput` / `TextArea` 改为消费行盒；
+  `Table` / `TreeView` 使用 shaped advance 与方向化单行绘制；`RichText`
+  保留跨样式 span 切行，但方向解析与 shaping 来自段落级 Bidi。Flex / Grid
+  支持两遍布局与 `height_for_width`；`Grid` 的 `Auto` 列在超宽时从
+  max-content 按可压缩量收缩到子项真实 min-content。
+- shaped bidi 光标：`TextInput` / `TextArea` 普通 `Left` / `Right` 按视觉
+  caret X 导航，保留 run 边界同一逻辑偏移的两个视觉停靠点；`Home` / `End`
+  到视觉行端点，跨软换行按视觉边缘进出。纯 LTR、cell、密码路径与
+  `Ctrl+Left/Right` 逻辑词移动保持原语义。
+- 三端按同一契约消费行盒：Win32（软渲染 + D3D11）、X11 与 Web 的 shaped
+  绘制、命中与选区都读取 `LaidOutText`。`LaidOutText::to_json()` /
+  `LineBox::to_json()` 提供 `y901.text-layout/1` 结构化导出，用于跨端比较
+  行范围、基线、宽度、方向与 caret 表。契约、缓存规则与当前缺口见
+  [TEXT_PIPELINE.md](TEXT_PIPELINE.md)。
+
 ## 兼容性与迁移
 
 0.14 是 pre-1.0 的 minor 版本，按仓库约定允许破坏。完整迁移点见
@@ -148,7 +172,11 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
 - 自定义 `WindowControlSource` 应实现带 token 的失败回写，否则会话层无法
   回滚 pending 属性；
 - `UiTask` 克隆会创建独立的任务级取消令牌，显式 `with_cancel_token`
-  传入的共享令牌仍在克隆间共享。
+  传入的共享令牌仍在克隆间共享；
+- `TextMetrics` 新增 `baseline_offset`、`font_revision`、
+  `shaped_line_full` 与 `shaped_line_full_directional`，均带默认实现；
+  自定义控件应改用 `TextLayoutEngine` 行盒而不是“字符数 × 单元格宽”，
+  第三方后端应覆盖新钩子才能进入比例路径。
 
 ## 当前证据边界
 
@@ -159,12 +187,13 @@ Win32/UIA、真实 Chrome Web smoke、Workbench release smoke、
 `perf-gate.ps1 -Offline` 9/9。以上结果都绑定当前脏工作树；以下项目仍需在
 干净树重新取证，本文不把它们写成已发布结论：
 
-2026-12-11 最新复验快照：Windows **2527 passed / 0 failed / 101 ignored /
-271 targets**，`--include-ignored` **2628 passed**；Linux **2445 passed /
-0 failed / 48 ignored / 271 targets**，`scripts/linux-verify.sh` **16/16 步
-`EXIT_0`**；`gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**，真实 Chrome
-严格 smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；inventory 为
-**233 binaries / 2619 tests**，`perf-gate.ps1 -Offline` **9/9 PASS**
+2026-12-12 最新 Windows 复验快照（比例文本管线与 bidi 回归后）：**2723
+passed / 0 failed / 101 ignored / 275 targets**；Linux 最近一次复验为
+2026-12-11 的 **2445 passed / 0 failed / 48 ignored / 271 targets**，
+`scripts/linux-verify.sh` **16/16 步 `EXIT_0`**；`gate.ps1 -WebSmoke -Online`
+返回 **`GATE OK`**，真实 Chrome 严格 smoke 末行 **`WEB SMOKE: PASS`**
+（真实 GPU WebGL2）；inventory 为 **233 binaries / 2619 tests**，
+`perf-gate.ps1 -Offline` **9/9 PASS**
 （[summary](evidence/performance/perf-gate-summary-2026-12-11-0.14.json)、
 [log](evidence/performance/perf-gate-2026-12-11-0.14.log)）。
 
