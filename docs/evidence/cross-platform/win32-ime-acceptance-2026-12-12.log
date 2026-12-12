@@ -1,0 +1,49 @@
+[win32-ime] OS: Windows 10 Home China 25H2 build 26200.9711
+[win32-ime] Microsoft Pinyin CLSID: {E7EA138E-69F8-11D7-A6EA-00065B844310} version: 10.0.26100.9278 (WinBuild.160101.0800)
+[win32-ime] Input method tips: 0804:{E7EA138E-69F8-11D7-A6EA-00065B844310}{E7EA138F-69F8-11D7-A6EA-00065B844311}; 0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}
+[win32-ime] HEAD=3e1694135bce45680a493ea53b03c3df961cfd55
+[win32-ime] WORKTREE_DIRTY=0
+[win32-ime] SCRIPT_SHA256=9D3C2833323B2199513BD29EE90738CF4F2B0412DB55D94B088246E26F3419B4
+[win32-ime] EXECUTABLE_SHA256=53D262362083CC18F05691B7790D459E454EFD37852C6B82985ED64D3191D9C8
+[win32-ime] process window: hwnd=48962640 class=[Y901WindowClass] title=[Y901 IME 双文本框验收]
+[win32-ime] process window: hwnd=7807406 class=[PseudoConsoleWindow] title=[]
+[win32-ime] app window rect=(179,179,753,477) class=[Y901WindowClass]
+[win32-ime] target window hwnd=48962640 pid=19244 thread=31036 title=[Y901 IME 双文本框验收]
+[win32-ime] target DPI=120 scale=1.25
+[win32-ime] found UIA edits: 备注=[ControlType.Edit] 补充备注=[ControlType.Edit]
+[win32-ime] rect 备注=(283,487,883,532) 补充备注=(283,422,883,467)
+[win32-ime] Pinyin activation attempt [current] steps=[]
+[win32-ime] focus click [Y901 IME 双文本框验收] -> [备注] candidateWindows=0->0
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] candidate identity hwnd=88082284 pid=19244 process=[ime_acceptance] thread=31036 owner=0 targetPid=19244 targetThread=31036 targetForeground=True boundToTarget=True
+[win32-ime] Pinyin activation succeeded via [current] steps=[]
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] candidate identity hwnd=88082284 pid=19244 process=[ime_acceptance] thread=31036 owner=0 targetPid=19244 targetThread=31036 targetForeground=True boundToTarget=True
+[win32-ime] preedit value=[] candidate class=[SoPY_Comp] rect=(286,525,854,621) distance=64.8
+[win32-ime] captured preedit + candidate (718 x 397, 27704 bytes, sha256=88FE87F82A30EA383C52DD3F7817C91E6136D1E3985E77EE036ECA2EFA7AA436)
+[win32-ime] focus click [备注] -> [补充备注] candidateWindows=1->0
+[win32-ime] after focus switch: focused=[补充备注] 备注=[] 补充备注=[] candidateWindows=0
+[win32-ime] focus click [补充备注] -> [备注] candidateWindows=0->0
+[win32-ime] after returning to A: focused=[备注] 备注=[] 补充备注=[] candidateWindows=0
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] candidate identity hwnd=88082284 pid=19244 process=[ime_acceptance] thread=31036 owner=0 targetPid=19244 targetThread=31036 targetForeground=True boundToTarget=True
+[win32-ime] committed 世界 after A->B->A
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] candidate identity hwnd=88082284 pid=19244 process=[ime_acceptance] thread=31036 owner=0 targetPid=19244 targetThread=31036 targetForeground=True boundToTarget=True
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] candidate identity hwnd=88082284 pid=19244 process=[ime_acceptance] thread=31036 owner=0 targetPid=19244 targetThread=31036 targetForeground=True boundToTarget=True
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] candidate identity hwnd=88082284 pid=19244 process=[ime_acceptance] thread=31036 owner=0 targetPid=19244 targetThread=31036 targetForeground=True boundToTarget=True
+[win32-ime] candidate follow: r1=(286,525) r2=(326,525) deltaX=40
+[win32-ime] captured committed text (718 x 372, 24149 bytes, sha256=E31C93F0DDE91302B7A245075C1108B82888C138A400906E4C6413824717B6C5)
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] candidate identity hwnd=88082284 pid=19244 process=[ime_acceptance] thread=31036 owner=0 targetPid=19244 targetThread=31036 targetForeground=True boundToTarget=True
+[win32-ime] Ctrl+A replacement produced 你好
+[win32-ime] Backspace deleted one committed character
+[win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
+[win32-ime] PASS: real Microsoft Pinyin candidate, preedit clearing, focus round-trip, select-all and backspace
+WIN32_IME_SMOKE_OK
