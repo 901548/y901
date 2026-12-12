@@ -1,18 +1,18 @@
 # NVDA 2026.2 实机音频验收（真实语音事件 + 扬声器回环）
 # 工具：scripts/nvda-a11y-audio-smoke.ps1
 # 目标：target/debug/examples/a11y_demo.exe（--features a11y）
-# 时间：2026-12-12 18:52:19
+# 时间：2026-12-12 19:30:56
 
 ## 来源
-HEAD=3e1694135bce45680a493ea53b03c3df961cfd55
+HEAD=abed4d8cf8b9d010b270825a66ddd7731cdd330c
 WORKTREE_DIRTY=0
 SCRIPT_SHA256=E89E0CEFF0565DE861664786092CADB4FE54134A11C7BA359E6CA5D01B007A4E
 NVDA_SHA256=D239FD2BE81FC7D97F62616A6ACDFB08010B92DE6DF65CA314E19F2D8C03C8B0
-DEMO_SHA256=7BAAADE03B83E3CB6D1E377BB45585D9F14D2D2D66C68740635F3ABCC71B7CB9
+DEMO_SHA256=A2A8054301AEE52178C521A32C843B2E228139E9B37FDCF8C3D29BD671B2407A
 SCRIPT_PATH=F:\Y901\scripts\nvda-a11y-audio-smoke.ps1
 NVDA_PATH=C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\nvda.exe
-DEMO_PATH=F:\Y901\target\debug\examples\a11y_demo.exe
-generated_at=2026-12-12T18:52:19.0734233+08:00
+DEMO_PATH=F:\Y901\target\evidence-bin\a11y_demo-A2A8054301AEE52178C521A32C843B2E228139E9B37FDCF8C3D29BD671B2407A.exe
+generated_at=2026-12-12T19:30:56.5992167+08:00
 
 ## 环境
 NVDA=C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\nvda.exe
@@ -98,6 +98,9 @@ Speaking [LangChangeCommand ('zh_CN'), '告警统计', '表格', CancellableSpee
 Speaking [LangChangeCommand ('zh_CN'), '设置', '树视图', CancellableSpeech (still valid)]
 Speaking [LangChangeCommand ('zh_CN'), '网络', '1 级', CancellableSpeech (still valid)]
 Speaking [LangChangeCommand ('zh_CN'), '保存（Ctrl+S）', '按钮', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '网络']
+Speaking [LangChangeCommand ('zh_CN'), 'Y901 无障碍验收', '窗口', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('zh_CN'), '保存（Ctrl+S）', '按钮', CancellableSpeech (still valid)]
 
 ## 音频回环
 speaker=扬声器 (Realtek(R) Audio)
@@ -105,19 +108,41 @@ samplerate=48000
 seconds=118
 frames=5664000
 channels=2
-peak=1
-rms=0.047740862208506
+peak=0.972616195678711
+rms=0.0502948386421107
 non_silent=True
 wav=F:\Y901\target\nvda-a11y-audio-smoke.wav
-sha256=A5DD83D957CABD46578DAF51F408825A1547282C085E08C6436A8ADAFAB40055
+sha256=976FA4E964987C62D1D70B801229CBFE95502ACCBC45AB9875B6D5E475116DAD
 
 ## ASR
 model=large-v3-turbo device=cuda compute_type=float16
 language=zh probability=1
 json=F:\Y901\target\nvda-a11y-audio-smoke-asr.json
 
-[0.00-44.69] Chad GPT 窗口Chad GPT 区域 框架 开发 Terminal Y901 无障碍验收窗口 保存） 按钮 已保存 1 次 启用同步 复选框 未选中 已选中 启用同步 切换按钮 ON 已按下 未按下 OFF 音量 滑块 0.50 0.75 0.76 重试次数 编辑框 42 43 44 备注 编辑框 可编辑文本
-[44.75-78.12] A1,优先级组合矿情选择已告警统计表格,设置数式图,一级配置已展开,网络一级,保存,启用同步复选矿已启用同步切换按钮,音量滑快0.76,重视次数编辑矿4,备注编辑矿可编辑优先级组合矿情选告警统计表格,设置数式图,网保存,Ctrl加S,按钮。
+[2.22-42.66] Windows Y901 无障碍验收窗口 保存） 按钮 已保存 1 次 启用同步 复选框 未选中 已选中 启用同步 切换按钮 桌面 未按下 音量 滑块 0.50 0.75 0.76 重试次数 编辑框 42 43 44 备注 编辑框 可编辑文本
+[42.66-49.60] A 1 优先级组合矿情选择已告警统计表格
+[49.60-51.81] 设置数式图
+[51.81-54.54] 一级配置已展开
+[54.54-55.87] 网络一级
+[55.87-57.91] 保存
+[57.91-60.38] 启用同步复选矿已
+[60.38-62.16] 启用同步切换按钮
+[62.16-63.98] 音量滑快0.76
+[63.98-64.92] 重视次数
+[64.92-65.86] 编辑矿4
+[65.86-67.16] 备注编辑矿可
+[67.16-69.48] 编辑优先级组合矿情选
+[69.48-70.92] 告警统计表格
+[70.92-72.93] 设置数式图
+[72.93-73.57] 保存
+[73.57-75.15] Ctrl加S
+[75.15-76.10] 按钮
+[76.10-95.60] 任务管理
+[95.60-98.26] WeChat G 终端一个运行
+[98.26-102.62] Running PWSH No Profile File Scripts 斜杠
+[102.62-106.52] NVDA 11WiAudioSmoke.pseasr
+[106.52-110.20] Exit美元 Last Exit Code 按钮已折叠
+[110.20-111.34] 已展开
 
 ## 结果
 NVDA_AUDIO_SMOKE_OK
