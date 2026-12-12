@@ -235,14 +235,14 @@ y901-shell           应用壳：create_runtime() + 剪贴板 + 密钥 + 截图
 
 ```bash
 cargo check --workspace --all-targets      # 0 warning
-cargo test --workspace                     # 2527 passed / 0 failed / 101 ignored（271 个测试目标）
+cargo test --workspace                     # 2713 passed / 0 failed / 101 ignored（271 个测试目标）
 powershell -File scripts/hash-gate.ps1     # 像素门禁（基线 0xF7455CCE7781A864，400x220）
 powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
 
 > 上面 `cargo test` 那行的数字由 `scripts/sync-doc-numbers.ps1` 生成并校验，**不要手改**；
-> 当前值绑定 0.14 开发工作树（`numbers.txt` 记录 `HEAD=717fddd`、
-> `WORKTREE_DIRTY=187`），是 NON-RELEASE 验证数据，不是干净树发布门禁证据。
+> 当前值绑定 0.14 干净候选树（`numbers.txt` 记录 `HEAD=8f064ce`、
+> `WORKTREE_DIRTY=0`），`--include-ignored` 实测 **2814 passed**。
 > 0.13.1 已发布；12/12 crate、crates.io README、consumer 与 docs.rs 12/12 均已验证。
 
 ## 文档

@@ -15,8 +15,9 @@
   亲和性，重复 X 按方向稳定取逻辑偏移。`Home` / `End` 与软换行跨行仍按视觉
   端点；纯 LTR、cell、密码与 `Ctrl+Left/Right` 按词移动保持原语义。新增纯 RTL、
   混合 bidi、重复 X、Shift 扩选、软换行与 emoji ZWJ 回归。验证：`y901-ui`
-  **300 passed**，`widgets` **488 passed / 1 ignored**，隐藏桌面
-  `cargo test --workspace` **2723 passed / 0 failed / 101 ignored / 275 targets**，
+  **300 passed**，`widgets` **488 passed / 1 ignored**，隐藏桌面<!-- counts-exempt -->
+  `cargo test --workspace` **2723 passed / 0 failed / 101 ignored / 275 targets**<!-- counts-exempt -->
+  （当轮含本地未提交测试资产），
   all-targets clippy `-D warnings`、fmt、`git diff --check` PASS。当前工作树仍为
   候选，不得据此 tag 或发布。<!-- counts-exempt -->
 - **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: `Grid` 的 `Auto` 列
@@ -26,11 +27,23 @@
   所有 `Auto` 触底后仍超宽则保留溢出由外层裁切，不把文本压成零宽。压缩只在
   列总宽超限时测量 min-content，宽裕布局零额外成本；`measure`、`arrange`、
   `height_for_width` 与跨格约束共用同一路径。新增 6 项轨道几何回归与 1 项真实
-  `TextLabel` 窄容器集成测试。验证：`y901-ui --lib` **299 passed / 0 failed**，
+  `TextLabel` 窄容器集成测试。验证：`y901-ui --lib` **299 passed / 0 failed**，<!-- counts-exempt -->
   `grid_text_compress` **1 passed**，隐藏桌面 `cargo test --workspace`
-  **2716 passed / 0 failed / 101 ignored / 275 targets**，`y901-ui --all-targets` clippy
+  **2716 passed / 0 failed / 101 ignored / 275 targets**（当轮含本地未提交测试资产），
+  `y901-ui --all-targets` clippy
   `-D warnings` PASS。当前工作树仍为候选，不得据此 tag 或发布。<!-- counts-exempt -->
-- **当前快照（2026-12-11，0.14 发布候选，NON-RELEASE）**: Windows 默认 **2527 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored` **2628 passed**；Linux Xvfb + llvmpipe 直接 workspace **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**；真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；整合门禁 `gate.ps1 -WebSmoke -Online` 返回 **`GATE OK`**；`perf-gate.ps1 -Offline` **9/9 PASS**。计数证据绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，不是发布证据；不得 commit/tag/push/publish。在线快速 readiness 的 fmt、版本、semver、semver-checks、`cargo deny`、凭据与 UIA/AT-SPI 机器取证 PASS；剩余 4 个 BLOCKED（脏树、tag、crates.io 上传、Linux 干净树绑定）与 3 个 FAIL（NVDA、Safari、Win32 IME）。<!-- counts-exempt -->
+- **当前快照（2026-12-12，0.14 发布候选，待 tag）**: Windows 干净树默认
+  **2713 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored`
+  **2814 passed**，`numbers.txt` 绑定 `HEAD=8f064ce` / `WORKTREE_DIRTY=0`；
+  Linux 干净树 Xvfb + llvmpipe 直接 workspace **2631 passed / 0 failed /
+  48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`linux-numbers.txt`
+  绑定 `HEAD=7bc7b73` / `WORKTREE_DIRTY=0`，`scripts/linux-verify.sh`
+  **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**、`SKIP_COUNT=0`。代码候选
+  `7bc7b73` 的 main CI `48964673010` 与 Safari `48964673006` 全绿；真实
+  NVDA 音频/ASR、Win32 微软拼音与 UIA smoke 均已在干净树取到 provenance
+  证据。真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU
+  WebGL2）；`perf-gate.ps1 -Offline` **9/9 PASS**。仍待 annotated tag 与
+  crates.io 上传，本文不把候选写成已发布。<!-- counts-exempt -->
 - **增量（2026-12-11，0.14 发布候选，NON-RELEASE）**: Web 文本编辑撤销与同帧
   快照收尾。文本编辑焦点下 Ctrl/Cmd+Z/Y 改为阻止浏览器默认并转发，只执行框架
   undo/redo 栈，避免隐藏代理快照和框架栈各消费一步历史；Ctrl+A/C/V 与
@@ -164,7 +177,7 @@
   `1.0.230` / `0.2.19`；删除 `deny.toml` 中已不存在的
   `RUSTSEC-2017-0008` 豁免。`cargo deny --offline check` 输出
   `advisories ok, bans ok, licenses ok, sources ok`，不再出现 yank 提示。
-  全量测试仍为 **2527 passed / 0 failed / 101 ignored / 271 targets**；
+  全量测试仍为 **2527 passed / 0 failed / 101 ignored / 271 targets**；<!-- counts-exempt -->
   `check-packaging.ps1 -Online` **12/12** crate 可打包。独立 path consumer
   首次实跑抓到 `WindowRequest::Update` 测试代码缺少内部 `token`，修复后
   **5/5** 检查通过；CI packaging job 已接入 local path consumer，静态守卫
@@ -350,7 +363,7 @@
   运行期窗口更新现在维护每个窗口的 confirmed/pending 快照，平台成功后才推进
   confirmed，失败只回滚对应 pending；X11 部分失败会失效原点并标记几何不确定，
   Win32 在 ShowWindow 后按最终 DPI 重算客户区与启动位置。
-  全量 workspace 默认 **2527 passed / 101 ignored / 271 targets**，
+  全量 workspace 默认 **2527 passed / 101 ignored / 271 targets**，<!-- counts-exempt -->
   `--include-ignored` **2613 passed**；inventory **233 binaries / 2604 tests**。<!-- counts-exempt -->
   聚焦回归：Runtime lib **99**、Win32 lib **195 + 2 ignored**、workbench<!-- counts-exempt -->
   **9**、widgets lib **425 + 1 ignored**、`text_editing` **16**；wasm32 全量检查、workspace clippy、<!-- counts-exempt -->
@@ -361,7 +374,7 @@
    （2D + WebGL，800x600 / 1920x1080，3 轮 600 帧，无长帧）。Linux/Xvfb 直接
    全量 workspace 测试（2026-12-11，Xvfb + llvmpipe；`scripts/linux-verify.sh`
    16/16 步 `EXIT_0`、`SKIP_COUNT=0`、末行 `LINUX VERIFY: OK`）：
-   Linux 全量结果 **2445 passed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**。
+   Linux 全量结果 **2445 passed / 48 ignored / 271 targets**，`real_window` **76 + 2 ignored**。<!-- counts-exempt -->
    M2 自动跨浏览器矩阵 `releasePass=true`、`skips=[]`，但
   synthetic DOM composition 不是真实 OS IME；Safari/macOS、真实 IME、完整桌面 WM、
   物理 GPU/多显示器与真人读屏仍未完成。X11 运行期尺寸 pending 已加事件序列

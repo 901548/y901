@@ -1,12 +1,12 @@
 # Y901 框架验收凭证
 
-本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows/Linux/Web 最新快照更新于 2026-12-11：
-0.14 开发工作树（`HEAD=717fddd` 之后的未提交 NON-RELEASE 改动）默认测试
-**2527 passed / 0 failed / 101 ignored / 271 targets**；包含 ignored 的完整运行
-**2628 passed / 0 failed**，inventory **233 binaries / 2619 tests**；`numbers.txt` 绑定<!-- counts-exempt -->
-`HEAD=717fddd` / `WORKTREE_DIRTY=187`，不能作为发布证据。<!-- counts-exempt -->
+本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows/Linux/Web 最新快照更新于 2026-12-12：
+0.14 干净候选树（`HEAD=8f064ce`，`WORKTREE_DIRTY=0`）默认测试
+**2713 passed / 0 failed / 101 ignored / 271 targets**；包含 ignored 的完整运行
+**2814 passed / 0 failed**，inventory **233 binaries / 2619 tests**；`numbers.txt` 绑定<!-- counts-exempt -->
+`HEAD=8f064ce` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
 唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。
-Linux 当前工作树（0.14 NON-RELEASE，`HEAD=717fddd`，`WORKTREE_DIRTY=187`，2026-12-11 Xvfb + llvmpipe 直接全量 workspace 测试）为 **2445 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 passed / 2 ignored**；`scripts/linux-verify.sh` 本轮 **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，`SKIP_COUNT=0`。真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；证据见 [linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-11.log](evidence/cross-platform/linux-verify-2026-12-11.log)、[web-smoke-2026-12-11.log](evidence/cross-platform/web-smoke-2026-12-11.log)。
+Linux 当前工作树（干净候选树，0.14，`HEAD=7bc7b73`，`WORKTREE_DIRTY=0`，2026-12-12 Xvfb + llvmpipe 直接全量 workspace 测试）为 **2631 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 passed / 2 ignored**；`scripts/linux-verify.sh` 本轮 **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，`SKIP_COUNT=0`。真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；证据见 [linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-11.log](evidence/cross-platform/linux-verify-2026-12-11.log)、[web-smoke-2026-12-11.log](evidence/cross-platform/web-smoke-2026-12-11.log)。
 M3 干净树 `894507f` 的 2204/44/269 是历史快照。<!-- counts-exempt -->
 
 2026-12-10 的 X11/Web 修复追加复验（同一脏工作树，当时 **173** 个脏条目；该项为
@@ -50,10 +50,10 @@ current 资源或串写别的 surface。Web 的瞬态图集/图片上传失败�
 
 | 口径 | 数量 |
 |---|---|
-| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2527 passed / 0 failed / 101 ignored** |
-| `cargo test --workspace --offline -- --include-ignored` | **2628 passed / 0 failed** |
+| `cargo test --workspace --offline`（默认，跳过 `#[ignore]`） | **2713 passed / 0 failed / 101 ignored** |
+| `cargo test --workspace --offline -- --include-ignored` | **2814 passed / 0 failed** |
 
-`include_ignored=2628`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
+`include_ignored=2814`（唯一来源 `docs/evidence/numbers.txt`；该数来自实际 `--include-ignored` 运行，而非默认通过数与 ignored 数相加的推算）。
 
 `#[ignore]` 用例的构成见下表（总数以 `docs/evidence/numbers.txt` 为准）。
 
@@ -108,8 +108,8 @@ Windows 门禁与 Linux 验收是**两套独立证据**：`gate.ps1` 只跑在 W
 
 | 检查 | 结果 |
 |---|---|
-| 默认测试 | **2527 passed / 0 failed / 101 ignored**（271 个测试目标） |
-| `--include-ignored` | **2628 passed / 0 failed** |
+| 默认测试 | **2713 passed / 0 failed / 101 ignored**（271 个测试目标） |
+| `--include-ignored` | **2814 passed / 0 failed** |
 | CommandPalette Web ARIA | dialog 直接子节点只有 textbox 查询框与 listbox；option 嵌在 listbox 下，`aria-activedescendant` 由 listbox 承载；workbench 真实 Chrome DOM 断言 `directOptions=0` / `listboxOptions=4`；`y901-backend-web --features a11y` 与 `y901-a11y` 单测全过；提交 `34213a9` 的 main CI `47985615631` **11/11 全绿** |
 | Widget ID 全局唯一性 | `UiTree::duplicate_ids()` 同时扫描主树与全部浮层；`add_node` / `insert_node` / `open_popup` / `open_modal_popup` 拒绝主树冲突、浮层冲突与新子树内部重复；关闭浮层后 id 可复用。8 条 `id_conflicts` 回归通过 |
 | Web action Debug 脱敏 | `A11yActionWithArgs` 的 `Debug` 固定把 `args` 输出为 `<redacted>`，`target` / `name` 保持可读；字段、构造器与派发契约不变，1 条回归通过 |

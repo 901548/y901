@@ -287,12 +287,12 @@ powershell -File scripts/web-template-smoke.ps1  # 单独验证模板 wasm 的 c
 `-WebSmoke` 会严格要求 `web-smoke.ps1` 末行 `WEB SMOKE: PASS`，并追加
 `web-template-smoke.ps1` 的 `[template-smoke] PASS`；任一失败整次门禁失败，不允许
 用 `-AllowSkip` 把浏览器缺失当成通过。
-Windows 0.14 开发工作树测试快照（2026-12-11，NON-RELEASE）为
-2527 项通过、101 项忽略（271 个测试目标）；`--include-ignored` 实测
-`include_ignored=2628`。`numbers.txt` 绑定 `HEAD=717fddd` / `WORKTREE_DIRTY=187`，
-不能作为发布证据。inventory 为 233 binaries / 2619 tests。<!-- counts-exempt -->
-Linux 0.14 开发工作树测试快照（2026-12-11，`HEAD=717fddd`，`WORKTREE_DIRTY=187`，
-NON-RELEASE；Xvfb + llvmpipe 直接全量 workspace 测试）为 2445 项通过、48 项忽略<!-- counts-exempt -->
+Windows 0.14 干净候选树测试快照（2026-12-12）为
+2713 项通过、101 项忽略（271 个测试目标）；`--include-ignored` 实测
+`include_ignored=2814`。`numbers.txt` 绑定 `HEAD=8f064ce` / `WORKTREE_DIRTY=0`。
+inventory 为 233 binaries / 2619 tests。<!-- counts-exempt -->
+Linux 0.14 干净候选树测试快照（2026-12-12，`HEAD=7bc7b73`，`WORKTREE_DIRTY=0`；
+Xvfb + llvmpipe 直接全量 workspace 测试）为 2631 项通过、48 项忽略<!-- counts-exempt -->
 （271 个测试目标）；`real_window` 76 passed / 2 ignored。2026-12-11 已跑
 `scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，
 `SKIP_COUNT=0`。<!-- counts-exempt -->

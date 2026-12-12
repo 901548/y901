@@ -180,16 +180,16 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
 
 ## 当前证据边界
 
-候选工作树已经通过 Windows 默认全量测试、Linux 16 步、Xvfb + Openbox、
-Win32/UIA、真实 Chrome Web smoke、Workbench release smoke、
-`check-packaging.ps1 -Online` 12/12、独立 path consumer 5/5、fmt/clippy、
-在线与离线 `cargo deny`、`cargo semver-checks` 以及默认
-`perf-gate.ps1 -Offline` 9/9。以上结果都绑定当前脏工作树；以下项目仍需在
-干净树重新取证，本文不把它们写成已发布结论：
+0.14 候选已经通过 Windows 默认全量测试、Linux 16 步、Xvfb + Openbox、
+Win32/UIA、真实 Chrome Web smoke、Workbench release smoke、fmt/clippy、
+在线与离线 `cargo deny` 以及 `cargo semver-checks`。干净候选树的计数与
+真机证据已经归档；以下项目在创建 tag 前仍需按发布顺序完成，本文不把
+候选写成已发布结论：
 
-2026-12-12 最新 Windows 复验快照（比例文本管线与 bidi 回归后）：**2723
-passed / 0 failed / 101 ignored / 275 targets**；Linux 最近一次复验为
-2026-12-11 的 **2445 passed / 0 failed / 48 ignored / 271 targets**，
+2026-12-12 最新干净候选树 Windows 复验快照（比例文本管线与 bidi 回归后）：
+**2713 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored`
+**2814 passed**；Linux 干净候选树复验为 **2631 passed / 0 failed /
+48 ignored / 271 targets**（`HEAD=7bc7b73`、`WORKTREE_DIRTY=0`），
 `scripts/linux-verify.sh` **16/16 步 `EXIT_0`**；`gate.ps1 -WebSmoke -Online`
 返回 **`GATE OK`**，真实 Chrome 严格 smoke 末行 **`WEB SMOKE: PASS`**
 （真实 GPU WebGL2）；inventory 为 **233 binaries / 2619 tests**，
@@ -197,13 +197,14 @@ passed / 0 failed / 101 ignored / 275 targets**；Linux 最近一次复验为
 （[summary](evidence/performance/perf-gate-summary-2026-12-11-0.14.json)、
 [log](evidence/performance/perf-gate-2026-12-11-0.14.log)）。
 
-- Windows 严格 `gate.ps1 -ReleaseEvidence -Online -WebSmoke -A11ySmoke`；
-- NVDA 音频/ASR 与 Win32 微软拼音的新 provenance 证据；
-- Linux `WORKTREE_DIRTY=0` 的 16/16 证据；
-- Safari/macOS CI artifact 与 `check-safari-evidence.mjs` 校验；
-- Web 真实 OS IME、物理多显示器、完整桌面 WM 与真人读屏；
-- 干净树重跑后的性能门禁、打包、consumer 与 docs.rs；
+- 最终文档提交的 CI 与 Safari/macOS artifact 重跑；
+- 严格 `check-release-readiness.ps1 -Online -RequireReady -PrePublish`；
+- `check-packaging.ps1 -Online`、独立 consumer 与发布性能门禁；
 - annotated `v0.14.0` tag、crates.io 12/12 上传与 GitHub Release。
+
+Windows 严格 gate、NVDA 音频/ASR、Win32 微软拼音 provenance、Linux
+`WORKTREE_DIRTY=0` 的 16/16 与 Safari artifact 校验已经归档；物理多显示器、
+完整桌面 WM 与 docs.rs 发布后检查仍是 0.14 的已知验收边界。
 
 发布完成后，本文件的状态段、证据表与 [STATUS.md](STATUS.md) 必须一起更新；
 不得只改版本号或只改本文件就宣布发布。
