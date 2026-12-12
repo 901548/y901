@@ -1,5 +1,17 @@
 # 交接文档（HANDOFF）
 
+> **Shaped Label CI 修复与远端全绿（2026-12-12，0.14 候选）**：
+> Linux Noto 字体下 `shaped_text_label` 暴露两个问题：行尾空格被计入绘制宽度，
+> 以及 run 级绘制让旧“每行一次 `draw_text`”计数失真。新增
+> `RenderCtx::draw_text_line`：默认整行一次 shaping，内置 Soft/Gpu/D3D 后端
+> 覆写为逐 run 绘制；`TextLabel` 绘制前裁剪行尾空白并按可见末尾裁剪 run。
+> 提交 `9699619`（源码）与 `2beb352`（workbench `Cargo.lock` 刷新）。
+> GitHub Actions `48960837824`（CI）与 `48960837825`（Safari）全绿。
+> 本地 `shaped_text_label` **2/2**（Windows + WSL Noto）、`text_m1_matrix`
+> **13/13**、`widgets --features shaping --lib` **488 passed / 1 ignored**、
+> workspace lib clippy 与 wasm32 check PASS。工作树仍只保留本地测试资产；
+> 0.14 仍未 tag / publish。
+>
 > **Bidi 光标视觉左右移动（2026-12-12，同一候选工作树，NON-RELEASE）**：
 > `TextInput` / `TextArea` 的普通 `Left` / `Right` 在 shaped RTL 或混合 bidi
 > 行上改为按视觉 caret X 选择相邻停靠点，不再直接按逻辑字节前后移动。

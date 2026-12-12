@@ -2,6 +2,13 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
+- **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: 修复 shaped Label
+  在 Linux Noto 字体下的行宽与绘制问题：行尾空白不再参与绘制，绘制入口收敛为
+  `RenderCtx::draw_text_line`（默认整行一次，内置 Soft/Gpu/D3D 逐 run）。
+  提交 `9699619`、`2beb352`；GitHub Actions `48960837824`（CI）与
+  `48960837825`（Safari）全绿。`shaped_text_label` 2/2（Windows + WSL）、
+  `text_m1_matrix` 13/13、widgets shaping lib 488/488、workspace lib clippy
+  与 wasm32 check PASS；工作树仅保留本地测试资产。<!-- counts-exempt -->
 - **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: `TextInput` / `TextArea`
   普通 `Left` / `Right` 在 shaped RTL / 混合 bidi 行按视觉 caret X 导航；
   `shape_line_runs_with_caret_stops()` 保留 run 边界双 caret，编辑器保存视觉
