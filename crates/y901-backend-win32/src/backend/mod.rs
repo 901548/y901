@@ -15,7 +15,7 @@ pub mod font;
 use windows_sys::Win32::Foundation::HWND;
 
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId, StageTimes};
-use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextDirection, TextMetrics, TextStyle};
+use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextDirection, TextMetrics, TextRun, TextStyle};
 // 字形顶部公式只有一份实现（软/硬后端共用，防止两边漂移）
 use y901_render::font::glyph_top;
 use y901_render::gpu::{AtlasDelta, AtlasUpdate};
@@ -2209,6 +2209,17 @@ fn plan_batches(instance_count: usize, image_marks: &[(usize, usize, u64)], out:
 }
 
 impl RenderCtx for D3dBackend {
+    fn draw_text_line(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+        _direction: TextDirection,
+    ) -> f32 {
+        self.draw_text_runs(origin, text, style, runs)
+    }
+
     fn upload_texture(
         &mut self,
         width: u32,

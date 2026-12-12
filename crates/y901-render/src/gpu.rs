@@ -15,7 +15,7 @@ use y901_ui::image::{ImageStyle, TextureId};
 use y901_ui::theme::Theme;
 use y901_ui::{
     Color, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection,
-    TextMetrics, TextStyle,
+    TextMetrics, TextRun, TextStyle,
 };
 
 use crate::font::{glyph_top, DirtyRect, FontEngine};
@@ -1134,6 +1134,17 @@ impl RenderCtx for GpuCanvas<'_> {
             .set_viewport(self.soft.width(), self.soft.height());
         self.scene.begin_frame();
         self.soft.begin_text_frame();
+    }
+
+    fn draw_text_line(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+        _direction: TextDirection,
+    ) -> f32 {
+        self.draw_text_runs(origin, text, style, runs)
     }
 
     fn animation(&self, key: u64) -> f32 {

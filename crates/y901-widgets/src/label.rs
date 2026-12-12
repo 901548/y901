@@ -323,16 +323,21 @@ impl Widget for TextLabel {
             if line.start >= line.end {
                 continue;
             }
-            let line_text = text.get(line.start..line.end).unwrap_or("");
+            let visible_end = trim_trailing_whitespace(&text, line.start, line.end);
+            if visible_end <= line.start {
+                continue;
+            }
+            let line_text = text.get(line.start..visible_end).unwrap_or("");
             if line_text.is_empty() {
                 continue;
             }
-            ctx.draw_text_runs(
-                Pos::new(self.rect.x, top + line.top),
-                line_text,
-                &style,
-                &line.runs,
-            );
+            let pos = Pos::new(self.rect.x, top + line.top);
+            if visible_end == line.end {
+                ctx.draw_text_line(pos, line_text, &style, &line.runs, line.direction);
+            } else {
+                let runs = y901_ui::clip_line_runs(&line.runs, visible_end - line.start);
+                ctx.draw_text_line(pos, line_text, &style, &runs, line.direction);
+            }
         }
     }
 
@@ -363,6 +368,20 @@ impl Widget for TextLabel {
             sig.unsubscribe(&self.id);
         }
     }
+}
+
+fn trim_trailing_whitespace(text: &str, start: usize, end: usize) -> usize {
+    let mut end = end.min(text.len()).max(start);
+    while end > start {
+        let Some((offset, ch)) = text[start..end].char_indices().next_back() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        end = start + offset;
+    }
+    end
 }
 
 impl TextLabel {

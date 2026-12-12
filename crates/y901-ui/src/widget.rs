@@ -962,6 +962,24 @@ pub trait RenderCtx: TextMetrics {
         pen_x - origin.x
     }
 
+    /// 在 `origin` 绘制一条已完成排版与 bidi 解析的视觉行，返回推进宽度。
+    ///
+    /// `runs` 与 `text` 使用行内相对字节区间，`direction` 是该行的基础方向。
+    /// 默认实现把整行交给 [`RenderCtx::draw_text_directional`] 一次 shaping，
+    /// 适用于不区分 run 的后端与测试替身；内置后端覆写为
+    /// [`RenderCtx::draw_text_runs`]，避免在软换行边界重新解析中性字符方向。
+    fn draw_text_line(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+        direction: TextDirection,
+    ) -> f32 {
+        let _ = runs;
+        self.draw_text_directional(origin, text, style, direction)
+    }
+
     /// 绘制单个字符，返回实际占用宽度（像素）。
     ///
     /// 默认实现用**栈上** `[u8; 4]` 编码成 UTF-8 后转调 [`RenderCtx::draw_text`]，

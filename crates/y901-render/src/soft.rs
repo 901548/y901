@@ -18,7 +18,7 @@ use y901_ui::theme::Theme;
 use y901_ui::TextGlyph;
 use y901_ui::{
     Color, Edges, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection,
-    TextMetrics, TextStyle,
+    TextMetrics, TextRun, TextStyle,
 };
 
 use crate::font::{FontEngine, GlyphCoverage};
@@ -2185,6 +2185,17 @@ impl RenderCtx for SoftBackend {
             let _ = direction;
             self.draw_text(origin, text, style)
         }
+    }
+
+    fn draw_text_line(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+        _direction: TextDirection,
+    ) -> f32 {
+        self.draw_text_runs(origin, text, style, runs)
     }
 
     /// 压入一层不透明度（委托给 RenderState，嵌套乘积）。

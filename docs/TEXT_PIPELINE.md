@@ -197,8 +197,11 @@ Web / Win32 / Soft / GPU 后端都必须复用 `physical_text_px()` 与 `ascent_
    落点保留边界亲和性，避免在双向文本中跳格或漏掉 caret。
 6. 规范行尾空格：不参与可见宽度，但保留在行范围内供光标/选区使用。
 7. 汇总 `LaidOutText`。每个 `LineBox` 同时保存基础方向与视觉 `runs`；Label、
-   Button 和 TextArea 绘制时调用 `RenderCtx::draw_text_runs`，消费同一组 run，
-   禁止在绘制阶段再次让 Bidi 算法切分整行。
+   Button 和 TextArea 绘制时消费同一组 run，禁止在绘制阶段再次让 Bidi 算法
+   切分整行。控件统一调用 `RenderCtx::draw_text_line`：默认实现把整行交给
+   `draw_text_directional` 一次 shaping（测试替身与不支持 run 的后端），内置
+   Soft/Gpu/D3D 后端覆写为 `draw_text_runs`。行尾空白不进入可见宽度，也不
+   参与绘制；绘制前按可见末尾裁剪文本与 run。
 
 `min_content_width()` 取每条 UAX #14 断行机会之间不可再拆片段的最大 shaped 宽度；
 中文等可在字间断行的文本得到单簇宽度，拉丁文得到最长单词宽度。它用于表格列宽与
