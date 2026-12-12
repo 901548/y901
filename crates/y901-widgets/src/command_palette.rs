@@ -12,6 +12,8 @@ use y901_ui::{
     TextMetrics, TextStyle, UiEvent, Widget,
 };
 
+use crate::single_line_text;
+
 /// 面板最大宽度（逻辑像素）。
 const PANEL_MAX_W: f32 = 640.0;
 /// 面板最大高度（逻辑像素）。
@@ -240,11 +242,11 @@ impl CommandPalette {
         &self.query
     }
 
-    /// 程序化设置查询并重建过滤结果。
+    /// 程序化设置查询并重建过滤结果；查询是单行语义，段落分隔符会归一化为空格。
     ///
     /// 这会清空 preedit，并把高亮重置到第一条结果。
     pub fn set_query(&mut self, query: impl Into<String>) {
-        self.query = query.into();
+        self.query = single_line_text(query);
         self.preedit.clear();
         self.last_ime_anchor = None;
         self.rebuild_filter(true);
@@ -685,7 +687,8 @@ impl Widget for CommandPalette {
                     Key::Char(character)
                         if !character.is_control() && !modifiers.ctrl && !modifiers.alt =>
                     {
-                        self.query.push(*character);
+                        self.query
+                            .push_str(&single_line_text(character.to_string()));
                         self.preedit.clear();
                         self.last_ime_anchor = None;
                         ctx.clear_ime_candidate();
@@ -696,10 +699,11 @@ impl Widget for CommandPalette {
                 }
             }
             UiEvent::Text(text) => {
+                let text = single_line_text(text.clone());
                 if text.is_empty() {
                     return EventResult::Handled;
                 }
-                self.query.push_str(text);
+                self.query.push_str(&text);
                 self.preedit.clear();
                 self.last_ime_anchor = None;
                 ctx.clear_ime_candidate();
@@ -707,11 +711,12 @@ impl Widget for CommandPalette {
                 EventResult::Relayout
             }
             UiEvent::Compose(text) => {
-                if self.preedit == *text {
+                let text = single_line_text(text.clone());
+                if self.preedit == text {
                     return EventResult::Handled;
                 }
                 let anchor = self.last_ime_anchor;
-                self.preedit = text.clone();
+                self.preedit = text;
                 self.last_ime_anchor = None;
                 if let Some(anchor) = anchor {
                     ctx.set_ime_candidate(anchor);
@@ -1486,6 +1491,51 @@ mod tests {
             EventResult::Relayout
         );
         assert_eq!(palette.query(), "gi");
+    }
+
+    #[test]
+    fn query_and_preedit_normalize_unicode_line_separators() {
+        let mut palette =
+            CommandPalette::new("palette").commands(vec![PaletteCommand::new("x", "alpha beta")]);
+        palette.open();
+        let mut ctx = ctx();
+
+        palette.set_query("alpha\u{0085}beta");
+        assert_eq!(palette.query(), "alpha beta");
+        assert_eq!(
+            palette.filtered_commands().len(),
+            1,
+            "过滤必须使用归一化后的查询"
+        );
+
+        assert_eq!(
+            palette.event(&mut ctx, &UiEvent::Compose("组\u{2028}字".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(palette.preedit(), "组 字");
+        assert_eq!(palette.query(), "alpha beta");
+
+        assert_eq!(
+            palette.event(&mut ctx, &UiEvent::Text(" gamma\r\ndelta".into())),
+            EventResult::Relayout
+        );
+        assert_eq!(palette.query(), "alpha beta gamma delta");
+
+        assert_eq!(
+            palette.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: Key::Char('\u{2028}'),
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(palette.query(), "alpha beta gamma delta ");
+        assert!(!palette
+            .query()
+            .chars()
+            .any(|ch| matches!(ch, '\r' | '\n' | '\u{0085}' | '\u{2028}')));
     }
 
     #[test]

@@ -656,7 +656,8 @@ impl Widget for TreeView {
                 .unwrap_or_default();
             let tx = self.text_x(depth);
             let ty = r.y + (r.h - ctx.line_height(&style)) * 0.5;
-            ctx.draw_text(Pos::new(tx, ty), &label, &style);
+            let direction = y901_ui::bidi_paragraph_direction(&label);
+            ctx.draw_text_directional(Pos::new(tx, ty), &label, &style, direction);
         }
         ctx.pop_clip();
     }

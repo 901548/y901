@@ -437,7 +437,8 @@ impl Accordion {
             return Vec::new();
         }
         let mut lines = Vec::new();
-        for paragraph in text.split('\n') {
+        for range in y901_ui::paragraph_ranges(text) {
+            let paragraph = &text[range];
             if paragraph.is_empty() {
                 lines.push(String::new());
                 continue;
@@ -485,7 +486,8 @@ impl Accordion {
                 + 2.0 * HEADER_PAD_X * scale;
             width = width.max(header);
             if !section.content.is_empty() {
-                for line in section.content.split('\n') {
+                for range in y901_ui::paragraph_ranges(&section.content) {
+                    let line = &section.content[range];
                     width =
                         width.max(metrics.measure_text(line, &style).w + 2.0 * BODY_PAD_X * scale);
                 }
@@ -1332,6 +1334,19 @@ mod tests {
             .lines
             .iter()
             .all(|line| metrics.measure_text(line, &style).w <= 64.0));
+    }
+
+    #[test]
+    fn body_content_honours_all_unicode_paragraph_separators() {
+        let mut accordion = Accordion::new(
+            "a",
+            vec![AccordionSection::with_content(
+                "title",
+                "one\r\ntwo\u{2028}three\u{2029}four",
+            )],
+        );
+        arrange(&mut accordion, 300.0, 1.0);
+        assert_eq!(accordion.layout[0].lines, ["one", "two", "three", "four"]);
     }
 
     #[test]

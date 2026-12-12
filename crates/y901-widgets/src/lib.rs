@@ -142,6 +142,36 @@ pub(crate) fn action_arg_index(args: &y901_ui::json::Json, len: usize) -> Option
     action_arg_integer(args, "index").filter(|index| *index < len)
 }
 
+/// 单行控件还要拦住的强制断行：VT/FF 不属于 Bidi 段落分隔符，但排版引擎会把
+/// 它们当作 mandatory break；若保留在 buffer 里，单行控件会被切成两行。
+pub(crate) fn is_single_line_separator(ch: char) -> bool {
+    y901_ui::is_paragraph_separator(ch) || matches!(ch, '\u{000B}' | '\u{000C}')
+}
+
+/// 单行控件唯一允许进入缓冲区的换行规范：每个段落/强制换行变成一个空格。
+///
+/// CRLF 是一个分隔符（只产生一个空格）；LF、CR、U+001C..=U+001E、U+0085、
+/// U+2028、U+2029、VT、FF 也统一归一化，避免 Bidi 或强制断行把单行控件切成两行。
+pub(crate) fn single_line_text(text: impl Into<String>) -> String {
+    let text = text.into();
+    if !text.chars().any(is_single_line_separator) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if is_single_line_separator(ch) {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub use alert::{Alert, AlertKind};
 pub use empty_state::EmptyState;
 pub use error_state::ErrorState;

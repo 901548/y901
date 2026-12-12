@@ -14,9 +14,11 @@
 use std::collections::BTreeMap;
 
 use y901_ui::theme::Theme;
+#[cfg(feature = "shaping")]
+use y901_ui::TextGlyph;
 use y901_ui::{
-    Color, Edges, Pos, Rect, RenderCtx, ShapedLineMetrics, Size, TextDirection, TextMetrics,
-    TextStyle,
+    Color, Edges, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection,
+    TextMetrics, TextStyle,
 };
 
 use crate::font::{FontEngine, GlyphCoverage};
@@ -134,6 +136,8 @@ pub struct SoftBackend {
     next_texture: u64,
     text: Box<dyn super::font::FontEngine>,
     cell: Size,
+    /// 字体内容版本；`set_font` 递增，供上层布局缓存失效。
+    font_revision: u64,
     /// **DPI 缩放（物理 / 逻辑）**。默认 1.0（X11 / 测试），
     /// 由平台层在窗口创建后注入（Windows 软渲染 fallback 也注入）。
     dpi_scale: f32,
@@ -191,16 +195,6 @@ fn center_sample_index(dst: u32, source_len: u32, target_len: u32) -> u32 {
     debug_assert!(source_len > 0 && target_len > 0);
     ((((dst as f32 + 0.5) * source_len as f32) / target_len as f32).floor() as u32)
         .min(source_len - 1)
-}
-
-/// 将基准引擎 ascent 换算为目标像素字号的 ascent。
-#[inline]
-fn ascent_at_size(base_ascent: f32, base_size: f32, target_size: f32) -> f32 {
-    if base_size.is_finite() && base_size > 0.0 {
-        base_ascent * target_size / base_size
-    } else {
-        base_ascent
-    }
 }
 
 /// 一个 1:1 贴图的字形位置（目标坐标 + 图集区域）。
@@ -738,6 +732,7 @@ impl SoftBackend {
             next_texture: 0,
             text: font,
             cell,
+            font_revision: 0,
             state: crate::render_state::RenderState::new(theme.unwrap_or(Theme::DARK)),
             clear_color: Color::rgba(0.02, 0.02, 0.03, 1.0),
             dpi_scale: 1.0,
@@ -775,6 +770,7 @@ impl SoftBackend {
             next_texture: 0,
             text: font,
             cell,
+            font_revision: 0,
             clear_color: Color::rgba(0.02, 0.02, 0.03, 1.0),
             dpi_scale: 1.0,
             proportional_text: false,
@@ -829,6 +825,7 @@ impl SoftBackend {
     pub fn set_font(&mut self, engine: Box<dyn FontEngine>, cell: Size) {
         self.text = engine;
         self.cell = cell;
+        self.font_revision = self.font_revision.wrapping_add(1);
         self.coverage_cache.clear();
         self.missing_glyph_counts.clear();
         self.missing_glyph_log_count = 0;
@@ -1070,10 +1067,7 @@ impl TextMetrics for SoftBackend {
         #[cfg(feature = "shaping")]
         {
             if crate::text::needs_shaping(text) {
-                let px = match style.size {
-                    Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
-                    _ => self.text.size_px() * self.dpi_scale,
-                };
+                let px = self.physical_px(style);
                 if let Some(layout) = self.cached_shaped_layout(text, px) {
                     return Size::new(layout.layout.width, cell.h);
                 }
@@ -1088,10 +1082,7 @@ impl TextMetrics for SoftBackend {
             // **无显式字号时用引擎基准字号**：
             // 光栅化用的就是它，用 `cell.w`(8) 会算出半宽的 advance，
             // 而字形仍按 16px 画 ⇒ **所有字重叠在一起**。
-            let px = match style.size {
-                Some(px) if px > 0.0 => px * self.dpi_scale,
-                _ => self.text.size_px() * self.dpi_scale,
-            };
+            let px = self.physical_px(style);
             // 与 `draw_text_sized` 共用 `advance_of`：异常/零/负 advance 必须回退到
             // 同一套格宽，否则测量宽度与实际绘制推进在缺字时不一致。
             let w: f32 = text.chars().map(|c| self.advance_of(c, px, cell.w)).sum();
@@ -1105,10 +1096,7 @@ impl TextMetrics for SoftBackend {
         #[cfg(feature = "shaping")]
         {
             if crate::text::needs_shaping(text) {
-                let px = match style.size {
-                    Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
-                    _ => self.text.size_px() * self.dpi_scale,
-                };
+                let px = self.physical_px(style);
                 if let Some(layout) = self.cached_shaped_layout(text, px) {
                     return Some(ShapedLineMetrics {
                         width: layout.layout.width,
@@ -1142,10 +1130,7 @@ impl TextMetrics for SoftBackend {
         #[cfg(feature = "shaping")]
         {
             if direction != TextDirection::Auto || crate::text::needs_shaping(text) {
-                let px = match style.size {
-                    Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
-                    _ => self.text.size_px() * self.dpi_scale,
-                };
+                let px = self.physical_px(style);
                 if let Some(layout) = self.cached_shaped_layout_directional(text, px, direction) {
                     return Some(ShapedLineMetrics {
                         width: layout.layout.width,
@@ -1170,13 +1155,65 @@ impl TextMetrics for SoftBackend {
         }
     }
 
+    fn shaped_line_full(&self, text: &str, style: &TextStyle) -> Option<ShapedLineLayout> {
+        self.shaped_line_full_directional(text, style, TextDirection::Auto)
+    }
+
+    fn shaped_line_full_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineLayout> {
+        #[cfg(feature = "shaping")]
+        {
+            // 这里**不**先问 `needs_shaping`：比例排版需要 kerning/ligature 的真实
+            // advance 与 glyph id，即使文本只含 Latin。
+            let px = self.physical_px(style);
+            if let Some(layout) = self.cached_shaped_layout_directional(text, px, direction) {
+                let mut carets: Vec<y901_ui::TextCaret> = layout
+                    .layout
+                    .carets
+                    .iter()
+                    .map(|caret| y901_ui::TextCaret {
+                        offset: caret.byte,
+                        x: caret.x,
+                    })
+                    .collect();
+                if carets.is_empty() {
+                    carets.push(y901_ui::TextCaret { offset: 0, x: 0.0 });
+                }
+                let glyphs = layout
+                    .layout
+                    .glyphs
+                    .iter()
+                    .map(|glyph| TextGlyph {
+                        offset: glyph.cluster,
+                        face: glyph.face,
+                        glyph: glyph.glyph,
+                        x: glyph.x,
+                        y: glyph.y,
+                    })
+                    .collect();
+                return Some(ShapedLineLayout {
+                    width: layout.layout.width,
+                    carets,
+                    glyphs,
+                });
+            }
+            None
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style, direction);
+            None
+        }
+    }
+
     fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
         #[cfg(feature = "shaping")]
         if crate::text::needs_shaping(text) {
-            let px = match style.size {
-                Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
-                _ => self.text.size_px() * self.dpi_scale,
-            };
+            let px = self.physical_px(style);
             if let Some(layout) = self.cached_shaped_layout(text, px) {
                 return layout.layout.caret_x(offset);
             }
@@ -1187,10 +1224,7 @@ impl TextMetrics for SoftBackend {
     fn caret_offset(&self, text: &str, x: f32, style: &TextStyle) -> usize {
         #[cfg(feature = "shaping")]
         if crate::text::needs_shaping(text) {
-            let px = match style.size {
-                Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
-                _ => self.text.size_px() * self.dpi_scale,
-            };
+            let px = self.physical_px(style);
             if let Some(layout) = self.cached_shaped_layout(text, px) {
                 return layout.layout.caret_offset(x);
             }
@@ -1205,18 +1239,29 @@ impl TextMetrics for SoftBackend {
         }
     }
 
+    fn baseline_offset(&self, style: &TextStyle) -> f32 {
+        let px = self.physical_px(style);
+        crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px)
+    }
+
     /// 墨迹深度 = `(ascent + descent) × 字号比`（见 `TextMetrics::ink_bounds`）。
     fn ink_bounds(&self, style: &TextStyle) -> (f32, f32) {
-        let base_px = self.cell.h.max(1.0);
-        let px = match style.size {
-            Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
-            _ => base_px,
-        };
-        let k = px / base_px;
-        (0.0, (self.text.ascent() + self.text.descent()) * k)
+        let px = self.physical_px(style);
+        (
+            0.0,
+            crate::font::ascent_at_size(
+                self.text.ascent() + self.text.descent(),
+                self.text.size_px(),
+                px,
+            ),
+        )
     }
     fn scale(&self) -> f32 {
         self.dpi_scale
+    }
+
+    fn font_revision(&self) -> u64 {
+        self.font_revision
     }
 }
 
@@ -1253,6 +1298,13 @@ fn cell_caret_offset(metrics: &dyn TextMetrics, text: &str, x: f32, style: &Text
 }
 
 impl SoftBackend {
+    /// 当前样式最终使用的物理字号。
+    ///
+    /// 缺省字号直接取引擎已物理化的基准字号；显式逻辑字号才乘窗口 DPI。
+    fn physical_px(&self, style: &TextStyle) -> f32 {
+        crate::font::physical_text_px(style.size, self.text.size_px(), self.dpi_scale, 1.0)
+    }
+
     /// **按字号绘制文本**（per-text 字号）。
     ///
     /// 组合方式（**字号与变换缩放的关系**）：
@@ -1395,13 +1447,21 @@ impl SoftBackend {
         let mapped = self.map_point(origin);
         let origin = Pos::new(mapped.x, mapped.y);
         let scale = self.map_scale();
-        let base_px = style_px.unwrap_or(self.text.size_px());
-        let px_final = (base_px * self.dpi_scale * scale).max(1.0);
+        let px_final =
+            crate::font::physical_text_px(style_px, self.text.size_px(), self.dpi_scale, scale);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
-        let ascent = ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
+        let ascent = crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
 
         let Some(layout) = self.cached_shaped_layout_directional(text, px_final, direction) else {
-            return self.draw_text_sized(user_origin, text, style, base_px);
+            let fallback_px = style_px.filter(|px| px.is_finite() && *px > 0.0).unwrap_or(
+                self.text.size_px()
+                    / if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
+                        self.dpi_scale
+                    } else {
+                        1.0
+                    },
+            );
+            return self.draw_text_sized(user_origin, text, style, fallback_px);
         };
         self.observe_text_coverage(text);
         let width = layout.layout.width;
@@ -1475,13 +1535,14 @@ impl SoftBackend {
         let origin = Pos::new(mapped.x, mapped.y);
         let scale = self.map_scale();
         // **DPI × 变换缩放**（两个不同来源，不重复）。
-        let px_final = (px * self.dpi_scale * scale).max(1.0);
+        let px_final =
+            crate::font::physical_text_px(Some(px), self.text.size_px(), self.dpi_scale, scale);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
         self.observe_text_coverage(text);
         // 与旧路径同式：基线 = 顶部 + ascent
         // 引擎返回的是其基准字号的像素级 ascent；按 px_final / size_px 缩放，
         // 而不是按 cell_h / self.cell.h（可能是整数取整后的格高）近似换算。
-        let ascent = ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
+        let ascent = crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
         let atlas_size = self.text.atlas_size() as usize;
         // 覆盖率 → 像素的查找表（见 `draw_text` 里的说明）：逐位等价，且把浮点运算
         // 从"每像素"降到"每绘制一次"。
@@ -2598,6 +2659,7 @@ mod shaped_text_tests {
         let text = "مرحبا بالعالم";
         let cell = y901_ui::Size::new(8.0, 16.0);
         let first = b.cached_shaped_layout(text, 16.0).expect("首次排版");
+        let revision = b.font_revision();
 
         let replacement = crate::MyFontEngine::new(
             crate::load_font(&crate::default_test_font_path()).expect("font"),
@@ -2606,6 +2668,7 @@ mod shaped_text_tests {
         )
         .expect("replacement engine");
         b.set_font(Box::new(replacement), cell);
+        assert_eq!(b.font_revision(), revision.wrapping_add(1));
 
         {
             let cache = b
@@ -2628,6 +2691,60 @@ mod shaped_text_tests {
         assert!(
             first.layout.width > 0.0,
             "缓存清空后，已取出的旧 Arc 仍应保持有效"
+        );
+    }
+
+    #[test]
+    fn dpi_is_not_applied_twice_to_the_engine_default_size() {
+        let (cw, ch) = crate::cell_metrics_for(20.0);
+        let engine = crate::MyFontEngine::new(
+            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            20.0,
+            y901_ui::Size::new(cw, ch),
+        )
+        .expect("engine");
+        let mut b =
+            SoftBackend::new_headless(300, 60, Box::new(engine), y901_ui::Size::new(cw, ch))
+                .expect("soft");
+        b.set_dpi_scale(2.0);
+
+        let text = "مرحبا";
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let expected = b
+            .cached_shaped_layout(text, 20.0)
+            .expect("engine-size shaping");
+        assert_eq!(
+            b.measure_text(text, &style).w,
+            expected.layout.width,
+            "缺省字号必须直接使用物理化的引擎字号"
+        );
+        assert_eq!(
+            b.shaped_line_full(text, &style)
+                .expect("full shaping")
+                .width,
+            expected.layout.width
+        );
+        let drawn = b.draw_text_shaped(y901_ui::Pos::new(4.0, 8.0), text, &style, None);
+        assert_eq!(
+            drawn, expected.layout.width,
+            "绘制与测量必须使用同一个物理字号"
+        );
+
+        let expected_baseline =
+            crate::font::ascent_at_size(b.text.ascent(), b.text.size_px(), 20.0);
+        assert!(
+            (b.baseline_offset(&style) - expected_baseline).abs() < 1e-3,
+            "缺省字号基线不得随 DPI 二次缩放"
+        );
+
+        let explicit = TextStyle {
+            size: Some(10.0),
+            ..style
+        };
+        assert_eq!(
+            b.measure_text(text, &explicit).w,
+            expected.layout.width,
+            "逻辑字号 10 × DPI 2 应与引擎物理字号 20 完全同宽"
         );
     }
 
@@ -2788,7 +2905,7 @@ mod glyph_top_tests {
 
     #[test]
     fn sized_baseline_scales_from_base_font_size() {
-        use super::ascent_at_size;
+        use crate::font::ascent_at_size;
 
         let base_ascent = 16.0;
         let base_size = 32.0;

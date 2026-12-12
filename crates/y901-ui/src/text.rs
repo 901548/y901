@@ -13,6 +13,8 @@
 //! 不按 UTF-8 字节、也不按 `char`。
 //!
 //! 已知限制（刻意的）：不做 bidi，不折行（折行在控件层按可视宽度做）。
+//! 逻辑行边界与 [`crate::wrap::paragraph_ranges`] 使用同一组 Unicode 段落分隔符
+//! （LF、CR、CRLF、U+001C..=U+001E、U+0085、U+2028、U+2029）。
 
 use crate::color::TextStyle;
 use crate::widget::TextMetrics;
@@ -658,21 +660,37 @@ impl TextBuffer {
     // ---------- 行 ----------
 
     /// 包含 `offset` 的行的起始字节。
+    ///
+    /// 行边界与 [`crate::wrap::paragraph_ranges`] 同源：LF、CR、CRLF、
+    /// U+001C..=U+001E（FS/GS/RS）、U+0085 NEXT LINE、U+2028 LINE SEPARATOR
+    /// 与 U+2029 PARAGRAPH SEPARATOR 都结束一行。CRLF 被视为一个分隔符。
     pub fn line_start(&self, offset: usize) -> usize {
         let offset = self.snap(offset);
-        match self.text[..offset].rfind('\n') {
-            Some(idx) => idx + 1,
-            None => 0,
+        for (index, ch) in self.text[..offset].char_indices().rev() {
+            if crate::wrap::is_paragraph_separator(ch) {
+                // 光标停在 CRLF 的 LF 上时，分隔符尚未完整跨过；仍归属
+                // 上一行，行为与旧版按 '\n' 扫描保持一致。
+                if ch == '\r' && offset == index + 1 && self.text[index + 1..].starts_with('\n') {
+                    continue;
+                }
+                return index + ch.len_utf8();
+            }
         }
+        0
     }
 
     /// 包含 `offset` 的行的结束字节（不含换行符）。
+    ///
+    /// 任何 Unicode 段落分隔符之前都算行尾；CRLF 的 `\r` 是行尾位置，
+    /// `\n` 只用于让下一行从两个字节之后开始。
     pub fn line_end(&self, offset: usize) -> usize {
         let offset = self.snap(offset);
-        match self.text[offset..].find('\n') {
-            Some(idx) => offset + idx,
-            None => self.text.len(),
+        for (index, ch) in self.text[offset..].char_indices() {
+            if crate::wrap::is_paragraph_separator(ch) {
+                return offset + index;
+            }
         }
+        self.text.len()
     }
 
     /// 光标所在行的 (start, end)。
@@ -1129,6 +1147,47 @@ mod tests {
 
         // 反向：点 x=17 应落到第二行第 2 个字符之后
         assert_eq!(buf.offset_for_x(17.0, &Mono, &s), 6);
+    }
+
+    #[test]
+    fn line_bounds_follow_all_unicode_paragraph_separators() {
+        let text = "ab\r\ncd\u{2028}ef\u{2029}gh\u{0085}ij\u{001C}kl";
+        let mut buf = TextBuffer::from_text(text);
+
+        assert_eq!(buf.line_start(0), 0);
+        assert_eq!(buf.line_end(0), 2, "CRLF 之前是行尾");
+        assert_eq!(buf.line_start(2), 0, "光标在 CR 上仍属于上一行");
+        assert_eq!(buf.line_start(3), 0, "光标在 CRLF 的 LF 上仍属于上一行");
+        assert_eq!(buf.line_start(4), 4, "CRLF 必须整体跨过");
+        assert_eq!(buf.line_end(4), 6);
+        assert_eq!(buf.line_start(9), 9, "U+2028 必须结束一行");
+        assert_eq!(buf.line_end(9), 11);
+        assert_eq!(buf.line_start(14), 14, "U+2029 必须结束一行");
+        assert_eq!(buf.line_end(14), 16);
+        assert_eq!(buf.line_start(18), 18, "U+0085 必须结束一行");
+        assert_eq!(buf.line_end(18), 20);
+        assert_eq!(buf.line_start(21), 21, "U+001C 必须结束一行");
+        assert_eq!(buf.line_end(21), 23);
+
+        buf.set_cursor(10);
+        assert_eq!(buf.current_line(), (9, 11));
+        assert_eq!(buf.current_line_text(), "ef");
+        assert!(buf.move_line_start(false));
+        assert_eq!(buf.cursor(), 9);
+        assert!(buf.move_line_end(false));
+        assert_eq!(buf.cursor(), 11);
+    }
+
+    #[test]
+    fn trailing_paragraph_separator_exposes_an_empty_last_line() {
+        let text = "ab\u{2029}";
+        let mut buf = TextBuffer::from_text(text);
+        assert_eq!(buf.line_end(0), 2);
+        assert_eq!(buf.line_start(text.len()), text.len());
+        assert_eq!(buf.current_line(), (text.len(), text.len()));
+        assert_eq!(buf.current_line_text(), "");
+        assert!(!buf.move_line_start(false));
+        assert!(!buf.move_line_end(false));
     }
 
     // ---------- 撤销 / 重做 ----------

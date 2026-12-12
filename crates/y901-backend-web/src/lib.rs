@@ -1236,6 +1236,10 @@ impl WasmState {
         // **比例字体（微软雅黑等）按真实字宽推进**：
         // 桌面与 GPU 路径不受影响（默认仍为格宽布局）。
         soft.set_proportional_text(true);
+        crate::bindings::console_log(
+            "[y901][warning] Web 字体尚未加载：当前使用不可见占位字形；\
+             请校验字体字节后调用 y901_font_loaded(_for)，或先加载回退字体",
+        );
         let cloned: HtmlCanvasElement = canvas.clone().into();
         let present = Present::new(cloned);
         let gpu_theme = *soft.theme();

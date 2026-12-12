@@ -6,16 +6,11 @@
 //! `👩‍👩‍👧` 这类序列如果在中间插光标，后续编辑会把它们拆成两个孤立字符 —— 视觉上
 //! 就是"删一个符号却删掉了半个字"。
 //!
-//! 本模块提供**最小可用**的集群判定（不是完整的 UAX #29）：
-//!
-//! 1. 组合记号（Mn/Mc/Me 的主要区间，含补充区与 Variation Selector Supplement）
-//!    及其后的零宽连接符不单独成界；
-//! 2. emoji ZWJ 序列、肤色修饰符、区域指示符对、emoji tag 序列按常见规则聚合；
-//! 3. Hangul conjoining Jamo 的 L/V/T 按 UAX #29 的 GB6/GB7/GB8 聚合；
-//! 4. 空白、控制符与脚本切换处成界。
-//!
-//! 覆盖"阿拉伯连写 + 印度语系音节 + 拉丁重音 + 常见 emoji 序列"；
-//! 仍不承诺完整 UAX #29（例如完整 Extended_Pictographic 表、GB9c 等）。
+//! 边界判定使用 `unicode-segmentation` 的 UAX #29 扩展字素簇实现；本模块只保留
+//! 编辑层需要的无分配吸附/前后移动 API，以及 shaping 判定所需的组合记号快速表。
+//! 这样 `TextBuffer`、shaped 光标表与比例排版引擎共用同一套边界语义。
+
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 /// 判断是否为**组合记号**（组合附加符号、元音符号、零宽连接符）。
 ///
@@ -112,236 +107,47 @@ pub fn has_hangul_conjoining_sequence(text: &str) -> bool {
     false
 }
 
-/// ZWJ 之后的字符是否**仍然属于同一个 emoji 簇**。
-///
-/// 为什么不一律"ZWJ 后都同簇"（旧实现）：`\u{200D}` 后面跟制表符、换行、空格时，
-/// 那不是 emoji 连接序列 —— 一律同簇会让 **Backspace 一次删掉"👨‍" + 制表符**，
-/// 也会让 ←/→ 跨过空白落到意外的位置。UAX #29 里 ZWJ 只对 Extended_Pictographic
-/// 生效（GB11），控制/空白永远成界（GB4/GB5），而且 ZWJ **之前**也必须已经有
-/// Extended_Pictographic 基字；`中‍😀`、` ‍😀` 不是 emoji 连接序列。
-///
-/// 这里用常见 emoji 区间的保守近似，而不是"任意非 ASCII"：`👨‍中` 应当断开。
-/// 漏判的代价只是"簇切得细一点"，不会丢字符。
-fn joins_after_zwj(text: &str, byte: usize, ch: char) -> bool {
-    is_emoji_pictographic(ch) && previous_cluster_base_is_emoji(text, byte - '\u{200D}'.len_utf8())
-}
-
-#[inline]
-fn is_regional_indicator(ch: char) -> bool {
-    matches!(ch as u32, 0x1F1E6..=0x1F1FF)
-}
-
-#[inline]
-fn is_emoji_modifier(ch: char) -> bool {
-    matches!(ch as u32, 0x1F3FB..=0x1F3FF)
-}
-
-#[inline]
-fn is_emoji_tag(ch: char) -> bool {
-    matches!(ch as u32, 0xE0020..=0xE007F)
-}
-
-/// 常见 Extended_Pictographic 的保守子集。
-///
-/// 不包含区域指示符、肤色修饰符与 tag 字符：它们各有独立规则，不能当作
-/// "可被 ZWJ 连接"或"可接受肤色修饰"的普通 emoji 基字。
-fn is_emoji_pictographic(ch: char) -> bool {
-    if is_regional_indicator(ch) || is_emoji_modifier(ch) || is_emoji_tag(ch) {
-        return false;
-    }
-    let c = ch as u32;
-    matches!(c,
-        0x1F000..=0x1FAFF
-        | 0x2600..=0x27BF
-        | 0x2B00..=0x2BFF
-        | 0x203C | 0x2049 | 0x2122 | 0x2139
-        | 0x2194..=0x2199 | 0x21A9..=0x21AA
-        | 0x231A..=0x231B | 0x2328 | 0x23CF
-        | 0x23E9..=0x23F3 | 0x23F8..=0x23FA
-        | 0x24C2 | 0x25AA..=0x25AB | 0x25B6 | 0x25C0
-        | 0x25FB..=0x25FE | 0x2934..=0x2935
-        | 0x3030 | 0x303D | 0x3297 | 0x3299
-    )
-}
-
-/// 当前字符之前连续的区域指示符数量（从 `byte` 向前看）。
-fn preceding_regional_indicator_run(text: &str, byte: usize) -> usize {
-    let mut count = 0;
-    let mut end = byte;
-    while end > 0 {
-        #[cfg(test)]
-        RI_BACKWARD_SCAN_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
-        let Some((start, ch)) = text[..end].char_indices().next_back() else {
-            break;
-        };
-        if !is_regional_indicator(ch) {
-            break;
-        }
-        count += 1;
-        end = start;
-    }
-    count
-}
-
-#[cfg(test)]
-thread_local! {
-    static RI_BACKWARD_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// 当前字符前一个 cluster 的基字是否为普通 emoji。
-///
-/// 跳过组合记号、VS、肤色修饰符和 tag，使 `☝️🏽`、`🏴 + tags` 仍能找到
-/// 真正的基字；遇到 ASCII 或 RI 则返回 false，不让修饰符乱粘。
-fn previous_cluster_base_is_emoji(text: &str, byte: usize) -> bool {
-    let mut end = byte;
-    while end > 0 {
-        let Some((start, ch)) = text[..end].char_indices().next_back() else {
-            return false;
-        };
-        if is_combining_mark(ch) || is_emoji_modifier(ch) || is_emoji_tag(ch) {
-            end = start;
-            continue;
-        }
-        return is_emoji_pictographic(ch);
-    }
-    false
-}
-
-/// `i` 处的字符是否开启一个新 cluster；`preceding_ri_run` 是此前连续 RI 的数量。
-///
-/// 物化边界时由调用方单遍维护 RI 奇偶，走查 API 再用无分配局部扫描补上，
-/// 这样整串物化不会因为每个 RI 都回看前文而退化成 O(n²)。
-fn starts_new_cluster_with_ri_run(text: &str, i: usize, ch: char, preceding_ri_run: usize) -> bool {
-    debug_assert!(text.is_char_boundary(i));
-    if i == 0 || i >= text.len() {
-        return false;
-    }
-    let previous = text[..i].chars().next_back().unwrap_or('\0');
-    // GB4/GB5：控制符之后的 Extend/ZWJ 仍必须成界，不能让换行或制表符
-    // 与后面的组合记号粘成同一个 cluster。
-    if previous.is_control() {
-        return true;
-    }
-    if previous == '\u{200D}' {
-        if is_combining_mark(ch) {
-            return false;
-        }
-        return !joins_after_zwj(text, i, ch);
-    }
-    if is_combining_mark(ch) {
-        return false;
-    }
-    if hangul_joins(previous, ch) {
-        return false;
-    }
-    if is_regional_indicator(ch) {
-        // GB12/GB13：RI 两两成对，奇数个前缀 RI 表示当前 RI 与上一个配对。
-        return preceding_ri_run.is_multiple_of(2);
-    }
-    if is_emoji_modifier(ch) || is_emoji_tag(ch) {
-        return !previous_cluster_base_is_emoji(text, i);
-    }
-    true
-}
-
-/// 走查 API 使用：RI 奇偶由局部反向扫描补足，调用方保证一次只走一个 cluster。
-fn starts_new_cluster(text: &str, i: usize) -> bool {
-    debug_assert!(text.is_char_boundary(i));
-    if i == 0 || i >= text.len() {
-        return false;
-    }
-    let ch = text[i..].chars().next().unwrap_or('\0');
-    let preceding_ri_run = if is_regional_indicator(ch) {
-        preceding_regional_indicator_run(text, i)
-    } else {
-        0
-    };
-    starts_new_cluster_with_ri_run(text, i, ch, preceding_ri_run)
-}
 /// 集群边界（升序，含 `0` 与文本长度）。
 ///
-/// 规则（**按字素簇而不是按单词**）：
-/// - **每个字符都成界**，除非它是组合记号 / ZWJ / ZWNJ，或它前一个是 ZWJ、
-///   前一个 cluster 基字与它自己都是 emoji；肤色修饰符只附着到前一个 emoji；
-///   RI 两两成对；tag 附着到 emoji；
-///   `ZWJ + 制表符` 不是一簇；
-/// - 于是阿拉伯语是"每个字母一簇"（Backspace 删一个字母，符合编辑器惯例），
-///   而 `कि`、`e◌́` 这类"基础字符 + 附加符号"是一簇（不会删掉半个音节）。
-///
-/// 早期实现按"同一脚本归一群"切分，那会让 `abc` 整体成为一个簇、←/→ 直接跳过整个词，
-/// 与用户预期相反 —— 已改掉。
+/// 规则是 UAX #29 扩展字素簇：组合标记、emoji ZWJ/肤色/区域指示符/tag、Hangul
+/// conjoining 序列与印度语系辅音连写都由 `unicode-segmentation` 处理。
 pub fn cluster_boundaries(text: &str) -> Vec<usize> {
-    let mut out = vec![0usize];
-    let mut preceding_ri_run = 0usize;
-    for (i, ch) in text.char_indices() {
-        if starts_new_cluster_with_ri_run(text, i, ch, preceding_ri_run) {
-            out.push(i);
-        }
-        if is_regional_indicator(ch) {
-            preceding_ri_run += 1;
-        } else {
-            preceding_ri_run = 0;
-        }
+    let mut out: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+    if out.first().copied() != Some(0) {
+        out.insert(0, 0);
     }
-    out.push(text.len());
+    if out.last().copied() != Some(text.len()) {
+        out.push(text.len());
+    }
     out.dedup();
     out
 }
 
-/// `i` 是否是集群边界（`i` 必须是某个字符的起始偏移，且 `0 < i < len`）。
-///
-/// 与 [`cluster_boundaries`] 的推导规则**逐字对应**：
-/// 位置 `i` 成界 ⟺ `starts_new_cluster(text, i)`。
-#[inline]
-fn is_boundary_at(text: &str, i: usize) -> bool {
-    debug_assert!(text.is_char_boundary(i));
-    if i == 0 || i >= text.len() {
-        return false; // 两端由调用方单独处理（0 恒为界，len 也是界）
-    }
-    starts_new_cluster(text, i)
-}
-
-/// 从 `byte` 往回找最近的边界（含 `byte` 自己）。
-///
-/// 复杂度：O(一个簇的长度) —— 常见情况是 1 个字符（拉丁/中文/阿拉伯），
-/// 最坏是一个超长组合记号序列。**不分配内存**（旧实现每次建整个 `Vec<usize>`）。
-fn boundary_at_or_before(text: &str, byte: usize) -> usize {
-    let mut end = byte;
-    while end > 0 {
-        let Some((start, _)) = text[..end].char_indices().next_back() else {
-            return 0;
-        };
-        if start == 0 {
-            return 0; // 0 恒为界
-        }
-        if is_boundary_at(text, start) {
-            return start;
-        }
-        end = start;
-    }
-    0
-}
-
 /// 把任意字节位置**吸附到最近的集群边界**（优先向前，避免越过用户想放的位置）。
 ///
-/// 不分配内存：只为"调用它的那条光标"走一个簇。
+/// 走 `GraphemeCursor`，不物化整串边界；只有游标异常时才退回边界表。
 pub fn snap(text: &str, byte: usize) -> usize {
     let byte = byte.min(text.len());
-    if byte == 0 {
-        return 0;
-    }
-    if byte >= text.len() {
-        return text.len();
+    if byte == 0 || byte >= text.len() {
+        return byte;
     }
     // 落在字符中间时先退到字符起始，再看它是不是簇边界。
     let mut at = byte;
     while at > 0 && !text.is_char_boundary(at) {
         at -= 1;
     }
-    if text.is_char_boundary(at) && (is_boundary_at(text, at) || at == 0) {
+    if at == 0 || is_grapheme_boundary(text, at) {
         return at;
     }
-    boundary_at_or_before(text, at)
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    match cursor.prev_boundary(text, 0) {
+        Ok(Some(previous)) => previous,
+        _ => cluster_boundaries(text)
+            .into_iter()
+            .rev()
+            .find(|&boundary| boundary < at)
+            .unwrap_or(0),
+    }
 }
 
 /// 前一个集群边界（用于 ←/Backspace）。已在开头返回 `None`。
@@ -350,19 +156,14 @@ pub fn prev_boundary(text: &str, byte: usize) -> Option<usize> {
     if byte == 0 {
         return None;
     }
-    // `snap` 已经把位置对齐到边界，往回走一个字符再找边界即可。
-    let mut end = byte;
-    while end > 0 {
-        let (start, _) = text[..end].char_indices().next_back()?;
-        if start == 0 {
-            return Some(0); // 0 恒为界，且 `0 < byte`
-        }
-        if is_boundary_at(text, start) {
-            return Some(start);
-        }
-        end = start;
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    match cursor.prev_boundary(text, 0) {
+        Ok(previous) => previous,
+        Err(_) => cluster_boundaries(text)
+            .into_iter()
+            .rev()
+            .find(|&boundary| boundary < byte),
     }
-    Some(0)
 }
 
 /// 后一个集群边界（用于 →/Delete）。已在末尾返回 `None`。
@@ -371,21 +172,25 @@ pub fn next_boundary(text: &str, byte: usize) -> Option<usize> {
     if byte >= text.len() {
         return None;
     }
-    // 从 `byte` 之后逐字符前进；每个候选位置自己判断是否成界。
-    let mut it = text[byte..].char_indices();
-    // 跳过起点自身（`byte` 已经是边界）。
-    it.next();
-    for (offset, ch) in it {
-        let i = byte + offset;
-        // i == len 时 `chars().next()` 为空 → 不可能是组合记号，直接用规则判定。
-        let _ = ch;
-        // 统一走 `is_boundary_at`：规则只写一处，两条实现路径（走簇 / 物化表）不会分叉。
-        if is_boundary_at(text, i) {
-            return Some(i);
-        }
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    match cursor.next_boundary(text, 0) {
+        Ok(next) => next,
+        Err(_) => cluster_boundaries(text)
+            .into_iter()
+            .find(|&boundary| boundary > byte),
     }
-    // 走到头：`len` 本身是边界。
-    Some(text.len())
+}
+
+/// `at` 是否为 UAX #29 字素簇边界。
+fn is_grapheme_boundary(text: &str, at: usize) -> bool {
+    if at == 0 || at == text.len() {
+        return true;
+    }
+    if !text.is_char_boundary(at) {
+        return false;
+    }
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    cursor.is_boundary(text, 0).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -587,8 +392,8 @@ mod tests {
         );
         assert_eq!(
             cluster_boundaries("A\u{1F3FD}"),
-            vec![0, 1, 5],
-            "肤色修饰符不能附着到普通 ASCII"
+            vec![0, 5],
+            "UAX #29 把 Emoji_Modifier 视为 Extend，与前一字符同簇"
         );
 
         let zwj = "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}";
@@ -730,19 +535,22 @@ mod tests {
     }
 
     #[test]
-    fn ri_cluster_boundaries_do_not_backscan_the_prefix() {
+    fn indic_conjunct_uses_uax29_boundaries() {
+        // GB9c：链接符把后续辅音并入同一个字素簇。旧自研近似会多切一刀，
+        // Backspace 会拆掉连写音节的一部分。
+        let text = "\u{915}\u{93F}\u{930}\u{94D}\u{92F}";
+        assert_eq!(cluster_boundaries(text), vec![0, 6, text.len()]);
+        assert_eq!(prev_boundary(text, text.len()), Some(6));
+    }
+
+    #[test]
+    fn ri_cluster_boundaries_pair_a_long_prefix() {
         let text = "\u{1F1E6}".repeat(4096);
-        RI_BACKWARD_SCAN_STEPS.with(|steps| steps.set(0));
         let boundaries = cluster_boundaries(&text);
         assert_eq!(
             boundaries.len(),
             text.len() / 4 / 2 + 1,
             "4096 个 RI 应物化成 2048 对"
-        );
-        assert_eq!(
-            RI_BACKWARD_SCAN_STEPS.with(std::cell::Cell::get),
-            0,
-            "整串物化不能对每个 RI 反向扫描前文"
         );
     }
 }

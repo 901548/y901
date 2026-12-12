@@ -23,12 +23,16 @@ use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
 use y901_ui::{
-    Color, Command, Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key,
-    Modifiers, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextCaret, TextMetrics,
+    shape_line_runs, shape_line_runs_with_caret_stops, BidiParagraph, Color, Command, Constraints,
+    Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key, Modifiers, Pos, Rect, RenderCtx,
+    Role, Semantics, ShapedLineLayout, Size, State, TextCaret, TextDirection, TextMetrics, TextRun,
     TextStyle, UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
-use crate::text_input::{Clipboard, NullClipboard};
+use crate::text_input::{
+    preedit_after_x, preedit_origin_x, selection_spans_with_metrics, shape_visual_text,
+    visual_line_approx, Clipboard, NullClipboard, VisualLineShape,
+};
 
 /// 光标闪烁周期（与 `TextInput` 一致）。
 const BLINK: Duration = Duration::from_millis(530);
@@ -62,13 +66,42 @@ struct LineShape {
     width: f32,
     /// 相对该可视行起点的光标停靠点。
     carets: Vec<TextCaret>,
+    /// 未按逻辑偏移去重的全部视觉停靠点；bidi 左右导航使用。
+    visual_carets: Vec<TextCaret>,
+    /// 塑造与绘制共用的基础方向。
+    direction: TextDirection,
+    /// 段落级 Bidi 解析后、相对本可视行起点的视觉 run。
+    runs: Vec<TextRun>,
 }
 
 impl LineShape {
     fn from_metrics(shape: y901_ui::ShapedLineMetrics) -> Self {
         Self {
             width: shape.width,
+            visual_carets: shape.carets.clone(),
             carets: shape.carets,
+            direction: TextDirection::Auto,
+            runs: Vec::new(),
+        }
+    }
+
+    fn from_full(shape: ShapedLineLayout, direction: TextDirection, runs: Vec<TextRun>) -> Self {
+        Self {
+            width: shape.width,
+            visual_carets: shape.carets.clone(),
+            carets: shape.carets,
+            direction,
+            runs,
+        }
+    }
+
+    fn from_visual(shape: VisualLineShape) -> Self {
+        Self {
+            width: shape.width,
+            carets: shape.carets,
+            visual_carets: shape.visual_carets,
+            direction: shape.direction,
+            runs: shape.runs,
         }
     }
 
@@ -100,6 +133,95 @@ impl LineShape {
         }
         best
     }
+}
+
+/// 当前行是否出现“视觉 X 与逻辑字节顺序不一致”。
+///
+/// 纯 LTR shaped 行仍走 `TextBuffer` 的字素簇移动；RTL / 混合 bidi 才按
+/// shaped caret 的 X 做视觉相邻导航。
+fn has_visual_caret_order(shape: &LineShape) -> bool {
+    shape.direction == TextDirection::Rtl
+        || shape
+            .runs
+            .iter()
+            .any(|run| run.direction == TextDirection::Rtl)
+        || shape
+            .carets
+            .windows(2)
+            .any(|pair| pair[1].x + 0.01 < pair[0].x)
+}
+
+fn visual_caret_stops(shape: &LineShape) -> &[TextCaret] {
+    if shape.visual_carets.is_empty() {
+        &shape.carets
+    } else {
+        &shape.visual_carets
+    }
+}
+
+/// 行内某个逻辑偏移对应的视觉停靠点。
+fn visual_stop_for_offset(
+    shape: &LineShape,
+    offset: usize,
+    hint_x: Option<f32>,
+    left: bool,
+) -> Option<TextCaret> {
+    let mut candidates = visual_caret_stops(shape)
+        .iter()
+        .copied()
+        .filter(|caret| caret.offset == offset);
+    let first = candidates.next()?;
+    if hint_x.is_some_and(|x| (first.x - x).abs() <= 0.01) {
+        return Some(first);
+    }
+    let mut best = first;
+    for caret in candidates {
+        if hint_x.is_some_and(|x| (caret.x - x).abs() <= 0.01) {
+            return Some(caret);
+        }
+        let better = if left {
+            caret.x > best.x + 0.01
+        } else {
+            caret.x < best.x - 0.01
+        };
+        if better {
+            best = caret;
+        }
+    }
+    Some(best)
+}
+
+/// 行内某个视觉停靠点的左/右相邻停靠点。
+fn visual_neighbor_caret(shape: &LineShape, current: TextCaret, left: bool) -> Option<TextCaret> {
+    let mut best: Option<TextCaret> = None;
+    for caret in visual_caret_stops(shape) {
+        if caret.offset == current.offset && (caret.x - current.x).abs() <= 0.01 {
+            continue;
+        }
+        let in_direction = if left {
+            caret.x < current.x - 0.01
+        } else {
+            caret.x > current.x + 0.01
+        };
+        if !in_direction {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(best) if left => {
+                caret.x > best.x + 0.01
+                    || ((caret.x - best.x).abs() <= 0.01 && caret.offset < best.offset)
+            }
+            Some(best) => {
+                caret.x < best.x - 0.01
+                    || ((caret.x - best.x).abs() <= 0.01 && caret.offset > best.offset)
+            }
+        };
+        if better {
+            best = Some(*caret);
+        }
+    }
+    best
 }
 
 /// 从一条完整 shaped 行推导前缀宽度。
@@ -200,6 +322,8 @@ pub struct TextArea {
     lines: Vec<VisLine>,
     /// 与 `lines` 一一对应的 shaped 结果；`None` 走逐字符 cell 契约。
     line_shapes: Vec<Option<LineShape>>,
+    /// 当前光标最近一次落到的视觉停靠点（全局字节 + X），用于 bidi 边界亲和性。
+    visual_caret_hint: Option<(usize, f32)>,
     /// 行高（物理像素），`relayout` 时从 metrics 取。
     line_h: f32,
     /// 半角字符宽度（物理像素），`relayout` 时实测。
@@ -319,6 +443,7 @@ impl TextArea {
                 number: Some(1),
             }],
             line_shapes: vec![None],
+            visual_caret_hint: None,
             line_h: 16.0,
             cell_w: 8.0,
             wide_w: 16.0,
@@ -506,7 +631,7 @@ impl TextArea {
         if !self.line_numbers {
             return 0.0;
         }
-        let logical_lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let logical_lines = y901_ui::logical_line_count(text);
         let digits = logical_lines.to_string().len().max(GUTTER_MIN_DIGITS);
         digits as f32 * self.cell_w + GUTTER_RIGHT_PAD * self.ui_scale
     }
@@ -762,6 +887,7 @@ impl TextArea {
         self.caret_visible = true;
         self.last_blink = Instant::now();
         self.goal_x = None;
+        self.visual_caret_hint = None;
         self.needs_relayout = true;
     }
 
@@ -819,7 +945,7 @@ impl TextArea {
     /// 按当前 `inner_w` 做软换行，重建 `lines`。
     ///
     /// 规则：
-    /// - 先按 `\n` 切**逻辑行**，再在逻辑行内按宽度切**可视行**；
+    /// - 先按 Unicode 段落分隔符切**逻辑行**，再在逻辑行内按宽度切**可视行**；
     /// - 断行优先取最近一个空格之后（词边界），没有空格就硬断（与主流编辑器一致）；
     /// - 空逻辑行也占一条可视行（否则空行无法点进去）。
     fn relayout(&mut self, metrics: &dyn TextMetrics) {
@@ -874,22 +1000,48 @@ impl TextArea {
         let style = self.style;
         let mut width_of = |ch| TextBuffer::char_width(ch, metrics, &style);
 
-        let mut logical_start = 0usize;
-        let mut logical_number = 0usize;
-        loop {
-            logical_number += 1;
-            let logical_end = match text[logical_start..].find('\n') {
-                Some(i) => logical_start + i,
-                None => text.len(),
-            };
-            let logical = &text[logical_start..logical_end];
+        for (logical_index, logical_range) in
+            y901_ui::paragraph_ranges(text).into_iter().enumerate()
+        {
+            let logical_number = logical_index + 1;
+            let logical_start = logical_range.start;
+            let logical = &text[logical_range];
             if !password {
-                if let Some(probe) = metrics.shaped_line(logical, &style) {
+                let bidi = BidiParagraph::new(logical, TextDirection::Auto);
+                let direction = bidi.direction();
+                let full_runs = bidi.runs_for_line(0..logical.len());
+                let full = shape_line_runs(metrics, logical, &style, &full_runs);
+                let legacy = if full.is_none() {
+                    metrics.shaped_line(logical, &style)
+                } else {
+                    None
+                };
+                let probe = if let Some(shape) = &full {
+                    Some(y901_ui::ShapedLineMetrics {
+                        width: shape.width,
+                        carets: shape.carets.clone(),
+                    })
+                } else {
+                    legacy.clone()
+                };
+                if let Some(probe) = probe {
                     let prefix_measure = ShapedPrefixMeasure::new(&probe);
                     let measure_candidate = |start: usize, end: usize| {
                         let candidate = &logical[start..end];
                         let measured = prefix_measure
                             .prefix_width(start, end)
+                            .or_else(|| {
+                                let runs = bidi.runs_for_line(start..end);
+                                shape_line_runs(metrics, candidate, &style, &runs)
+                                    .map(|line| line.width)
+                                    .filter(|width| width.is_finite())
+                            })
+                            .or_else(|| {
+                                metrics
+                                    .shaped_line_full_directional(candidate, &style, direction)
+                                    .map(|line| line.width)
+                                    .filter(|width| width.is_finite())
+                            })
                             .or_else(|| {
                                 metrics
                                     .shaped_line(candidate, &style)
@@ -907,14 +1059,32 @@ impl TextArea {
                     let mut first_segment = true;
                     for range in ranges {
                         let segment = &logical[range.clone()];
-                        let shape = if range.start == 0 && range.end == logical.len() {
-                            LineShape::from_metrics(probe.clone())
+                        let runs = bidi.runs_for_line(range.clone());
+                        let mut shape = if range.start == 0 && range.end == logical.len() {
+                            if let Some(shape) = &full {
+                                LineShape::from_full(shape.clone(), direction, full_runs.clone())
+                            } else {
+                                LineShape::from_metrics(probe.clone())
+                            }
+                        } else if let Some(shape) = shape_line_runs(metrics, segment, &style, &runs)
+                        {
+                            LineShape::from_full(shape, direction, runs)
                         } else {
                             metrics
                                 .shaped_line(segment, &style)
                                 .map(LineShape::from_metrics)
                                 .unwrap_or_default()
                         };
+                        if has_visual_caret_order(&shape) && !shape.runs.is_empty() {
+                            if let Some((_, stops)) = shape_line_runs_with_caret_stops(
+                                metrics,
+                                segment,
+                                &style,
+                                &shape.runs,
+                            ) {
+                                shape.visual_carets = stops;
+                            }
+                        }
                         let segment_w = if shape.carets.is_empty() {
                             metrics.measure_text(segment, &style).w
                         } else {
@@ -929,10 +1099,6 @@ impl TextArea {
                         shapes.push((!shape.carets.is_empty()).then_some(shape));
                         first_segment = false;
                     }
-                    if logical_end >= text.len() {
-                        break;
-                    }
-                    logical_start = logical_end + 1;
                     continue;
                 }
             }
@@ -949,10 +1115,6 @@ impl TextArea {
                 first_segment = false;
             }
             max_line_w = max_line_w.max(logical_w);
-            if logical_end >= text.len() {
-                break;
-            }
-            logical_start = logical_end + 1; // 跳过 '\n'
         }
         self.finish_relayout(lines, shapes, gutter_w, max_line_w);
     }
@@ -977,15 +1139,12 @@ impl TextArea {
         // 用 128 槽缓存即可把整篇英文的查询次数从“字符数”降到“不同字符数”。
         let mut cell_wrap = CellWrapContext::new(width, wrap, password, mask_w);
 
-        let mut logical_start = 0usize;
-        let mut logical_number = 0usize;
-        loop {
-            logical_number += 1;
-            let logical_end = match text[logical_start..].find('\n') {
-                Some(i) => logical_start + i,
-                None => text.len(),
-            };
-            let logical = &text[logical_start..logical_end];
+        for (logical_index, logical_range) in
+            y901_ui::paragraph_ranges(text).into_iter().enumerate()
+        {
+            let logical_number = logical_index + 1;
+            let logical_start = logical_range.start;
+            let logical = &text[logical_range];
             // 事件阶段也走同一 cell 折行器：ASCII 快路径 + 非 ASCII cluster。
             let logical_w = cell_wrap_ranges(logical, &mut cell_wrap, &mut width_of);
             let mut first_segment = true;
@@ -995,14 +1154,17 @@ impl TextArea {
                     end: logical_start + range.end,
                     number: first_segment.then_some(logical_number),
                 });
-                shapes.push(None);
+                // 近似排版仍必须保留段落级 run 与 RTL 推进；只把真实 shaped
+                // 字宽替换成缓存字宽，不能退回“逻辑偏移越大、x 越大”。
+                shapes.push(if password {
+                    None
+                } else {
+                    let shape = visual_line_approx(logical, range.clone(), &mut width_of);
+                    (!shape.carets.is_empty()).then(|| LineShape::from_visual(shape))
+                });
                 first_segment = false;
             }
             max_line_w = max_line_w.max(logical_w);
-            if logical_end >= text.len() {
-                break;
-            }
-            logical_start = logical_end + 1; // 跳过 '\n'
         }
         self.finish_relayout(lines, shapes, gutter_w, max_line_w);
     }
@@ -1018,6 +1180,7 @@ impl TextArea {
         self.lines = lines;
         self.line_shapes = shapes;
         self.max_line_w = max_line_w;
+        self.visual_caret_hint = None;
         // **滚动偏移必须跟着内容收缩**：文本从 20 行变回 1 行时，旧的 `scroll_y`
         // 会把第一条可视行推到窗口外，`first` 直接等于 `lines.len()` ——
         // 结果是整块空白（看起来像 set_text 没生效），而且要等重新聚焦才恢复。
@@ -1038,9 +1201,16 @@ impl TextArea {
         // 行表按可视行 `end` 递增；不能逐行扫描 —— 大文档每次渲染都要定位光标，
         // O(n) 会让 5 万行编辑器的单帧成本随文档长度线性上涨。
         //
-        // 按 `end` 而不是 `start` 二分是刻意的：软换行点同时是上一行 `end`
-        // 和下一行 `start`，旧线性扫描先命中上一行（换行符也归上一行）。
-        let index = self.lines.partition_point(|line| line.end < byte);
+        // 按 `end` 而不是 `start` 二分。软换行点同时是上一行 `end` 和下一行
+        // `start`，语义上属于下一行起点；显式换行符仍归上一行。
+        let mut index = self.lines.partition_point(|line| line.end < byte);
+        if index < self.lines.len() && self.lines[index].end == byte {
+            if let Some(next) = self.lines.get(index + 1) {
+                if next.number.is_none() && next.start == byte {
+                    index += 1;
+                }
+            }
+        }
         // 行表可能比文本“旧”（编辑只返回 Redraw）；越界或落在陈旧间隙时
         // 沿用旧语义：归到最后一行，而不是猜一个中间位置。
         if index < self.lines.len() && byte >= self.lines[index].start {
@@ -1092,11 +1262,17 @@ impl TextArea {
         let start = self.line_range(&self.lines[first]).start;
         let end = self.line_range(&self.lines[last]).end;
         let text = self.buffer.text();
-        let end = if text.as_bytes().get(end) == Some(&b'\n') {
-            end + 1
-        } else {
-            end
-        };
+        let end = text[end..]
+            .chars()
+            .next()
+            .filter(|ch| y901_ui::is_paragraph_separator(*ch))
+            .map_or(end, |ch| {
+                let mut end = end + ch.len_utf8();
+                if ch == '\r' && text[end..].starts_with('\n') {
+                    end += 1;
+                }
+                end
+            });
         (start, end)
     }
 
@@ -1159,39 +1335,173 @@ impl TextArea {
         w
     }
 
+    /// 一条可视行内的选区视觉区间。
+    ///
+    /// shaped 路径按视觉 run 分段；只有没有 run 的兼容路径才退回首尾 min/max。
+    fn selection_spans_for_line<M: TextMetrics + ?Sized>(
+        &self,
+        metrics: &M,
+        line_index: usize,
+        start: usize,
+        end: usize,
+    ) -> Vec<(f32, f32)> {
+        let Some(line) = self.lines.get(line_index) else {
+            return Vec::new();
+        };
+        let range = self.line_range(line);
+        let selected_start = start.clamp(range.start, range.end);
+        let selected_end = end.clamp(range.start, range.end);
+        if selected_start >= selected_end {
+            return Vec::new();
+        }
+        if !self.password {
+            if let Some(shape) = self.line_shapes.get(line_index).and_then(Option::as_ref) {
+                if !shape.runs.is_empty() {
+                    if let Some(spans) = selection_spans_with_metrics(
+                        metrics,
+                        &self.buffer.text()[range.clone()],
+                        &self.style,
+                        &shape.runs,
+                        selected_start - range.start,
+                        selected_end - range.start,
+                    ) {
+                        return spans;
+                    }
+                }
+            }
+        }
+        let x0 = self.x_in_line(line_index, selected_start);
+        let x1 = self.x_in_line(line_index, selected_end);
+        vec![(x0.min(x1), x0.max(x1))]
+    }
+
+    fn preedit_display_text(&self) -> String {
+        if self.password {
+            "*".repeat(self.preedit.chars().count())
+        } else {
+            self.preedit.clone()
+        }
+    }
+
+    fn approximate_preedit_shape(&self) -> VisualLineShape {
+        let display = self.preedit_display_text();
+        let mut shape = visual_line_approx(&display, 0..display.len(), |ch| self.char_w(ch));
+        if self.password {
+            shape.direction = TextDirection::Ltr;
+        }
+        shape
+    }
+
+    fn preedit_after_in_line(&self, base_x: f32) -> f32 {
+        let shape = self.approximate_preedit_shape();
+        preedit_after_x(base_x, shape.direction, shape.width)
+    }
+
     /// 某条可视行的**视觉**左/右端字节偏移。
     ///
     /// 逻辑行首尾与视觉首尾在 bidi 行里可能不同；Home/End 必须走 shaped caret
     /// 的 X 端点。重复 X 的平局规则：左端取更小逻辑偏移、右端取更大逻辑偏移。
     /// 非 shaped 行保持原有的逻辑首尾语义。
+    fn line_visual_stop(&self, line_index: usize, left: bool) -> Option<(usize, f32)> {
+        let line = self.lines.get(line_index)?;
+        let range = self.line_range(line);
+        let len = range.end - range.start;
+        let shape = self.line_shapes.get(line_index).and_then(Option::as_ref)?;
+        let mut carets = visual_caret_stops(shape).iter();
+        let first = carets.next()?;
+        let mut best = first;
+        for caret in carets {
+            let dx = caret.x - best.x;
+            let better = if left {
+                dx < -0.01 || (dx.abs() <= 0.01 && caret.offset < best.offset)
+            } else {
+                dx > 0.01 || (dx.abs() <= 0.01 && caret.offset > best.offset)
+            };
+            if better {
+                best = caret;
+            }
+        }
+        Some((range.start + best.offset.min(len), best.x))
+    }
+
     fn line_visual_edge(&self, line_index: usize, left: bool) -> usize {
+        if let Some((byte, _)) = self.line_visual_stop(line_index, left) {
+            return byte;
+        }
         let Some(line) = self.lines.get(line_index) else {
             return self.buffer.cursor();
         };
         let range = self.line_range(line);
-        let len = range.end - range.start;
-        if let Some(shape) = self.line_shapes.get(line_index).and_then(Option::as_ref) {
-            if let Some(first) = shape.carets.first() {
-                let mut best = first;
-                for caret in shape.carets.iter().skip(1) {
-                    let dx = caret.x - best.x;
-                    let better = if left {
-                        dx < -0.01 || (dx.abs() <= 0.01 && caret.offset < best.offset)
-                    } else {
-                        dx > 0.01 || (dx.abs() <= 0.01 && caret.offset > best.offset)
-                    };
-                    if better {
-                        best = caret;
-                    }
-                }
-                return range.start + best.offset.min(len);
-            }
-        }
         if left {
             range.start
         } else {
             range.end
         }
+    }
+
+    /// 把光标移到视觉水平目标；`extend` 时保留原锚点扩选。
+    fn apply_horizontal_target(&mut self, target: usize, extend: bool) -> bool {
+        let before = (self.buffer.anchor(), self.buffer.cursor());
+        if extend {
+            let anchor = self.buffer.anchor();
+            self.buffer.set_selection(anchor, target);
+        } else {
+            self.buffer.set_cursor(target);
+        }
+        let moved = (self.buffer.anchor(), self.buffer.cursor()) != before;
+        if moved {
+            self.touch_caret();
+        }
+        moved
+    }
+
+    /// 按视觉相邻停靠点移动光标；`None` = 当前路径不支持视觉导航，调用方
+    /// 应回退旧的逻辑字素移动。返回 `Some(false)` 表示已经处理但已到视觉边界。
+    fn move_visual_horizontal(&mut self, left: bool, extend: bool) -> Option<bool> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let cursor = self.buffer.cursor();
+        let index = self.line_index_of_byte(cursor);
+        let line = self.lines.get(index)?;
+        let range = self.line_range(line);
+        if cursor < range.start || cursor > range.end {
+            return None;
+        }
+        let local = cursor - range.start;
+        let neighbor = {
+            let shape = self.line_shapes.get(index).and_then(Option::as_ref)?;
+            if !has_visual_caret_order(shape) {
+                return None;
+            }
+            let hint_x = self
+                .visual_caret_hint
+                .filter(|(byte, _)| *byte == cursor)
+                .map(|(_, x)| x);
+            let current = visual_stop_for_offset(shape, local, hint_x, left)?;
+            visual_neighbor_caret(shape, current, left)
+        };
+        let target = if let Some(local_target) = neighbor {
+            (
+                range.start + local_target.offset.min(range.end - range.start),
+                local_target.x,
+            )
+        } else if left {
+            if index == 0 {
+                return Some(false);
+            }
+            self.line_visual_stop(index - 1, false)
+                .unwrap_or((self.line_visual_edge(index - 1, false), 0.0))
+        } else {
+            if index + 1 >= self.lines.len() {
+                return Some(false);
+            }
+            self.line_visual_stop(index + 1, true)
+                .unwrap_or((self.line_visual_edge(index + 1, true), 0.0))
+        };
+        let moved = self.apply_horizontal_target(target.0, extend);
+        self.visual_caret_hint = (self.buffer.cursor() == target.0).then_some((target.0, target.1));
+        Some(moved)
     }
 
     /// 单字符宽度。
@@ -1351,6 +1661,7 @@ impl TextArea {
         };
         self.goal_x = Some(goal);
         self.caret_visible = true;
+        self.visual_caret_hint = None;
         byte != cursor
     }
 
@@ -1520,6 +1831,13 @@ impl TextArea {
                 }
             }
             Key::Left => {
+                if let Some(moved) = self.move_visual_horizontal(true, mods.shift) {
+                    return if moved {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    };
+                }
                 if self.buffer.move_left(mods.shift) {
                     self.touch_caret();
                     EventResult::Redraw
@@ -1528,6 +1846,13 @@ impl TextArea {
                 }
             }
             Key::Right => {
+                if let Some(moved) = self.move_visual_horizontal(false, mods.shift) {
+                    return if moved {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    };
+                }
                 if self.buffer.move_right(mods.shift) {
                     self.touch_caret();
                     EventResult::Redraw
@@ -1574,6 +1899,9 @@ impl TextArea {
                     self.buffer.set_cursor(start);
                 }
                 self.touch_caret();
+                if let Some(stop) = self.line_visual_stop(index, true) {
+                    self.visual_caret_hint = Some(stop);
+                }
                 EventResult::Redraw
             }
             Key::End => {
@@ -1588,6 +1916,9 @@ impl TextArea {
                     self.buffer.set_cursor(end);
                 }
                 self.touch_caret();
+                if let Some(stop) = self.line_visual_stop(index, false) {
+                    self.visual_caret_hint = Some(stop);
+                }
                 EventResult::Redraw
             }
             // **回车真的换行**（与单行输入框的关键区别）。
@@ -1622,6 +1953,7 @@ impl TextArea {
         self.caret_visible = true;
         self.last_blink = Instant::now();
         self.goal_x = None;
+        self.visual_caret_hint = None;
     }
 }
 
@@ -1808,6 +2140,7 @@ impl Widget for TextArea {
                     } else {
                         self.buffer.set_cursor(byte);
                     }
+                    self.visual_caret_hint = None;
                     self.last_click = Some((Instant::now(), *pos));
                     self.goal_x = None;
                     EventResult::Redraw
@@ -1825,6 +2158,7 @@ impl Widget for TextArea {
                     let anchor = self.buffer.anchor();
                     self.buffer.set_selection(anchor, byte);
                     self.caret_visible = true;
+                    self.visual_caret_hint = None;
                     EventResult::Redraw
                 }
 
@@ -1874,11 +2208,13 @@ impl Widget for TextArea {
                         return EventResult::Ignored;
                     }
                     self.preedit = text.clone();
-                    // 把 IME 候选窗钉在光标处（多行必须用光标所在行的 y）
+                    // 把 IME 候选窗钉在完整 preedit 的视觉后端
+                    // （多行必须用光标所在行的 y）。
                     let index = self.line_index_of_byte(self.buffer.cursor());
                     let text_left =
                         self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
-                    let x = text_left + self.x_in_line(index, self.buffer.cursor()) - self.scroll_x;
+                    let base_x = self.x_in_line(index, self.buffer.cursor());
+                    let x = text_left + self.preedit_after_in_line(base_x) - self.scroll_x;
                     let y =
                         self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
                     ctx.set_ime_candidate(Pos::new(x, y + self.line_h));
@@ -2112,7 +2448,20 @@ impl Widget for TextArea {
                 } else {
                     segment
                 };
-                ctx.draw_text(Pos::new(text_x, y), display, &style);
+                if let Some(shape) = self.line_shapes.get(i).and_then(Option::as_ref) {
+                    if shape.runs.is_empty() {
+                        ctx.draw_text_directional(
+                            Pos::new(text_x, y),
+                            display,
+                            &style,
+                            shape.direction,
+                        );
+                    } else {
+                        ctx.draw_text_runs(Pos::new(text_x, y), display, &style, &shape.runs);
+                    }
+                } else {
+                    ctx.draw_text(Pos::new(text_x, y), display, &style);
+                }
             }
         }
 
@@ -2127,14 +2476,21 @@ impl Widget for TextArea {
                     continue;
                 }
                 if s < e {
-                    let x0 = text_x + self.x_in_line(i, s);
-                    let x1 = text_x + self.x_in_line(i, e);
-                    let left = x0.min(x1);
-                    let right = x0.max(x1);
-                    ctx.fill_rect(
-                        Rect::new(left, y, (right - left).max(1.0), line_h),
-                        self.selection_color,
-                    );
+                    for (x0, x1) in self.selection_spans_for_line(&*ctx, i, s, e) {
+                        let left = text_x + x0;
+                        let right = text_x + x1;
+                        if right <= content_left || left >= inner.right() {
+                            continue;
+                        }
+                        let left = left.max(content_left);
+                        let right = right.min(inner.right());
+                        if right > left {
+                            ctx.fill_rect(
+                                Rect::new(left, y, (right - left).max(1.0), line_h),
+                                self.selection_color,
+                            );
+                        }
+                    }
                 }
                 // 选到行尾的换行符：把这一行剩余宽度也高亮，否则看不出"换行被选中"
                 if sel_end > line.end && sel_start <= line.end {
@@ -2154,27 +2510,39 @@ impl Widget for TextArea {
         let caret_y = inner.y + self.line_top(caret_index);
         let mut caret_x = text_x + self.x_in_line(caret_index, self.buffer.cursor());
         if !self.preedit.is_empty() {
-            let preedit_style = TextStyle::fg(self.style.fg);
-            let mut pen = caret_x;
-            for ch in self.preedit.chars() {
-                let mut buf = [0u8; 4];
-                // 密码模式下 IME 组字串也不得画出明文（中文输入法尤其明显）。
-                let s = if self.password {
-                    "*"
+            let display = self.preedit_display_text();
+            let mut preedit_style = self.style;
+            preedit_style.bg = Color::TRANSPARENT;
+            preedit_style.underline = false;
+            let base_direction = if self.password {
+                TextDirection::Ltr
+            } else {
+                TextDirection::Auto
+            };
+            let shape = shape_visual_text(&*ctx, &display, &preedit_style, base_direction);
+            let preedit_x = preedit_origin_x(caret_x, shape.direction, shape.width);
+            if shape.width > 0.0 {
+                if shape.runs.is_empty() {
+                    ctx.draw_text_directional(
+                        Pos::new(preedit_x, caret_y),
+                        &display,
+                        &preedit_style,
+                        shape.direction,
+                    );
                 } else {
-                    ch.encode_utf8(&mut buf)
-                };
-                let w = ctx.measure_text(s, &preedit_style).w;
-                if pen + w >= content_left && pen <= inner.right() {
-                    ctx.draw_text(Pos::new(pen, caret_y), s, &preedit_style);
-                    ctx.fill_rect(
-                        Rect::new(pen, caret_y + line_h - 2.0, w, 1.5),
-                        Color::rgba(0.55, 0.72, 1.0, 1.0),
+                    ctx.draw_text_runs(
+                        Pos::new(preedit_x, caret_y),
+                        &display,
+                        &preedit_style,
+                        &shape.runs,
                     );
                 }
-                pen += w;
+                ctx.fill_rect(
+                    Rect::new(preedit_x, caret_y + line_h - 2.0, shape.width, 1.5),
+                    Color::rgba(0.55, 0.72, 1.0, 1.0),
+                );
             }
-            caret_x = pen;
+            caret_x = preedit_after_x(caret_x, shape.direction, shape.width);
         }
 
         // 7) 光标
@@ -2204,7 +2572,7 @@ impl Widget for TextArea {
 
     fn semantics(&self) -> Semantics {
         let raw = self.buffer.text();
-        let logical_lines = raw.bytes().filter(|b| *b == b'\n').count() + 1;
+        let logical_lines = y901_ui::logical_line_count(raw);
         // 密码模式：保留换行结构（多行语义仍正确），但每个可见字符都只暴露为 `*`。
         // 绝不能只把 `value` 打码而漏掉 `state("text")` —— 两条出口都会被外部工具读取。
         let text: String = if self.password {
@@ -2227,7 +2595,7 @@ impl Widget for TextArea {
             .prop("len", self.buffer.len_bytes().to_string())
             .prop("wrap", self.wrap.to_string())
             .prop("scroll_x", format!("{:.1}", self.scroll_x))
-            // **逻辑行数**（按 `\n` 数），不是软换行后的可视行数：
+            // **逻辑行数**（按 Unicode 段落分隔符数），不是软换行后的可视行数：
             // 可视行只在 `render` 里算得出来（需要 `TextMetrics`），在没渲染过时
             // 恒为 1 —— 那会让读屏器对一段两行文本报"1 行"。逻辑行数不依赖排版，稳定可读。
             .prop("lines", logical_lines.to_string())
@@ -2246,7 +2614,8 @@ impl Widget for TextArea {
         }
         let index = self.line_index_of_byte(self.buffer.cursor());
         let text_left = self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
-        let x = text_left + self.x_in_line(index, self.buffer.cursor()) - self.scroll_x;
+        let base_x = self.x_in_line(index, self.buffer.cursor());
+        let x = text_left + self.preedit_after_in_line(base_x) - self.scroll_x;
         let y = self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
         Some(Pos::new(x, y + self.line_h))
     }
@@ -2352,6 +2721,7 @@ fn cell_wrap_ranges(
     // ---------- 非 ASCII：grapheme cluster ----------
     let boundaries = y901_ui::cluster_boundaries(logical);
     let cluster_count = boundaries.len() - 1;
+    let break_indices = uax14_cluster_breaks(logical, &boundaries);
     let mut widths = Vec::with_capacity(cluster_count);
     let mut total = 0.0f32;
     for index in 0..cluster_count {
@@ -2384,23 +2754,24 @@ fn cell_wrap_ranges(
     while line_start < cluster_count {
         let mut fit_end = line_start;
         let mut w = 0.0f32;
-        let mut last_space: Option<usize> = None;
         while fit_end < cluster_count {
             let cw = widths[fit_end];
             if w + cw > width && fit_end > line_start {
                 break;
             }
             w += cw;
-            if &logical[boundaries[fit_end]..boundaries[fit_end + 1]] == " " {
-                last_space = Some(fit_end + 1);
-            }
             fit_end += 1;
         }
 
         let mut cut = fit_end;
         if fit_end < cluster_count {
-            if let Some(space) = last_space {
-                cut = space;
+            if let Some(&candidate) = break_indices
+                .iter()
+                .take_while(|index| **index <= fit_end)
+                .filter(|index| **index > line_start)
+                .last()
+            {
+                cut = candidate;
             }
             cut = y901_ui::wrap::adjust_kinsoku_boundary(
                 line_start,
@@ -2490,6 +2861,7 @@ fn shaped_wrap_ranges(
 
     let boundaries = y901_ui::cluster_boundaries(text);
     let cluster_count = boundaries.len() - 1;
+    let break_indices = uax14_cluster_breaks(text, &boundaries);
     let mut out = Vec::new();
     let mut start = 0usize;
     while start < cluster_count {
@@ -2501,12 +2873,14 @@ fn shaped_wrap_ranges(
         }
         let mut end = fit_end;
 
-        // 与普通折行一致：能断在空格后就不要把单词劈开。
-        if let Some(space) = (start..end)
-            .rev()
-            .find(|&index| &text[boundaries[index]..boundaries[index + 1]] == " ")
+        // 优先使用 UAX #14 词/字断机会；长 URL 等没有机会时才按簇硬切。
+        if let Some(&candidate) = break_indices
+            .iter()
+            .take_while(|index| **index <= end)
+            .filter(|index| **index > start)
+            .last()
         {
-            end = space + 1;
+            end = candidate;
         }
 
         // shaped 路径同样执行共享避头尾；切点只允许前后挪一个 cluster。
@@ -2535,6 +2909,22 @@ fn shaped_wrap_ranges(
         out.push(0..text.len());
     }
     out
+}
+
+/// 把 UAX #14 的字节机会点映射成簇下标，供 TextArea 的折行器使用。
+fn uax14_cluster_breaks(text: &str, boundaries: &[usize]) -> Vec<usize> {
+    let mut breaks: Vec<usize> = y901_ui::line_break_opportunities(text)
+        .into_iter()
+        .map(|offset| {
+            boundaries
+                .partition_point(|boundary| *boundary <= offset)
+                .saturating_sub(1)
+        })
+        .filter(|index| *index > 0)
+        .collect();
+    breaks.sort_unstable();
+    breaks.dedup();
+    breaks
 }
 
 /// 是否为**不占格**的组合记号（近似判定：覆盖主要组合区段）。
@@ -2725,6 +3115,30 @@ mod tests {
             2,
             "32 个 8px 字符在 224px 内应换行"
         );
+    }
+
+    #[test]
+    fn soft_wrap_boundary_belongs_to_next_line_but_newline_belongs_to_previous() {
+        let mut soft = TextArea::new("soft").with_text("abcdef");
+        mount(&mut soft, 40.0, 100.0); // inner_w=24px，3 字符/行
+        assert!(soft.lines.len() >= 2, "前置：文本必须发生软换行");
+        let boundary = soft.lines[0].end;
+        assert_eq!(soft.lines[1].start, boundary);
+        assert_eq!(
+            soft.line_index_of_byte(boundary),
+            1,
+            "软换行边界必须属于下一行起点"
+        );
+
+        let mut explicit = TextArea::new("newline").with_text("ab\ncd");
+        mount(&mut explicit, 240.0, 100.0);
+        let line_end = explicit.lines[0].end;
+        assert_eq!(
+            explicit.line_index_of_byte(line_end),
+            0,
+            "显式换行符仍归上一行"
+        );
+        assert_eq!(explicit.line_index_of_byte(line_end + 1), 1);
     }
 
     #[test]
@@ -2940,6 +3354,142 @@ mod tests {
     }
 
     #[test]
+    fn full_directional_shaping_drives_latin_wrap_and_hit_testing() {
+        struct FullOnly;
+
+        impl TextMetrics for FullOnly {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 90.0, 16.0)
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                Some(ShapedLineLayout {
+                    width: text.chars().count() as f32 * 8.0,
+                    carets: (0..=text.len())
+                        .map(|offset| TextCaret {
+                            offset,
+                            x: offset as f32 * 8.0,
+                        })
+                        .collect(),
+                    glyphs: Vec::new(),
+                })
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let text = "aaaa bbbb";
+        let mut area = TextArea::new("full").with_text(text).wrap(true);
+        mount_with(&mut area, &FullOnly, 56.0, 72.0);
+
+        assert_eq!(
+            area.visual_line_count(),
+            2,
+            "40px 内容宽应让 8px 字形折成两行"
+        );
+        assert!(
+            area.line_shapes.iter().all(Option::is_some),
+            "完整方向化 shaping 必须为每条可视行留下行盒"
+        );
+        assert_eq!(
+            area.line_shapes[0].as_ref().map(|shape| shape.direction),
+            Some(TextDirection::Ltr)
+        );
+        assert_eq!(area.x_in_line(0, 2), 16.0);
+        assert_eq!(area.byte_of_line_x(0, 16.0), 2);
+        let lines = cell_line_texts(&area, text);
+        assert_eq!(lines.concat(), text, "折行必须无损覆盖原文");
+    }
+
+    #[test]
+    fn same_frame_approximate_relayout_keeps_rtl_runs() {
+        let mut area = TextArea::new("rtl.approx").with_text("אבג");
+        mount(&mut area, 240.0, 100.0);
+        area.relayout_cells(cell_width);
+
+        let shape = area.line_shapes[0]
+            .as_ref()
+            .expect("事件阶段近似也必须留下方向化行盒");
+        assert_eq!(shape.direction, TextDirection::Rtl);
+        assert_eq!(shape.runs[0].direction, TextDirection::Rtl);
+        assert_eq!(area.x_in_line(0, 0), 24.0);
+        assert_eq!(area.x_in_line(0, area.text().len()), 0.0);
+    }
+
+    #[test]
+    fn mixed_bidi_selection_returns_multiple_rects_in_text_area() {
+        struct DirectionalMono;
+
+        impl TextMetrics for DirectionalMono {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                let width = text.chars().count() as f32 * 8.0;
+                let carets = y901_ui::cluster_boundaries(text)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, offset)| TextCaret {
+                        offset,
+                        x: if direction == TextDirection::Rtl {
+                            width - index as f32 * 8.0
+                        } else {
+                            index as f32 * 8.0
+                        },
+                    })
+                    .collect();
+                Some(ShapedLineLayout {
+                    width,
+                    carets,
+                    glyphs: Vec::new(),
+                })
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let text = "aאבb";
+        let metrics = DirectionalMono;
+        let mut area = TextArea::new("selection").with_text(text);
+        mount_with(&mut area, &metrics, 240.0, 100.0);
+        assert!(!area.line_shapes[0]
+            .as_ref()
+            .expect("应留下 shaped 行盒")
+            .runs
+            .is_empty());
+
+        let spans = area.selection_spans_for_line(&metrics, 0, 0, 3);
+        assert_eq!(spans.len(), 2, "混合 bidi 选区必须返回两个视觉区间");
+        assert!((spans[0].0 - 0.0).abs() < 0.01);
+        assert!((spans[0].1 - 8.0).abs() < 0.01);
+        assert!((spans[1].0 - 16.0).abs() < 0.01);
+        assert!((spans[1].1 - 24.0).abs() < 0.01);
+    }
+
+    #[test]
     fn shaped_text_area_applies_kinsoku_ranges() {
         let text = "中文，中文";
         let mut area = TextArea::new("a").with_text(text);
@@ -2970,6 +3520,54 @@ mod tests {
         let mut area = TextArea::new("a").with_text("ab\ncd");
         mount(&mut area, 240.0, 100.0);
         assert_eq!(area.visual_line_count(), 2);
+    }
+
+    #[test]
+    fn unicode_paragraph_separators_create_numbered_visual_lines() {
+        let text = "ab\r\ncd\u{2028}ef\u{2029}gh";
+        let mut area = TextArea::new("a").with_text(text).line_numbers(true);
+        mount(&mut area, 240.0, 100.0);
+
+        assert_eq!(area.visual_line_count(), 4);
+        assert_eq!(
+            area.lines
+                .iter()
+                .map(|line| line.number)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3), Some(4)],
+            "CRLF、U+2028、U+2029 都必须开启新的逻辑行"
+        );
+        assert_eq!(
+            area.lines
+                .iter()
+                .map(|line| &text[line.start..line.end])
+                .collect::<Vec<_>>()
+                .concat(),
+            "abcdefgh",
+            "分隔符不能进入正文行，也不能吞掉相邻文字"
+        );
+
+        area.buffer.set_cursor(10);
+        focus(&mut area);
+        key(&mut area, Key::Home);
+        assert_eq!(area.cursor(), 9, "Home 只到 U+2028 之后的当前行行首");
+        key(&mut area, Key::End);
+        assert_eq!(area.cursor(), 11, "End 只到下一个段落分隔符之前");
+    }
+
+    #[test]
+    fn shaped_wrap_uses_uax14_break_after_hyphen() {
+        let text = "alpha-beta";
+        let metrics = CountingShaped::new(8.0, 8.0);
+        let mut area = TextArea::new("a").with_text(text).wrap(true);
+        // 控件左右 padding 各 8px：72px 外框给出 56px 正文宽度。
+        mount_with(&mut area, &metrics, 72.0, 100.0);
+
+        assert_eq!(
+            cell_line_texts(&area, text),
+            ["alpha-", "beta"],
+            "UAX #14 允许在连字符后断行；不可退化成 hard cut 的 alpha-b / eta"
+        );
     }
 
     #[test]
@@ -3188,6 +3786,49 @@ mod tests {
         area.event(&mut c, &UiEvent::Text("你好".into()));
         assert_eq!(area.text(), "你好");
         assert!(area.preedit().is_empty(), "提交后必须清空预编辑串");
+    }
+
+    #[test]
+    fn ime_preedit_shapes_full_rtl_run_and_moves_anchor() {
+        let mut area = TextArea::new("ime.rtl").with_text("x");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Compose("אב".into()));
+
+        let anchor = area.ime_anchor().expect("聚焦后应有 IME 锚点");
+        assert!(
+            anchor.x.abs() < 0.01,
+            "RTL preedit 的锚点应在完整串的视觉末端，实际 {}",
+            anchor.x
+        );
+
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        assert!(
+            rec.texts.iter().any(|text| text == "אב"),
+            "完整 RTL preedit 应作为一个视觉 run 绘制：{:?}",
+            rec.texts
+        );
+        assert!(
+            rec.origins
+                .iter()
+                .zip(rec.texts.iter())
+                .any(|(origin, text)| text == "אב" && origin.x.abs() < 0.01),
+            "RTL preedit 应从完整串的视觉左端绘制：{:?}/{:?}",
+            rec.texts,
+            rec.origins
+        );
+        assert!(
+            rec.fills.iter().any(|rect| (rect.w - 16.0).abs() < 0.01),
+            "下划线宽度必须基于完整 preedit：{:?}",
+            rec.fills
+        );
+        assert!(
+            !rec.texts.iter().any(|text| text == "א" || text == "ב"),
+            "preedit 不能逐字符重排：{:?}",
+            rec.texts
+        );
     }
 
     #[test]
@@ -3642,6 +4283,50 @@ mod tests {
         }
     }
 
+    /// 混合 bidi：按 run 方向返回相反推进的 shaped caret，宽度固定 8px/簇。
+    struct MixedBidiShaped;
+
+    impl TextMetrics for MixedBidiShaped {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn shaped_line_full_directional(
+            &self,
+            text: &str,
+            _style: &TextStyle,
+            direction: TextDirection,
+        ) -> Option<ShapedLineLayout> {
+            let boundaries = y901_ui::cluster_boundaries(text);
+            let width = (boundaries.len().saturating_sub(1) * 8) as f32;
+            let carets = boundaries
+                .into_iter()
+                .enumerate()
+                .map(|(index, offset)| TextCaret {
+                    offset,
+                    x: if direction == TextDirection::Rtl {
+                        width - index as f32 * 8.0
+                    } else {
+                        index as f32 * 8.0
+                    },
+                })
+                .collect();
+            Some(ShapedLineLayout {
+                width,
+                carets,
+                glyphs: Vec::new(),
+            })
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
     /// 非均匀 shaped 度量：验证后续可视行按绝对区间量宽，而不是把
     /// 候选切片长度重新映射到逻辑行起点。`rtl` 同时覆盖非单调光标表。
     struct VariableShaped {
@@ -3905,6 +4590,73 @@ mod tests {
             "RTL 选区应按 min/max 归一化而不是画出负宽：{:?}",
             rec.fills
         );
+    }
+
+    #[test]
+    fn shaped_rtl_arrows_follow_visual_caret_x_and_shift_extends() {
+        let text = "مرحبا";
+        let mut area = TextArea::new("a").with_text(text);
+        mount_with(&mut area, &RtlShaped, 360.0, 100.0);
+        focus(&mut area);
+        assert_eq!(area.cursor(), text.len());
+
+        assert!(!key(&mut area, Key::Left).needs_redraw());
+        assert_eq!(area.cursor(), text.len(), "视觉最左端必须停住");
+        for expected in [8, 6, 4, 2, 0] {
+            assert!(key(&mut area, Key::Right).needs_redraw());
+            assert_eq!(area.cursor(), expected, "Right 必须按 shaped X 递增");
+        }
+        assert!(!key(&mut area, Key::Right).needs_redraw());
+        assert_eq!(area.cursor(), 0, "视觉最左端必须停住");
+        for expected in [2, 4, 6, 8, 10] {
+            assert!(key(&mut area, Key::Left).needs_redraw());
+            assert_eq!(area.cursor(), expected, "Left 必须按 shaped X 递减");
+        }
+        assert!(!key(&mut area, Key::Left).needs_redraw());
+        assert_eq!(area.cursor(), text.len(), "视觉最右端必须停住");
+
+        area.buffer.set_cursor(8);
+        assert!(shift_key(&mut area, Key::Right).needs_redraw());
+        assert_eq!(area.selection(), Some((6, 8)));
+        assert!(shift_key(&mut area, Key::Right).needs_redraw());
+        assert_eq!(area.selection(), Some((4, 8)), "Shift 必须保留锚点");
+        assert!(key(&mut area, Key::Left).needs_redraw());
+        assert_eq!(area.cursor(), 6);
+        assert_eq!(area.selection(), None, "普通移动应折叠选区");
+    }
+
+    #[test]
+    fn shaped_rtl_arrows_cross_soft_wrap_by_visual_edges() {
+        let text = "مرحباا";
+        let mut area = TextArea::new("a").with_text(text);
+        mount_with(&mut area, &RtlShaped, 56.0, 100.0);
+        assert_eq!(area.visual_line_count(), 2);
+        focus(&mut area);
+        assert_eq!(area.cursor(), text.len());
+
+        assert!(key(&mut area, Key::Left).needs_redraw());
+        assert_eq!(area.cursor(), 0, "左移越界应到上一可视行视觉右端");
+        assert!(key(&mut area, Key::Right).needs_redraw());
+        assert_eq!(area.cursor(), text.len(), "右移越界应到下一可视行视觉左端");
+    }
+
+    #[test]
+    fn mixed_bidi_arrows_follow_visual_neighbor_not_byte_order() {
+        let text = "aאבb";
+        let mut area = TextArea::new("a").with_text(text);
+        mount_with(&mut area, &MixedBidiShaped, 360.0, 100.0);
+        focus(&mut area);
+        assert_eq!(area.x_in_line(0, 5), 8.0);
+
+        area.buffer.set_cursor(0);
+        for expected in [5, 3, 5, 6, 6] {
+            key(&mut area, Key::Right);
+            assert_eq!(area.cursor(), expected, "Right 必须按 shaped X 递增");
+        }
+        for expected in [1, 3, 1, 0, 0] {
+            key(&mut area, Key::Left);
+            assert_eq!(area.cursor(), expected, "Left 必须按 shaped X 递减");
+        }
     }
 
     #[test]
@@ -4196,20 +4948,27 @@ mod tests {
         );
     }
 
-    /// 二分定位必须与旧的线性扫描在同一条行表上逐字节等价，
-    /// 尤其是换行符（归上一行）、空行与软换行边界。
+    /// 二分定位覆盖换行符（归上一行）、空行与软换行边界（归下一行起点）。
     #[test]
-    fn line_index_matches_linear_scan_at_every_byte() {
+    fn line_index_matches_visual_line_ownership_at_every_byte() {
         let text = "ascii wrap ".repeat(12) + "\n\n中文 mixed line\nlast";
         for wrap in [true, false] {
             let mut area = TextArea::new("a").with_text(text.clone()).wrap(wrap);
             mount(&mut area, 120.0, 80.0);
             for byte in 0..=text.len() {
-                let expected = area
+                let mut expected = area
                     .lines
                     .iter()
                     .position(|line| byte >= line.start && byte <= line.end)
                     .unwrap_or_else(|| area.lines.len().saturating_sub(1));
+                if let Some(next) = area.lines.get(expected + 1) {
+                    if area.lines[expected].end == byte
+                        && next.start == byte
+                        && next.number.is_none()
+                    {
+                        expected += 1;
+                    }
+                }
                 assert_eq!(
                     area.line_index_of_byte(byte),
                     expected,

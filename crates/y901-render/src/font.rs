@@ -407,9 +407,53 @@ pub fn cell_metrics_for(font_size: f32) -> (f32, f32) {
     ((size * 0.5).round().max(1.0), size.round().max(1.0))
 }
 
+/// 解析文本最终用于 shaping/光栅化的物理像素字号。
+///
+/// `style_size` 是调用方给出的**逻辑**字号；`engine_size_px` 是字体引擎创建时
+/// 已按窗口 DPI 物理化的基准字号。因此只有显式 `style_size` 才乘 `dpi_scale`，
+/// 缺省字号不能再乘一次。`transform_scale` 是绘制变换栈的缩放，只影响绘制，
+/// 不影响布局测量。
+#[inline]
+pub fn physical_text_px(
+    style_size: Option<f32>,
+    engine_size_px: f32,
+    dpi_scale: f32,
+    transform_scale: f32,
+) -> f32 {
+    let dpi_scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let transform_scale = if transform_scale.is_finite() && transform_scale > 0.0 {
+        transform_scale
+    } else {
+        1.0
+    };
+    let base = match style_size {
+        Some(px) if px.is_finite() && px > 0.0 => px * dpi_scale,
+        _ if engine_size_px.is_finite() && engine_size_px > 0.0 => engine_size_px,
+        _ => 1.0,
+    };
+    (base * transform_scale).max(1.0)
+}
+
+/// 将引擎基准字号的 ascent 等比换算到目标物理字号。
+///
+/// 这是软渲染、GPU 与 Win32 的**唯一**基线换算口径；字体自身的 ascent/em
+/// 比例不随字号改变，但目标字号有可能是非整数（例如 16 × 1.25）。
+#[inline]
+pub fn ascent_at_size(base_ascent: f32, base_size: f32, target_size: f32) -> f32 {
+    if base_size.is_finite() && base_size > 0.0 {
+        base_ascent * target_size / base_size
+    } else {
+        base_ascent
+    }
+}
+
 #[cfg(test)]
 mod dpi_scale_tests {
-    use super::cell_metrics_for;
+    use super::{ascent_at_size, cell_metrics_for, physical_text_px};
 
     /// **DPI 缩放后，字号层级顺序必须保持**，且 cell 必须变大。
     ///
@@ -427,5 +471,19 @@ mod dpi_scale_tests {
             base.0 > cell_metrics_for(16.0).0,
             "1.25 缩放后 cell 必须更大"
         );
+    }
+
+    #[test]
+    fn engine_default_size_is_already_physical() {
+        assert_eq!(physical_text_px(None, 20.0, 2.0, 1.0), 20.0);
+        assert_eq!(physical_text_px(Some(10.0), 20.0, 2.0, 1.0), 20.0);
+        assert_eq!(physical_text_px(Some(10.0), 20.0, 2.0, 0.5), 10.0);
+        assert_eq!(physical_text_px(None, 20.0, 2.0, 0.5), 10.0);
+    }
+
+    #[test]
+    fn ascent_scales_from_the_engine_font_size() {
+        let ascent = ascent_at_size(16.0, 20.0, 25.0);
+        assert!((ascent - 20.0).abs() < 1e-6, "ascent = {ascent}");
     }
 }

@@ -298,9 +298,11 @@ fn build_shaped_layout_directional(
     px: f32,
     direction: TextDirection,
 ) -> Option<y901_render::text::ShapedLayout> {
-    if direction == TextDirection::Auto && !y901_render::text::needs_shaping(text) {
-        return None;
-    }
+    // 这个构造函数是底层能力，不对文本做 `needs_shaping` 预判。兼容的
+    // `shaped_line` / `caret_*` 入口会自行 gate；而 full-shaping 入口必须
+    // 对 Latin 也强制 shaping，才能拿到与绘制一致的 kerning/ligature 行盒。
+    // 若在这里再次 gate，`shaped_line_full_directional(.., Auto)` 会对纯
+    // Latin 返回 None，与 SoftBackend 的行为分叉。
     y901_render::text::shape_text_by_cluster_with_direction(
         text,
         px.max(1.0),
@@ -321,12 +323,7 @@ fn shaped_px(
     dpi_scale: f32,
     transform_scale: f32,
 ) -> f32 {
-    let style_px = style_px.filter(|px| px.is_finite() && *px > 0.0);
-    let base = match style_px {
-        Some(px) => px * dpi_scale,
-        None => engine.size_px(),
-    };
-    (base * transform_scale).max(1.0)
+    y901_render::physical_text_px(style_px, engine.size_px(), dpi_scale, transform_scale)
 }
 
 #[cfg(feature = "shaping")]
@@ -384,6 +381,51 @@ fn shaped_line_metrics_for_directional(
                     x: caret.x,
                 })
                 .collect(),
+        })
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_line_full_for_directional(
+    engine: &dyn crate::backend::font::FontEngine,
+    cache: &ShapedLayoutCache,
+    text: &str,
+    style: &TextStyle,
+    dpi_scale: f32,
+    direction: TextDirection,
+) -> Option<y901_ui::ShapedLineLayout> {
+    let px = shaped_px(engine, style.size, dpi_scale, 1.0);
+    cache
+        .get_or_build_directional(engine, text, px, direction)
+        .map(|entry| {
+            let mut carets: Vec<y901_ui::TextCaret> = entry
+                .layout
+                .carets
+                .iter()
+                .map(|caret| y901_ui::TextCaret {
+                    offset: caret.byte,
+                    x: caret.x,
+                })
+                .collect();
+            if carets.is_empty() {
+                carets.push(y901_ui::TextCaret { offset: 0, x: 0.0 });
+            }
+            let glyphs = entry
+                .layout
+                .glyphs
+                .iter()
+                .map(|glyph| y901_ui::TextGlyph {
+                    offset: glyph.cluster,
+                    face: glyph.face,
+                    glyph: glyph.glyph,
+                    x: glyph.x,
+                    y: glyph.y,
+                })
+                .collect();
+            y901_ui::ShapedLineLayout {
+                width: entry.layout.width,
+                carets,
+                glyphs,
+            }
         })
 }
 
@@ -607,6 +649,8 @@ pub struct D3dBackend {
     ///
     /// **必须与 TextEngine 使用的 cell 尺寸一致**：measure_text/line_height/glyph_offset/draw_text 都读它。
     cell: Size,
+    /// 字体内容版本；`set_font` 成功替换引擎后递增，供上层布局缓存失效。
+    font_revision: u64,
     /// 变换栈。第 1 步只建空栈：所有出图路径都过 `map_pos`/`map_size`，
     /// 但**栈为空时纯透传**——先证明恒等（像素哈希不变），再接真变换。
     /// **分阶段统计**（`Y901_RENDER_STATS` 开启且本帧有渲染时才有值）。
@@ -792,6 +836,7 @@ impl D3dBackend {
             last_occluded: false,
             state: y901_render::render_state::RenderState::new(theme),
             cell: Size::new(cell_w, cell_h),
+            font_revision: 0,
             dpi_scale: 1.0,
             stats: None,
             acc: BackendAcc::default(),
@@ -867,6 +912,7 @@ impl D3dBackend {
         // 2) 成功后才替换（新引擎的 reset_pending = true → 图集整张重传）
         self.text = Box::new(text);
         self.cell = Size::new(cell_w, cell_h);
+        self.font_revision = self.font_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -887,6 +933,7 @@ impl D3dBackend {
         self.text = created.engine;
         self.shaping_status = created.status;
         self.cell = Size::new(cell_w, cell_h);
+        self.font_revision = self.font_revision.wrapping_add(1);
         self.shaped_layouts.clear();
         Ok(())
     }
@@ -1430,17 +1477,14 @@ impl D3dBackend {
             return width;
         }
         // **DPI × 变换缩放**（两个不同来源，不重复）。
-        let px_final = (px * self.dpi_scale * self.current_scale()).max(1.0);
+        let px_final = y901_render::physical_text_px(
+            Some(px),
+            self.text.size_px(),
+            self.dpi_scale,
+            self.current_scale(),
+        );
         let (cell_w, cell_h) = y901_render::cell_metrics_for(px_final);
-        // 基线比例 = ascent / cell_h（字体属性，不随字号变），与 soft 同式
-        let base_ascent = self.text.ascent();
-        let base_cell_h = self.cell.h;
-        let ascent_ratio = if base_cell_h > 0.0 {
-            base_ascent / base_cell_h
-        } else {
-            0.8
-        };
-        let ascent = cell_h * ascent_ratio;
+        let ascent = y901_render::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
 
         let mut pen_x = origin.x;
         let start = pen_x;
@@ -1506,14 +1550,7 @@ impl D3dBackend {
         )?;
         let mapped = self.map_pos(origin);
         let (cell_w, cell_h) = y901_render::cell_metrics_for(px_final);
-        let base_ascent = self.text.ascent();
-        let base_cell_h = self.cell.h;
-        let ascent_ratio = if base_cell_h > 0.0 {
-            base_ascent / base_cell_h
-        } else {
-            0.8
-        };
-        let ascent = cell_h * ascent_ratio;
+        let ascent = y901_render::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
         let width = layout.layout.width;
         let box_w = width.max(cell_w);
 
@@ -1991,6 +2028,34 @@ impl TextMetrics for D3dBackend {
         }
     }
 
+    fn shaped_line_full(&self, text: &str, style: &TextStyle) -> Option<y901_ui::ShapedLineLayout> {
+        self.shaped_line_full_directional(text, style, TextDirection::Auto)
+    }
+
+    fn shaped_line_full_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<y901_ui::ShapedLineLayout> {
+        #[cfg(feature = "shaping")]
+        {
+            shaped_line_full_for_directional(
+                self.text.as_ref(),
+                &self.shaped_layouts,
+                text,
+                style,
+                self.dpi_scale,
+                direction,
+            )
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style, direction);
+            None
+        }
+    }
+
     fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
         #[cfg(feature = "shaping")]
         if let Some(x) = shaped_caret_x_for(
@@ -2028,15 +2093,24 @@ impl TextMetrics for D3dBackend {
         }
     }
 
+    fn baseline_offset(&self, style: &TextStyle) -> f32 {
+        let px =
+            y901_render::physical_text_px(style.size, self.text.size_px(), self.dpi_scale, 1.0);
+        y901_render::ascent_at_size(self.text.ascent(), self.text.size_px(), px)
+    }
+
     /// 墨迹深度 = `(ascent + descent) × 字号比`（见 `TextMetrics::ink_bounds`）。
     fn ink_bounds(&self, style: &TextStyle) -> (f32, f32) {
-        let base_px = self.cell.h.max(1.0);
-        let px = match style.size {
-            Some(px) if px.is_finite() && px > 0.0 => px * self.dpi_scale,
-            _ => base_px,
-        };
-        let k = px / base_px;
-        (0.0, (self.text.ascent() + self.text.descent()) * k)
+        let px =
+            y901_render::physical_text_px(style.size, self.text.size_px(), self.dpi_scale, 1.0);
+        (
+            0.0,
+            y901_render::ascent_at_size(
+                self.text.ascent() + self.text.descent(),
+                self.text.size_px(),
+                px,
+            ),
+        )
     }
 
     fn scale(&self) -> f32 {
@@ -2045,6 +2119,10 @@ impl TextMetrics for D3dBackend {
         // 何以不再用 `GetDpiForSystem`：**实测本机系统 DPI=96 而窗口 DPI=120** ——
         // PMv2 进程下两者可以不同，用系统 DPI 会在这类机器上静默错位。
         self.dpi_scale
+    }
+
+    fn font_revision(&self) -> u64 {
+        self.font_revision
     }
 }
 
@@ -3444,8 +3522,9 @@ mod shaped_text_tests {
 
     use super::{
         build_shaped_layout, register_platform_fallbacks, runtime_fallback_error,
-        shaped_caret_offset_for, shaped_caret_x_for, shaped_line_metrics_for, shaped_line_size,
-        shaped_px, ShapedLayoutCache, ShapingEngineStatus,
+        shaped_caret_offset_for, shaped_caret_x_for, shaped_line_full_for_directional,
+        shaped_line_metrics_for, shaped_line_size, shaped_px, ShapedLayoutCache,
+        ShapingEngineStatus,
     };
     use y901_render::{FontEngine, MyFontEngine};
     use y901_ui::{Color, Size, TextDirection, TextStyle};
@@ -3619,6 +3698,39 @@ mod shaped_text_tests {
         );
     }
 
+    /// full-shaping 与旧 shaped 入口的区别：前者必须对纯 Latin 也返回真实
+    /// 行盒，后者才遵循 `needs_shaping` 的兼容门控。
+    #[test]
+    fn latin_full_shaping_bypasses_needs_shaping_gate() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let style = style(None);
+        let text = "AVA";
+
+        assert!(!y901_render::text::needs_shaping(text));
+        let compatible = shaped_line_metrics_for(&engine, &cache, text, &style, 1.0);
+        assert!(
+            compatible.is_none(),
+            "兼容 shaped_line 仍不得把纯 Latin 拉进旧路径"
+        );
+        let full = shaped_line_full_for_directional(
+            &engine,
+            &cache,
+            text,
+            &style,
+            1.0,
+            TextDirection::Auto,
+        )
+        .expect("full-shaping 在 Auto 下也必须支持 Latin");
+        assert!(full.width > 0.0);
+        assert!(!full.glyphs.is_empty(), "full-shaping 应导出可绘制字形");
+        assert_eq!(full.carets.first().map(|caret| caret.offset), Some(0));
+        assert_eq!(
+            full.carets.last().map(|caret| caret.offset),
+            Some(text.len())
+        );
+    }
+
     /// 缓存只复用完全相同文本 + 最终物理字号；换字号必须重新 shaping。
     #[test]
     fn shaped_cache_requires_exact_text_and_px() {
@@ -3635,6 +3747,14 @@ mod shaped_text_tests {
             .get_or_build(&engine, "a\u{301}", 16.0)
             .expect("other text");
         assert!(!std::sync::Arc::ptr_eq(&first, &other_text));
+    }
+
+    #[test]
+    fn shaped_px_does_not_rescale_already_physical_engine_px() {
+        let engine = engine();
+        assert_eq!(shaped_px(&engine, None, 2.0, 1.0), engine.size_px());
+        assert_eq!(shaped_px(&engine, Some(8.0), 2.0, 1.0), 16.0);
+        assert_eq!(shaped_px(&engine, None, 2.0, 0.5), 8.0);
     }
 
     /// 中性标点的显式 LTR/RTL 必须分槽缓存；方向不能只影响文本内容相同的旧槽。

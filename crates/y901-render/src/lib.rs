@@ -55,7 +55,9 @@ mod supersample;
 /// （见 `crates/y901-render/Cargo.toml` 的注释：默认不改变 cell 路径的像素基线）。
 pub mod text;
 
-pub use font::{cell_metrics_for, DirtyRect, FontEngine, GlyphInfo};
+pub use font::{
+    ascent_at_size, cell_metrics_for, physical_text_px, DirtyRect, FontEngine, GlyphInfo,
+};
 pub use font_engine::{
     debug_ascii, default_test_font_path, glyph_geometry, load_font, platform_fallback_paths,
     polygon_area, rasterize_glyph, rasterize_glyph_phased, resolve_font_path, GlyphBitmap,

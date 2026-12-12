@@ -2,9 +2,12 @@
 //!
 //! 只做一件事：把一段文字画出来。它是"如何写一个 Widget"的最小样本。
 
+use std::sync::Arc;
+
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, FlexItem, LiveRegion, MountCtx, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventResult, FlexItem, LaidOutText, LiveRegion, MountCtx, Pos,
+    Rect, RenderCtx, Role, Semantics, Size, TextLayoutCache, TextMetrics, TextStyle, UiEvent,
+    Widget,
 };
 
 /// 静态文本；挂上 `Signal` 后由数据源驱动更新。
@@ -40,6 +43,7 @@ pub struct TextLabel {
     /// 状态行这类"内容会变、但不该抢焦点"的文本应设为 `Polite`：
     /// 文本变化后由平台发 live region 事件，读屏器才会主动播报。
     live: LiveRegion,
+    layout_cache: TextLayoutCache,
 }
 
 impl TextLabel {
@@ -63,6 +67,7 @@ impl TextLabel {
             rect: Rect::ZERO,
             wrap: false,
             live: LiveRegion::Off,
+            layout_cache: TextLayoutCache::new(),
         }
     }
 
@@ -151,6 +156,17 @@ impl TextLabel {
         ts
     }
 
+    /// 取（或更新）当前宽度下的比例排版结果。
+    ///
+    /// 宽度按 `wrap` 语义规范化：非有限或非正数等价于"不自动折行"，
+    /// 与 `y901_ui::wrap` 及 `ProportionalEngine` 保持一致。
+    fn layout_for_width(&mut self, metrics: &dyn TextMetrics, width: f32) -> Arc<LaidOutText> {
+        let text = self.current_text();
+        let style = self.to_text_style();
+        self.layout_cache
+            .layout_shared(metrics, &text, &style, width)
+    }
+
     /// 当前应显示的文本（**分配一个新 `String`**）。
     ///
     /// 返回：绑定了 Signal 时取 Signal 的当前值，否则取内部文本。
@@ -167,6 +183,7 @@ impl TextLabel {
     /// 若绑定了 Signal，`text()` 仍会返回 Signal 的值（内部字段被忽略）。
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
+        self.layout_cache.clear();
     }
 }
 
@@ -197,27 +214,49 @@ impl Widget for TextLabel {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        // 与 `render()` **同源**：同一个 `to_text_style()`。
-        let style = self.to_text_style();
         // 高度仍用行高：`line_height` 是 1em 行框，而 hhea 的 ascent+descent
         // 在本机 CJK 字体上是 1.33em（实测 16px 行：行高 16 而 ink_bounds 深度 21.28）。
         // 直接拿墨迹深度定高会让所有标签高 33%，属于"修一个脏区、赔掉整站密度"。
         //
         // 墨迹外溢的正确落点是脏区扩张（`TextMetrics::ink_bounds` 已提供该数据，
         // 见 STATUS.md 的 P1-5 记录）；`UiTree` 的全部局部标脏路径已按墨迹外扩。
-        let text = self.current_text();
-        let line_h = metrics.line_height(&style);
-        let full_w = metrics.measure_text(&text, &style).w;
-        // **折行**：开启后**总是**走折行管线 —— 显式 `\n` 也要被尊重（多行文本的
-        // 高度必须是行数 × 行高），而不是"只有超宽才折"。未开启时行为与以前逐像素相同
-        // （一行画到底，溢出交给父容器裁）。
-        if self.wrap {
-            // **走 `TextMetrics::measure_with`**：它内部就是渲染用的 `y901_ui::wrap`
-            //（同一份规则），所以"量出的行数 == 画出的行数"是构造保证，而不是巧合。
-            // 后端若自定义了折行（例如按 shaping 的 cluster 断行），控件自动跟随。
-            return c.constrain(metrics.measure_with(&text, &style, c.max.w));
+        //
+        // 折行开启时使用可用宽度；关闭时宽度传 0（只保留显式 `\n`，不自动折）。
+        // 两条路径都消费比例引擎的行盒，保证 measure 与 render 同源。
+        let width = if self.wrap { c.max.w } else { 0.0 };
+        let layout = self.layout_for_width(metrics, width);
+        c.constrain(layout.size)
+    }
+
+    fn is_width_dependent_height(&self) -> bool {
+        self.wrap
+    }
+
+    fn height_for_width(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        width: f32,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Option<f32> {
+        if !self.wrap || !width.is_finite() {
+            return None;
         }
-        c.constrain(Size::new(full_w, line_h))
+        Some(self.layout_for_width(metrics, width).size.h)
+    }
+
+    fn min_content_size(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        if !self.wrap {
+            return self.max_content_size(metrics, cache);
+        }
+        let text = self.current_text();
+        let style = self.to_text_style();
+        let width = y901_ui::min_content_width(metrics, &text, &style);
+        let layout = self.layout_for_width(metrics, width);
+        Size::new(width, layout.size.h)
     }
 
     /// 向下转型：Host 运行时调 `set_text` 的唯一路径（UiTree 不暴露具体类型）。
@@ -231,9 +270,12 @@ impl Widget for TextLabel {
     fn arrange(
         &mut self,
         rect: Rect,
-        _metrics: &dyn TextMetrics,
+        metrics: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
+        if self.wrap && rect.w > 0.0 {
+            let _ = self.layout_for_width(metrics, rect.w);
+        }
         self.rect = rect;
     }
 
@@ -247,6 +289,7 @@ impl Widget for TextLabel {
             if name == "set_text" {
                 if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
                     self.text = text.to_string();
+                    self.layout_cache.clear();
                     return EventResult::Relayout;
                 }
             }
@@ -270,28 +313,27 @@ impl Widget for TextLabel {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
-        // **垂直居中**：以前直接用 `rect.y`（行框顶），于是字形贴在上边沿。
-        // 按"行框高 vs 容器高"的差值下移一半；容器比行框矮时保持贴顶（不上溢）。
         let style = self.to_text_style();
-        let line_h = ctx.line_height(&style);
         let text = self.current_text();
-        if self.wrap && self.rect.w > 0.0 {
-            let lines = y901_ui::wrap(&text, self.rect.w, |s| ctx.measure_text(s, &style).w);
-            if lines.len() > 1 {
-                let block_h = line_h * lines.len() as f32;
-                let top = self.rect.y + ((self.rect.h - block_h) * 0.5).max(0.0);
-                for (i, line) in lines.iter().enumerate() {
-                    ctx.draw_text(
-                        Pos::new(self.rect.x, top + line_h * i as f32),
-                        &line.text,
-                        &style,
-                    );
-                }
-                return;
+        let width = if self.wrap { self.rect.w } else { 0.0 };
+        let layout = self.layout_for_width(ctx, width);
+        // **垂直居中**：按整个行盒块的高度居中；容器比行盒矮时保持贴顶（不上溢）。
+        let top = self.rect.y + ((self.rect.h - layout.size.h) * 0.5).max(0.0);
+        for line in &layout.lines {
+            if line.start >= line.end {
+                continue;
             }
+            let line_text = text.get(line.start..line.end).unwrap_or("");
+            if line_text.is_empty() {
+                continue;
+            }
+            ctx.draw_text_runs(
+                Pos::new(self.rect.x, top + line.top),
+                line_text,
+                &style,
+                &line.runs,
+            );
         }
-        let dy = ((self.rect.h - line_h) * 0.5).max(0.0);
-        ctx.draw_text(Pos::new(self.rect.x, self.rect.y + dy), &text, &style);
     }
 
     fn semantics(&self) -> Semantics {
@@ -450,6 +492,40 @@ mod wrap_tests {
         let mut l = TextLabel::new("a", "hi").wrap(true);
         let s = measure(&mut l, 200.0);
         assert_eq!((s.w, s.h), (20.0, 16.0), "放得下就不折");
+    }
+
+    #[test]
+    fn width_dependent_height_contract_is_enabled_by_wrap() {
+        let plain = TextLabel::new("a", "aaaaa bbbbb").wrap(false);
+        assert!(!plain.is_width_dependent_height());
+
+        let mut wrapped = TextLabel::new("a", "aaaaa bbbbb ccccc").wrap(true);
+        assert!(wrapped.is_width_dependent_height());
+        let mut cache = LayoutCache::new();
+        let measured = wrapped.measure(
+            &Mono,
+            Constraints::loose(Size::new(60.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            wrapped.height_for_width(&Mono, 60.0, &mut cache),
+            Some(measured.h),
+            "height_for_width 必须与同宽度的首次测量一致"
+        );
+    }
+
+    #[test]
+    fn min_and_max_content_use_real_break_opportunities() {
+        let mut label = TextLabel::new("a", "aa superlongword").wrap(true);
+        let mut cache = LayoutCache::new();
+        let min = label.min_content_size(&Mono, &mut cache);
+        let max = label.max_content_size(&Mono, &mut cache);
+
+        assert_eq!(min.w, 130.0, "min-content 应取最长不可断词宽度");
+        assert_eq!(min.h, 32.0, "按 min-content 排入时应折成两行");
+        assert_eq!(max.w, 160.0, "max-content 是整段单行自然宽度");
+        assert_eq!(max.h, 16.0);
+        assert!(min.w < max.w);
     }
 
     #[test]

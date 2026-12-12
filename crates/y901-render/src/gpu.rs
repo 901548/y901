@@ -14,7 +14,8 @@ use std::sync::Arc;
 use y901_ui::image::{ImageStyle, TextureId};
 use y901_ui::theme::Theme;
 use y901_ui::{
-    Color, Pos, Rect, RenderCtx, ShapedLineMetrics, Size, TextDirection, TextMetrics, TextStyle,
+    Color, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection,
+    TextMetrics, TextStyle,
 };
 
 use crate::font::{glyph_top, DirtyRect, FontEngine};
@@ -901,9 +902,18 @@ impl<'a> GpuCanvas<'a> {
     fn draw_text_sized(&mut self, origin: Pos, text: &str, style: &TextStyle, px: f32) -> f32 {
         let origin = self.map_point(origin);
         let scale = self.current_scale();
-        let px_final = (px * self.soft.dpi_scale() * scale).max(1.0);
+        let px_final = crate::font::physical_text_px(
+            Some(px),
+            self.soft.text_size_px(),
+            self.soft.dpi_scale(),
+            scale,
+        );
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
-        let ascent = ascent_at_size(self.soft.text_ascent(), self.soft.text_size_px(), px_final);
+        let ascent = crate::font::ascent_at_size(
+            self.soft.text_ascent(),
+            self.soft.text_size_px(),
+            px_final,
+        );
         let mut pen_x = origin.x;
         let start = pen_x;
         for ch in text.chars() {
@@ -977,10 +987,18 @@ impl<'a> GpuCanvas<'a> {
     ) -> Option<f32> {
         let origin = self.map_point(origin);
         let scale = self.current_scale();
-        let base_px = style_px.unwrap_or_else(|| self.soft.text_size_px());
-        let px_final = (base_px * self.soft.dpi_scale() * scale).max(1.0);
+        let px_final = crate::font::physical_text_px(
+            style_px,
+            self.soft.text_size_px(),
+            self.soft.dpi_scale(),
+            scale,
+        );
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
-        let ascent = ascent_at_size(self.soft.text_ascent(), self.soft.text_size_px(), px_final);
+        let ascent = crate::font::ascent_at_size(
+            self.soft.text_ascent(),
+            self.soft.text_size_px(),
+            px_final,
+        );
         let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
         let width = layout.width;
         if style.bg.a > 0.0 {
@@ -1067,6 +1085,20 @@ impl TextMetrics for GpuCanvas<'_> {
         self.soft.shaped_line_directional(text, style, direction)
     }
 
+    fn shaped_line_full(&self, text: &str, style: &TextStyle) -> Option<ShapedLineLayout> {
+        self.soft.shaped_line_full(text, style)
+    }
+
+    fn shaped_line_full_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineLayout> {
+        self.soft
+            .shaped_line_full_directional(text, style, direction)
+    }
+
     fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
         self.soft.caret_x(text, offset, style)
     }
@@ -1079,12 +1111,20 @@ impl TextMetrics for GpuCanvas<'_> {
         self.soft.line_height(style)
     }
 
+    fn baseline_offset(&self, style: &TextStyle) -> f32 {
+        self.soft.baseline_offset(style)
+    }
+
     fn ink_bounds(&self, style: &TextStyle) -> (f32, f32) {
         self.soft.ink_bounds(style)
     }
 
     fn scale(&self) -> f32 {
         self.soft.scale()
+    }
+
+    fn font_revision(&self) -> u64 {
+        self.soft.font_revision()
     }
 }
 
@@ -1442,14 +1482,6 @@ fn glyph_offset(span: f32, cell_w: f32, advance: f32, proportional: bool) -> f32
         0.0
     } else {
         (span * cell_w - advance) * 0.5
-    }
-}
-
-fn ascent_at_size(base_ascent: f32, base_size: f32, target_size: f32) -> f32 {
-    if base_size.is_finite() && base_size > 0.0 {
-        base_ascent * target_size / base_size
-    } else {
-        base_ascent
     }
 }
 

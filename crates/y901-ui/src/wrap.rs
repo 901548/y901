@@ -126,29 +126,86 @@ pub struct WrappedLine {
     pub start: usize,
 }
 
+/// 是否为 Unicode 段落分隔符。
+///
+/// Unicode Bidi 的段落分隔符都结束一个逻辑段落：LF、CR、CRLF、
+/// U+001C..=U+001E（FS/GS/RS）、U+0085 NEXT LINE、U+2028 LINE SEPARATOR、
+/// U+2029 PARAGRAPH SEPARATOR。CRLF 在 [`paragraph_ranges`] 中被当作一个分隔符。
+#[inline]
+pub fn is_paragraph_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{001C}'..='\u{001E}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// 把文本切成逻辑段落，分隔符本身不包含在任何范围里。
+///
+/// 空文本返回一个 `0..0`；尾随分隔符会产生一个空的尾段，保证编辑器
+/// “最后一行可以落光标”的语义与 `str::split('\n')` 一致。
+pub fn paragraph_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < text.len() {
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("index is always on a UTF-8 boundary");
+        if is_paragraph_separator(ch) {
+            ranges.push(start..index);
+            index += ch.len_utf8();
+            if ch == '\r' && text[index..].starts_with('\n') {
+                index += 1;
+            }
+            start = index;
+        } else {
+            index += ch.len_utf8();
+        }
+    }
+    ranges.push(start..text.len());
+    ranges
+}
+
+/// 逻辑行/段落数，与 [`paragraph_ranges`] 同语义但不分配。
+///
+/// CRLF 计作一个分隔符；空文本与尾随分隔符都按“最后还有一个可落光标的空行”
+/// 计数，因此结果恒大于等于 1。
+pub fn logical_line_count(text: &str) -> usize {
+    let mut count = 1usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if is_paragraph_separator(ch) {
+            count += 1;
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+        }
+    }
+    count
+}
+
 /// 按 `max_w` 折行，`measure` 返回一段文字的宽度。
 ///
 /// 参数：
-/// - `text`：原始文本（可含 `\n`）；
-/// - `max_w`：可用宽度（像素）；非正数 / 非有限值 = **不折行**（只按 `\n` 切）；
+/// - `text`：原始文本（可含 Unicode 段落分隔符）；
+/// - `max_w`：可用宽度（像素）；非正数 / 非有限值 = **不折行**（只按段落分隔符切）；
 /// - `measure`：测量函数（通常是 `TextMetrics::measure_text(..).w`）。
 ///
 /// 返回：至少一行（空文本返回一个空行），每行 `text` 已去掉行尾空格。
 pub fn wrap(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> Vec<WrappedLine> {
     let wrap_enabled = max_w.is_finite() && max_w > 0.0;
     let mut out = Vec::new();
-    let mut para_start = 0usize;
-    for para in text.split('\n') {
-        let para_end = para_start + para.len();
+    for range in paragraph_ranges(text) {
+        let para = &text[range.clone()];
         if !wrap_enabled {
             out.push(WrappedLine {
                 text: para.trim_end().to_string(),
-                start: para_start,
+                start: range.start,
             });
         } else {
-            wrap_paragraph(para, para_start, max_w, &measure, &mut out);
+            wrap_paragraph(para, range.start, max_w, &measure, &mut out);
         }
-        para_start = para_end + 1; // 跳过 '\n'
     }
     if out.is_empty() {
         out.push(WrappedLine {
@@ -159,7 +216,7 @@ pub fn wrap(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> Vec<Wrappe
     out
 }
 
-/// 折一个段落（不含 `\n`）。
+/// 折一个段落（不含段落分隔符）。
 fn wrap_paragraph(
     para: &str,
     base: usize,
@@ -323,6 +380,22 @@ mod tests {
         let out = wrap("ab\ncd", 100.0, mono);
         assert_eq!(texts(&out), vec!["ab", "cd"]);
         assert_eq!(out[1].start, 3);
+    }
+
+    #[test]
+    fn unicode_paragraph_separators_are_preserved_without_entering_the_line() {
+        let text = "ab\r\ncd\u{2028}ef\u{2029}gh\rzz\u{0085}ij\u{001C}kl";
+        let out = wrap(text, 100.0, mono);
+        assert_eq!(texts(&out), vec!["ab", "cd", "ef", "gh", "zz", "ij", "kl"]);
+        assert_eq!(out[1].start, 4);
+        assert_eq!(out[2].start, 9);
+        assert_eq!(out[3].start, 14);
+        assert_eq!(out[4].start, 17);
+        assert_eq!(out[5].start, 21);
+        assert_eq!(out[6].start, 24);
+        assert_eq!(logical_line_count(text), out.len());
+        assert_eq!(logical_line_count(""), 1);
+        assert_eq!(logical_line_count("ab\u{2029}"), 2);
     }
 
     #[test]

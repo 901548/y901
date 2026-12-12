@@ -12,6 +12,7 @@
 //! | 输入 | 行为 |
 //! |---|---|
 //! | 数字 / `-` / `.` | 追加到编辑缓冲（越界字符直接忽略） |
+//! | 换行 / 段落分隔符 | 直接忽略（数值框永远保持单行） |
 //! | Backspace | 删一个字符 |
 //! | ← / → | 移动编辑光标 |
 //! | Home / End / Ctrl+Home / Ctrl+End | 跳到缓冲文首/文末（Shift 扩展选区） |
@@ -977,6 +978,22 @@ mod tests {
         }
         int.event(&mut ctx2, &UiEvent::Text("1.5".to_string()));
         assert_eq!(buf_text(&int), Some("15"), "小数点为 0 时不接受点");
+    }
+
+    #[test]
+    fn unicode_line_separators_cannot_enter_the_numeric_buffer() {
+        let mut w = NumberInput::new("n", 0.0).decimals(2);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        for _ in 0..4 {
+            key(&mut w, &mut ctx, Key::Backspace);
+        }
+        w.event(&mut ctx, &UiEvent::Text("1\u{0085}2\u{2028}3\r\n4".into()));
+        assert_eq!(buf_text(&w), Some("1234"));
+        assert!(!buf_text(&w)
+            .unwrap()
+            .chars()
+            .any(|ch| matches!(ch, '\r' | '\n' | '\u{0085}' | '\u{2028}')));
     }
 
     #[test]

@@ -585,6 +585,9 @@ impl FontEngine for TextEngine {
     fn begin_frame(&mut self) {
         TextEngine::begin_frame(self)
     }
+    fn size_px(&self) -> f32 {
+        self.font_size
+    }
     fn ascent(&self) -> f32 {
         self.ascent
     }

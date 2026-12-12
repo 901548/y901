@@ -77,6 +77,19 @@ pub struct Grid {
     col_content: Vec<f32>,
     /// `measure` 阶段算出的**每行内容高**（同上）。
     row_content: Vec<f32>,
+    /// `measure` 第一遍得到的每个子项原始尺寸。
+    ///
+    /// `arrange` 的最终宽度可能和 `measure` 约束不同。高度回填必须从这些
+    /// 原始尺寸重建行内容，不能在上一次回填结果上继续取 `max`，否则窗口
+    /// 变宽后文本行数减少，旧的高度会永久残留。
+    child_sizes: Vec<Size>,
+    /// 每个子控件的 min-content 宽度（与 `children` 下标对齐）。
+    ///
+    /// 只在 `Auto` 轨道放不下、需要从 max-content 向 min-content 压缩时
+    /// 才测量并缓存；正常宽裕布局不会多跑一遍文本排版。`arrange` 的最终
+    /// 宽度可能比 `measure` 更窄，因此这里必须按子项缓存，而不能只存
+    /// 每列的汇总值——跨格控件需要自己的下限。
+    child_min_widths: Vec<f32>,
     /// 显式定位：子控件 id → 占用区间。未出现在这里的走顺序排布。
     placements: HashMap<String, GridSpan>,
     /// 每行一个列占用集；二维冲突检测就是"所有相关行都不重叠"。
@@ -138,6 +151,8 @@ pub struct Grid {
     /// 断言"只读操作不应让它增长"。
     placement_revision: u64,
     cells_dirty: bool,
+    /// 本次 measure 是否发现子项高度依赖宽度，供父容器继续传播。
+    width_dependent_height: bool,
 }
 
 impl Grid {
@@ -168,6 +183,8 @@ impl Grid {
             row_heights: Vec::new(),
             col_content: Vec::new(),
             row_content: Vec::new(),
+            child_sizes: Vec::new(),
+            child_min_widths: Vec::new(),
             placements: HashMap::new(),
             occupancy: Vec::new(),
             version: 0,
@@ -181,6 +198,7 @@ impl Grid {
             placement_revision: 0,
             clip_cursor: std::cell::Cell::new(0),
             child_clip_rects: Vec::new(),
+            width_dependent_height: false,
         }
     }
 
@@ -373,6 +391,309 @@ impl Grid {
         self.auto_cache = out;
         self.auto_effective = effective;
     }
+
+    /// 子控件实际占用的网格区间。
+    ///
+    /// 显式 `place` 优先；自动流使用 `ensure_cells` 解析出的**生效跨格**，
+    /// 因而声明了跨格但放不下、已退化为 1×1 的子项不会继续按错误区间测量。
+    fn effective_span(&self, index: usize) -> GridSpan {
+        if let Some(span) = self
+            .children
+            .get(index)
+            .and_then(|child| self.placements.get(child.id()))
+        {
+            return *span;
+        }
+        let (col, row) = self.cell_of(index);
+        let (w, h) = self.auto_effective.get(index).copied().unwrap_or((1, 1));
+        let col_limit = self.cols.len().max(1) as u32;
+        let col_start = (col as u32).min(col_limit.saturating_sub(1));
+        GridSpan {
+            col_start,
+            col_end: (col_start + w.max(1)).min(col_limit),
+            row_start: row as u32,
+            row_end: row as u32 + h.max(1),
+        }
+    }
+
+    /// 从子项第一遍测量尺寸重建列内容与跨列约束。
+    ///
+    /// 列宽只依赖子项的 max-content 宽；它不会因最终容器变宽而改变，
+    /// 因此这里可以安全复用 `measure` 的原始尺寸，不需要重测子树。
+    fn column_content_from_sizes(
+        &self,
+        spans: &[GridSpan],
+        sizes: &[Size],
+    ) -> (Vec<f32>, Vec<(usize, usize, f32)>) {
+        self.column_content_from_widths(spans, |i| {
+            sizes
+                .get(i)
+                .map(|size| size.w)
+                .filter(|width| width.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0)
+        })
+    }
+
+    /// 从每个子项自己的宽度（max-content 或 min-content）重建列内容与跨列约束。
+    fn column_content_from_widths(
+        &self,
+        spans: &[GridSpan],
+        mut width_of: impl FnMut(usize) -> f32,
+    ) -> (Vec<f32>, Vec<(usize, usize, f32)>) {
+        let cols = self.cols.len().max(1);
+        let mut content = vec![0.0f32; cols];
+        let mut span_constraints = Vec::new();
+        for i in 0..spans.len() {
+            let span = spans.get(i).copied().unwrap_or(GridSpan {
+                col_start: (i % cols) as u32,
+                col_end: (i % cols) as u32 + 1,
+                row_start: (i / cols) as u32,
+                row_end: (i / cols) as u32 + 1,
+            });
+            let width = width_of(i);
+            let width = if width.is_finite() {
+                width.max(0.0)
+            } else {
+                0.0
+            };
+            let start = span.col_start as usize;
+            let end = span.col_end as usize;
+            if end.saturating_sub(start) > 1 {
+                span_constraints.push((start, end, width));
+            } else if start < cols {
+                content[start] = content[start].max(width);
+            }
+        }
+        (content, span_constraints)
+    }
+
+    /// 测量每个子项的 min-content 宽度。
+    ///
+    /// 只在 `Auto` 轨道需要压缩时调用。`min_content_size` 会使用控件自己的
+    /// 排版缓存，不能按“字符数 × 格宽”近似。
+    fn measure_child_min_widths(
+        children: &mut [Box<dyn Widget>],
+        metrics: &dyn TextMetrics,
+        cache: &mut LayoutCache,
+    ) -> Vec<f32> {
+        children
+            .iter_mut()
+            .map(|child| {
+                let width = child.min_content_size(metrics, cache).w;
+                if width.is_finite() {
+                    width.max(0.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    /// 用内容与跨格约束解析列宽。
+    fn resolve_column_tracks(
+        &self,
+        inner_w: f32,
+        content: &[f32],
+        mut span_constraints: Vec<(usize, usize, f32)>,
+    ) -> Vec<f32> {
+        if span_constraints.is_empty() {
+            return Self::resolve_tracks(&self.cols, inner_w, self.gap.0, |i| {
+                content.get(i).copied().unwrap_or(0.0)
+            });
+        }
+        // Auto / Fraction 的单格内容必须参与最长路，否则有跨格时它们会被忽略。
+        // `Fixed` 保持固定值（与无跨格路径一致）；只有跨格约束本身可以撑开它。
+        for (i, value) in content.iter().enumerate() {
+            if *value > 0.0 && !matches!(self.cols.get(i), Some(GridTrack::Fixed(_))) {
+                span_constraints.push((i, i + 1, *value));
+            }
+        }
+        Self::resolve_by_spans(&self.cols, inner_w, self.gap.0, &span_constraints)
+    }
+
+    /// 解析列宽；空间不足时只压缩 `Auto` 轨道，最低压到真实 min-content。
+    ///
+    /// 规则：
+    /// - `Fixed` 保持固定宽度（跨格约束仍可把它撑开），不参与压缩；
+    /// - `Auto` 在 `[min_content, max_content]` 区间内按可压缩量比例收缩；
+    /// - `Fraction` 继续只在有剩余空间时分配，避免把跨格下限误当成弹性宽度；
+    /// - 即便所有 `Auto` 都压到 min-content 仍放不下，也允许溢出并由外层裁切，
+    ///   不能为了“塞进容器”把文字压到零宽。
+    fn resolve_column_tracks_fit(
+        &self,
+        inner_w: f32,
+        max_content: &[f32],
+        max_spans: Vec<(usize, usize, f32)>,
+        min_content: &[f32],
+        min_spans: &[(usize, usize, f32)],
+    ) -> Vec<f32> {
+        let max_widths = self.resolve_column_tracks(inner_w, max_content, max_spans);
+        if !inner_w.is_finite() || !self.cols.iter().any(|t| matches!(t, GridTrack::Auto)) {
+            return max_widths;
+        }
+        let gaps = self.gap.0 * (max_widths.len().saturating_sub(1)) as f32;
+        let total: f32 = max_widths.iter().sum::<f32>() + gaps;
+        if total <= inner_w + 0.01 {
+            return max_widths;
+        }
+
+        let mut min_spans_with_singles = min_spans.to_vec();
+        for (i, value) in min_content.iter().enumerate() {
+            if *value > 0.0 && !matches!(self.cols.get(i), Some(GridTrack::Fixed(_))) {
+                min_spans_with_singles.push((i, i + 1, *value));
+            }
+        }
+        let min_widths = if min_spans_with_singles.is_empty() {
+            Self::resolve_tracks_mode(
+                &self.cols,
+                f32::INFINITY,
+                self.gap.0,
+                |i| min_content.get(i).copied().unwrap_or(0.0),
+                false,
+            )
+        } else {
+            Self::resolve_by_spans_mode(
+                &self.cols,
+                f32::INFINITY,
+                self.gap.0,
+                &min_spans_with_singles,
+                false,
+            )
+        };
+
+        let mut widths = max_widths;
+        let mut shrinkable = vec![0.0f32; widths.len()];
+        for (i, track) in self.cols.iter().enumerate() {
+            if i >= widths.len() || !matches!(track, GridTrack::Auto) {
+                continue;
+            }
+            let floor = min_widths.get(i).copied().unwrap_or(0.0).max(0.0);
+            shrinkable[i] = (widths[i] - floor).max(0.0);
+        }
+        let capacity: f32 = shrinkable.iter().sum();
+        if capacity <= 0.0 {
+            return widths;
+        }
+
+        let deficit = (total - inner_w).min(capacity);
+        for (i, width) in widths.iter_mut().enumerate() {
+            let take = deficit * shrinkable[i] / capacity;
+            let floor = min_widths.get(i).copied().unwrap_or(0.0).max(0.0);
+            *width = (*width - take).max(floor);
+        }
+        widths
+    }
+
+    /// 从原始子项尺寸重建行内容，并按最终列宽回填宽度相关高度。
+    ///
+    /// 返回 `(row_content, row_span_constraints, width_dependent)`。
+    /// 每次都从零创建 `row_content`，这样窗口变宽、文本行数减少时高度能缩回，
+    /// 而不是在历史峰值上继续取 `max`。
+    #[allow(clippy::too_many_arguments)]
+    fn row_content_for_widths(
+        children: &mut [Box<dyn Widget>],
+        sizes: &[Size],
+        spans: &[GridSpan],
+        col_widths: &[f32],
+        row_count: usize,
+        gap_x: f32,
+        metrics: &dyn TextMetrics,
+        cache: &mut LayoutCache,
+    ) -> (Vec<f32>, Vec<(usize, usize, f32)>, bool) {
+        let mut content = vec![0.0f32; row_count];
+        let mut span_constraints = Vec::new();
+        let col_prefix = Self::prefixes(col_widths);
+        let mut width_dependent = false;
+
+        for (i, child) in children.iter_mut().enumerate() {
+            let item = child.flex();
+            let span = spans.get(i).copied().unwrap_or(GridSpan {
+                col_start: 0,
+                col_end: 1,
+                row_start: i as u32,
+                row_end: i as u32 + 1,
+            });
+            let mut height = sizes
+                .get(i)
+                .map(|size| size.h)
+                .filter(|height| height.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0);
+
+            if matches!(item.height, crate::Dimension::Auto) && child.is_width_dependent_height() {
+                let c0 = span.col_start as usize;
+                let c1 = span.col_end as usize;
+                let width = Self::prefix_of(&col_prefix, c1) - Self::prefix_of(&col_prefix, c0)
+                    + gap_x * span.col_span().saturating_sub(1) as f32;
+                if width.is_finite() {
+                    if let Some(backfilled) = child.height_for_width(metrics, width.max(0.0), cache)
+                    {
+                        width_dependent = true;
+                        height = crate::layout::clamp_axis_content(
+                            backfilled,
+                            item.min_height,
+                            item.max_height,
+                            f32::INFINITY,
+                            metrics.scale(),
+                        );
+                    }
+                }
+            }
+
+            let r0 = span.row_start as usize;
+            let r1 = span.row_end as usize;
+            if r1.saturating_sub(r0) > 1 {
+                span_constraints.push((r0, r1, height));
+            } else if r0 < row_count {
+                content[r0] = content[r0].max(height);
+            }
+        }
+
+        (content, span_constraints, width_dependent)
+    }
+
+    /// 用行内容与跨行约束解析行高。
+    fn resolve_row_tracks(
+        rows: &[GridTrack],
+        content: &[f32],
+        mut span_constraints: Vec<(usize, usize, f32)>,
+        inner_h: f32,
+        gap: f32,
+    ) -> Vec<f32> {
+        if span_constraints.is_empty() {
+            return Self::resolve_tracks(rows, inner_h, gap, |i| {
+                content.get(i).copied().unwrap_or(0.0)
+            });
+        }
+        for (i, value) in content.iter().enumerate() {
+            if *value > 0.0 && !matches!(rows.get(i), Some(GridTrack::Fixed(_))) {
+                span_constraints.push((i, i + 1, *value));
+            }
+        }
+        Self::resolve_by_spans(rows, inner_h, gap, &span_constraints)
+    }
+
+    /// 内在高度版本：`Fraction` 行取内容高度，供 `height_for_width` 使用。
+    fn resolve_row_tracks_intrinsic(
+        rows: &[GridTrack],
+        content: &[f32],
+        mut span_constraints: Vec<(usize, usize, f32)>,
+        gap: f32,
+    ) -> Vec<f32> {
+        if span_constraints.is_empty() {
+            return Self::resolve_tracks_intrinsic(rows, gap, |i| {
+                content.get(i).copied().unwrap_or(0.0)
+            });
+        }
+        for (i, value) in content.iter().enumerate() {
+            if *value > 0.0 && !matches!(rows.get(i), Some(GridTrack::Fixed(_))) {
+                span_constraints.push((i, i + 1, *value));
+            }
+        }
+        Self::resolve_by_spans_mode(rows, f32::INFINITY, gap, &span_constraints, false)
+    }
+
     /// 计算轨道长度。
     ///
     /// 规则：Fixed 先占，Auto 取该轨道内容最大值，剩余按 Fraction 权重分配。
@@ -383,13 +704,35 @@ impl Grid {
         gap: f32,
         content_of: impl Fn(usize) -> f32,
     ) -> Vec<f32> {
+        Self::resolve_tracks_mode(tracks, available, gap, content_of, true)
+    }
+
+    /// **内在高度**版本的轨道解析：`Fraction` 不再吃剩余空间，而是取内容高度。
+    ///
+    /// 用于 `height_for_width`：此时 Grid 自身的高度正是待求值，不能把父级给的
+    /// 无界/剩余空间再分配给弹性轨道。行方向与 `Fraction` 行都按内容回填。
+    fn resolve_tracks_intrinsic(
+        tracks: &[GridTrack],
+        gap: f32,
+        content_of: impl Fn(usize) -> f32,
+    ) -> Vec<f32> {
+        Self::resolve_tracks_mode(tracks, f32::INFINITY, gap, content_of, false)
+    }
+
+    fn resolve_tracks_mode(
+        tracks: &[GridTrack],
+        available: f32,
+        gap: f32,
+        content_of: impl Fn(usize) -> f32,
+        fill_fraction: bool,
+    ) -> Vec<f32> {
         if tracks.is_empty() {
             // 无界可用空间（父容器是 `Dimension::Auto`）时不能把 `f32::INFINITY` 传下去：
-            // 它会让整棵子树的 rect 变成 inf → 画面全空。退化为 0 让内容自己撑开。
-            return vec![if available.is_finite() {
+            // 它会让整棵子树的 rect 变成 inf → 画面全空。有限时填满，无界时用内容。
+            return vec![if fill_fraction && available.is_finite() {
                 available.max(0.0)
             } else {
-                0.0
+                content_of(0).max(0.0)
             }];
         }
         let n = tracks.len();
@@ -407,7 +750,14 @@ impl Grid {
                     out[i] = content_of(i).max(0.0);
                     used += out[i];
                 }
-                GridTrack::Fraction(f) => weight += f.max(0.0),
+                GridTrack::Fraction(f) => {
+                    if fill_fraction && available.is_finite() {
+                        weight += f.max(0.0);
+                    } else {
+                        out[i] = content_of(i).max(0.0);
+                        used += out[i];
+                    }
+                }
             }
         }
         // **无界可用空间时把"自由空间"归零**。
@@ -455,6 +805,16 @@ impl Grid {
         gap: f32,
         spans: &[(usize, usize, f32)],
     ) -> Vec<f32> {
+        Self::resolve_by_spans_mode(tracks, available, gap, spans, true)
+    }
+
+    fn resolve_by_spans_mode(
+        tracks: &[GridTrack],
+        available: f32,
+        gap: f32,
+        spans: &[(usize, usize, f32)],
+        fill_fraction: bool,
+    ) -> Vec<f32> {
         let m = tracks.len().max(1);
         // 同 `resolve_tracks`：无界可用空间时退化为"只看内容"，不要算出 inf。
         let available = if available.is_finite() {
@@ -498,7 +858,7 @@ impl Grid {
             .filter_map(|t| t.fraction())
             .map(|f| f.max(0.0))
             .sum();
-        if weight > 0.0 {
+        if fill_fraction && weight > 0.0 {
             let used: f32 = out.iter().sum::<f32>() + gap * (m.saturating_sub(1)) as f32;
             let free = (available - used).max(0.0);
             for (j, t) in tracks.iter().enumerate() {
@@ -603,6 +963,75 @@ impl Grid {
         let inner_h = (rect.h - self.padding.top - self.padding.bottom).max(0.0);
         self.row_heights =
             Self::resolve_tracks(&self.rows, inner_h, self.gap.1, |_| inner_h / rows as f32);
+    }
+
+    /// 用已有列/行内容直接计算最终宽度下的内容高度，不重测整棵子树。
+    fn measured_height_for_width(
+        &mut self,
+        width: f32,
+        metrics: &dyn TextMetrics,
+        cache: &mut LayoutCache,
+    ) -> Option<f32> {
+        if !width.is_finite() {
+            return None;
+        }
+        if self.child_sizes.len() != self.children.len() {
+            return None;
+        }
+
+        let cols = self.cols.len().max(1);
+        let inner_w = (width.max(0.0) - self.padding.horizontal()).max(0.0);
+        let rows = self
+            .children
+            .len()
+            .div_ceil(cols)
+            .max(self.rows.len())
+            .max(1);
+        let spans: Vec<GridSpan> = (0..self.children.len())
+            .map(|i| self.effective_span(i))
+            .collect();
+        let sizes = self.child_sizes.clone();
+        let (col_content, col_spans) = self.column_content_from_sizes(&spans, &sizes);
+        let provisional = self.resolve_column_tracks(inner_w, &col_content, col_spans.clone());
+        let provisional_total = provisional.iter().sum::<f32>()
+            + self.gap.0 * (provisional.len().saturating_sub(1)) as f32;
+        let needs_min = inner_w.is_finite()
+            && provisional_total > inner_w + 0.01
+            && self.cols.iter().any(|t| matches!(t, GridTrack::Auto));
+        if needs_min && self.child_min_widths.len() != self.children.len() {
+            self.child_min_widths =
+                Self::measure_child_min_widths(&mut self.children, metrics, cache);
+        }
+        let cw = if needs_min {
+            let (min_content, min_spans) = self.column_content_from_widths(&spans, |i| {
+                self.child_min_widths.get(i).copied().unwrap_or(0.0)
+            });
+            self.resolve_column_tracks_fit(
+                inner_w,
+                &col_content,
+                col_spans,
+                &min_content,
+                &min_spans,
+            )
+        } else {
+            provisional
+        };
+        let (row_content, row_spans, _) = Self::row_content_for_widths(
+            &mut self.children,
+            &sizes,
+            &spans,
+            &cw,
+            rows,
+            self.gap.0,
+            metrics,
+            cache,
+        );
+        let rh =
+            Self::resolve_row_tracks_intrinsic(&self.rows, &row_content, row_spans, self.gap.1);
+        let height = rh.iter().sum::<f32>()
+            + self.gap.1 * rh.len().saturating_sub(1) as f32
+            + self.padding.vertical();
+        height.is_finite().then_some(height.max(0.0))
     }
 }
 
@@ -953,6 +1382,11 @@ impl Widget for Grid {
         // 标脏代价是 O(1)，而"拿到错下标"会定位到错的控件。
         self.index_dirty = true;
         self.cells_dirty = true;
+        // 子项集合变了，同长度的旧测量快照也不再可信；清掉后 arrange 会
+        // 回退到按最终 rect 解析，直到下一次 measure 重建。
+        self.child_sizes.clear();
+        self.child_min_widths.clear();
+        self.version = self.version.wrapping_add(1);
         Some(&mut self.children)
     }
 
@@ -978,6 +1412,10 @@ impl Widget for Grid {
         self.padding
     }
 
+    fn layout_version(&self) -> u64 {
+        self.version
+    }
+
     fn measure(
         &mut self,
         metrics: &dyn TextMetrics,
@@ -995,100 +1433,87 @@ impl Widget for Grid {
             .max(self.rows.len())
             .max(1);
 
-        // 每个子控件的可用宽度先算好：循环里同时借 `children`（mut）与 `self`（只读）会冲突。
-        let widths: Vec<f32> = (0..self.children.len())
-            .map(|i| {
+        // 先解析实际区间，再算每个子项的可用宽度：显式跨格与自动跨格走同一条路径。
+        let spans: Vec<GridSpan> = (0..self.children.len())
+            .map(|i| self.effective_span(i))
+            .collect();
+        let widths: Vec<f32> = spans
+            .iter()
+            .map(|span| {
                 // 跨格控件**不能**用单格宽去限制：那样它的 min-content
                 // 会被裁到一格（实测遇到过：300px 内容询回 133px）。
                 // 它的上界是整个内容区宽，真正的轨道分配由最长路决定。
-                let (col, _) = self.cell_of(i);
-                let spanning = self
-                    .placements
-                    .get(self.children[i].id())
-                    .is_some_and(|s| s.col_span() > 1);
-                if spanning {
+                if span.col_span() > 1 {
                     return inner_w.max(0.0);
                 }
+                let col = span.col_start as usize;
                 match self.cols.get(col) {
                     Some(GridTrack::Fixed(v)) => v.max(0.0),
+                    // Auto 轨道要看到子项真实的 max-content 宽，不能用"平均每列"
+                    // 作为测量上限，否则长文本会在列宽解析前就被平均宽折行，
+                    // Auto 永远长不到内容需要的宽度。
+                    Some(GridTrack::Auto) => inner_w.max(0.0),
                     _ => (inner_w - self.gap.0 * (cols - 1) as f32) / cols as f32,
                 }
             })
             .collect();
 
-        let mut col_content = vec![0.0f32; cols];
-        let mut row_content = vec![0.0f32; rows];
-        // 跨格约束：列方向 `(a, b, 内在宽)`、行方向 `(a, b, 内在高)`
-        let mut col_spans: Vec<(usize, usize, f32)> = Vec::new();
-        let mut row_spans: Vec<(usize, usize, f32)> = Vec::new();
-        // 先把每个子控件的 (col,row) 算好：循环内再调 `cell_of` 会同时借 self。
-        let cells: Vec<(usize, usize)> =
-            (0..self.children.len()).map(|i| self.cell_of(i)).collect();
-        for ((child, cell_w), (col, row)) in self.children.iter_mut().zip(widths).zip(cells) {
-            let size = child.measure(
+        let mut child_sizes = Vec::with_capacity(self.children.len());
+        for (child, cell_w) in self.children.iter_mut().zip(widths) {
+            let size = cache.measure(
+                child.as_mut(),
                 metrics,
                 Constraints {
                     min: Size::ZERO,
                     max: Size::new(cell_w.max(0.0), constraints.max.h.max(0.0)),
                     ..Default::default()
                 },
-                cache,
             );
-            // 跨格控件：它的尺寸不能归给起始格（那会让起始轨道过宽、其余过窄），
-            // 而是变成一条"区间下界"约束交给最长路求解。
-            let span = self
-                .placements
-                .get(child.id())
-                .copied()
-                .unwrap_or(crate::grid::GridSpan {
-                    col_start: col as u32,
-                    col_end: col as u32 + 1,
-                    row_start: row as u32,
-                    row_end: row as u32 + 1,
-                });
-            if span.col_span() > 1 {
-                col_spans.push((span.col_start as usize, span.col_end as usize, size.w));
-            } else {
-                col_content[col] = col_content[col].max(size.w);
-            }
-            if row < rows {
-                if span.row_span() > 1 {
-                    row_spans.push((span.row_start as usize, span.row_end as usize, size.h));
-                } else {
-                    row_content[row] = row_content[row].max(size.h);
-                }
-            }
+            child_sizes.push(size);
         }
 
-        // 没有跨格时走原路径：保证单格布局逐位不变（向后兼容）。
-        self.col_widths = if col_spans.is_empty() {
-            Self::resolve_tracks(&self.cols, inner_w, self.gap.0, |i| {
-                col_content.get(i).copied().unwrap_or(0.0)
-            })
+        let (col_content, col_spans) = self.column_content_from_sizes(&spans, &child_sizes);
+        let provisional = self.resolve_column_tracks(inner_w, &col_content, col_spans.clone());
+        let provisional_total = provisional.iter().sum::<f32>()
+            + self.gap.0 * (provisional.len().saturating_sub(1)) as f32;
+        let needs_min = inner_w.is_finite()
+            && provisional_total > inner_w + 0.01
+            && self.cols.iter().any(|t| matches!(t, GridTrack::Auto));
+        let child_min_widths = if needs_min {
+            Self::measure_child_min_widths(&mut self.children, metrics, cache)
         } else {
-            let mut spans = col_spans;
-            // 单格子控件也要作为约束参与求解，否则有跨格时它们的内容会被忽略
-            for (j, v) in col_content.iter().enumerate() {
-                if *v > 0.0 {
-                    spans.push((j, j + 1, *v));
-                }
-            }
-            Self::resolve_by_spans(&self.cols, inner_w, self.gap.0, &spans)
+            Vec::new()
         };
+        self.col_widths = if needs_min {
+            let (min_content, min_spans) = self.column_content_from_widths(&spans, |i| {
+                child_min_widths.get(i).copied().unwrap_or(0.0)
+            });
+            self.resolve_column_tracks_fit(
+                inner_w,
+                &col_content,
+                col_spans,
+                &min_content,
+                &min_spans,
+            )
+        } else {
+            provisional
+        };
+
+        // 第二遍：列宽已确定。宽度相关高度从第一遍的原始尺寸重建，
+        // 而不是在上一次结果上取 max；这样 measure/arrange 任一阶段换宽都能收缩。
         let inner_h = (constraints.max.h - self.padding.top - self.padding.bottom).max(0.0);
-        self.row_heights = if row_spans.is_empty() {
-            Self::resolve_tracks(&self.rows, inner_h, self.gap.1, |i| {
-                row_content.get(i).copied().unwrap_or(0.0)
-            })
-        } else {
-            let mut spans = row_spans;
-            for (j, v) in row_content.iter().enumerate() {
-                if *v > 0.0 {
-                    spans.push((j, j + 1, *v));
-                }
-            }
-            Self::resolve_by_spans(&self.rows, inner_h, self.gap.1, &spans)
-        };
+        let (row_content, row_spans, width_dependent_height) = Self::row_content_for_widths(
+            &mut self.children,
+            &child_sizes,
+            &spans,
+            &self.col_widths,
+            rows,
+            self.gap.0,
+            metrics,
+            cache,
+        );
+        self.row_heights =
+            Self::resolve_row_tracks(&self.rows, &row_content, row_spans, inner_h, self.gap.1);
 
         let total_w = self.col_widths.iter().sum::<f32>()
             + self.gap.0 * (self.col_widths.len().saturating_sub(1)) as f32
@@ -1101,6 +1526,9 @@ impl Widget for Grid {
         // 存下内容尺寸：`arrange` 可能在**不同大小的 rect** 上重新分配（`FlexItem::fill()` 的常见情形）。
         self.col_content = col_content;
         self.row_content = row_content;
+        self.child_sizes = child_sizes;
+        self.child_min_widths = child_min_widths;
+        self.width_dependent_height = width_dependent_height;
         constraints.constrain(Size::new(
             if total_w.is_finite() { total_w } else { 0.0 },
             if total_h.is_finite() { total_h } else { 0.0 },
@@ -1116,32 +1544,66 @@ impl Widget for Grid {
         // 只信 `measure` 的缓存会让子项被排成 0 尺寸 —— 表现为整块区域**完全空白**
         // （`examples/image_gallery.rs` 修前正是如此）。
         //
-        // 跨格/自动跨格的情形仍然走缓存：它们的分配依赖区间约束求解，重解需要完整重跑
-        // `resolve_by_spans`，留待后续（当前无示例依赖该路径）。
-        let any_span = self
-            .placements
-            .values()
-            .any(|s| s.col_span() > 1 || s.row_span() > 1)
-            || !self.auto_spans.is_empty();
-        if !any_span {
+        // 跨格/自动跨格也走同一路径：列宽用第一遍子项尺寸重建后重跑
+        // `resolve_by_spans`，行高再用最终列宽重建。这样 resize 时跨格控件
+        // 不会继续沿用 measure 阶段的旧宽度。
+        self.ensure_cells();
+        if self.child_sizes.len() == self.children.len() {
             let inner_w = (rect.w - self.padding.left - self.padding.right).max(0.0);
             let inner_h = (rect.h - self.padding.top - self.padding.bottom).max(0.0);
-            let cc = std::mem::take(&mut self.col_content);
-            let rc = std::mem::take(&mut self.row_content);
-            let cw = Self::resolve_tracks(&self.cols, inner_w, self.gap.0, |i| {
-                cc.get(i).copied().unwrap_or(0.0)
-            });
-            let rh = Self::resolve_tracks(&self.rows, inner_h, self.gap.1, |i| {
-                rc.get(i).copied().unwrap_or(0.0)
-            });
-            if !cw.is_empty() {
-                self.col_widths = cw;
+            let cols = self.cols.len().max(1);
+            let rows = self
+                .children
+                .len()
+                .div_ceil(cols)
+                .max(self.rows.len())
+                .max(1);
+            let spans: Vec<GridSpan> = (0..self.children.len())
+                .map(|i| self.effective_span(i))
+                .collect();
+            let sizes = self.child_sizes.clone();
+            let (col_content, col_spans) = self.column_content_from_sizes(&spans, &sizes);
+            let provisional = self.resolve_column_tracks(inner_w, &col_content, col_spans.clone());
+            let provisional_total = provisional.iter().sum::<f32>()
+                + self.gap.0 * (provisional.len().saturating_sub(1)) as f32;
+            let needs_min = inner_w.is_finite()
+                && provisional_total > inner_w + 0.01
+                && self.cols.iter().any(|t| matches!(t, GridTrack::Auto));
+            if needs_min && self.child_min_widths.len() != self.children.len() {
+                self.child_min_widths =
+                    Self::measure_child_min_widths(&mut self.children, metrics, cache);
             }
-            if !rh.is_empty() {
-                self.row_heights = rh;
-            }
-            self.col_content = cc;
-            self.row_content = rc;
+            let cw = if needs_min {
+                let (min_content, min_spans) = self.column_content_from_widths(&spans, |i| {
+                    self.child_min_widths.get(i).copied().unwrap_or(0.0)
+                });
+                self.resolve_column_tracks_fit(
+                    inner_w,
+                    &col_content,
+                    col_spans,
+                    &min_content,
+                    &min_spans,
+                )
+            } else {
+                provisional
+            };
+            let (row_content, row_spans, width_dependent) = Self::row_content_for_widths(
+                &mut self.children,
+                &sizes,
+                &spans,
+                &cw,
+                rows,
+                self.gap.0,
+                metrics,
+                cache,
+            );
+            let rh =
+                Self::resolve_row_tracks(&self.rows, &row_content, row_spans, inner_h, self.gap.1);
+            self.col_widths = cw;
+            self.row_heights = rh;
+            self.col_content = col_content;
+            self.row_content = row_content;
+            self.width_dependent_height |= width_dependent;
         } else if self.col_widths.is_empty() {
             self.fallback_tracks(rect);
         }
@@ -1160,6 +1622,22 @@ impl Widget for Grid {
 
     fn rect(&self) -> Rect {
         self.rect
+    }
+
+    fn height_for_width(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        width: f32,
+        cache: &mut LayoutCache,
+    ) -> Option<f32> {
+        if !self.width_dependent_height {
+            return None;
+        }
+        self.measured_height_for_width(width, metrics, cache)
+    }
+
+    fn is_width_dependent_height(&self) -> bool {
+        self.width_dependent_height
     }
 
     fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
@@ -1252,6 +1730,189 @@ mod tests {
         fn semantics(&self) -> Semantics {
             Semantics::default()
         }
+    }
+
+    struct HeightByWidthLeaf {
+        id: &'static str,
+        rect: Rect,
+    }
+
+    impl Widget for HeightByWidthLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(120.0, 10.0))
+        }
+
+        fn height_for_width(
+            &mut self,
+            _m: &dyn TextMetrics,
+            width: f32,
+            _cache: &mut LayoutCache,
+        ) -> Option<f32> {
+            Some(if width <= 120.0 { 60.0 } else { 20.0 })
+        }
+
+        fn is_width_dependent_height(&self) -> bool {
+            true
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct WideHeightByWidthLeaf {
+        id: &'static str,
+        rect: Rect,
+    }
+
+    struct CompressibleHeightLeaf {
+        rect: Rect,
+    }
+
+    impl Widget for CompressibleHeightLeaf {
+        fn id(&self) -> &str {
+            "compressible-height"
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(80.0, 10.0))
+        }
+
+        fn min_content_size(&mut self, _m: &dyn TextMetrics, _cache: &mut LayoutCache) -> Size {
+            Size::new(30.0, 10.0)
+        }
+
+        fn height_for_width(
+            &mut self,
+            _m: &dyn TextMetrics,
+            width: f32,
+            _cache: &mut LayoutCache,
+        ) -> Option<f32> {
+            Some(if width <= 40.0 { 90.0 } else { 10.0 })
+        }
+
+        fn is_width_dependent_height(&self) -> bool {
+            true
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    impl Widget for WideHeightByWidthLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(10.0, 10.0))
+        }
+
+        fn height_for_width(
+            &mut self,
+            _m: &dyn TextMetrics,
+            width: f32,
+            _cache: &mut LayoutCache,
+        ) -> Option<f32> {
+            Some(if width >= 140.0 { 60.0 } else { 10.0 })
+        }
+
+        fn is_width_dependent_height(&self) -> bool {
+            true
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct ClampedHeightLeaf {
+        id: &'static str,
+        max_height: crate::Dimension,
+        rect: Rect,
+    }
+
+    impl Widget for ClampedHeightLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn flex(&self) -> crate::FlexItem {
+            crate::FlexItem {
+                max_height: self.max_height,
+                ..crate::FlexItem::NO_LIMITS
+            }
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(80.0, 10.0))
+        }
+
+        fn height_for_width(
+            &mut self,
+            _m: &dyn TextMetrics,
+            _width: f32,
+            _cache: &mut LayoutCache,
+        ) -> Option<f32> {
+            Some(60.0)
+        }
+
+        fn is_width_dependent_height(&self) -> bool {
+            true
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
     }
 
     fn resolve(tracks: &[GridTrack], avail: f32, gap: f32) -> Vec<f32> {
@@ -1489,6 +2150,7 @@ mod tests {
     #[test]
     fn place_bumps_layout_version_only_on_success() {
         let mut g = grid_3x3();
+        assert_eq!(Widget::layout_version(&g), g.version, "Widget 必须暴露版本");
         let before = g.version;
         g.place("a", 0..1, 0..1).expect("ok");
         assert_eq!(g.version, before + 1, "成功应 bump");
@@ -1546,6 +2208,74 @@ mod tests {
         fn render(&mut self, _ctx: &mut dyn crate::RenderCtx) {}
     }
 
+    /// 同时声明 max-content 与 min-content 的叶子，用来验证窄容器压缩。
+    struct CompressibleLeaf {
+        id: String,
+        max_width: f32,
+        min_width: f32,
+        min_calls: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+        rect: Rect,
+    }
+
+    impl CompressibleLeaf {
+        fn new(id: &str, max_width: f32, min_width: f32) -> Self {
+            Self {
+                id: id.to_string(),
+                max_width,
+                min_width,
+                min_calls: None,
+                rect: Rect::ZERO,
+            }
+        }
+
+        fn with_counter(
+            id: &str,
+            max_width: f32,
+            min_width: f32,
+            min_calls: std::rc::Rc<std::cell::Cell<usize>>,
+        ) -> Self {
+            Self {
+                id: id.to_string(),
+                max_width,
+                min_width,
+                min_calls: Some(min_calls),
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for CompressibleLeaf {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(self.max_width, 10.0))
+        }
+
+        fn min_content_size(&mut self, _m: &dyn TextMetrics, _cache: &mut LayoutCache) -> Size {
+            if let Some(calls) = &self.min_calls {
+                calls.set(calls.get() + 1);
+            }
+            Size::new(self.min_width, 10.0)
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn crate::RenderCtx) {}
+    }
+
     /// 本地等宽度量（与其他测试同构）。
     struct Mono;
 
@@ -1577,6 +2307,402 @@ mod tests {
         let c = Constraints::loose(Size::new(w, h));
         let _ = g.measure(&Mono, c, &mut cache);
         g
+    }
+
+    #[test]
+    fn grid_backfills_auto_row_height_after_column_resolution() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(120.0)],
+            vec![GridTrack::Auto, GridTrack::Auto],
+        )
+        .with_children(vec![
+            Box::new(HeightByWidthLeaf {
+                id: "wrapped",
+                rect: Rect::ZERO,
+            }) as Box<dyn Widget>,
+            Box::new(TestLeaf::new("tail")) as Box<dyn Widget>,
+        ]);
+
+        let mut cache = LayoutCache::new();
+        let c = Constraints::loose(Size::new(120.0, 200.0));
+        let _ = g.measure(&Mono, c, &mut cache);
+        g.arrange(Rect::from_size(Size::new(120.0, 200.0)), &Mono, &mut cache);
+
+        let rects = g.child_rects();
+        assert_eq!(rects[0].h, 60.0, "自动行高应使用最终列宽回填");
+        assert_eq!(rects[1].y, 60.0, "下一行必须从回填后的高度开始");
+        assert!(
+            rects[0].bottom() <= rects[1].y,
+            "回填后行与行不得重叠：{rects:?}"
+        );
+    }
+
+    #[test]
+    fn grid_reflow_uses_explicit_cell_width_for_backfill() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0), GridTrack::Fraction(1.0)],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![
+            Box::new(WideHeightByWidthLeaf {
+                id: "placed",
+                rect: Rect::ZERO,
+            }) as Box<dyn Widget>,
+            Box::new(TestLeaf::new("auto")) as Box<dyn Widget>,
+        ]);
+        g.place("placed", 1..2, 0..1).expect("放到第二列");
+
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 200.0)),
+            &mut cache,
+        );
+        // 最终矩形比 measure 约束宽：第二列从 50 变 150，跨过回填阈值。
+        g.arrange(Rect::from_size(Size::new(200.0, 200.0)), &Mono, &mut cache);
+
+        let rects = g.child_rects();
+        assert_eq!(rects[0].w, 150.0);
+        assert_eq!(
+            rects[0].h, 60.0,
+            "arrange 必须用显式定位后的实际列宽回填：{rects:?}"
+        );
+        assert_eq!(rects[1].h, 60.0, "同一自动行应一起抬高：{rects:?}");
+    }
+
+    #[test]
+    fn grid_reflow_can_shrink_rows_after_widening() {
+        let mut g = Grid::new("g", vec![GridTrack::Fraction(1.0)], vec![GridTrack::Auto])
+            .with_children(vec![Box::new(HeightByWidthLeaf {
+                id: "wrapped",
+                rect: Rect::ZERO,
+            })]);
+
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 400.0)),
+            &mut cache,
+        );
+        g.arrange(Rect::from_size(Size::new(100.0, 400.0)), &Mono, &mut cache);
+        assert_eq!(g.child_rects()[0].h, 60.0, "窄列应回填为 60");
+
+        g.arrange(Rect::from_size(Size::new(200.0, 400.0)), &Mono, &mut cache);
+        assert_eq!(
+            g.child_rects()[0].h,
+            20.0,
+            "变宽后必须从原始尺寸重建行高，不能保留旧的 60"
+        );
+
+        g.arrange(Rect::from_size(Size::new(100.0, 400.0)), &Mono, &mut cache);
+        assert_eq!(g.child_rects()[0].h, 60.0, "再次变窄应恢复为 60");
+    }
+
+    #[test]
+    fn auto_columns_measure_children_at_true_content_width() {
+        let g = auto_grid(
+            2,
+            1,
+            vec![
+                Box::new(SizedLeaf::new("wide", 150.0, 10.0)),
+                Box::new(SizedLeaf::new("small", 30.0, 10.0)),
+            ],
+        );
+        let g = measured(g, 200.0, 100.0);
+        assert_eq!(
+            g.col_widths,
+            vec![150.0, 30.0],
+            "Auto 列不得被平均宽 100 截断"
+        );
+    }
+
+    #[test]
+    fn auto_columns_compress_to_min_content_when_space_is_tight() {
+        let g = measured(
+            auto_grid(
+                2,
+                1,
+                vec![
+                    Box::new(CompressibleLeaf::new("wide", 80.0, 40.0)),
+                    Box::new(CompressibleLeaf::new("small", 70.0, 30.0)),
+                ],
+            ),
+            100.0,
+            100.0,
+        );
+
+        let total: f32 = g.col_widths.iter().sum();
+        assert!(
+            (total - 100.0).abs() <= 0.01,
+            "两列应恰好压进 100px，实测 {:?}",
+            g.col_widths
+        );
+        assert!(
+            (g.col_widths[0] - 55.0).abs() <= 0.01 && (g.col_widths[1] - 45.0).abs() <= 0.01,
+            "应按可压缩量比例收缩，实测 {:?}",
+            g.col_widths
+        );
+        let rects = g.child_rects();
+        assert!((rects[0].w - 55.0).abs() <= 0.01, "第一列矩形 {rects:?}");
+        assert!((rects[1].w - 45.0).abs() <= 0.01, "第二列矩形 {rects:?}");
+    }
+
+    #[test]
+    fn auto_columns_stop_at_min_content_instead_of_collapsing_to_zero() {
+        let g = measured(
+            auto_grid(
+                2,
+                1,
+                vec![
+                    Box::new(CompressibleLeaf::new("a", 100.0, 80.0)),
+                    Box::new(CompressibleLeaf::new("b", 100.0, 80.0)),
+                ],
+            ),
+            100.0,
+            100.0,
+        );
+
+        assert_eq!(
+            g.col_widths,
+            vec![80.0, 80.0],
+            "空间仍不足时应停在 min-content 并允许溢出，不能把文字压成零宽"
+        );
+        let total: f32 = g.col_widths.iter().sum();
+        assert!(total > 100.0, "容量不足时必须保留可读下限，实测 {total}");
+    }
+
+    #[test]
+    fn auto_columns_keep_fixed_tracks_and_span_floors_under_compression() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(80.0), GridTrack::Auto, GridTrack::Auto],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![
+            Box::new(CompressibleLeaf::new("span", 100.0, 80.0)),
+            Box::new(CompressibleLeaf::new("tail", 20.0, 10.0)),
+        ]);
+        g.place("span", 1..3, 0..1).expect("跨第 2、3 列");
+        g.place("tail", 0..1, 0..1).expect("固定列");
+
+        let g = measured(g, 100.0, 100.0);
+        assert_eq!(g.col_widths[0], 80.0, "Fixed 轨道不得被压缩");
+        let span_width = g.col_widths[1] + g.col_widths[2];
+        assert!(
+            span_width >= 79.99,
+            "跨格内容压到 min-content 80 后不得继续缩小：{:?}",
+            g.col_widths
+        );
+        assert!(
+            g.col_widths.iter().sum::<f32>() > 100.0,
+            "固定列 + 跨格下限超容量时应保留溢出，实测 {:?}",
+            g.col_widths
+        );
+    }
+
+    #[test]
+    fn compression_honors_single_cell_minimum_even_with_spanning_children() {
+        let mut g =
+            Grid::new("g", vec![GridTrack::Auto; 3], vec![GridTrack::Auto]).with_children(vec![
+                Box::new(CompressibleLeaf::new("single", 80.0, 60.0)),
+                Box::new(CompressibleLeaf::new("span", 120.0, 100.0)),
+            ]);
+        g.place("single", 0..1, 0..1).expect("第一列");
+        g.place("span", 1..3, 0..1).expect("跨第二、三列");
+
+        let g = measured(g, 120.0, 100.0);
+        assert!(
+            g.col_widths[0] >= 59.99,
+            "跨格存在时单格 min-content 也不能被忽略：{:?}",
+            g.col_widths
+        );
+        assert!(
+            g.col_widths[1] + g.col_widths[2] >= 99.99,
+            "跨格 min-content 下限必须成立：{:?}",
+            g.col_widths
+        );
+    }
+
+    #[test]
+    fn wide_measure_skips_min_content_and_narrow_arrange_computes_it_once_per_child() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mut g = auto_grid(
+            2,
+            1,
+            vec![
+                Box::new(CompressibleLeaf::with_counter(
+                    "wide",
+                    80.0,
+                    40.0,
+                    calls.clone(),
+                )),
+                Box::new(CompressibleLeaf::with_counter(
+                    "small",
+                    70.0,
+                    30.0,
+                    calls.clone(),
+                )),
+            ],
+        );
+
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(calls.get(), 0, "宽裕布局不得额外跑 min-content 测量");
+        assert_eq!(g.col_widths, vec![80.0, 70.0]);
+
+        g.arrange(Rect::from_size(Size::new(100.0, 100.0)), &Mono, &mut cache);
+        assert_eq!(calls.get(), 2, "变窄后每个子项只测一次 min-content");
+        assert!(
+            (g.col_widths[0] - 55.0).abs() <= 0.01 && (g.col_widths[1] - 45.0).abs() <= 0.01,
+            "arrange 按最终宽度重新压缩，实测 {:?}",
+            g.col_widths
+        );
+    }
+
+    #[test]
+    fn empty_row_track_height_for_width_uses_content() {
+        let mut g =
+            Grid::new("g", vec![GridTrack::Fixed(100.0)], vec![]).with_children(vec![Box::new(
+                HeightByWidthLeaf {
+                    id: "wrapped",
+                    rect: Rect::ZERO,
+                },
+            )]);
+        let mut cache = LayoutCache::new();
+        let measured = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, 200.0, "有限约束下空行轨道仍应填满");
+        let height = g
+            .height_for_width(&Mono, 100.0, &mut cache)
+            .expect("宽度相关高度应可回填");
+        assert_eq!(height, 60.0, "自动高度应取内容 60，而不是空轨道的 0");
+    }
+
+    #[test]
+    fn fraction_row_tracks_height_for_width_uses_content() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(100.0)],
+            vec![GridTrack::Fraction(1.0)],
+        )
+        .with_children(vec![Box::new(HeightByWidthLeaf {
+            id: "wrapped",
+            rect: Rect::ZERO,
+        })]);
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 400.0)),
+            &mut cache,
+        );
+        let height = g
+            .height_for_width(&Mono, 100.0, &mut cache)
+            .expect("宽度相关高度应可回填");
+        assert_eq!(height, 60.0, "Auto 高度下 Fraction 行应取内容高");
+    }
+
+    #[test]
+    fn grid_backfill_respects_child_min_max_height() {
+        let mut g = Grid::new("g", vec![GridTrack::Fraction(1.0)], vec![GridTrack::Auto])
+            .with_children(vec![Box::new(ClampedHeightLeaf {
+                id: "clamped",
+                max_height: crate::Dimension::Px(30.0),
+                rect: Rect::ZERO,
+            })]);
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 200.0)),
+            &mut cache,
+        );
+        g.arrange(Rect::from_size(Size::new(100.0, 200.0)), &Mono, &mut cache);
+        assert_eq!(
+            g.child_rects()[0].h,
+            30.0,
+            "height_for_width 回填值必须应用 max_height"
+        );
+    }
+
+    #[test]
+    fn height_for_width_uses_compressed_auto_column_width() {
+        let mut g = Grid::new("g", vec![GridTrack::Auto], vec![GridTrack::Auto])
+            .with_children(vec![Box::new(CompressibleHeightLeaf { rect: Rect::ZERO })]);
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(200.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(g.col_widths, vec![80.0], "宽布局先按 max-content 排");
+
+        let height = g
+            .height_for_width(&Mono, 40.0, &mut cache)
+            .expect("宽度相关高度应可回填");
+        assert_eq!(
+            height, 90.0,
+            "height_for_width 必须用压缩后的 40px 列宽回填，而不是旧的 80px"
+        );
+    }
+
+    #[test]
+    fn grid_span_reflow_uses_final_width_on_arrange() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fraction(1.0), GridTrack::Fraction(1.0)],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![Box::new(HeightByWidthLeaf {
+            id: "wrapped",
+            rect: Rect::ZERO,
+        })]);
+        g.place("wrapped", 0..2, 0..1).expect("跨两列");
+
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 400.0)),
+            &mut cache,
+        );
+        g.arrange(Rect::from_size(Size::new(300.0, 400.0)), &Mono, &mut cache);
+
+        let rect = g.child_rects()[0];
+        assert_eq!(rect.w, 300.0, "跨格列宽必须按最终内容区重解");
+        assert_eq!(rect.h, 20.0, "跨格控件也应按最终宽度回填高度");
+    }
+
+    #[test]
+    fn grid_auto_span_reflow_uses_effective_span_width() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fraction(1.0), GridTrack::Fraction(1.0)],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![Box::new(HeightByWidthLeaf {
+            id: "wrapped",
+            rect: Rect::ZERO,
+        })]);
+        g.span("wrapped", 2, 1).expect("自动流跨两列");
+
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 400.0)),
+            &mut cache,
+        );
+        g.arrange(Rect::from_size(Size::new(300.0, 400.0)), &Mono, &mut cache);
+
+        let rect = g.child_rects()[0];
+        assert_eq!(rect.w, 300.0, "自动跨格也必须拿到完整跨度宽");
+        assert_eq!(rect.h, 20.0, "自动跨格控件应按实际跨度回填高度");
     }
 
     #[test]
@@ -1615,7 +2741,7 @@ mod tests {
         assert!(cw >= 149.9, "列总宽应 >= 150，实测 {cw}");
         assert!(rh >= 89.9, "行总高应 >= 90，实测 {rh}");
         assert!(
-            g.col_widths[0] >= 39.9,
+            g.col_widths[2] >= 39.9,
             "单格控件的 40px 也要被满足，实测 {:?}",
             g.col_widths
         );

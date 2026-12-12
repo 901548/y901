@@ -45,12 +45,18 @@ pub mod image;
 pub mod invalidate;
 pub mod json;
 pub mod layout;
+/// 比例字形排版：UAX #14 断行、bidi 段落、UAX #29 字素簇与 LRU 布局缓存。
+pub mod proportional;
 pub mod query;
 /// 应用级快捷键绑定与匹配。
 pub mod shortcut;
 pub mod signal;
 pub mod state;
 pub mod text;
+/// 段落级 Bidi 解析、行级视觉 run 与稳定的 run 合成 shaping。
+pub mod text_bidi;
+/// 控件面向的文本布局契约、行盒与单元格兼容策略。
+pub mod text_layout;
 pub mod theme;
 /// 一次性 UI 任务、相对定时器与取消令牌。
 pub mod timer;
@@ -69,10 +75,22 @@ pub use geometry::{place_popup, Edges, Pos, Rect, Size};
 pub use invalidate::{InvalidationHandle, PendingInvalidation};
 pub use json::Json;
 pub use layout::{flex_arrange, flex_measure, layout_tree, Flex, Stack};
+pub use proportional::{
+    bidi_paragraph_direction, line_break_opportunities, min_content_width,
+    min_content_width_directional, ProportionalEngine, WrapProbeStrategy,
+};
 pub use query::{run as query_nodes, Query};
 pub use shortcut::{Shortcut, ShortcutConflict};
 pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
+pub use text_bidi::{
+    clip_line_runs, direction_for_level, shape_line_runs, shape_line_runs_with_caret_stops,
+    BidiParagraph,
+};
+pub use text_layout::{
+    CaretRect, CellGridEngine, LaidOutText, LineBox, LineHeight, TextLayoutCache, TextLayoutEngine,
+    TextMeasurement,
+};
 pub use theme::{State, Style, Theme};
 pub use timer::{CancelToken, Timer, UiTask};
 pub use tree::{
@@ -83,8 +101,8 @@ pub use tree::{
 pub use widget::MountCtx;
 pub use widget::{
     ink_margin_for, ActionSpec, Align, Axis, Axis2, Constraints, Cursor, Dimension, EventCtx,
-    FlexItem, InputKind, Justify, LiveRegion, RenderCtx, Role, Semantics, ShapedLineMetrics,
-    TextCaret, TextDirection, TextMetrics, Widget, AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW,
-    GRADIENT_STEPS,
+    FlexItem, InputKind, Justify, LiveRegion, RenderCtx, Role, Semantics, ShapedLineLayout,
+    ShapedLineMetrics, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun, Widget,
+    AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW, GRADIENT_STEPS,
 };
-pub use wrap::{wrap, WrappedLine};
+pub use wrap::{is_paragraph_separator, logical_line_count, paragraph_ranges, wrap, WrappedLine};

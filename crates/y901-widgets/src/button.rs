@@ -4,9 +4,12 @@
 //! 只把一条 `Command::App` 交出去，由应用层决定语义。
 //! 这样 Button 永远不会去认识 Terminal、FileTree 或任何别的组件。
 
+use std::sync::Arc;
+
 use y901_ui::{
-    Color, Command, Constraints, EventCtx, EventResult, FlexItem, Json, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Command, Constraints, EventCtx, EventResult, FlexItem, Json, LaidOutText, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextLayoutCache, TextMetrics, TextStyle, UiEvent,
+    Widget,
 };
 
 /// 可点击按钮。点击不直接改状态，而是发一条应用命令——组件互不认识。
@@ -29,6 +32,8 @@ pub struct Button {
     focused: bool,
     /// 外部注入的样式（`None` = 走主题）。按值持有，零分配。
     style: Option<crate::style::WidgetStyle>,
+    /// 单条文本排版快照：measure / min-content / render 共用。
+    layout_cache: TextLayoutCache,
 }
 
 impl Button {
@@ -53,6 +58,7 @@ impl Button {
             selected: false,
             focused: false,
             style: None,
+            layout_cache: TextLayoutCache::new(),
         }
     }
 
@@ -117,6 +123,18 @@ impl Button {
         self.style = style;
         true
     }
+
+    /// 按钮文字只做单行排版（不自动折行；显式 `\n` 仍保留）。
+    fn layout(&mut self, metrics: &dyn TextMetrics) -> Arc<LaidOutText> {
+        let style = TextStyle::fg(Color::WHITE);
+        self.layout_cache
+            .layout_shared(metrics, &self.label, &style, 0.0)
+    }
+
+    fn padded_size(layout: &LaidOutText) -> Size {
+        // 左右各 12px、上下各 4px 内边距。
+        Size::new(layout.size.w + 24.0, layout.size.h + 8.0)
+    }
 }
 
 impl Widget for Button {
@@ -164,10 +182,24 @@ impl Widget for Button {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        let style = TextStyle::fg(Color::WHITE);
-        let text = metrics.measure_text(&self.label, &style);
-        // 左右各 12px 内边距
-        c.constrain(Size::new(text.w + 24.0, metrics.line_height(&style) + 8.0))
+        let layout = self.layout(metrics);
+        c.constrain(Self::padded_size(&layout))
+    }
+
+    fn min_content_size(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        Self::padded_size(&self.layout(metrics))
+    }
+
+    fn max_content_size(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        Self::padded_size(&self.layout(metrics))
     }
 
     fn arrange(
@@ -290,10 +322,19 @@ impl Widget for Button {
         }
 
         let style = TextStyle::fg(s.fg);
-        let text_w = ctx.measure_text(&self.label, &style).w;
-        let x = self.rect.x + (self.rect.w - text_w) * 0.5;
-        let y = self.rect.y + (self.rect.h - ctx.line_height(&style)) * 0.5;
-        ctx.draw_text(Pos::new(x, y), &self.label, &style);
+        let layout = self.layout(ctx);
+        let y = self.rect.y + (self.rect.h - layout.size.h) * 0.5;
+        for line in &layout.lines {
+            if line.start >= line.end {
+                continue;
+            }
+            let line_text = self.label.get(line.start..line.end).unwrap_or("");
+            if line_text.is_empty() {
+                continue;
+            }
+            let x = self.rect.x + (self.rect.w - line.width) * 0.5;
+            ctx.draw_text_runs(Pos::new(x, y + line.top), line_text, &style, &line.runs);
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -319,4 +360,83 @@ impl Widget for Button {
 /// 方便构造 App 命令的辅助函数。
 pub fn app_command(name: &str) -> Command {
     Command::app(name, Json::obj())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_ui::{ShapedLineLayout, TextCaret, TextDirection};
+
+    /// `measure_text` 故意给出错误的单元格宽度，只有 shaped advance 才对。
+    struct ShapedMetrics;
+
+    impl TextMetrics for ShapedMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 90.0, 16.0)
+        }
+
+        fn shaped_line_full_directional(
+            &self,
+            text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> Option<ShapedLineLayout> {
+            Some(ShapedLineLayout {
+                width: text.chars().count() as f32 * 7.0,
+                carets: vec![
+                    TextCaret { offset: 0, x: 0.0 },
+                    TextCaret {
+                        offset: text.len(),
+                        x: text.chars().count() as f32 * 7.0,
+                    },
+                ],
+                glyphs: Vec::new(),
+            })
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    fn measure(button: &mut Button) -> Size {
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        button.measure(
+            &ShapedMetrics,
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        )
+    }
+
+    #[test]
+    fn button_measure_uses_shaped_advance() {
+        let mut button = Button::new("save", "Save");
+        let size = measure(&mut button);
+        assert_eq!(size.w, 4.0 * 7.0 + 24.0, "必须用 shaped 宽度，不是单元格宽");
+        assert_eq!(size.h, 16.0 + 8.0);
+    }
+
+    #[test]
+    fn button_min_and_max_content_match_single_line_geometry() {
+        let mut button = Button::new("save", "Save");
+        let measured = measure(&mut button);
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        assert_eq!(
+            button.min_content_size(&ShapedMetrics, &mut cache),
+            measured
+        );
+        assert_eq!(
+            button.max_content_size(&ShapedMetrics, &mut cache),
+            measured
+        );
+        assert!(!button.is_width_dependent_height(), "按钮不自动折行");
+        assert_eq!(
+            button.height_for_width(&ShapedMetrics, 10.0, &mut cache),
+            None
+        );
+    }
 }

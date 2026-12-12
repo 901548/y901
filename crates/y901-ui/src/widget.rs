@@ -31,6 +31,21 @@ pub enum TextDirection {
     Rtl,
 }
 
+/// 一条已经按段落级 Bidi 解析、可直接按视觉顺序绘制的文本 run。
+///
+/// `range` 相对所属行文本的起点，按 UTF-8 字节计。run 列表必须覆盖行内的
+/// 非空文本且保持视觉顺序；同一 run 内的字符共享 `direction` 上下文。
+///
+/// 与逐行重新调用 Bidi 算法相比，保留段落级 run 可以避免软换行改变中性字符、
+/// 数字与标点的层级，从而保证排版光标和最终像素顺序一致。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextRun {
+    /// 行内视觉 run 的 UTF-8 字节区间。
+    pub range: std::ops::Range<usize>,
+    /// 该 run 的显式方向。
+    pub direction: TextDirection,
+}
+
 /// 一个"请求挂浮层"的工厂：组件在事件里只提交工厂，
 /// 真正构建 + 挂载由框架在 `finish_dispatch` 统一做。
 ///
@@ -538,6 +553,39 @@ pub struct ShapedLineMetrics {
     pub carets: Vec<TextCaret>,
 }
 
+/// shaped 行中的一个已定位字形。
+///
+/// 坐标相对该行文本原点：`x` 向右，`y` 相对基线向下。`offset` 是该字形对应的
+/// 行内逻辑 UTF-8 字节偏移，必须落在字素簇边界；连字会让多个偏移共享同一字形。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextGlyph {
+    /// 源文本中的行内字节偏移。
+    pub offset: usize,
+    /// 回退链中的字体面序号。
+    pub face: u16,
+    /// 字体内部字形 id。
+    pub glyph: u32,
+    /// 相对行首的 X。
+    pub x: f32,
+    /// 相对基线的 Y（屏幕坐标，正 = 向下）。
+    pub y: f32,
+}
+
+/// 比例排版所需的完整 shaped 行结果。
+///
+/// 与 [`ShapedLineMetrics`] 的区别：这里**总是**请求真实 shaping（即使文本只含
+/// Latin），并携带可绘制的字形位置。旧控件继续使用 `ShapedLineMetrics`，不会
+/// 因为新引擎启用而改变像素。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapedLineLayout {
+    /// shaped 后的整行推进宽度。
+    pub width: f32,
+    /// 逻辑字节偏移 → 视觉 X（按字节升序，含 `0` 与文本末尾）。
+    pub carets: Vec<TextCaret>,
+    /// 已完成定位的字形。
+    pub glyphs: Vec<TextGlyph>,
+}
+
 /// 文本度量：布局阶段需要的全部字体信息。
 pub trait TextMetrics {
     /// 单行文本的墨迹外框尺寸。
@@ -566,6 +614,40 @@ pub trait TextMetrics {
         match direction {
             TextDirection::Auto => self.shaped_line(text, style),
             TextDirection::Ltr | TextDirection::Rtl => None,
+        }
+    }
+    /// 返回**强制 shaping** 的完整行结果，供比例排版引擎使用。
+    ///
+    /// 默认实现回退到旧 [`TextMetrics::shaped_line`]，且不携带字形位置；只支持
+    /// 逐字符度量的测试替身仍可工作。真实字体后端应覆盖本方法：即使文本只含
+    /// Latin，也要让 kerning/ligature 与实际绘制一致。
+    fn shaped_line_full(&self, text: &str, style: &TextStyle) -> Option<ShapedLineLayout> {
+        self.shaped_line(text, style)
+            .map(|metrics| ShapedLineLayout {
+                width: metrics.width,
+                carets: metrics.carets,
+                glyphs: Vec::new(),
+            })
+    }
+    /// 按显式基础方向返回强制 shaping 的完整行结果。
+    ///
+    /// 默认实现只在 `Auto` 时转调 [`TextMetrics::shaped_line_full`]；支持方向化
+    /// shaping 的后端应同时覆盖本方法。
+    fn shaped_line_full_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineLayout> {
+        match direction {
+            TextDirection::Auto => self.shaped_line_full(text, style),
+            TextDirection::Ltr | TextDirection::Rtl => self
+                .shaped_line_directional(text, style, direction)
+                .map(|metrics| ShapedLineLayout {
+                    width: metrics.width,
+                    carets: metrics.carets,
+                    glyphs: Vec::new(),
+                }),
         }
     }
     /// 单行文本中逻辑字节偏移 `offset` 对应的行内光标 X。
@@ -614,6 +696,15 @@ pub trait TextMetrics {
     /// 需要"框必须装得下墨迹"的地方请用 [`TextMetrics::ink_bounds`]。
     fn line_height(&self, style: &TextStyle) -> f32;
 
+    /// 首个基线相对文本原点的 Y 偏移。
+    ///
+    /// 默认实现退回行高，只用于没有字体 ascent 信息的测试替身与第三方后端。
+    /// 本仓库内置的 Win32 / X11 / Web 路径都已覆盖为真实字体 ascent；
+    /// 比例排版引擎用它做混排基线对齐。
+    fn baseline_offset(&self, style: &TextStyle) -> f32 {
+        self.line_height(style)
+    }
+
     /// **墨迹相对文本原点的上下外扩**：`(原点以上, 原点以下)`，单位像素。
     ///
     /// 用途：定高控件（`TextLabel` 等）与脏区必须保证**装得下墨迹**，
@@ -628,6 +719,16 @@ pub trait TextMetrics {
     }
     /// DPI 缩放，1.0 = 100%。
     fn scale(&self) -> f32;
+
+    /// 当前字体内容的单调版本号。
+    ///
+    /// `scale()` 只能说明字号/DPI，不能说明字形集合是否换了字体。比例排版缓存
+    /// 必须同时把本值纳入键：运行时换到另一套字体但字号不变时，旧行盒与旧
+    /// advance 不能继续命中。默认 `0` 让无字体替换能力的测试替身保持兼容；
+    /// 真实后端在换字体时应递增。
+    fn font_revision(&self) -> u64 {
+        0
+    }
 
     /// **按可用宽度量文本**：返回折行后的尺寸（`w ≤ avail_width`，`h` = 行数 × 行高）。
     ///
@@ -833,6 +934,32 @@ pub trait RenderCtx: TextMetrics {
     ) -> f32 {
         let _ = direction;
         self.draw_text(origin, text, style)
+    }
+
+    /// 按已解析的视觉 run 顺序绘制一行文本，返回总推进宽度。
+    ///
+    /// 默认实现逐个 run 调用 [`RenderCtx::draw_text_directional`]：既不会让后端
+    /// 对整行重新执行 Bidi，也允许后端覆写为一次批量提交。`runs` 使用行内相对
+    /// 字节区间；区间无效时跳过该 run，不能 panic。
+    fn draw_text_runs(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> f32 {
+        let mut pen_x = origin.x;
+        for run in runs {
+            let Some(slice) = text.get(run.range.clone()) else {
+                continue;
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            pen_x +=
+                self.draw_text_directional(Pos::new(pen_x, origin.y), slice, style, run.direction);
+        }
+        pen_x - origin.x
     }
 
     /// 绘制单个字符，返回实际占用宽度（像素）。
@@ -2238,6 +2365,75 @@ pub trait Widget {
         0
     }
 
+    /// 是否可能实现宽度相关高度。
+    ///
+    /// 返回：`true` 表示父容器可以调用 [`Widget::height_for_width`]；默认 `false`
+    /// 让旧控件与纯固定尺寸控件完全跳过第二遍布局。
+    ///
+    /// 实现 [`Widget::height_for_width`] 并可能返回 `Some` 的控件**必须**同时覆盖
+    /// 本方法为 `true`。约束：必须廉价、无副作用，不得在其中测量或修改状态。
+    fn is_width_dependent_height(&self) -> bool {
+        false
+    }
+
+    /// 最小内容尺寸（`min-content`）。
+    ///
+    /// 这是"在不发生不必要折行/裁切的前提下，控件能被压到多窄/多矮"。布局容器
+    /// 用它在空间不足时决定可压缩下限；比例字体下它必须来自真实字形测量，不能
+    /// 再用"字符数 × 格宽"推导。
+    ///
+    /// 默认实现暂以 [`Widget::max_content_size`] 作为安全上界；这保证旧控件不会
+    /// 因为新增契约而变小或裁字。文本类控件会在阶段 4 迁移时覆盖为真实
+    /// min-content。
+    fn min_content_size(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        cache: &mut crate::layout::LayoutCache,
+    ) -> Size {
+        // 默认 min-content 等于 max-content，是避免行为变化的保守上界；已迁移的
+        // 文本控件（TextLabel/Button/TextInput/TextArea/Table/TreeView/RichText）
+        // 按真实字形覆盖本方法。自定义控件若知道更窄的下限，应自行实现。
+        self.max_content_size(metrics, cache)
+    }
+
+    /// 最大内容尺寸（`max-content`）：不因父宽度而折行时的自然尺寸。
+    ///
+    /// 默认实现用两轴无界约束调用 [`Widget::measure`]，因此旧控件无需改动即可
+    /// 获得一个可用的保守值。容器应通过 `cache` 测量子控件，保持去重与脏标记
+    /// 语义不变。
+    fn max_content_size(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        cache: &mut crate::layout::LayoutCache,
+    ) -> Size {
+        let constraints = Constraints {
+            max: Size::new(f32::INFINITY, f32::INFINITY),
+            min: Size::ZERO,
+            unbounded: Axis2::BOTH,
+        };
+        self.measure(metrics, constraints, cache)
+    }
+
+    /// 最终宽度已知后，回填依赖宽度的内容高度。
+    ///
+    /// 返回：`Some(height)` = 本控件的高度会随排入宽度变化（典型是自动换行文本）；
+    /// `None` = 高度与宽度无关，容器继续使用首次 `measure` 的结果。
+    ///
+    /// `width` 是本控件最终分到的**外层矩形宽度**（含 padding），不是内容区宽度。
+    /// 容器只会在宽度有限且该轴允许 `Auto` 时调用。
+    ///
+    /// 这是两遍布局的第二次测量入口：`measure` 先给出宽高，容器完成轨道/弹性
+    /// 分配后再用**最终宽度**调用本方法。实现只能更新度量缓存，不得修改可见状态。
+    /// 默认 `None` 保证现有控件行为不变。
+    fn height_for_width(
+        &mut self,
+        _metrics: &dyn TextMetrics,
+        _width: f32,
+        _cache: &mut crate::layout::LayoutCache,
+    ) -> Option<f32> {
+        None
+    }
+
     /// 上报期望尺寸。父容器据此做 flex 分配。
     ///
     /// 输入：`metrics`（字体度量）、`constraints`（父给的最小/最大尺寸）、`cache`（布局缓存）。
@@ -2515,5 +2711,157 @@ mod event_ctx_scale_tests {
         );
         ctx.double_click_window = Duration::ZERO;
         assert!(ctx.double_click_window().is_zero());
+    }
+}
+
+#[cfg(test)]
+mod intrinsic_contract_tests {
+    use super::*;
+    use crate::layout::LayoutCache;
+    use crate::{Axis, TextStyle};
+
+    struct Mono;
+
+    impl TextMetrics for Mono {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32, 10.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            10.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct IntrinsicProbe {
+        rect: Rect,
+        seen: Vec<Constraints>,
+    }
+
+    impl Widget for IntrinsicProbe {
+        fn id(&self) -> &str {
+            "intrinsic-probe"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            self.seen.push(constraints);
+            Size::new(12.0, 8.0)
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn intrinsic_defaults_measure_with_two_unbounded_axes() {
+        let metrics = Mono;
+        let mut cache = LayoutCache::new();
+        let mut probe = IntrinsicProbe {
+            rect: Rect::ZERO,
+            seen: Vec::new(),
+        };
+
+        let max = probe.max_content_size(&metrics, &mut cache);
+        assert_eq!(max, Size::new(12.0, 8.0));
+        assert_eq!(probe.seen.len(), 1);
+        assert!(probe.seen[0].is_unbounded(Axis::Horizontal));
+        assert!(probe.seen[0].is_unbounded(Axis::Vertical));
+        assert_eq!(probe.seen[0].max, Size::new(f32::INFINITY, f32::INFINITY));
+
+        let min = probe.min_content_size(&metrics, &mut cache);
+        assert_eq!(min, max, "未迁移控件的 min-content 默认是安全上界");
+        assert_eq!(probe.seen.len(), 2);
+    }
+
+    struct WidthDependentProbe {
+        rect: Rect,
+        seen_widths: Vec<f32>,
+    }
+
+    impl Widget for WidthDependentProbe {
+        fn id(&self) -> &str {
+            "width-dependent-probe"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(80.0, 20.0))
+        }
+
+        fn height_for_width(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            width: f32,
+            _cache: &mut LayoutCache,
+        ) -> Option<f32> {
+            self.seen_widths.push(width);
+            Some(if width < 80.0 { 60.0 } else { 20.0 })
+        }
+
+        fn is_width_dependent_height(&self) -> bool {
+            true
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn height_for_width_defaults_to_none() {
+        let metrics = Mono;
+        let mut cache = LayoutCache::new();
+        let mut probe = IntrinsicProbe {
+            rect: Rect::ZERO,
+            seen: Vec::new(),
+        };
+
+        assert_eq!(probe.height_for_width(&metrics, 40.0, &mut cache), None);
+        assert_eq!(probe.height_for_width(&metrics, 400.0, &mut cache), None);
+    }
+
+    #[test]
+    fn height_for_width_receives_outer_rect_width() {
+        let metrics = Mono;
+        let mut cache = LayoutCache::new();
+        let mut probe = WidthDependentProbe {
+            rect: Rect::ZERO,
+            seen_widths: Vec::new(),
+        };
+
+        assert_eq!(
+            probe.height_for_width(&metrics, 50.0, &mut cache),
+            Some(60.0)
+        );
+        assert_eq!(
+            probe.height_for_width(&metrics, 120.0, &mut cache),
+            Some(20.0)
+        );
+        assert_eq!(probe.seen_widths, vec![50.0, 120.0]);
     }
 }

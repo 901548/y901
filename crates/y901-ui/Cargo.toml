@@ -20,6 +20,14 @@ web-time = "1"
 # 布局原语（区间集）放在 core：它是纯数据，且不依赖本 crate（无循环）。
 # 代价：ui 因此间接引入 core 的依赖 `unicode-width`。
 y901-core = { path = "../y901-core", version = "0.14.0" }
+# 文本管线的三个纯 Rust Unicode 依赖：
+# - unicode-bidi：段落 P2/P3 方向判定；
+# - unicode-linebreak：UAX #14 断行机会；
+# - unicode-segmentation：UAX #29 字素簇边界。
+# 三者都不引入 C 工具链，`crates/y901-shell/tests/no_c_deps.rs` 继续守住红线。
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1.14"
 
 # 注意：**这里不能有 y901-render 的 dev-dependency**。
 # `y901-render` 正常依赖本 crate，若本 crate 再（哪怕是 dev）依赖它，就形成

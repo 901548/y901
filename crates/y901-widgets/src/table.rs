@@ -19,7 +19,8 @@
 //! 默认不可编辑，现有表格行为不变。调用 [`Table::editable`] 后，选中单元格可按
 //! `Enter` / `F2` 开始编辑，也可直接键入 [`UiEvent::Text`] 开始替换式编辑。
 //! 编辑缓冲独立于 `rows`；只有验证通过并提交后才写回数据。`Compose` 只更新
-//! 预编辑串，绝不写入 `rows`。提交命令参数为
+//! 预编辑串，绝不写入 `rows`。编辑缓冲是单行语义：Unicode 段落分隔符、VT/FF
+//! 和 CRLF 在进入缓冲或预编辑串前都归一化为一个空格。提交命令参数为
 //! `{"row": 数据下标, "column": 列下标, "old": 旧值, "new": 新值}`。
 //!
 //! 程序化编辑（[`Table::begin_cell_edit`]、[`Table::set_editing_text`]、
@@ -77,14 +78,17 @@
 //! 单点换算用 `data_index_at()` / `display_index_of()`，两者都只处理可见行。
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use web_time::{Duration, Instant};
 use y901_ui::widget::{Dimension, FlexItem};
 use y901_ui::{
-    Align, Constraints, Cursor, EventCtx, EventPhase, EventResult, InputKind, Modifiers, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
-    DEFAULT_DOUBLE_CLICK_WINDOW,
+    Align, BidiParagraph, Constraints, Cursor, EventCtx, EventPhase, EventResult, InputKind,
+    Modifiers, Pos, Rect, RenderCtx, Role, Semantics, ShapedLineLayout, Size, State, TextDirection,
+    TextMetrics, TextRun, TextStyle, UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
+
+use crate::single_line_text;
 
 /// 一列的定义。
 ///
@@ -957,7 +961,7 @@ impl Table {
         let Some(edit) = self.edit.as_mut() else {
             return false;
         };
-        edit.text = text.into();
+        edit.text = single_line_text(text);
         edit.cursor = edit.text.len();
         edit.preedit.clear();
         edit.error = None;
@@ -1940,13 +1944,14 @@ impl Table {
     }
 
     fn insert_edit_text(&mut self, text: &str) -> bool {
+        let text = single_line_text(text);
         if text.is_empty() {
             return false;
         }
         let Some(edit) = self.edit.as_mut() else {
             return false;
         };
-        edit.text.insert_str(edit.cursor, text);
+        edit.text.insert_str(edit.cursor, &text);
         edit.cursor += text.len();
         edit.preedit.clear();
         edit.error = None;
@@ -2022,6 +2027,7 @@ impl Table {
     }
 
     fn set_edit_preedit(&mut self, text: String) -> bool {
+        let text = single_line_text(text);
         let Some(edit) = self.edit.as_mut() else {
             return false;
         };
@@ -3031,7 +3037,7 @@ impl Widget for Table {
             );
             if let Some(rank) = sort_rank {
                 let (_, order) = self.sort_keys[rank];
-                let tw = ctx.measure_text(&label, style).w;
+                let tw = shaped_text_width(ctx, &label, style);
                 let tri = 6.0 * self.scale;
                 let tx = x + CELL_PAD * self.scale + tw + 6.0 * self.scale + tri * 0.5;
                 let ty = header.y + (header.h - tri) * 0.5;
@@ -3161,6 +3167,83 @@ fn compare_cells(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// 一段单行文本的 shaped 宽度；后端不支持完整方向化结果时退回 `measure_text`。
+fn shaped_text_width(metrics: &dyn TextMetrics, text: &str, style: &TextStyle) -> f32 {
+    let direction = y901_ui::bidi_paragraph_direction(text);
+    metrics
+        .shaped_line_full_directional(text, style, direction)
+        .map(|shape| shape.width)
+        .filter(|width| width.is_finite())
+        .unwrap_or_else(|| metrics.measure_text(text, style).w)
+        .max(0.0)
+}
+
+fn shaped_caret_x(shape: &ShapedLineLayout, offset: usize) -> Option<f32> {
+    shape
+        .carets
+        .iter()
+        .find(|caret| caret.offset == offset)
+        .map(|caret| caret.x)
+        .filter(|x| x.is_finite())
+}
+
+/// 从完整 display 的 bidi 视觉 run 派生绘制段。
+///
+/// preedit 只改变段内样式；RTL run 内按视觉逆序切分，绝不能把
+/// before/preedit/after 当作独立字符串重新判方向。
+fn display_visual_runs(
+    display: &str,
+    preedit: Range<usize>,
+) -> (TextDirection, Vec<(Range<usize>, TextDirection, bool)>) {
+    let bidi = BidiParagraph::new(display, TextDirection::Auto);
+    let direction = bidi.direction();
+    let mut runs = bidi.runs_for_line(0..display.len());
+    let covered = runs
+        .iter()
+        .filter(|run| run.range.start < run.range.end && run.range.end <= display.len())
+        .map(|run| run.range.len())
+        .sum::<usize>();
+    if covered != display.len() {
+        runs = vec![TextRun {
+            range: 0..display.len(),
+            direction,
+        }];
+    }
+
+    let mut out = Vec::with_capacity(runs.len());
+    for run in runs {
+        let start = run.range.start.min(display.len());
+        let end = run.range.end.min(display.len()).max(start);
+        if start >= end {
+            continue;
+        }
+        let preedit_start = preedit.start.clamp(start, end);
+        let preedit_end = preedit.end.clamp(start, end);
+        if preedit_start >= preedit_end {
+            out.push((start..end, run.direction, false));
+            continue;
+        }
+
+        let before = start..preedit_start;
+        let inside = preedit_start..preedit_end;
+        let after = preedit_end..end;
+        if run.direction == TextDirection::Rtl {
+            for (range, styled) in [(after, false), (inside, true), (before, false)] {
+                if !range.is_empty() {
+                    out.push((range, run.direction, styled));
+                }
+            }
+        } else {
+            for (range, styled) in [(before, false), (inside, true), (after, false)] {
+                if !range.is_empty() {
+                    out.push((range, run.direction, styled));
+                }
+            }
+        }
+    }
+    (direction, out)
+}
+
 /// 在单元格矩形内按 `col.align` 画一行文字。
 #[allow(clippy::too_many_arguments)] // 纯内部绘制辅助：坐标/尺寸/样式都是显式输入
 fn draw_cell(
@@ -3179,14 +3262,15 @@ fn draw_cell(
     }
     let cell = Rect::new(x, y, w, h);
     ctx.push_clip(cell);
-    let tw = ctx.measure_text(text, style).w;
+    let direction = y901_ui::bidi_paragraph_direction(text);
+    let tw = shaped_text_width(ctx, text, style);
     let tx = match col.align {
         Align::Center => x + (w - tw) * 0.5,
         Align::End => x + w - CELL_PAD * scale - tw,
         _ => x + CELL_PAD * scale,
     };
     let ty = y + (h - ctx.line_height(style)) * 0.5;
-    ctx.draw_text(Pos::new(tx, ty), text, style);
+    ctx.draw_text_directional(Pos::new(tx, ty), text, style, direction);
     ctx.pop_clip();
 }
 
@@ -3218,8 +3302,7 @@ fn draw_editing_cell(
     ctx.push_clip(cell);
 
     let before = &edit.text[..edit.cursor];
-    let after = &edit.text[edit.cursor..];
-    let display = format!("{before}{}{after}", edit.preedit);
+    let display = format!("{before}{}{}", edit.preedit, &edit.text[edit.cursor..]);
     let text_style = TextStyle::fg(text_color);
     let preedit_style = TextStyle::fg(muted);
     let error_style = TextStyle::fg(error_color);
@@ -3250,7 +3333,16 @@ fn draw_editing_cell(
     if badge_reserve > 0.0 {
         ctx.push_clip(text_area);
     }
-    let display_width = ctx.measure_text(&display, &text_style).w;
+    let preedit_start = before.len();
+    let preedit_end = preedit_start + edit.preedit.len();
+    let (direction, visual_runs) = display_visual_runs(&display, preedit_start..preedit_end);
+    let display_shape = ctx.shaped_line_full_directional(&display, &text_style, direction);
+    let display_width = display_shape
+        .as_ref()
+        .map(|shape| shape.width)
+        .filter(|width| width.is_finite())
+        .unwrap_or_else(|| ctx.measure_text(&display, &text_style).w)
+        .max(0.0);
     let text_x = match col.align {
         Align::Center => x + (text_area.w - display_width) * 0.5,
         Align::End => text_area.right() - CELL_PAD * scale - display_width,
@@ -3266,21 +3358,25 @@ fn draw_editing_cell(
     } else {
         y + (h - text_line_height) * 0.5
     };
-    let before_width = ctx.measure_text(before, &text_style).w;
-    let preedit_width = ctx.measure_text(&edit.preedit, &preedit_style).w;
-    ctx.draw_text(Pos::new(text_x, text_y), before, &text_style);
-    if !edit.preedit.is_empty() {
-        ctx.draw_text(
-            Pos::new(text_x + before_width, text_y),
-            &edit.preedit,
-            &preedit_style,
+    let before_width = display_shape
+        .as_ref()
+        .and_then(|shape| shaped_caret_x(shape, before.len()))
+        .unwrap_or_else(|| ctx.measure_text(before, &text_style).w)
+        .max(0.0);
+    let mut pen_x = text_x;
+    for (range, run_direction, is_preedit) in visual_runs {
+        let style = if is_preedit {
+            &preedit_style
+        } else {
+            &text_style
+        };
+        pen_x += ctx.draw_text_directional(
+            Pos::new(pen_x, text_y),
+            &display[range],
+            style,
+            run_direction,
         );
     }
-    ctx.draw_text(
-        Pos::new(text_x + before_width + preedit_width, text_y),
-        after,
-        &text_style,
-    );
 
     let caret_x = text_x + before_width;
     let caret_bottom = y + h;
@@ -3311,8 +3407,9 @@ fn draw_editing_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Color, UiTree};
+    use y901_ui::{Color, TextDirection, UiTree};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -3371,6 +3468,143 @@ mod tests {
         fn pop_clip(&mut self) {
             self.clip_stack.pop();
         }
+    }
+
+    #[derive(Default)]
+    struct DirectionalRecorder {
+        draws: Vec<(Pos, String, TextDirection)>,
+        draw_styles: Vec<TextStyle>,
+        shaped: RefCell<Vec<(String, TextDirection)>>,
+    }
+
+    impl TextMetrics for DirectionalRecorder {
+        fn measure_text(&self, t: &str, _s: &TextStyle) -> Size {
+            Size::new(t.chars().count() as f32 * 70.0, 14.0)
+        }
+
+        fn shaped_line_full_directional(
+            &self,
+            text: &str,
+            _style: &TextStyle,
+            direction: TextDirection,
+        ) -> Option<ShapedLineLayout> {
+            self.shaped.borrow_mut().push((text.to_string(), direction));
+            let width = text.chars().count() as f32 * 5.0;
+            Some(ShapedLineLayout {
+                width,
+                carets: (0..=text.len())
+                    .map(|offset| y901_ui::TextCaret {
+                        offset,
+                        x: offset as f32 * 5.0,
+                    })
+                    .collect(),
+                glyphs: Vec::new(),
+            })
+        }
+
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for DirectionalRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 300.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            panic!("单元格必须走方向化绘制");
+        }
+
+        fn draw_text_directional(
+            &mut self,
+            origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            direction: TextDirection,
+        ) -> f32 {
+            self.draws.push((origin, text.to_string(), direction));
+            self.draw_styles.push(*style);
+            text.chars().count() as f32 * 5.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    #[test]
+    fn cell_alignment_uses_shaped_advance_and_directional_draw() {
+        let mut recorder = DirectionalRecorder::default();
+        let column = TableColumn::fixed("c", 100.0).align(Align::Center);
+        draw_cell(
+            &mut recorder,
+            &column,
+            "abc",
+            0.0,
+            0.0,
+            100.0,
+            28.0,
+            &TextStyle::default(),
+            1.0,
+        );
+
+        assert_eq!(recorder.draws.len(), 1);
+        let (origin, text, direction) = &recorder.draws[0];
+        assert_eq!(text, "abc");
+        assert_eq!(*direction, TextDirection::Ltr);
+        assert_eq!(
+            origin.x, 42.5,
+            "居中必须用 shaped 宽 15px，而不是 measure_text 的 210px"
+        );
+    }
+
+    #[test]
+    fn editing_cell_shapes_full_display_and_keeps_preedit_inside_rtl_run() {
+        let mut recorder = DirectionalRecorder::default();
+        let column = TableColumn::fixed("c", 200.0);
+        let edit = TableCellEdit {
+            row: 0,
+            column: 0,
+            text: "אבג".into(),
+            preedit: "דה".into(),
+            cursor: 2,
+            error: None,
+        };
+        let caret = draw_editing_cell(&mut recorder, &column, &edit, 0.0, 0.0, 200.0, 28.0, 1.0);
+
+        assert_eq!(
+            *recorder.shaped.borrow(),
+            vec![("אדהבג".to_string(), TextDirection::Rtl)],
+            "必须只对完整 display 做一次 bidi/shaping，不能分别 shaping 三段"
+        );
+        let drawn: Vec<&str> = recorder
+            .draws
+            .iter()
+            .map(|(_, text, _)| text.as_str())
+            .collect();
+        assert_eq!(
+            drawn,
+            vec!["בג", "דה", "א"],
+            "RTL run 内必须按视觉逆序切分 preedit 样式段"
+        );
+        assert_eq!(
+            recorder.draw_styles[1].fg,
+            y901_ui::theme::DARK_THEME.muted_text_color(),
+            "preedit 只允许作为 run 内样式差异"
+        );
+        assert_eq!(
+            caret.x, 22.0,
+            "caret 必须使用完整 display shaped 结果中的 offset=2，而不是子串测量"
+        );
     }
 
     fn arrange(t: &mut Table, w: f32, h: f32) -> &mut Table {
@@ -4780,6 +5014,39 @@ mod tests {
         edit_key(&mut t, &mut ctx, y901_ui::Key::Enter, Modifiers::default());
         assert_eq!(t.rows[0][1], "one你");
         assert!(!t.is_editing());
+    }
+
+    #[test]
+    fn cell_edit_normalizes_every_single_line_text_entry() {
+        let mut t = editable_table(vec![vec!["name".into(), "old".into()]]);
+        select_cell(&mut t, 0, 1);
+        arrange(&mut t, 300.0, 100.0);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        assert!(t.begin_cell_edit(0, 1));
+        assert!(t.set_editing_text("a\u{0085}b"));
+        assert_eq!(t.editing_text(), Some("a b"));
+        assert_eq!(t.editing_cursor(), Some(3), "光标必须按归一化后的字节数走");
+
+        t.event(&mut ctx, &UiEvent::Compose("组\u{2028}字".into()));
+        assert_eq!(t.editing_preedit(), Some("组 字"));
+        assert_eq!(
+            t.editing_text(),
+            Some("a b"),
+            "Compose 只能改预编辑串且也必须单行化"
+        );
+
+        t.event(&mut ctx, &UiEvent::Text("c\u{001C}d".into()));
+        assert_eq!(t.editing_text(), Some("a bc d"));
+        assert_eq!(t.editing_preedit(), Some(""));
+
+        assert_eq!(edit_text(&mut t, &mut ctx, "e\r\nf"), EventResult::Redraw);
+        assert_eq!(t.editing_text(), Some("a bc de f"));
+        assert!(!t
+            .editing_text()
+            .unwrap()
+            .chars()
+            .any(|ch| matches!(ch, '\r' | '\n' | '\u{0085}')));
     }
 
     #[test]
