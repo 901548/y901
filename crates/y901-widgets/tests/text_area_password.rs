@@ -125,12 +125,13 @@ fn password_masks_ime_preedit() {
     let _ = Widget::event(&mut area, &mut ctx, &UiEvent::Compose("中文".to_string()));
 
     let texts = render_texts(&mut area);
+    let joined = texts.concat();
     assert!(
-        texts.iter().all(|text| text == "*"),
-        "IME 预编辑必须逐字画 `*`，不得暴露拼音/汉字：{texts:?}"
+        texts.iter().all(|text| text.chars().all(|ch| ch == '*')),
+        "IME 预编辑的每个字形都必须被掩码，不得暴露拼音/汉字：{texts:?}"
     );
     assert_eq!(
-        texts.iter().map(|text| text.chars().count()).sum::<usize>(),
+        joined.chars().filter(|ch| *ch == '*').count(),
         2,
         "两个预编辑码点应画两个 `*`：{texts:?}"
     );

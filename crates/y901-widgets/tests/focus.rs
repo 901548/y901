@@ -179,10 +179,10 @@ fn compose_reports_ime_candidate_position() {
     tree.dispatch_to("a", &UiEvent::Compose("nihao".to_string()));
 
     let pos = tree.take_pending_ime().expect("组合态应请求定位候选窗");
-    // padding.left = 8，光标在 "ab" 之后 = 2 * 8 = 16
+    // padding.left = 8，光标在 "ab" 之后 = 16，完整 preedit "nihao" 宽 5 * 8 = 40。
     assert!(
-        (pos.x - 24.0).abs() < 0.01,
-        "x 应等于 padding + caret_x，实际 {}",
+        (pos.x - 64.0).abs() < 0.01,
+        "x 应等于 padding + caret_x + preedit 宽度，实际 {}",
         pos.x
     );
     assert!(pos.y >= 0.0);

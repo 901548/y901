@@ -166,9 +166,15 @@ fn password_masks_ime_preedit() {
         !texts.iter().any(|t| t.contains('中') || t.contains('文')),
         "IME 预编辑不得暴露明文：{texts:?}"
     );
+    let masked = texts.concat();
     assert!(
-        texts.iter().all(|t| t == "*"),
-        "预编辑应逐字画 *，实际 {texts:?}"
+        texts.iter().all(|text| text.chars().all(|ch| ch == '*')),
+        "预编辑的每个字形都必须被掩码，实际 {texts:?}"
+    );
+    assert_eq!(
+        masked.chars().filter(|ch| *ch == '*').count(),
+        2,
+        "两个字符的预编辑应显示两个掩码，实际 {texts:?}"
     );
 }
 
