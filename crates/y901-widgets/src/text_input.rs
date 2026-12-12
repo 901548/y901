@@ -1066,14 +1066,14 @@ impl TextInput {
 
     /// 行内 X → 最近的插入点（字符左半边取前、右半边取后）。
     fn byte_at_x(&self, x: f32) -> usize {
-        let Some(first) = self.layout.first() else {
+        let Some(first) = self.visual_stops.first() else {
             return 0;
         };
         let mut best = first.byte;
         let mut best_dist = (x - first.x).abs();
-        for g in self.layout.iter().skip(1) {
+        for g in self.visual_stops.iter().skip(1) {
             let dist = (x - g.x).abs();
-            if dist < best_dist {
+            if dist + 0.01 < best_dist || ((dist - best_dist).abs() <= 0.01 && g.byte < best) {
                 best = g.byte;
                 best_dist = dist;
             }
@@ -1199,15 +1199,36 @@ impl TextInput {
             if !in_direction {
                 continue;
             }
+            let forward = glyph.byte > current.byte;
             let better = match best {
                 None => true,
                 Some(best) if left => {
-                    glyph.x > best.x + 0.01
-                        || ((glyph.x - best.x).abs() <= 0.01 && glyph.byte < best.byte)
+                    if glyph.x > best.x + 0.01 {
+                        true
+                    } else if (glyph.x - best.x).abs() <= 0.01 {
+                        let best_forward = best.byte > current.byte;
+                        if forward != best_forward {
+                            forward
+                        } else {
+                            glyph.byte < best.byte
+                        }
+                    } else {
+                        false
+                    }
                 }
                 Some(best) => {
-                    glyph.x < best.x - 0.01
-                        || ((glyph.x - best.x).abs() <= 0.01 && glyph.byte > best.byte)
+                    if glyph.x < best.x - 0.01 {
+                        true
+                    } else if (glyph.x - best.x).abs() <= 0.01 {
+                        let best_forward = best.byte > current.byte;
+                        if forward != best_forward {
+                            forward
+                        } else {
+                            glyph.byte > best.byte
+                        }
+                    } else {
+                        false
+                    }
                 }
             };
             if better {
@@ -2476,7 +2497,7 @@ mod tests {
             key(&mut input, Key::Right, false);
             assert_eq!(input.cursor(), expected, "Right 必须按 shaped X 递增");
         }
-        for expected in [1, 3, 1, 0, 0] {
+        for expected in [1, 3, 5, 0, 0] {
             key(&mut input, Key::Left, false);
             assert_eq!(input.cursor(), expected, "Left 必须按 shaped X 递减");
         }

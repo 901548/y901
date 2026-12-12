@@ -12,8 +12,9 @@ use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
-    cluster_boundaries, Color, Constraints, EventCtx, Key, Modifiers, MouseButton, Pos, Rect,
-    RenderCtx, ShapedLineMetrics, Size, TextDirection, TextMetrics, TextStyle, UiEvent, Widget,
+    cluster_boundaries, shape_line_runs, shape_line_runs_with_caret_stops, BidiParagraph, Color,
+    Constraints, EventCtx, Key, Modifiers, MouseButton, Pos, Rect, RenderCtx, ShapedLineLayout,
+    ShapedLineMetrics, Size, TextDirection, TextMetrics, TextStyle, UiEvent, Widget,
 };
 use y901_widgets::{InlineStyle, Span, StyledText, TextArea, TextInput};
 
@@ -359,23 +360,52 @@ fn assert_cluster_boundary(text: &str, offset: usize, label: &str) {
     );
 }
 
-fn visual_edges(metrics: &ShapedSoft, line: &str, style: &TextStyle) -> (usize, usize) {
-    if let Some(shape) = metrics.shaped_line(line, style) {
-        let left = shape
-            .carets
+fn shaped_line_in_paragraph(
+    metrics: &ShapedSoft,
+    paragraph: &str,
+    range: std::ops::Range<usize>,
+    style: &TextStyle,
+) -> Option<ShapedLineLayout> {
+    let line = paragraph.get(range.clone())?;
+    let bidi = BidiParagraph::new(paragraph, TextDirection::Auto);
+    let runs = bidi.runs_for_line(range);
+    shape_line_runs(metrics, line, style, &runs).or_else(|| {
+        metrics
+            .shaped_line(line, style)
+            .map(|shape| ShapedLineLayout {
+                width: shape.width,
+                carets: shape.carets,
+                glyphs: Vec::new(),
+            })
+    })
+}
+
+fn visual_edges(
+    metrics: &ShapedSoft,
+    paragraph: &str,
+    range: std::ops::Range<usize>,
+    style: &TextStyle,
+) -> (usize, usize) {
+    let line_len = range.end.saturating_sub(range.start);
+    let Some(line) = paragraph.get(range.clone()) else {
+        return (0, line_len);
+    };
+    let bidi = BidiParagraph::new(paragraph, TextDirection::Auto);
+    let runs = bidi.runs_for_line(range);
+    if let Some((_, stops)) = shape_line_runs_with_caret_stops(metrics, line, style, &runs) {
+        let left = stops
             .iter()
             .min_by(|a, b| a.x.total_cmp(&b.x).then(a.offset.cmp(&b.offset)))
             .expect("shaped 行必须含 caret")
             .offset;
-        let right = shape
-            .carets
+        let right = stops
             .iter()
             .max_by(|a, b| a.x.total_cmp(&b.x).then(a.offset.cmp(&b.offset)))
             .expect("shaped 行必须含 caret")
             .offset;
         (left, right)
     } else {
-        (0, line.len())
+        (0, line_len)
     }
 }
 
@@ -668,17 +698,15 @@ fn shaped_text_input_shift_selection_in_rtl_run_uses_visual_min_max() {
 
     key_input(&mut input, &view, Key::Home, false);
     assert_eq!(input.cursor(), 0);
-    let leading_clusters = cluster_boundaries(&text[..arabic_start]).len() - 1;
-    for step in 0..leading_clusters {
-        key_input(&mut input, &view, Key::Right, false);
-        assert_cluster_boundary(text, input.cursor(), &format!("Right step {step}"));
-    }
-    assert_eq!(input.cursor(), arabic_start);
 
+    // 视觉导航是从左到右跨 run，而不是按逻辑字节顺序。直接点到 RTL run 的
+    // 视觉右端（逻辑起点），再按视觉左方向扩选，才覆盖整段阿拉伯文。
+    click_input(&mut input, &view, PAD_X + x_start, 16.0);
+    assert_eq!(input.cursor(), arabic_start);
     let cluster_count = cluster_boundaries("مرحبا").len() - 1;
     for step in 0..cluster_count {
-        key_input(&mut input, &view, Key::Right, true);
-        assert_cluster_boundary(text, input.cursor(), &format!("Shift+Right step {step}"));
+        key_input(&mut input, &view, Key::Left, true);
+        assert_cluster_boundary(text, input.cursor(), &format!("Shift+Left step {step}"));
     }
     assert_eq!(input.anchor(), arabic_start);
     assert_eq!(input.cursor(), arabic_end);
@@ -761,7 +789,8 @@ fn shaped_text_area_home_end_and_vertical_use_visual_edges() {
     let mut inverted_edge_line = None;
     for (index, line) in line_texts.iter().enumerate() {
         let line_start = line_starts[index];
-        let (left_rel, right_rel) = visual_edges(&view, line, &style);
+        let line_range = line_start..line_start + line.len();
+        let (left_rel, right_rel) = visual_edges(&view, text, line_range, &style);
         if left_rel != 0 || right_rel != line.len() {
             inverted_edge_line = Some((index, left_rel, right_rel));
         }
@@ -801,7 +830,8 @@ fn shaped_text_area_home_end_and_vertical_use_visual_edges() {
     // 上下移动：选一个视觉 X 唯一的中间 caret，Down 后 Up 应回到同一逻辑位置。
     let line = &line_texts[0];
     let line_start = line_starts[0];
-    let shape = view.shaped_line(line, &style).expect("首行必须含复杂脚本");
+    let shape = shaped_line_in_paragraph(&view, text, line_start..line_start + line.len(), &style)
+        .expect("首行必须含复杂脚本");
     let unique = shape
         .carets
         .iter()
@@ -834,9 +864,13 @@ fn shaped_text_area_home_end_and_vertical_use_visual_edges() {
         "Down 必须落到下一条可视行：down={down}, range={next_start}..{}",
         next_start + next_line.len()
     );
-    let next_shape = view
-        .shaped_line(next_line, &style)
-        .expect("第二条可视行必须含复杂脚本");
+    let next_shape = shaped_line_in_paragraph(
+        &view,
+        text,
+        next_start..next_start + next_line.len(),
+        &style,
+    )
+    .expect("第二条可视行必须含复杂脚本");
     let down_x = next_shape
         .carets
         .iter()
@@ -867,57 +901,52 @@ fn shaped_text_area_home_end_and_vertical_use_visual_edges() {
     );
     assert_cluster_boundary(text, area.cursor(), "TextArea Up");
 
-    // 真实绘制一次：使用包含 bidi 反转入点的那一行做选区归一化回归。
+    // 真实绘制一次：在包含 bidi 反转入点的软换行续行上选中整段 RTL run。
     let line_index = edge_line;
     let line = &line_texts[line_index];
     let line_start = line_starts[line_index];
-    let (_, right_rel) = visual_edges(&view, line, &style);
-    let shape = view
-        .shaped_line(line, &style)
+    let line_range = line_start..line_start + line.len();
+    let bidi = BidiParagraph::new(text, TextDirection::Auto);
+    let runs = bidi.runs_for_line(line_range);
+    let (_, stops) = shape_line_runs_with_caret_stops(&view, line, &style, &runs)
         .expect("含反转入点的行必须 shaped");
-    let anchor = shape
-        .carets
+    let arabic_start = line.find("مرحبا").expect("续行必须含阿拉伯文 run");
+    let arabic_end = arabic_start + "مرحبا".len();
+    let x_start = stops
         .iter()
-        .filter(|caret| caret.offset != right_rel && caret.offset < line.len())
-        .find(|caret| {
-            let right_x = shape
-                .carets
-                .iter()
-                .find(|other| other.offset == right_rel)
-                .expect("右端 caret")
-                .x;
-            let unique_x = shape
-                .carets
-                .iter()
-                .filter(|other| (other.x - caret.x).abs() <= 0.01)
-                .count()
-                == 1;
-            unique_x && (caret.x - right_x).abs() > 4.0
-        })
-        .expect("反转入点行必须存在与视觉右端不同的唯一 caret");
+        .filter(|caret| caret.offset == arabic_start)
+        .map(|caret| caret.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let x_end = stops
+        .iter()
+        .filter(|caret| caret.offset == arabic_end)
+        .map(|caret| caret.x)
+        .fold(f32::INFINITY, f32::min);
     let click_y = PAD_Y + line_index as f32 * line_h + line_h * 0.5;
-    click_area(&mut area, &view, PAD_X + anchor.x, click_y);
-    assert_eq!(area.cursor(), line_start + anchor.offset);
+    click_area(&mut area, &view, PAD_X + x_start, click_y);
+    assert_eq!(area.cursor(), line_start + arabic_start);
 
-    key_area(&mut area, &view, Key::End, true);
-    let selection = area.selection().expect("Shift+End 必须产生选区");
+    let cluster_count = cluster_boundaries("مرحبا").len() - 1;
+    for step in 0..cluster_count {
+        key_area(&mut area, &view, Key::Left, true);
+        assert_cluster_boundary(
+            text,
+            area.cursor(),
+            &format!("TextArea Shift+Left step {step}"),
+        );
+    }
+    let selection = area.selection().expect("Shift+Left 必须产生选区");
     assert_cluster_boundary(text, selection.0, "TextArea selection start");
     assert_cluster_boundary(text, selection.1, "TextArea selection end");
     assert_eq!(
         area.cursor(),
-        line_start + right_rel,
-        "Shift+End 必须把光标扩到视觉右端"
+        line_start + arabic_end,
+        "Shift+Left 必须沿视觉方向覆盖整段 RTL run"
     );
 
     view.clear_frame();
     area.render(&mut view);
-    let right_x = shape
-        .carets
-        .iter()
-        .find(|caret| caret.offset == right_rel)
-        .expect("右端 caret")
-        .x;
-    let expected_width = (anchor.x - right_x).abs();
+    let expected_width = (x_start - x_end).abs();
     let selection_rect = view
         .fills
         .iter()
@@ -934,9 +963,8 @@ fn shaped_text_area_home_end_and_vertical_use_visual_edges() {
             )
         });
     assert!(
-        (selection_rect.x - (PAD_X + anchor.x.min(right_x))).abs() <= 0.5,
-        "TextArea 选区左边界应为视觉最小值：rect={selection_rect:?}, anchor_x={}, right_x={right_x}",
-        anchor.x
+        (selection_rect.x - (PAD_X + x_start.min(x_end))).abs() <= 0.5,
+        "TextArea 选区左边界应为视觉最小值：rect={selection_rect:?}, x_start={x_start}, x_end={x_end}"
     );
     assert!(
         view.draws.iter().any(|(_, width)| *width > 1.0),

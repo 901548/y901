@@ -121,12 +121,18 @@ impl LineShape {
     }
 
     /// 行内 X → 最近的逻辑偏移；bidi 的 X 不单调，必须线性扫描。
+    ///
+    /// 命中测试必须消费**全部视觉停靠点**：run 边界上的同一逻辑字节可能
+    /// 有两个 X，只看按逻辑偏移去重后的表会漏掉视觉 run 的另一侧。
     fn caret_offset(&self, x: f32) -> usize {
-        let mut best = self.carets.first().map_or(0, |caret| caret.offset);
+        let mut best = visual_caret_stops(self)
+            .first()
+            .map_or(0, |caret| caret.offset);
         let mut best_dist = f32::INFINITY;
-        for caret in &self.carets {
+        for caret in visual_caret_stops(self) {
             let dist = (x - caret.x).abs();
-            if dist < best_dist {
+            if dist + 0.01 < best_dist || ((dist - best_dist).abs() <= 0.01 && caret.offset < best)
+            {
                 best = caret.offset;
                 best_dist = dist;
             }
@@ -206,15 +212,36 @@ fn visual_neighbor_caret(shape: &LineShape, current: TextCaret, left: bool) -> O
         if !in_direction {
             continue;
         }
+        let forward = caret.offset > current.offset;
         let better = match best {
             None => true,
             Some(best) if left => {
-                caret.x > best.x + 0.01
-                    || ((caret.x - best.x).abs() <= 0.01 && caret.offset < best.offset)
+                if caret.x > best.x + 0.01 {
+                    true
+                } else if (caret.x - best.x).abs() <= 0.01 {
+                    let best_forward = best.offset > current.offset;
+                    if forward != best_forward {
+                        forward
+                    } else {
+                        caret.offset < best.offset
+                    }
+                } else {
+                    false
+                }
             }
             Some(best) => {
-                caret.x < best.x - 0.01
-                    || ((caret.x - best.x).abs() <= 0.01 && caret.offset > best.offset)
+                if caret.x < best.x - 0.01 {
+                    true
+                } else if (caret.x - best.x).abs() <= 0.01 {
+                    let best_forward = best.offset > current.offset;
+                    if forward != best_forward {
+                        forward
+                    } else {
+                        caret.offset > best.offset
+                    }
+                } else {
+                    false
+                }
             }
         };
         if better {
@@ -2449,16 +2476,13 @@ impl Widget for TextArea {
                     segment
                 };
                 if let Some(shape) = self.line_shapes.get(i).and_then(Option::as_ref) {
-                    if shape.runs.is_empty() {
-                        ctx.draw_text_directional(
-                            Pos::new(text_x, y),
-                            display,
-                            &style,
-                            shape.direction,
-                        );
-                    } else {
-                        ctx.draw_text_runs(Pos::new(text_x, y), display, &style, &shape.runs);
-                    }
+                    ctx.draw_text_line(
+                        Pos::new(text_x, y),
+                        display,
+                        &style,
+                        &shape.runs,
+                        shape.direction,
+                    );
                 } else {
                     ctx.draw_text(Pos::new(text_x, y), display, &style);
                 }
@@ -4653,7 +4677,7 @@ mod tests {
             key(&mut area, Key::Right);
             assert_eq!(area.cursor(), expected, "Right 必须按 shaped X 递增");
         }
-        for expected in [1, 3, 1, 0, 0] {
+        for expected in [1, 3, 5, 0, 0] {
             key(&mut area, Key::Left);
             assert_eq!(area.cursor(), expected, "Left 必须按 shaped X 递减");
         }
