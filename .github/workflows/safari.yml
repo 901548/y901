@@ -93,6 +93,14 @@ jobs:
             --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --output-dir target/web-safari
 
+      - name: Stage Safari release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf target/web-safari/bundle
+          mkdir -p target/web-safari/bundle
+          cp -R examples/workbench/web/. target/web-safari/bundle/
+
       - name: Verify Safari evidence contract
         shell: bash
         run: |
@@ -101,6 +109,7 @@ jobs:
             --require-release \
             --max-age-hours 24 \
             --dir target/web-safari \
+            --artifact-bundle-root target/web-safari/bundle \
             --expected-head "$GITHUB_SHA"
 
       - name: Upload Safari evidence

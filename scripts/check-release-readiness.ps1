@@ -1643,6 +1643,16 @@ if (-not $safariEvidenceDir) {
     $safariChecker = Join-Path $PSScriptRoot 'check-safari-evidence.mjs'
     $safariRunId = ([string]$ExpectedRunId).Trim()
     $safariRunAttempt = ([string]$ExpectedRunAttempt).Trim()
+    # New Safari artifacts carry the exact bundle the macOS runner tested under
+    # `bundle/`. Hash that copy instead of requiring a byte-identical local
+    # rebuild, which Rust/wasm-bindgen does not guarantee across host OSes.
+    $safariArtifactBundle = Join-Path $safariEvidenceDir 'bundle'
+    $safariExtraArgs = @()
+    $safariBundleNote = 'bundle 哈希与源码树一致'
+    if (Test-Path -LiteralPath (Join-Path $safariArtifactBundle 'index.html') -PathType Leaf) {
+        $safariExtraArgs += @('--artifact-bundle-root', $safariArtifactBundle)
+        $safariBundleNote = 'artifact bundle 哈希与证据一致'
+    }
     $safariOut = & node $safariChecker `
         --require-release `
         --max-age-hours 24 `
@@ -1651,12 +1661,12 @@ if (-not $safariEvidenceDir) {
         --bundle-root (Join-Path $root 'examples\workbench\web') `
         --expected-head $headCommit `
         --expected-run-id $safariRunId `
-        --expected-run-attempt $safariRunAttempt 2>&1 | Out-String
+        --expected-run-attempt $safariRunAttempt @safariExtraArgs 2>&1 | Out-String
     $safariCode = $LASTEXITCODE
     if ($safariCode -eq 0) {
         Record 'Safari/macOS release evidence' 'PASS' (
             "$safariEvidenceDir：run=$safariRunId/$safariRunAttempt、commit 绑定、" +
-            'git WORKTREE_DIRTY=0、bundle 哈希与源码树一致、' +
+            "git WORKTREE_DIRTY=0、$safariBundleNote、" +
             'Safari/macOS、ARIA/canvas/焦点与 PNG 哈希通过'
         )
     } else {

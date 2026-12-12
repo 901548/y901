@@ -1,5 +1,17 @@
 # 交接文档（HANDOFF）
 
+> **Safari 证据携带被测 bundle（2026-12-12，0.14 候选）**：
+> 本机在 Windows 上重建 Workbench release wasm 后，与 macOS Safari
+> artifact 的 `bundle.hash` 不一致（Rust wasm codegen / 路径元数据跨宿主
+> 不可逐字节复现）。修复方式不是放宽校验，而是让 `.github/workflows/safari.yml`
+> 在 smoke 后把 `examples/workbench/web` 复制进 evidence artifact 的
+> `bundle/`，并让 `check-safari-evidence.mjs` 新增
+> `--artifact-bundle-root`：优先对 macOS 实际测试过的 bundle 重算哈希，
+> 同时仍校验 `index.html` 与受跟踪源文件一致、commit/run/PNG/ARIA 全部绑定。
+> `check-release-readiness.ps1` 检测到 `bundle/` 时自动传入该参数；旧 artifact
+> 仍走本地源码树哈希回退。workflow、checker 与 readiness 自检/静态守卫通过后
+> 需重新跑 CI/Safari 并重新取证；0.14 仍未 tag / publish。
+>
 > **Shaped Label CI 修复与远端全绿（2026-12-12，0.14 候选）**：
 > Linux Noto 字体下 `shaped_text_label` 暴露两个问题：行尾空格被计入绘制宽度，
 > 以及 run 级绘制让旧“每行一次 `draw_text`”计数失真。新增

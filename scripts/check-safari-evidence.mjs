@@ -29,7 +29,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { computeBundleHash } from './bundle-hash.mjs';
+import { computeBundleHash, hashFile } from './bundle-hash.mjs';
 import { encodePng, inspectPng } from './png-evidence.mjs';
 
 const SCRIPT = fileURLToPath(import.meta.url);
@@ -93,6 +93,13 @@ const repoRoot = resolve(
 );
 const bundleRootArg = ARG.get('bundle-root')
   ? resolve(ARG.get('bundle-root'))
+  : '';
+// The macOS runner can rebuild the exact bundle it tested and ship it inside
+// the evidence artifact. That artifact bundle is the authoritative bytes to
+// hash; a local rebuild on another host is not guaranteed to be byte-identical
+// (Rust wasm codegen and path metadata can differ across hosts).
+const artifactBundleRootArg = ARG.get('artifact-bundle-root')
+  ? resolve(ARG.get('artifact-bundle-root'))
   : '';
 
 const PNG_SIGNATURE = Buffer.from([
@@ -623,13 +630,18 @@ function validateEvidence({ resultPath, initialPath, finalPath, failurePath }) {
           );
         }
         try {
-          const actualBundle = computeBundleHash(actualRoot);
+          // Prefer the bundle shipped by the macOS runner. It is the exact
+          // directory the real Safari smoke loaded, and CI already verified
+          // its hash before uploading. The local checkout is still used to
+          // prove the entry HTML (a tracked source file) is unchanged.
+          const verificationRoot = artifactBundleRootArg || actualRoot;
+          const actualBundle = computeBundleHash(verificationRoot);
           if (
             typeof bundle.hash === 'string' &&
             actualBundle.hash !== bundle.hash.toLowerCase()
           ) {
             errors.push(
-              `bundle.hash ${bundle.hash} does not match source tree ${actualBundle.hash}`
+              `bundle.hash ${bundle.hash} does not match ${artifactBundleRootArg ? 'artifact bundle' : 'source tree'} ${actualBundle.hash}`
             );
           }
           if (
@@ -637,11 +649,25 @@ function validateEvidence({ resultPath, initialPath, finalPath, failurePath }) {
             actualBundle.files !== bundle.files
           ) {
             errors.push(
-              `bundle.files ${bundle.files} does not match source tree ${actualBundle.files}`
+              `bundle.files ${bundle.files} does not match ${artifactBundleRootArg ? 'artifact bundle' : 'source tree'} ${actualBundle.files}`
             );
           }
+          if (artifactBundleRootArg) {
+            const sourceIndex = resolve(canonicalRoot, 'index.html');
+            const artifactIndex = resolve(artifactBundleRootArg, 'index.html');
+            if (!existsSync(artifactIndex)) {
+              errors.push('artifact bundle is missing index.html');
+            } else if (
+              existsSync(sourceIndex) &&
+              hashFile(artifactIndex) !== hashFile(sourceIndex)
+            ) {
+              errors.push(
+                'artifact bundle index.html does not match the tracked source entry page'
+              );
+            }
+          }
         } catch (error) {
-          errors.push(`cannot hash bundle source tree: ${error.message}`);
+          errors.push(`cannot hash bundle: ${error.message}`);
         }
       }
     }

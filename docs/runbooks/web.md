@@ -265,6 +265,13 @@ node scripts/check-safari-evidence.mjs --self-test
 ```
 
 只有契约检查通过后，artifact 才可作为 Safari 发布证据候选。
+workflow 还会把本次 Safari 实际加载的 `examples/workbench/web` 复制到
+evidence artifact 的 `bundle/` 目录；CI 与本机 readiness 都用
+`--artifact-bundle-root` 对该副本重算哈希。这样校验的是 macOS runner
+真正测试过的字节，而不是要求 Windows/Linux 重建出与 macOS 完全相同的
+wasm（Rust 的 wasm codegen 与路径元数据不保证跨宿主逐字节一致）。
+artifact 必须同时包含 `bundle/index.html`、`bundle/pkg-release/**`；
+缺失或哈希不符仍直接 FAIL。
 `check-release-readiness.ps1` 也会从 `target/web-safari`、
 `target/safari-web-evidence` 或 `docs/evidence/cross-platform/safari-web-evidence`
 寻找 `safari-workbench-result.json`，并以当前 HEAD 运行同一 checker 的
