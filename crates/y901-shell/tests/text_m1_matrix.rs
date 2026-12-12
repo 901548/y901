@@ -146,6 +146,7 @@ impl RecordingCtx {
         self.shaped_queries.get()
     }
 
+    #[allow(dead_code)]
     fn measure_text_calls(&self) -> usize {
         self.measure_queries.get()
     }
@@ -450,14 +451,14 @@ fn zwj_emoji_label_and_area_wrap_without_splitting_clusters() {
         .wrap(true)
         .size(16.0);
     let mut cache = LayoutCache::new();
-    let before = ctx.measure_text_calls();
+    let before = ctx.shaped_line_calls();
     let measured = label.measure(
         &ctx,
         Constraints::loose(Size::new(avail_w, 4096.0)),
         &mut cache,
     );
     assert!(
-        ctx.measure_text_calls() > before,
+        ctx.shaped_line_calls() > before,
         "ZWJ TextLabel 折行必须消费 SoftBackend 的 shaping 度量"
     );
     let measured_lines = (measured.h / line_h).round() as usize;
