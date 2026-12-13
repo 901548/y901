@@ -304,7 +304,7 @@
   `y901-ui --all-targets` clippy
   `-D warnings` PASS。当前工作树仍为候选，不得据此 tag 或发布。<!-- counts-exempt -->
 - **当前快照（2026-12-12，0.14 发布候选，待 tag）**: Windows 干净树默认
-  **2713 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored`
+  **2797 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored`
   **2814 passed**，`numbers.txt` 绑定 `HEAD=8f064ce` / `WORKTREE_DIRTY=0`；
   Linux 干净树 Xvfb + llvmpipe 直接 workspace **2631 passed / 0 failed /
   48 ignored / 271 targets**，`real_window` **76 + 2 ignored**，`linux-numbers.txt`
