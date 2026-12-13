@@ -217,6 +217,9 @@ impl Widget for Checkbox {
             // 读屏器（AccessKit/UIA 的 Toggle）没有"切换"动作，统一发 Click；
             // 复选框必须把 Click 当成一次点击，而不是只认鼠标坐标。
             UiEvent::Action { name, .. } if name == "click" || name == "toggle" => {
+                // 与鼠标路径一致：读屏器激活也算一次真实交互，焦点要落到
+                // 控件本身，后续 Tab/空格与焦点代理才有稳定的归属。
+                ctx.request_focus(self.id.clone());
                 self.toggle_from_input(ctx);
                 EventResult::Handled
             }
@@ -396,6 +399,11 @@ mod tests {
         };
 
         assert_eq!(cb.event(&mut ctx, &event), EventResult::Handled);
+        assert_eq!(
+            ctx.focus_request.as_deref(),
+            Some("c"),
+            "读屏器 Click 后焦点应归复选框"
+        );
         assert!(cb.checked(), "读屏器 Click 应勾选复选框");
         assert_eq!(hits.get(), 1, "读屏器 Click 应触发一次状态回调");
 

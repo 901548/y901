@@ -121,6 +121,12 @@ impl Role {
     pub const BUTTON: Role = Role("button");
     /// 文本输入框。
     pub const TEXT_INPUT: Role = Role("text_input");
+    /// 数值输入框（读屏器念"数值调节框"，带当前值、范围与步长）。
+    ///
+    /// 视觉上仍复用 `text_input` 色槽（见 `Theme::slot`），但它不是普通
+    /// 文本框：平台层据此导出 `SpinButton` / `spinbutton` 语义，同时仍把它
+    /// 当作可编辑文本控件处理键盘与 IME。
+    pub const NUMBER_INPUT: Role = Role("number_input");
     /// 列表容器。
     pub const LIST: Role = Role("list");
     /// 列表项（与容器分开：选中态通常只作用于项）。
@@ -147,6 +153,12 @@ impl Role {
     pub const ROW: Role = Role("row");
     /// 表格的一个单元格。
     pub const CELL: Role = Role("cell");
+    /// 网格的一个单元格（日历等二维交互网格；普通表格仍用 [`Role::CELL`]）。
+    ///
+    /// 与 `CELL` 分开是因为 WAI-ARIA / AccessKit 对 `gridcell` 的键盘与
+    /// 活动后代语义有专门约定：读屏器会把网格单元格当作可在二维方向键中
+    /// 移动的交互项，而不是静态表格单元。
+    pub const GRID_CELL: Role = Role("grid_cell");
     /// 树的一个节点项。
     pub const TREE_ITEM: Role = Role("tree_item");
     /// 表格（读屏器按"表格"播报，可进入其行/单元格）。
@@ -191,6 +203,14 @@ impl Role {
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {
         self.0
+    }
+
+    /// 是否是会直接编辑文本的角色。
+    ///
+    /// 平台层不要逐处比较 `TEXT_INPUT`：数值框同样是可编辑文本控件，
+    /// 新增一种文本编辑角色时，漏改一处就会让某个后端的按键 / IME 行为失效。
+    pub fn is_text_editing(self) -> bool {
+        self == Role::TEXT_INPUT || self == Role::NUMBER_INPUT
     }
 }
 
@@ -538,6 +558,19 @@ pub struct TextCaret {
     pub offset: usize,
     /// 相对行首的视觉 X。
     pub x: f32,
+}
+
+/// shaped 行中的一个视觉 caret 及其所属视觉 run。
+///
+/// 相邻 bidi run 可能在同一个 X 上各有一个 caret。`run_index` 对应传入
+/// [`TextRun`] 切片的视觉顺序，用于在点击边界时判断鼠标落在 run 的哪一侧，
+/// 以及在视觉方向键导航中保留全部逻辑停靠点。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisualCaretStop {
+    /// 该视觉停靠点的逻辑偏移与行内 X。
+    pub caret: TextCaret,
+    /// 所属视觉 run 在输入 run 列表中的下标。
+    pub run_index: usize,
 }
 
 /// 一段文本的 shaped 行结果。
@@ -1779,6 +1812,16 @@ pub struct Semantics {
     // ---------------------------------------------------------------- 无障碍字段
     /// 展开状态（`Some(false)` 才有意义；折叠/展开控件必须报）。
     pub expanded: Option<bool>,
+    /// 本节点触发的弹出层类型（ARIA `aria-haspopup` 等价物）。
+    ///
+    /// `None` = 没有弹出层；`Some(Menu)` / `Some(Grid)` 等让读屏器知道
+    /// 默认激活会打开什么，而不是只听到一个普通按钮。
+    pub has_popup: Option<PopupKind>,
+    /// 被本节点控制的节点 id（ARIA `aria-controls` 等价物）。
+    ///
+    /// 引用目标必须与节点处在同一棵**已暴露**语义树里；平台出口会过滤
+    /// 悬空引用，但组件仍应只在目标真实存在时添加。
+    pub controls: Vec<String>,
     /// **活动后代**的节点 id（ARIA `aria-activedescendant` 等价物）。
     ///
     /// `None` = 没有"活动后代"概念。设置后必须指向同一棵树里真实存在的节点。
@@ -1793,6 +1836,8 @@ pub struct Semantics {
     pub value_range: Option<(f64, f64)>,
     /// 值步进（滑杆/数值输入的 ↑↓ 粒度）。
     pub value_step: Option<f64>,
+    /// 主轴方向（分隔条等有方向语义的控件；对应 `aria-orientation`）。
+    pub orientation: Option<Axis>,
     /// 该节点的名称由哪些节点的文本决定（accessible name from other elements）。
     pub labelled_by: Vec<String>,
     /// 该节点的描述由哪些节点决定。
@@ -1854,12 +1899,15 @@ impl std::fmt::Debug for Semantics {
             .field("focused", &self.focused)
             .field("state", state)
             .field("expanded", &self.expanded)
+            .field("has_popup", &self.has_popup)
+            .field("controls", &self.controls)
             .field("active_descendant", &self.active_descendant)
             .field("checked", &self.checked)
             .field("selected", &self.selected)
             .field("level", &self.level)
             .field("value_range", &self.value_range)
             .field("value_step", &self.value_step)
+            .field("orientation", &self.orientation)
             .field("labelled_by", &self.labelled_by)
             .field("described_by", &self.described_by)
             .field("live", &self.live)
@@ -1893,6 +1941,34 @@ impl LiveRegion {
     }
 }
 
+/// 弹出层类型（ARIA `aria-haspopup` 的取值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PopupKind {
+    /// 菜单。
+    Menu,
+    /// 列表框。
+    Listbox,
+    /// 树。
+    Tree,
+    /// 网格（日历等）。
+    Grid,
+    /// 对话框。
+    Dialog,
+}
+
+impl PopupKind {
+    /// 稳定的 WAI-ARIA 属性值。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PopupKind::Menu => "menu",
+            PopupKind::Listbox => "listbox",
+            PopupKind::Tree => "tree",
+            PopupKind::Grid => "grid",
+            PopupKind::Dialog => "dialog",
+        }
+    }
+}
+
 impl Default for Semantics {
     fn default() -> Self {
         Self {
@@ -1909,12 +1985,15 @@ impl Default for Semantics {
             focused: false,
             state: crate::json::Json::Null,
             expanded: None,
+            has_popup: None,
+            controls: Vec::new(),
             active_descendant: None,
             checked: None,
             selected: None,
             level: None,
             value_range: None,
             value_step: None,
+            orientation: None,
             labelled_by: Vec::new(),
             described_by: Vec::new(),
             live: LiveRegion::Off,
@@ -1947,6 +2026,20 @@ impl Semantics {
     /// 报展开状态（折叠面板 / 下拉框 / 树节点）。
     pub fn expanded(mut self, expanded: bool) -> Self {
         self.expanded = Some(expanded);
+        self
+    }
+
+    /// 声明本控件会触发哪类弹出层（ARIA `aria-haspopup`）。
+    pub fn has_popup(mut self, kind: PopupKind) -> Self {
+        self.has_popup = Some(kind);
+        self
+    }
+
+    /// 声明本控件控制的一个节点 id（ARIA `aria-controls`）。
+    ///
+    /// 目标必须在同一棵已暴露语义树里；平台出口会丢弃悬空引用。
+    pub fn controls(mut self, id: impl Into<String>) -> Self {
+        self.controls.push(id.into());
         self
     }
 
@@ -2019,6 +2112,12 @@ impl Semantics {
         if step.is_finite() && step > 0.0 {
             self.value_step = Some(step);
         }
+        self
+    }
+
+    /// 报主轴方向（分隔条等有方向语义的控件）。
+    pub fn orientation(mut self, axis: Axis) -> Self {
+        self.orientation = Some(axis);
         self
     }
 

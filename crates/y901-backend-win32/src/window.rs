@@ -2519,7 +2519,7 @@ fn plan_popup_ime_target(
 /// 角色是静态语义（与当前 `focused` 状态无关），所以切焦后仍可按旧焦点 id
 /// 反查。表控件只在进入单元格编辑时发布 IME 锚点，但角色本身仍按文本类处理。
 fn role_is_ime_text(role: Role) -> bool {
-    role == Role::TEXT_INPUT || role == Role::COMBOBOX || role == Role::TABLE
+    role.is_text_editing() || role == Role::COMBOBOX || role == Role::TABLE
 }
 
 /// 仅用于按 id 在浮层控件树里递归查找；主树走 `UiTree::find`。
@@ -9589,7 +9589,12 @@ mod ime_focus_cycle_tests {
 
     #[test]
     fn text_roles_are_the_ime_capable_ones() {
-        for role in [Role::TEXT_INPUT, Role::COMBOBOX, Role::TABLE] {
+        for role in [
+            Role::TEXT_INPUT,
+            Role::NUMBER_INPUT,
+            Role::COMBOBOX,
+            Role::TABLE,
+        ] {
             assert!(role_is_ime_text(role), "{role:?} 必须按文本类处理");
         }
         for role in [

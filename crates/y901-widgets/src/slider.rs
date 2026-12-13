@@ -5,8 +5,8 @@
 //! 滑块中心允许超出轨道两端半个滑块宽度 —— 这是滑块的常规观感（0 与 1 位置更易命中）。
 
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Key, Rect, RenderCtx, Role, Semantics, Size, State,
-    TextMetrics, UiEvent, Widget,
+    Axis, Color, Constraints, EventCtx, EventResult, Key, Rect, RenderCtx, Role, Semantics, Size,
+    State, TextMetrics, UiEvent, Widget,
 };
 
 /// 轨道高度。
@@ -322,9 +322,35 @@ impl Widget for Slider {
                 let Some(value) = args.get("value").and_then(|v| v.as_f64()) else {
                     return EventResult::Ignored;
                 };
+                if !value.is_finite() {
+                    return EventResult::Ignored;
+                }
+                ctx.request_focus(self.id.clone());
                 let before = self.value;
                 self.set_value(value as f32);
                 if self.value != before {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
+            UiEvent::Action { name, args } if name == "click" => {
+                // 读屏器默认激活只负责把焦点移到滑杆；值由方向键/标准增减动作调整。
+                ctx.request_focus(self.id.clone());
+                EventResult::Handled
+            }
+            UiEvent::Action { name, args } if name == "step" => {
+                let dir = match args.get("delta") {
+                    Some(value) => {
+                        let Some(delta) = value.as_f64().filter(|delta| delta.is_finite()) else {
+                            return EventResult::Ignored;
+                        };
+                        delta as f32
+                    }
+                    None => 1.0,
+                };
+                ctx.request_focus(self.id.clone());
+                if self.nudge(dir, false) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -384,7 +410,12 @@ impl Widget for Slider {
             // 不再把内部 id 拼进名字（见 `Switch::label` 的说明）。
             .label(self.label.clone())
             .value(format!("{:.2}", self.value))
+            .orientation(Axis::Horizontal)
+            .action("click")
             .action_spec("set_value", y901_ui::InputKind::Number)
+            // AccessKit 的 Increment/Decrement 回派成 `step(delta=±1)`；
+            // `value_step` 告诉读屏器"一步"实际是多少。
+            .action_spec_named("step", y901_ui::InputKind::Number, "delta")
             .prop("value", format!("{:.2}", self.value))
             // 滑杆的 value 是 0..=1 的比例，范围固定；步进必须与键盘/滚轮同源。
             .value_range(0.0, 1.0)
@@ -511,6 +542,7 @@ mod tests {
         };
 
         assert_eq!(sl.event(&mut ctx, &event), EventResult::Redraw);
+        assert_eq!(ctx.focus_request.as_deref(), Some("s"));
         assert!((sl.value() - 0.75).abs() < 1e-6);
     }
 
@@ -544,7 +576,98 @@ mod tests {
 
         assert_eq!(sl.event(&mut ctx, &missing), EventResult::Ignored);
         assert_eq!(sl.event(&mut ctx, &wrong_type), EventResult::Ignored);
+        assert!(ctx.focus_request.is_none());
         assert!((sl.value() - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a11y_set_value_rejects_non_finite_numbers() {
+        let mut sl = Slider::new("s", 0.4);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let event = UiEvent::Action {
+                name: "set_value".to_string(),
+                args: y901_ui::json::Json::obj().set("value", value),
+            };
+            assert_eq!(
+                sl.event(&mut ctx, &event),
+                EventResult::Ignored,
+                "非有限值不能改变滑杆"
+            );
+            assert!((sl.value() - 0.4).abs() < 1e-6);
+        }
+        assert!(ctx.focus_request.is_none());
+    }
+
+    #[test]
+    fn a11y_step_moves_by_declared_step_and_clamps() {
+        let mut sl = Slider::new("s", 0.5).step(0.1);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        let increment = UiEvent::Action {
+            name: "step".to_string(),
+            args: y901_ui::json::Json::obj().set("delta", 1.0),
+        };
+        let decrement = UiEvent::Action {
+            name: "step".to_string(),
+            args: y901_ui::json::Json::obj().set("delta", -1.0),
+        };
+
+        assert_eq!(sl.event(&mut ctx, &increment), EventResult::Redraw);
+        assert_eq!(ctx.focus_request.as_deref(), Some("s"));
+        assert!((sl.value() - 0.6).abs() < 1e-6);
+        assert_eq!(sl.event(&mut ctx, &decrement), EventResult::Redraw);
+        assert!((sl.value() - 0.5).abs() < 1e-6);
+
+        sl.set_value(1.0);
+        assert_eq!(
+            sl.event(&mut ctx, &increment),
+            EventResult::Handled,
+            "到顶后仍消费动作，但不再变化"
+        );
+        assert_eq!(sl.value(), 1.0);
+    }
+
+    #[test]
+    fn a11y_step_rejects_invalid_deltas() {
+        let mut sl = Slider::new("s", 0.4).step(0.1);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+
+        for args in [
+            y901_ui::json::Json::obj().set("delta", f64::NAN),
+            y901_ui::json::Json::obj().set("delta", f64::INFINITY),
+            y901_ui::json::Json::obj().set("delta", "one"),
+        ] {
+            assert_eq!(
+                sl.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "step".to_string(),
+                        args,
+                    }
+                ),
+                EventResult::Ignored,
+                "非法 delta 必须被拒绝"
+            );
+            assert!((sl.value() - 0.4).abs() < 1e-6);
+        }
+        assert!(ctx.focus_request.is_none());
+    }
+
+    #[test]
+    fn click_action_focuses_the_slider() {
+        use y901_ui::{Json, UiTree};
+
+        let mut tree = UiTree::new(Box::new(Slider::new("volume", 0.4)));
+        let metrics = soft();
+        tree.layout(Size::new(200.0, 40.0), &metrics);
+
+        let click = UiEvent::Action {
+            name: "click".to_string(),
+            args: Json::Null,
+        };
+        assert_eq!(tree.dispatch_to("volume", &click), EventResult::Handled);
+        assert_eq!(tree.focus(), Some("volume"));
     }
 
     #[test]
@@ -721,6 +844,15 @@ mod tests {
     #[test]
     fn default_step_and_semantics_stay_in_sync() {
         let sl = Slider::new("s", 0.5);
+        assert_eq!(
+            sl.semantics().orientation,
+            Some(Axis::Horizontal),
+            "水平滑杆必须导出方向"
+        );
+        assert!(
+            sl.semantics().actions.iter().any(|a| a.name == "click"),
+            "默认激活需要一个聚焦动作"
+        );
         let step = sl.semantics().value_step.expect("value_step");
         assert!((step - 0.01).abs() < 1e-6);
 

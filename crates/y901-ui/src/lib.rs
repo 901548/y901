@@ -85,7 +85,7 @@ pub use signal::{Invalidation, Signal};
 pub use text::TextBuffer;
 pub use text_bidi::{
     clip_line_runs, direction_for_level, shape_line_runs, shape_line_runs_with_caret_stops,
-    BidiParagraph,
+    shape_line_runs_with_visual_stops, BidiParagraph,
 };
 pub use text_layout::{
     CaretRect, CellGridEngine, LaidOutText, LineBox, LineHeight, TextLayoutCache, TextLayoutEngine,
@@ -99,10 +99,11 @@ pub use tree::{
     UiTree, DEBUG_INSPECT_MAX_NODES,
 };
 pub use widget::MountCtx;
+pub use widget::VisualCaretStop;
 pub use widget::{
     ink_margin_for, ActionSpec, Align, Axis, Axis2, Constraints, Cursor, Dimension, EventCtx,
-    FlexItem, InputKind, Justify, LiveRegion, RenderCtx, Role, Semantics, ShapedLineLayout,
-    ShapedLineMetrics, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun, Widget,
-    AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW, GRADIENT_STEPS,
+    FlexItem, InputKind, Justify, LiveRegion, PopupKind, RenderCtx, Role, Semantics,
+    ShapedLineLayout, ShapedLineMetrics, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun,
+    Widget, AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW, GRADIENT_STEPS,
 };
 pub use wrap::{is_paragraph_separator, logical_line_count, paragraph_ranges, wrap, WrappedLine};

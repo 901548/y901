@@ -147,6 +147,7 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "text" => "text",
         "button" => "button",
         "text_input" => "textbox",
+        "number_input" => "spinbutton",
         "list" => "list",
         "list_item" => "listitem",
         "listbox" => "listbox",
@@ -155,10 +156,12 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "menu" => "menu",
         "menu_bar" => "menubar",
         "menu_item" => "menuitem",
+        "splitter" => "separator",
         "table" => "table",
         "grid" => "grid",
         "row" => "row",
         "cell" => "cell",
+        "grid_cell" => "gridcell",
         "column_header" => "columnheader",
         "tree" => "tree",
         "tree_item" => "treeitem",
@@ -168,16 +171,30 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "checkbox" => "checkbox",
         "switch" => "switch",
         "radio" => "radio",
+        "radio_group" => "radiogroup",
         "slider" => "slider",
         "progress" => "progressbar",
         "combobox" => "combobox",
         "image" => "img",
         "alert" => "alert",
+        "tooltip" => "tooltip",
         "form_field" | "group" => "group",
         "status" => "status",
         // 未知角色落到 "generic"：ARIA 里没有 "unknown"，generic 是最保守的选择。
         _ => "generic",
     }
+}
+
+/// 语义是否声明了多行文本编辑。
+///
+/// `TextArea` 在 `prop("multiline", "true")` 与 `state("multiline", true)`
+/// 两个位置都写过历史数据；AccessKit 与 ARIA 两条出口必须用同一判定，
+/// 否则同一控件在 Windows 与 Web 会被读成不同角色。
+pub(crate) fn semantics_multiline(sem: &Semantics) -> bool {
+    sem.props
+        .iter()
+        .any(|(name, value)| name == "multiline" && value == "true")
+        || matches!(sem.state.get("multiline"), Some(Json::Bool(true)))
 }
 
 /// 从语义状态生成动作参数表；没有任何可安全发布的参数时返回 `None`。
@@ -239,8 +256,10 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     }
     // `aria-valuetext` 只允许用在范围型角色上。普通 textbox 的值来自文本内容；
     // 其它角色（button / tabpanel …）的 value 不是 ARIA 值，硬塞会被浏览器忽略。
-    if matches!(role, "slider" | "spinbutton" | "progressbar" | "scrollbar")
-        && !sem.value.is_empty()
+    if matches!(
+        role,
+        "slider" | "spinbutton" | "progressbar" | "scrollbar" | "separator"
+    ) && !sem.value.is_empty()
     {
         if sem.sensitive {
             // `aria-valuenow` 会暴露原数值；敏感节点只留一个可理解的占位。
@@ -274,16 +293,14 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     // 注意：这里只描述控件语义，不把镜像节点变成可聚焦/可编辑 DOM；也不改变
     // 焦点归属。可编辑镜像的完整设计见
     // `docs/design/web-editable-a11y-mirror.md`。
-    if role == "textbox" {
+    if role == "textbox" || role == "spinbutton" {
         out.push((
             "aria-readonly".into(),
             if sem.disabled { "true" } else { "false" }.into(),
         ));
-        let multiline = sem
-            .props
-            .iter()
-            .any(|(name, value)| name == "multiline" && value == "true")
-            || matches!(sem.state.get("multiline"), Some(Json::Bool(true)));
+    }
+    if role == "textbox" {
+        let multiline = semantics_multiline(sem);
         out.push((
             "aria-multiline".into(),
             if multiline { "true" } else { "false" }.into(),
@@ -304,6 +321,9 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     if let Some(expanded) = sem.expanded {
         out.push(("aria-expanded".into(), expanded.to_string()));
     }
+    if let Some(kind) = sem.has_popup {
+        out.push(("aria-haspopup".into(), kind.as_str().into()));
+    }
     if let Some(selected) = sem.selected {
         out.push(("aria-selected".into(), selected.to_string()));
     }
@@ -318,6 +338,18 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     if let Some((min, max)) = sem.value_range {
         out.push(("aria-valuemin".into(), min.to_string()));
         out.push(("aria-valuemax".into(), max.to_string()));
+    }
+    if matches!(role, "separator" | "slider" | "scrollbar") {
+        if let Some(axis) = sem.orientation {
+            out.push((
+                "aria-orientation".into(),
+                match axis {
+                    y901_ui::Axis::Horizontal => "horizontal",
+                    y901_ui::Axis::Vertical => "vertical",
+                }
+                .into(),
+            ));
+        }
     }
     if role == "columnheader" {
         if let Some(direction) = normalized_sort_direction(sem) {
@@ -428,6 +460,9 @@ fn to_aria_tree_with_ids(root: &NodeInfo, ids: &HashSet<String>) -> Option<AriaN
             attrs.push(("aria-describedby".into(), value));
         }
     }
+    if let Some(value) = resolve_refs(&root.semantics.controls, ids) {
+        attrs.push(("aria-controls".into(), value));
+    }
     if root.focused {
         // DOM 的焦点用属性标记；真正的 element.focus() 由后端决定（见平台说明）。
         attrs.push(("data-y901-focused".into(), "true".into()));
@@ -505,7 +540,7 @@ pub fn tree_fingerprint(node: &AriaNode) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_ui::{InputKind, Json, Rect, Role, Semantics};
+    use y901_ui::{Axis, InputKind, Json, PopupKind, Rect, Role, Semantics};
 
     fn node(id: &str, role: &'static str) -> NodeInfo {
         NodeInfo {
@@ -523,6 +558,7 @@ mod tests {
     fn roles_map_to_aria_names() {
         assert_eq!(aria_role(Role("button")), "button");
         assert_eq!(aria_role(Role("text_input")), "textbox");
+        assert_eq!(aria_role(Role::NUMBER_INPUT), "spinbutton");
         assert_eq!(aria_role(Role("window")), "application");
         assert_eq!(aria_role(Role("dialog")), "dialog");
         assert_eq!(aria_role(Role("alert")), "alert");
@@ -531,10 +567,14 @@ mod tests {
         assert_eq!(aria_role(Role("listbox")), "listbox");
         assert_eq!(aria_role(Role("option")), "option");
         assert_eq!(aria_role(Role("grid")), "grid");
+        assert_eq!(aria_role(Role::GRID_CELL), "gridcell");
         assert_eq!(aria_role(Role("column_header")), "columnheader");
+        assert_eq!(aria_role(Role::RADIO_GROUP), "radiogroup");
+        assert_eq!(aria_role(Role::TOOLTIP), "tooltip");
         assert_eq!(aria_role(Role::FORM_FIELD), "group");
         assert_eq!(aria_role(Role::GROUP), "group");
         assert_eq!(aria_role(Role::STATUS), "status");
+        assert_eq!(aria_role(Role::SPLITTER), "separator");
     }
 
     #[test]
@@ -584,6 +624,25 @@ mod tests {
         assert_eq!(a.attr("aria-selected"), Some("true"));
         assert_eq!(a.attr("aria-level"), Some("2"));
         assert_eq!(a.attr("aria-live"), Some("polite"));
+    }
+
+    #[test]
+    fn popup_kind_and_controls_map_to_aria_relationships() {
+        let mut root = node("due", "combobox");
+        root.semantics = root
+            .semantics
+            .has_popup(PopupKind::Grid)
+            .controls("due-calendar")
+            .controls("missing");
+        root.children.push(node("due-calendar", "grid"));
+
+        let a = to_aria_tree(&root).expect("tree");
+        assert_eq!(a.attr("aria-haspopup"), Some("grid"));
+        assert_eq!(
+            a.attr("aria-controls"),
+            Some("y901-a11y-due-calendar"),
+            "只保留同一棵已暴露树里真实存在的控制目标"
+        );
     }
 
     #[test]
@@ -956,13 +1015,76 @@ mod tests {
     #[test]
     fn numeric_range_is_exported() {
         let mut n = node("s", "slider");
-        n.semantics = n.semantics.value("0.5").value_range(0.0, 1.0);
+        n.semantics = n
+            .semantics
+            .value("0.5")
+            .value_range(0.0, 1.0)
+            .orientation(Axis::Horizontal);
         let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-orientation"), Some("horizontal"));
         assert_eq!(a.attr("aria-valuemin"), Some("0"));
         assert_eq!(a.attr("aria-valuemax"), Some("1"));
         assert_eq!(a.attr("aria-valuenow"), Some("0.5"));
         assert_eq!(a.attr("aria-valuetext"), Some("0.5"));
         assert_eq!(a.text, "");
+    }
+
+    #[test]
+    fn splitter_mirrors_as_separator_with_orientation_and_numeric_value() {
+        let mut n = node("dock#split-left", "splitter");
+        n.semantics = n
+            .semantics
+            .label("左侧分隔条")
+            .value("200")
+            .value_range(80.0, 518.0)
+            .value_step(16.0)
+            .orientation(Axis::Vertical)
+            .action("click")
+            .action_spec_named("step", InputKind::Number, "delta")
+            .action_spec_named("set_value", InputKind::Number, "value");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.role, "separator");
+        assert_eq!(a.attr("aria-label"), Some("左侧分隔条"));
+        assert_eq!(a.attr("aria-orientation"), Some("vertical"));
+        assert_eq!(a.attr("aria-valuemin"), Some("80"));
+        assert_eq!(a.attr("aria-valuemax"), Some("518"));
+        assert_eq!(a.attr("aria-valuenow"), Some("200"));
+        assert_eq!(a.attr("aria-valuetext"), Some("200"));
+        assert_eq!(a.text, "");
+        let actions = a.attr(ACTIONS_ATTR).unwrap_or_default();
+        for expected in ["click", "step", "set_value"] {
+            assert!(
+                actions
+                    .split_ascii_whitespace()
+                    .any(|name| name == expected),
+                "分隔条必须声明 {expected}，实际：{actions}"
+            );
+        }
+
+        let mut bottom = node("dock#split-bottom", "splitter");
+        bottom.semantics = bottom.semantics.orientation(Axis::Horizontal);
+        let a = to_aria_tree(&bottom).expect("tree");
+        assert_eq!(a.attr("aria-orientation"), Some("horizontal"));
+    }
+
+    #[test]
+    fn number_input_mirrors_as_spinbutton_with_range() {
+        let mut n = node("count", "number_input");
+        n.semantics = n
+            .semantics
+            .label("重试次数")
+            .value("3")
+            .value_range(1.0, 9.0);
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.role, "spinbutton");
+        assert_eq!(a.attr("aria-label"), Some("重试次数"));
+        assert_eq!(a.attr("aria-valuemin"), Some("1"));
+        assert_eq!(a.attr("aria-valuemax"), Some("9"));
+        assert_eq!(a.attr("aria-valuenow"), Some("3"));
+        assert_eq!(a.attr("aria-valuetext"), Some("3"));
+        assert_eq!(a.attr("aria-readonly"), Some("false"));
+        assert_eq!(a.attr("aria-multiline"), None);
+        assert_eq!(a.text, "", "spinbutton 的值走 aria-value*，不是文本内容");
     }
 
     #[test]
@@ -1059,11 +1181,13 @@ mod tests {
         root.semantics = root
             .semantics
             .labelled_by("missing-label")
-            .described_by("missing-description");
+            .described_by("missing-description")
+            .controls("missing-control");
         let a = to_aria_tree(&root).expect("tree");
         assert_eq!(a.attr("aria-activedescendant"), None);
         assert_eq!(a.attr("aria-labelledby"), None);
         assert_eq!(a.attr("aria-describedby"), None);
+        assert_eq!(a.attr("aria-controls"), None);
     }
 
     #[test]

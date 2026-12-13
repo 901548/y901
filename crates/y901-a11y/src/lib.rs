@@ -42,16 +42,16 @@ pub mod platform;
 /// 也就不会出现"两个 accesskit 版本"的版本分裂。
 pub use accesskit;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Node, NodeId, Role, SortDirection, Toggled, TreeInfo,
-    TreeUpdate,
+    Action, ActionData, ActionRequest, HasPopup, Node, NodeId, Role, SortDirection, Toggled,
+    TreeInfo, TreeUpdate,
 };
 use aria::SENSITIVE_VALUE_PLACEHOLDER;
 pub use aria::{aria_role, to_aria_tree, AriaNode};
 pub use platform::{NodeIdMap, PlatformBridge};
-use y901_ui::{LiveRegion, NodeInfo, Semantics, UiEvent, UiTree};
+use y901_ui::{LiveRegion, NodeInfo, PopupKind, Semantics, UiEvent, UiTree};
 
 /// AccessKit 动作回派给 Y901 后的处理方式。
 ///
@@ -87,6 +87,8 @@ pub fn route_action(action: Action, data: Option<&ActionData>) -> Option<A11yDis
         Action::Expand => action_event("expand", y901_ui::json::Json::obj()),
         Action::ScrollUp => action_event("scroll_up", y901_ui::json::Json::obj()),
         Action::ScrollDown => action_event("scroll_down", y901_ui::json::Json::obj()),
+        Action::Increment => action_event("step", y901_ui::json::Json::obj().set("delta", 1.0)),
+        Action::Decrement => action_event("step", y901_ui::json::Json::obj().set("delta", -1.0)),
         Action::SetValue => match data {
             Some(ActionData::Value(value)) => action_event(
                 "set_text",
@@ -135,7 +137,23 @@ pub fn dispatch_action_request(
         return A11yActionOutcome::NodeGone;
     };
 
-    match route_action(request.action, request.data.as_ref()) {
+    // 虚拟节点（表格行/菜单项/下拉选项…）必须保留 `click`：它们的父容器
+    // 会把 click 翻译成带 index 的 `select` / `select_row` / `open`。只有
+    // 真实控件才用本帧记录的默认激活动作替代 AccessKit 的泛化 Click。
+    let dispatch = if request.action == Action::Click && focus_target == y901_id {
+        map.primary_action_of(y901_id)
+            .map(|name| {
+                A11yDispatch::Event(UiEvent::Action {
+                    name: name.to_string(),
+                    args: y901_ui::json::Json::obj(),
+                })
+            })
+            .or_else(|| route_action(request.action, request.data.as_ref()))
+    } else {
+        route_action(request.action, request.data.as_ref())
+    };
+
+    match dispatch {
         Some(A11yDispatch::Focus) => match tree.set_focus(Some(focus_target)) {
             Ok(()) => A11yActionOutcome::Applied,
             Err(y901_ui::FocusError::NotFound) => A11yActionOutcome::NodeGone,
@@ -275,6 +293,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "text" => Role::Label,
         "button" => Role::Button,
         "text_input" => Role::TextInput,
+        "number_input" => Role::SpinButton,
         "list" => Role::List,
         "list_item" => Role::ListItem,
         "listbox" => Role::ListBox,
@@ -288,6 +307,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "grid" => Role::Grid,
         "row" => Role::Row,
         "cell" => Role::Cell,
+        "grid_cell" => Role::GridCell,
         "column_header" => Role::ColumnHeader,
         "tree" => Role::Tree,
         "tree_item" => Role::TreeItem,
@@ -312,6 +332,28 @@ pub fn map_role(role: y901_ui::Role) -> Role {
     }
 }
 
+/// 结合语义细化 AccessKit 角色。
+///
+/// 公开的 [`y901_ui::Role`] 保持稳定（主题、查询、三端按键闸门都依赖它），
+/// 但同一个 `text_input` 在 AccessKit 里应区分三种语义：
+/// - 普通单行 → [`Role::TextInput`]；
+/// - 多行（`TextArea`）→ [`Role::MultilineTextInput`]；
+/// - 敏感内容（密码框）→ [`Role::PasswordInput`]。
+///
+/// 敏感优先：密码多行框首先必须让读屏器/自动化知道"这是受保护字段"，
+/// 不能为了多行提示而退化成普通多行文本框。
+fn accesskit_role(role: y901_ui::Role, sem: &Semantics) -> Role {
+    if role == y901_ui::Role::TEXT_INPUT {
+        if sem.sensitive {
+            return Role::PasswordInput;
+        }
+        if aria::semantics_multiline(sem) {
+            return Role::MultilineTextInput;
+        }
+    }
+    map_role(role)
+}
+
 /// 把 [`Semantics`] 里的动作名翻译成 AccessKit 动作。
 ///
 /// 只映射**有明确对应**的那几个：`click` / `toggle` / `set` / `select*` /
@@ -330,6 +372,14 @@ fn map_actions(sem: &Semantics, node: &mut Node) {
             }
             "scroll_up" | "scroll_up_by_page" => Some(Action::ScrollUp),
             "scroll_down" | "scroll_down_by_page" => Some(Action::ScrollDown),
+            // 数值控件的 `step(delta)` 同时对应 UIA/AT-SPI 的一步增减。
+            // 声明了 step 却不导出 Increment/Decrement，读屏器就只剩
+            // "直接设值"一条路，无法用标准增减按钮/手势操作。
+            "step" => {
+                node.add_action(Action::Increment);
+                node.add_action(Action::Decrement);
+                None
+            }
             "expand" => Some(Action::Expand),
             "collapse" => Some(Action::Collapse),
             _ => None,
@@ -348,6 +398,15 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     if let Some(expanded) = sem.expanded {
         node.set_expanded(expanded);
     }
+    if let Some(kind) = sem.has_popup {
+        node.set_has_popup(match kind {
+            PopupKind::Menu => HasPopup::Menu,
+            PopupKind::Listbox => HasPopup::Listbox,
+            PopupKind::Tree => HasPopup::Tree,
+            PopupKind::Grid => HasPopup::Grid,
+            PopupKind::Dialog => HasPopup::Dialog,
+        });
+    }
     if let Some(selected) = sem.selected {
         node.set_selected(selected);
     }
@@ -360,6 +419,12 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     }
     if let Some(step) = sem.value_step {
         node.set_numeric_value_step(step);
+    }
+    if let Some(axis) = sem.orientation {
+        node.set_orientation(match axis {
+            y901_ui::Axis::Horizontal => accesskit::Orientation::Horizontal,
+            y901_ui::Axis::Vertical => accesskit::Orientation::Vertical,
+        });
     }
     if let Some(direction) = aria::normalized_sort_direction(sem) {
         match direction {
@@ -395,6 +460,7 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
         Role::TextInput
             | Role::MultilineTextInput
             | Role::PasswordInput
+            | Role::SpinButton
             | Role::ComboBox
             | Role::EditableComboBox
     );
@@ -408,8 +474,15 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
             }
         } else {
             if !sem.value.is_empty() {
-                if let Ok(numeric) = sem.value.trim().parse::<f64>() {
-                    node.set_numeric_value(numeric);
+                // 只有声明了范围的角色才导出 numeric_value。AccessKit 的
+                // Windows 适配器一见 numeric_value 就暴露 RangeValuePattern，
+                // 而缺失 min/max 时它会退化为 0/0；无 `.range()` 的 NumberInput
+                // 因此会变成"value=42, min=0, max=0"。这种无界数值控件保留
+                // 文本 ValuePattern，不伪造范围。
+                if sem.value_range.is_some() {
+                    if let Ok(numeric) = sem.value.trim().parse::<f64>() {
+                        node.set_numeric_value(numeric);
+                    }
                 }
             }
             node.set_value(sem.value.clone());
@@ -480,15 +553,38 @@ impl IdAllocator {
 /// 预分配：给每个**已暴露**节点分配稳定的 `NodeId`（前序遍历，顺序确定）。
 ///
 /// 跳过规则与 [`convert`] 一致（`exposed_to_ai == false` 整棵子树跳过）。
-fn collect_ids(info: &NodeInfo, alloc: &mut IdAllocator, out: &mut HashMap<String, NodeId>) {
+fn collect_ids(
+    info: &NodeInfo,
+    alloc: &mut IdAllocator,
+    out: &mut HashMap<String, NodeId>,
+    primary_actions: &mut HashMap<String, String>,
+) {
     if !info.semantics.exposed_to_ai {
         return;
     }
     let id = alloc.allocate(&info.id);
     out.insert(info.id.clone(), id);
-    for child in &info.children {
-        collect_ids(child, alloc, out);
+    if let Some(action) = primary_action_for(&info.semantics) {
+        primary_actions.insert(info.id.clone(), action.to_string());
     }
+    for child in &info.children {
+        collect_ids(child, alloc, out, primary_actions);
+    }
+}
+
+/// 默认激活（AccessKit `Click`）应回派成哪个 Y901 动作。
+///
+/// 只选**无参数**动作：AccessKit 的 Click 不携带数据，带 index 的
+/// `select` / `select_row` 必须留给虚拟子节点由父容器翻译。
+fn primary_action_for(sem: &Semantics) -> Option<&'static str> {
+    const CANDIDATES: &[&str] = &[
+        "click", "toggle", "dismiss", "close", "open", "action", "retry", "select",
+    ];
+    CANDIDATES.iter().copied().find(|candidate| {
+        sem.actions
+            .iter()
+            .any(|spec| spec.name == *candidate && spec.input == y901_ui::InputKind::None)
+    })
 }
 
 /// 递归把一个节点（含子树）转成 AccessKit 的 `(NodeId, Node)` 列表。
@@ -514,8 +610,8 @@ fn convert(
         .get(&info.id)
         .expect("预分配阶段应为每个已暴露节点分配 id");
 
-    let mut node = Node::new(map_role(info.role));
     let sem = &info.semantics;
+    let mut node = Node::new(accesskit_role(info.role, sem));
     if !sem.label.is_empty() {
         node.set_label(sem.label.clone());
     }
@@ -540,6 +636,19 @@ fn convert(
         } else {
             eprintln!("[y901] 忽略悬空的 active_descendant={target}（不在本次树里）");
         }
+    }
+    let mut controlled = Vec::new();
+    let mut seen_controls = HashSet::new();
+    for target in &sem.controls {
+        let Some(id) = ids.get(target).copied() else {
+            continue;
+        };
+        if seen_controls.insert(id) {
+            controlled.push(id);
+        }
+    }
+    if !controlled.is_empty() {
+        node.set_controls(controlled);
     }
 
     // 几何：AccessKit 的 bounds 用 f64，坐标系与平台约定一致（逻辑像素）。
@@ -590,6 +699,7 @@ pub fn to_tree_update(root: NodeInfo) -> TreeUpdate {
 pub fn to_tree_update_with_map(root: NodeInfo) -> (TreeUpdate, NodeIdMap) {
     let mut out = Vec::new();
     let mut id_map = HashMap::new();
+    let mut primary_actions = HashMap::new();
     let mut alloc = IdAllocator::default();
 
     // **第一遍：预分配所有已暴露节点的 `NodeId`**（前序，顺序确定）。
@@ -597,7 +707,7 @@ pub fn to_tree_update_with_map(root: NodeInfo) -> (TreeUpdate, NodeIdMap) {
     // 为什么要两遍：`active_descendant`（ARIA 等价物）可以指向**后序**才遍历到的节点
     // （表格容器 → 自己的单元格）。一遍遍历时那个 id 还没分配，只能当"悬空"丢弃 ——
     // 实测就是这么失败的（`忽略悬空的 active_descendant=tb#r0c0`）。
-    collect_ids(&root, &mut alloc, &mut id_map);
+    collect_ids(&root, &mut alloc, &mut id_map, &mut primary_actions);
 
     // **第二遍：构造节点**，id 全部查表。
     let root_id = convert(&root, None, &id_map, &mut out);
@@ -635,7 +745,11 @@ pub fn to_tree_update_with_map(root: NodeInfo) -> (TreeUpdate, NodeIdMap) {
         tree_id: accesskit::TreeId::ROOT,
         focus: focused.unwrap_or(root_node),
     };
-    (update, id_map.into())
+    let mut node_ids: NodeIdMap = id_map.into();
+    for (id, action) in primary_actions {
+        node_ids.insert_primary_action(id, action);
+    }
+    (update, node_ids)
 }
 
 /// 找第一个持有焦点的已暴露节点。
@@ -673,12 +787,14 @@ mod tests {
     fn known_roles_map_to_accesskit_roles() {
         assert_eq!(map_role(UiRole("button")), Role::Button);
         assert_eq!(map_role(UiRole("text_input")), Role::TextInput);
+        assert_eq!(map_role(UiRole::NUMBER_INPUT), Role::SpinButton);
         assert_eq!(map_role(UiRole("list")), Role::List);
         assert_eq!(map_role(UiRole("dialog")), Role::Dialog);
         assert_eq!(map_role(UiRole("alert")), Role::Alert);
         assert_eq!(map_role(UiRole("listbox")), Role::ListBox);
         assert_eq!(map_role(UiRole("option")), Role::ListBoxOption);
         assert_eq!(map_role(UiRole("grid")), Role::Grid);
+        assert_eq!(map_role(UiRole::GRID_CELL), Role::GridCell);
         assert_eq!(map_role(UiRole("column_header")), Role::ColumnHeader);
         assert_eq!(map_role(UiRole("form_field")), Role::Group);
         assert_eq!(map_role(UiRole::GROUP), Role::Group);
@@ -700,6 +816,40 @@ mod tests {
             .map(|(_, n)| n)
             .expect("column header");
         assert_eq!(node.sort_direction(), Some(SortDirection::Descending));
+    }
+
+    #[test]
+    fn popup_and_controlled_nodes_reach_accesskit() {
+        let mut root = node("root", "window");
+        let mut combo = node("due", "combobox");
+        combo.semantics = combo
+            .semantics
+            .has_popup(PopupKind::Grid)
+            .controls("calendar")
+            .controls("missing")
+            .controls("calendar");
+        root.children.push(combo);
+        root.children.push(node("calendar", "grid"));
+
+        let update = to_tree_update(root);
+        let calendar_id = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Grid)
+            .map(|(id, _)| *id)
+            .expect("calendar grid");
+        let combo = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::ComboBox)
+            .map(|(_, n)| n)
+            .expect("combobox");
+        assert_eq!(combo.has_popup(), Some(HasPopup::Grid));
+        assert_eq!(
+            combo.controls(),
+            &[calendar_id],
+            "只保留真实存在且去重后的控制目标"
+        );
     }
 
     #[test]
@@ -827,6 +977,177 @@ mod tests {
         assert_eq!(n.numeric_value_step(), Some(0.01));
     }
 
+    /// 数值框必须由读屏器按"数值调节框"播报，并携带范围/步长。
+    ///
+    /// 以前 `NumberInput::role()` 报 `text_input`，读屏器只能念成普通文本框，
+    /// 用户不知道 `↑`/`↓` 可步进。角色拆分后主题仍复用文本框色槽。
+    #[test]
+    fn number_input_maps_to_spinbutton_and_exports_numeric_value() {
+        let mut root = node("root", "window");
+        let mut input = node("count", "number_input");
+        input.semantics = input
+            .semantics
+            .exposed(true)
+            .value("42")
+            .value_range(0.0, 100.0)
+            .value_step(1.0)
+            .action_spec("set_value", y901_ui::InputKind::Number)
+            .action_spec_named("step", y901_ui::InputKind::Number, "delta");
+        root.children.push(input);
+
+        let update = to_tree_update(root);
+        let n = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::SpinButton)
+            .map(|(_, n)| n)
+            .expect("spinbutton 节点");
+        assert_eq!(n.numeric_value(), Some(42.0));
+        assert_eq!(n.min_numeric_value(), Some(0.0));
+        assert_eq!(n.max_numeric_value(), Some(100.0));
+        assert_eq!(n.numeric_value_step(), Some(1.0));
+        assert!(
+            n.supports_action(Action::SetValue),
+            "SpinButton 必须可由读屏器设置数值"
+        );
+        assert!(
+            n.supports_action(Action::Increment) && n.supports_action(Action::Decrement),
+            "声明 step 的数值框必须导出标准增减动作"
+        );
+    }
+
+    /// Dock 的虚拟分隔条必须是独立 `Splitter` 节点：读屏器要能逐条发现，
+    /// 并拿到方向、当前值、范围和步进，才能用标准增减/设值动作调整面板。
+    #[test]
+    fn splitter_maps_to_accesskit_separator_with_orientation_and_range() {
+        let mut root = node("root", "window");
+        let mut split = node("dock#split-left", "splitter");
+        split.semantics = split
+            .semantics
+            .exposed(true)
+            .label("左侧分隔条")
+            .value("200")
+            .value_range(80.0, 318.0)
+            .value_step(16.0)
+            .orientation(y901_ui::Axis::Vertical)
+            .action("click")
+            .action_spec_named("step", y901_ui::InputKind::Number, "delta")
+            .action_spec_named("set_value", y901_ui::InputKind::Number, "value");
+        root.children.push(split);
+
+        let update = to_tree_update(root);
+        let n = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Splitter)
+            .map(|(_, n)| n)
+            .expect("splitter 节点");
+        assert_eq!(
+            n.orientation(),
+            Some(accesskit::Orientation::Vertical),
+            "左右分隔条必须报垂直方向"
+        );
+        assert_eq!(n.numeric_value(), Some(200.0));
+        assert_eq!(n.min_numeric_value(), Some(80.0));
+        assert_eq!(n.max_numeric_value(), Some(318.0));
+        assert_eq!(n.numeric_value_step(), Some(16.0));
+        assert!(n.supports_action(Action::Click));
+        assert!(
+            n.supports_action(Action::Increment) && n.supports_action(Action::Decrement),
+            "声明 step 的分隔条必须导出标准增减动作"
+        );
+        assert!(
+            n.supports_action(Action::SetValue),
+            "声明 set_value 的分隔条必须可由读屏器直接设值"
+        );
+    }
+
+    /// 无 `.range()` 的数值框不能伪装成 RangeValue，否则 UIA 会报 min=0/max=0。
+    #[test]
+    fn unbounded_number_input_keeps_text_value_without_fake_range() {
+        let mut root = node("root", "window");
+        let mut input = node("count", "number_input");
+        input.semantics = input.semantics.exposed(true).value("42").value_step(1.0);
+        root.children.push(input);
+
+        let update = to_tree_update(root);
+        let n = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::SpinButton)
+            .map(|(_, n)| n)
+            .expect("spinbutton 节点");
+        assert_eq!(n.value(), Some("42"));
+        assert_eq!(
+            n.numeric_value(),
+            None,
+            "无界数值框不得暴露伪造的 0..0 范围"
+        );
+        assert_eq!(n.min_numeric_value(), None);
+        assert_eq!(n.max_numeric_value(), None);
+    }
+
+    /// 同一个 `text_input` 角色要按语义细化成多行文本框或密码框。
+    #[test]
+    fn text_input_role_is_refined_by_multiline_and_sensitive_semantics() {
+        let mut root = node("root", "window");
+
+        let mut plain = node("plain", "text_input");
+        plain.semantics = plain.semantics.label("plain").value("hello");
+        root.children.push(plain);
+
+        let mut multiline = node("body", "text_input");
+        multiline.semantics = multiline
+            .semantics
+            .label("body")
+            .value("line 1\nline 2")
+            .prop("multiline", "true");
+        root.children.push(multiline);
+
+        let mut password = node("password", "text_input");
+        password.semantics = password
+            .semantics
+            .label("password")
+            .value("hunter2")
+            .sensitive(true);
+        root.children.push(password);
+
+        let mut secret_multiline = node("secret-body", "text_input");
+        secret_multiline.semantics = secret_multiline
+            .semantics
+            .label("secret-body")
+            .value("secret\nbody")
+            .prop("multiline", "true")
+            .sensitive(true);
+        root.children.push(secret_multiline);
+
+        let update = to_tree_update(root);
+        let node_by_label = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .map(|(_, n)| n)
+        };
+        let plain = node_by_label("plain").expect("plain input");
+        assert_eq!(plain.role(), Role::TextInput);
+        assert_eq!(plain.value(), Some("hello"));
+
+        let multiline = node_by_label("body").expect("multiline input");
+        assert_eq!(multiline.role(), Role::MultilineTextInput);
+
+        let password = node_by_label("password").expect("password input");
+        assert_eq!(password.role(), Role::PasswordInput);
+        assert_eq!(password.value(), Some(SENSITIVE_VALUE_PLACEHOLDER));
+
+        let secret_multiline = node_by_label("secret-body").expect("secret multiline input");
+        assert_eq!(
+            secret_multiline.role(),
+            Role::PasswordInput,
+            "敏感优先：密码多行框首先要按受保护字段处理"
+        );
+    }
+
     #[test]
     fn live_region_is_exported() {
         let mut root = node("root", "window");
@@ -893,6 +1214,20 @@ mod tests {
             Some(A11yDispatch::Event(UiEvent::Action {
                 name: "scroll_down".to_string(),
                 args: y901_ui::json::Json::obj(),
+            }))
+        );
+        assert_eq!(
+            route_action(Action::Increment, None),
+            Some(A11yDispatch::Event(UiEvent::Action {
+                name: "step".to_string(),
+                args: y901_ui::json::Json::obj().set("delta", 1.0),
+            }))
+        );
+        assert_eq!(
+            route_action(Action::Decrement, None),
+            Some(A11yDispatch::Event(UiEvent::Action {
+                name: "step".to_string(),
+                args: y901_ui::json::Json::obj().set("delta", -1.0),
             }))
         );
     }
@@ -1311,6 +1646,58 @@ mod tests {
         }
     }
 
+    /// 语义动作名不是 `click` 的真实控件（Alert、Dialog、EmptyState…）。
+    ///
+    /// AccessKit 只发 `Click`，平台层必须把它还原成控件声明的默认激活动作，
+    /// 否则控件只监听 `dismiss` 时会静默忽略读屏器的"按下"。
+    struct DismissWidget {
+        rect: Rect,
+        dismissals: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl y901_ui::Widget for DismissWidget {
+        fn id(&self) -> &str {
+            "dismiss"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn y901_ui::TextMetrics,
+            constraints: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            constraints.constrain(y901_ui::Size::new(10.0, 10.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn y901_ui::TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut y901_ui::EventCtx, event: &UiEvent) -> y901_ui::EventResult {
+            if matches!(event, UiEvent::Action { name, .. } if name == "dismiss") {
+                self.dismissals.set(self.dismissals.get() + 1);
+                y901_ui::EventResult::Handled
+            } else {
+                y901_ui::EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn y901_ui::RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().exposed(true).action("dismiss")
+        }
+    }
+
     #[test]
     fn action_request_uses_recent_map_and_drops_deleted_nodes() {
         let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -1345,6 +1732,134 @@ mod tests {
             A11yActionOutcome::NodeGone
         );
         assert_eq!(clicks.get(), 1, "已删除节点的动作不得落到当前树");
+    }
+
+    /// 真实控件的 AccessKit `Click` 必须回派成声明的主激活动作。
+    #[test]
+    fn accesskit_click_uses_the_nodes_declared_primary_action() {
+        let dismissals = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut tree = UiTree::new(Box::new(DismissWidget {
+            rect: Rect::ZERO,
+            dismissals: std::rc::Rc::clone(&dismissals),
+        }));
+        let (_, map) = to_tree_update_with_map(tree.snapshot());
+        assert_eq!(map.primary_action_of("dismiss"), Some("dismiss"));
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: map.accesskit_of("dismiss").unwrap(),
+            data: None,
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Applied
+        );
+        assert_eq!(dismissals.get(), 1);
+    }
+
+    /// 合成节点即使声明了候选动作，也不得被主激活动作改写。
+    ///
+    /// 表格行、菜单标题等虚拟节点依赖父容器把 `click` 翻译成带 index 的
+    /// `select_row` / `open`；平台层若先改成 `dismiss` 就会丢参数或投错动作。
+    struct VirtualDismissWidget {
+        rect: Rect,
+        activations: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl y901_ui::Widget for VirtualDismissWidget {
+        fn id(&self) -> &str {
+            "virt"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn y901_ui::TextMetrics,
+            constraints: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            constraints.constrain(y901_ui::Size::new(10.0, 10.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn y901_ui::TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut y901_ui::EventCtx, event: &UiEvent) -> y901_ui::EventResult {
+            if matches!(event, UiEvent::Action { name, .. } if name == "virtual_activated") {
+                self.activations.set(self.activations.get() + 1);
+                y901_ui::EventResult::Handled
+            } else {
+                y901_ui::EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn y901_ui::RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().exposed(true)
+        }
+
+        fn a11y_virtual_children(&self) -> Vec<NodeInfo> {
+            vec![NodeInfo {
+                id: "virt#row0".to_string(),
+                role: UiRole("list_item"),
+                rect: self.rect,
+                focused: false,
+                semantics: Semantics::default()
+                    .exposed(true)
+                    .label("row")
+                    .action("dismiss"),
+                active_descendant: None,
+                children: Vec::new(),
+            }]
+        }
+
+        fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+            (target == "virt#row0").then(|| self.id().to_string())
+        }
+
+        fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+            if target == "virt#row0"
+                && matches!(event, UiEvent::Action { name, .. } if name == "click")
+            {
+                Some(UiEvent::Action {
+                    name: "virtual_activated".to_string(),
+                    args: y901_ui::json::Json::obj(),
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_nodes_keep_generic_click_for_parent_translation() {
+        let activations = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut tree = UiTree::new(Box::new(VirtualDismissWidget {
+            rect: Rect::ZERO,
+            activations: std::rc::Rc::clone(&activations),
+        }));
+        let (_, map) = to_tree_update_with_map(tree.snapshot());
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: map.accesskit_of("virt#row0").unwrap(),
+            data: None,
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Applied
+        );
+        assert_eq!(activations.get(), 1, "虚拟节点必须保留 click，由父控件翻译");
     }
 
     #[test]

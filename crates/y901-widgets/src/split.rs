@@ -13,6 +13,7 @@ use y901_ui::{
 /// 分隔条命中宽度（视觉 1px，热区 ±HIT_SLOP）。
 const DIVIDER: f32 = 1.0;
 const HIT_SLOP: f32 = 4.0;
+const RATIO_STEP: f64 = 0.02;
 
 /// 两栏分隔容器：可拖动分隔条，两侧各有最小尺寸。
 pub struct SplitView {
@@ -127,6 +128,14 @@ impl SplitView {
         match self.axis {
             Axis::Horizontal => self.rect.w,
             Axis::Vertical => self.rect.h,
+        }
+    }
+
+    /// 分隔条自身沿哪个方向延伸：左右分栏是竖条，上下分栏是横条。
+    fn divider_orientation(&self) -> Axis {
+        match self.axis {
+            Axis::Horizontal => Axis::Vertical,
+            Axis::Vertical => Axis::Horizontal,
         }
     }
 
@@ -350,12 +359,11 @@ impl Widget for SplitView {
                 if *modifiers == y901_ui::Modifiers::default() =>
             {
                 use y901_ui::Key;
-                let step = 0.02;
                 let target = match (self.axis, key) {
-                    (Axis::Horizontal, Key::Right) => Some(self.ratio + step),
-                    (Axis::Horizontal, Key::Left) => Some(self.ratio - step),
-                    (Axis::Vertical, Key::Down) => Some(self.ratio + step),
-                    (Axis::Vertical, Key::Up) => Some(self.ratio - step),
+                    (Axis::Horizontal, Key::Right) => Some(self.ratio + RATIO_STEP as f32),
+                    (Axis::Horizontal, Key::Left) => Some(self.ratio - RATIO_STEP as f32),
+                    (Axis::Vertical, Key::Down) => Some(self.ratio + RATIO_STEP as f32),
+                    (Axis::Vertical, Key::Up) => Some(self.ratio - RATIO_STEP as f32),
                     (_, Key::End) => Some(1.0),
                     (_, Key::Home) => Some(0.0),
                     _ => None,
@@ -369,6 +377,43 @@ impl Widget for SplitView {
                     return EventResult::Ignored;
                 }
                 EventResult::Relayout
+            }
+            UiEvent::Action { name, .. } if name == "click" => {
+                // 读屏器默认激活只负责把焦点移到分隔条；比例不变。
+                ctx.request_focus(self.id.clone());
+                EventResult::Handled
+            }
+            UiEvent::Action { name, args } if name == "set_ratio" => {
+                let Some(ratio) = args.get("ratio").and_then(y901_ui::Json::as_f64) else {
+                    return EventResult::Ignored;
+                };
+                if !ratio.is_finite() {
+                    return EventResult::Ignored;
+                }
+                ctx.request_focus(self.id.clone());
+                let before = self.ratio;
+                self.set_ratio(ratio as f32);
+                if (self.ratio - before).abs() < 1e-6 {
+                    EventResult::Ignored
+                } else {
+                    EventResult::Relayout
+                }
+            }
+            UiEvent::Action { name, args } if name == "step" => {
+                let Some(delta) = args.get("delta").and_then(y901_ui::Json::as_f64) else {
+                    return EventResult::Ignored;
+                };
+                if !delta.is_finite() {
+                    return EventResult::Ignored;
+                }
+                ctx.request_focus(self.id.clone());
+                let before = self.ratio;
+                self.set_ratio(self.ratio + delta as f32 * RATIO_STEP as f32);
+                if (self.ratio - before).abs() < 1e-6 {
+                    EventResult::Ignored
+                } else {
+                    EventResult::Relayout
+                }
             }
             UiEvent::MouseUp { .. } if self.dragging => {
                 self.dragging = false;
@@ -403,7 +448,10 @@ impl Widget for SplitView {
             .label(self.label.clone())
             .value(format!("{:.2}", self.ratio))
             .value_range(0.0, 1.0)
-            .value_step(0.02)
+            .value_step(RATIO_STEP)
+            .orientation(self.divider_orientation())
+            .action("click")
+            .action_spec_named("step", y901_ui::InputKind::Number, "delta")
             .action_spec_named("set_ratio", y901_ui::InputKind::Number, "ratio")
             .state("ratio", self.ratio)
             .state("dragging", self.dragging)

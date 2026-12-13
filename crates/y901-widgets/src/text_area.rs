@@ -23,10 +23,10 @@ use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
 use y901_ui::{
-    shape_line_runs, shape_line_runs_with_caret_stops, BidiParagraph, Color, Command, Constraints,
+    shape_line_runs, shape_line_runs_with_visual_stops, BidiParagraph, Color, Command, Constraints,
     Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key, Modifiers, Pos, Rect, RenderCtx,
     Role, Semantics, ShapedLineLayout, Size, State, TextCaret, TextDirection, TextMetrics, TextRun,
-    TextStyle, UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    TextStyle, UiEvent, VisualCaretStop, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 use crate::text_input::{
@@ -67,7 +67,7 @@ struct LineShape {
     /// 相对该可视行起点的光标停靠点。
     carets: Vec<TextCaret>,
     /// 未按逻辑偏移去重的全部视觉停靠点；bidi 左右导航使用。
-    visual_carets: Vec<TextCaret>,
+    visual_carets: Vec<VisualCaretStop>,
     /// 塑造与绘制共用的基础方向。
     direction: TextDirection,
     /// 段落级 Bidi 解析后、相对本可视行起点的视觉 run。
@@ -76,9 +76,19 @@ struct LineShape {
 
 impl LineShape {
     fn from_metrics(shape: y901_ui::ShapedLineMetrics) -> Self {
+        let mut visual_carets = shape
+            .carets
+            .iter()
+            .copied()
+            .map(|caret| VisualCaretStop {
+                caret,
+                run_index: 0,
+            })
+            .collect();
+        sort_visual_carets(&mut visual_carets);
         Self {
             width: shape.width,
-            visual_carets: shape.carets.clone(),
+            visual_carets,
             carets: shape.carets,
             direction: TextDirection::Auto,
             runs: Vec::new(),
@@ -86,9 +96,19 @@ impl LineShape {
     }
 
     fn from_full(shape: ShapedLineLayout, direction: TextDirection, runs: Vec<TextRun>) -> Self {
+        let mut visual_carets = shape
+            .carets
+            .iter()
+            .copied()
+            .map(|caret| VisualCaretStop {
+                caret,
+                run_index: 0,
+            })
+            .collect();
+        sort_visual_carets(&mut visual_carets);
         Self {
             width: shape.width,
-            visual_carets: shape.carets.clone(),
+            visual_carets,
             carets: shape.carets,
             direction,
             runs,
@@ -96,10 +116,12 @@ impl LineShape {
     }
 
     fn from_visual(shape: VisualLineShape) -> Self {
+        let mut visual_carets = shape.visual_carets;
+        sort_visual_carets(&mut visual_carets);
         Self {
             width: shape.width,
             carets: shape.carets,
-            visual_carets: shape.visual_carets,
+            visual_carets,
             direction: shape.direction,
             runs: shape.runs,
         }
@@ -125,19 +147,41 @@ impl LineShape {
     /// 命中测试必须消费**全部视觉停靠点**：run 边界上的同一逻辑字节可能
     /// 有两个 X，只看按逻辑偏移去重后的表会漏掉视觉 run 的另一侧。
     fn caret_offset(&self, x: f32) -> usize {
-        let mut best = visual_caret_stops(self)
-            .first()
-            .map_or(0, |caret| caret.offset);
-        let mut best_dist = f32::INFINITY;
-        for caret in visual_caret_stops(self) {
-            let dist = (x - caret.x).abs();
-            if dist + 0.01 < best_dist || ((dist - best_dist).abs() <= 0.01 && caret.offset < best)
-            {
-                best = caret.offset;
-                best_dist = dist;
+        let Some(first) = visual_caret_stops(self).first() else {
+            return 0;
+        };
+        let mut best_dist = (x - first.caret.x).abs();
+        for stop in visual_caret_stops(self).iter().skip(1) {
+            best_dist = best_dist.min((x - stop.caret.x).abs());
+        }
+        let target_x = visual_caret_stops(self)
+            .iter()
+            .find(|stop| ((x - stop.caret.x).abs() - best_dist).abs() <= 0.01)
+            .map_or(first.caret.x, |stop| stop.caret.x);
+        let mut best: Option<VisualCaretStop> = None;
+        for stop in visual_caret_stops(self)
+            .iter()
+            .filter(|stop| ((x - stop.caret.x).abs() - best_dist).abs() <= 0.01)
+        {
+            let replace = match best {
+                None => true,
+                Some(best) if x > target_x + 0.01 => {
+                    stop.run_index > best.run_index
+                        || (stop.run_index == best.run_index
+                            && stop.caret.offset < best.caret.offset)
+                }
+                Some(best) if x < target_x - 0.01 => {
+                    stop.run_index < best.run_index
+                        || (stop.run_index == best.run_index
+                            && stop.caret.offset < best.caret.offset)
+                }
+                Some(best) => stop.caret.offset < best.caret.offset,
+            };
+            if replace {
+                best = Some(*stop);
             }
         }
-        best
+        best.map_or(0, |stop| stop.caret.offset)
     }
 }
 
@@ -157,12 +201,23 @@ fn has_visual_caret_order(shape: &LineShape) -> bool {
             .any(|pair| pair[1].x + 0.01 < pair[0].x)
 }
 
-fn visual_caret_stops(shape: &LineShape) -> &[TextCaret] {
-    if shape.visual_carets.is_empty() {
-        &shape.carets
-    } else {
-        &shape.visual_carets
-    }
+fn visual_caret_stops(shape: &LineShape) -> &[VisualCaretStop] {
+    &shape.visual_carets
+}
+
+fn sort_visual_carets(carets: &mut Vec<VisualCaretStop>) {
+    carets.sort_by(|a, b| {
+        a.caret
+            .x
+            .total_cmp(&b.caret.x)
+            .then_with(|| a.run_index.cmp(&b.run_index))
+            .then_with(|| a.caret.offset.cmp(&b.caret.offset))
+    });
+    carets.dedup_by(|a, b| {
+        a.caret.offset == b.caret.offset
+            && a.run_index == b.run_index
+            && (a.caret.x - b.caret.x).abs() <= 0.01
+    });
 }
 
 /// 行内某个逻辑偏移对应的视觉停靠点。
@@ -171,27 +226,27 @@ fn visual_stop_for_offset(
     offset: usize,
     hint_x: Option<f32>,
     left: bool,
-) -> Option<TextCaret> {
+) -> Option<VisualCaretStop> {
     let mut candidates = visual_caret_stops(shape)
         .iter()
         .copied()
-        .filter(|caret| caret.offset == offset);
+        .filter(|stop| stop.caret.offset == offset);
     let first = candidates.next()?;
-    if hint_x.is_some_and(|x| (first.x - x).abs() <= 0.01) {
+    if hint_x.is_some_and(|x| (first.caret.x - x).abs() <= 0.01) {
         return Some(first);
     }
     let mut best = first;
-    for caret in candidates {
-        if hint_x.is_some_and(|x| (caret.x - x).abs() <= 0.01) {
-            return Some(caret);
+    for stop in candidates {
+        if hint_x.is_some_and(|x| (stop.caret.x - x).abs() <= 0.01) {
+            return Some(stop);
         }
         let better = if left {
-            caret.x > best.x + 0.01
+            stop.caret.x > best.caret.x + 0.01
         } else {
-            caret.x < best.x - 0.01
+            stop.caret.x < best.caret.x - 0.01
         };
         if better {
-            best = caret;
+            best = stop;
         }
     }
     Some(best)
@@ -199,56 +254,20 @@ fn visual_stop_for_offset(
 
 /// 行内某个视觉停靠点的左/右相邻停靠点。
 fn visual_neighbor_caret(shape: &LineShape, current: TextCaret, left: bool) -> Option<TextCaret> {
-    let mut best: Option<TextCaret> = None;
-    for caret in visual_caret_stops(shape) {
-        if caret.offset == current.offset && (caret.x - current.x).abs() <= 0.01 {
-            continue;
-        }
-        let in_direction = if left {
-            caret.x < current.x - 0.01
-        } else {
-            caret.x > current.x + 0.01
-        };
-        if !in_direction {
-            continue;
-        }
-        let forward = caret.offset > current.offset;
-        let better = match best {
-            None => true,
-            Some(best) if left => {
-                if caret.x > best.x + 0.01 {
-                    true
-                } else if (caret.x - best.x).abs() <= 0.01 {
-                    let best_forward = best.offset > current.offset;
-                    if forward != best_forward {
-                        forward
-                    } else {
-                        caret.offset < best.offset
-                    }
-                } else {
-                    false
-                }
-            }
-            Some(best) => {
-                if caret.x < best.x - 0.01 {
-                    true
-                } else if (caret.x - best.x).abs() <= 0.01 {
-                    let best_forward = best.offset > current.offset;
-                    if forward != best_forward {
-                        forward
-                    } else {
-                        caret.offset > best.offset
-                    }
-                } else {
-                    false
-                }
-            }
-        };
-        if better {
-            best = Some(*caret);
-        }
-    }
-    best
+    let stops = visual_caret_stops(shape);
+    let index = stops.iter().position(|stop| {
+        stop.caret.offset == current.offset && (stop.caret.x - current.x).abs() <= 0.01
+    })?;
+    let neighbor = if left {
+        stops[..index].iter().rev().find(|stop| {
+            stop.caret.offset != current.offset || (stop.caret.x - current.x).abs() > 0.01
+        })
+    } else {
+        stops[index + 1..].iter().find(|stop| {
+            stop.caret.offset != current.offset || (stop.caret.x - current.x).abs() > 0.01
+        })
+    }?;
+    Some(neighbor.caret)
 }
 
 /// 从一条完整 shaped 行推导前缀宽度。
@@ -1103,13 +1122,14 @@ impl TextArea {
                                 .unwrap_or_default()
                         };
                         if has_visual_caret_order(&shape) && !shape.runs.is_empty() {
-                            if let Some((_, stops)) = shape_line_runs_with_caret_stops(
+                            if let Some((_, stops)) = shape_line_runs_with_visual_stops(
                                 metrics,
                                 segment,
                                 &style,
                                 &shape.runs,
                             ) {
                                 shape.visual_carets = stops;
+                                sort_visual_carets(&mut shape.visual_carets);
                             }
                         }
                         let segment_w = if shape.carets.is_empty() {
@@ -1437,18 +1457,18 @@ impl TextArea {
         let mut carets = visual_caret_stops(shape).iter();
         let first = carets.next()?;
         let mut best = first;
-        for caret in carets {
-            let dx = caret.x - best.x;
+        for stop in carets {
+            let dx = stop.caret.x - best.caret.x;
             let better = if left {
-                dx < -0.01 || (dx.abs() <= 0.01 && caret.offset < best.offset)
+                dx < -0.01 || (dx.abs() <= 0.01 && stop.caret.offset < best.caret.offset)
             } else {
-                dx > 0.01 || (dx.abs() <= 0.01 && caret.offset > best.offset)
+                dx > 0.01 || (dx.abs() <= 0.01 && stop.caret.offset > best.caret.offset)
             };
             if better {
-                best = caret;
+                best = stop;
             }
         }
-        Some((range.start + best.offset.min(len), best.x))
+        Some((range.start + best.caret.offset.min(len), best.caret.x))
     }
 
     fn line_visual_edge(&self, line_index: usize, left: bool) -> usize {
@@ -1505,7 +1525,7 @@ impl TextArea {
                 .visual_caret_hint
                 .filter(|(byte, _)| *byte == cursor)
                 .map(|(_, x)| x);
-            let current = visual_stop_for_offset(shape, local, hint_x, left)?;
+            let current = visual_stop_for_offset(shape, local, hint_x, left)?.caret;
             visual_neighbor_caret(shape, current, left)
         };
         let target = if let Some(local_target) = neighbor {
@@ -1731,6 +1751,11 @@ impl TextArea {
         if repeat && !key.is_repeatable() {
             return EventResult::Handled;
         }
+        // **组字中不碰正文**：预编辑串非空时，删字归输入法管。
+        // 放在 Ctrl 分支前，确保 `Ctrl+Backspace/Delete` 也不能误删正文。
+        if !self.preedit.is_empty() && matches!(key, Key::Backspace | Key::Delete) {
+            return EventResult::Handled;
+        }
         // **Tab 缩进**（仅 `tab_indents(true)` 时走到这里：框架会先问 `wants_tab()`，
         // 未开启时 Tab 早在 `UiTree::dispatch` 里被焦点遍历消费掉了）。
         // `Ctrl+Tab` 永远不会到这里 —— 框架把它固定为"切焦点"的逃生口。
@@ -1798,6 +1823,21 @@ impl TextArea {
                     }
                     return EventResult::Handled;
                 }
+                // Ctrl+Backspace/Delete：按词删除；边界与 Ctrl+←/→ 共用。
+                Key::Backspace => {
+                    if self.buffer.delete_word_left() {
+                        self.touch_text();
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Handled;
+                }
+                Key::Delete => {
+                    if self.buffer.delete_word_right() {
+                        self.touch_text();
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Handled;
+                }
                 // Ctrl+←/→：按词移动（Shift 扩展选区）。
                 Key::Left => {
                     if self.buffer.move_word_left(mods.shift) {
@@ -1833,11 +1873,6 @@ impl TextArea {
                 }
                 _ => return EventResult::Ignored,
             }
-        }
-
-        // 组字中不碰正文：删字归输入法管（与 TextInput 同一条防线）。
-        if !self.preedit.is_empty() && matches!(key, Key::Backspace | Key::Delete) {
-            return EventResult::Handled;
         }
 
         match key {
@@ -2138,7 +2173,11 @@ impl Widget for TextArea {
                     EventResult::Redraw
                 }
 
-                UiEvent::MouseDown { pos, button, .. } => {
+                UiEvent::MouseDown {
+                    pos,
+                    button,
+                    modifiers,
+                } => {
                     if !matches!(button, y901_ui::MouseButton::Left) {
                         return EventResult::Ignored;
                     }
@@ -2161,14 +2200,21 @@ impl Widget for TextArea {
                     }
                     self.gutter_anchor = None;
                     let byte = self.byte_at_screen(*pos);
-                    // 双击 → 选中整词；否则落光标。判定与 `TextInput` 同一套（时间 + 距离）。
-                    if self.is_double_click(*pos) {
+                    if modifiers.shift {
+                        // Shift+点击：保留原锚点，把光标延伸到点击位置。
+                        // 不参与双击选词，也不作为下一次双击的起点。
+                        let anchor = self.buffer.anchor();
+                        self.buffer.set_selection(anchor, byte);
+                        self.last_click = None;
+                    } else if self.is_double_click(*pos) {
+                        // 双击 → 选中整词。
                         self.buffer.select_word_at(byte);
+                        self.last_click = Some((Instant::now(), *pos));
                     } else {
                         self.buffer.set_cursor(byte);
+                        self.last_click = Some((Instant::now(), *pos));
                     }
                     self.visual_caret_hint = None;
-                    self.last_click = Some((Instant::now(), *pos));
                     self.goal_x = None;
                     EventResult::Redraw
                 }
@@ -3684,6 +3730,22 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_backspace_and_delete_remove_adjacent_words() {
+        let mut area = TextArea::new("a").with_text("alpha beta  gamma");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        assert_eq!(ctrl_key(&mut area, Key::Backspace), EventResult::Redraw);
+        assert_eq!(area.text(), "alpha beta  ");
+        assert_eq!(area.cursor(), 12);
+
+        area.buffer.set_cursor(0);
+        assert_eq!(ctrl_key(&mut area, Key::Delete), EventResult::Redraw);
+        assert_eq!(area.text(), "beta  ");
+        assert_eq!(area.cursor(), 0);
+    }
+
+    #[test]
     fn ctrl_tab_escapes_a_single_tab_indenting_text_area() {
         let mut tree = UiTree::new(Box::new(TextArea::new("editor").tab_indents(true)));
         tree.layout(Size::new(240.0, 120.0), &Mono);
@@ -3810,6 +3872,27 @@ mod tests {
         area.event(&mut c, &UiEvent::Text("你好".into()));
         assert_eq!(area.text(), "你好");
         assert!(area.preedit().is_empty(), "提交后必须清空预编辑串");
+    }
+
+    #[test]
+    fn composing_preedit_blocks_ctrl_word_deletion() {
+        let mut area = TextArea::new("ime.word").with_text("alpha beta");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_cursor(6);
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Compose("ni".into()));
+        let revision = area.revision();
+        let undo_depth = area.buffer.undo_depth();
+
+        assert_eq!(ctrl_key(&mut area, Key::Backspace), EventResult::Handled);
+        assert_eq!(ctrl_key(&mut area, Key::Delete), EventResult::Handled);
+
+        assert_eq!(area.text(), "alpha beta", "组字中不得删除已提交正文");
+        assert_eq!(area.cursor(), 6);
+        assert_eq!(area.preedit(), "ni", "按键不得吞掉正在组合的预编辑串");
+        assert_eq!(area.revision(), revision);
+        assert_eq!(area.buffer.undo_depth(), undo_depth);
     }
 
     #[test]
@@ -3970,6 +4053,45 @@ mod tests {
             },
         );
         assert_eq!(area.cursor(), 4, "点第二行行首应落在 'd' 之前");
+    }
+
+    #[test]
+    fn shift_click_extends_selection_without_seeding_double_click() {
+        let mut area = TextArea::new("a").with_text("abcdef");
+        mount(&mut area, 240.0, 100.0);
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(8.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(area.cursor(), 0);
+        assert_eq!(area.selection(), None);
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(32.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            },
+        );
+        assert_eq!(area.buffer.anchor(), 0);
+        assert_eq!(area.cursor(), 3);
+        assert_eq!(area.selection(), Some((0, 3)));
+        assert_eq!(area.buffer.selected_text(), Some("abc"));
+        assert!(
+            area.last_click.is_none(),
+            "Shift+点击不得作为下一次双击选词的起点"
+        );
     }
 
     #[test]
@@ -4673,13 +4795,13 @@ mod tests {
         assert_eq!(area.x_in_line(0, 5), 8.0);
 
         area.buffer.set_cursor(0);
-        for expected in [5, 3, 5, 6, 6] {
+        for expected in [1, 5, 3, 1, 5] {
             key(&mut area, Key::Right);
-            assert_eq!(area.cursor(), expected, "Right 必须按 shaped X 递增");
+            assert_eq!(area.cursor(), expected, "Right 必须按完整视觉停靠点前进");
         }
-        for expected in [1, 3, 5, 0, 0] {
+        for expected in [1, 3, 5, 1, 0] {
             key(&mut area, Key::Left);
-            assert_eq!(area.cursor(), expected, "Left 必须按 shaped X 递减");
+            assert_eq!(area.cursor(), expected, "Left 必须逐停靠点回退");
         }
     }
 

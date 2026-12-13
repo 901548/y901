@@ -10,7 +10,9 @@ use std::ops::Range;
 use unicode_bidi::{BidiClass, BidiInfo, Level};
 
 use crate::color::TextStyle;
-use crate::widget::{ShapedLineLayout, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun};
+use crate::widget::{
+    ShapedLineLayout, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun, VisualCaretStop,
+};
 
 /// 一个段落的 Bidi 解析上下文。
 ///
@@ -138,6 +140,17 @@ pub fn shape_line_runs_with_caret_stops<M: TextMetrics + ?Sized>(
     runs: &[TextRun],
 ) -> Option<(ShapedLineLayout, Vec<TextCaret>)> {
     shape_line_runs_inner(metrics, text, style, runs, true)
+        .map(|(layout, stops)| (layout, stops.into_iter().map(|stop| stop.caret).collect()))
+}
+
+/// 与 [`shape_line_runs_with_caret_stops`] 相同，但每个停靠点携带所属视觉 run 下标。
+pub fn shape_line_runs_with_visual_stops<M: TextMetrics + ?Sized>(
+    metrics: &M,
+    text: &str,
+    style: &TextStyle,
+    runs: &[TextRun],
+) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+    shape_line_runs_inner(metrics, text, style, runs, true)
 }
 
 fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
@@ -146,7 +159,7 @@ fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
     style: &TextStyle,
     runs: &[TextRun],
     collect_stops: bool,
-) -> Option<(ShapedLineLayout, Vec<TextCaret>)> {
+) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
     if text.is_empty() || runs.is_empty() {
         return None;
     }
@@ -154,7 +167,7 @@ fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
     let mut carets = Vec::new();
     let mut visual_carets = Vec::new();
     let mut glyphs = Vec::new();
-    for run in runs {
+    for (run_index, run) in runs.iter().enumerate() {
         let slice = text.get(run.range.clone())?;
         if slice.is_empty() {
             continue;
@@ -170,7 +183,7 @@ fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
                 x: finite_non_negative(width + caret.x),
             };
             if collect_stops {
-                visual_carets.push(caret);
+                visual_carets.push(VisualCaretStop { caret, run_index });
             }
             carets.push(caret);
         }
@@ -186,7 +199,7 @@ fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
     }
     carets.sort_by_key(|caret| caret.offset);
     carets.dedup_by_key(|caret| caret.offset);
-    visual_carets.sort_by_key(|caret| caret.offset);
+    visual_carets.sort_by_key(|stop| stop.caret.offset);
     Some((
         ShapedLineLayout {
             width,

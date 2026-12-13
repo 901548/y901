@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use y901_ui::widget::FlexItem;
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Key, Pos, Rect, RenderCtx, Role, Semantics, Size,
-    State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventResult, Key, PopupKind, Pos, Rect, RenderCtx, Role,
+    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 const FIELD_H: f32 = 32.0;
@@ -703,6 +703,22 @@ impl Widget for DatePicker {
                     EventResult::Handled
                 }
             }
+            UiEvent::Action { name, .. } if name == "expand" => {
+                ctx.request_focus(self.id.clone());
+                if self.request_open_now(ctx) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
+            UiEvent::Action { name, .. } if name == "collapse" => {
+                ctx.request_focus(self.id.clone());
+                if self.close() {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
             _ => EventResult::Ignored,
         }
     }
@@ -786,12 +802,18 @@ impl Widget for DatePicker {
             .label(self.label.clone())
             .value(self.value_text())
             .expanded(self.open.get())
+            .has_popup(PopupKind::Grid)
             .required(self.required)
             .invalid(self.is_invalid())
             .disabled(self.disabled)
             .focused(self.focused)
             .action("select")
+            .action("expand")
+            .action("collapse")
             .prop("format", "YYYY-MM-DD");
+        if self.open.get() {
+            semantics = semantics.controls(self.popup_id());
+        }
         if let Some(min) = self.min {
             semantics = semantics.prop("min_date", min.format());
         }
@@ -967,6 +989,13 @@ impl Calendar {
         self.set_active(target)
     }
 
+    fn can_shift_months(&self, months: i64) -> bool {
+        self.active
+            .add_months(months)
+            .and_then(|target| self.clamp_to_bounds(target))
+            .is_some_and(|target| target != self.active)
+    }
+
     fn jump_week(&mut self, to_end: bool) -> bool {
         let weekday = self.active.weekday_monday0() as i64;
         let delta = if to_end { 6 - weekday } else { -weekday };
@@ -1007,6 +1036,16 @@ impl Calendar {
 
     fn day_id(&self, date: Date) -> String {
         format!("{}#day-{}", self.id, date.format())
+    }
+
+    fn nav_id(&self, months: i64) -> String {
+        let suffix = if months < 0 { "prev" } else { "next" };
+        format!("{}#nav-{suffix}", self.id)
+    }
+
+    fn nav_cell_id(&self, months: i64) -> String {
+        let suffix = if months < 0 { "prev" } else { "next" };
+        format!("{}#nav-{suffix}-cell", self.id)
     }
 
     fn grid_start(&self) -> Option<Date> {
@@ -1132,6 +1171,18 @@ impl Widget for Calendar {
             self.scale = ctx.scale();
         }
         if let UiEvent::Action { name, args } = event {
+            if name == "shift_month" {
+                let months = args
+                    .get("months")
+                    .and_then(|value| value.as_f64())
+                    .filter(|months| months.is_finite())
+                    .map(|months| months.trunc() as i64);
+                return match months {
+                    Some(months) if months != 0 && self.shift_months(months) => EventResult::Redraw,
+                    Some(_) => EventResult::Handled,
+                    None => EventResult::Ignored,
+                };
+            }
             let date = if name == "select_date" {
                 args.get("date")
                     .and_then(|value| value.as_str())
@@ -1362,7 +1413,48 @@ impl Widget for Calendar {
         let Some(layout) = self.layout() else {
             return Vec::new();
         };
-        let mut children = Vec::with_capacity(1 + GRID_ROWS);
+        let mut children = Vec::with_capacity(2 + GRID_ROWS);
+
+        let (previous_rect, next_rect) = self.nav_rects(layout);
+        let mut nav_cells = Vec::with_capacity(2);
+        for (months, label, rect) in [
+            (-1_i64, "上个月", previous_rect),
+            (1_i64, "下个月", next_rect),
+        ] {
+            let enabled = self.can_shift_months(months);
+            let mut button_semantics = Semantics::default().exposed(true).label(label);
+            button_semantics = if enabled {
+                button_semantics.action("click")
+            } else {
+                button_semantics.disabled(true)
+            };
+            nav_cells.push(y901_ui::NodeInfo {
+                id: self.nav_cell_id(months),
+                role: Role::GRID_CELL,
+                rect,
+                focused: false,
+                semantics: Semantics::default().exposed(true),
+                active_descendant: None,
+                children: vec![y901_ui::NodeInfo {
+                    id: self.nav_id(months),
+                    role: Role::BUTTON,
+                    rect,
+                    focused: false,
+                    semantics: button_semantics,
+                    active_descendant: None,
+                    children: Vec::new(),
+                }],
+            });
+        }
+        children.push(y901_ui::NodeInfo {
+            id: format!("{}#nav-row", self.id),
+            role: Role::ROW,
+            rect: previous_rect.union(next_rect),
+            focused: false,
+            semantics: Semantics::default().exposed(true).prop("header", "true"),
+            active_descendant: None,
+            children: nav_cells,
+        });
 
         let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
         let mut weekday_children = Vec::with_capacity(GRID_COLS);
@@ -1427,7 +1519,7 @@ impl Widget for Calendar {
                 row_rect = Some(row_rect.map_or(rect, |union| union.union(rect)));
                 cells.push(y901_ui::NodeInfo {
                     id: self.day_id(date),
-                    role: Role::CELL,
+                    role: Role::GRID_CELL,
                     rect,
                     focused: false,
                     semantics,
@@ -1461,15 +1553,23 @@ impl Widget for Calendar {
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
-        let suffix = target
-            .strip_prefix(self.id.as_str())?
-            .strip_prefix("#day-")?;
-        let date = Date::parse(suffix)?;
+        let suffix = target.strip_prefix(self.id.as_str())?;
+        let (action_name, args) = match suffix {
+            "#nav-prev" => ("shift_month", y901_ui::json::Json::obj().set("months", -1)),
+            "#nav-next" => ("shift_month", y901_ui::json::Json::obj().set("months", 1)),
+            _ => {
+                let date = Date::parse(suffix.strip_prefix("#day-")?)?;
+                (
+                    "select_date",
+                    y901_ui::json::Json::obj().set("date", date.format()),
+                )
+            }
+        };
         match event {
             UiEvent::Action { name, .. } if name == "select" || name == "click" => {
                 Some(UiEvent::Action {
-                    name: "select_date".to_string(),
-                    args: y901_ui::json::Json::obj().set("date", date.format()),
+                    name: action_name.to_string(),
+                    args,
                 })
             }
             _ => None,
@@ -1880,6 +1980,70 @@ mod tests {
     }
 
     #[test]
+    fn expand_and_collapse_actions_follow_popup_lifecycle() {
+        let mut picker = DatePicker::new("d");
+        arrange_picker(&mut picker);
+        assert_eq!(picker.semantics().expanded, Some(false));
+        assert_eq!(picker.semantics().has_popup, Some(PopupKind::Grid));
+        assert!(picker.semantics().controls.is_empty());
+
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            picker.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "expand".to_string(),
+                    args: y901_ui::json::Json::Null,
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("d"));
+        assert_eq!(ctx.popup_requests.len(), 1, "expand 应挂载日历");
+        assert!(picker.is_open());
+        let open = picker.semantics();
+        assert_eq!(open.expanded, Some(true));
+        assert_eq!(open.has_popup, Some(PopupKind::Grid));
+        assert_eq!(open.controls, vec!["d-calendar".to_string()]);
+
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            picker.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "collapse".to_string(),
+                    args: y901_ui::json::Json::Null,
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!picker.is_open());
+        let closed = picker.semantics();
+        assert_eq!(closed.expanded, Some(false));
+        assert!(closed.controls.is_empty());
+        assert!(
+            ctx.close_popup_requests.is_empty(),
+            "关闭请求由下一次 Tick 统一 flush"
+        );
+
+        assert_eq!(picker.event(&mut ctx, &UiEvent::Tick), EventResult::Ignored);
+        assert_eq!(ctx.close_popup_requests, vec!["d-calendar".to_string()]);
+
+        // 已闭合时 collapse 是空操作。
+        assert_eq!(
+            picker.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "collapse".to_string(),
+                    args: y901_ui::json::Json::Null,
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(ctx.close_popup_requests.len(), 1);
+    }
+
+    #[test]
     fn popup_result_is_absorbed_on_focus_and_notifies_once() {
         let seen = Rc::new(RefCell::new(Vec::<Date>::new()));
         let sink = seen.clone();
@@ -2130,6 +2294,8 @@ mod tests {
         assert_eq!(semantics.label, "截止日期");
         assert_eq!(semantics.value, "2024-02-15");
         assert_eq!(semantics.expanded, Some(false));
+        assert_eq!(semantics.has_popup, Some(PopupKind::Grid));
+        assert!(semantics.controls.is_empty());
         assert_eq!(semantics.required, Some(true));
         assert_eq!(semantics.invalid, Some(false));
         assert!(!semantics.disabled);
@@ -2148,13 +2314,22 @@ mod tests {
         let children = popup.a11y_virtual_children();
         assert_eq!(
             children.len(),
-            1 + GRID_ROWS,
-            "星期行 + 6 个日期行；月标题由 grid 的 label/value 承载"
+            2 + GRID_ROWS,
+            "月份导航行 + 星期行 + 6 个日期行；月标题由 grid 的 label/value 承载"
         );
         assert!(
             !children.iter().any(|node| node.id == "cal#title"),
             "title 不该破坏 grid -> row -> columnheader/cell 结构"
         );
+        let nav_row = find_virtual_node(&children, "cal#nav-row")
+            .expect("上/下月按钮必须位于独立的 header row 下");
+        assert_eq!(nav_row.role, Role::ROW);
+        for (id, label) in [("cal#nav-prev", "上个月"), ("cal#nav-next", "下个月")] {
+            let button = find_virtual_node(&children, id).expect("月份导航按钮必须导出");
+            assert_eq!(button.role, Role::BUTTON);
+            assert_eq!(button.semantics.label, label);
+            assert!(has_action(&button.semantics, "click"));
+        }
         let weekday_row =
             find_virtual_node(&children, "cal#weekday-row").expect("星期头必须位于独立 row 下");
         assert_eq!(weekday_row.role, Role::ROW);
@@ -2168,7 +2343,7 @@ mod tests {
             .iter()
             .any(|node| node.role == Role::COLUMN_HEADER && node.semantics.label == "一"));
         let cell = find_virtual_node(&children, &active_id).expect("活动日期必须嵌套在日期行中");
-        assert_eq!(cell.role, Role::CELL);
+        assert_eq!(cell.role, Role::GRID_CELL);
         assert!(
             children.iter().any(|row| {
                 row.role == Role::ROW && row.children.iter().any(|child| child.id == active_id)
@@ -2217,6 +2392,79 @@ mod tests {
         );
         assert_eq!(popup.shared.get(), Some(date(2024, 2, 15)));
         assert_eq!(ctx.close_popup_requests, vec!["cal".to_string()]);
+    }
+
+    #[test]
+    fn virtual_month_buttons_shift_without_committing() {
+        let mut popup = calendar(
+            date(2024, 2, 10),
+            Some(date(2024, 2, 10)),
+            Some(date(2024, 1, 1)),
+            Some(date(2024, 3, 31)),
+        );
+        let mut ctx = event_ctx(1.0);
+
+        for (target, expected) in [
+            ("cal#nav-prev", date(2024, 1, 10)),
+            ("cal#nav-next", date(2024, 2, 10)),
+        ] {
+            assert_eq!(
+                popup.a11y_virtual_parent(target).as_deref(),
+                Some("cal"),
+                "导航虚拟节点必须映射回 Calendar"
+            );
+            let translated = popup
+                .a11y_virtual_event(
+                    target,
+                    &UiEvent::Action {
+                        name: "click".to_string(),
+                        args: y901_ui::json::Json::Null,
+                    },
+                )
+                .expect("导航按钮 click 应翻译成换月动作");
+            assert_eq!(
+                popup.event(&mut ctx, &translated),
+                EventResult::Redraw,
+                "换月应请求重绘"
+            );
+            assert_eq!(popup.active, expected);
+        }
+
+        assert_eq!(popup.selected, Some(date(2024, 2, 10)));
+        assert_eq!(popup.shared.get(), None, "换月不等于提交日期");
+        assert!(popup.open.get(), "换月必须保持日历打开");
+        assert!(ctx.close_popup_requests.is_empty(), "换月不得请求关闭弹层");
+    }
+
+    #[test]
+    fn virtual_month_buttons_disable_at_range_edges() {
+        let at_min = calendar(
+            date(2024, 2, 10),
+            None,
+            Some(date(2024, 2, 10)),
+            Some(date(2024, 2, 20)),
+        );
+        let children = at_min.a11y_virtual_children();
+        let previous = find_virtual_node(&children, "cal#nav-prev").expect("上个月按钮必须导出");
+        let next = find_virtual_node(&children, "cal#nav-next").expect("下个月按钮必须导出");
+        assert!(previous.semantics.disabled);
+        assert!(!has_action(&previous.semantics, "click"));
+        assert!(!next.semantics.disabled);
+        assert!(has_action(&next.semantics, "click"));
+
+        let at_max = calendar(
+            date(2024, 2, 20),
+            None,
+            Some(date(2024, 2, 10)),
+            Some(date(2024, 2, 20)),
+        );
+        let children = at_max.a11y_virtual_children();
+        let previous = find_virtual_node(&children, "cal#nav-prev").expect("上个月按钮必须导出");
+        let next = find_virtual_node(&children, "cal#nav-next").expect("下个月按钮必须导出");
+        assert!(!previous.semantics.disabled);
+        assert!(has_action(&previous.semantics, "click"));
+        assert!(next.semantics.disabled);
+        assert!(!has_action(&next.semantics, "click"));
     }
 
     #[test]

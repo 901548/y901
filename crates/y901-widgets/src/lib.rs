@@ -33,6 +33,7 @@ pub mod alert;
 pub mod badge;
 pub mod button;
 pub mod checkbox;
+mod clipboard;
 pub mod combo_box;
 pub mod command_palette;
 pub mod context_menu;
@@ -75,11 +76,12 @@ pub use accordion::{Accordion, AccordionMode, AccordionSection};
 pub use badge::{Badge, BadgeKind};
 pub use button::Button;
 pub use checkbox::Checkbox;
+pub use clipboard::{Clipboard, MemoryClipboard, NullClipboard};
 pub use combo_box::ComboBox;
 pub use command_palette::{CommandPalette, PaletteCommand};
 pub use context_menu::ContextMenu;
 pub use date_picker::{Date, DatePicker};
-pub use dock::DockLayout;
+pub use dock::{DockLayout, DockSide, DockState};
 pub use image::Image;
 pub use label::{parse_color, TextLabel};
 pub use list::VerticalList;
@@ -97,7 +99,7 @@ pub use status_bar::{StatusBar, StatusBarItem, StatusBarSide};
 pub use style::WidgetStyle;
 pub use tabs::Tabs;
 pub use text_area::TextArea;
-pub use text_input::{Clipboard, MemoryClipboard, NullClipboard, TextInput};
+pub use text_input::TextInput;
 pub use tooltip::{Tooltip, TooltipHost};
 pub use tree_view::{TreeItem, TreeView};
 
@@ -193,9 +195,9 @@ pub use toast::{
 /// 也塞进作用域，容易与业务自己的同名类型撞车。这里只放"画界面几乎必用"的那批。
 pub mod prelude {
     pub use crate::{
-        Accordion, Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, Form,
-        FormField, Image, ProgressBar, RadioGroup, ScrollView, Slider, Spinner, StatusBar, Switch,
-        Table, Tabs, TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip,
-        VerticalList,
+        Accordion, Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, DockLayout,
+        DockSide, DockState, Form, FormField, Image, ProgressBar, RadioGroup, ScrollView, Slider,
+        Spinner, StatusBar, Switch, Table, Tabs, TextInput, TextLabel, Toast, ToastAction,
+        ToastKind, ToastQueue, Tooltip, VerticalList,
     };
 }

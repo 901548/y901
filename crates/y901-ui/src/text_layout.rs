@@ -232,7 +232,7 @@ pub struct CaretRect {
 pub trait TextLayoutEngine {
     /// 按最大宽度完成一次完整排版。
     ///
-    /// `max_width` 非有限或非正数时按 [`crate::wrap`] 的语义不自动折行，只保留
+    /// `max_width` 非有限或非正数时按 [`crate::wrap()`] 的语义不自动折行，只保留
     /// 显式 `\n`。
     fn layout(&self, text: &str, style: &TextStyle, max_width: f32) -> LaidOutText;
 
@@ -329,7 +329,7 @@ impl TextLayoutCache {
     /// 返回给定文本/样式/宽度下的共享排版结果。
     ///
     /// `max_width` 非有限或非正数表示不自动折行，只保留显式换行；这与
-    /// [`TextLayoutEngine::layout`] 及 [`crate::wrap`] 的语义一致。
+    /// [`TextLayoutEngine::layout`] 及 [`crate::wrap()`] 的语义一致。
     pub fn layout_shared<M: TextMetrics + ?Sized>(
         &mut self,
         metrics: &M,
@@ -376,7 +376,7 @@ fn normalized_width(width: f32) -> f32 {
 
 /// 单元格网格兼容策略。
 ///
-/// 它包装任意现有 [`TextMetrics`](crate::TextMetrics) 实现，继续使用现有
+/// 它包装任意现有 [`TextMetrics`] 实现，继续使用现有
 /// `wrap`、逐行 `measure_text`、`caret_x` 与 `line_height` 语义，但把这些信息
 /// 暴露成完整行盒。默认行高策略为 [`LineHeight::Normal`]，因此与原
 /// `TextMetrics::measure_with` 的尺寸逐像素一致。

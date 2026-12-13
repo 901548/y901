@@ -280,6 +280,10 @@ impl Widget for RadioGroup {
                 if index < 0.0 || index as usize >= self.options.len() {
                     return EventResult::Ignored;
                 }
+                // 虚拟单选项本身不可聚焦；读屏器选中某一项后把焦点交给
+                // 组。组语义里的 active_descendant 会指向选中项，焦点代理
+                // 因而能播报"当前单选按钮：<选项>"。
+                ctx.request_focus(self.id.clone());
                 if self.select_from_input(ctx, index as usize) {
                     EventResult::Handled
                 } else {
@@ -323,12 +327,16 @@ impl Widget for RadioGroup {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
             .value(self.selected.map(|i| i.to_string()).unwrap_or_default())
             .prop("count", self.options.len().to_string())
-            .disabled(self.disabled)
+            .disabled(self.disabled);
+        if let Some(i) = self.selected {
+            sem = sem.active_descendant(format!("{}#opt{i}", self.id));
+        }
+        sem
     }
 
     fn a11y_virtual_children(&self) -> Vec<NodeInfo> {
@@ -581,6 +589,11 @@ mod tests {
         assert_eq!(g.selected(), Some(0));
         assert_eq!(*changes.borrow(), vec![1, 2, 0]);
         assert_index_command(&a11y_ctx, 0);
+        assert_eq!(
+            a11y_ctx.focus_request.as_deref(),
+            Some("r"),
+            "读屏器 select 后焦点应归单选组"
+        );
 
         // 同值与越界动作都不通知。
         for index in [0, 9] {

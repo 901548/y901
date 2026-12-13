@@ -10,8 +10,8 @@ use std::time::Duration;
 use web_time::Instant;
 
 use y901_ui::{
-    Constraints, EventCtx, EventResult, Pos, Rect, RenderCtx, Role, Semantics, Size, State,
-    TextMetrics, TextStyle, UiEvent, Widget,
+    Constraints, EventCtx, EventResult, LiveRegion, Pos, Rect, RenderCtx, Role, Semantics, Size,
+    State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 默认延时（毫秒）。
@@ -99,7 +99,10 @@ impl Widget for Tooltip {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default().exposed(true).label(self.text.clone())
+        Semantics::default()
+            .exposed(true)
+            .label(self.text.clone())
+            .live(LiveRegion::Polite)
     }
 }
 
@@ -111,6 +114,7 @@ pub struct TooltipHost {
     delay: Duration,
     hover_started: Option<Instant>,
     tooltip_open: bool,
+    focus_open: bool,
     rect: Rect,
 }
 
@@ -125,6 +129,7 @@ impl TooltipHost {
             delay: Duration::from_millis(DEFAULT_DELAY_MS),
             hover_started: None,
             tooltip_open: false,
+            focus_open: false,
             rect: Rect::ZERO,
         }
     }
@@ -149,6 +154,31 @@ impl TooltipHost {
     fn anchor(&self) -> Rect {
         self.child.rect()
     }
+
+    /// 挂载提示浮层；已打开时返回 false（幂等）。
+    fn open_now(&mut self, ctx: &mut EventCtx) -> bool {
+        if self.tooltip_open {
+            return false;
+        }
+        let id = self.tooltip_id();
+        let text = self.text.clone();
+        ctx.request_popup(
+            Box::new(move || Box::new(Tooltip::new(id, text))),
+            self.anchor(),
+        );
+        self.tooltip_open = true;
+        true
+    }
+
+    /// 关闭提示浮层；本来就没打开时返回 false。
+    fn close_now(&mut self, ctx: &mut EventCtx) -> bool {
+        if !self.tooltip_open {
+            return false;
+        }
+        ctx.request_close_popup(self.tooltip_id());
+        self.tooltip_open = false;
+        true
+    }
 }
 
 impl Widget for TooltipHost {
@@ -171,7 +201,7 @@ impl Widget for TooltipHost {
 
     fn wants_tick(&self) -> bool {
         // 只在"已开始计时且还没弹出"时收 Tick：弹出后立即静默，空闲零开销。
-        self.hover_started.is_some() && !self.tooltip_open
+        !self.focus_open && self.hover_started.is_some() && !self.tooltip_open
     }
 
     fn measure(
@@ -200,6 +230,27 @@ impl Widget for TooltipHost {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         match event {
+            // 键盘用户拿不到 hover：焦点进入包裹子树时立即显示提示，
+            // 失焦时关闭。鼠标仍停在上面时不抢先关闭（悬停本身也成立）。
+            UiEvent::Focus(true) => {
+                self.focus_open = true;
+                if self.open_now(ctx) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
+            UiEvent::Focus(false) => {
+                self.focus_open = false;
+                if self.hover_started.is_some() {
+                    return EventResult::Ignored;
+                }
+                if self.close_now(ctx) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
             UiEvent::MouseEnter => {
                 if self.hover_started.is_none() {
                     self.hover_started = Some(Instant::now());
@@ -208,13 +259,19 @@ impl Widget for TooltipHost {
             }
             UiEvent::MouseLeave => {
                 self.hover_started = None;
-                if self.tooltip_open {
-                    ctx.request_close_popup(self.tooltip_id());
-                    self.tooltip_open = false;
+                if self.focus_open {
+                    return EventResult::Ignored;
                 }
-                EventResult::Redraw
+                if self.close_now(ctx) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
             }
             UiEvent::Tick => {
+                if self.focus_open {
+                    return EventResult::Ignored;
+                }
                 let Some(started) = self.hover_started else {
                     return EventResult::Ignored;
                 };
@@ -222,13 +279,7 @@ impl Widget for TooltipHost {
                     return EventResult::Ignored;
                 }
                 // 延时到了：弹浮层。锚点用子控件矩形，`open_popup` 会做边界翻转。
-                let id = self.tooltip_id();
-                let text = self.text.clone();
-                ctx.request_popup(
-                    Box::new(move || Box::new(Tooltip::new(id, text))),
-                    self.anchor(),
-                );
-                self.tooltip_open = true;
+                self.open_now(ctx);
                 EventResult::Redraw
             }
             _ => EventResult::Ignored,
@@ -242,8 +293,8 @@ impl Widget for TooltipHost {
     fn semantics(&self) -> Semantics {
         Semantics::default()
             .exposed(true)
-            .label(self.id.clone())
             .prop("tooltip", self.text.clone())
+            .description(self.text.clone())
     }
 }
 
@@ -306,6 +357,60 @@ mod tests {
 
     fn host(delay_ms: u64) -> TooltipHost {
         TooltipHost::new("h", Box::new(Box40 { rect: Rect::ZERO }), "提示文字").delay_ms(delay_ms)
+    }
+
+    #[test]
+    fn host_semantics_do_not_use_the_internal_id_as_label() {
+        let sem = host(5).semantics();
+        assert!(
+            sem.label.is_empty(),
+            "宿主 id 是实现细节，不能当读屏名字念出来"
+        );
+        assert!(
+            sem.props
+                .iter()
+                .any(|(name, value)| name == "tooltip" && value == "提示文字"),
+            "提示文本仍要提供给外部工具"
+        );
+        assert_eq!(
+            sem.description, "提示文字",
+            "宿主应把提示文本暴露为可访问描述"
+        );
+    }
+
+    #[test]
+    fn tooltip_popup_is_announced_politely() {
+        let tip = Tooltip::new("tip", "说明文字");
+        assert_eq!(tip.semantics().live, LiveRegion::Polite);
+    }
+
+    #[test]
+    fn keyboard_focus_opens_tooltip_immediately_and_blur_closes_it() {
+        let mut host = host(60_000);
+        let mut ctx = EventCtx::new(None, Size::new(W as f32, H as f32));
+        assert_eq!(
+            host.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(host.is_open(), "键盘聚焦应立刻显示提示，不等悬停延时");
+        assert_eq!(ctx.popup_requests.len(), 1);
+        assert!(!host.wants_tick(), "聚焦路径不应留下悬停计时器");
+
+        // 焦点仍在宿主里时，鼠标移出不能把提示关掉。
+        host.event(&mut ctx, &UiEvent::MouseEnter);
+        assert_eq!(
+            host.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Ignored
+        );
+        assert!(host.is_open(), "键盘焦点应压过鼠标移出");
+
+        let mut ctx = EventCtx::new(None, Size::new(W as f32, H as f32));
+        assert_eq!(
+            host.event(&mut ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!host.is_open(), "失焦应关闭提示");
+        assert_eq!(ctx.close_popup_requests, vec!["h__tooltip".to_string()]);
     }
 
     /// 轮询 Tick 直到条件满足或超时（**不用固定 sleep 赌时间**）。

@@ -22,8 +22,8 @@ use std::rc::Rc;
 
 use y901_ui::widget::FlexItem;
 use y901_ui::{
-    Constraints, EventCtx, EventPhase, EventResult, Key, Pos, Rect, RenderCtx, Role, Semantics,
-    Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Constraints, EventCtx, EventPhase, EventResult, Key, PopupKind, Pos, Rect, RenderCtx, Role,
+    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 use crate::overlay::Menu;
@@ -522,12 +522,13 @@ impl Widget for MenuBar {
                     .exposed(true)
                     .label(self.entries[i].title.clone())
                     .action("open")
+                    .has_popup(PopupKind::Menu)
                     .prop("index", i.to_string());
                 if active == Some(i) {
                     sem = sem.state("active", true);
                 }
                 if self.opened == Some(i) {
-                    sem = sem.expanded(true);
+                    sem = sem.expanded(true).controls(self.popup_id(i));
                 }
                 y901_ui::NodeInfo {
                     id: format!("{}#item{i}", self.id),
@@ -808,6 +809,37 @@ mod tests {
             s.state.get("active").and_then(|v| v.as_f64()),
             Some(u32::MAX as f64)
         );
+    }
+
+    #[test]
+    fn virtual_titles_expose_menu_popup_relationship() {
+        let mut b = bar();
+        arrange(&mut b);
+        let children = b.a11y_virtual_children();
+        assert_eq!(children.len(), 3);
+        for child in &children {
+            assert_eq!(child.semantics.has_popup, Some(PopupKind::Menu));
+            assert!(child.semantics.controls.is_empty());
+        }
+
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        assert_eq!(
+            b.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::obj().set("index", 1),
+                },
+            ),
+            EventResult::Redraw
+        );
+        let children = b.a11y_virtual_children();
+        assert_eq!(
+            children[1].semantics.controls,
+            vec!["bar.menu1".to_string()]
+        );
+        assert_eq!(children[1].semantics.expanded, Some(true));
+        assert!(children[0].semantics.controls.is_empty());
     }
 
     #[test]

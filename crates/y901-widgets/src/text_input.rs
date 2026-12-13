@@ -13,13 +13,15 @@ use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
 use y901_ui::{
-    cluster_boundaries, shape_line_runs_with_caret_stops, BidiParagraph, Color, Command,
+    cluster_boundaries, shape_line_runs_with_visual_stops, BidiParagraph, Color, Command,
     Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key, Modifiers, Pos,
     ProportionalEngine, Rect, RenderCtx, Role, Semantics, Size, State, TextCaret, TextDirection,
-    TextMetrics, TextRun, TextStyle, UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    TextMetrics, TextRun, TextStyle, UiEvent, VisualCaretStop, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 use crate::{is_single_line_separator, single_line_text};
+
+pub use crate::clipboard::{Clipboard, MemoryClipboard, NullClipboard};
 
 /// 光标闪烁周期。
 const BLINK: Duration = Duration::from_millis(530);
@@ -29,49 +31,29 @@ const CARET_W: f32 = 1.5;
 /// 文本变化 / 提交回调的统一签名。
 type TextCallback = Box<dyn FnMut(&str)>;
 
-/// 剪贴板：组件只认这个接口，具体实现由应用层注入。
-pub trait Clipboard {
-    /// 读取剪贴板文本；`None` 表示不可用或为空（控件只需安静地不粘）。
-    fn get(&mut self) -> Option<String>;
-    /// 写入剪贴板；失败被忽略——剪贴板不可用不应阻断 UI。
-    fn set(&mut self, text: &str);
-}
-
-/// 默认空实现：没有系统剪贴板时复制/粘贴退化为无操作。
-#[derive(Default)]
-pub struct NullClipboard;
-
-impl Clipboard for NullClipboard {
-    fn get(&mut self) -> Option<String> {
-        None
-    }
-    fn set(&mut self, _text: &str) {}
-}
-
-/// 内存实现：测试与无系统剪贴板的平台用。
-#[derive(Default)]
-pub struct MemoryClipboard {
-    text: String,
-}
-
-impl Clipboard for MemoryClipboard {
-    fn get(&mut self) -> Option<String> {
-        if self.text.is_empty() {
-            None
-        } else {
-            Some(self.text.clone())
-        }
-    }
-    fn set(&mut self, text: &str) {
-        self.text = text.to_string();
-    }
-}
-
 /// 排版表里的一项：某个逻辑边界的起始字节与行内 X。
 #[derive(Clone, Copy, Debug)]
 struct GlyphX {
     byte: usize,
     x: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VisualStop {
+    byte: usize,
+    x: f32,
+    run_index: usize,
+}
+
+fn sort_visual_stops(stops: &mut Vec<VisualStop>) {
+    stops.sort_by(|a, b| {
+        a.x.total_cmp(&b.x)
+            .then_with(|| a.run_index.cmp(&b.run_index))
+            .then_with(|| a.byte.cmp(&b.byte))
+    });
+    stops.dedup_by(|a, b| {
+        a.byte == b.byte && a.run_index == b.run_index && (a.x - b.x).abs() <= 0.01
+    });
 }
 
 /// 事件阶段可复用的方向化行近似。
@@ -84,7 +66,7 @@ pub(crate) struct VisualLineShape {
     pub(crate) width: f32,
     pub(crate) carets: Vec<TextCaret>,
     /// 未按逻辑偏移去重的全部视觉停靠点；用于 bidi 光标视觉移动。
-    pub(crate) visual_carets: Vec<TextCaret>,
+    pub(crate) visual_carets: Vec<VisualCaretStop>,
     pub(crate) direction: TextDirection,
     pub(crate) runs: Vec<TextRun>,
 }
@@ -119,7 +101,10 @@ pub(crate) fn visual_line_approx(
         let carets = vec![TextCaret { offset: 0, x: 0.0 }];
         return VisualLineShape {
             direction: TextDirection::Ltr,
-            visual_carets: carets.clone(),
+            visual_carets: vec![VisualCaretStop {
+                caret: carets[0],
+                run_index: 0,
+            }],
             carets,
             ..VisualLineShape::default()
         };
@@ -130,7 +115,8 @@ pub(crate) fn visual_line_approx(
     let runs = bidi.runs_for_line(line_start..line_end);
     let mut pen = 0.0f32;
     let mut carets = Vec::new();
-    for run in &runs {
+    let mut visual_carets = Vec::new();
+    for (run_index, run) in runs.iter().enumerate() {
         let start = line_start + run.range.start;
         let end = line_start + run.range.end;
         let Some(slice) = paragraph.get(start..end) else {
@@ -161,24 +147,34 @@ pub(crate) fn visual_line_approx(
                 TextDirection::Rtl => pen + run_width - advance,
                 _ => pen + advance,
             };
-            carets.push(TextCaret {
+            let caret = TextCaret {
                 offset: run.range.start + boundary,
                 x,
-            });
+            };
+            carets.push(caret);
+            visual_carets.push(VisualCaretStop { caret, run_index });
             if let Some(width) = widths.get(index) {
                 advance += *width;
             }
         }
         pen += run_width;
     }
-    let mut visual_carets = carets.clone();
     carets.sort_by_key(|caret| caret.offset);
     carets.dedup_by_key(|caret| caret.offset);
-    visual_carets.sort_by_key(|caret| caret.offset);
     if carets.is_empty() {
         carets.push(TextCaret { offset: 0, x: 0.0 });
-        visual_carets.push(TextCaret { offset: 0, x: 0.0 });
+        visual_carets.push(VisualCaretStop {
+            caret: TextCaret { offset: 0, x: 0.0 },
+            run_index: 0,
+        });
     }
+    visual_carets.sort_by(|a, b| {
+        a.caret
+            .x
+            .total_cmp(&b.caret.x)
+            .then_with(|| a.run_index.cmp(&b.run_index))
+            .then_with(|| a.caret.offset.cmp(&b.caret.offset))
+    });
     VisualLineShape {
         width: finite_non_negative(pen),
         carets,
@@ -199,7 +195,7 @@ pub(crate) fn shape_visual_text<M: TextMetrics + ?Sized>(
     let direction = bidi.direction();
     let runs = bidi.runs_for_line(0..text.len());
     if let Some((shape, visual_carets)) =
-        shape_line_runs_with_caret_stops(metrics, text, style, &runs)
+        shape_line_runs_with_visual_stops(metrics, text, style, &runs)
     {
         return VisualLineShape {
             width: finite_non_negative(shape.width),
@@ -398,7 +394,7 @@ pub struct TextInput {
     /// 字符排版表（measure/render 时按需重建）。
     layout: Vec<GlyphX>,
     /// 未按逻辑字节去重的全部视觉停靠点；仅 bidi 左右导航使用。
-    visual_stops: Vec<GlyphX>,
+    visual_stops: Vec<VisualStop>,
     /// 当前光标最近一次落到的视觉停靠点（字节 + X），用于 bidi 边界亲和性。
     visual_caret_hint: Option<(usize, f32)>,
     /// 最近一次排版使用的视觉 run；选区按 run 切分时复用。
@@ -904,7 +900,12 @@ impl TextInput {
         }
         self.layout_width = pen;
         self.visual_stops.clear();
-        self.visual_stops.extend_from_slice(&self.layout);
+        self.visual_stops
+            .extend(self.layout.iter().map(|glyph| VisualStop {
+                byte: glyph.byte,
+                x: glyph.x,
+                run_index: 0,
+            }));
         self.visual_caret_hint = None;
     }
 
@@ -947,17 +948,26 @@ impl TextInput {
                 self.layout.push(GlyphX { byte: 0, x: 0.0 });
             }
             self.visual_stops = if shape.visual_carets.is_empty() {
-                self.layout.clone()
+                self.layout
+                    .iter()
+                    .map(|glyph| VisualStop {
+                        byte: glyph.byte,
+                        x: glyph.x,
+                        run_index: 0,
+                    })
+                    .collect()
             } else {
                 shape
                     .visual_carets
                     .iter()
-                    .map(|caret| GlyphX {
-                        byte: caret.offset.min(text.len()),
-                        x: finite_non_negative(caret.x),
+                    .map(|stop| VisualStop {
+                        byte: stop.caret.offset.min(text.len()),
+                        x: finite_non_negative(stop.caret.x),
+                        run_index: stop.run_index,
                     })
                     .collect()
             };
+            sort_visual_stops(&mut self.visual_stops);
             self.visual_caret_hint = None;
             self.layout_width = shape.width;
             self.layout_direction = shape.direction;
@@ -1021,16 +1031,18 @@ impl TextInput {
                 .get(line.start..line.end)
                 .filter(|slice| visual_line && !slice.is_empty());
             if let Some((_, stops)) = line_text.and_then(|slice| {
-                shape_line_runs_with_caret_stops(metrics, slice, &style, &line.runs)
+                shape_line_runs_with_visual_stops(metrics, slice, &style, &line.runs)
             }) {
-                visual_stops.extend(stops.into_iter().map(|caret| GlyphX {
-                    byte: (line.start + caret.offset).min(text.len()),
-                    x: finite_non_negative(caret.x),
+                visual_stops.extend(stops.into_iter().map(|stop| VisualStop {
+                    byte: (line.start + stop.caret.offset).min(text.len()),
+                    x: finite_non_negative(stop.caret.x),
+                    run_index: stop.run_index,
                 }));
             } else {
-                visual_stops.extend(line.carets.iter().map(|caret| GlyphX {
+                visual_stops.extend(line.carets.iter().map(|caret| VisualStop {
                     byte: (line.start + caret.offset).min(text.len()),
                     x: caret.x.max(0.0),
+                    run_index: 0,
                 }));
             }
         }
@@ -1038,11 +1050,15 @@ impl TextInput {
             layout.push(GlyphX { byte: 0, x: 0.0 });
         }
         if visual_stops.is_empty() {
-            visual_stops.push(GlyphX { byte: 0, x: 0.0 });
+            visual_stops.push(VisualStop {
+                byte: 0,
+                x: 0.0,
+                run_index: 0,
+            });
         }
         layout.sort_by_key(|glyph| glyph.byte);
         layout.dedup_by_key(|glyph| glyph.byte);
-        visual_stops.sort_by_key(|glyph| glyph.byte);
+        sort_visual_stops(&mut visual_stops);
         self.layout_direction = direction;
         self.layout = layout;
         self.visual_stops = visual_stops;
@@ -1069,16 +1085,38 @@ impl TextInput {
         let Some(first) = self.visual_stops.first() else {
             return 0;
         };
-        let mut best = first.byte;
         let mut best_dist = (x - first.x).abs();
-        for g in self.visual_stops.iter().skip(1) {
-            let dist = (x - g.x).abs();
-            if dist + 0.01 < best_dist || ((dist - best_dist).abs() <= 0.01 && g.byte < best) {
-                best = g.byte;
-                best_dist = dist;
+        for stop in self.visual_stops.iter().skip(1) {
+            best_dist = best_dist.min((x - stop.x).abs());
+        }
+        let target_x = self
+            .visual_stops
+            .iter()
+            .find(|stop| ((x - stop.x).abs() - best_dist).abs() <= 0.01)
+            .map_or(first.x, |stop| stop.x);
+        let mut best: Option<VisualStop> = None;
+        for stop in self
+            .visual_stops
+            .iter()
+            .filter(|stop| ((x - stop.x).abs() - best_dist).abs() <= 0.01)
+        {
+            let replace = match best {
+                None => true,
+                Some(best) if x > target_x + 0.01 => {
+                    stop.run_index > best.run_index
+                        || (stop.run_index == best.run_index && stop.byte < best.byte)
+                }
+                Some(best) if x < target_x - 0.01 => {
+                    stop.run_index < best.run_index
+                        || (stop.run_index == best.run_index && stop.byte < best.byte)
+                }
+                Some(best) => stop.byte < best.byte,
+            };
+            if replace {
+                best = Some(*stop);
             }
         }
-        best
+        best.map_or(0, |stop| stop.byte)
     }
 
     /// 当前行的**视觉**左/右端 caret。
@@ -1151,7 +1189,7 @@ impl TextInput {
     /// bidi run 边界的同一逻辑字节可能有两个 X；优先使用上一次移动留下的
     /// 亲和性提示。没有提示时，左移取最右停靠点、右移取最左停靠点，保证
     /// 第一次按键进入文字而不是在边界原地打转。
-    fn visual_stop_for_cursor(&self, left: bool) -> Option<GlyphX> {
+    fn visual_stop_for_cursor(&self, left: bool) -> Option<VisualStop> {
         let cursor = self.buffer.cursor();
         let mut candidates = self
             .visual_stops
@@ -1185,57 +1223,22 @@ impl TextInput {
     }
 
     /// 当前视觉停靠点的左/右相邻停靠点。
-    fn visual_neighbor_stop(&self, current: GlyphX, left: bool) -> Option<GlyphX> {
-        let mut best: Option<GlyphX> = None;
-        for glyph in &self.visual_stops {
-            if glyph.byte == current.byte && (glyph.x - current.x).abs() <= 0.01 {
-                continue;
-            }
-            let in_direction = if left {
-                glyph.x < current.x - 0.01
-            } else {
-                glyph.x > current.x + 0.01
-            };
-            if !in_direction {
-                continue;
-            }
-            let forward = glyph.byte > current.byte;
-            let better = match best {
-                None => true,
-                Some(best) if left => {
-                    if glyph.x > best.x + 0.01 {
-                        true
-                    } else if (glyph.x - best.x).abs() <= 0.01 {
-                        let best_forward = best.byte > current.byte;
-                        if forward != best_forward {
-                            forward
-                        } else {
-                            glyph.byte < best.byte
-                        }
-                    } else {
-                        false
-                    }
-                }
-                Some(best) => {
-                    if glyph.x < best.x - 0.01 {
-                        true
-                    } else if (glyph.x - best.x).abs() <= 0.01 {
-                        let best_forward = best.byte > current.byte;
-                        if forward != best_forward {
-                            forward
-                        } else {
-                            glyph.byte > best.byte
-                        }
-                    } else {
-                        false
-                    }
-                }
-            };
-            if better {
-                best = Some(*glyph);
-            }
-        }
-        best
+    fn visual_neighbor_stop(&self, current: VisualStop, left: bool) -> Option<VisualStop> {
+        let index = self
+            .visual_stops
+            .iter()
+            .position(|glyph| glyph.byte == current.byte && (glyph.x - current.x).abs() <= 0.01)?;
+        let neighbor = if left {
+            self.visual_stops[..index]
+                .iter()
+                .rev()
+                .find(|glyph| glyph.byte != current.byte || (glyph.x - current.x).abs() > 0.01)
+        } else {
+            self.visual_stops[index + 1..]
+                .iter()
+                .find(|glyph| glyph.byte != current.byte || (glyph.x - current.x).abs() > 0.01)
+        }?;
+        Some(*neighbor)
     }
 
     /// 按视觉相邻停靠点移动光标；`None` = 当前路径不支持视觉导航，调用方
@@ -1355,6 +1358,13 @@ impl TextInput {
         if repeat && !key.is_repeatable() {
             return EventResult::Handled;
         }
+        // **组字中不碰正文**：预编辑串非空时，删字归输入法管。
+        //
+        // 这道防线必须早于 Ctrl 分支：`Ctrl+Backspace/Delete` 同样是删字，
+        // 不能让下游误投递的按键越过 IME 组合态删掉已提交正文。
+        if !self.preedit.is_empty() && matches!(key, Key::Backspace | Key::Delete) {
+            return EventResult::Handled;
+        }
         // Ctrl 组合优先
         if mods.ctrl {
             match key {
@@ -1408,6 +1418,22 @@ impl TextInput {
                     }
                     return EventResult::Handled;
                 }
+                // Ctrl+Backspace/Delete：按词删除，和 Ctrl+←/→ 使用同一套
+                // 字素簇安全的词边界。
+                Key::Backspace => {
+                    if self.buffer.delete_word_left() {
+                        self.touch_text();
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Handled;
+                }
+                Key::Delete => {
+                    if self.buffer.delete_word_right() {
+                        self.touch_text();
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Handled;
+                }
                 // Ctrl+←/→：按**词**移动（Shift 同时扩展选区）。
                 Key::Left => {
                     if self.buffer.move_word_left(mods.shift) {
@@ -1452,15 +1478,6 @@ impl TextInput {
                 }
                 _ => return EventResult::Ignored,
             }
-        }
-
-        // **组字中不碰正文**：预编辑串非空时，删字归输入法管。
-        //
-        // 正常链路里 DOM 层已经把组字中的按键过滤掉（`event.isComposing`），
-        // 但那是"不抛给我们"而不是"我们不能被误伤"。一旦下游直接投递
-        // `UiEvent::Key`（测试、RPC、将来的其他后端），这里不设防就会删掉已提交的正文。
-        if !self.preedit.is_empty() && matches!(key, Key::Backspace | Key::Delete) {
-            return EventResult::Handled;
         }
 
         match key {
@@ -1716,7 +1733,11 @@ impl Widget for TextInput {
                 }
 
                 // ---- 鼠标 ----
-                UiEvent::MouseDown { pos, button, .. } => {
+                UiEvent::MouseDown {
+                    pos,
+                    button,
+                    modifiers,
+                } => {
                     // 只有命中目标才能改光标/请求捕获。Capture/Bubble 阶段的
                     // 祖先输入框只是事件路径上的一站，不能抢走子控件的输入。
                     if !ctx.is_target() {
@@ -1737,14 +1758,21 @@ impl Widget for TextInput {
                     self.dragging = true;
 
                     let byte = self.byte_at_screen_x(pos.x);
-                    // 双击（同一位置附近、两次间隔在阈值内）→ 选中整词；否则落光标。
-                    if self.is_double_click(*pos) {
+                    if modifiers.shift {
+                        // Shift+点击：保留原锚点，把光标延伸到点击位置。
+                        // 它不参与双击选词，也不应作为下一次双击的起点。
+                        let anchor = self.buffer.anchor();
+                        self.buffer.set_selection(anchor, byte);
+                        self.last_click = None;
+                    } else if self.is_double_click(*pos) {
+                        // 双击（同一位置附近、两次间隔在阈值内）→ 选中整词。
                         self.buffer.select_word_at(byte);
+                        self.last_click = Some((Instant::now(), *pos));
                     } else {
                         self.buffer.set_cursor(byte);
+                        self.last_click = Some((Instant::now(), *pos));
                     }
                     self.visual_caret_hint = None;
-                    self.last_click = Some((Instant::now(), *pos));
                     EventResult::Redraw
                 }
 
@@ -2493,13 +2521,13 @@ mod tests {
         assert_eq!(input.x_of_byte(3), 16.0);
 
         input.buffer.set_cursor(0);
-        for expected in [5, 3, 5, 6, 6] {
+        for expected in [1, 5, 3, 1, 5] {
             key(&mut input, Key::Right, false);
-            assert_eq!(input.cursor(), expected, "Right 必须按 shaped X 递增");
+            assert_eq!(input.cursor(), expected, "Right 必须按完整视觉停靠点前进");
         }
-        for expected in [1, 3, 5, 0, 0] {
+        for expected in [1, 3, 5, 1, 0] {
             key(&mut input, Key::Left, false);
-            assert_eq!(input.cursor(), expected, "Left 必须按 shaped X 递减");
+            assert_eq!(input.cursor(), expected, "Left 必须逐停靠点回退");
         }
     }
 
@@ -2624,7 +2652,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_visual_x_tie_breaks_to_earlier_logical_boundary() {
+    fn duplicate_visual_x_is_walked_as_complete_stop_sequence() {
         struct DuplicateStops;
 
         impl TextMetrics for DuplicateStops {
@@ -2668,8 +2696,30 @@ mod tests {
             input
                 .visual_neighbor_stop(current, false)
                 .map(|glyph| glyph.byte),
+            Some(1),
+            "向右必须先经过重复 X 的第一个逻辑停靠点"
+        );
+        input.buffer.set_cursor(1);
+        let current = input
+            .visual_stop_for_cursor(false)
+            .expect("光标应有视觉停靠点");
+        assert_eq!(
+            input
+                .visual_neighbor_stop(current, false)
+                .map(|glyph| glyph.byte),
             Some(2),
-            "向右进入重复 X 时取更晚逻辑边界"
+            "重复 X 上的两个逻辑停靠点都必须可达"
+        );
+        input.buffer.set_cursor(2);
+        let current = input
+            .visual_stop_for_cursor(false)
+            .expect("光标应有视觉停靠点");
+        assert_eq!(
+            input
+                .visual_neighbor_stop(current, false)
+                .map(|glyph| glyph.byte),
+            Some(3),
+            "越过重复 X 后继续到下一个视觉停靠点"
         );
         input.buffer.set_cursor(3);
         let current = input
@@ -2679,8 +2729,30 @@ mod tests {
             input
                 .visual_neighbor_stop(current, true)
                 .map(|glyph| glyph.byte),
+            Some(2),
+            "向左必须先经过重复 X 的第二个逻辑停靠点"
+        );
+        input.buffer.set_cursor(2);
+        let current = input
+            .visual_stop_for_cursor(true)
+            .expect("光标应有视觉停靠点");
+        assert_eq!(
+            input
+                .visual_neighbor_stop(current, true)
+                .map(|glyph| glyph.byte),
             Some(1),
-            "向左进入重复 X 时取更早逻辑边界"
+            "向左保留重复 X 上的每一个逻辑停靠点"
+        );
+        input.buffer.set_cursor(1);
+        let current = input
+            .visual_stop_for_cursor(true)
+            .expect("光标应有视觉停靠点");
+        assert_eq!(
+            input
+                .visual_neighbor_stop(current, true)
+                .map(|glyph| glyph.byte),
+            Some(0),
+            "向左越过重复 X 后回到起点"
         );
     }
 
@@ -3035,6 +3107,46 @@ mod tests {
             "编辑后点击必须用新排版表（旧排版表里只有两格，会落到末尾 4）"
         );
     }
+
+    #[test]
+    fn shift_click_extends_selection_without_seeding_double_click() {
+        let mut w = TextInput::new("input").with_text("abcdef");
+        mount_focused(&mut w);
+
+        let mut c = ctx();
+        w.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(8.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(w.cursor(), 0);
+        assert_eq!(w.selection(), None);
+
+        let mut c = ctx();
+        w.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(32.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            },
+        );
+        assert_eq!(w.anchor(), 0);
+        assert_eq!(w.cursor(), 3);
+        assert_eq!(w.selection(), Some((0, 3)));
+        assert_eq!(w.buffer().selected_text(), Some("abc"));
+        assert!(
+            w.last_click.is_none(),
+            "Shift+点击不得作为下一次双击选词的起点"
+        );
+    }
+
     #[test]
     fn full_flow_click_shift_select_replace_backspace() {
         let mut w = TextInput::new("input").with_text("abc中");
@@ -3314,6 +3426,35 @@ mod tests {
         );
         assert_eq!(w.text(), "a", "一次退格删掉整个 '中'");
         assert_eq!(w.cursor(), 1);
+    }
+
+    #[test]
+    fn ctrl_backspace_and_delete_remove_adjacent_words() {
+        let mut back = TextInput::new("i.back").with_text("alpha beta  gamma");
+        mount_focused(&mut back);
+        let mut c = ctx();
+
+        assert_eq!(
+            ctrl_key(&mut back, &mut c, Key::Backspace, false),
+            EventResult::Redraw
+        );
+        assert_eq!(back.text(), "alpha beta  ");
+        assert_eq!(back.cursor(), 12);
+
+        let mut forward = TextInput::new("i.forward").with_text("alpha beta  gamma");
+        mount_focused(&mut forward);
+        forward.buffer.set_cursor(0);
+        assert_eq!(
+            ctrl_key(&mut forward, &mut c, Key::Delete, false),
+            EventResult::Redraw
+        );
+        assert_eq!(forward.text(), "beta  gamma");
+        assert_eq!(forward.cursor(), 0);
+
+        forward.buffer.set_selection(0, 5);
+        ctrl_key(&mut forward, &mut c, Key::Backspace, false);
+        assert_eq!(forward.text(), " gamma");
+        assert_eq!(forward.cursor(), 0);
     }
 
     #[test]
@@ -3627,6 +3768,32 @@ mod tests {
         input.event(&mut ctx, &UiEvent::Text("设置".into()));
         assert_eq!(input.text(), "设置", "提交的正文应进 buffer");
         assert!(input.preedit().is_empty(), "提交后必须清空预编辑串");
+    }
+
+    #[test]
+    fn composing_preedit_blocks_ctrl_word_deletion() {
+        let mut input = TextInput::new("ime.word").with_text("alpha beta");
+        mount_focused(&mut input);
+        input.buffer.set_cursor(6);
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Compose("ni".into()));
+        let revision = input.revision();
+        let undo_depth = input.buffer.undo_depth();
+
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Backspace, false),
+            EventResult::Handled
+        );
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Delete, false),
+            EventResult::Handled
+        );
+
+        assert_eq!(input.text(), "alpha beta", "组字中不得删除已提交正文");
+        assert_eq!(input.cursor(), 6);
+        assert_eq!(input.preedit(), "ni", "按键不得吞掉正在组合的预编辑串");
+        assert_eq!(input.revision(), revision);
+        assert_eq!(input.buffer.undo_depth(), undo_depth);
     }
 
     #[test]

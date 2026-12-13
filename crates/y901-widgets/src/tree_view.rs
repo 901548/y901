@@ -490,6 +490,8 @@ impl Widget for TreeView {
                 if index < 0.0 || index as usize >= self.visible.len() {
                     return EventResult::Ignored;
                 }
+                // 虚拟树项与鼠标点击同路径：读屏器选择后焦点归树。
+                ctx.request_focus(self.id.clone());
                 let path = self.visible[index as usize].0.clone();
                 if self.selected.as_ref() == Some(&path) {
                     return EventResult::Handled;
@@ -507,6 +509,8 @@ impl Widget for TreeView {
                 if index < 0.0 || index as usize >= self.visible.len() {
                     return EventResult::Ignored;
                 }
+                // 展开/折叠同样是用户激活；即使当前已是目标状态也要归焦。
+                ctx.request_focus(self.id.clone());
                 let path = self.visible[index as usize].0.clone();
                 let Some(item) = self.item_at(&path) else {
                     return EventResult::Ignored;

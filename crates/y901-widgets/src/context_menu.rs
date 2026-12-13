@@ -3,6 +3,7 @@
 //! 复用现有 `Menu` 作为浮层内容（不另造菜单控件）；本控件只负责：
 //! 把右键位置变成 `anchor`、把菜单挂上浮层、并把选中结果转成回调。
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// 选中回调类型（抽名避免 clippy 的复杂类型警告）。
@@ -10,8 +11,8 @@ type SelectCallback = Rc<dyn Fn(usize, &str)>;
 
 use crate::overlay::Menu;
 use y901_ui::{
-    Constraints, EventCtx, EventResult, MouseButton, Rect, RenderCtx, Role, Semantics, Size,
-    TextMetrics, UiEvent, Widget,
+    Constraints, EventCtx, EventResult, MouseButton, PopupKind, Rect, RenderCtx, Role, Semantics,
+    Size, TextMetrics, UiEvent, Widget,
 };
 
 /// 右键菜单宿主。
@@ -24,6 +25,8 @@ pub struct ContextMenu {
     on_select: Option<SelectCallback>,
     /// 触发区域（通常铺满父容器）
     rect: Rect,
+    /// 菜单浮层的打开态，由 `Menu::watch_open` 回写。
+    open: Rc<Cell<bool>>,
 }
 
 impl ContextMenu {
@@ -35,6 +38,7 @@ impl ContextMenu {
             items,
             on_select: None,
             rect: Rect::ZERO,
+            open: Rc::new(Cell::new(false)),
         }
     }
 
@@ -128,9 +132,10 @@ impl Widget for ContextMenu {
         let items = self.items.clone();
         let label = self.label.clone();
         let cb = self.on_select.clone();
+        let open = self.open.clone();
         ctx.request_popup(
             Box::new(move || {
-                let mut menu = Menu::new(id).items(items).label(label);
+                let mut menu = Menu::new(id).items(items).label(label).watch_open(open);
                 if let Some(cb) = cb {
                     menu = menu.on_select(move |i, label| cb(i, label));
                 }
@@ -154,6 +159,15 @@ impl Widget for ContextMenu {
             .exposed(true)
             .label(self.label.clone())
             .prop("items", self.items.len().to_string());
+        // 非空菜单宿主会响应右键并打开菜单浮层。`Menu::watch_open` 同步
+        // 浮层打开态，因此只在菜单真实存在时声明 controls；关闭后立即清除，
+        // 不会留下悬空的 aria-controls。
+        if !self.items.is_empty() {
+            sem = sem.has_popup(PopupKind::Menu);
+            if self.open.get() {
+                sem = sem.controls(self.menu_id());
+            }
+        }
         // 只有配置了回调，`select` 才有可观察效果；否则不要把空契约暴露给外部工具。
         // 右键菜单弹出后的选项仍由 `Menu` 自己提供 select 动作。
         if self.on_select.is_some() && !self.items.is_empty() {
@@ -319,6 +333,50 @@ mod tests {
         t.layout(Size::new(W as f32, H as f32), &soft());
         t.dispatch(&right_click(Pos::new(20.0, 20.0)));
         assert!(t.popups().is_empty(), "没有菜单项时不应弹出空菜单");
+    }
+
+    #[test]
+    fn semantics_expose_menu_popup_when_closed() {
+        let non_empty = ContextMenu::new("ctx", vec!["复制".into()]);
+        let semantics = non_empty.semantics();
+        assert_eq!(semantics.has_popup, Some(PopupKind::Menu));
+        assert!(
+            semantics.controls.is_empty(),
+            "菜单未打开时不能声明 controls"
+        );
+
+        let empty = ContextMenu::new("empty", Vec::new());
+        assert_eq!(empty.semantics().has_popup, None);
+    }
+
+    #[test]
+    fn open_menu_is_exposed_as_controlled_then_clears_on_close() {
+        let hits = StdRc::new(Cell::new(0));
+        let mut tree = tree_with(hits);
+        assert!(
+            tree.node_semantics("ctx")
+                .expect("宿主节点存在")
+                .controls
+                .is_empty(),
+            "初始语义不应引用尚未挂载的菜单"
+        );
+
+        tree.dispatch(&right_click(Pos::new(40.0, 40.0)));
+        let open = tree.node_semantics("ctx").expect("宿主节点存在");
+        assert_eq!(open.has_popup, Some(PopupKind::Menu));
+        assert_eq!(
+            open.controls,
+            vec!["ctx__menu".to_string()],
+            "菜单挂载后宿主应控制真实浮层"
+        );
+
+        assert!(tree.close_popup("ctx__menu"), "关闭应命中真实浮层");
+        let closed = tree.node_semantics("ctx").expect("宿主节点存在");
+        assert_eq!(closed.has_popup, Some(PopupKind::Menu));
+        assert!(
+            closed.controls.is_empty(),
+            "浮层关闭后 controls 必须立即清空"
+        );
     }
 
     #[test]

@@ -220,6 +220,7 @@ impl Theme {
             || str_eq(name, "tree_item")
             || str_eq(name, "row")
             || str_eq(name, "cell")
+            || str_eq(name, "grid_cell")
         {
             return 4; // list 槽（表格/树一直用这个槽取色）
         }
@@ -228,6 +229,9 @@ impl Theme {
         }
         if str_eq(name, "combobox") {
             return 2; // text_input 槽（下拉框一直按输入框配色）
+        }
+        if str_eq(name, "number_input") {
+            return 2; // text_input 槽（数值框与文本框共用配色）
         }
         if str_eq(name, "progress")
             || str_eq(name, "menu")
@@ -301,11 +305,15 @@ impl Theme {
             || name == "tree_item"
             || name == "row"
             || name == "cell"
+            || name == "grid_cell"
             || name == "column_header"
         {
             return 4; // list 槽
         }
         if name == "combobox" {
+            return 2; // text_input 槽
+        }
+        if name == "number_input" {
             return 2; // text_input 槽
         }
         if name == "progress" || name == "menu" || name == "splitter" {
@@ -808,6 +816,24 @@ mod tests {
         assert_eq!(Theme::slot(Role("timeline")), 0, "未知角色仍回退 panel");
         // 已有槽位的映射不能被新槽位打乱。
         assert_eq!(Theme::slot(Role::SCROLLBAR), 5, "scrollbar 应仍在槽位 5");
+    }
+
+    /// 数值框是独立语义角色，但必须复用文本框配色槽。
+    ///
+    /// 两件事分开：读屏器需要 `spinbutton`；主题只有 8 个槽位，不能为它
+    /// 新增第 9 种颜色。漏掉 `slot` 别名会让数值框静默变成 panel 底色。
+    #[test]
+    fn number_input_uses_text_input_slot_but_keeps_its_own_role() {
+        assert_eq!(Theme::slot(Role::NUMBER_INPUT), 2);
+        assert_eq!(Theme::DARK.slot_index(Role::NUMBER_INPUT), 2);
+        assert_eq!(
+            Theme::DARK.style(Role::NUMBER_INPUT, State::Normal),
+            Theme::DARK.style(Role::TEXT_INPUT, State::Normal)
+        );
+        assert_ne!(Role::NUMBER_INPUT, Role::TEXT_INPUT);
+        assert!(Role::NUMBER_INPUT.is_text_editing());
+        assert!(Role::TEXT_INPUT.is_text_editing());
+        assert!(!Role::BUTTON.is_text_editing());
     }
 
     /// **列表项 hover 必须与面板 hover 不同** —— 否则菜单/下拉的 hover 高亮看不见。

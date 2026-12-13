@@ -1185,6 +1185,8 @@ impl Widget for ListView {
                 if !self.row_visible(index) {
                     return EventResult::Ignored;
                 }
+                // 虚拟行点击必须和鼠标点击一样把焦点交给列表本身。
+                ctx.request_focus(self.id.clone());
                 let changed = self.select(Some(index));
                 self.notify_active(index);
                 self.notify_selection_changed();

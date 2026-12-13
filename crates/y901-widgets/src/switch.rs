@@ -213,6 +213,9 @@ impl Widget for Switch {
             }
             // 读屏器把"切换"映射成 Click（AccessKit 没有 Toggle 动作）。
             UiEvent::Action { name, .. } if name == "click" || name == "toggle" => {
+                // 与鼠标路径一致：读屏器激活后焦点归控件，焦点代理才能
+                // 播报切换后的开关状态。
+                ctx.request_focus(self.id.clone());
                 self.toggle_with_animation(ctx);
                 EventResult::Redraw
             }
@@ -383,6 +386,11 @@ mod tests {
         };
 
         assert_eq!(sw.event(&mut ctx, &event), EventResult::Redraw);
+        assert_eq!(
+            ctx.focus_request.as_deref(),
+            Some("s"),
+            "读屏器 Click 后焦点应归开关"
+        );
         assert!(sw.checked(), "读屏器 Click 应打开开关");
         assert_eq!(ctx.anim_requests.len(), 1, "读屏器切换也应启动滑块动画");
         assert_eq!(ctx.commands.len(), 1, "读屏器切换应通知应用");

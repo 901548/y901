@@ -260,6 +260,511 @@ pub(crate) fn build_a11y_demo_page() -> UiTree {
     tree
 }
 
+/// **Dock 分隔条无障碍验收页**：三条真实分隔条 + 三个纯展示面板。
+///
+/// 页面只服务 `www/a11y-dock.html` 的真实 Chrome AX 验收：侧栏/底栏尺寸固定，
+/// 分隔条虚拟节点 id 可预测（`dock-demo#split-left|right|bottom`），不会改变
+/// 其它演示页的像素基线或 Tab 顺序。
+#[cfg(all(target_arch = "wasm32", feature = "a11y"))]
+pub(crate) fn build_a11y_dock_demo_page() -> UiTree {
+    use y901_widgets::DockLayout;
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let panel = |id: &str, title: &str| {
+        Flex::column(id)
+            .background(theme.style(Role::PANEL, State::Hovered).bg)
+            .radius(8.0)
+            .border(theme.divider_color(), 1.0)
+            .padding(Edges::all(16.0))
+            .gap(8.0)
+            .push(Box::new(
+                TextLabel::new(format!("{id}-title"), title)
+                    .size(15.0)
+                    .bold()
+                    .color(text_fg),
+            ))
+            .push(Box::new(
+                TextLabel::new(format!("{id}-hint"), "方向键调整；F6 切换")
+                    .size(12.0)
+                    .color(muted),
+            ))
+    };
+
+    let dock = DockLayout::new("dock-demo", Box::new(panel("dock-center", "中心面板")))
+        .left(Box::new(panel("dock-left", "左侧面板")), 200.0)
+        .right(Box::new(panel("dock-right", "右侧面板")), 240.0)
+        .bottom(Box::new(panel("dock-bottom", "底部面板")), 120.0)
+        .label("停靠区")
+        .flex_item(FlexItem::fill());
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("title", "停靠区无障碍验收")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new("hint", "点击分隔条或按 Tab 聚焦停靠区，再用方向键调整")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(dock));
+
+    UiTree::new(Box::new(root))
+}
+
+/// **SplitView 无障碍验收页**：单个左右分栏 + 稳定的 `separator` 节点。
+///
+/// 页面只服务 `www/a11y-split.html`：默认比例固定为 0.28，供真实 Chrome
+/// 验证方向、数值、默认激活聚焦、方向键步进和焦点代理描述。独立页面不会
+/// 改变其它演示页的 Tab 顺序或像素基线。
+#[cfg(all(target_arch = "wasm32", feature = "a11y"))]
+pub(crate) fn build_a11y_split_demo_page() -> UiTree {
+    use y901_widgets::SplitView;
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let panel = |id: &str, title: &str, hint: &str| {
+        Flex::column(id)
+            .background(card_bg)
+            .radius(8.0)
+            .border(theme.divider_color(), 1.0)
+            .padding(Edges::all(16.0))
+            .gap(8.0)
+            .push(Box::new(
+                TextLabel::new(format!("{id}-title"), title)
+                    .size(15.0)
+                    .bold()
+                    .color(text_fg),
+            ))
+            .push(Box::new(
+                TextLabel::new(format!("{id}-hint"), hint)
+                    .size(12.0)
+                    .color(muted),
+            ))
+    };
+
+    let split = SplitView::horizontal(
+        "split-demo",
+        Box::new(panel("split-left", "左栏", "方向键调整分栏比例")),
+        Box::new(panel("split-right", "右栏", "比例范围 0.00 到 1.00")),
+    )
+    .label("编辑分栏")
+    .ratio(0.28)
+    .flex_item(FlexItem::fill());
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("title", "分栏无障碍验收")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new("hint", "点击分隔条聚焦，再用左右方向键调整比例")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(split));
+
+    UiTree::new(Box::new(root))
+}
+
+/// **Slider 无障碍验收页**：单个水平滑杆 + 稳定的 `slider` 节点。
+///
+/// 页面只服务 `www/a11y-slider.html`：初始值固定 0.40、步长 0.05，供真实
+/// Chrome 验证方向、范围、默认激活聚焦、方向键步进和焦点代理描述。
+#[cfg(all(target_arch = "wasm32", feature = "a11y"))]
+pub(crate) fn build_a11y_slider_demo_page() -> UiTree {
+    use y901_widgets::Slider;
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let slider = Slider::new("slider-demo", 0.40).label("音量").step(0.05);
+
+    let card = Flex::column("slider-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(20.0))
+        .gap(12.0)
+        .push(Box::new(
+            TextLabel::new("slider-title", "音量")
+                .size(15.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(slider))
+        .push(Box::new(
+            TextLabel::new("slider-hint", "方向键每次调整 5%；Home / End 到两端")
+                .size(12.0)
+                .color(muted),
+        ));
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("title", "滑杆无障碍验收")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new("hint", "点击滑杆聚焦，再用左右方向键调整音量")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(card));
+
+    UiTree::new(Box::new(root))
+}
+
+/// **切换类控件无障碍验收页**：复选框、开关与单选组同页。
+///
+/// 页面只服务 `www/a11y-toggles.html`：复选框初始未勾选、开关初始关闭、
+/// 单选组初始选中"稳定版"。真实 Chrome 通过隐藏 ARIA 节点的默认激活
+/// 验证 click → 状态切换、焦点归控件、`aria-checked`/AX 状态同步，以及
+/// 单选组虚拟子项的 `click → select(index)` 与活动后代播报。
+#[cfg(all(target_arch = "wasm32", feature = "a11y"))]
+pub(crate) fn build_a11y_toggles_demo_page() -> UiTree {
+    use y901_widgets::{Checkbox, RadioGroup, Switch};
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let checkbox = Checkbox::new("sync-check", "启用同步", false);
+    let switch = Switch::new("auto-save-switch", false).label("自动保存");
+    let radio = RadioGroup::new(
+        "update-channel",
+        vec!["稳定版".into(), "测试版".into(), "每日构建".into()],
+        Some(0),
+    )
+    .label("更新通道");
+
+    let toggle_row = Flex::row("toggle-row")
+        .gap(32.0)
+        .align(Align::Center)
+        .push(Box::new(checkbox))
+        .push(Box::new(switch));
+
+    let card = Flex::column("toggles-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(20.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("toggles-title", "同步与更新")
+                .size(15.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(toggle_row))
+        .push(Box::new(
+            TextLabel::new("channel-title", "更新通道")
+                .size(13.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(radio))
+        .push(Box::new(
+            TextLabel::new(
+                "toggles-hint",
+                "读屏器点击：复选框/开关直接切换，单选项通过 select(index) 选中",
+            )
+            .size(12.0)
+            .color(muted),
+        ));
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("title", "切换控件无障碍验收")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new(
+                "hint",
+                "默认激活后焦点应落在控件上，复选框/开关/单选项的 AX 状态同步",
+            )
+            .size(13.0)
+            .color(muted),
+        ))
+        .push(Box::new(card));
+
+    UiTree::new(Box::new(root))
+}
+
+/// **复合控件激活归焦验收页**：五个虚拟子项容器同页，验证真实浏览器里
+/// DOM 默认激活后焦点回到父控件，而不是停在 ARIA 镜像节点上。
+///
+/// 覆盖 Tabs 页签、TreeView 项、ListView 行、Table 单元格/可排序列头与
+/// Accordion 头部；最后一个手风琴分组禁用，用来确认无效激活不会抢走焦点。
+/// 独立页面避免改变已有验收页的 Tab 顺序和整页像素基线。
+#[cfg(all(target_arch = "wasm32", feature = "a11y"))]
+pub(crate) fn build_a11y_composite_focus_demo_page() -> UiTree {
+    use y901_widgets::{Accordion, AccordionSection, ListView, Tabs, TreeItem, TreeView};
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let views = Tabs::new(
+        "views",
+        vec!["概览".into(), "活动".into(), "设置".into()],
+        Box::new(|_, _, _, _| {}),
+    )
+    .label("工作区视图")
+    .flex_item(FlexItem::fill());
+    let tabs_card = Flex::column("tabs-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(14.0))
+        .gap(8.0)
+        .flex_item(FlexItem::fill())
+        .push(Box::new(
+            TextLabel::new("tabs-card-title", "标签页")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(views));
+
+    let sections = Accordion::new(
+        "sections",
+        vec![
+            AccordionSection::with_content("基础", "默认展开；点击标题后父控件持焦。"),
+            AccordionSection::with_content("高级", "点击后应展开并同步读屏焦点摘要。"),
+            AccordionSection::with_content("禁用分区", "该节不得抢走焦点。").disabled(true),
+        ],
+    )
+    .label("帮助分组")
+    .single()
+    .flex_item(FlexItem::fill());
+    let sections_card = Flex::column("sections-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(14.0))
+        .gap(8.0)
+        .flex_item(FlexItem::fill())
+        .push(Box::new(
+            TextLabel::new("sections-card-title", "手风琴")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(sections));
+
+    let files = TreeView::new(
+        "files",
+        vec![
+            TreeItem::branch(
+                "src",
+                vec![TreeItem::leaf("main.rs"), TreeItem::leaf("lib.rs")],
+            ),
+            TreeItem::leaf("README.md"),
+        ],
+    )
+    .label("项目文件")
+    .flex_item(FlexItem::fill());
+    let files_card = Flex::column("files-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(14.0))
+        .gap(8.0)
+        .flex_item(FlexItem::fill())
+        .push(Box::new(
+            TextLabel::new("files-card-title", "树视图")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(files));
+
+    let task_labels = vec![
+        "构建成功".to_string(),
+        "运行测试".to_string(),
+        "生成报告".to_string(),
+        "清理缓存".to_string(),
+    ];
+    let labels_for_a11y = task_labels.clone();
+    let tasks = ListView::from_strings("tasks", task_labels)
+        .label("最近任务")
+        .row_labeler(move |i| labels_for_a11y.get(i).cloned().unwrap_or_default())
+        .flex_item(FlexItem::fill());
+    let tasks_card = Flex::column("tasks-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(14.0))
+        .gap(8.0)
+        .flex_item(FlexItem::fill())
+        .push(Box::new(
+            TextLabel::new("tasks-card-title", "列表视图")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(tasks));
+
+    let table = Table::new("data-table")
+        .label("任务表格")
+        .column(TableColumn::fixed("步骤", 88.0))
+        .column(TableColumn::flex("状态"))
+        .row(vec!["发布".into(), "失败".into()])
+        .row(vec!["构建".into(), "成功".into()])
+        .flex_item(FlexItem::fill());
+    let table_card = Flex::column("table-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(14.0))
+        .gap(8.0)
+        .flex_item(FlexItem::fill())
+        .push(Box::new(
+            TextLabel::new("table-card-title", "表格视图")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(table));
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(20.0))
+        .gap(12.0)
+        .push(Box::new(
+            TextLabel::new("title", "复合控件激活归焦")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new(
+                "hint",
+                "点击隐藏 ARIA 子项：焦点必须回到对应父控件，活动后代同步",
+            )
+            .size(13.0)
+            .color(muted),
+        ))
+        .push(Box::new(
+            Flex::row("top-row")
+                .gap(12.0)
+                .flex_item(FlexItem::height(190.0))
+                .push(Box::new(tabs_card))
+                .push(Box::new(sections_card)),
+        ))
+        .push(Box::new(
+            Flex::row("bottom-row")
+                .gap(12.0)
+                .flex_item(FlexItem::fill())
+                .push(Box::new(files_card))
+                .push(Box::new(tasks_card))
+                .push(Box::new(table_card)),
+        ));
+
+    UiTree::new(Box::new(root))
+}
+
+/// **DatePicker 无障碍验收页**：固定日期、范围边界、禁用控件与日历弹层。
+///
+/// 页面故意使用固定日期，避免真实浏览器验收依赖当天日期。`due` 的初始值
+/// 是 2026-12-13，范围 2026-12-01..2027-01-15；PageDown 到 2027-01 后，
+/// 16 日以后是禁用格。`locked-date` 禁用，用来验证默认激活不会打开弹层或抢焦。
+#[cfg(all(target_arch = "wasm32", feature = "a11y"))]
+pub(crate) fn build_a11y_date_picker_demo_page() -> UiTree {
+    use y901_widgets::{Date, DatePicker};
+
+    let theme = Theme::DARK;
+    let panel_bg = theme.style(Role::PANEL, State::Normal).bg;
+    let card_bg = theme.style(Role::PANEL, State::Hovered).bg;
+    let text_fg = theme.style(Role::TEXT, State::Normal).fg;
+    let muted = theme.muted_text_color();
+
+    let min = Date::new(2026, 12, 1).expect("验收页最小日期必须合法");
+    let max = Date::new(2027, 1, 15).expect("验收页最大日期必须合法");
+    let due = DatePicker::new("due")
+        .label("截止日期")
+        .value(Date::new(2026, 12, 13).expect("验收页初始日期必须合法"))
+        .min_date(min)
+        .max_date(max)
+        .flex_item(FlexItem::height(36.0));
+    let locked = DatePicker::new("locked-date")
+        .label("锁定日期")
+        .value(Date::new(2026, 12, 13).expect("验收页锁定日期必须合法"))
+        .disabled(true)
+        .flex_item(FlexItem::height(36.0));
+
+    let card = Flex::column("date-card")
+        .background(card_bg)
+        .radius(8.0)
+        .border(theme.divider_color(), 1.0)
+        .padding(Edges::all(16.0))
+        .gap(10.0)
+        .push(Box::new(
+            TextLabel::new("due-label", "截止日期")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(due))
+        .push(Box::new(
+            TextLabel::new("locked-label", "锁定日期（禁用）")
+                .size(13.0)
+                .color(muted),
+        ))
+        .push(Box::new(locked));
+
+    let root = Flex::column("root")
+        .background(panel_bg)
+        .padding(Edges::all(24.0))
+        .gap(16.0)
+        .push(Box::new(
+            TextLabel::new("title", "日期选择器无障碍验收")
+                .size(24.0)
+                .bold()
+                .color(text_fg),
+        ))
+        .push(Box::new(
+            TextLabel::new(
+                "hint",
+                "激活组合框打开日历；方向键/PageUp/PageDown 移动，Enter 或点击日期确认",
+            )
+            .size(13.0)
+            .color(muted),
+        ))
+        .push(Box::new(card));
+
+    UiTree::new(Box::new(root))
+}
+
 /// **表单校验无障碍验收页**：required / invalid / live region / 敏感脱敏。
 ///
 /// 独立页面不改变 `a11y.html` 的 Tab 顺序与已有 jsdom/CDP 断言。三个字段分别提供：

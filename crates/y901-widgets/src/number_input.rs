@@ -13,11 +13,16 @@
 //! |---|---|
 //! | 数字 / `-` / `.` | 追加到编辑缓冲（越界字符直接忽略） |
 //! | 换行 / 段落分隔符 | 直接忽略（数值框永远保持单行） |
-//! | Backspace | 删一个字符 |
-//! | ← / → | 移动编辑光标 |
+//! | Backspace / Delete | 删光标前/后一个字符（有选区时删选区） |
+//! | Ctrl+Backspace / Ctrl+Delete | 按 UAX #29 字素簇边界删前/后一个词 |
+//! | ← / → / Ctrl+← / Ctrl+→ | 移动编辑光标 / 按词移动（Shift 扩展选区） |
+//! | Ctrl+A / C / X / V | 全选、复制、剪切、粘贴（只保留数值字符） |
+//! | Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | 撤销 / 重做 |
 //! | Home / End / Ctrl+Home / Ctrl+End | 跳到缓冲文首/文末（Shift 扩展选区） |
 //! | ↑ / ↓ | 按 `step` 加减（`Shift` × 10） |
 //! | 滚轮 | 按 `step` 加减（正数向上；`Shift` × 10） |
+//! | 鼠标单击 / 拖拽 | 按实测字形宽度定位光标 / 扩展选区 |
+//! | 鼠标双击 | 全选当前数值文本 |
 //! | Enter | 提交（解析 → 钳制 → 规范化 → 发命令） |
 //! | Esc | 放弃编辑，恢复上一个已提交值 |
 //!
@@ -26,11 +31,16 @@
 //! 观察；按 `Enter` 还可通过 [`NumberInput::on_submit`] / [`NumberInput::submit_command`]
 //! 单独收到确认事件。命令参数均为 `{"value": f64}`。
 
+use std::time::Duration;
+
+use crate::clipboard::{Clipboard, NullClipboard};
+use web_time::Instant;
 use y901_ui::widget::FlexItem;
 use y901_ui::TextBuffer;
 use y901_ui::{
     Color, Constraints, EventCtx, EventPhase, EventResult, InputKind, Key, Pos, Rect, RenderCtx,
     Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 数值变化 / 提交回调的统一签名。
@@ -49,6 +59,56 @@ enum CommitOutcome {
     Changed,
 }
 
+/// 把浏览器/剪贴板文本过滤成数值框可接受的单行文本。
+///
+/// 返回的 `offsets` 把原文字节偏移映射到净化后的偏移；非法字符区间折叠到同一
+/// 位置，因此快照里的选区不会指向半个字符或越界。负号沿用逐键规则：空缓冲
+/// 可直接插入，只有前导零时把负号移到最前面。
+fn sanitize_numeric_text(text: &str, decimals: usize) -> (String, Vec<usize>) {
+    let mut out = String::new();
+    let mut offsets = vec![0usize; text.len() + 1];
+    let mut seen_dot = false;
+    let mut leading_minus = false;
+    for (start, ch) in text.char_indices() {
+        let end = start + ch.len_utf8();
+        let new_start = out.len();
+        for slot in &mut offsets[start..end] {
+            *slot = new_start;
+        }
+        match ch {
+            '0'..='9' => out.push(ch),
+            '.' if decimals > 0 && !seen_dot => {
+                seen_dot = true;
+                out.push('.');
+            }
+            '-' if out.is_empty() => out.push('-'),
+            '-' if !leading_minus && !out.contains('-') && out.chars().all(|c| c == '0') => {
+                // 延迟插入：先按原位置记录所有偏移，最后统一后移一位，
+                // 否则负号之前的光标会被映射到 "-0" 的负号与零之间。
+                leading_minus = true;
+            }
+            _ => {}
+        }
+        offsets[end] = out.len();
+    }
+    if leading_minus {
+        out.insert(0, '-');
+        for offset in &mut offsets {
+            *offset += 1;
+        }
+    }
+    offsets[text.len()] = out.len();
+    (out, offsets)
+}
+
+fn action_arg_usize(args: &y901_ui::json::Json, key: &str, fallback: usize) -> usize {
+    args.get(key)
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.min(usize::MAX as f64) as usize)
+        .unwrap_or(fallback)
+}
+
 /// 数值输入框。
 pub struct NumberInput {
     id: String,
@@ -63,6 +123,8 @@ pub struct NumberInput {
     /// 需要真实的光标与 Shift 选区；数值框只接受很少的字符，但光标语义
     /// 应与单行文本输入一致。
     buffer: Option<TextBuffer>,
+    /// 剪贴板：默认空实现；应用可注入系统剪贴板。
+    clipboard: Box<dyn Clipboard>,
     /// 是否持有焦点。
     focused: bool,
     /// 步进值（↑↓ 的粒度）。
@@ -84,6 +146,30 @@ pub struct NumberInput {
     /// 是否禁用。
     disabled: bool,
     rect: Rect,
+    /// 编辑文本各字节边界的横坐标，供鼠标点击定位光标。
+    ///
+    /// 数值框虽然字符集很小，但比例字体下 `1`、`.`、`-` 的宽度并不相同，
+    /// 不能按 `字符数 × 单元格宽` 推算。这里保存的是最近一次
+    /// `measure`/`render` 用真实字体度量出的结果。
+    caret_stops: Vec<(usize, f32)>,
+    /// `caret_stops` 对应的文本；文本变化时重建。
+    caret_stops_text: String,
+    /// `caret_stops` 使用的 DPI 缩放；缩放变化时同一文本也必须重建。
+    caret_stops_scale: f32,
+    /// 首次点击发生在 `Focus(true)` 之前时，先记住目标字节，等焦点真正
+    /// 授予后再落到新建立的编辑缓冲上。
+    pending_caret: Option<usize>,
+    /// 首次点击若是双击，焦点授予后应全选而不是只落光标。
+    pending_select_all: bool,
+    /// 当前左键拖拽是否仍在扩展选区。
+    dragging: bool,
+    /// 指针捕获是否由本控件持有；MouseUp 只在持有时请求释放。
+    capture_owned: bool,
+    /// 上一次左键按下的时间与位置，用于识别双击。
+    last_click: Option<(Instant, Pos)>,
+    /// 双击判定间隔；未显式设置时跟随 `EventCtx` 的平台值。
+    double_click_window: Duration,
+    double_click_window_explicit: bool,
     item: FlexItem,
     scale: f32,
 }
@@ -102,6 +188,7 @@ impl NumberInput {
             key,
             value,
             buffer: None,
+            clipboard: Box::new(NullClipboard),
             focused: false,
             step: 1.0,
             min: None,
@@ -113,6 +200,16 @@ impl NumberInput {
             submit_command: None,
             disabled: false,
             rect: Rect::ZERO,
+            caret_stops: Vec::new(),
+            caret_stops_text: String::new(),
+            caret_stops_scale: 0.0,
+            pending_caret: None,
+            pending_select_all: false,
+            dragging: false,
+            capture_owned: false,
+            last_click: None,
+            double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
+            double_click_window_explicit: false,
             item: FlexItem::default(),
             scale: 1.0,
         }
@@ -151,6 +248,30 @@ impl NumberInput {
         // 旧实现里 `value()` 仍是 1.23456，而框里显示 1.23、`semantics` 也写 1.23。
         self.value = self.clamp(self.round(self.value));
         self
+    }
+
+    /// 注入剪贴板实现（默认 `NullClipboard`：复制/剪切/粘贴退化为无操作）。
+    ///
+    /// 数值框只会把可接受数字、单个小数点和前导负号写入缓冲；粘贴内容里的
+    /// 其它字符会被忽略，与逐键输入使用同一套过滤规则。
+    pub fn with_clipboard(mut self, clipboard: Box<dyn Clipboard>) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
+    /// 设置双击全选的最大间隔。
+    ///
+    /// 未调用本方法时，控件跟随 [`y901_ui::UiTree::set_double_click_window`]
+    /// 注入的平台值；`Duration::ZERO` 等价于禁用双击全选。
+    pub fn double_click_window(mut self, window: Duration) -> Self {
+        self.double_click_window = window;
+        self.double_click_window_explicit = true;
+        self
+    }
+
+    /// 当前双击全选判定间隔。
+    pub fn get_double_click_window(&self) -> Duration {
+        self.double_click_window
     }
 
     /// 已提交值变化时发出的命令（参数 `{"value": f64}`）。
@@ -231,6 +352,7 @@ impl NumberInput {
         }
         self.disabled = on;
         if on {
+            self.clear_pointer_gesture();
             self.buffer = None;
         } else if self.focused {
             // 框架焦点仍在同 id 时，set_disabled(false) 的调用方通常不会
@@ -263,6 +385,7 @@ impl NumberInput {
     /// 外部编辑，仍会通知。
     pub fn set_value(&mut self, v: f64) -> bool {
         if self.store_value(v) {
+            self.clear_pointer_gesture();
             self.buffer = None;
             true
         } else {
@@ -309,6 +432,7 @@ impl NumberInput {
 
     /// 解析并消费编辑缓冲。
     fn commit_buffer(&mut self) -> CommitOutcome {
+        self.clear_pointer_gesture();
         let Some(raw) = self.buffer.take() else {
             return CommitOutcome::NoBuffer;
         };
@@ -375,10 +499,8 @@ impl NumberInput {
         before != (buf.anchor(), buf.cursor())
     }
 
-    /// 在光标处插入字符（只接受数字 / 一个点 / 前导负号）。
-    fn push_char(&mut self, ch: char) -> bool {
-        let decimals = self.decimals;
-        let buf = self.ensure_buffer();
+    /// 在缓冲中插入一个字符（只接受数字 / 一个点 / 前导负号）。
+    fn push_char_into(buf: &mut TextBuffer, ch: char, decimals: usize) -> bool {
         let text = buf.text().to_string();
         match ch {
             '0'..='9' => buf.insert_char(ch),
@@ -400,6 +522,155 @@ impl NumberInput {
             _ => return false,
         }
         true
+    }
+
+    /// 复制当前选区；返回是否真的写入了剪贴板。
+    fn copy_selection(&mut self) -> bool {
+        let selected = self
+            .buffer
+            .as_ref()
+            .and_then(TextBuffer::selected_text)
+            .map(str::to_string);
+        if let Some(selected) = selected {
+            self.clipboard.set(&selected);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 批量输入文本（粘贴 / IME / 多字符键入）。
+    ///
+    /// 逐字符复用与键入完全相同的数值过滤，但最终只向真实缓冲写一次，
+    /// 因此整次粘贴是**一个撤销步骤**。若逐字符直接编辑真实缓冲，负号归一化
+    /// 走 `replace_text`（另一编辑类别），再输入数字就会被拆成两步撤销。
+    fn insert_filtered_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let decimals = self.decimals;
+        let (base, anchor, cursor) = {
+            let buf = self.ensure_buffer();
+            (buf.text().to_string(), buf.anchor(), buf.cursor())
+        };
+        let mut scratch = TextBuffer::from_text(base);
+        scratch.set_selection(anchor, cursor);
+        let mut accepted = false;
+        for ch in text.chars() {
+            accepted |= Self::push_char_into(&mut scratch, ch, decimals);
+        }
+        if !accepted {
+            return false;
+        }
+        let next_text = scratch.text().to_string();
+        let anchor = scratch.anchor();
+        let cursor = scratch.cursor();
+        if let Some(buf) = self.buffer.as_mut() {
+            buf.replace_text(next_text, anchor, cursor);
+        }
+        true
+    }
+
+    /// 重建点击定位表。`width_of` 必须与绘制使用同一套字体度量。
+    fn refresh_caret_stops(&mut self, text: &str, mut width_of: impl FnMut(&str) -> f32) {
+        if self.caret_stops_text == text && self.caret_stops_scale == self.scale {
+            return;
+        }
+        self.caret_stops.clear();
+        self.caret_stops.push((0, 0.0));
+        let mut previous = 0.0f32;
+        for (start, ch) in text.char_indices() {
+            let end = start + ch.len_utf8();
+            let measured = width_of(&text[..end]);
+            let x = if measured.is_finite() {
+                measured.max(previous).max(0.0)
+            } else {
+                previous
+            };
+            self.caret_stops.push((end, x));
+            previous = x;
+        }
+        self.caret_stops_text.clear();
+        self.caret_stops_text.push_str(text);
+        self.caret_stops_scale = self.scale;
+    }
+
+    /// 屏幕 X → 最近的字符边界（最终由 `TextBuffer` 吸附到字素簇）。
+    /// 点击落在字符左半边时取前边界，
+    /// 右半边时取后边界；超出文本宽度则落到末尾。
+    fn caret_byte_at(&self, x: f32) -> usize {
+        if self.caret_stops.is_empty() {
+            return 0;
+        }
+        let pad = 8.0 * self.scale;
+        let local = x - (self.rect.x + pad);
+        let mut best = self.caret_stops[0].0;
+        let mut best_distance = f32::INFINITY;
+        for &(byte, stop_x) in &self.caret_stops {
+            let distance = (local - stop_x).abs();
+            if distance < best_distance {
+                best = byte;
+                best_distance = distance;
+            }
+        }
+        best
+    }
+
+    /// 这次按下是否算双击（同位置、间隔在平台窗口内）。
+    fn is_double_click(&self, pos: Pos) -> bool {
+        const TOLERANCE: f32 = 4.0;
+        match self.last_click {
+            Some((at, prev))
+                if !self.double_click_window.is_zero()
+                    && at.elapsed() <= self.double_click_window =>
+            {
+                (prev.x - pos.x).abs() <= TOLERANCE && (prev.y - pos.y).abs() <= TOLERANCE
+            }
+            _ => false,
+        }
+    }
+
+    /// 未显式覆盖时跟随树级平台双击间隔。
+    fn sync_double_click_window(&mut self, ctx: &EventCtx) {
+        if !self.double_click_window_explicit {
+            self.double_click_window = ctx.double_click_window();
+        }
+    }
+
+    /// 丢弃只对旧文本/旧指针手势有效的状态。
+    ///
+    /// **不清 `capture_owned`**：整体替换可能发生在拖拽中，后续 MouseUp
+    /// 仍必须由本控件释放捕获，否则指针会被永久卡住。
+    fn clear_pointer_gesture(&mut self) {
+        self.pending_caret = None;
+        self.pending_select_all = false;
+        self.dragging = false;
+        self.last_click = None;
+    }
+
+    /// 只在本控件确实持有捕获时请求释放。
+    fn release_own_capture(&mut self, ctx: &mut EventCtx) -> bool {
+        if !self.capture_owned {
+            return false;
+        }
+        self.capture_owned = false;
+        ctx.release_pointer_capture();
+        true
+    }
+
+    /// 应用一次全文 + 选区快照；`raw` 中非法字符会被过滤并重映射选区。
+    fn apply_text_snapshot(&mut self, raw: &str, anchor: usize, cursor: usize) -> bool {
+        self.clear_pointer_gesture();
+        let raw_len = raw.len();
+        let anchor = anchor.min(raw_len);
+        let cursor = cursor.min(raw_len);
+        let (text, offsets) = sanitize_numeric_text(raw, self.decimals);
+        let anchor = offsets[anchor];
+        let cursor = offsets[cursor];
+        let before = self.buffer.as_ref().map(|b| (b.anchor(), b.cursor()));
+        let text_changed = self.ensure_buffer().replace_text(text, anchor, cursor);
+        let after = self.buffer.as_ref().map(|b| (b.anchor(), b.cursor()));
+        text_changed || before != after
     }
 
     /// 按步进加减（`Shift` × 10）。
@@ -454,7 +725,7 @@ impl Widget for NumberInput {
     }
 
     fn role(&self) -> Role {
-        Role::TEXT_INPUT
+        Role::NUMBER_INPUT
     }
 
     fn flex(&self) -> FlexItem {
@@ -465,6 +736,11 @@ impl Widget for NumberInput {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.dragging = false;
+        self.capture_owned = false;
+    }
+
     fn measure(
         &mut self,
         m: &dyn TextMetrics,
@@ -472,6 +748,9 @@ impl Widget for NumberInput {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         self.scale = m.scale();
+        let text = self.display_text();
+        let style = TextStyle::default();
+        self.refresh_caret_stops(&text, |prefix| m.measure_text(prefix, &style).w);
         let h = (m.line_height(&TextStyle::default()) + 8.0 * self.scale).max(28.0 * self.scale);
         c.constrain(Size::new(c.max.w, h))
     }
@@ -489,11 +768,13 @@ impl Widget for NumberInput {
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
+        self.sync_double_click_window(ctx);
 
         // 焦点撤销必须**即使控件已禁用**也处理：否则框架收回焦点时，
         // 内部 `focused` 会一直停在 true，临时缓冲也可能残留到重新启用之后。
         if matches!(event, UiEvent::Focus(false)) {
             let was_focused = self.focused;
+            self.clear_pointer_gesture();
             self.focused = false;
             if self.disabled {
                 let had_buffer = self.buffer.take().is_some();
@@ -533,19 +814,90 @@ impl Widget for NumberInput {
         }
 
         match event {
-            UiEvent::MouseDown { pos, .. } if self.rect.contains(*pos) => {
+            UiEvent::MouseDown {
+                pos,
+                button,
+                modifiers,
+            } if self.rect.contains(*pos) => {
+                if !ctx.is_target() || !matches!(button, y901_ui::MouseButton::Left) {
+                    return EventResult::Ignored;
+                }
                 // 只**请求**焦点，不在这里假定成功：请求可能被 Modal 作用域拒绝。
                 // 真正的 focused/编辑缓冲由框架的 Focus(true) 事件建立（单一真相）。
                 ctx.request_focus(self.id.clone());
+                // 捕获指针：拖出控件后仍能收到 MouseMove（拖拽选中靠它）。
+                ctx.set_pointer_capture(self.id.clone());
+                self.capture_owned = true;
+                self.dragging = true;
+
+                let caret = self.caret_byte_at(pos.x);
+                let extend = modifiers.shift && self.focused;
+                let select_all = !extend && self.is_double_click(*pos);
+                if self.focused {
+                    let buf = self.ensure_buffer();
+                    if extend {
+                        let anchor = buf.anchor();
+                        buf.set_selection(anchor, caret);
+                    } else if select_all {
+                        buf.select_all();
+                    } else {
+                        buf.set_cursor(caret);
+                    }
+                } else {
+                    // 首次点击的落点要等 Focus(true) 建好缓冲后才能应用。
+                    self.pending_caret = Some(caret);
+                    self.pending_select_all = select_all;
+                }
+                self.last_click = if extend {
+                    None
+                } else {
+                    Some((Instant::now(), *pos))
+                };
                 EventResult::Redraw
+            }
+            UiEvent::MouseMove { pos } => {
+                if !self.dragging || !self.focused {
+                    return EventResult::Ignored;
+                }
+                let byte = self.caret_byte_at(pos.x);
+                let Some(buf) = self.buffer.as_mut() else {
+                    return EventResult::Ignored;
+                };
+                let anchor = buf.anchor();
+                buf.set_selection(anchor, byte);
+                EventResult::Redraw
+            }
+            UiEvent::MouseUp { .. } => {
+                if !ctx.is_target() {
+                    return EventResult::Ignored;
+                }
+                let was_dragging = self.dragging;
+                self.dragging = false;
+                // 拖拽态可能已被程序化替换清掉，但捕获仍是本控件持有；
+                // MouseUp 必须释放，否则指针会被永久卡住。
+                let released = self.release_own_capture(ctx);
+                if was_dragging || released {
+                    EventResult::Handled
+                } else {
+                    EventResult::Ignored
+                }
             }
             UiEvent::Focus(true) => {
                 // 首次获焦时预填当前值；重复 Focus(true) 不能覆盖用户正在编辑的缓冲。
                 if !self.focused {
-                    self.buffer = Some(TextBuffer::from_text(format!(
-                        "{:.*}",
-                        self.decimals, self.value
-                    )));
+                    let mut buffer =
+                        TextBuffer::from_text(format!("{:.*}", self.decimals, self.value));
+                    if self.pending_select_all {
+                        buffer.select_all();
+                    } else if let Some(caret) = self.pending_caret.take() {
+                        buffer.set_cursor(caret);
+                    }
+                    self.pending_caret = None;
+                    self.pending_select_all = false;
+                    self.buffer = Some(buffer);
+                } else {
+                    self.pending_caret = None;
+                    self.pending_select_all = false;
                 }
                 self.focused = true;
                 EventResult::Ignored
@@ -572,9 +924,65 @@ impl Widget for NumberInput {
                     return EventResult::Handled;
                 }
                 match key {
+                    Key::Char('a') | Key::Char('A') if modifiers.ctrl => {
+                        self.ensure_buffer().select_all();
+                        EventResult::Redraw
+                    }
+                    Key::Char('c') | Key::Char('C') if modifiers.ctrl => {
+                        self.copy_selection();
+                        EventResult::Handled
+                    }
+                    Key::Char('x') | Key::Char('X') if modifiers.ctrl => {
+                        if self.copy_selection() {
+                            if let Some(buf) = self.buffer.as_mut() {
+                                buf.delete_selection();
+                            }
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
+                    }
+                    Key::Char('v') | Key::Char('V') if modifiers.ctrl => {
+                        let pasted = self.clipboard.get();
+                        let changed = pasted
+                            .as_deref()
+                            .is_some_and(|text| self.insert_filtered_text(text));
+                        if changed {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
+                    }
+                    Key::Char('z') | Key::Char('Z') if modifiers.ctrl => {
+                        let changed = self.buffer.as_mut().is_some_and(|buf| {
+                            if modifiers.shift {
+                                buf.redo()
+                            } else {
+                                buf.undo()
+                            }
+                        });
+                        if changed {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
+                    }
+                    Key::Char('y') | Key::Char('Y') if modifiers.ctrl => {
+                        let changed = self.buffer.as_mut().is_some_and(TextBuffer::redo);
+                        if changed {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
+                    }
                     Key::Backspace => {
                         if let Some(buf) = self.buffer.as_mut() {
-                            if buf.backspace() {
+                            let changed = if modifiers.ctrl {
+                                buf.delete_word_left()
+                            } else {
+                                buf.backspace()
+                            };
+                            if changed {
                                 return EventResult::Redraw;
                             }
                         }
@@ -582,17 +990,29 @@ impl Widget for NumberInput {
                     }
                     Key::Delete => {
                         if let Some(buf) = self.buffer.as_mut() {
-                            if buf.delete_forward() {
+                            let changed = if modifiers.ctrl {
+                                buf.delete_word_right()
+                            } else {
+                                buf.delete_forward()
+                            };
+                            if changed {
                                 return EventResult::Redraw;
                             }
                         }
                         EventResult::Handled
                     }
                     Key::Left | Key::Right => {
-                        let moved = if matches!(key, Key::Left) {
-                            self.ensure_buffer().move_left(modifiers.shift)
+                        let buf = self.ensure_buffer();
+                        let moved = if modifiers.ctrl {
+                            if matches!(key, Key::Left) {
+                                buf.move_word_left(modifiers.shift)
+                            } else {
+                                buf.move_word_right(modifiers.shift)
+                            }
+                        } else if matches!(key, Key::Left) {
+                            buf.move_left(modifiers.shift)
                         } else {
-                            self.ensure_buffer().move_right(modifiers.shift)
+                            buf.move_right(modifiers.shift)
                         };
                         if moved {
                             EventResult::Redraw
@@ -633,6 +1053,7 @@ impl Widget for NumberInput {
                     }
                     Key::Escape => {
                         // 放弃编辑：丢弃缓冲，回到已提交值。
+                        self.clear_pointer_gesture();
                         self.buffer = None;
                         EventResult::Redraw
                     }
@@ -651,11 +1072,46 @@ impl Widget for NumberInput {
                 if !self.focused {
                     return EventResult::Ignored;
                 }
-                let mut changed = false;
-                for ch in text.chars() {
-                    changed |= self.push_char(ch);
+                if self.insert_filtered_text(text) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
                 }
-                if changed {
+            }
+            // 外部/无障碍写入是"设置值"，不是浏览器镜像的草稿同步。
+            // 可解析的值立即提交；非法文本被拒绝，保留已提交值。
+            // 浏览器全文快照走 `set_text_selection`，不会误触发这里。
+            UiEvent::Action { name, args } if name == "set_text" => {
+                let raw = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let (text, _) = sanitize_numeric_text(raw, self.decimals);
+                self.clear_pointer_gesture();
+                let had_buffer = self.buffer.take().is_some();
+                if let Ok(value) = text.trim().parse::<f64>() {
+                    let changed = self.set_value(value);
+                    if changed {
+                        self.notify_change(ctx);
+                    }
+                    // 值没变时也要清掉旧草稿，让显示回到已提交的规范格式。
+                    EventResult::Redraw
+                } else if had_buffer {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
+            // 浏览器隐藏代理的全文 + 选区快照：正文和光标必须来自同一次同步。
+            UiEvent::Action { name, args } if name == "set_text_selection" => {
+                let raw = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let raw_len = raw.len();
+                let anchor = action_arg_usize(args, "anchor", raw_len).min(raw_len);
+                let cursor = action_arg_usize(args, "cursor", anchor).min(raw_len);
+                if self.apply_text_snapshot(raw, anchor, cursor) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -666,6 +1122,7 @@ impl Widget for NumberInput {
                     Some(v) => v,
                     None => return EventResult::Ignored,
                 };
+                ctx.request_focus(self.id.clone());
                 if self.set_value(v) {
                     self.notify_change(ctx);
                     EventResult::Redraw
@@ -674,12 +1131,27 @@ impl Widget for NumberInput {
                 }
             }
             UiEvent::Action { name, args } if name == "step" => {
-                let dir = args.get("delta").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let dir = match args.get("delta") {
+                    Some(value) => {
+                        let Some(delta) = value.as_f64().filter(|delta| delta.is_finite()) else {
+                            return EventResult::Ignored;
+                        };
+                        delta
+                    }
+                    None => 1.0,
+                };
+                ctx.request_focus(self.id.clone());
                 if self.nudge(ctx, dir, false) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
                 }
+            }
+            // Web 读屏器对 spinbutton 的默认激活是 click：进入编辑态即可，
+            // 不改变数值，也不伪造一次用户输入。
+            UiEvent::Action { name, .. } if name == "click" => {
+                ctx.request_focus(self.id.clone());
+                EventResult::Handled
             }
             _ => EventResult::Ignored,
         }
@@ -707,6 +1179,7 @@ impl Widget for NumberInput {
         let pad = 8.0 * self.scale;
         let text = self.display_text();
         let style = TextStyle::fg(if self.disabled { muted } else { fg });
+        self.refresh_caret_stops(&text, |prefix| ctx.measure_text(prefix, &style).w);
         let line_h = ctx.line_height(&style);
         let ty = self.rect.y + (self.rect.h - line_h) * 0.5;
         ctx.push_clip(Rect::new(
@@ -742,6 +1215,14 @@ impl Widget for NumberInput {
     }
 
     fn semantics(&self) -> Semantics {
+        let display = self.display_text();
+        let display_len = display.len();
+        let (anchor, cursor) = self
+            .buffer
+            .as_ref()
+            .map_or((display_len, display_len), |buf| {
+                (buf.anchor(), buf.cursor())
+            });
         let mut s = Semantics::default()
             // **禁用 ≠ 不可见**：读屏器要能念到"这个数值框不可用"。
             // 旧实现用 `exposed(!self.disabled)`，于是禁用后整个节点**从无障碍树里消失** ——
@@ -752,7 +1233,13 @@ impl Widget for NumberInput {
             .focused(self.focused)
             // 不再把内部 id 拼进名字（见 `Switch::label` 的说明）。
             .label(self.label.clone())
-            .value(self.display_text())
+            .value(display)
+            // Web 隐藏代理据此维护原生全文与选区；数值框永远是单行。
+            .prop("multiline", "false")
+            .prop("anchor", anchor.to_string())
+            .prop("cursor", cursor.to_string())
+            .prop("len", display_len.to_string())
+            .action_spec("set_text", InputKind::Text)
             .action_spec("set_value", InputKind::Number)
             .action_spec_named("step", InputKind::Number, "delta")
             .state("value", self.value)
@@ -794,6 +1281,19 @@ mod tests {
         }
     }
 
+    struct ScaledMetrics(f32);
+    impl TextMetrics for ScaledMetrics {
+        fn measure_text(&self, t: &str, _s: &TextStyle) -> Size {
+            Size::new(t.chars().count() as f32 * 7.0 * self.0, 14.0 * self.0)
+        }
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            14.0 * self.0
+        }
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
     fn focus(w: &mut NumberInput, ctx: &mut EventCtx) {
         let mut cache = LayoutCache::new();
         w.measure(
@@ -805,7 +1305,17 @@ mod tests {
         w.event(
             ctx,
             &UiEvent::MouseDown {
-                pos: Pos::new(5.0, 5.0),
+                // 点文本右侧：获焦后光标留在末尾，保持所有"聚焦后继续输入"
+                // 测试的原语义。点击定位另由专门用例覆盖。
+                pos: Pos::new(115.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        w.event(
+            ctx,
+            &UiEvent::MouseUp {
+                pos: Pos::new(115.0, 5.0),
                 button: y901_ui::MouseButton::Left,
                 modifiers: Default::default(),
             },
@@ -955,6 +1465,431 @@ mod tests {
         w.event(&mut ctx, &UiEvent::Text("9".into()));
         key(&mut w, &mut ctx, Key::Enter);
         assert_eq!(w.value(), 1209.0);
+    }
+
+    #[test]
+    fn ctrl_word_delete_removes_whole_numeric_segments() {
+        let mut w = NumberInput::new("n", 123.45).decimals(2);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        assert_eq!(buf_text(&w), Some("123.45"));
+
+        ctrl_key(&mut w, &mut ctx, Key::Backspace, false);
+        assert_eq!(buf_text(&w), Some("123."));
+        ctrl_key(&mut w, &mut ctx, Key::Backspace, false);
+        assert_eq!(buf_text(&w), Some(""));
+
+        let mut w = NumberInput::new("m", 123.45).decimals(2);
+        focus(&mut w, &mut ctx);
+        ctrl_key(&mut w, &mut ctx, Key::Home, false);
+        ctrl_key(&mut w, &mut ctx, Key::Delete, false);
+        assert_eq!(buf_text(&w), Some("45"));
+        ctrl_key(&mut w, &mut ctx, Key::Delete, false);
+        assert_eq!(buf_text(&w), Some(""));
+    }
+
+    #[test]
+    fn ctrl_clipboard_and_history_use_the_same_buffer() {
+        let mut w = NumberInput::new("n", 12.0)
+            .with_clipboard(Box::new(crate::clipboard::MemoryClipboard::default()));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        ctrl_key(&mut w, &mut ctx, Key::Char('a'), false);
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((0, 2))
+        );
+        ctrl_key(&mut w, &mut ctx, Key::Char('c'), false);
+        assert_eq!(w.clipboard.get().as_deref(), Some("12"));
+
+        ctrl_key(&mut w, &mut ctx, Key::Char('x'), false);
+        assert_eq!(buf_text(&w), Some(""));
+        assert_eq!(w.clipboard.get().as_deref(), Some("12"));
+
+        ctrl_key(&mut w, &mut ctx, Key::Char('v'), false);
+        assert_eq!(buf_text(&w), Some("12"));
+        ctrl_key(&mut w, &mut ctx, Key::Char('z'), false);
+        assert_eq!(buf_text(&w), Some(""));
+        ctrl_key(&mut w, &mut ctx, Key::Char('y'), false);
+        assert_eq!(buf_text(&w), Some("12"));
+
+        ctrl_key(&mut w, &mut ctx, Key::Char('z'), false);
+        ctrl_key(&mut w, &mut ctx, Key::Char('z'), true);
+        assert_eq!(buf_text(&w), Some("12"), "Ctrl+Shift+Z 与 Ctrl+Y 等价");
+    }
+
+    #[test]
+    fn multi_character_input_and_paste_are_single_undo_steps() {
+        let mut w = NumberInput::new("n", 0.0)
+            .with_clipboard(Box::new(crate::clipboard::MemoryClipboard::default()));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        assert_eq!(buf_text(&w), Some("0"));
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::undo_depth), Some(0));
+
+        // 前导负号会走整段归一化；后面的数字不能再被拆成第二个撤销步骤。
+        assert_eq!(
+            w.event(&mut ctx, &UiEvent::Text("-12.5".to_string())),
+            EventResult::Redraw
+        );
+        assert_eq!(buf_text(&w), Some("-0125"), "整数模式下小数点应被过滤");
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::undo_depth), Some(1));
+        ctrl_key(&mut w, &mut ctx, Key::Char('z'), false);
+        assert_eq!(buf_text(&w), Some("0"), "一次 Ctrl+Z 必须撤掉整段输入");
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::undo_depth), Some(0));
+
+        w.clipboard.set("-3");
+        ctrl_key(&mut w, &mut ctx, Key::Char('v'), false);
+        assert_eq!(buf_text(&w), Some("-03"));
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::undo_depth), Some(1));
+        ctrl_key(&mut w, &mut ctx, Key::Char('z'), false);
+        assert_eq!(buf_text(&w), Some("0"), "一次 Ctrl+Z 必须撤掉整次粘贴");
+    }
+
+    #[test]
+    fn mouse_click_positions_caret_by_measured_glyph_advance() {
+        let mut w = NumberInput::new("n", 123.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        // 3 个字符各 7px，起始内边距 8px；x=19 落在第二个字符右半边。
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(19.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(w.buffer.is_none(), "焦点未授予前不能建立编辑缓冲");
+        w.event(&mut ctx, &UiEvent::Focus(true));
+        assert_eq!(buf_text(&w), Some("123"));
+        assert_eq!(
+            w.buffer.as_ref().map(TextBuffer::cursor),
+            Some(2),
+            "首次点击的落点必须在 Focus(true) 后生效"
+        );
+
+        w.event(&mut ctx, &UiEvent::Text("9".to_string()));
+        assert_eq!(buf_text(&w), Some("1293"));
+
+        // 编辑后重建点击表，再点第二格左半边：光标应落到该字符之前。
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(13.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::cursor), Some(1));
+    }
+
+    #[test]
+    fn caret_stops_rebuild_when_dpi_changes_without_text_changes() {
+        let mut w = NumberInput::new("n", 12.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &ScaledMetrics(1.0),
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        assert_eq!(w.caret_stops.last().map(|(_, x)| *x), Some(14.0));
+        w.measure(
+            &ScaledMetrics(2.0),
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            w.caret_stops.last().map(|(_, x)| *x),
+            Some(28.0),
+            "同一文本在 DPI 变化后必须按新度量重建点击表"
+        );
+    }
+
+    #[test]
+    fn drag_selects_numeric_text_and_releases_pointer_capture() {
+        let mut w = NumberInput::new("n", 12345.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        // x=12 → 行内 4px，靠近第一个字符右边界（7px）→ byte 1。
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(12.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::cursor), Some(1));
+        assert!(w.dragging);
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("n".to_string()))
+        );
+
+        // 指针移出控件也要继续扩展选区，并夹到文本末尾。
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseMove {
+                pos: Pos::new(1000.0, 500.0),
+            },
+        );
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((1, 5))
+        );
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selected_text),
+            Some("2345")
+        );
+
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: Pos::new(1000.0, 500.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(!w.dragging);
+        assert!(!w.capture_owned);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+    }
+
+    #[test]
+    fn shift_click_extends_selection_without_seeding_double_click() {
+        let mut w = NumberInput::new("n", 12345.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(22.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::cursor), Some(2));
+        assert_eq!(w.buffer.as_ref().and_then(TextBuffer::selection), None);
+
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(36.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            },
+        );
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((2, 4))
+        );
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selected_text),
+            Some("34")
+        );
+        assert!(
+            w.last_click.is_none(),
+            "Shift+点击不得作为下一次双击全选的起点"
+        );
+    }
+
+    #[test]
+    fn mouse_up_without_own_capture_does_not_release_another_owner() {
+        let mut w = NumberInput::new("n", 1.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let result = w.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: Pos::new(10.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(result, EventResult::Ignored);
+        assert!(
+            ctx.pointer_capture.is_none(),
+            "没有自己的捕获时不得请求 Release（会误清祖先/其他控件）"
+        );
+    }
+
+    #[test]
+    fn double_click_before_focus_selects_all_after_focus() {
+        let mut w = NumberInput::new("n", 12345.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        for _ in 0..2 {
+            w.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(19.0, 5.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            );
+            w.event(
+                &mut ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(19.0, 5.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            );
+        }
+        assert!(w.buffer.is_none(), "双击不能越过 Focus(true) 自建缓冲");
+        assert!(w.pending_select_all);
+
+        w.event(&mut ctx, &UiEvent::Focus(true));
+        assert_eq!(buf_text(&w), Some("12345"));
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((0, 5)),
+            "首次双击的全选必须在焦点授予后生效"
+        );
+    }
+
+    #[test]
+    fn double_click_window_follows_tree_and_explicit_override_wins() {
+        let mut w = NumberInput::new("n", 1.0);
+        assert_eq!(w.get_double_click_window(), DEFAULT_DOUBLE_CLICK_WINDOW);
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        ctx.double_click_window = Duration::ZERO;
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseMove {
+                pos: Pos::new(1.0, 1.0),
+            },
+        );
+        assert!(w.get_double_click_window().is_zero());
+
+        let mut explicit = NumberInput::new("e", 1.0).double_click_window(Duration::from_secs(10));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        ctx.double_click_window = Duration::ZERO;
+        explicit.event(
+            &mut ctx,
+            &UiEvent::MouseMove {
+                pos: Pos::new(1.0, 1.0),
+            },
+        );
+        assert_eq!(
+            explicit.get_double_click_window(),
+            Duration::from_secs(10),
+            "控件显式间隔必须优先于平台值"
+        );
+    }
+
+    #[test]
+    fn browser_snapshot_filters_invalid_chars_and_remaps_selection() {
+        let mut w = NumberInput::new("n", 0.0).decimals(2);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        let result = w.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "12a.5.6")
+                    .set("anchor", 8usize)
+                    .set("cursor", 8usize),
+            },
+        );
+        assert!(result.needs_redraw());
+        assert_eq!(buf_text(&w), Some("12.56"));
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::cursor), Some(5));
+
+        w.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "1a2")
+                    .set("anchor", 3usize)
+                    .set("cursor", 1usize),
+            },
+        );
+        assert_eq!(buf_text(&w), Some("12"));
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((1, 2))
+        );
+
+        w.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "0-")
+                    .set("anchor", 1usize)
+                    .set("cursor", 1usize),
+            },
+        );
+        assert_eq!(buf_text(&w), Some("-0"), "前导零后的负号仍应移到最前");
+        assert_eq!(
+            w.buffer.as_ref().map(TextBuffer::cursor),
+            Some(2),
+            "负号前移时，负号之前的原光标也必须同步后移"
+        );
+
+        w.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "0-")
+                    .set("anchor", 2usize)
+                    .set("cursor", 2usize),
+            },
+        );
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::cursor), Some(2));
     }
 
     #[test]
@@ -1368,6 +2303,154 @@ mod tests {
     }
 
     #[test]
+    fn accessibility_click_requests_focus_without_editing_the_value() {
+        let mut w = NumberInput::new("n", 7.0);
+        let mut cache = LayoutCache::new();
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            w.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("n"));
+        assert!(w.buffer.is_none(), "读屏激活不能伪造编辑缓冲");
+        assert_eq!(w.value(), 7.0);
+        assert!(ctx.commands.is_empty(), "读屏激活不能提交数值变化");
+    }
+
+    #[test]
+    fn accessibility_value_actions_request_focus_after_validation() {
+        let mut w = NumberInput::new("n", 7.0);
+        let mut cache = LayoutCache::new();
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        assert_eq!(
+            w.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_value".to_string(),
+                    args: Json::obj().set("value", 8.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("n"));
+        assert_eq!(w.value(), 8.0);
+
+        assert_eq!(
+            w.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "step".to_string(),
+                    args: Json::obj().set("delta", 1.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("n"));
+        assert_eq!(w.value(), 9.0);
+
+        let mut invalid_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            w.event(
+                &mut invalid_ctx,
+                &UiEvent::Action {
+                    name: "set_value".to_string(),
+                    args: Json::obj().set("value", "nine"),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(invalid_ctx.focus_request.is_none());
+        assert_eq!(w.value(), 9.0);
+
+        for args in [
+            Json::obj().set("delta", "one"),
+            Json::obj().set("delta", f64::NAN),
+            Json::obj().set("delta", f64::INFINITY),
+        ] {
+            let mut invalid_step_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+            assert_eq!(
+                w.event(
+                    &mut invalid_step_ctx,
+                    &UiEvent::Action {
+                        name: "step".to_string(),
+                        args,
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(invalid_step_ctx.focus_request.is_none());
+            assert_eq!(w.value(), 9.0);
+        }
+    }
+
+    #[test]
+    fn accessibility_set_text_commits_parseable_values_and_rejects_junk() {
+        let changed = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let sink = changed.clone();
+        let mut w = NumberInput::new("n", 1.0)
+            .range(0.0, 10.0)
+            .decimals(2)
+            .on_change(move |value| sink.borrow_mut().push(value))
+            .change_command(Command::app("number:changed", Json::Null));
+        let mut cache = LayoutCache::new();
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        // 文本 ValuePattern 的 SetValue 必须立即落地并通知，而不是停在草稿里。
+        assert_eq!(
+            w.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_text".to_string(),
+                    args: Json::obj().set("text", "7.5"),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(w.value(), 7.5);
+        assert_eq!(*changed.borrow(), vec![7.5]);
+        assert_eq!(ctx.commands.len(), 1);
+
+        // 越界值按既有 set_value 契约钳制。
+        assert_eq!(
+            w.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_text".to_string(),
+                    args: Json::obj().set("text", "99"),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(w.value(), 10.0);
+        assert_eq!(*changed.borrow(), vec![7.5, 10.0]);
+
+        // 非法文本不提交、不通知，也不留下会污染显示的草稿。
+        assert_eq!(
+            w.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_text".to_string(),
+                    args: Json::obj().set("text", "abc"),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(w.value(), 10.0);
+        assert_eq!(*changed.borrow(), vec![7.5, 10.0]);
+        assert_eq!(ctx.commands.len(), 2, "非法文本不能重复发变更命令");
+    }
+
+    #[test]
     fn disabling_while_editing_discards_buffer_and_blocks_input_until_reenabled() {
         let changed = Rc::new(RefCell::new(Vec::<f64>::new()));
         let sink = changed.clone();
@@ -1443,6 +2526,7 @@ mod tests {
     #[test]
     fn semantics_exposes_range_and_value() {
         let w = NumberInput::new("n", 5.0).range(1.0, 9.0).step(0.5);
+        assert_eq!(w.role(), Role::NUMBER_INPUT);
         let s = w.semantics();
         assert!(s.exposed_to_ai);
         let props: Vec<_> = s
@@ -1453,7 +2537,11 @@ mod tests {
         assert!(props.contains(&("min", "1")));
         assert!(props.contains(&("max", "9")));
         assert!(props.contains(&("step", "0.5")));
+        assert!(props.contains(&("multiline", "false")));
+        assert!(props.iter().any(|(key, _)| *key == "anchor"));
+        assert!(props.iter().any(|(key, _)| *key == "cursor"));
         let acts: Vec<_> = s.actions.iter().map(|a| a.name.as_str()).collect();
+        assert!(acts.contains(&"set_text"));
         assert!(acts.contains(&"set_value"));
         assert!(acts.contains(&"step"));
     }

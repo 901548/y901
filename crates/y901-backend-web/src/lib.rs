@@ -2589,12 +2589,12 @@ fn keydown_gate_for_state(state: &WasmState, event: &UiEvent) -> keys::KeydownGa
     let focus = tree.focus();
     let text_editing = match focus.and_then(|id| tree.find(id)) {
         // 主树焦点走 `Widget::role()`，不复制 semantics 里的正文。
-        Some(widget) => widget.role() == y901_ui::Role::TEXT_INPUT,
+        Some(widget) => widget.role().is_text_editing(),
         // 浮层内焦点不在 `UiTree::find` 的主树路径里，只能走含浮层的
         // `node_semantics` 兜底；此路径按键频率低，复制语义可接受。
         None => focus
             .and_then(|id| tree.node_semantics(id))
-            .is_some_and(|semantics| semantics.role == y901_ui::Role::TEXT_INPUT),
+            .is_some_and(|semantics| semantics.role.is_text_editing()),
     };
     let policy = keys::KeyDefaultPolicy {
         has_focus: focus.is_some(),

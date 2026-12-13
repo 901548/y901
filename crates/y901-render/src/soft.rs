@@ -2193,8 +2193,11 @@ impl RenderCtx for SoftBackend {
         text: &str,
         style: &TextStyle,
         runs: &[TextRun],
-        _direction: TextDirection,
+        direction: TextDirection,
     ) -> f32 {
+        if runs.is_empty() {
+            return self.draw_text_directional(origin, text, style, direction);
+        }
         self.draw_text_runs(origin, text, style, runs)
     }
 

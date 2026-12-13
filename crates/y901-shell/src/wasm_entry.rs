@@ -658,6 +658,98 @@ pub fn y901_start_a11y_form() -> Result<(), JsValue> {
     )
 }
 
+/// **Dock 分隔条无障碍验收入口**：三条独立 `separator` 虚拟节点。
+///
+/// `www/a11y-dock.html` 用它验证真实 Chrome AX 角色/方向/当前值、默认激活后的
+/// Dock 焦点、`aria-activedescendant` 以及方向键调整后的焦点代理播报。
+#[cfg(feature = "a11y")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_dock() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_dock_demo_page),
+    )
+}
+
+/// **SplitView 无障碍验收入口**：真实 `separator` 节点与默认激活聚焦。
+///
+/// `www/a11y-split.html` 用它验证真实 Chrome AX 方向/当前值、点击聚焦、
+/// `aria-valuenow` 与焦点代理在方向键步进后的同步更新。
+#[cfg(feature = "a11y")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_split() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_split_demo_page),
+    )
+}
+
+/// **Slider 无障碍验收入口**：水平方向、比例范围和默认激活聚焦。
+///
+/// `www/a11y-slider.html` 用它验证真实 Chrome AX 的 slider 角色/方向/数值、
+/// 点击聚焦、方向键 5% 步进后的 `aria-valuenow` 与焦点代理同步。
+#[cfg(feature = "a11y")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_slider() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_slider_demo_page),
+    )
+}
+
+/// **切换控件无障碍验收入口**：复选框、开关与单选组同页。
+///
+/// `www/a11y-toggles.html` 用它验证真实 Chrome AX 的 checkbox / switch /
+/// radio 角色与 checked 状态、默认激活后的焦点归属与焦点代理播报，以及
+/// 单选组虚拟子项的 `click → select(index)` 和活动后代同步。
+#[cfg(feature = "a11y")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_toggles() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_toggles_demo_page),
+    )
+}
+
+/// **复合控件激活归焦验收入口**：Tabs / TreeView / ListView / Table / Accordion。
+///
+/// `www/a11y-composite-focus.html` 用它验证真实 Chrome 中虚拟子项的 DOM 默认
+/// 激活会让父控件持焦、同步活动后代与焦点代理，并确认禁用节不会抢焦点。
+#[cfg(feature = "a11y")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_composite_focus() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_composite_focus_demo_page),
+    )
+}
+
+/// **DatePicker 无障碍验收入口**：固定日期、范围边界、禁用态与日历弹层。
+///
+/// `www/a11y-date-picker.html` 用它验证真实 Chrome 中 combobox → grid 的展开/
+/// 收起、焦点代理的“网格 + 当前单元格”、方向键/PageDown 导航、越界日期 no-op
+/// 与选中后焦点归还。
+#[cfg(feature = "a11y")]
+#[wasm_bindgen]
+pub fn y901_start_a11y_date_picker() -> Result<(), JsValue> {
+    start_with(
+        "default",
+        "y901-canvas",
+        "",
+        Box::new(crate::demo::build_a11y_date_picker_demo_page),
+    )
+}
+
 /// **实验性可编辑 ARIA 镜像入口**（feature `web-editable-mirror`）。
 ///
 /// 与 `y901_start_a11y_form` 使用同一张表单页：邮箱/电话是非敏感单行输入，

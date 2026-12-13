@@ -345,6 +345,19 @@ impl Accordion {
         true
     }
 
+    /// 无障碍激活把焦点交回手风琴，并把活动项移到被操作的头部。
+    ///
+    /// 即使目标状态已经满足，焦点与活动项也必须更新；否则读屏器操作后
+    /// 焦点代理仍停在上一个分组，用户不知道刚刚操作的是哪一节。
+    fn focus_section_from_input(&mut self, ctx: &mut EventCtx, index: usize) -> bool {
+        if self.disabled || index >= self.sections.len() || self.sections[index].disabled {
+            return false;
+        }
+        self.active = index;
+        ctx.request_focus(self.id.clone());
+        true
+    }
+
     fn set_from_input_state(
         &mut self,
         ctx: &mut EventCtx,
@@ -731,6 +744,9 @@ impl Widget for Accordion {
                 let Some(index) = Self::action_index(args) else {
                     return EventResult::Ignored;
                 };
+                if !self.focus_section_from_input(ctx, index) {
+                    return EventResult::Ignored;
+                }
                 let desired = args.get("expanded").and_then(Json::as_bool);
                 if self.set_from_input(ctx, index, desired) {
                     EventResult::Relayout
@@ -744,6 +760,9 @@ impl Widget for Accordion {
                 let Some(index) = Self::action_index(args) else {
                     return EventResult::Ignored;
                 };
+                if !self.focus_section_from_input(ctx, index) {
+                    return EventResult::Ignored;
+                }
                 let desired = if name == "expand" {
                     true
                 } else if name == "collapse" {
@@ -1306,11 +1325,28 @@ mod tests {
         );
         assert_eq!(changes.get(), 3);
         assert_eq!(a11y_ctx.commands.len(), 1);
+        assert_eq!(a11y_ctx.focus_request.as_deref(), Some("a"));
+        assert_eq!(accordion.active_index(), Some(2));
         let Some(Command::App { args, .. }) = a11y_ctx.commands.first() else {
             panic!("expected app command");
         };
         assert_eq!(args.get("index").and_then(Json::as_f64), Some(2.0));
         assert_eq!(args.get("expanded").and_then(Json::as_bool), Some(true));
+
+        // 目标状态已经满足时仍然归焦并把活动项移到该节。
+        let mut repeat_ctx = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(
+                &mut repeat_ctx,
+                &UiEvent::Action {
+                    name: "set_expanded".to_string(),
+                    args: Json::obj().set("index", 2).set("expanded", true),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(repeat_ctx.focus_request.as_deref(), Some("a"));
+        assert_eq!(accordion.active_index(), Some(2));
     }
 
     #[test]

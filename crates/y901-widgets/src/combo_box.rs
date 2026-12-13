@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use y901_ui::widget::FlexItem;
 use y901_ui::{
-    Constraints, EventCtx, EventResult, Pos, Rect, RenderCtx, Role, Semantics, Size, State,
-    TextMetrics, TextStyle, UiEvent, Widget,
+    Constraints, EventCtx, EventResult, PopupKind, Pos, Rect, RenderCtx, Role, Semantics, Size,
+    State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 闭合框高度。
@@ -185,6 +185,16 @@ impl ComboBox {
         ctx.request_popup(Box::new(move || Box::new(list)), self.box_rect());
     }
 
+    /// 关闭下拉列表；返回是否确实有打开的浮层需要关闭。
+    fn close_list(&mut self, ctx: &mut EventCtx) -> bool {
+        if !self.open.get() {
+            return false;
+        }
+        self.open.set(false);
+        ctx.request_close_popup(self.popup_id());
+        true
+    }
+
     /// 选中项发生变化的唯一出口：先回调，再准备命令。
     fn notify_change(&mut self, index: usize) {
         if let Some(cb) = self.on_change.as_mut() {
@@ -332,10 +342,20 @@ impl Widget for ComboBox {
                 self.open_list(ctx);
                 EventResult::Redraw
             }
-            UiEvent::Action { name, .. } if name == "select" => {
+            UiEvent::Action { name, .. }
+                if name == "click" || name == "select" || name == "expand" =>
+            {
                 ctx.request_focus(self.id.clone());
                 self.open_list(ctx);
                 EventResult::Redraw
+            }
+            UiEvent::Action { name, .. } if name == "collapse" => {
+                ctx.request_focus(self.id.clone());
+                if self.close_list(ctx) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
             }
             _ => EventResult::Ignored,
         }
@@ -411,14 +431,21 @@ impl Widget for ComboBox {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut semantics = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
             .value(self.display_text().to_string())
             .expanded(self.open.get())
+            .has_popup(PopupKind::Listbox)
             .prop("items", self.items.len().to_string())
             .action("select")
-            .disabled(self.disabled)
+            .action("expand")
+            .action("collapse")
+            .disabled(self.disabled);
+        if self.open.get() {
+            semantics = semantics.controls(self.popup_id());
+        }
+        semantics
     }
 }
 
@@ -976,6 +1003,55 @@ mod tests {
             acts.iter().any(|a| a.name == "select"),
             "combo_box 应暴露 select"
         );
+    }
+
+    #[test]
+    fn expand_and_collapse_actions_drive_popup_lifecycle() {
+        let mut cb = ComboBox::new("c", vec!["a", "b"]);
+        let mut cache = LayoutCache::new();
+        cb.arrange(Rect::new(0.0, 0.0, 200.0, BOX_H), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+        let closed = cb.semantics();
+        assert_eq!(closed.expanded, Some(false));
+        assert_eq!(closed.has_popup, Some(PopupKind::Listbox));
+        assert!(closed.controls.is_empty());
+
+        let expand = UiEvent::Action {
+            name: "expand".to_string(),
+            args: y901_ui::json::Json::Null,
+        };
+        assert_eq!(cb.event(&mut ctx, &expand), EventResult::Redraw);
+        assert_eq!(ctx.focus_request.as_deref(), Some("c"));
+        assert_eq!(ctx.popup_requests.len(), 1, "expand 应挂载下拉浮层");
+        let open = cb.semantics();
+        assert_eq!(open.expanded, Some(true));
+        assert_eq!(open.has_popup, Some(PopupKind::Listbox));
+        assert_eq!(open.controls, vec!["c-list".to_string()]);
+
+        // 已展开时重复 expand 必须幂等，不能再挂一层。
+        assert_eq!(cb.event(&mut ctx, &expand), EventResult::Redraw);
+        assert_eq!(ctx.popup_requests.len(), 1);
+
+        let collapse = UiEvent::Action {
+            name: "collapse".to_string(),
+            args: y901_ui::json::Json::Null,
+        };
+        assert_eq!(cb.event(&mut ctx, &collapse), EventResult::Redraw);
+        assert_eq!(ctx.focus_request.as_deref(), Some("c"));
+        let closed = cb.semantics();
+        assert_eq!(closed.expanded, Some(false));
+        assert_eq!(closed.has_popup, Some(PopupKind::Listbox));
+        assert!(closed.controls.is_empty());
+        assert_eq!(
+            ctx.close_popup_requests,
+            vec!["c-list".to_string()],
+            "collapse 应请求关闭自己的浮层"
+        );
+
+        // 已闭合时 collapse 是空操作，不能重复发关闭请求。
+        assert_eq!(cb.event(&mut ctx, &collapse), EventResult::Handled);
+        assert_eq!(ctx.focus_request.as_deref(), Some("c"));
+        assert_eq!(ctx.close_popup_requests.len(), 1);
     }
 
     #[test]

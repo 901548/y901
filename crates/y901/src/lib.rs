@@ -136,10 +136,10 @@ pub mod prelude {
     };
     pub use crate::widgets::{
         Accordion, AccordionMode, AccordionSection, Badge, Button, Checkbox, ComboBox,
-        CommandPalette, Date, DatePicker, Form, FormField, Image, ProgressBar, RadioGroup,
-        ScrollView, Slider, Spinner, StatusBar, StatusBarItem, StatusBarSide, Switch, Table, Tabs,
-        TextArea, TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip,
-        VerticalList,
+        CommandPalette, Date, DatePicker, DockLayout, DockSide, DockState, Form, FormField, Image,
+        ProgressBar, RadioGroup, ScrollView, Slider, Spinner, StatusBar, StatusBarItem,
+        StatusBarSide, Switch, Table, Tabs, TextArea, TextInput, TextLabel, Toast, ToastAction,
+        ToastKind, ToastQueue, Tooltip, VerticalList,
     };
 }
 
@@ -182,6 +182,21 @@ mod tests {
             vec![AccordionSection::with_content("帮助", "键盘与焦点")],
         )
         .mode(AccordionMode::Multiple);
+        let dock = DockLayout::new(
+            "prelude.dock",
+            Box::new(TextLabel::new("prelude.dock.center", "编辑器")),
+        )
+        .left(
+            Box::new(TextLabel::new("prelude.dock.left", "资源管理器")),
+            220.0,
+        )
+        .bottom(
+            Box::new(TextLabel::new("prelude.dock.bottom", "终端")),
+            140.0,
+        );
+        let state = DockState::new(220.0, 280.0, 140.0);
+        assert_eq!(state.width(DockSide::Left), 220.0);
+        assert!(dock.has_left() && dock.has_bottom());
     }
 
     /// **模块别名必须指向同一个 crate**：`y901::ui` 与 `y901_ui` 是同一套类型。

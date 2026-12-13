@@ -2721,6 +2721,7 @@ impl Widget for Table {
                 if !self.row_visible(row) {
                     return EventResult::Ignored;
                 }
+                ctx.request_focus(self.id.clone());
                 self.select(Some(row));
                 self.emit_select(ctx, row);
                 EventResult::Relayout
@@ -2732,6 +2733,7 @@ impl Widget for Table {
                 if col >= self.columns.len() || !self.columns[col].sortable {
                     return EventResult::Ignored;
                 }
+                ctx.request_focus(self.id.clone());
                 if self.selected.is_none() && self.visible_count > 0 {
                     if let Some(first) = self.order.first().copied() {
                         let _ = self.select(Some(first));
@@ -2756,6 +2758,7 @@ impl Widget for Table {
                 if row >= self.rows.len() || !self.row_visible(row) || col >= self.columns.len() {
                     return EventResult::Ignored;
                 }
+                ctx.request_focus(self.id.clone());
                 self.select(Some(row));
                 self.active_col = col;
                 self.emit_select(ctx, row);
@@ -2802,7 +2805,10 @@ impl Widget for Table {
                     .label(title)
                     .state("sort", sort_state);
                 if self.columns.get(ci).is_some_and(|column| column.sortable) {
-                    sem = sem.action("sort_column");
+                    // 读屏器的默认激活始终是 DOM click；可排序表头必须显式声明
+                    // `click`，再由 `a11y_virtual_event` 翻译成带 column 参数的
+                    // `sort_column`。只有 `sort_column` 时 Web 默认激活层无法命中。
+                    sem = sem.action("click").action("sort_column");
                 }
                 heads.push(y901_ui::NodeInfo {
                     id: format!("{}#hc{}", self.id, ci),
@@ -6358,8 +6364,16 @@ mod tests {
                 .semantics
                 .actions
                 .iter()
-                .all(|action| action.name != "sort_column"),
-            "not_sortable 列不得声明虚假的 sort_column 动作"
+                .all(|action| action.name != "sort_column" && action.name != "click"),
+            "not_sortable 列不得声明虚假的 sort_column/click 动作"
+        );
+        assert!(
+            headers.children[1]
+                .semantics
+                .actions
+                .iter()
+                .any(|action| action.name == "click"),
+            "可排序列必须声明 click，读屏器默认激活才能落到 sort_column"
         );
         assert!(
             headers.children[1]

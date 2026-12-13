@@ -426,6 +426,9 @@ impl Widget for Tabs {
                 if index < 0.0 || index as usize >= self.items.len() {
                     return EventResult::Ignored;
                 }
+                // 虚拟页签与鼠标点击同路径：读屏器选中后焦点回到标签栏，
+                // 焦点代理的活动后代才能稳定指向新页签。
+                ctx.request_focus(self.id.clone());
                 if self.select_from_input(ctx, index as usize) {
                     EventResult::Redraw
                 } else {

@@ -275,7 +275,7 @@ pub(crate) struct KeydownGate {
 pub(crate) struct KeyDefaultPolicy {
     /// UiTree 当前是否有框架焦点。
     pub has_focus: bool,
-    /// 当前焦点是否为文本编辑控件（`Role::TEXT_INPUT`）。
+    /// 当前焦点是否为文本编辑控件（`Role::is_text_editing()`）。
     ///
     /// 该角色已实现 `Ctrl+Home/End` 的文首/文末语义；只有这种焦点下
     /// 才阻止这两个组合的浏览器默认动作。
@@ -296,10 +296,10 @@ pub(crate) struct KeyDefaultPolicy {
 /// 固定优先级如下：
 ///
 /// 1. 非 `Key` / `KeyRepeat`：不阻止、不转发；
-/// 2. 文本编辑手势：Ctrl+A/C/V 与 Backspace/Delete 不阻止、转发，保留原生
-///    剪贴板/按词删除；Ctrl/Cmd+X 与 Ctrl/Cmd+Z/Y 阻止默认、转发。剪切只由
-///    框架执行一次“复制 + 删除 + 撤销记录”，撤销/重做只由框架栈执行，避免
-///    浏览器原生动作与框架各执行一次；
+/// 2. 文本编辑手势：Ctrl+A/C/V 不阻止、转发，保留原生全选与剪贴板；
+///    Ctrl/Cmd+X、Ctrl/Cmd+Z/Y 与 `Ctrl+Backspace/Delete` 阻止默认、转发。
+///    剪切、撤销/重做与按词删除只由框架执行一次；普通 Backspace/Delete
+///    继续走第 7 类，同样阻止默认并由框架唯一执行；
 /// 3. 命中已注册快捷键：阻止、转发。快捷键按**键位 + 修饰键**判断，
 ///    `Key` 与 `KeyRepeat` 使用同一口径；自动重复是否产生命令仍由
 ///    `Shortcut::repeat` 在 dispatch 层决定；
@@ -355,9 +355,17 @@ pub(crate) fn keydown_gate(
         };
     }
 
-    // 其余 A/C/V/Backspace/Delete 继续保留浏览器原生动作：Ctrl+V 依赖
-    // paste 事件同步剪贴板，Ctrl+C 依赖原生 copy，Ctrl+A 依赖原生全选。
-    // 未实现的 Ctrl+Backspace/Delete 也仍保留系统原生按词删除。
+    // 按词删除已由 TextInput/TextArea 实现。浏览器原生按词删除会先改隐藏
+    // 代理并产生全文快照，随后框架再删一次；必须让框架成为唯一权威路径。
+    if policy.text_editing && is_text_word_delete_gesture(key, mods) {
+        return KeydownGate {
+            prevent_default: true,
+            forward: true,
+        };
+    }
+
+    // 其余 Ctrl+A/C/V 继续保留浏览器原生动作：Ctrl+V 依赖 paste 事件同步
+    // 剪贴板，Ctrl+C 依赖原生 copy，Ctrl+A 依赖原生全选。
     if policy.text_editing && is_text_editing_gesture(key, mods) {
         return KeydownGate {
             prevent_default: false,
@@ -468,14 +476,15 @@ fn is_text_editing_gesture(key: Key, mods: Modifiers) -> bool {
     if !mods.ctrl {
         return false;
     }
-    matches!(
-        key,
-        Key::Char('a' | 'A' | 'c' | 'C' | 'v' | 'V') | Key::Backspace | Key::Delete
-    )
+    matches!(key, Key::Char('a' | 'A' | 'c' | 'C' | 'v' | 'V'))
 }
 
 fn is_text_cut_gesture(key: Key, mods: Modifiers) -> bool {
     mods.ctrl && matches!(key, Key::Char('x' | 'X'))
+}
+
+fn is_text_word_delete_gesture(key: Key, mods: Modifiers) -> bool {
+    mods.ctrl && matches!(key, Key::Backspace | Key::Delete)
 }
 
 fn is_text_history_gesture(key: Key, mods: Modifiers) -> bool {
@@ -1275,15 +1284,14 @@ mod tests {
             text_editing: true,
             ..KeyDefaultPolicy::default()
         };
-        for key in [
-            Key::Char('a'),
-            Key::Char('c'),
-            Key::Char('v'),
-            Key::Backspace,
-            Key::Delete,
-        ] {
+        for key in [Key::Char('a'), Key::Char('c'), Key::Char('v')] {
             for event in [key_event(key, ctrl_mods()), repeat_event(key, ctrl_mods())] {
                 assert_gate(&event, &shortcuts, editing, false, true);
+            }
+        }
+        for key in [Key::Backspace, Key::Delete] {
+            for event in [key_event(key, ctrl_mods()), repeat_event(key, ctrl_mods())] {
+                assert_gate(&event, &shortcuts, editing, true, true);
             }
         }
         for event in [
@@ -1350,15 +1358,27 @@ mod tests {
             text_editing: true,
             ..KeyDefaultPolicy::default()
         };
-        for key in [
-            Key::Char('a'),
-            Key::Char('c'),
-            Key::Char('v'),
-            Key::Backspace,
-            Key::Delete,
-        ] {
+        for key in [Key::Char('a'), Key::Char('c'), Key::Char('v')] {
             for event in [key_event(key, ctrl_mods()), repeat_event(key, ctrl_mods())] {
                 assert_gate(&event, &[], editing, false, true);
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_word_delete_prevents_native_delete_and_still_forwards() {
+        let editing = KeyDefaultPolicy {
+            has_focus: true,
+            text_editing: true,
+            ..KeyDefaultPolicy::default()
+        };
+        for key in [Key::Backspace, Key::Delete] {
+            for modifiers in [ctrl_mods(), Modifiers::default()] {
+                for event in [key_event(key, modifiers), repeat_event(key, modifiers)] {
+                    // 普通删字走焦点导航分支；按词删字走文本编辑分支。两者都必须
+                    // 阻止隐藏代理的原生删除，只让框架执行一次。
+                    assert_gate(&event, &[], editing, true, true);
+                }
             }
         }
     }

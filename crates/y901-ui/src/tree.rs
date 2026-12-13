@@ -13,8 +13,8 @@ use crate::event::{EventPhase, MouseButton, PointerCapture};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Pos, Rect, Size};
 use crate::widget::{
-    ActionSpec, EventCtx, InputKind, RenderCtx, Role, Semantics, TextMetrics, Widget,
-    DEFAULT_DOUBLE_CLICK_WINDOW,
+    ActionSpec, Axis, EventCtx, InputKind, PopupKind, RenderCtx, Role, Semantics, TextMetrics,
+    Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 对外暴露的节点快照。RPC 的 `get_tree` 直接序列化它。
@@ -935,6 +935,13 @@ pub struct UiTree {
     /// 失效捕获 epoch；每次出现新的失效捕获才递增，重复查询保持稳定。
     pointer_capture_loss_epoch: u64,
     focus: Option<String>,
+    /// 结构变化后暂时失去树路径的焦点 id 与实例代号。
+    ///
+    /// DockLayout 隐藏面板会先把子控件移出 `children()`，下一帧才请求布局。
+    /// 此时 `find_path` 已找不到它，无法立刻把 `Focus(false)` 发给仍由 Dock
+    /// 持有的控件。这里按发生顺序暂存；目标重新挂回且实例代号一致时补发一次
+    /// 失焦，清理控件内部的 `focused` 镜像。
+    pending_focus_blurs: Vec<(String, u64)>,
     /// 应用级快捷键注册表；焦点控件未消费的键盘事件按注册顺序匹配。
     shortcuts: Vec<crate::shortcut::Shortcut>,
     viewport: Size,
@@ -1383,6 +1390,7 @@ impl UiTree {
             pending_pointer_capture_loss: None,
             pointer_capture_loss_epoch: 0,
             focus: None,
+            pending_focus_blurs: Vec::new(),
             shortcuts: Vec::new(),
             viewport: Size::ZERO,
             nodes: fast_map(),
@@ -4044,7 +4052,9 @@ impl UiTree {
                 self.clear_pending_ime();
             }
         }
-        if !self.layout_stats().skipped {
+        let skipped = self.layout_stats().skipped;
+        let needs_focus_reconcile = self.focus.is_some() || !self.pending_focus_blurs.is_empty();
+        if !skipped {
             // 用**备用缓冲**接住旧的索引表：`swap` 零分配，旧内容仍在 `old` 里，
             // `rebuild_indices` 往（已腾空的）`rects` 写新内容，随后两表对比。
             // 这样"布局前快照"的语义保持不变，而 `rects` 在任何时刻都不会被丢弃。
@@ -4057,6 +4067,15 @@ impl UiTree {
             }
             old.clear();
             self.spare = old; // 归还缓冲（保留容量），下一轮继续用
+            self.reconcile_focus_after_structure();
+        } else if needs_focus_reconcile {
+            // 布局缓存可能因约束未变而整体跳过，但 DockLayout 等容器可以绕过
+            // `remove_node` 直接改 `children()`。此时索引没重建，`focus_path`
+            // 仍是旧路径；先按最新结构重算，再走同一套焦点校正。
+            self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
+            self.reconcile_focus_after_structure();
+        }
+        if !skipped || needs_focus_reconcile {
             self.enforce_modal_focus();
         }
 
@@ -4264,6 +4283,81 @@ impl UiTree {
         // 结构变化必然让布局不再跳过，所以在这里统一重算一次是零额外开销。
         self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
         self.refresh_capture_after_layout();
+    }
+
+    /// 结构走查后校正框架焦点。
+    ///
+    /// 焦点存在的前提是目标仍在活动主树或打开浮层中。DockLayout 等容器会在
+    /// 不经过 `remove_node` 的情况下改变 `children()`；若只重算 `focus_path`，
+    /// `focus` 会留下一个键盘路由不到的悬空 id，读屏快照也无法发布焦点丢失。
+    ///
+    /// - 目标仍在树内但已关闭、不可聚焦或被禁用：立即补发 `Focus(false)`，
+    ///   再清空焦点；
+    /// - 目标已完全离开树（可能由 Dock 暂时持有）：记下 id 与实例代号，
+    ///   等它重新挂回时补发失焦，避免控件内部 `focused` 镜像永久为 true；
+    /// - 目标重新出现前框架焦点保持 `None`，不会把键盘送进不可见子树。
+    fn reconcile_focus_after_structure(&mut self) {
+        if let Some(focus) = self.focus.clone() {
+            // “路径存在且 open”还不够：DockLayout 隐藏最后一个分隔条后自身会
+            // 变成不可聚焦（或被禁用），继续保留焦点会让键盘路由到一个不再
+            // 接收焦点的节点。这里与 `set_focus` 使用同一份有效性判定。
+            if !self.target_is_focusable(&focus) {
+                let main_exists = self.focus_path.is_some();
+                let popup_exists = self.popup_index_of(&focus).is_some();
+                if main_exists || popup_exists {
+                    let _ = self.send_focus_without_followups(&focus, false);
+                } else {
+                    let generation = self.generations.get(&focus).copied().unwrap_or(0);
+                    let already_pending =
+                        self.pending_focus_blurs
+                            .iter()
+                            .any(|(id, pending_generation)| {
+                                id == &focus && *pending_generation == generation
+                            });
+                    if !already_pending {
+                        // 同一 id 的新实例必须替换旧实例的待补记录；只按 id
+                        // 去重会让 generation 已变化的真实失焦永久丢失。
+                        self.pending_focus_blurs.retain(|(id, _)| id != &focus);
+                        self.pending_focus_blurs.push((focus.clone(), generation));
+                    }
+                }
+                self.clear_pending_ime();
+                self.focus = None;
+                self.focus_path = None;
+                self.pending_semantic.insert(focus);
+                // 焦点是语义树/ARIA 的独立状态，不一定有节点矩形可标脏。
+                // 强制一帧，保证平台层发布“当前没有聚焦节点”的新快照。
+                self.dirty = DirtyRegion::full();
+            }
+        }
+
+        // 分离子树重新挂回后，补发它离开活动树时错过的 Focus(false)。
+        // 按实例代号校验，避免 id 被新控件复用时误伤新实例。
+        let pending = std::mem::take(&mut self.pending_focus_blurs);
+        for (id, generation) in pending {
+            if self.generations.get(&id).copied().unwrap_or(0) != generation {
+                continue;
+            }
+            let reachable = self.find_path(&id).is_some()
+                || self
+                    .popup_index_of(&id)
+                    .is_some_and(|index| self.popups[index].widget.is_open());
+            if reachable {
+                if self.focus.as_deref() == Some(id.as_str()) {
+                    // 面板在 show 后、下一次 layout 前又被 set_focus 到原目标：
+                    // 此时框架焦点已恢复，但控件内部镜像仍停在隐藏前的 true。
+                    // 先补一次失焦，再重建聚焦，保证焦点环与键盘门控一致。
+                    let _ = self.send_focus_without_followups(&id, false);
+                    // 这里只是在补镜像，不是一次新的焦点事务：不能触发
+                    // Focus(true) 处理器里的 popup/焦点请求等 follow-up。
+                    let _ = self.send_focus_without_followups(&id, true);
+                    continue;
+                }
+                let _ = self.send_focus_without_followups(&id, false);
+            } else {
+                self.pending_focus_blurs.push((id, generation));
+            }
+        }
     }
 
     /// 独立重建焦点顺序；仅用于模态作用域失效时的低频修复路径。
@@ -7470,6 +7564,16 @@ fn semantic_patch(
     if old.invalid != new.invalid {
         out = out.set("invalid", optional_bool(new.invalid));
     }
+    if old.orientation != new.orientation {
+        out = out.set(
+            "orientation",
+            match new.orientation {
+                Some(Axis::Horizontal) => crate::json::Json::Str("horizontal".into()),
+                Some(Axis::Vertical) => crate::json::Json::Str("vertical".into()),
+                None => crate::json::Json::Null,
+            },
+        );
+    }
     out
 }
 
@@ -7584,6 +7688,15 @@ pub fn hash_semantics(role: Role, sem: &crate::widget::Semantics) -> u64 {
             Some(true) => 2,
         }]);
     }
+    feed(
+        sem.has_popup
+            .map(PopupKind::as_str)
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    for id in &sem.controls {
+        feed(id.as_bytes());
+    }
     feed(&sem.level.unwrap_or(u32::MAX).to_le_bytes());
     match sem.value_range {
         Some((min, max)) => {
@@ -7593,6 +7706,11 @@ pub fn hash_semantics(role: Role, sem: &crate::widget::Semantics) -> u64 {
         None => feed(&0u64.to_le_bytes()),
     }
     feed(&sem.value_step.unwrap_or(f64::NAN).to_le_bytes());
+    feed(&[match sem.orientation {
+        None => 0u8,
+        Some(Axis::Horizontal) => 1,
+        Some(Axis::Vertical) => 2,
+    }]);
     for id in &sem.labelled_by {
         feed(id.as_bytes());
     }
@@ -9467,5 +9585,206 @@ mod shortcut_dispatch_tests {
             panic!("shortcutConflicts 必须是数组");
         };
         assert!(conflicts.is_empty(), "修饰键不同的绑定不能被报告为冲突");
+    }
+}
+
+#[cfg(test)]
+mod focus_reconcile_tests {
+    use super::*;
+    use crate::layout::LayoutCache;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Mono;
+
+    impl TextMetrics for Mono {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct FocusLeaf {
+        id: &'static str,
+        rect: Rect,
+        focused: Rc<Cell<bool>>,
+    }
+
+    impl Widget for FocusLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: crate::Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(40.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if let UiEvent::Focus(focused) = event {
+                self.focused.set(*focused);
+                EventResult::Redraw
+            } else {
+                EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct Host {
+        rect: Rect,
+        children: Vec<Box<dyn Widget>>,
+    }
+
+    impl Widget for Host {
+        fn id(&self) -> &str {
+            "host"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: crate::Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(200.0, 100.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            let mut y = rect.y;
+            for child in &mut self.children {
+                let size = child.measure(metrics, constraints_from(rect), cache);
+                child.arrange(Rect::new(rect.x, y, size.w, size.h), metrics, cache);
+                y += size.h;
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.children
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.children)
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    fn constraints_from(rect: Rect) -> crate::Constraints {
+        crate::Constraints::loose(rect.size())
+    }
+
+    fn relayout(tree: &mut UiTree) {
+        tree.mark_layout_dirty("host");
+        tree.request_layout();
+        tree.invalidate_all();
+        tree.layout(Size::new(200.0, 100.0), &Mono);
+    }
+
+    fn snapshot_has_focused(node: &NodeInfo) -> bool {
+        node.focused || node.semantics.focused || node.children.iter().any(snapshot_has_focused)
+    }
+
+    #[test]
+    fn detached_focus_is_cleared_then_blurred_when_target_returns() {
+        let focused = Rc::new(Cell::new(false));
+        let mut tree = UiTree::new(Box::new(Host {
+            rect: Rect::ZERO,
+            children: vec![Box::new(FocusLeaf {
+                id: "leaf",
+                rect: Rect::ZERO,
+                focused: Rc::clone(&focused),
+            })],
+        }));
+        tree.layout(Size::new(200.0, 100.0), &Mono);
+        assert!(tree.set_focus(Some("leaf".to_string())).is_ok());
+        assert!(focused.get());
+
+        let leaf = tree
+            .root_mut()
+            .children_mut()
+            .expect("host children")
+            .pop()
+            .expect("leaf");
+        relayout(&mut tree);
+
+        assert_eq!(tree.focus(), None);
+        assert!(tree.focus_path.is_none(), "悬空焦点路径必须同步清空");
+        assert!(!snapshot_has_focused(&tree.snapshot()));
+        assert_eq!(
+            tree.pending_focus_blurs,
+            vec![("leaf".to_string(), tree.generations["leaf"])],
+            "分离子树应保留一次待补发的失焦"
+        );
+
+        tree.root_mut()
+            .children_mut()
+            .expect("host children")
+            .push(leaf);
+        relayout(&mut tree);
+
+        assert!(!focused.get(), "重新挂回后必须补发 Focus(false)");
+        assert!(tree.pending_focus_blurs.is_empty());
+        assert!(tree.set_focus(Some("leaf".to_string())).is_ok());
+        assert!(focused.get(), "清理镜像后重新聚焦必须正常");
+    }
+
+    #[test]
+    fn popup_focus_survives_structure_reconcile_on_skipped_layout() {
+        let focused = Rc::new(Cell::new(false));
+        let mut tree = UiTree::new(Box::new(Host {
+            rect: Rect::ZERO,
+            children: Vec::new(),
+        }));
+        tree.layout(Size::new(200.0, 100.0), &Mono);
+
+        assert!(tree.open_popup(
+            Box::new(FocusLeaf {
+                id: "popup.leaf",
+                rect: Rect::ZERO,
+                focused: Rc::clone(&focused),
+            }),
+            Rect::new(10.0, 10.0, 80.0, 40.0),
+        ));
+        tree.layout(Size::new(200.0, 100.0), &Mono);
+        tree.layout(Size::new(200.0, 100.0), &Mono);
+
+        assert!(tree.layout_stats().skipped, "主树约束未变，布局应被跳过");
+        assert_eq!(
+            tree.focus(),
+            Some("popup.leaf"),
+            "浮层焦点不能被主树结构校正误清"
+        );
+        assert!(focused.get());
+        assert!(snapshot_has_focused(&tree.snapshot()));
     }
 }

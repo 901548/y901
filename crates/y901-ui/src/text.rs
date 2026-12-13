@@ -407,54 +407,58 @@ impl TextBuffer {
     }
 
     fn word_left_target(&self, pos: usize) -> usize {
-        let mut idx = pos;
-        // 1) 跳过非单词字符
-        while idx > 0 {
-            let (i, ch) = self.text[..idx].char_indices().next_back().unwrap();
-            if is_word_char(ch) {
+        let mut idx = crate::cluster::snap(&self.text, pos);
+        // 1) 跳过非词簇
+        while let Some(prev) = crate::cluster::prev_boundary(&self.text, idx) {
+            if self.is_word_cluster_at(prev) {
                 break;
             }
-            idx = i;
+            idx = prev;
         }
-        // 2) 跳过单词字符
-        while idx > 0 {
-            let (i, ch) = self.text[..idx].char_indices().next_back().unwrap();
-            if !is_word_char(ch) {
+        // 2) 跳过词簇
+        while let Some(prev) = crate::cluster::prev_boundary(&self.text, idx) {
+            if !self.is_word_cluster_at(prev) {
                 break;
             }
-            idx = i;
+            idx = prev;
         }
-        crate::cluster::snap(&self.text, idx)
+        idx
     }
 
     fn word_right_target(&self, pos: usize) -> usize {
-        let mut idx = pos;
-        // 1) 跳过单词字符
+        let mut idx = crate::cluster::snap(&self.text, pos);
+        // 1) 跳过词簇
         while idx < self.text.len() {
-            let ch = self.text[idx..].chars().next().unwrap();
-            if !is_word_char(ch) {
+            if !self.is_word_cluster_at(idx) {
                 break;
             }
-            idx += ch.len_utf8();
+            let Some(next) = crate::cluster::next_boundary(&self.text, idx) else {
+                break;
+            };
+            idx = next;
         }
-        // 2) 跳过非单词字符
+        // 2) 跳过非词簇
         while idx < self.text.len() {
-            let ch = self.text[idx..].chars().next().unwrap();
-            if is_word_char(ch) {
+            if self.is_word_cluster_at(idx) {
                 break;
             }
-            idx += ch.len_utf8();
+            let Some(next) = crate::cluster::next_boundary(&self.text, idx) else {
+                break;
+            };
+            idx = next;
         }
-        self.cluster_ceil(idx)
+        idx
     }
 
-    /// 把位置**向上**对齐到字素簇边界（不越过簇尾）。
-    fn cluster_ceil(&self, pos: usize) -> usize {
-        let pos = pos.min(self.text.len());
-        if pos == 0 || pos >= self.text.len() || crate::cluster::snap(&self.text, pos) == pos {
-            return pos;
-        }
-        crate::cluster::next_boundary(&self.text, pos).unwrap_or(self.text.len())
+    /// `start` 处的整个字素簇是否算"词"。
+    ///
+    /// 分类只看簇的首字符：`e` + 组合重音仍以 `e` 成词，`👩‍💻` 等 emoji
+    /// 序列以非字母基字符成界。扫描本身一次跨完整簇，绝不切开组合序列。
+    fn is_word_cluster_at(&self, start: usize) -> bool {
+        self.text
+            .get(start..)
+            .and_then(|tail| tail.chars().next())
+            .is_some_and(is_word_char)
     }
 
     /// `byte` 所在"词"的区间（双击选中用）。
@@ -467,76 +471,65 @@ impl TextBuffer {
             return None;
         }
         let pos = crate::cluster::snap(&self.text, byte.min(self.text.len()));
-        let at_word = self.text[pos..].chars().next().is_some_and(is_word_char);
-        if at_word {
-            return Some(self.word_bounds_around(pos, true));
+        if self.is_word_cluster_at(pos) {
+            return Some(self.word_bounds_around(pos));
         }
-        // 非单词字符：找右边的词
+        // 非词簇：找右边的词
         let mut p = pos;
-        while p < self.text.len() {
-            let ch = self.text[p..].chars().next().unwrap();
-            if is_word_char(ch) {
-                return Some(self.word_bounds_around(p, true));
+        while let Some(next) = crate::cluster::next_boundary(&self.text, p) {
+            p = next;
+            if self.is_word_cluster_at(p) {
+                return Some(self.word_bounds_around(p));
             }
-            p += ch.len_utf8();
         }
         // 右边没有词：选左边的词
-        let mut p = pos;
-        while p > 0 {
-            let (i, ch) = self.text[..p].char_indices().next_back().unwrap();
-            if is_word_char(ch) {
-                return Some(self.word_bounds_around(i, false));
+        while let Some(previous) = crate::cluster::prev_boundary(&self.text, p) {
+            p = previous;
+            if self.is_word_cluster_at(p) {
+                return Some(self.word_bounds_around(p));
             }
-            p = i;
         }
-        // 整段没有任何单词字符（如全是标点）：选中这串标点
+        // 整段没有任何词簇（如全是标点）：选中这串非词簇
         let start = {
             let mut s = pos;
-            while s > 0 {
-                let (i, ch) = self.text[..s].char_indices().next_back().unwrap();
-                if is_word_char(ch) {
+            while let Some(previous) = crate::cluster::prev_boundary(&self.text, s) {
+                if self.is_word_cluster_at(previous) {
                     break;
                 }
-                s = i;
+                s = previous;
             }
-            crate::cluster::snap(&self.text, s)
+            s
         };
         let end = {
-            let mut e = pos;
-            while e < self.text.len() {
-                let ch = self.text[e..].chars().next().unwrap();
-                if is_word_char(ch) {
-                    break;
-                }
-                e += ch.len_utf8();
+            let mut end = pos;
+            while let Some(next) = crate::cluster::next_boundary(&self.text, end) {
+                end = next;
             }
-            self.cluster_ceil(e)
+            end
         };
         Some((start, end))
     }
 
-    /// 从 `pos`（必须是指向单词字符的位置）向两侧扩展成一整段词。
-    fn word_bounds_around(&self, pos: usize, _right_biased: bool) -> (usize, usize) {
+    /// 从 `pos`（必须是指向词簇的位置）向两侧扩展成一整段词。
+    fn word_bounds_around(&self, pos: usize) -> (usize, usize) {
         let mut start = pos;
-        while start > 0 {
-            let (i, ch) = self.text[..start].char_indices().next_back().unwrap();
-            if !is_word_char(ch) {
+        while let Some(previous) = crate::cluster::prev_boundary(&self.text, start) {
+            if !self.is_word_cluster_at(previous) {
                 break;
             }
-            start = i;
+            start = previous;
         }
         let mut end = pos;
         while end < self.text.len() {
-            let ch = self.text[end..].chars().next().unwrap();
-            if !is_word_char(ch) {
+            if !self.is_word_cluster_at(end) {
                 break;
             }
-            end += ch.len_utf8();
+            let Some(next) = crate::cluster::next_boundary(&self.text, end) else {
+                break;
+            };
+            end = next;
         }
-        (
-            crate::cluster::snap(&self.text, start),
-            self.cluster_ceil(end),
-        )
+        (start, end)
     }
 
     /// 选中 `byte` 所在的词（双击）。没有词时返回 `false`。
@@ -641,6 +634,25 @@ impl TextBuffer {
         true
     }
 
+    /// 按词退格：删光标前一个词及其紧邻分隔符（或整个选区）。
+    pub fn delete_word_left(&mut self) -> bool {
+        if self.has_selection() {
+            return self.delete_selection();
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let start = self.word_left_target(self.cursor);
+        if start == self.cursor {
+            return false;
+        }
+        self.record(EditKind::Other);
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        self.anchor = start;
+        true
+    }
+
     /// 向前删除：删光标后一个字符（或整个选区）。
     pub fn delete_forward(&mut self) -> bool {
         if self.has_selection() {
@@ -653,6 +665,24 @@ impl TextBuffer {
         let end = self.next_boundary(self.cursor);
         self.text.replace_range(self.cursor..end, "");
         // 光标不动
+        self.anchor = self.cursor;
+        true
+    }
+
+    /// 按词向前删除：删光标后一个词及其紧邻分隔符（或整个选区）。
+    pub fn delete_word_right(&mut self) -> bool {
+        if self.has_selection() {
+            return self.delete_selection();
+        }
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        let end = self.word_right_target(self.cursor);
+        if end == self.cursor {
+            return false;
+        }
+        self.record(EditKind::Other);
+        self.text.replace_range(self.cursor..end, "");
         self.anchor = self.cursor;
         true
     }
@@ -883,6 +913,60 @@ mod tests {
         assert!(buf.delete_forward());
         assert_eq!(buf.text(), "a");
         assert_eq!(buf.cursor(), 0);
+    }
+
+    #[test]
+    fn delete_word_left_removes_previous_word_and_separators() {
+        let mut buf = TextBuffer::from_text("alpha beta  gamma");
+
+        assert!(buf.delete_word_left());
+        assert_eq!(buf.text(), "alpha beta  ");
+        assert_eq!(buf.cursor(), 12);
+
+        let mut buf = TextBuffer::from_text("alpha beta  gamma");
+        buf.set_cursor(12);
+        assert!(buf.delete_word_left());
+        assert_eq!(buf.text(), "alpha gamma");
+        assert_eq!(buf.cursor(), 6);
+    }
+
+    #[test]
+    fn delete_word_right_removes_word_and_trailing_separators() {
+        let mut buf = TextBuffer::from_text("alpha beta  gamma");
+        buf.set_cursor(0);
+
+        assert!(buf.delete_word_right());
+        assert_eq!(buf.text(), "beta  gamma");
+        assert_eq!(buf.cursor(), 0);
+
+        assert!(buf.delete_word_right());
+        assert_eq!(buf.text(), "gamma");
+        assert_eq!(buf.cursor(), 0);
+    }
+
+    #[test]
+    fn word_deletion_keeps_clusters_whole_and_undo_restores_once() {
+        for text in ["x e\u{301}clair", "x \u{915}\u{93F}\u{915}\u{93E}"] {
+            let mut buf = TextBuffer::from_text(text);
+            let before = buf.text().to_owned();
+
+            assert!(buf.delete_word_left());
+            assert_eq!(buf.text(), "x ", "整簇不得被按词删除拆开：{text:?}");
+            assert!(buf.text().is_char_boundary(buf.cursor()));
+
+            assert!(buf.undo());
+            assert_eq!(buf.text(), before);
+            assert_eq!(buf.cursor(), before.len());
+        }
+    }
+
+    #[test]
+    fn word_deletion_with_selection_deletes_only_selection() {
+        let mut buf = TextBuffer::from_text("alpha beta gamma");
+        buf.set_selection(6, 10);
+        assert!(buf.delete_word_left());
+        assert_eq!(buf.text(), "alpha  gamma");
+        assert_eq!(buf.cursor(), 6);
     }
 
     // ---------- 光标吸附 ----------

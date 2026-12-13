@@ -42,6 +42,15 @@ pub trait PlatformBridge {
 pub struct NodeIdMap {
     to_accesskit: std::collections::HashMap<String, accesskit::NodeId>,
     to_y901: std::collections::HashMap<accesskit::NodeId, String>,
+    /// Y901 id → 该节点应响应 `AccessKit::Action::Click` 的语义动作名。
+    ///
+    /// AccessKit 用一个 `Click` 表达默认激活，但 Y901 的控件动作名更细
+    ///（`dismiss` / `close` / `toggle` / `open`…）。这里保存渲染该帧时的
+    /// 主激活动作，收到 Click 后再还原成控件真正认识的 `UiEvent::Action`。
+    /// 合成节点即使被写入也不会生效：派发时它们的 `a11y_focus_target` 指向
+    /// 父控件而非自身，[`crate::dispatch_action_request`] 的"真实节点"闸门
+    /// 会让 `click` 原样通过，由父容器翻译成带索引的动作。
+    primary_actions: std::collections::HashMap<String, String>,
 }
 
 impl From<std::collections::HashMap<String, accesskit::NodeId>> for NodeIdMap {
@@ -57,6 +66,7 @@ impl From<std::collections::HashMap<String, accesskit::NodeId>> for NodeIdMap {
         Self {
             to_accesskit,
             to_y901,
+            primary_actions: std::collections::HashMap::new(),
         }
     }
 }
@@ -69,6 +79,11 @@ impl NodeIdMap {
         self.to_y901.insert(ak, y901_id);
     }
 
+    /// 记录真实控件对默认激活（AccessKit `Click`）应执行的动作名。
+    pub fn insert_primary_action(&mut self, y901_id: impl Into<String>, action: impl Into<String>) {
+        self.primary_actions.insert(y901_id.into(), action.into());
+    }
+
     /// Y901 id → AccessKit id。
     pub fn accesskit_of(&self, y901_id: &str) -> Option<accesskit::NodeId> {
         self.to_accesskit.get(y901_id).copied()
@@ -77,6 +92,11 @@ impl NodeIdMap {
     /// AccessKit id → Y901 id（处理动作时用）。
     pub fn y901_of(&self, ak: accesskit::NodeId) -> Option<&str> {
         self.to_y901.get(&ak).map(String::as_str)
+    }
+
+    /// 真实控件的默认激活动作名；虚拟节点不应写入。
+    pub fn primary_action_of(&self, y901_id: &str) -> Option<&str> {
+        self.primary_actions.get(y901_id).map(String::as_str)
     }
 
     /// 条目数。

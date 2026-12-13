@@ -52,10 +52,12 @@
 //!   `UiEvent::Action` 投给真实控件。普通节点映射 `click`；`treeitem` 若同时
 //!   声明 `expand` / `collapse` 且带 `aria-expanded`，AT 的一次默认激活会先
 //!   选择、再切换展开状态（浏览器 DOM 没有独立的 expand/collapse 事件）。
+//!   `combobox` 的 `click` 只负责展开，因此展开态会额外追加 `collapse`；
+//!   折叠态不再重复追加 `expand`，避免同一次激活打开两次。
 //!   不模拟文本编辑，也不把 DOM 焦点搬到镜像节点；
 //! - **焦点代理只写名字/描述/校验状态**：默认路径的真实焦点属于隐藏 IME
 //!   `<input>` / `<textarea>`。我们同步当前 Y901 控件的可访问名字、角色提示、
-//!   值摘要以及 required/invalid 状态，但 **不写 `value`、不改 `role`** ——
+//!   展开状态、值摘要以及 required/invalid 状态，但 **不写 `value`、不改 `role`** ——
 //!   写 `value` 会让下一次按键接到旧内容后面，改 `role` 可能破坏输入法。角色
 //!   提示走 `aria-description` 而不是 `aria-roledescription`：后者在 Chrome
 //!   CDP 的 AX 属性里对非 ASCII 文本实测会变成乱码。可编辑镜像实验启用时，
@@ -366,8 +368,12 @@ fn enqueue_action(queue: &ActionQueue, target: &str, name: &'static str, args: J
 /// - 旧镜像没有 `data-y901-actions`，保持历史 `click` 行为；
 /// - 默认激活仍先投 `click`。虚拟行/单元格的真实动作（`select_row` 等）由
 ///   控件自己的 `a11y_virtual_event` 翻译，Web 层不能替它们改名字；
-/// - **仅 `treeitem`** 额外映射展开/折叠。其他带 `aria-expanded` 的角色
-///   （combobox、菜单项）自己的 click 已经负责开关，追加会重复切换；
+/// - 没有 `click` 且角色本身不属于默认可激活角色时，回退到节点已声明的
+///   `toggle` / `dismiss` / `close` / `open` / `action` / `retry` / `select`
+///   中的最高优先级动作，避免 Alert / Dialog 等控件静默吞掉默认激活；
+/// - `treeitem` 额外映射展开/折叠；`combobox` 的 click 只负责打开，
+///   所以展开态额外追加 `collapse`，折叠态不重复追加 `expand`；
+///   菜单项等其它角色的 click 已经负责开关，不追加；
 /// - 禁用节点一律不产生动作。
 fn activation_action_names(
     role: &str,
@@ -386,13 +392,31 @@ fn activation_action_names(
     // 纯结构角色不再生成空动作，避免一次读屏点击制造无意义派发。
     if has("click") || role_accepts_default_click(role) {
         out.push("click");
+    } else if let Some(action) = [
+        "click", "toggle", "dismiss", "close", "open", "action", "retry", "select",
+    ]
+    .iter()
+    .copied()
+    .find(|name| has(name))
+    {
+        // Alert / Dialog / EmptyState / ErrorState 等控件只声明语义动作名，
+        // 没有通用的 `click`。若浏览器把默认激活硬投成 click，控件会静默
+        // 忽略；这里改用与原生 AccessKit 出口相同的"默认激活动作"回退。
+        // 虚拟行/菜单项会显式声明 click 命中第一个分支，不会走到这里。
+        out.push(action);
     }
-    if role == "treeitem" {
-        match expanded {
+    match role {
+        "treeitem" => match expanded {
             Some("true") if has("collapse") => out.push("collapse"),
             Some("false") if has("expand") => out.push("expand"),
             _ => {}
+        },
+        "combobox" => {
+            if expanded == Some("true") && has("collapse") {
+                out.push("collapse");
+            }
         }
+        _ => {}
     }
     out
 }
@@ -414,7 +438,6 @@ fn role_accepts_default_click(role: &str) -> bool {
             | "textbox"
             | "searchbox"
             | "combobox"
-            | "slider"
             | "spinbutton"
             | "cell"
             | "gridcell"
@@ -1594,8 +1617,8 @@ fn focused_node(node: &AriaNode) -> Option<&AriaNode> {
     node.children.iter().find_map(focused_node)
 }
 
-/// M5-B eligibility: one non-sensitive, enabled textbox that can accept a
-/// full-text snapshot through `set_text`.
+/// M5-B eligibility: one non-sensitive, enabled text-editing node (`textbox`
+/// or `spinbutton`) that can accept a full-text snapshot through `set_text`.
 ///
 /// Password controls never enter this path. Multiline `TextArea` keeps the
 /// same DOM Range protocol but renders the snapshot in a `pre-wrap` single
@@ -1604,7 +1627,7 @@ fn focused_node(node: &AriaNode) -> Option<&AriaNode> {
 #[cfg(feature = "web-editable-mirror")]
 fn editable_mirror_node(root: &AriaNode) -> Option<&AriaNode> {
     let node = focused_node(root)?;
-    if node.role != "textbox"
+    if node.role != "textbox" && node.role != "spinbutton"
         || node.attr("data-y901-sensitive") == Some("true")
         || node.attr("aria-disabled") == Some("true")
         || node.attr("aria-readonly") == Some("true")
@@ -1664,6 +1687,15 @@ fn nested_text_value(node: &AriaNode) -> Option<&str> {
         if child.role == "textbox" && !child.text.is_empty() {
             return Some(child.text.as_str());
         }
+        if child.role == "spinbutton" {
+            if let Some(value) = child
+                .attr("aria-valuetext")
+                .filter(|value| !value.is_empty())
+                .or_else(|| child.attr("aria-valuenow"))
+            {
+                return Some(value);
+            }
+        }
         nested_text_value(child)
     })
 }
@@ -1678,6 +1710,10 @@ fn active_descendant_prefix(role: &str) -> &'static str {
         "menuitem" => "当前菜单项",
         "option" => "当前选项",
         "button" => "当前按钮",
+        "separator" => "当前分隔条",
+        "radio" => "当前单选按钮",
+        "checkbox" => "当前复选框",
+        "switch" => "当前开关",
         _ => "当前项",
     }
 }
@@ -1700,10 +1736,34 @@ fn active_descendant_phrase(node: &AriaNode) -> Option<String> {
                 }
             })?
     };
-    Some(format!(
-        "{}：{label}",
-        active_descendant_prefix(target.role)
-    ))
+    let mut phrase = format!("{}：{label}", active_descendant_prefix(target.role));
+    // 分隔条的方向和当前尺寸不会随名字变化；Dock 持焦时读屏器只拿到活动
+    // 后代摘要。把这两个字段一并播报，F6 切换后用户才知道当前在哪条边、
+    // 面板有多宽/多高；范围不重复播报，避免每次方向键调整都念一串数字。
+    if target.role == "separator" {
+        match target.attr("aria-orientation") {
+            Some("vertical") => phrase.push_str("；垂直"),
+            Some("horizontal") => phrase.push_str("；水平"),
+            _ => {}
+        }
+        if let Some(value) = target
+            .attr("aria-valuetext")
+            .filter(|value| !value.is_empty())
+        {
+            phrase.push_str("；当前值：");
+            phrase.push_str(value);
+        }
+    }
+    // 手风琴头部是 button + aria-expanded；活动项摘要必须带上展开态，
+    // 否则读屏器只知道"当前按钮：<标题>"，不知道操作后是开还是关。
+    if target.role == "button" {
+        match target.attr("aria-expanded") {
+            Some("true") => phrase.push_str("；已展开"),
+            Some("false") => phrase.push_str("；已折叠"),
+            _ => {}
+        }
+    }
+    Some(phrase)
 }
 
 fn aria_role_description(role: &str) -> &'static str {
@@ -1714,6 +1774,7 @@ fn aria_role_description(role: &str) -> &'static str {
         "text" => "文本",
         "button" => "按钮",
         "textbox" => "文本输入框",
+        "spinbutton" => "数值输入框",
         "list" => "列表",
         "listitem" => "列表项",
         "listbox" => "列表框",
@@ -1723,8 +1784,10 @@ fn aria_role_description(role: &str) -> &'static str {
         "menubar" => "菜单栏",
         "menuitem" => "菜单项",
         "table" => "表格",
+        "grid" => "网格",
         "row" => "行",
         "cell" => "单元格",
+        "gridcell" => "网格单元格",
         "tree" => "树",
         "treeitem" => "树节点",
         "tablist" => "标签栏",
@@ -1733,11 +1796,13 @@ fn aria_role_description(role: &str) -> &'static str {
         "checkbox" => "复选框",
         "switch" => "开关",
         "radio" => "单选按钮",
+        "radiogroup" => "单选按钮组",
         "slider" => "滑块",
         "progressbar" => "进度条",
         "combobox" => "组合框",
         "img" => "图像",
         "alert" => "警告",
+        "separator" => "分隔条",
         _ => "控件",
     }
 }
@@ -1753,6 +1818,17 @@ fn focus_proxy_for_tree(root: &AriaNode) -> Option<FocusProxy> {
     let mut parts = Vec::new();
     if node.role != "textbox" {
         parts.push(aria_role_description(node.role).to_string());
+    }
+    match node.attr("aria-expanded") {
+        Some("true") => parts.push("已展开".to_string()),
+        Some("false") => parts.push("已折叠".to_string()),
+        _ => {}
+    }
+    // 分隔条/滑杆等控件的方向是稳定语义；聚焦时先报方向，再报当前值。
+    match node.attr("aria-orientation") {
+        Some("vertical") => parts.push("垂直".to_string()),
+        Some("horizontal") => parts.push("水平".to_string()),
+        _ => {}
     }
     if node.attr("data-y901-sensitive") == Some("true") {
         // 不读取 text/value/description：敏感节点的所有内容出口都不可信。
@@ -1785,10 +1861,17 @@ fn focus_proxy_for_tree(root: &AriaNode) -> Option<FocusProxy> {
         }
     }
     if let Some(checked) = node.attr("aria-checked") {
-        parts.push(if checked == "true" {
-            "已勾选".to_string()
-        } else {
-            "未勾选".to_string()
+        // 状态播报跟随角色：复选框说"勾选"，开关说"打开/关闭"，
+        // 单选项说"选中"。同一个 aria-checked 不应让开关念出"已勾选"。
+        let (on, off) = match node.role {
+            "switch" => ("已打开", "已关闭"),
+            "radio" => ("已选中", "未选中"),
+            _ => ("已勾选", "未勾选"),
+        };
+        parts.push(match checked {
+            "true" => on.to_string(),
+            "mixed" => "部分选中".to_string(),
+            _ => off.to_string(),
         });
     }
     let description = if parts.is_empty() {
@@ -2102,11 +2185,53 @@ mod tests {
     }
 
     #[test]
-    fn aria_expand_mapping_is_limited_to_tree_items() {
+    fn aria_combobox_collapses_an_already_expanded_popup() {
+        assert_eq!(
+            activation_action_names(
+                "combobox",
+                Some("true"),
+                Some("click expand collapse"),
+                false
+            ),
+            vec!["click", "collapse"],
+            "展开态默认激活必须先聚焦组合框，再关闭弹层"
+        );
         assert_eq!(
             activation_action_names("combobox", Some("false"), Some("click expand"), false),
             vec!["click"],
-            "combobox 的 click 已负责开关，不能二次切换"
+            "折叠态 click 已经负责打开，不能重复追加 expand"
+        );
+        assert_eq!(
+            activation_action_names("combobox", Some("true"), Some("click expand"), false),
+            vec!["click"],
+            "没有声明 collapse 时不能凭 aria-expanded 猜动作"
+        );
+    }
+
+    #[test]
+    fn aria_default_activation_falls_back_to_declared_primary_action() {
+        assert_eq!(
+            activation_action_names("alert", None, Some("dismiss"), false),
+            vec!["dismiss"],
+            "alert 只声明 dismiss 时，浏览器默认激活应投递 dismiss"
+        );
+        assert_eq!(
+            activation_action_names("dialog", None, Some("close select"), false),
+            vec!["close"],
+            "多个候选按 click/toggle/dismiss/close/... 的固定优先级选择"
+        );
+        assert_eq!(
+            activation_action_names("alert", None, Some("focus"), false),
+            Vec::<&str>::new(),
+            "没有可激活语义动作时不能伪造 click"
+        );
+    }
+
+    #[test]
+    fn aria_slider_has_no_default_click_activation() {
+        assert!(
+            activation_action_names("slider", None, Some("step"), false).is_empty(),
+            "slider 的默认激活不是空 click；增减必须走 step 或 SetValue"
         );
     }
 
@@ -2593,6 +2718,200 @@ mod tests {
     }
 
     #[test]
+    fn focus_proxy_summarizes_the_active_dock_separator_with_orientation_and_size() {
+        let splitter = aria_node(
+            "workspace-dock#split-left",
+            "separator",
+            &[
+                ("aria-label", "左侧分隔条"),
+                ("aria-orientation", "vertical"),
+                ("aria-valuetext", "200"),
+                ("aria-valuemin", "80"),
+                ("aria-valuemax", "318"),
+            ],
+            "",
+        );
+        let focused = AriaNode {
+            id: "workspace-dock".into(),
+            role: "group",
+            attrs: vec![
+                ("aria-label".into(), "停靠区".into()),
+                (
+                    "aria-activedescendant".into(),
+                    dom_id("workspace-dock#split-left"),
+                ),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![splitter],
+        };
+
+        let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
+        assert_eq!(proxy.label.as_deref(), Some("停靠区"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("分组；当前分隔条：左侧分隔条；垂直；当前值：200")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_reports_a_horizontal_splitter() {
+        let splitter = aria_node(
+            "workspace-dock#split-bottom",
+            "separator",
+            &[
+                ("aria-label", "底部分隔条"),
+                ("aria-orientation", "horizontal"),
+                ("aria-valuetext", "120"),
+            ],
+            "",
+        );
+        let focused = AriaNode {
+            id: "workspace-dock".into(),
+            role: "group",
+            attrs: vec![
+                ("aria-label".into(), "停靠区".into()),
+                (
+                    "aria-activedescendant".into(),
+                    dom_id("workspace-dock#split-bottom"),
+                ),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![splitter],
+        };
+
+        let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("分组；当前分隔条：底部分隔条；水平；当前值：120")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_reports_a_focused_separator_orientation_and_ratio() {
+        let focused = aria_node(
+            "editor-split",
+            "separator",
+            &[
+                ("aria-label", "编辑分栏"),
+                ("aria-orientation", "vertical"),
+                ("aria-valuetext", "0.28"),
+                ("aria-valuemin", "0"),
+                ("aria-valuemax", "1"),
+                ("data-y901-focused", "true"),
+            ],
+            "",
+        );
+
+        let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
+        assert_eq!(proxy.label.as_deref(), Some("编辑分栏"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("分隔条；垂直；当前值：0.28")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_reports_checkbox_switch_and_radio_state_by_role() {
+        let checkbox = aria_node(
+            "sync-check",
+            "checkbox",
+            &[
+                ("aria-label", "启用同步"),
+                ("aria-checked", "true"),
+                ("data-y901-focused", "true"),
+            ],
+            "",
+        );
+        let checkbox_proxy = focus_proxy_for_tree(&checkbox).expect("checkbox proxy");
+        assert_eq!(
+            checkbox_proxy.description.as_deref(),
+            Some("复选框；已勾选")
+        );
+
+        let switch = aria_node(
+            "auto-save-switch",
+            "switch",
+            &[
+                ("aria-label", "自动保存"),
+                ("aria-checked", "true"),
+                ("data-y901-focused", "true"),
+            ],
+            "",
+        );
+        let switch_proxy = focus_proxy_for_tree(&switch).expect("switch proxy");
+        assert_eq!(switch_proxy.description.as_deref(), Some("开关；已打开"));
+    }
+
+    #[test]
+    fn focus_proxy_summarizes_the_selected_radio_of_a_group() {
+        let radio = aria_node(
+            "update-channel#opt2",
+            "radio",
+            &[
+                ("aria-label", "每日构建"),
+                ("aria-checked", "true"),
+                ("aria-selected", "true"),
+            ],
+            "",
+        );
+        let group = AriaNode {
+            id: "update-channel".into(),
+            role: "radiogroup",
+            attrs: vec![
+                ("aria-label".into(), "更新通道".into()),
+                (
+                    "aria-activedescendant".into(),
+                    dom_id("update-channel#opt2"),
+                ),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![radio],
+        };
+
+        let proxy = focus_proxy_for_tree(&group).expect("radio group proxy");
+        assert_eq!(proxy.label.as_deref(), Some("更新通道"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("单选按钮组；当前单选按钮：每日构建")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_reports_the_expanded_state_of_an_active_accordion_header() {
+        let header = aria_node(
+            "settings#header1",
+            "button",
+            &[
+                ("aria-label", "高级"),
+                ("aria-expanded", "true"),
+                ("data-y901-actions", "click toggle collapse"),
+            ],
+            "",
+        );
+        let accordion = AriaNode {
+            id: "settings".into(),
+            role: "group",
+            attrs: vec![
+                ("aria-label".into(), "设置分组".into()),
+                ("aria-activedescendant".into(), dom_id("settings#header1")),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![header],
+        };
+
+        let proxy = focus_proxy_for_tree(&accordion).expect("accordion proxy");
+        assert_eq!(proxy.label.as_deref(), Some("设置分组"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("分组；当前按钮：高级；已展开")
+        );
+    }
+
+    #[test]
     fn focus_proxy_announces_the_combobox_value_from_its_data_attribute() {
         let focused = aria_node(
             "priority",
@@ -2607,7 +2926,101 @@ mod tests {
         );
         let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
         assert_eq!(proxy.label.as_deref(), Some("优先级"));
-        assert_eq!(proxy.description.as_deref(), Some("组合框；当前值：高"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("组合框；已折叠；当前值：高")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_announces_a_grid_and_its_active_cell() {
+        let cell = aria_node(
+            "due-calendar#day-2026-12-13",
+            "cell",
+            &[("aria-label", "2026-12-13")],
+            "",
+        );
+        let grid = AriaNode {
+            id: "due-calendar".into(),
+            role: "grid",
+            attrs: vec![
+                ("aria-label".into(), "截止日期 2026年12月".into()),
+                (
+                    "aria-activedescendant".into(),
+                    dom_id("due-calendar#day-2026-12-13"),
+                ),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![cell],
+        };
+
+        let proxy = focus_proxy_for_tree(&grid).expect("grid proxy");
+        assert_eq!(proxy.label.as_deref(), Some("截止日期 2026年12月"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("网格；当前单元格：2026-12-13")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_announces_an_expanded_combobox() {
+        let focused = aria_node(
+            "priority",
+            "combobox",
+            &[
+                ("aria-label", "优先级"),
+                ("aria-expanded", "true"),
+                ("data-y901-value", "高"),
+                ("data-y901-focused", "true"),
+            ],
+            "",
+        );
+        let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
+        assert_eq!(proxy.label.as_deref(), Some("优先级"));
+        assert_eq!(
+            proxy.description.as_deref(),
+            Some("组合框；已展开；当前值：高")
+        );
+    }
+
+    #[test]
+    fn focus_proxy_announces_spinbutton_role_and_value() {
+        let focused = aria_node(
+            "count",
+            "spinbutton",
+            &[
+                ("aria-label", "重试次数"),
+                ("aria-valuetext", "3"),
+                ("data-y901-focused", "true"),
+            ],
+            "",
+        );
+        let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
+        assert_eq!(proxy.label.as_deref(), Some("重试次数"));
+        assert_eq!(proxy.description.as_deref(), Some("数值输入框；当前值：3"));
+    }
+
+    #[test]
+    fn focus_proxy_reads_a_nested_spinbutton_value() {
+        let count = aria_node(
+            "dialog#count",
+            "spinbutton",
+            &[("aria-label", "数量"), ("aria-valuetext", "42")],
+            "",
+        );
+        let dialog = AriaNode {
+            id: "dialog".into(),
+            role: "dialog",
+            attrs: vec![
+                ("aria-label".into(), "设置".into()),
+                ("data-y901-focused".into(), "true".into()),
+            ],
+            text: String::new(),
+            children: vec![count],
+        };
+        let proxy = focus_proxy_for_tree(&dialog).expect("focused proxy");
+        assert_eq!(proxy.description.as_deref(), Some("对话框；当前值：42"));
     }
 
     #[test]
@@ -2643,6 +3056,10 @@ mod tests {
             "a\nb",
         ))
         .is_some());
+        assert!(
+            editable_mirror_node(&aria_node("count", "spinbutton", &base, "42")).is_some(),
+            "数值框同样需要可编辑镜像，不能因 spinbutton 语义退回旧隐藏代理"
+        );
 
         for excluded in [
             aria_node(
