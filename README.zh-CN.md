@@ -242,7 +242,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 
 > 上面 `cargo test` 那行的数字由 `scripts/sync-doc-numbers.ps1` 生成并校验，**不要手改**；
 > 当前值绑定 0.14 干净候选树（`numbers.txt` 记录 `HEAD=8f064ce`、
-> `WORKTREE_DIRTY=0`），`--include-ignored` 实测 **2814 passed**。
+> `WORKTREE_DIRTY=0`），`--include-ignored` 实测 **2898 passed**。
 > 0.13.1 已发布；12/12 crate、crates.io README、consumer 与 docs.rs 12/12 均已验证。
 
 ## 文档
