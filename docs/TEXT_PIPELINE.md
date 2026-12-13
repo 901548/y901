@@ -156,6 +156,16 @@ Web / Win32 / Soft / GPU 后端都必须复用 `physical_text_px()` 与 `ascent_
 4. 命中测试与光标定位必须消费行盒里的 `carets`，而不是重新按“前缀宽度累加”计算。
    比例字形、kerning 与 bidi 都会让后者出错。
 
+5. `TextInput` / `TextArea` / `NumberInput` 的按词移动、双击选词与按词删除
+   以 UAX #29 扩展字素簇为最小扫描单元；
+   簇首字符是字母、数字或下划线时整簇算词，否则算分隔。`e` + 组合重音、
+   emoji ZWJ 序列等必须整簇跨过，不得因内部字符分类不同被拆开。`Ctrl+←/→`
+   与 `Ctrl+Backspace/Delete` 共用这组边界。
+6. IME 预编辑串非空时，`Backspace` / `Delete` 及其 `Ctrl` 组合只属于输入法
+   组合态，控件不得修改已提交正文、撤销栈或 revision。
+7. Web 文本编辑焦点下（含 `NumberInput`），`Ctrl+Backspace/Delete` 必须在键盘闸门阻止隐藏代理的
+   原生按词删除，只转发框架事件一次；否则 DOM 与编辑缓冲会各删一次。
+
 ## 4. 比例排版流水线
 
 `ProportionalEngine` 的步骤：
@@ -192,16 +202,20 @@ Web / Win32 / Soft / GPU 后端都必须复用 `physical_text_px()` 与 `ascent_
    `shaped_line` 的 `needs_shaping` 门控只属于兼容入口，不得下沉到 full 构造器。
    同一逻辑偏移在 bidi run 边界可能对应两个视觉 X（离开前一个 run 与进入后一个
    run）。行盒的 `carets` 继续按逻辑偏移去重，供命中与选区查表；
-   `shape_line_runs_with_caret_stops()` 额外返回未去重的全部视觉停靠点。
-   `TextInput` / `TextArea` 的普通 Left/Right 消费这份完整停靠点，并用最后一次
-   落点保留边界亲和性，避免在双向文本中跳格或漏掉 caret。
+   `shape_line_runs_with_visual_stops()` 额外返回全部视觉停靠点及其 run 下标，
+   `shape_line_runs_with_caret_stops()` 保留只含 `TextCaret` 的兼容入口。
+   `TextInput` / `TextArea` 的普通 Left/Right 消费完整视觉停靠点序列，而不是
+   按 X 二分或只向前找最近点：同一 X 上的不同逻辑边界也逐个可达，精确重复的
+   视觉位置会被跳过；最后一次落点的 X 保留 run 边界亲和性。这样既不会在双向
+   文本中跳格，也不会漏掉零宽或同 X 簇边界。
 6. 规范行尾空格：不参与可见宽度，但保留在行范围内供光标/选区使用。
 7. 汇总 `LaidOutText`。每个 `LineBox` 同时保存基础方向与视觉 `runs`；Label、
    Button 和 TextArea 绘制时消费同一组 run，禁止在绘制阶段再次让 Bidi 算法
    切分整行。控件统一调用 `RenderCtx::draw_text_line`：默认实现把整行交给
    `draw_text_directional` 一次 shaping（测试替身与不支持 run 的后端），内置
-   Soft/Gpu/D3D 后端覆写为 `draw_text_runs`。行尾空白不进入可见宽度，也不
-   参与绘制；绘制前按可见末尾裁剪文本与 run。
+    Soft/Gpu/D3D 后端覆写为 `draw_text_runs`；`runs` 为空时回退为整行
+    `draw_text_directional`，避免近似行或自定义行盒整行消失。行尾空白不进入
+    可见宽度，也不参与绘制；绘制前按可见末尾裁剪文本与 run。
 
 `min_content_width()` 取每条 UAX #14 断行机会之间不可再拆片段的最大 shaped 宽度；
 中文等可在字间断行的文本得到单簇宽度，拉丁文得到最长单词宽度。它用于表格列宽与

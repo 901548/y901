@@ -184,6 +184,13 @@ tree.remove_node("ok");
 - `add_node` / `insert_node` 会触发 `on_mount`、标记父节点布局失效；
 - `remove_node` 递归 `on_unmount`，并清理落在被删子树里的焦点与指针捕获。
 
+容器也可以像 `DockLayout` 运行期显隐那样直接改变 `children()`。每次真实
+布局结束后，`UiTree` 会重新校验当前焦点是否仍在活动主树或打开浮层中，并且
+仍满足 `focusable() && !disabled()`；失效目标立即收到 `Focus(false)` 并清空
+框架焦点。暂时离开树、仍由容器持有的目标会按 `(id, generation)` 记一次待补
+失焦，重新挂回后的下一次布局补发，避免阴影焦点环 / IME 组合态在隐藏面板里
+残留。主树布局被整体跳过时，只要存在焦点或待补记录也会做同一检查。
+
 ## 8. 组件用法速览
 
 ```rust
@@ -197,7 +204,9 @@ let list = ListView::new("files", 20.0)
     .on_row_selected(|i| println!("{i}"));
 
 // 分栏
-let panes = SplitView::horizontal("split", Box::new(left), Box::new(right)).ratio(0.3);
+let panes = SplitView::horizontal("split", Box::new(left), Box::new(right))
+    .ratio(0.3)
+    .label("编辑分栏");
 
 // 下拉菜单（Overlay 层）
 let mut menu = Menu::new("menu").items(vec!["Open".into(), "Quit".into()]);
@@ -258,6 +267,55 @@ id 注册会被忽略，把文案与无效态写回对应 `FormField`，并聚�
 非空字段优先。`FormField` 是首个使用该机制的通用组件：字段名、必填、无效态与
 帮助/错误文案会同时出现在 `UiTree::snapshot()` 与 RPC `snapshot_json()` 的
 第一个可聚焦后代节点上。
+
+弹层关系也是一等语义：`Semantics::has_popup(PopupKind)` 描述默认激活会打开
+`menu` / `listbox` / `tree` / `grid` / `dialog` 中的哪一类，
+`Semantics::controls(id)` 声明被本节点控制的节点。ARIA 出口映射为
+`aria-haspopup` / `aria-controls`，AccessKit 出口映射为 `hasPopup` /
+`controls`；两边都只保留同一棵已暴露语义树里真实存在的目标，悬空引用会被
+过滤。`DatePicker` 使用 `PopupKind::Grid`：展开时控制日历根，收起时目标不在
+快照里，因此不会留下失效引用。`ComboBox` 使用 `PopupKind::Listbox`，
+`MenuBar` 的虚拟 menuitem 使用 `PopupKind::Menu`；二者同样只在弹层真实存在时
+声明 `controls`。`ContextMenu` 在菜单项非空时固定暴露
+`has_popup=Menu`，并复用 `Menu::watch_open` 跟踪真实打开态：菜单挂载时
+声明 `controls`，提交或 `Esc` 关闭后由 `Menu` 析构回写并立即清除。
+
+`a11y_virtual_children` 合成的节点同样进入快照。`DockLayout` 用它为每条可见
+分隔条导出 `splitter` 节点，携带 `orientation`、当前值、允许范围、16px 步长
+以及 `click` / `step` / `set_value` 动作；虚拟节点本身不声明 `focus`，默认
+激活把焦点请求回 Dock，Dock 的 `active_descendant` 指向当前活动分隔条。
+隐藏侧后对应节点离开快照，`UiTree::a11y_virtual_parent` 同步返回 `None`。
+Web 焦点代理把活动分隔条读成
+`当前分隔条：<名称>；垂直/水平；当前值：<像素>`，Chrome AX 的
+`aria-activedescendant` 同步指向同一个 `separator` 节点。
+
+`SplitView` 自身也是可聚焦的 `splitter`：左右分栏报 `vertical`，上下分栏报
+`horizontal`，比例为 0..1、步长 0.02，并声明 `click` / `step` / `set_ratio`。
+默认激活只把焦点移到分隔条；`step` 的 `delta=±1` 换算一次 2% 调整，
+`set_ratio` 与拖拽/方向键共用最小尺寸夹紧。非法参数不会改变比例，也不会触发
+重排。Web 专用页 `a11y-split.html` 会核对 Chrome AX 方向、镜像焦点和
+`aria-valuenow`/`aria-valuetext`；焦点代理应播报
+`分隔条；垂直；当前值：0.28` 之类的摘要。
+
+`Slider` 导出水平 `slider`：范围固定 0..1，`value_step` 与 `.step()` 同源，
+并声明 `click` / `set_value` / `step(delta)`。默认激活只把焦点移到滑杆；
+有限越界 `set_value` 仍钳到 0..1，NaN/Inf、错误类型和非法 `step` 参数返回
+`Ignored`，不改变值。专用页 `a11y-slider.html` 验证 Chrome AX 的 slider
+角色/水平方向，以及 `0.40 → 0.45` 后 DOM 数值和代理描述同步。
+
+`Checkbox` / `Switch` / `RadioGroup` 的无障碍激活与鼠标路径一致：`click` /
+`toggle` / 虚拟项 `select` 成功后请求焦点，避免读屏器操作后焦点仍停在旧控件。
+复选框与开关导出 `checked`，焦点代理按角色播报 `已勾选` 或 `已打开`。
+单选组导出 `radiogroup` 与虚拟 `radio` 子项，选中项同时成为组的
+`active_descendant`；焦点代理据此播报 `当前单选按钮：<选项>`。专用页
+`a11y-toggles.html` 同时核对 DOM `aria-checked`、Chrome AX checked 与代理文本。
+
+复合容器沿用同一归焦契约：Tabs 页签、ListView 行、TreeView 项、Table
+行/单元格/可排序列头、Accordion 头部与 DatePicker 展开/收起都会请求父控件
+焦点；Slider / SplitView / NumberInput 的 `step` / `set_value`、ComboBox
+的 `collapse` 与 Dock 虚拟分隔条步进/设值同样归焦。Accordion 即使目标展开态
+不变也会移动活动节；Web 焦点代理读取活动 button 的 `aria-expanded`，追加
+播报 `已展开` / `已折叠`。
 
 **敏感数据契约**：`Semantics::label` 是稳定的字段名称/静态元数据，**不得拼接
 用户输入**；密码、令牌等动态载荷放在 `value` / `description`，并由业务层先脱敏。
@@ -905,6 +963,11 @@ let retries = NumberInput::new("retries", 3.0)
     .submit_command(Command::app("retries:submit", Json::Null));
 ```
 
+`NumberInput` 与 `TextInput` / `TextArea` 共用 `Clipboard` 抽象。注入
+`.with_clipboard(...)` 后，`Ctrl+A/C/X/V/Z/Y` 作用于编辑缓冲；未注入时默认
+`NullClipboard`，复制/剪切/粘贴安静地不生效。粘贴内容逐字符走与键入相同的
+过滤：只接受数字、单个小数点和前导负号，非法字符被忽略。
+
 | 操作 | 变化事件 | 提交事件 |
 |---|---|---|
 | 普通键入、退格 | 否（只改缓冲） | 否 |
@@ -913,6 +976,7 @@ let retries = NumberInput::new("retries", 3.0)
 | 失焦提交合法值 | 值变了才触发 | 否 |
 | `↑` / `↓`、RPC `step` | 值变了才触发 | 否 |
 | 鼠标滚轮 | 值变了才触发 | 否 |
+| RPC / 无障碍 `set_text`（文本 Value） | 可解析时立即提交；非法文本拒绝 | 是（值变了） |
 | RPC / 无障碍 `set_value` | 值变了才触发 | 否 |
 | 程序侧 `set_value()` | 否（避免应用回写时收到伪事件） | 否 |
 | `Esc`、非法/空缓冲 | 否 | 否 |
@@ -922,6 +986,34 @@ let retries = NumberInput::new("retries", 3.0)
 滚轮按方向每次步进一格，不按后端 `delta=120` 的量级跳步；`Shift+滚轮`
 与 `Shift+↑/↓` 一样按 ×10 步进。到达 `min` / `max` 后仍消费事件，
 避免数值框上的滚轮突然传给外层页面。
+
+无障碍角色是 `number_input`：AccessKit 导出 `SpinButton`，Web ARIA 导出
+`spinbutton`，并携带 `aria-valuenow` / `aria-valuemin` / `aria-valuemax`。
+只有调用 `.range(min, max)` 时才导出数值范围；无界数值框保留文本值，
+不伪造 `0..0` 的 RangeValue。
+主题仍复用 `text_input` 色槽，视觉不变；平台层的键盘/IME 闸门统一使用
+`Role::is_text_editing()`，把普通文本框与数值框放在同一套可编辑文本路径里。
+Web 的默认隐藏 IME 焦点代理仍是原生 `<input>`（故意不改 `role`，避免破坏
+输入法）；`spinbutton` 角色存在于 ARIA 镜像节点与启用 `web-editable-mirror`
+后的可编辑镜像路径。
+AccessKit 出口还会把同一个 `text_input` 按语义细化为 `MultilineTextInput`
+（`TextArea`）或 `PasswordInput`（`sensitive`，敏感优先）；公开 `Role` 不变。
+声明 `step(delta)` 的数值控件同时导出 `Increment` / `Decrement`，平台回派为
+`step(delta=±1)`。控件的默认激活动作（`dismiss` / `close` / `retry` 等）会
+从 AccessKit 的通用 `Click` 还原；虚拟行/菜单标题不参与该还原，仍由父容器
+把 `click` 翻译成带索引的动作。
+边界要诚实：AccessKit 自身没有把 `Increment` / `Decrement` 暴露成独立平台
+接口的统一路径，Windows UIA / Linux AT-SPI 适配器目前不会直接从这两个动作
+生成“增加/减少”按钮；真实数值修改仍可通过 `SetValue` 与
+`SmallChange` 完成。框架内部保留 `Increment` / `Decrement`，是为了语义完整
+与未来适配器升级，不应在文档或验收里宣称三端都有独立增减按钮。
+
+Web 的浏览器默认激活也走同一套“主激活动作”回退：节点显式声明 `click`
+时投 `click`；没有 `click` 但角色本来可激活时仍投 `click`；Alert / Dialog /
+EmptyState / ErrorState 这类只声明 `dismiss` / `close` / `retry` / `action` /
+`open` / `toggle` / `select` 的节点，按固定优先级投其真实动作。`slider`
+不再属于默认 click 角色——它的默认激活没有合理语义，增减必须走 `step` 或
+`SetValue`，避免读屏器一次点击制造空动作。
 
 ### ComboBox：选中变化事件
 
@@ -966,6 +1058,8 @@ let size = RadioGroup::new("size", vec!["小".into(), "中".into(), "大".into()
 - `RadioGroup` / `Tabs` 同值重选、越界 `select` 与边界无变化按键不通知；
 - `Checkbox` / `Switch` 的长按空格或 `Enter` 不重复切换；
 - 鼠标、键盘与无障碍路径都会发出**恰好一次**变化命令；
+- 无障碍 `click` / `toggle` / `select` 与鼠标一致，会把焦点交给控件；
+  `RadioGroup` 的选中项同时成为 `active_descendant`，供焦点代理播报；
 - `RadioGroup::select()` 与 `Tabs::select()` 的程序化调用会触发
   `on_change`（值真的变化时），但没有 `EventCtx`，因此不发命令；
 - `Tabs::selection()` 交出的 `Rc<Cell<usize>>` 仅用于只读观察。直接写它会绕过
@@ -975,6 +1069,13 @@ let size = RadioGroup::new("size", vec!["小".into(), "中".into(), "大".into()
 - 重新选择当前项不重复通知；
 - 命令参数为 `{"index": usize}`；
 - 原有 `.command(Command)` 保留为 `.change_command()` 的兼容别名。
+- 语义同时声明 `expand` / `collapse`；点击、`select` 与 `expand` 都会请求
+  打开弹层，`collapse` 只关闭自己的弹层。重复 `expand` / `collapse` 幂等，
+  `semantics().expanded` 与浮层真实生命周期同源。
+
+`DatePicker` 使用同一组动作名：`expand` 立即挂载日历弹层，`collapse` 记录
+关闭意图并由下一次 `Tick` 统一 flush；`semantics().expanded` 同样跟随真实
+状态。这样 Web 的 combobox 默认激活与桌面读屏器都能按声明动作驱动展开/收起。
 
 ### 表单控件禁用态
 
@@ -1031,7 +1132,24 @@ let volume = Slider::new("volume", 0.5)
 - 到达 `0` / `1` 后键盘与滚轮仍返回 `Handled`，避免事件穿透到外层页面；
 - `.on_change(fn(f32))` 只在值真正变化时触发；`set_value()`、鼠标拖拽、
   键盘、滚轮与无障碍 `set_value` 动作共用同一个出口；
-- 语义树的 `value_step` 与 `.step()` 同源，读屏器拿到的步进不再是固定值。
+- 语义树的 `value_step` 与 `.step()` 同源，读屏器拿到的步进不再是固定值；
+- 语义导出水平方向与 `click` 聚焦动作；`set_value` 拒绝 NaN/Inf，
+  `step` 的 `delta` 必须是有限数字，非法参数不改变值也不重绘；
+- Web 专用页 `a11y-slider.html` 验证 `role=slider`、`aria-orientation`、
+  默认激活聚焦，以及 `ArrowRight` 后 `aria-valuenow`/焦点代理同步。
+
+### Tooltip：悬停与键盘焦点
+
+`TooltipHost` 同时支持鼠标悬停与键盘焦点：
+
+- 鼠标进入后等待 `.delay_ms(...)`，到点弹出；离开即收起；
+- 焦点进入宿主子树时**立即**显示提示，不等延时；失焦时收起；
+- 焦点仍在宿主内时鼠标移出不关闭提示，键盘焦点优先；
+- 宿主语义把提示文本同时导出为 `tooltip` prop 与可访问 `description`；
+  气泡本体使用 `LiveRegion::Polite`，不会与错误告警争抢立即播报。
+
+焦点路径不启动悬停计时器，`wants_tick()` 在提示已弹出或焦点态下返回
+`false`，空闲时不会持续唤醒 UI 线程。
 
 ### Table v2：列宽拖拽
 

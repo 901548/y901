@@ -37,11 +37,11 @@ cargo run --manifest-path examples/workbench/Cargo.toml
 | `button` | `Button` | `hello` / `static_page` | 点击只发 `Command`，不藏业务逻辑 |
 | `text_input` | `TextInput` / `Clipboard` / `MemoryClipboard` / `NullClipboard` | `hello` / `static_page` | 单行输入、IME、选区、剪贴板抽象 |
 | `text_area` | `TextArea` | `text_area` | 多行输入、软折行、IME 与选区 |
-| `checkbox` | `Checkbox` | `static_page` / `form_field` | 布尔状态 + `Toggle` 语义 |
-| `radio` | `RadioGroup` | `component_gallery` | 组内单选与键盘导航 |
-| `switch` | `Switch` | `switch` | 开关控件，UIA/ARIA 使用 toggle 语义 |
-| `slider` | `Slider` | `a11y_demo` | 数值范围、步进与键盘调整 |
-| `number_input` | `NumberInput` | `a11y_demo` | 数值解析、步进、范围与滚轮 |
+| `checkbox` | `Checkbox` | `static_page` / `form_field` / Web `a11y-toggles.html` | 布尔状态 + `Toggle` 语义；默认激活聚焦并播报已勾选/未勾选 |
+| `radio` | `RadioGroup` | `component_gallery` / Web `a11y-toggles.html` | 组内单选与键盘导航；选中项作为活动后代，虚拟项 `click → select(index)` |
+| `switch` | `Switch` | `switch` / Web `a11y-toggles.html` | 开关控件，UIA/ARIA 使用 toggle 语义；默认激活聚焦并播报已打开/已关闭 |
+| `slider` | `Slider` | `a11y_demo` / Web `a11y-slider.html` | 数值范围、步进与键盘调整；水平方向、点击聚焦与标准增减动作 |
+| `number_input` | `NumberInput` | `a11y_demo` | 数值解析、步进、范围与滚轮；UIA `SpinButton` / ARIA `spinbutton` |
 | `combo_box` | `ComboBox` | `combo_box` | 可编辑/不可编辑组合框与弹层选择 |
 | `date_picker` | `Date` / `DatePicker` | `product_components` | 公历解析、最小/最大、键盘日历 |
 | `form` | `Form` / `FormReport` / `FormValidation` / `FormFieldError` | `form_field` | 有序校验、错误汇总、首个无效字段聚焦 |
@@ -59,8 +59,8 @@ cargo run --manifest-path examples/workbench/Cargo.toml
 | `table` | `Table` / `TableColumn` / `SortOrder` / `TableCellEdit` / `CellEditState` | `table` / `product_components` | 排序、过滤、多选、列宽、可编辑单元格 |
 | `tree_view` | `TreeView` / `TreeItem` | `tree_view` | 树展开/折叠、键盘活动项 |
 | `scroll` | `ScrollView` / `Scrollbar` | `component_gallery` / `list_view` | 局部滚动与滚动条 |
-| `split` | `SplitView` | `component_gallery` | 可拖拽两栏分隔布局 |
-| `dock` | `DockLayout` / `DockState` / `DockSide` | — | 左/中/右/底四区停靠、拖拽分隔条与键盘调整 |
+| `split` | `SplitView` | `component_gallery` / Web `a11y-split.html` | 可拖拽两栏分隔布局；splitter 方向、0..1 比例、2% 步进与默认激活聚焦 |
+| `dock` | `DockLayout` / `DockState` / `DockSide` | rustdoc | 左/中/右/底四区停靠、拖拽分隔条、键盘调整、运行期显隐与独立 splitter 无障碍节点 |
 | `tabs` | `Tabs` | `static_page` / `a11y_demo` | 标签栏、键盘循环与活动页签 |
 | `accordion` | `Accordion` / `AccordionSection` / `AccordionMode` | `workbench` | 单开/多开、键盘导航、禁用节与 expanded 语义 |
 | `overlay` | `Dialog` / `Menu` | `static_page` / `popover` | 浮层内容；挂载由 `UiTree::popups` 负责 |
@@ -106,13 +106,15 @@ cargo run --manifest-path examples/workbench/Cargo.toml
 - `Form` / `FormField`：`form_field`；
 - `Dialog` / `DatePicker` / `ToastQueue` / `CommandPalette`：
   `product_components` 与 `examples/workbench`。
-- `DockLayout`：暂无独立示例，四区布局、拖拽分隔条、状态快照与键盘循环由
-  `dock` 组件测试覆盖。
+- `DockLayout`：暂无独立二进制示例；rustdoc 提供可编译的 `no_run` 用法，
+  四区布局、拖拽分隔条、状态快照与键盘循环由 `dock` 组件测试覆盖。
+  `DockLayout` / `DockState` / `DockSide` 已加入 `y901` 与 `y901-widgets`
+  的 prelude。
 
 `RadioGroup`、`MenuBar`、`ContextMenu`、`Tooltip`、`ScrollView` 与
 `SplitView` 由 `component_gallery` 同时覆盖；其中菜单浮层、tooltip 与右键菜单
-仍另有 Web fixture / 组件测试。0.14 的目录不再存在“完全没有可运行示例”的
-公开组件。
+仍另有 Web fixture / 组件测试。0.14 的公开组件均至少有 rustdoc 或可运行示例；
+DockLayout 的独立桌面示例留到后续版本。
 
 其他边界：
 

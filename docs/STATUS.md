@@ -2,6 +2,275 @@
 
 > **接手请先读 [HANDOFF.md](HANDOFF.md)** —— 那是"当前全部情况"的唯一入口（状态、能力分级、如何验证、欠账、雷区）。本文档是**倒序的历史记录**，越往下越旧。
 
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: ContextMenu 弹层关系。
+  菜单项非空时固定暴露 `Semantics::has_popup=Menu`（ARIA
+  `aria-haspopup="menu"`、AccessKit `hasPopup`）；通过 `Menu::watch_open`
+  在菜单挂载时声明 `controls`，提交或 `Esc` 关闭后立即清空。保留
+  `Role::MENU`。CDP overlays 模式新增宿主 `hasPopup` / `controls` 断言，
+  严格真实 Chrome 在初始、打开、提交关闭、重新打开与 `Esc` 关闭各步都
+  核对关系，12 步全部通过，末行 **`WEB SMOKE: PASS`**，日志
+  `target\hidden-runs\20261213-170849-463-web-smoke-context-controls.out.log`。
+  验证：ContextMenu **12**<!-- counts-exempt -->、`y901-widgets --lib`
+  **536 passed / 1 ignored**<!-- counts-exempt -->；完整 workspace 回归
+  **2797 passed / 0 failed / 101 ignored / 271 targets**<!-- counts-exempt -->，
+  inventory **233 binaries / 2888 tests**<!-- counts-exempt -->。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: DatePicker Web 无障碍
+  验收。新增 `www/a11y-date-picker.html`、`y901_start_a11y_date_picker()` 与
+  CDP `a11y-date-picker` 模式，接入严格 `web-smoke.ps1` 第 13g 步。页面固定
+  `due=2026-12-13`、范围 `2026-12-01..2027-01-15`，并放置禁用
+  `locked-date`；真实无头 Chrome 验证 combobox 折叠 → grid 展开、7 个星期
+  列头、活动日期格、焦点代理播报 `网格；当前单元格：…`、`ArrowRight` 到
+  14 日、PageDown 到 `2027-01-14`、越界 `2027-01-16` no-op、PageUp 回到
+  `2026-12-14`、选择 `2026-12-20` 后关闭并归还焦点，以及禁用控件 no-op。
+  上/下月按钮以 `grid > row > gridcell > button` 虚拟节点进入 DOM 与 Chrome
+  AXTree，默认激活翻译为内部换月且不提交日期，范围边界报禁用。
+  `Semantics` 新增通用 `has_popup: Option<PopupKind>` 与 `controls: Vec<String>`
+  契约，ARIA 与 AccessKit 两条出口分别映射到 `aria-haspopup` /
+  `aria-controls` 与 `has_popup` / `controls`，并且只保留同树真实存在的引用。
+  DatePicker combobox 固定报 `has_popup=Grid`，展开时控制 `due-calendar`；
+  ComboBox 固定报 `has_popup=Listbox`，展开时控制自己的 listbox；MenuBar
+  虚拟菜单项固定报 `has_popup=Menu`，仅打开项声明对应 menu。
+  日期虚拟节点改用正式 `Role::GRID_CELL`，DOM 与 Chrome AX 都是 `gridcell`。
+  `www/pkg-a11y` 的构建导出检查也加入 `y901_start_a11y_date_picker()`。
+  定向验证：DatePicker **26**、`y901-widgets --lib` **534 passed / 1 ignored**；<!-- counts-exempt -->
+  严格 smoke 末行 **`WEB SMOKE: PASS`**，日志
+  `target\hidden-runs\20261213-163702-955-web-smoke-popup-relations.out.log`。
+  仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: 复合控件 Web 激活归焦
+  真实验收。新增 `www/a11y-composite-focus.html`、
+  `y901_start_a11y_composite_focus()` 与 CDP `a11y-composite-focus` 模式，
+  接入严格 `web-smoke.ps1` 第 13f 步；同一页驱动 Tabs、TreeView、ListView、
+  Table 与 Accordion，并验证禁用手风琴节不动作、不抢焦。真实浏览器同时暴露
+  Table 可排序虚拟列头只声明 `sort_column` 的问题，现改为同时声明 `click`
+  与 `sort_column`，读屏器默认激活可沿 `a11y_virtual_event` 翻译路径真正排序。
+  验证：`y901-widgets --lib` **531 passed / 1 ignored**<!-- counts-exempt -->、
+  backend-web `--features a11y --lib` **196 passed**<!-- counts-exempt -->；完整
+  workspace 回归 **2789 passed / 0 failed / 101 ignored / 271 targets**<!-- counts-exempt -->，
+  严格真实 Chrome smoke 末行 **`WEB SMOKE: PASS`**，
+  日志 `target\hidden-runs\20261213-145548-149-web-smoke-a11y-composite-focus-r5.out.log`。
+  仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: 复合控件读屏激活归焦。
+  Tabs 页签、ListView 行、TreeView 项、Table 行/单元格/可排序列头、Accordion
+  头部与 DatePicker 展开/收起的虚拟动作，现在与鼠标路径一致请求父控件焦点。
+  Slider / SplitView / NumberInput 的 `step` / `set_value`、ComboBox 的
+  `collapse` 与 Dock 虚拟分隔条步进/设值也统一归焦。Accordion 在目标展开态
+  未变化时仍移动活动头部并归焦；Web 焦点代理对活动 button 的
+  `aria-expanded` 播报 `已展开` / `已折叠`。验证：`y901-widgets`
+  **531 passed / 1 ignored**<!-- counts-exempt -->、backend-web
+  `--features a11y --lib` **196 passed**<!-- counts-exempt -->；默认 workspace
+  回归 **2789 passed / 0 failed / 101 ignored / 271 targets**<!-- counts-exempt -->，
+  native / wasm32 `--all-targets` check、三组 clippy `-D warnings`、fmt、
+  `git diff --check`、`node --check`、PowerShell 语法与 doc/inventory 检查通过；
+  严格真实 Chrome smoke 末行 **`WEB SMOKE: PASS`**。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: Checkbox / Switch /
+  RadioGroup 无障碍与 Web 真实验收。读屏器 `click` / `toggle` 与单选虚拟项
+  `select(index)` 现在和鼠标一样请求控件焦点；`RadioGroup` 的选中项同时成为
+  `active_descendant`。Web 焦点代理按角色播报
+  `复选框；已勾选`、`开关；已打开`、`单选按钮组；当前单选按钮：每日构建`，
+  不再重复内部 `true` / `on`。新增 `www/a11y-toggles.html`、
+  `y901_start_a11y_toggles` 与 `a11y-toggles` CDP 模式，并接入严格
+  `web-smoke.ps1` 第 13e 步：真实无头 Chrome 验证三者初始 `aria-checked=false`，
+  默认激活后复选框/开关与 Chrome AX checked 同步翻为 `true`，单选组从
+  "稳定版"切到"每日构建"且焦点归组。验证：backend-web `--features a11y --lib`
+  **195 passed**<!-- counts-exempt -->、native / wasm32 `--all-targets` check、
+  native / a11y backend / wasm shell clippy `-D warnings`、fmt、`node --check`
+  与 PowerShell 语法检查通过；严格 smoke 末行 **`WEB SMOKE: PASS`**。默认
+  workspace 回归 **2786 passed / 0 failed / 101 ignored / 271 targets**<!-- counts-exempt -->，
+  inventory **233 binaries / 2877 tests**<!-- counts-exempt -->。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: Slider 无障碍与 Web
+  真实验收。语义补齐水平方向与 `click` 聚焦；`set_value` 拒绝 NaN/Inf，
+  `step.delta` 拒绝非数字/非有限值。Web ARIA 方向白名单扩到
+  `slider` / `scrollbar`。新增 `www/a11y-slider.html`、
+  `y901_start_a11y_slider` 与 `a11y-slider` CDP 模式，并接入严格
+  `web-smoke.ps1` 第 13d 步：真实无头 Chrome 验证 `slider` / `horizontal` /
+  0..1 范围，默认激活后镜像焦点为 `slider-demo`、代理播报
+  `滑块；水平；当前值：0.40`，`ArrowRight` 后同步到 `0.45`。验证：Slider
+  **14 passed**<!-- counts-exempt -->、a11y ARIA **44 passed**
+  <!-- counts-exempt -->、wasm `a11y` check、`node --check` 与 PowerShell
+  语法检查通过；严格 smoke 末行 **`WEB SMOKE: PASS`**。完整 workspace 回归
+   **2786 passed / 0 failed / 101 ignored / 271 targets**，inventory<!-- counts-exempt -->
+  **233 binaries / 2877 tests**。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: SplitView 无障碍与 Web
+  真实验收。分隔条声明方向、0..1 比例、0.02 步长与 `click` / `step` /
+  `set_ratio`；默认激活聚焦分隔条，`step` 的 `delta=±1` 换算 2%，非法参数
+  与边界步进返回 `Ignored`。新增 `www/a11y-split.html`、`y901_start_a11y_split`
+  与 `a11y-split` CDP 模式，并接入严格 `web-smoke.ps1` 第 13c 步：真实无头
+  Chrome 验证 `separator` / `vertical` / 初始 `0.28`，默认激活后镜像焦点为
+  `split-demo`、代理播报 `分隔条；垂直；当前值：0.28`，`ArrowRight` 后
+  DOM 数值与代理描述同步到 `0.30`。验证：`split_keyboard` **5 passed**
+  <!-- counts-exempt -->、backend-web a11y lib **193 passed**<!-- counts-exempt -->、
+  三 crate all-targets clippy `-D warnings`、wasm `a11y` check、`node --check`
+  与 PowerShell 语法检查通过；严格 smoke 末行 **`WEB SMOKE: PASS`**。完整
+   workspace 回归 **2783 passed / 0 failed / 101 ignored / 271 targets**，<!-- counts-exempt -->
+  native 与 wasm32 `--all-targets` check 通过，inventory
+  **233 binaries / 2874 tests**。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: Dock 分隔条 Web 真实验收。
+  Web 焦点代理把活动分隔条播报为
+  `分组；当前分隔条：左侧分隔条；垂直；当前值：200`，不再退化成“控件/当前项”。
+  新增 `www/a11y-dock.html`、`y901_start_a11y_dock` 与 `a11y-dock` CDP 模式，
+  并接入严格 `web-smoke.ps1` 第 13b 步：真实无头 Chrome 验证三条
+  `separator`、方向、默认激活后的 Dock 焦点与 `aria-activedescendant`，
+  以及方向键调整后的 DOM 数值和焦点代理同步（左 200→216、底 120→136）。
+  验证：backend-web a11y lib **192 passed**<!-- counts-exempt -->、
+  backend-web a11y all-targets clippy、wasm `a11y,devtools` check、
+  `node --check` / PowerShell 语法检查通过；严格 smoke 末行
+  **`WEB SMOKE: PASS`**。默认 workspace 回归保持
+   **2781 passed / 0 failed / 101 ignored / 271 targets**，inventory<!-- counts-exempt -->
+  **233 binaries / 2872 tests**。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: Dock 分隔条独立无障碍节点。
+  每条可见分隔条导出 `dock#split-left|right|bottom` 虚拟节点，角色 `splitter`，
+  带方向、当前值、允许范围与 16px 步长，声明 `click` / `step` / `set_value`
+  但不声明 `focus`；默认激活把焦点请求回 Dock，`active_descendant` 跟随活动
+  分隔条。越界步进返回 `Ignored`，隐藏侧后节点与父引用同步消失。AccessKit 导出
+  `Splitter` / Increment / Decrement / SetValue，Web ARIA 导出
+  `separator` / `aria-orientation` / 范围值。验证：`y901-a11y --lib`
+  **93 passed**<!-- counts-exempt -->、DockLayout **22 passed**<!-- counts-exempt -->、
+  `y901-widgets --lib` **527 passed / 1 ignored**<!-- counts-exempt -->、
+  `y901-ui --lib` **307 passed**<!-- counts-exempt -->、三 crate all-targets
+  clippy `-D warnings` 与 fmt 通过<!-- counts-exempt -->。完整工作区回归
+   **2781 passed / 0 failed / 101 ignored / 271 targets**（含 doctest），<!-- counts-exempt -->
+  native 与 wasm32 `--all-targets` check、workspace all-targets clippy
+  `-D warnings` 通过，inventory
+  **233 binaries / 2872 tests**。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: DockLayout 焦点安全显隐。
+  `UiTree` 布局后统一校验焦点仍在活动主树或打开浮层中，且目标仍
+  `focusable() && !disabled()`。隐藏当前聚焦面板会在一次布局内清空框架焦点、
+  `focus_path` 与语义快照；布局缓存整体跳过时，只要存在焦点或待补记录也做
+  轻量检查。Dock 仍持有时无法立即派发的 `Focus(false)` 按 `(id, generation)`
+  暂存，重新挂回后补发；show 后先 `set_focus` 再布局会先补失焦再重建镜像，
+  同 id 新实例不会误用旧记录。验证：`y901-ui --lib` **307 passed**、<!-- counts-exempt -->
+  `focus_reconcile_tests` **2 passed**<!-- counts-exempt -->、
+  `y901-widgets --lib` **524 passed / 1 ignored**<!-- counts-exempt -->、
+  DockLayout **19 passed**、UI/widgets all-targets clippy `-D warnings`、
+  fmt 与 `git diff --check` 通过<!-- counts-exempt -->。完整工作区回归
+   **2776 passed / 0 failed / 101 ignored / 271 targets**（含 doctest）。仍为候选。<!-- counts-exempt -->
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: Web 组合框收起与展开态播报。
+  Web 隐藏 ARIA 镜像的默认激活在 `combobox` 折叠态只投 `click`；已展开且声明
+  `collapse` 时追加 `collapse`，让读屏器对展开态 ComboBox / DatePicker 的
+  默认激活真正收起弹层，同时避免折叠态重复追加 `expand`。隐藏 IME 焦点代理
+  的描述新增 `已展开` / `已折叠`，与 `aria-expanded` 同源。定向验证：
+  backend-web `--features a11y` lib **190 passed**<!-- counts-exempt -->、
+  all-targets clippy `-D warnings`、`node --check` 与 PowerShell 语法检查通过；
+  严格真实 Chrome smoke 在隐藏桌面 **PASS**，新增的展开/收起默认激活两步
+  均验证了控件弹层、焦点代理描述与 Chrome AX 活动后代。默认焦点代理仍保持
+  原生 textbox，不为了角色播报破坏输入法。仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: DockLayout 运行期显隐。
+  新增 `hide_side` / `show_side` / `set_side_visible`、`is_side_visible` /
+  `has_hidden_side`，以及 `set_left_visible` / `set_right_visible` /
+  `set_bottom_visible` 语义动作（参数 `visible: bool`）。隐藏面板保留对象、
+  请求尺寸和订阅，但真正离开 `children()`，不再参与布局、绘制、命中、焦点
+  遍历或语义树；显示时按左/中/右/底固定树序回插。拖拽中的隐藏请求被拒绝，
+  隐藏活动分隔条会切换活动项。补上 `Widget::as_any_mut`，让
+  `node_as_mut::<DockLayout>()` 可用，并把纹理释放与 `on_unmount` 递归
+  转发到活动/隐藏面板，避免隐藏子树卸载时漏资源。验证：DockLayout
+  **14 passed**<!-- counts-exempt -->、`y901-widgets --lib`
+  **519 passed / 1 ignored**<!-- counts-exempt -->、widgets
+  doctest **6 passed**、`y901 --lib` **5 passed**、all-targets clippy
+  `-D warnings`、fmt 与 `git diff --check` 通过<!-- counts-exempt -->。
+  隐藏桌面完整工作区回归 **2769 passed / 0 failed / 101 ignored / 271<!-- counts-exempt -->
+  targets**（含 doctest）<!-- counts-exempt -->；仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: 无障碍激活链路补齐。
+  `ComboBox` / `DatePicker` 新增 `expand` / `collapse` 语义动作并直接驱动
+  真实弹层生命周期；`ComboBox` 重复展开/收起幂等，`DatePicker` 的关闭仍由
+  `Tick` 统一 flush。Web 默认激活在节点没有 `click` 时回退到 `dismiss` /
+  `close` / `retry` / `action` / `open` / `toggle` / `select` 中优先级最高的
+  已声明动作；`slider` 移出默认 click 角色，避免空激活。`TooltipHost` 支持
+  键盘焦点：聚焦立即显示提示、失焦收起、焦点态下鼠标移出不关闭；宿主
+  `description`、气泡 `LiveRegion::Polite` 均已接入。`NumberInput` 的文本
+  ValuePattern `SetValue` 立即解析提交，越界钳制、非法文本拒绝且不通知；
+  浏览器全文镜像仍走 `set_text_selection`。顺带修复 `cargo doc` 的三处
+  rustdoc 警告，发布门禁不再因文档链接失败。`DockLayout` 补齐
+  `DockSide` / `DockState` 根导出与 `y901` / `y901-widgets` prelude，
+  rustdoc 用法改用 widgets prelude，并补门面 prelude 回归；`COOKBOOK.md`
+  增加四区布局、状态快照恢复与键盘/分隔条边界说明。
+  定向验证：ComboBox 13、DatePicker 24、NumberInput 35、Tooltip 10、
+  AccessKit 91、Web lib 195，全部通过<!-- counts-exempt -->。
+  完整 `gate.ps1 -Online -WebSmoke -A11ySmoke` 返回 **`GATE OK`**：
+  workspace **2763 passed / 0 failed**（baseline 2713）、inventory<!-- counts-exempt -->
+  **233 binaries / 2854 tests**、clippy 0 warning、严格真实 Chrome Web smoke
+  PASS、模板生命周期/像素基线/rustdoc/版本一致性全过，`cargo audit`
+  **0 vulnerabilities**；`-WebPerf` 本轮未启用。Linux WSL 侧
+  `linux-verify.sh` **16/16 步 `EXIT_0`**、`LINUX VERIFY: OK`，
+  全 workspace **2681 passed / 48 ignored / 271 targets**、`SKIP_COUNT=0`。<!-- counts-exempt -->
+  当前工作树仍为候选，Linux 计数因脏树仅存档 `target/linux-numbers-20261213-r4.txt`。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: 无障碍语义收口。
+  AccessKit 的通用 `Click` 现在只在真实控件上回派为该节点声明的默认激活动作
+  （`dismiss` / `close` / `retry` / `action` / `open` / `toggle`），表格行、
+  菜单标题等虚拟节点仍保留 `click` 交给父容器翻译，避免丢失索引参数。
+  `text_input` 在 AccessKit 出口按语义细化为 `MultilineTextInput` 或
+  `PasswordInput`（敏感优先），公开 `Role` 与主题槽位不变；声明 `step`
+  的数值框/滑杆同时导出 `Increment` / `Decrement`，回派为
+  `step(delta=±1)`。ARIA 补齐 `radio_group → radiogroup`、
+  `tooltip → tooltip`；`TooltipHost` 不再把内部 id 当读屏名字。
+  定向验证：`y901-a11y --lib` **91 passed / 0 failed**、
+  Slider 11 项与 Tooltip 8 项定向测试全绿<!-- counts-exempt -->。
+  当前工作树仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: `NumberInput` 的无障碍
+  角色从 `text_input` 拆为新增的 `number_input`：AccessKit 导出 `SpinButton`，
+  Web ARIA 导出 `spinbutton`，当前值/范围/步长继续导出；主题仍复用
+  `text_input` 色槽，视觉与像素不变。新增 `Role::is_text_editing()` 统一
+  Web 键盘闸门与 Win32 IME 文本角色判断；Web 可编辑镜像接受 `spinbutton`，
+  数值框不再退回旧隐藏代理。定向回归覆盖 y901-ui 槽位/角色、y901-a11y 映射
+  与数值字段、ARIA 镜像、焦点代理、可编辑镜像资格、y901-widgets 语义与
+  Win32 文本角色集合。无 `.range()` 的数值框不再伪造 `0..0` RangeValue；
+  Web 默认隐藏 IME 焦点代理仍为原生 textbox（不改 role 以保护输入法），
+  `spinbutton` 在 ARIA 镜像 / 可编辑镜像路径生效。当前工作树仍为候选。
+
+- **增量（2026-12-13，0.14 发布候选，NON-RELEASE）**: `TextInput` / `TextArea` /
+  `NumberInput` 支持 `Shift+点击` 从当前锚点扩展选区；拖拽继续从原锚点扩展。
+  Shift+点击不触发双击选词/全选，也不污染下一次双击判定。三个控件均有定向回归。
+  验证：`widgets --features shaping --lib` **505 passed / 1 ignored**<!-- counts-exempt -->、
+  隐藏桌面 `cargo test --workspace` **2746 passed / 0 failed / 101 ignored / 271 targets**<!-- counts-exempt -->。
+  当前工作树仍为候选。
+
+- **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: `NumberInput` 接入共享
+  `Clipboard` 抽象与 `TextBuffer` 撤销栈，支持 `Ctrl+A/C/X/V/Z/Y` 与
+  `Ctrl+←/→` 按词移动；语义新增 `multiline=false`、`anchor` / `cursor` 与
+  `set_text`，Web 隐藏代理改为全文 + 选区代理。浏览器快照会过滤非数值字符并
+  重映射光标；前导负号移到开头时，负号之前的既有偏移也会整体后移。
+  `Ctrl+X` 只由框架删除一次；`Ctrl+V` 的内容按键入规则逐字符过滤后整批写入，
+  整次粘贴只记一个撤销步骤。鼠标点击按真实字形宽度定位光标，首次点击的落点
+  在 `Focus(true)` 后生效；左键拖拽跨文扩展选区并支持指针捕获，双击全选，
+  双击间隔可跟随平台值或由控件显式覆盖。临时真实
+  Chrome CDP 探针验证代理同步、过滤、剪贴板、撤销/重做、非法粘贴与
+  `"0-"` + 光标 1 → `"-0"` + 光标 2，运行后已撤掉临时页面与探针改动；
+  严格 Web smoke 再次 `WEB SMOKE: PASS`。
+  验证：`widgets --features shaping --lib` **505 passed / 1 ignored**<!-- counts-exempt -->、
+  `y901-backend-web --lib` **132 passed**<!-- counts-exempt -->、隐藏桌面
+  `cargo test --workspace` **2746 passed / 0 failed / 101 ignored / 271 targets**<!-- counts-exempt -->；
+  workspace all-targets clippy `-D warnings`、wasm32 all-targets check、fmt、
+  `git diff --check`、doc-truth 与 doc-links PASS。当前工作树仍为候选。
+
+- **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: `TextBuffer` 新增
+  `delete_word_left()` / `delete_word_right()`，`TextInput` / `TextArea`
+  支持 `Ctrl+Backspace` / `Ctrl+Delete` 按词删除。词扫描改为 UAX #29
+  扩展字素簇级，组合重音、印度语系簇与 emoji ZWJ 不会被拆开；
+  `Ctrl+←/→`、双击选词与按词删除共用同一组边界。IME 组字中普通及 `Ctrl`
+  删除键在快捷键分支前即被组合态消费，不触碰已提交正文、撤销栈或 revision。
+  Web 键盘闸门阻止隐藏代理原生的 `Ctrl+Backspace/Delete`，只转发框架一次。
+  验证：`y901-ui --lib` **304 passed**<!-- counts-exempt -->，`widgets --features shaping --lib`
+  **492 passed / 1 ignored**<!-- counts-exempt -->，编辑集成测试 **5 passed**<!-- counts-exempt -->，`y901-backend-web --lib`
+  **132 passed**<!-- counts-exempt -->，隐藏桌面 `cargo test --workspace` **2722 passed / 0 failed /
+  101 ignored /
+  271 targets**<!-- counts-exempt -->；workspace all-targets clippy `-D warnings`、
+  wasm32 all-targets check、fmt、`git diff --check`、doc-truth 与 doc-links PASS；
+  严格真实 Chrome smoke（RTX 4060 / WebGL2，无 `-AllowSkip`）实测
+  `wordDeleteLeft='alpha beta  '`、`wordDeleteRight='beta  '`，末行
+  `WEB SMOKE: PASS`。当前工作树仍为候选，不得据此 tag 或发布。
 - **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: 修复 shaped Label
   在 Linux Noto 字体下的行宽与绘制问题：行尾空白不再参与绘制，绘制入口收敛为
   `RenderCtx::draw_text_line`（默认整行一次，内置 Soft/Gpu/D3D 逐 run）。
@@ -10,13 +279,15 @@
   `text_m1_matrix` 13/13、widgets shaping lib 488/488、workspace lib clippy
   与 wasm32 check PASS；工作树仅保留本地测试资产。<!-- counts-exempt -->
 - **增量（2026-12-12，0.14 发布候选，NON-RELEASE）**: `TextInput` / `TextArea`
-  普通 `Left` / `Right` 在 shaped RTL / 混合 bidi 行按视觉 caret X 导航；
-  `shape_line_runs_with_caret_stops()` 保留 run 边界双 caret，编辑器保存视觉
-  亲和性，重复 X 按方向稳定取逻辑偏移。`Home` / `End` 与软换行跨行仍按视觉
-  端点；纯 LTR、cell、密码与 `Ctrl+Left/Right` 按词移动保持原语义。新增纯 RTL、
-  混合 bidi、重复 X、Shift 扩选、软换行与 emoji ZWJ 回归。验证：`y901-ui`
+  普通 `Left` / `Right` 在 shaped RTL / 混合 bidi 行按完整视觉停靠点序列导航；
+  `shape_line_runs_with_visual_stops()` 保留 run 边界 caret 与 run 下标，
+  同一 X 的不同逻辑边界逐个可达，精确重复视觉位置跳过；编辑器保存视觉亲和性。
+  `Home` / `End` 与软换行跨行仍按视觉端点；纯 LTR、cell、密码与
+  `Ctrl+Left/Right` 按词移动保持原语义。Soft/Gpu/D3D 的 `draw_text_line` 在
+  `runs` 为空时回退整行绘制，避免近似行被吞掉。新增纯 RTL、混合 bidi、重复 X、
+  Shift 扩选、软换行、emoji ZWJ 与空 run 回归。验证：`y901-ui`
   **300 passed**，`widgets` **488 passed / 1 ignored**，隐藏桌面<!-- counts-exempt -->
-  `cargo test --workspace` **2723 passed / 0 failed / 101 ignored / 275 targets**<!-- counts-exempt -->
+  `cargo test --workspace` **2713 passed / 0 failed / 101 ignored / 271 targets**<!-- counts-exempt -->
   （当轮含本地未提交测试资产），
   all-targets clippy `-D warnings`、fmt、`git diff --check` PASS。当前工作树仍为
   候选，不得据此 tag 或发布。<!-- counts-exempt -->

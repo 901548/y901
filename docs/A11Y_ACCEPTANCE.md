@@ -402,6 +402,57 @@ cargo run -p y901-shell --features a11y --example a11y_demo
   （`www/a11y.html`）。
   实测表格活动后代是 `idref` 关系，目标 `y901-a11y-history_u23_r0c0` 为 `cell`；
   真实点击“保存”后 AX 焦点为 `button/保存`，描述含“按钮”。
+  Dock 分隔条由 `www/a11y-dock.html` + `scripts/web-smoke.ps1` 第 13b 步覆盖：
+  三条 `separator` 进入 AXTree，默认激活后 Dock 持焦且活动后代指向对应分隔条，
+  方向键调整后 DOM 数值与焦点代理同步；Chrome AX 对 `separator` 不导出数值范围，
+  当前值由焦点代理播报。
+  `SplitView` 由 `www/a11y-split.html` + 第 13c 步覆盖：单个 `separator`
+  带垂直方向与 0..1 比例，默认激活后分隔条自身持焦，焦点代理播报
+  `分隔条；垂直；当前值：0.28`；`ArrowRight` 一次调整 2% 后 DOM
+  `aria-valuenow`/`aria-valuetext`、Chrome AX 与代理描述同步为 `0.30`。
+  `Slider` 由 `www/a11y-slider.html` + 第 13d 步覆盖：滑杆以 `slider`、
+  `horizontal`、0..1 范围进入 AXTree，默认激活后滑杆自身持焦，焦点代理
+  播报 `滑块；水平；当前值：0.40`；`ArrowRight` 一次 5% 步进后 DOM
+  `aria-valuenow`、Chrome AX 与代理描述同步为 `0.45`。
+  `Checkbox` / `Switch` / `RadioGroup` 由 `www/a11y-toggles.html` + 第 13e 步
+  覆盖：复选框与开关导出 `checkbox` / `switch` 与 `aria-checked`，默认激活
+  后焦点归控件，焦点代理分别播报 `复选框；已勾选`、`开关；已打开`，
+  不再重复 `true` / `on`；单选组以 `radiogroup` + 3 个 `radio` 进入 AXTree，
+  虚拟子项 `click` 映射为 `select(index)`，焦点归组且 `aria-activedescendant`
+  指向新选中项，代理播报 `单选按钮组；当前单选按钮：每日构建`，Chrome AX 的
+  checked 状态同步从 `false` 变为 `true`。
+  复合容器的虚拟动作也统一请求父控件焦点：Tabs 页签、ListView 行、TreeView
+  项、Table 行/单元格/可排序列头、Accordion 头部与 DatePicker 展开/收起，
+  都与鼠标路径一样把焦点交回控件；Slider / SplitView / NumberInput 的
+  `step` / `set_value`、ComboBox 的 `collapse` 与 Dock 虚拟分隔条步进/设值
+  同样归焦。Accordion 在目标展开态未变化时仍移动活动头部并归焦，Web 焦点
+  代理对活动 button 播报 `已展开` / `已折叠`。`www/a11y-composite-focus.html`
+  + 第 13f 步提供专用真实浏览器证据：Tabs 页签、TreeView 项、ListView 行、
+  Table 单元格与可排序列头、Accordion 头部依次默认激活后，父控件获得框架
+  焦点标记；真实 DOM 焦点仍在隐藏 `y901-ime`，活动后代、焦点代理与 Chrome
+  AXTree 同步。`a11y-composite-focus` CDP 模式在点击列头前先把焦点移到 Tabs，
+  证明表格确实重新接管焦点；禁用节测试同样先移焦，确认它不动作、不抢焦。
+  widget 单测锁定可排序虚拟列头必须同时声明 `click` 与 `sort_column`，13f
+  则锁定真实浏览器默认激活会进入排序动作。
+  `DatePicker` 由 `www/a11y-date-picker.html` + 第 13g 步覆盖：固定
+  `2026-12-13`、范围 `2026-12-01..2027-01-15` 和禁用 `locked-date`。真实
+  Chrome 中默认激活展开唯一 `grid`，包含 7 个星期 `columnheader`；活动日期
+  格同步到焦点代理 `网格；当前单元格：…` 和 Chrome AX 活动后代。方向键从
+  13 日到 14 日、PageDown 保留日号到 `2027-01-14`、越界 `2027-01-16` 的
+  `aria-disabled` 激活不改变弹层/焦点/当前值、PageUp 回到 `2026-12-14`；
+  选择 `2026-12-20` 后弹层关闭并把焦点交还 combobox，再次默认激活收起，
+  禁用控件点击为 no-op。combobox 始终暴露 `aria-haspopup="grid"`；展开时
+  `aria-controls` 指向同树真实存在的 `due-calendar`，收起后目标不在快照中，
+  因而不输出悬空引用。日期格在 DOM 与 Chrome AX 中都是 `gridcell`，探针按
+  真实角色断言。上/下月按钮也通过 `grid > row > gridcell > button` 虚拟节点
+  导出，读屏器可见“上个月”“下个月”；默认激活翻译为内部换月动作，只移动
+  活动日期、不提交值，到达最小/最大日期边界时对应按钮报禁用。真实 Chrome
+  已验证两个按钮的 DOM / AX 角色、月份切换、焦点保留和当前值不变。
+  `ComboBox` 固定暴露 `has_popup=Listbox`，展开时控制自己的 `listbox`；
+  `MenuBar` 的每个虚拟 `menuitem` 固定暴露 `has_popup=Menu`，仅打开的菜单项
+  声明对应 `menu` 目标。两者收起/切换后都不保留悬空引用。严格 smoke 末行
+  **`WEB SMOKE: PASS`**，证据
+  `target\hidden-runs\20261213-170849-463-web-smoke-context-controls.out.log`。
   第十步还验证 `Tab` / `Shift+Tab` 在框架内遍历
   `user-in → pass-in → port-in → secret-note → port-in`：每步真实
   `activeElement` 都是 `y901-ime`，ARIA 镜像只有唯一焦点，IME 代理与 Chrome AX
@@ -437,7 +488,10 @@ cargo run -p y901-shell --features a11y --example a11y_demo
   `aria-activedescendant` 指向“确定”，方向键切换“取消/确定”，
   Tab 不能逃出模态框，外部点击不误关，`Esc` 关闭后焦点回到触发按钮，
   Enter 提交后 Host 收到 `overlays.dialog.ok`。每步核对 IME 代理描述与
-  Chrome AX 的 modal / activedescendant 目标角色和名字。
+  Chrome AX 的 modal / activedescendant 目标角色和名字。ContextMenu 宿主在
+  菜单项非空时固定暴露 `aria-haspopup="menu"`；打开后 `aria-controls` 指向
+  真实菜单节点，`Enter` 提交或 `Esc` 关闭后立即清空。真实 Chrome 的初始、
+  打开、提交关闭、重新打开与 `Esc` 关闭五步均确认该关系。
   0.13 M4 的 `CommandPalette` 另在 `examples/workbench` Web 页验收：
   dialog 直接子节点只有虚拟 `textbox` 查询框与 `listbox`，`option` 嵌在
   listbox 下，`aria-activedescendant` 由 listbox 承载；真实 Chrome DOM 断言

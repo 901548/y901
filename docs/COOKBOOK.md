@@ -76,7 +76,132 @@ impl Host for App {
 cargo run -p y901-shell --example ui_task
 ```
 
-## 2. 状态栏：StatusBar
+## 2. 四区停靠：DockLayout
+
+`DockLayout` 适合编辑器、调试器或工具面板：左、中、右三个区域共享顶部高度，
+底栏横跨整宽。侧栏和底栏使用逻辑像素尺寸，中心区吃掉剩余空间；只有分隔条
+（含 4px 命中扩展）可拖拽，面板本身不会因为鼠标按下而被移动。
+
+```rust
+use y901::prelude::*;
+
+let dock = DockLayout::new(
+    "workspace.dock",
+    Box::new(TextLabel::new("workspace.center", "编辑区")),
+)
+.left(
+    Box::new(TextLabel::new("workspace.explorer", "资源管理器")),
+    240.0,
+)
+.right(
+    Box::new(TextLabel::new("workspace.inspector", "属性")),
+    300.0,
+)
+.bottom(
+    Box::new(TextLabel::new("workspace.output", "输出")),
+    160.0,
+)
+.min_center(240.0)
+.min_panel(80.0)
+.label("工作区");
+```
+
+状态快照只保存**请求尺寸**，不保存容器的绝对矩形；恢复时会按当前窗口、
+中心区最小宽度和面板最小尺寸重新夹紧：
+
+```rust
+use y901::prelude::*;
+
+// 保存到应用配置时，可自行映射为 JSON 或三个字段。
+let saved: DockState = tree
+    .node_as_mut::<DockLayout>("workspace.dock")
+    .map(|dock| dock.state())
+    .unwrap_or_default();
+
+// 启动或切换工作区后恢复。
+let changed = tree
+    .node_as_mut::<DockLayout>("workspace.dock")
+    .is_some_and(|dock| dock.apply_state(saved));
+if changed {
+    tree.mark_layout_dirty("workspace.dock");
+    tree.request_layout();
+    tree.invalidate("workspace.dock");
+}
+```
+
+运行期显隐面板：
+
+```rust
+use y901::prelude::*;
+
+let hidden = tree
+    .node_as_mut::<DockLayout>("workspace.dock")
+    .is_some_and(|dock| dock.hide_side(DockSide::Left));
+if hidden {
+    tree.mark_layout_dirty("workspace.dock");
+    tree.request_layout();
+    tree.invalidate("workspace.dock");
+}
+
+// 之后可原样恢复，保留隐藏前的请求宽度与面板对象。
+let shown = tree
+    .node_as_mut::<DockLayout>("workspace.dock")
+    .is_some_and(|dock| dock.show_side(DockSide::Left));
+if shown {
+    tree.mark_layout_dirty("workspace.dock");
+    tree.request_layout();
+    tree.invalidate("workspace.dock");
+}
+```
+
+交互与边界：
+
+- 鼠标拖动左/右分隔条改变侧栏宽度；拖动底部分隔条改变底栏高度。
+- 容器获得焦点后，`F6` / `Shift+F6` 在已挂载的分隔条之间循环。
+- 活动分隔条上用方向键每次调整 `16px`，`Home` / `End` 移到当前允许的
+  最小/最大值；所有路径共用同一套最小中心区和最小面板夹紧逻辑。
+- 读屏器把每条可见分隔条当作独立 `separator`：左右为垂直方向、底部为水平
+  方向，播报当前值、范围与 16px 步长；默认激活会选中该分隔条并把焦点移回
+  Dock，随后可用方向键调整。隐藏侧后对应节点从语义树消失，显示后恢复。
+- 程序化调用 `set_left_width` / `set_right_width` / `set_bottom_height` /
+  `apply_state` 返回 `true` 后，调用方仍须执行 `mark_layout_dirty`、
+  `request_layout` 和 `invalidate`。`reset_widths` 恢复构建时的默认尺寸。
+- `hide_side` / `show_side` / `set_side_visible` 同样需要调用方请求重新布局；
+  语义动作是 `set_left_visible` / `set_right_visible` / `set_bottom_visible`，
+  参数名为 `visible`。隐藏面板保留对象、请求尺寸和订阅，但不参与布局、绘制、
+  命中、焦点遍历或语义树；拖拽中的隐藏请求会被拒绝。若焦点正在被隐藏的
+  面板内，下一次布局会清空框架焦点；面板重新显示后补发一次失焦，再可正常
+  `set_focus`。
+- `DockState` 不是完整工作区序列化格式；标签页、可见性和浮层状态由应用
+  自己管理。这个组件也不是可自由拖拽/拆分的 Dock 管理器，只提供稳定的
+  四区布局底座。
+
+## 3. 两栏分隔：SplitView
+
+`SplitView` 是固定两栏的轻量分隔容器，适合编辑器与预览、列表与详情等
+不需要四区停靠的场景：
+
+```rust
+use y901::prelude::*;
+
+let split = SplitView::horizontal(
+    "editor.split",
+    Box::new(TextLabel::new("editor.source", "源码")),
+    Box::new(TextLabel::new("editor.preview", "预览")),
+)
+.ratio(0.3)
+.min_sizes(160.0, 240.0)
+.label("编辑分栏");
+```
+
+分隔条支持鼠标拖拽、指针捕获、`Home` / `End` 和按轴方向键调整。聚焦后每次
+方向键调整 2%，所有路径共用 `min_sizes` 夹紧。无障碍侧把分隔条导出为
+`splitter`（Web `separator`）：左右分栏报垂直方向，上下分栏报水平方向，
+声明 0..1 比例、0.02 步长与 `click` / `step` / `set_ratio`。读屏器默认激活
+会把焦点移到分隔条，`step` 的 `delta=±1` 换算一次 2% 调整；NaN、无穷大或
+参数类型错误不改变比例，也不触发重新布局。
+
+## 4. 状态栏：StatusBar
 
 `StatusBar` 是只读组件，不接收点击。左、右两组项目由应用提供，整条状态栏暴露
 `status` 角色，内部两组暴露 `group` 角色。
@@ -114,7 +239,7 @@ fn set_status(tree: &mut UiTree, text: impl Into<String>) {
 
 参考应用 `examples/workbench` 使用它显示业务操作结果与快捷键提示。
 
-## 3. 折叠分组：Accordion
+## 5. 折叠分组：Accordion
 
 ```rust
 use y901::prelude::*;
@@ -154,7 +279,7 @@ if changed {
 
 参考应用 `examples/workbench` 的偏好设置窗口用它展示键盘和数据同步帮助。
 
-## 4. 窗口位置、尺寸约束与缩放
+## 6. 窗口位置、尺寸约束与缩放
 
 启动期使用 `Options` 构建器。位置是窗口**外框左上角**，最小/最大尺寸是
 **客户区**尺寸；全部单位都是 DIP，后端按窗口当前 DPI 换算为物理像素。
@@ -221,7 +346,7 @@ for event in session.drain_events() {
 - 会话更新契约见 `crates/y901-runtime/tests/window_session_contract.rs`；
 - 后端真实窗口测试见 `real_window_applies_style_position_and_size_limits`。
 
-## 5. 状态更新与失效
+## 7. 状态更新与失效
 
 Y901 不自动追踪任意 Rust 字段变化。推荐路径是：
 
@@ -233,7 +358,7 @@ Y901 不自动追踪任意 Rust 字段变化。推荐路径是：
 
 如果一次更新影响多个节点，`invalidate_all()` 更简单，但局部失效能减少绘制工作。
 
-## 6. 测试节奏
+## 8. 测试节奏
 
 定时任务不需要在测试里真实等待：
 
@@ -252,7 +377,7 @@ assert_eq!(commands.len(), 1);
 `UiTree::node_as_mut` 做向下转型；新增可更新组件必须实现
 `Widget::as_any_mut`，否则门面示例会在运行期找不到具体类型。
 
-## 7. 相关文档
+## 9. 相关文档
 
 - [Quick start](QUICKSTART.md)
 - [组件目录](COMPONENT_CATALOG.md)

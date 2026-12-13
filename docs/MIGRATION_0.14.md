@@ -283,8 +283,15 @@ let editor_window = editor.get_double_click_window();
 - `TextMetrics` 新增 `baseline_offset`、`font_revision`、
   `shaped_line_full` 与 `shaped_line_full_directional`，均带默认实现；
   现有测试替身与后端无需立即修改，真实字体后端应覆盖后两者以进入比例路径；
-- shaped RTL / 混合 bidi 行的普通 `Left` / `Right` 按视觉 caret X 移动，
-  `Home` / `End` 到视觉行端点；`Ctrl+Left/Right` 仍按逻辑词边界；
+- shaped RTL / 混合 bidi 行的普通 `Left` / `Right` 按完整视觉 caret 停靠点
+  序列移动（同一 X 的不同逻辑边界逐个可达），`Home` / `End` 到视觉行端点；
+  `Ctrl+Left/Right` 仍按逻辑词边界；
+- `TextBuffer` 新增 `delete_word_left()` / `delete_word_right()`；
+  `TextInput` / `TextArea` 将 `Ctrl+Backspace` / `Ctrl+Delete` 映射到这两个
+  方法。词扫描以 UAX #29 扩展字素簇为单位，因此组合重音、emoji ZWJ 与
+  印度语系簇不会被拆开。IME 预编辑非空时，普通及 `Ctrl` 删除键都不编辑正文。
+  Web 文本编辑焦点下，键盘闸门会阻止代理原生的 `Ctrl+Backspace/Delete`，
+  只转发框架事件，避免浏览器与编辑缓冲各删一次。
 - 当前仍不支持连字符断词、两端对齐、彩色字形展开与逐脚本穷尽校验。
   完整契约、缓存键与跨端比较 schema 见
   [TEXT_PIPELINE.md](TEXT_PIPELINE.md)。

@@ -420,8 +420,37 @@ Web 后端用可选 `a11y` feature 把语义树发布成隐藏 ARIA 镜像；它
   复合控件键盘路径。
 - [`www/a11y-form.html`](../../www/a11y-form.html)：FormField required / invalid
   焦点代理、alert live region、敏感文案不泄漏，以及同一语义帧的 DOM freshness 修复。
+- [`www/a11y-dock.html`](../../www/a11y-dock.html)：Dock 三条 `separator` 的
+  方向/名字、默认激活后的 Dock 焦点与 `aria-activedescendant`、方向键调整后的
+  数值和焦点代理播报同步。
+- [`www/a11y-split.html`](../../www/a11y-split.html)：`SplitView` 单个
+  `separator` 的方向/比例/动作、默认激活后的分隔条焦点，以及方向键从
+  0.28 步进到 0.30 时的 `aria-valuenow`、Chrome AX 与焦点代理同步。
+- [`www/a11y-slider.html`](../../www/a11y-slider.html)：`Slider` 的
+  `slider` 角色、水平方向、0..1 范围、默认激活后的滑杆焦点，以及方向键
+  从 0.40 步进到 0.45 时的 `aria-valuenow`、Chrome AX 与焦点代理同步。
+- [`www/a11y-toggles.html`](../../www/a11y-toggles.html)：`Checkbox` / `Switch` /
+  `RadioGroup` 的 `checkbox` / `switch` / `radio` 角色与 checked 状态、默认激活
+  后的控件焦点、按角色播报的 `已勾选` / `已打开` / `当前单选按钮`，以及单选
+  虚拟子项 `click → select(index)` 的活动后代与 Chrome AX 同步。
+- [`www/a11y-composite-focus.html`](../../www/a11y-composite-focus.html)：
+  Tabs / TreeView / ListView / Table / Accordion 虚拟节点的默认激活与父控件
+  框架焦点标记、活动后代和 Chrome AX 同步；覆盖可排序表头默认激活路径、
+  禁用手风琴节 no-op 与 Table 活动单元格定位/排序联动。真实 DOM 焦点始终
+  留在隐藏 `y901-ime` 代理。`click + sort_column` 的动作声明由 widget 单测
+  锁定，13f 锁定真实浏览器默认激活行为。
+- [`www/a11y-date-picker.html`](../../www/a11y-date-picker.html)：
+  DatePicker 的 combobox 折叠态、默认激活展开为 `grid`、7 个星期
+  `columnheader`、活动日期格、焦点代理 `网格；当前单元格：…`，以及
+  `ArrowRight` / PageUp / PageDown、越界日期 no-op、选择后关闭和焦点归还。
+  combobox 固定暴露 `aria-haspopup="grid"`，展开时 `aria-controls` 指向
+  当前快照里的日历根，收起后该属性消失；日期格在 DOM 与真实 Chrome AX 中
+  都是 `gridcell`。上/下月按钮作为 `grid > row > gridcell > button` 虚拟节点
+  暴露，真实点击只换月、不提交日期，边界时禁用。禁用控件不得打开弹层或
+  抢焦。严格 smoke 第 13g 步锁定该路径；第 14 步同时锁定 ComboBox 的
+  `listbox` 与 MenuBar 菜单项的 `menu` 弹层关系。
 
-本地构建可用 `pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y`
+本地构建可用 `pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y -DevTools`
 （发布/证据使用 `-Profile release`）；`scripts/web-smoke.ps1` 会自行构建
 `www/pkg-a11y` 并读取真实 Chrome AXTree。自动检查只证明 DOM/ARIA/AX 投影，
 **不等于** NVDA / 讲述人 / VoiceOver / Orca 的人耳主观验收；后者见

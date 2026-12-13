@@ -255,10 +255,10 @@ Enter 拒绝、多行 ASCII/Backspace/Enter 单换行/继续输入/Ctrl+A 替换
 候选窗或真人走查。证据是 Chrome CDP 组字、Firefox/WebKit DOM 编辑与 NVDA
 机器语音日志。
 
-**键盘细节（2026-12-01，2026-12-11 修订）**：Meta/⌘ 在 DOM 层折叠为 `ctrl`，
+**键盘细节（2026-12-01，2026-12-12 修订）**：Meta/⌘ 在 DOM 层折叠为 `ctrl`，
 Cmd+A/C/V/X/Z/Y 在非文本编辑焦点下走框架快捷键；文本编辑控件中
-Ctrl+A/C/V 与 Backspace/Delete 保留浏览器原生动作，Ctrl/Cmd+X 与 Z/Y
-阻止浏览器原生动作：
+Ctrl+A/C/V 放行并转发，普通 Backspace/Delete 与 Ctrl+Backspace/Delete
+阻止浏览器原生动作并转发，Ctrl/Cmd+X 与 Z/Y 也阻止浏览器原生动作：
 剪切只由框架执行一次“复制选区 + 删除 + 一次撤销”，撤销/重做只执行框架栈。
 Space 虽然是单字符，仍强制进入 `KeyDown`；作为按钮 / 复选框
 激活键时，只有 UiTree 当前有焦点才同步 `preventDefault()`，无框架焦点时保留页面
@@ -275,13 +275,15 @@ Y901 已接管键盘（DOM 焦点属于本实例）时生效：
   派发命令仍由 `Shortcut::repeat` 决定，默认动作不能借长按重复绕开。
 - **阻止并转发**：文本编辑控件中的 Ctrl/Cmd+Z/Y。浏览器原生 undo/redo 会先改
   隐藏代理并产生 input 快照，随后框架又执行自己的撤销栈，实际消费两步历史；
-  因此这里必须阻止默认，只让 `TextInput` / `TextArea` 的框架栈执行。
-- **阻止并转发**：文本编辑控件中的 Ctrl/Cmd+X。`TextInput` / `TextArea`
+  因此这里必须阻止默认，只让 `TextInput` / `TextArea` / `NumberInput` 的框架栈执行。
+- **阻止并转发**：文本编辑控件中的 Ctrl/Cmd+X。`TextInput` / `TextArea` / `NumberInput`
   统一执行复制选区、删除与一次撤销记录；若放行原生 `cut`，浏览器和框架会各删
   一次、各写一次剪贴板，选区偏差时还可能产生第二条历史。
-- **放行但仍转发**：文本编辑控件中的 Ctrl+A/C/V 与 Ctrl+Backspace/Delete
-  优先保留浏览器原生剪贴板/按词删除，即使应用注册了相同组合也不抢；Ctrl+V
-  必须让 `paste` 到达隐藏代理后才有剪贴板缓存。
+- **放行但仍转发**：文本编辑控件中的 Ctrl+A/C/V。保留浏览器原生全选/复制/
+  粘贴链路；Ctrl+V 必须让 `paste` 到达隐藏代理后才有剪贴板缓存。
+- **阻止并转发**：文本编辑控件中的普通 Backspace/Delete 与
+  Ctrl+Backspace/Delete。框架只执行一次删字/按词删除；若放行原生动作，
+  隐藏代理与框架会各删一次，DOM 快照还会污染撤销栈。
 - **放行且不转发**：未注册的 `Alt+Left/Right` 与
   `Ctrl+PageUp/PageDown` 完整交给浏览器，避免控件与后退/前进或标签切换各执行
   一次。已注册的同一组合仍走上一类快捷键分支；浏览器接管范围只含这些精确修饰键
@@ -291,18 +293,22 @@ Y901 已接管键盘（DOM 焦点属于本实例）时生效：
   `Traverse`。只有 `Widget` 与 `Traverse` 阻止默认动作并转发；`Leave` 不阻止也
   不转发。`tab_consumed` 只是 `tab_route(...) != Leave` 的兼容包装；详见下一段
   “Tab / Shift+Tab 与出口契约”。
-- `Ctrl+Home/End` 仅在文本编辑角色（`Role::TEXT_INPUT`）下阻止默认动作；
+- `Ctrl+Home/End` 仅在文本编辑角色（`Role::is_text_editing()`，当前含
+  `text_input` 与 `number_input`）下阻止默认动作；
   焦点在按钮、列表等未实现该语义的角色时放行，避免按键无响应。`TextInput`、
   `TextArea` 与 `NumberInput` 均实现文首/文末；本轮 `TextInput`、`NumberInput`
   补齐 Shift 扩选，`NumberInput` 的编辑缓冲改为 `TextBuffer`，支持光标、Delete
-  与选区绘制。
+  与选区绘制，并与 `TextInput` / `TextArea` 共用按词删除边界、剪贴板与撤销栈。
+  `NumberInput` 同样声明 `multiline=false` 与 `set_text`，Web 隐藏代理维护全文
+  和选区；浏览器快照里的非数值字符会被过滤，光标按过滤后的偏移重映射。
 - 其它键保持既有语义：UiTree 有焦点时方向键、Home/End、PageUp/PageDown、Space、
   Backspace/Delete 拦截；未命中注册快捷键且 UiTree 无焦点时保留页面默认滚动等
   行为；DOM 焦点在页面其它输入框时整套闸门不生效。
 
 `crates/y901-backend-web/src/keys.rs` 的宿主机单测覆盖首次/重复快捷键、无焦点导航、
 有焦点激活、文本编辑例外、Ctrl/Cmd+Z/Y 阻止默认并转发、
-`Ctrl+Home/End` 角色边界、修饰导航不转发与 Tab 路由。
+`Ctrl+Home/End` 角色边界、`Ctrl+Backspace/Delete` 阻止原生删字、
+修饰导航不转发与 Tab 路由。
 
 **同帧全文快照顺序（2026-12-11）**：浏览器保证 DOM `input` 早于同一批后续
 `keydown`，但 `RawEvent::KeyDown` 到下一帧才派发。`keydown_handler` 因此先用
@@ -736,7 +742,7 @@ advance 位移且 `missing_glyph=0`，但新增彩色像素为 `0`，因此按�
 |---|---|---|
 | 读（Ctrl+V） | `window` 上 `paste` → `event.clipboardData.getData("text/plain")` → thread-local 缓存 | 事件在 `keydown` **默认动作**里触发，早于框架把 `KeyDown` 派发给控件（要排队到下一帧）⇒ 控件读缓存时内容已就位 |
 | 写（Ctrl+C） | 控件 `set_text` → 临时 `textarea` + `select()` + `document.execCommand("copy")`；失败回退 `navigator.clipboard.writeText`；结束后恢复原焦点 | **必须同步**：`copy` 事件早于控件执行，此刻控件还没有选区文本可交 |
-| 剪切（Ctrl+X） | 键盘路径：`keydown` 阻止默认，`TextInput` / `TextArea` 的框架分支复制选区、删除并记录一次撤销，`set_text` 同步写缓存与系统剪贴板。非键盘路径：`window` 上 `cut` → 删除前读取隐藏代理选区 → `store_cut` 更新缓存 + `clipboardData.setData("text/plain")`，不阻止原生删除 | 键盘路径只执行一次删除/写剪贴板；右键菜单等原生 cut 仍由浏览器删除并触发 `input` 全量快照 |
+| 剪切（Ctrl+X） | 键盘路径：`keydown` 阻止默认，`TextInput` / `TextArea` / `NumberInput` 的框架分支复制选区、删除并记录一次撤销，`set_text` 同步写缓存与系统剪贴板。非键盘路径：`window` 上 `cut` → 删除前读取隐藏代理选区 → `store_cut` 更新缓存 + `clipboardData.setData("text/plain")`，不阻止原生删除 | 键盘路径只执行一次删除/写剪贴板；右键菜单等原生 cut 仍由浏览器删除并触发 `input` 全量快照 |
 
 实现：`y901-backend-web::web_clipboard`（缓存 + 同步写 + 7 条宿主机单测），
 `y901-shell::clipboard` 的 wasm 分支（`WasmClipboard`）把它接成 `Clipboard` trait。
@@ -1037,13 +1043,13 @@ error`。Tabs 的 `select` 声明 `Number` 参数 `index` 并真正切换页签�
 | 开发者调试 | ✅ 2026-12-06：`www/debug.html` + `y901_debug_snapshot_for(id)` 聚合树、渲染器、原始输入、Host 事件、Fullscreen 与最近帧统计；`y901_debug_set_enabled_for(id, on)` 按需采样，关闭即清空旧样本。完整语义树可在页面内按需加载、生成显式标签，并按字符串 / 对象 / 谓词查询；保留原始 JSON。另有容量 64 的低频事件 / Host 命令环形轨迹（`hostEvents.trace` / `traceCapacity` / `traceTotal`），高频 `MouseMove` / `Tick` 不写入，`y901_debug_clear_trace_for(id)` 可按实例清空。UI action trace 默认关闭、容量 128，显式开关/清空；宿主心跳 `UiEvent::Tick` 不写入，避免动画订阅者把真实 action 冲掉。选中节点后可查看并派发其显式 action，走正常 `dispatch_to → drain_commands → Host` 链路；`y901Dev.dispatchTree` 与 `y901_tree_action_for` 会先按 `ActionSpec::validated_args` 做严格 schema 校验（无参只接受 null/空对象、带参恰好一个声明键），再对未知节点 / 未声明动作 / 缺参 / 错类型 / 夹带字段安全拒绝。Chrome smoke 覆盖 schema、runtime 列表、滚轮计数、轨迹容量 / 滚轮事件 / save 命令 / 清空、统计关闭 / 重开、`queryTree` 三种查询、`filterTree` / `role:` 过滤恢复、action 派发的命令增量与非法拒绝，以及 Tabs `select(index)` 与 ContextMenu / Overlay 带参 action。诊断 schema 不是业务稳定 API；外部 Host 不会自动产生 `hostEvents` |
 | 全屏 | ✅ 2026-12-01：`set_fullscreen(true/false)` 走标准 Fullscreen API；进入必须由用户手势触发，无手势/不支持返回明确错误；异步 Promise 拒绝写入实例错误槽，可从 `y901_fullscreen_probe_for(id)` 读取。真实 Chrome smoke 验证无手势拒绝与进入/退出；Firefox 159 与 WebKit 27.2 MiniBrowser 也通过真实点击进入/退出，但这两种 Playwright 环境自动携带瞬时激活，无手势子项明确 SKIP。权限策略 / 非安全上下文 / 真实 Safari 待手验 |
 | `Focus` 事件 | `EventCtx` 的焦点路径生效；`window` 的 `focus`/`blur` 已接线（`should_refocus` 两条件闸门） |
-| 隐藏 ARIA 镜像 | ✅ 默认路径：真实 Chrome AXTree 暴露 `application` / `textbox` / `button`、名字与动态值，单/多行敏感值只报固定占位；非敏感 B1/B2 原生代理维护完整 AX value 与 UTF-16 选区；镜像不抢焦点。2026-12-02 起容器委托 `click` 可激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；2026-12-03 起 `treeitem` 支持一次默认激活中的展开/折叠。2026-12-07 起可选 `web-editable-mirror` 让**一个非敏感单行 `TextInput` 或多行 `TextArea`**的镜像持有唯一焦点，真实 Chrome CDP 覆盖输入、composition、Enter 单换行、全选替换、合法 U+200B 保留、敏感回退、DOM 篡改恢复与 dispose；Firefox 159 / WebKit 27.2 通过单/双实例与多行 DOM 编辑阶段；真实 NVDA 镜像“正文变化 + 播报”机器双断言 PASS；默认 `a11y` 仍只读。跨引擎真实 IME composition、真人读屏器走查与完整角色替换仍未做 |
+| 隐藏 ARIA 镜像 | ✅ 默认路径：真实 Chrome AXTree 暴露 `application` / `textbox` / `button`、名字与动态值，单/多行敏感值只报固定占位；非敏感 B1/B2 原生代理维护完整 AX value 与 UTF-16 选区；镜像不抢焦点。2026-12-02 起容器委托 `click` 可激活真实控件，Chrome 与 Firefox / WebKit 均验证命令 +1 且焦点不离开 IME 桥；2026-12-03 起 `treeitem` 支持一次默认激活中的展开/折叠；2026-12-13 起 `combobox` 折叠态只投 `click`，展开态追加已声明的 `collapse`，读屏器默认激活可真正收起 ComboBox / DatePicker，焦点代理同时播报 `已展开` / `已折叠`。2026-12-07 起可选 `web-editable-mirror` 让**一个非敏感单行 `TextInput` 或多行 `TextArea`**的镜像持有唯一焦点，真实 Chrome CDP 覆盖输入、composition、Enter 单换行、全选替换、合法 U+200B 保留、敏感回退、DOM 篡改恢复与 dispose；Firefox 159 / WebKit 27.2 通过单/双实例与多行 DOM 编辑阶段；真实 NVDA 镜像“正文变化 + 播报”机器双断言 PASS；默认 `a11y` 仍只读。跨引擎真实 IME composition、真人读屏器走查与完整角色替换仍未做 |
 | 敏感 IME 桥 | ✅ 2026-12-01：密码控件聚焦时隐藏 input 切 `type=password` 并清空旧值，Chrome AXTree 不暴露组字串。**同源页面脚本仍可读 `.value`**；这是 DOM 语义，不是同源脚本防护 |
 | `keyup` / 长按重复 | ✅ 2026-11-30：`RawEvent::KeyUp` + `KeyDown.repeat`；Web 读 `KeyboardEvent.repeat`，释放事件经焦点与组字闸门。`scripts/web-smoke.ps1` 的 `keys` 模式验证 `keydown → repeat → keyup`。 |
 | Tick 心跳 | ✅ 2026-12-02：rAF 按 `dt` 累加，到期广播 `UiEvent::Tick`；节拍由 `y901_runtime::runtime::tick_period_ms` 与桌面共用（忙 / 有订阅者 16ms，空闲默认 100ms）。`www/ticks.html` + CDP `tick` 验证 250ms 内 Tick / 帧 / 上传持续增长，Spinner 与 Skeleton 的 canvas 像素摘要确实变化。 |
 | Tab / Shift+Tab | ✅ 2026-11-30，2026-12-11 修订：`UiTree::tab_route` 返回 `Leave` / `Widget` / `Traverse`；未被 `wants_tab` 接管的普通 Tab 非边界遍历、边界放行浏览器，非模态浮层内只在浮层内遍历，单 `TextArea` 的 `Ctrl+Tab` 无不同目标时 `Leave`。Web 设 `tab_wrap=false` 且用 `pending_tab_steps` 处理同帧快速 Tab；`Key` / `KeyRepeat`、live/open modal 与 Vetoed 出口均有回归。严格 Chrome 20c 覆盖 `save` 快速双 Tab 直达 `btn-refresh`；树内序列 `user-in → pass-in → port-in → secret-note → port-in` 仍通过。 |
 | 集合 / 标签键盘导航 | ✅ 2026-11-30：真实 Chrome 验证表格 `ArrowRight / ArrowDown / Home / End`、TreeView 展开/折叠与方向键、ListView 方向键与 `Home/End`、Tabs 左右循环与 `Home/End`；活动单元格/树项/列表项/页签、IME 焦点摘要与 Chrome AX `activedescendant` 同步。 |
-| 复合控件键盘导航 | ✅ 2026-12-01：ComboBox 用 `Enter` 打开 `listbox`、`↑/↓` 移动 `option` 高亮、`Enter` 提交并回写值；MenuBar 用 `←/→` 移动菜单、`Enter` 打开 `menu`、`↑/↓` 移动 `menuitem`、`Enter` 提交。弹层打开后焦点进入其中，关闭后还给触发器；隐藏 ARIA 镜像与 Chrome AX `activedescendant` 每步同步。 |
+| 复合控件键盘导航 | ✅ 2026-12-01，2026-12-13 修订：ComboBox 用 `Enter` 打开 `listbox`、`↑/↓` 移动 `option` 高亮、`Enter` 提交并回写值；展开态再执行一次 ARIA 默认激活会收起列表，焦点与当前值保持不变。MenuBar 用 `←/→` 移动菜单、`Enter` 打开 `menu`、`↑/↓` 移动 `menuitem`、`Enter` 提交。弹层打开后焦点进入其中，关闭后还给触发器；隐藏 ARIA 镜像、焦点代理描述与 Chrome AX `activedescendant` 每步同步。 |
 | 字体格式 | 支持 TTF/OTF 的 outline 字形；**TTC 容器走 `ttf_parser` 的 face 0**（能读则正常使用），解析失败时会显式提示"导出单个 TTF/OTF"。**彩色字形限制**：CBDT/CBLC、sbix、EBLC/EBDT 位图可解码为单色 alpha 剪影，但不还原彩色；COLR/CPAL 与 SVG 彩色字形仍不支持。见 §3.5 的 `color_emoji` 像素回归 |
 | 绑定 golden test | ✅ 已实现（`tests/bindings_golden.rs`，9 条断言锁住 128 个唯一 `js_name` 值、`getter=72` / `structural=10`、WebGL2 入口与九参数 `texSubImage2D`） |
 | 拖拽移出画布 | ✅ 2026-11-30 修好（Pointer Capture + `pointercancel` 补 `MouseUp`） |
@@ -1451,6 +1457,71 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
 - `aria-roledescription` 的非 ASCII 值在 Chrome CDP 的 AX 属性里实测会乱码
   （DOM 属性本身正确），因此焦点代理把角色提示放进已验证的 `aria-description`。
 
+分隔条映射（2026-12-13，真实无头 Chrome）：`Role::SPLITTER` 在 Web ARIA 镜像
+中导出 `role=separator`，带 `aria-orientation` 与
+`aria-valuenow` / `aria-valuemin` / `aria-valuemax` / `aria-valuetext`；声明
+`click` / `step` / `set_value` 时输出对应动作。专用 `a11y-dock.html` 实测
+三条分隔条进入 Chrome AXTree（左右 `vertical`、底部 `horizontal`）；默认激活
+后 Dock 获得焦点，`aria-activedescendant` 指向对应分隔条，焦点代理播报
+`分组；当前分隔条：左侧分隔条；垂直；当前值：200`。方向键调整后 DOM
+`aria-valuenow` / `aria-valuetext`、焦点代理描述和 AX 活动后代同步更新
+（左侧 200→216、底部 120→136），隐藏侧后该节点及其引用一并消失。边界：
+Chrome AX 对 `separator` 只暴露 `orientation` 与 `settable`，不输出数值范围
+属性，因此当前值/范围播报由焦点代理承担，不是 DOM 映射缺失。
+
+`SplitView` 使用同一 `separator` 通路，但焦点由分隔条自身持有：左右分栏
+导出 `vertical`、上下分栏导出 `horizontal`，值为 0..1 比例，步长 0.02，
+声明 `click` / `step` / `set_ratio`。专用 `a11y-split.html` 已过真实无头
+Chrome：默认激活后 `data-y901-focused` 为 `split-demo`，焦点代理播报
+`分隔条；垂直；当前值：0.28`；`ArrowRight` 后 DOM 数值、AX（重新读取）与
+代理描述同步为 `0.30`。`set_ratio=NaN/Inf`、非数字参数或已夹紧后的边界步进
+都会返回 `Ignored`，由单元测试锁定。
+
+`Slider` 同属范围型角色，ARIA 镜像导出 `aria-orientation=horizontal`、
+0..1 范围和当前值，并声明 `click` / `set_value` / `step`。专用
+`a11y-slider.html` 已过真实无头 Chrome：默认激活后 `data-y901-focused`
+为 `slider-demo`，焦点代理播报 `滑块；水平；当前值：0.40`；`ArrowRight`
+一次 5% 步进后 DOM 数值与代理描述同步为 `0.45`。合法但越界的有限
+`set_value` 继续钳制到 0..1；NaN/Inf 或错误类型返回 `Ignored`。
+
+`Checkbox` / `Switch` / `RadioGroup` 共用同一套状态通路：前两者导出
+`checkbox` / `switch` 与 `aria-checked`，默认激活 `click` 后焦点归控件；
+焦点代理按角色播报 `复选框；已勾选` 或 `开关；已打开`，不再把内部
+`true` / `on` 混进描述。`RadioGroup` 导出 `radiogroup` + 3 个 `radio`，
+虚拟子项的 `click` 在 `UiTree` 内翻译为 `select(index)`；组的
+`active_descendant` 跟随选中项，专用 `a11y-toggles.html` 已验证焦点代理播报
+`单选按钮组；当前单选按钮：每日构建`，Chrome AX 的 radio checked 状态同步
+切换。三者的 DOM `aria-checked` 与 Chrome AX checked 都有独立断言。
+
+复合容器的虚拟激活同样请求父控件焦点：Tabs、ListView、TreeView、Table 的
+页签/行/项/单元格，以及 Accordion 头部和 DatePicker 展开/收起，都在动作成功
+后回到控件；Slider / SplitView / NumberInput 的 `step` / `set_value`、
+ComboBox 的 `collapse` 与 Dock 虚拟分隔条步进/设值也同一路径归焦。
+Accordion 在状态未变化时仍移动活动头部；Web 焦点代理对活动 button 的
+`aria-expanded` 播报 `已展开` / `已折叠`。专用 `a11y-composite-focus.html`
+已过真实无头 Chrome：Tabs / TreeView / ListView / Table / Accordion 的虚拟
+节点 DOM 默认激活后，父控件获得框架焦点标记；真实 DOM 焦点仍在隐藏
+`y901-ime`，`aria-activedescendant`、焦点代理描述与 Chrome AXTree 同步。
+Table 单元格、可排序列头、Accordion 头部可达；列头测试前先把焦点移到 Tabs，
+禁用节测试同样先移焦，避免前置焦点掩盖归焦缺失。可排序虚拟列头必须同时
+声明 `click` 与 `sort_column`，否则 Web 默认激活只投递 DOM `click`，无法
+进入排序动作。
+
+DatePicker 另由 `www/a11y-date-picker.html` + 第 13g 步覆盖：固定
+`2026-12-13`、范围 `2026-12-01..2027-01-15`，禁用 `locked-date`。真实 Chrome
+中展开后得到唯一 `grid`、7 个星期列头和活动日期格，隐藏焦点代理播报
+`网格；当前单元格：2026-12-13`；`ArrowRight` 到 14 日，PageDown 保留日号
+切到 `2027-01-14`，越界 `2027-01-16` 的 `aria-disabled` 点击不改变展开态、
+当前值或焦点，PageUp 回到 `2026-12-14`。选择 `2026-12-20` 后弹层关闭、
+焦点归还 combobox；再次默认激活收起日历，禁用控件点击仍为 no-op。
+combobox 始终声明 `aria-haspopup="grid"`，展开时 `aria-controls` 引用同一棵
+ARIA 树中的 `due-calendar`，收起后不输出悬空引用。日期格在 DOM 与 Chrome
+AXTree 中都是 `gridcell`，探针按真实 AX 角色断言活动后代。上/下月按钮通过
+`grid > row > gridcell > button` 虚拟节点导出，默认激活翻译为内部换月且不
+提交日期，范围边界报禁用。相同的弹层关系字段也用于 ComboBox
+（`aria-haspopup="listbox"`）和 MenuBar 虚拟菜单项（`aria-haspopup="menu"`）；
+只有弹层在快照中真实存在时才输出 `aria-controls`。
+
 **仍未做**：真实浏览器 + 真人读屏器（NVDA / 讲述人 / VoiceOver / Orca）走查；
 完整角色替换、跨引擎真实 IME composition。真实 NVDA 对镜像路径的机器双断言
 已于 2026-12-07 PASS；Firefox/WebKit 的单行 + 多行 DOM 编辑阶段已
@@ -1460,10 +1531,20 @@ DOM 重建。容器用 `clip:rect` + 1px 做“视觉隐藏但对 AT 可见”�
 `data-y901-focused` 是同步标记，不是标准 ARIA 焦点；
 焦点代理是只读摘要，不会把原生 IME input 的 AX role 伪装成按钮/滑块。
 自动验收入口是 `scripts/web-smoke.ps1` 第 9–15 步、`www/a11y.html`、
-`www/a11y-form.html`、`www/ime-impostor.html`、`www/collections.html`、
-`www/tabs.html`、`www/composites.html` 与 `www/overlays.html`（分别使用
-`y901_start_a11y()` / `y901_start_a11y_form()` / `y901_start_collections()` /
-`y901_start_tabs()` / `y901_start_composites()` / `y901_start_overlays()`）；
+`www/a11y-form.html`、`www/a11y-dock.html`、`www/a11y-split.html`、
+`www/a11y-slider.html`、`www/a11y-toggles.html`、
+`www/a11y-composite-focus.html`、`www/a11y-date-picker.html`、
+`www/ime-impostor.html`、
+`www/collections.html`、`www/tabs.html`、`www/composites.html` 与
+`www/overlays.html`（分别使用 `y901_start_a11y()` /
+`y901_start_a11y_form()` / `y901_start_a11y_dock()` /
+`y901_start_a11y_split()` /
+`y901_start_a11y_slider()` /
+`y901_start_a11y_toggles()` /
+`y901_start_a11y_composite_focus()` /
+`y901_start_a11y_date_picker()` /
+`y901_start_collections()` / `y901_start_tabs()` /
+`y901_start_composites()` / `y901_start_overlays()`）；
 实验可编辑镜像另走 `scripts/web-editable-smoke.ps1`、`www/a11y-editable.html`
 （`y901_start_a11y_editable()`）与 `www/textarea-editable.html`
 （`y901_start_a11y_editable_textarea()`）；

@@ -51,15 +51,129 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   polite live region；Workbench 已实际使用。
 - 新增 `Accordion`：单开/多开、键盘导航、禁用分组、`expanded` 语义、
   IME 无关的纯文本正文与按宽折行；Workbench 偏好设置已实际使用。
+- 新增 `DockLayout`：左/中/右/底四区停靠、可拖拽 1px 分隔条与 4px 命中
+  扩展、指针捕获、`F6` 分隔条循环与方向键调整；`DockState` 可保存/恢复
+  请求尺寸并在当前容器约束下重新夹紧。运行期可通过
+  `hide_side` / `show_side` / `set_side_visible` 或
+  `set_left_visible` / `set_right_visible` / `set_bottom_visible` 动作显隐面板；
+  隐藏面板保留对象与请求尺寸，但离开布局、绘制、命中、焦点遍历和语义树。
+  结构变化后的焦点由 `UiTree` 统一校正：隐藏当前聚焦面板会清空框架焦点并
+  发布无焦点语义快照；面板重新挂回时补发它错过的 `Focus(false)`，避免控件
+  内部焦点环、IME 组合态或键盘门控残留。布局整体被跳过时也会做轻量焦点检查。
+  每条可见分隔条还作为独立 `splitter` 虚拟节点导出（AccessKit `Splitter`、
+  Web ARIA `separator`），携带方向、当前值、允许范围与 16px 步长，并声明
+  `click` / `step` / `set_value`；默认激活会把焦点请求回 Dock，
+  `active_descendant` 跟随当前活动分隔条，读屏器可逐条发现并调整面板。
+  Web 专用页 `a11y-dock.html` 已过真实无头 Chrome：三条 `separator` 进入
+  AXTree，方向/名字正确，默认激活后的 Dock 焦点、活动后代与方向键调整
+  （左侧 200→216、底部 120→136）同步；Chrome AX 对 `separator` 不导出
+  数值范围，当前值由焦点代理播报。
+  它不是可自由拆分的完整 Dock 管理器，标签页、浮层状态与完整工作区序列化
+  仍由应用管理。
+- `SplitView` 补齐独立无障碍契约：分隔条导出 `splitter` / Web
+  `separator`，方向随分栏轴（左右 `vertical`、上下 `horizontal`），
+  携带 0..1 比例、2% 步长与 `click` / `step` / `set_ratio` 动作；默认激活
+  聚焦分隔条，`step` 按抽象 ±1 换算 2%，`set_ratio` 与键盘/拖拽共用最小
+  尺寸夹紧，NaN/Inf/类型错误返回 `Ignored`。专用 `a11y-split.html` 已过
+  真实无头 Chrome：分隔条进入 AXTree 且方向正确，默认激活后镜像焦点为
+  `split-demo`，焦点代理播报 `分隔条；垂直；当前值：0.28`，方向键调整后
+  `aria-valuenow`/`aria-valuetext` 与代理描述同步到 `0.30`。
+- `Slider` 补齐 Web 无障碍契约：导出水平方向，声明 `click` 聚焦，
+  `set_value` 拒绝 NaN/Inf，`step` 拒绝非数字/非有限 `delta`；有限越界值
+  仍按既有规则钳制。专用 `a11y-slider.html` 已过真实无头 Chrome：滑杆以
+  `role=slider`、`aria-orientation=horizontal`、0..1 范围进入 AXTree；
+  默认激活后镜像焦点为 `slider-demo`，焦点代理播报
+  `滑块；水平；当前值：0.40`；方向键一次 5% 步进后 DOM 数值、AX 与代理
+  描述同步为 `0.45`。
+- `Checkbox` / `Switch` / `RadioGroup` 补齐 Web 默认激活契约：读屏器
+  `click` / `toggle` / 虚拟项 `select` 与鼠标一样把焦点交给控件；
+  `RadioGroup` 的选中项同时成为 `active_descendant`。焦点代理按角色播报
+  `复选框；已勾选`、`开关；已打开`、`单选按钮组；当前单选按钮：每日构建`，
+  不再重复内部 `true` / `on`。专用 `a11y-toggles.html` 已过真实无头 Chrome：
+  三者的 DOM `aria-checked` 与 Chrome AX checked 在默认激活后同步翻转。
+- Tabs / ListView / TreeView / Table / Accordion / DatePicker 的读屏虚拟动作
+  统一请求父控件焦点，与鼠标激活路径一致；Slider / SplitView / NumberInput
+  的 `step` / `set_value`、ComboBox 的 `collapse` 与 Dock 虚拟分隔条
+  步进/设值同样归焦。Accordion 在目标展开态未变化时仍移动活动头部并归焦；
+  Web 焦点代理对活动 button 的 `aria-expanded` 播报 `已展开` / `已折叠`。
+  专用 `a11y-composite-focus.html` 已过真实无头 Chrome：Tabs / TreeView /
+  ListView / Table / Accordion 的虚拟节点默认激活后父控件获得框架焦点标记，
+  真实 DOM 焦点仍在隐藏 `y901-ime`；活动后代、焦点代理与 Chrome AX 同步。
+  列头与禁用节测试都先把焦点移到 Tabs，确保断言能抓住归焦缺失，禁用节不动作、
+  不抢焦。该验收还暴露并修复了 Table 可排序虚拟列头只声明 `sort_column`
+  的问题：现在同时声明 `click` 与 `sort_column`，DOM 默认激活可先进入控件
+  `click` 路径，再由 `a11y_virtual_event` 翻译成带列参数的排序动作。
+- `DatePicker` 补齐专用 Web 无障碍验收：新增 `a11y-date-picker.html`、
+  `y901_start_a11y_date_picker()` 与 CDP `a11y-date-picker` 模式，接入严格
+  `web-smoke.ps1` 第 13g 步。真实无头 Chrome 验证 combobox 折叠态、默认
+  激活展开唯一 `grid`、7 个星期 `columnheader`、活动日期格与焦点代理
+  `网格；当前单元格：…`；`ArrowRight` 从 13 日到 14 日，PageDown 保留日号
+  到 `2027-01-14`，越界 `2027-01-16` 的 `aria-disabled` 激活不改变弹层、
+  焦点或当前值，PageUp 回到 `2026-12-14`；选择 `2026-12-20` 后弹层关闭并
+  归还焦点，再次默认激活收起日历，禁用 `locked-date` 点击为 no-op。
+  combobox 固定报 `aria-haspopup="grid"`，展开时 `aria-controls` 引用同一棵
+  ARIA 树里的日历根；日期格在 DOM 与 Chrome AX 中都是 `gridcell`。通用
+  `Semantics::has_popup` / `Semantics::controls` 同时接入 ARIA 与 AccessKit
+  两条出口，并过滤悬空引用。上/下月按钮也以
+  `grid > row > gridcell > button` 虚拟节点导出，读屏器可见“上个月”“下个月”；
+  默认激活只换月、不提交日期，范围边界自动禁用。该关系同时推广到
+  ComboBox（`has_popup=Listbox`）与 MenuBar 虚拟菜单项（`has_popup=Menu`）。
+  `ContextMenu` 在菜单项非空时也固定暴露 `has_popup=Menu`，并通过
+  `Menu::watch_open` 在菜单挂载时声明 `controls`、提交或 `Esc` 关闭后清空。
+  `pkg-a11y` 构建检查同时要求该入口导出存在。
 - `Table` 补齐 Tab/Shift+Tab 相邻格编辑、程序化提交命令队列、正文/表头
   按列裁剪、零宽列处理、宽列错误与编辑缓冲分层，以及可注入的双击进入编辑
   间隔；编辑单元格提供 IME 候选锚点。
 - `TextInput` / `TextArea` 在失焦或整体替换文本时清理 IME 组合串与双击候选；
   空提交只清预编辑串，不产生伪变更事件；密码框空值仍导出 UIA ValuePattern，
   但绝不导出明文或掩码占位。
+- `TextInput` / `TextArea` 新增 `Ctrl+Backspace` / `Ctrl+Delete` 按词删除，
+  与 `Ctrl+←/→` 共用 UAX #29 字素簇边界；组合重音、emoji ZWJ 等不会被拆开。
+  IME 组字中删除键及其 `Ctrl` 组合只交给输入法，不触碰已提交正文、撤销栈或
+  revision。Web 键盘闸门同步阻止隐藏代理原生的 `Ctrl+Backspace/Delete`，
+  只转发框架一次，避免 DOM 与编辑缓冲双删。严格真实 Chrome smoke
+  （NVIDIA RTX 4060 Laptop GPU / WebGL2，无 `-AllowSkip`）新增断言：
+  `wordDeleteLeft='alpha beta  ' wordDeleteRight='beta  '`，末行
+  `WEB SMOKE: PASS`。
 - `NumberInput` 编辑缓冲改用 `TextBuffer`，支持光标、Delete 与选区绘制；
-  `TextInput` / `NumberInput` 补齐 Ctrl+Home/End 文首/文末与 Shift 扩选。
+  `TextInput` / `NumberInput` 补齐 Ctrl+Home/End 文首/文末与 Shift 扩选；
+  `NumberInput` 新增 `Clipboard` 注入、`Ctrl+A/C/X/V/Z/Y`、按词移动与
+  `set_text_selection` 全文快照，Web 隐藏代理可维护数值框正文与选区；
+  前导负号移到开头时选区/光标偏移同步重映射；鼠标点击按真实字形宽度定位
+  光标，左键拖拽扩展选区，双击全选，多字符输入/粘贴整批过滤后只产生一个
+  撤销步骤。
+- `TextInput` / `TextArea` / `NumberInput` 支持 `Shift+点击` 从当前锚点扩展
+  选区；拖拽继续从原锚点扩展，且 Shift+点击不会触发或污染双击选词/全选。
   Web `keydown` 只在文本编辑角色阻止 Ctrl+Home/End 默认动作。
+- `NumberInput` 的无障碍角色从普通 `text_input` 拆为 `number_input`：
+  AccessKit 映射 `SpinButton`、Web ARIA 映射 `spinbutton`，范围与步长照旧导出；
+  主题仍走 `text_input` 色槽，像素不变。新增 `Role::is_text_editing()` 统一
+  Web / Win32 的键盘与 IME 闸门，避免后续新增文本控件时漏掉某个后端。
+  无 `.range()` 的数值框不再伪造 `0..0` RangeValue。Web 默认隐藏 IME 焦点代理
+  仍为原生 textbox（不改 role 以保护输入法），`spinbutton` 在 ARIA 镜像 /
+  可编辑镜像路径生效。
+- 无障碍动作与角色收口：AccessKit 通用 `Click` 现在按节点声明的默认激活动作
+  回派（`dismiss` / `close` / `retry` / `action` / `open` / `toggle`），虚拟行与
+  菜单标题仍保留 `click` 交给父容器翻译；`text_input` 出口按语义细化为
+  `MultilineTextInput` / `PasswordInput`，声明 `step` 的数值框与滑杆导出
+  `Increment` / `Decrement`。ARIA 补齐 `radiogroup` / `tooltip`，
+  `TooltipHost` 不再把内部 id 读成控件名字。`ComboBox` / `DatePicker` 现在
+  声明 `expand` / `collapse` 并驱动真实弹层生命周期；Web 默认激活在节点没有
+  `click` 时回退到 `dismiss` / `close` / `retry` / `action` / `open` /
+  `toggle` / `select` 中优先级最高的已声明动作，`slider` 不再接受空 `click`。
+  `TooltipHost` 在焦点进入子树时立即显示提示、失焦收起，提示文本同时导出为
+  可访问描述，气泡本体标记 `aria-live=polite`。
+  Web 隐藏 ARIA 镜像继续区分展开态：`combobox` 折叠时只投 `click`，已展开且
+  声明 `collapse` 时追加 `collapse`，因此读屏器对 ComboBox / DatePicker 的
+  默认激活可以真正收起弹层，折叠态也不会重复打开。隐藏 IME 焦点代理的描述
+  同步包含 `已展开` / `已折叠`；真实焦点角色仍保持原生 textbox，不以角色播报
+  换取输入法风险。
+  `NumberInput` 的文本 ValuePattern `SetValue` 现在会立即解析并提交，
+  越界值按既有契约钳制，非法文本被拒绝且不通知；浏览器全文镜像仍走
+  `set_text_selection`，不会误提交编辑草稿。
+  边界：AccessKit 的 `Increment` / `Decrement` 目前不会被 Windows UIA /
+  AT-SPI 适配器直接暴露为独立增减接口；真实数值修改仍走 `SetValue` 与
+  `SmallChange`，框架保留这两个动作供未来适配器使用。
 - `MenuBar` 只接受左键同标题按下/抬起，切换标题先关闭旧浮层；`ContextMenu`
   与无访问动作严格校验索引。`Group` / `Status` 语义角色与主题槽位已补齐。
 
@@ -87,8 +201,9 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   DOM 焦点，成功才移除未派发 Tab、把焦点放回 canvas 并校验 `activeElement`。
   Web `keydown` 仍用 `KeydownGate { prevent_default, forward }`：未注册
   Alt+Left/Right 与 Ctrl+PageUp/PageDown 不阻止也不转发，文本编辑
-  Ctrl+A/C/V/Backspace/Delete 保留原生动作；Ctrl/Cmd+X/Z/Y 阻止原生
-  cut/undo/redo 并转发框架栈，避免双执行；隐藏 IME 代理为
+  Ctrl+A/C/V 保留原生全选/剪贴板动作；普通 Backspace/Delete、
+  Ctrl+Backspace/Delete 与 Ctrl/Cmd+X/Z/Y 阻止原生删字/cut/undo/redo，
+  只转发框架执行一次；隐藏 IME 代理为
   `tabindex="-1"`，canvas 重新获焦时转交当前代理。验收入口：
   `scripts/web-tab-exit-probe.ps1` 输出 `TAB_EXIT_PROBE_EXIT` /
   `TAB_EXIT_RESULT`，严格 `scripts/web-smoke.ps1` 的 20c 不允许 SKIP。无
@@ -151,9 +266,10 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   支持两遍布局与 `height_for_width`；`Grid` 的 `Auto` 列在超宽时从
   max-content 按可压缩量收缩到子项真实 min-content。
 - shaped bidi 光标：`TextInput` / `TextArea` 普通 `Left` / `Right` 按视觉
-  caret X 导航，保留 run 边界同一逻辑偏移的两个视觉停靠点；`Home` / `End`
-  到视觉行端点，跨软换行按视觉边缘进出。纯 LTR、cell、密码路径与
-  `Ctrl+Left/Right` 逻辑词移动保持原语义。
+  caret 停靠点序列导航，保留 run 边界同一逻辑偏移的两个视觉停靠点；同一 X
+  的不同逻辑边界逐个可达，精确重复位置跳过。`Home` / `End` 到视觉行端点，
+  跨软换行按视觉边缘进出。空 run 行回退为整行方向化绘制。纯 LTR、cell、
+  密码路径与 `Ctrl+Left/Right` 逻辑词移动保持原语义。
 - 三端按同一契约消费行盒：Win32（软渲染 + D3D11）、X11 与 Web 的 shaped
   绘制、命中与选区都读取 `LaidOutText`。`LaidOutText::to_json()` /
   `LineBox::to_json()` 提供 `y901.text-layout/1` 结构化导出，用于跨端比较
