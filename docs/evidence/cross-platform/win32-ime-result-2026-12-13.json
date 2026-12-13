@@ -1,14 +1,14 @@
 {
   "mode": "win32-ime-acceptance",
-  "timestampUtc": "2026-12-13T11:56:54.6809969Z",
+  "timestampUtc": "2026-12-13T12:32:27.0136589Z",
   "provenance": {
-    "head": "a7e7fec3057c3e65f597c40e455166d8b63e74f4",
+    "head": "b8ca11e5e5922f227a3cb90b2649e6dbbdc1ce82",
     "worktreeDirty": 0,
     "scriptSha256": "9D3C2833323B2199513BD29EE90738CF4F2B0412DB55D94B088246E26F3419B4",
-    "executableSha256": "9043513FFB7AAD6AC0337AB6C4BF21745142060BE7D1BB476804ACBC024943F9",
+    "executableSha256": "1EF0C8144946D52B7D9F4190734EE83BED99755511F7DC2DA850686DCA2B61B8",
     "scriptPath": "F:\\Y901\\scripts\\win32-ime-acceptance.ps1",
     "executablePath": "F:\\Y901\\target\\debug\\examples\\ime_acceptance.exe",
-    "generatedAtUtc": "2026-12-13T11:56:54.6829951Z"
+    "generatedAtUtc": "2026-12-13T12:32:27.0156582Z"
   },
   "os": "Windows 10 Home China 25H2 build 26200.9711",
   "sessionId": 1,
@@ -52,43 +52,43 @@
   },
   "candidate": {
     "className": "SoPY_Comp",
-    "processId": 51604,
+    "processId": 37992,
     "processName": "ime_acceptance",
-    "threadId": 21844,
+    "threadId": 21992,
     "ownerHwnd": 0,
-    "targetProcessId": 51604,
-    "targetThreadId": 21844,
+    "targetProcessId": 37992,
+    "targetThreadId": 21992,
     "boundToTarget": true,
     "initial": {
-      "left": 126,
-      "top": 365,
-      "right": 525,
-      "bottom": 461
+      "left": 94,
+      "top": 333,
+      "right": 493,
+      "bottom": 429
     },
     "moved": {
-      "left": 166,
-      "top": 365,
-      "right": 565,
-      "bottom": 461
+      "left": 134,
+      "top": 333,
+      "right": 533,
+      "bottom": 429
     },
     "deltaX": 40
   },
   "screenshots": {
     "preedit": {
       "path": "F:\\Y901\\docs\\evidence\\cross-platform\\win32-ime-preedit-2026-12-13.png",
-      "bytes": 27243,
+      "bytes": 33175,
       "width": 718,
       "height": 397,
-      "sha256": "453146B667F01E137999CE31781C703464565D696F7C528615A55732E9845436"
+      "sha256": "000A041495761BACA76C42FC555D8A465DC0BEBC6C944F7F1667239E4AA4A633"
     },
-    "preeditBytes": 27243,
+    "preeditBytes": 33175,
     "committed": {
       "path": "F:\\Y901\\docs\\evidence\\cross-platform\\win32-ime-committed-2026-12-13.png",
-      "bytes": 23652,
+      "bytes": 28097,
       "width": 718,
       "height": 372,
-      "sha256": "506295DF3A97AC8E2D5D79873AC2C6E16C8F42A447BA899E50BFE6F9857CA442"
+      "sha256": "EE9A89F40E21170D97DA70EAAA5A9CC342E4424B6F1449541103104F11B9870A"
     },
-    "committedBytes": 23652
+    "committedBytes": 28097
   }
 }
