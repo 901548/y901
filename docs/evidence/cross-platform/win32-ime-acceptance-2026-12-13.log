@@ -2,47 +2,47 @@
 [win32-ime] Microsoft Pinyin CLSID: {E7EA138E-69F8-11D7-A6EA-00065B844310} version: 10.0.26100.9278 (WinBuild.160101.0800)
 [win32-ime] Input method tips: 0804:{E7EA138E-69F8-11D7-A6EA-00065B844310}{E7EA138F-69F8-11D7-A6EA-00065B844311}; 0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}
 [win32-ime] building ime_acceptance with a11y feature...
-[win32-ime] HEAD=41facf401ed5f91463d45f29980f285b1dd35bfe
+[win32-ime] HEAD=2ca4a3a876d65a92bb7588b2a016927b971fbe24
 [win32-ime] WORKTREE_DIRTY=0
 [win32-ime] SCRIPT_SHA256=9D3C2833323B2199513BD29EE90738CF4F2B0412DB55D94B088246E26F3419B4
-[win32-ime] EXECUTABLE_SHA256=DC59E7AA316F8AC8CB1F271920173FBD5903C708EB857835D86B9137377075D2
-[win32-ime] process window: hwnd=33695714 class=[Y901WindowClass] title=[Y901 IME 双文本框验收]
-[win32-ime] process window: hwnd=107878040 class=[PseudoConsoleWindow] title=[]
-[win32-ime] app window rect=(26,26,600,324) class=[Y901WindowClass]
-[win32-ime] target window hwnd=33695714 pid=50996 thread=54344 title=[Y901 IME 双文本框验收]
+[win32-ime] EXECUTABLE_SHA256=66F908EF9601CABD60BEAE36AB8F06C1FC6A9381934572DF62AA4D1AD6839603
+[win32-ime] process window: hwnd=102704768 class=[Y901WindowClass] title=[Y901 IME 双文本框验收]
+[win32-ime] process window: hwnd=23209932 class=[PseudoConsoleWindow] title=[]
+[win32-ime] app window rect=(154,154,728,452) class=[Y901WindowClass]
+[win32-ime] target window hwnd=102704768 pid=54852 thread=42648 title=[Y901 IME 双文本框验收]
 [win32-ime] target DPI=120 scale=1.25
 [win32-ime] found UIA edits: 备注=[ControlType.Edit] 补充备注=[ControlType.Edit]
-[win32-ime] rect 备注=(91,295,691,340) 补充备注=(91,230,691,275)
+[win32-ime] rect 备注=(251,455,851,500) 补充备注=(251,390,851,435)
 [win32-ime] Pinyin activation attempt [current] steps=[]
 [win32-ime] focus click [Y901 IME 双文本框验收] -> [备注] candidateWindows=0->0
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
-[win32-ime] candidate identity hwnd=27862370 pid=50996 process=[ime_acceptance] thread=54344 owner=0 targetPid=50996 targetThread=54344 targetForeground=True boundToTarget=True
+[win32-ime] candidate identity hwnd=10102782 pid=54852 process=[ime_acceptance] thread=42648 owner=0 targetPid=54852 targetThread=42648 targetForeground=True boundToTarget=True
 [win32-ime] Pinyin activation succeeded via [current] steps=[]
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
-[win32-ime] candidate identity hwnd=27862370 pid=50996 process=[ime_acceptance] thread=54344 owner=0 targetPid=50996 targetThread=54344 targetForeground=True boundToTarget=True
-[win32-ime] preedit value=[] candidate class=[SoPY_Comp] rect=(94,333,662,429) distance=64.8
-[win32-ime] captured preedit + candidate (718 x 397, 33371 bytes, sha256=37B8C70045BDBD89600F9E53811F57BE9C4347125EA67946709E1FFF98D75D03)
+[win32-ime] candidate identity hwnd=10102782 pid=54852 process=[ime_acceptance] thread=42648 owner=0 targetPid=54852 targetThread=42648 targetForeground=True boundToTarget=True
+[win32-ime] preedit value=[] candidate class=[SoPY_Comp] rect=(254,493,822,589) distance=64.8
+[win32-ime] captured preedit + candidate (718 x 397, 27044 bytes, sha256=A8532F85C2A532E02A29C1AA32CECB7B20420E69D7B635207A5CCBC24854011F)
 [win32-ime] focus click [备注] -> [补充备注] candidateWindows=1->0
 [win32-ime] after focus switch: focused=[补充备注] 备注=[] 补充备注=[] candidateWindows=0
 [win32-ime] focus click [补充备注] -> [备注] candidateWindows=0->0
 [win32-ime] after returning to A: focused=[备注] 备注=[] 补充备注=[] candidateWindows=0
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
-[win32-ime] candidate identity hwnd=27862370 pid=50996 process=[ime_acceptance] thread=54344 owner=0 targetPid=50996 targetThread=54344 targetForeground=True boundToTarget=True
+[win32-ime] candidate identity hwnd=10102782 pid=54852 process=[ime_acceptance] thread=42648 owner=0 targetPid=54852 targetThread=42648 targetForeground=True boundToTarget=True
 [win32-ime] committed 世界 after A->B->A
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
-[win32-ime] candidate identity hwnd=27862370 pid=50996 process=[ime_acceptance] thread=54344 owner=0 targetPid=50996 targetThread=54344 targetForeground=True boundToTarget=True
+[win32-ime] candidate identity hwnd=10102782 pid=54852 process=[ime_acceptance] thread=42648 owner=0 targetPid=54852 targetThread=42648 targetForeground=True boundToTarget=True
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
-[win32-ime] candidate identity hwnd=27862370 pid=50996 process=[ime_acceptance] thread=54344 owner=0 targetPid=50996 targetThread=54344 targetForeground=True boundToTarget=True
+[win32-ime] candidate identity hwnd=10102782 pid=54852 process=[ime_acceptance] thread=42648 owner=0 targetPid=54852 targetThread=42648 targetForeground=True boundToTarget=True
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
-[win32-ime] candidate identity hwnd=27862370 pid=50996 process=[ime_acceptance] thread=54344 owner=0 targetPid=50996 targetThread=54344 targetForeground=True boundToTarget=True
-[win32-ime] candidate follow: r1=(94,333) r2=(134,333) deltaX=40
-[win32-ime] captured committed text (718 x 372, 28298 bytes, sha256=C524FA1CEA9E796A275B883AE903459B0375916C364F553B9228391A5E54D3FF)
+[win32-ime] candidate identity hwnd=10102782 pid=54852 process=[ime_acceptance] thread=42648 owner=0 targetPid=54852 targetThread=42648 targetForeground=True boundToTarget=True
+[win32-ime] candidate follow: r1=(254,493) r2=(294,493) deltaX=40
+[win32-ime] captured committed text (718 x 372, 23520 bytes, sha256=73285C3AB7507CA8EFCDA5DF28AAA4D8DC10674E26C20D6AC0235B9C778DFEB0)
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
-[win32-ime] candidate identity hwnd=27862370 pid=50996 process=[ime_acceptance] thread=54344 owner=0 targetPid=50996 targetThread=54344 targetForeground=True boundToTarget=True
+[win32-ime] candidate identity hwnd=10102782 pid=54852 process=[ime_acceptance] thread=42648 owner=0 targetPid=54852 targetThread=42648 targetForeground=True boundToTarget=True
 [win32-ime] Ctrl+A replacement produced 你好
 [win32-ime] Backspace deleted one committed character
 [win32-ime] focus click [备注] -> [备注] candidateWindows=0->0
