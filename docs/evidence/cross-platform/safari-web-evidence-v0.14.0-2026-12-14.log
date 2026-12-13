@@ -1,0 +1,9 @@
+﻿# Y901 v0.14.0 Safari/macOS artifact verification
+# captured=2026-12-14T07:58:08+08:00
+# expected-head=9ef3b9528c35417315309ca578ce1795d5b26350
+# expected-run=49120936300/1
+
+[safari-evidence] ok: Safari 27.2 release evidence, result JSON + initial/final PNG integrity
+[safari-evidence] PASS
+
+RESULT: PASS

@@ -1,0 +1,12 @@
+﻿# Y901 v0.14.0 downstream consumer verification
+# captured=2026-12-14T07:52:28+08:00
+# HEAD=9ef3b9528c35417315309ca578ce1795d5b26350
+# WORKTREE_DIRTY=3
+# exit=0
+
+[consumer] 目标版本：y901 = 0.14.0（registry，非 path）
+[consumer] check: prelude + create_runtime + real components
+[consumer] check: shaping feature
+[consumer] check: a11y feature
+[consumer] check: terminal feature
+[consumer] ok: crates.io 上的 y901 0.14.0 通过 4 项下游检查

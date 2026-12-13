@@ -1,8 +1,8 @@
 # Y901 0.13 → 0.14 迁移说明
 
-> 状态：**0.14.0 发布候选，尚未上传 crates.io**。工作区版本已统一为
-> `0.14.0`，但本文仍不能当作已发布承诺；本文记录 0.13.1 → 0.14.0 的公开
-> API 与可观察行为变化。
+> 状态：**0.14.0 已于 2026-12-14 发布**。本文记录 0.13.1 → 0.14.0 的公开
+> API 与可观察行为变化；12/12 crate 已上传 crates.io，且 docs.rs 与独立
+> consumer 均已验证。
 > 发布状态以 [STATUS.md](STATUS.md)、验收边界以 [ACCEPTANCE.md](ACCEPTANCE.md)、
 > 完整开发项以 [PLAN_0.14.0.md](PLAN_0.14.0.md) 为准。
 
@@ -382,10 +382,10 @@ RawEvent::Ime {
 已验证发布版：
 
 ```powershell
-pwsh -NoProfile -File scripts/check-consumer.ps1 -Version 0.13.1
+pwsh -NoProfile -File scripts/check-consumer.ps1 -Version 0.14.0
 ```
 
-未发布工作树使用 path 依赖，并额外覆盖 0.14 新 API：
+开发工作树也可使用 path 依赖，并额外覆盖 0.14 新 API：
 
 ```powershell
 pwsh -NoProfile -File scripts/check-consumer.ps1 `
@@ -395,9 +395,9 @@ pwsh -NoProfile -File scripts/check-consumer.ps1 `
 ## 10. SemVer 审计与发布顺序
 
 本仓库遵循预-1.0 约定：`0.13.1 -> 0.14.0` 是允许破坏的 minor，而不是 patch。
-当前工作树已声明 `0.14.0`；用 `v0.13.1` 做基线运行
+发布版本已声明 `0.14.0`；用 `v0.13.1` 做基线运行
 `cargo-semver-checks 0.49.0` 应把 `0.13.1 -> 0.14.0` 识别为 pre-1.0 的
-major change。发布前仍必须在干净树实际重跑并保存日志。
+major change。发布前已在干净树实际重跑并保存日志。
 
 在未 bump 的工作树上，失败项应严格等于本文列出的 0.14 公开 API 变化：
 
@@ -409,8 +409,8 @@ major change。发布前仍必须在干净树实际重跑并保存日志。
   `after_event` / `ime_event_is_current`；
 - `y901-backend-x11`：`X11Event::ConfigureNotify` 新增 `sequence` 字段。
 
-发布准备时必须先把 workspace 版本及所有内部 path 约束统一升到 `0.14.0`，再在
-干净树重跑：
+发布版本已把 workspace 版本及所有内部 path 约束统一到 `0.14.0`，并在干净树
+重跑：
 
 ```powershell
 cargo semver-checks check-release --workspace --baseline-rev v0.13.1
@@ -423,9 +423,8 @@ change 并 exit 0；只有实际运行日志才算证据。不得用
 
 ## 11. 发布状态
 
-0.14 尚未发布，工作区版本号已升为 `0.14.0`。Safari/macOS、Web 真实 OS IME、完整
-桌面 WM、物理 GPU/多显示器与真人读屏仍未完成；Win32 微软拼音已有当前代码
-真机 PASS，并已用 `ime_acceptance` 示例覆盖 A→B（两个单行 `TextInput`）
-切焦后 A/B UIA Value 均为空的路径；完整 Web 门禁也还不是发布级 PASS。
-不要仅升级版本号或只通过 workspace 测试就宣称 0.14 可用；发布前必须重新执行
-干净树 Windows/Linux 门禁、严格 Web smoke、打包、deny 与 consumer 矩阵。
+`0.14.0` 已发布。发布门禁覆盖干净树 Windows/Linux 全量、严格 Chrome Web
+smoke、Workbench release smoke、enforced Web perf、Win32 UIA、Microsoft
+Pinyin、NVDA 回环 + ASR、Safari/macOS artifact、12/12 打包、`cargo deny`、
+semver-checks 与独立 consumer。物理多显示器、Narrator/Orca/VoiceOver、
+真实 macOS 人工检查与读屏自然度主观听感仍未计入通过项。

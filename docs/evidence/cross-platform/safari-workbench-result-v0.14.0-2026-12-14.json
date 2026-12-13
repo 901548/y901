@@ -1,0 +1,120 @@
+{
+  "mode": "safari-workbench-release",
+  "profile": "release",
+  "commit": "9ef3b9528c35417315309ca578ce1795d5b26350",
+  "runId": "49120936300",
+  "runAttempt": "1",
+  "executionSource": "github-actions",
+  "git": {
+    "available": true,
+    "head": "9ef3b9528c35417315309ca578ce1795d5b26350",
+    "worktreeDirty": 0
+  },
+  "bundle": {
+    "schema": "y901-bundle-hash/v1",
+    "root": "examples/workbench/web",
+    "hash": "afe4422c78bb2360da56cac04e84f42de379eebe8bfb258de89592b996e062b8",
+    "files": 4
+  },
+  "generatedAt": "2026-12-13T14:24:25.885Z",
+  "browserName": "Safari",
+  "browserVersion": "27.2",
+  "platformName": "macOS",
+  "url": "http://127.0.0.1:49198/index.html?profile=release",
+  "title": "Y901 工作台",
+  "canvas": {
+    "width": 1200,
+    "height": 748,
+    "sampled": 128229,
+    "colors": 7,
+    "nonBackground": 24001
+  },
+  "requiredIds": [
+    "workbench.root",
+    "workbench.table",
+    "workbench.palette",
+    "workbench.toasts",
+    "workbench.dialog"
+  ],
+  "requiredNodes": {
+    "workbench.toasts": {
+      "found": true,
+      "focused": false,
+      "role": "group",
+      "ariaHidden": ""
+    },
+    "workbench.palette": {
+      "found": true,
+      "focused": false,
+      "role": "dialog",
+      "ariaHidden": ""
+    },
+    "workbench.root": {
+      "found": true,
+      "focused": false,
+      "role": "application",
+      "ariaHidden": ""
+    },
+    "workbench.dialog": {
+      "found": true,
+      "focused": false,
+      "role": "dialog",
+      "ariaHidden": ""
+    },
+    "workbench.table": {
+      "found": true,
+      "focused": true,
+      "role": "table",
+      "ariaHidden": ""
+    }
+  },
+  "expectedRoles": {
+    "workbench.root": "application",
+    "workbench.table": "table",
+    "workbench.palette": "dialog",
+    "workbench.toasts": "group",
+    "workbench.dialog": "dialog"
+  },
+  "missingAriaIds": [],
+  "windowToolbarPresent": false,
+  "debugSurfaceAbsent": true,
+  "releaseSurface": {
+    "modulePresent": true,
+    "debugNamespaceExports": [],
+    "leakedExports": [],
+    "leakedBridges": []
+  },
+  "paletteOpenedByCtrlK": true,
+  "paletteClosedByCtrlK": true,
+  "paletteOpenFocused": true,
+  "focusReturned": true,
+  "focusBeforePalette": [],
+  "focusAfterPalette": [
+    "workbench.table"
+  ],
+  "runtimeFocusAfterPalette": true,
+  "paletteAria": {
+    "dialogActive": "",
+    "directOptions": 0,
+    "listboxOptions": 4,
+    "searchRole": "textbox",
+    "dialogRole": "dialog",
+    "listboxActive": "y901-a11y-workbench_u2e_palette_u23_item0",
+    "listboxParent": "workbench.palette",
+    "listboxRole": "listbox"
+  },
+  "screenshots": {
+    "initial": {
+      "bytes": 22552,
+      "sha256": "b37b25a3b10d3ad934b15f8f882f11eef69f7c9f961bb92b5318a16c4b018bcf",
+      "width": 1200,
+      "height": 748
+    },
+    "final": {
+      "bytes": 22552,
+      "sha256": "b37b25a3b10d3ad934b15f8f882f11eef69f7c9f961bb92b5318a16c4b018bcf",
+      "width": 1200,
+      "height": 748
+    }
+  }
+}

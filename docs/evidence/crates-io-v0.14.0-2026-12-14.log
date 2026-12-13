@@ -1,0 +1,18 @@
+﻿# Y901 v0.14.0 crates.io API verification
+# captured=2026-12-14T07:51:31+08:00
+# HEAD=9ef3b9528c35417315309ca578ce1795d5b26350
+# WORKTREE_DIRTY=0
+
+PASS y901-core 0.14.0 yanked=false max=0.14.0
+PASS y901-ui 0.14.0 yanked=false max=0.14.0
+PASS y901-render 0.14.0 yanked=false max=0.14.0
+PASS y901-a11y 0.14.0 yanked=false max=0.14.0
+PASS y901-widgets 0.14.0 yanked=false max=0.14.0
+PASS y901-runtime 0.14.0 yanked=false max=0.14.0
+PASS y901-extras 0.14.0 yanked=false max=0.14.0
+PASS y901-backend-win32 0.14.0 yanked=false max=0.14.0
+PASS y901-backend-x11 0.14.0 yanked=false max=0.14.0
+PASS y901-backend-web 0.14.0 yanked=false max=0.14.0
+PASS y901-shell 0.14.0 yanked=false max=0.14.0
+PASS y901 0.14.0 yanked=false max=0.14.0
+SUMMARY: 12/12 published and not yanked

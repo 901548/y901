@@ -1,10 +1,13 @@
-# Y901 v0.14.0 发布说明（发布就绪）
+# Y901 v0.14.0 发布说明
 
-> **状态：发布就绪，尚未上传 crates.io。** 工作区版本已统一为 `0.14.0`，
-> MSRV 保持 Rust `1.92`。本版代码与证据已冻结，`v0.14.0` annotated tag 指向
-> 最终证据提交；Safari/macOS 由该 tag 提交的 GitHub Actions artifact 取证。
-> crates.io 上最新已发布版本仍是 `0.13.1`，发布是否完成以
-> [CRATES_IO.md](CRATES_IO.md) 为准。本文不把“可发布”写成“已发布”。
+> **状态：已于 2026-12-14 发布。** 12/12 crate 已上传 crates.io，均为
+> `0.14.0` 且 `yanked=false`；`v0.14.0` annotated tag、tag 提交 CI 与
+> Safari/macOS artifact 均已验证。MSRV 保持 Rust `1.92`。
+>
+> 已知元数据问题：crates.io 的 `0.14.0` 包内 README 在上传前冻结，仍写着
+> “0.13.1 是最新版本 / 0.14.0 尚未上传”。crates.io 版本元数据不可原地修改；
+> 仓库 README 已修正，后续 patch 版本会刷新 crate 页面快照。该问题不影响
+> 安装、API、编译或运行时行为。
 
 0.14 的主题是 **Developer Experience & Production Hardening**。本版没有扩大
 平台承诺：Windows/D3D11 仍是 Tier 1，Linux/X11 仍是 Tier 2，浏览器仍是
@@ -295,7 +298,7 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   自定义控件应改用 `TextLayoutEngine` 行盒而不是“字符数 × 单元格宽”，
   第三方后端应覆盖新钩子才能进入比例路径。
 
-## 发布门禁状态（2026-12-13）
+## 发布与验证状态（2026-12-14）
 
 代码与证据已在干净树冻结。以下为本机实际运行结果；最终 `v0.14.0` 提交的
 CI 会在同一棵代码树上再跑一遍：
@@ -329,9 +332,24 @@ CI 会在同一棵代码树上再跑一遍：
 
 Safari/macOS 的发布证据只能来自 tag 提交上的 GitHub Actions
 `Safari Web` artifact；本机不把 Windows WebKit 结果写成 Safari PASS。
-物理多显示器、Narrator/Orca/VoiceOver、真实 macOS 人工检查与 docs.rs
-发布后检查为 **NOT RUN**，不计入本版已通过项。
+发布后回验：
 
-`v0.14.0` 尚未上传 crates.io；最新已发布版本仍是 `0.13.1`。发布完成后，
-本文件、[STATUS.md](STATUS.md)、[ACCEPTANCE.md](ACCEPTANCE.md) 与
-[CRATES_IO.md](CRATES_IO.md) 必须一起更新。
+- crates.io registry API **12/12** crate 均为 `0.14.0` 且 `yanked=false`；
+- docs.rs **12/12** 页面 HTTP 200，且构建状态为 `All builds succeeded`；
+- 仓库外独立 consumer 从 registry 解析 `y901 = "0.14.0"`，prelude、
+  `shaping`、`a11y` 与 `terminal` 四项检查全部通过；
+- annotated tag `v0.14.0` 指向发布代码与证据提交 `9ef3b952`；tag 提交 CI
+  `49120936385` 全绿，Safari/macOS run `49120936300/1` 成功；
+- GitHub Release `v0.14.0` 已创建并验证 `draft=false`、`prerelease=false`。
+
+证据：[publish](evidence/publish-v0.14.0-2026-12-14.log)、
+[registry](evidence/crates-io-v0.14.0-2026-12-14.log)、
+[docs.rs](evidence/docsrs-v0.14.0-2026-12-14.log)、
+[consumer](evidence/downstream-consumer-v0.14.0-2026-12-14.log)、
+[GitHub Release](evidence/github-release-v0.14.0-2026-12-14.log)、
+[CI](evidence/ci-49120936385-2026-12-14.log)、
+[Safari](evidence/cross-platform/safari-web-evidence-v0.14.0-2026-12-14.log)。
+
+物理多显示器、Narrator/Orca/VoiceOver 与真实 macOS 人工检查仍为
+**NOT RUN**，不计入本版已通过项。人耳对读屏自然度的主观听感仍是唯一允许
+保留的 SKIP。

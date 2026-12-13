@@ -1,10 +1,10 @@
 # Y901（中文说明）
 
 [English README](https://github.com/901548/y901/blob/main/README.md) ·
-[0.14 开发计划](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) ·
-[0.13 → 0.14 迁移说明（开发中）](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
+[0.14 开发计划（已完成）](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) ·
+[0.13 → 0.14 迁移说明](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
 [0.12 → 0.13 迁移说明](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
-[v0.14.0 发布说明（发布就绪）](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
+[v0.14.0 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
 [v0.13.1 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 [历史 ROADMAP](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)
 
@@ -16,8 +16,9 @@ feature 则用 `ProportionalEngine` 产出经 shaping、bidi 重排的行盒。�
 
 ## 安装：只需要一个 crate
 
-> v0.13.1 是当前 crates.io 上已发布版本（2026-12-08）；0.14.0 已发布就绪但
-> 尚未上传，下面片段对应获授权发布后的 registry 用法。
+> v0.14.0 是当前 crates.io 上已发布版本（2026-12-14）。0.14.0 包内 README
+> 在上传前已冻结，因此 crates.io 页面仍会显示 0.13.1 为最新；仓库中的本文
+> 已修正，后续 patch 版本会刷新该不可变页面快照。
 
 ```toml
 [dependencies]
@@ -241,9 +242,9 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 ```
 
 > 上面 `cargo test` 那行的数字由 `scripts/sync-doc-numbers.ps1` 生成并校验，**不要手改**；
-> 当前值绑定 0.14 干净候选树（`numbers.txt` 记录 `HEAD=8f064ce`、
+> 当前值绑定 0.14 干净候选树（`numbers.txt` 记录 `HEAD=fb274a7`、
 > `WORKTREE_DIRTY=0`），`--include-ignored` 实测 **2898 passed**。
-> 0.13.1 已发布；12/12 crate、crates.io README、consumer 与 docs.rs 12/12 均已验证。
+> 0.14.0 已发布；12/12 crate、独立 consumer 与 docs.rs 12/12 均已在发布后验证。
 
 ## 文档
 
@@ -255,9 +256,9 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/COMPONENT_CATALOG.md](https://github.com/901548/y901/blob/main/docs/COMPONENT_CATALOG.md)：组件目录、示例与 feature 矩阵
 - [docs/TEXT_PIPELINE.md](https://github.com/901548/y901/blob/main/docs/TEXT_PIPELINE.md)：行盒契约、shaping、缓存、簇映射与三端一致性规则
 - [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md)：定时任务、状态栏、折叠分组与应用状态更新
-- [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md)：0.13 → 0.14 迁移说明（开发工作树，未发布）
+- [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md)：0.13 → 0.14 迁移说明
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md)：0.12 → 0.13 迁移说明
-- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md)：0.14.0 发布说明（发布就绪）
+- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md)：0.14.0 发布说明
 - [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md)：0.13.1 元数据热修说明
 - [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md)：0.13.0 发布说明
 - [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：已完成的 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）

@@ -1,8 +1,11 @@
 # 交接文档（HANDOFF）
 
-> **0.14 发布就绪（2026-12-13，干净树）**：代码与证据已冻结，annotated tag
-> `v0.14.0` 将指向最终文档提交；crates.io 尚未上传，最新已发布版本仍是
-> `0.13.1`。Windows 默认全量 **2797 passed / 0 failed / 101 ignored /
+> **0.14 发布完成（2026-12-14，干净树）**：annotated tag `v0.14.0` 指向
+> `9ef3b952`；tag 提交 CI `49120936385` 全绿，Safari/macOS
+> run `49120936300/1` 成功；crates.io **12/12** 均为 `0.14.0` 且
+> `yanked=false`，docs.rs **12/12** 构建成功，独立 consumer 从 registry
+> 编译通过，GitHub Release `v0.14.0` 已验证为非 draft/prerelease。
+> Windows 默认全量 **2797 passed / 0 failed / 101 ignored /
 > 271 targets**，include-ignored **2898**，inventory **233 binaries /
 > 2888 tests**，`numbers.txt` 绑定 `HEAD=fb274a7` / `WORKTREE_DIRTY=0`。
 > Linux（Xvfb + llvmpipe）**2715 passed / 0 failed / 48 ignored / 271
@@ -21,9 +24,17 @@
 > [IME](evidence/cross-platform/win32-ime-result-2026-12-13.json)、
 > [NVDA](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-13.log)、
 > [Linux](evidence/cross-platform/linux-verify-2026-12-13.log)、
-> [numbers](evidence/numbers.txt)。剩余外部门禁是 tag 提交的 CI 与
-> Safari artifact；物理多显示器、Narrator/Orca/VoiceOver、真实 macOS
-> 人工检查为 **NOT RUN**。<!-- counts-exempt -->
+> [publish](evidence/publish-v0.14.0-2026-12-14.log)、
+> [registry](evidence/crates-io-v0.14.0-2026-12-14.log)、
+> [docs.rs](evidence/docsrs-v0.14.0-2026-12-14.log)、
+> [consumer](evidence/downstream-consumer-v0.14.0-2026-12-14.log)、
+> [GitHub Release](evidence/github-release-v0.14.0-2026-12-14.log)、
+> [CI](evidence/ci-49120936385-2026-12-14.log)、
+> [Safari](evidence/cross-platform/safari-web-evidence-v0.14.0-2026-12-14.log)。
+> 已知元数据问题：`0.14.0` 包内 README 在发布前冻结，crate 页面仍写
+> `0.13.1` 为最新；仓库 README 已修正，后续 patch 版本刷新该快照。
+> 物理多显示器、Narrator/Orca/VoiceOver、真实 macOS 人工检查为
+> **NOT RUN**。<!-- counts-exempt -->
 >
 > **ContextMenu Web 弹层关系（2026-12-13，同一候选工作树，NON-RELEASE）**：
 > `ContextMenu` 在菜单项非空时固定暴露 `Semantics::has_popup=Menu`，映射为
@@ -1039,7 +1050,8 @@
 
 | 项 | 当前值 | 证据 |
 |---|---|---|
-| 版本 | **`0.13.0` 与 `0.13.1` 均已发布**（0.13.0 tag `v0.13.0` 指向 `ec14cf3`；0.13.1 tag `v0.13.1` 指向 `ca403f0`；两版 crates.io 均 12/12）。0.12.0 历史发布（候选 A `be8634e`、证据/tag 提交 B `923b917`、tag object `3924ccad`） | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| 版本 | **`0.13.0`、`0.13.1` 与 `0.14.0` 均已发布**（0.14.0 tag `v0.14.0` 指向 `9ef3b952`；0.13.1 tag `v0.13.1` 指向 `ca403f0`；三版 crates.io 均 12/12）。0.12.0 历史发布（候选 A `be8634e`、证据/tag 提交 B `923b917`、tag object `3924ccad`） | `Cargo.toml`、`Cargo.lock`、crates.io API |
+| `0.14.0` 发布结果 | `PUBLISH: OK（0.14.0）`；12/12 crate 均为 `0.14.0` / `yanked=false`；docs.rs 12/12、独立 consumer、tag CI `49120936385` 与 Safari `49120936300/1` 均通过。已知问题：0.14.0 包内 README 在发布前冻结，页面仍写 0.13.1 为最新；源码 README 已修正，需 patch 版本刷新 | [publish](evidence/publish-v0.14.0-2026-12-14.log)、[registry](evidence/crates-io-v0.14.0-2026-12-14.log)、[docs.rs](evidence/docsrs-v0.14.0-2026-12-14.log)、[consumer](evidence/downstream-consumer-v0.14.0-2026-12-14.log)、[GitHub Release](evidence/github-release-v0.14.0-2026-12-14.log)、[CI](evidence/ci-49120936385-2026-12-14.log)、[Safari](evidence/cross-platform/safari-web-evidence-v0.14.0-2026-12-14.log) |
 | `0.13.1` 版本准备 | workspace version、全部内部 path 依赖 pin、主 `Cargo.lock`、模板 manifest/lock/README 已统一为 **`0.13.1`**；只改元数据，不改源码/API/行为 | [RELEASE_NOTES_v0.13.1.md](RELEASE_NOTES_v0.13.1.md)、`scripts/check-version-consistency.ps1` |
 | `0.11.0` 发布完成 | 工作区版本与内部依赖 pin 均为 **`0.11.0`**；A..B 只包含 `docs/` 和根 README 变化；tag `v0.11.0` 指向 B 并已推送；真实发布最终输出 `PUBLISH: OK（0.11.0）` | `Cargo.toml`、`Cargo.lock`、`git diff --name-only 5d0e91f..60a2be5`、[RELEASE_NOTES_v0.11.0.md](RELEASE_NOTES_v0.11.0.md) |
 | 发布证据（0.13.0） | `PUBLISH: OK（0.13.0）`；12/12 crate 均为 `0.13.0` / `yanked=false`；独立 consumer 从 registry 编译通过；docs.rs 12/12 页面 HTTP 200；发布 CI 11/11；GitHub Release 已创建。包内 README 旧版由 0.13.1 修复 | [publish](evidence/publish-v0.13.0-2026-12-08.log)、[crates.io](evidence/crates-io-v0.13.0-2026-12-08.log)、[consumer](evidence/downstream-consumer-v0.13.0-2026-12-08.log)、[docs.rs](evidence/docsrs-v0.13.0-2026-12-08.log)、[CI](evidence/ci-ec14cf3-2026-12-08.log)、[GitHub Release](evidence/github-release-v0.13.1-2026-12-08.log) |
@@ -1086,7 +1098,7 @@
 | 软渲染文字 | sized 整屏：无裁剪 **1.362ms → 0.920ms（−32.5%）**，带裁剪 **1.365ms → 0.924ms（−32.3%）**；shaped **32.880ms → 1.044ms（−96.8%，31.5×）** / **33.525ms → 1.051ms（−96.9%，31.9×）**；单次 shaped 度量 **0.259ms → 0.067µs（约 3,800×）** | `docs/evidence/perf-soft-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-text-glyphcache-2026-12-03-run1..5.log`、`perf-shaped-measure-*-single-2026-12-03-runs.log` |
 | Win32 原生弹层 | 实验性首切片：默认窗口内 Overlay 不变；最上层非模态越界浮层使用 owner-owned、不抢焦点、无重复无障碍 HWND 的独立表面，鼠标回灌同一棵树，失焦关闭，失败回退；开启动画一致，真实 `ComboBox` 越界项可点击回写 | `docs/evidence/native-popup-win32-2026-12-03.log` |
 | X11 原生弹层 | 实验性：最上层非模态越界浮层使用独立 `override-redirect` 窗口、独立 X11 连接与软光栅器；打开后同时 `GrabPointer` + `GrabKeyboard`，弹层内外鼠标与按键都回灌同一棵树；按键复用主窗口 keymap / IME / repeat，弹层 Esc 不触发全屏退出；两路抓取冲突各自按 100ms→2s 退避重试、外部释放后自动恢复，关闭时先释放键盘与指针；主窗口失焦关闭，失败回退窗口内 Overlay；仍无独立键盘焦点与独立无障碍窗口 | `docs/evidence/cross-platform/linux-x11-native-popup-keyboard-2026-12-04.log`、`docs/evidence/cross-platform/linux-verify-listview-filter-2026-12-04.log` |
-| 工作区 / 远端 | **0.13.0 与 0.13.1 已发布**：tag `v0.13.0` 指向 `ec14cf3`，tag `v0.13.1` 指向 `ca403f0`；0.12.0/0.13.0 历史 tag 均保持不动 | `git log`、`git status`、`git rev-list -n1 v0.13.1` |
+| 工作区 / 远端 | **0.13.0、0.13.1 与 0.14.0 已发布**：tag `v0.14.0` 指向 `9ef3b952`，tag `v0.13.1` 指向 `ca403f0`；历史 tag 均保持不动 | `git log`、`git status`、`git rev-list -n1 v0.14.0` |
 | GitHub CI（2026-12-07） | **发布提交 `923b917` 的运行 `47808493716` 全绿（11/11 job）**；此前候选 `3c5fec7` 的运行 `47800292132` 也全绿。Windows gate 在无硬件 GPU 的托管 runner 上按 `-SkipGpu` 判为 CI 成功但不可作硬件 GPU 证据，本机严格门禁为 `GATE OK`。 | [CI run](https://github.com/901548/y901/actions/runs/47808493716)、[发布提交 CI 证据](evidence/ci-923b917-2026-12-07.log) |
 | GitHub CI（2026-12-08，0.13 M4） | **`0c7c97f` 的运行 `47978202142` 全绿（11/11 job）**：Windows gate 使用 `-SkipGpu -WebSmoke`，覆盖 workbench fmt/tests/clippy/wasm check 与严格 Web smoke；Linux job 的 `Reference app workbench` 步骤单独执行 workbench tests/clippy。托管 Windows runner 无硬件 GPU，因此仍以本机 `GATE OK` 作为 GPU 证据。 | [CI run](https://github.com/901548/y901/actions/runs/47978202142)、[CI 证据](evidence/ci-0c7c97f-2026-12-08.log) |
 | GitHub CI（2026-12-08，CommandPalette ARIA） | **`34213a9` 的运行 `47985615631` 全绿（11/11 job）**：`web ARIA mirror` job 的 wasm32 + `a11y` 检查通过；Windows gate 覆盖 CommandPalette ARIA 单测、严格 Web smoke 与 workbench Web ARIA DOM 断言；Linux job 的 workbench 步骤通过。托管 runner 的 Windows gate 仍为 `-SkipGpu`，硬件 GPU 证据以本机 `GATE OK` 为准。 | [CI run](https://github.com/901548/y901/actions/runs/47985615631)、[CI 证据](evidence/ci-34213a9-2026-12-08.log) |

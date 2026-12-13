@@ -1,9 +1,8 @@
-# Y901 0.14 开发路线图（进行中）
+# Y901 0.14 开发路线图（已完成）
 
-> 状态：**发布候选，NON-RELEASE**。起点为 `0.13.1` 已发布后的 `main`（`717fddd`），
-> 该起点工作树干净；最终 docs-only CI `48088888703` 重跑后 11/11 全绿。
-> 当前 0.14 工作树有大量未提交改动，工作区版本已统一为 `0.14.0`，尚未上传
-> crates.io、未创建 tag。
+> 状态：**已于 2026-12-14 随 `v0.14.0` 发布**。12/12 crate 已上传
+> crates.io，tag 提交 CI、Safari/macOS artifact、docs.rs 与独立 consumer
+> 均已回验。发布说明见 [RELEASE_NOTES_v0.14.0.md](RELEASE_NOTES_v0.14.0.md)。
 > 本文定义范围与验收；各里程碑状态只记录已经落盘的实现和证据，未完成验收不勾选。
 > 主题：**Developer Experience & Production Hardening**
 > （开发者体验与生产加固）

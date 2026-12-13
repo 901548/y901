@@ -1,0 +1,18 @@
+﻿# Y901 v0.14.0 docs.rs verification
+# captured=2026-12-14T07:54:33+08:00
+# HEAD=9ef3b9528c35417315309ca578ce1795d5b26350
+# WORKTREE_DIRTY=4
+
+PASS y901-core 0.14.0 docs HTTP=200 bytes=12740 builds=All builds succeeded
+PASS y901-ui 0.14.0 docs HTTP=200 bytes=60198 builds=All builds succeeded
+PASS y901-render 0.14.0 docs HTTP=200 bytes=21960 builds=All builds succeeded
+PASS y901-a11y 0.14.0 docs HTTP=200 bytes=18707 builds=All builds succeeded
+PASS y901-widgets 0.14.0 docs HTTP=200 bytes=92438 builds=All builds succeeded
+PASS y901-runtime 0.14.0 docs HTTP=200 bytes=69888 builds=All builds succeeded
+PASS y901-extras 0.14.0 docs HTTP=200 bytes=14699 builds=All builds succeeded
+PASS y901-backend-win32 0.14.0 docs HTTP=200 bytes=14001 builds=All builds succeeded
+PASS y901-backend-x11 0.14.0 docs HTTP=200 bytes=80375 builds=All builds succeeded
+PASS y901-backend-web 0.14.0 docs HTTP=200 bytes=20862 builds=All builds succeeded
+PASS y901-shell 0.14.0 docs HTTP=200 bytes=16338 builds=All builds succeeded
+PASS y901 0.14.0 docs HTTP=200 bytes=18390 builds=All builds succeeded
+SUMMARY: 12/12 docs.rs pages succeeded

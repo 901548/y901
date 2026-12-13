@@ -1,8 +1,9 @@
-# Y901 0.14.0 发布执行计划（RC → GA）
+# Y901 0.14.0 发布执行计划（已完成）
 
-> 状态：规划稿，2026-12-13。当前版本为 `0.14.0` 发布候选，仍是
-> **NON-RELEASE**。本文件只定义从当前候选到可发布完整版本的执行顺序与验收
-> 标准，不把候选写成已发布结论。
+> 状态：**已于 2026-12-14 执行完成**。`v0.14.0` tag、crates.io 12/12、
+> docs.rs 12/12、独立 consumer 与 GitHub Release 均已回验；物理多显示器、
+> Narrator/Orca/VoiceOver 与真实 macOS 人工检查仍按
+> [ACCEPTANCE.md](ACCEPTANCE.md) 记为 **NOT RUN**。
 >
 > 相关文档：[PLAN_0.14.0.md](PLAN_0.14.0.md)、
 > [ACCEPTANCE.md](ACCEPTANCE.md)、[CRATES_IO.md](CRATES_IO.md)、

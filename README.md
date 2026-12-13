@@ -15,10 +15,10 @@ support is one use case, not the framework's identity or default dependency surf
 > [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 > [Roadmap](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) ·
 > [0.14 plan](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) ·
-> [0.13 → 0.14 migration (in progress)](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
+> [0.13 → 0.14 migration](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
 > [0.13 plan (archive)](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) ·
 > [0.13 migration](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
-> [v0.14.0 notes (release-ready)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
+> [v0.14.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
 > [v0.13.1 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
 > [v0.12.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md) ·
@@ -39,9 +39,10 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 
 ## Install
 
-> v0.13.1 is the latest published release on crates.io (2026-12-08).
-> 0.14.0 is release-ready but not yet uploaded; the snippet below is the
-> intended registry usage once publishing is authorized.
+> v0.14.0 is the current published release on crates.io (2026-12-14).
+> The 0.14.0 package metadata was frozen before upload, so its embedded
+> crates.io README still names 0.13.1 as latest; a patch release will refresh
+> that immutable crate-page snapshot.
 
 ```toml
 [dependencies]
@@ -249,14 +250,14 @@ It is also the maintained home for terminal support; there is no separate
 - [docs/QUICKSTART.md](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) — install, first window, next steps
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) — support tiers and out-of-scope platforms
 - [docs/ROADMAP.md](https://github.com/901548/y901/blob/main/docs/ROADMAP.md) — historical roadmap (2026-11-21); current work is in PLAN_0.14.0.md
-- [docs/PLAN_0.14.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) — active 0.14 plan: developer tools, real-device validation, Web release gate
+- [docs/PLAN_0.14.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) — completed 0.14 plan: developer tools, real-device validation, Web release gate
 - [docs/PLAN_0.13.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) — completed 0.13 plan (archive)
 - [docs/COMPONENT_CATALOG.md](https://github.com/901548/y901/blob/main/docs/COMPONENT_CATALOG.md) — widget catalog, examples and feature matrix
 - [docs/TEXT_PIPELINE.md](https://github.com/901548/y901/blob/main/docs/TEXT_PIPELINE.md) — line-box contract, shaping, caching, cluster mapping and cross-backend rules
 - [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md) — app patterns: timers, status bars, accordions and invalidation
-- [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) — 0.13 → 0.14 migration (development tree, unreleased)
+- [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) — 0.13 → 0.14 migration
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) — 0.12 → 0.13 migration
-- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) — 0.14.0 release-ready notes
+- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) — 0.14.0 release notes
 - [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) — 0.13.1 metadata hotfix notes
 - [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) — 0.13.0 release notes
 - [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)

@@ -1,0 +1,19 @@
+﻿# Y901 v0.14.0 tag CI verification
+# captured=2026-12-14T07:57:50+08:00
+run=49120936385 workflow=CI event=push status=completed conclusion=success
+headSha=9ef3b9528c35417315309ca578ce1795d5b26350
+url=https://github.com/901548/y901/actions/runs/49120936385
+
+wasm release bundles (web-build + independent budget): completed/success
+accessibility bridge (AccessKit mapping + platform adapters) (windows-latest, windows-uia): completed/success
+accessibility bridge (AccessKit mapping + platform adapters) (ubuntu-latest, unix-atspi): completed/success
+cargo package (12 crates, no publish): completed/success
+Windows framework gate (fmt / clippy / lib tests / wasm / audit): completed/success
+text shaping (rustybuzz + bidi + clusters): completed/success
+cargo-deny (advisories / licenses / bans / sources): completed/success
+semver guard (breaking `!` commits require minor/major bump): completed/success
+web ARIA mirror (wasm32 + a11y feature): completed/success
+Linux Xvfb (X11 backend + cross-platform crates): completed/success
+cargo-semver-checks (public API vs latest tag): completed/success
+
+RESULT: PASS
