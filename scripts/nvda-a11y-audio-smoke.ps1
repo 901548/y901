@@ -304,7 +304,13 @@ try {
         Note "slider-after-right=$sliderAfter"
     }
 
-    $number = Find-ByTypeAndName $window '重试次数' ([System.Windows.Automation.ControlType]::Edit)
+    # 0.14 split NumberInput out of text_input; AccessKit now exports a
+    # SpinButton, which UIA exposes as ControlType.Spinner. Keep the Edit
+    # fallback so the acceptance script still works against 0.13.x.
+    $number = Find-ByTypeAndName $window '重试次数' ([System.Windows.Automation.ControlType]::Spinner)
+    if ($null -eq $number) {
+        $number = Find-ByTypeAndName $window '重试次数' ([System.Windows.Automation.ControlType]::Edit)
+    }
     Focus-Wait $number 'number-input'
     if ($number) {
         $range = $number.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
@@ -466,7 +472,7 @@ $expectedTabs = @(
     '启用同步|CheckBox',
     '启用同步|Button',
     '音量|Slider',
-    '重试次数|Edit',
+    '重试次数|Spinner',
     '备注|Edit',
     '优先级|ComboBox',
     '告警统计|Table',
