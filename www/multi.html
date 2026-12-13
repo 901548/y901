@@ -94,8 +94,6 @@
       await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=gpu-scene-20261203' });
       y901_start_on('canvas-left', 'left');
       y901_start_on('canvas-right', 'right');
-      window.y901Multi.ready = true;
-      document.title = 'Y901 multi ready';
 
       try {
         const response = await fetch('./fonts/default.ttf?v=multi-20261201');
@@ -112,6 +110,8 @@
       } catch (error) {
         console.warn('[y901] multi font loading skipped:', error);
       }
+      window.y901Multi.ready = true;
+      document.title = 'Y901 multi ready';
     } catch (error) {
       window.y901Multi.startupError = String(
         error && (error.message || error)

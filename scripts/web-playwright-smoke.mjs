@@ -309,6 +309,22 @@ async function waitForTree(page, predicate, label, instanceId = null) {
   );
 }
 
+async function waitForStableNode(page, nodeId, instanceId = null, settleMs = 2000) {
+  const deadline = Date.now() + settleMs;
+  let previousRect = '';
+  let latest = null;
+  while (Date.now() < deadline) {
+    latest = await readTree(page, instanceId);
+    const node = latest ? findNode(latest, nodeId) : null;
+    const rect = node?.rect ? JSON.stringify(node.rect) : '';
+    if (rect && rect === previousRect) return latest;
+    previousRect = rect;
+    await sleep(50);
+  }
+  if (latest) return latest;
+  throw new Error(`stable ${nodeId} layout timeout`);
+}
+
 async function readTextInput(page, instanceId, id) {
   const raw = await page.evaluate(
     ({ runtimeId, nodeId }) => {
@@ -575,6 +591,7 @@ async function clickTreeInput(
   instanceId = null,
   edgeInset = 4
 ) {
+  tree = await waitForStableNode(page, nodeId, instanceId);
   const node = findNode(tree, nodeId);
   assert(node?.rect, `${nodeId}: missing UI rect`);
   const box = await page.locator(`#${canvasId}`).boundingBox();
