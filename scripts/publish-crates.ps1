@@ -19,7 +19,13 @@ param(
     [switch]$SkipSleep,
     [int]$SleepSeconds = 45,
     [string]$Only = '',
-    [string]$Proxy = ''
+    [string]$Proxy = '',
+    # Safari/macOS 证据必须绑定明确的 GitHub run 身份；发布脚本内部会再次跑
+    # readiness，因此这些值必须显式转发，不能只依赖调用者自己的 readiness。
+    [string]$ExpectedRunId = $env:GITHUB_RUN_ID,
+    [string]$ExpectedRunAttempt = $env:GITHUB_RUN_ATTEMPT,
+    # tag 指向 B 后，最近 tag 就是 B 自己；semver 必须显式以上一版为基线。
+    [string]$BaselineTag = ''
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -121,6 +127,10 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') {
     Write-Host "[publish] FAIL: workspace version 非稳定 SemVer：$version"
     exit 1
 }
+if ($Only -and $order -notcontains $Only) {
+    Write-Host "[publish] FAIL: -Only '$Only' 不在发布顺序中"
+    exit 1
+}
 Write-Host "[publish] workspace version = $version；模式 = $(if ($DryRun) { 'DRY-RUN' } else { '真发' })"
 if ($Proxy) {
     $env:HTTPS_PROXY = $Proxy
@@ -157,7 +167,20 @@ if (-not $SkipChecks -and -not $DryRun) {
     & powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-version-consistency.ps1')
     if ($LASTEXITCODE -ne 0) { Write-Host '[publish] FAIL: 版本不一致'; exit 1 }
     Write-Host '[publish] 运行严格 release readiness（含在线 gate、打包、依赖策略、tag/HEAD 与证据检查）…'
-    & powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-release-readiness.ps1') -Online -RequireReady -PrePublish
+    $readinessArgs = @(
+        '-NoProfile', '-File', (Join-Path $PSScriptRoot 'check-release-readiness.ps1'),
+        '-Online', '-RequireReady', '-PrePublish'
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedRunId)) {
+        $readinessArgs += @('-ExpectedRunId', $ExpectedRunId)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedRunAttempt)) {
+        $readinessArgs += @('-ExpectedRunAttempt', $ExpectedRunAttempt)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($BaselineTag)) {
+        $readinessArgs += @('-BaselineTag', $BaselineTag)
+    }
+    & powershell @readinessArgs
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[publish] FAIL: release readiness 未通过（exit $LASTEXITCODE），拒绝发布"
         exit 1
@@ -180,7 +203,7 @@ foreach ($c in $order) {
     }
     Write-Host ""
     Write-Host "=== $c v$version（当前已发布: $(if ($published.MaxVersion) { $published.MaxVersion } else { '<无>' })）==="
-    $cargoArgs = @('publish', '-p', $c)
+    $cargoArgs = @('publish', '--locked', '-p', $c)
     if ($DryRun) { $cargoArgs += '--dry-run' }
     $out = & cargo @cargoArgs 2>&1 | Out-String
     $code = $LASTEXITCODE

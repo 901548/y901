@@ -30,7 +30,7 @@ param(
 
     [string[]]$Arguments = @(),
 
-    [string]$WorkingDirectory = (Split-Path -Parent $PSScriptRoot),
+    [string]$WorkingDirectory = '',
 
     [string]$Name = 'run',
 
@@ -51,6 +51,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if (-not $WorkingDirectory) {
+    $WorkingDirectory = $root
+}
 $WorkingDirectory = [System.IO.Path]::GetFullPath($WorkingDirectory)
 if (-not $LogDirectory) {
     $LogDirectory = Join-Path $root 'target\hidden-runs'
@@ -414,22 +417,46 @@ public static class Y901HiddenDesktopWin32
 $desktopName = if ($Desktop -eq 'Hidden') { "Y901-$safeName-$PID-$stamp" } else { $null }
 $timeoutMs = if ($TimeoutSec -gt 0) { $TimeoutSec * 1000 } else { 0 }
 
+# Windows PowerShell 5.1 与 PowerShell 7 共用 `powershell.exe` 时，父进程的
+# PSModulePath 里可能含有 v7 模块目录。直接 CreateProcess 继承后，5.1 会优先
+# 尝试加载不兼容的 `Microsoft.PowerShell.Utility`，结果连 `Get-FileHash` 这类
+# 内置 cmdlet 都"不存在"（普通 pwsh 启动子进程时会自行清洗该变量）。
+# 隐藏桌面路径绕过这层清洗，因此这里显式给 5.1 子进程标准模块目录。
+$savedPsModulePath = $env:PSModulePath
+$restorePsModulePath = $false
+if ([System.IO.Path]::GetFileName($resolved) -ieq 'powershell.exe') {
+    $documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
+    $windowsPowerShellModules = @(
+        (Join-Path $documents 'WindowsPowerShell\Modules'),
+        (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'),
+        (Join-Path $env:SystemRoot 'system32\WindowsPowerShell\v1.0\Modules')
+    ) | Where-Object { Test-Path -LiteralPath $_ }
+    $env:PSModulePath = $windowsPowerShellModules -join ';'
+    $restorePsModulePath = $true
+}
+
 try {
-    $result = [Y901HiddenDesktopWin32]::Run(
-        $desktopName,
-        $resolved,
-        $commandLine,
-        $WorkingDirectory,
-        $stdout,
-        $stderr,
-        $Priority,
-        $timeoutMs)
-} catch {
-    $message = $_.Exception.ToString()
-    [System.IO.File]::WriteAllText($stderr, $message, [System.Text.UTF8Encoding]::new($false))
-    Write-Host "[hidden] FAIL: $message"
-    Write-Host "[hidden] stderr=$stderr"
-    exit 1
+    try {
+        $result = [Y901HiddenDesktopWin32]::Run(
+            $desktopName,
+            $resolved,
+            $commandLine,
+            $WorkingDirectory,
+            $stdout,
+            $stderr,
+            $Priority,
+            $timeoutMs)
+    } catch {
+        $message = $_.Exception.ToString()
+        [System.IO.File]::WriteAllText($stderr, $message, [System.Text.UTF8Encoding]::new($false))
+        Write-Host "[hidden] FAIL: $message"
+        Write-Host "[hidden] stderr=$stderr"
+        exit 1
+    }
+} finally {
+    if ($restorePsModulePath) {
+        $env:PSModulePath = $savedPsModulePath
+    }
 }
 
 if ($result.TimedOut) {

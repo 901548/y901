@@ -66,12 +66,16 @@ jobs:
       - name: perf-gate.ps1（默认 9 项基准，强制阈值 + JSON；无 GPU 时显式 SKIP）
         shell: pwsh
         run: |
+          # Tee-Object opens the log path before perf-gate.ps1 runs. On a clean
+          # checkout target/ does not exist yet, so create it explicitly.
+          New-Item -ItemType Directory -Force target | Out-Null
           ./scripts/perf-gate.ps1 -SkipGpu *>&1 | Tee-Object -FilePath target/perf-gate.log
           $code = $LASTEXITCODE
           if ($code -eq 0) { exit 0 }
           if ($code -eq 2 -and (Test-Path target/perf-gate-summary.json)) {
             $summary = Get-Content target/perf-gate-summary.json -Raw | ConvertFrom-Json
-            if ($summary.skipped -gt 0 -and $summary.dependencyErrors -eq $summary.skipped) {
+            $nonGpuSkips = @($summary.results | Where-Object { $_.skipped -and $_.skipKind -ne 'GPU' }).Count
+            if ($summary.skipped -gt 0 -and $summary.dependencyErrors -eq $summary.skipped -and $nonGpuSkips -eq 0) {
               Write-Host "::notice::perf-gate: 仅 GPU SKIP（$($summary.skipped) 项）；CI 判定成功但不可发布"
               exit 0
             }

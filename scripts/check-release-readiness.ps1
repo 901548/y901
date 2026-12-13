@@ -1618,8 +1618,10 @@ if ($nvdaAudioLogs.Count -gt 0) {
 # 本机 target 或下载后的 artifact 目录，并用独立 checker 复核 commit 绑定、
 # 数值 Safari 版本、macOS 平台、ARIA/canvas/焦点与 PNG CRC/尺寸/哈希。
 $safariEvidenceDirs = @(
-    (Join-Path $root 'target\web-safari'),
+    # Prefer the downloaded CI artifact. target\web-safari is also used by
+    # local smoke runs and can contain a stale result with the wrong HEAD.
     (Join-Path $root 'target\safari-web-evidence'),
+    (Join-Path $root 'target\web-safari'),
     (Join-Path $root 'docs\evidence\cross-platform\safari-web-evidence')
 )
 $safariEvidenceDir = $safariEvidenceDirs |

@@ -156,7 +156,8 @@ function Get-PerfGateStatsOutcome {
         [bool]$HasMeasurementJson,
         [bool]$HasSkipMarker,
         [bool]$Dependency,
-        [bool]$AllowGpuSkip = $false
+        [bool]$AllowGpuSkip = $false,
+        [string]$SkipKind = ''
     )
 
     $testOutcome = Get-PerfGateCargoTestOutcome `
@@ -168,13 +169,19 @@ function Get-PerfGateStatsOutcome {
     }
     if (-not $HasMeasurementJson) {
         if ($HasSkipMarker) {
-            if (-not $AllowGpuSkip) {
+            if (-not $AllowGpuSkip -or $SkipKind -ne 'GPU') {
+                $reason = if ($SkipKind -eq 'ENV') {
+                    'tests produced no measurement JSON and wrote SKIP[ENV]; -SkipGpu cannot accept environment skips'
+                } else {
+                    'tests produced no measurement JSON and wrote an unclassified SKIP marker; pass -SkipGpu only for a SKIP[GPU] marker'
+                }
                 return [pscustomobject]@{
                     Status   = 'fail'
                     Code     = 1
                     Dependency = $false
                     Skipped  = $false
-                    Reason   = 'tests produced no measurement JSON and wrote a SKIP marker; pass -SkipGpu on a GPU-less CI runner'
+                    SkipKind = $SkipKind
+                    Reason   = $reason
                     TestStats = $testOutcome.TestStats
                 }
             }
@@ -183,6 +190,7 @@ function Get-PerfGateStatsOutcome {
                 Code     = 2
                 Dependency = $true
                 Skipped  = $true
+                SkipKind = 'GPU'
                 Reason   = 'tests passed but produced no measurement JSON (GPU SKIP allowed by -SkipGpu)'
                 TestStats = $testOutcome.TestStats
             }
@@ -336,12 +344,19 @@ function Invoke-PerfGateSelfTest {
     if ($statsSkipDenied.Status -ne 'fail' -or $statsSkipDenied.Code -ne 1) {
         throw 'self-test: skipped stats without -SkipGpu was not rejected'
     }
-    $statsSkip = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $true -Dependency $false -AllowGpuSkip $true
+    $statsSkip = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $true -Dependency $false -AllowGpuSkip $true -SkipKind 'GPU'
     if ($statsSkip.Status -ne 'skip') {
         throw 'self-test: skipped stats with -SkipGpu was not classified as skip'
     }
     if (-not $statsSkip.Skipped) {
         throw 'self-test: allowed GPU skip was not marked as skipped'
+    }
+    if ($statsSkip.SkipKind -ne 'GPU') {
+        throw 'self-test: allowed GPU skip lost its skip kind'
+    }
+    $envSkipDenied = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $false -HasSkipMarker $true -Dependency $false -AllowGpuSkip $true -SkipKind 'ENV'
+    if ($envSkipDenied.Status -ne 'fail' -or $envSkipDenied.Code -ne 1) {
+        throw 'self-test: SKIP[ENV] was accepted by -SkipGpu'
     }
     $statsJson = Get-PerfGateStatsOutcome -CargoExitCode 0 -Output $perfPassOutput -HasMeasurementJson $true -HasSkipMarker $false -Dependency $false
     if ($statsJson.Status -ne 'pass') {
@@ -563,6 +578,13 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
     $skip = @(($out -split "`n") | Where-Object { $_ -match 'SKIP\[(GPU|ENV)\]:' })
     $hasJson = ($json.Count -gt 0)
     $hasSkip = ($skip.Count -gt 0)
+    $skipKind = if (@($skip | Where-Object { $_ -match 'SKIP\[ENV\]:' }).Count -gt 0) {
+        'ENV'
+    } elseif (@($skip | Where-Object { $_ -match 'SKIP\[GPU\]:' }).Count -gt 0) {
+        'GPU'
+    } else {
+        ''
+    }
     $metrics = @()
     if (-not $hasJson) {
         Write-Host "  （没有 JSON 行：本机可能没有可用设备，或用例按约定留痕跳过）"
@@ -589,7 +611,8 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
         -HasMeasurementJson $hasJson `
         -HasSkipMarker $hasSkip `
         -Dependency $dependency `
-        -AllowGpuSkip ([bool]$SkipGpu)
+        -AllowGpuSkip ([bool]$SkipGpu) `
+        -SkipKind $skipKind
     $metrics += "cargo_code=$code measurement_json=$hasJson skip_marker=$hasSkip"
     $metrics += "test_passed=$($statsOutcome.TestStats.Passed) test_failed=$($statsOutcome.TestStats.Failed) test_targets=$($statsOutcome.TestStats.Targets)"
     if ($statsOutcome.Reason) { $metrics += "contract=$($statsOutcome.Reason)" }
@@ -600,6 +623,7 @@ function Invoke-Stats([string]$name, [string]$package, [string]$test, [string]$e
         Dependency = $statsOutcome.Dependency
         Status     = $statsOutcome.Status
         Skipped    = [bool]$statsOutcome.Skipped
+        SkipKind   = [string]$statsOutcome.SkipKind
         StartedUtc = $started.ToString('o')
         DurationMs = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
         Metrics    = $metrics
@@ -937,6 +961,7 @@ if ($Only -in @('frame', 'frame1080p')) {
 Write-Host "=== 汇总 ==="
 $failed = @($results | Where-Object { $_.Code -ne 0 })
 $skipped = @($results | Where-Object { [bool]$_.Skipped }).Count
+$gpuSkipped = @($results | Where-Object { [bool]$_.Skipped -and [string]$_.SkipKind -eq 'GPU' }).Count
 $dependencyErrors = @($results | Where-Object { $_.Dependency }).Count
 foreach ($r in $results) {
     # 依赖/网络导致的失败标成 ERROR，不冒充"性能退化"
@@ -977,6 +1002,7 @@ $summary = [ordered]@{
             code       = $_.Code
             dependency = $_.Dependency
             skipped    = [bool]$_.Skipped
+            skipKind   = [string]$_.SkipKind
             startedUtc = $_.StartedUtc
             durationMs = $_.DurationMs
             metrics    = @($_.Metrics)
@@ -992,7 +1018,7 @@ Write-Host "JSON: $jsonPathFull"
 
 Pop-Location
 if ($exitCode -ne 0) {
-    if ($exitCode -eq 2 -and $skipped -gt 0 -and $dependencyErrors -eq $skipped) {
+    if ($exitCode -eq 2 -and $skipped -gt 0 -and $gpuSkipped -eq $skipped -and $dependencyErrors -eq $skipped) {
         Write-Host "PERF GATE NOT RELEASABLE (SKIP GPU: $skipped)"
         exit 2
     }
