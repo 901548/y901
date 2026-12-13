@@ -1,18 +1,18 @@
 # NVDA 2026.2 实机音频验收（真实语音事件 + 扬声器回环）
 # 工具：scripts/nvda-a11y-audio-smoke.ps1
 # 目标：target/device-evidence/a11y_demo.exe（--features a11y；与测试构建字节一致）
-# 时间：2026-12-13 21:56:45
+# 时间：2026-12-13 22:16:04
 
 ## 来源
-HEAD=2ca4a3a876d65a92bb7588b2a016927b971fbe24
-WORKTREE_DIRTY=4
+HEAD=c4bca858d72c1609c59b73c2610396c765772346
+WORKTREE_DIRTY=0
 SCRIPT_SHA256=A0B65031A387A506CB75FB7F10124F20661284BE83AC07BB8C16A6E843176A18
 NVDA_SHA256=D239FD2BE81FC7D97F62616A6ACDFB08010B92DE6DF65CA314E19F2D8C03C8B0
-DEMO_SHA256=904CF395B3BF3BF61E5CEE97F50DF4AEEC89AC1DD50FC9C0B4DB038A6731FFDA
+DEMO_SHA256=2D102525F966B89F457B0783F8DD1BBDC743A120CAAAC733B34E764BEE541C9D
 SCRIPT_PATH=F:\Y901\scripts\nvda-a11y-audio-smoke.ps1
 NVDA_PATH=C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\nvda.exe
 DEMO_PATH=F:\Y901\target\device-evidence\a11y_demo.exe
-generated_at=2026-12-13T21:56:45.1080790+08:00
+generated_at=2026-12-13T22:16:04.1883643+08:00
 
 ## 环境
 NVDA=C:\Users\Lenovo\AppData\Local\NVDA-portable-20261201\nvda.exe
@@ -105,35 +105,34 @@ samplerate=48000
 seconds=118.0
 frames=5664000
 channels=2
-peak=0.9719868898391724
-rms=0.04594828453633271
+peak=0.9730233550071716
+rms=0.04593242009426343
 non_silent=True
 wav=F:\Y901\target\device-evidence\nvda-a11y-audio-smoke.wav
-sha256=CC048F9125790045E9BA02F8387BB9A30D486F27AC1A95279F6E059191FDEB93
+sha256=4736C01709229FC7C4CFBA627DC8B85E4491C5AD420D9C421AC8B34E004FE087
 
 ## ASR
 model=large-v3-turbo device=cuda compute_type=float16
 language=zh probability=1
 json=F:\Y901\target\device-evidence\nvda-a11y-audio-smoke-asr.json
 
-[0.00-43.71] Y901 无障碍验收窗口 保存） 按钮 已保存 1 次 启用同步 复选框 未选中 已选中 启用同步 切换按钮 ON 已按下 未按下 音量 滑块 0.50 0.75 0.76 重试次数 绚钮 42 43 44 备注 编辑框 可编辑文本
-[43.71-50.72] A 1 优先级组合矿情选择已告警统计表格
-[50.72-52.94] 设置数式图
-[52.94-55.67] 一级配置已展开
-[55.67-57.00] 网络一级
-[57.00-59.00] 保存
-[59.00-61.52] 启用同步复选矿已
-[61.52-63.30] 启用同步切换按钮
-[63.30-65.12] 音量滑快0.76
-[65.12-66.94] 重视次数旋钮40
-[66.94-68.30] 备注编辑矿可
-[68.30-70.62] 编辑优先级组合矿情选
-[70.62-72.08] 告警统计表格
-[72.08-74.06] 设置数式图
-[74.06-74.72] 网保存
-[74.72-76.31] Ctrl加S
-[76.31-77.24] 按钮
-[77.24-78.24] 好
+[0.00-43.77] Y901 无障碍验收窗口 保存） 按钮 已保存 1 次 启用同步 复选框 未选中 已选中 启用同步 切换按钮 ON 已按下 未按下 音量 滑块 0.50 0.75 0.76 重试次数 编钮 42 43 44 备注 编辑框 可编辑文本
+[43.77-50.70] A 1 优先级组合矿情选择已至告警统计表格
+[50.70-52.92] 设置数式图
+[52.92-55.66] 一级配置已展开
+[55.66-57.04] 网络一级
+[57.04-59.02] 保存
+[59.02-61.51] 启用同步复选矿已
+[61.51-63.31] 启用同步切换按钮
+[63.31-65.11] 音量滑快0.76
+[65.11-66.07] 重视次数
+[66.07-67.35] 旋钮40倍注
+[67.35-68.31] 编辑矿可
+[68.31-72.09] 编辑优先级组合矿情选告警统计表格
+[72.09-74.05] 设置数式图
+[74.05-74.69] 保存
+[74.69-76.30] Ctrl加S
+[76.30-77.21] 按钮
 
 ## 结果
 NVDA_AUDIO_SMOKE_OK
