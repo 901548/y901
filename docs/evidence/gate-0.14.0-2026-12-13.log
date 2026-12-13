@@ -82,7 +82,7 @@
 [gate-audit2] ok: skip summary: legacy marker rejected
 [gate-audit2] ok: skip marker: writable temp path
 [gate-audit2] ok: skip marker: probe cleaned up
-[gate] FAIL: skip marker is not writable: C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-0d5b4c7047264d9284a446156229cf94\blocker\skip.txt (使用“3”个参数调用“WriteAllText”时发生异常:“未能找到路径“C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-0d5b4c7047264d9284a446156229cf94\blocker\skip.txt.probe”的一部分。”)
+[gate] FAIL: skip marker is not writable: C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-bc027ff513d543e4ab75265a61a2e85f\blocker\skip.txt (使用“3”个参数调用“WriteAllText”时发生异常:“未能找到路径“C:\Users\Lenovo\AppData\Local\Temp\y901-gate-audit2-bc027ff513d543e4ab75265a61a2e85f\blocker\skip.txt.probe”的一部分。”)
 [gate-audit2] ok: skip marker: unwritable path is rejected
 [gate-audit2] ok: skip scan: repository crates have no unbookkept SKIP prints
 [gate-audit2] ok: Linux evidence: final OK accepted
@@ -432,11 +432,11 @@
 [gate] ok: workbench running=9 passed=9 ignored=0
 [gate] ok: workbench fmt / tests / clippy
 [gate] shaping feature check (Win32 all targets) ...
-cargo.exe :     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.31s
+cargo.exe :     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.32s
 所在位置 F:\Y901\scripts\gate.ps1:261 字符: 17
 + ... $checkOut = & cargo check -p y901-backend-win32 --features shaping -- ...
 +                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: (    Finished `d...get(s) in 0.31s:String) [], RemoteException
+    + CategoryInfo          : NotSpecified: (    Finished `d...get(s) in 0.32s:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
 
@@ -452,125 +452,125 @@ cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0
 
 running 222 tests
 test backend::d3d11::env_cache_tests::bench_env_lookup_vs_cached ... ignored, 寰熀鍑嗭細cargo test -p y901-backend-win32 --lib env_cache -- --ignored --nocapture
-test backend::clip_quad_tests::zero_size_is_dropped ... ok
-test backend::d3d11::gpu_timer_tests::gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges ... ok
 test backend::d3d11::gpu_timer_tests::gpu_ticks_convert_to_duration ... ok
+test backend::d3d11::gpu_timer_tests::gpu_ticks_reject_disjoint_zero_frequency_and_backwards_ranges ... ok
+test backend::d3d11::gpu_timer_tests::query_vtable_slots_match_d3d11_abi ... ok
+test backend::clip_quad_tests::zero_size_is_dropped ... ok
 test backend::d3d11::gpu_timer_tests::gpu_tick_math_does_not_overflow_u64 ... ok
 test backend::clip_quad_tests::outside_is_dropped ... ok
-test backend::d3d11::gpu_timer_tests::query_vtable_slots_match_d3d11_abi ... ok
-test backend::clip_quad_tests::partial_top_overflow_shrinks_and_remaps_uv ... ok
-test backend::clip_quad_tests::inside_is_unchanged ... ok
 test backend::d3d11::render_failure_tests::failed_stage_requests_a_full_redraw ... ok
+test backend::clip_quad_tests::partial_top_overflow_shrinks_and_remaps_uv ... ok
+test backend::d3d11::render_failure_tests::map_failure_is_an_explicit_error ... ok
 test backend::d3d11::render_failure_tests::resize_buffers_failure_preserves_original_hresult ... ok
+test backend::clip_quad_tests::inside_is_unchanged ... ok
 test backend::d3d11::env_cache_tests::cached_debug_flag_matches_a_fresh_read ... ok
 test backend::d3d11::env_cache_tests::cached_render_selftest_flags_match_fresh_reads ... ok
 test backend::d3d11::render_guard_tests::accepts_ready_atlas_with_nonzero_size ... ok
 test backend::d3d11::render_guard_tests::rejects_everything_at_once ... ok
 test backend::d3d11::render_guard_tests::rejects_unsynced_atlas ... ok
-test backend::d3d11::env_cache_tests::cached_gamma_matches_a_fresh_parse ... ok
 test backend::d3d11::render_guard_tests::rejects_zero_size ... ok
-test backend::d3d11::render_failure_tests::map_failure_is_an_explicit_error ... ok
-test backend::d3d11::render_guard_tests::rgba_atlas_subresource_uses_byte_pitches ... ok
+test backend::d3d11::env_cache_tests::cached_gamma_matches_a_fresh_parse ... ok
+test backend::batch_plan_tests::plan_preserves_gap_image_gap_order ... ok
 test backend::batch_plan_tests::plan_reuses_the_existing_allocation ... ok
 test backend::batch_plan_tests::plan_skips_zero_count_marks_and_handles_empty_frames ... ok
-test backend::batch_plan_tests::plan_preserves_gap_image_gap_order ... ok
+test backend::d3d11::render_guard_tests::rgba_atlas_subresource_uses_byte_pitches ... ok
 test backend::font::bearing_tests::dwrite_bottom_is_converted_to_y_up_bearing ... ok
 test backend::d3d11::gpu_timer_tests::query_polling_respects_a_shared_deadline ... ok
-test backend::font::cell_metrics_tests::invalid_font_size_is_clamped ... ok
-test backend::font::cell_metrics_tests::font_size_changes_cell_size ... ok
-test backend::font::cell_metrics_tests::default_font_still_16px ... ok
 test backend::d3d11::render_failure_tests::map_failure_preserves_device_lost_hresult ... ok
+test backend::font::cell_metrics_tests::default_font_still_16px ... ok
+test backend::font::cell_metrics_tests::font_size_changes_cell_size ... ok
+test backend::font::cell_metrics_tests::invalid_font_size_is_clamped ... ok
+test backend::atlas_contract_tests::full_rect_normalizes_to_reset_for_both_paths ... ok
+test backend::atlas_contract_tests::recording_backend_and_d3d_plan_see_the_same_delta ... ok
 test backend::font::font_probe::coverage_classifier_handles_present_substituted_and_missing ... ok
 test backend::d3d11::render_failure_tests::missing_gpu_state_fails_closed_and_preserves_dirty_work ... ok
 test backend::atlas_contract_tests::out_of_bounds_delta_is_rejected_by_backend_plan ... ok
 test backend::atlas_contract_tests::frame_atlas_size_mismatch_is_rejected ... ok
 test backend::d3d11::render_failure_tests::resize_failure_keeps_old_dimensions_and_requests_full_redraw ... ok
-test backend::d3d11::pipeline_capacity_tests::create_pipeline_initialises_the_capacity_with_the_buffer ... ok
-test backend::atlas_contract_tests::full_rect_normalizes_to_reset_for_both_paths ... ok
-test backend::atlas_contract_tests::recording_backend_and_d3d_plan_see_the_same_delta ... ok
-test backend::d3d11::gpu_timer_tests::gpu_timer_read_uses_one_deadline_and_does_not_busy_wait ... ok
-test backend::font::options_tests::default_font_is_nsimsun_16 ... ok
 test backend::d3d11::render_failure_tests::swapchain_resize_real_vtable_call_preserves_device_lost ... ok
-test backend::d3d11::render_failure_tests::context_map_discard_real_vtable_call_preserves_driver_hresult ... ok
-test backend::d3d11::device_object_lifetime_tests::rebuild_resets_every_device_owned_field ... ok
 test backend::d3d11::render_failure_tests::atlas_create_real_vtable_call_fails_without_publishing_partial_atlas ... ok
+test backend::d3d11::render_failure_tests::context_map_discard_real_vtable_call_preserves_driver_hresult ... ok
+test backend::d3d11::pipeline_capacity_tests::create_pipeline_initialises_the_capacity_with_the_buffer ... ok
+test backend::d3d11::gpu_timer_tests::gpu_timer_read_uses_one_deadline_and_does_not_busy_wait ... ok
 test backend::font::options_tests::defaults_are_none ... ok
 test backend::font::options_tests::font_config_changes_cell_size ... ok
-test backend::gfx_layout_tests::gfx_instance_layout_matches_d3d_instance ... ok
+test backend::font::options_tests::default_font_is_nsimsun_16 ... ok
 test backend::font::span_tests::span_matches_core_implementation ... ok
+test backend::gfx_layout_tests::gfx_instance_layout_matches_d3d_instance ... ok
 test backend::glyph_geometry_tests::cjk_offset_centers_glyph_in_two_cells ... ok
+test backend::d3d11::device_object_lifetime_tests::rebuild_resets_every_device_owned_field ... ok
 test backend::glyph_geometry_tests::clip_quad_fully_contained_is_identity ... ok
 test backend::glyph_geometry_tests::clip_quad_outside_is_none ... ok
-test backend::font::font_probe::coverage_reports_missing_instead_of_default_present ... ok
-test backend::glyph_geometry_tests::exact_2to1_has_zero_offset ... ok
-test backend::font::font_probe::negatively_cached_glyph_uses_single_cache_probe ... ok
-test backend::font::font_probe::font_probe ... ok
-test backend::font::font_probe::transient_rasterize_errors_are_not_negatively_cached ... ok
 test backend::glyph_geometry_tests::fractional_baseline_snaps_to_integer_top ... ok
-test backend::font::font_probe::cached_glyph_hit_uses_single_cache_probe ... ok
-test backend::font::font_probe::repeated_missing_glyph_is_negatively_cached_per_pixel_size ... ok
-test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ignored, 闇�瑕佺湡瀹炵獥鍙ｄ笌 D3D11 璁惧
-test backend::font::font_probe::scaled_glyph_cache_hit_skips_hash_probe ... ok
-test backend::font::font_probe::scaled_glyph_cache_is_cleared_when_glyphs_are_evicted ... ok
+test backend::glyph_geometry_tests::exact_2to1_has_zero_offset ... ok
 test backend::glyph_geometry_tests::glyph_top_uses_y_up_bottom_bearing ... ok
-test backend::font::font_probe::text_engine_glyph_at_scale_matches_glyph_at_size_without_mips ... ok
-test backend::glyph_geometry_tests::glyph_pos_snaps_to_pixel_grid ... ok
+test backend::rebuild_atlas_tests::rebuild_reuploads_atlas ... ignored, 闇�瑕佺湡瀹炵獥鍙ｄ笌 D3D11 璁惧
 test backend::glyph_geometry_tests::matches_soft_backend_baseline ... ok
 test backend::glyph_geometry_tests::oversized_advance_gets_negative_offset ... ok
+test backend::glyph_geometry_tests::glyph_pos_snaps_to_pixel_grid ... ok
 test backend::render_stats_tests::acc_accumulates_disjoint_intervals ... ok
-test backend::glyph_geometry_tests::clip_quad_partial_overlap_matches_reference ... ok
 test backend::render_stats_tests::acc_is_copy_and_default_is_empty ... ok
-test backend::glyph_geometry_tests::clip_quad_grid_matches_reference ... ok
 test backend::render_stats_tests::acc_not_seen_stays_unmeasured ... ok
 test backend::render_stats_tests::acc_zero_duration_is_written_as_zero ... ok
+test backend::glyph_geometry_tests::clip_quad_partial_overlap_matches_reference ... ok
 test backend::render_stats_tests::acc_zero_segment_inside_a_retry_does_not_lose_the_other_segment ... ok
+test backend::glyph_geometry_tests::clip_quad_grid_matches_reference ... ok
 test backend::render_stats_tests::flush_into_does_not_mask_a_successful_measurement_with_failure_reason ... ok
-test backend::font::font_probe::missing_glyph_negative_cache_is_bounded ... ok
+test backend::font::font_probe::coverage_reports_missing_instead_of_default_present ... ok
+test backend::font::font_probe::font_probe ... ok
 test backend::render_stats_tests::flush_into_writes_only_executed_stages_and_all_counters ... ok
 test backend::render_stats_tests::gpu_attempt_rollback_discards_rejected_timing ... ok
+test backend::font::font_probe::scaled_glyph_cache_is_cleared_when_glyphs_are_evicted ... ok
+test backend::font::font_probe::scaled_glyph_cache_hit_skips_hash_probe ... ok
+test backend::font::font_probe::cached_glyph_hit_uses_single_cache_probe ... ok
 test backend::render_stats_tests::gpu_attempt_rollback_preserves_non_gpu_accumulators ... ok
-test backend::shaped_text_tests::auto_fallback_is_visible_and_rejected_at_runtime ... ok
-test backend::render_stats_tests::gpu_attempt_rollback_retains_unavailable_on_retry_query_failure ... ok
+test backend::font::font_probe::negatively_cached_glyph_uses_single_cache_probe ... ok
+test backend::font::font_probe::transient_rasterize_errors_are_not_negatively_cached ... ok
+test backend::font::font_probe::repeated_missing_glyph_is_negatively_cached_per_pixel_size ... ok
+test backend::font::font_probe::text_engine_glyph_at_scale_matches_glyph_at_size_without_mips ... ok
 test backend::render_stats_tests::flush_into_explains_gpu_query_failure_instead_of_writing_zero ... ok
+test backend::render_stats_tests::gpu_attempt_rollback_retains_unavailable_on_retry_query_failure ... ok
 test backend::render_stats_tests::flush_into_never_writes_compositor ... ok
+test backend::font::font_probe::missing_glyph_negative_cache_is_bounded ... ok
+test backend::shaped_text_tests::auto_fallback_is_visible_and_rejected_at_runtime ... ok
 test ime::ime_form_tests::composition_uses_client_coords_candidate_uses_screen_coords ... ok
-test ime::ime_source_tests::end_composition_requests_redraw_with_empty_composition ... ok
 test backend::rebuild_source_tests::rebuild_calls_update_atlas ... ok
-test ime::ime_source_tests::focus_change_advances_epoch_without_rebinding_source ... ok
+test ime::ime_source_tests::end_composition_requests_redraw_with_empty_composition ... ok
 test ime::ime_source_tests::only_current_source_can_be_cleared ... ok
 test ime::ime_source_tests::source_rebind_is_monotonic_and_clears_composition ... ok
-test popup_surface::tests::mouse_activation_tracks_keyboard_focus ... ok
+test ime::ime_source_tests::focus_change_advances_epoch_without_rebinding_source ... ok
 test popup_surface::tests::mouse_activation_requires_registered_style_and_actual_focus ... ok
-test popup_surface::tests::owner_registry_is_token_scoped_and_old_unregister_is_a_noop ... ok
+test popup_surface::tests::mouse_activation_tracks_keyboard_focus ... ok
 test popup_surface::tests::popup_deactivation_ignores_only_same_owner_windows ... ok
-test backend::font::font_probe::soft_backend_surfaces_text_engine_missing_glyph_stats ... ok
-test popup_surface::tests::keyboard_focus_style_change_refreshes_nonclient_frame_first ... ok
+test popup_surface::tests::owner_registry_is_token_scoped_and_old_unregister_is_a_noop ... ok
 test popup_surface::tests::popup_set_rect_flags_keep_z_order_stable ... ok
 test runtime::double_click_window_tests::platform_milliseconds_are_validated_before_injection ... ok
+test popup_surface::tests::keyboard_focus_style_change_refreshes_nonclient_frame_first ... ok
 test runtime::session_exit_guard_tests::drop_without_finish_reports_failure_once ... ok
 test runtime::session_exit_guard_tests::finish_and_drop_call_on_exit_once ... ok
 test window::char_filter_tests::backspace_and_escape_do_not_double_fire ... ok
-test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
 test window::char_filter_tests::enter_key_does_not_double_fire ... ok
 test window::char_filter_tests::key_state_is_consumed_by_exactly_one_char ... ok
+test runtime::factory_order_tests::skipped_window_does_not_block_later_factories ... ok
 test window::char_filter_tests::mismatched_key_and_char_still_delivers ... ok
+test backend::font::font_probe::soft_backend_surfaces_text_engine_missing_glyph_stats ... ok
 test window::char_filter_tests::printable_char_still_fires ... ok
 test window::char_filter_tests::tab_key_does_not_double_fire ... ok
 test window::dirty_plan_tests::empty_region_returns_none ... ok
 test window::dirty_plan_tests::full_region_returns_none ... ok
-test window::dirty_plan_tests::too_many_dirty_rects_falls_back_to_full ... ok
 test window::dirty_plan_tests::exactly_at_limit_still_partial ... ok
+test window::dirty_plan_tests::too_many_dirty_rects_falls_back_to_full ... ok
 test window::dirty_stats_tests::area_sum_saturates_at_u64_max ... ok
 test window::dirty_stats_tests::d3d_plan_and_stats_consume_the_same_clamped_rects ... ok
+test backend::shaped_text_tests::shaped_px_does_not_rescale_already_physical_engine_px ... ok
 test window::dirty_stats_tests::d3d_plan_zero_viewport_and_full_path_are_consistent ... ok
+test backend::shaped_text_tests::ascii_does_not_enter_the_shaped_path ... ok
 test window::dirty_stats_tests::degenerate_rects_contribute_zero_area_but_still_count ... ok
 test window::dirty_stats_tests::empty_list_is_zero ... ok
 test window::dirty_stats_tests::extreme_rect_coordinates_do_not_overflow_i32 ... ok
-test backend::shaped_text_tests::shaped_px_does_not_rescale_already_physical_engine_px ... ok
-test backend::shaped_text_tests::ascii_does_not_enter_the_shaped_path ... ok
-test window::dirty_stats_tests::inverted_rect_does_not_underflow ... ok
 test window::dirty_stats_tests::full_frame_area_uses_u128_before_clamping ... ok
 test window::dirty_stats_tests::full_frame_counts_one_rect_and_whole_viewport ... ok
+test window::dirty_stats_tests::inverted_rect_does_not_underflow ... ok
 test window::dirty_stats_tests::rect_list_counts_each_rect_area_without_de_duplication ... ok
 test window::ime_focus_cycle_tests::dead_window_rejects_every_epoch_including_unversioned ... ok
 test window::ime_focus_cycle_tests::focus_cycle_is_needed_for_pending_text_or_active_composition ... ok
@@ -582,10 +582,10 @@ test window::key_filter_tests::only_duplicate_char_keys_are_mapped ... ok
 test window::key_filter_tests::printable_char_still_fires ... ok
 test window::key_filter_tests::tab_key_does_not_double_fire ... ok
 test window::lifecycle_lookup_tests::close_failure_preserves_lifecycle_and_table ... ok
-test window::lifecycle_lookup_tests::hwnd_reuse_requires_matching_lifecycle ... ok
 test window::lifecycle_lookup_tests::destroy_identity_mismatch_never_touches_reused_hwnd ... ok
-test window::lifecycle_lookup_tests::pending_cleanup_requires_matching_lifecycle ... ok
+test window::lifecycle_lookup_tests::hwnd_reuse_requires_matching_lifecycle ... ok
 test window::lifecycle_lookup_tests::wake_handle_rejects_reused_or_destroyed_window ... ok
+test window::lifecycle_lookup_tests::pending_cleanup_requires_matching_lifecycle ... ok
 test window::lifecycle_lookup_tests::missing_table_is_reported_without_raw_destroy ... ok
 test window::native_popup_adapter_tests::adapter_selects_a_multi_layer_native_suffix_bottom_to_top ... ok
 test window::native_popup_adapter_tests::adapter_selects_only_the_native_suffix ... ok
@@ -594,23 +594,24 @@ test window::native_popup_adapter_tests::focus_failure_retains_surface_identity_
 test window::native_popup_adapter_tests::geometry_generation_change_updates_rect_but_keeps_layer_identity ... ok
 test window::native_popup_adapter_tests::ime_ignores_anchor_when_owner_or_anchor_is_absent ... ok
 test window::native_popup_adapter_tests::ime_main_owner_targets_main_window_with_client_coords ... ok
-test window::native_popup_adapter_tests::ime_popup_waits_for_keyboard_focus ... ok
 test window::native_popup_adapter_tests::ime_popup_requires_matching_live_applied_and_focused_surface ... ok
-test window::native_popup_adapter_tests::ime_popup_waits_when_surface_is_missing_or_mismatched ... ok
-test window::native_popup_adapter_tests::modal_stack_uses_overlay_without_forcing_in_window_hosting ... ok
-test window::native_popup_adapter_tests::invalid_z_index_duplicate_id_or_owner_fails_closed ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_for_keyboard_focus ... ok
 test window::native_popup_adapter_tests::ime_popup_waits_when_applied_generation_or_id_is_stale ... ok
+test window::native_popup_adapter_tests::ime_popup_waits_when_surface_is_missing_or_mismatched ... ok
+test window::native_popup_adapter_tests::invalid_z_index_duplicate_id_or_owner_fails_closed ... ok
 test window::native_popup_adapter_tests::keyboard_and_pointer_only_track_the_exact_owner ... ok
+test window::native_popup_adapter_tests::modal_stack_uses_overlay_without_forcing_in_window_hosting ... ok
 test window::native_popup_adapter_tests::native_layer_selection_reads_the_stack_snapshot_only ... ok
-test window::native_popup_adapter_tests::stable_generation_reuses_the_same_plan ... ok
-test window::native_popup_adapter_tests::non_contiguous_native_suffix_fails_closed ... ok
-test window::native_popup_adapter_tests::stack_none_with_native_marker_fails_closed ... ok
 test window::native_popup_adapter_tests::native_marker_below_top_fails_closed ... ok
+test window::native_popup_adapter_tests::non_contiguous_native_suffix_fails_closed ... ok
+test window::native_popup_adapter_tests::stable_generation_reuses_the_same_plan ... ok
+test window::native_popup_adapter_tests::stack_none_with_native_marker_fails_closed ... ok
 test window::native_popup_adapter_tests::stack_none_without_native_markers_keeps_overlay ... ok
 test window::physical_font_size_tests::dpi_change_does_not_double_scale ... ok
-test window::physical_font_size_tests::scale_200_and_floor ... ok
 test window::physical_font_size_tests::scale_125_grows_size ... ok
+test window::physical_font_size_tests::scale_200_and_floor ... ok
 test window::physical_font_size_tests::scale_one_is_identity ... ok
+test window::present_sync_tests::full_width_and_non_contiguous_rects_keep_outside_sentinels ... ok
 test backend::shaped_text_tests::shaped_carets_cover_both_endpoints ... ok
 test backend::shaped_text_tests::latin_full_shaping_bypasses_needs_shaping_gate ... ok
 test backend::shaped_text_tests::shaped_layout_cache_uses_cluster_face_selector ... ok
@@ -618,7 +619,6 @@ test backend::shaped_text_tests::measure_text_width_equals_shaped_line_width ...
 test backend::shaped_text_tests::directional_shaped_cache_isolated_for_neutral_punctuation ... ok
 test backend::shaped_text_tests::shaped_cache_requires_exact_text_and_px ... ok
 test runtime::factory_order_tests::factory_turns_follow_window_index_order ... ok
-test backend::shaped_text_tests::platform_fallbacks_enable_complex_script_layout ... ok
 test window::present_sync_tests::soft_present_retry_backoff_is_finite_and_exponential ... ok
 test window::repaint_request_tests::repaint_request_is_one_shot ... ok
 test window::scale_from_dpi_tests::dpi_120_is_scale_125 ... ok
@@ -628,41 +628,41 @@ test window::scale_from_dpi_tests::dpi_zero_falls_back_to_one ... ok
 test window::show_window_dpi_tests::dip_client_size_uses_effective_scale ... ok
 test window::show_window_dpi_tests::same_dpi_outer_round_trips ... ok
 test window::show_window_dpi_tests::stale_system_dpi_outer_is_corrected_with_window_dpi ... ok
-test window::caption_tests::window_caption_uses_options_title ... ok
-test window::present_sync_tests::backend_render_clean_skip_and_pending_retry_outcomes_are_explicit ... ok
-test window::present_sync_tests::full_width_and_non_contiguous_rects_keep_outside_sentinels ... ok
-test window::present_sync_tests::gdi_blit_rejects_non_exact_frame_buffer_contract ... ok
+test backend::shaped_text_tests::platform_fallbacks_enable_complex_script_layout ... ok
 test window::soft_font_engine_tests::forced_soft_defaults_to_self_except_for_explicit_legacy ... ok
 test window::window_attribute_tests::dip_conversion_rounds_and_rejects_overflow ... ok
+test window::caption_tests::window_caption_uses_options_title ... ok
+test window::soft_font_engine_tests::forced_soft_builder_registers_platform_fallbacks_before_first_draw ... ok
+test window::present_sync_tests::backend_render_clean_skip_and_pending_retry_outcomes_are_explicit ... ok
+test window::present_sync_tests::gdi_blit_rejects_non_exact_frame_buffer_contract ... ok
 test window::present_sync_tests::half_frame_present_keeps_first_rect_and_full_retry_overwrites_it ... ok
 test window::present_sync_tests::partial_gdi_blit_uses_top_down_source_rows ... ok
-test window::soft_font_engine_tests::forced_soft_builder_registers_platform_fallbacks_before_first_draw ... ok
 test window::window_attribute_tests::max_size_caps_maximized_window_and_centers_it_in_work_area ... ok
+test window::window_attribute_tests::failed_fullscreen_exit_constraints_keep_fullscreen_state_and_retry ... ok
+test window::window_attribute_tests::minmax_hints_convert_client_limits_to_outer_tracking_sizes ... ok
+test window::window_attribute_tests::minmax_info_updates_only_configured_tracking_fields ... ok
 test window::apply_dpi_transaction_tests::failed_font_rebuild_rolls_back_scale_font_and_backend ... ok
 test popup_surface::tests::popup_drop_reclaims_window_and_owner_registry ... ok
-test popup_surface::tests::popup_nccreate_default_proc_applies_nonempty_title ... ok
-test window::window_attribute_tests::minmax_hints_convert_client_limits_to_outer_tracking_sizes ... ok
-test window::apply_dpi_transaction_tests::failed_pending_dpi_is_retained_and_retried_next_frame ... ok
-test window::window_attribute_tests::minmax_info_updates_only_configured_tracking_fields ... ok
 test window::window_attribute_tests::resizable_style_only_touches_thickframe_and_maximizebox ... ok
+test popup_surface::tests::popup_nccreate_default_proc_applies_nonempty_title ... ok
 test window::window_attribute_tests::startup_position_rebases_from_original_dip_on_final_dpi ... ok
 test window::window_attribute_tests::win32_movement_helpers_return_real_call_failures ... ok
+test window::apply_dpi_transaction_tests::failed_pending_dpi_is_retained_and_retried_next_frame ... ok
 test window::wndproc_sequence_tests::enter_key_produces_exactly_one_event ... ok
 test window::wndproc_sequence_tests::invalid_codepoint_is_dropped ... ok
 test window::wndproc_sequence_tests::invalid_wm_char_consumes_pending_key_state ... ok
-test window::wndproc_sequence_tests::printable_key_produces_keydown_and_char ... ok
 test window::wndproc_sequence_tests::surrogate_pair_combines_to_scalar_value ... ok
 test window::wndproc_sequence_tests::tab_key_produces_exactly_one_event ... ok
 test window::wndproc_sequence_tests::unrelated_message_yields_nothing ... ok
-test window::window_attribute_tests::failed_fullscreen_monitor_query_rolls_back_style_rect_and_state ... ok
+test window::wndproc_sequence_tests::printable_key_produces_keydown_and_char ... ok
 test window::window_attribute_tests::failed_fullscreen_platform_call_rolls_back_style_rect_and_state ... ok
+test window::window_attribute_tests::failed_fullscreen_monitor_query_rolls_back_style_rect_and_state ... ok
+test window::window_attribute_tests::minimized_zero_size_does_not_advance_viewport_or_pending_resize ... ok
 test window::window_attribute_tests::failed_runtime_update_rolls_back_platform_state_and_cache ... ok
 test window::window_attribute_tests::failed_size_application_rolls_back_style_position_and_cache ... ok
-test window::window_attribute_tests::minimized_zero_size_does_not_advance_viewport_or_pending_resize ... ok
-test window::window_attribute_tests::failed_fullscreen_exit_constraints_keep_fullscreen_state_and_retry ... ok
 test window::window_attribute_tests::refresh_client_viewport_uses_current_style_metrics ... ok
-test window::window_attribute_tests::runtime_constraint_expansion_is_published_before_resize ... ok
 test window::window_attribute_tests::real_window_applies_style_position_and_size_limits ... ok
+test window::window_attribute_tests::runtime_constraint_expansion_is_published_before_resize ... ok
 test window::window_attribute_tests::focus_restore_preserves_maximized_window_and_restores_minimized_one ... ok
 test window::present_sync_tests::render_passes_sync_1_to_present ... ok
 test window::device_rebuild_image_tests::image_survives_device_rebuild_with_same_texture_id ... ok
@@ -674,7 +674,7 @@ test window::present_sync_tests::soft_backend_partial_gdi_blit_matches_framebuff
 test window::present_sync_tests::soft_present_failure_is_retryable_and_retries_next_frame ... ok
 test window::present_sync_tests::soft_present_failures_become_fatal_at_the_explicit_threshold ... ok
 
-test result: ok. 220 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.04s
+test result: ok. 220 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.00s
 
 
 [gate] ok: y901-backend-win32 --lib (shaping) running=222 passed=220 ignored=2
@@ -686,25 +686,25 @@ cargo.exe :    Compiling y901-shell v0.14.0 (F:\Y901\crates\y901-shell)
     + CategoryInfo          : NotSpecified: (   Compiling y9...tes\y901-shell):String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.08s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.95s
      Running tests\text_m1_matrix.rs (target\debug\deps\text_m1_matrix-53d62da1e15aef21.exe)
 
 running 13 tests
-test emoji_input_backspace_and_clicks_stay_on_cluster_boundaries ... ok
-test text_area_pure_emoji_click_and_backspace_stay_on_shaped_clusters ... ok
-test emoji_without_zwj_or_variation_selector_still_enters_shaped_path ... ok
 test pure_emoji_label_render_produces_ink_without_visible_missing_glyphs ... ok
+test emoji_without_zwj_or_variation_selector_still_enters_shaped_path ... ok
+test text_area_pure_emoji_click_and_backspace_stay_on_shaped_clusters ... ok
 test zwj_emoji_label_and_area_wrap_without_splitting_clusters ... ok
-test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
+test emoji_input_backspace_and_clicks_stay_on_cluster_boundaries ... ok
 test text_area_thai_wraps_with_real_shaped_layout ... ok
 test thai_rich_text_measure_and_draw_agree_per_line ... ok
 test rich_text_mixed_cjk_emoji_latin_wraps_without_kinsoku_loss ... ok
+test rtl_arabic_with_cjk_label_measure_and_draw_agree ... ok
 test text_area_and_label_cjk_kinsoku_use_consistent_shaped_layout ... ok
 test mixed_bidi_cjk_label_wraps_without_kinsoku_or_cluster_loss ... ok
 test thai_label_wraps_on_real_shaped_widths ... ok
 test thai_and_cjk_mixed_text_inputs_use_shaped_carets_and_draw_width ... ok
 
-test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
 
 
 [gate] ok: text_m1_matrix running=13 passed=13 ignored=0
@@ -716,7 +716,7 @@ cargo.exe :    Compiling y901-shell v0.14.0 (F:\Y901\crates\y901-shell)
     + CategoryInfo          : NotSpecified: (   Compiling y9...tes\y901-shell):String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.98s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.04s
      Running tests\shaped_text_label.rs (target\debug\deps\shaped_text_label-c4f559c5a5741101.exe)
 
 running 2 tests
@@ -735,7 +735,7 @@ cargo.exe :    Compiling y901-shell v0.14.0 (F:\Y901\crates\y901-shell)
     + CategoryInfo          : NotSpecified: (   Compiling y9...tes\y901-shell):String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.99s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.01s
      Running tests\shaped_text_input.rs (target\debug\deps\shaped_text_input-32e30b9c19cfd7d3.exe)
 
 running 1 test
@@ -753,13 +753,13 @@ cargo.exe :    Compiling y901-shell v0.14.0 (F:\Y901\crates\y901-shell)
     + CategoryInfo          : NotSpecified: (   Compiling y9...tes\y901-shell):String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.95s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.96s
      Running tests\shaped_text_area.rs (target\debug\deps\shaped_text_area-5bbaf6627feba4ff.exe)
 
 running 1 test
 test rtl_text_area_click_uses_shaped_caret_positions ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
 
 [gate] ok: shaped_text_area running=1 passed=1 ignored=0
@@ -776,12 +776,12 @@ cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0
 running 9 tests
 test neutral_punctuation_explicit_rtl_has_isolated_cache_and_pixels ... ok
 test shaped_rich_text_rtl_punctuation_span_measures_and_draws_as_rtl ... ok
-test shaped_rich_text_mixed_bidi_style_spans_follow_visual_order ... ok
 test shaped_text_input_home_end_follow_visual_edges_in_rtl ... ok
-test shaped_text_input_same_frame_edit_then_click_render_uses_authoritative_layout ... ok
+test shaped_rich_text_mixed_bidi_style_spans_follow_visual_order ... ok
 test shaped_rich_text_pure_rtl_style_spans_draw_right_to_left ... ok
-test shaped_text_input_shift_selection_in_rtl_run_uses_visual_min_max ... ok
+test shaped_text_input_same_frame_edit_then_click_render_uses_authoritative_layout ... ok
 test shaped_text_input_mixed_bidi_caret_roundtrip_and_clicks ... ok
+test shaped_text_input_shift_selection_in_rtl_run_uses_visual_min_max ... ok
 test shaped_text_area_home_end_and_vertical_use_visual_edges ... ok
 
 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
@@ -789,11 +789,11 @@ test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 [gate] ok: shaped_bidi_controls running=9 passed=9 ignored=0
 [gate] shaping Win32 forced-soft fallback (first frame) ...
-cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
 所在位置 F:\Y901\scripts\gate.ps1:306 字符: 16
 + ...  $softOut = & cargo test -p y901-backend-win32 --features shaping --t ...
 +                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.17s:String) [], RemoteException
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.18s:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
      Running tests\forced_soft_fallback.rs (target\debug\deps\forced_soft_fallback-8779df15c7e6b360.exe)
@@ -801,16 +801,16 @@ cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0
 running 1 test
 test forced_soft_font_chain_is_ready_on_first_frame ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
 
 
 [gate] ok: forced_soft_fallback running=1 passed=1 ignored=0
 [gate] shaping Win32 D3D pixel probe (shaped_d3d) ...
-cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
 所在位置 F:\Y901\scripts\gate.ps1:329 字符: 19
 + ...   $d3dOut = & cargo test -p y901-backend-win32 --features shaping --t ...
 +                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.18s:String) [], RemoteException
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.17s:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
      Running tests\shaped_d3d.rs (target\debug\deps\shaped_d3d-d99c2bc87e7d79aa.exe)
@@ -818,7 +818,7 @@ cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0
 running 1 test
 test shaped_complex_text_has_pixels_and_matches_shaped_width ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
 
 
 [gate] ok: shaped_d3d running=1 passed=1 ignored=0
@@ -874,9 +874,9 @@ WORKBENCH_WEB_RESULT={"mode":"workbench-release","profile":"release","title":"Y9
 
 Size      Renderer Runs p50 ms p95 ms p99 ms max ms Long frames Long ppm Slowest stage
 ----      -------- ---- ------ ------ ------ ------ ----------- -------- -------------
-800x600   2d          3 0.00   1.80   2.30   2.90   0           0        mixed        
-800x600   webgl       3 0.00   0.20   0.30   0.40   0           0        command_gen  
-1920x1080 2d          3 0.00   3.60   4.10   5.90   0           0        pixel_copy   
+800x600   2d          3 0.00   1.60   2.10   2.60   0           0        pixel_copy   
+800x600   webgl       3 0.00   0.20   0.30   0.40   0           0        mixed        
+1920x1080 2d          3 0.00   3.50   4.00   4.80   0           0        pixel_copy   
 1920x1080 webgl       3 0.00   0.20   0.30   0.50   0           0        mixed        
 
 
@@ -919,11 +919,11 @@ Size      Renderer GPU frames Atlas uploads
 [a11y-smoke] running: C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact native_popup_a11y_independent_root_and_action_roundtrip
 [a11y-smoke] PASS: native_popup_a11y_independent_root_and_action_roundtrip (0s)
 [a11y-smoke] running: C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact native_popup_a11y_mount_failure_keeps_native_surface
-[a11y-smoke] PASS: native_popup_a11y_mount_failure_keeps_native_surface (0s)
+[a11y-smoke] PASS: native_popup_a11y_mount_failure_keeps_native_surface (1s)
 [a11y-smoke] running: C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact native_popup_a11y_bounds_are_surface_local
-[a11y-smoke] PASS: native_popup_a11y_bounds_are_surface_local (0s)
+[a11y-smoke] PASS: native_popup_a11y_bounds_are_surface_local (1s)
 [a11y-smoke] running: C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact native_popup_three_layers_z_order_focus_ime_and_incremental_close
-[a11y-smoke] PASS: native_popup_three_layers_z_order_focus_ime_and_incremental_close (0s)
+[a11y-smoke] PASS: native_popup_three_layers_z_order_focus_ime_and_incremental_close (1s)
 [a11y-smoke] running: C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact native_popup_keyboard_focus_and_ime_route_to_owner
 [a11y-smoke] PASS: native_popup_keyboard_focus_and_ime_route_to_owner (0s)
 [a11y-smoke] running: C:\Users\Lenovo\.cargo\bin\cargo.exe test -p y901-backend-win32 --features a11y --test native_popup_win32 -- --ignored --nocapture --test-threads=1 --exact native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready
