@@ -26,8 +26,8 @@ bundle_budget_webgl=1245184
 # Workbench 是独立 Cargo 工程（自带 Cargo.lock）和应用层代码，不能混进
 # www/pkg* 的默认应用预算。2026-12-09 在 rustc 1.92.0 下实测
 # examples/workbench/web/pkg-release/y901_workbench_bg.wasm = 1,413,367 B
-# 2026-12-10 当前构建复测：
-# examples/workbench/web/pkg-release/y901_workbench_bg.wasm = 1,405,074 B
+# 2026-12-13 当前构建复测（workbench-web-build.ps1 默认 opt-level=z）：
+# examples/workbench/web/pkg-release/y901_workbench_bg.wasm = 1,405,540 B
 # （release + a11y，bindgen 去掉 name/producers 段）。预算 1,835,008 B，
 # 保留 429,934 B（约 23.4%）headroom。
 bundle_budget_workbench=1835008

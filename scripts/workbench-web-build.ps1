@@ -25,6 +25,14 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+# Browser bundles compete on download size, not native release throughput.
+# Match scripts/web-build.ps1 so the independent Workbench project does not
+# silently regress to Cargo's native release optimization level. An explicit
+# caller override still wins.
+if ([string]::IsNullOrWhiteSpace($env:CARGO_PROFILE_RELEASE_OPT_LEVEL)) {
+    $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 'z'
+}
+
 $workbenchRoot = Join-Path $root 'examples\workbench'
 $manifest = Join-Path $workbenchRoot 'Cargo.toml'
 $lockPath = Join-Path $workbenchRoot 'Cargo.lock'

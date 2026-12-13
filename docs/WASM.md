@@ -658,10 +658,10 @@ Text 2.0 的 shaping 验收包用
   四个包均通过独立预算检查；WebGL 相比 `opt-level=3` 的 1,309,731 B
   回收 244,541 B，回到 `webgl` 预算内。
   `scripts/workbench-web-build.ps1` 使用 Workbench 自己的 `Cargo.lock`、
-  release + `a11y` 和相同的 name/producers strip，再调用
+  release + `a11y`、相同的 `opt-level=z` 默认和 name/producers strip，再调用
   `check-wasm-budgets.ps1 -RequiredBundle workbench`。2026-12-09 初次实测
-  1,413,367 B；本轮收紧 devtools probe/export 隔离后为
-  **1,405,074 / 1,835,008 B**。`gate.ps1 -ReleaseEvidence` 会执行该检查；
+  1,413,367 B；2026-12-13 收紧 devtools probe/export 隔离并统一
+  `opt-level=z` 后为 **1,405,540 / 1,835,008 B**。`gate.ps1 -ReleaseEvidence` 会执行该检查；
   默认框架 CI 的 `wasm-shaping-bundle` 只构建并复核四个主 bundle，不包含
   Workbench。`check-wasm-budgets.ps1 -SelfTest`
   覆盖解析、已知 artifact 与零/负/超限/精确边界，gate 每次都跑这一步。
