@@ -4,7 +4,7 @@
 [0.14 开发计划](https://github.com/901548/y901/blob/main/docs/PLAN_0.14.0.md) ·
 [0.13 → 0.14 迁移说明（开发中）](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
 [0.12 → 0.13 迁移说明](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
-[v0.14.0 发布说明（候选）](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
+[v0.14.0 发布说明（发布就绪）](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
 [v0.13.1 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 [历史 ROADMAP](https://github.com/901548/y901/blob/main/docs/ROADMAP.md)
 
@@ -16,8 +16,8 @@ feature 则用 `ProportionalEngine` 产出经 shaping、bidi 重排的行盒。�
 
 ## 安装：只需要一个 crate
 
-> v0.13.1 是当前 crates.io 上已发布版本（2026-12-08）；0.14.0 正在发布准备中，
-> 下面片段对应即将发布的 registry 用法。
+> v0.13.1 是当前 crates.io 上已发布版本（2026-12-08）；0.14.0 已发布就绪但
+> 尚未上传，下面片段对应获授权发布后的 registry 用法。
 
 ```toml
 [dependencies]
@@ -257,7 +257,7 @@ powershell -File scripts/gate.ps1          # 完整门禁（发布前必跑）
 - [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md)：定时任务、状态栏、折叠分组与应用状态更新
 - [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md)：0.13 → 0.14 迁移说明（开发工作树，未发布）
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md)：0.12 → 0.13 迁移说明
-- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md)：0.14.0 发布说明（候选）
+- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md)：0.14.0 发布说明（发布就绪）
 - [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md)：0.13.1 元数据热修说明
 - [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md)：0.13.0 发布说明
 - [docs/PLAN_0.12.0.md](https://github.com/901548/y901/blob/main/docs/PLAN_0.12.0.md)：已完成的 0.12 开发计划（复杂文本 / 原生弹层 / 开发者工具 / 性能）

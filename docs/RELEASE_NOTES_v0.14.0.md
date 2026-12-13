@@ -1,9 +1,10 @@
-# Y901 v0.14.0 发布说明（候选）
+# Y901 v0.14.0 发布说明（发布就绪）
 
-> **状态：发布候选，尚未上传 crates.io，tag 未创建。** 工作区版本已统一为
-> `0.14.0`，MSRV 保持 Rust `1.92`。本文记录本版内容与当前证据边界；发布
-> 是否完成以 [STATUS.md](STATUS.md)、[ACCEPTANCE.md](ACCEPTANCE.md) 和
-> [CRATES_IO.md](CRATES_IO.md) 为准。候选阶段不得把脏工作树证据写成发布结论。
+> **状态：发布就绪，尚未上传 crates.io。** 工作区版本已统一为 `0.14.0`，
+> MSRV 保持 Rust `1.92`。本版代码与证据已冻结，`v0.14.0` annotated tag 指向
+> 最终证据提交；Safari/macOS 由该 tag 提交的 GitHub Actions artifact 取证。
+> crates.io 上最新已发布版本仍是 `0.13.1`，发布是否完成以
+> [CRATES_IO.md](CRATES_IO.md) 为准。本文不把“可发布”写成“已发布”。
 
 0.14 的主题是 **Developer Experience & Production Hardening**。本版没有扩大
 平台承诺：Windows/D3D11 仍是 Tier 1，Linux/X11 仍是 Tier 2，浏览器仍是
@@ -294,33 +295,43 @@ Tier 3。重点是让开发者能解释程序行为，把真实设备与 Web 验
   自定义控件应改用 `TextLayoutEngine` 行盒而不是“字符数 × 单元格宽”，
   第三方后端应覆盖新钩子才能进入比例路径。
 
-## 当前证据边界
+## 发布门禁状态（2026-12-13）
 
-0.14 候选已经通过 Windows 默认全量测试、Linux 16 步、Xvfb + Openbox、
-Win32/UIA、真实 Chrome Web smoke、Workbench release smoke、fmt/clippy、
-在线与离线 `cargo deny` 以及 `cargo semver-checks`。干净候选树的计数与
-真机证据已经归档；以下项目在创建 tag 前仍需按发布顺序完成，本文不把
-候选写成已发布结论：
+代码与证据已在干净树冻结。以下为本机实际运行结果；最终 `v0.14.0` 提交的
+CI 会在同一棵代码树上再跑一遍：
 
-2026-12-12 最新干净候选树 Windows 复验快照（比例文本管线与 bidi 回归后）：
-**2713 passed / 0 failed / 101 ignored / 271 targets**，`--include-ignored`
-**2814 passed**；Linux 干净候选树复验为 **2631 passed / 0 failed /
-48 ignored / 271 targets**（`HEAD=7bc7b73`、`WORKTREE_DIRTY=0`），
-`scripts/linux-verify.sh` **16/16 步 `EXIT_0`**；`gate.ps1 -WebSmoke -Online`
-返回 **`GATE OK`**，真实 Chrome 严格 smoke 末行 **`WEB SMOKE: PASS`**
-（真实 GPU WebGL2）；inventory 为 **233 binaries / 2804 tests**，
-`perf-gate.ps1 -Offline` **9/9 PASS**
-（[summary](evidence/performance/perf-gate-summary-2026-12-11-0.14.json)、
-[log](evidence/performance/perf-gate-2026-12-11-0.14.log)）。
+- Windows 默认全量测试 **2797 passed / 0 failed / 101 ignored / 271 targets**，
+  `--include-ignored` **2898 passed**，inventory **233 binaries / 2888 tests**；
+  `numbers.txt` 绑定 `HEAD=fb274a7`、`WORKTREE_DIRTY=0`，后续到 tag 的提交仅改
+  `docs/` 与 README（仓库证据脚本会做 code-equivalence 校验）。
+- Linux（Xvfb + llvmpipe）**2715 passed / 0 failed / 48 ignored / 271 targets**，
+  `scripts/linux-verify.sh` **16/16 步 `EXIT_0`**、`SKIP_COUNT=0`、
+  `LINUX VERIFY: OK`；`linux-numbers.txt` 绑定 `HEAD=640e74a0`、
+  `WORKTREE_DIRTY=0`。
+- 严格门禁 `gate.ps1 -Online -WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence`
+  输出 **`GATE OK`**，无 GPU skip；真实 Chrome 严格 smoke 末行
+  **`WEB SMOKE: PASS`**，Workbench release smoke、Win32 UIA **9/9** 与
+  enforced Web perf（2D + WebGL2，`overall: PASS (enforce=True)`）全部通过，
+  `cargo deny` 报 **0 vulnerabilities**。
+- Firefox **159.0** 与 WebKit **27.2** MiniBrowser 跨浏览器矩阵均
+  `releasePass=true`、`skips=[]`；WebKit 是 Windows MiniBrowser，不冒充
+  Safari/macOS。产物 bundle 哈希
+  `d14ddfbfc627bebcfdf214949ad26c790b48654227f5ef95085ac8edf002a1e3`。
+- Win32 微软拼音真机 **`WIN32_IME_SMOKE_OK`**：10 项 provenance checks、
+  候选窗 PID/TID 绑定、切焦清空、提交、候选跟随、Ctrl+A 与 Backspace 全过；
+  结果 JSON、日志与两张 PNG 已归档，HEAD 与脚本/可执行文件哈希均可复验。
+- NVDA **2026.2** 扬声器回环 + ASR **`NVDA_AUDIO_SMOKE_OK`**：WAV 非静音，
+  `large-v3-turbo`（CUDA）转录包含 Y901 的按钮、复选框、开关、滑块、
+  数值框、表格与快捷键播报；WAV/脚本/NVDA/demo 哈希已绑定。
+- `check-packaging.ps1 -Online` **12/12** crate 可打包；
+  `cargo semver-checks check-release --workspace --baseline-rev v0.13.1`
+  exit 0，输出 `no semver update required`。
 
-- 最终文档提交的 CI 与 Safari/macOS artifact 重跑；
-- 严格 `check-release-readiness.ps1 -Online -RequireReady -PrePublish`；
-- `check-packaging.ps1 -Online`、独立 consumer 与发布性能门禁；
-- annotated `v0.14.0` tag、crates.io 12/12 上传与 GitHub Release。
+Safari/macOS 的发布证据只能来自 tag 提交上的 GitHub Actions
+`Safari Web` artifact；本机不把 Windows WebKit 结果写成 Safari PASS。
+物理多显示器、Narrator/Orca/VoiceOver、真实 macOS 人工检查与 docs.rs
+发布后检查为 **NOT RUN**，不计入本版已通过项。
 
-Windows 严格 gate、NVDA 音频/ASR、Win32 微软拼音 provenance、Linux
-`WORKTREE_DIRTY=0` 的 16/16 与 Safari artifact 校验已经归档；物理多显示器、
-完整桌面 WM 与 docs.rs 发布后检查仍是 0.14 的已知验收边界。
-
-发布完成后，本文件的状态段、证据表与 [STATUS.md](STATUS.md) 必须一起更新；
-不得只改版本号或只改本文件就宣布发布。
+`v0.14.0` 尚未上传 crates.io；最新已发布版本仍是 `0.13.1`。发布完成后，
+本文件、[STATUS.md](STATUS.md)、[ACCEPTANCE.md](ACCEPTANCE.md) 与
+[CRATES_IO.md](CRATES_IO.md) 必须一起更新。

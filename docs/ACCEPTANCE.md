@@ -1,13 +1,30 @@
 # Y901 框架验收凭证
 
-本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows/Linux/Web 最新快照更新于 2026-12-12：
-0.14 干净候选树（`HEAD=8f064ce`，`WORKTREE_DIRTY=0`）默认测试
-**2797 passed / 0 failed / 101 ignored / 271 targets**；包含 ignored 的完整运行
-**2898 passed / 0 failed**，inventory **233 binaries / 2888 tests**；`numbers.txt` 绑定<!-- counts-exempt -->
-`HEAD=8f064ce` / `WORKTREE_DIRTY=0`。<!-- counts-exempt -->
-唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见 [test-baseline.txt](evidence/test-baseline.txt)。
-Linux 当前工作树（干净候选树，0.14，`HEAD=b64cb5c`，`WORKTREE_DIRTY=0`，2026-12-13 Xvfb + llvmpipe 直接全量 workspace 测试）为 **2715 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 passed / 2 ignored**；`scripts/linux-verify.sh` 本轮 **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，`SKIP_COUNT=0`。真实 Chrome 严格 Web smoke 末行 **`WEB SMOKE: PASS`**（真实 GPU WebGL2）；证据见 [linux-numbers.txt](evidence/linux-numbers.txt)、[linux-verify-2026-12-13.log](evidence/cross-platform/linux-verify-2026-12-13.log)、[web-smoke-2026-12-11.log](evidence/cross-platform/web-smoke-2026-12-11.log)。
-M3 干净树 `894507f` 的 2204/44/269 是历史快照。<!-- counts-exempt -->
+本验收矩阵汇总的是带日期的运行记录，不表示每次提交均重新执行。Windows/Linux/Web
+最新发布就绪快照更新于 2026-12-13；代码与证据在干净树上冻结，到 annotated tag
+的后续提交仅改 `docs/` 与 README：
+
+- Windows 干净证据树（`numbers.txt` 绑定 `HEAD=fb274a7`、`WORKTREE_DIRTY=0`）
+  默认测试 **2797 passed / 0 failed / 101 ignored / 271 targets**，包含 ignored 的
+  完整运行 **2898 passed / 0 failed**，inventory **233 binaries / 2888 tests**。<!-- counts-exempt -->
+- Linux 当前工作树（干净证据树，0.14，`HEAD=640e74a0`，`WORKTREE_DIRTY=0`，Xvfb + llvmpipe 全量 workspace 测试）为 **2715 passed / 0 failed / 48 ignored / 271 targets**，`real_window` **76 passed / 2 ignored**；`scripts/linux-verify.sh` **16/16 步 `EXIT_0` / `LINUX VERIFY: OK`**，`SKIP_COUNT=0`。
+- 严格门禁 `gate.ps1 -Online -WebSmoke -WebPerf -A11ySmoke -ReleaseEvidence`
+  输出 **`GATE OK`**，无 GPU skip；真实 Chrome 严格 Web smoke 末行
+  **`WEB SMOKE: PASS`**（真实 GPU WebGL2），Workbench release smoke、Win32 UIA
+  **9/9**、enforced Web perf（2D + WebGL2）与 `cargo deny` **0 vulnerabilities**
+  全部通过。
+- Firefox **159.0** 与 WebKit **27.2** MiniBrowser 跨浏览器矩阵均
+  `releasePass=true`、`skips=[]`；WebKit 不是 Safari/macOS。
+- Win32 微软拼音 **`WIN32_IME_SMOKE_OK`**（10 项 checks、候选窗绑定、切焦清空、
+  提交、候选跟随、Ctrl+A、Backspace）；NVDA 2026.2 扬声器回环 + ASR
+  **`NVDA_AUDIO_SMOKE_OK`**（WAV 非静音，脚本/NVDA/demo/WAV 哈希绑定）。
+- Safari/macOS 只认 tag 提交上的 GitHub Actions `Safari Web` artifact；本机
+  Windows WebKit 结果不冒充 Safari。物理多显示器、Narrator/Orca/VoiceOver、
+  真实 macOS 人工检查与 docs.rs 发布后检查为 **NOT RUN**。
+
+唯一计数数据源为 [numbers.txt](evidence/numbers.txt)，baseline 见
+[test-baseline.txt](evidence/test-baseline.txt)。M3 干净树 `894507f` 的
+2204/44/269 是历史快照。<!-- counts-exempt -->
 
 2026-12-10 的 X11/Web 修复追加复验（同一脏工作树，当时 **173** 个脏条目；该项为
 历史记录，`numbers.txt` 已由 2026-12-11 快照重写）：真实 `xvfb-run` 下 X11 全量
@@ -283,6 +300,7 @@ Linux 2026-12-04 当轮证据：[`linux-verify-number-input-wheel-combo-events-2
 | 0.13.0 收尾打包预检（2026-12-08，干净树 `HEAD=eab29f5`） | [x] 通过 | `check-packaging.ps1` 按依赖顺序验证 **12/12** crate 均可打包；未上传 crates.io。证据 [打包预检](evidence/packaging-0.13-release-2026-12-08.log)。 |
 | 0.13.0 收尾 API 兼容性（2026-12-08，干净树 `HEAD=4c556de`） | [x] 通过 | `cargo semver-checks check-release --workspace --baseline-rev v0.12.0` exit 0；**196 checks / 196 pass / 57 skip**，输出 `no semver update required`。证据 [semver-checks](evidence/semver-checks-v0.12.0-2026-12-08-0.13-release.log)。 |
 | 0.13.0 收尾依赖策略（2026-12-08，干净树 `HEAD=4c556de`） | [x] 在线模式通过 | GitHub 443 当时不可达；通过 git `url.insteadOf` 把规范 RustSec URL 映射到本地 `cargo-audit` 缓存（commit `c12b32d`，2026-12-08 09:22 +0100），`cargo deny check` 输出 `advisories ok, bans ok, licenses ok, sources ok`。未伪造或跳过 advisory 数据。证据 [cargo-deny 在线镜像](evidence/cargo-deny-online-mirror-2026-12-08-0.13-release.log)。 |
+| 0.14 发布就绪证据（2026-12-13，干净树） | [x] 本机通过 | Windows **2797 / 0 failed / 101 ignored / 271 targets**（include-ignored **2898**，inventory **233 / 2888**，`numbers.txt` HEAD `fb274a7`）；Linux **2715 / 0 failed / 48 ignored / 271 targets**（16/16 `EXIT_0`、`SKIP_COUNT=0`，HEAD `640e74a0`）；严格门禁 **`GATE OK`**、无 GPU skip，真实 Chrome Web smoke、Workbench release smoke、UIA 9/9、enforced Web perf 与 audit 0 vulnerabilities 全过；Firefox 159.0 + WebKit 27.2 均 `releasePass=true`；Microsoft Pinyin `WIN32_IME_SMOKE_OK`、NVDA `NVDA_AUDIO_SMOKE_OK`。证据 [numbers](evidence/numbers.txt)、[Linux](evidence/cross-platform/linux-verify-2026-12-13.log)、[gate](evidence/gate-0.14.0-2026-12-13.log)、[跨浏览器](evidence/cross-platform/web-cross-browser-2026-12-13.log)、[IME](evidence/cross-platform/win32-ime-result-2026-12-13.json)、[NVDA](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-13.log)。Safari 只认 tag 提交的 CI artifact，本机不冒充 macOS PASS。<!-- counts-exempt --> |
 | 0.14 自动 Web 矩阵（2026-12-09，工作树） | [x] NON-RELEASE | Chrome **158.0.8127.91**（系统 channel）、Firefox **159.0**、WebKit **27.2** MiniBrowser 均真实启动 **9 阶段、0 FAIL、`skips=[]`**，矩阵 `releasePass=true`；composition 由 DOM `CompositionEvent` 合成验证，`fullscreen.no-gesture` 在用户激活失效后验证。WebKit 不是 Safari/macOS，synthetic composition 不是真实 OS IME；真实 IME、Safari、物理 GPU 与手工验收行仍未完成，因此 M2 仍为 NON-RELEASE。证据 [跨浏览器日志](evidence/cross-platform/web-cross-browser-2026-12-09.log)。 |
 | 0.14 下游 consumer（2026-12-10，工作树） | [x] NON-RELEASE | 独立 path consumer 的 5 项检查通过；首次实跑抓到 `WindowRequest::Update` 缺少内部 `token`，修复 `scripts/check-consumer.ps1` 后重跑通过。`check-packaging.ps1 -Online` 12/12 可打包；CI packaging job 已接入 local path consumer，尚无 CI 实跑证据。工作树为脏树，不能作为发布证据。 |
 | 0.14 打包构建隔离（2026-12-10，工作树） | [x] NON-RELEASE | `check-packaging.ps1` 将 `cargo package` 验证构建固定到独立 `target\pkg-check\target`，并在 finally 中恢复调用方 `CARGO_TARGET_DIR`；12/12 打包通过后根 `target\debug\deps` 的无哈希 rlib 时间戳与 SHA-256 未变，`cargo test -p y901 --example hello --no-run` 恢复通过。静态 CI 守卫已锁定该隔离契约。 |

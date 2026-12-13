@@ -18,7 +18,7 @@ support is one use case, not the framework's identity or default dependency surf
 > [0.13 → 0.14 migration (in progress)](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) ·
 > [0.13 plan (archive)](https://github.com/901548/y901/blob/main/docs/PLAN_0.13.0.md) ·
 > [0.13 migration](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) ·
-> [v0.14.0 notes (release candidate)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
+> [v0.14.0 notes (release-ready)](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) ·
 > [v0.13.1 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) ·
 > [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
 > [v0.12.0 notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.12.0.md) ·
@@ -40,8 +40,8 @@ and MIT-SHM/PutImage CPU presentation otherwise. The browser backend is a **demo
 ## Install
 
 > v0.13.1 is the latest published release on crates.io (2026-12-08).
-> 0.14.0 is in release preparation; the snippet below is the registry usage
-> for the pending release.
+> 0.14.0 is release-ready but not yet uploaded; the snippet below is the
+> intended registry usage once publishing is authorized.
 
 ```toml
 [dependencies]
@@ -256,7 +256,7 @@ It is also the maintained home for terminal support; there is no separate
 - [docs/COOKBOOK.md](https://github.com/901548/y901/blob/main/docs/COOKBOOK.md) — app patterns: timers, status bars, accordions and invalidation
 - [docs/MIGRATION_0.14.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.14.md) — 0.13 → 0.14 migration (development tree, unreleased)
 - [docs/MIGRATION_0.13.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.13.md) — 0.12 → 0.13 migration
-- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) — 0.14.0 release candidate notes
+- [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md) — 0.14.0 release-ready notes
 - [docs/RELEASE_NOTES_v0.13.1.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.1.md) — 0.13.1 metadata hotfix notes
 - [docs/RELEASE_NOTES_v0.13.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.13.0.md) — 0.13.0 release notes
 - [docs/A11Y_ACCEPTANCE.md](https://github.com/901548/y901/blob/main/docs/A11Y_ACCEPTANCE.md) — 10-minute screen-reader acceptance checklist (needs a human)

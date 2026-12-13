@@ -1,5 +1,30 @@
 # 交接文档（HANDOFF）
 
+> **0.14 发布就绪（2026-12-13，干净树）**：代码与证据已冻结，annotated tag
+> `v0.14.0` 将指向最终文档提交；crates.io 尚未上传，最新已发布版本仍是
+> `0.13.1`。Windows 默认全量 **2797 passed / 0 failed / 101 ignored /
+> 271 targets**，include-ignored **2898**，inventory **233 binaries /
+> 2888 tests**，`numbers.txt` 绑定 `HEAD=fb274a7` / `WORKTREE_DIRTY=0`。
+> Linux（Xvfb + llvmpipe）**2715 passed / 0 failed / 48 ignored / 271
+> targets**，`scripts/linux-verify.sh` **16/16 步 `EXIT_0`**、
+> `SKIP_COUNT=0`，`linux-numbers.txt` 绑定 `HEAD=640e74a0`。
+> 严格门禁 `gate.ps1 -Online -WebSmoke -WebPerf -A11ySmoke
+> -ReleaseEvidence` 输出 **`GATE OK`**、无 GPU skip；真实 Chrome
+> **`WEB SMOKE: PASS`**、Workbench release smoke、Win32 UIA **9/9**、
+> enforced Web perf `overall: PASS (enforce=True)`、audit **0
+> vulnerabilities**。Firefox 159.0 与 WebKit 27.2 跨浏览器矩阵均
+> `releasePass=true`、`skips=[]`；Microsoft Pinyin
+> **`WIN32_IME_SMOKE_OK`**、NVDA 2026.2 回环 + ASR
+> **`NVDA_AUDIO_SMOKE_OK`**；packaging **12/12**、semver-checks 对
+> `v0.13.1` exit 0。证据：[gate](evidence/gate-0.14.0-2026-12-13.log)、
+> [跨浏览器](evidence/cross-platform/web-cross-browser-2026-12-13.log)、
+> [IME](evidence/cross-platform/win32-ime-result-2026-12-13.json)、
+> [NVDA](evidence/cross-platform/a11y-nvda-audio-windows-2026-12-13.log)、
+> [Linux](evidence/cross-platform/linux-verify-2026-12-13.log)、
+> [numbers](evidence/numbers.txt)。剩余外部门禁是 tag 提交的 CI 与
+> Safari artifact；物理多显示器、Narrator/Orca/VoiceOver、真实 macOS
+> 人工检查为 **NOT RUN**。<!-- counts-exempt -->
+>
 > **ContextMenu Web 弹层关系（2026-12-13，同一候选工作树，NON-RELEASE）**：
 > `ContextMenu` 在菜单项非空时固定暴露 `Semantics::has_popup=Menu`，映射为
 > `aria-haspopup="menu"` / AccessKit `hasPopup`。它通过 `Menu::watch_open`
