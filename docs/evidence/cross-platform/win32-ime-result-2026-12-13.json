@@ -1,14 +1,14 @@
 {
   "mode": "win32-ime-acceptance",
-  "timestampUtc": "2026-12-13T12:32:27.0136589Z",
+  "timestampUtc": "2026-12-13T12:49:23.5222395Z",
   "provenance": {
-    "head": "b8ca11e5e5922f227a3cb90b2649e6dbbdc1ce82",
+    "head": "41facf401ed5f91463d45f29980f285b1dd35bfe",
     "worktreeDirty": 0,
     "scriptSha256": "9D3C2833323B2199513BD29EE90738CF4F2B0412DB55D94B088246E26F3419B4",
-    "executableSha256": "1EF0C8144946D52B7D9F4190734EE83BED99755511F7DC2DA850686DCA2B61B8",
+    "executableSha256": "DC59E7AA316F8AC8CB1F271920173FBD5903C708EB857835D86B9137377075D2",
     "scriptPath": "F:\\Y901\\scripts\\win32-ime-acceptance.ps1",
     "executablePath": "F:\\Y901\\target\\debug\\examples\\ime_acceptance.exe",
-    "generatedAtUtc": "2026-12-13T12:32:27.0156582Z"
+    "generatedAtUtc": "2026-12-13T12:49:23.5242459Z"
   },
   "os": "Windows 10 Home China 25H2 build 26200.9711",
   "sessionId": 1,
@@ -52,12 +52,12 @@
   },
   "candidate": {
     "className": "SoPY_Comp",
-    "processId": 37992,
+    "processId": 50996,
     "processName": "ime_acceptance",
-    "threadId": 21992,
+    "threadId": 54344,
     "ownerHwnd": 0,
-    "targetProcessId": 37992,
-    "targetThreadId": 21992,
+    "targetProcessId": 50996,
+    "targetThreadId": 54344,
     "boundToTarget": true,
     "initial": {
       "left": 94,
@@ -76,19 +76,19 @@
   "screenshots": {
     "preedit": {
       "path": "F:\\Y901\\docs\\evidence\\cross-platform\\win32-ime-preedit-2026-12-13.png",
-      "bytes": 33175,
+      "bytes": 33371,
       "width": 718,
       "height": 397,
-      "sha256": "000A041495761BACA76C42FC555D8A465DC0BEBC6C944F7F1667239E4AA4A633"
+      "sha256": "37B8C70045BDBD89600F9E53811F57BE9C4347125EA67946709E1FFF98D75D03"
     },
-    "preeditBytes": 33175,
+    "preeditBytes": 33371,
     "committed": {
       "path": "F:\\Y901\\docs\\evidence\\cross-platform\\win32-ime-committed-2026-12-13.png",
-      "bytes": 28097,
+      "bytes": 28298,
       "width": 718,
       "height": 372,
-      "sha256": "EE9A89F40E21170D97DA70EAAA5A9CC342E4424B6F1449541103104F11B9870A"
+      "sha256": "C524FA1CEA9E796A275B883AE903459B0375916C364F553B9228391A5E54D3FF"
     },
-    "committedBytes": 28097
+    "committedBytes": 28298
   }
 }
