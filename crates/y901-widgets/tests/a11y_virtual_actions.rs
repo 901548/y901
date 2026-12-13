@@ -64,6 +64,7 @@ fn list_row_click_selects_that_row() {
 
     let result = tree.dispatch_to("list#item2", &click());
     assert!(result.needs_relayout(), "虚拟行点击应改变选中并重排");
+    assert_eq!(tree.focus(), Some("list"), "读屏器点击虚拟行后焦点应归列表");
     let snap = tree.snapshot();
     let list = node(&snap, "list").expect("列表");
     assert_eq!(
@@ -84,6 +85,7 @@ fn tree_item_click_selects_and_expand_action_opens_children() {
     layout(&mut tree);
 
     tree.dispatch_to("tree#i0", &click());
+    assert_eq!(tree.focus(), Some("tree"), "读屏器点击虚拟树项后焦点应归树");
     let snap = tree.snapshot();
     let tree_view = node(&snap, "tree").expect("树");
     assert_eq!(tree_view.semantics.value, "0", "点击应收起根项选中路径 0");
@@ -119,6 +121,11 @@ fn tab_click_selects_the_tab() {
     layout(&mut tree);
 
     tree.dispatch_to("tabs#tab2", &click());
+    assert_eq!(
+        tree.focus(),
+        Some("tabs"),
+        "读屏器点击虚拟页签后焦点应归标签栏"
+    );
     let snap = tree.snapshot();
     let tabs = node(&snap, "tabs").expect("标签栏");
     assert_eq!(tabs.semantics.value, "2");
@@ -159,6 +166,11 @@ fn table_cell_click_selects_and_header_click_sorts() {
     layout(&mut tree);
 
     tree.dispatch_to("table#r1c1", &click());
+    assert_eq!(
+        tree.focus(),
+        Some("table"),
+        "读屏器点击虚拟单元格后焦点应归表格"
+    );
     let snap = tree.snapshot();
     let table = node(&snap, "table").expect("表格");
     assert_eq!(
@@ -178,7 +190,13 @@ fn table_cell_click_selects_and_header_click_sorts() {
         Some(1.0)
     );
 
+    tree.set_focus(None).expect("清空焦点");
     tree.dispatch_to("table#hc0", &click());
+    assert_eq!(
+        tree.focus(),
+        Some("table"),
+        "焦点已先移走，读屏器点击可排序列头后仍应归表格"
+    );
     let snap = tree.snapshot();
     let table = node(&snap, "table").expect("表格");
     assert_eq!(
@@ -340,6 +358,11 @@ fn radio_options_are_virtual_children_and_click_selects_by_index() {
     let snap = tree.snapshot();
     let group = node(&snap, "rg").expect("单选组");
     assert_eq!(group.semantics.value, "1", "点击第 2 项应选中索引 1");
+    assert_eq!(
+        group.semantics.active_descendant.as_deref(),
+        Some("rg#opt1"),
+        "选中项必须成为单选组的活动后代，焦点代理才能播报当前选项"
+    );
     let second = node(&snap, "rg#opt1").expect("第 2 个单选项");
     assert_eq!(
         second.semantics.checked,

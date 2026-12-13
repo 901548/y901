@@ -10,8 +10,8 @@
 
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
-    Axis, Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Rect, Size, TextMetrics,
-    TextStyle, UiEvent, Widget,
+    Axis, Constraints, EventCtx, EventResult, FlexItem, Json, Key, Modifiers, Rect, Size,
+    TextMetrics, TextStyle, UiEvent, UiTree, Widget,
 };
 use y901_widgets::{combo_box::ComboBox, split::SplitView, TextLabel};
 
@@ -57,6 +57,18 @@ fn press(sv: &mut SplitView, key: Key) -> EventResult {
     )
 }
 
+fn dispatch_action(sv: &mut SplitView, name: &str, args: Json) -> EventResult {
+    let mut ctx = EventCtx::new(None, Size::new(600.0, 400.0));
+    Widget::event(
+        sv,
+        &mut ctx,
+        &UiEvent::Action {
+            name: name.to_string(),
+            args,
+        },
+    )
+}
+
 #[test]
 fn splitter_is_focusable_and_has_separator_semantics() {
     let mut sv = make(Axis::Horizontal);
@@ -81,6 +93,136 @@ fn splitter_is_focusable_and_has_separator_semantics() {
             .map(|a| a.name.clone())
             .collect::<Vec<_>>()
     );
+    assert_eq!(
+        sem.orientation,
+        Some(Axis::Vertical),
+        "左右分栏的分隔条应报垂直方向"
+    );
+    assert_eq!(sem.value_step, Some(0.02));
+    for expected in ["click", "step", "set_ratio"] {
+        assert!(
+            sem.actions.iter().any(|action| action.name == expected),
+            "缺少无障碍动作 {expected}"
+        );
+    }
+
+    let mut vertical = make(Axis::Vertical);
+    arrange(&mut vertical, 600.0, 400.0);
+    assert_eq!(
+        Widget::semantics(&vertical).orientation,
+        Some(Axis::Horizontal),
+        "上下分栏的分隔条应报水平方向"
+    );
+}
+
+#[test]
+fn accessibility_actions_step_set_ratio_and_clamp() {
+    let mut sv = make(Axis::Horizontal);
+    arrange(&mut sv, 600.0, 400.0);
+    assert!((sv.current_ratio() - 0.28).abs() < 1e-6);
+
+    assert_eq!(
+        dispatch_action(&mut sv, "step", Json::obj().set("delta", 1.0)),
+        EventResult::Relayout
+    );
+    assert!((sv.current_ratio() - 0.30).abs() < 1e-6);
+
+    assert_eq!(
+        dispatch_action(&mut sv, "set_ratio", Json::obj().set("ratio", 0.5)),
+        EventResult::Relayout
+    );
+    assert!((sv.current_ratio() - 0.5).abs() < 1e-6);
+
+    // 600px 宽、第二栏最小 200px → 比例上限 2/3。
+    assert_eq!(
+        dispatch_action(&mut sv, "set_ratio", Json::obj().set("ratio", 2.0)),
+        EventResult::Relayout
+    );
+    assert!((sv.current_ratio() - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(
+        dispatch_action(&mut sv, "step", Json::obj().set("delta", 1.0)),
+        EventResult::Ignored,
+        "已到边界时不能持续触发重排"
+    );
+
+    for (name, args) in [
+        ("set_ratio", Json::obj().set("ratio", f64::NAN)),
+        ("set_ratio", Json::obj().set("ratio", "half")),
+        ("step", Json::obj().set("delta", f64::INFINITY)),
+        ("step", Json::obj().set("delta", "one")),
+    ] {
+        assert_eq!(
+            dispatch_action(&mut sv, name, args),
+            EventResult::Ignored,
+            "{name} 的非法参数必须被拒绝"
+        );
+    }
+    assert!((sv.current_ratio() - 2.0 / 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn click_action_focuses_the_splitter() {
+    let mut tree = UiTree::new(Box::new(make(Axis::Horizontal)));
+    tree.layout(Size::new(600.0, 400.0), &Mono);
+
+    let click = UiEvent::Action {
+        name: "click".to_string(),
+        args: Json::Null,
+    };
+    assert_eq!(
+        tree.dispatch_to("split", &click),
+        EventResult::Handled,
+        "读屏器默认激活应被处理"
+    );
+    assert_eq!(tree.focus(), Some("split"));
+}
+
+#[test]
+fn value_actions_focus_the_splitter() {
+    let mut sv = make(Axis::Horizontal);
+    arrange(&mut sv, 600.0, 400.0);
+
+    let mut step_ctx = EventCtx::new(None, Size::new(600.0, 400.0));
+    assert_eq!(
+        Widget::event(
+            &mut sv,
+            &mut step_ctx,
+            &UiEvent::Action {
+                name: "step".to_string(),
+                args: Json::obj().set("delta", 1.0),
+            }
+        ),
+        EventResult::Relayout
+    );
+    assert_eq!(step_ctx.focus_request.as_deref(), Some("split"));
+
+    let mut set_ctx = EventCtx::new(None, Size::new(600.0, 400.0));
+    assert_eq!(
+        Widget::event(
+            &mut sv,
+            &mut set_ctx,
+            &UiEvent::Action {
+                name: "set_ratio".to_string(),
+                args: Json::obj().set("ratio", 0.5),
+            }
+        ),
+        EventResult::Relayout
+    );
+    assert_eq!(set_ctx.focus_request.as_deref(), Some("split"));
+
+    let mut invalid_ctx = EventCtx::new(None, Size::new(600.0, 400.0));
+    assert_eq!(
+        Widget::event(
+            &mut sv,
+            &mut invalid_ctx,
+            &UiEvent::Action {
+                name: "set_ratio".to_string(),
+                args: Json::obj().set("ratio", f64::NAN),
+            }
+        ),
+        EventResult::Ignored
+    );
+    assert!(invalid_ctx.focus_request.is_none());
 }
 
 #[test]

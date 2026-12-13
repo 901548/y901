@@ -6,7 +6,7 @@
   这是 Web 端**第一个真正的端到端验证**。此前只有"wasm32 能编译"与"宿主机纯函数单测"，
   DOM / canvas / rAF 的行为从来没在浏览器里被检查过。
 
-  二十三步，每步都在本脚本里，失败即 EXIT 1：
+  二十六步，每步都在本脚本里，失败即 EXIT 1：
     1. `cargo build -p y901-shell --target wasm32-unknown-unknown --release --features devtools`
        + `wasm-bindgen`（smoke 页面依赖调试探针；生产包默认不含这些导出）；
     2. `python -m http.server` 起在 www/，Chrome `--headless=new --screenshot` 抓图，
@@ -15,7 +15,8 @@
        验证 `canvas.width == 400 × dpr` —— 这一条直接检验 HiDPI 代码路径；
        再把 CSS 改成 320×200，验证 `ResizeObserver` 把背存储更新到 640×400。
     4. 打开 `www/interaction.html`，通过 CDP 真实点击 TextInput、键入 `Z`、
-       按 Backspace，再读取只读语义树确认焦点和文本缓冲区都按预期变化；
+       按 Backspace；再发送真实 `Ctrl+Backspace` / `Ctrl+Delete`，确认按词删除
+       只执行一次；读取只读语义树确认焦点和文本缓冲区都按预期变化；
        同页发送 touchStart / touchMove / touchEnd，确认触摸指针同样进入 Host；
        再同步派发 48 个 pointermove，确认 DOM 层只把一个最新移动送入 Host。
     5. 点击页面外部 `<input>` 输入 `X`，确认 Y901 的文本不变；再点回 canvas 输入 `Y`，
@@ -55,9 +56,30 @@
        Home / End、可访问项名、焦点代理与 Chrome AXTree 活动后代同步。
    13. 打开 tabs.html，在专用标签栏页面验证 Tab、左右键循环、Home / End、
        `tablist` / `tab` 角色、`aria-selected`、焦点代理与 Chrome AXTree 活动页签同步。
+  13b. 打开 a11y-dock.html，验证三条分隔条各自进入 Chrome AXTree（separator /
+       orientation / 名字）、默认激活后 Dock 获得焦点与活动后代，方向键调整后
+       DOM `aria-valuenow`、焦点代理描述和 Chrome AX 活动后代同步更新。
+  13c. 打开 a11y-split.html，验证 SplitView 的 separator 角色、方向与初始比例，
+       默认激活后分隔条自身获得焦点，方向键从 0.28 步进到 0.30 时
+       `aria-valuenow`、AXTree 和焦点代理描述同步更新。
+  13d. 打开 a11y-slider.html，验证 Slider 的 slider 角色、水平方向与 0..1
+       范围，默认激活后滑杆自身获得焦点，方向键从 0.40 步进到 0.45 时
+       `aria-valuenow`、AXTree 和焦点代理描述同步更新。
+  13e. 打开 a11y-toggles.html，验证 Checkbox / Switch / RadioGroup 的
+       checkbox / switch / radio 角色与 checked 状态；默认激活后焦点归控件，
+       焦点代理分别播报"已勾选""已打开""当前单选按钮"；单选虚拟子项
+       click 必须映射为 select(index)，并同步活动后代与 Chrome AXTree。
+  13f. 打开 a11y-composite-focus.html，验证 Tabs / TreeView / ListView /
+       Table / Accordion 的虚拟子项默认激活后父控件持焦；表格单元格与列头、
+       手风琴头部同步活动后代和焦点代理，禁用手风琴节不得抢焦点。
+  13g. 打开 a11y-date-picker.html，验证 DatePicker 的 combobox → grid 展开、
+       活动日期格与焦点代理、上/下月按钮换月不提交、方向键 / PageUp /
+       PageDown 导航、越界日期 no-op、选择后焦点归还，以及禁用控件不得打开
+       弹层或抢焦。
     14. 打开 composites.html，验证 ComboBox 的 Enter 弹层、listbox / option、
-       键盘选择与命令回写；再验证 MenuBar / menu / menuitem 的键盘打开、
-       活动菜单项、命令回写与焦点恢复。
+       键盘选择、`aria-haspopup` / `aria-controls` 与命令回写；再验证
+       MenuBar / menu / menuitem 的键盘打开、弹层关系、活动菜单项、命令回写
+       与焦点恢复。
     15. 打开 overlays.html，验证 ContextMenu 的右键打开、方向键、Enter / Esc，
         以及 Dialog 的模态焦点陷阱、aria-modal、方向键切换按钮、Enter 提交、
         Esc 关闭和焦点恢复；每步核对隐藏 ARIA 镜像与 Chrome AXTree。
@@ -680,6 +702,906 @@ function Invoke-CdpProbe {
     }
 }
 
+function Test-A11yDockProbe {
+    param([Parameter(Mandatory)]$Probe)
+
+    $steps = @($Probe.steps)
+    $keys = @('initial', 'click-left', 'left +16', 'click-bottom', 'bottom +16')
+    if ($steps.Count -ne $keys.Count) {
+        return "Dock 分隔条步骤数应为 $($keys.Count)，实际 $($steps.Count)"
+    }
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ([string]$steps[$i].key -ne $keys[$i]) {
+            return "Dock 第 $($i + 1) 步应为 $($keys[$i])，实际 $([string]$steps[$i].key)"
+        }
+    }
+
+    $wanted = @(
+        [pscustomobject]@{ Id = 'dock-demo#split-left'; Label = '左侧分隔条'; Orientation = 'vertical'; Value = '200' },
+        [pscustomobject]@{ Id = 'dock-demo#split-right'; Label = '右侧分隔条'; Orientation = 'vertical'; Value = '240' },
+        [pscustomobject]@{ Id = 'dock-demo#split-bottom'; Label = '底部分隔条'; Orientation = 'horizontal'; Value = '120' }
+    )
+    $separators = @($steps[0].separators)
+    if ($separators.Count -ne 3) {
+        return "Dock 初始分隔条数应为 3，实际 $($separators.Count)"
+    }
+    foreach ($want in $wanted) {
+        $separator = @($separators | Where-Object { [string]$_.id -eq $want.Id }) |
+            Select-Object -First 1
+        if (-not $separator) {
+            return "缺少分隔条 $($want.Id)"
+        }
+        if ([string]$separator.label -ne $want.Label -or
+            [string]$separator.orientation -ne $want.Orientation) {
+            return ("分隔条 $($want.Id) 名称/方向不对：" +
+                "$([string]$separator.label)/$([string]$separator.orientation)")
+        }
+        $value = [double]$separator.valueNow
+        $min = [double]$separator.valueMin
+        $max = [double]$separator.valueMax
+        if ([string]$separator.valueNow -ne $want.Value -or
+            [string]$separator.valueText -ne $want.Value) {
+            return ("分隔条 $($want.Id) 当前值不对：" +
+                "$([string]$separator.valueNow)/$([string]$separator.valueText)")
+        }
+        if ($min -le 0 -or $max -le $min -or $value -lt $min -or $value -gt $max) {
+            return ("分隔条 $($want.Id) 范围不合法：value=$value min=$min max=$max")
+        }
+        $actions = @(([string]$separator.actions) -split '\s+' |
+            Where-Object { $_ -ne '' })
+        foreach ($action in @('click', 'step', 'set_value')) {
+            if ($actions -notcontains $action) {
+                return "分隔条 $($want.Id) 缺少动作 $action"
+            }
+        }
+    }
+
+    $axSeparators = @($Probe.axSeparators)
+    if ($axSeparators.Count -ne 3 -or
+        ([int]$Probe.axRoleCounts.separator + [int]$Probe.axRoleCounts.splitter) -ne 3) {
+        return ("Chrome AX 分隔条数应为 3，实际 DOM=$($axSeparators.Count) " +
+            "separator=$([int]$Probe.axRoleCounts.separator) " +
+            "splitter=$([int]$Probe.axRoleCounts.splitter)")
+    }
+    foreach ($want in $wanted) {
+        $node = @($axSeparators | Where-Object { [string]$_.name -eq $want.Label }) |
+            Select-Object -First 1
+        if (-not $node) {
+            return "Chrome AX 缺少分隔条 $($want.Label)"
+        }
+        if (@('separator', 'splitter') -notcontains [string]$node.role -or
+            [string]$node.orientation -ne $want.Orientation) {
+            return ("Chrome AX 分隔条角色/方向不对：" +
+                "$([string]$node.role)/$([string]$node.orientation)")
+        }
+    }
+
+    $checks = @(
+        [pscustomobject]@{ Target = 'split-left'; Label = '左侧分隔条'; Orientation = '垂直'; Value = '200'; AxName = '左侧分隔条' },
+        [pscustomobject]@{ Target = 'split-left'; Label = '左侧分隔条'; Orientation = '垂直'; Value = '216'; AxName = '左侧分隔条' },
+        [pscustomobject]@{ Target = 'split-bottom'; Label = '底部分隔条'; Orientation = '水平'; Value = '120'; AxName = '底部分隔条' },
+        [pscustomobject]@{ Target = 'split-bottom'; Label = '底部分隔条'; Orientation = '水平'; Value = '136'; AxName = '底部分隔条' }
+    )
+    for ($i = 0; $i -lt $checks.Count; $i++) {
+        $step = $steps[$i + 1]
+        $want = $checks[$i]
+        $focusedIds = @($step.focusedIds | ForEach-Object { [string]$_ })
+        if ([string]$step.activeId -ne 'y901-ime' -or
+            $focusedIds.Count -ne 1 -or $focusedIds[0] -ne 'dock-demo') {
+            return ("Dock 第 $($i + 2) 步真实/镜像焦点不对：" +
+                "active=$([string]$step.activeId) mirror=$($focusedIds -join ',')")
+        }
+        if (-not [bool]$step.dockFocused -or
+            [string]$step.dockActive.targetId -notlike "*$($want.Target)" -or
+            -not [bool]$step.dockActive.valid -or
+            [string]$step.dockActive.role -ne 'separator') {
+            return ("Dock 第 $($i + 2) 步活动分隔条不对：" +
+                "$([string]$step.dockActive.targetId)/$([string]$step.dockActive.role)")
+        }
+        if ([string]$step.proxy.proxyId -ne 'dock-demo' -or
+            [string]$step.proxy.label -ne '停靠区') {
+            return ("Dock 第 $($i + 2) 步焦点代理身份不对：" +
+                "$([string]$step.proxy.proxyId)/$([string]$step.proxy.label)")
+        }
+        $description = [string]$step.proxy.description
+        if ($description -notmatch [regex]::Escape("当前分隔条：$($want.Label)") -or
+            $description -notmatch [regex]::Escape($want.Orientation) -or
+            $description -notmatch [regex]::Escape("当前值：$($want.Value)")) {
+            return "Dock 第 $($i + 2) 步焦点代理描述不对：'$description'"
+        }
+        $related = @($step.axDockActive.relatedNodes)
+        if ($related.Count -ne 1 -or
+            [string]$related[0].name -ne $want.AxName -or
+            @('separator', 'splitter') -notcontains [string]$related[0].role) {
+            return ("Dock 第 $($i + 2) 步 Chrome AX 活动分隔条不对：" +
+                "$(@($related | ForEach-Object { [string]$_.name }) -join ',')")
+        }
+        if ([string]$step.axFocus.role -ne 'textbox' -or
+            [string]$step.axFocus.name -ne '停靠区' -or
+            [string]$step.axFocus.description -notmatch
+                [regex]::Escape("当前值：$($want.Value)")) {
+            return ("Dock 第 $($i + 2) 步 Chrome AX 焦点代理不对：" +
+                "$([string]$step.axFocus.role)/$([string]$step.axFocus.name)/" +
+                "'$([string]$step.axFocus.description)'")
+        }
+        $separator = @($step.separators | Where-Object {
+                [string]$_.id -like "*$($want.Target)"
+            }) | Select-Object -First 1
+        if ([string]$separator.valueNow -ne $want.Value -or
+            [string]$separator.valueText -ne $want.Value) {
+            return ("Dock 第 $($i + 2) 步 ARIA 数值不对：" +
+                "$([string]$separator.valueNow)/$([string]$separator.valueText)")
+        }
+    }
+    return ''
+}
+
+function Test-A11ySplitProbe {
+    param([Parameter(Mandatory)]$Probe)
+
+    $steps = @($Probe.steps)
+    $keys = @('initial', 'click', 'right +2%')
+    if ($steps.Count -ne $keys.Count) {
+        return "SplitView 步骤数应为 $($keys.Count)，实际 $($steps.Count)"
+    }
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ([string]$steps[$i].key -ne $keys[$i]) {
+            return "SplitView 第 $($i + 1) 步应为 $($keys[$i])，实际 $([string]$steps[$i].key)"
+        }
+    }
+
+    $initial = $steps[0].separator
+    if (-not $initial -or
+        [string]$initial.id -ne 'split-demo' -or
+        [string]$initial.label -ne '编辑分栏' -or
+        [string]$initial.orientation -ne 'vertical' -or
+        [string]$initial.valueNow -ne '0.28' -or
+        [string]$initial.valueText -ne '0.28') {
+        return ("SplitView 初始分隔条语义不对：" +
+            "$($initial | ConvertTo-Json -Depth 5 -Compress)")
+    }
+    if ([double]$initial.valueMin -ne 0 -or
+        [double]$initial.valueMax -ne 1) {
+        return ("SplitView 比例范围应为 0..1，实际 " +
+            "$([string]$initial.valueMin)..$([string]$initial.valueMax)")
+    }
+    $actions = @(([string]$initial.actions) -split '\s+' |
+        Where-Object { $_ -ne '' })
+    foreach ($action in @('click', 'step', 'set_ratio')) {
+        if ($actions -notcontains $action) {
+            return "SplitView 分隔条缺少动作 $action"
+        }
+    }
+
+    $axSeparators = @($Probe.axSeparators)
+    if ($axSeparators.Count -ne 1 -or
+        ([int]$Probe.axRoleCounts.separator + [int]$Probe.axRoleCounts.splitter) -ne 1) {
+        return ("Chrome AX SplitView 分隔条数应为 1，实际 DOM=$($axSeparators.Count) " +
+            "separator=$([int]$Probe.axRoleCounts.separator) " +
+            "splitter=$([int]$Probe.axRoleCounts.splitter)")
+    }
+    $ax = $axSeparators[0]
+    if (@('separator', 'splitter') -notcontains [string]$ax.role -or
+        [string]$ax.name -ne '编辑分栏' -or
+        [string]$ax.orientation -ne 'vertical') {
+        return ("Chrome AX SplitView 角色/名字/方向不对：" +
+            "$([string]$ax.role)/$([string]$ax.name)/$([string]$ax.orientation)")
+    }
+
+    $checks = @(
+        [pscustomobject]@{ Key = 'click'; Value = '0.28' },
+        [pscustomobject]@{ Key = 'right +2%'; Value = '0.30' }
+    )
+    for ($i = 0; $i -lt $checks.Count; $i++) {
+        $step = $steps[$i + 1]
+        $want = $checks[$i]
+        $focusedIds = @($step.focusedIds | ForEach-Object { [string]$_ })
+        if ([string]$step.activeId -ne 'y901-ime' -or
+            $focusedIds.Count -ne 1 -or $focusedIds[0] -ne 'split-demo') {
+            return ("SplitView 第 $($i + 2) 步真实/镜像焦点不对：" +
+                "active=$([string]$step.activeId) mirror=$($focusedIds -join ',')")
+        }
+        if ([string]$step.proxy.proxyId -ne 'split-demo' -or
+            [string]$step.proxy.label -ne '编辑分栏') {
+            return ("SplitView 第 $($i + 2) 步焦点代理身份不对：" +
+                "$([string]$step.proxy.proxyId)/$([string]$step.proxy.label)")
+        }
+        $description = [string]$step.proxy.description
+        if ($description -notmatch [regex]::Escape('分隔条') -or
+            $description -notmatch [regex]::Escape('垂直') -or
+            $description -notmatch [regex]::Escape("当前值：$($want.Value)")) {
+            return "SplitView 第 $($i + 2) 步焦点代理描述不对：'$description'"
+        }
+        if ([string]$step.separator.valueNow -ne $want.Value -or
+            [string]$step.separator.valueText -ne $want.Value) {
+            return ("SplitView 第 $($i + 2) 步 ARIA 数值不对：" +
+                "$([string]$step.separator.valueNow)/$([string]$step.separator.valueText)")
+        }
+    }
+    return ''
+}
+
+function Test-A11ySliderProbe {
+    param([Parameter(Mandatory)]$Probe)
+
+    $steps = @($Probe.steps)
+    $keys = @('initial', 'click', 'right +5%')
+    if ($steps.Count -ne $keys.Count) {
+        return "Slider 步骤数应为 $($keys.Count)，实际 $($steps.Count)"
+    }
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ([string]$steps[$i].key -ne $keys[$i]) {
+            return "Slider 第 $($i + 1) 步应为 $($keys[$i])，实际 $([string]$steps[$i].key)"
+        }
+    }
+
+    $initial = $steps[0].slider
+    if (-not $initial -or
+        [string]$initial.role -ne 'slider' -or
+        [string]$initial.label -ne '音量' -or
+        [string]$initial.orientation -ne 'horizontal' -or
+        [string]$initial.valueNow -ne '0.40' -or
+        [string]$initial.valueText -ne '0.40') {
+        return ("Slider 初始滑杆语义不对：" +
+            "$($initial | ConvertTo-Json -Depth 5 -Compress)")
+    }
+    if ([double]$initial.valueMin -ne 0 -or
+        [double]$initial.valueMax -ne 1) {
+        return ("Slider 值范围应为 0..1，实际 " +
+            "$([string]$initial.valueMin)..$([string]$initial.valueMax)")
+    }
+    $actions = @(([string]$initial.actions) -split '\s+' |
+        Where-Object { $_ -ne '' })
+    foreach ($action in @('click', 'step', 'set_value')) {
+        if ($actions -notcontains $action) {
+            return "Slider 缺少动作 $action"
+        }
+    }
+
+    $axSliders = @($Probe.axSliders)
+    if ($axSliders.Count -ne 1 -or [int]$Probe.axRoleCounts.slider -ne 1) {
+        return ("Chrome AX Slider 数应为 1，实际 DOM=$($axSliders.Count) " +
+            "slider=$([int]$Probe.axRoleCounts.slider)")
+    }
+    $ax = $axSliders[0]
+    if ([string]$ax.role -ne 'slider' -or
+        [string]$ax.name -ne '音量' -or
+        [string]$ax.orientation -ne 'horizontal') {
+        return ("Chrome AX Slider 角色/名字/方向不对：" +
+            "$([string]$ax.role)/$([string]$ax.name)/$([string]$ax.orientation)")
+    }
+
+    $checks = @(
+        [pscustomobject]@{ Key = 'click'; Value = '0.40' },
+        [pscustomobject]@{ Key = 'right +5%'; Value = '0.45' }
+    )
+    for ($i = 0; $i -lt $checks.Count; $i++) {
+        $step = $steps[$i + 1]
+        $want = $checks[$i]
+        $focusedIds = @($step.focusedIds | ForEach-Object { [string]$_ })
+        if ([string]$step.activeId -ne 'y901-ime' -or
+            $focusedIds.Count -ne 1 -or $focusedIds[0] -ne 'slider-demo') {
+            return ("Slider 第 $($i + 2) 步真实/镜像焦点不对：" +
+                "active=$([string]$step.activeId) mirror=$($focusedIds -join ',')")
+        }
+        if ([string]$step.proxy.proxyId -ne 'slider-demo' -or
+            [string]$step.proxy.label -ne '音量') {
+            return ("Slider 第 $($i + 2) 步焦点代理身份不对：" +
+                "$([string]$step.proxy.proxyId)/$([string]$step.proxy.label)")
+        }
+        $description = [string]$step.proxy.description
+        if ($description -notmatch [regex]::Escape('滑块') -or
+            $description -notmatch [regex]::Escape('水平') -or
+            $description -notmatch [regex]::Escape("当前值：$($want.Value)")) {
+            return "Slider 第 $($i + 2) 步焦点代理描述不对：'$description'"
+        }
+        if ([string]$step.slider.valueNow -ne $want.Value -or
+            [string]$step.slider.valueText -ne $want.Value) {
+            return ("Slider 第 $($i + 2) 步 ARIA 数值不对：" +
+                "$([string]$step.slider.valueNow)/$([string]$step.slider.valueText)")
+        }
+    }
+    return ''
+}
+
+function Test-A11yTogglesProbe {
+    param([Parameter(Mandatory)]$Probe)
+
+    $steps = @($Probe.steps)
+    $keys = @('initial', 'checkbox on', 'switch on', 'radio -> daily')
+    if ($steps.Count -ne $keys.Count) {
+        return "Toggles 步骤数应为 $($keys.Count)，实际 $($steps.Count)"
+    }
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ([string]$steps[$i].key -ne $keys[$i]) {
+            return "Toggles 第 $($i + 1) 步应为 $($keys[$i])，实际 $([string]$steps[$i].key)"
+        }
+    }
+
+    $initial = $steps[0]
+    if (-not $initial.checkbox -or
+        [string]$initial.checkbox.role -ne 'checkbox' -or
+        [string]$initial.checkbox.label -ne '启用同步' -or
+        [string]$initial.checkbox.checked -ne 'false') {
+        return ("Checkbox 初始语义不对：" +
+            "$($initial.checkbox | ConvertTo-Json -Depth 5 -Compress)")
+    }
+    $checkboxActions = @(([string]$initial.checkbox.actions) -split '\s+' |
+        Where-Object { $_ -ne '' })
+    # `click` 由 checkbox 角色在 Web 默认激活层合成；语义声明的是 toggle。
+    foreach ($action in @('toggle')) {
+        if ($checkboxActions -notcontains $action) {
+            return "Checkbox 缺少动作 $action"
+        }
+    }
+    if (-not $initial.switch -or
+        [string]$initial.switch.role -ne 'switch' -or
+        [string]$initial.switch.label -ne '自动保存' -or
+        [string]$initial.switch.checked -ne 'false') {
+        return ("Switch 初始语义不对：" +
+            "$($initial.switch | ConvertTo-Json -Depth 5 -Compress)")
+    }
+
+    $radios = @($initial.radios)
+    if ($radios.Count -ne 3 -or
+        [string]$radios[0].label -ne '稳定版' -or
+        [string]$radios[1].label -ne '测试版' -or
+        [string]$radios[2].label -ne '每日构建' -or
+        [string]$radios[0].checked -ne 'true' -or
+        [string]$radios[1].checked -ne 'false' -or
+        [string]$radios[2].checked -ne 'false') {
+        return ("RadioGroup 单选项初始状态不对：" +
+            "$($radios | ConvertTo-Json -Depth 5 -Compress)")
+    }
+    if ([string]$initial.radioGroup.role -ne 'radiogroup' -or
+        [string]$initial.radioGroup.label -ne '更新通道' -or
+        -not [bool]$initial.radioGroupActive.valid -or
+        [string]$initial.radioGroupActive.targetId -ne 'y901-a11y-update-channel_u23_opt0' -or
+        [string]$initial.radioGroupActive.label -ne '稳定版') {
+        return ("RadioGroup 活动后代初始状态不对：" +
+            "$($initial.radioGroupActive | ConvertTo-Json -Depth 5 -Compress)")
+    }
+
+    $axInitial = @($Probe.axToggles)
+    if ($axInitial.Count -ne 5 -or
+        [int]$Probe.axRoleCounts.checkbox -ne 1 -or
+        [int]$Probe.axRoleCounts.switch -ne 1 -or
+        [int]$Probe.axRoleCounts.radio -ne 3) {
+        return ("Chrome AX 切换控件数应为 checkbox=1 switch=1 radio=3，实际 " +
+            "DOM=$($axInitial.Count) checkbox=$([int]$Probe.axRoleCounts.checkbox) " +
+            "switch=$([int]$Probe.axRoleCounts.switch) radio=$([int]$Probe.axRoleCounts.radio)")
+    }
+    $axCheckbox = $axInitial | Where-Object { $_.name -eq '启用同步' } | Select-Object -First 1
+    $axSwitch = $axInitial | Where-Object { $_.name -eq '自动保存' } | Select-Object -First 1
+    $axRadioStable = $axInitial | Where-Object { $_.name -eq '稳定版' } | Select-Object -First 1
+    $axRadioDaily = $axInitial | Where-Object { $_.name -eq '每日构建' } | Select-Object -First 1
+    if (-not $axCheckbox -or [string]$axCheckbox.role -ne 'checkbox' -or
+        [string]$axCheckbox.checked -ne 'false' -or
+        -not $axSwitch -or [string]$axSwitch.role -ne 'switch' -or
+        [string]$axSwitch.checked -ne 'false' -or
+        -not $axRadioStable -or [string]$axRadioStable.role -ne 'radio' -or
+        [string]$axRadioStable.checked -ne 'true' -or
+        -not $axRadioDaily -or [string]$axRadioDaily.checked -ne 'false') {
+        return ("Chrome AX 切换控件初始状态不对：" +
+            "$($axInitial | ConvertTo-Json -Depth 5 -Compress)")
+    }
+
+    $checkboxStep = $steps[1]
+    if ([string]$checkboxStep.activeId -ne 'y901-ime' -or
+        @($checkboxStep.focusedIds).Count -ne 1 -or
+        [string]@($checkboxStep.focusedIds)[0] -ne 'sync-check' -or
+        [string]$checkboxStep.proxy.proxyId -ne 'sync-check' -or
+        [string]$checkboxStep.proxy.label -ne '启用同步' -or
+        [string]$checkboxStep.checkbox.checked -ne 'true') {
+        return ("Checkbox 默认激活后的焦点/状态不对：" +
+            "$($checkboxStep | ConvertTo-Json -Depth 6 -Compress)")
+    }
+    $checkboxText = [string]$checkboxStep.proxy.description
+    if ($checkboxText -notmatch [regex]::Escape('复选框') -or
+        $checkboxText -notmatch [regex]::Escape('已勾选') -or
+        $checkboxText -match [regex]::Escape('当前值') -or
+        $checkboxText -match 'true') {
+        return "Checkbox 焦点代理描述不对：'$checkboxText'"
+    }
+    $axCheckboxOn = @($checkboxStep.axToggles |
+        Where-Object { $_.name -eq '启用同步' }) | Select-Object -First 1
+    if (-not $axCheckboxOn -or [string]$axCheckboxOn.checked -ne 'true') {
+        return "Checkbox 的 Chrome AX checked 未同步为 true"
+    }
+
+    $switchStep = $steps[2]
+    if (@($switchStep.focusedIds).Count -ne 1 -or
+        [string]@($switchStep.focusedIds)[0] -ne 'auto-save-switch' -or
+        [string]$switchStep.proxy.proxyId -ne 'auto-save-switch' -or
+        [string]$switchStep.proxy.label -ne '自动保存' -or
+        [string]$switchStep.switch.checked -ne 'true') {
+        return ("Switch 默认激活后的焦点/状态不对：" +
+            "$($switchStep | ConvertTo-Json -Depth 6 -Compress)")
+    }
+    $switchText = [string]$switchStep.proxy.description
+    if ($switchText -notmatch [regex]::Escape('开关') -or
+        $switchText -notmatch [regex]::Escape('已打开') -or
+        $switchText -match [regex]::Escape('当前值') -or
+        $switchText -match 'on') {
+        return "Switch 焦点代理描述不对：'$switchText'"
+    }
+    $axSwitchOn = @($switchStep.axToggles |
+        Where-Object { $_.name -eq '自动保存' }) | Select-Object -First 1
+    if (-not $axSwitchOn -or [string]$axSwitchOn.checked -ne 'true') {
+        return "Switch 的 Chrome AX checked 未同步为 true"
+    }
+
+    $radioStep = $steps[3]
+    $radioAfter = @($radioStep.radios)
+    if (@($radioStep.focusedIds).Count -ne 1 -or
+        [string]@($radioStep.focusedIds)[0] -ne 'update-channel' -or
+        [string]$radioStep.proxy.proxyId -ne 'update-channel' -or
+        [string]$radioStep.proxy.label -ne '更新通道' -or
+        -not [bool]$radioStep.radioGroupActive.valid -or
+        [string]$radioStep.radioGroupActive.targetId -ne 'y901-a11y-update-channel_u23_opt2' -or
+        [string]$radioStep.radioGroupActive.label -ne '每日构建' -or
+        $radioAfter.Count -ne 3 -or
+        [string]$radioAfter[0].checked -ne 'false' -or
+        [string]$radioAfter[2].checked -ne 'true') {
+        return ("RadioGroup 选中后的焦点/活动后代/状态不对：" +
+            "$($radioStep | ConvertTo-Json -Depth 6 -Compress)")
+    }
+    $radioText = [string]$radioStep.proxy.description
+    if ($radioText -notmatch [regex]::Escape('单选按钮组') -or
+        $radioText -notmatch [regex]::Escape('当前单选按钮：每日构建')) {
+        return "RadioGroup 焦点代理描述不对：'$radioText'"
+    }
+    $axRadioAfter = @($radioStep.axToggles |
+        Where-Object { $_.role -eq 'radio' })
+    $axDailyAfter = $axRadioAfter | Where-Object { $_.name -eq '每日构建' } | Select-Object -First 1
+    $axStableAfter = $axRadioAfter | Where-Object { $_.name -eq '稳定版' } | Select-Object -First 1
+    if (-not $axDailyAfter -or [string]$axDailyAfter.checked -ne 'true' -or
+        -not $axStableAfter -or [string]$axStableAfter.checked -ne 'false') {
+        return "RadioGroup 的 Chrome AX radio checked 未同步"
+    }
+    return ''
+}
+
+function Test-A11yCompositeFocusProbe {
+    param([Parameter(Mandatory)]$Probe)
+
+    $steps = @($Probe.steps)
+    $keys = @(
+        'initial',
+        'tab -> 活动',
+        'tree -> lib.rs',
+        'list -> 生成报告',
+        'table cell -> 成功',
+        'table header -> ascending',
+        'accordion -> 高级',
+        'disabled no-op'
+    )
+    if ($steps.Count -ne $keys.Count) {
+        return "复合控件归焦步骤数应为 $($keys.Count)，实际 $($steps.Count)"
+    }
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ([string]$steps[$i].key -ne $keys[$i]) {
+            return ("复合控件归焦第 $($i + 1) 步应为 $($keys[$i])，" +
+                "实际 $([string]$steps[$i].key)")
+        }
+    }
+
+    $initial = $steps[0]
+    if ([int]$Probe.axRoleCounts.table -ne 1 -or
+        [string]$initial.tableHeader.sort -ne 'none' -or
+        [string]$initial.accordionHeader0.expanded -ne 'true' -or
+        [string]$initial.accordionHeader1.expanded -ne 'false' -or
+        [string]$initial.accordionHeader2.expanded -ne 'false' -or
+        [string]$initial.accordionHeader2.disabled -ne 'true' -or
+        [string]$initial.tableCell.role -ne 'cell' -or
+        [string]$initial.tableHeader.role -ne 'columnheader' -or
+        [string]$initial.accordionHeader1.role -ne 'button') {
+        return ("复合控件初始语义不对：" +
+            "$($initial | ConvertTo-Json -Depth 8 -Compress)")
+    }
+    $clicked = $Probe.clicked
+    if ([string]$clicked.tab.role -ne 'tab' -or
+        [string]$clicked.tree.role -ne 'treeitem' -or
+        [string]$clicked.list.role -ne 'listitem' -or
+        [string]$clicked.cell.role -ne 'cell' -or
+        [string]$clicked.header.role -ne 'columnheader' -or
+        [string]$clicked.accordion.role -ne 'button' -or
+        [string]$clicked.disabled.role -ne 'button' -or
+        [string]$clicked.disabled.disabled -ne 'true') {
+        return ("复合控件虚拟节点角色/禁用态不对：" +
+            "$($clicked | ConvertTo-Json -Depth 5 -Compress)")
+    }
+
+    $checks = @(
+        [pscustomobject]@{
+            Step = 1
+            Control = 'views'
+            Field = 'tabs'
+            Active = 'views#tab1'
+            ProxyId = 'views'
+            ProxyLabel = '工作区视图'
+            Description = '当前标签页：活动'
+            AxProperty = 'tabs'
+            AxName = '活动'
+            AxRole = 'tab'
+        },
+        [pscustomobject]@{
+            Step = 2
+            Control = 'files'
+            Field = 'tree'
+            Active = 'files#i2'
+            ProxyId = 'files'
+            ProxyLabel = '项目文件'
+            Description = '当前树节点：lib.rs'
+            AxProperty = 'tree'
+            AxName = 'lib.rs'
+            AxRole = 'treeitem'
+        },
+        [pscustomobject]@{
+            Step = 3
+            Control = 'tasks'
+            Field = 'list'
+            Active = 'tasks#item2'
+            ProxyId = 'tasks'
+            ProxyLabel = '最近任务'
+            Description = '当前列表项：生成报告'
+            AxProperty = 'list'
+            AxName = '生成报告'
+            AxRole = 'listitem'
+        },
+        [pscustomobject]@{
+            Step = 4
+            Control = 'data-table'
+            Field = 'table'
+            Active = 'data-table#r1c1'
+            ProxyId = 'data-table'
+            ProxyLabel = '任务表格'
+            Description = '当前单元格：成功'
+            AxProperty = 'table'
+            AxName = '成功'
+            AxRole = 'cell'
+        },
+        [pscustomobject]@{
+            Step = 5
+            Control = 'data-table'
+            Field = 'table'
+            Active = 'data-table#r1c0'
+            ProxyId = 'data-table'
+            ProxyLabel = '任务表格'
+            Description = '当前单元格：构建'
+            AxProperty = 'table'
+            AxName = '构建'
+            AxRole = 'cell'
+        },
+        [pscustomobject]@{
+            Step = 6
+            Control = 'sections'
+            Field = 'accordion'
+            Active = 'sections#header1'
+            ProxyId = 'sections'
+            ProxyLabel = '帮助分组'
+            Description = '当前按钮：高级'
+            AxProperty = 'accordion'
+            AxName = '高级'
+            AxRole = 'button'
+        }
+    )
+    foreach ($want in $checks) {
+        $step = $steps[$want.Step]
+        $control = $step.($want.Field)
+        $focusedIds = @($step.focusedIds | ForEach-Object { [string]$_ })
+        if ([string]$step.activeId -ne 'y901-ime' -or
+            [int]$step.focusedCount -ne 1 -or
+            $focusedIds.Count -ne 1 -or
+            $focusedIds[0] -ne $want.Control -or
+            -not [bool]$control.focused) {
+            return ("复合控件第 $($want.Step) 步真实/镜像焦点不对：" +
+                "active=$([string]$step.activeId) mirror=$($focusedIds -join ',') " +
+                "controlFocused=$([bool]$control.focused)")
+        }
+        if ([string]$control.activeTargetId -ne $want.Active -or
+            [string]$control.activeTargetRole -ne $want.AxRole -or
+            [string]$control.activeTargetLabel -ne $want.AxName) {
+            return ("复合控件第 $($want.Step) 步活动后代不对：" +
+                "$([string]$control.activeTargetId)/" +
+                "$([string]$control.activeTargetRole)/" +
+                "$([string]$control.activeTargetLabel)")
+        }
+        if ([string]$step.proxy.proxyId -ne $want.ProxyId -or
+            [string]$step.proxy.label -ne $want.ProxyLabel -or
+            [string]$step.proxy.description -notmatch
+                [regex]::Escape($want.Description)) {
+            return ("复合控件第 $($want.Step) 步焦点代理不对：" +
+                "$([string]$step.proxy.proxyId)/$([string]$step.proxy.label)/" +
+                "'$([string]$step.proxy.description)'")
+        }
+        $axActive = $step.ax.($want.AxProperty)
+        $related = @($axActive.relatedNodes)
+        if ($related.Count -ne 1 -or
+            [string]$related[0].name -ne $want.AxName -or
+            [string]$related[0].role -ne $want.AxRole) {
+            return ("复合控件第 $($want.Step) 步 Chrome AX 活动后代不对：" +
+                "$(@($related | ForEach-Object { [string]$_.name }) -join ',')/" +
+                "$(@($related | ForEach-Object { [string]$_.role }) -join ',')")
+        }
+        if ([string]$step.ax.focus.role -ne 'textbox' -or
+            [string]$step.ax.focus.name -ne $want.ProxyLabel) {
+            return ("复合控件第 $($want.Step) 步 Chrome AX 焦点代理不对：" +
+                "$([string]$step.ax.focus.role)/$([string]$step.ax.focus.name)")
+        }
+    }
+
+    if ([string]$steps[1].tab1.selected -ne 'true' -or
+        [string]$steps[2].treeItem2.selected -ne 'true' -or
+        [string]$steps[3].listItem2.selected -ne 'true') {
+        return "虚拟页签/树项/列表项的 aria-selected 未同步"
+    }
+    if ([string]$steps[4].tableHeader.sort -ne 'none' -or
+        [string]$steps[5].tableHeader.sort -ne 'ascending') {
+        return ("Table 排序状态不对：cell='$([string]$steps[4].tableHeader.sort)' " +
+            "header='$([string]$steps[5].tableHeader.sort)'")
+    }
+    if ([string]$steps[6].accordionHeader0.expanded -ne 'false' -or
+        [string]$steps[6].accordionHeader1.expanded -ne 'true' -or
+        [string]$steps[6].proxy.description -notmatch [regex]::Escape('已展开')) {
+        return "Accordion 单开切换/展开态播报未同步"
+    }
+
+    $disabled = $steps[7]
+    $disabledFocus = @($disabled.focusedIds | ForEach-Object { [string]$_ })
+    if ([string]$disabled.activeId -ne 'y901-ime' -or
+        $disabledFocus.Count -ne 1 -or
+        $disabledFocus[0] -ne 'views' -or
+        [string]$disabled.accordion.activeTargetId -ne 'sections#header1' -or
+        [bool]$disabled.accordion.focused -or
+        [string]$disabled.accordionHeader2.expanded -ne 'false' -or
+        [string]$disabled.proxy.proxyId -ne 'views') {
+        return ("禁用手风琴头部激活后不应改焦点/活动项/展开态：" +
+            "$($disabled | ConvertTo-Json -Depth 8 -Compress)")
+    }
+    return ''
+}
+
+function Test-A11yDatePickerProbe {
+    param([Parameter(Mandatory)]$Probe)
+
+    $steps = @($Probe.steps)
+    $keys = @(
+        'initial',
+        'open',
+        'next month button -> 2027-01-13',
+        'previous month button -> 2026-12-13',
+        'right -> 14',
+        'page down -> 2027-01-14',
+        'disabled day no-op',
+        'page up -> 2026-12-14',
+        'select -> 2026-12-20',
+        'collapse -> DatePicker',
+        'locked no-op'
+    )
+    if ($steps.Count -ne $keys.Count) {
+        return "DatePicker 步骤数应为 $($keys.Count)，实际 $($steps.Count)"
+    }
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ([string]$steps[$i].key -ne $keys[$i]) {
+            return ("DatePicker 第 $($i + 1) 步应为 $($keys[$i])，" +
+                "实际 $([string]$steps[$i].key)")
+        }
+    }
+
+    $initial = $steps[0]
+    if ([int]$Probe.axRoleCounts.grid -ne 0 -or
+        [int]$initial.focusedCount -ne 0 -or
+        [string]$initial.due.role -ne 'combobox' -or
+        [string]$initial.due.label -ne '截止日期' -or
+        [string]$initial.due.value -ne '2026-12-13' -or
+        [string]$initial.due.expanded -ne 'false' -or
+        [string]$initial.due.hasPopup -ne 'grid' -or
+        [string]$initial.due.controls -ne '' -or
+        [string]$initial.due.actions -notmatch 'select' -or
+        [string]$initial.due.actions -notmatch 'expand' -or
+        [string]$initial.due.actions -notmatch 'collapse' -or
+        [string]$initial.locked.role -ne 'combobox' -or
+        [string]$initial.locked.label -ne '锁定日期' -or
+        [string]$initial.locked.value -ne '2026-12-13' -or
+        [string]$initial.locked.expanded -ne 'false' -or
+        [string]$initial.locked.disabled -ne 'true' -or
+        [string]$initial.locked.hasPopup -ne 'grid' -or
+        [string]$initial.locked.controls -ne '' -or
+        $null -ne $initial.calendar -or
+        [int]$initial.gridCount -ne 0 -or
+        [string]$initial.axDue.role -ne 'combobox' -or
+        [string]$initial.axDue.name -ne '截止日期' -or
+        [string]$initial.axDue.expanded -ne 'false' -or
+        [string]$initial.axDue.hasPopup -ne 'grid' -or
+        [string]$initial.axLocked.disabled -ne 'true' -or
+        $null -ne $initial.axGrid) {
+        return ("DatePicker 初始折叠态/禁用态不对：" +
+            "$($initial | ConvertTo-Json -Depth 8 -Compress)")
+    }
+    $clicked = $Probe.clicked
+    if ([string]$clicked.due.role -ne 'combobox' -or
+        [string]$clicked.due.label -ne '截止日期' -or
+        [string]$clicked.locked.role -ne 'combobox' -or
+        [string]$clicked.locked.label -ne '锁定日期' -or
+        [string]$clicked.locked.disabled -ne 'true' -or
+        [string]$clicked.nextMonth.role -ne 'button' -or
+        [string]$clicked.nextMonth.label -ne '下个月' -or
+        [string]$clicked.prevMonth.role -ne 'button' -or
+        [string]$clicked.prevMonth.label -ne '上个月' -or
+        [string]$clicked.disabledDay.role -ne 'gridcell' -or
+        [string]$clicked.disabledDay.disabled -ne 'true' -or
+        [string]$clicked.select.role -ne 'gridcell' -or
+        [string]$clicked.select.disabled -ne '') {
+        return ("DatePicker 虚拟节点角色/禁用态不对：" +
+            "$($clicked | ConvertTo-Json -Depth 6 -Compress)")
+    }
+
+    $open = $steps[1]
+    $openFocus = @($open.focusedIds | ForEach-Object { [string]$_ })
+    if ([string]$open.due.expanded -ne 'true' -or
+        [string]$open.due.hasPopup -ne 'grid' -or
+        [string]$open.due.controls -ne [string]$open.calendar.domId -or
+        [int]$open.gridCount -ne 1 -or
+        [string]$open.calendar.role -ne 'grid' -or
+        [string]$open.calendar.label -notlike '截止日期*' -or
+        [string]$open.calendarActive.dataId -ne 'due-calendar#day-2026-12-13' -or
+        [string]$open.calendarActive.role -ne 'gridcell' -or
+        $openFocus.Count -ne 1 -or
+        $openFocus[0] -ne 'due-calendar' -or
+        [string]$open.proxy.proxyId -ne 'due-calendar' -or
+        [string]$open.proxy.description -notmatch [regex]::Escape('网格') -or
+        [string]$open.proxy.description -notmatch
+            [regex]::Escape('当前单元格：2026-12-13') -or
+        [string]$open.axDue.expanded -ne 'true' -or
+        [string]$open.axDue.hasPopup -ne 'grid' -or
+        [string]$open.axGrid.role -ne 'grid' -or
+        [string]$open.axGridActive.role -ne 'gridcell' -or
+        [string]$open.axGridActive.name -ne '2026-12-13' -or
+        [string]$open.prev.role -ne 'button' -or
+        [string]$open.prev.label -ne '上个月' -or
+        [string]$open.prev.actions -notmatch 'click' -or
+        [string]$open.next.role -ne 'button' -or
+        [string]$open.next.label -ne '下个月' -or
+        [string]$open.next.actions -notmatch 'click' -or
+        [string]$open.axPrev.role -ne 'button' -or
+        [string]$open.axPrev.name -ne '上个月' -or
+        [string]$open.axNext.role -ne 'button' -or
+        [string]$open.axNext.name -ne '下个月') {
+        return ("DatePicker 展开后日历/焦点/活动格不对：" +
+            "$($open | ConvertTo-Json -Depth 8 -Compress)")
+    }
+
+    $navMoves = @(
+        [pscustomobject]@{
+            Step = 2
+            Date = '2027-01-13'
+            Month = '2027年01月'
+        },
+        [pscustomobject]@{
+            Step = 3
+            Date = '2026-12-13'
+            Month = '2026年12月'
+        }
+    )
+    foreach ($want in $navMoves) {
+        $step = $steps[$want.Step]
+        $focusedIds = @($step.focusedIds | ForEach-Object { [string]$_ })
+        if ([string]$step.calendar.label -notlike "*$($want.Month)*" -or
+            [string]$step.calendarActive.dataId -ne
+                "due-calendar#day-$($want.Date)" -or
+            [string]$step.due.value -ne '2026-12-13' -or
+            [string]$step.due.expanded -ne 'true' -or
+            [int]$step.gridCount -ne 1 -or
+            [string]$step.proxy.description -notmatch
+                [regex]::Escape("当前单元格：$($want.Date)") -or
+            [string]$step.axGridActive.name -ne $want.Date -or
+            $focusedIds.Count -ne 1 -or
+            $focusedIds[0] -ne 'due-calendar') {
+            return ("DatePicker 第 $($want.Step) 步月份按钮行为不对：" +
+                "$($step | ConvertTo-Json -Depth 8 -Compress)")
+        }
+    }
+
+    $moves = @(
+        [pscustomobject]@{
+            Step = 4
+            Date = '2026-12-14'
+            Month = '2026年12月'
+        },
+        [pscustomobject]@{
+            Step = 5
+            Date = '2027-01-14'
+            Month = '2027年01月'
+        },
+        [pscustomobject]@{
+            Step = 7
+            Date = '2026-12-14'
+            Month = '2026年12月'
+        }
+    )
+    foreach ($want in $moves) {
+        $step = $steps[$want.Step]
+        $focusedIds = @($step.focusedIds | ForEach-Object { [string]$_ })
+        if ([string]$step.calendar.label -notlike "*$($want.Month)*" -or
+            [string]$step.calendarActive.dataId -ne
+                "due-calendar#day-$($want.Date)" -or
+            [string]$step.proxy.description -notmatch
+                [regex]::Escape("当前单元格：$($want.Date)") -or
+            [string]$step.axGridActive.name -ne $want.Date -or
+            $focusedIds.Count -ne 1 -or
+            $focusedIds[0] -ne 'due-calendar') {
+            return ("DatePicker 第 $($want.Step) 步日期移动不对：" +
+                "$($step | ConvertTo-Json -Depth 8 -Compress)")
+        }
+    }
+
+    $disabledDay = $steps[6]
+    $disabledFocus = @($disabledDay.focusedIds | ForEach-Object { [string]$_ })
+    if ([string]$disabledDay.due.expanded -ne 'true' -or
+        [string]$disabledDay.due.value -ne '2026-12-13' -or
+        [int]$disabledDay.gridCount -ne 1 -or
+        [string]$disabledDay.calendarActive.dataId -ne
+            'due-calendar#day-2027-01-14' -or
+        $disabledFocus.Count -ne 1 -or
+        $disabledFocus[0] -ne 'due-calendar') {
+        return ("DatePicker 越界日期格破坏了展开态/当前值/焦点：" +
+            "$($disabledDay | ConvertTo-Json -Depth 8 -Compress)")
+    }
+
+    $selected = $steps[8]
+    $selectedFocus = @($selected.focusedIds | ForEach-Object { [string]$_ })
+    if ([int]$selected.gridCount -ne 0 -or
+        $null -ne $selected.calendar -or
+        [string]$selected.due.expanded -ne 'false' -or
+        [string]$selected.due.value -ne '2026-12-20' -or
+        [string]$selected.due.controls -ne '' -or
+        $selectedFocus.Count -ne 1 -or
+        $selectedFocus[0] -ne 'due' -or
+        [string]$selected.proxy.proxyId -ne 'due' -or
+        [string]$selected.proxy.description -notmatch
+            [regex]::Escape('当前值：2026-12-20') -or
+        [string]$selected.axDue.expanded -ne 'false' -or
+        $null -ne $selected.axGrid) {
+        return ("DatePicker 选择日期后没有关闭弹层/归还焦点/同步值：" +
+            "$($selected | ConvertTo-Json -Depth 8 -Compress)")
+    }
+
+    $collapsed = $steps[9]
+    $collapsedFocus = @($collapsed.focusedIds | ForEach-Object { [string]$_ })
+    if ([int]$collapsed.gridCount -ne 0 -or
+        $null -ne $collapsed.calendar -or
+        [string]$collapsed.due.expanded -ne 'false' -or
+        [string]$collapsed.due.value -ne '2026-12-20' -or
+        [string]$collapsed.due.controls -ne '' -or
+        $collapsedFocus.Count -ne 1 -or
+        $collapsedFocus[0] -ne 'due' -or
+        [string]$collapsed.proxy.proxyId -ne 'due' -or
+        [string]$collapsed.axDue.expanded -ne 'false' -or
+        $null -ne $collapsed.axGrid) {
+        return ("DatePicker 再次默认激活没有收起日历并归还焦点：" +
+            "$($collapsed | ConvertTo-Json -Depth 8 -Compress)")
+    }
+
+    $locked = $steps[10]
+    $lockedFocus = @($locked.focusedIds | ForEach-Object { [string]$_ })
+    if ([int]$locked.gridCount -ne 0 -or
+        $null -ne $locked.calendar -or
+        [string]$locked.locked.role -ne 'combobox' -or
+        [string]$locked.locked.label -ne '锁定日期' -or
+        [string]$locked.locked.value -ne '2026-12-13' -or
+        [string]$locked.locked.expanded -ne 'false' -or
+        [string]$locked.locked.disabled -ne 'true' -or
+        [string]$locked.due.value -ne '2026-12-20' -or
+        $lockedFocus.Count -ne 1 -or
+        $lockedFocus[0] -ne 'due' -or
+        [string]$locked.proxy.proxyId -ne 'due') {
+        return ("禁用 DatePicker 打开了弹层或改变了焦点/当前值：" +
+            "$($locked | ConvertTo-Json -Depth 8 -Compress)")
+    }
+    return ''
+}
+
 function Get-WebGlRendererCheck {
     param(
         [Parameter(Mandatory)][object]$Probe,
@@ -840,7 +1762,7 @@ try {
     }
 
     # ---- 3) 真实交互：点击 TextInput -> 键入 Z -> Backspace -> Ctrl+C/V ----
-    Write-Output '==> interaction.html（真实点击 + 键盘输入 + Backspace + Ctrl+C/V）'
+    Write-Output '==> interaction.html（真实点击 + 键盘输入 + 删字 + Ctrl+C/V）'
     $interactionUrl = "http://127.0.0.1:$port/interaction.html"
     try {
         $probe = Invoke-CdpProbe -Name 'interaction' -Url $interactionUrl `
@@ -855,6 +1777,8 @@ try {
         $backspaceQValue = [string]$probe.backspaceQValue
         $selectAllReplaceValue = [string]$probe.selectAllReplaceValue
         $selectAllReplaceUndoValue = [string]$probe.selectAllReplaceUndoValue
+        $wordDeleteLeftValue = [string]$probe.wordDeleteLeftValue
+        $wordDeleteRightValue = [string]$probe.wordDeleteRightValue
         $cutValue = [string]$probe.cutValue
         $cutClipboardValue = [string]$probe.cutClipboardValue
         $pasteAfterCutValue = [string]$probe.pasteAfterCutValue
@@ -874,6 +1798,8 @@ try {
         Write-Output ("[web-smoke] 文本编辑链路 Q=$qTypedValue " +
             "undoQ=$undoQValue redoQ=$redoQValue backspace=$backspaceQValue " +
             "replace=$selectAllReplaceValue undoReplace=$selectAllReplaceUndoValue " +
+            "wordDeleteLeft='$wordDeleteLeftValue' " +
+            "wordDeleteRight='$wordDeleteRightValue' " +
             "cut='$cutValue' cutClipboard=$cutClipboardValue " +
             "pasteAfterCut=$pasteAfterCutValue")
         Write-Output ("[web-smoke] 同帧批处理 paste=$batchPasteValue " +
@@ -914,6 +1840,14 @@ try {
         } elseif ($null -eq $probe.selectAllReplaceUndoValue -or
             $selectAllReplaceUndoValue -ne 'admin') {
             Write-Output "[web-smoke] FAIL: 全选替换后 Ctrl+Z 应回到 admin，实际 $selectAllReplaceUndoValue"
+            $fail++
+        } elseif ($null -eq $probe.wordDeleteLeftValue -or
+            $wordDeleteLeftValue -ne 'alpha beta  ') {
+            Write-Output "[web-smoke] FAIL: Ctrl+Backspace 应只删一次 gamma，实际 '$wordDeleteLeftValue'"
+            $fail++
+        } elseif ($null -eq $probe.wordDeleteRightValue -or
+            $wordDeleteRightValue -ne 'beta  ') {
+            Write-Output "[web-smoke] FAIL: Ctrl+Delete 应只删一次 alpha 与分隔符，实际 '$wordDeleteRightValue'"
             $fail++
         } elseif ($null -eq $probe.cutValue -or $cutValue -ne '') {
             Write-Output "[web-smoke] FAIL: Ctrl+X 后值应为空，实际 '$cutValue'"
@@ -3000,6 +3934,177 @@ try {
         $fail++
     }
 
+    # ---- 13b) Dock 分隔条：独立 separator、方向/值、焦点与方向键 ----
+    Write-Output '==> a11y-dock.html（Dock 分隔条无障碍）'
+    try {
+        $dockUrl = "http://127.0.0.1:$port/a11y-dock.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-dock' -Url $dockUrl `
+            -UrlFragment 'a11y-dock.html' -Scale '1' -Mode 'a11y-dock' -TimeoutMs 30000
+        $steps = @($probe.steps)
+        foreach ($step in $steps) {
+            $axNames = @($step.axDockActive.relatedNodes |
+                ForEach-Object { [string]$_.name }) -join ','
+            Write-Output ("[web-smoke] Dock step key=$([string]$step.key) " +
+                "dock=$([bool]$step.dockFocused)/$([string]$step.dockActive.targetId) " +
+                "proxy='$([string]$step.proxy.description)' " +
+                "AX=$axNames")
+        }
+        $dockProblem = Test-A11yDockProbe -Probe $probe
+        if ($dockProblem) {
+            Write-Output "[web-smoke] FAIL: $dockProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] Dock separators=3 orientation=vertical/vertical/horizontal " +
+                "left=200->216 bottom=120->136 AX=separator")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 13c) SplitView：separator、默认激活聚焦与 2% 步进 ----
+    Write-Output '==> a11y-split.html（SplitView 分隔条无障碍）'
+    try {
+        $splitUrl = "http://127.0.0.1:$port/a11y-split.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-split' -Url $splitUrl `
+            -UrlFragment 'a11y-split.html' -Scale '1' -Mode 'a11y-split' -TimeoutMs 30000
+        $steps = @($probe.steps)
+        foreach ($step in $steps) {
+            Write-Output ("[web-smoke] SplitView step key=$([string]$step.key) " +
+                "value=$([string]$step.separator.valueNow) " +
+                "focus=$(@($step.focusedIds) -join ',') " +
+                "proxy='$([string]$step.proxy.description)'")
+        }
+        $splitProblem = Test-A11ySplitProbe -Probe $probe
+        if ($splitProblem) {
+            Write-Output "[web-smoke] FAIL: $splitProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] SplitView separator=1 orientation=vertical " +
+                "value=0.28->0.30 focus=split-demo AX=separator")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 13d) Slider：水平方向、默认激活聚焦与 5% 步进 ----
+    Write-Output '==> a11y-slider.html（Slider 滑杆无障碍）'
+    try {
+        $sliderUrl = "http://127.0.0.1:$port/a11y-slider.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-slider' -Url $sliderUrl `
+            -UrlFragment 'a11y-slider.html' -Scale '1' -Mode 'a11y-slider' -TimeoutMs 30000
+        $steps = @($probe.steps)
+        foreach ($step in $steps) {
+            Write-Output ("[web-smoke] Slider step key=$([string]$step.key) " +
+                "value=$([string]$step.slider.valueNow) " +
+                "focus=$(@($step.focusedIds) -join ',') " +
+                "proxy='$([string]$step.proxy.description)'")
+        }
+        $sliderProblem = Test-A11ySliderProbe -Probe $probe
+        if ($sliderProblem) {
+            Write-Output "[web-smoke] FAIL: $sliderProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] Slider role=slider orientation=horizontal " +
+                "value=0.40->0.45 focus=slider-demo AX=slider")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 13e) Checkbox / Switch / RadioGroup：状态、焦点与虚拟选项 select ----
+    Write-Output '==> a11y-toggles.html（复选框/开关/单选组无障碍）'
+    try {
+        $togglesUrl = "http://127.0.0.1:$port/a11y-toggles.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-toggles' -Url $togglesUrl `
+            -UrlFragment 'a11y-toggles.html' -Scale '1' -Mode 'a11y-toggles' -TimeoutMs 30000
+        $steps = @($probe.steps)
+        foreach ($step in $steps) {
+            Write-Output ("[web-smoke] Toggles step key=$([string]$step.key) " +
+                "checkbox=$([string]$step.checkbox.checked) " +
+                "switch=$([string]$step.switch.checked) " +
+                "radio=$([string]$step.radioGroupActive.label) " +
+                "focus=$(@($step.focusedIds) -join ',') " +
+                "proxy='$([string]$step.proxy.description)'")
+        }
+        $togglesProblem = Test-A11yTogglesProbe -Probe $probe
+        if ($togglesProblem) {
+            Write-Output "[web-smoke] FAIL: $togglesProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] Toggles checkbox=false->true switch=false->true " +
+                "radio=稳定版->每日构建 focus=控件本身 AX=checkbox/switch/radio")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 13f) 复合控件虚拟子项：默认激活后父控件持焦 ----
+    Write-Output '==> a11y-composite-focus.html（Tabs/Tree/List/Table/Accordion 激活归焦）'
+    try {
+        $compositeFocusUrl = "http://127.0.0.1:$port/a11y-composite-focus.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-composite-focus' `
+            -Url $compositeFocusUrl -UrlFragment 'a11y-composite-focus.html' `
+            -Scale '1' -Mode 'a11y-composite-focus' -TimeoutMs 30000
+        $steps = @($probe.steps)
+        foreach ($step in $steps) {
+            Write-Output ("[web-smoke] CompositeFocus step key=$([string]$step.key) " +
+                "focus=$(@($step.focusedIds) -join ',') " +
+                "table=$([string]$step.table.activeTargetLabel)/" +
+                "headerSort=$([string]$step.tableHeader.sort) " +
+                "accordion=$([string]$step.accordion.activeTargetLabel)/" +
+                "expanded=$([string]$step.accordionHeader1.expanded) " +
+                "proxy='$([string]$step.proxy.description)'")
+        }
+        $compositeFocusProblem = Test-A11yCompositeFocusProbe -Probe $probe
+        if ($compositeFocusProblem) {
+            Write-Output "[web-smoke] FAIL: $compositeFocusProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] CompositeFocus tab/tree/list/table/accordion " +
+                "default activation keeps parent focus; table header sorted; " +
+                "disabled accordion is a no-op")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- 13g) DatePicker：combobox → grid、日期导航与禁用 no-op ----
+    Write-Output '==> a11y-date-picker.html（日期选择器展开/导航/选择/禁用）'
+    try {
+        $datePickerUrl = "http://127.0.0.1:$port/a11y-date-picker.html"
+        $probe = Invoke-CdpProbe -Name 'a11y-date-picker' -Url $datePickerUrl `
+            -UrlFragment 'a11y-date-picker.html' -Scale '1' `
+            -Mode 'a11y-date-picker' -TimeoutMs 30000
+        $steps = @($probe.steps)
+        foreach ($step in $steps) {
+            Write-Output ("[web-smoke] DatePicker step key=$([string]$step.key) " +
+                "month='$([string]$step.calendar.label)' " +
+                "active=$([string]$step.calendarActive.label)/" +
+                "$([string]$step.calendarActive.dataId) " +
+                "value=$([string]$step.due.value) " +
+                "expanded=$([string]$step.due.expanded) " +
+                "focus=$(@($step.focusedIds) -join ',') " +
+                "proxy='$([string]$step.proxy.description)'")
+        }
+        $datePickerProblem = Test-A11yDatePickerProbe -Probe $probe
+        if ($datePickerProblem) {
+            Write-Output "[web-smoke] FAIL: $datePickerProblem"
+            $fail++
+        } else {
+            Write-Output ("[web-smoke] DatePicker combobox->grid " +
+                "2026-12-13->2026-12-14->2027-01-14->2026-12-14 " +
+                "select=2026-12-20 focus=due/calendar AX=grid/gridcell")
+        }
+    } catch {
+        Write-Output "[web-smoke] FAIL: $($_.Exception.Message)"
+        $fail++
+    }
+
     # ---- 13) ComboBox / MenuBar：弹层焦点、ARIA 活动项与命令回写 ----
     Write-Output '==> composites.html（ComboBox / MenuBar 键盘导航）'
     try {
@@ -3013,6 +4118,8 @@ try {
             'ArrowDown -> 中',
             'ArrowDown -> 高',
             'Enter -> 高',
+            'ARIA click -> combo open',
+            'ARIA click -> combo closed',
             'Tab -> menubar',
             'ArrowRight -> 编辑',
             'Enter -> menu',
@@ -3023,9 +4130,11 @@ try {
             Write-Output ("[web-smoke] Composites step key=$([string]$step.key) " +
                 "focus=$(@($step.focusedIds) -join ',') " +
                 "combo=$([string]$step.priorityRole)/$([string]$step.priorityValue)/" +
-                "expanded=$([string]$step.priorityExpanded) " +
+                "expanded=$([string]$step.priorityExpanded)/" +
+                "popup=$([string]$step.priorityHasPopup)/$([string]$step.priorityControls) " +
                 "list=$([string]$step.listRole)/$([string]$step.listTargetLabel) " +
-                "menubar=$([string]$step.menuBarTargetLabel) " +
+                "menubar=$([string]$step.menuBarTargetLabel)/" +
+                "$([string]$step.menuBarTargetHasPopup)/$([string]$step.menuBarTargetControls) " +
                 "menu=$([string]$step.menuPopupLabel)/$([string]$step.menuTargetLabel) " +
                 "status='$([string]$step.menuStatus)' " +
                 "ime=$([string]$step.imeLabel)/'$([string]$step.imeDescription)' " +
@@ -3054,8 +4163,10 @@ try {
                 [string]$s0.priorityLabel -ne '优先级' -or
                 [string]$s0.priorityValue -ne '请选择' -or
                 [string]$s0.priorityExpanded -ne 'false' -or
+                [string]$s0.priorityHasPopup -ne 'listbox' -or
+                [string]$s0.priorityControls -ne '' -or
                 [string]$s0.imeLabel -ne '优先级' -or
-                [string]$s0.imeDescription -notmatch [regex]::Escape('组合框；当前值：请选择')) {
+                [string]$s0.imeDescription -notmatch [regex]::Escape('组合框；已折叠；当前值：请选择')) {
                 $compositesProblem = "ComboBox Tab 聚焦/名称/值/展开态不对"
             }
         }
@@ -3071,6 +4182,8 @@ try {
                 [int]$s1.listboxCount -ne 1 -or
                 [int]$s1.optionCount -ne 3 -or
                 [string]$s1.priorityExpanded -ne 'true' -or
+                [string]$s1.priorityHasPopup -ne 'listbox' -or
+                [string]$s1.priorityControls -ne [string]$s1.listDomId -or
                 [string]$s1.imeDescription -notmatch [regex]::Escape('当前选项：低') -or
                 [string]$s1.axPriorityTarget -ne 'y901-a11y-priority-list_u23_opt0') {
                 $compositesProblem = "Enter 打开 ComboBox 列表后的 listbox/option/活动项不对"
@@ -3098,68 +4211,108 @@ try {
                 [string]$s4.priorityValue -ne '高' -or
                 [string]$s4.priorityExpanded -ne 'false' -or
                 [string]$s4.priorityStatus -ne '优先级：高' -or
+                [string]$s4.priorityHasPopup -ne 'listbox' -or
+                [string]$s4.priorityControls -ne '' -or
                 [int]$s4.listboxCount -ne 0 -or
                 [int]$s4.optionCount -ne 0 -or
-                [string]$s4.imeDescription -notmatch [regex]::Escape('当前值：高')) {
+                [string]$s4.imeDescription -notmatch [regex]::Escape('已折叠；当前值：高')) {
                 $compositesProblem = "ComboBox Enter 提交后值/状态/焦点恢复不对"
             }
         }
         if (-not $compositesProblem) {
             $s5 = $steps[5]
             $f5 = @($s5.focusedIds | ForEach-Object { [string]$_ })
-            if ($f5.Count -ne 1 -or $f5[0] -ne 'app-menu' -or
-                [string]$s5.menuBarRole -ne 'menubar' -or
-                [string]$s5.menuBarLabel -ne '应用菜单' -or
-                [string]$s5.menuBarTargetId -ne 'y901-a11y-app-menu_u23_item0' -or
-                [string]$s5.menuBarTargetRole -ne 'menuitem' -or
-                [string]$s5.menuBarTargetLabel -ne '文件' -or
-                [string]$s5.imeDescription -notmatch [regex]::Escape('当前菜单项：文件') -or
-                [string]$s5.axMenuBarTarget -ne 'y901-a11y-app-menu_u23_item0') {
-                $compositesProblem = "Tab 聚焦 MenuBar 后的 menubar/menuitem 活动项不对"
+            if ($f5.Count -ne 1 -or $f5[0] -ne 'priority-list' -or
+                [string]$s5.priorityExpanded -ne 'true' -or
+                [string]$s5.priorityHasPopup -ne 'listbox' -or
+                [string]$s5.priorityControls -ne [string]$s5.listDomId -or
+                [string]$s5.listRole -ne 'listbox' -or
+                [string]$s5.listTargetId -ne 'y901-a11y-priority-list_u23_opt2' -or
+                [string]$s5.listTargetLabel -ne '高' -or
+                [int]$s5.listboxCount -ne 1 -or
+                [int]$s5.optionCount -ne 3) {
+                $compositesProblem = "ARIA combobox 默认激活未打开控件自身的列表"
             }
         }
         if (-not $compositesProblem) {
             $s6 = $steps[6]
-            if ([string]$s6.menuBarTargetId -ne 'y901-a11y-app-menu_u23_item1' -or
-                [string]$s6.menuBarTargetLabel -ne '编辑' -or
-                [string]$s6.menuBarTargetRole -ne 'menuitem' -or
-                [string]$s6.imeDescription -notmatch [regex]::Escape('当前菜单项：编辑')) {
-                $compositesProblem = "MenuBar → 未移动到「编辑」"
+            $f6 = @($s6.focusedIds | ForEach-Object { [string]$_ })
+            if ($f6.Count -ne 1 -or $f6[0] -ne 'priority' -or
+                [string]$s6.priorityExpanded -ne 'false' -or
+                [string]$s6.priorityValue -ne '高' -or
+                [string]$s6.priorityHasPopup -ne 'listbox' -or
+                [string]$s6.priorityControls -ne '' -or
+                [int]$s6.listboxCount -ne 0 -or
+                [string]$s6.imeDescription -notmatch [regex]::Escape('已折叠；当前值：高')) {
+                $compositesProblem = "ARIA combobox 展开态默认激活未收起列表"
             }
         }
         if (-not $compositesProblem) {
             $s7 = $steps[7]
             $f7 = @($s7.focusedIds | ForEach-Object { [string]$_ })
-            if ($f7.Count -ne 1 -or $f7[0] -ne 'app-menu.menu1' -or
-                [string]$s7.menuPopupRole -ne 'menu' -or
-                [string]$s7.menuPopupLabel -ne '编辑' -or
-                [string]$s7.menuTargetId -ne 'y901-a11y-app-menu_u2e_menu1_u23_item0' -or
-                [string]$s7.menuTargetRole -ne 'menuitem' -or
-                [string]$s7.menuTargetLabel -ne '撤销' -or
-                [string]$s7.imeLabel -ne '编辑' -or
-                [string]$s7.imeDescription -notmatch [regex]::Escape('当前菜单项：撤销') -or
-                [string]$s7.axMenuTarget -ne 'y901-a11y-app-menu_u2e_menu1_u23_item0') {
-                $compositesProblem = "Enter 打开 Menu 后的 menu/menuitem 活动项不对"
+            if ($f7.Count -ne 1 -or $f7[0] -ne 'app-menu' -or
+                [string]$s7.menuBarRole -ne 'menubar' -or
+                [string]$s7.menuBarLabel -ne '应用菜单' -or
+                [string]$s7.menuBarTargetId -ne 'y901-a11y-app-menu_u23_item0' -or
+                [string]$s7.menuBarTargetRole -ne 'menuitem' -or
+                [string]$s7.menuBarTargetLabel -ne '文件' -or
+                [string]$s7.menuBarTargetHasPopup -ne 'menu' -or
+                [string]$s7.menuBarTargetControls -ne '' -or
+                [string]$s7.imeDescription -notmatch [regex]::Escape('当前菜单项：文件') -or
+                [string]$s7.axMenuBarTarget -ne 'y901-a11y-app-menu_u23_item0') {
+                $compositesProblem = "Tab 聚焦 MenuBar 后的 menubar/menuitem 活动项不对"
             }
         }
         if (-not $compositesProblem) {
             $s8 = $steps[8]
-            if ([string]$s8.menuTargetId -ne 'y901-a11y-app-menu_u2e_menu1_u23_item1' -or
-                [string]$s8.menuTargetLabel -ne '重做' -or
-                [string]$s8.imeDescription -notmatch [regex]::Escape('当前菜单项：重做') -or
-                [string]$s8.axMenuTarget -ne 'y901-a11y-app-menu_u2e_menu1_u23_item1') {
-                $compositesProblem = "Menu ↓ 未移动到「重做」"
+            if ([string]$s8.menuBarTargetId -ne 'y901-a11y-app-menu_u23_item1' -or
+                [string]$s8.menuBarTargetLabel -ne '编辑' -or
+                [string]$s8.menuBarTargetRole -ne 'menuitem' -or
+                [string]$s8.menuBarTargetHasPopup -ne 'menu' -or
+                [string]$s8.menuBarTargetControls -ne '' -or
+                [string]$s8.imeDescription -notmatch [regex]::Escape('当前菜单项：编辑')) {
+                $compositesProblem = "MenuBar → 未移动到「编辑」"
             }
         }
         if (-not $compositesProblem) {
             $s9 = $steps[9]
             $f9 = @($s9.focusedIds | ForEach-Object { [string]$_ })
-            if ($f9.Count -ne 1 -or $f9[0] -ne 'app-menu' -or
-                [int]$s9.menuCount -ne 0 -or
-                [string]$s9.menuBarTargetLabel -ne '编辑' -or
-                [string]$s9.menuStatus -ne '菜单：编辑 / 重做' -or
-                [string]$s9.priorityValue -ne '高' -or
-                [string]$s9.imeDescription -notmatch [regex]::Escape('当前菜单项：编辑')) {
+            if ($f9.Count -ne 1 -or $f9[0] -ne 'app-menu.menu1' -or
+                [string]$s9.menuPopupRole -ne 'menu' -or
+                [string]$s9.menuPopupLabel -ne '编辑' -or
+                [string]$s9.menuTargetId -ne 'y901-a11y-app-menu_u2e_menu1_u23_item0' -or
+                [string]$s9.menuTargetRole -ne 'menuitem' -or
+                [string]$s9.menuTargetLabel -ne '撤销' -or
+                [string]$s9.menuBarTargetHasPopup -ne 'menu' -or
+                [string]$s9.menuBarTargetControls -ne [string]$s9.menuPopupDomId -or
+                [string]$s9.imeLabel -ne '编辑' -or
+                [string]$s9.imeDescription -notmatch [regex]::Escape('当前菜单项：撤销') -or
+                [string]$s9.axMenuTarget -ne 'y901-a11y-app-menu_u2e_menu1_u23_item0') {
+                $compositesProblem = "Enter 打开 Menu 后的 menu/menuitem 活动项不对"
+            }
+        }
+        if (-not $compositesProblem) {
+            $s10 = $steps[10]
+            if ([string]$s10.menuTargetId -ne 'y901-a11y-app-menu_u2e_menu1_u23_item1' -or
+                [string]$s10.menuTargetLabel -ne '重做' -or
+                [string]$s10.menuBarTargetHasPopup -ne 'menu' -or
+                [string]$s10.menuBarTargetControls -ne [string]$s10.menuPopupDomId -or
+                [string]$s10.imeDescription -notmatch [regex]::Escape('当前菜单项：重做') -or
+                [string]$s10.axMenuTarget -ne 'y901-a11y-app-menu_u2e_menu1_u23_item1') {
+                $compositesProblem = "Menu ↓ 未移动到「重做」"
+            }
+        }
+        if (-not $compositesProblem) {
+            $s11 = $steps[11]
+            $f11 = @($s11.focusedIds | ForEach-Object { [string]$_ })
+            if ($f11.Count -ne 1 -or $f11[0] -ne 'app-menu' -or
+                [int]$s11.menuCount -ne 0 -or
+                [string]$s11.menuBarTargetLabel -ne '编辑' -or
+                [string]$s11.menuStatus -ne '菜单：编辑 / 重做' -or
+                [string]$s11.priorityValue -ne '高' -or
+                [string]$s11.menuBarTargetHasPopup -ne 'menu' -or
+                [string]$s11.menuBarTargetControls -ne '' -or
+                [string]$s11.imeDescription -notmatch [regex]::Escape('当前菜单项：编辑')) {
                 $compositesProblem = "Menu Enter 提交后状态/关闭/焦点恢复不对"
             }
         }
@@ -3202,6 +4355,8 @@ try {
         foreach ($step in $steps) {
             Write-Output ("[web-smoke] Overlays step key=$([string]$step.key) " +
                 "focus=$(@($step.focusedIds) -join ',') " +
+                "contextHasPopup=$([string]$step.contextHasPopup) " +
+                "contextControls=$([string]$step.contextControls) " +
                 "menu=$([string]$step.menuRole)/$([string]$step.menuTargetLabel) " +
                 "dialog=$([string]$step.dialogRole)/$([string]$step.dialogModal)/" +
                 "$([string]$step.dialogTargetLabel) " +
@@ -3227,6 +4382,9 @@ try {
             $f0 = @($s0.focusedIds | ForEach-Object { [string]$_ })
             if ([string]$s0.activeId -ne 'y901-ime' -or
                 $f0.Count -ne 1 -or $f0[0] -ne 'overlay-context__menu' -or
+                [string]$s0.contextHasPopup -ne 'menu' -or
+                [string]$s0.contextControls -eq '' -or
+                [string]$s0.contextControls -ne [string]$s0.menuDomId -or
                 [string]$s0.menuRole -ne 'menu' -or
                 [string]$s0.menuLabel -ne '编辑操作' -or
                 [string]$s0.menuTargetRole -ne 'menuitem' -or
@@ -3249,7 +4407,9 @@ try {
         if (-not $overlaysProblem) {
             $s2 = $steps[2]
             $f2 = @($s2.focusedIds | ForEach-Object { [string]$_ })
-            if ([string]$s2.menuRole -ne '' -or
+            if ([string]$s2.contextHasPopup -ne 'menu' -or
+                [string]$s2.contextControls -ne '' -or
+                [string]$s2.menuRole -ne '' -or
                 [string]$s2.status -ne '右键：粘贴' -or
                 $f2.Count -ne 0 -or
                 [int]$s2.dialogCount -ne 0) {
@@ -3260,6 +4420,8 @@ try {
             $s3 = $steps[3]
             $f3 = @($s3.focusedIds | ForEach-Object { [string]$_ })
             if ($f3.Count -ne 1 -or $f3[0] -ne 'overlay-context__menu' -or
+                [string]$s3.menuDomId -eq '' -or
+                [string]$s3.contextControls -ne [string]$s3.menuDomId -or
                 [string]$s3.menuTargetLabel -ne '复制') {
                 $overlaysProblem = "再次右键没有重新聚焦菜单第一项"
             }
@@ -3267,7 +4429,9 @@ try {
         if (-not $overlaysProblem) {
             $s4 = $steps[4]
             $f4 = @($s4.focusedIds | ForEach-Object { [string]$_ })
-            if ([string]$s4.menuRole -ne '' -or
+            if ([string]$s4.contextHasPopup -ne 'menu' -or
+                [string]$s4.contextControls -ne '' -or
+                [string]$s4.menuRole -ne '' -or
                 [string]$s4.status -ne '右键：粘贴' -or
                 $f4.Count -ne 0) {
                 $overlaysProblem = "Escape 关闭 ContextMenu 后状态或焦点不对"
@@ -4338,7 +5502,8 @@ if ($skipText.Count -gt 0) {
         exit 1
     }
 }
-$capabilities = @("渲染、HiDPI、ResizeObserver、剪贴板、真实 Ctrl+C/V、点击输入、" +
+$capabilities = @("渲染、HiDPI、ResizeObserver、剪贴板、真实 Ctrl+C/V、" +
+    "Ctrl+Backspace/Delete 按词删除、点击输入、" +
     "焦点隔离、单/双指触摸 pointer、单行 IME、多行 TextArea IME 组字/换行/全选替换、" +
     "keyup/repeat、文件拖放、ARIA 镜像、ARIA 节点激活、" +
     "表单 required/invalid 与稳定 live region 标记、ARIA 容器/内容层拓扑恢复与委托 click 重装、" +

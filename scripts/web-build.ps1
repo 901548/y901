@@ -231,7 +231,13 @@ if ($A11y) {
     $a11yDts = Get-Content www\pkg-a11y\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
     $requiredA11yExports = @(
         'y901_start_a11y',
-        'y901_start_a11y_form'
+        'y901_start_a11y_form',
+        'y901_start_a11y_dock',
+        'y901_start_a11y_split',
+        'y901_start_a11y_slider',
+        'y901_start_a11y_toggles',
+        'y901_start_a11y_composite_focus',
+        'y901_start_a11y_date_picker'
     )
     foreach ($fn in $requiredA11yExports) {
         if ($a11yDts -notmatch [regex]::Escape("export function $fn")) {
@@ -427,7 +433,7 @@ if ($Profile -eq 'release') {
 }
 Write-Output '页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）'
 if ($A11y) {
-    Write-Output '无障碍入口：www/a11y.html / www/a11y-form.html'
+    Write-Output '无障碍入口：www/a11y.html / www/a11y-form.html / www/a11y-dock.html / www/a11y-split.html / www/a11y-slider.html / www/a11y-toggles.html / www/a11y-composite-focus.html / www/a11y-date-picker.html'
 }
 if ($EditableMirror) {
     Write-Output '可编辑镜像入口：www/a11y-editable.html / www/textarea-editable.html'

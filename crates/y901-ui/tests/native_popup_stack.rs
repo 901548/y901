@@ -1242,6 +1242,9 @@ fn hiding_or_closing_the_ime_owner_drops_the_stale_candidate() {
             .is_none(),
         "reopening the same id must not resurrect an old candidate"
     );
+    // 隐藏弹层会清除框架焦点；重新打开后由调用方显式恢复焦点，
+    // 而不是让旧焦点在不可见期间隐式保留。
+    assert!(tree.set_focus(Some("ime-owner".to_string())).is_ok());
 
     assert!(tree
         .dispatch_to("ime-owner", &UiEvent::Compose("b".to_string()))

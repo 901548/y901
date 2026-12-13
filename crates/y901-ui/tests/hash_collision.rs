@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use y901_ui::{hash_semantics, InputKind, Json, Role, Semantics};
+use y901_ui::{hash_semantics, InputKind, Json, PopupKind, Role, Semantics};
 
 /// 极简 LCG：不引入 rand crate，序列可复现。
 struct Rng(u64);
@@ -110,5 +110,30 @@ fn field_boundary_is_not_ambiguous() {
         hash_semantics(Role::BUTTON, &a),
         hash_semantics(Role::BUTTON, &b),
         "字段边界必须有分隔，否则不同切分会碰撞"
+    );
+}
+
+#[test]
+fn popup_relationships_change_the_semantic_hash() {
+    let base = Semantics::default().label("due");
+    let with_popup = base.clone().has_popup(PopupKind::Grid);
+    let with_control = base.clone().controls("due-calendar");
+    let other_control = base.clone().controls("other-calendar");
+
+    let base_hash = hash_semantics(Role::COMBOBOX, &base);
+    assert_ne!(
+        base_hash,
+        hash_semantics(Role::COMBOBOX, &with_popup),
+        "aria-haspopup 变化必须触发语义失效"
+    );
+    assert_ne!(
+        base_hash,
+        hash_semantics(Role::COMBOBOX, &with_control),
+        "aria-controls 从无到有必须触发语义失效"
+    );
+    assert_ne!(
+        hash_semantics(Role::COMBOBOX, &with_control),
+        hash_semantics(Role::COMBOBOX, &other_control),
+        "aria-controls 目标变化必须触发语义失效"
     );
 }

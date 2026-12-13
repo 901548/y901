@@ -32,6 +32,18 @@
 //   Home / End、可访问项名、焦点代理和 Chrome AXTree 活动后代同步。
 // - `tabs`：在专用验收页验证 Tabs 的 Tab、左右键、Home / End、ARIA tablist、
 //   活动页签、焦点代理和 Chrome AXTree 活动后代同步。
+// - `a11y-dock`：在专用验收页验证 Dock 三条分隔条的 separator 角色、方向、
+//   当前值、默认激活后的 Dock 焦点 / activedescendant，以及方向键调整后的
+//   焦点代理播报与 ARIA 数值同步。
+// - `a11y-split`：在专用验收页验证 SplitView 的 separator 角色、方向、
+//   默认激活聚焦、方向键 2% 步进，以及焦点代理和 ARIA 数值同步。
+// - `a11y-slider`：在专用验收页验证 Slider 的滑杆角色、水平方向、
+//   默认激活聚焦、方向键 5% 步进，以及焦点代理和 ARIA 数值同步。
+// - `a11y-composite-focus`：在专用验收页验证 Tabs / TreeView / ListView /
+//   Table / Accordion 虚拟子项默认激活后的父控件归焦、活动后代、焦点代理
+//   与 Chrome AXTree 同步，并确认禁用手风琴节不会抢焦点。
+// - `a11y-date-picker`：在专用验收页验证 DatePicker 的 combobox → grid 展开、
+//   焦点代理、方向键/PageDown 导航、越界日期 no-op、选中与收起后的焦点归还。
 // - `composites`：在专用验收页验证 ComboBox 的 Enter 弹层、listbox / option、
 //   键盘选择与 MenuBar 的 menubar / menu / menuitem、命令回写。
 // - `fullscreen`：在 fullscreen.html 验证无手势调用被拒绝，真实按钮点击进入/
@@ -2101,6 +2113,39 @@ async function runInteractionMode(send) {
   );
 
   await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await send('Input.insertText', { text: 'alpha beta  gamma' });
+  await expectUserInputText(
+    'alpha beta  gamma',
+    '按词删除测试前应写入 alpha beta  gamma'
+  );
+  await dispatchCtrlKey(send, 'Backspace', 'Backspace', 8);
+  const wordDeleteLeftValue = await expectUserInputText(
+    'alpha beta  ',
+    'Ctrl+Backspace 应只删除 gamma 一次'
+  );
+  await dispatchKey(send, {
+    key: 'Home',
+    code: 'Home',
+    virtualKeyCode: 36,
+  });
+  await waitUserInput(
+    (state) =>
+      state.focused === true &&
+      state.text === 'alpha beta  ' &&
+      state.anchor === 0 &&
+      state.cursor === 0,
+    'Home 后应把 caret 移到文首'
+  );
+  await dispatchCtrlKey(send, 'Delete', 'Delete', 46);
+  const wordDeleteRightValue = await expectUserInputText(
+    'beta  ',
+    'Ctrl+Delete 应只删除 alpha 与词后分隔符一次'
+  );
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
+  await send('Input.insertText', { text: 'admin' });
+  await expectUserInputText('admin', '按词删除测试后应恢复 admin');
+
+  await dispatchCtrlKey(send, 'a', 'KeyA', 65);
   await waitUserInput(
     (state) =>
       state.focused === true &&
@@ -2130,6 +2175,8 @@ async function runInteractionMode(send) {
     backspaceQValue,
     selectAllReplaceValue,
     selectAllReplaceUndoValue,
+    wordDeleteLeftValue,
+    wordDeleteRightValue,
     clipboardBeforeCut,
     cutValue,
     cutClipboardValue,
@@ -2328,6 +2375,8 @@ async function runInteractionMode(send) {
     backspaceQValue,
     selectAllReplaceValue,
     selectAllReplaceUndoValue,
+    wordDeleteLeftValue,
+    wordDeleteRightValue,
     clipboardBeforeCut,
     cutValue,
     cutClipboardValue,
@@ -3748,12 +3797,21 @@ async function readA11ySurface(
           role,
           label: el.getAttribute('aria-label') || '',
           value,
+          orientation: el.getAttribute('aria-orientation') || '',
+          valueNow: el.getAttribute('aria-valuenow') || '',
+          valueText: el.getAttribute('aria-valuetext') || '',
+          valueMin: el.getAttribute('aria-valuemin') || '',
+          valueMax: el.getAttribute('aria-valuemax') || '',
           expanded: el.getAttribute('aria-expanded') || '',
+          hasPopup: el.getAttribute('aria-haspopup') || '',
+          controls: el.getAttribute('aria-controls') || '',
           actions: el.getAttribute('data-y901-actions') || '',
           focused: el.getAttribute('data-y901-focused') === 'true',
           sensitive: el.getAttribute('data-y901-sensitive') === 'true',
           required: el.getAttribute('aria-required') || '',
           invalid: el.getAttribute('aria-invalid') || '',
+          checked: el.getAttribute('aria-checked') || '',
+          disabled: el.getAttribute('aria-disabled') || '',
         };
       };
       const activeDescendantFor = (id) => {
@@ -3765,6 +3823,10 @@ async function readA11ySurface(
           valid: Boolean(target && container.contains(target)),
           role: target?.getAttribute('role') || '',
           label: target?.getAttribute('aria-label') || target?.textContent || '',
+          dataId: target?.getAttribute('data-y901-id') || '',
+          expanded: target?.getAttribute('aria-expanded') || '',
+          hasPopup: target?.getAttribute('aria-haspopup') || '',
+          controls: target?.getAttribute('aria-controls') || '',
         };
       };
       const focusedIds = nodes
@@ -3786,18 +3848,64 @@ async function readA11ySurface(
                 node.getAttribute('data-y901-value') ||
                 '',
           expanded: node.getAttribute('aria-expanded') || '',
+          hasPopup: node.getAttribute('aria-haspopup') || '',
+          controls: node.getAttribute('aria-controls') || '',
           actions: node.getAttribute('data-y901-actions') || '',
           selected: node.getAttribute('aria-selected') || '',
+          sort: node.getAttribute('aria-sort') || '',
           modal: node.getAttribute('aria-modal') || '',
           activeDescendant: node.getAttribute('aria-activedescendant') || '',
+          activeDescendantDataId: (() => {
+            const targetId = node.getAttribute('aria-activedescendant') || '';
+            const target = targetId ? document.getElementById(targetId) : null;
+            return target?.getAttribute('data-y901-id') || '';
+          })(),
+          activeDescendantRole: (() => {
+            const targetId = node.getAttribute('aria-activedescendant') || '';
+            const target = targetId ? document.getElementById(targetId) : null;
+            return target?.getAttribute('role') || '';
+          })(),
+          activeDescendantLabel: (() => {
+            const targetId = node.getAttribute('aria-activedescendant') || '';
+            const target = targetId ? document.getElementById(targetId) : null;
+            return (
+              target?.getAttribute('aria-label') || target?.textContent || ''
+            );
+          })(),
           focused: node.getAttribute('data-y901-focused') === 'true',
           sensitive: node.getAttribute('data-y901-sensitive') === 'true',
           required: node.getAttribute('aria-required') || '',
           invalid: node.getAttribute('aria-invalid') || '',
+          checked: node.getAttribute('aria-checked') || '',
+          disabled: node.getAttribute('aria-disabled') || '',
         };
       });
       const roleCount = (role) =>
         nodes.filter((node) => node.getAttribute('role') === role).length;
+      const separators = nodes
+        .filter((node) => node.getAttribute('role') === 'separator')
+        .map((node) => ({
+          id: node.getAttribute('data-y901-id') || '',
+          domId: node.id || '',
+          label: node.getAttribute('aria-label') || '',
+          orientation: node.getAttribute('aria-orientation') || '',
+          valueNow: node.getAttribute('aria-valuenow') || '',
+          valueText: node.getAttribute('aria-valuetext') || '',
+          valueMin: node.getAttribute('aria-valuemin') || '',
+          valueMax: node.getAttribute('aria-valuemax') || '',
+          actions: node.getAttribute('data-y901-actions') || '',
+        }));
+      const toggleEntries = (role) =>
+        nodes
+          .filter((node) => node.getAttribute('role') === role)
+          .map((node) => ({
+            id: node.getAttribute('data-y901-id') || '',
+            role,
+            label: node.getAttribute('aria-label') || '',
+            checked: node.getAttribute('aria-checked') || '',
+            actions: node.getAttribute('data-y901-actions') || '',
+            focused: node.getAttribute('data-y901-focused') === 'true',
+          }));
       const treeItems = nodes
         .filter((node) => node.getAttribute('role') === 'treeitem')
         .map((node) => ({
@@ -3952,6 +4060,22 @@ async function readA11ySurface(
         save: byId('save'),
         history: byId('history'),
         historyActive: activeDescendantFor('history'),
+        separators,
+        separatorCount: separators.length,
+        checkboxes: toggleEntries('checkbox'),
+        switches: toggleEntries('switch'),
+        radios: toggleEntries('radio'),
+        radioGroup: byId('update-channel'),
+        radioGroupActive: activeDescendantFor('update-channel'),
+         dateDue: byId('due'),
+         dateLocked: byId('locked-date'),
+         dateCalendar: byId('due-calendar'),
+         dateCalendarActive: activeDescendantFor('due-calendar'),
+         datePrev: byId('due-calendar#nav-prev'),
+         dateNext: byId('due-calendar#nav-next'),
+        dock: byId('dock-demo'),
+        dockActive: activeDescendantFor('dock-demo'),
+        slider: byId('slider-demo'),
         files: byId('files'),
         filesActive: activeDescendantFor('files'),
         tasks: byId('tasks'),
@@ -3973,6 +4097,8 @@ async function readA11ySurface(
         treeItems,
         listItemCount: roleCount('listitem'),
         tabCount: roleCount('tab'),
+         gridCount: roleCount('grid'),
+         columnHeaderCount: roleCount('columnheader'),
         listboxCount: roleCount('listbox'),
         optionCount: roleCount('option'),
         menuCount: roleCount('menu'),
@@ -3985,6 +4111,7 @@ async function readA11ySurface(
       };
     })()`
   );
+  if (!dom) return null;
 
   await send('Accessibility.enable');
   const ax = await send('Accessibility.getFullAXTree');
@@ -4124,6 +4251,105 @@ async function readA11ySurface(
         node.role?.value === 'menu' &&
         ['文件', '编辑', '视图'].includes(node.name?.value)
     ) ?? null;
+  const dockRaw =
+    rawAxNodes.find(
+      (node) =>
+        node.name?.value === '停靠区' &&
+        (node.properties ?? []).some(
+          (entry) => entry.name === 'activedescendant'
+        )
+    ) ?? null;
+  const rawProperty = (node, name) =>
+    (node?.properties ?? []).find((entry) => entry.name === name)?.value?.value ??
+    null;
+  const normalizeAxBoolean = (value) => {
+    if (value === true || value === 'true') return 'true';
+    if (value === false || value === 'false') return 'false';
+    if (value === null || value === undefined) return '';
+    return String(value);
+  };
+  const axSeparators = rawAxNodes
+    .filter((node) => ['separator', 'splitter'].includes(node.role?.value))
+    .map((node) => ({
+      nodeId: node.nodeId ?? '',
+      backendDOMNodeId: node.backendDOMNodeId ?? 0,
+      role: node.role?.value ?? '',
+      name: node.name?.value ?? '',
+      value: node.value?.value ?? '',
+      orientation: rawProperty(node, 'orientation'),
+      valuemin: rawProperty(node, 'valuemin'),
+      valuemax: rawProperty(node, 'valuemax'),
+      valuetext: rawProperty(node, 'valuetext'),
+      properties: Object.fromEntries(
+        (node.properties ?? []).map((entry) => [
+          entry.name,
+          entry.value?.value ?? null,
+        ])
+      ),
+    }));
+  const axSliders = rawAxNodes
+    .filter((node) => node.role?.value === 'slider')
+    .map((node) => ({
+      nodeId: node.nodeId ?? '',
+      backendDOMNodeId: node.backendDOMNodeId ?? 0,
+      role: node.role?.value ?? '',
+      name: node.name?.value ?? '',
+      value: node.value?.value ?? '',
+      orientation: rawProperty(node, 'orientation'),
+      valuemin: rawProperty(node, 'valuemin'),
+      valuemax: rawProperty(node, 'valuemax'),
+      valuetext: rawProperty(node, 'valuetext'),
+    }));
+  const axToggles = rawAxNodes
+    .filter((node) =>
+      ['checkbox', 'switch', 'radio'].includes(node.role?.value)
+    )
+    .map((node) => ({
+      nodeId: node.nodeId ?? '',
+      backendDOMNodeId: node.backendDOMNodeId ?? 0,
+      role: node.role?.value ?? '',
+      name: node.name?.value ?? '',
+      checked: normalizeAxBoolean(rawProperty(node, 'checked')),
+      disabled: normalizeAxBoolean(rawProperty(node, 'disabled')),
+    }));
+  const summarizeAxNode = (node) =>
+    node
+      ? {
+          role: node.role?.value ?? '',
+          name: node.name?.value ?? '',
+          value: node.value?.value ?? '',
+          description: node.description?.value ?? '',
+          disabled: normalizeAxBoolean(rawProperty(node, 'disabled')),
+          expanded: normalizeAxBoolean(rawProperty(node, 'expanded')),
+          hasPopup: String(rawProperty(node, 'hasPopup') ?? ''),
+        }
+      : null;
+  const dateDueRaw =
+    rawAxNodes.find(
+      (node) =>
+        node.role?.value === 'combobox' && node.name?.value === '截止日期'
+    ) ?? null;
+  const dateLockedRaw =
+    rawAxNodes.find(
+      (node) =>
+        node.role?.value === 'combobox' && node.name?.value === '锁定日期'
+    ) ?? null;
+  const dateGridRaw =
+    rawAxNodes.find(
+      (node) =>
+        node.role?.value === 'grid' &&
+        String(node.name?.value ?? '').startsWith('截止日期')
+    ) ?? null;
+  const datePrevRaw =
+    rawAxNodes.find(
+      (node) =>
+        node.role?.value === 'button' && node.name?.value === '上个月'
+    ) ?? null;
+  const dateNextRaw =
+    rawAxNodes.find(
+      (node) =>
+        node.role?.value === 'button' && node.name?.value === '下个月'
+    ) ?? null;
   return {
     dom,
     ax: nodes,
@@ -4134,6 +4360,16 @@ async function readA11ySurface(
     axPriorityActiveDescendant: activeDescendantOf(priorityListRaw),
     axMenuBarActiveDescendant: activeDescendantOf(menuBarRaw),
     axMenuActiveDescendant: activeDescendantOf(menuPopupRaw),
+    axDockActiveDescendant: activeDescendantOf(dockRaw),
+    axSeparators,
+    axSliders,
+    axToggles,
+    axDateDue: summarizeAxNode(dateDueRaw),
+    axDateLocked: summarizeAxNode(dateLockedRaw),
+    axDateGrid: summarizeAxNode(dateGridRaw),
+    axDatePrev: summarizeAxNode(datePrevRaw),
+    axDateNext: summarizeAxNode(dateNextRaw),
+    axDateGridActiveDescendant: activeDescendantOf(dateGridRaw),
     axActiveDescendantEntries,
     axLiveRegion,
     axSecretLeakCount,
@@ -4144,6 +4380,16 @@ async function readA11ySurface(
       table: nodes.filter((node) => node.role === 'table').length,
       cell: nodes.filter((node) => node.role === 'cell').length,
       alert: nodes.filter((node) => node.role === 'alert').length,
+      separator: nodes.filter((node) => node.role === 'separator').length,
+      splitter: nodes.filter((node) => node.role === 'splitter').length,
+      slider: nodes.filter((node) => node.role === 'slider').length,
+      checkbox: nodes.filter((node) => node.role === 'checkbox').length,
+      switch: nodes.filter((node) => node.role === 'switch').length,
+      radio: nodes.filter((node) => node.role === 'radio').length,
+      radiogroup: nodes.filter((node) => node.role === 'radiogroup').length,
+      grid: nodes.filter((node) => node.role === 'grid').length,
+      gridcell: nodes.filter((node) => node.role === 'gridcell').length,
+      columnheader: nodes.filter((node) => node.role === 'columnheader').length,
     },
   };
 }
@@ -7850,6 +8096,1252 @@ async function runTabsMode(send) {
   return { steps, treeAction };
 }
 
+async function runA11yCompositeFocusMode(send) {
+  const expectedIds = [
+    'views',
+    'views#tab1',
+    'files',
+    'files#i2',
+    'tasks',
+    'tasks#item2',
+    'data-table',
+    'data-table#r1c1',
+    'data-table#hc0',
+    'sections',
+    'sections#header1',
+    'sections#header2',
+  ];
+  const initial = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const known = new Set(surface.dom.details.map((node) => node.id));
+      return (
+        expectedIds.every((id) => known.has(id)) &&
+        surface.dom.tabCount === 3 &&
+        surface.dom.treeItemCount === 4 &&
+        surface.dom.listItemCount === 4 &&
+        surface.axRoleCounts.table === 1
+      );
+    },
+    '等待 Tabs / TreeView / ListView / Table / Accordion 进入隐藏 ARIA 镜像'
+  );
+  await evaluate(send, `document.getElementById('y901-ime')?.focus()`);
+
+  const byId = (surface, id) =>
+    surface.dom.details.find((node) => node.id === id) ?? null;
+  const control = (surface, id) => {
+    const node = byId(surface, id);
+    return {
+      focused: node?.focused === true,
+      activeTargetId: node?.activeDescendantDataId ?? '',
+      activeTargetRole: node?.activeDescendantRole ?? '',
+      activeTargetLabel: node?.activeDescendantLabel ?? '',
+      selected: node?.selected ?? '',
+      expanded: node?.expanded ?? '',
+      disabled: node?.disabled ?? '',
+      sort: node?.sort ?? '',
+    };
+  };
+  const item = (surface, id) => {
+    const node = byId(surface, id);
+    return node
+      ? {
+          role: node.role,
+          label: node.label,
+          selected: node.selected,
+          expanded: node.expanded,
+          disabled: node.disabled,
+          sort: node.sort,
+          actions: node.actions,
+        }
+      : null;
+  };
+  const axActiveFor = (surface, name) =>
+    surface.axActiveDescendantEntries.find((entry) => entry.name === name)
+      ?.activeDescendant ?? null;
+  const axFocus = (surface) => {
+    const node =
+      surface.ax.find(
+        (entry) => entry.focused === true && entry.role !== 'RootWebArea'
+      ) ?? null;
+    return node
+      ? {
+          role: node.role,
+          name: node.name,
+          value: node.value,
+          description: node.description,
+        }
+      : null;
+  };
+  const snapshot = (surface, key) => ({
+    key,
+    activeId: surface.dom.activeId,
+    focusedIds: surface.dom.focusedIds,
+    focusedCount: surface.dom.focusedCount,
+    proxy: surface.dom.ime
+      ? {
+          proxyId: surface.dom.ime.proxyId,
+          label: surface.dom.ime.label,
+          description: surface.dom.ime.description,
+        }
+      : null,
+    tabs: control(surface, 'views'),
+    tree: control(surface, 'files'),
+    list: control(surface, 'tasks'),
+    table: control(surface, 'data-table'),
+    accordion: control(surface, 'sections'),
+    tab1: item(surface, 'views#tab1'),
+    treeItem2: item(surface, 'files#i2'),
+    listItem2: item(surface, 'tasks#item2'),
+    tableCell: item(surface, 'data-table#r1c1'),
+    tableHeader: item(surface, 'data-table#hc0'),
+    accordionHeader0: item(surface, 'sections#header0'),
+    accordionHeader1: item(surface, 'sections#header1'),
+    accordionHeader2: item(surface, 'sections#header2'),
+    ax: {
+      tabs: surface.axViewsActiveDescendant,
+      tree: surface.axFilesActiveDescendant,
+      list: surface.axTasksActiveDescendant,
+      table: surface.axActiveDescendant,
+      accordion: axActiveFor(surface, '帮助分组'),
+      focus: axFocus(surface),
+    },
+  });
+  async function clickVirtual(id) {
+    const clicked = await evaluate(
+      send,
+      `(() => {
+        const id = ${JSON.stringify(id)};
+        const node = Array.from(
+          document.querySelectorAll('#y901-a11y [data-y901-id]')
+        ).find((entry) => entry.getAttribute('data-y901-id') === id);
+        if (!node) throw new Error('缺少虚拟节点 ' + id);
+        const out = {
+          id,
+          role: node.getAttribute('role') || '',
+          label: node.getAttribute('aria-label') || '',
+          disabled: node.getAttribute('aria-disabled') || '',
+        };
+        node.click();
+        return out;
+      })()`
+    );
+    return clicked;
+  }
+  function singleFocus(surface, id) {
+    return (
+      surface.dom.activeId === 'y901-ime' &&
+      surface.dom.focusedCount === 1 &&
+      surface.dom.focusedIds[0] === id
+    );
+  }
+
+  const steps = [snapshot(initial, 'initial')];
+  const clicked = {};
+
+  clicked.tab = await clickVirtual('views#tab1');
+  const tabs = await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'views') &&
+      control(surface, 'views').activeTargetId === 'views#tab1' &&
+      item(surface, 'views#tab1')?.selected === 'true' &&
+      surface.dom.ime?.proxyId === 'views' &&
+      surface.dom.ime?.label === '工作区视图' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前标签页：活动'
+      ) &&
+      surface.axViewsActiveDescendant?.relatedNodes?.[0]?.name === '活动' &&
+      surface.axViewsActiveDescendant?.relatedNodes?.[0]?.role === 'tab',
+    '等待 Tabs 虚拟页签激活后父标签栏持焦'
+  );
+  steps.push(snapshot(tabs, 'tab -> 活动'));
+
+  clicked.tree = await clickVirtual('files#i2');
+  const tree = await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'files') &&
+      control(surface, 'files').activeTargetId === 'files#i2' &&
+      item(surface, 'files#i2')?.selected === 'true' &&
+      surface.dom.ime?.proxyId === 'files' &&
+      surface.dom.ime?.label === '项目文件' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前树节点：lib.rs'
+      ) &&
+      surface.axFilesActiveDescendant?.relatedNodes?.[0]?.name === 'lib.rs',
+    '等待 TreeView 虚拟项激活后父树持焦'
+  );
+  steps.push(snapshot(tree, 'tree -> lib.rs'));
+
+  clicked.list = await clickVirtual('tasks#item2');
+  const list = await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'tasks') &&
+      control(surface, 'tasks').activeTargetId === 'tasks#item2' &&
+      item(surface, 'tasks#item2')?.selected === 'true' &&
+      surface.dom.ime?.proxyId === 'tasks' &&
+      surface.dom.ime?.label === '最近任务' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前列表项：生成报告'
+      ) &&
+      surface.axTasksActiveDescendant?.relatedNodes?.[0]?.name === '生成报告',
+    '等待 ListView 虚拟行激活后父列表持焦'
+  );
+  steps.push(snapshot(list, 'list -> 生成报告'));
+
+  clicked.cell = await clickVirtual('data-table#r1c1');
+  const cell = await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'data-table') &&
+      control(surface, 'data-table').activeTargetId ===
+        'data-table#r1c1' &&
+      control(surface, 'data-table').activeTargetRole === 'cell' &&
+      control(surface, 'data-table').activeTargetLabel === '成功' &&
+      surface.dom.ime?.proxyId === 'data-table' &&
+      surface.dom.ime?.label === '任务表格' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前单元格：成功'
+      ) &&
+      surface.axActiveDescendant?.relatedNodes?.[0]?.name === '成功',
+    '等待 Table 虚拟单元格激活后表格持焦'
+  );
+  steps.push(snapshot(cell, 'table cell -> 成功'));
+
+  // 先把焦点移到另一个控件，确保下一步表头断言真的覆盖“虚拟列头请求表格归焦”，
+  // 而不是表格本来就已经持焦。
+  await clickVirtual('views#tab0');
+  await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'views') &&
+      control(surface, 'views').activeTargetId === 'views#tab0',
+    '等待焦点从 Table 移到 Tabs 后再点击可排序列头'
+  );
+  clicked.header = await clickVirtual('data-table#hc0');
+  const header = await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'data-table') &&
+      item(surface, 'data-table#hc0')?.sort === 'ascending' &&
+      control(surface, 'data-table').activeTargetId ===
+        'data-table#r1c0' &&
+      control(surface, 'data-table').activeTargetLabel === '构建' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前单元格：构建'
+      ) &&
+      surface.axActiveDescendant?.relatedNodes?.[0]?.name === '构建',
+    '等待 Table 虚拟列标题排序后表格继续持焦'
+  );
+  steps.push(snapshot(header, 'table header -> ascending'));
+
+  clicked.accordion = await clickVirtual('sections#header1');
+  const accordion = await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'sections') &&
+      control(surface, 'sections').activeTargetId ===
+        'sections#header1' &&
+      item(surface, 'sections#header0')?.expanded === 'false' &&
+      item(surface, 'sections#header1')?.expanded === 'true' &&
+      surface.dom.ime?.proxyId === 'sections' &&
+      surface.dom.ime?.label === '帮助分组' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前按钮：高级'
+      ) &&
+      String(surface.dom.ime?.description ?? '').includes('已展开') &&
+      axActiveFor(surface, '帮助分组')?.relatedNodes?.[0]?.name === '高级',
+    '等待 Accordion 虚拟头部激活后手风琴持焦'
+  );
+  steps.push(snapshot(accordion, 'accordion -> 高级'));
+
+  // 同样先把焦点移走，禁用手风琴节若错误地请求归焦，下面会直接失败。
+  await clickVirtual('views#tab0');
+  await waitForA11ySurface(
+    send,
+    (surface) =>
+      singleFocus(surface, 'views') &&
+      control(surface, 'views').activeTargetId === 'views#tab0',
+    '等待焦点从 Accordion 移到 Tabs 后再点击禁用节'
+  );
+  clicked.disabled = await clickVirtual('sections#header2');
+  if (clicked.disabled.disabled !== 'true') {
+    throw new Error(
+      `禁用手风琴头部未暴露 aria-disabled：${JSON.stringify(clicked.disabled)}`
+    );
+  }
+  await sleep(300);
+  const disabled = await readA11ySurface(send);
+  if (
+    !singleFocus(disabled, 'views') ||
+    control(disabled, 'sections').activeTargetId !== 'sections#header1' ||
+    item(disabled, 'sections#header2')?.expanded === 'true' ||
+    control(disabled, 'sections').focused
+  ) {
+    throw new Error(
+      `禁用手风琴头部抢走了焦点或改变了展开态：${JSON.stringify(
+        snapshot(disabled, 'disabled no-op')
+      )}`
+    );
+  }
+  steps.push(snapshot(disabled, 'disabled no-op'));
+
+  return {
+    clicked,
+    steps,
+    axRoleCounts: initial.axRoleCounts,
+  };
+}
+
+async function runA11yDatePickerMode(send) {
+  const dueId = 'due';
+  const lockedId = 'locked-date';
+  const gridId = 'due-calendar';
+  const dayId = (date) => `${gridId}#day-${date}`;
+  const initial = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.dateDue?.role === 'combobox' &&
+      surface.dom.dateDue?.label === '截止日期' &&
+      surface.dom.dateDue?.value === '2026-12-13' &&
+      surface.dom.dateDue?.expanded === 'false' &&
+      surface.dom.dateDue?.hasPopup === 'grid' &&
+      surface.dom.dateDue?.controls === '' &&
+      String(surface.dom.dateDue?.actions ?? '').includes('select') &&
+      String(surface.dom.dateDue?.actions ?? '').includes('expand') &&
+      String(surface.dom.dateDue?.actions ?? '').includes('collapse') &&
+      surface.dom.dateLocked?.role === 'combobox' &&
+      surface.dom.dateLocked?.label === '锁定日期' &&
+      surface.dom.dateLocked?.disabled === 'true' &&
+      surface.dom.dateLocked?.hasPopup === 'grid' &&
+      surface.dom.dateLocked?.controls === '' &&
+      surface.dom.gridCount === 0 &&
+      surface.axDateDue?.role === 'combobox' &&
+      surface.axDateDue?.name === '截止日期' &&
+      surface.axDateDue?.expanded === 'false' &&
+      surface.axDateDue?.hasPopup === 'grid' &&
+      surface.axDateLocked?.disabled === 'true' &&
+      surface.axRoleCounts.grid === 0,
+    '等待 DatePicker 折叠态进入隐藏 ARIA 镜像与 Chrome AXTree'
+  );
+  await evaluate(send, `document.getElementById('y901-ime')?.focus()`);
+
+  function snapshot(surface, key) {
+    const control = (node) =>
+      node
+        ? {
+            domId: node.domId,
+            role: node.role,
+            label: node.label,
+            value: node.value,
+            expanded: node.expanded,
+            hasPopup: node.hasPopup,
+            controls: node.controls,
+            actions: node.actions,
+            focused: node.focused,
+            disabled: node.disabled,
+          }
+        : null;
+    return {
+      key,
+      activeId: surface.dom.activeId,
+      focusedIds: surface.dom.focusedIds,
+      focusedCount: surface.dom.focusedCount,
+      due: control(surface.dom.dateDue),
+      locked: control(surface.dom.dateLocked),
+      calendar: control(surface.dom.dateCalendar),
+      calendarActive: surface.dom.dateCalendarActive,
+      prev: control(surface.dom.datePrev),
+      next: control(surface.dom.dateNext),
+      gridCount: surface.dom.gridCount,
+      columnHeaderCount: surface.dom.columnHeaderCount,
+      proxy: surface.dom.ime
+        ? {
+            proxyId: surface.dom.ime.proxyId,
+            label: surface.dom.ime.label,
+            description: surface.dom.ime.description,
+          }
+        : null,
+      axDue: surface.axDateDue,
+      axLocked: surface.axDateLocked,
+      axGrid: surface.axDateGrid,
+      axPrev: surface.axDatePrev,
+      axNext: surface.axDateNext,
+      axGridActive:
+        surface.axDateGridActiveDescendant?.relatedNodes?.[0] ?? null,
+    };
+  }
+
+  async function clickVirtual(id) {
+    return evaluate(
+      send,
+      `(() => {
+        const id = ${JSON.stringify(id)};
+        const node = Array.from(
+          document.querySelectorAll('#y901-a11y [data-y901-id]')
+        ).find((entry) => entry.getAttribute('data-y901-id') === id);
+        if (!node) throw new Error('缺少 DatePicker 虚拟节点 ' + id);
+        const out = {
+          id,
+          role: node.getAttribute('role') || '',
+          label: node.getAttribute('aria-label') || '',
+          disabled: node.getAttribute('aria-disabled') || '',
+        };
+        node.click();
+        return out;
+      })()`
+    );
+  }
+
+  const steps = [snapshot(initial, 'initial')];
+  const clicked = {};
+
+  clicked.due = await clickVirtual(dueId);
+  const opened = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.dateDue?.expanded === 'true' &&
+      surface.dom.dateDue?.hasPopup === 'grid' &&
+      surface.dom.dateDue?.controls === surface.dom.dateCalendar?.domId &&
+      surface.dom.gridCount === 1 &&
+      surface.dom.dateCalendar?.role === 'grid' &&
+      String(surface.dom.dateCalendar?.label ?? '').startsWith('截止日期') &&
+      surface.dom.dateCalendarActive?.valid === true &&
+      surface.dom.dateCalendarActive?.dataId === dayId('2026-12-13') &&
+      surface.dom.dateCalendarActive?.role === 'gridcell' &&
+      surface.dom.focusedIds.length === 1 &&
+      surface.dom.focusedIds[0] === gridId &&
+      surface.dom.ime?.proxyId === gridId &&
+      String(surface.dom.ime?.description ?? '').includes('网格') &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前单元格：2026-12-13'
+      ) &&
+      surface.axDateGrid?.role === 'grid' &&
+      surface.axDateDue?.hasPopup === 'grid' &&
+      surface.axDateGridActiveDescendant?.relatedNodes?.[0]?.role ===
+        'gridcell' &&
+      surface.axDateGridActiveDescendant?.relatedNodes?.[0]?.name ===
+        '2026-12-13',
+    '等待 DatePicker 打开日历并聚焦活动日期格'
+  );
+  steps.push(snapshot(opened, 'open'));
+
+  clicked.nextMonth = await clickVirtual(`${gridId}#nav-next`);
+  const nextMonthButton = await waitForA11ySurface(
+    send,
+    (surface) =>
+      String(surface.dom.dateCalendar?.label ?? '').includes('2027年01月') &&
+      surface.dom.dateCalendarActive?.dataId === dayId('2027-01-13') &&
+      surface.dom.dateDue?.value === '2026-12-13' &&
+      surface.dom.dateDue?.expanded === 'true' &&
+      surface.dom.focusedIds.length === 1 &&
+      surface.dom.focusedIds[0] === gridId &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前单元格：2027-01-13'
+      ) &&
+      surface.axDateGridActiveDescendant?.relatedNodes?.[0]?.name ===
+        '2027-01-13' &&
+      surface.axDateNext?.role === 'button' &&
+      surface.axDateNext?.name === '下个月',
+    '等待下个月按钮切到 2027 年 1 月且不提交日期'
+  );
+  steps.push(snapshot(nextMonthButton, 'next month button -> 2027-01-13'));
+
+  clicked.prevMonth = await clickVirtual(`${gridId}#nav-prev`);
+  const previousMonthButton = await waitForA11ySurface(
+    send,
+    (surface) =>
+      String(surface.dom.dateCalendar?.label ?? '').includes('2026年12月') &&
+      surface.dom.dateCalendarActive?.dataId === dayId('2026-12-13') &&
+      surface.dom.dateDue?.value === '2026-12-13' &&
+      surface.dom.dateDue?.expanded === 'true' &&
+      surface.dom.focusedIds.length === 1 &&
+      surface.dom.focusedIds[0] === gridId &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前单元格：2026-12-13'
+      ) &&
+      surface.axDateGridActiveDescendant?.relatedNodes?.[0]?.name ===
+        '2026-12-13' &&
+      surface.axDatePrev?.role === 'button' &&
+      surface.axDatePrev?.name === '上个月',
+    '等待上个月按钮回到 2026 年 12 月且不提交日期'
+  );
+  steps.push(
+    snapshot(previousMonthButton, 'previous month button -> 2026-12-13')
+  );
+
+  await dispatchKey(send, {
+    key: 'ArrowRight',
+    code: 'ArrowRight',
+    virtualKeyCode: 39,
+  });
+  const right = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.dateCalendarActive?.dataId === dayId('2026-12-14') &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前单元格：2026-12-14'
+      ) &&
+      surface.axDateGridActiveDescendant?.relatedNodes?.[0]?.name ===
+        '2026-12-14',
+    '等待 ArrowRight 把活动日期从 13 日移到 14 日'
+  );
+  steps.push(snapshot(right, 'right -> 14'));
+
+  await dispatchKey(send, {
+    key: 'PageDown',
+    code: 'PageDown',
+    virtualKeyCode: 34,
+  });
+  const nextMonth = await waitForA11ySurface(
+    send,
+    (surface) =>
+      String(surface.dom.dateCalendar?.label ?? '').includes('2027年01月') &&
+      surface.dom.dateCalendarActive?.dataId === dayId('2027-01-14') &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前单元格：2027-01-14'
+      ),
+    '等待 PageDown 切到下个月并保留 14 日'
+  );
+  steps.push(snapshot(nextMonth, 'page down -> 2027-01-14'));
+
+  clicked.disabledDay = await clickVirtual(dayId('2027-01-16'));
+  if (clicked.disabledDay.disabled !== 'true') {
+    throw new Error(
+      `越界日期格未暴露 aria-disabled：${JSON.stringify(clicked.disabledDay)}`
+    );
+  }
+  await sleep(300);
+  const disabledDay = await readA11ySurface(send);
+  if (
+    disabledDay.dom.gridCount !== 1 ||
+    disabledDay.dom.dateDue?.expanded !== 'true' ||
+    disabledDay.dom.dateDue?.value !== '2026-12-13' ||
+    disabledDay.dom.dateCalendarActive?.dataId !== dayId('2027-01-14') ||
+    disabledDay.dom.focusedIds.length !== 1 ||
+    disabledDay.dom.focusedIds[0] !== gridId
+  ) {
+    throw new Error(
+      `越界日期格破坏了弹层/焦点/当前值：${JSON.stringify(
+        snapshot(disabledDay, 'disabled day no-op')
+      )}`
+    );
+  }
+  steps.push(snapshot(disabledDay, 'disabled day no-op'));
+
+  await dispatchKey(send, {
+    key: 'PageUp',
+    code: 'PageUp',
+    virtualKeyCode: 33,
+  });
+  const previousMonth = await waitForA11ySurface(
+    send,
+    (surface) =>
+      String(surface.dom.dateCalendar?.label ?? '').includes('2026年12月') &&
+      surface.dom.dateCalendarActive?.dataId === dayId('2026-12-14'),
+    '等待 PageUp 回到 2026 年 12 月'
+  );
+  steps.push(snapshot(previousMonth, 'page up -> 2026-12-14'));
+
+  clicked.select = await clickVirtual(dayId('2026-12-20'));
+  const selected = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.gridCount === 0 &&
+      surface.dom.dateCalendar === null &&
+      surface.dom.dateDue?.expanded === 'false' &&
+      surface.dom.dateDue?.value === '2026-12-20' &&
+      surface.dom.dateDue?.controls === '' &&
+      surface.dom.focusedIds.length === 1 &&
+      surface.dom.focusedIds[0] === dueId &&
+      surface.dom.ime?.proxyId === dueId &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前值：2026-12-20'
+      ) &&
+      surface.axDateDue?.expanded === 'false' &&
+      surface.axRoleCounts.grid === 0,
+    '等待选择 2026-12-20 后关闭弹层并把焦点归还 DatePicker'
+  );
+  steps.push(snapshot(selected, 'select -> 2026-12-20'));
+
+  clicked.reopen = await clickVirtual(dueId);
+  await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.gridCount === 1 &&
+      surface.dom.dateDue?.expanded === 'true' &&
+      surface.dom.focusedIds[0] === gridId,
+    '等待 DatePicker 再次打开日历'
+  );
+  clicked.collapse = await clickVirtual(dueId);
+  const collapsed = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.gridCount === 0 &&
+      surface.dom.dateDue?.expanded === 'false' &&
+      surface.dom.dateDue?.value === '2026-12-20' &&
+      surface.dom.dateDue?.controls === '' &&
+      surface.dom.focusedIds.length === 1 &&
+      surface.dom.focusedIds[0] === dueId &&
+      surface.dom.ime?.proxyId === dueId,
+    '等待展开态默认激活收起日历并把焦点归还 DatePicker'
+  );
+  steps.push(snapshot(collapsed, 'collapse -> DatePicker'));
+
+  clicked.locked = await clickVirtual(lockedId);
+  if (clicked.locked.disabled !== 'true') {
+    throw new Error(
+      `禁用 DatePicker 未暴露 aria-disabled：${JSON.stringify(clicked.locked)}`
+    );
+  }
+  await sleep(300);
+  const locked = await readA11ySurface(send);
+  if (
+    locked.dom.gridCount !== 0 ||
+    locked.dom.dateLocked?.expanded !== 'false' ||
+    locked.dom.focusedIds.length !== 1 ||
+    locked.dom.focusedIds[0] !== dueId ||
+    locked.dom.dateDue?.value !== '2026-12-20'
+  ) {
+    throw new Error(
+      `禁用 DatePicker 打开了弹层或抢走了焦点：${JSON.stringify(
+        snapshot(locked, 'locked no-op')
+      )}`
+    );
+  }
+  steps.push(snapshot(locked, 'locked no-op'));
+
+  return {
+    clicked,
+    steps,
+    axRoleCounts: initial.axRoleCounts,
+  };
+}
+
+async function runA11yDockMode(send) {
+  const initial = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.separatorCount === 3 &&
+      surface.dom.dock?.role === 'group' &&
+      surface.axSeparators.length === 3,
+    '等待 Dock 的三条分隔条进入隐藏 ARIA 镜像'
+  );
+  await evaluate(send, `document.getElementById('y901-ime')?.focus()`);
+
+  function snapshot(surface, key) {
+    const axFocus =
+      surface.ax.find(
+        (node) => node.focused === true && node.role !== 'RootWebArea'
+      ) ?? null;
+    return {
+      key,
+      activeId: surface.dom.activeId,
+      focusedIds: surface.dom.focusedIds,
+      dockFocused: surface.dom.dock?.focused === true,
+      dockActive: surface.dom.dockActive,
+      separators: Array.isArray(surface.dom.separators)
+        ? surface.dom.separators.map((separator) => ({
+            id: separator.id,
+            label: separator.label,
+            orientation: separator.orientation,
+            valueNow: separator.valueNow,
+            valueText: separator.valueText,
+            valueMin: separator.valueMin,
+            valueMax: separator.valueMax,
+            actions: separator.actions,
+          }))
+        : [],
+      proxy: surface.dom.ime
+        ? {
+            proxyId: surface.dom.ime.proxyId,
+            label: surface.dom.ime.label,
+            description: surface.dom.ime.description,
+            activeDescendant: surface.dom.ime.activeDescendant,
+          }
+        : null,
+      axDockActive: surface.axDockActiveDescendant,
+      axSeparators: surface.axSeparators,
+      axFocus: axFocus
+        ? {
+            role: axFocus.role,
+            name: axFocus.name,
+            value: axFocus.value,
+            description: axFocus.description,
+          }
+        : null,
+    };
+  }
+
+  async function clickSeparator(id) {
+    await evaluate(
+      send,
+      `(() => {
+        const id = ${JSON.stringify(id)};
+        const el = Array.from(
+          document.querySelectorAll('#y901-a11y [data-y901-id]')
+        ).find((node) => node.getAttribute('data-y901-id') === id);
+        if (!el) throw new Error('缺少分隔条 ' + id);
+        el.click();
+        return true;
+      })()`
+    );
+  }
+
+  const steps = [snapshot(initial, 'initial')];
+
+  await clickSeparator('dock-demo#split-left');
+  const left = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.dock?.focused === true &&
+      surface.dom.dockActive?.targetId.endsWith('split-left') &&
+      surface.dom.dockActive?.role === 'separator' &&
+      surface.dom.ime?.proxyId === 'dock-demo' &&
+      String(surface.dom.ime?.label ?? '') === '停靠区' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前分隔条：左侧分隔条'
+      ) &&
+      String(surface.dom.ime?.description ?? '').includes('垂直') &&
+      String(surface.dom.ime?.description ?? '').includes('当前值：200') &&
+      surface.axDockActiveDescendant?.relatedNodes?.[0]?.name === '左侧分隔条',
+    '等待左侧分隔条默认激活并聚焦 Dock'
+  );
+  steps.push(snapshot(left, 'click-left'));
+
+  await dispatchKey(send, {
+    key: 'ArrowRight',
+    code: 'ArrowRight',
+    virtualKeyCode: 39,
+  });
+  const leftStepped = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const separator = surface.dom.separators.find(
+        (entry) => entry.id === 'dock-demo#split-left'
+      );
+      return (
+        separator?.valueNow === '216' &&
+        separator?.valueText === '216' &&
+        String(surface.dom.ime?.description ?? '').includes('当前值：216')
+      );
+    },
+    '等待 ArrowRight 把左侧分隔条从 200 调到 216'
+  );
+  steps.push(snapshot(leftStepped, 'left +16'));
+
+  await clickSeparator('dock-demo#split-bottom');
+  const bottom = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.dockActive?.targetId.endsWith('split-bottom') &&
+      surface.dom.dockActive?.role === 'separator' &&
+      String(surface.dom.ime?.description ?? '').includes(
+        '当前分隔条：底部分隔条'
+      ) &&
+      String(surface.dom.ime?.description ?? '').includes('水平') &&
+      String(surface.dom.ime?.description ?? '').includes('当前值：120') &&
+      surface.axDockActiveDescendant?.relatedNodes?.[0]?.name === '底部分隔条',
+    '等待底部分隔条成为活动后代'
+  );
+  steps.push(snapshot(bottom, 'click-bottom'));
+
+  await dispatchKey(send, {
+    key: 'ArrowUp',
+    code: 'ArrowUp',
+    virtualKeyCode: 38,
+  });
+  const bottomStepped = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const separator = surface.dom.separators.find(
+        (entry) => entry.id === 'dock-demo#split-bottom'
+      );
+      return (
+        separator?.valueNow === '136' &&
+        separator?.valueText === '136' &&
+        String(surface.dom.ime?.description ?? '').includes('当前值：136')
+      );
+    },
+    '等待 ArrowUp 把底部分隔条从 120 调到 136'
+  );
+  steps.push(snapshot(bottomStepped, 'bottom +16'));
+
+  return {
+    steps,
+    axSeparators: initial.axSeparators,
+    axRoleCounts: initial.axRoleCounts,
+  };
+}
+
+async function runA11ySplitMode(send) {
+  const splitId = 'split-demo';
+  const splitLabel = '编辑分栏';
+  const initial = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const separator = surface.dom.separators.find(
+        (entry) => entry.id === splitId
+      );
+      return (
+        separator?.label === splitLabel &&
+        separator?.orientation === 'vertical' &&
+        separator?.valueNow === '0.28' &&
+        separator?.valueText === '0.28' &&
+        surface.axSeparators.some(
+          (node) =>
+            node.name === splitLabel &&
+            ['separator', 'splitter'].includes(node.role) &&
+            node.orientation === 'vertical'
+        )
+      );
+    },
+    '等待 SplitView 分隔条进入隐藏 ARIA 镜像与 Chrome AXTree'
+  );
+  await evaluate(send, `document.getElementById('y901-ime')?.focus()`);
+
+  function snapshot(surface, key) {
+    const separator = surface.dom.separators.find(
+      (entry) => entry.id === splitId
+    );
+    const axSeparator = surface.axSeparators.find(
+      (node) => node.name === splitLabel
+    );
+    return {
+      key,
+      activeId: surface.dom.activeId,
+      focusedIds: surface.dom.focusedIds,
+      separator: separator
+        ? {
+            id: separator.id,
+            label: separator.label,
+            orientation: separator.orientation,
+            valueNow: separator.valueNow,
+            valueText: separator.valueText,
+            valueMin: separator.valueMin,
+            valueMax: separator.valueMax,
+            actions: separator.actions,
+          }
+        : null,
+      proxy: surface.dom.ime
+        ? {
+            proxyId: surface.dom.ime.proxyId,
+            label: surface.dom.ime.label,
+            description: surface.dom.ime.description,
+          }
+        : null,
+      axSeparator: axSeparator
+        ? {
+            role: axSeparator.role,
+            name: axSeparator.name,
+            value: axSeparator.value,
+            orientation: axSeparator.orientation,
+            valuetext: axSeparator.valuetext,
+          }
+        : null,
+    };
+  }
+
+  const steps = [snapshot(initial, 'initial')];
+
+  await evaluate(
+    send,
+    `(() => {
+      const el = Array.from(
+        document.querySelectorAll('#y901-a11y [data-y901-id]')
+      ).find((node) => node.getAttribute('data-y901-id') === ${JSON.stringify(splitId)});
+      if (!el) throw new Error('缺少 SplitView 分隔条 ${splitId}');
+      el.click();
+      return true;
+    })()`
+  );
+  const focused = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.focusedIds.length === 1 &&
+      surface.dom.focusedIds[0] === splitId &&
+      surface.dom.ime?.proxyId === splitId &&
+      surface.dom.ime?.label === splitLabel &&
+      String(surface.dom.ime?.description ?? '').includes('分隔条') &&
+      String(surface.dom.ime?.description ?? '').includes('垂直') &&
+      String(surface.dom.ime?.description ?? '').includes('当前值：0.28'),
+    '等待 SplitView 默认激活并同步焦点代理'
+  );
+  steps.push(snapshot(focused, 'click'));
+
+  await dispatchKey(send, {
+    key: 'ArrowRight',
+    code: 'ArrowRight',
+    virtualKeyCode: 39,
+  });
+  const stepped = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const separator = surface.dom.separators.find(
+        (entry) => entry.id === splitId
+      );
+      return (
+        separator?.valueNow === '0.30' &&
+        separator?.valueText === '0.30' &&
+        String(surface.dom.ime?.description ?? '').includes('当前值：0.30')
+      );
+    },
+    '等待 ArrowRight 把 SplitView 比例从 0.28 调到 0.30'
+  );
+  steps.push(snapshot(stepped, 'right +2%'));
+
+  return {
+    steps,
+    axSeparators: initial.axSeparators,
+    axRoleCounts: initial.axRoleCounts,
+  };
+}
+
+async function runA11ySliderMode(send) {
+  const sliderId = 'slider-demo';
+  const sliderLabel = '音量';
+  const initial = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const slider = surface.dom.slider;
+      return (
+        slider?.role === 'slider' &&
+        slider?.label === sliderLabel &&
+        slider?.orientation === 'horizontal' &&
+        slider?.valueNow === '0.40' &&
+        slider?.valueText === '0.40' &&
+        surface.axSliders.some(
+          (node) =>
+            node.name === sliderLabel &&
+            node.role === 'slider' &&
+            node.orientation === 'horizontal'
+        )
+      );
+    },
+    '等待 Slider 进入隐藏 ARIA 镜像与 Chrome AXTree'
+  );
+  await evaluate(send, `document.getElementById('y901-ime')?.focus()`);
+
+  function snapshot(surface, key) {
+    const slider = surface.dom.slider;
+    const axSlider = surface.axSliders.find(
+      (node) => node.name === sliderLabel
+    );
+    return {
+      key,
+      activeId: surface.dom.activeId,
+      focusedIds: surface.dom.focusedIds,
+      slider: slider
+        ? {
+            id: sliderId,
+            role: slider.role,
+            label: slider.label,
+            orientation: slider.orientation,
+            value: slider.value,
+            valueNow: slider.valueNow,
+            valueText: slider.valueText,
+            valueMin: slider.valueMin,
+            valueMax: slider.valueMax,
+            actions: slider.actions,
+          }
+        : null,
+      proxy: surface.dom.ime
+        ? {
+            proxyId: surface.dom.ime.proxyId,
+            label: surface.dom.ime.label,
+            description: surface.dom.ime.description,
+          }
+        : null,
+      axSlider: axSlider
+        ? {
+            role: axSlider.role,
+            name: axSlider.name,
+            value: axSlider.value,
+            orientation: axSlider.orientation,
+            valuetext: axSlider.valuetext,
+          }
+        : null,
+    };
+  }
+
+  const steps = [snapshot(initial, 'initial')];
+
+  await evaluate(
+    send,
+    `(() => {
+      const el = Array.from(
+        document.querySelectorAll('#y901-a11y [data-y901-id]')
+      ).find((node) => node.getAttribute('data-y901-id') === ${JSON.stringify(sliderId)});
+      if (!el) throw new Error('缺少 Slider ${sliderId}');
+      el.click();
+      return true;
+    })()`
+  );
+  const focused = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.focusedIds.length === 1 &&
+      surface.dom.focusedIds[0] === sliderId &&
+      surface.dom.ime?.proxyId === sliderId &&
+      surface.dom.ime?.label === sliderLabel &&
+      String(surface.dom.ime?.description ?? '').includes('滑块') &&
+      String(surface.dom.ime?.description ?? '').includes('水平') &&
+      String(surface.dom.ime?.description ?? '').includes('当前值：0.40'),
+    '等待 Slider 默认激活并同步焦点代理'
+  );
+  steps.push(snapshot(focused, 'click'));
+
+  await dispatchKey(send, {
+    key: 'ArrowRight',
+    code: 'ArrowRight',
+    virtualKeyCode: 39,
+  });
+  const stepped = await waitForA11ySurface(
+    send,
+    (surface) =>
+      surface.dom.slider?.valueNow === '0.45' &&
+      surface.dom.slider?.valueText === '0.45' &&
+      String(surface.dom.ime?.description ?? '').includes('当前值：0.45'),
+    '等待 ArrowRight 把 Slider 从 0.40 调到 0.45'
+  );
+  steps.push(snapshot(stepped, 'right +5%'));
+
+  return {
+    steps,
+    axSliders: initial.axSliders,
+    axRoleCounts: initial.axRoleCounts,
+  };
+}
+
+async function runA11yTogglesMode(send) {
+  const checkboxId = 'sync-check';
+  const checkboxLabel = '启用同步';
+  const switchId = 'auto-save-switch';
+  const switchLabel = '自动保存';
+  const groupId = 'update-channel';
+  const groupLabel = '更新通道';
+  const radioLabels = ['稳定版', '测试版', '每日构建'];
+
+  const initial = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const checkbox = surface.dom.checkboxes.find(
+        (entry) => entry.id === checkboxId
+      );
+      const toggle = surface.dom.switches.find(
+        (entry) => entry.id === switchId
+      );
+      const radios = surface.dom.radios;
+      const radioGroup = surface.dom.radioGroup;
+      const axCheckbox = surface.axToggles.find(
+        (node) => node.role === 'checkbox' && node.name === checkboxLabel
+      );
+      const axSwitch = surface.axToggles.find(
+        (node) => node.role === 'switch' && node.name === switchLabel
+      );
+      const axRadios = surface.axToggles.filter(
+        (node) => node.role === 'radio'
+      );
+      return (
+        checkbox?.label === checkboxLabel &&
+        checkbox?.checked === 'false' &&
+        toggle?.label === switchLabel &&
+        toggle?.checked === 'false' &&
+        radioGroup?.role === 'radiogroup' &&
+        radioGroup?.label === groupLabel &&
+        surface.dom.radioGroupActive?.valid === true &&
+        surface.dom.radioGroupActive?.targetId ===
+          'y901-a11y-update-channel_u23_opt0' &&
+        radios.length === radioLabels.length &&
+        radioLabels.every((label, index) => radios[index]?.label === label) &&
+        radios[0]?.checked === 'true' &&
+        radios.slice(1).every((entry) => entry.checked === 'false') &&
+        axCheckbox?.checked === 'false' &&
+        axSwitch?.checked === 'false' &&
+        axRadios.length === radioLabels.length &&
+        radioLabels.every(
+          (label, index) =>
+            axRadios.find((node) => node.name === label)?.checked ===
+            (index === 0 ? 'true' : 'false')
+        )
+      );
+    },
+    '等待 Checkbox / Switch / RadioGroup 进入隐藏 ARIA 镜像与 Chrome AXTree'
+  );
+  await evaluate(send, `document.getElementById('y901-ime')?.focus()`);
+
+  function snapshot(surface, key) {
+    const checkbox = surface.dom.checkboxes.find(
+      (entry) => entry.id === checkboxId
+    );
+    const toggle = surface.dom.switches.find(
+      (entry) => entry.id === switchId
+    );
+    const radioGroup = surface.dom.radioGroup;
+    const axNames = new Set([checkboxLabel, switchLabel, ...radioLabels]);
+    return {
+      key,
+      activeId: surface.dom.activeId,
+      focusedIds: surface.dom.focusedIds,
+      checkbox: checkbox
+        ? {
+            id: checkbox.id,
+            role: checkbox.role,
+            label: checkbox.label,
+            checked: checkbox.checked,
+            actions: checkbox.actions,
+          }
+        : null,
+      switch: toggle
+        ? {
+            id: toggle.id,
+            role: toggle.role,
+            label: toggle.label,
+            checked: toggle.checked,
+            actions: toggle.actions,
+          }
+        : null,
+      radioGroup: radioGroup
+        ? {
+            id: radioGroup.id,
+            role: radioGroup.role,
+            label: radioGroup.label,
+          }
+        : null,
+      radioGroupActive: surface.dom.radioGroupActive,
+      radios: surface.dom.radios.map((entry) => ({
+        id: entry.id,
+        label: entry.label,
+        checked: entry.checked,
+        actions: entry.actions,
+      })),
+      proxy: surface.dom.ime
+        ? {
+            proxyId: surface.dom.ime.proxyId,
+            label: surface.dom.ime.label,
+            description: surface.dom.ime.description,
+          }
+        : null,
+      axToggles: surface.axToggles
+        .filter((node) => axNames.has(node.name))
+        .map((node) => ({
+          role: node.role,
+          name: node.name,
+          checked: node.checked,
+        })),
+    };
+  }
+
+  const clickHidden = async (id) => {
+    await evaluate(
+      send,
+      `(() => {
+        const el = Array.from(
+          document.querySelectorAll('#y901-a11y [data-y901-id]')
+        ).find((node) => node.getAttribute('data-y901-id') === ${JSON.stringify(id)});
+        if (!el) throw new Error('缺少无障碍节点 ${id}');
+        el.click();
+        return true;
+      })()`
+    );
+  };
+
+  const steps = [snapshot(initial, 'initial')];
+
+  await clickHidden(checkboxId);
+  const checkboxOn = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const checkbox = surface.dom.checkboxes.find(
+        (entry) => entry.id === checkboxId
+      );
+      const axCheckbox = surface.axToggles.find(
+        (node) => node.role === 'checkbox' && node.name === checkboxLabel
+      );
+      return (
+        checkbox?.checked === 'true' &&
+        axCheckbox?.checked === 'true' &&
+        surface.dom.focusedIds.length === 1 &&
+        surface.dom.focusedIds[0] === checkboxId &&
+        surface.dom.ime?.proxyId === checkboxId &&
+        surface.dom.ime?.label === checkboxLabel &&
+        String(surface.dom.ime?.description ?? '').includes('复选框') &&
+        String(surface.dom.ime?.description ?? '').includes('已勾选') &&
+        !String(surface.dom.ime?.description ?? '').includes('当前值') &&
+        !String(surface.dom.ime?.description ?? '').includes('true')
+      );
+    },
+    '等待 Checkbox 默认激活后勾选并同步焦点代理'
+  );
+  steps.push(snapshot(checkboxOn, 'checkbox on'));
+
+  await clickHidden(switchId);
+  const switchOn = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const toggle = surface.dom.switches.find(
+        (entry) => entry.id === switchId
+      );
+      const axSwitch = surface.axToggles.find(
+        (node) => node.role === 'switch' && node.name === switchLabel
+      );
+      return (
+        toggle?.checked === 'true' &&
+        axSwitch?.checked === 'true' &&
+        surface.dom.focusedIds.length === 1 &&
+        surface.dom.focusedIds[0] === switchId &&
+        surface.dom.ime?.proxyId === switchId &&
+        surface.dom.ime?.label === switchLabel &&
+        String(surface.dom.ime?.description ?? '').includes('开关') &&
+        String(surface.dom.ime?.description ?? '').includes('已打开') &&
+        !String(surface.dom.ime?.description ?? '').includes('当前值') &&
+        !String(surface.dom.ime?.description ?? '').includes('on')
+      );
+    },
+    '等待 Switch 默认激活后打开并同步焦点代理'
+  );
+  steps.push(snapshot(switchOn, 'switch on'));
+
+  await clickHidden(`${groupId}#opt2`);
+  const radioPicked = await waitForA11ySurface(
+    send,
+    (surface) => {
+      const radios = surface.dom.radios;
+      const axRadios = surface.axToggles.filter(
+        (node) => node.role === 'radio'
+      );
+      return (
+        radios[2]?.checked === 'true' &&
+        radios[0]?.checked === 'false' &&
+        surface.dom.radioGroupActive?.valid === true &&
+        surface.dom.radioGroupActive?.targetId ===
+          'y901-a11y-update-channel_u23_opt2' &&
+        surface.dom.radioGroupActive?.label === '每日构建' &&
+        surface.dom.focusedIds.length === 1 &&
+        surface.dom.focusedIds[0] === groupId &&
+        surface.dom.ime?.proxyId === groupId &&
+        surface.dom.ime?.label === groupLabel &&
+        String(surface.dom.ime?.description ?? '').includes('单选按钮组') &&
+        String(surface.dom.ime?.description ?? '').includes(
+          '当前单选按钮：每日构建'
+        ) &&
+        axRadios.find((node) => node.name === '每日构建')?.checked === 'true' &&
+        axRadios.find((node) => node.name === '稳定版')?.checked === 'false'
+      );
+    },
+    '等待 RadioGroup 虚拟单选项 click 映射为 select(2) 并同步活动后代'
+  );
+  steps.push(snapshot(radioPicked, 'radio -> daily'));
+
+  return {
+    steps,
+    axToggles: initial.axToggles,
+    axRoleCounts: initial.axRoleCounts,
+  };
+}
+
 async function runCompositesMode(send) {
   await waitForA11ySurface(
     send,
@@ -7888,7 +9380,10 @@ async function runCompositesMode(send) {
       priorityLabel: surface.dom.priority?.label ?? '',
       priorityValue: surface.dom.priority?.value ?? '',
       priorityExpanded: surface.dom.priority?.expanded ?? '',
+      priorityHasPopup: surface.dom.priority?.hasPopup ?? '',
+      priorityControls: surface.dom.priority?.controls ?? '',
       priorityStatus: surface.dom.priorityStatus?.label ?? '',
+      listDomId: surface.dom.priorityList?.domId ?? '',
       listRole: surface.dom.priorityList?.role ?? '',
       listLabel: surface.dom.priorityList?.label ?? '',
       listTargetId: surface.dom.priorityListActive?.targetId ?? '',
@@ -7899,7 +9394,10 @@ async function runCompositesMode(send) {
       menuBarTargetId: surface.dom.menuBarActive?.targetId ?? '',
       menuBarTargetLabel: surface.dom.menuBarActive?.label ?? '',
       menuBarTargetRole: surface.dom.menuBarActive?.role ?? '',
+      menuBarTargetHasPopup: surface.dom.menuBarActive?.hasPopup ?? '',
+      menuBarTargetControls: surface.dom.menuBarActive?.controls ?? '',
       menuPopupRole: surface.dom.menuPopup?.role ?? '',
+      menuPopupDomId: surface.dom.menuPopup?.domId ?? '',
       menuPopupLabel: surface.dom.menuPopup?.label ?? '',
       menuTargetId: surface.dom.menuPopupActive?.targetId ?? '',
       menuTargetLabel: surface.dom.menuPopupActive?.label ?? '',
@@ -7941,7 +9439,10 @@ async function runCompositesMode(send) {
       state.dom.priority?.role === 'combobox' &&
       state.dom.priority?.label === '优先级' &&
       state.dom.priority?.expanded === 'false' &&
+      state.dom.priority?.hasPopup === 'listbox' &&
+      state.dom.priority?.controls === '' &&
       String(state.dom.ime?.label ?? '') === '优先级' &&
+      String(state.dom.ime?.description ?? '').includes('已折叠') &&
       String(state.dom.ime?.description ?? '').includes('当前值：请选择'),
     '等待 Tab 聚焦 ComboBox'
   );
@@ -7959,6 +9460,8 @@ async function runCompositesMode(send) {
       state.dom.focusedCount === 1 &&
       state.dom.focusedIds[0] === 'priority-list' &&
       state.dom.priority?.expanded === 'true' &&
+      state.dom.priority?.hasPopup === 'listbox' &&
+      state.dom.priority?.controls === state.dom.priorityList?.domId &&
       state.dom.priorityList?.role === 'listbox' &&
       state.dom.priorityList?.label === '优先级' &&
       state.dom.priorityListActive?.targetId ===
@@ -8010,11 +9513,72 @@ async function runCompositesMode(send) {
       state.dom.focusedIds[0] === 'priority' &&
       state.dom.priority?.expanded === 'false' &&
       state.dom.priority?.value === '高' &&
+      state.dom.priority?.hasPopup === 'listbox' &&
+      state.dom.priority?.controls === '' &&
       state.dom.priorityStatus?.label === '优先级：高' &&
+      String(state.dom.ime?.description ?? '').includes('已折叠') &&
       String(state.dom.ime?.description ?? '').includes('当前值：高'),
     '等待 Enter 提交 ComboBox 选中项'
   );
   steps.push(snapshot(surface, 'Enter -> 高'));
+
+  const ariaComboClicked = await evaluate(
+    send,
+    `(() => {
+      const node = document
+        .getElementById('y901-a11y')
+        ?.querySelector('[data-y901-id="priority"]');
+      if (!node) return false;
+      node.click();
+      return true;
+    })()`
+  );
+  if (!ariaComboClicked) {
+    throw new Error('隐藏 ARIA 镜像里找不到 priority combobox');
+  }
+  surface = await waitForA11ySurface(
+    send,
+    (state) =>
+      state.dom.activeId === 'y901-ime' &&
+      state.dom.focusedCount === 1 &&
+      state.dom.focusedIds[0] === 'priority-list' &&
+      state.dom.priority?.expanded === 'true' &&
+      state.dom.priority?.hasPopup === 'listbox' &&
+      state.dom.priority?.controls === state.dom.priorityList?.domId &&
+      state.dom.priorityList?.role === 'listbox' &&
+      state.dom.priorityListActive?.targetId ===
+        'y901-a11y-priority-list_u23_opt2' &&
+      state.dom.priorityListActive?.label === '高' &&
+      state.dom.optionCount === 3,
+    '等待 ARIA combobox 默认激活打开列表'
+  );
+  steps.push(snapshot(surface, 'ARIA click -> combo open'));
+
+  await evaluate(
+    send,
+    `(() => {
+      const node = document
+        .getElementById('y901-a11y')
+        ?.querySelector('[data-y901-id="priority"]');
+      node?.click();
+    })()`
+  );
+  surface = await waitForA11ySurface(
+    send,
+    (state) =>
+      state.dom.activeId === 'y901-ime' &&
+      state.dom.focusedCount === 1 &&
+      state.dom.focusedIds[0] === 'priority' &&
+      state.dom.priority?.expanded === 'false' &&
+      state.dom.priority?.value === '高' &&
+      state.dom.priority?.hasPopup === 'listbox' &&
+      state.dom.priority?.controls === '' &&
+      state.dom.listboxCount === 0 &&
+      String(state.dom.ime?.description ?? '').includes('已折叠') &&
+      String(state.dom.ime?.description ?? '').includes('当前值：高'),
+    '等待已展开 combobox 的 ARIA 默认激活收起列表'
+  );
+  steps.push(snapshot(surface, 'ARIA click -> combo closed'));
 
   await dispatchTab(send, false);
   surface = await waitForA11ySurface(
@@ -8027,6 +9591,8 @@ async function runCompositesMode(send) {
       state.dom.menuBarActive?.targetId === 'y901-a11y-app-menu_u23_item0' &&
       state.dom.menuBarActive?.role === 'menuitem' &&
       state.dom.menuBarActive?.label === '文件' &&
+      state.dom.menuBarActive?.hasPopup === 'menu' &&
+      state.dom.menuBarActive?.controls === '' &&
       String(state.dom.ime?.description ?? '').includes('当前菜单项：文件') &&
       state.axMenuBarActiveDescendant?.relatedNodes?.[0]?.idref ===
         'y901-a11y-app-menu_u23_item0',
@@ -8046,6 +9612,8 @@ async function runCompositesMode(send) {
       state.dom.menuBarActive?.targetId === 'y901-a11y-app-menu_u23_item1' &&
       state.dom.menuBarActive?.label === '编辑' &&
       state.dom.menuBarActive?.role === 'menuitem' &&
+      state.dom.menuBarActive?.hasPopup === 'menu' &&
+      state.dom.menuBarActive?.controls === '' &&
       String(state.dom.ime?.description ?? '').includes('当前菜单项：编辑') &&
       state.axMenuBarActiveDescendant?.relatedNodes?.[0]?.idref ===
         'y901-a11y-app-menu_u23_item1',
@@ -8065,6 +9633,8 @@ async function runCompositesMode(send) {
       state.dom.focusedIds[0] === 'app-menu.menu1' &&
       state.dom.menuPopup?.role === 'menu' &&
       state.dom.menuPopup?.label === '编辑' &&
+      state.dom.menuBarActive?.hasPopup === 'menu' &&
+      state.dom.menuBarActive?.controls === state.dom.menuPopup?.domId &&
       state.dom.menuPopupActive?.targetId ===
         'y901-a11y-app-menu_u2e_menu1_u23_item0' &&
       state.dom.menuPopupActive?.role === 'menuitem' &&
@@ -8111,6 +9681,8 @@ async function runCompositesMode(send) {
       state.dom.menuBarActive?.label === '编辑' &&
       state.dom.menuStatus?.label === '菜单：编辑 / 重做' &&
       state.dom.priority?.value === '高' &&
+      state.dom.menuBarActive?.hasPopup === 'menu' &&
+      state.dom.menuBarActive?.controls === '' &&
       String(state.dom.ime?.description ?? '').includes('当前菜单项：编辑'),
     '等待 Enter 提交菜单项并关闭浮层'
   );
@@ -8125,6 +9697,12 @@ async function runOverlaysMode(send) {
     (surface) =>
       surface.dom.details.some(
         (node) => node.id === 'open-dialog' && node.role === 'button'
+      ) &&
+      surface.dom.details.some(
+        (node) =>
+          node.id === 'overlay-context' &&
+          node.hasPopup === 'menu' &&
+          node.controls === ''
       ) &&
       surface.dom.roles.dialog === 0 &&
       surface.dom.roles.menu === 1,
@@ -8168,6 +9746,7 @@ async function runOverlaysMode(send) {
 
   function overlayDetails(surface) {
     const details = surface.dom.details ?? [];
+    const context = details.find((node) => node.id === 'overlay-context');
     const dialog = details.find(
       (node) => node.id === 'confirm-dialog' && node.role === 'dialog'
     );
@@ -8197,6 +9776,7 @@ async function runOverlaysMode(send) {
         (entry) => entry.role === 'menu' && entry.name === '编辑操作'
       ) ?? null;
     return {
+      context,
       dialog,
       dialogTarget,
       menu,
@@ -8214,8 +9794,11 @@ async function runOverlaysMode(send) {
       key,
       activeId: surface.dom.activeId,
       focusedIds: surface.dom.focusedIds,
+      contextHasPopup: view.context?.hasPopup ?? '',
+      contextControls: view.context?.controls ?? '',
       menuRole: view.menu?.role ?? '',
       menuLabel: view.menu?.label ?? '',
+      menuDomId: view.menu?.domId ?? '',
       menuTargetId: view.menuTarget?.domId ?? '',
       menuTargetRole: view.menuTarget?.role ?? '',
       menuTargetLabel: view.menuTarget?.label ?? '',
@@ -8263,6 +9846,7 @@ async function runOverlaysMode(send) {
         view.menu?.role === 'menu' &&
         view.menuTarget?.role === 'menuitem' &&
         view.menuTarget?.label === '复制' &&
+        view.context?.controls === view.menu?.domId &&
         state.dom.focusedIds.length === 1 &&
         state.dom.focusedIds[0] === view.menu?.id &&
         String(state.dom.ime?.description ?? '').includes('当前菜单项：复制') &&
@@ -8306,6 +9890,8 @@ async function runOverlaysMode(send) {
       const view = overlayDetails(state);
       return (
         !view.menu &&
+        view.context?.hasPopup === 'menu' &&
+        view.context?.controls === '' &&
         view.status?.label === '右键：粘贴' &&
         state.dom.focusedIds.length === 0 &&
         state.dom.roles.dialog === 0
@@ -8322,6 +9908,7 @@ async function runOverlaysMode(send) {
       const view = overlayDetails(state);
       return (
         view.menuTarget?.label === '复制' &&
+        view.context?.controls === view.menu?.domId &&
         state.dom.focusedIds[0] === view.menu?.id
       );
     },
@@ -8340,6 +9927,8 @@ async function runOverlaysMode(send) {
       const view = overlayDetails(state);
       return (
         !view.menu &&
+        view.context?.hasPopup === 'menu' &&
+        view.context?.controls === '' &&
         view.status?.label === '右键：粘贴' &&
         state.dom.focusedIds.length === 0
       );
@@ -13486,6 +15075,14 @@ async function main() {
     else if (mode === 'table') result = await runTableMode(send);
     else if (mode === 'collections') result = await runCollectionsMode(send);
     else if (mode === 'tabs') result = await runTabsMode(send);
+    else if (mode === 'a11y-dock') result = await runA11yDockMode(send);
+    else if (mode === 'a11y-split') result = await runA11ySplitMode(send);
+    else if (mode === 'a11y-slider') result = await runA11ySliderMode(send);
+    else if (mode === 'a11y-toggles') result = await runA11yTogglesMode(send);
+    else if (mode === 'a11y-composite-focus')
+      result = await runA11yCompositeFocusMode(send);
+    else if (mode === 'a11y-date-picker')
+      result = await runA11yDatePickerMode(send);
     else if (mode === 'composites') result = await runCompositesMode(send);
     else if (mode === 'overlays') result = await runOverlaysMode(send);
     else if (mode === 'fullscreen') result = await runFullscreenMode(send);

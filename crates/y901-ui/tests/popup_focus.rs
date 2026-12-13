@@ -15,6 +15,8 @@ use y901_ui::{
 // `y901-ui` 的测试 crate 不能依赖 `y901-widgets`（会形成
 // ui → widgets → ui 的循环）。直接嵌入真实 NumberInput 源码，既不改
 // widgets/Cargo.toml，也能验证其 Focus(false) 命令在浮层关闭时确实到达 Host。
+#[path = "../../y901-widgets/src/clipboard.rs"]
+mod clipboard;
 #[allow(dead_code)]
 #[path = "../../y901-widgets/src/number_input.rs"]
 mod number_input_impl;

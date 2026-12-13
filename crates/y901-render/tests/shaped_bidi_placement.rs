@@ -13,7 +13,7 @@
 
 use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
-use y901_ui::{Color, Pos, RenderCtx, Size, TextStyle};
+use y901_ui::{Color, Pos, RenderCtx, Size, TextDirection, TextStyle};
 
 const W: u32 = 400;
 const H: u32 = 60;
@@ -109,4 +109,22 @@ fn latin_text_is_unaffected() {
         "拉丁文本应从起点附近开始画（min_x={min_x}）"
     );
     assert!(max_x < 20 + 160, "拉丁文本宽度应合理（max_x={max_x}）");
+}
+
+#[test]
+fn empty_run_list_falls_back_to_drawing_the_whole_line() {
+    let mut s = backend();
+    s.clear();
+    let style = TextStyle::fg(Color::WHITE).size(16.0);
+    let width = s.draw_text_line(
+        Pos::new(20.0, 8.0),
+        "hello",
+        &style,
+        &[],
+        TextDirection::Ltr,
+    );
+
+    assert!(width > 0.0, "空 run 列表也必须返回真实行宽");
+    let (min_x, _) = painted_span(&s).expect("空 run 列表不能把整行吞掉");
+    assert!((20..=22).contains(&min_x), "整行应从预期起点开始画");
 }
