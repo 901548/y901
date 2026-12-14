@@ -937,9 +937,35 @@ impl ListView {
     }
 }
 
+/// ListView 跨整树重建时保留的用户驱动状态。
+///
+/// 选择、配置与悬停/拖拽等瞬态状态由应用层或新树负责，刻意不在快照里。
+struct ListViewSnapshot {
+    offset: f32,
+}
+
 impl Widget for ListView {
     fn cache_key(&self) -> Option<u64> {
         Some(self.key)
+    }
+
+    /// 保存用户驱动的滚动偏移；不保存选择或瞬态交互状态。
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(ListViewSnapshot {
+            offset: self.offset,
+        }))
+    }
+
+    /// 只恢复滚动偏移，并夹取到当前内容范围。
+    ///
+    /// 选择集合、活动行、过滤、配置与交互瞬态均保持新列表当前值。
+    fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+        let Ok(state) = state.downcast::<ListViewSnapshot>() else {
+            return;
+        };
+        if state.offset.is_finite() {
+            self.offset = state.offset.clamp(0.0, self.max_offset());
+        }
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -2248,5 +2274,103 @@ mod tests {
         let mut tree = UiTree::new(Box::new(big_list(Rc::new(Cell::new(0)))));
         tree.layout(Size::new(300.0, 100.0), &Mono);
         assert_eq!(tree.hit_test(Pos::new(10.0, 10.0)).as_deref(), Some("list"));
+    }
+
+    #[test]
+    fn list_state_roundtrip_restores_offset_and_visible_range() {
+        let mut source = big_list(Rc::new(Cell::new(0)));
+        layout_five_rows(&mut source);
+        assert!(source.set_offset(1234.5));
+
+        let state = source.save_state().expect("list state");
+        let mut restored = big_list(Rc::new(Cell::new(0)));
+        layout_five_rows(&mut restored);
+        restored.restore_state(state);
+
+        assert!(
+            (restored.offset() - 1234.5).abs() < 0.01,
+            "offset 应往返一致，实际 {}",
+            restored.offset()
+        );
+        assert_eq!(
+            restored.visible_range(),
+            61..67,
+            "恢复后可见区应对应新的偏移"
+        );
+    }
+
+    #[test]
+    fn list_state_restore_clamps_offset_to_shorter_list() {
+        let mut source = ListView::new("list", 20.0)
+            .len(100)
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut source);
+        assert!(source.set_offset(1500.0));
+        let state = source.save_state().expect("list state");
+
+        let mut shorter = ListView::new("list", 20.0)
+            .len(30)
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut shorter);
+        shorter.restore_state(state);
+
+        assert!((shorter.max_offset() - 500.0).abs() < 0.01);
+        assert!((shorter.offset() - shorter.max_offset()).abs() < 0.01);
+        assert_eq!(shorter.visible_range(), 25..30);
+    }
+
+    #[test]
+    fn list_state_restore_ignores_non_finite_offset() {
+        let mut list = ListView::new("list", 20.0)
+            .len(100)
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut list);
+        assert!(list.set_offset(137.0));
+        let offset = list.offset();
+
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            list.restore_state(Box::new(ListViewSnapshot { offset: invalid }));
+            assert!(
+                (list.offset() - offset).abs() < 0.01,
+                "非有限偏移必须保持当前 offset"
+            );
+        }
+    }
+
+    #[test]
+    fn list_state_restore_preserves_new_selection() {
+        let mut source = ListView::new("list", 20.0)
+            .len(100)
+            .selected(Some(4))
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut source);
+        assert!(source.set_offset(800.0));
+        let state = source.save_state().expect("list state");
+
+        let mut restored = ListView::new("list", 20.0)
+            .len(100)
+            .selected(Some(1))
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut restored);
+        restored.restore_state(state);
+
+        assert!((restored.offset() - 800.0).abs() < 0.01);
+        assert_eq!(restored.selected_index(), Some(1));
+        assert_eq!(restored.selected_indices(), vec![1]);
+        assert_eq!(restored.anchor_index(), Some(1));
+    }
+
+    #[test]
+    fn list_state_restore_ignores_wrong_type() {
+        let mut list = ListView::new("list", 20.0)
+            .len(100)
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut list);
+        assert!(list.set_offset(42.0));
+        let offset = list.offset();
+
+        list.restore_state(Box::new(7u32));
+
+        assert!((list.offset() - offset).abs() < 0.01);
     }
 }
