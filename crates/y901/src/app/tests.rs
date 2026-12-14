@@ -2026,6 +2026,7 @@ fn switch_maps_bare_bool_payload_and_rejects_invalid_commands() {
 #[derive(Debug, PartialEq)]
 enum NumberInputTestMsg {
     Changed(f64),
+    Submitted(f64),
 }
 
 #[test]
@@ -2093,6 +2094,62 @@ fn number_input_invalid_range_is_ignored_without_panicking() {
             "非法 range 必须由控件忽略且不 panic"
         );
     }
+}
+
+#[test]
+fn number_input_on_submit_registers_suffixed_strict_command() {
+    let mut registry = CommandRegistry::<NumberInputTestMsg>::default();
+    number_input(1.0, NumberInputTestMsg::Changed)
+        .id("qty")
+        .on_submit(NumberInputTestMsg::Submitted)
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(
+        registry.dispatch(&Command::app("qty:submit", Json::obj().set("value", 3.5),)),
+        Some(NumberInputTestMsg::Submitted(3.5))
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("qty", Json::obj().set("value", 2.5))),
+        Some(NumberInputTestMsg::Changed(2.5)),
+        "submit handler 不得覆盖原 change 命令"
+    );
+    for args in [
+        Json::obj().set("value", f64::NAN),
+        Json::obj().set("value", f64::INFINITY),
+        Json::obj().set("value", f64::NEG_INFINITY),
+        Json::obj().set("value", "3.5"),
+        Json::obj(),
+        Json::Num(3.5),
+    ] {
+        assert_eq!(
+            registry.dispatch(&Command::app("qty:submit", args)),
+            None,
+            "缺失、非数字或非有限的 submit value 必须被拒绝"
+        );
+    }
+}
+
+#[test]
+fn on_submit_is_ignored_for_non_number_input_elements() {
+    let mut registry = CommandRegistry::<()>::default();
+    let widget = checkbox("accept", false, |_| ())
+        .id("accept")
+        .on_submit(|_| ())
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.semantics().checked, Some(false));
+    assert_eq!(
+        registry.dispatch(&Command::app("accept", Json::from(true))),
+        Some(())
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "accept:submit",
+            Json::obj().set("value", 1.0)
+        )),
+        None,
+        "非 number_input 元素不得注册 submit 命令"
+    );
 }
 
 #[test]
@@ -2205,4 +2262,55 @@ fn list_view_forwards_selection_attrs_and_dispatches_selection_payloads() {
     let mut probe = RenderProbe::default();
     render_widget(widget, &mut probe);
     assert!(painted.get() > 0, "painter 应在可见行绘制时被调用");
+}
+
+#[test]
+fn list_view_selected_rows_backfills_controlled_multi_selection_without_commands() {
+    let selected_calls = Rc::new(Cell::new(0usize));
+    let callback_count = Rc::clone(&selected_calls);
+    let mut registry = CommandRegistry::<ListViewTestMsg>::default();
+    let mut widget = list_view(
+        4,
+        20.0,
+        move |selection| {
+            callback_count.set(callback_count.get() + 1);
+            ListViewTestMsg::Selected(selection)
+        },
+        |_, _, _| {},
+    )
+    .id("rows")
+    .multi_select(true)
+    .selected(Some(1))
+    .selected_rows(vec![0, 3])
+    .into_widget("app", None, &mut registry);
+
+    let list = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<ListView>())
+        .expect("widget should be ListView");
+    assert_eq!(list.selected_indices(), vec![0, 3]);
+    assert_eq!(selected_calls.get(), 0, "构建期不得调用选择回调");
+
+    let mut tree = UiTree::new(widget);
+    assert!(tree.drain_commands().is_empty(), "构建期不得发出选择命令");
+}
+
+#[test]
+fn list_view_selected_rows_with_multiple_rows_is_ignored_in_single_select_mode() {
+    let mut registry = CommandRegistry::<ListViewTestMsg>::default();
+    let mut widget = list_view(4, 20.0, ListViewTestMsg::Selected, |_, _, _| {})
+        .id("rows")
+        .selected(Some(1))
+        .selected_rows(vec![0, 3])
+        .into_widget("app", None, &mut registry);
+
+    let list = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<ListView>())
+        .expect("widget should be ListView");
+    assert_eq!(
+        list.selected_indices(),
+        vec![1],
+        "单选模式下多行集合必须整次拒绝并保持当前选择"
+    );
 }

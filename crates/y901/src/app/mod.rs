@@ -360,6 +360,24 @@ impl<M: 'static> Element<M> {
         self
     }
 
+    /// 为数值输入框设置显式提交处理器。
+    ///
+    /// 仅应用于 `number_input`；其他元素忽略该属性。用户按 `Enter` 确认时，
+    /// 该处理器收到控件规范化后的有限 `f64` 并生成消息。启用后，应用层为控件
+    /// 注册 `{id}:submit` 命令并转调 [`NumberInput::submit_command`]，命令载荷为
+    /// `{"value": f64}`；缺失、非数字或非有限的 `value` 会被严格拒绝并返回
+    /// `None`。原有的 `{id}` change 命令与处理器保持独立。
+    ///
+    /// submit 命令名固定保留 `{id}:submit` 后缀。使用显式 ID 时，调用方必须
+    /// 避免该名字与其他节点的有效 ID 或注册命令名冲突；registry 重名会 panic，
+    /// 这是既有行为。
+    pub fn on_submit(mut self, handler: impl Fn(f64) -> M + 'static) -> Self {
+        if let ElementKind::NumberInput { on_submit, .. } = &mut self.kind {
+            *on_submit = Some(Box::new(handler));
+        }
+        self
+    }
+
     /// 设置 Spinner 的直径（逻辑像素）。
     ///
     /// 仅应用于 `spinner`（转调 [`Spinner::size`]）；过小的值由控件收敛到其
@@ -396,12 +414,15 @@ impl<M: 'static> Element<M> {
         self
     }
 
-    /// 设置表格受控的完整选择集合（数据下标）。
+    /// 设置表格或列表受控的完整选择集合（数据下标）。
     ///
-    /// 仅应用于 `table`；与 [`Element::selected`] 的活动行配合使用。构建时在
-    /// `.selected(...)` 与 `.multi_select(...)` 之后调用 [`Table::select_many`]。
-    /// 活动行在集合内时会被保留；活动行不在集合内时，控件会改选集合中显示顺序
-    /// 最靠前的成员。未调用本方法时，多选集合不会跨整树重建保留。
+    /// 应用于 `table` 与 `list_view`；与 [`Element::selected`] 的活动行配合使用。
+    /// 构建时在 `.selected(...)` 与 `.multi_select(...)` 之后分别调用
+    /// [`Table::select_many`] / [`ListView::select_many`]，并使用传入的完整集合。
+    /// 活动行不在集合内时，行为由控件决定（table 会改选显示顺序最靠前的成员）。
+    /// 非法或越界集合由控件整次拒绝并保持当前状态；list_view 在单选模式下收到
+    /// 多行集合时也会整次拒绝，不会 panic。未调用本方法时，多选集合不会跨整树
+    /// 重建保留。
     pub fn selected_rows(mut self, rows: Vec<usize>) -> Self {
         self.attrs.selected_rows = Some(rows);
         self
@@ -715,16 +736,25 @@ impl<M: 'static> Element<M> {
                 }
                 Box::new(widget)
             }
-            ElementKind::NumberInput { value, on_change } => {
+            ElementKind::NumberInput {
+                value,
+                on_change,
+                on_submit,
+            } => {
                 registry.register(id.clone(), move |args| {
-                    let value = args
-                        .get("value")
-                        .and_then(Json::as_f64)
-                        .filter(|value| value.is_finite())?;
+                    let value = parse_json_finite_f64(args.get("value")?)?;
                     Some(on_change(value))
                 });
                 let mut widget = NumberInput::new(&id, value)
                     .change_command(Command::app(id.clone(), Json::obj()));
+                if let Some(handler) = on_submit {
+                    let submit_name = format!("{id}:submit");
+                    registry.register(submit_name.clone(), move |args| {
+                        let value = parse_json_finite_f64(args.get("value")?)?;
+                        Some(handler(value))
+                    });
+                    widget = widget.submit_command(Command::app(submit_name, Json::obj()));
+                }
                 if let Some(step) = attrs.step {
                     widget = widget.step(step);
                 }
@@ -868,8 +898,11 @@ impl<M: 'static> Element<M> {
                     .len(len)
                     .painter(painter)
                     .selected(attrs.selected)
-                    .multi_select(attrs.multi_select)
-                    .select_command(Command::app(id.clone(), Json::obj()));
+                    .multi_select(attrs.multi_select);
+                if let Some(selected_rows) = attrs.selected_rows {
+                    let _ = widget.select_many(selected_rows);
+                }
+                widget = widget.select_command(Command::app(id.clone(), Json::obj()));
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
                 }
@@ -1119,11 +1152,14 @@ pub fn slider<M>(value: f32, on_change: impl Fn(f32) -> M + 'static) -> Element<
 /// `value` 是当前已提交值；控件提交新值后发送
 /// `Command::App { args: {"value": f64} }`。注册表只接受存在且有限的
 /// `args["value"]`，非法载荷返回 `None`，不会在应用层 clamp 或取整。
+/// 需要区分显式提交（`Enter`）时，可配置 [`Element::on_submit`]；此时应用层
+/// 注册额外的 `{id}:submit` 命令，载荷同样为 `{"value": f64}`，并通过
+/// [`NumberInput::submit_command`] 发出。
 ///
 /// 适用于表单中的连续数值输入；整数约束、小数位与范围应通过
 /// [`Element::decimals`]、[`Element::range`] 声明，由控件负责展示与提交规范化。
-/// 支持 [`Element::step`]、[`Element::label`]、[`Element::disabled`] 与
-/// [`Element::flex`]。
+/// 支持 [`Element::step`]、[`Element::on_submit`]、[`Element::label`]、
+/// [`Element::disabled`] 与 [`Element::flex`]。
 pub fn number_input<M>(value: f64, on_change: impl Fn(f64) -> M + 'static) -> Element<M> {
     Element {
         id: None,
@@ -1133,6 +1169,7 @@ pub fn number_input<M>(value: f64, on_change: impl Fn(f64) -> M + 'static) -> El
         kind: ElementKind::NumberInput {
             value,
             on_change: Box::new(on_change),
+            on_submit: None,
         },
     }
 }
@@ -1267,11 +1304,14 @@ pub struct ListSelection {
 /// painter 是**retained-mode 逃生口**：应用层不负责把行内容声明化，也不保存
 /// 行数据；数据变化时调用方应重新构建 Element（`len` 变化同理）。
 ///
-/// 构建顺序固定为长度、painter、初始活动行、多选开关、选择命令。用户交互改变
-/// 选择后，控件发送 `{"row": usize, "rows": [usize, ...], "selected_count": usize}`；
+/// 构建顺序固定为长度、painter、初始活动行、多选开关、受控选择集合、选择命令。
+/// [`Element::selected_rows`] 会用传入集合回填完整选择；活动行不在集合内时，
+/// 行为由控件决定。list_view 处于单选模式时，多行集合会被整次拒绝。
+///
+/// 用户交互改变选择后，控件发送 `{"row": usize, "rows": [usize, ...], "selected_count": usize}`；
 /// 注册表解析 `row` 与 `rows`，忽略 `selected_count`，`rows` 缺失或非法时回退为
 /// `vec![row]`。支持 [`Element::selected`]、[`Element::multi_select`]、
-/// [`Element::label`] 与 [`Element::flex`]。
+/// [`Element::selected_rows`]、[`Element::label`] 与 [`Element::flex`]。
 pub fn list_view<M>(
     len: usize,
     row_height: f32,
@@ -1607,6 +1647,7 @@ enum ElementKind<M> {
     NumberInput {
         value: f64,
         on_change: Box<dyn Fn(f64) -> M>,
+        on_submit: Option<Box<dyn Fn(f64) -> M>>,
     },
     Select {
         items: Vec<String>,
@@ -1657,6 +1698,10 @@ fn parse_json_index(value: &Json) -> Option<usize> {
         return None;
     }
     Some(value as usize)
+}
+
+fn parse_json_finite_f64(value: &Json) -> Option<f64> {
+    value.as_f64().filter(|value| value.is_finite())
 }
 
 fn parse_json_usize_array(value: &Json) -> Option<Vec<usize>> {

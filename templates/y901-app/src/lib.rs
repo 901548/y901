@@ -36,6 +36,7 @@ struct TemplateApp {
     tree_path: Vec<usize>,
     tree_status: String,
     list_selected: usize,
+    list_selected_rows: Vec<usize>,
 }
 
 impl Default for TemplateApp {
@@ -58,6 +59,7 @@ impl Default for TemplateApp {
             tree_path: vec![0, 0],
             tree_status: "Tree selection: src/lib.rs".to_string(),
             list_selected: 0,
+            list_selected_rows: vec![0],
         }
     }
 }
@@ -72,6 +74,7 @@ enum Msg {
     Radio(usize),
     Switch(bool),
     Number(f64),
+    NumberSubmitted(f64),
     Slider(f32),
     Select(usize),
     Tab(usize),
@@ -134,6 +137,10 @@ impl App for TemplateApp {
                 self.number_value = value;
                 self.push_log(format!("Number: {value:.1}"));
             }
+            Msg::NumberSubmitted(value) => {
+                self.number_value = value;
+                self.push_log(format!("Number submitted: {value:.1}"));
+            }
             Msg::Slider(value) => {
                 self.slider_value = value;
                 self.push_log(format!("Slider: {:.0}%", value * 100.0));
@@ -179,10 +186,11 @@ impl App for TemplateApp {
             }
             Msg::ListSelection(selection) => {
                 self.list_selected = selection.row;
+                self.list_selected_rows = selection.rows;
                 self.push_log(format!(
                     "List: row {} ({} selected)",
                     selection.row,
-                    selection.rows.len()
+                    self.list_selected_rows.len()
                 ));
             }
         }
@@ -206,6 +214,7 @@ impl App for TemplateApp {
         let muted = Color::rgba(0.62, 0.68, 0.8, 1.0);
         let heading = Color::rgba(0.48, 0.72, 1.0, 1.0);
         let selected_list_row = self.list_selected;
+        let selected_list_rows = self.list_selected_rows.clone();
         let table_rows = vec![
             vec!["Polish template".into(), "Doing".into(), "Ada".into()],
             vec!["Review docs".into(), "Ready".into(), "Lin".into()],
@@ -303,6 +312,7 @@ impl App for TemplateApp {
                 .step(0.5)
                 .range(0.0, 10.0)
                 .decimals(1)
+                .on_submit(|value| Msg::NumberSubmitted(value))
                 .flex(FlexItem::height(34.0)),
             row(vec![
                 spinner::<Msg>()
@@ -382,7 +392,8 @@ impl App for TemplateApp {
                 24.0,
                 Msg::ListSelection,
                 move |index: usize, rect: Rect, ctx: &mut dyn RenderCtx| {
-                    let selected = index == selected_list_row;
+                    let selected = selected_list_rows.contains(&index);
+                    let active = index == selected_list_row;
                     let background = if selected {
                         Color::rgba(0.18, 0.34, 0.56, 1.0)
                     } else if index % 2 == 0 {
@@ -391,7 +402,7 @@ impl App for TemplateApp {
                         Color::rgba(0.11, 0.12, 0.17, 1.0)
                     };
                     ctx.fill_rect(rect, background);
-                    if selected {
+                    if active {
                         ctx.fill_rect(
                             Rect::new(rect.x, rect.y, 3.0, rect.h),
                             Color::rgba(0.38, 0.72, 1.0, 1.0),
@@ -411,7 +422,9 @@ impl App for TemplateApp {
                 },
             )
             .id("list")
+            .multi_select(true)
             .selected(Some(self.list_selected))
+            .selected_rows(self.list_selected_rows.clone())
             .label("Example virtual list")
             .flex(FlexItem::height(132.0)),
             text("Activity log")

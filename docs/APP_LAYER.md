@@ -100,7 +100,8 @@ Widget event
 - 常用参数约定：可编辑文本为 `text`；复选框与开关为裸 JSON `bool`；单选组、
   下拉框与标签栏为 `{"index": usize}`；滑块为 `{"value": f32}`，数值输入框为
   `{"value": f64}`；树为 `{"path": [usize, ...]}`；表格与虚拟列表为
-  `{"row", "rows"}`，虚拟列表还附带 `selected_count`。
+  `{"row", "rows"}`，虚拟列表还附带 `selected_count`。数值输入框配置
+  `.on_submit(...)` 后另有独立的 `{id}:submit`，载荷同样是 `{"value": f64}`。
 - `AppHost::command` 通过命令注册表把 `Command::App` 转成应用消息。没有匹配
   处理器时返回 `false`。
 - `Cx::send` 不会在当前 `update` 调用里递归执行下一条消息；消息进入队列，由下一轮
@@ -622,13 +623,18 @@ number_input(self.amount, Msg::AmountChanged)
     .step(0.5)
     .range(0.0, 10.0)
     .decimals(1)
+    .on_submit(|value| Msg::AmountSubmitted(value))
     .flex(FlexItem::height(34.0))
 ```
 
-`update` 收到的是控件规范化后的已提交值：
+`update` 分别处理值变化和显式提交：
 
 ```rust
 Msg::AmountChanged(value) => self.amount = value,
+Msg::AmountSubmitted(value) => {
+    self.amount = value;
+    // 例如只在这里执行“确认表单”的业务动作。
+}
 ```
 
 - 构造函数为 `number_input(value: f64, on_change: impl Fn(f64) -> M)`。`value` 是
@@ -639,15 +645,21 @@ Msg::AmountChanged(value) => self.amount = value,
 - `.step(impl Into<f64>)` 设置方向键与滚轮步进；`.range(min, max)` 设置提交时的
   钳制范围；`.decimals(usize)` 设置展示与规范化精度，控件收敛到 `0..=6`。非法
   step/range 由控件忽略。
+- `Element::on_submit(impl Fn(f64) -> M)` 已支持，用于监听 **Enter 显式提交**。启用后
+  应用层额外注册 `{id}:submit` 命令，载荷为 `{"value": f64}`；它通过
+  `NumberInput::submit_command` 发出，与原来的 `{id}` change 命令完全独立。值变化后
+  按 Enter 可能依次产生 change 与 submit 两条消息；值未变化时按 Enter 仍可产生
+  submit；失焦提交不算显式提交。
 - 普通键入只改编辑缓冲，不立即发消息。失焦、Enter、步进等路径在已提交值实际变化
-  后才发送变更消息；程序侧回填受控值不会触发消息。
+  后才发送 change 消息；程序侧回填受控值不会触发消息。
 - 未提交的编辑态由 `NumberInput` 的 `save_state` / `restore_state` 跨整树重建
   保留，包括编辑缓冲、光标、选区与撤销历史。恢复只在新树的已提交 `value` 与旧
   快照一致时发生；外部状态已改成另一个值时会丢弃旧草稿。
-- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
-- 限制：应用层 `number_input` 没有 `on_submit` 或独立提交命令。底层
-  `y901::widgets::NumberInput` 虽有 `on_submit`，当前 `y901::app` 不转发它；应用
-  只能观察已提交值变化，值未变化时按 Enter 不会产生应用消息。
+- 支持 `.on_submit(...)`、`.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
+- submit 命令名固定为 `{有效ID}:submit`。使用显式 `.id(...)` 时，必须确保这个
+  名字不与其他节点的有效 ID 或已注册命令名重复；应用层命令注册重名会 panic。
+- 限制：submit 只表示 Enter 显式确认；失焦提交仍然只有 change。非法或空缓冲不会
+  产生 submit，应用不能把它当作“任意提交路径”的统一回调。
 
 ### Spinner
 
@@ -681,19 +693,27 @@ enum Msg {
 
 let rows = self.rows.clone();
 let active_row = self.active_row;
+let selected_rows = self.selected_rows.clone();
 
 list_view(
     rows.len(),
     24.0,
     Msg::RowsSelected,
     move |index: usize, rect: Rect, ctx: &mut dyn RenderCtx| {
-        let selected = Some(index) == active_row;
+        let selected = selected_rows.contains(&index);
+        let active = Some(index) == active_row;
         let background = if selected {
             Color::rgba(0.18, 0.34, 0.56, 1.0)
         } else {
             Color::rgba(0.08, 0.09, 0.13, 1.0)
         };
         ctx.fill_rect(rect, background);
+        if active {
+            ctx.fill_rect(
+                Rect::new(rect.x, rect.y, 3.0, rect.h),
+                Color::rgba(0.38, 0.72, 1.0, 1.0),
+            );
+        }
         if let Some(label) = rows.get(index) {
             ctx.draw_text(
                 Pos::new(rect.x + 8.0, rect.y + 4.0),
@@ -704,8 +724,9 @@ list_view(
     },
 )
 .id("rows")
+.multi_select(true)
 .selected(self.active_row)
-.multi_select(false)
+.selected_rows(self.selected_rows.clone())
 .label("行列表")
 .flex(FlexItem::height(132.0))
 ```
@@ -727,9 +748,17 @@ Msg::RowsSelected(selection) => {
   交互行，`rows` 是完整选择集合，`selected_count` 是集合大小；应用层解析 `row` 与
   `rows`，忽略 `selected_count`。`rows` 缺失或非法时回退为 `vec![row]`。所有
   下标都是数据行下标，不是显示位置。
-- 受控属性是 `.selected(Option<usize>)` 活动行与 `.multi_select(bool)` 多选开关；
-  支持 `.label(...)` 与 `.flex(...)`。应用层**没有**类似表格 `.selected_rows(...)`
-  的完整集合回填入口，因此 `list_view` 的完整多选集合不保证跨整树重建保留。
+- 受控属性是 `.selected(Option<usize>)` 活动行、`.multi_select(bool)` 多选开关与
+  `.selected_rows(Vec<usize>)` 完整选择集合；支持 `.label(...)` 与 `.flex(...)`。
+  `.selected_rows(...)` 应配合 `.multi_select(true)` 使用，应用层会在
+  `.selected(...)`、`.multi_select(...)` 之后调用 `ListView::select_many` 回填完整
+  集合。活动行不在集合内时，活动行如何回落由控件决定。
+- `.selected_rows(...)` 中任一行越界或当前不可见时，控件会整次拒绝并保持当前选择；
+  单选模式下传入多于一行同样整次拒绝，不会 panic。未调用 `.selected_rows(...)`
+  时，整树重建后只保留 `.selected(...)` 指定的活动行。
+- 底层 `ListView::save_state` / `restore_state` 只保留用户驱动的**滚动偏移**，选择
+  集合、活动行、过滤与交互瞬态都不在快照里；完整多选状态必须由应用每次 view 通过
+  `.selected(...)` 与 `.selected_rows(...)` 受控回填。
 - painter 的 `ctx` 是 `&mut dyn y901::ui::RenderCtx`，即 `y901::ui`（公开重导出的
   `y901_ui`）中的渲染契约；不要依赖 `y901::render` 里的具体后端类型。框架已把
   `ctx` 裁剪到可见区，painter 只画当前行。
@@ -737,7 +766,8 @@ Msg::RowsSelected(selection) => {
   `ListView` 持有数据。数据内容或行数变化时，应用必须重新构建 `list_view` Element；
   需要行内按钮、子控件或自定义行级命中测试时，应继续使用 retained-mode 组合控件。
 - painter **不接收选择状态**。选中背景、悬停效果与文字样式都需要应用在构建
-  Element 时捕获当前受控状态并自行绘制。
+  Element 时捕获当前受控状态并自行绘制；多选时应捕获 `.selected_rows(...)` 的
+  集合快照绘制所有选中行，再单独强调活动行。
 - 类型位置：`list_view` 工厂和 `ListSelection` 在 `y901::app`；底层控件
   `ListView` 与 `RowPainter` 在 `y901::widgets`。
 - 限制：这是非声明式列表，应用层只提供整表选择命令，没有内建的行内子控件、
@@ -782,8 +812,9 @@ text_area(self.notes.clone(), |text| Msg::Notes(text.to_string()))
 
 `number_input` 的普通键入只形成控件内部草稿；未提交编辑态由控件 `save_state` /
 `restore_state` 跨整树重建保留，前提是新树回填的已提交 `value` 与旧快照一致。
-外部把 `value` 改成另一个值会丢弃旧草稿。应用层目前没有 `on_submit`，不能区分
-“用户按 Enter 确认”与普通已提交值变化；值未变化时按 Enter 也不会产生应用消息。
+外部把 `value` 改成另一个值会丢弃旧草稿。配置 `.on_submit(...)` 后，`{id}:submit`
+可单独观察 Enter 显式提交；它与 `{id}` 的值变化消息独立，值未变化时按 Enter 仍可
+产生 submit，而失焦提交不会触发 submit。
 
 `checkbox` 的选中状态由 view 中的 `checked` 参数控制。自定义控件若需要跨重建保留
 内部状态，应实现 `Widget::save_state` / `Widget::restore_state`；没有实现这些钩子的
@@ -826,7 +857,7 @@ scroll(column(rows).gap(4.0))
 | `checkbox` | `.disabled(bool)`、`.flex(FlexItem)` |
 | `radio_group` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `switch` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
-| `number_input` | `.step(f64)`、`.range(f64, f64)`、`.decimals(usize)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `number_input` | `.step(f64)`、`.range(f64, f64)`、`.decimals(usize)`、`.on_submit(...)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `progress` | `.show_text(bool)`、`.label(&str)`、`.flex(FlexItem)` |
 | `spinner` | `.spinner_size(f32)`、`.label(&str)`、`.flex(FlexItem)` |
 | `slider` | `.step(f32)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
@@ -834,7 +865,7 @@ scroll(column(rows).gap(4.0))
 | `tabs` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `tree` | `.selected_path(Vec<usize>)`、`.label(&str)`、`.flex(FlexItem)` |
 | `table` | `.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
-| `list_view` | `.selected(Option<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
+| `list_view` | `.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
 | `scroll` | `.label(&str)`、`.stick_to_bottom(bool)`、`.flex(FlexItem)` |
 | `custom` | 不转发样式；factory 返回的控件自行设置 |
 
@@ -862,6 +893,8 @@ scroll(column(rows).gap(4.0))
 - 同一棵树内的有效 ID 必须唯一。重复 ID 会在 `AppHost::new` 或重建后的校验中
   panic，属于 fail fast。
 - 按钮与可编辑控件用有效 ID 作为命令名；重复命令注册同样会 panic。
+- `number_input(...).on_submit(...)` 额外注册 `{有效ID}:submit`。显式 `.id(...)`
+  时必须保证该后缀命令不与其他节点 ID 或命令名冲突，否则同样会触发重名 panic。
 - key 用于让同一位置的元素在重建、插入和重排后仍被识别为同一逻辑节点。
 - 动态列表必须为列表项提供稳定 key，例如使用业务对象的 ID，而不是仅依赖下标。
   未设置 key 的列表项只按路径识别，重排后会把文本、焦点等状态关联到错误的行。
@@ -916,14 +949,15 @@ flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_
 - 焦点请求是 best-effort，目标不存在/不可聚焦/被拒绝时只写 stderr 并保留原焦点。
 - 主题请求只消费一次且不标记 dirty；运行时负责应用主题并全量失效。
 - `scroll` 不是虚拟列表；应用需要限制日志/列表长度，避免整树重建和布局成本无限增长。
-- 应用层 `number_input` 没有 `on_submit` 或独立提交命令；按 Enter 且值未变化时
-  不会产生应用消息，应用不能从当前 API 区分显式提交与普通已提交值变化。
+- 应用层 `number_input` 的 `.on_submit(...)` 只覆盖 Enter 显式提交；失焦提交仍只有
+  change，非法/空缓冲不会触发 submit。显式 ID 必须避免与 `{id}:submit` 重名。
 - `list_view` 不是声明式行列表：行内容只能由 painter 直接绘制，数据或行数变化时
   应用必须重建 Element；painter 不接收选择状态，也不持有业务数据。
 - 应用层 `list_view` 没有内建的行内子控件、按行事件路由或自定义行级命中测试；
   只有整表选择命令。需要这些交互时应使用 retained-mode 或自行扩展控件。
-- `list_view` 只受控活动行与多选开关，没有类似表格的完整选择集合回填；整树重建
-  后不能保证恢复全部已选行。
+- `list_view` 的完整多选集合必须通过 `.multi_select(true)` 与
+  `.selected_rows(Vec<usize>)` 受控回填；底层快照只保留滚动偏移，缺少集合回填时
+  整树重建后只保留活动行。
 - `spinner` 没有应用消息、启停或确定性进度 API，挂载期间持续动画；`switch`、
   `radio_group`、`number_input` 与 `spinner` 的 `.label(...)` 不自动绘制可见标签。
 - 动态列表若缺少稳定 key，重排后状态会串行。
