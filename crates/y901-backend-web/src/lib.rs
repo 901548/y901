@@ -326,7 +326,8 @@ impl WasmState {
     /// ② 监听器 Closure 不释放，旧 runtime 的回调继续往旧队列推事件；
     /// ③ 隐藏 `input` 每次都往 `body` 里多塞一个。
     ///
-    /// 调用时机：由页面 / JS 侧显式调 `y901_dispose()`；也可在重新
+    /// 调用时机：由页面 / JS 侧显式调 `y901_dispose()`；runtime 在本帧
+    /// `close_approved` 或 `forced_close` 后也会自动调用；也可在重新
     /// `y901_start()` 之前调一次。
     pub fn dispose(&mut self) {
         if self.disposed {
@@ -2311,6 +2312,8 @@ impl WasmRuntime {
 /// 执行一帧，并在失败或成功后都保持调试观测一致。
 ///
 /// rAF 与手动 `tick()` 共用这一入口，避免两条路径的统计/错误记录逐渐分叉。
+/// 成功帧若已批准关闭或强制终止，会在调试记录写完后销毁 runtime；错误帧
+/// 保持 rAF 继续，由调用方从调试快照读取失败原因。
 fn run_frame(state: &mut WasmState, dt_ms: f64) -> Result<FrameStats, String> {
     let stats_enabled = state.debug.stats_enabled;
     state.present.set_debug_stats(stats_enabled);
@@ -2370,6 +2373,9 @@ fn run_frame(state: &mut WasmState, dt_ms: f64) -> Result<FrameStats, String> {
                 input,
                 error: None,
             };
+            if should_dispose_after_frame(&frame) {
+                state.dispose();
+            }
             Ok(frame)
         }
         Err(error) => {
@@ -2383,6 +2389,13 @@ fn run_frame(state: &mut WasmState, dt_ms: f64) -> Result<FrameStats, String> {
             Err(error)
         }
     }
+}
+
+/// 本帧是否已批准或强制终止运行时。
+///
+/// 仅 `close_requested` 表示关闭意图被 Host 否决，rAF 循环必须继续。
+fn should_dispose_after_frame(frame: &FrameStats) -> bool {
+    frame.close_approved || frame.forced_close
 }
 
 /// Tick 累加是否到期。抽成纯函数便于在宿主机单测，不依赖 DOM / wasm。
@@ -4489,6 +4502,43 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
              请用 create_runtime_on 为每个 canvas 建立独立 runtime"
                 .to_string(),
         )
+    }
+}
+
+#[cfg(test)]
+mod dispose_after_frame_tests {
+    use super::should_dispose_after_frame;
+    use crate::FrameStats;
+
+    fn frame(close_requested: bool, close_approved: bool, forced_close: bool) -> FrameStats {
+        FrameStats {
+            had_work: false,
+            need_layout: false,
+            presented: false,
+            close_requested,
+            close_approved,
+            forced_close,
+        }
+    }
+
+    #[test]
+    fn approved_close_disposes_the_runtime() {
+        assert!(should_dispose_after_frame(&frame(true, true, false)));
+    }
+
+    #[test]
+    fn forced_close_disposes_the_runtime() {
+        assert!(should_dispose_after_frame(&frame(false, false, true)));
+    }
+
+    #[test]
+    fn vetoed_close_keeps_the_raf_loop_alive() {
+        assert!(!should_dispose_after_frame(&frame(true, false, false)));
+    }
+
+    #[test]
+    fn ordinary_frame_keeps_the_raf_loop_alive() {
+        assert!(!should_dispose_after_frame(&frame(false, false, false)));
     }
 }
 
