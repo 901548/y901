@@ -1,6 +1,6 @@
-# 声明式应用层（v1 / 实验性）
+# 声明式应用层（v1.4 / 实验性）
 
-> 状态：`v1 / experimental`。本文描述当前 `main` 源码中的 `y901::app`，它不是
+> 状态：`v1.4 / experimental`。本文描述当前 `main` 源码中的 `y901::app`，它不是
 > 1.0 稳定 API，也不属于已发布的 `0.14.0` API。接口、行为与性能特征都可能继续调整。
 > 发布状态以 [STATUS.md](STATUS.md) 为准。
 
@@ -21,8 +21,10 @@
 当前 v1 支持的基础元素是 `text`、`button`、`text_input`、`text_area`、
 `checkbox`、`row`、`column`、`scroll`、`spacer`、`Element::custom` 与
 `Element::custom_with_commands`。v1.3 实验 API 另提供 `progress`、`slider`、
-`select`、`tabs`、`tree` 与 `table`。公开入口主要有 `App`、`Cx`、`CxHandle`、
-`Element`、`AppHost`、`run_app` 与 `run_app_many`。
+`select`、`tabs`、`tree` 与 `table`。v1.4 实验 API 在此基础上增加
+`radio_group`、`switch`、`number_input`、`spinner`、`list_view` 与
+`ListSelection`。公开入口主要有 `App`、`Cx`、`CxHandle`、`Element`、`AppHost`、
+`run_app` 与 `run_app_many`。
 
 ## 最小计数器
 
@@ -92,11 +94,13 @@ Widget event
 
 关键点：
 
-- 内置按钮、单行/多行输入框、复选框、滑块、下拉框、标签栏、树与表格把交互转换成
-  `Command::App`。按钮和可编辑控件等使用有效 ID 作为命令名；可编辑控件的变更
-  命令参数包含 `text`，复选框参数是布尔值，滑块参数包含 `value`，下拉框与标签栏
-  参数包含 `index`，树参数包含 `path`，表格参数包含 `row` 与可选的 `rows`
-  选择集合。
+- 内置按钮、单行/多行输入框、复选框、单选组、开关、数值输入框、滑块、下拉框、
+  标签栏、树、表格与虚拟列表把交互转换成 `Command::App`。按钮和可编辑控件等使用
+  有效 ID 作为命令名。
+- 常用参数约定：可编辑文本为 `text`；复选框与开关为裸 JSON `bool`；单选组、
+  下拉框与标签栏为 `{"index": usize}`；滑块为 `{"value": f32}`，数值输入框为
+  `{"value": f64}`；树为 `{"path": [usize, ...]}`；表格与虚拟列表为
+  `{"row", "rows"}`，虚拟列表还附带 `selected_count`。
 - `AppHost::command` 通过命令注册表把 `Command::App` 转成应用消息。没有匹配
   处理器时返回 `false`。
 - `Cx::send` 不会在当前 `update` 调用里递归执行下一条消息；消息进入队列，由下一轮
@@ -534,6 +538,212 @@ fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
 - 若同一条消息还改变了需要重新生成 view 的业务状态，请另外使用 `send` 或
   `request_redraw`；`set_theme` 本身只表达主题意图。
 
+## v1.4 实验性表单控件
+
+> 状态：`v1.4 / experimental`。`radio_group`、`switch`、`number_input`、`spinner`
+> 与 `list_view` 是当前 `main` 源码中的实验 API，不属于已发布的 `0.14.0`；签名与
+> 行为仍可能调整。
+
+这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
+交互命令名就是最终有效 ID。
+
+### RadioGroup
+
+```rust
+use y901::app::radio_group;
+use y901::ui::FlexItem;
+
+enum Msg {
+    LevelChanged(usize),
+}
+
+radio_group(
+    vec!["基础".to_string(), "进阶".to_string(), "专家".to_string()],
+    Some(self.level),
+    Msg::LevelChanged,
+)
+.id("level")
+.label("难度")
+.flex(FlexItem::height(76.0))
+```
+
+`update` 保存新的下标：
+
+```rust
+Msg::LevelChanged(index) => self.level = index,
+```
+
+- 构造函数为 `radio_group(options: Vec<String>, selected: Option<usize>,
+  on_change: impl Fn(usize) -> M)`。`selected` 是受控选中项；构造时越界值由
+  `RadioGroup` 过滤为 `None`。
+- 用户改变选择后，控件发送 `Command::App { args: {"index": usize} }`。应用层严格
+  校验它是有限、非负、无小数且 `< options.len()` 的下标；非法或越界载荷返回
+  `None`，不会产生消息。
+- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。`.label(...)` 是无障碍
+  名称，不替代每项可见文本。
+- `radio_group` 是 `y901::app` 工厂函数；底层控件类型是
+  `y901::widgets::RadioGroup`。
+- 限制：布局固定为纵向单选组，只支持组级禁用，没有逐项禁用；用户交互只能把
+  选择改成某个有效下标，不能把已有选择重新清空为 `None`。
+
+### Switch
+
+```rust
+use y901::app::switch;
+
+switch(self.notifications, Msg::NotificationsChanged)
+    .id("notifications")
+    .label("通知")
+    .flex(FlexItem::width(44.0))
+```
+
+`update` 直接保存布尔值：
+
+```rust
+Msg::NotificationsChanged(checked) => self.notifications = checked,
+```
+
+- 构造函数为 `switch(checked: bool, on_change: impl Fn(bool) -> M)`。`checked` 是
+  受控状态，下一次 `view` 必须回填。
+- 用户切换后，参数是**裸 JSON bool**（`true` 或 `false`），不是对象；应用层用
+  `Json::as_bool` 严格解析，非法载荷返回 `None`。
+- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。`.label(...)` 只是无障碍
+  名称，控件不会自动绘制旁边的人话标签；应用应自行放一个 `text` 或标签控件。
+- 限制：只有开/关两态，不提供三态或不确定状态。
+
+### NumberInput
+
+```rust
+use y901::app::number_input;
+
+number_input(self.amount, Msg::AmountChanged)
+    .id("amount")
+    .label("数量")
+    .step(0.5)
+    .range(0.0, 10.0)
+    .decimals(1)
+    .flex(FlexItem::height(34.0))
+```
+
+`update` 收到的是控件规范化后的已提交值：
+
+```rust
+Msg::AmountChanged(value) => self.amount = value,
+```
+
+- 构造函数为 `number_input(value: f64, on_change: impl Fn(f64) -> M)`。`value` 是
+  受控的**已提交值**。
+- 已提交值变化后，控件发送 `Command::App { args: {"value": f64} }`。应用层只接受
+  存在且有限的 `value`；非数字、NaN、Infinity 或缺失参数返回 `None`。应用层不会
+  再次 clamp 或取整，范围与精度由控件的 `.range(...)`、`.decimals(...)` 负责。
+- `.step(impl Into<f64>)` 设置方向键与滚轮步进；`.range(min, max)` 设置提交时的
+  钳制范围；`.decimals(usize)` 设置展示与规范化精度，控件收敛到 `0..=6`。非法
+  step/range 由控件忽略。
+- 普通键入只改编辑缓冲，不立即发消息。失焦、Enter、步进等路径在已提交值实际变化
+  后才发送变更消息；程序侧回填受控值不会触发消息。
+- 未提交的编辑态由 `NumberInput` 的 `save_state` / `restore_state` 跨整树重建
+  保留，包括编辑缓冲、光标、选区与撤销历史。恢复只在新树的已提交 `value` 与旧
+  快照一致时发生；外部状态已改成另一个值时会丢弃旧草稿。
+- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
+- 限制：应用层 `number_input` 没有 `on_submit` 或独立提交命令。底层
+  `y901::widgets::NumberInput` 虽有 `on_submit`，当前 `y901::app` 不转发它；应用
+  只能观察已提交值变化，值未变化时按 Enter 不会产生应用消息。
+
+### Spinner
+
+```rust
+use y901::app::spinner;
+
+spinner::<Msg>()
+    .id("busy")
+    .label("正在加载")
+    .spinner_size(20.0)
+    .flex(FlexItem::width(20.0))
+```
+
+- 构造函数为 `spinner()`，只显示加载动画，不接收受控值。
+- **没有消息或命令载荷**；应用层不注册任何回调，也没有 `Msg` 可接收。
+- `.spinner_size(f32)` 设置直径，控件收敛到最小 `8.0`；`.label(...)` 提供无障碍
+  名称；`.flex(...)` 参与父容器布局。
+- 控件通过 `Tick` 持续推进相位，因此挂载期间会持续请求动画帧。
+- 限制：没有启停、确定性或进度语义；`.label(...)` 不绘制可见文字。需要表达真实
+  进度时使用 `progress`。
+
+### ListView
+
+```rust
+use y901::app::{list_view, ListSelection};
+use y901::ui::{Color, Pos, Rect, RenderCtx, TextStyle};
+
+enum Msg {
+    RowsSelected(ListSelection),
+}
+
+let rows = self.rows.clone();
+let active_row = self.active_row;
+
+list_view(
+    rows.len(),
+    24.0,
+    Msg::RowsSelected,
+    move |index: usize, rect: Rect, ctx: &mut dyn RenderCtx| {
+        let selected = Some(index) == active_row;
+        let background = if selected {
+            Color::rgba(0.18, 0.34, 0.56, 1.0)
+        } else {
+            Color::rgba(0.08, 0.09, 0.13, 1.0)
+        };
+        ctx.fill_rect(rect, background);
+        if let Some(label) = rows.get(index) {
+            ctx.draw_text(
+                Pos::new(rect.x + 8.0, rect.y + 4.0),
+                label,
+                &TextStyle::fg(Color::WHITE).size(14.0),
+            );
+        }
+    },
+)
+.id("rows")
+.selected(self.active_row)
+.multi_select(false)
+.label("行列表")
+.flex(FlexItem::height(132.0))
+```
+
+回调保存活动行与完整集合：
+
+```rust
+Msg::RowsSelected(selection) => {
+    self.active_row = Some(selection.row);
+    self.selected_rows = selection.rows;
+}
+```
+
+- 构造函数为 `list_view(len: usize, row_height: f32, on_select: impl
+  Fn(ListSelection) -> M, painter: impl FnMut(usize, Rect, &mut dyn RenderCtx))`。
+  `painter` 只负责在框架给出的行矩形里画第 `index` 个数据行。
+- 用户交互改变选择后，控件发送
+  `{"row": usize, "rows": [usize, ...], "selected_count": usize}`。`row` 是最近
+  交互行，`rows` 是完整选择集合，`selected_count` 是集合大小；应用层解析 `row` 与
+  `rows`，忽略 `selected_count`。`rows` 缺失或非法时回退为 `vec![row]`。所有
+  下标都是数据行下标，不是显示位置。
+- 受控属性是 `.selected(Option<usize>)` 活动行与 `.multi_select(bool)` 多选开关；
+  支持 `.label(...)` 与 `.flex(...)`。应用层**没有**类似表格 `.selected_rows(...)`
+  的完整集合回填入口，因此 `list_view` 的完整多选集合不保证跨整树重建保留。
+- painter 的 `ctx` 是 `&mut dyn y901::ui::RenderCtx`，即 `y901::ui`（公开重导出的
+  `y901_ui`）中的渲染契约；不要依赖 `y901::render` 里的具体后端类型。框架已把
+  `ctx` 裁剪到可见区，painter 只画当前行。
+- painter 是 **retained-mode 逃生口**：行内容不进入 `Element` 声明树，也不由
+  `ListView` 持有数据。数据内容或行数变化时，应用必须重新构建 `list_view` Element；
+  需要行内按钮、子控件或自定义行级命中测试时，应继续使用 retained-mode 组合控件。
+- painter **不接收选择状态**。选中背景、悬停效果与文字样式都需要应用在构建
+  Element 时捕获当前受控状态并自行绘制。
+- 类型位置：`list_view` 工厂和 `ListSelection` 在 `y901::app`；底层控件
+  `ListView` 与 `RowPainter` 在 `y901::widgets`。
+- 限制：这是非声明式列表，应用层只提供整表选择命令，没有内建的行内子控件、
+  按行事件路由或自定义命中测试；固定 `row_height` 也意味着应用层不暴露动态行高
+  provider。
+
 ## 受控输入与状态迁移
 
 `text_input(value, on_change)` 与 `text_area(value, on_change)` 分别是受控单行与
@@ -565,6 +775,15 @@ text_area(self.notes.clone(), |text| Msg::Notes(text.to_string()))
 - 焦点由 `UiTree::replace_root` 按 ID 单独恢复，不属于文本快照。新树中不存在该
   ID、控件不可聚焦/已禁用，或焦点恢复被控件 veto 时，焦点不会恢复，也不会重试。
 - IME 进行中的 `preedit` 不进入快照。整树重建会取消组合态，之后需要重新开始输入。
+
+`radio_group` 的 `selected`、`switch` 的 `checked`、`number_input` 的已提交
+`value`、`slider`、`select`、`tabs`、`table` 与 `list_view` 的选择参数同样是
+受控输入：`update` 应保存控件消息中的新值，下一次 `view` 再回填。
+
+`number_input` 的普通键入只形成控件内部草稿；未提交编辑态由控件 `save_state` /
+`restore_state` 跨整树重建保留，前提是新树回填的已提交 `value` 与旧快照一致。
+外部把 `value` 改成另一个值会丢弃旧草稿。应用层目前没有 `on_submit`，不能区分
+“用户按 Enter 确认”与普通已提交值变化；值未变化时按 Enter 也不会产生应用消息。
 
 `checkbox` 的选中状态由 view 中的 `checked` 参数控制。自定义控件若需要跨重建保留
 内部状态，应实现 `Widget::save_state` / `Widget::restore_state`；没有实现这些钩子的
@@ -605,12 +824,17 @@ scroll(column(rows).gap(4.0))
 | `button` | `.disabled(bool)`、`.flex(FlexItem)` |
 | `text_input` / `text_area` | `.label(&str)`、`.password(bool)`、`.disabled(bool)`、`.padding(Edges)`、`.flex(FlexItem)` |
 | `checkbox` | `.disabled(bool)`、`.flex(FlexItem)` |
+| `radio_group` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `switch` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `number_input` | `.step(f64)`、`.range(f64, f64)`、`.decimals(usize)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `progress` | `.show_text(bool)`、`.label(&str)`、`.flex(FlexItem)` |
+| `spinner` | `.spinner_size(f32)`、`.label(&str)`、`.flex(FlexItem)` |
 | `slider` | `.step(f32)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `select` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `tabs` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `tree` | `.selected_path(Vec<usize>)`、`.label(&str)`、`.flex(FlexItem)` |
 | `table` | `.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
+| `list_view` | `.selected(Option<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
 | `scroll` | `.label(&str)`、`.stick_to_bottom(bool)`、`.flex(FlexItem)` |
 | `custom` | 不转发样式；factory 返回的控件自行设置 |
 
@@ -619,9 +843,9 @@ scroll(column(rows).gap(4.0))
 - `.font_size(...)` 使用逻辑像素；非有限或非正数的值被忽略。连续设置时，无效值不会
   覆盖此前已经设置的有效字号。
 - `.padding(...)` 应用于 `row` / `column`、`text_input` 与 `text_area`。
-- `checkbox`、`progress`、`slider`、`select`、`tabs`、`tree` 与 `table` 的
-  `.flex(...)` 会参与父容器布局。Slider 直接接收 `flex_item`，没有额外的应用层
-  包装节点。
+- `checkbox`、`radio_group`、`switch`、`number_input`、`progress`、`spinner`、
+  `slider`、`select`、`tabs`、`tree`、`table` 与 `list_view` 的 `.flex(...)`
+  会参与父容器布局。Slider 直接接收 `flex_item`，没有额外的应用层包装节点。
 - `custom` 是唯一不自动转发 `.flex(...)` 的元素；自定义 factory 必须在返回的控件上
   自行设置 flex（若控件支持）。
 
@@ -665,9 +889,10 @@ column(
 - factory 仍必须返回使用有效 ID 的控件。
 
 flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_input`、
-`text_area`、`checkbox`、`progress`、`slider`、`select`、`tabs`、`tree`、`table`、
-`scroll` 以及 `row` / `column`。`custom` 不会由应用层自动套用 `.flex`；自定义
-factory 需要在返回的控件上自行设置 flex（若该控件支持）。
+`text_area`、`checkbox`、`radio_group`、`switch`、`number_input`、`progress`、
+`spinner`、`slider`、`select`、`tabs`、`tree`、`table`、`list_view`、`scroll`
+以及 `row` / `column`。`custom` 不会由应用层自动套用 `.flex`；自定义 factory
+需要在返回的控件上自行设置 flex（若该控件支持）。
 
 ## v1 限制
 
@@ -691,6 +916,16 @@ factory 需要在返回的控件上自行设置 flex（若该控件支持）。
 - 焦点请求是 best-effort，目标不存在/不可聚焦/被拒绝时只写 stderr 并保留原焦点。
 - 主题请求只消费一次且不标记 dirty；运行时负责应用主题并全量失效。
 - `scroll` 不是虚拟列表；应用需要限制日志/列表长度，避免整树重建和布局成本无限增长。
+- 应用层 `number_input` 没有 `on_submit` 或独立提交命令；按 Enter 且值未变化时
+  不会产生应用消息，应用不能从当前 API 区分显式提交与普通已提交值变化。
+- `list_view` 不是声明式行列表：行内容只能由 painter 直接绘制，数据或行数变化时
+  应用必须重建 Element；painter 不接收选择状态，也不持有业务数据。
+- 应用层 `list_view` 没有内建的行内子控件、按行事件路由或自定义行级命中测试；
+  只有整表选择命令。需要这些交互时应使用 retained-mode 或自行扩展控件。
+- `list_view` 只受控活动行与多选开关，没有类似表格的完整选择集合回填；整树重建
+  后不能保证恢复全部已选行。
+- `spinner` 没有应用消息、启停或确定性进度 API，挂载期间持续动画；`switch`、
+  `radio_group`、`number_input` 与 `spinner` 的 `.label(...)` 不自动绘制可见标签。
 - 动态列表若缺少稳定 key，重排后状态会串行。
 - `App::init` 阶段的自触发消息最多处理 64 轮，超过后 panic。
 

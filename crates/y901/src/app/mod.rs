@@ -65,10 +65,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use y901_ui::{Align, Axis, Command, Edges, Flex, FlexItem, Json, Justify, UiTree, Widget};
+use y901_ui::{
+    Align, Axis, Command, Edges, Flex, FlexItem, Json, Justify, Rect, RenderCtx, UiTree, Widget,
+};
 use y901_widgets::{
-    Button, Checkbox, ComboBox, ProgressBar, ScrollView, Slider, Table, Tabs, TextArea, TextInput,
-    TextLabel, TreeView,
+    Button, Checkbox, ComboBox, ListView, NumberInput, ProgressBar, RadioGroup, ScrollView, Slider,
+    Spinner, Switch, Table, Tabs, TextArea, TextInput, TextLabel, TreeView,
 };
 
 mod handle;
@@ -286,7 +288,8 @@ impl<M: 'static> Element<M> {
     /// 设置控件在父容器中的 flex 参数。
     ///
     /// 该属性应用于 `TextLabel`、`Button`、`TextInput`、`text_area`、
-    /// `checkbox`、`progress`、`slider`、`select`、`tabs`、`tree`、`table`、`scroll` 与
+    /// `checkbox`、`radio_group`、`switch`、`number_input`、`progress`、`spinner`、
+    /// `slider`、`select`、`tabs`、`tree`、`table`、`list_view`、`scroll` 与
     /// `row` / `column`。`custom` 控件忽略该属性，factory 应在自己的控件上设置。
     pub fn flex(mut self, item: FlexItem) -> Self {
         self.flex = Some(item);
@@ -329,12 +332,40 @@ impl<M: 'static> Element<M> {
         self
     }
 
-    /// 设置滑块的键盘/滚轮步进比例。
+    /// 设置控件的键盘/滚轮步进。
     ///
-    /// 仅应用于 `slider`；非有限、非正数等非法值由 [`Slider::step`] 自行忽略，
-    /// 无需调用方预校验。其他元素忽略。
-    pub fn step(mut self, step: f32) -> Self {
-        self.attrs.step = Some(step);
+    /// 应用于 `slider` 与 `number_input`。slider 调用时转成 `f32` 再交给
+    /// [`Slider::step`]；number_input 保留 `f64` 精度交给 [`NumberInput::step`]。
+    /// 非有限、非正数等非法值由控件自行忽略，无需调用方预校验。其他元素忽略。
+    pub fn step(mut self, step: impl Into<f64>) -> Self {
+        self.attrs.step = Some(step.into());
+        self
+    }
+
+    /// 设置数值输入框的取值范围。
+    ///
+    /// 仅应用于 `number_input`（转调 [`NumberInput::range`]）；`NaN`、`Infinity`
+    /// 或 `min > max` 等非法参数由控件忽略，不会 panic。其他元素忽略。
+    pub fn range(mut self, min: f64, max: f64) -> Self {
+        self.attrs.number_range = Some((min, max));
+        self
+    }
+
+    /// 设置数值输入框展示的小数位数。
+    ///
+    /// 仅应用于 `number_input`（转调 [`NumberInput::decimals`]，控件收敛到
+    /// `0..=6`）；其他元素忽略。
+    pub fn decimals(mut self, places: usize) -> Self {
+        self.attrs.decimals = Some(places);
+        self
+    }
+
+    /// 设置 Spinner 的直径（逻辑像素）。
+    ///
+    /// 仅应用于 `spinner`（转调 [`Spinner::size`]）；过小的值由控件收敛到其
+    /// 最小直径。其他元素忽略。
+    pub fn spinner_size(mut self, size: f32) -> Self {
+        self.attrs.spinner_size = Some(size);
         self
     }
 
@@ -347,18 +378,19 @@ impl<M: 'static> Element<M> {
         self
     }
 
-    /// 设置表格初始选中行（数据下标）。
+    /// 设置表格或列表的初始选中行（数据下标）。
     ///
-    /// 仅应用于 `table`；在设置列与行之后转调 [`Table::selected`]。越界行会被
-    /// 控件过滤为无选择。其他元素忽略。
+    /// 应用于 `table` 与 `list_view`；table 在设置列与行之后转调
+    /// [`Table::selected`]，list_view 在设置长度与 painter 之后转调
+    /// [`ListView::selected`]。越界行由控件过滤。其他元素忽略。
     pub fn selected(mut self, index: Option<usize>) -> Self {
         self.attrs.selected = index;
         self
     }
 
-    /// 设置表格是否启用多选。
+    /// 设置表格或列表是否启用多选。
     ///
-    /// 仅应用于 `table`；其他元素忽略。
+    /// 应用于 `table` 与 `list_view`；其他元素忽略。
     pub fn multi_select(mut self, enabled: bool) -> Self {
         self.attrs.multi_select = enabled;
         self
@@ -422,17 +454,19 @@ impl<M: 'static> Element<M> {
 
     /// 设置禁用状态。
     ///
-    /// 应用于 `Button`、`TextInput`、`text_area`、`Checkbox`、`slider`、
-    /// `select` 与 `tabs`；其他元素忽略。
+    /// 应用于 `Button`、`TextInput`、`text_area`、`Checkbox`、
+    /// `radio_group`、`switch`、`number_input`、`slider`、`select` 与 `tabs`；
+    /// 其他元素忽略。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.attrs.disabled = disabled;
         self
     }
 
-    /// 设置输入框的无障碍标签。
+    /// 设置控件的无障碍标签。
     ///
     /// 应用于 `text_input`、`text_area`、`progress`、`slider`、`select`、`tabs`、
-    /// `tree`、`table` 与 `scroll`；其他元素忽略。
+    /// `radio_group`、`switch`、`number_input`、`spinner`、`tree`、`table`、
+    /// `list_view` 与 `scroll`；其他元素忽略。
     pub fn label(mut self, label: &str) -> Self {
         self.attrs.label = Some(label.to_string());
         self
@@ -599,8 +633,59 @@ impl<M: 'static> Element<M> {
                 }
                 Box::new(widget)
             }
+            ElementKind::RadioGroup {
+                options,
+                selected,
+                on_change,
+            } => {
+                let option_count = options.len();
+                registry.register(id.clone(), move |args| {
+                    let index = parse_json_index(args.get("index")?)?;
+                    (index < option_count).then(|| on_change(index))
+                });
+                let mut widget = RadioGroup::new(&id, options, selected)
+                    .change_command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Switch { checked, on_change } => {
+                registry.register(id.clone(), move |args| args.as_bool().map(&on_change));
+                let mut widget =
+                    Switch::new(&id, checked).change_command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
             ElementKind::Progress { value } => {
                 let mut widget = ProgressBar::new(&id, value).show_text(attrs.show_text);
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Spinner => {
+                let mut widget = Spinner::new(&id);
+                if let Some(size) = attrs.spinner_size {
+                    widget = widget.size(size);
+                }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
                 }
@@ -617,7 +702,37 @@ impl<M: 'static> Element<M> {
                 let mut widget =
                     Slider::new(&id, value).change_command(Command::app(id.clone(), Json::obj()));
                 if let Some(step) = attrs.step {
+                    widget = widget.step(step as f32);
+                }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::NumberInput { value, on_change } => {
+                registry.register(id.clone(), move |args| {
+                    let value = args
+                        .get("value")
+                        .and_then(Json::as_f64)
+                        .filter(|value| value.is_finite())?;
+                    Some(on_change(value))
+                });
+                let mut widget = NumberInput::new(&id, value)
+                    .change_command(Command::app(id.clone(), Json::obj()));
+                if let Some(step) = attrs.step {
                     widget = widget.step(step);
+                }
+                if let Some(decimals) = attrs.decimals {
+                    widget = widget.decimals(decimals);
+                }
+                if let Some((min, max)) = attrs.number_range {
+                    widget = widget.range(min, max);
                 }
                 if attrs.disabled {
                     widget = widget.disabled(true);
@@ -727,6 +842,34 @@ impl<M: 'static> Element<M> {
                 if let Some(path) = attrs.selected_path {
                     let _ = widget.select_path(&path);
                 }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::ListView {
+                len,
+                row_height,
+                on_select,
+                painter,
+            } => {
+                registry.register(id.clone(), move |args| {
+                    let row = parse_json_index(args.get("row")?)?;
+                    let rows = args
+                        .get("rows")
+                        .and_then(parse_json_usize_array)
+                        .unwrap_or_else(|| vec![row]);
+                    Some(on_select(ListSelection { row, rows }))
+                });
+                let mut widget = ListView::new(&id, row_height)
+                    .len(len)
+                    .painter(painter)
+                    .selected(attrs.selected)
+                    .multi_select(attrs.multi_select)
+                    .select_command(Command::app(id.clone(), Json::obj()));
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
                 }
@@ -880,6 +1023,49 @@ pub fn checkbox<M>(
     }
 }
 
+/// 单选组。
+///
+/// `options` 是每项显示文本，`selected` 是初始选中下标（越界由
+/// [`RadioGroup::new`] 过滤为无选择）。用户改变选择后，控件发送
+/// `Command::App { args: {"index": usize} }`；注册表严格解析下标并校验
+/// `index < options.len()`，非法或越界载荷返回 `None`。支持 [`Element::label`]、
+/// [`Element::disabled`] 与 [`Element::flex`]。
+pub fn radio_group<M>(
+    options: Vec<String>,
+    selected: Option<usize>,
+    on_change: impl Fn(usize) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::RadioGroup {
+            options,
+            selected,
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 开关。
+///
+/// 用户切换状态后，控件发送的参数是**裸 JSON bool**（不是对象）；
+/// 注册表用 `Json::as_bool` 严格解析，非法载荷返回 `None`。支持
+/// [`Element::label`]、[`Element::disabled`] 与 [`Element::flex`]。
+pub fn switch<M>(checked: bool, on_change: impl Fn(bool) -> M + 'static) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Switch {
+            checked,
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
 /// 只读进度条。
 ///
 /// `value` 交给 [`ProgressBar`] clamp 到 `0..=1`；支持 [`Element::show_text`]、
@@ -891,6 +1077,21 @@ pub fn progress<M>(value: f32) -> Element<M> {
         flex: None,
         attrs: Attributes::default(),
         kind: ElementKind::Progress { value },
+    }
+}
+
+/// 显示型加载指示器。
+///
+/// 这是**只显示、不发消息**的动画控件：每帧由 `Tick` 推进相位，框架因此会把它
+/// 当作持续动画节点。应用层不注册任何命令。支持 [`Element::label`]、
+/// [`Element::flex`] 与 [`Element::spinner_size`]。
+pub fn spinner<M>() -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Spinner,
     }
 }
 
@@ -907,6 +1108,29 @@ pub fn slider<M>(value: f32, on_change: impl Fn(f32) -> M + 'static) -> Element<
         flex: None,
         attrs: Attributes::default(),
         kind: ElementKind::Slider {
+            value,
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 数值输入框。
+///
+/// `value` 是当前已提交值；控件提交新值后发送
+/// `Command::App { args: {"value": f64} }`。注册表只接受存在且有限的
+/// `args["value"]`，非法载荷返回 `None`，不会在应用层 clamp 或取整。
+///
+/// 适用于表单中的连续数值输入；整数约束、小数位与范围应通过
+/// [`Element::decimals`]、[`Element::range`] 声明，由控件负责展示与提交规范化。
+/// 支持 [`Element::step`]、[`Element::label`]、[`Element::disabled`] 与
+/// [`Element::flex`]。
+pub fn number_input<M>(value: f64, on_change: impl Fn(f64) -> M + 'static) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::NumberInput {
             value,
             on_change: Box::new(on_change),
         },
@@ -1017,6 +1241,53 @@ pub fn tree<M>(
         kind: ElementKind::Tree {
             items,
             on_select: Box::new(on_select),
+        },
+    }
+}
+
+/// 虚拟列表行选择事件。
+///
+/// 字段均为数据行下标，不受行过滤或显示顺序影响。`row` 是最近一次交互行，
+/// `rows` 是完整选择集合；命令载荷没有 `rows` 或其非法时，应用层回退为
+/// `vec![row]`，与 [`TableSelection`] 的载荷约定一致。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListSelection {
+    /// 当前活动行（数据下标）。
+    pub row: usize,
+    /// 完整选择集合（数据下标，保持命令载荷顺序）。
+    pub rows: Vec<usize>,
+}
+
+/// 虚拟列表。
+///
+/// `len` 是数据行数，`row_height` 是固定行高；`painter(index, rect, ctx)` 负责在
+/// 给定矩形内绘制第 `index` 行。`ctx` 使用 [`crate::ui::RenderCtx`]（即
+/// `y901::ui::RenderCtx`，不是渲染后端的具体类型）。
+///
+/// painter 是**retained-mode 逃生口**：应用层不负责把行内容声明化，也不保存
+/// 行数据；数据变化时调用方应重新构建 Element（`len` 变化同理）。
+///
+/// 构建顺序固定为长度、painter、初始活动行、多选开关、选择命令。用户交互改变
+/// 选择后，控件发送 `{"row": usize, "rows": [usize, ...], "selected_count": usize}`；
+/// 注册表解析 `row` 与 `rows`，忽略 `selected_count`，`rows` 缺失或非法时回退为
+/// `vec![row]`。支持 [`Element::selected`]、[`Element::multi_select`]、
+/// [`Element::label`] 与 [`Element::flex`]。
+pub fn list_view<M>(
+    len: usize,
+    row_height: f32,
+    on_select: impl Fn(ListSelection) -> M + 'static,
+    painter: impl FnMut(usize, Rect, &mut dyn RenderCtx) + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::ListView {
+            len,
+            row_height,
+            on_select: Box::new(on_select),
+            painter: Box::new(painter),
         },
     }
 }
@@ -1279,7 +1550,10 @@ struct Attributes {
     label: Option<String>,
     password: bool,
     show_text: bool,
-    step: Option<f32>,
+    step: Option<f64>,
+    number_range: Option<(f64, f64)>,
+    decimals: Option<usize>,
+    spinner_size: Option<f32>,
     selected: Option<usize>,
     selected_rows: Option<Vec<usize>>,
     selected_path: Option<Vec<usize>>,
@@ -1313,12 +1587,26 @@ enum ElementKind<M> {
         checked: bool,
         on_change: Box<dyn Fn(bool) -> M>,
     },
+    RadioGroup {
+        options: Vec<String>,
+        selected: Option<usize>,
+        on_change: Box<dyn Fn(usize) -> M>,
+    },
+    Switch {
+        checked: bool,
+        on_change: Box<dyn Fn(bool) -> M>,
+    },
     Progress {
         value: f32,
     },
+    Spinner,
     Slider {
         value: f32,
         on_change: Box<dyn Fn(f32) -> M>,
+    },
+    NumberInput {
+        value: f64,
+        on_change: Box<dyn Fn(f64) -> M>,
     },
     Select {
         items: Vec<String>,
@@ -1339,6 +1627,12 @@ enum ElementKind<M> {
         items: Vec<y901_widgets::TreeItem>,
         on_select: Box<dyn Fn(Vec<usize>) -> M>,
     },
+    ListView {
+        len: usize,
+        row_height: f32,
+        on_select: Box<dyn Fn(ListSelection) -> M>,
+        painter: ListRowPainter,
+    },
     Flex {
         axis: Axis,
         children: Vec<Element<M>>,
@@ -1353,6 +1647,7 @@ enum ElementKind<M> {
 }
 
 type CustomFactory = Box<dyn Fn(&str) -> Box<dyn Widget>>;
+type ListRowPainter = Box<dyn FnMut(usize, Rect, &mut dyn RenderCtx)>;
 type CustomCommandHandler<M> = Box<dyn Fn(&str, &Json) -> Option<M>>;
 type CommandHandler<M> = Box<dyn Fn(&Json) -> Option<M>>;
 

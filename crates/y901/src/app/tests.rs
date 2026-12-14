@@ -10,7 +10,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use y901_widgets::{
-    ComboBox, ScrollView, Table, TableColumn, TextArea, TextInput, TextLabel, TreeItem, TreeView,
+    ComboBox, ListView, NumberInput, ScrollView, Table, TableColumn, TextArea, TextInput,
+    TextLabel, TreeItem, TreeView,
 };
 
 struct Metrics;
@@ -1935,4 +1936,273 @@ fn tree_invalid_initial_path_is_ignored_without_panicking() {
         .expect("widget should be TreeView");
     assert_eq!(tree_view.selected(), None);
     assert_eq!(tree_view.visible_len(), 4);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RadioGroupTestMsg {
+    Changed(usize),
+}
+
+#[test]
+fn radio_group_forwards_attrs_and_dispatches_strict_index_commands() {
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<RadioGroupTestMsg>::default();
+    let widget = radio_group(
+        vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+        Some(1),
+        RadioGroupTestMsg::Changed,
+    )
+    .id("plan")
+    .label("plan")
+    .disabled(true)
+    .flex(flex)
+    .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "plan");
+    assert!(semantics.disabled);
+    assert_eq!(semantics.value, "1");
+
+    assert_eq!(
+        registry.dispatch(&Command::app("plan", Json::obj().set("index", 2))),
+        Some(RadioGroupTestMsg::Changed(2))
+    );
+    for args in [
+        Json::obj().set("index", 3),
+        Json::obj().set("index", -1),
+        Json::obj().set("index", 0.5),
+        Json::obj().set("index", "2"),
+        Json::obj(),
+    ] {
+        assert_eq!(
+            registry.dispatch(&Command::app("plan", args)),
+            None,
+            "越界、负数、小数、非数字与缺失 index 必须被拒绝"
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SwitchTestMsg {
+    Changed(bool),
+}
+
+#[test]
+fn switch_maps_bare_bool_payload_and_rejects_invalid_commands() {
+    let flex = FlexItem::width(80.0);
+    let mut registry = CommandRegistry::<SwitchTestMsg>::default();
+    let widget = switch(true, SwitchTestMsg::Changed)
+        .id("notify")
+        .label("notifications")
+        .disabled(true)
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "notifications");
+    assert!(semantics.disabled);
+    assert_eq!(semantics.checked, Some(true));
+
+    assert_eq!(
+        registry.dispatch(&Command::app("notify", Json::from(false))),
+        Some(SwitchTestMsg::Changed(false))
+    );
+    for args in [
+        Json::obj().set("checked", true),
+        Json::Str("true".to_string()),
+        Json::Null,
+        Json::Num(1.0),
+    ] {
+        assert_eq!(
+            registry.dispatch(&Command::app("notify", args)),
+            None,
+            "开关只接受裸 JSON bool"
+        );
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum NumberInputTestMsg {
+    Changed(f64),
+}
+
+#[test]
+fn number_input_forwards_range_step_decimals_and_dispatches_finite_values() {
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<NumberInputTestMsg>::default();
+    let mut widget = number_input(1.23456, NumberInputTestMsg::Changed)
+        .id("quantity")
+        .step(0.25)
+        .range(0.0, 10.0)
+        .decimals(2)
+        .label("quantity")
+        .disabled(true)
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.flex(), flex);
+    let input = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<NumberInput>())
+        .expect("widget should be NumberInput");
+    assert_eq!(input.value(), 1.23);
+    let semantics = input.semantics();
+    assert_eq!(semantics.label, "quantity");
+    assert!(semantics.disabled);
+    assert_eq!(semantics.value, "1.23");
+    assert_eq!(semantics.value_step, Some(0.25));
+    assert_eq!(semantics.value_range, Some((0.0, 10.0)));
+
+    assert_eq!(
+        registry.dispatch(&Command::app("quantity", Json::obj().set("value", 2.5))),
+        Some(NumberInputTestMsg::Changed(2.5))
+    );
+    for args in [
+        Json::obj().set("value", f64::NAN),
+        Json::obj().set("value", f64::INFINITY),
+        Json::obj().set("value", f64::NEG_INFINITY),
+        Json::obj().set("value", "2.5"),
+        Json::obj(),
+        Json::Num(2.5),
+    ] {
+        assert_eq!(
+            registry.dispatch(&Command::app("quantity", args)),
+            None,
+            "缺失、非数字、非有限或非对象载荷必须被拒绝"
+        );
+    }
+}
+
+#[test]
+fn number_input_invalid_range_is_ignored_without_panicking() {
+    for (min, max) in [(f64::NAN, 10.0), (0.0, f64::INFINITY), (9.0, 1.0)] {
+        let mut registry = CommandRegistry::<NumberInputTestMsg>::default();
+        let mut widget = number_input(5.0, NumberInputTestMsg::Changed)
+            .id("number")
+            .range(min, max)
+            .into_widget("app", None, &mut registry);
+        let input = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<NumberInput>())
+            .expect("widget should be NumberInput");
+        assert_eq!(
+            input.semantics().value_range,
+            None,
+            "非法 range 必须由控件忽略且不 panic"
+        );
+    }
+}
+
+#[test]
+fn spinner_builds_without_command_and_forwards_label_flex_size() {
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<()>::default();
+    let mut widget = spinner()
+        .id("loading")
+        .label("loading")
+        .flex(flex)
+        .spinner_size(48.0)
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "loading");
+    assert!(semantics
+        .props
+        .iter()
+        .any(|(key, value)| key == "busy" && value == "true"));
+    assert_eq!(
+        registry.dispatch(&Command::app("loading", Json::obj())),
+        None,
+        "Spinner 是显示型控件，不得注册命令"
+    );
+
+    let mut cache = LayoutCache::new();
+    let measured = widget.measure(
+        &Metrics,
+        Constraints::loose(Size::new(200.0, 200.0)),
+        &mut cache,
+    );
+    assert_eq!(measured, Size::new(48.0, 48.0));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListViewTestMsg {
+    Selected(ListSelection),
+}
+
+#[test]
+fn list_view_forwards_selection_attrs_and_dispatches_selection_payloads() {
+    let flex = FlexItem::fill();
+    let painted = Rc::new(Cell::new(0usize));
+    let painter_count = Rc::clone(&painted);
+    let mut registry = CommandRegistry::<ListViewTestMsg>::default();
+    let mut widget = list_view(4, 20.0, ListViewTestMsg::Selected, move |_, _, _| {
+        painter_count.set(painter_count.get() + 1)
+    })
+    .id("rows")
+    .selected(Some(2))
+    .multi_select(true)
+    .label("rows")
+    .flex(flex)
+    .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.flex(), flex);
+    let list = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<ListView>())
+        .expect("widget should be ListView");
+    assert_eq!(list.row_count(), 4);
+    assert_eq!(list.selected_index(), Some(2));
+    assert!(list.is_multi_select());
+    assert_eq!(list.selected_indices(), vec![2]);
+    assert_eq!(list.semantics().label, "rows");
+
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "rows",
+            Json::obj()
+                .set("row", 1)
+                .set("rows", vec![1, 3])
+                .set("selected_count", 99),
+        )),
+        Some(ListViewTestMsg::Selected(ListSelection {
+            row: 1,
+            rows: vec![1, 3],
+        })),
+        "selected_count 应被忽略"
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("rows", Json::obj().set("row", 2))),
+        Some(ListViewTestMsg::Selected(ListSelection {
+            row: 2,
+            rows: vec![2],
+        })),
+        "rows 缺失时必须回退为 [row]"
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "rows",
+            Json::obj().set("row", 2).set("rows", vec!["bad"]),
+        )),
+        Some(ListViewTestMsg::Selected(ListSelection {
+            row: 2,
+            rows: vec![2],
+        })),
+        "rows 非法时同样回退为 [row]"
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "rows",
+            Json::obj().set("row", 0.5).set("rows", vec![1]),
+        )),
+        None,
+        "非法 row 必须拒绝整条命令"
+    );
+
+    let mut probe = RenderProbe::default();
+    render_widget(widget, &mut probe);
+    assert!(painted.get() > 0, "painter 应在可见行绘制时被调用");
 }
