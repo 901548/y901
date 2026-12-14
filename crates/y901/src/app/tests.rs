@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::Host;
+use crate::runtime::{Host, SessionEndInfo, Waker};
 use crate::ui::layout::LayoutCache;
 use crate::ui::{
     Color, Command, Constraints, EventCtx, EventResult, Json, MouseButton, Pos, Rect, RenderCtx,
@@ -7,6 +7,8 @@ use crate::ui::{
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use y901_widgets::{ScrollView, TextArea, TextInput, TextLabel};
 
 struct Metrics;
@@ -932,4 +934,374 @@ fn checkbox_flex_reaches_widget() {
         .into_widget("app", None, &mut registry);
 
     assert_eq!(widget.flex(), item);
+}
+
+struct ExternalMessagesApp {
+    handle: Option<CxHandle<u32>>,
+    seen: Vec<u32>,
+    views: Rc<Cell<usize>>,
+}
+
+impl App for ExternalMessagesApp {
+    type Msg = u32;
+
+    fn init(&mut self, cx: &mut Cx<Self::Msg>) {
+        self.handle = Some(cx.handle());
+    }
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        self.seen.push(msg);
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.views.set(self.views.get() + 1);
+        text(format!("messages={}", self.seen.len()))
+    }
+}
+
+fn external_messages_app() -> (
+    AppHost<ExternalMessagesApp>,
+    UiTree,
+    CxHandle<u32>,
+    Rc<Cell<usize>>,
+) {
+    let views = Rc::new(Cell::new(0));
+    let (host, tree) = AppHost::new(ExternalMessagesApp {
+        handle: None,
+        seen: Vec::new(),
+        views: Rc::clone(&views),
+    });
+    let handle = host
+        .app
+        .handle
+        .clone()
+        .expect("App::init should expose an external handle");
+    (host, tree, handle, views)
+}
+
+struct CountingWaker(Arc<AtomicUsize>);
+
+impl Waker for CountingWaker {
+    fn wake(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn counting_waker() -> (Arc<dyn Waker>, Arc<AtomicUsize>) {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker: Arc<dyn Waker> = Arc::new(CountingWaker(Arc::clone(&wakes)));
+    (waker, wakes)
+}
+
+#[test]
+fn background_thread_send_wakes_and_idle_rebuilds_view() {
+    let (mut host, mut tree, handle, views) = external_messages_app();
+    let (waker, wakes) = counting_waker();
+    host.attach_waker(waker);
+
+    let sender = std::thread::spawn(move || handle.send(7));
+    assert!(sender.join().expect("background sender should not panic"));
+
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(views.get(), 1, "首棵树由 AppHost::new 构建");
+
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.seen, vec![7]);
+    assert_eq!(views.get(), 2, "外部队列中的 send 必须触发重建");
+    assert_eq!(label_text(&mut tree, "app"), "messages=1");
+}
+
+#[test]
+fn external_send_without_redraw_applies_message_without_rebuild() {
+    let (mut host, mut tree, handle, views) = external_messages_app();
+
+    assert!(handle.send_without_redraw(9));
+    assert_eq!(views.get(), 1);
+
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.seen, vec![9]);
+    assert_eq!(views.get(), 1, "send_without_redraw 不得单独触发重建");
+    assert_eq!(label_text(&mut tree, "app"), "messages=0");
+}
+
+#[test]
+fn external_budget_limits_one_idle_and_wakes_for_backlog() {
+    let (mut host, mut tree, handle, views) = external_messages_app();
+    let total = EXTERNAL_MESSAGE_BUDGET + 1;
+    for value in 0..total {
+        assert!(handle.send(value as u32));
+    }
+
+    let (waker, wakes) = counting_waker();
+    host.attach_waker(waker);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "attach 时已有积压应唤醒一次"
+    );
+    wakes.store(0, Ordering::SeqCst);
+
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.seen.len(), EXTERNAL_MESSAGE_BUDGET);
+    assert_eq!(
+        host.app.seen.last(),
+        Some(&((EXTERNAL_MESSAGE_BUDGET - 1) as u32))
+    );
+    assert_eq!(views.get(), 2);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "预算耗尽且仍有积压时必须再唤醒一次"
+    );
+
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.seen.len(), total);
+    assert_eq!(
+        host.app.seen.last(),
+        Some(&(EXTERNAL_MESSAGE_BUDGET as u32))
+    );
+    assert_eq!(views.get(), 3, "剩余的 send 仍必须触发重建");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "队列排空后不应继续唤醒");
+}
+
+#[test]
+fn external_queue_full_drops_newest_and_preserves_queued_messages() {
+    let (mut host, mut tree, handle, views) = external_messages_app();
+    for value in 0..EXTERNAL_MESSAGE_CAPACITY {
+        assert!(handle.send(value as u32));
+    }
+
+    assert!(!handle.send(u32::MAX), "队列满时必须拒绝新消息");
+    assert_eq!(handle.dropped(), 1);
+
+    let idles = EXTERNAL_MESSAGE_CAPACITY.div_ceil(EXTERNAL_MESSAGE_BUDGET);
+    for _ in 0..idles {
+        host.idle(&mut tree);
+    }
+
+    assert_eq!(host.app.seen.len(), EXTERNAL_MESSAGE_CAPACITY);
+    assert_eq!(host.app.seen.first(), Some(&0));
+    assert_eq!(
+        host.app.seen.last(),
+        Some(&((EXTERNAL_MESSAGE_CAPACITY - 1) as u32))
+    );
+    assert!(!host.app.seen.contains(&u32::MAX));
+    assert_eq!(views.get(), 1 + idles);
+    assert_eq!(handle.dropped(), 1);
+}
+
+#[test]
+fn send_before_waker_attach_is_consumed_by_first_idle() {
+    let (mut host, mut tree, handle, views) = external_messages_app();
+
+    assert!(handle.send(21));
+    assert_eq!(views.get(), 1);
+
+    let (waker, wakes) = counting_waker();
+    host.attach_waker(waker);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "attach 应唤醒已有积压消息");
+
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.seen, vec![21]);
+    assert_eq!(views.get(), 2);
+}
+
+struct NonCloneMessage;
+
+fn assert_cx_handle_traits<T: Clone + Send + Sync>() {}
+
+#[test]
+fn cx_handle_is_clone_send_and_sync_without_clone_message() {
+    assert_cx_handle_traits::<CxHandle<NonCloneMessage>>();
+}
+
+struct ExitRequestApp {
+    views: Rc<Cell<usize>>,
+}
+
+impl App for ExitRequestApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.views.set(self.views.get() + 1);
+        text("exit")
+    }
+}
+
+#[test]
+fn exit_request_is_consumed_once_without_redraw_or_wake() {
+    let views = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(ExitRequestApp {
+        views: Rc::clone(&views),
+    });
+    let (waker, wakes) = counting_waker();
+    host.attach_waker(waker);
+
+    host.cx.request_exit();
+
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(views.get(), 1);
+    host.idle(&mut tree);
+    assert_eq!(views.get(), 1, "request_exit 不得触发重建");
+
+    assert!(host.take_exit_request());
+    assert!(!host.take_exit_request(), "同一请求只能消费一次");
+}
+
+struct CloseRequestApp {
+    approve: bool,
+    label: &'static str,
+    views: Rc<Cell<usize>>,
+    hook_calls: Rc<Cell<usize>>,
+}
+
+enum CloseRequestMsg {
+    ShowDialog,
+}
+
+impl App for CloseRequestApp {
+    type Msg = CloseRequestMsg;
+
+    fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>) {
+        match msg {
+            CloseRequestMsg::ShowDialog => {
+                self.label = "dialog";
+                cx.request_redraw();
+            }
+        }
+    }
+
+    fn on_close_request(&mut self, cx: &mut Cx<Self::Msg>) -> bool {
+        self.hook_calls.set(self.hook_calls.get() + 1);
+        cx.send(CloseRequestMsg::ShowDialog);
+        cx.request_redraw();
+        cx.request_exit();
+        self.approve
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.views.set(self.views.get() + 1);
+        text(self.label).id("status")
+    }
+}
+
+#[test]
+fn denied_close_flushes_hook_messages_and_clears_exit_request() {
+    let views = Rc::new(Cell::new(0));
+    let hook_calls = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(CloseRequestApp {
+        approve: false,
+        label: "idle",
+        views: Rc::clone(&views),
+        hook_calls: Rc::clone(&hook_calls),
+    });
+    assert_eq!(label_text(&mut tree, "status"), "idle");
+    assert_eq!(views.get(), 1);
+
+    assert!(!host.on_close_request(&mut tree));
+
+    assert_eq!(hook_calls.get(), 1);
+    assert_eq!(
+        label_text(&mut tree, "status"),
+        "dialog",
+        "否决当帧必须重建树"
+    );
+    assert_eq!(views.get(), 2);
+    assert!(
+        !host.take_exit_request(),
+        "关闭钩子内误触的 request_exit 必须被清除"
+    );
+}
+
+#[test]
+fn approved_close_does_not_rebuild_tree() {
+    let views = Rc::new(Cell::new(0));
+    let hook_calls = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(CloseRequestApp {
+        approve: true,
+        label: "idle",
+        views: Rc::clone(&views),
+        hook_calls: Rc::clone(&hook_calls),
+    });
+
+    assert!(host.on_close_request(&mut tree));
+
+    assert_eq!(hook_calls.get(), 1);
+    assert_eq!(views.get(), 1, "批准关闭后运行时即将终止，不应额外重建");
+    assert_eq!(label_text(&mut tree, "status"), "idle");
+    assert!(!host.take_exit_request());
+}
+
+enum SessionEndMsg {
+    Queued,
+}
+
+struct SessionEndApp {
+    saved: bool,
+    queued_seen: bool,
+    views: Rc<Cell<usize>>,
+}
+
+impl App for SessionEndApp {
+    type Msg = SessionEndMsg;
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            SessionEndMsg::Queued => self.queued_seen = true,
+        }
+    }
+
+    fn on_session_end(&mut self, cx: &mut Cx<Self::Msg>) {
+        self.saved = true;
+        cx.send(SessionEndMsg::Queued);
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.views.set(self.views.get() + 1);
+        text("session")
+    }
+}
+
+#[test]
+fn session_end_saves_state_synchronously_without_pumping_messages() {
+    let views = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(SessionEndApp {
+        saved: false,
+        queued_seen: false,
+        views: Rc::clone(&views),
+    });
+    let info = SessionEndInfo::new(true, false, true);
+    assert!(info.logoff());
+    assert!(info.close_application());
+
+    host.on_session_end(&mut tree, info);
+
+    assert!(host.app.saved, "会话结束钩子必须同步保存应用状态");
+    assert!(!host.app.queued_seen, "会话结束路径不能依赖消息队列");
+    assert_eq!(views.get(), 1);
+}
+
+fn assert_run_app_many_signature<A, F>()
+where
+    A: App,
+    F: FnMut(usize) -> A + Send + 'static,
+{
+    let _: fn(Vec<y901_runtime::Options>, F) -> Result<(), String> = run_app_many::<A, F>;
+}
+
+#[test]
+fn run_app_many_has_expected_api() {
+    fn make_window(_: usize) -> ScrollApp {
+        ScrollApp
+    }
+
+    assert_run_app_many_signature::<ScrollApp, fn(usize) -> ScrollApp>();
+    let _ = make_window;
 }

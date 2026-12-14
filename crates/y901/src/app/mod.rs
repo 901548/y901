@@ -47,6 +47,8 @@
 //! 优先于旧快照。控件自己打开的弹层（popup/overlay）不属于这组状态，重建时
 //! 会被关闭。需要弹层的应用应暂时继续使用 retained-mode。
 //! 只有明确不需要改变界面的消息才用 [`Cx::send_without_redraw`]。
+//! 后台线程应通过 [`Cx::handle`] 取得 [`CxHandle`] 投递消息；外部队列有界，
+//! 每条 `idle` 按预算处理，避免后台生产者无限占用 GUI 帧。
 //!
 //! # ID
 //!
@@ -60,9 +62,16 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use y901_ui::{Align, Axis, Command, Edges, Flex, FlexItem, Json, Justify, UiTree, Widget};
 use y901_widgets::{Button, Checkbox, ScrollView, TextArea, TextInput, TextLabel};
+
+mod handle;
+
+use self::handle::{lock_external, ExternalState};
+pub use self::handle::{CxHandle, EXTERNAL_MESSAGE_BUDGET, EXTERNAL_MESSAGE_CAPACITY};
 
 /// 声明式应用。
 ///
@@ -78,6 +87,24 @@ pub trait App: 'static {
     /// follow-up）会先按轮处理完，再生成首帧界面。
     fn init(&mut self, _cx: &mut Cx<Self::Msg>) {}
 
+    /// 运行时请求关闭窗口时审批。
+    ///
+    /// 返回 `true` 批准退出，返回 `false` 否决并继续运行。否决时可以修改状态、
+    /// 发送消息或请求重绘；[`AppHost`] 会在同一帧同步处理这些消息并重建界面，
+    /// 因此确认对话框可以立即出现。
+    ///
+    /// 不要在这里调用 [`Cx::request_exit`]：运行时已经处于关闭审批阶段，再次请求
+    /// 会与下一帧形成重复审批。`AppHost` 会防御性清除本钩子内新设置的退出请求。
+    fn on_close_request(&mut self, _cx: &mut Cx<Self::Msg>) -> bool {
+        true
+    }
+
+    /// 操作系统会话即将结束时收到最终通知。
+    ///
+    /// 这是不可否决的收尾回调，运行时不会再执行一次 [`y901_runtime::Host::idle`]。
+    /// 必须在这里同步保存业务状态、停止后台任务；不要依赖消息队列或下一次重绘。
+    fn on_session_end(&mut self, _cx: &mut Cx<Self::Msg>) {}
+
     /// 处理一条消息。
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>);
 
@@ -92,6 +119,8 @@ pub trait App: 'static {
 pub struct Cx<M> {
     messages: VecDeque<M>,
     dirty: bool,
+    external: Arc<Mutex<ExternalState<M>>>,
+    exit_requested: Arc<AtomicBool>,
 }
 
 impl<M> Cx<M> {
@@ -99,7 +128,20 @@ impl<M> Cx<M> {
         Self {
             messages: VecDeque::new(),
             dirty: false,
+            external: Arc::new(Mutex::new(ExternalState::new())),
+            exit_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 获取可克隆、可发送到后台线程的消息句柄。
+    ///
+    /// 句柄投递的消息进入独立的有界外部队列，由后续 [`y901_runtime::Host::idle`] 按每帧
+    /// 预算消费。`M` 必须是 `Send + 'static`；句柄不会阻塞 GUI 线程。
+    pub fn handle(&self) -> CxHandle<M>
+    where
+        M: Send + 'static,
+    {
+        CxHandle::new(Arc::clone(&self.external))
     }
 
     /// 请求在下次 `Host::idle` 中重建界面。
@@ -107,6 +149,15 @@ impl<M> Cx<M> {
     /// [`Cx::send`] 已默认调用它；只有不经过消息队列的状态变更才需要显式调用。
     pub fn request_redraw(&mut self) {
         self.dirty = true;
+    }
+
+    /// 请求关闭当前窗口。
+    ///
+    /// 此方法只设置一次性退出标志，不触发重建，也不唤醒 waker。运行时会在本帧
+    /// 消息、命令与动画处理完后消费该请求，并仍通过
+    /// [`App::on_close_request`] 审批；应用可以在审批中否决关闭。
+    pub fn request_exit(&mut self) {
+        self.exit_requested.store(true, Ordering::SeqCst);
     }
 
     /// 投递一条消息并请求重建界面。
@@ -133,6 +184,31 @@ impl<M> Cx<M> {
 
     fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+    }
+
+    fn take_exit_request(&self) -> bool {
+        self.exit_requested.swap(false, Ordering::SeqCst)
+    }
+
+    fn take_external_batch(&self) -> handle::ExternalBatch<M> {
+        lock_external(&self.external).take_batch(EXTERNAL_MESSAGE_BUDGET)
+    }
+
+    fn install_waker(
+        &self,
+        waker: Arc<dyn y901_runtime::Waker>,
+    ) -> (bool, Option<Arc<dyn y901_runtime::Waker>>) {
+        let mut external = lock_external(&self.external);
+        let has_backlog = external.has_messages();
+        let previous = external.waker.replace(waker);
+        (has_backlog, previous)
+    }
+
+    fn wake_external(&self) {
+        let waker = lock_external(&self.external).waker.clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -684,6 +760,34 @@ impl<A: App> AppHost<A> {
         root
     }
 
+    fn pump(&mut self, tree: &mut UiTree) {
+        let batch = self.cx.take_external_batch();
+        if batch.redraw {
+            self.cx.request_redraw();
+        }
+        for msg in batch.messages {
+            self.app.update(msg, &mut self.cx);
+        }
+
+        let messages = self.cx.take_messages();
+        for msg in messages {
+            self.app.update(msg, &mut self.cx);
+        }
+
+        if self.cx.take_dirty() {
+            let states = tree.save_widget_states();
+            let root = self.build_root();
+            let _ = tree.replace_root(root);
+            Self::assert_unique_ids(tree);
+            tree.restore_widget_states(states);
+            tree.invalidate_all();
+        }
+
+        if batch.backlog {
+            self.cx.wake_external();
+        }
+    }
+
     fn assert_unique_ids(tree: &UiTree) {
         let duplicates = tree.duplicate_ids();
         assert!(
@@ -696,20 +800,32 @@ impl<A: App> AppHost<A> {
 
 impl<A: App> y901_runtime::Host for AppHost<A> {
     fn idle(&mut self, tree: &mut UiTree) {
-        let messages = self.cx.take_messages();
-        for msg in messages {
-            self.app.update(msg, &mut self.cx);
-        }
-        if !self.cx.take_dirty() {
-            return;
-        }
+        self.pump(tree);
+    }
 
-        let states = tree.save_widget_states();
-        let root = self.build_root();
-        let _ = tree.replace_root(root);
-        Self::assert_unique_ids(tree);
-        tree.restore_widget_states(states);
-        tree.invalidate_all();
+    fn attach_waker(&mut self, waker: Arc<dyn y901_runtime::Waker>) {
+        let (has_backlog, previous) = self.cx.install_waker(Arc::clone(&waker));
+        drop(previous);
+        if has_backlog {
+            waker.wake();
+        }
+    }
+
+    fn on_close_request(&mut self, tree: &mut UiTree) -> bool {
+        let approved = self.app.on_close_request(&mut self.cx);
+        let _ = self.cx.take_exit_request();
+        if !approved {
+            self.pump(tree);
+        }
+        approved
+    }
+
+    fn take_exit_request(&mut self) -> bool {
+        self.cx.take_exit_request()
+    }
+
+    fn on_session_end(&mut self, _tree: &mut UiTree, _info: y901_runtime::SessionEndInfo) {
+        self.app.on_session_end(&mut self.cx);
     }
 
     fn command(&mut self, tree: &mut UiTree, cmd: Command) -> bool {
@@ -731,6 +847,39 @@ pub fn run_app<A: App>(app: A, options: y901_runtime::Options) -> Result<(), Str
     let mut runtime = crate::create_runtime();
     let (host, tree) = AppHost::new(app);
     runtime.run(Box::new(host), Box::new(move || tree), options)
+}
+
+/// 在桌面平台启动多个独立窗口，每个窗口拥有独立的 App 实例。
+///
+/// `make(i)` 在对应窗口的宿主线程内创建应用；跨窗口状态必须由应用自行用
+/// `Arc<Mutex<_>>` 等机制协调。Win32 / X11 可并行运行窗口，默认运行时实现串行；
+/// 工厂调用顺序与失败语义见 [`y901_runtime::PlatformRuntime::run_many`]。
+///
+/// wasm32 只有单个 page/canvas，本函数直接返回
+/// `Err("run_app_many: Web 后端只支持单 canvas")`，不会调用运行时多窗口入口。
+pub fn run_app_many<A, F>(options_list: Vec<y901_runtime::Options>, make: F) -> Result<(), String>
+where
+    A: App,
+    F: FnMut(usize) -> A + Send + 'static,
+{
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (options_list, make);
+        Err("run_app_many: Web 后端只支持单 canvas".to_string())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut make = make;
+        let mut runtime = crate::create_runtime();
+        runtime.run_many(
+            options_list,
+            Box::new(move |index| {
+                let (host, tree) = AppHost::new(make(index));
+                (Box::new(host), tree)
+            }),
+        )
+    }
 }
 
 #[derive(Default)]

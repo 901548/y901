@@ -51,7 +51,7 @@ impl TemplateApp {
 impl App for TemplateApp {
     type Msg = Msg;
 
-    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+    fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>) {
         match msg {
             Msg::Name(name) => self.name = name,
             Msg::Notes(notes) => self.notes = notes,
@@ -76,7 +76,7 @@ impl App for TemplateApp {
                 self.logs.clear();
                 self.greeting = "Cleared. Type a name and click Say hello.".to_string();
             }
-            Msg::Quit => request_exit(),
+            Msg::Quit => cx.request_exit(),
         }
     }
 
@@ -134,22 +134,6 @@ impl App for TemplateApp {
         .background(Color::from_rgb8(14, 14, 20))
         .padding(Edges::all(24.0))
         .gap(12.0)
-    }
-}
-
-fn request_exit() {
-    #[cfg(target_arch = "wasm32")]
-    {
-        // Stop the browser runtime. Closing the tab/window is still the final
-        // browser-level exit; this makes the UI's Quit button deterministic.
-        y901::shell::wasm_entry::y901_dispose();
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // Windows and X11 own a process-level event loop, so Quit is a real
-        // process exit. Applications with cleanup work should replace this
-        // with their own shutdown flow.
-        std::process::exit(0);
     }
 }
 

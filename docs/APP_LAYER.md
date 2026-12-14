@@ -20,8 +20,8 @@
 
 当前 v1 支持的基础元素是 `text`、`button`、`text_input`、`text_area`、
 `checkbox`、`row`、`column`、`scroll`、`spacer`、`Element::custom` 与
-`Element::custom_with_commands`。公开入口主要有 `App`、`Cx`、`Element`、
-`AppHost` 与 `run_app`。
+`Element::custom_with_commands`。公开入口主要有 `App`、`Cx`、`CxHandle`、
+`Element`、`AppHost`、`run_app` 与 `run_app_many`。
 
 ## 最小计数器
 
@@ -110,6 +110,7 @@ Widget event
 | `Cx::request_redraw()` | 否 | 是 | 状态已在消息队列之外改变，需要下一次 `Host::idle` 重建 view |
 | `Cx::send(msg)` | 是 | 是 | 常规消息入口；入队并立即标记需要重建 |
 | `Cx::send_without_redraw(msg)` | 是 | 否 | 明确不影响界面的日志、统计等消息 |
+| `Cx::request_exit()` | 否 | 否 | 请求关闭当前窗口；不唤醒 waker，仍走关闭审批 |
 
 dirty 是批处理语义：如果同一批消息中任意一条调用了 `send` 或
 `request_redraw`，整批处理完后仍会重建。`send_without_redraw` 只是不**单独**触发
@@ -118,6 +119,160 @@ dirty 是批处理语义：如果同一批消息中任意一条调用了 `send` 
 
 命令由 `AppHost::command` 接收时已经通过 `Cx::send` 标记为 dirty，所以常规
 “控件命令 -> 消息 -> 更新状态”路径不需要额外请求重绘。
+
+## 后台线程与外部消息（v1.2 experimental）
+
+> 状态：`v1.2 / experimental`。这是 v1.2 的第一块能力；API、默认容量与每帧预算
+> 仍可能在后续版本调整。
+
+`Cx::handle()` 返回可 `Clone + Send + Sync` 的 `CxHandle<M>`，适用于后台线程、
+PTY、网络或 RPC 回调。`M` 必须满足 `Send + 'static`。典型用法是在 `App::init`
+或 `App::update` 中取得句柄，再把它移动到一个长时间运行的后台任务：
+
+```rust
+use std::thread;
+use y901::app::{button, column, text, App, Cx, CxHandle, Element};
+
+enum Msg {
+    WorkStarted,
+    Loaded(String),
+}
+
+struct WorkerApp {
+    value: String,
+    handle: Option<CxHandle<Msg>>,
+}
+
+impl App for WorkerApp {
+    type Msg = Msg;
+
+    fn init(&mut self, cx: &mut Cx<Self::Msg>) {
+        let handle = cx.handle();
+        self.handle = Some(handle.clone());
+        thread::spawn(move || {
+            // 耗时读取、网络请求或其它后台工作。
+            let value = "loaded from background".to_string();
+            if !handle.send(Msg::Loaded(value)) {
+                // 队列满时消息被丢弃，可用 handle.dropped() 观测累计数。
+            }
+        });
+    }
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            Msg::WorkStarted => {}
+            Msg::Loaded(value) => self.value = value,
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![
+            text(self.value.clone()),
+            button("启动", || Msg::WorkStarted),
+        ])
+    }
+}
+```
+
+API 与语义：
+
+| API | 入队 | 默认请求重建 | 返回值 |
+|---|---:|---:|---|
+| `CxHandle::send(msg)` | 是 | 是 | 入队成功为 `true` |
+| `CxHandle::send_without_redraw(msg)` | 是 | 否 | 入队成功为 `true` |
+| `CxHandle::dropped()` | 否 | 否 | 队列满丢弃的累计数 |
+
+- 外部队列容量为 `EXTERNAL_MESSAGE_CAPACITY`（默认 4096）。队列满时采用
+  **drop-newest**：丢弃新消息、`dropped` 递增、`send*` 返回 `false`，已有消息
+  保持不变。发送方不会阻塞 GUI 线程。
+- `send_without_redraw` 只表示“这条消息本身不请求重建”；它仍会入队并唤醒宿主，
+  使消息得到处理。它不会清除其它消息或 `Cx::request_redraw` 已经设置的 dirty。
+  如果后台消息会改变界面，应使用 `send`。
+- 每次 `Host::idle` 先处理最多 `EXTERNAL_MESSAGE_BUDGET`（默认 1024）条外部消息，
+  再处理本轮开始时已有的内部 `Cx` 消息与重建逻辑。预算耗尽且外部队列仍有积压时，
+  宿主会在本帧结束后再唤醒一次，把剩余消息放到后续帧，避免无限占用一帧。
+- 外部 `send` 的 redraw 标记会合并到本轮 dirty。若队列跨越多个帧才排空，尚未处理
+  的 `send` 仍会在对应后续帧触发重建；只有 `send_without_redraw` 的批次不会仅因此
+  重建 view。
+- 发送成功后会唤醒已附加的 `Waker`，但 `wake()` 和 `App::update` 都在共享锁释放后
+  执行。`Host::attach_waker` 安装唤醒器时若已有积压，会立即唤醒一次。
+- 锁中毒会被恢复而不是 panic；后台发送方不会因 GUI 线程曾 panic 而永久失效。
+
+wasm 注意事项：浏览器主线程不能像原生平台一样创建阻塞式后台线程。wasm 上应把
+`CxHandle` 移入异步任务（例如由 `WasmRuntime` 的 `Waker` 驱动的 future），在任务
+完成后调用 `send` / `send_without_redraw`。应用层实现本身不引用 `std::thread`，
+因此同一份 `CxHandle` API 可用于原生线程和 wasm 异步任务。
+
+## 生命周期与主动退出（v1.2 experimental）
+
+应用可以通过 `Cx::request_exit()` 主动请求关闭当前窗口：
+
+```rust
+enum Msg {
+    Quit,
+}
+
+fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+    match msg {
+        Msg::Quit => cx.request_exit(),
+    }
+}
+```
+
+- `request_exit` 只设置一次性退出标志：不修改 view，不标记 dirty，也不唤醒
+  `Waker`。运行时在消息、命令与动画处理完后消费一次，第二次查询为 `false`。
+- 主动退出仍会进入 `App::on_close_request` 审批，因此未保存确认、取消关闭等策略
+  同样有效。
+- **不要在 `on_close_request` 内再次调用 `request_exit`**。关闭审批已经在本帧进行，
+  再次请求会形成下一帧的重复审批。`AppHost` 会在钩子返回后防御性清除钩子内新设置
+  的退出请求。
+
+应用生命周期钩子：
+
+```rust
+fn on_close_request(&mut self, cx: &mut Cx<Self::Msg>) -> bool {
+    if self.has_unsaved_changes {
+        self.show_confirm = true;
+        cx.request_redraw();
+        false
+    } else {
+        true
+    }
+}
+
+fn on_session_end(&mut self, _cx: &mut Cx<Self::Msg>) {
+    self.save_state_synchronously();
+}
+```
+
+- 返回 `false` 否决关闭时，`AppHost` 会同步 pump 钩子投递的消息、`request_redraw`
+  和已排队的消息，并在同一帧重建树；确认对话框因此不需要等待下一帧。
+- 返回 `true` 批准关闭时，运行时即将终止；应用层不会为钩子消息做额外重建。
+- 运行时在最终收尾阶段把 `SessionEndInfo` 传给 `Host::on_session_end`，
+  `AppHost` 随即委托 `App::on_session_end`。这是不可否决通知；运行时已经不会再
+  调用一次 `Host::idle`，所以钩子必须同步保存状态、停止后台工作，不能依赖
+  `Cx::send`、`CxHandle` 或之后的重绘来落盘。
+
+## 桌面多窗口（v1.2 experimental）
+
+```rust
+pub fn run_app_many<A, F>(
+    options_list: Vec<y901_runtime::Options>,
+    make: F,
+) -> Result<(), String>
+where
+    A: App,
+    F: FnMut(usize) -> A + Send + 'static,
+```
+
+- `make(i)` 为窗口 `i` 创建一个**独立**的 `App`、`Cx` 和 `CxHandle` 空间；消息、
+  registry 与控件树不跨窗口共享。
+- 跨窗口共享业务状态需要应用自行使用 `Arc<Mutex<_>>`、消息总线等协调；应用层
+  **不提供**跨窗口广播、焦点或 label 命名同步。
+- Win32 / X11 后端并行运行各自窗口，默认运行时实现串行；工厂调用的线程与顺序
+  保证见 [`y901_runtime::PlatformRuntime::run_many`]，不要依赖未承诺的调度顺序。
+- wasm32 只有单个 page/canvas：`run_app_many` 直接返回
+  `Err("run_app_many: Web 后端只支持单 canvas")`，不会调用多窗口运行时入口。
 
 ## 受控输入与状态迁移
 
@@ -251,8 +406,8 @@ flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_
 - 控件实例会随根树替换而重新挂载/卸载；未通过 `save_state` 暴露的瞬时状态会丢失。
 - 控件自己打开的 popup/overlay 不属于主树状态，整树替换时会被关闭。
 - IME 组合态在整树重建时取消，`preedit` 不会迁移。
-- 没有为应用层提供异步 waker 或多窗口便捷入口；后台任务唤醒、多窗口等场景暂用
-  retained-mode / `Host` 层能力。
+- 桌面 v1.2 已提供 `run_app_many` 启动入口，但不提供跨窗口广播、共享状态或焦点
+  协调；wasm 仍是单 canvas，后台任务应使用异步任务而非线程。
 - `custom` 的 `Element::flex(...)` 不生效，必须由 factory 自行设置。
 - 样式没有继承或主题级联；v1 只支持上表列出的显式属性，其余属性会被忽略。
 - `scroll` 不是虚拟列表；应用需要限制日志/列表长度，避免整树重建和布局成本无限增长。
