@@ -70,6 +70,8 @@ pub struct TreeView {
     roots: Vec<TreeItem>,
     /// 选中路径
     selected: Option<Vec<usize>>,
+    /// 用户输入改变选中路径时发出的命令（args = {"path": [usize...]}）。
+    select_command: Option<y901_ui::Command>,
     /// 垂直滚动偏移（像素）
     scroll_offset: f32,
     /// **行高**（运行时值 = `ROW_H × scale`）。
@@ -100,6 +102,15 @@ impl TreeView {
         self
     }
 
+    /// 设置用户交互改变选中路径后的命令：`args = {"path": [usize...]}`。
+    ///
+    /// 鼠标点击、键盘导航与无障碍选择都会触发；同值不重复发。
+    /// 程序侧 [`TreeView::select_path`] 与构造初始状态不会发命令。
+    pub fn select_command(mut self, cmd: y901_ui::Command) -> Self {
+        self.select_command = Some(cmd);
+        self
+    }
+
     /// 创建树视图。
     pub fn new(id: impl Into<String>, roots: Vec<TreeItem>) -> Self {
         let mut t = Self {
@@ -107,6 +118,7 @@ impl TreeView {
             label: String::new(),
             roots,
             selected: None,
+            select_command: None,
             scroll_offset: 0.0,
             // 初始值 = `scale = 1.0` 下的几何；真实值在 `measure()` 里按 DPI 写入。
             row_h: ROW_H,
@@ -300,13 +312,33 @@ impl TreeView {
         true
     }
 
-    /// 选中某个路径（必须当前可见）。
+    /// 程序侧选中某个路径（必须当前可见）。
+    ///
+    /// 返回 `true` = 路径命中并已设置（同值重选也返回 `true`）。本方法不经过
+    /// 用户输入命令出口，因此不会发 [`TreeView::select_command`]；无效路径保持原选择。
     pub fn select_path(&mut self, path: &[usize]) -> bool {
-        if !self.visible.iter().any(|(p, _)| p == path) {
+        if !self.visible.iter().any(|(visible, _)| visible == path) {
             return false;
         }
         self.selected = Some(path.to_vec());
         true
+    }
+
+    /// 发送当前选中路径；没有配置命令时是空操作。
+    fn emit_select_command(&self, ctx: &mut EventCtx) {
+        let Some(cmd) = self.select_command.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected.as_deref() else {
+            return;
+        };
+        let path = y901_ui::json::Json::Arr(
+            path.iter()
+                .map(|index| y901_ui::json::Json::Num(*index as f64))
+                .collect(),
+        );
+        let args = y901_ui::json::Json::obj().set("path", path);
+        ctx.emit_command(crate::command_with_args(cmd, args));
     }
 
     /// 选中项在扁平列表里的下标。
@@ -314,63 +346,8 @@ impl TreeView {
         let sel = self.selected.as_ref()?;
         self.visible.iter().position(|(p, _)| p == sel)
     }
-}
 
-impl Widget for TreeView {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn role(&self) -> Role {
-        // **语义角色**：读屏器按"树"播报（配色仍走 list 槽，见 `Theme::slot`）。
-        Role::TREE
-    }
-
-    fn focusable(&self) -> bool {
-        true
-    }
-
-    fn measure(
-        &mut self,
-        m: &dyn TextMetrics,
-        c: Constraints,
-        _cache: &mut y901_ui::layout::LayoutCache,
-    ) -> Size {
-        // **DPI 缩放写入**（这里是唯一写入点）。
-        //
-        // 为何用实例字段而不是给方法加 `scale` 参数：
-        // `text_x` / `row_rect` / `row_at` / `visible_range` 是 **`pub` 且 `&self`**，
-        // 调用方（应用层、测试）拿不到 `ctx`/`metrics`，
-        // 加参数就是**破坏公开 API**。`row_h` 本来就是字段，把同类信息放在一起最一致。
-        let scale = m.scale();
-        self.row_h = ROW_H * scale;
-        self.indent = INDENT * scale;
-        self.chevron = CHEVRON * scale;
-
-        let h = (self.visible.len() as f32 * self.row_h).min(c.max.h);
-        c.constrain(Size::new(c.max.w, h))
-    }
-
-    fn arrange(
-        &mut self,
-        rect: Rect,
-        _m: &dyn TextMetrics,
-        _cache: &mut y901_ui::layout::LayoutCache,
-    ) {
-        self.rect = rect;
-        // 视口变高 → 可滚动距离变小：不夹的话滚到底后窗口拉高，内容会整体偏上留白。
-        self.clamp_scroll();
-    }
-
-    fn flex(&self) -> y901_ui::FlexItem {
-        self.item
-    }
-
-    fn rect(&self) -> Rect {
-        self.rect
-    }
-
-    fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+    fn handle_event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         match event {
             UiEvent::MouseDown { pos, .. } => {
                 let Some(i) = self.row_at(*pos) else {
@@ -526,6 +503,70 @@ impl Widget for TreeView {
             }
             _ => EventResult::Ignored,
         }
+    }
+}
+
+impl Widget for TreeView {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn role(&self) -> Role {
+        // **语义角色**：读屏器按"树"播报（配色仍走 list 槽，见 `Theme::slot`）。
+        Role::TREE
+    }
+
+    fn focusable(&self) -> bool {
+        true
+    }
+
+    fn measure(
+        &mut self,
+        m: &dyn TextMetrics,
+        c: Constraints,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        // **DPI 缩放写入**（这里是唯一写入点）。
+        //
+        // 为何用实例字段而不是给方法加 `scale` 参数：
+        // `text_x` / `row_rect` / `row_at` / `visible_range` 是 **`pub` 且 `&self`**，
+        // 调用方（应用层、测试）拿不到 `ctx`/`metrics`，
+        // 加参数就是**破坏公开 API**。`row_h` 本来就是字段，把同类信息放在一起最一致。
+        let scale = m.scale();
+        self.row_h = ROW_H * scale;
+        self.indent = INDENT * scale;
+        self.chevron = CHEVRON * scale;
+
+        let h = (self.visible.len() as f32 * self.row_h).min(c.max.h);
+        c.constrain(Size::new(c.max.w, h))
+    }
+
+    fn arrange(
+        &mut self,
+        rect: Rect,
+        _m: &dyn TextMetrics,
+        _cache: &mut y901_ui::layout::LayoutCache,
+    ) {
+        self.rect = rect;
+        // 视口变高 → 可滚动距离变小：不夹的话滚到底后窗口拉高，内容会整体偏上留白。
+        self.clamp_scroll();
+    }
+
+    fn flex(&self) -> y901_ui::FlexItem {
+        self.item
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        let previous = self.selected.clone();
+        let result = self.handle_event(ctx, event);
+        if self.selected != previous {
+            self.emit_select_command(ctx);
+        }
+        result
     }
 
     /// 树的**可见项**进无障碍树（扁平化后的行不是真实 widget）。
@@ -788,6 +829,133 @@ mod tests {
         assert!(t.select_path(&[0, 1]), "子项应可选中");
         assert_eq!(t.selected(), Some(&vec![0, 1]));
         assert!(!t.select_path(&[9]), "不可见的路径不应被选中");
+    }
+
+    fn assert_path_command(ctx: &EventCtx, expected: &[usize]) {
+        assert_eq!(ctx.commands.len(), 1, "一次用户事件最多发一条命令");
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.first() else {
+            panic!("应发出应用级命令");
+        };
+        assert_eq!(name, "tree:selected");
+        let Some(y901_ui::Json::Arr(items)) = args.get("path") else {
+            panic!("命令参数 path 必须是数组");
+        };
+        let actual: Vec<usize> = items
+            .iter()
+            .map(|item| item.as_f64().expect("path 元素应为数值") as usize)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn mouse_click_selects_and_emits_path_command() {
+        let mut tree = TreeView::new("t", two_level())
+            .select_command(y901_ui::Command::app("tree:selected", y901_ui::Json::Null));
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(100.0, 2.0 * ROW_H + 5.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.selected(), Some(&vec![0, 1]));
+        assert_path_command(&ctx, &[0, 1]);
+    }
+
+    #[test]
+    fn keyboard_selection_change_emits_path_command_once() {
+        let mut tree = TreeView::new("t", two_level())
+            .select_command(y901_ui::Command::app("tree:selected", y901_ui::Json::Null));
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        assert!(tree.select_path(&[0, 0]));
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: Key::Down,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.selected(), Some(&vec![0, 1]));
+        assert_path_command(&ctx, &[0, 1]);
+    }
+
+    #[test]
+    fn a11y_select_index_emits_path_command() {
+        let mut tree = TreeView::new("t", two_level())
+            .select_command(y901_ui::Command::app("tree:selected", y901_ui::Json::Null));
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "select_index".to_string(),
+                    args: y901_ui::Json::obj().set("index", 2),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.selected(), Some(&vec![0, 1]));
+        assert_path_command(&ctx, &[0, 1]);
+    }
+
+    #[test]
+    fn programmatic_select_path_is_silent_and_requires_a_visible_path() {
+        let mut tree = UiTree::new(Box::new(
+            TreeView::new("t", two_level())
+                .select_command(y901_ui::Command::app("tree:selected", y901_ui::Json::Null)),
+        ));
+        assert!(tree.drain_commands().is_empty(), "构造初始状态不能发命令");
+
+        {
+            let node = tree.node_as_mut::<TreeView>("t").expect("能拿到 TreeView");
+            assert!(node.select_path(&[0, 1]));
+            assert_eq!(node.selected(), Some(&vec![0, 1]));
+
+            assert!(!node.select_path(&[9]), "不存在的路径必须静默失败");
+            assert_eq!(node.selected(), Some(&vec![0, 1]), "失败时保持原选择");
+            assert!(node.select_path(&[0, 1]), "命中即可，同值重选也返回 true");
+            assert!(node.toggle_expanded(&[0]));
+            assert!(!node.select_path(&[0, 1]), "不可见的子路径不能被程序选中");
+            assert_eq!(node.selected(), Some(&vec![0, 1]), "无效路径保持原选择");
+            assert!(node.select_path(&[0]), "可见的父路径应可选中");
+            assert_eq!(node.selected(), Some(&vec![0]));
+        }
+        assert!(tree.drain_commands().is_empty());
+    }
+
+    #[test]
+    fn tree_without_select_command_keeps_event_behavior() {
+        let mut tree = TreeView::new("t", two_level());
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(100.0, 2.0 * ROW_H + 5.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.selected(), Some(&vec![0, 1]));
+        assert!(ctx.commands.is_empty());
     }
 
     #[test]

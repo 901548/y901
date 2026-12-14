@@ -72,9 +72,12 @@ pub struct Slider {
     /// 方向键 / 滚轮的单步比例。
     step: f32,
     on_change: Option<Box<dyn Fn(f32)>>,
+    /// 用户输入改变值时发出的命令（args = {"value": f32 as f64}）。
+    change_command: Option<y901_ui::Command>,
     rect: Rect,
     focused: bool,
     dragging: bool,
+    item: y901_ui::FlexItem,
 }
 
 impl Slider {
@@ -88,9 +91,11 @@ impl Slider {
             disabled: false,
             step: DEFAULT_STEP,
             on_change: None,
+            change_command: None,
             rect: Rect::ZERO,
             focused: false,
             dragging: false,
+            item: y901_ui::FlexItem::default(),
         }
     }
 
@@ -113,6 +118,21 @@ impl Slider {
     /// 值变化回调。
     pub fn on_change(mut self, f: impl Fn(f32) + 'static) -> Self {
         self.on_change = Some(Box::new(f));
+        self
+    }
+
+    /// 设置用户交互改变值后的命令：`args = {"value": <f32 as f64>}`。
+    ///
+    /// 鼠标按下/拖动、滚轮、键盘与无障碍动作都会触发；同值或被 clamp 到
+    /// 当前值时不发。程序侧 [`Slider::set_value`] 不会发命令。
+    pub fn change_command(mut self, cmd: y901_ui::Command) -> Self {
+        self.change_command = Some(cmd);
+        self
+    }
+
+    /// 设置在 Flex 中的尺寸约束。
+    pub fn flex_item(mut self, item: y901_ui::FlexItem) -> Self {
+        self.item = item;
         self
     }
 
@@ -141,18 +161,34 @@ impl Slider {
     }
 
     /// 按比例移动；返回 true = 值真的变了。
-    fn nudge(&mut self, dir: f32, fast: bool) -> bool {
-        let before = self.value;
+    fn nudge(&mut self, ctx: &mut EventCtx, dir: f32, fast: bool) -> bool {
         let delta = self.step * if fast { 10.0 } else { 1.0 } * dir;
-        self.set_value(self.value + delta);
-        (self.value - before).abs() > f32::EPSILON
+        self.set_value_from_input(ctx, self.value + delta)
     }
 
     /// 跳到指定比例；返回 true = 值真的变了。
-    fn jump_to(&mut self, value: f32) -> bool {
+    fn jump_to(&mut self, ctx: &mut EventCtx, value: f32) -> bool {
+        self.set_value_from_input(ctx, value)
+    }
+
+    /// 用户输入共用的改值出口；只在值真的变化时发命令。
+    fn set_value_from_input(&mut self, ctx: &mut EventCtx, value: f32) -> bool {
         let before = self.value;
         self.set_value(value);
-        (self.value - before).abs() > f32::EPSILON
+        let changed = (self.value - before).abs() > f32::EPSILON;
+        if changed {
+            self.emit_change_command(ctx);
+        }
+        changed
+    }
+
+    /// 发送当前值；没有配置命令时是空操作。
+    fn emit_change_command(&self, ctx: &mut EventCtx) {
+        let Some(cmd) = self.change_command.as_ref() else {
+            return;
+        };
+        let args = y901_ui::json::Json::obj().set("value", self.value as f64);
+        ctx.emit_command(crate::command_with_args(cmd, args));
     }
 
     /// 轨道矩形（水平铺满、垂直居中）。
@@ -245,6 +281,10 @@ impl Widget for Slider {
         self.rect
     }
 
+    fn flex(&self) -> y901_ui::FlexItem {
+        self.item
+    }
+
     fn pointer_capture_lost(&mut self) {
         self.dragging = false;
     }
@@ -263,7 +303,7 @@ impl Widget for Slider {
                 // （跳转后再拖是滑块的常见手感，用户不必再按一次）
                 self.dragging = true;
                 ctx.set_pointer_capture(self.id.clone());
-                self.set_value(self.value_at(pos.x, ctx.scale()));
+                self.set_value_from_input(ctx, self.value_at(pos.x, ctx.scale()));
                 // **值变了就要重绘**：`EventResult::Handled < Redraw`，
                 // 只回 `Handled` 时框架不会标脏 —— 点击后滑块停在旧位置，
                 // 要等下一次无关事件才跳过去。
@@ -273,7 +313,7 @@ impl Widget for Slider {
                 if !self.dragging {
                     return EventResult::Ignored;
                 }
-                self.set_value(self.value_at(pos.x, ctx.scale()));
+                self.set_value_from_input(ctx, self.value_at(pos.x, ctx.scale()));
                 EventResult::Redraw
             }
             UiEvent::MouseUp { .. } => {
@@ -292,7 +332,7 @@ impl Widget for Slider {
                     return EventResult::Ignored;
                 }
                 let dir = if *delta > 0.0 { 1.0 } else { -1.0 };
-                if self.nudge(dir, mods.shift) {
+                if self.nudge(ctx, dir, mods.shift) {
                     EventResult::Redraw
                 } else {
                     // 已到 0 / 1 仍消费滚轮，避免滑杆上的滚动突然传给页面。
@@ -304,12 +344,12 @@ impl Widget for Slider {
                     return EventResult::Ignored;
                 }
                 let changed = match key {
-                    Key::Left | Key::Down => self.nudge(-1.0, modifiers.shift),
-                    Key::Right | Key::Up => self.nudge(1.0, modifiers.shift),
-                    Key::Home => self.jump_to(0.0),
-                    Key::End => self.jump_to(1.0),
-                    Key::PageDown => self.jump_to(self.value - PAGE_STEP),
-                    Key::PageUp => self.jump_to(self.value + PAGE_STEP),
+                    Key::Left | Key::Down => self.nudge(ctx, -1.0, modifiers.shift),
+                    Key::Right | Key::Up => self.nudge(ctx, 1.0, modifiers.shift),
+                    Key::Home => self.jump_to(ctx, 0.0),
+                    Key::End => self.jump_to(ctx, 1.0),
+                    Key::PageDown => self.jump_to(ctx, self.value - PAGE_STEP),
+                    Key::PageUp => self.jump_to(ctx, self.value + PAGE_STEP),
                     _ => return EventResult::Ignored,
                 };
                 if changed {
@@ -326,9 +366,7 @@ impl Widget for Slider {
                     return EventResult::Ignored;
                 }
                 ctx.request_focus(self.id.clone());
-                let before = self.value;
-                self.set_value(value as f32);
-                if self.value != before {
+                if self.set_value_from_input(ctx, value as f32) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -350,7 +388,7 @@ impl Widget for Slider {
                     None => 1.0,
                 };
                 ctx.request_focus(self.id.clone());
-                if self.nudge(dir, false) {
+                if self.nudge(ctx, dir, false) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -506,6 +544,184 @@ mod tests {
         assert!((v - 0.75).abs() < 1e-4, "75% 位置应映射到 0.75，实际 {v}");
         assert_eq!(sl.value_at(-10.0, 1.0), 0.0, "左侧越界应 clamp 到 0");
         assert_eq!(sl.value_at(200.0, 1.0), 1.0, "右侧越界应 clamp 到 1");
+    }
+
+    #[test]
+    fn flex_item_defaults_to_auto_and_round_trips() {
+        use y901_ui::{Dimension, FlexItem};
+
+        let default = Slider::new("s", 0.5);
+        assert_eq!(Widget::flex(&default), FlexItem::default());
+        assert_eq!(Widget::flex(&default).width, Dimension::Auto);
+        assert_eq!(Widget::flex(&default).height, Dimension::Auto);
+
+        let item = FlexItem::fixed(120.0, 24.0);
+        let slider = Slider::new("s", 0.5).flex_item(item);
+        assert_eq!(Widget::flex(&slider), item);
+    }
+
+    fn assert_slider_command(ctx: &EventCtx, expected: f64) {
+        assert_eq!(ctx.commands.len(), 1, "一次用户事件最多发一条命令");
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.first() else {
+            panic!("应发出应用级命令");
+        };
+        assert_eq!(name, "slider:changed");
+        let value = args
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("命令参数应带 value");
+        assert!(
+            (value - expected).abs() < 1e-6,
+            "命令值应为 {expected}，实际 {value}"
+        );
+    }
+
+    #[test]
+    fn pointer_input_emits_change_command_once_per_event() {
+        use y901_ui::MouseButton;
+
+        let mut sl = Slider::new("s", 0.0).change_command(y901_ui::Command::app(
+            "slider:changed",
+            y901_ui::json::Json::Null,
+        ));
+        sl.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(75.0, 10.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.75).abs() < 1e-6);
+        assert_slider_command(&down_ctx, sl.value() as f64);
+
+        let mut drag_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut drag_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(25.0, 10.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.25).abs() < 1e-6);
+        assert_slider_command(&drag_ctx, sl.value() as f64);
+    }
+
+    #[test]
+    fn keyboard_change_emits_change_command_once() {
+        let mut sl = Slider::new("s", 0.5).change_command(y901_ui::Command::app(
+            "slider:changed",
+            y901_ui::json::Json::Null,
+        ));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Right, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.51).abs() < 1e-6);
+        assert_slider_command(&ctx, sl.value() as f64);
+    }
+
+    #[test]
+    fn same_value_and_programmatic_set_do_not_emit_change_command() {
+        let mut sl = Slider::new("s", 1.0).change_command(y901_ui::Command::app(
+            "slider:changed",
+            y901_ui::json::Json::Null,
+        ));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::End, false, false)),
+            EventResult::Handled
+        );
+        assert_eq!(sl.value(), 1.0);
+        assert!(ctx.commands.is_empty(), "同值输入不能发命令");
+
+        let mut a11y_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut a11y_ctx,
+                &UiEvent::Action {
+                    name: "set_value".to_string(),
+                    args: y901_ui::json::Json::obj().set("value", 1.0),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(a11y_ctx.commands.is_empty(), "同值无障碍动作不能发命令");
+
+        let mut programmatic = Slider::new("s", 0.2).change_command(y901_ui::Command::app(
+            "slider:changed",
+            y901_ui::json::Json::Null,
+        ));
+        let programmatic_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        programmatic.set_value(0.75);
+        assert!((programmatic.value() - 0.75).abs() < 1e-6);
+        assert!(
+            programmatic_ctx.commands.is_empty(),
+            "程序侧 set_value 不能发命令"
+        );
+    }
+
+    #[test]
+    fn a11y_set_value_emits_change_command() {
+        let mut sl = Slider::new("s", 0.2).change_command(y901_ui::Command::app(
+            "slider:changed",
+            y901_ui::json::Json::Null,
+        ));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+
+        assert_eq!(
+            sl.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_value".to_string(),
+                    args: y901_ui::json::Json::obj().set("value", 0.75),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("s"));
+        assert!((sl.value() - 0.75).abs() < 1e-6);
+        assert_slider_command(&ctx, sl.value() as f64);
+    }
+
+    #[test]
+    fn slider_without_change_command_keeps_event_behavior() {
+        use y901_ui::MouseButton;
+
+        let mut sl = Slider::new("s", 0.5);
+        sl.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Right, false, false)),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.51).abs() < 1e-6);
+        assert!(ctx.commands.is_empty());
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut pointer_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(25.0, 10.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.25).abs() < 1e-6);
+        assert!(pointer_ctx.commands.is_empty());
     }
 
     #[test]
