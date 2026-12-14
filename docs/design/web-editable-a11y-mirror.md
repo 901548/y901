@@ -1,5 +1,8 @@
 # Web 可编辑 ARIA 镜像设计与验收记录
 
+> 归档说明：本文是实现与验证设计记录；文中 `tests/`、`scripts/` 与设备证据路径
+> 指向 Git 标签 `v0.14.0`，当前 `main` 只保留最小守卫。
+
 > 状态：**M5-A 已实现（2026-12-06）；M5-B 实验性单行 `TextInput` 与多行
 > `TextArea` 镜像已实现，并通过真实 Chrome CDP 单实例 + 双实例 + 多行
 > （2026-12-07），Firefox 159 / WebKit 27.2 的 DOM 编辑阶段也已通过（真实 IME
@@ -27,20 +30,7 @@
 和其他焦点仍回退到隐藏原生代理；同一时刻只有一个可编辑焦点面。
 
 真实 Chrome AXTree、真实 NVDA 2026.2 语音事件与 Firefox/WebKit DOM 编辑都已
-证明这条路径可用：
-
-- [`../evidence/ime-b2-axtree-2026-12-06.log`](../evidence/ime-b2-axtree-2026-12-06.log)
-- [`../evidence/cross-platform/a11y-nvda-web-2026-12-06.log`](../evidence/cross-platform/a11y-nvda-web-2026-12-06.log)
-- [`../evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log`](../evidence/cross-platform/web-cross-browser-2026-12-06-ime-b2.log)
-- [`../evidence/cross-platform/web-smoke-2026-12-07-final.log`](../evidence/cross-platform/web-smoke-2026-12-07-final.log)
-- [`../evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log)
-- [`../evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log)
-- [`../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)
-- [`../evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log`](../evidence/cross-platform/web-smoke-2026-12-07-default-clipboard-normalize.log)
-- [`../evidence/cross-platform/web-smoke-2026-12-07-full.log`](../evidence/cross-platform/web-smoke-2026-12-07-full.log)
-- [`../evidence/cross-platform/web-cross-browser-2026-12-07-editable.log`](../evidence/cross-platform/web-cross-browser-2026-12-07-editable.log)（NON-RELEASE；composition=SKIP，末尾裸 `PASS` 不作发布证据）
-- [`../evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log`](../evidence/cross-platform/web-cross-browser-2026-12-07-editable-textarea.log)
-- [`../evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log`](../evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log)
+证明这条路径可用的原始日志保存在 Git 标签 `v0.14.0`；`main` 不再携带测试证据。
 
 因此，**“可编辑 ARIA 镜像”不是让 Web 文本输入可用的前置条件**。现在的
 M5-B 是单行 + 多行实验切片，不替换默认路径；在 Tier 3 定位下，不应为了
@@ -94,8 +84,7 @@ M5-B 是单行 + 多行实验切片，不替换默认路径；在 Tier 3 定位�
 真实 Chrome 已保存节点对象引用并断言：焦点从邮箱切到电话、表格选中行变化、
 ARIA 容器/内容层被外部删除再恢复、单个表格行被删除且行序被颠倒后，邮箱、
 表格、行节点仍是同一 DOM 对象，行顺序也恢复；同时旧 `data-y901-focused`
-被删除、`aria-selected` 正确转移。证据
-[`../evidence/cross-platform/web-smoke-2026-12-07-aria-reconcile.log`](../evidence/cross-platform/web-smoke-2026-12-07-aria-reconcile.log)。
+被删除、`aria-selected` 正确转移。原始证据保存在 Git 标签 `v0.14.0`。
 
 ### 3.2 焦点代理
 
@@ -143,8 +132,8 @@ ARIA 容器/内容层被外部删除再恢复、单个表格行被删除且行�
 `ni` 提交为 `ab你你` → 全选替换 `全选替换`；Enter 不产生换行；电话字段仍可
 切换镜像焦点；密码字段回到空值 `type=password` 代理且镜像/AXTree 无明文。
 同数量克隆替换、纯重排、文本/伪节点/ARIA 属性注入、单节点删除与内容层清空
-都能恢复同一镜像 DOM 节点；`dispose()` 移除镜像属性/容器与隐藏代理。证据
-[`../evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-mirror.log)。
+都能恢复同一镜像 DOM 节点；`dispose()` 移除镜像属性/容器与隐藏代理。原始证据
+保存在 Git 标签 `v0.14.0`。
 
 多行专用页 `www/textarea-editable.html` 另行实测：初始 `第一行\n第二行`，
 ASCII 输入与 Backspace、一次 Enter 只产生一个换行且后续字符落在新行、真实
@@ -153,9 +142,7 @@ composition `ni → 你`、`Ctrl+A` 全选后 `替换` + Enter + `完成` 得到
 Enter 不换行；切回多行后正文与换行保持；`dispose()` 清理镜像与两个原生代理。
 Chrome AXTree 同时断言多行镜像 `multiline=true`、单行镜像 `multiline=false`。
 另有合法 U+200B 输入、镜像保留、Backspace 删除与 `tail-sentinel` 标记回归，
-确认生成的末尾哨兵与用户输入不会互相混淆。
-证据
-[`../evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-textarea.log)。
+确认生成的末尾哨兵与用户输入不会互相混淆。原始证据保存在 Git 标签 `v0.14.0`。
 
 真实剪贴板路径不再被“粘贴一律拒绝”截断：浏览器原生 `insertFromPaste` 仍拒绝，
 但 window 级 `paste` 先把 `text/plain` 同步登记到框架剪贴板缓存，随后框架
@@ -163,15 +150,15 @@ Chrome AXTree 同时断言多行镜像 `multiline=true`、单行镜像 `multilin
 把 Windows CRLF、CR、U+2028、U+2029 统一为 `\n`。单行与多行镜像均实测外部
 种子文本 `PASTE-901` / `粘贴\n甲`，再以框架 `Ctrl+Z` 撤销、`Ctrl+Y` 重做；
 正文、镜像 DOM、光标与 Chrome AX value 同步。这是 Chrome/CDP 的浏览器剪贴板
-与框架快捷键栈，不是跨引擎真实剪贴板或真人读屏器验收。证据
-[`../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log`](../evidence/cross-platform/web-smoke-2026-12-07-editable-clipboard-undo.log)。
+与框架快捷键栈，不是跨引擎真实剪贴板或真人读屏器验收。原始证据保存在 Git 标签
+`v0.14.0`。
 
-真实 NVDA 镜像验收另走 `scripts/nvda-web-smoke.ps1 -Mirror`：CDP 键入
+真实 NVDA 镜像验收当时使用归档在 `v0.14.0` 的 NVDA Web smoke 脚本
+（`-Mirror` 模式）：CDP 键入
 `第一行\n第二行nvda镜` 后 widget、镜像 DOM 与 AX value 一致；Chrome UIA 对
 “备注”执行真实 `SetFocus()`，NVDA `speech.speak` 出现更新标记“镜”，随后
-只读 `nvda-editable-read` 确认正文未丢。末行 `NVDA_WEB_MIRROR_SMOKE_OK`，
-证据
-[`../evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log`](../evidence/cross-platform/a11y-nvda-web-mirror-2026-12-07.log)。
+只读 `nvda-editable-read` 确认正文未丢。末行 `NVDA_WEB_MIRROR_SMOKE_OK`；原始证据
+保存在 Git 标签 `v0.14.0`。
 CDP 合成键入本身未稳定产生逐字 speech，播报证据来自键入后的真实 UIA 焦点读回。
 
 该 feature 默认关闭，独立产物为 `www/pkg-a11y-editable`，**不进入发布 wasm
@@ -304,8 +291,7 @@ AX value 保留 `\n`。因此“完整多行正文”的权威出口仍是原生
 `textbox` 写 `aria-readonly="false"`（禁用控件写 `true`），多行控件再写
 `aria-multiline="true"`。真实 Chrome AXTree 断言镜像节点为 `textbox`、
 `multiline=true`、`readonly=false`、`focused=false`；真实焦点仍在
-`#y901-ime-multiline`。证据
-[`web-smoke-2026-12-06-mirror-editable-semantics.log`](../evidence/cross-platform/web-smoke-2026-12-06-mirror-editable-semantics.log)。
+`#y901-ime-multiline`。原始证据保存在 Git 标签 `v0.14.0`。
 
 默认 `a11y` 路径仍然只是**语义声明**：镜像不是 `contenteditable`，不获得焦点，
 不接收输入。下面的 `web-editable-mirror` 是显式开启的独立实验。

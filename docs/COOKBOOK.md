@@ -1,7 +1,7 @@
 # Y901 应用 Cookbook
 
-本文收录参考应用已经在用的开发模式。示例只依赖 `y901` 公开 API；完整可运行代码在
-`crates/y901-shell/examples/` 与 `examples/workbench/`。
+本文收录使用 `y901` 公开 API 的应用模式。历史参考应用和完整示例保存在 Git 标签
+`v0.14.0`；当前 `main` 只保留最小 facade 示例与应用模板。
 
 ## 1. 一次性任务：Timer / UiTask
 
@@ -237,7 +237,7 @@ fn set_status(tree: &mut UiTree, text: impl Into<String>) {
 请求下一帧重排并标脏。只调用 `invalidate` 不会重新测量文本宽度。窄窗口放不下时，
 与右侧组重叠的左侧项目会被隐藏，读屏语义也只报告仍然可见的项目。
 
-参考应用 `examples/workbench` 使用它显示业务操作结果与快捷键提示。
+历史参考应用使用它显示业务操作结果与快捷键提示。
 
 ## 5. 折叠分组：Accordion
 
@@ -277,7 +277,7 @@ if changed {
 }
 ```
 
-参考应用 `examples/workbench` 的偏好设置窗口用它展示键盘和数据同步帮助。
+历史参考应用的偏好设置窗口用它展示键盘和数据同步帮助。
 
 ## 6. 窗口位置、尺寸约束与缩放
 
@@ -342,9 +342,9 @@ for event in session.drain_events() {
 
 参考示例：
 
-- 启动期属性见 `crates/y901-backend-win32/tests/session_runtime.rs`；
-- 会话更新契约见 `crates/y901-runtime/tests/window_session_contract.rs`；
-- 后端真实窗口测试见 `real_window_applies_style_position_and_size_limits`。
+- 启动期属性与会话更新契约的历史回归入口保存在 Git 标签 `v0.14.0`
+  （`session_runtime.rs` / `window_session_contract.rs`）；
+- 当前 `main` 只保留零 C 守卫，平台真窗行为需要在对应环境中重新验证。
 
 ## 7. 状态更新与失效
 
@@ -382,5 +382,5 @@ assert_eq!(commands.len(), 1);
 - [Quick start](QUICKSTART.md)
 - [组件目录](COMPONENT_CATALOG.md)
 - [框架与组件开发指南](FRAMEWORK_GUIDE.md)
-- [示例索引](../examples/README.md)
-- [0.14 开发计划](PLAN_0.14.0.md)
+- [应用模板](../templates/y901-app/README.md)
+- [当前状态](STATUS.md)

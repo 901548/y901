@@ -28,8 +28,7 @@
 #>
 [CmdletBinding()]
 param(
-    # dev 仅用于本地调试，不执行 release bundle hard budget；
-    # release 是发布/CI 路径，必须通过 check-wasm-budgets.ps1。
+    # dev 仅用于本地快速构建；release 用于发布产物。
     [ValidateSet('dev', 'release')]
     [string]$Profile = 'dev',
     # 额外重建 www/pkg-a11y，供 a11y.html / a11y-form.html 验收。
@@ -86,7 +85,7 @@ if ($Profile -eq 'release') { $cargoArgs += '--release' }
 if ($DevTools) { $cargoArgs += @('--features', 'devtools') }
 Write-Output "==> cargo $($cargoArgs -join ' ')"
 # cargo 把进度写到 stderr；`$ErrorActionPreference='Stop'` 会把它当成终止错误 ——
-# 这条坑本仓库已踩过多次（见 scripts/gate.ps1 顶部注释），所以这里临时放宽再看退出码。
+# 这条坑本仓库已踩过多次，所以这里临时放宽再看退出码。
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 & cargo @cargoArgs 2>&1 | Select-Object -Last 6
@@ -406,37 +405,13 @@ if ($EditableMirror) { $bundleSizes += "www/pkg-a11y-editable=$editableSize" }
 if ($Shaping) { $bundleSizes += "www/pkg-shaping=$shapingSize" }
 if ($WebGl) { $bundleSizes += "www/pkg-webgl=$webglSize" }
 
-if ($Profile -eq 'release') {
-    if ($DevTools) {
-        Write-Output '[web-build] WARNING: -DevTools 构建包含 Web 调试导出，不能作为发布产物。'
-        Write-Output ("[web-build] SKIP_RELEASE_BUDGET: devtools release build；{0}" -f ($bundleSizes -join '; '))
-        Write-Output '[web-build] 发布时必须去掉 -DevTools；默认生产包会断言不存在 renderer/event/tree/debug 探针。'
-    } else {
-        $requiredBundles = @('default')
-        if ($A11y) { $requiredBundles += 'a11y' }
-        if ($Shaping) { $requiredBundles += 'shaping' }
-        if ($WebGl) { $requiredBundles += 'webgl' }
-        $budgetRunner = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
-        # Passing a PowerShell array to `pwsh -File` does not bind all elements to a
-        # [string[]] parameter: the second element becomes a positional argument (and
-        # was previously mistaken for -Root). Join once; the budget script splits commas.
-        & $budgetRunner -NoProfile -File (Join-Path $PSScriptRoot 'check-wasm-budgets.ps1') -RequiredBundle ($requiredBundles -join ',')
-        if ($LASTEXITCODE -ne 0) {
-            throw "release wasm bundle budget failed (exit $LASTEXITCODE)"
-        }
-        Write-Output ("完成：release wasm budget 检查通过（{0}）" -f ($requiredBundles -join ', '))
-    }
-} else {
-    Write-Output '[web-build] WARNING: dev profile 仅供本地调试，release bundle hard budget 未执行。'
-    Write-Output ("[web-build] SKIP_RELEASE_BUDGET: {0}；release 预算见 docs/evidence/wasm-size-budget.txt。" -f ($bundleSizes -join '; '))
-    Write-Output '[web-build] 发布/CI 必须使用 -Profile release；届时默认及启用的 A11y/Shaping/WebGL bundle 都会硬门禁。'
+if ($Profile -eq 'release' -and $DevTools) {
+    Write-Output '[web-build] WARNING: -DevTools 构建包含 Web 调试导出，不能作为发布产物。'
 }
+Write-Output ("[web-build] bundle 大小：{0}" -f ($bundleSizes -join '; '))
 Write-Output '页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）'
 if ($A11y) {
-    Write-Output '无障碍入口：www/a11y.html / www/a11y-form.html / www/a11y-dock.html / www/a11y-split.html / www/a11y-slider.html / www/a11y-toggles.html / www/a11y-composite-focus.html / www/a11y-date-picker.html'
-}
-if ($EditableMirror) {
-    Write-Output '可编辑镜像入口：www/a11y-editable.html / www/textarea-editable.html'
+    Write-Output '无障碍入口：www/a11y-form.html'
 }
 if ($Shaping) {
     Write-Output 'Shaping 产物：www/pkg-shaping'

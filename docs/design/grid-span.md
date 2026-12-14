@@ -1,5 +1,8 @@
 # Grid 跨格与显式定位：设计文档
 
+> 归档说明：本文是实现与验证设计记录；文中 `tests/`、`scripts/` 与设备证据路径
+> 指向 Git 标签 `v0.14.0`，当前 `main` 只保留最小守卫。
+
 > 状态：**已实现（v0.1.3）**，验证见 `crates/y901-ui/tests/grid_span.rs` 与 `grid.rs` 的单测。
 > 未实现：显式定位（`place`）与 `span` 目前**互斥**（跳格只适用于自动流）。
 > 现有实现参照 `crates/y901-ui/src/grid.rs`（顺序排布，`cell_of(i) = (i % cols, i / cols)`）。

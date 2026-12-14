@@ -1,6 +1,6 @@
 # Y901 项目分块设计
 
-> 状态：现行架构约定（2026-12-04）
+> 状态：现行架构约定（2026-12-14 框架收口）
 >
 > 本文定义 Y901 的**逻辑块**、依赖方向、公开契约与演进规则。
 > 物理 crate 名保持稳定；逻辑块用于决定“代码应该放哪、谁能依赖谁、改哪里不会污染别处”。
@@ -31,7 +31,7 @@ Y901 是纯 Rust 通用 GUI 框架。分块首先服务于以下约束：
 | **B6 平台块** | Adapters | `y901-backend-win32` / `y901-backend-x11` / `y901-backend-web` | 窗口、输入、IME、DPI、上屏、剪贴板、原生弹层、平台无障碍 | 实现 B5 契约，提供各平台运行期入口 |
 | **B7 扩展块** | Extras | `y901-extras` | 终端 Grid / VT / PTY / `TerminalWidget` 等可选子系统 | 必须由 feature 显式开启的扩展 API |
 | **B8 组合块** | Composition | `y901-shell` / `y901` | 应用壳、后端选择、`create_runtime()`、prelude 与门面导出 | 应用默认入口与 composition root |
-| **B9 验证块** | Verification | `scripts/`、`docs/`、测试与证据日志 | 架构守卫、门禁、跨平台验证、像素基线、发布检查 | 不进入运行时 API |
+| **B9 验证块** | Verification | `scripts/`、`docs/`、CI 与最小守卫 | 架构白名单、格式/编译/Clippy、文档链接、打包、wasm32 与零 C 守卫 | 不进入运行时 API；完整历史矩阵归档在 `v0.14.0` |
 
 ## 3. 依赖图
 
@@ -217,7 +217,7 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 - [ ] `scripts/check-architecture.ps1` 通过；
 - [ ] `cargo tree -p y901 -e normal` 没有未预期的可选依赖；
 - [ ] `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets` 通过；
-- [ ] 默认 `cargo test --workspace` 通过且测试计数未下降；
+- [ ] 默认 `cargo test --workspace` 通过（源码内联单测与零 C 守卫）；
 - [ ] 新公开类型没有泄漏平台句柄、AccessKit 类型或可选扩展类型；
 - [ ] 若新增内部依赖，本文白名单与门禁脚本同步更新。
 
@@ -254,7 +254,8 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
    其他席位再接线；禁止平台或组件反向定义 B1 语义。
 3. **平台互不修改**：Win32 与 X11 的主责人各自修自己的后端；共享 `y901-runtime`
    契约由 Runtime 席修改，平台席只实现。
-4. **文档与证据**：B9 验证块由当轮集成负责人更新；生成型计数只跑脚本，不手改。
+4. **文档与契约**：B9 验证块由当轮集成负责人更新脚本与清单；历史证据只在
+   `v0.14.0` 标签引用，`main` 不重新收录。
 5. **审查交叉**：每个补丁至少由相邻块的一名席主交叉审查；P0/P1 修复必须带回归测试。
 
 ### 16.2 推荐工作流
@@ -265,7 +266,7 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
   -> 组件席 + 渲染席 + 平台席并行实现（写集分离）
   -> 交叉审查（按风险，至少两人）
   -> 集成席跑定向测试 + 完整门禁 + GPU/跨平台矩阵
-  -> 更新架构/证据/发布说明
+  -> 更新架构文档/发布说明
 ```
 
 **并行度建议**：6 人时同时开 4~6 条互不重叠的写流；出现以下任一情况必须降为串行：
@@ -281,5 +282,7 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 - 每个代理的“已通过”只信可复现命令与输出，不信口头结论；
 - 平台专属测试不能在 Windows 伪装通过：X11 必须 WSL/Xvfb，Web 必须 wasm/浏览器，
   GPU 用例必须确认真实设备而非 SKIP；
-- 最终门禁必须包含：`gate.ps1 -Online`、Linux/X11 证据、WASM check、GPU smoke；
+- 当前 `main` 发布门禁见 `.github/workflows/ci.yml`：fmt/check/clippy、零 C 守卫、
+  版本/架构/文档/打包和 wasm32；Linux/X11、GPU、真人读屏与旧像素矩阵需要时另行
+  重建环境，并明确区分 `v0.14.0` 历史证据与当前结论；
 - 未经明确授权，集成负责人不得 commit、tag、publish 或 bump 版本。

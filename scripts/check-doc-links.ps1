@@ -350,15 +350,13 @@ Write-Host ("[doc-links] files={0} links={1} local={2} external={3} crate_readme
     $files.Count, $allLinks.Count, $relativeCount, $externalCount, $crateReadmes.Count)
 
 if ($bad.Count -gt 0) {
-    foreach ($item in ($bad | Sort-Object File, Line, Target, Kind -Unique | Select-Object -First 40)) {
+    $uniqueBad = @($bad | Sort-Object File, Line, Target, Kind -Unique)
+    foreach ($item in $uniqueBad) {
         $location = Get-RepoRelativePath $item.File
         if ($item.PSObject.Properties.Name -contains 'Line' -and $item.Line) {
             $location = "$location`:$($item.Line)"
         }
         Write-Host ("[doc-links] FAIL {0} -> {1} ({2})" -f $location, $item.Target, $item.Kind)
-    }
-    if ($bad.Count -gt 40) {
-        Write-Host ("[doc-links] ... {0} more failure(s) omitted" -f ($bad.Count - 40))
     }
     Write-Host ("[doc-links] FAILED: {0} issue(s)" -f $bad.Count)
     exit 1

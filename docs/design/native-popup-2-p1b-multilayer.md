@@ -1,5 +1,8 @@
 # Native Popup 2.0 P1b：多原生表面实现决策
 
+> 归档说明：本文是实现与验证设计记录；文中 `tests/`、`scripts/` 与设备证据路径
+> 指向 Git 标签 `v0.14.0`，当前 `main` 只保留最小守卫。
+
 > 状态：核心实现已落盘（2026-12-06）。上游契约见
 > [native-popup-2-contract.md](native-popup-2-contract.md)。
 >

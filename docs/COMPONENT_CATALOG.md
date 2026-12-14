@@ -1,24 +1,17 @@
 # 组件目录与质量线
 
-> 本文是 0.14 M0 的事实目录：组件名、公开类型、示例与 feature 边界。
-> 源码与 `crates/y901-widgets/src/lib.rs` 是最终事实来源；本目录由
-> `scripts/check-doc-truth.ps1` 校验模块覆盖，避免组件增加后文档继续停在旧版本。
+> 本文是当前公开控件目录。源码与 `crates/y901-widgets/src/lib.rs` 是最终事实来源。
+> 下表中的“示例”列指历史组件画廊；完整示例已从 `main` 收口，并保留在 Git 标签
+> `v0.14.0`。
 
 ## 1. 快速入口
 
 ```bash
 # 最小单入口示例
-cargo run --example hello -p y901
+cargo run -p y901 --example hello
 
-# 组件画廊
-cargo run -p y901-shell --example static_page
-cargo run -p y901-shell --example table
-cargo run -p y901-shell --example form_field
-cargo run -p y901-shell --example product_components
-cargo run -p y901-shell --example component_gallery
-
-# 三窗口参考应用（只依赖 y901 公开 API）
-cargo run --manifest-path examples/workbench/Cargo.toml
+# 独立应用模板
+cargo run --manifest-path templates/y901-app/Cargo.toml
 ```
 
 组件的统一质量线：
@@ -27,8 +20,8 @@ cargo run --manifest-path examples/workbench/Cargo.toml
 - 鼠标、键盘、无障碍动作走同一条状态变化路径；
 - 有明确的状态机和 `Command` / 事件出口；
 - 支持禁用、只读（适用时）、主题、缩放和窄宽度布局；
-- 有单元/交互/布局断言，以及可运行示例；
-- Web 至少验证 ARIA 语义，桌面至少验证 AccessKit 语义。
+- 0.14.0 的质量基线包含源码内联单测、交互/布局断言和历史可运行示例；
+- Web 至少验证 ARIA 语义，桌面至少验证 AccessKit 语义；当前 `main` 变更需自行重建验证环境。
 
 ## 2. 输入与表单
 
@@ -99,21 +92,21 @@ cargo run --manifest-path examples/workbench/Cargo.toml
 
 ## 6. 示例覆盖与缺口
 
-以下组件仍没有一对一独立示例，但已有可运行组合覆盖：
+以下组件在历史版本中通过组合示例覆盖；示例源码保存在 Git 标签 `v0.14.0`：
 
 - `Checkbox` / `Slider` / `NumberInput`：`a11y_demo`、`native_inspector`；
 - `Popover`：`popover`；
 - `Form` / `FormField`：`form_field`；
 - `Dialog` / `DatePicker` / `ToastQueue` / `CommandPalette`：
-  `product_components` 与 `examples/workbench`。
+  `product_components` 与 `workbench`。
 - `DockLayout`：暂无独立二进制示例；rustdoc 提供可编译的 `no_run` 用法，
-  四区布局、拖拽分隔条、状态快照与键盘循环由 `dock` 组件测试覆盖。
+  四区布局、拖拽分隔条、状态快照与键盘循环的历史回归见 `v0.14.0`。
   `DockLayout` / `DockState` / `DockSide` 已加入 `y901` 与 `y901-widgets`
   的 prelude。
 
 `RadioGroup`、`MenuBar`、`ContextMenu`、`Tooltip`、`ScrollView` 与
-`SplitView` 由 `component_gallery` 同时覆盖；其中菜单浮层、tooltip 与右键菜单
-仍另有 Web fixture / 组件测试。0.14 的公开组件均至少有 rustdoc 或可运行示例；
+`SplitView` 的历史组合示例保存在 `v0.14.0`；当前 `main` 只保留 rustdoc 与
+`hello` 最小示例。0.14 的公开组件均至少有 rustdoc 或历史可运行示例；
 DockLayout 的独立桌面示例留到后续版本。
 
 其他边界：

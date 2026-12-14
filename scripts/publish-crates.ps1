@@ -19,16 +19,11 @@ param(
     [switch]$SkipSleep,
     [int]$SleepSeconds = 45,
     [string]$Only = '',
-    [string]$Proxy = '',
-    # Safari/macOS 证据必须绑定明确的 GitHub run 身份；发布脚本内部会再次跑
-    # readiness，因此这些值必须显式转发，不能只依赖调用者自己的 readiness。
-    [string]$ExpectedRunId = $env:GITHUB_RUN_ID,
-    [string]$ExpectedRunAttempt = $env:GITHUB_RUN_ATTEMPT,
-    # tag 指向 B 后，最近 tag 就是 B 自己；semver 必须显式以上一版为基线。
-    [string]$BaselineTag = ''
+    [string]$Proxy = ''
 )
 $ErrorActionPreference = 'Continue'
-$root = Split-Path -Parent $PSScriptRoot
+$scriptRoot = $PSScriptRoot
+$root = Split-Path -Parent $scriptRoot
 Push-Location $root
 
 # 依赖序：先发被依赖的。改动依赖图时**同步改这里**，否则一定在首次发布时踩坑。
@@ -118,6 +113,19 @@ function Get-PublicationDecision {
     }
 }
 
+function Invoke-FrameworkCheck {
+    param(
+        [string]$Label,
+        [scriptblock]$Check
+    )
+    Write-Host "[publish] $Label ..."
+    & $Check
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[publish] FAIL: $Label（exit $LASTEXITCODE），拒绝发布"
+        exit 1
+    }
+}
+
 $version = Get-Version
 if ($TargetVersion -and $TargetVersion -ne $version) {
     Write-Host "[publish] FAIL: 请求发布 $TargetVersion，但 workspace 实际为 $version；拒绝发布"
@@ -164,26 +172,33 @@ if (-not $SkipChecks -and -not $DryRun) {
         Write-Host $dirty
         exit 1
     }
-    & powershell -NoProfile -File (Join-Path $PSScriptRoot 'check-version-consistency.ps1')
-    if ($LASTEXITCODE -ne 0) { Write-Host '[publish] FAIL: 版本不一致'; exit 1 }
-    Write-Host '[publish] 运行严格 release readiness（含在线 gate、打包、依赖策略、tag/HEAD 与证据检查）…'
-    $readinessArgs = @(
-        '-NoProfile', '-File', (Join-Path $PSScriptRoot 'check-release-readiness.ps1'),
-        '-Online', '-RequireReady', '-PrePublish'
-    )
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedRunId)) {
-        $readinessArgs += @('-ExpectedRunId', $ExpectedRunId)
+    Write-Host '[publish] 运行 framework-only release checks…'
+    Invoke-FrameworkCheck '版本一致性' {
+        & powershell -NoProfile -File (Join-Path $scriptRoot 'check-version-consistency.ps1')
     }
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedRunAttempt)) {
-        $readinessArgs += @('-ExpectedRunAttempt', $ExpectedRunAttempt)
+    Invoke-FrameworkCheck '架构依赖白名单' {
+        & powershell -NoProfile -File (Join-Path $scriptRoot 'check-architecture.ps1')
     }
-    if (-not [string]::IsNullOrWhiteSpace($BaselineTag)) {
-        $readinessArgs += @('-BaselineTag', $BaselineTag)
+    Invoke-FrameworkCheck '文档链接' {
+        & powershell -NoProfile -File (Join-Path $scriptRoot 'check-doc-links.ps1')
     }
-    & powershell @readinessArgs
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "[publish] FAIL: release readiness 未通过（exit $LASTEXITCODE），拒绝发布"
-        exit 1
+    Invoke-FrameworkCheck 'cargo fmt' {
+        & cargo fmt --all -- --check
+    }
+    Invoke-FrameworkCheck 'cargo check' {
+        & cargo check --workspace --all-targets
+    }
+    Invoke-FrameworkCheck 'cargo clippy' {
+        & cargo clippy --workspace --all-targets -- -D warnings
+    }
+    Invoke-FrameworkCheck '零 C 依赖守卫' {
+        & cargo test -p y901-shell --test no_c_deps
+    }
+    Invoke-FrameworkCheck 'wasm32 全目标' {
+        & cargo check --workspace --all-targets --target wasm32-unknown-unknown
+    }
+    Invoke-FrameworkCheck '打包清单' {
+        & powershell -NoProfile -File (Join-Path $scriptRoot 'check-packaging.ps1') -Online
     }
 }
 

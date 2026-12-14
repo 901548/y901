@@ -1,8 +1,9 @@
 # Quick start (5 minutes)
 
-This walks you from an empty directory to a running Y901 window. It is the same program
-as [`crates/y901/examples/hello.rs`](../crates/y901/examples/hello.rs), which CI compiles
-on every change.
+This walks you from an empty directory to a running Y901 window. The repository also
+contains the same minimal program at
+[`crates/y901/examples/hello.rs`](../crates/y901/examples/hello.rs); run it from a
+checkout with `cargo run -p y901 --example hello`.
 
 ## 1. Prerequisites
 
@@ -98,18 +99,15 @@ clicks. The loop redraws only what changed.
 
 ## 5. Next steps
 
-- Component gallery (from a checkout of this repository):
-  `cargo run -p y901-shell --example static_page`, then try `table`, `alert`, `tree`.
-- Three-window reference app (public `y901` API only):
-  `cargo run --manifest-path examples/workbench/Cargo.toml`; it combines
-  `run_session`, `CommandPalette`, editable `Table`, `ToastQueue` and `DatePicker`.
+- Start from the standalone application template:
+  `cargo run --manifest-path templates/y901-app/Cargo.toml`.
 - Learn the widget model: `docs/FRAMEWORK_GUIDE.md` (component development guide) and
   `docs/FRAMEWORK.md` (architecture).
 - Copy the app-level patterns for timers, status bars and accordions from
   `docs/COOKBOOK.md`.
 - Check the support matrix before choosing a platform: `docs/PLATFORMS.md`.
 - Component catalog and feature matrix: `docs/COMPONENT_CATALOG.md`.
-- Current plan: `docs/PLAN_0.14.0.md`; historical roadmap: `docs/ROADMAP.md`.
+- Current repository status: `docs/STATUS.md`.
 
 ## Troubleshooting
 

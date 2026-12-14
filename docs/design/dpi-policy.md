@@ -1,5 +1,8 @@
 # DPI 策略：现状、证据与三个选项
 
+> 归档说明：本文是实现与验证设计记录；文中 `tests/`、`scripts/` 与设备证据路径
+> 指向 Git 标签 `v0.14.0`，当前 `main` 只保留最小守卫。
+
 > 状态：**已按选项 A 实现**（2026-11-18）。实现摘要见 §5，迁移注意见 §6。
 > 相关：[`text-sharpness.md`](text-sharpness.md)（字形落点）、
 > [`../design/grid-span.md`](../design/grid-span.md)（格宽/字宽契约）。
@@ -26,7 +29,7 @@
 | `crates/y901-widgets/src/table.rs:151,195,202` | `HEADER_H * self.scale`、`ROW_H * self.scale`、命中测试同式 |
 | `crates/y901-widgets/src/*.rs` | 85 处 `* self.scale`（alert/badge/table/…） |
 | `crates/y901-ui/src/layout.rs` | 存在 `gap_scaled()` / `padding_scaled()` API —— **全仓 0 处使用** |
-| `crates/y901-shell/examples/table.rs:44` | `Flex::padding(Edges::all(24.0))` —— 固定值 |
+| 历史 `table` 示例 | `Flex::padding(Edges::all(24.0))` —— 固定值 |
 
 ### 1.2 实测
 
@@ -103,7 +106,7 @@
    等比（新增一条布局单测，不需要 GPU）。
 3. **视觉回归**：`--example table`、`--example static_page` 在 125% 下
    "行高、留白、字号"三者比例与 100% 一致（截图像素测量，不是肉眼）。
-4. **门禁**：`scripts/gate.ps1` 仍 **GATE OK**（像素哈希在 `DPI=1.0` 下不变）。
+4. **检查**：在 `DPI=1.0` 下做人工截图对比，并确认布局单测通过。
 
 
 ## 4. 需要你拍板的问题
@@ -140,7 +143,7 @@
 2. `Flex::padding()` / `gap()` 现在随 DPI 缩放：绝大多数调用点**不需要改**；
    只有"必须恰好 n 物理像素"的地方要改成 `padding_fixed()` / `gap_fixed()`。
    已全仓检查：`1px` 分隔线走的是 `FlexItem::height(1.0)`（本来就 ×scale），不受影响。
-3. 像素哈希门禁不受影响（`scripts/hash-gate.ps1` 固定 `Y901_TEST_DPI_SCALE=1.0`）。
+3. 像素回归对比固定 `Y901_TEST_DPI_SCALE=1.0`。
 
 ## 7. 平台差异（当前）
 

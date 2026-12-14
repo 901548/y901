@@ -21,7 +21,7 @@
 //! owner/epoch/echo state machine remains a separately tested contract:
 //! browser listeners still use the bridge's own focus/commit bookkeeping, so
 //! do not treat every type in this module as an active routing gate.
-//! Real-browser coverage lives in `scripts/web-smoke.ps1` (`ime` and
+//! Historical real-browser coverage lived in the archived `v0.14.0` smoke scripts (`ime` and
 //! `textarea` probes) and `scripts/web-editable-smoke.ps1`.
 
 use y901_ui::cluster;

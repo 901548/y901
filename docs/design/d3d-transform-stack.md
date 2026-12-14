@@ -1,5 +1,8 @@
 # D3D 变换栈：下一轮的前置约束与实施顺序
 
+> 归档说明：本文是实现与验证设计记录；文中 `tests/`、`scripts/` 与设备证据路径
+> 指向 Git 标签 `v0.14.0`，当前 `main` 只保留最小守卫。
+
 > 状态：**已实现（v0.1.5）**；验证见 `crates/y901-backend-win32/tests/d3d_text_scaling.rs`。
 > 下面的前置约束保留为设计过程记录（**顺序不能反**）。
 
@@ -53,7 +56,7 @@ fn map_pos(&self, p: Pos) -> Pos {
 }
 ```
 
-4. 跑 `pwsh -File scripts/gate.ps1`；
+4. 运行 `cargo check --workspace --all-targets` 和 `cargo clippy`，并做人工像素对比；
 5. **判据：像素哈希仍是 `0xF38B9C1AB8A877E2` / 382×173**。
 
 **如果哈希变了** → 停下来修 `map_pos`（多半是 `* 1.0` 后又 `round`，或走了 f32 往返），

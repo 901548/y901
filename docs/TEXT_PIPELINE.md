@@ -340,5 +340,5 @@ cargo test -p y901-shell --test no_c_deps
 cargo fmt --all -- --check
 ```
 
-涉及像素或平台字体时，再补 `scripts/web-smoke.ps1` 与桌面截图回归。测试结果要报告
+涉及像素或平台字体时，再补浏览器手工 smoke 与桌面截图对比。测试结果要报告
 实际命令与输出，不能用“应该通过”代替。

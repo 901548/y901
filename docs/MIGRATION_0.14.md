@@ -3,8 +3,8 @@
 > 状态：**0.14.0 已于 2026-12-14 发布**。本文记录 0.13.1 → 0.14.0 的公开
 > API 与可观察行为变化；12/12 crate 已上传 crates.io，且 docs.rs 与独立
 > consumer 均已验证。
-> 发布状态以 [STATUS.md](STATUS.md)、验收边界以 [ACCEPTANCE.md](ACCEPTANCE.md)、
-> 完整开发项以 [PLAN_0.14.0.md](PLAN_0.14.0.md) 为准。
+> 发布状态以 [STATUS.md](STATUS.md) 为准；完整开发计划和历史验收记录保存在
+> Git 标签 `v0.14.0`。
 
 ## 1. 一次性任务：`Timer` / `UiTask` / `CancelToken`
 
@@ -213,7 +213,8 @@ let help = Accordion::new(
   `mark_layout_dirty` + `request_layout` + `invalidate`；
 - `.change_command(Command::app(...))` 的参数包含 `index`、`expanded`、`open`。
 
-完整示例见 [COOKBOOK.md](COOKBOOK.md) §2–§3 与 `examples/workbench`。
+完整示例见 [COOKBOOK.md](COOKBOOK.md) §2–§3；历史 `workbench` 应用保存在
+Git 标签 `v0.14.0`。
 
 ## 4. `Table` 与文本控件行为/API
 

@@ -1,8 +1,7 @@
 # 零 C/C++ 依赖 · 达标证明（Y901 单仓）
 
 > 日期：2026-11-20（v0.2.5）　范围：`F:\Y901`
-> 依据：[`ZERO_C_PLAN.md`](ZERO_C_PLAN.md)。历史版本包含另一业务仓的联合审计，
-> 该仓已拆分为独立仓库，本证明只覆盖 Y901 自身。
+> 历史计划与完整审计记录保存在 Git 标签 `v0.14.0`；该证明只覆盖 Y901 自身。
 
 ## 1. 达标结论
 
@@ -34,7 +33,7 @@
 | B | 给某个 manifest 加一个名为 `openssl-sys` 的 path 依赖 | **FAILED**，报"黑名单"+"未白名单 -sys"；移除后绿 |
 
 > 变异不写进仓库（否则守卫永远红）；复现方式见 §4 的手工步骤。
-> 电子记录：`docs/evidence/correctness/` 下保留了当时的测试计数日志。
+> 历史电子记录保存在 Git 标签 `v0.14.0`。
 
 ## 3. 依赖审计结果（本仓）
 
@@ -62,7 +61,10 @@
 加 libc/CRT 本体；`rust-lld` 不能替代它。因此"依赖图里没有 C/C++ 源码"（A1，✅）
 **不等于**"只装 Rust 就能构建"（Linux A2，⚠️）。
 
-### 3c. Windows 侧实测（`scripts/win-clean-probe.ps1`，2026-11-20）
+### 3c. Windows 侧历史实测（探针脚本已归档到 `v0.14.0`，2026-11-20）
+
+> 当前 `main` 不再携带历史 Windows 探针脚本（见 Git 标签 `v0.14.0`）；下面是该脚本当时的实测结论，
+> 以及当前仍可执行的等价复现命令。
 
 | # | 配置 | 结果 |
 |---|---|---|
@@ -82,10 +84,7 @@
 # 守卫
 cargo test -p y901-shell --test no_c_deps -- --nocapture
 
-# Windows 侧完整探针（推荐：一条命令给出 §3c 的全部证据）
-powershell -NoProfile -File scripts/win-clean-probe.ps1
-
-# 等价单条（探针第 2 步）
+# Windows 侧等价探针（历史脚本保存在 Git 标签 v0.14.0）
 $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Windows\System32;C:\Windows"
 $env:LIB = $null; $env:INCLUDE = $null; $env:VCINSTALLDIR = $null
 $env:RUSTFLAGS = "-C linker=rust-lld"

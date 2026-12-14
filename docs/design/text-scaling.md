@@ -1,5 +1,8 @@
 # 文本缩放（字形 mipmap / LOD）：设计文档
 
+> 归档说明：本文是实现与验证设计记录；文中 `tests/`、`scripts/` 与设备证据路径
+> 指向 Git 标签 `v0.14.0`，当前 `main` 只保留最小守卫。
+
 > 状态：**已实现（v0.1.4 ~ v0.1.5）**；验证见 `crates/y901-render/tests/text_scale_pixels.rs`、
 > `crates/y901-render/src/supersample.rs`（单元测试）与 `crates/y901-backend-win32/tests/d3d_text_scaling.rs`。
 > 现有实现参照：`crates/y901-render/src/soft.rs`（`draw_text`，L524 起）、

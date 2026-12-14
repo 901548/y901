@@ -1,7 +1,7 @@
 # 依赖决策记录
 
 > 只记录**需要解释**的依赖。普通依赖见各 `Cargo.toml`。
-> 审计方式：`scripts/gate.ps1` 的第 6 步（`cargo audit`）。
+> 审计方式：`cargo audit` 与 `cargo deny check`。
 >
 > **2026-12-10 锁文件卫生**：根锁文件与 Workbench 锁文件已把已 yank 的
 > `serde 1.0.229` / `serde_core` / `serde_derive` 升到 `1.0.230`，
@@ -140,7 +140,7 @@ cargo audit            # 2026-11-22，portable-pty 升到 0.9.0 之后
 | `pin-utils` | `rustbus → nix 0.26` | 否 —— `rustbus` 最新版仍是 0.19.3，其 nix 约束上不去 |
 | `zvariant` / `zvariant_derive` / `zbus_names` | `accesskit_unix → zbus` | 否 —— 由 AccessKit 的 Linux 后端决定 |
 
-`scripts/gate.ps1` 在 `cargo-audit` **未安装**时打印 `skipped`，而不是当作通过 ——
+`cargo audit` 未安装时不能把审计当作通过；发布前必须显式安装并运行 ——
 "没审计"不等于"审计通过"。
 
 ## `miniz_oxide` 双版本（`0.8.9` + `0.9.1`）
@@ -177,7 +177,8 @@ $ cargo update -p portable-pty
 **结论**：`RUSTSEC-2017-0008` 已从审计输出里消失（`cargo audit` 的 allowed warning 从 7 条降到 6 条）。
 `portable-pty` 0.9 的 API 与本仓库用量兼容（只用 `native_pty_system` / `openpty` /
 `spawn_command` / `take_writer` / `try_clone_reader` / `resize`），
-`y901-extras` 的 33 条单测与既有 8 条集成测试全绿，Windows 与 Linux 双平台验证通过。
+当时 `y901-extras` 的 33 条单测与既有 8 条集成测试全绿，Windows 与 Linux
+双平台验证通过；该矩阵随 `v0.14.0` 归档。
 
 ## `pin-utils 0.1.1` —— unmaintained
 

@@ -890,7 +890,7 @@ fn start_with(
 ///
 /// 为什么需要它：浏览器剪贴板只能通过 DOM `paste` 事件同步读到，自动化测试没法
 /// "真的按 Ctrl+V"。有了这个探针，页面可以合成一个 `paste` 事件再回读缓存，
-/// 从而在**无头浏览器**里验证整条链路（见 `scripts/web-smoke.ps1` 的 CLIP 断言）。
+/// 从而在**无头浏览器**里验证整条链路（历史 CLIP 断言见 `v0.14.0` 标签）。
 ///
 /// 不是给业务用的 API：业务应当走 `y901_shell::system_clipboard()`（同一份缓存）。
 #[cfg(feature = "devtools")]

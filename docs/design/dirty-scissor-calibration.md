@@ -1,5 +1,8 @@
 # 脏区调度：后端标定结果与不对称性
 
+> 归档说明：本文是实现与验证设计记录；文中 `tests/`、`scripts/` 与设备证据路径
+> 指向 Git 标签 `v0.14.0`，当前 `main` 只保留最小守卫。
+
 > 本文是 `docs/design/dirty-scissor-scheduling.md` 的**测量附录**。
 > 结论先行：**CPU 与 D3D 后端的 `c_switch/c_pixel` 相差约四个数量级，最优策略相反。**
 

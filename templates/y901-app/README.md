@@ -58,34 +58,23 @@ wasm-pack build --target web --out-dir web/pkg -- --features devtools
 
 ## 检查
 
-从仓库根目录：
-
-```powershell
-pwsh -NoProfile -File scripts/check-template.ps1
-```
-
-Linux/WSL：
+在模板目录中检查原生目标：
 
 ```bash
-bash scripts/check-template.sh
+cd templates/y901-app
+cargo check --locked
 ```
 
-检查脚本会先验证模板自己是 workspace root，再执行当前宿主 `cargo check`，最后
-验证 `wasm32-unknown-unknown`。完整检查必须同时通过 native 与 wasm 两步，退出码
-为 0；在 Windows、Linux/WSL 上分别运行即可覆盖三端编译路径。需要安装依赖时可给
-PowerShell 脚本加 `-Online`，或给 shell 脚本设置 `ONLINE=1`。
+检查 Web 目标：
 
-只跑宿主检查时可以用 `-SkipWasm`（PowerShell）或 `SKIP_WASM=1`（shell）加快本地
-循环，但它不是完整验证：脚本会打印 `TEMPLATE NOT FULLY VERIFIED` 并以退出码 2
-结束。不要把退出码 2 当作发布证据；Web 侧必须运行不带跳过参数的完整检查。
+```bash
+rustup target add wasm32-unknown-unknown
+cargo check --locked --target wasm32-unknown-unknown
+```
 
-脚本使用模板自己的 `Cargo.lock` 和 `--locked` 复现依赖；CI 还传入 `-SelfTest`
-（shell 为 `SELF_TEST=1`），用临时副本验证破坏 manifest 或移除 lock 时检查会失败，
-避免“脚本永远绿”；自测也拒绝把“仅宿主跳过状态”误判成负向用例通过。`web/pkg/`
-是 wasm-pack 生成物，已在模板 `.gitignore` 中排除。
-模板是独立 workspace，这个 lock 不会自动跟随根 workspace 的 `Cargo.lock`；框架
-依赖升级后，在模板目录运行 `cargo update` 并提交更新后的锁文件，CI 的 `--locked`
-会在忘记更新时失败而不是静默漂移。
+模板使用自己的 `Cargo.lock` 和 `--locked`。框架依赖升级后，在模板目录运行
+`cargo update`，再把更新后的锁文件与模板一起提交。`web/pkg/` 是 wasm-pack 生成物，
+已在模板 `.gitignore` 中排除。
 
 ## 发布后改为 crates.io 版本
 
