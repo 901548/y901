@@ -42,6 +42,11 @@
 //! `selected_index()` 返回**活动行**（键盘焦点/锚点所在行）；在 `Ctrl+单击`
 //! 取消选择后，活动行可以不在选择集合里，这与桌面文件列表的行为一致。
 //! 需要读取完整集合时用 `selected_indices()` / `is_selected()` / `selection_len()`。
+//! 行选择命令的 `args` 为
+//! `{"row": 当前活动数据下标, "rows": [全部已选数据下标，升序], "selected_count": 已选行数}`；
+//! 所有下标都是数据下标，不受排序或过滤后的显示位置影响。`row` 始终存在，活动行不在
+//! 集合中时 `rows` 可为空。`selected_count` 是兼容字段，恒等于 `rows.len()`；新代码推荐
+//! 直接读取 `rows`。
 //!
 //! ## 列宽拖拽
 //!
@@ -361,7 +366,9 @@ pub struct Table {
     sort_keys: Vec<(usize, SortOrder)>,
     /// 是否让表头点击 / Enter 以“追加/切换键”的方式操作排序。
     multi_sort: bool,
-    /// 选中行时发出的命令（args = {"row": 数据下标}）。
+    /// 行选择变化时发出的命令
+    /// （args = {"row": 活动数据下标, "rows": [已选数据下标，升序],
+    /// "selected_count": 已选行数}）。
     command: Option<y901_ui::Command>,
     /// 点击表头时额外发出的命令（args = {"column","descending"}）。
     sort_command: Option<y901_ui::Command>,
@@ -784,7 +791,14 @@ impl Table {
         true
     }
 
-    /// 点击行回调。
+    /// 行选择变化时发出的命令。
+    ///
+    /// `args` 为
+    /// `{"row": 当前活动数据下标, "rows": [全部已选数据下标，升序], "selected_count": 已选行数}`。
+    /// 所有下标都是数据下标，不是排序或过滤后的显示下标。`row` 保持历史语义，始终表示
+    /// 当前活动行；`rows` 来自完整选择集合，单选时等于 `[row]`。`Ctrl+单击` 取消选择后
+    /// 活动行仍在 `row` 中，但它可以不在 `rows` 里，此时 `rows` 可能为空。`selected_count`
+    /// 是兼容字段，恒等于 `rows.len()`；新消费者推荐直接读取 `rows`。
     pub fn command(mut self, cmd: y901_ui::Command) -> Self {
         self.command = Some(cmd);
         self
@@ -1871,17 +1885,20 @@ impl Table {
         self.invalidate_ime_anchor();
     }
 
-    fn emit_select(&self, ctx: &mut EventCtx, data_index: usize) {
-        if let Some(cmd) = self.command.as_ref() {
-            // `row` 保持历史兼容（活动行），`rows` 是完整选择集合。
-            // 排序/过滤后的显示顺序由业务层自己换算，控件只交数据下标。
-            let rows: Vec<i32> = self.selection.iter().map(|row| *row as i32).collect();
-            let args = y901_ui::json::Json::obj()
-                .set("row", data_index as i32)
-                .set("rows", rows)
-                .set("selected_count", self.selection.len() as i32);
-            ctx.emit_command(crate::command_with_args(cmd, args));
-        }
+    /// 所有行选择入口统一从这里发命令，避免各分支的 args 形状漂移。
+    fn emit_select(&self, ctx: &mut EventCtx, active_row: usize) {
+        let Some(cmd) = self.command.as_ref() else {
+            return;
+        };
+        // `row` 保持历史兼容（活动行）；`rows` 来自完整选择集合。
+        // 两者都是数据下标，与排序/过滤后的显示顺序无关；BTreeSet 已保证升序。
+        let rows: Vec<usize> = self.selection.iter().copied().collect();
+        let selected_count = rows.len();
+        let args = y901_ui::json::Json::obj()
+            .set("row", active_row)
+            .set("rows", rows)
+            .set("selected_count", selected_count);
+        ctx.emit_command(crate::command_with_args(cmd, args));
     }
 
     fn emit_column_resize(&self, ctx: &mut EventCtx, boundary: usize) {
@@ -2189,6 +2206,16 @@ impl Table {
     }
 }
 
+/// Table 跨整树重建时保留的用户驱动状态。
+///
+/// 选择、配置与编辑/悬停/拖拽等瞬态状态由应用层或新树负责，刻意不在快照里。
+struct TableSnapshot {
+    sort_keys: Vec<(usize, SortOrder)>,
+    column_widths: Vec<Option<f32>>,
+    offset: f32,
+    active_col: usize,
+}
+
 impl Widget for Table {
     /// **键盘导航可达**：`UiTree` 只把 `Key` 发给焦点节点，且 `set_focus` 拒绝
     /// 非 `focusable` 节点。不声明这一条，`event` 里整套 ↓/↑/Home/End/PageUp/PageDown
@@ -2204,6 +2231,49 @@ impl Widget for Table {
     }
     fn cache_key(&self) -> Option<u64> {
         Some(self.key)
+    }
+
+    /// 保存用户驱动的排序、列宽、滚动与活动列；不保存选择或瞬态交互状态。
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(TableSnapshot {
+            sort_keys: self.sort_keys.clone(),
+            column_widths: self.column_widths.clone(),
+            offset: self.offset,
+            active_col: self.active_col,
+        }))
+    }
+
+    /// 恢复与当前列结构兼容的部分，并夹取所有可能越界的字段。
+    ///
+    /// 选择集合、配置项、编辑态和交互瞬态均保持新表当前值。
+    fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+        let Ok(state) = state.downcast::<TableSnapshot>() else {
+            return;
+        };
+        let TableSnapshot {
+            sort_keys,
+            mut column_widths,
+            offset,
+            active_col,
+        } = *state;
+
+        self.sort_keys = sort_keys
+            .into_iter()
+            .filter(|(column, _)| *column < self.columns.len())
+            .collect();
+        self.order_dirty = true;
+
+        column_widths.resize(self.columns.len(), None);
+        self.column_widths = column_widths;
+
+        self.active_col = active_col.min(self.columns.len().saturating_sub(1));
+        self.offset = if offset.is_finite() {
+            offset.clamp(0.0, self.max_offset())
+        } else {
+            0.0
+        };
+
+        self.invalidate_ime_anchor();
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -3884,6 +3954,7 @@ mod tests {
         let Some(y901_ui::json::Json::Arr(keys)) = args.get("sort_keys") else {
             panic!("sort_command 应带完整 sort_keys 数组");
         };
+        assert!(args.get("rows").is_none(), "排序命令 args 不得携带选择集合");
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].get("column").and_then(|v| v.as_f64()), Some(0.0));
         assert_eq!(keys[1].get("column").and_then(|v| v.as_f64()), Some(1.0));
@@ -4288,6 +4359,7 @@ mod tests {
         assert_eq!(args.get("column").and_then(|v| v.as_f64()), Some(0.0));
         assert_eq!(args.get("width").and_then(|v| v.as_f64()), Some(130.0));
         assert_eq!(args.get("next_width").and_then(|v| v.as_f64()), Some(70.0));
+        assert!(args.get("rows").is_none(), "列宽命令 args 不得携带选择集合");
     }
 
     #[test]
@@ -4753,54 +4825,61 @@ mod tests {
 
     #[test]
     fn multi_select_semantics_and_command_payload_report_the_whole_set() {
-        let mut t = sorted_table(vec![vec!["0".into()], vec!["1".into()], vec!["2".into()]]);
+        let mut t = sorted_table(vec![
+            vec!["30".into()],
+            vec!["10".into()],
+            vec!["20".into()],
+            vec!["40".into()],
+        ]);
         assert!(t.set_multi_select(true));
         t = t.command(y901_ui::Command::app("picked", y901_ui::json::Json::Null));
+        t.sort_by(0, SortOrder::Ascending);
         arrange(&mut t, 200.0, 300.0);
+        assert_eq!(names(&mut t), vec!["10", "20", "30", "40"]);
         let mut ctx = EventCtx::new(None, Size::new(200.0, 300.0));
 
-        click_row(&mut t, &mut ctx, 2, Modifiers::default());
+        click_row(&mut t, &mut ctx, 0, Modifiers::default());
         let Some(y901_ui::Command::App { name, args }) = ctx.commands.last() else {
             panic!("点击行必须发出选择命令");
         };
         assert_eq!(name, "picked");
-        assert_eq!(args.get("row").and_then(|v| v.as_f64()), Some(2.0));
         assert_eq!(
-            args.get("selected_count").and_then(|v| v.as_f64()),
-            Some(1.0)
+            args.dump(),
+            r#"{"row":1,"rows":[1],"selected_count":1}"#,
+            "单选命令用数据下标，而不是排序后的显示下标"
         );
-        let Some(y901_ui::json::Json::Arr(rows)) = args.get("rows") else {
-            panic!("选择命令应带 rows 数组");
-        };
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].as_f64(), Some(2.0));
 
         let ctrl = Modifiers {
             ctrl: true,
             ..Modifiers::default()
         };
-        click_row(&mut t, &mut ctx, 0, ctrl);
+        click_row(&mut t, &mut ctx, 2, ctrl);
         let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
             panic!("Ctrl 点击也必须发出选择命令");
         };
-        assert_eq!(args.get("row").and_then(|v| v.as_f64()), Some(0.0));
-        let Some(y901_ui::json::Json::Arr(rows)) = args.get("rows") else {
-            panic!("选择命令应带 rows 数组");
+        assert_eq!(args.dump(), r#"{"row":0,"rows":[0,1],"selected_count":2}"#);
+
+        click_row(&mut t, &mut ctx, 3, ctrl);
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("Ctrl 追加也必须发出选择命令");
         };
-        let rows: Vec<f64> = rows.iter().filter_map(|row| row.as_f64()).collect();
-        assert_eq!(rows, vec![0.0, 2.0], "rows 必须是完整选择集合");
+        assert_eq!(
+            args.dump(),
+            r#"{"row":3,"rows":[0,1,3],"selected_count":3}"#,
+            "rows 必须是完整、升序的数据下标集合，selected_count 与 rows.len() 一致"
+        );
 
         let s = t.semantics();
         assert_eq!(
             s.state.get("selected_count").and_then(|v| v.as_f64()),
-            Some(2.0)
+            Some(3.0)
         );
         assert_eq!(
             s.state.get("multi_select").and_then(|v| v.as_bool()),
             Some(true)
         );
         let children = t.a11y_virtual_children();
-        for display in 0..3 {
+        for display in 0..4 {
             let id = format!("t#r{display}");
             let row = children
                 .iter()
@@ -4808,10 +4887,245 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺少行节点 {id}"));
             assert_eq!(
                 row.semantics.selected,
-                Some(display == 0 || display == 2),
+                Some(display == 0 || display == 2 || display == 3),
                 "行 {display} 的 selected 状态错误"
             );
         }
+
+        click_row(&mut t, &mut ctx, 3, ctrl);
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("Ctrl 取消也必须发出选择命令");
+        };
+        assert_eq!(
+            args.dump(),
+            r#"{"row":3,"rows":[0,1],"selected_count":2}"#,
+            "取消后活动行可不在集合中，但 row 和 selected_count 仍必须与集合一致"
+        );
+
+        click_row(&mut t, &mut ctx, 2, ctrl);
+        click_row(&mut t, &mut ctx, 0, ctrl);
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("Ctrl 取消最后一行也必须发出选择命令");
+        };
+        assert_eq!(
+            args.dump(),
+            r#"{"row":1,"rows":[],"selected_count":0}"#,
+            "选择集合为空时 selected_count 为 0，row 仍保留活动行"
+        );
+        assert_eq!(t.selected_index(), Some(1));
+        assert!(t.selected_indices().is_empty());
+    }
+
+    #[test]
+    fn table_state_roundtrip_preserves_single_and_multi_key_sort_order() {
+        let rows = vec![
+            vec!["x".into(), "2".into()],
+            vec!["x".into(), "1".into()],
+            vec!["a".into(), "9".into()],
+            vec!["x".into(), "2".into()],
+            vec!["a".into(), "8".into()],
+        ];
+        let mut source = Table::new("t")
+            .column(TableColumn::fixed("group", 100.0))
+            .column(TableColumn::fixed("size", 100.0));
+        source.set_rows(rows.clone());
+
+        assert!(source.set_sort_keys([(0, SortOrder::Ascending)]));
+        source.ensure_order();
+        let single_order = source.order.clone();
+        let single_state = source.save_state().expect("table state");
+        let mut single = Table::new("t")
+            .column(TableColumn::fixed("group", 100.0))
+            .column(TableColumn::fixed("size", 100.0));
+        single.set_rows(rows.clone());
+        single.restore_state(single_state);
+        assert_eq!(single.sort_keys(), &[(0, SortOrder::Ascending)]);
+        assert!(single.order_dirty, "恢复排序后必须让显示顺序失效");
+        single.ensure_order();
+        assert_eq!(single.order, single_order);
+
+        assert!(source.set_sort_keys([(0, SortOrder::Ascending), (1, SortOrder::Descending)]));
+        source.ensure_order();
+        assert_eq!(source.order, vec![2, 4, 0, 3, 1]);
+        let multi_order = source.order.clone();
+        let multi_state = source.save_state().expect("table state");
+        let mut multi = Table::new("t")
+            .column(TableColumn::fixed("group", 100.0))
+            .column(TableColumn::fixed("size", 100.0));
+        multi.set_rows(rows);
+        multi.restore_state(multi_state);
+        assert_eq!(
+            multi.sort_keys(),
+            &[(0, SortOrder::Ascending), (1, SortOrder::Descending)]
+        );
+        multi.ensure_order();
+        assert_eq!(multi.order, multi_order);
+    }
+
+    #[test]
+    fn table_state_roundtrip_restores_widths_offset_and_active_column() {
+        let rows = (0..20)
+            .map(|i| vec![format!("r{i}"), i.to_string(), "x".into()])
+            .collect::<Vec<_>>();
+        let mut source = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .column(TableColumn::fixed("c", 100.0));
+        source.set_rows(rows.clone());
+        assert!(source.set_column_width(0, 130.0));
+        assert!(source.set_column_width(2, 90.0));
+        source.active_col = 2;
+        arrange(&mut source, 360.0, 120.0);
+        assert!(source.set_offset(73.0));
+
+        let state = source.save_state().expect("table state");
+        let mut restored = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .column(TableColumn::fixed("c", 100.0));
+        restored.set_rows(rows);
+        arrange(&mut restored, 360.0, 120.0);
+        restored.last_ime_anchor = Some(Pos::new(1.0, 2.0));
+        restored.restore_state(state);
+
+        assert_eq!(restored.column_widths, vec![Some(130.0), None, Some(90.0)]);
+        assert!((restored.offset - 73.0).abs() < 0.01);
+        assert_eq!(restored.active_col_effective(), 2);
+        assert!(
+            restored.last_ime_anchor.is_none(),
+            "恢复空间状态后必须使 IME 锚点缓存失效"
+        );
+        let widths = restored.column_widths();
+        assert!((widths[0] - 130.0).abs() < 0.01);
+        assert!((widths[2] - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn table_state_restore_keeps_application_selection() {
+        let rows = (0..5)
+            .map(|i| vec![format!("r{i}"), i.to_string()])
+            .collect::<Vec<_>>();
+        let mut source = Table::new("t")
+            .column(TableColumn::fixed("name", 100.0))
+            .column(TableColumn::fixed("value", 100.0));
+        source.set_rows(rows.clone());
+        assert!(source.set_sort_keys([(1, SortOrder::Descending)]));
+        assert!(source.set_column_width(0, 120.0));
+        assert!(source.set_multi_select(true));
+        assert!(source.select_many([0, 2]));
+
+        let multi_state = source.save_state().expect("table state");
+        let mut multi = Table::new("t")
+            .column(TableColumn::fixed("name", 100.0))
+            .column(TableColumn::fixed("value", 100.0));
+        multi.set_rows(rows.clone());
+        assert!(multi.set_multi_select(true));
+        assert!(multi.select_many([1, 4]));
+        let active = multi.selected_index();
+        multi.restore_state(multi_state);
+        assert_eq!(
+            multi.selected_indices(),
+            vec![1, 4],
+            "restore 不得用旧快照改写应用层的新多选集合"
+        );
+        assert_eq!(multi.selected_index(), active);
+        assert_eq!(multi.anchor_index(), active);
+        assert!(multi.is_multi_select(), "配置必须来自新表");
+
+        let single_state = source.save_state().expect("table state");
+        let mut single = Table::new("t")
+            .column(TableColumn::fixed("name", 100.0))
+            .column(TableColumn::fixed("value", 100.0));
+        single.set_rows(rows);
+        single = single.selected(Some(3));
+        single.restore_state(single_state);
+        assert_eq!(single.selected_indices(), vec![3]);
+        assert_eq!(single.selected_index(), Some(3));
+        assert_eq!(single.anchor_index(), Some(3));
+        assert!(!single.is_multi_select());
+    }
+
+    #[test]
+    fn table_state_restore_sanitizes_changed_column_structure() {
+        let rows = vec![
+            vec!["b".into(), "2".into(), "x".into()],
+            vec!["a".into(), "9".into(), "y".into()],
+            vec!["a".into(), "1".into(), "z".into()],
+        ];
+        let mut source = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .column(TableColumn::fixed("c", 100.0));
+        source.set_rows(rows.clone());
+        assert!(source.set_sort_keys([(0, SortOrder::Ascending), (2, SortOrder::Descending)]));
+        assert!(source.set_column_width(0, 120.0));
+        assert!(source.set_column_width(2, 90.0));
+        source.active_col = 2;
+        arrange(&mut source, 300.0, 100.0);
+        assert!(source.set_offset(10.0));
+
+        let narrow_state = source.save_state().expect("table state");
+        let mut narrow = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0));
+        narrow.set_rows(rows.clone());
+        arrange(&mut narrow, 300.0, 400.0);
+        narrow.restore_state(narrow_state);
+        assert_eq!(narrow.sort_keys(), &[(0, SortOrder::Ascending)]);
+        assert_eq!(narrow.column_widths, vec![Some(120.0), None]);
+        assert_eq!(narrow.active_col_effective(), 1);
+        assert_eq!(narrow.offset, 0.0, "旧偏移必须夹到新表的最大滚动范围");
+        narrow.ensure_order();
+
+        let wide_state = source.save_state().expect("table state");
+        let mut wide = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .column(TableColumn::fixed("c", 100.0))
+            .column(TableColumn::fixed("d", 100.0));
+        wide.set_rows(rows);
+        arrange(&mut wide, 500.0, 400.0);
+        wide.restore_state(wide_state);
+        assert_eq!(
+            wide.sort_keys(),
+            &[(0, SortOrder::Ascending), (2, SortOrder::Descending)]
+        );
+        assert_eq!(
+            wide.column_widths,
+            vec![Some(120.0), None, Some(90.0), None]
+        );
+        assert_eq!(wide.active_col_effective(), 2);
+    }
+
+    #[test]
+    fn table_state_restore_ignores_wrong_type() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0));
+        t.set_rows(
+            (0..10)
+                .map(|i| vec![format!("r{i}"), i.to_string()])
+                .collect(),
+        );
+        assert!(t.set_sort_keys([(1, SortOrder::Ascending)]));
+        assert!(t.set_column_width(0, 130.0));
+        arrange(&mut t, 240.0, 100.0);
+        assert!(t.set_offset(7.0));
+        t.active_col = 1;
+        t.last_ime_anchor = Some(Pos::new(3.0, 4.0));
+
+        let sort_keys = t.sort_keys().to_vec();
+        let column_widths = t.column_widths.clone();
+        let offset = t.offset;
+        let active_col = t.active_col;
+        let ime_anchor = t.last_ime_anchor;
+        t.restore_state(Box::new(7u32));
+
+        assert_eq!(t.sort_keys(), sort_keys.as_slice());
+        assert_eq!(t.column_widths, column_widths);
+        assert_eq!(t.offset, offset);
+        assert_eq!(t.active_col, active_col);
+        assert_eq!(t.last_ime_anchor, ime_anchor);
     }
 
     fn editable_table(rows: Vec<Vec<String>>) -> Table {
@@ -5334,6 +5648,7 @@ mod tests {
         assert_eq!(args.get("column").and_then(|v| v.as_f64()), Some(1.0));
         assert_eq!(args.get("old").and_then(|v| v.as_str()), Some("one"));
         assert_eq!(args.get("new").and_then(|v| v.as_str()), Some("two"));
+        assert!(args.get("rows").is_none(), "编辑命令 args 不得携带选择集合");
     }
 
     #[test]
