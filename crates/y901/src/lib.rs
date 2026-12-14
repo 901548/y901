@@ -80,6 +80,9 @@ pub use y901_ui as ui;
 /// 通用基础控件。
 pub use y901_widgets as widgets;
 
+/// 声明式应用层：用 [`App`]、[`Element`] 与消息构建普通应用。
+pub mod app;
+
 /// 当前目标平台的**具体后端实现**（浏览器 / wasm32）。
 #[cfg(target_arch = "wasm32")]
 pub use y901_backend_web as backend;

@@ -1576,6 +1576,17 @@ impl TextInput {
     }
 }
 
+/// 单行输入跨整树重建时保留的内部状态。
+///
+/// `buffer` 是完整克隆：文本、光标/选区与撤销历史一起迁移，而不是只保存文本。
+/// `password` 用于拒绝跨密码模式的迁移，避免明文状态泄漏到普通输入框。
+/// 进行中的 IME `preedit` 刻意不在快照里：整树重建会取消组合态，这是 v1 限制。
+struct TextInputState {
+    buffer: TextBuffer,
+    scroll_x: f32,
+    password: bool,
+}
+
 impl Widget for TextInput {
     fn id(&self) -> &str {
         &self.id
@@ -1626,6 +1637,55 @@ impl Widget for TextInput {
 
     fn layout_version(&self) -> u64 {
         self.version
+    }
+
+    /// 保存完整文本缓冲（含选区与撤销历史）、水平滚动和密码模式。
+    ///
+    /// 不保存 IME 组合串：应用层整树重建会取消 `preedit`，本方法不伪造
+    /// 无法恢复的平台输入法状态。
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(TextInputState {
+            buffer: self.buffer.clone(),
+            scroll_x: self.scroll_x,
+            password: self.password,
+        }))
+    }
+
+    /// 恢复与当前受控值一致时的内部编辑状态。
+    ///
+    /// 当前文本已由应用显式改过（与快照文本不同）时，整份状态不迁移，保留新值；
+    /// 密码模式与保存时不一致时也整份拒绝，避免密码明文迁移到普通输入框。
+    /// 文本相同时才恢复完整 [`TextBuffer`]（含选区与撤销历史）和滚动，并使
+    /// 真实排版、事件近似、visual stops 与 caret hint 缓存失效。
+    ///
+    /// 进行中的 IME `preedit` 不会恢复：应用层整树重建会取消 IME 组合态，
+    /// 这是 v1 的已知限制；重建后的输入需要重新开始组合。
+    fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+        let Ok(state) = state.downcast::<TextInputState>() else {
+            return;
+        };
+        let TextInputState {
+            buffer,
+            scroll_x,
+            password,
+        } = *state;
+        if password != self.password || self.buffer.text() != buffer.text() {
+            return;
+        }
+        self.buffer = buffer;
+        self.preedit.clear();
+        self.dragging = false;
+        self.last_click = None;
+        self.scroll_x = finite_non_negative(scroll_x);
+        self.version = self.version.wrapping_add(1);
+        self.mark_layout_dirty();
+        self.layout.clear();
+        self.layout_runs.clear();
+        self.visual_stops.clear();
+        self.visual_caret_hint = None;
+        self.layout_width = 0.0;
+        self.caret_visible = true;
+        self.last_blink = Instant::now();
     }
 
     fn measure(
@@ -4208,5 +4268,119 @@ mod tests {
         );
         assert_eq!(submitted.borrow().len(), 1);
         assert!(c.commands.is_empty());
+    }
+
+    #[test]
+    fn state_roundtrip_restores_selection_scroll_and_undo_history() {
+        let mut source = TextInput::new("input").with_text("before");
+        source.buffer.insert_str(" after");
+        source.buffer.set_selection(2, 7);
+        source.scroll_x = 37.5;
+        source.focused = true;
+
+        let state = source.save_state().expect("input state");
+        let mut restored = TextInput::new("input").with_text("before after");
+        restored.layout_dirty = false;
+        restored.layout_approx_dirty = false;
+        restored.restore_state(state);
+
+        assert_eq!(restored.text(), "before after");
+        assert_eq!(restored.selection(), Some((2, 7)));
+        assert_eq!(restored.cursor(), 7);
+        assert_eq!(restored.anchor(), 2);
+        assert_eq!(restored.scroll_x(), 37.5);
+        assert!(
+            restored.layout_dirty && restored.layout_approx_dirty,
+            "恢复文本后必须让真实排版与事件近似表都失效"
+        );
+        assert!(
+            restored.layout.is_empty()
+                && restored.layout_runs.is_empty()
+                && restored.visual_stops.is_empty(),
+            "恢复后不得复用旧文本的排版与 visual stops 缓存"
+        );
+        assert!(!restored.is_focused(), "焦点由 UiTree 恢复，不属于控件状态");
+
+        restored.focused = true;
+        let mut c = ctx();
+        restored.event(
+            &mut c,
+            &UiEvent::Key {
+                key: Key::Char('z'),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(
+            restored.text(),
+            "before",
+            "恢复撤销栈后 Ctrl+Z 应回到上一步"
+        );
+
+        restored.restore_state(Box::new(7u32));
+        assert_eq!(restored.text(), "before", "类型不匹配时必须安全忽略");
+    }
+
+    #[test]
+    fn state_restore_keeps_externally_reset_or_replaced_text() {
+        let mut source = TextInput::new("input").with_text("old");
+        source.buffer.insert_str("-edit");
+        source.buffer.set_selection(1, 4);
+        source.scroll_x = 19.0;
+
+        let state = source.save_state().expect("input state");
+        let mut reset = TextInput::new("input").with_text("");
+        reset.restore_state(state);
+        assert_eq!(reset.text(), "", "外部重置为空时必须保留空值");
+        assert_eq!(reset.selection(), None, "外部重置后不得恢复旧选区");
+        assert_eq!(reset.scroll_x(), 0.0, "外部重置后不得恢复旧滚动");
+        assert!(
+            !reset.buffer.can_undo(),
+            "外部重置后不得把旧撤销历史带进新值"
+        );
+
+        let state = source.save_state().expect("input state");
+        let mut replaced = TextInput::new("input").with_text("external");
+        replaced.restore_state(state);
+        assert_eq!(replaced.text(), "external", "外部写入新值时旧快照不得覆盖");
+        assert_eq!(replaced.selection(), None, "新值不得继承旧选区");
+        assert_eq!(replaced.scroll_x(), 0.0, "新值不得继承旧滚动");
+        assert!(!replaced.buffer.can_undo(), "新值不得继承旧撤销历史");
+    }
+
+    #[test]
+    fn state_restore_rejects_password_mode_mismatch_in_both_directions() {
+        let mut secret = TextInput::new("secret").password(true).with_text("s3cret");
+        secret.buffer.insert_str("!");
+        secret.buffer.set_selection(0, 3);
+        secret.scroll_x = 21.0;
+
+        let state = secret.save_state().expect("password input state");
+        let mut plain = TextInput::new("secret").with_text("s3cret!");
+        plain.restore_state(state);
+        assert_eq!(plain.text(), "s3cret!");
+        assert_eq!(plain.selection(), None, "密码模式不一致时不得恢复选区");
+        assert_eq!(plain.scroll_x(), 0.0, "密码模式不一致时不得恢复滚动");
+        assert!(!plain.buffer.can_undo(), "密码模式不一致时不得恢复撤销历史");
+
+        let mut public = TextInput::new("secret").with_text("plain");
+        public.buffer.insert_str("-edit");
+        public.buffer.set_selection(1, 4);
+        public.scroll_x = 7.0;
+
+        let state = public.save_state().expect("plain input state");
+        let mut masked = TextInput::new("secret")
+            .password(true)
+            .with_text("plain-edit");
+        masked.restore_state(state);
+        assert_eq!(masked.text(), "plain-edit");
+        assert_eq!(masked.selection(), None, "密码模式不一致时不得恢复选区");
+        assert_eq!(masked.scroll_x(), 0.0, "密码模式不一致时不得恢复滚动");
+        assert!(
+            !masked.buffer.can_undo(),
+            "密码模式不一致时不得恢复撤销历史"
+        );
     }
 }

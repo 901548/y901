@@ -4,8 +4,8 @@
 //! 右侧 8px 间距后接标签文字，垂直居中。
 
 use y901_ui::{
-    Color, Command, Constraints, EventCtx, EventResult, Key, Modifiers, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Command, Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 方框边长（逻辑像素）。
@@ -38,6 +38,7 @@ pub struct Checkbox {
     on_change: Option<Box<dyn Fn(bool)>>,
     /// 状态变化时发出的命令（args = bool）。
     change_command: Option<Command>,
+    item: FlexItem,
     rect: Rect,
     focused: bool,
 }
@@ -52,6 +53,7 @@ impl Checkbox {
             disabled: false,
             on_change: None,
             change_command: None,
+            item: FlexItem::default(),
             rect: Rect::ZERO,
             focused: false,
         }
@@ -83,6 +85,14 @@ impl Checkbox {
     /// `disabled` 标记与禁用配色。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// 设置控件在父容器中的 flex 参数。
+    ///
+    /// 返回：自身。副作用：无（只在父容器测量时被读取）。
+    pub fn flex_item(mut self, item: FlexItem) -> Self {
+        self.item = item;
         self
     }
 
@@ -155,6 +165,10 @@ impl Widget for Checkbox {
 
     fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    fn flex(&self) -> FlexItem {
+        self.item
     }
 
     fn measure(

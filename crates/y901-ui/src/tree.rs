@@ -865,6 +865,12 @@ impl TaskCancellation {
     }
 }
 
+/// 控件内部状态快照：节点 id → 控件自己定义的状态对象。
+///
+/// 只包含 [`Widget::save_state`] 返回 `Some` 的真实主树控件；浮层、
+/// 虚拟无障碍节点和未实现状态迁移的控件不会出现在表中。
+pub type WidgetStateMap = std::collections::BTreeMap<String, Box<dyn std::any::Any>>;
+
 /// UI 树：持有根节点、索引、焦点、脏区、浮层与动画。**所有状态变更都从这里发起**，组件本身不持有跨帧状态。
 pub struct UiTree {
     /// 待释放的纹理（卸载时收集，下一帧渲染时交给后端）。
@@ -2892,6 +2898,124 @@ impl UiTree {
     /// 只给测试与"换整棵树"的场景用；正常改结构请用 `add_node` / `remove_node`。
     pub fn root_mut(&mut self) -> &mut dyn Widget {
         self.root.as_mut()
+    }
+
+    /// 用一棵全新的主树替换当前根控件。
+    ///
+    /// 行为：
+    /// - 卸载旧主树（递归 `on_unmount` / `release_textures`），挂载新树；
+    /// - 清空节点索引、绘制/命中顺序、焦点路径与布局缓存，并请求下一次布局和整窗重绘；
+    /// - 记录替换前的焦点 id；若新主树里存在同 id 且可聚焦、未禁用、路径打开，
+    ///   则重新派发 `Focus(true)` 恢复焦点。
+    ///
+    /// 返回：`true` 表示旧焦点已在新树中恢复；`false` 表示没有旧焦点或无法恢复。
+    ///
+    /// **v1 限制**：所有浮层（popups）会在替换时关闭并清空，不迁移浮层及其内部
+    /// 控件状态。需要保留浮层时，应先自行保存其状态，再在替换后重新打开。
+    pub fn replace_root(&mut self, root: Box<dyn Widget>) -> bool {
+        let previous_focus = self.focus.clone();
+
+        // 浮层不在主树里，v1 直接关闭；关闭过程会清理捕获、IME 与焦点引用。
+        self.close_all_popups();
+
+        // 旧焦点若仍在主树里，先通知控件失焦，再拆除旧树。
+        if let Some(focus) = self.focus.clone() {
+            if self.find_path(&focus).is_some() {
+                let _ = self.send_focus_without_followups(&focus, false);
+            }
+        }
+        self.clear_pointer_capture_lost();
+        self.focus = None;
+        self.focus_path = None;
+        self.pending_focus_blurs.clear();
+        self.hovered = None;
+        self.pointer_button = None;
+        self.dismiss_guard = None;
+        self.pending_pointer_capture_loss = None;
+        self.relayout_from = None;
+        self.clear_pending_ime();
+        self.deferred_popup_closes.clear();
+        self.deferred_popup_requests.clear();
+
+        let old_root = std::mem::replace(&mut self.root, root);
+        forget_recursive(old_root.as_ref(), self);
+        let mut releases = Vec::new();
+        unmount_recursive(old_root, &mut releases);
+        self.pending_texture_releases.extend(releases);
+
+        // 旧索引、缓存和语义基线都属于已被卸载的实例，不能留给新树复用。
+        self.nodes.clear();
+        self.spare.clear();
+        self.paint_order.clear();
+        self.focus_order.clear();
+        self.modal_root = None;
+        self.cache.clear();
+        self.generations.clear();
+        self.last_semantic.clear();
+        self.rev.clear();
+        self.pending_semantic.clear();
+
+        let invalidation = self.invalidation_queue.clone();
+        mount_recursive(self.root.as_mut(), &invalidation);
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        for id in collect_ids(self.root.as_ref()) {
+            self.generations.insert(id.clone(), generation);
+            self.pending_semantic.insert(id);
+        }
+
+        self.layout_requested = true;
+        self.dirty = DirtyRegion::full();
+        self.rebuild_focus_order();
+
+        previous_focus
+            .is_some_and(|id| self.target_is_focusable(&id) && self.set_focus(Some(id)).is_ok())
+    }
+
+    /// 保存主树中所有控件声明的可迁移内部状态。
+    ///
+    /// 遍历只走真实 widget 的 [`Widget::children`]，不包含浮层或虚拟无障碍节点。
+    /// 只有 [`Widget::save_state`] 返回 `Some` 的节点会以 id 为键写入结果；
+    /// 同一棵树内 id 唯一，因此不会发生覆盖。
+    pub fn save_widget_states(&self) -> WidgetStateMap {
+        fn walk(node: &dyn Widget, out: &mut WidgetStateMap) {
+            if let Some(state) = node.save_state() {
+                out.insert(node.id().to_string(), state);
+            }
+            for child in node.children() {
+                walk(child.as_ref(), out);
+            }
+        }
+
+        let mut out = WidgetStateMap::new();
+        walk(self.root.as_ref(), &mut out);
+        out
+    }
+
+    /// 按 id 把状态恢复到当前主树。
+    ///
+    /// 缺失的 id 会被忽略；控件收到类型不匹配的状态时也必须安全忽略。
+    /// 恢复成功后请求下一次布局和整窗重绘，因为文本、选区或滚动偏移可能改变
+    /// 内容尺寸与子节点位置。浮层不参与恢复。
+    pub fn restore_widget_states(&mut self, mut states: WidgetStateMap) {
+        fn walk(node: &mut dyn Widget, states: &mut WidgetStateMap) {
+            if let Some(state) = states.remove(node.id()) {
+                node.restore_state(state);
+            }
+            if let Some(children) = node.children_mut_for_traversal() {
+                for child in children {
+                    walk(child.as_mut(), states);
+                }
+            }
+        }
+
+        if states.is_empty() {
+            return;
+        }
+        walk(self.root.as_mut(), &mut states);
+        self.cache.clear();
+        self.layout_requested = true;
+        self.dirty = DirtyRegion::full();
     }
 
     /// 上一次布局使用的视口尺寸（逻辑像素）。
@@ -9786,5 +9910,218 @@ mod focus_reconcile_tests {
         );
         assert!(focused.get());
         assert!(snapshot_has_focused(&tree.snapshot()));
+    }
+}
+
+#[cfg(test)]
+mod root_state_tests {
+    use super::*;
+    use crate::layout::LayoutCache;
+    use crate::widget::Constraints;
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct StateProbe {
+        id: String,
+        value: i32,
+        focusable: bool,
+        focused: bool,
+        rect: Rect,
+    }
+
+    impl StateProbe {
+        fn new(id: &str, value: i32, focusable: bool) -> Self {
+            Self {
+                id: id.to_string(),
+                value,
+                focusable,
+                focused: false,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for StateProbe {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn focusable(&self) -> bool {
+            self.focusable
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(80.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if let UiEvent::Focus(focused) = event {
+                self.focused = *focused;
+            }
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+
+        fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+            Some(Box::new(self.value))
+        }
+
+        fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+            if let Ok(value) = state.downcast::<i32>() {
+                self.value = *value;
+            }
+        }
+    }
+
+    struct StateGroup {
+        id: String,
+        kids: Vec<Box<dyn Widget>>,
+        rect: Rect,
+    }
+
+    impl StateGroup {
+        fn new(id: &str, kids: Vec<Box<dyn Widget>>) -> Self {
+            Self {
+                id: id.to_string(),
+                kids,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for StateGroup {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(160.0, 40.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            for child in &mut self.kids {
+                child.arrange(rect, metrics, cache);
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    fn tree_with_probe(value: i32) -> UiTree {
+        UiTree::new(Box::new(StateGroup::new(
+            "root",
+            vec![Box::new(StateProbe::new("field", value, true))],
+        )))
+    }
+
+    fn probe<'a>(tree: &'a mut UiTree, id: &str) -> &'a mut StateProbe {
+        tree.find_mut(id)
+            .and_then(|node| node.as_any_mut())
+            .and_then(|node| node.downcast_mut::<StateProbe>())
+            .expect("StateProbe")
+    }
+
+    #[test]
+    fn state_roundtrip_restores_state_by_id() {
+        let old = tree_with_probe(7);
+        let states = old.save_widget_states();
+        assert_eq!(states.len(), 1, "只有声明 save_state 的控件才应入表");
+        assert!(states.contains_key("field"));
+
+        let mut new = tree_with_probe(0);
+        new.restore_widget_states(states);
+        assert_eq!(probe(&mut new, "field").value, 7);
+        assert!(new.take_layout_request(), "恢复状态后应请求重新布局");
+    }
+
+    #[test]
+    fn replace_root_preserves_focus_when_id_is_still_focusable() {
+        let mut tree = tree_with_probe(1);
+        tree.layout(Size::new(200.0, 100.0), &Metrics);
+        tree.set_focus(Some("field".to_string()))
+            .expect("initial focus");
+
+        assert!(tree.replace_root(Box::new(StateGroup::new(
+            "root",
+            vec![Box::new(StateProbe::new("field", 2, true))],
+        ))));
+        assert_eq!(tree.focus(), Some("field"));
+        assert!(tree.focus_path.is_some(), "焦点路径必须指向新树节点");
+        assert!(
+            probe(&mut tree, "field").focused,
+            "新控件应收到 Focus(true)"
+        );
+        assert!(tree.take_layout_request(), "替换根后应请求重新布局");
+        assert!(tree.dirty().is_full(), "替换根后应整窗重绘");
+    }
+
+    #[test]
+    fn restore_widget_states_ignores_missing_ids_and_wrong_types() {
+        let mut tree = tree_with_probe(5);
+        let mut states = WidgetStateMap::new();
+        states.insert("missing".to_string(), Box::new(99i32));
+        states.insert("field".to_string(), Box::new("not an i32".to_string()));
+
+        tree.restore_widget_states(states);
+
+        assert_eq!(
+            probe(&mut tree, "field").value,
+            5,
+            "类型不匹配的状态不得改动控件"
+        );
     }
 }

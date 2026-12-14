@@ -2274,6 +2274,23 @@ pub trait Widget {
     /// 注意：关闭浮层（`is_open=false`）**不会**触发卸载——只是不画不命中。
     fn on_unmount(&mut self) {}
 
+    /// 保存可跨整树重建迁移的内部状态。
+    ///
+    /// 返回：`Some` 时由 [`crate::UiTree::save_widget_states`] 以节点 id 为键收集；
+    /// `None` 表示该控件没有需要保留的状态（默认）。
+    ///
+    /// 约束：返回值的具体类型由控件自己定义并保持私有；恢复时若类型不匹配，
+    /// 框架会安全忽略。不要在这里保存焦点——焦点由 `UiTree` 统一管理。
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// 恢复由 [`Widget::save_state`] 产生的内部状态。
+    ///
+    /// 默认实现忽略状态，因此不实现状态迁移的控件保持原行为。实现方应自行
+    /// 校验 `Any` 的具体类型；缺失或类型不匹配时必须安全忽略，不能 panic。
+    fn restore_state(&mut self, _state: Box<dyn std::any::Any>) {}
+
     /// 框架收回了本控件的指针捕获（关闭浮层、节点卸载、捕获失效等）。
     ///
     /// 为什么需要单独钩子：拖拽控件通常会在内部保存 `dragging` 状态；

@@ -22,7 +22,56 @@ y901 = "0.14.0"
 y901 = { version = "0.14.0", features = ["shaping", "a11y"] }
 ```
 
-## 2. 最小应用
+## 2. 声明式应用层（v1）
+
+`y901::app` 是实验性的声明式入口。它用 `App + Msg + Element` 描述应用，
+内部仍构建 retained-mode 的 `Widget` / `UiTree`。当前 v1 的完整行为、状态迁移
+规则和限制见 [APP_LAYER.md](APP_LAYER.md)。
+
+本节示例对应当前 `main` 源码；`0.14.0` 已发布包不包含 `y901::app` API。
+
+```rust
+use y901::app::{button, column, run_app, text, App, Cx, Element};
+use y901::runtime::Options;
+
+struct Counter {
+    count: u32,
+}
+
+enum Msg {
+    Inc,
+}
+
+impl App for Counter {
+    type Msg = Msg;
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            Msg::Inc => self.count += 1,
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![
+            text(format!("计数：{}", self.count)),
+            button("加一", || Msg::Inc),
+        ])
+    }
+}
+
+fn main() -> Result<(), String> {
+    run_app(
+        Counter { count: 0 },
+        Options::new("Y901 计数器", 360, 200),
+    )
+}
+```
+
+这条路径中，控件命令经 `AppHost::command` 转成 `Msg`，`Cx::send` 再把消息排入
+下一轮 `Host::idle`；消息处理完后默认重建整棵根树。需要直接操作控件树、弹层、
+异步唤醒或细粒度更新时，继续使用下面的 retained-mode API。
+
+## 3. Retained-mode 最小应用
 
 ```rust
 use y901::prelude::*;
@@ -75,7 +124,7 @@ fn main() -> Result<(), String> {
 - 控件只发 `Command`，不直接改业务对象。
 - 状态或控件字段变化后，由调用方显式标记失效。
 
-## 3. 应用状态与命令
+## 4. 应用状态与命令
 
 推荐流程：
 
@@ -87,7 +136,7 @@ fn main() -> Result<(), String> {
 
 结构性树变化由框架自动请求布局；普通 `set_*` 不自动标脏，这是分层设计。
 
-## 4. 自定义 Widget
+## 5. 自定义 Widget
 
 最小叶子控件通常实现：
 
@@ -140,7 +189,7 @@ impl Widget for StatusText {
 真实控件应保存 `arrange` 给出的矩形，并在 `render` 中使用它。不要同时维护两个不一致的
 布局来源。
 
-## 5. 布局
+## 6. 布局
 
 - 使用 `min_content` / `max_content` 表达内在尺寸。
 - 文本控件的高度应由行盒回填。
@@ -150,7 +199,7 @@ impl Widget for StatusText {
 
 长文本容器的验收标准：缩放窗口时不裁字、不重叠、不出现负宽度。
 
-## 6. 文本
+## 7. 文本
 
 默认 `CellGridEngine` 保持等宽兼容。需要比例排版时启用 `shaping`：
 
@@ -168,7 +217,7 @@ y901 = { version = "0.14.0", features = ["shaping"] }
 
 详见 `TEXT_PIPELINE.md`。
 
-## 7. 弹层与焦点
+## 8. 弹层与焦点
 
 - 窗口内浮层使用 `UiTree::popups`。
 - 原生桌面弹层由平台后端提供，浏览器仍以窗口内浮层为准。
@@ -176,7 +225,7 @@ y901 = { version = "0.14.0", features = ["shaping"] }
 - 模态层必须阻止下层命中测试。
 - `Esc`、`Enter` 和方向键路径必须可预测。
 
-## 8. 无障碍
+## 9. 无障碍
 
 启用 `a11y` feature 后，`Widget::semantics` 会进入平台桥：
 
@@ -185,7 +234,7 @@ y901 = { version = "0.14.0", features = ["shaping"] }
 - 不要向隐藏 ARIA 镜像复制密码或敏感输入内容。
 - 虚拟列表/表格/树要暴露活动项和选中状态。
 
-## 9. Web
+## 10. Web
 
 ```powershell
 rustup target add wasm32-unknown-unknown
@@ -201,14 +250,14 @@ python -m http.server 8000 --directory www
 
 调试构建使用 `-DevTools`，生产发布不要启用。详见 `WASM.md` 和 `runbooks/web.md`。
 
-## 10. 调试
+## 11. 调试
 
 - 原生：启用 `desktop-debug` / `devtools`，使用 `DebugProbe` 读取完成帧快照。
 - Web：`www/debug.html` 提供统一快照、语义树查询和有界 action trace。
 - 静态检查：`cargo check --workspace --all-targets`。
 - 零 C 守卫：`cargo test -p y901-shell --test no_c_deps`。
 
-## 11. 提交前检查
+## 12. 提交前检查
 
 ```powershell
 cargo fmt --all -- --check

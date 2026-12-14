@@ -89,6 +89,9 @@ for native and Web build steps.
 
 - Retained-mode widgets with layout, focus, keyboard navigation, overlays, native popups
   and AccessKit semantics.
+- Experimental declarative application layer (`y901::app`) in the current `main` tree
+  (not part of the published `0.14.0` API), with `App`/`Msg`/`Element`, command routing
+  and controlled inputs.
 - One backend-neutral rendering and text pipeline shared by Win32, X11 and Web.
 - Compatibility `CellGridEngine` for monospace/terminal-style layouts.
 - Optional `ProportionalEngine` with rustybuzz shaping, Unicode bidi, grapheme-cluster
@@ -147,6 +150,10 @@ Source-level unit tests and the zero-C dependency guard remain in the framework.
 - Linux AT-SPI and Web real-screen-reader acceptance were not re-run after the repository
   cleanup. The implementation remains, but old evidence is historical.
 - macOS and native Wayland backends are not implemented. Wayland runs through XWayland.
+- The declarative `y901::app` layer is v1/experimental: message-driven updates rebuild the
+  whole root tree, popups close during rebuilds, in-progress IME composition is cancelled,
+  and there is no fine-grained diff or app-level async waker/multi-window entry. `Checkbox`
+  and custom elements currently ignore `Element::flex`.
 - The API is still 0.x; breaking changes bump the minor version and ship migration notes.
 
 ## Documentation
@@ -156,6 +163,7 @@ Source-level unit tests and the zero-C dependency guard remain in the framework.
 - [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) — support tiers
 - [docs/FRAMEWORK.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK.md) — architecture and contracts
 - [docs/FRAMEWORK_GUIDE.md](https://github.com/901548/y901/blob/main/docs/FRAMEWORK_GUIDE.md) — application development guide
+- [docs/APP_LAYER.md](https://github.com/901548/y901/blob/main/docs/APP_LAYER.md) — declarative application layer (v1 / experimental, current `main`)
 - [docs/ARCHITECTURE_BLOCKS.md](https://github.com/901548/y901/blob/main/docs/ARCHITECTURE_BLOCKS.md) — dependency and crate boundaries
 - [docs/COMPONENT_CATALOG.md](https://github.com/901548/y901/blob/main/docs/COMPONENT_CATALOG.md) — widget catalog
 - [docs/TEXT_PIPELINE.md](https://github.com/901548/y901/blob/main/docs/TEXT_PIPELINE.md) — text layout and shaping

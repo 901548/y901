@@ -1,23 +1,41 @@
 # Y901 app template
 
 这是一个最小、纯粹的 Rust Y901 应用模板，同一份 UI 同时用于 Windows、Linux/X11
-和 Web。模板是一个**独立 Cargo workspace**，不是框架 workspace member；因此它不会
-被根目录的 `cargo test --workspace` 重复构建。
+和 Web。模板使用 `y901::app` 声明式应用层：`TemplateApp` 保存业务状态，`Msg`
+表示交互，`view()` 根据状态描述界面；消息默认触发 view 重建。
+
+模板是一个**独立 Cargo workspace**，不是框架 workspace member；因此它不会被根目录
+的 `cargo test --workspace` 重复构建。
 
 ## 目录
 
 | 文件 | 作用 |
 |---|---|
-| `src/lib.rs` | 共享的 `Host`、页面和控件；Web 的 `start()` 入口 |
+| `src/lib.rs` | `TemplateApp`、`Msg`、`update` / `view`；Web 的 `start()` 入口 |
 | `src/main.rs` | Windows / X11 原生进程入口 |
 | `web/index.html` | 浏览器 canvas、wasm 初始化和 `start()` 调用 |
 | `Cargo.toml` | 指向本仓库 crate 的 path 依赖 |
 | `Cargo.lock` | 应用锁文件；复制模板后按新的依赖版本运行 `cargo update` |
 | `LICENSE*` | 与框架一致的 `MIT OR Apache-2.0` 双许可文本 |
 
-模板包含一个真实页面：文本输入框 + “Say hello”按钮 + 状态标签 + “Quit”按钮。
-Windows/X11 的 Quit 会退出进程；Web 的 Quit 会停止当前浏览器 runtime，最终退出
-页面由关闭标签页/窗口完成。
+模板包含一个真实页面：名称输入框、备注 `text_area`、大小写复选框、
+“Say hello” / “Clear” / “Quit”按钮、状态标签，以及粘底滚动的活动日志。
+日志最多保留最近 8 行。Windows/X11 的 Quit 会退出进程；Web 的 Quit 会停止当前
+浏览器 runtime，最终退出页面由关闭标签页/窗口完成。
+
+## 状态与消息在哪里改
+
+- 业务状态集中在 `src/lib.rs` 的 `TemplateApp`：`name`、`notes`、`clicks`、
+  `uppercase`、`greeting` 和 `logs`。
+- 控件交互先产生 `Msg`，由 `update` 修改状态，再由 `view` 生成新界面。
+- `text_input` 的变更映射到 `Msg::Name`；`text_area` 的变更映射到
+  `Msg::Notes(String)`；复选框映射到 `Msg::Uppercase`。
+- “Say hello”追加一条日志并更新状态文本；“Clear”清空输入、复选框、日志、
+  点击计数和状态文本。
+
+`y901::app` v1 会在消息处理后重建整棵树，没有细粒度 diff；弹层、异步唤醒和
+多窗口等场景仍有缺口。完整语义、受控输入状态迁移和限制见
+[`docs/APP_LAYER.md`](../../docs/APP_LAYER.md)。
 
 ## 从本仓库运行
 
@@ -76,15 +94,16 @@ cargo check --locked --target wasm32-unknown-unknown
 `cargo update`，再把更新后的锁文件与模板一起提交。`web/pkg/` 是 wasm-pack 生成物，
 已在模板 `.gitignore` 中排除。
 
-## 发布后改为 crates.io 版本
+## 改用 crates.io 版本
 
-模板默认使用仓库内 path 依赖：
+当前模板仍依赖仓库内的本地 path，这不表示 `y901` 或模板已经发布到 crates.io。
+模板默认依赖如下：
 
 ```toml
 y901 = { path = "../../crates/y901", version = "0.14.0" }
 ```
 
-复制到独立项目或发布后，把这一行换成当前 crates.io 版本：
+只有确认目标版本已经发布后，才把这一行换成对应的 crates.io 版本：
 
 ```toml
 y901 = "0.14.0"

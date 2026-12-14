@@ -10,6 +10,8 @@
 
 ## 架构与开发
 
+- [APP_LAYER.md](APP_LAYER.md)：当前 `main` 的声明式应用层 v1 / experimental
+  （`App`、`Msg`、`Element`、`AppHost`、`run_app`；不在 `0.14.0` 发布包中）。
 - `FRAMEWORK.md`：组件模型、渲染契约、坐标系与裁剪。
 - `FRAMEWORK_GUIDE.md`：控件和应用开发指南。
 - `ARCHITECTURE_BLOCKS.md`：crate 分块与依赖白名单。

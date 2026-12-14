@@ -147,6 +147,16 @@ impl ScrollView {
     }
 }
 
+/// 滚动容器跨整树重建时保留的内部状态。
+///
+/// `stick_armed` 与 `stick_to_bottom` 一起保存：用户上滚后粘底会暂时失效，
+/// 只恢复配置而不恢复激活态会让重建后的视图错误地跳回底部。
+struct ScrollViewState {
+    offset: f32,
+    stick_to_bottom: bool,
+    stick_armed: bool,
+}
+
 impl Widget for ScrollView {
     fn id(&self) -> &str {
         &self.id
@@ -299,6 +309,34 @@ impl Widget for ScrollView {
     /// 向下转型：运行时调 `scroll_to_end` / `set_stick_to_bottom` 的唯一路径。
     fn cache_key(&self) -> Option<u64> {
         Some(self.key)
+    }
+
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(ScrollViewState {
+            offset: self.offset,
+            stick_to_bottom: self.stick_to_bottom,
+            stick_armed: self.stick_armed,
+        }))
+    }
+
+    fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+        let Ok(state) = state.downcast::<ScrollViewState>() else {
+            return;
+        };
+        let ScrollViewState {
+            offset,
+            stick_to_bottom,
+            stick_armed,
+        } = *state;
+        // 新树尚未 measurement/arrange，此时没有 content_h/inner.h 可用于
+        // `set_offset` 的钳制；直接恢复，下一次 arrange 会按新内容高度收敛。
+        self.offset = if offset.is_finite() {
+            offset.max(0.0)
+        } else {
+            0.0
+        };
+        self.stick_to_bottom = stick_to_bottom;
+        self.stick_armed = stick_armed;
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -787,5 +825,55 @@ mod thumb_geometry_tests {
             assert!(t.y >= last, "r={r}: 位置应单调不减");
             last = t.y;
         }
+    }
+
+    struct ScrollChild;
+
+    impl Widget for ScrollChild {
+        fn id(&self) -> &str {
+            "scroll.child"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(100.0, 400.0))
+        }
+
+        fn arrange(
+            &mut self,
+            _rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+        }
+
+        fn rect(&self) -> Rect {
+            Rect::ZERO
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn state_roundtrip_restores_offset_and_sticky_state() {
+        let mut source = ScrollView::new("scroll", Box::new(ScrollChild));
+        source.offset = 42.5;
+        source.stick_to_bottom = true;
+        source.stick_armed = false;
+
+        let state = source.save_state().expect("scroll state");
+        let mut restored = ScrollView::new("scroll", Box::new(ScrollChild));
+        restored.restore_state(state);
+
+        assert_eq!(restored.offset(), 42.5);
+        assert!(restored.stick_to_bottom);
+        assert!(!restored.stick_armed, "用户上滚后的粘底失活态也必须保留");
+
+        restored.restore_state(Box::new(7u32));
+        assert_eq!(restored.offset(), 42.5, "类型不匹配时必须安全忽略");
     }
 }

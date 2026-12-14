@@ -1,0 +1,830 @@
+//! 声明式应用层。
+//!
+//! 这一层把 retained-mode 的 [`Widget`](y901_ui::Widget) /
+//! [`UiTree`](y901_ui::UiTree) 包装成更常见的 `App + Msg + Element` 结构：
+//!
+//! ```
+//! use y901::app::{button, column, text, App, AppHost, Cx, Element};
+//! use y901::runtime::Host;
+//!
+//! struct Counter {
+//!     count: u32,
+//! }
+//!
+//! enum Msg {
+//!     Inc,
+//! }
+//!
+//! impl App for Counter {
+//!     type Msg = Msg;
+//!
+//!     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>) {
+//!         match msg {
+//!             Msg::Inc => {
+//!                 self.count += 1;
+//!                 cx.request_redraw();
+//!             }
+//!         }
+//!     }
+//!
+//!     fn view(&self) -> Element<Self::Msg> {
+//!         column(vec![
+//!             text(format!("计数：{}", self.count)),
+//!             button("加一", || Msg::Inc),
+//!         ])
+//!     }
+//! }
+//!
+//! let (mut host, mut tree) = AppHost::new(Counter { count: 0 });
+//! let _ = (&mut host, &mut tree);
+//! ```
+//!
+//! # v1 行为
+//!
+//! v1 在消息处理完成后默认重建整棵根树，并通过
+//! `UiTree::save_widget_states` / `restore_widget_states` 迁移控件状态。
+//! 焦点、输入框内部选区与滚动等状态按有效 ID 迁移；应用显式改写的受控 value
+//! 优先于旧快照。控件自己打开的弹层（popup/overlay）不属于这组状态，重建时
+//! 会被关闭。需要弹层的应用应暂时继续使用 retained-mode。
+//! 只有明确不需要改变界面的消息才用 [`Cx::send_without_redraw`]。
+//!
+//! # ID
+//!
+//! - 显式 [`Element::id`] 优先；
+//! - 否则 [`Element::key`] 生成 `父路径#key`；
+//! - 否则按树路径生成 `app`、`app/0`、`app/0/1` 这类稳定 ID。
+//!
+//! 同一棵树内的有效 ID 必须唯一。按钮与可编辑控件的命令名使用有效 ID。
+//! key 会在重建时按有效 ID 迁移控件状态；未设置 key 的列表项只按位置路径识别，
+//! 重排后会串状态，v1 不保证这种场景。
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+
+use y901_ui::{Align, Axis, Command, Edges, Flex, FlexItem, Json, Justify, UiTree, Widget};
+use y901_widgets::{Button, Checkbox, ScrollView, TextArea, TextInput, TextLabel};
+
+/// 声明式应用。
+///
+/// `update` 只修改业务状态；通过 [`Cx::send`] 投递消息时默认会在消息处理完后
+/// 重建界面。只有明确不会影响 UI 的消息才用 [`Cx::send_without_redraw`]。
+pub trait App: 'static {
+    /// 应用消息类型。
+    type Msg: 'static;
+
+    /// 初始化应用。
+    ///
+    /// 在首棵 [`UiTree`] 构建前调用。这里发送的消息（以及 `update` 继续发送的
+    /// follow-up）会先按轮处理完，再生成首帧界面。
+    fn init(&mut self, _cx: &mut Cx<Self::Msg>) {}
+
+    /// 处理一条消息。
+    fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>);
+
+    /// 根据当前业务状态生成界面。
+    fn view(&self) -> Element<Self::Msg>;
+}
+
+/// 应用上下文。
+///
+/// 它在 `App::init` / `App::update` 中提供消息投递与重绘请求。消息默认触发
+/// 重建；[`Cx::send_without_redraw`] 是只处理状态、不重建 view 的显式例外。
+pub struct Cx<M> {
+    messages: VecDeque<M>,
+    dirty: bool,
+}
+
+impl<M> Cx<M> {
+    fn new() -> Self {
+        Self {
+            messages: VecDeque::new(),
+            dirty: false,
+        }
+    }
+
+    /// 请求在下次 `Host::idle` 中重建界面。
+    ///
+    /// [`Cx::send`] 已默认调用它；只有不经过消息队列的状态变更才需要显式调用。
+    pub fn request_redraw(&mut self) {
+        self.dirty = true;
+    }
+
+    /// 投递一条消息并请求重建界面。
+    ///
+    /// 消息不会在当前的 `update` 调用里重入；它进入队列，由下一轮
+    /// `Host::idle` 处理。`dirty` 会立即置位，因此即使 `update` 没有显式调用
+    /// [`Cx::request_redraw`]，下一次 `Host::idle` 也会在消费消息后重建 view。
+    pub fn send(&mut self, msg: M) {
+        self.send_without_redraw(msg);
+        self.request_redraw();
+    }
+
+    /// 投递一条只处理状态、不重建 view 的消息。
+    ///
+    /// 适用于日志、计数器等明确不影响界面的后台消息。队列仍会由下一轮
+    /// `Host::idle` 消费，但不会仅因为这条消息而构建新的控件树。
+    pub fn send_without_redraw(&mut self, msg: M) {
+        self.messages.push_back(msg);
+    }
+
+    fn take_messages(&mut self) -> Vec<M> {
+        self.messages.drain(..).collect()
+    }
+
+    fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+}
+
+/// 声明式界面元素。
+///
+/// 元素只描述控件类型与属性，真正的 [`Widget`] 在
+/// [`AppHost::new`] 或 `Host::idle` 重建时创建。
+pub struct Element<M> {
+    id: Option<String>,
+    key: Option<String>,
+    flex: Option<FlexItem>,
+    attrs: Attributes,
+    kind: ElementKind<M>,
+}
+
+impl<M: 'static> Element<M> {
+    /// 设置显式节点 ID。
+    ///
+    /// 显式 ID 优先于 [`Element::key`] 和自动路径 ID。调用方必须保证同一棵树内唯一。
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// 设置局部 key。
+    ///
+    /// 没有显式 ID 时，有效 ID 为 `父路径#key`。与显式 ID 同时设置时，
+    /// 显式 ID 胜出。
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// 设置控件在父容器中的 flex 参数。
+    ///
+    /// 该属性应用于 `TextLabel`、`Button`、`TextInput`、`text_area`、
+    /// `checkbox`、`scroll` 与 `row` / `column`。`custom` 控件忽略该属性，
+    /// factory 应在自己的控件上设置。
+    pub fn flex(mut self, item: FlexItem) -> Self {
+        self.flex = Some(item);
+        self
+    }
+
+    /// 设置背景色。
+    ///
+    /// 仅应用于 `row` / `column`（转调 [`Flex::background`]）；其他元素忽略。
+    pub fn background(mut self, color: y901_ui::Color) -> Self {
+        self.attrs.background = Some(color);
+        self
+    }
+
+    /// 设置文字颜色。
+    ///
+    /// 仅应用于 `text`（转调 [`TextLabel::color`]）；其他元素忽略。
+    pub fn text_color(mut self, color: y901_ui::Color) -> Self {
+        self.attrs.text_color = Some(color);
+        self
+    }
+
+    /// 设置文字字号（逻辑像素）。
+    ///
+    /// 仅应用于 `text`（转调 [`TextLabel::size`]）；其他元素忽略。
+    /// 非有限或非正数的值会被忽略，保留控件默认字号。无效值不会覆盖此前通过
+    /// 本方法设置的有效字号。
+    pub fn font_size(mut self, size: f32) -> Self {
+        if size.is_finite() && size > 0.0 {
+            self.attrs.font_size = Some(size);
+        }
+        self
+    }
+
+    /// 用工厂创建自定义控件。
+    ///
+    /// 工厂收到最终解析出的有效 ID（显式 ID、key 或树路径 ID），必须返回具有同一 ID
+    /// 的控件。`custom` **不会**为控件注册命令处理器，因此控件发出的
+    /// `Command::App` 通常会被 `AppHost::command` 拒绝。需要命令入口时请改用
+    /// [`Element::custom_with_commands`]。
+    pub fn custom<F>(factory: F) -> Self
+    where
+        F: Fn(&str) -> Box<dyn Widget> + 'static,
+    {
+        Self::custom_inner(Box::new(factory), None)
+    }
+
+    /// 用工厂创建自定义控件，并为未命中的 `Command::App` 注册 fallback。
+    ///
+    /// 工厂收到最终解析出的有效 ID（显式 ID、key 或树路径 ID），必须返回具有同一 ID
+    /// 的控件。`handler` 收到命令名与参数，返回 `Some(Msg)` 表示接受该命令；
+    /// 精确注册的内置命令名仍然优先，只有未命中时才调用本 fallback。
+    ///
+    /// 同一棵树内最多只能有一个 `custom_with_commands` fallback；重复注册会 panic，
+    /// 避免多个自定义控件静默争抢命令。
+    pub fn custom_with_commands<F, H>(factory: F, handler: H) -> Self
+    where
+        F: Fn(&str) -> Box<dyn Widget> + 'static,
+        H: Fn(&str, &Json) -> Option<M> + 'static,
+    {
+        Self::custom_inner(Box::new(factory), Some(Box::new(handler)))
+    }
+
+    fn custom_inner(
+        factory: CustomFactory,
+        command_handler: Option<CustomCommandHandler<M>>,
+    ) -> Self {
+        Self {
+            id: None,
+            key: None,
+            flex: None,
+            attrs: Attributes::default(),
+            kind: ElementKind::Custom {
+                factory,
+                command_handler,
+            },
+        }
+    }
+
+    /// 设置禁用状态。
+    ///
+    /// 应用于 `Button`、`TextInput`、`text_area` 与 `Checkbox`；其他元素忽略。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.attrs.disabled = disabled;
+        self
+    }
+
+    /// 设置输入框的无障碍标签。
+    ///
+    /// 应用于 `text_input`、`text_area` 与 `scroll`；其他元素忽略。
+    pub fn label(mut self, label: &str) -> Self {
+        self.attrs.label = Some(label.to_string());
+        self
+    }
+
+    /// 设置密码模式。
+    ///
+    /// 应用于 `text_input` 与 `text_area`；其他元素忽略。
+    pub fn password(mut self, password: bool) -> Self {
+        self.attrs.password = password;
+        self
+    }
+
+    /// 设置内边距。
+    ///
+    /// 应用于 `row` / `column`、`text_input` 与 `text_area`；其他元素忽略。
+    pub fn padding(mut self, padding: Edges) -> Self {
+        self.attrs.padding = Some(padding);
+        self
+    }
+
+    /// 设置滚动容器是否粘底。
+    ///
+    /// 仅应用于 `scroll`（转调 [`ScrollView::stick_to_bottom`]）；其他元素忽略。
+    /// 开启后内容变高时视图自动跟随到最底部，适合日志与聊天列表。
+    pub fn stick_to_bottom(mut self, stick: bool) -> Self {
+        self.attrs.stick_to_bottom = Some(stick);
+        self
+    }
+
+    /// 设置子元素间距。
+    ///
+    /// 仅应用于 `row` / `column`；其他元素忽略。
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.attrs.gap = Some(gap);
+        self
+    }
+
+    /// 设置交叉轴对齐。
+    ///
+    /// 仅应用于 `row` / `column`；其他元素忽略。
+    pub fn align(mut self, align: Align) -> Self {
+        self.attrs.align = Some(align);
+        self
+    }
+
+    /// 设置主轴分布。
+    ///
+    /// 仅应用于 `row` / `column`；其他元素忽略。
+    pub fn justify(mut self, justify: Justify) -> Self {
+        self.attrs.justify = Some(justify);
+        self
+    }
+
+    fn into_widget(
+        self,
+        parent_path: &str,
+        slot: Option<usize>,
+        registry: &mut CommandRegistry<M>,
+    ) -> Box<dyn Widget> {
+        let id = if let Some(id) = self.id.as_deref() {
+            id.to_string()
+        } else if let Some(key) = self.key.as_deref() {
+            format!("{parent_path}#{key}")
+        } else if let Some(index) = slot {
+            format!("{parent_path}/{index}")
+        } else {
+            "app".to_string()
+        };
+        let Element {
+            id: _,
+            key: _,
+            flex,
+            attrs,
+            kind,
+        } = self;
+
+        match kind {
+            ElementKind::Text(text) => {
+                let mut widget = TextLabel::new(&id, text);
+                if let Some(color) = attrs.text_color {
+                    widget = widget.color(color);
+                }
+                if let Some(size) = attrs.font_size {
+                    widget = widget.size(size);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Button { label, on_press } => {
+                registry.register(id.clone(), move |_| Some(on_press()));
+                let mut widget = Button::new(&id, label).on_click(id.clone(), Json::obj());
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::TextInput { value, on_change } => {
+                registry.register(id.clone(), move |args| {
+                    args.get("text").and_then(Json::as_str).map(&on_change)
+                });
+                let mut widget = TextInput::new(&id)
+                    .with_text(value)
+                    .change_command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if attrs.password {
+                    widget = widget.password(true);
+                }
+                if let Some(padding) = attrs.padding {
+                    widget = widget.padding(padding);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::TextArea { value, on_change } => {
+                registry.register(id.clone(), move |args| {
+                    args.get("text").and_then(Json::as_str).map(&on_change)
+                });
+                let mut widget = TextArea::new(&id)
+                    .with_text(value)
+                    .change_command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if attrs.password {
+                    widget = widget.password(true);
+                }
+                if let Some(padding) = attrs.padding {
+                    widget = widget.padding(padding);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Checkbox {
+                label,
+                checked,
+                on_change,
+            } => {
+                registry.register(id.clone(), move |args| args.as_bool().map(&on_change));
+                let mut widget = Checkbox::new(&id, label, checked)
+                    .change_command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Flex { axis, children } => {
+                let mut widget = match axis {
+                    Axis::Horizontal => Flex::row(&id),
+                    Axis::Vertical => Flex::column(&id),
+                };
+                if let Some(padding) = attrs.padding {
+                    widget = widget.padding(padding);
+                }
+                if let Some(gap) = attrs.gap {
+                    widget = widget.gap(gap);
+                }
+                if let Some(align) = attrs.align {
+                    widget = widget.align(align);
+                }
+                if let Some(justify) = attrs.justify {
+                    widget = widget.justify(justify);
+                }
+                if let Some(background) = attrs.background {
+                    widget = widget.background(background);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                for (index, child) in children.into_iter().enumerate() {
+                    widget.push_boxed(child.into_widget(&id, Some(index), registry));
+                }
+                Box::new(widget)
+            }
+            ElementKind::Scroll { child } => {
+                let child = (*child).into_widget(&id, Some(0), registry);
+                let mut widget = ScrollView::new(&id, child);
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(stick) = attrs.stick_to_bottom {
+                    widget = widget.stick_to_bottom(stick);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Custom {
+                factory,
+                command_handler,
+            } => {
+                if let Some(handler) = command_handler {
+                    registry.register_fallback(handler);
+                }
+                factory(&id)
+            }
+        }
+    }
+}
+
+/// 普通文本标签。
+pub fn text<M>(label: impl Into<String>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Text(label.into()),
+    }
+}
+
+/// 按钮。
+///
+/// 点击后调用 `on_press` 并产生一条消息。按钮的命令名就是它的有效 ID。
+pub fn button<M>(label: impl Into<String>, on_press: impl Fn() -> M + 'static) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Button {
+            label: label.into(),
+            on_press: Box::new(on_press),
+        },
+    }
+}
+
+/// 单行文本输入框。
+///
+/// `value` 是当前业务状态对应的文本，`on_change` 在用户编辑后把全文转换为消息。
+/// 重建时只有新 view 的 `value` 与旧快照文本一致，框架才会迁移光标、选区与
+/// 滚动等控件内部状态；应用显式改成不同的 `value` 时以应用值为准。
+pub fn text_input<M>(
+    value: impl Into<String>,
+    on_change: impl Fn(&str) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::TextInput {
+            value: value.into(),
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 多行文本输入框。
+///
+/// `value` 是当前业务状态对应的文本，`on_change` 在用户编辑后把全文转换为消息。
+/// 重建时 [`TextArea`] 通过 `save_state` / `restore_state` 迁移光标、选区与滚动等
+/// 控件内部状态；应用显式改成不同的 `value` 时以应用值为准。
+pub fn text_area<M>(
+    value: impl Into<String>,
+    on_change: impl Fn(&str) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::TextArea {
+            value: value.into(),
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 复选框。
+///
+/// 用户切换状态后，`on_change` 收到新状态并产生消息。
+pub fn checkbox<M>(
+    label: impl Into<String>,
+    checked: bool,
+    on_change: impl Fn(bool) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Checkbox {
+            label: label.into(),
+            checked,
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 水平排列子元素。
+pub fn row<M>(children: Vec<Element<M>>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Flex {
+            axis: Axis::Horizontal,
+            children,
+        },
+    }
+}
+
+/// 垂直排列子元素。
+pub fn column<M>(children: Vec<Element<M>>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Flex {
+            axis: Axis::Vertical,
+            children,
+        },
+    }
+}
+
+/// 垂直滚动容器。
+///
+/// 子元素的有效 ID 以滚动容器 ID 为父路径（默认为 `{scroll_id}/0`）。
+/// 支持 [`Element::flex`]、[`Element::label`] 与 [`Element::stick_to_bottom`]。
+pub fn scroll<M>(child: Element<M>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Scroll {
+            child: Box::new(child),
+        },
+    }
+}
+
+/// 创建一个固定水平宽度的空白元素。
+///
+/// 用于 `row` 中分隔相邻控件。`column` 中的纵向留白应使用
+/// [`Element::custom`] 返回带固定高度的空容器。
+pub fn spacer<M: 'static>(px: f32) -> Element<M> {
+    let width = if px.is_finite() { px.max(0.0) } else { 0.0 };
+    Element::custom(move |id| Box::new(Flex::row(id).flex_item(FlexItem::width(width))))
+}
+
+/// 声明式应用宿主。
+///
+/// 它实现 [`Host`](y901_runtime::Host)，负责消息队列、命令路由与整树重建。
+pub struct AppHost<A: App> {
+    app: A,
+    cx: Cx<A::Msg>,
+    registry: CommandRegistry<A::Msg>,
+}
+
+const INIT_MESSAGE_MAX_ROUNDS: usize = 64;
+
+impl<A: App> AppHost<A> {
+    /// 构造应用宿主与首棵控件树。
+    ///
+    /// 先调用 `App::init`，反复处理初始化阶段投递的消息直到队列为空，再调用
+    /// `App::view` 构建首帧。初始化消息超过 64 轮未清空会 panic，避免自触发
+    /// 消息循环在首帧前无限运行。返回的树可直接交给运行时。
+    pub fn new(mut app: A) -> (Self, UiTree) {
+        let mut cx = Cx::new();
+        app.init(&mut cx);
+        let mut host = Self {
+            app,
+            cx,
+            registry: CommandRegistry::default(),
+        };
+        host.drain_init_messages();
+        let _ = host.cx.take_dirty();
+        let tree = host.build_tree();
+        (host, tree)
+    }
+
+    fn drain_init_messages(&mut self) {
+        for _ in 0..INIT_MESSAGE_MAX_ROUNDS {
+            let messages = self.cx.take_messages();
+            if messages.is_empty() {
+                return;
+            }
+            for msg in messages {
+                self.app.update(msg, &mut self.cx);
+            }
+        }
+        if !self.cx.messages.is_empty() {
+            panic!("y901::app::AppHost::new 的 init 消息超过 {INIT_MESSAGE_MAX_ROUNDS} 轮仍未清空");
+        }
+    }
+
+    fn build_tree(&mut self) -> UiTree {
+        let tree = UiTree::new(self.build_root());
+        Self::assert_unique_ids(&tree);
+        tree
+    }
+
+    fn build_root(&mut self) -> Box<dyn Widget> {
+        let element = self.app.view();
+        let mut registry = CommandRegistry::default();
+        let root = element.into_widget("app", None, &mut registry);
+        self.registry = registry;
+        root
+    }
+
+    fn assert_unique_ids(tree: &UiTree) {
+        let duplicates = tree.duplicate_ids();
+        assert!(
+            duplicates.is_empty(),
+            "y901::app 要求树内唯一 id；发现重复 id：{}",
+            duplicates.join(", ")
+        );
+    }
+}
+
+impl<A: App> y901_runtime::Host for AppHost<A> {
+    fn idle(&mut self, tree: &mut UiTree) {
+        let messages = self.cx.take_messages();
+        for msg in messages {
+            self.app.update(msg, &mut self.cx);
+        }
+        if !self.cx.take_dirty() {
+            return;
+        }
+
+        let states = tree.save_widget_states();
+        let root = self.build_root();
+        let _ = tree.replace_root(root);
+        Self::assert_unique_ids(tree);
+        tree.restore_widget_states(states);
+        tree.invalidate_all();
+    }
+
+    fn command(&mut self, tree: &mut UiTree, cmd: Command) -> bool {
+        let Some(msg) = self.registry.dispatch(&cmd) else {
+            return false;
+        };
+        self.cx.send(msg);
+        tree.invalidate_all();
+        true
+    }
+}
+
+/// 用当前平台运行时启动声明式应用。
+///
+/// 原生平台上，`PlatformRuntime::run` 会运行主循环并阻塞到窗口关闭或返回错误。
+/// `wasm32` 上浏览器不能阻塞页面线程：`WasmRuntime::run` 安装控件树并启动
+/// `requestAnimationFrame` 循环后立即返回 `Ok(())`；此后应用由浏览器帧回调驱动。
+pub fn run_app<A: App>(app: A, options: y901_runtime::Options) -> Result<(), String> {
+    let mut runtime = crate::create_runtime();
+    let (host, tree) = AppHost::new(app);
+    runtime.run(Box::new(host), Box::new(move || tree), options)
+}
+
+#[derive(Default)]
+struct Attributes {
+    disabled: bool,
+    label: Option<String>,
+    password: bool,
+    padding: Option<Edges>,
+    background: Option<y901_ui::Color>,
+    text_color: Option<y901_ui::Color>,
+    font_size: Option<f32>,
+    stick_to_bottom: Option<bool>,
+    gap: Option<f32>,
+    align: Option<Align>,
+    justify: Option<Justify>,
+}
+
+enum ElementKind<M> {
+    Text(String),
+    Button {
+        label: String,
+        on_press: Box<dyn Fn() -> M>,
+    },
+    TextInput {
+        value: String,
+        on_change: Box<dyn Fn(&str) -> M>,
+    },
+    TextArea {
+        value: String,
+        on_change: Box<dyn Fn(&str) -> M>,
+    },
+    Checkbox {
+        label: String,
+        checked: bool,
+        on_change: Box<dyn Fn(bool) -> M>,
+    },
+    Flex {
+        axis: Axis,
+        children: Vec<Element<M>>,
+    },
+    Scroll {
+        child: Box<Element<M>>,
+    },
+    Custom {
+        factory: CustomFactory,
+        command_handler: Option<CustomCommandHandler<M>>,
+    },
+}
+
+type CustomFactory = Box<dyn Fn(&str) -> Box<dyn Widget>>;
+type CustomCommandHandler<M> = Box<dyn Fn(&str, &Json) -> Option<M>>;
+type CommandHandler<M> = Box<dyn Fn(&Json) -> Option<M>>;
+
+struct CommandRegistry<M> {
+    handlers: HashMap<String, CommandHandler<M>>,
+    fallback: Option<CustomCommandHandler<M>>,
+}
+
+impl<M> Default for CommandRegistry<M> {
+    fn default() -> Self {
+        Self {
+            handlers: HashMap::new(),
+            fallback: None,
+        }
+    }
+}
+
+impl<M> CommandRegistry<M> {
+    fn register(&mut self, name: String, handler: impl Fn(&Json) -> Option<M> + 'static) {
+        if self.handlers.contains_key(&name) {
+            panic!("y901::app 命令名重复：{name}");
+        }
+        self.handlers.insert(name, Box::new(handler));
+    }
+
+    fn register_fallback(&mut self, handler: CustomCommandHandler<M>) {
+        if self.fallback.is_some() {
+            panic!("y901::app 只允许一个 custom 命令回退处理器");
+        }
+        self.fallback = Some(handler);
+    }
+
+    fn dispatch(&self, cmd: &Command) -> Option<M> {
+        let Command::App { name, args } = cmd else {
+            return None;
+        };
+        if let Some(handler) = self.handlers.get(name) {
+            return handler(args);
+        }
+        self.fallback
+            .as_ref()
+            .and_then(|handler| handler(name, args))
+    }
+}
+
+#[cfg(test)]
+mod tests;
