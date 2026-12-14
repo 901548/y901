@@ -2,7 +2,8 @@
 //!
 //! 搬进来的部分（Win32 `runtime.rs` 与 X11 `runtime.rs` 里写法几乎逐字相同）：
 //!
-//! 1. `RawEvent::Close` → 可否决请求；`RawEvent::SessionEnd` → 不可否决的最终会话结束
+//! 1. `RawEvent::Close` / `Host::take_exit_request` → 可否决请求；
+//!    `RawEvent::SessionEnd` → 不可否决的最终会话结束
 //! 2. `translate()` → `host.event()` 先看，未被处理再 `tree.dispatch()`
 //! 3. `needs_relayout()` → 标记需要重排
 //! 4. `tree.drain_commands()` → `host.command()`（事件后与 idle 后各清一轮）
@@ -275,7 +276,8 @@ pub struct FrameStats {
     pub need_layout: bool,
     /// 本帧是否真正上屏。
     pub presented: bool,
-    /// 事件里出现了 `RawEvent::Close`（桌面关窗）。
+    /// 本帧出现关闭意图：`RawEvent::Close`（桌面关窗）或
+    /// `Host::take_exit_request` 返回 `true`。
     pub close_requested: bool,
     /// 关闭请求已被 Host 批准；仅在 `close_requested == true` 时可能为真。
     pub close_approved: bool,
@@ -293,7 +295,8 @@ pub struct FrameStats {
 /// `render` → `after_present`。
 ///
 /// - `dt`：上一帧到本帧的时间步，**由调用方提供**（桌面用 `Instant`，wasm 用 rAF 时间戳）。
-/// - `close_requested`：本批事件里出现了可否决的关闭请求；`close_approved`：Host 已批准退出；
+/// - `close_requested`：本批事件或 Host 主动请求产生了可否决的关闭意图；
+///   `close_approved`：Host 已批准退出；
 ///   `forced_close`：后端已不可恢复地终止。调用方只能依据后两者停止事件循环。
 /// - 首帧日志与 profile 统计**不进来**，它们属于调用方的职责。
 pub fn frame_step<W: WindowBackend>(
@@ -420,6 +423,12 @@ fn frame_step_inner<W: WindowBackend>(
             close_approved: false,
             forced_close: true,
         });
+    }
+    // Host 主动退出与同帧 `RawEvent::Close` 合并为一次审批。强制终止不消费
+    // 退出请求，保持不可否决路径完全不触碰 Host 的关闭请求状态。
+    if !forced_close && host.take_exit_request() {
+        close_requested = true;
+        had_work = true;
     }
     let close_approved = !forced_close && close_requested && host.on_close_request(tree);
     // `on_close_request` 可能创建确认浮层或发出收尾命令，也在这里立即落地。
@@ -1851,6 +1860,231 @@ mod guard_tests {
             1,
             "panic 收尾必须尝试交付最终 Tick 的清理命令，且只执行一次"
         );
+    }
+}
+
+#[cfg(test)]
+mod close_request_tests {
+    use super::frame_step;
+    use crate::window::{RenderOutcome, WindowBackend};
+    use crate::{EventResult, Host, RawEvent};
+    use std::time::Duration;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::Theme;
+    use y901_ui::{
+        Command, Constraints, EventCtx, Json, Rect, RenderCtx, Semantics, Size, TextMetrics,
+        UiEvent, UiTree, Widget,
+    };
+
+    #[derive(Default)]
+    struct CloseTestWindow {
+        forced_close: bool,
+    }
+
+    impl WindowBackend for CloseTestWindow {
+        fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+            None
+        }
+
+        fn viewport(&self) -> (u32, u32) {
+            (100, 100)
+        }
+
+        fn relayout(&mut self, _tree: &mut UiTree) {}
+
+        fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+            Ok(RenderOutcome::Skipped)
+        }
+
+        fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn take_forced_close(&mut self) -> bool {
+            std::mem::take(&mut self.forced_close)
+        }
+    }
+
+    #[derive(Default)]
+    struct CloseTestHost {
+        exit_requests: usize,
+        exit_pending: bool,
+        close_requests: usize,
+        approve: bool,
+        cleanup_commands: Vec<String>,
+    }
+
+    impl Host for CloseTestHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, command: Command) -> bool {
+            if let Command::App { name, .. } = command {
+                self.cleanup_commands.push(name);
+            }
+            true
+        }
+
+        fn on_close_request(&mut self, _tree: &mut UiTree) -> bool {
+            self.close_requests += 1;
+            self.approve
+        }
+
+        fn take_exit_request(&mut self) -> bool {
+            self.exit_requests += 1;
+            std::mem::take(&mut self.exit_pending)
+        }
+    }
+
+    struct TickCleanupWidget {
+        id: &'static str,
+        rect: Rect,
+    }
+
+    impl Widget for TickCleanupWidget {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(10.0, 10.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &[]
+        }
+
+        fn wants_tick(&self) -> bool {
+            true
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if matches!(event, UiEvent::Tick) {
+                ctx.emit_app("cleanup", Json::Null);
+            }
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    fn cleanup_tree() -> UiTree {
+        UiTree::new(Box::new(TickCleanupWidget {
+            id: "root",
+            rect: Rect::ZERO,
+        }))
+    }
+
+    #[test]
+    fn host_exit_request_is_approved_and_runs_final_cleanup() {
+        let mut window = CloseTestWindow::default();
+        let mut tree = cleanup_tree();
+        let mut host = CloseTestHost {
+            exit_pending: true,
+            approve: true,
+            ..CloseTestHost::default()
+        };
+
+        let stats = frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("host exit request frame");
+
+        assert!(stats.close_requested);
+        assert!(stats.close_approved);
+        assert!(!stats.forced_close);
+        assert!(stats.had_work);
+        assert_eq!(host.exit_requests, 1);
+        assert_eq!(host.close_requests, 1);
+        assert_eq!(host.cleanup_commands, ["cleanup"]);
+    }
+
+    #[test]
+    fn vetoed_exit_request_is_consumed_and_next_frame_is_quiet() {
+        let mut window = CloseTestWindow::default();
+        let mut tree = cleanup_tree();
+        let mut host = CloseTestHost {
+            exit_pending: true,
+            ..CloseTestHost::default()
+        };
+
+        let first = frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("vetoed exit request frame");
+        assert!(first.close_requested);
+        assert!(!first.close_approved);
+        assert_eq!(host.exit_requests, 1);
+        assert_eq!(host.close_requests, 1);
+        assert!(host.cleanup_commands.is_empty());
+
+        let second = frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("frame after veto");
+        assert!(!second.close_requested);
+        assert!(!second.close_approved);
+        assert_eq!(host.exit_requests, 2);
+        assert_eq!(host.close_requests, 1);
+        assert!(host.cleanup_commands.is_empty());
+    }
+
+    #[test]
+    fn exit_request_and_close_event_share_one_approval() {
+        let mut window = CloseTestWindow::default();
+        let mut tree = cleanup_tree();
+        let mut host = CloseTestHost {
+            exit_pending: true,
+            approve: true,
+            ..CloseTestHost::default()
+        };
+
+        let stats = frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[RawEvent::Close],
+            Duration::ZERO,
+        )
+        .expect("combined close frame");
+
+        assert!(stats.close_requested);
+        assert!(stats.close_approved);
+        assert_eq!(host.exit_requests, 1);
+        assert_eq!(host.close_requests, 1);
+        assert_eq!(host.cleanup_commands, ["cleanup"]);
+    }
+
+    #[test]
+    fn forced_close_does_not_consume_host_exit_request() {
+        let mut window = CloseTestWindow { forced_close: true };
+        let mut tree = cleanup_tree();
+        let mut host = CloseTestHost {
+            exit_pending: true,
+            approve: true,
+            ..CloseTestHost::default()
+        };
+
+        let stats = frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("forced close frame");
+
+        assert!(stats.forced_close);
+        assert!(!stats.close_requested);
+        assert!(!stats.close_approved);
+        assert!(!stats.had_work);
+        assert_eq!(host.exit_requests, 0);
+        assert_eq!(host.close_requests, 0);
+        assert_eq!(host.cleanup_commands, ["cleanup"]);
     }
 }
 

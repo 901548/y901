@@ -175,20 +175,33 @@ pub trait Host {
         EventResult::Ignored
     }
 
-    /// 平台请求关闭窗口时调用。
+    /// 窗口关闭意图需要 Host 审批时调用。
     ///
     /// 返回 `true` 表示批准关闭，事件循环将在本帧处理完后退出；
     /// 返回 `false` 表示否决，窗口、Host 与 `UiTree` 均保持原状，事件循环继续。
     ///
-    /// 同一批事件里的多个 [`RawEvent::Close`] 会合并为一次调用；本批所有
-    /// 非关闭事件、组件命令与 [`Host::idle`] 都会先执行完，再询问 Host，
-    /// 因此关闭决策能看到本帧最新的应用状态，也不会吞掉同批事件。
+    /// 关闭意图可能来自平台 [`RawEvent::Close`]，也可能来自 Host 在
+    /// [`Host::take_exit_request`] 中主动请求。同一帧里的多个关闭意图会合并为
+    /// 一次调用；本批所有非关闭事件、组件命令与 [`Host::idle`] 都会先执行完，
+    /// 再询问 Host，因此关闭决策能看到本帧最新的应用状态，也不会吞掉同批事件。
     ///
     /// 平台已经不可恢复的强制终止不会经过本方法，见
     /// [`crate::window::WindowBackend::take_forced_close`]。
     /// 默认返回 `true`，保持既有“点关闭按钮即退出”的行为。
     fn on_close_request(&mut self, _tree: &mut UiTree) -> bool {
         true
+    }
+
+    /// 应用主动请求关闭窗口。
+    ///
+    /// runtime 每帧在事件、命令、idle 与动画处理完成后取一次；返回 `true`
+    /// 视为本帧出现关闭意图，仍会走 [`Host::on_close_request`] 审批，因此应用
+    /// 可以再次否决（例如弹出未保存确认）。一次请求只消费一次；默认 `false`
+    /// 表示不支持。
+    ///
+    /// 与 [`RawEvent::Close`] 同帧出现时只合并为一次 `on_close_request` 调用。
+    fn take_exit_request(&mut self) -> bool {
+        false
     }
 
     /// 操作系统会话即将结束时的最终通知（不可否决）。
