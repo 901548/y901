@@ -174,6 +174,17 @@ pub struct NumberInput {
     scale: f32,
 }
 
+/// `NumberInput` 跨整树重建时保留的未提交编辑状态。
+///
+/// `buffer` 是完整克隆：文本、光标/选区与撤销历史一起迁移。
+/// `value` 用于拒绝把旧草稿恢复到已被外部改成另一值的控件上。
+/// 焦点由 `UiTree` 统一管理，不在此快照里。
+#[derive(Clone, Debug)]
+pub struct NumberInputState {
+    buffer: Option<TextBuffer>,
+    value: f64,
+}
+
 impl NumberInput {
     /// 新建数值输入框（默认值 0，step 1，无范围，整数显示）。
     pub fn new(id: impl Into<String>, value: f64) -> Self {
@@ -704,6 +715,33 @@ impl Widget for NumberInput {
         Some(self.key)
     }
 
+    /// 保存未提交的编辑缓冲（含光标、选区与撤销历史）和当时的已提交值。
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(NumberInputState {
+            buffer: self.buffer.clone(),
+            value: self.value,
+        }))
+    }
+
+    /// 恢复与当前已提交值一致的编辑缓冲；外部值已变化时整份忽略。
+    ///
+    /// 光标与选区随 [`TextBuffer`] 一起迁移；焦点由 `UiTree` 恢复，本方法
+    /// 不改 `focused`。恢复后的一次 `Focus(true)` 会保留这份草稿而不是用
+    /// 已提交值重建缓冲。
+    fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+        let Ok(state) = state.downcast::<NumberInputState>() else {
+            return;
+        };
+        let NumberInputState { buffer, value } = *state;
+        if self.value != value {
+            return;
+        }
+        self.buffer = buffer;
+        self.clear_pointer_gesture();
+        self.caret_stops.clear();
+        self.caret_stops_text.clear();
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
@@ -883,18 +921,28 @@ impl Widget for NumberInput {
                 }
             }
             UiEvent::Focus(true) => {
-                // 首次获焦时预填当前值；重复 Focus(true) 不能覆盖用户正在编辑的缓冲。
+                // 首次获焦时预填当前值；重复 Focus(true) 与恢复状态后的获焦
+                // 都不能覆盖用户正在编辑的缓冲。
                 if !self.focused {
-                    let mut buffer =
-                        TextBuffer::from_text(format!("{:.*}", self.decimals, self.value));
-                    if self.pending_select_all {
-                        buffer.select_all();
-                    } else if let Some(caret) = self.pending_caret.take() {
-                        buffer.set_cursor(caret);
-                    }
-                    self.pending_caret = None;
+                    let pending_caret = self.pending_caret.take();
+                    let pending_select_all = self.pending_select_all;
                     self.pending_select_all = false;
-                    self.buffer = Some(buffer);
+                    if let Some(buffer) = self.buffer.as_mut() {
+                        if pending_select_all {
+                            buffer.select_all();
+                        } else if let Some(caret) = pending_caret {
+                            buffer.set_cursor(caret);
+                        }
+                    } else {
+                        let mut buffer =
+                            TextBuffer::from_text(format!("{:.*}", self.decimals, self.value));
+                        if pending_select_all {
+                            buffer.select_all();
+                        } else if let Some(caret) = pending_caret {
+                            buffer.set_cursor(caret);
+                        }
+                        self.buffer = Some(buffer);
+                    }
                 } else {
                     self.pending_caret = None;
                     self.pending_select_all = false;
@@ -2255,6 +2303,77 @@ mod tests {
         key(&mut w, &mut c, Key::Left);
         assert_eq!(*calls.borrow(), 0, "应用回写数值不应产生伪变更事件");
         assert!(c.commands.is_empty());
+    }
+
+    #[test]
+    fn state_roundtrip_restores_uncommitted_buffer_cursor_and_selection() {
+        let mut source = NumberInput::new("n", 5.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut source, &mut ctx);
+        source.event(&mut ctx, &UiEvent::Text("123".to_string()));
+        {
+            let buffer = source.buffer.as_mut().expect("focused input has a buffer");
+            buffer.set_selection(1, 3);
+        }
+
+        let state = source.save_state().expect("number input state");
+        let cloned = state
+            .downcast_ref::<NumberInputState>()
+            .expect("state type")
+            .clone();
+        let mut restored = NumberInput::new("n", 5.0);
+        restored.restore_state(Box::new(cloned));
+
+        assert_eq!(buf_text(&restored), Some("5123"));
+        assert_eq!(restored.buffer.as_ref().map(TextBuffer::cursor), Some(3));
+        assert_eq!(
+            restored.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((1, 3))
+        );
+        assert_eq!(restored.value(), 5.0, "恢复草稿不能改动已提交值");
+        assert_eq!(restored.display_text(), "5123");
+
+        let mut focus_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        restored.event(&mut focus_ctx, &UiEvent::Focus(true));
+        assert!(restored.focused);
+        assert_eq!(
+            buf_text(&restored),
+            Some("5123"),
+            "恢复后的首次 Focus(true) 不得用已提交值覆盖草稿"
+        );
+        assert_eq!(
+            restored.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((1, 3))
+        );
+    }
+
+    #[test]
+    fn restored_buffer_commits_and_cancels_normally() {
+        let mut source = NumberInput::new("n", 5.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut source, &mut ctx);
+        source.event(&mut ctx, &UiEvent::Text("9".to_string()));
+        assert_eq!(buf_text(&source), Some("59"));
+
+        let commit_state = source.save_state().expect("number input state");
+        let cancel_state = source.save_state().expect("number input state");
+
+        let mut commit = NumberInput::new("n", 5.0);
+        commit.restore_state(commit_state);
+        let mut commit_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        commit.event(&mut commit_ctx, &UiEvent::Focus(true));
+        key(&mut commit, &mut commit_ctx, Key::Enter);
+        assert_eq!(commit.value(), 59.0, "恢复的草稿必须能正常提交");
+        assert!(commit.buffer.is_none());
+
+        let mut cancel = NumberInput::new("n", 5.0);
+        cancel.restore_state(cancel_state);
+        let mut cancel_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        cancel.event(&mut cancel_ctx, &UiEvent::Focus(true));
+        key(&mut cancel, &mut cancel_ctx, Key::Escape);
+        assert_eq!(cancel.value(), 5.0, "Esc 仍应放弃恢复的草稿");
+        assert!(cancel.buffer.is_none());
+        assert_eq!(cancel.display_text(), "5");
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! 视觉：每项左侧 16×16 圆框（边框 2px，用四段近似圆），选中时内部画直径 8 的实心圆点。
 
 use y901_ui::{
-    Color, Command, Constraints, EventCtx, EventResult, Key, Modifiers, NodeInfo, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Command, Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, NodeInfo, Pos,
+    Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 圆框直径。
@@ -47,6 +47,7 @@ pub struct RadioGroup {
     focused: bool,
     /// 最近一次布局的 DPI 缩放；虚拟单选项的几何必须与真实行一致。
     scale: f32,
+    flex: FlexItem,
 }
 
 impl RadioGroup {
@@ -64,6 +65,7 @@ impl RadioGroup {
             rect: Rect::ZERO,
             focused: false,
             scale: 1.0,
+            flex: FlexItem::default(),
         }
     }
 
@@ -103,6 +105,12 @@ impl RadioGroup {
     /// 回填或同步数据。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// 设置 flex 约束。
+    pub fn flex_item(mut self, item: FlexItem) -> Self {
+        self.flex = item;
         self
     }
 
@@ -190,6 +198,10 @@ impl Widget for RadioGroup {
 
     fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    fn flex(&self) -> FlexItem {
+        self.flex
     }
 
     fn measure(
@@ -476,6 +488,13 @@ mod tests {
         assert_eq!(g.selected(), Some(1), "同组只能有一个选中");
         assert!(!g.select(1), "重复选中同一项应返回 false");
         assert!(!g.select(9), "越界索引应被忽略");
+    }
+
+    #[test]
+    fn flex_item_is_reported_by_widget() {
+        let item = FlexItem::fill();
+        let group = RadioGroup::new("r", vec!["a".into(), "b".into()], None).flex_item(item);
+        assert_eq!(group.flex(), item);
     }
 
     #[test]

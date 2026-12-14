@@ -77,6 +77,9 @@ pub struct ListView {
     /// 选择集合变化回调：`(活动行, 完整集合)`。活动行可以不在集合里
     /// （Ctrl+单击取消选择后焦点仍留在该行）。
     on_selection_changed: Option<SelectionChanged>,
+    /// 用户交互改变选择后发出的命令
+    /// （args = {"row": 最近交互行, "rows": [已选行，升序], "selected_count": 已选行数}）。
+    select_command: Option<y901_ui::Command>,
     stick_to_bottom: bool,
     stick_armed: bool,
     painter: Option<RowPainter>,
@@ -132,6 +135,7 @@ impl ListView {
             hovered: None,
             on_select: None,
             on_selection_changed: None,
+            select_command: None,
             stick_to_bottom: false,
             stick_armed: false,
             painter: None,
@@ -567,6 +571,18 @@ impl ListView {
         self
     }
 
+    /// 设置用户交互改变选择后的命令。
+    ///
+    /// `args` 为
+    /// `{"row": 最近一次交互行, "rows": [全部已选行，升序], "selected_count": 已选行数}`。
+    /// 所有下标都是数据下标，不受行过滤或显示顺序影响；无活动行时 `row` 为 0。
+    /// 点击、键盘与无障碍选择都会触发；[`ListView::selected`]、[`ListView::select`]
+    /// 与 [`ListView::select_many`] 等程序化入口不会发命令。
+    pub fn select_command(mut self, cmd: y901_ui::Command) -> Self {
+        self.select_command = Some(cmd);
+        self
+    }
+
     /// 当前活动行（多选模式下它可能不在选择集合里）。
     pub fn selected_index(&self) -> Option<usize> {
         self.selected
@@ -891,12 +907,33 @@ impl ListView {
         }
     }
 
-    fn notify_selection_changed(&mut self) {
+    /// 用户交互选择变化的统一出口。
+    ///
+    /// 回调保持原有语义（包括重复点击同一行也通知）；命令只在选择集合
+    /// 真的变化时发出，避免无效点击产生冗余事件。
+    fn notify_selection_changed(&mut self, ctx: &mut EventCtx, changed: bool) {
         let active = self.selected;
         let rows: Vec<usize> = self.selection.iter().copied().collect();
         if let Some(callback) = self.on_selection_changed.as_mut() {
             callback(active, rows);
         }
+        if changed {
+            self.emit_select_command(ctx);
+        }
+    }
+
+    /// 发出当前选择集合；没有配置命令时是空操作。
+    fn emit_select_command(&self, ctx: &mut EventCtx) {
+        let Some(cmd) = self.select_command.as_ref() else {
+            return;
+        };
+        let rows: Vec<usize> = self.selection.iter().copied().collect();
+        let selected_count = rows.len();
+        let args = y901_ui::json::Json::obj()
+            .set("row", self.selected.unwrap_or(0))
+            .set("rows", rows)
+            .set("selected_count", selected_count);
+        ctx.emit_command(crate::command_with_args(cmd, args));
     }
 }
 
@@ -1019,7 +1056,7 @@ impl Widget for ListView {
                 if let Some(index) = self.row_at(*pos) {
                     let changed = self.apply_pointer_selection(index, *modifiers);
                     self.notify_active(index);
-                    self.notify_selection_changed();
+                    self.notify_selection_changed(ctx, changed);
                     return if changed {
                         EventResult::Relayout
                     } else {
@@ -1072,7 +1109,7 @@ impl Widget for ListView {
                     self.selection = all;
                     self.selected = Some(active);
                     self.anchor = Some(active);
-                    self.notify_selection_changed();
+                    self.notify_selection_changed(ctx, true);
                     return EventResult::Relayout;
                 }
 
@@ -1086,9 +1123,9 @@ impl Widget for ListView {
                         .selected
                         .filter(|row| self.row_visible(*row))
                         .unwrap_or(first_visible);
-                    self.toggle_row_selection(target);
+                    let changed = self.toggle_row_selection(target);
                     self.notify_active(target);
-                    self.notify_selection_changed();
+                    self.notify_selection_changed(ctx, changed);
                     return EventResult::Redraw;
                 }
 
@@ -1142,7 +1179,7 @@ impl Widget for ListView {
 
                 if self.multi_select && modifiers.shift {
                     if self.select_range_to(next, modifiers.ctrl) {
-                        self.notify_selection_changed();
+                        self.notify_selection_changed(ctx, true);
                         return EventResult::Relayout;
                     }
                     return EventResult::Handled;
@@ -1151,8 +1188,8 @@ impl Widget for ListView {
                 if self.selected == Some(next) {
                     return EventResult::Handled;
                 }
-                self.select(Some(next));
-                self.notify_selection_changed();
+                let changed = self.select(Some(next));
+                self.notify_selection_changed(ctx, changed);
                 EventResult::Relayout
             }
             UiEvent::Wheel { pos, delta, .. } => {
@@ -1189,7 +1226,7 @@ impl Widget for ListView {
                 ctx.request_focus(self.id.clone());
                 let changed = self.select(Some(index));
                 self.notify_active(index);
-                self.notify_selection_changed();
+                self.notify_selection_changed(ctx, changed);
                 if changed {
                     EventResult::Relayout
                 } else {
@@ -1835,6 +1872,123 @@ mod tests {
         assert!(selected(0));
         assert!(!selected(1));
         assert!(selected(2));
+    }
+
+    #[test]
+    fn select_command_reports_click_and_multi_select_payload() {
+        let mut list = ListView::new("list", 20.0)
+            .len(5)
+            .multi_select(true)
+            .select_command(y901_ui::Command::app("list:picked", y901_ui::Json::Null));
+        layout_five_rows(&mut list);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        mouse_down(&mut list, &mut ctx, 30.0, Modifiers::default());
+        let Some(y901_ui::Command::App { name, args }) = ctx.commands.last() else {
+            panic!("点击选择必须发出选择命令");
+        };
+        assert_eq!(name, "list:picked");
+        assert_eq!(args.dump(), r#"{"row":1,"rows":[1],"selected_count":1}"#);
+
+        mouse_down(
+            &mut list,
+            &mut ctx,
+            70.0,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("Ctrl+点击必须发出选择命令");
+        };
+        assert_eq!(
+            args.dump(),
+            r#"{"row":3,"rows":[1,3],"selected_count":2}"#,
+            "rows 必须是全部已选数据下标，按升序排列"
+        );
+
+        mouse_down(
+            &mut list,
+            &mut ctx,
+            30.0,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("Ctrl 取消选择也必须发出选择命令");
+        };
+        assert_eq!(
+            args.dump(),
+            r#"{"row":1,"rows":[3],"selected_count":1}"#,
+            "取消后活动行可以不在 rows 里，selected_count 必须与集合一致"
+        );
+    }
+
+    #[test]
+    fn select_command_fires_on_keyboard_selection() {
+        let mut list = ListView::new("list", 20.0)
+            .len(5)
+            .multi_select(true)
+            .select_command(y901_ui::Command::app("list:picked", y901_ui::Json::Null));
+        layout_five_rows(&mut list);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Down,
+            Modifiers::default(),
+        );
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("键盘移动活动行必须发出选择命令");
+        };
+        assert_eq!(args.dump(), r#"{"row":0,"rows":[0],"selected_count":1}"#);
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::Down,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        let Some(y901_ui::Command::App { args, .. }) = ctx.commands.last() else {
+            panic!("Shift+方向键扩展选择必须发出选择命令");
+        };
+        assert_eq!(args.dump(), r#"{"row":1,"rows":[0,1],"selected_count":2}"#);
+    }
+
+    #[test]
+    fn select_command_ignores_programmatic_selection() {
+        let mut tree = UiTree::new(Box::new(
+            ListView::new("list", 20.0)
+                .len(5)
+                .select_command(y901_ui::Command::app("list:picked", y901_ui::Json::Null))
+                .selected(Some(2)),
+        ));
+        tree.layout(Size::new(300.0, 100.0), &Mono);
+        assert!(
+            tree.drain_commands().is_empty(),
+            "构造期的 .selected() 不得发出选择命令"
+        );
+
+        {
+            let list = tree
+                .node_as_mut::<ListView>("list")
+                .expect("能拿到 ListView");
+            assert!(list.set_multi_select(true));
+            assert!(list.select_many([0, 4]));
+            assert!(list.select(Some(3)));
+            assert!(list.clear_selection());
+        }
+        assert!(
+            tree.drain_commands().is_empty(),
+            "程序化选择入口不得发出选择命令"
+        );
     }
 
     #[test]
