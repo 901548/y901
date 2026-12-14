@@ -84,21 +84,35 @@ fn try_resolve_crate_versions(
     // `--target all` 会列出**所有平台**的依赖（这正是守卫要的覆盖面），但 CI 的干净
     // runner 只下载了本机 target 的 crate —— 加 `--offline` 会直接失败：
     //   failed to download `futures-core v0.3.34` / attempting to make an HTTP request…
-    // 所以离线与否跟其它脚本统一：本机默认离线，`Y901_ONLINE=1` 时允许联网拉取。
-    let offline = std::env::var_os("Y901_ONLINE").is_none();
-    let mut args = vec!["tree", "--workspace", "--target", "all", "--prefix", "none"];
-    if offline {
-        args.push("--offline");
+    // 所以先离线跑（本机缓存齐全时最快），缺依赖时自动联网重试；`Y901_ONLINE=1`
+    // 则直接联网，避免在干净环境里白跑一次。
+    let force_online = std::env::var_os("Y901_ONLINE").is_some();
+    let mut last_stderr = String::new();
+    for offline in [true, false] {
+        if force_online && offline {
+            continue;
+        }
+        let mut args = vec!["tree", "--workspace", "--target", "all", "--prefix", "none"];
+        if offline {
+            args.push("--offline");
+        }
+        let out = Command::new(env!("CARGO"))
+            .args(&args)
+            .current_dir(manifest_dir)
+            .output()
+            .expect("需要 cargo 在 PATH 里");
+        if out.status.success() {
+            return Ok(parse_crate_versions(&String::from_utf8_lossy(&out.stdout)));
+        }
+        last_stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        // 只有缺依赖/离线受限才值得联网重试；其它错误直接返回，避免掩盖真实问题。
+        if !offline
+            || !(last_stderr.contains("failed to download") || last_stderr.contains("--offline"))
+        {
+            break;
+        }
     }
-    let out = Command::new(env!("CARGO"))
-        .args(&args)
-        .current_dir(manifest_dir)
-        .output()
-        .expect("需要 cargo 在 PATH 里");
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).to_string());
-    }
-    Ok(parse_crate_versions(&String::from_utf8_lossy(&out.stdout)))
+    Err(last_stderr)
 }
 
 /// 解析 `cargo tree` 默认输出的 `crate v1.2.3`，按实际版本定位源码。
