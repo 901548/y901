@@ -9,7 +9,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use y901_widgets::{ScrollView, TextArea, TextInput, TextLabel};
+use y901_widgets::{
+    ComboBox, ScrollView, Table, TableColumn, TextArea, TextInput, TextLabel, TreeItem, TreeView,
+};
 
 struct Metrics;
 
@@ -1304,4 +1306,633 @@ fn run_app_many_has_expected_api() {
 
     assert_run_app_many_signature::<ScrollApp, fn(usize) -> ScrollApp>();
     let _ = make_window;
+}
+
+#[test]
+fn progress_clamps_value_and_forwards_show_text_label_and_flex() {
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<()>::default();
+    let widget = progress(1.5)
+        .id("progress")
+        .show_text(true)
+        .label("upload")
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.value, "1.00");
+    assert_eq!(semantics.label, "upload");
+    assert_eq!(widget.flex(), flex);
+    let mut probe = RenderProbe::default();
+    render_widget(widget, &mut probe);
+    assert_eq!(probe.texts.len(), 1, "show_text(true) 应绘制百分比文字");
+
+    let mut registry = CommandRegistry::<()>::default();
+    let widget = progress(-0.5)
+        .show_text(false)
+        .into_widget("app", None, &mut registry);
+    assert_eq!(widget.semantics().value, "0.00");
+    let mut probe = RenderProbe::default();
+    render_widget(widget, &mut probe);
+    assert!(probe.texts.is_empty(), "show_text(false) 不得绘制文字");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SelectTestMsg {
+    Changed(usize),
+}
+
+#[test]
+fn select_forwards_attrs_and_dispatches_strict_index_commands() {
+    let flex = FlexItem::width(140.0);
+    let mut registry = CommandRegistry::<SelectTestMsg>::default();
+    let mut widget = select(
+        vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+        Some(1),
+        SelectTestMsg::Changed,
+    )
+    .id("priority")
+    .label("priority")
+    .disabled(true)
+    .flex(flex)
+    .into_widget("app", None, &mut registry);
+    let combo = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<ComboBox>())
+        .expect("widget should be ComboBox");
+    assert_eq!(combo.selected_index(), Some(1));
+    assert!(combo.is_disabled());
+    assert_eq!(combo.semantics().label, "priority");
+    assert_eq!(combo.flex(), flex);
+
+    assert_eq!(
+        registry.dispatch(&Command::app("priority", Json::obj().set("index", 2))),
+        Some(SelectTestMsg::Changed(2))
+    );
+    for args in [
+        Json::obj().set("index", -1),
+        Json::obj().set("index", 0.5),
+        Json::obj().set("index", f32::NAN),
+        Json::obj().set("index", "2"),
+        Json::obj(),
+    ] {
+        assert_eq!(
+            registry.dispatch(&Command::app("priority", args)),
+            None,
+            "非法 index 必须被拒绝"
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TabsTestMsg {
+    Changed(usize),
+}
+
+#[test]
+fn tabs_is_header_only_and_dispatches_change_index() {
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<TabsTestMsg>::default();
+    let mut widget = tabs(
+        vec!["one".to_string(), "two".to_string(), "three".to_string()],
+        1,
+        TabsTestMsg::Changed,
+    )
+    .id("views")
+    .label("workspace views")
+    .disabled(true)
+    .flex(flex)
+    .into_widget("app", None, &mut registry);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.value, "1");
+    assert!(!widget.wants_tick(), "初始选择不得启动过渡动画或订阅 Tick");
+    assert_eq!(semantics.label, "workspace views");
+    assert!(widget.is_disabled());
+    assert_eq!(widget.flex(), flex);
+    assert!(
+        widget.children().is_empty(),
+        "应用层 tabs 只承载标签栏，不构造成内容容器"
+    );
+    let mut cache = LayoutCache::new();
+    let measured = widget.measure(
+        &Metrics,
+        Constraints::loose(Size::new(240.0, 120.0)),
+        &mut cache,
+    );
+    assert_eq!(measured.h, 32.0, "content_height(0.0) 应只剩标签栏高度");
+
+    assert_eq!(
+        registry.dispatch(&Command::app("views", Json::obj().set("index", 2))),
+        Some(TabsTestMsg::Changed(2))
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("views", Json::obj().set("index", -1))),
+        None
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TableTestMsg {
+    Selected(TableSelection),
+}
+
+#[test]
+fn table_forwards_attrs_and_dispatches_selection_payloads() {
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<TableTestMsg>::default();
+    let mut widget = table(
+        vec![TableColumn::flex("name"), TableColumn::flex("status")],
+        vec![
+            vec!["a".to_string(), "queued".to_string()],
+            vec!["b".to_string(), "running".to_string()],
+            vec!["c".to_string(), "done".to_string()],
+            vec!["d".to_string(), "done".to_string()],
+        ],
+        TableTestMsg::Selected,
+    )
+    .id("tasks")
+    .selected(Some(1))
+    .selected_rows(vec![1, 3])
+    .multi_select(true)
+    .label("tasks")
+    .flex(flex)
+    .into_widget("app", None, &mut registry);
+    let table_widget = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<Table>())
+        .expect("widget should be Table");
+    assert_eq!(table_widget.len(), 4);
+    assert_eq!(table_widget.selected_index(), Some(1));
+    assert_eq!(table_widget.selected_indices(), vec![1, 3]);
+    assert!(table_widget.is_multi_select());
+    assert_eq!(table_widget.semantics().label, "tasks");
+    assert_eq!(table_widget.flex(), flex);
+    let semantics = table_widget.semantics();
+    assert!(semantics
+        .props
+        .iter()
+        .any(|(key, value)| key == "columns" && value == "2"));
+    assert!(semantics
+        .props
+        .iter()
+        .any(|(key, value)| key == "rows" && value == "4"));
+
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "tasks",
+            Json::obj().set("row", 1).set("rows", vec![1, 3]),
+        )),
+        Some(TableTestMsg::Selected(TableSelection {
+            row: 1,
+            rows: vec![1, 3],
+        }))
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("tasks", Json::obj().set("row", 2))),
+        Some(TableTestMsg::Selected(TableSelection {
+            row: 2,
+            rows: vec![2],
+        })),
+        "rows 缺失时必须回退为 [row]"
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "tasks",
+            Json::obj().set("row", 2).set("rows", vec!["bad"]),
+        )),
+        Some(TableTestMsg::Selected(TableSelection {
+            row: 2,
+            rows: vec![2],
+        })),
+        "rows 非法时同样回退为 [row]"
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "tasks",
+            Json::obj().set("row", 0.5).set("rows", vec![1]),
+        )),
+        None,
+        "非法 row 必须拒绝整条命令"
+    );
+}
+
+#[test]
+fn table_without_selected_rows_keeps_single_row_selection() {
+    let mut registry = CommandRegistry::<TableTestMsg>::default();
+    let mut widget = table(
+        vec![TableColumn::flex("name")],
+        vec![
+            vec!["a".to_string()],
+            vec!["b".to_string()],
+            vec!["c".to_string()],
+        ],
+        TableTestMsg::Selected,
+    )
+    .id("tasks")
+    .selected(Some(1))
+    .multi_select(true)
+    .into_widget("app", None, &mut registry);
+    let table_widget = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<Table>())
+        .expect("widget should be Table");
+    assert_eq!(table_widget.selected_index(), Some(1));
+    assert_eq!(table_widget.selected_indices(), vec![1]);
+    assert!(table_widget.is_multi_select());
+}
+
+#[test]
+fn table_selected_rows_with_active_row_outside_set_uses_first_visible_member() {
+    let mut registry = CommandRegistry::<TableTestMsg>::default();
+    let mut widget = table(
+        vec![TableColumn::flex("name")],
+        vec![
+            vec!["a".to_string()],
+            vec!["b".to_string()],
+            vec!["c".to_string()],
+            vec!["d".to_string()],
+        ],
+        TableTestMsg::Selected,
+    )
+    .id("tasks")
+    .selected(Some(2))
+    .selected_rows(vec![3, 1])
+    .multi_select(true)
+    .into_widget("app", None, &mut registry);
+    let table_widget = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<Table>())
+        .expect("widget should be Table");
+    assert_eq!(table_widget.selected_index(), Some(1));
+    assert_eq!(table_widget.selected_indices(), vec![1, 3]);
+}
+
+struct TableControlledApp {
+    active_row: Option<usize>,
+    selected_rows: Vec<usize>,
+    views: Rc<Cell<usize>>,
+}
+
+impl App for TableControlledApp {
+    type Msg = TableTestMsg;
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            TableTestMsg::Selected(selection) => {
+                self.active_row = Some(selection.row);
+                self.selected_rows = selection.rows;
+            }
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.views.set(self.views.get() + 1);
+        table(
+            vec![TableColumn::flex("name")],
+            vec![
+                vec!["a".to_string()],
+                vec!["b".to_string()],
+                vec!["c".to_string()],
+                vec!["d".to_string()],
+            ],
+            TableTestMsg::Selected,
+        )
+        .id("tasks")
+        .selected(self.active_row)
+        .selected_rows(self.selected_rows.clone())
+        .multi_select(true)
+    }
+}
+
+#[test]
+fn table_controlled_multi_selection_survives_rebuild() {
+    let views = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(TableControlledApp {
+        active_row: None,
+        selected_rows: Vec::new(),
+        views: Rc::clone(&views),
+    });
+    assert_eq!(views.get(), 1);
+
+    assert!(host.command(
+        &mut tree,
+        Command::app("tasks", Json::obj().set("row", 3).set("rows", vec![1, 3])),
+    ));
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.active_row, Some(3));
+    assert_eq!(host.app.selected_rows, vec![1, 3]);
+    assert_eq!(views.get(), 2, "命令消息应触发一次重建");
+
+    let mut state = None;
+    assert!(tree.with_node_mut("tasks", &mut |widget| {
+        let table = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<Table>())
+            .expect("node should be Table");
+        state = Some((
+            table.selected_index(),
+            table.selected_indices(),
+            table.is_multi_select(),
+        ));
+    }));
+    let (active, selected, multi) = state.expect("Table node should exist");
+    assert_eq!(active, Some(3));
+    assert_eq!(selected, vec![1, 3]);
+    assert!(multi);
+}
+
+enum FocusTestMsg {
+    FocusInput,
+    Clear,
+}
+
+struct FocusTestApp {
+    init_focus: bool,
+    views: Rc<Cell<usize>>,
+}
+
+impl App for FocusTestApp {
+    type Msg = FocusTestMsg;
+
+    fn init(&mut self, cx: &mut Cx<Self::Msg>) {
+        if self.init_focus {
+            cx.focus("focus.input");
+        }
+    }
+
+    fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>) {
+        match msg {
+            FocusTestMsg::FocusInput => cx.focus("focus.input"),
+            FocusTestMsg::Clear => cx.clear_focus(),
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.views.set(self.views.get() + 1);
+        column(vec![
+            button("focus", || FocusTestMsg::FocusInput).id("focus.button"),
+            button("clear", || FocusTestMsg::Clear).id("clear.button"),
+            text_input(String::new(), |_| FocusTestMsg::FocusInput).id("focus.input"),
+        ])
+    }
+}
+
+#[test]
+fn focus_requests_apply_after_init_and_idle_without_triggering_rebuilds() {
+    let views = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(FocusTestApp {
+        init_focus: true,
+        views: Rc::clone(&views),
+    });
+    assert_eq!(tree.focus(), Some("focus.input"), "init 中的 focus 应生效");
+    assert_eq!(views.get(), 1);
+
+    host.cx.clear_focus();
+    host.idle(&mut tree);
+    assert_eq!(tree.focus(), None);
+    assert_eq!(views.get(), 1, "clear_focus 不得触发重建");
+
+    assert!(host.command(&mut tree, Command::app("focus.button", Json::obj())));
+    host.idle(&mut tree);
+    assert_eq!(
+        tree.focus(),
+        Some("focus.input"),
+        "update 中的 focus 应在 idle 末尾生效"
+    );
+    assert_eq!(views.get(), 2, "按钮消息本身应触发一次重建");
+
+    assert!(host.command(&mut tree, Command::app("clear.button", Json::obj())));
+    host.idle(&mut tree);
+    assert_eq!(tree.focus(), None, "update 中的 clear_focus 应生效");
+    assert_eq!(views.get(), 3);
+
+    host.cx.focus("focus.input");
+    host.cx.clear_focus();
+    host.idle(&mut tree);
+    assert_eq!(tree.focus(), None, "后写的 clear_focus 应覆盖 focus");
+    assert_eq!(views.get(), 3, "焦点请求不得触发重建");
+
+    host.cx.focus("focus.input");
+    host.idle(&mut tree);
+    assert_eq!(tree.focus(), Some("focus.input"));
+    assert_eq!(views.get(), 3, "已有 id 的焦点请求也不得触发重建");
+
+    host.cx.focus("missing.focus");
+    host.idle(&mut tree);
+    assert_eq!(
+        tree.focus(),
+        Some("focus.input"),
+        "不存在的 id 应 best-effort 失败且保留旧焦点"
+    );
+    assert_eq!(views.get(), 3);
+}
+
+enum ThemeTestMsg {
+    Switch,
+}
+
+struct ThemeTestApp {
+    views: Rc<Cell<usize>>,
+}
+
+impl App for ThemeTestApp {
+    type Msg = ThemeTestMsg;
+
+    fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>) {
+        match msg {
+            ThemeTestMsg::Switch => cx.set_theme(y901_ui::theme::Theme::DARK),
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.views.set(self.views.get() + 1);
+        button("switch theme", || ThemeTestMsg::Switch).id("theme.button")
+    }
+}
+
+#[test]
+fn theme_request_is_consumed_once_and_does_not_mark_dirty() {
+    let views = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(ThemeTestApp {
+        views: Rc::clone(&views),
+    });
+    assert_eq!(Host::take_theme_request(&mut host), None);
+
+    assert!(host.command(&mut tree, Command::app("theme.button", Json::obj())));
+    host.idle(&mut tree);
+    assert_eq!(
+        Host::take_theme_request(&mut host),
+        Some(y901_ui::theme::Theme::DARK)
+    );
+    assert_eq!(Host::take_theme_request(&mut host), None);
+    assert_eq!(views.get(), 2);
+
+    host.cx.set_theme(y901_ui::theme::LIGHT);
+    host.idle(&mut tree);
+    assert_eq!(views.get(), 2, "set_theme 不得触发重建");
+    assert_eq!(
+        Host::take_theme_request(&mut host),
+        Some(y901_ui::theme::LIGHT)
+    );
+    assert_eq!(Host::take_theme_request(&mut host), None);
+}
+
+#[derive(Debug, PartialEq)]
+enum SliderTestMsg {
+    Changed(f32),
+}
+
+#[test]
+fn slider_forwards_attrs_and_dispatches_strict_clamped_values() {
+    let flex = FlexItem::width(180.0);
+    let mut registry = CommandRegistry::<SliderTestMsg>::default();
+    let widget = slider(0.2, SliderTestMsg::Changed)
+        .id("volume")
+        .step(0.25)
+        .label("volume")
+        .disabled(true)
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.value, "0.20");
+    assert_eq!(semantics.value_step, Some(0.25));
+    assert_eq!(semantics.label, "volume");
+    assert!(semantics.disabled);
+
+    assert_eq!(
+        registry.dispatch(&Command::app("volume", Json::obj().set("value", 0.25))),
+        Some(SliderTestMsg::Changed(0.25))
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("volume", Json::obj().set("value", 1.5))),
+        Some(SliderTestMsg::Changed(1.0)),
+        "超界值必须 clamp 到 1"
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("volume", Json::obj().set("value", -0.5))),
+        Some(SliderTestMsg::Changed(0.0)),
+        "超界值必须 clamp 到 0"
+    );
+    for args in [
+        Json::obj().set("value", f64::NAN),
+        Json::obj().set("value", f64::INFINITY),
+        Json::obj().set("value", f64::NEG_INFINITY),
+        Json::obj().set("value", "0.5"),
+        Json::obj(),
+    ] {
+        assert_eq!(
+            registry.dispatch(&Command::app("volume", args)),
+            None,
+            "NaN、Infinity、非数字与缺失 value 必须被拒绝"
+        );
+    }
+}
+
+#[test]
+fn slider_keyboard_step_is_reflected_in_change_command() {
+    let mut registry = CommandRegistry::<SliderTestMsg>::default();
+    let root = slider(0.0, SliderTestMsg::Changed)
+        .id("volume")
+        .step(0.25)
+        .flex(FlexItem::fill())
+        .into_widget("app", None, &mut registry);
+    let mut tree = UiTree::new(root);
+    tree.layout(Size::new(200.0, 40.0), &Metrics);
+    assert!(tree.set_focus(Some("volume".to_string())).is_ok());
+
+    let event = UiEvent::Key {
+        key: y901_ui::Key::Right,
+        modifiers: Default::default(),
+    };
+    assert_eq!(tree.dispatch(&event), EventResult::Redraw);
+    let commands = tree.drain_commands();
+    assert_eq!(commands.len(), 1, "一次方向键输入应只发一条命令");
+    assert!(matches!(
+        &commands[0],
+        Command::App { name, args }
+            if name == "volume"
+                && args
+                    .get("value")
+                    .and_then(Json::as_f64)
+                    .is_some_and(|value| (value - 0.25).abs() < 1e-6)
+    ));
+    assert_eq!(
+        registry.dispatch(&commands[0]),
+        Some(SliderTestMsg::Changed(0.25)),
+        "step(0.25) 后方向键应产生 0.25"
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TreeTestMsg {
+    Selected(Vec<usize>),
+}
+
+fn tree_test_items() -> Vec<TreeItem> {
+    vec![TreeItem::branch(
+        "root",
+        vec![
+            TreeItem::leaf("first"),
+            TreeItem::branch("second", vec![TreeItem::leaf("nested")]),
+        ],
+    )]
+}
+
+#[test]
+fn tree_forwards_attrs_and_dispatches_strict_visible_paths() {
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<TreeTestMsg>::default();
+    let mut widget = tree(tree_test_items(), TreeTestMsg::Selected)
+        .id("files")
+        .selected_path(vec![0, 1])
+        .label("files")
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+    let tree_view = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<TreeView>())
+        .expect("widget should be TreeView");
+    assert_eq!(tree_view.visible_len(), 4);
+    assert_eq!(tree_view.selected(), Some(&vec![0, 1]));
+    assert_eq!(tree_view.semantics().label, "files");
+    assert_eq!(tree_view.flex(), flex);
+
+    assert_eq!(
+        registry.dispatch(&Command::app("files", Json::obj().set("path", vec![0, 1]),)),
+        Some(TreeTestMsg::Selected(vec![0, 1]))
+    );
+    for path in [
+        Json::Arr(vec![Json::Num(-1.0)]),
+        Json::Arr(vec![Json::Num(0.5)]),
+        Json::Arr(vec![Json::Str("0".to_string())]),
+        Json::Arr(vec![Json::Num(0.0), Json::Str("1".to_string())]),
+        Json::Num(0.0),
+    ] {
+        assert_eq!(
+            registry.dispatch(&Command::app("files", Json::obj().set("path", path))),
+            None,
+            "含负数、小数、非数字或非数组的 path 必须被拒绝"
+        );
+    }
+    assert_eq!(
+        registry.dispatch(&Command::app("files", Json::obj())),
+        None,
+        "缺失 path 必须被拒绝"
+    );
+}
+
+#[test]
+fn tree_invalid_initial_path_is_ignored_without_panicking() {
+    let mut registry = CommandRegistry::<TreeTestMsg>::default();
+    let mut widget = tree(tree_test_items(), TreeTestMsg::Selected)
+        .id("files")
+        .selected_path(vec![99])
+        .into_widget("app", None, &mut registry);
+    let tree_view = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<TreeView>())
+        .expect("widget should be TreeView");
+    assert_eq!(tree_view.selected(), None);
+    assert_eq!(tree_view.visible_len(), 4);
 }

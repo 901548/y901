@@ -66,7 +66,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use y901_ui::{Align, Axis, Command, Edges, Flex, FlexItem, Json, Justify, UiTree, Widget};
-use y901_widgets::{Button, Checkbox, ScrollView, TextArea, TextInput, TextLabel};
+use y901_widgets::{
+    Button, Checkbox, ComboBox, ProgressBar, ScrollView, Slider, Table, Tabs, TextArea, TextInput,
+    TextLabel, TreeView,
+};
 
 mod handle;
 
@@ -121,6 +124,8 @@ pub struct Cx<M> {
     dirty: bool,
     external: Arc<Mutex<ExternalState<M>>>,
     exit_requested: Arc<AtomicBool>,
+    focus_request: Option<Option<String>>,
+    theme_request: Option<y901_ui::theme::Theme>,
 }
 
 impl<M> Cx<M> {
@@ -130,6 +135,8 @@ impl<M> Cx<M> {
             dirty: false,
             external: Arc::new(Mutex::new(ExternalState::new())),
             exit_requested: Arc::new(AtomicBool::new(false)),
+            focus_request: None,
+            theme_request: None,
         }
     }
 
@@ -160,6 +167,32 @@ impl<M> Cx<M> {
         self.exit_requested.store(true, Ordering::SeqCst);
     }
 
+    /// 请求把键盘焦点移到指定有效 ID。
+    ///
+    /// 请求在本次 `Host::idle` 的消息处理与重建完成后应用；它本身不标记 dirty、
+    /// 不发送消息，也不唤醒 waker。同一轮内后一次 [`Cx::focus`] 或
+    /// [`Cx::clear_focus`] 会覆盖前一次请求。目标不存在、不可聚焦或被控件拒绝时，
+    /// 聚焦是 best-effort：失败会写入 stderr，不会 panic。
+    pub fn focus(&mut self, id: impl Into<String>) {
+        self.focus_request = Some(Some(id.into()));
+    }
+
+    /// 请求清除键盘焦点。
+    ///
+    /// 与 [`Cx::focus`] 共用一次性请求槽位，后写覆盖前写；同样不触发重建。
+    pub fn clear_focus(&mut self) {
+        self.focus_request = Some(None);
+    }
+
+    /// 请求运行时切换主题。
+    ///
+    /// 主题是复制值，只保留最近一次请求；运行时通过
+    /// [`y901_runtime::Host::take_theme_request`] 取走并清空后生效一次。
+    /// 本方法不标记 dirty，也不发送消息。
+    pub fn set_theme(&mut self, theme: y901_ui::theme::Theme) {
+        self.theme_request = Some(theme);
+    }
+
     /// 投递一条消息并请求重建界面。
     ///
     /// 消息不会在当前的 `update` 调用里重入；它进入队列，由下一轮
@@ -188,6 +221,14 @@ impl<M> Cx<M> {
 
     fn take_exit_request(&self) -> bool {
         self.exit_requested.swap(false, Ordering::SeqCst)
+    }
+
+    fn take_focus_request(&mut self) -> Option<Option<String>> {
+        self.focus_request.take()
+    }
+
+    fn take_theme_request(&mut self) -> Option<y901_ui::theme::Theme> {
+        self.theme_request.take()
     }
 
     fn take_external_batch(&self) -> handle::ExternalBatch<M> {
@@ -245,8 +286,8 @@ impl<M: 'static> Element<M> {
     /// 设置控件在父容器中的 flex 参数。
     ///
     /// 该属性应用于 `TextLabel`、`Button`、`TextInput`、`text_area`、
-    /// `checkbox`、`scroll` 与 `row` / `column`。`custom` 控件忽略该属性，
-    /// factory 应在自己的控件上设置。
+    /// `checkbox`、`progress`、`slider`、`select`、`tabs`、`tree`、`table`、`scroll` 与
+    /// `row` / `column`。`custom` 控件忽略该属性，factory 应在自己的控件上设置。
     pub fn flex(mut self, item: FlexItem) -> Self {
         self.flex = Some(item);
         self
@@ -277,6 +318,60 @@ impl<M: 'static> Element<M> {
         if size.is_finite() && size > 0.0 {
             self.attrs.font_size = Some(size);
         }
+        self
+    }
+
+    /// 设置进度条是否显示百分比文字。
+    ///
+    /// 仅应用于 `progress`；其他元素忽略。
+    pub fn show_text(mut self, show: bool) -> Self {
+        self.attrs.show_text = show;
+        self
+    }
+
+    /// 设置滑块的键盘/滚轮步进比例。
+    ///
+    /// 仅应用于 `slider`；非有限、非正数等非法值由 [`Slider::step`] 自行忽略，
+    /// 无需调用方预校验。其他元素忽略。
+    pub fn step(mut self, step: f32) -> Self {
+        self.attrs.step = Some(step);
+        self
+    }
+
+    /// 设置树的初始选中路径。
+    ///
+    /// 仅应用于 `tree`；路径是从根开始的子索引序列。构建后转调
+    /// [`TreeView::select_path`]，路径必须当前可见；无效路径由控件忽略。其他元素忽略。
+    pub fn selected_path(mut self, path: Vec<usize>) -> Self {
+        self.attrs.selected_path = Some(path);
+        self
+    }
+
+    /// 设置表格初始选中行（数据下标）。
+    ///
+    /// 仅应用于 `table`；在设置列与行之后转调 [`Table::selected`]。越界行会被
+    /// 控件过滤为无选择。其他元素忽略。
+    pub fn selected(mut self, index: Option<usize>) -> Self {
+        self.attrs.selected = index;
+        self
+    }
+
+    /// 设置表格是否启用多选。
+    ///
+    /// 仅应用于 `table`；其他元素忽略。
+    pub fn multi_select(mut self, enabled: bool) -> Self {
+        self.attrs.multi_select = enabled;
+        self
+    }
+
+    /// 设置表格受控的完整选择集合（数据下标）。
+    ///
+    /// 仅应用于 `table`；与 [`Element::selected`] 的活动行配合使用。构建时在
+    /// `.selected(...)` 与 `.multi_select(...)` 之后调用 [`Table::select_many`]。
+    /// 活动行在集合内时会被保留；活动行不在集合内时，控件会改选集合中显示顺序
+    /// 最靠前的成员。未调用本方法时，多选集合不会跨整树重建保留。
+    pub fn selected_rows(mut self, rows: Vec<usize>) -> Self {
+        self.attrs.selected_rows = Some(rows);
         self
     }
 
@@ -327,7 +422,8 @@ impl<M: 'static> Element<M> {
 
     /// 设置禁用状态。
     ///
-    /// 应用于 `Button`、`TextInput`、`text_area` 与 `Checkbox`；其他元素忽略。
+    /// 应用于 `Button`、`TextInput`、`text_area`、`Checkbox`、`slider`、
+    /// `select` 与 `tabs`；其他元素忽略。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.attrs.disabled = disabled;
         self
@@ -335,7 +431,8 @@ impl<M: 'static> Element<M> {
 
     /// 设置输入框的无障碍标签。
     ///
-    /// 应用于 `text_input`、`text_area` 与 `scroll`；其他元素忽略。
+    /// 应用于 `text_input`、`text_area`、`progress`、`slider`、`select`、`tabs`、
+    /// `tree`、`table` 与 `scroll`；其他元素忽略。
     pub fn label(mut self, label: &str) -> Self {
         self.attrs.label = Some(label.to_string());
         self
@@ -502,6 +599,142 @@ impl<M: 'static> Element<M> {
                 }
                 Box::new(widget)
             }
+            ElementKind::Progress { value } => {
+                let mut widget = ProgressBar::new(&id, value).show_text(attrs.show_text);
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Slider { value, on_change } => {
+                registry.register(id.clone(), move |args| {
+                    let value = parse_json_unit_interval(args.get("value")?)?;
+                    Some(on_change(value))
+                });
+                let mut widget =
+                    Slider::new(&id, value).change_command(Command::app(id.clone(), Json::obj()));
+                if let Some(step) = attrs.step {
+                    widget = widget.step(step);
+                }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Select {
+                items,
+                selected,
+                on_change,
+            } => {
+                registry.register(id.clone(), move |args| {
+                    let index = parse_json_index(args.get("index")?)?;
+                    Some(on_change(index))
+                });
+                let mut widget = ComboBox::new(&id, items)
+                    .selected(selected)
+                    .change_command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Tabs {
+                items,
+                selected,
+                on_change,
+            } => {
+                registry.register(id.clone(), move |args| {
+                    let index = parse_json_index(args.get("index")?)?;
+                    Some(on_change(index))
+                });
+                let mut widget = Tabs::new(&id, items, Box::new(|_, _, _, _| {}));
+                let selected = selected.min(widget.len().saturating_sub(1));
+                widget.selection().set(selected);
+                widget = widget
+                    .content_height(0.0)
+                    .change_command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Table {
+                columns,
+                rows,
+                on_select,
+            } => {
+                registry.register(id.clone(), move |args| {
+                    let row = parse_json_index(args.get("row")?)?;
+                    let rows = args
+                        .get("rows")
+                        .and_then(parse_json_usize_array)
+                        .unwrap_or_else(|| vec![row]);
+                    Some(on_select(TableSelection { row, rows }))
+                });
+                let mut widget = Table::new(&id);
+                for column in columns {
+                    widget = widget.column(column);
+                }
+                for row in rows {
+                    widget = widget.row(row);
+                }
+                if let Some(selected) = attrs.selected {
+                    widget = widget.selected(Some(selected));
+                }
+                if attrs.multi_select {
+                    widget = widget.multi_select(true);
+                }
+                if let Some(selected_rows) = attrs.selected_rows {
+                    let _ = widget.select_many(selected_rows);
+                }
+                widget = widget.command(Command::app(id.clone(), Json::obj()));
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Tree { items, on_select } => {
+                registry.register(id.clone(), move |args| {
+                    let path = parse_json_usize_array(args.get("path")?)?;
+                    Some(on_select(path))
+                });
+                let mut widget =
+                    TreeView::new(&id, items).select_command(Command::app(id.clone(), Json::obj()));
+                if let Some(path) = attrs.selected_path {
+                    let _ = widget.select_path(&path);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
             ElementKind::Flex { axis, children } => {
                 let mut widget = match axis {
                     Axis::Horizontal => Flex::row(&id),
@@ -647,6 +880,147 @@ pub fn checkbox<M>(
     }
 }
 
+/// 只读进度条。
+///
+/// `value` 交给 [`ProgressBar`] clamp 到 `0..=1`；支持 [`Element::show_text`]、
+/// [`Element::label`] 与 [`Element::flex`]。
+pub fn progress<M>(value: f32) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Progress { value },
+    }
+}
+
+/// 水平滑块。
+///
+/// `value` 是 `0..=1` 的比例；控件会 clamp 并忽略 NaN/Infinity。用户输入后发送
+/// `Command::App { args: {"value": f32} }`，注册表校验有限数值、转 `f32` 并再次
+/// clamp 后调用 `on_change`。支持 [`Element::step`]、[`Element::label`]、
+/// [`Element::disabled`] 与 [`Element::flex`]。
+pub fn slider<M>(value: f32, on_change: impl Fn(f32) -> M + 'static) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Slider {
+            value,
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 下拉选择框。
+///
+/// 用户选择后，控件发送 `Command::App { args: {"index": usize} }`；注册表严格校验
+/// 下标后调用 `on_change`。支持 [`Element::label`]、[`Element::disabled`] 与
+/// [`Element::flex`]。
+pub fn select<M>(
+    items: Vec<String>,
+    selected: Option<usize>,
+    on_change: impl Fn(usize) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Select {
+            items,
+            selected,
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 仅标签栏的页签控件。
+///
+/// 应用层 v1 不承载页面内容：控件内容区高度固定为 0，应用根据 `selected` 自己
+/// 渲染当前页。切换时命令参数为 `{"index": usize}`，注册表校验后调用
+/// `on_change`。支持 [`Element::label`]、[`Element::disabled`] 与
+/// [`Element::flex`]。
+pub fn tabs<M>(
+    items: Vec<String>,
+    selected: usize,
+    on_change: impl Fn(usize) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Tabs {
+            items,
+            selected,
+            on_change: Box::new(on_change),
+        },
+    }
+}
+
+/// 表格行选择事件。
+///
+/// 字段均为数据行下标，不是排序或过滤后的显示位置。`row` 是活动行，`rows` 是
+/// 完整选择集合；旧控件载荷没有 `rows` 时，应用层回退为 `vec![row]`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSelection {
+    /// 当前活动行（数据下标）。
+    pub row: usize,
+    /// 完整选择集合（数据下标，保持命令载荷顺序）。
+    pub rows: Vec<usize>,
+}
+
+/// 数据表格。
+///
+/// 构建顺序固定为列、行、活动行、多选开关、受控选择集合、命令：
+/// `Table::selected` 需要先有行才能过滤越界下标。选择命令参数包含
+/// `{"row": usize, "rows": [usize, ...]}`；`rows` 缺失或非法时回退为 `vec![row]`。
+/// 支持 [`Element::selected`]、[`Element::multi_select`]、
+/// [`Element::selected_rows`]、[`Element::label`] 与 [`Element::flex`]。
+pub fn table<M>(
+    columns: Vec<y901_widgets::TableColumn>,
+    rows: Vec<Vec<String>>,
+    on_select: impl Fn(TableSelection) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Table {
+            columns,
+            rows,
+            on_select: Box::new(on_select),
+        },
+    }
+}
+
+/// 层级树视图。
+///
+/// `items` 是根节点列表；用户交互选中后发送
+/// `Command::App { args: {"path": [usize, ...]} }`。`path` 是从根节点开始的子索引
+/// 序列，注册表逐项校验有限、非负整数后调用 `on_select`。支持
+/// [`Element::selected_path`]、[`Element::label`] 与 [`Element::flex`]。
+///
+/// v1 不提供懒加载；初始路径必须当前可见，否则 `select_path` 会忽略且不 panic。
+pub fn tree<M>(
+    items: Vec<y901_widgets::TreeItem>,
+    on_select: impl Fn(Vec<usize>) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Tree {
+            items,
+            on_select: Box::new(on_select),
+        },
+    }
+}
+
 /// 水平排列子元素。
 pub fn row<M>(children: Vec<Element<M>>) -> Element<M> {
     Element {
@@ -727,7 +1101,8 @@ impl<A: App> AppHost<A> {
         };
         host.drain_init_messages();
         let _ = host.cx.take_dirty();
-        let tree = host.build_tree();
+        let mut tree = host.build_tree();
+        host.apply_pending_focus(&mut tree);
         (host, tree)
     }
 
@@ -786,6 +1161,18 @@ impl<A: App> AppHost<A> {
         if batch.backlog {
             self.cx.wake_external();
         }
+
+        self.apply_pending_focus(tree);
+    }
+
+    fn apply_pending_focus(&mut self, tree: &mut UiTree) {
+        let Some(target) = self.cx.take_focus_request() else {
+            return;
+        };
+        if let Err(error) = tree.set_focus(target.clone()) {
+            let target = target.as_deref().unwrap_or("<clear>");
+            eprintln!("[y901::app] 应用焦点 {target:?} 失败：{error}");
+        }
     }
 
     fn assert_unique_ids(tree: &UiTree) {
@@ -822,6 +1209,10 @@ impl<A: App> y901_runtime::Host for AppHost<A> {
 
     fn take_exit_request(&mut self) -> bool {
         self.cx.take_exit_request()
+    }
+
+    fn take_theme_request(&mut self) -> Option<y901_ui::theme::Theme> {
+        self.cx.take_theme_request()
     }
 
     fn on_session_end(&mut self, _tree: &mut UiTree, _info: y901_runtime::SessionEndInfo) {
@@ -887,6 +1278,12 @@ struct Attributes {
     disabled: bool,
     label: Option<String>,
     password: bool,
+    show_text: bool,
+    step: Option<f32>,
+    selected: Option<usize>,
+    selected_rows: Option<Vec<usize>>,
+    selected_path: Option<Vec<usize>>,
+    multi_select: bool,
     padding: Option<Edges>,
     background: Option<y901_ui::Color>,
     text_color: Option<y901_ui::Color>,
@@ -916,6 +1313,32 @@ enum ElementKind<M> {
         checked: bool,
         on_change: Box<dyn Fn(bool) -> M>,
     },
+    Progress {
+        value: f32,
+    },
+    Slider {
+        value: f32,
+        on_change: Box<dyn Fn(f32) -> M>,
+    },
+    Select {
+        items: Vec<String>,
+        selected: Option<usize>,
+        on_change: Box<dyn Fn(usize) -> M>,
+    },
+    Tabs {
+        items: Vec<String>,
+        selected: usize,
+        on_change: Box<dyn Fn(usize) -> M>,
+    },
+    Table {
+        columns: Vec<y901_widgets::TableColumn>,
+        rows: Vec<Vec<String>>,
+        on_select: Box<dyn Fn(TableSelection) -> M>,
+    },
+    Tree {
+        items: Vec<y901_widgets::TreeItem>,
+        on_select: Box<dyn Fn(Vec<usize>) -> M>,
+    },
     Flex {
         axis: Axis,
         children: Vec<Element<M>>,
@@ -932,6 +1355,30 @@ enum ElementKind<M> {
 type CustomFactory = Box<dyn Fn(&str) -> Box<dyn Widget>>;
 type CustomCommandHandler<M> = Box<dyn Fn(&str, &Json) -> Option<M>>;
 type CommandHandler<M> = Box<dyn Fn(&Json) -> Option<M>>;
+
+fn parse_json_index(value: &Json) -> Option<usize> {
+    let value = value.as_f64()?;
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > usize::MAX as f64 {
+        return None;
+    }
+    Some(value as usize)
+}
+
+fn parse_json_usize_array(value: &Json) -> Option<Vec<usize>> {
+    let Json::Arr(items) = value else {
+        return None;
+    };
+    items.iter().map(parse_json_index).collect()
+}
+
+fn parse_json_unit_interval(value: &Json) -> Option<f32> {
+    let value = value.as_f64().filter(|value| value.is_finite())?;
+    let value = value as f32;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.clamp(0.0, 1.0))
+}
 
 struct CommandRegistry<M> {
     handlers: HashMap<String, CommandHandler<M>>,

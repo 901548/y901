@@ -20,7 +20,8 @@
 
 当前 v1 支持的基础元素是 `text`、`button`、`text_input`、`text_area`、
 `checkbox`、`row`、`column`、`scroll`、`spacer`、`Element::custom` 与
-`Element::custom_with_commands`。公开入口主要有 `App`、`Cx`、`CxHandle`、
+`Element::custom_with_commands`。v1.3 实验 API 另提供 `progress`、`slider`、
+`select`、`tabs`、`tree` 与 `table`。公开入口主要有 `App`、`Cx`、`CxHandle`、
 `Element`、`AppHost`、`run_app` 与 `run_app_many`。
 
 ## 最小计数器
@@ -91,9 +92,11 @@ Widget event
 
 关键点：
 
-- 内置按钮、单行/多行输入框和复选框把交互转换成 `Command::App`。按钮和可编辑控件
-  的命令名就是其有效 ID；可编辑控件的变更命令参数包含 `text`，复选框变更参数是
-  布尔值。
+- 内置按钮、单行/多行输入框、复选框、滑块、下拉框、标签栏、树与表格把交互转换成
+  `Command::App`。按钮和可编辑控件等使用有效 ID 作为命令名；可编辑控件的变更
+  命令参数包含 `text`，复选框参数是布尔值，滑块参数包含 `value`，下拉框与标签栏
+  参数包含 `index`，树参数包含 `path`，表格参数包含 `row` 与可选的 `rows`
+  选择集合。
 - `AppHost::command` 通过命令注册表把 `Command::App` 转成应用消息。没有匹配
   处理器时返回 `false`。
 - `Cx::send` 不会在当前 `update` 调用里递归执行下一条消息；消息进入队列，由下一轮
@@ -111,6 +114,9 @@ Widget event
 | `Cx::send(msg)` | 是 | 是 | 常规消息入口；入队并立即标记需要重建 |
 | `Cx::send_without_redraw(msg)` | 是 | 否 | 明确不影响界面的日志、统计等消息 |
 | `Cx::request_exit()` | 否 | 否 | 请求关闭当前窗口；不唤醒 waker，仍走关闭审批 |
+| `Cx::focus(id)` | 否 | 否 | 在本轮消息与重建完成后请求键盘焦点；后写覆盖前写 |
+| `Cx::clear_focus()` | 否 | 否 | 在本轮消息与重建完成后清除焦点；与 `focus` 共用一次性槽位 |
+| `Cx::set_theme(theme)` | 否 | 否 | 保存一次性主题请求，由运行时的 `Host::take_theme_request` 取走 |
 
 dirty 是批处理语义：如果同一批消息中任意一条调用了 `send` 或
 `request_redraw`，整批处理完后仍会重建。`send_without_redraw` 只是不**单独**触发
@@ -274,6 +280,260 @@ where
 - wasm32 只有单个 page/canvas：`run_app_many` 直接返回
   `Err("run_app_many: Web 后端只支持单 canvas")`，不会调用多窗口运行时入口。
 
+## v1.3 实验性控件与焦点/主题
+
+> 状态：`v1.3 / experimental`。`progress`、`slider`、`select`、`tabs`、`tree`、
+> `table` 以及 `Cx::focus` / `Cx::clear_focus` / `Cx::set_theme` 是当前 `main`
+> 源码中的实验 API，不属于已发布的 `0.14.0`；签名与语义仍可能调整。
+
+这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
+交互命令名就是最终有效 ID。
+
+### Progress
+
+```rust
+use y901::app::progress;
+use y901::ui::FlexItem;
+
+progress(self.download_progress)
+    .id("download.progress")
+    .show_text(true)
+    .label("下载进度")
+    .flex(FlexItem::fill())
+```
+
+- `value` 交给 `ProgressBar` clamp 到 `0..=1`，越界不会 panic 或外溢。
+- `.show_text(bool)` 控制轨道中间是否绘制百分比文字。
+- `.label(&str)` 提供无障碍名称，`.flex(FlexItem)` 参与父容器布局。
+
+### Slider
+
+```rust
+use y901::app::slider;
+
+slider(self.volume, Msg::VolumeChanged)
+    .id("volume")
+    .step(0.05)
+    .label("音量")
+    .flex(FlexItem::fill())
+```
+
+`update` 保存新的 `0..=1` 比例：
+
+```rust
+Msg::VolumeChanged(value) => self.volume = value,
+```
+
+- `value` 是 `0..=1` 的比例，不是任意业务范围；控件会 clamp，NaN/Infinity 退回归一
+  后的安全值。需要业务量程时由应用自行换算。
+- `.step(f32)` 设置方向键与滚轮步进，默认 `0.01`；非法值由 `Slider::step` 忽略。
+- 只有用户输入会发送 `Command::App { args: {"value": f32} }`；程序侧改值不发命令。
+  应用层要求该字段为有限数值，转 `f32` 后再 clamp 到 `0..=1`；NaN、Infinity、
+  非数字或缺失参数返回 `None`。
+- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
+
+### Select（ComboBox）
+
+```rust
+use y901::app::select;
+
+select(
+    vec!["低".to_string(), "中".to_string(), "高".to_string()],
+    Some(self.priority),
+    Msg::PriorityChanged,
+)
+.id("priority")
+.label("优先级")
+.flex(FlexItem::width(180.0))
+```
+
+`update` 保存新的下标：
+
+```rust
+Msg::PriorityChanged(index) => self.priority = index,
+```
+
+- `selected: Option<usize>` 是初始选中项；越界值由控件过滤为未选中。
+- 用户切换后，控件发送 `Command::App { args: {"index": usize} }`。
+- 应用层只接受有限、非负且没有小数部分的数值；负数、小数、`NaN`、字符串或缺失
+  参数均返回 `None`，不会产生消息。
+- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
+
+### Tabs（header-only）
+
+```rust
+use y901::app::tabs;
+
+tabs(
+    vec!["概览".to_string(), "详情".to_string(), "日志".to_string()],
+    self.current_tab,
+    Msg::TabChanged,
+)
+.id("workspace.tabs")
+.label("工作区视图")
+```
+
+**应用层 v1 的 `tabs` 只提供标签栏，不是多页容器。** 内容区高度被设为 `0.0`；
+应用必须在 `update` 保存 `selected`，并在 `view` 中根据 `self.current_tab`
+自行渲染当前页内容：
+
+```rust
+Msg::TabChanged(index) => self.current_tab = index,
+
+// 在 view 的 column / row 中，紧挨标签栏追加应用自己的页面内容。
+match self.current_tab {
+    0 => overview_view(),
+    1 => detail_view(),
+    _ => log_view(),
+}
+```
+
+- `selected: usize` 是初始页；越界时控件停在有效范围内。
+- 切换命令参数为 `{"index": usize}`，应用层使用与 `select` 相同的严格校验。
+- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
+- 标签栏应保持 Auto 高度（约 32px）；不要把 `FlexItem::fill()` 用在 tabs 上，
+  应用页面内容应放在紧邻的独立 flex 容器里。
+- 不要把它描述成自动切换/销毁页面子树的多页容器；页面生命周期完全由应用控制。
+
+### Table
+
+```rust
+use y901::app::{table, TableSelection};
+use y901::widgets::TableColumn;
+
+enum Msg {
+    TableSelection(TableSelection),
+}
+
+struct TasksState {
+    rows: Vec<Vec<String>>,
+    active_row: Option<usize>,
+    selected_rows: Vec<usize>,
+}
+
+table(
+    vec![
+        TableColumn::flex("名称"),
+        TableColumn::fixed("状态", 80.0),
+    ],
+    self.rows.clone(),
+    Msg::TableSelection,
+)
+.id("tasks")
+.selected(self.active_row)
+.selected_rows(self.selected_rows.clone())
+.multi_select(true)
+.label("任务表")
+.flex(FlexItem::fill())
+```
+
+回调同时拿到活动行与完整选择集合：
+
+```rust
+Msg::TableSelection(selection) => {
+    self.active_row = Some(selection.row);
+    self.selected_rows = selection.rows;
+}
+```
+
+- `TableSelection { row, rows }` 的下标都是原数据行下标，不是排序/过滤后的显示
+  位置。`row` 是活动行，`rows` 是完整集合，保持命令载荷顺序。
+- 单选时不设置 `.multi_select(...)` 或传 `false`；此时 `rows` 通常只包含活动行。
+- 多选时传 `.multi_select(true)`，应用应以 `rows` 为完整选择，以 `row` 为当前
+  活动行。
+- `.selected(Option<usize>)` 设置初始活动行。应用层先添加列与行，再调用
+  `Table::selected`，因此越界行会被控件过滤，不会保留悬空选择。
+- `.selected_rows(Vec<usize>)` 设置**受控的完整选择集合**，与
+  `.selected(Option<usize>)` 的活动行配合使用。构建时应用层在
+  `.selected(...)` 与 `.multi_select(...)` 之后调用 `Table::select_many`：
+  活动行在集合内时会被保留；活动行不在集合内时，控件会改选集合中显示顺序最靠前
+  的成员。
+- 受控多选应同时传递活动行与完整集合。若不传 `.selected_rows(...)`，整树重建后
+  只会恢复活动行，多选集合会丢失。集合中任一行越界或当前不可见时，控件会拒绝
+  整次回填并保留活动行。
+- 控件命令参数为 `{"row": usize, "rows": [usize, ...]}`。若 `rows` 缺失或含任一
+  非法值，应用层回退为 `vec![row]`；若 `row` 缺失或非法，整条命令返回 `None`。
+  这个兼容回退允许旧控件只发送 `row`。
+- 支持 `.label(...)` 与 `.flex(...)`。
+
+### Tree（TreeView）
+
+```rust
+use y901::app::tree;
+use y901::widgets::TreeItem;
+
+tree(
+    vec![TreeItem::branch(
+        "src",
+        vec![
+            TreeItem::leaf("main.rs"),
+            TreeItem::branch("app", vec![TreeItem::leaf("mod.rs")]),
+        ],
+    )],
+    Msg::TreeSelected,
+)
+.id("files")
+.selected_path(self.selected_tree_path.clone())
+.label("文件树")
+.flex(FlexItem::fill())
+```
+
+`update` 保存新的路径：
+
+```rust
+Msg::TreeSelected(path) => self.selected_tree_path = path,
+```
+
+- `path` 是**从根开始**的子索引序列，不是扁平可见行下标。例如 `[0, 1]` 表示第一个
+  根节点的第二个子节点；折叠父节点后路径仍稳定。
+- 用户交互发送 `Command::App { args: {"path": [usize, ...]} }`。应用层要求 `path`
+  是数组，且每一项都是有限、非负、整数；缺失、非数组或任一非法项返回 `None`。
+- `.selected_path(Vec<usize>)` 设置初始选中路径。应用层构建树后调用
+  `TreeView::select_path`；路径必须当前可见（祖先都已展开），无效路径由控件忽略且
+  不 panic，也不会发命令。
+- v1 **没有懒加载**：所有节点一次性通过 `items` 提供，展开状态也随 `TreeItem`
+  重建。不要把它描述成按需请求子节点的虚拟树。
+- 支持 `.label(...)` 与 `.flex(...)`。
+
+### 焦点控制
+
+```rust
+fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+    match msg {
+        Msg::EditRequested => cx.focus("editor"),
+        Msg::CloseEditor => cx.clear_focus(),
+    }
+}
+```
+
+- 请求在下一次 `Host::idle` 的消息处理与可能发生的重建之后应用；`AppHost::new`
+  也会在首棵树构建后应用 `App::init` 中的请求。
+- `focus` / `clear_focus` 共用一次性槽位，后写覆盖前写；它们不标记 dirty、
+  不触发重建、不发送命令，也不唤醒 waker。
+- 聚焦是 **best-effort**：目标不存在、不可聚焦或被控件否决时不会 panic；失败会
+  写入 stderr，日志包含目标 id 与错误，并保留原焦点。
+- 如果要聚焦的控件只会在某次重建后出现，应在同一轮修改状态并调用 `focus`，
+  让焦点在重建完成后应用。
+
+### 主题控制
+
+```rust
+use y901::ui::theme::Theme;
+
+fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+    match msg {
+        Msg::UseDarkTheme => cx.set_theme(Theme::DARK),
+        Msg::UseLightTheme => cx.set_theme(y901::ui::theme::LIGHT),
+    }
+}
+```
+
+- `Theme` 是 `Copy`；`Cx` 只保存最近一次请求，后写覆盖先写。
+- `AppHost` 实现 `Host::take_theme_request`：第一次取走返回 `Some(theme)` 并清空，
+  第二次返回 `None`。运行时应用主题后会全量失效；应用层不把主题请求标记为 dirty。
+- 若同一条消息还改变了需要重新生成 view 的业务状态，请另外使用 `send` 或
+  `request_redraw`；`set_theme` 本身只表达主题意图。
+
 ## 受控输入与状态迁移
 
 `text_input(value, on_change)` 与 `text_area(value, on_change)` 分别是受控单行与
@@ -345,6 +605,12 @@ scroll(column(rows).gap(4.0))
 | `button` | `.disabled(bool)`、`.flex(FlexItem)` |
 | `text_input` / `text_area` | `.label(&str)`、`.password(bool)`、`.disabled(bool)`、`.padding(Edges)`、`.flex(FlexItem)` |
 | `checkbox` | `.disabled(bool)`、`.flex(FlexItem)` |
+| `progress` | `.show_text(bool)`、`.label(&str)`、`.flex(FlexItem)` |
+| `slider` | `.step(f32)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `select` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `tabs` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `tree` | `.selected_path(Vec<usize>)`、`.label(&str)`、`.flex(FlexItem)` |
+| `table` | `.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
 | `scroll` | `.label(&str)`、`.stick_to_bottom(bool)`、`.flex(FlexItem)` |
 | `custom` | 不转发样式；factory 返回的控件自行设置 |
 
@@ -353,7 +619,9 @@ scroll(column(rows).gap(4.0))
 - `.font_size(...)` 使用逻辑像素；非有限或非正数的值被忽略。连续设置时，无效值不会
   覆盖此前已经设置的有效字号。
 - `.padding(...)` 应用于 `row` / `column`、`text_input` 与 `text_area`。
-- `checkbox` 的 `.flex(...)` 会转发到 `Checkbox`，可参与父容器布局。
+- `checkbox`、`progress`、`slider`、`select`、`tabs`、`tree` 与 `table` 的
+  `.flex(...)` 会参与父容器布局。Slider 直接接收 `flex_item`，没有额外的应用层
+  包装节点。
 - `custom` 是唯一不自动转发 `.flex(...)` 的元素；自定义 factory 必须在返回的控件上
   自行设置 flex（若控件支持）。
 
@@ -397,8 +665,9 @@ column(
 - factory 仍必须返回使用有效 ID 的控件。
 
 flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_input`、
-`text_area`、`checkbox`、`scroll` 以及 `row` / `column`。`custom` 不会由应用层
-自动套用 `.flex`；自定义 factory 需要在返回的控件上自行设置 flex（若该控件支持）。
+`text_area`、`checkbox`、`progress`、`slider`、`select`、`tabs`、`tree`、`table`、
+`scroll` 以及 `row` / `column`。`custom` 不会由应用层自动套用 `.flex`；自定义
+factory 需要在返回的控件上自行设置 flex（若该控件支持）。
 
 ## v1 限制
 
@@ -410,6 +679,17 @@ flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_
   协调；wasm 仍是单 canvas，后台任务应使用异步任务而非线程。
 - `custom` 的 `Element::flex(...)` 不生效，必须由 factory 自行设置。
 - 样式没有继承或主题级联；v1 只支持上表列出的显式属性，其余属性会被忽略。
+- 应用层 `slider` 的取值范围固定为 `0..=1`；业务量程换算由应用负责。
+- 应用层 `tabs` 是 header-only：内容区高度固定为 0，页面内容必须由应用根据
+  `selected` 自行渲染，不能把它当作自动管理页面子树的容器。
+- 应用层 `tree` 的 path 是从根开始的子索引序列，不是扁平行号；初始选中路径必须
+  当前可见，且 v1 不提供懒加载。
+- 表格 `TableSelection` 使用原数据行下标；排序或过滤后不要把它误当作显示位置。
+- 表格受控多选必须同时回填 `.selected(...)` 与 `.selected_rows(...)`；不提供
+  `selected_rows` 时，整树重建后只会保留活动行。若活动行不在集合内，控件会选中
+  集合中显示顺序最靠前的成员。
+- 焦点请求是 best-effort，目标不存在/不可聚焦/被拒绝时只写 stderr 并保留原焦点。
+- 主题请求只消费一次且不标记 dirty；运行时负责应用主题并全量失效。
 - `scroll` 不是虚拟列表；应用需要限制日志/列表长度，避免整树重建和布局成本无限增长。
 - 动态列表若缺少稳定 key，重排后状态会串行。
 - `App::init` 阶段的自触发消息最多处理 64 轮，超过后 panic。
@@ -438,6 +718,12 @@ pwsh -NoProfile -File scripts/check-doc-links.ps1
 - 应用显式改写输入值后，新值优先，旧编辑状态不串入。
 - 密码模式切换时，编辑状态不跨模式迁移。
 - 动态列表重排后，带 key 的项保留各自状态。
+- 进度条的越界值被 clamp，`show_text` 能显示/隐藏百分比。
+- 滑块只发用户输入命令，`0..=1` 越界值被 clamp，自定义 step 能驱动键盘变化。
+- 树的合法 visible path 能初始化选中，非法 path 被拒绝且无效初始路径不 panic。
+- 下拉框与标签栏的非法 `index` 被拒绝，表格非法 `row` 被拒绝且缺失 `rows` 回退。
+- `init` / `update` 中的焦点请求在正确时机生效，缺失目标不会 panic。
+- 主题请求第一次取走为 `Some`、第二次为 `None`。
 - 重复 ID、重复命令注册与重复自定义 fallback 均 fail fast。
 
 源码实现见 `crates/y901/src/app/mod.rs`，行为用例见
