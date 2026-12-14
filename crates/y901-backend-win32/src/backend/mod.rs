@@ -1,7 +1,8 @@
 //! D3D11 后端：`y901_ui::RenderCtx` + `TextMetrics` 的唯一实现。
 //!
 //! 这一层是框架与 GPU 之间唯一的桥：
-//! - `fill_rect` / `draw_text` → 追加到实例数组（同一帧只有一次 DrawInstanced）
+//! - `fill_rect` / `draw_text` → 追加到实例数组（每帧上传一次；按纹理批次提交
+//!   `DrawInstanced`，多脏区不会重复提交整段实例流）
 //! - DirectWrite 字形 → 图集纹理，增量上传
 //!
 //! 框架和组件都看不到 D3D11 类型，只看到 `RenderCtx`。
@@ -1127,8 +1128,18 @@ impl D3dBackend {
     ///
     /// 输入：`rect = (left, top, right, bottom)` 像素坐标；`None` 表示整窗重绘。
     /// 副作用：下一帧只清/画这块区域（scissor）。脏区为空时调用方应传 `None`。
+    ///
+    /// 安全默认：局部帧逐脏区 scissor 提交，不要求实例预裁剪。
     pub fn set_dirty_bounds(&mut self, rects: Option<Vec<(i32, i32, i32, i32)>>) {
         self.gfx.set_dirty_bounds(rects);
+    }
+
+    /// 设置局部帧脏区，并声明实例流已按脏区预裁剪。
+    ///
+    /// 只有 `UiTree::render` 这类确实为每块脏区 `push_clip` 的调用方才可用；
+    /// 后端会清各脏区后合并为一次实例流提交。未预裁剪的实例会画到脏区外。
+    pub fn set_dirty_bounds_preclipped(&mut self, rects: Option<Vec<(i32, i32, i32, i32)>>) {
+        self.gfx.set_dirty_bounds_preclipped(rects);
     }
 
     /// 提交一帧。返回是否需要继续重绘。
@@ -1647,13 +1658,17 @@ impl D3dBackend {
             ..Default::default()
         });
         if bold {
-            self.push_instance(Instance {
-                pos: [quad.pos.x + 1.0, quad.pos.y],
-                size: quad.size,
-                uv_rect: quad.uv,
-                color: rgba,
-                ..Default::default()
-            });
+            // 粗体第二遍也必须重新裁剪：用已裁剪 quad 的 x+1 会越过脏区右边界。
+            let bold_pos = Pos::new(pos.x + 1.0, pos.y);
+            if let Some(bold_quad) = clip_quad(bold_pos, size, uv, clip) {
+                self.push_instance(Instance {
+                    pos: [bold_quad.pos.x, bold_quad.pos.y],
+                    size: bold_quad.size,
+                    uv_rect: bold_quad.uv,
+                    color: rgba,
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -1720,13 +1735,17 @@ impl D3dBackend {
             ..Default::default()
         });
         if bold {
-            self.push_instance(Instance {
-                pos: [quad.pos.x + 1.0, quad.pos.y],
-                size: quad.size,
-                uv_rect: quad.uv,
-                color: rgba,
-                ..Default::default()
-            });
+            // 与 shaped 路径同一契约：粗体第二遍也必须落在脏区内。
+            let bold_pos = Pos::new(pos.x + 1.0, pos.y);
+            if let Some(bold_quad) = clip_quad(bold_pos, size, uv, clip) {
+                self.push_instance(Instance {
+                    pos: [bold_quad.pos.x, bold_quad.pos.y],
+                    size: bold_quad.size,
+                    uv_rect: bold_quad.uv,
+                    color: rgba,
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -1811,19 +1830,23 @@ impl D3dBackend {
 
         // 假粗体：右移 1px 再画一遍（比加载粗体字形便宜，且等宽不变）。
         //
-        // **必须用裁剪后的 `quad`**：第一条实例已经被 clip 收窄，第二条若还用
-        // 原始的 `pos/size/uv`，粗体字就会画到 clip 之外（与 `push_glyph_sized` 不一致）。
+        // 粗体第二遍用"未裁剪位置的右移版本"重新裁剪。若直接用已裁剪 quad
+        // 再 +1，会在脏区右边界外多出 1px；单次全流提交时没有逐脏区 scissor
+        // 兜底。
         if run.bold {
-            self.push_instance_with_opacity(
-                Instance {
-                    pos: [quad.pos.x + 1.0, quad.pos.y],
-                    size: quad.size,
-                    uv_rect: quad.uv,
-                    color: rgba,
-                    ..Default::default()
-                },
-                run.opacity,
-            );
+            let bold_pos = Pos::new(pos.x + 1.0, pos.y);
+            if let Some(bold_quad) = clip_quad(bold_pos, size, uv, clip) {
+                self.push_instance_with_opacity(
+                    Instance {
+                        pos: [bold_quad.pos.x, bold_quad.pos.y],
+                        size: bold_quad.size,
+                        uv_rect: bold_quad.uv,
+                        color: rgba,
+                        ..Default::default()
+                    },
+                    run.opacity,
+                );
+            }
         }
     }
 }
@@ -2247,26 +2270,27 @@ impl RenderCtx for D3dBackend {
             return;
         };
         let rect = self.map_rect(rect);
-        let Some(r) = self.clip_of(rect) else {
-            return;
-        };
         // 适配模式复用纯函数：后端不重推 fit 数学，避免两个后端行为不一致。
-        let (dst, src) = style.layout(r, tw, th);
+        let (dst, src) = style.layout(rect, tw, th);
         if dst.w <= 0.0 || dst.h <= 0.0 || src.w <= 0.0 || src.h <= 0.0 {
             return;
         }
-        let (fw, fh) = (tw.max(1) as f32, th.max(1) as f32);
-        let uv = [
-            src.x / fw,
-            src.y / fh,
-            (src.x + src.w) / fw,
-            (src.y + src.h) / fh,
-        ];
+        // 裁剪必须在 layout 之后：先把目标矩形裁小再 layout 会让 Fill/Contain/
+        // Cover/None 重新适配，局部帧里的图片会被拉伸而不是按脏区裁切。
+        let clip = match (style.clip, self.state.current_clip()) {
+            (Some(style_clip), Some(render_clip)) => style_clip.intersect(render_clip),
+            (Some(style_clip), None) => style_clip,
+            (None, Some(render_clip)) => render_clip,
+            (None, None) => Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h),
+        };
+        let Some((area, uv)) = clip_image_quad(dst, src, clip, tw, th) else {
+            return;
+        };
         let tint = style.tint.unwrap_or(Color::WHITE);
         let start = self.instances.len();
         self.push_instance(Instance::solid(
-            [dst.x, dst.y],
-            [dst.w, dst.h],
+            [area.x, area.y],
+            [area.w, area.h],
             uv,
             [tint.r, tint.g, tint.b, tint.a],
         ));
@@ -2613,6 +2637,41 @@ fn clip_quad(pos: Pos, size: [f32; 2], uv: [f32; 4], clip: Rect) -> Option<Clipp
     })
 }
 
+/// 把已经按 fit 布局好的图片目标/源矩形裁到 `clip`，并回推裁剪后的 UV。
+///
+/// 关键顺序：**先 layout，再裁剪**。如果先把目标矩形裁小再 layout，
+/// Fill/Contain/Cover/None 会按新矩形重新适配，局部重绘里的图片会被拉伸，
+/// 整窗帧与局部帧不再逐像素一致。
+fn clip_image_quad(
+    dst: Rect,
+    src: Rect,
+    clip: Rect,
+    texture_w: u32,
+    texture_h: u32,
+) -> Option<(Rect, [f32; 4])> {
+    if dst.w <= 0.0 || dst.h <= 0.0 || src.w <= 0.0 || src.h <= 0.0 {
+        return None;
+    }
+    let area = dst.intersect(clip);
+    if area.w <= 0.0 || area.h <= 0.0 {
+        return None;
+    }
+    let sx0 = src.x + (area.x - dst.x) / dst.w * src.w;
+    let sy0 = src.y + (area.y - dst.y) / dst.h * src.h;
+    let sx1 = sx0 + area.w / dst.w * src.w;
+    let sy1 = sy0 + area.h / dst.h * src.h;
+    let (fw, fh) = (texture_w.max(1) as f32, texture_h.max(1) as f32);
+    Some((
+        area,
+        [
+            (sx0 / fw).clamp(0.0, 1.0),
+            (sy0 / fh).clamp(0.0, 1.0),
+            (sx1 / fw).clamp(0.0, 1.0),
+            (sy1 / fh).clamp(0.0, 1.0),
+        ],
+    ))
+}
+
 /// 把已映射到屏幕坐标的字形四边形左上角**吸附到整像素**。
 ///
 /// 与 [`glyph_top`] 同一个理由：位图 1:1、采样器线性，分数位置即糊。
@@ -2839,6 +2898,28 @@ mod glyph_geometry_tests {
                 "完全在裁剪框外的字形必须被丢弃：{pos:?}"
             );
         }
+    }
+
+    #[test]
+    fn bold_second_pass_is_reclipped_to_dirty_boundary() {
+        let clip = Rect::new(0.0, 0.0, 40.0, 100.0);
+        let pos = Pos::new(20.0, 10.0);
+        let size = [30.0, 6.0];
+        let uv = [0.0, 0.0, 1.0, 1.0];
+
+        let first = clip_quad(pos, size, uv, clip).expect("第一遍应保留可见部分");
+        assert_eq!(first.pos.x + first.size[0], clip.right());
+
+        let bold = clip_quad(Pos::new(pos.x + 1.0, pos.y), size, uv, clip)
+            .expect("右移后的粗体第二遍仍有可见部分");
+        assert!(
+            bold.pos.x + bold.size[0] <= clip.right(),
+            "粗体第二遍不得越过脏区右边界：bold={bold:?} clip={clip:?}"
+        );
+        assert!(
+            bold.size[0] < first.size[0],
+            "右移 1px 后可见宽度必须相应变小，否则去掉逐脏区 scissor 会泄漏像素"
+        );
     }
 
     #[test]
@@ -3138,6 +3219,97 @@ mod atlas_contract_tests {
         };
         let err = plan_atlas_upload(&delta).expect_err("越界矩形必须报错");
         assert!(err.contains("越界"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod image_geometry_tests {
+    use super::clip_image_quad;
+    use y901_ui::Rect;
+
+    fn assert_close(actual: [f32; 4], expected: [f32; 4]) {
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (a - e).abs() < 1e-6,
+                "uv[{i}] 不匹配：actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fully_visible_image_keeps_the_full_uv() {
+        let (area, uv) = clip_image_quad(
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            Rect::new(0.0, 0.0, 10.0, 5.0),
+            Rect::new(0.0, 0.0, 160.0, 120.0),
+            10,
+            5,
+        )
+        .expect("完全可见");
+        assert_eq!(area, Rect::new(0.0, 0.0, 100.0, 50.0));
+        assert_close(uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn right_half_clip_crops_the_source_instead_of_refitting() {
+        let (area, uv) = clip_image_quad(
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            Rect::new(0.0, 0.0, 10.0, 5.0),
+            Rect::new(50.0, 0.0, 50.0, 50.0),
+            10,
+            5,
+        )
+        .expect("右半可见");
+        assert_eq!(area, Rect::new(50.0, 0.0, 50.0, 50.0));
+        assert_close(uv, [0.5, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn left_half_clip_crops_the_source_to_the_left_half() {
+        let (area, uv) = clip_image_quad(
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            Rect::new(0.0, 0.0, 10.0, 5.0),
+            Rect::new(0.0, 0.0, 50.0, 50.0),
+            10,
+            5,
+        )
+        .expect("左半可见");
+        assert_eq!(area, Rect::new(0.0, 0.0, 50.0, 50.0));
+        assert_close(uv, [0.0, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn cover_source_offset_is_preserved_through_clipping() {
+        let (area, uv) = clip_image_quad(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(25.0, 0.0, 50.0, 100.0),
+            Rect::new(60.0, 0.0, 40.0, 100.0),
+            100,
+            100,
+        )
+        .expect("Cover 可见");
+        assert_eq!(area, Rect::new(60.0, 0.0, 40.0, 100.0));
+        assert_close(uv, [0.55, 0.0, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn outside_or_zero_size_is_dropped() {
+        assert!(clip_image_quad(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(20.0, 20.0, 10.0, 10.0),
+            10,
+            10,
+        )
+        .is_none());
+        assert!(clip_image_quad(
+            Rect::new(0.0, 0.0, 0.0, 10.0),
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            10,
+            10,
+        )
+        .is_none());
     }
 }
 

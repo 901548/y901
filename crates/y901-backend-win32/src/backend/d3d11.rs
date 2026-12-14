@@ -115,7 +115,7 @@ static INSTANCE_OVERFLOW_WARNED: std::sync::atomic::AtomicBool =
 //
 // 为什么缓存：这两个开关原来直接读环境变量，而读取点都在**热路径**里 ——
 // `Y901_GAMMA` 每帧一次（`Gfx::render_batched` 开头），`Y901_DEBUG_BATCHES`
-// **每块脏区一次**（`draw_scene` 内，因为 `draw_scene` 是逐脏区调用的）。
+// **每次 UI draw pass 一次**（生产路径每帧一次；诊断自检会额外调用）。
 // `env::var` / `var_os` 每次都要拿环境块锁，`env::var` 还要分配一个 `String`。
 //
 // 语义为什么不变：这两个都是**诊断开关**，语义是"进程启动时决定"。
@@ -2146,13 +2146,199 @@ unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, String> {
 
 // ============================ Gfx ============================
 
-/// 把一帧 UI 画进自持 RT，只更新 `rect` 指定区域。
+/// 一次 UI draw pass 的实际提交量（仅测试统计；正式构建为零尺寸）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DrawPassStats {
+    /// `DrawInstanced` 调用次数（每个非空批次一次；无批次时一次）。
+    #[cfg(test)]
+    calls: u32,
+    /// 这些调用处理的实例总数（不是唯一实例数）。
+    #[cfg(test)]
+    instances: u64,
+    /// 其中绑定图片纹理的 `DrawInstanced` 次数。
+    #[cfg(test)]
+    image_calls: u32,
+    /// 图片批次提交的实例数。
+    #[cfg(test)]
+    image_instances: u64,
+}
+
+impl DrawPassStats {
+    /// 记录一次非空 `DrawInstanced`。
+    #[cfg(test)]
+    fn record(&mut self, n: u32) {
+        self.calls = self.calls.saturating_add(1);
+        self.instances = self.instances.saturating_add(u64::from(n));
+    }
+
+    /// 记录一次非空图片批次。
+    #[cfg(test)]
+    fn record_image(&mut self, n: u32) {
+        self.record(n);
+        self.image_calls = self.image_calls.saturating_add(1);
+        self.image_instances = self.image_instances.saturating_add(u64::from(n));
+    }
+
+    /// 正式构建：统计不参与热路径，编译为零。
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn record(&mut self, _n: u32) {}
+
+    /// 正式构建：图片批次统计同样编译为零。
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn record_image(&mut self, _n: u32) {}
+
+    /// 合并另一段提交统计（安全 fallback 会逐脏区多次提交）。
+    #[cfg(test)]
+    fn merge(&mut self, other: Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.instances = self.instances.saturating_add(other.instances);
+        self.image_calls = self.image_calls.saturating_add(other.image_calls);
+        self.image_instances = self.image_instances.saturating_add(other.image_instances);
+    }
+
+    /// 正式构建：零尺寸统计合并是 no-op。
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn merge(&mut self, _other: Self) {}
+}
+
+/// 局部帧的提交策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirtySubmitMode {
+    /// 整窗：清全屏后提交一次。
+    Full,
+    /// 实例已按脏区预裁剪：清各脏区后提交一次。
+    PreClippedStream,
+    /// 实例未承诺预裁剪：每块脏区清屏 + 全流 scissor 提交，保持旧语义。
+    PerRectScissor,
+}
+
+fn dirty_submit_mode(dirty: Option<&[RectI32]>, preclipped: bool) -> DirtySubmitMode {
+    match (dirty, preclipped) {
+        (None, _) => DirtySubmitMode::Full,
+        (Some(_), true) => DirtySubmitMode::PreClippedStream,
+        (Some(_), false) => DirtySubmitMode::PerRectScissor,
+    }
+}
+
+/// 测试可观测的提交摘要。
 ///
-/// 输入：上下文/管线/图集/目标、实例、脏矩形、是否整窗。
-/// 副作用：**只**在 `rect` 内清屏（整窗时用 `ClearRenderTargetView`，
-/// 局部时画一个同色背景 quad），并用 scissor 限制后续 draw。
-/// 失败：`Map(DISCARD)` 失败时返回负 HRESULT；scissor 必须提前开启（`scissor_enable = 1`）。
-#[allow(clippy::too_many_arguments)] // 纯内部函数，参数就是渲染所需的最小集合
+/// 只在 `cfg(test)` 下存在，避免正式路径为了统计额外写字段。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubmitProbe {
+    pub(crate) dirty_rects: u32,
+    pub(crate) local_clear_draws: u32,
+    pub(crate) ui_draw_calls: u32,
+    pub(crate) ui_instances_submitted: u64,
+    pub(crate) image_draw_calls: u32,
+    pub(crate) image_instances_submitted: u64,
+    pub(crate) instance_buffer_updates: u32,
+    pub(crate) instance_upload_bytes: u64,
+}
+
+/// 绑定自持 RT、视口与 UI 管线。
+///
+/// # Safety
+///
+/// 同 [`draw_scene`]：GPU 资源和当前线程必须满足渲染前置条件。
+unsafe fn bind_scene_target(
+    context: &Context,
+    pipeline: &Pipeline,
+    cached: &CachedTarget,
+    w: f32,
+    h: f32,
+) {
+    context.set_render_target(Some(&cached.rtv));
+    context.set_viewport(w, h);
+    context.set_pipeline(pipeline);
+}
+
+/// 只清理一块自持 RT 区域，不提交 UI 实例。
+///
+/// 整窗时用 `ClearRenderTargetView`；局部时画一个同色背景 quad。
+/// 多脏区共享实例流的提交路径会先对每块脏区调用本函数，最后只做一次
+/// UI draw pass，避免每个脏区重复处理完整实例流。
+///
+/// # Safety
+///
+/// 同 [`draw_scene`]：GPU 资源和当前线程必须满足渲染前置条件。
+#[allow(clippy::too_many_arguments)] // 纯内部函数，参数就是清屏所需的最小集合
+unsafe fn clear_scene_region(
+    context: &Context,
+    pipeline: &Pipeline,
+    cached: &CachedTarget,
+    rect: RectI32,
+    is_full: bool,
+    w: f32,
+    h: f32,
+) -> Result<(), Hresult> {
+    bind_scene_target(context, pipeline, cached, w, h);
+    // scissor 必须在 draw 之前设置；`scissor_enable = 1` 时未设置 = 0 面积 = 什么都不画
+    context.set_scissor(rect);
+
+    if is_full {
+        context.clear(&cached.rtv, [0.02, 0.02, 0.03, 1.0]);
+        return Ok(());
+    }
+
+    // 局部清屏：画一个和清屏色相同的实心 quad，正好覆盖 scissor 区域。
+    // （ClearRenderTargetView 只能整张清，无法只清一块。）
+    let bg = Instance::solid(
+        [rect.left as f32, rect.top as f32],
+        [
+            (rect.right - rect.left) as f32,
+            (rect.bottom - rect.top) as f32,
+        ],
+        // uv 全等 ⇒ shader 里的 solid 分支：直接输出顶点色
+        [0.0, 0.0, 0.0, 0.0],
+        [0.02, 0.02, 0.03, 1.0],
+    );
+    let mapped = context.map_discard(&pipeline.blit_buffer)?;
+    std::ptr::copy_nonoverlapping(
+        &bg as *const Instance as *const u8,
+        mapped.data as *mut u8,
+        INSTANCE_SIZE,
+    );
+    context.unmap(&pipeline.blit_buffer);
+    let buffers = [pipeline.blit_buffer.as_ptr()];
+    let strides = [INSTANCE_SIZE as u32];
+    let offsets = [0u32];
+    let table = vtbl::<ContextVtbl>(context.as_ptr());
+    (table.iaset_vertex_buffers)(
+        context.as_ptr(),
+        0,
+        1,
+        buffers.as_ptr(),
+        strides.as_ptr(),
+        offsets.as_ptr(),
+    );
+    context.draw_instances(1, 0);
+    // 切回 UI 实例缓冲
+    let buffers = [pipeline.instance_buffer.as_ptr()];
+    (table.iaset_vertex_buffers)(
+        context.as_ptr(),
+        0,
+        1,
+        buffers.as_ptr(),
+        strides.as_ptr(),
+        offsets.as_ptr(),
+    );
+    Ok(())
+}
+
+/// 把一帧 UI 实例流画进自持 RT 的 `rect` 区域。
+///
+/// 本函数**不负责清屏**：调用方必须先对需要重绘的区域调用
+/// [`clear_scene_region`]。生产路径在多个脏区时只调用本函数一次，
+/// 所有实例都已由 CPU 侧按所属脏区裁剪。
+///
+/// 输入：上下文/管线/图集/目标、实例数、批次、脏矩形。
+/// 副作用：设置 scissor 后按批次顺序提交 `DrawInstanced`。
+/// 失败：不直接失败；批次为空或实例数为 0 时不会提交非法 draw。
+#[allow(clippy::too_many_arguments)] // 纯内部函数，参数就是绘制所需的最小集合
 /// # Safety
 ///
 /// 这是内部编排，不是 COM 调用：只能在 **`Gfx` 已完成初始化、且当前线程持有 HWND** 时调用。
@@ -2163,67 +2349,19 @@ unsafe fn draw_scene(
     pipeline: &Pipeline,
     atlas: &Atlas,
     cached: &CachedTarget,
-    _instances: &[Instance],
     count: usize,
     batches: &[Batch],
     images: &std::collections::HashMap<u64, ImageTexture>,
     rect: RectI32,
-    is_full: bool,
     w: f32,
     h: f32,
-) -> Result<(), Hresult> {
-    context.set_render_target(Some(&cached.rtv));
-    context.set_viewport(w, h);
-    context.set_pipeline(pipeline);
+) -> Result<DrawPassStats, Hresult> {
+    bind_scene_target(context, pipeline, cached, w, h);
     context.set_ps_texture(&atlas.srv, &atlas.sampler);
     // scissor 必须在 draw 之前设置；`scissor_enable = 1` 时未设置 = 0 面积 = 什么都不画
     context.set_scissor(rect);
-
-    if is_full {
-        context.clear(&cached.rtv, [0.02, 0.02, 0.03, 1.0]);
-    } else {
-        // 局部清屏：画一个和清屏色相同的实心 quad，正好覆盖 scissor 区域。
-        // （ClearRenderTargetView 只能整张清，无法只清一块。）
-        let bg = Instance::solid(
-            [rect.left as f32, rect.top as f32],
-            [
-                (rect.right - rect.left) as f32,
-                (rect.bottom - rect.top) as f32,
-            ],
-            // uv 全等 ⇒ shader 里的 solid 分支：直接输出顶点色
-            [0.0, 0.0, 0.0, 0.0],
-            [0.02, 0.02, 0.03, 1.0],
-        );
-        let mapped = context.map_discard(&pipeline.blit_buffer)?;
-        std::ptr::copy_nonoverlapping(
-            &bg as *const Instance as *const u8,
-            mapped.data as *mut u8,
-            INSTANCE_SIZE,
-        );
-        context.unmap(&pipeline.blit_buffer);
-        let buffers = [pipeline.blit_buffer.as_ptr()];
-        let strides = [INSTANCE_SIZE as u32];
-        let offsets = [0u32];
-        let table = vtbl::<ContextVtbl>(context.as_ptr());
-        (table.iaset_vertex_buffers)(
-            context.as_ptr(),
-            0,
-            1,
-            buffers.as_ptr(),
-            strides.as_ptr(),
-            offsets.as_ptr(),
-        );
-        context.draw_instances(1, 0);
-        // 切回 UI 实例缓冲
-        let buffers = [pipeline.instance_buffer.as_ptr()];
-        (table.iaset_vertex_buffers)(
-            context.as_ptr(),
-            0,
-            1,
-            buffers.as_ptr(),
-            strides.as_ptr(),
-            offsets.as_ptr(),
-        );
+    if count == 0 {
+        return Ok(DrawPassStats::default());
     }
 
     // 批次循环：没有批次信息时行为与改动前**完全一致**（单次 draw）。
@@ -2235,6 +2373,9 @@ unsafe fn draw_scene(
             eprintln!("[batches] empty: single draw_instances(count={count})");
         }
         context.draw_instances(count as u32, 0);
+        let mut stats = DrawPassStats::default();
+        stats.record(count as u32);
+        Ok(stats)
     } else {
         if debug_batches {
             eprintln!(
@@ -2246,6 +2387,7 @@ unsafe fn draw_scene(
                     .collect::<Vec<_>>()
             );
         }
+        let mut stats = DrawPassStats::default();
         for b in batches {
             let n = b.count.min((count as u32).saturating_sub(b.start));
             if n == 0 {
@@ -2272,14 +2414,47 @@ unsafe fn draw_scene(
                     context.set_ps_shader(&pipeline.image_ps);
                     context.set_ps_image_texture(srv);
                     context.draw_instances(n, b.start);
+                    stats.record_image(n);
                     // 恢复图集着色器：后续批次可能还是图集
                     context.set_ps_shader(&pipeline.pixel_shader);
                 }
-                None => context.draw_instances(n, b.start),
+                None => {
+                    context.draw_instances(n, b.start);
+                    stats.record(n);
+                }
             }
         }
+        Ok(stats)
     }
-    Ok(())
+}
+
+/// 清整窗并按完整实例流画一遍（生产整窗路径与像素自检共用）。
+///
+/// # Safety
+///
+/// 同 [`draw_scene`]。
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_full_scene(
+    context: &Context,
+    pipeline: &Pipeline,
+    atlas: &Atlas,
+    cached: &CachedTarget,
+    count: usize,
+    batches: &[Batch],
+    images: &std::collections::HashMap<u64, ImageTexture>,
+    w: f32,
+    h: f32,
+) -> Result<DrawPassStats, Hresult> {
+    let full = RectI32 {
+        left: 0,
+        top: 0,
+        right: w as i32,
+        bottom: h as i32,
+    };
+    clear_scene_region(context, pipeline, cached, full, true, w, h)?;
+    draw_scene(
+        context, pipeline, atlas, cached, count, batches, images, full, w, h,
+    )
 }
 
 /// 把自持 RT 整张 blit 到交换链后备缓冲。
@@ -2688,6 +2863,12 @@ pub struct Gfx {
     /// 为什么是列表而不是包围盒：两块不相邻的脏区若按包围盒清屏，
     /// 中间空隙会被清掉，而 CPU 侧剪枝已跳过了那些节点→空隙变黑。
     dirty: Option<Vec<RectI32>>,
+    /// 实例流是否已由调用方按脏区预裁剪。
+    ///
+    /// 安全默认是 `false`：每块脏区单独 scissor 提交，允许调用方复用旧的
+    /// "整段实例流 + scissor" 语义。只有 `Window` 路径（`UiTree::render`
+    /// 确实为每块脏区 push_clip）才显式启用 `true` 的合并提交。
+    dirty_preclipped: bool,
     /// 已渲染帧数（快照自检只在第二帧之后跑，避免拿未初始化内容比较）。
     frames: u64,
     /// 下一帧必须整帧清屏（自持 RT 刚被重建，内容不可信）。
@@ -2707,6 +2888,9 @@ pub struct Gfx {
     images_pending_restore: bool,
     /// GPU timestamp 查询；设备重建时随设备一起替换。
     gpu_timer: Option<GpuTimer>,
+    /// 仅测试：最近一次 render attempt 的提交摘要。
+    #[cfg(test)]
+    last_submit_probe: SubmitProbe,
 }
 
 impl Gfx {
@@ -2731,6 +2915,7 @@ impl Gfx {
             height,
             cached: None,
             dirty: None,
+            dirty_preclipped: false,
             frames: 0,
             force_full: true,
             snapshot_requested: false,
@@ -2739,6 +2924,8 @@ impl Gfx {
             next_image: 0,
             images_pending_restore: false,
             gpu_timer: None,
+            #[cfg(test)]
+            last_submit_probe: SubmitProbe::default(),
         };
         gfx.rebuild(hwnd, width, height)?;
         Ok(gfx)
@@ -3373,7 +3560,7 @@ impl Gfx {
         }
     }
 
-    /// 提交一帧：上传实例、画一次 `DrawInstanced`、`Present`。
+    /// 提交一帧：上传一次实例流、按批次提交 `DrawInstanced`、`Present`。
     ///
     /// # Safety
     ///
@@ -3524,16 +3711,19 @@ impl Gfx {
             context.unmap(&pipeline.instance_buffer);
         }
 
-        // ---- 阶段 A：把 UI 画进自持 RT（scissor 限制在脏区） ----
+        // ---- 阶段 A：把 UI 画进自持 RT ----
         let full = RectI32 {
             left: 0,
             top: 0,
             right: w as i32,
             bottom: h as i32,
         };
-        // 逐脏区清屏 + 逐脏区画。
-        // 单块时走快路径；多块时逐个 scissor。CPU 侧剪枝已经把
-        // "命中任一脏区"的节点都放进了实例流，所以每块自己清 + 画就不会错。
+        // 多脏区只清各自区域，实例流只提交一次。
+        //
+        // CPU 侧已经在每个脏区的裁剪栈内生成对应实例，因此同一实例流直接
+        // 画到整张 RT 不会越过所属脏区；旧实现却把整段实例流对每个脏区
+        // 重复提交一遍，GPU 顶点处理量随脏区数量线性放大，scissor 只能
+        // 减少片元工作。
         let force = std::mem::take(&mut self.force_full);
         // 直接借用脏区列表，不再每帧 `clone` 成临时 `Vec`；`force` / 空列表
         // 都走"整窗"单次绘制。列表只读，绘制期间不会被修改。
@@ -3562,45 +3752,111 @@ impl Gfx {
         } else {
             false
         };
-        if let Some(rects) = dirty {
-            for &rect in rects {
-                let is_full = rect.left == 0
-                    && rect.top == 0
-                    && rect.right >= w as i32
-                    && rect.bottom >= h as i32;
-                if let Err(hr) = draw_scene(
+        #[cfg(test)]
+        let mut local_clear_draws = 0u32;
+        let draw_stats = match dirty_submit_mode(dirty, self.dirty_preclipped) {
+            DirtySubmitMode::Full => match draw_full_scene(
+                context,
+                pipeline,
+                atlas,
+                cached,
+                count,
+                batches,
+                &self.images,
+                w,
+                h,
+            ) {
+                Ok(stats) => stats,
+                Err(hr) => return fail_frame(&mut self.force_full, "draw_scene", hr),
+            },
+            DirtySubmitMode::PreClippedStream => {
+                let rects = dirty.unwrap_or(&[]);
+                for &rect in rects {
+                    let is_full = rect.left == 0
+                        && rect.top == 0
+                        && rect.right >= w as i32
+                        && rect.bottom >= h as i32;
+                    if let Err(hr) =
+                        clear_scene_region(context, pipeline, cached, rect, is_full, w, h)
+                    {
+                        return fail_frame(&mut self.force_full, "clear_scene_region", hr);
+                    }
+                    #[cfg(test)]
+                    if !is_full {
+                        local_clear_draws = local_clear_draws.saturating_add(1);
+                    }
+                }
+                // 所有脏区清完后只做一次完整实例流提交。每个实例的几何已按它
+                // 所属脏区裁剪，批次顺序也保持不变，透明混合顺序不受影响。
+                match draw_scene(
                     context,
                     pipeline,
                     atlas,
                     cached,
-                    instances,
                     count,
                     batches,
                     &self.images,
-                    rect,
-                    is_full,
+                    full,
                     w,
                     h,
                 ) {
-                    return fail_frame(&mut self.force_full, "draw_scene", hr);
+                    Ok(stats) => stats,
+                    Err(hr) => return fail_frame(&mut self.force_full, "draw_scene", hr),
                 }
             }
-        } else if let Err(hr) = draw_scene(
-            context,
-            pipeline,
-            atlas,
-            cached,
-            instances,
-            count,
-            batches,
-            &self.images,
-            full,
-            true,
-            w,
-            h,
-        ) {
-            return fail_frame(&mut self.force_full, "draw_scene", hr);
+            DirtySubmitMode::PerRectScissor => {
+                // 调用方没有承诺实例已预裁剪：保持旧语义，每块脏区各自
+                // scissor 提交整段实例流，绝不让实例画到脏区外。
+                let rects = dirty.unwrap_or(&[]);
+                let mut total = DrawPassStats::default();
+                for &rect in rects {
+                    let is_full = rect.left == 0
+                        && rect.top == 0
+                        && rect.right >= w as i32
+                        && rect.bottom >= h as i32;
+                    if let Err(hr) =
+                        clear_scene_region(context, pipeline, cached, rect, is_full, w, h)
+                    {
+                        return fail_frame(&mut self.force_full, "clear_scene_region", hr);
+                    }
+                    #[cfg(test)]
+                    if !is_full {
+                        local_clear_draws = local_clear_draws.saturating_add(1);
+                    }
+                    match draw_scene(
+                        context,
+                        pipeline,
+                        atlas,
+                        cached,
+                        count,
+                        batches,
+                        &self.images,
+                        rect,
+                        w,
+                        h,
+                    ) {
+                        Ok(stats) => total.merge(stats),
+                        Err(hr) => return fail_frame(&mut self.force_full, "draw_scene", hr),
+                    }
+                }
+                total
+            }
+        };
+        #[cfg(test)]
+        {
+            self.last_submit_probe = SubmitProbe {
+                dirty_rects: dirty.map_or(1, |rects| rects.len() as u32),
+                local_clear_draws,
+                ui_draw_calls: draw_stats.calls,
+                ui_instances_submitted: draw_stats.instances,
+                image_draw_calls: draw_stats.image_calls,
+                image_instances_submitted: draw_stats.image_instances,
+                instance_buffer_updates: u32::from(count > 0),
+                instance_upload_bytes: count.saturating_mul(INSTANCE_SIZE) as u64,
+            };
         }
+        #[cfg(not(test))]
+        let _ = draw_stats;
 
         // ---- 阶段 B：自持 RT → 后备缓冲 ----
         if let Err(hr) = blit_cached(context, pipeline, cached, atlas, rtv, w, h) {
@@ -3626,17 +3882,14 @@ impl Gfx {
                     &pipeline.constant_buffer,
                     globals.as_ptr() as *const c_void,
                 );
-                if let Err(hr) = draw_scene(
+                if let Err(hr) = draw_full_scene(
                     context,
                     pipeline,
                     atlas,
                     cached,
-                    instances,
                     count,
                     batches,
                     &self.images,
-                    full,
-                    true,
                     w,
                     h,
                 ) {
@@ -3655,17 +3908,14 @@ impl Gfx {
                 &pipeline.constant_buffer,
                 globals.as_ptr() as *const c_void,
             );
-            if let Err(hr) = draw_scene(
+            if let Err(hr) = draw_full_scene(
                 context,
                 pipeline,
                 atlas,
                 cached,
-                instances,
                 count,
                 batches,
                 &self.images,
-                full,
-                true,
                 w,
                 h,
             ) {
@@ -3688,17 +3938,18 @@ impl Gfx {
                 right: (w as i32 / 4).max(1),
                 bottom: (h as i32 / 4).max(1),
             };
+            if let Err(hr) = clear_scene_region(context, pipeline, cached, small, false, w, h) {
+                return fail_frame(&mut self.force_full, "scissor clear_scene_region", hr);
+            }
             if let Err(hr) = draw_scene(
                 context,
                 pipeline,
                 atlas,
                 cached,
-                instances,
                 count,
                 batches,
                 &self.images,
                 small,
-                false,
                 w,
                 h,
             ) {
@@ -3716,17 +3967,14 @@ impl Gfx {
                 _ => eprintln!("[scissor] 回读失败"),
             }
             // 自检会破坏画面：立刻用整帧重画一次恢复
-            if let Err(hr) = draw_scene(
+            if let Err(hr) = draw_full_scene(
                 context,
                 pipeline,
                 atlas,
                 cached,
-                instances,
                 count,
                 batches,
                 &self.images,
-                full,
-                true,
                 w,
                 h,
             ) {
@@ -3747,17 +3995,14 @@ impl Gfx {
             // 重画一遍（同一份实例数据）。**必须走同一个 draw_scene**：
             // 旧实现直接 `draw_instances(count, 0)`，不经过批次循环，
             // 含图片的帧会被"图集着色器画图片实例"污染，hash 必然不等 —— 假红。
-            if let Err(hr) = draw_scene(
+            if let Err(hr) = draw_full_scene(
                 context,
                 pipeline,
                 atlas,
                 cached,
-                instances,
                 count,
                 batches,
                 &self.images,
-                full,
-                true,
                 w,
                 h,
             ) {
@@ -3832,6 +4077,12 @@ impl Gfx {
     /// 取走上次快照的像素（BGRA）。
     pub fn take_snapshot(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         self.snapshot.take()
+    }
+
+    /// 仅测试：读取最近一次 render attempt 的提交摘要。
+    #[cfg(test)]
+    pub(crate) fn last_submit_probe(&self) -> SubmitProbe {
+        self.last_submit_probe
     }
 
     /// 把后备缓冲回读成紧凑的 BGRA 像素（快照/亮度统计用）。
@@ -4015,7 +4266,29 @@ impl Gfx {
     ///
     /// 输入：`rect = (left, top, right, bottom)`，像素坐标，右/下开区间。
     /// 副作用：下一帧 `render` 会用它做 scissor + 局部清屏；`None` 时退化为整窗。
+    /// 设置本帧脏区列表（`None` = 整窗）。
+    ///
+    /// 安全默认：局部帧按每块脏区分别清屏 + scissor 提交，调用方**不需要**
+    /// 保证实例已按脏区预裁剪。这是低层 API 的兼容语义。
+    ///
+    /// 如果实例流确实已按脏区裁剪，可改用
+    /// [`Self::set_dirty_bounds_preclipped`] 启用合并提交优化。
     pub fn set_dirty_bounds(&mut self, rects: Option<Vec<(i32, i32, i32, i32)>>) {
+        self.dirty_preclipped = false;
+        self.store_dirty_bounds(rects);
+    }
+
+    /// 设置本帧脏区，并声明实例流已由调用方按脏区预裁剪。
+    ///
+    /// 契约：每个实例的几何都必须落在所属脏区内（`UiTree::render` 通过
+    /// `RenderCtx::push_clip` 保证）。满足时后端只对每块脏区清屏，然后以
+    /// 整窗 scissor **提交一次**实例流；不满足时实例会画到脏区外。
+    pub fn set_dirty_bounds_preclipped(&mut self, rects: Option<Vec<(i32, i32, i32, i32)>>) {
+        self.dirty_preclipped = true;
+        self.store_dirty_bounds(rects);
+    }
+
+    fn store_dirty_bounds(&mut self, rects: Option<Vec<(i32, i32, i32, i32)>>) {
         // 过滤空矩形；列表为空时归为"整窗"（呼叫方已通过 dirty.bounds 判断）
         self.dirty = rects.map(|v| {
             v.into_iter()
@@ -4481,11 +4754,51 @@ mod render_guard_tests {
 }
 
 #[cfg(test)]
+mod dirty_submit_mode_tests {
+    use super::{dirty_submit_mode, DirtySubmitMode, RectI32};
+
+    fn rect() -> RectI32 {
+        RectI32 {
+            left: 1,
+            top: 2,
+            right: 3,
+            bottom: 4,
+        }
+    }
+
+    #[test]
+    fn full_frame_always_uses_one_full_pass() {
+        assert_eq!(dirty_submit_mode(None, false), DirtySubmitMode::Full);
+        assert_eq!(dirty_submit_mode(None, true), DirtySubmitMode::Full);
+    }
+
+    #[test]
+    fn preclipped_partial_streams_are_consolidated() {
+        let rects = [rect()];
+        assert_eq!(
+            dirty_submit_mode(Some(&rects), true),
+            DirtySubmitMode::PreClippedStream
+        );
+    }
+
+    #[test]
+    fn unverified_partial_streams_fall_back_to_per_rect_scissor() {
+        let rects = [rect()];
+        assert_eq!(
+            dirty_submit_mode(Some(&rects), false),
+            DirtySubmitMode::PerRectScissor,
+            "未声明预裁剪时必须保留逐脏区 scissor，不能静默画到脏区外"
+        );
+    }
+}
+
+#[cfg(test)]
 mod render_failure_tests {
     use super::{
         checked_map_result, checked_resize_result, fail_frame, Buffer, Context, ContextVtbl,
-        Device, DeviceVtbl, Gfx, GfxError, Hresult, MappedSubresource, SubresourceData, SwapChain,
-        SwapChainVtbl, Texture2DDesc, DXGI_ERROR_DEVICE_REMOVED, HRESULT_E_FAIL,
+        Device, DeviceVtbl, Gfx, GfxError, Hresult, MappedSubresource, SubmitProbe,
+        SubresourceData, SwapChain, SwapChainVtbl, Texture2DDesc, DXGI_ERROR_DEVICE_REMOVED,
+        HRESULT_E_FAIL,
     };
     use std::ffi::c_void;
     use std::ptr;
@@ -4509,6 +4822,7 @@ mod render_failure_tests {
                 right: 16,
                 bottom: 16,
             }]),
+            dirty_preclipped: false,
             frames: 0,
             force_full: false,
             snapshot_requested: false,
@@ -4517,7 +4831,22 @@ mod render_failure_tests {
             next_image: 0,
             images_pending_restore: false,
             gpu_timer: None,
+            #[cfg(test)]
+            last_submit_probe: SubmitProbe::default(),
         }
+    }
+
+    #[test]
+    fn dirty_bounds_defaults_to_the_safe_scissor_path() {
+        let mut gfx = uninitialized_gfx();
+        let rects = Some(vec![(0, 0, 16, 16)]);
+        gfx.set_dirty_bounds(rects.clone());
+        assert!(
+            !gfx.dirty_preclipped,
+            "未显式声明预裁剪时必须走逐脏区 scissor 兼容路径"
+        );
+        gfx.set_dirty_bounds_preclipped(rects);
+        assert!(gfx.dirty_preclipped, "显式 opt-in 后合并提交才允许启用");
     }
 
     /// 只给测试用的 COM 对象骨架：第一个字段必须是 vtable 指针。

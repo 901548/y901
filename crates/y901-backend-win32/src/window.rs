@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 /// 脏区列表的上限：超过就降级为整窗重绘。
 ///
-/// 为什么要有上限：每块脏区都要一次 `scissor + clear + DrawInstanced`，
-/// 碎片化时 draw 次数会翻倍，反而比一次整帧更慢。
+/// 为什么要有上限：每块脏区都要一次 `scissor + clear`，且 CPU 侧要为每块
+/// 脏区分别生成裁剪后的实例；碎片化到几十块时，清屏与命令生成本身反而
+/// 比一次整帧更慢。
 const MAX_DIRTY_RECTS: usize = 16;
 
 /// 软件上屏允许连续暂缓重试的次数。
@@ -2628,6 +2629,9 @@ pub struct Window {
     /// 软件 GDI 上屏的有限重试状态。失败帧会保留整窗脏区，按 16/32/64ms
     /// 退避；成功或达到阈值后清零/升级。
     soft_present_retry: SoftPresentRetry,
+    /// 仅测试：强制 D3D 局部帧走 `set_dirty_bounds` 的安全 scissor fallback。
+    #[cfg(test)]
+    force_safe_dirty: bool,
     /// D3D 交换链重建失败的目标尺寸。
     ///
     /// 保留该值后由下一帧再次调用 `try_resize`；在成功前不渲染旧布局，
@@ -3099,6 +3103,8 @@ impl Window {
                     y901_runtime::render_stats::BackendKind::Soft,
                 ),
                 soft_present_retry: SoftPresentRetry::default(),
+                #[cfg(test)]
+                force_safe_dirty: false,
                 pending_backend_resize: None,
                 viewport,
                 pending_cursor: None,
@@ -4507,6 +4513,15 @@ impl Window {
             // `render_prepare` 起点：脏区规划之前（含 `begin()` 的清实例/清裁剪栈）。
             let t_prepare = backend.stats_mark();
 
+            // Inspector overlay 在 `tree.render` 之后追加实例，且不带脏区裁剪。
+            // D3D 路径每帧把整张自持 RT blit 到交换链，因此局部帧必须升级为
+            // 整窗，才能保持旧实现"逐脏区 scissor 兜底"的语义。normal runtime
+            // 在 Inspector 打开时本来就会整窗标脏；这里保护直接调用后端 API 的宿主。
+            #[cfg(feature = "desktop-debug")]
+            if inspector_overlay.is_some() && !tree.dirty().is_full() {
+                tree.invalidate_all();
+            }
+
             // 必须在 tree.render 之前取脏区（render 会清空它）
             let dirty = tree.dirty();
             // 按**列表**传给后端：不相邻的脏区不能合并成包围盒
@@ -4522,7 +4537,16 @@ impl Window {
             // 会被算进 damaged_pixels，甚至传给 scissor。
             let (dirty_bounds, (rect_count, damaged_px)) =
                 backend_dirty_plan(rects, was_full, self.viewport);
-            backend.set_dirty_bounds(dirty_bounds);
+            // 本路径后面由 `tree.render(backend)` 为每块脏区 push_clip，
+            // 所以实例流已按脏区预裁剪，可以走合并提交。
+            #[cfg(test)]
+            if self.force_safe_dirty {
+                backend.set_dirty_bounds(dirty_bounds);
+            } else {
+                backend.set_dirty_bounds_preclipped(dirty_bounds);
+            }
+            #[cfg(not(test))]
+            backend.set_dirty_bounds_preclipped(dirty_bounds);
             backend.begin();
             backend.stats_record(
                 y901_runtime::render_stats::StageId::RenderPrepare,
@@ -5977,6 +6001,46 @@ mod dirty_plan_tests {
         let d = DirtyRegion::default();
         assert!(super::plan_dirty_rects(&d).is_none());
     }
+
+    /// 真实重叠的脏区在 `DirtyRegion::add` 阶段就合并成并集，
+    /// 因此后续提交计划里不可能出现彼此重叠的矩形。
+    #[test]
+    fn overlapping_dirty_rects_merge_before_submission_plan() {
+        let mut d = DirtyRegion::default();
+        d.add(Rect::new(10.0, 10.0, 40.0, 40.0));
+        d.add(Rect::new(25.0, 20.0, 40.0, 40.0));
+
+        assert!(!d.is_full(), "两块局部脏区的并集不应升级为整窗");
+        assert_eq!(d.len(), 1, "真实重叠必须合并，否则实例流会被重复提交");
+
+        let plan = super::plan_dirty_rects(&d).expect("合并后仍应走局部路径");
+        assert_eq!(plan.len(), 1);
+        let (left, top, right, bottom) = plan[0];
+        assert!(
+            left <= 10 && top <= 10 && right >= 65 && bottom >= 60,
+            "合并后的脏区必须覆盖两块原矩形：{plan:?}"
+        );
+    }
+}
+
+#[cfg(feature = "desktop-debug")]
+mod inspector_order_tests {
+    /// Overlay 在 `tree.render` 之后无裁剪追加实例；局部帧升级整窗必须发生在
+    /// 实例生成**之前**，否则升级前的局部实例流已按旧脏区裁剪完毕。
+    #[test]
+    fn overlay_full_frame_upgrade_happens_before_tree_render() {
+        let src = include_str!("window.rs");
+        let guard = src
+            .find("if inspector_overlay.is_some()")
+            .expect("Inspector overlay 整窗升级判断存在");
+        let render = src
+            .find("tree.render(backend);")
+            .expect("D3D 主树渲染调用存在");
+        assert!(
+            guard < render,
+            "Inspector overlay 的整窗升级必须放在 tree.render(backend) 之前"
+        );
+    }
 }
 
 // ============================ S1：四原语的 Win32 实现 ============================
@@ -7412,6 +7476,861 @@ mod device_rebuild_image_tests {
         assert_eq!(backend.gfx.image_refcount(id), Some(1));
         backend.gfx.release_image(id);
         assert_eq!(backend.gfx.image_count(), 0, "引用归零后应释放");
+    }
+}
+
+#[cfg(test)]
+mod multi_dirty_submit_tests {
+    use super::*;
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct PatchScene {
+        rect: y901_ui::Rect,
+        left: y901_ui::Color,
+        right: y901_ui::Color,
+        sentinel: y901_ui::Color,
+        show_sentinel: bool,
+        show_content: bool,
+        extra_rects: usize,
+    }
+
+    impl PatchScene {
+        fn new() -> Self {
+            Self {
+                rect: y901_ui::Rect::ZERO,
+                left: y901_ui::Color::rgb(0.0, 0.0, 1.0),
+                right: y901_ui::Color::rgb(1.0, 1.0, 0.0),
+                sentinel: y901_ui::Color::rgb(0.0, 1.0, 0.0),
+                show_sentinel: true,
+                show_content: true,
+                extra_rects: 0,
+            }
+        }
+
+        fn left_rect() -> y901_ui::Rect {
+            y901_ui::Rect::new(10.0, 10.0, 30.0, 30.0)
+        }
+
+        fn right_rect() -> y901_ui::Rect {
+            y901_ui::Rect::new(110.0, 10.0, 30.0, 30.0)
+        }
+
+        fn sentinel_rect() -> y901_ui::Rect {
+            y901_ui::Rect::new(65.0, 45.0, 30.0, 30.0)
+        }
+    }
+
+    impl y901_ui::Widget for PatchScene {
+        fn id(&self) -> &str {
+            "multi-dirty-scene"
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn y901_ui::TextMetrics,
+            c: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            c.constrain(y901_ui::Size::new(c.max.w, c.max.h))
+        }
+
+        fn arrange(
+            &mut self,
+            r: y901_ui::Rect,
+            _m: &dyn y901_ui::TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = r;
+        }
+
+        fn rect(&self) -> y901_ui::Rect {
+            self.rect
+        }
+
+        fn event(
+            &mut self,
+            _c: &mut y901_ui::EventCtx,
+            _e: &y901_ui::UiEvent,
+        ) -> y901_ui::EventResult {
+            y901_ui::EventResult::Ignored
+        }
+
+        fn render(&mut self, ctx: &mut dyn y901_ui::RenderCtx) {
+            if self.show_content {
+                ctx.fill_rect(self.rect, y901_ui::Color::rgba(0.05, 0.05, 0.07, 1.0));
+                if self.show_sentinel {
+                    ctx.fill_rect(Self::sentinel_rect(), self.sentinel);
+                }
+                ctx.fill_rect(Self::left_rect(), self.left);
+                ctx.fill_rect(Self::right_rect(), self.right);
+            }
+            for i in 0..self.extra_rects {
+                let x = (i % 64) as f32;
+                let y = ((i / 64) % 48) as f32;
+                ctx.fill_rect(
+                    y901_ui::Rect::new(x, y, 1.0, 1.0),
+                    y901_ui::Color::rgb(0.1, 0.2, 0.3),
+                );
+            }
+        }
+
+        fn semantics(&self) -> y901_ui::Semantics {
+            y901_ui::Semantics::default()
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+    }
+
+    struct ImagePatchScene {
+        rect: y901_ui::Rect,
+        pattern: Option<y901_ui::image::TextureId>,
+        right: Option<y901_ui::image::TextureId>,
+        accent: Option<y901_ui::image::TextureId>,
+        accent_tint: y901_ui::Color,
+        sentinel: y901_ui::Color,
+    }
+
+    impl ImagePatchScene {
+        fn new() -> Self {
+            Self {
+                rect: y901_ui::Rect::ZERO,
+                pattern: None,
+                right: None,
+                accent: None,
+                accent_tint: y901_ui::Color::rgb(1.0, 1.0, 0.0),
+                sentinel: y901_ui::Color::rgb(0.0, 1.0, 0.0),
+            }
+        }
+
+        fn left_dirty() -> y901_ui::Rect {
+            y901_ui::Rect::new(10.0, 10.0, 40.0, 40.0)
+        }
+
+        fn right_dirty() -> y901_ui::Rect {
+            y901_ui::Rect::new(110.0, 10.0, 40.0, 40.0)
+        }
+
+        fn sentinel_rect() -> y901_ui::Rect {
+            y901_ui::Rect::new(65.0, 45.0, 30.0, 30.0)
+        }
+
+        fn pattern_rect() -> y901_ui::Rect {
+            // 故意跨过左脏区右边界（x=50），验证局部帧是裁 UV 而不是重新 fit。
+            y901_ui::Rect::new(20.0, 20.0, 60.0, 20.0)
+        }
+
+        fn accent_left_rect() -> y901_ui::Rect {
+            y901_ui::Rect::new(36.0, 16.0, 12.0, 12.0)
+        }
+
+        fn right_image_rect() -> y901_ui::Rect {
+            y901_ui::Rect::new(112.0, 12.0, 32.0, 32.0)
+        }
+
+        fn accent_right_rect() -> y901_ui::Rect {
+            y901_ui::Rect::new(130.0, 28.0, 14.0, 14.0)
+        }
+
+        fn ensure_textures(&mut self, ctx: &mut dyn y901_ui::RenderCtx) {
+            if self.pattern.is_none() {
+                // 4×1：左半红、右半绿；跨越脏区时能区分“UV 裁剪”和“重新 fit”。
+                let pixels = [
+                    255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+                ];
+                self.pattern = Some(ctx.upload_texture(4, 1, &pixels));
+            }
+            if self.right.is_none() {
+                self.right = Some(ctx.upload_texture(2, 2, &[0, 255, 255, 255].repeat(4)));
+            }
+            if self.accent.is_none() {
+                self.accent = Some(ctx.upload_texture(1, 1, &[255, 255, 255, 255]));
+            }
+        }
+    }
+
+    impl y901_ui::Widget for ImagePatchScene {
+        fn id(&self) -> &str {
+            "multi-dirty-image-scene"
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn y901_ui::TextMetrics,
+            c: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            c.constrain(y901_ui::Size::new(c.max.w, c.max.h))
+        }
+
+        fn arrange(
+            &mut self,
+            r: y901_ui::Rect,
+            _m: &dyn y901_ui::TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = r;
+        }
+
+        fn rect(&self) -> y901_ui::Rect {
+            self.rect
+        }
+
+        fn event(
+            &mut self,
+            _c: &mut y901_ui::EventCtx,
+            _e: &y901_ui::UiEvent,
+        ) -> y901_ui::EventResult {
+            y901_ui::EventResult::Ignored
+        }
+
+        fn render(&mut self, ctx: &mut dyn y901_ui::RenderCtx) {
+            self.ensure_textures(ctx);
+            ctx.fill_rect(self.rect, y901_ui::Color::rgba(0.05, 0.05, 0.07, 1.0));
+            let fill = y901_ui::image::ImageStyle {
+                fit: y901_ui::image::ImageFit::Fill,
+                tint: None,
+                clip: None,
+            };
+            if let Some(pattern) = self.pattern {
+                ctx.draw_image(Self::pattern_rect(), pattern, fill);
+            }
+            if let Some(accent) = self.accent {
+                ctx.draw_image(
+                    Self::accent_left_rect(),
+                    accent,
+                    y901_ui::image::ImageStyle {
+                        tint: Some(self.accent_tint),
+                        ..fill
+                    },
+                );
+            }
+            if let Some(right) = self.right {
+                ctx.draw_image(Self::right_image_rect(), right, fill);
+            }
+            if let Some(accent) = self.accent {
+                ctx.draw_image(
+                    Self::accent_right_rect(),
+                    accent,
+                    y901_ui::image::ImageStyle {
+                        tint: Some(self.accent_tint),
+                        ..fill
+                    },
+                );
+            }
+            ctx.fill_rect(Self::sentinel_rect(), self.sentinel);
+        }
+
+        fn semantics(&self) -> y901_ui::Semantics {
+            y901_ui::Semantics::default()
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+    }
+
+    fn skip_gpu(reason: &str) {
+        let path = std::env::temp_dir().join("y901-test-skips.txt");
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|err| panic!("无法打开测试跳过标记 {}：{err}", path.display()));
+        writeln!(f, "SKIP[GPU]: multi dirty submit: {reason}")
+            .unwrap_or_else(|err| panic!("无法写入测试跳过标记 {}：{err}", path.display()));
+        eprintln!("SKIP[GPU]: multi dirty submit: {reason}");
+    }
+
+    fn device_removed(error: &str) -> bool {
+        error.contains("0x887A0005") || error.contains("DXGI_ERROR_DEVICE_REMOVED")
+    }
+
+    fn render_snapshot(
+        window: &mut Window,
+        tree: &mut UiTree,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        window.request_snapshot();
+        window
+            .render_inner(tree, 0)
+            .map_err(|error| error.to_string())?;
+        window
+            .take_snapshot()
+            .ok_or_else(|| "渲染成功但没有产生快照".to_string())
+    }
+
+    fn rgba_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i + 2], pixels[i + 1], pixels[i], pixels[i + 3]]
+    }
+
+    fn assert_region_matches(
+        a: &(Vec<u8>, u32, u32),
+        b: &(Vec<u8>, u32, u32),
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) {
+        assert_eq!(a.1, b.1, "对比帧宽度不一致");
+        assert_eq!(a.2, b.2, "对比帧高度不一致");
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pa = rgba_at(&a.0, a.1, x, y);
+                let pb = rgba_at(&b.0, b.1, x, y);
+                assert_eq!(
+                    pa, pb,
+                    "局部多脏区重绘与整窗重绘在 ({x},{y}) 不一致：{pa:?} vs {pb:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_dirty_submits_full_stream_once_and_preserves_clean_pixels() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+        let options = y901_runtime::Options::new("multi dirty submit".to_string(), 160, 120);
+        let mut window = match Window::create(&options) {
+            Ok(w) => w,
+            Err(err) => {
+                skip_gpu(&format!("无法创建 D3D11 窗口：{err}"));
+                return;
+            }
+        };
+        if window.backend.is_none() {
+            skip_gpu("窗口运行在软渲染模式（Y901_FORCE_SOFT）");
+            return;
+        }
+
+        let mut tree = UiTree::new(Box::new(PatchScene::new()));
+        window.resize(&mut tree);
+        tree.invalidate_all();
+        let baseline = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("基线快照失败：{error}"),
+        };
+        let baseline_sentinel = rgba_at(&baseline.0, baseline.1, 80, 60);
+        assert!(
+            baseline_sentinel[1] > 180 && baseline_sentinel[0] < 40 && baseline_sentinel[2] < 40,
+            "基线哨兵像素应为绿色，实际 {baseline_sentinel:?}"
+        );
+        let (baseline_probe, baseline_pushed) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (backend.gfx.last_submit_probe(), backend.instance_count())
+        };
+        assert_eq!(baseline_probe.dirty_rects, 1, "整窗帧按一块脏区统计");
+        assert_eq!(
+            baseline_probe.local_clear_draws, 0,
+            "整窗清屏走 ClearRenderTargetView，不产生局部背景 quad"
+        );
+        assert_eq!(baseline_probe.ui_draw_calls, 1);
+        assert_eq!(
+            baseline_probe.ui_instances_submitted,
+            baseline_pushed as u64
+        );
+        assert_eq!(baseline_probe.instance_buffer_updates, 1);
+
+        {
+            let scene = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<PatchScene>())
+                .expect("根节点必须是 PatchScene");
+            scene.left = y901_ui::Color::rgb(1.0, 0.0, 0.0);
+            scene.right = y901_ui::Color::rgb(0.0, 1.0, 1.0);
+            scene.show_sentinel = false;
+        }
+        tree.invalidate_rect(PatchScene::left_rect());
+        tree.invalidate_rect(PatchScene::right_rect());
+        assert!(!tree.dirty().is_full(), "前提：必须走局部多脏区路径");
+        assert_eq!(tree.dirty().len(), 2, "前提：两个不相交脏区不得被合并");
+
+        let partial = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("局部多脏区渲染时 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("局部多脏区帧失败：{error}"),
+        };
+        let (probe, pushed) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (backend.gfx.last_submit_probe(), backend.instance_count())
+        };
+        assert_eq!(probe.dirty_rects, 2);
+        assert_eq!(probe.local_clear_draws, 2, "每块局部脏区仍需各自清背景");
+        assert_eq!(
+            probe.instance_buffer_updates, 1,
+            "实例流每帧只允许一次 Map/上传"
+        );
+        assert_eq!(
+            probe.instance_upload_bytes,
+            pushed as u64 * std::mem::size_of::<y901_runtime::gfx::GfxInstance>() as u64
+        );
+        assert_eq!(
+            probe.ui_draw_calls, 1,
+            "无图片批次时，多个脏区只能提交一次 UI DrawInstanced"
+        );
+        assert_eq!(
+            probe.ui_instances_submitted, pushed as u64,
+            "每个实例只能被提交一次；旧实现会按脏区数量重复提交整段实例流"
+        );
+
+        let partial_left = rgba_at(&partial.0, partial.1, 20, 20);
+        let partial_right = rgba_at(&partial.0, partial.1, 120, 20);
+        let partial_sentinel = rgba_at(&partial.0, partial.1, 80, 60);
+        assert!(
+            partial_left[0] > 180 && partial_left[1] < 40 && partial_left[2] < 40,
+            "左脏区应更新为红色，实际 {partial_left:?}"
+        );
+        assert!(
+            partial_right[1] > 180 && partial_right[2] > 180 && partial_right[0] < 40,
+            "右脏区应更新为青色，实际 {partial_right:?}"
+        );
+        assert_eq!(
+            partial_sentinel, baseline_sentinel,
+            "脏区外的旧像素不得被清除或重绘"
+        );
+
+        tree.invalidate_all();
+        let full = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("整窗对照帧的 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("整窗对照帧失败：{error}"),
+        };
+        let full_sentinel = rgba_at(&full.0, full.1, 80, 60);
+        assert_ne!(
+            full_sentinel, baseline_sentinel,
+            "整窗重绘应清掉已停止绘制的哨兵，证明局部帧确实保留了脏区外像素"
+        );
+        // 最强等价性检查：同一份新内容，多脏区局部帧与整窗帧在脏区内部
+        // 必须逐像素一致（覆盖清屏范围、实例裁剪和混合顺序）。
+        assert_region_matches(&partial, &full, 11, 11, 39, 39);
+        assert_region_matches(&partial, &full, 111, 11, 139, 39);
+
+        // 单脏区路径不能因为多脏区优化而退化或改变提交语义。
+        {
+            let scene = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<PatchScene>())
+                .expect("根节点必须是 PatchScene");
+            scene.left = y901_ui::Color::rgb(1.0, 0.0, 1.0);
+        }
+        tree.invalidate_rect(PatchScene::left_rect());
+        assert!(!tree.dirty().is_full());
+        assert_eq!(tree.dirty().len(), 1, "前提：单脏区路径");
+        let single = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("单脏区渲染时 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("单脏区帧失败：{error}"),
+        };
+        let (single_probe, single_pushed) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (backend.gfx.last_submit_probe(), backend.instance_count())
+        };
+        assert_eq!(single_probe.dirty_rects, 1);
+        assert_eq!(single_probe.local_clear_draws, 1);
+        assert_eq!(single_probe.instance_buffer_updates, 1);
+        assert_eq!(single_probe.ui_draw_calls, 1);
+        assert_eq!(single_probe.ui_instances_submitted, single_pushed as u64);
+        let single_left = rgba_at(&single.0, single.1, 20, 20);
+        assert!(
+            single_left[0] > 180 && single_left[1] < 40 && single_left[2] > 180,
+            "左脏区应更新为品红，实际 {single_left:?}"
+        );
+        let single_right = rgba_at(&single.0, single.1, 120, 20);
+        assert_eq!(
+            single_right, partial_right,
+            "单脏区帧不得改写未标脏的右侧区域"
+        );
+    }
+
+    /// 多脏区 + 图片批次：验证图片在脏区内按 UV 裁剪（而不是重新 fit），
+    /// 不同纹理批次不会串用纹理，绘制顺序、脏区外哨兵和整窗结果都一致。
+    #[test]
+    fn multi_dirty_image_batches_are_clipped_and_ordered() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+        let options = y901_runtime::Options::new("multi dirty images".to_string(), 160, 120);
+        let mut window = match Window::create(&options) {
+            Ok(w) => w,
+            Err(err) => {
+                skip_gpu(&format!("无法创建 D3D11 窗口：{err}"));
+                return;
+            }
+        };
+        if window.backend.is_none() {
+            skip_gpu("窗口运行在软渲染模式（Y901_FORCE_SOFT）");
+            return;
+        }
+
+        let mut tree = UiTree::new(Box::new(ImagePatchScene::new()));
+        window.resize(&mut tree);
+        tree.invalidate_all();
+        let baseline = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("图片基线帧的 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("图片基线帧失败：{error}"),
+        };
+        let (baseline_probe, baseline_pushed) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (backend.gfx.last_submit_probe(), backend.instance_count())
+        };
+        assert_eq!(baseline_probe.dirty_rects, 1);
+        assert_eq!(baseline_probe.instance_buffer_updates, 1);
+        assert_eq!(
+            baseline_probe.ui_instances_submitted,
+            baseline_pushed as u64
+        );
+        assert_eq!(
+            baseline_probe.image_draw_calls, 4,
+            "基线应提交 4 个图片批次（pattern / 两个 accent / right）"
+        );
+        assert_eq!(baseline_probe.image_instances_submitted, 4);
+        assert_eq!(
+            baseline_probe.ui_draw_calls, 6,
+            "两个图集 gap + 四个图片批次"
+        );
+
+        let pattern_left = rgba_at(&baseline.0, baseline.1, 27, 35);
+        let pattern_right = rgba_at(&baseline.0, baseline.1, 70, 35);
+        let accent_left = rgba_at(&baseline.0, baseline.1, 40, 22);
+        let right_image = rgba_at(&baseline.0, baseline.1, 120, 20);
+        let accent_right = rgba_at(&baseline.0, baseline.1, 135, 32);
+        let baseline_sentinel = rgba_at(&baseline.0, baseline.1, 80, 60);
+        assert!(
+            pattern_left[0] > 180 && pattern_left[1] < 80 && pattern_left[2] < 80,
+            "4×1 纹理左半应为红色，实际 {pattern_left:?}"
+        );
+        assert!(
+            pattern_right[1] > 180 && pattern_right[0] < 80 && pattern_right[2] < 80,
+            "4×1 纹理右半应为绿色，实际 {pattern_right:?}"
+        );
+        assert!(
+            accent_left[0] > 180 && accent_left[1] > 180 && accent_left[2] < 80,
+            "左侧 accent 应盖在 pattern 之上并显示黄色 tint，实际 {accent_left:?}"
+        );
+        assert!(
+            right_image[1] > 180 && right_image[2] > 180 && right_image[0] < 80,
+            "右侧批次应绑定青色纹理，实际 {right_image:?}"
+        );
+        assert!(
+            accent_right[0] > 180 && accent_right[1] > 180 && accent_right[2] < 80,
+            "右侧 accent 应盖在青色图之上，实际 {accent_right:?}"
+        );
+        assert!(
+            baseline_sentinel[1] > 180 && baseline_sentinel[0] < 80 && baseline_sentinel[2] < 80,
+            "基线哨兵应为绿色，实际 {baseline_sentinel:?}"
+        );
+
+        {
+            let scene = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ImagePatchScene>())
+                .expect("根节点必须是 ImagePatchScene");
+            scene.accent_tint = y901_ui::Color::rgb(1.0, 0.0, 1.0);
+            scene.sentinel = y901_ui::Color::rgb(1.0, 0.5, 0.0);
+        }
+        tree.invalidate_rect(ImagePatchScene::left_dirty());
+        tree.invalidate_rect(ImagePatchScene::right_dirty());
+        assert!(!tree.dirty().is_full());
+        assert_eq!(tree.dirty().len(), 2);
+        let partial = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("图片多脏区帧的 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("图片多脏区帧失败：{error}"),
+        };
+        let (partial_probe, partial_pushed) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (backend.gfx.last_submit_probe(), backend.instance_count())
+        };
+        assert_eq!(partial_probe.dirty_rects, 2);
+        assert_eq!(partial_probe.local_clear_draws, 2);
+        assert_eq!(partial_probe.instance_buffer_updates, 1);
+        assert_eq!(partial_probe.ui_instances_submitted, partial_pushed as u64);
+        assert_eq!(
+            partial_probe.image_draw_calls, 4,
+            "两脏区仍应各提交两个图片批次，且不能被整窗 scissor 合并成一次"
+        );
+        assert_eq!(partial_probe.image_instances_submitted, 4);
+        assert_eq!(partial_probe.ui_draw_calls, 6);
+
+        let partial_pattern = rgba_at(&partial.0, partial.1, 42, 35);
+        assert!(
+            partial_pattern[0] > 180 && partial_pattern[1] < 80 && partial_pattern[2] < 80,
+            "跨脏区边界的 pattern 必须按 UV 裁剪：脏区内 x=42 应仍为红色；\
+             若把目标矩形先裁再 fit，会错误显示为纹理右半的绿色。实际 {partial_pattern:?}"
+        );
+        let partial_accent = rgba_at(&partial.0, partial.1, 40, 22);
+        assert!(
+            partial_accent[0] > 180 && partial_accent[2] > 180 && partial_accent[1] < 80,
+            "accent 批次必须晚于 pattern 绘制，实际 {partial_accent:?}"
+        );
+        let partial_right = rgba_at(&partial.0, partial.1, 120, 20);
+        assert!(
+            partial_right[1] > 180 && partial_right[2] > 180 && partial_right[0] < 80,
+            "右侧图片批次必须绑定自己的青色纹理，实际 {partial_right:?}"
+        );
+        let partial_right_accent = rgba_at(&partial.0, partial.1, 135, 32);
+        assert!(
+            partial_right_accent[0] > 180
+                && partial_right_accent[2] > 180
+                && partial_right_accent[1] < 80,
+            "右侧 accent 必须晚于青色图绘制，实际 {partial_right_accent:?}"
+        );
+        assert_eq!(
+            rgba_at(&partial.0, partial.1, 80, 60),
+            baseline_sentinel,
+            "脏区外哨兵不得被图片批次改写"
+        );
+        assert_eq!(
+            rgba_at(&partial.0, partial.1, 70, 35),
+            pattern_right,
+            "跨脏区边界的 pattern 右半在局部帧中应保留基线像素"
+        );
+
+        tree.invalidate_all();
+        let full = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("图片整窗对照帧的 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("图片整窗对照帧失败：{error}"),
+        };
+        let full_sentinel = rgba_at(&full.0, full.1, 80, 60);
+        assert!(
+            full_sentinel[0] > 180 && full_sentinel[2] < 80,
+            "整窗帧应显示新的橙色哨兵，实际 {full_sentinel:?}"
+        );
+        assert_ne!(full_sentinel, baseline_sentinel);
+
+        assert_region_matches(&partial, &full, 11, 11, 49, 49);
+        assert_region_matches(&partial, &full, 111, 11, 149, 49);
+        // pattern 跨越左脏区边界：边界外的基线像素也应与整窗一致。
+        assert_region_matches(&partial, &full, 52, 22, 78, 38);
+    }
+
+    /// 低层 API 的安全默认：未声明预裁剪的局部帧必须逐脏区 scissor 提交，
+    /// 即使实例流没有按脏区裁剪也不能画到脏区外。这里强制 Window 走 fallback。
+    #[test]
+    fn safe_dirty_fallback_keeps_per_rect_scissor_semantics() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+        let options = y901_runtime::Options::new("safe dirty fallback".to_string(), 160, 120);
+        let mut window = match Window::create(&options) {
+            Ok(w) => w,
+            Err(err) => {
+                skip_gpu(&format!("无法创建 D3D11 窗口：{err}"));
+                return;
+            }
+        };
+        if window.backend.is_none() {
+            skip_gpu("窗口运行在软渲染模式（Y901_FORCE_SOFT）");
+            return;
+        }
+        window.force_safe_dirty = true;
+
+        let mut tree = UiTree::new(Box::new(PatchScene::new()));
+        window.resize(&mut tree);
+        tree.invalidate_all();
+        let baseline = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("安全 fallback 基线帧的 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("安全 fallback 基线帧失败：{error}"),
+        };
+        let baseline_sentinel = rgba_at(&baseline.0, baseline.1, 80, 60);
+
+        {
+            let scene = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<PatchScene>())
+                .expect("根节点必须是 PatchScene");
+            scene.left = y901_ui::Color::rgb(1.0, 0.0, 0.0);
+            scene.right = y901_ui::Color::rgb(0.0, 1.0, 1.0);
+            scene.show_sentinel = false;
+        }
+        tree.invalidate_rect(PatchScene::left_rect());
+        tree.invalidate_rect(PatchScene::right_rect());
+        assert_eq!(tree.dirty().len(), 2);
+        let partial = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("安全 fallback 局部帧的 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("安全 fallback 局部帧失败：{error}"),
+        };
+        let (probe, pushed) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (backend.gfx.last_submit_probe(), backend.instance_count())
+        };
+        assert_eq!(probe.dirty_rects, 2);
+        assert_eq!(probe.local_clear_draws, 2);
+        assert_eq!(probe.instance_buffer_updates, 1);
+        assert_eq!(
+            probe.ui_draw_calls, 2,
+            "安全 fallback 必须按脏区各提交一次整段实例流"
+        );
+        assert_eq!(
+            probe.ui_instances_submitted,
+            2 * pushed as u64,
+            "fallback 的实例提交量应随脏区数线性增长，而不是合并提交"
+        );
+        let left = rgba_at(&partial.0, partial.1, 20, 20);
+        let right = rgba_at(&partial.0, partial.1, 120, 20);
+        assert!(
+            left[0] > 180 && left[1] < 40 && left[2] < 40,
+            "左侧应为红色：{left:?}"
+        );
+        assert!(
+            right[1] > 180 && right[2] > 180 && right[0] < 40,
+            "右侧应为青色：{right:?}"
+        );
+        assert_eq!(
+            rgba_at(&partial.0, partial.1, 80, 60),
+            baseline_sentinel,
+            "逐脏区 scissor fallback 不得改写脏区外像素"
+        );
+    }
+
+    /// 空实例流：仍要清屏并上屏，但不得上传实例缓冲，也不得提交零实例 Draw。
+    #[test]
+    fn empty_instance_stream_skips_upload_and_ui_draw() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+        let options = y901_runtime::Options::new("empty instance stream".to_string(), 64, 48);
+        let mut window = match Window::create(&options) {
+            Ok(w) => w,
+            Err(err) => {
+                skip_gpu(&format!("无法创建 D3D11 窗口：{err}"));
+                return;
+            }
+        };
+        if window.backend.is_none() {
+            skip_gpu("窗口运行在软渲染模式（Y901_FORCE_SOFT）");
+            return;
+        }
+
+        let mut scene = PatchScene::new();
+        scene.show_content = false;
+        let mut tree = UiTree::new(Box::new(scene));
+        window.resize(&mut tree);
+        tree.invalidate_all();
+        let frame = match render_snapshot(&mut window, &mut tree) {
+            Ok(frame) => frame,
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("空帧渲染时 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("空帧渲染失败：{error}"),
+        };
+        let (probe, pushed) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (backend.gfx.last_submit_probe(), backend.instance_count())
+        };
+        assert_eq!(pushed, 0, "前提：该帧没有生成任何实例");
+        assert_eq!(probe.dirty_rects, 1);
+        assert_eq!(probe.local_clear_draws, 0, "整窗清屏不产生局部背景 quad");
+        assert_eq!(probe.instance_buffer_updates, 0, "空实例流不得上传缓冲");
+        assert_eq!(probe.instance_upload_bytes, 0);
+        assert_eq!(probe.ui_draw_calls, 0, "空实例流不得提交 DrawInstanced");
+        assert_eq!(probe.ui_instances_submitted, 0);
+
+        let pixel = rgba_at(&frame.0, frame.1, 32, 24);
+        assert!(
+            pixel[0] <= 16 && pixel[1] <= 16 && pixel[2] <= 24 && pixel[3] >= 250,
+            "空帧应为清屏色，实际 {pixel:?}"
+        );
+    }
+
+    /// 大量实例：容量不足时必须扩容，但整帧仍然只上传一次、只提交一次。
+    #[test]
+    fn instance_capacity_expands_for_large_stream() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
+        let options = y901_runtime::Options::new("large instance stream".to_string(), 64, 48);
+        let mut window = match Window::create(&options) {
+            Ok(w) => w,
+            Err(err) => {
+                skip_gpu(&format!("无法创建 D3D11 窗口：{err}"));
+                return;
+            }
+        };
+        if window.backend.is_none() {
+            skip_gpu("窗口运行在软渲染模式（Y901_FORCE_SOFT）");
+            return;
+        }
+
+        let extra = crate::backend::d3d11::INSTANCE_CAPACITY + 1;
+        let mut scene = PatchScene::new();
+        scene.show_content = false;
+        scene.show_sentinel = false;
+        scene.extra_rects = extra;
+        let mut tree = UiTree::new(Box::new(scene));
+        window.resize(&mut tree);
+        tree.invalidate_all();
+        match render_snapshot(&mut window, &mut tree) {
+            Ok(_) => {}
+            Err(error) if device_removed(&error) => {
+                skip_gpu(&format!("大量实例渲染时 D3D 设备不可用：{error}"));
+                return;
+            }
+            Err(error) => panic!("大量实例渲染失败：{error}"),
+        }
+
+        let (probe, pushed, capacity) = {
+            let backend = window.backend.as_ref().expect("D3D11 后端");
+            (
+                backend.gfx.last_submit_probe(),
+                backend.instance_count(),
+                backend.gfx.instance_capacity(),
+            )
+        };
+        assert_eq!(pushed, extra, "所有实例都必须进入本次提交");
+        assert!(
+            capacity > crate::backend::d3d11::INSTANCE_CAPACITY,
+            "超过初始容量后必须扩容，实际容量 {capacity}"
+        );
+        assert!(capacity >= extra, "扩容容量必须装下全部实例");
+        assert_eq!(probe.instance_buffer_updates, 1);
+        assert_eq!(
+            probe.instance_upload_bytes,
+            extra as u64 * std::mem::size_of::<y901_runtime::gfx::GfxInstance>() as u64
+        );
+        assert_eq!(probe.ui_draw_calls, 1);
+        assert_eq!(probe.ui_instances_submitted, extra as u64);
     }
 }
 
