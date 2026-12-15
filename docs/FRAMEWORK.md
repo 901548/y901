@@ -130,6 +130,10 @@ unicode-segmentation，按文本/样式/宽度/feature 缓存行盒。详见 `TE
 
 框架命令与应用命令分离，避免控件直接调用业务逻辑。跨窗口操作由窗口会话句柄完成。
 
+命令随产生它的树代际一起入队。`UiTree::replace_root` 切换命令代际，并丢弃旧树在
+失焦、卸载期间产生但尚未消费的命令；旧代 `Command::Node` 也不会再触发级联。
+`UiTree::drain_commands` 只消费当前主树代际的命令，新树产生的命令不受影响。
+
 ## 无障碍
 
 `Widget::semantics` 是唯一语义来源。启用 `a11y` 后：

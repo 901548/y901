@@ -832,13 +832,15 @@ impl DrainedCommand {
 struct PendingCommand {
     command: crate::command::Command,
     cancel: Option<TaskCancellation>,
+    generation: u64,
 }
 
 impl PendingCommand {
-    fn untracked(command: crate::command::Command) -> Self {
+    fn untracked(command: crate::command::Command, generation: u64) -> Self {
         Self {
             command,
             cancel: None,
+            generation,
         }
     }
 
@@ -962,6 +964,11 @@ pub struct UiTree {
     spare: FastMap<u64, NodeData>,
     /// 组件在本轮分发中产生的命令，等待 `drain_commands` 处理。
     pending: Vec<PendingCommand>,
+    /// 当前主树的命令代际。
+    ///
+    /// `replace_root` 会切换代际，使旧树卸载/失焦期间产生的命令不能在新 registry
+    /// 上被误当成真实用户操作执行。
+    command_generation: u64,
     /// 布局记忆化 + 脏传播。
     cache: crate::layout::LayoutCache,
     /// 本帧待重绘区域。
@@ -1334,6 +1341,7 @@ impl UiTree {
                             cancel,
                             shared_cancel,
                         }),
+                        generation: self.command_generation,
                     });
                     worked = true;
                 }
@@ -1402,6 +1410,7 @@ impl UiTree {
             nodes: fast_map(),
             spare: fast_map(),
             pending: Vec::new(),
+            command_generation: 0,
             cache: crate::layout::LayoutCache::new(),
             // 首帧必须整窗绘制
             dirty: DirtyRegion::full(),
@@ -1553,7 +1562,8 @@ impl UiTree {
             });
         }
         let command = shortcut.command().clone();
-        self.pending.push(PendingCommand::untracked(command));
+        self.pending
+            .push(PendingCommand::untracked(command, self.command_generation));
         true
     }
 
@@ -2907,6 +2917,8 @@ impl UiTree {
     /// - 清空节点索引、绘制/命中顺序、焦点路径与布局缓存，并请求下一次布局和整窗重绘；
     /// - 记录替换前的焦点 id；若新主树里存在同 id 且可聚焦、未禁用、路径打开，
     ///   则重新派发 `Focus(true)` 恢复焦点。
+    /// - 作废旧树尚未消费的命令：合成 `Focus(false)`、旧树卸载等产生的命令仍归旧代，
+    ///   新树挂载前切换到新代；仅新树后续产生的命令可被 runtime 消费。
     ///
     /// 返回：`true` 表示旧焦点已在新树中恢复；`false` 表示没有旧焦点或无法恢复。
     ///
@@ -2954,6 +2966,14 @@ impl UiTree {
         self.last_semantic.clear();
         self.rev.clear();
         self.pending_semantic.clear();
+
+        // 旧树已完成失焦与卸载；从这里开始产生的命令都属于新树。旧代待消费命令
+        // 也不能跨树执行：新 registry 可能把同 id/同名命令解析到完全不同的控件。
+        let command_generation = self.next_generation;
+        self.next_generation += 1;
+        self.command_generation = command_generation;
+        self.pending
+            .retain(|pending| pending.generation == command_generation);
 
         let invalidation = self.invalidation_queue.clone();
         mount_recursive(self.root.as_mut(), &invalidation);
@@ -6072,10 +6092,11 @@ impl UiTree {
             // 这个结果 —— 不标脏的话控件状态变了、屏幕却不刷新。
             self.invalidate(&target);
         }
+        let command_generation = self.command_generation;
         self.pending.extend(
             std::mem::take(&mut ctx.commands)
                 .into_iter()
-                .map(PendingCommand::untracked),
+                .map(|command| PendingCommand::untracked(command, command_generation)),
         );
 
         // 组件请求的 IME 候选窗位置：留给应用层下一帧落实。
@@ -6208,6 +6229,9 @@ impl UiTree {
     ///
     /// 返回的只有 App 级命令。Node 级命令可能级联产生新命令，
     /// 这里用固定轮数上限防止组件互相触发形成死循环。
+    ///
+    /// 树替换（[`Self::replace_root`]）会作废旧树尚未消费的命令；本方法只处理
+    /// 当前命令代际。旧代 `Command::Node` 也不会再触发级联。
     pub fn drain_commands(&mut self) -> Vec<crate::command::Command> {
         self.drain_commands_for_runtime()
             .into_iter()
@@ -6222,6 +6246,9 @@ impl UiTree {
     /// This is intentionally runtime-facing rather than general API: a Host can
     /// cancel a shared token while handling one command, so cancellation must be
     /// re-checked immediately before every subsequent `Host::command` call.
+    ///
+    /// Commands left over from a replaced root generation are discarded,
+    /// including stale `Command::Node` entries and any cascade they would trigger.
     #[doc(hidden)]
     pub fn drain_commands_for_runtime(&mut self) -> Vec<DrainedCommand> {
         let mut app_commands = Vec::new();
@@ -6231,7 +6258,7 @@ impl UiTree {
             }
             let batch = std::mem::take(&mut self.pending);
             for pending in batch {
-                if pending.is_cancelled() {
+                if pending.generation != self.command_generation || pending.is_cancelled() {
                     continue;
                 }
                 match pending.command {
@@ -9916,8 +9943,12 @@ mod focus_reconcile_tests {
 #[cfg(test)]
 mod root_state_tests {
     use super::*;
+    use crate::command::Command;
+    use crate::json::Json;
     use crate::layout::LayoutCache;
     use crate::widget::Constraints;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     struct Metrics;
 
@@ -9933,6 +9964,99 @@ mod root_state_tests {
         fn scale(&self) -> f32 {
             1.0
         }
+    }
+
+    struct FocusCommandWidget {
+        id: &'static str,
+        rect: Rect,
+        focused: Rc<Cell<bool>>,
+        focus_command: Option<Command>,
+        blur_command: Option<Command>,
+    }
+
+    impl Widget for FocusCommandWidget {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(80.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            let UiEvent::Focus(focused) = event else {
+                return EventResult::Ignored;
+            };
+            self.focused.set(*focused);
+            let command = if *focused {
+                self.focus_command.clone()
+            } else {
+                self.blur_command.clone()
+            };
+            if let Some(command) = command {
+                ctx.emit_command(command);
+            }
+            EventResult::Redraw
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct ActionCounter {
+        id: &'static str,
+        rect: Rect,
+        actions: Rc<Cell<usize>>,
+    }
+
+    impl Widget for ActionCounter {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(80.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if matches!(event, UiEvent::Action { .. }) {
+                self.actions.set(self.actions.get() + 1);
+                EventResult::Handled
+            } else {
+                EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
     }
 
     struct StateProbe {
@@ -10068,11 +10192,108 @@ mod root_state_tests {
         )))
     }
 
+    fn host(children: Vec<Box<dyn Widget>>) -> StateGroup {
+        StateGroup::new("host", children)
+    }
+
     fn probe<'a>(tree: &'a mut UiTree, id: &str) -> &'a mut StateProbe {
         tree.find_mut(id)
             .and_then(|node| node.as_any_mut())
             .and_then(|node| node.downcast_mut::<StateProbe>())
             .expect("StateProbe")
+    }
+
+    #[test]
+    fn replace_root_discards_old_focus_blur_command() {
+        let old_command = Command::app("commit", Json::Null);
+        let focused = Rc::new(Cell::new(false));
+        let mut tree = UiTree::new(Box::new(host(vec![Box::new(FocusCommandWidget {
+            id: "field",
+            rect: Rect::ZERO,
+            focused: Rc::clone(&focused),
+            focus_command: None,
+            blur_command: Some(old_command.clone()),
+        })])));
+        assert!(tree.set_focus(Some("field".to_string())).is_ok());
+        assert!(focused.get());
+
+        assert!(
+            !tree.replace_root(Box::new(host(Vec::new()))),
+            "新树没有 field，不能恢复旧焦点"
+        );
+        assert!(!focused.get(), "旧控件必须收到 synthetic Focus(false)");
+        assert!(tree.pending.is_empty(), "替换根时必须清理旧代命令");
+
+        let drained = tree.drain_commands();
+        assert!(
+            !drained.contains(&old_command),
+            "旧树 synthetic blur 命令不能泄漏到新树: {drained:?}"
+        );
+        assert!(drained.is_empty());
+    }
+
+    #[test]
+    fn drain_commands_filters_stale_generations_including_node_cascades() {
+        let actions = Rc::new(Cell::new(0));
+        let mut tree = UiTree::new(Box::new(host(vec![Box::new(ActionCounter {
+            id: "action-target",
+            rect: Rect::ZERO,
+            actions: Rc::clone(&actions),
+        })])));
+        let current = Command::app("current", Json::Null);
+        let current_generation = tree.command_generation;
+
+        tree.pending.push(PendingCommand::untracked(
+            current.clone(),
+            current_generation,
+        ));
+        tree.pending.push(PendingCommand::untracked(
+            Command::node("action-target", "hit", Json::Null),
+            current_generation.wrapping_add(1),
+        ));
+
+        assert_eq!(tree.drain_commands(), vec![current]);
+        assert_eq!(actions.get(), 0, "旧代 Node 命令不得触发级联");
+
+        tree.pending.push(PendingCommand::untracked(
+            Command::node("action-target", "hit", Json::Null),
+            current_generation,
+        ));
+        assert!(tree.drain_commands().is_empty());
+        assert_eq!(actions.get(), 1, "当前代 Node 命令仍应正常级联");
+    }
+
+    #[test]
+    fn replace_root_keeps_commands_emitted_by_new_focus() {
+        let old_blur = Command::app("old-blur", Json::Null);
+        let new_focus = Command::app("new-focus", Json::Null);
+        let old_focused = Rc::new(Cell::new(false));
+        let new_focused = Rc::new(Cell::new(false));
+        let mut tree = UiTree::new(Box::new(host(vec![Box::new(FocusCommandWidget {
+            id: "field",
+            rect: Rect::ZERO,
+            focused: Rc::clone(&old_focused),
+            focus_command: None,
+            blur_command: Some(old_blur),
+        })])));
+        assert!(tree.set_focus(Some("field".to_string())).is_ok());
+
+        assert!(
+            tree.replace_root(Box::new(host(vec![Box::new(FocusCommandWidget {
+                id: "field",
+                rect: Rect::ZERO,
+                focused: Rc::clone(&new_focused),
+                focus_command: Some(new_focus.clone()),
+                blur_command: None,
+            })])))
+        );
+        assert!(!old_focused.get());
+        assert!(new_focused.get());
+        assert_eq!(
+            tree.drain_commands(),
+            vec![new_focus],
+            "旧代命令作废，但新焦点产生的命令必须保留"
+        );
     }
 
     #[test]

@@ -820,6 +820,17 @@ text_area(self.notes.clone(), |text| Msg::Notes(text.to_string()))
 内部状态，应实现 `Widget::save_state` / `Widget::restore_state`；没有实现这些钩子的
 临时状态会在重建时丢失。
 
+### 整树重建与未消费命令
+
+`AppHost` 在 `Cx` 处于 dirty 状态时重建整棵树。`UiTree::replace_root` 会作废旧树在
+合成 `Focus(false)`、卸载期间产生的未消费命令，包括 `Command::Node` 及其级联；
+`UiTree::drain_commands` 只返回当前主树代际的命令，旧代命令不会在新树上执行。
+
+- `number_input` 的未提交草稿不会因无关消息触发的整树重建和合成失焦被意外提交；
+  草稿仍由 `save_state` / `restore_state` 跨重建保留。
+- 用户真实失焦仍会提交一次 change；按 Enter 仍通过 `{id}:submit` 显式提交。
+- 新树挂载及后续交互产生的新命令属于当前代，不受旧代清理影响。
+
 ## 滚动容器
 
 `scroll(child)` 包装一个子元素，例如用于日志或聊天记录的 `column`：
@@ -931,6 +942,8 @@ flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_
 
 - 每次需要刷新界面时重建整棵根树，没有细粒度 diff，也没有局部 view 更新。
 - 控件实例会随根树替换而重新挂载/卸载；未通过 `save_state` 暴露的瞬时状态会丢失。
+- 旧树卸载与合成 `Focus(false)` 产生的未消费命令会随树代际切换作废，包括
+  `Command::Node` 级联，不会在新树的命令注册表上误执行。
 - 控件自己打开的 popup/overlay 不属于主树状态，整树替换时会被关闭。
 - IME 组合态在整树重建时取消，`preedit` 不会迁移。
 - 桌面 v1.2 已提供 `run_app_many` 启动入口，但不提供跨窗口广播、共享状态或焦点

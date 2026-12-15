@@ -2314,3 +2314,115 @@ fn list_view_selected_rows_with_multiple_rows_is_ignored_in_single_select_mode()
         "单选模式下多行集合必须整次拒绝并保持当前选择"
     );
 }
+
+struct NumberInputDraftApp {
+    value: f64,
+    changes: usize,
+    submits: usize,
+}
+
+enum NumberInputDraftMsg {
+    Changed(f64),
+    Submitted(f64),
+}
+
+impl App for NumberInputDraftApp {
+    type Msg = NumberInputDraftMsg;
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            NumberInputDraftMsg::Changed(value) => {
+                self.changes += 1;
+                self.value = value;
+            }
+            NumberInputDraftMsg::Submitted(value) => {
+                assert!(value.is_finite());
+                self.submits += 1;
+            }
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        number_input(self.value, NumberInputDraftMsg::Changed)
+            .id("num")
+            .on_submit(NumberInputDraftMsg::Submitted)
+    }
+}
+
+fn number_input_display_text(tree: &mut UiTree, id: &str) -> String {
+    let mut text = None;
+    assert!(tree.with_node_mut(id, &mut |widget| {
+        let input = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<NumberInput>())
+            .expect("node should be NumberInput");
+        text = Some(input.semantics().value);
+    }));
+    text.expect("number input display text")
+}
+
+#[test]
+fn number_input_draft_is_not_committed_by_unrelated_rebuild() {
+    let (mut host, mut tree) = AppHost::new(NumberInputDraftApp {
+        value: 5.0,
+        changes: 0,
+        submits: 0,
+    });
+    tree.layout(Size::new(240.0, 80.0), &Metrics);
+
+    assert!(tree.set_focus(Some("num".to_string())).is_ok());
+    assert!(tree.drain_commands().is_empty(), "初始化与聚焦不应产生命令");
+
+    tree.dispatch(&UiEvent::Text("9".to_string()));
+    assert_eq!(number_input_display_text(&mut tree, "num"), "59");
+    assert!(
+        tree.drain_commands().is_empty(),
+        "未提交草稿本身不得产生命令"
+    );
+
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.changes, 0, "无关重建不得提交草稿");
+    assert_eq!(host.app.submits, 0, "无关重建不得触发提交");
+    assert!(
+        tree.drain_commands().is_empty(),
+        "旧树 synthetic blur 命令必须被 replace_root 丢弃"
+    );
+    assert_eq!(
+        number_input_display_text(&mut tree, "num"),
+        "59",
+        "草稿必须跨整树重建保留"
+    );
+    assert_eq!(tree.focus(), Some("num"));
+
+    assert!(tree.set_focus(None).is_ok());
+    let commands = tree.drain_commands();
+    assert_eq!(commands.len(), 1, "真实失焦必须恰好提交一次");
+    for command in commands {
+        assert!(host.command(&mut tree, command));
+    }
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.changes, 1);
+    assert_eq!(host.app.value, 59.0);
+    assert_eq!(host.app.submits, 0);
+
+    assert!(tree.set_focus(Some("num".to_string())).is_ok());
+    tree.dispatch(&UiEvent::Text("9".to_string()));
+    assert_eq!(number_input_display_text(&mut tree, "num"), "599");
+    tree.dispatch(&UiEvent::Key {
+        key: y901_ui::Key::Enter,
+        modifiers: Default::default(),
+    });
+    let commands = tree.drain_commands();
+    assert_eq!(commands.len(), 2, "Enter 应产生变更与提交两条命令");
+    for command in commands {
+        assert!(host.command(&mut tree, command));
+    }
+    host.idle(&mut tree);
+
+    assert_eq!(host.app.submits, 1);
+    assert_eq!(host.app.changes, 2);
+    assert_eq!(host.app.value, 599.0);
+}
