@@ -607,6 +607,29 @@ impl Widget for FormField {
         constraints.constrain(Size::new(desired_w, desired_h))
     }
 
+    fn measure_intrinsic(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        cache: &mut LayoutCache,
+    ) -> Size {
+        let measured = std::mem::take(&mut self.measured);
+        let measured_content_h = self.measured_content_h;
+        let scale = self.scale;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.measure(metrics, constraints, cache)
+        }));
+
+        self.measured = measured;
+        self.measured_content_h = measured_content_h;
+        self.scale = scale;
+        match result {
+            Ok(size) => size,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
         self.rect = rect;
         self.scale = metrics.scale();
@@ -795,5 +818,101 @@ impl Widget for FormField {
             return semantics;
         }
         self.apply_field_semantics(semantics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct FixedMetrics;
+
+    impl TextMetrics for FixedMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct CountingLeaf {
+        measured: Rc<Cell<u32>>,
+        rect: Rect,
+    }
+
+    impl Widget for CountingLeaf {
+        fn id(&self) -> &str {
+            "form.intrinsic-leaf"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            self.measured.set(self.measured.get() + 1);
+            let height = if constraints.max.w.is_finite() {
+                10.0
+            } else {
+                40.0
+            };
+            constraints.constrain(Size::new(constraints.max.w.min(80.0), height))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    #[test]
+    fn intrinsic_query_preserves_child_snapshot_for_arrange() {
+        let measured = Rc::new(Cell::new(0));
+        let mut field = FormField::new("form.intrinsic").child(CountingLeaf {
+            measured: measured.clone(),
+            rect: Rect::ZERO,
+        });
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        let formal = Constraints::loose(Size::new(100.0, 100.0));
+        let viewport = Rect::from_size(Size::new(100.0, 100.0));
+
+        let _ = cache.measure(&mut field, &metrics, formal);
+        field.arrange(viewport, &metrics, &mut cache);
+        assert_eq!(field.children[0].rect().h, 10.0);
+        assert_eq!(measured.get(), 1);
+
+        let _ = field.max_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 2, "intrinsic 查询应实际测量一次");
+
+        field.arrange(viewport, &metrics, &mut cache);
+        assert_eq!(
+            field.children[0].rect().h,
+            10.0,
+            "FormField 的查询不得覆盖正式 measured_content_h"
+        );
+        assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
     }
 }

@@ -87,6 +87,7 @@ runtime.run(Box::new(host), Box::new(build_tree), options)?;
 - Flex/Grid 先测量子项，再按约束定位。
 - 百分比、最小/最大尺寸、gap、padding、border 参与同一套计算。
 - DPI 变化触发重新布局。
+- `LayoutCache` 的 fresh 条件包含 constraints、layout_version、dirty、scale bits 与 font_revision；DPI/字体变化按 identity 惰性失效，不依赖全局清空。
 - 文本换行后的高度必须回填给父容器，不能裁剪。
 
 `CellGridEngine` 只是文本度量策略，不是布局系统本身。

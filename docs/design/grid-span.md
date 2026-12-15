@@ -16,7 +16,7 @@
 | 是否需要改遍历顺序 | **不需要**。跨格只影响"每个子控件的矩形怎么算"，`measure`/`arrange` 仍是线性遍历 |
 | 冲突检测怎么做 | 用**扫描线 + 每列占用位图**，O(n log n + n·rows/64)，而不是 O(单元格总数) 的占位矩阵 |
 | 最大难点 | **`Auto` 轨道的尺寸归因**——已定为差分约束 + DAG 最长路，`O(m+n)` 精确解（§6.3） |
-| 缓存风险 | `LayoutCache` 的 freshness 判据是 `(constraints, version, dirty)` —— **跨格区间变了但约束没变时会读到过期尺寸** |
+| 缓存风险 | `LayoutCache` 的 freshness 判据是 `(constraints, version, dirty, scale_bits, font_revision)` —— **跨格区间变了但约束没变时会读到过期尺寸** |
 | 可复用抽象 | 区间集合（`IntervalSet`）+ 扫描线放**`y901-core`**；约束求解放 `y901-ui` |
 | 待决策项 | **0 个**（4 个已全部确认，见 §7） |
 
@@ -114,21 +114,26 @@ O(n log n) 且 O(1) 额外空间。本设计选择掩码是因为**自动流也�
 
 ### 2.4 与布局缓存的交互
 
-`LayoutCache::measure` 的 freshness 判据（`layout.rs:163`）：
+`LayoutCache` 的 freshness 判据（`layout.rs:73`、`layout.rs:261`）：
 
 ```rust
-if self.is_fresh_by_key(key, constraints, version) { return cached_size; }
+struct MetricIdentity { scale_bits: u32, font_revision: u64 }
+
+if self.is_fresh_by_key(key, constraints, version, identity) { return cached_size; }
 ```
 
-即 `(constraints, version, dirty)` 三者都没变才复用。
+即 `(constraints, version, dirty, scale_bits, font_revision)` 全部一致才复用。
+DPI 或字体引擎代次变化会让 identity 不匹配，条目在下一次读取时惰性 miss，
+而不是全局清空。
 
 **问题**：一个子控件从 `span (1×1)` 改成 `(1×2)`，但**两格的合并尺寸恰好等于原来的单格尺寸**
 （比如两列各 100px，合并后 200px ≠ 100px —— 实际上几乎总会变；但"从跨 2 列改成跨 3 列、
 而第 3 列是 0 宽"这种病态情况会相等）。
 
 **结论**：`constraints` 相等就复用是**正确**的 —— 因为控件的测量结果只依赖约束，
-不依赖"我占了几个格"。**但** `Grid` 自己的 `layout_version()` 必须 bump，
-否则 `Grid` 的轨道重算结果会被复用。
+不依赖"我占了几个格"。`MetricIdentity` 只补充全局度量环境的 freshness，不会改变
+`Grid` 的 constraints 语义：跨格仍只改变 `child_rects()` 生成的格子约束。
+**但** `Grid` 自己的 `layout_version()` 必须 bump，否则 `Grid` 的轨道重算结果会被复用。
 
 `【已决策-③】` `Grid::place()` **自动 bump `layout_version`**。
 倾向"是"（否则用户改了 span 却看不到变化，是更难排查的 bug），但这会让 `place` 有副作用。

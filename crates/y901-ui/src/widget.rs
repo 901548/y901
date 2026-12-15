@@ -2530,11 +2530,28 @@ pub trait Widget {
         self.max_content_size(metrics, cache)
     }
 
+    /// intrinsic 查询入口：必须返回测量结果，但不得提交正式布局快照。
+    ///
+    /// 默认实现兼容只读 `measure` 的控件；Flex/Grid/FormField/ScrollView 等
+    /// 在 `measure` 中写入 arrange 所需快照的容器必须覆盖本方法，隔离这些字段。
+    /// 查询期间 `LayoutCache` 会使用独立 entry 表，不回写正式父链或 dirty 状态。
+    fn measure_intrinsic(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        cache: &mut crate::layout::LayoutCache,
+    ) -> Size {
+        self.measure(metrics, constraints, cache)
+    }
+
     /// 最大内容尺寸（`max-content`）：不因父宽度而折行时的自然尺寸。
     ///
-    /// 默认实现用两轴无界约束调用 [`Widget::measure`]，因此旧控件无需改动即可
-    /// 获得一个可用的保守值。容器应通过 `cache` 测量子控件，保持去重与脏标记
-    /// 语义不变。
+    /// 默认实现用两轴无界约束调用 [`Widget::measure_intrinsic`]，因此旧控件
+    /// 无需改动即可获得一个可用的保守值，同时不会污染正式布局缓存与快照。
+    ///
+    /// 覆盖实现同样必须保持查询语义：需要执行 `measure` 时调用
+    /// [`Widget::measure_intrinsic`]，不得直接提交正式 arrange 快照。框架的生产
+    /// intrinsic 入口会把整个查询包在隔离作用域中，第三方调用方也应遵守此契约。
     fn max_content_size(
         &mut self,
         metrics: &dyn TextMetrics,
@@ -2545,7 +2562,7 @@ pub trait Widget {
             min: Size::ZERO,
             unbounded: Axis2::BOTH,
         };
-        self.measure(metrics, constraints, cache)
+        cache.with_intrinsic(|cache| self.measure_intrinsic(metrics, constraints, cache))
     }
 
     /// 最终宽度已知后，回填依赖宽度的内容高度。

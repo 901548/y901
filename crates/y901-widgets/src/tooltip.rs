@@ -210,7 +210,7 @@ impl Widget for TooltipHost {
         c: Constraints,
         cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        let size = self.child.measure(m, c, cache);
+        let size = cache.measure(self.child.as_mut(), m, c);
         c.constrain(size)
     }
 
@@ -301,9 +301,11 @@ impl Widget for TooltipHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
-    use y901_ui::layout::LayoutCache;
+    use y901_ui::layout::{Flex, LayoutCache};
     use y901_ui::{MouseButton, UiTree};
 
     const W: u32 = 240;
@@ -357,6 +359,87 @@ mod tests {
 
     fn host(delay_ms: u64) -> TooltipHost {
         TooltipHost::new("h", Box::new(Box40 { rect: Rect::ZERO }), "提示文字").delay_ms(delay_ms)
+    }
+
+    struct IntrinsicLeaf {
+        measured: Rc<Cell<u32>>,
+        rect: Rect,
+    }
+
+    impl Widget for IntrinsicLeaf {
+        fn id(&self) -> &str {
+            "tooltip.intrinsic-leaf"
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            self.measured.set(self.measured.get() + 1);
+            let width = if constraints.max.w.is_finite() {
+                constraints.max.w.min(80.0)
+            } else {
+                200.0
+            };
+            constraints.constrain(Size::new(width, 10.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    #[test]
+    fn intrinsic_query_does_not_pollute_wrapped_flex_snapshot() {
+        let measured = Rc::new(Cell::new(0));
+        let mut host = TooltipHost::new(
+            "tooltip-intrinsic",
+            Box::new(Flex::row("tooltip-flex").push(Box::new(IntrinsicLeaf {
+                measured: measured.clone(),
+                rect: Rect::ZERO,
+            }))),
+            "提示文字",
+        );
+        let metrics = soft();
+        let mut cache = LayoutCache::new();
+        let formal = Constraints::loose(Size::new(100.0, 100.0));
+
+        assert_eq!(
+            cache.measure(&mut host, &metrics, formal),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        let _ = host.max_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 2, "intrinsic 查询应实际测量一次");
+
+        host.arrange(
+            Rect::from_size(Size::new(100.0, 100.0)),
+            &metrics,
+            &mut cache,
+        );
+        assert_eq!(
+            host.child.children()[0].rect().w,
+            80.0,
+            "TooltipHost 的查询不得覆盖被包裹 Flex 的正式 measured 快照"
+        );
+        assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
     }
 
     #[test]

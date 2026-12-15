@@ -1163,6 +1163,33 @@ impl Widget for StyledText {
         c.constrain(Size::new(width, height))
     }
 
+    fn measure_intrinsic(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        let layout = std::mem::take(&mut self.layout);
+        let layout_width = self.layout_width;
+        let layout_content_version = self.layout_content_version;
+        let content_h = self.content_h;
+        let ink_margin = self.ink_margin;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.measure(metrics, constraints, cache)
+        }));
+
+        self.layout = layout;
+        self.layout_width = layout_width;
+        self.layout_content_version = layout_content_version;
+        self.content_h = content_h;
+        self.ink_margin = ink_margin;
+        match result {
+            Ok(size) => size,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     fn is_width_dependent_height(&self) -> bool {
         true
     }
@@ -1315,6 +1342,7 @@ pub type RichText = StyledText;
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::rc::Rc;
 
     use y901_ui::layout::LayoutCache;
     use y901_ui::{Size, TextCaret};
@@ -1412,6 +1440,109 @@ mod tests {
         fn push_clip(&mut self, _rect: Rect) {}
 
         fn pop_clip(&mut self) {}
+    }
+
+    struct IntrinsicCacheLeaf {
+        id: &'static str,
+        measured: Rc<Cell<u32>>,
+        rect: Rect,
+    }
+
+    impl IntrinsicCacheLeaf {
+        fn new(id: &'static str, measured: Rc<Cell<u32>>) -> Self {
+            Self {
+                id,
+                measured,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for IntrinsicCacheLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            self.measured.set(self.measured.get() + 1);
+            let width = if constraints.max.w.is_finite() {
+                constraints.max.w.min(80.0)
+            } else {
+                200.0
+            };
+            constraints.constrain(Size::new(width, 10.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    struct IntrinsicCacheParent {
+        child: Box<dyn Widget>,
+    }
+
+    impl Widget for IntrinsicCacheParent {
+        fn id(&self) -> &str {
+            "public-intrinsic-parent"
+        }
+
+        fn measure(
+            &mut self,
+            metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            cache: &mut LayoutCache,
+        ) -> Size {
+            cache.measure(self.child.as_mut(), metrics, constraints)
+        }
+
+        fn max_content_size(&mut self, metrics: &dyn TextMetrics, cache: &mut LayoutCache) -> Size {
+            cache.with_intrinsic(|cache| {
+                let _ = cache.measure(
+                    self.child.as_mut(),
+                    metrics,
+                    Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+                );
+                Size::new(200.0, 10.0)
+            })
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.child.arrange(rect, metrics, cache);
+        }
+
+        fn rect(&self) -> Rect {
+            Rect::ZERO
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
     }
 
     #[test]
@@ -1563,6 +1694,84 @@ mod tests {
         assert!(
             ctx.draws.len() > 1,
             "最终宽度下应绘制多行，而不是旧宽度的一整行"
+        );
+    }
+
+    #[test]
+    fn intrinsic_query_preserves_rich_text_layout_and_render_state() {
+        let mut text = StyledText::new("rich-intrinsic");
+        text.push_text("aaaa bbbb cccc dddd eeee");
+        let metrics = CountingRuns::new();
+        let mut cache = LayoutCache::new();
+        let formal = Constraints::loose(Size::new(400.0, 400.0));
+
+        let measured = text.measure(&metrics, formal, &mut cache);
+        let formal_h = text.content_height();
+        let formal_layout_width = text.layout_width;
+        assert_eq!(formal_layout_width, Some(400.0));
+
+        let _ = text.max_content_size(&metrics, &mut cache);
+        assert_eq!(
+            text.layout_width, formal_layout_width,
+            "intrinsic 查询不得提交 layout_width"
+        );
+        assert_eq!(
+            text.content_height(),
+            formal_h,
+            "intrinsic 查询不得提交 content_h"
+        );
+        assert_eq!(text.layout_content_version, text.version);
+
+        let narrow = text
+            .height_for_width(&metrics, 60.0, &mut cache)
+            .expect("富文本高度依赖最终宽度");
+        assert!(narrow > measured.h, "窄宽度必须产生更多折行");
+        assert_eq!(text.content_height(), narrow);
+        assert_eq!(text.layout_width, Some(60.0));
+
+        text.arrange(Rect::new(0.0, 0.0, 60.0, narrow), &metrics, &mut cache);
+        assert_eq!(text.rect(), Rect::new(0.0, 0.0, 60.0, narrow));
+
+        let mut ctx = RenderRecorder::default();
+        text.render(&mut ctx);
+        assert!(ctx.draws.len() > 1, "查询后仍应按最终宽度绘制多行");
+        assert_eq!(text.layout_width, Some(60.0));
+        assert_eq!(text.layout_content_version, text.version);
+    }
+
+    #[test]
+    fn public_with_intrinsic_keeps_formal_child_cache_hit() {
+        let measured = Rc::new(Cell::new(0));
+        let mut parent = IntrinsicCacheParent {
+            child: Box::new(IntrinsicCacheLeaf::new(
+                "public-intrinsic-leaf",
+                measured.clone(),
+            )),
+        };
+        let metrics = CountingRuns::new();
+        let mut cache = LayoutCache::new();
+        let formal = Constraints::loose(Size::new(100.0, 100.0));
+
+        assert_eq!(
+            cache.measure(parent.child.as_mut(), &metrics, formal),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        assert_eq!(
+            parent.max_content_size(&metrics, &mut cache),
+            Size::new(200.0, 10.0)
+        );
+        assert_eq!(measured.get(), 2, "外部父控件应实际发起一次 query measure");
+
+        assert_eq!(
+            cache.measure(parent.child.as_mut(), &metrics, formal),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(
+            measured.get(),
+            2,
+            "public with_intrinsic 不得用 query 结果覆盖正式 Entry"
         );
     }
 }

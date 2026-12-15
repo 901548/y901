@@ -480,7 +480,11 @@ impl Grid {
         children
             .iter_mut()
             .map(|child| {
-                let width = child.min_content_size(metrics, cache).w;
+                // 包装整个 min-content 查询，连第三方 override 内部对后代的
+                // cache.measure 也落在 query 表，而不是正式布局缓存。
+                let width = cache
+                    .with_intrinsic(|cache| child.min_content_size(metrics, cache))
+                    .w;
                 if width.is_finite() {
                     width.max(0.0)
                 } else {
@@ -1533,6 +1537,40 @@ impl Widget for Grid {
             if total_w.is_finite() { total_w } else { 0.0 },
             if total_h.is_finite() { total_h } else { 0.0 },
         ))
+    }
+
+    fn measure_intrinsic(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        cache: &mut LayoutCache,
+    ) -> Size {
+        // Grid.measure 会重建列/行轨道与子项尺寸快照，供后续 arrange 复用。
+        // intrinsic 查询只返回尺寸，不提交这些快照；结构性的 auto 落位缓存
+        // 不属于尺寸快照，允许保留以避免无谓重算。
+        let col_widths = std::mem::take(&mut self.col_widths);
+        let row_heights = std::mem::take(&mut self.row_heights);
+        let col_content = std::mem::take(&mut self.col_content);
+        let row_content = std::mem::take(&mut self.row_content);
+        let child_sizes = std::mem::take(&mut self.child_sizes);
+        let child_min_widths = std::mem::take(&mut self.child_min_widths);
+        let width_dependent_height = self.width_dependent_height;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.measure(metrics, constraints, cache)
+        }));
+
+        self.col_widths = col_widths;
+        self.row_heights = row_heights;
+        self.col_content = col_content;
+        self.row_content = row_content;
+        self.child_sizes = child_sizes;
+        self.child_min_widths = child_min_widths;
+        self.width_dependent_height = width_dependent_height;
+        match result {
+            Ok(size) => size,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
@@ -2978,5 +3016,114 @@ mod tests {
             Rect::new(160.0, 200.0, 50.0, 20.0),
             "a 位置不变"
         );
+    }
+
+    struct CountingConstraintLeaf {
+        id: &'static str,
+        measured: std::rc::Rc<std::cell::Cell<u32>>,
+        rect: Rect,
+    }
+
+    impl CountingConstraintLeaf {
+        fn new(id: &'static str, measured: std::rc::Rc<std::cell::Cell<u32>>) -> Self {
+            Self {
+                id,
+                measured,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for CountingConstraintLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            self.measured.set(self.measured.get() + 1);
+            let width = if constraints.max.w.is_finite() {
+                constraints.max.w.min(80.0)
+            } else {
+                200.0
+            };
+            constraints.constrain(Size::new(width, 10.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn grid_intrinsic_after_formal_measure_does_not_change_arrange() {
+        let measured = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut grid = auto_grid(
+            1,
+            1,
+            vec![Box::new(CountingConstraintLeaf::new(
+                "grid-query-leaf",
+                measured.clone(),
+            ))],
+        );
+        let mut cache = LayoutCache::new();
+        let formal = Constraints::loose(Size::new(100.0, 100.0));
+
+        assert_eq!(
+            grid.measure(&Mono, formal, &mut cache),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        let _ = grid.max_content_size(&Mono, &mut cache);
+        assert_eq!(measured.get(), 2);
+
+        grid.arrange(Rect::from_size(Size::new(100.0, 100.0)), &Mono, &mut cache);
+        assert_eq!(
+            grid.children()[0].rect().w,
+            80.0,
+            "Grid arrange 必须使用正式 child_sizes"
+        );
+        assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
+    }
+
+    #[test]
+    fn grid_auto_min_query_preserves_child_container_snapshot() {
+        let measured = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut grid = Grid::new(
+            "grid-auto-query",
+            vec![GridTrack::Fixed(200.0), GridTrack::Auto],
+            vec![GridTrack::Auto],
+        )
+        .gap(0.0, 0.0)
+        .with_children(vec![Box::new(crate::layout::Flex::row("inner-flex").push(
+            Box::new(CountingConstraintLeaf::new("inner-leaf", measured.clone())),
+        ))]);
+        let mut cache = LayoutCache::new();
+        let formal = Constraints::loose(Size::new(100.0, 100.0));
+
+        grid.measure(&Mono, formal, &mut cache);
+        assert_eq!(grid.child_min_widths.len(), 1, "必须触发 Auto min-content");
+        assert_eq!(measured.get(), 2, "正式测量 + min-content 查询各一次");
+
+        grid.arrange(Rect::from_size(Size::new(200.0, 100.0)), &Mono, &mut cache);
+
+        let inner = &grid.children()[0].children()[0];
+        assert_eq!(inner.rect().w, 80.0);
+        assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
     }
 }

@@ -222,6 +222,23 @@ impl Widget for ScrollView {
         c.constrain(Size::new(content.w.min(c.max.w), c.max.h))
     }
 
+    fn measure_intrinsic(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        c: Constraints,
+        cache: &mut y901_ui::layout::LayoutCache,
+    ) -> Size {
+        let content_h = self.content_h;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.measure(metrics, c, cache)
+        }));
+        self.content_h = content_h;
+        match result {
+            Ok(size) => size,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     fn arrange(
         &mut self,
         rect: Rect,
@@ -764,6 +781,8 @@ impl Widget for Scrollbar {
 #[cfg(test)]
 mod thumb_geometry_tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     fn bar(track_h: f32, thumb_ratio: f32, start_ratio: f32) -> Scrollbar {
         let mut b = Scrollbar::new("x.bar", "x");
@@ -858,6 +877,71 @@ mod thumb_geometry_tests {
         fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
     }
 
+    struct FixedMetrics;
+
+    impl TextMetrics for FixedMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct IntrinsicScrollChild {
+        measured: Rc<Cell<u32>>,
+        rect: Rect,
+    }
+
+    impl Widget for IntrinsicScrollChild {
+        fn id(&self) -> &str {
+            "scroll.intrinsic-child"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> Size {
+            self.measured.set(self.measured.get() + 1);
+            let height = if constraints.max.w.is_finite() {
+                400.0
+            } else {
+                900.0
+            };
+            constraints.constrain(Size::new(constraints.max.w.min(100.0), height))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
     #[test]
     fn state_roundtrip_restores_offset_and_sticky_state() {
         let mut source = ScrollView::new("scroll", Box::new(ScrollChild));
@@ -875,5 +959,47 @@ mod thumb_geometry_tests {
 
         restored.restore_state(Box::new(7u32));
         assert_eq!(restored.offset(), 42.5, "类型不匹配时必须安全忽略");
+    }
+
+    #[test]
+    fn intrinsic_query_does_not_change_scroll_content_or_arrange() {
+        let measured = Rc::new(Cell::new(0));
+        let mut scroll = ScrollView::new(
+            "scroll-intrinsic",
+            Box::new(IntrinsicScrollChild {
+                measured: measured.clone(),
+                rect: Rect::ZERO,
+            }),
+        );
+        let metrics = FixedMetrics;
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let formal = Constraints::loose(Size::new(100.0, 50.0));
+
+        let size = scroll.measure(&metrics, formal, &mut cache);
+        assert_eq!(size, Size::new(100.0, 50.0));
+        assert_eq!(scroll.content_h, 400.0);
+        assert_eq!(measured.get(), 1);
+
+        let _ = scroll.max_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 2, "intrinsic 查询应实际测量子项");
+        assert_eq!(
+            scroll.content_h, 400.0,
+            "intrinsic 查询不得提交 query 的 content_h"
+        );
+
+        scroll.arrange(
+            Rect::from_size(Size::new(100.0, 50.0)),
+            &metrics,
+            &mut cache,
+        );
+        assert_eq!(
+            scroll.content_h, 400.0,
+            "arrange 必须使用正式布局的 content_h"
+        );
+        assert_eq!(
+            scroll.rect(),
+            Rect::from_size(Size::new(100.0, 50.0)),
+            "ScrollView 视口 rect 必须保持正式大小"
+        );
     }
 }

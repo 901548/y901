@@ -6,7 +6,8 @@
 //!    访问子节点，框架在那里去重。
 //!
 //! 2. **相同约束下重复布局为 O(1)**。`measure` 结果按
-//!    `(id, constraints, layout_version)` 记忆；约束与版本都没变时整棵子树不再进入。
+//!    `(id, constraints, layout_version, metric_identity(scale_bits, font_revision))` 记忆；
+//!    这些身份字段与 dirty 都没变时整棵子树不再进入。
 //!
 //! 3. **无界约束不会产生 inf / NaN**。[`crate::Constraints::unbounded_main`]
 //!    只放宽上限，返回的内容尺寸始终有限；滚动容器的子节点排在**内容坐标系**里，
@@ -44,6 +45,7 @@ pub struct LayoutStats {
 struct Entry {
     constraints: Constraints,
     version: u64,
+    metric_identity: MetricIdentity,
     size: Size,
     /// 父节点的键（脏传播沿它向上走）。没有父 = 根。
     ///
@@ -56,6 +58,30 @@ struct Entry {
     /// 变成 `finish_serial = serial` 一次赋值（O(1)），`is_fresh` 也从
     /// "查集合 + 查条目"两次哈希降到**一次查条目**。
     dirty_serial: u64,
+}
+
+/// 影响布局尺寸的当前字体引擎实例度量身份。
+///
+/// `scale` 使用精确位模式：任意 bit 变化都只允许保守 miss，不能因浮点容差
+/// 命中旧布局。`font_revision` 是当前字体引擎实例的代次，单实例内单调，必须覆盖
+/// 字体族、字体内容以及 fallback 链的任何变化。当前标准路径在新引擎提交前安装
+/// fallback，并由 `set_font` 递增该值；任何在线原地修改 fallback 的路径也必须同步
+/// bump `font_revision`，否则违反本缓存的身份契约。若后端实例替换可能把 revision
+/// 重置为 0，调用方必须避免同一 scale 下跨实例复用旧 `LayoutCache`，或保证代次
+/// 跨实例单调。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MetricIdentity {
+    scale_bits: u32,
+    font_revision: u64,
+}
+
+impl MetricIdentity {
+    fn from_metrics(metrics: &dyn TextMetrics) -> Self {
+        Self {
+            scale_bits: metrics.scale().to_bits(),
+            font_revision: metrics.font_revision(),
+        }
+    }
 }
 
 /// 节点 id → 64 位缓存键（FNV-1a）。
@@ -103,6 +129,16 @@ pub(crate) fn key_of(node: &dyn crate::widget::Widget) -> u64 {
 /// 布局缓存：记忆化 + 脏传播。
 pub struct LayoutCache {
     entries: FastMap<u64, Entry>,
+    /// 当前 intrinsic 查询作用域的临时条目。
+    ///
+    /// 只在 `intrinsic_depth > 0` 时读写；进入最外层查询时清空，退出最外层
+    /// 查询时再次清空。查询条目 parent 恒为 `None`，不得参与正式 dirty 传播。
+    intrinsic_entries: FastMap<u64, Entry>,
+    /// intrinsic 查询嵌套深度。它是调用栈状态，不是缓存数据：正常返回或 panic
+    /// 由 `with_intrinsic` 恢复；`begin_layout` 作为正式布局边界会重置它。
+    /// `clear` / `mark_all_dirty` 只清缓存条目，不得改变当前查询作用域。
+    /// 正式 entries 始终不受影响。
+    intrinsic_depth: u32,
     /// **还没有条目**就被标脏的节点（首帧、新挂载）。
     ///
     /// 它们本来就不可能 fresh（无条目 ⇒ 未测量），所以不参与 `is_fresh`；
@@ -128,6 +164,8 @@ impl LayoutCache {
     pub fn new() -> Self {
         Self {
             entries: fast_map(),
+            intrinsic_entries: fast_map(),
+            intrinsic_depth: 0,
             unseen_dirty: fast_set(),
             serial: 1,
             finish_serial: 0,
@@ -177,18 +215,22 @@ impl LayoutCache {
     /// 整棵树失效（主题变更、字体变化等）。
     pub fn mark_all_dirty(&mut self) {
         self.entries.clear();
+        self.intrinsic_entries.clear();
         self.unseen_dirty.clear();
     }
 
     /// 清空缓存；主题或字体变化后必须调用，否则旧度量会被复用。
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.intrinsic_entries.clear();
         self.unseen_dirty.clear();
     }
 
     /// **忘掉一个节点**：子树被卸载时调用（`UiTree::remove_node`）。
     ///
-    /// 为什么必须清：缓存键是 `(id_key, constraints, layout_version)`，而"新实例"的
+    /// 为什么必须清：条目身份是
+    /// `(id_key, constraints, layout_version, metric_identity(scale_bits, font_revision), dirty)`，
+    /// 而"新实例"的
     /// `layout_version()` 又从 0 开始 —— 只要视口与约束没变，`is_fresh_by_key` 就会命中
     /// 旧实例的条目并**直接返回旧尺寸、跳过 `measure`**。
     /// 表现：同一 id 重建的控件保留旧尺寸/旧内部状态（内容变长被截断、
@@ -198,10 +240,13 @@ impl LayoutCache {
     /// id 复用后甚至可能形成环，让 `mark_dirty` 提前停下、根部不被标脏。
     pub fn forget(&mut self, key: u64) {
         self.entries.remove(&key);
+        self.intrinsic_entries.remove(&key);
         self.unseen_dirty.remove(&key);
     }
 
-    /// 某节点上次测得的尺寸（不管约束）。arrange 阶段复用。
+    /// 某节点上次测得的原始尺寸快照（不校验 constraints、version、dirty 或
+    /// metric identity）。布局路径不得裸用；`size_for_arrange` 已走 identity、
+    /// version 与 dirty 的 checked 路径。
     pub fn last_size(&self, id: &str) -> Option<Size> {
         self.entries.get(&id_key(id)).map(|e| e.size)
     }
@@ -215,19 +260,37 @@ impl LayoutCache {
         }
     }
 
-    fn is_fresh(&self, id: &str, constraints: Constraints, version: u64) -> bool {
-        self.is_fresh_by_key(id_key(id), constraints, version)
+    fn is_fresh(
+        &self,
+        id: &str,
+        constraints: Constraints,
+        version: u64,
+        identity: MetricIdentity,
+    ) -> bool {
+        self.is_fresh_by_key(id_key(id), constraints, version, identity)
     }
 
     /// 同 [LayoutCache::is_fresh]，但直接收 u64 键（measure 路径少做一次哈希）。
     ///
     /// **只查一次表**（旧实现先查 `dirty` 集合再查 `entries`，每个节点两次哈希）。
-    fn is_fresh_by_key(&self, key: u64, constraints: Constraints, version: u64) -> bool {
-        match self.entries.get(&key) {
+    fn is_fresh_by_key(
+        &self,
+        key: u64,
+        constraints: Constraints,
+        version: u64,
+        identity: MetricIdentity,
+    ) -> bool {
+        let entries = if self.intrinsic_depth > 0 {
+            &self.intrinsic_entries
+        } else {
+            &self.entries
+        };
+        match entries.get(&key) {
             Some(entry) => {
                 entry.dirty_serial <= self.finish_serial
                     && entry.version == version
                     && entry.constraints == constraints
+                    && entry.metric_identity == identity
             }
             None => false,
         }
@@ -245,10 +308,17 @@ impl LayoutCache {
         // 优先用 widget 自报的键（容器在构造时算好），避免字符串哈希
         let key = key_of(widget);
         let version = widget.layout_version();
+        let identity = MetricIdentity::from_metrics(metrics);
+        let intrinsic = self.intrinsic_depth > 0;
 
         // **一次查表**完成"是否可跳过"判断
-        if self.is_fresh_by_key(key, constraints, version) {
-            return self.entries.get(&key).map(|e| e.size).unwrap_or(Size::ZERO);
+        if self.is_fresh_by_key(key, constraints, version, identity) {
+            let entries = if intrinsic {
+                &self.intrinsic_entries
+            } else {
+                &self.entries
+            };
+            return entries.get(&key).map(|e| e.size).unwrap_or(Size::ZERO);
         }
 
         // 父键取自测量栈（根没有父）；写进条目，省掉单独的 `parents` 表。
@@ -259,28 +329,70 @@ impl LayoutCache {
         // 上溯时在第一层就断了，根永远不失效、布局被错误跳过。
         // 旧实现用独立的 `parents` 表时天然没这个坑（表只在栈非空时才写），
         // 这里显式保留同样的语义。
-        let parent = match self.stack.last().copied() {
-            Some(p) => Some(p),
-            None => self.entries.get(&key).and_then(|e| e.parent),
+        let parent = if intrinsic {
+            None
+        } else {
+            match self.stack.last().copied() {
+                Some(p) => Some(p),
+                None => self.entries.get(&key).and_then(|e| e.parent),
+            }
         };
 
-        self.stats.measured += 1;
-        self.stack.push(key);
-        let size = widget.measure(metrics, constraints, self);
-        self.stack.pop();
+        let size = if intrinsic {
+            widget.measure_intrinsic(metrics, constraints, self)
+        } else {
+            self.stats.measured += 1;
+            self.stack.push(key);
+            let size = widget.measure(metrics, constraints, self);
+            self.stack.pop();
+            size
+        };
 
-        self.entries.insert(
-            key,
-            Entry {
-                constraints,
-                version,
-                size,
-                parent,
-                // 0 = 本世代已消耗（刚测完就是干净的）
-                dirty_serial: 0,
-            },
-        );
+        let entry = Entry {
+            constraints,
+            version,
+            metric_identity: identity,
+            size,
+            parent,
+            // 0 = 本世代已消耗（刚测完就是干净的）
+            dirty_serial: 0,
+        };
+        if intrinsic {
+            self.intrinsic_entries.insert(key, entry);
+        } else {
+            self.entries.insert(key, entry);
+        }
         size
+    }
+
+    /// 在 intrinsic 查询作用域内执行一次测量。
+    ///
+    /// 用闭包是为了让 trait 默认方法不必把 `&mut Self` 强转成 `&mut dyn Widget`，
+    /// 从而保持 `Widget::min_content_size/max_content_size` 的对象安全。
+    /// 外部自定义控件也可以用它隔离自己的后代查询。
+    ///
+    /// 查询期间 `measure` 只读写 `intrinsic_entries`，不会改正式 Entry、parent
+    /// 链或 dirty 世代。查询表只在最外层查询存活，嵌套查询共享同一张表。
+    /// 正常返回和 panic 都会退出作用域；最外层退出时清空查询表，panic 随后
+    /// 通过 `resume_unwind` 原样重抛。
+    pub fn with_intrinsic<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer_depth = self.intrinsic_depth;
+        let top_level = outer_depth == 0;
+        if top_level {
+            self.intrinsic_entries.clear();
+        }
+        self.intrinsic_depth = outer_depth + 1;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        // 退出时恢复到进入前的深度，而不是盲目 `-= 1`，避免第三方控件触发
+        // debug 下溢。`clear()` / `mark_all_dirty()` 不会改变查询深度。
+        self.intrinsic_depth = outer_depth;
+        if top_level {
+            self.intrinsic_entries.clear();
+        }
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// arrange 阶段取尺寸：优先复用上次测量结果，取不到才补测。
@@ -290,13 +402,41 @@ impl LayoutCache {
         metrics: &dyn TextMetrics,
         constraints: Constraints,
     ) -> Size {
-        if let Some(size) = self.last_size(widget.id()) {
+        let key = key_of(widget);
+        let version = widget.layout_version();
+        let identity = MetricIdentity::from_metrics(metrics);
+        if let Some(size) = self.arrange_size_by_key(key, version, identity) {
             return size;
         }
         self.measure(widget, metrics, constraints)
     }
 
+    /// arrange 复用不比较 constraints，但必须确认条目属于当前控件实例和当前
+    /// 全局度量环境，且没有待消费的脏标记。
+    fn arrange_size_by_key(
+        &self,
+        key: u64,
+        version: u64,
+        identity: MetricIdentity,
+    ) -> Option<Size> {
+        let entries = if self.intrinsic_depth > 0 {
+            &self.intrinsic_entries
+        } else {
+            &self.entries
+        };
+        entries
+            .get(&key)
+            .filter(|entry| {
+                entry.dirty_serial <= self.finish_serial
+                    && entry.version == version
+                    && entry.metric_identity == identity
+            })
+            .map(|entry| entry.size)
+    }
+
     fn begin_layout(&mut self) {
+        self.intrinsic_entries.clear();
+        self.intrinsic_depth = 0;
         self.stats = LayoutStats::default();
     }
 
@@ -2028,6 +2168,37 @@ impl Widget for Flex {
         size
     }
 
+    fn measure_intrinsic(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        cache: &mut LayoutCache,
+    ) -> Size {
+        // intrinsic 只查询尺寸；measure 会把计算结果写进 arrange 复用的字段。
+        // 先把正式快照移出，查询完成后再原样恢复，避免 clone 整组 Vec。
+        let measured = std::mem::take(&mut self.measured);
+        let measured_inner = self.measured_inner;
+        let width_dependent_height = self.width_dependent_height;
+        let wrap_main_limit = self.wrap_main_limit;
+        let wrap_lines = std::mem::take(&mut self.wrap_lines);
+        let wrap_line_heights = std::mem::take(&mut self.wrap_line_heights);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.measure(metrics, constraints, cache)
+        }));
+
+        self.measured = measured;
+        self.measured_inner = measured_inner;
+        self.width_dependent_height = width_dependent_height;
+        self.wrap_main_limit = wrap_main_limit;
+        self.wrap_lines = wrap_lines;
+        self.wrap_line_heights = wrap_line_heights;
+        match result {
+            Ok(size) => size,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
         self.rect = rect;
         let scale = metrics.scale();
@@ -2131,7 +2302,8 @@ pub fn layout_tree(
     cache.stack.clear();
 
     let tight = Constraints::tight(viewport);
-    if cache.is_fresh(root.id(), tight, root.layout_version()) {
+    let identity = MetricIdentity::from_metrics(metrics);
+    if cache.is_fresh(root.id(), tight, root.layout_version(), identity) {
         cache.stats.skipped = true;
         return cache.stats;
     }
@@ -3096,5 +3268,860 @@ mod wrap_tests {
             Constraints::loose(Size::new(100.0, 80.0)),
         );
         assert_eq!((size.w, size.h), (100.0, 80.0), "有界时填满父级");
+    }
+}
+
+#[cfg(test)]
+mod metric_identity_tests {
+    use super::*;
+    use crate::{EventCtx, EventResult, Rect, RenderCtx, Size, TextStyle};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct MetricMetrics {
+        scale: Cell<f32>,
+        font_revision: Cell<u64>,
+    }
+
+    impl MetricMetrics {
+        fn new(scale: f32, font_revision: u64) -> Self {
+            Self {
+                scale: Cell::new(scale),
+                font_revision: Cell::new(font_revision),
+            }
+        }
+
+        fn set_scale(&self, scale: f32) {
+            self.scale.set(scale);
+        }
+
+        fn set_font_revision(&self, font_revision: u64) {
+            self.font_revision.set(font_revision);
+        }
+    }
+
+    impl TextMetrics for MetricMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            let scale = self.scale.get();
+            let revision = self.font_revision.get() as f32;
+            Size::new(
+                text.chars().count() as f32 * 8.0 * scale,
+                16.0 * scale + revision,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0 * self.scale.get() + self.font_revision.get() as f32
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale.get()
+        }
+
+        fn font_revision(&self) -> u64 {
+            self.font_revision.get()
+        }
+    }
+
+    struct MetricProbe {
+        id: &'static str,
+        measured: Rc<Cell<u32>>,
+        version: u64,
+        rect: Rect,
+    }
+
+    impl MetricProbe {
+        fn new(id: &'static str, measured: Rc<Cell<u32>>) -> Self {
+            Self {
+                id,
+                measured,
+                version: 0,
+                rect: Rect::ZERO,
+            }
+        }
+
+        fn set_version(&mut self, version: u64) {
+            self.version = version;
+        }
+    }
+
+    impl Widget for MetricProbe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn layout_version(&self) -> u64 {
+            self.version
+        }
+
+        fn measure(
+            &mut self,
+            metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            self.measured.set(self.measured.get() + 1);
+            let scale = metrics.scale();
+            let revision = metrics.font_revision() as f32;
+            constraints.constrain(Size::new(100.0 * scale, 10.0 + revision * 7.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    struct MetricContainer {
+        id: &'static str,
+        children: Vec<Box<dyn Widget>>,
+        rect: Rect,
+    }
+
+    impl MetricContainer {
+        fn new(id: &'static str, children: Vec<Box<dyn Widget>>) -> Self {
+            Self {
+                id,
+                children,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for MetricContainer {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            cache: &mut LayoutCache,
+        ) -> Size {
+            for child in &mut self.children {
+                let _ = cache.measure(child.as_mut(), metrics, Constraints::loose(constraints.max));
+            }
+            constraints.constrain(constraints.max)
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            let mut y = rect.y;
+            for child in &mut self.children {
+                let size = cache.size_for_arrange(
+                    child.as_mut(),
+                    metrics,
+                    Constraints::loose(rect.size()),
+                );
+                child.arrange(Rect::new(rect.x, y, size.w, size.h), metrics, cache);
+                y += size.h;
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.children
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.children)
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    fn loose() -> Constraints {
+        Constraints::loose(Size::new(400.0, 300.0))
+    }
+
+    #[test]
+    fn t1_scale_change_remeasures_with_new_size() {
+        let measured = Rc::new(Cell::new(0));
+        let mut probe = MetricProbe::new("probe-scale", measured.clone());
+        let mut cache = LayoutCache::new();
+        let metrics = MetricMetrics::new(1.0, 0);
+
+        let first = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(first, Size::new(100.0, 10.0));
+        assert_eq!(measured.get(), 1);
+
+        metrics.set_scale(1.25);
+        let second = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(second, Size::new(125.0, 10.0));
+        assert_eq!(measured.get(), 2, "scale bit 变化必须重新 measure");
+    }
+
+    #[test]
+    fn t2_font_revision_change_remeasures_with_new_size() {
+        let measured = Rc::new(Cell::new(0));
+        let mut probe = MetricProbe::new("probe-revision", measured.clone());
+        let mut cache = LayoutCache::new();
+        let metrics = MetricMetrics::new(1.0, 0);
+
+        let first = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(first, Size::new(100.0, 10.0));
+        assert_eq!(measured.get(), 1);
+
+        metrics.set_font_revision(1);
+        let second = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(second, Size::new(100.0, 17.0));
+        assert_eq!(measured.get(), 2, "font_revision 变化必须重新 measure");
+    }
+
+    #[test]
+    fn t3_identical_identity_hits_without_remeasure() {
+        let measured = Rc::new(Cell::new(0));
+        let mut probe = MetricProbe::new("probe-hit", measured.clone());
+        let mut cache = LayoutCache::new();
+        let metrics = MetricMetrics::new(1.0, 3);
+
+        let first = cache.measure(&mut probe, &metrics, loose());
+        let second = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(first, second);
+        assert_eq!(measured.get(), 1, "身份全同必须命中且不得重复 measure");
+    }
+
+    #[test]
+    fn t4_dirty_propagation_does_not_remeasure_sibling() {
+        let left_measured = Rc::new(Cell::new(0));
+        let right_measured = Rc::new(Cell::new(0));
+        let mut root = MetricContainer::new(
+            "dirty-root",
+            vec![
+                Box::new(MetricProbe::new("left", left_measured.clone())),
+                Box::new(MetricProbe::new("right", right_measured.clone())),
+            ],
+        );
+        let metrics = MetricMetrics::new(1.0, 0);
+        let mut cache = LayoutCache::new();
+        let viewport = Size::new(400.0, 300.0);
+
+        let first = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(!first.skipped);
+        assert_eq!((left_measured.get(), right_measured.get()), (1, 1));
+
+        cache.mark_dirty("left");
+        let second = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(!second.skipped);
+        assert_eq!(second.measured, 2, "只应重测根和脏子节点");
+        assert_eq!(left_measured.get(), 2);
+        assert_eq!(right_measured.get(), 1, "未标脏的兄弟子树必须命中");
+    }
+
+    #[test]
+    fn t4_font_revision_is_global_and_conservatively_remisses_all() {
+        let left_measured = Rc::new(Cell::new(0));
+        let right_measured = Rc::new(Cell::new(0));
+        let mut root = MetricContainer::new(
+            "revision-root",
+            vec![
+                Box::new(MetricProbe::new("left-global", left_measured.clone())),
+                Box::new(MetricProbe::new("right-global", right_measured.clone())),
+            ],
+        );
+        let metrics = MetricMetrics::new(1.0, 0);
+        let mut cache = LayoutCache::new();
+        let viewport = Size::new(400.0, 300.0);
+
+        let first = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(!first.skipped);
+        assert_eq!((left_measured.get(), right_measured.get()), (1, 1));
+
+        // font_revision 是全局字体引擎代次。当前架构没有可安全使用的 per-entry
+        // 字体来源键，因此这里故意记录“全局 revision 变化使所有相关条目保守 miss”，
+        // 不把该行为描述成已做局部化失效。
+        metrics.set_font_revision(1);
+        let second = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(!second.skipped);
+        assert_eq!(second.measured, 3, "根与两个子节点都会保守重测");
+        assert_eq!(left_measured.get(), 2);
+        assert_eq!(right_measured.get(), 2);
+    }
+
+    #[test]
+    fn t5_scale_and_revision_change_together() {
+        let measured = Rc::new(Cell::new(0));
+        let mut probe = MetricProbe::new("probe-combined", measured.clone());
+        let mut cache = LayoutCache::new();
+        let metrics = MetricMetrics::new(1.0, 0);
+
+        let first = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(first, Size::new(100.0, 10.0));
+
+        metrics.set_scale(1.25);
+        metrics.set_font_revision(1);
+        let second = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(second, Size::new(125.0, 17.0));
+        assert_eq!(measured.get(), 2);
+    }
+
+    #[test]
+    fn t6_layout_tree_root_fast_path_uses_metric_identity() {
+        let measured = Rc::new(Cell::new(0));
+        let mut root = MetricContainer::new(
+            "fast-path-root",
+            vec![Box::new(MetricProbe::new(
+                "fast-path-child",
+                measured.clone(),
+            ))],
+        );
+        let metrics = MetricMetrics::new(1.0, 0);
+        let mut cache = LayoutCache::new();
+        let viewport = Size::new(400.0, 300.0);
+
+        let first = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(!first.skipped);
+        assert_eq!(root.children()[0].rect().size(), Size::new(100.0, 10.0));
+
+        metrics.set_scale(1.25);
+        let second = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(!second.skipped, "根 fast path 必须感知 scale 变化");
+        assert_eq!(root.children()[0].rect().size(), Size::new(125.0, 10.0));
+
+        let third = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(third.skipped, "相同身份再次布局必须可跳过");
+        assert_eq!(root.children()[0].rect().size(), Size::new(125.0, 10.0));
+
+        metrics.set_font_revision(1);
+        let fourth = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(!fourth.skipped, "根 fast path 必须感知 font_revision 变化");
+        assert_eq!(root.children()[0].rect().size(), Size::new(125.0, 17.0));
+
+        let fifth = layout_tree(&mut root, viewport, &metrics, &mut cache);
+        assert!(fifth.skipped, "新身份稳定后不得永久脏化");
+        assert_eq!(measured.get(), 3);
+    }
+
+    #[test]
+    fn t7_size_for_arrange_checks_identity_version_and_dirty() {
+        let measured = Rc::new(Cell::new(0));
+        let mut probe = MetricProbe::new("arrange-probe", measured.clone());
+        let mut cache = LayoutCache::new();
+        let metrics = MetricMetrics::new(1.0, 0);
+
+        let measured_size = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(measured_size, Size::new(100.0, 10.0));
+        assert_eq!(measured.get(), 1);
+
+        metrics.set_scale(1.25);
+        let arranged_size = cache.size_for_arrange(&mut probe, &metrics, loose());
+        assert_eq!(arranged_size, Size::new(125.0, 10.0));
+        assert_eq!(
+            measured.get(),
+            2,
+            "身份变化后 size_for_arrange 不得裸用旧尺寸"
+        );
+
+        cache.mark_dirty("arrange-probe");
+        let dirty_size = cache.size_for_arrange(&mut probe, &metrics, loose());
+        assert_eq!(dirty_size, Size::new(125.0, 10.0));
+        assert_eq!(measured.get(), 3, "脏条目不得被 arrange 直接复用");
+
+        probe.set_version(1);
+        let versioned_size = cache.size_for_arrange(&mut probe, &metrics, loose());
+        assert_eq!(versioned_size, Size::new(125.0, 10.0));
+        assert_eq!(measured.get(), 4, "layout_version 变化必须重新 measure");
+    }
+}
+
+#[cfg(test)]
+mod intrinsic_query_tests {
+    use super::*;
+    use crate::{EventCtx, EventResult, Rect, RenderCtx, Size, TextStyle};
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::rc::Rc;
+
+    struct FixedMetrics;
+
+    impl TextMetrics for FixedMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct CountingLeaf {
+        id: String,
+        measured: Rc<Cell<u32>>,
+        rect: Rect,
+    }
+
+    impl CountingLeaf {
+        fn new(id: &str, measured: Rc<Cell<u32>>) -> Self {
+            Self {
+                id: id.to_string(),
+                measured,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for CountingLeaf {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            self.measured.set(self.measured.get() + 1);
+            let width = if constraints.max.w.is_finite() {
+                constraints.max.w.min(80.0)
+            } else {
+                200.0
+            };
+            constraints.constrain(Size::new(width, 10.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    fn formal() -> Constraints {
+        Constraints::loose(Size::new(100.0, 100.0))
+    }
+
+    fn viewport() -> Rect {
+        Rect::from_size(Size::new(100.0, 100.0))
+    }
+
+    fn flex_with_leaf(id: &str, leaf_id: &str, measured: Rc<Cell<u32>>) -> Flex {
+        Flex::row(id).push(Box::new(CountingLeaf::new(leaf_id, measured)))
+    }
+
+    fn child_rect(flex: &Flex) -> Rect {
+        flex.children()[0].rect()
+    }
+
+    #[test]
+    fn flex_intrinsic_after_formal_measure_does_not_change_arrange() {
+        let measured = Rc::new(Cell::new(0));
+        let mut flex = flex_with_leaf("query-flex", "query-flex-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+
+        assert_eq!(
+            cache.measure(&mut flex, &metrics, formal()),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        let _ = flex.max_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 2, "intrinsic 查询应实际测量一次");
+
+        flex.arrange(viewport(), &metrics, &mut cache);
+        assert_eq!(child_rect(&flex).w, 80.0, "arrange 必须使用正式 measured");
+        assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
+    }
+
+    #[test]
+    fn flex_intrinsic_before_formal_measure_matches_baseline() {
+        let baseline_measured = Rc::new(Cell::new(0));
+        let mut baseline = flex_with_leaf(
+            "baseline-flex",
+            "baseline-flex-leaf",
+            baseline_measured.clone(),
+        );
+        let mut baseline_cache = LayoutCache::new();
+        let metrics = FixedMetrics;
+        baseline_cache.measure(&mut baseline, &metrics, formal());
+        baseline.arrange(viewport(), &metrics, &mut baseline_cache);
+        assert_eq!(baseline_measured.get(), 1);
+
+        let queried_measured = Rc::new(Cell::new(0));
+        let mut queried = flex_with_leaf(
+            "pre-query-flex",
+            "pre-query-flex-leaf",
+            queried_measured.clone(),
+        );
+        let mut queried_cache = LayoutCache::new();
+        let _ = queried.max_content_size(&metrics, &mut queried_cache);
+        queried_cache.measure(&mut queried, &metrics, formal());
+        queried.arrange(viewport(), &metrics, &mut queried_cache);
+
+        assert_eq!(child_rect(&queried), child_rect(&baseline));
+        assert_eq!(queried.rect(), baseline.rect());
+        assert_eq!(
+            queried_measured.get(),
+            2,
+            "一次 intrinsic 查询 + 一次正式 measure"
+        );
+    }
+
+    #[test]
+    fn min_then_max_query_preserves_formal_flex_layout() {
+        let measured = Rc::new(Cell::new(0));
+        let mut flex = flex_with_leaf("min-max-flex", "min-max-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        cache.measure(&mut flex, &metrics, formal());
+
+        let _ = flex.min_content_size(&metrics, &mut cache);
+        let _ = flex.max_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 3);
+
+        flex.arrange(viewport(), &metrics, &mut cache);
+        assert_eq!(child_rect(&flex).w, 80.0);
+        assert_eq!(measured.get(), 3);
+    }
+
+    #[test]
+    fn max_then_min_query_preserves_formal_flex_layout() {
+        let measured = Rc::new(Cell::new(0));
+        let mut flex = flex_with_leaf("max-min-flex", "max-min-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        cache.measure(&mut flex, &metrics, formal());
+
+        let _ = flex.max_content_size(&metrics, &mut cache);
+        let _ = flex.min_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 3);
+
+        flex.arrange(viewport(), &metrics, &mut cache);
+        assert_eq!(child_rect(&flex).w, 80.0);
+        assert_eq!(measured.get(), 3);
+    }
+
+    #[test]
+    fn different_query_orders_keep_same_formal_flex_layout() {
+        let first_measured = Rc::new(Cell::new(0));
+        let mut first = flex_with_leaf("order-a-flex", "order-a-leaf", first_measured.clone());
+        let metrics = FixedMetrics;
+        let mut first_cache = LayoutCache::new();
+        first_cache.measure(&mut first, &metrics, formal());
+        let _ = first.min_content_size(&metrics, &mut first_cache);
+        let _ = first.max_content_size(&metrics, &mut first_cache);
+        first.arrange(viewport(), &metrics, &mut first_cache);
+
+        let second_measured = Rc::new(Cell::new(0));
+        let mut second = flex_with_leaf("order-b-flex", "order-b-leaf", second_measured.clone());
+        let mut second_cache = LayoutCache::new();
+        second_cache.measure(&mut second, &metrics, formal());
+        let _ = second.max_content_size(&metrics, &mut second_cache);
+        let _ = second.min_content_size(&metrics, &mut second_cache);
+        second.arrange(viewport(), &metrics, &mut second_cache);
+
+        assert_eq!(child_rect(&first), child_rect(&second));
+        assert_eq!(child_rect(&first).w, 80.0);
+        assert_eq!(first_measured.get(), 3);
+        assert_eq!(second_measured.get(), 3);
+    }
+
+    #[test]
+    fn repeated_intrinsic_queries_keep_root_fast_path() {
+        let measured = Rc::new(Cell::new(0));
+        let mut flex = flex_with_leaf("fast-path-flex", "fast-path-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        let viewport = Size::new(100.0, 100.0);
+
+        let first = layout_tree(&mut flex, viewport, &metrics, &mut cache);
+        assert!(!first.skipped);
+        assert_eq!(measured.get(), 1);
+
+        let _ = flex.min_content_size(&metrics, &mut cache);
+        let _ = flex.max_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 3);
+
+        let second = layout_tree(&mut flex, viewport, &metrics, &mut cache);
+        assert!(second.skipped, "intrinsic 查询不得永久弄脏正式布局");
+        assert_eq!(measured.get(), 3, "fast path 命中时不得重测");
+    }
+
+    #[test]
+    fn intrinsic_query_does_not_overwrite_formal_descendant_entry() {
+        let measured = Rc::new(Cell::new(0));
+        let mut flex = flex_with_leaf("cache-flex", "cache-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        let constraints = Constraints::loose(Size::new(100.0, 100.0));
+
+        cache.measure(&mut flex, &metrics, constraints);
+        assert_eq!(measured.get(), 1);
+
+        let _ = flex.max_content_size(&metrics, &mut cache);
+        assert_eq!(measured.get(), 2);
+
+        let leaf = &mut flex.children_mut().expect("flex children")[0];
+        let size = cache.measure(leaf.as_mut(), &metrics, constraints);
+        assert_eq!(size, Size::new(80.0, 10.0));
+        assert_eq!(measured.get(), 2, "intrinsic Entry 不得覆盖正式后代 Entry");
+    }
+
+    #[test]
+    fn clear_inside_intrinsic_scope_keeps_query_mode() {
+        let measured = Rc::new(Cell::new(0));
+        let mut leaf = CountingLeaf::new("clear-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        let constraints = formal();
+
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        let value = cache.with_intrinsic(|cache| {
+            let _ = cache.measure(&mut leaf, &metrics, constraints);
+            cache.clear();
+            assert_eq!(
+                cache.intrinsic_depth, 1,
+                "clear 不得退出正在进行的 intrinsic 查询"
+            );
+            assert!(cache.entries.is_empty(), "clear 应清空正式条目");
+            let _ = cache.measure(&mut leaf, &metrics, constraints);
+            assert_eq!(
+                cache.intrinsic_entries.len(),
+                1,
+                "clear 后的查询测量仍应写入临时表"
+            );
+            7u32
+        });
+
+        assert_eq!(value, 7);
+        assert_eq!(cache.intrinsic_depth, 0, "退出查询必须恢复外层深度");
+        assert!(cache.intrinsic_entries.is_empty(), "退出查询必须清理临时表");
+        assert!(cache.entries.is_empty(), "clear 后的查询测量不得污染正式表");
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(
+            measured.get(),
+            4,
+            "正式测量 + 查询测量 + clear 后查询测量 + 正式重测"
+        );
+    }
+
+    #[test]
+    fn mark_all_dirty_inside_intrinsic_scope_keeps_query_mode() {
+        let measured = Rc::new(Cell::new(0));
+        let mut leaf = CountingLeaf::new("dirty-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        let constraints = formal();
+
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        cache.with_intrinsic(|cache| {
+            let _ = cache.measure(&mut leaf, &metrics, constraints);
+            cache.mark_all_dirty();
+            assert_eq!(
+                cache.intrinsic_depth, 1,
+                "mark_all_dirty 不得退出正在进行的 intrinsic 查询"
+            );
+            assert!(cache.entries.is_empty(), "mark_all_dirty 应清空正式条目");
+            let _ = cache.measure(&mut leaf, &metrics, constraints);
+            assert_eq!(
+                cache.intrinsic_entries.len(),
+                1,
+                "失效后的查询测量仍应写入临时表"
+            );
+        });
+
+        assert_eq!(cache.intrinsic_depth, 0);
+        assert!(cache.intrinsic_entries.is_empty());
+        assert!(
+            cache.entries.is_empty(),
+            "查询期间标记失效不得通过查询结果复活正式缓存"
+        );
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(
+            measured.get(),
+            4,
+            "正式测量 + 查询测量 + 失效后查询测量 + 正式重测"
+        );
+    }
+
+    #[test]
+    fn nested_intrinsic_queries_share_one_transient_scope() {
+        let outer_measured = Rc::new(Cell::new(0));
+        let inner_measured = Rc::new(Cell::new(0));
+        let mut outer = CountingLeaf::new("nested-outer", outer_measured.clone());
+        let mut inner = CountingLeaf::new("nested-inner", inner_measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+
+        let value = cache.with_intrinsic(|cache| {
+            assert_eq!(cache.intrinsic_depth, 1);
+            let _ = cache.measure(&mut outer, &metrics, formal());
+            let nested = cache.with_intrinsic(|cache| {
+                assert_eq!(cache.intrinsic_depth, 2);
+                cache.clear();
+                assert_eq!(
+                    cache.intrinsic_depth, 2,
+                    "嵌套查询内的 clear 不得退出当前作用域"
+                );
+                let _ = cache.measure(&mut inner, &metrics, formal());
+                assert_eq!(cache.intrinsic_depth, 2);
+                11u32
+            });
+            assert_eq!(
+                cache.intrinsic_depth, 1,
+                "嵌套查询退出后必须回到外层查询深度"
+            );
+            let _ = cache.measure(&mut outer, &metrics, formal());
+            assert_eq!(
+                cache.intrinsic_entries.len(),
+                2,
+                "嵌套查询应共享本次查询的临时表"
+            );
+            assert!(cache.entries.is_empty(), "查询不得写入正式表");
+            nested
+        });
+
+        assert_eq!(value, 11);
+        assert_eq!(outer_measured.get(), 2);
+        assert_eq!(inner_measured.get(), 1);
+        assert_eq!(cache.intrinsic_depth, 0);
+        assert!(cache.intrinsic_entries.is_empty());
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn panic_in_nested_intrinsic_scope_restores_all_depths() {
+        let measured = Rc::new(Cell::new(0));
+        let mut leaf = CountingLeaf::new("nested-panic-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        let constraints = formal();
+
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            cache.with_intrinsic(|cache| {
+                cache.with_intrinsic(|cache| {
+                    let _ = cache.measure(
+                        &mut leaf,
+                        &metrics,
+                        Constraints::loose(Size::new(200.0, 200.0)),
+                    );
+                    panic!("nested intrinsic query panic");
+                });
+            });
+        }));
+
+        assert!(panicked.is_err());
+        assert_eq!(cache.intrinsic_depth, 0, "嵌套 panic 后必须退出所有查询");
+        assert!(
+            cache.intrinsic_entries.is_empty(),
+            "panic 后不得残留临时条目"
+        );
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(
+            measured.get(),
+            2,
+            "panic 清理后正式缓存应仍然命中，不得重新测量"
+        );
+    }
+
+    #[test]
+    fn panic_in_intrinsic_scope_restores_formal_cache_state() {
+        let measured = Rc::new(Cell::new(0));
+        let mut leaf = CountingLeaf::new("panic-leaf", measured.clone());
+        let metrics = FixedMetrics;
+        let mut cache = LayoutCache::new();
+        let constraints = formal();
+
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(measured.get(), 1);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            cache.with_intrinsic(|cache| {
+                let _ = cache.measure(
+                    &mut leaf,
+                    &metrics,
+                    Constraints::loose(Size::new(200.0, 200.0)),
+                );
+                panic!("intrinsic query panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(cache.intrinsic_depth, 0, "panic 后必须退出查询作用域");
+        assert!(
+            cache.intrinsic_entries.is_empty(),
+            "panic 后 query 表不得残留"
+        );
+        let after_query = measured.get();
+        assert!(after_query >= 2, "intrinsic query 必须先实际测量过");
+
+        assert_eq!(
+            cache.measure(&mut leaf, &metrics, constraints),
+            Size::new(80.0, 10.0)
+        );
+        assert_eq!(
+            measured.get(),
+            after_query,
+            "panic 恢复后正式 Entry 应命中，query 测量次数不得再次增加"
+        );
     }
 }
