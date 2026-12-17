@@ -19,7 +19,13 @@ use unicode_script::{Script, UnicodeScript};
 #[cfg(feature = "shaping")]
 use y901_ui::TextDirection;
 
+#[cfg(feature = "shaping")]
+use super::ShapingFace;
 use super::{ShapedGlyph, ShapedRun};
+#[cfg(feature = "shaping")]
+use crate::backend_font::ResolvedFaceId;
+#[cfg(feature = "shaping")]
+use crate::font::{ClusterCoverage, ClusterResolution};
 
 /// 一行的 shaped 布局结果。
 #[derive(Clone, Debug, Default)]
@@ -33,6 +39,72 @@ pub struct ShapedLayout {
     /// bidi 行的 X 不随逻辑偏移单调变化，因此反查必须线性扫描，
     /// 不能对这个表做二分。
     pub carets: Vec<CaretStop>,
+}
+
+/// 一次 shaped 布局允许记录的结构化缺字诊断上限。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub const MAX_MISSING_GLYPH_DIAGNOSTICS: usize = 64;
+
+/// shaping 后发现缺字的原因。
+///
+/// 原因必须来自实际失败阶段；不能仅凭 cmap 缺失就推断复杂上下文不安全，
+/// 也不能仅凭 glyph 0 就声称是序列级不支持。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingGlyphReason {
+    /// 至少一个必需标量在所有候选中都没有有效的非零 cmap 映射。
+    MissingCmap,
+    /// cmap 看似完整，但 shaping 输出包含 `.notdef`（glyph 0）。
+    GlyphZeroAfterShaping,
+    /// 单标量覆盖完整，但序列级 shaping 行为尚未满足预期。
+    PartialSequence,
+    /// 当前无法保证切换字体后仍保持复杂文字 shaping 上下文。
+    ComplexScriptContextUnsafe,
+    /// 每个标量都可能被某个 face 覆盖，但没有单个 face 覆盖整个 cluster。
+    NoSingleFaceCoversCluster,
+}
+
+/// 一个 shaping cluster 源码范围的结构化缺字诊断。
+///
+/// shaping cluster 可能覆盖一个或多个 UAX#29 grapheme cluster；`byte_range`
+/// 始终表示 shaping 实际关联的完整逻辑 UTF-8 源码范围。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingGlyphDiagnostic {
+    /// 原始文本中的完整 shaping cluster 字节区间。
+    pub byte_range: std::ops::Range<usize>,
+    /// 完整源码范围内的 Unicode 标量值，保持逻辑文本顺序。
+    pub codepoints: Vec<u32>,
+    /// shaping item 推导出的脚本；仅作诊断证据。
+    pub script: Option<Script>,
+    /// 该 item 是否处于 RTL shaping 方向。
+    pub rtl: bool,
+    /// 主字体面的精确身份。
+    pub primary_face: Option<ResolvedFaceId>,
+    /// 参与候选覆盖判定的字体面身份；多个 grapheme 合并时按首次出现去重。
+    pub candidate_faces: Vec<ResolvedFaceId>,
+    /// 实际用于 shaping / `.notdef` 渲染的字体面身份。
+    pub chosen_face: Option<ResolvedFaceId>,
+    /// 可证明的缺字原因。
+    pub reason: MissingGlyphReason,
+    /// 该 shaping cluster 源码范围内实际关联的 glyph 0 数量。
+    pub notdef_count: usize,
+}
+
+/// shaping 结果及其本次布局的结构化缺字诊断。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ShapedLayoutReport {
+    /// 既有 shaped 布局结果。
+    pub layout: ShapedLayout,
+    /// 本次 layout 内去重并受上限约束的缺字诊断。
+    pub diagnostics: Vec<MissingGlyphDiagnostic>,
+    /// 因达到诊断上限而被丢弃的唯一诊断数量；0 表示未发生截断。
+    pub diagnostics_dropped: usize,
 }
 
 /// shaped 布局中的一个光标停靠点。
@@ -208,11 +280,26 @@ pub fn face_segments(text: &str, face_of: impl Fn(char) -> Option<u16>) -> Vec<F
 }
 
 #[cfg(feature = "shaping")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+struct PlannedCluster {
+    range: std::ops::Range<usize>,
+    resolution: Option<ClusterResolution>,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug)]
+struct ClusterFaceChoice {
+    face: u16,
+    resolution: Option<ClusterResolution>,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug)]
 struct ShapingItem {
     range: std::ops::Range<usize>,
     face: u16,
     script: Script,
+    clusters: Vec<PlannedCluster>,
 }
 
 #[cfg(feature = "shaping")]
@@ -220,12 +307,27 @@ fn is_specific_script(script: Script) -> bool {
     !matches!(script, Script::Common | Script::Inherited | Script::Unknown)
 }
 
-#[cfg(feature = "shaping")]
+#[cfg(all(test, feature = "shaping"))]
 fn shaping_items(
     text: &str,
     base: usize,
     face_of_cluster: &impl Fn(&str) -> Option<u16>,
 ) -> Vec<ShapingItem> {
+    shaping_items_with_choice(text, base, &|cluster| {
+        Some(ClusterFaceChoice {
+            face: face_of_cluster(cluster).unwrap_or(0),
+            resolution: None,
+        })
+    })
+    .unwrap_or_default()
+}
+
+#[cfg(feature = "shaping")]
+fn shaping_items_with_choice(
+    text: &str,
+    base: usize,
+    choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
+) -> Option<Vec<ShapingItem>> {
     let chars: Vec<(usize, usize, Script)> = text
         .char_indices()
         .map(|(start, ch)| (start, ch.len_utf8(), ch.script()))
@@ -269,7 +371,8 @@ fn shaping_items(
             last_char += 1;
         }
 
-        let face = cluster_face(text, &range, face_of_cluster);
+        let choice = choose_cluster(&text[range.clone()])?;
+        let face = choice.face;
         let script = if is_specific_script(chars[first_char].2) {
             chars[first_char].2
         } else {
@@ -280,19 +383,25 @@ fn shaping_items(
         };
         let start = base + range.start;
         let end = base + range.end;
+        let planned = PlannedCluster {
+            range: start..end,
+            resolution: choice.resolution,
+        };
         match out.last_mut() {
             Some(last) if last.face == face && last.script == script => {
                 last.range.end = end;
+                last.clusters.push(planned);
             }
             _ => out.push(ShapingItem {
                 range: start..end,
                 face,
                 script,
+                clusters: vec![planned],
             }),
         }
         first_char = last_char + 1;
     }
-    out
+    Some(out)
 }
 
 /// 一个已经平移到行内绝对 X 的视觉 run。
@@ -419,12 +528,28 @@ pub fn shape_text_by_cluster<'a>(
     face_of_cluster: impl Fn(&str) -> Option<u16>,
     font_data_for: impl Fn(u16) -> Option<&'a [u8]>,
 ) -> Option<ShapedLayout> {
-    shape_text_by_cluster_with_direction(
+    shape_text_by_cluster_with_faces(text, px, face_of_cluster, |face| {
+        font_data_for(face).map(ShapingFace::face_zero)
+    })
+}
+
+/// 使用显式 collection face index 的整行 shaping 入口。
+///
+/// `face_of_cluster` 返回 fallback slot（写入 [`GlyphKey::face`]）；
+/// `face_for` 必须返回该 slot 对应的完整字体字节与 collection face index。
+#[cfg(feature = "shaping")]
+pub fn shape_text_by_cluster_with_faces<'a>(
+    text: &str,
+    px: f32,
+    face_of_cluster: impl Fn(&str) -> Option<u16>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedLayout> {
+    shape_text_by_cluster_with_direction_and_faces(
         text,
         px,
         TextDirection::Auto,
         face_of_cluster,
-        font_data_for,
+        face_for,
     )
 }
 
@@ -441,15 +566,95 @@ pub fn shape_text_by_cluster_with_direction<'a>(
     face_of_cluster: impl Fn(&str) -> Option<u16>,
     font_data_for: impl Fn(u16) -> Option<&'a [u8]>,
 ) -> Option<ShapedLayout> {
+    shape_text_by_cluster_with_direction_and_faces(text, px, direction, face_of_cluster, |face| {
+        font_data_for(face).map(ShapingFace::face_zero)
+    })
+}
+
+/// 使用显式 collection face index 与基础方向的整行 shaping 入口。
+#[cfg(feature = "shaping")]
+pub fn shape_text_by_cluster_with_direction_and_faces<'a>(
+    text: &str,
+    px: f32,
+    direction: TextDirection,
+    face_of_cluster: impl Fn(&str) -> Option<u16>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedLayout> {
+    shape_text_with_cluster_choice(
+        text,
+        px,
+        direction,
+        &|cluster| {
+            Some(ClusterFaceChoice {
+                face: face_of_cluster(cluster).unwrap_or(0),
+                resolution: None,
+            })
+        },
+        face_for,
+    )
+    .map(|(layout, _)| layout)
+}
+
+/// 使用显式覆盖解析结果完成整行 shaping，并返回结构化缺字诊断。
+///
+/// 与旧入口不同，本入口要求每个 cluster 都有带精确 [`ResolvedFaceId`] 的
+/// [`ClusterResolution`]。覆盖结论与缺字渲染面彼此独立；shaping 完成后检查每个
+/// glyph 是否为 `.notdef`，并按逻辑 byte offset 关联回 grapheme cluster。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn shape_text_by_cluster_with_direction_and_resolution<'a>(
+    text: &str,
+    px: f32,
+    direction: TextDirection,
+    resolve_cluster: impl Fn(&str) -> Option<ClusterResolution>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedLayoutReport> {
+    let (layout, diagnostics) = shape_text_with_cluster_choice(
+        text,
+        px,
+        direction,
+        &|cluster| {
+            let resolution = resolve_cluster(cluster)?;
+            Some(ClusterFaceChoice {
+                face: resolution.render_slot(),
+                resolution: Some(resolution),
+            })
+        },
+        face_for,
+    )?;
+    Some(ShapedLayoutReport {
+        layout,
+        diagnostics: diagnostics.diagnostics,
+        diagnostics_dropped: diagnostics.dropped,
+    })
+}
+
+#[cfg(feature = "shaping")]
+fn shape_text_with_cluster_choice<'a>(
+    text: &str,
+    px: f32,
+    direction: TextDirection,
+    choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<(ShapedLayout, MissingGlyphDiagnosticSink)> {
     let mut placed_runs = Vec::new();
+    let mut diagnostics = MissingGlyphDiagnosticSink::default();
     let mut pen = 0.0f32;
     for visual in super::visual_runs_with_base(text, direction) {
         let slice = &text[visual.range.clone()];
         let mut runs = Vec::new();
-        for item in shaping_items(slice, visual.range.start, &face_of_cluster) {
-            let data = font_data_for(item.face)?;
-            let mut run = super::shape_run_with_context(
-                data,
+        for item in shaping_items_with_choice(slice, visual.range.start, choose_cluster)? {
+            let face = face_for(item.face)?;
+            for cluster in &item.clusters {
+                if let Some(resolution) = &cluster.resolution {
+                    if face.resolved_face() != Some(resolution.render_face()) {
+                        return None;
+                    }
+                }
+            }
+            let mut run = super::shape_run_in_face_with_context(
+                face.data(),
+                face.face_index(),
                 &text[item.range.clone()],
                 px,
                 item.face,
@@ -463,6 +668,7 @@ pub fn shape_text_by_cluster_with_direction<'a>(
             for glyph in &mut run.glyphs {
                 glyph.cluster += item.range.start;
             }
+            collect_item_diagnostics(text, visual.rtl, &item, &run, &mut diagnostics)?;
             runs.push(run);
         }
         // `visual.range` 仍是逻辑区间，`shaping_items` 也按逻辑顺序切分；RTL 时
@@ -482,11 +688,277 @@ pub fn shape_text_by_cluster_with_direction<'a>(
     // only needs immutable access above, so the final flatten can move the
     // glyphs instead of copying the whole line one more time.
     let glyphs = placed_runs.into_iter().flat_map(|run| run.glyphs).collect();
-    Some(ShapedLayout {
-        glyphs,
-        width: pen,
-        carets,
-    })
+    Some((
+        ShapedLayout {
+            glyphs,
+            width: pen,
+            carets,
+        },
+        diagnostics,
+    ))
+}
+
+#[cfg(feature = "shaping")]
+fn collect_item_diagnostics(
+    text: &str,
+    rtl: bool,
+    item: &ShapingItem,
+    run: &ShapedRun,
+    out: &mut MissingGlyphDiagnosticSink,
+) -> Option<()> {
+    // 旧兼容入口没有 ClusterResolution，保持其历史行为：不产生新诊断。
+    if item
+        .clusters
+        .iter()
+        .all(|cluster| cluster.resolution.is_none())
+    {
+        return Some(());
+    }
+    // 新入口要求每个 grapheme 都有 resolution；混合状态说明调用方构造错误。
+    if item
+        .clusters
+        .iter()
+        .any(|cluster| cluster.resolution.is_none())
+    {
+        return None;
+    }
+
+    if item.range.start > item.range.end
+        || item.range.end > text.len()
+        || !text.is_char_boundary(item.range.start)
+        || !text.is_char_boundary(item.range.end)
+    {
+        return None;
+    }
+
+    // PlannedCluster 必须连续覆盖整个 shaping item，且边界落在 UTF-8 字符边界。
+    let mut expected = item.range.start;
+    for cluster in &item.clusters {
+        if cluster.range.start != expected
+            || cluster.range.end <= cluster.range.start
+            || cluster.range.end > item.range.end
+            || !text.is_char_boundary(cluster.range.start)
+            || !text.is_char_boundary(cluster.range.end)
+        {
+            return None;
+        }
+        expected = cluster.range.end;
+    }
+    if expected != item.range.end {
+        return None;
+    }
+
+    // rustybuzz 的 cluster offset 必须是 item 内的 grapheme 起点。任何越界或
+    // 落在 grapheme 内部的 offset 都视为 shaper 契约破坏，fail closed。
+    for glyph in &run.glyphs {
+        if glyph.cluster < item.range.start
+            || glyph.cluster >= item.range.end
+            || !text.is_char_boundary(glyph.cluster)
+            || item
+                .clusters
+                .binary_search_by_key(&glyph.cluster, |cluster| cluster.range.start)
+                .is_err()
+        {
+            return None;
+        }
+    }
+
+    // 一个 shaping cluster 可以由多个 glyph 共享同一 offset（base + mark），
+    // 也可以由 GSUB 合并多个 grapheme（ligature）。这里按实际出现的 distinct
+    // offset 建立逻辑源码 span：[c, next_greater_offset)，最后一个延伸到 item 末尾。
+    let mut offsets: Vec<usize> = run.glyphs.iter().map(|glyph| glyph.cluster).collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+
+    let mut notdef_counts = vec![0usize; offsets.len()];
+    for glyph in &run.glyphs {
+        if glyph.key.glyph == 0 {
+            let index = offsets.binary_search(&glyph.cluster).ok()?;
+            notdef_counts[index] = notdef_counts[index].saturating_add(1);
+        }
+    }
+
+    let mut covered = vec![false; item.clusters.len()];
+    for (offset_index, &start) in offsets.iter().enumerate() {
+        let end = offsets
+            .get(offset_index + 1)
+            .copied()
+            .unwrap_or(item.range.end);
+        if end <= start || end > item.range.end || !text.is_char_boundary(end) {
+            return None;
+        }
+
+        let first = item
+            .clusters
+            .iter()
+            .position(|cluster| cluster.range.end > start)?;
+        let last = item
+            .clusters
+            .iter()
+            .position(|cluster| cluster.range.start >= end)
+            .unwrap_or(item.clusters.len());
+        if first >= last
+            || item.clusters[first].range.start != start
+            || item.clusters[last - 1].range.end != end
+        {
+            return None;
+        }
+        for covered_slot in &mut covered[first..last] {
+            *covered_slot = true;
+        }
+
+        let mut resolutions = Vec::with_capacity(last - first);
+        for cluster in &item.clusters[first..last] {
+            resolutions.push(cluster.resolution.as_ref()?);
+        }
+        let primary_face = resolutions[0].primary_face().clone();
+        let chosen_face = resolutions[0].render_face().clone();
+        for resolution in &resolutions[1..] {
+            if resolution.primary_face() != &primary_face
+                || resolution.render_face() != &chosen_face
+            {
+                return None;
+            }
+        }
+
+        let reason = span_coverage_reason(&resolutions).or_else(|| {
+            (notdef_counts[offset_index] > 0).then_some(MissingGlyphReason::GlyphZeroAfterShaping)
+        });
+        let Some(reason) = reason else {
+            continue;
+        };
+
+        let mut candidate_faces = Vec::new();
+        for resolution in &resolutions {
+            for face in resolution.candidate_faces() {
+                if !candidate_faces.contains(face) {
+                    candidate_faces.push(face.clone());
+                }
+            }
+        }
+
+        let source_range = start..end;
+        out.push(MissingGlyphDiagnostic {
+            byte_range: source_range.clone(),
+            codepoints: text[source_range].chars().map(|ch| ch as u32).collect(),
+            script: Some(item.script),
+            rtl,
+            primary_face: Some(primary_face),
+            candidate_faces,
+            chosen_face: Some(chosen_face),
+            reason,
+            notdef_count: notdef_counts[offset_index],
+        });
+    }
+
+    // 没有 glyph output 的 grapheme（例如整段被 shaper 消除）没有 shaping
+    // cluster span；仍按 grapheme 自身范围保留覆盖诊断，notdef_count 为 0。
+    for (index, cluster) in item.clusters.iter().enumerate() {
+        if covered[index] {
+            continue;
+        }
+        let Some(resolution) = cluster.resolution.as_ref() else {
+            continue;
+        };
+        let Some(reason) = single_cluster_coverage_reason(resolution) else {
+            continue;
+        };
+        out.push(MissingGlyphDiagnostic {
+            byte_range: cluster.range.clone(),
+            codepoints: text[cluster.range.clone()]
+                .chars()
+                .map(|ch| ch as u32)
+                .collect(),
+            script: Some(item.script),
+            rtl,
+            primary_face: Some(resolution.primary_face().clone()),
+            candidate_faces: resolution.candidate_faces().to_vec(),
+            chosen_face: Some(resolution.render_face().clone()),
+            reason,
+            notdef_count: 0,
+        });
+    }
+
+    Some(())
+}
+
+#[cfg(feature = "shaping")]
+fn single_cluster_coverage_reason(resolution: &ClusterResolution) -> Option<MissingGlyphReason> {
+    match resolution.coverage() {
+        ClusterCoverage::FullyCovered { .. } => None,
+        ClusterCoverage::PartiallyCovered { .. } | ClusterCoverage::Missing { .. } => {
+            Some(if resolution.missing_anywhere().is_empty() {
+                MissingGlyphReason::NoSingleFaceCoversCluster
+            } else {
+                MissingGlyphReason::MissingCmap
+            })
+        }
+        ClusterCoverage::SequenceUnsupported { .. } => Some(MissingGlyphReason::PartialSequence),
+        ClusterCoverage::ContextUnsafe { .. } => {
+            Some(MissingGlyphReason::ComplexScriptContextUnsafe)
+        }
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn span_coverage_reason(resolutions: &[&ClusterResolution]) -> Option<MissingGlyphReason> {
+    let mut missing = false;
+    let mut missing_anywhere = false;
+    let mut sequence_unsupported = false;
+    let mut context_unsafe = false;
+    for resolution in resolutions {
+        match resolution.coverage() {
+            ClusterCoverage::FullyCovered { .. } => {}
+            ClusterCoverage::PartiallyCovered { .. } | ClusterCoverage::Missing { .. } => {
+                missing = true;
+                missing_anywhere |= !resolution.missing_anywhere().is_empty();
+            }
+            ClusterCoverage::SequenceUnsupported { .. } => sequence_unsupported = true,
+            ClusterCoverage::ContextUnsafe { .. } => context_unsafe = true,
+        }
+    }
+    if missing {
+        Some(if missing_anywhere {
+            MissingGlyphReason::MissingCmap
+        } else {
+            MissingGlyphReason::NoSingleFaceCoversCluster
+        })
+    } else if sequence_unsupported {
+        Some(MissingGlyphReason::PartialSequence)
+    } else if context_unsafe {
+        Some(MissingGlyphReason::ComplexScriptContextUnsafe)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Debug, Default)]
+struct MissingGlyphDiagnosticSink {
+    diagnostics: Vec<MissingGlyphDiagnostic>,
+    dropped: usize,
+}
+
+#[cfg(feature = "shaping")]
+impl MissingGlyphDiagnosticSink {
+    fn push(&mut self, diagnostic: MissingGlyphDiagnostic) {
+        if let Some(existing) = self.diagnostics.iter_mut().find(|existing| {
+            existing.byte_range == diagnostic.byte_range
+                && existing.codepoints == diagnostic.codepoints
+                && existing.reason == diagnostic.reason
+                && existing.chosen_face == diagnostic.chosen_face
+        }) {
+            existing.notdef_count = existing
+                .notdef_count
+                .saturating_add(diagnostic.notdef_count);
+            return;
+        }
+        if self.diagnostics.len() < MAX_MISSING_GLYPH_DIAGNOSTICS {
+            self.diagnostics.push(diagnostic);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
 }
 
 /// **兼容旧调用方**的 char-level shaped 入口：每个 cluster 只问首字符的 face。
@@ -541,6 +1013,10 @@ pub fn place_run(run: &ShapedRun, rtl_base: f32) -> (Vec<LaidGlyph>, f32) {
 mod tests {
     use super::*;
     use crate::text::{GlyphKey, ShapedGlyph};
+    #[cfg(feature = "shaping")]
+    use crate::{FontEngine, MyFontEngine};
+    #[cfg(feature = "shaping")]
+    use y901_ui::TextDirection;
 
     fn run(glyphs: Vec<(u32, f32, f32, usize)>, rtl: bool, width: f32) -> ShapedRun {
         ShapedRun {
@@ -557,6 +1033,56 @@ mod tests {
                 })
                 .collect(),
             width,
+        }
+    }
+
+    #[cfg(feature = "shaping")]
+    fn fixture_engine() -> MyFontEngine {
+        let mut engine = MyFontEngine::new(
+            crate::test_fonts::latin(),
+            16.0,
+            y901_ui::Size::new(8.0, 16.0),
+        )
+        .expect("engine");
+        assert!(engine.push_fallback(crate::test_fonts::cjk()));
+        assert!(engine.push_fallback(crate::test_fonts::emoji()));
+        engine
+    }
+
+    #[cfg(feature = "shaping")]
+    fn full_resolution(primary: &ResolvedFaceId) -> ClusterResolution {
+        ClusterResolution::new(
+            ClusterCoverage::FullyCovered {
+                face: primary.clone(),
+            },
+            primary.clone(),
+            vec![primary.clone()],
+            0,
+            primary.clone(),
+            Vec::new(),
+        )
+    }
+
+    #[cfg(feature = "shaping")]
+    fn cluster_run(
+        range: std::ops::Range<usize>,
+        rtl: bool,
+        glyphs: Vec<(u32, usize)>,
+    ) -> ShapedRun {
+        ShapedRun {
+            range,
+            rtl,
+            glyphs: glyphs
+                .into_iter()
+                .map(|(glyph, cluster)| ShapedGlyph {
+                    key: GlyphKey::new(0, glyph),
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 8.0,
+                    cluster,
+                })
+                .collect(),
+            width: 0.0,
         }
     }
 
@@ -840,5 +1366,573 @@ mod tests {
             stops.len(),
             probes
         );
+    }
+
+    #[cfg(feature = "shaping")]
+    fn shape_with_resolution(
+        engine: &MyFontEngine,
+        text: &str,
+        direction: TextDirection,
+    ) -> ShapedLayoutReport {
+        shape_text_by_cluster_with_direction_and_resolution(
+            text,
+            16.0,
+            direction,
+            |cluster| engine.resolve_cluster(cluster),
+            |face| FontEngine::shaping_face(engine, face),
+        )
+        .expect("resolution-aware shaping")
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn partial_cluster_reports_no_single_face_and_keeps_notdef_count() {
+        let engine = fixture_engine();
+        let text = "中\u{301}";
+        let report = shape_with_resolution(&engine, text, TextDirection::Auto);
+
+        assert_eq!(report.diagnostics.len(), 1);
+        let diagnostic = &report.diagnostics[0];
+        assert_eq!(diagnostic.byte_range, 0..text.len());
+        assert_eq!(diagnostic.codepoints, vec![0x4E2D, 0x0301]);
+        assert_eq!(diagnostic.script, Some(Script::Han));
+        assert!(!diagnostic.rtl);
+        assert_eq!(
+            diagnostic.reason,
+            MissingGlyphReason::NoSingleFaceCoversCluster
+        );
+        assert_eq!(
+            diagnostic.primary_face.as_ref(),
+            engine.face_slot(0).map(|slot| slot.id())
+        );
+        assert_eq!(
+            diagnostic.chosen_face.as_ref(),
+            engine.face_slot(1).map(|slot| slot.id())
+        );
+        let actual_notdefs = report
+            .layout
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.glyph == 0)
+            .count();
+        assert!(actual_notdefs >= 1, "前置：该 fixture 组合应触发 glyph 0");
+        assert_eq!(diagnostic.notdef_count, actual_notdefs);
+        assert!(report
+            .layout
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.glyph == 0)
+            .all(|glyph| glyph.face == 1));
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn zwj_family_sequence_aggregates_all_notdefs_for_one_cluster() {
+        let engine = fixture_engine();
+        let text = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let report = shape_with_resolution(&engine, text, TextDirection::Auto);
+
+        assert_eq!(report.diagnostics.len(), 1);
+        let diagnostic = &report.diagnostics[0];
+        assert_eq!(diagnostic.byte_range, 0..text.len());
+        assert_eq!(diagnostic.reason, MissingGlyphReason::MissingCmap);
+        assert_eq!(
+            diagnostic.chosen_face.as_ref(),
+            engine.face_slot(0).map(|slot| slot.id()),
+            "无基字覆盖时必须选主面，而不是静默借用其它面"
+        );
+        let actual_notdefs = report
+            .layout
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.glyph == 0)
+            .count();
+        assert!(actual_notdefs > 1, "前置：ZWJ 家庭序列应产生多个 glyph 0");
+        assert_eq!(
+            diagnostic.notdef_count, actual_notdefs,
+            "同一 cluster 的多个 glyph 0 必须聚合成一条诊断"
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn fully_mapped_text_and_sequences_do_not_invent_diagnostics() {
+        let engine = fixture_engine();
+        for (text, direction) in [
+            ("e\u{301}", TextDirection::Auto),
+            ("مرحبا", TextDirection::Auto),
+            ("سلام", TextDirection::Auto),
+            ("👍🏽", TextDirection::Auto),
+            ("🇨🇳", TextDirection::Auto),
+            ("❤️", TextDirection::Auto),
+        ] {
+            let report = shape_with_resolution(&engine, text, direction);
+            assert!(
+                report.diagnostics.is_empty(),
+                "{text:?} 不应生成缺字诊断：{:?}",
+                report.diagnostics
+            );
+            assert!(
+                report.layout.glyphs.iter().all(|glyph| glyph.glyph != 0),
+                "{text:?} 当前 fixture 路径下不应产生 glyph 0"
+            );
+        }
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn glyph_zero_association_uses_logical_byte_offset_in_rtl_visual_order() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = ClusterResolution::new(
+            ClusterCoverage::FullyCovered {
+                face: primary.clone(),
+            },
+            primary.clone(),
+            vec![primary.clone()],
+            0,
+            primary,
+            Vec::new(),
+        );
+        let text = "مر";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Arabic,
+            clusters: vec![
+                PlannedCluster {
+                    range: 0..2,
+                    resolution: Some(resolution.clone()),
+                },
+                PlannedCluster {
+                    range: 2..4,
+                    resolution: Some(resolution),
+                },
+            ],
+        };
+        // RTL 视觉顺序先出现逻辑末尾的 glyph；关联仍必须按 glyph.cluster 查找。
+        let run = ShapedRun {
+            range: 0..text.len(),
+            rtl: true,
+            glyphs: vec![
+                ShapedGlyph {
+                    key: GlyphKey::new(0, 12),
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 8.0,
+                    cluster: 2,
+                },
+                ShapedGlyph {
+                    key: GlyphKey::new(0, 0),
+                    x: 8.0,
+                    y: 0.0,
+                    advance: 8.0,
+                    cluster: 0,
+                },
+            ],
+            width: 16.0,
+        };
+
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(collect_item_diagnostics(text, true, &item, &run, &mut sink).is_some());
+        assert_eq!(sink.diagnostics.len(), 1);
+        let diagnostic = &sink.diagnostics[0];
+        assert_eq!(diagnostic.byte_range, 0..2);
+        assert_eq!(diagnostic.codepoints, vec!['م' as u32]);
+        assert!(diagnostic.rtl);
+        assert_eq!(diagnostic.reason, MissingGlyphReason::GlyphZeroAfterShaping);
+        assert_eq!(diagnostic.notdef_count, 1);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn merged_glyphs_do_not_assume_one_glyph_per_scalar() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = ClusterResolution::new(
+            ClusterCoverage::FullyCovered {
+                face: primary.clone(),
+            },
+            primary.clone(),
+            vec![primary.clone()],
+            0,
+            primary,
+            Vec::new(),
+        );
+        let text = "fi";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Latin,
+            clusters: vec![
+                PlannedCluster {
+                    range: 0..1,
+                    resolution: Some(resolution.clone()),
+                },
+                PlannedCluster {
+                    range: 1..2,
+                    resolution: Some(resolution),
+                },
+            ],
+        };
+        let run = ShapedRun {
+            range: 0..text.len(),
+            rtl: false,
+            glyphs: vec![ShapedGlyph {
+                key: GlyphKey::new(0, 42),
+                x: 0.0,
+                y: 0.0,
+                advance: 12.0,
+                cluster: 0,
+            }],
+            width: 12.0,
+        };
+
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert!(
+            sink.diagnostics.is_empty(),
+            "正常连字只能产生一个 glyph，不能因此制造缺字诊断：{:?}",
+            sink.diagnostics
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn diagnostics_deduplicate_and_respect_the_per_layout_cap() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let template = MissingGlyphDiagnostic {
+            byte_range: 0..1,
+            codepoints: vec!['A' as u32],
+            script: Some(Script::Latin),
+            rtl: false,
+            primary_face: Some(primary.clone()),
+            candidate_faces: vec![primary.clone()],
+            chosen_face: Some(primary.clone()),
+            reason: MissingGlyphReason::GlyphZeroAfterShaping,
+            notdef_count: 1,
+        };
+        let mut dedup = MissingGlyphDiagnosticSink::default();
+        dedup.push(template.clone());
+        dedup.push(template.clone());
+        assert_eq!(dedup.diagnostics.len(), 1, "同一诊断身份必须去重");
+        assert_eq!(dedup.diagnostics[0].notdef_count, 2);
+        assert_eq!(dedup.dropped, 0);
+
+        let mut out = MissingGlyphDiagnosticSink::default();
+        for index in 0..MAX_MISSING_GLYPH_DIAGNOSTICS + 8 {
+            let mut diagnostic = template.clone();
+            diagnostic.byte_range = index..index + 1;
+            diagnostic.codepoints = vec![0xE000 + index as u32];
+            out.push(diagnostic);
+        }
+        assert_eq!(
+            out.diagnostics.len(),
+            MAX_MISSING_GLYPH_DIAGNOSTICS,
+            "单次 layout 的诊断数量必须有明确上限"
+        );
+        assert_eq!(out.dropped, 8, "超过上限的诊断必须记录 dropped 数量");
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_rustybuzz_shaping_merges_fi_across_graphemes() {
+        let latin = crate::test_fonts::latin();
+        let fi = crate::text::shape_run(&latin, "fi", 16.0, 0).expect("shape fi");
+        assert_eq!(fi.range, 0..2);
+        assert_eq!(
+            fi.glyphs.len(),
+            1,
+            "DejaVu Sans liga 应把 f+i 合成一个 glyph：{:?}",
+            fi.glyphs
+        );
+        assert_eq!(fi.glyphs[0].cluster, 0);
+        assert_ne!(fi.glyphs[0].key.glyph, 0);
+
+        let fix = crate::text::shape_run(&latin, "fix", 16.0, 0).expect("shape fix");
+        assert_eq!(
+            fix.glyphs
+                .iter()
+                .map(|glyph| glyph.cluster)
+                .collect::<Vec<_>>(),
+            vec![0, 2],
+            "fi 合并后 x 仍应有独立 cluster offset：{:?}",
+            fix.glyphs
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn cross_grapheme_shaping_cluster_reports_full_source_span() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = full_resolution(&primary);
+        let text = "fi";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Latin,
+            clusters: vec![
+                PlannedCluster {
+                    range: 0..1,
+                    resolution: Some(resolution.clone()),
+                },
+                PlannedCluster {
+                    range: 1..2,
+                    resolution: Some(resolution),
+                },
+            ],
+        };
+
+        // 真实 rustybuzz 输出证明 fi 属于一个跨 grapheme 的 shaping cluster；
+        // 随后把该 glyph 改成 glyph 0，验证诊断关联逻辑（不是宣称真实字体缺字）。
+        let mut run =
+            crate::text::shape_run(&crate::test_fonts::latin(), text, 16.0, 0).expect("shape fi");
+        assert_eq!(run.glyphs.len(), 1, "前置：真实 shaping 必须合并 fi");
+        run.glyphs[0].key = GlyphKey::new(0, 0);
+        run.glyphs.push(ShapedGlyph {
+            key: GlyphKey::new(0, 0),
+            x: 0.0,
+            y: 0.0,
+            advance: 0.0,
+            cluster: 0,
+        });
+        run.range = 0..text.len();
+
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert_eq!(sink.diagnostics.len(), 1);
+        let diagnostic = &sink.diagnostics[0];
+        assert_eq!(diagnostic.byte_range, 0..2);
+        assert_eq!(diagnostic.codepoints, vec!['f' as u32, 'i' as u32]);
+        assert_eq!(
+            diagnostic.notdef_count, 2,
+            "同一 shaping cluster 的多个 glyph 0 必须聚合"
+        );
+        assert_eq!(diagnostic.reason, MissingGlyphReason::GlyphZeroAfterShaping);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn adjacent_shaping_clusters_keep_separate_source_spans() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = full_resolution(&primary);
+        let text = "fix";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Latin,
+            clusters: vec![
+                PlannedCluster {
+                    range: 0..1,
+                    resolution: Some(resolution.clone()),
+                },
+                PlannedCluster {
+                    range: 1..2,
+                    resolution: Some(resolution.clone()),
+                },
+                PlannedCluster {
+                    range: 2..3,
+                    resolution: Some(resolution),
+                },
+            ],
+        };
+
+        let mut run =
+            crate::text::shape_run(&crate::test_fonts::latin(), text, 16.0, 0).expect("shape fix");
+        assert_eq!(
+            run.glyphs
+                .iter()
+                .map(|glyph| glyph.cluster)
+                .collect::<Vec<_>>(),
+            vec![0, 2],
+            "前置：fi 合并后 x 保留独立 offset"
+        );
+        for glyph in &mut run.glyphs {
+            glyph.key = GlyphKey::new(0, 0);
+        }
+        run.range = 0..text.len();
+
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert_eq!(sink.diagnostics.len(), 2);
+        assert_eq!(sink.diagnostics[0].byte_range, 0..2);
+        assert_eq!(sink.diagnostics[0].codepoints, vec!['f' as u32, 'i' as u32]);
+        assert_eq!(sink.diagnostics[0].notdef_count, 1);
+        assert_eq!(sink.diagnostics[1].byte_range, 2..3);
+        assert_eq!(sink.diagnostics[1].codepoints, vec!['x' as u32]);
+        assert_eq!(sink.diagnostics[1].notdef_count, 1);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn rtl_cross_grapheme_cluster_uses_logical_source_order() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = full_resolution(&primary);
+        let text = "لا";
+        assert_eq!(text.len(), 4);
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Arabic,
+            clusters: vec![
+                PlannedCluster {
+                    range: 0..2,
+                    resolution: Some(resolution.clone()),
+                },
+                PlannedCluster {
+                    range: 2..4,
+                    resolution: Some(resolution),
+                },
+            ],
+        };
+        // 两个 glyph 共享合并后的 cluster offset 0；视觉顺序不影响逻辑源码范围。
+        let run = cluster_run(0..text.len(), true, vec![(0, 0), (0, 0)]);
+
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(collect_item_diagnostics(text, true, &item, &run, &mut sink).is_some());
+        assert_eq!(sink.diagnostics.len(), 1);
+        let diagnostic = &sink.diagnostics[0];
+        assert_eq!(diagnostic.byte_range, 0..4);
+        assert_eq!(
+            diagnostic.codepoints,
+            vec!['ل' as u32, 'ا' as u32],
+            "codepoints 必须保持原文逻辑顺序"
+        );
+        assert!(diagnostic.rtl);
+        assert_eq!(diagnostic.notdef_count, 2);
+        assert_eq!(diagnostic.reason, MissingGlyphReason::GlyphZeroAfterShaping);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_rustybuzz_rtl_lam_alef_merges_graphemes() {
+        let latin = crate::test_fonts::latin();
+        let run = crate::text::shape_run_with_context(
+            &latin,
+            "لا",
+            16.0,
+            0,
+            crate::text::ShapeContext {
+                rtl: true,
+                script: Script::Arabic,
+            },
+        )
+        .expect("shape lam-alef");
+        assert!(run.rtl, "显式 RTL/Arabic 上下文必须产生 RTL run：{:?}", run);
+        assert_eq!(
+            run.glyphs.len(),
+            1,
+            "DejaVu Sans rlig 应把 lam+alef 合成一个 glyph：{:?}",
+            run.glyphs
+        );
+        assert_eq!(run.glyphs[0].cluster, 0);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn invalid_shaping_cluster_offsets_fail_closed() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = full_resolution(&primary);
+        let make_item =
+            |range: std::ops::Range<usize>, clusters: Vec<std::ops::Range<usize>>| ShapingItem {
+                range,
+                face: 0,
+                script: Script::Latin,
+                clusters: clusters
+                    .into_iter()
+                    .map(|range| PlannedCluster {
+                        range,
+                        resolution: Some(resolution.clone()),
+                    })
+                    .collect(),
+            };
+
+        let cases = [
+            ("ab", 0..2, vec![0..1, 1..2], 2),
+            ("e\u{0301}", 0..3, vec![0..3], 1),
+            ("é", 0..2, vec![0..2], 1),
+            ("ab", 1..2, vec![1..2], 0),
+        ];
+        for (text, range, cluster_ranges, bad_cluster) in cases {
+            let item = make_item(range, cluster_ranges);
+            let run = cluster_run(0..text.len(), false, vec![(0, bad_cluster)]);
+            let mut sink = MissingGlyphDiagnosticSink::default();
+            assert!(
+                collect_item_diagnostics(text, false, &item, &run, &mut sink).is_none(),
+                "{text:?} / cluster {bad_cluster} 必须 fail closed"
+            );
+            assert!(
+                sink.diagnostics.is_empty(),
+                "非法 offset 不得产生诊断：{:?}",
+                sink.diagnostics
+            );
+        }
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn empty_shaping_item_produces_no_diagnostics() {
+        let item = ShapingItem {
+            range: 0..0,
+            face: 0,
+            script: Script::Common,
+            clusters: Vec::new(),
+        };
+        let run = cluster_run(0..0, false, Vec::new());
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(collect_item_diagnostics("", false, &item, &run, &mut sink).is_some());
+        assert!(sink.diagnostics.is_empty());
+        assert_eq!(sink.dropped, 0);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn coverage_diagnostic_without_glyph_uses_grapheme_range() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = ClusterResolution::new(
+            ClusterCoverage::Missing {
+                missing: vec!['中'],
+            },
+            primary.clone(),
+            Vec::new(),
+            0,
+            primary,
+            vec!['中'],
+        );
+        let text = "中";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Han,
+            clusters: vec![PlannedCluster {
+                range: 0..text.len(),
+                resolution: Some(resolution),
+            }],
+        };
+        let run = cluster_run(0..text.len(), false, Vec::new());
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert_eq!(sink.diagnostics.len(), 1);
+        let diagnostic = &sink.diagnostics[0];
+        assert_eq!(diagnostic.byte_range, 0..text.len());
+        assert_eq!(diagnostic.codepoints, vec!['中' as u32]);
+        assert_eq!(diagnostic.notdef_count, 0);
+        assert_eq!(diagnostic.reason, MissingGlyphReason::MissingCmap);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_layout_reports_dropped_diagnostics_after_cap() {
+        let engine = fixture_engine();
+        let text = "\u{10FFFD}".repeat(MAX_MISSING_GLYPH_DIAGNOSTICS + 2);
+        let report = shape_with_resolution(&engine, &text, TextDirection::Auto);
+        assert_eq!(report.diagnostics.len(), MAX_MISSING_GLYPH_DIAGNOSTICS);
+        assert_eq!(report.diagnostics_dropped, 2);
     }
 }

@@ -6,7 +6,7 @@
 //!    访问子节点，框架在那里去重。
 //!
 //! 2. **相同约束下重复布局为 O(1)**。`measure` 结果按
-//!    `(id, constraints, layout_version, metric_identity(scale_bits, font_revision))` 记忆；
+//!    `(id, constraints, layout_version, metric_identity(scale_bits, font_generation))` 记忆；
 //!    这些身份字段与 dirty 都没变时整棵子树不再进入。
 //!
 //! 3. **无界约束不会产生 inf / NaN**。[`crate::Constraints::unbounded_main`]
@@ -23,6 +23,7 @@ use crate::fasthash::{fast_map, fast_set, FastMap, FastSet};
 use crate::color::Color;
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Edges, Rect, Size};
+use crate::typography::FontGeneration;
 use crate::widget::{
     Align, Axis, Constraints, Dimension, EventCtx, FlexItem, Justify, RenderCtx, Role, Semantics,
     TextMetrics, Widget,
@@ -63,23 +64,23 @@ struct Entry {
 /// 影响布局尺寸的当前字体引擎实例度量身份。
 ///
 /// `scale` 使用精确位模式：任意 bit 变化都只允许保守 miss，不能因浮点容差
-/// 命中旧布局。`font_revision` 是当前字体引擎实例的代次，单实例内单调，必须覆盖
-/// 字体族、字体内容以及 fallback 链的任何变化。当前标准路径在新引擎提交前安装
-/// fallback，并由 `set_font` 递增该值；任何在线原地修改 fallback 的路径也必须同步
-/// bump `font_revision`，否则违反本缓存的身份契约。若后端实例替换可能把 revision
-/// 重置为 0，调用方必须避免同一 scale 下跨实例复用旧 `LayoutCache`，或保证代次
-/// 跨实例单调。
+/// 命中旧布局。`font_generation` 由 `(FontContextIdentity, FontContextRevision)`
+/// 组成：重建后端并创建新上下文时 identity 变化，同一上下文内的字体资源/策略
+/// 变化时 revision 变化。尚未接入 `FontContext` 的旧后端通过
+/// [`crate::TextMetrics::font_generation`] 的默认实现编码旧 `font_revision`；
+/// 这种 legacy generation 不跨 backend 唯一，替换 legacy backend 且 `UiTree`
+/// 存活时必须显式清空布局缓存。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MetricIdentity {
     scale_bits: u32,
-    font_revision: u64,
+    font_generation: FontGeneration,
 }
 
 impl MetricIdentity {
     fn from_metrics(metrics: &dyn TextMetrics) -> Self {
         Self {
             scale_bits: metrics.scale().to_bits(),
-            font_revision: metrics.font_revision(),
+            font_generation: metrics.font_generation(),
         }
     }
 }
@@ -3281,6 +3282,7 @@ mod metric_identity_tests {
     struct MetricMetrics {
         scale: Cell<f32>,
         font_revision: Cell<u64>,
+        font_generation: Cell<Option<FontGeneration>>,
     }
 
     impl MetricMetrics {
@@ -3288,6 +3290,7 @@ mod metric_identity_tests {
             Self {
                 scale: Cell::new(scale),
                 font_revision: Cell::new(font_revision),
+                font_generation: Cell::new(None),
             }
         }
 
@@ -3297,6 +3300,10 @@ mod metric_identity_tests {
 
         fn set_font_revision(&self, font_revision: u64) {
             self.font_revision.set(font_revision);
+        }
+
+        fn set_font_generation(&self, generation: FontGeneration) {
+            self.font_generation.set(Some(generation));
         }
     }
 
@@ -3320,6 +3327,12 @@ mod metric_identity_tests {
 
         fn font_revision(&self) -> u64 {
             self.font_revision.get()
+        }
+
+        fn font_generation(&self) -> FontGeneration {
+            self.font_generation
+                .get()
+                .unwrap_or_else(|| FontGeneration::legacy(self.font_revision.get()))
         }
     }
 
@@ -3494,6 +3507,34 @@ mod metric_identity_tests {
     }
 
     #[test]
+    fn t2b_font_generation_remisses_even_when_legacy_revision_is_equal() {
+        let measured = Rc::new(Cell::new(0));
+        let mut probe = MetricProbe::new("probe-generation", measured.clone());
+        let mut cache = LayoutCache::new();
+        let metrics = MetricMetrics::new(1.0, 1);
+        metrics.set_font_generation(FontGeneration::from_parts(7, 1).expect("valid generation"));
+
+        let _ = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(measured.get(), 1);
+
+        metrics.set_font_generation(FontGeneration::from_parts(8, 1).expect("valid generation"));
+        let _ = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(
+            measured.get(),
+            2,
+            "相同 revision 的不同 FontContext 必须导致布局缓存 miss"
+        );
+
+        metrics.set_font_generation(FontGeneration::from_parts(8, 2).expect("valid generation"));
+        let _ = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(
+            measured.get(),
+            3,
+            "同 context 的 revision 变化也必须导致布局缓存 miss"
+        );
+    }
+
+    #[test]
     fn t3_identical_identity_hits_without_remeasure() {
         let measured = Rc::new(Cell::new(0));
         let mut probe = MetricProbe::new("probe-hit", measured.clone());
@@ -3504,6 +3545,24 @@ mod metric_identity_tests {
         let second = cache.measure(&mut probe, &metrics, loose());
         assert_eq!(first, second);
         assert_eq!(measured.get(), 1, "身份全同必须命中且不得重复 measure");
+    }
+
+    #[test]
+    fn t3b_explicit_clear_forces_remeasure_for_legacy_backend_replacement() {
+        let measured = Rc::new(Cell::new(0));
+        let mut probe = MetricProbe::new("probe-clear", measured.clone());
+        let mut cache = LayoutCache::new();
+        let metrics = MetricMetrics::new(1.0, 3);
+
+        let _ = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(measured.get(), 1);
+        cache.clear();
+        let _ = cache.measure(&mut probe, &metrics, loose());
+        assert_eq!(
+            measured.get(),
+            2,
+            "legacy backend 替换路径显式清理后，相同 identity 也必须重新 measure"
+        );
     }
 
     #[test]

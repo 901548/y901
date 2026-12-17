@@ -42,6 +42,9 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{BOOL, RECT};
 
+#[cfg(test)]
+use windows::Win32::Graphics::DirectWrite::{IDWriteFactory5, IDWriteFontCollection1};
+
 /// HRESULT；负值表示失败。
 pub type Hresult = i32;
 
@@ -694,6 +697,8 @@ impl std::fmt::Display for RasterizeError {
 pub struct TextEngine {
     factory: Factory,
     face: FontFace,
+    #[cfg(test)]
+    _collection: FontCollection,
     font_size: f32,
     units_per_em: f32,
 
@@ -760,7 +765,7 @@ impl TextEngine {
     ) -> Result<Self, String> {
         // SAFETY：`DWriteCreateFactory` 的三条前置在此成立（合法枚举 + 常量 GUID 地址 + 栈上对齐出参）；
         // 违反后果：错误 GUID 拿到类型不符的接口（后续 vtbl 跳错槽）；出参不对齐时 DWrite 写入错位地址、破坏栈。
-        unsafe {
+        let raw = unsafe {
             let mut raw: *mut c_void = null_mut();
             // SAFETY：`DWriteCreateFactory` 的三条前置条件在此全部成立 ——
             // (1) `DWRITE_FACTORY_TYPE_SHARED` 是 SDK 定义的合法枚举；
@@ -773,9 +778,62 @@ impl TextEngine {
             if hr < 0 {
                 return Err(format!("DWriteCreateFactory failed: 0x{:08X}", hr as u32));
             }
-            let factory = Factory::from_raw(raw).ok_or_else(|| "factory is null".to_string())?;
+            raw
+        };
+        let factory =
+            unsafe { Factory::from_raw(raw) }.ok_or_else(|| "factory is null".to_string())?;
+        let collection = unsafe { factory.system_font_collection()? };
+        Self::from_collection(
+            factory,
+            collection,
+            family_name,
+            font_size,
+            cell_width,
+            cell_height,
+        )
+    }
 
-            let collection = factory.system_font_collection()?;
+    #[cfg(test)]
+    pub(crate) fn new_with_collection(
+        factory: IDWriteFactory5,
+        collection: IDWriteFontCollection1,
+        family_name: &str,
+        font_size: f32,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> Result<Self, String> {
+        use windows::core::Interface as _;
+
+        // SAFETY：两个 COM 对象都来自测试字体辅助模块，且各持有恰好一份引用。
+        // `into_raw` 不 AddRef，直接把引用所有权交出来；`IDWriteFactory5` 的 vtable
+        // 前缀与 `IDWriteFactory` 一致，`IDWriteFontCollection1` 的 vtable 前缀与
+        // `IDWriteFontCollection` 一致。包装后分别由 `Factory` / `FontCollection`
+        // 的 Drop 唯一释放一次。
+        let factory = unsafe { Factory::from_raw(factory.into_raw()) }
+            .expect("IDWriteFactory5 pointer must be non-null");
+        let collection = unsafe { FontCollection::from_raw(collection.into_raw()) }
+            .expect("IDWriteFontCollection1 pointer must be non-null");
+        Self::from_collection(
+            factory,
+            collection,
+            family_name,
+            font_size,
+            cell_width,
+            cell_height,
+        )
+    }
+
+    fn from_collection(
+        factory: Factory,
+        collection: FontCollection,
+        family_name: &str,
+        font_size: f32,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> Result<Self, String> {
+        // SAFETY：`factory`/`collection` 是拥有型 COM 包装，输出指针均为栈上局部；
+        // 返回负 HRESULT 时不会读取未初始化输出。
+        let (face, units_per_em, ascent, descent, ascii, cjk) = unsafe {
             let family = collection.find_family(&wide(family_name))?;
             let font = family.first_font()?;
             let face = font.create_face()?;
@@ -798,52 +856,57 @@ impl TextEngine {
                 }
             };
 
-            // 字体度量与"格"的偏差只警告、不拒绝启动：
-            // 格数由 unicode-width 决定（`cell_span`），字体 advance 只影响居中偏移。
-            // 早期这里是硬 Err，导致非精确 2:1 的字体直接起不来（跨平台阻塞）。
             let ascii = advance_of('M');
-            let ascii_dev = (ascii - cell_width).abs();
-            if ascii_dev > 0.1 * cell_width && cell_width >= 8.0 {
-                eprintln!(
-                    "[y901] 警告：ASCII advance ({ascii:.2}px) 偏离 cell_width ({cell_width:.2}px) 超过 10%，字形将按居中补偿摆放"
-                );
-            }
             let cjk = advance_of('\u{4e2d}');
-            let cjk_dev = (cjk - cell_width * 2.0).abs();
-            if cjk_dev > 0.1 * cell_width && cell_width >= 8.0 {
-                eprintln!(
-                    "[y901] 警告：CJK advance ({cjk:.2}px) 偏离 2*cell_width ({:.2}px) 超过 10%，字形将按居中补偿摆放",
-                    cell_width * 2.0
-                );
-            }
 
-            Ok(Self {
-                factory,
-                face,
-                font_size,
-                units_per_em,
-                // RGBA：ClearType 需要 RGB 三通道覆盖率（4 字节/像素）
-                atlas: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
-                atlas_size: ATLAS_SIZE,
-                packer: SkylinePacker::new(ATLAS_SIZE),
-                ascent,
-                descent,
-                cell_width,
-                cell_height,
-                cache: HashMap::new(),
-                scaled_cache: [None; 256],
-                missing_glyphs: MissingGlyphCache::new(MISSING_GLYPH_CACHE_CAPACITY),
-                dirty: Vec::new(),
-                reset_pending: true,
-                frame: 0,
-                #[cfg(test)]
-                rasterize_attempts: 0,
-                #[cfg(test)]
-                cache_probes: 0,
-                #[cfg(test)]
-                missing_probes: 0,
-            })
+            (face, units_per_em, ascent, descent, ascii, cjk)
+        };
+
+        // 字体度量与"格"的偏差只警告、不拒绝启动：
+        // 格数由 unicode-width 决定（`cell_span`），字体 advance 只影响居中偏移。
+        // 早期这里是硬 Err，导致非精确 2:1 的字体直接起不来（跨平台阻塞）。
+        let ascii_dev = (ascii - cell_width).abs();
+        if ascii_dev > 0.1 * cell_width && cell_width >= 8.0 {
+            eprintln!(
+                "[y901] 警告：ASCII advance ({ascii:.2}px) 偏离 cell_width ({cell_width:.2}px) 超过 10%，字形将按居中补偿摆放"
+            );
         }
+        let cjk_dev = (cjk - cell_width * 2.0).abs();
+        if cjk_dev > 0.1 * cell_width && cell_width >= 8.0 {
+            eprintln!(
+                "[y901] 警告：CJK advance ({cjk:.2}px) 偏离 2*cell_width ({:.2}px) 超过 10%，字形将按居中补偿摆放",
+                cell_width * 2.0
+            );
+        }
+
+        Ok(Self {
+            factory,
+            face,
+            #[cfg(test)]
+            _collection: collection,
+            font_size,
+            units_per_em,
+            // RGBA：ClearType 需要 RGB 三通道覆盖率（4 字节/像素）
+            atlas: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
+            atlas_size: ATLAS_SIZE,
+            packer: SkylinePacker::new(ATLAS_SIZE),
+            ascent,
+            descent,
+            cell_width,
+            cell_height,
+            cache: HashMap::new(),
+            scaled_cache: [None; 256],
+            missing_glyphs: MissingGlyphCache::new(MISSING_GLYPH_CACHE_CAPACITY),
+            dirty: Vec::new(),
+            reset_pending: true,
+            frame: 0,
+            #[cfg(test)]
+            rasterize_attempts: 0,
+            #[cfg(test)]
+            cache_probes: 0,
+            #[cfg(test)]
+            missing_probes: 0,
+        })
     }
 
     // 诊断 API：`glyph_count()`：图集占用诊断，`font_m3_atlas` 测试读取
@@ -1356,22 +1419,27 @@ mod options_tests {
 #[cfg(test)]
 mod font_probe {
     use super::{
-        classify_text_coverage, px_key, MissingGlyphCache, RasterizeError, TextEngine,
-        MISSING_GLYPH_CACHE_CAPACITY,
+        cell_metrics_for, classify_text_coverage, px_key, MissingGlyphCache, RasterizeError,
+        TextEngine, MISSING_GLYPH_CACHE_CAPACITY,
     };
+    use crate::test_fonts::{fixture_engine, FixtureFace};
     use y901_render::font::{FontEngine, GlyphCoverage};
     use y901_render::soft::SoftBackend;
     use y901_ui::{Color, Pos, RenderCtx, Size, TextStyle};
 
     const MISSING: char = '\u{FDD0}';
 
+    fn test_engine(face: FixtureFace, size: f32) -> TextEngine {
+        fixture_engine(face, size)
+            .unwrap_or_else(|err| panic!("{face:?} fixture TextEngine at {size}px: {err}"))
+    }
+
     #[test]
     fn font_probe() {
-        let engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let engine = test_engine(FixtureFace::Latin, 16.0);
 
         // 每个字符都必须拿到非 0 字形
-        for ch in ['C', 'n', '.', 'A', '中'] {
+        for ch in ['C', 'n', '.', 'A'] {
             let g = engine
                 .probe_glyph_index(ch)
                 .unwrap_or_else(|e| panic!("查字形失败 {ch:?}: {e}"));
@@ -1383,17 +1451,34 @@ mod font_probe {
             eprintln!("[probe] {ch:?} U+{:04X} -> glyph {}", ch as u32, g);
         }
 
-        // 非 BMP（emoji）走完整码点，不能是代理项
-        match engine.probe_glyph_index('\u{1F600}') {
-            Ok(g) => eprintln!("[probe] emoji -> glyph {g}（字体可能没有该字形，0 也可接受）"),
-            Err(e) => eprintln!("[probe] emoji 查询返回错误（可接受）：{e}"),
+        // 非 BMP（emoji）走完整码点，不能是代理项；DejaVu Sans fixture 覆盖 U+1F600。
+        let emoji = engine
+            .probe_glyph_index('\u{1F600}')
+            .unwrap_or_else(|e| panic!("非 BMP 字形查询失败: {e}"));
+        assert_ne!(emoji, 0, "U+1F600 必须命中 DejaVu Sans fixture 的真实字形");
+        eprintln!("[probe] emoji U+1F600 -> glyph {emoji}");
+    }
+
+    #[test]
+    fn font_probe_cjk() {
+        let engine = test_engine(FixtureFace::Cjk, 16.0);
+
+        for ch in ['中', '文'] {
+            let g = engine
+                .probe_glyph_index(ch)
+                .unwrap_or_else(|e| panic!("查字形失败 {ch:?}: {e}"));
+            assert_ne!(
+                g, 0,
+                "字符 {ch:?} (U+{:04X}) 的字形下标是 0 —— 字体里没有或查询路径错",
+                ch as u32
+            );
+            eprintln!("[probe] {ch:?} U+{:04X} -> glyph {}", ch as u32, g);
         }
     }
 
     #[test]
     fn coverage_reports_missing_instead_of_default_present() {
-        let engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let engine = test_engine(FixtureFace::Latin, 16.0);
 
         assert_eq!(
             engine.glyph_coverage('A'),
@@ -1430,10 +1515,11 @@ mod font_probe {
 
     #[test]
     fn soft_backend_surfaces_text_engine_missing_glyph_stats() {
-        let engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
-        let mut backend = SoftBackend::new_headless(64, 32, Box::new(engine), Size::new(8.0, 16.0))
-            .expect("soft backend");
+        let engine = test_engine(FixtureFace::Latin, 16.0);
+        let (cell_width, cell_height) = cell_metrics_for(16.0);
+        let mut backend =
+            SoftBackend::new_headless(64, 32, Box::new(engine), Size::new(cell_width, cell_height))
+                .expect("soft backend");
         let style = TextStyle::fg(Color::WHITE);
         let text = format!("{MISSING}{MISSING}");
 
@@ -1453,8 +1539,7 @@ mod font_probe {
 
     #[test]
     fn repeated_missing_glyph_is_negatively_cached_per_pixel_size() {
-        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
 
         assert_eq!(engine.rasterize_attempts, 0);
         assert!(engine.glyph(MISSING).is_none());
@@ -1473,11 +1558,10 @@ mod font_probe {
         assert!(engine.glyph_at_size(MISSING, 20.0).is_none());
         assert_eq!(engine.rasterize_attempts, 2);
 
-        let replacement = TextEngine::new("NSimSun", 18.0, 9.0, 18.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let replacement = test_engine(FixtureFace::Latin, 18.0);
         assert!(
             replacement.missing_glyphs.entries.is_empty(),
-            "字体切换会替换整个 TextEngine，新实例的负缓存必须从空表开始"
+            "重建 TextEngine 时新实例的负缓存必须从空表开始"
         );
     }
 
@@ -1497,8 +1581,7 @@ mod font_probe {
 
     #[test]
     fn transient_rasterize_errors_are_not_negatively_cached() {
-        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
         let key = (MISSING, px_key(16.0).max(1));
 
         engine.handle_rasterize_error(
@@ -1528,10 +1611,12 @@ mod font_probe {
     /// 这个测试不依赖计时，直接锁住查询次数。
     #[test]
     fn cached_glyph_hit_uses_single_cache_probe() {
-        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
 
-        assert!(engine.glyph('A').is_some(), "NSimSun 必须包含 'A'");
+        assert!(
+            engine.glyph('A').is_some(),
+            "DejaVu Sans fixture 必须包含 'A'"
+        );
         engine.cache_probes = 0;
         engine.missing_probes = 0;
 
@@ -1546,8 +1631,7 @@ mod font_probe {
     /// P0 负缓存路径：miss 后只查一次 cache、一次 missing。
     #[test]
     fn negatively_cached_glyph_uses_single_cache_probe() {
-        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
 
         assert!(engine.glyph(MISSING).is_none());
         engine.cache_probes = 0;
@@ -1565,10 +1649,26 @@ mod font_probe {
     /// `ScaledGlyph`，不得改变任何度量，也不得产生 mip 级。
     #[test]
     fn text_engine_glyph_at_scale_matches_glyph_at_size_without_mips() {
-        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
+        assert_glyph_at_scale_matches_glyph_at_size(
+            &mut engine,
+            &['A', 'g', '0', '.', '/'],
+            "DejaVu Sans",
+        );
+    }
 
-        for ch in ['A', 'g', '0', '.', '/', '中'] {
+    #[test]
+    fn text_engine_glyph_at_scale_matches_glyph_at_size_without_mips_cjk() {
+        let mut engine = test_engine(FixtureFace::Cjk, 16.0);
+        assert_glyph_at_scale_matches_glyph_at_size(&mut engine, &['中', '文'], "Noto Sans SC");
+    }
+
+    fn assert_glyph_at_scale_matches_glyph_at_size(
+        engine: &mut TextEngine,
+        chars: &[char],
+        fixture_name: &str,
+    ) {
+        for &ch in chars {
             let base = engine
                 .glyph_at_size(ch, 16.0)
                 .map(|g| {
@@ -1582,7 +1682,7 @@ mod font_probe {
                         g.atlas_y,
                     )
                 })
-                .unwrap_or_else(|| panic!("NSimSun 必须包含 {ch:?}"));
+                .unwrap_or_else(|| panic!("{fixture_name} 必须包含 {ch:?}"));
 
             let scaled = engine
                 .glyph_at_scale(ch, 0.8)
@@ -1610,12 +1710,11 @@ mod font_probe {
     /// P1 确定性守卫：`glyph_at_scale` 的重复命中不得再查 HashMap。
     #[test]
     fn scaled_glyph_cache_hit_skips_hash_probe() {
-        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
 
         let first = engine
             .glyph_at_scale('A', 1.0)
-            .expect("NSimSun 必须包含 'A'");
+            .expect("DejaVu Sans fixture 必须包含 'A'");
         engine.cache_probes = 0;
         engine.missing_probes = 0;
 
@@ -1656,8 +1755,7 @@ mod font_probe {
     /// 图集驱逐会删除/搬移字形坐标，缓存必须同步失效。
     #[test]
     fn scaled_glyph_cache_is_cleared_when_glyphs_are_evicted() {
-        let mut engine = TextEngine::new("NSimSun", 16.0, 8.0, 16.0)
-            .expect("TextEngine::new 需要 D3D/DirectWrite 设备");
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
 
         assert!(engine.glyph_at_scale('A', 1.0).is_some());
         assert!(

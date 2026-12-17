@@ -39,6 +39,8 @@
 mod bidi;
 mod cluster;
 pub mod layout;
+#[allow(dead_code)]
+mod mapping;
 #[cfg(feature = "shaping")]
 mod shape;
 
@@ -55,13 +57,84 @@ pub use layout::shape_text;
 pub use layout::shape_text_by_cluster;
 #[cfg(feature = "shaping")]
 pub use layout::shape_text_by_cluster_with_direction;
+#[cfg(feature = "shaping")]
+pub use layout::shape_text_by_cluster_with_direction_and_faces;
+#[cfg(feature = "shaping")]
+pub use layout::shape_text_by_cluster_with_faces;
 pub use layout::{
     face_segments, needs_shaping, place_run, CaretStop, FaceSegment, LaidGlyph, ShapedLayout,
 };
 #[cfg(feature = "shaping")]
-pub use shape::{shape_run, shape_run_with_context, ShapeContext, ShaperError};
+pub use layout::{
+    shape_text_by_cluster_with_direction_and_resolution, MissingGlyphDiagnostic,
+    MissingGlyphReason, ShapedLayoutReport, MAX_MISSING_GLYPH_DIAGNOSTICS,
+};
+#[cfg(feature = "shaping")]
+pub use shape::{
+    shape_run, shape_run_in_face, shape_run_in_face_with_context, shape_run_with_context,
+    ShapeContext, ShaperError,
+};
 /// shaping 上下文使用的 Unicode script 类型。
 pub use unicode_script::Script;
+
+/// 一次 shaping 所需的精确 face 数据。
+///
+/// `data` 是完整字体资源，`face_index` 是 TTC/OTC collection face index；
+/// 它与 fallback slot（[`GlyphKey::face`]）是不同维度。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ShapingFace<'a> {
+    data: &'a [u8],
+    face_index: u32,
+    resolved_face: Option<&'a crate::backend_font::ResolvedFaceId>,
+}
+
+impl<'a> ShapingFace<'a> {
+    /// 构造显式 face。
+    pub const fn new(data: &'a [u8], face_index: u32) -> Self {
+        Self {
+            data,
+            face_index,
+            resolved_face: None,
+        }
+    }
+
+    /// 构造带精确 `ResolvedFaceId` 的 face。
+    ///
+    /// 新 Typography 生产路径必须使用本构造器；布局层会验证它与覆盖决策选择的
+    /// face 完全一致，避免 shaping 与 rasterization 落到不同资源。
+    pub const fn with_resolved_face(
+        data: &'a [u8],
+        face_index: u32,
+        resolved_face: &'a crate::backend_font::ResolvedFaceId,
+    ) -> Self {
+        Self {
+            data,
+            face_index,
+            resolved_face: Some(resolved_face),
+        }
+    }
+
+    /// 兼容旧路径：把同一字节按 collection face 0 解释。
+    pub const fn face_zero(data: &'a [u8]) -> Self {
+        Self::new(data, 0)
+    }
+
+    /// 完整字体资源字节。
+    pub const fn data(self) -> &'a [u8] {
+        self.data
+    }
+
+    /// collection face index。
+    pub const fn face_index(self) -> u32 {
+        self.face_index
+    }
+
+    /// 新 Typography 路径的精确 face 身份；旧兼容路径为 `None`。
+    pub const fn resolved_face(self) -> Option<&'a crate::backend_font::ResolvedFaceId> {
+        self.resolved_face
+    }
+}
 
 /// 字形缓存键：**同一字符在不同上下文会映射到不同字形**，所以键必须带 face 与 glyph id。
 ///

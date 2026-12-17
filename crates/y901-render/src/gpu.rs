@@ -14,8 +14,8 @@ use std::sync::Arc;
 use y901_ui::image::{ImageStyle, TextureId};
 use y901_ui::theme::Theme;
 use y901_ui::{
-    Color, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection,
-    TextMetrics, TextRun, TextStyle,
+    Color, FontGeneration, FontMetrics, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics,
+    Size, TextDirection, TextMetrics, TextRun, TextStyle,
 };
 
 use crate::font::{glyph_top, DirtyRect, FontEngine};
@@ -1126,6 +1126,14 @@ impl TextMetrics for GpuCanvas<'_> {
     fn font_revision(&self) -> u64 {
         self.soft.font_revision()
     }
+
+    fn font_generation(&self) -> FontGeneration {
+        self.soft.font_generation()
+    }
+
+    fn font_metrics(&self, style: &TextStyle) -> FontMetrics {
+        self.soft.font_metrics(style)
+    }
 }
 
 impl RenderCtx for GpuCanvas<'_> {
@@ -1787,7 +1795,7 @@ mod tests {
     fn shaped_draw_width_matches_soft_measure() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1812,7 +1820,7 @@ mod tests {
     fn gpu_shaped_layout_reuses_soft_cache() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1835,7 +1843,7 @@ mod tests {
     fn gpu_directional_layout_isolated_for_neutral_punctuation() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1865,7 +1873,7 @@ mod tests {
     fn gpu_shaped_layout_misses_after_soft_set_font() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1878,12 +1886,8 @@ mod tests {
                 .expect("首次 GPU shaping")
         };
 
-        let replacement = crate::MyFontEngine::new(
-            crate::load_font(&crate::default_test_font_path()).expect("font"),
-            16.0,
-            cell,
-        )
-        .expect("replacement engine");
+        let replacement = crate::MyFontEngine::new(crate::test_fonts::latin_mono(), 16.0, cell)
+            .expect("replacement engine");
         soft.set_font(Box::new(replacement), cell);
 
         let second = {

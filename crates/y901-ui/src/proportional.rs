@@ -22,8 +22,10 @@ use crate::color::TextStyle;
 use crate::geometry::{Pos, Rect, Size};
 use crate::text_bidi::{clip_line_runs, shape_line_runs, BidiParagraph};
 use crate::text_layout::{
-    CaretRect, LaidOutText, LineBox, LineHeight, TextLayoutEngine, TextMeasurement,
+    line_index_at_y, CaretRect, LaidOutText, LineBox, LineBoxGeometry, LineHeight,
+    TextLayoutEngine, TextMeasurement,
 };
+use crate::typography::FontGeneration;
 use crate::widget::{ShapedLineLayout, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun};
 
 const DEFAULT_CACHE_CAPACITY: usize = 64;
@@ -85,6 +87,7 @@ struct LineCandidate {
 pub struct ProportionalEngine<'a, M: TextMetrics + ?Sized> {
     metrics: &'a M,
     line_height: LineHeight,
+    geometry: LineBoxGeometry,
     direction: TextDirection,
     wrap_probe_strategy: WrapProbeStrategy,
     cache: Mutex<LayoutCache>,
@@ -97,6 +100,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         Self {
             metrics,
             line_height: LineHeight::Normal,
+            geometry: LineBoxGeometry::Legacy,
             direction: TextDirection::Auto,
             wrap_probe_strategy: WrapProbeStrategy::Linear,
             cache: Mutex::new(LayoutCache::new(DEFAULT_CACHE_CAPACITY)),
@@ -106,6 +110,27 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
     /// 设置行高策略。
     pub fn with_line_height(mut self, line_height: LineHeight) -> Self {
         self.line_height = line_height;
+        self
+    }
+
+    /// 启用 T1 Typography 行盒几何（显式 opt-in）。
+    ///
+    /// 关闭（默认）时保持既有行为：所有行盒高度等于解析后的行高，
+    /// `LineBox::height == LineAdvance`。启用后：
+    /// - `LineBox::height = max_ascent + max_descent + primary_line_gap`；
+    /// - `baseline = top + max_ascent`；
+    /// - `Fixed` 只控制 LineAdvance，允许相邻行盒重叠；
+    /// - `LaidOutText::size.h = last.top + last.height`。
+    ///
+    /// 旧控件与 CellGrid 路径不会自动启用本模式。
+    pub fn with_typography_geometry(mut self) -> Self {
+        self.geometry = LineBoxGeometry::Typography;
+        self
+    }
+
+    /// 显式设置行盒几何模式。
+    pub fn with_geometry(mut self, geometry: LineBoxGeometry) -> Self {
+        self.geometry = geometry;
         self
     }
 
@@ -138,6 +163,11 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
     /// 当前行高策略。
     pub fn line_height(&self) -> LineHeight {
         self.line_height
+    }
+
+    /// 当前行盒几何模式。
+    pub fn geometry(&self) -> LineBoxGeometry {
+        self.geometry
     }
 
     /// 当前基础方向。
@@ -176,10 +206,11 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
             style,
             max_width,
             self.line_height,
+            self.geometry,
             self.direction,
             self.wrap_probe_strategy,
             self.metrics.scale(),
-            self.metrics.font_revision(),
+            self.metrics.font_generation(),
         );
         let hash = layout_hash(&query);
         if let Some(hit) = self.cache().get(hash, &query) {
@@ -198,9 +229,9 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
     }
 
     fn layout_uncached(&self, text: &str, style: &TextStyle, max_width: f32) -> LaidOutText {
-        let line_height =
+        let legacy_line_height =
             finite_non_negative(self.line_height.resolve(self.metrics.line_height(style)));
-        let baseline_offset = finite_non_negative(self.metrics.baseline_offset(style));
+        let legacy_baseline_offset = finite_non_negative(self.metrics.baseline_offset(style));
         let wrap_enabled = max_width.is_finite() && max_width > 0.0;
 
         let mut line_plans: Vec<LinePlan> = Vec::new();
@@ -227,17 +258,71 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
 
         let mut lines = Vec::with_capacity(line_plans.len());
         let mut width = 0.0f32;
-        for (index, plan) in line_plans.into_iter().enumerate() {
-            let line = self.layout_line(text, plan, style, index, line_height, baseline_offset);
-            width = width.max(line.width);
-            lines.push(line);
-        }
-
-        LaidOutText {
-            size: Size::new(width, line_height * lines.len() as f32),
-            lines,
-            max_width,
-            text_len: text.len(),
+        match self.geometry {
+            LineBoxGeometry::Legacy => {
+                for (index, plan) in line_plans.into_iter().enumerate() {
+                    let top = index as f32 * legacy_line_height;
+                    let line = self.layout_line(
+                        text,
+                        plan,
+                        style,
+                        top,
+                        legacy_line_height,
+                        top + legacy_baseline_offset,
+                    );
+                    width = width.max(line.width);
+                    lines.push(line);
+                }
+                let height = legacy_line_height * lines.len() as f32;
+                LaidOutText {
+                    size: Size::new(width, height),
+                    lines,
+                    max_width,
+                    text_len: text.len(),
+                }
+            }
+            LineBoxGeometry::Typography => {
+                let primary = self.metrics.font_metrics(style);
+                let primary_line_gap = finite_non_negative(primary.line_gap());
+                let mut top = 0.0f32;
+                for plan in line_plans {
+                    let line_metrics = if plan.range.is_empty() {
+                        primary
+                    } else {
+                        self.metrics
+                            .line_font_metrics(&text[plan.range.clone()], style)
+                    };
+                    let ascent = finite_non_negative(line_metrics.ascent());
+                    let descent = finite_non_negative(line_metrics.descent());
+                    let height = finite_non_negative(ascent + descent + primary_line_gap);
+                    let advance = match self.line_height {
+                        LineHeight::Normal => height,
+                        LineHeight::Fixed(px) if px.is_finite() && px > 0.0 => px,
+                        LineHeight::Multiple(multiple)
+                            if multiple.is_finite() && multiple > 0.0 =>
+                        {
+                            let resolved = height * multiple;
+                            if resolved.is_finite() && resolved > 0.0 {
+                                resolved
+                            } else {
+                                height
+                            }
+                        }
+                        LineHeight::Fixed(_) | LineHeight::Multiple(_) => height,
+                    };
+                    let line = self.layout_line(text, plan, style, top, height, top + ascent);
+                    width = width.max(line.width);
+                    lines.push(line);
+                    top += advance;
+                }
+                let height = lines.last().map_or(0.0, |line| line.top + line.height);
+                LaidOutText {
+                    size: Size::new(width, height),
+                    lines,
+                    max_width,
+                    text_len: text.len(),
+                }
+            }
         }
     }
 
@@ -549,9 +634,9 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         text: &str,
         plan: LinePlan,
         style: &TextStyle,
-        line_index: usize,
-        line_height: f32,
-        baseline_offset: f32,
+        top: f32,
+        height: f32,
+        baseline: f32,
     ) -> LineBox {
         let LinePlan {
             range,
@@ -602,7 +687,6 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         }
 
         let width = finite_non_negative(width);
-        let top = line_index as f32 * line_height;
         let draw_runs = if !runs.is_empty() {
             runs
         } else {
@@ -616,8 +700,8 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
             end: range.end,
             top,
             width,
-            height: line_height,
-            baseline: top + baseline_offset,
+            height,
+            baseline,
             carets,
             glyphs,
             direction,
@@ -768,14 +852,9 @@ impl<M: TextMetrics + ?Sized> TextLayoutEngine for ProportionalEngine<'_, M> {
     }
 
     fn cluster_at(&self, layout: &LaidOutText, point: Pos) -> usize {
-        if layout.lines.is_empty() {
+        let Some(line_index) = line_index_at_y(&layout.lines, point.y) else {
             return 0;
-        }
-        let y = finite_non_negative(point.y);
-        let line_index = layout
-            .lines
-            .partition_point(|line| y >= line.top + line.height)
-            .min(layout.lines.len() - 1);
+        };
         let line = &layout.lines[line_index];
         let x = finite_non_negative(point.x);
         (line.start + nearest_caret_by_x(line, x)).min(layout.text_len)
@@ -1075,10 +1154,11 @@ struct LayoutKey {
     style: StyleKey,
     max_width_bits: u32,
     line_height_bits: u64,
+    geometry: u8,
     direction: u8,
     wrap_probe_strategy: u8,
     scale_bits: u32,
-    font_revision: u64,
+    font_generation: FontGeneration,
 }
 
 impl LayoutKey {
@@ -1088,10 +1168,11 @@ impl LayoutKey {
             style: query.style,
             max_width_bits: query.max_width_bits,
             line_height_bits: query.line_height_bits,
+            geometry: query.geometry,
             direction: query.direction,
             wrap_probe_strategy: query.wrap_probe_strategy,
             scale_bits: query.scale_bits,
-            font_revision: query.font_revision,
+            font_generation: query.font_generation,
         }
     }
 
@@ -1100,10 +1181,11 @@ impl LayoutKey {
             && self.style == query.style
             && self.max_width_bits == query.max_width_bits
             && self.line_height_bits == query.line_height_bits
+            && self.geometry == query.geometry
             && self.direction == query.direction
             && self.wrap_probe_strategy == query.wrap_probe_strategy
             && self.scale_bits == query.scale_bits
-            && self.font_revision == query.font_revision
+            && self.font_generation == query.font_generation
     }
 }
 
@@ -1113,10 +1195,11 @@ struct LayoutQuery<'a> {
     style: StyleKey,
     max_width_bits: u32,
     line_height_bits: u64,
+    geometry: u8,
     direction: u8,
     wrap_probe_strategy: u8,
     scale_bits: u32,
-    font_revision: u64,
+    font_generation: FontGeneration,
 }
 
 impl<'a> LayoutQuery<'a> {
@@ -1126,16 +1209,21 @@ impl<'a> LayoutQuery<'a> {
         style: &TextStyle,
         max_width: f32,
         line_height: LineHeight,
+        geometry: LineBoxGeometry,
         direction: TextDirection,
         wrap_probe_strategy: WrapProbeStrategy,
         scale: f32,
-        font_revision: u64,
+        font_generation: FontGeneration,
     ) -> Self {
         Self {
             text,
             style: StyleKey::from_style(style),
             max_width_bits: max_width.to_bits(),
             line_height_bits: line_height_bits(line_height),
+            geometry: match geometry {
+                LineBoxGeometry::Legacy => 0,
+                LineBoxGeometry::Typography => 1,
+            },
             direction: match direction {
                 TextDirection::Auto => 0,
                 TextDirection::Ltr => 1,
@@ -1143,7 +1231,7 @@ impl<'a> LayoutQuery<'a> {
             },
             wrap_probe_strategy: wrap_probe_strategy.key(),
             scale_bits: scale.to_bits(),
-            font_revision,
+            font_generation,
         }
     }
 }
@@ -1862,5 +1950,205 @@ mod tests {
             layout.lines[0].carets.last().map(|caret| caret.x),
             Some(27.0)
         );
+    }
+
+    #[derive(Clone, Copy)]
+    struct GeometryMetrics {
+        ascent: f32,
+        descent: f32,
+        line_gap: f32,
+        line_height: f32,
+    }
+
+    impl TextMetrics for GeometryMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, self.line_height)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            self.line_height
+        }
+
+        fn baseline_offset(&self, _style: &TextStyle) -> f32 {
+            self.ascent
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn font_metrics(&self, _style: &TextStyle) -> crate::typography::FontMetrics {
+            crate::typography::FontMetrics::new(
+                self.ascent,
+                self.descent,
+                self.line_gap,
+                self.line_height,
+                1000,
+            )
+        }
+    }
+
+    #[test]
+    fn typography_geometry_fixed_smaller_than_natural_keeps_baseline_and_allows_overlap() {
+        let metrics = GeometryMetrics {
+            ascent: 12.0,
+            descent: 4.0,
+            line_gap: 2.0,
+            line_height: 20.0,
+        };
+        let engine = ProportionalEngine::new(&metrics)
+            .with_typography_geometry()
+            .with_line_height(LineHeight::Fixed(10.0));
+        let layout = engine.layout("a\nb", &style(), 100.0);
+
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.lines[0].height, 18.0);
+        assert_eq!(layout.lines[0].baseline, 12.0);
+        assert_eq!(layout.lines[1].top, 10.0);
+        assert_eq!(layout.lines[1].height, 18.0);
+        assert_eq!(layout.lines[1].baseline, 22.0);
+        assert_eq!(
+            layout.size.h, 28.0,
+            "layout height 是 last.top + last.height，不是行数乘推进"
+        );
+        assert_eq!(layout.line_advance(0), Some(10.0));
+        assert_eq!(layout.line_advance(1), None);
+        assert_eq!(layout.line_bottom(1), Some(28.0));
+    }
+
+    #[test]
+    fn typography_geometry_fixed_larger_than_natural_creates_gap_but_same_height_rule() {
+        let metrics = GeometryMetrics {
+            ascent: 8.0,
+            descent: 3.0,
+            line_gap: 2.0,
+            line_height: 13.0,
+        };
+        let engine = ProportionalEngine::new(&metrics)
+            .with_typography_geometry()
+            .with_line_height(LineHeight::Fixed(20.0));
+        let layout = engine.layout("a\nb", &style(), 100.0);
+
+        assert_eq!(layout.lines[0].height, 13.0);
+        assert_eq!(layout.lines[0].baseline, 8.0);
+        assert_eq!(layout.lines[1].top, 20.0);
+        assert_eq!(layout.lines[1].height, 13.0);
+        assert_eq!(layout.lines[1].baseline, 28.0);
+        assert_eq!(layout.size.h, 33.0);
+        assert_eq!(layout.line_advance(0), Some(20.0));
+        assert_eq!(layout.line_advance(1), None);
+        assert_eq!(layout.line_bottom(1), Some(33.0));
+    }
+
+    #[test]
+    fn typography_geometry_normal_multiple_and_empty_lines() {
+        let metrics = GeometryMetrics {
+            ascent: 12.0,
+            descent: 4.0,
+            line_gap: 2.0,
+            line_height: 20.0,
+        };
+
+        let normal = ProportionalEngine::new(&metrics)
+            .with_typography_geometry()
+            .layout("a\nb", &style(), 100.0);
+        assert_eq!(normal.lines[1].top, 18.0);
+        assert_eq!(normal.size.h, 36.0);
+        assert_eq!(normal.lines[1].baseline, 30.0);
+
+        let multiple = ProportionalEngine::new(&metrics)
+            .with_typography_geometry()
+            .with_line_height(LineHeight::Multiple(1.5))
+            .layout("a\nb", &style(), 100.0);
+        assert_eq!(multiple.lines[1].top, 27.0);
+        assert_eq!(multiple.lines[1].height, 18.0);
+        assert_eq!(multiple.size.h, 45.0);
+        assert_eq!(multiple.lines[1].baseline, 39.0);
+
+        let empty = ProportionalEngine::new(&metrics)
+            .with_typography_geometry()
+            .layout("\n\n", &style(), 100.0);
+        assert_eq!(empty.lines.len(), 3);
+        for (index, line) in empty.lines.iter().enumerate() {
+            assert_eq!(line.height, 18.0, "空行使用 primary metrics");
+            assert_eq!(line.top, index as f32 * 18.0);
+            assert_eq!(line.baseline, line.top + 12.0);
+        }
+        assert_eq!(empty.size.h, 54.0);
+    }
+
+    #[test]
+    fn typography_geometry_uses_max_run_ascent_and_descent_but_primary_line_gap() {
+        struct MixedMetrics {
+            primary: crate::typography::FontMetrics,
+            fallback: crate::typography::FontMetrics,
+        }
+
+        impl TextMetrics for MixedMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 10.0, 18.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                18.0
+            }
+
+            fn baseline_offset(&self, _style: &TextStyle) -> f32 {
+                12.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+
+            fn font_metrics(&self, _style: &TextStyle) -> crate::typography::FontMetrics {
+                self.primary
+            }
+
+            fn line_font_metrics(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+            ) -> crate::typography::FontMetrics {
+                if text.contains('漢') {
+                    self.fallback
+                } else {
+                    self.primary
+                }
+            }
+        }
+
+        let primary = crate::typography::FontMetrics::new(12.0, 4.0, 2.0, 16.0, 1000);
+        let fallback = crate::typography::FontMetrics::new(20.0, 6.0, 3.0, 16.0, 1000);
+        let metrics = MixedMetrics { primary, fallback };
+        let layout = ProportionalEngine::new(&metrics)
+            .with_typography_geometry()
+            .layout("a\n漢", &style(), 100.0);
+
+        assert_eq!(layout.lines[0].height, 18.0);
+        assert_eq!(
+            layout.lines[1].height, 28.0,
+            "max ascent 20 + max descent 6 + primary line gap 2"
+        );
+        assert_eq!(layout.lines[1].baseline, 18.0 + 20.0);
+        assert_eq!(layout.size.h, 46.0);
+        assert_eq!(layout.line_advance(0), Some(18.0));
+    }
+
+    #[test]
+    fn legacy_geometry_keeps_height_equal_to_advance() {
+        let metrics = GeometryMetrics {
+            ascent: 12.0,
+            descent: 4.0,
+            line_gap: 2.0,
+            line_height: 20.0,
+        };
+        let engine = ProportionalEngine::new(&metrics).with_line_height(LineHeight::Fixed(30.0));
+        assert_eq!(engine.geometry(), LineBoxGeometry::Legacy);
+        let layout = engine.layout("a\nb", &style(), 100.0);
+        assert_eq!(layout.size.h, 60.0);
+        assert_eq!(layout.lines[1].top, 30.0);
+        assert_eq!(layout.lines[1].height, 30.0);
+        assert_eq!(layout.line_advance(0), Some(30.0));
     }
 }

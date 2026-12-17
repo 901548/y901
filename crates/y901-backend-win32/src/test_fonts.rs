@@ -1,0 +1,222 @@
+//! Deterministic, test-only font fixtures shared with `y901-render`.
+
+#![allow(dead_code)]
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection1, IDWriteFontFile,
+    DWRITE_FACTORY_TYPE_SHARED,
+};
+
+use crate::backend::font::TextEngine;
+
+pub(crate) const LATIN: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVuSans.ttf");
+pub(crate) const LATIN_MONO: &[u8] =
+    include_bytes!("../../y901-render/testdata/fonts/DejaVuSansMono.ttf");
+pub(crate) const CJK: &[u8] =
+    include_bytes!("../../y901-render/testdata/fonts/NotoSansSC-test.ttf");
+pub(crate) const EMOJI: &[u8] =
+    include_bytes!("../../y901-render/testdata/fonts/NotoEmoji-test.ttf");
+
+pub(crate) fn latin() -> Vec<u8> {
+    LATIN.to_vec()
+}
+
+pub(crate) fn latin_mono() -> Vec<u8> {
+    LATIN_MONO.to_vec()
+}
+
+pub(crate) fn cjk() -> Vec<u8> {
+    CJK.to_vec()
+}
+
+pub(crate) fn emoji() -> Vec<u8> {
+    EMOJI.to_vec()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FixtureFace {
+    Latin,
+    LatinMono,
+    Cjk,
+    Emoji,
+}
+
+impl FixtureFace {
+    pub(crate) const fn file_name(self) -> &'static str {
+        match self {
+            Self::Latin => "DejaVuSans.ttf",
+            Self::LatinMono => "DejaVuSansMono.ttf",
+            Self::Cjk => "NotoSansSC-test.ttf",
+            Self::Emoji => "NotoEmoji-test.ttf",
+        }
+    }
+
+    pub(crate) const fn family_name(self) -> &'static str {
+        match self {
+            Self::Latin => "DejaVu Sans",
+            Self::LatinMono => "DejaVu Sans Mono",
+            Self::Cjk => "Noto Sans SC",
+            Self::Emoji => "Noto Emoji",
+        }
+    }
+
+    fn path(self) -> Result<PathBuf, String> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("y901-render")
+            .join("testdata")
+            .join("fonts")
+            .join(self.file_name());
+        path.canonicalize().map_err(|err| {
+            format!(
+                "fixture font {} is unavailable from CARGO_MANIFEST_DIR: {err}",
+                path.display()
+            )
+        })
+    }
+}
+
+pub(crate) struct FixtureCollection {
+    factory: IDWriteFactory5,
+    pub(crate) collection: IDWriteFontCollection1,
+}
+
+pub(crate) fn fixture_collection(faces: &[FixtureFace]) -> Result<FixtureCollection, String> {
+    if faces.is_empty() {
+        return Err("fixture font collection cannot be empty".to_string());
+    }
+
+    let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+        .map_err(|err| format!("DWriteCreateFactory failed: {err}"))?;
+    let factory: IDWriteFactory5 = factory.cast().map_err(|err| {
+        format!(
+            "IDWriteFactory5 is unavailable (Windows 10 file-backed custom font sets required): {err}"
+        )
+    })?;
+
+    let builder = unsafe { factory.CreateFontSetBuilder() }
+        .map_err(|err| format!("CreateFontSetBuilder failed: {err}"))?;
+
+    let mut files = Vec::with_capacity(faces.len());
+    for &face in faces {
+        let path = face.path()?;
+        let path_wide = wide_os_str(path.as_os_str());
+        let file: IDWriteFontFile =
+            unsafe { factory.CreateFontFileReference(PCWSTR(path_wide.as_ptr()), None) }.map_err(
+                |err| {
+                    format!(
+                        "CreateFontFileReference failed for {}: {err}",
+                        path.display()
+                    )
+                },
+            )?;
+        unsafe { builder.AddFontFile(&file) }
+            .map_err(|err| format!("AddFontFile failed for {}: {err}", path.display()))?;
+        files.push(file);
+    }
+
+    let font_set =
+        unsafe { builder.CreateFontSet() }.map_err(|err| format!("CreateFontSet failed: {err}"))?;
+    let collection = unsafe { factory.CreateFontCollectionFromFontSet(&font_set) }
+        .map_err(|err| format!("CreateFontCollectionFromFontSet failed: {err}"))?;
+
+    drop(files);
+    drop(builder);
+    drop(font_set);
+
+    Ok(FixtureCollection {
+        factory,
+        collection,
+    })
+}
+
+pub(crate) fn fixture_engine(face: FixtureFace, font_size: f32) -> Result<TextEngine, String> {
+    let FixtureCollection {
+        factory,
+        collection,
+    } = fixture_collection(&[face])?;
+    let (cell_width, cell_height) = y901_render::cell_metrics_for(font_size);
+    TextEngine::new_with_collection(
+        factory,
+        collection,
+        face.family_name(),
+        font_size,
+        cell_width,
+        cell_height,
+    )
+}
+
+fn wide_os_str(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::BOOL;
+
+    fn family_names(collection: &IDWriteFontCollection1) -> Vec<String> {
+        let family = unsafe { collection.GetFontFamily(0) }.expect("fixture font family");
+        let names = unsafe { family.GetFamilyNames() }.expect("fixture family names");
+        let count = unsafe { names.GetCount() };
+        assert!(count > 0, "fixture family must expose at least one name");
+        let mut out = Vec::new();
+        for index in 0..count {
+            let len = unsafe { names.GetStringLength(index) }.expect("family name length") as usize;
+            let mut buffer = vec![0u16; len + 1];
+            unsafe { names.GetString(index, &mut buffer) }.expect("family name string");
+            let end = buffer
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(buffer.len());
+            out.push(String::from_utf16_lossy(&buffer[..end]));
+        }
+        out
+    }
+
+    #[test]
+    fn fixture_collections_contain_only_requested_family() {
+        for face in [
+            FixtureFace::Latin,
+            FixtureFace::LatinMono,
+            FixtureFace::Cjk,
+            FixtureFace::Emoji,
+        ] {
+            let fixture = fixture_collection(&[face]).expect("fixture collection");
+            let family_count = unsafe { fixture.collection.GetFontFamilyCount() };
+            assert_eq!(
+                family_count, 1,
+                "{face:?} fixture collection must contain exactly one font family"
+            );
+            let names = family_names(&fixture.collection);
+            assert!(
+                names.iter().any(|name| name == face.family_name()),
+                "{face:?} fixture collection names {names:?} must include {:?}",
+                face.family_name()
+            );
+
+            for system_family in ["Segoe UI", "NSimSun", "Arial"] {
+                let wide = wide_os_str(OsStr::new(system_family));
+                let mut index = 0u32;
+                let mut exists = BOOL(0);
+                unsafe {
+                    fixture.collection.FindFamilyName(
+                        PCWSTR(wide.as_ptr()),
+                        &mut index,
+                        &mut exists,
+                    )
+                }
+                .expect("FindFamilyName");
+                assert!(
+                    !exists.as_bool(),
+                    "{face:?} fixture collection must not expose system family {system_family}"
+                );
+            }
+        }
+    }
+}

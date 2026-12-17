@@ -37,3 +37,6 @@ shaping = ["dep:rustybuzz"]
 [dependencies.rustybuzz]
 version = "0.20"
 optional = true
+
+[dev-dependencies]
+sha2 = "0.10"

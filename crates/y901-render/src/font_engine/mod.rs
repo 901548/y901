@@ -114,6 +114,11 @@ pub fn rasterize_glyph(font_data: &[u8], ch: char, size_px: f32) -> Option<Glyph
     rasterize_glyph_phased(font_data, ch, size_px, 0)
 }
 
+#[inline]
+fn parse_face(font_data: &[u8], face_index: u32) -> Option<ttf_parser::Face<'_>> {
+    ttf_parser::Face::parse(font_data, face_index).ok()
+}
+
 /// 带**亚像素相位**的光栅化：轮廓在 x 轴平移 `phase/4` 个像素。
 ///
 /// 输入：`phase` ∈ 0..=3（对应 0 / 0.25 / 0.5 / 0.75 px）。
@@ -132,7 +137,17 @@ pub const MAX_GLYPH_DIM: u32 = 4096;
 ///
 /// 返回：`None` = 字体没有该字形（调用方应回退到格宽）。
 pub fn glyph_advance_px(font_data: &[u8], ch: char, size_px: f32) -> Option<f32> {
-    let face = ttf_parser::Face::parse(font_data, 0).ok()?;
+    glyph_advance_px_in_face(font_data, 0, ch, size_px)
+}
+
+/// [`glyph_advance_px`] 的显式 collection face 版本。
+pub fn glyph_advance_px_in_face(
+    font_data: &[u8],
+    face_index: u32,
+    ch: char,
+    size_px: f32,
+) -> Option<f32> {
+    let face = parse_face(font_data, face_index)?;
     let gid = face.glyph_index(ch)?;
     let units = face.units_per_em() as f32;
     if units <= 0.0 || size_px <= 0.0 || !size_px.is_finite() {
@@ -142,12 +157,13 @@ pub fn glyph_advance_px(font_data: &[u8], ch: char, size_px: f32) -> Option<f32>
     Some(adv * size_px / units)
 }
 
-/// 主字体中 `ch` 的 advance（**字体单位**，未乘字号）。
-///
-/// 与 [`glyph_advance_px`] 同源；拆出来是为了让引擎缓存"单位值"，
-/// 不同字号只需一次乘除，不必为每个字号重新解析字体。
-pub(crate) fn glyph_advance_units(font_data: &[u8], ch: char) -> Option<f32> {
-    let face = ttf_parser::Face::parse(font_data, 0).ok()?;
+/// 主字体的 advance（字体单位）的显式 collection face 版本。
+pub(crate) fn glyph_advance_units_in_face(
+    font_data: &[u8],
+    face_index: u32,
+    ch: char,
+) -> Option<f32> {
+    let face = parse_face(font_data, face_index)?;
     let gid = face.glyph_index(ch)?;
     face.glyph_hor_advance(gid).map(f32::from)
 }
@@ -165,7 +181,18 @@ pub fn rasterize_gid_phased(
     size_px: f32,
     phase: u8,
 ) -> Option<GlyphBitmap> {
-    let face = ttf_parser::Face::parse(font_data, 0).ok()?;
+    rasterize_gid_phased_in_face(font_data, 0, gid, size_px, phase)
+}
+
+/// [`rasterize_gid_phased`] 的显式 collection face 版本。
+pub fn rasterize_gid_phased_in_face(
+    font_data: &[u8],
+    face_index: u32,
+    gid: u16,
+    size_px: f32,
+    phase: u8,
+) -> Option<GlyphBitmap> {
+    let face = parse_face(font_data, face_index)?;
     let units = face.units_per_em() as f32;
     if units <= 0.0 || size_px <= 0.0 {
         return None;
@@ -176,25 +203,59 @@ pub fn rasterize_gid_phased(
 
 /// **字符 → 字形 id**（含缺字替身），供调用方把字符键升级成 glyph 键。
 pub fn glyph_id_of(font_data: &[u8], ch: char) -> Option<u16> {
-    let face = ttf_parser::Face::parse(font_data, 0).ok()?;
+    glyph_id_of_in_face(font_data, 0, ch)
+}
+
+/// [`glyph_id_of`] 的显式 collection face 版本。
+pub fn glyph_id_of_in_face(font_data: &[u8], face_index: u32, ch: char) -> Option<u16> {
+    let face = parse_face(font_data, face_index)?;
     resolve_gid(&face, ch).map(|g| g.0)
 }
 
-/// **单字体面的覆盖分类**（不含回退链）。
+/// 直接 cmap 映射得到的非零 glyph id。
 ///
-/// 与 [`glyph_id_of`] 同源：先查直接 cmap，再查缺字替身表。
-/// 字体解析失败或两种路径都没有字形时返回 [`GlyphCoverage::Missing`]。
-pub(crate) fn glyph_coverage_of(font_data: &[u8], ch: char) -> GlyphCoverage {
-    let Ok(face) = ttf_parser::Face::parse(font_data, 0) else {
+/// `None` 与 `Some(GlyphId(0))` 都表示该 face 没有有效 cmap 覆盖；
+/// 这里不走缺字替身表，因为 shaping 不会替调用方改写码点。
+pub(crate) fn cmap_gid_of_in_face(font_data: &[u8], face_index: u32, ch: char) -> Option<u16> {
+    let face = parse_face(font_data, face_index)?;
+    face.glyph_index(ch)
+        .map(|glyph| glyph.0)
+        .filter(|glyph| *glyph != 0)
+}
+
+/// 单字体面覆盖分类的显式 collection face 版本。
+pub(crate) fn glyph_coverage_of_in_face(
+    font_data: &[u8],
+    face_index: u32,
+    ch: char,
+) -> GlyphCoverage {
+    let Some(face) = parse_face(font_data, face_index) else {
         return GlyphCoverage::Missing;
     };
-    classify_glyph_coverage(|candidate| face.glyph_index(candidate).is_some(), ch)
+    classify_glyph_id_coverage(
+        |candidate| face.glyph_index(candidate).map(|glyph| glyph.0),
+        ch,
+    )
+}
+
+/// 用“字符对应的 cmap glyph id”对覆盖情况分类。
+///
+/// 只有非零 glyph id 才算直接覆盖；`Some(0)` 与 `None` 一样会继续尝试缺字替身，
+/// 替身仍无有效非零 glyph 时归为 [`GlyphCoverage::Missing`]。
+pub(crate) fn classify_glyph_id_coverage(
+    glyph_id_of: impl Fn(char) -> Option<u16>,
+    ch: char,
+) -> GlyphCoverage {
+    classify_glyph_coverage(
+        |candidate| glyph_id_of(candidate).is_some_and(|glyph| glyph != 0),
+        ch,
+    )
 }
 
 /// 用“字符是否有字形”的闭包对覆盖情况分类。
 ///
 /// 抽出来是为了让“直接覆盖 / 替身覆盖 / 完全缺失”三态可以在**不依赖本机
-/// 字体集合**的情况下单测；真实字体路径仍由 [`glyph_coverage_of`] 调用。
+/// 字体集合**的情况下单测；真实字体路径仍由 [`glyph_coverage_of_in_face`] 调用。
 pub(crate) fn classify_glyph_coverage(has_glyph: impl Fn(char) -> bool, ch: char) -> GlyphCoverage {
     if has_glyph(ch) {
         return GlyphCoverage::Present;
@@ -206,11 +267,19 @@ pub(crate) fn classify_glyph_coverage(has_glyph: impl Fn(char) -> bool, ch: char
 }
 
 /// 解析字符对应的字形 id（缺字时走替身表）。
+///
+/// 直接 cmap 得到 glyph 0 时视为“没有有效直映射”，继续尝试替身；若替身也
+/// 不可用，则保留原始 glyph 0，供显式 `.notdef` 光栅化路径使用。覆盖判定必须
+/// 在外面过滤这个 0，不能把“能画 .notdef”当成字符被覆盖。
 fn resolve_gid(face: &ttf_parser::Face<'_>, ch: char) -> Option<ttf_parser::GlyphId> {
-    match face.glyph_index(ch) {
-        Some(g) => Some(g),
-        None => crate::font_fallback::substitute(ch).and_then(|sub| face.glyph_index(sub)),
+    let direct = face.glyph_index(ch);
+    if let Some(glyph) = direct.filter(|glyph| glyph.0 != 0) {
+        return Some(glyph);
     }
+    crate::font_fallback::substitute(ch)
+        .and_then(|sub| face.glyph_index(sub))
+        .filter(|glyph| glyph.0 != 0)
+        .or(direct)
 }
 
 /// **光栅化一个字形**（带亚像素相位），返回覆盖度位图。
@@ -222,7 +291,18 @@ pub fn rasterize_glyph_phased(
     size_px: f32,
     phase: u8,
 ) -> Option<GlyphBitmap> {
-    let face = ttf_parser::Face::parse(font_data, 0).ok()?;
+    rasterize_glyph_phased_in_face(font_data, 0, ch, size_px, phase)
+}
+
+/// [`rasterize_glyph_phased`] 的显式 collection face 版本。
+pub fn rasterize_glyph_phased_in_face(
+    font_data: &[u8],
+    face_index: u32,
+    ch: char,
+    size_px: f32,
+    phase: u8,
+) -> Option<GlyphBitmap> {
+    let face = parse_face(font_data, face_index)?;
     let gid = resolve_gid(&face, ch)?;
     let units = face.units_per_em() as f32;
     if units <= 0.0 || size_px <= 0.0 {
@@ -555,7 +635,17 @@ pub struct GlyphGeometry {
 
 /// 只取几何（不光栅化），供"面积恒等式"与对比测试使用。
 pub fn glyph_geometry(font_data: &[u8], ch: char, size_px: f32) -> Option<GlyphGeometry> {
-    let face = ttf_parser::Face::parse(font_data, 0).ok()?;
+    glyph_geometry_in_face(font_data, 0, ch, size_px)
+}
+
+/// [`glyph_geometry`] 的显式 collection face 版本。
+pub fn glyph_geometry_in_face(
+    font_data: &[u8],
+    face_index: u32,
+    ch: char,
+    size_px: f32,
+) -> Option<GlyphGeometry> {
+    let face = parse_face(font_data, face_index)?;
     let gid = face.glyph_index(ch)?;
     let units = face.units_per_em() as f32;
     let scale = size_px / units;
@@ -701,4 +791,36 @@ pub fn debug_ascii(g: &GlyphBitmap) -> String {
         s.push('\n');
     }
     s
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn glyph_zero_is_never_valid_cmap_coverage() {
+        assert_eq!(
+            classify_glyph_id_coverage(|_| None, 'A'),
+            GlyphCoverage::Missing
+        );
+        assert_eq!(
+            classify_glyph_id_coverage(|_| Some(0), 'A'),
+            GlyphCoverage::Missing
+        );
+        assert_eq!(
+            classify_glyph_id_coverage(|_| Some(7), 'A'),
+            GlyphCoverage::Present
+        );
+
+        let minus = '\u{2212}';
+        assert_eq!(
+            classify_glyph_id_coverage(|ch| (ch == '-').then_some(0), minus),
+            GlyphCoverage::Missing,
+            "替身映射到 glyph 0 也不能算覆盖"
+        );
+        assert_eq!(
+            classify_glyph_id_coverage(|ch| (ch == '-').then_some(3), minus),
+            GlyphCoverage::Substituted { replacement: '-' }
+        );
+    }
 }

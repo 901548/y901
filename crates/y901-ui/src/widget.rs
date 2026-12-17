@@ -7,6 +7,7 @@
 use crate::color::{Color, TextStyle};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Edges, Pos, Rect, Size};
+use crate::typography::{FontGeneration, FontMetrics};
 use web_time::Duration;
 
 /// 平台未提供双击时间时的通用兜底（400ms）。
@@ -761,6 +762,52 @@ pub trait TextMetrics {
     /// 真实后端在换字体时应递增。
     fn font_revision(&self) -> u64 {
         0
+    }
+
+    /// 当前字体上下文的 generation（[`FontGeneration`]）。
+    ///
+    /// 默认实现把旧 [`TextMetrics::font_revision`] 编码为 legacy generation，
+    /// 保持所有既有后端与测试替身的行为不变。新后端应覆盖本方法，返回由
+    /// `FontContext` 身份与 revision 组成的真实 generation；只有真实 generation
+    /// 才能区分"重建后端但 revision 相同"的生命周期。
+    fn font_generation(&self) -> FontGeneration {
+        FontGeneration::legacy(self.font_revision())
+    }
+
+    /// 当前样式的主字体逻辑像素度量。
+    ///
+    /// 默认实现从 [`TextMetrics::line_height`] 与 [`TextMetrics::baseline_offset`]
+    /// 推导一个保守近似（`line_gap = 0`，`units_per_em = 0`），保证测试替身与
+    /// 未覆盖本方法的第三方后端行为不变。真实后端应覆盖为字体自身的
+    /// ascent / descent / line gap（符号约定见 [`FontMetrics`]）。
+    fn font_metrics(&self, style: &TextStyle) -> FontMetrics {
+        let line_height = self.line_height(style);
+        let line_height = if line_height.is_finite() {
+            line_height.max(0.0)
+        } else {
+            0.0
+        };
+        let baseline = self.baseline_offset(style);
+        let ascent = if baseline.is_finite() {
+            baseline.clamp(0.0, line_height)
+        } else {
+            0.0
+        };
+        let descent = (line_height - ascent).max(0.0);
+        let size_px = style
+            .size
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .unwrap_or(line_height);
+        FontMetrics::new(ascent, descent, 0.0, size_px, 0)
+    }
+
+    /// 当前行所有字体 run 的最大 ascent / descent 与 primary line gap。
+    ///
+    /// T1 只有单字体上下文，因此默认委托给 [`TextMetrics::font_metrics`]。
+    /// 当后端接入真实 fallback run 后应覆盖本方法：取本行所有 run 的最大
+    /// ascent 与 descent，但 `line_gap` 始终来自主字体（primary face）。
+    fn line_font_metrics(&self, _text: &str, style: &TextStyle) -> FontMetrics {
+        self.font_metrics(style)
     }
 
     /// **按可用宽度量文本**：返回折行后的尺寸（`w ≤ avail_width`，`h` = 行数 × 行高）。

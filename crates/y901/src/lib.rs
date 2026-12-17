@@ -216,8 +216,7 @@ mod tests {
     #[cfg(feature = "shaping")]
     #[test]
     fn facade_shaping_feature_exposes_shape_text() {
-        let font = crate::render::load_font(&crate::render::default_test_font_path())
-            .expect("facade shaping test font");
+        let font = crate::test_fonts::latin();
         let layout = crate::render::text::shape_text(
             "abc مرحبا",
             16.0,
@@ -291,3 +290,5 @@ mod tests {
         assert_eq!(legacy.grid().cols, 1);
     }
 }
+#[cfg(test)]
+mod test_fonts;

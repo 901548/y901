@@ -1810,6 +1810,10 @@ fn install_font_fallback(entry: &RuntimeEntry, bytes: Vec<u8>) -> Result<(), JsV
 
 fn parse_font_engine(bytes: Vec<u8>, cell: Size) -> Result<MyFontEngine, JsValue> {
     let bytes_len = bytes.len();
+    // 现有 JS API 只提供字体字节，没有 family/weight/style 参数，因此引擎保持
+    // 默认请求身份；WASM shaped cache 的 request 指纹是固定默认值，不代表浏览器
+    // 字体族请求。若未来新增带 family 的加载入口，必须在此调用
+    // `with_font_selection`，否则缓存无法区分不同字体族请求。
     let engine = match MyFontEngine::new(bytes, 16.0, cell) {
         Ok(e) => e,
         Err(e) => {

@@ -37,10 +37,13 @@ impl std::error::Error for ShaperError {}
 /// 对一段文字做 shaping，返回**视觉顺序**、按方向排好的 run。
 ///
 /// 输入：
-/// - `font_data`：字体字节（TTF/OTF；TTC 需先取出单个 face，见 `font_engine::load_font`）；
+/// - `font_data`：字体字节（TTF/OTF/TTC/OTC）；
 /// - `text`：要排版的文字（可以混合方向与脚本）；
 /// - `size_px`：字号（像素）；
-/// - `face_index`：回退链里的第几个字体（写进 [`GlyphKey::face`]）。
+/// - `fallback_slot`：回退链里的第几个字体（写进 [`GlyphKey::face`]）。
+///
+/// 本兼容入口把 `font_data` 解释为 collection face 0。需要 TTC/OTC 显式 face 的
+/// 新路径必须调用 [`shape_run_in_face`]。
 ///
 /// 输出：一个 [`ShapedRun`]。该函数会自行猜测整段文字的属性，只适合独立调用；
 /// shaped 布局生产路径应先由 Bidi/脚本 itemize，再调用
@@ -49,9 +52,23 @@ pub fn shape_run(
     font_data: &[u8],
     text: &str,
     size_px: f32,
-    face_index: u16,
+    fallback_slot: u16,
 ) -> Result<ShapedRun, ShaperError> {
-    shape_impl(font_data, text, size_px, face_index, None)
+    shape_impl(font_data, 0, text, size_px, fallback_slot, None)
+}
+
+/// 使用显式 collection face index 做 shaping。
+///
+/// `fallback_slot` 仍写入 [`GlyphKey::face`]；`face_index` 只用于构造 rustybuzz
+/// face。二者不得互换。
+pub fn shape_run_in_face(
+    font_data: &[u8],
+    face_index: u32,
+    text: &str,
+    size_px: f32,
+    fallback_slot: u16,
+) -> Result<ShapedRun, ShaperError> {
+    shape_impl(font_data, face_index, text, size_px, fallback_slot, None)
 }
 
 /// 使用**显式 Bidi/脚本上下文**做 shaping。
@@ -62,29 +79,53 @@ pub fn shape_run_with_context(
     font_data: &[u8],
     text: &str,
     size_px: f32,
-    face_index: u16,
+    fallback_slot: u16,
     context: ShapeContext,
 ) -> Result<ShapedRun, ShaperError> {
-    shape_impl(font_data, text, size_px, face_index, Some(context))
+    shape_impl(font_data, 0, text, size_px, fallback_slot, Some(context))
+}
+
+/// 使用显式 collection face index 与 Bidi/脚本上下文的 shaping 入口。
+pub fn shape_run_in_face_with_context(
+    font_data: &[u8],
+    face_index: u32,
+    text: &str,
+    size_px: f32,
+    fallback_slot: u16,
+    context: ShapeContext,
+) -> Result<ShapedRun, ShaperError> {
+    shape_impl(
+        font_data,
+        face_index,
+        text,
+        size_px,
+        fallback_slot,
+        Some(context),
+    )
 }
 
 fn shape_impl(
     font_data: &[u8],
+    face_index: u32,
     text: &str,
     size_px: f32,
-    face_index: u16,
+    fallback_slot: u16,
     context: Option<ShapeContext>,
 ) -> Result<ShapedRun, ShaperError> {
-    let face = Face::from_slice(font_data, 0).ok_or_else(|| {
+    let face = Face::from_slice(font_data, face_index).ok_or_else(|| {
         ShaperError::BadFont(format!(
-            "Face::from_slice 返回 None（字体字节 {} 字节，可能是 TTC 或损坏文件）",
-            font_data.len()
+            "Face::from_slice 返回 None（字体字节 {} 字节，collection face index {}）",
+            font_data.len(),
+            face_index
         ))
     })?;
     let upem = face.units_per_em() as f32;
     let scale = if upem > 0.0 { size_px / upem } else { 1.0 };
 
     let mut buffer = UnicodeBuffer::new();
+    // 诊断范围推导依赖 cluster offset 落在 grapheme 边界上；显式固定，
+    // 避免未来 rustybuzz 默认 cluster level 变化后映射悄然失效。
+    buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneGraphemes);
     buffer.push_str(text);
     if let Some(context) = context {
         buffer.set_direction(if context.rtl {
@@ -104,6 +145,9 @@ fn shape_impl(
     }
     let rtl = buffer.direction() == rustybuzz::Direction::RightToLeft;
 
+    // feature 列表固定为空：当前没有调用级 feature 开关，shaped cache 的
+    // ShapingIdentity 也不包含 feature 维度。若未来支持显式 feature，
+    // 必须同步进入 shaped cache key。
     let glyph_buffer = rustybuzz::shape(&face, &[], buffer);
     let infos = glyph_buffer.glyph_infos();
     let positions = glyph_buffer.glyph_positions();
@@ -115,7 +159,7 @@ fn shape_impl(
         let x = pen + pos.x_offset as f32 * scale;
         let y = screen_y_offset(pos.y_offset, scale);
         glyphs.push(ShapedGlyph {
-            key: GlyphKey::new(face_index, info.glyph_id),
+            key: GlyphKey::new(fallback_slot, info.glyph_id),
             x,
             y,
             advance,
@@ -144,10 +188,9 @@ fn screen_y_offset(font_y_offset: i32, scale: f32) -> f32 {
 mod tests {
     use super::*;
 
-    /// 取一个真实字体：仓库的测试字体（拉丁）。
+    /// 取仓库固定的拉丁测试字体。
     fn test_font() -> Vec<u8> {
-        crate::font_engine::load_font(&crate::font_engine::default_test_font_path())
-            .expect("测试字体可读")
+        crate::test_fonts::latin()
     }
 
     #[test]
@@ -182,8 +225,7 @@ mod tests {
     #[test]
     fn arabic_text_is_rtl_and_uses_distinct_glyphs_for_joined_forms() {
         let font = test_font();
-        // 拉丁字体缺阿拉伯字形时会回退成 .notdef，但 rsybuzz 仍会给出 RTL 方向
-        // 与"连写后的字形数"。这里断言方向正确、且不 panic。
+        // DejaVu Sans 含阿拉伯字形；这里先断言方向正确、且 shaping 不 panic。
         let run = shape_run(&font, "مرحبا", 16.0, 0).expect("shaping 不应因缺字失败");
         assert!(run.rtl, "阿拉伯语应为 RTL");
         assert!(!run.glyphs.is_empty());
@@ -206,7 +248,7 @@ mod tests {
     #[test]
     fn combining_mark_has_zero_advance_and_is_lifted_above_the_baseline() {
         let font = test_font();
-        // 用 "x" 而不是 "e"：Segoe UI 的 ccmp 会把 e + U+0301 合成为单个 é，
+        // 用 "x" 而不是 "e"：部分字体的 ccmp 会把 e + U+0301 合成为单个 é，
         // 但 x + U+0301 没有预组合字符，能稳定走到 GPOS mark 定位。
         let run = shape_run(&font, "x\u{0301}", 32.0, 0).expect("shaping 成功");
         assert_eq!(run.glyphs.len(), 2, "x + U+0301 应保持两个字形");
@@ -270,5 +312,24 @@ mod tests {
         )
         .expect("显式上下文 shaping");
         assert!(forced.rtl, "Bidi run 的 RTL 方向不能被中性字符猜测覆盖");
+    }
+
+    #[test]
+    fn explicit_collection_face_is_passed_to_rustybuzz() {
+        let font = test_font();
+        let legacy = shape_run(&font, "A", 16.0, 0).expect("legacy face 0");
+        let explicit = shape_run_in_face(&font, 0, "A", 16.0, 0).expect("explicit face 0");
+        assert_eq!(legacy, explicit, "face 0 的兼容入口与显式入口必须同源");
+
+        let err = shape_run_in_face(&font, 1, "A", 16.0, 0)
+            .expect_err("非 collection TTF 的 face 1 必须被拒绝");
+        match err {
+            ShaperError::BadFont(message) => {
+                assert!(
+                    message.contains("face index 1"),
+                    "错误必须说明实际传入的 face index：{message}"
+                );
+            }
+        }
     }
 }

@@ -186,7 +186,12 @@ fn build_soft(
         y901_render::load_font(&y901_render::resolve_font_path(font.family()))?,
         physical_font,
         cell,
-    )?;
+    )?
+    .with_font_selection(
+        y901_ui::FontFamily::new(font.family()),
+        y901_ui::FontWeight::NORMAL,
+        y901_ui::FontStyle::Normal,
+    );
     let primary = y901_render::resolve_font_path(font.family());
     let mut registered = 0usize;
     for path in y901_render::platform_fallback_paths() {

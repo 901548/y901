@@ -52,6 +52,8 @@ pub mod runtime;
 #[cfg(unix)]
 /// MIT-SHM 共享内存优化（可选，失败回退到 PutImage）。
 pub mod shm;
+#[cfg(test)]
+mod test_fonts;
 #[cfg(unix)]
 /// X11 窗口与事件循环。
 pub mod window;
