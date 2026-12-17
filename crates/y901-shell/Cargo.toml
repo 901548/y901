@@ -48,9 +48,13 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-# 复杂文本 shaping（阿拉伯/希伯来/印度语系等）。转发到通用渲染层：
+# 复杂文本 shaping（阿拉伯/希伯来/印度语系等）。转发到通用渲染层和原生后端：
 # 应用经 `y901::create_runtime()` 启动时也能直接使用 shaped 测量与光标。
-shaping = ["y901-render/shaping"]
+shaping = [
+    "y901-render/shaping",
+    "y901-backend-win32/shaping",
+    "y901-backend-x11/shaping",
+]
 # 转发到平台后端的无障碍桥（Windows UIA / Linux AT-SPI / Web ARIA 镜像）。
 # 为什么要在 shell 转发：示例与用户应用都从 `create_runtime()` 走，
 # 只有一路转发特征，普通用户才不用直接依赖 `y901-backend-*`。
