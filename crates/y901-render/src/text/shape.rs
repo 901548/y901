@@ -123,8 +123,10 @@ fn shape_impl(
     let scale = if upem > 0.0 { size_px / upem } else { 1.0 };
 
     let mut buffer = UnicodeBuffer::new();
-    // 诊断范围推导依赖 cluster offset 落在 grapheme 边界上；显式固定，
-    // 避免未来 rustybuzz 默认 cluster level 变化后映射悄然失效。
+    // 显式固定 cluster level，避免未来 rustybuzz 默认值变化后改变映射输入。
+    // MonotoneGraphemes 仍可能为 ZWNJ 等 default ignorable 输出 grapheme 内部
+    // 的合法 UTF-8 offset；layout/mapping 按半开 envelope 处理，不假设 anchor
+    // 一定是 grapheme 起点。
     buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneGraphemes);
     buffer.push_str(text);
     if let Some(context) = context {

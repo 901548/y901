@@ -590,7 +590,9 @@ pub struct ShapedLineMetrics {
 /// shaped 行中的一个已定位字形。
 ///
 /// 坐标相对该行文本原点：`x` 向右，`y` 相对基线向下。`offset` 是该字形对应的
-/// 行内逻辑 UTF-8 字节偏移，必须落在字素簇边界；连字会让多个偏移共享同一字形。
+/// 行内逻辑 UTF-8 字节偏移，必须落在 UTF-8 字符边界；正常整簇 shaping 落在
+/// 字素簇边界，Bidi visual run 切分全局 grapheme 时可为 fragment 的字符边界。
+/// 连字会让多个偏移共享同一字形。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextGlyph {
     /// 源文本中的行内字节偏移。
@@ -683,6 +685,20 @@ pub trait TextMetrics {
                     glyphs: Vec::new(),
                 }),
         }
+    }
+    /// 使用调用方已解析的段落级视觉 run 一次完成整行 shaping。
+    ///
+    /// 返回整行布局与每个视觉 run 自己的 caret 停靠点。默认实现保留旧的逐 run
+    /// shaping 语义，供测试替身与尚未实现整行 mapping 的第三方后端使用；内置
+    /// 后端应覆盖本方法，确保同一行的所有 run 共享一份全局 grapheme partition。
+    #[doc(hidden)]
+    fn shaped_line_full_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+        crate::text_bidi::shape_line_runs_fallback(self, text, style, runs)
     }
     /// 单行文本中逻辑字节偏移 `offset` 对应的行内光标 X。
     ///

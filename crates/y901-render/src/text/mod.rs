@@ -35,9 +35,21 @@
 //! `caret_offset` 消费 shaped 光标表；`TextArea` 通过
 //! `TextMetrics::shaped_line` 消费同一份宽度与光标表，并据此做 shaped
 //! 软换行、命中与选区。shaped Label 折行一致性仍是 0.12 M1 的后续切片。
+//!
+//! shaped 布局在写回 `LaidGlyph.cluster` 前先经过私有的 multi-fragment
+//! mapping 校验：真实 rustybuzz glyph 必须获得唯一 ownership，fragment/item
+//! 源码区间必须在合法 UTF-8 边界上完整连续覆盖；Bidi visual run 可以切进全局
+//! grapheme，由半开 cluster envelope 与共享 grapheme association 表达。cluster
+//! anchor 必须是非空 fragment/item 内的合法 UTF-8 边界，caret 表只取全局
+//! grapheme 边界与行尾，不在被切开的 grapheme 内部发明停靠点。结构错误 fail
+//! closed；glyph 0 等可恢复缺字仍返回布局并进入 structured diagnostics。
+//!
+//! 下面 `#[doc(hidden)]` 的 runs-aware 函数与类型是 renderer/backend 之间的
+//! 实现桥接，不是稳定公共 API；mapping 类型本身仍保持 private。
 
 mod bidi;
 mod cluster;
+mod diagnostics;
 pub mod layout;
 #[allow(dead_code)]
 mod mapping;
@@ -51,6 +63,11 @@ pub use cluster::{cluster_boundaries, visual_to_logical};
 
 /// 组合记号判定（布局层用它识别必须 shaping 的文字）。
 pub use cluster::is_combining_mark as is_combining_mark_char;
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub use diagnostics::{
+    AssociationCompleteness, FragmentId, GlyphEvidenceId, OwnershipCompleteness, SourceRange,
+};
 #[cfg(feature = "shaping")]
 pub use layout::shape_text;
 #[cfg(feature = "shaping")]
@@ -68,6 +85,12 @@ pub use layout::{
 pub use layout::{
     shape_text_by_cluster_with_direction_and_resolution, MissingGlyphDiagnostic,
     MissingGlyphReason, ShapedLayoutReport, MAX_MISSING_GLYPH_DIAGNOSTICS,
+};
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub use layout::{
+    shape_text_by_cluster_with_runs_and_faces, shape_text_by_cluster_with_runs_and_resolution,
+    ShapedRunCaretStop, ShapedRunsReport, ShapingRun,
 };
 #[cfg(feature = "shaping")]
 pub use shape::{

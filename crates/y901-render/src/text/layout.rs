@@ -20,12 +20,28 @@ use unicode_script::{Script, UnicodeScript};
 use y901_ui::TextDirection;
 
 #[cfg(feature = "shaping")]
+use super::diagnostics::MissingGlyphDiagnosticSink;
+#[cfg(feature = "shaping")]
+pub use super::diagnostics::{
+    AssociationCompleteness, FragmentId, GlyphEvidenceId, MissingGlyphDiagnostic,
+    MissingGlyphReason, OwnershipCompleteness, SourceRange, MAX_MISSING_GLYPH_DIAGNOSTICS,
+};
+#[cfg(feature = "shaping")]
+use super::mapping::{
+    validate_shaped_layout, GraphemeAssociationCompleteness, MappedLayout, MappedLayoutFailure,
+    MappedLayoutFailureReason, OwnershipAccountingCompleteness, ShapedFragmentEvidence,
+    ShapedGlyphEvidence, ShapedItemEvidence,
+};
+#[cfg(feature = "shaping")]
 use super::ShapingFace;
 use super::{ShapedGlyph, ShapedRun};
 #[cfg(feature = "shaping")]
 use crate::backend_font::ResolvedFaceId;
 #[cfg(feature = "shaping")]
 use crate::font::{ClusterCoverage, ClusterResolution};
+
+#[cfg(all(test, feature = "shaping"))]
+mod acceptance;
 
 /// 一行的 shaped 布局结果。
 #[derive(Clone, Debug, Default)]
@@ -41,59 +57,6 @@ pub struct ShapedLayout {
     pub carets: Vec<CaretStop>,
 }
 
-/// 一次 shaped 布局允许记录的结构化缺字诊断上限。
-#[cfg(feature = "shaping")]
-#[doc(hidden)]
-pub const MAX_MISSING_GLYPH_DIAGNOSTICS: usize = 64;
-
-/// shaping 后发现缺字的原因。
-///
-/// 原因必须来自实际失败阶段；不能仅凭 cmap 缺失就推断复杂上下文不安全，
-/// 也不能仅凭 glyph 0 就声称是序列级不支持。
-#[cfg(feature = "shaping")]
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MissingGlyphReason {
-    /// 至少一个必需标量在所有候选中都没有有效的非零 cmap 映射。
-    MissingCmap,
-    /// cmap 看似完整，但 shaping 输出包含 `.notdef`（glyph 0）。
-    GlyphZeroAfterShaping,
-    /// 单标量覆盖完整，但序列级 shaping 行为尚未满足预期。
-    PartialSequence,
-    /// 当前无法保证切换字体后仍保持复杂文字 shaping 上下文。
-    ComplexScriptContextUnsafe,
-    /// 每个标量都可能被某个 face 覆盖，但没有单个 face 覆盖整个 cluster。
-    NoSingleFaceCoversCluster,
-}
-
-/// 一个 shaping cluster 源码范围的结构化缺字诊断。
-///
-/// shaping cluster 可能覆盖一个或多个 UAX#29 grapheme cluster；`byte_range`
-/// 始终表示 shaping 实际关联的完整逻辑 UTF-8 源码范围。
-#[cfg(feature = "shaping")]
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MissingGlyphDiagnostic {
-    /// 原始文本中的完整 shaping cluster 字节区间。
-    pub byte_range: std::ops::Range<usize>,
-    /// 完整源码范围内的 Unicode 标量值，保持逻辑文本顺序。
-    pub codepoints: Vec<u32>,
-    /// shaping item 推导出的脚本；仅作诊断证据。
-    pub script: Option<Script>,
-    /// 该 item 是否处于 RTL shaping 方向。
-    pub rtl: bool,
-    /// 主字体面的精确身份。
-    pub primary_face: Option<ResolvedFaceId>,
-    /// 参与候选覆盖判定的字体面身份；多个 grapheme 合并时按首次出现去重。
-    pub candidate_faces: Vec<ResolvedFaceId>,
-    /// 实际用于 shaping / `.notdef` 渲染的字体面身份。
-    pub chosen_face: Option<ResolvedFaceId>,
-    /// 可证明的缺字原因。
-    pub reason: MissingGlyphReason,
-    /// 该 shaping cluster 源码范围内实际关联的 glyph 0 数量。
-    pub notdef_count: usize,
-}
-
 /// shaping 结果及其本次布局的结构化缺字诊断。
 #[cfg(feature = "shaping")]
 #[doc(hidden)]
@@ -105,6 +68,57 @@ pub struct ShapedLayoutReport {
     pub diagnostics: Vec<MissingGlyphDiagnostic>,
     /// 因达到诊断上限而被丢弃的唯一诊断数量；0 表示未发生截断。
     pub diagnostics_dropped: usize,
+    /// 输入 glyph ownership ledger 的证据完整度。
+    pub ownership_completeness: OwnershipCompleteness,
+    /// cluster 到全局 grapheme association 的证据完整度。
+    pub association_completeness: AssociationCompleteness,
+}
+
+/// 调用方已经完成 Bidi 解析的一个视觉 run。
+///
+/// 生产控件在段落级解析 Bidi 后再按行切片，因此不能把行子串重新交给
+/// `BidiInfo` 猜测方向。该类型把这个解析结果直接交给 shaping 层，使整行
+/// 共享同一份全局 grapheme partition。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShapingRun {
+    /// 行内 UTF-8 字节区间（逻辑区间，视觉顺序由 `runs` 数组顺序决定）。
+    pub range: std::ops::Range<usize>,
+    /// 该 run 是否为 RTL。
+    pub rtl: bool,
+}
+
+/// 某个视觉 run 的停靠点（用于编辑控件做视觉左右移动）。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapedRunCaretStop {
+    /// 该停靠点所属视觉 run 在输入 `runs` 中的下标。
+    pub run_index: usize,
+    /// 行内逻辑字节偏移。
+    pub byte: usize,
+    /// 行内视觉 X。
+    pub x: f32,
+}
+
+/// 带视觉停靠点的 shaped 布局结果。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ShapedRunsReport {
+    /// 既有 shaped 布局结果。
+    pub layout: ShapedLayout,
+    /// 本次 layout 内去重并受上限约束的缺字诊断。
+    pub diagnostics: Vec<MissingGlyphDiagnostic>,
+    /// 因达到诊断上限而被丢弃的唯一诊断数量；0 表示未发生截断。
+    pub diagnostics_dropped: usize,
+    /// 输入 glyph ownership ledger 的证据完整度。
+    pub ownership_completeness: OwnershipCompleteness,
+    /// cluster 到全局 grapheme association 的证据完整度。
+    pub association_completeness: AssociationCompleteness,
+    /// 每个视觉 run 自己的 caret 停靠点（未按逻辑偏移去重）。
+    pub visual_carets: Vec<ShapedRunCaretStop>,
 }
 
 /// shaped 布局中的一个光标停靠点。
@@ -114,6 +128,28 @@ pub struct CaretStop {
     pub byte: usize,
     /// 相对行首的 X 坐标。
     pub x: f32,
+}
+
+#[cfg(feature = "shaping")]
+fn project_ownership_completeness(
+    completeness: OwnershipAccountingCompleteness,
+) -> OwnershipCompleteness {
+    match completeness {
+        OwnershipAccountingCompleteness::Complete => OwnershipCompleteness::Complete,
+        OwnershipAccountingCompleteness::Partial => OwnershipCompleteness::Partial,
+        OwnershipAccountingCompleteness::Unavailable => OwnershipCompleteness::Unavailable,
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn project_association_completeness(
+    completeness: GraphemeAssociationCompleteness,
+) -> AssociationCompleteness {
+    match completeness {
+        GraphemeAssociationCompleteness::Complete => AssociationCompleteness::Complete,
+        GraphemeAssociationCompleteness::Partial => AssociationCompleteness::Partial,
+        GraphemeAssociationCompleteness::Unavailable => AssociationCompleteness::Unavailable,
+    }
 }
 
 impl ShapedLayout {
@@ -313,21 +349,22 @@ fn shaping_items(
     base: usize,
     face_of_cluster: &impl Fn(&str) -> Option<u16>,
 ) -> Vec<ShapingItem> {
-    shaping_items_with_choice(text, base, &|cluster| {
+    shaping_items_with_choice_result(text, base, &|cluster| {
         Some(ClusterFaceChoice {
             face: face_of_cluster(cluster).unwrap_or(0),
             resolution: None,
         })
     })
+    .ok()
     .unwrap_or_default()
 }
 
 #[cfg(feature = "shaping")]
-fn shaping_items_with_choice(
+fn shaping_items_with_choice_result(
     text: &str,
     base: usize,
     choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
-) -> Option<Vec<ShapingItem>> {
+) -> Result<Vec<ShapingItem>, std::ops::Range<usize>> {
     let chars: Vec<(usize, usize, Script)> = text
         .char_indices()
         .map(|(start, ch)| (start, ch.len_utf8(), ch.script()))
@@ -371,7 +408,8 @@ fn shaping_items_with_choice(
             last_char += 1;
         }
 
-        let choice = choose_cluster(&text[range.clone()])?;
+        let choice = choose_cluster(&text[range.clone()])
+            .ok_or_else(|| base + range.start..base + range.end)?;
         let face = choice.face;
         let script = if is_specific_script(chars[first_char].2) {
             chars[first_char].2
@@ -401,7 +439,7 @@ fn shaping_items_with_choice(
         }
         first_char = last_char + 1;
     }
-    Some(out)
+    Ok(out)
 }
 
 /// 一个已经平移到行内绝对 X 的视觉 run。
@@ -486,7 +524,10 @@ fn caret_run_probe_count() -> usize {
 
 /// 为整行 shaped 布局生成逻辑偏移光标表。
 #[cfg(feature = "shaping")]
-fn caret_stops(text: &str, runs: &[PlacedRun], width: f32) -> Vec<CaretStop> {
+fn caret_stops(text: &str, runs: &[PlacedRun], mapping: &MappedLayout) -> Option<Vec<CaretStop>> {
+    if text.is_empty() {
+        return Some(vec![CaretStop { byte: 0, x: 0.0 }]);
+    }
     // Runs are in visual order, but their logical ranges are not necessarily
     // sorted (an RTL paragraph reverses the visual order). Sort only the run
     // indices once, then use an interval binary search instead of scanning
@@ -497,21 +538,123 @@ fn caret_stops(text: &str, runs: &[PlacedRun], width: f32) -> Vec<CaretStop> {
         .iter()
         .copied()
         .find(|&index| runs[index].range.end == text.len());
+    let mut fragments_by_start: Vec<usize> = (0..mapping.fragments.len())
+        .filter(|&index| !mapping.fragments[index].range.is_empty())
+        .collect();
+    fragments_by_start.sort_unstable_by_key(|&index| mapping.fragments[index].range.start);
     let mut stops = Vec::new();
-    for byte in y901_ui::cluster_boundaries(text) {
+    let mut boundaries = mapping
+        .graphemes
+        .iter()
+        .map(|grapheme| grapheme.range.start)
+        .collect::<Vec<_>>();
+    boundaries.push(text.len());
+    boundaries.dedup();
+    for byte in boundaries {
+        let fragment = if byte == text.len() {
+            fragments_by_start
+                .iter()
+                .copied()
+                .find(|&index| mapping.fragments[index].range.end == text.len())?
+        } else {
+            let upper = fragments_by_start
+                .partition_point(|&index| mapping.fragments[index].range.start <= byte);
+            let position = upper.checked_sub(1)?;
+            let index = fragments_by_start[position];
+            if byte >= mapping.fragments[index].range.end {
+                return None;
+            }
+            index
+        };
+        let fragment_range = &mapping.fragments[fragment].range;
         let x = if byte == text.len() {
-            end_run.map_or(width, |index| caret_in_run(&runs[index], byte, true))
+            let index = end_run?;
+            caret_in_run(&runs[index], byte, true)
         } else {
             let upper = ordered_runs.partition_point(|&index| runs[index].range.start <= byte);
-            let run = upper.checked_sub(1).and_then(|position| {
-                let index = ordered_runs[position];
-                (byte < runs[index].range.end).then_some(&runs[index])
-            });
-            run.map_or(0.0, |run| caret_in_run(run, byte, false))
+            let position = upper.checked_sub(1)?;
+            let index = ordered_runs[position];
+            let run = &runs[index];
+            if byte >= run.range.end
+                || run.range.start < fragment_range.start
+                || run.range.end > fragment_range.end
+            {
+                return None;
+            }
+            caret_in_run(run, byte, false)
         };
         stops.push(CaretStop { byte, x });
     }
-    stops
+    Some(stops)
+}
+
+#[cfg(feature = "shaping")]
+fn caret_x_in_fragment(
+    runs: &[PlacedRun],
+    ordered_runs: &[usize],
+    byte: usize,
+    at_end: bool,
+) -> Option<f32> {
+    if at_end {
+        let index = ordered_runs
+            .iter()
+            .copied()
+            .find(|&index| runs[index].range.end == byte)?;
+        return Some(caret_in_run(&runs[index], byte, true));
+    }
+    let upper = ordered_runs.partition_point(|&index| runs[index].range.start <= byte);
+    let position = upper.checked_sub(1)?;
+    let run = &runs[ordered_runs[position]];
+    (byte < run.range.end).then(|| caret_in_run(run, byte, false))
+}
+
+/// 生成每个视觉 run 各自的 caret 停靠点。
+///
+/// 逻辑 caret 表按全局 grapheme 边界去重；视觉左右移动仍需要 run 边界两侧
+/// 各自的 X。这里只输出全局 grapheme 起点/终点（或整行末尾），因此当某个
+/// grapheme 被 Bidi run 切开时不会在最中间产生伪 caret。
+#[cfg(feature = "shaping")]
+fn run_caret_stops(
+    text: &str,
+    mapping: &MappedLayout,
+    runs: &[PlacedRun],
+    fragments: &[(std::ops::Range<usize>, std::ops::Range<usize>)],
+) -> Option<Vec<ShapedRunCaretStop>> {
+    let mut grapheme_starts = mapping
+        .graphemes
+        .iter()
+        .map(|grapheme| grapheme.range.start)
+        .collect::<Vec<_>>();
+    grapheme_starts.sort_unstable();
+    grapheme_starts.dedup();
+    let mut out = Vec::new();
+    for (fragment_index, (range, run_indices)) in fragments.iter().enumerate() {
+        if range.is_empty() {
+            continue;
+        }
+        let fragment_runs = runs.get(run_indices.clone())?;
+        let mut ordered = (0..fragment_runs.len()).collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|&index| fragment_runs[index].range.start);
+        let first = grapheme_starts.partition_point(|&start| start < range.start);
+        let last = grapheme_starts.partition_point(|&start| start < range.end);
+        for &byte in &grapheme_starts[first..last] {
+            let x = caret_x_in_fragment(fragment_runs, &ordered, byte, false)?;
+            out.push(ShapedRunCaretStop {
+                run_index: fragment_index,
+                byte,
+                x,
+            });
+        }
+        if range.end == text.len() || grapheme_starts.binary_search(&range.end).is_ok() {
+            let x = caret_x_in_fragment(fragment_runs, &ordered, range.end, true)?;
+            out.push(ShapedRunCaretStop {
+                run_index: fragment_index,
+                byte: range.end,
+                x,
+            });
+        }
+    }
+    Some(out)
 }
 
 /// 把整行文字按 Bidi 方向、脚本与字体面切分，并完成 shaping 与视觉定位。
@@ -592,7 +735,7 @@ pub fn shape_text_by_cluster_with_direction_and_faces<'a>(
         },
         face_for,
     )
-    .map(|(layout, _)| layout)
+    .map(|build| build.layout)
 }
 
 /// 使用显式覆盖解析结果完成整行 shaping，并返回结构化缺字诊断。
@@ -609,7 +752,7 @@ pub fn shape_text_by_cluster_with_direction_and_resolution<'a>(
     resolve_cluster: impl Fn(&str) -> Option<ClusterResolution>,
     face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
 ) -> Option<ShapedLayoutReport> {
-    let (layout, diagnostics) = shape_text_with_cluster_choice(
+    let build = shape_text_with_cluster_choice(
         text,
         px,
         direction,
@@ -622,11 +765,309 @@ pub fn shape_text_by_cluster_with_direction_and_resolution<'a>(
         },
         face_for,
     )?;
+    let ownership_completeness =
+        project_ownership_completeness(build.mapping.ownership_accounting_completeness);
+    let association_completeness =
+        project_association_completeness(build.mapping.association_completeness);
     Some(ShapedLayoutReport {
-        layout,
-        diagnostics: diagnostics.diagnostics,
-        diagnostics_dropped: diagnostics.dropped,
+        layout: build.layout,
+        diagnostics: build.diagnostics.diagnostics,
+        diagnostics_dropped: build.diagnostics.dropped,
+        ownership_completeness,
+        association_completeness,
     })
+}
+
+/// 使用调用方已解析的视觉 run 与 fallback face 完成整行 shaping。
+///
+/// 与方向入口的区别：fragment 边界来自调用方段落级 Bidi 解析，不再对行子串
+/// 重新解析；整行也因此在同一份全局 grapheme partition 上完成 mapping。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn shape_text_by_cluster_with_runs_and_faces<'a>(
+    text: &str,
+    px: f32,
+    runs: &[ShapingRun],
+    face_of_cluster: impl Fn(&str) -> Option<u16>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedRunsReport> {
+    let build = shape_text_with_cluster_choice_and_runs(
+        text,
+        px,
+        runs,
+        true,
+        &|cluster| {
+            Some(ClusterFaceChoice {
+                face: face_of_cluster(cluster).unwrap_or(0),
+                resolution: None,
+            })
+        },
+        face_for,
+    )?;
+    Some(ShapedRunsReport {
+        layout: build.layout,
+        diagnostics: build.diagnostics.diagnostics,
+        diagnostics_dropped: build.diagnostics.dropped,
+        ownership_completeness: OwnershipCompleteness::Unavailable,
+        association_completeness: AssociationCompleteness::Unavailable,
+        visual_carets: build.visual_carets,
+    })
+}
+
+/// 使用调用方已解析的视觉 run 与显式覆盖解析结果完成整行 shaping。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn shape_text_by_cluster_with_runs_and_resolution<'a>(
+    text: &str,
+    px: f32,
+    runs: &[ShapingRun],
+    resolve_cluster: impl Fn(&str) -> Option<ClusterResolution>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedRunsReport> {
+    let build = shape_text_with_cluster_choice_and_runs(
+        text,
+        px,
+        runs,
+        true,
+        &|cluster| {
+            let resolution = resolve_cluster(cluster)?;
+            Some(ClusterFaceChoice {
+                face: resolution.render_slot(),
+                resolution: Some(resolution),
+            })
+        },
+        face_for,
+    )?;
+    let ownership_completeness =
+        project_ownership_completeness(build.mapping.ownership_accounting_completeness);
+    let association_completeness =
+        project_association_completeness(build.mapping.association_completeness);
+    Some(ShapedRunsReport {
+        layout: build.layout,
+        diagnostics: build.diagnostics.diagnostics,
+        diagnostics_dropped: build.diagnostics.dropped,
+        ownership_completeness,
+        association_completeness,
+        visual_carets: build.visual_carets,
+    })
+}
+
+#[cfg(feature = "shaping")]
+struct PreparedItem {
+    item: ShapingItem,
+    run: ShapedRun,
+}
+
+#[cfg(feature = "shaping")]
+struct PreparedFragment {
+    fragment_id: FragmentId,
+    range: std::ops::Range<usize>,
+    rtl: bool,
+    items: Vec<PreparedItem>,
+}
+
+#[cfg(feature = "shaping")]
+struct ShapedLayoutBuild {
+    layout: ShapedLayout,
+    diagnostics: MissingGlyphDiagnosticSink,
+    #[cfg_attr(not(test), allow(dead_code))]
+    mapping: MappedLayout,
+    visual_carets: Vec<ShapedRunCaretStop>,
+}
+
+#[cfg(feature = "shaping")]
+fn direction_for_rtl(rtl: bool) -> TextDirection {
+    if rtl {
+        TextDirection::Rtl
+    } else {
+        TextDirection::Ltr
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn base_diagnostic(
+    text: &str,
+    range: std::ops::Range<usize>,
+    reason: MissingGlyphReason,
+) -> MissingGlyphDiagnostic {
+    let source_range =
+        SourceRange::from_text_range(text, range).unwrap_or_else(|| SourceRange::full_text(text));
+    let codepoints = text[source_range.as_range()]
+        .chars()
+        .map(|ch| ch as u32)
+        .collect();
+    MissingGlyphDiagnostic {
+        source_range,
+        codepoints,
+        script: None,
+        direction: None,
+        fragment_id: None,
+        glyph_evidence_ids: Vec::new(),
+        primary_face: None,
+        candidate_faces: Vec::new(),
+        selected_face: None,
+        reason,
+        notdef_count: 0,
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn fragment_diagnostic(
+    text: &str,
+    fragment_id: Option<FragmentId>,
+    direction: Option<TextDirection>,
+    range: std::ops::Range<usize>,
+    reason: MissingGlyphReason,
+) -> MissingGlyphDiagnostic {
+    let mut diagnostic = base_diagnostic(text, range, reason);
+    diagnostic.fragment_id = fragment_id;
+    diagnostic.direction = direction;
+    diagnostic
+}
+
+#[cfg(feature = "shaping")]
+fn item_resolution_faces(
+    item: &ShapingItem,
+) -> (
+    Option<ResolvedFaceId>,
+    Vec<ResolvedFaceId>,
+    Option<ResolvedFaceId>,
+) {
+    let mut primary_face = None;
+    let mut candidate_faces = Vec::new();
+    let mut selected_face = None;
+    for cluster in &item.clusters {
+        let Some(resolution) = cluster.resolution.as_ref() else {
+            continue;
+        };
+        if primary_face.is_none() {
+            primary_face = Some(resolution.primary_face().clone());
+        }
+        if selected_face.is_none() {
+            selected_face = Some(resolution.render_face().clone());
+        }
+        for face in resolution.candidate_faces() {
+            if !candidate_faces.contains(face) {
+                candidate_faces.push(face.clone());
+            }
+        }
+    }
+    (primary_face, candidate_faces, selected_face)
+}
+
+#[cfg(feature = "shaping")]
+fn item_diagnostic(
+    text: &str,
+    fragment_id: FragmentId,
+    rtl: bool,
+    item: &ShapingItem,
+    range: std::ops::Range<usize>,
+    reason: MissingGlyphReason,
+) -> MissingGlyphDiagnostic {
+    let mut diagnostic = base_diagnostic(text, range, reason);
+    diagnostic.script = Some(item.script);
+    diagnostic.direction = Some(direction_for_rtl(rtl));
+    diagnostic.fragment_id = Some(fragment_id);
+    let (primary_face, candidate_faces, selected_face) = item_resolution_faces(item);
+    diagnostic.primary_face = primary_face;
+    diagnostic.candidate_faces = candidate_faces;
+    diagnostic.selected_face = selected_face;
+    diagnostic
+}
+
+#[cfg(feature = "shaping")]
+fn prepared_fragment_glyph<'a>(
+    fragment: &'a PreparedFragment,
+    glyph_index: u32,
+) -> Option<(&'a ShapingItem, &'a ShapedGlyph)> {
+    let mut offset = 0u32;
+    for prepared in &fragment.items {
+        let count = u32::try_from(prepared.run.glyphs.len()).ok()?;
+        let next = offset.checked_add(count)?;
+        if glyph_index < next {
+            let local = usize::try_from(glyph_index - offset).ok()?;
+            let glyph = prepared.run.glyphs.get(local)?;
+            return Some((&prepared.item, glyph));
+        }
+        offset = next;
+    }
+    None
+}
+
+#[cfg(feature = "shaping")]
+fn mapping_failure_diagnostic(
+    text: &str,
+    fragments: &[PreparedFragment],
+    failure: &MappedLayoutFailure,
+) -> MissingGlyphDiagnostic {
+    let reason = match failure.reason {
+        MappedLayoutFailureReason::InvalidClusterAnchor => MissingGlyphReason::InvalidClusterAnchor,
+        MappedLayoutFailureReason::MappingStructuralFailure => {
+            MissingGlyphReason::MappingStructuralFailure
+        }
+    };
+    let range = failure
+        .source_range
+        .clone()
+        .unwrap_or_else(|| 0..text.len());
+    if let Some(fragment_id) = failure.fragment_id {
+        if let Some(fragment) = usize::try_from(fragment_id.index())
+            .ok()
+            .and_then(|index| fragments.get(index))
+        {
+            if let Some(glyph_index) = failure.glyph_index {
+                if let Some((item, glyph)) = prepared_fragment_glyph(fragment, glyph_index) {
+                    let mut diagnostic = item_diagnostic(
+                        text,
+                        fragment_id,
+                        fragment.rtl,
+                        item,
+                        range.clone(),
+                        reason,
+                    );
+                    diagnostic.glyph_evidence_ids =
+                        vec![GlyphEvidenceId::new(fragment_id, glyph_index)];
+                    diagnostic.notdef_count = usize::from(glyph.key.glyph == 0);
+                    return diagnostic;
+                }
+            }
+            if let Some(source_range) = failure.source_range.as_ref() {
+                if let Some(prepared) = fragment
+                    .items
+                    .iter()
+                    .find(|prepared| prepared.item.range == *source_range)
+                {
+                    return item_diagnostic(
+                        text,
+                        fragment_id,
+                        fragment.rtl,
+                        &prepared.item,
+                        range,
+                        reason,
+                    );
+                }
+            }
+            let mut diagnostic = fragment_diagnostic(
+                text,
+                Some(fragment_id),
+                Some(direction_for_rtl(fragment.rtl)),
+                range,
+                reason,
+            );
+            let (primary_face, candidate_faces, selected_face) = fragment
+                .items
+                .first()
+                .map(|prepared| item_resolution_faces(&prepared.item))
+                .unwrap_or((None, Vec::new(), None));
+            diagnostic.primary_face = primary_face;
+            diagnostic.candidate_faces = candidate_faces;
+            diagnostic.selected_face = selected_face;
+            return diagnostic;
+        }
+    }
+    let mut diagnostic = base_diagnostic(text, range, reason);
+    diagnostic.fragment_id = failure.fragment_id;
+    diagnostic
 }
 
 #[cfg(feature = "shaping")]
@@ -636,23 +1077,116 @@ fn shape_text_with_cluster_choice<'a>(
     direction: TextDirection,
     choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
     face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
-) -> Option<(ShapedLayout, MissingGlyphDiagnosticSink)> {
-    let mut placed_runs = Vec::new();
+) -> Option<ShapedLayoutBuild> {
+    let runs = super::visual_runs_with_base(text, direction)
+        .into_iter()
+        .map(|visual| ShapingRun {
+            range: visual.range,
+            rtl: visual.rtl,
+        })
+        .collect::<Vec<_>>();
+    shape_text_with_cluster_choice_and_runs(text, px, &runs, false, choose_cluster, face_for)
+}
+
+#[cfg(feature = "shaping")]
+fn shape_text_with_cluster_choice_and_runs<'a>(
+    text: &str,
+    px: f32,
+    runs: &[ShapingRun],
+    collect_visual_carets: bool,
+    choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedLayoutBuild> {
+    try_shape_text_with_cluster_choice_and_runs(
+        text,
+        px,
+        runs,
+        collect_visual_carets,
+        choose_cluster,
+        face_for,
+    )
+    .ok()
+}
+
+#[cfg(feature = "shaping")]
+fn try_shape_text_with_cluster_choice_and_runs<'a>(
+    text: &str,
+    px: f32,
+    runs: &[ShapingRun],
+    collect_visual_carets: bool,
+    choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Result<ShapedLayoutBuild, MissingGlyphDiagnosticSink> {
     let mut diagnostics = MissingGlyphDiagnosticSink::default();
-    let mut pen = 0.0f32;
-    for visual in super::visual_runs_with_base(text, direction) {
-        let slice = &text[visual.range.clone()];
-        let mut runs = Vec::new();
-        for item in shaping_items_with_choice(slice, visual.range.start, choose_cluster)? {
-            let face = face_for(item.face)?;
-            for cluster in &item.clusters {
-                if let Some(resolution) = &cluster.resolution {
-                    if face.resolved_face() != Some(resolution.render_face()) {
-                        return None;
-                    }
+    let mut prepared_fragments = Vec::with_capacity(runs.len());
+    for (fragment_index, visual) in runs.iter().enumerate() {
+        let Some(fragment_id) = FragmentId::from_index(fragment_index) else {
+            diagnostics.push(base_diagnostic(
+                text,
+                0..text.len(),
+                MissingGlyphReason::MappingStructuralFailure,
+            ));
+            return Err(diagnostics);
+        };
+        let direction = Some(direction_for_rtl(visual.rtl));
+        let Some(slice) = text.get(visual.range.clone()) else {
+            diagnostics.push(fragment_diagnostic(
+                text,
+                Some(fragment_id),
+                direction,
+                visual.range.clone(),
+                MissingGlyphReason::MappingStructuralFailure,
+            ));
+            return Err(diagnostics);
+        };
+        let items =
+            match shaping_items_with_choice_result(slice, visual.range.start, choose_cluster) {
+                Ok(items) => items,
+                Err(range) => {
+                    diagnostics.push(fragment_diagnostic(
+                        text,
+                        Some(fragment_id),
+                        direction,
+                        range,
+                        MissingGlyphReason::InvalidFace,
+                    ));
+                    return Err(diagnostics);
                 }
+            };
+        let mut prepared_items = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(face) = face_for(item.face) else {
+                let mut diagnostic = item_diagnostic(
+                    text,
+                    fragment_id,
+                    visual.rtl,
+                    &item,
+                    item.range.clone(),
+                    MissingGlyphReason::InvalidFace,
+                );
+                diagnostic.selected_face = None;
+                diagnostics.push(diagnostic);
+                return Err(diagnostics);
+            };
+            let face_mismatch = item.clusters.iter().any(|cluster| {
+                cluster.resolution.as_ref().is_some_and(|resolution| {
+                    face.resolved_face() != Some(resolution.render_face())
+                })
+            });
+            if face_mismatch {
+                let mut diagnostic = item_diagnostic(
+                    text,
+                    fragment_id,
+                    visual.rtl,
+                    &item,
+                    item.range.clone(),
+                    MissingGlyphReason::InvalidFace,
+                );
+                diagnostic.selected_face = face.resolved_face().cloned();
+                diagnostics.push(diagnostic);
+                return Err(diagnostics);
             }
-            let mut run = super::shape_run_in_face_with_context(
+            let mut run = match super::shape_run_in_face_with_context(
                 face.data(),
                 face.face_index(),
                 &text[item.range.clone()],
@@ -662,45 +1196,295 @@ fn shape_text_with_cluster_choice<'a>(
                     rtl: visual.rtl,
                     script: item.script,
                 },
-            )
-            .ok()?;
+            ) {
+                Ok(run) => run,
+                Err(_) => {
+                    let mut diagnostic = item_diagnostic(
+                        text,
+                        fragment_id,
+                        visual.rtl,
+                        &item,
+                        item.range.clone(),
+                        MissingGlyphReason::CorruptFont,
+                    );
+                    if let Some(selected) = face.resolved_face().cloned() {
+                        diagnostic.selected_face = Some(selected);
+                    }
+                    diagnostics.push(diagnostic);
+                    return Err(diagnostics);
+                }
+            };
             run.range = item.range.clone();
-            for glyph in &mut run.glyphs {
-                glyph.cluster += item.range.start;
+            prepared_items.push(PreparedItem { item, run });
+        }
+        prepared_fragments.push(PreparedFragment {
+            fragment_id,
+            range: visual.range.clone(),
+            rtl: visual.rtl,
+            items: prepared_items,
+        });
+    }
+
+    let mut glyph_evidence_storage = Vec::with_capacity(prepared_fragments.len());
+    for fragment in &prepared_fragments {
+        let mut per_item = Vec::with_capacity(fragment.items.len());
+        let mut next_glyph_index = 0u32;
+        for prepared in &fragment.items {
+            let mut glyphs = Vec::with_capacity(prepared.run.glyphs.len());
+            for glyph in &prepared.run.glyphs {
+                let Ok(glyph_id) = u16::try_from(glyph.key.glyph) else {
+                    let mut diagnostic = item_diagnostic(
+                        text,
+                        fragment.fragment_id,
+                        fragment.rtl,
+                        &prepared.item,
+                        prepared.item.range.clone(),
+                        MissingGlyphReason::MappingStructuralFailure,
+                    );
+                    diagnostic.glyph_evidence_ids =
+                        vec![GlyphEvidenceId::new(fragment.fragment_id, next_glyph_index)];
+                    diagnostics.push(diagnostic);
+                    return Err(diagnostics);
+                };
+                glyphs.push(ShapedGlyphEvidence {
+                    glyph_id,
+                    local_cluster: glyph.cluster,
+                });
+                let Some(next) = next_glyph_index.checked_add(1) else {
+                    let mut diagnostic = item_diagnostic(
+                        text,
+                        fragment.fragment_id,
+                        fragment.rtl,
+                        &prepared.item,
+                        prepared.item.range.clone(),
+                        MissingGlyphReason::MappingStructuralFailure,
+                    );
+                    diagnostic.glyph_evidence_ids =
+                        vec![GlyphEvidenceId::new(fragment.fragment_id, next_glyph_index)];
+                    diagnostics.push(diagnostic);
+                    return Err(diagnostics);
+                };
+                next_glyph_index = next;
             }
-            collect_item_diagnostics(text, visual.rtl, &item, &run, &mut diagnostics)?;
+            per_item.push(glyphs);
+        }
+        glyph_evidence_storage.push(per_item);
+    }
+
+    let mut item_evidence_storage = Vec::with_capacity(prepared_fragments.len());
+    for (fragment, glyphs) in prepared_fragments.iter().zip(&glyph_evidence_storage) {
+        let mut per_item = Vec::with_capacity(fragment.items.len());
+        for (item_index, (prepared, glyphs)) in fragment.items.iter().zip(glyphs).enumerate() {
+            let Some(item_index) = u32::try_from(item_index).ok() else {
+                diagnostics.push(item_diagnostic(
+                    text,
+                    fragment.fragment_id,
+                    fragment.rtl,
+                    &prepared.item,
+                    prepared.item.range.clone(),
+                    MissingGlyphReason::MappingStructuralFailure,
+                ));
+                return Err(diagnostics);
+            };
+            per_item.push(ShapedItemEvidence {
+                item_index,
+                range: prepared.item.range.clone(),
+                glyphs,
+            });
+        }
+        item_evidence_storage.push(per_item);
+    }
+
+    let mapping = {
+        let fragment_evidence = prepared_fragments
+            .iter()
+            .zip(&item_evidence_storage)
+            .map(|(fragment, items)| ShapedFragmentEvidence {
+                range: fragment.range.clone(),
+                rtl: fragment.rtl,
+                items,
+            })
+            .collect::<Vec<_>>();
+        match validate_shaped_layout(text, &fragment_evidence) {
+            Ok(mapping) => mapping,
+            Err(failure) => {
+                diagnostics.push(mapping_failure_diagnostic(
+                    text,
+                    &prepared_fragments,
+                    &failure,
+                ));
+                return Err(diagnostics);
+            }
+        }
+    };
+    if mapping.fragments.len() != prepared_fragments.len() {
+        diagnostics.push(base_diagnostic(
+            text,
+            0..text.len(),
+            MissingGlyphReason::MappingStructuralFailure,
+        ));
+        return Err(diagnostics);
+    }
+
+    let mut placed_runs = Vec::new();
+    let mut placed_fragments = Vec::with_capacity(prepared_fragments.len());
+    let mut pen = 0.0f32;
+    for (fragment_index, fragment) in prepared_fragments.into_iter().enumerate() {
+        let mapped_fragment = &mapping.fragments[fragment_index];
+        let fragment_id = fragment.fragment_id;
+        let fragment_rtl = fragment.rtl;
+        let fragment_range = fragment.range.clone();
+        let mut runs = Vec::with_capacity(fragment.items.len());
+        let mut next_glyph = 0usize;
+        let mut glyph_evidence_base = 0u32;
+        for prepared in fragment.items {
+            let PreparedItem { item, mut run } = prepared;
+            for glyph in &mut run.glyphs {
+                let Some(cluster) = mapped_fragment.glyph_clusters.get(next_glyph).copied() else {
+                    diagnostics.push(item_diagnostic(
+                        text,
+                        fragment_id,
+                        fragment_rtl,
+                        &item,
+                        item.range.clone(),
+                        MissingGlyphReason::MappingStructuralFailure,
+                    ));
+                    return Err(diagnostics);
+                };
+                glyph.cluster = cluster;
+                next_glyph += 1;
+            }
+            if collect_item_diagnostics(
+                text,
+                fragment_id,
+                glyph_evidence_base,
+                fragment_rtl,
+                &item,
+                &run,
+                &mut diagnostics,
+            )
+            .is_none()
+            {
+                if diagnostics.diagnostics.is_empty() {
+                    diagnostics.push(item_diagnostic(
+                        text,
+                        fragment_id,
+                        fragment_rtl,
+                        &item,
+                        item.range.clone(),
+                        MissingGlyphReason::MappingStructuralFailure,
+                    ));
+                }
+                return Err(diagnostics);
+            }
+            let Some(next_base) = u32::try_from(run.glyphs.len())
+                .ok()
+                .and_then(|count| glyph_evidence_base.checked_add(count))
+            else {
+                diagnostics.push(item_diagnostic(
+                    text,
+                    fragment_id,
+                    fragment_rtl,
+                    &item,
+                    item.range.clone(),
+                    MissingGlyphReason::MappingStructuralFailure,
+                ));
+                return Err(diagnostics);
+            };
+            glyph_evidence_base = next_base;
             runs.push(run);
+        }
+        if next_glyph != mapped_fragment.glyph_clusters.len() {
+            diagnostics.push(fragment_diagnostic(
+                text,
+                Some(fragment_id),
+                Some(direction_for_rtl(fragment_rtl)),
+                fragment_range,
+                MissingGlyphReason::MappingStructuralFailure,
+            ));
+            return Err(diagnostics);
         }
         // `visual.range` 仍是逻辑区间，`shaping_items` 也按逻辑顺序切分；RTL 时
         // 只反转子 run。每个子 run 内部已由 rustybuzz 按视觉左→右输出，
         // 不能再反转 glyph 序列。
-        if visual.rtl {
+        if fragment_rtl {
             runs.reverse();
         }
+        let run_start = placed_runs.len();
         for run in runs {
             let origin_x = pen;
             pen += run.width;
             placed_runs.push(place_visual_run(run, origin_x));
         }
+        placed_fragments.push((fragment_range, run_start..placed_runs.len()));
     }
-    let carets = caret_stops(text, &placed_runs, pen);
+    let carets = match caret_stops(text, &placed_runs, &mapping) {
+        Some(carets) => carets,
+        None => {
+            diagnostics.push(base_diagnostic(
+                text,
+                0..text.len(),
+                MissingGlyphReason::MappingStructuralFailure,
+            ));
+            return Err(diagnostics);
+        }
+    };
+    let visual_carets = if collect_visual_carets {
+        match run_caret_stops(text, &mapping, &placed_runs, &placed_fragments) {
+            Some(carets) => carets,
+            None => {
+                diagnostics.push(base_diagnostic(
+                    text,
+                    0..text.len(),
+                    MissingGlyphReason::MappingStructuralFailure,
+                ));
+                return Err(diagnostics);
+            }
+        }
+    } else {
+        Vec::new()
+    };
     // Reuse the glyph storage allocated by the visual runs. The caret table
     // only needs immutable access above, so the final flatten can move the
     // glyphs instead of copying the whole line one more time.
     let glyphs = placed_runs.into_iter().flat_map(|run| run.glyphs).collect();
-    Some((
-        ShapedLayout {
+    Ok(ShapedLayoutBuild {
+        layout: ShapedLayout {
             glyphs,
             width: pen,
             carets,
         },
         diagnostics,
-    ))
+        mapping,
+        visual_carets,
+    })
+}
+
+#[cfg(feature = "shaping")]
+fn push_failure(
+    out: &mut MissingGlyphDiagnosticSink,
+    diagnostic: MissingGlyphDiagnostic,
+) -> Option<()> {
+    out.push(diagnostic);
+    None
+}
+
+#[cfg(feature = "shaping")]
+fn glyph_evidence_id(
+    fragment_id: FragmentId,
+    glyph_evidence_base: u32,
+    position: usize,
+) -> Option<GlyphEvidenceId> {
+    let position = u32::try_from(position).ok()?;
+    let glyph_index = glyph_evidence_base.checked_add(position)?;
+    Some(GlyphEvidenceId::new(fragment_id, glyph_index))
 }
 
 #[cfg(feature = "shaping")]
 fn collect_item_diagnostics(
     text: &str,
+    fragment_id: FragmentId,
+    glyph_evidence_base: u32,
     rtl: bool,
     item: &ShapingItem,
     run: &ShapedRun,
@@ -720,7 +1504,17 @@ fn collect_item_diagnostics(
         .iter()
         .any(|cluster| cluster.resolution.is_none())
     {
-        return None;
+        return push_failure(
+            out,
+            item_diagnostic(
+                text,
+                fragment_id,
+                rtl,
+                item,
+                item.range.clone(),
+                MissingGlyphReason::MappingStructuralFailure,
+            ),
+        );
     }
 
     if item.range.start > item.range.end
@@ -728,7 +1522,17 @@ fn collect_item_diagnostics(
         || !text.is_char_boundary(item.range.start)
         || !text.is_char_boundary(item.range.end)
     {
-        return None;
+        return push_failure(
+            out,
+            item_diagnostic(
+                text,
+                fragment_id,
+                rtl,
+                item,
+                item.range.clone(),
+                MissingGlyphReason::MappingStructuralFailure,
+            ),
+        );
     }
 
     // PlannedCluster 必须连续覆盖整个 shaping item，且边界落在 UTF-8 字符边界。
@@ -740,26 +1544,68 @@ fn collect_item_diagnostics(
             || !text.is_char_boundary(cluster.range.start)
             || !text.is_char_boundary(cluster.range.end)
         {
-            return None;
+            return push_failure(
+                out,
+                item_diagnostic(
+                    text,
+                    fragment_id,
+                    rtl,
+                    item,
+                    item.range.clone(),
+                    MissingGlyphReason::MappingStructuralFailure,
+                ),
+            );
         }
         expected = cluster.range.end;
     }
     if expected != item.range.end {
-        return None;
+        return push_failure(
+            out,
+            item_diagnostic(
+                text,
+                fragment_id,
+                rtl,
+                item,
+                item.range.clone(),
+                MissingGlyphReason::MappingStructuralFailure,
+            ),
+        );
     }
 
-    // rustybuzz 的 cluster offset 必须是 item 内的 grapheme 起点。任何越界或
-    // 落在 grapheme 内部的 offset 都视为 shaper 契约破坏，fail closed。
-    for glyph in &run.glyphs {
+    // rustybuzz 的 cluster offset 必须是 item 内的合法 UTF-8 字符边界。shaper
+    // 可以为 ZWNJ 等 default ignorable 输出 grapheme 内部的合法 offset；mapping
+    // 会用半开 cluster envelope 表达这种关联。越界或落在多字节字符内部仍是
+    // shaper 契约破坏，必须 fail closed。
+    for (position, glyph) in run.glyphs.iter().enumerate() {
         if glyph.cluster < item.range.start
             || glyph.cluster >= item.range.end
             || !text.is_char_boundary(glyph.cluster)
-            || item
-                .clusters
-                .binary_search_by_key(&glyph.cluster, |cluster| cluster.range.start)
-                .is_err()
         {
-            return None;
+            let Some(evidence) = glyph_evidence_id(fragment_id, glyph_evidence_base, position)
+            else {
+                return push_failure(
+                    out,
+                    item_diagnostic(
+                        text,
+                        fragment_id,
+                        rtl,
+                        item,
+                        item.range.clone(),
+                        MissingGlyphReason::MappingStructuralFailure,
+                    ),
+                );
+            };
+            let mut diagnostic = item_diagnostic(
+                text,
+                fragment_id,
+                rtl,
+                item,
+                item.range.clone(),
+                MissingGlyphReason::InvalidClusterAnchor,
+            );
+            diagnostic.glyph_evidence_ids = vec![evidence];
+            diagnostic.notdef_count = usize::from(glyph.key.glyph == 0);
+            return push_failure(out, diagnostic);
         }
     }
 
@@ -773,7 +1619,19 @@ fn collect_item_diagnostics(
     let mut notdef_counts = vec![0usize; offsets.len()];
     for glyph in &run.glyphs {
         if glyph.key.glyph == 0 {
-            let index = offsets.binary_search(&glyph.cluster).ok()?;
+            let Some(index) = offsets.binary_search(&glyph.cluster).ok() else {
+                return push_failure(
+                    out,
+                    item_diagnostic(
+                        text,
+                        fragment_id,
+                        rtl,
+                        item,
+                        item.range.clone(),
+                        MissingGlyphReason::MappingStructuralFailure,
+                    ),
+                );
+            };
             notdef_counts[index] = notdef_counts[index].saturating_add(1);
         }
     }
@@ -785,23 +1643,66 @@ fn collect_item_diagnostics(
             .copied()
             .unwrap_or(item.range.end);
         if end <= start || end > item.range.end || !text.is_char_boundary(end) {
-            return None;
+            return push_failure(
+                out,
+                item_diagnostic(
+                    text,
+                    fragment_id,
+                    rtl,
+                    item,
+                    item.range.clone(),
+                    MissingGlyphReason::MappingStructuralFailure,
+                ),
+            );
         }
 
+        let mut span_evidence = Vec::new();
+        let mut notdef_evidence = Vec::new();
+        for (position, glyph) in run.glyphs.iter().enumerate() {
+            if glyph.cluster != start {
+                continue;
+            }
+            let Some(evidence) = glyph_evidence_id(fragment_id, glyph_evidence_base, position)
+            else {
+                return push_failure(
+                    out,
+                    item_diagnostic(
+                        text,
+                        fragment_id,
+                        rtl,
+                        item,
+                        item.range.clone(),
+                        MissingGlyphReason::MappingStructuralFailure,
+                    ),
+                );
+            };
+            span_evidence.push(evidence);
+            if glyph.key.glyph == 0 {
+                notdef_evidence.push(evidence);
+            }
+        }
+
+        // 一个 cluster envelope 可以与 grapheme 部分重叠：正常 ligature 跨多个
+        // grapheme，ZWNJ 等 shaper 输出也可能落在某个 grapheme 内部。这里按
+        // 半开重叠收集所有被该 envelope 覆盖的 grapheme，不要求 envelope 恰好
+        // 对齐 grapheme 边界。
         let first = item
             .clusters
-            .iter()
-            .position(|cluster| cluster.range.end > start)?;
+            .partition_point(|cluster| cluster.range.end <= start);
         let last = item
             .clusters
-            .iter()
-            .position(|cluster| cluster.range.start >= end)
-            .unwrap_or(item.clusters.len());
-        if first >= last
-            || item.clusters[first].range.start != start
-            || item.clusters[last - 1].range.end != end
-        {
-            return None;
+            .partition_point(|cluster| cluster.range.start < end);
+        if first >= last {
+            let mut diagnostic = item_diagnostic(
+                text,
+                fragment_id,
+                rtl,
+                item,
+                item.range.clone(),
+                MissingGlyphReason::MappingStructuralFailure,
+            );
+            diagnostic.glyph_evidence_ids = span_evidence;
+            return push_failure(out, diagnostic);
         }
         for covered_slot in &mut covered[first..last] {
             *covered_slot = true;
@@ -809,15 +1710,36 @@ fn collect_item_diagnostics(
 
         let mut resolutions = Vec::with_capacity(last - first);
         for cluster in &item.clusters[first..last] {
-            resolutions.push(cluster.resolution.as_ref()?);
+            let Some(resolution) = cluster.resolution.as_ref() else {
+                let mut diagnostic = item_diagnostic(
+                    text,
+                    fragment_id,
+                    rtl,
+                    item,
+                    item.range.clone(),
+                    MissingGlyphReason::MappingStructuralFailure,
+                );
+                diagnostic.glyph_evidence_ids = span_evidence;
+                return push_failure(out, diagnostic);
+            };
+            resolutions.push(resolution);
         }
         let primary_face = resolutions[0].primary_face().clone();
-        let chosen_face = resolutions[0].render_face().clone();
+        let selected_face = resolutions[0].render_face().clone();
         for resolution in &resolutions[1..] {
             if resolution.primary_face() != &primary_face
-                || resolution.render_face() != &chosen_face
+                || resolution.render_face() != &selected_face
             {
-                return None;
+                let mut diagnostic = item_diagnostic(
+                    text,
+                    fragment_id,
+                    rtl,
+                    item,
+                    item.range.clone(),
+                    MissingGlyphReason::MappingStructuralFailure,
+                );
+                diagnostic.glyph_evidence_ids = span_evidence;
+                return push_failure(out, diagnostic);
             }
         }
 
@@ -826,6 +1748,11 @@ fn collect_item_diagnostics(
         });
         let Some(reason) = reason else {
             continue;
+        };
+        let glyph_evidence_ids = if reason == MissingGlyphReason::GlyphZeroAfterShaping {
+            notdef_evidence
+        } else {
+            span_evidence
         };
 
         let mut candidate_faces = Vec::new();
@@ -837,18 +1764,13 @@ fn collect_item_diagnostics(
             }
         }
 
-        let source_range = start..end;
-        out.push(MissingGlyphDiagnostic {
-            byte_range: source_range.clone(),
-            codepoints: text[source_range].chars().map(|ch| ch as u32).collect(),
-            script: Some(item.script),
-            rtl,
-            primary_face: Some(primary_face),
-            candidate_faces,
-            chosen_face: Some(chosen_face),
-            reason,
-            notdef_count: notdef_counts[offset_index],
-        });
+        let mut diagnostic = item_diagnostic(text, fragment_id, rtl, item, start..end, reason);
+        diagnostic.primary_face = Some(primary_face);
+        diagnostic.candidate_faces = candidate_faces;
+        diagnostic.selected_face = Some(selected_face);
+        diagnostic.glyph_evidence_ids = glyph_evidence_ids;
+        diagnostic.notdef_count = notdef_counts[offset_index];
+        out.push(diagnostic);
     }
 
     // 没有 glyph output 的 grapheme（例如整段被 shaper 消除）没有 shaping
@@ -860,23 +1782,16 @@ fn collect_item_diagnostics(
         let Some(resolution) = cluster.resolution.as_ref() else {
             continue;
         };
-        let Some(reason) = single_cluster_coverage_reason(resolution) else {
-            continue;
-        };
-        out.push(MissingGlyphDiagnostic {
-            byte_range: cluster.range.clone(),
-            codepoints: text[cluster.range.clone()]
-                .chars()
-                .map(|ch| ch as u32)
-                .collect(),
-            script: Some(item.script),
-            rtl,
-            primary_face: Some(resolution.primary_face().clone()),
-            candidate_faces: resolution.candidate_faces().to_vec(),
-            chosen_face: Some(resolution.render_face().clone()),
-            reason,
-            notdef_count: 0,
-        });
+        let reason =
+            single_cluster_coverage_reason(resolution).unwrap_or(MissingGlyphReason::NoGlyphOutput);
+        let mut diagnostic =
+            item_diagnostic(text, fragment_id, rtl, item, cluster.range.clone(), reason);
+        diagnostic.primary_face = Some(resolution.primary_face().clone());
+        diagnostic.candidate_faces = resolution.candidate_faces().to_vec();
+        diagnostic.selected_face = Some(resolution.render_face().clone());
+        diagnostic.glyph_evidence_ids = Vec::new();
+        diagnostic.notdef_count = 0;
+        out.push(diagnostic);
     }
 
     Some(())
@@ -932,35 +1847,6 @@ fn span_coverage_reason(resolutions: &[&ClusterResolution]) -> Option<MissingGly
     }
 }
 
-#[cfg(feature = "shaping")]
-#[derive(Debug, Default)]
-struct MissingGlyphDiagnosticSink {
-    diagnostics: Vec<MissingGlyphDiagnostic>,
-    dropped: usize,
-}
-
-#[cfg(feature = "shaping")]
-impl MissingGlyphDiagnosticSink {
-    fn push(&mut self, diagnostic: MissingGlyphDiagnostic) {
-        if let Some(existing) = self.diagnostics.iter_mut().find(|existing| {
-            existing.byte_range == diagnostic.byte_range
-                && existing.codepoints == diagnostic.codepoints
-                && existing.reason == diagnostic.reason
-                && existing.chosen_face == diagnostic.chosen_face
-        }) {
-            existing.notdef_count = existing
-                .notdef_count
-                .saturating_add(diagnostic.notdef_count);
-            return;
-        }
-        if self.diagnostics.len() < MAX_MISSING_GLYPH_DIAGNOSTICS {
-            self.diagnostics.push(diagnostic);
-        } else {
-            self.dropped = self.dropped.saturating_add(1);
-        }
-    }
-}
-
 /// **兼容旧调用方**的 char-level shaped 入口：每个 cluster 只问首字符的 face。
 ///
 /// 需要“基字 + 组合记号同 face”的语义时，请改用 [`shape_text_by_cluster`]。
@@ -1012,9 +1898,16 @@ pub fn place_run(run: &ShapedRun, rtl_base: f32) -> (Vec<LaidGlyph>, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shaping")]
+    use crate::text::mapping::{
+        GraphemeAssociationCompleteness, MappedGrapheme, MappedLayoutCluster, MappedLayoutFragment,
+        OwnershipAccountingCompleteness, SourcePartitionCompleteness, ValidOwnershipAvailability,
+    };
     use crate::text::{GlyphKey, ShapedGlyph};
     #[cfg(feature = "shaping")]
     use crate::{FontEngine, MyFontEngine};
+    #[cfg(feature = "shaping")]
+    use std::collections::BTreeSet;
     #[cfg(feature = "shaping")]
     use y901_ui::TextDirection;
 
@@ -1354,9 +2247,37 @@ mod tests {
                 }],
             })
             .collect();
+        let mapping = MappedLayout {
+            fragments: (0..text.len())
+                .map(|index| MappedLayoutFragment {
+                    range: index..index + 1,
+                    rtl: false,
+                    glyph_clusters: vec![index],
+                    clusters: vec![MappedLayoutCluster {
+                        item_index: 0,
+                        anchor: index,
+                        range: index..index + 1,
+                        glyph_indices: vec![0],
+                        grapheme_ids: vec![index as u32],
+                    }],
+                    source_completeness: SourcePartitionCompleteness::Partial,
+                    association_completeness: GraphemeAssociationCompleteness::Partial,
+                })
+                .collect(),
+            graphemes: (0..text.len())
+                .map(|index| MappedGrapheme {
+                    id: index as u32,
+                    range: index..index + 1,
+                })
+                .collect(),
+            source_completeness: SourcePartitionCompleteness::Complete,
+            ownership_accounting_completeness: OwnershipAccountingCompleteness::Complete,
+            valid_ownership_availability: ValidOwnershipAvailability::Available,
+            association_completeness: GraphemeAssociationCompleteness::Complete,
+        };
 
         reset_caret_run_probes();
-        let stops = caret_stops(&text, &runs, text.len() as f32);
+        let stops = caret_stops(&text, &runs, &mapping).expect("caret stops");
         let probes = caret_run_probe_count();
 
         assert_eq!(stops.len(), text.len() + 1);
@@ -1369,19 +2290,437 @@ mod tests {
     }
 
     #[cfg(feature = "shaping")]
+    fn shape_build(
+        engine: &MyFontEngine,
+        text: &str,
+        direction: TextDirection,
+    ) -> ShapedLayoutBuild {
+        shape_text_with_cluster_choice(
+            text,
+            16.0,
+            direction,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |face| FontEngine::shaping_face(engine, face),
+        )
+        .expect("mapping-validated shaping")
+    }
+
+    #[cfg(feature = "shaping")]
     fn shape_with_resolution(
         engine: &MyFontEngine,
         text: &str,
         direction: TextDirection,
     ) -> ShapedLayoutReport {
-        shape_text_by_cluster_with_direction_and_resolution(
+        let build = shape_build(engine, text, direction);
+        let ownership_completeness =
+            project_ownership_completeness(build.mapping.ownership_accounting_completeness);
+        let association_completeness =
+            project_association_completeness(build.mapping.association_completeness);
+        ShapedLayoutReport {
+            layout: build.layout,
+            diagnostics: build.diagnostics.diagnostics,
+            diagnostics_dropped: build.diagnostics.dropped,
+            ownership_completeness,
+            association_completeness,
+        }
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_empty_text_uses_empty_mapping_without_failure() {
+        let engine = fixture_engine();
+        let build = shape_build(&engine, "", TextDirection::Auto);
+
+        assert_eq!(
+            build.mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert!(build.mapping.graphemes.is_empty());
+        assert!(build.mapping.fragments.is_empty());
+        assert!(build.layout.glyphs.is_empty());
+        assert_eq!(
+            build
+                .layout
+                .carets
+                .iter()
+                .map(|caret| (caret.byte, caret.x))
+                .collect::<Vec<_>>(),
+            vec![(0, 0.0)]
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_shaping_mapping_binds_clusters_to_global_graphemes_and_carets() {
+        let engine = fixture_engine();
+        let text = "e\u{0301}x";
+        let build = shape_build(&engine, text, TextDirection::Auto);
+
+        assert_eq!(
+            build.mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            build.mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            build.mapping.graphemes,
+            vec![
+                MappedGrapheme { id: 0, range: 0..3 },
+                MappedGrapheme { id: 1, range: 3..4 },
+            ]
+        );
+        assert_eq!(build.mapping.fragments.len(), 1);
+        let fragment = &build.mapping.fragments[0];
+        assert_eq!(fragment.range, 0..text.len());
+        assert_eq!(fragment.glyph_clusters.len(), build.layout.glyphs.len());
+        assert!(build
+            .layout
+            .glyphs
+            .iter()
+            .all(|glyph| matches!(glyph.cluster, 0 | 3)));
+
+        let combining = fragment
+            .clusters
+            .iter()
+            .find(|cluster| cluster.anchor == 0)
+            .expect("combining grapheme cluster");
+        assert_eq!(combining.grapheme_ids, vec![0]);
+        let latin_x = fragment
+            .clusters
+            .iter()
+            .find(|cluster| cluster.anchor == 3)
+            .expect("x cluster");
+        assert_eq!(latin_x.grapheme_ids, vec![1]);
+
+        assert_eq!(
+            build
+                .layout
+                .carets
+                .iter()
+                .map(|caret| caret.byte)
+                .collect::<Vec<_>>(),
+            vec![0, 3, text.len()]
+        );
+        let x_after_combining = build.layout.caret_x(3);
+        assert_eq!(build.layout.caret_offset(x_after_combining), 3);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_bidi_shaping_uses_logical_anchors_across_visual_runs() {
+        let engine = fixture_engine();
+        let text = "abc مرحبا";
+        let build = shape_build(&engine, text, TextDirection::Auto);
+
+        assert_eq!(
+            build.mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert!(build.mapping.fragments.len() >= 2);
+        assert!(build.mapping.fragments.iter().any(|fragment| fragment.rtl));
+
+        let mut ranges = build
+            .mapping
+            .fragments
+            .iter()
+            .map(|fragment| fragment.range.clone())
+            .collect::<Vec<_>>();
+        ranges.sort_by_key(|range| range.start);
+        assert_eq!(ranges.first().map(|range| range.start), Some(0));
+        assert_eq!(ranges.last().map(|range| range.end), Some(text.len()));
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+
+        let grapheme_starts = build
+            .mapping
+            .graphemes
+            .iter()
+            .map(|grapheme| grapheme.range.start)
+            .collect::<BTreeSet<_>>();
+        assert!(build
+            .layout
+            .glyphs
+            .iter()
+            .all(|glyph| grapheme_starts.contains(&glyph.cluster)));
+        assert!(build
+            .layout
+            .glyphs
+            .windows(2)
+            .all(|pair| pair[0].x <= pair[1].x));
+
+        let mut expected_carets = grapheme_starts.into_iter().collect::<Vec<_>>();
+        expected_carets.push(text.len());
+        expected_carets.dedup();
+        assert_eq!(
+            build
+                .layout
+                .carets
+                .iter()
+                .map(|caret| caret.byte)
+                .collect::<Vec<_>>(),
+            expected_carets
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn production_mapping_accepts_fragments_that_split_a_grapheme() {
+        let text = "e\u{0301}x";
+        let no_glyphs: [ShapedGlyphEvidence; 0] = [];
+        let first_items = [ShapedItemEvidence {
+            item_index: 0,
+            range: 0..1,
+            glyphs: &no_glyphs,
+        }];
+        let second_items = [ShapedItemEvidence {
+            item_index: 0,
+            range: 1..text.len(),
+            glyphs: &no_glyphs,
+        }];
+        let fragments = [
+            ShapedFragmentEvidence {
+                range: 0..1,
+                rtl: false,
+                items: &first_items,
+            },
+            ShapedFragmentEvidence {
+                range: 1..text.len(),
+                rtl: false,
+                items: &second_items,
+            },
+        ];
+        let mapping = validate_shaped_layout(text, &fragments)
+            .expect("fragment 可以在 grapheme 内部切分，由 association 表达共享关系");
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(mapping.graphemes.len(), 2);
+        assert_eq!(mapping.fragments.len(), 2);
+        assert_eq!(mapping.fragments[0].range, 0..1);
+        assert_eq!(mapping.fragments[1].range, 1..text.len());
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Unavailable
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn production_mapping_rejects_invalid_glyph_anchors() {
+        let text = "a";
+        let glyphs = [ShapedGlyphEvidence {
+            glyph_id: 1,
+            local_cluster: 1,
+        }];
+        let items = [ShapedItemEvidence {
+            item_index: 0,
+            range: 0..text.len(),
+            glyphs: &glyphs,
+        }];
+        let fragments = [ShapedFragmentEvidence {
+            range: 0..text.len(),
+            rtl: false,
+            items: &items,
+        }];
+        let failure = validate_shaped_layout(text, &fragments)
+            .expect_err("无效 glyph anchor 不能被静默转换为成功布局");
+        assert_eq!(
+            failure.reason,
+            MappedLayoutFailureReason::InvalidClusterAnchor
+        );
+        assert_eq!(failure.fragment_id, Some(FragmentId(0)));
+        assert_eq!(failure.glyph_index, Some(0));
+        assert_eq!(failure.source_range, Some(0..text.len()));
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn production_mapping_preserves_no_glyph_item_accounting() {
+        let text = "ab";
+        let glyphs = [ShapedGlyphEvidence {
+            glyph_id: 5,
+            local_cluster: 0,
+        }];
+        let no_glyphs: [ShapedGlyphEvidence; 0] = [];
+        let items = [
+            ShapedItemEvidence {
+                item_index: 0,
+                range: 0..1,
+                glyphs: &glyphs,
+            },
+            ShapedItemEvidence {
+                item_index: 1,
+                range: 1..2,
+                glyphs: &no_glyphs,
+            },
+        ];
+        let fragments = [ShapedFragmentEvidence {
+            range: 0..text.len(),
+            rtl: false,
+            items: &items,
+        }];
+
+        let mapping = validate_shaped_layout(text, &fragments).expect("mapping");
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+        assert_eq!(
+            project_association_completeness(mapping.association_completeness),
+            AssociationCompleteness::Partial
+        );
+        assert_eq!(mapping.fragments[0].glyph_clusters, vec![0]);
+        assert_eq!(mapping.fragments[0].clusters.len(), 1);
+        assert_eq!(mapping.fragments[0].clusters[0].range, 0..1);
+        assert_eq!(mapping.fragments[0].clusters[0].grapheme_ids, vec![0]);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_missing_glyph_is_owned_but_not_structural_layout_failure() {
+        let engine = fixture_engine();
+        let text = "\u{10FFFD}";
+        let build = shape_build(&engine, text, TextDirection::Auto);
+
+        assert_eq!(
+            build.mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            build.mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            build.mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert!(!build.layout.glyphs.is_empty());
+        assert!(build.layout.glyphs.iter().all(|glyph| glyph.glyph == 0));
+        assert!(build.layout.glyphs.iter().all(|glyph| glyph.cluster == 0));
+        assert!(build.mapping.fragments[0]
+            .clusters
+            .iter()
+            .any(|cluster| cluster.anchor == 0));
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_split_grapheme_bidi_runs_share_one_global_grapheme_without_inner_caret() {
+        let engine = fixture_engine();
+        let text = "\u{0600}\u{0627}";
+        assert_eq!(text.len(), 4);
+        let runs = [
+            ShapingRun {
+                range: 2..4,
+                rtl: true,
+            },
+            ShapingRun {
+                range: 0..2,
+                rtl: false,
+            },
+        ];
+        let build = shape_text_with_cluster_choice_and_runs(
             text,
             16.0,
-            direction,
-            |cluster| engine.resolve_cluster(cluster),
-            |face| FontEngine::shaping_face(engine, face),
+            &runs,
+            true,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |face| FontEngine::shaping_face(&engine, face),
         )
-        .expect("resolution-aware shaping")
+        .expect("legal Bidi split grapheme must stay mapping-valid");
+
+        assert_eq!(
+            build.mapping.graphemes,
+            vec![MappedGrapheme { id: 0, range: 0..4 }]
+        );
+        assert_eq!(build.mapping.fragments.len(), 2);
+        let first = &build.mapping.fragments[0];
+        assert_eq!(first.range, 2..4);
+        assert!(first.rtl);
+        assert_eq!(first.glyph_clusters, vec![2]);
+        assert_eq!(first.clusters.len(), 1);
+        assert_eq!(first.clusters[0].anchor, 2);
+        assert_eq!(first.clusters[0].range, 2..4);
+        assert_eq!(first.clusters[0].grapheme_ids, vec![0]);
+
+        let second = &build.mapping.fragments[1];
+        assert_eq!(second.range, 0..2);
+        assert!(!second.rtl);
+        assert_eq!(second.glyph_clusters, vec![0]);
+        assert_eq!(second.clusters.len(), 1);
+        assert_eq!(second.clusters[0].anchor, 0);
+        assert_eq!(second.clusters[0].range, 0..2);
+        assert_eq!(second.clusters[0].grapheme_ids, vec![0]);
+
+        assert_eq!(
+            build
+                .layout
+                .carets
+                .iter()
+                .map(|caret| caret.byte)
+                .collect::<Vec<_>>(),
+            vec![0, 4],
+            "split grapheme 不能在内部字节 2 发明 caret"
+        );
+        assert!(build
+            .layout
+            .carets
+            .iter()
+            .all(|caret| caret.x.is_finite() && caret.x >= 0.0));
+        assert_eq!(
+            build
+                .layout
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.cluster)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([0, 2]),
+            "glyph anchor 可以落在 fragment 内的合法 UTF-8 边界，但必须来自真实 cluster"
+        );
+        assert!(
+            build.layout.glyphs.iter().any(|glyph| glyph.glyph != 0),
+            "阿拉伯字母必须产出真实字形，glyph 0 仍由 mapping 正常记账：{:?}",
+            build.layout.glyphs
+        );
+
+        let mut visual = build.visual_carets.clone();
+        visual.sort_by_key(|stop| stop.byte);
+        assert_eq!(
+            visual
+                .iter()
+                .map(|stop| (stop.byte, stop.run_index))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (4, 0)],
+            "视觉 caret 只保留全局 grapheme 边界和行尾"
+        );
     }
 
     #[cfg(feature = "shaping")]
@@ -1392,11 +2731,20 @@ mod tests {
         let report = shape_with_resolution(&engine, text, TextDirection::Auto);
 
         assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(
+            report.ownership_completeness,
+            OwnershipCompleteness::Complete
+        );
+        assert_eq!(
+            report.association_completeness,
+            AssociationCompleteness::Complete
+        );
         let diagnostic = &report.diagnostics[0];
-        assert_eq!(diagnostic.byte_range, 0..text.len());
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
         assert_eq!(diagnostic.codepoints, vec![0x4E2D, 0x0301]);
         assert_eq!(diagnostic.script, Some(Script::Han));
-        assert!(!diagnostic.rtl);
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
         assert_eq!(
             diagnostic.reason,
             MissingGlyphReason::NoSingleFaceCoversCluster
@@ -1406,9 +2754,25 @@ mod tests {
             engine.face_slot(0).map(|slot| slot.id())
         );
         assert_eq!(
-            diagnostic.chosen_face.as_ref(),
+            diagnostic.selected_face.as_ref(),
             engine.face_slot(1).map(|slot| slot.id())
         );
+        assert!(diagnostic
+            .candidate_faces
+            .iter()
+            .any(|face| Some(face) == diagnostic.primary_face.as_ref()));
+        assert!(diagnostic
+            .candidate_faces
+            .iter()
+            .any(|face| Some(face) == diagnostic.selected_face.as_ref()));
+        assert_eq!(
+            diagnostic.glyph_evidence_ids.len(),
+            report.layout.glyphs.len()
+        );
+        for (index, evidence) in diagnostic.glyph_evidence_ids.iter().enumerate() {
+            assert_eq!(evidence.fragment(), FragmentId(0));
+            assert_eq!(evidence.glyph_index(), index as u32);
+        }
         let actual_notdefs = report
             .layout
             .glyphs
@@ -1434,10 +2798,12 @@ mod tests {
 
         assert_eq!(report.diagnostics.len(), 1);
         let diagnostic = &report.diagnostics[0];
-        assert_eq!(diagnostic.byte_range, 0..text.len());
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
         assert_eq!(diagnostic.reason, MissingGlyphReason::MissingCmap);
         assert_eq!(
-            diagnostic.chosen_face.as_ref(),
+            diagnostic.selected_face.as_ref(),
             engine.face_slot(0).map(|slot| slot.id()),
             "无基字覆盖时必须选主面，而不是静默借用其它面"
         );
@@ -1471,6 +2837,14 @@ mod tests {
                 report.diagnostics.is_empty(),
                 "{text:?} 不应生成缺字诊断：{:?}",
                 report.diagnostics
+            );
+            assert_eq!(
+                report.ownership_completeness,
+                OwnershipCompleteness::Complete
+            );
+            assert_eq!(
+                report.association_completeness,
+                AssociationCompleteness::Complete
             );
             assert!(
                 report.layout.glyphs.iter().all(|glyph| glyph.glyph != 0),
@@ -1534,14 +2908,22 @@ mod tests {
         };
 
         let mut sink = MissingGlyphDiagnosticSink::default();
-        assert!(collect_item_diagnostics(text, true, &item, &run, &mut sink).is_some());
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, true, &item, &run, &mut sink)
+                .is_some()
+        );
         assert_eq!(sink.diagnostics.len(), 1);
         let diagnostic = &sink.diagnostics[0];
-        assert_eq!(diagnostic.byte_range, 0..2);
+        assert_eq!(diagnostic.source_range.as_range(), 0..2);
         assert_eq!(diagnostic.codepoints, vec!['م' as u32]);
-        assert!(diagnostic.rtl);
+        assert_eq!(diagnostic.direction, Some(TextDirection::Rtl));
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
         assert_eq!(diagnostic.reason, MissingGlyphReason::GlyphZeroAfterShaping);
         assert_eq!(diagnostic.notdef_count, 1);
+        assert_eq!(
+            diagnostic.glyph_evidence_ids,
+            vec![GlyphEvidenceId::new(FragmentId(0), 1)]
+        );
     }
 
     #[cfg(feature = "shaping")]
@@ -1589,7 +2971,10 @@ mod tests {
         };
 
         let mut sink = MissingGlyphDiagnosticSink::default();
-        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, false, &item, &run, &mut sink)
+                .is_some()
+        );
         assert!(
             sink.diagnostics.is_empty(),
             "正常连字只能产生一个 glyph，不能因此制造缺字诊断：{:?}",
@@ -1602,28 +2987,48 @@ mod tests {
     fn diagnostics_deduplicate_and_respect_the_per_layout_cap() {
         let engine = fixture_engine();
         let primary = engine.face_slot(0).expect("primary").id().clone();
+        let secondary = engine.face_slot(1).expect("secondary").id().clone();
+        let cap_text = "x".repeat(MAX_MISSING_GLYPH_DIAGNOSTICS + 8);
         let template = MissingGlyphDiagnostic {
-            byte_range: 0..1,
+            source_range: SourceRange::from_text_range(&cap_text, 0..1).expect("source range"),
             codepoints: vec!['A' as u32],
             script: Some(Script::Latin),
-            rtl: false,
+            direction: Some(TextDirection::Ltr),
+            fragment_id: Some(FragmentId(0)),
+            glyph_evidence_ids: vec![GlyphEvidenceId::new(FragmentId(0), 0)],
             primary_face: Some(primary.clone()),
             candidate_faces: vec![primary.clone()],
-            chosen_face: Some(primary.clone()),
+            selected_face: Some(primary.clone()),
             reason: MissingGlyphReason::GlyphZeroAfterShaping,
             notdef_count: 1,
         };
         let mut dedup = MissingGlyphDiagnosticSink::default();
         dedup.push(template.clone());
-        dedup.push(template.clone());
+        let mut merged = template.clone();
+        merged.glyph_evidence_ids = vec![GlyphEvidenceId::new(FragmentId(0), 1)];
+        merged.candidate_faces = vec![primary.clone(), secondary.clone()];
+        merged.notdef_count = 2;
+        dedup.push(merged);
         assert_eq!(dedup.diagnostics.len(), 1, "同一诊断身份必须去重");
-        assert_eq!(dedup.diagnostics[0].notdef_count, 2);
+        assert_eq!(dedup.diagnostics[0].notdef_count, 3);
+        assert_eq!(
+            dedup.diagnostics[0].glyph_evidence_ids,
+            vec![
+                GlyphEvidenceId::new(FragmentId(0), 0),
+                GlyphEvidenceId::new(FragmentId(0), 1),
+            ]
+        );
+        assert_eq!(
+            dedup.diagnostics[0].candidate_faces,
+            vec![primary.clone(), secondary]
+        );
         assert_eq!(dedup.dropped, 0);
 
         let mut out = MissingGlyphDiagnosticSink::default();
         for index in 0..MAX_MISSING_GLYPH_DIAGNOSTICS + 8 {
             let mut diagnostic = template.clone();
-            diagnostic.byte_range = index..index + 1;
+            diagnostic.source_range =
+                SourceRange::from_text_range(&cap_text, index..index + 1).expect("source range");
             diagnostic.codepoints = vec![0xE000 + index as u32];
             out.push(diagnostic);
         }
@@ -1659,6 +3064,32 @@ mod tests {
             vec![0, 2],
             "fi 合并后 x 仍应有独立 cluster offset：{:?}",
             fix.glyphs
+        );
+
+        let build = shape_build(&fixture_engine(), "fi", TextDirection::Auto);
+        assert_eq!(
+            build.mapping.graphemes,
+            vec![
+                MappedGrapheme { id: 0, range: 0..1 },
+                MappedGrapheme { id: 1, range: 1..2 },
+            ]
+        );
+        assert_eq!(build.mapping.fragments.len(), 1);
+        let fragment = &build.mapping.fragments[0];
+        assert_eq!(fragment.clusters.len(), 1);
+        assert_eq!(fragment.clusters[0].anchor, 0);
+        assert_eq!(fragment.clusters[0].range, 0..2);
+        assert_eq!(
+            fragment.clusters[0].grapheme_ids,
+            vec![0, 1],
+            "跨多个 grapheme 的真实 ligature 必须保留精确 GraphemeId 集合"
+        );
+        assert_eq!(fragment.glyph_clusters, vec![0]);
+        assert_eq!(build.layout.glyphs.len(), 1);
+        assert_ne!(build.layout.glyphs[0].glyph, 0);
+        assert_eq!(
+            build.mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
         );
     }
 
@@ -1701,16 +3132,28 @@ mod tests {
         run.range = 0..text.len();
 
         let mut sink = MissingGlyphDiagnosticSink::default();
-        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, false, &item, &run, &mut sink)
+                .is_some()
+        );
         assert_eq!(sink.diagnostics.len(), 1);
         let diagnostic = &sink.diagnostics[0];
-        assert_eq!(diagnostic.byte_range, 0..2);
+        assert_eq!(diagnostic.source_range.as_range(), 0..2);
         assert_eq!(diagnostic.codepoints, vec!['f' as u32, 'i' as u32]);
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
         assert_eq!(
             diagnostic.notdef_count, 2,
             "同一 shaping cluster 的多个 glyph 0 必须聚合"
         );
         assert_eq!(diagnostic.reason, MissingGlyphReason::GlyphZeroAfterShaping);
+        assert_eq!(
+            diagnostic.glyph_evidence_ids,
+            vec![
+                GlyphEvidenceId::new(FragmentId(0), 0),
+                GlyphEvidenceId::new(FragmentId(0), 1),
+            ]
+        );
     }
 
     #[cfg(feature = "shaping")]
@@ -1756,14 +3199,25 @@ mod tests {
         run.range = 0..text.len();
 
         let mut sink = MissingGlyphDiagnosticSink::default();
-        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, false, &item, &run, &mut sink)
+                .is_some()
+        );
         assert_eq!(sink.diagnostics.len(), 2);
-        assert_eq!(sink.diagnostics[0].byte_range, 0..2);
+        assert_eq!(sink.diagnostics[0].source_range.as_range(), 0..2);
         assert_eq!(sink.diagnostics[0].codepoints, vec!['f' as u32, 'i' as u32]);
         assert_eq!(sink.diagnostics[0].notdef_count, 1);
-        assert_eq!(sink.diagnostics[1].byte_range, 2..3);
+        assert_eq!(
+            sink.diagnostics[0].glyph_evidence_ids,
+            vec![GlyphEvidenceId::new(FragmentId(0), 0)]
+        );
+        assert_eq!(sink.diagnostics[1].source_range.as_range(), 2..3);
         assert_eq!(sink.diagnostics[1].codepoints, vec!['x' as u32]);
         assert_eq!(sink.diagnostics[1].notdef_count, 1);
+        assert_eq!(
+            sink.diagnostics[1].glyph_evidence_ids,
+            vec![GlyphEvidenceId::new(FragmentId(0), 1)]
+        );
     }
 
     #[cfg(feature = "shaping")]
@@ -1793,18 +3247,29 @@ mod tests {
         let run = cluster_run(0..text.len(), true, vec![(0, 0), (0, 0)]);
 
         let mut sink = MissingGlyphDiagnosticSink::default();
-        assert!(collect_item_diagnostics(text, true, &item, &run, &mut sink).is_some());
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, true, &item, &run, &mut sink)
+                .is_some()
+        );
         assert_eq!(sink.diagnostics.len(), 1);
         let diagnostic = &sink.diagnostics[0];
-        assert_eq!(diagnostic.byte_range, 0..4);
+        assert_eq!(diagnostic.source_range.as_range(), 0..4);
         assert_eq!(
             diagnostic.codepoints,
             vec!['ل' as u32, 'ا' as u32],
             "codepoints 必须保持原文逻辑顺序"
         );
-        assert!(diagnostic.rtl);
+        assert_eq!(diagnostic.direction, Some(TextDirection::Rtl));
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
         assert_eq!(diagnostic.notdef_count, 2);
         assert_eq!(diagnostic.reason, MissingGlyphReason::GlyphZeroAfterShaping);
+        assert_eq!(
+            diagnostic.glyph_evidence_ids,
+            vec![
+                GlyphEvidenceId::new(FragmentId(0), 0),
+                GlyphEvidenceId::new(FragmentId(0), 1),
+            ]
+        );
     }
 
     #[cfg(feature = "shaping")]
@@ -1830,6 +3295,30 @@ mod tests {
             run.glyphs
         );
         assert_eq!(run.glyphs[0].cluster, 0);
+
+        let build = shape_build(&fixture_engine(), "لا", TextDirection::Auto);
+        assert_eq!(
+            build.mapping.graphemes,
+            vec![
+                MappedGrapheme { id: 0, range: 0..2 },
+                MappedGrapheme { id: 1, range: 2..4 },
+            ]
+        );
+        assert_eq!(build.mapping.fragments.len(), 1);
+        let fragment = &build.mapping.fragments[0];
+        assert_eq!(fragment.range, 0..4);
+        assert!(fragment.rtl);
+        assert_eq!(fragment.clusters.len(), 1);
+        assert_eq!(fragment.clusters[0].anchor, 0);
+        assert_eq!(fragment.clusters[0].range, 0..4);
+        assert_eq!(fragment.clusters[0].grapheme_ids, vec![0, 1]);
+        assert_eq!(fragment.glyph_clusters, vec![0]);
+        assert_eq!(build.layout.glyphs.len(), 1);
+        assert_ne!(build.layout.glyphs[0].glyph, 0);
+        assert_eq!(
+            build.mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
     }
 
     #[cfg(feature = "shaping")]
@@ -1854,7 +3343,7 @@ mod tests {
 
         let cases = [
             ("ab", 0..2, vec![0..1, 1..2], 2),
-            ("e\u{0301}", 0..3, vec![0..3], 1),
+            ("e\u{0301}", 0..3, vec![0..3], 3),
             ("é", 0..2, vec![0..2], 1),
             ("ab", 1..2, vec![1..2], 0),
         ];
@@ -1863,15 +3352,48 @@ mod tests {
             let run = cluster_run(0..text.len(), false, vec![(0, bad_cluster)]);
             let mut sink = MissingGlyphDiagnosticSink::default();
             assert!(
-                collect_item_diagnostics(text, false, &item, &run, &mut sink).is_none(),
+                collect_item_diagnostics(text, FragmentId(0), 0, false, &item, &run, &mut sink)
+                    .is_none(),
                 "{text:?} / cluster {bad_cluster} 必须 fail closed"
             );
-            assert!(
-                sink.diagnostics.is_empty(),
-                "非法 offset 不得产生诊断：{:?}",
-                sink.diagnostics
+            assert_eq!(sink.diagnostics.len(), 1);
+            assert_eq!(
+                sink.diagnostics[0].reason,
+                MissingGlyphReason::InvalidClusterAnchor
+            );
+            assert_eq!(sink.diagnostics[0].fragment_id, Some(FragmentId(0)));
+            assert_eq!(sink.diagnostics[0].direction, Some(TextDirection::Ltr));
+            assert_eq!(
+                sink.diagnostics[0].glyph_evidence_ids,
+                vec![GlyphEvidenceId::new(FragmentId(0), 0)]
             );
         }
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn inside_grapheme_shaping_offset_is_valid() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = full_resolution(&primary);
+        let text = "e\u{0301}";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Latin,
+            clusters: vec![PlannedCluster {
+                range: 0..text.len(),
+                resolution: Some(resolution),
+            }],
+        };
+        let run = cluster_run(0..text.len(), false, vec![(86, 1)]);
+        let mut sink = MissingGlyphDiagnosticSink::default();
+
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, false, &item, &run, &mut sink)
+                .is_some()
+        );
+        assert!(sink.diagnostics.is_empty());
     }
 
     #[cfg(feature = "shaping")]
@@ -1885,7 +3407,9 @@ mod tests {
         };
         let run = cluster_run(0..0, false, Vec::new());
         let mut sink = MissingGlyphDiagnosticSink::default();
-        assert!(collect_item_diagnostics("", false, &item, &run, &mut sink).is_some());
+        assert!(
+            collect_item_diagnostics("", FragmentId(0), 0, false, &item, &run, &mut sink).is_some()
+        );
         assert!(sink.diagnostics.is_empty());
         assert_eq!(sink.dropped, 0);
     }
@@ -1917,11 +3441,17 @@ mod tests {
         };
         let run = cluster_run(0..text.len(), false, Vec::new());
         let mut sink = MissingGlyphDiagnosticSink::default();
-        assert!(collect_item_diagnostics(text, false, &item, &run, &mut sink).is_some());
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, false, &item, &run, &mut sink)
+                .is_some()
+        );
         assert_eq!(sink.diagnostics.len(), 1);
         let diagnostic = &sink.diagnostics[0];
-        assert_eq!(diagnostic.byte_range, 0..text.len());
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
         assert_eq!(diagnostic.codepoints, vec!['中' as u32]);
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
+        assert!(diagnostic.glyph_evidence_ids.is_empty());
         assert_eq!(diagnostic.notdef_count, 0);
         assert_eq!(diagnostic.reason, MissingGlyphReason::MissingCmap);
     }
@@ -1934,5 +3464,440 @@ mod tests {
         let report = shape_with_resolution(&engine, &text, TextDirection::Auto);
         assert_eq!(report.diagnostics.len(), MAX_MISSING_GLYPH_DIAGNOSTICS);
         assert_eq!(report.diagnostics_dropped, 2);
+        assert_eq!(
+            report.ownership_completeness,
+            OwnershipCompleteness::Complete
+        );
+        assert_eq!(
+            report.association_completeness,
+            AssociationCompleteness::Complete
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn no_glyph_output_on_fully_covered_grapheme_is_reported() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = full_resolution(&primary);
+        let text = "a";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Latin,
+            clusters: vec![PlannedCluster {
+                range: 0..text.len(),
+                resolution: Some(resolution),
+            }],
+        };
+        let run = cluster_run(0..text.len(), false, Vec::new());
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(
+            collect_item_diagnostics(text, FragmentId(0), 0, false, &item, &run, &mut sink)
+                .is_some()
+        );
+        assert_eq!(sink.diagnostics.len(), 1);
+        let diagnostic = &sink.diagnostics[0];
+        assert_eq!(diagnostic.source_range.as_range(), 0..1);
+        assert_eq!(diagnostic.codepoints, vec!['a' as u32]);
+        assert_eq!(diagnostic.script, Some(Script::Latin));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+        assert!(diagnostic.glyph_evidence_ids.is_empty());
+        assert_eq!(diagnostic.primary_face.as_ref(), Some(&primary));
+        assert_eq!(diagnostic.selected_face.as_ref(), Some(&primary));
+        assert_eq!(diagnostic.candidate_faces, vec![primary]);
+        assert_eq!(diagnostic.reason, MissingGlyphReason::NoGlyphOutput);
+        assert_eq!(diagnostic.notdef_count, 0);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn coverage_reasons_remain_distinct_in_diagnostics() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let cases = [
+            (
+                ClusterCoverage::PartiallyCovered {
+                    face: primary.clone(),
+                    missing: Vec::new(),
+                },
+                Vec::new(),
+                MissingGlyphReason::NoSingleFaceCoversCluster,
+            ),
+            (
+                ClusterCoverage::Missing { missing: vec!['a'] },
+                vec!['a'],
+                MissingGlyphReason::MissingCmap,
+            ),
+            (
+                ClusterCoverage::SequenceUnsupported {
+                    face: primary.clone(),
+                },
+                Vec::new(),
+                MissingGlyphReason::PartialSequence,
+            ),
+            (
+                ClusterCoverage::ContextUnsafe {
+                    reason: crate::font::ContextUnsafeReason::ComplexScriptContext,
+                },
+                Vec::new(),
+                MissingGlyphReason::ComplexScriptContextUnsafe,
+            ),
+        ];
+        for (coverage, missing_anywhere, expected_reason) in cases {
+            let resolution = ClusterResolution::new(
+                coverage,
+                primary.clone(),
+                vec![primary.clone()],
+                0,
+                primary.clone(),
+                missing_anywhere,
+            );
+            let text = "a";
+            let item = ShapingItem {
+                range: 0..text.len(),
+                face: 0,
+                script: Script::Latin,
+                clusters: vec![PlannedCluster {
+                    range: 0..text.len(),
+                    resolution: Some(resolution),
+                }],
+            };
+            let run = cluster_run(0..text.len(), false, Vec::new());
+            let mut sink = MissingGlyphDiagnosticSink::default();
+            assert!(collect_item_diagnostics(
+                text,
+                FragmentId(0),
+                0,
+                false,
+                &item,
+                &run,
+                &mut sink
+            )
+            .is_some());
+            assert_eq!(sink.diagnostics.len(), 1);
+            assert_eq!(sink.diagnostics[0].reason, expected_reason);
+            assert_eq!(sink.diagnostics[0].notdef_count, 0);
+            assert!(sink.diagnostics[0].glyph_evidence_ids.is_empty());
+        }
+    }
+
+    #[cfg(feature = "shaping")]
+    fn failed_layout(
+        result: Result<ShapedLayoutBuild, MissingGlyphDiagnosticSink>,
+    ) -> MissingGlyphDiagnosticSink {
+        match result {
+            Ok(build) => panic!(
+                "非法输入不得返回布局：glyphs={}, diagnostics={:?}",
+                build.mapping.fragments.len(),
+                build.diagnostics.diagnostics
+            ),
+            Err(diagnostics) => diagnostics,
+        }
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn invalid_face_failures_are_reported_without_partial_layout() {
+        let engine = fixture_engine();
+        let text = "a";
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let runs = [ShapingRun {
+            range: 0..text.len(),
+            rtl: false,
+        }];
+
+        let unavailable = failed_layout(try_shape_text_with_cluster_choice_and_runs(
+            text,
+            16.0,
+            &runs,
+            true,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |_| None,
+        ));
+        assert_eq!(unavailable.diagnostics.len(), 1);
+        let diagnostic = &unavailable.diagnostics[0];
+        assert_eq!(diagnostic.reason, MissingGlyphReason::InvalidFace);
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
+        assert_eq!(diagnostic.primary_face.as_ref(), Some(&primary));
+        assert_eq!(diagnostic.selected_face, None);
+        assert!(diagnostic.glyph_evidence_ids.is_empty());
+
+        let face_data = crate::test_fonts::latin();
+        let secondary = engine.face_slot(1).expect("secondary").id().clone();
+        let mismatched = failed_layout(try_shape_text_with_cluster_choice_and_runs(
+            text,
+            16.0,
+            &runs,
+            true,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |_| Some(ShapingFace::with_resolved_face(&face_data, 0, &secondary)),
+        ));
+        assert_eq!(mismatched.diagnostics.len(), 1);
+        let diagnostic = &mismatched.diagnostics[0];
+        assert_eq!(diagnostic.reason, MissingGlyphReason::InvalidFace);
+        assert_eq!(diagnostic.primary_face.as_ref(), Some(&primary));
+        assert_eq!(diagnostic.selected_face.as_ref(), Some(&secondary));
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn missing_cluster_resolution_is_reported_as_invalid_face() {
+        let engine = fixture_engine();
+        let text = "a";
+        let runs = [ShapingRun {
+            range: 0..text.len(),
+            rtl: false,
+        }];
+        let failure = failed_layout(try_shape_text_with_cluster_choice_and_runs(
+            text,
+            16.0,
+            &runs,
+            true,
+            &|_| None,
+            |face| FontEngine::shaping_face(&engine, face),
+        ));
+        assert_eq!(failure.diagnostics.len(), 1);
+        let diagnostic = &failure.diagnostics[0];
+        assert_eq!(diagnostic.reason, MissingGlyphReason::InvalidFace);
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert_eq!(diagnostic.codepoints, vec!['a' as u32]);
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
+        assert_eq!(diagnostic.script, None);
+        assert_eq!(diagnostic.primary_face, None);
+        assert_eq!(diagnostic.selected_face, None);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn corrupt_shaping_face_is_reported_as_corrupt_font() {
+        let engine = fixture_engine();
+        let text = "a";
+        let resolution = engine.resolve_cluster(text).expect("resolution");
+        let primary = resolution.primary_face().clone();
+        let selected = resolution.render_face().clone();
+        let corrupt = b"not a valid font";
+        let runs = [ShapingRun {
+            range: 0..text.len(),
+            rtl: false,
+        }];
+        let failure = failed_layout(try_shape_text_with_cluster_choice_and_runs(
+            text,
+            16.0,
+            &runs,
+            true,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |_| Some(ShapingFace::with_resolved_face(corrupt, 0, &selected)),
+        ));
+        assert_eq!(failure.diagnostics.len(), 1);
+        let diagnostic = &failure.diagnostics[0];
+        assert_eq!(diagnostic.reason, MissingGlyphReason::CorruptFont);
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
+        assert_eq!(diagnostic.primary_face.as_ref(), Some(&primary));
+        assert_eq!(diagnostic.selected_face.as_ref(), Some(&selected));
+        assert!(diagnostic.glyph_evidence_ids.is_empty());
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn overlapping_fragments_fail_closed_with_structural_diagnostic() {
+        let engine = fixture_engine();
+        let text = "ab";
+        let runs = [
+            ShapingRun {
+                range: 0..text.len(),
+                rtl: false,
+            },
+            ShapingRun {
+                range: 0..text.len(),
+                rtl: false,
+            },
+        ];
+        let failure = failed_layout(try_shape_text_with_cluster_choice_and_runs(
+            text,
+            16.0,
+            &runs,
+            true,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |face| FontEngine::shaping_face(&engine, face),
+        ));
+        assert!(!failure.diagnostics.is_empty());
+        let diagnostic = &failure.diagnostics[0];
+        assert_eq!(
+            diagnostic.reason,
+            MissingGlyphReason::MappingStructuralFailure
+        );
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert!(diagnostic.glyph_evidence_ids.is_empty());
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn inconsistent_item_resolution_fails_closed_with_structural_diagnostic() {
+        let engine = fixture_engine();
+        let primary = engine.face_slot(0).expect("primary").id().clone();
+        let resolution = full_resolution(&primary);
+        let text = "ab";
+        let item = ShapingItem {
+            range: 0..text.len(),
+            face: 0,
+            script: Script::Latin,
+            clusters: vec![
+                PlannedCluster {
+                    range: 0..1,
+                    resolution: Some(resolution),
+                },
+                PlannedCluster {
+                    range: 1..2,
+                    resolution: None,
+                },
+            ],
+        };
+        let run = cluster_run(0..text.len(), false, vec![(1, 0), (2, 1)]);
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        assert!(
+            collect_item_diagnostics(text, FragmentId(3), 7, false, &item, &run, &mut sink)
+                .is_none()
+        );
+        assert_eq!(sink.diagnostics.len(), 1);
+        let diagnostic = &sink.diagnostics[0];
+        assert_eq!(
+            diagnostic.reason,
+            MissingGlyphReason::MappingStructuralFailure
+        );
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(3)));
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert!(diagnostic.glyph_evidence_ids.is_empty());
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn invalid_fragment_range_falls_back_to_safe_full_text_range() {
+        let engine = fixture_engine();
+        let text = "é";
+        let runs = [ShapingRun {
+            range: 0..1,
+            rtl: false,
+        }];
+        let failure = failed_layout(try_shape_text_with_cluster_choice_and_runs(
+            text,
+            16.0,
+            &runs,
+            true,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |face| FontEngine::shaping_face(&engine, face),
+        ));
+        assert_eq!(failure.diagnostics.len(), 1);
+        let diagnostic = &failure.diagnostics[0];
+        assert_eq!(
+            diagnostic.reason,
+            MissingGlyphReason::MappingStructuralFailure
+        );
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert_eq!(diagnostic.codepoints, vec!['é' as u32]);
+        assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn legacy_runs_faces_report_marks_completeness_unavailable() {
+        let engine = fixture_engine();
+        let text = "e\u{301}";
+        let runs = [ShapingRun {
+            range: 0..text.len(),
+            rtl: false,
+        }];
+        let report = shape_text_by_cluster_with_runs_and_faces(
+            text,
+            16.0,
+            &runs,
+            |cluster| engine.face_for_cluster(cluster),
+            |face| FontEngine::shaping_face(&engine, face),
+        )
+        .expect("legacy runs report");
+        assert_eq!(
+            report.ownership_completeness,
+            OwnershipCompleteness::Unavailable
+        );
+        assert_eq!(
+            report.association_completeness,
+            AssociationCompleteness::Unavailable
+        );
+        assert!(report.diagnostics.is_empty());
+        assert!(!report.layout.glyphs.is_empty());
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn completeness_projection_preserves_partial_and_unavailable() {
+        for (mapping, projected) in [
+            (
+                OwnershipAccountingCompleteness::Complete,
+                OwnershipCompleteness::Complete,
+            ),
+            (
+                OwnershipAccountingCompleteness::Partial,
+                OwnershipCompleteness::Partial,
+            ),
+            (
+                OwnershipAccountingCompleteness::Unavailable,
+                OwnershipCompleteness::Unavailable,
+            ),
+        ] {
+            assert_eq!(project_ownership_completeness(mapping), projected);
+        }
+        for (mapping, projected) in [
+            (
+                GraphemeAssociationCompleteness::Complete,
+                AssociationCompleteness::Complete,
+            ),
+            (
+                GraphemeAssociationCompleteness::Partial,
+                AssociationCompleteness::Partial,
+            ),
+            (
+                GraphemeAssociationCompleteness::Unavailable,
+                AssociationCompleteness::Unavailable,
+            ),
+        ] {
+            assert_eq!(project_association_completeness(mapping), projected);
+        }
     }
 }

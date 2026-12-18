@@ -966,6 +966,16 @@ impl<'a> GpuCanvas<'a> {
     }
 
     #[cfg(feature = "shaping")]
+    fn build_shaped_layout_with_runs(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[TextRun],
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        self.soft.shaped_layout_for_gpu_with_runs(text, px, runs)
+    }
+
+    #[cfg(feature = "shaping")]
     fn draw_text_shaped(
         &mut self,
         origin: Pos,
@@ -985,7 +995,6 @@ impl<'a> GpuCanvas<'a> {
         style_px: Option<f32>,
         direction: TextDirection,
     ) -> Option<f32> {
-        let origin = self.map_point(origin);
         let scale = self.current_scale();
         let px_final = crate::font::physical_text_px(
             style_px,
@@ -993,13 +1002,44 @@ impl<'a> GpuCanvas<'a> {
             self.soft.dpi_scale(),
             scale,
         );
+        let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
+        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn draw_text_runs_shaped(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<f32> {
+        let scale = self.current_scale();
+        let px_final = crate::font::physical_text_px(
+            style.size,
+            self.soft.text_size_px(),
+            self.soft.dpi_scale(),
+            scale,
+        );
+        let layout = self.build_shaped_layout_with_runs(text, px_final, runs)?;
+        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn paint_shaped_layout(
+        &mut self,
+        origin: Pos,
+        style: &TextStyle,
+        px_final: f32,
+        layout: &crate::text::ShapedLayout,
+    ) -> f32 {
+        let origin = self.map_point(origin);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
         let ascent = crate::font::ascent_at_size(
             self.soft.text_ascent(),
             self.soft.text_size_px(),
             px_final,
         );
-        let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
         let width = layout.width;
         if style.bg.a > 0.0 {
             self.fill_rect_device(
@@ -1009,7 +1049,7 @@ impl<'a> GpuCanvas<'a> {
         }
         let atlas_size = self.soft.font_atlas().1 as f32;
         if atlas_size <= 0.0 {
-            return Some(width);
+            return width;
         }
         for g in &layout.glyphs {
             let picked = self
@@ -1063,7 +1103,7 @@ impl<'a> GpuCanvas<'a> {
                 });
             }
         }
-        Some(width)
+        width
     }
 }
 
@@ -1097,6 +1137,15 @@ impl TextMetrics for GpuCanvas<'_> {
     ) -> Option<ShapedLineLayout> {
         self.soft
             .shaped_line_full_directional(text, style, direction)
+    }
+
+    fn shaped_line_full_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<(ShapedLineLayout, Vec<y901_ui::VisualCaretStop>)> {
+        self.soft.shaped_line_full_with_runs(text, style, runs)
     }
 
     fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
@@ -1156,6 +1205,34 @@ impl RenderCtx for GpuCanvas<'_> {
             return self.draw_text_directional(origin, text, style, direction);
         }
         self.draw_text_runs(origin, text, style, runs)
+    }
+
+    fn draw_text_runs(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> f32 {
+        if runs.is_empty() {
+            return 0.0;
+        }
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_text_runs_shaped(origin, text, style, runs) {
+            return width;
+        }
+        let mut pen_x = origin.x;
+        for run in runs {
+            let Some(slice) = text.get(run.range.clone()) else {
+                continue;
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            pen_x +=
+                self.draw_text_directional(Pos::new(pen_x, origin.y), slice, style, run.direction);
+        }
+        pen_x - origin.x
     }
 
     fn animation(&self, key: u64) -> f32 {

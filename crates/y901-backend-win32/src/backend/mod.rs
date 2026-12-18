@@ -200,13 +200,19 @@ struct CachedShapedLayout {
     text: String,
     px_key: u32,
     direction: TextDirection,
+    runs: Option<Vec<y901_render::text::ShapingRun>>,
     generation: FontGeneration,
     shaping_identity: y901_render::font::ShapingIdentity,
     layout: std::sync::Arc<y901_render::text::ShapedLayout>,
+    visual_carets: Vec<y901_ui::VisualCaretStop>,
     #[allow(dead_code)]
     diagnostics: Vec<y901_render::text::MissingGlyphDiagnostic>,
     #[allow(dead_code)]
     diagnostics_dropped: usize,
+    #[allow(dead_code)]
+    ownership_completeness: y901_render::text::OwnershipCompleteness,
+    #[allow(dead_code)]
+    association_completeness: y901_render::text::AssociationCompleteness,
 }
 
 #[cfg(feature = "shaping")]
@@ -269,7 +275,7 @@ impl ShapedLayoutCache {
     ) -> Option<std::sync::Arc<CachedShapedLayout>> {
         let px = px.max(1.0);
         let px_key = px.to_bits();
-        let slot = shaped_layout_slot(text, px_key, direction, generation, shaping_identity);
+        let slot = shaped_layout_slot(text, px_key, direction, None, generation, shaping_identity);
         {
             let cache = self
                 .slots
@@ -278,6 +284,7 @@ impl ShapedLayoutCache {
             if let Some(entry) = cache[slot].as_ref() {
                 if entry.px_key == px_key
                     && entry.direction == direction
+                    && entry.runs.is_none()
                     && entry.generation == generation
                     && entry.shaping_identity == shaping_identity
                     && entry.text == text
@@ -292,11 +299,15 @@ impl ShapedLayoutCache {
             text: text.to_owned(),
             px_key,
             direction,
+            runs: None,
             generation,
             shaping_identity,
             layout: std::sync::Arc::new(report.layout),
+            visual_carets: Vec::new(),
             diagnostics: report.diagnostics,
             diagnostics_dropped: report.diagnostics_dropped,
+            ownership_completeness: report.ownership_completeness,
+            association_completeness: report.association_completeness,
         });
         let mut cache = self
             .slots
@@ -305,10 +316,110 @@ impl ShapedLayoutCache {
         if let Some(existing) = cache[slot].as_ref() {
             if existing.px_key == px_key
                 && existing.direction == direction
+                && existing.runs.is_none()
                 && existing.generation == generation
                 && existing.shaping_identity == shaping_identity
                 && existing.text == text
             {
+                return Some(std::sync::Arc::clone(existing));
+            }
+        }
+        cache[slot] = Some(std::sync::Arc::clone(&entry));
+        Some(entry)
+    }
+
+    fn get_or_build_with_runs(
+        &self,
+        engine: &dyn crate::backend::font::FontEngine,
+        text: &str,
+        px: f32,
+        runs: &[y901_render::text::ShapingRun],
+        generation: FontGeneration,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        let shaping_identity = engine.shaping_identity();
+        self.get_or_build_with_runs_and_identity(
+            engine,
+            text,
+            px,
+            runs,
+            generation,
+            shaping_identity,
+        )
+    }
+
+    fn get_or_build_with_runs_and_identity(
+        &self,
+        engine: &dyn crate::backend::font::FontEngine,
+        text: &str,
+        px: f32,
+        runs: &[y901_render::text::ShapingRun],
+        generation: FontGeneration,
+        shaping_identity: y901_render::font::ShapingIdentity,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        if text.is_empty() || runs.is_empty() {
+            return None;
+        }
+        let px = px.max(1.0);
+        let px_key = px.to_bits();
+        let slot = shaped_layout_slot(
+            text,
+            px_key,
+            TextDirection::Auto,
+            Some(runs),
+            generation,
+            shaping_identity,
+        );
+        let matches = |entry: &CachedShapedLayout| {
+            entry.px_key == px_key
+                && entry.runs.as_deref() == Some(runs)
+                && entry.generation == generation
+                && entry.shaping_identity == shaping_identity
+                && entry.text == text
+        };
+        {
+            let cache = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache[slot].as_ref() {
+                if matches(entry) {
+                    return Some(std::sync::Arc::clone(entry));
+                }
+            }
+        }
+
+        let report = build_shaped_layout_report_with_runs(engine, text, px, runs)?;
+        let visual_carets = report
+            .visual_carets
+            .into_iter()
+            .map(|stop| y901_ui::VisualCaretStop {
+                caret: y901_ui::TextCaret {
+                    offset: stop.byte,
+                    x: stop.x,
+                },
+                run_index: stop.run_index,
+            })
+            .collect();
+        let entry = std::sync::Arc::new(CachedShapedLayout {
+            text: text.to_owned(),
+            px_key,
+            direction: TextDirection::Auto,
+            runs: Some(runs.to_vec()),
+            generation,
+            shaping_identity,
+            layout: std::sync::Arc::new(report.layout),
+            visual_carets,
+            diagnostics: report.diagnostics,
+            diagnostics_dropped: report.diagnostics_dropped,
+            ownership_completeness: report.ownership_completeness,
+            association_completeness: report.association_completeness,
+        });
+        let mut cache = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache[slot].as_ref() {
+            if matches(existing) {
                 return Some(std::sync::Arc::clone(existing));
             }
         }
@@ -322,6 +433,7 @@ fn shaped_layout_slot(
     text: &str,
     px_key: u32,
     direction: TextDirection,
+    runs: Option<&[y901_render::text::ShapingRun]>,
     generation: FontGeneration,
     shaping_identity: y901_render::font::ShapingIdentity,
 ) -> usize {
@@ -331,9 +443,78 @@ fn shaped_layout_slot(
     text.hash(&mut hasher);
     px_key.hash(&mut hasher);
     direction.hash(&mut hasher);
+    match runs {
+        Some(runs) => {
+            1u8.hash(&mut hasher);
+            runs.hash(&mut hasher);
+        }
+        None => 0u8.hash(&mut hasher),
+    }
     generation.hash(&mut hasher);
     shaping_identity.hash(&mut hasher);
     hasher.finish() as usize & (SHAPED_LAYOUT_SLOTS - 1)
+}
+
+#[cfg(feature = "shaping")]
+fn ui_runs_to_shaping_runs(
+    text: &str,
+    runs: &[TextRun],
+) -> Option<Vec<y901_render::text::ShapingRun>> {
+    if text.is_empty() || runs.is_empty() {
+        return None;
+    }
+    runs.iter()
+        .map(|run| {
+            let slice = text.get(run.range.clone())?;
+            let rtl = match run.direction {
+                TextDirection::Ltr => false,
+                TextDirection::Rtl => true,
+                TextDirection::Auto => y901_render::text::paragraph_level(slice),
+            };
+            Some(y901_render::text::ShapingRun {
+                range: run.range.clone(),
+                rtl,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "shaping")]
+fn cached_shaped_ui_layout(
+    entry: &CachedShapedLayout,
+) -> (y901_ui::ShapedLineLayout, Vec<y901_ui::VisualCaretStop>) {
+    let mut carets: Vec<y901_ui::TextCaret> = entry
+        .layout
+        .carets
+        .iter()
+        .map(|caret| y901_ui::TextCaret {
+            offset: caret.byte,
+            x: caret.x,
+        })
+        .collect();
+    if carets.is_empty() {
+        carets.push(y901_ui::TextCaret { offset: 0, x: 0.0 });
+    }
+    let glyphs = entry
+        .layout
+        .glyphs
+        .iter()
+        .map(|glyph| y901_ui::TextGlyph {
+            offset: glyph.cluster,
+            face: glyph.face,
+            glyph: glyph.glyph,
+            x: glyph.x,
+            y: glyph.y,
+        })
+        .collect();
+    (
+        y901_ui::ShapedLineLayout {
+            width: entry.layout.width,
+            carets,
+            glyphs,
+        },
+        entry.visual_carets.clone(),
+    )
 }
 
 #[cfg(feature = "shaping")]
@@ -388,7 +569,34 @@ fn build_shaped_layout_report_directional(
         layout,
         diagnostics: Vec::new(),
         diagnostics_dropped: 0,
+        ownership_completeness: y901_render::text::OwnershipCompleteness::Unavailable,
+        association_completeness: y901_render::text::AssociationCompleteness::Unavailable,
     })
+}
+
+#[cfg(feature = "shaping")]
+fn build_shaped_layout_report_with_runs(
+    engine: &dyn crate::backend::font::FontEngine,
+    text: &str,
+    px: f32,
+    runs: &[y901_render::text::ShapingRun],
+) -> Option<y901_render::text::ShapedRunsReport> {
+    if engine.font_context_identity().is_some() {
+        return y901_render::text::shape_text_by_cluster_with_runs_and_resolution(
+            text,
+            px.max(1.0),
+            runs,
+            |cluster| engine.resolve_cluster(cluster),
+            |face| engine.shaping_face(face),
+        );
+    }
+    y901_render::text::shape_text_by_cluster_with_runs_and_faces(
+        text,
+        px.max(1.0),
+        runs,
+        |cluster| engine.face_for_cluster(cluster),
+        |face| engine.shaping_face(face),
+    )
 }
 
 /// 文本最终物理字号。
@@ -487,37 +695,23 @@ fn shaped_line_full_for_directional(
     let px = shaped_px(engine, style.size, dpi_scale, 1.0);
     cache
         .get_or_build_directional(engine, text, px, direction, generation)
-        .map(|entry| {
-            let mut carets: Vec<y901_ui::TextCaret> = entry
-                .layout
-                .carets
-                .iter()
-                .map(|caret| y901_ui::TextCaret {
-                    offset: caret.byte,
-                    x: caret.x,
-                })
-                .collect();
-            if carets.is_empty() {
-                carets.push(y901_ui::TextCaret { offset: 0, x: 0.0 });
-            }
-            let glyphs = entry
-                .layout
-                .glyphs
-                .iter()
-                .map(|glyph| y901_ui::TextGlyph {
-                    offset: glyph.cluster,
-                    face: glyph.face,
-                    glyph: glyph.glyph,
-                    x: glyph.x,
-                    y: glyph.y,
-                })
-                .collect();
-            y901_ui::ShapedLineLayout {
-                width: entry.layout.width,
-                carets,
-                glyphs,
-            }
-        })
+        .map(|entry| cached_shaped_ui_layout(&entry).0)
+}
+
+#[cfg(feature = "shaping")]
+fn shaped_line_full_for_runs(
+    engine: &dyn crate::backend::font::FontEngine,
+    cache: &ShapedLayoutCache,
+    text: &str,
+    style: &TextStyle,
+    dpi_scale: f32,
+    runs: &[TextRun],
+    generation: FontGeneration,
+) -> Option<(y901_ui::ShapedLineLayout, Vec<y901_ui::VisualCaretStop>)> {
+    let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+    let px = shaped_px(engine, style.size, dpi_scale, 1.0);
+    let entry = cache.get_or_build_with_runs(engine, text, px, &shaping_runs, generation)?;
+    Some(cached_shaped_ui_layout(&entry))
 }
 
 #[cfg(feature = "shaping")]
@@ -1735,6 +1929,38 @@ impl D3dBackend {
             direction,
             self.font_context.generation(),
         )?;
+        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn draw_text_runs_shaped(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<f32> {
+        let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+        let scale = self.current_scale();
+        let px_final = shaped_px(self.text.as_ref(), style.size, self.dpi_scale, scale);
+        let layout = self.shaped_layouts.get_or_build_with_runs(
+            self.text.as_ref(),
+            text,
+            px_final,
+            &shaping_runs,
+            self.font_context.generation(),
+        )?;
+        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn paint_shaped_layout(
+        &mut self,
+        origin: Pos,
+        style: &TextStyle,
+        px_final: f32,
+        layout: &CachedShapedLayout,
+    ) -> f32 {
         let mapped = self.map_pos(origin);
         let (cell_w, cell_h) = y901_render::cell_metrics_for(px_final);
         let ascent = y901_render::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
@@ -1762,7 +1988,7 @@ impl D3dBackend {
                 ascent,
             );
         }
-        Some(width)
+        width
     }
 
     /// 以**设备坐标**提交纯色矩形（调用方已完成变换映射）。
@@ -2259,6 +2485,31 @@ impl TextMetrics for D3dBackend {
         }
     }
 
+    fn shaped_line_full_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<(y901_ui::ShapedLineLayout, Vec<y901_ui::VisualCaretStop>)> {
+        #[cfg(feature = "shaping")]
+        {
+            shaped_line_full_for_runs(
+                self.text.as_ref(),
+                &self.shaped_layouts,
+                text,
+                style,
+                self.dpi_scale,
+                runs,
+                self.font_context.generation(),
+            )
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style, runs);
+            None
+        }
+    }
+
     fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
         #[cfg(feature = "shaping")]
         if let Some(x) = shaped_caret_x_for(
@@ -2446,6 +2697,34 @@ impl RenderCtx for D3dBackend {
             return self.draw_text_directional(origin, text, style, direction);
         }
         self.draw_text_runs(origin, text, style, runs)
+    }
+
+    fn draw_text_runs(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> f32 {
+        if runs.is_empty() {
+            return 0.0;
+        }
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_text_runs_shaped(origin, text, style, runs) {
+            return width;
+        }
+        let mut pen_x = origin.x;
+        for run in runs {
+            let Some(slice) = text.get(run.range.clone()) else {
+                continue;
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            pen_x +=
+                self.draw_text_directional(Pos::new(pen_x, origin.y), slice, style, run.direction);
+        }
+        pen_x - origin.x
     }
 
     fn upload_texture(
@@ -4217,6 +4496,63 @@ mod shaped_text_tests {
     }
 
     #[test]
+    fn shaped_cache_key_covers_runs_boundaries_order_and_direction_mode() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let text = "ab";
+        let gen = generation();
+        let single = [y901_render::text::ShapingRun {
+            range: 0..2,
+            rtl: false,
+        }];
+        let split = [
+            y901_render::text::ShapingRun {
+                range: 0..1,
+                rtl: false,
+            },
+            y901_render::text::ShapingRun {
+                range: 1..2,
+                rtl: false,
+            },
+        ];
+        let reversed = [
+            y901_render::text::ShapingRun {
+                range: 1..2,
+                rtl: false,
+            },
+            y901_render::text::ShapingRun {
+                range: 0..1,
+                rtl: false,
+            },
+        ];
+
+        let single_a = cache
+            .get_or_build_with_runs(&engine, text, 16.0, &single, gen)
+            .expect("single run");
+        let single_b = cache
+            .get_or_build_with_runs(&engine, text, 16.0, &single, gen)
+            .expect("single run cache hit");
+        let split_a = cache
+            .get_or_build_with_runs(&engine, text, 16.0, &split, gen)
+            .expect("split runs");
+        let split_b = cache
+            .get_or_build_with_runs(&engine, text, 16.0, &split, gen)
+            .expect("split run cache hit");
+        let reversed_a = cache
+            .get_or_build_with_runs(&engine, text, 16.0, &reversed, gen)
+            .expect("reversed runs");
+        let auto = cache
+            .get_or_build_directional(&engine, text, 16.0, TextDirection::Auto, gen)
+            .expect("direction-derived layout");
+
+        assert!(std::sync::Arc::ptr_eq(&single_a, &single_b));
+        assert!(std::sync::Arc::ptr_eq(&split_a, &split_b));
+        assert!(!std::sync::Arc::ptr_eq(&single_a, &split_a));
+        assert!(!std::sync::Arc::ptr_eq(&split_a, &reversed_a));
+        assert!(!std::sync::Arc::ptr_eq(&split_a, &auto));
+    }
+
+    #[test]
     fn shaped_px_does_not_rescale_already_physical_engine_px() {
         let engine = engine();
         assert_eq!(shaped_px(&engine, None, 2.0, 1.0), engine.size_px());
@@ -4337,8 +4673,25 @@ mod shaped_text_tests {
             .expect("partial cluster layout");
         assert_eq!(partial.diagnostics.len(), 1);
         assert_eq!(
+            partial.ownership_completeness,
+            y901_render::text::OwnershipCompleteness::Complete
+        );
+        assert_eq!(
+            partial.association_completeness,
+            y901_render::text::AssociationCompleteness::Complete
+        );
+        assert_eq!(
             partial.diagnostics[0].reason,
             y901_render::text::MissingGlyphReason::NoSingleFaceCoversCluster
+        );
+        assert_eq!(
+            partial.diagnostics[0].fragment_id.map(|id| id.index()),
+            Some(0)
+        );
+        assert_eq!(partial.diagnostics[0].direction, Some(TextDirection::Ltr));
+        assert_eq!(
+            partial.diagnostics[0].source_range.as_range(),
+            0.."中\u{301}".len()
         );
         assert!(partial.diagnostics[0].notdef_count > 0);
         assert!(partial
@@ -4377,6 +4730,19 @@ mod shaped_text_tests {
         );
         assert_eq!(first.diagnostics, second.diagnostics);
         assert_eq!(first.diagnostics_dropped, second.diagnostics_dropped);
+        assert_eq!(first.ownership_completeness, second.ownership_completeness);
+        assert_eq!(
+            first.association_completeness,
+            second.association_completeness
+        );
+        assert_eq!(
+            first.ownership_completeness,
+            y901_render::text::OwnershipCompleteness::Complete
+        );
+        assert_eq!(
+            first.association_completeness,
+            y901_render::text::AssociationCompleteness::Complete
+        );
         assert!(!first.diagnostics.is_empty());
 
         let capped_text = "\u{10FFFD}".repeat(y901_render::text::MAX_MISSING_GLYPH_DIAGNOSTICS + 2);
@@ -4394,6 +4760,14 @@ mod shaped_text_tests {
         assert_eq!(capped.diagnostics_dropped, 2);
         assert_eq!(capped.diagnostics, capped_again.diagnostics);
         assert_eq!(capped.diagnostics_dropped, capped_again.diagnostics_dropped);
+        assert_eq!(
+            capped.ownership_completeness,
+            capped_again.ownership_completeness
+        );
+        assert_eq!(
+            capped.association_completeness,
+            capped_again.association_completeness
+        );
     }
 
     /// 显式 legacy 与自动降级都不可 shaping，但只有后者会在运行期拒绝安装。

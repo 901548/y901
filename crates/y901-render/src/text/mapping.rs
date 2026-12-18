@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct FragmentId(u32);
+use super::diagnostics::{FragmentId, GlyphEvidenceId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ClusterId(u32);
@@ -12,9 +11,21 @@ struct ClusterId(u32);
 struct GraphemeId(u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct GlyphEvidenceId {
+struct ShapingItemId {
     fragment: FragmentId,
-    glyph_index: u32,
+    item_index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ShapingClusterId {
+    fragment: FragmentId,
+    cluster: ClusterId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapingDirection {
+    Ltr,
+    Rtl,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +67,27 @@ struct FragmentInput<'a> {
     global_graphemes: GraphemeSupport<'a>,
 }
 
+struct MappingShapingItemInput<'a> {
+    item_index: u32,
+    text: &'a str,
+    range: Range<usize>,
+    direction: ShapingDirection,
+    glyphs: &'a [MappingGlyphInput],
+}
+
+struct MappingFragmentInput<'a> {
+    fragment_id: FragmentId,
+    fragment_text: &'a str,
+    range: Range<usize>,
+    items: &'a [MappingShapingItemInput<'a>],
+}
+
+struct MultiFragmentInput<'a> {
+    full_text: &'a str,
+    global_graphemes: &'a ValidatedGlobalPartition,
+    fragments: &'a [MappingFragmentInput<'a>],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RejectedAnchorReason {
     OutOfRange,
@@ -66,6 +98,7 @@ enum RejectedAnchorReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RejectedAnchor {
     id: GlyphEvidenceId,
+    item: ShapingItemId,
     local_cluster: usize,
     global_cluster: Option<usize>,
     reason: RejectedAnchorReason,
@@ -80,9 +113,22 @@ enum GlyphOwnershipResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GlyphOwnershipRecord {
     id: GlyphEvidenceId,
+    item: ShapingItemId,
     glyph_id: u16,
     local_cluster: usize,
     result: GlyphOwnershipResult,
+}
+
+impl GlyphOwnershipRecord {
+    fn global_cluster_id(&self) -> Option<ShapingClusterId> {
+        match self.result {
+            GlyphOwnershipResult::ValidOwned { cluster_id } => Some(ShapingClusterId {
+                fragment: self.id.fragment,
+                cluster: cluster_id,
+            }),
+            GlyphOwnershipResult::Rejected { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,8 +162,19 @@ impl GlyphOwnership {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShapingClusterRecord {
     id: ClusterId,
+    item: ShapingItemId,
+    direction: Option<ShapingDirection>,
     anchor: usize,
     glyphs: Vec<GlyphEvidenceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShapingItemRecord {
+    id: ShapingItemId,
+    range: Range<usize>,
+    direction: Option<ShapingDirection>,
+    cluster_ids: Vec<ClusterId>,
+    rejected_glyphs: Vec<GlyphEvidenceId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,27 +214,27 @@ struct SourcePartition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SourcePartitionCompleteness {
+pub(super) enum SourcePartitionCompleteness {
     Complete,
     Partial,
     Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OwnershipAccountingCompleteness {
+pub(super) enum OwnershipAccountingCompleteness {
     Complete,
     Partial,
     Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValidOwnershipAvailability {
+pub(super) enum ValidOwnershipAvailability {
     Available,
     Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GraphemeAssociationCompleteness {
+pub(super) enum GraphemeAssociationCompleteness {
     Complete,
     Partial,
     Unavailable,
@@ -191,11 +248,42 @@ struct GraphemeAssociation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FragmentMapping {
+    fragment_id: FragmentId,
     source_partition: SourcePartition,
+    items: Vec<ShapingItemRecord>,
     clusters: Vec<ShapingClusterRecord>,
     glyph_ownership: GlyphOwnership,
     rejected_anchors: Vec<RejectedAnchor>,
     grapheme_associations: Vec<GraphemeAssociation>,
+    source_completeness: SourcePartitionCompleteness,
+    ownership_accounting_completeness: OwnershipAccountingCompleteness,
+    valid_ownership_availability: ValidOwnershipAvailability,
+    association_completeness: GraphemeAssociationCompleteness,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MultiShapingClusterRecord {
+    id: ShapingClusterId,
+    item: ShapingItemId,
+    range: Range<usize>,
+    direction: Option<ShapingDirection>,
+    anchor: usize,
+    glyphs: Vec<GlyphEvidenceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MultiGraphemeAssociation {
+    cluster_id: ShapingClusterId,
+    grapheme_id: GraphemeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MultiFragmentMapping {
+    fragments: Vec<FragmentMapping>,
+    clusters: Vec<MultiShapingClusterRecord>,
+    glyph_ownership: GlyphOwnership,
+    rejected_anchors: Vec<RejectedAnchor>,
+    grapheme_associations: Vec<MultiGraphemeAssociation>,
     source_completeness: SourcePartitionCompleteness,
     ownership_accounting_completeness: OwnershipAccountingCompleteness,
     valid_ownership_availability: ValidOwnershipAvailability,
@@ -222,6 +310,17 @@ enum MappingContractError {
     OwnershipInvariantViolation,
     InvalidGlobalGraphemePartition,
     ClusterIdOverflow,
+    DuplicateFragmentId,
+    OverlappingFragmentRanges,
+    EmptyFragmentWithShapingItems,
+    EmptyShapingItem,
+    InvalidShapingItemRange,
+    ShapingItemTextMismatch,
+    ShapingItemOutsideFragment,
+    DuplicateShapingItemId,
+    NonContiguousShapingItems,
+    MissingShapingItemCoverage,
+    GlyphAnchorOutsideShapingItem,
 }
 
 impl ValidatedGlobalPartition {
@@ -295,77 +394,59 @@ fn validate_global_partition(
     Ok(())
 }
 
-fn ordered_glyph_inputs(
-    glyphs: &[MappingGlyphInput],
-) -> Result<Vec<MappingGlyphInput>, MappingContractError> {
-    if glyphs.len() > u32::MAX as usize {
-        return Err(MappingContractError::GlyphIndexOutOfRange);
-    }
-
-    let mut slots = vec![None; glyphs.len()];
-    for glyph in glyphs {
-        let index = glyph.glyph_index as usize;
-        if index >= slots.len() {
-            return Err(MappingContractError::GlyphIndexOutOfRange);
-        }
-        if slots[index].is_some() {
-            return Err(MappingContractError::DuplicateGlyphEvidenceId);
-        }
-        slots[index] = Some(*glyph);
-    }
-
-    let mut ordered = Vec::with_capacity(glyphs.len());
-    for slot in slots {
-        ordered.push(slot.ok_or(MappingContractError::MissingGlyphIndex)?);
-    }
-    Ok(ordered)
-}
-
-fn validate_anchor(
+fn validate_item_anchor(
     input: &MappingGlyphInput,
-    fragment_id: FragmentId,
+    item: ShapingItemId,
     fragment_text: &str,
     fragment: &Range<usize>,
+    item_range: &Range<usize>,
     full_text: &str,
-) -> Result<usize, RejectedAnchor> {
+) -> Result<Result<usize, RejectedAnchor>, MappingContractError> {
     let id = GlyphEvidenceId {
-        fragment: fragment_id,
+        fragment: item.fragment,
         glyph_index: input.glyph_index,
     };
     let local_cluster = input.local_cluster;
 
     let Some(global_cluster) = fragment.start.checked_add(local_cluster) else {
-        return Err(RejectedAnchor {
+        return Ok(Err(RejectedAnchor {
             id,
+            item,
             local_cluster,
             global_cluster: None,
             reason: RejectedAnchorReason::OffsetOverflow,
-        });
+        }));
     };
 
     if local_cluster >= fragment_text.len()
         || global_cluster < fragment.start
         || global_cluster >= fragment.end
     {
-        return Err(RejectedAnchor {
+        return Ok(Err(RejectedAnchor {
             id,
+            item,
             local_cluster,
             global_cluster: Some(global_cluster),
             reason: RejectedAnchorReason::OutOfRange,
-        });
+        }));
+    }
+
+    if global_cluster < item_range.start || global_cluster >= item_range.end {
+        return Err(MappingContractError::GlyphAnchorOutsideShapingItem);
     }
 
     if !fragment_text.is_char_boundary(local_cluster) || !full_text.is_char_boundary(global_cluster)
     {
-        return Err(RejectedAnchor {
+        return Ok(Err(RejectedAnchor {
             id,
+            item,
             local_cluster,
             global_cluster: Some(global_cluster),
             reason: RejectedAnchorReason::NonUtf8Boundary,
-        });
+        }));
     }
 
-    Ok(global_cluster)
+    Ok(Ok(global_cluster))
 }
 
 fn build_source_intervals(
@@ -459,9 +540,6 @@ fn validate_source_partition(
             if !rejected_glyphs
                 .windows(2)
                 .all(|pair| pair[0].glyph_index < pair[1].glyph_index)
-                || rejected_glyphs
-                    .iter()
-                    .any(|id| rejected_glyphs.iter().filter(|other| *other == id).count() != 1)
             {
                 return Err(MappingContractError::NoAnchorRejectedSetMismatch);
             }
@@ -550,19 +628,25 @@ fn build_grapheme_associations(
     global: &ValidatedGlobalPartition,
 ) -> Vec<GraphemeAssociation> {
     let mut associations = Vec::new();
+    let mut grapheme_cursor = 0usize;
     for interval in &partition.intervals {
         let SourceIntervalKind::ClusterEnvelope { cluster_id } = &interval.kind else {
             continue;
         };
-        for grapheme in &global.graphemes {
-            if interval.range.start < grapheme.range.end
-                && grapheme.range.start < interval.range.end
-            {
-                associations.push(GraphemeAssociation {
-                    cluster_id: *cluster_id,
-                    grapheme_id: grapheme.id,
-                });
-            }
+        while grapheme_cursor < global.graphemes.len()
+            && global.graphemes[grapheme_cursor].range.end <= interval.range.start
+        {
+            grapheme_cursor += 1;
+        }
+        let mut grapheme_index = grapheme_cursor;
+        while grapheme_index < global.graphemes.len()
+            && global.graphemes[grapheme_index].range.start < interval.range.end
+        {
+            associations.push(GraphemeAssociation {
+                cluster_id: *cluster_id,
+                grapheme_id: global.graphemes[grapheme_index].id,
+            });
+            grapheme_index += 1;
         }
     }
     associations
@@ -588,11 +672,16 @@ fn association_completeness(
         return GraphemeAssociationCompleteness::Partial;
     }
     if let GraphemeSupport::Available(global) = global_graphemes {
-        if global.graphemes.iter().any(|grapheme| {
-            grapheme.range.start < fragment.end
-                && fragment.start < grapheme.range.end
-                && (grapheme.range.start < fragment.start || grapheme.range.end > fragment.end)
-        }) {
+        let first_overlap = global
+            .graphemes
+            .partition_point(|grapheme| grapheme.range.end <= fragment.start);
+        if global.graphemes[first_overlap..]
+            .iter()
+            .take_while(|grapheme| grapheme.range.start < fragment.end)
+            .any(|grapheme| {
+                grapheme.range.start < fragment.start || grapheme.range.end > fragment.end
+            })
+        {
             return GraphemeAssociationCompleteness::Partial;
         }
     }
@@ -607,82 +696,275 @@ fn association_completeness(
     GraphemeAssociationCompleteness::Complete
 }
 
-fn map_fragment(input: FragmentInput<'_>) -> Result<FragmentMapping, MappingContractError> {
-    if input.range.start > input.range.end {
+fn fragment_source_completeness(
+    full_text: &str,
+    fragment: &Range<usize>,
+) -> SourcePartitionCompleteness {
+    if full_text.is_empty() || (fragment.start == 0 && fragment.end == full_text.len()) {
+        SourcePartitionCompleteness::Complete
+    } else {
+        SourcePartitionCompleteness::Partial
+    }
+}
+
+struct PlannedShapingItem<'a> {
+    id: ShapingItemId,
+    text: &'a str,
+    range: Range<usize>,
+    direction: Option<ShapingDirection>,
+    glyphs: &'a [MappingGlyphInput],
+}
+
+fn plan_shaping_items<'a>(
+    fragment_id: FragmentId,
+    full_text: &'a str,
+    fragment_text: &'a str,
+    fragment: &Range<usize>,
+    explicit: Option<&'a [MappingShapingItemInput<'a>]>,
+    implicit_glyphs: &'a [MappingGlyphInput],
+) -> Result<Vec<PlannedShapingItem<'a>>, MappingContractError> {
+    if fragment.is_empty() {
+        return if explicit.is_some_and(|items| !items.is_empty()) {
+            Err(MappingContractError::EmptyFragmentWithShapingItems)
+        } else {
+            Ok(Vec::new())
+        };
+    }
+
+    let mut planned = match explicit {
+        Some(items) if !items.is_empty() => items
+            .iter()
+            .map(|item| PlannedShapingItem {
+                id: ShapingItemId {
+                    fragment: fragment_id,
+                    item_index: item.item_index,
+                },
+                text: item.text,
+                range: item.range.clone(),
+                direction: Some(item.direction),
+                glyphs: item.glyphs,
+            })
+            .collect::<Vec<_>>(),
+        Some(_) => return Err(MappingContractError::MissingShapingItemCoverage),
+        None => vec![PlannedShapingItem {
+            id: ShapingItemId {
+                fragment: fragment_id,
+                item_index: 0,
+            },
+            text: fragment_text,
+            range: fragment.clone(),
+            direction: None,
+            glyphs: implicit_glyphs,
+        }],
+    };
+
+    planned.sort_by_key(|item| (item.range.start, item.range.end, item.id.item_index));
+
+    let mut ids = BTreeSet::new();
+    for item in &planned {
+        if item.range.is_empty() {
+            return Err(MappingContractError::EmptyShapingItem);
+        }
+        if item.range.start < fragment.start || item.range.end > fragment.end {
+            return Err(MappingContractError::ShapingItemOutsideFragment);
+        }
+        let item_text = full_text
+            .get(item.range.clone())
+            .ok_or(MappingContractError::InvalidShapingItemRange)?;
+        if item_text != item.text {
+            return Err(MappingContractError::ShapingItemTextMismatch);
+        }
+        if !ids.insert(item.id) {
+            return Err(MappingContractError::DuplicateShapingItemId);
+        }
+    }
+
+    let mut cursor = fragment.start;
+    for item in &planned {
+        if item.range.start < cursor {
+            return Err(MappingContractError::NonContiguousShapingItems);
+        }
+        if item.range.start > cursor {
+            return Err(MappingContractError::MissingShapingItemCoverage);
+        }
+        cursor = item.range.end;
+    }
+    if cursor != fragment.end {
+        return Err(MappingContractError::MissingShapingItemCoverage);
+    }
+
+    Ok(planned)
+}
+
+fn validate_fragment_interval_coverage(
+    fragment: &Range<usize>,
+    intervals: &[SourceInterval],
+) -> Result<(), MappingContractError> {
+    let mut cursor = fragment.start;
+    for interval in intervals {
+        if interval.range.start >= interval.range.end {
+            return Err(MappingContractError::EmptyInterval);
+        }
+        if interval.range.start != cursor {
+            return Err(MappingContractError::NonContiguousOrOutOfOrder);
+        }
+        if interval.range.end > fragment.end {
+            return Err(MappingContractError::IntervalOutsideFragment);
+        }
+        cursor = interval.range.end;
+    }
+    if cursor != fragment.end {
+        return Err(MappingContractError::MissingPartitionCoverage);
+    }
+    Ok(())
+}
+
+fn map_fragment_items<'a>(
+    fragment_id: FragmentId,
+    full_text: &'a str,
+    fragment_text: &'a str,
+    range: Range<usize>,
+    explicit_items: Option<&'a [MappingShapingItemInput<'a>]>,
+    implicit_glyphs: &'a [MappingGlyphInput],
+    global_graphemes: GraphemeSupport<'a>,
+) -> Result<FragmentMapping, MappingContractError> {
+    if range.start > range.end {
         return Err(MappingContractError::InvalidFragmentRange);
     }
-    let fragment_text = input
-        .full_text
-        .get(input.range.clone())
+    let fragment_text_from_full = full_text
+        .get(range.clone())
         .ok_or(MappingContractError::InvalidFragmentRange)?;
-    if fragment_text != input.fragment_text {
+    if fragment_text_from_full != fragment_text {
         return Err(MappingContractError::FragmentTextMismatch);
     }
-    if input.range.is_empty() && !input.glyphs.is_empty() {
+    if range.is_empty() && explicit_items.is_none() && !implicit_glyphs.is_empty() {
         return Err(MappingContractError::EmptyFragmentWithGlyphs);
     }
-    if let GraphemeSupport::Available(partition) = input.global_graphemes {
-        if partition.text.as_ref() != input.full_text {
+
+    let planned_items = plan_shaping_items(
+        fragment_id,
+        full_text,
+        fragment_text,
+        &range,
+        explicit_items,
+        implicit_glyphs,
+    )?;
+    let mut total_glyphs = 0usize;
+    for item in &planned_items {
+        total_glyphs = total_glyphs
+            .checked_add(item.glyphs.len())
+            .ok_or(MappingContractError::GlyphIndexOutOfRange)?;
+    }
+    if total_glyphs > u32::MAX as usize || total_glyphs > isize::MAX as usize {
+        return Err(MappingContractError::GlyphIndexOutOfRange);
+    }
+    if range.is_empty() && total_glyphs != 0 {
+        return Err(MappingContractError::EmptyFragmentWithGlyphs);
+    }
+    if let GraphemeSupport::Available(partition) = global_graphemes {
+        if partition.text.as_ref() != full_text {
             return Err(MappingContractError::InvalidGlobalGraphemePartition);
         }
     }
 
-    let ordered_glyphs = ordered_glyph_inputs(input.glyphs)?;
-    let mut accepted_by_anchor: BTreeMap<usize, Vec<GlyphEvidenceId>> = BTreeMap::new();
-    let mut decisions = Vec::with_capacity(ordered_glyphs.len());
-    let mut rejected_anchors = Vec::new();
-
-    for glyph in &ordered_glyphs {
-        let id = GlyphEvidenceId {
-            fragment: input.fragment_id,
-            glyph_index: glyph.glyph_index,
-        };
-        match validate_anchor(
-            glyph,
-            input.fragment_id,
-            fragment_text,
-            &input.range,
-            input.full_text,
-        ) {
-            Ok(global_cluster) => {
-                accepted_by_anchor
-                    .entry(global_cluster)
-                    .or_default()
-                    .push(id);
-                decisions.push(Ok(global_cluster));
+    let mut slots: Vec<Option<(&PlannedShapingItem<'_>, MappingGlyphInput)>> =
+        vec![None; total_glyphs];
+    for item in &planned_items {
+        for glyph in item.glyphs {
+            let index = glyph.glyph_index as usize;
+            if index >= slots.len() {
+                return Err(MappingContractError::GlyphIndexOutOfRange);
             }
-            Err(rejected) => {
-                decisions.push(Err(rejected.clone()));
-                rejected_anchors.push(rejected);
+            if slots[index].is_some() {
+                return Err(MappingContractError::DuplicateGlyphEvidenceId);
             }
+            slots[index] = Some((item, *glyph));
         }
     }
 
-    let mut clusters = Vec::with_capacity(accepted_by_anchor.len());
-    let mut cluster_ids = BTreeMap::new();
-    for (index, (anchor, glyphs)) in accepted_by_anchor.iter().enumerate() {
-        let id =
-            ClusterId(u32::try_from(index).map_err(|_| MappingContractError::ClusterIdOverflow)?);
-        cluster_ids.insert(*anchor, id);
-        let mut glyphs = glyphs.clone();
-        glyphs.sort_by_key(|glyph| glyph.glyph_index);
-        clusters.push(ShapingClusterRecord {
-            id,
-            anchor: *anchor,
-            glyphs,
-        });
-    }
+    let mut decisions: Vec<Option<Result<usize, RejectedAnchor>>> = vec![None; total_glyphs];
+    let mut accepted_by_item: BTreeMap<ShapingItemId, BTreeMap<usize, Vec<GlyphEvidenceId>>> =
+        BTreeMap::new();
+    let mut rejected_by_item: BTreeMap<ShapingItemId, Vec<RejectedAnchor>> = BTreeMap::new();
 
-    let mut records = Vec::with_capacity(ordered_glyphs.len());
-    for (index, glyph) in ordered_glyphs.iter().enumerate() {
-        let id = GlyphEvidenceId {
-            fragment: input.fragment_id,
+    for (index, slot) in slots.iter().enumerate() {
+        let (item, glyph) = slot
+            .as_ref()
+            .ok_or(MappingContractError::MissingGlyphIndex)?;
+        let evidence = GlyphEvidenceId {
+            fragment: fragment_id,
             glyph_index: glyph.glyph_index,
         };
-        let result = match &decisions[index] {
+        match validate_item_anchor(
+            glyph,
+            item.id,
+            fragment_text,
+            &range,
+            &item.range,
+            full_text,
+        )? {
+            Ok(anchor) => {
+                accepted_by_item
+                    .entry(item.id)
+                    .or_default()
+                    .entry(anchor)
+                    .or_default()
+                    .push(evidence);
+                decisions[index] = Some(Ok(anchor));
+            }
+            Err(rejected) => {
+                rejected_by_item
+                    .entry(item.id)
+                    .or_default()
+                    .push(rejected.clone());
+                decisions[index] = Some(Err(rejected));
+            }
+        }
+    }
+    for rejected in rejected_by_item.values_mut() {
+        rejected.sort_by_key(|anchor| anchor.id.glyph_index);
+    }
+
+    let mut clusters = Vec::new();
+    let mut cluster_ids: BTreeMap<(ShapingItemId, usize), ClusterId> = BTreeMap::new();
+    let mut item_cluster_ids: BTreeMap<ShapingItemId, Vec<ClusterId>> = BTreeMap::new();
+    for item in &planned_items {
+        let Some(by_anchor) = accepted_by_item.get(&item.id) else {
+            continue;
+        };
+        for (anchor, glyphs) in by_anchor {
+            let id = ClusterId(
+                u32::try_from(clusters.len())
+                    .map_err(|_| MappingContractError::ClusterIdOverflow)?,
+            );
+            let mut glyphs = glyphs.clone();
+            glyphs.sort_by_key(|glyph| glyph.glyph_index);
+            clusters.push(ShapingClusterRecord {
+                id,
+                item: item.id,
+                direction: item.direction,
+                anchor: *anchor,
+                glyphs,
+            });
+            cluster_ids.insert((item.id, *anchor), id);
+            item_cluster_ids.entry(item.id).or_default().push(id);
+        }
+    }
+
+    let mut records = Vec::with_capacity(total_glyphs);
+    let mut ordered_inputs = Vec::with_capacity(total_glyphs);
+    for (index, slot) in slots.iter().enumerate() {
+        let (item, glyph) = slot
+            .as_ref()
+            .ok_or(MappingContractError::MissingGlyphIndex)?;
+        ordered_inputs.push(*glyph);
+        let decision = decisions[index]
+            .as_ref()
+            .ok_or(MappingContractError::MissingGlyphIndex)?;
+        let result = match decision {
             Ok(anchor) => GlyphOwnershipResult::ValidOwned {
                 cluster_id: *cluster_ids
-                    .get(anchor)
+                    .get(&(item.id, *anchor))
                     .ok_or(MappingContractError::OwnershipInvariantViolation)?,
             },
             Err(rejected) => GlyphOwnershipResult::Rejected {
@@ -690,33 +972,90 @@ fn map_fragment(input: FragmentInput<'_>) -> Result<FragmentMapping, MappingCont
             },
         };
         records.push(GlyphOwnershipRecord {
-            id,
+            id: GlyphEvidenceId {
+                fragment: fragment_id,
+                glyph_index: glyph.glyph_index,
+            },
+            item: item.id,
             glyph_id: glyph.glyph_id,
             local_cluster: glyph.local_cluster,
             result,
         });
     }
-
     let ownership = GlyphOwnership { records };
-    validate_ownership_ledger(input.fragment_id, &ordered_glyphs, &ownership.records)?;
-    rejected_anchors.sort_by_key(|anchor| anchor.id.glyph_index);
+    validate_ownership_ledger(fragment_id, &ordered_inputs, &ownership.records)?;
+    for record in &ownership.records {
+        let slot = slots
+            .get(record.id.glyph_index as usize)
+            .and_then(Option::as_ref)
+            .ok_or(MappingContractError::OwnershipInvariantViolation)?;
+        if slot.0.id != record.item {
+            return Err(MappingContractError::OwnershipInvariantViolation);
+        }
+    }
 
-    let intervals = build_source_intervals(
-        &input.range,
-        input.glyphs.is_empty(),
-        &clusters,
-        &rejected_anchors,
-    );
+    let mut clusters_by_item: BTreeMap<ShapingItemId, Vec<ShapingClusterRecord>> = BTreeMap::new();
+    for cluster in &clusters {
+        clusters_by_item
+            .entry(cluster.item)
+            .or_default()
+            .push(cluster.clone());
+    }
+    let mut ownership_by_item: BTreeMap<ShapingItemId, Vec<GlyphOwnershipRecord>> = BTreeMap::new();
+    for record in &ownership.records {
+        ownership_by_item
+            .entry(record.item)
+            .or_default()
+            .push(record.clone());
+    }
+
+    let mut intervals = Vec::new();
+    let mut item_records = Vec::with_capacity(planned_items.len());
+    for item in &planned_items {
+        let item_clusters = clusters_by_item.get(&item.id).cloned().unwrap_or_default();
+        let item_rejected = rejected_by_item.get(&item.id).cloned().unwrap_or_default();
+        let item_intervals = build_source_intervals(
+            &item.range,
+            item.glyphs.is_empty(),
+            &item_clusters,
+            &item_rejected,
+        );
+        validate_source_partition(&item.range, &item_intervals)?;
+        let item_ownership = GlyphOwnership {
+            records: ownership_by_item.get(&item.id).cloned().unwrap_or_default(),
+        };
+        validate_no_anchor_references(
+            &SourcePartition {
+                intervals: item_intervals.clone(),
+            },
+            &item_ownership,
+        )?;
+        intervals.extend(item_intervals);
+        item_records.push(ShapingItemRecord {
+            id: item.id,
+            range: item.range.clone(),
+            direction: item.direction,
+            cluster_ids: item_cluster_ids.get(&item.id).cloned().unwrap_or_default(),
+            rejected_glyphs: item_rejected.iter().map(|anchor| anchor.id).collect(),
+        });
+    }
+    validate_fragment_interval_coverage(&range, &intervals)?;
     let source_partition = SourcePartition { intervals };
-    validate_source_partition(&input.range, &source_partition.intervals)?;
-    validate_no_anchor_references(&source_partition, &ownership)?;
 
-    let (grapheme_associations, association_completeness) = match input.global_graphemes {
+    let mut rejected_anchors = Vec::new();
+    for item in &planned_items {
+        if let Some(rejected) = rejected_by_item.get(&item.id) {
+            rejected_anchors.extend(rejected.iter().cloned());
+        }
+    }
+
+    let source_completeness = fragment_source_completeness(full_text, &range);
+    let (grapheme_associations, mut association_status) = match global_graphemes {
         GraphemeSupport::Available(partition) => {
             let associations = build_grapheme_associations(&source_partition, partition);
             let status = association_completeness(
-                input.global_graphemes,
-                &input.range,
+                global_graphemes,
+                &range,
                 &clusters,
                 &source_partition,
                 &ownership,
@@ -725,10 +1064,14 @@ fn map_fragment(input: FragmentInput<'_>) -> Result<FragmentMapping, MappingCont
             (associations, status)
         }
         GraphemeSupport::Unavailable(_) => {
-            let status = GraphemeAssociationCompleteness::Unavailable;
-            (Vec::new(), status)
+            (Vec::new(), GraphemeAssociationCompleteness::Unavailable)
         }
     };
+    if source_completeness == SourcePartitionCompleteness::Partial
+        && association_status == GraphemeAssociationCompleteness::Complete
+    {
+        association_status = GraphemeAssociationCompleteness::Partial;
+    }
 
     let valid_ownership_availability = if ownership.has_valid_owner() {
         ValidOwnershipAvailability::Available
@@ -737,16 +1080,716 @@ fn map_fragment(input: FragmentInput<'_>) -> Result<FragmentMapping, MappingCont
     };
 
     Ok(FragmentMapping {
+        fragment_id,
         source_partition,
+        items: item_records,
         clusters,
         glyph_ownership: ownership,
         rejected_anchors,
         grapheme_associations,
-        source_completeness: SourcePartitionCompleteness::Complete,
+        source_completeness,
+        ownership_accounting_completeness: OwnershipAccountingCompleteness::Complete,
+        valid_ownership_availability,
+        association_completeness: association_status,
+    })
+}
+
+fn map_fragment(input: FragmentInput<'_>) -> Result<FragmentMapping, MappingContractError> {
+    map_fragment_items(
+        input.fragment_id,
+        input.full_text,
+        input.fragment_text,
+        input.range,
+        None,
+        input.glyphs,
+        input.global_graphemes,
+    )
+}
+
+fn multi_source_completeness(
+    full_text: &str,
+    fragments: &[FragmentMapping],
+) -> SourcePartitionCompleteness {
+    if full_text.is_empty() {
+        return SourcePartitionCompleteness::Complete;
+    }
+
+    let mut cursor = 0usize;
+    let mut covered = false;
+    for fragment in fragments {
+        if fragment.source_partition.intervals.is_empty() {
+            continue;
+        }
+        covered = true;
+        if fragment
+            .source_partition
+            .intervals
+            .first()
+            .is_none_or(|interval| interval.range.start != cursor)
+        {
+            return SourcePartitionCompleteness::Partial;
+        }
+        let end = fragment
+            .source_partition
+            .intervals
+            .last()
+            .map(|interval| interval.range.end)
+            .unwrap_or(cursor);
+        if end < cursor {
+            return SourcePartitionCompleteness::Partial;
+        }
+        cursor = end;
+    }
+
+    if covered && cursor == full_text.len() {
+        SourcePartitionCompleteness::Complete
+    } else {
+        SourcePartitionCompleteness::Partial
+    }
+}
+
+fn multi_association_completeness(
+    full_text: &str,
+    global: &ValidatedGlobalPartition,
+    fragments: &[FragmentMapping],
+    clusters: &[MultiShapingClusterRecord],
+    associations: &[MultiGraphemeAssociation],
+) -> GraphemeAssociationCompleteness {
+    if full_text.is_empty() || clusters.is_empty() {
+        return GraphemeAssociationCompleteness::Unavailable;
+    }
+
+    let mut envelope_ranges = Vec::new();
+    let mut has_non_envelope_interval = false;
+    let mut has_rejected = false;
+    for fragment in fragments {
+        has_rejected |= fragment.glyph_ownership.has_rejected();
+        for interval in &fragment.source_partition.intervals {
+            match &interval.kind {
+                SourceIntervalKind::ClusterEnvelope { .. } => {
+                    envelope_ranges.push(interval.range.clone());
+                }
+                _ => has_non_envelope_interval = true,
+            }
+        }
+    }
+    if has_rejected || has_non_envelope_interval {
+        return GraphemeAssociationCompleteness::Partial;
+    }
+
+    envelope_ranges.sort_by_key(|range| (range.start, range.end));
+    let mut cursor = 0usize;
+    for range in envelope_ranges {
+        if range.start > cursor {
+            return GraphemeAssociationCompleteness::Partial;
+        }
+        if range.end > cursor {
+            cursor = range.end;
+        }
+    }
+    if cursor != full_text.len() {
+        return GraphemeAssociationCompleteness::Partial;
+    }
+
+    let associated = associations
+        .iter()
+        .map(|association| association.grapheme_id)
+        .collect::<BTreeSet<_>>();
+    if global
+        .graphemes
+        .iter()
+        .any(|grapheme| !associated.contains(&grapheme.id))
+    {
+        return GraphemeAssociationCompleteness::Partial;
+    }
+
+    GraphemeAssociationCompleteness::Complete
+}
+
+fn map_fragments(
+    input: MultiFragmentInput<'_>,
+) -> Result<MultiFragmentMapping, MappingContractError> {
+    if input.global_graphemes.text.as_ref() != input.full_text {
+        return Err(MappingContractError::InvalidGlobalGraphemePartition);
+    }
+
+    let mut ids = BTreeSet::new();
+    for fragment in input.fragments {
+        if !ids.insert(fragment.fragment_id) {
+            return Err(MappingContractError::DuplicateFragmentId);
+        }
+    }
+
+    let mut ordered = input.fragments.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|fragment| {
+        (
+            fragment.range.start,
+            fragment.range.end,
+            fragment.fragment_id,
+        )
+    });
+    let mut previous_end = None;
+    for fragment in &ordered {
+        if fragment.range.is_empty() {
+            continue;
+        }
+        if previous_end.is_some_and(|end| fragment.range.start < end) {
+            return Err(MappingContractError::OverlappingFragmentRanges);
+        }
+        previous_end = Some(
+            previous_end
+                .unwrap_or(fragment.range.start)
+                .max(fragment.range.end),
+        );
+    }
+
+    let mut fragments = Vec::with_capacity(ordered.len());
+    for fragment in ordered {
+        fragments.push(map_fragment_items(
+            fragment.fragment_id,
+            input.full_text,
+            fragment.fragment_text,
+            fragment.range.clone(),
+            Some(fragment.items),
+            &[],
+            GraphemeSupport::Available(input.global_graphemes),
+        )?);
+    }
+
+    let mut clusters = Vec::new();
+    let mut associations = Vec::new();
+    let mut ownership_records = Vec::new();
+    let mut rejected_anchors = Vec::new();
+    for fragment in &fragments {
+        let mut envelope_by_cluster = BTreeMap::new();
+        for interval in &fragment.source_partition.intervals {
+            if let SourceIntervalKind::ClusterEnvelope { cluster_id } = &interval.kind {
+                if envelope_by_cluster
+                    .insert(*cluster_id, interval.range.clone())
+                    .is_some()
+                {
+                    return Err(MappingContractError::MissingPartitionCoverage);
+                }
+            }
+        }
+        for cluster in &fragment.clusters {
+            let range = envelope_by_cluster
+                .get(&cluster.id)
+                .cloned()
+                .ok_or(MappingContractError::MissingPartitionCoverage)?;
+            clusters.push(MultiShapingClusterRecord {
+                id: ShapingClusterId {
+                    fragment: fragment.fragment_id,
+                    cluster: cluster.id,
+                },
+                item: cluster.item,
+                range,
+                direction: cluster.direction,
+                anchor: cluster.anchor,
+                glyphs: cluster.glyphs.clone(),
+            });
+        }
+        associations.extend(fragment.grapheme_associations.iter().map(|association| {
+            MultiGraphemeAssociation {
+                cluster_id: ShapingClusterId {
+                    fragment: fragment.fragment_id,
+                    cluster: association.cluster_id,
+                },
+                grapheme_id: association.grapheme_id,
+            }
+        }));
+        ownership_records.extend(fragment.glyph_ownership.records.iter().cloned());
+        rejected_anchors.extend(fragment.rejected_anchors.iter().cloned());
+    }
+
+    let mut seen_glyphs = BTreeSet::new();
+    for record in &ownership_records {
+        if !seen_glyphs.insert(record.id) {
+            return Err(MappingContractError::OwnershipInvariantViolation);
+        }
+    }
+    let glyph_ownership = GlyphOwnership {
+        records: ownership_records,
+    };
+    let valid_ownership_availability = if glyph_ownership.has_valid_owner() {
+        ValidOwnershipAvailability::Available
+    } else {
+        ValidOwnershipAvailability::Unavailable
+    };
+    let source_completeness = multi_source_completeness(input.full_text, &fragments);
+    let association_completeness = multi_association_completeness(
+        input.full_text,
+        input.global_graphemes,
+        &fragments,
+        &clusters,
+        &associations,
+    );
+
+    Ok(MultiFragmentMapping {
+        fragments,
+        clusters,
+        glyph_ownership,
+        rejected_anchors,
+        grapheme_associations: associations,
+        source_completeness,
         ownership_accounting_completeness: OwnershipAccountingCompleteness::Complete,
         valid_ownership_availability,
         association_completeness,
     })
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShapedGlyphEvidence {
+    pub(super) glyph_id: u16,
+    pub(super) local_cluster: usize,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShapedItemEvidence<'a> {
+    pub(super) item_index: u32,
+    pub(super) range: Range<usize>,
+    pub(super) glyphs: &'a [ShapedGlyphEvidence],
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShapedFragmentEvidence<'a> {
+    pub(super) range: Range<usize>,
+    pub(super) rtl: bool,
+    pub(super) items: &'a [ShapedItemEvidence<'a>],
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MappedGrapheme {
+    pub(super) id: u32,
+    pub(super) range: Range<usize>,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MappedLayoutCluster {
+    pub(super) item_index: u32,
+    pub(super) anchor: usize,
+    pub(super) range: Range<usize>,
+    pub(super) glyph_indices: Vec<u32>,
+    pub(super) grapheme_ids: Vec<u32>,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MappedLayoutFragment {
+    pub(super) range: Range<usize>,
+    pub(super) rtl: bool,
+    /// Glyph-indexed absolute UTF-8 anchors, in source item order.
+    pub(super) glyph_clusters: Vec<usize>,
+    pub(super) clusters: Vec<MappedLayoutCluster>,
+    pub(super) source_completeness: SourcePartitionCompleteness,
+    pub(super) association_completeness: GraphemeAssociationCompleteness,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MappedLayout {
+    pub(super) fragments: Vec<MappedLayoutFragment>,
+    pub(super) graphemes: Vec<MappedGrapheme>,
+    pub(super) source_completeness: SourcePartitionCompleteness,
+    pub(super) ownership_accounting_completeness: OwnershipAccountingCompleteness,
+    pub(super) valid_ownership_availability: ValidOwnershipAvailability,
+    pub(super) association_completeness: GraphemeAssociationCompleteness,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MappedLayoutFailureReason {
+    InvalidClusterAnchor,
+    MappingStructuralFailure,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MappedLayoutFailure {
+    pub(super) reason: MappedLayoutFailureReason,
+    pub(super) fragment_id: Option<FragmentId>,
+    pub(super) glyph_index: Option<u32>,
+    pub(super) source_range: Option<Range<usize>>,
+}
+
+#[cfg(feature = "shaping")]
+impl MappedLayoutFailure {
+    fn structural(fragment_id: Option<FragmentId>, source_range: Option<Range<usize>>) -> Self {
+        Self {
+            reason: MappedLayoutFailureReason::MappingStructuralFailure,
+            fragment_id,
+            glyph_index: None,
+            source_range,
+        }
+    }
+
+    fn invalid_cluster_anchor(
+        fragment_id: Option<FragmentId>,
+        glyph_index: Option<u32>,
+        source_range: Option<Range<usize>>,
+    ) -> Self {
+        Self {
+            reason: MappedLayoutFailureReason::InvalidClusterAnchor,
+            fragment_id,
+            glyph_index,
+            source_range,
+        }
+    }
+}
+
+/// Validate real rustybuzz evidence through the A2 mapping contract and project
+/// the resulting source ownership back to the layout layer.
+///
+/// This bridge deliberately does not repair or re-segment input. Any structural
+/// mismatch, rejected anchor, partial source coverage, duplicate or missing
+/// glyph ownership, or cluster anchor outside a valid UTF-8 boundary inside its
+/// fragment/item makes the whole production layout fail closed.
+///
+/// Fragments and items may split a global grapheme at valid UTF-8 boundaries
+/// (for example when Bidi visual runs separate a prepend scalar from its base).
+/// Half-open cluster overlays preserve the shared [`GraphemeId`] association
+/// without inventing an inner caret.
+#[cfg(feature = "shaping")]
+pub(super) fn validate_shaped_layout(
+    full_text: &str,
+    fragments: &[ShapedFragmentEvidence<'_>],
+) -> Result<MappedLayout, MappedLayoutFailure> {
+    let global = ValidatedGlobalPartition::from_text(full_text)
+        .map_err(|_| MappedLayoutFailure::structural(None, None))?;
+
+    for (fragment_index, fragment) in fragments.iter().enumerate() {
+        let fragment_id = FragmentId::from_index(fragment_index);
+        if fragment.range.start > fragment.range.end
+            || fragment.range.end > full_text.len()
+            || !full_text.is_char_boundary(fragment.range.start)
+            || !full_text.is_char_boundary(fragment.range.end)
+        {
+            return Err(MappedLayoutFailure::structural(fragment_id, None));
+        }
+        for item in fragment.items {
+            if item.range.start > item.range.end
+                || item.range.start < fragment.range.start
+                || item.range.end > fragment.range.end
+                || !full_text.is_char_boundary(item.range.start)
+                || !full_text.is_char_boundary(item.range.end)
+            {
+                return Err(MappedLayoutFailure::structural(
+                    fragment_id,
+                    Some(item.range.clone()),
+                ));
+            }
+        }
+    }
+
+    struct OwnedItem<'a> {
+        item_index: u32,
+        text: &'a str,
+        range: Range<usize>,
+        direction: ShapingDirection,
+        glyphs: Vec<MappingGlyphInput>,
+    }
+    struct OwnedFragment<'a> {
+        fragment_id: FragmentId,
+        text: &'a str,
+        range: Range<usize>,
+        rtl: bool,
+        items: Vec<OwnedItem<'a>>,
+    }
+
+    let mut owned_fragments = Vec::with_capacity(fragments.len());
+    for (fragment_index, fragment) in fragments.iter().enumerate() {
+        let fragment_id = FragmentId::from_index(fragment_index)
+            .ok_or_else(|| MappedLayoutFailure::structural(None, None))?;
+        let fragment_text = full_text.get(fragment.range.clone()).ok_or_else(|| {
+            MappedLayoutFailure::structural(Some(fragment_id), Some(fragment.range.clone()))
+        })?;
+        let mut owned_items = Vec::with_capacity(fragment.items.len());
+        let mut next_glyph_index = 0u32;
+        for item in fragment.items {
+            let item_text = full_text.get(item.range.clone()).ok_or_else(|| {
+                MappedLayoutFailure::structural(Some(fragment_id), Some(item.range.clone()))
+            })?;
+            let mut glyphs = Vec::with_capacity(item.glyphs.len());
+            for glyph in item.glyphs {
+                let fragment_local = item
+                    .range
+                    .start
+                    .checked_sub(fragment.range.start)
+                    .and_then(|base| base.checked_add(glyph.local_cluster))
+                    .ok_or_else(|| {
+                        MappedLayoutFailure::invalid_cluster_anchor(
+                            Some(fragment_id),
+                            Some(next_glyph_index),
+                            Some(item.range.clone()),
+                        )
+                    })?;
+                glyphs.push(MappingGlyphInput {
+                    glyph_index: next_glyph_index,
+                    glyph_id: glyph.glyph_id,
+                    local_cluster: fragment_local,
+                });
+                next_glyph_index = next_glyph_index.checked_add(1).ok_or_else(|| {
+                    MappedLayoutFailure::structural(Some(fragment_id), Some(item.range.clone()))
+                })?;
+            }
+            owned_items.push(OwnedItem {
+                item_index: item.item_index,
+                text: item_text,
+                range: item.range.clone(),
+                direction: if fragment.rtl {
+                    ShapingDirection::Rtl
+                } else {
+                    ShapingDirection::Ltr
+                },
+                glyphs,
+            });
+        }
+        owned_fragments.push(OwnedFragment {
+            fragment_id,
+            text: fragment_text,
+            range: fragment.range.clone(),
+            rtl: fragment.rtl,
+            items: owned_items,
+        });
+    }
+
+    let item_views = owned_fragments
+        .iter()
+        .map(|fragment| {
+            fragment
+                .items
+                .iter()
+                .map(|item| MappingShapingItemInput {
+                    item_index: item.item_index,
+                    text: item.text,
+                    range: item.range.clone(),
+                    direction: item.direction,
+                    glyphs: &item.glyphs,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let fragment_views = owned_fragments
+        .iter()
+        .zip(&item_views)
+        .map(|(fragment, items)| MappingFragmentInput {
+            fragment_id: fragment.fragment_id,
+            fragment_text: fragment.text,
+            range: fragment.range.clone(),
+            items,
+        })
+        .collect::<Vec<_>>();
+
+    let mapping = match map_fragments(MultiFragmentInput {
+        full_text,
+        global_graphemes: &global,
+        fragments: &fragment_views,
+    }) {
+        Ok(mapping) => mapping,
+        Err(MappingContractError::GlyphAnchorOutsideShapingItem) => {
+            let mut glyph_index = 0u32;
+            for (fragment_index, fragment) in owned_fragments.iter().enumerate() {
+                let fragment_id = FragmentId::from_index(fragment_index);
+                for item in &fragment.items {
+                    for glyph in &item.glyphs {
+                        let absolute = fragment.range.start.checked_add(glyph.local_cluster);
+                        let inside_fragment = absolute.is_some_and(|offset| {
+                            offset >= fragment.range.start && offset < fragment.range.end
+                        });
+                        let outside_item = absolute.is_none_or(|offset| {
+                            offset < item.range.start || offset >= item.range.end
+                        });
+                        if inside_fragment && outside_item {
+                            return Err(MappedLayoutFailure::invalid_cluster_anchor(
+                                fragment_id,
+                                Some(glyph_index),
+                                Some(item.range.clone()),
+                            ));
+                        }
+                        glyph_index = glyph_index.saturating_add(1);
+                    }
+                }
+            }
+            return Err(MappedLayoutFailure::invalid_cluster_anchor(
+                None, None, None,
+            ));
+        }
+        Err(_) => {
+            return Err(MappedLayoutFailure::structural(
+                None,
+                Some(0..full_text.len()),
+            ));
+        }
+    };
+
+    if mapping.source_completeness != SourcePartitionCompleteness::Complete
+        || mapping.ownership_accounting_completeness != OwnershipAccountingCompleteness::Complete
+    {
+        return Err(MappedLayoutFailure::structural(
+            None,
+            Some(0..full_text.len()),
+        ));
+    }
+
+    let fragment_range = |fragment_id: FragmentId| {
+        usize::try_from(fragment_id.index())
+            .ok()
+            .and_then(|index| owned_fragments.get(index))
+            .map(|fragment| fragment.range.clone())
+    };
+    if let Some(rejected) = mapping.rejected_anchors.first() {
+        let item_range = mapping
+            .fragments
+            .iter()
+            .find(|fragment| fragment.fragment_id == rejected.id.fragment)
+            .and_then(|fragment| fragment.items.iter().find(|item| item.id == rejected.item))
+            .map(|item| item.range.clone());
+        return Err(MappedLayoutFailure::invalid_cluster_anchor(
+            Some(rejected.id.fragment),
+            Some(rejected.id.glyph_index),
+            item_range.or_else(|| fragment_range(rejected.id.fragment)),
+        ));
+    }
+    if let Some(rejected) = mapping.glyph_ownership.rejected_ids().into_iter().next() {
+        return Err(MappedLayoutFailure::invalid_cluster_anchor(
+            Some(rejected.fragment),
+            Some(rejected.glyph_index),
+            fragment_range(rejected.fragment),
+        ));
+    }
+
+    let projected = (|| -> Option<MappedLayout> {
+        let mut associations_by_cluster: BTreeMap<ShapingClusterId, Vec<u32>> = BTreeMap::new();
+        for association in &mapping.grapheme_associations {
+            associations_by_cluster
+                .entry(association.cluster_id)
+                .or_default()
+                .push(association.grapheme_id.0);
+        }
+
+        let mut projected_fragments = Vec::with_capacity(fragments.len());
+        for fragment in &owned_fragments {
+            let fragment_mapping = mapping
+                .fragments
+                .iter()
+                .find(|mapped| mapped.fragment_id == fragment.fragment_id)?;
+            let glyph_count = fragment
+                .items
+                .iter()
+                .try_fold(0usize, |count, item| count.checked_add(item.glyphs.len()))?;
+            let mut ownership_by_index = vec![None; glyph_count];
+            for record in &fragment_mapping.glyph_ownership.records {
+                if record.id.fragment != fragment.fragment_id {
+                    return None;
+                }
+                let slot = ownership_by_index.get_mut(record.id.glyph_index as usize)?;
+                if slot.replace(record).is_some() {
+                    return None;
+                }
+            }
+            if ownership_by_index.iter().any(Option::is_none) {
+                return None;
+            }
+            let mut glyph_clusters = vec![None; glyph_count];
+            let mut clusters = Vec::new();
+            let mut cluster_anchors = BTreeMap::new();
+            for cluster in mapping
+                .clusters
+                .iter()
+                .filter(|cluster| cluster.id.fragment == fragment.fragment_id)
+            {
+                if cluster.anchor < fragment.range.start
+                    || cluster.anchor >= fragment.range.end
+                    || cluster.range.start != cluster.anchor
+                    || cluster.range.end > fragment.range.end
+                    || cluster.range.start >= cluster.range.end
+                {
+                    return None;
+                }
+                if cluster_anchors
+                    .insert(cluster.id.cluster, cluster.anchor)
+                    .is_some()
+                {
+                    return None;
+                }
+                for glyph in &cluster.glyphs {
+                    if glyph.fragment != fragment.fragment_id {
+                        return None;
+                    }
+                    let record = (*ownership_by_index.get(glyph.glyph_index as usize)?)?;
+                    if record.item != cluster.item
+                        || !matches!(
+                            record.result,
+                            GlyphOwnershipResult::ValidOwned { cluster_id }
+                                if cluster_id == cluster.id.cluster
+                        )
+                    {
+                        return None;
+                    }
+                }
+                let grapheme_ids = associations_by_cluster
+                    .get(&cluster.id)
+                    .cloned()
+                    .unwrap_or_default();
+                if grapheme_ids.is_empty() {
+                    return None;
+                }
+                clusters.push(MappedLayoutCluster {
+                    item_index: cluster.item.item_index,
+                    anchor: cluster.anchor,
+                    range: cluster.range.clone(),
+                    glyph_indices: cluster
+                        .glyphs
+                        .iter()
+                        .map(|glyph| glyph.glyph_index)
+                        .collect(),
+                    grapheme_ids,
+                });
+            }
+            for record in ownership_by_index.into_iter().flatten() {
+                let GlyphOwnershipResult::ValidOwned { cluster_id } = record.result else {
+                    return None;
+                };
+                let anchor = *cluster_anchors.get(&cluster_id)?;
+                let slot = glyph_clusters.get_mut(record.id.glyph_index as usize)?;
+                if slot.replace(anchor).is_some() {
+                    return None;
+                }
+            }
+            let glyph_clusters = glyph_clusters.into_iter().collect::<Option<Vec<_>>>()?;
+            projected_fragments.push(MappedLayoutFragment {
+                range: fragment.range.clone(),
+                rtl: fragment.rtl,
+                glyph_clusters,
+                clusters,
+                source_completeness: fragment_mapping.source_completeness,
+                association_completeness: fragment_mapping.association_completeness,
+            });
+        }
+
+        Some(MappedLayout {
+            fragments: projected_fragments,
+            graphemes: global
+                .graphemes
+                .iter()
+                .map(|grapheme| MappedGrapheme {
+                    id: grapheme.id.0,
+                    range: grapheme.range.clone(),
+                })
+                .collect(),
+            source_completeness: mapping.source_completeness,
+            ownership_accounting_completeness: mapping.ownership_accounting_completeness,
+            valid_ownership_availability: mapping.valid_ownership_availability,
+            association_completeness: mapping.association_completeness,
+        })
+    })();
+
+    projected.ok_or_else(|| MappedLayoutFailure::structural(None, Some(0..full_text.len())))
 }
 
 #[cfg(test)]
@@ -857,6 +1900,59 @@ mod tests {
             mapping.source_completeness,
             SourcePartitionCompleteness::Complete
         );
+    }
+
+    fn shaping_item<'a>(
+        full_text: &'a str,
+        item_index: u32,
+        range: Range<usize>,
+        direction: ShapingDirection,
+        glyphs: &'a [MappingGlyphInput],
+    ) -> MappingShapingItemInput<'a> {
+        MappingShapingItemInput {
+            item_index,
+            text: full_text
+                .get(range.clone())
+                .expect("test shaping item range must be a valid UTF-8 slice"),
+            range,
+            direction,
+            glyphs,
+        }
+    }
+
+    fn mapping_fragment<'a>(
+        full_text: &'a str,
+        fragment_id: u32,
+        range: Range<usize>,
+        items: &'a [MappingShapingItemInput<'a>],
+    ) -> MappingFragmentInput<'a> {
+        MappingFragmentInput {
+            fragment_id: FragmentId(fragment_id),
+            fragment_text: full_text
+                .get(range.clone())
+                .expect("test fragment range must be a valid UTF-8 slice"),
+            range,
+            items,
+        }
+    }
+
+    fn map_multi<'a>(
+        full_text: &'a str,
+        global_graphemes: &'a ValidatedGlobalPartition,
+        fragments: &'a [MappingFragmentInput<'a>],
+    ) -> Result<MultiFragmentMapping, MappingContractError> {
+        map_fragments(MultiFragmentInput {
+            full_text,
+            global_graphemes,
+            fragments,
+        })
+    }
+
+    fn global_cluster(fragment: u32, cluster: u32) -> ShapingClusterId {
+        ShapingClusterId {
+            fragment: FragmentId(fragment),
+            cluster: ClusterId(cluster),
+        }
     }
 
     #[test]
@@ -1217,6 +2313,7 @@ mod tests {
         let glyphs = [glyph(0, 0)];
 
         assert_ne!(partition_source.as_ptr(), actual_text.as_ptr());
+        assert_ne!(p.text.as_ptr(), actual_text.as_ptr());
         assert_eq!(p.text.as_ref(), actual_text.as_str());
         let mapping = map(&actual_text, 0..3, &glyphs, &p).unwrap();
         assert_eq!(mapping.clusters[0].id, ClusterId(0));
@@ -1847,6 +2944,10 @@ mod tests {
         let glyphs = [glyph(0, 0)];
         let mapping = map(text, 0..1, &glyphs, &p).unwrap();
         assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Partial
+        );
+        assert_eq!(
             mapping.ownership_accounting_completeness,
             OwnershipAccountingCompleteness::Complete
         );
@@ -1856,6 +2957,16 @@ mod tests {
         );
         assert_eq!(
             mapping.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+
+        let full_mapping = map(text, 0..3, &glyphs, &p).unwrap();
+        assert_eq!(
+            full_mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            full_mapping.association_completeness,
             GraphemeAssociationCompleteness::Complete
         );
 
@@ -1874,6 +2985,1311 @@ mod tests {
         assert_eq!(
             prefix_mapping.association_completeness,
             GraphemeAssociationCompleteness::Partial
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_empty_text_and_empty_fragment() {
+        let text = "";
+        let p = partition(text);
+        let items = [];
+        let fragments = [mapping_fragment(text, 1, 0..0, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(mapping.fragments.len(), 1);
+        assert_eq!(mapping.fragments[0].fragment_id, FragmentId(1));
+        assert!(mapping.fragments[0].source_partition.intervals.is_empty());
+        assert!(mapping.fragments[0].items.is_empty());
+        assert!(mapping.clusters.is_empty());
+        assert!(mapping.glyph_ownership.records.is_empty());
+        assert!(mapping.grapheme_associations.is_empty());
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Unavailable
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Unavailable
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_empty_fragment_coexists_with_nonempty_text() {
+        let text = "abc";
+        let p = partition(text);
+        let glyphs = [glyph(0, 0)];
+        let items = [shaping_item(text, 0, 0..3, ShapingDirection::Ltr, &glyphs)];
+        let empty_items = [];
+        let fragments = [
+            mapping_fragment(text, 1, 1..1, &empty_items),
+            mapping_fragment(text, 2, 0..3, &items),
+        ];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(mapping.fragments.len(), 2);
+        assert_eq!(mapping.fragments[0].fragment_id, FragmentId(2));
+        assert_eq!(mapping.fragments[1].fragment_id, FragmentId(1));
+        assert_eq!(mapping.fragments[0].clusters.len(), 1);
+        assert!(mapping.fragments[1].items.is_empty());
+        assert!(mapping.fragments[1].source_partition.intervals.is_empty());
+        assert!(mapping.fragments[1].glyph_ownership.records.is_empty());
+        assert_eq!(
+            mapping.fragments[0].source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.fragments[1].source_completeness,
+            SourcePartitionCompleteness::Partial
+        );
+        assert_eq!(
+            mapping.fragments[1].association_completeness,
+            GraphemeAssociationCompleteness::Unavailable
+        );
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_single_fragment_preserves_a1_contract() {
+        let text = "abc";
+        let p = partition(text);
+        let glyphs = [glyph(0, 2)];
+        let items = [shaping_item(text, 0, 0..3, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 7, 0..3, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(fragment.fragment_id, FragmentId(7));
+        assert_eq!(fragment.items.len(), 1);
+        assert_eq!(
+            fragment.items[0].id,
+            ShapingItemId {
+                fragment: FragmentId(7),
+                item_index: 0,
+            }
+        );
+        assert_eq!(fragment.items[0].range, 0..3);
+        assert_eq!(fragment.items[0].direction, Some(ShapingDirection::Ltr));
+        assert_eq!(fragment.clusters.len(), 1);
+        assert_eq!(fragment.clusters[0].id, ClusterId(0));
+        assert_eq!(fragment.clusters[0].anchor, 2);
+        assert_eq!(
+            fragment.grapheme_associations,
+            vec![GraphemeAssociation {
+                cluster_id: ClusterId(0),
+                grapheme_id: p.graphemes[2].id,
+            }]
+        );
+        assert_eq!(
+            fragment.source_partition.intervals,
+            vec![unanchored_interval(0..2), cluster_interval(2..3, 0)]
+        );
+
+        assert_eq!(mapping.clusters.len(), 1);
+        assert_eq!(mapping.clusters[0].id, global_cluster(7, 0));
+        assert_eq!(mapping.clusters[0].range, 2..3);
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![MultiGraphemeAssociation {
+                cluster_id: global_cluster(7, 0),
+                grapheme_id: p.graphemes[2].id,
+            }]
+        );
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_fragments_share_one_global_grapheme() {
+        let text = "e\u{0301}x";
+        let p = partition(text);
+        assert_eq!(p.graphemes.len(), 2);
+        assert_eq!(p.graphemes[0].range, 0..3);
+        assert_eq!(p.graphemes[1].range, 3..4);
+
+        let first_glyphs = [glyph(0, 0)];
+        let first_items = [shaping_item(
+            text,
+            0,
+            0..1,
+            ShapingDirection::Ltr,
+            &first_glyphs,
+        )];
+        let second_glyphs = [glyph(0, 0)];
+        let second_items = [shaping_item(
+            text,
+            0,
+            1..4,
+            ShapingDirection::Ltr,
+            &second_glyphs,
+        )];
+        let fragments = [
+            mapping_fragment(text, 10, 0..1, &first_items),
+            mapping_fragment(text, 11, 1..4, &second_items),
+        ];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(mapping.fragments[0].clusters[0].id, ClusterId(0));
+        assert_eq!(mapping.fragments[1].clusters[0].id, ClusterId(0));
+        assert_eq!(mapping.clusters.len(), 2);
+        assert_eq!(mapping.clusters[0].id, global_cluster(10, 0));
+        assert_eq!(mapping.clusters[1].id, global_cluster(11, 0));
+        assert_ne!(mapping.clusters[0].id, mapping.clusters[1].id);
+
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(10, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(11, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(11, 0),
+                    grapheme_id: p.graphemes[1].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping
+                .glyph_ownership
+                .records
+                .iter()
+                .map(GlyphOwnershipRecord::global_cluster_id)
+                .collect::<Vec<_>>(),
+            vec![Some(global_cluster(10, 0)), Some(global_cluster(11, 0)),]
+        );
+        assert_eq!(
+            mapping.fragments[0].association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+        assert_eq!(
+            mapping.fragments[1].association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_fragment_split_mid_utf8_is_rejected() {
+        let text = "é";
+        let p = partition(text);
+        let items = [];
+        let fragments = [MappingFragmentInput {
+            fragment_id: FragmentId(1),
+            fragment_text: "",
+            range: 0..1,
+            items: &items,
+        }];
+        assert_eq!(
+            map_multi(text, &p, &fragments),
+            Err(MappingContractError::InvalidFragmentRange)
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_rejects_duplicate_ids_and_overlapping_ranges() {
+        let text = "abc";
+        let p = partition(text);
+        let items = [];
+        let duplicate = [
+            mapping_fragment(text, 1, 0..1, &items),
+            mapping_fragment(text, 1, 1..2, &items),
+        ];
+        assert_eq!(
+            map_multi(text, &p, &duplicate),
+            Err(MappingContractError::DuplicateFragmentId)
+        );
+
+        let overlapping = [
+            mapping_fragment(text, 2, 0..2, &items),
+            mapping_fragment(text, 3, 1..3, &items),
+        ];
+        assert_eq!(
+            map_multi(text, &p, &overlapping),
+            Err(MappingContractError::OverlappingFragmentRanges)
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_shaping_items_are_validated_as_an_exact_partition() {
+        let text = "abcd";
+        let p = partition(text);
+
+        let partial_glyphs = [];
+        let partial_items = [shaping_item(
+            text,
+            0,
+            0..1,
+            ShapingDirection::Ltr,
+            &partial_glyphs,
+        )];
+        let partial = [mapping_fragment(text, 1, 0..2, &partial_items)];
+        assert_eq!(
+            map_multi(text, &p, &partial),
+            Err(MappingContractError::MissingShapingItemCoverage)
+        );
+
+        let overlapping_items = [
+            shaping_item(text, 0, 0..2, ShapingDirection::Ltr, &partial_glyphs),
+            shaping_item(text, 1, 1..2, ShapingDirection::Ltr, &partial_glyphs),
+        ];
+        let overlapping = [mapping_fragment(text, 2, 0..2, &overlapping_items)];
+        assert_eq!(
+            map_multi(text, &p, &overlapping),
+            Err(MappingContractError::NonContiguousShapingItems)
+        );
+
+        let outside_items = [shaping_item(
+            text,
+            0,
+            0..3,
+            ShapingDirection::Ltr,
+            &partial_glyphs,
+        )];
+        let outside = [mapping_fragment(text, 3, 0..2, &outside_items)];
+        assert_eq!(
+            map_multi(text, &p, &outside),
+            Err(MappingContractError::ShapingItemOutsideFragment)
+        );
+
+        let duplicate_items = [
+            shaping_item(text, 1, 0..1, ShapingDirection::Ltr, &partial_glyphs),
+            shaping_item(text, 1, 1..2, ShapingDirection::Ltr, &partial_glyphs),
+        ];
+        let duplicate = [mapping_fragment(text, 4, 0..2, &duplicate_items)];
+        assert_eq!(
+            map_multi(text, &p, &duplicate),
+            Err(MappingContractError::DuplicateShapingItemId)
+        );
+
+        let empty_items = [shaping_item(
+            text,
+            0,
+            0..0,
+            ShapingDirection::Ltr,
+            &partial_glyphs,
+        )];
+        let empty_item = [mapping_fragment(text, 5, 0..1, &empty_items)];
+        assert_eq!(
+            map_multi(text, &p, &empty_item),
+            Err(MappingContractError::EmptyShapingItem)
+        );
+
+        let empty_fragment_items = [shaping_item(
+            text,
+            0,
+            0..1,
+            ShapingDirection::Ltr,
+            &partial_glyphs,
+        )];
+        let empty_fragment = [mapping_fragment(text, 6, 0..0, &empty_fragment_items)];
+        assert_eq!(
+            map_multi(text, &p, &empty_fragment),
+            Err(MappingContractError::EmptyFragmentWithShapingItems)
+        );
+
+        let mismatch_items = [MappingShapingItemInput {
+            item_index: 0,
+            text: "x",
+            range: 0..1,
+            direction: ShapingDirection::Ltr,
+            glyphs: &partial_glyphs,
+        }];
+        let mismatch = [mapping_fragment(text, 7, 0..1, &mismatch_items)];
+        assert_eq!(
+            map_multi(text, &p, &mismatch),
+            Err(MappingContractError::ShapingItemTextMismatch)
+        );
+
+        let non_utf8_text = "é";
+        let non_utf8_partition = partition(non_utf8_text);
+        let non_utf8_items = [MappingShapingItemInput {
+            item_index: 0,
+            text: "",
+            range: 0..1,
+            direction: ShapingDirection::Ltr,
+            glyphs: &partial_glyphs,
+        }];
+        let non_utf8 = [mapping_fragment(non_utf8_text, 8, 0..2, &non_utf8_items)];
+        assert_eq!(
+            map_multi(non_utf8_text, &non_utf8_partition, &non_utf8),
+            Err(MappingContractError::InvalidShapingItemRange)
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_items_get_canonical_source_order_and_identity() {
+        let text = "abcd";
+        let p = partition(text);
+        let second_glyphs = [glyph(1, 2)];
+        let first_glyphs = [glyph(0, 0)];
+        let items = [
+            shaping_item(text, 5, 2..4, ShapingDirection::Ltr, &second_glyphs),
+            shaping_item(text, 2, 0..2, ShapingDirection::Ltr, &first_glyphs),
+        ];
+        let fragments = [mapping_fragment(text, 20, 0..4, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(
+            fragment
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![
+                ShapingItemId {
+                    fragment: FragmentId(20),
+                    item_index: 2,
+                },
+                ShapingItemId {
+                    fragment: FragmentId(20),
+                    item_index: 5,
+                },
+            ]
+        );
+        assert_eq!(
+            fragment
+                .clusters
+                .iter()
+                .map(|cluster| (cluster.id, cluster.item, cluster.anchor))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    ClusterId(0),
+                    ShapingItemId {
+                        fragment: FragmentId(20),
+                        item_index: 2,
+                    },
+                    0,
+                ),
+                (
+                    ClusterId(1),
+                    ShapingItemId {
+                        fragment: FragmentId(20),
+                        item_index: 5,
+                    },
+                    2,
+                ),
+            ]
+        );
+        assert_eq!(
+            fragment.source_partition.intervals,
+            vec![cluster_interval(0..2, 0), cluster_interval(2..4, 1)]
+        );
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_glyph_anchor_must_belong_to_its_shaping_item() {
+        let text = "abc";
+        let p = partition(text);
+        let first_glyphs = [glyph(0, 1)];
+        let second_glyphs = [glyph(1, 1)];
+        let items = [
+            shaping_item(text, 0, 0..1, ShapingDirection::Ltr, &first_glyphs),
+            shaping_item(text, 1, 1..3, ShapingDirection::Ltr, &second_glyphs),
+        ];
+        let fragments = [mapping_fragment(text, 3, 0..3, &items)];
+        assert_eq!(
+            map_multi(text, &p, &fragments),
+            Err(MappingContractError::GlyphAnchorOutsideShapingItem)
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_cross_item_continuation_anchor_is_structural_error() {
+        let text = "aé";
+        let p = partition(text);
+        let first_glyphs = [glyph(0, 2)];
+        let second_glyphs = [glyph(1, 0)];
+        let items = [
+            shaping_item(text, 0, 0..1, ShapingDirection::Ltr, &first_glyphs),
+            shaping_item(text, 1, 1..3, ShapingDirection::Ltr, &second_glyphs),
+        ];
+        let fragments = [mapping_fragment(text, 3, 0..3, &items)];
+        assert_eq!(
+            map_multi(text, &p, &fragments),
+            Err(MappingContractError::GlyphAnchorOutsideShapingItem),
+            "跨 item 的 anchor 必须优先报告结构错误，不能降级为可恢复的 UTF-8 拒绝"
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_duplicate_and_missing_glyph_identities_fail_closed() {
+        let text = "ab";
+        let p = partition(text);
+        let first_glyphs = [glyph(0, 0)];
+        let duplicate_glyphs = [glyph(0, 1)];
+        let duplicate_items = [
+            shaping_item(text, 0, 0..1, ShapingDirection::Ltr, &first_glyphs),
+            shaping_item(text, 1, 1..2, ShapingDirection::Ltr, &duplicate_glyphs),
+        ];
+        let duplicate = [mapping_fragment(text, 1, 0..2, &duplicate_items)];
+        assert_eq!(
+            map_multi(text, &p, &duplicate),
+            Err(MappingContractError::DuplicateGlyphEvidenceId)
+        );
+
+        let missing_glyphs = [glyph(0, 0), glyph(2, 1)];
+        let missing_items = [shaping_item(
+            text,
+            0,
+            0..2,
+            ShapingDirection::Ltr,
+            &missing_glyphs,
+        )];
+        let missing = [mapping_fragment(text, 2, 0..2, &missing_items)];
+        assert_eq!(
+            map_multi(text, &p, &missing),
+            Err(MappingContractError::GlyphIndexOutOfRange)
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_no_anchor_item_coexists_with_valid_item() {
+        let text = "ab";
+        let p = partition(text);
+        let no_glyphs = [];
+        let valid_glyphs = [glyph(0, 1)];
+        let items = [
+            shaping_item(text, 0, 0..1, ShapingDirection::Ltr, &no_glyphs),
+            shaping_item(text, 1, 1..2, ShapingDirection::Ltr, &valid_glyphs),
+        ];
+        let fragments = [mapping_fragment(text, 4, 0..2, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(fragment.source_partition.intervals.len(), 2);
+        assert_eq!(
+            fragment.source_partition.intervals[0],
+            no_anchor_interval(0..1, NoAnchorOutputReason::NoGlyphOutput, vec![])
+        );
+        assert_eq!(
+            fragment.source_partition.intervals[1],
+            cluster_interval(1..2, 0)
+        );
+        assert_eq!(fragment.items[0].cluster_ids, vec![]);
+        assert!(fragment.items[0].rejected_glyphs.is_empty());
+        assert_eq!(fragment.items[1].cluster_ids, vec![ClusterId(0)]);
+        assert_eq!(fragment.grapheme_associations.len(), 1);
+        assert_eq!(
+            fragment.grapheme_associations[0].grapheme_id,
+            p.graphemes[1].id
+        );
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_rtl_preserves_visual_glyphs_and_logical_clusters() {
+        let text = "אב";
+        let p = partition(text);
+        assert_eq!(p.graphemes.len(), 2);
+        assert_eq!(p.graphemes[0].range, 0..2);
+        assert_eq!(p.graphemes[1].range, 2..4);
+
+        // Visual glyph order is compared against descending logical anchors:
+        // cluster construction must not assume anchors are monotonic in input order.
+        let glyphs = [glyph(0, 2), glyph(1, 0)];
+        let items = [shaping_item(text, 0, 0..4, ShapingDirection::Rtl, &glyphs)];
+        let fragments = [mapping_fragment(text, 30, 0..4, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(fragment.items[0].direction, Some(ShapingDirection::Rtl));
+        assert_eq!(fragment.clusters.len(), 2);
+        assert_eq!(
+            fragment
+                .clusters
+                .iter()
+                .map(|cluster| (cluster.id, cluster.anchor, cluster.glyphs.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    ClusterId(0),
+                    0,
+                    vec![GlyphEvidenceId {
+                        fragment: FragmentId(30),
+                        glyph_index: 1,
+                    }],
+                ),
+                (
+                    ClusterId(1),
+                    2,
+                    vec![GlyphEvidenceId {
+                        fragment: FragmentId(30),
+                        glyph_index: 0,
+                    }],
+                ),
+            ]
+        );
+        assert!(fragment
+            .clusters
+            .iter()
+            .all(|cluster| cluster.direction == Some(ShapingDirection::Rtl)));
+        assert_eq!(
+            fragment.source_partition.intervals,
+            vec![cluster_interval(0..2, 0), cluster_interval(2..4, 1)]
+        );
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(30, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(30, 1),
+                    grapheme_id: p.graphemes[1].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_cluster_associates_exact_many_graphemes_and_glyphs() {
+        let text = "fi";
+        let p = partition(text);
+        assert_eq!(p.graphemes.len(), 2);
+        let glyphs = [glyph(0, 0), glyph(1, 0)];
+        let items = [shaping_item(text, 0, 0..2, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 40, 0..2, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(fragment.clusters.len(), 1);
+        assert_eq!(fragment.clusters[0].anchor, 0);
+        assert_eq!(
+            fragment.clusters[0].glyphs,
+            vec![
+                GlyphEvidenceId {
+                    fragment: FragmentId(40),
+                    glyph_index: 0,
+                },
+                GlyphEvidenceId {
+                    fragment: FragmentId(40),
+                    glyph_index: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            fragment.source_partition.intervals,
+            vec![cluster_interval(0..2, 0)]
+        );
+        assert_eq!(
+            fragment.grapheme_associations,
+            vec![
+                GraphemeAssociation {
+                    cluster_id: ClusterId(0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                GraphemeAssociation {
+                    cluster_id: ClusterId(0),
+                    grapheme_id: p.graphemes[1].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(40, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(40, 0),
+                    grapheme_id: p.graphemes[1].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_ligature_maps_many_graphemes_to_one_glyph() {
+        let text = "fi";
+        let p = partition(text);
+        assert_eq!(p.graphemes.len(), 2);
+        let glyphs = [MappingGlyphInput {
+            glyph_index: 0,
+            glyph_id: 0x1234,
+            local_cluster: 0,
+        }];
+        let items = [shaping_item(text, 0, 0..2, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 41, 0..2, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(fragment.clusters.len(), 1);
+        assert_eq!(
+            fragment.clusters[0].glyphs,
+            vec![GlyphEvidenceId {
+                fragment: FragmentId(41),
+                glyph_index: 0,
+            }]
+        );
+        assert_eq!(
+            fragment.source_partition.intervals,
+            vec![cluster_interval(0..2, 0)]
+        );
+        assert_eq!(
+            fragment.grapheme_associations,
+            vec![
+                GraphemeAssociation {
+                    cluster_id: ClusterId(0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                GraphemeAssociation {
+                    cluster_id: ClusterId(0),
+                    grapheme_id: p.graphemes[1].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(41, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(41, 0),
+                    grapheme_id: p.graphemes[1].id,
+                },
+            ]
+        );
+        assert_eq!(mapping.glyph_ownership.records.len(), 1);
+        assert_eq!(mapping.glyph_ownership.records[0].glyph_id, 0x1234);
+        assert_eq!(
+            mapping.glyph_ownership.records[0].global_cluster_id(),
+            Some(global_cluster(41, 0))
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_large_ascii_text_keeps_exact_cluster_order() {
+        const COUNT: usize = 512;
+        let text = "a".repeat(COUNT);
+        let p = partition(&text);
+        assert_eq!(p.graphemes.len(), COUNT);
+        let glyphs = (0..COUNT)
+            .map(|index| glyph(index as u32, index))
+            .collect::<Vec<_>>();
+        let items = [shaping_item(
+            &text,
+            0,
+            0..COUNT,
+            ShapingDirection::Ltr,
+            &glyphs,
+        )];
+        let fragments = [mapping_fragment(&text, 99, 0..COUNT, &items)];
+        let mapping = map_multi(&text, &p, &fragments).unwrap();
+
+        assert_eq!(mapping.clusters.len(), COUNT);
+        assert_eq!(mapping.glyph_ownership.records.len(), COUNT);
+        assert_eq!(mapping.grapheme_associations.len(), COUNT);
+        assert!(mapping
+            .grapheme_associations
+            .iter()
+            .enumerate()
+            .all(|(index, association)| {
+                association.cluster_id == global_cluster(99, index as u32)
+                    && association.grapheme_id == p.graphemes[index].id
+            }));
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_one_grapheme_can_have_multiple_clusters() {
+        let text = "e\u{0301}";
+        let p = partition(text);
+        assert_eq!(p.graphemes.len(), 1);
+        assert_eq!(p.graphemes[0].range, 0..3);
+        let glyphs = [glyph(0, 0), glyph(1, 1)];
+        let items = [shaping_item(text, 0, 0..3, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 45, 0..3, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(fragment.clusters.len(), 2);
+        assert_eq!(
+            fragment.source_partition.intervals,
+            vec![cluster_interval(0..1, 0), cluster_interval(1..3, 1)]
+        );
+        assert_eq!(
+            fragment.grapheme_associations,
+            vec![
+                GraphemeAssociation {
+                    cluster_id: ClusterId(0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                GraphemeAssociation {
+                    cluster_id: ClusterId(1),
+                    grapheme_id: p.graphemes[0].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(45, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(45, 1),
+                    grapheme_id: p.graphemes[0].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_glyph_zero_is_owned_evidence_not_coverage() {
+        let text = "a";
+        let p = partition(text);
+        let glyphs = [MappingGlyphInput {
+            glyph_index: 0,
+            glyph_id: 0,
+            local_cluster: 0,
+        }];
+        let items = [shaping_item(text, 0, 0..1, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 46, 0..1, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(mapping.glyph_ownership.records.len(), 1);
+        assert_eq!(mapping.glyph_ownership.records[0].glyph_id, 0);
+        assert!(matches!(
+            mapping.glyph_ownership.records[0].result,
+            GlyphOwnershipResult::ValidOwned {
+                cluster_id: ClusterId(0)
+            }
+        ));
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![MultiGraphemeAssociation {
+                cluster_id: global_cluster(46, 0),
+                grapheme_id: p.graphemes[0].id,
+            }]
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_combining_marks_and_zwnj_keep_global_grapheme_ranges() {
+        let text = "e\u{0301}a\u{200C}b";
+        let p = partition(text);
+        assert_eq!(
+            p.graphemes
+                .iter()
+                .map(|grapheme| grapheme.range.clone())
+                .collect::<Vec<_>>(),
+            vec![0..3, 3..7, 7..8]
+        );
+        let glyphs = [glyph(0, 0), glyph(1, 3)];
+        let items = [shaping_item(text, 0, 0..8, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 50, 0..8, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(
+            mapping.fragments[0].source_partition.intervals,
+            vec![cluster_interval(0..3, 0), cluster_interval(3..8, 1)]
+        );
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(50, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(50, 1),
+                    grapheme_id: p.graphemes[1].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(50, 1),
+                    grapheme_id: p.graphemes[2].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_fragment_cutting_grapheme_is_partial_without_other_half() {
+        let text = "e\u{0301}x";
+        let p = partition(text);
+        let glyphs = [glyph(0, 0)];
+        let items = [shaping_item(text, 0, 0..1, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 60, 0..1, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Partial
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_rejected_glyph_does_not_create_association() {
+        let text = "éx";
+        let p = partition(text);
+        assert_eq!(p.graphemes[0].range, 0..2);
+        assert_eq!(p.graphemes[1].range, 2..3);
+        let glyphs = [glyph(0, 2), glyph(1, 1)];
+        let items = [shaping_item(text, 0, 0..3, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 70, 0..3, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        let fragment = &mapping.fragments[0];
+        assert_eq!(fragment.clusters.len(), 1);
+        assert_eq!(fragment.clusters[0].anchor, 2);
+        assert_eq!(fragment.clusters[0].glyphs.len(), 1);
+        assert_eq!(fragment.clusters[0].glyphs[0].glyph_index, 0);
+        assert_eq!(fragment.rejected_anchors.len(), 1);
+        assert_eq!(fragment.rejected_anchors[0].id.glyph_index, 1);
+        assert_eq!(
+            fragment.rejected_anchors[0].reason,
+            RejectedAnchorReason::NonUtf8Boundary
+        );
+        assert_eq!(
+            fragment.grapheme_associations,
+            vec![GraphemeAssociation {
+                cluster_id: ClusterId(0),
+                grapheme_id: p.graphemes[1].id,
+            }]
+        );
+        assert_eq!(
+            mapping.glyph_ownership.rejected_ids(),
+            vec![GlyphEvidenceId {
+                fragment: FragmentId(70),
+                glyph_index: 1,
+            }]
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_all_anchors_invalid_keeps_rejected_ledger_without_associations() {
+        let text = "abc";
+        let p = partition(text);
+        let glyphs = [glyph(0, 3), glyph(1, 4)];
+        let items = [shaping_item(text, 0, 0..3, ShapingDirection::Ltr, &glyphs)];
+        let fragments = [mapping_fragment(text, 80, 0..3, &items)];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(mapping.fragments[0].clusters.len(), 0);
+        assert_eq!(
+            mapping.fragments[0].source_partition.intervals,
+            vec![no_anchor_interval(
+                0..3,
+                NoAnchorOutputReason::AllAnchorsInvalid,
+                vec![
+                    GlyphEvidenceId {
+                        fragment: FragmentId(80),
+                        glyph_index: 0,
+                    },
+                    GlyphEvidenceId {
+                        fragment: FragmentId(80),
+                        glyph_index: 1,
+                    },
+                ],
+            )]
+        );
+        assert_eq!(
+            mapping.glyph_ownership.rejected_ids(),
+            vec![
+                GlyphEvidenceId {
+                    fragment: FragmentId(80),
+                    glyph_index: 0,
+                },
+                GlyphEvidenceId {
+                    fragment: FragmentId(80),
+                    glyph_index: 1,
+                },
+            ]
+        );
+        assert_eq!(mapping.rejected_anchors.len(), 2);
+        assert!(mapping
+            .glyph_ownership
+            .records
+            .iter()
+            .all(|record| { matches!(record.result, GlyphOwnershipResult::Rejected { .. }) }));
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.valid_ownership_availability,
+            ValidOwnershipAvailability::Unavailable
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Unavailable
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_fragment_order_is_deterministic_and_source_canonical() {
+        let text = "abcd";
+        let p = partition(text);
+        let late_glyphs = [glyph(0, 0)];
+        let late_items = [shaping_item(
+            text,
+            0,
+            2..4,
+            ShapingDirection::Ltr,
+            &late_glyphs,
+        )];
+        let early_glyphs = [glyph(0, 0)];
+        let early_items = [shaping_item(
+            text,
+            0,
+            0..2,
+            ShapingDirection::Ltr,
+            &early_glyphs,
+        )];
+        let fragments = [
+            mapping_fragment(text, 9, 2..4, &late_items),
+            mapping_fragment(text, 3, 0..2, &early_items),
+        ];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(
+            mapping
+                .fragments
+                .iter()
+                .map(|fragment| fragment.fragment_id)
+                .collect::<Vec<_>>(),
+            vec![FragmentId(3), FragmentId(9)]
+        );
+        assert_eq!(
+            mapping
+                .clusters
+                .iter()
+                .map(|cluster| cluster.id)
+                .collect::<Vec<_>>(),
+            vec![global_cluster(3, 0), global_cluster(9, 0)]
+        );
+        assert_eq!(
+            mapping.grapheme_associations,
+            vec![
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(3, 0),
+                    grapheme_id: p.graphemes[0].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(3, 0),
+                    grapheme_id: p.graphemes[1].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(9, 0),
+                    grapheme_id: p.graphemes[2].id,
+                },
+                MultiGraphemeAssociation {
+                    cluster_id: global_cluster(9, 0),
+                    grapheme_id: p.graphemes[3].id,
+                },
+            ]
+        );
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_rejected_and_association_order_follow_source_not_fragment_id() {
+        let text = "abcd";
+        let p = partition(text);
+
+        let late_glyphs = [glyph(0, 0), glyph(1, 2)];
+        let late_items = [shaping_item(
+            text,
+            0,
+            2..4,
+            ShapingDirection::Ltr,
+            &late_glyphs,
+        )];
+        let early_glyphs = [glyph(0, 0), glyph(1, 2)];
+        let early_items = [shaping_item(
+            text,
+            0,
+            0..2,
+            ShapingDirection::Ltr,
+            &early_glyphs,
+        )];
+        let fragments = [
+            mapping_fragment(text, 3, 2..4, &late_items),
+            mapping_fragment(text, 9, 0..2, &early_items),
+        ];
+        let mapping = map_multi(text, &p, &fragments).unwrap();
+
+        assert_eq!(
+            mapping
+                .fragments
+                .iter()
+                .map(|fragment| {
+                    let intervals = &fragment.source_partition.intervals;
+                    (
+                        fragment.fragment_id,
+                        intervals.first().unwrap().range.start,
+                        intervals.last().unwrap().range.end,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![(FragmentId(9), 0, 2), (FragmentId(3), 2, 4)]
+        );
+        assert_eq!(
+            mapping
+                .rejected_anchors
+                .iter()
+                .map(|anchor| (anchor.item.fragment, anchor.id.glyph_index))
+                .collect::<Vec<_>>(),
+            vec![(FragmentId(9), 1), (FragmentId(3), 1)]
+        );
+        assert_eq!(
+            mapping
+                .grapheme_associations
+                .iter()
+                .map(|association| (association.cluster_id.fragment, association.grapheme_id))
+                .collect::<Vec<_>>(),
+            vec![
+                (FragmentId(9), p.graphemes[0].id),
+                (FragmentId(9), p.graphemes[1].id),
+                (FragmentId(3), p.graphemes[2].id),
+                (FragmentId(3), p.graphemes[3].id),
+            ]
+        );
+        assert_eq!(
+            mapping.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            mapping.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+    }
+
+    #[test]
+    fn synthetic_multi_source_ownership_and_association_statuses_stay_independent() {
+        let text = "abc";
+        let p = partition(text);
+        let no_glyphs = [];
+        let no_glyph_items = [shaping_item(
+            text,
+            0,
+            0..3,
+            ShapingDirection::Ltr,
+            &no_glyphs,
+        )];
+        let no_glyph_fragments = [mapping_fragment(text, 1, 0..3, &no_glyph_items)];
+        let no_glyph = map_multi(text, &p, &no_glyph_fragments).unwrap();
+        assert_eq!(
+            no_glyph.source_completeness,
+            SourcePartitionCompleteness::Complete
+        );
+        assert_eq!(
+            no_glyph.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            no_glyph.valid_ownership_availability,
+            ValidOwnershipAvailability::Unavailable
+        );
+        assert_eq!(
+            no_glyph.association_completeness,
+            GraphemeAssociationCompleteness::Unavailable
+        );
+
+        let subset_glyphs = [glyph(0, 0)];
+        let subset_items = [shaping_item(
+            text,
+            0,
+            0..2,
+            ShapingDirection::Ltr,
+            &subset_glyphs,
+        )];
+        let subset_fragments = [mapping_fragment(text, 2, 0..2, &subset_items)];
+        let subset = map_multi(text, &p, &subset_fragments).unwrap();
+        assert_eq!(
+            subset.source_completeness,
+            SourcePartitionCompleteness::Partial
+        );
+        assert_eq!(
+            subset.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            subset.valid_ownership_availability,
+            ValidOwnershipAvailability::Available
+        );
+        assert_eq!(
+            subset.association_completeness,
+            GraphemeAssociationCompleteness::Partial
+        );
+
+        let empty_fragments: [MappingFragmentInput<'_>; 0] = [];
+        let empty = map_multi(text, &p, &empty_fragments).unwrap();
+        assert_eq!(
+            empty.source_completeness,
+            SourcePartitionCompleteness::Partial
+        );
+        assert_eq!(
+            empty.ownership_accounting_completeness,
+            OwnershipAccountingCompleteness::Complete
+        );
+        assert_eq!(
+            empty.valid_ownership_availability,
+            ValidOwnershipAvailability::Unavailable
+        );
+        assert_eq!(
+            empty.association_completeness,
+            GraphemeAssociationCompleteness::Unavailable
         );
     }
 }

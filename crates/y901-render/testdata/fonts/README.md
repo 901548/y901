@@ -71,11 +71,76 @@ This is intentionally a tiny text subset, not a general-purpose CJK font.
 The subset contains monochrome TrueType outlines. It verifies cmap, fallback,
 cluster and caret boundaries, not color-emoji rasterization.
 
+## NotoEmojiSequences-test.ttf
+
+- Family/version: Noto Emoji, `Version 3.006`
+- Copyright: `Copyright 2013-2026 Google LLC`
+- Source: Google Fonts CSS API text subset request:
+  `https://fonts.googleapis.com/css2?family=Noto+Emoji&text=👨‍👩‍👧‍👦1️⃣`
+- Generation: requested on 2026-12-17. As with the other Noto subsets, the
+  committed binary and its SHA-256 are authoritative because the CSS subset URL
+  is not a durable release URL.
+- Coverage checked in the cmap:
+  U+1F468 👨, U+1F469 👩, U+1F467 👧, U+1F466 👦, U+200D ZWJ, U+0031 1,
+  U+FE0F, U+20E3.
+- License: SIL Open Font License 1.1, see `LICENSE-OFL-1.1.txt`
+- Intended test scenarios:
+  - ZWJ family sequence mapping and grapheme association
+  - keycap sequence coverage and variation-selector handling
+
+This subset contains monochrome TrueType outlines and is intentionally limited
+to the sequences above.
+
+## NotoSansDevanagari-test.ttf
+
+- Family/version: Noto Sans Devanagari, `Version 2.007`
+- Copyright: `Copyright 2022 The Noto Project Authors
+  (https://github.com/notofonts/devanagari)`
+- Source: Google Fonts CSS API text subset request:
+  `https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari&text=किंक्षिा`
+- Generation: requested on 2026-12-17. The committed binary and its SHA-256 are
+  the authoritative fixture.
+- License: SIL Open Font License 1.1, see `LICENSE-OFL-1.1.txt`
+- Coverage checked in the cmap:
+  U+0915 क, U+0937 ष, U+093E ा, U+093F ि, U+094D ्, U+0902 ं.
+- Intended test scenarios:
+  - Devanagari conjunct formation (`क्ष`)
+  - vowel-sign reordering (`कि`)
+  - combining nasal mark and complex cluster mapping
+
+This is a tiny script subset with GSUB features `abvs`, `akhn`, `half` and
+`pres`; it is not a general-purpose Devanagari font.
+
+## NotoSansJP-test.ttf, NotoSansKR-test.ttf and NotoSansTC-test.ttf
+
+- Families/versions:
+  - Noto Sans JP, `Version 2.004-H2;hotconv 1.0.118;makeotfexe 2.5.65603`
+  - Noto Sans KR, `Version 2.004-H2;hotconv 1.0.118;makeotfexe 2.5.65603`
+  - Noto Sans TC, `Version 2.004-H2;hotconv 1.0.118;makeotfexe 2.5.65603`
+- Copyright: `(c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font
+  Name 'Source'.`
+- Source: Google Fonts CSS API text subset requests made on 2026-12-17:
+  - `https://fonts.googleapis.com/css2?family=Noto+Sans+JP&text=日本語のカ`
+  - `https://fonts.googleapis.com/css2?family=Noto+Sans+KR&text=한국어한글`
+  - `https://fonts.googleapis.com/css2?family=Noto+Sans+TC&text=繁體中文`
+- License: SIL Open Font License 1.1, see `LICENSE-OFL-1.1.txt`
+- Coverage checked in the cmap:
+  - JP: 日 U+65E5, 本 U+672C, 語 U+8A9E, の U+306E, カ U+30AB
+  - KR: 한국어한글 (U+D55C, U+AD6D, U+C5B4, U+D55C, U+AE00)
+  - TC: 繁 U+7E41, 體 U+9AD4, 中 U+4E2D, 文 U+6587
+- Intended test scenarios:
+  - deterministic CJK script/face selection
+  - Japanese kana, Korean Hangul, Traditional Chinese and CJK punctuation
+  - line breaking and source-to-glyph mapping checks
+
+CJK subsets include only the requested text and a space glyph; they are not
+general-purpose CJK fonts.
+
 ## Licensing
 
 - `LICENSE-DejaVu.txt` is copied verbatim from the DejaVu 2.37 release.
 - `LICENSE-OFL-1.1.txt` is the official SIL Open Font License 1.1 plaintext
   downloaded from `https://openfontlicense.org/documents/OFL.txt` on
   2026-12-15.
-- The copyright notices for the two Noto fixtures are recorded above and are
-  also retained in each font's OpenType `name` table.
+- The copyright notices for the Noto fixtures are recorded above and are also
+  retained in each font's OpenType `name` table.

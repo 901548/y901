@@ -438,13 +438,19 @@ struct CachedShapedLayout {
     text: String,
     px_key: u32,
     direction: TextDirection,
+    runs: Option<Vec<crate::text::ShapingRun>>,
     generation: FontGeneration,
     shaping_identity: crate::font::ShapingIdentity,
     layout: std::sync::Arc<crate::text::ShapedLayout>,
+    visual_carets: Vec<y901_ui::VisualCaretStop>,
     #[allow(dead_code)]
     diagnostics: Vec<crate::text::MissingGlyphDiagnostic>,
     #[allow(dead_code)]
     diagnostics_dropped: usize,
+    #[allow(dead_code)]
+    ownership_completeness: crate::text::OwnershipCompleteness,
+    #[allow(dead_code)]
+    association_completeness: crate::text::AssociationCompleteness,
 }
 
 #[cfg(feature = "shaping")]
@@ -452,6 +458,7 @@ fn shaped_layout_slot(
     text: &str,
     px_key: u32,
     direction: TextDirection,
+    runs: Option<&[crate::text::ShapingRun]>,
     generation: FontGeneration,
     shaping_identity: crate::font::ShapingIdentity,
 ) -> usize {
@@ -461,9 +468,75 @@ fn shaped_layout_slot(
     text.hash(&mut hasher);
     px_key.hash(&mut hasher);
     direction.hash(&mut hasher);
+    match runs {
+        Some(runs) => {
+            1u8.hash(&mut hasher);
+            runs.hash(&mut hasher);
+        }
+        None => 0u8.hash(&mut hasher),
+    }
     generation.hash(&mut hasher);
     shaping_identity.hash(&mut hasher);
     hasher.finish() as usize & (SHAPED_LAYOUT_SLOTS - 1)
+}
+
+#[cfg(feature = "shaping")]
+fn ui_runs_to_shaping_runs(text: &str, runs: &[TextRun]) -> Option<Vec<crate::text::ShapingRun>> {
+    if text.is_empty() || runs.is_empty() {
+        return None;
+    }
+    runs.iter()
+        .map(|run| {
+            let slice = text.get(run.range.clone())?;
+            let rtl = match run.direction {
+                TextDirection::Ltr => false,
+                TextDirection::Rtl => true,
+                TextDirection::Auto => crate::text::paragraph_level(slice),
+            };
+            Some(crate::text::ShapingRun {
+                range: run.range.clone(),
+                rtl,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "shaping")]
+fn cached_shaped_ui_layout(
+    entry: &CachedShapedLayout,
+) -> (ShapedLineLayout, Vec<y901_ui::VisualCaretStop>) {
+    let mut carets: Vec<y901_ui::TextCaret> = entry
+        .layout
+        .carets
+        .iter()
+        .map(|caret| y901_ui::TextCaret {
+            offset: caret.byte,
+            x: caret.x,
+        })
+        .collect();
+    if carets.is_empty() {
+        carets.push(y901_ui::TextCaret { offset: 0, x: 0.0 });
+    }
+    let glyphs = entry
+        .layout
+        .glyphs
+        .iter()
+        .map(|glyph| TextGlyph {
+            offset: glyph.cluster,
+            face: glyph.face,
+            glyph: glyph.glyph,
+            x: glyph.x,
+            y: glyph.y,
+        })
+        .collect();
+    (
+        ShapedLineLayout {
+            width: entry.layout.width,
+            carets,
+            glyphs,
+        },
+        entry.visual_carets.clone(),
+    )
 }
 
 impl SoftBackend {
@@ -1228,41 +1301,33 @@ impl TextMetrics for SoftBackend {
             // advance 与 glyph id，即使文本只含 Latin。
             let px = self.physical_px(style);
             if let Some(layout) = self.cached_shaped_layout_directional(text, px, direction) {
-                let mut carets: Vec<y901_ui::TextCaret> = layout
-                    .layout
-                    .carets
-                    .iter()
-                    .map(|caret| y901_ui::TextCaret {
-                        offset: caret.byte,
-                        x: caret.x,
-                    })
-                    .collect();
-                if carets.is_empty() {
-                    carets.push(y901_ui::TextCaret { offset: 0, x: 0.0 });
-                }
-                let glyphs = layout
-                    .layout
-                    .glyphs
-                    .iter()
-                    .map(|glyph| TextGlyph {
-                        offset: glyph.cluster,
-                        face: glyph.face,
-                        glyph: glyph.glyph,
-                        x: glyph.x,
-                        y: glyph.y,
-                    })
-                    .collect();
-                return Some(ShapedLineLayout {
-                    width: layout.layout.width,
-                    carets,
-                    glyphs,
-                });
+                return Some(cached_shaped_ui_layout(&layout).0);
             }
             None
         }
         #[cfg(not(feature = "shaping"))]
         {
             let _ = (text, style, direction);
+            None
+        }
+    }
+
+    fn shaped_line_full_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<(ShapedLineLayout, Vec<y901_ui::VisualCaretStop>)> {
+        #[cfg(feature = "shaping")]
+        {
+            let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+            let px = self.physical_px(style);
+            let layout = self.cached_shaped_layout_with_runs(text, px, &shaping_runs)?;
+            Some(cached_shaped_ui_layout(&layout))
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style, runs);
             None
         }
     }
@@ -1423,7 +1488,7 @@ impl SoftBackend {
         shaping_identity: crate::font::ShapingIdentity,
     ) -> Option<std::sync::Arc<CachedShapedLayout>> {
         let px_key = px.to_bits();
-        let slot = shaped_layout_slot(text, px_key, direction, generation, shaping_identity);
+        let slot = shaped_layout_slot(text, px_key, direction, None, generation, shaping_identity);
         {
             let cache = self
                 .shaped_layouts
@@ -1432,6 +1497,7 @@ impl SoftBackend {
             if let Some(entry) = cache[slot].as_ref() {
                 if entry.px_key == px_key
                     && entry.direction == direction
+                    && entry.runs.is_none()
                     && entry.generation == generation
                     && entry.shaping_identity == shaping_identity
                     && entry.text == text
@@ -1446,11 +1512,15 @@ impl SoftBackend {
             text: text.to_owned(),
             px_key,
             direction,
+            runs: None,
             generation,
             shaping_identity,
             layout: std::sync::Arc::new(report.layout),
+            visual_carets: Vec::new(),
             diagnostics: report.diagnostics,
             diagnostics_dropped: report.diagnostics_dropped,
+            ownership_completeness: report.ownership_completeness,
+            association_completeness: report.association_completeness,
         });
         let mut cache = self
             .shaped_layouts
@@ -1459,10 +1529,106 @@ impl SoftBackend {
         if let Some(existing) = cache[slot].as_ref() {
             if existing.px_key == px_key
                 && existing.direction == direction
+                && existing.runs.is_none()
                 && existing.generation == generation
                 && existing.shaping_identity == shaping_identity
                 && existing.text == text
             {
+                return Some(std::sync::Arc::clone(existing));
+            }
+        }
+        cache[slot] = Some(std::sync::Arc::clone(&entry));
+        Some(entry)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn cached_shaped_layout_with_runs(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[crate::text::ShapingRun],
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        self.cached_shaped_layout_with_runs_and_identity(
+            text,
+            px,
+            runs,
+            self.font_context.generation(),
+            self.text.shaping_identity(),
+        )
+    }
+
+    #[cfg(feature = "shaping")]
+    fn cached_shaped_layout_with_runs_and_identity(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[crate::text::ShapingRun],
+        generation: FontGeneration,
+        shaping_identity: crate::font::ShapingIdentity,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        if text.is_empty() || runs.is_empty() {
+            return None;
+        }
+        let px_key = px.to_bits();
+        let slot = shaped_layout_slot(
+            text,
+            px_key,
+            TextDirection::Auto,
+            Some(runs),
+            generation,
+            shaping_identity,
+        );
+        let matches = |entry: &CachedShapedLayout| {
+            entry.px_key == px_key
+                && entry.runs.as_deref() == Some(runs)
+                && entry.generation == generation
+                && entry.shaping_identity == shaping_identity
+                && entry.text == text
+        };
+        {
+            let cache = self
+                .shaped_layouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache[slot].as_ref() {
+                if matches(entry) {
+                    return Some(std::sync::Arc::clone(entry));
+                }
+            }
+        }
+
+        let report = self.build_shaped_layout_report_with_runs(text, px, runs)?;
+        let visual_carets = report
+            .visual_carets
+            .into_iter()
+            .map(|stop| y901_ui::VisualCaretStop {
+                caret: y901_ui::TextCaret {
+                    offset: stop.byte,
+                    x: stop.x,
+                },
+                run_index: stop.run_index,
+            })
+            .collect();
+        let entry = std::sync::Arc::new(CachedShapedLayout {
+            text: text.to_owned(),
+            px_key,
+            direction: TextDirection::Auto,
+            runs: Some(runs.to_vec()),
+            generation,
+            shaping_identity,
+            layout: std::sync::Arc::new(report.layout),
+            visual_carets,
+            diagnostics: report.diagnostics,
+            diagnostics_dropped: report.diagnostics_dropped,
+            ownership_completeness: report.ownership_completeness,
+            association_completeness: report.association_completeness,
+        });
+        let mut cache = self
+            .shaped_layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache[slot].as_ref() {
+            if matches(existing) {
                 return Some(std::sync::Arc::clone(existing));
             }
         }
@@ -1514,7 +1680,34 @@ impl SoftBackend {
             layout,
             diagnostics: Vec::new(),
             diagnostics_dropped: 0,
+            ownership_completeness: crate::text::OwnershipCompleteness::Unavailable,
+            association_completeness: crate::text::AssociationCompleteness::Unavailable,
         })
+    }
+
+    #[cfg(feature = "shaping")]
+    fn build_shaped_layout_report_with_runs(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[crate::text::ShapingRun],
+    ) -> Option<crate::text::ShapedRunsReport> {
+        if self.text.font_context_identity().is_some() {
+            return crate::text::shape_text_by_cluster_with_runs_and_resolution(
+                text,
+                px,
+                runs,
+                |cluster| self.text.resolve_cluster(cluster),
+                |face| self.text.shaping_face(face),
+            );
+        }
+        crate::text::shape_text_by_cluster_with_runs_and_faces(
+            text,
+            px,
+            runs,
+            |cluster| self.text.face_for_cluster(cluster),
+            |face| self.text.shaping_face(face),
+        )
     }
 
     /// 供 GPU 场景复用的 shaped 布局缓存。
@@ -1540,6 +1733,18 @@ impl SoftBackend {
         direction: TextDirection,
     ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
         self.cached_shaped_layout_directional(text, px, direction)
+            .map(|entry| std::sync::Arc::clone(&entry.layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    pub(crate) fn shaped_layout_for_gpu_with_runs(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[TextRun],
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+        self.cached_shaped_layout_with_runs(text, px, &shaping_runs)
             .map(|entry| std::sync::Arc::clone(&entry.layout))
     }
 
@@ -1572,13 +1777,9 @@ impl SoftBackend {
         // （`p → o + (p−o)·s²`）：有缩放动画时复杂文本会整体偏移
         // （s=0.8、距变换原点 300px 时偏约 48px），而恒等变换下完全看不出来。
         let user_origin = origin;
-        let mapped = self.map_point(origin);
-        let origin = Pos::new(mapped.x, mapped.y);
         let scale = self.map_scale();
         let px_final =
             crate::font::physical_text_px(style_px, self.text.size_px(), self.dpi_scale, scale);
-        let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
-        let ascent = crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
 
         let Some(layout) = self.cached_shaped_layout_directional(text, px_final, direction) else {
             let fallback_px = style_px.filter(|px| px.is_finite() && *px > 0.0).unwrap_or(
@@ -1591,6 +1792,38 @@ impl SoftBackend {
             );
             return self.draw_text_sized(user_origin, text, style, fallback_px);
         };
+        self.paint_shaped_layout(user_origin, text, style, px_final, &layout)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn draw_text_runs_shaped(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<f32> {
+        let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+        let scale = self.map_scale();
+        let px_final =
+            crate::font::physical_text_px(style.size, self.text.size_px(), self.dpi_scale, scale);
+        let layout = self.cached_shaped_layout_with_runs(text, px_final, &shaping_runs)?;
+        Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn paint_shaped_layout(
+        &mut self,
+        user_origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        px_final: f32,
+        layout: &CachedShapedLayout,
+    ) -> f32 {
+        let mapped = self.map_point(user_origin);
+        let origin = Pos::new(mapped.x, mapped.y);
+        let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
+        let ascent = crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
         self.observe_text_coverage(text);
         let width = layout.layout.width;
 
@@ -2315,6 +2548,34 @@ impl RenderCtx for SoftBackend {
         }
     }
 
+    fn draw_text_runs(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> f32 {
+        if runs.is_empty() {
+            return 0.0;
+        }
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_text_runs_shaped(origin, text, style, runs) {
+            return width;
+        }
+        let mut pen_x = origin.x;
+        for run in runs {
+            let Some(slice) = text.get(run.range.clone()) else {
+                continue;
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            pen_x +=
+                self.draw_text_directional(Pos::new(pen_x, origin.y), slice, style, run.direction);
+        }
+        pen_x - origin.x
+    }
+
     fn draw_text_line(
         &mut self,
         origin: Pos,
@@ -2745,6 +3006,159 @@ mod shaped_text_tests {
     }
 
     #[test]
+    fn split_grapheme_bidi_runs_share_one_layout_cache_entry_and_render() {
+        let b = fixture_backend(240, 48);
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let text = "\u{0600}\u{0627}";
+        let runs = [
+            TextRun {
+                range: 2..4,
+                direction: TextDirection::Rtl,
+            },
+            TextRun {
+                range: 0..2,
+                direction: TextDirection::Ltr,
+            },
+        ];
+        let shaping_runs = [
+            crate::text::ShapingRun {
+                range: 2..4,
+                rtl: true,
+            },
+            crate::text::ShapingRun {
+                range: 0..2,
+                rtl: false,
+            },
+        ];
+
+        let first = b
+            .cached_shaped_layout_with_runs(text, 16.0, &shaping_runs)
+            .expect("split grapheme layout");
+        let second = b
+            .cached_shaped_layout_with_runs(text, 16.0, &shaping_runs)
+            .expect("split grapheme cache hit");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "相同文本、字号与 runs 必须复用同一缓存项"
+        );
+
+        let (layout, stops) = b
+            .shaped_line_full_with_runs(text, &style, &runs)
+            .expect("TextMetrics 整行 runs shaping");
+        assert_eq!(layout.width, first.layout.width);
+        assert_eq!(
+            layout
+                .carets
+                .iter()
+                .map(|caret| caret.offset)
+                .collect::<Vec<_>>(),
+            vec![0, 4],
+            "不能在 split grapheme 内部发明 caret"
+        );
+        let mut stops = stops;
+        stops.sort_by_key(|stop| stop.caret.offset);
+        assert_eq!(
+            stops
+                .iter()
+                .map(|stop| (stop.caret.offset, stop.run_index))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (4, 0)]
+        );
+
+        let mut draw_backend = fixture_backend(240, 48);
+        let drawn = draw_backend.draw_text_runs(y901_ui::Pos::new(2.0, 4.0), text, &style, &runs);
+        assert!((drawn - layout.width).abs() < 0.01);
+        assert!(ink_count(&draw_backend) > 0, "整行 runs 绘制必须落墨");
+    }
+
+    #[test]
+    fn runs_aware_shaped_cache_key_covers_boundaries_order_and_direction_mode() {
+        let b = fixture_backend(240, 48);
+        let text = "ab";
+        let single = [crate::text::ShapingRun {
+            range: 0..2,
+            rtl: false,
+        }];
+        let split = [
+            crate::text::ShapingRun {
+                range: 0..1,
+                rtl: false,
+            },
+            crate::text::ShapingRun {
+                range: 1..2,
+                rtl: false,
+            },
+        ];
+        let reversed = [
+            crate::text::ShapingRun {
+                range: 1..2,
+                rtl: false,
+            },
+            crate::text::ShapingRun {
+                range: 0..1,
+                rtl: false,
+            },
+        ];
+
+        let single_a = b
+            .cached_shaped_layout_with_runs(text, 16.0, &single)
+            .expect("single run");
+        let single_b = b
+            .cached_shaped_layout_with_runs(text, 16.0, &single)
+            .expect("single run cache hit");
+        assert!(std::sync::Arc::ptr_eq(&single_a, &single_b));
+
+        let split_a = b
+            .cached_shaped_layout_with_runs(text, 16.0, &split)
+            .expect("split runs");
+        let split_b = b
+            .cached_shaped_layout_with_runs(text, 16.0, &split)
+            .expect("split run cache hit");
+        let reversed_a = b
+            .cached_shaped_layout_with_runs(text, 16.0, &reversed)
+            .expect("reversed runs");
+        let auto = b
+            .cached_shaped_layout_directional(text, 16.0, TextDirection::Auto)
+            .expect("direction-derived layout");
+
+        assert!(!std::sync::Arc::ptr_eq(&single_a, &split_a));
+        assert!(!std::sync::Arc::ptr_eq(&split_a, &reversed_a));
+        assert!(!std::sync::Arc::ptr_eq(&split_a, &auto));
+        assert!(std::sync::Arc::ptr_eq(&split_a, &split_b));
+    }
+
+    #[test]
+    fn draw_text_runs_mapping_failure_falls_back_per_run() {
+        let text = "abc";
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let runs = [TextRun {
+            range: 0..1,
+            direction: TextDirection::Ltr,
+        }];
+
+        let mut partial = fixture_backend(240, 48);
+        let partial_width =
+            partial.draw_text_runs(y901_ui::Pos::new(2.0, 4.0), text, &style, &runs);
+
+        let mut expected = fixture_backend(240, 48);
+        let expected_width = expected.draw_text_directional(
+            y901_ui::Pos::new(2.0, 4.0),
+            "a",
+            &style,
+            TextDirection::Ltr,
+        );
+
+        let mut whole = fixture_backend(240, 48);
+        let whole_width = whole.draw_text(y901_ui::Pos::new(2.0, 4.0), text, &style);
+
+        assert!((partial_width - expected_width).abs() < 0.01);
+        assert!(
+            partial_width < whole_width - 0.01,
+            "回退必须按 run 绘制，不能重新把完整文本交给 Auto Bidi"
+        );
+    }
+
+    #[test]
     fn mixed_faces_in_one_string_both_land_ink() {
         // 主字体（Segoe UI / DejaVu）有拉丁、没有 CJK；这里不注册回退面，
         // 但**分段逻辑**必须把两种字符都交给 shaping，且不 panic、宽度为正。
@@ -3093,12 +3507,23 @@ mod shaped_text_tests {
             .cached_shaped_layout("中\u{301}", 16.0)
             .expect("partial cluster layout");
         assert_eq!(partial.diagnostics.len(), 1);
+        assert_eq!(
+            partial.ownership_completeness,
+            crate::text::OwnershipCompleteness::Complete
+        );
+        assert_eq!(
+            partial.association_completeness,
+            crate::text::AssociationCompleteness::Complete
+        );
         let diagnostic = &partial.diagnostics[0];
         assert_eq!(
             diagnostic.reason,
             crate::text::MissingGlyphReason::NoSingleFaceCoversCluster
         );
-        let chosen = diagnostic.chosen_face.as_ref().expect("chosen face");
+        assert_eq!(diagnostic.fragment_id, Some(crate::text::FragmentId(0)));
+        assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
+        assert_eq!(diagnostic.source_range.as_range(), 0.."中\u{301}".len());
+        let chosen = diagnostic.selected_face.as_ref().expect("selected face");
         assert!(
             diagnostic.candidate_faces.contains(chosen),
             "缺字渲染面必须来自实际候选集合"
@@ -3146,6 +3571,19 @@ mod shaped_text_tests {
         );
         assert_eq!(first.diagnostics, second.diagnostics);
         assert_eq!(first.diagnostics_dropped, second.diagnostics_dropped);
+        assert_eq!(first.ownership_completeness, second.ownership_completeness);
+        assert_eq!(
+            first.association_completeness,
+            second.association_completeness
+        );
+        assert_eq!(
+            first.ownership_completeness,
+            crate::text::OwnershipCompleteness::Complete
+        );
+        assert_eq!(
+            first.association_completeness,
+            crate::text::AssociationCompleteness::Complete
+        );
         assert!(!first.diagnostics.is_empty());
 
         let capped_text = "\u{10FFFD}".repeat(crate::text::MAX_MISSING_GLYPH_DIAGNOSTICS + 2);
@@ -3163,6 +3601,14 @@ mod shaped_text_tests {
         assert_eq!(capped.diagnostics_dropped, 2);
         assert_eq!(capped.diagnostics, capped_again.diagnostics);
         assert_eq!(capped.diagnostics_dropped, capped_again.diagnostics_dropped);
+        assert_eq!(
+            capped.ownership_completeness,
+            capped_again.ownership_completeness
+        );
+        assert_eq!(
+            capped.association_completeness,
+            capped_again.association_completeness
+        );
     }
 
     #[test]

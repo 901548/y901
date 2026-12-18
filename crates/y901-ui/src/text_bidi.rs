@@ -116,9 +116,11 @@ impl<'a> BidiParagraph<'a> {
 
 /// 按已知视觉 run 塑造一行文本。
 ///
-/// 每个 run 都使用显式方向 shaping，再按视觉顺序累加 X。返回的 caret 偏移与
-/// glyph 偏移都相对整行起点。任一 run 无法 shaping 或区间非法时返回 `None`，
-/// 调用方应退回原有的整行度量路径。
+/// 优先通过 `TextMetrics::shaped_line_full_with_runs` 一次完成整行 shaping，
+/// 使所有 run 共享同一份全局 grapheme partition 与 caret 表；未覆盖该接口的
+/// 旧后端才回退到逐 run shaping 后按视觉顺序累加 X。返回的 caret 偏移与 glyph
+/// 偏移都相对整行起点。任一 run 无法 shaping 或区间非法时返回 `None`，调用方
+/// 应退回原有的整行度量路径。
 pub fn shape_line_runs<M: TextMetrics + ?Sized>(
     metrics: &M,
     text: &str,
@@ -163,6 +165,28 @@ fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
     if text.is_empty() || runs.is_empty() {
         return None;
     }
+    let (layout, mut visual_carets) = metrics.shaped_line_full_with_runs(text, style, runs)?;
+    if layout.carets.is_empty() {
+        return None;
+    }
+    if collect_stops {
+        visual_carets.sort_by_key(|stop| stop.caret.offset);
+    } else {
+        visual_carets.clear();
+    }
+    Some((layout, visual_carets))
+}
+
+/// 旧式逐 run shaping：没有整行 mapping 能力的后端/测试替身使用。
+pub(crate) fn shape_line_runs_fallback<M: TextMetrics + ?Sized>(
+    metrics: &M,
+    text: &str,
+    style: &TextStyle,
+    runs: &[TextRun],
+) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+    if text.is_empty() || runs.is_empty() {
+        return None;
+    }
     let mut width = 0.0f32;
     let mut carets = Vec::new();
     let mut visual_carets = Vec::new();
@@ -182,9 +206,7 @@ fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
                 offset: run.range.start + caret.offset,
                 x: finite_non_negative(width + caret.x),
             };
-            if collect_stops {
-                visual_carets.push(VisualCaretStop { caret, run_index });
-            }
+            visual_carets.push(VisualCaretStop { caret, run_index });
             carets.push(caret);
         }
         glyphs.extend(layout.glyphs.into_iter().map(|glyph| TextGlyph {
@@ -490,6 +512,116 @@ mod tests {
                 direction: TextDirection::Rtl,
             }],
             "LTR 段落里的纯 RTL 软换行行不能退回段落基础方向"
+        );
+    }
+
+    #[test]
+    fn whole_line_runs_metric_receives_full_text_and_original_runs_once() {
+        struct RecordingMetrics {
+            calls: std::cell::Cell<usize>,
+            per_run_calls: std::cell::Cell<usize>,
+            seen_text: std::cell::RefCell<String>,
+            seen_runs: std::cell::RefCell<Vec<TextRun>>,
+        }
+
+        impl RecordingMetrics {
+            fn new() -> Self {
+                Self {
+                    calls: std::cell::Cell::new(0),
+                    per_run_calls: std::cell::Cell::new(0),
+                    seen_text: std::cell::RefCell::new(String::new()),
+                    seen_runs: std::cell::RefCell::new(Vec::new()),
+                }
+            }
+        }
+
+        impl TextMetrics for RecordingMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> crate::geometry::Size {
+                crate::geometry::Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                _text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                self.per_run_calls.set(self.per_run_calls.get() + 1);
+                None
+            }
+
+            fn shaped_line_full_with_runs(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                runs: &[TextRun],
+            ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+                self.calls.set(self.calls.get() + 1);
+                *self.seen_text.borrow_mut() = text.to_owned();
+                *self.seen_runs.borrow_mut() = runs.to_vec();
+                Some((
+                    ShapedLineLayout {
+                        width: 16.0,
+                        carets: vec![
+                            TextCaret { offset: 0, x: 16.0 },
+                            TextCaret { offset: 2, x: 8.0 },
+                            TextCaret { offset: 4, x: 0.0 },
+                        ],
+                        glyphs: Vec::new(),
+                    },
+                    vec![
+                        VisualCaretStop {
+                            caret: TextCaret { offset: 0, x: 16.0 },
+                            run_index: 0,
+                        },
+                        VisualCaretStop {
+                            caret: TextCaret { offset: 4, x: 0.0 },
+                            run_index: 0,
+                        },
+                    ],
+                ))
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let metrics = RecordingMetrics::new();
+        let text = "\u{0600}\u{0627}";
+        let runs = [
+            TextRun {
+                range: 2..4,
+                direction: TextDirection::Rtl,
+            },
+            TextRun {
+                range: 0..2,
+                direction: TextDirection::Ltr,
+            },
+        ];
+        let (layout, stops) =
+            shape_line_runs_with_visual_stops(&metrics, text, &TextStyle::default(), &runs)
+                .expect("whole-line runs shaping");
+
+        assert_eq!(metrics.calls.get(), 1, "整行 shaping 只能调用一次");
+        assert_eq!(
+            metrics.per_run_calls.get(),
+            0,
+            "覆盖 runs 接口后不能再退回逐 run shaping"
+        );
+        assert_eq!(*metrics.seen_text.borrow(), text);
+        assert_eq!(*metrics.seen_runs.borrow(), runs);
+        assert_eq!(layout.width, 16.0);
+        assert_eq!(
+            stops
+                .iter()
+                .map(|stop| (stop.caret.offset, stop.run_index))
+                .collect::<Vec<_>>(),
+            vec![(0, 0), (4, 0)]
         );
     }
 }
