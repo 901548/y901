@@ -4,6 +4,146 @@
 //! - `MyFontEngine`（自研 TTF）在本 crate 的 [`crate::font_engine`]；
 //! - `TextEngine`（DirectWrite）在 `y901-backend-win32`（它依赖 windows-sys）。
 
+use crate::backend_font::{FaceSlotError, FontContextIdentity, ResolvedFaceId};
+
+/// 参与 shaped-text cache 的引擎侧身份。
+///
+/// 这是 `#[doc(hidden)]` 的内部集成值，不是公开稳定 API。字段全为稳定指纹，
+/// 由具体引擎在字体链、请求轴或 variation 变化时改变；legacy 引擎返回全零，
+/// 继续只依赖 `FontGeneration` 的兼容行为。
+///
+/// **script 与 features 没有独立身份字段**：
+/// - 当前 shaping 的 script 在每个 run 内由 `text` 与基础 `direction` 推导并传给
+///   [`crate::text::ShapeContext`]；两者都已在 shaped cache key 中，因此实际
+///   script 变化必然改变 key；
+/// - 当前 shaping 调用固定传入空 feature 列表（`rustybuzz::shape(&face, &[], _)`），
+///   不存在 feature 请求维度。
+///
+/// 未来若支持调用级 script 覆盖或 feature 覆盖，必须把对应输入加入本结构或
+/// cache key；不得只在注释里声称已支持。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ShapingIdentity {
+    /// 有序 face-set 指纹（face identity、顺序、fallback chain order）。
+    pub face_set: u64,
+    /// family / weight / style 请求指纹。
+    pub request: u64,
+    /// variation identity 指纹。
+    pub variation: u64,
+}
+
+/// 一个 grapheme cluster 的覆盖结论。
+///
+/// 覆盖结论和“缺字时用哪个 face 渲染”是两件事：`FullyCovered` 只表示所有
+/// 需要 cmap 的标量都有非零直映射；`SequenceUnsupported` 则表示单标量看似完整，
+/// 但序列级 shaping 仍未被证明支持。
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClusterCoverage {
+    /// 单一字体面完整覆盖该 cluster 的所有必需标量。
+    FullyCovered {
+        /// 完整覆盖该 cluster 的精确字体 face。
+        face: ResolvedFaceId,
+    },
+    /// 仅找到可覆盖 cluster 中部分必需标量的字体面。
+    PartiallyCovered {
+        /// 被选中的部分覆盖 face。
+        face: ResolvedFaceId,
+        /// 该 face 仍缺少的可见标量。
+        missing: Vec<char>,
+    },
+    /// 没有 face 覆盖该 cluster 的基字，或没有整体可用的 cmap 覆盖。
+    Missing {
+        /// 该 cluster 中缺少有效映射的可见标量。
+        missing: Vec<char>,
+    },
+    /// 单标量都有映射，但完整序列的 shaping 语义尚未被证明支持。
+    SequenceUnsupported {
+        /// 实际尝试 shaping 的字体 face。
+        face: ResolvedFaceId,
+    },
+    /// 当前无法保证切换字体后仍保持复杂文字的完整 shaping 上下文。
+    ContextUnsafe {
+        /// 不能安全切换的具体原因。
+        reason: ContextUnsafeReason,
+    },
+}
+
+/// [`ClusterCoverage::ContextUnsafe`] 的结构化原因。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextUnsafeReason {
+    /// 复杂文字 run 需要连续 shaping 上下文，不能在此处切面。
+    ComplexScriptContext,
+}
+
+/// 引擎对一个 grapheme cluster 的完整解析结果。
+///
+/// 它同时保留覆盖结论和独立的缺字渲染面选择，避免调用方把“能画一个
+/// `.notdef`”误认为“字体完整覆盖”。所有成功和渲染身份均为精确
+/// [`ResolvedFaceId`]，不使用 fallback slot 代替。
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterResolution {
+    coverage: ClusterCoverage,
+    primary_face: ResolvedFaceId,
+    candidate_faces: Vec<ResolvedFaceId>,
+    render_slot: u16,
+    render_face: ResolvedFaceId,
+    missing_anywhere: Vec<char>,
+}
+
+impl ClusterResolution {
+    /// 构造解析结果；仅供渲染器与后端集成层使用。
+    pub fn new(
+        coverage: ClusterCoverage,
+        primary_face: ResolvedFaceId,
+        candidate_faces: Vec<ResolvedFaceId>,
+        render_slot: u16,
+        render_face: ResolvedFaceId,
+        missing_anywhere: Vec<char>,
+    ) -> Self {
+        Self {
+            coverage,
+            primary_face,
+            candidate_faces,
+            render_slot,
+            render_face,
+            missing_anywhere,
+        }
+    }
+
+    /// 覆盖结论。
+    pub fn coverage(&self) -> &ClusterCoverage {
+        &self.coverage
+    }
+
+    /// 主字体面的精确身份。
+    pub fn primary_face(&self) -> &ResolvedFaceId {
+        &self.primary_face
+    }
+
+    /// 参与候选判定的字体面身份（按字体链顺序）。
+    pub fn candidate_faces(&self) -> &[ResolvedFaceId] {
+        &self.candidate_faces
+    }
+
+    /// 缺字渲染使用的 fallback slot。
+    pub fn render_slot(&self) -> u16 {
+        self.render_slot
+    }
+
+    /// 缺字渲染使用的精确字体 face。
+    pub fn render_face(&self) -> &ResolvedFaceId {
+        &self.render_face
+    }
+
+    /// 在任何候选 face 中都没有有效 cmap 映射的标量。
+    pub fn missing_anywhere(&self) -> &[char] {
+        &self.missing_anywhere
+    }
+}
+
 /// 图集脏矩形：告诉后端这一块像素变了，需要重新上传。
 pub struct DirtyRect {
     /// 矩形左上角 X（图集像素）。
@@ -241,6 +381,67 @@ pub trait FontEngine {
     /// 被不同面切进不同 run。
     fn face_for_cluster(&self, cluster: &str) -> Option<u16> {
         cluster.chars().next().and_then(|ch| self.face_for(ch))
+    }
+
+    /// 解析完整 grapheme cluster 的覆盖结论与确定性缺字渲染面。
+    ///
+    /// 默认 `None` 表示旧引擎没有新 Typography 的精确 face 身份；新引擎必须
+    /// 覆盖本方法，让生产 shaped 路径区分完整覆盖、部分覆盖和 `.notdef` 渲染。
+    #[doc(hidden)]
+    fn resolve_cluster(&self, _cluster: &str) -> Option<ClusterResolution> {
+        None
+    }
+
+    /// **显式 collection face index**（与 [`crate::text::GlyphKey::face`] 的
+    /// fallback slot 语义不同）。
+    ///
+    /// 默认 `None` 表示实现没有可表达的资源/face 身份；旧 DirectWrite 路径保持
+    /// `None`，不会被新 Typography 路径误用。新自研引擎应覆盖本方法。
+    #[doc(hidden)]
+    fn font_face_index_for(&self, _face: u16) -> Option<u32> {
+        None
+    }
+
+    /// 供 rustybuzz 使用的精确 face。默认把 [`Self::font_data_for`] 解释为
+    /// collection face 0，以保持旧调用方的行为；新引擎必须覆盖成显式 face。
+    #[doc(hidden)]
+    fn shaping_face(&self, face: u16) -> Option<crate::text::ShapingFace<'_>> {
+        self.font_data_for(face)
+            .map(crate::text::ShapingFace::face_zero)
+    }
+
+    /// 把引擎内已加载的 face slots 重新绑定到 backend 的字体上下文身份。
+    ///
+    /// 这是一次受控的所有权迁移：资源快照、collection face index 与 metrics
+    /// 保持不变，只替换 `ResolvedFaceId.context`。默认 no-op，保证 DirectWrite
+    /// legacy 路径不受影响。
+    #[doc(hidden)]
+    fn rebind_font_context(&mut self, _identity: FontContextIdentity) -> Result<(), FaceSlotError> {
+        Ok(())
+    }
+
+    /// 当前引擎实际绑定的上下文身份；`None` 表示旧引擎没有新身份。
+    #[doc(hidden)]
+    fn font_context_identity(&self) -> Option<FontContextIdentity> {
+        None
+    }
+
+    /// shaped cache 的引擎侧身份。默认全零，保持 legacy 缓存语义。
+    #[doc(hidden)]
+    fn shaping_identity(&self) -> ShapingIdentity {
+        ShapingIdentity::default()
+    }
+
+    /// 主 face 的规范逻辑像素度量。
+    ///
+    /// 默认 `None` 表示该实现没有可报告的规范化字体度量（legacy DirectWrite
+    /// 与测试替身），调用方必须保持旧的保守推导（`line_gap = 0`、
+    /// `units_per_em = 0`）。自研 [`MyFontEngine`](crate::MyFontEngine) 覆盖本方法，
+    /// 返回与 shaping / rasterization **同一 `FaceSlot`** 的
+    /// ascent / descent / line gap / units-per-em。
+    #[doc(hidden)]
+    fn primary_font_metrics(&self, _size_px: f32) -> Option<y901_ui::FontMetrics> {
+        None
     }
 
     /// **单字符覆盖查询**（诊断/缺字可观测化）。

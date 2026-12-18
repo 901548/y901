@@ -216,7 +216,7 @@ mod tests {
     fn engine(px: f32, atlas: u32) -> MyFontEngine {
         let (cw, ch) = crate::cell_metrics_for(px);
         MyFontEngine::with_atlas_size(
-            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            crate::test_fonts::latin(),
             px,
             y901_ui::Size::new(cw, ch),
             atlas,
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     #[ignore = "无偏质量测量：--ignored --nocapture 手动跑"]
     fn which_method_is_closer_to_supersampled_truth() {
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let mut base = engine(15.0, 2048);
         let mut half = engine(7.5, 1024);
 
@@ -487,14 +487,14 @@ mod tests {
     /// `s = 1` 逐像素），这里只问"形状对不对"。
     #[test]
     fn scaled_render_mad_vs_supersample_is_acceptable() {
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         // 稀疏：'l'；密集：'A'（都在同一个 Latin 字体里）
         let mut measured: Vec<(char, f32, f32)> = Vec::new();
         for ch in ['l', 'A'] {
             let mut s = {
                 let (cw, chh) = crate::cell_metrics_for(15.0);
                 let engine = MyFontEngine::new(
-                    crate::load_font(&crate::default_test_font_path()).expect("font"),
+                    crate::test_fonts::latin(),
                     15.0,
                     y901_ui::Size::new(cw, chh),
                 )
@@ -538,12 +538,9 @@ mod tests {
             // 用于区分"位图质量不够"与"渲染采样/定位带来的误差"。
             let l1 = {
                 let (cw, chh) = crate::cell_metrics_for(7.5);
-                let mut e = MyFontEngine::new(
-                    crate::load_font(&crate::default_test_font_path()).expect("font"),
-                    7.5,
-                    y901_ui::Size::new(cw, chh),
-                )
-                .expect("engine");
+                let mut e =
+                    MyFontEngine::new(crate::test_fonts::latin(), 7.5, y901_ui::Size::new(cw, chh))
+                        .expect("engine");
                 let g = e.glyph(ch).expect("l1 glyph").clone();
                 let asz = e.atlas_size() as usize;
                 let mut cov = vec![0u8; (g.width * g.height) as usize];
@@ -565,12 +562,9 @@ mod tests {
             eprintln!("[text-scale] {ch:?} @0.5 形状 MAD = {m:.4}（其中 L1 位图本身 vs 真值 = {m_l1:.4}）");
             measured.push((ch, m, m_l1));
         }
-        // **阈值按字体标定，不同平台不同**：
-        // - Windows（`NSimSun`）：`'A'`@0.5 的形状 MAD 约 0.03，标定阈值 **0.05**；
-        // - Linux（`DejaVuSans`）：`'A'` 的轮廓（斜笔/横杠）与 Windows 字体差异大，
-        //   实测 MAD ≠ 0.1788，按 0.05 会**误报**。'`l'` 形状简单，两平台都在 0.05 内。
-        // 这不是"放宽标准"：它测的是**字体形状**，而字体本就是平台相关的。
-        let mad_threshold: f64 = if cfg!(windows) { 0.05 } else { 0.20 };
+        // 字体 fixture 固定为 DejaVu Sans，阈值不再需要按宿主平台分叉。
+        // DejaVu 的 'A' 斜笔在本机的实测值明显高于 Segoe UI，先用既有 0.20 上限。
+        let mad_threshold: f64 = 0.20;
         let bad: Vec<_> = measured
             .iter()
             .filter(|(_, m, _)| f64::from(*m) > mad_threshold)

@@ -764,6 +764,11 @@ pub struct X11Window {
     rescale: Option<RescaleFactory>,
     /// 当前生效的缩放比（用于判断"是否真的变了"）。
     dpi_scale: f32,
+    /// 运行期缩放已替换 SoftBackend，但尚未清理 `UiTree` 的布局缓存。
+    ///
+    /// `refresh_scale_now` 在 X server 确认前拿不到 `UiTree`，因此只能先记账；
+    /// 下一次 `relayout` 必须显式清空缓存，不能只依赖调用方或 cache key。
+    layout_cache_invalidation_pending: bool,
     /// 最近一次运行期缩放在 X server 确认阶段失败的原因。
     ///
     /// 失败时本地继续使用旧缩放；下一次轮询会重试，因此这里保留诊断而不停止跟随。
@@ -1875,6 +1880,7 @@ impl X11Window {
             want_exit_fs: std::cell::Cell::new(false),
             rescale: None,
             dpi_scale: scale,
+            layout_cache_invalidation_pending: false,
             scale_error: None,
             state_uncertain: false,
             #[cfg(test)]
@@ -3162,6 +3168,9 @@ impl X11Window {
         // X server 已确认 ConfigureWindow；从这里开始才提交本地状态。
         self.soft = soft;
         self.dpi_scale = new_scale;
+        // 新 SoftBackend 拥有新的 FontContext；即使旧缓存使用 legacy revision，
+        // 也不能在本路径上冒误命中风险。真正的 UiTree 清理推迟到 relayout。
+        self.layout_cache_invalidation_pending = true;
         // 已有弹层用的是旧缩放下的字体引擎；必须先销毁，让 render 阶段
         // 用新 dpi_scale 重新走 soft_factory。只 resize 缓冲会让字号/度量错位。
         self.drop_all_native_popup_surfaces();
@@ -5859,6 +5868,9 @@ impl WindowBackend for X11Window {
                 self.rebuild_shm(w, h);
             }
         }
+        if std::mem::take(&mut self.layout_cache_invalidation_pending) {
+            tree.clear_layout_cache();
+        }
         tree.layout(Size::new(w as f32, h as f32), &self.soft);
         tree.invalidate_all();
     }
@@ -6676,13 +6688,8 @@ mod runtime_scale_update_tests {
     fn soft_for(width: u16, height: u16, size: f32) -> SoftBackend {
         let (cw, ch) = y901_render::cell_metrics_for(size);
         let cell = Size::new(cw, ch);
-        let path = y901_render::default_test_font_path();
-        let engine = y901_render::MyFontEngine::new(
-            y901_render::load_font(&path).expect("字体可读"),
-            size,
-            cell,
-        )
-        .expect("字形引擎");
+        let engine = y901_render::MyFontEngine::new(crate::test_fonts::latin(), size, cell)
+            .expect("字形引擎");
         SoftBackend::new(width as u32, height as u32, Box::new(engine), cell, None)
             .expect("软光栅器")
     }
@@ -6806,6 +6813,94 @@ mod runtime_scale_update_tests {
         window
             .present(&vec![0u8; 480 * 320 * 4], 480, 320)
             .expect("重试成功后真实窗口仍可上屏");
+    }
+
+    #[test]
+    fn successful_scale_rebuild_defers_layout_cache_invalidation_until_relayout() {
+        if std::env::var_os("Y901_X11_SCALE").is_some() || std::env::var_os("Y901_DPI").is_some() {
+            eprintln!("[scale-test] 跳过：显式缩放环境变量已设置");
+            return;
+        }
+        let Ok(display) = std::env::var("DISPLAY") else {
+            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+            return;
+        };
+        let _root_resource = ROOT_RESOURCE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let mut window = create_window(&display, "scale cache invalidation");
+        let mut root_conn = Connection::connect(&display).expect("连接根窗口");
+        let info = root_conn.info().clone();
+        let property = intern_atom(&mut root_conn, b"RESOURCE_MANAGER");
+        let backup = root_conn
+            .get_property(info.root, property, 31, 0, 1 << 14, false)
+            .ok()
+            .map(|(_, data)| data);
+
+        let mut tree = UiTree::new(Box::new(y901_ui::layout::Flex::column("scale-cache-root")));
+        window.relayout(&mut tree);
+        let before_rebuild = tree.layout_stats();
+        assert!(
+            !before_rebuild.skipped && before_rebuild.measured > 0,
+            "替换前必须先建立旧 Backend 下的布局缓存：{before_rebuild:?}"
+        );
+        assert_eq!(
+            (tree.root().rect().w, tree.root().rect().h),
+            (BASE_W as f32, BASE_H as f32),
+            "替换前的布局必须使用旧视口"
+        );
+
+        window.set_rescale_factory(
+            1.0,
+            Box::new(move |scale| {
+                Ok(soft_for(
+                    (BASE_W as f32 * scale).round() as u16,
+                    (BASE_H as f32 * scale).round() as u16,
+                    15.0 * scale,
+                ))
+            }),
+        );
+        set_root_resource(&mut root_conn, info.root, property, b"Xft.dpi: 144\n");
+        assert_eq!(window.refresh_scale_now(), Some((360, 240)));
+        assert_eq!(
+            (window.soft().width(), window.soft().height()),
+            (360, 240),
+            "缩放刷新必须实际替换为新的 SoftBackend"
+        );
+        assert!(
+            window.layout_cache_invalidation_pending,
+            "成功替换 SoftBackend 后必须记账，等待 UiTree 可用时清理布局缓存"
+        );
+
+        window.relayout(&mut tree);
+        assert!(
+            !window.layout_cache_invalidation_pending,
+            "relayout 必须消费一次性缓存失效标志"
+        );
+        let after_rebuild = tree.layout_stats();
+        assert!(
+            !after_rebuild.skipped && after_rebuild.measured > 0,
+            "替换后的首次 relayout 必须重新计算布局：{after_rebuild:?}"
+        );
+        assert_eq!(
+            (tree.root().rect().w, tree.root().rect().h),
+            (360.0, 240.0),
+            "替换后的布局必须使用新视口"
+        );
+
+        window.relayout(&mut tree);
+        assert!(
+            tree.layout_stats().skipped,
+            "一次性失效消费后，相同视口再次 relayout 应命中新缓存"
+        );
+
+        set_root_resource(
+            &mut root_conn,
+            info.root,
+            property,
+            backup.as_deref().unwrap_or(b""),
+        );
     }
 
     #[test]

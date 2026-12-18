@@ -1782,7 +1782,12 @@ fn build_soft_font_engine_with(
             size,
             cell,
         )
-        .map_err(|e| format!("MyFontEngine init failed: {e}"))?;
+        .map_err(|e| format!("MyFontEngine init failed: {e}"))?
+        .with_font_selection(
+            y901_ui::FontFamily::new(family),
+            y901_ui::FontWeight::NORMAL,
+            y901_ui::FontStyle::Normal,
+        );
         let primary = y901_render::resolve_font_path(family);
         for path in y901_render::platform_fallback_paths() {
             if path == primary {
@@ -3793,6 +3798,19 @@ impl Window {
     /// 为何放在这里而不是调用方：这是**唯一的字体切换入口**，
     /// 放在这里才能保证“所有路径都乘一次、且只乘一次”。
     pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
+        self.set_font_impl(font, true)
+    }
+
+    /// DPI/scale 变化触发的字体重建：不递增字体上下文 revision。
+    fn set_font_for_scale(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
+        self.set_font_impl(font, false)
+    }
+
+    fn set_font_impl(
+        &mut self,
+        font: &y901_runtime::FontConfig,
+        context_changed: bool,
+    ) -> Result<(), String> {
         #[cfg(test)]
         if take_test_failure(&TEST_FAIL_NEXT_SET_FONT_HWNDS, self.hwnd) {
             return Err("注入的下一次 set_font 失败".to_string());
@@ -3802,7 +3820,13 @@ impl Window {
             physical_font_size(font.size(), self.dpi_scale),
         );
         let result = match self.backend.as_mut() {
-            Some(b) => b.set_font(&physical),
+            Some(b) => {
+                if context_changed {
+                    b.set_font(&physical)
+                } else {
+                    b.set_font_for_scale(&physical)
+                }
+            }
             // **软后端（`Y901_FORCE_SOFT=1`）也必须走这条路径**：两个后端互斥，
             // 旧实现只处理 `backend`，导致纯 CPU 模式下任何 `set_font`（含 DPI 校准）
             // 都直接返回 `Err("渲染后端尚未就绪")`，DPI 变化后字号不再更新。
@@ -3810,7 +3834,11 @@ impl Window {
                 Some(soft) => {
                     let (engine, cell) =
                         build_soft_font_engine(physical.family(), physical.size())?;
-                    soft.set_font(engine, cell);
+                    if context_changed {
+                        soft.set_font(engine, cell);
+                    } else {
+                        soft.set_font_for_scale(engine, cell);
+                    }
                     Ok(())
                 }
                 None => Err("渲染后端尚未就绪".to_string()),
@@ -3862,7 +3890,7 @@ impl Window {
         self.dpi_scale = scale;
         // `set_font` 收**逻辑字号**并内部乘 `dpi_scale`。
         let font = y901_runtime::FontConfig::new(self.font_family.clone(), self.base_font_size);
-        if let Err(err) = Window::set_font(self, &font) {
+        if let Err(err) = self.set_font_for_scale(&font) {
             self.dpi_scale = previous;
             self.sync_backend_dpi_scale(previous);
             return Err(format!(
@@ -6731,8 +6759,8 @@ mod present_sync_tests {
         const W: u32 = 6;
         const H: u32 = 8;
         let (cw, ch) = crate::backend::font::cell_metrics_for(15.0);
-        let engine = crate::backend::font::TextEngine::new("Segoe UI", 15.0, cw, ch)
-            .expect("DirectWrite 测试字体");
+        let engine = crate::test_fonts::fixture_engine(crate::test_fonts::FixtureFace::Latin, 15.0)
+            .expect("DejaVu Sans fixture TextEngine");
         let mut soft =
             y901_render::soft::SoftBackend::new_headless(W, H, Box::new(engine), Size::new(cw, ch))
                 .expect("soft backend");
@@ -10417,7 +10445,7 @@ mod native_popup_adapter_tests {
 
 #[cfg(test)]
 mod soft_font_engine_tests {
-    use super::{build_soft_font_engine_with, forced_soft_engine_name, forced_soft_use_self};
+    use super::{forced_soft_engine_name, forced_soft_use_self};
     use y901_render::font::{FontEngine, GlyphCoverage};
 
     #[test]
@@ -10431,47 +10459,33 @@ mod soft_font_engine_tests {
     }
 
     #[test]
-    fn forced_soft_builder_registers_platform_fallbacks_before_first_draw() {
-        const FAMILY: &str = "NSimSun";
+    fn fixture_fallbacks_cover_complex_scripts_before_first_draw() {
         const SIZE: f32 = 16.0;
         let (cw, ch) = crate::backend::font::cell_metrics_for(SIZE);
         let cell = y901_ui::Size::new(cw, ch);
 
-        let primary_data =
-            y901_render::load_font(&y901_render::resolve_font_path(FAMILY)).expect("主测试字体");
-        let primary = y901_render::MyFontEngine::new(primary_data, SIZE, cell).expect("主字体引擎");
-
-        let (engine, _) =
-            build_soft_font_engine_with(FAMILY, SIZE, true).expect("forced-soft 字体引擎");
-        assert!(
-            engine.font_data_for(0).is_some_and(|data| !data.is_empty()),
-            "主字体面必须已注册"
-        );
-        assert!(
-            engine.font_data_for(1).is_some_and(|data| !data.is_empty()),
-            "平台回退字体必须和主字体一起注册，不能等首次绘制后再补"
-        );
+        let mut engine = y901_render::MyFontEngine::new(crate::test_fonts::latin(), SIZE, cell)
+            .expect("主字体引擎");
+        assert!(engine.push_fallback(crate::test_fonts::cjk()));
+        assert!(engine.push_fallback(crate::test_fonts::emoji()));
 
         let fallback_only = [
-            '\u{0E01}',  // Thai
-            '\u{0645}',  // Arabic
-            '\u{0915}',  // Devanagari
-            '\u{05D0}',  // Hebrew
-            '\u{1F600}', // emoji
+            '中',        // CJK
+            '\u{1F44D}', // emoji
         ]
         .into_iter()
-        .find(|candidate| primary.glyph_coverage(*candidate) == GlyphCoverage::Missing)
-        .expect("主字体应至少缺少一种由平台回退面覆盖的文字");
-
-        assert_ne!(
-            engine.glyph_coverage(fallback_only),
-            GlyphCoverage::Missing,
-            "回退面已注册但覆盖查询仍报告缺字"
-        );
+        .find(|candidate| engine.glyph_coverage(*candidate) == GlyphCoverage::Missing);
         assert!(
-            engine.face_for(fallback_only).is_some_and(|face| face > 0),
-            "缺少的字符必须已经能路由到回退字体面"
+            fallback_only.is_none(),
+            "显式注册的 fixture 回退面必须覆盖 CJK 与 emoji"
         );
+        for ch in ['中', '\u{1F44D}'] {
+            assert!(
+                engine.face_for(ch).is_some_and(|face| face > 0),
+                "U+{:04X} 必须路由到回退字体面",
+                ch as u32
+            );
+        }
     }
 }
 

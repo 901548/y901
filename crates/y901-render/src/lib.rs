@@ -26,11 +26,16 @@
 #![deny(missing_docs)]
 /// 图像缩放（mipmap 生成与采样）。
 pub mod mip;
+#[cfg(test)]
+mod test_fonts;
 
 /// 图集存储与 LRU 驱逐。
 pub mod atlas;
 /// 图集压力回归的共享阈值与 JSON 字段契约。
 pub mod atlas_pressure;
+/// Level 3 后端字体集成接口（T1；`#[doc(hidden)]`，不从 facade 导出）。
+#[doc(hidden)]
+pub mod backend_font;
 /// 字体管理（加载、指标、字形缓存）。
 pub mod font;
 /// 自研 TrueType 光栅器（不依赖 DirectWrite）。

@@ -18,6 +18,8 @@ pub mod backend;
 pub mod ime;
 mod popup_surface;
 pub mod runtime;
+#[cfg(test)]
+mod test_fonts;
 pub mod window;
 
 pub use backend::font::cell_metrics_for;
