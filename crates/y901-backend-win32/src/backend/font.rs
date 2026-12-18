@@ -166,7 +166,16 @@ com_type!(FontCollection, "IDWriteFontCollection");
 com_type!(FontFamily, "IDWriteFontFamily");
 com_type!(Font, "IDWriteFont");
 com_type!(FontFace, "IDWriteFontFace");
+com_type!(FontFile, "IDWriteFontFile");
+com_type!(FontFileLoader, "IDWriteFontFileLoader");
+com_type!(FontFileStream, "IDWriteFontFileStream");
+com_type!(LocalizedStrings, "IDWriteLocalizedStrings");
 com_type!(GlyphRunAnalysis, "IDWriteGlyphRunAnalysis");
+
+// P2.2 的 Windows 字体发现/定位器尚未接入生产 fallback 路径；模块保持编译并由
+// fixture 测试覆盖，避免在完成 P2.6 前改变现有 shaping 行为。
+#[allow(dead_code)]
+pub(crate) mod locator;
 
 // ============================ 结构 ============================
 
@@ -241,12 +250,15 @@ struct FontCollectionVtbl {
     add_ref: AddRefFn,
     release: ReleaseFn,
     // 3：GetFontFamilyCount
-    reserved_1: *const c_void,
+    get_font_family_count: unsafe extern "system" fn(*mut c_void) -> u32,
     // 4：GetFontFamily
     get_font_family: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult,
     // 5：FindFamilyName
     find_family_name:
         unsafe extern "system" fn(*mut c_void, *const u16, *mut u32, *mut BOOL) -> Hresult,
+    // 6：GetFontFromFontFace
+    get_font_from_font_face:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> Hresult,
 }
 
 #[repr(C)]
@@ -254,10 +266,19 @@ struct FontFamilyVtbl {
     query_interface: QueryInterfaceFn,
     add_ref: AddRefFn,
     release: ReleaseFn,
-    // 3..=6：IDWriteFontList + GetFamilyNames
-    reserved_1: [*const c_void; 4],
+    // 3：IDWriteFontList::GetFontCollection
+    get_font_collection: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
+    // 4：IDWriteFontList::GetFontCount
+    get_font_count: unsafe extern "system" fn(*mut c_void) -> u32,
+    // 5：IDWriteFontList::GetFont
+    get_font: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult,
+    // 6：GetFamilyNames
+    get_family_names: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
     // 7：GetFirstMatchingFont
     get_first_matching_font:
+        unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> Hresult,
+    // 8：GetMatchingFonts
+    get_matching_fonts:
         unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> Hresult,
 }
 
@@ -266,8 +287,24 @@ struct FontVtbl {
     query_interface: QueryInterfaceFn,
     add_ref: AddRefFn,
     release: ReleaseFn,
-    // 3..=12
-    reserved_1: [*const c_void; 10],
+    // 3：GetFontFamily
+    get_font_family: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
+    // 4：GetWeight
+    get_weight: unsafe extern "system" fn(*mut c_void) -> i32,
+    // 5：GetStretch
+    get_stretch: unsafe extern "system" fn(*mut c_void) -> i32,
+    // 6：GetStyle
+    get_style: unsafe extern "system" fn(*mut c_void) -> i32,
+    // 7：IsSymbolFont
+    is_symbol_font: unsafe extern "system" fn(*mut c_void) -> BOOL,
+    // 8：GetFaceNames
+    get_face_names: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
+    // 9：GetInformationalStrings
+    reserved_1: *const c_void,
+    // 10：GetSimulations
+    get_simulations: unsafe extern "system" fn(*mut c_void) -> i32,
+    // 11..=12：GetMetrics / HasCharacter
+    reserved_2: [*const c_void; 2],
     // 13：CreateFontFace
     create_font_face: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
 }
@@ -277,8 +314,14 @@ struct FontFaceVtbl {
     query_interface: QueryInterfaceFn,
     add_ref: AddRefFn,
     release: ReleaseFn,
-    // 3..=7
-    reserved_1: [*const c_void; 5],
+    // 3：GetType
+    get_type: unsafe extern "system" fn(*mut c_void) -> i32,
+    // 4：GetFiles
+    get_files: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> Hresult,
+    // 5：GetIndex
+    get_index: unsafe extern "system" fn(*mut c_void) -> u32,
+    // 6..=7：GetSimulations / IsSymbolFont
+    reserved_1: [*const c_void; 2],
     // 8：GetMetrics
     get_metrics: unsafe extern "system" fn(*mut c_void, *mut FontMetrics),
     // 9：GetGlyphCount
@@ -291,6 +334,72 @@ struct FontFaceVtbl {
     /// **码点必须是 32 位**：声明成 *const u16 会让 DWrite 每次读 4 字节，
     /// Release/LTO 下栈布局变化后高 16 位是垃圾值 → 查不到字形（整屏缺字）。
     get_glyph_indices: unsafe extern "system" fn(*mut c_void, *const u32, u32, *mut u16) -> Hresult,
+}
+
+#[repr(C)]
+struct FontFileVtbl {
+    query_interface: QueryInterfaceFn,
+    add_ref: AddRefFn,
+    release: ReleaseFn,
+    // 3：GetReferenceKey
+    get_reference_key:
+        unsafe extern "system" fn(*mut c_void, *mut *const c_void, *mut u32) -> Hresult,
+    // 4：GetLoader
+    get_loader: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
+    // 5：Analyze
+    analyze:
+        unsafe extern "system" fn(*mut c_void, *mut BOOL, *mut i32, *mut i32, *mut u32) -> Hresult,
+}
+
+#[repr(C)]
+struct FontFileLoaderVtbl {
+    query_interface: QueryInterfaceFn,
+    add_ref: AddRefFn,
+    release: ReleaseFn,
+    // 3：CreateStreamFromKey
+    create_stream_from_key:
+        unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut *mut c_void) -> Hresult,
+}
+
+#[repr(C)]
+struct FontFileStreamVtbl {
+    query_interface: QueryInterfaceFn,
+    add_ref: AddRefFn,
+    release: ReleaseFn,
+    // 3：ReadFileFragment
+    read_file_fragment: unsafe extern "system" fn(
+        *mut c_void,
+        *mut *mut c_void,
+        u64,
+        u64,
+        *mut *mut c_void,
+    ) -> Hresult,
+    // 4：ReleaseFileFragment
+    release_file_fragment: unsafe extern "system" fn(*mut c_void, *mut c_void),
+    // 5：GetFileSize
+    get_file_size: unsafe extern "system" fn(*mut c_void, *mut u64) -> Hresult,
+    // 6：GetLastWriteTime
+    get_last_write_time: unsafe extern "system" fn(*mut c_void, *mut u64) -> Hresult,
+}
+
+#[repr(C)]
+struct LocalizedStringsVtbl {
+    query_interface: QueryInterfaceFn,
+    add_ref: AddRefFn,
+    release: ReleaseFn,
+    // 3：GetCount
+    get_count: unsafe extern "system" fn(*mut c_void) -> u32,
+    // 4：FindLocaleName
+    find_locale_name:
+        unsafe extern "system" fn(*mut c_void, *const u16, *mut u32, *mut BOOL) -> Hresult,
+    // 5：GetLocaleNameLength
+    get_locale_name_length: unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> Hresult,
+    // 6：GetLocaleName
+    get_locale_name: unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> Hresult,
+    // 7：GetStringLength
+    get_string_length: unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> Hresult,
+    // 8：GetString
+    get_string: unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> Hresult,
 }
 
 #[repr(C)]
@@ -308,15 +417,42 @@ struct GlyphRunAnalysisVtbl {
 // ============================ DirectWrite 方法 ============================
 
 impl Factory {
+    /// 创建共享 DirectWrite 工厂。
+    ///
+    /// # Safety
+    ///
+    /// 仅执行 `DWriteCreateFactory`，所有参数均由本模块提供且有效。
+    unsafe fn create_shared() -> Result<Self, String> {
+        let mut raw: *mut c_void = null_mut();
+        let hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWRITEFACTORY, &mut raw);
+        if hr < 0 {
+            return Err(format!("DWriteCreateFactory failed: 0x{:08X}", hr as u32));
+        }
+        Self::from_raw(raw).ok_or_else(|| "factory is null".to_string())
+    }
+
     /// # Safety
     ///
     /// `self` 必须是**未释放**的 DirectWrite COM 对象（工厂/字体集合/字体/字形分析等），
     /// 且通过本文件 `com_type!` 生成的拥有型别名持有；输出指针（`*mut *mut c_void` 或结构指针）
     /// 由调用方提供、非空、按接口要求对齐。返回负 HRESULT 时不再读取输出缓冲。
     unsafe fn system_font_collection(&self) -> Result<FontCollection, String> {
+        self.system_font_collection_with_updates(false)
+    }
+
+    /// 获取系统字体集合；`check_for_updates` 为真时请求 DirectWrite 刷新缓存。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite 工厂，输出指针为栈上局部。
+    unsafe fn system_font_collection_with_updates(
+        &self,
+        check_for_updates: bool,
+    ) -> Result<FontCollection, String> {
         let table = vtbl::<FactoryVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
-        let hr = (table.get_system_font_collection)(self.as_ptr(), &mut raw, 0);
+        let check_for_updates: BOOL = if check_for_updates { 1 } else { 0 };
+        let hr = (table.get_system_font_collection)(self.as_ptr(), &mut raw, check_for_updates);
         if hr < 0 {
             return Err(format!(
                 "GetSystemFontCollection failed: 0x{:08X}",
@@ -360,6 +496,32 @@ impl Factory {
 }
 
 impl FontCollection {
+    /// 系统字体集合中的 family 数量。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite 字体集合。
+    unsafe fn family_count(&self) -> u32 {
+        let table = vtbl::<FontCollectionVtbl>(self.as_ptr());
+        (table.get_font_family_count)(self.as_ptr())
+    }
+
+    /// 按集合索引取得 family。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite 字体集合，`index` 在调用时由
+    /// `family_count` 限定。
+    unsafe fn family(&self, index: u32) -> Result<FontFamily, String> {
+        let table = vtbl::<FontCollectionVtbl>(self.as_ptr());
+        let mut raw: *mut c_void = null_mut();
+        let hr = (table.get_font_family)(self.as_ptr(), index, &mut raw);
+        if hr < 0 {
+            return Err(format!("GetFontFamily failed: 0x{:08X}", hr as u32));
+        }
+        FontFamily::from_raw(raw).ok_or_else(|| "font family is null".to_string())
+    }
+
     /// # Safety
     ///
     /// `self` 必须是**未释放**的 DirectWrite COM 对象（工厂/字体集合/字体/字形分析等），
@@ -383,6 +545,47 @@ impl FontCollection {
 }
 
 impl FontFamily {
+    /// family 中的字体数量。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite family 对象。
+    unsafe fn font_count(&self) -> u32 {
+        let table = vtbl::<FontFamilyVtbl>(self.as_ptr());
+        (table.get_font_count)(self.as_ptr())
+    }
+
+    /// 按 family 内索引取得字体。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite family 对象，`index` 在调用时由
+    /// `font_count` 限定。
+    unsafe fn font(&self, index: u32) -> Result<Font, String> {
+        let table = vtbl::<FontFamilyVtbl>(self.as_ptr());
+        let mut raw: *mut c_void = null_mut();
+        let hr = (table.get_font)(self.as_ptr(), index, &mut raw);
+        if hr < 0 {
+            return Err(format!("GetFont failed: 0x{:08X}", hr as u32));
+        }
+        Font::from_raw(raw).ok_or_else(|| "font is null".to_string())
+    }
+
+    /// family 的本地化名称集合。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite family 对象。
+    unsafe fn family_names(&self) -> Result<LocalizedStrings, String> {
+        let table = vtbl::<FontFamilyVtbl>(self.as_ptr());
+        let mut raw: *mut c_void = null_mut();
+        let hr = (table.get_family_names)(self.as_ptr(), &mut raw);
+        if hr < 0 {
+            return Err(format!("GetFamilyNames failed: 0x{:08X}", hr as u32));
+        }
+        LocalizedStrings::from_raw(raw).ok_or_else(|| "family names are null".to_string())
+    }
+
     /// # Safety
     ///
     /// `self` 必须是**未释放**的 DirectWrite COM 对象（工厂/字体集合/字体/字形分析等），
@@ -406,6 +609,47 @@ impl FontFamily {
 }
 
 impl Font {
+    /// DirectWrite 字重。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite 字体对象。
+    unsafe fn weight(&self) -> i32 {
+        let table = vtbl::<FontVtbl>(self.as_ptr());
+        (table.get_weight)(self.as_ptr())
+    }
+
+    /// DirectWrite 宽度类别。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite 字体对象。
+    unsafe fn stretch(&self) -> i32 {
+        let table = vtbl::<FontVtbl>(self.as_ptr());
+        (table.get_stretch)(self.as_ptr())
+    }
+
+    /// DirectWrite 字形样式。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite 字体对象。
+    unsafe fn style(&self) -> i32 {
+        let table = vtbl::<FontVtbl>(self.as_ptr());
+        (table.get_style)(self.as_ptr())
+    }
+
+    /// DirectWrite 合成样式位；非零表示该对象是 bold/oblique 模拟字体，
+    /// 不对应独立的真实 face。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite 字体对象。
+    unsafe fn simulations(&self) -> i32 {
+        let table = vtbl::<FontVtbl>(self.as_ptr());
+        (table.get_simulations)(self.as_ptr())
+    }
+
     /// # Safety
     ///
     /// `self` 必须是**未释放**的 DirectWrite COM 对象（工厂/字体集合/字体/字形分析等），
@@ -423,6 +667,52 @@ impl Font {
 }
 
 impl FontFace {
+    /// 该 face 所属字体文件列表。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font face。返回的每个非空接口都由
+    /// [`FontFile`] 接管所有权并只释放一次。
+    unsafe fn files(&self) -> Result<Vec<FontFile>, String> {
+        let table = vtbl::<FontFaceVtbl>(self.as_ptr());
+        let mut count = 0u32;
+        let hr = (table.get_files)(self.as_ptr(), &mut count, null_mut());
+        if hr < 0 {
+            return Err(format!("GetFiles(count) failed: 0x{:08X}", hr as u32));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut raw = vec![null_mut::<c_void>(); count as usize];
+        let hr = (table.get_files)(self.as_ptr(), &mut count, raw.as_mut_ptr());
+        if hr < 0 {
+            for pointer in raw {
+                release(pointer);
+            }
+            return Err(format!("GetFiles failed: 0x{:08X}", hr as u32));
+        }
+
+        let returned = (count as usize).min(raw.len());
+        let mut files = Vec::with_capacity(returned);
+        for pointer in raw.into_iter().take(returned) {
+            if let Some(file) = FontFile::from_raw(pointer) {
+                files.push(file);
+            }
+        }
+        Ok(files)
+    }
+
+    /// TTC/OTC collection 内的 face 序号；普通 TTF/OTF 为 `0`。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font face。
+    unsafe fn index(&self) -> u32 {
+        let table = vtbl::<FontFaceVtbl>(self.as_ptr());
+        (table.get_index)(self.as_ptr())
+    }
+
     /// # Safety
     ///
     /// `self` 必须是**未释放**的 DirectWrite COM 对象（工厂/字体集合/字体/字形分析等），
@@ -469,6 +759,191 @@ impl FontFace {
             ));
         }
         Ok(glyph)
+    }
+}
+
+impl FontFile {
+    /// 复制 DirectWrite 字体文件的 reference key。
+    ///
+    /// DirectWrite 只保证 key 指针在 file 对象存活期间有效，因此这里立即复制。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font file。
+    unsafe fn reference_key(&self) -> Result<Vec<u8>, String> {
+        let table = vtbl::<FontFileVtbl>(self.as_ptr());
+        let mut pointer: *const c_void = null();
+        let mut length = 0u32;
+        let hr = (table.get_reference_key)(self.as_ptr(), &mut pointer, &mut length);
+        if hr < 0 {
+            return Err(format!("GetReferenceKey failed: 0x{:08X}", hr as u32));
+        }
+        if pointer.is_null() || length == 0 {
+            return Err("font file reference key is empty".to_string());
+        }
+        Ok(std::slice::from_raw_parts(pointer as *const u8, length as usize).to_vec())
+    }
+
+    /// 字体文件 loader。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font file。
+    unsafe fn loader(&self) -> Result<FontFileLoader, String> {
+        let table = vtbl::<FontFileVtbl>(self.as_ptr());
+        let mut raw: *mut c_void = null_mut();
+        let hr = (table.get_loader)(self.as_ptr(), &mut raw);
+        if hr < 0 {
+            return Err(format!("GetLoader failed: 0x{:08X}", hr as u32));
+        }
+        FontFileLoader::from_raw(raw).ok_or_else(|| "font file loader is null".to_string())
+    }
+}
+
+impl FontFileLoader {
+    /// 根据 file reference key 创建字体字节流。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font file loader，`key` 必须来自同一
+    /// loader 产出的 [`FontFile::reference_key`]。
+    unsafe fn create_stream_from_key(&self, key: &[u8]) -> Result<FontFileStream, String> {
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| format!("font file reference key is too large: {} bytes", key.len()))?;
+        let table = vtbl::<FontFileLoaderVtbl>(self.as_ptr());
+        let mut raw: *mut c_void = null_mut();
+        let hr = (table.create_stream_from_key)(
+            self.as_ptr(),
+            key.as_ptr() as *const c_void,
+            key_len,
+            &mut raw,
+        );
+        if hr < 0 {
+            return Err(format!("CreateStreamFromKey failed: 0x{:08X}", hr as u32));
+        }
+        FontFileStream::from_raw(raw).ok_or_else(|| "font file stream is null".to_string())
+    }
+}
+
+impl FontFileStream {
+    /// 字体文件总字节数。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font file stream。
+    unsafe fn size(&self) -> Result<u64, String> {
+        let table = vtbl::<FontFileStreamVtbl>(self.as_ptr());
+        let mut size = 0u64;
+        let hr = (table.get_file_size)(self.as_ptr(), &mut size);
+        if hr < 0 {
+            return Err(format!("GetFileSize failed: 0x{:08X}", hr as u32));
+        }
+        Ok(size)
+    }
+
+    /// 字体文件最后写入时间；不可用时返回 `None`，不阻止字体加载。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font file stream。
+    unsafe fn last_write_time(&self) -> Option<u64> {
+        let table = vtbl::<FontFileStreamVtbl>(self.as_ptr());
+        let mut time = 0u64;
+        let hr = (table.get_last_write_time)(self.as_ptr(), &mut time);
+        (hr >= 0).then_some(time)
+    }
+
+    /// 读取完整字体文件字节。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite font file stream；fragment 指针只在
+    /// `ReleaseFileFragment` 前有效，本函数在释放前完成复制。
+    unsafe fn read_all(&self) -> Result<Vec<u8>, String> {
+        let size = self.size()?;
+        let size_usize = usize::try_from(size)
+            .map_err(|_| format!("font file is too large for this process: {size} bytes"))?;
+        if size_usize == 0 {
+            return Ok(Vec::new());
+        }
+        if size_usize > isize::MAX as usize {
+            return Err(format!(
+                "font file is too large for a single slice: {size} bytes"
+            ));
+        }
+
+        let table = vtbl::<FontFileStreamVtbl>(self.as_ptr());
+        let mut fragment: *mut c_void = null_mut();
+        let mut context: *mut c_void = null_mut();
+        let hr = (table.read_file_fragment)(self.as_ptr(), &mut fragment, 0, size, &mut context);
+        if hr < 0 {
+            return Err(format!("ReadFileFragment failed: 0x{:08X}", hr as u32));
+        }
+        if fragment.is_null() {
+            (table.release_file_fragment)(self.as_ptr(), context);
+            return Err("ReadFileFragment returned a null fragment".to_string());
+        }
+
+        let bytes = std::slice::from_raw_parts(fragment as *const u8, size_usize).to_vec();
+        (table.release_file_fragment)(self.as_ptr(), context);
+        Ok(bytes)
+    }
+}
+
+impl LocalizedStrings {
+    /// 字符串数量。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite localized strings 对象。
+    unsafe fn count(&self) -> u32 {
+        let table = vtbl::<LocalizedStringsVtbl>(self.as_ptr());
+        (table.get_count)(self.as_ptr())
+    }
+
+    /// 查找指定 locale（必须包含结尾 NUL）的索引。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite localized strings 对象。
+    unsafe fn find_locale_name(&self, locale: &[u16]) -> Result<Option<u32>, String> {
+        let table = vtbl::<LocalizedStringsVtbl>(self.as_ptr());
+        let mut index = 0u32;
+        let mut exists: BOOL = 0;
+        let hr = (table.find_locale_name)(self.as_ptr(), locale.as_ptr(), &mut index, &mut exists);
+        if hr < 0 {
+            return Err(format!("FindLocaleName failed: 0x{:08X}", hr as u32));
+        }
+        Ok((exists != 0).then_some(index))
+    }
+
+    /// 按索引读取 UTF-16 字符串。
+    ///
+    /// # Safety
+    ///
+    /// `self` 必须是未释放的 DirectWrite localized strings 对象，`index` 必须
+    /// 小于 [`Self::count`]。
+    unsafe fn string(&self, index: u32) -> Result<String, String> {
+        let table = vtbl::<LocalizedStringsVtbl>(self.as_ptr());
+        let mut length = 0u32;
+        let hr = (table.get_string_length)(self.as_ptr(), index, &mut length);
+        if hr < 0 {
+            return Err(format!("GetStringLength failed: 0x{:08X}", hr as u32));
+        }
+        let capacity = length
+            .checked_add(1)
+            .ok_or_else(|| "localized string is too long".to_string())?;
+        let mut buffer = vec![0u16; capacity as usize];
+        let hr = (table.get_string)(self.as_ptr(), index, buffer.as_mut_ptr(), capacity);
+        if hr < 0 {
+            return Err(format!("GetString failed: 0x{:08X}", hr as u32));
+        }
+        let end = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        String::from_utf16(&buffer[..end])
+            .map_err(|error| format!("localized string is not valid UTF-16: {error}"))
     }
 }
 

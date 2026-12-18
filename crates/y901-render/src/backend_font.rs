@@ -520,6 +520,42 @@ impl FontContext {
         Ok(next)
     }
 
+    /// 从当前目录原子删除一个字体资源。
+    ///
+    /// 资源不存在时保持当前 snapshot 与 revision；存在时发布不含该资源的
+    /// 新 catalog 并递增 revision。失败时旧 catalog 与 revision 均不变。
+    pub fn remove_resource(
+        &self,
+        resource: FontResourceId,
+    ) -> Result<FontContextRevision, FontContextError> {
+        let mut state = self.lock_state();
+        let current = Arc::clone(&state.snapshot);
+        let next_catalog = current.catalog.without_resource(resource);
+        if next_catalog == *current.catalog {
+            return Ok(current.revision);
+        }
+        let next = current.revision.checked_next()?;
+        state.snapshot = Arc::new(FontContextSnapshot {
+            revision: next,
+            policy: current.policy.clone(),
+            catalog: Arc::new(next_catalog),
+        });
+        Ok(next)
+    }
+
+    /// 使用当前 snapshot 的 catalog 与 policy 解析字体请求。
+    pub fn resolve_font(
+        &self,
+        family: &FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        stretch: FontStretch,
+    ) -> Result<ResolvedFont, FontResolveError> {
+        let snapshot = self.snapshot();
+        FontResolver::new(snapshot.catalog().as_ref(), snapshot.policy())
+            .resolve(family, weight, style, stretch)
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, FontContextState> {
         self.state
             .lock()
@@ -703,6 +739,78 @@ impl From<FontContextError> for FaceSlotError {
     }
 }
 
+/// 字体资源来源。
+///
+/// 来源只描述字体如何进入目录，不参与 [`ResolvedFaceId`] 的身份计算；
+/// 同一份字节从不同来源加载时仍是不同资源快照，但来源变化会改变目录的
+/// 解析与缓存语义，因此进入 [`FontCatalog`] 相等性判断。同一 family、weight、
+/// style 与 stretch 下，解析优先级为 `ExplicitBytes > AppPrivate > System`。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FontSource {
+    /// 平台系统字体目录中的字体。
+    System,
+    /// 应用私有字体目录中的字体。
+    AppPrivate,
+    /// 调用方显式注册的字体字节。
+    ExplicitBytes,
+}
+
+/// OpenType `usWidthClass` 字体宽度轴（`1..=9`）。
+///
+/// 当前 `y901-ui` 公共契约尚未暴露 `FontStretch`；本类型只在隐藏的
+/// `backend_font` 集成层使用，默认值为 [`FontStretch::NORMAL`]。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FontStretch(u16);
+
+impl FontStretch {
+    /// 最窄宽度（`1`）。
+    pub const ULTRA_CONDENSED: Self = Self(1);
+    /// 极窄宽度（`2`）。
+    pub const EXTRA_CONDENSED: Self = Self(2);
+    /// 窄宽度（`3`）。
+    pub const CONDENSED: Self = Self(3);
+    /// 半窄宽度（`4`）。
+    pub const SEMI_CONDENSED: Self = Self(4);
+    /// 正常宽度（`5`）。
+    pub const NORMAL: Self = Self(5);
+    /// 半宽宽度（`6`）。
+    pub const SEMI_EXPANDED: Self = Self(6);
+    /// 宽宽度（`7`）。
+    pub const EXPANDED: Self = Self(7);
+    /// 极宽宽度（`8`）。
+    pub const EXTRA_EXPANDED: Self = Self(8);
+    /// 最宽宽度（`9`）。
+    pub const ULTRA_EXPANDED: Self = Self(9);
+
+    /// 构造合法宽度类别；`1..=9` 之外返回 `None`。
+    pub const fn new(class: u16) -> Option<Self> {
+        if class >= 1 && class <= 9 {
+            Some(Self(class))
+        } else {
+            None
+        }
+    }
+
+    /// 原始 `usWidthClass` 数值。
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl Default for FontStretch {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
+impl From<ttf_parser::Width> for FontStretch {
+    fn from(value: ttf_parser::Width) -> Self {
+        Self(value.to_number())
+    }
+}
+
 /// 一个已经验证过的字体 face：完整资源字节、collection face index 与同源度量。
 ///
 /// `data` 始终是完整字体资源（TTC/OTC 保留整个 collection）；`id.face_index`
@@ -714,6 +822,7 @@ pub struct FaceSlot {
     id: ResolvedFaceId,
     resource: Arc<FontResourceSnapshot>,
     metrics: RawFontMetrics,
+    stretch: FontStretch,
 }
 
 impl FaceSlot {
@@ -766,10 +875,12 @@ impl FaceSlot {
             f32::from(face.line_gap()),
             face.units_per_em(),
         );
+        let stretch = FontStretch::from(face.width());
         Ok(Self {
             id: ResolvedFaceId::new(context, resource.id(), face_index, variation),
             resource,
             metrics,
+            stretch,
         })
     }
 
@@ -798,6 +909,11 @@ impl FaceSlot {
         self.id.face_index()
     }
 
+    /// 该 face 声明的 OpenType 宽度类别。
+    pub fn stretch(&self) -> FontStretch {
+        self.stretch
+    }
+
     /// 复制同一资源快照、face index 与已验证度量，但改绑到另一个字体上下文。
     ///
     /// 用于 backend 把自己的 `FontContextIdentity` 采纳为引擎内 face 身份；
@@ -813,6 +929,7 @@ impl FaceSlot {
             ),
             resource: Arc::clone(&self.resource),
             metrics: self.metrics,
+            stretch: self.stretch,
         }
     }
 }
@@ -842,6 +959,8 @@ struct CatalogEntry {
     family: FontFamily,
     weight: FontWeight,
     style: FontStyle,
+    stretch: FontStretch,
+    source: FontSource,
     slot: Arc<FaceSlot>,
 }
 
@@ -892,9 +1011,10 @@ impl FaceTable {
 /// 不可变字体目录快照。
 ///
 /// 目录只保存已经验证的 [`FaceSlot`]，并按显式、与枚举顺序无关的规则排序。
-/// 候选优先级依次为 family 匹配等级、style 接近度、weight 距离、较小 weight、
-/// collection face index、字体字节字典序、resource ID；前六项不依赖加载顺序，
-/// resource ID 只在字节完全相同时作为进程内最终 tie-break。
+/// 候选优先级依次为 family 匹配等级、style 接近度、stretch 距离、较小 stretch、
+/// weight 距离、较小 weight、source 优先级（`ExplicitBytes > AppPrivate > System`）、
+/// collection face index、字体字节字典序、resource ID；resource ID 只在字节完全
+/// 相同时作为进程内最终 tie-break。
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct FontCatalog {
@@ -915,6 +1035,8 @@ impl PartialEq for FontCatalog {
                     left.family == right.family
                         && left.weight == right.weight
                         && left.style == right.style
+                        && left.stretch == right.stretch
+                        && left.source == right.source
                         && left.slot.id() == right.slot.id()
                 })
     }
@@ -977,36 +1099,90 @@ impl FontCatalog {
         weight: FontWeight,
         style: FontStyle,
     ) -> Option<Arc<FaceSlot>> {
+        self.resolve_with_stretch(family, weight, style, FontStretch::NORMAL)
+    }
+
+    /// 按显式排序规则选择最匹配的 face，并把宽度类别纳入匹配。
+    pub fn resolve_with_stretch(
+        &self,
+        family: &FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        stretch: FontStretch,
+    ) -> Option<Arc<FaceSlot>> {
+        self.resolve_entry(family, weight, style, stretch)
+            .map(|entry| Arc::clone(&entry.slot))
+    }
+
+    /// 返回移除指定资源后得到的新目录。
+    ///
+    /// 资源不存在时返回内容相同的目录；原目录保持不变。
+    pub fn without_resource(&self, resource: FontResourceId) -> Self {
+        let entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.slot.id().resource() != resource)
+            .cloned()
+            .collect();
+        let face_table = FaceTable::from_faces(
+            entries
+                .iter()
+                .map(|entry| Arc::clone(&entry.slot))
+                .collect(),
+        );
+        Self {
+            context: self.context,
+            entries: Arc::from(entries),
+            face_table,
+        }
+    }
+
+    fn resolve_entry(
+        &self,
+        family: &FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        stretch: FontStretch,
+    ) -> Option<&CatalogEntry> {
+        type CandidateRank = (u8, u8, u16, u16, u32, u16, u8, u32);
+
         fn rank(
             entry: &CatalogEntry,
             family: &FontFamily,
             weight: FontWeight,
             style: FontStyle,
-        ) -> Option<(u8, u8, u32, u16, u32)> {
+            stretch: FontStretch,
+        ) -> Option<CandidateRank> {
             let family_rank = family_match_rank(&entry.family, family)?;
             let weight_distance =
                 (i32::from(entry.weight.get()) - i32::from(weight.get())).unsigned_abs();
+            let stretch_distance =
+                (i32::from(entry.stretch.get()) - i32::from(stretch.get())).unsigned_abs() as u16;
             Some((
                 family_rank,
                 style_match_rank(entry.style, style),
+                stretch_distance,
+                entry.stretch.get(),
                 weight_distance,
                 entry.weight.get(),
+                source_priority(entry.source),
                 entry.slot.face_index(),
             ))
         }
 
         self.entries
             .iter()
-            .filter(|entry| rank(entry, family, weight, style).is_some())
+            .filter(|entry| rank(entry, family, weight, style, stretch).is_some())
             .min_by(|left, right| {
-                let left_rank = rank(left, family, weight, style).expect("filtered candidate");
-                let right_rank = rank(right, family, weight, style).expect("filtered candidate");
+                let left_rank =
+                    rank(left, family, weight, style, stretch).expect("filtered candidate");
+                let right_rank =
+                    rank(right, family, weight, style, stretch).expect("filtered candidate");
                 left_rank
                     .cmp(&right_rank)
                     .then_with(|| left.slot.data().as_ref().cmp(right.slot.data().as_ref()))
                     .then_with(|| left.slot.id().resource().cmp(&right.slot.id().resource()))
             })
-            .map(|entry| Arc::clone(&entry.slot))
     }
 }
 
@@ -1027,13 +1203,29 @@ impl FontCatalogBuilder {
         style: FontStyle,
         slot: Arc<FaceSlot>,
     ) -> Result<(), FontCatalogError> {
+        self.add_face_with_metadata(family, weight, style, FontSource::ExplicitBytes, slot)
+            .map(|_| ())
+    }
+
+    /// 添加一个带来源元数据的已验证 face；宽度类别从 face 本身读取。
+    pub fn add_face_with_metadata(
+        &mut self,
+        family: FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        source: FontSource,
+        slot: Arc<FaceSlot>,
+    ) -> Result<(), FontCatalogError> {
         if slot.id().context() != self.context {
             return Err(FontCatalogError::ContextMismatch);
         }
+        let stretch = slot.stretch();
         self.entries.push(CatalogEntry {
             family,
             weight,
             style,
+            stretch,
+            source,
             slot,
         });
         Ok(())
@@ -1052,7 +1244,9 @@ impl FontCatalogBuilder {
                 .as_str()
                 .cmp(right.family.as_str())
                 .then_with(|| style_order(left.style).cmp(&style_order(right.style)))
+                .then_with(|| left.stretch.cmp(&right.stretch))
                 .then_with(|| left.weight.cmp(&right.weight))
+                .then_with(|| source_priority(left.source).cmp(&source_priority(right.source)))
                 .then_with(|| left.slot.face_index().cmp(&right.slot.face_index()))
                 .then_with(|| left.slot.data().as_ref().cmp(right.slot.data().as_ref()))
                 .then_with(|| {
@@ -1097,6 +1291,107 @@ fn style_order(style: FontStyle) -> u8 {
         FontStyle::Normal => 0,
         FontStyle::Italic => 1,
         FontStyle::Oblique => 2,
+    }
+}
+
+fn source_priority(source: FontSource) -> u8 {
+    match source {
+        FontSource::ExplicitBytes => 0,
+        FontSource::AppPrivate => 1,
+        FontSource::System => 2,
+    }
+}
+
+/// 按 [`FontPolicy`] 的候选顺序解析字体请求。
+///
+/// 解析顺序固定为：主字族，然后按 `FontPolicy::fallback()` 的声明顺序逐个
+/// 尝试；每个候选字族内部使用 [`FontCatalog::resolve_with_stretch`] 的确定性
+/// 排序。重复的 `ResolvedFaceId` 只保留首次出现的候选。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolver<'a> {
+    catalog: &'a FontCatalog,
+    policy: &'a FontPolicy,
+}
+
+impl<'a> FontResolver<'a> {
+    /// 绑定不可变目录与上下文策略。
+    pub fn new(catalog: &'a FontCatalog, policy: &'a FontPolicy) -> Self {
+        Self { catalog, policy }
+    }
+
+    /// 解析字体请求。
+    pub fn resolve(
+        &self,
+        family: &FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        stretch: FontStretch,
+    ) -> Result<ResolvedFont, FontResolveError> {
+        self.resolve_with_metadata(family, weight, style, stretch)
+            .map(|(resolved, _)| resolved)
+    }
+
+    /// 解析字体请求并返回实际命中的目录条目元数据。
+    pub fn resolve_with_metadata(
+        &self,
+        family: &FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        stretch: FontStretch,
+    ) -> Result<(ResolvedFont, FontSource), FontResolveError> {
+        let entry = self.resolve_entry(family, weight, style, stretch)?;
+        Ok((
+            ResolvedFont::from_face_slot(
+                Arc::clone(&entry.slot),
+                entry.family.clone(),
+                entry.weight,
+                entry.style,
+            ),
+            entry.source,
+        ))
+    }
+
+    /// 按策略顺序返回所有不重复的候选 face。
+    pub fn candidates(
+        &self,
+        family: &FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        stretch: FontStretch,
+    ) -> Vec<Arc<FaceSlot>> {
+        let mut seen: Vec<ResolvedFaceId> = Vec::new();
+        let mut result = Vec::new();
+        for candidate in std::iter::once(family).chain(self.policy.fallback().families()) {
+            if let Some(entry) = self
+                .catalog
+                .resolve_entry(candidate, weight, style, stretch)
+            {
+                if !seen.contains(entry.slot.id()) {
+                    seen.push(entry.slot.id().clone());
+                    result.push(Arc::clone(&entry.slot));
+                }
+            }
+        }
+        result
+    }
+
+    fn resolve_entry(
+        &self,
+        family: &FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+        stretch: FontStretch,
+    ) -> Result<&'a CatalogEntry, FontResolveError> {
+        for candidate in std::iter::once(family).chain(self.policy.fallback().families()) {
+            if let Some(entry) = self
+                .catalog
+                .resolve_entry(candidate, weight, style, stretch)
+            {
+                return Ok(entry);
+            }
+        }
+        Err(FontResolveError::NotFound)
     }
 }
 
@@ -1171,7 +1466,9 @@ impl RawFontMetrics {
 /// 后端解析出的字体 face 数据。
 ///
 /// T1 冻结数据形状：shaping 与 rasterization 必须消费同一份 `data` 与
-/// `face_id.face_index`，不得仅凭 family name 重新查询系统字体。
+/// `face_id.face_index`，不得仅凭 family name 重新查询系统字体。由
+/// [`FontResolver`] 或 [`FontContext::resolve_font`] 构造的结果携带实际命中的
+/// catalog 条目元数据，而不是请求中的 weight/style。
 #[derive(Clone)]
 pub struct ResolvedFont {
     face_id: ResolvedFaceId,
@@ -1228,17 +1525,17 @@ impl ResolvedFont {
         &self.face_id
     }
 
-    /// 解析时的字族。
+    /// 实际命中的字族。
     pub fn family(&self) -> &FontFamily {
         &self.family
     }
 
-    /// 解析时的字重。
+    /// 实际命中的字重。
     pub fn weight(&self) -> FontWeight {
         self.weight
     }
 
-    /// 解析时的字形样式。
+    /// 实际命中的字形样式。
     pub fn style(&self) -> FontStyle {
         self.style
     }
@@ -2107,5 +2404,401 @@ mod tests {
         for reader in readers {
             reader.join().expect("reader thread");
         }
+    }
+
+    #[test]
+    fn font_stretch_validates_open_type_width_classes_and_defaults_to_normal() {
+        assert_eq!(FontStretch::default(), FontStretch::NORMAL);
+        assert_eq!(FontStretch::NORMAL.get(), 5);
+        assert_eq!(FontStretch::new(0), None);
+        assert_eq!(FontStretch::new(1), Some(FontStretch::ULTRA_CONDENSED));
+        assert_eq!(FontStretch::new(9), Some(FontStretch::ULTRA_EXPANDED));
+        assert_eq!(FontStretch::new(10), None);
+    }
+
+    #[test]
+    fn catalog_tracks_face_stretch_from_font_data() {
+        let context = fixture_context();
+        let slot = fixture_face(context);
+        assert_eq!(
+            slot.stretch(),
+            FontStretch::from(
+                ttf_parser::Face::parse(slot.data(), slot.face_index())
+                    .expect("fixture face")
+                    .width()
+            )
+        );
+
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face(
+                FontFamily::new("Stretch"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                slot,
+            )
+            .expect("face");
+        let catalog = builder.build();
+        assert_eq!(
+            catalog
+                .resolve_with_stretch(
+                    &FontFamily::new("Stretch"),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::CONDENSED,
+                )
+                .expect("resolved")
+                .stretch(),
+            FontStretch::NORMAL
+        );
+    }
+
+    #[test]
+    fn catalog_equality_distinguishes_source_metadata_for_same_face() {
+        let context = fixture_context();
+        let slot = fixture_face(context);
+
+        let mut system = FontCatalog::builder(context);
+        system
+            .add_face_with_metadata(
+                FontFamily::new("Source"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontSource::System,
+                Arc::clone(&slot),
+            )
+            .expect("system face");
+
+        let mut explicit = FontCatalog::builder(context);
+        explicit
+            .add_face_with_metadata(
+                FontFamily::new("Source"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontSource::ExplicitBytes,
+                slot,
+            )
+            .expect("explicit face");
+
+        assert_ne!(
+            system.build(),
+            explicit.build(),
+            "来源是解析和缓存语义的一部分，必须进入 catalog 相等性"
+        );
+    }
+
+    #[test]
+    fn catalog_resolution_prefers_explicit_bytes_over_system_for_same_face_request() {
+        let context = fixture_context();
+        let system = fixture_face_bytes(context, crate::test_fonts::latin());
+        let explicit = fixture_face_bytes(context, crate::test_fonts::latin());
+
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face_with_metadata(
+                FontFamily::new("Source"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontSource::System,
+                Arc::clone(&system),
+            )
+            .expect("system face");
+        builder
+            .add_face_with_metadata(
+                FontFamily::new("Source"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontSource::ExplicitBytes,
+                Arc::clone(&explicit),
+            )
+            .expect("explicit face");
+        let catalog = builder.build();
+
+        assert_eq!(catalog.entries[0].source, FontSource::ExplicitBytes);
+        assert_eq!(catalog.entries[1].source, FontSource::System);
+
+        let policy = FontPolicy::new();
+        let resolver = FontResolver::new(&catalog, &policy);
+        let (resolved, source) = resolver
+            .resolve_with_metadata(
+                &FontFamily::new("Source"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolves");
+        assert_eq!(source, FontSource::ExplicitBytes);
+        assert_eq!(resolved.face_id(), explicit.id());
+        assert_ne!(resolved.face_id(), system.id());
+    }
+
+    #[test]
+    fn font_resolver_prefers_primary_family_then_policy_fallback_order() {
+        let context = fixture_context();
+        let latin = fixture_face_bytes(context, crate::test_fonts::latin());
+        let mono = fixture_face_bytes(context, crate::test_fonts::latin_mono());
+
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face(
+                FontFamily::new("Primary"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                Arc::clone(&latin),
+            )
+            .expect("primary");
+        builder
+            .add_face(
+                FontFamily::new("FallbackOne"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                Arc::clone(&mono),
+            )
+            .expect("fallback one");
+        builder
+            .add_face(
+                FontFamily::new("FallbackTwo"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                Arc::clone(&latin),
+            )
+            .expect("fallback two");
+        let catalog = builder.build();
+
+        let policy = FontPolicy::with_fallback(FontFallback::new([
+            FontFamily::new("FallbackOne"),
+            FontFamily::new("FallbackTwo"),
+        ]));
+        let resolver = FontResolver::new(&catalog, &policy);
+
+        let primary = resolver
+            .resolve(
+                &FontFamily::new("Primary"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("primary resolves");
+        assert_eq!(primary.face_id(), latin.id());
+
+        let fallback = resolver
+            .resolve(
+                &FontFamily::new("Missing"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("fallback resolves");
+        assert_eq!(fallback.face_id(), mono.id());
+
+        let candidates = resolver.candidates(
+            &FontFamily::new("Missing"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            FontStretch::NORMAL,
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|slot| slot.id().clone())
+                .collect::<Vec<_>>(),
+            vec![mono.id().clone(), latin.id().clone()]
+        );
+    }
+
+    #[test]
+    fn font_resolver_reports_not_found_without_candidates() {
+        let context = fixture_context();
+        let catalog = FontCatalog::builder(context).build();
+        let policy = FontPolicy::new();
+        let resolver = FontResolver::new(&catalog, &policy);
+        assert!(matches!(
+            resolver.resolve(
+                &FontFamily::new("Missing"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            ),
+            Err(FontResolveError::NotFound)
+        ));
+        assert!(resolver
+            .candidates(
+                &FontFamily::new("Missing"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .is_empty());
+    }
+
+    #[test]
+    fn font_resolver_deduplicates_candidates_by_resolved_face_id() {
+        let context = fixture_context();
+        let latin = fixture_face_bytes(context, crate::test_fonts::latin());
+
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face(
+                FontFamily::new("Primary"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                Arc::clone(&latin),
+            )
+            .expect("primary");
+        builder
+            .add_face(
+                FontFamily::new("Alias"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                latin,
+            )
+            .expect("alias");
+        let catalog = builder.build();
+        let policy = FontPolicy::with_fallback(FontFallback::new([
+            FontFamily::new("Primary"),
+            FontFamily::new("Alias"),
+        ]));
+        let resolver = FontResolver::new(&catalog, &policy);
+        assert_eq!(
+            resolver
+                .candidates(
+                    &FontFamily::new("Primary"),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::NORMAL,
+                )
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn remove_resource_updates_revision_only_when_resource_exists() {
+        let context = fixture_context();
+        let slot = fixture_face(context);
+        let policy = FontPolicy::with_fallback(FontFallback::new([FontFamily::new("Fallback")]));
+        let font_context = FontContext::with_identity(context, policy.clone()).expect("context");
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face(
+                FontFamily::new("Removable"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                Arc::clone(&slot),
+            )
+            .expect("face");
+        let revision = font_context
+            .replace_catalog(builder.build())
+            .expect("replace");
+        assert_eq!(revision.get(), 2);
+        let old_snapshot = font_context.snapshot();
+
+        let missing = FontResourceId::from_nonzero(u64::MAX - 1).expect("resource");
+        assert_eq!(font_context.remove_resource(missing), Ok(revision));
+        assert_eq!(font_context.policy(), policy, "删除资源不得改变 policy");
+        assert_eq!(old_snapshot.revision(), revision);
+        assert!(old_snapshot
+            .catalog()
+            .resolve(
+                &FontFamily::new("Removable"),
+                FontWeight::NORMAL,
+                FontStyle::Normal
+            )
+            .is_some());
+
+        let removed = font_context
+            .remove_resource(slot.id().resource())
+            .expect("remove");
+        assert_eq!(removed.get(), 3);
+        assert!(font_context.catalog().is_empty());
+        assert_eq!(font_context.policy(), policy, "删除资源不得改变 policy");
+        assert!(
+            old_snapshot
+                .catalog()
+                .resolve(
+                    &FontFamily::new("Removable"),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal
+                )
+                .is_some(),
+            "删除资源后旧 snapshot 必须保持有效"
+        );
+        assert_eq!(
+            font_context.remove_resource(slot.id().resource()),
+            Ok(removed),
+            "重复删除不存在的资源不得递增 revision"
+        );
+    }
+
+    #[test]
+    fn resolve_font_uses_one_snapshot_of_catalog_and_policy() {
+        let context = fixture_context();
+        let slot = fixture_face(context);
+        let font_context = FontContext::with_identity(
+            context,
+            FontPolicy::with_fallback(FontFallback::new([FontFamily::new("Fallback")])),
+        )
+        .expect("context");
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face(
+                FontFamily::new("Fallback"),
+                FontWeight::BOLD,
+                FontStyle::Italic,
+                Arc::clone(&slot),
+            )
+            .expect("fallback face");
+        font_context
+            .replace_catalog(builder.build())
+            .expect("replace");
+
+        let resolved = font_context
+            .resolve_font(
+                &FontFamily::new("Missing"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("fallback resolves");
+        assert_eq!(resolved.face_id(), slot.id());
+        assert_eq!(resolved.family(), &FontFamily::new("Fallback"));
+        assert_eq!(resolved.weight(), FontWeight::BOLD);
+        assert_eq!(resolved.style(), FontStyle::Italic);
+
+        let snapshot = font_context.snapshot();
+        let revision = snapshot.revision();
+        assert_eq!(revision.get(), 2);
+    }
+
+    #[test]
+    fn font_resolver_returns_actual_hit_metadata_instead_of_request_metadata() {
+        let context = fixture_context();
+        let slot = fixture_face(context);
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face(
+                FontFamily::new("Fallback"),
+                FontWeight::BOLD,
+                FontStyle::Italic,
+                Arc::clone(&slot),
+            )
+            .expect("fallback face");
+        let catalog = builder.build();
+        let policy = FontPolicy::with_fallback(FontFallback::new([FontFamily::new("Fallback")]));
+        let resolver = FontResolver::new(&catalog, &policy);
+
+        let (resolved, source) = resolver
+            .resolve_with_metadata(
+                &FontFamily::new("Missing"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("fallback resolves");
+        assert_eq!(resolved.face_id(), slot.id());
+        assert_eq!(resolved.family(), &FontFamily::new("Fallback"));
+        assert_eq!(resolved.weight(), FontWeight::BOLD);
+        assert_eq!(resolved.style(), FontStyle::Italic);
+        assert_eq!(source, FontSource::ExplicitBytes);
     }
 }

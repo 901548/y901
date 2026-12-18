@@ -86,6 +86,13 @@ pub(crate) struct FixtureCollection {
     pub(crate) collection: IDWriteFontCollection1,
 }
 
+impl FixtureCollection {
+    /// 交出 fixture 的 COM 所有权，供 font locator 测试构造其拥有型包装。
+    pub(crate) fn into_parts(self) -> (IDWriteFactory5, IDWriteFontCollection1) {
+        (self.factory, self.collection)
+    }
+}
+
 pub(crate) fn fixture_collection(faces: &[FixtureFace]) -> Result<FixtureCollection, String> {
     if faces.is_empty() {
         return Err("fixture font collection cannot be empty".to_string());
