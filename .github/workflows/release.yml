@@ -213,7 +213,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
       - name: Start Xvfb
         run: |
-          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          # -noreset keeps the server alive when the last test client
+          # disconnects; without it a parallel suite can observe a reset
+          # between tests and fail with "Connection reset by peer".
+          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp -noreset >/tmp/xvfb.log 2>&1 &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
           for i in $(seq 1 50); do
             if [ -e "/tmp/.X11-unix/X99" ]; then exit 0; fi
