@@ -7,7 +7,7 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 ## [0.15.0] — 2026-12-20
 
 > **Status:** published to crates.io (12/12 crates). Annotated tag `v0.15.0`
-> points at `76313244`; docs.rs builds succeeded. Previous release: `0.14.0`.
+> points at `3c19c11e`; docs.rs builds succeeded. Previous release: `0.14.0`.
 
 ### Added
 

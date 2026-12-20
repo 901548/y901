@@ -158,7 +158,7 @@ cargo doc --locked --workspace --no-deps
 
 | 项目 | 结果 | 证据/命令 | 备注 |
 |---|---|---|---|
-| 版本与 Git 基线 | PASS | `check-version-consistency.ps1` exit 0（12 crate + 模板锁文件）；`check-semver-bump.ps1` exit 0；`git diff --check` exit 0 | annotated tag `v0.15.0` 指向 `76313244`；`main` 与 `origin/main` 一致 |
+| 版本与 Git 基线 | PASS | `check-version-consistency.ps1` exit 0（12 crate + 模板锁文件）；`check-semver-bump.ps1` exit 0；`git diff --check` exit 0 | annotated tag `v0.15.0` 指向 `3c19c11e`；`main` 与 `origin/main` 一致；tag 触发的 Release Readiness 6/6 job 通过 |
 | API/SemVer/MSRV | PASS WITH CAVEATS | `cargo semver-checks --workspace --all-features --baseline-rev v0.14.0` exit 0；Rust `1.92.0`，`rust-version = "1.92"` 一致 | 0.14→0.15 为 0.x breaking-allowed minor，semver-checks 跳过 253 项检查；迁移项见 `MIGRATION_0.15.md` |
 | 单元/集成/golden/鲁棒性 | PASS | `cargo test --workspace --lib`：2238 passed / 0 failed / 4 ignored；`--doc`：13 passed；集成 8、golden 6、字体鲁棒 4、UI 鲁棒 2、no-C 1；shaping/a11y/UIA feature 测试全部通过 | 未执行真实设备/浏览器/读屏器手工验收 |
 | clippy / rustdoc / feature graph | PASS | Windows 与 Linux target `clippy --all-targets -- -D warnings` exit 0；`RUSTDOCFLAGS=-D warnings cargo doc` exit 0；feature 组合与 wasm32 编译矩阵 exit 0；`check-feature-graph.ps1` 102 checks/12 crates；`check-doc-links.ps1` exit 0 | Linux target 为编译/静态检查；Linux 运行时未在本机执行 |

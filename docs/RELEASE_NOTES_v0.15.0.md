@@ -1,7 +1,7 @@
 # Y901 v0.15.0
 
 > **发布状态：已发布。** 12 个 crate 已按依赖顺序上传 crates.io（`0.15.0`，
-> 均未被 yank），GitHub annotated tag `v0.15.0` 指向 `76313244`，docs.rs
+> 均未被 yank），GitHub annotated tag `v0.15.0` 指向 `3c19c11e`，docs.rs
 > 构建成功。上一已发布版本为 `0.14.0`。发布后的验证边界见文末。
 
 发布日期：2026-12-20。
@@ -141,6 +141,9 @@
 - docs.rs 已为 12 个 crate 构建 `0.15.0` 文档；抽查 `y901::create_runtime`、
   `y901_render::SoftBackend`、`y901_ui::Theme`、`y901_runtime::task::TaskRuntime`
   均可访问。
+- tag `v0.15.0` 触发的 Release Readiness 工作流 6/6 job 通过（release metadata、
+  dependencies/licenses、crate packaging、Windows、Linux/X11、Web bundle）；
+  同一提交的 CI 四 job 亦全部通过。
 
 仍未验证项：
 
