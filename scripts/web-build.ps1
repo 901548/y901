@@ -53,6 +53,15 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+# Native tools (cargo / wasm-bindgen) must receive real platform paths. PowerShell
+# cmdlets accept `www\pkg` on Linux, but a native `--out-dir www\pkg` would create
+# a literal backslash filename, so build every bundle path with Join-Path.
+$pkgDir = Join-Path $root (Join-Path 'www' 'pkg')
+$a11yPkgDir = Join-Path $root (Join-Path 'www' 'pkg-a11y')
+$editablePkgDir = Join-Path $root (Join-Path 'www' 'pkg-a11y-editable')
+$shapingPkgDir = Join-Path $root (Join-Path 'www' 'pkg-shaping')
+$webglPkgDir = Join-Path $root (Join-Path 'www' 'pkg-webgl')
+
 if ($Profile -eq 'release' -and $DevTools) {
     throw "不能用 -Profile release 搭配 -DevTools：调试导出只能存在于 dev/测试构建中。"
 }
@@ -113,13 +122,13 @@ $wasmProfile = if ($Profile -eq 'release') {
 } else {
     'debug'
 }
-$wasm = Join-Path $cargoTargetDir "wasm32-unknown-unknown\$wasmProfile\y901_shell.wasm"
+$wasm = Join-Path $cargoTargetDir (Join-Path 'wasm32-unknown-unknown' (Join-Path $wasmProfile 'y901_shell.wasm'))
 if (-not (Test-Path $wasm)) { throw "找不到产物 $wasm" }
 
 # ---- 2) wasm-bindgen 生成 pkg ----
 Write-Output "==> wasm-bindgen $wasm -> www\pkg"
 $ErrorActionPreference = 'Continue'
-& $bindgen $wasm --target web --out-dir www\pkg @bindgenStripArgs 2>&1 | Select-Object -Last 3
+& $bindgen $wasm --target web --out-dir $pkgDir @bindgenStripArgs 2>&1 | Select-Object -Last 3
 $bindgenCode = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 if ($bindgenCode -ne 0) { throw "wasm-bindgen 失败（exit $bindgenCode）" }
@@ -202,14 +211,14 @@ $requiredDevToolsExports = @(
     'y901_text_area_probe_for'
 )
 
-$dts = Get-Content www\pkg\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
+$dts = Get-Content (Join-Path $pkgDir 'y901_shell.d.ts') -Raw -ErrorAction SilentlyContinue
 Assert-WebExports -Dts $dts -Label 'www\pkg' -Required $requiredCoreExports
 if ($DevTools) {
     Assert-DevToolsExports -Dts $dts -Label 'www\pkg' -Required $requiredDevToolsExports
 } else {
     Assert-NoDevToolsExports -Dts $dts -Label 'www\pkg' -Forbidden $requiredDevToolsExports
 }
-$size = (Get-Item www\pkg\y901_shell_bg.wasm).Length
+$size = (Get-Item (Join-Path $pkgDir 'y901_shell_bg.wasm')).Length
 
 if ($A11y) {
     Write-Output '==> cargo build -p y901-shell --features a11y（wasm32）'
@@ -235,14 +244,14 @@ if ($A11y) {
 
     Write-Output '==> wasm-bindgen -> www\pkg-a11y'
     $ErrorActionPreference = 'Continue'
-    & $bindgen $wasm --target web --out-dir www\pkg-a11y @bindgenStripArgs 2>&1 | Select-Object -Last 3
+    & $bindgen $wasm --target web --out-dir $a11yPkgDir @bindgenStripArgs 2>&1 | Select-Object -Last 3
     $a11yBindgenCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($a11yBindgenCode -ne 0) {
         throw "a11y wasm-bindgen 失败（exit $a11yBindgenCode）"
     }
 
-    $a11yDts = Get-Content www\pkg-a11y\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
+    $a11yDts = Get-Content (Join-Path $a11yPkgDir 'y901_shell.d.ts') -Raw -ErrorAction SilentlyContinue
     $requiredA11yExports = @(
         'y901_start_a11y',
         'y901_start_a11y_form',
@@ -264,7 +273,7 @@ if ($A11y) {
     } else {
         Assert-NoDevToolsExports -Dts $a11yDts -Label 'www\pkg-a11y' -Forbidden $requiredDevToolsExports
     }
-    $a11ySize = (Get-Item www\pkg-a11y\y901_shell_bg.wasm).Length
+    $a11ySize = (Get-Item (Join-Path $a11yPkgDir 'y901_shell_bg.wasm')).Length
 }
 
 if ($EditableMirror) {
@@ -291,14 +300,14 @@ if ($EditableMirror) {
 
     Write-Output '==> wasm-bindgen -> www\pkg-a11y-editable'
     $ErrorActionPreference = 'Continue'
-    & $bindgen $wasm --target web --out-dir www\pkg-a11y-editable @bindgenStripArgs 2>&1 | Select-Object -Last 3
+    & $bindgen $wasm --target web --out-dir $editablePkgDir @bindgenStripArgs 2>&1 | Select-Object -Last 3
     $editableBindgenCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($editableBindgenCode -ne 0) {
         throw "web-editable-mirror wasm-bindgen 失败（exit $editableBindgenCode）"
     }
 
-    $editableDts = Get-Content www\pkg-a11y-editable\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
+    $editableDts = Get-Content (Join-Path $editablePkgDir 'y901_shell.d.ts') -Raw -ErrorAction SilentlyContinue
     $requiredEditableExports = @(
         'y901_start_a11y_editable',
         'y901_start_a11y_editable_textarea'
@@ -314,7 +323,7 @@ if ($EditableMirror) {
     } else {
         Assert-NoDevToolsExports -Dts $editableDts -Label 'www\pkg-a11y-editable' -Forbidden $requiredDevToolsExports
     }
-    $editableSize = (Get-Item www\pkg-a11y-editable\y901_shell_bg.wasm).Length
+    $editableSize = (Get-Item (Join-Path $editablePkgDir 'y901_shell_bg.wasm')).Length
 }
 
 if ($Shaping) {
@@ -341,21 +350,21 @@ if ($Shaping) {
 
     Write-Output '==> wasm-bindgen -> www\pkg-shaping'
     $ErrorActionPreference = 'Continue'
-    & $bindgen $wasm --target web --out-dir www\pkg-shaping @bindgenStripArgs 2>&1 | Select-Object -Last 3
+    & $bindgen $wasm --target web --out-dir $shapingPkgDir @bindgenStripArgs 2>&1 | Select-Object -Last 3
     $shapingBindgenCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($shapingBindgenCode -ne 0) {
         throw "shaping wasm-bindgen 失败（exit $shapingBindgenCode）"
     }
 
-    $shapingDts = Get-Content www\pkg-shaping\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
+    $shapingDts = Get-Content (Join-Path $shapingPkgDir 'y901_shell.d.ts') -Raw -ErrorAction SilentlyContinue
     Assert-WebExports -Dts $shapingDts -Label 'www\pkg-shaping' -Required $requiredCoreExports
     if ($DevTools) {
         Assert-DevToolsExports -Dts $shapingDts -Label 'www\pkg-shaping' -Required $requiredDevToolsExports
     } else {
         Assert-NoDevToolsExports -Dts $shapingDts -Label 'www\pkg-shaping' -Forbidden $requiredDevToolsExports
     }
-    $shapingSize = (Get-Item www\pkg-shaping\y901_shell_bg.wasm).Length
+    $shapingSize = (Get-Item (Join-Path $shapingPkgDir 'y901_shell_bg.wasm')).Length
 }
 
 if ($WebGl) {
@@ -382,21 +391,21 @@ if ($WebGl) {
 
     Write-Output '==> wasm-bindgen -> www\pkg-webgl'
     $ErrorActionPreference = 'Continue'
-    & $bindgen $wasm --target web --out-dir www\pkg-webgl @bindgenStripArgs 2>&1 | Select-Object -Last 3
+    & $bindgen $wasm --target web --out-dir $webglPkgDir @bindgenStripArgs 2>&1 | Select-Object -Last 3
     $webglBindgenCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($webglBindgenCode -ne 0) {
         throw "webgl wasm-bindgen 失败（exit $webglBindgenCode）"
     }
 
-    $webglDts = Get-Content www\pkg-webgl\y901_shell.d.ts -Raw -ErrorAction SilentlyContinue
+    $webglDts = Get-Content (Join-Path $webglPkgDir 'y901_shell.d.ts') -Raw -ErrorAction SilentlyContinue
     Assert-WebExports -Dts $webglDts -Label 'www\pkg-webgl' -Required $requiredCoreExports
     if ($DevTools) {
         Assert-DevToolsExports -Dts $webglDts -Label 'www\pkg-webgl' -Required $requiredDevToolsExports
     } else {
         Assert-NoDevToolsExports -Dts $webglDts -Label 'www\pkg-webgl' -Forbidden $requiredDevToolsExports
     }
-    $webglSize = (Get-Item www\pkg-webgl\y901_shell_bg.wasm).Length
+    $webglSize = (Get-Item (Join-Path $webglPkgDir 'y901_shell_bg.wasm')).Length
 }
 
 Write-Output ''

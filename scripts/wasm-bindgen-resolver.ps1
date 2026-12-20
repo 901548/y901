@@ -75,20 +75,40 @@ function Resolve-WorkspaceWasmBindgen {
         }
     }
 
+    # 候选名与目录都要跨平台：Windows 是 wasm-bindgen.exe，Linux/macOS 没有后缀，
+    # 且 CI 上 LOCALAPPDATA / USERPROFILE 为空，不能直接拼进 Join-Path。
+    # $IsWindows only exists in PowerShell 7+; $env:OS also covers 5.1 callers.
+    $onWindows = ($env:OS -eq 'Windows_NT') -or ($IsWindows -eq $true)
+    $exeNames = if ($onWindows) { @('wasm-bindgen.exe') } else { @('wasm-bindgen') }
     $candidates = New-Object System.Collections.Generic.List[string]
-    $wasmPackRoot = Join-Path $env:LOCALAPPDATA '.wasm-pack'
-    if (Test-Path -LiteralPath $wasmPackRoot) {
-        Get-ChildItem -LiteralPath $wasmPackRoot -Recurse -Filter 'wasm-bindgen.exe' `
-            -ErrorAction SilentlyContinue |
-            ForEach-Object { $candidates.Add($_.FullName) }
+    $wasmPackRoot = if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        ''
+    } else {
+        Join-Path $env:LOCALAPPDATA '.wasm-pack'
+    }
+    if ($wasmPackRoot -and (Test-Path -LiteralPath $wasmPackRoot)) {
+        foreach ($exeName in $exeNames) {
+            Get-ChildItem -LiteralPath $wasmPackRoot -Recurse -Filter $exeName `
+                -ErrorAction SilentlyContinue |
+                ForEach-Object { $candidates.Add($_.FullName) }
+        }
     }
     $pathCli = Get-Command wasm-bindgen -ErrorAction SilentlyContinue
     if ($pathCli) {
         $candidates.Add($pathCli.Source)
     }
-    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin\wasm-bindgen.exe'
-    if (Test-Path -LiteralPath $cargoBin) {
-        $candidates.Add($cargoBin)
+    $homeDir = if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $env:HOME
+    } else {
+        $env:USERPROFILE
+    }
+    if (-not [string]::IsNullOrWhiteSpace($homeDir)) {
+        foreach ($exeName in $exeNames) {
+            $cargoBin = Join-Path $homeDir (Join-Path '.cargo' (Join-Path 'bin' $exeName))
+            if (Test-Path -LiteralPath $cargoBin) {
+                $candidates.Add($cargoBin)
+            }
+        }
     }
 
     $seen = @{}
