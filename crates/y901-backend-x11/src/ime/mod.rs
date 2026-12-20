@@ -6,7 +6,7 @@
 //! 1. **框架契约不变**：IME 产生的事件最终变成 `RawEvent::Ime { text, composition }`，
 //!    这两者在 `y901-runtime` / `Widgets`（`TextInput.preedit`）里早已支持（Web 端就是这么接的），
 //!    因此不需要改 `Widget` / `RenderCtx` / `EventCtx` / `runtime`。
-//! 2. **可降级**：IBus 未运行、DBus 不可达时返回 [`NoIme`]，按键一律放行，
+//! 2. **可降级**：IBus 未运行、DBus 不可达时返回 [`crate::ime::NoIme`]，按键一律放行，
 //!    **行为与"没有 IME"完全一致**（不崩溃、不吞键、不改变英文输入）。
 //! 3. **线程模型**：D-Bus 是异步的，但主循环是同步阻塞的（`wait_events`）。
 //!    因此 IME 客户端内部用**独立线程 + `mpsc`** 收集信号，主循环只做非阻塞的 `try_recv`

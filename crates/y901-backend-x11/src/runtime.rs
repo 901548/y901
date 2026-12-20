@@ -16,7 +16,7 @@
 //! ## 渲染路径
 //!
 //! 窗口内始终持有一份纯 CPU 光栅化器（`y901-render::SoftBackend`，见
-//! [`X11Window`] 的 `soft` 字段），它在 EGL/GLES3 不可用、`Y901_FORCE_SOFT`
+//! [`crate::window::X11Window`] 的 `soft` 字段），它在 EGL/GLES3 不可用、`Y901_FORCE_SOFT`
 //! 被设置或 GPU 提交失败时承担完整上屏；与 Windows 的软渲染路径是同一份代码。
 //! 可用时窗口优先使用可选的 EGL/GLES3 场景后端（`X11Window::gpu`），初始化或
 //! 提交失败会记录诊断并回退 CPU，因此 GPU 不是硬依赖。

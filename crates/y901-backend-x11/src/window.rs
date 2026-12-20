@@ -1,4 +1,4 @@
-//! 一个可用的 X11 窗口：把 [`Connection`] 包成 `EventSource` / `Presenter`。
+//! 一个可用的 X11 窗口：把 [`crate::conn::Connection`] 包成 `EventSource` / `Presenter`。
 //!
 //! 它是 S3 “接入框架”的一半：事件与像素呈现都对外就只剩
 //! `y901_runtime` 的两个 trait。另一半（`PlatformRuntime`）还需要一个**平台无关的软渲染器**，

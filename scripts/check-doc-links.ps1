@@ -326,7 +326,8 @@ foreach ($manifest in $cargoFiles) {
     $text = [System.IO.File]::ReadAllText($manifest.FullName)
     $match = [regex]::Match($text, '(?m)^\s*readme\s*=\s*"([^"]+)"')
     if (-not $match.Success) { continue }
-    $readmePath = [System.IO.Path]::GetFullPath((Join-Path $manifest.DirectoryName ($match.Groups[1].Value -replace '/', '\')))
+    $readmeRelative = $match.Groups[1].Value -replace '/', [System.IO.Path]::DirectorySeparatorChar
+    $readmePath = [System.IO.Path]::GetFullPath((Join-Path $manifest.DirectoryName $readmeRelative))
     if (Test-Path -LiteralPath $readmePath) {
         $crateReadmes[$readmePath] = $true
     }

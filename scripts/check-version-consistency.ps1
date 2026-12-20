@@ -90,7 +90,7 @@ Get-ChildItem (Join-Path $root 'crates') -Directory | ForEach-Object {
 }
 
 # 3) 模板 manifest：y901 path 依赖也必须带同版本约束
-$templateManifest = Join-Path $root 'templates\y901-app\Cargo.toml'
+$templateManifest = Join-Path $root (Join-Path 'templates' (Join-Path 'y901-app' 'Cargo.toml'))
 if (-not (Test-Path $templateManifest)) {
     Fail 'templates/y901-app/Cargo.toml: 模板 manifest 缺失'
 } else {
@@ -121,7 +121,7 @@ foreach ($name in $expectedLockNames) {
 Write-Host "[version] checked $count y901 packages in Cargo.lock"
 
 # 5) 模板锁文件：模板自己的 package 不是发布包，其余 y901 包必须同版本
-$templateLockPath = Join-Path $root 'templates\y901-app\Cargo.lock'
+$templateLockPath = Join-Path $root (Join-Path 'templates' (Join-Path 'y901-app' 'Cargo.lock'))
 if (-not (Test-Path $templateLockPath)) {
     Fail 'templates/y901-app/Cargo.lock: 模板锁文件缺失'
 } else {
