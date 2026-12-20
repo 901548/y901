@@ -1,0 +1,716 @@
+//! Windows 字体发现与定位（P2.2，私有基础设施）。
+//!
+//! DirectWrite 在这里只负责发现系统字体、读取文件字节与 collection face index。
+//! 生成出来的 [`FontCatalog`] 仍由纯 Rust 的 `ttf-parser` 验证，并交给
+//! [`FontContext`] 原子发布；本模块不替换现有 shaping/rasterization 路径，也不
+//! 实现 fallback。
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+
+use y901_render::backend_font::{
+    FaceSlot, FontCatalog, FontCatalogError, FontContext, FontContextError, FontContextIdentity,
+    FontContextRevision, FontResourceId, FontResourceSnapshot, FontSource, FontStretch,
+    VariationKey,
+};
+use y901_ui::{FontFamily, FontStyle, FontWeight};
+
+use super::{Factory, Font, FontCollection, FontFile, LocalizedStrings};
+
+/// DirectWrite 字体发现/定位错误。
+#[derive(Debug)]
+pub(crate) enum FontLocatorError {
+    /// DirectWrite COM 调用失败。
+    Com(String),
+    /// DirectWrite 返回的轴值无法映射到框架的公开轴类型。
+    InvalidMetadata(String),
+    /// 整个字体集合没有产生任何可验证 face。
+    NoUsableFaces,
+    /// renderer 上下文或资源身份拒绝发布 catalog。
+    Context(FontContextError),
+    /// catalog builder 拒绝某个已验证 face。
+    Catalog(FontCatalogError),
+}
+
+impl fmt::Display for FontLocatorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Com(message) => write!(f, "DirectWrite font discovery failed: {message}"),
+            Self::InvalidMetadata(message) => {
+                write!(f, "DirectWrite font metadata is invalid: {message}")
+            }
+            Self::NoUsableFaces => f.write_str("font collection contains no usable faces"),
+            Self::Context(error) => {
+                write!(f, "font context rejected the discovered catalog: {error}")
+            }
+            Self::Catalog(error) => {
+                write!(f, "font catalog rejected a discovered face: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FontLocatorError {}
+
+impl From<FontContextError> for FontLocatorError {
+    fn from(value: FontContextError) -> Self {
+        Self::Context(value)
+    }
+}
+
+impl From<FontCatalogError> for FontLocatorError {
+    fn from(value: FontCatalogError) -> Self {
+        Self::Catalog(value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ResourceKey(Vec<u8>);
+
+struct CachedResource {
+    size: u64,
+    last_write_time: u64,
+    snapshot: Arc<FontResourceSnapshot>,
+}
+
+/// 使用 DirectWrite 枚举系统字体并构建/刷新 `FontContext` catalog。
+///
+/// 定位器只保存不可变字体资源快照与 DirectWrite 对象；每次刷新先完整构建并
+/// 验证新 catalog，成功后才通过 [`FontContext::replace_catalog`] 原子发布。
+/// 未变化的字体文件按 reference key + size + last-write-time 复用同一个
+/// [`FontResourceSnapshot`]，从而保持 `FontResourceId` 稳定。
+pub(crate) struct DirectWriteFontLocator {
+    factory: Factory,
+    collection: FontCollection,
+    resources: HashMap<ResourceKey, CachedResource>,
+}
+
+impl DirectWriteFontLocator {
+    /// 创建 DirectWrite 定位器并取得系统字体集合。
+    pub(crate) fn new() -> Result<Self, FontLocatorError> {
+        let factory = unsafe { Factory::create_shared() }.map_err(FontLocatorError::Com)?;
+        let collection =
+            unsafe { factory.system_font_collection() }.map_err(FontLocatorError::Com)?;
+        Ok(Self {
+            factory,
+            collection,
+            resources: HashMap::new(),
+        })
+    }
+
+    /// 从当前系统字体集合重新构建 catalog 并原子发布。
+    ///
+    /// `GetSystemFontCollection` 使用 `check_for_updates = TRUE`，让 DirectWrite
+    /// 检查系统字体变化。构建失败、空 catalog 或发布失败时旧集合与旧 catalog
+    /// 均保持不变。
+    pub(crate) fn refresh(
+        &mut self,
+        context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        let collection = unsafe { self.factory.system_font_collection_with_updates(true) }
+            .map_err(FontLocatorError::Com)?;
+        let catalog =
+            Self::build_catalog_from(&mut self.resources, &collection, context.identity())?;
+        let revision = self.publish_catalog(catalog, context)?;
+        self.collection = collection;
+        Ok(revision)
+    }
+
+    /// 从当前已持有的字体集合重新构建并发布 catalog。
+    pub(crate) fn rebuild(
+        &mut self,
+        context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        let catalog =
+            Self::build_catalog_from(&mut self.resources, &self.collection, context.identity())?;
+        self.publish_catalog(catalog, context)
+    }
+
+    /// 只构建 catalog，不发布到上下文。
+    pub(crate) fn build_catalog(
+        &mut self,
+        context: FontContextIdentity,
+    ) -> Result<FontCatalog, FontLocatorError> {
+        Self::build_catalog_from(&mut self.resources, &self.collection, context)
+    }
+
+    fn publish_catalog(
+        &mut self,
+        catalog: FontCatalog,
+        context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        if catalog.is_empty() {
+            return Err(FontLocatorError::NoUsableFaces);
+        }
+        let used_resources: HashSet<FontResourceId> =
+            catalog.faces().map(|slot| slot.id().resource()).collect();
+        let revision = context
+            .replace_catalog(catalog)
+            .map_err(FontLocatorError::Context)?;
+        self.resources
+            .retain(|_, cached| used_resources.contains(&cached.snapshot.id()));
+        Ok(revision)
+    }
+
+    fn build_catalog_from(
+        resources: &mut HashMap<ResourceKey, CachedResource>,
+        collection: &FontCollection,
+        context: FontContextIdentity,
+    ) -> Result<FontCatalog, FontLocatorError> {
+        let mut builder = FontCatalog::builder(context);
+        let mut seen = HashSet::new();
+        let family_count = unsafe { collection.family_count() };
+
+        for family_index in 0..family_count {
+            let family = match unsafe { collection.family(family_index) } {
+                Ok(family) => family,
+                Err(_) => continue,
+            };
+            let family_name = match unsafe { family.family_names() } {
+                Ok(names) => match unsafe { preferred_string(&names) } {
+                    Some(name) => name,
+                    None => continue,
+                },
+                Err(_) => continue,
+            };
+            let ui_family = FontFamily::new(family_name);
+            let font_count = unsafe { family.font_count() };
+
+            for font_index in 0..font_count {
+                let font = match unsafe { family.font(font_index) } {
+                    Ok(font) => font,
+                    Err(_) => continue,
+                };
+                if unsafe { font.simulations() } != 0 {
+                    continue;
+                }
+                let weight = match ui_weight(unsafe { font.weight() }) {
+                    Ok(weight) => weight,
+                    Err(_) => continue,
+                };
+                let style = match ui_style(unsafe { font.style() }) {
+                    Ok(style) => style,
+                    Err(_) => continue,
+                };
+                // DirectWrite 是发现层；catalog 的规范 stretch 来自 FaceSlot
+                // 中由 ttf-parser 解析的字体数据。这里仍校验 DirectWrite 轴值，
+                // 避免把越界或未定义的枚举静默当作合法宽度。
+                let _directwrite_stretch = match ui_stretch(unsafe { font.stretch() }) {
+                    Ok(stretch) => stretch,
+                    Err(_) => continue,
+                };
+                let slot = match face_slot_for_font(resources, &font, context) {
+                    Ok(Some(slot)) => slot,
+                    Ok(None) => continue,
+                    Err(FontLocatorError::Context(error)) => {
+                        return Err(FontLocatorError::Context(error));
+                    }
+                    Err(_) => continue,
+                };
+
+                if !seen.insert((ui_family.clone(), weight, style, slot.id().clone())) {
+                    continue;
+                }
+                builder.add_face_with_metadata(
+                    ui_family.clone(),
+                    weight,
+                    style,
+                    FontSource::System,
+                    slot,
+                )?;
+            }
+        }
+
+        Ok(builder.build())
+    }
+
+    fn resource_for_file(
+        resources: &mut HashMap<ResourceKey, CachedResource>,
+        file: &FontFile,
+    ) -> Result<Option<Arc<FontResourceSnapshot>>, FontLocatorError> {
+        let key = ResourceKey(unsafe { file.reference_key() }.map_err(FontLocatorError::Com)?);
+        let loader = unsafe { file.loader() }.map_err(FontLocatorError::Com)?;
+        let stream =
+            unsafe { loader.create_stream_from_key(&key.0) }.map_err(FontLocatorError::Com)?;
+        let size = unsafe { stream.size() }.map_err(FontLocatorError::Com)?;
+        let last_write_time = unsafe { stream.last_write_time() };
+
+        if let (Some(cached), Some(last_write_time)) = (resources.get(&key), last_write_time) {
+            if cached.size == size && cached.last_write_time == last_write_time {
+                return Ok(Some(Arc::clone(&cached.snapshot)));
+            }
+        }
+
+        let bytes = unsafe { stream.read_all() }.map_err(FontLocatorError::Com)?;
+        let snapshot =
+            Arc::new(FontResourceSnapshot::from_bytes(bytes).map_err(FontLocatorError::Context)?);
+        resources.insert(
+            key,
+            CachedResource {
+                size,
+                last_write_time: last_write_time.unwrap_or(0),
+                snapshot: Arc::clone(&snapshot),
+            },
+        );
+        Ok(Some(snapshot))
+    }
+
+    #[cfg(test)]
+    fn from_collection(
+        factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory5,
+        collection: windows::Win32::Graphics::DirectWrite::IDWriteFontCollection1,
+    ) -> Self {
+        use windows::core::Interface as _;
+
+        let factory = unsafe { Factory::from_raw(factory.into_raw()) }
+            .expect("fixture factory pointer must be non-null");
+        let collection = unsafe { FontCollection::from_raw(collection.into_raw()) }
+            .expect("fixture collection pointer must be non-null");
+        Self {
+            factory,
+            collection,
+            resources: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn install_collection_for_test(
+        &mut self,
+        collection: FontCollection,
+        context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        let catalog =
+            Self::build_catalog_from(&mut self.resources, &collection, context.identity())?;
+        let revision = self.publish_catalog(catalog, context)?;
+        self.collection = collection;
+        Ok(revision)
+    }
+}
+
+fn face_slot_for_font(
+    resources: &mut HashMap<ResourceKey, CachedResource>,
+    font: &Font,
+    context: FontContextIdentity,
+) -> Result<Option<Arc<FaceSlot>>, FontLocatorError> {
+    let face = match unsafe { font.create_face() } {
+        Ok(face) => face,
+        Err(_) => return Ok(None),
+    };
+    let face_index = unsafe { face.index() };
+    let files = match unsafe { face.files() } {
+        Ok(files) => files,
+        Err(_) => return Ok(None),
+    };
+
+    for file in &files {
+        match DirectWriteFontLocator::resource_for_file(resources, file) {
+            Ok(Some(snapshot)) => {
+                match FaceSlot::from_resource(context, snapshot, face_index, VariationKey::empty())
+                {
+                    Ok(slot) => return Ok(Some(Arc::new(slot))),
+                    Err(_) => continue,
+                }
+            }
+            Ok(None) => continue,
+            Err(FontLocatorError::Context(error)) => {
+                return Err(FontLocatorError::Context(error));
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(None)
+}
+
+unsafe fn preferred_string(names: &LocalizedStrings) -> Option<String> {
+    let count = names.count();
+    if count == 0 {
+        return None;
+    }
+
+    let locale = super::wide("en-us");
+    if let Ok(Some(index)) = names.find_locale_name(&locale) {
+        if index < count {
+            if let Ok(value) = names.string(index) {
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+
+    for index in 0..count {
+        if let Ok(value) = names.string(index) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn ui_weight(value: i32) -> Result<FontWeight, FontLocatorError> {
+    let value = u16::try_from(value).map_err(|_| {
+        FontLocatorError::InvalidMetadata(format!("font weight {value} is out of range"))
+    })?;
+    FontWeight::new(value).ok_or_else(|| {
+        FontLocatorError::InvalidMetadata(format!(
+            "font weight {value} is outside the supported 1..=1000 range"
+        ))
+    })
+}
+
+fn ui_style(value: i32) -> Result<FontStyle, FontLocatorError> {
+    match value {
+        0 => Ok(FontStyle::Normal),
+        1 => Ok(FontStyle::Oblique),
+        2 => Ok(FontStyle::Italic),
+        _ => Err(FontLocatorError::InvalidMetadata(format!(
+            "font style value {value} is not a DWRITE_FONT_STYLE discriminant"
+        ))),
+    }
+}
+
+fn ui_stretch(value: i32) -> Result<FontStretch, FontLocatorError> {
+    let value = u16::try_from(value).map_err(|_| {
+        FontLocatorError::InvalidMetadata(format!("font stretch {value} is out of range"))
+    })?;
+    FontStretch::new(value).ok_or_else(|| {
+        FontLocatorError::InvalidMetadata(format!(
+            "font stretch {value} is outside the OpenType 1..=9 range"
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Factory, FontCollection, FontFile};
+    use super::*;
+    use crate::test_fonts::{fixture_collection, FixtureFace};
+    use windows::Win32::Graphics::DirectWrite::IDWriteFontCollection1;
+    use y901_render::backend_font::{FontResolver, FontResourceSnapshot};
+    use y901_ui::FontPolicy;
+
+    fn locator_from_fixture(faces: &[FixtureFace]) -> DirectWriteFontLocator {
+        let fixture = fixture_collection(faces).expect("fixture collection");
+        let (factory, collection) = fixture.into_parts();
+        DirectWriteFontLocator::from_collection(factory, collection)
+    }
+
+    fn wrap_collection(collection: IDWriteFontCollection1) -> FontCollection {
+        use windows::core::Interface as _;
+        unsafe { FontCollection::from_raw(collection.into_raw()) }
+            .expect("fixture collection pointer must be non-null")
+    }
+
+    fn fixture_font_file(locator: &DirectWriteFontLocator) -> FontFile {
+        let family = unsafe { locator.collection.family(0) }.expect("family");
+        let font = unsafe { family.font(0) }.expect("font");
+        let face = unsafe { font.create_face() }.expect("face");
+        assert_eq!(unsafe { face.index() }, 0, "TTF fixture must be face 0");
+        let files = unsafe { face.files() }.expect("files");
+        assert_eq!(files.len(), 1, "fixture font must have one file");
+        files.into_iter().next().expect("font file")
+    }
+
+    #[test]
+    fn directwrite_metadata_is_validated_not_clamped() {
+        assert_eq!(ui_weight(1).expect("min weight").get(), 1);
+        assert_eq!(ui_weight(1000).expect("max weight").get(), 1000);
+        assert!(matches!(
+            ui_weight(0),
+            Err(FontLocatorError::InvalidMetadata(_))
+        ));
+        assert!(matches!(
+            ui_weight(1001),
+            Err(FontLocatorError::InvalidMetadata(_))
+        ));
+        assert!(matches!(
+            ui_weight(-1),
+            Err(FontLocatorError::InvalidMetadata(_))
+        ));
+
+        assert_eq!(ui_style(0).expect("normal"), FontStyle::Normal);
+        assert_eq!(ui_style(1).expect("oblique"), FontStyle::Oblique);
+        assert_eq!(ui_style(2).expect("italic"), FontStyle::Italic);
+        assert!(matches!(
+            ui_style(3),
+            Err(FontLocatorError::InvalidMetadata(_))
+        ));
+
+        assert_eq!(ui_stretch(1).expect("min stretch").get(), 1);
+        assert_eq!(ui_stretch(9).expect("max stretch").get(), 9);
+        assert!(matches!(
+            ui_stretch(0),
+            Err(FontLocatorError::InvalidMetadata(_))
+        ));
+        assert!(matches!(
+            ui_stretch(10),
+            Err(FontLocatorError::InvalidMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn fixture_catalog_exposes_family_weight_style_stretch_and_system_source() {
+        let mut locator = locator_from_fixture(&[
+            FixtureFace::Latin,
+            FixtureFace::LatinMono,
+            FixtureFace::Cjk,
+            FixtureFace::Emoji,
+        ]);
+        let context = FontContext::new().expect("context");
+        let catalog = locator
+            .build_catalog(context.identity())
+            .expect("fixture catalog");
+
+        let family = unsafe { locator.collection.family(0) }.expect("fixture family");
+        assert_eq!(
+            unsafe { family.font_count() },
+            4,
+            "DirectWrite exposes synthetic bold/oblique fonts for a single-face TTF"
+        );
+
+        assert_eq!(
+            catalog.len(),
+            4,
+            "only real (non-simulated) fixture faces must be cataloged"
+        );
+        assert_eq!(
+            catalog.face_table().len(),
+            4,
+            "four distinct fixture faces must be indexed"
+        );
+
+        for family_index in 0..unsafe { locator.collection.family_count() } {
+            let family = unsafe { locator.collection.family(family_index) }.expect("family");
+            let mut real_faces = 0usize;
+            for font_index in 0..unsafe { family.font_count() } {
+                let font = unsafe { family.font(font_index) }.expect("font");
+                if unsafe { font.simulations() } == 0 {
+                    real_faces += 1;
+                }
+            }
+            assert_eq!(real_faces, 1, "each fixture family has one real face");
+        }
+
+        let policy = FontPolicy::new();
+        let resolver = FontResolver::new(&catalog, &policy);
+        for (family, bytes) in [
+            ("DejaVu Sans", crate::test_fonts::LATIN),
+            ("DejaVu Sans Mono", crate::test_fonts::LATIN_MONO),
+            ("Noto Sans SC", crate::test_fonts::CJK),
+            ("Noto Emoji", crate::test_fonts::EMOJI),
+        ] {
+            let (resolved, source) = resolver
+                .resolve_with_metadata(
+                    &FontFamily::new(family),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::NORMAL,
+                )
+                .unwrap_or_else(|error| panic!("resolve {family}: {error}"));
+            assert_eq!(source, FontSource::System);
+            assert_eq!(resolved.family().as_str(), family);
+            assert_eq!(resolved.weight(), FontWeight::NORMAL);
+            assert_eq!(resolved.style(), FontStyle::Normal);
+            assert_eq!(resolved.data().as_ref(), bytes);
+            assert_ne!(resolved.face_id().resource().get(), 0);
+            let slot = resolved.face_slot().expect("catalog face slot");
+            assert_eq!(slot.face_index(), 0, "TTF fixture must use face 0");
+            assert_eq!(slot.stretch(), FontStretch::NORMAL);
+            assert!(slot.metrics().units_per_em() > 0);
+        }
+
+        assert!(catalog
+            .resolve(
+                &FontFamily::new("Missing Family"),
+                FontWeight::NORMAL,
+                FontStyle::Normal
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn family_names_expose_localized_values_with_fallback() {
+        let locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let family = unsafe { locator.collection.family(0) }.expect("family");
+        let names = unsafe { family.family_names() }.expect("names");
+        assert!(unsafe { names.count() } > 0);
+        let preferred = unsafe { preferred_string(&names) }.expect("preferred name");
+        assert!(!preferred.is_empty());
+        assert_eq!(preferred, "DejaVu Sans");
+
+        let bogus = super::super::wide("zz-zz");
+        assert!(unsafe { names.find_locale_name(&bogus) }
+            .expect("find locale")
+            .is_none());
+    }
+
+    #[test]
+    fn resource_cache_reuses_snapshot_for_same_font_file() {
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let family = unsafe { locator.collection.family(0) }.expect("family");
+        let font = unsafe { family.font(0) }.expect("font");
+        let face = unsafe { font.create_face() }.expect("face");
+        let first_files = unsafe { face.files() }.expect("files a");
+        let second_files = unsafe { face.files() }.expect("files b");
+        assert_eq!(first_files.len(), 1);
+        assert_eq!(second_files.len(), 1);
+        // DirectWrite 允许对同一文件返回相同底层接口指针（只增加引用计数），
+        // 因此这里按完整 reference key 内容验证缓存身份，而不是比较指针。
+        let first_key = unsafe { first_files[0].reference_key() }.expect("first reference key");
+        let second_key = unsafe { second_files[0].reference_key() }.expect("second reference key");
+        assert!(!first_key.is_empty());
+        assert_eq!(first_key, second_key);
+        let context = FontContextIdentity::from_nonzero(701).expect("context");
+
+        let first =
+            DirectWriteFontLocator::resource_for_file(&mut locator.resources, &first_files[0])
+                .expect("first load")
+                .expect("resource");
+        let second =
+            DirectWriteFontLocator::resource_for_file(&mut locator.resources, &second_files[0])
+                .expect("second load")
+                .expect("resource");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.id(), second.id());
+        assert_eq!(
+            locator.resources.len(),
+            1,
+            "identical reference keys must share one cache entry"
+        );
+
+        let slot_a = FaceSlot::from_resource(context, Arc::clone(&first), 0, VariationKey::empty())
+            .expect("slot a");
+        let slot_b =
+            FaceSlot::from_resource(context, Arc::clone(&second), 0, VariationKey::empty())
+                .expect("slot b");
+        assert_eq!(slot_a.id(), slot_b.id());
+        assert!(Arc::ptr_eq(slot_a.resource(), slot_b.resource()));
+    }
+
+    #[test]
+    fn resource_cache_reloads_when_cached_metadata_is_stale() {
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let file = fixture_font_file(&locator);
+        let key = ResourceKey(unsafe { file.reference_key() }.expect("reference key"));
+        let stale = Arc::new(
+            FontResourceSnapshot::from_bytes(crate::test_fonts::cjk()).expect("stale snapshot"),
+        );
+        locator.resources.insert(
+            key.clone(),
+            CachedResource {
+                size: u64::MAX,
+                last_write_time: 0,
+                snapshot: Arc::clone(&stale),
+            },
+        );
+
+        let loaded = DirectWriteFontLocator::resource_for_file(&mut locator.resources, &file)
+            .expect("reload")
+            .expect("resource");
+        assert_ne!(
+            loaded.id(),
+            stale.id(),
+            "stale metadata must produce a new resource snapshot"
+        );
+        assert_eq!(loaded.data().as_ref(), crate::test_fonts::LATIN);
+        assert_eq!(locator.resources[&key].snapshot.id(), loaded.id());
+    }
+
+    #[test]
+    fn catalog_rebuild_is_idempotent_and_collection_replacement_is_atomic() {
+        let context = FontContext::new().expect("context");
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let first = locator.rebuild(&context).expect("first rebuild");
+        assert_eq!(first.get(), 2);
+        let first_snapshot = context.snapshot();
+
+        let second = locator.rebuild(&context).expect("second rebuild");
+        assert_eq!(
+            second, first,
+            "same font content must not increment revision"
+        );
+        assert!(first_snapshot
+            .catalog()
+            .resolve(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal
+            )
+            .is_some());
+        assert!(context
+            .catalog()
+            .resolve(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal
+            )
+            .is_some());
+
+        let fixture = fixture_collection(&[FixtureFace::Cjk]).expect("cjk fixture");
+        let (factory, collection) = fixture.into_parts();
+        let replaced = locator
+            .install_collection_for_test(wrap_collection(collection), &context)
+            .expect("replace collection");
+        assert_eq!(replaced.get(), 3);
+        assert!(context
+            .catalog()
+            .resolve(
+                &FontFamily::new("Noto Sans SC"),
+                FontWeight::NORMAL,
+                FontStyle::Normal
+            )
+            .is_some());
+        assert!(context
+            .catalog()
+            .resolve(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal
+            )
+            .is_none());
+        assert!(
+            first_snapshot
+                .catalog()
+                .resolve(
+                    &FontFamily::new("DejaVu Sans"),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal
+                )
+                .is_some(),
+            "old snapshot must stay valid after replacement"
+        );
+        drop(factory);
+    }
+
+    #[test]
+    fn empty_discovered_catalog_is_rejected_without_replacing_existing_state() {
+        let context = FontContext::new().expect("context");
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let first = locator.rebuild(&context).expect("first rebuild");
+        let before = context.snapshot();
+        let empty = FontCatalog::builder(context.identity()).build();
+
+        assert!(matches!(
+            locator.publish_catalog(empty, &context),
+            Err(FontLocatorError::NoUsableFaces)
+        ));
+        assert_eq!(context.revision(), first);
+        assert_eq!(context.catalog().len(), before.catalog().len());
+    }
+
+    #[test]
+    fn system_collection_can_be_queried_with_update_refresh() {
+        let factory = unsafe { Factory::create_shared() }.expect("factory");
+        let first = unsafe { factory.system_font_collection_with_updates(false) }
+            .expect("initial system collection");
+        assert!(
+            unsafe { first.family_count() } > 0,
+            "Windows must expose at least one system font family"
+        );
+        let refreshed = unsafe { factory.system_font_collection_with_updates(true) }
+            .expect("refreshed system collection");
+        assert!(unsafe { refreshed.family_count() } > 0);
+    }
+}

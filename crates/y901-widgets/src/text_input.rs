@@ -23,6 +23,9 @@ use crate::{is_single_line_separator, single_line_text};
 
 pub use crate::clipboard::{Clipboard, MemoryClipboard, NullClipboard};
 
+#[cfg(all(test, feature = "shaping"))]
+mod acceptance;
+
 /// 光标闪烁周期。
 const BLINK: Duration = Duration::from_millis(530);
 /// 光标线宽。
@@ -260,10 +263,125 @@ pub(crate) fn selection_spans_from_carets(
     merge_visual_spans(spans)
 }
 
+/// 从视觉 run 的停靠点推导每个 run 的连续视觉盒。
+///
+/// Bidi 视觉 run 按 `runs` 顺序从左到右连续落笔；某个 run 若被 split
+/// grapheme 截断，可能只有起点或终点一侧存在全局 grapheme 停靠点。这里先
+/// 从边界停靠点识别已知边，再用相邻 run 共边关系补齐另一侧。无法证明的
+/// run 保留 `None`，调用方不能猜测其几何。
+fn visual_run_bounds(
+    text_len: usize,
+    runs: &[TextRun],
+    visual_carets: &[VisualCaretStop],
+    line_width: f32,
+) -> Option<Vec<Option<(f32, f32)>>> {
+    if runs.is_empty() {
+        return None;
+    }
+    let mut logical_ranges = runs.iter().map(|run| run.range.clone()).collect::<Vec<_>>();
+    logical_ranges.sort_by_key(|range| (range.start, range.end));
+    let mut cursor = 0usize;
+    for range in logical_ranges {
+        if range.start > range.end || range.end > text_len {
+            return None;
+        }
+        if range.start == range.end {
+            continue;
+        }
+        if range.start != cursor {
+            return None;
+        }
+        cursor = range.end;
+    }
+    if cursor != text_len {
+        return None;
+    }
+
+    let mut left = vec![None; runs.len()];
+    let mut right = vec![None; runs.len()];
+    left[0] = Some(0.0);
+    right[runs.len() - 1] = Some(finite_non_negative(line_width));
+
+    for stop in visual_carets {
+        let Some(run) = runs.get(stop.run_index) else {
+            continue;
+        };
+        let x = finite_non_negative(stop.caret.x);
+        let at_start = stop.caret.offset == run.range.start;
+        let at_end = stop.caret.offset == run.range.end;
+        match run.direction {
+            TextDirection::Ltr => {
+                if at_start {
+                    left[stop.run_index] = Some(x);
+                }
+                if at_end {
+                    right[stop.run_index] = Some(x);
+                }
+            }
+            TextDirection::Rtl => {
+                if at_start {
+                    right[stop.run_index] = Some(x);
+                }
+                if at_end {
+                    left[stop.run_index] = Some(x);
+                }
+            }
+            TextDirection::Auto => {}
+        }
+    }
+
+    // Adjacent visual runs share an edge: right[i] == left[i + 1].
+    loop {
+        let mut changed = false;
+        for index in 0..runs.len().saturating_sub(1) {
+            if left[index + 1].is_none() {
+                if let Some(x) = right[index] {
+                    left[index + 1] = Some(x);
+                    changed = true;
+                }
+            }
+            if right[index].is_none() {
+                if let Some(x) = left[index + 1] {
+                    right[index] = Some(x);
+                    changed = true;
+                }
+            }
+        }
+        for index in (1..runs.len()).rev() {
+            if right[index - 1].is_none() {
+                if let Some(x) = left[index] {
+                    right[index - 1] = Some(x);
+                    changed = true;
+                }
+            }
+            if left[index].is_none() {
+                if let Some(x) = right[index - 1] {
+                    left[index] = Some(x);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    Some(
+        left.into_iter()
+            .zip(right)
+            .map(|(left, right)| match (left, right) {
+                (Some(left), Some(right)) if left <= right => Some((left, right)),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 /// 按段落级视觉 run 切分选区。
 ///
-/// 每个 run 单独消费自己的 shaped caret，再映射到整行 x；因此混合 bidi
-/// 选区可以返回多个不连续矩形，而不是用逻辑首尾做一次 min/max。
+/// 整行只 shaping 一次；随后按 `VisualCaretStop::run_index` 把每个 run 自己的
+/// 视觉停靠点分组，因此混合 bidi 选区可以返回多个不连续矩形，而不是用逻辑
+/// 首尾做一次 min/max，也不会在选区阶段重新逐 run shaping。
 pub(crate) fn selection_spans_with_metrics<M: TextMetrics + ?Sized>(
     metrics: &M,
     text: &str,
@@ -281,29 +399,86 @@ pub(crate) fn selection_spans_with_metrics<M: TextMetrics + ?Sized>(
         return None;
     }
 
-    let mut pen_x = 0.0f32;
+    let (layout, visual_carets) = shape_line_runs_with_visual_stops(metrics, text, style, runs)?;
+    let run_bounds = visual_run_bounds(text.len(), runs, &visual_carets, layout.width);
+    let mut stops_by_run = vec![Vec::<TextCaret>::new(); runs.len()];
+    for stop in visual_carets {
+        if let Some(stops) = stops_by_run.get_mut(stop.run_index) {
+            stops.push(stop.caret);
+        }
+    }
     let mut spans = Vec::new();
-    for run in runs {
-        let slice = text.get(run.range.clone())?;
-        let layout = match run.direction {
-            TextDirection::Auto => metrics.shaped_line_full(slice, style)?,
-            explicit => metrics.shaped_line_full_directional(slice, style, explicit)?,
-        };
+    let mut unresolved_selection = false;
+    for (run_index, run) in runs.iter().enumerate() {
         let selected_start = start.max(run.range.start);
         let selected_end = end.min(run.range.end);
         if selected_start < selected_end {
-            let local_spans = selection_spans_from_carets(
-                &layout.carets,
-                selected_start - run.range.start,
-                selected_end - run.range.start,
-            );
-            spans.extend(
-                local_spans
-                    .into_iter()
-                    .map(|(x0, x1)| (pen_x + x0, pen_x + x1)),
-            );
+            let bounds = run_bounds
+                .as_ref()
+                .and_then(|bounds| bounds.get(run_index))
+                .copied()
+                .flatten();
+            if selected_start <= run.range.start && selected_end >= run.range.end {
+                if let Some((x0, x1)) = bounds {
+                    spans.push((x0, x1));
+                    continue;
+                }
+            }
+            let stops = &mut stops_by_run[run_index];
+            stops.sort_by_key(|caret| caret.offset);
+            if let Some((left, right)) = bounds {
+                let boundary_x = |offset: usize| {
+                    stops
+                        .iter()
+                        .find(|caret| caret.offset == offset)
+                        .map(|caret| caret.x)
+                        .or(match (run.direction, offset == run.range.start) {
+                            (TextDirection::Ltr, true) => Some(left),
+                            (TextDirection::Rtl, true) => Some(right),
+                            _ if offset == run.range.end => match run.direction {
+                                TextDirection::Ltr => Some(right),
+                                TextDirection::Rtl => Some(left),
+                                TextDirection::Auto => None,
+                            },
+                            _ => None,
+                        })
+                };
+                let (Some(start_x), Some(end_x)) =
+                    (boundary_x(selected_start), boundary_x(selected_end))
+                else {
+                    let segment = selection_spans_from_carets(stops, selected_start, selected_end);
+                    unresolved_selection |= segment.is_empty();
+                    spans.extend(segment);
+                    continue;
+                };
+                let mut selected_stops = Vec::with_capacity(stops.len() + 2);
+                selected_stops.push(TextCaret {
+                    offset: selected_start,
+                    x: start_x,
+                });
+                selected_stops.extend(
+                    stops.iter().copied().filter(|caret| {
+                        caret.offset > selected_start && caret.offset < selected_end
+                    }),
+                );
+                selected_stops.push(TextCaret {
+                    offset: selected_end,
+                    x: end_x,
+                });
+                spans.extend(selection_spans_from_carets(
+                    &selected_stops,
+                    selected_start,
+                    selected_end,
+                ));
+                continue;
+            }
+            let segment = selection_spans_from_carets(stops, selected_start, selected_end);
+            unresolved_selection |= segment.is_empty();
+            spans.extend(segment);
         }
-        pen_x += finite_non_negative(layout.width);
+    }
+    if spans.is_empty() || unresolved_selection {
+        spans.extend(selection_spans_from_carets(&layout.carets, start, end));
     }
     Some(merge_visual_spans(spans))
 }
@@ -3048,6 +3223,205 @@ mod tests {
         assert!((spans[0].1 - 8.0).abs() < 0.01);
         assert!((spans[1].0 - 16.0).abs() < 0.01);
         assert!((spans[1].1 - 24.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn selection_spans_cover_split_grapheme_fragments() {
+        struct SplitGraphemeMetrics;
+
+        impl TextMetrics for SplitGraphemeMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+
+            fn shaped_line_full_with_runs(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                runs: &[TextRun],
+            ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+                let mut left = Vec::with_capacity(runs.len());
+                let mut pen = 0.0f32;
+                for run in runs {
+                    left.push(pen);
+                    pen += text.get(run.range.clone())?.chars().count() as f32 * 8.0;
+                }
+                let boundaries = y901_ui::cluster_boundaries(text);
+                let grapheme_starts = boundaries[..boundaries.len() - 1].to_vec();
+                let x_at = |run_index: usize, byte: usize| {
+                    let run = &runs[run_index];
+                    let run_width = text
+                        .get(run.range.clone())
+                        .map_or(0.0, |slice| slice.chars().count() as f32 * 8.0);
+                    let right = left[run_index] + run_width;
+                    let before = text
+                        .get(run.range.start..byte)
+                        .map_or(0.0, |slice| slice.chars().count() as f32 * 8.0);
+                    match run.direction {
+                        TextDirection::Ltr | TextDirection::Auto => left[run_index] + before,
+                        TextDirection::Rtl => right - before,
+                    }
+                };
+
+                let mut visual_carets = Vec::new();
+                for (run_index, run) in runs.iter().enumerate() {
+                    for &byte in &grapheme_starts {
+                        if byte >= run.range.start && byte < run.range.end {
+                            visual_carets.push(VisualCaretStop {
+                                caret: TextCaret {
+                                    offset: byte,
+                                    x: x_at(run_index, byte),
+                                },
+                                run_index,
+                            });
+                        }
+                    }
+                    if run.range.end == text.len() || grapheme_starts.contains(&run.range.end) {
+                        visual_carets.push(VisualCaretStop {
+                            caret: TextCaret {
+                                offset: run.range.end,
+                                x: x_at(run_index, run.range.end),
+                            },
+                            run_index,
+                        });
+                    }
+                }
+
+                let mut carets = Vec::new();
+                for &byte in &grapheme_starts {
+                    let run_index = runs
+                        .iter()
+                        .position(|run| byte >= run.range.start && byte < run.range.end)?;
+                    carets.push(TextCaret {
+                        offset: byte,
+                        x: x_at(run_index, byte),
+                    });
+                }
+                let end_run = runs.iter().position(|run| run.range.end == text.len())?;
+                carets.push(TextCaret {
+                    offset: text.len(),
+                    x: x_at(end_run, text.len()),
+                });
+
+                Some((
+                    ShapedLineLayout {
+                        width: pen,
+                        carets,
+                        glyphs: Vec::new(),
+                    },
+                    visual_carets,
+                ))
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let text = "\u{0600}\u{0627}x";
+        let bidi = BidiParagraph::new(text, TextDirection::Auto);
+        let runs = bidi.runs_for_line(0..text.len());
+        let spans = selection_spans_with_metrics(
+            &SplitGraphemeMetrics,
+            text,
+            &TextStyle::default(),
+            &runs,
+            0,
+            text.len(),
+        )
+        .expect("整行选区的 split-grapheme 视觉区间");
+
+        assert_eq!(
+            spans,
+            vec![(0.0, 24.0)],
+            "整行选区的视觉 run 边界必须连续覆盖，不能漏掉 split-grapheme 的一半"
+        );
+
+        let split_grapheme = selection_spans_with_metrics(
+            &SplitGraphemeMetrics,
+            text,
+            &TextStyle::default(),
+            &runs,
+            0,
+            4,
+        )
+        .expect("split-grapheme 选区");
+        assert_eq!(split_grapheme, vec![(8.0, 24.0)]);
+
+        let tail = selection_spans_with_metrics(
+            &SplitGraphemeMetrics,
+            text,
+            &TextStyle::default(),
+            &runs,
+            4,
+            text.len(),
+        )
+        .expect("split-grapheme 之后的普通选区");
+        assert_eq!(tail, vec![(0.0, 8.0)]);
+
+        let partial_text = "\u{0600}\u{0627}\u{0628}x";
+        let partial_bidi = BidiParagraph::new(partial_text, TextDirection::Auto);
+        let partial_runs = partial_bidi.runs_for_line(0..partial_text.len());
+        assert_eq!(
+            partial_runs
+                .iter()
+                .map(|run| (run.range.clone(), run.direction))
+                .collect::<Vec<_>>(),
+            vec![
+                (6..7, TextDirection::Ltr),
+                (2..6, TextDirection::Rtl),
+                (0..2, TextDirection::Ltr),
+            ],
+            "测试必须覆盖 split grapheme 的第二个 run 被部分选中的真实视觉顺序"
+        );
+        let partial = selection_spans_with_metrics(
+            &SplitGraphemeMetrics,
+            partial_text,
+            &TextStyle::default(),
+            &partial_runs,
+            0,
+            4,
+        )
+        .expect("部分 split-grapheme 选区");
+        assert_eq!(
+            partial,
+            vec![(16.0, 32.0)],
+            "选中首个 grapheme 时必须同时覆盖 Arabic 基字与前置记号，不能只高亮右侧一半"
+        );
+
+        let ltr_split_text = "z\u{0600}ax";
+        let ltr_split_runs = [
+            TextRun {
+                range: 0..1,
+                direction: TextDirection::Ltr,
+            },
+            TextRun {
+                range: 1..3,
+                direction: TextDirection::Ltr,
+            },
+            TextRun {
+                range: 3..5,
+                direction: TextDirection::Ltr,
+            },
+        ];
+        let ltr_split = selection_spans_with_metrics(
+            &SplitGraphemeMetrics,
+            ltr_split_text,
+            &TextStyle::default(),
+            &ltr_split_runs,
+            0,
+            4,
+        )
+        .expect("无法重建视觉盒的 LTR split-grapheme 选区");
+        assert_eq!(
+            ltr_split,
+            vec![(0.0, 24.0)],
+            "视觉盒未知时必须回退到全局停靠点，不能因其他 run 已有 span 就漏选区"
+        );
     }
 
     #[test]

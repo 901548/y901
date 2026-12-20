@@ -15,6 +15,7 @@ use crate::color::TextStyle;
 use crate::geometry::{Pos, Rect, Size};
 use crate::json::Json;
 use crate::proportional::ProportionalEngine;
+use crate::typography::{FontGeneration, TypographyStyle, TypographyStyleKey};
 use crate::widget::{TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun};
 
 /// 行高策略。
@@ -53,6 +54,21 @@ impl LineHeight {
             LineHeight::Fixed(_) | LineHeight::Multiple(_) => base,
         }
     }
+}
+
+/// 行盒几何模式。
+///
+/// [`Legacy`](Self::Legacy) 保持既有行为：所有行使用同一解析行高，
+/// `LineBox::height == LineAdvance`，`LaidOutText::size.h` 是行数乘行高。
+/// [`Typography`](Self::Typography) 是 T1 新增的显式 opt-in 路径：
+/// 行盒高度由字体度量决定，`Fixed` 只控制行推进，允许相邻行盒重叠。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineBoxGeometry {
+    /// 旧单元格兼容语义（默认）。
+    #[default]
+    Legacy,
+    /// T1 Typography 几何契约：自然行盒 + 独立行推进。
+    Typography,
 }
 
 /// 一段文本折行后的整体测量结果。
@@ -122,6 +138,96 @@ impl LaidOutText {
             line_count: self.lines.len(),
             first_baseline: self.lines.first().map_or(0.0, |line| line.baseline),
         }
+    }
+
+    /// 相邻行之间的推进距离：`next.top - current.top`。
+    ///
+    /// 最后一行没有下一行，越界与末行都返回 `None`。不得用
+    /// `size.h - line.top` 代替：在 Typography 模式下最后一行可能因
+    /// `Fixed` 小于自然行高而与上一行重叠，剩余布局高度不是 LineAdvance。
+    pub fn line_advance(&self, index: usize) -> Option<f32> {
+        let current = self.lines.get(index)?;
+        let next = self.lines.get(index + 1)?;
+        let advance = next.top - current.top;
+        advance.is_finite().then_some(advance)
+    }
+
+    /// 行盒底边：`line.top + line.height`。
+    ///
+    /// 最后一行的 layout extent 通过本方法与 [`LaidOutText::size`] 表达。
+    pub fn line_bottom(&self, index: usize) -> Option<f32> {
+        let line = self.lines.get(index)?;
+        let bottom = line.top + line.height;
+        bottom.is_finite().then_some(bottom)
+    }
+
+    /// 单行的 layout bounds：`x ∈ [0, width]`，`y ∈ [top, top + height]`。
+    ///
+    /// 这是行盒范围，不是 glyph ink bounds。
+    pub fn line_layout_bounds(&self, index: usize) -> Option<Rect> {
+        let line = self.lines.get(index)?;
+        Some(Rect::new(
+            0.0,
+            line.top,
+            finite_non_negative(line.width),
+            finite_non_negative(line.height),
+        ))
+    }
+
+    /// 所有行 layout bounds 的包围盒。
+    pub fn layout_bounds(&self) -> Option<Rect> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _)| self.line_layout_bounds(index))
+            .reduce(|left, right| left.union(right))
+    }
+
+    /// 单行墨迹外框。
+    ///
+    /// `glyph_bounds` 接收每个已定位字形，返回其墨迹矩形：**x 相对行左边缘、
+    /// y 相对基线向下**（与 [`TextGlyph`] 的坐标约定一致），由真实 rasterizer
+    /// 的 bearing / width / height 计算。只要任一可见字形没有可用 bbox
+    /// （包括旧单元格路径没有真实字形），结果会并入保守的整行 layout bounds，
+    /// 避免把下伸字、重音或 emoji 墨迹裁掉。
+    ///
+    /// [`FontMetrics`](crate::FontMetrics) 只是名义度量，不等同于本方法计算的
+    /// glyph ink bounds。
+    pub fn line_ink_bounds(
+        &self,
+        index: usize,
+        mut glyph_bounds: impl FnMut(&TextGlyph) -> Option<Rect>,
+    ) -> Option<Rect> {
+        let line = self.lines.get(index)?;
+        let fallback = self.line_layout_bounds(index)?;
+        let mut all_glyphs_have_bounds = !line.glyphs.is_empty();
+        let mut union: Option<Rect> = None;
+        for glyph in &line.glyphs {
+            let Some(local) = glyph_bounds(glyph) else {
+                all_glyphs_have_bounds = false;
+                continue;
+            };
+            if !local.x.is_finite()
+                || !local.y.is_finite()
+                || !local.w.is_finite()
+                || !local.h.is_finite()
+            {
+                all_glyphs_have_bounds = false;
+                continue;
+            }
+            let absolute = Rect::new(local.x, line.baseline + local.y, local.w, local.h);
+            union = Some(match union {
+                Some(current) => current.union(absolute),
+                None => absolute,
+            });
+        }
+        if !all_glyphs_have_bounds {
+            union = Some(match union {
+                Some(current) => current.union(fallback),
+                None => fallback,
+            });
+        }
+        union
     }
 
     /// 把整段排版导出为稳定 JSON。
@@ -261,6 +367,23 @@ pub trait TextLayoutEngine {
     /// 每个与选区相交的视觉行至少返回一个矩形，矩形不跨行；空选区返回空列表。
     fn selection_rects(&self, layout: &LaidOutText, cluster_range: Range<usize>) -> Vec<Rect>;
 
+    /// 返回实际绘制 selection 时使用的互不重叠矩形并集。
+    ///
+    /// [`TextLayoutEngine::selection_rects`] 保持每行一个完整 LineBox 的兼容语义；
+    /// 在 Typography 模式下相邻 LineBox 允许重叠，逐矩形直接绘制会让半透明
+    /// selection 在重叠区重复 alpha blend。本方法的默认实现把 selection 矩形
+    /// 分解为非重叠矩形（几何并集不变），保证每个区域只合成一次。
+    ///
+    /// 不得用 LineAdvance、baseline 中点或相邻行 top 裁剪选区；这会把 baseline
+    /// 以下或重叠区的合法 selection 区域裁掉。
+    fn selection_paint_rects(
+        &self,
+        layout: &LaidOutText,
+        cluster_range: Range<usize>,
+    ) -> Vec<Rect> {
+        union_paint_rects(self.selection_rects(layout, cluster_range))
+    }
+
     /// 返回当前样式下首行基线相对文本原点的 Y 偏移。
     fn baseline_offset(&self, style: &TextStyle) -> f32;
 }
@@ -272,7 +395,7 @@ pub trait TextLayoutEngine {
 /// 构造引擎都会得到一个新的 LRU，无法跨阶段命中；把最后一次结果保存在控件里，
 /// 就能让四个阶段共享同一个 [`Arc<LaidOutText>`]。
 ///
-/// 命中条件包含文本、影响几何的样式字段、最终宽度、DPI 缩放与字体版本。
+/// 命中条件包含文本、影响几何的样式字段、最终宽度、DPI 缩放与字体 generation。
 /// 前景色/背景色/下划线不影响字形推进，因此不进键，避免主题色变化导致重排。
 #[derive(Default)]
 pub struct TextLayoutCache {
@@ -282,9 +405,10 @@ pub struct TextLayoutCache {
 struct TextLayoutCacheEntry {
     text: String,
     style: LayoutStyleKey,
+    typography: Option<TypographyStyleKey>,
     width_bits: u32,
     scale_bits: u32,
-    font_revision: u64,
+    font_generation: FontGeneration,
     layout: Arc<LaidOutText>,
 }
 
@@ -337,29 +461,67 @@ impl TextLayoutCache {
         style: &TextStyle,
         max_width: f32,
     ) -> Arc<LaidOutText> {
+        self.layout_shared_inner(metrics, text, style, None, max_width)
+    }
+
+    /// 返回 Typography 样式下的共享排版结果。
+    ///
+    /// 与 [`TextLayoutCache::layout_shared`] 的区别：
+    /// - 缓存键包含 [`TypographyStyle`] 的 family / weight / style / fallback /
+    ///   line-height 身份，因此 widget 只改 weight/style 也会正确 miss；
+    /// - 使用 T1 的 Typography 行盒几何（自然行盒 + 独立 LineAdvance）。
+    ///
+    /// 旧控件继续使用 `layout_shared(&TextStyle)`；本方法不改变任何既有像素基线。
+    pub fn layout_shared_typography<M: TextMetrics + ?Sized>(
+        &mut self,
+        metrics: &M,
+        text: &str,
+        style: &TypographyStyle,
+        max_width: f32,
+    ) -> Arc<LaidOutText> {
+        let legacy_style = style.legacy_text_style();
+        self.layout_shared_inner(metrics, text, &legacy_style, Some(style), max_width)
+    }
+
+    fn layout_shared_inner<M: TextMetrics + ?Sized>(
+        &mut self,
+        metrics: &M,
+        text: &str,
+        style: &TextStyle,
+        typography_style: Option<&TypographyStyle>,
+        max_width: f32,
+    ) -> Arc<LaidOutText> {
         let width = normalized_width(max_width);
         let style_key = LayoutStyleKey::from_style(style);
+        let typography_key = typography_style.map(TypographyStyle::cache_key);
         let scale_bits = metrics.scale().to_bits();
-        let font_revision = metrics.font_revision();
+        let font_generation = metrics.font_generation();
         if let Some(entry) = &self.entry {
             if entry.text == text
                 && entry.style == style_key
+                && entry.typography.as_ref() == typography_key.as_ref()
                 && entry.width_bits == width.to_bits()
                 && entry.scale_bits == scale_bits
-                && entry.font_revision == font_revision
+                && entry.font_generation == font_generation
             {
                 return Arc::clone(&entry.layout);
             }
         }
 
-        let engine = ProportionalEngine::new(metrics);
+        let mut engine = ProportionalEngine::new(metrics);
+        if let Some(typography) = typography_style {
+            engine = engine
+                .with_line_height(typography.line_height())
+                .with_typography_geometry();
+        }
         let layout = engine.layout_shared(text, style, width);
         self.entry = Some(TextLayoutCacheEntry {
             text: text.to_string(),
             style: style_key,
+            typography: typography_key,
             width_bits: width.to_bits(),
             scale_bits,
-            font_revision,
+            font_generation,
             layout: Arc::clone(&layout),
         });
         layout
@@ -499,14 +661,9 @@ impl<M: TextMetrics + ?Sized> TextLayoutEngine for CellGridEngine<'_, M> {
     }
 
     fn cluster_at(&self, layout: &LaidOutText, point: Pos) -> usize {
-        if layout.lines.is_empty() {
+        let Some(line_index) = line_index_at_y(&layout.lines, point.y) else {
             return 0;
-        }
-        let y = finite_non_negative(point.y);
-        let line_index = layout
-            .lines
-            .partition_point(|line| y >= line.top + line.height)
-            .min(layout.lines.len() - 1);
+        };
         let line = &layout.lines[line_index];
         let x = finite_non_negative(point.x);
         let local = nearest_caret_by_x(line, x);
@@ -642,6 +799,72 @@ fn nearest_caret_by_x(line: &LineBox, x: f32) -> usize {
         .map_or(0, |caret| caret.offset)
 }
 
+/// 选择 y 坐标对应的视觉行。
+///
+/// 规则（T1 Typography 几何契约）：
+/// 1. 找出包含 y 的所有 LineBox（`top <= y < top + height`，零高行仅在
+///    `y == top` 时算包含）；
+/// 2. 只有一个时选择该行；
+/// 3. 多个重叠时选择 baseline 距离最小的行；
+/// 4. 平局选择较小行号；
+/// 5. 不在任何行盒内时选择垂直距离最近的行盒；
+/// 6. 再按 baseline 距离、行号打破平局。
+///
+/// 该方法与 selection 绘制使用同一份 LineBox 几何，但不要求与 selection
+/// 的并集分区规则相同。
+pub(crate) fn line_index_at_y(lines: &[LineBox], y: f32) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let y = if y.is_finite() { y } else { 0.0 };
+    let mut contained: Option<usize> = None;
+    let mut contained_key: Option<(f32, usize)> = None;
+    let mut nearest: Option<usize> = None;
+    let mut nearest_key: Option<(f32, f32, usize)> = None;
+
+    for (index, line) in lines.iter().enumerate() {
+        let top = if line.top.is_finite() { line.top } else { 0.0 };
+        let height = if line.height.is_finite() {
+            line.height.max(0.0)
+        } else {
+            0.0
+        };
+        let bottom = top + height;
+        let baseline = if line.baseline.is_finite() {
+            line.baseline
+        } else {
+            top
+        };
+        let baseline_distance = (y - baseline).abs();
+        let contains = if height > 0.0 {
+            y >= top && y < bottom
+        } else {
+            y == top
+        };
+        if contains {
+            let key = (baseline_distance, index);
+            if contained_key.is_none_or(|current| key < current) {
+                contained = Some(index);
+                contained_key = Some(key);
+            }
+        }
+        let vertical_distance = if y < top {
+            top - y
+        } else if y > bottom {
+            y - bottom
+        } else {
+            0.0
+        };
+        let key = (vertical_distance, baseline_distance, index);
+        if nearest_key.is_none_or(|current| key < current) {
+            nearest = Some(index);
+            nearest_key = Some(key);
+        }
+    }
+
+    contained.or(nearest)
+}
+
 fn caret_x_in_line(line: &LineBox, global_offset: usize) -> f32 {
     let local = global_offset
         .saturating_sub(line.start)
@@ -655,6 +878,176 @@ fn finite_non_negative(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// 把任意矩形集合分解为几何并集上的互不重叠矩形。
+///
+/// 采用垂直条带（x slab）分解：在每个 slab 内合并 y 区间，因此任何一点
+/// 最多落在一个正面积矩形里。零宽/零高占位矩形不贡献混合面积，原样保留。
+/// 该函数供 [`TextLayoutEngine::selection_paint_rects`] 的默认实现使用，
+/// 保证半透明 selection 不产生重叠加深或边界接缝。
+pub fn union_paint_rects(rects: Vec<Rect>) -> Vec<Rect> {
+    let mut positive = Vec::new();
+    let mut placeholders = Vec::new();
+    for rect in rects {
+        if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite()
+        {
+            continue;
+        }
+        if rect.w > 0.0 && rect.h > 0.0 {
+            positive.push(rect);
+        } else if rect.w > 0.0 || rect.h > 0.0 {
+            placeholders.push(rect);
+        }
+    }
+    if positive.is_empty() {
+        return placeholders;
+    }
+
+    let mut xs: Vec<f32> = Vec::with_capacity(positive.len() * 2);
+    for rect in &positive {
+        xs.push(rect.x);
+        xs.push(rect.right());
+    }
+    xs.sort_by(|left, right| left.total_cmp(right));
+    xs.dedup_by(|left, right| *left == *right);
+
+    let mut out = Vec::new();
+    for pair in xs.windows(2) {
+        let x0 = pair[0];
+        let x1 = pair[1];
+        if x1 <= x0 {
+            continue;
+        }
+        let mut intervals: Vec<(f32, f32)> = positive
+            .iter()
+            .filter(|rect| rect.x < x1 && rect.right() > x0)
+            .map(|rect| (rect.y, rect.bottom()))
+            .collect();
+        if intervals.is_empty() {
+            continue;
+        }
+        intervals.sort_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.total_cmp(&right.1))
+        });
+        let mut merged: Vec<(f32, f32)> = Vec::with_capacity(intervals.len());
+        for (y0, y1) in intervals {
+            match merged.last_mut() {
+                Some(last) if y0 <= last.1 => last.1 = last.1.max(y1),
+                _ => merged.push((y0, y1)),
+            }
+        }
+        for (y0, y1) in merged {
+            if y1 > y0 {
+                out.push(Rect::new(x0, y0, x1 - x0, y1 - y0));
+            }
+        }
+    }
+    out.extend(placeholders);
+    out.sort_by(|left, right| {
+        left.y
+            .total_cmp(&right.y)
+            .then_with(|| left.x.total_cmp(&right.x))
+            .then_with(|| left.w.total_cmp(&right.w))
+            .then_with(|| left.h.total_cmp(&right.h))
+    });
+    out
+}
+
+/// 把逻辑坐标矩形按 `scale` 向外扩张到完整设备像素网格。
+///
+/// 只向外扩张（floor 左上、ceil 右下），保证不会因为取整漏掉墨迹或抗锯齿
+/// 边缘。非正/非有限 scale 按 `1.0` 处理；空矩形返回 [`Rect::ZERO`]。
+pub fn expand_to_device_pixels(rect: Rect, scale: f32) -> Rect {
+    if rect.w <= 0.0
+        || rect.h <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+    {
+        return Rect::ZERO;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let x0 = (rect.x * scale).floor() / scale;
+    let y0 = (rect.y * scale).floor() / scale;
+    let x1 = (rect.right() * scale).ceil() / scale;
+    let y1 = (rect.bottom() * scale).ceil() / scale;
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// 组合一次文本更新需要的脏矩形。
+///
+/// 覆盖：
+/// - `lines` 范围内每一行的 layout bounds；
+/// - 实际 glyph ink bounds（`ink_bounds`）；
+/// - selection 的绘制并集；
+/// - caret 变化前后的矩形。
+///
+/// 所有矩形先向外扩张到设备像素，再裁剪到 `clip`（widget clip）。本函数
+/// 从不使用 [`LaidOutText::line_advance`] 裁剪 ink overflow。
+pub fn text_dirty_rects(
+    layout: &LaidOutText,
+    lines: Range<usize>,
+    ink_bounds: Option<Rect>,
+    selection_paint: &[Rect],
+    caret_rects: &[Rect],
+    clip: Rect,
+    scale: f32,
+) -> Vec<Rect> {
+    let end = lines.end.min(layout.lines.len());
+    let start = lines.start.min(end);
+    let mut candidates = Vec::new();
+    for index in start..end {
+        if let Some(rect) = layout.line_layout_bounds(index) {
+            candidates.push(rect);
+        }
+    }
+    if let Some(rect) = ink_bounds {
+        candidates.push(rect);
+    }
+    candidates.extend(selection_paint.iter().copied());
+    candidates.extend(caret_rects.iter().copied());
+
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let one_device_pixel = 1.0 / scale;
+    let mut out: Vec<Rect> = Vec::new();
+    for rect in candidates {
+        // caret 的 API rect 常常是零宽；脏区必须至少扩张到一个设备像素，
+        // 否则光标擦除/重绘会漏掉一列。
+        let rect = if rect.w <= 0.0 || rect.h <= 0.0 {
+            Rect::new(
+                rect.x,
+                rect.y,
+                rect.w.max(one_device_pixel),
+                rect.h.max(one_device_pixel),
+            )
+        } else {
+            rect
+        };
+        let clipped = expand_to_device_pixels(rect, scale).intersect(clip);
+        if !clipped.is_empty() && !out.contains(&clipped) {
+            out.push(clipped);
+        }
+    }
+    out.sort_by(|left, right| {
+        left.y
+            .total_cmp(&right.y)
+            .then_with(|| left.x.total_cmp(&right.x))
+            .then_with(|| left.w.total_cmp(&right.w))
+            .then_with(|| left.h.total_cmp(&right.h))
+    });
+    out
 }
 
 #[cfg(test)]
@@ -902,6 +1295,155 @@ mod tests {
     }
 
     #[test]
+    fn shared_cache_invalidates_when_font_generation_changes() {
+        use std::cell::Cell;
+
+        use crate::widget::ShapedLineLayout;
+
+        struct Shaped {
+            calls: Cell<usize>,
+            generation: Cell<FontGeneration>,
+        }
+
+        impl TextMetrics for Shaped {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 9.0, 16.0)
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                self.calls.set(self.calls.get() + 1);
+                let width = text.chars().count() as f32 * 9.0;
+                Some(ShapedLineLayout {
+                    width,
+                    carets: vec![
+                        TextCaret { offset: 0, x: 0.0 },
+                        TextCaret {
+                            offset: text.len(),
+                            x: width,
+                        },
+                    ],
+                    glyphs: Vec::new(),
+                })
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+
+            fn font_generation(&self) -> FontGeneration {
+                self.generation.get()
+            }
+        }
+
+        let metrics = Shaped {
+            calls: Cell::new(0),
+            generation: Cell::new(FontGeneration::from_parts(7, 1).expect("generation")),
+        };
+        let mut cache = TextLayoutCache::new();
+        let style = TextStyle::default();
+
+        let first = cache.layout_shared(&metrics, "hello", &style, 0.0);
+        let calls = metrics.calls.get();
+        let same = cache.layout_shared(&metrics, "hello", &style, 0.0);
+        assert!(Arc::ptr_eq(&first, &same), "generation 不变必须命中");
+        assert_eq!(metrics.calls.get(), calls);
+
+        metrics
+            .generation
+            .set(FontGeneration::from_parts(7, 2).expect("generation"));
+        let changed = cache.layout_shared(&metrics, "hello", &style, 0.0);
+        assert!(
+            !Arc::ptr_eq(&first, &changed),
+            "FontGeneration 变化必须使文本布局缓存 miss"
+        );
+        assert!(metrics.calls.get() > calls);
+    }
+
+    #[test]
+    fn typography_cache_invalidates_on_weight_and_style_but_not_repeated_style() {
+        use std::cell::Cell;
+
+        use crate::typography::{FontWeight, TypographyStyle};
+        use crate::widget::ShapedLineLayout;
+
+        struct Shaped {
+            calls: Cell<usize>,
+        }
+
+        impl TextMetrics for Shaped {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 9.0, 16.0)
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                self.calls.set(self.calls.get() + 1);
+                let width = text.chars().count() as f32 * 9.0;
+                Some(ShapedLineLayout {
+                    width,
+                    carets: vec![
+                        TextCaret { offset: 0, x: 0.0 },
+                        TextCaret {
+                            offset: text.len(),
+                            x: width,
+                        },
+                    ],
+                    glyphs: Vec::new(),
+                })
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let metrics = Shaped {
+            calls: Cell::new(0),
+        };
+        let mut cache = TextLayoutCache::new();
+        let base = TypographyStyle::new("DejaVu Sans").with_size(16.0);
+        let bold = base.clone().with_weight(FontWeight::BOLD);
+        let italic = base
+            .clone()
+            .with_style(crate::typography::FontStyle::Italic);
+
+        let first = cache.layout_shared_typography(&metrics, "hello", &base, 0.0);
+        let calls = metrics.calls.get();
+        let same = cache.layout_shared_typography(&metrics, "hello", &base, 0.0);
+        assert!(Arc::ptr_eq(&first, &same), "相同 TypographyStyle 必须命中");
+        assert_eq!(metrics.calls.get(), calls);
+
+        let bold_layout = cache.layout_shared_typography(&metrics, "hello", &bold, 0.0);
+        assert!(
+            !Arc::ptr_eq(&first, &bold_layout),
+            "weight 变化必须使 Typography 缓存 miss"
+        );
+        let italic_layout = cache.layout_shared_typography(&metrics, "hello", &italic, 0.0);
+        assert!(
+            !Arc::ptr_eq(&bold_layout, &italic_layout),
+            "style 变化必须使 Typography 缓存 miss"
+        );
+        assert!(metrics.calls.get() > calls);
+    }
+
+    #[test]
     fn layout_json_is_stable_and_exports_line_geometry_and_carets() {
         let metrics = mono();
         let engine = CellGridEngine::new(&metrics);
@@ -954,6 +1496,246 @@ mod tests {
         assert_eq!(
             carets[2].get("x").and_then(crate::json::Json::as_f64),
             Some(20.0)
+        );
+    }
+
+    fn geometry_line(top: f32, height: f32, baseline: f32, start: usize, end: usize) -> LineBox {
+        LineBox {
+            start,
+            end,
+            top,
+            width: 50.0,
+            height,
+            baseline,
+            carets: vec![
+                TextCaret { offset: 0, x: 0.0 },
+                TextCaret {
+                    offset: end.saturating_sub(start),
+                    x: 50.0,
+                },
+            ],
+            glyphs: Vec::new(),
+            direction: TextDirection::Auto,
+            runs: Vec::new(),
+        }
+    }
+
+    fn geometry_layout(lines: Vec<LineBox>, height: f32, text_len: usize) -> LaidOutText {
+        LaidOutText {
+            lines,
+            size: Size::new(50.0, height),
+            max_width: 0.0,
+            text_len,
+        }
+    }
+
+    #[test]
+    fn line_advance_is_none_for_last_line_and_extent_uses_line_bottom() {
+        let layout = geometry_layout(
+            vec![
+                geometry_line(0.0, 18.0, 12.0, 0, 1),
+                geometry_line(10.0, 18.0, 22.0, 1, 2),
+            ],
+            28.0,
+            2,
+        );
+        assert_eq!(layout.line_advance(0), Some(10.0));
+        assert_eq!(layout.line_advance(1), None, "最后一行没有 LineAdvance");
+        assert_eq!(layout.line_advance(2), None, "越界必须返回 None");
+        assert_eq!(layout.line_bottom(0), Some(18.0));
+        assert_eq!(layout.line_bottom(1), Some(28.0));
+        assert_eq!(layout.line_bottom(2), None);
+        assert_ne!(
+            layout.line_advance(1),
+            Some(layout.size.h - layout.lines[1].top),
+            "最后一行的剩余 layout 高度不是 LineAdvance"
+        );
+    }
+
+    #[test]
+    fn hit_testing_uses_nearest_baseline_for_overlapping_lines_and_nearest_box_for_gaps() {
+        let overlapping = vec![
+            geometry_line(0.0, 18.0, 12.0, 0, 1),
+            geometry_line(10.0, 18.0, 22.0, 1, 2),
+        ];
+        assert_eq!(line_index_at_y(&overlapping, 11.0), Some(0));
+        assert_eq!(line_index_at_y(&overlapping, 20.0), Some(1));
+        assert_eq!(
+            line_index_at_y(&overlapping, 17.0),
+            Some(0),
+            "baseline 距离相同必须取较小行号"
+        );
+        assert_eq!(line_index_at_y(&overlapping, -5.0), Some(0));
+        assert_eq!(line_index_at_y(&overlapping, 100.0), Some(1));
+
+        let gap = vec![
+            geometry_line(0.0, 13.0, 8.0, 0, 1),
+            geometry_line(20.0, 13.0, 28.0, 1, 2),
+        ];
+        assert_eq!(
+            line_index_at_y(&gap, 16.0),
+            Some(0),
+            "行间空隙按最近行盒选择"
+        );
+        assert_eq!(line_index_at_y(&gap, 18.0), Some(1));
+        assert_eq!(line_index_at_y(&[], 0.0), None);
+    }
+
+    #[test]
+    fn caret_uses_the_full_line_box_even_when_lines_overlap() {
+        let metrics = mono();
+        let engine = CellGridEngine::new(&metrics);
+        let layout = geometry_layout(
+            vec![
+                geometry_line(0.0, 18.0, 12.0, 0, 1),
+                geometry_line(10.0, 18.0, 22.0, 1, 2),
+            ],
+            28.0,
+            2,
+        );
+        let caret = engine.caret_position(&layout, 1);
+        assert_eq!(caret.line, 1);
+        assert_eq!(caret.rect.y, 10.0);
+        assert_eq!(caret.rect.h, 18.0);
+        assert_eq!(
+            caret.rect.bottom(),
+            28.0,
+            "IME anchor 使用 caret rect 的实际底部"
+        );
+    }
+
+    #[test]
+    fn union_paint_rects_has_no_positive_area_overlap_and_covers_the_same_union() {
+        let source = vec![
+            Rect::new(0.0, 0.0, 50.0, 18.0),
+            Rect::new(10.0, 10.0, 40.0, 18.0),
+            Rect::new(4.0, 20.0, 0.0, 8.0),
+        ];
+        let paint = union_paint_rects(source.clone());
+
+        for left in 0..paint.len() {
+            for right in left + 1..paint.len() {
+                let a = paint[left];
+                let b = paint[right];
+                if a.w > 0.0 && a.h > 0.0 && b.w > 0.0 && b.h > 0.0 {
+                    assert!(
+                        a.intersect(b).is_empty(),
+                        "正面积绘制矩形不得重叠：{a:?} vs {b:?}"
+                    );
+                }
+            }
+        }
+
+        for yi in 0..56 {
+            for xi in 0..100 {
+                let point = Pos::new(xi as f32 + 0.5, yi as f32 + 0.5);
+                let expected = source.iter().any(|rect| rect.contains(point));
+                let blended = paint
+                    .iter()
+                    .filter(|rect| rect.w > 0.0 && rect.h > 0.0 && rect.contains(point))
+                    .count();
+                assert_eq!(
+                    blended,
+                    usize::from(expected),
+                    "半透明 selection 必须单次合成：point={point:?}"
+                );
+            }
+        }
+        assert!(
+            paint.iter().any(|rect| rect.w == 0.0 && rect.h == 8.0),
+            "零宽占位必须保留"
+        );
+    }
+
+    #[test]
+    fn selection_paint_rects_default_returns_the_non_overlapping_union() {
+        struct FixedSelection(Vec<Rect>);
+        impl TextLayoutEngine for FixedSelection {
+            fn layout(&self, _: &str, _: &TextStyle, _: f32) -> LaidOutText {
+                LaidOutText::default()
+            }
+            fn caret_position(&self, _: &LaidOutText, _: usize) -> CaretRect {
+                CaretRect::default()
+            }
+            fn cluster_at(&self, _: &LaidOutText, _: Pos) -> usize {
+                0
+            }
+            fn selection_rects(&self, _: &LaidOutText, _: Range<usize>) -> Vec<Rect> {
+                self.0.clone()
+            }
+            fn baseline_offset(&self, _: &TextStyle) -> f32 {
+                0.0
+            }
+        }
+
+        let engine = FixedSelection(vec![
+            Rect::new(0.0, 0.0, 50.0, 18.0),
+            Rect::new(0.0, 10.0, 50.0, 18.0),
+        ]);
+        let paint = engine.selection_paint_rects(&LaidOutText::default(), 0..1);
+        assert_eq!(
+            paint,
+            vec![Rect::new(0.0, 0.0, 50.0, 28.0)],
+            "同 x 范围的重复 LineBox 必须合并为单次合成区域"
+        );
+    }
+
+    #[test]
+    fn ink_bounds_include_glyph_overflow_and_fall_back_to_the_line_box() {
+        let mut line = geometry_line(10.0, 18.0, 22.0, 0, 1);
+        line.glyphs.push(TextGlyph {
+            offset: 0,
+            face: 0,
+            glyph: 1,
+            x: 2.0,
+            y: 0.0,
+        });
+        let layout = geometry_layout(vec![line], 28.0, 1);
+
+        let ink = layout
+            .line_ink_bounds(0, |_| Some(Rect::new(0.0, -30.0, 20.0, 55.0)))
+            .expect("line exists");
+        assert_eq!(ink.y, -8.0, "墨迹可以高于 LineBox");
+        assert_eq!(ink.bottom(), 47.0, "墨迹可以低于 LineBox");
+
+        let fallback = layout.line_ink_bounds(0, |_| None).expect("line exists");
+        assert_eq!(fallback, Rect::new(0.0, 10.0, 50.0, 18.0));
+    }
+
+    #[test]
+    fn text_dirty_rects_cover_layout_ink_selection_carets_and_clip() {
+        let layout = geometry_layout(
+            vec![
+                geometry_line(0.0, 18.0, 12.0, 0, 1),
+                geometry_line(10.0, 18.0, 22.0, 1, 2),
+            ],
+            28.0,
+            2,
+        );
+        let clip = Rect::new(0.0, 0.0, 45.0, 30.0);
+        let ink = Rect::new(-2.0, -5.0, 60.0, 50.0);
+        let selection = vec![Rect::new(0.0, 0.0, 50.0, 28.0)];
+        let carets = vec![
+            Rect::new(5.0, 0.0, 0.0, 18.0),
+            Rect::new(5.0, 10.0, 0.0, 18.0),
+        ];
+        let dirty = text_dirty_rects(&layout, 0..2, Some(ink), &selection, &carets, clip, 2.0);
+        let covered = |target: Rect| dirty.iter().any(|rect| rect.contains_rect(target));
+        assert!(covered(Rect::new(0.0, 0.0, 45.0, 18.0)));
+        assert!(covered(Rect::new(0.0, 10.0, 45.0, 18.0)));
+        assert!(
+            covered(clip),
+            "ink/selection 并集必须让脏区覆盖整个 widget clip：{dirty:?}"
+        );
+
+        assert_eq!(
+            expand_to_device_pixels(Rect::new(1.2, 2.3, 0.3, 0.4), 2.0),
+            Rect::new(1.0, 2.0, 0.5, 1.0),
+            "取整必须只向外扩张"
+        );
+        assert_eq!(
+            text_dirty_rects(&layout, 0..1, None, &[], &[], clip, 1.0).len(),
+            1
         );
     }
 }

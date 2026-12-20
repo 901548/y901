@@ -476,12 +476,7 @@ mod tests {
     fn soft() -> SoftBackend {
         let (cw, ch) = y901_render::cell_metrics_for(15.0);
         let cell = Size::new(cw, ch);
-        let engine = MyFontEngine::new(
-            y901_render::load_font(&y901_render::default_test_font_path()).expect("font"),
-            15.0,
-            cell,
-        )
-        .expect("engine");
+        let engine = MyFontEngine::new(crate::test_fonts::latin(), 15.0, cell).expect("engine");
         SoftBackend::new_headless(W, H, Box::new(engine), cell).expect("soft")
     }
 

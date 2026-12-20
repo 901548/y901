@@ -9,15 +9,22 @@
 //! 3. `take_dirty`：`reset` 表示"整张图集重建"，消耗式（取走后置 false）。
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use y901_ui::Size;
+use y901_ui::{FontFamily, FontMetrics, FontStyle, FontWeight, Size};
 
 use super::GlyphBitmap;
 use crate::atlas::SkylinePacker;
-use crate::font::{DirtyRect, FontEngine, GlyphCoverage, GlyphInfo, MipSlot};
-use crate::font_engine::rasterize_gid_phased;
-use crate::text::GlyphKey;
+use crate::backend_font::{
+    FaceSlot, FaceSlotError, FontContextIdentity, ResolvedFaceId, VariationKey,
+};
+use crate::font::{
+    ClusterCoverage, ClusterResolution, DirtyRect, FontEngine, GlyphCoverage, GlyphInfo, MipSlot,
+    ShapingIdentity,
+};
+use crate::text::{GlyphKey, ShapingFace};
 
 /// 一次 "按缩放选级" 的结果：实际用的级、字形信息、对应的图集坐标。
 ///
@@ -43,17 +50,41 @@ const PADDING: u32 = 1;
 const PIN_LAST: usize = 512;
 /// 字宽缓存的直映射槽数（2 KB）。碰撞只会退回重新解析，不影响正确性。
 const ADVANCE_CACHE_SLOTS: usize = 256;
-type GlyphCacheKey = (GlyphKey, u8, u32);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GlyphCacheKey {
+    face: ResolvedFaceId,
+    glyph: u32,
+    phase: u8,
+    px: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FontSelectionIdentity {
+    family: FontFamily,
+    weight: FontWeight,
+    style: FontStyle,
+}
+
+impl Default for FontSelectionIdentity {
+    fn default() -> Self {
+        Self {
+            family: FontFamily::default(),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        }
+    }
+}
 
 /// 自研字形引擎（图集 + LRU）。
 pub struct MyFontEngine {
-    /// 字体字节常驻（`Face` 每次临时构造）。
-    data: Vec<u8>,
-    /// **回退字体**（face 1..N 的字节）。
+    /// 有序字体链；下标 0 是主面，`1..` 与 `GlyphKey.face` 的 fallback slot 对应。
     ///
-    /// 为什么要它们：主字体缺阿拉伯/印度语系字形时，`GlyphKey.face` 指向这里的某一项，
-    /// 由该字体出图；图集键里已经带了 face 维度，所以不会与主字体互相覆盖。
-    fallbacks: Vec<Vec<u8>>,
+    /// 每项保存完整资源字节、collection face index 与同源度量；图集缓存使用
+    /// `ResolvedFaceId` 而不只是回退槽序号。
+    faces: Vec<Arc<FaceSlot>>,
+    /// 当前引擎的字体请求身份（family/weight/style），进入 shaped cache key。
+    selection: FontSelectionIdentity,
     /// 逻辑字号（像素）。
     size: f32,
     /// 格尺寸（与 legacy 一致）。
@@ -169,28 +200,32 @@ impl MyFontEngine {
     /// 输入：`data`（TTF/OTF 字节，必须常驻）、`size_px`、`cell`。
     /// 返回：`Err` = 字体解析失败。副作用：无。
     pub fn new(data: Vec<u8>, size_px: f32, cell: Size) -> Result<Self, String> {
-        // **TTC 提示（不预拒）**：`ttf_parser` 本身支持 TTC（取 face 0），
-        // 预先拒绝会把可用的集合字体一起打死（实测：层哈希会因此变掉）。
-        // 只有解析**已经失败**时才补上可执行提示。
-        let face = ttf_parser::Face::parse(&data, 0).map_err(|e| {
-            if is_ttc(&data) {
+        let context = FontContextIdentity::allocate()
+            .map_err(|error| format!("字体上下文身份分配失败：{error}"))?;
+        let ttc = is_ttc(&data);
+        let slot = FaceSlot::from_bytes(context, data, 0, VariationKey::empty()).map_err(|e| {
+            if ttc {
                 format!("字体解析失败（{e}）{TTC_HINT}")
             } else {
                 format!("字体解析失败：{e}")
             }
         })?;
-        let units = face.units_per_em() as f32;
-        let ascent = face.ascender() as f32 * size_px / units.max(1.0);
-        // 下伸高度：**优先 OS/2 的 sTypoDescender**，它更贴近真实墨迹；
-        // `hhea.descender` 在 CJK 字体上常常包含大量下部预留（本机实测 0.47em），
-        // 直接拿来扩张脏区会让每次重绘多扫 5px/行。
-        // 两者在 OpenType 里都是负值（基线以下），取反得到正数。
-        let typo_desc = face.typographic_descender().map(|d| d as f32);
-        let desc_units = typo_desc.unwrap_or_else(|| face.descender() as f32);
-        let descent = (-desc_units) * size_px / units.max(1.0);
+        Self::from_face_slot(Arc::new(slot), size_px, cell)
+    }
+
+    /// 从已验证的共享 [`FaceSlot`] 创建引擎。
+    ///
+    /// 调用方负责让 slot 的上下文与目标 `FontContext` 一致；后续
+    /// [`Self::push_face_slot`] 要求新 face 属于同一上下文。
+    #[doc(hidden)]
+    pub fn from_face_slot(slot: Arc<FaceSlot>, size_px: f32, cell: Size) -> Result<Self, String> {
+        let metrics = slot.metrics();
+        let units = f32::from(metrics.units_per_em().max(1));
+        let ascent = metrics.ascent() * size_px / units;
+        let descent = metrics.descent() * size_px / units;
         Ok(Self {
-            data,
-            fallbacks: Vec::new(),
+            faces: vec![slot],
+            selection: FontSelectionIdentity::default(),
             size: size_px,
             cell,
             ascent,
@@ -208,6 +243,80 @@ impl MyFontEngine {
             reset_pending: true,
             evicted_last_frame: 0,
         })
+    }
+
+    /// 设置进入 shaped cache identity 的字体请求轴（测试/集成入口）。
+    #[doc(hidden)]
+    pub fn with_font_selection(
+        mut self,
+        family: FontFamily,
+        weight: FontWeight,
+        style: FontStyle,
+    ) -> Self {
+        self.selection = FontSelectionIdentity {
+            family,
+            weight,
+            style,
+        };
+        self
+    }
+
+    /// 主 face 所属上下文身份。
+    #[doc(hidden)]
+    pub fn font_context_identity(&self) -> FontContextIdentity {
+        self.faces[0].id().context()
+    }
+
+    /// 把当前字体链重绑到 backend 的字体上下文身份。
+    ///
+    /// 保留资源快照、collection face index 与 metrics，只替换
+    /// `ResolvedFaceId.context`。成功时清空与旧身份关联的解析/图集缓存。
+    #[doc(hidden)]
+    pub fn rebind_font_context(
+        &mut self,
+        identity: FontContextIdentity,
+    ) -> Result<(), FaceSlotError> {
+        if self.faces.is_empty() {
+            return Err(FaceSlotError::ContextMismatch);
+        }
+        if self.font_context_identity() == identity {
+            return Ok(());
+        }
+        let faces = self
+            .faces
+            .iter()
+            .map(|slot| Arc::new(slot.with_context(identity)))
+            .collect();
+        self.faces = faces;
+        self.invalidate_faces();
+        Ok(())
+    }
+
+    /// 进入 shaped cache key 的完整引擎侧身份。
+    ///
+    /// script 由 `text` + 基础方向在 shaping 内部推导，features 固定为空，
+    /// 二者没有独立维度；文本与方向本身已在 cache key 中，因此不在此伪造指纹。
+    #[doc(hidden)]
+    pub fn shaping_identity(&self) -> ShapingIdentity {
+        ShapingIdentity {
+            face_set: self.face_set_fingerprint(),
+            request: self.request_fingerprint(),
+            variation: self.variation_fingerprint(),
+        }
+    }
+
+    /// 主 face 的规范逻辑像素度量（与 shaping / rasterization 同一 `FaceSlot`）。
+    #[doc(hidden)]
+    pub fn primary_font_metrics(&self, size_px: f32) -> Option<FontMetrics> {
+        self.faces
+            .first()
+            .map(|slot| slot.metrics().to_logical_px(size_px))
+    }
+
+    /// 指定 fallback slot 对应的 collection face index。
+    #[doc(hidden)]
+    pub fn font_face_index_for(&self, face: u16) -> Option<u32> {
+        self.face_slot(face).map(|slot| slot.face_index())
     }
 
     /// 指定图集边长构造（**测试用**：用来制造"装不下"以强制触发驱逐）。
@@ -249,7 +358,12 @@ impl MyFontEngine {
             let bits = packed as u32;
             return (bits != u32::MAX).then(|| f32::from_bits(bits));
         }
-        let units = crate::font_engine::glyph_advance_units(&self.data, ch);
+        let primary = &self.faces[0];
+        let units = crate::font_engine::glyph_advance_units_in_face(
+            primary.data(),
+            primary.face_index(),
+            ch,
+        );
         let bits = units.map(f32::to_bits).unwrap_or(u32::MAX);
         self.advance_cache[slot].store(((tag as u64) << 32) | bits as u64, Ordering::Relaxed);
         units
@@ -266,7 +380,10 @@ impl MyFontEngine {
         let mut added = 0usize;
         for ch in chars {
             if let Some(gk) = self.key_of(*ch) {
-                if self.cache.contains_key(&(gk, 0, self.px_key())) {
+                let Some(key) = self.glyph_cache_key_for_glyph_key(gk, 0, self.px_key()) else {
+                    continue;
+                };
+                if self.cache.contains_key(&key) {
                     continue;
                 }
             }
@@ -295,38 +412,111 @@ impl MyFontEngine {
     /// 与 [`Self::gid_of`] 的差别：不做记忆（回退链查询量小，记忆表的键还要加 face，
     /// 收益不如保持简单）。
     fn gid_of_in(&self, face: u16, ch: char) -> Option<u16> {
-        let data = self.face_data(face)?;
-        crate::font_engine::glyph_id_of(data, ch)
+        let slot = self.face_slot(face)?;
+        crate::font_engine::glyph_id_of_in_face(slot.data(), slot.face_index(), ch)
+    }
+
+    /// 可用于“能画”判定的字形 id；glyph 0 不算有效覆盖。
+    fn renderable_gid_of_in(&self, face: u16, ch: char) -> Option<u16> {
+        self.gid_of_in(face, ch).filter(|glyph| *glyph != 0)
+    }
+
+    /// 该 slot 的 cmap 是否给 `ch` 一个非零直映射。
+    ///
+    /// 这里刻意不查缺字替身表：rustybuzz 按原码点 shaping，替身字符不能作为
+    /// “完整覆盖该 cluster”的证据。
+    fn slot_covers_cmap(slot: &FaceSlot, ch: char) -> bool {
+        crate::font_engine::cmap_gid_of_in_face(slot.data(), slot.face_index(), ch).is_some()
     }
 
     /// 取某个面的字体字节（越界返回 `None`）。
     fn face_data(&self, face: u16) -> Option<&[u8]> {
-        if face == 0 {
-            return Some(&self.data);
+        self.face_slot(face).map(|slot| slot.data().as_ref())
+    }
+
+    /// 取某个 fallback slot 对应的已验证 face。
+    #[doc(hidden)]
+    pub fn face_slot(&self, face: u16) -> Option<&Arc<FaceSlot>> {
+        self.faces.get(face as usize)
+    }
+
+    fn face_for_resolved_id(&self, face_id: &ResolvedFaceId) -> Option<&Arc<FaceSlot>> {
+        self.faces.iter().find(|slot| slot.id() == face_id)
+    }
+
+    fn cache_key_for(&self, face: &FaceSlot, glyph: u32, phase: u8, px: u32) -> GlyphCacheKey {
+        GlyphCacheKey {
+            face: face.id().clone(),
+            glyph,
+            phase: phase & 3,
+            px,
         }
-        self.fallbacks.get(face as usize - 1).map(Vec::as_slice)
+    }
+
+    fn glyph_cache_key_for_glyph_key(
+        &self,
+        key: GlyphKey,
+        phase: u8,
+        px: u32,
+    ) -> Option<GlyphCacheKey> {
+        let face = self.face_slot(key.face)?;
+        Some(self.cache_key_for(face, key.glyph, phase, px))
+    }
+
+    fn rasterize_face_gid(
+        &self,
+        face_id: &ResolvedFaceId,
+        glyph: u32,
+        size_px: f32,
+        phase: u8,
+    ) -> Option<GlyphBitmap> {
+        let slot = self.face_for_resolved_id(face_id)?;
+        let gid = u16::try_from(glyph).ok()?;
+        crate::font_engine::rasterize_gid_phased_in_face(
+            slot.data(),
+            slot.face_index(),
+            gid,
+            size_px,
+            phase,
+        )
     }
 
     /// **覆盖 `ch` 的第一个字体面**（0 = 主字体，1.. = 回退链）。
     ///
     /// 返回 `None` = 整条链都没有这个字形（调用方应画 .notdef 或跳过）。
     pub fn face_for(&self, ch: char) -> Option<u16> {
-        if self.gid_of_in(0, ch).is_some() {
+        if self.renderable_gid_of_in(0, ch).is_some() {
             return Some(0);
         }
-        (1..=self.fallbacks.len())
+        (1..self.faces.len())
             .map(|i| i as u16)
-            .find(|f| self.gid_of_in(*f, ch).is_some())
+            .find(|f| self.renderable_gid_of_in(*f, ch).is_some())
     }
 
     /// **覆盖整个 grapheme cluster 的第一个字体面**。
     ///
-    /// 选中条件：同一个 face 同时覆盖簇内所有需要 cmap 的字符。ZWJ、VS 与控制符
-    /// 不参与覆盖判定；组合记号、emoji 修饰符等可见字符必须参与。
-    ///
-    /// 若没有任何 face 能覆盖整簇，则退回基字的首个覆盖面，保证整簇仍只使用一个
-    /// face（缺字由该面画 .notdef），而不是把簇拆进多个 run。
+    /// 只有单一 face 同时覆盖簇内所有需要 cmap 的标量时才返回 `Some`。
+    /// ZWJ、VS 与控制符不参与覆盖判定；组合记号、emoji 修饰符等可见字符必须参与。
+    /// 没有完整覆盖时返回 `None`，绝不再静默退回基字所在 face；缺字渲染面由
+    /// [`Self::resolve_cluster`] 单独选择并保留诊断。
     pub fn face_for_cluster(&self, cluster: &str) -> Option<u16> {
+        let resolution = self.resolve_cluster(cluster)?;
+        matches!(resolution.coverage(), ClusterCoverage::FullyCovered { .. })
+            .then_some(resolution.render_slot())
+    }
+
+    /// 解析完整 cluster 的 cmap 覆盖结论与确定性缺字渲染面。
+    ///
+    /// 返回两个彼此独立的维度：
+    /// - `coverage` 只回答是否有单一 face 完整覆盖；
+    /// - `render_slot` / `render_face` 只是缺字时仍能确定性出图的选择。
+    ///
+    /// 当没有完整覆盖时，渲染面优先选第一个覆盖基字的 face，否则选主 face。
+    /// 整个 cluster 始终只使用这一个面，不拆分组合记号或 emoji 序列。
+    #[doc(hidden)]
+    pub fn resolve_cluster(&self, cluster: &str) -> Option<ClusterResolution> {
+        let primary = self.faces.first()?;
+        let primary_face = primary.id().clone();
         let required: Vec<char> = cluster
             .chars()
             .filter(|ch| Self::coverage_requires_glyph(*ch))
@@ -335,34 +525,86 @@ impl MyFontEngine {
             .first()
             .copied()
             .or_else(|| cluster.chars().next())?;
-        for face in 0..=self.fallbacks.len() as u16 {
-            if self.gid_of_in(face, base).is_some()
-                && required
-                    .iter()
-                    .all(|ch| self.gid_of_in(face, *ch).is_some())
-            {
-                return Some(face);
+
+        let candidate_faces: Vec<ResolvedFaceId> = self
+            .faces
+            .iter()
+            .filter(|slot| required.iter().any(|ch| Self::slot_covers_cmap(slot, *ch)))
+            .map(|slot| slot.id().clone())
+            .collect();
+
+        for (index, slot) in self.faces.iter().enumerate() {
+            if required.iter().all(|ch| Self::slot_covers_cmap(slot, *ch)) {
+                let face = slot.id().clone();
+                return Some(ClusterResolution::new(
+                    ClusterCoverage::FullyCovered { face: face.clone() },
+                    primary_face,
+                    candidate_faces,
+                    u16::try_from(index).ok()?,
+                    face,
+                    Vec::new(),
+                ));
             }
         }
-        self.face_for(base)
+
+        let base_index = self
+            .faces
+            .iter()
+            .position(|slot| Self::slot_covers_cmap(slot, base));
+        let render_slot = base_index.unwrap_or(0);
+        let render = &self.faces[render_slot];
+        let missing: Vec<char> = required
+            .iter()
+            .copied()
+            .filter(|ch| !Self::slot_covers_cmap(render, *ch))
+            .collect();
+        let missing_anywhere: Vec<char> = required
+            .iter()
+            .copied()
+            .filter(|ch| {
+                !self
+                    .faces
+                    .iter()
+                    .any(|slot| Self::slot_covers_cmap(slot, *ch))
+            })
+            .collect();
+        let coverage = if base_index.is_some() {
+            ClusterCoverage::PartiallyCovered {
+                face: render.id().clone(),
+                missing,
+            }
+        } else {
+            ClusterCoverage::Missing { missing }
+        };
+        Some(ClusterResolution::new(
+            coverage,
+            primary_face,
+            candidate_faces,
+            u16::try_from(render_slot).ok()?,
+            render.id().clone(),
+            missing_anywhere,
+        ))
     }
 
     /// 回退链长度（不含主字体）。
     pub fn fallback_count(&self) -> usize {
-        self.fallbacks.len()
+        self.faces.len() - 1
     }
 
-    /// 追加一个**回退字体**（face 编号 = 追加顺序 + 1）。
+    /// 追加一个已验证的共享 face（下标 = fallback slot + 1）。
     ///
-    /// 为什么按字符覆盖判断而不是"整段用一个面"：真实文档一句话里可能同时有
-    /// 拉丁、阿拉伯、CJK，必须逐字符决定谁出图 —— 这正是 `GlyphKey.face` 的用途。
-    ///
-    /// 解析失败的字节会被忽略（返回 `false`），不影响已有链。
-    pub fn push_fallback(&mut self, data: Vec<u8>) -> bool {
-        if ttf_parser::Face::parse(&data, 0).is_err() {
-            return false;
+    /// 新 face 必须属于同一 `FontContextIdentity`。失败时链保持不变。
+    #[doc(hidden)]
+    pub fn push_face_slot(&mut self, slot: Arc<FaceSlot>) -> Result<(), FaceSlotError> {
+        if slot.id().context() != self.font_context_identity() {
+            return Err(FaceSlotError::ContextMismatch);
         }
-        self.fallbacks.push(data);
+        self.faces.push(slot);
+        self.invalidate_faces();
+        Ok(())
+    }
+
+    fn invalidate_faces(&mut self) {
         // 新面可能覆盖旧缺字：清掉记忆表，让查询重新判定。
         self.gid_cache.clear();
         self.key_cache.clear();
@@ -371,7 +613,47 @@ impl MyFontEngine {
         // 同一个键就会永久命中那张错位图（`cache` 没人清）。清空图集最省事也最安全：
         // 少画一帧的字形，换正确的字形来源。
         self.clear_atlas();
-        true
+    }
+
+    /// 追加一个**回退字体**（face 编号 = 追加顺序 + 1）。
+    ///
+    /// 兼容入口：每次调用都会从字节构造新的资源快照和 [`FaceSlot`]。
+    /// 解析失败的字节会被忽略（返回 `false`），不影响已有链。
+    pub fn push_fallback(&mut self, data: Vec<u8>) -> bool {
+        let context = self.font_context_identity();
+        let Ok(slot) = FaceSlot::from_bytes(context, data, 0, VariationKey::empty()) else {
+            return false;
+        };
+        self.push_face_slot(Arc::new(slot)).is_ok()
+    }
+
+    /// 所有已注册 face 的稳定顺序指纹。
+    fn face_set_fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "y901-shaping-face-set-v1".hash(&mut hasher);
+        (self.faces.len() as u64).hash(&mut hasher);
+        for slot in &self.faces {
+            slot.id().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn request_fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "y901-shaping-request-v1".hash(&mut hasher);
+        self.selection.family.hash(&mut hasher);
+        self.selection.weight.hash(&mut hasher);
+        self.selection.style.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn variation_fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "y901-shaping-variation-v1".hash(&mut hasher);
+        for slot in &self.faces {
+            slot.id().variation().hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// 字符 → 缓存/图集键（**沿回退链**解析到第一个有该字形的面；都没有返回 `None`）。
@@ -397,9 +679,7 @@ impl MyFontEngine {
         }
         let face = self.face_for(ch)?;
         let gid = self.gid_of_in(face, ch)?;
-        return Some(GlyphKey::new(face, u32::from(gid)));
-        #[allow(unreachable_code)]
-        crate::font_engine::glyph_id_of(&self.data, ch).map(|gid| GlyphKey::new(0, u32::from(gid)))
+        Some(GlyphKey::new(face, u32::from(gid)))
     }
 
     fn px_key(&self) -> u32 {
@@ -430,7 +710,7 @@ impl MyFontEngine {
             return self.glyph(ch);
         }
         let gk = self.key_of(ch)?;
-        let key = (gk, 0u8, k);
+        let key = self.glyph_cache_key_for_glyph_key(gk, 0, k)?;
         let frame = self.frame;
         if self.cache.contains_key(&key) {
             let glyph = self.cache.get_mut(&key).expect("contains_key 刚命中");
@@ -438,17 +718,9 @@ impl MyFontEngine {
             return Some(glyph);
         }
         // 按目标字号光栅化；**不生成 mip**（mip 按基准字号算的级尺寸不适用）。
-        let gid = u16::try_from(gk.glyph).ok()?;
-        // **借用而不是 `.to_vec()`**：只为绕开"`&self.data` 与 `&mut self` 冲突"
-        // 就克隆整份字体，等于每次冷缓存字形都 memcpy 1.4~10 MB
-        //（三种字号 × 60 个字 ≈ 250 MB 拷贝，才画出第一屏）。作用域即可解决：
-        // `rasterize_gid_phased` 返回**自有**位图，借用在此语句后即结束。
-        let bitmap = {
-            let face_data = self.face_data(gk.face).unwrap_or(&self.data);
-            rasterize_gid_phased(face_data, gid, k as f32, 0)?
-        };
-        let info = self.insert_into_atlas(gk, &bitmap)?;
-        self.cache.insert(key, info);
+        let bitmap = self.rasterize_face_gid(&key.face, key.glyph, k as f32, 0)?;
+        let info = self.insert_into_atlas(&bitmap)?;
+        self.cache.insert(key.clone(), info);
         self.cache.get(&key)
     }
 
@@ -459,20 +731,16 @@ impl MyFontEngine {
     /// 走 shaping 时命中同一条缓存：同一个字形不会被光栅化两次。
     pub fn glyph_phased(&mut self, ch: char, phase: u8) -> Option<&GlyphInfo> {
         let gk = self.key_of(ch)?;
-        let key = (gk, phase & 3, self.px_key());
+        let key = self.glyph_cache_key_for_glyph_key(gk, phase, self.px_key())?;
         let frame = self.frame;
         if self.cache.contains_key(&key) {
             let glyph = self.cache.get_mut(&key).expect("contains_key 刚命中");
             glyph.last_used = frame;
             return Some(glyph);
         }
-        let gid = u16::try_from(gk.glyph).ok()?;
-        let bitmap = {
-            let face_data = self.face_data(gk.face).unwrap_or(&self.data);
-            rasterize_gid_phased(face_data, gid, self.size, phase)?
-        };
-        let info = self.insert_into_atlas(gk, &bitmap)?;
-        self.cache.insert(key, info);
+        let bitmap = self.rasterize_face_gid(&key.face, key.glyph, self.size, phase)?;
+        let info = self.insert_into_atlas(&bitmap)?;
+        self.cache.insert(key.clone(), info);
         self.cache.get(&key)
     }
 
@@ -494,32 +762,30 @@ impl MyFontEngine {
     /// 字符间距翻倍、字形只有一半大（而 cell 路径一直是对的）。
     pub fn glyph_keyed_at(&mut self, key: GlyphKey, phase: u8, px: f32) -> Option<&GlyphInfo> {
         let px = px.max(1.0);
-        let cache_key = (key, phase & 3, px.round() as u32);
+        let face = Arc::clone(self.face_slot(key.face)?);
+        let cache_key = self.cache_key_for(&face, key.glyph, phase, px.round() as u32);
         let frame = self.frame;
         if self.cache.contains_key(&cache_key) {
             let glyph = self.cache.get_mut(&cache_key).expect("contains_key 刚命中");
             glyph.last_used = frame;
             return Some(glyph);
         }
-        let bitmap = rasterize_gid_phased(
-            // 面号未知时退回主字体（shaping 可能先于 `push_fallback` 给出面号）。
-            self.face_data(key.face).unwrap_or(&self.data),
+        let bitmap = crate::font_engine::rasterize_gid_phased_in_face(
+            face.data(),
+            face.face_index(),
             // 越界 glyph id 返回 `None`（走调用方的"缺字形"处理），
             // **不能**退化成 0：那会把 `.notdef` 方框按错误键缓存一辈子。
             u16::try_from(key.glyph).ok()?,
             px,
             phase,
         )?;
-        let info = self.insert_into_atlas(key, &bitmap)?;
-        // 面号未知时这份位图来自主字体，**看起来**会污染缓存；由
-        // `push_fallback` 里的 `clear_atlas()` 整体作废来兜住 ——
-        // 这样既保持了"先 shaping 后注册"的可用性，也不会留下错位缓存。
-        self.cache.insert(cache_key, info);
+        let info = self.insert_into_atlas(&bitmap)?;
+        self.cache.insert(cache_key.clone(), info);
         self.cache.get(&cache_key)
     }
 
     /// 把一张覆盖度位图写进图集，返回字形信息。
-    fn insert_into_atlas(&mut self, _key: GlyphKey, bmp: &GlyphBitmap) -> Option<GlyphInfo> {
+    fn insert_into_atlas(&mut self, bmp: &GlyphBitmap) -> Option<GlyphInfo> {
         let (w, h) = (bmp.width.max(1), bmp.height.max(1));
         let mut pos = self.packer.insert(w + PADDING, h + PADDING);
         if pos.is_none() {
@@ -614,8 +880,17 @@ impl MyFontEngine {
     ///
     /// 只用 phase 0：缩小后亚像素差异不可见，存 4 个相位只是浪费图集。
     /// 生成 mip 直到 `max_level`（0 = 仅 L1，1 = L1+L2）。
-    fn insert_mips_upto(&mut self, key: GlyphKey, info: &mut GlyphInfo, max_level: usize) {
-        let Ok(gid) = u16::try_from(key.glyph) else {
+    fn insert_mips_upto(
+        &mut self,
+        face: &ResolvedFaceId,
+        glyph: u32,
+        info: &mut GlyphInfo,
+        max_level: usize,
+    ) {
+        let Ok(gid) = u16::try_from(glyph) else {
+            return;
+        };
+        let Some(slot) = self.face_for_resolved_id(face).cloned() else {
             return;
         };
         for level in 0..=max_level.min(1) {
@@ -631,9 +906,13 @@ impl MyFontEngine {
             if size < 1.0 {
                 break;
             }
-            let Some(bmp) =
-                rasterize_gid_phased(self.face_data(key.face).unwrap_or(&self.data), gid, size, 0)
-            else {
+            let Some(bmp) = crate::font_engine::rasterize_gid_phased_in_face(
+                slot.data(),
+                slot.face_index(),
+                gid,
+                size,
+                0,
+            ) else {
                 continue;
             };
             let (w, h) = (bmp.width.max(1), bmp.height.max(1));
@@ -668,7 +947,8 @@ impl MyFontEngine {
         if !(scale.is_finite() && scale > 0.0 && scale < 1.0) {
             self.glyph(ch)?;
             let gk = self.cache_key_of(ch)?;
-            let g = self.cache.get(&(gk, 0u8, self.px_key()))?;
+            let key = self.glyph_cache_key_for_glyph_key(gk, 0, self.px_key())?;
+            let g = self.cache.get(&key)?;
             return Some(MipSelection {
                 level: 0,
                 glyph: g,
@@ -687,14 +967,16 @@ impl MyFontEngine {
         self.glyph(ch)?;
         let wanted = {
             let gk = self.cache_key_of(ch)?;
-            let g = self.cache.get(&(gk, 0u8, self.px_key()))?;
+            let key = self.glyph_cache_key_for_glyph_key(gk, 0, self.px_key())?;
+            let g = self.cache.get(&key)?;
             crate::mip::level_for(scale, g.ink, 2)
         };
         // level 0 就是 L0：**不要生成 mip**。否则 0.75 这类"基础级为 0"的调用
         // 会白白付 14µs 并产生脏区，而画面与不生成时完全一致。
         if wanted == 0 {
             let gk = self.cache_key_of(ch)?;
-            let g = self.cache.get(&(gk, 0u8, self.px_key()))?;
+            let key = self.glyph_cache_key_for_glyph_key(gk, 0, self.px_key())?;
+            let g = self.cache.get(&key)?;
             return Some(MipSelection {
                 level: 0,
                 glyph: g,
@@ -711,7 +993,8 @@ impl MyFontEngine {
         let _ = self.ensure_mips_upto(ch, wanted.saturating_sub(1));
 
         let gk = self.cache_key_of(ch)?;
-        let g = self.cache.get(&(gk, 0u8, self.px_key()))?;
+        let key = self.glyph_cache_key_for_glyph_key(gk, 0, self.px_key())?;
+        let g = self.cache.get(&key)?;
         // 回退：从 wanted 往下找第一个真正存在的级
         for level in (1..=wanted).rev() {
             if let Some(slot) = g.mip_at(level) {
@@ -764,7 +1047,9 @@ impl MyFontEngine {
         let Some(gk) = self.key_of(ch) else {
             return false;
         };
-        let key = (gk, 0u8, self.px_key());
+        let Some(key) = self.glyph_cache_key_for_glyph_key(gk, 0, self.px_key()) else {
+            return false;
+        };
         let Some(info) = self.cache.get(&key) else {
             return false;
         };
@@ -773,7 +1058,11 @@ impl MyFontEngine {
             return true;
         }
         let mut info = info.clone();
-        self.insert_mips_upto(gk, &mut info, wanted);
+        let Some(face) = self.face_slot(gk.face) else {
+            return false;
+        };
+        let face_id = face.id().clone();
+        self.insert_mips_upto(&face_id, gk.glyph, &mut info, wanted);
         self.cache.insert(key, info);
         true
     }
@@ -794,7 +1083,7 @@ impl MyFontEngine {
     /// 需要时 `ensure_mips` 会重建。
     fn compact_atlas(&mut self) {
         let asz = self.atlas_size as usize;
-        let mut order: Vec<(GlyphKey, u8, u32)> = self.cache.keys().copied().collect();
+        let mut order: Vec<GlyphCacheKey> = self.cache.keys().cloned().collect();
         // **最近使用优先，再大块优先**：压缩过程中若总形状仍装不下，会丢弃排在
         // 后面的条目。只按面积排序会把小号但正在显示的字形丢在冷字形之后；
         // 按最近使用分组后，当前帧的显示集先获得空间，组内再按面积降碎片。
@@ -803,13 +1092,17 @@ impl MyFontEngine {
             (
                 std::cmp::Reverse(g.last_used),
                 std::cmp::Reverse((g.width as u64) * (g.height as u64)),
-                *k,
+                k.face.resource().get(),
+                k.face.face_index(),
+                k.glyph,
+                k.phase,
+                k.px,
             )
         });
         let mut packer = SkylinePacker::new(self.atlas_size);
         let mut atlas = vec![0u8; self.atlas.len()];
-        let mut moved: Vec<((GlyphKey, u8, u32), u32, u32)> = Vec::new();
-        let mut dropped: Vec<(GlyphKey, u8, u32)> = Vec::new();
+        let mut moved: Vec<(GlyphCacheKey, u32, u32)> = Vec::new();
+        let mut dropped: Vec<GlyphCacheKey> = Vec::new();
         for key in order {
             let (w, h, ox, oy) = {
                 let g = &self.cache[&key];
@@ -867,12 +1160,12 @@ impl MyFontEngine {
             .iter()
             .filter(|(_, g)| g.last_used < cutoff)
             .min_by_key(|(_, g)| g.last_used)
-            .map(|(c, _)| *c)
+            .map(|(c, _)| c.clone())
             .or_else(|| {
                 self.cache
                     .iter()
                     .min_by_key(|(_, g)| g.last_used)
-                    .map(|(c, _)| *c)
+                    .map(|(c, _)| c.clone())
             });
         let Some(victim) = victim else {
             return false;
@@ -978,7 +1271,7 @@ impl MyFontEngine {
 
     /// **字体原始字节**（shaping 需要它重新解析 OpenType 表）。
     pub fn font_data(&self) -> Option<&[u8]> {
-        Some(&self.data)
+        self.faces.first().map(|slot| slot.data().as_ref())
     }
 
     /// 图集边长。
@@ -1112,11 +1405,36 @@ impl FontEngine for MyFontEngine {
     //   也就是说 **shaping 路径在多行文本之外从未真正跑过**（阿拉伯/希伯来/组合记号
     //   全部静默走 cell 路径），所有 shaping 相关的修复都成了死代码。
     fn font_data(&self) -> Option<&[u8]> {
-        Some(&self.data)
+        self.faces.first().map(|slot| slot.data().as_ref())
     }
 
     fn font_data_for(&self, face: u16) -> Option<&[u8]> {
         self.face_data(face)
+    }
+
+    fn font_face_index_for(&self, face: u16) -> Option<u32> {
+        MyFontEngine::font_face_index_for(self, face)
+    }
+
+    fn shaping_face(&self, face: u16) -> Option<ShapingFace<'_>> {
+        self.face_slot(face)
+            .map(|slot| ShapingFace::with_resolved_face(slot.data(), slot.face_index(), slot.id()))
+    }
+
+    fn rebind_font_context(&mut self, identity: FontContextIdentity) -> Result<(), FaceSlotError> {
+        MyFontEngine::rebind_font_context(self, identity)
+    }
+
+    fn font_context_identity(&self) -> Option<FontContextIdentity> {
+        Some(MyFontEngine::font_context_identity(self))
+    }
+
+    fn shaping_identity(&self) -> ShapingIdentity {
+        MyFontEngine::shaping_identity(self)
+    }
+
+    fn primary_font_metrics(&self, size_px: f32) -> Option<FontMetrics> {
+        MyFontEngine::primary_font_metrics(self, size_px)
     }
 
     fn face_for(&self, ch: char) -> Option<u16> {
@@ -1127,27 +1445,35 @@ impl FontEngine for MyFontEngine {
         MyFontEngine::face_for_cluster(self, cluster)
     }
 
+    fn resolve_cluster(&self, cluster: &str) -> Option<ClusterResolution> {
+        MyFontEngine::resolve_cluster(self, cluster)
+    }
+
     fn glyph_coverage(&self, ch: char) -> GlyphCoverage {
         let Some(face) = MyFontEngine::face_for(self, ch) else {
+            return GlyphCoverage::Missing;
+        };
+        let Some(slot) = self.face_slot(face) else {
             return GlyphCoverage::Missing;
         };
         let Some(data) = self.face_data(face) else {
             return GlyphCoverage::Missing;
         };
-        crate::font_engine::glyph_coverage_of(data, ch)
+        crate::font_engine::glyph_coverage_of_in_face(data, slot.face_index(), ch)
     }
 
     /// **shaped 推进宽度**：与 `draw_text_shaped` 同源（同样切面、同样 shaping、
     /// 同样按 `run.width` 求和），保证"量出来的宽度 == 画出来的宽度"。
     #[cfg(feature = "shaping")]
     fn shaped_width(&self, text: &str, px: f32) -> Option<f32> {
-        crate::text::layout::shape_text_by_cluster(
+        crate::text::layout::shape_text_by_cluster_with_direction_and_resolution(
             text,
             px.max(1.0),
-            |cluster| self.face_for_cluster(cluster),
-            |face| self.font_data_for(face),
+            y901_ui::TextDirection::Auto,
+            |cluster| self.resolve_cluster(cluster),
+            |face| self.shaping_face(face),
         )
-        .map(|layout| layout.width)
+        .map(|report| report.layout.width)
     }
 
     fn glyph_keyed(
@@ -1179,32 +1505,12 @@ mod glyph_key_tests {
 
     fn engine() -> MyFontEngine {
         let (cw, ch) = crate::cell_metrics_for(16.0);
-        MyFontEngine::new(
-            crate::load_font(&crate::default_test_font_path()).expect("font"),
-            16.0,
-            y901_ui::Size::new(cw, ch),
-        )
-        .expect("engine")
+        MyFontEngine::new(crate::test_fonts::latin(), 16.0, y901_ui::Size::new(cw, ch))
+            .expect("engine")
     }
 
     fn font() -> Vec<u8> {
-        crate::load_font(&crate::default_test_font_path()).expect("font")
-    }
-
-    /// 字体环境相关的跳过必须留痕：gate 只认写进 `y901-test-skips.txt` 的 SKIP。
-    fn record_skip(reason: &str) {
-        let path = std::env::temp_dir().join("y901-test-skips.txt");
-        use std::io::Write as _;
-        // 留痕文件是 gate 判定 SKIP 的唯一依据；打开或写入失败若被静默吞掉，
-        // 测试会以 passed 结束但门禁看不到 SKIP，等于伪造通过，因此必须 fail-closed。
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .unwrap_or_else(|err| panic!("无法打开 SKIP 留痕文件 {}: {err}", path.display()));
-        writeln!(f, "SKIP[ENV]: font_fallback {reason}")
-            .unwrap_or_else(|err| panic!("无法写入 SKIP 留痕文件 {}: {err}", path.display()));
-        eprintln!("SKIP[ENV]: font_fallback {reason}");
+        crate::test_fonts::latin()
     }
 
     #[test]
@@ -1255,26 +1561,84 @@ mod glyph_key_tests {
     }
 
     #[test]
-    fn platform_fallbacks_actually_prepare_faces() {
-        // 平台候选表里至少有一个字体（Windows: Segoe UI 等；Linux: DejaVu）。
-        let paths = crate::font_engine::platform_fallback_paths();
-        assert!(!paths.is_empty(), "平台默认回退字体链不应为空");
+    fn explicit_fixture_fallbacks_prepare_each_face() {
         let mut e = engine();
-        let mut added = 0;
-        for path in &paths {
-            if let Ok(bytes) = crate::load_font(path) {
-                if e.push_fallback(bytes) {
-                    added += 1;
-                }
+        assert_eq!(e.fallback_count(), 0);
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        assert!(e.push_fallback(crate::test_fonts::emoji()));
+        assert_eq!(e.fallback_count(), 2, "注册顺序必须稳定");
+        assert_eq!(e.face_for('中'), Some(1), "CJK 应命中第一个回退面");
+        assert_eq!(e.face_for('\u{1F44D}'), Some(2), "emoji 应命中第二个回退面");
+    }
+
+    #[test]
+    fn fixture_cluster_selection_keeps_one_face_per_grapheme() {
+        let mut e = engine();
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        assert!(e.push_fallback(crate::test_fonts::emoji()));
+
+        assert_eq!(e.face_for_cluster("e\u{301}"), Some(0));
+        assert_eq!(e.face_for_cluster("中"), Some(1));
+        assert_eq!(
+            e.face_for_cluster("\u{1F44D}\u{1F3FD}"),
+            Some(2),
+            "肤色修饰符必须与 emoji 基字使用同一回退面"
+        );
+        assert_eq!(
+            e.face_for_cluster("\u{1F1E8}\u{1F1F3}"),
+            Some(2),
+            "区域指示符序列必须留在同一个 emoji 面"
+        );
+    }
+
+    #[test]
+    fn cluster_resolution_separates_coverage_failure_from_render_face() {
+        let mut e = engine();
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        assert!(e.push_fallback(crate::test_fonts::emoji()));
+        let primary_id = e.face_slot(0).expect("primary").id().clone();
+        let cjk_id = e.face_slot(1).expect("CJK").id().clone();
+        let emoji_id = e.face_slot(2).expect("emoji").id().clone();
+
+        let partial = e.resolve_cluster("中\u{301}").expect("cluster resolution");
+        assert_eq!(partial.primary_face(), &primary_id);
+        assert_eq!(partial.render_slot(), 1, "缺字渲染面应覆盖基字");
+        assert_eq!(partial.render_face(), &cjk_id);
+        assert_eq!(partial.candidate_faces().len(), 2);
+        assert!(partial.missing_anywhere().is_empty());
+        match partial.coverage() {
+            ClusterCoverage::PartiallyCovered { face, missing } => {
+                assert_eq!(face, &cjk_id);
+                assert_eq!(missing, &vec!['\u{301}']);
             }
+            other => panic!("应明确报告部分覆盖，实得 {other:?}"),
         }
         assert_eq!(
-            e.fallback_count(),
-            added,
-            "fallback_count 应与实际注册数一致"
+            e.face_for_cluster("中\u{301}"),
+            None,
+            "没有完整覆盖时旧查询接口不得静默返回基字所在 face"
         );
-        // 任一平台至少能注册一个回退面（否则说明候选表与真实环境脱节）。
-        assert!(added >= 1, "候选表里的字体一个都没注册上，实得 {added}");
+
+        let missing = e
+            .resolve_cluster("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}")
+            .expect("cluster resolution");
+        assert_eq!(missing.render_slot(), 0, "无基字覆盖时回退主面");
+        assert_eq!(missing.render_face(), &primary_id);
+        assert_eq!(missing.missing_anywhere().len(), 3);
+        assert!(matches!(
+            missing.coverage(),
+            ClusterCoverage::Missing { missing } if missing.len() == 3
+        ));
+
+        let full = e
+            .resolve_cluster("\u{1F44D}\u{1F3FD}")
+            .expect("cluster resolution");
+        assert_eq!(full.render_slot(), 2);
+        assert_eq!(full.render_face(), &emoji_id);
+        assert!(matches!(
+            full.coverage(),
+            ClusterCoverage::FullyCovered { face } if face == &emoji_id
+        ));
     }
 
     /// `key_cache` 不能把"当前没有该字形"记成永久结论：
@@ -1282,29 +1646,10 @@ mod glyph_key_tests {
     #[test]
     fn fallback_registration_invalidates_cached_missing_keys() {
         let mut e = engine();
-        // Segoe UI 没有 CJK；先查一次，让 `key_cache` 记住 None。
+        // DejaVu Sans 没有 CJK；先查一次，让 `key_cache` 记住 None。
         assert!(e.glyph('父').is_none(), "前置：测试主字体应缺 CJK 字形");
-
-        let mut added = false;
-        for path in crate::font_engine::platform_fallback_paths() {
-            let Ok(bytes) = crate::load_font(&path) else {
-                continue;
-            };
-            if !e.push_fallback(bytes) {
-                continue;
-            }
-            added = true;
-            if e.glyph('父').is_some() {
-                return;
-            }
-        }
-        if !added {
-            record_skip("本机没有可注册的回退字体");
-            return;
-        }
-        if e.glyph('父').is_none() {
-            record_skip("已注册回退字体，但没有一个字面提供 CJK 字形");
-        }
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        assert!(e.glyph('父').is_some(), "注册回退面后必须重新判定缺字缓存");
     }
 
     /// advance 缓存必须与未缓存的 `glyph_advance_px` 给出**完全相同**的值。
@@ -1377,28 +1722,23 @@ mod glyph_key_tests {
     }
 
     #[test]
-    fn unknown_face_falls_back_to_the_primary_font() {
-        // shaping 可能先给出面号、之后才注册回退字体：此时应退回主字体而不是失败。
+    fn unknown_face_fails_closed_without_borrowing_primary_glyph_data() {
         let mut e = engine();
         let data = font();
         let gid = super::super::glyph_id_of(&data, 'A').expect("A") as u32;
-        let info = e
-            .glyph_keyed(GlyphKey::new(7, gid), 0)
-            .expect("面号未知时应退回主字体");
-        assert!(info.width > 0);
+        assert!(
+            e.glyph_keyed(GlyphKey::new(7, gid), 0).is_none(),
+            "未知 fallback slot 不得把 glyph id 交给主字体光栅化"
+        );
     }
 
     #[test]
     fn fallback_chain_reports_coverage_per_char() {
         let mut e = engine();
         let data = font();
-        // 主字体（Windows: Segoe UI / Linux: DejaVu）有拉丁、**没有 CJK**。
+        // 固定主字体 DejaVu Sans 有拉丁、**没有 CJK**。
         assert_eq!(e.face_for('A'), Some(0), "拉丁应命中主字体");
-        assert_eq!(
-            e.face_for('中'),
-            None,
-            "主字体没有 CJK 字形（两个平台的默认测试字体都没有）"
-        );
+        assert_eq!(e.face_for('中'), None, "DejaVu Sans 主字体没有 CJK 字形");
         // 注册同一个字体当回退面：它同样没有 CJK，链上仍找不到。
         assert!(e.push_fallback(data));
         assert_eq!(
@@ -1470,23 +1810,12 @@ mod glyph_key_tests {
     fn cjk_fallback_removes_the_missing_report() {
         let mut e = engine();
         assert_eq!(e.glyph_coverage('中'), GlyphCoverage::Missing);
-
-        for path in crate::font_engine::platform_fallback_paths() {
-            let Ok(data) = crate::load_font(&path) else {
-                continue;
-            };
-            if crate::font_engine::glyph_coverage_of(&data, '中') != GlyphCoverage::Present {
-                continue;
-            }
-            assert!(e.push_fallback(data), "含 CJK 的真实字体面应可注册");
-            assert_eq!(e.glyph_coverage('中'), GlyphCoverage::Present);
-            assert!(
-                e.coverage_report("中").is_empty(),
-                "回退面补上后不能再报告缺字"
-            );
-            return;
-        }
-        record_skip("平台字体中没有提供 CJK 字形的回退面");
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        assert_eq!(e.glyph_coverage('中'), GlyphCoverage::Present);
+        assert!(
+            e.coverage_report("中").is_empty(),
+            "回退面补上后不能再报告缺字"
+        );
     }
 
     #[test]
@@ -1504,7 +1833,7 @@ mod glyph_key_tests {
 
     #[test]
     fn font_data_validation_accepts_the_real_test_font() {
-        let data = crate::load_font(&crate::default_test_font_path()).expect("测试字体可读");
+        let data = crate::test_fonts::latin();
         assert!(is_supported_font_data(&data), "真实测试字体应通过前置校验");
     }
 
@@ -1515,6 +1844,244 @@ mod glyph_key_tests {
         let key = GlyphKey::new(0, u32::from(u16::MAX));
         let _ = e.glyph_keyed(key, 0);
     }
+
+    #[test]
+    fn glyph_cache_key_carries_the_exact_resolved_face() {
+        let mut e = engine();
+        let data = font();
+        let gid = super::super::glyph_id_of(&data, 'A').expect("A") as u32;
+        let expected = e.face_slot(0).expect("primary face").id().clone();
+        e.glyph_keyed(GlyphKey::new(0, gid), 0)
+            .expect("primary glyph");
+        let key = e
+            .cache
+            .keys()
+            .find(|key| key.glyph == gid && key.px == e.px_key())
+            .expect("glyph cache entry");
+        assert_eq!(key.face, expected, "glyph cache 必须保存 ResolvedFaceId");
+        assert_eq!(
+            e.glyph_cache_key_for_glyph_key(GlyphKey::new(0, gid), 0, e.px_key())
+                .expect("known face")
+                .face,
+            expected
+        );
+    }
+
+    #[test]
+    fn fallback_face_glyph_cache_uses_that_faces_identity() {
+        let mut e = engine();
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        let fallback = e.face_slot(1).expect("fallback").clone();
+        let gid = super::super::glyph_id_of_in_face(fallback.data(), fallback.face_index(), '中')
+            .expect("CJK glyph") as u32;
+        e.glyph_keyed(GlyphKey::new(1, gid), 0)
+            .expect("fallback glyph");
+        let key = e
+            .cache
+            .keys()
+            .find(|key| key.glyph == gid)
+            .expect("fallback cache entry");
+        assert_eq!(key.face, *fallback.id());
+        assert_eq!(key.face.face_index(), 0);
+        assert_ne!(key.face.resource(), e.face_slot(0).unwrap().id().resource());
+    }
+
+    #[test]
+    fn glyph_zero_cache_entries_are_scoped_by_resolved_face() {
+        let mut e = engine();
+        let data = font();
+        assert!(e.push_fallback(data));
+        let primary = e.face_slot(0).expect("primary").id().clone();
+        let fallback = e.face_slot(1).expect("fallback").id().clone();
+
+        e.glyph_keyed(GlyphKey::new(0, 0), 0)
+            .expect("primary .notdef");
+        e.glyph_keyed(GlyphKey::new(1, 0), 0)
+            .expect("fallback .notdef");
+
+        let faces: Vec<_> = e
+            .cache
+            .keys()
+            .filter(|key| key.glyph == 0)
+            .map(|key| key.face.clone())
+            .collect();
+        assert!(faces.contains(&primary));
+        assert!(faces.contains(&fallback));
+        assert_ne!(primary, fallback);
+    }
+
+    #[test]
+    fn context_rebinding_invalidates_cache_and_changes_shaping_identity() {
+        let mut e = engine();
+        let old_identity = e.font_context_identity();
+        let old_shaping = e.shaping_identity();
+        let _ = e.glyph('A').expect("glyph");
+        assert!(e.glyph_count() > 0);
+
+        let new_context = FontContextIdentity::from_nonzero(7001).expect("context");
+        e.rebind_font_context(new_context).expect("rebind context");
+        assert_eq!(e.font_context_identity(), new_context);
+        assert_ne!(e.font_context_identity(), old_identity);
+        assert_eq!(e.glyph_count(), 0, "上下文变化必须使旧图集缓存失效");
+        assert_ne!(
+            e.shaping_identity().face_set,
+            old_shaping.face_set,
+            "face-set 指纹必须包含 context identity"
+        );
+        assert_eq!(e.face_slot(0).unwrap().id().context(), new_context);
+    }
+
+    #[test]
+    fn shaping_identity_tracks_request_and_face_order() {
+        let base = engine();
+        let base_identity = base.shaping_identity();
+        let changed_request = engine()
+            .with_font_selection(
+                FontFamily::new("Other"),
+                FontWeight::BOLD,
+                FontStyle::Italic,
+            )
+            .shaping_identity();
+        assert_ne!(
+            changed_request.request, base_identity.request,
+            "family/weight/style 必须进入 shaping request 指纹"
+        );
+
+        let mut ordered = base;
+        let context = ordered.font_context_identity();
+        let first = Arc::new(
+            FaceSlot::from_bytes(context, font(), 0, VariationKey::empty()).expect("first"),
+        );
+        let second = Arc::new(
+            FaceSlot::from_bytes(context, crate::test_fonts::cjk(), 0, VariationKey::empty())
+                .expect("second"),
+        );
+        ordered.faces = vec![Arc::clone(&first), Arc::clone(&second)];
+        let forward = ordered.shaping_identity();
+        ordered.faces = vec![second, first];
+        let reversed = ordered.shaping_identity();
+        assert_ne!(
+            forward.face_set, reversed.face_set,
+            "fallback face 顺序必须改变 face-set 指纹"
+        );
+        assert_eq!(
+            forward.request, reversed.request,
+            "仅重排 face 不应改变请求轴指纹"
+        );
+    }
+
+    #[test]
+    fn shaping_identity_tracks_each_request_axis_independently() {
+        let selected = |family, weight, style| engine().with_font_selection(family, weight, style);
+        let base_identity = selected(
+            FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        )
+        .shaping_identity();
+        let changed_family = selected(
+            FontFamily::new("Other"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        )
+        .shaping_identity();
+        let changed_weight = selected(
+            FontFamily::new("DejaVu Sans"),
+            FontWeight::BOLD,
+            FontStyle::Normal,
+        )
+        .shaping_identity();
+        let changed_style = selected(
+            FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Italic,
+        )
+        .shaping_identity();
+
+        assert_ne!(base_identity.request, changed_family.request);
+        assert_ne!(base_identity.request, changed_weight.request);
+        assert_ne!(base_identity.request, changed_style.request);
+    }
+
+    #[test]
+    fn shaping_identity_changes_when_a_fallback_face_is_added() {
+        let mut engine = engine();
+        let before = engine.shaping_identity();
+        assert!(engine.push_fallback(crate::test_fonts::cjk()));
+        let after = engine.shaping_identity();
+        assert_ne!(
+            before.face_set, after.face_set,
+            "新增 fallback face 必须改变 shaped cache 的 face-set 指纹"
+        );
+    }
+
+    #[test]
+    fn explicit_face_helpers_use_the_requested_collection_face() {
+        let data = font();
+        let gid = super::super::glyph_id_of(&data, 'A').expect("A");
+        assert!(super::super::rasterize_gid_phased_in_face(&data, 0, gid, 16.0, 0).is_some());
+        assert!(
+            super::super::rasterize_gid_phased_in_face(&data, 1, gid, 16.0, 0).is_none(),
+            "非 collection TTF 的 face 1 必须被 ttf-parser 拒绝"
+        );
+        assert!(super::super::glyph_advance_px_in_face(&data, 0, 'A', 16.0).is_some());
+        assert!(super::super::glyph_advance_px_in_face(&data, 1, 'A', 16.0).is_none());
+    }
+
+    #[test]
+    fn primary_font_metrics_come_from_the_primary_face_slot() {
+        let e = engine();
+        let slot = e.face_slot(0).expect("primary").clone();
+        let px = 23.0;
+        let metrics = e.primary_font_metrics(px).expect("canonical metrics");
+        assert_eq!(metrics, slot.metrics().to_logical_px(px));
+        assert_eq!(metrics.units_per_em(), slot.metrics().units_per_em());
+        assert!(
+            metrics.units_per_em() > 0,
+            "规范度量必须携带真实 units_per_em"
+        );
+    }
+
+    #[test]
+    fn shaping_and_rasterization_faces_resolve_to_the_same_slot() {
+        let mut e = engine();
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        let slot = e.face_slot(1).expect("fallback slot").clone();
+        let face = FontEngine::shaping_face(&e, 1).expect("shaping face");
+        assert_eq!(
+            face.resolved_face(),
+            Some(slot.id()),
+            "shaping face 必须携带同一个 ResolvedFaceId"
+        );
+        assert_eq!(
+            face.data().as_ptr(),
+            slot.data().as_ptr(),
+            "rustybuzz 必须拿到该 slot 的完整字节，而不是按 family 重新查字体"
+        );
+        assert_eq!(face.data().len(), slot.data().len());
+        assert_eq!(face.face_index(), slot.face_index());
+        assert_eq!(
+            slot.face_index(),
+            0,
+            "单 face TTF 的 collection face index 固定为 0"
+        );
+
+        let gid = super::super::glyph_id_of_in_face(slot.data(), slot.face_index(), '中')
+            .expect("CJK glyph") as u32;
+        e.glyph_keyed(GlyphKey::new(1, gid), 0)
+            .expect("fallback glyph");
+        let key = e
+            .cache
+            .keys()
+            .find(|key| key.glyph == gid)
+            .expect("glyph cache entry");
+        assert_eq!(
+            key.face,
+            *slot.id(),
+            "glyph cache 必须绑定 shaping 同一 slot 的完整 ResolvedFaceId"
+        );
+        assert_eq!(key.face.face_index(), slot.face_index());
+    }
 }
 
 #[cfg(test)]
@@ -1524,7 +2091,7 @@ mod mip_guard_tests {
     fn engine(atlas: u32) -> MyFontEngine {
         let (cw, ch) = crate::cell_metrics_for(15.0);
         MyFontEngine::with_atlas_size(
-            crate::load_font(&crate::default_test_font_path()).expect("font"),
+            crate::test_fonts::latin(),
             15.0,
             y901_ui::Size::new(cw, ch),
             atlas,
@@ -1698,7 +2265,7 @@ mod mip_guard_tests {
     #[test]
     fn fallback_mip_uses_keyed_face_glyph_not_the_character() {
         let mut e = engine_256();
-        let fallback = crate::load_font(&crate::default_test_font_path()).expect("测试字体可读");
+        let fallback = crate::test_fonts::latin();
         assert!(e.push_fallback(fallback.clone()), "回退面应可注册");
 
         let ch = 'A';
@@ -1731,8 +2298,9 @@ mod mip_guard_tests {
             actual, expected.coverage,
             "mip 像素必须由 face=1、glyph id 对应的字形生成"
         );
-        let primary_char = super::super::rasterize_glyph_phased(&e.data, ch, px, 0)
-            .expect("主字体的字符字形应可光栅化");
+        let primary_char =
+            super::super::rasterize_glyph_phased(e.font_data().expect("primary face"), ch, px, 0)
+                .expect("主字体的字符字形应可光栅化");
         assert_ne!(
             actual, primary_char.coverage,
             "不得用主字体按 char 重新光栅化回退字形的 mip"
@@ -1787,8 +2355,7 @@ mod ttc_hint_tests {
     /// `hash-gate` 的帧哈希因此变掉。这条用**真字体**钉住"不得预拒。
     #[test]
     fn real_font_still_constructs() {
-        let data = crate::font_engine::load_font(&crate::font_engine::default_test_font_path())
-            .expect("font");
+        let data = crate::test_fonts::latin();
         let cell = crate::cell_metrics_for(15.0);
         let engine = MyFontEngine::new(data, 15.0, Size::new(cell.0, cell.1));
         assert!(engine.is_ok(), "真字体必须能构造：{:?}", engine.err());

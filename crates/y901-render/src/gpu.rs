@@ -14,8 +14,8 @@ use std::sync::Arc;
 use y901_ui::image::{ImageStyle, TextureId};
 use y901_ui::theme::Theme;
 use y901_ui::{
-    Color, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection,
-    TextMetrics, TextRun, TextStyle,
+    Color, FontGeneration, FontMetrics, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics,
+    Size, TextDirection, TextMetrics, TextRun, TextStyle,
 };
 
 use crate::font::{glyph_top, DirtyRect, FontEngine};
@@ -966,6 +966,16 @@ impl<'a> GpuCanvas<'a> {
     }
 
     #[cfg(feature = "shaping")]
+    fn build_shaped_layout_with_runs(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[TextRun],
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        self.soft.shaped_layout_for_gpu_with_runs(text, px, runs)
+    }
+
+    #[cfg(feature = "shaping")]
     fn draw_text_shaped(
         &mut self,
         origin: Pos,
@@ -985,7 +995,6 @@ impl<'a> GpuCanvas<'a> {
         style_px: Option<f32>,
         direction: TextDirection,
     ) -> Option<f32> {
-        let origin = self.map_point(origin);
         let scale = self.current_scale();
         let px_final = crate::font::physical_text_px(
             style_px,
@@ -993,13 +1002,44 @@ impl<'a> GpuCanvas<'a> {
             self.soft.dpi_scale(),
             scale,
         );
+        let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
+        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn draw_text_runs_shaped(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<f32> {
+        let scale = self.current_scale();
+        let px_final = crate::font::physical_text_px(
+            style.size,
+            self.soft.text_size_px(),
+            self.soft.dpi_scale(),
+            scale,
+        );
+        let layout = self.build_shaped_layout_with_runs(text, px_final, runs)?;
+        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn paint_shaped_layout(
+        &mut self,
+        origin: Pos,
+        style: &TextStyle,
+        px_final: f32,
+        layout: &crate::text::ShapedLayout,
+    ) -> f32 {
+        let origin = self.map_point(origin);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
         let ascent = crate::font::ascent_at_size(
             self.soft.text_ascent(),
             self.soft.text_size_px(),
             px_final,
         );
-        let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
         let width = layout.width;
         if style.bg.a > 0.0 {
             self.fill_rect_device(
@@ -1009,7 +1049,7 @@ impl<'a> GpuCanvas<'a> {
         }
         let atlas_size = self.soft.font_atlas().1 as f32;
         if atlas_size <= 0.0 {
-            return Some(width);
+            return width;
         }
         for g in &layout.glyphs {
             let picked = self
@@ -1063,7 +1103,7 @@ impl<'a> GpuCanvas<'a> {
                 });
             }
         }
-        Some(width)
+        width
     }
 }
 
@@ -1099,6 +1139,15 @@ impl TextMetrics for GpuCanvas<'_> {
             .shaped_line_full_directional(text, style, direction)
     }
 
+    fn shaped_line_full_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> Option<(ShapedLineLayout, Vec<y901_ui::VisualCaretStop>)> {
+        self.soft.shaped_line_full_with_runs(text, style, runs)
+    }
+
     fn caret_x(&self, text: &str, offset: usize, style: &TextStyle) -> f32 {
         self.soft.caret_x(text, offset, style)
     }
@@ -1126,6 +1175,14 @@ impl TextMetrics for GpuCanvas<'_> {
     fn font_revision(&self) -> u64 {
         self.soft.font_revision()
     }
+
+    fn font_generation(&self) -> FontGeneration {
+        self.soft.font_generation()
+    }
+
+    fn font_metrics(&self, style: &TextStyle) -> FontMetrics {
+        self.soft.font_metrics(style)
+    }
 }
 
 impl RenderCtx for GpuCanvas<'_> {
@@ -1148,6 +1205,34 @@ impl RenderCtx for GpuCanvas<'_> {
             return self.draw_text_directional(origin, text, style, direction);
         }
         self.draw_text_runs(origin, text, style, runs)
+    }
+
+    fn draw_text_runs(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> f32 {
+        if runs.is_empty() {
+            return 0.0;
+        }
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_text_runs_shaped(origin, text, style, runs) {
+            return width;
+        }
+        let mut pen_x = origin.x;
+        for run in runs {
+            let Some(slice) = text.get(run.range.clone()) else {
+                continue;
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            pen_x +=
+                self.draw_text_directional(Pos::new(pen_x, origin.y), slice, style, run.direction);
+        }
+        pen_x - origin.x
     }
 
     fn animation(&self, key: u64) -> f32 {
@@ -1787,7 +1872,7 @@ mod tests {
     fn shaped_draw_width_matches_soft_measure() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1812,7 +1897,7 @@ mod tests {
     fn gpu_shaped_layout_reuses_soft_cache() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1835,7 +1920,7 @@ mod tests {
     fn gpu_directional_layout_isolated_for_neutral_punctuation() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1865,7 +1950,7 @@ mod tests {
     fn gpu_shaped_layout_misses_after_soft_set_font() {
         let (cw, ch) = crate::cell_metrics_for(16.0);
         let cell = Size::new(cw, ch);
-        let font = crate::load_font(&crate::default_test_font_path()).expect("font");
+        let font = crate::test_fonts::latin();
         let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
         let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
         let mut scene = GpuScene::new(None);
@@ -1878,12 +1963,8 @@ mod tests {
                 .expect("首次 GPU shaping")
         };
 
-        let replacement = crate::MyFontEngine::new(
-            crate::load_font(&crate::default_test_font_path()).expect("font"),
-            16.0,
-            cell,
-        )
-        .expect("replacement engine");
+        let replacement = crate::MyFontEngine::new(crate::test_fonts::latin_mono(), 16.0, cell)
+            .expect("replacement engine");
         soft.set_font(Box::new(replacement), cell);
 
         let second = {

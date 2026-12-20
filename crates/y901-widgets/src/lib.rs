@@ -65,6 +65,8 @@ pub mod style;
 pub mod switch;
 pub mod table;
 pub mod tabs;
+#[cfg(test)]
+mod test_fonts;
 pub mod text_area;
 pub mod text_input;
 pub mod toast;

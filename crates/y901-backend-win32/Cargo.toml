@@ -40,6 +40,7 @@ y901-widgets = { path = "../y901-widgets", version = "0.14.0" }
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_DirectWrite",
     "Win32_System_Com",
     "Win32_UI_Accessibility",
 ] }

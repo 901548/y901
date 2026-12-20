@@ -342,3 +342,426 @@ cargo fmt --all -- --check
 
 涉及像素或平台字体时，再补浏览器手工 smoke 与桌面截图对比。测试结果要报告
 实际命令与输出，不能用“应该通过”代替。
+
+## 10. Typography T1 契约（opt-in）
+
+T1 在 `y901_ui::typography` 冻结字体选择与行盒身份的最小公共类型：
+`FontFamily`、`FontWeight`、`FontStyle`、`FontFallback`、`FontPolicy`、
+`TypographyStyle`、`FontMetrics` 与 `FontGeneration`。旧的 `TextStyle`、
+`FontConfig`、`LineHeight`、`LineBox` 与 `LaidOutText` 字段保持兼容，CellGrid
+路径继续使用原来的“行盒高度 == 行距”语义。
+
+`FontGeneration` 是 `(FontContextIdentity, FontContextRevision)` 的不可变组合，
+不是第二个分配器。真实后端从 `FontContext` 覆盖
+`TextMetrics::font_generation()`；尚未接入上下文的测试替身继续走
+`FontGeneration::legacy(font_revision())`，该编码只在单一后端生命周期内有效，
+替换 legacy 后端且 `UiTree` 存活时必须显式清理布局缓存。DPI / 字号 / 文本 /
+颜色变化不递增上下文 revision；字体资源集合、fallback policy 或系统字体集合
+刷新才递增。
+
+Typography 行盒必须通过显式 opt-in 使用（`LineBoxGeometry::Typography` 或
+`TextLayoutCache::layout_shared_typography`）：
+
+- 行盒高度 `H_i = max_ascent_i + max_descent_i + primary_line_gap`；
+- 基线偏移 `baseline_offset_i = max_ascent_i`；
+- `LineHeight::Normal` 的 advance 为 `H_i`，`Fixed(x)` 为 `x`，
+  `Multiple(m)` 为 `m * H_i`；
+- `line_advance(i)` 只表示 `next.top - current.top`，末行与越界返回 `None`；
+- 最后一行 extent 用 `line_bottom(i) = top + height` 与 `size.h` 表达；
+- `Fixed` 小于自然行高时只压缩行距，不改变行盒高度或基线，允许行盒重叠。
+
+caret 始终使用完整 `[top, top + height]`；selection 继续用
+`selection_rects()` 的完整行盒语义，绘制阶段应使用
+`selection_paint_rects()` 的非重叠几何并集，避免半透明选区在重叠处重复 alpha
+混合。重叠行的 hit testing 先找包含 y 的行盒，再按 `|y - baseline|`、行号排序；
+不在任何行盒内时按垂直距离、baseline 距离、行号选择最近行。ink bounds 由逐
+glyph 的 rasterizer bbox 计算，缺少 bbox 时保守并入行盒；dirty region 同时覆盖
+行盒、ink、selection 与新旧 caret，并扩张到设备像素后裁剪到 widget clip。
+
+后端集成接口位于 `y901_render::backend_font`，使用 `#[doc(hidden)] pub`：
+`FontContext`、`FontContextIdentity`、`FontContextRevision`、
+`FontResourceId`、`ResolvedFaceId`、`ResolvedFont`、`FontLocator`。T1 只冻结
+数据与失效身份；完整字体解析、fallback、TTC/OTC 多 face、DirectWrite 自定义
+loader 与 D3D11 像素验收属于 T2–T6。`ResolvedFaceId` 的 `face_index` 不与
+`GlyphKey::face` 的 fallback 链序号混用。
+
+`ResolvedFont` 必须把同一份 `Arc<[u8]>` 与 `face_index` 同时交给 shaping 和
+rasterization；shaping 产生的 glyph id 只能由同一个字体资源、同一个 face 的
+rasterizer 解释。仅按 family name 重新查询系统字体不满足该契约。
+
+## 11. T2-A/C-1 字体身份与 face plumbing（内部实现）
+
+本阶段只建立字体资源、face 与缓存身份链路，不包含平台生产 FontLocator、
+完整 fallback 或系统字体发现。
+
+### 11.1 FontResourceId 与 FontResourceSnapshot
+
+- `FontResourceSnapshot` 代表一次不可变的已加载字体字节快照，可以包含完整
+  TTC/OTC collection。`clone()` 共享同一个 `FontResourceId` 与 `Arc<[u8]>`。
+- `FontResourceId` 在 native 上使用进程级 checked atomic 分配器。默认单线程
+  wasm 使用线程局部计数器，其身份**不能**跨 Worker 合并，也不声称跨 Worker
+  全局唯一：该 ID 只在当前 WASM 执行上下文内有效，不得当作可跨 Worker 传输的
+  全局资源 ID。代码保留了 `cfg(target_feature = "atomics")` 的共享 64-bit atomic
+  分支，但当前工具链（rustc 1.92.0）即使传入 `-C target-feature=+atomics` 也不
+  在 `--print cfg` 暴露该键（只给出 unstable-feature 警告），因此稳定工具链上
+  该分支不可达，wasm 始终使用线程局部 `Cell` 分配器；共享内存/多 Worker 场景
+  在完成运行时验证前不得宣称身份全局唯一。单线程 `Cell` 算法的 `u64::MAX`
+  单次发放与耗尽语义由 host 单元测试覆盖。空间耗尽返回 `ResourceIdExhausted`，
+  不回绕。
+- 独立 `from_bytes` / `from_shared_bytes` 构建会得到新 ID；相同 `Arc` 指针、
+  相同路径或相同 SHA-256 不会自动合并身份。SHA-256 只可用于诊断或稳定排序。
+- 资源字节变化或重新加载必须产生新快照/新 ID，旧 `ResolvedFaceId` 不得继续
+  指向新资源。
+
+### 11.2 ResolvedFaceId 与 FaceSlot
+
+`ResolvedFaceId` 精确包含：
+
+```text
+FontContextIdentity + FontResourceId + collection face_index + VariationKey
+```
+
+其中 `face_index` 是 TTC/OTC collection 内的 face 序号，**不是** `GlyphKey::face`
+表达的 fallback chain slot。fallback 顺序或注册槽位变化不得改变 collection
+face index 的含义。
+
+`FaceSlot` 保存完整资源快照、已验证的 `ResolvedFaceId` 与由同一 bytes + 同一
+face index 解析出的 `RawFontMetrics`。构造时验证 face index 存在、字体可解析；
+本阶段拒绝非空 `VariationKey`。`rebind` 到 backend 上下文时只替换 context
+identity，保留资源快照、face index、bytes 与 metrics。
+
+rustybuzz shaping 与 ttf-parser 的 glyph lookup、advance、metrics 和 rasterization
+都显式接收同一个 `face_index`，并共享同一个 `FaceSlot`。不得按 family name 在
+另一条路径重新查询系统字体。`FontEngine::shaping_face(slot)` 提供同一份 bytes
+与 collection face index；`GlyphKey.face` 仍只表示旧兼容 fallback slot，随后由
+引擎内部解析到精确 `ResolvedFaceId`。
+
+### 11.3 FontCatalog 与原子快照
+
+`FontCatalog` 由 `FontCatalogBuilder` 构建，只收录同一 `FontContextIdentity` 的
+已验证 `FaceSlot`。内部 `FaceTable` 按完整 `ResolvedFaceId` 排序并提供精确查询；
+同一 face 在多个 family/style 条目中复用时只存一份表项。候选选择按以下确定性
+顺序：
+
+1. family 匹配等级（精确匹配优先于 ASCII 大小写不敏感匹配）；
+2. style 匹配度；
+3. stretch 距离（基于字体的 OpenType `usWidthClass`）；
+4. 固定 tie-break：较小 stretch；
+5. weight 距离；
+6. 固定 tie-break：较小 weight；
+7. source 优先级：`ExplicitBytes > AppPrivate > System`；
+8. collection face index；
+9. 字体字节字典序（不依赖加载/枚举顺序）；
+10. 字节完全相同时才用 resource ID 作为进程内最终 tie-break。
+
+该顺序不依赖 `HashMap` 或操作系统枚举顺序。
+
+`FontCatalogBuilder::add_face` 默认把来源记为 `ExplicitBytes`，并直接从
+`FaceSlot` 读取 stretch；需要区分系统、应用私有与显式字节时使用
+`add_face_with_metadata`。`FontResolver` 先尝试主 family，再按
+`FontPolicy::fallback()` 的声明顺序逐个尝试；每个候选字族内部使用上述
+确定性排序，返回结果携带实际命中的 family/weight/style，重复的
+`ResolvedFaceId` 在候选列表中只保留首次出现项。
+
+`FontContext` 用一个 `Mutex` 保护不可变 `FontContextSnapshot { revision, policy,
+catalog }`。`replace_catalog` 在写锁内验证 context、比较内容并在
+`revision.checked_add(1)` 成功后一次发布新 snapshot；内容相同不递增 revision，
+溢出或 context 不匹配时旧 catalog/policy/revision 均保持有效。`FontGeneration`
+仍由 `(FontContextIdentity, FontContextRevision)` 组成，不引入第二套 generation
+分配器。由于 revision 与 catalog 位于同一个不可变 snapshot，读者不可能观察到
+新 catalog 配旧 revision（或相反）；并发读者测试用“family 名编码 revision”
+验证每次观察到的 catalog 内容与 revision 配对，并验证旧 `Arc` snapshot 在
+replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算新 catalog、
+检查变化、递增 revision、发布 snapshot”，不会用旧目录覆盖并发更新；
+`resolve_font` 只读取一次 `FontContextSnapshot`，保证 catalog 与 policy 来自
+同一次提交。
+
+### 11.4 缓存身份
+
+- 新 glyph cache 键使用 `ResolvedFaceId + glyph_id + size + subpixel phase`，
+  因此 context、resource 快照、collection face index 或 variation 变化都不会
+  误命中旧字形位图。图集仍可由多个 face 共享物理存储，但缓存键与 `GlyphKey.face`
+  的旧兼容语义保持分离。
+- backend shaped layout cache 键包含文本、最终物理字号、方向、`FontGeneration`，
+  以及 `ShapingIdentity`：有序 face-set 指纹（含 face 顺序）、family/weight/style
+  请求指纹、variation 指纹。runs-aware 条目额外包含有序 Bidi run 列表，避免同一
+  文本的纯方向缓存与段落级视觉 run 缓存互相误命中。颜色不进入该键。
+  Win32/X11 的自研引擎在构造时把 `FontConfig` 的 family 写入请求指纹；
+  `FontConfig`/旧 `TextStyle` 目前没有 per-widget weight/style 选择，因此这些
+  路径暂时固定为 NORMAL/Normal。per-widget 的 TypographyStyle 请求进入 shaped
+  cache 的完整接线属于后续 T2-B/T2-D，不在本阶段宣称已完成。
+- `ShapingIdentity` **没有** script/features 占位指纹：当前 shaping 的 script
+  由文本内容与基础方向在 run 内推导，二者本身已在 cache key 中；features 固定为
+  空列表（`rustybuzz::shape(&face, &[], _)`），不存在调用级 feature 维度。
+  未来若加入显式 script/feature 覆盖，必须把对应输入加入 key，而不是只增加
+  常量哈希。
+- `MyFontEngine` 创建后由 backend 调用 `rebind_font_context` 绑定到 backend 的
+  `FontContextIdentity`；DPI/scale 重建引擎保持原 context identity/revision，
+  但新资源快照与 face-set 指纹使 shaped/glyph cache 正确 miss。`set_font` 改变
+  字体内容时递增 revision（溢出则轮换 context identity）并重绑引擎。
+- SoftBackend 与 Win32 D3D 的 `TextMetrics::font_metrics` 在自研引擎上直接返回
+  primary `FaceSlot` 的规范度量（含真实 `line_gap` 与 `units_per_em`），因此
+  T1 Typography 几何得到完整的 `max_ascent + max_descent + primary_line_gap`；
+  legacy DirectWrite 与测试替身没有规范度量时仍保持旧推导（`line_gap = 0`、
+  `units_per_em = 0`）。CellGrid/Legacy 几何不读取该 line_gap，行为不变。
+- DirectWrite legacy `TextEngine` 不实现新 face 身份方法，继续走默认兼容行为；
+  DirectWrite glyph ID 仍不得传入 `MyFontEngine` rasterizer。
+
+### 11.5 当前支持边界
+
+- **已验证**：固定 DejaVu/Noto fixture 的 TTF face 0 路径、显式传入非零 face
+  index 时由 rustybuzz/ttf-parser 拒绝非 collection 字体、资源/face/context 缓存
+  区分、catalog 事务替换与 `remove_resource` 原子删除，以及
+  generation/请求轴/face-set 的 shaped cache miss 矩阵。catalog 并发读取的
+  catalog/revision 配对与旧 snapshot 生命周期已有测试；stretch 读取、source
+  优先级、`FontResolver` 主字族/fallback 顺序、候选去重与命中元数据已有测试；
+  SoftBackend 的自研引擎度量已覆盖非零 `line_gap`（内存改写 fixture 的
+  `hhea.lineGap`）到 Typography 行盒的端到端路径。Win32/X11 构造路径已写入
+  family 请求指纹，但本阶段没有真实窗口运行时验收。
+- **未验证**：TTC/OTC collection face index > 0 的真实 fixture 与运行时路径。
+  接口已支持显式 `u32` face index，但这不等于已验证多 face 容器。
+- **未实现**：平台生产 FontLocator 接入（Windows DirectWrite 发现/定位基础
+  设施见 11.10，但尚未接入 shaping/fallback；Linux fontdb、WASM 新 JS
+  face-index API 尚未实现）、variation font 实例、完整 deterministic fallback、
+  grapheme-cluster fallback 迁移、彩色 emoji 与完整 CJK/Indic/Arabic 支持。
+- 旧 `TextStyle`、`FontConfig`、`LineHeight`、`LineBox`、CellGrid 路径与 T1
+  Typography 几何契约保持不变；新路径仍为 opt-in。
+
+### 11.6 T2-B1 覆盖判定与缺字诊断
+
+本阶段只修复 coverage / missing-glyph 正确性，不实现完整 fallback resolver。
+
+- **glyph 0 不是覆盖**：直接 cmap 的 `None` 与 `Some(GlyphId(0))` 都不算有效
+  覆盖；只有非零 glyph id 才算某个标量有 cmap 映射。glyph 0 仍是合法的
+  `.notdef` 光栅化目标，也可进入按 `ResolvedFaceId` 隔离的 glyph cache，
+  但不得作为“字体覆盖该字符”的证据。
+- **覆盖结论与渲染选择分离**：新引擎返回内部 `ClusterResolution`，其中
+  `ClusterCoverage` 明确区分 `FullyCovered`、`PartiallyCovered`、`Missing`，
+  以及为后续复杂脚本/序列验证保留的 `SequenceUnsupported`、`ContextUnsafe`。
+  后两者当前不会由尚未实现的 resolver 伪造产生。成功覆盖绑定精确
+  `ResolvedFaceId`。
+- **没有静默 base fallback**：`face_for_cluster` 只在单一 face 完整覆盖所有
+  必需标量时返回 `Some`。部分覆盖返回 `None`；新生产路径改用
+  `resolve_cluster` 的独立结果。缺字渲染面按确定性规则选择：首先选字体链中
+  第一个覆盖基字的 face，否则选主 face；整个 grapheme cluster 仍只用一个 face，
+  不拆分组合记号、VS、ZWJ、肤色修饰符或 regional indicator。
+- **三种 cluster 语义分开**：UI 规划的 UAX#29 extended grapheme cluster 是用户
+  感知边界；rustybuzz 的 shaping cluster 是 shaping 输出关联单元；glyph 的
+  cluster offset 是原始文本中的逻辑 UTF-8 byte offset。三者不能互相当作索引。
+  GSUB ligature 可以让一个 shaping cluster 跨越多个 grapheme；一个 grapheme
+  也可能产生零个、一个或多个 glyph。RTL 只改变 glyph 的视觉输出顺序，不改变
+  cluster offset 与源码范围的逻辑顺序。
+- **shaping 后 `.notdef` 检测**：新 shaped 布局入口在 rustybuzz 输出后检查每个
+  glyph id。对每个 shaping item，先收集并排序去重实际出现的 logical cluster
+  offset；每个 offset 的源码范围为 `offset..next_greater_offset`，最后一个
+  延伸到该 item 的逻辑结束位置。所有 offset、范围端点与 item 边界必须落在
+  已规划 grapheme 边界上，否则整个 shaped 结果 fail closed，不生成猜测性诊断。
+  shaping 入口显式固定 rustybuzz buffer 的 `MonotoneGraphemes` cluster level。
+  同一 shaping cluster 的多个 glyph 0 聚合为一条诊断；不同 cluster 保持独立
+  `source_range`。没有 glyph 输出但覆盖失败的 grapheme 仍按自身范围产生诊断。
+- **结构化诊断**：`MissingGlyphDiagnostic` 包含 `SourceRange`、codepoints、脚本、
+  `TextDirection`、`FragmentId`、`GlyphEvidenceId` 集合、primary face、候选
+  face、实际 selected face、原因与 glyph 0 数量。其中 `source_range` 表示完整
+  shaping cluster 的逻辑 UTF-8 源码范围，可能覆盖多个 grapheme；`codepoints`
+  从该范围按原文顺序提取；`notdef_count` 只统计该范围关联到的 glyph 0。
+  多个 grapheme 只有在属于同一 shaping cluster 时才合并为一条跨度诊断，不能
+  根据邻近关系自行合并。
+  原因只使用实际可证明的阶段：`MissingCmap`、`GlyphZeroAfterShaping`、
+  `NoSingleFaceCoversCluster`；`PartialSequence` 与
+  `ComplexScriptContextUnsafe` 仅在解析结果显式给出对应 `ClusterCoverage` 时
+  发出，不据猜测推断。A4 新增的 `InvalidFace`、`CorruptFont`、
+  `NoGlyphOutput`、`InvalidClusterAnchor`、`MappingStructuralFailure` 见 11.8。
+  单次 layout 去重并限制为 64 条；超过上限的唯一诊断计入
+  `diagnostics_dropped`，不静默丢弃。SoftBackend 与 Win32 shaped cache 都保存
+  诊断列表、截断计数与 completeness，cache hit 返回同一份结果。跨 frame /
+  FontGeneration 的全局诊断生命周期尚未实现。
+- **生产接入**：SoftBackend 与 Win32 D3D 在引擎提供新 Typography context
+  identity 时使用 resolution-aware shaping，并把诊断随 shaped cache entry
+  保存；legacy `TextEngine` 仍走旧兼容入口，DirectWrite glyph id 不进入
+  `MyFontEngine`。`GlyphKey.face` 继续保持 fallback slot 语义，glyph cache
+  仍使用完整 `ResolvedFaceId`。
+- **已验证**：TTF face 0 fixture 上的 glyph 0 覆盖拒绝、`中 + U+0301` 部分覆盖、
+  完整 ZWJ family 序列的 glyph 0 聚合、Latin/阿拉伯语正常路径不误报、
+  `👍🏽`/`🇨🇳`/`❤️` 当前 fixture 无 glyph 0、诊断去重/上限和 cache hit
+  保留、不同 face 的 glyph 0 不共享 cache identity。真实 rustybuzz 测试证明
+  `fi` 与 Arabic lam-alef 可跨多个 grapheme 合并为一个 shaping cluster，
+  `fix` 的相邻 cluster 保持独立源码范围；glyph 0 关联测试随后把真实 shaping
+  输出改为 glyph 0 验证映射，不声称真实字体对这些序列产生了缺字。
+- **未验证 / 未实现**：TTC/OTC face index > 0、UVS/emoji sequence 的
+  “单标量 cmap 完整即序列完整”证明、完整 deterministic fallback、shaping 后
+  自动重选 face、Arabic/Indic 上下文安全切面、多 face metrics 生产接线。
+  `FullyCovered` 只表示当前 face 对 cluster 内所有需要 cmap 的标量都有非零
+  直映射；shaping 仍可能产生 glyph 0，此时由独立诊断以
+  `GlyphZeroAfterShaping` 报告，不能把 `FullyCovered` 当成序列级行为已验证。
+
+### 11.7 A2/A3 多 fragment mapping 与生产桥接（私有基础设施）
+
+`mapping.rs` 在 A1/A1H 单 fragment 证明基础上增加多 fragment / 多 shaping
+item 的私有 mapping 模型：`ShapingItemId`、调用内唯一的 `ShapingClusterId`、
+精确 item 分区、fragment 非重叠校验、RTL 视觉 glyph 顺序与逻辑 cluster 顺序
+分离，以及独立的全局 source / ownership / availability / association 状态。多 fragment
+共享同一全局 grapheme 时，只有 cluster envelope 覆盖完整文本且每个 grapheme
+都有 association 才会把聚合 association 标为 `Complete`；它仍不证明复杂脚本
+上下文安全或 fallback 正确。
+
+A3 已把该模型接入 `text/layout.rs` 的 shaped 布局构造，mapping 仍是 private
+module。为跨 crate 桥接只暴露 `#[doc(hidden)]` 的 layout 函数/类型与
+`TextMetrics` 扩展点；它们不是稳定公共 API，也不从 facade re-export。默认
+shaping 开关与字体选择保持不变：
+
+- Bidi visual run 作为 fragment，脚本/字体面 item 作为 shaping item。真实
+  rustybuzz glyph 的 item-local cluster offset 先换算为 fragment-local UTF-8
+  byte offset，再交给 `map_fragments`。`TextMetrics::shaped_line_full_with_runs`
+  是内置后端的整行桥接入口：Soft、GPU 与 Win32 共享完整文本、Bidi run 与
+  shaped cache；它是 `#[doc(hidden)]` 的内部扩展点，不属于稳定公共 API。
+  未覆盖该接口的旧后端/测试替身才退回逐 run shaping。
+- mapping 消费时重新从完整 `full_text` 构造全局 grapheme partition。fragment
+  与 shaping item 边界必须是合法 UTF-8 边界；Bidi visual run 可以合法切进
+  全局 grapheme，由半开 cluster envelope 与共享 grapheme association 表达，
+  不要求 anchor 是全局 grapheme 起点。source 未完整覆盖、item/fragment 出现
+  gap/overlap、ownership 重复或缺失、anchor 越界或落在非 UTF-8 边界时，整行
+  shaped 布局 fail closed。
+- 每个保留 glyph 的 `LaidGlyph.cluster` 来自 mapping ownership ledger 中
+  `ValidOwned` 记录的 cluster anchor，而不是重新按标量猜测。caret 表使用
+  mapping 的全局 grapheme byte starts 与行尾，因此 hit testing、selection 与
+  caret movement 共享同一套 UTF-8 source identity；被 Bidi run 切开的 grapheme
+  不会在内部产生伪 caret。runs-aware shaped cache 额外把输入 run 列表纳入键，
+  避免同一文本的纯逻辑方向缓存与段落级 Bidi run 缓存互相污染。
+- 结构错误与可恢复缺字分开：rejected anchor 属于结构错误；glyph 0 仍拥有
+  有效 anchor/ownership，布局继续成功，并由既有 structured diagnostics 报告
+  缺字。`NoGlyphOutput` 仍保留完整 source interval 与 ownership accounting。
+- 真实 rustybuzz 测试覆盖组合 grapheme、Bidi 多 visual run、RTL 逻辑 anchor、
+  合法 split-grapheme visual run 共享 GraphemeId 且无内部 caret、真实 `fi`
+  跨 grapheme 的精确 association、空文本、可恢复 glyph 0、invalid anchor，
+  以及结构性 fragment 错误 fail closed。
+
+该桥接不实现跨 frame 的全局诊断生命周期、生产 font fallback、跨行 fragment
+聚合或公开 mapping API。设计约束与状态语义见
+`docs/design/a2-multi-fragment-mapping.md`。
+
+### 11.8 A4 Diagnostics 与 Missing Glyph 闭环
+
+`text/diagnostics.rs` 把 T2-B1 的 cluster coverage 证据与 A2/A3 的 multi-fragment
+mapping 证据统一成有界、确定性、可追踪字体身份的私有诊断记录；类型只作为
+`#[doc(hidden)]` 的 renderer/backend 桥接，不构成稳定公共 API，也不从 facade
+re-export。诊断只记录本次布局实际观察到的证据，不改变正常布局结果。
+
+- **身份与来源**：诊断记录 `source_range`（规范化的半开 UTF-8 字节范围）、
+  原文顺序 codepoints、`script`、`direction`、`fragment_id`、
+  `glyph_evidence_ids`、`primary_face`、`candidate_faces`、`selected_face`、
+  `reason` 与 `notdef_count`。`FragmentId` 与 mapping 的 fragment 身份共用同一
+  类型；`GlyphEvidenceId` 与 ownership ledger 的 fragment 内 glyph 序号同源；
+  字体身份全部使用精确 `ResolvedFaceId`。
+- **原因分类**：保留 `MissingCmap`、`NoSingleFaceCoversCluster`、
+  `PartialSequence`、`ComplexScriptContextUnsafe`、`GlyphZeroAfterShaping`，
+  并新增 `InvalidFace`、`CorruptFont`、`NoGlyphOutput`、
+  `InvalidClusterAnchor`、`MappingStructuralFailure`。单标量缺 cmap、无法由
+  单一 face 承担整簇、序列级未支持、上下文切换不安全、请求 face 无法解析、
+  shaper 无法构造 face、覆盖完整但无 glyph 输出、shaper anchor 越界或落错
+  item、以及 mapping 结构契约失败互不混淆。
+- **去重与有界内存**：诊断身份由 `source_range`、codepoints、script、
+  direction、fragment、primary face、selected face 与 reason 共同决定，不使用
+  短 hash。相同身份合并 `notdef_count`，并集 `glyph_evidence_ids` 与
+  `candidate_faces` 并保持确定性顺序。单次布局最多保留 64 条；达到上限后新
+  身份只增加 `diagnostics_dropped`，已有身份仍可去重聚合，不维护无界去重表。
+- **完整度**：`ShapedLayoutReport` / `ShapedRunsReport` 发布独立的
+  `ownership_completeness` 与 `association_completeness`。resolution 路径从
+  mapping 的 ownership accounting 与 grapheme association 状态投影；legacy
+  faces-only 路径没有精确 resolution 诊断证据，固定报告 `Unavailable`，不伪造
+  `Complete`。legacy 路径不生成新诊断，也不改变旧布局结果。
+- **失败处理**：内部 `try_shape_text_with_cluster_choice_and_runs` 返回带诊断
+  sink 的失败结果，public `Option` 入口继续保持 fail closed。`face_for` 缺失或
+  `resolved_face` 与 coverage 选择不一致记录 `InvalidFace`；rustybuzz 构造
+  face 失败记录 `CorruptFont`；mapping 失败区分 `InvalidClusterAnchor`（保留
+  fragment/glyph evidence）与 `MappingStructuralFailure`（保留安全源码范围）。
+  无效输入范围回退到整段文本的安全范围，不产生越界或非 UTF-8 边界诊断。
+  非空的 FullyCovered grapheme 没有 glyph 输出时记录 `NoGlyphOutput`；
+  coverage 本身缺失时仍以 coverage 原因为准。
+- **缓存与后端**：SoftBackend、GPU 共享路径与 Win32 shaped cache 保存
+  `diagnostics`、`diagnostics_dropped`、`ownership_completeness` 与
+  `association_completeness`；cache hit 返回同一份证据，不重新 shaping 或丢失
+  截断状态。
+- **验证覆盖**：测试覆盖全部原因的区分、`NoGlyphOutput`、缺失/不匹配 face、
+  corrupt font、overlapping fragment 结构失败、非法 cluster anchor 与精确
+  glyph evidence ID、空 rejected list 的覆盖诊断、去重合并与 64 条上限、
+  completeness 投影（含 legacy `Unavailable`），以及 Soft/Win32 cache hit
+  保留诊断与完整度。
+
+该阶段仍不实现公开诊断查询 API、跨 frame / FontGeneration 的全局诊断生命周期、
+自动 fallback 重选、诊断面板或 A5 Unicode 验收矩阵。设计记录见
+`docs/design/a4-diagnostics.md`。
+
+### 11.9 A5 Unicode Shaping 验收矩阵
+
+`text/layout/acceptance.rs` 与 `y901-widgets/src/text_input/acceptance.rs`
+用固定字体 fixture 建立 Unicode shaping 验收矩阵。测试只加载仓库内字体，
+不依赖宿主机已安装字体；每个验收用例都直接断言最终 `ShapedLayout` /
+`ShapedLayoutBuild` / `TextInput` 结果，并与同一字体数据的 raw rustybuzz
+shaping 对照。
+
+- **固定 fixtures**：在既有 DejaVu Sans、DejaVu Sans Mono、Noto Sans SC、
+  Noto Emoji 基础上新增 Noto Sans Devanagari、Noto Sans JP、Noto Sans KR、
+  Noto Sans TC 与 Noto Emoji Sequences 文本子集。README 记录来源与许可证，
+  `SHA256SUMS` 覆盖全部 9 个字体 payload，fixture 测试校验哈希与 cmap 覆盖。
+- **矩阵范围**：Latin（ASCII、Extended Latin、combining mark、fi/fl
+  ligature、kerning）、Arabic（RTL、joining、lam-alef、ZWNJ、combining
+  mark、mixed direction）、Devanagari（reordering、conjunct、complex
+  cluster）、CJK（SC/TC/JP/KR、标点、kinsoku 换行不丢字）、Emoji（variation
+  selector、regional indicator、skin tone、ZWJ family、keycap、无序列
+  fixture 时的 missing 诊断）、Bidi（LTR/RTL + 数字 + 括号嵌套、visual 与
+  logical order）以及 SoftBackend metrics / baseline / Typography geometry
+  一致性。
+- **共同契约断言**：每个非空用例验证全局 grapheme partition、fragment 精确
+  连续覆盖、cluster envelope 连续覆盖、每个 glyph 唯一 owner、`grapheme_ids`
+  为半开重叠的精确集合、每个 grapheme 都有 association、laid glyph anchor
+  来自 mapping 输出、caret 只落在全局 grapheme 边界，以及与 raw shaping
+  一致的 glyph ID、advance、x/y offset 与总宽度。
+- **ZWNJ / grapheme 内部 anchor**：rustybuzz 在 `MonotoneGraphemes` 下可为
+  ZWNJ 等 default ignorable 输出 grapheme 内部的合法 UTF-8 offset（例如
+  `"ب\u{200C}ت"` 的 anchor `2` 位于 grapheme `0..5` 内）。`layout.rs` 的
+  `collect_item_diagnostics` 改为接受 shaping item 内的合法 UTF-8 字符边界，
+  并用半开 cluster envelope 计算 grapheme association；越界或落在多字节
+  字符内部仍 fail closed，不重新切分文本，也不在 grapheme 内部产生 caret。
+- **TextInput 交互**：验证 shaped layout byte/x 与后端 caret 表一致、
+  `byte_at_x` 只返回真实全局 grapheme 边界、selection span 在 LTR/RTL 与嵌套
+  Bidi 下正确处理多个不连续视觉区间，以及 split grapheme 跨 visual run 时
+  不产生内部 hit stop，整体选区仍连续。
+
+A5 仍不实现生产 font fallback、自动选面、复杂脚本上下文安全切面、TTC/OTC
+runtime 验证或新的公开 mapping API。完整矩阵、真实数据断言与验证记录见
+`docs/design/a5-unicode-acceptance.md`。
+
+### 11.10 P2.2 Windows DirectWrite Font Locator（私有基础设施）
+
+`y901-backend-win32` 的手写 DirectWrite COM 层新增字体发现/定位封装：
+`IDWriteFontCollection`、`IDWriteFontFamily`/`IDWriteFontList`、
+`IDWriteFont`、`IDWriteFontFace`、`IDWriteFontFile`、`IDWriteFontFileLoader`、
+`IDWriteFontFileStream` 与 `IDWriteLocalizedStrings`。生产路径不依赖
+`windows-sys` 的 DirectWrite feature，也没有新增依赖或公开 API。
+
+- **发现与定位**：私有 `DirectWriteFontLocator` 枚举系统字体集合中的
+  family、weight、style 与 stretch；family 名优先使用 `en-us` 本地化值，
+  缺失时回退到首个非空本地化字符串。DirectWrite 只负责发现和提供字体文件
+  字节，实际 face 验证仍由 `ttf_parser` 完成。DirectWrite 为单面字体合成
+  的模拟粗体/斜体（`GetSimulations` 非零）会被跳过，不伪装为独立的真实
+  face。
+- **文件字体与资源身份**：通过 font file reference key + `IDWriteFontFileLoader`
+  创建 stream，复制完整文件字节后构造 `FontResourceSnapshot`。reference key、
+  size 与 last-write-time 未变化时复用同一份快照，因此同一文件的重复枚举
+  保持 `FontResourceId` 稳定；文件元数据变化会产生新快照与新 ID。
+- **TTC/OTC face index**：使用 `IDWriteFontFace::GetIndex()` 取得 collection
+  face index，并原样写入 `ResolvedFaceId.face_index`。当前没有 TTC fixture，
+  因此非零 face index 的真实 runtime 仍未验证；该限制留给 P2.5。
+- **刷新与系统字体变化**：`refresh` 调用
+  `IDWriteFontCollection` 获取时的 `check_for_updates = TRUE` 请求 DirectWrite
+  刷新系统字体缓存，先完整构建并验证新 `FontCatalog`，再通过
+  `FontContext::replace_catalog` 原子发布；空 catalog、构建失败或上下文拒绝
+  发布时旧集合与旧 catalog 保持不变。内容未变化时 revision 不递增。
+- **测试与边界**：使用仓库内四个 TTF fixture 验证 family/weight/style/stretch、
+  `FontSource::System`、文件资源复用、元数据变化后的重载、catalog 重建幂等性、
+  集合替换的原子性及旧 snapshot 生命周期；另有只读的 system collection 刷新
+  查询冒烟测试。fixture 测试不依赖宿主机已安装字体，也不把 DirectWrite glyph
+  ID 混入纯 Rust shaping/rasterization。
+- **未接入生产**：`DirectWriteFontLocator` 目前保持私有基础设施地位，
+  没有替换现有的 `resolve_font_path` / `platform_fallback_paths` 路径，
+  没有实现完整 deterministic fallback，也没有实现 Linux/WASM locator。

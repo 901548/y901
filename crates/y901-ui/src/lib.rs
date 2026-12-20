@@ -61,6 +61,8 @@ pub mod theme;
 /// 一次性 UI 任务、相对定时器与取消令牌。
 pub mod timer;
 pub mod tree;
+/// Typography 基础类型：字体选择轴、度量与字体 generation 契约。
+pub mod typography;
 pub mod widget;
 /// 折行（按可用宽度把一段文字切成多行）。
 pub mod wrap;
@@ -88,8 +90,8 @@ pub use text_bidi::{
     shape_line_runs_with_visual_stops, BidiParagraph,
 };
 pub use text_layout::{
-    CaretRect, CellGridEngine, LaidOutText, LineBox, LineHeight, TextLayoutCache, TextLayoutEngine,
-    TextMeasurement,
+    CaretRect, CellGridEngine, LaidOutText, LineBox, LineBoxGeometry, LineHeight, TextLayoutCache,
+    TextLayoutEngine, TextMeasurement,
 };
 pub use theme::{State, Style, Theme};
 pub use timer::{CancelToken, Timer, UiTask};
@@ -97,6 +99,10 @@ pub use tree::{
     hash_semantics, DebugInspectNode, DirtyRegion, FocusError, NativePopupLayer, NativePopupStack,
     NativePopupSurface, NodeInfo, PopupFocusOwner, PopupHosting, PopupImeAnchor, PopupPointerOwner,
     UiTree, DEBUG_INSPECT_MAX_NODES,
+};
+pub use typography::{
+    FontFallback, FontFamily, FontGeneration, FontMetrics, FontPolicy, FontStyle, FontWeight,
+    TypographyStyle,
 };
 pub use widget::MountCtx;
 pub use widget::VisualCaretStop;
